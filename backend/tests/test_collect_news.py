@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy.dialects import postgresql
 
-from app.marketdata.application.collect_news import CollectNews
+from app.marketdata.application.collect_news import NEWS_FLASH_TYPE, CollectNews
 from app.marketdata.domain.models import NewsItem
 from app.marketdata.infrastructure.news_source import (
+    WSCN_NEWS_URLS,
     ClsNewsAdapter,
     ThsNewsAdapter,
     WscnNewsAdapter,
@@ -24,6 +25,7 @@ from app.marketdata.infrastructure.news_source import (
     parse_wscn_news,
 )
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
+from app.shared.events.domain.models import EventRecord, NewEvent, WakePolicyRecord
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.time import CN_TZ
 
@@ -63,19 +65,19 @@ class FakeSource:
 
 
 class FakeRepo:
-    """模拟 news 主键去重：已存在的 id 不再算新写入。"""
+    """模拟 news 主键去重：已存在的 id 不再算新写入（返回真正新增的 id 列表）。"""
 
     def __init__(self, existing: set[str] | None = None) -> None:
         self.existing = set(existing or set())
         self.written: list[NewsItem] = []
         self.ingested_at: datetime | None = None
 
-    async def upsert_news(self, items, *, ingested_at: datetime) -> int:
+    async def upsert_news(self, items, *, ingested_at: datetime) -> list[str]:
         self.ingested_at = ingested_at
         new = [item for item in items if item.id not in self.existing]
         self.written.extend(new)
         self.existing.update(item.id for item in new)
-        return len(new)
+        return [item.id for item in new]
 
 
 # ---------------------------------------------------------------- 解析
@@ -360,9 +362,44 @@ def test_wscn_adapter_skips_bad_rows():
     items = asyncio.run(adapter.fetch_latest(limit=30))
 
     assert [item.id for item in items] == ["wscn-1"]
-    assert client.urls == ["https://api-one.wallstcn.com/apiv1/content/lives"]
+    assert client.urls == ["https://api-one-wscn.awtmt.com/apiv1/content/lives"]
     assert client.params[0]["channel"] == "global-channel"
     assert client.params[0]["limit"] == "30"
+
+
+def test_wscn_adapter_falls_back_to_legacy_domain():
+    """主域（*wscn.awtmt.com）拿不到数据时切到旧域：换域不该整源判死。"""
+    client = _FakeHttpClient(
+        [
+            {},  # 主域空响应 → 触发兜底
+            {
+                "code": 20000,
+                "data": {
+                    "items": [
+                        {"id": 9, "title": "旧域可用", "content_text": "x", "display_time": CTIME}
+                    ]
+                },
+            },
+        ]
+    )
+    adapter = WscnNewsAdapter(client)  # type: ignore[arg-type]
+
+    items = asyncio.run(adapter.fetch_latest(limit=30))
+
+    assert [item.id for item in items] == ["wscn-9"]
+    assert client.urls == list(WSCN_NEWS_URLS)
+
+
+def test_wscn_adapter_reports_failure_after_all_domains():
+    """两个域都拿不到数据时抛 DataUnavailable（用例把它记成 news:fetch_failed:wscn）。"""
+    adapter = WscnNewsAdapter(_FakeHttpClient([{}, {}]))  # type: ignore[arg-type]
+
+    try:
+        asyncio.run(adapter.fetch_latest())
+    except DataUnavailable:
+        pass
+    else:  # pragma: no cover - 断言分支
+        raise AssertionError("两个域都空时应抛 DataUnavailable")
 
 
 # ---------------------------------------------------------------- 用例
@@ -505,8 +542,17 @@ def test_collect_skips_on_empty_page():
 # ---------------------------------------------------------------- 仓储幂等
 
 
+class _FakeScalars:
+    def all(self) -> list[str]:
+        return ["ths-1"]
+
+
 class _FakeExecuteResult:
     rowcount = 1
+
+    def scalars(self) -> _FakeScalars:
+        # RETURNING id 的取法：真实驱动走 `.scalars().all()`
+        return _FakeScalars()
 
 
 class _RecordingSession:
@@ -524,8 +570,10 @@ def test_repository_upsert_news_is_on_conflict_do_nothing():
 
     written = asyncio.run(repo.upsert_news([_item("1")], ingested_at=NOW))
 
-    assert written == 1
+    # 返回的是「真正新写入的 id」，用例拿它逐条发 news_flash 事件
+    assert written == ["ths-1"]
     assert "ON CONFLICT (id) DO NOTHING" in session.statements[0]
+    assert "RETURNING news.id" in session.statements[0]
     assert "published_at" in session.statements[0]
 
 
@@ -533,5 +581,199 @@ def test_repository_upsert_news_empty_is_noop():
     session = _RecordingSession()
     repo = SqlSyncRepository(session)  # type: ignore[arg-type]
 
-    assert asyncio.run(repo.upsert_news([], ingested_at=NOW)) == 0
+    assert asyncio.run(repo.upsert_news([], ingested_at=NOW)) == []
     assert session.statements == []
+
+
+# ---------------------------------------------------------------- 事件发布（item 271）
+
+
+AGENT_ID = 3
+
+
+class FakeEventStore:
+    """够 `PublishEvent` 跑完的内存事件中枢：单 policy、单 agent，记录入队与投递。
+
+    `delivered` 是「已投递给该 agent 的事件」，`find_events(agent_id=...)` 按它反查——
+    唤醒冷却就靠这张表判断「窗口内是不是已经叫醒过」。
+    """
+
+    def __init__(self, *, now: datetime = NOW, budget: dict | None = None) -> None:
+        self.now = now
+        self.policy = WakePolicyRecord(
+            agent_id=AGENT_ID,
+            subscribe_on=["market.*"],
+            subscribe_where={},
+            priority=1,
+            budget=dict(budget or {}),
+        )
+        self.events: list[EventRecord] = []
+        self.delivered: list[tuple[str, int, datetime]] = []
+        self.woken: list[tuple[str, int]] = []
+        self.commits = 0
+        self._created: dict[int, tuple[str, datetime]] = {}
+
+    async def append(self, event: NewEvent) -> tuple[EventRecord, bool]:
+        record = EventRecord(
+            id=len(self.events) + 1,
+            type=event.type,
+            severity=event.severity if event.severity is not None else 1,
+            subject_type=event.subject_type,
+            subject_id=event.subject_id,
+            payload=event.payload,
+            dedupe_key=event.dedupe_key or "dedupe",
+            origin=event.origin,
+            trace_id=event.trace_id or "trace",
+            as_of=event.as_of or self.now,
+            created_at=self.now,
+        )
+        self.events.append(record)
+        self._created[record.id] = (record.type, self.now)
+        return record, True
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+    async def list_policies(self) -> list[WakePolicyRecord]:
+        return [self.policy]
+
+    async def count_wakes_since(self, agent_id: int, since: datetime) -> int:
+        return sum(1 for _, _, created in self.delivered if created >= since)
+
+    async def sum_tokens_since(self, agent_id: int, since: datetime) -> int:
+        return 0
+
+    async def has_pending_wake(self, agent_id: int, event_type: str) -> bool:
+        return False
+
+    async def enqueue_wake(
+        self, *, event_id: int, agent_id: int, priority: int, run_after: datetime | None = None
+    ) -> bool:
+        event_type, created = self._created[event_id]
+        self.delivered.append((event_type, agent_id, created))
+        self.woken.append((event_type, agent_id))
+        return True
+
+    async def find_events(
+        self,
+        *,
+        types=None,
+        severities=None,
+        agent_id=None,
+        trace_id=None,
+        dedupe_key=None,
+        since=None,
+        until=None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[int, list[EventRecord]]:
+        rows = [
+            row
+            for row in self.delivered
+            if (types is None or row[0] in list(types))
+            and (agent_id is None or row[1] == agent_id)
+            and (since is None or row[2] >= since)
+        ]
+        return len(rows), []
+
+
+def test_collect_publishes_news_flash_for_new_items():
+    sources = [
+        FakeSource([_item("c1", source="cls", title="国家队出手稳市")], name="cls"),
+        FakeSource([_item("w1", source="wscn", title="美联储降息预期升温")], name="wscn"),
+    ]
+    store = FakeEventStore()
+
+    result = asyncio.run(CollectNews(sources, FakeRepo(), events=store).execute(now=NOW))
+
+    assert result.written == 2
+    assert result.published == 2
+    assert [event.type for event in store.events] == [NEWS_FLASH_TYPE, NEWS_FLASH_TYPE]
+    # dedupe_key 用资讯主键：同一条资讯重复发布只会落一条事件
+    assert [event.dedupe_key for event in store.events] == ["news:cls-c1", "news:wscn-w1"]
+    assert store.commits == 1  # 攒到最后统一提交，和落库同一个事务
+
+    payload = store.events[0].payload
+    assert payload["news_id"] == "cls-c1"
+    assert payload["title"] == "国家队出手稳市"
+    assert payload["source"] == "cls"
+    assert payload["published_at"].startswith("2026-11-20T10:00:00")
+    # 华尔街见闻没有 A 股题材也要推：宏观消息是它的主用途
+    assert store.events[1].payload["source"] == "wscn"
+    assert store.events[1].payload["topics"] == {"sectors": [], "stocks": [], "level": ""}
+    assert store.woken == [(NEWS_FLASH_TYPE, AGENT_ID), (NEWS_FLASH_TYPE, AGENT_ID)]
+
+
+def test_collect_does_not_republish_existing_news():
+    store = FakeEventStore()
+
+    result = asyncio.run(
+        CollectNews([FakeSource([_item("1")])], FakeRepo(existing={"ths-1"}), events=store)
+        .execute(now=NOW)
+    )
+
+    assert result.written == 0
+    assert result.published == 0
+    assert store.events == []
+    assert store.commits == 0  # 没发事件就不提交（避免多余的 commit）
+
+
+def test_collect_without_event_port_only_writes():
+    """没接事件端口时退回「只落库」：单测 / 离线补数据不该依赖事件中枢。"""
+    result = asyncio.run(CollectNews([FakeSource([_item("1")])], FakeRepo()).execute(now=NOW))
+
+    assert result.written == 1
+    assert result.published == 0
+
+
+def test_collect_wake_cooldown_merges_repeated_flash_wakes():
+    """3 分钟一轮的资讯流：事件条条落库，但同一 agent 15 分钟只被叫醒一次。"""
+    store = FakeEventStore()
+    repo = FakeRepo()
+
+    def _round(news_id: str, now: datetime):
+        source = FakeSource([_item(news_id, source="cls")], name="cls")
+        return asyncio.run(
+            CollectNews(
+                [source], repo, events=store, wake_cooldown_seconds=900
+            ).execute(now=now)
+        )
+
+    _round("c1", NOW)
+    store.now = NOW + timedelta(minutes=3)
+    second = _round("c2", store.now)
+
+    assert second.published == 1  # 事件照发
+    assert len(store.events) == 2
+    assert store.woken == [(NEWS_FLASH_TYPE, AGENT_ID)]  # 但没再叫醒
+
+    # 冷却窗口过去（15 分钟）后重新叫醒
+    store.now = NOW + timedelta(minutes=16)
+    third = _round("c3", store.now)
+
+    assert third.published == 1
+    assert store.woken == [(NEWS_FLASH_TYPE, AGENT_ID), (NEWS_FLASH_TYPE, AGENT_ID)]
+
+
+def test_collect_without_cooldown_wakes_every_round():
+    store = FakeEventStore()
+    repo = FakeRepo()
+
+    def _round(news_id: str, now: datetime):
+        source = FakeSource([_item(news_id, source="cls")], name="cls")
+        return asyncio.run(CollectNews([source], repo, events=store).execute(now=now))
+
+    _round("c1", NOW)
+    store.now = NOW + timedelta(minutes=3)
+    _round("c2", store.now)
+
+    assert len(store.woken) == 2
+
+
+def test_news_collection_defaults_are_three_minutes():
+    """频率 20 分钟 → 3 分钟（源站不翻页，间隔越大永久丢消息越多）。"""
+    from app.core.config import Settings
+
+    assert Settings.model_fields["news_interval_seconds"].default == 180.0
+    # 15 分钟冷却 ≤ 60 次/日资讯唤醒，给 100 次/日预算留出其它 P1 事件的空间
+    assert Settings.model_fields["news_wake_cooldown_seconds"].default == 900.0

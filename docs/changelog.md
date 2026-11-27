@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：资讯事件驱动 + 采集 3 分钟 + 修华尔街见闻（item 271，2026-11-27）
+
+- 背景（owner 2026-11-27 实损）：国家队稳市消息 12:30 就有电报，agent 没消费到，长期跌的票到位 + 放量本是大利好，结果踏空。根因不是 agent 判断错，是**链路缺一段**：`CollectNews` 只 `upsert_news` 落库、从不发事件，而 `market.news_flash` 早在 `catalog.py` 注册、`seed.py` 里 5 位基金经理角色也订阅了它——订阅了却永远收不到推送。
+- **落库即发事件**（`backend/app/marketdata/application/collect_news.py`）：`NewsRepositoryPort.upsert_news` 返回值从 `int` 改为 `list[str]`（`sync_repository.py` 用 `insert(...).on_conflict_do_nothing(index_elements=["id"]).returning(News.id)`，`RETURNING` 是唯一不与并发写撞车的「哪几条是新的」口径），用例对本轮真正新增的每条发 `market.news_flash`：payload `{news_id, title, topics, source, published_at, summary}`（`summary` 截 200 字，agent 不用再查一次就能判断要不要跟）、`dedupe_key=news:{id}`、`origin="rule"`、`as_of=published_at`，`commit=False` 攒到最后统一提交，和落库同一个事务（避免「资讯写进去了、事件没发」的半截状态）。发布一律过 `PublishEvent` 全流程，不绕过事件表。
+- **三源都发、不按题材过滤**：只有 cls 带 A 股 `subjects`，wscn 是宏观/海外主源（国家队稳市这类消息正是它最快），ths 题材稀疏。按题材筛会把宏观消息整段剪掉，所以题材为空照发，让 agent 自己判断。
+- **唤醒冷却**（`backend/app/shared/events/application/publish.py`）：`PublishEvent(wake_cooldowns={type: 秒})` 新增第 5.5 道关 + 原因码 `wake_cooldown`。判据是 `find_events(agent_id=…)`（按 `wake_queue` 反查「真入过队」），不是 `has_pending_wake` 的 `queued` 单态——agent 一认领，窗口就失效，3 分钟一轮照样次次叫醒。P0 不受冷却约束。为什么要它：三源 3 分钟一轮 ≈ 1000–1500 条/日，条条叫醒会在开盘两小时吃穿 100 次/日的唤醒预算，超限后 P1 只落库不唤醒，还会把额度从别的 P1 事件那里抢走。配置 `NEWS_WAKE_COOLDOWN_SECONDS=900`（15 分钟 ≤ 60 次/日资讯唤醒）。
+- **频率 20 分钟 → 3 分钟**（`app/core/config.py` `news_interval_seconds=180`）：源站不翻页、单页 50 条 ≈ 覆盖 2 小时，20 分钟一轮虽然「不漏」但「发现得太晚」；去重靠主键、事件靠 `dedupe_key`，提高频率不会重复推送（真机连跑两轮第二轮 `written=0 / published=0` 已验证）。
+- **修华尔街见闻**：旧域 `api-one.wallstcn.com` 已退役——公共 DNS 返回 NXDOMAIN、TLS 握手断开、HTTP 明文空响应；官方站点改用 `*-wscn.awtmt.com` 一族，快讯走 `api-one-wscn.awtmt.com/apiv1/content/lives`（实测 HTTP 200，`data.items` 字段与旧解析器逐一对应）。`news_source.py` 改为 `WSCN_NEWS_URLS` 顺序尝试（多域时每域只试一次：换域不是瞬时抖动，下一轮即天然重试；空页也换域），`WSCN_NEWS_URL` 保留为主域别名。
+- **唤醒卡片按来源显示**（`shared/events/domain/render.py`）：`_render_news_flash` 不再硬编码「财联社快讯」，按 `payload.source` 显示 财联社快讯 / 华尔街见闻 / 同花顺快讯，摘要补 `发布 <published_at>`。
+- 文档：`docs/event-catalog.md`（payload 与触发时机）、`docs/collection-schedule.md`（频率、事件发布、唤醒冷却三行 + 时间轴）、`docs/agent-wake-flow.md` §1.7（唤醒冷却）、`docs/data-source-inventory.md`（资讯源新域 + 坑 20）、`backend/.env.example`。
+- 验证（本 worktree，venv 与 `.env` 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：`pytest tests -q` → **3482 passed, 1 skipped**（skip 是既有的 Windows ACL 用例）。注意本 worktree 没有 `.env`，跑库相关用例要先 `set -a && . /d/projects/ashare-arena/backend/.env && set +a`，否则 `test_token_budget_admin_db.py` 会因空密码认证失败红一片（不是改动引起的）；`ruff check app tests` → **All checks passed!**；`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**；`python -m scripts.check_changelog_monotonic` → **[OK]**。新增用例钉死：落库后逐条发事件（payload 自解释、dedupe_key 形如 `news:<id>`、三源都发）、同一条不重复发、冷却窗口内只叫醒一次且窗口过期后恢复、未配冷却时行为不变、P0 不被冷却吞、wscn 主域失败切旧域、两域都空才 `DataUnavailable`、频率默认值 180s / 冷却 900s。
+- 真机自证（真库 + 真上游，`NoWakeEventStore` 只把「入队叫醒」换成 no-op，避免收盘后真的拉起 5 个 agent CLI）：`market.news_flash` 落库 **51 条**（`fetched=150, written=51, published=51, gaps=[]`），事件表样例 `51642 news:wscn-3206997 | wscn | 我国发布地球大模型引擎SUICE V0.1版 | topics={'level':'1','stocks':[],'sectors':[]}`、`51641 news:ths-5775043 | ths | 东微半导：完成受让慧能泰5.3231%股权…`；紧接第二轮 `written=0 / published=0`，全表 `count(*)=54 = count(distinct dedupe_key)=54`（无重复推送）；wscn 实时拉到 `wscn-3206994 全国信息通信监管工作座谈会在合肥召开`、`wscn-3206991 俄罗斯考虑对来自"不友好国家"的海产品进口征收关税`。
+- **前端只动两行（必须在报告里点明）**：事件 `subject_type="news"` 是新值域，`tests/test_labels_inventory.py` 会拿真库的 `distinct subject_type` 去比前端的 `EVENT_SUBJECT_LABEL`，少一个就红（而且是「别人写进共享真库的脏数据让这个门禁随机红」的老坑，自己再制造一遍不合适）。所以 `frontend/src/lib/labels.ts` 的 `EventSubjectType` union 与 `EVENT_SUBJECT_LABEL` 各加一行 `news: "资讯"`——纯契约同步，无 UI/逻辑改动（消费方 `agent-record-sheet.tsx` 只 `labelOf` 展示）。本片其余一律没碰前端。
+- 未做 / 边界：`catalog.py` 的 `EventLabel("财联社快讯", "财联社快讯落库")` 与前端 `frontend/src/lib/event-catalog.ts:28` 的 label 仍是旧文案（事件类型/名称不变，只是展示名过时，下一片和事件页标签一起改）；冷却阈值之外没有再按板块/重要度过滤（`score>=2` 之类），要不要加看 owner 用一周后的唤醒统计再定。
+
 ### ✅ 已落地：prompt 三层分层 + 按角色组装（item 267-S1，2026-11-27）
 
 - 背景：设计稿 `docs/design/wake-cost-and-dynamic-prompt.md` §2 实测，一次 Claude Code 唤醒的固定地板约 2.6 万 token，靠前缀缓存压到 0.1 倍，**命中的前提是前缀逐字节稳定**；而当前 `who` 段混着 brief / mandate，改一次角色就是一次约 18 万 token 的会话重建（`role.brief` 在必稳段里）。本片把段按「必稳 / 半稳 / 动态」重新归位，不改任何 agent 行为语义。

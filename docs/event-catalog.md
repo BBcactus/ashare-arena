@@ -44,7 +44,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | `market.sector_surge` | 板块异动 | P1 | 板块水位异动 | `{board_code, kind, rank_pct, share_delta}` | 板块轮动打法 | `sector_surge:{board}:{day}` |
 | `market.lhb_publish` | 龙虎榜公布 | P2 | 盘后东财陆续发布并落库（通常 19:20 后） | `{trade_date}` | 研究循环（reflect/research） | `lhb:{day}` |
 | `market.zt_pool_final` | 涨停池定版 | P2 | 15:05 涨停池最终版 | `{trade_date}` | 研究循环 | `zt_final:{day}` |
-| `market.news_flash` | 财联社快讯 | P1 | 财联社快讯落库 | `{news_id, title, topics}` | 订阅该题材的 agent | `news:{news_id}` |
+| `market.news_flash` | 资讯快讯（catalog label 历史名叫「财联社快讯」） | P1 | 三源资讯落库后**逐条**发布（`CollectNews`，只发本轮真正新增；cls/wscn/ths 都发，不按题材过滤） | `{news_id, title, topics, source, published_at, summary}` | 订阅 `market.news_flash` 的 agent（基金经理角色默认订阅） | `news:{news_id}` |
 
 ### risk（风控事件，origin=rule）
 

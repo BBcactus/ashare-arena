@@ -493,8 +493,8 @@ class TemplateAdapter:
 
     async def upsert_news(
         self, items: Sequence[NewsItem], *, ingested_at: datetime
-    ) -> int:
-        """写资讯。返回写入行数；按 (source, external_id) 幂等去重。"""
+    ) -> list[str]:
+        """写资讯。返回真正新写入的 id 列表（已存在的不返回）；按 id 幂等去重。"""
         raise _todo("upsert_news")
 
     # ---- 集合竞价 ------------------------------------------------------------

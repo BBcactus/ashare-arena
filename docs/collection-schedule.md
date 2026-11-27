@@ -166,13 +166,15 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 ## 资讯周期采集（interval · news）
 
-任务名 `news-collect`，`DataScheduler.add_interval_job`，默认每 **20 分钟**一次（`NEWS_INTERVAL_SECONDS`，`NEWS_ENABLED` 可关）。源：**财联社电报 + 华尔街见闻全球 + 同花顺 7×24，三源并发**（`app/marketdata/infrastructure/news_source.py` 的 `ClsNewsAdapter` / `WscnNewsAdapter` / `ThsNewsAdapter`）。
+任务名 `news-collect`，`DataScheduler.add_interval_job`，默认每 **3 分钟**一次（`NEWS_INTERVAL_SECONDS=180`，`NEWS_ENABLED` 可关）。落库后逐条发 `market.news_flash`（item 271，唤醒冷却 `NEWS_WAKE_COOLDOWN_SECONDS=900`）。源：**财联社电报 + 华尔街见闻全球 + 同花顺 7×24，三源并发**（`app/marketdata/infrastructure/news_source.py` 的 `ClsNewsAdapter` / `WscnNewsAdapter` / `ThsNewsAdapter`）。
 
 为什么从单源改成三源：单一源都有盲区——同花顺 7×24 是国内公司新闻但缺快讯级的 A 股题材；财联社 A 股最快、`subjects` 带题材标签，但只有网页端签名接口（`md5(sha1(...))`，算法一换就 `errno=10012`）；华尔街见闻补隔夜外盘与全球宏观，但没有 A 股题材（`sectors` 常为空是预期，不伪造）。三者的失败模式也不同（签名换算法 / 限流 / 改 JSON 字段），**并发拉取 + 单源隔离**后，任一源挂掉都不影响另外两源落库。
 
 | 项 | 取值 | 理由 |
 |---|---|---|
-| 采集频率 | 20 分钟（`NEWS_INTERVAL_SECONDS=1200`） | 三源都不翻页、每页约 50 条 ≈ 覆盖约 2 小时；20 分钟一轮远小于窗口，既不会漏也不会堆 |
+| 采集频率 | 3 分钟（`NEWS_INTERVAL_SECONDS=180`） | 三源都不翻页、每页约 50 条 ≈ 覆盖约 2 小时；**20 分钟太长**——owner 2026-11-27 实损：12:30 的国家队稳市消息到下一轮才可能被看到，agent 踏空（item 271 从 1200 降到 180）。去重靠主键、事件靠 `dedupe_key`，频率提高不会重复推送 |
+| 事件发布 | 每轮把**真正新写入**的资讯逐条发 `market.news_flash`（`{news_id, title, topics, source, published_at, summary}`，`dedupe_key=news:{id}`） | 只落库不发事件 = 订阅了 `market.news_flash` 的 agent 永远收不到资讯（此前就是这样）。三源都发、不按题材过滤：只有 cls 带 A 股题材，wscn 是宏观主源，按题材筛会剪掉宏观消息 |
+| 唤醒冷却 | `NEWS_WAKE_COOLDOWN_SECONDS=900`（15 分钟） | 3 分钟一轮 × 三源 ≈ 1000–1500 条/日，条条叫醒会在开盘两小时吃穿 100 次/日的唤醒预算（超限后 P1 只落库不唤醒、且会挤掉其它 P1）。冷却只压「叫醒」不压「落库」：窗口内事件照发，agent 下次醒来一次读完 |
 | 并发方式 | `CollectNews` 用 `asyncio.gather` 同时拉三源 | 串行只会把最慢一源的延迟叠加三倍；三源互不依赖，没有先后顺序 |
 | 是否只在交易时段 | **否，24×7 全天采** | 资讯的决策价值恰恰在盘前（隔夜公告/宏观）、午休、盘后（业绩/监管）；只采盘中会丢掉「开盘前发生了什么」。三请求成本仍极低，靠主键去重不重复堆 |
 | 各源职责 | `cls`：A 股电报 + 题材（`subjects`，过滤栏目名）与个股（`stock_list`）；`wscn`：海外/宏观/大宗（`related_themes`/`tags`，常空）；`ths`：国内公司新闻（`tags`/`stock`） | 互补而不是互为备份：同一事件谁先报谁落库，展示层再按主源归并 |
@@ -208,7 +210,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 进程 | 周期 | 单实例锁 | 租约心跳 | 职责 |
 |---|---|---|---|---|
 | collector | 30 秒（默认，可配） | 无（单进程 interval 任务 `quote-snapshot`） | — | 采「持仓/在途委托/观察池/配置/强势股」并集：≤200 只 tick + ≤50 只五档，落 `quote_tick` / `quote_book` |
-| news | 20 分钟（默认，可配） | 无（同一调度器 interval 任务 `news-collect`） | — | 同花顺 7×24 快讯，24×7 全天采，去重落 `news` |
+| news | 3 分钟（默认，可配） | 无（同一调度器 interval 任务 `news-collect`） | — | 三源快讯（财联社/华尔街见闻/同花顺），24×7 全天采，去重落 `news` 并发 `market.news_flash` |
 | auction | 每交易日 09:25:05 | 无（同一调度器 daily 任务 `auction-snapshot`） | — | 东财全市场竞价快照，09:25–09:31 窗口内跑一次，落 `auction_daily` |
 | matcher | 3 秒 | 无（扫 `oms_order` 表） | — | 撮合委托队列 |
 | sched | 30 秒 | `pg_try_advisory_lock('v2:sched')` 单实例 | — | agenda 到期→事件→唤醒 |
@@ -223,7 +225,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 09:15–09:25 | 集合竞价 | 竞价采集（旧链路） | 09:25 开盘价确定 |
 | 09:25:05 | 竞价快照 | `auction-snapshot`（daily，东财 clist 全市场） | 09:25–09:31 窗口内跑一次，落 `auction_daily`；09:30 后混入连续竞价就采不到真竞价 |
 | 09:30–11:30 / 13:00–15:00 | 五档盘口 + 现价 | collector（`quote-snapshot`，≤200 只 tick / ≤50 只五档） | 每 30 秒（旧链路为 3 秒，见上节边界） |
-| 24×7（每 20 分钟） | 资讯 | `news-collect`（同花顺 7×24） | 全天采，盘前/盘后公告同样影响决策；不翻页必须定时抓 |
+| 24×7（每 3 分钟） | 资讯 | `news-collect`（三源 7×24） | 全天采，盘前/盘后公告同样影响决策；不翻页必须定时抓 |
 | 15:05 后 | 涨停池（最终版） | 东财 | 15:05 才给当日完整名单 |
 | 盘后当晚 | 龙虎榜 | 东财/交易所 | 陆续发布，通常 19:20 后才稳定 |
 | 16:15 | 池内资金流 | 本库同日四张表聚合（`pool-flow`） | 依赖 15:05 三池 + 15:20 个股资金流 + 15:40 板块资金流 + 16:00 成分 |
