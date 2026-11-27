@@ -389,6 +389,11 @@ class WakeContext:
     #: `max_chars` 半稳段上限、`playbooks` 模板覆盖、`lite` 静默轮档位。空 dict = 用默认
     #: （七段全开、上限 4000），老服务端不回这个键时行为与改造前一致。
     prompt_profile: dict[str, Any] = field(default_factory=dict)
+    #: 唤醒行情快照（item 269-A）：服务端在**认领回执**里预置的五组事实——指数 / 三池 /
+    #: 持仓 / 自选命中 / 关注板块，全部来自库内已落库的采集结果（不打上游）。`None` =
+    #: 开关关闭或取数失败，此时 situation 段一个字都不多，prompt 与改造前逐字节一致。
+    #: 结构见 `app/analysis/domain/wake_snapshot.py` 的 `WakeSnapshot.to_payload()`。
+    quote_snapshot: dict[str, Any] | None = None
 
 
 def is_trader(ctx: WakeContext) -> bool:
@@ -715,6 +720,210 @@ def _event_hint(delta: EventDelta | None) -> str:
     return f"- 自上次唤醒新增 {delta.new} 条事件，用 `event_list` 查"
 
 
+#: 行情快照段的标题（item 269-A）。与「当次授权」同级别：都是 situation 里的强调块。
+QUOTE_SNAPSHOT_TITLE = "**行情快照**"
+
+#: 快照段的字符上限。超了说明有人往这里塞全市场——这一段的目标是「几百 token」，
+#: 到 1KB 就该回去砍字段，而不是让 prompt 变胖（需求 2）。
+QUOTE_SNAPSHOT_MAX_CHARS = 1024
+
+#: 自选命中的触发来源中文标签（与 `app/shared/events/domain/render.py` 同义）
+WATCH_TRIGGER_LABELS: dict[str, str] = {
+    "limit_up": "涨停",
+    "limit_down": "跌停",
+    "custom": "自定义阈值",
+}
+
+
+def _fmt_price(value: Any) -> str:
+    """点位 / 价格：两位小数；拿不到给 `—`（**不写 0**，缺数据不当 0）。"""
+    try:
+        return f"{float(value):.2f}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _fmt_pct(value: Any, *, signed: bool = True) -> str:
+    """比例（`0.0312` = 3.12%）→ `+3.12%`；拿不到给 `—`。
+
+    `RATIO` 列存的是比例不是百分数，展示层统一走这里，别各自 ×100。
+    `signed=False` 用于「炸板率」这类没有方向的比率。
+    """
+    try:
+        return f"{float(value) * 100:{'+' if signed else ''}.2f}%"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _fmt_amount(value: Any, *, signed: bool = False) -> str:
+    """金额：≥1 万用「万」（`12.35万`），否则按元（`+2340.50`）。"""
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    sign = "+" if signed else ""
+    return (
+        f"{amount / 10000:{sign}.2f}万"
+        if abs(amount) >= 10000
+        else f"{amount:{sign}.2f}"
+    )
+
+
+def _fmt_weight(value: Any) -> str:
+    """净值占比（`0.624` → `62.4%`）；拿不到给 `—`。"""
+    try:
+        return f"{float(value) * 100:.1f}%"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _fmt_clock(value: Any) -> str:
+    """ISO 时间串 → `HH:MM`（秒没有信息量，快照只到分钟）。"""
+    text = str(value or "")
+    return text[11:16] if len(text) >= 16 else "—"
+
+
+def _fmt_day(value: Any) -> str:
+    """`2026-11-26` → `11-26`（同年不重复年份，跨年也不会歧义到「哪天」。）"""
+    text = str(value or "")
+    return text[5:10] if len(text) >= 10 else text
+
+
+def _daily_label(items: list[dict[str, Any]]) -> str:
+    """日线类数据（指数 / 板块）的时点：**全部同一个交易日**就只标一次。
+
+    盘中所有指数/板块都是上一交易日的收盘，逐条标 `（11-26 收盘）` 会重复六次，
+    把一段本该几百 token 的块撑成噪声。只有日期不一致（部分缺失/部分旧）时才逐条标。
+    """
+    days = {_fmt_day(item.get("as_of")) for item in items if item.get("stale")}
+    if len(days) == 1:
+        return f"（{next(iter(days))} 收盘）"
+    return ""
+
+
+def _item_mark(item: dict[str, Any], *, grouped: bool) -> str:
+    """单条的时点标记：`grouped=True` 时整组已经标过，这里就不再重复。"""
+    if item.get("price") is None and item.get("change_pct") is None:
+        return "（缺失）"
+    if item.get("stale") and not grouped:
+        return f"（{_fmt_day(item.get('as_of'))} 收盘）"
+    return ""
+
+
+def _quote_snapshot_lines(ctx: WakeContext) -> list[str]:
+    """唤醒行情快照（item 269-A）：agent 醒来零工具调用就能看懂的五行。
+
+    数据由服务端在**认领回执**里从库装配好（`app/analysis/application/wake_snapshot.py`），
+    这里只做渲染——listener 不查库、不打接口。
+
+    `None` / 空壳 = 开关关或取数失败 → 返回空列表，prompt 与改造前逐字节一致
+    （需求 1「关闭时行为与今天一致」、需求 5「降级为无快照段」）。
+    """
+    snapshot = ctx.quote_snapshot
+    if not isinstance(snapshot, dict):
+        return []
+
+    lines: list[str] = []
+
+    indexes = [
+        item for item in (snapshot.get("indexes") or []) if isinstance(item, dict)
+    ]
+    if indexes:
+        label = _daily_label(indexes)
+        parts = [
+            f"{item.get('name') or item.get('key')} {_fmt_price(item.get('price'))} "
+            f"{_fmt_pct(item.get('change_pct'))}"
+            f"{_item_mark(item, grouped=bool(label))}"
+            for item in indexes
+        ]
+        lines.append(f"- 指数{label}：" + " ｜ ".join(parts))
+
+    pools = snapshot.get("pools")
+    if isinstance(pools, dict):
+        text = (
+            f"- 三池：涨停 {_fmt_count(pools.get('limit_up_count'))}"
+            f" / 炸板 {_fmt_count(pools.get('broken_board_count'))}"
+            f" / 跌停 {_fmt_count(pools.get('limit_down_count'))}"
+            f"，炸板率 {_fmt_pct(pools.get('broken_board_rate'), signed=False)}"
+            f"，最高 {_fmt_count(pools.get('max_board'))} 板"
+            f"（{_fmt_clock(pools.get('as_of'))} 拍）"
+        )
+        if pools.get("stale"):
+            text += " **陈旧**"
+        lines.append(text)
+
+    positions = snapshot.get("positions")
+    if isinstance(positions, dict):
+        if not positions.get("count"):
+            # 空仓是事实（查询成功、一只都没有），写出来比留白有用；
+            # 但「查不到」走的是 `positions=None` + `gaps`，两条路不能混。
+            lines.append("- 持仓：空仓")
+        else:
+            text = (
+                f"- 持仓：{_fmt_count(positions.get('count'))} 只，"
+                f"市值 {_fmt_amount(positions.get('market_value'))}，"
+                f"浮盈亏 {_fmt_amount(positions.get('unrealized_pnl'), signed=True)}，"
+                f"占比 {_fmt_weight(positions.get('weight'))}"
+                f"（{_fmt_clock(positions.get('as_of'))} 估值"
+            )
+            text += "，**陈旧**）" if positions.get("stale") else "）"
+            lines.append(text)
+
+    hits = [
+        item for item in (snapshot.get("watch_hits") or []) if isinstance(item, dict)
+    ]
+    if hits:
+        parts = [
+            f"{item.get('name') or item.get('code')}"
+            f"（{WATCH_TRIGGER_LABELS.get(str(item.get('trigger')), item.get('trigger') or '命中')}）"
+            f" {_fmt_pct(item.get('change_pct'))}"
+            for item in hits
+        ]
+        lines.append("- 自选命中：" + " ｜ ".join(parts))
+
+    sectors = [
+        item for item in (snapshot.get("sectors") or []) if isinstance(item, dict)
+    ]
+    if sectors:
+        label = _daily_label(sectors)
+        parts = [
+            f"{item.get('board_name') or item.get('board_code')} "
+            f"{_fmt_pct(item.get('change_pct'))}"
+            f"{_item_mark(item, grouped=bool(label))}"
+            for item in sectors
+        ]
+        lines.append(f"- 板块{label}：" + " ｜ ".join(parts))
+
+    gaps = [str(gap) for gap in (snapshot.get("gaps") or []) if gap]
+    if gaps:
+        # 缺口必须写在段里：agent 要知道「这几个数不是没有，是没采到」，
+        # 否则会把「缺」当成「平静」。
+        lines.append("- 缺口：" + "；".join(gaps))
+
+    if not lines:
+        return []
+    block = [QUOTE_SNAPSHOT_TITLE, *lines]
+    text = "\n".join(block)
+    if len(text) > QUOTE_SNAPSHOT_MAX_CHARS:
+        # 超预算说明有人往快照里塞了全市场：截断并明说，别悄悄变胖。
+        logger.warning(
+            "行情快照段超长（%d 字，上限 %d），已截断", len(text), QUOTE_SNAPSHOT_MAX_CHARS
+        )
+        text = text[: QUOTE_SNAPSHOT_MAX_CHARS - 1] + "…"
+        return text.split("\n")
+    return block
+
+
+def _fmt_count(value: Any) -> str:
+    """计数：整数原样，拿不到给 `—`（不写 0）。"""
+    if value is None:
+        return "—"
+    try:
+        return str(int(value))
+    except (TypeError, ValueError):
+        return "—"
+
+
 def _situation(
     ctx: WakeContext, *, event_delta: EventDelta | None = None, memory_index: str = ""
 ) -> str:
@@ -725,6 +934,12 @@ def _situation(
         f"- 现在：{ctx.now_text or '（见 MCP 工具返回的 as_of，不要凭记忆猜时间）'}",
     ]
     lines.extend(_directive_lines(ctx))
+    # 唤醒行情快照（item 269-A）：放在「指令」之后、「事件增量」之前——先给「现在什么情况」
+    # 的事实，再给「自上次唤醒新增了什么」的增量，agent 读下来是从现状到变化。
+    snapshot_lines = _quote_snapshot_lines(ctx)
+    if snapshot_lines:
+        lines.append("")
+        lines.extend(snapshot_lines)
     lines.append(_event_hint(event_delta))
     if memory_index.strip():
         # 记忆索引进动态段（item 243 S4）：只给标题+每节首行（≤2KB），全文让 agent 用
@@ -847,6 +1062,12 @@ def build_resume_sections(
         f"- 现在：{ctx.now_text or '以 MCP 工具返回的 as_of 为准'}",
     ]
     delta_lines.extend(_directive_lines(ctx))
+    # 续用轮同样预置快照（item 269-A）：快照是「这一刻的盘面」，跨轮不复用，
+    # 上一轮的那份已经过期，必须每轮重发。
+    resume_snapshot_lines = _quote_snapshot_lines(ctx)
+    if resume_snapshot_lines:
+        delta_lines.append("")
+        delta_lines.extend(resume_snapshot_lines)
     delta_lines.append(_event_hint(event_delta))
     if memory_index.strip():
         delta_lines.append("")

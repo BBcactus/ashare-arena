@@ -119,7 +119,11 @@ class Settings(BaseSettings):
     snapshot_max_symbols: int = 200
     snapshot_book_max_symbols: int = 50
     snapshot_symbols: str = ""  # 逗号分隔，额外强制采集的代码
-    # 资讯周期采集（三源并发 → news 表）：源站不翻页，间隔过大会永久丢消息
+    # 唤醒预置行情快照（item 269-A）：打开时认领回执带一段「指数 / 三池 / 持仓 / 自选命中 /
+    # 关注板块」，agent 醒来零工具调用就有数；关闭时 prompt 与改造前逐字节一致。
+    # 数据只从库读（复用上面 quote-snapshot 与 intraday-snapshot 的落库结果），不新增采集。
+    agent_quote_snapshot_enabled: bool = True
+    # 资讯周期采集（同花顺 7×24 → news 表）：源站不翻页，间隔过大会永久丢消息
     news_enabled: bool = True
     news_interval_seconds: float = 180.0  # 3 分钟：单页 50 条只够 2 小时，间隔越大挤掉越多
     news_page_size: int = 50  # 上游单页上限 50

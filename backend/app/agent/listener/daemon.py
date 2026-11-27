@@ -912,6 +912,10 @@ class Listener:
             # 内容与改造前一致（只是 role/playbook 换了位置）。`lite_profile` 是它的
             # `lite` 子项的平铺副本，S4 的静默轮才读，这里不缓存。
             prompt_profile=me.get("prompt_profile") or {},
+            # 唤醒行情快照（item 269-A）：服务端在认领回执里从**库**装配好，listener
+            # 只做渲染。老服务端 / 开关关闭 / 取数失败 → 没有这个键 → None →
+            # prompt 里一个字都不多（与改造前逐字节一致）。
+            quote_snapshot=item.get("quote_snapshot"),
         ), event_delta
 
     async def _merge_directives(self, item: dict[str, Any]) -> dict[str, Any]:
