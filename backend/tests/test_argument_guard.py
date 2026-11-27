@@ -41,6 +41,15 @@ def _walk(routes: Any) -> list[Any]:
 
 #: 每条假响应按 path 固定形状，模拟真实 fact（日期在顶层或最后一根 bar 里）。
 FACTS: dict[str, dict[str, Any]] = {
+    "/api/v1/agent/wake/done": {"session_id": "sess-from-header", "status": "closed"},
+    "/api/v1/notes": {"note_id": 1, "created_at": "2026-11-21T15:05:00+08:00"},
+    "/api/v1/market/quotes": {
+        "items": [
+            {"code": "600000", "name": "浦发银行", "price": "10.00"},
+            {"code": "000001", "name": "平安银行", "price": "11.00"},
+        ],
+        "as_of": "2026-11-21T15:05:00+08:00",
+    },
     "/api/v1/market/minute/600000": {
         "code": "600000",
         "trade_date": "2026-11-21",
@@ -341,6 +350,86 @@ async def test_alias_is_resolved_and_marked(
     assert any("数据实际对应 2026-11-21" in note for note in meta["notes"])
 
 
+#: per-tool 别名（§4 第 7/8/11/12/13 条）：分页三套名字、唤醒同义改写、主键叫法。
+#: 这些别名不能进全局表——`limit` 对不同工具指 `count` 或 `page_size`。
+TOOL_ALIAS_CASES = [
+    (
+        "kline_get",
+        {"code": "600000", "limit": 50},
+        {"params": {"period": "1d", "count": 50, "adjust": "qfq"}},
+        {"limit": "count"},
+    ),
+    (
+        "limit_up_pool_get",
+        {"limit": 30},
+        {"params": {"page": 1, "page_size": 30}},
+        {"limit": "page_size"},
+    ),
+    (
+        "sector_members_get",
+        {"board_code": "BK0475"},
+        {"params": {"page": 1, "page_size": 200}},
+        {"board_code": "code"},
+    ),
+    (
+        "playbook_get",
+        {"playbook_id": "daban"},
+        {"path": "/api/v1/strategy/playbooks/daban"},
+        {"playbook_id": "key"},
+    ),
+    (
+        "role_get",
+        {"role_id": "trader"},
+        {"path": "/api/v1/strategy/roles/trader"},
+        {"role_id": "name"},
+    ),
+    (
+        "watch_cancel",
+        {"watch_item_id": "600000"},
+        {"path": "/api/v1/watchlist/600000", "params": {"source": "agent"}},
+        {"watch_item_id": "code"},
+    ),
+    (
+        "wake_schedule",
+        {"at": "2026-11-28T09:30:00+08:00", "question": "盘前定调"},
+        {
+            "json": {
+                "due_at": "2026-11-28T09:30:00+08:00",
+                "reason": "盘前定调",
+                "kind": "plan",
+            }
+        },
+        {"at": "due_at", "question": "reason"},
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "expected_call", "aliases"), TOOL_ALIAS_CASES
+)
+async def test_per_tool_alias_is_resolved_and_marked(
+    upstream: _Upstream,
+    tool: str,
+    arguments: dict[str, Any],
+    expected_call: dict[str, Any],
+    aliases: dict[str, str],
+) -> None:
+    envelope = _envelope(await _call(tool, arguments))
+    call = upstream.calls[-1]
+    for key, value in expected_call.items():
+        assert call[key] == value
+    assert envelope["meta"]["resolved_aliases"] == aliases
+
+
+async def test_suggest_falls_back_to_difflib(upstream: _Upstream) -> None:
+    """没有登记别名时，unknown 的 suggest 仍要给出最接近的参数名（不能是 null）。"""
+    result = await _call("kline_get", {"code": "600000", "counts": 50})
+    detail = _error_envelope(result)["detail"]
+    assert detail["unknown"] == ["counts"]
+    assert detail["suggest"] == "count"
+    assert upstream.calls == []
+
+
 async def test_conflicting_alias_and_canonical_are_rejected(upstream: _Upstream) -> None:
     result = await _call(
         "minute_get",
@@ -373,6 +462,84 @@ async def test_type_and_kind_same_value_is_deduped(upstream: _Upstream) -> None:
     )
     assert upstream.calls[-1]["params"]["kind"] == "concept"
     assert "resolved_aliases" not in envelope["meta"]
+
+
+# ----------------------------------------------------- 签名放宽（item 274 P0 片 1）
+
+
+async def test_wake_done_session_defaults_to_bound_context(
+    upstream: _Upstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """缺 session_id 时用 bind_request 绑进 ContextVar 的当前会话。"""
+    monkeypatch.setattr(mcp_server, "SESSION_ID", "")
+    token = mcp_server._CTX_SESSION.set("sess-from-header")
+    try:
+        envelope = _envelope(await _call("wake_done", {"outcome": "noop"}))
+    finally:
+        mcp_server._CTX_SESSION.reset(token)
+    call = upstream.calls[-1]
+    assert call["path"] == "/api/v1/agent/wake/done"
+    assert call["json"]["session_id"] == "sess-from-header"
+    assert envelope["fact"] is not None
+
+
+async def test_wake_done_without_any_session_reports_gap(
+    upstream: _Upstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """没有会话上下文且没显式传：给 gap 说明，不要拿空串去打上游。"""
+    monkeypatch.setattr(mcp_server, "SESSION_ID", "")
+    token = mcp_server._CTX_SESSION.set(None)
+    try:
+        envelope = _envelope(await _call("wake_done", {"outcome": "noop"}))
+    finally:
+        mcp_server._CTX_SESSION.reset(token)
+    assert envelope["fact"] is None
+    assert "missing_session" in envelope["gap"]
+    assert upstream.calls == []
+
+
+async def test_note_add_subject_defaults_to_claim_prefix(
+    upstream: _Upstream,
+) -> None:
+    claim = "半导体设备国产替代的订单能见度已经排到明年下半年"
+    envelope = _envelope(
+        await _call("note_add", {"claim": claim, "evidence": "季报", "confidence": 0.6})
+    )
+    call = upstream.calls[-1]
+    assert call["path"] == "/api/v1/notes"
+    assert call["json"]["subject"] == claim[:24]
+    assert envelope["fact"] is not None
+
+
+async def test_quote_get_accepts_comma_separated_codes(
+    upstream: _Upstream,
+) -> None:
+    envelope = _envelope(
+        await _call("quote_get", {"codes": "600000,000001"})
+    )
+    call = upstream.calls[-1]
+    assert call["path"] == "/api/v1/market/quotes"
+    assert call["params"] == {"codes": "600000,000001"}
+    assert [item["code"] for item in envelope["fact"]["items"]] == ["600000", "000001"]
+    assert envelope["fact"]["count"] == 2
+
+
+async def test_quote_get_single_code_keeps_backward_compatible_shape(
+    upstream: _Upstream,
+) -> None:
+    """单只仍返回对象（items[0]）而不是数组，老调用方不用改。"""
+    envelope = _envelope(await _call("quote_get", {"code": "600000"}))
+    assert envelope["fact"]["code"] == "600000"
+    assert "items" not in envelope["fact"]
+
+
+async def test_quote_get_code_and_codes_conflict(upstream: _Upstream) -> None:
+    envelope = _envelope(
+        await _call("quote_get", {"code": "600000", "codes": "000001"})
+    )
+    assert envelope["fact"] is None
+    assert "conflicting_argument" in envelope["gap"]
+    assert upstream.calls == []
 
 
 async def test_type_and_kind_conflict_uses_non_date_code(upstream: _Upstream) -> None:

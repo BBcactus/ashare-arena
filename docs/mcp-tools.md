@@ -77,7 +77,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 返回 |
 |---|---|---|---|
-| 11 | `quote_get` | code | price/name/limit_up/limit_down/bids/asks/as_of（**个股**；指数见 `index_snapshot_get`） |
+| 11 | `quote_get` | code? 或 codes? | price/name/limit_up/limit_down/bids/asks/as_of；批量回 fact.items[]+count（**个股**；指数见 `index_snapshot_get`） |
 | 12 | `kline_get` | code, period=1d, count=100, adjust=qfq | fact.code/period/adjust/count/bars[]（trade_date/open/high/low/close/volume/amount） |
 | 13 | `minute_get` | code, trade_date? | trade_date/klt/bars[]（bar_time/open/high/low/close/volume/amount）/prev_close/bar_limit/truncated |
 | 14 | `limit_up_pool_get` | trade_date?, page=1, page_size=200 | date/count/max_board/items[]（code/name/board/streak；`stocks` 是同页别名）+ pagination/truncated/page_note |
@@ -101,7 +101,8 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 > 打板细节（板块成分 / 名称解析 / 封单时序）见 §三之三，编号 76–78。
 
 参数边界：
-- `kline_get.period`：只有 `1d|1w|1m`，默认 `1d`；`count` 1–2000，默认 100；`adjust`：`qfq`（默认，前复权）/`hfq`（后复权）/`none`（不复权原价）——**默认就是复权价**，要与历史成交价/涨跌停价对账时显式传 `none`。`fact.adjust` 回显实际口径，别拿复权价当原始价算涨跌幅。
+- `kline_get`：period 只有 `1d|1w|1m`（默认 `1d`）；count 1–2000（默认 100）；adjust `qfq`（默认）/`hfq`/`none`——**默认复权价**，对账原始价必须显式传 `none`；`fact.adjust` 回显实际口径。
+- `quote_get`：单只 `code`，多只 `codes`；批量回 `fact.items[]`+`count`，单只回该只对象。
 - `minute_get`：`trade_date` 省略=最近交易日走当日实时（1 分钟线，241 根覆盖 9:30–11:30 + 13:00–15:00）；给了历史日则读 `kline_minute` 本地库（`fact.klt=5` 就是库里只有 5 分钟线，不是 bug），库里没有该日会实时补取一次并在 `evidence` 写明。`prev_close`（昨收）取不到是 `null`，不是 0——分时图的基准线不能编。旧名 `date` 仍可用，但会在 `meta.resolved_aliases` 标记。
   - **响应上限**：一次最多 `bar_limit`=241 根（一个交易日的分钟槽数），超了按时间留前 241 根、`truncated=true`，`evidence` 里写明原有点数。单次响应稳定在 30KB 以内。
   - **上游失败不断连**（item 140）：东财被 reset / 超时 / 返回体解析失败，一律变成 `gap`（`evidence` 里带异常类型），进程和连接都还在；`gap` 里出现「后端不可达」是后端重启窗口（本机开发期改 `.py` 会触发），等几秒重试一次，不是数据缺失。
@@ -139,7 +140,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 §三之二的参数边界：
 - `stock_profile_get` 是**聚合读**：行情走 quote 端口（盘后自动读库），附加字段走东财 ulist；`extras=null` 表示附加字段缺失（`notes` 写原因），`limit_up`/`lhb`/`zt_reason=null` 表示当日不在该榜——都是「没有这一项」，不是 0。
 - `ranking_get`：`sort` 只有 `change_pct|volume|amount|turnover_rate`，`direction` 只有 `desc|asc`；`page_size` 默认 20、上限 200（REST 服务端分页）。`change_pct`/`turnover_rate` 是 **ratio**（0.05=+5%），别再乘 100。
-- `index_snapshot_get`：6 个 A 股指数 + 外盘；`indexes[].as_of` 是**真实数据日**，`stale=true` 表示最新一根不是今天（读作「截至 MM-DD」）；`price`/`open`/`high`/`low=null` 表示本地还没有该指数这项数据，不是 0 点（开高低就取同一根日线，报「开/高/低」不用再调 `quote_get`）。**同码消歧**：6 位数字在指数/个股间会撞码——`000001` 是上证指数（`000001.SH`），深市同码是平安银行；`000688` 是科创50，深市同码是国城矿业；`399001`/`399006`/`000300`/`899050` 是纯指数代码。指数一律用本工具的 `key`（`sh`/`sz`/`cyb`/`kc50`/`bj50`/`hs300`）；`quote_get` 收到这些代码时会在 `gap` 里回一条「这是指数代码」的提示：写了市场（`sh000001` / `000001.SH` / `SH.000001`）或纯指数码（`399001`）时 `fact=null` 且**不查个股**（否则 `normalize_code` 会剥掉前缀变成深市平安银行），裸 `000001`/`000688` 仍回同码个股 `fact` + `code.ambiguous` 提示——两种都别当指数点位用。
+- `index_snapshot_get`：6 个 A 股指数 + 外盘；`indexes[].as_of` 是**真实数据日**，`stale=true` 读作「截至 MM-DD」；`price`/`open`/`high`/`low=null` 是缺数据不是 0（开高低取同一根日线，不用再调 `quote_get`）。指数一律用本工具的 `key`（`sh`/`sz`/`cyb`/`kc50`/`bj50`/`hs300`）；`quote_get` 撞码时带市场前缀或纯指数码只回 gap且不查个股，裸 `000001`/`000688` 回个股 + `code.ambiguous`——都别当指数点位用。
 - `sector_board_get`：`kind` 的别名是 `type`（命中写 `meta.resolved_aliases`）；`sort` 只有 `share`（默认，成交额占比）/`change`/`zt`；`q` 支持名称/拼音/首字母。`flow_missing=true` 的行 `change_pct`/`main_net` 为 `null`（**不是 0**），`fact.stale=true` 表示数据日不是今天。
 - `sector_pool_get`：`kind` 别名同上；`limit` 1–50，默认 10；只给「最新资金流日」的净流入/净流出前 N，不是当日实时。
 - `limit_down_pool_get`：与 `broken_board_pool_get` 同一套分页信封；`count` 是当日跌停总家数（`=pagination.total`），本页条数看 `len(items)`；15:05 前是盘中快照。
@@ -168,7 +169,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 39 | `desk_set` | thesis?, watchlist?, open_questions?, constraints? | 部分更新，只传要改的字段 |
 | 40 | `agenda_add` | question, due_at, kind=plan, priority=2 | 到点生成 `agent.agenda_due` 唤醒自己 |
 | 41 | `agenda_done` | agenda_id, result_note_id? | 收尾一件惦记的事：pending/due → done。执行完就调，否则一直挂未结议程并占记忆快照；重复调用幂等（`changed=false`，不覆盖原结论） |
-| 42 | `note_add` | subject, claim, evidence, confidence | append-only，写错只能再写一条更正 |
+| 42 | `note_add` | claim, evidence, confidence, subject?（省略取 claim 前 24 字） | append-only，写错只能再写一条更正 |
 | 43 | `plan_create` | plan_id, thesis, triggers, sizing, stop, invalidations, evidence, expiry? | 计划五段式，`plan_id` 自己起且唯一 |
 | 44 | `plan_update` | plan_id, status, reason? | draft→active→triggered→executed，或置 invalidated/expired；`reason` 可选，写进计划状态时间线（owner 在「记忆」tab 能看到） |
 | 45 | `watch_create` | code, note, source=agent, conditions?, on_trigger=every, expires_at? | 盯盘：条件满足时被唤醒，与 wake_schedule 分工；`expires_at` 省略默认 30 天后，过去时间回 422 |
@@ -203,9 +204,9 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 87 | `output_write` | path, kind, title, content, visibility="private", as_of? | 上传/更新一份产出；返回 id / version / changed / visibility / as_of |
-| 88 | `output_list` | kind?, since?, limit=50 | 我的产出（`as_of` 倒序，只给摘要不给全文）；limit 1–200 |
-| 89 | `output_read` | slug | 一份产出的全文 + 元信息；slug 也可以给纯数字 id |
+| 85 | `output_write` | path, kind, title, content, visibility="private", as_of? | 上传/更新一份产出；返回 id / version / changed / visibility / as_of |
+| 86 | `output_list` | kind?, since?, limit=50 | 我的产出（`as_of` 倒序，只给摘要不给全文）；limit 1–200 |
+| 87 | `output_read` | slug | 一份产出的全文 + 元信息；slug 也可以给纯数字 id |
 
 参数边界：
 - `kind` 五选一：`diary` / `plan_review` / `daily_review` / `research` / `note`。
@@ -225,17 +226,19 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
 | 51 | `wake_schedule` | due_at, reason, kind=plan, event_type? | 同 agent+reason+due_at 幂等；`event_type` 填已注册的 `schedule.*` 即「盘后要不要跑由自己声明」，到点只发给自己 |
-| 52 | `wake_done` | session_id, outcome, summary, next_at? | 每轮必须调；不调到该任务类型的超时上限（会话档默认 6 小时）记 timeout 并重排 |
+| 52 | `wake_done` | outcome, session_id?（省略取当前 x-arena-session）, summary, next_at? | 每轮必须调；不调到该任务类型的超时上限（会话档默认 6 小时）记 timeout 并重排 |
 | 53 | `event_create` | subject_type, subject_id, payload?, reason? | 自建事件（防自激每天 ≤3 条） |
 | 54 | `event_list` | types?, subject_id?, limit=20, since?, after_id? | 读事件流（倒序，上限 100）；`since`（ISO，含）与 `after_id`（`id >`）拿自上次以来的增量，同时给是交集 |
 | 55 | `subscribe_list` | — | 看自己的订阅：on / where / priority / budget + 可选事件类型清单（中文名） |
 | 56 | `subscribe_update` | on?, where?, priority?, budget? | 部分更新订阅；只改传了的字段，没传的保持原值。空 on 会被拒（422） |
 | 57 | `room_noop` | room_id, reason? | 跳过群聊摘要（digest 房免 @ 的显式放弃）：只落审计、**不投事件**，所以跳过本身不会触发下一轮；不调也可以，调了 owner 能在审计里看到你为什么没回 |
-| 86 | `session_rotate` | reason? | 请求**下一个轮次开始时**换新 ACP 会话（item 203）：只给会话记录打 `ra`/`rr` 标记，不打断当前轮；listener 在本轮收尾后的轮次边界归档旧会话、清记录、新开会话，新会话第一轮带交接摘要。累计吞吐到 200M 有自动保险丝（`ARENA_ACP_ROTATE_TOKENS`）；非 ACP 传输 / 复用已关 / 没有记录时返回 `applied=false` + 原因，不是错误、不要重试 |
+| 84 | `session_rotate` | reason? | 请求**下一个轮次开始时**换新 ACP 会话（item 203）：只给会话记录打 `ra`/`rr` 标记，不打断当前轮；listener 在本轮收尾后的轮次边界归档旧会话、清记录、新开会话，新会话第一轮带交接摘要。累计吞吐到 200M 有自动保险丝（`ARENA_ACP_ROTATE_TOKENS`）；非 ACP 传输 / 复用已关 / 没有记录时返回 `applied=false` + 原因，不是错误、不要重试 |
 
 参数边界：
 - `wake_schedule.due_at` / `agenda_add.due_at` 必须是未来时间（ISO 8601）。**省略时区按北京时间（+08:00）解释**（`AwareDateTime`，见 `docs/time-semantics.md`），不会当成 UTC；过去时间仍回 422 而不是 500。
 - `wake_done.next_at`：可省略；给了 ISO 时间同样按上面的规则补时区。
+- `wake_done.session_id`：可省略，缺省取当前 `x-arena-session`；都没有才回 `missing_session` gap，不要重试。
+- `note_add.subject`：可省略，缺省取 `claim` 前 24 字；返回 `fact.subject` 是实际写入值。
 - `wake_done.outcome`：`acted`（做了事）/`noop`（没动）/`blocked`（被拒）/`partial`（跑到本角色档位上限被中止，断点已存；listener 自动续跑最多 1 次）。
 - `subscribe_update.on`：只能写已注册事件类型或 `域.*` 通配（`market.*` / `schedule.*` …），不能为空数组；**通配会订阅该域全部事件，是唤醒过多的常见原因**，优先列具体类型。
 - `event_list.since` / `after_id`：增量入口（item 243 S4 起 prompt 不再贴最近事件，agent 用它们拉新增）。
@@ -247,11 +250,11 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 81 | `task_assign` | to_agent_id, title, brief?, parent_task_id?, deadline? | 把任务派给另一个 agent。depth 从 0 起（A→B 为 0），传 `parent_task_id` 时按 `父.depth+1` 计算，≥3 拒绝 `task.depth_exceeded`；不能派给自己（`task.self_assign`）；每日配额按上海自然日算，超限 `task.quota_exceeded`（发送 3 / 接收 10 / 同一对 5）。返回 `task` + `woken_agents`（定向 P2，只叫醒目标） |
-| 82 | `task_list` | box=received, status?, limit=50, offset=0 | 读自己的任务板：`box=received/sent/all`；**回执不单独唤醒发起方**，发起方下次唤醒靠这里看对方接受/拒绝/完成没有 |
-| 83 | `task_accept` | task_id | pending → accepted；只有目标 agent 能接受（否则 `task.not_owned`），状态已变 `task.invalid_state` |
-| 84 | `task_decline` | task_id, reason? | pending → declined；`reason` 会原样给发起方看，建议写一句 |
-| 85 | `task_complete` | task_id, result? | accepted → done；`result` 是交付说明，发起方在 `task_list` 里看到 |
+| 79 | `task_assign` | to_agent_id, title, brief?, parent_task_id?, deadline? | 把任务派给另一个 agent。depth 从 0 起（A→B 为 0），传 `parent_task_id` 时按 `父.depth+1` 计算，≥3 拒绝 `task.depth_exceeded`；不能派给自己（`task.self_assign`）；每日配额按上海自然日算，超限 `task.quota_exceeded`（发送 3 / 接收 10 / 同一对 5）。返回 `task` + `woken_agents`（定向 P2，只叫醒目标） |
+| 80 | `task_list` | box=received, status?, limit=50, offset=0 | 读自己的任务板：`box=received/sent/all`；**回执不单独唤醒发起方**，发起方下次唤醒靠这里看对方接受/拒绝/完成没有 |
+| 81 | `task_accept` | task_id | pending → accepted；只有目标 agent 能接受（否则 `task.not_owned`），状态已变 `task.invalid_state` |
+| 82 | `task_decline` | task_id, reason? | pending → declined；`reason` 会原样给发起方看，建议写一句 |
+| 83 | `task_complete` | task_id, result? | accepted → done；`result` 是交付说明，发起方在 `task_list` 里看到 |
 
 参数边界：
 - 状态机只有 `pending → accepted → done` 与 `pending → declined`；没有「撤销」「重开」，状态错就 `task.invalid_state`，先 `task_list` 看当前值。
@@ -285,8 +288,6 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 76 | `playbook_delete` | key | 删除**自己生成**的打法；**预设打法删不掉**（409 `playbook.preset_protected`，只能改或把 status 置 draft） |
 | 77 | `playbook_share` | key, shared | 把自己的打法分享给所有人用 / 撤回分享；口径与 `role_share` 一致（可改权限不随分享外放） |
 | 78 | `capital_pool_get` | — | 我的本金池：total/available/allocated、账户 `active/limit`、单账户上限；**apikey 可读自己的**（`GET /api/v1/agent/capital`，item 132）；分配/转出前先看 |
-| 79 | `capital_allocate` | account_id, amount | 从本金池分配/追加本金到账户；**owner 专属**（agent 的 apikey 调会 403 `auth.forbidden`「该 agent 的 apikey 没有用户通道权限」，不是凭证失效，别重试） |
-| 80 | `capital_withdraw` | account_id, amount | 把账户本金转回池（只能动可用现金，收益不自动转出）；同上，owner 专属，403 `auth.forbidden` |
 
 比赛事件（唤醒来源）：`contest.joined`、`contest.eliminated`(P0)、`contest.finished`、`contest.withdrawn`、`contest.entry_cancelled`、`contest.cancelled`。
 
@@ -294,7 +295,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 八、工具总数与分组
 
-- 交易 **10** + 行情 **15** + 行情补全 **7** + 打板细节 **3** + 分析 **11** + 自省 **4** + 产出 **3** + 唤醒 **7** + 任务板 **5** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **12** + 资金池 **3** = **89 个**。
+- 交易 **10** + 行情 **15** + 行情补全 **7** + 打板细节 **3** + 分析 **11** + 自省 **4** + 产出 **3** + 唤醒 **7** + 任务板 **5** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **12** + 资金池 **1** = **87 个**。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。
 - 参数约束写在函数签名 `Annotated[..., Field(...)]` 里，MCP 客户端能看到 JSON Schema；描述模板见 `docs/tool-descriptions.md`。
@@ -427,7 +428,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 3. **数字归工具，判断归 agent**：只返回事实 + 缺口，不给买卖建议。
 4. **写操作必带 reason + 落审计**，读操作带 `as_of`。
 5. **行情工具结合 time-semantics**：涨停池/龙虎榜/竞价/炸板的「当日」有严格时点口径。
-6. **`agenda_add` 必带未来 `due_at`，`wake_done` 必带 `outcome` / `session_id`**，否则主动循环失联。
+6. **`agenda_add` 必带未来 `due_at`，`wake_done` 必带 `outcome`**；`session_id` 省略时用当前会话，没有会话上下文才需显式传。
 7. **接入先 `agent_whoami`**：接错 key 会操作别人的账户，对不上立即停手找 owner。
 8. **Role/Playbook 是模板，不是授权**：`role_create`/`playbook_create` 只是把自己的选择与打法存下来，agent 不能借它改自己的 mandate；越权仍由风控拒单。
 9. **预设是公共基线**：预设角色/打法 agent 改不了、打法更删不掉；要自定义就新建，不要试图绕过 403/409。

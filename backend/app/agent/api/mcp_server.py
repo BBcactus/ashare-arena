@@ -149,7 +149,7 @@ class ArenaMCPServer(MCPServer):
 server = ArenaMCPServer(
     name="ashare-arena",
     title="A股竞技场",
-    description="A股模拟盘竞技场：身份/交易/行情/分析/唤醒/比赛/策略 85 工具，"
+    description="A股模拟盘竞技场：身份/交易/行情/分析/唤醒/比赛/策略工具，"
     "统一返回 {fact,gap,evidence,as_of}",
     version="1.3.0",
     instructions=(
@@ -661,23 +661,124 @@ def _index_code_gap(stock_name: str | None, index_name: str, index_code: str) ->
     }
 
 
+def _quote_argument_gap(message: str) -> dict[str, Any]:
+    return {
+        "fact": None,
+        "gap": f"[invalid_argument.missing_argument] {message}",
+        "evidence": "MCP 参数校验（未发出上游请求）",
+        "as_of": None,
+    }
+
+
+async def _quote_batch(codes: str) -> dict[str, Any]:
+    """`codes` 批量分支：逐个消歧同码/指数，再一次性打上游 `?codes=`。"""
+    requested = list(
+        dict.fromkeys(part.strip() for part in codes.split(",") if part.strip())
+    )
+    if not requested:
+        return _quote_argument_gap(
+            "codes 为空｜下一步：传逗号分隔的代码，如 codes=600000,000001"
+        )
+    query: list[str] = []
+    redirects: list[str] = []
+    ambiguities: list[str] = []
+    for part in requested:
+        key, market = _split_market_code(part)
+        hint = _INDEX_CODE_DISAMBIGUATION.get(key)
+        if hint is not None:
+            stock_name, index_name, index_code = hint
+            index_market = index_code.rsplit(".", 1)[-1]
+            if stock_name is None or (market is not None and market == index_market):
+                redirects.append(
+                    f"index.code:{key} 是「{index_name}」，指数用 index_snapshot_get"
+                )
+                continue
+            if market is None:
+                ambiguities.append(
+                    f"code.ambiguous:{key} 深市同码是「{stock_name}」，"
+                    f"{index_name}是 {index_code}；本次返回的是个股行情"
+                )
+        query.append(part)
+    if not query:
+        return {
+            "fact": None,
+            "gap": "；".join(redirects + ambiguities),
+            "evidence": "同码消歧（未请求个股行情）",
+            "as_of": None,
+        }
+    try:
+        data = await _request(
+            "GET", "/api/v1/market/quotes", params={"codes": ",".join(query)}
+        )
+        fact = data.get("fact") or {}
+        items = fact.get("items") or []
+        as_of = fact.get("as_of")
+        found = {
+            _split_market_code(str(item.get("code") or item.get("symbol") or ""))[0]
+            for item in items
+            if isinstance(item, dict)
+        }
+        missing = [
+            part for part in query if _split_market_code(part)[0] not in found
+        ]
+        gaps = list(ambiguities)
+        if redirects:
+            gaps.append("；".join(redirects))
+        if missing:
+            gaps.append(
+                f"quote.missing:{','.join(missing)}｜下一步：核对代码（多只逗号分隔），"
+                "不要当成停牌"
+            )
+        if not items:
+            return {
+                "fact": None,
+                "gap": "；".join(gaps) or None,
+                "evidence": "东财批量行情",
+                "as_of": as_of,
+            }
+        return {
+            "fact": {"items": items, "count": len(items), "as_of": as_of},
+            "gap": "；".join(gaps) or None,
+            "evidence": "东财批量行情",
+            "as_of": as_of,
+        }
+    except ArenaError as exc:
+        return _gap(exc)
+
+
 @server.tool(
-    description="个股实时快照：现价/涨跌幅/成交额/换手/五档/涨跌停价。下单前确认价格与涨跌停；"
-    "板块资金流看 sector_flow。盘前为昨收快照，盘中约 3 秒刷新，盘后为收盘快照。"
-    "**这是个股行情，不是指数**，6 位数字在指数/个股间会撞码：000001 深市是平安银行、"
-    "上证指数是 000001.SH；000688 深市是国城矿业、科创50 是 000688.SH；"
-    "399001=深证成指、399006=创业板指、000300=沪深300、899050=北证50 是纯指数代码。"
-    "带市场前缀/后缀的写法（sh000001、000001.SH）同样按指数处理，只回 gap 指路。"
-    f"{_INDEX_CODE_HINT}。"
-    "返回 price/name/limit_up/limit_down/bids/asks；quote.missing 表示源里没有该代码，"
+    description="个股快照；单只 `code`，多只 `codes`（逗号分隔）。"
+    "返回 price/name/limit_up/limit_down/bids/asks；盘前昨收、盘中约 3 秒刷新、盘后收盘。"
+    "多只时 fact.items[] + fact.count；取不到的代码在 gap 里列出，"
     "不要当成停牌。"
+    "**这是个股行情，不是指数**：指数点位/开高低用 index_snapshot_get（撞码表也在那边）；"
+    "板块资金流用 sector_flow_get。"
+    "失败：quote.missing 表示源里没有该代码，核对代码或稍后重试。"
 )
 async def quote_get(
     code: Annotated[
-        str,
-        Field(description="6 位股票代码，如 600000；指数代码请用 index_snapshot_get"),
-    ],
+        str | None,
+        Field(description="单只 6 位股票代码，如 600000；多只用 codes"),
+    ] = None,
+    codes: Annotated[
+        str | None,
+        Field(description="多只代码，逗号分隔，如 600000,000001；单只仍用 code"),
+    ] = None,
 ) -> dict[str, Any]:
+    if code and codes:
+        return {
+            "fact": None,
+            "gap": "[invalid_argument.conflicting_argument] code 与 codes 只能给一个"
+            "｜下一步：单只用 code=600000，多只用 codes=600000,000001",
+            "evidence": "MCP 参数校验（未发出上游请求）",
+            "as_of": None,
+        }
+    if codes is not None:
+        return await _quote_batch(codes)
+    if not code:
+        return _quote_argument_gap(
+            "code 与 codes 都没给｜下一步：单只用 code=600000，多只用 codes=600000,000001"
+        )
     key, market = _split_market_code(code)
     index_hint = _INDEX_CODE_DISAMBIGUATION.get(key)
     if index_hint is not None:
@@ -764,11 +865,13 @@ async def overseas_get(
 
 
 @server.tool(
-    description="K 线。period 只有 1d/1w/1m（默认 1d），count 默认 100、上限 2000。"
+    description="K 线。period 只接受 1d/1w/1m（默认 1d，day/week/month 之类不认），"
+    "count 默认 100、上限 2000（超出按 2000 截断）。"
     "**adjust 决定价格口径，默认 qfq（前复权）**：要原始不复权收盘价必须显式传 "
     "adjust=none（回测/算涨跌停用这个），hfq=后复权。返回 fact.code/period/adjust/count/"
     "bars[]（time/open/high/low/close/volume/amount，价格已按 adjust 处理），"
-    "响应里的 adjust 就是实际用的口径。空 bars 表示该周期无数据，"
+    "响应里的 adjust 就是实际用的口径。code 只收个股/指数代码；板块（BK….）查成分股用 "
+    "sector_members_get。空 bars 表示该周期无数据，"
     "换周期或减少 count，不要换代码硬试。"
 )
 async def kline_get(
@@ -1154,7 +1257,9 @@ async def ranking_get(
     "+ fact.overseas[]。"
     "**change_pct 是 ratio（0.0015=+0.15%）**；as_of 是真实数据日，stale=true 表示最新一根不是今天（按「截至 MM-DD」读）。"
     "price/open/high/low=null 表示该指数本地还没有这一项数据（不是 0），不要当真实价格。"
-    "同码提醒：000001 是上证指数（000001.SH），深市同码的平安银行才用 quote_get。"
+    "同码提醒：000001 是上证指数（000001.SH），深市同码的平安银行才用 quote_get；"
+    "000688 是科创50（000688.SH），深市同码是国城矿业；399001=深证成指、399006=创业板指、"
+    "000300=沪深300、899050=北证50 是纯指数代码，都走本工具（quote_get 只查个股）。"
 )
 async def index_snapshot_get() -> dict[str, Any]:
     try:
@@ -1385,7 +1490,10 @@ async def desk_set(
     description="排一件惦记的事，到点用 agent.agenda_due 唤醒。due_at 必须是未来 ISO（省略时区按"
     "+08:00 北京时间解释）；question 写到点要回答什么；kind=plan|risk|review|research|opportunity，"
     "priority 0 低 / 1 中 / 2 高。与 wake_schedule 分工：这里惦记事，那里只管时间。"
-    "返回 agenda_id/due_at；due_at 已过或超过最远 30 天会 422，改成未来 30 天内的时间。"
+    "何时用：有一件要在未来某时段回答/处理的事（盘前定调、收盘复盘、跟踪催化）；"
+    "只是到点叫醒自己、没有具体问题，用 wake_schedule。"
+    "返回 agenda_id/due_at；失败：due_at 已过或超过最远 30 天 422，改成未来 30 天内的时间；"
+    "question 为空 422，补一句到点要回答什么。"
 )
 async def agenda_add(
     question: Annotated[str, Field(description="到点要回答的问题", min_length=1)],
@@ -1439,18 +1547,23 @@ async def agenda_done(
 
 @server.tool(
     description="写判断（append-only，写入后不能改也不能删）。"
-    "参数：subject 标的或主题；claim 判断了什么；evidence 凭什么（数据/事件）；"
-    "confidence 0~1。何时用：每次形成可复用的判断；写错只能再写一条更正。"
-    "返回：fact.note_id/created_at。失败：confidence 越界 422，改成 0~1。"
+    "参数：claim 判断了什么；evidence 凭什么（数据/事件）；confidence 0~1；"
+    "subject 标的或主题，可省略（省略时取 claim 前 24 字）。"
+    "何时用：每次形成可复用的判断；写错只能再写一条更正。"
+    "返回：fact.note_id/created_at + 实际使用的 subject。"
+    "失败：confidence 越界 422，改成 0~1；claim/evidence 为空 422，补内容后重试。"
 )
 async def note_add(
-    subject: Annotated[str, Field(description="标的代码或主题", min_length=1)],
     claim: Annotated[str, Field(description="判断了什么", min_length=1)],
     evidence: Annotated[str, Field(description="凭什么：数据、事件或推理链")],
     confidence: Annotated[float, Field(description="置信度 0~1", ge=0, le=1)],
+    subject: Annotated[
+        str | None,
+        Field(description="标的代码或主题；省略时取 claim 前 24 字", min_length=1),
+    ] = None,
 ) -> dict[str, Any]:
     body = {
-        "subject": subject,
+        "subject": (subject or "").strip() or claim.strip()[:24],
         "claim": claim,
         "evidence": evidence,
         "confidence": confidence,
@@ -1464,7 +1577,10 @@ async def note_add(
 @server.tool(
     description="建计划（五段式必填）：plan_id 自己起且唯一、thesis、triggers、sizing、stop、"
     "invalidations。下单前必须先有计划；旧计划用 plan_update 改状态，别复用 id 重写。"
-    "返回 plan_id/status=draft；plan_id 重复 409，换 id 或去 plan_update。"
+    "何时用：下单前、或形成一段可执行的交易设想时；只想到点叫醒/记一笔判断用 "
+    "wake_schedule/note_add。"
+    "返回 plan_id/status=draft；失败：plan_id 重复 409（换 id 或去 plan_update），"
+    "五段有缺项 422（按报错补 triggers/sizing/stop/invalidations）。"
 )
 async def plan_create(
     plan_id: Annotated[str, Field(description="自己起的唯一 id", min_length=1)],
@@ -1493,10 +1609,12 @@ async def plan_create(
 
 
 @server.tool(
-    description="改计划状态：draft→active→triggered→executed，或任意状态→invalidated/expired。"
-    "跳步会被拒；触发条件没成立不要提前置 triggered。"
+    description="**只改计划状态，不改正文**：draft→active→triggered→executed，或任意状态→"
+    "invalidated/expired。跳步会被拒；触发条件没成立不要提前置 triggered。"
+    "何时用：论点成立/失效/已执行，需要推进计划状态时；要改 thesis/triggers/sizing/stop 等正文，"
+    "用 plan_create 建一个新 plan_id，不要指望本工具改内容。"
     "改状态时给一句 reason（为什么失效/为什么执行），owner 会在计划时间线上看到。"
-    "返回：fact.plan_id/status。失败：非法迁移 409，先 plan 详情（或按报错）确认当前状态。"
+    "返回：fact.plan_id/status。失败：非法迁移 409，先 plan_list 或按报错确认当前状态再改。"
 )
 async def plan_update(
     plan_id: Annotated[str, Field(description="计划 id")],
@@ -1629,12 +1747,15 @@ async def candidate_get(
 
 @server.tool(
     description="排一次未来唤醒：到点向你投 agent.agenda_due。"
-    "参数：due_at ISO 且必须是未来（省略时区按 +08:00 北京时间解释）；reason 写清到点干什么；kind=plan|risk|review。"
+    "何时用：只想到点叫醒自己、没有具体问题要回答；有事要惦记/要回答用 agenda_add。"
+    "参数：due_at ISO 且必须晚于现在（省略时区按 +08:00 北京时间解释）；reason 写清到点干什么；"
+    "kind=plan|risk|review。"
     "event_type 可选，填 schedule.close / schedule.reflect / schedule.research 等已注册的"
     "schedule.* 事件：到点发的是这条事件，只投给你（盘后要不要跑由你自己声明，系统不替所有"
     "agent 排固定盘后任务）。"
     "幂等：同 agent+reason+due_at 只会排一次；同一 agent 同一天同一分钟的同名 schedule 事件只发一次。"
-    "返回：fact.agenda_id/due_at/event_type。失败：due_at 已过 422，event_type 不在 catalog 422。"
+    "返回：fact.agenda_id/due_at/event_type。失败：due_at 已过/太近 422（必须给未来时间，"
+    "注意 +08:00 时区），event_type 不在 catalog 422（改用已注册的 schedule.* 或省略）。"
 )
 async def wake_schedule(
     due_at: Annotated[str, Field(description="未来时间，ISO 8601")],
@@ -1673,24 +1794,39 @@ async def room_noop(
 
 
 @server.tool(
-    description="收尾（每轮必须调）：session_id + outcome(acted 做了事|noop 没动|blocked 被拒)，"
+    description="收尾（每轮必须调）：outcome(acted 做了事|noop 没动|blocked 被拒)，"
+    "session_id 可省略（缺省=当前唤起的会话，从 x-arena-session 头取；本机 stdio 没绑会话时再显式传），"
     "summary 写下轮需要的上下文，next_at 可排下一次。"
     "不调则按超时分档回收（agent 会话档默认 6 小时，到时记 timeout 并重排）。"
     "token 用量不在这里报：listener 进程退出时带着 CLI 自报的 usage 回写，"
     "所以本工具先关的账是「未计量」，真实用量稍后补上（不用你操心，也别自己编数）。"
-    "返回：fact.session_id/status。失败：session 已关也返回成功（幂等）。"
+    "返回：fact.session_id/status。失败：session 已关也返回成功（幂等）；"
+    "没有会话上下文且没传 session_id 时返回 gap 说明，不要反复重试。"
 )
 async def wake_done(
-    session_id: Annotated[str, Field(description="本轮 session_id")],
     outcome: Annotated[str, Field(description="acted|noop|blocked")],
+    session_id: Annotated[
+        str | None,
+        Field(description="本轮 session_id；省略时取当前 x-arena-session"),
+    ] = None,
     summary: Annotated[str, Field(description="给下一轮自己的上下文")] = "",
     next_at: Annotated[
         str | None,
         Field(description="下次唤醒时间 ISO，可省略；省略时区按 +08:00 解释"),
     ] = None,
 ) -> dict[str, Any]:
+    resolved_session = (session_id or _CTX_SESSION.get() or SESSION_ID or "").strip()
+    if not resolved_session:
+        return {
+            "fact": None,
+            "gap": "[invalid_argument.missing_session] 当前进程没有会话上下文"
+            "（x-arena-session / ARENA_SESSION 都为空）｜下一步：显式传 session_id"
+            "（唤醒消息里带着），或确认 listener 以 HTTP 传输接入",
+            "evidence": "MCP 参数校验（未发出上游请求）",
+            "as_of": None,
+        }
     body = {
-        "session_id": session_id,
+        "session_id": resolved_session,
         "outcome": outcome,
         "summary": summary,
         "next_at": next_at,
@@ -2400,47 +2536,6 @@ async def role_share(
 async def capital_pool_get() -> dict[str, Any]:
     try:
         return await _request("GET", "/api/v1/agent/capital")
-    except ArenaError as exc:
-        return _gap(exc)
-
-
-@server.tool(
-    description="从本金池分配资金到账户。**owner 操作**：apikey 身份会被 403 拒绝"
-    "（资金归 owner 用户，agent 只能读不能挪），收到 403 不要重试，把原因写进结论。"
-    "何时用：owner 明确让你给新账户本金、或追加本金。"
-    "失败：capital.insufficient 池里不够；capital.account_limit 单账户超 100w；"
-    "capital.too_many_accounts 已开满 5 个。"
-)
-async def capital_allocate(
-    account_id: Annotated[int, Field(description="账户 id（整数），来自 capital_pool_get 或 account_query")],
-    amount: Annotated[float, Field(gt=0, description="分配金额（元），正数")],
-) -> dict[str, Any]:
-    try:
-        return await _request(
-            "POST",
-            f"/api/v1/my/accounts/{account_id}/allocate",
-            json={"amount": str(amount)},
-        )
-    except ArenaError as exc:
-        return _gap(exc)
-
-
-@server.tool(
-    description="把账户里的本金转回本金池。**owner 操作**：apikey 身份会被 403 拒绝"
-    "（资金归 owner 用户，agent 只能读不能挪），收到 403 不要重试。"
-    "何时用：owner 明确让你把某账户里不用的本金收回。"
-    "返回转出后池与账户余额。失败：capital.insufficient_cash 账户可用现金不足。"
-)
-async def capital_withdraw(
-    account_id: Annotated[int, Field(description="账户 id（整数），来自 capital_pool_get 或 account_query")],
-    amount: Annotated[float, Field(gt=0, description="转出金额（元），正数")],
-) -> dict[str, Any]:
-    try:
-        return await _request(
-            "POST",
-            f"/api/v1/my/accounts/{account_id}/withdraw",
-            json={"amount": str(amount)},
-        )
     except ArenaError as exc:
         return _gap(exc)
 

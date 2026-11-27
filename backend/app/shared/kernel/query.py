@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import difflib
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import date
 from typing import Annotated, Any
 
@@ -44,10 +44,19 @@ ARGUMENT_SYNONYMS: dict[str, str] = {
 }
 
 
-def suggest_argument(name: str, candidates: Iterable[str]) -> str | None:
-    """给一个写错的参数名找最可能的正确写法（先查别名/同义词，再做近似匹配）。"""
+def suggest_argument(
+    name: str,
+    candidates: Iterable[str],
+    aliases: Mapping[str, str] | None = None,
+) -> str | None:
+    """给一个写错的参数名找最可能的正确写法（先查别名/同义词，再做近似匹配）。
+
+    `aliases` 是调用方自己的 per-tool 别名表：同名参数在不同工具里含义不同
+    （`limit` 对 kline_get 是 `count`，对列表工具是 `page_size`），所以这张表不能
+    塞进全局 `ARGUMENT_ALIASES`。查不到时再走 difflib 近似匹配兜底。
+    """
     candidates = set(candidates)
-    for known in (ARGUMENT_ALIASES, ARGUMENT_SYNONYMS):
+    for known in (aliases or {}, ARGUMENT_ALIASES, ARGUMENT_SYNONYMS):
         target = known.get(name)
         if target and target in candidates:
             return target
