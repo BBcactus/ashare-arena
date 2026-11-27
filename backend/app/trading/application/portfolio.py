@@ -72,12 +72,13 @@ def _account_payload(account: Account, market_value: Decimal) -> dict:
 
 
 def _account_echo(account: Account) -> dict:
-    """账户维度的最小回显：账户 id / 名称 / 来源（personal|contest）/ 比赛 id。"""
+    """账户维度的最小回显：账户 id / 名称 / 来源（personal|contest）/ 比赛 id / 交易规则。"""
     return {
         "account_id": account.id,
         "account_name": account.name,
         "source": account.source,
         "contest_id": account.contest_id,
+        "rules": account.rules.to_payload(),
     }
 
 
@@ -124,13 +125,15 @@ async def list_accounts(
                 "equity": str((account.cash + market_value).quantize(Decimal("0.01"))),
                 "position_count": len(rows),
                 "is_default": account.id == default.id,
+                "rules": account.rules.to_payload(),
             }
         )
     return ok(
         {"items": items, "count": len(items)},
         evidence=(
             "账户为该 agent 全部未撤销绑定；equity=现金+市值（实时行情重估）；"
-            "is_default=不传 account_id 时命中的账户（个人户优先，没有个人户才退到第一条绑定）"
+            "is_default=不传 account_id 时命中的账户（个人户优先，没有个人户才退到第一条绑定）；"
+            "rules=该账户的交易规则（mandate 四档 / 可买板块 / 打法白名单 / 禁买）"
         ),
         gaps=gaps,
         as_of=now_cn(),

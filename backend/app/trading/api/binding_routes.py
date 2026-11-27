@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from app.identity.api.deps import UserDep
 from app.identity.application.users import ListMyAgents
 from app.identity.domain.models import Agent
+from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
@@ -38,6 +39,24 @@ router = APIRouter(
 )
 
 _CENT = Decimal("0.01")
+
+
+async def role_template_of(session, role_name: str | None) -> dict[str, object] | None:
+    """取角色模板作为建户规则的兜底来源（item 275 S3）；未指定角色返回 None。
+
+    角色不存在直接 404，不静默落默认——否则用户以为自己选的角色生效了。
+    """
+    if not role_name:
+        return None
+    catalog = SqlRoleCatalog(session)
+    profile = await catalog.role_profile(role_name)
+    if profile is None:
+        raise NotFound(f"角色模板 {role_name} 不存在", code="account.bad_role")
+    template: dict[str, object] = dict(profile)
+    mandate = await catalog.role_mandate(role_name)
+    if mandate:
+        template["mandate"] = mandate
+    return template
 
 
 class CreateAccountBody(BaseModel):
@@ -102,6 +121,7 @@ def _account_payload(
         "available_cash": float(account.available_cash),
         "archived_at": account.archived_at,
         "archived": account.archived,
+        "rules": account.rules.to_payload(),
     }
     if bound_agent_ids is not None:
         payload["bound_agent_ids"] = bound_agent_ids

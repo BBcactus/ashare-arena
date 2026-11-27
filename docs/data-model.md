@@ -1294,10 +1294,23 @@ forbidden          jsonb             -- 账户级禁买名单，[] = 无
 
 > **账户级规则（item 275）**：mandate 四档 / 板块权限 / 打法白名单 / 禁买从角色下沉到账户，
 > 值对象是 `backend/app/trading/domain/account_rules.py` 的 `AccountRules`。S1（迁移
-> `20261243_rules01`）只加列 + 回填 + 收紧约束，读路径与下单门禁仍走 agent mandate
-> （S2 才切换）。回填优先级：比赛账户 `contest.params` > active 绑定 agent 的四档 >
-> `Settings` 默认；板块缺省 `{main}` 是 fail-closed（规则缺省只能收紧不能放宽）。
+> `20261243_rules01`）加列 + 回填 + 收紧约束；S2 下单门禁已改读 `account.rules`（agent 的
+> mandate 列只是开户模板，运行时不读）；S3 补齐写路径，**新建的账户一定带规则**。
+> 板块缺省 `{main}` 是 fail-closed（规则缺省只能收紧不能放宽）。
 > `numeric(6,4)` 而非 shared 的 `PCT=Numeric(5,4)`：留整数位给显式杠杆配置。
+>
+> **七列的来源 / 写入点（S3）**：
+>
+> | 建户路径 | 四档 | 板块 | 打法 / 禁买 |
+> |---|---|---|---|
+> | 个人户（`POST /my/accounts` → `OpenPersonalAccount`） | 请求 `role_name` 的 `role.mandate` > `Settings` 默认 | 默认 `{main}`（个人户不开放显式板块） | `role.allowed_playbooks` / `role.forbidden`，无则空 |
+> | 管理端建户（`POST /admin/accounts` → `CreateAccount`） | 同上（可选 `role_name`） | 默认 `{main}` | 同上 |
+> | 比赛报名建户（`JoinContest` → `_fund_contest_account`） | `contest.params` 同名键 | `normalize_allowed_boards(params["allow_boards"])`（`"all"` → 四板块；缺省 → `{main}`） | `params["forbidden"]`；`allowed_playbooks` 固定空（赛制暂未定义） |
+> | 分配资金（`AllocateCapital`） | 不传 `rules` 时保留账户现有规则 | 同左 | 同左——分配不会把管理员放开过的板块重置回建户快照 |
+> | 管理端改规则（`PATCH /api/v1/admin/accounts/{id}/rules`） | 传了才改 | 传了才改（`"all"` / 数组 / `[]`） | 传了才改，`[]` = 显式清空 |
+>
+> 比赛账户的规则是**报名时的快照**：已有报名后 `UpdateContest` 禁止再改四档与 `allow_boards`
+> （与「已有报名不能改报名费/初始资金」同口径），赛制 `contest.params` 仍是唯一事实源。
 
 > 比赛账户：一场比赛 × 一个 agent 一个账户（`UNIQUE(contest_id, owner_agent_id) WHERE contest_id IS NOT NULL`），
 > `source='contest'`、`withdrawable_cash` 恒 0、绑定即默认；个人账户查询只取 `contest_id IS NULL`。

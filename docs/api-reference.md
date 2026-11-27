@@ -178,8 +178,9 @@ code_anchor: [backend/app]
 | GET | `/admin/accounts?include_archived=` | 账户列表，含 `contest_id` / `owner_agent_id` / `bound_agent_ids` |
 | GET | `/admin/principals` | 可归属人列表（非 agent） |
 | GET | `/admin/agents` | agent 下拉（id / name / status / principal） |
-| POST | `/admin/accounts` | 开通 `{principal_id, name?, initial_capital?}` |
+| POST | `/admin/accounts` | 开通 `{principal_id, name?, initial_capital?, role_name?}`；`role_name` 把该角色的 mandate / 打法 / 禁买回填成账户规则，板块默认 `{main}` |
 | PATCH | `/admin/accounts/{id}` | 改名 |
+| PATCH | `/admin/accounts/{id}/rules` | 改账户交易规则 `{max_position_pct?, max_gross_pct?, max_daily_loss_pct?, max_trades_per_day?, allowed_boards?, allowed_playbooks?, forbidden?}`；传了才改、没传不动，`allowed_boards` 接受 `"all"` 或板块数组，审计 `admin.account.rules`（before/after） |
 | POST | `/admin/accounts/{id}/archive` · `/unarchive` | 归档 / 恢复 |
 | POST | `/admin/accounts/{id}/bind` | 绑定 agent `{agent_id, is_default?}`；一账户一 agent |
 | DELETE | `/admin/accounts/{id}/bind?agent_id=` | 解绑 |
@@ -195,7 +196,7 @@ code_anchor: [backend/app]
 |---|---|---|
 | GET | `/my/capital` | 我的池：`total_capital` / `available_capital` / `allocated_capital` / `accounts{active,limit}` / `max_account_cash` / `deposit_limits{max_per_request, daily_limit, daily_used, daily_remaining}` |
 | GET | `/my/capital/transfers?limit=` | 池流水（倒序）：`kind` ∈ `allocate` / `withdraw` / `refund` / `admin_grant` / `deposit` |
-| POST | `/my/accounts` | 开户并从池分配 `{name?, amount}` |
+| POST | `/my/accounts` | 开户并从池分配 `{name?, amount, role_name?}`；`role_name` 回填角色 mandate / 打法 / 禁买，板块默认 `{main}` |
 | POST | `/my/accounts/{id}/allocate` | 从池追加到账户 `{amount}` |
 | POST | `/my/accounts/{id}/withdraw` | 从账户转回池 `{amount}` |
 | POST | `/my/capital/deposit` | **owner 自助模拟入账**（见下），只进池，不自动分配到账户 |

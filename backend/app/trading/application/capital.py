@@ -8,12 +8,15 @@
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from typing import Any
 
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.time import now_cn, trade_date_of
+from app.trading.domain.account_rules import AccountRules, build_account_rules
 from app.trading.domain.capital import (
     DEFAULT_USER_CAPITAL,
     MAX_ACCOUNT_CASH,
@@ -73,8 +76,13 @@ class AllocateCapital:
         operator: str = "",
         dedupe_key: str | None = None,
         check_account_limit: bool = False,
+        rules: AccountRules | None = None,
     ) -> tuple[CapitalTransferRecord, Account]:
-        """池 → 账户。`principal_id` 是用户本金 principal。"""
+        """池 → 账户。`principal_id` 是用户本金 principal。
+
+        `rules` 只在显式传时写入（item 275 S3）：分配不覆盖账户已有规则——
+        否则管理员 PATCH 放开板块后，下一次追加本金会把它重置回建户快照。
+        """
         value = _amount(amount)
 
         pool = await EnsureUserCapital(self.repo).execute(
@@ -127,6 +135,7 @@ class AllocateCapital:
             note=note,
             operator=operator or _operator(principal_id),
             dedupe_key=dedupe_key,
+            rules=rules,
         )
         await self.repo.commit()
         return transfer, account
@@ -228,8 +237,14 @@ class OpenPersonalAccount:
         name: str,
         amount: Decimal | str | float,
         dedupe_key: str | None = None,
+        rules_spec: Mapping[str, Any] | None = None,
+        role_template: Mapping[str, Any] | None = None,
     ) -> tuple[Account, CapitalTransferRecord]:
-        """新建个人账户并一次性分配本金。账户归属用户本人 principal。"""
+        """新建个人账户并一次性分配本金。账户归属用户本人 principal。
+
+        `rules_spec` 是请求显式规则，`role_template` 是用户选择的角色模板
+        （`role.mandate` + 打法/禁买）；优先级与缺省见 `build_account_rules`。
+        """
         value = _amount(amount)
         clean_name = (name or "").strip()
         if len(clean_name) > 32:
@@ -264,6 +279,7 @@ class OpenPersonalAccount:
             withdrawable_cash=ZERO,
             source="personal",
             name=clean_name,
+            rules=build_account_rules(explicit=rules_spec, template=role_template),
         )
         account = await self.repo.add_account(account)
         transfer = await _apply_allocation(
@@ -546,7 +562,10 @@ async def _apply_allocation(
     note: str,
     operator: str,
     dedupe_key: str | None,
+    rules: AccountRules | None = None,
 ) -> CapitalTransferRecord:
+    if rules is not None:
+        account.rules = rules
     account.cash = money(account.cash + amount)
     account.initial_capital = money(account.initial_capital + amount)
     account.sync_withdrawable()

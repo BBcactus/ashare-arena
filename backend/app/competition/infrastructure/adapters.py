@@ -5,7 +5,9 @@
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy.exc import IntegrityError
 
@@ -17,6 +19,7 @@ from app.shared.kernel.errors import Conflict
 from app.shared.kernel.time import now_cn, trade_date_of
 from app.trading.application.binding import ArchiveAccount
 from app.trading.application.capital import AllocateCapital, EnsureUserCapital
+from app.trading.domain.account_rules import build_account_rules
 from app.trading.domain.models import (
     ZERO,
     Account,
@@ -73,11 +76,13 @@ class TradingAccountAdapter:
         *,
         agent_id: int | None = None,
         contest_id: int | None = None,
+        rules_spec: Mapping[str, Any] | None = None,
     ) -> int:
         """比赛账户硬隔离：一场比赛一个 agent 一个账户，绝不复用个人账户。
 
         只有带 `contest_id + agent_id` 的调用才建比赛账户；缺归属信息时退化为
         「取 principal 现有账户」，仅为兼容旧调用，JoinContest 必须带全。
+        `rules_spec` 是赛制派生规则，只在**新建**时落快照；复用已有账户不覆盖。
         """
         async with trading_repo_scope() as repo:
             if agent_id is not None and contest_id is not None:
@@ -99,6 +104,7 @@ class TradingAccountAdapter:
                         source="contest",
                         contest_id=contest_id,
                         owner_agent_id=agent_id,
+                        rules=build_account_rules(explicit=rules_spec),
                     )
                 )
                 await self._ensure_binding(
@@ -122,6 +128,7 @@ class TradingAccountAdapter:
                     cash=initial_capital,
                     withdrawable_cash=initial_capital,
                     source="contest",
+                    rules=build_account_rules(explicit=rules_spec),
                 )
             )
             await self._ensure_binding(repo, account.id, agent_id)

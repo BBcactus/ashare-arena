@@ -22,6 +22,7 @@ from app.trading.api.binding_routes import (
     _account_payload,
     _container,
     _owned_account,
+    role_template_of,
 )
 from app.trading.application.capital import (
     AllocateCapital,
@@ -43,6 +44,11 @@ router = APIRouter(
 class OpenAccountBody(BaseModel):
     name: str = Field("", max_length=32, description="账户显示名，留空自动取「账户 #id」")
     amount: Decimal = Field(..., gt=0, description="从本金池分配给该账户的金额")
+    role_name: str | None = Field(
+        None,
+        max_length=64,
+        description="角色模板名；给了就从 role.mandate 回填四档/打法/禁买（item 275）",
+    )
 
 
 class AmountBody(BaseModel):
@@ -278,6 +284,7 @@ async def my_open_account(user: UserDep, request: Request, body: OpenAccountBody
             principal_id=user.principal_id,
             name=body.name,
             amount=body.amount,
+            role_template=await role_template_of(repo.session, body.role_name),
         )
     return api_ok(_account_payload(account, bound_agent_ids=[]))
 

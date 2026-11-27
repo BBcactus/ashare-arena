@@ -412,9 +412,11 @@ async def agent_whoami() -> dict[str, Any]:
     "下单/查持仓/查委托都默认落在同一个「默认户」上；不传 id 列全部户看 is_default 找默认户。"
     "参数：account_id 可选（整数）；省略=列出全部账户。"
     "返回：带 id 时 fact.cash/frozen_cash/available_cash/withdrawable_cash/market_value/equity/"
-    "total_pnl/positions，并回显 account_id/account_name/source（比赛账户 withdrawable_cash 恒 0）；"
+    "total_pnl/positions + rules（账户交易规则：mandate 四档 / allowed_boards 可买板块 / "
+    "allowed_playbooks 打法白名单 / forbidden 禁买），并回显 account_id/account_name/source"
+    "（比赛账户 withdrawable_cash 恒 0）；"
     "不传 id 时 fact.items[]（account_id/name/source=personal|contest/contest_id/cash/equity/"
-    "position_count/is_default），is_default=true 就是不传 account_id 时命中的户。"
+    "position_count/is_default/rules），is_default=true 就是不传 account_id 时命中的户。"
     "失败：account.not_bound 表示还没绑户（或该 account_id 没绑过），找 owner 授权，不要重试下单；"
     "account.not_found 是 id 不对，去掉 account_id 看全部可选值。"
 )

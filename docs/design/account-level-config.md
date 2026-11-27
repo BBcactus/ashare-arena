@@ -330,7 +330,7 @@ account.rules.mandate 有值（迁移回填后恒有）→ 用它
 | `backend/app/identity/api/routes.py` `/agent/me` | 账户优先、回退 agent/role |
 | `backend/app/identity/application/agents.py` | 绑定打法时校验账户白名单（硬拒） |
 | `backend/app/agent/listener/prompt.py` | 板块行 + 打法来源 |
-| `backend/app/agent/api/mcp_server.py` | `account_query` / `account_list` 返回规则字段 |
+| `backend/app/agent/api/mcp_server.py` | `account_query` 返回规则字段（列表分支 `/portfolio/accounts` 同时在 `items[]` 里带 `rules`；MCP 没有独立的 `account_list` 工具） |
 | `backend/alembic/versions/<new>` | 加列 + 回填 + 默认 |
 | `backend/tests/` | 新增账户规则单测、板块闸门单测、迁移回填测试；`prompt_golden.json` 重生成 |
 
@@ -342,8 +342,9 @@ account.rules.mandate 有值（迁移回填后恒有）→ 用它
 - `docs/trading-engine.md`：下单门禁顺序加板块闸门。
 - `docs/account-ledger.md`：账户字段与「规则跟账户走」。
 - `docs/contest-config.md`：赛制参数 → 账户规则快照。
-- `docs/api-reference.md`：`/portfolio/account(s)` 返回规则；管理端改规则路由。
-- `docs/mcp-tools.md`：`account_query` / `account_list` 返回字段。
+- `docs/api-reference.md`：`/portfolio/account(s)` 返回规则；管理端改规则路由
+  `PATCH /api/v1/admin/accounts/{id}/rules`（S3 已落地，`admin.account.rules` 审计）。
+- `docs/mcp-tools.md`：`account_query` 返回字段（含列表分支的 `items[].rules`）。
 - `docs/event-catalog.md`：若新增账户规则变更事件（建议 `account.rules_updated`）。
 - `docs/changelog.md`：顶部追加本片（append-only）。
 
@@ -355,7 +356,7 @@ account.rules.mandate 有值（迁移回填后恒有）→ 用它
 
 ### 8.4 MCP / 对外
 
-- `account_query` / `account_list` 增加 `mandate` / `allowed_boards` / `allowed_playbooks` / `forbidden` 字段（只加不改，老客户端忽略即可）。
+- `account_query` 增加 `mandate` / `allowed_boards` / `allowed_playbooks` / `forbidden` 字段（只加不改，老客户端忽略即可）；单个账户与列表分支都在各自的账户对象里带 `rules`。
 - 下单失败 `risk.mandate.board` 要让 agent 能读懂（detail 带中文板块名 + 允许列表），与现有 mandate 拒单一致。
 
 ---

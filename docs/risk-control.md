@@ -93,6 +93,15 @@ item 275 把这几档从 `role` / `agent` 下沉到 `capital_account`（`docs/de
   只想配黑名单时，脚本单（无 agent / 无打法）照常放行——没有打法就没有越权。
 - **行为变更（发布须知）**：迁移把存量账户 `allowed_boards` 回填为 `{main}`，上线后
   **创业板 / 科创板 / 北交所买入会被 `risk.mandate.board` 拒**，需按账户批量放开。
+- **存量放开入口**：`PATCH /api/v1/admin/accounts/{id}/rules`（权限点 `account:account:write`），
+  body 里 `max_position_pct / max_gross_pct / max_daily_loss_pct / max_trades_per_day /
+  allowed_boards / allowed_playbooks / forbidden` 全部可选——传了就改、没传不动，`[]` 是显式清空。
+  写 `AccountRules` 并落审计 `admin.account.rules`（detail 带 before/after）。这是 S3 之后
+  「一键放开存量账户板块」的唯一入口，不需要直接改库。
+- **新建账户的规则来源（S3）**：个人户 `role_name` 对应角色的 mandate / 打法 / 禁买回填，
+  板块默认 `{main}`；比赛户按 `contest.params`（四档同名键 + `allow_boards` + `forbidden`）
+  在建户时落快照，赛后不再随赛制变动（`UpdateContest` 对已有报名的比赛拒绝改四档/板块）。
+  账户一旦建好，分配资金不会重置规则。
 - **还没做**：`forbidden` 目前只按「打法 key 黑名单」判定，个股 / ST / 次新这类**标的禁买池没有实现**；
   `PulseEngine` 盘中日亏巡检仍按 agent mandate 口径（账户维度的巡检在后续切片）。
 
