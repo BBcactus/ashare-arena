@@ -25,13 +25,9 @@ from app.identity.application.skill_package import build_skill_zip
 BACKEND = Path(__file__).resolve().parents[1]
 SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 
-#: 全量工具数：58 + 资金池 3 + 分享 2（role_share / playbook_share）+ 分时 1（minute_get）
-#: + 议程收尾 1（agenda_done）+ 订阅 2（subscribe_list / subscribe_update）+ 外盘 1（overseas_get）
-#: + 行情补全 7（item 147：个股详情/排行/指数/板块榜/资金池/跌停池/涨停原因）。
-#: + 群聊摘要跳过 1（item 111 S4a：room_noop）。
-#: + 任务板 5（item 111 S5：task_assign/list/accept/decline/complete）。
-#: + 会话轮换 1（item 203：session_rotate）。
-EXPECTED_TOOL_COUNT = 89
+#: 全量工具数。2026-11-27 item 274 P0 移除 capital_allocate / capital_withdraw
+#: （owner 走 REST/用户端，apikey 身份本来永远 403），资金池只留只读 capital_pool_get。
+EXPECTED_TOOL_COUNT = 87
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -94,6 +90,8 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "resolve_code_get": {"q": "东晶电子"},
     "seal_snapshot_get": {"code": "002199"},
     "agenda_done": {"agenda_id": 1},
+    "note_add": {"claim": "缩量回踩", "evidence": "stub", "confidence": 0.5},
+    "wake_done": {"session_id": "test-session", "outcome": "noop"},
     "playbook_update": {"key": "daban"},
     "playbook_delete": {"key": "daban"},
     "role_share": {"name": "自定义低吸", "shared": True},

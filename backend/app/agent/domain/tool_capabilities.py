@@ -82,8 +82,6 @@ STRATEGY_WRITE_TOOLS: frozenset[str] = frozenset(
         "playbook_update",
         "playbook_delete",
         "playbook_share",
-        "capital_allocate",
-        "capital_withdraw",
     }
 )
 

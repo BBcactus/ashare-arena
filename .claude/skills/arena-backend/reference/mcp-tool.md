@@ -1,6 +1,6 @@
 # MCP 工具
 
-> 正文：`docs/tool-descriptions.md`（七段模板）、`docs/mcp-tools.md`（85 工具清单）、
+> 正文：`docs/tool-descriptions.md`（七段模板）、`docs/mcp-tools.md`（全量工具清单，数字以该文档与 `test_mcp_tools_inventory.py` 为准）、
 > `CLAUDE.md` §6「新增 MCP 工具」。本页只写「必须返回什么」。
 
 ## 位置

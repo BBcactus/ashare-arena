@@ -64,7 +64,7 @@ graph TD
 | 撮合引擎 | 下单=入队，成交=异步；matcher 每 3 秒扫队列五档吃单 | `trading-engine.md` |
 | 风控 | 三层（交易所/券商/平台）+ mandate 授权对象 + 日亏损熔断 + kill_switch | `risk-control.md` |
 | 赛制 | 七态状态机 + 审批制报名 + 账户硬隔离 + 结算幂等 | `contest-config.md` |
-| agent 接入 | MCP 远程 Streamable HTTP（85 工具），接入方无需克隆仓库 | `mcp-tools.md` |
+| agent 接入 | MCP 远程 Streamable HTTP（87 工具），接入方无需克隆仓库 | `mcp-tools.md` |
 | ACP 传输 | listener 默认 `transport=auto`：探测到 adapter 就走 ACP，起不来该轮降级 cli 并在 progress 写明原因 | `agent-listener.md` §13.8 |
 
 ## 已实现
