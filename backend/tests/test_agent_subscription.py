@@ -12,7 +12,7 @@ from app.shared.events.application.subscription import (
     UpdateAgentSubscription,
     available_event_types,
 )
-from app.shared.events.domain.catalog import EVENT_SEVERITY
+from app.shared.events.domain.catalog import EVENT_ORIGIN_VALUES, EVENT_SEVERITY
 from app.shared.events.domain.models import WakePolicyRecord
 from app.shared.kernel.errors import InvalidArgument
 
@@ -85,6 +85,23 @@ async def test_get_without_policy_is_empty_not_an_error() -> None:
     assert data["where"] == {}
     assert data["budget"] == {}
     assert data["available_types"]
+
+
+async def test_get_marks_covered_by_from_subscription() -> None:
+    """`covered_by` = 当前订阅里覆盖该 type 的 pattern——通配也算覆盖（前端据此判选中态）。"""
+    store = FakeStore([_policy(subscribe_on=["market.*", "agent.config_changed"])])
+    data = await GetAgentSubscription(store).execute(7)
+    types = {item["type"]: item for item in data["available_types"]}
+
+    assert types["market.limit_up"]["covered_by"] == ["market.*"]
+    assert types["agent.config_changed"]["covered_by"] == ["agent.config_changed"]
+    # 没订阅的事件类型，covered_by 为空
+    assert types["risk.stop_loss"]["covered_by"] == []
+
+
+async def test_get_without_policy_has_empty_covered_by() -> None:
+    data = await GetAgentSubscription(FakeStore()).execute(9)
+    assert all(item["covered_by"] == [] for item in data["available_types"])
 
 
 # ------------------------------------------------------------------ 写
@@ -272,3 +289,16 @@ def test_available_types_is_catalog_order() -> None:
     assert [item["type"] for item in types] == list(EVENT_SEVERITY)
     assert all(item["label"] for item in types)
     assert {item["group"] for item in types} >= {"行情", "风控", "交易", "节律"}
+
+
+def test_available_types_carry_origin_and_default() -> None:
+    """每项带 `origin`（怎么产生的）与 `default`（是否默认订阅）。"""
+    types = {item["type"]: item for item in available_event_types()}
+    assert types["market.limit_up"]["origin"] == "rule"
+    assert types["schedule.open"]["origin"] == "scheduler"
+    assert types["trading.order_filled"]["origin"] == "trading"
+    # default = 该事件被默认订阅覆盖（P0 全订 + market.*/risk.*/schedule.* 等通配）
+    assert types["market.limit_up"]["default"] is True
+    assert types["risk.stop_loss"]["default"] is True
+    assert types["agent.task_status"]["default"] is False
+    assert all(item["origin"] in EVENT_ORIGIN_VALUES for item in types.values())

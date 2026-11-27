@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：事件订阅后端字段（origin/default/covered_by）（item 286-S2，2026-11-28）
+
+- 背景：订阅 tab 需要「一事件一行：中文名 + 说明 + 怎么产生的 + 是否默认 + 选中态」。选中态此前由前端按字面 pattern 复刻匹配，导致「默认订阅的通配（market.*/risk.*/schedule.*）覆盖的事件被显示成未订阅」的 bug。本片把判定收敛到后端。
+- `shared/events/domain/catalog.py`：新增 `EVENT_ORIGIN_VALUES`（rule/scheduler/trading/agent/human/admin/system 值域）与 `EVENT_ORIGINS`（58 个 type 逐条映射，与 `EVENT_SEVERITY` 全集相等，`test_labels_inventory` 强制覆盖不漏）；`origin_of()` 未注册兜底 `system`。
+- `shared/events/domain/defaults.py`（新）：`DEFAULT_SUBSCRIPTIONS` 从 `identity.application.agents` 下移并 `dict.fromkeys` 去重（P0 全订与显式项重叠会在管理端出现两行同 pattern）；`identity.application.agents` 保留 re-export，`CreateAgent` 写库前再兜一次去重。
+- `shared/events/application/subscription.py`：`GROUP_LABELS` 补 `room=群聊`/`budget=成本`；`available_event_types()` 每项加 `origin`/`default`；新增 `with_covered_by(types, patterns)` 后端算 `covered_by`（前端不再复刻 match_type）；`GetAgentSubscription` 与管理端 `GET /agents/{id}/subscriptions` 都补 `covered_by`。
+- 前端 `event-catalog.ts`：`budget.exceeded` group Agent→成本、`room.digest` group 人→群聊（对齐后端分组）。
+- 验证：`pytest tests/test_agent_subscription.py tests/test_labels_inventory.py -q` → 50 passed 1 skipped；`ruff check app tests` → All checks passed；`check_docs` 0/0；无迁移（alembic 仍单头 20261245）。
+
 ### ✅ 已落地：user_prompt 增量块（event_delta + market_stream + owner_notes 哈希门控）（item 273 S3，2026-11-28）
 
 - 背景：S1 冻结了 system 段、S4 给了「行情流可静默」，但 `user_prompt` 的动态段仍是「每轮全量重念」——`situation` 里塞着唤醒来源/触发事件/行情快照/事件计数/记忆索引/当次授权，其中只有「来源/时间/授权」每轮真变。本片把**增量**真正拆出来：`event_delta`（事件增量计数）、`market_stream`（行情流增量）、`owner_notes`（哈希门控），兑现「前缀缓存 + 增量」设计。**只动 `backend/app/agent/listener/{prompt,daemon}.py` + `acp/session_reuse.py`，无迁移 / 无新端点 / 无新事件枚举 / 不动 system 11 段。**

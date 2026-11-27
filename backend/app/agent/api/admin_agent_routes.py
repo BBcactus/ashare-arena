@@ -48,6 +48,7 @@ from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
+from app.shared.events.application.subscription import available_event_types, with_covered_by
 from app.shared.events.domain.budget import BudgetLimits, day_start
 from app.shared.events.domain.usage import UsageSummary
 from app.shared.events.infrastructure.models import Event, RunRecord, WakePolicy, WakeQueue
@@ -626,6 +627,10 @@ async def admin_agent_subscriptions(admin: _AdminDep, agent_id: int):
     数据本来就在详情响应的 `wake_policy` 里；单独一条是为了给「订阅」tab 一个稳定契约
     （详情页字段会随概览页演进，订阅页不该跟着改）。来源判定复用 `DescribeAgentPresets`，
     与 owner 端 `GET /my/agents/{id}/subscription` 同一份口径。
+
+    `available_types` 与 owner 端同源（`shared.events.application.subscription`）——
+    58 个事件的中文名/说明/分组/origin/default 与 `covered_by` 由后端算，前端不再镜像拼，
+    否则「后端加了事件、前端没同步」会出现空窗（item 286-S2）。
     """
     async with session_scope() as session:
         agent = await session.get(AgentRow, agent_id)
@@ -667,6 +672,7 @@ async def admin_agent_subscriptions(admin: _AdminDep, agent_id: int):
             "priority": priority,
             "budget": budget,
             "items": items,
+            "available_types": with_covered_by(available_event_types(), on),
             "default_subscriptions": list(DEFAULT_SUBSCRIPTIONS),
             "role_preset": presets["role_preset"],
             "playbook_preset": presets["playbook_preset"],
