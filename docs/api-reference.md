@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-11-26
+updated: 2026-11-27
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
@@ -291,7 +291,7 @@ agent 身份（MCP `watchlist_get` 在用）与用户身份（网页在用）。
 | 方法 | 路径 | 身份 | 说明 |
 |---|---|---|---|
 | GET | `/watchlist?source=user\|agent` | agent | 该 agent 的自选列表（来源过滤；省略 = 全部） |
-| POST | `/watchlist` | agent | 加自选 `{code, name?, source?, note?, conditions?, on_trigger?, expires_at?}`（重复 / 超 50 只报 409；`conditions` 非法或 `expires_at` 格式非法报 400，`expires_at` 早于当前时间报 **422**，不传则默认 30 天后到期；返回 `fact` 带 `conditions/on_trigger/expires_at` **与创建时快照** `add_price`/`add_change_pct`/`add_quote_at`） |
+| POST | `/watchlist` | agent | 加自选 `{code, name?, source?, note?, conditions?, on_trigger?, expires_at?}`（重复 / 超 50 只报 409；`conditions` 非法或 `expires_at` 格式非法报 400，`expires_at` 早于当前时间报 **422**，不传则默认 30 天后到期；返回 `fact` 带 `target_kind/conditions/on_trigger/expires_at` **与创建时快照** `add_price`/`add_change_pct`/`add_quote_at`） |
 | DELETE | `/watchlist/{code}?source=` | agent | 删自选（`source=agent` 只读，删报 404） |
 | GET | `/my/watchlist?agent_id=&source=` | 用户 | 用户名下**全部 agent** 的自选，每条额外带 `agent_id`/`agent_name`；`agent_id` 传了只返回该 agent（不在名下 → 空列表）；没有 agent → 空列表不报错 |
 
@@ -300,6 +300,14 @@ agent 身份（MCP `watchlist_get` 在用）与用户身份（网页在用）。
 > 三字段由后端在 `POST /watchlist` 时用 `quote_port` 自动快照，**请求体不传**；创建时拿不到行情
 > （源不可用 / 无报价 / 价格 `<= 0`）则三列为 `null`。
 > 「加入后涨跌幅」后端不存：前端用现价与 `add_price` 现算 `(现价 − add_price) / add_price`。
+>
+> **`code` 三类目标**（item 264）：个股 6 位码（`600000`，兼容 `sh600000`/`600000.SH`）、指数短键
+> `sh`/`sz`/`cyb`/`kc50`/`bj50`/`hs300`、全市场涨跌家数 `market`（别名 `breadth`，落库统一成 `market`）。
+> 每条返回带 `target_kind=stock|index|breadth`，前端据此决定是否补 `/market/quotes`。`conditions[].metric`
+> 按目标开词表：个股 `price|change_pct|limit_up|limit_down`（空条件判客观涨跌停）；指数 `price|change_pct`；
+> `market` 为 `advancing_count|declining_count|limit_up_count|limit_down_count|broken_board_count`（值 = 家数）。
+> 指数/广度 `conditions` 必填（没有客观涨跌停可退，漏传报 400）。非个股目标没有创建时行情快照，
+> `add_price`/`add_change_pct`/`add_quote_at` 为 `null`。
 
 ### 对话（chat，前端「对话」栏）
 

@@ -23,10 +23,17 @@ from app.agent.domain.models import (
     WatchSource,
 )
 from app.agent.domain.ports import AgentRepositoryPort, WatchQuotePort
-from app.agent.domain.watch import InvalidWatchCondition, WatchQuote, normalize_conditions
+from app.agent.domain.watch import (
+    InvalidWatchCondition,
+    WatchQuote,
+    WatchTargetKind,
+    normalize_conditions,
+    normalize_watch_target,
+    watch_target_kind,
+    watch_target_name,
+)
 from app.shared.kernel.errors import Conflict, DomainError, InvalidArgument, NotFound
 from app.shared.kernel.time import now_cn, to_beijing_iso, to_utc
-from app.shared.kernel.trading_rules import normalize_code
 
 #: 不传 `expires_at` 时的默认有效期：盘面在换，一个月前的阈值不该继续叫醒人
 DEFAULT_WATCH_EXPIRY_DAYS = 30
@@ -56,6 +63,8 @@ def _item(item: WatchItem) -> dict:
         "id": item.id,
         "code": item.code,
         "name": item.name,
+        # stock / index / breadth：前端据此决定「行情列」还是「家数列」
+        "target_kind": watch_target_kind(item.code).value,
         "source": item.source.value,
         "note": item.note,
         "conditions": list(item.conditions),
@@ -103,9 +112,22 @@ def _expires_at(value: datetime | str | None) -> datetime | None:
         ) from exc
 
 
-def _conditions(value: list[dict] | None) -> list[dict]:
+def _target(code: str) -> tuple[WatchTargetKind, str]:
+    """归一化目标：个股 6 位码 / 指数短键 / 全市场 `market`，非法转 400。"""
+    raw = str(code or "").strip()
+    if not raw:
+        raise InvalidArgument("code 必填")
     try:
-        return normalize_conditions(value)
+        return normalize_watch_target(raw)
+    except InvalidWatchCondition as exc:
+        raise WatchBadRequest(str(exc)) from exc
+
+
+def _conditions(
+    value: list[dict] | None, kind: WatchTargetKind = WatchTargetKind.STOCK
+) -> list[dict]:
+    try:
+        return normalize_conditions(value, kind=kind)
     except InvalidWatchCondition as exc:
         raise WatchBadRequest(str(exc)) from exc
 
@@ -174,13 +196,11 @@ class AddWatch:
         expires_at: datetime | str | None = None,
         now: datetime | None = None,
     ) -> dict:
-        c = normalize_code(code)
-        if not c:
-            raise InvalidArgument("code 必填")
+        kind, c = _target(code)
         if len(note) > 200:
             raise InvalidArgument("备注最多 200 字")
         triggers = _on_trigger(on_trigger)
-        rules = _conditions(conditions)
+        rules = _conditions(conditions, kind)
         moment = to_utc(now) if now is not None else now_cn()
         deadline = _expires_at(expires_at)
         if deadline is None:
@@ -199,12 +219,13 @@ class AddWatch:
         if used >= MAX_WATCH_ITEMS:
             raise Conflict(f"自选已满 {MAX_WATCH_ITEMS} 只，先删一些")
 
-        quote = await self._quote(c)
+        # 指数/广度没有个股行情，建仓快照留空；个股仍记创建时价格
+        quote = await self._quote(c) if kind is WatchTargetKind.STOCK else None
 
         item = await self.repo.create_watch_item(
             agent_id=agent_id,
             code=c,
-            name=name.strip(),
+            name=name.strip() or watch_target_name(c),
             source=source,
             note=note.strip(),
             conditions=rules,
@@ -241,7 +262,7 @@ class RemoveWatch:
     async def execute(
         self, *, agent_id: int, code: str, source: WatchSource | str | None = None
     ) -> dict:
-        c = normalize_code(code)
+        _kind, c = _target(code)
         removed = await self.repo.delete_watch_item(
             agent_id=agent_id, code=c, source=source
         )

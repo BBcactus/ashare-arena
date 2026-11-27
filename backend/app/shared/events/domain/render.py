@@ -45,7 +45,23 @@ _WATCH_METRIC_LABELS: dict[str, str] = {
     "change_pct": "涨幅",
     "limit_up": "涨停价",
     "limit_down": "跌停价",
+    # 全市场涨跌家数（单位：家）
+    "advancing_count": "上涨家数",
+    "declining_count": "下跌家数",
+    "limit_up_count": "涨停家数",
+    "limit_down_count": "跌停家数",
+    "broken_board_count": "炸板家数",
 }
+#: 家数指标：条件值渲染成 `3200 家`，不要按价格补两位小数
+_WATCH_COUNT_METRICS: frozenset[str] = frozenset(
+    {
+        "advancing_count",
+        "declining_count",
+        "limit_up_count",
+        "limit_down_count",
+        "broken_board_count",
+    }
+)
 _WATCH_OP_LABELS: dict[str, str] = {">=": "≥", "<=": "≤", ">": ">", "<": "<"}
 _OUTCOME_LABELS: dict[str, str] = {
     "acted": "有动作",
@@ -204,18 +220,34 @@ def _render_limit_down(payload: dict[str, Any]) -> tuple[str, str]:
 
 def _render_watch_hit(payload: dict[str, Any]) -> tuple[str, str]:
     code, name = _text(payload, "code"), _text(payload, "name")
+    kind = _text(payload, "subject_kind") or "stock"
     trigger = _text(payload, "trigger")
     conditions = _watch_conditions(payload.get("conditions"))
     detail = [_WATCH_TRIGGER_LABELS.get(trigger, trigger)] if trigger else []
     if conditions:
         detail.append(conditions)
+    if kind == "breadth":
+        # 广度目标的标题不写伪代码（code=market），摘要给家数事实
+        metrics = payload.get("metrics")
+        metrics = metrics if isinstance(metrics, dict) else {}
+        summary = _join(
+            f"上涨 {count} 家" if (count := _int(metrics.get("advancing_count"))) is not None else "",
+            f"下跌 {count} 家" if (count := _int(metrics.get("declining_count"))) is not None else "",
+            f"涨停 {count} 家" if (count := _int(metrics.get("limit_up_count"))) is not None else "",
+            f"跌停 {count} 家" if (count := _int(metrics.get("limit_down_count"))) is not None else "",
+            f"炸板 {count} 家" if (count := _int(metrics.get("broken_board_count"))) is not None else "",
+        )
+        return _head("", name, "观察池命中", [item for item in detail if item]), clip(
+            summary, SUMMARY_MAX
+        )
+    # 指数/个股：行情代码有意义；指数摘要仍是点位 + 涨幅
     summary = _join(
         f"现价 {_price(payload.get('price'))} 元" if payload.get("price") is not None else "",
         f"涨幅 {_percent(payload.get('change_pct'))}" if payload.get("change_pct") is not None else "",
     )
-    return _head(code, name, "观察池命中", [item for item in detail if item]), clip(
-        summary, SUMMARY_MAX
-    )
+    return _head(
+        code if kind == "stock" else "", name, "观察池命中", [item for item in detail if item]
+    ), clip(summary, SUMMARY_MAX)
 
 
 def _watch_conditions(raw: Any) -> str:
@@ -231,11 +263,13 @@ def _watch_conditions(raw: Any) -> str:
         label = _WATCH_METRIC_LABELS.get(metric, metric)
         if not label or not op:
             continue
-        value = (
-            _percent(condition.get("value"))
-            if metric == "change_pct"
-            else _price(condition.get("value"))
-        )
+        if metric in _WATCH_COUNT_METRICS:
+            count = _int(condition.get("value"))
+            value = f"{count} 家" if count is not None else ""
+        elif metric == "change_pct":
+            value = _percent(condition.get("value"))
+        else:
+            value = _price(condition.get("value"))
         if value:
             parts.append(f"{label}{op}{value}")
     return clip("、".join(parts), SUMMARY_MAX)

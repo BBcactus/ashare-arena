@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：指数 / 全市场涨跌家数异动订阅（item 264，2026-11-27）
+
+- 背景：事件目录里没有任何「指数 / 涨跌家数」异动，agent 一旦关掉订阅就只能干等；自选条件也只能盯个股。owner 要求「xx 指数上涨 x%」这类条件可自定义，让 agent 像人一样偶尔看盘时能主动发现异动。
+- **复用而非新造事件**：命中继续投 `market.watch_hit`（已有 `target_agent_id` 定向、`dedupe_key` 防自激、`on_trigger=once` 自过期语义），payload 增加 `subject_kind=stock|index|breadth` 与 `metrics`（命中时的指标快照）；**不新增事件类型**，事件目录只补语义，避免同义事件。
+- **目标写法**（`backend/app/agent/domain/watch.py`）：`WatchItem.code` 从「个股 6 位码」扩为三类——个股（兼容 `sh600000`/`600000.SH`）、指数短键 `sh|sz|cyb|kc50|bj50|hs300`（复用 `INDEX_LABELS` 同口径）、`market`（别名 `breadth`，落库统一 `market`）。新增 `WatchTargetKind`、`normalize_watch_target`、`watch_target_kind`、`watch_target_name`；metric 词表按目标分：个股四项不变、指数 `price|change_pct`、广度 `advancing_count|declining_count|limit_up_count|limit_down_count|broken_board_count`（值 = 家数）。指数 / 广度没有「客观涨跌停」可退，`conditions` 必填（空条件直接 400，否则每次评估都会命中）；`WatchSubject` 统一承载个股 / 指数 / 广度，`evaluate_watch` 保留原语义并委托 `evaluate_subject`。
+- **广度数据（新用例，不开新上游）**：`backend/app/marketdata/application/breadth.py` 的 `GetMarketBreadth` 复用 `LocalSectorFlowAdapter`（`load_reference` + `fetch_ticks`，即 sector-flow 全市场逐只快照）现算上涨 / 下跌 / 平盘家数；涨停 / 跌停 / 炸板家数复用 `GetZtPool`/`GetZbPool`/`GetDtPool` 计数（不调 `GetEmotion`，因为它还会算昨涨停溢价、对 30s 评估太重）。结果带 `coverage{requested,quoted,failed_batches}`，取不到写 `gap` 不当 0；进程内 60s 缓存，盘后最多 1 次/分钟的全市场抓取。
+- **评估器接线**：`EvaluateWatches` 增加可选 `indexes`/`breadth` 端口（默认 `None`，旧测试与旧装配不受影响），按目标类型分桶：个股走原 `WatchQuotePort`，指数一次性取 `GetIndexSnapshot`（`stale=true` / `price<=0` 不判定，`as_of` 用评估时刻），广度取一次 `GetMarketBreadth`；缺端口 / 缺快照 / 行情超过 300s 分别记 `watch.index:*` / `watch.breadth:*` gap。`main.py` 装配 `MarketWatchIndexAdapter` / `MarketWatchBreadthAdapter`（`backend/app/agent/infrastructure/watch_subjects.py`）。
+- **写入与展示**：`AddWatch`/`RemoveWatch` 走 `normalize_watch_target`，列表每条新增 `target_kind`；非个股不取创建时行情快照（`add_price`/`add_change_pct`/`add_quote_at` 为 `null`），名字缺省自动补「上证指数 / 全市场」等。`render.py` 补五类家数标签，广度标题不写伪代码、摘要给家数事实，指数标题不写 `sh`。MCP `watch_create` 描述同步目标写法、metric 词表与「指数/广度 conditions 必填」。前端自选表单尚未暴露指数 / 广度入口（下一片）。
+- 文档：`docs/event-catalog.md`（watch_hit 段落与清单行补 `subject_kind`/`metrics` 与指数/广度语义）、`docs/api-reference.md`（三类 `code`、按目标分 metric、`target_kind` 返回字段）、`docs/glossary.md`（新增「涨跌家数（市场广度）」并更新 watch 词表）、`docs/roadmap.md` item #1。无迁移（沿用 `watch_item.conditions` jsonb）。
+- 验证（本 worktree，`DATABASE_URL` 取自主 checkout `backend/.env`）：`pytest tests/ -q` → **3430 passed, 1 skipped, 16 warnings in 69.68s**；`ruff check app tests` → **All checks passed!**（`ruff check .` 仍有 62 条仓库既有的 scripts/alembic 告警，与本次改动无关）；`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**。新增 `backend/tests/test_watch_subjects.py` **40 条**（目标归一化、按目标校验 metric、指数/广度 AND 命中与缺数据不判、评估器 `subject_kind`/`metrics`/定向去重/gap、AddWatch 落库与拒绝、三种渲染）与 `backend/tests/test_market_breadth.py` **5 条**（涨跌平计数、三池只数、coverage、60s 缓存、上游缺失写 gap 不当 0）。
+- 未做 / 边界：前端自选表单的指数 / 涨跌家数入口与 metric 选项；广度统计依赖 sector_live 全市场快照（上游整批失败时本轮不判定，已有 60s 缓存与 gap）；指数历史涨跌幅仍是当日口径（不做分钟级阈值窗口）。
+
 ### ✅ 已落地：指数代码带市场前缀不再被查成同码个股（item 263 回归，2026-11-27）
 
 - 现象（owner）：`/chat` 里 agent alpha 13:16 的大盘播报，「上证 3551.26 +2.14%」这条下面挂了一张「000001 平安银行 12.26」的行情卡，读起来是指数名渲染错。**正文本身是对的**（`index_snapshot_get` 给的六指数全对），错的是卡。
@@ -18,6 +30,7 @@ code_anchor: []
 - 修复：`mcp_server.py` 新增 `_split_market_code`（认 `sh000001` / `000001.SH` / `SH.000001` / `sz000001`）与 `_index_code_gap`：**市场写成指数所在市场**或纯指数码时返回 `fact=null` + `gap=index.code:<指数代码>`（附 `index_snapshot_get` 的 `key`），不查个股；`sz000001` / `sh600000` 这类写明个股市场的正常查、不加歧义提示；裸 `000001`/`000688` 保留 item 238 契约（个股 fact + `code.ambiguous`）。`runner.py` 出卡层兜底：信封 `gap` 以 `code.ambiguous:` / `index.code:` 开头时不出行情卡（卡片只有一个名字，写不下消歧提示），`_parse_envelope` 改为返回 `{fact, gap}`。
 - 验证（本 worktree）：`pytest tests/test_mcp_tools_inventory.py tests/test_listener.py tests/test_turn_stream.py -q` → **183 passed**；`ruff check` 改动四个文件 → **All checks passed!**。新增回归用例：`tests/test_mcp_tools_inventory.py` 四条（`sh000001`/`SH.000001`/`000001.SH`/`sh.000001` 恒不查个股 + 纯指数码带市场 + `sh600000`/`sz000001` 正常查个股），`tests/test_listener.py` 一条（歧义 gap 不出卡）。
 - 未做：线上 8700 跑的是主 checkout 的旧代码，**没重启**（盘中不动），改动要等收盘合并后重启才在 live 生效；`normalize_code` 本身仍会剥市场前缀（交易链路依赖这个语义，没动），只在 MCP 入口做指数识别。
+
 
 ### ✅ 已落地：角色描述注入 prompt「你是谁」段（2026-11-27）
 

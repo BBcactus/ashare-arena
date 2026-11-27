@@ -24,6 +24,7 @@ from app.marketdata.application.board_history import (
     GetSealSeries,
     GetSectorWater,
 )
+from app.marketdata.application.breadth import GetMarketBreadth
 from app.marketdata.application.collect_daily_kline import CollectDailyKline
 from app.marketdata.application.emotion import GetEmotion
 from app.marketdata.application.get_minute import GetMinuteBars
@@ -349,6 +350,13 @@ class MarketDataContainer:
             self.sector_live, interval_seconds=s.sector_live_interval_seconds
         )
         self.reconcile_sector_flow = ReconcileSectorFlow(self.sector_live)
+        # 全市场涨跌家数：复用 sector_live 的全市场逐只快照 + 三池只数（60s 进程内缓存）
+        self.get_market_breadth = GetMarketBreadth(
+            self.sector_live,
+            self.get_zt_pool,
+            self.get_zb_pool,
+            self.get_dt_pool,
+        )
         self.get_sector_flow = GetSectorFlow(
             self.snapshot_port, fallback=self.sina, local=self.sector_live
         )

@@ -2,7 +2,7 @@
 title: 事件类型目录
 aliases: [Event Catalog, 事件目录]
 status: stable
-updated: 2026-11-24
+updated: 2026-11-27
 tags: [doc/spec, domain/shared, domain/events]
 code_anchor: [backend/app/shared/events/domain/catalog.py]
 ---
@@ -25,6 +25,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 - **合并**：P1/P2 同类事件，若该 agent 已有一条同类型的未认领唤醒，则只落事件不再入队（`has_pending_wake`）；P0 永不合并。agent 醒来读事件流即可看到这一批全部事件。
 - **生产者**：`market.*` / `risk.*` 的事实判定由盘中巡检（`app/system/domain/pulse_rules.py`，`POST /system/pulse`）产出，`origin=rule`；被它唤醒的会话 `access=held`（连续竞价内可限量自主下单，受 mandate + 每日笔数；集合竞价与非交易时段不能下单）。
 - **watch 事件**：`market.watch_hit` 由 watch 评估器（`app/agent/application/watch_evaluator.py`，`main.py` 的 `watch-evaluate` 周期任务，默认 30s）产出，`origin=rule`。评估**两类来源**：`source=agent` 的观察池（agent 自己声明）与 `source=user` 的自选（用户在前端建的提醒，阈值由用户给，命中同样定向唤醒该条自选所属 agent）。判定：`conditions[]` 非空按阈值（AND，`Decimal` 比较）发 `trigger=custom`；为空时按客观涨跌停（`price >= limit_up` / `price <= limit_down`）判定。`expires_at` 已过的不评估；`on_trigger=once` 命中即把 `expires_at` 置为命中时刻（不另存状态）。payload 带 `target_agent_id`，只唤醒该 watch 的 owner；`conditions` 是命中时的**条件快照**，事件能自解释「凭什么算异动」；dedupe 按 `agent_id + watch_item_id + code + 方向 + 交易日`，同一 agent 同一代码的多条不同阈值不会互相压掉；只在连续竞价时段评估，行情 `as_of` 超过 300 秒视为过期（记 `gap`，不判定）。
+  **目标不限于个股**（item 264）：`code` 取指数短键（`sh`/`sz`/`cyb`/`kc50`/`bj50`/`hs300`）时按 `GetIndexSnapshot` 判定，metric 只开 `price`/`change_pct`；取 `market`（别名 `breadth`）时按全市场涨跌家数判定，metric 为 `advancing_count`/`declining_count`/`limit_up_count`/`limit_down_count`/`broken_board_count`（家数来自全市场 quote 快照现算，涨停/跌停/炸板家数复用三池）。指数与广度没有「客观涨跌停」可退，`conditions` 必填（空条件永不触发）；payload 用 `subject_kind=stock|index|breadth` 区分，`metrics` 带命中时的指标快照（广度即五类家数）。指数快照的 `as_of` 用评估时刻，`stale=true` 不判定；广度取不到记 `gap` 不判定。
 - **紧急停止**：`system.kill_switch` 由人工翻转开关时投出（置位与解除各一条，`origin=human:{actor}`，dedupe `kill:{ts}` 保证同一时刻只投一次），载荷 `{enabled, by, reason, hint}`。重复点同一个方向不投（`changed=false`）。
 - **投递收敛（账户隔离）**：`trading.*` / `risk.*` 事件的 `payload` 带 `account_id` 时，只投给**绑定了该账户**的 agent（`AccountAudiencePort.agents_for_account`，只算状态为 `active` 的 agent、且绑定未被撤销）；账户没绑 agent 或查不到 → 事件只落 `event` 表，不入任何唤醒队列。**没带 `account_id` 或不是数字 → 回落广播**（保守退化，不静默丢唤醒）。`market.*` / `system.*` 不受此约束。细则见 `agent-bridge.md` §4。
 - **投递收敛（agent 隔离）**：`agent.*` 事件的 `payload` 带 `agent_id` 时，只投给那个 agent（议程到点只该叫醒议程的主人）；没带 / 不是数字 → 回落广播。读侧同口径：agent 读 `GET /events` 只看到自己的 `agent.*` 事件与所有人共有的市场/交易/风控事件，读不到别人的 `agent.deleted` / `agent.unbound`。
@@ -39,7 +40,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | `market.limit_up` | 涨停 | P1 | 涨停池新增 | `{code, first_limit_time, limit_days, seal_amount}` | 打板/接力打法 | `limit_up:{code}:{day}` |
 | `market.break_board` | 炸板 | P0 | 封板后炸开 | `{code, break_time, open_times, seal_amount}` | 持有该股/关注的 agent | `break_board:{code}:{day}:{open_times}` |
 | `market.limit_down` | 跌停 | P1 | 跌停池新增 | `{code, limit_down_time}` | 持有该股的 agent | `limit_down:{code}:{day}` |
-| `market.watch_hit` | 观察池命中 | P1 | 观察池 / 自选标的命中涨跌停或自定义阈值 | `{watch_item_id, agent_id, target_agent_id, code, name, trigger, price, change_pct, conditions, as_of, triggered_at}` | 该 watch 的 owner（定向） | `watch_hit:{agent}:{watch_item}:{code}:{day}:{trigger}` |
+| `market.watch_hit` | 观察池命中 | P1 | 观察池 / 自选的个股、指数、全市场涨跌家数命中自定义阈值（个股空条件时判客观涨跌停） | `{watch_item_id, agent_id, target_agent_id, subject_kind, code, name, trigger, price, change_pct, metrics, conditions, as_of, triggered_at}` | 该 watch 的 owner（定向） | `watch_hit:{agent}:{watch_item}:{code}:{day}:{trigger}` |
 | `market.sector_surge` | 板块异动 | P1 | 板块水位异动 | `{board_code, kind, rank_pct, share_delta}` | 板块轮动打法 | `sector_surge:{board}:{day}` |
 | `market.lhb_publish` | 龙虎榜公布 | P2 | 盘后东财陆续发布并落库（通常 19:20 后） | `{trade_date}` | 研究循环（reflect/research） | `lhb:{day}` |
 | `market.zt_pool_final` | 涨停池定版 | P2 | 15:05 涨停池最终版 | `{trade_date}` | 研究循环 | `zt_final:{day}` |
