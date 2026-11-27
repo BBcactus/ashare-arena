@@ -29,6 +29,7 @@ from app.shared.infra.models import ConfigEntry
 from app.shared.kernel.errors import NotFound
 from app.shared.kernel.time import CN_TZ, MARKET_CLOSE, combine_cn, now_utc, to_utc
 from app.shared.kernel.trading_rules import Side
+from app.trading.domain.account_rules import AccountRules, normalize_allowed_boards
 from app.trading.domain.breaker import Breaker, BreakerKind, BreakerStatus
 from app.trading.domain.capital import (
     CapitalPoolRow,
@@ -45,6 +46,7 @@ from app.trading.domain.kill_switch import (
     from_value,
     to_value,
 )
+from app.trading.domain.mandate import MandateLimits
 from app.trading.domain.models import (
     Account,
     AccountBinding,
@@ -101,6 +103,42 @@ def _breaker(row: RiskBreaker) -> Breaker:
     )
 
 
+def _account_rules(row: CapitalAccount) -> AccountRules:
+    """行 → 账户规则值对象。
+
+    S1 迁移前的旧行 / 刚加列时的 NULL：按缺省规则兜底（板块 `{main}`，fail-closed）。
+    `MandateLimits` 自己有区间校验，列里存了非法值会当场炸，不静默放过。
+    """
+    fallback = AccountRules.default()
+    return AccountRules(
+        mandate=MandateLimits(
+            max_position_pct=(
+                row.max_position_pct
+                if row.max_position_pct is not None
+                else fallback.mandate.max_position_pct
+            ),
+            max_gross_pct=(
+                row.max_gross_pct
+                if row.max_gross_pct is not None
+                else fallback.mandate.max_gross_pct
+            ),
+            max_daily_loss_pct=(
+                row.max_daily_loss_pct
+                if row.max_daily_loss_pct is not None
+                else fallback.mandate.max_daily_loss_pct
+            ),
+            max_trades_per_day=(
+                row.max_trades_per_day
+                if row.max_trades_per_day is not None
+                else fallback.mandate.max_trades_per_day
+            ),
+        ),
+        allowed_boards=normalize_allowed_boards(row.allowed_boards),
+        allowed_playbooks=tuple(row.allowed_playbooks or ()),
+        forbidden=tuple(row.forbidden or ()),
+    )
+
+
 def _account(row: CapitalAccount) -> Account:
     return Account(
         id=row.id,
@@ -117,6 +155,7 @@ def _account(row: CapitalAccount) -> Account:
         archived_at=row.archived_at,
         contest_id=row.contest_id,
         owner_agent_id=row.owner_agent_id,
+        rules=_account_rules(row),
     )
 
 
@@ -442,8 +481,18 @@ class SqlTradingRepository:
             row.day_start_equity = account.day_start_equity
         if account.day_start_date is not None:
             row.day_start_date = account.day_start_date
+        # 账户规则整组回写：`Account.rules` 恒有值（缺省规则兜底），不会写成 NULL
+        rules = account.rules
+        row.max_position_pct = rules.mandate.max_position_pct
+        row.max_gross_pct = rules.mandate.max_gross_pct
+        row.max_daily_loss_pct = rules.mandate.max_daily_loss_pct
+        row.max_trades_per_day = rules.mandate.max_trades_per_day
+        row.allowed_boards = rules.board_values()
+        row.allowed_playbooks = list(rules.allowed_playbooks)
+        row.forbidden = list(rules.forbidden)
 
     async def add_account(self, account: Account) -> Account:
+        rules = account.rules
         row = CapitalAccount(
             principal_id=account.principal_id,
             name=account.name or "",
@@ -457,6 +506,13 @@ class SqlTradingRepository:
             day_start_date=account.day_start_date,
             contest_id=account.contest_id,
             owner_agent_id=account.owner_agent_id,
+            max_position_pct=rules.mandate.max_position_pct,
+            max_gross_pct=rules.mandate.max_gross_pct,
+            max_daily_loss_pct=rules.mandate.max_daily_loss_pct,
+            max_trades_per_day=rules.mandate.max_trades_per_day,
+            allowed_boards=rules.board_values(),
+            allowed_playbooks=list(rules.allowed_playbooks),
+            forbidden=list(rules.forbidden),
         )
         self.session.add(row)
         await self.session.flush()

@@ -1281,7 +1281,21 @@ day_start_date  date        NULL     -- 基准所属交易日
 archived_at     timestamptz NULL     -- 归档时间；NULL=可用
 contest_id      bigint NULL          -- 非空 = 比赛账户（硬隔离）
 owner_agent_id  bigint NULL          -- 比赛账户归属 agent
+max_position_pct   numeric(6,4)      -- 账户级单票上限（item 275，默认 0.20）
+max_gross_pct      numeric(6,4)      -- 账户级总仓上限（默认 1.00）
+max_daily_loss_pct numeric(6,4)      -- 账户级单日亏损熔断线（默认 0.03）
+max_trades_per_day integer           -- 账户级单日笔数上限（默认 5）
+allowed_boards     text[]            -- 允许买入的板块，默认 {main}（fail-closed）
+allowed_playbooks  jsonb             -- 允许的打法 slug 数组，[] = 不限
+forbidden          jsonb             -- 账户级禁买名单，[] = 无
 ```
+
+> **账户级规则（item 275）**：mandate 四档 / 板块权限 / 打法白名单 / 禁买从角色下沉到账户，
+> 值对象是 `backend/app/trading/domain/account_rules.py` 的 `AccountRules`。S1（迁移
+> `20261243_rules01`）只加列 + 回填 + 收紧约束，读路径与下单门禁仍走 agent mandate
+> （S2 才切换）。回填优先级：比赛账户 `contest.params` > active 绑定 agent 的四档 >
+> `Settings` 默认；板块缺省 `{main}` 是 fail-closed（规则缺省只能收紧不能放宽）。
+> `numeric(6,4)` 而非 shared 的 `PCT=Numeric(5,4)`：留整数位给显式杠杆配置。
 
 > 比赛账户：一场比赛 × 一个 agent 一个账户（`UNIQUE(contest_id, owner_agent_id) WHERE contest_id IS NOT NULL`），
 > `source='contest'`、`withdrawable_cash` 恒 0、绑定即默认；个人账户查询只取 `contest_id IS NULL`。
