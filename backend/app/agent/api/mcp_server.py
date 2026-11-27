@@ -181,6 +181,16 @@ server = ArenaMCPServer(
 )
 
 
+def registered_tools() -> list[Any]:
+    """注册工具全集（不按身份过滤）。
+
+    后台「工具」页要展示「这个 agent 能看见哪些 / owner 配置面还差哪些」，需要先拿到
+    全集再按能力切分；`tools/list` 本身是按调用者身份过滤过的，不能拿来当全集。
+    测试也用它直读（避免再摸 `server._tool_manager` 的私有属性）。
+    """
+    return server._tool_manager.list_tools()
+
+
 class ArenaError(Exception):
     """后端拒绝/不可达：转成 gap 回给 agent，不抛栈。"""
 

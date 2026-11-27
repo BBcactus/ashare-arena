@@ -21,23 +21,29 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
 from app.agent.application.admin_agent_ops import (
+    CapabilitiesChange,
     RevokeAgentApiKey,
+    UpdateAgentCapabilities,
     UpdateAgentMandate,
     UpdateAgentStatus,
 )
 from app.agent.application.admin_binding import KEEP, UpdateAgentBinding
+from app.agent.domain.tool_capabilities import capability_of, visible_tool_names
 from app.agent.infrastructure.admin_agent_repository import SqlAdminAgentRepository
 from app.agent.infrastructure.admin_binding_repository import SqlAgentBindingRepository
 from app.agent.infrastructure.models import AgendaItem, Desk, Note, Plan
 from app.competition.infrastructure.models import Contest, ContestEntry
 from app.core.config import settings
 from app.identity.api.admin_deps import require_admin
+from app.identity.application.agents import DEFAULT_SUBSCRIPTIONS
 from app.identity.application.presence import ONLINE_TTL_SECONDS, is_online
+from app.identity.application.preset_subscriptions import DescribeAgentPresets
 from app.identity.domain.admin import AdminPrincipal
 from app.identity.domain.models import ApiKey, Mandate
 from app.identity.infrastructure.models import Agent as AgentRow
 from app.identity.infrastructure.models import AgentPlaybookLink as AgentPlaybookLinkRow
 from app.identity.infrastructure.models import UserAccount as UserAccountRow
+from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
@@ -47,6 +53,11 @@ from app.shared.events.infrastructure.models import Event, RunRecord, WakePolicy
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import AuditLog
+from app.shared.kernel.capabilities import (
+    CAP_STRATEGY_CONFIG,
+    effective_capabilities,
+    has_explicit_capability,
+)
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pagination import attach_pagination, page_fact
@@ -490,6 +501,222 @@ async def admin_update_agent_binding(
             "agent_id": after.agent_id,
             "role": after.role,
             "playbook_id": after.playbook_id,
+        }
+    )
+
+
+def _first_line(description: str | None) -> str:
+    """工具描述是一段给模型看的长文本；列表里只留第一行做副标题。"""
+    for line in (description or "").splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def _tool_item(tool: Any) -> dict[str, str]:
+    return {
+        "name": tool.name,
+        "description": _first_line(getattr(tool, "description", None)),
+        "capability": capability_of(tool.name),
+    }
+
+
+def split_tools(
+    tools: list[dict[str, str]],
+    capabilities: list[str],
+    trading_enabled: bool,
+) -> dict[str, list[dict[str, str]]]:
+    """把工具全集切成「可见 / owner 配置面未开 / 其它不可见」三栏。
+
+    纯函数，便于单测：可见判定只走 `visible_tool_names`（与 MCP `tools/list` 同一口径），
+    「为何不可见」只是给后台加的人话分类，不参与权限判断。
+    """
+    visible_names = set(
+        visible_tool_names(
+            [tool["name"] for tool in tools], capabilities, trading_enabled
+        )
+    )
+    visible = [tool for tool in tools if tool["name"] in visible_names]
+    locked = [
+        tool
+        for tool in tools
+        if tool["name"] not in visible_names
+        and tool["capability"] == CAP_STRATEGY_CONFIG
+    ]
+    hidden = [
+        tool
+        for tool in tools
+        if tool["name"] not in visible_names
+        and tool["capability"] != CAP_STRATEGY_CONFIG
+    ]
+    return {"visible": visible, "locked": locked, "hidden": hidden}
+
+
+@router.get("/agents/{agent_id}/tools")
+async def admin_agent_tools(admin: _AdminDep, agent_id: int):
+    """这个 agent 的可见工具清单（item 274 片5）。
+
+    口径与 MCP `tools/list` 完全一致（`visible_tool_names` + 同一份有效能力），只是
+    这里把「没看见的」也列出来，并按原因分成两类给后台两栏展示：
+
+    - `locked`：owner 配置面（`strategy.config`）没开——后台的开关就是给这一栏用的；
+    - `hidden`：其它不可见（非交易角色的下单工具、缺 `strategy.*` 的策略工具），
+      属于角色配置问题，不在本页改。
+
+    不调 MCP 的 `/agent/me`：后台要的是「按库里当前状态算」，不是「按某个 apikey 算」。
+    """
+    # 延迟导入：mcp_server 模块会拉起全部工具模块，模块级导入会和 api 层成环。
+    from app.agent.api.mcp_server import registered_tools
+
+    async with session_scope() as session:
+        agent = await session.get(AgentRow, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        gate = await SqlRoleCatalog(session).role_gate(agent.role)
+        role = agent.role
+        raw_override = agent.capabilities_override
+        override = (
+            [str(item) for item in raw_override]
+            if isinstance(raw_override, list)
+            else None
+        )
+
+    role_capabilities = list(gate.capabilities) if gate is not None else ["*"]
+    trading_enabled = gate.trading_enabled if gate is not None else True
+    capabilities = effective_capabilities(tuple(role_capabilities), override)
+    tools = [_tool_item(tool) for tool in registered_tools()]
+    groups = split_tools(tools, list(capabilities), trading_enabled)
+    visible = groups["visible"]
+    locked = groups["locked"]
+    hidden = groups["hidden"]
+    return api_ok(
+        {
+            "agent_id": agent_id,
+            "role": role,
+            "trading_enabled": trading_enabled,
+            "role_capabilities": role_capabilities,
+            "capabilities": list(capabilities),
+            "capabilities_source": "agent" if override is not None else "role",
+            "capabilities_override": override,
+            "strategy_config_enabled": has_explicit_capability(
+                list(capabilities), CAP_STRATEGY_CONFIG
+            ),
+            "counts": {
+                "registered": len(tools),
+                "visible": len(visible),
+                "locked": len(locked),
+                "hidden": len(hidden),
+            },
+            "visible": visible,
+            "locked": locked,
+            "hidden": hidden,
+        }
+    )
+
+
+class AdminAgentCapabilitiesBody(BaseModel):
+    """整份能力集替换；`null` = 删除覆盖、回到跟随角色。
+
+    与 `PATCH /agents/{id}` 一样要求「显式传」：把 null 当默认值会让「漏传字段」
+    静默清掉一个 agent 的覆盖，这类事故比多一个 400 难查得多。
+    """
+
+    capabilities_override: list[str] | None = Field(
+        default=None, description="整份能力集；null = 跟随角色"
+    )
+
+
+@router.patch("/agents/{agent_id}/capabilities")
+async def admin_agent_capabilities(
+    agent_id: int, body: AdminAgentCapabilitiesBody, admin: _AdminWriteDep
+):
+    """只给**单个 agent** 覆盖能力（item 274 片5），不影响同角色的其它 agent。"""
+    if "capabilities_override" not in body.model_fields_set:
+        raise InvalidArgument(
+            "要显式传 capabilities_override；null 表示回到跟随角色",
+            code="agent.capabilities_required",
+        )
+    async with session_scope() as session:
+        change: CapabilitiesChange = await UpdateAgentCapabilities(
+            SqlAdminAgentRepository(session)
+        ).execute(agent_id, body.capabilities_override)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.agent.capabilities",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                result="success",
+                detail={
+                    "before": change.before,
+                    "after": change.after,
+                    "changed": change.changed,
+                },
+            ),
+        )
+    return api_ok(
+        {
+            "agent_id": change.agent_id,
+            "capabilities_override": change.after,
+            "changed": change.changed,
+        }
+    )
+
+
+@router.get("/agents/{agent_id}/subscriptions")
+async def admin_agent_subscriptions(admin: _AdminDep, agent_id: int):
+    """结构化订阅：唤醒策略的 on/where/priority/budget + 每个模式的来源与是否默认。
+
+    数据本来就在详情响应的 `wake_policy` 里；单独一条是为了给「订阅」tab 一个稳定契约
+    （详情页字段会随概览页演进，订阅页不该跟着改）。来源判定复用 `DescribeAgentPresets`，
+    与 owner 端 `GET /my/agents/{id}/subscription` 同一份口径。
+    """
+    async with session_scope() as session:
+        agent = await session.get(AgentRow, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        policy = await session.get(WakePolicy, agent_id)
+        role, playbook_id = agent.role, agent.playbook_id
+        on = [str(item) for item in (policy.subscribe_on or [])] if policy else []
+        where = dict(policy.subscribe_where or {}) if policy else {}
+        priority = int(policy.priority) if policy and policy.priority is not None else None
+        budget = dict(policy.budget or {}) if policy else {}
+        presets = await DescribeAgentPresets(SqlRoleCatalog(session)).execute(
+            role=role, playbook_id=playbook_id, on=on
+        )
+
+    sources = presets["sources"]
+    items = []
+    for pattern in on:
+        if pattern in sources.get("role", []):
+            source = "role"
+        elif pattern in sources.get("playbook", []):
+            source = "playbook"
+        else:
+            source = "manual"
+        items.append(
+            {
+                "pattern": pattern,
+                "source": source,
+                "default": pattern in DEFAULT_SUBSCRIPTIONS,
+            }
+        )
+    return api_ok(
+        {
+            "agent_id": agent_id,
+            "role": role,
+            "playbook_id": playbook_id,
+            "on": on,
+            "where": where,
+            "priority": priority,
+            "budget": budget,
+            "items": items,
+            "default_subscriptions": list(DEFAULT_SUBSCRIPTIONS),
+            "role_preset": presets["role_preset"],
+            "playbook_preset": presets["playbook_preset"],
+            "suggested_subscriptions": presets["suggested_subscriptions"],
         }
     )
 

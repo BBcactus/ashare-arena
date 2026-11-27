@@ -109,13 +109,19 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261243_rules01"], heads
+    assert heads == ["20261244_agentcaps01"], heads
 
 
 def test_account_rules_sits_on_sector_flow_tick() -> None:
     """item 275 S1：capital_account 加账户级规则 7 列，挂在链尾（water01 之后，只加列）。"""
     revisions, _ = _chain()
     assert revisions["20261243_rules01"] == "20261242_water01"
+
+
+def test_agent_capabilities_override_sits_on_account_rules() -> None:
+    """item 274 片5：agent 加能力覆盖列，挂在链尾（rules01 之后，只加一列）。"""
+    revisions, _ = _chain()
+    assert revisions["20261244_agentcaps01"] == "20261243_rules01"
 
 
 def test_context_session_id_sits_on_watch_price() -> None:

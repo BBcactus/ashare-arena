@@ -127,6 +127,9 @@ class Agent:
     owner_user_id: int | None = None  # 归属用户（principal kind=user）；NULL=平台公共 agent
     #: **主打法**：prompt 拼装 / 预设订阅 / 风控读的就是这一个（`agent.playbook_id`）。
     playbook_id: int | None = None
+    #: agent 级能力覆盖（item 274 片5）：None = 跟随角色的 capabilities；
+    #: 非 None 时整份替换角色能力，用于只给单个 agent 开通 owner 配置面。
+    capabilities_override: tuple[str, ...] | None = None
     #: 附加打法（`agent_playbook_link`）：只作参考清单，不参与 prompt 与风控判定。
     #: 主打法永远不会出现在这里（服务层归一，见 `UpdateAgentProfile`）。
     additional_playbook_ids: tuple[int, ...] = ()

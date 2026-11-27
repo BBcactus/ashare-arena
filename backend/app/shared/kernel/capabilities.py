@@ -66,6 +66,20 @@ def can_trade(capabilities: Sequence[str], trading_enabled: bool) -> bool:
     return trading_enabled and has_capability(capabilities, CAP_TRADING_WRITE)
 
 
+def effective_capabilities(
+    role_capabilities: Sequence[str], override: Sequence[str] | None
+) -> tuple[str, ...]:
+    """agent 级覆盖优先于角色能力（item 274 片5）。
+
+    `override is None` = 跟随角色（历史行为，含角色被删时调用方兜底的 `["*"]`）；
+    `override == []` = 显式「什么都不给」，与 None 区分开——空列表是配置，不是缺省。
+    覆盖是**整份替换**而不是并入：并入会让 owner 没法只给一个 agent 减能力。
+    """
+    if override is not None:
+        return tuple(str(item) for item in override)
+    return tuple(role_capabilities)
+
+
 __all__ = [
     "CAPABILITIES",
     "CAPABILITIES_NOT_IMPLIED_BY_ALL",
@@ -77,6 +91,7 @@ __all__ = [
     "CAP_STRATEGY_WRITE",
     "CAP_TRADING_WRITE",
     "can_trade",
+    "effective_capabilities",
     "has_capability",
     "has_explicit_capability",
 ]

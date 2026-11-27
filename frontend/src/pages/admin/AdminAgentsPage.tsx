@@ -9,6 +9,8 @@ import { Badge } from "@/components/ui/badge";
 import { Markdown } from "@/components/ui/markdown";
 import { AgentRecordSheet, RecordField, RecordSection, formatRecordTime, durationText } from "@/components/agents/agent-record-sheet";
 import { AdminAgentMemoryTab } from "@/pages/admin/AdminAgentMemoryTab";
+import { AdminAgentSubscriptionsTab } from "@/pages/admin/AdminAgentSubscriptionsTab";
+import { AdminAgentToolsTab } from "@/pages/admin/AdminAgentToolsTab";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import {
@@ -85,7 +87,7 @@ import {
 } from "@/lib/format";
 import { formatBeijingTime } from "@/lib/time";
 import { cacheHitRate } from "@/lib/agent-usage";
-import { EVENT_TYPES, eventTypeDescription, eventTypeGroup, eventTypeLabel } from "@/lib/event-catalog";
+import { eventTypeLabel } from "@/lib/event-catalog";
 import {
   ACCESS_LEVEL_LABEL,
   AGENT_DELETED_LABEL,
@@ -551,14 +553,6 @@ function OverviewTab({
   detail: AdminAgentDetail;
   playbookName: Map<number, string>;
 }) {
-  const groups = [...new Set([
-    ...EVENT_TYPES.map((event) => event.group),
-    ...detail.wake_policy.on.map(eventTypeGroup),
-  ])].map((group) => ({
-    group,
-    events: detail.wake_policy.on.filter((event) => eventTypeGroup(event) === group),
-  })).filter(({ events }) => events.length > 0);
-
   return (
     <div className="space-y-4 text-sm">
       <div className="grid grid-cols-2 gap-x-6">
@@ -613,51 +607,6 @@ function OverviewTab({
           <Field label="总仓上限" value={formatRatioPct(detail.mandate.max_gross_pct)} />
           <Field label="单日亏损线" value={formatRatioPct(detail.mandate.max_daily_loss_pct)} />
           <Field label="单日笔数" value={detail.mandate.max_trades_per_day} />
-        </div>
-      </div>
-      <Separator />
-      <div>
-        <div className="mb-2 font-medium">唤醒订阅</div>
-        {detail.wake_policy.on.length ? (
-          <div className="space-y-3">
-            {groups.map(({ group, events }) => (
-              <section key={group} className="space-y-1.5">
-                <div className="text-xs text-muted-foreground">{group}</div>
-                <div className="flex flex-wrap gap-1.5">
-                  {events.map((event) => (
-                    <Badge
-                      key={event}
-                      variant="secondary"
-                    className="max-w-full flex-wrap gap-1 py-1 font-normal"
-                      title={eventTypeDescription(event) || event}
-                    >
-                      <span>{eventTypeLabel(event)}</span>
-                      <span className="break-all font-mono text-[10px] text-muted-foreground">{event}</span>
-                    </Badge>
-                  ))}
-                </div>
-              </section>
-            ))}
-          </div>
-        ) : (
-          <span className="text-muted-foreground">未配置</span>
-        )}
-        <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted-foreground">
-          <span>优先级 <span className="font-mono text-foreground">{detail.wake_policy.priority ?? "—"}</span></span>
-          {Object.entries(detail.wake_policy.budget).map(([key, value]) => (
-            <span key={key}>
-              {({ max_wakes_per_day: "每日唤醒上限", max_tokens_per_day: "每日 Token 上限", quiet_hours: "静默时段", coalesce_ms: "事件合并窗口" } as Record<string, string>)[key] ?? key}
-              {" "}<span className="font-mono text-foreground">
-                {key === "quiet_hours" && Array.isArray(value)
-                  ? `${String(value[0]).padStart(2, "0")}:00–${String(value[1]).padStart(2, "0")}:00`
-                  : key === "coalesce_ms" && typeof value === "number"
-                    ? `${value / 1000} 秒`
-                    : typeof value === "object" && value !== null
-                      ? JSON.stringify(value)
-                      : String(value)}
-              </span>
-            </span>
-          ))}
         </div>
       </div>
     </div>
@@ -1147,7 +1096,18 @@ function DisableDialog({
   );
 }
 
-const AGENT_DETAIL_TABS = ["overview", "mandate", "apikeys", "runs", "cost", "context", "memory", "audit"] as const;
+const AGENT_DETAIL_TABS = [
+  "overview",
+  "mandate",
+  "tools",
+  "subscriptions",
+  "apikeys",
+  "runs",
+  "cost",
+  "context",
+  "memory",
+  "audit",
+] as const;
 
 export function AdminAgentDetailPage() {
   const { agentId: rawAgentId } = useParams();
@@ -1212,6 +1172,8 @@ export function AdminAgentDetailPage() {
           <TabsList className="h-auto flex-wrap justify-start">
             <TabsTrigger value="overview">概览</TabsTrigger>
             <TabsTrigger value="mandate">风控</TabsTrigger>
+            <TabsTrigger value="tools">工具</TabsTrigger>
+            <TabsTrigger value="subscriptions">订阅</TabsTrigger>
             <TabsTrigger value="apikeys">凭据</TabsTrigger>
             <TabsTrigger value="runs">运行账</TabsTrigger>
             <TabsTrigger value="cost">成本</TabsTrigger>
@@ -1225,6 +1187,12 @@ export function AdminAgentDetailPage() {
             </TabsContent>
             <TabsContent value="mandate" className="mt-0">
               <MandateTab key={detail.data.id} detail={detail.data} />
+            </TabsContent>
+            <TabsContent value="tools" className="mt-0">
+              <AdminAgentToolsTab agentId={detail.data.id} />
+            </TabsContent>
+            <TabsContent value="subscriptions" className="mt-0">
+              <AdminAgentSubscriptionsTab agentId={detail.data.id} />
             </TabsContent>
             <TabsContent value="apikeys" className="mt-0">
               <ApiKeysTab agentId={detail.data.id} />

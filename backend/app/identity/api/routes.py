@@ -44,6 +44,7 @@ from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.base_url import public_base
+from app.shared.kernel.capabilities import effective_capabilities
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import to_beijing_iso
@@ -372,6 +373,11 @@ async def me(identity: AgentIdentityDep):
         # 下一轮唤醒即生效。
         allow_web = await is_web_allowed(session)
 
+    # 角色能力 + agent 级覆盖（item 274 片5）：覆盖非 NULL 时整份替换角色能力，
+    # 让后台能只给一个 agent 开通 strategy.config，不影响同角色的其他 agent。
+    role_capabilities = gate.capabilities if gate is not None else ("*",)
+    capabilities = effective_capabilities(role_capabilities, agent.capabilities_override)
+
     def _ref(playbook_id: int | None) -> dict[str, object] | None:
         if playbook_id is None:
             return None
@@ -410,7 +416,17 @@ async def me(identity: AgentIdentityDep):
             # ---- 角色闸门（item 111 / S2，只加字段，不改老键语义）
             "role_kind": gate.kind if gate is not None else "trading",
             "trading_enabled": gate.trading_enabled if gate is not None else True,
-            "capabilities": list(gate.capabilities) if gate is not None else ["*"],
+            "capabilities": list(capabilities),
+            # 覆盖来源：`agent` = 后台单独开通，`role` = 跟随角色。工具清单过滤读的都是
+            # 上面的 `capabilities`，这两个键只给前端/排障看。
+            "capabilities_source": (
+                "agent" if agent.capabilities_override is not None else "role"
+            ),
+            "capabilities_override": (
+                list(agent.capabilities_override)
+                if agent.capabilities_override is not None
+                else None
+            ),
             # item 242：本机本地工具（读写文件 / 执行命令 / 联网）的总闸。默认 true；
             # 管理员在配置中心把 agent.local_tools_allowed 关掉后，listener 下一轮即收紧。
             "local_tools_allowed": local_tools_allowed,

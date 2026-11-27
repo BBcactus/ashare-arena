@@ -78,6 +78,10 @@ class Agent(Base):
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
     )
+    # agent 级能力覆盖（item 274 片5）：NULL = 跟随角色（历史行为）。
+    # 非 NULL 时整份替换角色的 capabilities，用于「只给这一个 agent 开通 strategy.config」，
+    # 不污染同角色的其他 agent。写入口只有后台 `PATCH /admin/agents/{id}/capabilities`。
+    capabilities_override: Mapped[list[str] | None] = mapped_column(JSONB)
     # 软删水位（有历史的 agent 才走到这里）；NULL = 活着。
     deleted_at: Mapped[datetime | None] = mapped_column(TZ)
 

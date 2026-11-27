@@ -838,6 +838,8 @@ max_daily_loss_pct Decimal(5,4) -- 默认 0.03
 max_trades_per_day int           -- 默认 5
 playbook_id     bigint NULL     -- 主用打法：prompt 拼装 / 预设订阅 / 风控只读这一列
 status          text        -- active 活跃 / paused 暂停 / disabled 停用
+capabilities_override jsonb NULL -- 能力覆盖（item 274 片5）：NULL=跟随 role.capabilities；
+                                 -- 数组=整份替换角色能力（不是合并）；只影响工具可见面，不参与下单门禁
 deleted_at      timestamptz NULL -- 软删水位：NULL=活着（含管理员手动停用）
 ```
 

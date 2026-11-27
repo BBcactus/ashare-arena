@@ -78,6 +78,11 @@ def _agent(row: AgentRow) -> Agent:
         engine_bound_at=row.engine_bound_at,
         owner_user_id=row.owner_user_id,
         playbook_id=row.playbook_id,
+        capabilities_override=(
+            tuple(str(item) for item in row.capabilities_override)
+            if isinstance(row.capabilities_override, list)
+            else None
+        ),
         created_at=row.created_at,
         updated_at=row.updated_at,
         deleted_at=row.deleted_at,
