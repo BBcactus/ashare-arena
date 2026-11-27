@@ -15,6 +15,7 @@ from app.identity.domain.models import (
     PrincipalSession,
     UserAccount,
 )
+from app.shared.events.domain.models import NewEvent
 
 
 class IdentityRepositoryPort(Protocol):
@@ -114,6 +115,20 @@ class IdentityRepositoryPort(Protocol):
 
     async def mark_agent_deleted(self, agent_id: int, at: datetime) -> Agent | None:
         """软删：置 `deleted_at` 并把状态落到 `disabled`（有历史的 agent 用）。"""
+        ...
+
+    # -- 事件派发 ----------------------------------------------------------
+
+    async def emit(self, event: NewEvent) -> bool:
+        """落一条事件并**真正派发**（匹配订阅 → 写 `wake_queue` → 跑 hooks）。
+
+        与 `EventStorePort.append` 的区别只有一个：`append` 只 INSERT，不叫醒任何人。
+        身份域的 agent 生命周期事件（改配置 / 启停 / 解绑 / 删除）都必须走这里，
+        否则 owner 在界面上改了半天，agent 那边永远收不到通知。
+
+        用仓储自己的 session 构造 `PublishEvent`，所以事件与业务写入天然同一个事务；
+        **不 commit**，由调用方在业务写完之后统一收口。返回是否新建（去重后重复投递为 False）。
+        """
         ...
 
     # -- 用户账号（前端登录） ----------------------------------------------

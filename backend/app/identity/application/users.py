@@ -17,7 +17,6 @@ from app.identity.application.agents import SetAgentStatus
 from app.identity.domain.models import Agent, AgentStatus, PrincipalKind, UserAccount
 from app.identity.domain.password import hash_password, verify_password
 from app.identity.domain.ports import IdentityRepositoryPort
-from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.jwt import encode_token
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, attach_pagination, clamp
@@ -170,7 +169,6 @@ class SetMyAgentStatus:
     """
 
     repo: IdentityRepositoryPort
-    events: EventStorePort
 
     async def execute(
         self, owner_user_id: int, agent_id: int, status: AgentStatus | str
@@ -178,7 +176,7 @@ class SetMyAgentStatus:
         agent = await self.repo.get_agent_by_owner(owner_user_id, agent_id)
         if agent is None:
             raise NotFound("agent 不存在", code="agent.not_owned")
-        return await SetAgentStatus(self.repo, self.events).execute(
+        return await SetAgentStatus(self.repo).execute(
             agent_id=agent.id, status=status
         )
 

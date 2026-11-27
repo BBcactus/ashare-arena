@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 
 import pytest
@@ -28,8 +28,8 @@ from app.identity.domain.models import (
     PrincipalKind,
 )
 from app.identity.domain.ports import AccountRulesSnapshot, PlaybookRef
+from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Forbidden
-from tests.support_events import RecordingEventStore
 
 AGENT_ID = 7
 
@@ -225,6 +225,7 @@ async def test_me_account_empty_playbook_falls_back_to_role_but_keeps_boards(
 class RecordingRepo:
     agent: Agent
     updates: list[dict] | None = None
+    emitted: list[NewEvent] = field(default_factory=list)
 
     async def get_agent(self, agent_id: int):
         return self.agent if agent_id == self.agent.id else None
@@ -237,6 +238,11 @@ class RecordingRepo:
     async def replace_additional_playbooks(self, agent_id: int, playbook_ids):
         self.additional = list(playbook_ids)
 
+    async def emit(self, event: NewEvent) -> bool:
+        """派发口径的桩（item 288 片2）：真实现走 `PublishEvent`，这里只记录。"""
+        self.emitted.append(event)
+        return True
+
     async def commit(self) -> None:
         pass
 
@@ -247,7 +253,7 @@ async def _update_playbook(
 ):
     repo = RecordingRepo(_agent())
     use = UpdateAgentProfile(
-        repo, RecordingEventStore(), FakeCatalog(), FakeAccountRules(snapshot)
+        repo, FakeCatalog(), FakeAccountRules(snapshot)  # type: ignore[arg-type]
     )
     return await use.execute(
         agent_id=AGENT_ID,

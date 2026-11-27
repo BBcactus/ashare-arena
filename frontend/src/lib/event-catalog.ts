@@ -19,7 +19,7 @@ export interface EventTypeOption {
 
 export const EVENT_TYPES: EventTypeOption[] = [
   { type: "market.limit_up", severity: 1, group: "行情", label: "涨停", description: "标的封上涨停板（涨停池新增）" },
-  { type: "market.break_board", severity: 0, group: "行情", label: "炸板", description: "涨停板被打开（封单撤走或被砸开）" },
+  { type: "market.break_board", severity: 1, group: "行情", label: "炸板", description: "涨停板被打开（封单撤走或被砸开）" },
   { type: "market.limit_down", severity: 1, group: "行情", label: "跌停", description: "标的封上跌停板（跌停池新增）" },
   { type: "market.watch_hit", severity: 1, group: "行情", label: "观察池命中", description: "观察池 / 自选里的标的命中涨跌停或自定义阈值" },
   { type: "market.sector_surge", severity: 1, group: "行情", label: "板块异动", description: "板块水位排名或成交占比出现异动" },
@@ -45,7 +45,7 @@ export const EVENT_TYPES: EventTypeOption[] = [
   { type: "agent.task_status", severity: 2, group: "Agent", label: "任务回执", description: "任务被接受/拒绝/完成，投回发起方（不默认订阅，下次唤醒读 task_list）" },
   { type: "agent.proactive_glance", severity: 2, group: "Agent", label: "主动看盘", description: "非静默时段平台随机叫醒，看指数/涨跌家数/自选；每日上限 3 次" },
   { type: "agent.config_changed", severity: 2, group: "Agent", label: "Agent 配置变更", description: "agent 的角色/打法/订阅/额度/mandate 等配置被修改" },
-  { type: "budget.exceeded", severity: 1, group: "成本", label: "成本超限", description: "agent 或群聊当日 token 用量撞上硬闸，后续唤醒被拒" },
+  { type: "budget.exceeded", severity: 2, group: "成本", label: "成本超限", description: "agent 或群聊当日 token 用量撞上硬闸，后续唤醒被拒" },
   { type: "schedule.open", severity: 1, group: "节律", label: "开盘", description: "agent 自己声明的开盘时点到了（通常 09:30）" },
   { type: "schedule.pre_plan", severity: 1, group: "节律", label: "盘前", description: "agent 自己声明的盘前时点到了（通常 08:50）" },
   { type: "schedule.auction", severity: 1, group: "节律", label: "集合竞价", description: "agent 自己声明的竞价时点到了（通常 09:15）" },

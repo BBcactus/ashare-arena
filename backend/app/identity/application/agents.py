@@ -59,6 +59,20 @@ PAIRING_CODE_TTL_HOURS = 24
 APIKEY_TTL_DAYS = 365
 
 
+def _actor_origin(agent: Agent) -> str:
+    """owner 操作的 `agent.*` 事件用哪个 `origin`。
+
+    **不能写 `agent:{id}`**：那是「agent 自己的副作用」，`matching.is_reflow` 会把它当成
+    回灌、60 秒内不给同一个 agent 派唤醒——owner 点「恢复」就永远叫不醒它（item 288 片2
+    把启停/解绑/删除的投递从 `append` 改成 `emit` 之后才暴露出来：改之前它们根本不派发，
+    所以这个 origin 写错也没人发现）。同一件事在 `agent.config_changed` 上已经踩过一次，
+    口径与那里一致：`user:{owner}`，没有归属人时退回 `owner`。
+    """
+    if agent.owner_user_id is None:
+        return "owner"
+    return f"user:{agent.owner_user_id}"
+
+
 def hash_secret(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
@@ -373,7 +387,6 @@ class UpdateAgentProfile:
     """
 
     repo: IdentityRepositoryPort
-    events: EventStorePort
     catalog: RoleCatalogPort | None = None
     account_rules: AgentAccountRulesPort | None = None
 
@@ -513,8 +526,10 @@ class UpdateAgentProfile:
             origin=f"user:{viewer_user_id}" if viewer_user_id is not None else "owner",
         )
         if event is not None:
-            # 与写库同一个事务：改了配置却没发通知 = agent 会一直拿着 system 里的旧快照
-            await self.events.append(event)
+            # 走 `repo.emit`（派发）而不是 `EventStorePort.append`（只落库）：
+            # 改了配置却不叫醒 agent，它下一轮 prompt 里还是旧快照（item 288 片2）。
+            # 与写库同一个事务：`emit` 用仓储自己的 session，`commit` 在本方法末尾。
+            await self.repo.emit(event)
         await self.repo.commit()
         return AgentProfileUpdate(agent=after_agent, warnings=tuple(warnings))
 
@@ -674,7 +689,6 @@ class SetAgentStatus:
     """
 
     repo: IdentityRepositoryPort
-    events: EventStorePort
 
     async def execute(
         self, *, agent_id: int, status: AgentStatus | str, now: datetime | None = None
@@ -693,7 +707,9 @@ class SetAgentStatus:
             return agent  # 幂等：重复点「暂停」不重复记账
         previous = agent.status
         updated = await self.repo.set_agent_status(agent_id, target.value)
-        await self.events.append(
+        # 派发（不是 append）：恢复唤醒的那一次必须真的叫醒它，否则 agent 不知道自己
+        # 已经被恢复；暂停时事件同样入队，`/wakes/claim` 按 status 扣着，恢复后补送。
+        await self.repo.emit(
             NewEvent(
                 type="agent.status_changed",
                 subject_type="agent",
@@ -705,7 +721,7 @@ class SetAgentStatus:
                     "target_agent_id": agent_id,
                 },
                 dedupe_key=f"agent.status_changed:{agent_id}:{now.isoformat()}",
-                origin=f"agent:{agent_id}",
+                origin=_actor_origin(agent),
                 as_of=now,
             )
         )
@@ -718,7 +734,6 @@ class UnbindEngine:
     """解绑执行端：吊销全部凭据 + 清 engine，记忆/笔记/计划全保留。"""
 
     repo: IdentityRepositoryPort
-    events: EventStorePort
 
     async def execute(
         self, *, agent_id: int, reason: str = "owner_unbind", now: datetime | None = None
@@ -734,7 +749,7 @@ class UnbindEngine:
                 revoked += 1
         previous_engine = agent.engine.value if agent.engine is not None else None
         updated = await self.repo.set_agent_engine(agent_id, None, None)
-        await self.events.append(
+        await self.repo.emit(
             NewEvent(
                 type="agent.unbound",
                 subject_type="agent",
@@ -746,7 +761,7 @@ class UnbindEngine:
                     "target_agent_id": agent_id,
                 },
                 dedupe_key=f"agent.unbound:{agent_id}:{now.isoformat()}",
-                origin=f"agent:{agent_id}",
+                origin=_actor_origin(agent),
                 as_of=now,
             )
         )
@@ -773,15 +788,28 @@ class DeleteAgent:
       名字由部分唯一索引 `uq_agent_name_active` 放出来，也能重建同名 agent。
 
     两条路都：吊销 apikey、解绑引擎、清运行时行（凭据/绑定/唤醒队列/会话）、
-    发 `agent.deleted`（listener 收到后清本机目录）。
+    派发 `agent.deleted`（事件流留痕 + 旁路钩子；listener 真正的下线信号是它下一次
+    轮询拿到的 401，见 `agent/listener/daemon.py` `_drain`）。
 
     **在途资产拒绝删除**（item 151）：单独一个 agent 只要在它名下的账户上还有非零持仓
     或未完成委托，就直接 409 `agent.delete_blocked`，什么都不写。理由与券商销户一致——
     删掉绑定行之后账户失去操作者，持仓没人平、冻结资金没人解，事后只能靠人肉修库。
 
     顺序：先查在途（只读）→ 再吊销与解绑（写操作）→ inspect（此时不会新增历史行）
-    → 按分流删除。分流的判定必须在**写之前**：inspect 之后如果先改 `status`，旧实现会把
-    「有没有历史」和「是不是删过」混在一个字段里，分不清。
+    → **先发 `agent.deleted`** → 按分流删除 → 清运行时行。分流的判定必须在**写之前**：
+    inspect 之后如果先改 `status`，旧实现会把「有没有历史」和「是不是删过」混在一个
+    字段里，分不清。
+
+    **为什么事件要先发后清**（item 288 片2）：`PublishEvent` 靠 `wake_policy` 匹配订阅，
+    而 `purge_runtime` 正是删 `wake_policy` / `wake_queue` 的那一步——放在清之后派发，
+    订阅已经没了，事件只会落库、匹配不到任何人；放在硬删（`purge_owned` /
+    `hard_delete`）之后，旁路钩子拿到的是「agent 行已经不在了」（站内信按
+    `agent_contact(agent_id)` 取 owner），只能跳过。所以顺序是先派发、再删。
+
+    但这**只**保证「派发那一刻订阅还在」：同一事务里 `purge_runtime` 随后就会把刚进
+    `wake_queue` 的行删掉，所以 `agent.deleted` 不会成为 listener 的唤醒项。listener 真正
+    的下线信号是下一次轮询 `/wakes/*` 的 401（`app/agent/listener/daemon.py` 的
+    `_retire`），`agent.deleted` 是事件流里的留痕与旁路钩子的输入，不是投递通道。
 
     `audit_log` / `event` 一律不动——删除之后仍要能追溯谁在什么时候做了什么。
 
@@ -790,7 +818,6 @@ class DeleteAgent:
     """
 
     repo: IdentityRepositoryPort
-    events: EventStorePort
     purge: AgentPurgePort
 
     async def execute(self, *, agent_id: int, now: datetime | None = None) -> DeleteAgentResult:
@@ -814,19 +841,10 @@ class DeleteAgent:
         await self.repo.set_agent_engine(agent_id, None, None)
 
         report = await self.purge.inspect(agent_id)
-        if report.has_history:
-            mode = "soft"
-            updated = await self.repo.mark_agent_deleted(agent_id, now)
-        else:
-            mode = "hard"
-            await self.purge.purge_owned(agent_id)
-            await self.purge.hard_delete(agent_id)
-            # agent 行已物理删除，返回的内存对象要反映终态（响应里不显示「活跃」）
-            updated = replace(agent, status=AgentStatus.DISABLED, deleted_at=now)
-
-        # `apikey` 没有 agent_id（挂在 principal 上），principal_id 必须在硬删之前取好
-        purged = {"runtime": await self.purge.purge_runtime(agent_id, agent.principal_id)}
-        await self.events.append(
+        mode = "soft" if report.has_history else "hard"
+        # 先发后清：`purge_runtime` 会删 `wake_policy`（订阅）与 `wake_queue`，硬删还会
+        # 删掉 agent 行；放在它们之后派发就匹配不到订阅、旁路钩子也查不到 agent 行。
+        await self.repo.emit(
             NewEvent(
                 type="agent.deleted",
                 subject_type="agent",
@@ -839,10 +857,20 @@ class DeleteAgent:
                     "mode": mode,
                 },
                 dedupe_key=f"agent.deleted:{agent_id}",
-                origin=f"agent:{agent_id}",
+                origin=_actor_origin(agent),
                 as_of=now,
             )
         )
+        if mode == "soft":
+            updated = await self.repo.mark_agent_deleted(agent_id, now)
+        else:
+            await self.purge.purge_owned(agent_id)
+            await self.purge.hard_delete(agent_id)
+            # agent 行已物理删除，返回的内存对象要反映终态（响应里不显示「活跃」）
+            updated = replace(agent, status=AgentStatus.DISABLED, deleted_at=now)
+
+        # `apikey` 没有 agent_id（挂在 principal 上），principal_id 必须在硬删之前取好
+        purged = {"runtime": await self.purge.purge_runtime(agent_id, agent.principal_id)}
         # 与删除同一个事务：失败一起回滚，不留「agent 已删但订阅还在」的中间态
         await self.repo.commit()
         return DeleteAgentResult(agent=updated or agent, mode=mode, purged=purged)
