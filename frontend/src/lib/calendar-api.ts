@@ -20,6 +20,7 @@ export interface CalendarEntry {
   /** 北京时间 ISO（`+08:00`） */
   at: string;
   status: string | null;
+  raw_status?: string | null;
   agent_id: number;
   agent_name: string;
   source: string;
@@ -28,8 +29,22 @@ export interface CalendarEntry {
    * 老条目可能没有这个字段，按 null 处理。
    */
   created_by: string | null;
-  /** 正文（目前只有我留的事项有；其余来源为空）：弹窗里铺原文 */
+  /** 来源正文：日记判断、事项正文、完整计划论点。 */
   body?: string | null;
+  details?: {
+    reason?: string | null;
+    evidence?: string | null;
+    triggers?: Record<string, unknown>;
+    sizing?: Record<string, unknown>;
+    stop?: Record<string, unknown>;
+    invalidations?: unknown[];
+    result?: string | null;
+    outcome?: string | null;
+    origin?: string | null;
+    event_type?: string | null;
+    event_name?: string | null;
+    event_summary?: string | null;
+  };
 }
 
 /**

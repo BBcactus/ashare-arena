@@ -11,10 +11,11 @@ plan 动的、wake 跑的。所以这里只有值对象，没有仓储方法。
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
+from typing import Any
 
 from app.agent.domain.agenda_origin import is_owner_origin, scheduled_event_type
 
@@ -66,8 +67,10 @@ class CalendarEntry:
     source: str  # 来源表名，便于排查与后续扩展
     #: 原始来源编码（`agent:7` / `owner:2` / `owner:2;nowake`）：前端据此说清「谁留的」
     created_by: str | None = None
-    #: 正文（目前只有 owner 留的事项有）：`title` 是一句话，细节放这里
+    #: 来源正文：笔记判断 / 事项正文 / 完整计划论点
     body: str | None = None
+    #: 来源专属详情；只投影可展示字段，不泄露整个数据库行。
+    details: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

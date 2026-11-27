@@ -22,6 +22,7 @@ import {
   RUN_STATE_LABEL,
   WAKE_OUTCOME_LABEL,
   labelOf,
+  formatOrigin,
 } from "@/lib/labels";
 import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -250,18 +251,9 @@ function EntryDetailDialog({
                 {statusText(entry) ? <span>{statusText(entry)}</span> : null}
               </DialogDescription>
             </DialogHeader>
-            <ScrollArea className="max-h-[60vh] pr-3">
-              <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
-                {entry.title}
-              </p>
+            <ScrollArea className="h-[60vh] pr-3">
+              <EntryDetails entry={entry} />
             </ScrollArea>
-            {entry.body ? (
-              <ScrollArea className="max-h-[40vh] pr-3">
-                <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-muted-foreground">
-                  {entry.body}
-                </p>
-              </ScrollArea>
-            ) : null}
             {ownerAgendaId ? (
               <div className="flex items-center gap-2">
                 {isWakeMuted(entry.created_by) ? (
@@ -296,6 +288,64 @@ function EntryDetailDialog({
   );
 }
 
+function DetailField({ label, value }: { label: string; value: unknown }) {
+  if (value == null || value === "") return null;
+  if (typeof value === "object" && Object.keys(value).length === 0) return null;
+  return (
+    <section className="space-y-1">
+      <h4 className="text-xs font-medium text-muted-foreground">{label}</h4>
+      {Array.isArray(value) ? (
+        <ul className="list-disc space-y-1 pl-4 text-sm leading-relaxed">
+          {value.map((item, index) => (
+            <li key={index} className="whitespace-pre-wrap break-words">
+              {typeof item === "string" ? item : JSON.stringify(item, null, 2)}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
+          {typeof value === "string" ? value : JSON.stringify(value, null, 2)}
+        </p>
+      )}
+    </section>
+  );
+}
+
+function EntryDetails({ entry }: { entry: CalendarEntry }) {
+  const details = entry.details;
+  const isPlan = entry.source === "plan";
+  const isWake = entry.kind === "wake";
+  return (
+    <div className="space-y-4">
+      <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">{entry.title}</p>
+      {entry.body && entry.body !== entry.title ? (
+        <DetailField label={isPlan ? "计划论点" : "正文"} value={entry.body} />
+      ) : null}
+      {isPlan ? (
+        <>
+          <DetailField label="状态原因" value={details?.reason} />
+          <DetailField label="失效条件" value={details?.invalidations} />
+          <DetailField label="依据" value={details?.evidence} />
+          <DetailField label="触发条件" value={details?.triggers} />
+          <DetailField label="仓位" value={details?.sizing} />
+          <DetailField label="止损" value={details?.stop} />
+        </>
+      ) : null}
+      {entry.source === "note" ? <DetailField label="依据" value={details?.evidence} /> : null}
+      {entry.source === "agenda_item" ? <DetailField label="结果" value={details?.result} /> : null}
+      {isWake ? (
+        <>
+          <DetailField label="结果" value={details?.outcome ? labelOf(WAKE_OUTCOME_LABEL, details.outcome) : null} />
+          <DetailField label="触发来源" value={details?.origin ? formatOrigin(details.origin) : null} />
+          <DetailField label="事件" value={details?.event_name || details?.event_type} />
+          <DetailField label="事件摘要" value={details?.event_summary} />
+          <DetailField label="原因" value={details?.reason} />
+        </>
+      ) : null}
+    </div>
+  );
+}
+
 function EntryItem({
   entry,
   showAgent,
@@ -309,10 +359,23 @@ function EntryItem({
 }) {
   const text = summarizeEntryText(entry.title);
   const status = statusText(entry);
+  const openProps = {
+    role: "button" as const,
+    tabIndex: 0,
+    "aria-label": `查看详情：${text.headline || "（无标题）"}`,
+    onClick: onOpen,
+    onKeyDown: (event: React.KeyboardEvent<HTMLLIElement>) => {
+      if (event.target !== event.currentTarget) return;
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        onOpen();
+      }
+    },
+  };
 
   if (dense) {
     return (
-      <li className="flex items-center gap-2">
+      <li {...openProps} className="flex cursor-pointer items-center gap-2 rounded-sm hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
         <span className="w-9 shrink-0 text-[11px] tabular-nums text-muted-foreground">
           {formatBeijingTime(entry.at)}
         </span>
@@ -329,7 +392,7 @@ function EntryItem({
   }
 
   return (
-    <li className="flex gap-2">
+    <li {...openProps} className="flex cursor-pointer gap-2 rounded-sm hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
       <span className="mt-0.5 w-9 shrink-0 text-[11px] leading-5 tabular-nums text-muted-foreground">
         {formatBeijingTime(entry.at)}
       </span>
@@ -354,6 +417,7 @@ function EntryItem({
           {showAgent && entry.agent_name ? (
             <Link
               to={`/me/agents/${entry.agent_id}`}
+              onClick={(event) => event.stopPropagation()}
               className="max-w-32 truncate hover:underline"
             >
               {entry.agent_name}
@@ -365,7 +429,10 @@ function EntryItem({
               variant="link"
               size="sm"
               className="h-auto p-0 text-[11px] font-normal"
-              onClick={onOpen}
+              onClick={(event) => {
+                event.stopPropagation();
+                onOpen();
+              }}
             >
               查看全文
             </Button>

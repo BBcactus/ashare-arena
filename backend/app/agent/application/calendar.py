@@ -64,12 +64,14 @@ def entry_item(entry: CalendarEntry) -> dict[str, Any]:
         "at": to_beijing_iso(entry.at),
         # 契约里 status 是给人看的：后端认原始枚举，展示一律中文
         "status": status_label(entry.status),
+        "raw_status": entry.status,
         "agent_id": entry.agent_id,
         "agent_name": entry.agent_name,
         "source": entry.source,
         # 来源编码：`owner:2` 是人在日历上留的，`agent:7` 是它自己排的（item 127）
         "created_by": entry.created_by,
         "body": entry.body,
+        "details": entry.details,
     }
 
 
