@@ -172,6 +172,9 @@ class GetAgentMemory:
 
     完成时间说明：`agenda_item` 没有 `done_at` 列（本片不加迁移），所以 `completed_at`
     取收尾时挂的结论 note 的 `created_at`；没写结论的 done 议程 `completed_at` 为 `None`。
+
+    计数说明：`agenda` 列表按 `MEMORY_AGENDA_LIMIT` 截断（done 由仓储按收尾时间倒排），
+    `agenda_totals` 是独立 `count(*)` 的全量数——前端「已收尾」用它，不要拿列表长度当总数。
     """
 
     agents: AgentRepositoryPort
@@ -195,6 +198,11 @@ class GetAgentMemory:
         )
         done_agenda = await self.agents.list_agenda(
             agent_id=agent_id, status=AgendaStatus.DONE, limit=MEMORY_AGENDA_LIMIT
+        )
+        # 计数走独立 count(*)：列表被 MEMORY_AGENDA_LIMIT 截断，长度不是总数
+        open_total = await self.agents.count_pending_agenda(agent_id)
+        closed_total = await self.agents.count_agenda(
+            agent_id=agent_id, status=AgendaStatus.DONE
         )
         agenda_notes: dict[int, Any] = {}
         for item in done_agenda:
@@ -275,6 +283,7 @@ class GetAgentMemory:
                 for plan in open_plans
             ],
             "agenda": agenda,
+            "agenda_totals": {"open": open_total, "closed": closed_total},
             "notes": {"count": note_count},
         }
         return ok(fact, evidence=EVIDENCE_MEMORY, as_of=now_cn())

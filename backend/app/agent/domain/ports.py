@@ -80,6 +80,10 @@ class AgentRepositoryPort(Protocol):
         limit: int = 50,
     ) -> list[AgendaItem]: ...
 
+    async def count_agenda(
+        self, *, agent_id: int, status: AgendaStatus | str | None = None
+    ) -> int: ...
+
     async def count_pending_agenda(self, agent_id: int) -> int: ...
 
     async def update_agenda(

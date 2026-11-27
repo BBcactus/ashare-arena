@@ -318,16 +318,42 @@ class SqlAgentRepository:
         status: AgendaStatus | str | None = None,
         limit: int = 50,
     ) -> list[AgendaItem]:
+        """列议程：未结按 `due_at` 升序（最近到点的在前），**`done` 按收尾时间倒排**。
+
+        为什么 done 要单独排：`agenda_item` 没有 `done_at` 列（本片不加迁移），收尾时间只能取
+        `result_note_id` 关联结论 note 的 `created_at`，没挂结论的用 `due_at` 兜底。若照旧按
+        `due_at` 升序再 `limit`，「已收尾」永远冻结在最老的一页上（owner 反馈「收尾数量几天
+        不变」），新收尾的议程一辈子进不了快照。
+        """
+        status_value = None if status is None else str(status)
+        stmt = select(AgendaRow).where(AgendaRow.agent_id == agent_id)
+        if status_value is not None:
+            stmt = stmt.where(AgendaRow.status == status_value)
+        if status_value == AgendaStatus.DONE.value:
+            closed_at = func.coalesce(NoteRow.created_at, AgendaRow.due_at)
+            stmt = stmt.outerjoin(
+                NoteRow, NoteRow.id == AgendaRow.result_note_id
+            ).order_by(closed_at.desc(), AgendaRow.id.desc())
+        else:
+            stmt = stmt.order_by(AgendaRow.due_at, AgendaRow.id)
+        rows = (await self.session.execute(stmt.limit(limit))).scalars()
+        return [_agenda(r) for r in rows]
+
+    async def count_agenda(
+        self, *, agent_id: int, status: AgendaStatus | str | None = None
+    ) -> int:
+        """议程总数：独立 `count(*)`，不受 `list_agenda` 的 `limit` 截断。
+
+        快照里的「已收尾 N 条」必须用这个数——拿一页 10 条的长度当总数会把限流说成业务下降。
+        """
         stmt = (
-            select(AgendaRow)
+            select(func.count())
+            .select_from(AgendaRow)
             .where(AgendaRow.agent_id == agent_id)
-            .order_by(AgendaRow.due_at)
-            .limit(limit)
         )
         if status is not None:
             stmt = stmt.where(AgendaRow.status == str(status))
-        rows = (await self.session.execute(stmt)).scalars()
-        return [_agenda(r) for r in rows]
+        return int((await self.session.execute(stmt)).scalar_one())
 
     async def count_pending_agenda(self, agent_id: int) -> int:
         stmt = (

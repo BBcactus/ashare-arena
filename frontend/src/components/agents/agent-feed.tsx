@@ -419,7 +419,7 @@ export function AgentMemory({ agentId }: { agentId: number }) {
   }
   if (!memory) return null;
 
-  const { desk, plans, agenda, notes } = memory;
+  const { desk, plans, agenda, notes, agenda_totals: agendaTotals } = memory;
   const openAgenda = agenda
     .filter((item) => item.status === "due" || item.status === "pending")
     .sort(
@@ -563,7 +563,12 @@ export function AgentMemory({ agentId }: { agentId: number }) {
       {openAgenda.length > 0 ? (
         <Card>
           <CardHeader>
-            <CardTitle className="text-sm">惦记着的事</CardTitle>
+            <CardTitle className="text-sm">
+              惦记着的事
+              <span className="ml-1.5 text-[11px] font-normal tabular-nums text-muted-foreground">
+                {agendaTotals.open}
+              </span>
+            </CardTitle>
           </CardHeader>
           <CardContent className="space-y-1.5">
             {openAgenda.map((item) => (
@@ -604,7 +609,7 @@ export function AgentMemory({ agentId }: { agentId: number }) {
         </Card>
       ) : null}
 
-      {closedAgenda.length > 0 ? (
+      {agendaTotals.closed > 0 ? (
         <Card>
           <CardHeader>
             <Button
@@ -621,8 +626,8 @@ export function AgentMemory({ agentId }: { agentId: number }) {
                 }`}
               />
               已收尾
-              <span className="text-[11px] font-normal text-muted-foreground">
-                {closedAgenda.length}
+              <span className="text-[11px] font-normal tabular-nums text-muted-foreground">
+                {agendaTotals.closed}
               </span>
             </Button>
           </CardHeader>

@@ -325,7 +325,7 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 
 | DB 列 | API 字段 | TS 类型 | 备注 |
 |---|---|---|---|
-| `id` | `agenda_id` | `number` | **改名**（`backend/app/agent/application/feed.py:208`） |
+| `id` | `agenda_id` | `number` | **改名**（`backend/app/agent/application/feed.py:227`） |
 | `kind` | `kind` | `string` | 见 `AGENDA_KIND_LABEL` |
 | `question` | `question` | `string` | — |
 | `due_at` | `due_at` | `string` | **惦记的截止时刻**，ISO `+08:00` |
