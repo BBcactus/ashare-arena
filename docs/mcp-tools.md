@@ -2,7 +2,7 @@
 title: MCP 工具清单
 aliases: [MCP Tools, 工具清单]
 status: stable
-updated: 2026-11-26
+updated: 2026-11-27
 tags: [doc/spec, domain/agent]
 code_anchor: [backend/app/agent/api/mcp_server.py]
 ---
@@ -114,7 +114,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `sector_flow_get`：`kind` 只有 `industry`（默认，行业）/`concept`（概念），**要概念必须显式传**——省略拿到的是行业口径，`fact.kind` 会回显实际值。返回 `fact.trade_date` + `fact.items[]`；`page_size` 默认 200（上限），板块总数可超过 200（2026-11-23 行业 496 / 概念 500），按 `pagination.total` 翻页。`stale=true` 表示库里还没有当日数据（`gap` 会写最新日期），别当当日资金流。
 - `sector_water_get`：`kind` 只能是 `industry`（默认）/`concept`；`limit` 1–60，默认 8。读法：`rank_pct`≥80 历史高位、≤20 低位，必须配合涨跌幅——高位+上涨是主线，高位+下跌是退潮。数据来自本地板块日表，历史不够时返回 gap。
 - `emotion_get`：`trade_date` 省略=最近交易日；涨停池空则整卡 missing。`warnings` 里的「炸板池/跌停池为空」可能是真没有、也可能是上游缺数据，别当 0。
-- `sprint_pool_get`：**只支持当日**，上游不认历史日期，所以没有 `trade_date` 参数；历史日拿不到是上游限制，不是 bug。上游单日最多 300，真库当日 56（2026-11-23），`page_size` 默认 200，一页装得下时 `complete=true`/`truncated=false`。
+- `sprint_pool_get`：**只支持当日**，上游不认历史日期，所以没有 `trade_date` 参数；历史日拿不到是上游限制，不是 bug。上游按 `pagesize` 分页截断（`eastmoney.py` 的 `_fetch_sprint_pool` 目前写死 300，2026-11-27 当日 `tc=99` 未触发），真库当日 56（2026-11-23），`page_size` 默认 200，一页装得下时 `complete=true`/`truncated=false`。
 - `broken_board_pool_get`：`page` ≥1；`page_size` 1–200，默认 200；15:05 前是盘中快照，收盘后才最终。`count` 是当日炸板总家数（`=pagination.total`），`fact.truncated=true` 表示本页不是全部。
 - `dragon_tiger_get`：没有分页参数，路由默认 `page_size=200`（单日上榜数上限内一次取全）；`count`/`pagination.total` 是当日上榜总家数。
 - `auction_get`：`limit` 1–200，默认 50（旧语义=每页条数）；`page` ≥1 翻页，`page_size` 1–200 给了就覆盖 `limit`。**SQL 分页**，`count`/`pagination.total` 是当日全部竞价记录（2026-11-20 实测 5523，旧实现只回前 50 且没有 total）。**只在 09:25–09:31 窗口内有效**，时点外/当日无数据走 `gap`（不是「截断成 0 条」）。
