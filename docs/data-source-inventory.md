@@ -2,7 +2,7 @@
 title: 数据源清单
 aliases: [Data Source Inventory, 数据源]
 status: stable
-updated: 2026-11-19
+updated: 2026-11-27
 tags: [doc/reference, domain/marketdata]
 code_anchor: [backend/app/marketdata]
 ---
@@ -126,6 +126,7 @@ code_anchor: [backend/app/marketdata]
 16. **池子字段刷新必须用 `excluded`**：`insert ... on conflict do update set_={col: table.c[col]}` 是「保持旧值」的空操作，只有 `stmt.excluded[col]` 才会用本次抓到的值（曾导致涨停池的 `name/封单` 一直是 NULL）。
 17. **asyncpg 单语句参数上限 32767**：批量入库按 1000 行分批，否则 `InterfaceError: the number of query arguments cannot exceed 32767`。
 18. **同一个 `f84`/`f85` 在不同端点上是两个东西**：`stock/get`（单只）里 `f84`=总股本、`f85`=流通股本；而 `clist/get`（列表）里 `f84`=小单净流入、`f85`=小单净占比——**列表里根本没有股本字段**。全市场流通股本只能用 `clist` 的 `f21`（流通市值）÷ `f2`（最新价）推：实测 `000001` 238,689,925,389.3 / 12.3 = 19,405,684,991，与 `stock/get` 的 `f85` 逐位一致；`688981` 得到的 2,000,593,909 是**科创板 A 股流通股本**（不是总股本）。停牌/无价时 `f2` 返回 `"-"`，此时整条丢弃、库里保持 NULL（不填 0）。
+19. **三池（`getTopic{ZT,ZB,DT}Pool`）按 `pagesize` 截断、不报错**：上游返回体里的 `tc` 是当日总条数，`pool` 只是本页。2026-11-27 实测 `pagesize=300` 时 `tc=419` 只回 300 条，采集原样落库，页面就显示「涨停 300 家」（实际 400+）。必须按 `Pageindex`（**0 起**）翻页取到 `len >= tc` 或空页为止（`eastmoney.py` 的 `_fetch_pool_items`，`POOL_PAGE_SIZE=500`）；盘中列表会整体后移，跨页要按代码去重。
 
 ### 采集入库（Sync）
 

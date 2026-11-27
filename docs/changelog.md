@@ -23,6 +23,14 @@ code_anchor: []
 - 验证（本 worktree，`DATABASE_URL` 取自主 checkout `backend/.env`）：`pytest tests/ -q` → **3430 passed, 1 skipped, 16 warnings in 69.68s**；`ruff check app tests` → **All checks passed!**（`ruff check .` 仍有 62 条仓库既有的 scripts/alembic 告警，与本次改动无关）；`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**。新增 `backend/tests/test_watch_subjects.py` **40 条**（目标归一化、按目标校验 metric、指数/广度 AND 命中与缺数据不判、评估器 `subject_kind`/`metrics`/定向去重/gap、AddWatch 落库与拒绝、三种渲染）与 `backend/tests/test_market_breadth.py` **5 条**（涨跌平计数、三池只数、coverage、60s 缓存、上游缺失写 gap 不当 0）。
 - 未做 / 边界：前端自选表单的指数 / 涨跌家数入口与 metric 选项；广度统计依赖 sector_live 全市场快照（上游整批失败时本轮不判定，已有 60s 缓存与 gap）；指数历史涨跌幅仍是当日口径（不做分钟级阈值窗口）。
 
+### ✅ 已落地：涨停池翻页取全（「涨停 300 家」截断，item 265，2026-11-27）
+
+- 现象（owner）：`/market/limit-up` 顶部「涨停 300 家 · 炸板 41 · 最高 6 板」，当天实际 400+。300 是整数，像某个 `limit=300`。
+- 根因（数据没落全，不是查询/显示截断）：`backend/app/marketdata/infrastructure/eastmoney.py` 的 `_fetch_pool_items` 打 `getTopic{ZT,ZB,DT}Pool` 时写死 `"pagesize": "300"`、`"Pageindex": "0"`，只取第一页。上游不报错、也不封顶——`pagesize=300` 时 `tc`（总条数）=419 只回 300 条，采集原样落库，于是 `zt_pool` 当天只有 300 行，页面/情绪/连板天梯全按 300 算。查询侧（`db_snapshot.get_zt_pool` 无 `LIMIT`、`/market/limit-up-ladder` 不分页）和显示侧（`LimitUpPage` 的 `counts.zt` 取 `emotionFact.zt_count`）都是全量，没有第二个截断点。
+- 修复：`_fetch_pool_items` 改成按 `Pageindex` 翻页，直到拿满上游 `tc` 或遇到空页（`POOL_PAGE_SIZE=500`，`POOL_MAX_PAGES=20` 兜底防死循环），按代码去重（盘中列表会整体后移，跨页可能重复）；首页 `data=null` 仍抛 `DataUnavailable`，非交易日口径不变。三池（涨/炸/跌停）共用这个函数，一次修全。
+- 验证：`python -m scripts.sync_marketdata --what pools --date 2026-11-27` → `written.zt=418`；真库 `zt_pool` 2026-11-27 从 **300 → 418** 行；`GET /api/v1/market/emotion` → `zt_count=418`、`max_board=6`；`GET /api/v1/market/limit-up-pool` → `count=418`、`pagination.total=418`（`items` 仍按 `MAX_PAGE_SIZE=200` 分页，`truncated=true` 自报截断）；连板天梯 1+3+3+22+389=418 对得上。新增 `tests/test_eastmoney_pool_paging.py` 4 条（多页拼齐 / 跨页去重 / 短页提前结束 / 首页空抛 gap）。`pytest tests` + `ruff check` 见 PR。
+- 未做（同类别硬编码，**未改，待批准**）：`_fetch_sprint_pool`（`eastmoney.py` `pagesize: "300"`，强势股池，当日 tc=99 未触发）、`emotion.py` 打板溢价 `codes[:300]`（昨日涨停超过 300 只时均值只按前 300 算）、`ths.py` 涨停原因 `_PAGE_SIZE=200 × _MAX_PAGES=6`（>1200 只才截断，A 股正常到不了）；`MAX_PAGE_SIZE=200` 是 MCP/REST 的**分页信封**而非数据截断（带 `truncated`/`total`），不改。历史日不回填（2026-11-26 及以前仍是旧口径），要回填需单独批准。
+
 ### ✅ 已落地：指数代码带市场前缀不再被查成同码个股（item 263 回归，2026-11-27）
 
 - 现象（owner）：`/chat` 里 agent alpha 13:16 的大盘播报，「上证 3551.26 +2.14%」这条下面挂了一张「000001 平安银行 12.26」的行情卡，读起来是指数名渲染错。**正文本身是对的**（`index_snapshot_get` 给的六指数全对），错的是卡。
