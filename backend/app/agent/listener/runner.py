@@ -814,6 +814,11 @@ def _tool_result_text(content: object) -> str:
 QUOTE_TOOLS = frozenset({"quote_get"})
 TRADE_TOOLS = frozenset({"order_place", "order_cancel"})
 
+#: 同码消歧 gap 前缀：命中说明这条 `fact` 不是调用方要的那个标的（index.code = 纯指数
+#: 代码、code.ambiguous = 与指数撞码的个股）。卡片上只有一个名字，写不下提示，宁可不
+#: 出卡——item 263 里 000001 被查成平安银行，卡片就挂在「上证」那一行下面。
+AMBIGUOUS_INDEX_GAP_PREFIXES: tuple[str, ...] = ("code.ambiguous:", "index.code:")
+
 
 def block_from_tool_result(
     tool_name: str, text: str, *, tool_use_id: str = ""
@@ -822,12 +827,16 @@ def block_from_tool_result(
 
     统一信封是 `{fact, gap, evidence, as_of}`，取 `fact`；`kline_get` / `trade_query`
     这类列表结果暂不出卡（口径不统一，先不做），只保留单条行情与单笔委托。
+    信封 gap 带同码消歧提示时不出行情卡：那张卡会把「平安银行」挂到问指数的人眼前。
     """
     tool = normalize_tool_name(tool_name)
     if tool not in QUOTE_TOOLS and tool not in TRADE_TOOLS:
         return None
-    payload = _parse_envelope(text)
-    if payload is None:
+    envelope = _parse_envelope(text)
+    if envelope is None:
+        return None
+    payload = envelope["fact"]
+    if tool in QUOTE_TOOLS and (envelope["gap"] or "").startswith(AMBIGUOUS_INDEX_GAP_PREFIXES):
         return None
     if tool in QUOTE_TOOLS:
         code = str(payload.get("code") or "")
@@ -867,7 +876,11 @@ def block_from_tool_result(
 
 
 def _parse_envelope(text: str) -> dict | None:
-    """从 MCP 返回文本里取 `fact`（拒单/缺数据没有 fact 就不出卡）。"""
+    """解析 MCP 返回的统一信封，返回 `{"fact": dict, "gap": str | None}`。
+
+    没有 fact（拒单/缺数据）返回 None。裸对象（没有 `fact` 键）当作 fact 本身、gap 为空，
+    兼容老工具。gap 要给调用方看：同码消歧提示就写在里面（item 263）。
+    """
     text = text.strip()
     if not text:
         return None
@@ -877,12 +890,18 @@ def _parse_envelope(text: str) -> dict | None:
         return None
     if not isinstance(obj, dict):
         return None
-    fact = obj.get("fact") if "fact" in obj else obj
+    if "fact" in obj:
+        fact = obj.get("fact")
+        gap = obj.get("gap")
+    else:
+        fact, gap = obj, None
     if fact is None:
         return None
     if isinstance(fact, list):
         fact = fact[0] if fact else None
-    return fact if isinstance(fact, dict) else None
+    if not isinstance(fact, dict):
+        return None
+    return {"fact": fact, "gap": gap if isinstance(gap, str) else None}
 
 
 def _iso(value: object) -> str | None:

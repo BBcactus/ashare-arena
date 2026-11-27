@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：指数代码带市场前缀不再被查成同码个股（item 263 回归，2026-11-27）
+
+- 现象（owner）：`/chat` 里 agent alpha 13:16 的大盘播报，「上证 3551.26 +2.14%」这条下面挂了一张「000001 平安银行 12.26」的行情卡，读起来是指数名渲染错。**正文本身是对的**（`index_snapshot_get` 给的六指数全对），错的是卡。
+- 根因：该轮 agent 先 `ToolSearch` 没找到指数工具，猜着调 `quote_get(code="sh000001")`。`backend/app/shared/kernel/trading_rules.py` 的 `normalize_code` 会剥掉 `SH` 前缀 → `000001`，marketdata 于是查回深市平安银行；而 `backend/app/agent/api/mcp_server.py` 的 `_INDEX_CODE_DISAMBIGUATION` 只按**原始字符串精确匹配** 6 位裸码，`sh000001` 不命中 → `gap=null`、无任何提示。item 238 修的是裸 `000001`，带市场前缀的写法从没覆盖过，所以不是代码被回退，是漏了一种写法。卡片由 `backend/app/agent/listener/runner.py` 的 `block_from_tool_result` 从 `fact` 生成（`_parse_envelope` 只取 fact、丢弃 gap），同名卡就挂到了指数行下面。
+- 修复：`mcp_server.py` 新增 `_split_market_code`（认 `sh000001` / `000001.SH` / `SH.000001` / `sz000001`）与 `_index_code_gap`：**市场写成指数所在市场**或纯指数码时返回 `fact=null` + `gap=index.code:<指数代码>`（附 `index_snapshot_get` 的 `key`），不查个股；`sz000001` / `sh600000` 这类写明个股市场的正常查、不加歧义提示；裸 `000001`/`000688` 保留 item 238 契约（个股 fact + `code.ambiguous`）。`runner.py` 出卡层兜底：信封 `gap` 以 `code.ambiguous:` / `index.code:` 开头时不出行情卡（卡片只有一个名字，写不下消歧提示），`_parse_envelope` 改为返回 `{fact, gap}`。
+- 验证（本 worktree）：`pytest tests/test_mcp_tools_inventory.py tests/test_listener.py tests/test_turn_stream.py -q` → **183 passed**；`ruff check` 改动四个文件 → **All checks passed!**。新增回归用例：`tests/test_mcp_tools_inventory.py` 四条（`sh000001`/`SH.000001`/`000001.SH`/`sh.000001` 恒不查个股 + 纯指数码带市场 + `sh600000`/`sz000001` 正常查个股），`tests/test_listener.py` 一条（歧义 gap 不出卡）。
+- 未做：线上 8700 跑的是主 checkout 的旧代码，**没重启**（盘中不动），改动要等收盘合并后重启才在 live 生效；`normalize_code` 本身仍会剥市场前缀（交易链路依赖这个语义，没动），只在 MCP 入口做指数识别。
+
 ### ✅ 已落地：角色描述注入 prompt「你是谁」段（2026-11-27）
 
 - 背景：owner 2026-11-27 反馈，角色的 brief（人设/买入逻辑/卖出逻辑/风控纪律/注意事项）、style、horizon、allowed_playbooks/forbidden **一条都没进 agent 的 system_prompt**——listener 的「你是谁」段只有 agent_name + mandate 四个硬数字，agent 不知道自己是怎样的人、该按什么打法出手。`role` 表列本来就有（`docs/data-model.md`），缺的是下游投影与渲染。
