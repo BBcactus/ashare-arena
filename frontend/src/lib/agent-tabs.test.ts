@@ -43,7 +43,7 @@ test("事件 / 行动 合流到 dynamic", () => {
 test("日记带 filter=notes 混进 dynamic", () => {
   assert.deepEqual(legacyAgentTabRedirect("notes"), {
     tab: "dynamic",
-    filter: "notes",
+    filter: "all",
   });
 });
 
@@ -77,9 +77,9 @@ test("旧链接改写后的 URL：替换不追加、顺手清掉作废参数", (
 
   const notes = legacyAgentSearchParams(new URLSearchParams("tab=notes"), {
     tab: "dynamic",
-    filter: "notes",
+    filter: "all",
   });
-  assert.equal(notes.toString(), "tab=dynamic&filter=notes");
+  assert.equal(notes.toString(), "tab=dynamic&filter=all");
 
   const calendar = legacyAgentSearchParams(
     new URLSearchParams("tab=calendar"),
@@ -95,8 +95,19 @@ test("旧链接改写后的 URL：替换不追加、顺手清掉作废参数", (
 });
 
 test("filter 只认白名单", () => {
-  assert.equal(resolveDynamicFilter("notes"), "notes");
-  assert.equal(resolveDynamicFilter("scheduled"), "scheduled");
+  assert.equal(resolveDynamicFilter("notes"), "all");
+  assert.equal(resolveDynamicFilter("scheduled"), "all");
   assert.equal(resolveDynamicFilter(null), "all");
   assert.equal(resolveDynamicFilter("nope"), "all");
+});
+
+
+test("event type filters and old bookmarks resolve safely", () => {
+  for (const value of ["market.*", "human.directive", "schedule.*", "agent.*", "risk.*", "contest.*", "system.*", "trading.*"]) {
+    assert.equal(resolveDynamicFilter(value), value);
+  }
+  for (const value of ["notes", "actions", "scheduled", "error"]) {
+    assert.equal(resolveAgentTab("dynamic"), "dynamic");
+    assert.equal(resolveDynamicFilter(value), "all");
+  }
 });

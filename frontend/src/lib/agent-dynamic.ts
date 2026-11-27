@@ -105,20 +105,12 @@ export function runMatchesFilter(
   run: AgentActionItem,
   filter: DynamicFilter
 ): boolean {
-  switch (filter) {
-    case "all":
-      return true;
-    case "notes":
-      return run.outputs.some((output) => output.kind === "note");
-    case "actions":
-      return run.detail?.outcome === "acted";
-    case "scheduled":
-      return run.outputs.some(
-        (output) => output.kind === "plan" || output.kind === "agenda"
-      );
-    case "error":
-      return isAnomaly(run);
-  }
+  if (filter === "all") return true;
+  const eventType = run.event_type;
+  if (!eventType) return false;
+  return filter.endsWith(".*")
+    ? eventType.startsWith(filter.slice(0, -1))
+    : eventType === filter;
 }
 
 export function filterDynamicRows(
@@ -126,12 +118,7 @@ export function filterDynamicRows(
   filter: DynamicFilter
 ): DynamicRow[] {
   if (filter === "all") return rows;
-  if (filter === "notes") {
-    // 独立 note 行本身就是一条判断；run 行则要有判断才留下。
-    return rows.filter(
-      (row) => row.kind === "note" || runMatchesFilter(row.run, filter)
-    );
-  }
+  // ???????????????????????????????
   return rows.filter(
     (row) => row.kind === "run" && runMatchesFilter(row.run, filter)
   );

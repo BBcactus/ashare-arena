@@ -93,3 +93,23 @@
     background-color: #0aa869;
   }
 }
+
+/* Each group includes its trailing gap, so -50% joins the identical copies. */
+@keyframes index-ticker-scroll {
+  to { transform: translateX(-50%); }
+}
+
+.index-ticker-track {
+  animation: index-ticker-scroll 36s linear infinite;
+}
+
+.index-ticker:hover .index-ticker-track,
+.index-ticker:focus-within .index-ticker-track {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce), (max-width: 899px) {
+  .index-ticker-track { animation: none; }
+  .index-ticker-group[aria-hidden="true"] { display: none; }
+  .index-ticker { overflow-x: auto; }
+}

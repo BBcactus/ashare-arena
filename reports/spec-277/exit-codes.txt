@@ -1,0 +1,4 @@
+typecheck=0
+test=0
+lint=0
+lint-card-spacing=1 (pre-existing AdminAgentToolsTab.tsx:168)
