@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-11-27
+updated: 2026-11-28
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -28,6 +28,15 @@ code_anchor: []
 - **验证**（2026-11-28，Windows + 主 checkout venv）：`pytest -q` → 3669 passed / 1 skipped；`ruff check app tests` → All checks passed；`scripts/check_docs.py` → 0 error 0 warning；`alembic upgrade head` → 已在 `20261245_promptsub01`，库内符合条件的 3 个 active agent 回填后 `config_changed=3 / capital_changed=3`，事务内重复执行不重复追加。
 - **未做 / 缺口**：①owner 重绑（`owner_user_id` 转让）目前没有写入口，事件里该字段永远不会变；②`contest.leaderboard_update` 仓库里只有 catalog 注册、没有 emit 点，资金块对它是防御式渲染；③`market_stream` / `event_delta`（S3）、silent 行为（S4）仍未做。
 
+### ✅ 已落地：市场时段上下文（假日名 + `market_session()` + `/market/session`，item 284 S1，2026-11-28）
+
+- 背景：owner 要「user_prompt 带时间+语境（盘前/集合竞价/早盘/午盘/盘后/休市/国庆休市/劳动节休市等）」，且前端顶栏周末/节假日显示「休市」。本片只做**后端基础**：休市表加节日名 + 纯函数时段判定 + 轻量读端点；前端顶栏与 prompt 注入（item 273 S3）后续接。**无迁移、无新表、`is_trading_day` 口径不变。**
+- **`holidays.json`**（`backend/app/marketdata/infrastructure/holidays.json`）：新增顶层 `_names: {日期: 节日名}`，覆盖 2025/2026/2027 全部**工作日休市日**（元旦/春节/清明节/劳动节/端午节/中秋节/国庆；2025-10-06 中秋、2027-09-15 中秋；周末不配名）。日期表结构一字未改，`_note` / `_maintenance` 说明它是可选增强、只影响展示。向后兼容：`_load_holidays()` 仍跳过所有非年份键。
+- **`marketdata/domain/trading_days.py`**：新增 `HOLIDAY_NAMES` / `holiday_name(day)`（名字键写坏时 import 跳过，不拖挂进程）；新增 `PHASE_LABELS`（`MarketPhase` → 盘前/集合竞价/早盘/午休/午盘/收盘集合竞价/盘后）与 `MarketSession(label, is_trading_day, holiday)` + `market_session(at=None)` 纯函数：非交易日 `label="休市"`、有名字 `"{名}休市"`，交易日走 `market_phase`。复用现有 `market_phase` / `is_trading_day`，不新造时间常量。`validate_holidays()` 增加 `_names` 校验（键必须是规范 ISO 且在对应年份日期表里、值非空），现网表 0 error。
+- **用例与端点**：新增 `marketdata/application/market_session.py::GetMarketSession`（`clock` 可注入，生产默认 `now_cn`；`now_text` 用北京时间墙钟 `%Y-%m-%d %H:%M:%S`；`is_estimated(day)` 为真时 `gap=trading_calendar.estimated`，HTTP 仍 200）。`GET /api/v1/market/session` 返回 `data.fact = {now_text, session_label, is_trading_day, holiday}`，容器装配 `container.get_market_session`。
+- **测试**：新增 `backend/tests/test_market_session.py` 26 例（9 个 `MarketPhase` 边界标签、周末无名「休市」、国庆/劳动节/春节/中秋「X休市」、全部 `_names` 都是休市日、三年度与七节日覆盖、`_names` 结构校验 4 例、端点非交易日/交易日 `now_text` 格式/预估年份 gap）。端点用假容器 + 固定时钟，不触库。
+- **验证**：`pytest tests/test_market_session.py tests/test_holidays_maintenance.py tests/test_trading_days.py tests/test_time_semantics.py -q` → 77 passed；全量门禁与 lint/docs 结果见本片交付报告。
+- **未做 / 注意**：`backend/app/agent/application/calendar.py` 的 `holiday` 仍恒 `None`（`holiday.name_unavailable`）——它现在具备填名条件，但日历契约与前端不在本片范围，留给后续片；`holidays.json` 2026 年表缺中秋节（2026-09-25，周五）需要 owner 按国务院公告核对（本片不改日期，只加名）。
 
 ### ✅ 已落地：system 组装 11 段 + `rebuild_key`（item 273 S1，2026-11-27）
 
