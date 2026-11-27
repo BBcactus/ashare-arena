@@ -33,6 +33,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "admin.account.delete": "删除股票账户",
     "admin.account.bind": "把账户绑给 Agent",
     "admin.account.unbind": "解绑账户与 Agent",
+    "admin.account.rules": "修改账户交易规则",
     "admin.capital.grant": "管理员注资",
     # ---- 管理端：管理员账号 ----
     "admin.admin.create": "新建管理员",

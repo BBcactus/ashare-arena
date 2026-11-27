@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：账户级配置 S3（建户写规则 + 管理端 PATCH rules，item 275，2026-11-27）
+
+- 背景：S1 把账户规则落成 `capital_account` 七列，S2 让下单门禁改读 `account.rules`，但**新建账户的规则没人写**——所有新户都落到数据库默认值，且存量账户被回填成 `{main}` 后没有批量放开入口。本片补「规则从哪来」的写路径和发布后放开入口，无新迁移。
+- **规则工厂**（`backend/app/trading/domain/account_rules.py`）：`build_account_rules(*, explicit, template)` 统一优先级——四档「显式（`mandate` 子对象或顶层同名字段）> 角色模板 `role.mandate` > `Settings` 四档默认」；`allowed_boards` **只认显式**，缺省 `{main}`（角色模板不提供板块授权，避免模板顺手放开创业板）；`allowed_playbooks` / `forbidden` 显式 > 模板 > 空。`update_account_rules(current, ...)` 是 PATCH 语义：`None` 不动、`[]` 显式清空。`_mandate_limits` 把 `Decimal` 解析错误统一成 `account.bad_mandate`，不给上层抛裸 `ValueError`。
+- **个人户 / 管理端建户**：`OpenPersonalAccount.execute` 与 `CreateAccount.execute` 新增 `rules_spec` / `role_template`；`POST /my/accounts` 与 `POST /admin/accounts` 新增可选 `role_name`，`binding_routes.role_template_of(session, role_name)` 从 `role.mandate` + `role_profile`（allowed_playbooks / forbidden）拼模板，未知角色 → `account.bad_role`。`AllocateCapital.execute` 新增可选 `rules`：带上才覆盖，不带保留账户现有规则（否则管理员放开过的板块会被下一次分配重置回建户快照）。
+- **比赛建户**：`_contest_rules_spec(contest)` 从 `contest.params` 取四档同名键、`allow_boards`（`"all"` / 数组 / 缺省 → `{main}`）与 `forbidden`；`allowed_playbooks` 固定空数组并注释指向未来 `params["allowed_playbooks"]`。`_fund_contest_account` 把它传给 `TradingAccountPort.ensure_account(..., rules_spec=)`，复用已有比赛账户时**不覆盖**。`UpdateContest` 补一条与「已有报名不能改报名费/初始资金」同口径的校验：已有报名时改四档或 `allow_boards` → 409 `contest.has_entries`（detail 带 `locked`），赛制参数仍是唯一事实源、账户规则只是报名快照。
+- **管理端放开入口**：`PATCH /api/v1/admin/accounts/{id}/rules`（`account:account:write`），body 七字段全部可选，传了才改；空 body → 400 `account.no_rules_change`；写 `AccountRules` + 审计 `admin.account.rules`（detail 带 `before` / `after`）。没有占用改名用的 `PATCH /admin/accounts/{id}`，走 `/rules` 子路径。
+- **读面**：`Account.to_payload()` 已带 `rules`；本片补 `binding_routes._account_payload`（管理端与 `/my/accounts` 共用）、`portfolio._account_echo`、`portfolio.list_accounts` 的 `items[]`，于是 MCP `account_query` 单选与列表两个分支都能读到 mandate / allowed_boards / allowed_playbooks / forbidden（只加字段不改旧字段）。
+- **测试**：新增 `backend/tests/test_account_rules_write.py` 15 例（显式 > 模板 > 默认、模板不供板块、`"all"`、非法 mandate、单字符串拒、局部更新、`[]` 清空、建户三种来源、分配带/不带 rules、管理端 PATCH 只改传的字段 + 审计 before/after + 空 body 400）；`test_competition.py` 的 `FakeTrading` 记录 `rules_spec`，新增 4 例（赛制映射、默认 all、报名后锁四档/板块、非规则参数仍可改）。
+- **验证**：`pytest backend/tests/ -q` → **3448 passed, 138 skipped, 1 failed + 5 errors（全部是 `test_token_budget_admin_db.py` 的 PG 密码环境性失败，与本片无关）**；`ruff check backend/app/` → All checks passed；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → OK。
+- **未做 / 风险**：S3 只保证「新建账户就带规则」，`/agent/me` 账户优先与 prompt 里的规则展示是 S4；个人户默认只主板，存量账户与需要创业板/科创板/北交所的账户必须走管理端 PATCH 放开（一次一个账户，暂无批量接口）；个股 / ST / 次新禁买池仍未实现，`forbidden` 仍是打法 key 黑名单。
+
 ### ✅ 已落地：MCP 工具瘦身 片 5（agent 级能力覆盖 + 后台「工具/订阅」两页，item 274，2026-11-27）
 
 - 依据：片4 留了两个缺口——① 后台 agent 详情只有「唤醒订阅」一个字段，工具面完全没展示；② `strategy.config` 只能按角色开，想给一个 agent 开就得给同角色所有 agent 一起开（或单独造一个角色）。本片补「单 agent 能力覆盖」写路径和后台两个 tab，**不动任何 MCP 工具签名/数量**（`EXPECTED_TOOL_COUNT` 仍 76）。

@@ -41,6 +41,42 @@ from app.shared.kernel.time import now_cn, to_beijing_iso, trade_date_of
 MAX_CONTESTS_PER_LIST = 200
 MAX_LEADERBOARD_ROWS = 200
 
+#: 赛制 params 里映射到账户 mandate 的四档键（与 trading.domain.account_rules 同名）
+_MANDATE_PARAM_KEYS: tuple[str, ...] = (
+    "max_position_pct",
+    "max_gross_pct",
+    "max_daily_loss_pct",
+    "max_trades_per_day",
+)
+
+
+def _contest_rules_spec(contest: Contest) -> dict[str, object]:
+    """把赛制参数转成账户规则入参（item 275 S3，设计 §5.3 / §7.2）。
+
+    `contest.params` 是唯一事实源，账户规则只是报名时的快照：
+    - 四档取 params 同名键，缺失由 `build_account_rules` 回落 settings 默认；
+    - `allow_boards`：`"all"` → 全板块，数组 → 子集，缺失 / 空数组 → `{main}`；
+    - `forbidden`：缺省空（空 = 不禁）；
+    - 打法白名单赛制暂未定义 → 空（不限），未来接 `params["allowed_playbooks"]`。
+    """
+    params = contest.params or {}
+    boards = params.get("allow_boards")
+    if isinstance(boards, (list, tuple)) and not boards:
+        # 空 = 没配，按 fail-closed 落 {main}；「一个板块都不许」不属于赛制语义。
+        boards = None
+    return {
+        "mandate": {
+            key: params[key]
+            for key in _MANDATE_PARAM_KEYS
+            if params.get(key) is not None
+        },
+        "allowed_boards": boards,
+        # 赛制暂未定义打法白名单；将来加 `contest.params["allowed_playbooks"]` 即可。
+        "allowed_playbooks": [],
+        "forbidden": params.get("forbidden") or [],
+    }
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -134,6 +170,16 @@ class UpdateContest:
         entries = await self.repo.count_entries(contest_id)
         if entries and (entry_fee is not None or initial_capital is not None):
             raise Conflict("已有报名，不能再改报名费/初始资金", code="contest.has_entries")
+        if entries and params:
+            # 账户规则是报名时的快照（设计 §5.3）：已建户后改四档 / 板块会让同赛
+            # 不同 agent 的规则分叉，一律拒绝；要调就取消报名重新报。
+            locked = sorted({*_MANDATE_PARAM_KEYS, "allow_boards"} & params.keys())
+            if locked:
+                raise Conflict(
+                    "已有报名，不能再改赛制四档或板块授权（账户规则是报名时的快照）",
+                    code="contest.has_entries",
+                    detail={"locked": locked},
+                )
 
         merged = dict(contest.params)
         if params:
@@ -342,6 +388,7 @@ async def _fund_contest_account(
     """比赛账户的钱只能来自用户本金池：先校验池够（初始资金 + 报名费），再建账户并分配。
 
     账户先以 0 资金创建，随后 `AllocateCapital` 分配；dedupe_key 保证重试不双扣。
+    建户时把赛制派生的规则落成快照（`_contest_rules_spec`）。
     """
     principal_id = await trading.user_principal(agent.agent_id)
     fee = contest.entry_fee
@@ -357,6 +404,7 @@ async def _fund_contest_account(
         Decimal("0.00"),
         agent_id=agent.agent_id,
         contest_id=contest.id,
+        rules_spec=_contest_rules_spec(contest),
     )
     await trading.allocate_capital(
         principal_id,

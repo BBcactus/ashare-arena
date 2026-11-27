@@ -13,8 +13,9 @@ fail-closed：板块没配（`None`）按「只放行主板」处理，不按「
 """
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from app.shared.kernel.errors import InvalidArgument
@@ -28,6 +29,16 @@ ALL_BOARDS: frozenset[Board] = frozenset(Board)
 
 CODE_BAD_BOARDS = "account.bad_boards"
 CODE_BAD_BOARD = "account.bad_board"
+CODE_BAD_MANDATE = "account.bad_mandate"
+CODE_BAD_RULES = "account.bad_rules"
+
+#: mandate 四档字段名（请求体 / 赛制参数 / 角色模板共用）
+MANDATE_FIELDS: tuple[str, ...] = (
+    "max_position_pct",
+    "max_gross_pct",
+    "max_daily_loss_pct",
+    "max_trades_per_day",
+)
 
 #: 下单闸门拒单码（`docs/risk-control.md` 的 mandate 家族）
 CODE_BOARD = "risk.mandate.board"
@@ -198,3 +209,133 @@ def check_account_rules(
             detail={"playbook": name or None, "allowed_playbooks": list(rules.allowed_playbooks)},
         )
     return None
+
+
+def _mandate_limits(values: Mapping[str, Any]) -> MandateLimits:
+    """把原始四档转成值对象；越界/类型错统一转 `InvalidArgument`（不裸抛 ValueError）。"""
+    try:
+        return MandateLimits(
+            max_position_pct=Decimal(str(values["max_position_pct"])),
+            max_gross_pct=Decimal(str(values["max_gross_pct"])),
+            max_daily_loss_pct=Decimal(str(values["max_daily_loss_pct"])),
+            max_trades_per_day=int(values["max_trades_per_day"]),
+        )
+    except (InvalidOperation, KeyError, TypeError, ValueError) as exc:
+        raise InvalidArgument(f"账户 mandate 非法：{exc}", code=CODE_BAD_MANDATE) from exc
+
+
+def _names(value: Any, field_name: str) -> tuple[str, ...]:
+    """打法 / 禁买名单必须是字符串数组；单个字符串会被 `_clean_names` 拆成字符，明确拒绝。"""
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes)):
+        raise InvalidArgument(
+            f"{field_name} 必须是字符串数组，不能是单个字符串", code=CODE_BAD_RULES
+        )
+    try:
+        items = tuple(value)
+    except TypeError as exc:
+        raise InvalidArgument(
+            f"{field_name} 必须是字符串数组", code=CODE_BAD_RULES
+        ) from exc
+    if not all(isinstance(item, str) for item in items):
+        raise InvalidArgument(
+            f"{field_name} 的每一项都必须是字符串", code=CODE_BAD_RULES
+        )
+    return items
+
+
+def build_account_rules(
+    *,
+    explicit: Mapping[str, Any] | None = None,
+    template: Mapping[str, Any] | None = None,
+) -> AccountRules:
+    """按「显式 > 模板 > 缺省」组装规则（item 275 / S3 写路径的唯一入口）。
+
+    - 四档：`explicit` 的 `mandate` 子对象或顶层同名字段 > `template["mandate"]`
+      > `MandateLimits()` 默认；`0` 视为未填（与 identity 建 agent 的口径一致）。
+    - 板块：`explicit["allowed_boards"]` 给了就归一；没给一律 `{main}`（fail-closed），
+      **不从模板取**——角色模板不提供板块授权。
+    - 打法 / 禁买：`explicit` > `template` > 空（空 = 不限）。
+
+    `explicit`/`template` 是原始 dict（请求体 / 角色 mandate / 赛制 params），
+    不是 `AccountRules`——构造口子只有这里，归一与校验一次做完。
+    """
+    explicit = explicit or {}
+    template = template or {}
+
+    defaults = MandateLimits()
+    merged: dict[str, Any] = {name: getattr(defaults, name) for name in MANDATE_FIELDS}
+
+    template_mandate = template.get("mandate")
+    if isinstance(template_mandate, Mapping):
+        for name in MANDATE_FIELDS:
+            if template_mandate.get(name):
+                merged[name] = template_mandate[name]
+    explicit_mandate = explicit.get("mandate")
+    if isinstance(explicit_mandate, Mapping):
+        for name in MANDATE_FIELDS:
+            if explicit_mandate.get(name):
+                merged[name] = explicit_mandate[name]
+    # 赛制 params 的四档是顶层键（`contest.params["max_position_pct"]`），一并接受。
+    for name in MANDATE_FIELDS:
+        if explicit.get(name):
+            merged[name] = explicit[name]
+
+    boards = explicit.get("allowed_boards")
+    if boards is None:
+        boards = DEFAULT_BOARDS
+
+    playbooks = explicit.get("allowed_playbooks")
+    if playbooks is None:
+        playbooks = template.get("allowed_playbooks")
+    forbidden = explicit.get("forbidden")
+    if forbidden is None:
+        forbidden = template.get("forbidden")
+
+    return AccountRules(
+        mandate=_mandate_limits(merged),
+        allowed_boards=boards,
+        allowed_playbooks=_names(playbooks, "allowed_playbooks"),
+        forbidden=_names(forbidden, "forbidden"),
+    )
+
+
+def update_account_rules(
+    current: AccountRules,
+    *,
+    mandate: Mapping[str, Any] | None = None,
+    allowed_boards: Any = None,
+    allowed_playbooks: Any = None,
+    forbidden: Any = None,
+) -> AccountRules:
+    """在现有规则上做局部更新：`None` = 不动，`[]` = 显式清空（板块/打法）。
+
+    管理端 PATCH 与存量账户批量放开共用：传了什么改什么，没传的字段保持现状，
+    不会把管理员没提的板块 / 打法顺手重置成默认。
+    """
+    merged: dict[str, Any] = {
+        "max_position_pct": current.mandate.max_position_pct,
+        "max_gross_pct": current.mandate.max_gross_pct,
+        "max_daily_loss_pct": current.mandate.max_daily_loss_pct,
+        "max_trades_per_day": current.mandate.max_trades_per_day,
+    }
+    if mandate:
+        for name in MANDATE_FIELDS:
+            if mandate.get(name) is not None:
+                merged[name] = mandate[name]
+
+    return AccountRules(
+        mandate=_mandate_limits(merged),
+        allowed_boards=(
+            current.allowed_boards if allowed_boards is None else allowed_boards
+        ),
+        allowed_playbooks=(
+            current.allowed_playbooks
+            if allowed_playbooks is None
+            else _names(allowed_playbooks, "allowed_playbooks")
+        ),
+        forbidden=(
+            current.forbidden if forbidden is None else _names(forbidden, "forbidden")
+        ),
+    )

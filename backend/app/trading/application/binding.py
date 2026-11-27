@@ -7,12 +7,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Any
 
 from app.shared.kernel.errors import Conflict, NotFound
 from app.shared.kernel.time import now_utc
 from app.trading.application.capital import refund_archived_account
+from app.trading.domain.account_rules import build_account_rules
 from app.trading.domain.models import Account, AccountBinding
 from app.trading.domain.ports import TradingRepository
 
@@ -206,7 +209,10 @@ class CreateAccount:
         initial_capital: Decimal,
         source: str = "personal",
         name: str = "",
+        rules_spec: Mapping[str, Any] | None = None,
+        role_template: Mapping[str, Any] | None = None,
     ) -> Account:
+        """管理员手工建户。规则同样走「显式 > 角色模板 > 缺省」（item 275 S3）。"""
         if initial_capital <= 0:
             raise Conflict("初始资金必须大于 0", code="account.bad_capital")
         clean_name = (name or "").strip()
@@ -222,6 +228,7 @@ class CreateAccount:
             withdrawable_cash=initial_capital,
             source=source,
             name=clean_name,
+            rules=build_account_rules(explicit=rules_spec, template=role_template),
         )
         account = await self.repo.add_account(account)
         await self.repo.commit()

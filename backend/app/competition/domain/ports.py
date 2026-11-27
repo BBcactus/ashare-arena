@@ -1,10 +1,11 @@
 """竞技领域端口（domain 定义，infrastructure 实现）。"""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import Protocol
+from typing import Any, Protocol
 
 from app.competition.domain.models import (
     AgentRecord,
@@ -122,8 +123,12 @@ class TradingAccountPort(Protocol):
         *,
         agent_id: int | None = None,
         contest_id: int | None = None,
+        rules_spec: Mapping[str, Any] | None = None,
     ) -> int:
-        """确保该 agent 在这场比赛的专用账户存在，返回 account_id（硬隔离，不复用个人账户）。"""
+        """确保该 agent 在这场比赛的专用账户存在，返回 account_id（硬隔离，不复用个人账户）。
+
+        `rules_spec` 是赛制派生的账户规则（四档 / 板块 / 禁买），建户时落成快照。
+        """
         ...
 
     async def ensure_personal_account(self, principal_id: int) -> int:
