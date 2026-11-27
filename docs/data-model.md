@@ -237,6 +237,12 @@ UNIQUE(board_code, kind, trade_date)
 > 2026-11-24（item 139）前 `upsert_sector_daily` 只写名称/占比/`ingested_at`，`amount` 与
 > `up_count`/`down_count` 全历史 NULL，板块榜只能显示「—」。上游 clist 只有涨/跌/平家数，
 > **没有板块涨停家数**，`zt_count` 不要用 `up_count` 冒充。
+>
+> **`share` 分母口径（item 270 核实）**：`total = Σ 该 kind 全部板块的 amount`，与 ztlab 的
+> 「板块成交额 ÷ 所有行业板块成交额之和」一致；**不是**全市场个股成交额总和（11-27 实测全市场
+> 2.02 万亿 vs 行业板块之和 6.05 万亿，差 3 倍——板块 amount 是成分股加总，个股在同多个板块里重复计）。
+> `crowd = share ÷ 近 5 个交易日 share 均值`，历史不足 5 日不给值。
+> 盘中实时水位（`sector_water_get`）用同一分母口径，见 `sector_flow_tick`。
 
 ### sector_flow_daily（板块资金流日线，回溯用）
 
@@ -478,6 +484,29 @@ name_initials   text         -- 首字母，text_pattern_ops 索引支撑前缀�
 ingested_at     timestamptz
 ```
 > `sector_daily` / `sector_member` 只存 `board_code`，**板块名称与拼音的唯一来源是这张表**——不要在别处再抄一份名称映射。
+
+### sector_flow_tick（盘中逐只资金流快照，item 270）
+```
+captured_at   timestamptz PK(1)  -- 采集时点（每 2 分钟一拍，也是读路径的 as_of）
+code          text PK(2)         -- 股票代码
+trade_date    date               -- 交易日（用于保留期清理与按天取最新一拍）
+price         Decimal(10,3)      -- 现价（东财 f2）
+change_pct    Decimal(7,4)       -- 当日涨跌幅（f3，ratio：0.0512 = +5.12%）
+amount        Decimal(18,2)      -- 当日累计成交额（f6，元）
+main_net      Decimal(18,2)      -- 当日累计主力净额（f62，元）
+ingested_at   timestamptz
+```
+索引：`(trade_date, captured_at)`（读路径固定取当日最新一拍）。
+
+> **生产者**：`sector-flow-live` 轮询任务（`PollSectorFlow`，连续竞价每 2 分钟，09:30–11:30 / 13:00–15:00 + 15:00 后收尾轮），
+> 复用全市场 `ulist` 56 批×100 只的既有采集，**不新增任何上游请求**；一拍约 5570 行，一天约 120 拍 ≈ 67 万行。
+>
+> **为什么个股级**：板块水位可以逐只求和得到，反过来不行；且动态板块成分每天重算，只有原始逐只值才能追溯口径。
+>
+> **读路径**：`sector_water_get` / `GET /api/v1/market/sector-water` 盘中只查这张表（`source=local`，`as_of` = `captured_at`），
+> 不打上游——agent 再多也不放大东财压力。`sector_daily` 当天 15:25 落库后立刻切回收盘定格值（`source=sector_daily`）。
+>
+> **保留期**：`sector_flow_tick_retention_days`（默认 5 天），每天 16:36 `sector-flow-tick-purge` 清理。
 
 ### sector_flow_recon（板块资金本地口径 vs 上游的影子对拍留档）
 ```

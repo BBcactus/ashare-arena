@@ -42,8 +42,9 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 16:25 | `margin` 两融余额（东财 datacenter 最新一行，T+1 发布；排在 16:30 新鲜度守卫之前） | `margin_trade_daily` |
 | 16:30 | `data-freshness` 盘后数据新鲜度守卫（只读体检，不写行情表） | 结论进 `task_run.result` + warning 日志 |
 | 16:35 | `intraday-purge` 清理 90 天前的盘中情绪快照（保留期 `MARKET_INTRADAY_RETENTION_DAYS`，默认 90；重跑幂等） | `market_intraday` |
+| 16:36 | `sector-flow-tick-purge` 清理 5 天前的盘中逐只资金流快照（保留期 `SECTOR_FLOW_TICK_RETENTION_DAYS`，默认 5；重跑幂等） | `sector_flow_tick` |
 | 连续竞价每 3 分钟 | `intraday-snapshot` 盘中情绪快照（三池家数，周期任务，非交易日/午休不落库） | `market_intraday` |
-| 连续竞价每 5 分钟 | `sector-flow-live` 盘中板块资金快照（全市场 `ulist` 56 批 → 内存聚合，**不落库**） | 无（内存 `SectorLiveCache`） |
+| 连续竞价每 2 分钟 | `sector-flow-live` 盘中板块资金快照（全市场 `ulist` 56 批 → 逐只快照落库 + 内存聚合） | `sector_flow_tick`（一拍约 5570 行，一天约 67 万行） |
 
 > **item 243 S5（2026-11-26）**：新增 `agent-context-cleanup`（04:10，排在采集与盘中之前）。它沿用
 > `add_daily_job`，**只在交易日跑**——长假期间不跑不影响结果，下一个交易日补跑即可（扫描谓词按
@@ -68,11 +69,17 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 > 生产者与 `TABLE_SPECS` 新鲜度检查保留不动。
 >
 > **item 170（2026-11-24）**：`flows` 的 universe 从「三池 ∪ 持仓」（11-23 实测 199 只）改成**当日 `kline_daily` 全体代码**
-> （实测 5570 只，56 批 × 100，2.8s），否则板块聚合只有 3.5% 的成分股有资金流；盘中另有 `sector-flow-live` 每 5 分钟
-> 抓一次全市场 `f62`（累计主力净额）+ `f6`（成交额）只放内存，收盘 15:45 用 `sector-flow-recon` 与上游 `sector_flow_daily`
+> （实测 5570 只，56 批 × 100，2.8s），否则板块聚合只有 3.5% 的成分股有资金流；盘中另有 `sector-flow-live` 每 2 分钟
+> 抓一次全市场 `f62`（累计主力净额）+ `f6`（成交额）+ `f3`（涨跌）+ `f2`（最新价），只放内存，收盘 15:45 用 `sector-flow-recon` 与上游 `sector_flow_daily`
 > 逐板块对拍并留 5 天记录。三个新任务的开关与间隔：`SECTOR_LIVE_ENABLED`（默认 true）、`SECTOR_LIVE_INTERVAL_SECONDS`
 > （默认 300）；`sector-flow-recon` 随 `SECTOR_LIVE_ENABLED` 一起注册。它们与 `pulse`（默认 300s）各占自己的
 > interval job 名，互不抢占。
+>
+> **item 270（2026-11-27）**：`sector-flow-live` 抓到的逐只值不再只放内存——每次采集（约 5570 只）批量写
+> `sector_flow_tick`（主键 `(captured_at, code)`，同一拍重跑幂等），盘中板块水位 `/market/sector-water` 与
+> MCP `sector_water_get` 只从这张表聚合（`source=local`，`as_of` = 那一拍时点），**读路径不打上游**；
+> 当天 15:25 `sector_daily` 落库后立刻切回收盘定格值。写入失败不抛穿调度器，只记 `sector_flow.tick_not_persisted`
+> gap（资金流读路径不受影响）。保留 5 天（`SECTOR_FLOW_TICK_RETENTION_DAYS`），16:36 `sector-flow-tick-purge` 清理。
 >
 > **item 172（2026-11-24）**：新增 `float-shares`（15:15，`securities.float_shares`）：`/market/ranking` 的换手率需要一个
 > 分母「流通股本」，此前 `securities` 没有这一列，排行只能整表打上游。**为什么是 15:15**：排行读库的定格时点是 15:30

@@ -11,6 +11,22 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：板块水位实时化（盘中 2 分钟全市场快照落库 + 水位实时聚合，item 270，2026-11-27）
+
+- 背景：`sector_water` 一直只读收盘 15:25 落库的 `sector_daily`，盘中 agent 看不到「截至当前」的水位；而 `sector-flow-live`（item 170）本来就在连续竞价每拍抓全市场 `ulist` 的 `amount`/`main_net`/`change_pct`，只是只放内存、不算水位。本片**不新增任何上游请求**：把已有的一拍逐只值落库，水位从这张表实时聚合。
+- **口径结论（先核实再实现）**：`sector_daily.share` 的分母是 `Σ 同 kind 全部板块的 amount`（`upsert_sector_daily` 里 `total = sum(amount)`），不是全市场个股成交额总和——11-27 实测全市场 2.02 万亿 vs 行业板块之和 6.05 万亿，差 3 倍是因为板块 amount 是成分股加总、个股在多个板块（申万一级/二级/三级）里重复计。与 ztlab 的「share = 板块成交额 ÷ 所有行业板块成交额之和」一致。盘中实时 share 用同一分母（含动态板块进分母），11-27 实测实时/收盘对同一板块 `BK1201` 都是 0.0880。
+- **落库粒度（owner 2026-11-27 拍板：个股级全落）**：新表 `sector_flow_tick`（`backend/app/marketdata/infrastructure/models.py`，PK `(captured_at, code)`，列 `trade_date/price/change_pct/amount/main_net/ingested_at`，索引 `(trade_date, captured_at)`），迁移 `backend/alembic/versions/20261242_water01_sector_flow_tick.py`（`down_revision = 20261241_glance01`）。一拍约 5570 行，**owner 定 2 分钟一拍 → 一天约 120 拍 ≈ 67 万行**，保留 5 天（`SECTOR_FLOW_TICK_RETENTION_DAYS`），16:36 `sector-flow-tick-purge`（`backend/app/marketdata/application/purge_sector_flow_ticks.py`）删 `trade_date < 今天 − 5`。板块级可由个股级聚合，反过来不行，所以只落个股级。
+- **采集**：`PollSectorFlow.execute`（`backend/app/marketdata/application/sector_flow_local.py`）在 `store_snapshot` 之后调 `port.persist_ticks(...)`；`LocalSectorFlowAdapter.persist_ticks`（`backend/app/marketdata/infrastructure/sector_flow_local.py`）走 `SqlSyncRepository.persist_sector_flow_ticks`（1000 行一批 `on_conflict_do_update`，同拍重跑不产生重复行）。落库失败不抛穿调度器：`except SQLAlchemyError` → `logger.warning` + 返回 0 → `PollResult.gaps += "sector_flow.tick_not_persisted"`，资金流读路径照旧吃内存快照。`FlowTick` 顺带补 `price`（`f2`），随同一批请求返回，不新增请求。
+- **频率（owner 2026-11-27：5 → 2 分钟）**：`sector_live_interval_seconds` 默认 `300 → 120`，`DEFAULT_POLL_SECONDS = 120.0`；「新鲜」窗口跟着收紧到两拍（`max(interval × 2, 240)` 秒），`LocalSectorFlowAdapter` 与 `GetSectorWater` 用同一个值。
+- **水位算法**（`live_sector_water(...)`，纯函数）：`share = 板块 amount ÷ Σ 同 kind 板块 amount`（4 位）；`crowd = share ÷ 前 5 个交易日收盘 share 均值`（3 位），历史**必须**满 5 天才算，不足 `crowd=null` + `crowd_gap=sector_water.history_short`（不外推）；动态/风格板块（`DYNAMIC_BOARD_KEYWORDS`）照旧不给值，进 `falling[]` 带 `gap=sector_water.dynamic_members`，但**进分母**（与收盘同口径）。
+- **读路径**（`backend/app/marketdata/application/board_history.py` 的 `GetSectorWater`）：当 `sector_daily` 已有当天数据（收盘 15:25 后）→ 走收盘定格，`fact.source="sector_daily"`、`as_of = 当天 15:25`；否则看 `latest_sector_flow_capture(today)` 并过 `live_capture_usable`（同日、不过期：盘中 ≤ 两拍、午休 ≤ 90 分钟、15:00 后 ≤ 30 分钟快照 TTL）→ `fact.source="local"` + `data_source="sector_flow_tick"` + `as_of = captured_at`；都不满足 → 回退最近一个收盘定格并带 `live_gap=sector_water.live_unavailable`。**读路径只读库，不打上游**，MCP `sector_water_get` 与 `GET /api/v1/market/sector-water` 同源。
+- **验证**：
+  - 纯函数/读路径：`backend/tests/test_sector_water_live.py` 16 例（share 分母含动态板块、精度、动态板块 gap、crowd 满 5 日 1.5、历史 4 天 null、limit 与 board_count、`live_capture_usable` 10 组参数含跨日/未来拍/午休/盘后、四个读路径分支）；`test_sector_flow_local.py` 加 2 例（每拍落库计数、落库失败落 gap）与 `f2` 解析断言。
+  - 真库：`alembic upgrade head` → `20261240_output01 → 20261241_glance01 → 20261242_water01`；盘后 force 跑一拍 `PollSectorFlow.execute(force=True)` → `persisted_ticks=5576`、`requested/received=5576`、`failed_batches=0`、`elapsed_seconds=2.794`。
+  - 真库聚合自证：`sector_flow_tick ⋈ sector_member` 独立 SQL 的总计 `6,051,846,540,598.77`、首位板块 `BK1201 532,376,713,550.10`、share `0.088` 与 `live_sector_water` 输出逐位一致；与同板块收盘定格 `(0.0880, 532,391,793,249.00)` 差 0.005%（实时拍就在收盘后，理论上应相等）。
+  - 接口：`TestClient` 打 `GET /api/v1/market/sector-water?kind=industry|concept&limit=2` → 200，盘后 `source="sector_daily"`、`as_of="2026-11-27T15:25:00+08:00"`；模拟「15:25 前」（只把 `sector_daily_latest` 减一天、其余走真库）→ `source="local"`、`data_source="sector_flow_tick"`、`as_of` 等于那一拍 `captured_at`、`crowd_days=5`、`skipped_dynamic=0`。
+  - 门禁：`pytest tests -q`（见下）／`ruff check app tests` 全过。
+- **未做**：①`rank_pct`（60 日分位）盘中没算——它要 60 日收盘序列，盘中按「截至昨天的 60 日 + 今天的实时 share」插进去会与收盘口径错位，等 owner 要了再做；②动态板块盘中仍不给值（本片只让它进分母）；③前端不显示实时水位徽标（本片只动后端）。
 ### ✅ 已落地：唤醒预置行情快照 + 常驻行情流调研（item 269，2026-11-27）
 
 - 背景：agent 拿行情是「请求-响应」——醒了才调 `quote_get` / `index_snapshot_get` / `position_get`，中间发生了什么它不知道。本片（owner 拍板「AB 都做」）A 部分实现「唤醒即拿到最新行情面（零工具调用）」，B 部分只出调研文档。**不动 frontend**。

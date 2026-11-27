@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -21,6 +21,7 @@ from app.marketdata.domain.models import (
     AuctionTick,
     DailyBar,
     DtStock,
+    FlowTick,
     Kline,
     LhbDetail,
     NewsItem,
@@ -59,6 +60,7 @@ from app.marketdata.infrastructure.models import (
     SectorDaily,
     SectorFlowDaily,
     SectorFlowRecon,
+    SectorFlowTick,
     SectorMember,
     SectorMeta,
     Security,
@@ -2230,6 +2232,122 @@ class SqlSyncRepository:
         for index, item in enumerate(boards, start=1):
             item["rank"] = index
         return {"kind": kind, "trade_date": latest.isoformat(), "boards": boards[:limit]}
+
+    # -------------------------------------------------------------- 盘中板块水位（item 270）
+    async def persist_sector_flow_ticks(
+        self,
+        *,
+        trade_date: date,
+        captured_at: datetime,
+        ticks: Mapping[str, FlowTick],
+        ingested_at: datetime,
+    ) -> int:
+        """一拍全市场逐只快照落 `sector_flow_tick`（同一拍重跑按主键覆盖，幂等）。"""
+        if not ticks:
+            return 0
+        rows = [
+            {
+                "captured_at": captured_at,
+                "code": code,
+                "trade_date": trade_date,
+                "price": tick.price,
+                "change_pct": tick.change_pct,
+                "amount": tick.amount,
+                "main_net": tick.main_net,
+                "ingested_at": ingested_at,
+            }
+            for code, tick in ticks.items()
+        ]
+        for chunk in _chunks(rows):
+            stmt = insert(SectorFlowTick).values(chunk)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[SectorFlowTick.captured_at, SectorFlowTick.code],
+                set_={
+                    "trade_date": stmt.excluded.trade_date,
+                    "price": stmt.excluded.price,
+                    "change_pct": stmt.excluded.change_pct,
+                    "amount": stmt.excluded.amount,
+                    "main_net": stmt.excluded.main_net,
+                    "ingested_at": stmt.excluded.ingested_at,
+                },
+            )
+            await self._session.execute(stmt)
+        return len(rows)
+
+    async def sector_daily_latest(self, *, kind: str) -> date | None:
+        """该 kind 在 `sector_daily` 里的最新交易日（判断今天收盘定格是否已落库）。"""
+        return await self._session.scalar(
+            select(func.max(SectorDaily.trade_date)).where(SectorDaily.kind == kind)
+        )
+
+    async def latest_sector_flow_capture(self, *, trade_date: date) -> datetime | None:
+        """该交易日最新一拍快照的时点；没有就 None（读路径据此回退收盘定格）。"""
+        return await self._session.scalar(
+            select(func.max(SectorFlowTick.captured_at)).where(
+                SectorFlowTick.trade_date == trade_date
+            )
+        )
+
+    async def sector_live_board_amounts(self, *, captured_at: datetime) -> dict:
+        """把某一拍逐只成交额按 `sector_member` 聚合成板块成交额（含动态板块）。
+
+        **动态板块也计入**：水位分母要与收盘 `sector_daily.share` 同口径（同 kind 全部板块
+        成交额之和），少算它们会让概念板块的 share 整体虚高 20%+。动态板块自己那一行
+        仍然标 gap 不给值（成分快照对不上），只借它进分母。
+        """
+        rows = await self._session.execute(
+            select(SectorMember.board_code, func.sum(SectorFlowTick.amount))
+            .join(SectorFlowTick, SectorFlowTick.code == SectorMember.code)
+            .where(
+                SectorFlowTick.captured_at == captured_at,
+                SectorFlowTick.amount.is_not(None),
+            )
+            .group_by(SectorMember.board_code)
+        )
+        amounts = {str(board): value for board, value in rows.all() if value is not None}
+        names, kinds = await self.sector_names_kinds()
+        return {"amounts": amounts, "names": names, "kinds": kinds}
+
+    async def sector_share_history(
+        self, *, kind: str, before: date, days: int = 5
+    ) -> dict[str, list[Decimal]]:
+        """该 kind 在 `before` 之前最近 N 个交易日的收盘 share（每板块一条，按日倒序）。
+
+        只认已收盘的 `sector_daily`：盘中 crowd 的分母是「历史 5 日均值」，不能拿当天
+        实时值凑数，否则 crowd 永远等于 1。
+        """
+        day_rows = (
+            await self._session.execute(
+                select(SectorDaily.trade_date)
+                .where(SectorDaily.kind == kind, SectorDaily.trade_date < before)
+                .distinct()
+                .order_by(SectorDaily.trade_date.desc())
+                .limit(days)
+            )
+        ).scalars().all()
+        if not day_rows:
+            return {}
+        rows = await self._session.execute(
+            select(SectorDaily.board_code, SectorDaily.trade_date, SectorDaily.share).where(
+                SectorDaily.kind == kind,
+                SectorDaily.trade_date.in_(day_rows),
+                SectorDaily.share.is_not(None),
+            )
+        )
+        by_board: dict[str, dict[date, Decimal]] = {}
+        for board_code, trade_date, share in rows.all():
+            if share is None:
+                continue
+            by_board.setdefault(str(board_code), {})[trade_date] = Decimal(share)
+        return {
+            board_code: [shares[day] for day in day_rows if day in shares]
+            for board_code, shares in by_board.items()
+        }
+
+    async def delete_sector_flow_ticks_before(self, cutoff: date) -> int:
+        stmt = delete(SectorFlowTick).where(SectorFlowTick.trade_date < cutoff)
+        result = await self._session.execute(stmt)
+        return int(result.rowcount or 0)
 
     async def recent_news(self, *, limit: int = 30, source: str | None = None) -> list[dict]:
         stmt = select(News).order_by(News.published_at.desc()).limit(limit)

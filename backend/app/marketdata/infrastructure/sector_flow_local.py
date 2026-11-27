@@ -4,14 +4,15 @@
 
 - 引用数据（全市场代码 / 板块成分 / 板块名与类别）按交易日缓存一份——一天内不会变，
   16:00 的 `members` 任务刷新后进程重启或跨日自然重取；
-- 逐只快照**不落库**，只进 `SectorLiveCache`；
+- 逐只快照**落库**（`sector_flow_tick`，一拍一次批量 upsert）：盘中板块水位只从这张表
+  聚合，读路径不打上游；落库失败不抛，返回 0 由用例记 gap；
 - 单批失败用上一拍的值兜底并计入 `stale_codes`，跨交易日不继承上一拍的脏值；
 - 对拍只写 `sector_flow_recon`（每天每 kind 一行，留 5 天），不改上游 `sector_flow_daily`。
 """
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import date, datetime
 from decimal import Decimal
@@ -144,6 +145,36 @@ class LocalSectorFlowAdapter:
 
     def store_snapshot(self, snapshot: SectorFlowSnapshot) -> None:
         self._cache.store(snapshot)
+
+    async def persist_ticks(
+        self,
+        *,
+        trade_date: date,
+        captured_at: datetime,
+        ticks: Mapping[str, FlowTick],
+    ) -> int:
+        """一拍逐只快照落 `sector_flow_tick`（盘中水位的唯一数据源）。
+
+        写失败不抛：返回 0，让 `PollSectorFlow` 记 `sector_flow.tick_not_persisted` gap。
+        内存快照照旧可用——资金流读路径不受影响，只是水位读不到这一拍。
+        """
+        if not ticks:
+            return 0
+        try:
+            async with self._session_scope() as repo:
+                written = await repo.persist_sector_flow_ticks(
+                    trade_date=trade_date,
+                    captured_at=captured_at,
+                    ticks=ticks,
+                    ingested_at=self._clock(),
+                )
+                await repo.commit()
+        except SQLAlchemyError as exc:
+            logger.warning(
+                "sector_flow_tick persist failed: %s", exc, extra={"trade_date": str(trade_date)}
+            )
+            return 0
+        return written
 
     def cached_snapshot(self, *, now: datetime | None = None) -> SectorFlowSnapshot | None:
         return self._cache.get(now=now)
