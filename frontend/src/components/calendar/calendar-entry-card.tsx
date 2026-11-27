@@ -170,11 +170,7 @@ export function CalendarEntryCard({ group, showAgent }: CalendarEntryCardProps) 
           </Button>
         ) : (
           <>
-            {showAll && group.entries.length > meta.limit ? (
-              <ScrollArea className="max-h-64 pr-2">{list}</ScrollArea>
-            ) : (
-              list
-            )}
+            {list}
             <div className="mt-1.5 flex items-center gap-2">
               {remaining > 0 ? (
                 <Button
