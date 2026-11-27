@@ -37,7 +37,7 @@ from app.agent.domain.models import (
     WatchSource,
 )
 from app.agent.domain.outputs import AgentOutput
-from app.agent.domain.watch import WatchQuote
+from app.agent.domain.watch import WatchQuote, WatchSubject
 
 
 class AgentRepositoryPort(Protocol):
@@ -588,6 +588,22 @@ class WatchQuotePort(Protocol):
     """watch 评估所需的行情端口：只取当前快照，不落库、不写行情。"""
 
     async def get_quotes(self, codes: list[str]) -> dict[str, WatchQuote]: ...
+
+
+class WatchIndexPort(Protocol):
+    """watch 评估所需的指数快照端口（键为 `sh`/`sz`/`cyb`/`kc50`/`bj50`/`hs300`）。
+
+    拿不到 / 数据不是当日的指数不出现在返回里，由评估器记 gap——旧点位不能当
+    「现在涨了 x%」用。
+    """
+
+    async def get_index_snapshots(self, keys: list[str]) -> dict[str, WatchSubject]: ...
+
+
+class WatchBreadthPort(Protocol):
+    """watch 评估所需的涨跌家数端口（全市场一只快照）。"""
+
+    async def get_breadth(self) -> WatchSubject | None: ...
 
 
 class CalendarRepositoryPort(Protocol):

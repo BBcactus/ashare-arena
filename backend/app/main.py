@@ -44,6 +44,10 @@ from app.agent.infrastructure.context_cleanup_repository import (
 from app.agent.infrastructure.local_tools import ensure_local_tools_entry
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.agent.infrastructure.watch_quotes import MarketWatchQuoteAdapter
+from app.agent.infrastructure.watch_subjects import (
+    MarketWatchBreadthAdapter,
+    MarketWatchIndexAdapter,
+)
 from app.agent.infrastructure.web_gate import ensure_web_entry
 from app.analysis.api.routes import router as analysis_router
 from app.analysis.application.scoring import RefreshCandidates
@@ -294,6 +298,8 @@ async def lifespan(app: FastAPI):
                     SqlAgentRepository(session),
                     MarketWatchQuoteAdapter(marketdata.quote_port),
                     SqlEventStore(session),
+                    indexes=MarketWatchIndexAdapter(marketdata.get_index_snapshot),
+                    breadth=MarketWatchBreadthAdapter(marketdata.get_market_breadth),
                 ).execute()
             ).to_payload()
 

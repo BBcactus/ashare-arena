@@ -1517,21 +1517,29 @@ async def plan_update(
 @server.tool(
     description="盯盘：把代码放进自选，条件满足时被唤醒。"
     "与 wake_schedule 分工：盯盘按行情条件触发，wake_schedule 按固定时间触发；别同时排。"
-    "参数：code 6 位代码；note 为什么盯；source 固定 agent；"
-    "conditions 自定义阈值列表 [{metric,op,value}]，metric=price|change_pct|limit_up|limit_down，"
-    "op=>=|<=|>|<，change_pct 用比例（0.05=5%），多条之间 AND；不传则只判客观涨跌停；"
+    "参数：code 个股 6 位代码 / 指数 sh|sz|cyb|kc50|bj50|hs300 / 全市场涨跌家数 market；"
+    "note 为什么盯；source 固定 agent；"
+    "conditions 自定义阈值列表 [{metric,op,value}]，op=>=|<=|>|<，多条之间 AND；"
+    "个股 metric=price|change_pct|limit_up|limit_down（不传则只判客观涨跌停）；"
+    "指数 metric=price|change_pct（如上证涨 2%：[{'metric':'change_pct','op':'>=','value':0.02}]）；"
+    "market metric=advancing_count|declining_count|limit_up_count|limit_down_count|broken_board_count，"
+    "value 是家数；指数/广度的 conditions 必填（没有客观涨跌停可退）；"
+    "change_pct 用比例（0.05=5%）；"
     "on_trigger=every（每交易日再发）|once（只发一次）；expires_at 到期时间 ISO，"
     "省略默认 30 天后到期，必须晚于当前时间（过去时间回 422）。"
-    "返回：fact.code/conditions/on_trigger/expires_at。"
+    "返回：fact.code/target_kind/conditions/on_trigger/expires_at。"
     "失败：重复添加幂等返回；条件/时间格式非法 400，到期时间已过 422，按提示改参数重试。"
 )
 async def watch_create(
-    code: Annotated[str, Field(description="6 位股票代码")],
+    code: Annotated[str, Field(description="6 位股票代码 / 指数短键 / market")],
     note: Annotated[str, Field(description="为什么盯它")] = "",
     source: Annotated[str, Field(description="来源，agent 固定")] = "agent",
     conditions: Annotated[
         list[dict] | None,
-        Field(description="阈值列表，如 [{'metric':'change_pct','op':'>=','value':0.05}]"),
+        Field(
+            description="阈值列表，如 [{'metric':'change_pct','op':'>=','value':0.05}]"
+            "；广度条件如 [{'metric':'advancing_count','op':'>=','value':3000}]"
+        ),
     ] = None,
     on_trigger: Annotated[
         str, Field(description="every 每交易日再发 / once 只发一次")
