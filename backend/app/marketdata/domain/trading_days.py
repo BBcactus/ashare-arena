@@ -13,9 +13,12 @@
 from __future__ import annotations
 
 import json
-from datetime import date, timedelta
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+from app.shared.kernel.time import MarketPhase, market_phase, now_cn, to_cn
 
 _HOLIDAYS_FILE = (
     Path(__file__).resolve().parents[1] / "infrastructure" / "holidays.json"
@@ -42,6 +45,35 @@ def _load_holidays() -> frozenset[date]:
 #: 全部休市日（跨年份合并，查询 O(1)）
 HOLIDAYS: frozenset[date] = _load_holidays()
 
+
+def _load_names() -> dict[date, str]:
+    """读取可选节日名映射 `_names`（`{日期: 节日名}`）；没配就是空表。
+
+    只做查询用的增强，**不参与** `is_trading_day` 判定——名字缺失只影响展示文案，
+    不能让「今天开不开市」跟着变。
+    """
+    raw = _load_payload().get("_names") or {}
+    if not isinstance(raw, dict):
+        return {}
+    names: dict[date, str] = {}
+    for raw_day, name in raw.items():
+        try:
+            day = date.fromisoformat(str(raw_day))
+        except ValueError:
+            # 写坏的名字键不能把整个进程拖挂（休市判定不依赖它）；由 validate_holidays 报 error。
+            continue
+        names[day] = str(name)
+    return names
+
+
+#: 休市日 → 节日中文名（元旦/春节/清明节/劳动节/端午节/中秋节/国庆）
+HOLIDAY_NAMES: dict[date, str] = _load_names()
+
+
+def holiday_name(day: date) -> str | None:
+    """这一天的节日名；周末或表里没配名字时返回 None（不编名）。"""
+    return HOLIDAY_NAMES.get(day)
+
 #: 表里已排的年份（升序）
 HOLIDAY_YEARS: tuple[int, ...] = tuple(
     sorted(int(key) for key in _load_payload() if key.isdigit())
@@ -58,6 +90,56 @@ def is_trading_day(day: date) -> bool:
     if day.weekday() >= 5:  # 5=周六, 6=周日
         return False
     return day not in HOLIDAYS
+
+
+#: `MarketPhase` → 人话时段。非交易日不查这张表（统一叫「休市」），
+#: 交易日的语义必须与 `MarketPhase` 的边界逐段一致（见 shared/kernel/time.py）。
+PHASE_LABELS: dict[MarketPhase, str] = {
+    MarketPhase.PRE_MARKET: "盘前",
+    MarketPhase.CALL_AUCTION_OPEN: "集合竞价",
+    MarketPhase.CALL_AUCTION_LOCKED: "集合竞价",
+    MarketPhase.AUCTION_SETTLED: "集合竞价",
+    MarketPhase.MORNING: "早盘",
+    MarketPhase.LUNCH_BREAK: "午休",
+    MarketPhase.AFTERNOON: "午盘",
+    MarketPhase.CLOSING_AUCTION: "收盘集合竞价",
+    MarketPhase.CLOSED: "盘后",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class MarketSession:
+    """某一时刻的「市场时段」：给人看的标签 + 是否交易日 + 节日名。"""
+
+    label: str
+    is_trading_day: bool
+    holiday: str | None
+
+
+def market_session(at: datetime | None = None) -> MarketSession:
+    """某时刻的市场时段（北京墙钟，默认此刻）。
+
+    - 非交易日：`label="休市"`；当天在 `_names` 里配了名字则为 `"{名}休市"`
+      （如「国庆休市」「劳动节休市」），`holiday=名`；周末无名，`holiday=None`。
+    - 交易日：按 `market_phase` 映射 `PHASE_LABELS`（盘前/集合竞价/早盘/午休/午盘/
+      收盘集合竞价/盘后），`holiday=None`。
+
+    纯函数、零 IO（休市表与节日名在 import 时读一次），不新造时间常量。
+    """
+    moment = to_cn(at or now_cn())
+    day = moment.date()
+    if not is_trading_day(day):
+        name = holiday_name(day)
+        return MarketSession(
+            label=f"{name}休市" if name else "休市",
+            is_trading_day=False,
+            holiday=name,
+        )
+    return MarketSession(
+        label=PHASE_LABELS[market_phase(moment)],
+        is_trading_day=True,
+        holiday=None,
+    )
 
 
 #: 休市表覆盖到哪一年为止。2027 是按主要节日**预估**的（见 holidays.json 的 `_note`），
@@ -109,7 +191,8 @@ def validate_holidays(payload: dict[str, Any] | None = None) -> list[str]:
     """休市表结构与口径校验，返回 error 文案（空列表 = 通过）。
 
     校验的是「表的写法」而不是「日期对不对」——日期对不对只有国务院公告能证明，
-    那部分靠 `holiday_issues()` 的预估年份提醒和人工核对。
+    那部分靠 `holiday_issues()` 的预估年份提醒和人工核对。可选节日名 `_names`
+    一并校验：键必须是规范 ISO 日期且落在当年休市日期表里，值不能为空。
     """
     payload = _load_payload() if payload is None else payload
     errors: list[str] = []
@@ -146,6 +229,29 @@ def validate_holidays(payload: dict[str, Any] | None = None) -> list[str]:
             if day in seen:
                 errors.append(f"{day.isoformat()} 重复出现在 {seen[day]} 与 {key}")
             seen[day] = key
+    names = payload.get("_names")
+    if names is not None:
+        if not isinstance(names, dict):
+            errors.append("_names: 必须是 {日期: 节日名} 映射")
+        else:
+            for raw_day, name in names.items():
+                text = str(raw_day)
+                try:
+                    day = date.fromisoformat(text)
+                except ValueError:
+                    errors.append(f"_names: {text!r} 不是 YYYY-MM-DD")
+                    continue
+                if day.isoformat() != text:
+                    errors.append(
+                        f"_names: {text!r} 不是规范写法（应为 {day.isoformat()}）"
+                    )
+                if day not in seen:
+                    errors.append(
+                        f"_names: {day.isoformat()} 不在休市日期表里"
+                        "（周末不需要名字；先加日期再加名）"
+                    )
+                if not isinstance(name, str) or not name.strip():
+                    errors.append(f"_names: {text} 的节日名不能为空")
     for year in ESTIMATED_YEARS:
         if year not in {int(key) for key in year_keys if key.isdigit()}:
             errors.append(f"_estimated_years 里的 {year} 不在年份键里（拼写错误？）")

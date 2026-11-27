@@ -115,6 +115,12 @@ code_anchor: [backend/app/shared/kernel, backend/app/marketdata/domain/trading_d
 
 - **文件**：`backend/app/marketdata/infrastructure/holidays.json`。只列**工作日里休市**的日子；
   周末由 `weekday()` 判定，**调休上班的周六同样不开市，因此不进表**（这是 A 股与工作日历的差别）。
+- **节日名（可选增强）**：同文件的 `_names` 是 `{日期: 节日名}` 映射（元旦/春节/清明节/
+  劳动节/端午节/中秋节/国庆），只用于展示文案，**不参与** `is_trading_day` 判定。
+  键必须落在对应年份的日期表里（周末不配名），`check_holidays.py` 一并校验；写坏的名字键
+  在 import 时被跳过，不会让进程起不来。消费方是 `marketdata/domain/trading_days.market_session()`
+  （纯函数：非交易日 `label="休市"`、有名字则 `"{名}休市"`；交易日按 `market_phase` 映射
+  盘前/集合竞价/早盘/午休/午盘/收盘集合竞价/盘后）与 `GET /api/v1/market/session`。
 - **覆盖口径**：**当年 + 下一年**都必须在表里。国务院办公厅一般在 **11 月**发布次年放假安排，
   所以 11 月起缺下一年表就该动手；跨年还没补 = 1 月起交易日全判错。
 - **更新流程**（公告发布后，一次一条 PR）：

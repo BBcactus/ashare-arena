@@ -1,6 +1,9 @@
 import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 
 import { chipClass } from "@/components/ui/badge";
+import { useAuthStore } from "@/lib/auth-storage";
+import { fetchCalendar } from "@/lib/calendar-api";
 import { cn } from "@/lib/utils";
 
 interface BeijingParts {
@@ -39,16 +42,39 @@ export function sessionOf(minutes: number): { label: string; tone: "open" | "bre
   return { label: "收盘后", tone: "closed" };
 }
 
-/** 顶栏交易日期 + 时段。 */
+/**
+ * 今天是否交易日：问 `/calendar` 今天那一格（周末 + 节假日都由后端交易日历判定）。
+ *
+ * 未知（未登录 / 加载中 / 请求失败）返回 `null`，调用方回落到纯时间逻辑——顶栏不能
+ * 因为一次读接口挂了就不显示。交易日状态一天只变一次，缓存久一点，别每页导航都拉。
+ */
+function useIsTradingDay(date: string): boolean | null {
+  const token = useAuthStore((state) => state.token);
+  const { data } = useQuery({
+    queryKey: ["user", "calendar", "trading-day", date],
+    queryFn: () => fetchCalendar(date, date, null),
+    enabled: Boolean(token),
+    retry: false,
+    staleTime: 12 * 60 * 60 * 1000,
+    refetchOnWindowFocus: false,
+  });
+  return data?.days.find((day) => day.date === date)?.is_trading_day ?? null;
+}
+
+/** 顶栏交易日期 + 时段。非交易日显示「休市」，交易日照旧按时段标注。 */
 export function MarketSession() {
   const [parts, setParts] = useState<BeijingParts>(() => beijingNow());
+  const isTradingDay = useIsTradingDay(parts.date);
 
   useEffect(() => {
     const timer = window.setInterval(() => setParts(beijingNow()), 1000);
     return () => window.clearInterval(timer);
   }, []);
 
-  const session = sessionOf(parts.minutes);
+  const session =
+    isTradingDay === false
+      ? { label: "休市", tone: "closed" as const }
+      : sessionOf(parts.minutes);
 
   return (
     <span className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">

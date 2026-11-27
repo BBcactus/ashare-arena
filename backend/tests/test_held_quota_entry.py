@@ -29,6 +29,7 @@ from app.identity.domain.models import Agent, AgentStatus, AutoLevel, Mandate
 from app.main import app
 from app.shared.audit.records import AuditRecord
 from app.shared.kernel.errors import InvalidArgument
+from tests.support_events import RecordingEventStore
 
 
 def _agent(quota: int = 10) -> Agent:
@@ -76,7 +77,7 @@ class _QuotaRepo:
 
 def _use_case(quota: int = 10) -> tuple[UpdateAgentProfile, _QuotaRepo]:
     repo = _QuotaRepo(_agent(quota))
-    return UpdateAgentProfile(repo), repo  # type: ignore[arg-type]
+    return UpdateAgentProfile(repo, RecordingEventStore()), repo  # type: ignore[arg-type]
 
 
 # --------------------------------------------------------------- 用例层

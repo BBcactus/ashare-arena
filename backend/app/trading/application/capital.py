@@ -14,8 +14,13 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from app.shared.events.domain.capital_changed import (
+    ACCOUNT_KIND_CONTEST,
+    ACCOUNT_KIND_PERSONAL,
+    capital_changed_event,
+)
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
-from app.shared.kernel.time import now_cn, trade_date_of
+from app.shared.kernel.time import now_cn, now_utc, trade_date_of
 from app.trading.domain.account_rules import AccountRules, build_account_rules
 from app.trading.domain.capital import (
     DEFAULT_USER_CAPITAL,
@@ -38,6 +43,40 @@ def _amount(value: Decimal | str | float) -> Decimal:
     if amount <= 0:
         raise InvalidArgument("金额必须大于 0", code="capital.bad_amount")
     return amount
+
+
+async def announce_capital_change(
+    repo: TradingRepository,
+    account: Account,
+    *,
+    kind: str,
+    amount: Decimal,
+    reason: str = "",
+    by: str = "",
+) -> None:
+    """发 `trading.capital_changed`（P1 定向：只叫醒这个账户的 owner agent）。
+
+    **必须定向**：A agent 的钱变了不能叫醒 B（§5.8.2）。没有 `owner_agent_id` 的账户
+    （owner 手工开的、平台户）没人可叫，直接不发——绝不能退化成广播。
+    与账务写在同一事务里：钱改了却没通知，agent 会按旧余额下单。
+    """
+    if account.owner_agent_id is None:
+        return
+    await repo.emit(
+        capital_changed_event(
+            agent_id=account.owner_agent_id,
+            account_id=account.id or 0,
+            account_kind=ACCOUNT_KIND_CONTEST if account.is_contest else ACCOUNT_KIND_PERSONAL,
+            contest_id=account.contest_id,
+            kind=kind,
+            amount=amount,
+            total=account.cash,
+            available=account.available_cash,
+            as_of=now_utc(),
+            reason=reason,
+            by=by,
+        )
+    )
 
 
 def _operator(principal_id: int) -> str:
@@ -77,6 +116,7 @@ class AllocateCapital:
         dedupe_key: str | None = None,
         check_account_limit: bool = False,
         rules: AccountRules | None = None,
+        capital_kind: str = "allocate",
     ) -> tuple[CapitalTransferRecord, Account]:
         """池 → 账户。`principal_id` 是用户本金 principal。
 
@@ -136,6 +176,14 @@ class AllocateCapital:
             operator=operator or _operator(principal_id),
             dedupe_key=dedupe_key,
             rules=rules,
+        )
+        await announce_capital_change(
+            self.repo,
+            account,
+            kind=capital_kind,
+            amount=value,
+            reason=note,
+            by=operator,
         )
         await self.repo.commit()
         return transfer, account
@@ -221,6 +269,14 @@ class WithdrawCapital:
                 note=note or "本金转出",
                 dedupe_key=f"capital:{transfer.id}",
             )
+        )
+        await announce_capital_change(
+            self.repo,
+            account,
+            kind="withdraw",
+            amount=value,
+            reason=note,
+            by=operator,
         )
         await self.repo.commit()
         return transfer, account

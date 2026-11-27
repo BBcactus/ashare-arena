@@ -745,6 +745,7 @@ async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody)
         before = await _owned_agent(session, user, agent_id)
         outcome = await UpdateAgentProfile(
             SqlIdentityRepository(session),
+            SqlEventStore(session),
             SqlRoleCatalog(session),
             SqlAgentAccountRules(session),
         ).execute(

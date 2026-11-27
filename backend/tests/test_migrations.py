@@ -109,7 +109,13 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261244_agentcaps01"], heads
+    assert heads == ["20261245_promptsub01"], heads
+
+
+def test_prompt_subscriptions_sits_on_agent_capabilities() -> None:
+    """item 273 S2：回填两条默认订阅（只追加 jsonb 数组元素，不动表结构）。"""
+    revisions, _ = _chain()
+    assert revisions["20261245_promptsub01"] == "20261244_agentcaps01"
 
 
 def test_account_rules_sits_on_sector_flow_tick() -> None:

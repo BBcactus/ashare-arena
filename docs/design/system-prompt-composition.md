@@ -913,7 +913,8 @@ payload 是 `{key, old_value, new_value, by}`，订阅者是 owner，语义与 a
 ```python
 EVENT_SEVERITY["agent.config_changed"] = int(Severity.P2)   # 统一 P2；不设 P1/P0
 EVENT_LABELS["agent.config_changed"] = EventLabel(
-    "配置变更", "agent 的角色/打法/订阅/额度/mandate 等配置被修改"
+    "Agent 配置变更",  # 不能与 system.config_changed 的「配置变更」重名
+    "agent 的角色/打法/订阅/额度/mandate 等配置被修改",
 )
 ```
 
@@ -921,7 +922,7 @@ EVENT_LABELS["agent.config_changed"] = EventLabel(
 
 | type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
 |---|---|---|---|---|---|---|
-| `agent.config_changed` | 配置变更 | P2 | agent 的角色/打法/订阅/额度/mandate 等被修改 | `{agent_id, changed[], rebuild_required, summary, by, at}` | agent 自己（默认） | `agentcfg:{agent_id}:{ts_ms}` |
+| `agent.config_changed` | Agent 配置变更 | P2 | agent 的角色/打法/订阅/额度/mandate 等被修改 | `{agent_id, changed[], rebuild_required, summary, by, at}` | agent 自己（默认） | `agentcfg:{agent_id}:{ts_ms}` |
 
 **统一 P2、不设 P1**：owner 拍板「根本变更不立即唤醒」。P2 是合并级通知，队列里已有未认领
 唤醒时并入、不额外插队；真正的重建发生在**下一次唤醒**比较 `rebuild_key` 时，不在发布时。
