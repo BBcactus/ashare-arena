@@ -33,6 +33,7 @@ import {
   pickAdjacentTurnPair,
   sessionCopyValue,
   sessionShortId,
+  STATIC_SECTION_KEYS,
   staticSections,
   toolResultLabel,
   truncateText,
@@ -303,8 +304,8 @@ test("nextTurnIndex：越界停在原地，空列表给 -1", () => {
   assert.equal(nextTurnIndex(0, 1, 0), -1);
 });
 
-test("静态段按 who → tools → closing 排，缺的不补空行", () => {
-  const section = (key: string) => ({
+test("静态段直接按后端 segment 过滤，动态段不混入", () => {
+  const section = (key: string, segment: "static" | "dynamic") => ({
     key,
     title: key,
     source: "static.prompt",
@@ -312,15 +313,36 @@ test("静态段按 who → tools → closing 排，缺的不补空行", () => {
     end: 1,
     chars: 1,
     truncated: false,
-    segment: "static" as const,
+    segment,
   });
   assert.deepEqual(
-    staticSections([section("closing"), section("who")]).map(
-      (item) => item.key
-    ),
-    ["who", "closing"]
+    staticSections([
+      section("situation", "dynamic"),
+      section("closing", "static"),
+      section("who", "static"),
+    ]).map((item) => item.key),
+    ["closing", "who"]
   );
   assert.deepEqual(staticSections([]), []);
+});
+
+test("静态段清单与后端 11 个 system 段同序（只用于占位展示）", () => {
+  assert.deepEqual(
+    [...STATIC_SECTION_KEYS],
+    [
+      "platform",
+      "who",
+      "owner",
+      "competition",
+      "role",
+      "playbook",
+      "capabilities",
+      "tools",
+      "subscriptions",
+      "config",
+      "closing",
+    ]
+  );
 });
 
 test("分段区间缺失时显示 —，不当 0–0", () => {

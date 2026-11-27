@@ -2013,15 +2013,16 @@ def build_prompt(
 class PromptSplit:
     """一轮 prompt 的两层视图（item 227 / 267-S1）。
 
-    - `static`：跨唤醒不变的段（`STATIC_SECTION_KEYS` = who / tools / closing），有
-      system 通道的客户端走通道，它的 `static_fingerprint` 决定「能不能复用会话」；
-    - `dynamic`：本轮才变的段（role / playbook / situation / owner_notes 与 handoff），
-      留在用户消息里；
+    - `static`：跨唤醒不变的段（`STATIC_SECTION_KEYS` = `PROMPT_SECTION_KEYS` 的 11 个
+      system 段：platform / who / owner / competition / role / playbook / capabilities /
+      tools / subscriptions / config / closing），有 system 通道的客户端走通道，它的
+      `static_fingerprint` 决定「能不能复用会话」；
+    - `dynamic`：本轮才变的段（`DYNAMIC_SECTION_KEYS`：situation / market_stream /
+      event_delta / config_delta / capital_delta / owner_notes / handoff），留在用户消息里；
     - `full`：完整 prompt（段顺序、字节都不变）——**inline 时用的就是它**。
 
-    注意：`static + "\\n\\n" + dynamic` **不等于** `full`。段顺序是
-    who / role / playbook / situation / tools / owner_notes / closing，static 与 dynamic
-    是交错的；任何重新拼接都会改动 agent 看到的字节。所以只有 `full` 能当正文，
+    注意：`static + "\\n\\n" + dynamic` **不等于** `full`（两段各自 `render` 都会补
+    末尾换行）。任何重新拼接都会改动 agent 看到的字节。所以只有 `full` 能当正文，
     `static` / `dynamic` 只用于「静态段上 system 通道、动态段留用户消息」这一种分发。
     """
 

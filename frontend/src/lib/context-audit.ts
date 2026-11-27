@@ -336,17 +336,31 @@ export function nextTurnIndex(
   return Math.min(length - 1, Math.max(0, base + delta));
 }
 
-/** 静态三段（你是谁 / 工具 / 收尾）的展示顺序。 */
-export const STATIC_SECTION_KEYS = ["who", "tools", "closing"] as const;
+/**
+ * 静态 system_prompt 的 11 段（顺序与后端 `prompt.PROMPT_SECTION_KEYS` 一致）。
+ * **只用于展示顺序与「缺哪段」占位**；某段是不是静态以后端下发的 `section.segment`
+ * 为准（后端 `context_audit.STATIC_SECTION_KEYS` 直接 import prompt 的常量）。
+ * item 273 S1 把静态段从 3 段扩到 11 段，前端第二份清单漏改就会把新段误标成动态。
+ */
+export const STATIC_SECTION_KEYS = [
+  "platform",
+  "who",
+  "owner",
+  "competition",
+  "role",
+  "playbook",
+  "capabilities",
+  "tools",
+  "subscriptions",
+  "config",
+  "closing",
+] as const;
 
-/** 按 who → tools → closing 取静态段；缺哪段就不出现（不补空行）。 */
+/** 静态段：直接按后端下发的 `segment` 过滤，不再靠前端清单判断（避免第二份清单漂移）。 */
 export function staticSections(
   sections: AdminContextSection[]
 ): AdminContextSection[] {
-  const byKey = new Map(sections.map((section) => [section.key, section]));
-  return STATIC_SECTION_KEYS.map((key) => byKey.get(key)).filter(
-    (section): section is AdminContextSection => section != null
-  );
+  return sections.filter((section) => section.segment === "static");
 }
 
 /** 上下文分段 → `buildPromptBlocks` 能吃的分段（区间缺失的丢掉）。 */

@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import Any
 
 from app.agent.application.prompt_audit import list_item
+from app.agent.listener.prompt import STATIC_SECTION_KEYS
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.pagination import page_fact
 from app.shared.kernel.time import to_beijing_iso, to_utc
@@ -26,8 +27,9 @@ from app.shared.kernel.time import to_beijing_iso, to_utc
 #: 未分组桶在 URL 里的保留键。真实会话 id 是 UUID / CLI 会话号，不会撞上双下划线。
 UNGROUPED_KEY = "__ungrouped__"
 
-#: 设计稿 §5.3：静态段只有这三段；其余（situation/memory/recent/…）都算动态段。
-STATIC_SECTION_KEYS = frozenset({"who", "tools", "closing"})
+# 静态段判据（`STATIC_SECTION_KEYS`）从 `app.agent.listener.prompt` 导入，单一事实源：
+# 它就是 `PROMPT_SECTION_KEYS` 的 11 个 system 段。不再维护第二份硬编码清单——item 273
+# S1 把静态段从 3 段扩到 11 段时，旧清单会把新段误标成动态段。
 
 #: 摘要口径。正文/结果可能几百 KB，默认只给开头，`include=content` 才全给。
 MAX_TEXT_PREVIEW_CHARS = 600
