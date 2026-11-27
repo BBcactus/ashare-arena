@@ -21,6 +21,7 @@ from app.trading.application.orders import (
     place_order,
 )
 from app.trading.application.portfolio import get_order as get_order_uc
+from app.trading.domain.account_rules import ALL_BOARDS, AccountRules
 from app.trading.domain.breaker import CODE_DAILY_LOSS_BREAKER, BreakerStatus
 from app.trading.domain.fill_probability import FillFeatures
 from app.trading.domain.kill_switch import CODE_KILL_SWITCH, KillSwitch
@@ -67,6 +68,8 @@ class FakeRepo:
         self.agent_autoexec: dict[int, bool] = {}
         # item 111 / S2：agent_id → 角色闸门；缺省 None = 角色缺失/老库，按无闸门处理
         self.role_gates: dict[int, object] = {}
+        # item 275 / S2：agent_id → 主打法 key（打法白名单闸门用）
+        self.playbooks: dict[int, str] = {}
         self.securities = {"600000": Security("600000", "浦发银行", "SH", "main", False, "listed")}
         self._next_order_id = 1
         self.commits = 0
@@ -107,6 +110,9 @@ class FakeRepo:
 
     async def agent_role_gate(self, agent_id: int):
         return self.role_gates.get(agent_id)
+
+    async def agent_playbook_key(self, agent_id: int):
+        return self.playbooks.get(agent_id)
 
     async def security(self, code: str):
         return self.securities.get(code)
@@ -512,13 +518,15 @@ def _sell(qty: int, price: str = "10.00") -> PlaceOrderCommand:
 @pytest.mark.asyncio
 async def test_mandate_position_rejects_and_reports_value():
     repo, market = _setup()
+    repo.accounts[1].rules = AccountRules(
+        mandate=MandateLimits(max_position_pct=Decimal("0.10"))
+    )
     with pytest.raises(Forbidden) as excinfo:
         await place_order(
             repo,
             market,
             _settings(),
             _buy(2000),  # 20000 / 100000 = 20%
-            mandate=MandateLimits(max_position_pct=Decimal("0.10")),
             now=NOW,
         )
     assert excinfo.value.code == CODE_POSITION
@@ -561,6 +569,11 @@ async def test_mandate_position_counts_existing_holding():
 @pytest.mark.asyncio
 async def test_mandate_gross_rejects():
     repo, market = _setup(cash="60000.00")
+    repo.accounts[1].rules = AccountRules(
+        mandate=MandateLimits(
+            max_position_pct=Decimal("0.60"), max_gross_pct=Decimal("0.50")
+        )
+    )
     repo.positions[(1, "600000")] = Position(
         account_id=1,
         code="600000",
@@ -575,9 +588,6 @@ async def test_mandate_gross_rejects():
             market,
             _settings(),
             _buy(1500),  # 市值 40000 + 15000 = 55%
-            mandate=MandateLimits(
-                max_position_pct=Decimal("0.60"), max_gross_pct=Decimal("0.50")
-            ),
             now=NOW,
         )
     assert excinfo.value.code == CODE_GROSS
@@ -672,10 +682,11 @@ async def test_mandate_lazy_baseline_written_on_first_buy():
 @pytest.mark.asyncio
 async def test_mandate_trades_rejects_over_limit():
     repo, market = _setup()
-    mandate = MandateLimits(max_trades_per_day=1)
-    await place_order(repo, market, _settings(), _buy(100), mandate=mandate, now=NOW)
+    # item 275：四档上限读账户规则（不再走 agent mandate / Settings）
+    repo.accounts[1].rules = AccountRules(mandate=MandateLimits(max_trades_per_day=1))
+    await place_order(repo, market, _settings(), _buy(100), now=NOW)
     with pytest.raises(Forbidden) as excinfo:
-        await place_order(repo, market, _settings(), _buy(100), mandate=mandate, now=NOW)
+        await place_order(repo, market, _settings(), _buy(100), now=NOW)
     assert excinfo.value.code == CODE_TRADES
     assert excinfo.value.detail["orders_today"] == "1"
 
@@ -683,6 +694,14 @@ async def test_mandate_trades_rejects_over_limit():
 @pytest.mark.asyncio
 async def test_mandate_never_blocks_sell():
     repo, market = _setup()
+    repo.accounts[1].rules = AccountRules(
+        mandate=MandateLimits(
+            max_position_pct=Decimal("0.0001"),
+            max_gross_pct=Decimal("0.0001"),
+            max_daily_loss_pct=Decimal("0.0001"),
+            max_trades_per_day=0,
+        )
+    )
     repo.positions[(1, "600000")] = Position(
         account_id=1,
         code="600000",
@@ -696,12 +715,6 @@ async def test_mandate_never_blocks_sell():
         market,
         _settings(),
         PlaceOrderCommand(code="600000", side="sell", price=Decimal("10.00"), qty=200),
-        mandate=MandateLimits(
-            max_position_pct=Decimal("0.0001"),
-            max_gross_pct=Decimal("0.0001"),
-            max_daily_loss_pct=Decimal("0.0001"),
-            max_trades_per_day=0,
-        ),
         now=NOW,
     )
     assert result.fact["status"] == "submitted"
@@ -741,12 +754,13 @@ async def test_auto_level_blocks_order_before_market_lookup() -> None:
     assert not repo.orders
 
 
-async def test_mandate_defaults_used_when_not_passed():
+async def test_mandate_defaults_used_when_not_configured():
+    """账户没配规则时按 `AccountRules.default()`（与 Settings 缺省同值）兜底。"""
     repo, market = _setup()
     with pytest.raises(Forbidden) as excinfo:
         await place_order(repo, market, _settings(), _buy(2500), now=NOW)  # 25% > 默认 20%
     assert excinfo.value.code == CODE_POSITION
-    assert excinfo.value.detail["mandate_value"] == "0.2"
+    assert Decimal(excinfo.value.detail["mandate_value"]) == Decimal("0.20")
 
 
 @pytest.mark.asyncio
@@ -1221,6 +1235,8 @@ async def test_script_without_identity_keeps_access():
 async def test_place_order_allowed_when_no_price_limit():
     """北交所上市首日无涨跌幅：真实成交价不能按板块比例判越界拒单。"""
     repo, market = _setup()
+    # item 275：板块闸门放进下单路径后，买北交所必须先给账户开通 bse
+    repo.accounts[1].rules = AccountRules(allowed_boards=ALL_BOARDS)
     repo.securities["920067"] = Security("920067", "某北交所新股", "BJ", "bse", False, "listed")
     market._quote = replace(
         _quote(),
@@ -1246,6 +1262,7 @@ async def test_place_order_allowed_when_no_price_limit():
 async def test_place_order_rejected_when_limits_known_and_price_out_of_range():
     """回归对照：同样的价格，有涨跌幅时仍然按越界拒单。"""
     repo, market = _setup()
+    repo.accounts[1].rules = AccountRules(allowed_boards=ALL_BOARDS)
     repo.securities["920067"] = Security("920067", "某北交所新股", "BJ", "bse", False, "listed")
     market._quote = replace(
         _quote(),

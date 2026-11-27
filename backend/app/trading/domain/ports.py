@@ -250,6 +250,16 @@ class TradingRepository(Protocol):
         """
         ...
 
+    async def agent_playbook_key(self, agent_id: int) -> str | None:
+        """agent 的主打法 key（item 275 / S2 打法白名单闸门用）。
+
+        订单本身不携带打法（`PlaceOrderCommand` 没有 playbook 字段，MCP 面也不透传），
+        所以「这张单按什么打法下」只能取 agent 绑定的主打法（`agent.playbook_id`）。
+        `None` 表示 agent 不存在 / 没绑主打法 / 打法行已删——由调用方按
+        `AccountRules.allowed_playbooks` 是否非空决定放过还是 fail-closed 拒。
+        """
+        ...
+
     # 熔断（事故态，账户 × 交易日 × 种类唯一）
     async def add_breaker(self, breaker: Breaker) -> Breaker:
         """置位一条熔断；同账户同日同类已存在时返回既有记录（幂等）。"""

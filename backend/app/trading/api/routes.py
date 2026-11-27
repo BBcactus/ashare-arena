@@ -21,7 +21,6 @@ from app.trading.application import orders as order_uc
 from app.trading.application import portfolio as portfolio_uc
 from app.trading.application.matching import roll_t1
 from app.trading.domain.breaker import BreakerStatus
-from app.trading.domain.mandate import MandateLimits
 from app.trading.infrastructure.container import TradingContainer
 
 router = APIRouter(
@@ -262,20 +261,8 @@ async def place_order(request: Request, body: PlaceOrderBody, identity: AgentIde
             container.settings,
             cmd,
             principal_id=identity.principal.id,
-            mandate=_mandate_of(identity),
         )
     return api_ok(result.to_dict())
-
-
-def _mandate_of(identity: AgentIdentity) -> MandateLimits:
-    """mandate 只能来自认证后的身份，**不看请求体里的 agent_id**（那个可伪造）。"""
-    mandate = identity.agent.mandate
-    return MandateLimits(
-        max_position_pct=Decimal(str(mandate.max_position_pct)),
-        max_gross_pct=Decimal(str(mandate.max_gross_pct)),
-        max_daily_loss_pct=Decimal(str(mandate.max_daily_loss_pct)),
-        max_trades_per_day=int(mandate.max_trades_per_day),
-    )
 
 
 @router.post("/order/{order_id}/cancel")

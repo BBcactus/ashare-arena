@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：账户级配置 S2（下单门禁接入账户规则：板块 + 打法 + 四档改读账户，item 275，2026-11-27）
+
+- 背景：S1 把 mandate 四档 / 板块权限 / 打法白名单落成 `AccountRules` 与 `capital_account` 七列，但下单路径仍读 `identity.agent.mandate`。本片把闸门接上，**agent 只管决策，账户限制其操作上限**（`docs/design/account-level-config.md` §4.1）。
+- **数据源切换**：`backend/app/trading/application/orders.py` 的 `place_order` 删掉 `mandate: MandateLimits | None` 入参（S1 之前调用方可以绕过账户传上限），四档固定取 `account.rules.mandate`；`backend/app/trading/api/routes.py` 删 `_mandate_of(identity)` 与对应 import。`limits_from_settings` 只留给 `PulseEngine`（无账户的调度巡检兜底），下单路径不再用。账户在 `resolve_account` 已取到，**零额外查询**。
+- **新增板块 + 打法闸门**（`backend/app/trading/domain/account_rules.py`）：`check_account_rules(rules, *, side, code, playbook)` 纯函数 + `AccountRuleViolation(code/message/detail)`，拒单码 `risk.mandate.board` / `risk.mandate.playbook` / `risk.mandate.forbidden`（`docs/risk-control.md` §三 早先预留过 playbook/forbidden，本次变成真闸门）。板块用 `shared/kernel/trading_rules.board_of(code)`（不读 `securities.board`，那是细分行业），拒单 message 带中文板块名 + 本账户允许列表，detail 带 `board` / `board_label` / `allowed_boards`。**只拦 BUY**：板块权限被收回、打法被换掉都不该让已有仓位卖不出去（否则锁成裸仓）。
+- **打法的来源**（实现取舍）：订单与 MCP 面都不携带 playbook（`PlaceOrderCommand` 无该字段），能表达「这张单按什么打法下」的只有 agent 绑定的主打法。`TradingRepository` 新增 `agent_playbook_key(agent_id)`，SQL 侧 `agent JOIN playbook ON playbook.id = agent.playbook_id` 只读投影（不 import strategy ORM、不建 FK），**只有账户配了白/黑名单时才查**。白名单非空但拿不到打法 → fail-closed 拒；只配黑名单时脚本单（无 agent / 无打法）照常放行。`forbidden` 按「打法 key 黑名单」判定——与 role 表既有数据口径一致（`test_role_gate_db.py` 的 role.forbidden 就是 `["chase_limit_up","averaging_down"]`），**个股/ST 禁买池仍未实现**。
+- **闸门位置**：资金/持仓检查之后、held 每日笔数与 mandate 之前——「钱够不够」是账务事实先给具体理由，「该不该让这个账户买这个板块」是授权问题，放在仓位上限之前（无权限谈仓位没意义）。拒单仍走统一路径：不入队、不冻资金，落 `trading.order_rejected` 事件 + `audit_log`（`result=rejected`、`detail.scope=platform`）。
+- **行为变更（发布须知）**：迁移把存量账户 `allowed_boards` 回填成 `{main}`，本片上线后**创业板 / 科创板 / 北交所买入会被 `risk.mandate.board` 拒**，需按账户批量放开（设计稿 §9.2 已列为最大风险）。
+- **测试**：新增 `backend/tests/test_account_rule_gate.py` 10 例（未开通板块拒单含中文提示与允许列表、开通后放行、卖出永不放行拦、显式空板块、打法白名单命中/越权、黑名单优先、白名单无打法 fail-closed、只配黑名单不拦脚本单、打法闸门不拦卖出）；`test_trading_order_flow.py` 的 `mandate=` 用例改为写账户规则（25% > 默认 20% 的断言仍成立），两条北交所上市首日用例显式放开 `bse`。
+- **验证**：`pytest backend/tests/ -q` → **3406 passed, 138 skipped, 1 failed + 5 errors（全部是 `test_token_budget_admin_db.py` 的 PG 密码环境性失败）**；`ruff check backend/app/trading/` → All checks passed；`python scripts/check_docs.py` → 0 error 0 warning。`agent_playbook_key` 的 SQL 只做了离线编译核对（`SELECT playbook.key FROM agent JOIN playbook ON playbook.id = agent.playbook_id WHERE agent.id = …`），**没有在真库跑过**——本机 PG 不可用（DB 用例整体 skipped），真库路径由收口时 `alembic upgrade head` 后的联调覆盖。
+- **未做**：个股/ST/次新禁买池；`PulseEngine` 盘中日亏巡检仍按 agent mandate（账户维度巡检另起切片）；S3（建户写规则）/ S4（prompt + 绑定处硬拒 + golden）见设计稿 §9.1。
+
 ### ✅ 已落地：MCP 工具瘦身 片 3（同形族合并 8 组，87 → 76，item 274，2026-11-27）
 
 - 依据：`docs/design/mcp-tools-consolidation.md` §3.1。判据三条（参数形状同构 + 返回结构同构 + 描述已互相重复）全部满足才合并；**第 9 组（`kline_get` + `minute_get`，period 加 `1min`）押后不做**（唯一有风险的合并），§3.2 其他 P2 合并与 §3.3 可见性分层同样不做。
