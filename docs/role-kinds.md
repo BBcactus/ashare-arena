@@ -60,11 +60,16 @@ code_anchor: [backend/app/strategy/domain/role_profile.py, backend/app/shared/ke
   判据是 `has_explicit_capability()`——`strategy.config` 必须**字面写着**才算有；
   `CAPABILITIES_NOT_IMPLIED_BY_ALL` 就是这条例外的登记处。
 - **归一化保留例外**：`["*", "strategy.config"]` 不会被压成 `["*"]`（其余细项照旧被 `*` 压掉）。
-- **怎么开**：改这个 agent 所属角色的 capabilities，例如
-  `["*", "strategy.config"]` 或 `["market.read", "strategy.read", "strategy.write", "strategy.config"]`。
-  入口目前只有角色编辑（`PUT /api/v1/strategy/roles/{name}`，MCP `role_update` 同样可用但**它本身也是配置面工具**，
-  所以第一次开通得走 REST）。**缺口**：没有「只给某一个 agent 加能力」的入口，能力只来自角色；
-  要给单个 agent 开就得给它单独一个角色。
+- **怎么开**（item 274 片5 起有单 agent 入口）：两条路二选一——
+  1. **单个 agent**（推荐）：后台 Agent 详情 →「工具」tab 打开「owner 配置面」开关，或直接调
+     `PATCH /api/v1/admin/agents/{id}/capabilities`，body `{"capabilities_override": [...]}`。
+     写入 agent 表的 `capabilities_override`（jsonb，可空）：**null = 跟随角色**；数组 = 整份替换角色能力。
+     关掉开关时若这个数组恰好等于角色能力，会写回 null，不留一份「和角色一样」的死覆盖。
+  2. **整个角色**：改角色 capabilities（`PUT /api/v1/strategy/roles/{name}`，MCP `role_update` 同样可用，
+     但它本身也是配置面工具，所以第一次开通得走 REST），例如 `["*", "strategy.config"]`。
+  读路径（MCP `tools/list`、`/agent/me`、`place_order`）统一走
+  `effective_capabilities(role_capabilities, override)`：**覆盖优先，null 回落角色**。
+  单个 agent 覆盖只影响工具可见面，不参与下单门禁（下单看 `trading.write` + `trading_enabled`）。
 - **默认可见面**：`*` 交易角色 55 个工具（注册 76 − 配置面 21）。设计稿预估的「约 45」多算了
   `session_rotate`——它在 `ALWAYS_VISIBLE_TOOLS` 里（会话生命线，任何角色都该能轮换自己的上下文），本片不动它。
 

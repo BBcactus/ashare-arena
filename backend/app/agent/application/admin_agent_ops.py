@@ -26,6 +26,7 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Protocol
 
 from app.identity.domain.models import AgentStatus, ApiKey, ApiKeyStatus, Mandate
+from app.shared.kernel.capabilities import CAP_ALL, CAPABILITIES
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.time import now_utc
 
@@ -54,6 +55,8 @@ class AgentAdminState:
     status: str
     mandate: Mandate
     autoexec_enabled: bool = False
+    #: agent 级能力覆盖（item 274 片5）；None = 跟随角色。
+    capabilities_override: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +88,16 @@ class ApiKeyRevocation:
     changed: bool
 
 
+@dataclass(frozen=True, slots=True)
+class CapabilitiesChange:
+    """agent 级能力覆盖的前后值（None = 跟随角色），给 api 层落审计。"""
+
+    agent_id: int
+    before: list[str] | None
+    after: list[str] | None
+    changed: bool
+
+
 class AdminAgentPort(Protocol):
     async def get_state(self, agent_id: int) -> AgentAdminState | None: ...
 
@@ -93,6 +106,10 @@ class AdminAgentPort(Protocol):
     async def set_mandate(self, agent_id: int, mandate: Mandate) -> Mandate: ...
 
     async def set_autoexec(self, agent_id: int, enabled: bool) -> bool: ...
+
+    async def set_capabilities_override(
+        self, agent_id: int, value: list[str] | None
+    ) -> list[str] | None: ...
 
     async def list_api_keys(self, principal_id: int) -> list[ApiKey]: ...
 
@@ -320,6 +337,70 @@ class RevokeAgentApiKey:
         )
 
 
+class UpdateAgentCapabilities:
+    """只给**单个 agent** 开/关能力（item 274 片5）。
+
+    设计上是「整份替换」：传 `null` 回到跟随角色，传数组就是该 agent 的完整能力集。
+    这样后台的「开通 strategy.config」开关不用猜角色现在有什么——读出有效能力、加/减
+    一项、整份写回；关掉后若与角色能力一致就写回 `null`（前端负责这层比较）。
+
+    为什么不是布尔开关：同一条路径以后还要支持给单个 agent 收窄能力（例如把
+    `trading.write` 从某个 agent 拿掉），布尔开关会把模型锁死在「只加不减」。
+    """
+
+    def __init__(self, repo: AdminAgentPort) -> None:
+        self._repo = repo
+
+    async def execute(
+        self, agent_id: int, capabilities_override: list[str] | None
+    ) -> CapabilitiesChange:
+        state = await self._repo.get_state(agent_id)
+        if state is None:
+            raise NotFound(f"agent {agent_id} 不存在", code="agent.not_found")
+        after = _capabilities(capabilities_override)
+        before = (
+            list(state.capabilities_override)
+            if state.capabilities_override is not None
+            else None
+        )
+        if before == after:
+            return CapabilitiesChange(
+                agent_id=agent_id, before=before, after=after, changed=False
+            )
+        stored = await self._repo.set_capabilities_override(agent_id, after)
+        return CapabilitiesChange(
+            agent_id=agent_id, before=before, after=stored, changed=True
+        )
+
+
+def _capabilities(value: list[str] | None) -> list[str] | None:
+    """校验并去重（保序）；未知能力直接 400，不静默丢弃。
+
+    与角色写入同一条口径：打错一个词等于「没这个权限」，静默过滤会让后台显示已开通、
+    实际工具一个没多——那是最难查的一类配置 bug。
+    """
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise InvalidArgument(
+            "capabilities_override 必须是字符串数组或 null",
+            code="agent.capabilities_invalid",
+            detail={"value": str(value)},
+        )
+    cleaned: list[str] = []
+    allowed = (*CAPABILITIES, CAP_ALL)
+    for item in value:
+        if not isinstance(item, str) or item not in allowed:
+            raise InvalidArgument(
+                f"未知能力 {item!r}；可用值见 docs/glossary.md 能力词表",
+                code="agent.capabilities_invalid",
+                detail={"capability": item, "allowed": list(allowed)},
+            )
+        if item not in cleaned:
+            cleaned.append(item)
+    return cleaned
+
+
 __all__ = [
     "MANDATE_FIELDS",
     "RATIO_FIELDS",
@@ -327,9 +408,11 @@ __all__ = [
     "AdminAgentPort",
     "AgentAdminState",
     "ApiKeyRevocation",
+    "CapabilitiesChange",
     "MandateChange",
     "RevokeAgentApiKey",
     "StatusChange",
+    "UpdateAgentCapabilities",
     "UpdateAgentMandate",
     "UpdateAgentStatus",
 ]

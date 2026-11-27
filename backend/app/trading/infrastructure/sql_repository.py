@@ -26,6 +26,7 @@ from app.shared.events.infrastructure.directory import SqlAccountAudience
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import ConfigEntry
+from app.shared.kernel.capabilities import effective_capabilities
 from app.shared.kernel.errors import NotFound
 from app.shared.kernel.time import CN_TZ, MARKET_CLOSE, combine_cn, now_utc, to_utc
 from app.shared.kernel.trading_rules import Side
@@ -957,6 +958,7 @@ class SqlTradingRepository:
                     _ROLE_TABLE.c.kind,
                     _ROLE_TABLE.c.trading_enabled,
                     _ROLE_TABLE.c.capabilities,
+                    AgentRow.capabilities_override,
                 )
                 .select_from(AgentRow.__table__.join(
                     _ROLE_TABLE, _ROLE_TABLE.c.name == AgentRow.role
@@ -967,13 +969,17 @@ class SqlTradingRepository:
         if row is None:
             return None
         caps = row["capabilities"] if isinstance(row["capabilities"], list) else ["*"]
+        override = row["capabilities_override"]
         enabled = row["trading_enabled"]
         return RoleTradingGate(
             role=str(row["name"]),
             kind=str(row["kind"] or "trading"),
             # NULL（迁移前的老行）按 True：闸门是新增约束，不能把「字段还没写」当「禁交易」
             trading_enabled=True if enabled is None else bool(enabled),
-            capabilities=tuple(str(item) for item in caps),
+            # agent 级覆盖优先（item 274 片5）：同一份能力口径，下单闸门与 tools/list 不能分叉。
+            capabilities=effective_capabilities(
+                caps, override if isinstance(override, list) else None
+            ),
         )
 
     async def agent_playbook_key(self, agent_id: int) -> str | None:

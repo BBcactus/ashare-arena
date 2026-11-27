@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：MCP 工具瘦身 片 5（agent 级能力覆盖 + 后台「工具/订阅」两页，item 274，2026-11-27）
+
+- 依据：片4 留了两个缺口——① 后台 agent 详情只有「唤醒订阅」一个字段，工具面完全没展示；② `strategy.config` 只能按角色开，想给一个 agent 开就得给同角色所有 agent 一起开（或单独造一个角色）。本片补「单 agent 能力覆盖」写路径和后台两个 tab，**不动任何 MCP 工具签名/数量**（`EXPECTED_TOOL_COUNT` 仍 76）。
+- **落地方式（调研结论）**：`agent` 表**没有**现成的能力覆盖列，只有 `role.capabilities`。选**新列** `agent.capabilities_override jsonb NULL` 而非改角色：`null` = 跟随角色；数组 = **整份替换**（不是合并）。选整份替换是因为「并入」只能加不能减，以后想给单个 agent 收窄能力就又要改语义；整份替换和 `resolve_capabilities` 的既有口径一致。
+- **读路径统一**（`backend/app/shared/kernel/capabilities.py` 的 `effective_capabilities`）：`effective_capabilities(role_capabilities, override)`，MCP `tools/list`、`/agent/me`（新增 `capabilities_source` / `capabilities_override` 字段）、`place_order` 的 `agent_role_gate` 三处全部改走它——三处各读各的会出现「看得见但下单拒」或反过来。写路径 `UpdateAgentCapabilities` 校验：非数组/未知能力 400 `agent.capabilities_invalid`，保序去重，值未变 `changed=false` 不写库。
+- **后台三条端点**（`backend/app/agent/api/admin_agent_routes.py`）：
+  - `GET /admin/agents/{id}/tools`：直读 `registered_tools()`（`server._tool_manager.list_tools()` 注册表）与角色 gate 的 capabilities，按 `visible_tool_names` 切 `visible` / `locked`(只差 `strategy.config`) / `hidden`(角色限制) 三栏 + counts + 有效能力与来源。**不调 MCP apikey 的 `/agent/me`**——后台要按库里当前状态算，不按某个 apikey 算。
+  - `PATCH /admin/agents/{id}/capabilities`：必须显式传 `capabilities_override`（漏传 400 `agent.capabilities_required`；把 null 当默认会让漏传静默清掉覆盖），审计 `admin.agent.capabilities`（detail 带 before/after/changed）。
+  - `GET /admin/agents/{id}/subscriptions`：结构化订阅 `items[{pattern, source: role|playbook|manual, default}]` + `on/where/priority/budget` + 三份预设（默认订阅 / 角色预设 / 打法预设），复用 `DescribeAgentPresets`，与 owner 端同一份来源判定口径。
+- **后台 UI**（`frontend/src/pages/admin/`）：`AGENT_DETAIL_TABS` 加 `tools` / `subscriptions` 两个 tab。`AdminAgentToolsTab.tsx`：两栏（当前可见 / owner 配置面·未开通）+ 单个 agent 的「owner 配置面」开关（`Switch`）——开 = 当前有效能力 + `strategy.config`；关 = 去掉后若恰好等于角色能力就写 `null` 回落角色，不留一份「和角色一样」的死覆盖；角色本身已开时开关 disabled 并标「角色已开」。`AdminAgentSubscriptionsTab.tsx`：订阅事件表（事件/模式/来源/默认）+ 唤醒预算卡片，替代概览页原来的「唤醒订阅」区块（区块已从概览移除，预算文案原样搬过去）。均复用 Card/Table/Badge/EmptyState/ErrorState/Skeleton，未新增裸样式。
+- **文档**：`docs/role-kinds.md` §二「怎么开」改为两条路（单 agent 覆盖 / 整个角色），删掉「缺口：没有单 agent 入口」；`docs/glossary.md` 能力词条改成两层来源 + `effective_capabilities`；`docs/data-model.md` agent 表加 `capabilities_override`；`docs/admin-console.md` + `docs/api-reference.md` 补三条路由；`docs/migrations` head 由 `20261243_rules01` 推进到 `20261244_agentcaps01`（`test_migrations.py` 同步）。
+- **与 item 275 的边界**：本片是**能力可见性**（agent 能看见哪些工具），不参与下单门禁；275 的账户级规则是「账户能买什么/多大仓位」，两者不共用写路径。
+- **测试**：新增 `backend/tests/test_admin_agent_capabilities.py`（16 条：整份替换 / null 清除 / 幂等 / 未知能力 / 非数组 / 404 / 去重 / `effective_capabilities` 三态 / `split_tools` 三栏 / 三条路由权限点 / body 显式字段）。
+- **验证**：`pytest tests/ -q` → `1 failed, 3419 passed, 138 skipped, 5 errors`，唯一 failed 与 5 个 error 全在 `tests/test_token_budget_admin_db.py`（要本地 PG 的环境性失败，与本次改动无关）；`ruff check app tests` → All checks passed；`scripts/check_docs.py` → 0 error 0 warning；`check_changelog_monotonic` 报「origin/develop 262 条 vs HEAD 261 条」——本分支落后上游那条 item 275 S2 记录，与本次改动无关（新条目未提交，检查比的是 HEAD）；前端 `tsc -b` 0 error、`node --test "src/**/*.test.ts"` 211 passed、`scripts/lint-ui-standards.mjs` 新增命中 0。
+
 ### ✅ 已落地：账户级配置 S2（下单门禁接入账户规则：板块 + 打法 + 四档改读账户，item 275，2026-11-27）
 
 - 背景：S1 把 mandate 四档 / 板块权限 / 打法白名单落成 `AccountRules` 与 `capital_account` 七列，但下单路径仍读 `identity.agent.mandate`。本片把闸门接上，**agent 只管决策，账户限制其操作上限**（`docs/design/account-level-config.md` §4.1）。

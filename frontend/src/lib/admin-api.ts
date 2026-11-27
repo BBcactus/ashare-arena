@@ -786,6 +786,91 @@ export function revokeAdminAgentApiKey(agentId: number, keyId: number) {
   );
 }
 
+/* ---------------- Agent 能力可见性（工具 / 订阅） ---------------- */
+
+/** 工具项：`capability` 是这条工具要求的闸门（如 `strategy.config`），不是当前权限。 */
+export interface AdminAgentTool {
+  name: string;
+  description: string;
+  capability: string;
+}
+
+export interface AdminAgentTools {
+  agent_id: number;
+  role: string;
+  trading_enabled: boolean;
+  role_capabilities: string[];
+  /** 当前生效的能力集（agent 覆盖优先，否则角色）。 */
+  capabilities: string[];
+  capabilities_source: "agent" | "role";
+  capabilities_override: string[] | null;
+  strategy_config_enabled: boolean;
+  counts: {
+    registered: number;
+    visible: number;
+    locked: number;
+    hidden: number;
+  };
+  /** MCP `tools/list` 会返回的。 */
+  visible: AdminAgentTool[];
+  /** 只差 `strategy.config`，开通即进 visible——工具页开关作用在这一栏。 */
+  locked: AdminAgentTool[];
+  /** 其它不可见（下单工具对非交易角色、策略工具缺 capability），页面上只做计数/折叠展示。 */
+  hidden: AdminAgentTool[];
+}
+
+export function getAdminAgentTools(agentId: number) {
+  return adminRequest<AdminAgentTools>("GET", `/admin/agents/${agentId}/tools`);
+}
+
+/** 整份能力集替换；`null` = 删除覆盖、回到跟随角色。 */
+export interface AdminAgentCapabilitiesResult {
+  agent_id: number;
+  capabilities_override: string[] | null;
+  changed: boolean;
+}
+
+export function updateAdminAgentCapabilities(
+  agentId: number,
+  capabilitiesOverride: string[] | null
+) {
+  return adminRequest<AdminAgentCapabilitiesResult>(
+    "PATCH",
+    `/admin/agents/${agentId}/capabilities`,
+    { capabilities_override: capabilitiesOverride }
+  );
+}
+
+export interface AdminAgentSubscriptionItem {
+  pattern: string;
+  /** 这条订阅从哪来：角色预设 / 打法预设 / 手动加。 */
+  source: "role" | "playbook" | "manual";
+  /** 平台创建 agent 时默认就订阅的（DEFAULT_SUBSCRIPTIONS）。 */
+  default: boolean;
+}
+
+export interface AdminAgentSubscriptions {
+  agent_id: number;
+  role: string;
+  playbook_id: number | null;
+  on: string[];
+  where: Record<string, unknown>;
+  priority: number | null;
+  budget: Record<string, unknown>;
+  items: AdminAgentSubscriptionItem[];
+  default_subscriptions: string[];
+  role_preset: string[];
+  playbook_preset: string[];
+  suggested_subscriptions: string[];
+}
+
+export function getAdminAgentSubscriptions(agentId: number) {
+  return adminRequest<AdminAgentSubscriptions>(
+    "GET",
+    `/admin/agents/${agentId}/subscriptions`
+  );
+}
+
 /* ---------------- 风控闸门（/admin/risk） ---------------- */
 
 export type RiskBreakerKind = "daily_loss" | "anomaly_pause";

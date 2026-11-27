@@ -57,6 +57,11 @@ class SqlAdminAgentRepository:
             status=row.status,
             mandate=_mandate_of(row),
             autoexec_enabled=bool(row.autoexec_enabled),
+            capabilities_override=(
+                tuple(str(item) for item in row.capabilities_override)
+                if isinstance(row.capabilities_override, list)
+                else None
+            ),
         )
 
     async def set_status(self, agent_id: int, status: str) -> str:
@@ -85,6 +90,21 @@ class SqlAdminAgentRepository:
         row.autoexec_enabled = bool(enabled)
         await self._session.flush()
         return bool(row.autoexec_enabled)
+
+    async def set_capabilities_override(
+        self, agent_id: int, value: list[str] | None
+    ) -> list[str] | None:
+        row = await self._session.get(AgentRow, agent_id)
+        if row is None:
+            raise NotFound(f"agent {agent_id} 不存在", code="agent.not_found")
+        # None = 删除覆盖（跟随角色）。显式写 NULL，不能留旧数组。
+        row.capabilities_override = value
+        await self._session.flush()
+        return (
+            [str(item) for item in row.capabilities_override]
+            if isinstance(row.capabilities_override, list)
+            else None
+        )
 
     async def list_api_keys(self, principal_id: int) -> list[ApiKey]:
         rows = (

@@ -53,6 +53,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "admin.user.reset_password": "重置用户密码",
     # ---- 管理端：Agent ----
     "admin.agent.update": "修改 Agent 绑定",
+    "admin.agent.capabilities": "修改 Agent 能力覆盖",
     "risk.mandate.updated": "修改 Agent 风控参数",
     "admin.apikey.revoke": "吊销 Agent API Key",
     "admin.prompt.read": "查看 Agent 唤醒 prompt",
