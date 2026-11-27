@@ -27,6 +27,23 @@ code_anchor: []
   - 接口：`TestClient` 打 `GET /api/v1/market/sector-water?kind=industry|concept&limit=2` → 200，盘后 `source="sector_daily"`、`as_of="2026-11-27T15:25:00+08:00"`；模拟「15:25 前」（只把 `sector_daily_latest` 减一天、其余走真库）→ `source="local"`、`data_source="sector_flow_tick"`、`as_of` 等于那一拍 `captured_at`、`crowd_days=5`、`skipped_dynamic=0`。
   - 门禁：`pytest tests -q`（见下）／`ruff check app tests` 全过。
 - **未做**：①`rank_pct`（60 日分位）盘中没算——它要 60 日收盘序列，盘中按「截至昨天的 60 日 + 今天的实时 share」插进去会与收盘口径错位，等 owner 要了再做；②动态板块盘中仍不给值（本片只让它进分母）；③前端不显示实时水位徽标（本片只动后端）。
+### ✅ 已落地：唤醒预置行情快照 + 常驻行情流调研（item 269，2026-11-27）
+
+- 背景：agent 拿行情是「请求-响应」——醒了才调 `quote_get` / `index_snapshot_get` / `position_get`，中间发生了什么它不知道。本片（owner 拍板「AB 都做」）A 部分实现「唤醒即拿到最新行情面（零工具调用）」，B 部分只出调研文档。**不动 frontend**。
+- **A 的接缝选在认领回执，不是 `/agent/me`**：`/agent/me` 被 MCP 工具每轮都调（`backend/app/agent/api/mcp_server.py`），在热路径上加五次库查询会给所有工具调用加延迟；`POST /api/v1/wakes/claim` 是「真的要醒了」那一刻，一轮一次。`backend/app/agent/listener/client.py:392` 的 `claim` 只返回 `data["items"]`，顶层字段会被丢掉，所以快照挂在**每个 item** 的 `quote_snapshot` 键上。
+- **纯库读**（owner 2026-11-27 e2053）：所有字段都来自已落库的采集结果，唤醒时**绝不打上游**——多 agent 接入时每个 agent 各打一次实时接口会按 agent 数放大上游压力。五组分别落 `index_kline`（指数点位+涨跌幅）、`market_intraday`（三池家数+炸板率+最高板）、`oms_position` + `capital_account`（持仓市值/浮盈亏/净值占比）、`event` 的 `market.watch_hit`（自选异动命中）、`sector_member`→`sector_daily`(名) + `sector_flow_daily`(涨跌幅)（关注板块）。
+- **新增文件**：domain `backend/app/analysis/domain/wake_snapshot.py`（`WakeSnapshot` / `IndexQuote` / `PoolCounts` / `PositionSummary` / `WatchHit` / `SectorMove` + `WakeSnapshotPort` + `expected_trade_date`）；application `backend/app/analysis/application/wake_snapshot.py`（`GetWakeQuoteSnapshot.execute → ToolResult`、`is_empty_payload`、`payload_or_none`）；infrastructure `backend/app/analysis/infrastructure/wake_snapshot_repository.py`（`SqlWakeSnapshotRepository`，跨域只读全走 `table()/column()` 投影，不 import 对方 ORM）。
+- **逐组降级**：每组包在自己的 `begin_nested()` savepoint 里，某一组失败只回滚这一组并把原因写进 `gaps`——没有 savepoint 的话一次失败会让整个事务 aborted，后面四组全部连带失败。port 抛异常时用例返回 `missing(gap)` 并 `logger.warning`，**绝不向上抛**：快照是锦上添花，不能因为它把一次唤醒搞崩。
+- **陈旧是显式的**：三池 > 600 秒、持仓估值 > 900 秒、日线/板块不是「当天或之前最近交易日」→ 该组 `stale=True`，prompt 渲染成「**陈旧**」/「（11-26 收盘）」而不是让旧值看起来像现价。空仓返回 `count=0` 的汇总（渲染「- 持仓：空仓」），`None` 只留给查询失败——「空仓」和「没采到」不能混。
+- **prompt 段**（`backend/app/agent/listener/prompt.py`）：`WakeContext` 加 `quote_snapshot` 字段；`_quote_snapshot_lines` 插在 situation 段的「指令」之后、「事件增量」之前，**属动态层、不进静态指纹**（`split_prompt().static` 与改造前逐字节相同，item 267-S1 的前缀缓存不受影响）；`build_resume_sections` 的续用轮同样带快照（上一轮那份已经过期）。
+- **开关**：`AGENT_QUOTE_SNAPSHOT_ENABLED`（`backend/app/core/config.py` 的 `agent_quote_snapshot_enabled`，默认 `True`）。关掉时认领回执**连 `quote_snapshot` 键都没有** → `item.get(...)` 是 `None` → prompt 与改造前逐字节一致（有测试钉死）。
+- **B 文档**：`docs/design/wake-quote-stream.md`。核心结论：① 复用 `GET /agent/events/stream` 加 `event: quote`，不新开端点、不用 `chat/stream`；② **3 秒级全市场做不到**（东财 `ulist` 56 批实测 2.8 秒 > 3 秒窗口），目标频率应是「3 秒 × 有敞口子集 + 30 秒 × 关注面全量」；③ `quote_tick` 本来就是 append-only，B 的增量是提频率+放范围+补消费端，**硬前置是 `quote_tick` 日分区与保留期**（roadmap 已记）；④ 与 A 是「快照 vs 胶片」——唤醒间隔 ≤ 30 秒 A 就够，静默轮（item 265，最小间隔 30 分钟）必须有 B；⑤ **推送 ≠ 唤醒**，B 不产生事件、不占唤醒预算、不动 265 的任何硬顶。
+- 文档：`docs/README.md`（design 索引加一行）、`docs/changelog.md`（本段）。`docs/mcp-tools.md`、`docs/data-model.md`、`docs/event-catalog.md` 未动（无新工具、无表/列、无新事件）。
+- 验证（本 worktree，venv 与 `.env` 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：`pytest tests -q` 见下；`ruff check app tests` → **All checks passed!**；`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**；`python -m scripts.check_changelog_monotonic` → **[OK]**。新测试 `backend/tests/test_wake_quote_snapshot.py` **15 passed**，三组不变式：开关关→prompt 逐字节一致且不含「行情快照」、数据缺失→渲染 `—` 和 `**陈旧**` 不写 0、取数失败→`missing` 降级且 prompt 照常生成；另钉死「快照不进静态指纹」「续用轮也带快照」「`_group` savepoint 单组失败不连坐」。
+- **真库自证**（agent_id=3，2026-11-27 18:02）：快照段 **309 字符**，整份 prompt 1839 → 2148 字符（+16.8%），远低于 1KB 上限。真实输出：`上证指数 3606.49 +3.73% ｜ 深证成指 …`、`三池：涨停 300 / 炸板 31 / 跌停 —，炸板率 9.37%，最高 6 板（14:54 拍） **陈旧**`、`持仓：空仓`、`自选命中：中京电子（涨停） +9.98% ｜ 崇达技术（自定义阈值） +5.18%`、`板块：5G概念 +10.06% ｜ 昨日高换手 +4.35% ｜ 昨日高振幅 +6.82%`。
+- 真库自证顺带修掉两个坑：① `to_payload()` 直接 `isoformat()` 会把 UTC 的 `captured_at` 渲染成 `06:54`（差 8 小时）→ 统一 `to_cn(...)`；② `sector_member.board_name` 在真库里是 **NULL 空列**，板块名得从 `sector_daily.board_name` 取（`sector_daily` 没有 `change_pct`，涨跌幅仍在 `sector_flow_daily`）。
+- 未做 / 边界：B 只出文档不落代码（分期 P0–P2 与前置依赖见该文档 §7）；`quote_tick` 分区/保留期是 B 的硬前置，本片未做；未跑 `npm run typecheck`（frontend 无改动）。
+
 ### ✅ 已落地：资讯事件驱动 + 采集 3 分钟 + 修华尔街见闻（item 271，2026-11-27）
 
 - 背景（owner 2026-11-27 实损）：国家队稳市消息 12:30 就有电报，agent 没消费到，长期跌的票到位 + 放量本是大利好，结果踏空。根因不是 agent 判断错，是**链路缺一段**：`CollectNews` 只 `upsert_news` 落库、从不发事件，而 `market.news_flash` 早在 `catalog.py` 注册、`seed.py` 里 5 位基金经理角色也订阅了它——订阅了却永远收不到推送。

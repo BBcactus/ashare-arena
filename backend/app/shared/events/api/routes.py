@@ -18,6 +18,11 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.analysis.application.wake_snapshot import (
+    GetWakeQuoteSnapshot,
+    payload_or_none,
+)
+from app.analysis.infrastructure.wake_snapshot_repository import SqlWakeSnapshotRepository
 from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, extract_key
 from app.identity.application.presence import (
@@ -515,6 +520,16 @@ async def claim_wakes(
         # 唤醒项带上事件类型与载荷：listener 要用它写 prompt（它不懂业务，只负责转述）
         events = {wake.event_id: await store.get_event(wake.event_id) for wake, _ in claimed}
         await store.commit()
+        # 唤醒行情快照（item 269-A）：认领是「真的要醒了」那一刻，一轮一次。
+        # 一个 agent 只查一次（一次认领里常见同一 agent 多条唤醒）；取数失败由用例降级成
+        # `fact=None`，这里连日志都不打——否则每次唤醒都会多一行噪声。
+        snapshots: dict[int, dict[str, Any] | None] = {}
+        if claimed and settings.agent_quote_snapshot_enabled:
+            getter = GetWakeQuoteSnapshot(SqlWakeSnapshotRepository(session))
+            for wake_agent_id in {wake.agent_id for wake, _ in claimed}:
+                snapshots[wake_agent_id] = payload_or_none(
+                    await getter.execute(agent_id=wake_agent_id)
+                )
 
     items: list[dict[str, Any]] = []
     for wake, run in claimed:
@@ -525,25 +540,29 @@ async def claim_wakes(
         # 只走回执，不进 `event_payload`——载荷会原样进 prompt，多一个字段就改了提示词。
         batch_id = turn_batch_for_wake(run.id, payload)
         # 这一轮的执行档位（角色 run_profile 下发，item 111 / S3）：一次认领只查一次角色
-        items.append(
-            {
-                **run_limits(profiles.get(wake.agent_id), cap_seconds=cap_seconds),
-                "wake_id": wake.id,
-                "event_id": wake.event_id,
-                "agent_id": wake.agent_id,
-                "priority": wake.priority,
-                "session_id": run.session_id,
-                "run_id": run.id,
-                "batch_id": batch_id,
-                "origin": run.origin,
-                "access": run.access,
-                "event_type": event.type if event is not None else "",
-                "event_payload": payload,
-                # 单 run 上限由平台给（listener 只是执行端，落库配置变了不用重装它）：
-                # 从这一轮开始计，超过 listener 就掐断进程树
-                "token_budget": limits.max_run_tokens,
-            }
-        )
+        item = {
+            **run_limits(profiles.get(wake.agent_id), cap_seconds=cap_seconds),
+            "wake_id": wake.id,
+            "event_id": wake.event_id,
+            "agent_id": wake.agent_id,
+            "priority": wake.priority,
+            "session_id": run.session_id,
+            "run_id": run.id,
+            "batch_id": batch_id,
+            "origin": run.origin,
+            "access": run.access,
+            "event_type": event.type if event is not None else "",
+            "event_payload": payload,
+            # 单 run 上限由平台给（listener 只是执行端，落库配置变了不用重装它）：
+            # 从这一轮开始计，超过 listener 就掐断进程树
+            "token_budget": limits.max_run_tokens,
+        }
+        # 唤醒行情快照（item 269-A）：**只在有快照时才加这个键**——关闭开关 / 取数失败
+        # 时回执与改造前逐字段一致（老 listener 也不会看到一次 `null`）。
+        snapshot = snapshots.get(wake.agent_id)
+        if snapshot is not None:
+            item["quote_snapshot"] = snapshot
+        items.append(item)
     # `rejected` 是加成字段（契约只加不改）：listener 只 log 一行，不当错误
     return api_ok({"items": items, "count": len(items), "rejected": claimer.rejected})
 
