@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：事件目录收敛（P0-a/b/c + 双投治理）（item 288 片1，2026-11-28）
+
+- 背景：审计（`docs/design/event-catalog-audit.md`）发现目录 58 个类型里 9 个**没有任何发布点**（`agent.idle`、`system.agent_connected`、`system.config_changed`、`trading.t1_missed`、`agent.note_created`、`agent.wake_done`、`agent.plan_invalidated`、`risk.mandate_violation`、`contest.leaderboard_update`），订阅它们等于等一个永远不来的事件。本片只做纯收敛：**删这 9 个、统一文案、治理双投**，不合并、不改 live type 名。
+- 目录剩 **49** 个类型（58−9），P0 从 10 条降到 8 条；`REQUIRED_SUBSCRIPTIONS` 仍是 `agent.config_changed`，`SAFETY_FLOOR`/`P0_SUBSCRIPTIONS` 自动跟随。
+- 文案统一：`market.news_flash` →「资讯快讯 / 资讯落库后逐条发布」；`agent.task_assigned` →「收到任务」；`agent.self_trigger` 说明补「与主动看盘各自独立计数」；`schedule.*` 6 条说明从「平台固定时钟」改为「agent 自己声明的 X 时点到了」（实现是 `AgendaDispatcher` 按 agent 声明的 type 投，不是系统定时器）。前端 `event-catalog.ts` 逐条镜像，`test_labels_inventory` 的 frontend 一致断言扩到 **group+label+description**。
+- 删除的连带面：`catalog.py` 三张表各删 9 行、`render.py` 的 `_RENDERERS` 删 4 键（`risk.mandate_violation` 走通用渲染、`contest.leaderboard_update` 本就不在渲染表）+ 两个死 render 函数、`render_wake` 直接调 `_render_wake_done`；`DEFAULT_SUBSCRIPTIONS` 删 `agent.plan_invalidated`；listener `prompt.py` 去掉 `contest.leaderboard_update` 的资金块归属与名次分支（名次改由 `contest_me` 现查）；4 个测试里的假事件换成 live type，删掉一条已无来源的「名次渲染」用例。
+- **双投治理（行为改动）**：`competition/application/contests.py` 审批通过路径原来先发 `contest.joined` 再发 `contest.entry_approved`，同一次报名给同一个 agent 两条唤醒。现在审批通过**只发 `entry_approved`**；`contest.joined` 只保留给免审批直接报名路径。`test_competition` 钉住「审批通过只投一条 entry_approved、不投 joined」。
+- 迁移 `20261246_catclean01`：从存量 `wake_policy."on"` 剔掉这 9 个字面 pattern（`_validate_on` 对未注册 pattern 直接 422，存量里留一条该 agent 就再也改不了订阅，所以 9 条一起清）；幂等、通配保留；反向只把 `agent.plan_invalidated` 还给「还在听 market/schedule」的活 agent。
+- 验证：`check_docs.py` 0 error 0 warning；`pytest tests/test_labels_inventory.py tests/test_agent_subscription.py tests/test_prompt_subscriptions.py tests/test_agent_prompt_audit.py tests/test_competition.py tests/test_event_hub.py tests/test_chat_watchlist.py tests/test_my_agent_workspace.py -q` → 193 passed 1 skipped；`ruff check app tests` → All checks passed；`alembic upgrade head → downgrade -1 → upgrade head` 三次通过，库里 5 条 policy 无残留删除类型；全仓 grep 9 个 type（除本文件与审计原件）为空；`prompt_golden.json` 按合并后 `prompt.py` 重算，逐行 diff 为 0。
+- 留给后续片：P1（修派发断链：`break_board` 等有 producer 无投递）、P2（severity 对齐）、P3（`trading.order_*` 合并，owner 已拍板不合并）；`agent.plan_invalidated` 的语义并入 `agenda_due`/计划接口另行设计。
+
 ### ✅ 已落地：事件订阅后端字段（origin/default/covered_by）（item 286-S2，2026-11-28）
 
 - 背景：订阅 tab 需要「一事件一行：中文名 + 说明 + 怎么产生的 + 是否默认 + 选中态」。选中态此前由前端按字面 pattern 复刻匹配，导致「默认订阅的通配（market.*/risk.*/schedule.*）覆盖的事件被显示成未订阅」的 bug。本片把判定收敛到后端。

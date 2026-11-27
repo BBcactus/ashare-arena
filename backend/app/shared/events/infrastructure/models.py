@@ -94,7 +94,7 @@ class WakeQueue(Base):
 
 
 class RunRecord(Base):
-    """一次唤醒的运行记录：state 是运行态，outcome 由 `agent.wake_done` 写。"""
+    """一次唤醒的运行记录：state 是运行态，outcome 由收尾接口 `CompleteWake` 写。"""
 
     __tablename__ = "run_record"
     __table_args__ = (

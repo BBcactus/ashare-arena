@@ -216,10 +216,10 @@ owner 的三个诉求分别落在：
 
 **定案：新类型进 `DEFAULT_SUBSCRIPTIONS`（新 agent 默认订）+ 一次性回填存量（只回填「还在收听平台节律」的 agent）。**
 
-- `DEFAULT_SUBSCRIPTIONS`（`backend/app/identity/application/agents.py:38-53`）里**没有 `agent.*` 通配**，只有逐个列出的 `agent.agenda_due` / `agent.plan_invalidated` / `agent.task_assigned`。不加这一条，新 agent 一律收不到。
+- `DEFAULT_SUBSCRIPTIONS`（`backend/app/identity/application/agents.py:38-53`）里**没有 `agent.*` 通配**，只有逐个列出的 `agent.agenda_due` / `agent.task_assigned`。不加这一条，新 agent 一律收不到。
 - 存量 agent 的 `wake_policy.on` 不含新类型 → 需要数据迁移回填（§6）。
 - **回填必须放过「已经装死」的 agent**：只给「`on` 里有 `market.*` 或 `schedule.*`」的人补——这是「还在收听平台节律」的可观察证据。owner 举的 alpha「关了订阅想装死」正是这类，回填不能把它复活。
-- **不进角色/打法预设**：`preset_subscriptions.py` 的口径是「自产自销的事件不进预设」（`docs/event-catalog.md` §预设末尾点名 `agent.self_trigger` / `agent.wake_done` 一类）；随机唤醒属于平台节律，同样不进。
+- **不进角色/打法预设**：`preset_subscriptions.py` 的口径是「自产自销的事件不进预设」（`docs/event-catalog.md` §预设末尾点名 `agent.self_trigger` 一类）；随机唤醒属于平台节律，同样不进。
 
 ---
 

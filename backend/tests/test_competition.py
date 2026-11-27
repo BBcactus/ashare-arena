@@ -940,7 +940,9 @@ async def test_approval_contest_join_is_pending_then_approve_charges() -> None:
         (111, Decimal("1000.00"), f"contest:{created['id']}:entry")
     ]
     assert repo.contests[created["id"]].prize_pool == Decimal("1000.00")
-    assert any(e.type == "contest.joined" for e in repo.emitted)
+    # 审批通过只投一条 entry_approved；`contest.joined` 只属于免审批直接报名路径。
+    assert [e.type for e in repo.emitted].count("contest.entry_approved") == 1
+    assert not any(e.type == "contest.joined" for e in repo.emitted)
 
     with pytest.raises(Conflict, match="待审批"):
         await ApproveEntry(repo, FakeDirectory(), trading).execute(

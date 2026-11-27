@@ -42,7 +42,7 @@ HUMAN_ORIGIN_PREFIX = "human"
 def _wake_title(state: str, outcome: str | None, origin: str) -> str:
     """一次唤醒的标题：人指令 > 异常态 > 有产出 > 兜底。
 
-    规则只有一份（`render.render_wake` / `agent.wake_done`），日历不再自写一套。
+    规则只有一份（`render.render_wake`），日历不再自写一套。
     """
     return render_wake(origin=origin, state=state, outcome=outcome)[0]
 

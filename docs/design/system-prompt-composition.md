@@ -183,7 +183,7 @@ ALL_SECTION_KEYS = PROMPT_SECTION_KEYS + DYNAMIC_SECTION_KEYS
 | `market_stream` | `## 本轮行情流（增量）` | 自上次唤醒以来的行情流条目（指数/自选命中/板块/涨跌停/持仓异动），带阈值与时间窗 | 有行情流才发；无条目时发一行「无越过阈值的行情流」或整块省略 |
 | `event_delta` | `## 事件增量` | 新增事件条数与按域计数（trading 成交/撤单等）、`event_list` 入口 | 有新增才发 |
 | `config_delta` | `## 配置变更（增量）` | `agent.config_changed` 的变更项：字段、旧值→新值、以本条为准 | 有变更才发 |
-| `capital_delta` | `## 资金与比赛变化（增量）` | `trading.capital_changed`、`contest.leaderboard_update` / `contest.status_changed` 等：账户、金额/名次、时间、来源 | 有事件才发；金额/名次必须带 as_of |
+| `capital_delta` | `## 资金与比赛变化（增量）` | `trading.capital_changed`、`contest.status_changed` 等：账户、金额、时间、来源 | 有事件才发；金额必须带 as_of |
 | `owner_notes` | `## owner 的持久指令（只读，不许改）` | 本机 notes 文件 | 内容哈希变了才发；全量轮必发 |
 | `handoff` | `## 交接摘要…` | 上一会话摘要 | 仅轮换轮 |
 
@@ -547,11 +547,11 @@ ContestEntry(agent_id=7, contest_id=3, account_id=42, status=active)
 | 不进 system | 放哪 |
 |---|---|
 | 当前净值、可用资金、持仓 | `situation` 快照 / `account_query` |
-| 当前名次、收益率 | `capital_delta`（`contest.leaderboard_update`）/ `contest_me` |
+| 当前名次、收益率 | `contest_me`（名次不投事件，唤醒后现查） |
 | 比赛状态（进行中/结算中/已结束） | `capital_delta`（`contest.status_changed`）/ `contest_me`；system 只写赛期 |
 | 报名费/本金的实时变动 | `capital_delta`（`trading.capital_changed`） |
 
-这样 `contest.status_changed` / `contest.leaderboard_update` 只通知、不重建；只有
+这样 `contest.status_changed` 只通知、不重建；只有
 「参赛关系 / 比赛账户 / 规则快照」变了才重建（见 §5.2 `competition_signature`）。
 
 #### 3.7.6 降级与异常
@@ -579,7 +579,7 @@ ContestEntry(agent_id=7, contest_id=3, account_id=42, status=active)
 | 被淘汰 | `contest.eliminated` P0 | 签名变 → 重建（少一场） |
 | 赛事结束/结算/取消 | `contest.finished` / `contest.cancelled` P1 | 账户归档后签名变 → 重建（少一场） |
 | 赛事状态变化（不影响规则/账户） | `contest.status_changed` P2 | 只进 `capital_delta`，**不重建** |
-| 名次变化 | `contest.leaderboard_update` P2 | 只进 `capital_delta`，**不重建** |
+| 名次变化 | 不投事件（`contest_me` 现查） | **不重建** |
 | 规则快照变化 | 见下 | 签名变 → 重建 |
 
 订阅策略：`AnnounceContest.execute`（`competition/application/contests.py:790`）现在只
@@ -657,7 +657,7 @@ harness 自带（约 2.6 万 token，含工具 schema）
 | 事件计数/按域计数 | 有新增才发 | 明细可能几十条；给计数足够触发查询 | `event_delta` |
 | 配置变更项 | 有变更才发 | `agent.config_changed` 的触发回合 | `config_delta` |
 | 资金分配/撤回、比赛入金/报名费/奖金/退款 | 有事件才发 | `trading.capital_changed` 立即提醒；金额带 `as_of` | `capital_delta` |
-| 比赛名次/比赛状态 | 有事件才发 | `contest.leaderboard_update` / `contest.status_changed`；排名只写「上次结算」 | `capital_delta` |
+| 比赛状态 | 有事件才发 | `contest.status_changed`；名次由 `contest_me` 现查 | `capital_delta` |
 | 参赛关系/比赛账户/规则快照 | **变了必须重建** | system 内冻结；签名 `competition_signature` 变就重建 | `competition` |
 | `owner_notes` | 哈希变了才发 | 逐字不变；复用时会话里已有 | `owner_notes` |
 | 持仓/委托/成交变化 | 计数（见 §4.6） | 明细用 `position_query`/`order_query`/`trade_query` | `event_delta` |
@@ -886,7 +886,7 @@ def rebuild_fingerprint(me: dict, competition_sig: str) -> str:
 | `autoexec_enabled` / `auto_level` / `can_write` | 给新值；下单仍由平台校验 |
 | `owner.display_name` | `config_delta` 给新值；归属不变不重建 |
 | 资金池总额/分配/可用、比赛报名费/奖金/退款 | **不走 `config_delta`**：发 `trading.capital_changed`，进 `capital_delta` 立即提醒（见 §5.8） |
-| 比赛名次/比赛状态 | **不走 `config_delta`**：`contest.leaderboard_update` / `contest.status_changed` 进 `capital_delta`；不重建 |
+| 比赛名次/比赛状态 | **不走 `config_delta`**：`contest.status_changed` 进 `capital_delta`，名次由 `contest_me` 现查；不重建 |
 | `skill_version` / `skill_outdated` | `situation` 一行，不算配置事件 |
 
 **C. 不作为配置变更**
@@ -894,7 +894,7 @@ def rebuild_fingerprint(me: dict, competition_sig: str) -> str:
 - `status`（active/paused/disabled）：生命周期，已有 `agent.status_changed`；暂停就不唤醒。
 - `online` / `last_seen_at`：presence，不是配置。
 - `skill_version`：技能包同步，单独提示。
-- 模型/平台的全局配置：`system.config_changed` 已有，不混进 agent 配置事件。
+- 模型/平台的全局配置：不混进 agent 配置事件（全局配置不走 agent 事件中枢）。
 
 > 边界原则：**「影响工具集 / 会话结构 / 硬边界 / 身份归属 / 参赛关系」→ 重建；
 > 「影响文案 / 订阅 / 额度 / 操作习惯」→ 通知。** 平台侧强制校验的字段（额度、autoexec）
@@ -906,8 +906,9 @@ def rebuild_fingerprint(me: dict, competition_sig: str) -> str:
 
 #### 5.4.1 事件类型
 
-新增 `agent.config_changed`（不复用 `system.config_changed`：后者是全局配置中心事件，
-payload 是 `{key, old_value, new_value, by}`，订阅者是 owner，语义与 agent 级配置不同）。
+新增 `agent.config_changed`（不复用全局配置事件：后者 payload 是
+`{key, old_value, new_value, by}`，订阅者是 owner，语义与 agent 级配置不同；item 288 已把
+全局配置类型从事件目录删除，agent 级配置变更只走本条）。
 资金/比赛变化另发 `trading.capital_changed`，见 §5.8；它不塞进本事件。
 
 `backend/app/shared/events/domain/catalog.py`：
@@ -915,12 +916,12 @@ payload 是 `{key, old_value, new_value, by}`，订阅者是 owner，语义与 a
 ```python
 EVENT_SEVERITY["agent.config_changed"] = int(Severity.P2)   # 统一 P2；不设 P1/P0
 EVENT_LABELS["agent.config_changed"] = EventLabel(
-    "Agent 配置变更",  # 不能与 system.config_changed 的「配置变更」重名
+    "Agent 配置变更",  # 不能与其它「配置变更」重名
     "agent 的角色/打法/订阅/额度/mandate 等配置被修改",
 )
 ```
 
-`docs/event-catalog.md` 增加一行（与 `system.config_changed` 区分）：
+`docs/event-catalog.md` 增加一行（与全局配置区分）：
 
 | type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
 |---|---|---|---|---|---|---|
@@ -1172,7 +1173,7 @@ payload：
 | 资金分配/撤回/入金/报名费/奖金/退款 | `trading.capital_changed` | 不重建 | `capital_delta` |
 | 参赛（多一场） | `contest.joined` / `entry_approved` | 重建（`competition_signature` 变） | 新 system 已含比赛段；`capital_delta` 给入金 |
 | 退赛/淘汰/结束/归档（少一场） | `contest.withdrawn` / `eliminated` / `finished` / `cancelled` | 重建（签名变） | `capital_delta` 给归档/退款 |
-| 比赛名次 | `contest.leaderboard_update` | 不重建 | `capital_delta` |
+| 比赛名次 | 不投事件（`contest_me` 现查） | 不重建 | — |
 | 比赛状态 | `contest.status_changed` | 不重建 | `capital_delta` |
 | 规则快照变（若允许） | `contest.rules_changed`（新增，P1） | 重建（签名变） | 新 system 规则；`capital_delta` 不重复 |
 
@@ -1365,7 +1366,7 @@ owner 拍板：**先行为后观测**。本期 silent 只改 prompt/playbook 的
 - `competition` 的 `ensure_wake_subscription` 扩到生命周期
   （joined/entry_approved/withdrawn/eliminated/finished/cancelled），不订 leaderboard。
 - listener：`capital_delta` 渲染 + `EVENT_PLAYBOOKS["trading.capital_changed"]`；
-  `contest.leaderboard_update` / `contest.status_changed` 也进这个块。
+  `contest.status_changed` 也进这个块（名次由 `contest_me` 现查）。
 - 测试：事件定向（A agent 的资金事件不叫醒 B）、dedupe、金额精度、比赛账户归档提示、
   「资金事件不重建 / 参赛关系重建」。
 - 门禁：pytest + `alembic upgrade head` + `check_docs.py`。

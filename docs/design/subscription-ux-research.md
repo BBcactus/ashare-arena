@@ -98,7 +98,7 @@ Card「唤醒预算」：每日唤醒上限 / token 上限 / 静默时段
 3. **「怎么产生的」缺失**：能看到「来源=角色预设」，那是**订阅来源**；用户问的是**事件来源**（盘中巡检/定时/撮合/agent 自己/人/管理员）。目录文档 `docs/event-catalog.md` 有「触发时机」列，但没进 API，界面无从显示。
 4. **选中态是错的**：用户端 `activeSet = new Set(draft.on)`（`agent-subscription-panel.tsx:222`），只认字面 pattern。默认订阅（`backend/app/identity/application/agents.py:43`）含 `schedule.*`、`market.*`、`risk.*`，24 条 pattern（22 去重）**实际覆盖 33/58 个事件**，其中 **14 个只能靠通配命中**（涨停、跌停、龙虎榜、资讯、板块异动、观察池、涨停池定版、止盈、六个节律事件）——界面上它们全是「未订阅」。用户会以为自己关掉了涨停唤醒，其实一直开着。
 5. **改不动**：管理端只读，看不到也改不了；用户端能改，但没有「只看已订阅」的视图，想退掉一个事件得在 58 颗 chip 里找。
-6. **默认订阅自带重复项**：`DEFAULT_SUBSCRIPTIONS` 有 24 条，其中 `agent.plan_invalidated`、`human.directive` 各出现两次（P0 自动全订 + 后面又显式列了一遍）；建 agent 时直接 `subscribe_on=list(DEFAULT_SUBSCRIPTIONS)`（`backend/app/identity/application/agents.py:196`）没有去重，`_validate_on` 只在保存时才去重。所以默认 agent 在管理端表格里会有两行重复，用户端「当前订阅」计数也会多 2。
+6. **默认订阅自带重复项**：`DEFAULT_SUBSCRIPTIONS` 里 `human.directive` 出现两次（P0 自动全订 + 后面又显式列了一遍）；建 agent 时直接 `subscribe_on=list(DEFAULT_SUBSCRIPTIONS)`（`backend/app/identity/application/agents.py:196`）没有去重，`_validate_on` 只在保存时才去重。所以默认 agent 在管理端表格里会有两行重复，用户端「当前订阅」计数也会多 2。
 
 > 结论：**「一个事件一行」本身不是问题，问题是「平铺 + 无解释 + 无筛选 + 选中态不准」。** 下面的方案都保留行/列表形态，改的是结构与状态表达。
 
@@ -144,8 +144,8 @@ Card「事件订阅」                                  [已改 2 项] [保存]
 ├─ 全部事件视图
 │  ├─ ▸ 行情（已订 8/8）        ← 折叠头，44px
 │  ├─ ▾ 风控（已订 3/5）
-│  │   ├─ 越权拒单  risk.mandate_violation   [P0][巡检]
-│  │   │  下单超出 mandate 限制被风控拒绝                 [Switch on]
+│  │   ├─ 止损提醒  risk.stop_loss           [P0][巡检]
+│  │   │  持仓亏损触及止损线（提醒，不自动砍仓）          [Switch on]
 │  │   └─ 止盈提醒  risk.take_profit          [P1][巡检]
 │  │      持仓盈利触及止盈线（提醒，不自动止盈）          [Switch on]
 │  └─ ▸ 比赛（已订 0/12）…（默认收起）
@@ -332,7 +332,7 @@ C 保留为后续：等 `contest` 事件继续增长、或管理端需要「这�
 
 1. `catalog.py` 增加 `EVENT_ORIGINS: dict[str, str]`（与 `EVENT_LABELS` 同位置、逐条），并在 `backend/tests/test_labels_inventory.py` 加一条「与 `EVENT_SEVERITY` 全集相等」的断言——现有测试已经用同一手法盯 `EVENT_LABELS`，加一行即可。
 2. `GROUP_LABELS` 补 `"room": "群聊"`、`"budget": "成本"`，同步 `frontend/src/lib/event-catalog.ts` 的分组（现在它把 `room.digest` 放「人」、`budget.exceeded` 放「Agent」，改完两边必须一致）。
-3. `DEFAULT_SUBSCRIPTIONS` 去掉 `agent.plan_invalidated` / `human.directive` 两条重复项（P0 已经全覆盖它们），或在建 agent 写入时 `dict.fromkeys(...)` 去重；顺手让「当前订阅」的行数与真实 pattern 数一致。
+3. `DEFAULT_SUBSCRIPTIONS` 去掉 `human.directive` 这类与 P0 自动全订重复的显式项，或在建 agent 写入时 `dict.fromkeys(...)` 去重；顺手让「当前订阅」的行数与真实 pattern 数一致。
 4. `available_event_types()` 每项加 `origin`、`default`。
    - `DEFAULT_SUBSCRIPTIONS` 现在在 `backend/app/identity/application/agents.py:43`，而 `shared/events` 不能反向 import identity（依赖方向）。**把它移到 `shared/events/domain/`（如 `defaults.py`），identity 侧 re-export**，保持调用方 import 路径不变。
 5. `GetAgentSubscription.execute()` 给每个 `available_types` 项补 `covered_by`（用现有的 `match_type(pattern, type)` 算）；`available_event_types()` 保持纯函数，不带 agent 上下文。

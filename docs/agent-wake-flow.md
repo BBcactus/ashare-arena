@@ -37,8 +37,8 @@ code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app
 | 10 | 收尾 | `routes.py:356` `POST /agent/wake/done` → `CompleteWake`（`wake.py:103`） | `outcome=acted\|noop\|blocked\|partial`；`run_record.state=ok` + `wake_queue.status=done` |
 | 11 | 失败 / 超时 | `wake.py:152` `FailWake`、`wake.py:172` `ReapTimeouts`、`wake.py:226` `ReapStaleClaims` | 退避 5s/30s/120s，4 次后 `dead`；心跳 90s 无更新 / **该任务类型的分档上限**收尸（§1.5） |
 
-> 说明：`agent.wake_done` 虽然登记在事件目录里，但当前**没有发布点**——收尾走的是
-> `POST /agent/wake/done` 这个同步接口，不是事件。两者名字像，别混。
+> 说明：收尾**不发事件**——走的是 `POST /agent/wake/done` 这个同步接口，写 `run_record` +
+> `wake_queue`。事件目录里曾有同名类型，item 288 已删除。
 
 ### 1.2 主链路
 
@@ -369,7 +369,7 @@ flowchart LR
 - **通知不是核心链路**。它和事件写在同一个 PostgreSQL 事务里，但包在 savepoint 中——通知表写失败
   只会让那一条通知消失，事件与唤醒照常提交。排障时看到「有事件、没通知」先查这里。
 - **`wake_done` 不产生事件**。收尾只改 `run_record` + `wake_queue`。想看「这轮干了什么」读
-  `run_record.outcome` 和 agent 自己写的 `note` / `audit_log`，不要去事件流里找 `agent.wake_done`。
+  `run_record.outcome` 和 agent 自己写的 `note` / `audit_log`，事件流里没有收尾事件。
 
 ## 4. Prompt 拼接
 
@@ -552,17 +552,16 @@ sequenceDiagram
 
 ## 6. 缺口（写在这里，别留在口头）
 
-1. **`schedule.*` 之外的节律事件仍没有发布点**：`schedule.*` 已由 agent 自己声明并在
-   `AgendaDispatcher` 发布（§1.6）；但目录里其余节律型事件（如 `agent.wake_done`）仍是「有名字没发布点」，
-   以实际代码为准，别照目录假设有系统定时器在发。
+1. **节律事件只有 `schedule.*`**：它们由 agent 自己声明并在 `AgendaDispatcher` 发布（§1.6）。
+   以实际代码为准，别照目录假设有系统定时器在发；没有发布点的节律型类型已在 item 288 清掉。
 2. ~~**`quiet_hours` 只是配置，不生效**~~（item 132 已解决）：`PublishEvent` 现在入队前按
    上海时区判断 `wake_policy.budget.quiet_hours`，静默窗口内 P1/P2 不唤醒，跳过原因写进
    `PublishReceipt.skipped_reasons[agent] = "quiet_hours"` 并落一条 info 日志（§1.7）。
    `[start, start]` 是「不静默」，避免「把窗口设成同一小时」被理解成全天静默。
 3. **池数据用巡检日打标**（item 85）：见 §2.2。修复前，非交易日 `force` 巡检产出的
    `market.limit_up` 不可信。
-4. **`agent.wake_done` 事件名在目录里但没有发布点**：收尾只写 `run_record` / `wake_queue`。
-   要么删掉这个事件类型，要么在 `CompleteWake` 里补发——别让目录和实现各说一套。
+4. ~~**有无发布点的唤醒收尾类型挂在目录里**~~（item 288 已解决）：收尾只写 `run_record` /
+   `wake_queue`，目录里那条类型已删除，不再有「目录和实现各说一套」。
 5. ~~**`max_tokens_per_day` 没有执行点，也没有数据源**~~（item 132 已解决）：listener 收尾时
    `daemon.py` 把 `usage.input_tokens + usage.output_tokens` 作为 `token_used` 报给
    `POST /agent/wake/done`，`publish.py` 用 `sum_tokens_since`（当日 `run_record.token_used`

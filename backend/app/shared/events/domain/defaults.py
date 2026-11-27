@@ -8,8 +8,8 @@ DEFAULT_SUBSCRIPTIONS` 不受影响。
 
 默认订阅的口径（`docs/agent-cycle-and-arena.md` §5）：P0 全订 + 节律 + 行情/风控 +
 成交结果 + owner 指令。**用 `dict.fromkeys` 去重**——P0 自动全订已经包含
-`agent.plan_invalidated` / `human.directive` 等，再显式列一遍会重复，建出来的
-agent 在管理端表格里会出现两行同 pattern（item 286-S2）。
+`human.directive` 等，再显式列一遍会重复，建出来的 agent 在管理端表格里会出现
+两行同 pattern（item 286-S2）。
 """
 from __future__ import annotations
 
@@ -27,7 +27,6 @@ DEFAULT_SUBSCRIPTIONS: tuple[str, ...] = tuple(
             "trading.order_rejected",
             "trading.order_cancelled",
             "agent.agenda_due",
-            "agent.plan_invalidated",
             # 任务板（item 111 / S5）：只订「收到任务」，不订「任务回执」——发起方下次唤醒
             # 用 task_list 读状态，避免每条 accept/decline 再唤醒一次（100 条任务=100 次风暴）。
             "agent.task_assigned",

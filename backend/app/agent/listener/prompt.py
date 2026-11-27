@@ -1450,7 +1450,7 @@ CONFIG_DELTA_EVENT_TYPE = "agent.config_changed"
 
 #: 归到资金块的比赛事件（§5.8.4）：名次与赛程变化不值得单独开段。
 CAPITAL_BLOCK_EVENT_TYPES: frozenset[str] = frozenset(
-    {"trading.capital_changed", "contest.leaderboard_update", "contest.status_changed"}
+    {"trading.capital_changed", "contest.status_changed"}
 )
 
 #: 已经渲染成结构化增量块的事件类型：这些事件不再把原始 payload 贴进「事件内容」。
@@ -1584,15 +1584,10 @@ def _capital_line(payload: Mapping[str, Any]) -> str:
     return text + "。"
 
 
-def _contest_line(payload: Mapping[str, Any], event_type: str) -> str:
-    """比赛排名 / 状态事件的渲染：名次只写「上次结算第 N」+ rank_as_of。"""
+def _contest_line(payload: Mapping[str, Any]) -> str:
+    """比赛状态事件的渲染。"""
     contest = payload.get("contest_id")
     contest_text = f"比赛 #{contest}" if contest else "比赛"
-    rank = payload.get("rank")
-    if event_type == "contest.leaderboard_update" and rank is not None:
-        rank_as_of = str(payload.get("rank_as_of") or payload.get("as_of") or "").strip()
-        tail = f"（名次 as_of {rank_as_of}）" if rank_as_of else ""
-        return f"- {contest_text} 上次结算第 {rank} 名{tail}。"
     status = str(payload.get("to") or payload.get("status") or "").strip()
     label = _CONTEST_STATUS_LABELS.get(status, status)
     return f"- {contest_text} 状态：{label}。" if label else ""
@@ -1615,7 +1610,7 @@ def _capital_delta_text(ctx: WakeContext) -> str:
         )
         rendered = [line for line in (_capital_line(item) for item in items) if line]
     else:
-        rendered = [line for line in [_contest_line(payload, ctx.event_type)] if line]
+        rendered = [line for line in [_contest_line(payload)] if line]
     if not rendered:
         return ""
     lines = [CAPITAL_DELTA_TITLE, ""]

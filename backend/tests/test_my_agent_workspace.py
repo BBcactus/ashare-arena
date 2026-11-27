@@ -217,7 +217,7 @@ async def test_events_page_uses_real_total_and_category_prefixes():
     port = FakeEventPort(
         [
             _event(3, "trading.order_filled", 3),
-            _event(2, "risk.mandate_violation", 2),
+            _event(2, "risk.stop_loss", 2),
             _event(1, "market.limit_up", 1),
         ]
     )
@@ -284,7 +284,7 @@ class FakeActionPort:
 
 
 async def test_actions_carry_trigger_and_outputs():
-    trigger = _event(5, "risk.mandate_violation", 0)
+    trigger = _event(5, "risk.stop_loss", 0)
     entry = ActionEntry(
         run=_run(1, 0),
         trigger=trigger,
@@ -297,7 +297,7 @@ async def test_actions_carry_trigger_and_outputs():
     item = result.fact["items"][0]
     assert item["detail"]["run_id"] == 1
     assert item["detail"]["duration_ms"] == 8000
-    assert item["detail"]["trigger"] == "risk.mandate_violation"
+    assert item["detail"]["trigger"] == "risk.stop_loss"
     assert item["category"] == "risk"
     assert item["output_count"] == 1
     assert item["outputs"][0] == {
