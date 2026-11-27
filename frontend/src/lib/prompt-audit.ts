@@ -143,10 +143,18 @@ export function promptReuseLabel(
   return session.reuse_hit ? "命中复用" : "未命中，新开会话";
 }
 
+/**
+ * 块在正文里的归属：`static` = system_prompt 静态段，`dynamic` = 用户 prompt 动态段，
+ * 空串 = 分不出来（退化分块 / 段间无归属 gap / 正文尾部）。
+ * 只用于渲染分组，不参与区间计算。
+ */
+export type PromptBlockSegment = "static" | "dynamic" | "";
+
 export interface PromptBlock {
   key: string;
   title: string;
   source: string;
+  segment: PromptBlockSegment;
   start: number;
   end: number;
   text: string;
@@ -198,6 +206,7 @@ export function buildPromptBlocks(
         key: `chunk-${index}`,
         title: `第 ${index + 1} 块`,
         source: "",
+        segment: "",
         ...chunk,
       })),
       sectioned: false,
@@ -215,6 +224,7 @@ export function buildPromptBlocks(
           key: `gap-${section.key}-${cursor}`,
           title: GAP_TITLE,
           source: "",
+          segment: "",
           start: cursor,
           end: section.start,
           text: gap,
@@ -225,6 +235,8 @@ export function buildPromptBlocks(
       key: promptSectionBlockKey(section),
       title: section.title || section.key,
       source: section.source,
+      // 段对象带 `segment` 时透传，让页面能按静态/动态分组；没带就退化成空串。
+      segment: section.segment ?? "",
       start: section.start,
       end: section.end,
       // 详情接口给了段文本就用它，省得前端再切一次；列表行没有正文，切出来是空。
@@ -238,6 +250,7 @@ export function buildPromptBlocks(
       key: `tail-${cursor}`,
       title: GAP_TITLE,
       source: "",
+      segment: "",
       start: cursor,
       end: content.length,
       text: tail,

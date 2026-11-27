@@ -2213,6 +2213,11 @@ export interface AdminPromptSection {
   title: string;
   /** 段来源枚举，中文名走 `@/lib/labels` 的 `PROMPT_SECTION_SOURCE_LABEL`。 */
   source: string;
+  /**
+   * 静态段（system_prompt）还是动态段（用户 prompt）。prompt 详情接口不一定带，
+   * 上下文分段转过来时透传，供 `buildPromptBlocks` 分组。
+   */
+  segment?: "static" | "dynamic";
   start: number;
   end: number;
   /** 正文超上限时该段被截断（正文尾部没了）。 */

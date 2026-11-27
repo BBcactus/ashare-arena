@@ -361,6 +361,7 @@ export function toPromptSections(
             key: section.key,
             title: section.title,
             source: section.source,
+            segment: section.segment,
             start: section.start,
             end: section.end,
             truncated: section.truncated,
