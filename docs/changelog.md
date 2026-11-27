@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：事件订阅后端字段（origin/default/covered_by）（item 286-S2，2026-11-28）
+
+- 背景：订阅 tab 需要「一事件一行：中文名 + 说明 + 怎么产生的 + 是否默认 + 选中态」。选中态此前由前端按字面 pattern 复刻匹配，导致「默认订阅的通配（market.*/risk.*/schedule.*）覆盖的事件被显示成未订阅」的 bug。本片把判定收敛到后端。
+- `shared/events/domain/catalog.py`：新增 `EVENT_ORIGIN_VALUES`（rule/scheduler/trading/agent/human/admin/system 值域）与 `EVENT_ORIGINS`（58 个 type 逐条映射，与 `EVENT_SEVERITY` 全集相等，`test_labels_inventory` 强制覆盖不漏）；`origin_of()` 未注册兜底 `system`。
+- `shared/events/domain/defaults.py`（新）：`DEFAULT_SUBSCRIPTIONS` 从 `identity.application.agents` 下移并 `dict.fromkeys` 去重（P0 全订与显式项重叠会在管理端出现两行同 pattern）；`identity.application.agents` 保留 re-export，`CreateAgent` 写库前再兜一次去重。
+- `shared/events/application/subscription.py`：`GROUP_LABELS` 补 `room=群聊`/`budget=成本`；`available_event_types()` 每项加 `origin`/`default`；新增 `with_covered_by(types, patterns)` 后端算 `covered_by`（前端不再复刻 match_type）；`GetAgentSubscription` 与管理端 `GET /agents/{id}/subscriptions` 都补 `covered_by`。
+- 前端 `event-catalog.ts`：`budget.exceeded` group Agent→成本、`room.digest` group 人→群聊（对齐后端分组）。
+- 验证：`pytest tests/test_agent_subscription.py tests/test_labels_inventory.py -q` → 50 passed 1 skipped；`ruff check app tests` → All checks passed；`check_docs` 0/0；无迁移（alembic 仍单头 20261245）。
 ### ✅ 已落地：listener 运行包 bump 0.7.2（item 273 收尾，2026-11-28）
 
 - 背景：item 273 的 S1（11 段 system）/S2a/S2b（配置/资金事件）/S3（增量块）/S4（silent）全部合入 `develop`，但 listener 跑的是**冻结安装包 0.7.1**（`~/.arena/listener/agent-3/pkg/0.7.1`），不含这些改动——owner 实测新会话还是旧 prompt 结构。bump `__version__` 到 0.7.2 让 `/api/v1/listener/package` 用当前仓库代码重打包，安装脚本据此重装。

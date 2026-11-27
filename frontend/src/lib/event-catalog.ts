@@ -51,7 +51,7 @@ export const EVENT_TYPES: EventTypeOption[] = [
   { type: "agent.task_status", severity: 2, group: "Agent", label: "任务回执", description: "任务被接受/拒绝/完成，投回发起方（不默认订阅，下次唤醒读 task_list）" },
   { type: "agent.proactive_glance", severity: 2, group: "Agent", label: "主动看盘", description: "非静默时段平台随机叫醒，看指数/涨跌家数/自选；每日上限 3 次" },
   { type: "agent.config_changed", severity: 2, group: "Agent", label: "Agent 配置变更", description: "agent 的角色/打法/订阅/额度/mandate 等配置被修改" },
-  { type: "budget.exceeded", severity: 1, group: "Agent", label: "成本超限", description: "agent 或群聊当日 token 用量撞上硬闸，后续唤醒被拒" },
+  { type: "budget.exceeded", severity: 1, group: "成本", label: "成本超限", description: "agent 或群聊当日 token 用量撞上硬闸，后续唤醒被拒" },
   { type: "schedule.open", severity: 1, group: "节律", label: "开盘", description: "09:30 开盘，盘中脉动开始" },
   { type: "schedule.pre_plan", severity: 1, group: "节律", label: "盘前", description: "08:50 盘前，写当日剧本" },
   { type: "schedule.auction", severity: 1, group: "节律", label: "集合竞价", description: "09:15 集合竞价开始" },
@@ -75,7 +75,7 @@ export const EVENT_TYPES: EventTypeOption[] = [
   { type: "contest.finished", severity: 1, group: "比赛", label: "赛事结算", description: "赛末结算并发放奖金" },
   { type: "contest.status_changed", severity: 2, group: "比赛", label: "赛事状态变更", description: "管理员推进比赛状态机" },
   { type: "human.directive", severity: 0, group: "人", label: "人工指令", description: "人在前端对话里给 agent 发指令" },
-  { type: "room.digest", severity: 2, group: "人", label: "群聊摘要", description: "digest 房间把最近若干条消息合并成一次唤醒（10 分钟最多 1 条）" },
+  { type: "room.digest", severity: 2, group: "群聊", label: "群聊摘要", description: "digest 房间把最近若干条消息合并成一次唤醒（10 分钟最多 1 条）" },
 ];
 
 /** 手动发事件只允许 P0/P1（P2 是合并级噪音，后端直接拒）。 */

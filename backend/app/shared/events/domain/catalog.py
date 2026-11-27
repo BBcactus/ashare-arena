@@ -206,6 +206,94 @@ EVENT_LABELS: dict[str, EventLabel] = {
 }
 
 
+#: 事件生产者的允许取值（「怎么产生的」徽章：巡检 / 定时 / 撮合 / agent / 人 / 管理员 / 系统）。
+#: 只做值域校验（见 `test_labels_inventory.py`），不引入枚举——它只是给界面看的分类标签。
+EVENT_ORIGIN_VALUES: frozenset[str] = frozenset(
+    {"rule", "scheduler", "trading", "agent", "human", "admin", "system"}
+)
+
+#: type -> 生产者（谁把它投进事件流）。**与 `EVENT_SEVERITY` 全集相等**——新增事件类型
+#: 必须同时补一条，否则「事件订阅列表」里它没有「怎么产生的」徽章（测试会红）。
+#: 口径以 `docs/event-catalog.md` 的「触发时机」列为准：盘中巡检规则=rule、定时/日终
+#: 作业=scheduler、撮合/下单链路=trading、agent 自身动作=agent、人操作=human、
+#: 管理员操作=admin、平台内部=system。拿不准的一律 system（宁可不精确，也别猜错）。
+EVENT_ORIGINS: dict[str, str] = {
+    # market（行情）——盘中巡检规则产出；采集类落库后发布走定时作业
+    "market.limit_up": "rule",
+    "market.break_board": "rule",
+    "market.limit_down": "rule",
+    "market.watch_hit": "rule",
+    "market.sector_surge": "rule",
+    "market.lhb_publish": "scheduler",
+    "market.zt_pool_final": "scheduler",
+    "market.news_flash": "scheduler",
+    # risk（风控）——风控规则/盘中巡检判定
+    "risk.mandate_violation": "rule",
+    "risk.stop_loss": "rule",
+    "risk.take_profit": "rule",
+    "risk.anomaly_pause": "rule",
+    "risk.daily_loss_limit": "rule",
+    # trading（交易）——撮合/撤单链路；日终与 T+1 是定时作业；资金变化来源混合
+    "trading.order_filled": "trading",
+    "trading.order_partial": "trading",
+    "trading.order_rejected": "trading",
+    "trading.order_cancelled": "trading",
+    "trading.order_expired": "scheduler",
+    "trading.t1_missed": "scheduler",
+    "trading.capital_changed": "system",
+    # agent（agent 自身）——agent 动作 / 平台判定 / owner 操作
+    "agent.plan_invalidated": "rule",
+    "agent.agenda_due": "scheduler",
+    "agent.note_created": "agent",
+    "agent.idle": "system",
+    "agent.wake_done": "system",
+    "agent.unbound": "human",
+    "agent.deleted": "human",
+    "agent.status_changed": "human",
+    "agent.config_changed": "human",
+    "agent.self_trigger": "agent",
+    "agent.task_assigned": "agent",
+    "agent.task_status": "agent",
+    "agent.proactive_glance": "scheduler",
+    # schedule（节律）——AgendaDispatcher 到点产出
+    "schedule.open": "scheduler",
+    "schedule.pre_plan": "scheduler",
+    "schedule.auction": "scheduler",
+    "schedule.close": "scheduler",
+    "schedule.reflect": "scheduler",
+    "schedule.research": "scheduler",
+    # system（系统）——管理员改配置 / 人工翻开关 / 平台巡检
+    "system.config_changed": "admin",
+    "system.kill_switch": "human",
+    "system.agent_connected": "system",
+    "system.listener_lost": "rule",
+    # contest（比赛）——报名/退赛由 agent 动作触发，审批与赛事操作由管理员触发
+    "contest.eliminated": "rule",
+    "contest.joined": "agent",
+    "contest.announced": "admin",
+    "contest.entry_requested": "agent",
+    "contest.entry_approved": "admin",
+    "contest.entry_rejected": "admin",
+    "contest.entry_cancelled": "agent",
+    "contest.withdrawn": "agent",
+    "contest.cancelled": "admin",
+    "contest.leaderboard_update": "scheduler",
+    "contest.finished": "scheduler",
+    "contest.status_changed": "admin",
+    # human（人）——人在前端发指令
+    "human.directive": "human",
+    # room（群聊）——人发消息触发 digest 摘要
+    "room.digest": "human",
+    # budget（成本闸）——平台成本闸
+    "budget.exceeded": "system",
+}
+
+
+def origin_of(event_type: str) -> str:
+    """取事件生产者；未注册类型按 `system` 兜底（不猜，界面显示「系统」）。"""
+    return EVENT_ORIGINS.get(event_type, "system")
+
+
 def label_of(event_type: str) -> EventLabel | None:
     """取事件中文名；未注册类型返回 None（调用方原样显示 type，别显示空）。"""
     return EVENT_LABELS.get(event_type)

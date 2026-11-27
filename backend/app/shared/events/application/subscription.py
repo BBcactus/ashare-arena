@@ -18,8 +18,11 @@ from app.shared.events.domain.catalog import (
     EVENT_SEVERITY,
     REQUIRED_SUBSCRIPTIONS,
     is_registered,
+    match_type,
+    origin_of,
 )
 from app.shared.events.domain.config_diff import config_changed_event
+from app.shared.events.domain.defaults import DEFAULT_SUBSCRIPTIONS
 from app.shared.events.domain.models import WakePolicyRecord
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import InvalidArgument
@@ -38,6 +41,8 @@ GROUP_LABELS: dict[str, str] = {
     "system": "系统",
     "contest": "比赛",
     "human": "人",
+    "room": "群聊",
+    "budget": "成本",
 }
 
 #: 预算里必须是正整数的两个上限。
@@ -48,8 +53,22 @@ EMPTY_CODE = "agent.subscription_empty"
 REQUIRED_CODE = "agent.config_changed_required"
 
 
+def _is_default(event_type: str) -> bool:
+    """该事件是否默认订阅：type 本身或其域通配命中 `DEFAULT_SUBSCRIPTIONS` 即算。
+
+    「默认」按**事件类型**判定，不是按 pattern——默认订阅里有 `market.*` 这类通配，
+    用户看到的是「涨停默认订阅」，而不是「market.* 这一行默认」。
+    """
+    return any(match_type(pattern, event_type) for pattern in DEFAULT_SUBSCRIPTIONS)
+
+
 def available_event_types() -> list[dict[str, Any]]:
-    """可订阅事件类型全量（注册表顺序），带中文名、说明、severity 与分组。"""
+    """可订阅事件类型全量（注册表顺序），带中文名、说明、severity、分组与生产者。
+
+    `origin` 是「怎么产生的」（巡检/定时/撮合/agent/人/管理员/系统），`default` 是
+    「是否默认订阅」。本函数是纯函数、不带 agent 上下文；按具体 agent 的覆盖态
+    （`covered_by`）由 `with_covered_by` 在拿到 `on` 之后补。
+    """
     types: list[dict[str, Any]] = []
     for event_type, severity in EVENT_SEVERITY.items():
         label = EVENT_LABELS.get(event_type)
@@ -61,8 +80,25 @@ def available_event_types() -> list[dict[str, Any]]:
                 "description": label.description if label else "",
                 "severity": severity,
                 "group": GROUP_LABELS.get(domain, domain),
+                "origin": origin_of(event_type),
+                "default": _is_default(event_type),
             }
         )
+    return types
+
+
+def with_covered_by(
+    types: list[dict[str, Any]], patterns: Iterable[str]
+) -> list[dict[str, Any]]:
+    """给每个 `available_types` 项补 `covered_by`：当前订阅里覆盖该 type 的 pattern 列表。
+
+    `covered_by` 非空即「已订阅」（可能只靠 `market.*` 通配）；它让前端不必自己复刻
+    `match_type`——那正是「默认订阅显示为未订阅」这个 bug 的来源（item 286-S2）。
+    原地补字段并返回同一个 list，方便链式调用。
+    """
+    subscribed = list(patterns)
+    for item in types:
+        item["covered_by"] = [p for p in subscribed if match_type(p, item["type"])]
     return types
 
 
@@ -75,7 +111,8 @@ class GetAgentSubscription:
     async def execute(self, agent_id: int) -> dict[str, Any]:
         policy = await self._load(agent_id)
         payload = _payload(agent_id, policy)
-        payload["available_types"] = available_event_types()
+        on = list(policy.subscribe_on) if policy else []
+        payload["available_types"] = with_covered_by(available_event_types(), on)
         return payload
 
     async def _load(self, agent_id: int) -> WakePolicyRecord | None:

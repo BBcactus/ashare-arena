@@ -42,7 +42,12 @@ from app.shared.audit.actions import (
     AUDIT_RESULT_LABELS,
     AUDIT_SUBJECT_TYPE_LABELS,
 )
-from app.shared.events.domain.catalog import EVENT_LABELS, EVENT_SEVERITY
+from app.shared.events.domain.catalog import (
+    EVENT_LABELS,
+    EVENT_ORIGIN_VALUES,
+    EVENT_ORIGINS,
+    EVENT_SEVERITY,
+)
 from app.system.api.admin_audit_routes import ACTOR_TYPES, CSV_HEADER, RESULTS
 
 BACKEND = Path(__file__).resolve().parents[1]
@@ -127,6 +132,20 @@ def test_event_labels_are_usable():
             f"中文名重复：{event_type} 与 {seen[label.name]} 都叫「{label.name}」"
         )
         seen[label.name] = event_type
+
+
+def test_event_origins_cover_every_type():
+    """每个事件类型都要有「怎么产生的」（origin）——界面靠它给徽章，漏了就显示空。"""
+    assert set(EVENT_ORIGINS) == set(EVENT_SEVERITY), {
+        "缺 origin": sorted(set(EVENT_SEVERITY) - set(EVENT_ORIGINS)),
+        "多余（没有对应类型）": sorted(set(EVENT_ORIGINS) - set(EVENT_SEVERITY)),
+    }
+
+
+def test_event_origins_are_known_values():
+    """origin 值域固定：巡检 / 定时 / 撮合 / agent / 人 / 管理员 / 系统，不许自造。"""
+    unknown = {t: o for t, o in EVENT_ORIGINS.items() if o not in EVENT_ORIGIN_VALUES}
+    assert not unknown, f"这些事件的 origin 不在值域内 {sorted(EVENT_ORIGIN_VALUES)}：{unknown}"
 
 
 def test_frontend_event_catalog_matches_backend():

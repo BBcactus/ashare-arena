@@ -32,41 +32,17 @@ from app.identity.domain.ports import (
     RoleCatalogPort,
 )
 from app.shared.agent_purge.domain import AgentPurgePort
-from app.shared.events.domain.catalog import EVENT_SEVERITY
+
+# 默认订阅放在 `shared/events/domain`（`shared/events` 判定「是否默认订阅」时要用，
+# 不能反向依赖 identity）；这里 re-export 保持调用方 import 路径不变（item 286-S2）。
 from app.shared.events.domain.config_diff import config_changed_event
+from app.shared.events.domain.defaults import DEFAULT_SUBSCRIPTIONS
 from app.shared.events.domain.models import NewEvent, WakePolicyRecord
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import now_utc
 
-# 默认订阅：P0 全订 + 节律 + 行情/风控/成交 + owner 指令
-DEFAULT_SUBSCRIPTIONS: tuple[str, ...] = (
-    *(t for t, s in sorted(EVENT_SEVERITY.items()) if s == 0),
-    "schedule.*",
-    "market.*",
-    "risk.*",
-    "trading.order_filled",
-    "trading.order_partial",
-    "trading.order_rejected",
-    "trading.order_cancelled",
-    "agent.agenda_due",
-    "agent.plan_invalidated",
-    # 任务板（item 111 / S5）：只订「收到任务」，不订「任务回执」——发起方下次唤醒
-    # 用 task_list 读状态，避免每条 accept/decline 再唤醒一次（100 条任务=100 次风暴）。
-    "agent.task_assigned",
-    # 随机主动看盘（item 265）：平台按抽签叫醒「抬头看一眼」。退订 = 长期静默
-    # （临时静默仍用 budget.quiet_hours），所以默认订、`subscription_update` 可退。
-    # 存量 agent 的口径由迁移 `20261241_glance01` 对齐（只补还在收听节律的活 agent）。
-    "agent.proactive_glance",
-    # 配置变更（item 273-S2a）：owner/管理员改了角色/打法/订阅/额度/mandate，agent 要在
-    # 下一次唤醒的 `config_delta` 里看到「system 里的是旧快照」。**不可退订**（见
-    # `shared.events.application.subscription.UpdateAgentSubscription`）。
-    "agent.config_changed",
-    # 资金变化（item 273-S2b）：本金池分配/撤回、比赛入金/报名费/奖金/退款。P1 定向事件，
-    # 只投给钱变了的那一个 agent；退订等于「不想知道自己的钱」，所以默认订。
-    "trading.capital_changed",
-    "human.directive",
-)
+# 默认订阅的定义已移到 `app.shared.events.domain.defaults`（re-export 见上方 import）。
 
 # 注意力预算（`agent-cycle-and-arena.md` §5）
 # token 上限按「一次唤醒跑一个长会话」的实测量级给：复盘/调研/挖掘这类活一天
@@ -193,7 +169,9 @@ class CreateAgent:
         await self.events.upsert_policy(
             WakePolicyRecord(
                 agent_id=agent.id,
-                subscribe_on=list(DEFAULT_SUBSCRIPTIONS),
+                # 去重：默认订阅里 P0 全订与显式项可能重叠，写库前再兜一次，避免
+                # 管理端表格出现两行同 pattern（item 286-S2）。
+                subscribe_on=list(dict.fromkeys(DEFAULT_SUBSCRIPTIONS)),
                 subscribe_where={},
                 priority=2,
                 budget=dict(DEFAULT_BUDGET),
