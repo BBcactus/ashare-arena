@@ -17,6 +17,7 @@ import {
   fetchAgentEvents,
   fetchAgentHistory,
   fetchAgentMemory,
+  fetchAgentMemoryFiles,
   fetchAgentNotes,
   fetchConnect,
   fetchListenerStatus,
@@ -191,6 +192,17 @@ export function useAgentMemory(agentId: number | null) {
   return useQuery({
     queryKey: ["user", "agent", agentId, "memory"],
     queryFn: () => fetchAgentMemory(agentId as number),
+    enabled: Boolean(token) && agentId != null,
+    retry: false,
+    staleTime: 15_000,
+  });
+}
+
+export function useAgentMemoryFiles(agentId: number | null) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "memory", "files"],
+    queryFn: () => fetchAgentMemoryFiles(agentId as number),
     enabled: Boolean(token) && agentId != null,
     retry: false,
     staleTime: 15_000,

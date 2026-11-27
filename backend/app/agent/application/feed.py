@@ -263,6 +263,10 @@ class GetAgentMemory:
                 {
                     "plan_id": plan.plan_id,
                     "thesis": plan.thesis,
+                    "evidence": plan.evidence,
+                    "sizing": plan.sizing,
+                    "stop": plan.stop,
+                    "invalidations": plan.invalidations,
                     "status": plan.status,
                     "expiry": to_beijing_iso(plan.expiry) if plan.expiry else None,
                     "triggers": plan.triggers,

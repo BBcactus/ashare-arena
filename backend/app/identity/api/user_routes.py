@@ -21,6 +21,7 @@ from app.agent.application.feed import (
     ListAgentNotes,
 )
 from app.agent.application.history import GetAgentHistorySummary, ListAgentHistory
+from app.agent.application.memory_files import ListMemoryFiles
 from app.agent.application.workspace import (
     AddOwnerAgenda,
     CloseAgenda,
@@ -445,6 +446,22 @@ async def my_agent_memory(user: UserDep, agent_id: int):
             SqlAgentRepository(session), SqlEventStore(session)
         ).execute(agent_id)
     return api_ok(result.fact)
+
+
+@router.get("/my/agents/{agent_id}/memory/files")
+async def my_agent_memory_files(user: UserDep, agent_id: int):
+    """Owner 只读服务端快照清单；listener 本地文件尚未上报。"""
+    async with session_scope() as session:
+        await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id)
+        listing = await ListMemoryFiles(SqlAgentRepository(session)).execute(agent_id)
+    return api_ok({
+        **listing,
+        "items": [
+            {key: value for key, value in item.items() if key != "content"}
+            | {"source": "server"}
+            for item in listing["items"]
+        ],
+    })
 
 
 class DoneMyAgendaBody(BaseModel):
