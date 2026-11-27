@@ -124,10 +124,14 @@ class SessionRecord:
     #: 里 role/playbook 文案变了但重建键没变时，续用会话沿用旧段（owner 拍板：只通知不重建）。
     #: 老记录还是 `"sh"` 键（static 文本哈希）→ 当成不一致，换一次会话。
     rebuild_key: str = ""
+    #: 写入这条会话时的 owner 笔记哈希（`daemon.py` 算的 `sha256[:12]`，item 273-S3）。
+    #: 唤醒时与当前笔记哈希比对：相同 → 续用轮省略 owner_notes 段（笔记没变，会话里
+    #: 已经有了）。空 = 没存过（老记录 / 没有笔记文件）→ 按「必发」处理。
+    notes_hash: str = ""
 
 
 def encode_record(record: SessionRecord) -> str:
-    """紧凑 JSON：约 120 字符，稳在服务端 200 字符上限内。"""
+    """紧凑 JSON：约 140 字符，稳在服务端 200 字符上限内。"""
     return json.dumps(
         {
             "s": record.session_id,
@@ -140,6 +144,7 @@ def encode_record(record: SessionRecord) -> str:
             "ra": round(record.rotate_requested_at, 3),
             "rr": record.rotate_reason[:ROTATE_REASON_MAX],
             "rk": record.rebuild_key,
+            "nh": record.notes_hash,
         },
         ensure_ascii=False,
         separators=(",", ":"),
@@ -177,6 +182,8 @@ def decode_record(raw: object) -> SessionRecord | None:
     # 兼容 item 273 之前的记录：那时存的是 static 文本哈希（键 `"sh"`）。算法不同，
     # 读出来必然与当前 rebuild_key 不一致 → 首次唤醒重建一次会话（有意的行为）。
     rebuild_key = data.get("rk", data.get("sh", ""))
+    # owner 笔记哈希（item 273-S3）：老记录没有这个键 → 空 → 续用轮按「必发」处理。
+    notes_hash = data.get("nh", "")
     # 老记录（没有这些键）按 0/空读；写了但类型不对就是脏数据
     if isinstance(turns, bool) or not isinstance(turns, int) or turns < 0:
         return None
@@ -202,6 +209,8 @@ def decode_record(raw: object) -> SessionRecord | None:
         return None
     if not isinstance(rebuild_key, str):
         return None
+    if not isinstance(notes_hash, str):
+        return None
     return SessionRecord(
         session_id=session_id.strip(),
         workdir=workdir,
@@ -213,6 +222,7 @@ def decode_record(raw: object) -> SessionRecord | None:
         rotate_requested_at=float(rotate_requested_at),
         rotate_reason=rotate_reason,
         rebuild_key=rebuild_key,
+        notes_hash=notes_hash,
     )
 
 

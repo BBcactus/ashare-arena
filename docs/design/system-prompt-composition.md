@@ -179,7 +179,7 @@ ALL_SECTION_KEYS = PROMPT_SECTION_KEYS + DYNAMIC_SECTION_KEYS
 
 | key | 标题 | 内容 | 发送策略 |
 |---|---|---|---|
-| `situation` | `## 现在什么情况` | 唤醒来源、触发事件、会话号、现在、指令、行情快照（状态）、记忆索引、当次授权 | 每轮必发（时间/授权/事件必发） |
+| `situation` | `## 现在什么情况` | 唤醒来源、触发事件、会话号、现在（含市场时段语境）、指令、记忆索引、当次授权 | 每轮必发（时间/授权/事件必发） |
 | `market_stream` | `## 本轮行情流（增量）` | 自上次唤醒以来的行情流条目（指数/自选命中/板块/涨跌停/持仓异动），带阈值与时间窗 | 有行情流才发；无条目时发一行「无越过阈值的行情流」或整块省略 |
 | `event_delta` | `## 事件增量` | 新增事件条数与按域计数（trading 成交/撤单等）、`event_list` 入口 | 有新增才发 |
 | `config_delta` | `## 配置变更（增量）` | `agent.config_changed` 的变更项：字段、旧值→新值、以本条为准 | 有变更才发 |
@@ -255,7 +255,7 @@ DYNAMIC_SECTION_KEYS = (
 | 订阅的 pattern/过滤/优先级 | `subscriptions` | `situation` 只说本轮触发事件 |
 | 每日唤醒/额度/autoexec/当前打法/盯盘数 | `config` | `situation` 只说当次授权 |
 | 当次授权、触发事件、时间、快照 | `situation` | 其它段不写实时值 |
-| 行情流增量 | `market_stream` | 快照只在 `situation`；两边不重复同一条 |
+| 行情流增量（含唤醒行情快照） | `market_stream` | 快照只在 `market_stream`；两边不重复同一条 |
 | 事件计数/成交撤单计数 | `event_delta` | 不摊 payload |
 | 配置变更项 | `config_delta` | 不改写 system 快照，只声明「以本条为准」 |
 | 资金分配/撤回、比赛入金/报名费/奖金/退款、比赛名次/状态变化 | `capital_delta` | `competition` 只写固定规则；`situation` 只写当轮账户快照；不重复金额 |
@@ -652,7 +652,7 @@ harness 自带（约 2.6 万 token，含工具 schema）
 | 现在时间 | 每轮必发 | 竞价/连续/盘后判断依赖 | `situation` |
 | 当次授权 `access` + 本轮额度 + autoexec 限制 | 每轮必发 | 权限可能被平台改；错一次就是违规下单 | `situation` |
 | 本轮触发事件正文 / `directives` | 每轮必发 | 这本身就是「新增」 | `situation` |
-| 行情快照（指数/三池/持仓合计/自选命中/板块） | 每轮必发（状态） | 预置一次快照省一次工具调用（≈1.5 万等效 token） | `situation` |
+| 行情快照（指数/三池/持仓合计/自选命中/板块） | 有快照才发（状态） | 预置一次快照省一次工具调用（≈1.5 万等效 token） | `market_stream` |
 | 行情流条目（增量） | 有才发 | 只报新越阈值的项；垃圾行情靠 silent 收尾 | `market_stream` |
 | 事件计数/按域计数 | 有新增才发 | 明细可能几十条；给计数足够触发查询 | `event_delta` |
 | 配置变更项 | 有变更才发 | `agent.config_changed` 的触发回合 | `config_delta` |
@@ -1370,13 +1370,29 @@ owner 拍板：**先行为后观测**。本期 silent 只改 prompt/playbook 的
   「资金事件不重建 / 参赛关系重建」。
 - 门禁：pytest + `alembic upgrade head` + `check_docs.py`。
 
-### S3 user_prompt 增量
+### S3 user_prompt 增量 ——✅ 已落地（2026-11-28）
 
 - `situation` 拆出 `event_delta`；新增 `market_stream`；`owner_notes` 加 `notes_hash` 门控；
   `market_stream` 从 `market.*`/`proactive_glance` 事件渲染。
 - 不变量测试：resume 省略的块在 full 必须存在；system 在 resume 不重发；两轮无变化时
   system 前缀逐字节不变；`owner_notes` 未变不重发、清空要发作废行。
 - 门禁：`test_acp_session_reuse.py` + 新增「三轮续用」集成测试 + prompt golden。
+
+**落地口径**（只动 `prompt.py` + `daemon.py` + `session_reuse.py`，无迁移 / 无新端点 / 无新事件）：
+
+| 位置 | 改动 |
+|---|---|
+| `prompt.py`（`EVENT_DELTA_TITLE` / `_event_delta_text`） | 事件增量从 `situation` 拎成独立顶层段 `## 事件增量`；`_event_hint` 的「没有新事件」分支改为**整段省略**，其余三态（未知 / 无游标 / 有新增，含「至少」变体）不变 |
+| `prompt.py`（`MARKET_STREAM_TITLE` / `_market_stream_text`） | 唤醒行情快照（原 `_quote_snapshot_lines`）拎成独立顶层段 `## 本轮行情流（增量）`，`situation` 不再重复；无条目整段省略；仍受 `QUOTE_SNAPSHOT_MAX_CHARS=1024` 上限 |
+| `prompt.py`（`_now_text`） | `situation` 的「现在」行追加市场时段语境（盘前 / 集合竞价 / 早盘 / 午休 / 午盘 / 收盘集合竞价 / 盘后 / 休市 / xx休市）；`WakeContext.session_label` 为空时只保留时间文本（listener 不额外打 `/market/session`） |
+| `prompt.py`（`build_resume_sections` / `WakeContext.notes_hash`） | `owner_notes` 哈希门控：`ctx.notes_hash` 与上一会话记录的 `notes_hash` 相同才省略；任一侧为空（老记录 / 无笔记文件）→ 按「必发」处理 |
+| `session_reuse.py`（`SessionRecord.notes_hash` + `encode_record`/`decode_record` 键 `"nh"`） | 会话记录存笔记哈希；老记录无 `"nh"` → 空 → 必发 |
+| `daemon.py`（`_context` 前算 `sha256[:12]` + `replace(ctx, notes_hash=...)`） | 笔记哈希随本轮上下文下发；ACP 复用命中时把记录里的 `notes_hash` 传给 `build_resume_sections`；落库写回 `notes_hash` |
+
+- `tests/prompt_golden.json` 按 `test_agent_prompt_audit.CASES` 重生成：`event_delta` 从
+  `situation` 移出成独立段、`non_trader_research` 的「自上次唤醒没有新事件」整段消失；
+  `resume` 同样多出 `## 事件增量` 段。
+- 枚举 / MCP 工具面 / system 11 段结构一字未动（system 是 S1 的）。
 
 ### S4 silent（行为）——✅ 已落地（2026-11-28）
 

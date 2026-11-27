@@ -529,6 +529,13 @@ class WakeContext:
     watch_count: int | None = None
     #: 唤醒预算（`/agent/me` 的 budget）；空 = 按平台默认
     wake_budget: dict[str, Any] = field(default_factory=dict)
+    #: owner 笔记原文的 `sha256[:12]`（item 273-S3）。续用轮拿它和上一轮会话记录里的
+    #: 值比：相同 → 省略 owner_notes 段（笔记没变，会话里已经有了）。空 = 没算（老服务端 /
+    #: 没有笔记文件）→ 按「必发」处理。
+    notes_hash: str = ""
+    #: 市场时段语境（item 273-S3）：盘前 / 集合竞价 / 早盘 / 午休 / 午盘 / 收盘集合竞价 /
+    #: 盘后 / 休市 / xx休市。空 = 服务端没下发（listener 不额外打端点），只保留时间文本。
+    session_label: str = ""
 
 
 def is_trader(ctx: WakeContext) -> bool:
@@ -1112,6 +1119,10 @@ HELD_AUTOEXEC_LIMIT = (
 #: 不贴事件内容。`None` = 本轮没拿到计数（拉取失败），只说入口、不编「0 条」。
 EVENT_INCREMENT_WINDOW = 10
 
+#: 事件增量段的标题（item 273-S3）：独立顶层段，只发「自上次唤醒新增了什么」。
+#: 没有新增时整段不出现（`_event_delta_text` 返回空串），不占 prompt 一行。
+EVENT_DELTA_TITLE = "## 事件增量"
+
 
 @dataclass(frozen=True, slots=True)
 class EventDelta:
@@ -1130,10 +1141,13 @@ class EventDelta:
 
 
 def _event_hint(delta: EventDelta | None) -> str:
-    """「自上次唤醒新增 N 条事件」那一行。
+    """「自上次唤醒新增 N 条事件」那一行；**没有新增时返回空串**（整段省略）。
 
     `window` 顶到上限（= `EVENT_INCREMENT_WINDOW`）时才写「至少」——更早的位置可能还有
     新增；没有游标（重启第一轮）只给入口，不把窗口条数冒充新增。
+
+    三态保留：拿不到计数（`None`）/ 没有游标 / 有新增。只有「有游标且没有新增」这一态
+    返回空串——增量段只发「新东西」，没有新东西就不占 prompt（item 273-S3）。
     """
     if delta is None:
         return (
@@ -1146,7 +1160,7 @@ def _event_hint(delta: EventDelta | None) -> str:
             "本轮是重启后第一轮，没有上次的游标）"
         )
     if delta.new <= 0:
-        return "- 自上次唤醒没有新事件"
+        return ""
     if delta.window >= EVENT_INCREMENT_WINDOW:
         # 窗口顶到上限：更早的位置可能还有新增，条数只能给下界。
         return (
@@ -1156,10 +1170,11 @@ def _event_hint(delta: EventDelta | None) -> str:
     return f"- 自上次唤醒新增 {delta.new} 条事件，用 `event_list` 查"
 
 
-#: 行情快照段的标题（item 269-A）。与「当次授权」同级别：都是 situation 里的强调块。
-QUOTE_SNAPSHOT_TITLE = "**行情快照**"
+#: 行情流增量段的标题（item 273-S3）。这一段的**口径是「自上次唤醒以来的行情流条目」**
+#: （指数 / 自选命中 / 持仓异动 / 板块 / 缺口），不是全市场快照——每轮重发也不会撑爆 prompt。
+MARKET_STREAM_TITLE = "## 本轮行情流（增量）"
 
-#: 快照段的字符上限。超了说明有人往这里塞全市场——这一段的目标是「几百 token」，
+#: 行情流段的字符上限。超了说明有人往这里塞全市场——这一段的目标是「几百 token」，
 #: 到 1KB 就该回去砍字段，而不是让 prompt 变胖（需求 2）。
 QUOTE_SNAPSHOT_MAX_CHARS = 1024
 
@@ -1328,16 +1343,14 @@ def _quote_snapshot_lines(ctx: WakeContext) -> list[str]:
 
     if not lines:
         return []
-    block = [QUOTE_SNAPSHOT_TITLE, *lines]
-    text = "\n".join(block)
+    text = "\n".join(lines)
     if len(text) > QUOTE_SNAPSHOT_MAX_CHARS:
-        # 超预算说明有人往快照里塞了全市场：截断并明说，别悄悄变胖。
+        # 超预算说明有人往行情流里塞了全市场：截断并明说，别悄悄变胖。
         logger.warning(
-            "行情快照段超长（%d 字，上限 %d），已截断", len(text), QUOTE_SNAPSHOT_MAX_CHARS
+            "行情流段超长（%d 字，上限 %d），已截断", len(text), QUOTE_SNAPSHOT_MAX_CHARS
         )
-        text = text[: QUOTE_SNAPSHOT_MAX_CHARS - 1] + "…"
-        return text.split("\n")
-    return block
+        return (text[: QUOTE_SNAPSHOT_MAX_CHARS - 1] + "…").split("\n")
+    return lines
 
 
 def _fmt_count(value: Any) -> str:
@@ -1350,23 +1363,47 @@ def _fmt_count(value: Any) -> str:
         return "—"
 
 
-def _situation(
-    ctx: WakeContext, *, event_delta: EventDelta | None = None, memory_index: str = ""
-) -> str:
+def _event_delta_text(delta: EventDelta | None) -> str:
+    """事件增量段正文（item 273-S3）：没有可说的就返回空串，整段不出现。
+
+    「无新增」不发——增量段只承载**新东西**；拿不到计数（`None`）与重启后第一轮仍发，
+    因为那不是「没有新增」，而是「不知道怎么算」，agent 需要那条查询入口。
+    """
+    hint = _event_hint(delta)
+    if not hint:
+        return ""
+    return f"{EVENT_DELTA_TITLE}\n\n{hint}"
+
+
+def _market_stream_text(ctx: WakeContext) -> str:
+    """行情流增量段正文（item 273-S3）：快照为空时整段不出现（不写「无行情流」占行）。"""
+    lines = _quote_snapshot_lines(ctx)
+    if not lines:
+        return ""
+    return f"{MARKET_STREAM_TITLE}\n\n" + "\n".join(lines)
+
+
+def _now_text(ctx: WakeContext, *, fallback: str) -> str:
+    """「现在」那一行：时间 + 市场时段语境（item 273-S3）。
+
+    语境（盘前 / 集合竞价 / 早盘 / 午休 / 午盘 / 收盘集合竞价 / 盘后 / 休市 / xx休市）
+    由服务端下发；listener 本片不额外打 `/market/session`（不依赖网络），没有语境时只保留
+    时间文本，一个字都不多。
+    """
+    text = ctx.now_text or fallback
+    session_label = ctx.session_label.strip()
+    return f"{text}（{session_label}）" if session_label else text
+
+
+def _situation(ctx: WakeContext, *, memory_index: str = "") -> str:
+    now_text = _now_text(ctx, fallback="（见 MCP 工具返回的 as_of，不要凭记忆猜时间）")
     lines = [
         f"- 唤醒来源：**{ctx.origin or 'unknown'}**（{_source_label(ctx.origin)}）",
         f"- 触发事件：`{ctx.event_type or '未指定'}`",
         f"- 会话号：`{ctx.session_id}`",
-        f"- 现在：{ctx.now_text or '（见 MCP 工具返回的 as_of，不要凭记忆猜时间）'}",
+        f"- 现在：{now_text}",
     ]
     lines.extend(_directive_lines(ctx))
-    # 唤醒行情快照（item 269-A）：放在「指令」之后、「事件增量」之前——先给「现在什么情况」
-    # 的事实，再给「自上次唤醒新增了什么」的增量，agent 读下来是从现状到变化。
-    snapshot_lines = _quote_snapshot_lines(ctx)
-    if snapshot_lines:
-        lines.append("")
-        lines.extend(snapshot_lines)
-    lines.append(_event_hint(event_delta))
     if memory_index.strip():
         # 记忆索引进动态段（item 243 S4）：只给标题+每节首行（≤2KB），全文让 agent 用
         # Read 打开 workdir 里的 MEMORY.md；绝不把全文塞进 prompt。
@@ -1666,6 +1703,7 @@ def build_resume_sections(
     owner_notes: str = "",
     event_delta: EventDelta | None = None,
     memory_index: str = "",
+    last_notes_hash: str = "",
 ) -> list[PromptSection]:
     """续用会话时的增量 prompt 分段（`docs/agent-chat-latency.md` 优化项 C）。
 
@@ -1676,21 +1714,18 @@ def build_resume_sections(
     记忆索引每轮都补：本地文件可能刚被同步/冲突另存，上一轮的索引已经过期。
     `config_delta` / `capital_delta`（item 273-S2）也在这里补：会话创建后发生的配置与
     资金变化，system 里没有，只能靠增量块让 agent 知道「旧快照作废」。
+
+    owner_notes 哈希门控（item 273-S3）：`ctx.notes_hash` 与本轮复用会话记录里的
+    `last_notes_hash` 相同 → 笔记没变，上一轮会话里已经有了，**整段省略**。任一侧为空
+    （没有笔记文件 / 老记录没存哈希 / 不是复用轮）→ 按「必发」处理，宁可重复一次。
     """
     delta_lines = [
         f"- 唤醒来源：**{ctx.origin or 'unknown'}**（{_source_label(ctx.origin)}）",
         f"- 触发事件：`{ctx.event_type or '未指定'}`",
         f"- 会话号：`{ctx.session_id}`",
-        f"- 现在：{ctx.now_text or '以 MCP 工具返回的 as_of 为准'}",
+        f"- 现在：{_now_text(ctx, fallback='以 MCP 工具返回的 as_of 为准')}",
     ]
     delta_lines.extend(_directive_lines(ctx))
-    # 续用轮同样预置快照（item 269-A）：快照是「这一刻的盘面」，跨轮不复用，
-    # 上一轮的那份已经过期，必须每轮重发。
-    resume_snapshot_lines = _quote_snapshot_lines(ctx)
-    if resume_snapshot_lines:
-        delta_lines.append("")
-        delta_lines.extend(resume_snapshot_lines)
-    delta_lines.append(_event_hint(event_delta))
     if memory_index.strip():
         delta_lines.append("")
         delta_lines.append(memory_index.strip())
@@ -1722,6 +1757,16 @@ def build_resume_sections(
             ),
         )
     ]
+    # 增量段（item 273-S3）：事件增量与行情流跟在同一处——续用轮只发「自上次唤醒以来
+    # 新增的东西」，没有内容时整段省略（不写「无新增」「无行情流」占行）。
+    for key, title, text in (
+        ("event_delta", EVENT_DELTA_TITLE, _event_delta_text(event_delta)),
+        ("market_stream", MARKET_STREAM_TITLE, _market_stream_text(ctx)),
+    ):
+        if text:
+            sections.append(
+                PromptSection(key=key, title=title, source="wake.claim", text=text)
+            )
     # 增量块（item 273-S2）：续用轮的 system 是**创建会话那一刻**的快照，之后的配置/资金
     # 变化只能靠这里补。`config_delta` 只在这条路径出现——重建轮走 `build_prompt_sections`
     # （新 session、system 已是最新），同一份变更再叠一遍会自相矛盾。
@@ -1733,7 +1778,12 @@ def build_resume_sections(
             sections.append(
                 PromptSection(key=key, title=title, source="event.payload", text=text)
             )
-    if owner_notes.strip():
+    notes_unchanged = (
+        bool(owner_notes.strip())
+        and bool(ctx.notes_hash)
+        and ctx.notes_hash == last_notes_hash
+    )
+    if owner_notes.strip() and not notes_unchanged:
         sections.append(
             PromptSection(
                 key="owner_notes",
@@ -1751,6 +1801,7 @@ def build_resume_prompt(
     owner_notes: str = "",
     event_delta: EventDelta | None = None,
     memory_index: str = "",
+    last_notes_hash: str = "",
 ) -> str:
     """续用会话时的增量 prompt 字符串（薄壳，内容由 `build_resume_sections` 决定）。"""
     return render(
@@ -1759,6 +1810,7 @@ def build_resume_prompt(
             owner_notes=owner_notes,
             event_delta=event_delta,
             memory_index=memory_index,
+            last_notes_hash=last_notes_hash,
         )
     )
 
@@ -1892,9 +1944,29 @@ def build_prompt_sections(
                 "situation",
                 "## 现在什么情况",
                 "wake.claim",
-                _situation(ctx, event_delta=event_delta, memory_index=memory_index),
+                _situation(ctx, memory_index=memory_index),
             )
         )
+    # 增量段（item 273-S3）：`event_delta`（自上次唤醒新增了什么）与 `market_stream`
+    # （自上次唤醒以来的行情流条目）跟在同一处——先给现状再给变化。两段都是 user_prompt
+    # 通道的动态段（**不能**进 STATIC_SECTION_KEYS，否则每轮都破前缀缓存）；没有内容时
+    # 整段省略，不写「无新增」「无行情流」占行。
+    if "event_delta" in wanted:
+        event_delta_text = _event_delta_text(event_delta)
+        if event_delta_text:
+            sections.append(
+                PromptSection(
+                    "event_delta", EVENT_DELTA_TITLE, "wake.claim", event_delta_text
+                )
+            )
+    if "market_stream" in wanted:
+        market_stream_text = _market_stream_text(ctx)
+        if market_stream_text:
+            sections.append(
+                PromptSection(
+                    "market_stream", MARKET_STREAM_TITLE, "wake.claim", market_stream_text
+                )
+            )
     # 资金/比赛增量（item 273-S2b）：全量轮也渲染——钱变了必须立刻醒目，且这一段与
     # system 里的配置快照无关，重建与否都成立。
     # `config_delta` **故意不在这里**：全量轮就是新会话，system 段已是最新配置，

@@ -129,6 +129,8 @@ def test_prompt_situation_reports_event_increment_only() -> None:
     """只给增量与入口，不贴事件内容；窗口条数不等于新增条数。"""
     prompt = build_prompt(_ctx(), event_delta=_delta(2))
 
+    # item 273-S3：事件增量是独立顶层段（`## 事件增量`），不再折在 situation 里。
+    assert "## 事件增量" in prompt
     assert "自上次唤醒新增 2 条事件，用 `event_list` 查" in prompt
     # 顶到窗口时说「至少」，不把「还有更多」说成准确值
     assert "自上次唤醒新增至少 10 条事件" in build_prompt(
@@ -138,7 +140,9 @@ def test_prompt_situation_reports_event_increment_only() -> None:
     assert "自上次唤醒新增至少 1 条事件" in build_prompt(
         _ctx(), event_delta=_delta(1, window=10)
     )
-    assert "自上次唤醒没有新事件" in build_prompt(_ctx(), event_delta=_delta(0))
+    # 没有新事件：整段省略，不写「自上次唤醒没有新事件」占行。
+    assert "## 事件增量" not in build_prompt(_ctx(), event_delta=_delta(0))
+    assert "自上次唤醒没有新事件" not in build_prompt(_ctx(), event_delta=_delta(0))
     # 没有游标（重启第一轮）与拉取失败都只说入口，不编「0 条」
     cold = build_prompt(_ctx(), event_delta=_delta(0, window=4, since_last_wake=False))
     assert "重启后第一轮" in cold and "新增" not in cold
