@@ -1,5 +1,6 @@
 import { PageHeader } from "@/components/layout/page-header";
-import { EmptyState, ErrorState } from "@/components/market/data-state";
+import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
+import { MobileDataCards } from "@/components/market/mobile-data-cards";
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
@@ -108,12 +109,35 @@ function StocksTable({
   isLoading: boolean;
 }) {
   const navigate = useNavigate();
-  if (isLoading && rows.length === 0) return <Skeleton className="h-72 w-full" />;
+  const selectStock = (code: string) => navigate(`/market/stock/${code}`);
+  if (isLoading && rows.length === 0) return <TableSkeleton rows={8} />;
   if (rows.length === 0) {
     return <EmptyState message="当日无上榜个股" />;
   }
   return (
     <div className="min-h-0 flex-1 overflow-auto">
+      <MobileDataCards
+        onSelect={selectStock}
+        rows={rows.map((row) => ({
+          id: `${row.code}-${row.trade_id ?? row.trade_date}`,
+          code: row.code,
+          title: <>{row.name}{row.is_primary === false ? <Badge variant="outline">非主榜</Badge> : null}</>,
+          fields: [
+            { label: "代码", value: row.code },
+            { label: "名称", value: row.name },
+            { label: "涨跌幅", value: formatRatioPct(row.change_pct, 2), className: changeClass(row.change_pct) },
+            { label: "净买额", value: <SignedAmount value={row.net_buy} /> },
+            { label: "机构", value: <SignedAmount value={row.inst_net} /> },
+            { label: "游资", value: <SignedAmount value={row.active_net} /> },
+            { label: "北向", value: <SignedAmount value={row.north_net} /> },
+            { label: "普通", value: <SignedAmount value={row.normal_net} /> },
+            { label: "净占比", value: row.net_ratio ? formatRatioPct(row.net_ratio, 2) : "—" },
+            { label: "买一 / 卖一", value: <>买 {row.top_buy?.alias ?? row.top_buy?.name ?? "—"}<br />卖 {row.top_sell?.alias ?? row.top_sell?.name ?? "—"}</> },
+            { label: "上榜原因", value: row.reason || "—" },
+          ],
+        }))}
+      />
+      <div className="hidden sm:block">
       <Table className="min-w-[1080px]">
         <TableHeader className="sticky top-0 z-10 bg-card">
           <TableRow>
@@ -135,7 +159,7 @@ function StocksTable({
             <TableRow
               key={`${row.code}-${row.trade_id ?? row.trade_date}`}
               className="cursor-pointer"
-              onClick={() => navigate(`/market/stock/${row.code}`)}
+              onClick={() => selectStock(row.code)}
             >
               <TableCell className="tabular-nums text-xs text-muted-foreground">{row.code}</TableCell>
               <TableCell className="whitespace-nowrap text-xs font-medium">
@@ -182,6 +206,7 @@ function StocksTable({
           ))}
         </TableBody>
       </Table>
+      </div>
     </div>
   );
 }

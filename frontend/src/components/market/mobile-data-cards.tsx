@@ -4,6 +4,8 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 
 interface DataCardRow {
+  /** A stock can appear on multiple lists (for example primary and secondary LHB). */
+  id?: string;
   code: string;
   title: ReactNode;
   fields: { label: string; value: ReactNode; className?: string }[];
@@ -18,7 +20,7 @@ export function MobileDataCards({ rows, onSelect }: {
     <div className="space-y-3 sm:hidden">
       {rows.map((row) => (
         <Card
-          key={row.code}
+          key={row.id ?? row.code}
           role="button"
           tabIndex={0}
           aria-label={`查看 ${row.code} 详情`}
