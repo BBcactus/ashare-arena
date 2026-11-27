@@ -55,6 +55,7 @@ def output_summary(output: AgentOutput, *, content_md: str | None = None) -> dic
         "version": output.version,
         "size_bytes": output.size_bytes,
         "source_path": output.source_path,
+        "content_path": output.content_path,
         "content_sha256": output.content_sha256,
         "excerpt": body[:EXCERPT_CHARS],
         "created_at": to_beijing_iso(output.created_at),

@@ -22,6 +22,7 @@ export interface AgentOutput {
   room_id: number | null;
   excerpt: string;
   source_path: string | null;
+  content_path: string | null;
   version: number;
   size_bytes: number;
   content_sha256: string;
