@@ -2,7 +2,7 @@
 title: System prompt 构成重构（item 273）
 aliases: [system-prompt-composition, prompt 构成, 环境背景段, 动态层增量发送, agent.config_changed, 比赛 system prompt, competition 段]
 status: draft
-updated: 2026-11-27
+updated: 2026-11-28
 tags: [domain/agent, domain/prompt, doc/design, doc/wake, domain/events]
 code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/daemon.py, backend/app/agent/listener/acp/session_reuse.py, backend/app/shared/events/domain/catalog.py, backend/app/shared/events/api/routes.py, backend/app/analysis/application/wake_snapshot.py, backend/app/identity/api/routes.py, backend/app/identity/application/agents.py, backend/app/agent/api/admin_agent_routes.py, backend/app/agent/api/mcp_server.py, backend/app/competition/domain/models.py, backend/app/competition/domain/contest_prompt.py, backend/app/competition/application/contests.py, backend/app/trading/domain/models.py, docs/design/wake-cost-and-dynamic-prompt.md]
 ---
@@ -69,7 +69,7 @@ code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/d
 | 订阅事件 | 存在 `wake_policy.subscribe_on`，prompt 不渲染 | `models.py:129-130` | — | **缺** |
 | 配置信息（mandate/额度/autoexec/打法） | mandate 在 `role`；额度在 `situation` 当次授权；autoexec 只在工具描述 | 分散 | — | **缺**（无统一段） |
 | 事件唤醒必须 wake_done | `closing` `## 收尾（必须）` | `prompt.py:65` | 必稳 | 有 |
-| 行情流可以 silent | 无；`market.watch_hit` 反而要求「不成立记一笔假信号」 | `prompt.py:104-108` | — | **缺** |
+| 行情流可以 silent | `closing` 的「行情流可以静默」（+ noop 条目注明=静默）+ `market.watch_hit` / `agent.proactive_glance` 各一句「无操作 → 静默 noop 收尾」 | `prompt.py:87`、`:103-109`、`:131-132`、`:148-149` | 必稳 | 有（S4，2026-11-28） |
 
 ### 1.2 通道与层（现状）
 
@@ -118,8 +118,10 @@ owner 要的是「多数变更下一轮增量通知，只有根本性变更才�
 4. **订阅/配置**不渲染：订阅存在 `wake_policy`，mandate 只在 `role` 一行，额度只在当次授权块。
 5. **比赛**没有 system 段：参赛规则只以 `contest.announced` 事件出现，新 session 不会重新注入；
    赛事↔比赛账户的映射也没有固定位置。
-6. **silent**：全仓没有「行情流可以静默」的措辞；`market.watch_hit` 的 playbook 明确要求
-   「不成立就在 note 里记一笔假信号」，等于强制产出。
+6. ~~**silent**：全仓没有「行情流可以静默」的措辞；`market.watch_hit` 的 playbook 明确要求
+   「不成立就在 note 里记一笔假信号」，等于强制产出。~~ **已由 S4 关闭（2026-11-28）**：
+   `closing` 加「行情流可以静默」、noop 条目注明「就是静默 silent，是常态不是异常」，
+   `market.watch_hit` / `agent.proactive_glance` 各补一句「无操作 → 静默 noop 收尾」。
 
 > 注：六项缺口里，第 5 项「比赛」是 owner 2026-11-27 新增的需求，其余五项来自第一轮盘点。
 
@@ -1376,12 +1378,30 @@ owner 拍板：**先行为后观测**。本期 silent 只改 prompt/playbook 的
   system 前缀逐字节不变；`owner_notes` 未变不重发、清空要发作废行。
 - 门禁：`test_acp_session_reuse.py` + 新增「三轮续用」集成测试 + prompt golden。
 
-### S4 silent（行为）
+### S4 silent（行为）——✅ 已落地（2026-11-28）
 
 - 改 `CLOSING_RULES`、`market.watch_hit` / `proactive_glance` playbook、`wake_done` 工具描述。
 - 不新增 outcome 值；测试断言枚举仍是 acted/noop/blocked/partial。
 - 测试：行情流唤醒 `noop` 不写消息；事件类唤醒仍必须给判断；`wake_done` 描述含 silent 口径。
 - 门禁：prompt 测试 + `check_docs.py`。
+
+**落地口径**（只动文案，零 schema/API 改动）：
+
+| 位置 | 改动 |
+|---|---|
+| `backend/app/agent/listener/prompt.py:87` | noop 条目 →「看了一圈没有值得动的（这就是静默 silent——是常态，不是异常）」 |
+| `prompt.py:103-107` | 增量原则后新增「**行情流可以静默**」两条：行情流/主动看盘只是价格波动、没越判据 → `wake_done outcome=noop` 静默收尾；事件类唤醒不适用（仍必须给判断） |
+| `prompt.py:131-132` | `market.watch_hit` 补「无操作就静默收尾……不要为了回应这次唤醒硬造一条消息」 |
+| `prompt.py:148-149` | `agent.proactive_glance` 补「无操作就静默收尾」 |
+| `backend/app/agent/api/mcp_server.py:1726` | `wake_done` 描述 `noop 没动` → `noop 没动（静默）` |
+
+- `tests/prompt_golden.json` 按 `test_agent_prompt_audit.CASES` 重生成：只有 5 个用例的 `full`
+  文本与 `full_sha256` 变（`closing` 段属 system 静态段），`resume` 逐字节未变。
+- `tests/test_prompt_memory_cap.py::test_closing_rules_require_increment_only_messages` 等关键字
+  断言不受影响；但 closing 段多了约 200 字，`test_tools_is_the_only_trimmed_section` 的 2500 字
+  预算只剩 28 字余量（tools 被压成空串），随 prompt 体量调到 2700——断言口径未改。
+- 枚举 `WakeOutcome`（acted/partial/blocked/noop）一字未动。
+- 观察项留给 S5：线上 `outcome=noop` 分布是否随静默口径变化，再决定要不要落 `run_record.summary`。
 
 ### S5 `run_record.summary`（后置观测，owner 拍板本期不做）
 

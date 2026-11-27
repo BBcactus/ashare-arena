@@ -167,15 +167,16 @@ def test_under_budget_is_byte_identical_to_untrimmed(
 def test_tools_is_the_only_trimmed_section(monkeypatch: pytest.MonkeyPatch) -> None:
     """超预算只动 tools 的次要说明：先丢说明段，剩下的话还在。
 
-    预算取 2500：item 273 S1 的 11 段 system 骨架 + situation 合计约 2.3k，item 278 又给
-    closing 加了 agenda_done / output_write 两条闭环（约 +210 字），tools 还剩得下一句话——
-    取 2200 会先撞上骨架本身、把 tools 压成空串，测不出「先丢说明段、再截尾部」这条规则。
+    预算取 2700：item 273 S1 的 11 段 system 骨架 + situation 合计约 2.3k，item 278 给
+    closing 加了 agenda_done / output_write 两条闭环（约 +210 字），item 273 S4 又给 closing
+    加了「行情流可以静默」（约 +200 字），tools 还剩得下一句话——取 2500 会先撞上骨架本身、
+    把 tools 压成空串，测不出「先丢说明段、再截尾部」这条规则。
     """
-    monkeypatch.setenv(PROMPT_MAX_CHARS_ENV, "2500")
+    monkeypatch.setenv(PROMPT_MAX_CHARS_ENV, "2700")
     sections = build_prompt_sections(_ctx(), owner_notes="不追高，单票不超过 15%。")
     by_key = _by_key(sections)
 
-    assert len(render(sections)) <= 2500
+    assert len(render(sections)) <= 2700
     assert by_key["tools"].truncated is True
     assert by_key["tools"].text.strip()  # 还有内容，不是被压成空串
     for key in ("who", "situation", "owner_notes", "closing"):

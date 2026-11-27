@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：行情流静默（silent）行为收口（item 273 S4，2026-11-28）
+
+- 背景：`docs/design/system-prompt-composition.md` §6 定了「silent 不是第四种 outcome，复用 `noop`」，但 prompt 里没有一句直说「静默是常态」——`closing` 只列 noop 的定义，`market.watch_hit` 还要求「不成立就在 note 里记一笔假信号」，等于**强制产出**：行情流唤醒一轮，agent 会硬凑一条消息或一条 note。本片**只改文案**，零 schema / 零 API / 零枚举（`WakeOutcome` 仍是 acted/noop/blocked/partial）。
+- **`CLOSING_RULES`**（`backend/app/agent/listener/prompt.py:87`）：noop 条目改成「看了一圈没有值得动的（这就是静默 silent——是常态，不是异常）」。
+- **行情流可以静默**（`prompt.py:103-107`，增量原则之后新增）：收到实时行情流（`market_stream`）或主动看盘时，只是价格在波动、没有越过判据 → 直接 `wake_done outcome=noop` 静默收尾，别把「看了几眼」写成消息；并显式划界「事件类唤醒（human / risk / trading / contest / system）不适用，那些必须给出判断，哪怕结论是无需动作」——否则 agent 会把风控提醒也静默掉。
+- **两个 playbook 各补一句**：`market.watch_hit`（`prompt.py:131-132`）「无操作就静默收尾：`wake_done outcome=noop`，不要为了回应这次唤醒硬造一条消息」；`agent.proactive_glance`（`prompt.py:148-149`）「无操作就静默收尾：`wake_done outcome=noop` 就是『这轮没什么可说的』，不是异常」。
+- **工具描述**（`backend/app/agent/api/mcp_server.py:1726`）：`wake_done` 的 outcome 说明 `noop 没动` → `noop 没动（静默）`（描述=prompt，见 `docs/tool-descriptions.md`）。
+- **二阶影响（已处理）**：closing 是 system 静态段，多了约 200 字，于是 ①`backend/tests/prompt_golden.json` 按 `test_agent_prompt_audit.CASES` 重生成——5 个 case 的 `full` 与 `full_sha256` 变、`resume` 逐字节未变（续用轮不发 closing），人工 diff 只有那两行；②`test_prompt_memory_cap.py::test_tools_is_the_only_trimmed_section` 的 2500 字预算只剩 28 字余量、tools 被压成空串而红——**预算常量随 prompt 体量调到 2700**（与 item 278 给 closing 加两条闭环时同样的处理），断言本身（只裁 tools、只标真被裁的段）一字未动。
+- **测试**：新增 `backend/tests/test_prompt_silent.py` 5 例（closing 说清 `outcome=noop` 即静默且是常态；closing 有「行情流可以静默」并划界事件类唤醒必须给判断；两个 playbook 显式写「静默」+ `` `wake_done outcome=noop` ``；`wake_done` 工具描述含「noop 没动（静默）」；`WakeOutcome` 枚举未被扩成 silent）。
+- **验证**（2026-11-28，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：`pytest tests -q`（显式传主库 `DATABASE_URL`）→ **3704 passed / 1 skipped**（既有 Windows ACL 用例）；prompt 相关九个子文件 → **253 passed**；`ruff check app tests` → **All checks passed**；`scripts/check_docs.py` → **0 error 0 warning**；`python -m scripts.check_changelog_monotonic` → **[OK]**。
+- **文档**：`docs/design/system-prompt-composition.md` §1.1 清单行、§1.5 缺口 6、§8-S4 标记完成并附落地口径表；`docs/agent-wake-flow.md` §4.1 尾段说明与 §4.2 完整样例同步。
+- **未做 / 注意**：`market_stream` 块本身属 S3（尚未落地），本片只是让 closing 提前说清「行情流来了可以静默」；`run_record.summary` 仍留 S5——先看线上 `outcome=noop` 的分布是否随这轮口径变化，再决定要不要落摘要。
 ### ✅ 已落地：用户作用域工具清单端点 `GET /my/agents/{id}/tools`（item 286b，2026-11-28）
 
 - 背景：286 的前端「工具」tab 直接复用了 admin 的 `/agents/{id}/tools`，但那是管理员作用域——用户看自己的 agent 却要过管理员鉴权，口径也对不上（admin 响应分 visible/locked/hidden 三组，且带写能力）。本片补一个**只读**的用户作用域读面：属主看自己 agent 的工具可见面。**无新迁移、无新 MCP 工具、不动前端。**
