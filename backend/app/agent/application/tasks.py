@@ -370,7 +370,7 @@ class _ReceiptAction:
 
 @dataclass(slots=True)
 class AcceptTask(_ReceiptAction):
-    """`task_accept`：目标 agent 接单（pending → accepted）。"""
+    """`task_update(action=accept)`：目标 agent 接单（pending → accepted）。"""
 
     async def execute(self, *, agent_id: int, task_id: int) -> dict:
         task = await self._load_for_target(task_id, agent_id)
@@ -384,7 +384,7 @@ class AcceptTask(_ReceiptAction):
 
 @dataclass(slots=True)
 class DeclineTask(_ReceiptAction):
-    """`task_decline`：目标 agent 拒绝（pending → declined）。"""
+    """`task_update(action=decline)`：目标 agent 拒绝（pending → declined）。"""
 
     async def execute(self, *, agent_id: int, task_id: int, reason: str = "") -> dict:
         task = await self._load_for_target(task_id, agent_id)
@@ -404,7 +404,7 @@ class DeclineTask(_ReceiptAction):
 
 @dataclass(slots=True)
 class CompleteTask(_ReceiptAction):
-    """`task_complete`：目标 agent 交付（accepted → done）。"""
+    """`task_update(action=complete)`：目标 agent 交付（accepted → done）。"""
 
     async def execute(self, *, agent_id: int, task_id: int, result: str = "") -> dict:
         task = await self._load_for_target(task_id, agent_id)

@@ -360,8 +360,8 @@ TOOL_ALIAS_CASES = [
         {"limit": "count"},
     ),
     (
-        "limit_up_pool_get",
-        {"limit": 30},
+        "pool_get",
+        {"kind": "zt", "limit": 30},
         {"params": {"page": 1, "page_size": 30}},
         {"limit": "page_size"},
     ),

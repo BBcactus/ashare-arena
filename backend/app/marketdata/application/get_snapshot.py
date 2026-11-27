@@ -294,7 +294,7 @@ class GetDragonTiger:
                 (
                     "buy_inst/sell_inst 只含机构专用席位（lhb_seat.seat_type=inst）名称，按名去重、"
                     "保持名次顺序；空数组表示该榜单买/卖五席没有机构专用席位，不是席位缺失。"
-                    "游资/营业部席位与完整买卖五席看 /market/dragon-tiger/detail 或 lhb_seats_get。"
+                    "游资/营业部席位与完整买卖五席看 /market/dragon-tiger/detail 或 dragon_tiger_get(view=seats)。"
                 )
             ]
         else:
@@ -517,10 +517,10 @@ class GetSectorMembers:
 
     #: 成分股接口不提供、但打板/选股常要的字段：说清「没有」与「去哪拿」。
     GAP_FIELDS: ClassVar[dict[str, str]] = {
-        "seal_amount": "封单额/封单比不在成分股接口：用 limit_up_pool_get 或 seal_snapshot_get",
-        "board_count": "连板数不在成分股接口：用 limit_up_pool_get / limit_up_ladder_get",
-        "first_limit_time": "首次/最后封板时间只在 limit_up_pool_get 与 zt_reasons_get",
-        "float_cap": "流通市值不在成分股接口：用 stock_profile_get",
+        "seal_amount": "封单额/封单比不在成分股接口：用 pool_get(kind=zt) 或 seal_snapshot_get",
+        "board_count": "连板数不在成分股接口：用 pool_get(kind=zt) / limit_up_ladder_get",
+        "first_limit_time": "首次/最后封板时间只在 pool_get(kind=zt) 与 zt_reasons_get",
+        "float_cap": "流通市值不在成分股接口：用 stock_get",
         "weight": "成分权重不在本接口：用 /market/sector/{code}/profile（本地 sector_member.weight）",
         "turnover_pct": (
             "换手率 = 当日成交量 / 最新流通股本（item 172，比例口径，0.0512 = 5.12%）；"

@@ -444,8 +444,8 @@ flowchart LR
 全部经 MCP 提供，返回统一 `{fact, gap, evidence, as_of}`——**数字以 fact 为准，gap 表示拿不到，
 gap 不是 0**，不要自己估算补齐。
 
-- 读：`quote_get` `kline_get` `limit_up_pool_get` `dragon_tiger_get` `sector_flow_get` `news_get`
-  `account_query` `position_query` `order_query` `trade_query` `desk_get`
+- 读：`quote_get` `kline_get` `pool_get` `dragon_tiger_get` `sector_flow_get` `news_get`
+  `account_query` `position_query` `order_query` `desk_get`
 - 记：`note_add`（claim + evidence 必填，confidence 0~1）、`desk_set`、`plan_create` `plan_update`
 - 排：`wake_schedule`（到点再唤醒自己）、`agenda_add`、`event_create`（每天最多 3 条）
 - 动作：`order_place`（本次 held：连续竞价内可下，超出时段或今日笔数上限会被拒） `order_cancel` `watch_create` `watch_cancel`
@@ -520,7 +520,7 @@ sequenceDiagram
   L->>B: GET /agent/me
   B-->>L: 上下文四件套
   L->>C: spawn CLI（--mcp-config 指向 /mcp，注入 prompt）
-  C->>M: tools/call quote_get / limit_up_pool_get ...
+  C->>M: tools/call quote_get / pool_get ...
   M->>B: 调对应读接口/用例
   B-->>M: {fact, gap, evidence, as_of}
   M-->>C: 工具结果

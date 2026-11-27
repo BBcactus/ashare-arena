@@ -51,19 +51,21 @@ async def test_order_place_confirmed_defaults_false(monkeypatch: pytest.MonkeyPa
 
 # ------------------------------------------------- 账户维度（item 159）
 
-TRADING_PATHS: dict[str, str] = {
-    "account_query": "/api/v1/portfolio/account",
-    "position_query": "/api/v1/portfolio/position",
-    "order_query": "/api/v1/portfolio/order",
-    "trade_query": "/api/v1/portfolio/trade",
+TRADING_PATHS: dict[str, tuple[str, dict[str, Any]]] = {
+    "account_query": ("/api/v1/portfolio/account", {}),
+    "position_query": ("/api/v1/portfolio/position", {}),
+    "order_query": ("/api/v1/portfolio/order", {}),
+    "order_query[trades]": ("/api/v1/portfolio/trade", {"kind": "trades"}),
 }
 
 
-@pytest.mark.parametrize(("tool", "path"), sorted(TRADING_PATHS.items()))
+@pytest.mark.parametrize(("case", "path_and_kwargs"), sorted(TRADING_PATHS.items()))
 async def test_account_id_is_passed_as_query_param(
-    monkeypatch: pytest.MonkeyPatch, tool: str, path: str
+    monkeypatch: pytest.MonkeyPatch, case: str, path_and_kwargs: tuple[str, dict[str, Any]]
 ) -> None:
-    """六个账户类工具都要把 `account_id` 透传到 REST（否则 agent 指定了也白指定）。"""
+    """账户类工具都要把 `account_id` 透传到 REST（否则 agent 指定了也白指定）。"""
+    tool, _, _ = case.partition("[")
+    path, extra = path_and_kwargs
     captured: dict[str, Any] = {}
 
     async def fake_request(method: str, real_path: str, **kwargs: Any) -> dict[str, Any]:
@@ -74,18 +76,20 @@ async def test_account_id_is_passed_as_query_param(
 
     monkeypatch.setattr(mcp_server, "_request", fake_request)
 
-    await getattr(mcp_server, tool)(account_id=17)
+    await getattr(mcp_server, tool)(account_id=17, **extra)
 
     assert captured["method"] == "GET"
     assert captured["path"] == path
     assert captured["params"] == {"account_id": 17}
 
 
-@pytest.mark.parametrize("tool", sorted(TRADING_PATHS))
+@pytest.mark.parametrize(("case", "path_and_kwargs"), sorted(TRADING_PATHS.items()))
 async def test_omitted_account_id_sends_no_param(
-    monkeypatch: pytest.MonkeyPatch, tool: str
+    monkeypatch: pytest.MonkeyPatch, case: str, path_and_kwargs: tuple[str, dict[str, Any]]
 ) -> None:
     """不传 `account_id` 时**不能**拼一个 `account_id=None`：那会 422，默认户逻辑走不到。"""
+    tool, _, _ = case.partition("[")
+    _, extra = path_and_kwargs
     captured: dict[str, Any] = {}
 
     async def fake_request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
@@ -94,12 +98,14 @@ async def test_omitted_account_id_sends_no_param(
 
     monkeypatch.setattr(mcp_server, "_request", fake_request)
 
-    await getattr(mcp_server, tool)()
+    await getattr(mcp_server, tool)(**extra)
 
     assert captured["params"] is None
 
 
-async def test_account_list_calls_portfolio_accounts(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_account_query_without_id_lists_portfolio_accounts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     captured: dict[str, Any] = {}
 
     async def fake_request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
@@ -109,7 +115,7 @@ async def test_account_list_calls_portfolio_accounts(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(mcp_server, "_request", fake_request)
 
-    await mcp_server.account_list()
+    await mcp_server.account_query()
 
     assert captured["method"] == "GET"
     assert captured["path"] == "/api/v1/portfolio/accounts"

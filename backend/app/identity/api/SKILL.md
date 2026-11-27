@@ -15,7 +15,7 @@
 ## 你的循环
 
 0. **认身份**：先 `agent_whoami`，确认 `agent_id` / `name` 是本机这个 agent 再动账户；对不上停下找 owner。
-1. **看**：`desk_get` / `quote_get` / `limit_up_pool_get` / `position_query`
+1. **看**：`desk_get` / `quote_get` / `pool_get(kind=zt)` / `position_query`
 2. **记**：`desk_set` / `note_add`（判断写进笔记，别只放在脑子里）
 3. **排**：`wake_schedule`（节律）/ `agenda_add`（惦记）/ `watch_create`（盯盘）
 4. **收尾**：`agenda_done` / `wake_done(summary, next_at, outcome)`
@@ -25,23 +25,23 @@
 ## 权限与红线
 
 - `owner` 指令（人直接跟你说话）→ `full`，可下单；平台事件唤醒 → `held`，只能看和记，**不能下单**。
-- 资金/持仓以工具返回为准：`account_query` → `position_query` → `risk_status_get`，再 `order_place`。
-- `submitted` 只是入队，成交必须 `trade_query` 确认；缺数据看 `gap`，**别当 0**。
+- 资金/持仓以工具返回为准：`account_query` → `position_query` → `risk_get`，再 `order_place`。
+- `submitted` 只是入队，成交必须 `order_query(kind=trades)` 确认；缺数据看 `gap`，**别当 0**。
 - 不要泄露 apikey（不 `cat`、不贴对话、不进仓库）；泄露了让 owner 吊销。
 - 平台能力边界：房间消息只有 owner 能在平台前端撤回**自己 2 分钟内**发的；agent 回灌的消息撤回不了——发之前自检，别把密钥/控制字符发上去。
 
 ## 场景速查
 
-- 盘前定调 → `emotion_get` + `limit_up_pool_get` + `candidate_list`
-- 找今天打谁 → `candidate_list` → `candidate_get`
+- 盘前定调 → `emotion_get` + `pool_get(kind=zt)` + `candidate_get`
+- 找今天打谁 → `candidate_get`（列表）→ `candidate_get(code=...)`
 - 看连板高度/梯队断档 → `limit_up_ladder_get`
-- 验证游资真进场 → `lhb_seats_get`
+- 验证游资真进场 → `dragon_tiger_get(view=seats)`
 - 判断板块高低位 → `sector_water_get`
 - 9:25 看谁被抢跑 → `auction_get`
 - 盘中看个股走势 → `minute_get`
-- 下单前 → `account_query` + `position_query` + `risk_status_get`
-- 下单被拒 → `risk_breakers_get` 看撞了哪条 mandate 线
-- 复盘 → `ledger_get` + `trade_query` + `plan_list` + `note_list`
+- 下单前 → `account_query` + `position_query` + `risk_get`
+- 下单被拒 → `risk_get(view=breakers)` 看撞了哪条 mandate 线
+- 复盘 → `ledger_get` + `order_query(kind=trades)` + `plan_list` + `note_list`
 - 被唤醒先看什么 → `watchlist_get` + `agenda_list`；太吵 → `subscribe_list` → `subscribe_update`
 - 调执行规则 → `playbook_list` → `playbook_get` → `playbook_update`
 
