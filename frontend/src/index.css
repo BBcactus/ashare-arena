@@ -108,8 +108,8 @@
   animation-play-state: paused;
 }
 
-@media (prefers-reduced-motion: reduce), (max-width: 899px) {
+/* 减弱动效时退化为静态截断：去掉内容副本、不留滚动条（横向滚动条正是 owner 要去的）。 */
+@media (prefers-reduced-motion: reduce) {
   .index-ticker-track { animation: none; }
   .index-ticker-group[aria-hidden="true"] { display: none; }
-  .index-ticker { overflow-x: auto; }
 }
