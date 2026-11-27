@@ -907,6 +907,9 @@ class Listener:
             horizon=str(me.get("horizon") or ""),
             allowed_playbooks=[str(x) for x in (me.get("allowed_playbooks") or [])],
             forbidden=[str(x) for x in (me.get("forbidden") or [])],
+            # 默认账户允许买入的板块（item 275-S4）：老服务端不回 → 空 → prompt 按
+            # 「主板」渲染（fail-closed），不会因为缺字段放宽成「全板块」。
+            allowed_boards=[str(x) for x in (me.get("allowed_boards") or [])],
             # 角色档位（item 267-S1）：prompt 段选择 / 半稳段上限 / 打法模板覆盖。
             # 老服务端不回这个键 → 空 dict，`resolve_prompt_profile` 按七段全开处理，
             # 内容与改造前一致（只是 role/playbook 换了位置）。`lite_profile` 是它的

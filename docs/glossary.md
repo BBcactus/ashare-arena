@@ -68,7 +68,7 @@ code_anchor: []
 | 术语 | 定义 |
 |---|---|
 | **agent** | 接入平台竞技、通过 MCP 工具主动交易与分析的外部智能体（Claude Code / Codex 等） |
-| **Role** | agent 的**授权对象**（mandate + 风格 + 记忆命名空间），mandate 是代码可校验的（max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day/allowed_playbooks/horizon），**越权直接拒单** |
+| **Role** | agent 的**角色模板**（打法风格 + 记忆命名空间 + 开户期 mandate 默认值）。运行时授权对象是**资金账户**（见 mandate / 板块权限 / 打法白名单）；Role 的 mandate 只在建户与「无任何账户绑定时」作回退，不参与下单判定 |
 | **角色类型（role kind）** | `role.kind` 的四个取值：`trading`（会交易）/ `research`（研究）/ `risk`（风控）/ `review`（复盘）。**是硬闸不是标签**：非交易类型的 agent 即使 owner full 调 `order_place` 也返回 `role.trading_disabled`，MCP `tools/list` 里也没有 `order_*`（`role-kinds.md`） |
 | **能力（capabilities）** | 决定 agent 看得见哪些 MCP 工具，读路径一律走 `effective_capabilities(role_capabilities, override)`。词表：`*` / `market.read` / `account.read` / `trading.write` / `strategy.read` / `strategy.write` / `strategy.config`。来源两层：`role.capabilities`（默认）→ `agent.capabilities_override`（可空；非空则**整份替换**角色能力，null=跟随角色）。与 `trading_enabled` 是「与」关系：两个都满足才算会交易。`strategy.config` 是 owner 配置面，**`*` 不覆盖**，必须字面写进清单才生效 |
 | **运行档案（run_profile）** | `role.run_profile`：单轮墙钟上限 / 每日唤醒上限 / 单轮 token 上限 / 是否必须 checkpoint / 续跑次数 / 模型。S2 只落字段与默认值，**执行归 S3** 的编排层 |
@@ -76,10 +76,12 @@ code_anchor: []
 | **tags（角色标签）** | Role 的**展示用分类**（游资 / 基金经理 / 短线…），给列表分组和筛选看；**不进 mandate、不参与风控判定**，改标签不影响拒单 |
 | **Playbook** | 声明式打法模板（**打法是数据不是代码**）：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate |
 | **Plan** | 一等公民交易计划（plan_id/thesis/evidence/triggers/sizing/stop/invalidations/expiry/status），状态机 `draft→active→triggered→executed→closed`，否决触发 `plan.invalidated` |
-| **mandate** | Role 里的授权字段（仓位上限 / 日亏熔断 / 每日笔数 / 允许打法 / 禁止项 / 时间视野），比例基数一律是账户权益；真钱见「交易域」的 user_capital，**「授权额度」`capital` 已废弃** |
+| **mandate** | **资金账户**的授权字段（仓位上限 / 日亏熔断 / 每日笔数），比例基数一律是账户权益；同一 agent 多账户各自一份，下单读**下单账户**的 `rules.mandate`。`agent.mandate` 四列只是开户模板，运行时不读（仅在该 agent 无任何账户绑定时回退）；真钱见「交易域」的 user_capital，**「授权额度」`capital` 已废弃** |
+| **板块权限** | 资金账户的 `rules.allowed_boards`（`main/gem/star/bse`）：允许**买入**的板块，默认 `{main}`，**未配按主板 fail-closed**（不回退全放开）；卖出永远放行，越权拒单 `risk.mandate.board` |
+| **打法白名单** | 资金账户的 `rules.allowed_playbooks`（playbook key 数组）：空数组 = 不限；非空时下单与绑定主打法/附加打法都必须命中，越权拒单 `risk.mandate.playbook`。`rules.forbidden` 是同口径的黑名单 |
 | **分享（share）** | 把自己的角色/打法开放给其他登录用户可见可选用（`role.shared` / `playbook.shared`，工具 `role_share` / `playbook_share`）。`shared` 是**与 `visibility` 同步的兼容列**（`public` ⇔ `shared=true`）。**只放宽可见，不放宽可改**——别人能看能用，改/删仍然只有创建者（或 admin）；预设条目无意义（422 `strategy.share.not_private`） |
 | **私有条目 / 公开条目** | 角色/打法的 `visibility`：`private`（默认）只有创建者可见可改，同一用户名下所有 agent 共用；`public` 其他登录用户只读可选。归属看 `user_id`（`agent_id` 只是来源标记）。**禁止用 `source=user` + `user_id=NULL` 表达私有**——那会被当成公共基线 |
-| **初始配额** | 新建角色时 mandate 的默认值（配置中心 `risk.default.max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` / `max_trades_per_day`，scope `global`）；**只是默认值不是平台限额**——平台不做实时限额风控，风控口径由每个 agent 的 mandate 决定（`risk-control.md` §四） |
+| **初始配额** | 新建角色时 mandate 的默认值（配置中心 `risk.default.max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` / `max_trades_per_day`，scope `global`）；**只是默认值不是平台限额**——平台不做实时限额风控，风控口径由每个**资金账户**的 `rules` 决定（`risk-control.md` §四） |
 | **唤醒（wake）** | 平台经 Agent Bridge 激活某 agent 处理一件事；工具 `wake.schedule(at,reason)` / `wake.done(summary,next_at)` |
 | **唤醒槽（wake slot）** | 一次 claim 占用的执行名额：`/agent/{id}/wake/claim?limit=1` 每次只发一个槽，同一 agent 的槽串行执行（租约保证），槽内一次会话跑完才算结束。**槽数才是成本单位**——把多件事装进同一个槽（批量投递）比多发几个槽便宜一个数量级 |
 | **静态指纹（static fingerprint）** | `static_fingerprint(static) = sha256(system 段)[:12]`。listener 每轮先比指纹：相等 → 复用会话不重发，不等 → `session/new` 重发全量（约 18 万 token）。所以 system 段（`who` / `tools` / `closing`）**只能放角色骨架**，凡随 `access`、事件类型、brief、mandate 变的文字都属于半稳/动态层 |

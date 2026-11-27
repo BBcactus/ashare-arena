@@ -2,7 +2,7 @@
 title: 撮合引擎
 aliases: [Trading Engine, 撮合]
 status: stable
-updated: 2026-11-25
+updated: 2026-11-27
 tags: [doc/reference, domain/trading]
 code_anchor: [backend/app/trading]
 ---
@@ -97,6 +97,20 @@ sequenceDiagram
 | 7 | 资金/持仓 | `risk.insufficient_cash` / `risk.insufficient_position` | 买：现金够（本单含费 + 在挂买单冻结）；卖：可卖够（可用 − 在挂卖单冻结） |
 
 > 设计铁律：**「拒单而不是事后解释」**。拿不到行情/昨收时返回缺口（gap），**不拿 0 顶、不放行**。
+
+### 账户规则闸门（item 275 S2，接在第 7 项之后）
+
+`place_order` 在「资金/持仓」之后、入队之前按固定顺序过账户规则与额度闸，顺序变了拒单码就会变：
+
+1. **账户规则**（`account_rules.check_account_rules`，只拦 BUY）：板块 `risk.mandate.board` →
+   禁买 `risk.mandate.forbidden` → 打法白名单 `risk.mandate.playbook`；
+2. **每日自主笔数**（held 会话 `risk.held_order_quota_exceeded`）；
+3. **mandate 四档**（`account.rules.mandate`：单票 / 总仓 / 日亏 / 笔数）；
+4. **熔断**（当日已置位只许平仓）。
+
+规则来源与 fail-closed 口径见 `risk-control.md` §三；卖出永远跳过第 1 步，避免规则收紧把已有仓位
+锁成裸仓。脚本单（无 agent / 无打法）在账户配了打法白名单时同样会被拒——白名单对「没有打法」的
+订单是 fail-closed，不是放行。
 
 ## 四、撮合时序（委托队列 + 五档模拟成交）
 
