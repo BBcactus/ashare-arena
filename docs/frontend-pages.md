@@ -2,7 +2,7 @@
 title: 前端页面结构
 aliases: [Frontend Pages, 页面结构]
 status: stable
-updated: 2026-11-24
+updated: 2026-11-27
 tags: [doc/spec, domain/frontend]
 code_anchor: [frontend]
 ---
@@ -30,9 +30,10 @@ code_anchor: [frontend]
 
 | 断点 | 布局 |
 |---|---|
-| < 768px（手机） | 底部 tab bar（5 个，对话居中），卡片单列全宽 |
-| 768–1024px（平板） | 底部 tab bar 或左侧 rail |
-| > 1024px（桌面） | 顶部导航 + 内容区 max-width 1200px 居中 |
+| < 900px（移动端） | 底部固定 tab bar 已实现（5 个，对话居中），卡片单列全宽 |
+| ≥ 900px（桌面端） | 左侧 rail + 顶栏，内容区 max-width 1200px 居中 |
+
+导航统一沿用实现的 `min-[900px]` 断点；768–900px 不再有独立导航空窗，低于 900px 均使用底部 tab bar，900px 起使用左侧 rail。内容区底部预留 tab bar 与安全区的空间。
 
 - **移动端优先**：先保证手机能用，再优化桌面。
 - 行情/自选表格在移动端转**卡片流**（表格列太多手机放不下）。
