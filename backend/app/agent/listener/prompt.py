@@ -269,6 +269,14 @@ class WakeContext:
     #: 闸相反，因为 web 是唯一能把 workspace 内容送出去的通道；老服务端不回这个键也按
     #: 关闭（升级 listener 不会把出网打开）。
     allow_web: bool = False
+    #: 角色长文本描述（软指导身份，来自 `/agent/me` 的 brief/style/horizon/
+    #: allowed_playbooks/forbidden）。全部给空默认：老服务端不回这些键时 prompt 只少
+    #: 「角色设定」块，存量 agent 不会崩，也不会被凭空塞一份人设。
+    brief: dict[str, Any] = field(default_factory=dict)
+    style: str = ""
+    horizon: str = ""
+    allowed_playbooks: list[str] = field(default_factory=list)
+    forbidden: list[str] = field(default_factory=list)
 
 
 def is_trader(ctx: WakeContext) -> bool:
@@ -285,19 +293,79 @@ def _source_label(origin: str) -> str:
     return SOURCE_LABELS.get(kind, "未知来源")
 
 
+#: 角色 brief 的固定 5 区块 → 中文标签（键名见 `app/strategy/domain/models.py` 的
+#: `BRIEF_SECTIONS`，标签与前端角色表单一致）。顺序即展示顺序，禁止自造同义词。
+BRIEF_LABELS: dict[str, str] = {
+    "persona": "人设",
+    "buy_logic": "买入逻辑",
+    "sell_logic": "卖出逻辑",
+    "risk_discipline": "风控纪律",
+    "notes": "注意事项",
+}
+
+
+def _role_description_lines(
+    ctx: WakeContext, *, with_trade_limits: bool
+) -> list[str]:
+    """角色描述（brief 五区块 + 风格 + 持有周期 + 打法约束）的 markdown 行。
+
+    只渲染非空字段：空字段整块跳过（不打印空标题，也不替角色编默认值）。
+    `with_trade_limits=False` 用于非交易角色——它们不能下单，「允许打法 / 禁止」
+    对它们没有意义，塞进去只会误导。
+    """
+    lines: list[str] = []
+    brief = ctx.brief or {}
+    for key, label in BRIEF_LABELS.items():
+        value = brief.get(key)
+        text = value.strip() if isinstance(value, str) else ""
+        if text:
+            lines.append(f"- **{label}**：{text}")
+    style = (ctx.style or "").strip()
+    if style:
+        lines.append(f"- **风格**：{style}")
+    horizon = (ctx.horizon or "").strip()
+    if horizon:
+        lines.append(f"- **持有周期**：{horizon}")
+    if with_trade_limits:
+        playbooks = [p.strip() for p in ctx.allowed_playbooks if p.strip()]
+        if playbooks:
+            lines.append(f"- **允许打法**：{' / '.join(playbooks)}")
+        forbidden = [f.strip() for f in ctx.forbidden if f.strip()]
+        if forbidden:
+            lines.append(f"- **禁止**：{' / '.join(forbidden)}")
+    return lines
+
+
+def _role_block(ctx: WakeContext, *, with_trade_limits: bool) -> list[str]:
+    """「角色设定」块（空行 + 标题 + 空行 + 字段行）；无可渲染内容时返回空列表。
+
+    位置在身份句之后、mandate 硬边界之前：brief/style/horizon 是**软指导身份**
+    （agent 怎么想、怎么挑标的），mandate 是**硬约束**（越权被拒单），两者不混。
+    """
+    items = _role_description_lines(ctx, with_trade_limits=with_trade_limits)
+    if not items:
+        return []
+    return ["", "**角色设定**", "", *items]
+
+
 def _who(ctx: WakeContext) -> str:
     if not is_trader(ctx):
         return _who_non_trader(ctx)
     lines = [f"你是 **{ctx.agent_name}**（agent #{ctx.agent_id}），A股模拟盘竞技场里的交易 agent。"]
+    role_block = _role_block(ctx, with_trade_limits=True)
+    lines.extend(role_block)
     if ctx.mandate:
         m = ctx.mandate
-        lines.append(
+        mandate_line = (
             "你的委托边界（mandate，越权会被风控直接拒单）："
             f"单票上限 {m.get('max_position_pct', '?')}、"
             f"总仓位上限 {m.get('max_gross_pct', '?')}、"
             f"日亏上限 {m.get('max_daily_loss_pct', '?')}、"
             f"每日最多 {m.get('max_trades_per_day', '?')} 笔。"
         )
+        if role_block:
+            lines.append("")
+        lines.append(mandate_line)
     return "## 一、你是谁\n\n" + "\n".join(lines)
 
 
@@ -309,6 +377,11 @@ def _who_non_trader(ctx: WakeContext) -> str:
             f"**{_kind_label(ctx.role_kind)} agent**——你的角色不参与交易。"
         )
     ]
+    # 非交易角色只给 brief/style/horizon：它们没有下单权限，打法约束没有意义。
+    role_block = _role_block(ctx, with_trade_limits=False)
+    if role_block:
+        lines.extend(role_block)
+        lines.append("")
     if ctx.role_kind == "research":
         lines.append(
             "你的产出是**可被别人执行的结论**（标的 / 逻辑 / 催化 / 证伪条件 / 证据），不是仓位。"

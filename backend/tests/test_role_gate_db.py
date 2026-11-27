@@ -54,6 +54,17 @@ async def _create(tag_suffix: str, *, kind: str) -> GateFixture:
     }
     capabilities = ["*"] if kind == "trading" else RESEARCH_CAPS
     profile = default_profile(kind)
+    # 角色长文本描述：`/agent/me` 的 brief/style/horizon/forbidden/allowed_playbooks
+    # 走的是 role 表投影（`role_profile`），列名/JSONB 形状只有真库能验。
+    brief = {
+        "persona": f"{tag} 的人设：只讲结论。",
+        "buy_logic": f"{tag} 的买入逻辑：竞价放量高开才买。",
+        "sell_logic": f"{tag} 的卖出逻辑：断板即走。",
+        "risk_discipline": f"{tag} 的风控纪律：单票两成封顶。",
+        "notes": f"{tag} 的注意事项：不碰 ST。",
+    }
+    allowed_playbooks = ["dragon_head", "first_board"] if kind == "trading" else []
+    forbidden = ["chase_limit_up", "averaging_down"]
     async with session_scope() as session:
         owner_principal_id = int(
             (
@@ -80,15 +91,23 @@ async def _create(tag_suffix: str, *, kind: str) -> GateFixture:
         )
         await session.execute(
             text(
-                "INSERT INTO role (name, mandate, allowed_playbooks, source, status, "
+                "INSERT INTO role (name, mandate, allowed_playbooks, forbidden, "
+                "brief, style, horizon, source, status, "
                 "kind, capabilities, trading_enabled, budget, run_profile, output_contract) "
-                "VALUES (:name, CAST(:mandate AS jsonb), '[]'::jsonb, 'user', 'active', "
+                "VALUES (:name, CAST(:mandate AS jsonb), CAST(:playbooks AS jsonb), "
+                "CAST(:forbidden AS jsonb), CAST(:brief AS jsonb), :style, :horizon, "
+                "'user', 'active', "
                 ":kind, CAST(:caps AS jsonb), :enabled, CAST(:budget AS jsonb), "
                 "CAST(:run_profile AS jsonb), CAST(:output_contract AS jsonb))"
             ),
             {
                 "name": role_name,
                 "mandate": json.dumps(mandate),
+                "playbooks": json.dumps(allowed_playbooks),
+                "forbidden": json.dumps(forbidden),
+                "brief": json.dumps(brief),
+                "style": "激进短线",
+                "horizon": "3-5 天",
                 "kind": kind,
                 "caps": json.dumps(capabilities),
                 "enabled": kind == "trading",
@@ -220,6 +239,32 @@ async def test_agent_me_exposes_role_kind(
     assert data["run_profile"]["run_timeout_seconds"] == 3600
     # item 242：本地工具总闸随 `/agent/me` 下发（缺行 = 放行）
     assert data["local_tools_allowed"] is True
+
+
+async def test_agent_me_exposes_role_profile(
+    api_client: AsyncClient, trading_agent: GateFixture
+) -> None:
+    """角色描述全链路：role 表 → `role_profile` 投影 → `/agent/me` → listener 可读。
+
+    owner 反馈（2026-11-27）：brief/style/horizon/allowed_playbooks/forbidden 一条都
+    没进 prompt。这一段先保证服务端真的把它们吐给 listener；渲染口径由
+    `tests/test_listener_prompt.py` 钉住。
+    """
+    response = await api_client.get("/api/v1/agent/me", headers=_headers(trading_agent))
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    tag = trading_agent.role_name.removesuffix("-role")
+    assert data["brief"] == {
+        "persona": f"{tag} 的人设：只讲结论。",
+        "buy_logic": f"{tag} 的买入逻辑：竞价放量高开才买。",
+        "sell_logic": f"{tag} 的卖出逻辑：断板即走。",
+        "risk_discipline": f"{tag} 的风控纪律：单票两成封顶。",
+        "notes": f"{tag} 的注意事项：不碰 ST。",
+    }
+    assert data["style"] == "激进短线"
+    assert data["horizon"] == "3-5 天"
+    assert data["allowed_playbooks"] == ["dragon_head", "first_board"]
+    assert data["forbidden"] == ["chase_limit_up", "averaging_down"]
 
 
 async def test_non_trading_role_rest_order_rejected(

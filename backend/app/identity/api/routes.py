@@ -354,6 +354,9 @@ async def me(identity: AgentIdentityDep):
                 ids, viewer_user_id=viewer_user_id
             )
         gate = await role_catalog.role_gate(agent.role)
+        # 角色长文本描述（人设/买卖逻辑/风格/持有周期/打法约束）：listener 拼 prompt
+        # 「你是谁」段用。角色行不存在 → None，与 role_kind 一样按「没有描述」返回空值。
+        profile = await role_catalog.role_profile(agent.role)
         # 真实在线判据：`status` 是身份状态（启用/暂停/停用），不是「执行端活着」——
         # listener 进程死了 status 仍是 active。online 取 bridge_channel 心跳（TTL 90s，
         # 与 `/my/agents` 同一份 presence.py），前端据此显示在线/离线。
@@ -413,6 +416,13 @@ async def me(identity: AgentIdentityDep):
             "budget": gate.budget if gate is not None else {},
             "run_profile": gate.run_profile if gate is not None else {},
             "output_contract": gate.output_contract if gate is not None else {},
+            # ---- 角色描述（软指导身份，只加字段，不参与权限判定）。
+            # 老 listener 不读这些键，不影响；老服务端不回时 listener 侧按空处理。
+            "brief": (profile or {}).get("brief") or {},
+            "style": (profile or {}).get("style") or "",
+            "horizon": (profile or {}).get("horizon") or "",
+            "forbidden": (profile or {}).get("forbidden") or [],
+            "allowed_playbooks": (profile or {}).get("allowed_playbooks") or [],
             # ---- 执行端在线状态（与 `/my/agents` 同口径：bridge_channel 心跳，TTL 90s）
             "online": bool(presence["online"]),
             "last_seen_at": presence["last_seen_at"],

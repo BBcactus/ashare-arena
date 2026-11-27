@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：角色描述注入 prompt「你是谁」段（2026-11-27）
+
+- 背景：owner 2026-11-27 反馈，角色的 brief（人设/买入逻辑/卖出逻辑/风控纪律/注意事项）、style、horizon、allowed_playbooks/forbidden **一条都没进 agent 的 system_prompt**——listener 的「你是谁」段只有 agent_name + mandate 四个硬数字，agent 不知道自己是怎样的人、该按什么打法出手。`role` 表列本来就有（`docs/data-model.md`），缺的是下游投影与渲染。
+- **identity 投影**：`backend/app/identity/infrastructure/role_catalog.py` 的 `_ROLES` 补 `brief`/`style`/`horizon`/`forbidden` 四列；新增 `role_profile(name)`（口径同 `role_gate`：角色行不存在返 `None`，缺列/脏数据原样缺着，不替角色编默认值；`allowed_playbooks` 空数组=不限）。`backend/app/identity/domain/ports.py` 的 `RoleCatalogPort` 同步登记。
+- **REST**：`GET /api/v1/agent/me`（`backend/app/identity/api/routes.py`）新增 `brief/style/horizon/forbidden/allowed_playbooks` 五个键；`profile is None` 时给空默认，老 listener 不读新键不受影响（只加字段兼容）。`docs/api-reference.md` 同步。
+- **listener**：`backend/app/agent/listener/prompt.py` 的 `WakeContext` 加同名 5 字段（全部空默认 = 老服务端不回这些键也不会崩）；`daemon.py` 的 `_context()` 从 `me` 映射。`_who()` 在身份句之后、mandate 硬边界之前渲染「**角色设定**」块（brief 五区块 + 风格 + 持有周期 + 允许打法 / 禁止，` / ` 连接），只渲染非空字段、空字段整块跳过；`_who_non_trader()` 只渲染 brief/style/horizon（非交易角色不能下单，打法约束无意义）。`who` 是静态段，static 指纹会随角色描述变一次，属预期。
+- 验证（本 worktree，`DATABASE_URL` 取自主 checkout `backend/.env`）：`pytest tests -q` → **3384 passed, 2 skipped, 16 warnings in 79.33s**；`ruff check app/agent/listener app/identity` → **All checks passed!**；`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**。新增用例：`tests/test_listener_prompt.py` 5 条（完整渲染 / 在 mandate 之前 / 全空不出标题 / 部分字段只出有值的 / 非交易角色不渲染打法），`tests/test_role_gate_db.py` 1 条真库（role 表 → `role_profile` → `/agent/me` 五个键原样）。
+- 未做：前端「区分 system vs user prompt」展示（另一片）；`bundle.py` 白名单未动（本次改的都在源码路径，安装包从源码 build）。
+
 ### ✅ 已落地：agent 产出模块——表 + MCP 三工具 + REST 四条（item 243 S5，2026-11-27）
 
 - 背景：产出（日记 / 计划复盘 / 日复盘 / 深度研究 / 笔记）此前只是 workdir 里的散文件，没有索引、前端看不到、换机器就丢、也分享不出去。本片按 `docs/design/agent-capabilities.md` §3.7 落地「workdir 草稿 + 服务端索引/快照」，**前端 tab 不在本片**（下一片做）。
