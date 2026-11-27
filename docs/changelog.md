@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：停用「模拟入账」加钱（Design Feedback #1，item 281，2026-11-27）
+
+- 依据：owner 定案**不允许用户主动加钱**——默认 100 万够用，亏完说明策略不行；真要加钱走 admin 申请流（本期不做）。本片只做停用，不改其它资金契约。
+- **后端开关**（`backend/app/core/config.py`）：新增 `capital_deposit_enabled: bool = False`（env `CAPITAL_DEPOSIT_ENABLED`）。`POST /api/v1/my/capital/deposit`（`backend/app/trading/api/capital_routes.py`）进入处理器即判开关（先于 `principal_id` 越权断言），关时 403 `capital.deposit_disabled`，不写库、不落审计；路由、`DepositBody`、`DepositCapital` 用例全部保留，重开只改环境变量（以后接 admin 申请流也不用重建契约）。`backend/.env.example` 补 `CAPITAL_DEPOSIT_ENABLED=false`。
+- **前端**：`/capital` 页头去掉「加钱」按钮（只留「新建账户」），`/me` 本金池卡去掉加钱入口（只留「明细」链接）；删除 `frontend/src/components/capital/deposit-dialog.tsx`。`frontend/src/lib/capital-queries.ts` 的 `useDepositCapital` 与 `capital-types.ts` 的 `CapitalDepositResult` / `DepositLimits` **保留**（后端路由还在，重开可直接复用）；`CapitalPage` 流水标签 `deposit → 模拟入账` 保留（历史流水仍要显示）。
+- **测试**：`backend/tests/test_capital_deposit_153.py` 加 autouse fixture 把开关置 `True`（原有 7 例入账语义仍全量回归），新增 `test_deposit_disabled_by_default_403`（开关关 → 403 + `code` + 池仍 1,000,000 + 流水不变）。
+- **验证**：`pytest backend/tests/ -q` → **3592 passed, 1 skipped**；`ruff check backend/app tests` → All checks passed；`npm run typecheck` → 0 error；`npm test` → **212 pass / 0 fail**；`npm run lint` → 时间出口 0 违规、UI 标准「新增 0」；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → OK。
+- **未做 / 风险**：`GET /my/capital` 仍返回 `deposit_limits`（类型保留，前端已不用）；管理员 `POST /admin/capital/{principal_id}/grant`、比赛报名入金不受影响，仍是合法加钱路径；admin 申请流未做，owner 需要加钱时目前只能找管理员走后台。
+
 ### ✅ 已落地：账户级配置 S3（建户写规则 + 管理端 PATCH rules，item 275，2026-11-27）
 
 - 背景：S1 把账户规则落成 `capital_account` 七列，S2 让下单门禁改读 `account.rules`，但**新建账户的规则没人写**——所有新户都落到数据库默认值，且存量账户被回填成 `{main}` 后没有批量放开入口。本片补「规则从哪来」的写路径和发布后放开入口，无新迁移。

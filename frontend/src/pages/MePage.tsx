@@ -11,7 +11,6 @@ import {
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 
-import { DepositButton } from "@/components/capital/deposit-dialog";
 import { Badge } from "@/components/ui/badge";
 import {
   Card,
@@ -111,18 +110,15 @@ function EntryCard({
   );
 }
 
-/** 本金池卡：余额 + 加钱（模拟入账）——加钱不再埋进 /capital 两跳。 */
+/** 本金池卡：余额 + 明细入口（item 281 起不再提供「加钱」）。 */
 function CapitalPoolCard({ pool }: { pool?: CapitalPool }) {
   return (
     <Card className="h-full">
       <CardHeader>
-        <div className="flex items-center justify-between gap-2">
-          <CardTitle className="flex items-center gap-2 text-sm font-medium">
-            <Coins className="size-4" />
-            本金池
-          </CardTitle>
-          <DepositButton variant="ghost" className="h-7 px-2 text-xs" />
-        </div>
+        <CardTitle className="flex items-center gap-2 text-sm font-medium">
+          <Coins className="size-4" />
+          本金池
+        </CardTitle>
       </CardHeader>
       <CardContent className="space-y-2">
         <Stat
