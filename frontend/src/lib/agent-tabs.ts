@@ -9,6 +9,7 @@
 export const AGENT_TABS = [
   { value: "overview", label: "概览" },
   { value: "dynamic", label: "动态" },
+  { value: "subscription", label: "订阅" },
   { value: "tools", label: "工具" },
   { value: "memory", label: "记忆" },
   { value: "tasks", label: "任务" },
@@ -48,7 +49,6 @@ const LEGACY_AGENT_TABS: Record<string, LegacyAgentTab> = {
   actions: { tab: "dynamic" },
   notes: { tab: "dynamic", filter: "all" },
   calendar: { tab: "dynamic", view: "calendar" },
-  subscription: { tab: "overview", openSettings: true },
   manage: { tab: "overview", openSettings: true },
 };
 

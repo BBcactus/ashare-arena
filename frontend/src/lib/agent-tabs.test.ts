@@ -17,15 +17,16 @@ import {
   resolveDynamicView,
 } from "./agent-tabs.ts";
 
-test("内容 tab = 概览 / 动态 / 工具 / 记忆 / 任务 / 产出", () => {
+test("内容 tab 包含订阅并位于动态之后", () => {
   assert.deepEqual(
     AGENT_TABS.map((tab) => tab.value),
-    ["overview", "dynamic", "tools", "memory", "tasks", "outputs"]
+    ["overview", "dynamic", "subscription", "tools", "memory", "tasks", "outputs"]
   );
 });
 
 test("新 tab 原样返回，缺省/未知回概览", () => {
   assert.equal(resolveAgentTab("dynamic"), "dynamic");
+  assert.equal(resolveAgentTab("subscription"), "subscription");
   assert.equal(resolveAgentTab("tools"), "tools");
   assert.equal(resolveAgentTab("memory"), "memory");
   assert.equal(resolveAgentTab("tasks"), "tasks");
@@ -58,11 +59,8 @@ test("旧日历落到 dynamic 的月历视图", () => {
   assert.equal(resolveDynamicView("nope"), "list");
 });
 
-test("订阅 / 管理落到概览并打开设置抽屉", () => {
-  assert.deepEqual(legacyAgentTabRedirect("subscription"), {
-    tab: "overview",
-    openSettings: true,
-  });
+test("订阅直达新 tab，管理仍落到概览设置", () => {
+  assert.equal(legacyAgentTabRedirect("subscription"), null);
   assert.deepEqual(legacyAgentTabRedirect("manage"), {
     tab: "overview",
     openSettings: true,
