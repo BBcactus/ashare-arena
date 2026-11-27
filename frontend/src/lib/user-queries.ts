@@ -424,6 +424,36 @@ export function useMarkDmRead() {
   });
 }
 
+export interface MyAgentTool {
+  name: string;
+  description: string;
+  capability: string;
+  visible: boolean;
+}
+
+export interface MyAgentTools {
+  agent_id: number;
+  role: string;
+  trading_enabled: boolean;
+  capabilities: string[];
+  capabilities_source: "agent" | "role";
+  strategy_config_granted: boolean;
+  counts: { registered: number; visible: number; hidden: number };
+  tools: MyAgentTool[];
+}
+
+/** 属主只读工具清单；可见性由后端判定，本页不提供能力写入口。 */
+export function useMyAgentTools(agentId: number | null) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "tools"],
+    queryFn: () => apiGet<MyAgentTools>(`/my/agents/${agentId}/tools`),
+    enabled: Boolean(token) && agentId != null,
+    retry: false,
+    staleTime: 15_000,
+  });
+}
+
 /** 可订阅事件类型（后端按 `EVENT_SEVERITY` 顺序给全量，别在前端另抄一份）。 */
 export interface SubscriptionEventType {
   type: string;

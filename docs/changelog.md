@@ -19,6 +19,11 @@ code_anchor: []
 - `shared/events/application/subscription.py`：`GROUP_LABELS` 补 `room=群聊`/`budget=成本`；`available_event_types()` 每项加 `origin`/`default`；新增 `with_covered_by(types, patterns)` 后端算 `covered_by`（前端不再复刻 match_type）；`GetAgentSubscription` 与管理端 `GET /agents/{id}/subscriptions` 都补 `covered_by`。
 - 前端 `event-catalog.ts`：`budget.exceeded` group Agent→成本、`room.digest` group 人→群聊（对齐后端分组）。
 - 验证：`pytest tests/test_agent_subscription.py tests/test_labels_inventory.py -q` → 50 passed 1 skipped；`ruff check app tests` → All checks passed；`check_docs` 0/0；无迁移（alembic 仍单头 20261245）。
+### ✅ 已落地：listener 运行包 bump 0.7.2（item 273 收尾，2026-11-28）
+
+- 背景：item 273 的 S1（11 段 system）/S2a/S2b（配置/资金事件）/S3（增量块）/S4（silent）全部合入 `develop`，但 listener 跑的是**冻结安装包 0.7.1**（`~/.arena/listener/agent-3/pkg/0.7.1`），不含这些改动——owner 实测新会话还是旧 prompt 结构。bump `__version__` 到 0.7.2 让 `/api/v1/listener/package` 用当前仓库代码重打包，安装脚本据此重装。
+- **改动**：仅 `backend/app/agent/listener/__init__.py` 的 `__version__ = "0.7.2"`。bundle.py 是 import 闭包打包（item 233），prompt/daemon/session_reuse 的改动自动进包。
+- **验证**：`GET /api/v1/listener/version` 返回 0.7.2；重装后 `GET /api/v1/listener/status` 的 `missing_capabilities=[]`、`online=true`。
 
 ### ✅ 已落地：user_prompt 增量块（event_delta + market_stream + owner_notes 哈希门控）（item 273 S3，2026-11-28）
 

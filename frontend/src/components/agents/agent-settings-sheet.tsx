@@ -1,10 +1,4 @@
-/**
- * 页头齿轮抽屉：订阅、接入、边界、危险操作从内容 tab 里搬到这里。
- *
- * 内容 tab 只回答「它现在怎么样」；改设置是低频动作，抽屉里做完就关。
- * 表单仍用原来的 AgentConnectCard / AgentSubscriptionPanel，不复制一份，
- * 避免两个入口写出两套口径。
- */
+/** 页头齿轮抽屉：运行配置、接入与危险操作。 */
 import {
   Link2,
   Pause,
@@ -18,7 +12,6 @@ import {
 import { useEffect, useState } from "react";
 
 import { AgentConnectCard } from "@/components/agents/agent-connect-card";
-import { AgentSubscriptionPanel } from "@/components/agents/agent-subscription-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -81,7 +74,7 @@ export function AgentSettingsSheet({
             {agent.name} · 设置
           </SheetTitle>
           <SheetDescription className="sr-only">
-            启停用、边界、订阅、接入与危险操作
+            启停用、自动执行、会话复用、总仓、下单额度、边界与改名字、接入与危险操作
           </SheetDescription>
         </SheetHeader>
 
@@ -143,8 +136,6 @@ export function AgentSettingsSheet({
               <AcpReuseToggle agent={agent} />
             </CardContent>
           </Card>
-
-          <AgentSubscriptionPanel agentId={agent.agent_id} />
 
           <AgentConnectCard
             agentId={agent.agent_id}
