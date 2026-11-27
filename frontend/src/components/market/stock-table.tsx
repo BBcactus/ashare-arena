@@ -19,10 +19,84 @@ import {
 } from "@/lib/format";
 import { Pagination } from "@/components/ui/pagination";
 import { useMarketSearch, useRanking } from "@/lib/queries";
-import type { RankingSort } from "@/lib/types";
+import type { RankingItem, RankingSort } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { MobileDataCards } from "./mobile-data-cards";
+
 import { EmptyState, ErrorState, TableSkeleton } from "./data-state";
+
+type StockRow = Pick<RankingItem, "code" | "name" | "volume" | "amount" | "turnover_rate"> & {
+  price: string | number | null;
+  change_pct: string | number | null;
+};
+
+function StockRows({ items, onSelect }: { items: StockRow[]; onSelect: (code: string) => void }) {
+  return (
+    <>
+      <MobileDataCards
+        onSelect={onSelect}
+        rows={items.map((item) => ({
+          code: item.code,
+          title: item.name,
+          fields: [
+            { label: "现价", value: formatPrice(item.price), className: changeClass(item.change_pct) },
+            { label: "涨跌幅", value: formatRatioPct(item.change_pct), className: changeClass(item.change_pct) },
+            { label: "成交量", value: formatLots(item.volume) },
+            { label: "成交额", value: formatAmount(item.amount) },
+            { label: "换手率", value: formatRatioPct(item.turnover_rate, 2, false) },
+          ],
+        }))}
+      />
+      <div className="hidden sm:block">
+        <Table className="min-w-[560px] md:min-w-[720px]">
+          <TableHeader>
+            <TableRow>
+              <TableHead>代码</TableHead>
+              <TableHead>名称</TableHead>
+              <TableHead className="text-right tabular-nums">现价</TableHead>
+              <TableHead className="text-right tabular-nums">涨跌幅</TableHead>
+              <TableHead className="hidden text-right tabular-nums md:table-cell">成交量</TableHead>
+              <TableHead className="text-right tabular-nums">成交额</TableHead>
+              <TableHead className="text-right tabular-nums">换手率</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {items.map((item) => (
+              <TableRow
+                key={item.code}
+                className="cursor-pointer"
+                onClick={() => onSelect(item.code)}
+              >
+                <TableCell className="font-mono text-xs">{item.code}</TableCell>
+                <TableCell className="whitespace-nowrap">{item.name}</TableCell>
+                <TableCell
+                  className={cn("text-right tabular-nums", changeClass(item.change_pct))}
+                >
+                  {formatPrice(item.price)}
+                </TableCell>
+                <TableCell
+                  className={cn("text-right tabular-nums", changeClass(item.change_pct))}
+                >
+                  {formatRatioPct(item.change_pct)}
+                </TableCell>
+                <TableCell className="hidden text-right tabular-nums md:table-cell">
+                  {formatLots(item.volume)}
+                </TableCell>
+                <TableCell className="text-right tabular-nums">
+                  {formatAmount(item.amount)}
+                </TableCell>
+                <TableCell className="text-right tabular-nums">
+                  {formatRatioPct(item.turnover_rate, 2, false)}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </div>
+    </>
+  );
+}
 
 const SORT_OPTIONS: { value: RankingSort; label: string }[] = [
   { value: "change_pct", label: "涨跌幅" },
@@ -123,50 +197,7 @@ export function StockTable({
             )}
           </div>
           <div className="min-h-0 flex-1 overflow-auto">
-            <Table className="min-w-[560px] md:min-w-[720px]">
-              <TableHeader>
-                <TableRow>
-                  <TableHead>代码</TableHead>
-                  <TableHead>名称</TableHead>
-                  <TableHead className="text-right tabular-nums">现价</TableHead>
-                  <TableHead className="text-right tabular-nums">涨跌幅</TableHead>
-                  <TableHead className="hidden text-right tabular-nums md:table-cell">成交量</TableHead>
-                  <TableHead className="text-right tabular-nums">成交额</TableHead>
-                  <TableHead className="text-right tabular-nums">换手率</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {searchItems.map((item) => (
-                  <TableRow
-                    key={item.code}
-                    className="cursor-pointer"
-                    onClick={() => onSelect(item.code)}
-                  >
-                    <TableCell className="font-mono text-xs">{item.code}</TableCell>
-                    <TableCell className="whitespace-nowrap">{item.name}</TableCell>
-                    <TableCell
-                      className={cn("text-right tabular-nums", changeClass(item.change_pct))}
-                    >
-                      {formatPrice(item.price)}
-                    </TableCell>
-                    <TableCell
-                      className={cn("text-right tabular-nums", changeClass(item.change_pct))}
-                    >
-                      {formatRatioPct(item.change_pct)}
-                    </TableCell>
-                    <TableCell className="hidden text-right tabular-nums md:table-cell">
-                      {formatLots(item.volume)}
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums">
-                      {formatAmount(item.amount)}
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums">
-                      {formatRatioPct(item.turnover_rate, 2, false)}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
+            <StockRows items={searchItems} onSelect={onSelect} />
           </div>
         </div>
       );
@@ -191,60 +222,7 @@ export function StockTable({
             <p className="mb-2 text-xs text-muted-foreground">{result.gap}</p>
           ) : null}
           <div className="min-h-0 flex-1 overflow-auto">
-          <Table className="min-w-[560px] md:min-w-[720px]">
-            <TableHeader>
-              <TableRow>
-                <TableHead>代码</TableHead>
-                <TableHead>名称</TableHead>
-                <TableHead className="text-right tabular-nums">现价</TableHead>
-                <TableHead className="text-right tabular-nums">涨跌幅</TableHead>
-                <TableHead className="hidden text-right tabular-nums md:table-cell">成交量</TableHead>
-                <TableHead className="text-right tabular-nums">成交额</TableHead>
-                <TableHead className="text-right tabular-nums">换手率</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {items.map((item) => (
-                <TableRow
-                  key={item.code}
-                  className="cursor-pointer"
-                  onClick={() => onSelect(item.code)}
-                >
-                  <TableCell className="font-mono text-xs">
-                    {item.code}
-                  </TableCell>
-                  <TableCell className="whitespace-nowrap">
-                    {item.name}
-                  </TableCell>
-                  <TableCell
-                    className={cn(
-                      "text-right tabular-nums",
-                      changeClass(item.change_pct)
-                    )}
-                  >
-                    {formatPrice(item.price)}
-                  </TableCell>
-                  <TableCell
-                    className={cn(
-                      "text-right tabular-nums",
-                      changeClass(item.change_pct)
-                    )}
-                  >
-                    {formatRatioPct(item.change_pct)}
-                  </TableCell>
-                  <TableCell className="hidden text-right tabular-nums md:table-cell">
-                    {formatLots(item.volume)}
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums">
-                    {formatAmount(item.amount)}
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums">
-                    {formatRatioPct(item.turnover_rate, 2, false)}
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+            <StockRows items={items} onSelect={onSelect} />
           </div>
           <Pagination
             className="mt-2 shrink-0"

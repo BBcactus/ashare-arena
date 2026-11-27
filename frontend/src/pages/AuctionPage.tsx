@@ -1,5 +1,6 @@
+import { MobileDataCards } from "@/components/market/mobile-data-cards";
 import { PageHeader } from "@/components/layout/page-header";
-import { EmptyState, ErrorState } from "@/components/market/data-state";
+import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { useEffect, useState } from "react"
 import { useNavigate, useSearchParams } from "react-router-dom"
 
@@ -90,7 +91,12 @@ export function AuctionPage() {
     );
   const fact = data?.fact
   const summary = fact?.summary
-  const rows = fact?.items ?? []
+  const rows = (fact?.items ?? []).map((row, index) => ({
+    ...row,
+    rank: ((fact?.pagination?.page ?? 1) - 1) * (fact?.pagination?.page_size ?? pageSize) + index + 1,
+    pct: row.change_pct == null ? null : Number(row.change_pct),
+  }))
+  const selectStock = (code: string) => navigate("/market/stock/" + code)
   const counts = (summary?.counts ?? {}) as Partial<Record<BucketKey, number>>
 
   return (
@@ -213,61 +219,74 @@ export function AuctionPage() {
         </CardHeader>
         <CardContent>
           {isLoading ? (
-            <Skeleton className="h-64 w-full" />
+            <TableSkeleton rows={8} />
           ) : rows.length === 0 ? (
             <EmptyState message="暂无竞价数据" />
           ) : (
-            <div className="overflow-x-auto">
-              <Table className="min-w-[720px]">
-                <TableHeader>
-                  <TableRow>
-                    <TableHead className="w-14">#</TableHead>
-                    <TableHead>股票</TableHead>
-                    <TableHead className="text-right tabular-nums">竞价涨跌</TableHead>
-                    <TableHead className="text-right tabular-nums">竞价价</TableHead>
-                    <TableHead className="text-right tabular-nums">竞价额</TableHead>
-                    <TableHead className="text-right tabular-nums">占昨额%</TableHead>
-                    <TableHead className="text-right tabular-nums">涨停价</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {rows.map((row, index) => {
-                    const rank =
-                      ((fact?.pagination?.page ?? 1) - 1) * (fact?.pagination?.page_size ?? pageSize) +
-                      index +
-                      1
-                    const pct = row.change_pct == null ? null : Number(row.change_pct)
-                    return (
-                      <TableRow
-                        key={row.code}
-                        className="cursor-pointer"
-                        onClick={() => navigate(`/market/stock/${row.code}`)}
-                      >
-                        <TableCell className="tabular-nums text-muted-foreground">{rank}</TableCell>
-                        <TableCell>
-                          <div className="flex items-center gap-1.5">
-                            <span>{row.name ?? row.code}</span>
-                            {row.is_limit && <Badge>竞价涨停</Badge>}
-                          </div>
-                          <div className="tabular-nums text-[11px] text-muted-foreground">{row.code}</div>
-                        </TableCell>
-                        <TableCell className={`tabular-nums text-right ${changeClass(pct)}`}>
-                          {formatRatioPct(row.change_pct, 2)}
-                        </TableCell>
-                        <TableCell className="tabular-nums text-right">{formatPrice(row.auction_price)}</TableCell>
-                        <TableCell className="tabular-nums text-right">{formatAmount(row.auction_amount)}</TableCell>
-                        <TableCell className="tabular-nums text-right text-muted-foreground">
-                          {formatRatioPct(row.match_ratio, 1, false)}
-                        </TableCell>
-                        <TableCell className="tabular-nums text-right text-muted-foreground">
-                          {formatPrice(row.limit_up)}
-                        </TableCell>
-                      </TableRow>
-                    )
-                  })}
-                </TableBody>
-              </Table>
-            </div>
+            <>
+              <MobileDataCards
+                onSelect={selectStock}
+                rows={rows.map((row) => ({
+                  code: row.code,
+                  title: <>{row.name ?? row.code}{row.is_limit && <Badge>竞价涨停</Badge>}</>,
+                  fields: [
+                    { label: "排名", value: row.rank, className: "text-muted-foreground" },
+                    { label: "竞价涨跌", value: formatRatioPct(row.change_pct, 2), className: changeClass(row.pct) },
+                    { label: "竞价价", value: formatPrice(row.auction_price) },
+                    { label: "竞价额", value: formatAmount(row.auction_amount) },
+                    { label: "占昨额%", value: formatRatioPct(row.match_ratio, 1, false), className: "text-muted-foreground" },
+                    { label: "涨停价", value: formatPrice(row.limit_up), className: "text-muted-foreground" },
+                  ],
+                }))}
+              />
+              <div className="hidden overflow-x-auto sm:block">
+                <Table className="min-w-[720px]">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead className="w-14">#</TableHead>
+                      <TableHead>股票</TableHead>
+                      <TableHead className="text-right tabular-nums">竞价涨跌</TableHead>
+                      <TableHead className="text-right tabular-nums">竞价价</TableHead>
+                      <TableHead className="text-right tabular-nums">竞价额</TableHead>
+                      <TableHead className="text-right tabular-nums">占昨额%</TableHead>
+                      <TableHead className="text-right tabular-nums">涨停价</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {rows.map((row) => {
+                      const { rank, pct } = row
+                      return (
+                        <TableRow
+                          key={row.code}
+                          className="cursor-pointer"
+                          onClick={() => selectStock(row.code)}
+                        >
+                          <TableCell className="tabular-nums text-muted-foreground">{rank}</TableCell>
+                          <TableCell>
+                            <div className="flex items-center gap-1.5">
+                              <span>{row.name ?? row.code}</span>
+                              {row.is_limit && <Badge>竞价涨停</Badge>}
+                            </div>
+                            <div className="tabular-nums text-[11px] text-muted-foreground">{row.code}</div>
+                          </TableCell>
+                          <TableCell className={`tabular-nums text-right ${changeClass(pct)}`}>
+                            {formatRatioPct(row.change_pct, 2)}
+                          </TableCell>
+                          <TableCell className="tabular-nums text-right">{formatPrice(row.auction_price)}</TableCell>
+                          <TableCell className="tabular-nums text-right">{formatAmount(row.auction_amount)}</TableCell>
+                          <TableCell className="tabular-nums text-right text-muted-foreground">
+                            {formatRatioPct(row.match_ratio, 1, false)}
+                          </TableCell>
+                          <TableCell className="tabular-nums text-right text-muted-foreground">
+                            {formatPrice(row.limit_up)}
+                          </TableCell>
+                        </TableRow>
+                      )
+                    })}
+                  </TableBody>
+                </Table>
+              </div>
+            </>
           )}
           <Pagination
             className="mt-2"
