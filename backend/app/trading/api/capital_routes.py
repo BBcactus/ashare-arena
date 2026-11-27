@@ -205,7 +205,16 @@ async def my_deposit_capital(user: UserDep, request: Request, body: DepositBody)
       （`duplicate=true`），不会加两次；
     - 身份只认用户 JWT：apikey（agent）一律 403；body 里的 `principal_id`
       与登录身份不一致一律 403（只做越权断言，不参与取身份）。
+
+    item 281 起**默认停用**（`CAPITAL_DEPOSIT_ENABLED=False`）：本金池不允许用户主动
+    加钱，一律 403 `capital.deposit_disabled`；路由与用例保留，便于以后接 admin 申请流
+    或恢复自助入账（改配置即可，不用改代码）。
     """
+    if not settings.capital_deposit_enabled:
+        raise Forbidden(
+            "模拟入账已停用：本金池额度固定，不再支持自行加钱",
+            code="capital.deposit_disabled",
+        )
     if body.principal_id is not None and body.principal_id != user.principal_id:
         raise Forbidden("只能给自己的本金池模拟入账", code="capital.not_owner")
     idempotency_key = (

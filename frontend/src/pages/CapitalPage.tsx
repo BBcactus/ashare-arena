@@ -3,7 +3,6 @@ import { useState } from "react";
 import { ArrowDownToLine, ArrowUpFromLine, Plus, Wallet } from "lucide-react";
 import { Link } from "react-router-dom";
 
-import { DepositButton } from "@/components/capital/deposit-dialog";
 import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -174,22 +173,17 @@ export function CapitalPage() {
         title={<>我的本金</>}
         back={{ to: "/me", label: "返回我的" }}
         actions={
-          <>
-            <div className="flex items-center gap-2">
-              <DepositButton />
-              <Button
-                size="sm"
-                onClick={() => {
-                  setError("");
-                  setCreateOpen(true);
-                }}
-                disabled={atAccountLimit || createMax <= 0}
-              >
-                <Plus />
-                新建账户
-              </Button>
-            </div>
-          </>
+          <Button
+            size="sm"
+            onClick={() => {
+              setError("");
+              setCreateOpen(true);
+            }}
+            disabled={atAccountLimit || createMax <= 0}
+          >
+            <Plus />
+            新建账户
+          </Button>
         }
       />
 

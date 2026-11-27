@@ -26,13 +26,12 @@ sheet  skeleton  sonner  switch  table  tabs  textarea  tooltip
 其中三个不是 shadcn 原件而是本地封装，别去找上游文档：`copy-button.tsx`（复制到剪贴板 + toast）、
 `search-input.tsx`（带清除按钮的搜索框，S6 统一）、`segmented-control.tsx`（分段控件，S6 统一）。
 
-**Toast / Snackbar 已有**：`components/ui/sonner.tsx` 封装 sonner，`main.tsx:26` 已挂载 `<Toaster />`。当前 4 个使用文件（路径相对 `frontend/src/`，行号指反馈调用，2026-11-27 复核未变）：
+**Toast / Snackbar 已有**：`components/ui/sonner.tsx` 封装 sonner，`main.tsx:26` 已挂载 `<Toaster />`。当前 3 个使用文件（路径相对 `frontend/src/`，行号指反馈调用，2026-11-27 复核）：
 
 | 文件 | 用途 |
 |---|---|
 | `components/agents/agent-connect-card.tsx:130` | 复制成功 |
 | `components/agents/agent-connect-dialog.tsx:95` | 加入群聊成功 |
-| `components/capital/deposit-dialog.tsx:78,82` | 已入账的幂等结果（`toast.info`）与新入账成功 |
 | `components/chat/dm-view.tsx:101` | 会话切换成功；指令拒绝、执行失败和不支持的指令使用内联 `ErrorState` |
 
 **反馈约定**：成功反馈 → sonner toast；错误反馈 → 内联 `ErrorState`（`components/market/data-state.tsx`，`role="alert"`、`text-destructive`，紧凑场景用 `inline`）。同一操作的同一结果只显示一种反馈，不同时弹 toast 和内联提示；失败分支不调用 `toast.error`。
@@ -120,9 +119,9 @@ sheet  skeleton  sonner  switch  table  tabs  textarea  tooltip
 | size | 一律 `sm` |
 | 弹窗提交 | 见 §6.3 |
 
-**`<Plus />` 现状（19 处 / 15 个文件，2026-11-27 复核）**——除上表 10 处工具栏按钮外，其余 9 处是「添加」类操作，同样不写 `className`：
+**`<Plus />` 现状（18 处 / 16 个文件，2026-11-27 复核）**——含上表 10 处工具栏按钮；余下为「添加」类操作，同样不写 `className`：
 
-`components/agent-create-dialog.tsx:291`、`components/agents/agent-connect-dialog.tsx:144`、`components/agents/agent-subscription-panel.tsx:376`、`components/calendar/owner-entry-dialog.tsx:66`、`components/capital/deposit-dialog.tsx:100`、`components/chat/conversation-list.tsx:249`、`components/chat/identity-rail.tsx:149`、`components/watchlist/add-watch-form.tsx:242,332`、`components/agents/outputs-tab.tsx:188`、`pages/admin/AdminAccountsPage.tsx:176`、`pages/admin/AdminAdminsPage.tsx:234`、`pages/admin/AdminContestsPage.tsx:220`、`pages/admin/AdminStrategyPage.tsx:882,1006`、`pages/admin/AdminUsersPage.tsx:163`、`pages/CapitalPage.tsx:188`、`pages/PlaybooksPage.tsx:200`、`pages/RolesPage.tsx:202`。
+`components/agent-create-dialog.tsx:291`、`components/agents/agent-connect-dialog.tsx:144`、`components/agents/agent-subscription-panel.tsx:376`、`components/calendar/owner-entry-dialog.tsx:66`、`components/chat/conversation-list.tsx:249`、`components/chat/identity-rail.tsx:149`、`components/watchlist/add-watch-form.tsx:242,332`、`components/agents/outputs-tab.tsx:188`、`pages/admin/AdminAccountsPage.tsx:176`、`pages/admin/AdminAdminsPage.tsx:234`、`pages/admin/AdminContestsPage.tsx:220`、`pages/admin/AdminStrategyPage.tsx:882,1006`、`pages/admin/AdminUsersPage.tsx:163`、`pages/CapitalPage.tsx:188`、`pages/PlaybooksPage.tsx:200`、`pages/RolesPage.tsx:202`。
 
 ### 3.3 迁移状态：已完成（S6）
 
