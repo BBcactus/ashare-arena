@@ -1,5 +1,6 @@
 import { PageHeader } from "@/components/layout/page-header";
-import { EmptyState, ErrorState } from "@/components/market/data-state";
+import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
+import { MobileDataCards } from "@/components/market/mobile-data-cards";
 import { useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { ChevronLeft, ChevronRight } from "lucide-react";
@@ -9,7 +10,6 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
   TableBody,
@@ -65,13 +65,30 @@ function PoolList({
   extraValue: (row: PoolFact["stocks"][number]) => string;
 }) {
   const navigate = useNavigate();
-  if (isLoading && !data) return <Skeleton className="h-64 w-full" />;
+  const selectStock = (code: string) => navigate(`/market/stock/${code}`);
+  if (isLoading && !data) return <TableSkeleton rows={8} />;
   const rows = data?.stocks ?? [];
   if (rows.length === 0) {
     return <EmptyState message={empty} />;
   }
   return (
     <div className="min-h-0 flex-1 overflow-auto">
+      <MobileDataCards
+        onSelect={selectStock}
+        rows={rows.map((row) => ({
+          code: row.code,
+          title: row.name,
+          fields: [
+            { label: "代码", value: row.code },
+            { label: "名称", value: row.name },
+            { label: "现价", value: formatPrice(row.price) },
+            { label: "涨跌幅", value: formatRatioPct(row.change_pct, 2), className: changeClass(row.change_pct) },
+            { label: extraLabel, value: extraValue(row) },
+            { label: "行业", value: row.sector ?? "—" },
+          ],
+        }))}
+      />
+      <div className="hidden sm:block">
       <Table className="min-w-[640px]">
         <TableHeader className="sticky top-0 z-10 bg-card">
           <TableRow>
@@ -88,7 +105,7 @@ function PoolList({
             <TableRow
               key={row.code}
               className="cursor-pointer"
-              onClick={() => navigate(`/market/stock/${row.code}`)}
+              onClick={() => selectStock(row.code)}
             >
               <TableCell className="tabular-nums text-xs text-muted-foreground">{row.code}</TableCell>
               <TableCell className="text-xs font-medium">{row.name}</TableCell>
@@ -104,6 +121,7 @@ function PoolList({
           ))}
         </TableBody>
       </Table>
+      </div>
     </div>
   );
 }
