@@ -1202,10 +1202,20 @@ class Listener:
             resumes_used = 0
         resume_budget = max(0, claim_resumes - resumes_used)
 
-        ctx, event_delta, rebuild_key = await self._context(item)
+        # owner 笔记先读：续用轮的 owner_notes 段靠它的哈希做门控（item 273-S3），
+        # 哈希要在构造 `WakeContext` 之前算好。
         owner_notes = ""
         if self.config.notes_path and self.config.notes_path.exists():
             owner_notes = self.config.notes_path.read_text(encoding="utf-8")
+        notes_hash = (
+            hashlib.sha256(owner_notes.encode("utf-8")).hexdigest()[:12]
+            if owner_notes.strip()
+            else ""
+        )
+        ctx, event_delta, rebuild_key = await self._context(item)
+        # 笔记哈希跟着本轮上下文走：续用轮拿它与上一会话记录里的值比，相同就省略
+        # owner_notes 段（笔记没变，会话里已经有了）。
+        ctx = replace(ctx, notes_hash=notes_hash)
 
         env = {
             "ARENA_BASE_URL": self.config.base_url,
@@ -1408,6 +1418,9 @@ class Listener:
         # 本轮是不是「轮换轮」：命中后旧记录归档、清键、按新开会话走，first prompt 带交接摘要
         rotation: SessionRecord | None = None
         rotation_reason = ""
+        # 上一会话记录的 owner 笔记哈希（item 273-S3）：与当前哈希相同就省略
+        # owner_notes 段。空 = 没有可复用的记录（CLI 续用 / 新开会话）→ 按「必发」处理。
+        last_notes_hash = ""
         if use_acp:
             if not preset.resume:
                 acp_reuse_reason = "当前 CLI 不支持续用"
@@ -1466,6 +1479,7 @@ class Listener:
                         acp_total_tokens = record.total_tokens
                         acp_rotate_requested_at = record.rotate_requested_at
                         acp_rotate_reason = record.rotate_reason
+                        last_notes_hash = record.notes_hash
                 elif record_raw and enabled:
                     # 脏数据/上轮异常结束/显式窗口过期：清掉，别让下一轮再拿它试。
                     # 开关关着时保留记录（重新打开还能接上），与 /new 的清除语义分开。
@@ -1515,6 +1529,7 @@ class Listener:
                     owner_notes=owner_notes,
                     event_delta=event_delta,
                     memory_index=memory_index,
+                    last_notes_hash=last_notes_hash,
                 )
                 if (resumed_command or (use_acp and acp_reuse_id))
                 else []
@@ -1797,6 +1812,8 @@ class Listener:
                                 if resolved_channel != SYSTEM_CHANNEL_INLINE
                                 else ""
                             ),
+                            # 笔记哈希（item 273-S3）：下一轮笔记没变就省略 owner_notes 段。
+                            notes_hash=notes_hash,
                         )
                     ),
                     batch_id=batch_id,

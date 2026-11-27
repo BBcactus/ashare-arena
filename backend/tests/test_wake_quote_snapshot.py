@@ -20,8 +20,8 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from app.agent.listener.prompt import (
+    MARKET_STREAM_TITLE,
     QUOTE_SNAPSHOT_MAX_CHARS,
-    QUOTE_SNAPSHOT_TITLE,
     WakeContext,
     _quote_snapshot_lines,
     build_prompt,
@@ -153,8 +153,8 @@ def test_snapshot_does_not_enter_static_fingerprint() -> None:
 
     assert static_fingerprint(with_snapshot.static) == static_fingerprint(without.static)
     assert with_snapshot.static == without.static
-    assert QUOTE_SNAPSHOT_TITLE in with_snapshot.dynamic
-    assert QUOTE_SNAPSHOT_TITLE not in without.dynamic
+    assert MARKET_STREAM_TITLE in with_snapshot.dynamic
+    assert MARKET_STREAM_TITLE not in without.dynamic
 
 
 # -- 2. 有快照 → 五个事实都渲染出来，且很小 ---------------------------------
@@ -163,7 +163,7 @@ def test_snapshot_does_not_enter_static_fingerprint() -> None:
 def test_snapshot_renders_all_five_facts() -> None:
     prompt = build_prompt(_ctx(quote_snapshot=_payload()))
 
-    assert QUOTE_SNAPSHOT_TITLE in prompt
+    assert MARKET_STREAM_TITLE in prompt
     # 指数：点位 + 涨跌幅，且标明是上一交易日收盘（盘中日线本来就到不了今天）
     assert "上证指数 3421.56 +0.82%" in prompt
     assert "（11-26 收盘）" in prompt
@@ -199,7 +199,7 @@ def test_snapshot_rides_into_resume_prompt_too() -> None:
     sections = build_resume_sections(_ctx(quote_snapshot=_payload()))
     text = "\n".join(section.text for section in sections)
 
-    assert QUOTE_SNAPSHOT_TITLE in text
+    assert MARKET_STREAM_TITLE in text
 
 
 # -- 3. 数据缺失 → 带标记，不编造 -------------------------------------------
@@ -306,7 +306,7 @@ async def test_prompt_still_builds_when_snapshot_fails() -> None:
     prompt = build_prompt(_ctx(quote_snapshot=payload_or_none(result)))
 
     assert prompt  # 非空
-    assert QUOTE_SNAPSHOT_TITLE not in prompt
+    assert MARKET_STREAM_TITLE not in prompt
 
 
 @pytest.mark.asyncio

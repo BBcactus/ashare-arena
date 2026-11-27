@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：user_prompt 增量块（event_delta + market_stream + owner_notes 哈希门控）（item 273 S3，2026-11-28）
+
+- 背景：S1 冻结了 system 段、S4 给了「行情流可静默」，但 `user_prompt` 的动态段仍是「每轮全量重念」——`situation` 里塞着唤醒来源/触发事件/行情快照/事件计数/记忆索引/当次授权，其中只有「来源/时间/授权」每轮真变。本片把**增量**真正拆出来：`event_delta`（事件增量计数）、`market_stream`（行情流增量）、`owner_notes`（哈希门控），兑现「前缀缓存 + 增量」设计。**只动 `backend/app/agent/listener/{prompt,daemon}.py` + `acp/session_reuse.py`，无迁移 / 无新端点 / 无新事件枚举 / 不动 system 11 段。**
+- **`event_delta` 独立段**（`prompt.py` 的 `EVENT_DELTA_TITLE` + `_event_delta_text`）：把 `_event_hint` 从 `_situation` 拎成顶层 `## 事件增量`；`new <= 0` 的「自上次唤醒没有新事件」改为**整段省略**（不再无条件占一行），其余三态（拉取失败 / 重启无游标 / 有新增，含「至少 N 条」变体）内容不变。
+- **`market_stream` 独立段**（`MARKET_STREAM_TITLE` + `_market_stream_text`）：唤醒行情快照（原 `_quote_snapshot_lines`）拎成顶层 `## 本轮行情流（增量）`，`situation` 不再重复；无条目整段省略；仍受 `QUOTE_SNAPSHOT_MAX_CHARS=1024` 上限（超限截断 + warning 不变）。
+- **`owner_notes` 哈希门控**（`WakeContext.notes_hash` + `SessionRecord.notes_hash`）：`daemon` 在 `_context` 前算 notes 原文 `sha256[:12]`，`replace(ctx, notes_hash=...)` 下发；`build_resume_sections` 里与上一会话记录（`encode_record`/`decode_record` 新键 `"nh"`）相同才省略 owner_notes 段，全量轮 `build_prompt_sections` 必发；老记录/无笔记文件（任一侧空哈希）→ 按「必发」处理（宁多重发一次，不吞 owner 指令）。
+- **时间语境**（`_now_text`）：`situation` 的「现在」行在有 `ctx.session_label` 时追加市场时段（盘前 / 集合竞价 / 早盘 / 午休 / 午盘 / 收盘集合竞价 / 盘后 / 休市 / xx休市）；本片 listener 不额外打 `/market/session`（不依赖网络），没有语境只保留时间文本。
+- **二阶影响（已处理）**：①`tests/prompt_golden.json` 按 `test_agent_prompt_audit.CASES` 重生成——`event_delta` 从 `situation` 移出成独立段、`non_trader_research` 的「没有新事件」整段消失、`resume` 多出 `## 事件增量` 段；②`test_prompt_memory_cap.py` / `test_listener.py` / `test_memory_files.py` 的段序断言插 `event_delta`（`market_stream` 无快照时省略）；③`SessionRecord` 紧凑 JSON 约 120 → 140 字符，仍在服务端 200 字符上限内。
+- **测试**：新增 `test_prompt_memory_cap.py` 的 `test_event_delta_only_reports_event_count_and_entry`（三态 + 无新增整段省略）、`test_situation_no_longer_carries_event_delta`、`test_resume_skips_owner_notes_when_hash_unchanged` / `test_resume_sends_owner_notes_when_hash_differs`（3 组参数：老记录 / 笔记变了 / 无笔记文件）、`test_market_stream_section_renders_when_snapshot_present`；`test_wake_quote_snapshot.py` 标题常量改 `MARKET_STREAM_TITLE`。
+- **验证**（2026-11-28，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`，显式传主库 `DATABASE_URL`）：`pytest tests/ -q` → **3710 passed / 1 skipped**（既有 Windows ACL 用例）；`ruff check app tests` → **All checks passed**；`scripts/check_docs.py` → **0 error 0 warning**；`python -m scripts.check_changelog_monotonic` → **[OK]**；`alembic current` 仍单头 `20261245_promptsub01`（本片无迁移）。
+- **文档**：`docs/design/system-prompt-composition.md` §2.2 / §2.4 / §4.4 的 `situation`↔`market_stream` 分工同步（快照只在 `market_stream`），§8-S3 标记完成并附落地口径表。
+- **未做 / 注意**：`market_stream` 目前仍以「唤醒行情快照」为唯一数据源，尚未接 `market.*` / `proactive_glance` 事件流（设计里的第二条来源，留给后续）；`session_label` 的 daemon 侧填充（`/market/session`）也未接——本片只留字段与渲染，不引入网络依赖。
+
 ### ✅ 已落地：行情流静默（silent）行为收口（item 273 S4，2026-11-28）
 
 - 背景：`docs/design/system-prompt-composition.md` §6 定了「silent 不是第四种 outcome，复用 `noop`」，但 prompt 里没有一句直说「静默是常态」——`closing` 只列 noop 的定义，`market.watch_hit` 还要求「不成立就在 note 里记一笔假信号」，等于**强制产出**：行情流唤醒一轮，agent 会硬凑一条消息或一条 note。本片**只改文案**，零 schema / 零 API / 零枚举（`WakeOutcome` 仍是 acted/noop/blocked/partial）。

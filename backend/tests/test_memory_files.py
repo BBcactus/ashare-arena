@@ -439,6 +439,8 @@ def test_prompt_carries_index_only() -> None:
     text = "**记忆索引**（`MEMORY.md` 的小节；全文用 Read 打开）：\n- 交易风格：右侧"
     sections = build_prompt_sections(_wake_ctx(), memory_index=text)
     # item 273 S1：system 11 段在前（角色 / 打法也在 system），动态段 situation 最后。
+    # item 273 S3：事件增量是独立顶层段，跟在 situation 之后（这个 ctx 没有 event_delta
+    # 计数 → 只有「用 event_list 查」的入口行；没有行情快照 → market_stream 整段省略）。
     assert [section.key for section in sections] == [
         "platform",
         "who",
@@ -450,6 +452,7 @@ def test_prompt_carries_index_only() -> None:
         "config",
         "closing",
         "situation",
+        "event_delta",
     ]
     situation = next(section for section in sections if section.key == "situation")
     assert text in situation.text

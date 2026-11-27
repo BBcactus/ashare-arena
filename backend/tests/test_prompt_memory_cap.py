@@ -75,7 +75,8 @@ def test_prompt_has_no_memory_or_recent_sections() -> None:
     )
 
     # item 273 S1：system 11 段（platform → … → closing）在前，动态段 situation →
-    # owner_notes 在后（owner / competition 是条件段，这个 ctx 没有环境快照）。
+    # event_delta → owner_notes 在后（owner / competition 是条件段，这个 ctx 没有环境
+    # 快照；market_stream 没有行情快照也整段省略）。
     assert [section.key for section in sections] == [
         "platform",
         "who",
@@ -87,6 +88,7 @@ def test_prompt_has_no_memory_or_recent_sections() -> None:
         "config",
         "closing",
         "situation",
+        "event_delta",
         "owner_notes",
     ]
     assert "## 四、上次你留了什么" not in prompt
@@ -94,49 +96,54 @@ def test_prompt_has_no_memory_or_recent_sections() -> None:
     assert "desk+note" not in {section.source for section in sections}
 
 
-def test_situation_only_reports_event_count_and_entry() -> None:
-    """只给计数与入口，不贴事件内容；顶到窗口说「至少」，拉不到时说入口不说 0 条。"""
-    situation = _by_key(build_prompt_sections(_ctx(), event_delta=_delta(2)))[
-        "situation"
-    ].text
-    assert "自上次唤醒新增 2 条事件，用 `event_list` 查" in situation
+def _event_delta_text_of(**kwargs) -> str:
+    """取出 `event_delta` 段正文；没有这段（窗口里没有新增）返回空串。"""
+    section = _by_key(build_prompt_sections(_ctx(), **kwargs)).get("event_delta")
+    return section.text if section is not None else ""
 
-    at_window = _by_key(
-        build_prompt_sections(
-            _ctx(), event_delta=_delta(EVENT_INCREMENT_WINDOW)
-        )
-    )["situation"].text
+
+def test_event_delta_only_reports_event_count_and_entry() -> None:
+    """只给计数与入口，不贴事件内容；顶到窗口说「至少」，拉不到时说入口不说 0 条。
+
+    item 273-S3 起这一段是独立顶层段（`## 事件增量`），不再折在 situation 里。
+    """
+    assert "自上次唤醒新增 2 条事件，用 `event_list` 查" in _event_delta_text_of(
+        event_delta=_delta(2)
+    )
+
+    at_window = _event_delta_text_of(event_delta=_delta(EVENT_INCREMENT_WINDOW))
     assert "自上次唤醒新增至少 10 条事件" in at_window
 
     # 窗口顶到 10 条、但只有 2 条是上次唤醒后新增：只说「至少 2 条」，不说 10 条。
-    partly_old = _by_key(
-        build_prompt_sections(_ctx(), event_delta=_delta(2, window=10))
-    )["situation"].text
+    partly_old = _event_delta_text_of(event_delta=_delta(2, window=10))
     assert "自上次唤醒新增至少 2 条事件" in partly_old
     assert "新增 10 条" not in partly_old
 
-    # 窗口里全是旧事件：没有新增就是没有，别拿历史冒充。
-    stale = _by_key(
-        build_prompt_sections(_ctx(), event_delta=_delta(0, window=10))
-    )["situation"].text
-    assert "自上次唤醒没有新事件" in stale
-
-    empty = _by_key(build_prompt_sections(_ctx(), event_delta=_delta(0)))["situation"].text
-    assert "自上次唤醒没有新事件" in empty
+    # 窗口里全是旧事件 / 空窗口：没有新增就是没有，整段省略（不写「没有新事件」占行）。
+    assert _event_delta_text_of(event_delta=_delta(0, window=10)) == ""
+    assert _event_delta_text_of(event_delta=_delta(0)) == ""
 
     # listener 刚起、没有游标：只说入口，不把窗口条数说成新增。
-    cold = _by_key(
-        build_prompt_sections(
-            _ctx(), event_delta=_delta(0, window=6, since_last_wake=False)
-        )
-    )["situation"].text
+    cold = _event_delta_text_of(
+        event_delta=_delta(0, window=6, since_last_wake=False)
+    )
     assert "事件增量用 `event_list` 查" in cold
     assert "重启后第一轮" in cold
     assert "新增" not in cold
 
-    unknown = _by_key(build_prompt_sections(_ctx(), event_delta=None))["situation"].text
+    unknown = _event_delta_text_of(event_delta=None)
     assert "事件增量用 `event_list` 查" in unknown
     assert "自上次唤醒新增 0 条" not in unknown
+
+
+def test_situation_no_longer_carries_event_delta() -> None:
+    """事件增量与行情流都从 situation 里搬走：这一段只说来源/触发/会话号/授权。"""
+    situation = _by_key(build_prompt_sections(_ctx(), event_delta=_delta(2)))[
+        "situation"
+    ].text
+    assert "事件增量" not in situation
+    assert "自上次唤醒新增" not in situation
+    assert "行情" not in situation
 
 
 def test_resume_prompt_also_carries_event_hint() -> None:
@@ -146,6 +153,62 @@ def test_resume_prompt_also_carries_event_hint() -> None:
     assert "自上次唤醒新增 3 条事件" in resume
     assert "## 四、上次你留了什么" not in resume
     assert "## 最近事件" not in resume
+
+
+OWNER = "不追高，单票不超过 15%。"
+
+
+def _resume_keys(*, notes_hash: str = "", last_notes_hash: str = "") -> list[str]:
+    """续用轮段 key 序列；`notes_hash` 走 ctx（当前笔记哈希），`last_notes_hash` 走参数。"""
+    return [
+        section.key
+        for section in build_resume_sections(
+            _ctx(notes_hash=notes_hash),
+            owner_notes=OWNER,
+            last_notes_hash=last_notes_hash,
+        )
+    ]
+
+
+def test_resume_skips_owner_notes_when_hash_unchanged() -> None:
+    """笔记哈希与上一会话记录相同 → 续用轮省略 owner_notes 段（会话里已经有了）。"""
+    keys = _resume_keys(notes_hash="abc123def456", last_notes_hash="abc123def456")
+    assert "owner_notes" not in keys
+    assert "delta" in keys
+
+
+@pytest.mark.parametrize(
+    ("notes_hash", "last_notes_hash"),
+    [
+        ("abc123def456", ""),  # 老记录没存哈希 → 必发
+        ("abc123def456", "ffffffffffff"),  # 笔记变了 → 必发
+        ("", "abc123def456"),  # 本轮没算哈希（无笔记文件）→ 必发
+    ],
+)
+def test_resume_sends_owner_notes_when_hash_differs(
+    notes_hash: str, last_notes_hash: str
+) -> None:
+    """任何一侧缺哈希 / 哈希不同都按「必发」处理——宁多重发一次，不吞 owner 指令。"""
+    assert "owner_notes" in _resume_keys(
+        notes_hash=notes_hash, last_notes_hash=last_notes_hash
+    )
+
+
+def test_market_stream_section_renders_when_snapshot_present() -> None:
+    """行情流从 situation 里拎成独立顶层段 `## 本轮行情流（增量）`；无条目整段省略。"""
+    snapshot = {
+        "indexes": [
+            {"key": "sh", "name": "上证指数", "price": 3421.56, "change_pct": 0.0082}
+        ]
+    }
+    sections = _by_key(
+        build_prompt_sections(_ctx(quote_snapshot=snapshot), event_delta=_delta(1))
+    )
+    assert "market_stream" in sections
+    assert "## 本轮行情流（增量）" in sections["market_stream"].text
+    assert "上证指数 3421.56 +0.82%" in sections["market_stream"].text
+    # 没有快照 → 整段省略，不写「无行情流」占行。
+    assert "market_stream" not in _by_key(build_prompt_sections(_ctx()))
 
 
 def test_under_budget_is_byte_identical_to_untrimmed(
