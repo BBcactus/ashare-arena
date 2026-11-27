@@ -350,9 +350,9 @@ def _plan(plan_id: str, status: PlanStatus) -> Plan:
         thesis=f"thesis-{plan_id}",
         evidence="evidence",
         triggers={"price": 10},
-        sizing={},
-        stop={},
-        invalidations=[],
+        sizing={"max_pct": 0.2},
+        stop={"price": 9},
+        invalidations=["跌破支撑"],
         expiry=None,
         status=status,
         created_at=NOW,
@@ -476,6 +476,11 @@ async def test_memory_orders_open_agenda_first_then_recent_done_with_result():
     assert fact["desk"]["thesis"] == "只做主线首板"
     assert fact["desk"]["last_review"] == "2026-11-19"
     assert [plan["plan_id"] for plan in fact["plans"]] == ["p1", "p3"]
+    for plan in fact["plans"]:
+        assert plan["evidence"] == "evidence"
+        assert plan["sizing"] == {"max_pct": 0.2}
+        assert plan["stop"] == {"price": 9}
+        assert plan["invalidations"] == ["跌破支撑"]
     # due 在前、pending 次之、done 收尾；dropped 是历史，不进记忆快照
     assert [item["agenda_id"] for item in fact["agenda"]] == [3, 1, 2]
     closed = fact["agenda"][2]
