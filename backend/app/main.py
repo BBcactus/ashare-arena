@@ -69,6 +69,7 @@ from app.identity.api.routes import router as identity_router
 from app.identity.api.user_routes import router as user_router
 from app.identity.application.admin_auth import AdminAuthPolicy, ensure_bootstrap_admin
 from app.identity.application.listener_watch import WatchListeners
+from app.identity.application.proactive_glance import ProactiveGlance
 from app.identity.infrastructure.admin_repository import SqlAdminRepository
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.marketdata.api.routes import router as market_router
@@ -103,6 +104,7 @@ from app.shared.audit.context import (
 from app.shared.events.api.admin_events_routes import router as admin_events_router
 from app.shared.events.api.routes import router as events_router
 from app.shared.events.api.subscription_routes import router as subscription_router
+from app.shared.events.application.publish import PublishEvent
 from app.shared.events.application.wake import (
     ReapOrphanWakes,
     ReapStaleClaims,
@@ -309,6 +311,30 @@ async def lifespan(app: FastAPI):
     if settings.watch_eval_enabled:
         scheduler.add_interval_job(
             "watch-evaluate", settings.watch_eval_interval_seconds, _evaluate_watches
+        )
+
+    # 随机主动唤醒（item 265）：非静默时段对每个在册 agent 抽签，抽中就投
+    # `agent.proactive_glance`（P2）叫它「主动看盘」。与 watch-evaluate 同一套
+    # interval job：窗口、概率、日上限、静默全在服务端，agent 只能退订/设 quiet_hours 关掉。
+    async def _proactive_glance() -> dict:
+        async with session_scope() as session:
+            # 计数与发布共用一个 store/session：`find_events` 读当日已用次数，
+            # `PublishEvent` 的 append/enqueue 都落在这个事务里，结尾由 `agents.commit()` 提交。
+            store = SqlEventStore(session)
+            return await ProactiveGlance(
+                SqlIdentityRepository(session),
+                store,
+                PublishEvent(store),  # agent.* 带 payload.agent_id → 不需要 audience
+                salt=settings.proactive_glance_salt,
+                interval_seconds=settings.proactive_glance_interval_seconds,
+                mean_interval_minutes=settings.proactive_glance_mean_interval_minutes,
+            ).execute()
+
+    if settings.proactive_glance_enabled:
+        scheduler.add_interval_job(
+            "proactive-glance",
+            settings.proactive_glance_interval_seconds,
+            _proactive_glance,
         )
 
     # 执行端失联巡检（item 204）：心跳停超阈值 → `system.listener_lost`（P1）喊 owner。

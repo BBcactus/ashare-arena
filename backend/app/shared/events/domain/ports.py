@@ -136,6 +136,15 @@ class EventStorePort(Protocol):
         """该 agent 是否已有一条同类型、未认领的唤醒（用于 P1/P2 合并，防刷屏）。"""
         ...
 
+    async def has_any_pending_wake(self, agent_id: int) -> bool:
+        """该 agent 是否**还有任何未收尾的唤醒**（queued / claimed / running，不分类型）。
+
+        `has_pending_wake` 问的是「同一类事件能不能合并」，这个问题问的是「它是不是
+        已经在醒着」——随机主动唤醒（item 265）用它做第三道闸：人正在干活就别再敲一下，
+        那一拍直接跳过（不是失败，也不占当日额度）。
+        """
+        ...
+
     async def enqueue_wake(
         self,
         *,

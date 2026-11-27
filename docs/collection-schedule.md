@@ -2,7 +2,7 @@
 title: 采集调度表
 aliases: [Collection Schedule, 采集调度]
 status: stable
-updated: 2026-11-23
+updated: 2026-11-27
 tags: [doc/spec, domain/marketdata, domain/system]
 code_anchor: [backend/app/system, backend/app/marketdata]
 ---
@@ -213,6 +213,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | matcher | 3 秒 | 无（扫 `oms_order` 表） | — | 撮合委托队列 |
 | sched | 30 秒 | `pg_try_advisory_lock('v2:sched')` 单实例 | — | agenda 到期→事件→唤醒 |
 | evaluator | 3–30 秒 | `collector_lease(name='watch')` | 同 collector | watch 条件评估（已落地：`main.py` 的 `watch-evaluate` 周期任务，默认 30s，只判 `source=agent` 观察池的涨跌停并投 `market.watch_hit`） |
+| glance | 60 秒（默认，可配） | 无（同一调度器 interval 任务 `proactive-glance`） | — | 非静默时段随机主动唤醒：连续竞价内每人每分钟 p≈1.1% 抽签，投 `agent.proactive_glance`（P2，日上限 3、最小间隔 30min、有未收尾唤醒就跳过） |
 | watchdog | 30 秒 | — | — | 风控监控（当日亏损/止损止盈） |
 
 ## 二、交易日采集调度表（按时间轴）
