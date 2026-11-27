@@ -70,6 +70,19 @@ async def get_quotes(request: Request, codes: str = Query(..., max_length=800)):
     return api_ok(result.to_dict())
 
 
+@router.get("/session")
+async def get_market_session(request: Request):
+    """当前市场时段（顶栏休市标识 / agent 时间语境）。
+
+    `fact`：`now_text`（北京时间 `YYYY-MM-DD HH:MM:SS`）、`session_label`
+    （盘前/集合竞价/早盘/午休/午盘/收盘集合竞价/盘后/休市，节假日为「国庆休市」这类）、
+    `is_trading_day`、`holiday`（节日名，周末为 null）。休市表是预估年份时
+    `gap=trading_calendar.estimated`，HTTP 仍 200。
+    """
+    result = await _container(request).get_market_session.execute()
+    return api_ok(result.to_dict())
+
+
 @router.get("/depth/{code}")
 async def get_depth(code: str, request: Request):
     result = await _container(request).get_depth.execute(code)

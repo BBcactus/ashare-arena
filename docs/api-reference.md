@@ -224,6 +224,7 @@ code_anchor: [backend/app]
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
+| GET | `/market/session` | **item 284**：当前市场时段（顶栏休市标识 / agent 时间语境）。`fact.now_text` 是北京时间 `YYYY-MM-DD HH:MM:SS`；`session_label` ∈ 盘前 / 集合竞价 / 早盘 / 午休 / 午盘 / 收盘集合竞价 / 盘后 / 休市（节假日为「国庆休市」「劳动节休市」这类）；`is_trading_day`；`holiday`（节日名，周末与交易日为 `null`）。休市表是预估年份时 `gap=trading_calendar.estimated`，HTTP 仍 200 |
 | GET | `/market/quote/{code}` | 现价/涨跌/昨收/涨跌停价（盘后读库，`source=db`） |
 | GET | `/market/kline/{code}?period=1d&count=100` | K 线（period: 1d/1w/1m；盘后读库） |
 | GET | `/market/minute/{code}?date=` | 个股分时（`date` 省略=当日走实时 1 分钟线；历史日读 `kline_minute`，库空实时补取；返回 `bars[]` + `prev_close` 昨收基准） |
