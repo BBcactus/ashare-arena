@@ -13,10 +13,17 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from app.shared.events.domain.catalog import EVENT_LABELS, EVENT_SEVERITY, is_registered
+from app.shared.events.domain.catalog import (
+    EVENT_LABELS,
+    EVENT_SEVERITY,
+    REQUIRED_SUBSCRIPTIONS,
+    is_registered,
+)
+from app.shared.events.domain.config_diff import config_changed_event
 from app.shared.events.domain.models import WakePolicyRecord
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.time import now_utc
 
 #: 没有策略行时对外呈现的优先级（P2 = 最低，与建 agent 的默认档位一致）。
 DEFAULT_PRIORITY = 2
@@ -38,6 +45,7 @@ POSITIVE_INT_BUDGET_KEYS = ("max_wakes_per_day", "max_tokens_per_day")
 
 INVALID_CODE = "agent.subscription_invalid"
 EMPTY_CODE = "agent.subscription_empty"
+REQUIRED_CODE = "agent.config_changed_required"
 
 
 def available_event_types() -> list[dict[str, Any]]:
@@ -94,6 +102,7 @@ class UpdateAgentSubscription:
         priority: int | None = None,
         budget: dict[str, Any] | None = None,
         partial: bool,
+        by: str = "owner",
     ) -> dict[str, Any]:
         current = await self._load(agent_id)
         if partial:
@@ -115,12 +124,26 @@ class UpdateAgentSubscription:
 
         policy = WakePolicyRecord(
             agent_id=agent_id,
-            subscribe_on=_validate_on(on),
+            subscribe_on=_require_always_on(_validate_on(on)),
             subscribe_where=_validate_where(where),
             priority=_validate_priority(priority),
             budget=_validate_budget(budget),
         )
         saved = await self.store.upsert_policy(policy)
+        # 订阅本身也是配置面：改了就让 agent 在下一次唤醒看到 `config_delta`（item 273-S2a）。
+        # 与 upsert 同一事务——调用方（两条路由）负责 commit。
+        event = config_changed_event(
+            agent_id=agent_id,
+            before=_subscription_snapshot(current),
+            after=_subscription_snapshot(saved),
+            by=by,
+            at=now_utc(),
+            # agent 自己改订阅：`agent:{id}` 会被 is_reflow 拦下（自改自的不必叫醒自己）；
+            # owner 改：用真实来源，否则 owner 的修改永远叫不醒 agent。
+            origin=by if not by.startswith("agent:") else f"agent:{agent_id}",
+        )
+        if event is not None:
+            await self.store.append(event)
         return _payload(agent_id, saved)
 
     async def _load(self, agent_id: int) -> WakePolicyRecord | None:
@@ -179,6 +202,31 @@ def _known_pattern(pattern: str) -> bool:
         return False
     prefix = pattern[:-1]  # `market.*` → `market.`
     return any(event_type.startswith(prefix) for event_type in EVENT_SEVERITY)
+
+
+def _require_always_on(on: list[str]) -> list[str]:
+    """`REQUIRED_SUBSCRIPTIONS` 里的类型必须被订阅覆盖（精确命中或 `域.*` 通配），否则 422。"""
+    for required in REQUIRED_SUBSCRIPTIONS:
+        prefix = required.split(".", 1)[0] + ".*"
+        if required not in on and prefix not in on:
+            raise InvalidArgument(
+                f"订阅不能去掉 {required}：平台改配置时要靠它通知 agent，"
+                "删了 agent 会一直按旧快照行动",
+                code=REQUIRED_CODE,
+            )
+    return on
+
+
+def _subscription_snapshot(policy: WakePolicyRecord | None) -> dict[str, Any]:
+    """订阅面快照（键见 `config_diff.CONFIG_FIELDS`）；没有策略行时给空字典。"""
+    if policy is None:
+        return {}
+    return {
+        "subscriptions.on": list(policy.subscribe_on),
+        "subscriptions.where": dict(policy.subscribe_where),
+        "subscriptions.priority": policy.priority,
+        "budget": dict(policy.budget),
+    }
 
 
 def _validate_where(where: dict[str, Any] | None) -> dict[str, Any]:

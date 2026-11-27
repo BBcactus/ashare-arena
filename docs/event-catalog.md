@@ -66,6 +66,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | `trading.order_cancelled` | 撤单成功 | P2 | 撤单成功 | `{order_id, code}` | 下单 agent | `cancel:{order_id}` |
 | `trading.order_expired` | 收盘废单 | P2 | 收盘废单（日终 15:05 作业把当日未成交委托置 `expired`） | `{order_id, code, filled_qty, remain_qty, reason}` | 下单 agent | `order:{id}:expired:{filled_qty}` |
 | `trading.t1_missed` | T+1 冻结异常 | P2 | T+1 roll 异常 | `{account_id, code, reason}` | 该 agent | `t1miss:{account}:{day}` |
+| `trading.capital_changed` | 资金变化 | P1 | 本金池分配/撤回、账户归档、比赛入金/报名费/奖金/退款（`trading` 的 capital/binding 用例与 `competition` 的资金流水投出，**与账务同一事务**） | `{agent_id, account_id, account_kind, contest_id?, kind, amount?, total?, available?, as_of, reason, by}` | 该 agent（定向 `target_agent_id`；**默认订阅**，钱变了要立刻醒目） | `capital:{agent_id}:{account_id}:{kind}:{as_of}` |
 
 ### agent（agent 自身事件，origin=agent:{id} 或 rule）
 
@@ -79,6 +80,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | `agent.unbound` | 解绑引擎 | P1 | 解绑引擎（换 CLI 前先断开） | `{agent_id, engine, reason, target_agent_id}` | 该 agent 的 listener（本地清理） | `agent.unbound:{agent_id}:{as_of}` |
 | `agent.deleted` | Agent 已删除 | P0 | agent 软删除 | `{agent_id, name, engine, target_agent_id}` | 该 agent 的 listener（清目录）+ owner | `agent.deleted:{agent_id}` |
 | `agent.status_changed` | Agent 启停 | P1 | owner 暂停 / 恢复唤醒（active ↔ paused，不动持仓与凭据） | `{agent_id, from, to, target_agent_id}` | 该 agent 的 listener（暂停后不再认领唤醒） | `agent.status_changed:{agent_id}:{as_of}` |
+| `agent.config_changed` | Agent 配置变更 | P2 | 角色/打法/mandate/能力/额度/自动执行/盯盘/owner/订阅被改（各写入口同事务投出） | `{agent_id, changed: [{field, old, new}], rebuild_required, summary, by, at}` | 该 agent（定向 `target_agent_id`；**默认订阅且不可退订**） | `agentcfg:{agent_id}:{ts_ms}` |
 | `agent.self_trigger` | 自建触发 | P2 | agent 自建触发事件（防自激，每天 ≤3 条） | `{...payload, reason}` | 该 agent | `agent.self_trigger:{agent_id}:{uuid}` |
 | `agent.task_assigned` | 任务派发 | P2 | 一个 agent 用 `task_assign` 把任务派给另一个 agent | `{agent_id, target_agent_id, task_id, from_agent_id, title, depth, deadline}` | 目标 agent（**默认订阅**；定向，payload.agent_id 收敛） | `task-assigned:{task_id}` |
 | `agent.task_status` | 任务回执 | P2 | 目标 agent 接受/拒绝/完成，或超时失败 | `{agent_id, target_agent_id, task_id, status, decline_reason?, result?}` | 发起方 agent（**不默认订阅**：只落事件流，下次唤醒用 `task_list` 读；订阅了才会被叫醒） | `task-status:{task_id}:{status}` |
@@ -96,6 +98,22 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 > 任何业务事实**，payload 里的 `daily_used/daily_cap` 只是让 agent 知道自己还剩几次；**不要**把它
 > 当异动信号，也不要据此写「计划失效」（要判断就自己调 `market_*` 工具看数据）。静默 =
 > `wake_policy` 的 `budget` 里 `quiet_hours`（P0 不受影响），长期静默 = 退订本类型。
+>
+> **配置 / 资金变更（item 273-S2）**：`agent.config_changed`（P2）与 `trading.capital_changed`（P1）
+> 都是**定向**事件（payload 带 `target_agent_id`），都进 `DEFAULT_SUBSCRIPTIONS`，存量由迁移
+> `20261245_promptsub01` 回填成「当前订阅含 `market.*` 或 `schedule.*`」的那批 agent。
+>
+> - `agent.config_changed` **不可退订**（`subscription_update` 去掉它返回 422，错误码
+>   `config_changed_required`）：它就是「system 里那份配置快照已作废」的唯一通知。
+>   它**不触发重建**——`rebuild_required=true` 只表示这轮变更需要新会话，重建仍由 listener 按
+>   `rebuild_key` 决定；P2 与同类唤醒合并，不额外插队。
+> - `trading.capital_changed` **只投给账户所属 agent**（`account.owner_agent_id` 为空时不发：
+>   池级变化按 agent 各发一条，禁止 `agent_id=null` 的裸广播）。入队优先级
+>   `min(policy.priority, P1)`，压在 P2 前面；`kind=account_archived` 的 payload 让 listener
+>   明说「不要再用它下单」。
+> - 两者都由 listener 渲染成增量块：`config_delta`（**只在续用轮**出现，重建轮 system 已是最新）
+>   与 `capital_delta`（全量轮也出现）。`contest.leaderboard_update` / `contest.status_changed`
+>   也归到资金块，名次只写「上次结算第 N」+ `rank_as_of`。
 
 ### budget（成本闸，origin=system）
 

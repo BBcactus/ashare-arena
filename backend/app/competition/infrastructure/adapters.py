@@ -18,7 +18,11 @@ from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Conflict
 from app.shared.kernel.time import now_cn, trade_date_of
 from app.trading.application.binding import ArchiveAccount
-from app.trading.application.capital import AllocateCapital, EnsureUserCapital
+from app.trading.application.capital import (
+    AllocateCapital,
+    EnsureUserCapital,
+    announce_capital_change,
+)
 from app.trading.domain.account_rules import build_account_rules
 from app.trading.domain.models import (
     ZERO,
@@ -60,6 +64,15 @@ class SqlAgentDirectory:
             principal_id=found.principal_id,
             status=found.status.value,
         )
+
+
+#: 比赛流水类型 → `trading.capital_changed` 的 kind（§5.8.2）。
+#: 不在表里的 ledger_type（fee / 买卖）不发资金事件。
+_CAPITAL_KIND_BY_LEDGER: dict[str, str] = {
+    "contest_entry": "contest_fee",
+    "contest_prize": "contest_prize",
+    "contest_refund": "contest_refund",
+}
 
 
 class TradingAccountAdapter:
@@ -176,6 +189,8 @@ class TradingAccountAdapter:
                 amount=amount,
                 note=note,
                 dedupe_key=dedupe_key,
+                # 比赛入金与手工分配在 agent 眼里不是一件事（§5.8.2 kind 枚举）
+                capital_kind="contest_fund",
             )
 
     @staticmethod
@@ -280,6 +295,18 @@ class TradingAccountAdapter:
                     dedupe_key=dedupe_key,
                 )
             )
+            # 报名费/奖金/退费的资金事件（§5.8.2）：只认比赛相关的流水类型，
+            # 日常手续费不在这里发（agent 的每笔成交已有 order_filled 那条链路）。
+            capital_kind = _CAPITAL_KIND_BY_LEDGER.get(ledger_type)
+            if capital_kind is not None:
+                await announce_capital_change(
+                    repo,
+                    account,
+                    kind=capital_kind,
+                    amount=amount,
+                    reason=note,
+                    by="system:contest",
+                )
             try:
                 await repo.commit()
             except IntegrityError:

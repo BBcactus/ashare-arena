@@ -14,7 +14,7 @@ from typing import Any
 
 from app.shared.kernel.errors import Conflict, NotFound
 from app.shared.kernel.time import now_utc
-from app.trading.application.capital import refund_archived_account
+from app.trading.application.capital import announce_capital_change, refund_archived_account
 from app.trading.domain.account_rules import build_account_rules
 from app.trading.domain.models import Account, AccountBinding
 from app.trading.domain.ports import TradingRepository
@@ -289,6 +289,10 @@ class ArchiveAccount:
         await self.repo.save_account(account)
         # 销户即退钱：可用现金全额退回用户本金池（找不到归属用户则跳过）
         await refund_archived_account(self.repo, account)
+        # 归档是 agent 必须知道的事（§5.8.4：不要再用它下单），钱已退回、余额为 0
+        await announce_capital_change(
+            self.repo, account, kind="account_archived", amount=None, reason="账户已归档"
+        )
         await self.repo.commit()
         return account
 
