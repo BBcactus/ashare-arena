@@ -63,6 +63,7 @@ import {
   canReadPrompts,
   formatChars,
   formatSectionShare,
+  type PromptBlock,
 } from "@/lib/prompt-audit";
 import {
   STATIC_SECTION_KEYS,
@@ -187,6 +188,66 @@ function SectionTable({
   );
 }
 
+/** 折叠前每组最多展示的段数；按各自组内计，不跨组。 */
+const BLOCK_LIMIT = 5;
+
+/** 一组正文块：逐块渲染 + 「展开其余 N 段」折叠（折叠状态按组独立）。 */
+function PromptBlockList({ blocks }: { blocks: PromptBlock[] }) {
+  const [showAll, setShowAll] = useState(false);
+  const visible = showAll ? blocks : blocks.slice(0, BLOCK_LIMIT);
+  const hidden = blocks.length - visible.length;
+
+  return (
+    <div className="space-y-2">
+      {visible.map((block) => (
+        <div key={block.key} className="rounded-md border-l-2 border-transparent px-3 py-2">
+          {block.title && block.title !== "（无归属）" ? (
+            <div className="mb-1 text-xs text-muted-foreground">
+              <span className="font-medium text-foreground">{block.title}</span>{" "}
+              {labelOf(PROMPT_SECTION_SOURCE_LABEL, block.source)}
+            </div>
+          ) : null}
+          <Markdown className="text-xs">{block.text}</Markdown>
+        </div>
+      ))}
+      {hidden > 0 ? (
+        <Button size="sm" variant="outline" onClick={() => setShowAll(true)}>
+          <ChevronDown />
+          展开其余 {hidden} 段
+        </Button>
+      ) : blocks.length > BLOCK_LIMIT ? (
+        <Button size="sm" variant="ghost" onClick={() => setShowAll(false)}>
+          <ChevronUp />
+          收起
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * 带标题的正文组：静态段（system_prompt）与动态段（用户 prompt）各一组，
+ * 一眼看清哪些是系统注入、哪些是本轮动态内容。
+ */
+function PromptBlockGroup({
+  title,
+  tone,
+  blocks,
+}: {
+  title: string;
+  tone: "default" | "outline";
+  blocks: PromptBlock[];
+}) {
+  return (
+    <div className="space-y-2 rounded-md border bg-muted/40 p-3">
+      <Badge variant={tone} className="text-xs font-normal">
+        {title}
+      </Badge>
+      <PromptBlockList blocks={blocks} />
+    </div>
+  );
+}
+
 /** 一条 prompt 的正文；没拉正文时只给一个「加载正文」按钮。 */
 function PromptBody({
   prompt,
@@ -197,7 +258,6 @@ function PromptBody({
   withContent: boolean;
   onLoad: () => void;
 }) {
-  const [showAll, setShowAll] = useState(false);
   const { blocks, sectioned } = useMemo(
     () => buildPromptBlocks(prompt.content ?? "", toPromptSections(prompt.sections ?? [])),
     [prompt]
@@ -220,8 +280,11 @@ function PromptBody({
     return <p className="text-xs text-muted-foreground">正文为空。</p>;
   }
 
-  const visible = showAll ? blocks : blocks.slice(0, 5);
-  const hidden = blocks.length - visible.length;
+  // 静态段 = system_prompt；其余（动态段 + 无归属 gap）归到用户 prompt。
+  // 退化分块（sectioned=false）没有静态/动态信息，保持平铺，别硬分。
+  const staticBlocks = blocks.filter((block) => block.segment === "static");
+  const dynamicBlocks = blocks.filter((block) => block.segment !== "static");
+  const grouped = sectioned && (staticBlocks.length > 0 || dynamicBlocks.length > 0);
 
   return (
     <div className="space-y-2">
@@ -235,28 +298,26 @@ function PromptBody({
           正文已截断
         </Badge>
       ) : null}
-      {visible.map((block) => (
-        <div key={block.key} className="rounded-md border-l-2 border-transparent px-3 py-2">
-          {block.title && block.title !== "（无归属）" ? (
-            <div className="mb-1 text-xs text-muted-foreground">
-              <span className="font-medium text-foreground">{block.title}</span>{" "}
-              {labelOf(PROMPT_SECTION_SOURCE_LABEL, block.source)}
-            </div>
+      {grouped ? (
+        <>
+          {staticBlocks.length ? (
+            <PromptBlockGroup
+              title="System prompt · 静态段"
+              tone="default"
+              blocks={staticBlocks}
+            />
           ) : null}
-          <Markdown className="text-xs">{block.text}</Markdown>
-        </div>
-      ))}
-      {hidden > 0 ? (
-        <Button size="sm" variant="outline" onClick={() => setShowAll(true)}>
-          <ChevronDown />
-          展开其余 {hidden} 段
-        </Button>
-      ) : blocks.length > 5 ? (
-        <Button size="sm" variant="ghost" onClick={() => setShowAll(false)}>
-          <ChevronUp />
-          收起
-        </Button>
-      ) : null}
+          {dynamicBlocks.length ? (
+            <PromptBlockGroup
+              title="用户 prompt · 动态段"
+              tone="outline"
+              blocks={dynamicBlocks}
+            />
+          ) : null}
+        </>
+      ) : (
+        <PromptBlockList blocks={blocks} />
+      )}
     </div>
   );
 }
