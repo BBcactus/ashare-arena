@@ -92,6 +92,6 @@ export function resolveDynamicFilter(
   raw: string | null | undefined
 ): DynamicFilter {
   const match = DYNAMIC_FILTERS.find((item) => item.value === raw);
-  // ? notes/actions/scheduled/error ??????????????
+  // 旧值 notes/actions/scheduled/error 已不在 DYNAMIC_FILTERS，统一回落 all
   return match ? match.value : "all";
 }

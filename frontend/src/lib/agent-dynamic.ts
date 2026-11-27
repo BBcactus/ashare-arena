@@ -118,7 +118,7 @@ export function filterDynamicRows(
   filter: DynamicFilter
 ): DynamicRow[] {
   if (filter === "all") return rows;
-  // ???????????????????????????????
+  // 独立 note 无事件类型，仅在「全部」保留；其余按 run 的 event_type 过滤
   return rows.filter(
     (row) => row.kind === "run" && runMatchesFilter(row.run, filter)
   );
