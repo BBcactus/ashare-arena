@@ -376,7 +376,7 @@ async def lifespan(app: FastAPI):
 
     scheduler.add_daily_job("intraday-purge", time(16, 35), _purge_intraday)
 
-    # 盘中逐只资金流快照（item 270）：一天约 27 万行，只留最近几天；
+    # 盘中逐只资金流快照（item 270）：2 分钟一拍、一天约 67 万行，只留最近几天；
     # 排在 intraday-purge 之后，避开收盘采集与对拍（15:45）。
     async def _purge_sector_flow_ticks() -> dict:
         async with session_scope() as session:
