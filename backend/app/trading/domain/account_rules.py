@@ -3,8 +3,10 @@
 `docs/design/account-level-config.md` §2.2：规则从 agent 下沉到证券账户——一个 agent
 管多个账户时，每个账户可以有自己的仓位上限、能买的板块、能用的打法。
 
-口径（§7.1）：账户规则 > agent mandate > `Settings` 默认。S1 只落地值对象与持久化，
-**读路径与下单门禁仍走 agent mandate**（S2/S3 才切换）。
+口径（§7.1）：账户规则 > agent mandate > `Settings` 默认。S1 落地值对象与持久化，
+S2（本片）把板块 / 打法 / 四档 mandate 接进下单路径：`check_account_rules` 是板块与
+打法闸门的纯函数，四档由 `mandate.check_mandate` 复用，`limits` 来源改为
+`Account.rules.mandate`——agent 的 mandate 列从此只是开户模板，运行时不读。
 
 fail-closed：板块没配（`None`）按「只放行主板」处理，不按「全部板块」——规则缺省
 只能收紧，不能放宽。配错板块名直接 `InvalidArgument`，不静默补全、不静默丢弃。
@@ -16,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.shared.kernel.errors import InvalidArgument
-from app.shared.kernel.trading_rules import Board
+from app.shared.kernel.trading_rules import MARKET_LABELS, Board, Side, board_of
 from app.trading.domain.mandate import MandateLimits
 
 #: 缺省板块：只放行主板（fail-closed）
@@ -26,6 +28,11 @@ ALL_BOARDS: frozenset[Board] = frozenset(Board)
 
 CODE_BAD_BOARDS = "account.bad_boards"
 CODE_BAD_BOARD = "account.bad_board"
+
+#: 下单闸门拒单码（`docs/risk-control.md` 的 mandate 家族）
+CODE_BOARD = "risk.mandate.board"
+CODE_PLAYBOOK = "risk.mandate.playbook"
+CODE_FORBIDDEN = "risk.mandate.forbidden"
 
 
 def normalize_allowed_boards(value: Any) -> frozenset[Board]:
@@ -116,3 +123,78 @@ class AccountRules:
             "allowed_playbooks": list(self.allowed_playbooks),
             "forbidden": list(self.forbidden),
         }
+
+
+def boards_label(boards: frozenset[Board]) -> str:
+    """板块集合的中文说明，按 `Board` 声明顺序；空集合明说「未开通」。"""
+    labels = [MARKET_LABELS[b] for b in Board if b in boards]
+    return "、".join(labels) if labels else "（未开通任何板块）"
+
+
+@dataclass(frozen=True, slots=True)
+class AccountRuleViolation:
+    """一次拒单：`code` 给机器分流，`message` 给人（agent 读得懂就能自己改），
+    `detail` 带结构化原因（板块 / 允许列表），进 rejected 事件与审计。"""
+
+    code: str
+    message: str
+    detail: dict[str, Any]
+
+    def to_detail(self) -> dict[str, Any]:
+        return dict(self.detail)
+
+
+def check_account_rules(
+    rules: AccountRules, *, side: Side, code: str, playbook: str | None = None
+) -> AccountRuleViolation | None:
+    """账户规则闸门：板块权限 + 打法白/黑名单（item 275 / S2）。
+
+    **只拦 BUY**，卖出永远放行：账户规则是「开仓上限」，不是「平仓许可」——
+    打法被改、板块权限被收回都不该让已有仓位卖不出去（那会把人锁在裸仓里）。
+
+    打法口径（`forbidden` 与 role / playbook 的 `forbidden` 同口径，都是打法 key）：
+    - `allowed_playbooks` 非空 = 白名单，只能在里面选；
+    - `forbidden` = 黑名单，即使也在白名单里也拒（显式禁令优先）；
+    - 白名单非空但本单没有关联打法（agent 没绑主打法 / 脚本单）→ fail-closed 拒，
+      否则白名单形同虚设。
+    """
+    if side is not Side.BUY:
+        return None
+
+    board = board_of(code)
+    if not rules.allows_board(board):
+        return AccountRuleViolation(
+            code=CODE_BOARD,
+            message=(
+                f"账户未开通{MARKET_LABELS[board]}权限，不能买入 {code}；"
+                f"本账户允许买入的板块：{boards_label(rules.allowed_boards)}"
+            ),
+            detail={
+                "board": board.value,
+                "board_label": MARKET_LABELS[board],
+                "allowed_boards": rules.board_values(),
+            },
+        )
+
+    name = (playbook or "").strip()
+    if name and name in rules.forbidden:
+        return AccountRuleViolation(
+            code=CODE_FORBIDDEN,
+            message=f"打法 {name} 在本账户的禁买名单里（禁买：{'、'.join(rules.forbidden)}）",
+            detail={"playbook": name, "forbidden": list(rules.forbidden)},
+        )
+    if rules.allowed_playbooks and name not in rules.allowed_playbooks:
+        allowed = "、".join(rules.allowed_playbooks)
+        if name:
+            message = f"打法 {name} 不在账户允许的打法内（允许：{allowed}）"
+        else:
+            message = (
+                f"账户只允许 {allowed}，"
+                "但这张单没有关联打法——先给 agent 绑定主打法，或放开账户的打法白名单"
+            )
+        return AccountRuleViolation(
+            code=CODE_PLAYBOOK,
+            message=message,
+            detail={"playbook": name or None, "allowed_playbooks": list(rules.allowed_playbooks)},
+        )
+    return None

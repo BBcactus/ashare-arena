@@ -272,6 +272,14 @@ _ROLE_TABLE = table(
 )
 
 
+#: strategy `playbook` 表的只读投影（item 275 / S2 打法闸门）：只取 id + key。
+_PLAYBOOK_TABLE = table(
+    "playbook",
+    column("id"),
+    column("key"),
+)
+
+
 #: 贴板成交概率用到的三张 marketdata 表的只读投影（不 import 对方 ORM、不建 FK）。
 _SEAL_FEATURE_TABLE = table(
     "seal_snapshot",
@@ -967,6 +975,24 @@ class SqlTradingRepository:
             trading_enabled=True if enabled is None else bool(enabled),
             capabilities=tuple(str(item) for item in caps),
         )
+
+    async def agent_playbook_key(self, agent_id: int) -> str | None:
+        # 打法白名单闸门（item 275 / S2）：agent.playbook_id → strategy.playbook.key。
+        # 只读投影，不 import 对方 ORM、不建 FK；agent 不存在 / 没绑主打法 / 打法行已删
+        # → None（fail-closed 与否由 AccountRules.allowed_playbooks 是否非空决定）。
+        row = (
+            await self.session.execute(
+                select(_PLAYBOOK_TABLE.c.key)
+                .select_from(AgentRow.__table__.join(
+                    _PLAYBOOK_TABLE, _PLAYBOOK_TABLE.c.id == AgentRow.playbook_id
+                ))
+                .where(AgentRow.id == agent_id)
+            )
+        ).first()
+        if row is None:
+            return None
+        key = row[0]
+        return str(key) if key else None
 
     # ------------------------------------------------------------------ 熔断
 

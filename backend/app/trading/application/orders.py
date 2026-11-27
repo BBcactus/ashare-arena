@@ -42,8 +42,9 @@ from app.trading.application.autoexec_gate import ensure_autoexec_allowed
 from app.trading.application.breaker import active_breaker, trip_daily_loss
 from app.trading.application.events import order_event, rejected_event
 from app.trading.application.kill_switch import ensure_not_killed
-from app.trading.application.mandate import ensure_day_start_equity, limits_from_settings
+from app.trading.application.mandate import ensure_day_start_equity
 from app.trading.application.session_window import CODE_HELD_QUOTA_EXCEEDED, ensure_held_window
+from app.trading.domain.account_rules import check_account_rules
 from app.trading.domain.anomaly import CODE_ANOMALY_PAUSE
 from app.trading.domain.auto_level import check_auto_level
 from app.trading.domain.breaker import CODE_DAILY_LOSS_BREAKER
@@ -51,7 +52,6 @@ from app.trading.domain.mandate import (
     CODE_DAILY_LOSS,
     CODE_EQUITY_INVALID,
     CODE_UNPRICED,
-    MandateLimits,
     check_mandate,
     equity_snapshot,
 )
@@ -253,7 +253,6 @@ async def place_order(
     cmd: PlaceOrderCommand,
     *,
     principal_id: int | None = None,
-    mandate: MandateLimits | None = None,
     now: datetime | None = None,
 ) -> ToolResult:
     now = now or now_cn()
@@ -426,6 +425,29 @@ async def place_order(
                     detail={"qty": cmd.qty, "sellable": sellable},
                 )
 
+        # ---- 账户规则闸门（item 275 / S2）：板块权限 + 打法白/黑名单 ----
+        # 位置：资金/持仓之后、额度与 mandate 之前——「这笔钱够不够」是账务事实，
+        # 先给具体理由；「该不该让这个账户买这个板块」是授权问题，放在账务之后、
+        # 仓位上限之前（板块无权限时谈仓位上限没有意义）。
+        # 只拦 BUY：卖出永远放行，否则规则收紧会把已有仓位锁成裸仓。
+        if side is Side.BUY:
+            account_rules = account.rules
+            # 打法只在账户配了白/黑名单时才查（多一次只读查询，普通账户不受影响）
+            playbook = None
+            if cmd.agent_id is not None and (
+                account_rules.allowed_playbooks or account_rules.forbidden
+            ):
+                playbook = await repo.agent_playbook_key(cmd.agent_id)
+            violation = check_account_rules(
+                account_rules, side=side, code=code, playbook=playbook
+            )
+            if violation is not None:
+                raise Forbidden(
+                    violation.message,
+                    code=violation.code,
+                    detail=violation.to_detail(),
+                )
+
         # ---- 每日自主下单笔数（只数 held；owner 指令不受 N 约束） ----
         # 位置在资金/持仓之后：先给「钱不够」这种具体理由，再谈额度。
         # 口径见 TradingRepository.count_held_orders_since：成功入队的 held 委托，
@@ -459,7 +481,9 @@ async def place_order(
                 raise Conflict(
                     "账户正在记账（撮合结算中），请稍后重试", code="account.busy"
                 )
-            limits = mandate or limits_from_settings(settings)
+            # 四档上限一律读账户规则（item 275）：agent 的 mandate 列只是开户模板，
+            # 运行时不再读——同一 agent 管多个账户时，每个账户有自己的上限。
+            limits = account.rules.mandate
             # 异常暂停（§五）：只看下单行为（金额/笔数），不依赖持仓估值，
             # 所以放在快照之前——账户被暂停时不该报「持仓估值缺失」这种误导性理由
             paused = await active_anomaly(repo, account.id, today)
