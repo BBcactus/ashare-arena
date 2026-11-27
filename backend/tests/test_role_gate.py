@@ -1,12 +1,15 @@
-"""角色类型 + 非交易硬闸（item 111 / S2）。
+"""角色类型 + 非交易硬闸（item 111 / S2）+ owner 配置面默认不挂（item 274 片4）。
 
-钉住四件事：
+钉住五件事：
 
 1. **用例层最外层拒开仓**：非交易角色即使 owner full（auto_level=L2 + access=full）
    下单，也返回 `role.trading_disabled`；平仓与撤单不受限（不留裸仓）。
-2. **工具清单过滤**：非交易角色的 `tools/list` 里没有 `order_*`，交易角色数量不变。
-3. **档案默认值**：非交易角色不允许 `trading_enabled=true`（配置自相矛盾直接 400）。
-4. **迁移/映射完整性**：全量 MCP 工具每个都有能力归属。
+2. **工具清单过滤**：非交易角色的 `tools/list` 里没有 `order_*`；交易角色看到全量减
+   `OWNER_CONFIG_TOOLS`（`strategy.config` 不在 `*` 里）。
+3. **owner 配置面**：角色/打法/比赛/派活/本金池工具默认不可见，owner 显式写
+   `strategy.config` 后才可见。
+4. **档案默认值**：非交易角色不允许 `trading_enabled=true`（配置自相矛盾直接 400）。
+5. **迁移/映射完整性**：全量 MCP 工具每个都有能力归属。
 
 为什么这些测试不用真库：拒单发生在用例入口、工具过滤是纯函数，用假仓储能精确断言
 「没有入队、没有冻结、落了 rejected 审计」；真库路径由 `test_migration_*` 与门禁里的
@@ -22,15 +25,28 @@ import pytest
 
 from app.agent.api import mcp_server
 from app.agent.domain.tool_capabilities import (
+    ALWAYS_VISIBLE_TOOLS,
     MARKET_READ_TOOLS,
+    OWNER_CONFIG_TOOLS,
     TOOL_CAPABILITIES,
+    tool_visible,
     visible_tool_names,
 )
 from app.agent.listener.prompt import WakeContext, build_prompt
-from app.shared.kernel.capabilities import CAP_ALL
+from app.shared.kernel.capabilities import (
+    CAP_ALL,
+    CAP_STRATEGY_CONFIG,
+    has_capability,
+    has_explicit_capability,
+)
 from app.shared.kernel.errors import Forbidden, InvalidArgument
 from app.shared.kernel.time import CN_TZ
-from app.strategy.domain.role_profile import default_profile, resolve_trading_enabled
+from app.strategy.domain.role_profile import (
+    default_capabilities,
+    default_profile,
+    resolve_capabilities,
+    resolve_trading_enabled,
+)
 from app.trading.application.orders import (
     CODE_ROLE_TRADING_DISABLED,
     PlaceOrderCommand,
@@ -184,6 +200,55 @@ def test_tool_capability_map_covers_every_registered_tool():
     assert mapped - registered == set(), f"登记了不存在的工具: {sorted(mapped - registered)}"
 
 
+# ---------------------------------------------------------------- owner 配置面
+
+
+CONFIG_GRANTED = (CAP_ALL, CAP_STRATEGY_CONFIG)
+
+
+def test_owner_config_tools_map_to_strategy_config():
+    """配置面工具统一归 `strategy.config`，且不能同时是会话生命线（否则藏不掉）。"""
+    assert all(TOOL_CAPABILITIES[name] == CAP_STRATEGY_CONFIG for name in OWNER_CONFIG_TOOLS)
+    assert OWNER_CONFIG_TOOLS & ALWAYS_VISIBLE_TOOLS == set()
+    # 目录口径：角色/打法 12 + 比赛 7 + 派活 1 + 本金池 1
+    assert len(OWNER_CONFIG_TOOLS) == 21
+
+
+def test_owner_config_hidden_for_default_capabilities():
+    """`*`、非交易角色能力、空能力都看不见配置面工具。"""
+    for caps in ((CAP_ALL,), RESEARCH_CAPS, ()):
+        hidden = [name for name in OWNER_CONFIG_TOOLS if tool_visible(name, caps, True)]
+        assert hidden == [], f"{caps} 不该看见配置面工具: {hidden}"
+
+
+def test_owner_config_visible_only_when_explicit():
+    """只要能力清单里字面写着 `strategy.config` 就可见（单独给也行）。"""
+    for caps in (CONFIG_GRANTED, (CAP_STRATEGY_CONFIG,)):
+        assert all(tool_visible(name, caps, True) for name in OWNER_CONFIG_TOOLS)
+    # 这道缝就是分层生效的地方：`*` 走 has_capability 会命中，走 has_explicit 不会
+    assert has_capability((CAP_ALL,), CAP_STRATEGY_CONFIG) is True
+    assert has_explicit_capability((CAP_ALL,), CAP_STRATEGY_CONFIG) is False
+
+
+def test_task_board_stays_visible_without_config():
+    """收活与回执是 agent 该做的：`task_list`/`task_update` 不跟着 `task_assign` 藏。"""
+    assert visible_tool_names(["task_list", "task_update"], (CAP_ALL,), True) == [
+        "task_list",
+        "task_update",
+    ]
+
+
+def test_role_capabilities_keep_explicit_config_alongside_star():
+    """`*` 压掉其余项，但 `*` 不覆盖的 `strategy.config` 必须保留，否则开了也白开。"""
+    assert default_capabilities("trading") == [CAP_ALL]
+    assert resolve_capabilities([CAP_ALL, CAP_STRATEGY_CONFIG], "trading") == [
+        CAP_ALL,
+        CAP_STRATEGY_CONFIG,
+    ]
+    assert resolve_capabilities([CAP_ALL, "market.read"], "trading") == [CAP_ALL]
+    assert resolve_capabilities([CAP_STRATEGY_CONFIG], "research") == [CAP_STRATEGY_CONFIG]
+
+
 @pytest.mark.asyncio
 async def test_mcp_tools_list_filtered_by_role(monkeypatch):
     async def _fake_request(method, path, **kwargs):
@@ -206,14 +271,36 @@ async def test_mcp_tools_list_filtered_by_role(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_mcp_tools_list_full_for_trading_role(monkeypatch):
+async def test_mcp_tools_list_for_trading_role_hides_owner_config(monkeypatch):
+    """交易角色（`*`）看到全量减 owner 配置面：`*` 不覆盖 `strategy.config`。"""
+
     async def _fake_request(method, path, **kwargs):
         return {"fact": {"capabilities": ["*"], "trading_enabled": True}}
 
     monkeypatch.setattr(mcp_server, "_request", _fake_request)
     tools = await mcp_server.server.list_tools()
-    assert len(tools) == EXPECTED_TOOL_COUNT
+    names = {t.name for t in tools}
+    assert len(tools) == EXPECTED_TOOL_COUNT - len(OWNER_CONFIG_TOOLS)
     assert {t.name for t in tools} >= {"order_place", "order_cancel"}
+    assert names & OWNER_CONFIG_TOOLS == set()
+
+
+@pytest.mark.asyncio
+async def test_mcp_tools_list_shows_owner_config_when_granted(monkeypatch):
+    """owner 在角色里显式写 `strategy.config` 后，配置面工具回来。"""
+
+    async def _fake_request(method, path, **kwargs):
+        return {
+            "fact": {
+                "capabilities": [CAP_ALL, CAP_STRATEGY_CONFIG],
+                "trading_enabled": True,
+            }
+        }
+
+    monkeypatch.setattr(mcp_server, "_request", _fake_request)
+    tools = await mcp_server.server.list_tools()
+    assert len(tools) == EXPECTED_TOOL_COUNT
+    assert {t.name for t in tools} >= OWNER_CONFIG_TOOLS
 
 
 @pytest.mark.asyncio
