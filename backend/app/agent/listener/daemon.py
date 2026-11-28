@@ -1917,7 +1917,9 @@ class Listener:
                     duration_s=round(result.duration_s, 1),
                     timing=timing,
                 )
-            elif text:
+            elif text and result.ok:
+                # 只有 CLI 真跑成功才把正文当 agent 回复；非 0 退出的 stdout 可能是
+                # 上游网关的报错（如 403 IP 白名单），物化进气泡会被误认成 agent 说的话
                 turn_extra: dict[str, Any] = {}
                 merged_batch_ids = ctx.event_payload.get("merged_batch_ids")
                 if merged_batch_ids:
@@ -1941,8 +1943,12 @@ class Listener:
                     )
             else:
                 failed_output = True
-                reason = parseable_output(result.stderr)[-800:] or (
-                    f"agent 没有产出可解析的输出，见本机日志（退出码 {result.exit_code}）"
+                # 失败原因：CLI 的报错不一定走 stderr（403 这类网关错误打在 stdout），
+                # 两边都看，取非空的那个，别把真实原因丢成「没有产出」
+                reason = (
+                    parseable_output(result.stderr)[-800:]
+                    or parseable_output(result.stdout)[-800:]
+                    or f"agent 没有产出可解析的输出，见本机日志（退出码 {result.exit_code}）"
                 )
                 await writer.error(
                     reason,
@@ -1955,9 +1961,21 @@ class Listener:
             if message_id is not None:
                 await self.client.finish_message(message_id)
             plain = parseable_output(result.stdout)
-            if not streamed and plain:
+            if not streamed and plain and result.ok:
                 # 没流式（比如 CLI 不逐行输出）：退回一次性发送（同样不许发原始 JSON）
                 await self.client.say(plain[:4000])
+            if not result.ok:
+                # 旧链路没有 error 通道（占位消息上面已收尾），但失败不能静默：
+                # 非 0 退出的 stdout 可能是 CLI/网关的报错，绝不能当 agent 回复发出去
+                failed_output = True
+                logger.warning(
+                    "CLI 本轮未成功（exit_code=%s timed_out=%s cancelled=%s），"
+                    "输出不作为 agent 回复发送：%s",
+                    result.exit_code,
+                    result.timed_out,
+                    result.cancelled,
+                    (parseable_output(result.stderr) or plain)[-300:],
+                )
 
         if started_acp:
             logger.info(
