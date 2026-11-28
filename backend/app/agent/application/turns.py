@@ -186,47 +186,54 @@ class AppendTurnEvents:
                     batch_id,
                 )
             text = text[:MAX_CHAT_CHARS]
-            room_message, room_id = await self._append_room_reply(
-                agent_id=agent_id, batch_id=batch_id, text=text
-            )
-            if room_message is not None:
-                # 群聊轮：回复只落房间，绝不写进单聊（否则用户在单聊里会看到群里的回答）
-                message = {
-                    "id": room_message["id"],
-                    "batch_id": batch_id,
-                    "room_id": room_id,
-                    "content": room_message["content"],
-                    "blocks": [],
-                    "created_at": room_message.get("created_at"),
-                }
+            if not text:
+                # 空正文不物化消息：这是 agent 的 noop 轮（listener 侧已按 wake_done 判定收尾），
+                # 物化出来就是 /chat 里一条空气泡（历史脏数据 `content=''` 即此来源）。
+                logger.info(
+                    "turn.empty agent=%s batch=%s 空正文不物化消息", agent_id, batch_id
+                )
             else:
-                meta: dict = {"batch_id": batch_id, "streaming": False, "done": True}
-                # 离线队列合并：这一轮回答的是哪几条用户消息带来的几个 batch
-                # （回复只物化在最新 batch 上，原始 batch 记在 meta 里可追溯）
-                merged_batch_ids = done_payload.get("merged_batch_ids")
-                if isinstance(merged_batch_ids, list) and merged_batch_ids:
-                    meta["merged_batch_ids"] = [str(item) for item in merged_batch_ids]
-                blocks = _collect_blocks(
-                    await self.conversations.list_events(
-                        conversation_id=conversation.id, batch_id=batch_id, limit=5000
+                room_message, room_id = await self._append_room_reply(
+                    agent_id=agent_id, batch_id=batch_id, text=text
+                )
+                if room_message is not None:
+                    # 群聊轮：回复只落房间，绝不写进单聊（否则用户在单聊里会看到群里的回答）
+                    message = {
+                        "id": room_message["id"],
+                        "batch_id": batch_id,
+                        "room_id": room_id,
+                        "content": room_message["content"],
+                        "blocks": [],
+                        "created_at": room_message.get("created_at"),
+                    }
+                else:
+                    meta: dict = {"batch_id": batch_id, "streaming": False, "done": True}
+                    # 离线队列合并：这一轮回答的是哪几条用户消息带来的几个 batch
+                    # （回复只物化在最新 batch 上，原始 batch 记在 meta 里可追溯）
+                    merged_batch_ids = done_payload.get("merged_batch_ids")
+                    if isinstance(merged_batch_ids, list) and merged_batch_ids:
+                        meta["merged_batch_ids"] = [str(item) for item in merged_batch_ids]
+                    blocks = _collect_blocks(
+                        await self.conversations.list_events(
+                            conversation_id=conversation.id, batch_id=batch_id, limit=5000
+                        )
                     )
-                )
-                if blocks:
-                    meta["blocks"] = blocks
-                row, _created = await self.chat.ensure_chat_message(
-                    agent_id=agent_id,
-                    role=ChatRole.AGENT,
-                    content=text,
-                    batch_id=batch_id,
-                    meta=meta,
-                )
-                message = {
-                    "id": row.id,
-                    "batch_id": batch_id,
-                    "content": row.content,
-                    "blocks": blocks,
-                    "created_at": to_beijing_iso(row.created_at) if row.created_at else None,
-                }
+                    if blocks:
+                        meta["blocks"] = blocks
+                    row, _created = await self.chat.ensure_chat_message(
+                        agent_id=agent_id,
+                        role=ChatRole.AGENT,
+                        content=text,
+                        batch_id=batch_id,
+                        meta=meta,
+                    )
+                    message = {
+                        "id": row.id,
+                        "batch_id": batch_id,
+                        "content": row.content,
+                        "blocks": blocks,
+                        "created_at": to_beijing_iso(row.created_at) if row.created_at else None,
+                    }
 
         return {
             "conversation_id": conversation.id,

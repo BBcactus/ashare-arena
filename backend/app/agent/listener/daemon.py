@@ -1271,6 +1271,10 @@ class Listener:
         # 把 CLI 输出映射成 turn 事件写库，消息由服务端在 done 时物化；
         # 旧唤醒（payload 无 batch_id）仍走老路径。
         streamed: list[str] = []
+        # 本轮 agent 有没有调过收尾工具 `wake_done`（ACP 的工具调用事件里能看到）。
+        # 空正文 + 调过 = noop 轮（「看过了，决定不说」），与「CLI 没产出」是两回事：
+        # 前者静默收尾，后者仍然报错。
+        wake_done_seen = False
         writer: TurnWriter | None = None
         message_id: int | None = None
         if batch_id:
@@ -1323,6 +1327,11 @@ class Listener:
                 await writer.block(block)
 
         async def on_tool_call(payload: dict[str, Any]) -> None:
+            nonlocal wake_done_seen
+            name = str(payload.get("name") or "")
+            # MCP 工具名形如 `mcp__<server>__wake_done`（见 acp/transport._mcp_ref）
+            if name.endswith("wake_done"):
+                wake_done_seen = True
             if writer is not None:
                 await writer.tool_call(payload)
 
@@ -1667,6 +1676,7 @@ class Listener:
                 acp_rotate_reason = ""
                 attempt = 1
                 streamed.clear()
+                wake_done_seen = False
                 if writer is not None:
                     await writer.start()  # reset：丢掉复用失败前可能流出的半截
                     await writer.progress("上一轮会话不可用，已新开本轮会话")
@@ -1684,6 +1694,7 @@ class Listener:
                 )
                 use_acp = active.profile.is_acp
                 streamed.clear()
+                wake_done_seen = False
                 if writer is not None:
                     writer.use_cli_transport()
                     await writer.start()  # reset：覆盖刚才 ACP 流出去的半截内容
@@ -1709,6 +1720,7 @@ class Listener:
                 resume_id = ""
                 attempt = 1
                 streamed.clear()
+                wake_done_seen = False
                 if writer is not None:
                     await writer.start()  # reset：覆盖刚才流出去的半截内容
                 continue
@@ -1941,6 +1953,14 @@ class Listener:
                     await self.client.room_reply(
                         int(room_id), text, batch_id=batch_id or None
                     )
+            elif result.ok and wake_done_seen:
+                # 空转（noop）：agent 自己走完了收尾，这轮没有任何正文。
+                # 「看过但决定不说」不是失败——不物化消息、不报红，只留一行日志。
+                logger.info(
+                    "turn.noop session=%s cli=%s 已收尾且无正文，静默不推送",
+                    session_id,
+                    cli,
+                )
             else:
                 failed_output = True
                 # 失败原因：CLI 的报错不一定走 stderr（403 这类网关错误打在 stdout），

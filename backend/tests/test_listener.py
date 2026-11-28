@@ -583,6 +583,69 @@ async def test_run_session_acp_emits_typed_turn_events(tmp_path: Path, monkeypat
     assert [h["name"] for h in servers[0]["headers"]] == ["X-Arena-Session"]
 
 
+async def test_run_session_silences_noop_turn_with_wake_done(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """空正文 + 调过 wake_done = noop 轮：不推 done、不报 error，outcome 仍是 acted。
+
+    「看过但决定不说」不是失败；只有没调收尾工具的空输出才是失败（见
+    `test_run_session_rejects_raw_stream_json_instead_of_done`）。
+    """
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+
+    monkeypatch.setattr(
+        daemon_mod,
+        "detect_adapter",
+        lambda cli, configured="": {
+            "available": True,
+            "path": "/fake/claude-agent-acp",
+            "kind": cli,
+            "version": "",
+            "reason": "找到 /fake/claude-agent-acp",
+            "source": "PATH",
+        },
+    )
+
+    async def fake_acp(**kwargs):
+        # agent 看了一圈，没有正文，直接调 wake_done 收尾
+        await kwargs["on_tool_call"](
+            {"call_id": "c9", "name": "mcp__ashare-arena__wake_done", "status": "pending"}
+        )
+        return RunResult(
+            exit_code=0,
+            stdout="",
+            stderr="",
+            duration_s=0.2,
+            session_id="sess-noop",
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_acp_streaming", fake_acp)
+
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(
+            agent_id=7, cli="claude", workdir=tmp_path, transport="acp"
+        )
+    )
+    client = FakeTurnClient()
+    listener.client = client
+
+    async def fake_context(item):
+        return (_ctx(event_payload={"batch_id": "turn-noop"}), EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+
+    outcome = await listener._run_session(
+        {"session_id": "wake:93", "run_id": 48, "agent_id": 7, "event_payload": {"batch_id": "turn-noop"}}
+    )
+
+    assert outcome is not None and outcome.outcome == "acted"
+    kinds = client.kinds()
+    assert "done" not in kinds
+    assert "error" not in kinds
+    assert "tool_call" in kinds
+
+
 async def test_run_session_acp_missing_adapter_writes_error(
     tmp_path: Path, monkeypatch
 ) -> None:
