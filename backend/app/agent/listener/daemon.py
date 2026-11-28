@@ -159,6 +159,24 @@ def turn_batch_of(item: Mapping[str, Any]) -> str:
     )
 
 
+def wake_outcome_of_result(payload: Mapping[str, Any]) -> str:
+    """wake_done 的返回体里读本轮结果（`{"fact": {"run_closed": true, "outcome": "noop"}}`）。
+
+    拿不到就返回空串——不猜。`run_closed` 是 wake_done 独有的，别的工具不会带。
+    """
+    content = payload.get("content")
+    if not isinstance(content, str) or not content.strip():
+        return ""
+    try:
+        body = json.loads(content)
+    except (TypeError, ValueError):
+        return ""
+    fact = body.get("fact") if isinstance(body, dict) else None
+    if not isinstance(fact, Mapping) or fact.get("run_closed") is not True:
+        return ""
+    return str(fact.get("outcome") or "").strip()
+
+
 def claim_tier(item: Mapping[str, Any], fallback: float) -> tuple[float, int, bool]:
     """认领回执的执行档位 → `(单 run 超时秒数, 续跑次数, 是否要求 checkpoint)`。
 
@@ -1335,8 +1353,10 @@ class Listener:
             # MCP 工具名形如 `mcp__<server>__wake_done`（见 acp/transport._mcp_ref）
             if name.endswith("wake_done"):
                 wake_done_seen = True
-                # 工具入参（ACP rawInput）：outcome=noop 是本轮静默的权威判据，
-                # 不靠正文长度去猜——agent 每轮 noop 都可能写一段「为什么不说」。
+                # 工具入参（ACP rawInput）：outcome=noop 是本轮静默的判据之一，不靠正文长度去猜——
+                # agent 每轮 noop 都可能写一段「为什么不说」。注意 claude-agent-acp 在
+                # `status=pending` 的 tool_call 上 rawInput 是空的，这里在真实链路上常拿不到值；
+                # 主判据是 `on_tool_result` 读 wake_done 返回体的 `fact.outcome`，两条路任一命中即静默。
                 args = payload.get("input")
                 if isinstance(args, Mapping) and (
                     str(args.get("outcome") or "").strip() == "noop"
@@ -1346,6 +1366,13 @@ class Listener:
                 await writer.tool_call(payload)
 
         async def on_tool_result(payload: dict[str, Any]) -> None:
+            nonlocal noop_declared
+            # 主判据：wake_done 的**返回体**里 `fact.run_closed` + `fact.outcome`。
+            # claude-agent-acp 在 `status=pending` 的 tool_call 上给的是空 rawInput（参数还没透传），
+            # 所以 `on_tool_call` 里读 `input.outcome` 在真实链路上拿不到值；返回体则带着
+            # `CompleteWake` 落库后的权威结果，且赶到进程退出之前。
+            if not noop_declared and wake_outcome_of_result(payload) == "noop":
+                noop_declared = True
             if writer is not None:
                 await writer.tool_result(payload)
 

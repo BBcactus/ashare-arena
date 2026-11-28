@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：noop 静默改从 `wake_done` 返回体判（item 292，2026-11-28）
+
+- 背景：item 291 的判据在真实链路上**永远拿不到值**。真库 `agent_conversation_events` 里 `wake_done` 的 tool_call 事件 `input` 是空对象 `{}`（claude-agent-acp 在 `status=pending` 的更新里给空 `rawInput`，参数没透传），`isinstance(args, Mapping)` 成立但 `args.get("outcome")` 是 `None` → `noop_declared` 恒为 False → 退回 `wake_done_seen` 分支 → 有正文的 noop 轮照旧物化成消息，owner 报的现象仍在。
+- 可靠信号：同一调用的 `tool_result` 事件 `content` 是服务器回的 JSON 字符串 `{"fact": {"run_closed": true, "outcome": "noop", "summary": "…", "next_scheduled": "…"}}`。`run_closed` 是 `CompleteWake` 落库后回的权威结果、只有 `wake_done` 会带，且到达在进程退出之前（真库时间 04:02:15.873），终态分支读得到。
+- `listener/daemon.py`：新增模块级纯函数 `wake_outcome_of_result(payload) -> str`（`content` 非字符串/空/非法 JSON/非 dict/无 `fact.run_closed=true` 一律返回空串，不猜）；`on_tool_result` 里 `not noop_declared and wake_outcome_of_result(payload) == "noop"` 时置位，原有 `writer.tool_result` 保留；**保留** `on_tool_call` 读 `input.outcome` 的老路径（别的适配器可能给得出），两条路任一命中即静默，注释写明 claude-agent-acp 的 rawInput 是空的、主判据是返回体。终态分支与 3 处 `noop_declared = False` 重置未动。
+- 测试：`tests/test_listener.py` 的 `_run_acp_turn` 加 `wake_result` 参数（tool_result 的 `content`），`wake_args` 允许 `None`（模拟真实空 `{}`）；新增 `test_run_session_silences_noop_via_wake_done_result`（主用例：空 input + 返回体 noop + 有正文 → 无 `done`/`error`、末尾 reset 清屏）、`test_run_session_pushes_done_for_acted_result_body`（返回体 acted 照常 done，不误杀）、`test_run_session_ignores_plain_tool_result_content`（无 `run_closed` 的普通返回不影响出消息）、`test_wake_outcome_of_result_parses_only_run_closed_receipts`（纯函数边界）；item 291 的 4 条 `input.outcome` 回归保留并通过。
+- 验证：`pytest tests/test_listener.py tests/test_turn_stream.py -q` → 82 passed；`ruff check app tests` → All checks passed；`check_docs.py` 0 error 0 warning；无迁移、无新依赖。
+- 未做/风险：CLI（非 ACP）传输若不产 `tool_result` 回调，仍拿不到返回体——与 item 291 同一类缺口（runner 未暴露工具回调），另做。
+
 ### ✅ 已落地：noop 轮即使有正文也一律静默（2026-11-28）
 
 - 背景：owner 反馈「chat 页面还是会收到资讯的 noop 输出」。item 290 只修了「**没有正文**的 noop 轮」，判据是 `wake_done_seen`；真实数据里 agent 每轮 noop 都会写一段「判断：…这只是资讯，暂不构成交易信号，本轮 noop」，于是照常走 `done` 被物化成消息（chat_message 733/734/735/738/739/741/743，对应 run_record.outcome='noop'，origin='rule'）。
