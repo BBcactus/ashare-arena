@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：CLI 失败输出不再物化成 agent 对话消息（item 289，2026-11-28）
+
+- 背景：owner 在 /chat 看到一条 agent 消息「Failed to authenticate. API Error: 403 Source IP 223.73.119.119 is not in the API Key allowlist」。那一轮 agent 根本没进入模型回合——claude CLI 打上游网关（腾讯 TokenHub，经本机 18789 代理）被 403 拒，报错打在 **stdout** 后非 0 退出；listener 把 stdout 当成 agent 的回复物化进了气泡。
+- 根因：物化前没检查 `RunResult.ok`（`listener/runner.py:253`，`exit_code == 0 and not timed_out and not cancelled`）。两处都漏：新链路 `elif text:` → `writer.done(text)`；旧链路 `if not streamed and plain:` → `client.say(plain[:4000])`。
+- `listener/daemon.py`：新链路改 `elif text and result.ok:`，失败落 `writer.error`；该分支的 `reason` 原来只看 stderr，403 这类网关错误打在 stdout，改为「stderr 优先、为空再取 stdout」，不再把真实原因丢成「没有产出」。旧链路 `say` 加 `result.ok` 门槛，失败置 `failed_output = True` 并 `logger.warning`（带 exit_code/timed_out/cancelled 与输出尾巴）——旧链路没有 error 通道，但失败不能静默。
+- 测试：`tests/test_listener.py` 新增两条回归（403 文本打在 stdout、stderr 为空：新链路断言落 `error` 且**没有** `done`、reason 带得上原文；旧链路断言 `say` 未被调用），并复用原有 `exit_code=0` 用例做对照。
+- 验证：`pytest tests/test_listener.py tests/test_listener_cli_banner.py -q` → 69 passed；`ruff check app tests` → All checks passed；`check_docs.py` 0 error 0 warning；`check_changelog_monotonic.py` OK；本片无迁移。
+- 未做/风险：修完后失败以 error 事件（新链路，前端显示失败原因）或日志（旧链路）呈现，**不再伪装成 agent 说话**；但 403 本身是环境问题（API Key 源 IP 白名单），需 owner 在 TokenHub 侧把出口 IP 加进白名单，代码侧只保证「失败不被当成回复」。
+
 ### ✅ 已落地：身份域派发断链 + 严重度对齐（item 288 片2，2026-11-28）
 
 - 背景：审计 §2.3 的「改了配置 / 停启 / 解绑 / 删除都不会叫醒任何 agent」。根因是**用错了投递入口**：`EventStorePort.append`（`shared/events/infrastructure/sql_store.py`）只 `INSERT ... ON CONFLICT DO NOTHING`，匹配订阅、写 `wake_queue`、跑旁路钩子全在 `PublishEvent.execute` 里；身份域四个事件全走 `append`，于是只有「落库」没有「派发」。比赛域一直是对的（`competition/infrastructure/sql_repository.py` 的 `repo.emit` 包了 `PublishEvent`）。

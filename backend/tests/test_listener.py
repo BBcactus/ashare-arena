@@ -1011,6 +1011,93 @@ async def test_run_session_falls_back_to_legacy_without_batch(
     assert client.say_calls == 1  # 旧链路：没有流式就一次性发送
 
 
+#: item 289：CLI 打上游网关被 403 拒绝时打在 stdout 的错误（非 0 退出）
+_AUTH_403_OUTPUT = (
+    "Failed to authenticate. API Error: 403 Source IP 223.73.119.119 is not in "
+    "the API Key allowlist. Please check whether the IP is within the allowlist "
+    "range on the API Key management page."
+)
+
+
+def _patch_failed_cli_run(monkeypatch, *, stdout: str = _AUTH_403_OUTPUT) -> None:
+    """CLI 非 0 退出、报错打在 stdout、stderr 为空（本次 403 的真实形态）。"""
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+
+    async def fake_run(
+        preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
+        on_progress=None, on_session=None, on_thinking=None, on_block=None,
+        cancel_check=None, token_limit=None, on_usage=None,
+    ):
+        return RunResult(
+            exit_code=1, stdout=stdout, stderr="", duration_s=0.3,
+            timed_out=False,
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+
+
+async def test_run_session_failed_cli_stdout_becomes_error_not_reply(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """新链路：非 0 退出时 stdout 的报错落 error，绝不 materialize 成 agent 回复。"""
+    from app.agent.listener import daemon as daemon_mod
+
+    _patch_failed_cli_run(monkeypatch)
+
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(agent_id=7, cli="claude", workdir=tmp_path)
+    )
+    client = FakeTurnClient()
+    listener.client = client
+
+    async def fake_context(item):
+        return (_ctx(event_payload={"batch_id": "turn-f1"}), EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+
+    outcome = await listener._run_session(
+        {"session_id": "wake:95", "run_id": 51, "agent_id": 7, "event_payload": {"batch_id": "turn-f1"}}
+    )
+
+    assert outcome is not None and outcome.outcome == "blocked"
+    assert "done" not in client.kinds()  # 失败输出不许当 agent 回复
+    assert client.kinds()[-1] == "error"
+    payload = client.batches[-1][1]["payload"]
+    # reason 取的是 stdout（stderr 为空）且带得上原始报错
+    assert "403" in payload["message"]
+    assert "Failed to authenticate" in payload["message"]
+    assert client.say_calls == 0
+
+
+async def test_run_session_failed_cli_legacy_path_does_not_say(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """旧链路（无 batch）：非 0 退出同样不许把 stdout 当 agent 回复发出去。"""
+    from app.agent.listener import daemon as daemon_mod
+
+    _patch_failed_cli_run(monkeypatch)
+
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(agent_id=7, cli="claude", workdir=tmp_path)
+    )
+    client = FakeTurnClient()
+    listener.client = client
+
+    async def fake_context(item):
+        return (_ctx(event_payload={}), EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+
+    outcome = await listener._run_session(
+        {"session_id": "wake:96", "agent_id": 7, "event_payload": {}}
+    )
+
+    assert client.say_calls == 0  # 403 文本没有物化成消息
+    assert client.kinds() == []
+    assert outcome is not None and outcome.outcome == "blocked"
+
+
 # -- CLI 输出解析 / 会话续用（docs/agent-chat-latency.md 优化项 A、C）--------------
 
 
