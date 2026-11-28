@@ -652,9 +652,18 @@ _NOOP_EXPLANATION = "判断：这只是资讯，暂不构成交易信号，本�
 
 
 async def _run_acp_turn(
-    tmp_path: Path, monkeypatch, *, text: str, wake_args: dict
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    text: str,
+    wake_args: dict | None,
+    wake_result: str | None = None,
 ):
-    """跑一轮 ACP：按需先流正文，再调 `wake_done`，返回 (outcome, client)。"""
+    """跑一轮 ACP：按需先流正文，再调 `wake_done`，返回 (outcome, client)。
+
+    `wake_args` 是 tool_call 的 `input`（claude-agent-acp 上真实值常常为空）；
+    `wake_result` 是 tool_result 的 `content`（服务器回执，主判据在这里）。
+    """
     from app.agent.listener import daemon as daemon_mod
     from app.agent.listener.runner import RunResult
 
@@ -679,9 +688,13 @@ async def _run_acp_turn(
                 "call_id": "c9",
                 "name": "mcp__ashare-arena__wake_done",
                 "status": "pending",
-                "input": wake_args,
+                "input": wake_args or {},
             }
         )
+        if wake_result is not None:
+            await kwargs["on_tool_result"](
+                {"call_id": "c9", "status": "ok", "content": wake_result}
+            )
         return RunResult(
             exit_code=0,
             stdout="",
@@ -784,6 +797,87 @@ async def test_run_session_pushes_done_when_outcome_acted(
     assert kinds[-1] == "done"
     assert "error" not in kinds
     assert client.batches[-1][1]["payload"]["text"] == "已加仓半导体，理由写进 note 了"
+
+
+def test_wake_outcome_of_result_parses_only_run_closed_receipts() -> None:
+    """纯解析：只认带 `fact.run_closed=true` 的 JSON 字符串，其余一律空串（不猜）。"""
+    from app.agent.listener.daemon import wake_outcome_of_result
+
+    noop = '{"fact": {"run_closed": true, "outcome": "noop"}}'
+    assert wake_outcome_of_result({"content": noop}) == "noop"
+    # 没有 run_closed 的普通工具返回体
+    assert wake_outcome_of_result({"content": '{"fact": {"events": []}}'}) == ""
+    assert wake_outcome_of_result({"content": '{"fact": {"run_closed": false}}'}) == ""
+    # 非字符串 / 空 / 非法 JSON / 非对象一律不猜
+    assert wake_outcome_of_result({"content": {"fact": {}}}) == ""
+    assert wake_outcome_of_result({"content": "  "}) == ""
+    assert wake_outcome_of_result({"content": "not json"}) == ""
+    assert wake_outcome_of_result({}) == ""
+
+
+async def test_run_session_silences_noop_via_wake_done_result(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """主判据：claude-agent-acp 的 tool_call rawInput 是空的。
+
+    真实链路里 `input` 是 `{}`（参数没透传），`input.outcome` 永远读不到；
+    noop 只能从 `tool_result.content` 的 `fact.run_closed + fact.outcome` 读。
+    """
+    outcome, client = await _run_acp_turn(
+        tmp_path,
+        monkeypatch,
+        text=_NOOP_EXPLANATION,
+        wake_args=None,
+        wake_result='{"fact": {"run_closed": true, "outcome": "noop"}}',
+    )
+
+    assert outcome is not None and outcome.outcome == "acted"
+    kinds = client.kinds()
+    assert "done" not in kinds
+    assert "error" not in kinds
+    # 正文已经流出去过，终态补 reset 清屏
+    assert kinds[-1] == "reset"
+    assert not any(
+        _NOOP_EXPLANATION in str(event["payload"].get("text") or "")
+        for _, event in client.batches
+    )
+
+
+async def test_run_session_pushes_done_for_acted_result_body(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """返回体 `outcome=acted` + 正文照常 done：返回体判据不能误杀正常轮。"""
+    outcome, client = await _run_acp_turn(
+        tmp_path,
+        monkeypatch,
+        text="已加仓半导体，理由写进 note 了",
+        wake_args=None,
+        wake_result='{"fact": {"run_closed": true, "outcome": "acted"}}',
+    )
+
+    assert outcome is not None and outcome.outcome == "acted"
+    kinds = client.kinds()
+    assert kinds[-1] == "done"
+    assert "error" not in kinds
+    assert client.batches[-1][1]["payload"]["text"] == "已加仓半导体，理由写进 note 了"
+
+
+async def test_run_session_ignores_plain_tool_result_content(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """普通工具返回体（如 event_list，没有 `run_closed`）不影响正常出消息。"""
+    outcome, client = await _run_acp_turn(
+        tmp_path,
+        monkeypatch,
+        text="处理完毕",
+        wake_args=None,
+        wake_result='{"fact": {"events": []}, "gap": "", "as_of": "2026-11-30T09:00:00+08:00"}',
+    )
+
+    assert outcome is not None and outcome.outcome == "acted"
+    kinds = client.kinds()
+    assert kinds[-1] == "done"
+    assert "error" not in kinds
 
 
 async def test_run_session_acp_missing_adapter_writes_error(
