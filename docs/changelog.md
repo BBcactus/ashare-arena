@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：noop 轮即使有正文也一律静默（2026-11-28）
+
+- 背景：owner 反馈「chat 页面还是会收到资讯的 noop 输出」。item 290 只修了「**没有正文**的 noop 轮」，判据是 `wake_done_seen`；真实数据里 agent 每轮 noop 都会写一段「判断：…这只是资讯，暂不构成交易信号，本轮 noop」，于是照常走 `done` 被物化成消息（chat_message 733/734/735/738/739/741/743，对应 run_record.outcome='noop'，origin='rule'）。
+- 根因：判据看的是「有没有正文」，而不是「agent 自己报的 outcome」。`wake_done` 的参数在 `on_tool_call(payload["input"])` 里就能拿到（ACP `rawInput`），`outcome=noop` 是这一轮静默的权威信号。
+- `listener/daemon.py`：加局部标记 `noop_declared`（与 `wake_done_seen` 同生命周期，3 处重试/降级清零点一并清零）；`on_tool_call` 里 `name.endswith("wake_done")` 且 `input` 是 Mapping、`outcome=noop` 时置位；终态分支改 `elif text and result.ok and not noop_declared:` 才 `done`，noop 走 `elif result.ok and (noop_declared or wake_done_seen):` 只打日志。**往外推一层**：正文可能已以 `text/delta` 流给前端（超过 400 字节流阈值就会 flush），静默分支在终态前补一次 `writer.start()`（发 reset）把页面上已流出的解释清掉，否则「为什么不说话」的那段字会挂在气泡里直到轮次退订；短文本本就还在 writer 缓冲、不 flush 即不落库。
+- `listener/prompt.py`：CLOSING_RULES 补硬口径——`outcome=noop` 的轮次正文一律不展示，不要写「判断/核对/本轮 noop」的复述，直接收尾；要留档写 `note_add`/`output_write`。`tests/prompt_golden.json` 用合并后的 prompt.py 重算，5 个 case 的 full 段只多这条（3 行），resume 段逐字节不变。
+- 测试：`tests/test_listener.py` 新增 `test_run_session_silences_declared_noop_without_text`、`test_run_session_discards_text_on_declared_noop`（**关键**：有正文 + `outcome=noop` → 无 `done`/`error`，正文不进事件流）、`test_run_session_clears_streamed_text_on_declared_noop`（长正文已流出 → 末尾 reset 清屏）、`test_run_session_pushes_done_when_outcome_acted`（`outcome=acted` + 正文照常 done，不误杀）；保留 `test_run_session_rejects_raw_stream_json_instead_of_done`（没调 `wake_done` 的成功空输出仍报错）。
+- 验证：`pytest tests/test_listener.py tests/test_turn_stream.py -q` → 78 passed；`pytest tests/test_agent_prompt_audit.py -q` → 15 passed；`ruff check app tests` → All checks passed；`check_docs.py` 0 error 0 warning；无迁移、无新依赖。
+- 未做/风险：CLI 传输（非 ACP）仍不产 `tool_call` 回调，CLI + 转发模式（`batch_id`）走 ACP 之外的路径时拿不到 `wake_done` 参数——那类成功有正文的轮次仍按正文推送；要区分得让 runner 暴露工具调用回调，另做。
+
 ### ✅ 已落地：noop 空转轮不再往 /chat 推消息（2026-11-28）
 
 - 背景：owner 要求「判断不需要回复时，不要往控制台推送消息」。ACP/writer 链路的 noop 轮（CLI exit 0、agent 看完主动收尾、没有任何正文）会掉进 `else:` 发 `writer.error`（「agent 没有产出可解析的输出」），前端渲染成红色提示；服务端 `AppendTurnEvents` 还会把空正文 `done` 物化成空气泡（历史脏数据 `content=''` 的来源）——都是把「看过但决定不说」当成了失败。
