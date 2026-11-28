@@ -1275,6 +1275,9 @@ class Listener:
         # 空正文 + 调过 = noop 轮（「看过了，决定不说」），与「CLI 没产出」是两回事：
         # 前者静默收尾，后者仍然报错。
         wake_done_seen = False
+        # agent 明确报了 `outcome=noop`：这轮它自己说了「不说话」，哪怕顺手写了正文
+        # （解释为什么不说）也不物化——控制台不该为「没有结论」留一条消息。
+        noop_declared = False
         writer: TurnWriter | None = None
         message_id: int | None = None
         if batch_id:
@@ -1327,11 +1330,18 @@ class Listener:
                 await writer.block(block)
 
         async def on_tool_call(payload: dict[str, Any]) -> None:
-            nonlocal wake_done_seen
+            nonlocal wake_done_seen, noop_declared
             name = str(payload.get("name") or "")
             # MCP 工具名形如 `mcp__<server>__wake_done`（见 acp/transport._mcp_ref）
             if name.endswith("wake_done"):
                 wake_done_seen = True
+                # 工具入参（ACP rawInput）：outcome=noop 是本轮静默的权威判据，
+                # 不靠正文长度去猜——agent 每轮 noop 都可能写一段「为什么不说」。
+                args = payload.get("input")
+                if isinstance(args, Mapping) and (
+                    str(args.get("outcome") or "").strip() == "noop"
+                ):
+                    noop_declared = True
             if writer is not None:
                 await writer.tool_call(payload)
 
@@ -1677,6 +1687,7 @@ class Listener:
                 attempt = 1
                 streamed.clear()
                 wake_done_seen = False
+                noop_declared = False
                 if writer is not None:
                     await writer.start()  # reset：丢掉复用失败前可能流出的半截
                     await writer.progress("上一轮会话不可用，已新开本轮会话")
@@ -1695,6 +1706,7 @@ class Listener:
                 use_acp = active.profile.is_acp
                 streamed.clear()
                 wake_done_seen = False
+                noop_declared = False
                 if writer is not None:
                     writer.use_cli_transport()
                     await writer.start()  # reset：覆盖刚才 ACP 流出去的半截内容
@@ -1721,6 +1733,7 @@ class Listener:
                 attempt = 1
                 streamed.clear()
                 wake_done_seen = False
+                noop_declared = False
                 if writer is not None:
                     await writer.start()  # reset：覆盖刚才流出去的半截内容
                 continue
@@ -1929,7 +1942,7 @@ class Listener:
                     duration_s=round(result.duration_s, 1),
                     timing=timing,
                 )
-            elif text and result.ok:
+            elif text and result.ok and not noop_declared:
                 # 只有 CLI 真跑成功才把正文当 agent 回复；非 0 退出的 stdout 可能是
                 # 上游网关的报错（如 403 IP 白名单），物化进气泡会被误认成 agent 说的话
                 turn_extra: dict[str, Any] = {}
@@ -1953,13 +1966,18 @@ class Listener:
                     await self.client.room_reply(
                         int(room_id), text, batch_id=batch_id or None
                     )
-            elif result.ok and wake_done_seen:
-                # 空转（noop）：agent 自己走完了收尾，这轮没有任何正文。
-                # 「看过但决定不说」不是失败——不物化消息、不报红，只留一行日志。
+            elif result.ok and (noop_declared or wake_done_seen):
+                # 空转（noop）：agent 自己说了「这轮不说话」。即使它顺手写了正文
+                # （解释为什么不说），也不物化——控制台不该为「没有结论」留一条消息。
+                # 「看过但决定不说」不是失败：不报红，只留一行日志。
+                # 正文已经以 delta 流给前端了，终态前补一条 reset 把它清掉，否则
+                # 页面上会挂着一段「为什么不说」的解释，直到轮次退订。
+                await writer.start()
                 logger.info(
-                    "turn.noop session=%s cli=%s 已收尾且无正文，静默不推送",
+                    "turn.noop session=%s cli=%s declared=%s 有正文也静默",
                     session_id,
                     cli,
+                    noop_declared,
                 )
             else:
                 failed_output = True

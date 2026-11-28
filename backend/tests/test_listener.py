@@ -646,6 +646,146 @@ async def test_run_session_silences_noop_turn_with_wake_done(
     assert "tool_call" in kinds
 
 
+#: 真实数据里 agent 每轮 noop 都会写一段「判断：…本轮 noop」的解释：
+#: 「不说话」必须由 `wake_done` 的参数判，不能靠有没有正文去猜。
+_NOOP_EXPLANATION = "判断：这只是资讯，暂不构成交易信号，本轮 noop"
+
+
+async def _run_acp_turn(
+    tmp_path: Path, monkeypatch, *, text: str, wake_args: dict
+):
+    """跑一轮 ACP：按需先流正文，再调 `wake_done`，返回 (outcome, client)。"""
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+
+    monkeypatch.setattr(
+        daemon_mod,
+        "detect_adapter",
+        lambda cli, configured="": {
+            "available": True,
+            "path": "/fake/claude-agent-acp",
+            "kind": cli,
+            "version": "",
+            "reason": "找到 /fake/claude-agent-acp",
+            "source": "PATH",
+        },
+    )
+
+    async def fake_acp(**kwargs):
+        if text:
+            await kwargs["on_text"](text)
+        await kwargs["on_tool_call"](
+            {
+                "call_id": "c9",
+                "name": "mcp__ashare-arena__wake_done",
+                "status": "pending",
+                "input": wake_args,
+            }
+        )
+        return RunResult(
+            exit_code=0,
+            stdout="",
+            stderr="",
+            duration_s=0.2,
+            session_id="sess-acp-noop",
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_acp_streaming", fake_acp)
+
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(
+            agent_id=7, cli="claude", workdir=tmp_path, transport="acp"
+        )
+    )
+    client = FakeTurnClient()
+    listener.client = client
+
+    async def fake_context(item):
+        return (_ctx(event_payload={"batch_id": "turn-acp-noop"}), EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+
+    outcome = await listener._run_session(
+        {
+            "session_id": "wake:94",
+            "run_id": 49,
+            "agent_id": 7,
+            "event_payload": {"batch_id": "turn-acp-noop"},
+        }
+    )
+    return outcome, client
+
+
+async def test_run_session_silences_declared_noop_without_text(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """`outcome=noop` 参数 + 空正文：终态不落 done/error。"""
+    outcome, client = await _run_acp_turn(
+        tmp_path, monkeypatch, text="", wake_args={"outcome": "noop"}
+    )
+
+    assert outcome is not None and outcome.outcome == "acted"
+    kinds = client.kinds()
+    assert "done" not in kinds
+    assert "error" not in kinds
+
+
+async def test_run_session_discards_text_on_declared_noop(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """**关键**：`outcome=noop` 即使写了正文（解释为什么不说）也一字不推。
+
+    正文已经以 delta 流给前端了，终态前必须补 reset 清掉，否则页面上会挂着
+    「判断：…本轮 noop」那段解释。
+    """
+    outcome, client = await _run_acp_turn(
+        tmp_path, monkeypatch, text=_NOOP_EXPLANATION, wake_args={"outcome": "noop"}
+    )
+
+    assert outcome is not None and outcome.outcome == "acted"
+    kinds = client.kinds()
+    assert "done" not in kinds
+    assert "error" not in kinds
+    # 正文一个字都没进事件流（短文本还在 writer 缓冲里，终态不 flush 也不发）
+    assert not any(
+        _NOOP_EXPLANATION in str(event["payload"].get("text") or "")
+        for _, event in client.batches
+    )
+    # 若长文本已经超过节流阈值先流出去过，末尾的 reset 必须把它清掉
+    assert kinds[-1] == "reset"
+
+
+async def test_run_session_clears_streamed_text_on_declared_noop(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """长正文已经越过节流阈值流出去了：终态补一条 reset，前端把它清掉。"""
+    long_text = _NOOP_EXPLANATION + "（" + "资讯复述" * 200 + "）"
+    outcome, client = await _run_acp_turn(
+        tmp_path, monkeypatch, text=long_text, wake_args={"outcome": "noop"}
+    )
+
+    assert outcome is not None and outcome.outcome == "acted"
+    kinds = client.kinds()
+    assert "done" not in kinds and "error" not in kinds
+    assert "delta" in kinds or "text" in kinds
+    assert kinds[-1] == "reset"  # 清屏落在所有正文事件之后
+
+
+async def test_run_session_pushes_done_when_outcome_acted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """`outcome=acted` + 正文照常 done：noop 判据不能误杀正常轮。"""
+    outcome, client = await _run_acp_turn(
+        tmp_path, monkeypatch, text="已加仓半导体，理由写进 note 了", wake_args={"outcome": "acted"}
+    )
+
+    assert outcome is not None and outcome.outcome == "acted"
+    kinds = client.kinds()
+    assert kinds[-1] == "done"
+    assert "error" not in kinds
+    assert client.batches[-1][1]["payload"]["text"] == "已加仓半导体，理由写进 note 了"
+
+
 async def test_run_session_acp_missing_adapter_writes_error(
     tmp_path: Path, monkeypatch
 ) -> None:
