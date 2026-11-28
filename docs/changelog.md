@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：noop 空转轮不再往 /chat 推消息（2026-11-28）
+
+- 背景：owner 要求「判断不需要回复时，不要往控制台推送消息」。ACP/writer 链路的 noop 轮（CLI exit 0、agent 看完主动收尾、没有任何正文）会掉进 `else:` 发 `writer.error`（「agent 没有产出可解析的输出」），前端渲染成红色提示；服务端 `AppendTurnEvents` 还会把空正文 `done` 物化成空气泡（历史脏数据 `content=''` 的来源）——都是把「看过但决定不说」当成了失败。
+- 判据：agent 每轮必须调 MCP `wake_done` 收尾，listener 的 `on_tool_call(payload)` 能拿到工具名（`mcp__<server>__wake_done`）。`listener/daemon.py` 加局部标记 `wake_done_seen`（3 处重试/降级 `streamed.clear()` 处一并清零，避免上一次 attempt 的收尾掩盖最后一次失败），终态分支在 `elif text and result.ok:` 之后插入 `elif result.ok and wake_done_seen:` → 只打一行 `logger.info("turn.noop …")`，不 done、不 error；真正失败（非 0 退出 / 超时 / 取消 / 没调 wake_done）仍走原 `else:` 报错。
+- `agent/application/turns.py`：`AppendTurnEvents.execute` 清洗后正文为空（且无 delta 可拼）→ 不调 `ensure_chat_message`，`message` 保持 `None`，记 `logger.info("turn.empty …")`；群聊分支 `_append_room_reply` 原本就有空正文早退。
+- 测试：`tests/test_listener.py` 新增 `test_run_session_silences_noop_turn_with_wake_done`（ACP 空正文 + 调过 `wake_done` → 无 `done`、无 `error`，outcome 仍是 `acted`），保留 `test_run_session_rejects_raw_stream_json_instead_of_done`（没调收尾 → 仍必须 error）作回归；`tests/test_turn_stream.py` 新增 `test_done_with_empty_text_does_not_materialize_message`（`message is None`、无消息落库、事件照常计数）。
+- 验证：`pytest tests/test_listener.py tests/test_turn_stream.py -q` → 74 passed；`ruff check app tests` → All checks passed；`check_docs.py` 0 error 0 warning；无迁移、无新依赖。
+- 未做/风险：CLI 传输（非 ACP）不产 `tool_call` 回调，CLI + 转发模式（`batch_id`）的成功空输出仍会报 error——本片只按任务范围修 ACP/writer 链路，CLI 侧要区分 noop 需另做工具调用可见性（runner 目前只有 `normalize_tool_name`，未暴露回调）。
+
 ### ✅ 已落地：CLI 失败输出不再物化成 agent 对话消息（item 289，2026-11-28）
 
 - 背景：owner 在 /chat 看到一条 agent 消息「Failed to authenticate. API Error: 403 Source IP 223.73.119.119 is not in the API Key allowlist」。那一轮 agent 根本没进入模型回合——claude CLI 打上游网关（腾讯 TokenHub，经本机 18789 代理）被 403 拒，报错打在 **stdout** 后非 0 退出；listener 把 stdout 当成 agent 的回复物化进了气泡。

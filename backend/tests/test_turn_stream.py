@@ -284,6 +284,26 @@ async def test_done_materializes_agent_message_once() -> None:
     assert replay["message"]["id"] == first["message"]["id"]
 
 
+async def test_done_with_empty_text_does_not_materialize_message() -> None:
+    """空正文的 done（noop 轮）不物化消息：/chat 里不该出现空气泡。"""
+    chat = FakeChatRepo()
+    conversations = FakeConversationRepo()
+    use_case = AppendTurnEvents(conversations, chat)  # type: ignore[arg-type]
+    batch = "turn-empty-1"
+
+    result = await use_case.execute(
+        agent_id=1,
+        batch_id=batch,
+        events=[
+            (ConversationEventKind.DONE, {"text": ""}, "e-1"),
+        ],
+    )
+
+    assert result["message"] is None
+    assert chat.chat == []
+    assert result["count"] == 1  # 事件本身照常落库
+
+
 async def test_done_materializes_blocks_into_message_meta() -> None:
     """S4：block 事件汇总成 `meta.blocks`——思考取最后一份快照，卡片去重保序。"""
     chat = FakeChatRepo()
