@@ -49,6 +49,7 @@ from app.shared.events.domain.models import (
     WakePolicyRecord,
 )
 from app.shared.kernel.errors import InvalidArgument
+from tests.support_events import RecordingSubscriptionSkips
 
 AGENT_ID = 7
 OTHER_AGENT_ID = 8
@@ -378,7 +379,7 @@ async def test_self_subscription_change_stays_quiet() -> None:
 # ------------------------------------------------------------------ publish：合并与顺序
 
 
-class _PublishStore:
+class _PublishStore(RecordingSubscriptionSkips):
     """只够 `PublishEvent` 跑完的内存实现（单 policy、单 agent）。"""
 
     def __init__(

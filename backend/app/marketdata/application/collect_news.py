@@ -17,8 +17,7 @@
 - 只发**本轮真正新增**的（仓储 `RETURNING id` 说了算），`dedupe_key=news:<id>` 再兜一层幂等；
 - 三个源都发，**不按题材过滤**——只有财联社带 A 股题材，华尔街见闻是宏观/海外主源，
   按题材筛会把宏观消息整段剪掉；
-- 唤醒用冷却窗口收口（`wake_cooldown_seconds`）：事件条条落库，但不能条条叫醒 agent，
-  否则 3 分钟一轮的资讯流会把 100 次/日的唤醒预算在开盘两小时内吃光。
+- 按订阅者与采集时间分窗，同一窗口的新闻共同挂在一次唤醒上，到期后整批认领。
 """
 from __future__ import annotations
 
@@ -100,7 +99,7 @@ class CollectNews:
 
     `events` 是事件中枢端口（可选）：给了就在落库后逐条发 `market.news_flash`，
     不给则只落库（单测、离线补数据场景）。`wake_cooldown_seconds` 透传给
-    `PublishEvent`，控制「同一条资讯都会落库，但同一 agent 多少秒内只被叫醒一次」。
+    `PublishEvent`，作为订阅者未配置汇总周期时的默认秒数。
     """
 
     def __init__(
@@ -111,11 +110,13 @@ class CollectNews:
         page_size: int = NEWS_SOURCE_PAGE_SIZE,
         events: EventStorePort | None = None,
         wake_cooldown_seconds: int = 0,
+        market_feed_open: bool = False,
     ) -> None:
         self._sources = [source for source in sources if source is not None]
         self._repository = repository
         self._page_size = page_size
         self._events = events
+        self._market_feed_open = market_feed_open
         self._wake_cooldown_seconds = int(wake_cooldown_seconds)
 
     async def execute(self, *, now: datetime | None = None) -> NewsCollectResult:
@@ -169,13 +170,13 @@ class CollectNews:
         `commit=False` 攒到最后统一提交，和落库共用同一个事务——资讯写进去了、事件没发出去
         这种半截状态比整轮失败更难查。
 
-        唤醒冷却只压「叫醒」不压「落库」：`wake_cooldown_seconds > 0` 时同一 agent 在窗口内
-        只被叫醒一次，期间的事件照样进 `event` 表，agent 下次醒来能一次读完。
+        同一轮统一使用 as_of 分配汇总窗口。每条匹配的资讯都能通过批次查到投递状态。
         """
         if self._events is None or not new_ids:
             return 0
         publisher = PublishEvent(
             self._events,
+            market_feed_open=self._market_feed_open,
             wake_cooldowns=(
                 {NEWS_FLASH_TYPE: self._wake_cooldown_seconds}
                 if self._wake_cooldown_seconds > 0

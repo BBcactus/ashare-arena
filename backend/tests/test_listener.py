@@ -658,6 +658,7 @@ async def _run_acp_turn(
     text: str,
     wake_args: dict | None,
     wake_result: str | None = None,
+    batch_fact: dict | None = None,
 ):
     """跑一轮 ACP：按需先流正文，再调 `wake_done`，返回 (outcome, client)。
 
@@ -714,7 +715,17 @@ async def _run_acp_turn(
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-acp-noop"}), EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
+        payload = {"batch_id": "turn-acp-noop"}
+        if batch_fact is not None:
+            payload.update(receipt_run_id=49, events=[])
+        return (_ctx(event_payload=payload, event_receipts=batch_fact is not None),
+                EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
+
+    if batch_fact is not None:
+        async def finish(**params):
+            assert params["run_id"] == 49
+            return batch_fact
+        monkeypatch.setattr(client, "done", finish)
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -727,6 +738,16 @@ async def _run_acp_turn(
         }
     )
     return outcome, client
+
+
+@pytest.mark.parametrize(("server_outcome", "summary"), [("noop", ""), ("acted", "已更新计划")])
+async def test_batch_turn_only_emits_server_receipt(tmp_path, monkeypatch, server_outcome, summary):
+    outcome, client = await _run_acp_turn(tmp_path, monkeypatch,
+        text=_NOOP_EXPLANATION * 50, wake_args={"outcome": "noop"},
+        batch_fact={"run_closed": True, "outcome": server_outcome, "public_summary": summary})
+    assert outcome.outcome == server_outcome
+    assert "delta" not in client.kinds()
+    assert [e["payload"]["text"] for _, e in client.batches if e["kind"] == "done"] == [summary]
 
 
 async def test_run_session_silences_declared_noop_without_text(

@@ -18,11 +18,6 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from app.analysis.application.wake_snapshot import (
-    GetWakeQuoteSnapshot,
-    payload_or_none,
-)
-from app.analysis.infrastructure.wake_snapshot_repository import SqlWakeSnapshotRepository
 from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, extract_key
 from app.identity.application.presence import (
@@ -36,6 +31,7 @@ from app.shared.events.application.publish import PublishEvent
 from app.shared.events.application.wake import (
     ClaimWakes,
     CompleteWake,
+    FailWake,
     PeekWakes,
     ReapOrphanWakes,
     ReapStaleClaims,
@@ -52,7 +48,9 @@ from app.shared.events.domain.ports import EventStorePort
 from app.shared.events.domain.timeouts import TaskKind, TimeoutPolicy
 from app.shared.events.domain.turn_batch import turn_batch_for_wake
 from app.shared.events.domain.usage import TokenUsage
+from app.shared.events.infrastructure.batch_delivery import record_results
 from app.shared.events.infrastructure.directory import SqlAccountAudience
+from app.shared.events.infrastructure.models import WakeQueue
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
@@ -94,9 +92,18 @@ class PublishEventBody(BaseModel):
     as_of: datetime | None = None
 
 
-class WakeDoneBody(BaseModel):
-    session_id: str
+class EventReceipt(BaseModel):
+    event_id: int = Field(gt=0)
     outcome: WakeOutcome
+    summary: str = Field("", max_length=1000)
+
+
+class WakeDoneBody(BaseModel):
+    run_id: int | None = Field(None, gt=0)
+    event_results: list[EventReceipt] | None = None
+    finish_attempt: bool = False
+    session_id: str
+    outcome: WakeOutcome | None = None
     summary: str = Field("", max_length=2000)
     #: naive 按上海墙上时间补时区（`AwareDateTime`）：这类「下次唤醒时间」字段迟早要和
     #: `now` 比较，不能留 naive 在库/下游。
@@ -158,6 +165,7 @@ async def publish_event(body: PublishEventBody):
             "dedupe_key": receipt.event.dedupe_key,
             "deduped": not receipt.created,
             "woken_agents": receipt.woken_agents,
+            "batched_agents": receipt.batched_agents,
             "skipped_agents": receipt.skipped_agents,
         }
     )
@@ -460,7 +468,7 @@ async def claim_wakes(
     )
     cap_seconds = policy.cap_for(TaskKind.AGENT_WAKE)
     async with session_scope() as session:
-        store = SqlEventStore(session)
+        store = SqlEventStore(session, event_receipts=request.headers.get("x-arena-event-receipts") == "1")
         catalog = SqlRoleCatalog(session)
         claimer = ClaimWakes(store, limits=limits)
         claimed = await claimer.execute(limit=limit, agent_id=agent_id)
@@ -519,22 +527,38 @@ async def claim_wakes(
             )
         # 唤醒项带上事件类型与载荷：listener 要用它写 prompt（它不懂业务，只负责转述）
         events = {wake.event_id: await store.get_event(wake.event_id) for wake, _ in claimed}
+        news_batches = {
+            wake.id: await store.news_batch_events(wake.id)
+            for wake, _ in claimed
+            if wake.item_receipts or ((trigger := events[wake.event_id]) and trigger.type == "market.news_flash")
+        }
         await store.commit()
-        # 唤醒行情快照（item 269-A）：认领是「真的要醒了」那一刻，一轮一次。
-        # 一个 agent 只查一次（一次认领里常见同一 agent 多条唤醒）；取数失败由用例降级成
-        # `fact=None`，这里连日志都不打——否则每次唤醒都会多一行噪声。
-        snapshots: dict[int, dict[str, Any] | None] = {}
-        if claimed and settings.agent_quote_snapshot_enabled:
-            getter = GetWakeQuoteSnapshot(SqlWakeSnapshotRepository(session))
-            for wake_agent_id in {wake.agent_id for wake, _ in claimed}:
-                snapshots[wake_agent_id] = payload_or_none(
-                    await getter.execute(agent_id=wake_agent_id)
-                )
 
     items: list[dict[str, Any]] = []
     for wake, run in claimed:
         event = events.get(wake.event_id)
         payload = event.payload if event is not None else {}
+        members = news_batches.get(wake.id)
+        if wake.item_receipts:
+            payload = {
+                "receipt_run_id": run.id,
+                "events": [
+                    {"event_id": m.id, "type": m.type, "as_of": jsonable(m.as_of), "data": m.payload}
+                    for m in members or []
+                ],
+            }
+        elif members:
+            # 集合以认领时已冻结的数据库成员为准；旧 listener 也会原样把 event_payload 交给 CLI。
+            payload = {
+                "count": len(members),
+                "events": [
+                    {
+                        **member.payload, "event_id": member.id,
+                        "published_at": jsonable(member.as_of),
+                    }
+                    for member in members
+                ],
+            }
         # 这一轮的 turn batch（顶层字段，与载荷分开）：人工指令自带 `turn-{cmid}`；
         # 规则唤醒没有用户消息，按 run 主键派生（见 `turn_batch.py`）。
         # 只走回执，不进 `event_payload`——载荷会原样进 prompt，多一个字段就改了提示词。
@@ -557,11 +581,8 @@ async def claim_wakes(
             # 从这一轮开始计，超过 listener 就掐断进程树
             "token_budget": limits.max_run_tokens,
         }
-        # 唤醒行情快照（item 269-A）：**只在有快照时才加这个键**——关闭开关 / 取数失败
-        # 时回执与改造前逐字段一致（老 listener 也不会看到一次 `null`）。
-        snapshot = snapshots.get(wake.agent_id)
-        if snapshot is not None:
-            item["quote_snapshot"] = snapshot
+        if wake.item_receipts:
+            item["event_receipts"] = True
         items.append(item)
     # `rejected` 是加成字段（契约只加不改）：listener 只 log 一行，不当错误
     return api_ok({"items": items, "count": len(items), "rejected": claimer.rejected})
@@ -606,15 +627,44 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
             run = await SqlEventStore(session).get_run_by_session(body.session_id)
             if run is None or run.agent_id != identity.agent.id:
                 raise Forbidden("这个唤醒会话不属于当前 agent", code="wake.not_owned")
-        fact = await CompleteWake(SqlEventStore(session)).execute(
+        store = SqlEventStore(session)
+        outcome = body.outcome
+        public_summary = None
+        prefix, _, wid = body.session_id.partition(":")
+        wake = (await session.get(WakeQueue, int(wid), with_for_update=True)
+                if prefix == "wake" and wid.isascii() and wid.isdigit() and len(wid) < 19 else None)
+        if wake and wake.item_receipts:
+            if body.run_id is None:
+                raise InvalidArgument("批次回执须带 Prompt 中的运行编号 run_id")
+            missing, outcome, public_summary = await record_results(
+                session, wake, body.run_id, [r.model_dump() for r in body.event_results or []],
+            )
+            if missing:
+                if body.finish_attempt:
+                    await FailWake(store).execute(
+                        wake_id=wake.id, run_id=body.run_id, reason="缺少逐事件回执",
+                        usage=body.to_usage(), unmeasured_charge=settings.budget_unmeasured_run_tokens,
+                    )
+                return api_ok({"run_closed": False, "pending_event_ids": missing,
+                               "attempt_finished": body.finish_attempt})
+        elif body.event_results is not None or body.run_id is not None:
+            raise InvalidArgument("本轮未使用逐事件回执")
+        if outcome is None:
+            raise InvalidArgument("请提供本轮 outcome")
+        fact = await CompleteWake(store).execute(
             session_id=body.session_id,
-            outcome=body.outcome,
+            outcome=outcome,
             summary=body.summary,
             next_at=body.next_at,
             token_used=body.token_used,
             usage=body.to_usage(),
             unmeasured_charge=settings.budget_unmeasured_run_tokens,
         )
+        if public_summary is not None:
+            fact["public_summary"] = public_summary
+        acknowledged = await store.completed_news_ids(body.session_id, identity.agent.id)
+        if acknowledged:
+            fact["acknowledged_event_ids"] = acknowledged
     return api_ok(fact)
 
 

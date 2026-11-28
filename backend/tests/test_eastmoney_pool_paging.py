@@ -29,7 +29,7 @@ def _row(code: str) -> dict[str, Any]:
     return {"c": code, "n": f"股票{code}"}
 
 
-def _stub_adapter(pages: list[list[dict[str, Any]] | None], calls: list[str]) -> EastmoneyAdapter:
+def _stub_adapter(pages: list[list[dict[str, Any]] | None], calls: list[str], total: int | None = None) -> EastmoneyAdapter:
     """构造一个 `_get_json` 按 `Pageindex` 返回预设页的适配器。"""
     adapter = EastmoneyAdapter(httpx.AsyncClient(), install_edge=False)
 
@@ -39,7 +39,7 @@ def _stub_adapter(pages: list[list[dict[str, Any]] | None], calls: list[str]) ->
         page = pages[page_index] if page_index < len(pages) else []
         if page is None:
             return {"data": None}
-        return {"data": {"tc": sum(len(p) for p in pages if p), "pool": page}}
+        return {"data": {"tc": total if total is not None else sum(len(p) for p in pages if p), "pool": page}}
 
     adapter._get_json = fake_get_json  # type: ignore[method-assign]
     return adapter
@@ -66,7 +66,7 @@ async def test_dedupes_codes_across_pages() -> None:
         [_row(f"{600000 + i}") for i in range(POOL_PAGE_SIZE)],
         [_row(f"{600000 + POOL_PAGE_SIZE - 1}"), _row("600999")],
     ]
-    adapter = _stub_adapter(pages, [])
+    adapter = _stub_adapter(pages, [], total=POOL_PAGE_SIZE + 1)
 
     items = await adapter._fetch_pool_items("zt", TRADE_DATE)
 
@@ -84,6 +84,12 @@ async def test_stops_when_page_shorter_than_page_size() -> None:
 
     assert len(items) == 10
     assert calls == ["0"]
+
+
+async def test_incomplete_pool_is_reported_as_missing() -> None:
+    adapter = _stub_adapter([[_row(str(i)) for i in range(300)], []], [], total=420)
+    with pytest.raises(DataUnavailable, match="300/420"):
+        await adapter._fetch_pool_items("zt", TRADE_DATE)
 
 
 async def test_first_page_null_raises_data_unavailable() -> None:

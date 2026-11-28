@@ -25,6 +25,7 @@ EVENT_SEVERITY: dict[str, int] = {
     "market.sector_surge": int(Severity.P1),
     "market.lhb_publish": int(Severity.P2),
     "market.zt_pool_final": int(Severity.P2),
+    "market.minute": int(Severity.P2),
     "market.news_flash": int(Severity.P1),
     # risk（风控）
     "risk.stop_loss": int(Severity.P0),
@@ -120,6 +121,7 @@ EVENT_LABELS: dict[str, EventLabel] = {
         "龙虎榜公布", "盘后东财陆续发布当日龙虎榜并落库（通常 19:20 后才稳定）"
     ),
     "market.zt_pool_final": EventLabel("涨停池定版", "15:05 当日涨停池最终版生成"),
+    "market.minute": EventLabel("实时行情", "按交易时段汇总所选行情模块"),
     "market.news_flash": EventLabel("资讯快讯", "资讯落库后逐条发布"),
     # risk（风控）
     "risk.stop_loss": EventLabel("止损提醒", "持仓亏损触及止损线（提醒，不自动砍仓）"),
@@ -215,6 +217,7 @@ EVENT_ORIGINS: dict[str, str] = {
     "market.sector_surge": "rule",
     "market.lhb_publish": "scheduler",
     "market.zt_pool_final": "scheduler",
+    "market.minute": "scheduler",
     "market.news_flash": "scheduler",
     # risk（风控）——风控规则/盘中巡检判定
     "risk.stop_loss": "rule",
@@ -307,6 +310,8 @@ def match_type(pattern: str, event_type: str) -> bool:
     """订阅 pattern 匹配：支持精确与 `market.*` 通配。"""
     if pattern == event_type:
         return True
+    if event_type == "market.minute":
+        return False  # 高频订阅须明确开启。
     if pattern.endswith("*"):
         return event_type.startswith(pattern[:-1])
     return False

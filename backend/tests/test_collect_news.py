@@ -28,6 +28,7 @@ from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.shared.events.domain.models import EventRecord, NewEvent, WakePolicyRecord
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.time import CN_TZ
+from tests.support_events import RecordingSubscriptionSkips
 
 NOW = datetime(2026, 11, 20, 10, 0, 0, tzinfo=CN_TZ)
 CTIME = int(NOW.timestamp())
@@ -591,10 +592,10 @@ def test_repository_upsert_news_empty_is_noop():
 AGENT_ID = 3
 
 
-class FakeEventStore:
+class FakeEventStore(RecordingSubscriptionSkips):
     """够 `PublishEvent` 跑完的内存事件中枢：单 policy、单 agent，记录入队与投递。
 
-    `delivered` 是「已投递给该 agent 的事件」，`find_events(agent_id=...)` 按它反查——
+    `delivered` 是「已投递给该 agent 的事件」，`has_recent_wake` 按它反查——
     唤醒冷却就靠这张表判断「窗口内是不是已经叫醒过」。
     """
 
@@ -612,6 +613,7 @@ class FakeEventStore:
         self.woken: list[tuple[str, int]] = []
         self.commits = 0
         self._created: dict[int, tuple[str, datetime]] = {}
+        self.batches: dict[datetime, list[int]] = {}
 
     async def append(self, event: NewEvent) -> tuple[EventRecord, bool]:
         record = EventRecord(
@@ -646,35 +648,26 @@ class FakeEventStore:
     async def has_pending_wake(self, agent_id: int, event_type: str) -> bool:
         return False
 
-    async def enqueue_wake(
-        self, *, event_id: int, agent_id: int, priority: int, run_after: datetime | None = None
+    async def enqueue_news_batch(
+        self, *, event_id: int, agent_id: int, priority: int, run_after: datetime,
     ) -> bool:
         event_type, created = self._created[event_id]
         self.delivered.append((event_type, agent_id, created))
         self.woken.append((event_type, agent_id))
+        self.batches[run_after] = [event_id]
         return True
 
-    async def find_events(
-        self,
-        *,
-        types=None,
-        severities=None,
-        agent_id=None,
-        trace_id=None,
-        dedupe_key=None,
-        since=None,
-        until=None,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> tuple[int, list[EventRecord]]:
-        rows = [
-            row
-            for row in self.delivered
-            if (types is None or row[0] in list(types))
-            and (agent_id is None or row[1] == agent_id)
-            and (since is None or row[2] >= since)
-        ]
-        return len(rows), []
+    async def append_to_news_batch(self, agent_id: int, event_id: int, due: datetime) -> bool:
+        if due not in self.batches:
+            return False
+        self.batches[due].append(event_id)
+        return True
+
+    async def has_recent_wake(self, agent_id: int, event_type: str, since: datetime) -> bool:
+        return any(
+            kind == event_type and owner == agent_id and created > since
+            for kind, owner, created in self.delivered
+        )
 
 
 def test_collect_publishes_news_flash_for_new_items():
@@ -701,7 +694,8 @@ def test_collect_publishes_news_flash_for_new_items():
     # 华尔街见闻没有 A 股题材也要推：宏观消息是它的主用途
     assert store.events[1].payload["source"] == "wscn"
     assert store.events[1].payload["topics"] == {"sectors": [], "stocks": [], "level": ""}
-    assert store.woken == [(NEWS_FLASH_TYPE, AGENT_ID), (NEWS_FLASH_TYPE, AGENT_ID)]
+    assert store.woken == [(NEWS_FLASH_TYPE, AGENT_ID)]
+    assert store.batches[NOW] == [1, 2]
 
 
 def test_collect_does_not_republish_existing_news():
@@ -746,6 +740,8 @@ def test_collect_wake_cooldown_merges_repeated_flash_wakes():
     assert second.published == 1  # 事件照发
     assert len(store.events) == 2
     assert store.woken == [(NEWS_FLASH_TYPE, AGENT_ID)]  # 但没再叫醒
+    assert store.subscription_skips == {}
+    assert store.batches[NOW + timedelta(minutes=15)] == [1, 2]
 
     # 冷却窗口过去（15 分钟）后重新叫醒
     store.now = NOW + timedelta(minutes=16)
@@ -753,6 +749,7 @@ def test_collect_wake_cooldown_merges_repeated_flash_wakes():
 
     assert third.published == 1
     assert store.woken == [(NEWS_FLASH_TYPE, AGENT_ID), (NEWS_FLASH_TYPE, AGENT_ID)]
+    assert store.batches[NOW + timedelta(minutes=30)] == [3]
 
 
 def test_collect_without_cooldown_wakes_every_round():

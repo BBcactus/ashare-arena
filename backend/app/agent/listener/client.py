@@ -396,7 +396,8 @@ class ArenaClient:
             params["agent_id"] = agent_id
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             response = await client.post(
-                self._url("/wakes/claim"), params=params, headers=self._headers
+                self._url("/wakes/claim"), params=params,
+                headers={**self._headers, "x-arena-event-receipts": "1"}
             )
             response.raise_for_status()
             data = self._unwrap(response.json())
@@ -410,6 +411,7 @@ class ArenaClient:
         summary: str = "",
         next_at: str | None = None,
         token_used: int = 0,
+        run_id: int | None = None,
         usage: Mapping[str, int | str] | None = None,
     ) -> dict[str, Any]:
         """收尾一轮。
@@ -425,6 +427,8 @@ class ArenaClient:
             "next_at": next_at,
             "token_used": token_used,
         }
+        if run_id is not None:
+            body.update(run_id=run_id, finish_attempt=True)
         if usage:
             body.update(usage)
         async with httpx.AsyncClient(timeout=self.timeout) as client:

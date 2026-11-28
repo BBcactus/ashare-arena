@@ -2,211 +2,184 @@
 title: 事件类型目录
 aliases: [Event Catalog, 事件目录]
 status: stable
-updated: 2026-11-27
+updated: 2026-11-28
 tags: [doc/spec, domain/shared, domain/events]
 code_anchor: [backend/app/shared/events/domain/catalog.py]
 ---
 
 # 事件类型目录（Event Catalog）
 
-> 事件中枢（`shared/events`）的全部事件类型。开发时**事件 type 只从这里取，不临时发明**；新增事件类型先改本文档。每个事件定义 type、severity、payload、origin、典型订阅者、dedupe_key。
+> 当前工作树在 `EVENT_SEVERITY` 登记了 **49 类**事件。各表列出默认级别、内置生产路径、可用于过滤的主要 payload 字段和事实去重键。订阅匹配、预算、认领和消费时序见[事件订阅与消费全流程](event-subscription-flow.md)。
 
-## 约定
+此前审计按当时的 58 类统计，随后迁移清除了 9 个旧类型的显式订阅；历史审计与现行注册表应按对应版本查阅。[目录清理迁移](../backend/alembic/versions/20261246_catclean01_event_catalog_cleanup.py)
 
-- type 命名 `领域.动作`，如 `market.limit_up`。
-- **中文名是本文件的事**：下表的「中文名」列是界面 / CSV 导出 / MCP 工具唯一显示名，
-  代码侧是 `catalog.py` 的 `EVENT_LABELS`（name + description），前端镜像在
-  `frontend/src/lib/event-catalog.ts`。改中文名**先改本文档**，再同步两处代码；
-  原始 code 一律以小字或 `title` 保留，日志 grep 靠它。
-- severity：**P0** 立即唤醒 / **P1** 下一拍唤醒 / **P2** 合并后唤醒。
-- 所有事件带 `trace_id`、`as_of`（事实时点）、`created_at`（入库时点）。
-- dedupe_key 保证同一事实只发一次（幂等）。
-- origin 决定回灌防护：`agent:{id}` 事件 60 秒内不回灌同 agent（防自激，见 `security.md`）。
-- **合并**：P1/P2 同类事件，若该 agent 已有一条同类型的未认领唤醒，则只落事件不再入队（`has_pending_wake`）；P0 永不合并。agent 醒来读事件流即可看到这一批全部事件。
-- **生产者**：`market.*` / `risk.*` 的事实判定由盘中巡检（`app/system/domain/pulse_rules.py`，`POST /system/pulse`）产出，`origin=rule`；被它唤醒的会话 `access=held`（连续竞价内可限量自主下单，受 mandate + 每日笔数；集合竞价与非交易时段不能下单）。
-- **watch 事件**：`market.watch_hit` 由 watch 评估器（`app/agent/application/watch_evaluator.py`，`main.py` 的 `watch-evaluate` 周期任务，默认 30s）产出，`origin=rule`。评估**两类来源**：`source=agent` 的观察池（agent 自己声明）与 `source=user` 的自选（用户在前端建的提醒，阈值由用户给，命中同样定向唤醒该条自选所属 agent）。判定：`conditions[]` 非空按阈值（AND，`Decimal` 比较）发 `trigger=custom`；为空时按客观涨跌停（`price >= limit_up` / `price <= limit_down`）判定。`expires_at` 已过的不评估；`on_trigger=once` 命中即把 `expires_at` 置为命中时刻（不另存状态）。payload 带 `target_agent_id`，只唤醒该 watch 的 owner；`conditions` 是命中时的**条件快照**，事件能自解释「凭什么算异动」；dedupe 按 `agent_id + watch_item_id + code + 方向 + 交易日`，同一 agent 同一代码的多条不同阈值不会互相压掉；只在连续竞价时段评估，行情 `as_of` 超过 300 秒视为过期（记 `gap`，不判定）。
-  **目标不限于个股**（item 264）：`code` 取指数短键（`sh`/`sz`/`cyb`/`kc50`/`bj50`/`hs300`）时按 `GetIndexSnapshot` 判定，metric 只开 `price`/`change_pct`；取 `market`（别名 `breadth`）时按全市场涨跌家数判定，metric 为 `advancing_count`/`declining_count`/`limit_up_count`/`limit_down_count`/`broken_board_count`（家数来自全市场 quote 快照现算，涨停/跌停/炸板家数复用三池）。指数与广度没有「客观涨跌停」可退，`conditions` 必填（空条件永不触发）；payload 用 `subject_kind=stock|index|breadth` 区分，`metrics` 带命中时的指标快照（广度即五类家数）。指数快照的 `as_of` 用评估时刻，`stale=true` 不判定；广度取不到记 `gap` 不判定。
-- **紧急停止**：`system.kill_switch` 由人工翻转开关时投出（置位与解除各一条，`origin=human:{actor}`，dedupe `kill:{ts}` 保证同一时刻只投一次），载荷 `{enabled, by, reason, hint}`。重复点同一个方向不投（`changed=false`）。
-- **投递收敛（账户隔离）**：`trading.*` / `risk.*` 事件的 `payload` 带 `account_id` 时，只投给**绑定了该账户**的 agent（`AccountAudiencePort.agents_for_account`，只算状态为 `active` 的 agent、且绑定未被撤销）；账户没绑 agent 或查不到 → 事件只落 `event` 表，不入任何唤醒队列。**没带 `account_id` 或不是数字 → 回落广播**（保守退化，不静默丢唤醒）。`market.*` / `system.*` 不受此约束。细则见 `agent-bridge.md` §4。
-- **投递收敛（agent 隔离）**：`agent.*` 事件的 `payload` 带 `agent_id` 时，只投给那个 agent（议程到点只该叫醒议程的主人）；没带 / 不是数字 → 回落广播。读侧同口径：agent 读 `GET /events` 只看到自己的 `agent.*` 事件与所有人共有的市场/交易/风控事件，读不到别人的 `agent.deleted` / `agent.unbound`。
-- **交易事件**：`trading.order_filled / order_partial / order_cancelled / order_expired` 由撮合、撤单与日终废单在**同一个事务里**投出（`TradingRepository.emit` → `PublishEvent(commit=False)`），`origin=trading`，dedupe `order:{id}:{status}:{filled_qty}`（逐档成交各一条）。`submitted` 不发（只是排队）；`trading.order_rejected` 在 `place_order` 的拒单路径投出（拒单不入队、**没有 order_id**，故 dedupe 用 `reject:{account}:{as_of}:{code}`，payload 带 `reason_code/scope`，P1）。
+## 如何读这份目录
+
+- **登记与产生**。发布接口校验类型。下表有 3 类已登记、在仓库内未找到自动发布调用的行情事件，已逐行标出。通用 `POST /api/v1/events` 可显式发布已登记类型。管理端 `POST /api/v1/admin/events/publish` 也可人工发布，记 `origin=admin:{actor_id}`，只接受 P0/P1，缺省取 P0。
+- **事实与来源**。`type` 命名为 `领域.动作`。`subject_type/subject_id` 标识业务主体，`as_of` 是事实时点，`created_at` 是入库时点，`trace_id` 用于串联日志。订阅页展示的来源分类取自 `EVENT_ORIGINS`，事件行的 `origin` 取自生产调用，例如采集资讯的分类为 `scheduler`，实际行写 `rule`。
+- **去重与级别**。`event.dedupe_key` 全局唯一，首次发布才会匹配订阅。通用发布缺键时生成带 UUID 的键，多次调用会形成多条事实。下表的 P0/P1/P2 是缺省严重度，实际投递取事件行的值。入队优先级取 `min(policy.priority, severity)`，`run_after` 决定何时可认领。P0 可绕过发布时的静默、日预算和冷却，仍须通过订阅与受众匹配。
+- **表中受众**。「订阅者」表示候选策略中匹配 `on` 和 `where` 的 Agent。「定向」还要求 `target_agent_id` 匹配或 `agent.*` 的 `payload.agent_id` 匹配。「账户」指 `trading.*`、`risk.*` 经已装配的 `SqlAccountAudience` 只保留仍绑定该账户的 active Agent。缺少可解析的 `account_id` 或未装配该查询时，仍按其余匹配条件投递；查到空集合时无人入队。`origin=agent:{id}` 在事件入库后 60 秒内触发同 Agent 的回灌保护。
+- **显示名**。表中中文名对应 `EVENT_LABELS`。修改时同步[后端目录](../backend/app/shared/events/domain/catalog.py)和[前端目录](../frontend/src/lib/event-catalog.ts)。
 
 ## 事件清单
 
-### market（行情事件，origin=rule）
+### market（8 类）
 
-| type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+盘中 `pulse` 默认每 300 秒一轮，在交易日连续竞价时段运行，也可人工触发。它读取持仓、涨停池、炸板池和行业资金流。观察池和新闻采集有各自的周期任务。[巡检入口](../backend/app/system/application/pulse.py) · [巡检规则](../backend/app/system/domain/pulse_rules.py) · [观察条件评估](../backend/app/agent/application/watch_evaluator.py) · [资讯发布](../backend/app/marketdata/application/collect_news.py)
+
+| type | 中文名 | 级别 | 内置触发条件 | payload 主要字段 | 唤醒候选 | dedupe_key |
 |---|---|---|---|---|---|---|
-| `market.limit_up` | 涨停 | P1 | 涨停池新增 | `{code, first_limit_time, limit_days, seal_amount}` | 打板/接力打法 | `limit_up:{code}:{day}` |
-| `market.break_board` | 炸板 | P1 | 封板后炸开 | `{code, break_time, open_times, seal_amount}` | 持有该股/关注的 agent | `break_board:{code}:{day}:{open_times}` |
-| `market.limit_down` | 跌停 | P1 | 跌停池新增 | `{code, limit_down_time}` | 持有该股的 agent | `limit_down:{code}:{day}` |
-| `market.watch_hit` | 观察池命中 | P1 | 观察池 / 自选的个股、指数、全市场涨跌家数命中自定义阈值（个股空条件时判客观涨跌停） | `{watch_item_id, agent_id, target_agent_id, subject_kind, code, name, trigger, price, change_pct, metrics, conditions, as_of, triggered_at}` | 该 watch 的 owner（定向） | `watch_hit:{agent}:{watch_item}:{code}:{day}:{trigger}` |
-| `market.sector_surge` | 板块异动 | P1 | 板块水位异动 | `{board_code, kind, rank_pct, share_delta}` | 板块轮动打法 | `sector_surge:{board}:{day}` |
-| `market.lhb_publish` | 龙虎榜公布 | P2 | 盘后东财陆续发布并落库（通常 19:20 后） | `{trade_date}` | 研究循环（reflect/research） | `lhb:{day}` |
-| `market.zt_pool_final` | 涨停池定版 | P2 | 15:05 涨停池最终版 | `{trade_date}` | 研究循环 | `zt_final:{day}` |
-| `market.news_flash` | 资讯快讯 | P1 | 三源资讯落库后**逐条**发布（`CollectNews`，只发本轮真正新增；cls/wscn/ths 都发，不按题材过滤） | `{news_id, title, topics, source, published_at, summary}` | 订阅 `market.news_flash` 的 agent（基金经理角色默认订阅） | `news:{news_id}` |
+| `market.limit_up` | 涨停 | P1 | 巡检在涨停池看到该代码，当日首次落事件 | `code, name, price, change_pct, trade_date, board_count, first_seal_time` | 订阅者 | `pulse:market.limit_up:{day}:{code}` |
+| `market.break_board` | 炸板 | P1 | 巡检在炸板池看到该代码，同日反复开板共享一条事实 | `code, name, price, change_pct, trade_date, break_count` | 订阅者 | `pulse:market.break_board:{day}:{code}` |
+| `market.limit_down` | 跌停 | P1 | **仅登记**。巡检没有从跌停池生成此类型；观察标的跌停可能产生下行的 `market.watch_hit` | 由显式发布者提供 | 订阅者 | 由显式发布者指定 |
+| `market.watch_hit` | 观察池命中 | P1 | `watch-evaluate` 默认每 30 秒评估用户自选与 Agent 观察池的有效条目。条件全满足时发 `custom`；个股空条件使用客观涨跌停 | `watch_item_id, agent_id, target_agent_id, code, subject_kind, trigger, price, change_pct, metrics, conditions, as_of, triggered_at` | 定向至条目所属 Agent | `watch_hit:{agent}:{watch_item}:{code}:{day}:{trigger}` |
+| `market.sector_surge` | 板块异动 | P1 | 行业涨幅 ≥ 3%，按主力净流入降序，每轮最多 3 个 | `sector_code, sector_name, change_pct, net_inflow, trade_date` | 订阅者 | `pulse:market.sector_surge:{day}:{sector_code}` |
+| `market.lhb_publish` | 龙虎榜公布 | P2 | **仅登记**。`lhb` 作业盘后轮询并落行情表，未找到落库后发布此事件的调用 | 由显式发布者提供 | 订阅者 | 由显式发布者指定 |
+| `market.zt_pool_final` | 涨停池定版 | P2 | **仅登记**。`pools` 作业默认 15:05 落三池快照，未找到定版后发布此事件的调用 | 由显式发布者提供 | 订阅者 | 由显式发布者指定 |
+| `market.minute` | 实时行情 | P2 | 交易日竞价、上午、下午按每 Agent 的分钟周期触发 | `target_agent_id, modules`，每组有独立数据时点 | 显式订阅者 | `market-minute:{agent_id}:{slot}` |
+| `market.news_flash` | 资讯快讯 | P1 | `news-collect` 默认每 3 分钟采集 cls/wscn/ths，各来源按新闻 ID 去重，本轮新增的每条独立发布 | `news_id, title, topics, source, published_at, summary`（摘要最多 200 字） | 订阅者，按 Agent 分批唤醒 | `news:{news_id}` |
 
-### risk（风控事件，origin=rule）
+观察评估默认要求交易日且在连续竞价时段。观察条目过期后停止评估，`on_trigger=once` 命中后把 `expires_at` 置为命中时刻。`subject_kind=stock/index/breadth` 区分个股、指数与全市场广度。指数和广度需要显式阈值；个股报价超过 300 秒、指数快照标记 stale 或无法取得广度时跳过相应判定。`conditions` 和 `metrics` 保留触发时的条件与指标快照。指数短键 `sh`、`sz`、`cyb`、`kc50`、`bj50`、`hs300` 支持 `price` 和 `change_pct`；`market`（别名 `breadth`）支持上涨、下跌、涨停、跌停和炸板家数。
 
-| type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+**资讯组批**。Owner 可在 Agent 订阅页为具体类型设置 `budget` 下的 `cooldown_seconds_by_type`（整数秒），缺键沿用生产者默认。普通 P1/P2 在冷却期内只记跳过。采集器产生的 `origin=rule`、`subject_type=news` 的非 P0 快讯进入专门的组批分支，默认按 900 秒固定时间窗为每个 Agent 预留一次唤醒，后续匹配资讯追加到同一到期时间、尚未认领的批次。设为 0 时按本轮发布时刻加 `coalesce_ms` 计算到期，同一采集轮仍可组批。批内每条保留自己的事件 ID。空窗口不建唤醒，Agent 忙时批次排队；一次正常消费只占一条唤醒、一个运行记录。若认领恰在静默期，批次延至静默结束再领。后台重放批内任一成员会找到所属批次的唤醒；若仍在排队、认领或运行，返回 `already_pending`，已结束的批次可被整批重新排队。详情见[事件订阅与消费全流程](event-subscription-flow.md)。
+
+### risk（4 类）
+
+前两类来自持仓巡检。日亏损熔断由下单风控或巡检重估触发，异常下单熔断由下单路径触发。四类均写 `origin=rule`，且进入 Owner 站内信白名单。表中 `agent_key` 优先 Agent ID，再退回 `p{principal_id}` 或 `a{account_id}`。[持仓规则](../backend/app/system/domain/pulse_rules.py) · [日亏损熔断](../backend/app/trading/application/breaker.py) · [异常下单熔断](../backend/app/trading/application/anomaly.py)
+
+| type | 中文名 | 级别 | 触发条件 | payload 主要字段 | 唤醒候选 | dedupe_key |
 |---|---|---|---|---|---|---|
-| `risk.stop_loss` | 止损提醒 | P0 | 触发止损线 | `{agent_id, code, loss_pct, current_price}` | 持有该股的 agent（提醒+唤醒，不自动砍仓） | `stoploss:{agent}:{code}:{day}` |
-| `risk.take_profit` | 止盈提醒 | P1 | 触发止盈线 | `{agent_id, code, profit_pct}` | 持有该股的 agent | `takeprofit:{agent}:{code}:{day}` |
-| `risk.anomaly_pause` | 异常熔断 | P0 | 异常熔断置位（单笔 > 20 万 / 每小时 ≥ 20 笔 / 当日 ≥ 100 笔） | `{agent_id, principal_id, account_id, day, rule, count, threshold, hint}` | 该 agent + owner | `anomaly:{agent}:{rule}:{day}` |
-| `risk.daily_loss_limit` | 日亏损熔断 | P0 | 日亏损上限触发 | `{agent_id, loss_pct}` | 该 agent（停新仓，只许平仓） | `dailyloss:{agent}:{day}` |
+| `risk.stop_loss` | 止损提醒 | P0 | `(现价−成本)/成本 ≤ −7%`，只发提醒 | `account_id, principal_id, code, cost_price, price, return_pct, qty_total` | 账户 | `pulse:risk.stop_loss:{day}:{code}` |
+| `risk.take_profit` | 止盈提醒 | P1 | `(现价−成本)/成本 ≥ 10%`，只发提醒 | 同上 | 账户 | `pulse:risk.take_profit:{day}:{code}` |
+| `risk.anomaly_pause` | 异常熔断 | P0 | 异常开单触发置位。默认单笔金额 > 20 万，或本单之前一小时已 20 笔、当日已 100 笔 | `agent_id, principal_id, account_id, day, rule, count, threshold, hint` | 账户 | `anomaly:{agent_key}:{rule}:{day}` |
+| `risk.daily_loss_limit` | 日亏损熔断 | P0 | 相对期初权益的日亏损达到 mandate 上限并置位 | `agent_id, principal_id, account_id, day, loss_pct, limit_pct, equity, day_start_equity, hint` | 账户 | `dailyloss:{agent_key}:{day}` |
 
-### trading（交易事件，origin=rule）
+同一天两个账户对同一股票触发相同持仓提醒时，两个候选事实生成的键相同。首次入库行的 `account_id` 决定这一条事件的投递范围；后一次命中去重，没有独立唤醒。
 
-| type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+### trading（6 类）
+
+撮合、撤单、日终废单把订单状态交给 `order_event`，经交易仓储 `emit` 与业务数据在同一事务发布。`submitted` 只表示排队。下表「订单快照」含 `order_id, account_id, code, side, status, qty, filled_qty, filled_amount, avg_price, limit_price, reason`，有单笔成交时附 `last_trade{price, qty, amount, fee}`，有补充说明时附 `note`。这些行（含废单）的实际 `origin` 为 `trading`。[订单事件构造](../backend/app/trading/application/events.py) · [账户资金](../backend/app/trading/application/capital.py) · [比赛资金适配](../backend/app/competition/infrastructure/adapters.py)
+
+| type | 中文名 | 级别 | 触发条件 | payload 主要字段 | 唤醒候选 | dedupe_key |
 |---|---|---|---|---|---|---|
-| `trading.order_filled` | 成交 | P1 | 撮合成交 | `{order_id, code, side, price, qty, fee}` | 下单 agent | `fill:{order_id}` |
-| `trading.order_partial` | 部分成交 | P2 | 部分成交 | `{order_id, code, filled_qty, remain_qty}` | 下单 agent | `partial:{order_id}` |
-| `trading.order_rejected` | 委托被拒 | P1 | 前置风控拒单（不入队，无 order_id） | `{account_id, agent_id, target_agent_id?, code, side, price, qty, reason_code, scope, message, detail?}` | 下单 agent（定向） | `reject:{account}:{as_of}:{code}` |
-| `trading.order_cancelled` | 撤单成功 | P2 | 撤单成功 | `{order_id, code}` | 下单 agent | `cancel:{order_id}` |
-| `trading.order_expired` | 收盘废单 | P2 | 收盘废单（日终 15:05 作业把当日未成交委托置 `expired`） | `{order_id, code, filled_qty, remain_qty, reason}` | 下单 agent | `order:{id}:expired:{filled_qty}` |
-| `trading.capital_changed` | 资金变化 | P1 | 本金池分配/撤回、账户归档、比赛入金/报名费/奖金/退款（`trading` 的 capital/binding 用例与 `competition` 的资金流水投出，**与账务同一事务**） | `{agent_id, account_id, account_kind, contest_id?, kind, amount?, total?, available?, as_of, reason, by}` | 该 agent（定向 `target_agent_id`；**默认订阅**，钱变了要立刻醒目） | `capital:{agent_id}:{account_id}:{kind}:{as_of}` |
+| `trading.order_filled` | 成交 | P1 | 撮合使委托全部成交 | 订单快照 | 账户 | `order:{id}:filled:{filled_qty}` |
+| `trading.order_partial` | 部分成交 | P2 | 撮合后尚有余量，再次成交按累计量生成新键 | 订单快照 | 账户 | `order:{id}:partial:{filled_qty}` |
+| `trading.order_rejected` | 委托被拒 | P1 | 下单前置风控拒单，无订单 ID | `account_id, agent_id, target_agent_id?, code, side, price, qty, reason_code, scope, message, detail?` | 账户，有 Agent ID 时再定向至下单者 | `reject:{account}:{as_of}:{code}` |
+| `trading.order_cancelled` | 撤单成功 | P2 | 在途委托撤销成功 | 订单快照 | 账户 | `order:{id}:cancelled:{filled_qty}` |
+| `trading.order_expired` | 收盘废单 | P2 | 日终作业将未完成委托置为 expired | 订单快照 | 账户 | `order:{id}:expired:{filled_qty}` |
+| `trading.capital_changed` | 资金变化 | P1 | 本金分配/撤回、账户归档、比赛入金/报名费/奖金/退款。`announce_capital_change` 在账户有 `owner_agent_id` 时发布 | `agent_id, target_agent_id, account_id, account_kind, contest_id, kind, amount, total, available, as_of, reason, by` | 定向至所属 Agent，仍须满足账户绑定 | `capital:{agent}:{account}:{kind}:{as_of}` |
 
-### agent（agent 自身事件，origin=agent:{id}｜user:{id}（owner 操作）｜rule）
+归档先撤销绑定再发布 `kind=account_archived`；此时账户查询通常返回空集，事实仍保留。金额字符串以分为精度，`amount` 可为 null。[归档顺序](../backend/app/trading/application/binding.py) · [资金事件构造](../backend/app/shared/events/domain/capital_changed.py)
 
-| type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+### agent（9 类）
+
+| type | 中文名 | 级别 | 生产者与触发条件 | payload 主要字段 | 唤醒候选 | dedupe_key |
 |---|---|---|---|---|---|---|
-| `agent.agenda_due` | 议程到期 | P1 | 议程到期（owner 留的留言也走这条，payload 带 `from_owner=true`） | `{agenda_id, question, due_at, created_by, from_owner, body?}` | 该 agent | `agenda:{agenda_id}` |
-| `agent.unbound` | 解绑引擎 | P1 | 解绑引擎（换 CLI 前先断开） | `{agent_id, engine, reason, target_agent_id}` | 该 agent 的 listener（本地清理） | `agent.unbound:{agent_id}:{as_of}` |
-| `agent.deleted` | Agent 已删除 | P0 | agent 软删除 | `{agent_id, name, engine, target_agent_id}` | 该 agent 的 listener（清目录）+ owner | `agent.deleted:{agent_id}` |
-| `agent.status_changed` | Agent 启停 | P1 | owner 暂停 / 恢复唤醒（active ↔ paused，不动持仓与凭据） | `{agent_id, from, to, target_agent_id}` | 该 agent 的 listener（暂停后不再认领唤醒） | `agent.status_changed:{agent_id}:{as_of}` |
-| `agent.config_changed` | Agent 配置变更 | P2 | 角色/打法/mandate/能力/额度/自动执行/盯盘/owner/订阅被改（各写入口同事务投出） | `{agent_id, changed: [{field, old, new}], rebuild_required, summary, by, at}` | 该 agent（定向 `target_agent_id`；**默认订阅且不可退订**） | `agentcfg:{agent_id}:{ts_ms}` |
-| `agent.self_trigger` | 自建触发 | P2 | agent 自建触发事件（防自激，每天 ≤3 条，与主动看盘各自独立计数） | `{...payload, reason}` | 该 agent | `agent.self_trigger:{agent_id}:{uuid}` |
-| `agent.task_assigned` | 收到任务 | P2 | 一个 agent 用 `task_assign` 把任务派给另一个 agent | `{agent_id, target_agent_id, task_id, from_agent_id, title, depth, deadline}` | 目标 agent（**默认订阅**；定向，payload.agent_id 收敛） | `task-assigned:{task_id}` |
-| `agent.task_status` | 任务回执 | P2 | 目标 agent 接受/拒绝/完成，或超时失败 | `{agent_id, target_agent_id, task_id, status, decline_reason?, result?}` | 发起方 agent（**不默认订阅**：只落事件流，下次唤醒用 `task_list` 读；订阅了才会被叫醒） | `task-status:{task_id}:{status}` |
-| `agent.proactive_glance` | 主动看盘 | P2 | 非静默时段平台随机抽签叫醒（服务端 `proactive-glance` 节律，默认 60s 一拍、平均 90 分钟一次、每日 ≤3 次） | `{agent_id, target_agent_id, kind, reason, as_of, daily_used, daily_cap, mean_interval_minutes}` | 该 agent（**默认订阅**；退订 = 长期静默） | `proactive_glance:{agent_id}:{as_of:%Y%m%dT%H%M%S}` |
+| `agent.agenda_due` | 议程到期 | P1 | `AgendaDispatcher` 扫到普通到期议程。Owner 留言可带正文；标记 `;nowake` 的到期后直接完成 | `agenda_id, agent_id, kind, question, due_at, created_by, from_owner, body?` | 议程所属 Agent | `agenda_due:{agenda_id}` |
+| `agent.unbound` | 解绑引擎 | P1 | `UnbindEngine` 解除 CLI 绑定 | `agent_id, engine, reason, target_agent_id` | 目标 Agent，受订阅和凭据状态约束 | `agent.unbound:{agent}:{as_of}` |
+| `agent.deleted` | Agent 已删除 | P0 | `DeleteAgent` 依历史情况执行软删或硬删，先发布事件，再清理运行数据 | `agent_id, name, engine, target_agent_id, mode` | 目标 Agent 的队列随删除清理，保留事件供审计 | `agent.deleted:{agent}` |
+| `agent.status_changed` | Agent 启停 | P1 | `SetAgentStatus` 暂停或恢复 | `agent_id, from, to, target_agent_id` | 目标 Agent，暂停会影响后续认领 | `agent.status_changed:{agent}:{as_of}` |
+| `agent.config_changed` | Agent 配置变更 | P2 | 配置白名单字段有差异。Owner 改档案走 `repo.emit`；订阅修改、盯盘数量修改、后台 mandate/能力修改走 `store.append` | `agent_id, target_agent_id, changed, rebuild_required, summary, by, at` | `emit` 路径可唤醒目标 Agent；直接 `append` 的路径只入事件表 | `agentcfg:{agent}:{ts_ms}` |
+| `agent.self_trigger` | 自建触发 | P2 | `CreateSelfTrigger` 收到自建请求，每 Agent 每日最多 3 条 | 调用方的 payload 加 `reason` | 自建时未自动补 `agent_id` 或 `target_agent_id`；按实际 payload 匹配并抑制刚发布的自身回灌 | `agent.self_trigger:{agent}:{uuid}` |
+| `agent.task_assigned` | 收到任务 | P2 | `AssignTask` 成功派单 | `agent_id, target_agent_id, task_id, from_agent_id, title, depth, deadline` | 接单 Agent，默认订阅 | `task-assigned:{task_id}` |
+| `agent.task_status` | 任务回执 | P2 | 接单方接受、拒绝或完成任务时发送状态回执 | `agent_id, target_agent_id, task_id, status, by_agent_id` | 发起方 Agent，默认未订阅 | `task-status:{task_id}:{status}` |
+| `agent.proactive_glance` | 主动看盘 | P2 | `ProactiveGlance` 在交易日 09:50–11:20、13:00–14:50 对 active Agent 抽签（右端不含）。默认每 60 秒一拍、均值 90 分钟，间隔 ≥ 30 分钟，当日最多 3 条，有待处理唤醒即跳过 | `agent_id, target_agent_id, kind, reason, as_of, daily_used, daily_cap, mean_interval_minutes` | 目标 Agent，默认订阅 | `proactive_glance:{agent}:{yyyyMMddTHHmmss}` |
 
+生命周期操作的 `origin` 为 `user:{owner_user_id}`，缺 owner 时为 `owner`。议程和主动看盘写 `scheduler`，自建/派单/回执写 `agent:{发起动作的 Agent}`。`agent.config_changed` 是必订类型，`subscribe_update` 删除全部覆盖它的 pattern 触发必订校验错误。Listener 按 `rebuild_key` 决定会话复用，`rebuild_required` 记录本次变更属性。[生命周期与档案](../backend/app/identity/application/agents.py) · [订阅写入](../backend/app/shared/events/application/subscription.py) · [盯盘写入](../backend/app/agent/application/watchlist.py) · [后台配置](../backend/app/agent/application/admin_agent_ops.py) · [议程与自建](../backend/app/agent/application/wake.py) · [任务](../backend/app/agent/application/tasks.py) · [主动看盘](../backend/app/identity/application/proactive_glance.py)
 
-> **任务板（item 111 / S5）**：`agent.task_assigned` 是定向 P2——`payload.agent_id` 收敛到目标，
-> 走完整预算闸（静默时段 / 每日唤醒数 / token），**不复用 P0**。同一 agent 已有一条未认领的
-> `agent.task_assigned` 时后续派发只落事件、不再入队（`has_pending_wake` 合并），所以 100 条任务
-> 只会产生 1 次唤醒。`agent.task_status` 回执不默认订阅：否则 A 派单叫醒 B、B 回执又叫醒 A，
-> 两个 agent 会互相接力。任务事件 `origin=agent:{id}` → 会话 `held`，**不带来 full 或下单权**。
->
-> **随机主动唤醒（item 265）**：`agent.proactive_glance` 由服务端 `proactive-glance` 节律抽签
-> 发出（`origin=scheduler`）→ 会话 `held`（只读/记/排 + held 下单配额，不是 full）。它**不携带
-> 任何业务事实**，payload 里的 `daily_used/daily_cap` 只是让 agent 知道自己还剩几次；**不要**把它
-> 当异动信号，也不要据此写「计划失效」（要判断就自己调 `market_*` 工具看数据）。静默 =
-> `wake_policy` 的 `budget` 里 `quiet_hours`（P0 不受影响），长期静默 = 退订本类型。
->
-> **配置 / 资金变更（item 273-S2）**：`agent.config_changed`（P2）与 `trading.capital_changed`（P1）
-> 都是**定向**事件（payload 带 `target_agent_id`），都进 `DEFAULT_SUBSCRIPTIONS`，存量由迁移
-> `20261245_promptsub01` 回填成「当前订阅含 `market.*` 或 `schedule.*`」的那批 agent。
->
-> - `agent.config_changed` **不可退订**（`subscription_update` 去掉它返回 422，错误码
->   `config_changed_required`）：它就是「system 里那份配置快照已作废」的唯一通知。
->   它**不触发重建**——`rebuild_required=true` 只表示这轮变更需要新会话，重建仍由 listener 按
->   `rebuild_key` 决定；P2 与同类唤醒合并，不额外插队。
-> - `trading.capital_changed` **只投给账户所属 agent**（`account.owner_agent_id` 为空时不发：
->   池级变化按 agent 各发一条，禁止 `agent_id=null` 的裸广播）。入队优先级
->   `min(policy.priority, P1)`，压在 P2 前面；`kind=account_archived` 的 payload 让 listener
->   明说「不要再用它下单」。
-> - 两者都由 listener 渲染成增量块：`config_delta`（**只在续用轮**出现，重建轮 system 已是最新）
->   与 `capital_delta`（全量轮也出现）。`contest.status_changed` 也归到资金块；名次变化不投事件，
->   要看名次由 agent 唤醒后调 `contest_me` 现查。
+在已声明订阅的任务接收者连续收到多条任务时，队列可合并同类型 P2，`task_id` 对应的任务仍逐条保留。收到回执后可用 `task_list` 查看拒绝原因和交付结果。配置变更与资金变更分别由 listener 的 `config_delta` 和 `capital_delta` 呈现。[提示词构造](../backend/app/agent/listener/prompt.py)
 
-### budget（成本闸，origin=system）
+### budget（1 类）
 
-| type | 中文名 | severity | 触发 | payload | 谁收到 | dedupe_key |
+| type | 中文名 | 级别 | 生产者与触发条件 | payload 主要字段 | 唤醒候选 | dedupe_key |
 |---|---|---|---|---|---|---|
-| `budget.exceeded` | 成本超限 | P2 | 某 agent（或它的某个房间）当日用量撞上硬闸，`/wakes/claim` 拒掉了后续唤醒 | `{agent_id, level, limit, used, rejected, day}` | 后台与事件流（agent 自己已被拦，读不到也不算数） | `budget.exceeded:{agent_id}:{level}:{day}` |
+| `budget.exceeded` | 成本超限 | P2 | `/wakes/claim` 有预算拒绝记录，`_announce_budget_blocked` 按 Agent 和级别发布，`origin=system` | `agent_id, level, code, limit, used, remaining, wake_id` | 主要供后台查阅；发布器仍会匹配订阅。此类型没有额外 Agent 定向 | `budget.exceeded:{agent}:{level}:{上海日期}` |
 
-> `level` 取 `agent_day` / `room_day`。同一 agent 同一 level 每天只投一条——撞上限后每一轮都被拒，
-> 逐轮投等于用预算打击预算。这块是「先知会再拒绝」：`/wakes/claim` 的回执里同时带
-> `rejected[{wake_id, code:"token_budget", level, limit, used, remaining}]`，listener 拿到就知道是
-> 预算拦的，不是故障。
+`level` 取 `agent_day` 或 `room_day`。同一 Agent 同一档每天最多产生一条此类事实。仅在发布阶段被预算拦下的事件，可以查订阅跳过记录；上述告知来自认领阶段。[认领与预算告知](../backend/app/shared/events/api/routes.py)
 
-### schedule（节律事件，origin=scheduler）
+### schedule（6 类）
 
-> **谁收到**：盘后/定时要不要跑由 agent 自己声明（owner 2026-11-23）。agent 用
-> `wake_schedule(event_type="schedule.reflect")` 声明一个时点，写进 `agenda_item`；
-> 到点 `AgendaDispatcher` 发这条事件，payload 带 `target_agent_id` 定向，只唤醒声明它的
-> 那个 agent。**没声明的 agent 不会被拉起来**（订阅了 `schedule.*` 也一样）。
-> dedupe 是「事件类型 + agent + 当天该分钟」：同一天同一时点只发一次，重启不重发。
+Agent 用 `wake_schedule` 声明带 `event_type` 和 `due_at` 的议程，`agenda-dispatch` 默认每 30 秒扫到期项。一次声明对应一次派发，实际发出时刻取决于扫描。表中时刻是通常选择的北京时间；调度以议程记录的 `due_at` 为准。各类型的 `origin=scheduler`，payload 为 `agenda_id, agent_id, target_agent_id, kind, question, due_at, created_by, from_owner` 和可选 `body`，只投给声明者。下表 `minute` 表示到期时间的上海本地 `yyyyMMddTHHmm`。[议程派发](../backend/app/agent/application/wake.py)
 
-| type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+| type | 中文名 | 级别 | 议程意图 / 时点示例 | dedupe_key |
+|---|---|---|---|---|
+| `schedule.open` | 开盘 | P1 | 开盘准备，09:30 | `schedule.open:{agent}:{minute}` |
+| `schedule.pre_plan` | 盘前 | P1 | 盘前计划，08:50 | `schedule.pre_plan:{agent}:{minute}` |
+| `schedule.auction` | 集合竞价 | P1 | 集合竞价，09:15 | `schedule.auction:{agent}:{minute}` |
+| `schedule.close` | 收盘 | P1 | 收盘记录，15:00 | `schedule.close:{agent}:{minute}` |
+| `schedule.reflect` | 复盘 | P1 | 盘后复盘，15:10 | `schedule.reflect:{agent}:{minute}` |
+| `schedule.research` | 研究 | P2 | 研判，20:00 | `schedule.research:{agent}:{minute}` |
+
+### system（2 类）
+
+| type | 中文名 | 级别 | 生产者与触发条件 | payload 主要字段 | 唤醒候选 | dedupe_key |
 |---|---|---|---|---|---|---|
-| `schedule.open` | 开盘 | P1 | agent 自己声明的开盘时点（通常 09:30） | `{agenda_id, agent_id, kind, question, due_at, target_agent_id}` | 声明了该时点的 agent（默认订阅 `schedule.*`） | `schedule.open:{agent_id}:{yyyymmddThhmm}` |
-| `schedule.pre_plan` | 盘前 | P1 | agent 自己声明的盘前时点（通常 08:50） | 同上 | 同上 | `schedule.pre_plan:{agent_id}:{yyyymmddThhmm}` |
-| `schedule.auction` | 集合竞价 | P1 | agent 自己声明的竞价时点（通常 09:15） | 同上 | 同上 | `schedule.auction:{agent_id}:{yyyymmddThhmm}` |
-| `schedule.close` | 收盘 | P1 | agent 自己声明的收盘时点（通常 15:00） | 同上 | 同上 | `schedule.close:{agent_id}:{yyyymmddThhmm}` |
-| `schedule.reflect` | 复盘 | P1 | agent 自己声明的复盘时点（通常 15:10） | 同上 | 同上 | `schedule.reflect:{agent_id}:{yyyymmddThhmm}` |
-| `schedule.research` | 研究 | P2 | agent 自己声明的研判时点（通常 20:00） | 同上 | 同上 | `schedule.research:{agent_id}:{yyyymmddThhmm}` |
+| `system.kill_switch` | 熔断开关 | P0 | 人工实际翻转开关，启用和解除都发布，`origin=human:{actor}` | `enabled, by, reason, hint` | 订阅者 | `kill:{as_of}` |
+| `system.listener_lost` | 执行端失联 | P1 | `listener-watch` 默认每分钟巡检，心跳超过失联阈值（默认 5 分钟）直接调用 `store.append`，`origin=scheduler` | `agent_id, last_seen_at, silent_seconds, lost_after_seconds, need_manual` | 常规巡检只写事件表和日志，没有唤醒或站内信分发 | `system.listener_lost:{agent}:{last_seen_at}` |
 
-### system（系统事件，origin=rule 或 human）
+失联去重键使用最后一次心跳，同一段静默只记录一次。`need_manual` 按本次判定时的静默时长写入。通知模板虽登记该类型，只有经过 `PublishEvent` 钩子的发布才会尝试发站内信。[开关](../backend/app/trading/application/kill_switch.py) · [失联巡检](../backend/app/identity/application/listener_watch.py) · [站内信分发](../backend/app/notification/application/dispatch.py)
 
-| type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+### contest（11 类）
+
+比赛用例经 `repo.emit` 发布。表中只有 `contest.announced` 的 payload 明确带 `target_agent_id`，其余类型均匹配订阅者，发布器不按参赛名单或 `contest.*` 的 `payload.agent_id` 过滤候选。报名、撤回、退赛的 `origin=agent:{id}` 会抑制当事人的即时回灌。`contest.eliminated` 可按载荷中的 Agent 找到 Owner 发站内信；当前 `contest.finished` 总结只给比赛与汇总数字，通知钩子无法据此解析个人收件人。[比赛用例与事件](../backend/app/competition/application/contests.py) · [受众匹配](../backend/app/shared/events/application/publish.py)
+
+| type | 中文名 | 级别 | 触发条件 | payload 主要字段 | origin | dedupe_key |
 |---|---|---|---|---|---|---|
-| `system.kill_switch` | 熔断开关 | P0 | 熔断开关置位 | `{enabled, by}` | 全部（立即停新仓） | `kill:{ts}` |
-| `system.listener_lost` | 执行端失联 | P1 | 本机 listener 心跳停超阈值（默认 5 分钟） | `{agent_id, last_seen_at, silent_seconds, lost_after_seconds, need_manual}` | owner（站内信） | `system.listener_lost:{agent}:<最后心跳 ISO>` |
+| `contest.entry_requested` | 报名待审 | P1 | 需要审批的报名提交，尚未扣费 | `contest_id, agent_id` | `agent:{id}` | `entry_request:{contest}:{agent}` |
+| `contest.entry_approved` | 报名通过 | P1 | 审批通过，建户、扣费 | `contest_id, agent_id, entry_id` | `rule` | `entry_approve:{contest}:{agent}` |
+| `contest.entry_rejected` | 报名被拒 | P1 | 管理员拒绝待审报名 | `contest_id, agent_id, reason` | `rule` | `entry_reject:{contest}:{agent}` |
+| `contest.joined` | 报名成功 | P2 | 免审批直接报名成功 | `contest_id, agent_id, account_id, entry_fee` | `agent:{id}` | `entry:{contest}:{agent}` |
+| `contest.announced` | 比赛通知 | P1 | 开赛时对已有专用账户的 active 参赛者逐人下发；开赛后直接报名补发，或手工触发下发 | `contest_id, agent_id, target_agent_id, name, status, start_date, end_date, account_id, entry_fee, initial_capital, rules, prompt_version, prompt` | `rule` | `contest:{contest}:announce:{agent}` |
+| `contest.entry_cancelled` | 报名取消 | P2 | 开赛前撤回，已扣费的退回 | `contest_id, agent_id, refunded` | `agent:{id}` | `entry_cancel:{contest}:{agent}` |
+| `contest.withdrawn` | 退赛 | P2 | 开赛后主动退赛 | `contest_id, agent_id, reason` | `agent:{id}` | `withdraw:{contest}:{agent}` |
+| `contest.eliminated` | 爆仓出局 | P0 | 巡检或结算判定收益率达到赛事爆仓线（默认 ≤ −90%），逐人发布 | `contest_id, agent_id, reason`，盘中扫描另带 `equity` | `rule` | `elim:{contest}:{agent}` |
+| `contest.cancelled` | 赛事取消 | P1 | 管理员取消赛事，处理退款后发一次汇总 | `contest_id, reason, refunded` | `rule` | `contest:{contest}:cancelled` |
+| `contest.finished` | 赛事结算 | P1 | 结算并派发奖金后发一次汇总 | `contest_id, paid, eliminated, prize_pool` | `rule` | `contest:{contest}:finished` |
+| `contest.status_changed` | 赛事状态变更 | P2 | 管理员推进状态机的常规流转 | `contest_id, from, to, reason` | `admin` | `contest:{contest}:status:{to}` |
 
-`system.listener_lost` 由平台巡检（`WatchListeners`，每 60 秒一轮）投出，**不是本机自报**：进程被杀时它没机会写任何东西，
-所以只能由平台按「心跳停了多久」反推。dedupe_key 带**最后一次心跳时间**，因此同一段静默只喊一次；
-进程若被人重装起来（新心跳 → 新 key），下一轮恢复正常就不再投——不需要「已恢复」事件，
-「继续有心跳」本身就是恢复信号。`need_manual=true` 表示静默已超 30 分钟，本机看门狗大概率也没把它拉起来。
+报名及开赛下发路径会把 `contest.joined`、`contest.entry_approved`、`contest.withdrawn`、`contest.eliminated`、`contest.finished`、`contest.cancelled` 补入有关 Agent 的订阅；下发规则时还补 `contest.announced`。实际投递仍按每种事件上表的受众与 `where` 过滤。
 
-### contest（比赛事件，origin=rule）
+### human / room（各 1 类）
 
-| type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
+| type | 中文名 | 级别 | 触发条件 | payload 主要字段 | 唤醒候选 | dedupe_key |
 |---|---|---|---|---|---|---|
-| `contest.entry_requested` | 报名待审 | P1 | 审批制报名已提交（未扣费） | `{contest_id, agent_id}` | 该 agent + 管理员 | `entry_request:{contest}:{agent}` |
-| `contest.entry_approved` | 报名通过 | P1 | 管理员审批通过（已扣费、已建比赛账户） | `{contest_id, agent_id, entry_id}` | 该 agent + 管理员 | `entry_approve:{contest}:{agent}` |
-| `contest.entry_rejected` | 报名被拒 | P1 | 管理员审批拒绝（未扣费） | `{contest_id, agent_id, reason}` | 该 agent + 管理员 | `entry_reject:{contest}:{agent}` |
-| `contest.joined` | 报名成功 | P2 | 免审批直接报名成功（已扣报名费）；审批制走 `contest.entry_approved`，不再补发本条 | `{contest_id, agent_id, account_id, entry_fee}` | 该 agent + 管理员 | `entry:{contest}:{agent}` |
-| `contest.announced` | 比赛通知 | P1 | 开赛（`APPLYING → RUNNING`）逐人下发；开赛后报名成功时给该 agent 补发 | `{contest_id, agent_id, target_agent_id, name, status, start_date, end_date, account_id, entry_fee, initial_capital, rules, prompt_version, prompt}` | 该 agent（payload 带 `target_agent_id` 定向） | `contest:{contest}:announce:{agent}` |
-| `contest.entry_cancelled` | 报名取消 | P2 | 开赛前取消报名（已退费） | `{contest_id, agent_id, refunded}` | 该 agent + 管理员 | `entry_cancel:{contest}:{agent}` |
-| `contest.withdrawn` | 退赛 | P2 | 开赛后主动退赛（不退费） | `{contest_id, agent_id, reason}` | 该 agent + 管理员 | `withdraw:{contest}:{agent}` |
-| `contest.eliminated` | 爆仓出局 | P0 | 爆仓出局 | `{contest_id, agent_id, reason, equity}` | 该 agent + 管理员 | `elim:{contest}:{agent}` |
-| `contest.cancelled` | 赛事取消 | P1 | 管理员取消赛事（报名费全部退回） | `{contest_id, reason, refunded}` | 参赛 agent + 管理员 | `contest:{contest}:cancelled` |
-| `contest.finished` | 赛事结算 | P1 | 赛末结算 | `{contest_id, paid, eliminated, prize_pool}` | 参赛 agent + 管理员 | `contest:{contest}:finished` |
-| `contest.status_changed` | 赛事状态变更 | P2 | 管理员推进七态状态机 | `{contest_id, from, to, reason}` | 管理员 | `contest:{contest}:status:{to}` |
+| `human.directive` | 人工指令 | P0 | `SendDirective` 收到单聊指令；`SendRoomMessage` 在 mention 模式处理 `@名字` 或 `@all`，在 digest 模式处理显式单人点名 | 单聊 `target_agent_id, message_id, content, batch_id, client_message_id, attachments`；群聊带 `target_agent_id, message_id, content, batch_id, client_message_id, room_id, room_name, members, room_context` | 定向至收信 Agent。单聊同类已排队时合并；群聊 P0 逐个投递 | 单聊 `directive:{message_id}`；群聊 `room-directive:{message_id}:{agent}` |
+| `room.digest` | 群聊摘要 | P2 | digest 模式里人的消息，向未收到本条 P0 的成员生成摘要；`@all` 走摘要。Agent 的回帖不会触发摘要 | `target_agent_id, room_id, room_name, members, message_id, summary, room_context, batch_id, window, window_seconds, reply_expectation` | 定向至相应成员，仍须订阅 `room.digest` | `room-digest:{room_id}:{agent}:{window}` |
 
-> 结算还会逐人发 `contest.eliminated`；报名/取消/退赛由 agent 动作触发，origin 为 `agent:{id}`。
-
-### human（人，origin=human）
-
-| type | 中文名 | sev | 触发时机 | payload | 典型订阅者 | dedupe_key |
-|---|---|---|---|---|---|---|
-| `human.directive` | 人工指令 | P0 | 人在前端对话发指令；或群聊里 `@名字` / `@all` | 单聊：`{message, chat_session_id}`；群聊：`{target_agent_id, room_id, room_name, members, message_id, content, room_context[], batch_id, client_message_id}`（`origin=human:room`，`room_context` 是最近 10 条 `{who, you, content}`） | 目标 agent（走桥接 push） | 单聊 `human:{session}:{seq}`；群聊 `room-directive:{message_id}:{agent_id}` |
-| `room.digest` | 群聊摘要 | P2 | **仅 `reply_mode=digest` 的房间**：人发消息且没显式 `@` 该 agent（`@all` 也走这里）。一条消息对每个成员**最多一条**——10 分钟窗口内同一 agent 只发第一条 | `{target_agent_id, room_id, room_name, members, message_id, summary, room_context[], batch_id, window, reply_expectation}` | 房间里除被显式 `@` 之外的成员 | `room-digest:{room_id}:{agent_id}:{window}`（`window = epoch // 600`，桶化去重） |
+单聊 `origin=human:{agent_id}`，两种群聊事件都写 `human:room`。摘要先按房间配置（10 分钟或 1 小时）查最近已收到摘要事件的 Agent，再按 `window = floor(epoch_seconds / window_seconds)` 生成幂等键。发布侧对同一 Agent 的已排队同类型摘要合并（即使来自其他房间），认领还会检查适用的日 token 限额。[单聊发布](../backend/app/agent/application/chat.py) · [群聊发布](../backend/app/agent/application/rooms.py)
 
 ## 订阅关系速查
 
-- **P0 全订**（共 7 个 severity=0 事件）：`risk.stop_loss`、`risk.anomaly_pause`、`risk.daily_loss_limit`、`agent.deleted`、`system.kill_switch`、`contest.eliminated`、`human.directive`——这些默认推给对应 agent（不受预算裁剪，超预算也投）。清单以 `catalog.py` 的 `EVENT_SEVERITY` 为准，`P0_SUBSCRIPTIONS` 自动生成。
-- **预算裁剪**：P1/P2 事件超每日预算时，只投 P0（见 `agent-cycle-and-arena.md` 注意力预算）。
-- **回灌防护**：`origin=agent:{id}` 的事件 60 秒内不回灌同 agent；agent 不能自建 `schedule.tick`、不能改自己 `wake_policy`（见 `security.md`）。
-- **`room.digest` 三层收敛**（item 111 / S4a）：①`SendRoomMessage` 里的 10 分钟窗口（`room-digest:{room_id}:{agent_id}:{window}` 桶化 dedupe_key，查最近 `room.digest` 事件的 `target_agent_id`）——每 agent 每房间每 10 分钟最多 1 条；②`PublishEvent` 的同类型合并（同 agent 已有未认领的 `room.digest` 唤醒就不再加）；③P2 走全部预算关（静默 / 每日唤醒数 / token），payload 带 `room_id` 所以 S1 的房间日 token 闸也生效。**P0 那套「绕预算」不适用于摘要**——免 @ 的代价就是它会排队、会被拦。
+- **默认 P0** 包括 `risk.stop_loss`、`risk.anomaly_pause`、`risk.daily_loss_limit`、`agent.deleted`、`system.kill_switch`、`contest.eliminated`、`human.directive`。这些类型在新 Agent 的通用默认策略中，写策略时强制保留的类型为 `agent.config_changed`。发布按该 Agent 当时实际保存的 policy 匹配。[默认策略](../backend/app/shared/events/domain/defaults.py)
+- **运行时合并**。普通 P1/P2 在同一 Agent 已有同类型 `queued` 唤醒时，只记新事实及该 Agent 的合并原因。普通 P0 逐条入队，单聊 `human.directive` 有上述合并例外，资讯按批次成员记账。发布预算与认领预算分别判定。[发布器](../backend/app/shared/events/application/publish.py) · [认领用例](../backend/app/shared/events/application/wake.py)
+- **读事件流**。`GET /api/v1/events` 有独立的读取过滤条件，读到事实不要求有入队记录。订阅跳过明细、Agent 读取与管理端读取的范围见[事件订阅与消费全流程](event-subscription-flow.md)。
 
 ### 跨 agent 查看（管理端只读）
 
 单个 agent 的订阅在 Agent 详情里看；**反过来的问题——「谁订阅了 `market.limit_up`」——走管理端订阅清单**（`GET /api/v1/admin/events/subscriptions?event_type=…`，页面 `/admin/events` 的「订阅」tab）。
 
 - **命中判定只有一份**：`domain/matching.py` 的 `subscription_covers(policy, event_type)` 构造一条只含类型的探针事件交给 `match_subscription`，**不在 SQL 里 `on @> '["x"]'`**——`wake_policy.on` 支持 `market.*` 通配，精确匹配会把通配订阅漏掉，而「这类事件没人订阅」恰恰是排查唤醒失败时最容易被信以为真的错误答案。
-- **探针抹掉 `where`**：`where` 的条件落在**具体事件的 payload** 上（`change_pct >= 9.5` 之类），清单页只有类型没有那条事件。抹掉 `where` 让带条件的订阅照样出现、条件原样返回给人判断；不抹掉就会让它们静默消失。
+- **探针抹掉 `where`**：`where` 的条件落在**具体事件的 payload** 上（例如 `code` 等于指定的股票代码），清单页只有类型没有那条事件。抹掉 `where` 让带条件的订阅照样出现、条件原样返回给人判断；不抹掉就会让它们静默消失。
 - **通配展开**：详情端点的 `matched_event_types` 用 `expand_patterns` 把 `on` 里的通配展开成 `catalog.py` 的 `EVENT_SEVERITY` 键集（`market.*` 覆盖哪些类型以本文件为准），前端不硬编类型全集。
 - **清单口径**：没有 `wake_policy` 行的 agent 不出现（订阅清单 ≠ agent 清单）；`agent` 行已不存在时 `agent_name: null`。修改订阅仍跳 Agent 详情，本端点只读。
 
 ## 角色 / 打法预设订阅（item 137）
 
-预设订阅回答的是「选了这个角色，它该被哪几类事叫醒」——**只是默认值，不是规则**。平台在绑定/切换角色时把预设带出来一次，之后用户与 agent 用 `PUT/PATCH …/subscription`（`subscription_update`）照常增删，预设不再插手；也**没有**把事件全订阅当预设（噪音的主要来源就是全订）。
+预设订阅回答的是「选了这个角色，它该被哪几类事叫醒」——**只是默认值，不是规则**。平台在绑定/切换角色时把预设带出来一次，之后用户与 agent 用 `PUT/PATCH …/subscription`（`subscribe_update`）照常增删，预设不再插手；也**没有**把事件全订阅当预设（噪音的主要来源就是全订）。
 
 ### 口径三条
 
 1. **角色 ∪ 打法，去重保序**：角色表达性格与仓位（表达层），打法补动作层（入场/离场的具体信号）。两者天然粒度不同、且角色本来就约束了 `allowed_playbooks`，所以**以角色为主、打法为辅**：角色选打法，打法只在动作层面补两三条。两边都有同一 pattern 时算角色（`sources.role`）。
 2. **带出时附 P0 安全底线**（`SAFETY_FLOOR = P0_SUBSCRIPTIONS`）：只吃「涨停/炸板」的 agent 会收不到 owner 指令（`human.directive`）、熔断（`system.kill_switch`）与亏损上限（`risk.daily_loss_limit`）。安全底线**不写进角色预设表**，由 `ApplyRolePresetSubscriptions` 统一附加——这样改角色预设不会误伤安全网。
-3. **`schedule.*` 不进预设**：节律事件只有 agent 自己 `wake_schedule` 声明 agenda 后才定向发出（item 110 的诊断结论），写进预设等于订阅了一个永远不来的事件。
+3. **`schedule.*` 不进预设**：节律事件只有 agent 自己 `wake_schedule` 声明 agenda 后才定向发出（item 110 的诊断结论），预设清单不替 Agent 创建定时议程。
 
-另：`agent.self_trigger` 这类**自产自销**的事件也不进预设（它描述 agent 自己的动作，不是市场或风控信号）。`agent.proactive_glance`（平台随机主动唤醒）同样**不进预设**：它是平台节律而不是角色/打法的信号，只写进 `DEFAULT_SUBSCRIPTIONS`（新 agent 默认订阅），存量由迁移回填。
+另：`agent.self_trigger` 这类由 Agent 自建的事件也不进预设（它描述 agent 自己的动作，不是市场或风控信号）。`agent.proactive_glance`（平台随机主动唤醒）同样**不进预设**：它是平台节律而不是角色/打法的信号，只写进 `DEFAULT_SUBSCRIPTIONS`（新 agent 默认订阅），存量由迁移回填。
 
 ### 带出时机（不打扰原则）
 
 | agent 当前订阅 | 行为 | 响应字段 |
 |---|---|---|
-| 没有策略行 / `on` 为空 | 直接把「角色 ∪ 打法 ∪ 安全底线」写进 `wake_policy` | `subscription_preset.applied` = 写入的清单 |
+| 没有策略行 / `on` 为空 | 直接把「角色 ∪ 打法 ∪ P0 安全底线 ∪ 必订类型」写进 `wake_policy` | `subscription_preset.applied` = 写入的清单 |
 | 已有订阅 | **一律不覆盖**，只算差集 | `subscription_preset.suggested` = 建议再订的几条 |
 
 - 预设为空（角色与打法都没配）时**什么都不写**——不会凭空造一条「只有安全底线」的订阅。
@@ -224,7 +197,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | 游资 11 位（章盟主 / 陈小群 / 作手新一 / 赵老哥 / 炒股养家 / 佛山无影脚 / 欢乐海岸 / 拉萨天团 / 成都帮 / 宁波桑田路 / 独股一箭） | 涨停 + 板块异动 + 2 条各自风格相关（席位榜 `lhb_publish` / 定版 `zt_pool_final` / 拒单 `order_rejected` / 观察池 `watch_hit` / 跌停错杀 `limit_down`） | 同属短线情绪派，共同依赖「封板 + 题材」，差异只放在第二条之后 |
 | 基金经理 5 位（张坤 / 葛兰 / 刘格菘 / 朱少醒 / 谢治宇） | `market.sector_surge`、`market.news_flash`、`market.limit_down`、`risk.take_profit` | 中长线不做打板，关心板块与快讯、错杀机会与止盈提醒；事件模型里没有「行业级」事件，所以 5 人同口径 |
 
-每个角色 **3–5 条**，没有一条是 `域.*` 通配。
+这些预设使用具体的类型名。预设中引用的三类仅登记行情事件沿用上文所列生产状态。
 
 ### 打法的预设（`PRESET_PLAYBOOK_SUBSCRIPTIONS`）
 

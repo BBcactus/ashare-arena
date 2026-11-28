@@ -1025,4 +1025,5 @@ def test_receipt_shape_is_stable() -> None:
         "skipped_agents",
         # item 132：跳过原因（agent_id → 原因码），与 skipped_agents 一一对应
         "skipped_reasons",
+        "batched_agents",
     }

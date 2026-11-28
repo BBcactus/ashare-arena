@@ -135,7 +135,7 @@ export function AppLayout() {
 
         <header className="sticky top-0 z-30 flex h-14 items-center gap-2 border-b bg-background/95 px-2 backdrop-blur min-[900px]:hidden sm:px-4">
           <span className="hidden shrink-0 text-sm font-semibold sm:inline">缅A竞技台</span>
-          <GlobalSearch />
+          <GlobalSearch className="ml-auto min-w-0 shrink" />
           <NotificationBell />
           <UserMenu collapsed />
           <MarketClock />

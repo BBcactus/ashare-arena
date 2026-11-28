@@ -155,6 +155,19 @@ def test_tools_index_routes_to_files_that_are_in_the_package() -> None:
         assert f"ashare-arena/references/{target}" in names, target
 
 
+def test_packaged_account_instructions_match_owner_tools_and_risk_rules() -> None:
+    from app.agent.api.account_mcp import server
+
+    body = _read("SKILL.md")
+    assert "references/tools-account-config.md" in body
+    guide = _read("references/tools-account-config.md")
+    for tool in server._tool_manager.list_tools():
+        assert tool.name in guide
+    assert "/mcp/account" in guide and "JWT" in guide
+    assert "risk.mandate.board" in _read("references/trading-discipline.md")
+    assert "角色决定 mandate" not in _read("references/playbooks.md")
+
+
 def test_every_reference_stays_within_the_size_budget() -> None:
     for path in TOOL_REF_FILES + (
         "references/trading-discipline.md",

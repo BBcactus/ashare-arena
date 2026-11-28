@@ -22,7 +22,29 @@ export interface MyAccount {
   market_value?: number;
   equity?: number;
   total_pnl?: number;
+  rules: AccountRules;
 }
+
+export interface AccountRules {
+  mandate: {
+    max_position_pct: number;
+    max_gross_pct: number;
+    max_daily_loss_pct: number;
+    max_trades_per_day: number;
+  };
+  allowed_boards: string[];
+  allowed_playbooks: string[];
+  forbidden: string[];
+}
+
+export type AccountRulesInput = Partial<{
+  max_position_pct: number;
+  max_gross_pct: number;
+  max_daily_loss_pct: number;
+  max_trades_per_day: number;
+  allowed_boards: string[];
+  allowed_playbooks: string[];
+}>;
 
 /** 账户详情：多出记录条数与持仓数（决定能否删除）。 */
 export interface AccountDetail extends MyAccount {

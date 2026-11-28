@@ -4,6 +4,7 @@ import { Bot } from "lucide-react";
 import { Link, useParams } from "react-router-dom";
 
 import { OrderPanel } from "@/components/portfolio/order-panel";
+import { AccountRulesCard } from "@/components/portfolio/account-rules-card";
 import { OrdersTable } from "@/components/portfolio/orders-table";
 import { PositionsTable } from "@/components/portfolio/positions-table";
 import { TradesTable } from "@/components/portfolio/trades-table";
@@ -250,6 +251,8 @@ export function AccountDetailPage() {
           )}
         </CardContent>
       </Card>
+
+      <AccountRulesCard account={account} />
 
       {account.archived ? null : <OrderPanel preset={preset} scope={scope} />}
 

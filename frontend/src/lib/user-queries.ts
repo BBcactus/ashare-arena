@@ -2,9 +2,9 @@
  * 登录态相关的查询 hooks。
  * queryKey 约定：['user', resource]、['user', 'agents']。
  */
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { apiGet, apiPost, apiPut } from "@/lib/api";
+import { apiGet, apiPatch, apiPost, apiPut } from "@/lib/api";
 import type { ActivityFact } from "@/lib/agent-types";
 import { useAuthStore } from "@/lib/auth-storage";
 import type { PaginationMeta } from "@/lib/types";
@@ -467,6 +467,7 @@ export interface SubscriptionEventType {
   default?: boolean;
   /** 实际匹配本事件的订阅 pattern；null/缺失表示未订阅。 */
   covered_by?: string[] | string | null;
+  required?: boolean;
 }
 
 /** `wake_policy.budget`：两个日上限、静默时段、合并窗口；其余键原样保留。 */
@@ -475,6 +476,8 @@ export interface SubscriptionBudget {
   max_tokens_per_day?: number;
   quiet_hours?: [number, number];
   coalesce_ms?: number;
+  cooldown_seconds_by_type?: Record<string, number>;
+  market_feed?: { minutes: number; modules: string[] };
   [key: string]: unknown;
 }
 
@@ -494,6 +497,9 @@ export interface AgentSubscription {
   priority: number;
   budget: SubscriptionBudget;
   available_types: SubscriptionEventType[];
+  default_cooldown_seconds: Record<string, number>;
+  news_interval_seconds: number;
+  effective_max_wakes_per_day: number;
   /** 当前角色与打法带出的预设（含未采纳的），后端按 agent 现绑定的角色算。 */
   role?: string;
   role_preset?: string[];
@@ -534,9 +540,55 @@ export function useAgentSubscription(agentId: number | null) {
   });
 }
 
-/** 用户端详情页只读订阅视图；与编辑面板共享同一 GET 与缓存。 */
-export function useMyAgentSubscription(agentId: number | null) {
-  return useAgentSubscription(agentId);
+export type DeliveryFilter = "all" | "queued" | "skipped";
+
+export function useUpdateDailyWakeLimit(agentId: number) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (limit: number) => apiPatch<AgentSubscription>(
+      `/my/agents/${agentId}/subscription/budget`, { max_wakes_per_day: limit },
+    ),
+    onSuccess: (data) => qc.setQueryData(["user", "agent", agentId, "subscription"], data),
+  });
+}
+
+export interface SubscriptionDelivery {
+  event_id: number;
+  title: string;
+  summary: string;
+  as_of: string;
+  created_at: string;
+  payload: Record<string, unknown>;
+  wake_id: number | null;
+  wake_status: string | null;
+  queued_at: string | null;
+  claimed_at: string | null;
+  skip_reason: string | null;
+  news_batch_size: number;
+  event_receipt?: { outcome: string; summary: string } | null;
+  run_after: string | null;
+}
+
+export function useSubscriptionDeliveries(agentId: number, type: string, delivery: DeliveryFilter) {
+  return useInfiniteQuery({
+    queryKey: ["user", "agent", agentId, "subscription-events", type, delivery],
+    initialPageParam: null as number | null,
+    queryFn: ({ pageParam }) => apiGet<{ items: SubscriptionDelivery[]; next_before_id: number | null }>(
+      `/my/agents/${agentId}/subscription/types/${encodeURIComponent(type)}/events`, { before_id: pageParam, delivery },
+    ),
+    getNextPageParam: (last) => last.next_before_id ?? undefined,
+  });
+}
+
+export function useUpdateSubscriptionType(agentId: number, type: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { subscribed: boolean; cooldown_seconds: number | null; market_feed?: { minutes: number; modules: string[] } }) =>
+      apiPut<AgentSubscription>(`/my/agents/${agentId}/subscription/types/${encodeURIComponent(type)}`, input),
+    onSuccess: (data) => {
+      qc.setQueryData(["user", "agent", agentId, "subscription"], data);
+    },
+  });
 }
 
 /** 整条替换：后端 upsert 后把返回值写回缓存，页面不用再拉一次。 */

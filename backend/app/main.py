@@ -30,6 +30,7 @@ from app.agent.api.admin_prompt_routes import router as admin_prompt_router
 from app.agent.api.calendar_routes import router as calendar_router
 from app.agent.api.listener_routes import router as listener_router
 from app.agent.api.mcp_http import McpPathMiddleware
+from app.agent.api.mcp_http import account_app as account_mcp_app
 from app.agent.api.mcp_http import app as mcp_app
 from app.agent.api.mcp_http import lifespan as mcp_lifespan
 from app.agent.api.rooms_routes import router as rooms_router
@@ -77,6 +78,7 @@ from app.marketdata.application.collect_auction import CollectAuction
 from app.marketdata.application.collect_daily_kline import KLINE_TASK_BUDGET_SECONDS
 from app.marketdata.application.collect_news import CollectNews
 from app.marketdata.application.collect_snapshot import CollectQuoteSnapshot
+from app.marketdata.application.market_feed import publish_market_slot
 from app.marketdata.application.purge_market_intraday import PurgeMarketIntraday
 from app.marketdata.application.purge_sector_flow_ticks import PurgeSectorFlowTicks
 from app.marketdata.application.sync_daily_tables import SyncMarketIntraday
@@ -86,6 +88,7 @@ from app.marketdata.domain.snapshot import (
     SCOPE_POSITION,
     SCOPE_WATCH,
 )
+from app.marketdata.domain.trading_days import is_trading_day
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.marketdata.infrastructure.quote_snapshot_repository import (
     SqlQuoteSnapshotRepository,
@@ -111,6 +114,7 @@ from app.shared.events.application.wake import (
     ReapStaleClaims,
     ReapTimeouts,
 )
+from app.shared.events.domain.market_feed import session_window, slot_due
 from app.shared.events.domain.timeouts import TaskKind, TimeoutPolicy
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
@@ -531,19 +535,41 @@ async def lifespan(app: FastAPI):
             "quote-snapshot", settings.snapshot_interval_seconds, _collect_snapshot
         )
 
-    # 资讯周期采集：三源并发拉最新一页，24×7 每 20 分钟一次（去重靠 news 主键）
+    # 资讯周期采集：三源并发拉最新一页，按 news 主键去重，新增事件进入各订阅者的汇总窗口。
+    last_market_slot = None
+
+    async def _market_feed() -> dict:
+        nonlocal last_market_slot
+        now = now_cn()
+        slot = now.replace(second=0, microsecond=0)
+        if last_market_slot == slot:
+            return {"skipped": "same_minute"}
+        async with session_scope() as session:
+            count = await publish_market_slot(marketdata, SqlEventStore(session), now)
+        last_market_slot = slot
+        return {"published": count}
+
+    scheduler.add_interval_job(
+        "market-minute", 10.0, _market_feed,
+        due=lambda moment: slot_due(moment, 1) and is_trading_day(moment.date())
+        and last_market_slot != moment.replace(second=0, microsecond=0),
+    )
+
     async def _collect_news() -> dict:
+        now = now_cn()
+        feed_open = session_window(now) is not None and is_trading_day(now.date())
         async with session_scope() as session:
             return (
                 await CollectNews(
                     marketdata.news_sources,
                     SqlSyncRepository(session),
                     page_size=settings.news_page_size,
+                    market_feed_open=feed_open,
                     # 资讯落库后逐条发 market.news_flash（item 271）：只落库不发事件，
                     # 订阅了该事件的 agent 永远收不到资讯推送。
                     events=SqlEventStore(session),
                     wake_cooldown_seconds=int(settings.news_wake_cooldown_seconds),
-                ).execute()
+                ).execute(now=now)
             ).to_payload()
 
     if settings.news_enabled:
@@ -753,6 +779,7 @@ app.include_router(notification_router)
 # 后台通知通道（全站检索/统计/发测试消息/通道状态），见 docs/admin-console.md §3.4
 app.include_router(admin_notification_router)
 # 远程 MCP（Streamable HTTP）：https://host/mcp，接入方无需本地代码
+app.mount("/mcp/account", account_mcp_app)
 app.mount("/mcp", mcp_app)
 
 

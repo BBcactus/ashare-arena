@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from app.agent.listener.prompt import WakeContext, build_prompt
+from app.agent.listener.prompt import WakeContext, build_prompt, build_resume_prompt
 
 MANDATE = {
     "max_position_pct": 0.2,
@@ -30,6 +30,17 @@ def _ctx(mandate: dict | None = None) -> WakeContext:
         mandate=MANDATE if mandate is None else mandate,
         now_text="2026-11-23 13:10 (Asia/Shanghai)",
     )
+
+
+def test_full_and_resume_prompts_include_each_news_item() -> None:
+    ctx = replace(_ctx(), event_type="market.news_flash", event_payload={"events": [
+        {"event_id": 51, "title": "开盘公告", "news_id": "cls-a", "source": "cls"},
+        {"event_id": 52, "title": "盘中快讯", "news_id": "ths-b", "source": "ths"},
+    ]})
+    for prompt in (build_prompt(ctx), build_resume_prompt(ctx)):
+        assert prompt.index("开盘公告") < prompt.index("盘中快讯")
+        assert "#51" in prompt and "#52" in prompt
+        assert "处理完本批后调用一次" in prompt
 
 
 def test_prompt_never_mentions_capital() -> None:

@@ -18,6 +18,8 @@ EXPECTED_TABLES = {
     "task_run",
     # 事件中枢
     "event",
+    "news_batch_event",
+    "subscription_skip",
     "wake_policy",
     "wake_queue",
     "run_record",
@@ -126,6 +128,8 @@ EXPECTED_TABLES = {
 
 # 每一张行情表都必须带 ingested_at（双时间戳铁律，docs/time-semantics.md）
 MARKETDATA_TABLES = EXPECTED_TABLES - {
+    "news_batch_event",
+    "subscription_skip",
     "audit_log",
     "config",
     "task_run",

@@ -109,7 +109,7 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261246_catclean01"], heads
+    assert heads == ["20261249_event_receipts"], heads
 
 
 def test_prompt_subscriptions_sits_on_agent_capabilities() -> None:
@@ -122,6 +122,9 @@ def test_event_catalog_cleanup_sits_on_prompt_subscriptions() -> None:
     """item 288 片1：事件目录收敛，从存量订阅剔掉 9 个死事件（纯 UPDATE，不加列）。"""
     revisions, _ = _chain()
     assert revisions["20261246_catclean01"] == "20261245_promptsub01"
+    assert revisions["20261247_subscription_skips"] == "20261246_catclean01"
+    assert revisions["20261248_news_batch"] == "20261247_subscription_skips"
+    assert revisions["20261249_event_receipts"] == "20261248_news_batch"
 
 
 def test_account_rules_sits_on_sector_flow_tick() -> None:

@@ -150,7 +150,8 @@ def test_step_five_asks_owner_for_init_config() -> None:
     assert "`additional_playbooks`（附加参考清单" in text
     assert f"{BASE}/me/agents/<agent_id>?tab=manage" in text
     assert f"{BASE}/admin/accounts" in text
-    assert "用户端 `/me/accounts` 只能看" in text
+    assert f"{BASE}/me/accounts/<account_id>" in text
+    assert f"{BASE}/mcp/account" in text and "account_rules_update" in text
     assert "subscribe_list" in text and "account_query" in text
 
 

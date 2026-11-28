@@ -260,6 +260,7 @@ class MarketDataContainer:
         self.calendar = EastmoneyCalendarAdapter(self.primary, cache=self.cache)
 
         # 板块资金流备源 / 指数 K 线备源
+        self.index_quote_source = self._source("tencent", plugins)
         self.sina = self._source("sina", plugins)
         self.sina_kline = self._source("sina", plugins, capability="kline")
 

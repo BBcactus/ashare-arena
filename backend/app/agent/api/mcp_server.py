@@ -80,15 +80,30 @@ def _base_url() -> str:
     return (_CTX_BASE.get() or BASE_URL).rstrip("/")
 
 
-class ArenaMCPServer(MCPServer):
-    """在 SDK 的 pydantic 校验之前拦住参数错误。
+class CheckedMCPServer(MCPServer):
+    """两种 MCP 入口共用严格的工具参数检查和返回信封。"""
 
-    为什么重写 `call_tool`：SDK 的入参模型对未声明键是 `extra="ignore"`，
-    工具函数根本看不到写错的参数名（`minute_get(date=...)` 会按默认日期返回）。
-    这里先做一遍「未知参数 → 结构化错误 + 不发上游请求」，再交给 SDK 正常执行；
-    执行完补 `meta.effective` / `meta.resolved_aliases`，见 `mcp_arguments.py`。
-    """
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        context: Context | None = None,
+    ) -> Any:
+        tool = self._tool_manager.get_tool(name)
+        if tool is None:  # 未知工具交给 SDK 报错，保持原有错误文案
+            return await super().call_tool(name, arguments, context)
+        checked: ArgumentCheck = check_arguments(tool, arguments)
+        if checked.error is not None:
+            return invalid_argument_result(checked.error)
+        if context is None:
+            context = Context(mcp_server=self, subscriptions=self._subscriptions)
+        raw = await self._tool_manager.call_tool(
+            name, checked.arguments, context, convert_result=False
+        )
+        return tool.fn_metadata.convert_result(attach_meta(raw, tool=tool, check=checked))
 
+
+class ArenaMCPServer(CheckedMCPServer):
     async def list_tools(self) -> list[Any]:
         """按角色能力过滤工具清单（item 111 / S2）。
 
@@ -126,24 +141,6 @@ class ArenaMCPServer(MCPServer):
             return None  # 老后端：没有闸门字段 → 保持全量
         return [str(item) for item in capabilities], trading_enabled
 
-    async def call_tool(
-        self,
-        name: str,
-        arguments: dict[str, Any],
-        context: Context | None = None,
-    ) -> Any:
-        tool = self._tool_manager.get_tool(name)
-        if tool is None:  # 未知工具交给 SDK 报错，保持原有错误文案
-            return await super().call_tool(name, arguments, context)
-        checked: ArgumentCheck = check_arguments(tool, arguments)
-        if checked.error is not None:
-            return invalid_argument_result(checked.error)
-        if context is None:
-            context = Context(mcp_server=self, subscriptions=self._subscriptions)
-        raw = await self._tool_manager.call_tool(
-            name, checked.arguments, context, convert_result=False
-        )
-        return tool.fn_metadata.convert_result(attach_meta(raw, tool=tool, check=checked))
 
 
 server = ArenaMCPServer(
@@ -169,7 +166,7 @@ server = ArenaMCPServer(
         "集合竞价（09:15–09:25 / 14:57–15:00）与非交易时段不能下单；"
         "撤单任何时候都可以。owner 直接指令（full）不受总开关与每日自主笔数限制。\n"
         "比赛/角色/打法/派活（contest_* / role_* / playbook_* / task_assign）是 owner 配置面，"
-        "默认不在你的工具清单里（你的 mandate 与允许打法已在首包给出，按它执行即可）；"
+        "默认不在你的工具清单里（目标账户的硬边界见 account_query(account_id).fact.rules）；"
         "开通后：contest_list 看赛 → contest_me 看报名 → contest_join，role_list/playbook_get 读，"
         "create/update 只动自己建的。需要就先请 owner 在这个角色的 capabilities 里加 strategy.config。\n"
         "拿不到数据看 gap（含错误码与下一步），不要当成 0，也不要原样重试。\n"
@@ -466,6 +463,7 @@ async def order_place(
         bool, Field(description="L1 半自动档买入必须显式 true；卖出可省略")
     ] = False,
     account_id: AccountId = None,
+    idempotency_key: Annotated[str | None, Field(max_length=80, description="批次下单用会话号-事件ID-操作序号，重试沿用")] = None,
 ) -> dict[str, Any]:
     body = {
         "code": code,
@@ -476,6 +474,8 @@ async def order_place(
         "confirmed": confirmed,
         "account_id": account_id,
     }
+    if idempotency_key:
+        body["idempotency_key"] = idempotency_key
     try:
         return await _request("POST", "/api/v1/order", json=body)
     except ArenaError as exc:
@@ -1723,7 +1723,7 @@ async def room_noop(
 
 
 @server.tool(
-    description="收尾（每轮必须调）：outcome(acted 做了事|noop 没动（静默）|blocked 被拒)，"
+    description="收尾（每轮必须调）：批次须传 run_id 和 event_results 数组（各项 event_id/outcome/summary）。普通唤醒传 outcome(acted 做了事|noop 没动（静默）|blocked 被拒)，"
     "session_id 可省略（缺省=当前唤起的会话，从 x-arena-session 头取；本机 stdio 没绑会话时再显式传），"
     "summary 写下轮需要的上下文，next_at 可排下一次。"
     "不调则按超时分档回收（agent 会话档默认 6 小时，到时记 timeout 并重排）。"
@@ -1733,7 +1733,7 @@ async def room_noop(
     "没有会话上下文且没传 session_id 时返回 gap 说明，不要反复重试。"
 )
 async def wake_done(
-    outcome: Annotated[str, Field(description="acted|noop|blocked")],
+    outcome: Annotated[str | None, Field(description="单事件 acted|noop|blocked|partial")] = None,
     session_id: Annotated[
         str | None,
         Field(description="本轮 session_id；省略时取当前 x-arena-session"),
@@ -1743,6 +1743,8 @@ async def wake_done(
         str | None,
         Field(description="下次唤醒时间 ISO，可省略；省略时区按 +08:00 解释"),
     ] = None,
+    run_id: Annotated[int | None, Field(description="批次 Prompt 给出的 receipt_run_id")] = None,
+    event_results: Annotated[list[dict] | None, Field(description="批内逐项 {event_id,outcome,summary}。需告知用户的结果写 summary。可分次确认。")] = None,
 ) -> dict[str, Any]:
     resolved_session = (session_id or _CTX_SESSION.get() or SESSION_ID or "").strip()
     if not resolved_session:
@@ -1756,6 +1758,8 @@ async def wake_done(
         }
     body = {
         "session_id": resolved_session,
+        "run_id": run_id,
+        "event_results": event_results,
         "outcome": outcome,
         "summary": summary,
         "next_at": next_at,
@@ -1945,6 +1949,8 @@ async def subscribe_list() -> dict[str, Any]:
     "参数：on 事件类型数组（每项取 subscribe_list 的 available_types.type，或 `域.*`，至少 1 个）；"
     "where payload 过滤对象；priority 0/1/2；budget 可含 max_wakes_per_day/max_tokens_per_day"
     "（正整数）、quiet_hours（[开始,结束]，0–23）、coalesce_ms（>=0）。"
+    "budget.cooldown_seconds_by_type 为具体 P1/P2 设置间隔（资讯按周期汇总整批投递，整数秒，"
+    "0 关闭冷却）。传 budget 会替换整个预算对象，建议先用 subscribe_list 读取后修改。"
     "返回 fact：改后的 on/where/priority/budget。"
     "失败：agent.subscription_empty = on 空了（不想被唤醒请让 owner 停用 agent）；"
     "agent.subscription_invalid = 类型/优先级/预算不合法，按 gap 提示改，不要原样重试。"
@@ -2198,7 +2204,7 @@ async def contest_leaderboard(
 
 
 @server.tool(
-    description="列出角色模板（Role = 授权对象：mandate 硬约束 + 允许打法 + 风格）。"
+    description="列出角色模板（角色风格、建议打法与开户模板）。"
     "何时用：接入后选角色、或想参照现有 mandate 建自定义角色之前。"
     "参数：status=active/draft、source=preset/user/agent，都可省略（省略=全部）。"
     "可见范围：预设/用户角色（公共）+ 你自己创建的角色；别人的私有角色不会出现在列表里。"
@@ -2218,7 +2224,7 @@ async def role_list(
 
 @server.tool(
     description="读单个角色模板的全部字段（含 mandate 与 allowed_playbooks）。"
-    "何时用：role_list 之后看细节；下单前确认仓位上限/当日亏损线/允许打法。"
+    "何时用：role_list 之后看细节；查看开户模板和风格；实际交易限制见目标账户 account_query(account_id).fact.rules。"
     "参数：name 是角色中文名（如 稳健打板手），不是 id。"
     "返回：fact.role（mandate/allowed_playbooks/forbidden/style/horizon/tags/source/agent_id/status）。"
     "失败：strategy.role.not_found 先 role_list，不要猜名字重试。"
@@ -2249,7 +2255,7 @@ async def role_create(
     mandate: Annotated[
         dict[str, Any],
         Field(
-            description="硬约束：max_position_pct/max_gross_pct/"
+            description="开户模板：max_position_pct/max_gross_pct/"
             "max_daily_loss_pct/max_trades_per_day"
         ),
     ],
@@ -2355,7 +2361,7 @@ async def playbook_create(
 
 @server.tool(
     description="更新你自己创建的角色（source=agent 且归属是你）。预设/他人的角色不可改。"
-    "何时用：行情风格变了要调仓位上限/止损线/允许打法，或角色名不合适时。"
+    "何时用：调整角色风格或开户默认值。存量账户的规则由 owner 在账户配置中调整。"
     "参数：name 是要改的角色名；其余字段省略=不改。mandate 若给必须四个字段给全；"
     "name 字段是改名（可空）。"
     "返回：fact.role（更新后的全量）+ fact.warnings（allowed_playbooks 软校验）。"
@@ -2368,7 +2374,7 @@ async def role_update(
     ] = None,
     mandate: Annotated[
         dict[str, Any] | None,
-        Field(description="新的硬约束（四个字段给全），省略=不改"),
+        Field(description="新的开户模板（四个字段给全），省略=不改"),
     ] = None,
     allowed_playbooks: Annotated[
         list[str] | None, Field(description="允许的打法 key 数组，省略=不改")
@@ -2462,7 +2468,7 @@ async def capital_pool_get() -> dict[str, Any]:
 
 @server.tool(
     description="改打法（买点/仓位比例/止损线/退出规则），version 自增、可追溯。"
-    "何时用：行情风格变了要调执行规则。与 role_update 分工：角色管边界（mandate），打法管动作。"
+    "何时用：行情风格变了要调执行规则。与 role_update 分工：角色定义决策风格，打法模板定义进出场动作，目标账户 rules 定买入边界。"
     "参数：key 是要改的打法；template 给了就整段替换（至少 mode/sizing_pct/stop_loss_pct）；"
     "description/name/status 省略=不改。只能改自己生成的打法；预设/他人打法只有管理员能改。"
     "返回：fact.playbook（更新后的全量，含 version）。"

@@ -916,6 +916,7 @@ class Listener:
             access=str(item.get("access") or "held"),
             event_type=str(item.get("event_type") or ""),
             event_payload=item.get("event_payload") or {},
+            event_receipts=item.get("event_receipts") is True,
             mandate=me.get("mandate") or {},
             max_held_orders_per_day=me.get("max_held_orders_per_day"),
             now_text=time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1172,7 +1173,8 @@ class Listener:
                 "batch %s 已有终态事件，重投跳过：session=%s", batch_id, session_id
             )
             try:
-                await self.client.done(session_id, "blocked", "本轮已有终态，重投跳过")
+                await self.client.done(session_id=session_id, outcome="blocked", summary="本轮已有终态，重投跳过",
+                                       **({"run_id": run_id} if item.get("event_receipts") else {}))
             except Exception:
                 logger.exception("wake.done 失败（服务端会代关）：%s", session_id)
             return None
@@ -1194,7 +1196,7 @@ class Listener:
                         "合并 batch %s 已有终态事件，跳过：session=%s", batch_id, session_id
                     )
                     try:
-                        await self.client.done(session_id, "blocked", "本轮已有终态，重投跳过")
+                        await self.client.done(session_id=session_id, outcome="blocked", summary="本轮已有终态，重投跳过")
                     except Exception:
                         logger.exception("wake.done 失败（服务端会代关）：%s", session_id)
                     return None
@@ -1288,6 +1290,7 @@ class Listener:
         # 新链路：一轮对话 = 一个 batch（`batch_id` 在上面做重投幂等检查时已取好），
         # 把 CLI 输出映射成 turn 事件写库，消息由服务端在 done 时物化；
         # 旧唤醒（payload 无 batch_id）仍走老路径。
+        receipt_run = run_id if ctx.event_receipts else None
         streamed: list[str] = []
         # 本轮 agent 有没有调过收尾工具 `wake_done`（ACP 的工具调用事件里能看到）。
         # 空正文 + 调过 = noop 轮（「看过了，决定不说」），与「CLI 没产出」是两回事：
@@ -1323,6 +1326,8 @@ class Listener:
             if not text:
                 return
             streamed.append(text)
+            if receipt_run:
+                return  # 本批仅物化服务端已确认的摘要。
             if writer is not None:
                 await writer.delta(text)
             elif message_id is not None:
@@ -1914,8 +1919,23 @@ class Listener:
         }
         timing.update(result.usage)
 
+        batch_fact = {}
+        if receipt_run:
+            try:
+                batch_fact = await self.client.done(
+                    session_id=session_id, run_id=receipt_run, outcome="partial",
+                    token_used=result.token_usage.total, usage=result.token_usage.wire(),
+                )
+            except Exception:
+                logger.exception("未取得批次最终回执：%s", session_id)
         failed_output = False
-        if writer is not None:
+        if receipt_run and writer is not None:
+            if batch_fact.get("run_closed"):
+                await writer.done(batch_fact.get("public_summary") or "", timing=timing)
+            else:
+                await writer.error("本轮未完整确认。可在投递记录查看逐项结果。")
+                failed_output = True
+        elif writer is not None:
             # 只认 parser 产出的正文或 stdout 里人能读的行；解析器一条都没有、stdout 又全是
             # stream-json 行时**不兜底**——那一轮就是失败，让前端显示原因，而不是把 JSON
             # 当成 agent 的回复物化进气泡。
@@ -2114,16 +2134,16 @@ class Listener:
         # 轮末把本地记忆改动传上去（item 243 S4）。放在 done 之前：done 一发出平台就
         # 记账关轮，之后再传就成了「下轮的记忆」；失败只 warning，不影响本轮结账。
         await self._flush_memory(agent_id, agent_dir)
-        try:
-            await self.client.done(
-                session_id=session_id,
-                outcome=outcome,
-                summary=summary,
-                token_used=usage.total,
-                usage=usage.wire(),
-            )
-        except Exception:
-            logger.exception("wake.done 失败（服务端会代关）：%s", session_id)
+        if receipt_run:
+            outcome = str(batch_fact.get("outcome") or "partial")
+        else:
+            try:
+                await self.client.done(
+                    session_id=session_id, outcome=outcome, summary=summary,
+                    token_used=usage.total, usage=usage.wire(),
+                )
+            except Exception:
+                logger.exception("wake.done 失败（服务端会代关）：%s", session_id)
 
         logger.info(
             "收尾 %s：outcome=%s 耗时 %.1fs", session_id, outcome, result.duration_s

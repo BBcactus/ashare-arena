@@ -131,7 +131,7 @@ export function GlobalSearch({ className }: { className?: string }) {
       )}
 
       {open && keyword.length > 0 && (
-        <div className="absolute right-0 top-full z-50 mt-2 max-h-[min(50vh,360px)] w-[340px] overflow-y-auto rounded-lg border bg-card p-1 shadow-xl">
+        <div className="absolute right-0 top-full z-50 mt-2 max-h-[min(50vh,360px)] w-[340px] overflow-y-auto rounded-lg border bg-card p-1 shadow-xl max-sm:fixed max-sm:inset-x-2 max-sm:top-14 max-sm:mt-0 max-sm:w-auto">
           {query.isError ? <ErrorState message={query.error.message} onRetry={() => void query.refetch()} /> : query.isFetching ? <TableSkeleton rows={3} /> : hits.length === 0 && (
             <EmptyState message={`没有匹配「${keyword}」的结果`} action={<Button size="sm" variant="outline" onClick={() => { setText(""); setKeyword(""); inputRef.current?.focus(); }}>重新搜索</Button>} />
           )}

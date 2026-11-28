@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, Loader2 } from "lucide-react";
+import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
 
 import { AcpSessionPicker } from "@/components/chat/acp-session-picker";
@@ -8,7 +8,6 @@ import { ChatHeader } from "@/components/chat/chat-header";
 import { INITIAL_PAGE_SIZE } from "@/lib/chat-history";
 import { InputBar } from "@/components/chat/input-bar";
 import { ErrorState } from "@/components/market/data-state";
-import { Button } from "@/components/ui/button";
 import {
   useAgentChat,
   useAgentMe,
@@ -25,8 +24,7 @@ export interface DmViewProps {
   agentId: number;
   /** 当前登录用户 id：自己发的消息可撤（未登录为 null） */
   userId?: number | null;
-  /** 移动端两级导航的返回（桌面端不渲染） */
-  onBack?: () => void;
+  listToggle: React.ReactNode;
 }
 
 /**
@@ -35,7 +33,7 @@ export interface DmViewProps {
  * 这里的所有请求都以 `agentId`（这条会话属于哪个 agent）发 `X-Arena-Agent`；
  * 不再把 agentId 写进全局 store——那是 item 157 拆掉的隐式兜底。
  */
-export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
+export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
   const me = useAgentMe(agentId);
   const chat = useAgentChat(INITIAL_PAGE_SIZE, agentId);
   const stream = useTurnStream(chat.activeBatchId, agentId);
@@ -135,20 +133,9 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
   }, [agentId, chat.items, markRead]);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex items-center border-b">
-        {onBack ? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="ml-1 size-7 md:hidden"
-            aria-label="返回会话列表"
-            onClick={onBack}
-          >
-            <ArrowLeft className="size-4" />
-          </Button>
-        ) : null}
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="flex shrink-0 items-center gap-1 border-b pl-1">
+        {listToggle}
         <div className="min-w-0 flex-1">
           {me.data ? (
             <ChatHeader me={me.data} online={online} />

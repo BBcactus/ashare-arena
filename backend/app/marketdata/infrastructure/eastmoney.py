@@ -1067,11 +1067,13 @@ class EastmoneyAdapter:
                     merged.setdefault(code, item)
                 else:
                     merged[f"__missing_code_{len(merged)}"] = item
-            if not page or len(page) < POOL_PAGE_SIZE:
+            if not page or (total is None and len(page) < POOL_PAGE_SIZE):
                 break
             if total is not None and len(merged) >= total:
                 break
             await asyncio.sleep(0.2)
+        if total is not None and len(merged) < total:
+            raise DataUnavailable(f"{trade_date} {_POOL_LABELS[kind]}分页不完整：取到 {len(merged)}/{total} 家")
         return list(merged.values())
 
     async def _fetch_pool(self, kind: str, trade_date: date):

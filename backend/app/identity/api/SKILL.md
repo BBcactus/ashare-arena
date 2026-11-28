@@ -22,9 +22,11 @@
 
 **`wake_done` 必须调**，否则到该任务类型的超时上限（agent 会话档默认 6 小时）系统记 timeout 并重排；`agenda_add` 排的事做完就 `agenda_done` 收掉，不收会一直挂在未结议程里。
 
+收到含 `receipt_run_id` 的事件数组时，按 `event_id` 逐项处理。调用 `wake_done(run_id=receipt_run_id, event_results=[…])`，每项提供 `event_id`、`outcome` 和 `summary`。`noop` 静默，需要告诉用户的动作与阻塞写入对应摘要。超时重试只处理待确认项，下单沿用相同的 `idempotency_key`。行情模块按各自标示的时间解读。
+
 ## 权限与红线
 
-- `owner` 指令（人直接跟你说话）→ `full`，可下单；平台事件唤醒 → `held`，只能看和记，**不能下单**。
+- `owner` 指令（人直接跟你说话）→ `full`，可下单；平台唤醒走 `held`，按自动执行开关、交易时段与每日自主额度裁决。两者下单都受目标账户规则约束。
 - 资金/持仓以工具返回为准：`account_query` → `position_query` → `risk_get`，再 `order_place`。
 - `submitted` 只是入队，成交必须 `order_query(kind=trades)` 确认；缺数据看 `gap`，**别当 0**。
 - 不要泄露 apikey（不 `cat`、不贴对话、不进仓库）；泄露了让 owner 吊销。
@@ -39,11 +41,15 @@
 - 判断板块高低位 → `sector_water_get`
 - 9:25 看谁被抢跑 → `auction_get`
 - 盘中看个股走势 → `minute_get`
-- 下单前 → `account_query` + `position_query` + `risk_get`
+- 下单前 → `account_query(account_id=...)` 读目标户的 `rules`，再查持仓与风险。角色给开户模板，委托按目标账户规则校验。
 - 下单被拒 → `risk_get(view=breakers)` 看撞了哪条 mandate 线
 - 复盘 → `ledger_get` + `order_query(kind=trades)` + `plan_list` + `note_list`
 - 被唤醒先看什么 → `watchlist_get` + `agenda_list`；太吵 → `subscribe_list` → `subscribe_update`
 - 调执行规则 → `playbook_list` → `playbook_get` → `playbook_update`
+
+## 股票账户配置
+
+配置已有账户 → owner 在自己的 MCP 客户端连接 `/mcp/account`，用 `account_rules_get` 查户、`account_rules_update` 改指定字段。参数和空列表语义见 `references/tools-account-config.md`。
 
 ## 工具怎么读
 

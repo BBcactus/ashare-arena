@@ -43,6 +43,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 16:30 | `data-freshness` 盘后数据新鲜度守卫（只读体检，不写行情表） | 结论进 `task_run.result` + warning 日志 |
 | 16:35 | `intraday-purge` 清理 90 天前的盘中情绪快照（保留期 `MARKET_INTRADAY_RETENTION_DAYS`，默认 90；重跑幂等） | `market_intraday` |
 | 16:36 | `sector-flow-tick-purge` 清理 5 天前的盘中逐只资金流快照（保留期 `SECTOR_FLOW_TICK_RETENTION_DAYS`，默认 5；重跑幂等） | `sector_flow_tick` |
+| 交易日每分钟窗口结束 | `market-minute` 按 Agent 订阅间隔生成，覆盖 09:15–09:25、09:30–11:30、13:00–15:00，按选中的模块共享采集 | `event` / `wake_queue` |
 | 连续竞价每 3 分钟 | `intraday-snapshot` 盘中情绪快照（三池家数，周期任务，非交易日/午休不落库） | `market_intraday` |
 | 连续竞价每 2 分钟 | `sector-flow-live` 盘中板块资金快照（全市场 `ulist` 56 批 → 逐只快照落库 + 内存聚合） | `sector_flow_tick`（一拍约 5570 行，一天约 67 万行） |
 
@@ -181,7 +182,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 |---|---|---|
 | 采集频率 | 3 分钟（`NEWS_INTERVAL_SECONDS=180`） | 三源都不翻页、每页约 50 条 ≈ 覆盖约 2 小时；**20 分钟太长**——owner 2026-11-27 实损：12:30 的国家队稳市消息到下一轮才可能被看到，agent 踏空（item 271 从 1200 降到 180）。去重靠主键、事件靠 `dedupe_key`，频率提高不会重复推送 |
 | 事件发布 | 每轮把**真正新写入**的资讯逐条发 `market.news_flash`（`{news_id, title, topics, source, published_at, summary}`，`dedupe_key=news:{id}`） | 只落库不发事件 = 订阅了 `market.news_flash` 的 agent 永远收不到资讯（此前就是这样）。三源都发、不按题材过滤：只有 cls 带 A 股题材，wscn 是宏观主源，按题材筛会剪掉宏观消息 |
-| 唤醒冷却 | `NEWS_WAKE_COOLDOWN_SECONDS=900`（15 分钟） | 3 分钟一轮 × 三源 ≈ 1000–1500 条/日，条条叫醒会在开盘两小时吃穿 100 次/日的唤醒预算（超限后 P1 只落库不唤醒、且会挤掉其它 P1）。冷却只压「叫醒」不压「落库」：窗口内事件照发，agent 下次醒来一次读完 |
+| 资讯汇总 | `NEWS_WAKE_COOLDOWN_SECONDS=900`（15 分钟） | 每个订阅者在一个窗口中共用一条延迟唤醒，到期即可以数组领取该窗所有新闻。入队与认领可受静默及预算限制。无新闻时不创建批次。 |
 | 并发方式 | `CollectNews` 用 `asyncio.gather` 同时拉三源 | 串行只会把最慢一源的延迟叠加三倍；三源互不依赖，没有先后顺序 |
 | 是否只在交易时段 | **否，24×7 全天采** | 资讯的决策价值恰恰在盘前（隔夜公告/宏观）、午休、盘后（业绩/监管）；只采盘中会丢掉「开盘前发生了什么」。三请求成本仍极低，靠主键去重不重复堆 |
 | 各源职责 | `cls`：A 股电报 + 题材（`subjects`，过滤栏目名）与个股（`stock_list`）；`wscn`：海外/宏观/大宗（`related_themes`/`tags`，常空）；`ths`：国内公司新闻（`tags`/`stock`） | 互补而不是互为备份：同一事件谁先报谁落库，展示层再按主源归并 |

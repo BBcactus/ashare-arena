@@ -1,6 +1,6 @@
 import { PageHeader } from "@/components/layout/page-header";
 import { useEffect, useMemo, useState } from "react";
-import { Activity, Menu, PartyPopper, PlugZap } from "lucide-react";
+import { Menu, PartyPopper, PlugZap } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { CreateAgentDialog } from "@/components/agent-create-dialog";
@@ -23,17 +23,14 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { useMediaQuery } from "@/lib/use-media-query";
 import { useAgentActivity } from "@/lib/agent-queries";
 import {
   CHAT_SIDEBAR_BREAKPOINT,
   CHAT_SIDEBAR_STORAGE_KEY,
-  defaultSidebarExpanded,
+
   parseSidebarExpanded,
   serializeSidebarExpanded,
 } from "@/lib/chat-display";
@@ -42,21 +39,13 @@ import { buildListenerAlerts } from "@/lib/listener-alert";
 import { useInbox, useRooms } from "@/lib/room-queries";
 import { useMyAgents, useMyActivity, useSession, useUserMe } from "@/lib/user-queries";
 
-/**
- * 左侧栏（身份栏 + 会话列表）初始状态：记住上次的选择，第一次进来按屏宽定（窄屏收起）。
- *
- * 读 localStorage 必须包 try/catch——无痕模式 / 关闭站点数据时访问会抛，
- * 抛在这里会把整个对话页打白。
- */
+/** 宽屏会话列表的偏好；窄屏的列表是临时浮层。 */
 function initialSidebarOpen(): boolean {
-  if (typeof window === "undefined") return defaultSidebarExpanded(CHAT_SIDEBAR_BREAKPOINT);
-  let raw: string | null = null;
   try {
-    raw = window.localStorage.getItem(CHAT_SIDEBAR_STORAGE_KEY);
+    return parseSidebarExpanded(window.localStorage.getItem(CHAT_SIDEBAR_STORAGE_KEY), CHAT_SIDEBAR_BREAKPOINT);
   } catch {
-    raw = null;
+    return true;
   }
-  return parseSidebarExpanded(raw, window.innerWidth);
 }
 
 /** 未登录：对话页需要登录态（群聊 / DM 都按 owner 隔离）。 */
@@ -104,7 +93,7 @@ GET /api/v1/skill.md     # 工具清单与调用约定`}
 
 /**
  * 对话页（`docs/chat-ui.md`）：三栏会话模型。
- * 桌面：身份栏 72px + 会话列表 288px + 消息区；移动端：列表 ⇄ 消息区两级。
+ * 身份栏常驻；标题旁的菜单在宽屏切换中栏，在窄屏打开会话选择器。
  */
 export function ChatPage() {
   const token = useSession();
@@ -125,25 +114,30 @@ export function ChatPage() {
   const [connectOpen, setConnectOpen] = useState(false);
   // 左侧栏折叠：切换后跨刷新记住（与 `AppLayout` 的左栏 RAIL_KEY 同一套习惯）
   const [sidebarOpen, setSidebarOpen] = useState(initialSidebarOpen);
+  const wide = useMediaQuery(`(min-width: ${CHAT_SIDEBAR_BREAKPOINT}px)`);
+  const [pickerOpen, setPickerOpen] = useState(false);
   // 活动栏是浮层：每次打开都是临时覆盖，不持久化
   const [activityOpen, setActivityOpen] = useState(false);
 
   useEffect(() => {
+    if (wide) setPickerOpen(false);
+  }, [wide]);
+
+  function toggleSidebar() {
+    const next = !sidebarOpen;
+    setSidebarOpen(next);
     try {
-      window.localStorage.setItem(
-        CHAT_SIDEBAR_STORAGE_KEY,
-        serializeSidebarExpanded(sidebarOpen)
-      );
+      window.localStorage.setItem(CHAT_SIDEBAR_STORAGE_KEY, serializeSidebarExpanded(next));
     } catch {
-      // 存不了就算了：本次会话照常生效，不因为存储不可用打断对话
+      // 存储不可用时仍可在当前页面切换。
     }
-  }, [sidebarOpen]);
+  }
 
   const conversations = useMemo(
     () =>
       buildConversations({
         agents,
-        rooms: roomsQuery.data?.items ?? [],
+        rooms: roomsQuery.data?.items.filter(room => !room.archived_at) ?? [],
         inbox: inboxQuery.data?.items ?? [],
       }),
     [agents, inboxQuery.data, roomsQuery.data],
@@ -155,6 +149,15 @@ export function ChatPage() {
       : (conversations[0]?.id ?? null);
   const active: Conversation | null =
     conversations.find((item) => item.id === resolvedId) ?? null;
+
+  useEffect(() => {
+    if (activeId === null && resolvedId !== null) setActiveId(resolvedId);
+  }, [activeId, resolvedId]);
+
+  function selectConversation(id: string) {
+    setActiveId(id);
+    setPickerOpen(false);
+  }
 
   // 活动流有两条通道：
   // - 单聊：agent 通道（`/activity`），只看当前这个 agent；
@@ -183,7 +186,7 @@ export function ChatPage() {
     );
   }
 
-  if (myAgents.isSuccess && agents.length === 0) {
+  if (myAgents.isSuccess && agents.length === 0 && roomsQuery.isSuccess && conversations.length === 0) {
     return (
       <div className="space-y-4">
         <PageHeader title="对话" />
@@ -194,95 +197,66 @@ export function ChatPage() {
     );
   }
 
+  const list = (
+    <ConversationList
+      conversations={conversations}
+      activeId={resolvedId}
+      onSelect={selectConversation}
+      onCreateRoom={() => { setPickerOpen(false); setCreateOpen(true); }}
+      onConnectAgent={() => { setPickerOpen(false); setConnectOpen(true); }}
+      loading={roomsQuery.isPending || myAgents.isPending}
+    />
+  );
+  const listOpen = wide ? sidebarOpen : pickerOpen;
+  const menuLabel = listOpen ? "收起会话列表" : "展开会话列表";
+  const menuButton = (
+    <Button type="button" size="icon" variant="ghost" className="size-8 shrink-0"
+      aria-label={menuLabel} title={menuLabel} aria-expanded={listOpen}
+      aria-controls={wide ? "chat-conversation-list" : undefined}
+      onClick={wide ? toggleSidebar : undefined}>
+      <Menu />
+    </Button>
+  );
+  const listToggle = wide ? menuButton : (
+    <Popover open={pickerOpen} onOpenChange={setPickerOpen}>
+      <PopoverTrigger asChild>{menuButton}</PopoverTrigger>
+      <PopoverContent align="start" collisionPadding={8} aria-label="会话列表"
+        className="h-[min(32rem,var(--radix-popover-content-available-height))] w-[min(20rem,calc(100vw-5rem))] overflow-hidden p-0">
+        {list}
+      </PopoverContent>
+    </Popover>
+  );
+
   return (
     <TooltipProvider delayDuration={200}>
       <ChatDisplayProvider>
-        <div className="flex h-[calc(100dvh-7.5rem)] min-h-[520px] flex-col gap-4">
+        <div className="flex h-[calc(100dvh-8.5rem-env(safe-area-inset-bottom))] min-h-0 flex-col gap-2 min-[900px]:h-[calc(100dvh-5.5rem)]">
           <div className="shrink-0"><PageHeader title="对话" /></div>
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border bg-background">
           <ListenerAlertBanner alerts={listenerAlerts} />
           <div className="flex min-h-0 flex-1">
-            {sidebarOpen ? (
-              <>
-                <div className="hidden md:flex">
-                  <IdentityRail
-                    userName={userName}
-                    conversations={conversations}
-                    activeId={active?.kind === "dm" ? active.id : null}
-                    onSelect={(id) => setActiveId(id)}
-                    onConnectAgent={() => setConnectOpen(true)}
-                    activityOpen={activityOpen}
-                    onToggleActivity={() => setActivityOpen((value) => !value)}
-                  />
-                </div>
-
-                <div
-                  className={`${
-                    active ? "hidden md:flex" : "flex"
-                  } min-h-0 min-w-0`}
-                >
-                  <ConversationList
-                    conversations={conversations}
-                    activeId={resolvedId}
-                    onSelect={(id) => setActiveId(id)}
-                    onCreateRoom={() => setCreateOpen(true)}
-                    onConnectAgent={() => setConnectOpen(true)}
-                    onCollapseSidebar={() => setSidebarOpen(false)}
-                    loading={roomsQuery.isPending && inboxQuery.isPending}
-                  />
-                </div>
-              </>
-            ) : (
-              /*
-                左侧栏收起：只留一条窄条，把宽度全还给消息区。展开入口在条顶，
-                活动栏入口也挪到这里——否则收起后右侧浮层就没法打开了。
-              */
-              <aside className="flex w-12 shrink-0 flex-col items-center gap-1 border-r bg-muted/30 py-3">
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon"
-                      className="size-9 rounded-xl"
-                      aria-label="展开侧栏"
-                      onClick={() => setSidebarOpen(true)}
-                    >
-                      <Menu className="size-4" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent side="right">展开侧栏</TooltipContent>
-                </Tooltip>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon"
-                      className="size-9 rounded-xl"
-                      aria-label="活动栏"
-                      onClick={() => setActivityOpen(true)}
-                    >
-                      <Activity className="size-4" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent side="right">活动栏</TooltipContent>
-                </Tooltip>
+            <IdentityRail
+              userName={userName}
+              conversations={conversations}
+              activeId={resolvedId}
+              onSelect={selectConversation}
+              onConnectAgent={() => setConnectOpen(true)}
+              activityOpen={activityOpen}
+              onToggleActivity={() => setActivityOpen((value) => !value)}
+            />
+            {wide && sidebarOpen && (
+              <aside id="chat-conversation-list" aria-label="会话列表" className="w-72 shrink-0 border-r">
+                {list}
               </aside>
             )}
 
-            <section
-              className={`${
-                active || !sidebarOpen ? "flex" : "hidden md:flex"
-              } min-w-0 flex-1 flex-col`}
-            >
+            <section className="flex min-h-0 min-w-0 flex-1 flex-col">
+              {!active && <div className="border-b p-1">{listToggle}</div>}
               {!active ? (
                 <div className="flex flex-1 flex-col items-center justify-center gap-2 text-center">
                   <PartyPopper className="size-6 text-muted-foreground" />
                   <p className="text-sm font-medium">选一个会话开始</p>
-                  <p className="text-xs text-muted-foreground">
-                    左边是会话列表；点「建群」让几个 agent 同处一室。
-                  </p>
+
                 </div>
               ) : active.kind === "dm" ? (
                 <DmView
@@ -291,7 +265,7 @@ export function ChatPage() {
                   key={`dm-${active.agentId}`}
                   agentId={active.agentId}
                   userId={userMe.data?.id ?? null}
-                  onBack={() => setActiveId(null)}
+                  listToggle={listToggle}
                 />
               ) : (
                 <RoomView
@@ -299,7 +273,7 @@ export function ChatPage() {
                   roomId={active.roomId}
                   userId={userMe.data?.id ?? null}
                   agents={agents}
-                  onBack={() => setActiveId(null)}
+                  listToggle={listToggle}
                   onDissolved={() => setActiveId(null)}
                 />
               )}
@@ -309,7 +283,7 @@ export function ChatPage() {
               agents={agents}
               open={createOpen}
               onOpenChange={setCreateOpen}
-              onCreated={(roomId) => setActiveId(`room:${roomId}`)}
+              onCreated={(roomId) => selectConversation(`room:${roomId}`)}
             />
 
             <AgentConnectDialog

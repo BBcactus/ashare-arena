@@ -83,6 +83,7 @@ const FALLBACK_CLIENTS: ClientInfo[] = [
 
 /** 缺失能力的人话（能力名见 `app/agent/listener/__init__.py`）。 */
 const CAPABILITY_HINTS: Record<string, string> = {
+  event_receipts: "升级后可将行情和资讯合并成一轮，并逐条确认结果",
   run_liveness: "心跳不上报在跑的 run，超时判活会退化成 6 小时硬上限",
   turn_stream: "对话不走 turn 事件流，回复只能整段出现",
   blocks: "不支持结构化消息块（thinking / trade / quote）",

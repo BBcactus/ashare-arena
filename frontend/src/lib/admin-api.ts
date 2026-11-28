@@ -495,6 +495,7 @@ export interface AdminAgentDetail extends AdminAgentRow {
 }
 
 export interface AdminAgentRun {
+  batch_outcomes?: Record<string, number> | null;
   id: number;
   session_id: string;
   /** 由 wake:<id> 关联到的原始事件类型；手动/历史孤儿轮次可能为空。 */

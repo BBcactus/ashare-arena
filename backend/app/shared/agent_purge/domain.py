@@ -47,6 +47,7 @@ RUNTIME_TABLES: tuple[str, ...] = (
     "agent_account_binding",
     "bridge_channel",
     "wake_policy",
+    "subscription_skip",
     "wake_queue",
     "principal_session",
 )

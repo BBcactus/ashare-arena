@@ -107,6 +107,28 @@ async def test_get_without_policy_has_empty_covered_by() -> None:
 # ------------------------------------------------------------------ 写
 
 
+async def test_edit_one_type_preserves_remaining_wildcard_coverage_and_budget():
+    store = FakeStore([_policy(subscribe_on=["market.*", "agent.config_changed"])])
+    use_case = UpdateAgentSubscription(store)
+    data = await use_case.update_type(7, "market.news_flash", subscribed=True, cooldown_seconds=1800, by="owner")
+    assert data["on"] == ["market.*", "agent.config_changed"]
+    assert data["budget"] == {**_policy().budget, "cooldown_seconds_by_type": {"market.news_flash": 1800}}
+    data = await use_case.update_type(7, "market.news_flash", subscribed=False, cooldown_seconds=None, by="owner")
+    assert data["budget"] == _policy().budget
+    assert data["where"] == _policy().subscribe_where
+    assert {t["type"] for t in data["available_types"] if t["covered_by"]} == {
+        t for t in EVENT_SEVERITY if t.startswith("market.") and t not in {"market.news_flash", "market.minute"}
+    } | {"agent.config_changed"}
+
+
+@pytest.mark.parametrize("kind,seconds", [("risk.stop_loss", 15), ("unknown.type", 30), ("market.limit_up", -1)])
+async def test_invalid_type_edit_does_not_write(kind, seconds):
+    store = FakeStore([_policy()])
+    with pytest.raises(InvalidArgument):
+        await UpdateAgentSubscription(store).update_type(7, kind, subscribed=True, cooldown_seconds=seconds, by="owner")
+    assert not store.upserts
+
+
 async def test_full_replace_writes_every_field() -> None:
     store = FakeStore([_policy()])
     data = await UpdateAgentSubscription(store).execute(

@@ -35,8 +35,8 @@ const LEVEL_HINT: Record<AgentMe["auto_level"], string> = {
 export function ChatHeader({ me, online }: { me: AgentMe; online?: boolean }) {
   const active = me.status === "active";
   return (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-4 py-3">
-      <div className="flex items-center gap-2">
+    <div className="flex min-w-0 items-center gap-1 py-2 pr-2 sm:gap-2">
+      <div className="flex min-w-0 items-center gap-1.5">
         <Popover>
           <PopoverTrigger asChild>
             <Button
@@ -87,9 +87,9 @@ export function ChatHeader({ me, online }: { me: AgentMe; online?: boolean }) {
             </div>
           </PopoverContent>
         </Popover>
-        <div className="leading-tight">
-          <div className="flex items-center gap-2">
-            <span className="text-sm font-semibold">{me.name}</span>
+        <div className="min-w-0 leading-tight">
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+            <span className="max-w-full truncate text-sm font-semibold" title={me.name}>{me.name}</span>
             <Badge variant={active ? "secondary" : "outline"} className="gap-1">
               <CircleDot
                 className={cn("size-3", active ? "text-emerald-600" : "")}

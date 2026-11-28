@@ -122,19 +122,12 @@ class Settings(BaseSettings):
     snapshot_max_symbols: int = 200
     snapshot_book_max_symbols: int = 50
     snapshot_symbols: str = ""  # 逗号分隔，额外强制采集的代码
-    # 唤醒预置行情快照（item 269-A）：打开时认领回执带一段「指数 / 三池 / 持仓 / 自选命中 /
-    # 关注板块」，agent 醒来零工具调用就有数；关闭时 prompt 与改造前逐字节一致。
-    # 数据只从库读（复用上面 quote-snapshot 与 intraday-snapshot 的落库结果），不新增采集。
-    agent_quote_snapshot_enabled: bool = True
     # 资讯周期采集（同花顺 7×24 → news 表）：源站不翻页，间隔过大会永久丢消息
     news_enabled: bool = True
     news_interval_seconds: float = 180.0  # 3 分钟：单页 50 条只够 2 小时，间隔越大挤掉越多
     news_page_size: int = 50  # 上游单页上限 50
-    # 资讯唤醒冷却（item 271）：同一 agent 对 `market.news_flash` 在 N 秒内只叫醒一次，
-    # 事件照旧逐条落库（agent 下一次醒来能读到全部）。0 = 每条资讯都叫醒。
-    # 为什么必须冷却：3 分钟一轮 × 3 源最多 150 条/轮，实测三源日增量 ~1000 条；
-    # 不冷却的话开盘两小时就能吃完 100 次/日的唤醒预算（超限后 P1 事件整日只落库不唤醒）。
-    news_wake_cooldown_seconds: float = 900.0  # 15 分钟 ≤ 60 次/日资讯唤醒
+    # 资讯汇总周期。每个 Agent 的一批只占一次唤醒额度，0 表示逐采集轮次投递。
+    news_wake_cooldown_seconds: float = 900.0
     # 集合竞价每日快照（auction_daily）：09:25 定开盘价后抓一次
     auction_enabled: bool = True
     # 盘中情绪快照（market_intraday）保留期：每 3 分钟一行，超过这个天数的每天 16:35 清掉

@@ -1,12 +1,16 @@
 import { useMemo, useState } from "react";
 
+import { RecordRow } from "@/components/agents/agent-record-sheet";
+import { SubscriptionDetail } from "@/components/agents/subscription-detail";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { eventSeverityLabel } from "@/lib/event-catalog";
-import { useMyAgentSubscription, type SubscriptionEventType } from "@/lib/user-queries";
+import { useAgentSubscription, useUpdateDailyWakeLimit, type SubscriptionEventType } from "@/lib/user-queries";
 
 const GROUP_ORDER = ["行情", "风控", "交易", "Agent", "节律", "系统", "比赛", "人", "群聊", "成本"];
 const ORIGIN_LABEL: Record<string, string> = {
@@ -24,13 +28,14 @@ function coveredBy(item: SubscriptionEventType): string[] {
   return typeof item.covered_by === "string" && item.covered_by ? [item.covered_by] : [];
 }
 
-function EventRow({ item }: { item: SubscriptionEventType }) {
+function EventRow({ item, onOpen }: { item: SubscriptionEventType; onOpen: () => void }) {
   const coverage = coveredBy(item);
   const exact = coverage.includes(item.type);
   const wildcard = coverage.find((pattern) => pattern.endsWith(".*"));
 
   return (
-    <div className="border-t py-3 first:border-t-0">
+    <RecordRow label={item.label} onOpen={onOpen} className="border-t py-3 first:border-t-0">
+      <div className="min-w-0 flex-1">
       <div className="flex flex-wrap items-center gap-1.5">
         <span className="text-sm font-medium">{item.label || item.type}</span>
         <span className="font-mono text-[11px] text-muted-foreground">{item.type}</span>
@@ -49,12 +54,49 @@ function EventRow({ item }: { item: SubscriptionEventType }) {
         ) : null}
       </div>
       <p className="mt-1 text-xs text-muted-foreground">{item.description || "暂无说明"}</p>
-    </div>
+      </div>
+    </RecordRow>
   );
 }
 
-export function AgentSubscriptionReadonly({ agentId }: { agentId: number }) {
-  const query = useMyAgentSubscription(agentId);
+function DailyWakeLimit({ agentId, limit }: { agentId: number; limit: number }) {
+  const update = useUpdateDailyWakeLimit(agentId);
+  const [draft, setDraft] = useState<string | null>(null);
+  const value = draft ?? String(limit);
+  const next = Number(value);
+  const valid = /^[0-9]+$/.test(value) && Number.isSafeInteger(next) && next > 0;
+  const inputId = `daily-wake-limit-${agentId}`;
+
+  return (
+    <form
+      className="flex flex-wrap items-center justify-between gap-3 border-b pb-4"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (valid && next !== limit) update.mutate(next, { onSuccess: () => setDraft(null) });
+      }}
+    >
+      <div className="space-y-1">
+        <Label htmlFor={inputId}>每日唤醒上限</Label>
+        <p className="text-xs text-muted-foreground">此 Agent 的订阅共用额度，每天北京时间 0 点重新计数。P0 事件达到上限后仍可唤醒。</p>
+      </div>
+      <div className="flex items-center gap-2">
+        <Input id={inputId} type="number" inputMode="numeric" min={1} step={1} required
+          className="h-8 w-24" value={value} disabled={update.isPending}
+          onChange={(event) => { setDraft(event.target.value); update.reset(); }} />
+        <span className="text-xs text-muted-foreground">次/天</span>
+        <Button type="submit" size="sm" disabled={!valid || next === limit || update.isPending}>
+          {update.isPending ? "保存中…" : "保存"}
+        </Button>
+      </div>
+      {update.isError && <p role="alert" className="w-full text-xs text-destructive">{update.error.message}</p>}
+      {update.isSuccess && draft === null && <p role="status" className="w-full text-xs text-muted-foreground">每日唤醒上限已保存</p>}
+    </form>
+  );
+}
+
+export function AgentSubscriptions({ agentId }: { agentId: number }) {
+  const query = useAgentSubscription(agentId);
+  const [selectedType, setSelectedType] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [view, setView] = useState<"current" | "all">("current");
 
@@ -87,6 +129,7 @@ export function AgentSubscriptionReadonly({ agentId }: { agentId: number }) {
   });
   const currentCount = items.filter((item) => coveredBy(item).length > 0).length;
   const allCount = items.length;
+  const selected = items.find((item) => item.type === selectedType);
 
   return (
     <Card>
@@ -94,6 +137,9 @@ export function AgentSubscriptionReadonly({ agentId }: { agentId: number }) {
         <CardTitle className="text-base">事件订阅</CardTitle>
       </CardHeader>
       <CardContent className="space-y-4">
+        {query.data && <DailyWakeLimit agentId={agentId} limit={query.data.effective_max_wakes_per_day} />}
+        {items.some(item => item.type === "market.minute") && <Button variant="outline" size="sm"
+          onClick={() => setSelectedType("market.minute")}>配置实时行情</Button>}
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
           <Input
             value={search}
@@ -134,7 +180,7 @@ export function AgentSubscriptionReadonly({ agentId }: { agentId: number }) {
                     {group}<span className="ml-2 text-xs font-normal text-muted-foreground">已订 {subscribed} / 总数 {rows.length}</span>
                   </summary>
                   <div className="pb-2">
-                    {rows.map((item) => <EventRow key={item.type} item={item} />)}
+                    {rows.map((item) => <EventRow key={item.type} item={item} onOpen={() => setSelectedType(item.type)} />)}
                   </div>
                 </details>
               );
@@ -142,6 +188,12 @@ export function AgentSubscriptionReadonly({ agentId }: { agentId: number }) {
           </div>
         )}
       </CardContent>
+      {selected && query.data && (
+        <SubscriptionDetail
+          key={selected.type} agentId={agentId} item={selected} data={query.data}
+          coverage={coveredBy(selected)} onClose={() => setSelectedType(null)}
+        />
+      )}
     </Card>
   );
 }

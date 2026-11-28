@@ -51,7 +51,13 @@ from app.shared.audit.store import record as audit_record
 from app.shared.events.application.subscription import available_event_types, with_covered_by
 from app.shared.events.domain.budget import BudgetLimits, day_start
 from app.shared.events.domain.usage import UsageSummary
-from app.shared.events.infrastructure.models import Event, RunRecord, WakePolicy, WakeQueue
+from app.shared.events.infrastructure.models import (
+    Event,
+    NewsBatchEvent,
+    RunRecord,
+    WakePolicy,
+    WakeQueue,
+)
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import AuditLog
@@ -867,7 +873,14 @@ async def admin_agent_runs(
             and run.session_id.removeprefix("wake:").isdigit()
         ]
         wake_event_types = {}
+        batch_counts: dict[str, dict[str, int]] = {}
         if wake_ids:
+            counts = await session.execute(select(NewsBatchEvent.wake_id, NewsBatchEvent.outcome, func.count())
+                .join(WakeQueue, WakeQueue.id == NewsBatchEvent.wake_id)
+                .where(WakeQueue.agent_id == agent_id, WakeQueue.item_receipts.is_(True), WakeQueue.id.in_(wake_ids))
+                .group_by(NewsBatchEvent.wake_id, NewsBatchEvent.outcome))
+            for wake_id, outcome, count in counts:
+                batch_counts.setdefault(f"wake:{wake_id}", {})[outcome or "pending"] = count
             wake_event_types = dict(
                 (
                     await session.execute(
@@ -884,6 +897,7 @@ async def admin_agent_runs(
         {
             "id": r.id,
             "session_id": r.session_id,
+            "batch_outcomes": batch_counts.get(r.session_id),
             "event_type": wake_event_types.get(
                 int(r.session_id.removeprefix("wake:"))
             ) if r.session_id.startswith("wake:") and r.session_id.removeprefix("wake:").isdigit() else None,

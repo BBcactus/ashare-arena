@@ -145,6 +145,7 @@ class WakeItem:
     run_after: datetime | None
     claimed_at: datetime | None
     created_at: datetime
+    item_receipts: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,3 +206,4 @@ class PublishReceipt:
     woken_agents: list[int]
     skipped_agents: list[int]
     skipped_reasons: dict[int, str] = field(default_factory=dict)
+    batched_agents: list[int] = field(default_factory=list)

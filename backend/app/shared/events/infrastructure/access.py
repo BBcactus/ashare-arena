@@ -35,6 +35,15 @@ logger = logging.getLogger(__name__)
 SESSION_HEADER = "X-Arena-Session"
 
 
+async def batch_order_key_required(session_id: str, agent_id: int) -> bool:
+    prefix, _, value = session_id.partition(":")
+    if prefix != "wake" or not value.isascii() or not value.isdecimal() or len(value) > 18:
+        return False
+    async with session_scope() as session:
+        wake = await SqlEventStore(session).get_wake(int(value))
+        return bool(wake and wake.agent_id == agent_id and wake.item_receipts)
+
+
 async def access_of_session(session_id: str, *, agent_id: int) -> AccessLevel | None:
     """回查会话授权；**不可用**（不存在 / 不属于这个 agent / run 已收尾）一律返回 None。
 

@@ -47,6 +47,7 @@ from app.shared.events.domain.models import (
 )
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.time import CN_TZ
+from tests.support_events import RecordingSubscriptionSkips
 
 NOW = datetime(2026, 11, 20, 10, 0, 0, tzinfo=CN_TZ)
 
@@ -230,7 +231,7 @@ class FakeAgentRepo:
         return len(await self.list_watch_items(agent_id=agent_id, source=source))
 
 
-class FakeStore:
+class FakeStore(RecordingSubscriptionSkips):
     """事件端口最小实现：只关心「发出来了」和「投给了谁」。"""
 
     def __init__(self) -> None:

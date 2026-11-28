@@ -77,13 +77,14 @@ class FakeStore:
     # -- 端口 ----------------------------------------------------------
 
     async def list_wakes(
-        self, *, agent_id: int | None = None, status: str | None = None, limit: int = 50
+        self, *, agent_id: int | None = None, status: str | None = None, ready_at=None, limit: int = 50
     ) -> list[WakeItem]:
         rows = [
             w
             for w in self.wakes
             if (agent_id is None or w.agent_id == agent_id)
             and (status is None or w.status == status)
+            and (ready_at is None or w.run_after is None or w.run_after <= ready_at)
         ]
         return rows[:limit]
 

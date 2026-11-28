@@ -25,6 +25,7 @@ export const EVENT_TYPES: EventTypeOption[] = [
   { type: "market.sector_surge", severity: 1, group: "行情", label: "板块异动", description: "板块水位排名或成交占比出现异动" },
   { type: "market.lhb_publish", severity: 2, group: "行情", label: "龙虎榜公布", description: "盘后东财陆续发布当日龙虎榜并落库（通常 19:20 后才稳定）" },
   { type: "market.zt_pool_final", severity: 2, group: "行情", label: "涨停池定版", description: "15:05 当日涨停池最终版生成" },
+  { type: "market.minute", severity: 2, group: "行情", label: "实时行情", description: "按交易时段汇总所选行情模块" },
   { type: "market.news_flash", severity: 1, group: "行情", label: "资讯快讯", description: "资讯落库后逐条发布" },
   { type: "risk.stop_loss", severity: 0, group: "风控", label: "止损提醒", description: "持仓亏损触及止损线（提醒，不自动砍仓）" },
   { type: "risk.take_profit", severity: 1, group: "风控", label: "止盈提醒", description: "持仓盈利触及止盈线（提醒，不自动止盈）" },

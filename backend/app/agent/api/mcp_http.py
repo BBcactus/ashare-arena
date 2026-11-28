@@ -16,9 +16,11 @@ from typing import Any
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from app.agent.api import account_mcp
 from app.agent.api.mcp_server import bind_request, server
 from app.core.config import settings
-from app.identity.api.deps import authenticate_key
+from app.identity.api.deps import authenticate_key, user_from_token
+from app.shared.kernel.errors import DomainError
 
 #: 后端自己访问自己的地址（远程 MCP 工具转发 REST 用）。
 #: 显式环境变量优先，其次 PUBLIC_BASE_URL，最后本机回环。
@@ -32,6 +34,9 @@ mcp_asgi: ASGIApp = server.streamable_http_app(
     streamable_http_path="/",
     stateless_http=True,
     json_response=True,
+)
+account_asgi = account_mcp.server.streamable_http_app(
+    streamable_http_path="/", stateless_http=True, json_response=True,
 )
 
 
@@ -85,6 +90,30 @@ class McpAuthMiddleware:
             await self.app(scope, receive, send)
 
 
+class AccountMcpAuthMiddleware:
+    """账户管理入口只接受已有 owner 登录 JWT，工具参数不能覆盖凭证。"""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        auth = _header(scope, b"authorization")
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if not token or token.count(".") != 2:
+            await _deny(send, 401, "账户配置需要用户登录凭证")
+            return
+        try:
+            await user_from_token(token)
+        except DomainError as exc:
+            await _deny(send, exc.http_status, exc.message)
+            return
+        with bind_request(api_key=token, base_url=INTERNAL_BASE_URL):
+            await self.app(scope, receive, send)
+
+
 class _NormalizePath:
     """`app.mount("/mcp", sub)` 只匹配 `/mcp/`；客户端配的通常是 `/mcp`，改写掉这次 307。"""
 
@@ -92,7 +121,7 @@ class _NormalizePath:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and scope.get("path") in ("", "/mcp", "/mcp/"):
+        if scope["type"] == "http" and scope.get("path") in ("", "/mcp", "/mcp/", "/mcp/account", "/mcp/account/"):
             scope = {**scope, "path": "/", "raw_path": b"/"}
         await self.app(scope, receive, send)
 
@@ -105,19 +134,21 @@ class McpPathMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and scope.get("path") == "/mcp":
-            scope = {**scope, "path": "/mcp/", "raw_path": b"/mcp/"}
+        if scope["type"] == "http" and scope.get("path") in ("/mcp", "/mcp/account"):
+            path = scope["path"] + "/"
+            scope = {**scope, "path": path, "raw_path": path.encode("ascii")}
         await self.app(scope, receive, send)
 
 
 app: ASGIApp = McpAuthMiddleware(_NormalizePath(mcp_asgi))
+account_app: ASGIApp = AccountMcpAuthMiddleware(_NormalizePath(account_asgi))
 
 
 @asynccontextmanager
 async def lifespan(app: Any):
     """把 MCP StreamableHTTP session manager 的 lifespan 交给 FastAPI 主 lifespan。"""
-    async with mcp_asgi.router.lifespan_context(app):
+    async with mcp_asgi.router.lifespan_context(app), account_asgi.router.lifespan_context(app):
         yield
 
 
-__all__ = ["McpPathMiddleware", "app", "lifespan", "mcp_asgi"]
+__all__ = ["McpPathMiddleware", "account_app", "app", "lifespan", "mcp_asgi"]

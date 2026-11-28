@@ -443,6 +443,7 @@ _RENDERERS: dict[str, Renderer] = {
     "market.watch_hit": _render_watch_hit,
     "market.sector_surge": _render_sector_surge,
     "market.news_flash": _render_news_flash,
+    "market.minute": lambda p: ("实时行情", "交易时段行情快照"),
     "risk.stop_loss": _render_stop_loss,
     "risk.take_profit": _render_take_profit,
     "trading.order_filled": lambda p: _render_order(p, "成交"),

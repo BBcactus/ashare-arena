@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, Index, UniqueConstraint, func, text
+from sqlalchemy import Boolean, ForeignKey, Index, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -69,6 +69,18 @@ class WakePolicy(Base):
     )
 
 
+class SubscriptionSkip(Base):
+    """有投递资格、但发布时未单独唤醒该 agent 的事件。实际投递由 wake_queue 记录。"""
+
+    __tablename__ = "subscription_skip"
+
+    agent_id: Mapped[int] = mapped_column(ID, primary_key=True)
+    event_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("event.id", ondelete="CASCADE"), primary_key=True, index=True
+    )
+    reason: Mapped[str] = mapped_column(TEXT, nullable=False)
+
+
 class WakeQueue(Base):
     """唤醒队列（不是事件本身：一个事件可能唤醒多个 agent）。"""
 
@@ -87,10 +99,28 @@ class WakeQueue(Base):
     status: Mapped[str] = mapped_column(
         TEXT, nullable=False, server_default=text("'queued'")
     )  # queued/claimed/running/done/dead/coalesced
+    item_receipts: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     attempts: Mapped[int] = mapped_column(SMALLINT, nullable=False, server_default=text("0"))
     run_after: Mapped[datetime | None] = mapped_column(TZ)  # 退避后的重试时间
     claimed_at: Mapped[datetime | None] = mapped_column(TZ)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class NewsBatchEvent(Base):
+    """每个匹配的新闻事件归属一个唤醒。所有成员共享该唤醒的认领、重试与收尾状态。"""
+
+    __tablename__ = "news_batch_event"
+
+    outcome: Mapped[str | None] = mapped_column(TEXT)
+    summary: Mapped[str | None] = mapped_column(TEXT)
+
+    agent_id: Mapped[int] = mapped_column(ID, primary_key=True)
+    event_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("event.id", ondelete="CASCADE"), primary_key=True, index=True,
+    )
+    wake_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("wake_queue.id", ondelete="CASCADE"), nullable=False, index=True,
+    )
 
 
 class RunRecord(Base):

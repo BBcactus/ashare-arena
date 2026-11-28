@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-11-27
+updated: 2026-11-28
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -674,6 +674,8 @@ updated_at / ingested_at        timestamptz
 
 ## 2. 事件中枢（shared/events）
 
+这些表在发布、匹配、认领与回执各环节的读写顺序见[事件订阅、投递与消费](event-subscription-flow.md)。
+
 ### event（事件，持久化，非瞬时）
 ```
 id              bigint PK
@@ -689,14 +691,22 @@ as_of           timestamptz -- 事实时点
 created_at      timestamptz
 ```
 
-### wake_policy（每 agent 的订阅声明，yaml 落库）
+### wake_policy（每个 Agent 最多一份订阅策略）
 ```
 agent_id        bigint PK
-on              jsonb       -- 订阅的事件 type 列表
+on              jsonb       -- 具体类型或域通配，如 market.*
 where           jsonb       -- 过滤条件
 priority        smallint
 budget          jsonb       -- {max_wakes_per_day:100, max_tokens_per_day:100000000, coalesce_ms:0, quiet_hours:[23,8]}（新建默认，见 identity/application/agents.py）
 ```
+
+### subscription_skip（订阅跳过记录）
+
+以 `(agent_id, event_id)` 为主键，`reason` 保存发布时已匹配该 Agent 却未单独唤醒的原因。只记录属于该 Agent 投递范围的事件，与事件同事务写入。队列状态继续从 `wake_queue` 读取。历史跳过原因不回填。
+
+### news_batch_event（资讯批次成员）
+
+以 `(agent_id, event_id)` 为主键，`wake_id` 指向领取整批资讯的队列项。成员包含首条新闻。`event_id` 与 `wake_id` 分别外键关联 `event.id` 与 `wake_queue.id`，删除对应记录时级联清理成员。认领后集合固定，各成员共享 `wake_queue.status`，队列重试和收尾以整批为单位。
 
 ### wake_queue（唤醒队列）
 ```
@@ -704,9 +714,9 @@ id              bigint PK
 agent_id        bigint
 event_id        bigint
 priority        smallint
-status          text        -- queued 排队 / claimed 已认领 / running 执行中 / done 已投递 / dead 死信 / coalesced 已合并 / skipped 预算拦下
+status          text        -- queued 排队 / claimed 已认领 / running 执行中 / done 已收尾 / dead 死信 / discarded 人工丢弃 / coalesced 已合并 / skipped 认领时预算拦下
 attempts        int
-run_after       timestamptz -- 退避后的重试时间
+run_after       timestamptz -- 最早认领时刻，含首次延迟、资讯窗口、静默顺延与重试退避
 claimed_at      timestamptz
 created_at      timestamptz
 ```
@@ -1761,7 +1771,7 @@ INDEX ix_role_user (user_id)
 ```
 principal 1─n agent
 agent     1─1 desk / 1─n agenda_item / note / plan
-agent     1─n wake_policy / wake_queue / run_record
+agent     1─0..1 wake_policy / 1─n wake_queue / run_record
 agent     1─n capital_account（个人/比赛）
 principal(user) 1─1 user_capital
 user_capital 1─n capital_transfer

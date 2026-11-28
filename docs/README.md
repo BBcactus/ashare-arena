@@ -2,7 +2,7 @@
 title: 文档总览（LLM Wiki 入口）
 aliases: [Docs Index, 文档索引, MOC]
 status: living
-updated: 2026-11-27
+updated: 2026-11-28
 tags: [doc/index, domain/shared]
 code_anchor: [docs, scripts/check_docs.py]
 ---
@@ -27,6 +27,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 改行情采集 / 数据源 | [data-source-port](data-source-port.md) | [data-source-adapter](data-source-adapter.md) → [data-source-inventory](data-source-inventory.md) → [collection-schedule](collection-schedule.md) → [time-semantics](time-semantics.md) |
 | 做选股 / 形态筛选 | [pattern-screening](pattern-screening.md) | [glossary](glossary.md) → [data-model](data-model.md) kline 节 → [testing](testing.md) |
 | 改 token 计量 / 预算闸 | [cost-budget](cost-budget.md) | [agent-listener](agent-listener.md) 计量与单 run 闸 → [event-catalog](event-catalog.md) 的 `budget.*` → [data-model](data-model.md) run_record |
+| 查某个事件怎样产生、投给谁、为什么没有唤醒 | [事件订阅、投递与消费](event-subscription-flow.md) | [事件类型目录](event-catalog.md) → [唤醒流转](agent-wake-flow.md) → [站内信分发](notification.md) |
 | 查某轮 agent 到底收到了什么 prompt | [prompt-management](prompt-management.md) | [agent-context-management](design/agent-context-management.md)（按 CLI 会话看）→ [agent-wake-flow](agent-wake-flow.md) §4 prompt 拼接 → [agent-memory](agent-memory.md) |
 | 改角色类型 / 做非交易 agent | [role-kinds](role-kinds.md) | [risk-control](risk-control.md) 授权节 → [mcp-tools](mcp-tools.md) 工具清单闸 → [agent-listener](agent-listener.md) prompt 分支 → [data-model](data-model.md) role 节 |
 | 接 agent / 加 MCP 工具 | [mcp-tools](mcp-tools.md) | [tool-descriptions](tool-descriptions.md) → [agent-cycle-and-arena](agent-cycle-and-arena.md) → [agent-bridge](agent-bridge.md) → [event-catalog](event-catalog.md) → [security](security.md) |
@@ -38,6 +39,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 开分支 / 写 commit / 开 PR / 处理 worktree | `.claude/skills/arena-git/SKILL.md` | `CONTRIBUTING.md`（分支 / commit / 合并 / PR 四节） |
 | 定新术语 / 新领域 | [glossary](glossary.md) | [architecture](architecture.md) → [config-and-decoupling](config-and-decoupling.md) |
 | 看接下来做什么 | [roadmap](roadmap.md) | [next-slices](next-slices.md) → [changelog](changelog.md)（已完成） |
+| 评审用户与 Agent UUID 切换及测试数据清理 | [整改方案（草案）](plan/identity-uuid-cutover.md) | [数据模型](data-model.md) → [管理后台](admin-console.md) → [listener](agent-listener.md) |
 
 ## 领域索引
 
@@ -99,7 +101,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [agent-lifecycle](agent-lifecycle.md) | agent 身份与状态迁移 |
 | [agent-onboarding](agent-onboarding.md) | 首次配置向导 / 与 owner 的初始化问答 / agent 自读的接入七步（`/api/v1/install.md`、`/api/v1/install/{engine}.md`、技能包 `/api/v1/skill.zip`） |
 | [agent-chat-latency](agent-chat-latency.md) | 对话时延基线 / 分层归因 |
-| [notification](notification.md) | 通知三方向 / Push 唤醒 / 人侧站内信（✅ 已实现） |
+| [notification](notification.md) | 唤醒提示与站内信 / 通知白名单 / 收件人解析与查询 |
 
 ### 契约与数据
 
@@ -107,6 +109,7 @@ code_anchor: [docs, scripts/check_docs.py]
 |---|---|
 | [data-model](data-model.md) | 7 领域表结构 / 字段 / 约束 |
 | [event-catalog](event-catalog.md) | 全部事件 type / severity / payload |
+| [事件订阅、投递与消费](event-subscription-flow.md) | 事件生产者 / 订阅与账户受众 / 资讯批次 / 消费确认与历史排查 |
 | [api-reference](api-reference.md) | REST API 清单（前端调用） |
 | [mcp-tools](mcp-tools.md) | MCP 工具清单（agent 调用）；技能包按场景从本文件切出 `references/tools-{index,market,trading,agent,strategy}.md`（构建时现切，不手抄） |
 | [tool-descriptions](tool-descriptions.md) | 工具描述 = prompt / 七段模板 |

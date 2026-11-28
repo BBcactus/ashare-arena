@@ -14,7 +14,7 @@ import pytest
 from app.identity.domain.admin import AdminPrincipal, AdminRole, AdminStatus, AdminUser
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.trading_rules import Board
-from app.trading.api import admin_account_routes
+from app.trading.api import admin_account_routes, binding_routes
 from app.trading.application.capital import AllocateCapital, OpenPersonalAccount
 from app.trading.domain.account_rules import (
     ALL_BOARDS,
@@ -317,3 +317,67 @@ async def test_admin_patch_rules_rejects_empty_body(
             _admin(),
         )
     assert excinfo.value.code == "account.no_rules_change"
+
+
+async def test_owner_patches_personal_account_mandate_and_playbook_allowlist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = FakeRepo()
+    account = _account(repo)
+    account.rules = AccountRules(
+        mandate=MandateLimits(max_position_pct=Decimal("0.20")),
+        allowed_playbooks=("old",),
+    )
+    repo.session = SimpleNamespace()
+    monkeypatch.setattr(binding_routes, "_container", lambda request: _Container(repo))
+
+    async def owned(_repo, _session, _user, account_id, *, for_update):
+        assert for_update
+        assert account_id == account.id
+        return account
+
+    async def fake_audit(_session, _record):
+        return None
+
+    monkeypatch.setattr(binding_routes, "_owned_account", owned)
+    monkeypatch.setattr(binding_routes, "audit_record", fake_audit)
+    repo.session = SimpleNamespace()
+    response = await binding_routes.update_my_account_rules(
+        SimpleNamespace(user=SimpleNamespace(id=7)), SimpleNamespace(), account.id,
+        binding_routes.MyAccountRulesBody(max_position_pct=Decimal("0.35"), allowed_playbooks=["seal", "relay"]),
+    )
+
+    assert response["data"]["rules"]["mandate"]["max_position_pct"] == "0.35"
+    assert response["data"]["rules"]["allowed_playbooks"] == ["seal", "relay"]
+    assert repo.accounts[account.id].rules.mandate.max_position_pct == Decimal("0.35")
+
+
+@pytest.mark.parametrize("boards", [["main", "gem", "star", "bse"], []])
+async def test_owner_patches_buy_board_permissions(monkeypatch, boards) -> None:
+    repo = FakeRepo()
+    account = _account(repo)
+    repo.session = SimpleNamespace()
+    before = account.rules
+    monkeypatch.setattr(binding_routes, "_container", lambda request: _Container(repo))
+    recorded = []
+
+    async def owned(_repo, _session, _user, account_id, *, for_update):
+        assert for_update
+        assert account_id == account.id
+        return account
+
+    async def audit(_session, record):
+        recorded.append(record)
+
+    monkeypatch.setattr(binding_routes, "_owned_account", owned)
+    monkeypatch.setattr(binding_routes, "audit_record", audit)
+    response = await binding_routes.update_my_account_rules(
+        SimpleNamespace(user=SimpleNamespace(id=7)), SimpleNamespace(), account.id,
+        binding_routes.MyAccountRulesBody(allowed_boards=boards),
+    )
+
+    assert response["data"]["rules"]["allowed_boards"] == boards
+    assert account.rules.board_values() == boards
+    assert account.rules.mandate == before.mandate
+    assert account.rules.allowed_playbooks == before.allowed_playbooks
+    assert recorded[0].detail["after"]["allowed_boards"] == boards

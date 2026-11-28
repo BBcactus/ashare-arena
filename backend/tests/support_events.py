@@ -8,7 +8,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from functools import cached_property
 from typing import Any
+
+
+class RecordingSubscriptionSkips:
+    @cached_property
+    def subscription_skips(self) -> dict[tuple[int, int], str]:
+        return {}
+
+    async def record_subscription_skips(self, event_id: int, reasons: Mapping[int, str]) -> None:
+        for agent_id, reason in reasons.items():
+            self.subscription_skips[(agent_id, event_id)] = reason
 
 
 class RecordingEventStore:

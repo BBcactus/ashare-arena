@@ -12,8 +12,9 @@ from app.identity.domain.models import AgentIdentity
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.domain.models import AccessLevel
-from app.shared.events.infrastructure.access import SESSION_HEADER, access_of_session
+from app.shared.events.infrastructure.access import SESSION_HEADER, access_of_session, batch_order_key_required
 from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.query import reject_unknown_query_params
 from app.trading.application import breaker as breaker_uc
 from app.trading.application import kill_switch as kill_switch_uc
@@ -239,6 +240,8 @@ async def get_order(
 async def place_order(request: Request, body: PlaceOrderBody, identity: AgentIdentityDep):
     access, session_id = await _session_access(request, identity)
     container = _container(request)
+    if not (body.idempotency_key or "").strip() and await batch_order_key_required(session_id, identity.agent.id):
+        raise InvalidArgument("批次下单须提供稳定的 idempotency_key，重试沿用同一个键")
     cmd = order_uc.PlaceOrderCommand(
         code=body.code,
         side=body.side,

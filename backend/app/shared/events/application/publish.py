@@ -8,9 +8,7 @@
    `agent.*` 带 `agent_id` 时只投那个 agent（没带就回落为广播，见 `_scoped_agent_ids`）；
 4. **回灌防护**：`origin=agent:{id}` 的事件 60 秒内不回灌同 agent（防自激）；
 5. **注意力预算**：超每日唤醒配额只投 P0，P1/P2 丢弃（防刷屏）。
-5.5 **唤醒冷却**（可选，`wake_cooldowns={type: 秒}`）：同一 agent 在窗口内已被同类事件叫醒过
-   就只落库不叫醒。给「高频同质事件」用（如 3 分钟一轮的 `market.news_flash`）——
-   预算闸只能事后丢弃，冷却能在窗口内主动合流，不浪费当日配额。
+5.5 **唤醒间隔**：采集的资讯按固定窗口完整组批，一批占一个唤醒名额。其余类型沿用冷却跳过。
 
 另外给「事件落库后」留了一个旁路钩子（`register_event_hook`）：站内信这类辅助链路
 在**同事务、独立 SAVEPOINT** 里跑，失败只回滚它自己，不影响事件提交。
@@ -21,16 +19,17 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
 
-from app.shared.events.domain.budget import BudgetLimits, day_start
+from app.shared.events.domain.budget import BudgetLimits, day_start, quiet_until
 from app.shared.events.domain.catalog import (
     SCHEDULE_TYPES,
     is_registered,
     severity_of,
 )
+from app.shared.events.domain.market_feed import MARKET_FEED, feed_settings
 from app.shared.events.domain.matching import (
     REFLOW_GUARD_SECONDS,
     MatchOutcome,
@@ -40,10 +39,11 @@ from app.shared.events.domain.models import (
     EventRecord,
     NewEvent,
     PublishReceipt,
+    WakePolicyRecord,
 )
 from app.shared.events.domain.ports import AccountAudiencePort, EventStorePort
 from app.shared.kernel.errors import Forbidden, InvalidArgument
-from app.shared.kernel.time import CN_TZ, now_utc
+from app.shared.kernel.time import now_utc
 
 logger = logging.getLogger(__name__)
 
@@ -120,30 +120,16 @@ def _positive_int(raw: Any) -> int | None:
     return value if value > 0 else None
 
 
-def _quiet_window(raw: Any) -> tuple[int, int] | None:
-    """`quiet_hours=[start, end]`（上海小时）→ 元组；不合法或空窗口返回 `None`。
-
-    `start == end` 按「不静默」处理（空区间），不是「静默 24 小时」——写反了不该
-    让一个 agent 整天收不到唤醒。
-    """
-    if not isinstance(raw, list | tuple) or len(raw) != 2:
-        return None
-    try:
-        start, end = (int(item) for item in raw)
-    except (TypeError, ValueError):
-        return None
-    if not (0 <= start <= 23 and 0 <= end <= 23) or start == end:
-        return None
-    return start, end
+def daily_wake_limit(budget: dict[str, Any]) -> int:
+    return _positive_int(budget.get("max_wakes_per_day")) or DEFAULT_MAX_WAKES_PER_DAY
 
 
-def _in_quiet_hours(moment: datetime, window: tuple[int, int]) -> bool:
-    """上海墙上时间是否落在静默窗口里（`[23, 8]` 这种跨零点也算）。"""
-    start, end = window
-    hour = moment.astimezone(CN_TZ).hour
-    if start < end:
-        return start <= hour < end
-    return hour >= start or hour < end
+def _news_due(now: datetime, seconds: int, delay_ms: int) -> datetime:
+    if seconds > 0:
+        # 按采集轮次的时间分窗。窗口只向前推进，同窗后来一条不能推迟到期时间。
+        end = (int(now.timestamp()) // seconds + 1) * seconds
+        return datetime.fromtimestamp(end, tz=now.tzinfo) + timedelta(milliseconds=delay_ms)
+    return now + timedelta(milliseconds=delay_ms)
 
 
 #: 按账户收敛的事件前缀。`market.*` / `competition.*` 不带账户语义，照常广播。
@@ -220,9 +206,9 @@ class PublishEvent:
     limits: BudgetLimits = field(default_factory=BudgetLimits)
     #: 逐事件的唤醒冷却窗口（`{event_type: 秒}`），缺省不冷却（保持历史行为）。
     #: 只压「叫醒」不压「落库」：窗口内的事件照样进 `event` 表，agent 下次醒来一次读完。
-    #: 为什么放在发布侧而不是 wake_policy：这是「事件源的固有频率」，跟订阅方偏好无关；
-    #: 每个订阅者各配一遍 15 分钟，漏配一个就回到刷屏。
+    #: 来源默认值。订阅者可用 budget.cooldown_seconds_by_type 覆盖各类事件的间隔。
     wake_cooldowns: dict[str, int] | None = None
+    market_feed_open: bool = False
 
     async def execute(
         self,
@@ -270,6 +256,7 @@ class PublishEvent:
         # 主角收敛一次算完（账户受众也不在循环里按 policy 查）：整条事件只有一个受众集合。
         scoped_agents = await _scoped_agent_ids(record, self.audience)
         woken: list[int] = []
+        batched: list[int] = []
         skipped: list[int] = []
         reasons: dict[int, str] = {}
 
@@ -281,7 +268,10 @@ class PublishEvent:
                 "唤醒跳过 event=%s agent=%s reason=%s", record.id, agent_id, reason
             )
 
-        for policy in policies:
+        for policy in sorted(policies, key=lambda policy: policy.agent_id):
+            if (self.market_feed_open and record.type == "market.news_flash"
+                    and MARKET_FEED in policy.subscribe_on and "news" in feed_settings(policy.budget)["modules"]):
+                policy = replace(policy, subscribe_on=[*policy.subscribe_on, record.type])
             outcome = match_subscription(policy, record, now=now)
             if outcome is MatchOutcome.UNSUBSCRIBED or outcome is MatchOutcome.TARGETED_AWAY:
                 continue
@@ -295,22 +285,24 @@ class PublishEvent:
                 skip(policy.agent_id, SKIP_SCOPED_OUT)
                 continue
             # 注意力预算：P0 永远投递（风控/止损不能被预算吞掉），P1/P2 超限丢弃。
-            # 三道闸从便宜到贵：静默时段（纯内存）→ 唤醒笔数（count）→ token（sum）。
+            # 已预留名额的资讯批次仍可追加，只有新批次消耗一个唤醒名额。
+            cooldown = (self.wake_cooldowns or {}).get(record.type, 0)
+            overrides = policy.budget.get("cooldown_seconds_by_type")
+            if isinstance(overrides, dict):
+                value = overrides.get(record.type)
+                if type(value) is int and 0 <= value <= 2_147_483_647:
+                    cooldown = value
+            news_batch = (
+                record.type == "market.news_flash" and record.origin == "rule"
+                and record.subject_type == "news" and record.severity != 0
+            )
+            delay_ms = int(policy.budget.get("coalesce_ms", 0))
+            due = _news_due(now, cooldown, delay_ms) if news_batch else now + timedelta(milliseconds=delay_ms)
+            accepts_receipts = False
             if record.severity != 0:
-                window = _quiet_window(policy.budget.get("quiet_hours"))
-                if window is not None and _in_quiet_hours(now, window):
+                if quiet_until(now, policy.budget) is not None:
                     # 静默时段内不唤醒：事件照旧落库（agent 醒来能读到），只是不把它叫起来
                     skip(policy.agent_id, SKIP_QUIET_HOURS)
-                    continue
-                budget_limit = (
-                    _positive_int(policy.budget.get("max_wakes_per_day"))
-                    or DEFAULT_MAX_WAKES_PER_DAY
-                )
-                used = await self.store.count_wakes_since(
-                    policy.agent_id, day_start(now)
-                )
-                if used >= budget_limit:
-                    skip(policy.agent_id, SKIP_WAKE_BUDGET)
                     continue
                 # token 闸：默认上限对所有 agent 生效，`wake_policy.budget.max_tokens_per_day`
                 # 只用来逐 agent 调档（以前没写这个键 = 完全不拦，agent 3 就是这样裸奔的）
@@ -322,14 +314,29 @@ class PublishEvent:
                     if tokens >= token_limit:
                         skip(policy.agent_id, SKIP_TOKEN_BUDGET)
                         continue
+                if news_batch and await self.store.append_to_news_batch(policy.agent_id, record.id, due):
+                    # 已经预留过一次唤醒额度。最后一个可用批次仍能接收整个窗口的新闻。
+                    batched.append(policy.agent_id)
+                    continue
+                if (not news_batch and not cooldown and MARKET_FEED in policy.subscribe_on
+                        and record.origin in {"rule", "scheduler"} and not record.payload.get("room_id")
+                        and record.type.startswith(("market.", "trading.", "risk."))):
+                    accepts_receipts, attached = await self.store.attach_ready_market_event(
+                        policy.agent_id, record, due, min(policy.priority, record.severity),
+                    )
+                    if attached:
+                        batched.append(policy.agent_id)
+                        continue
+                if await self._wake_limit_reached(policy, now):
+                    skip(policy.agent_id, SKIP_WAKE_BUDGET)
+                    continue
             # 唤醒冷却：窗口内已经叫醒过这个 agent 就不再叫（事件已落库）。
             # 放在预算闸之后：预算用光了才是主因（回执里要给 owner 看得见的原因是 wake_budget）。
-            cooldown = (self.wake_cooldowns or {}).get(record.type, 0)
             if (
-                cooldown > 0
+                not news_batch and cooldown > 0
                 and record.severity != 0  # P0（风控/止损）不受冷却约束，永远叫醒
-                and await self._woken_within(
-                    policy.agent_id, record.type, now, cooldown
+                and await self.store.has_recent_wake(
+                    policy.agent_id, record.type, now - timedelta(seconds=cooldown)
                 )
             ):
                 skip(policy.agent_id, SKIP_WAKE_COOLDOWN)
@@ -341,19 +348,28 @@ class PublishEvent:
             coalesce = record.severity != 0 or (
                 record.type in COALESCED_WAKE_TYPES and not record.payload.get("room_id")
             )
-            if coalesce and await self.store.has_pending_wake(policy.agent_id, record.type):
+            if (not accepts_receipts and record.type != MARKET_FEED and not news_batch and coalesce
+                    and await self.store.has_pending_wake(policy.agent_id, record.type)):
                 skip(policy.agent_id, SKIP_COALESCED)
                 continue
-            enqueued = await self.store.enqueue_wake(
+            enqueue = self.store.enqueue_news_batch if news_batch or record.type == MARKET_FEED else self.store.enqueue_wake
+            enqueued = await enqueue(
                 event_id=record.id,
                 agent_id=policy.agent_id,
                 priority=min(policy.priority, record.severity),
-                run_after=now + timedelta(seconds=int(policy.budget.get("coalesce_ms", 0)) / 1000),
+                run_after=due,
             )
             if enqueued:
                 woken.append(policy.agent_id)
             else:
                 skip(policy.agent_id, SKIP_ENQUEUE_CONFLICT)
+        # 被定向/账户范围排除的事件不能出现在其他 owner 的订阅明细中。
+        visible_reasons = {
+            agent_id: reason for agent_id, reason in reasons.items()
+            if reason != SKIP_SCOPED_OUT and (scoped_agents is None or agent_id in scoped_agents)
+        }
+        if visible_reasons:
+            await self.store.record_subscription_skips(record.id, visible_reasons)
         if commit:
             await self.store.commit()
         return PublishReceipt(
@@ -362,25 +378,12 @@ class PublishEvent:
             woken_agents=woken,
             skipped_agents=skipped,
             skipped_reasons=reasons,
+            batched_agents=batched,
         )
 
-    async def _woken_within(
-        self, agent_id: int, event_type: str, now: datetime, seconds: int
-    ) -> bool:
-        """该 agent 在 `seconds` 窗口内是否已被同类事件叫醒过。
-
-        判据是 `find_events(agent_id=...)`——它按 `wake_queue` 反查「投递给该 agent 的事件」，
-        也就是「真的入过队」，而不是「事件落库了」。为什么不看 `has_pending_wake`：那只认
-        `queued`，agent 一认领（claimed/running）窗口就失效，3 分钟一轮的资讯流照样次次叫醒。
-        `limit=1` 只为拿 count，不拉整页。
-        """
-        total, _ = await self.store.find_events(
-            types=[event_type],
-            agent_id=agent_id,
-            since=now - timedelta(seconds=seconds),
-            limit=1,
-        )
-        return total > 0
+    async def _wake_limit_reached(self, policy: WakePolicyRecord, now: datetime) -> bool:
+        used = await self.store.count_wakes_since(policy.agent_id, day_start(now))
+        return used >= daily_wake_limit(policy.budget)
 
     async def recent_targets(
         self,

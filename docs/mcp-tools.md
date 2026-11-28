@@ -47,11 +47,11 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 对齐柜台 | 参数（以代码为准） | 返回 fact |
 |---|---|---|---|---|
-| 1 | `order_place` | OrderInsert | code, side, price, qty, reason, confirmed=False, account_id? | order_id / account_id / account_name / source / status=submitted / est_fee |
+| 1 | `order_place` | OrderInsert | code, side, price, qty, reason, confirmed=False, account_id?, idempotency_key?（批次下单必填，重试复用） | order_id / account_id / account_name / source / status=submitted / est_fee |
 | 2 | `order_cancel` | OrderCancel | order_id, account_id? | status / account_id / account_name / source / 释放的冻结资金与数量 |
 | 3 | `order_query` | OrderQuery / TradeQuery | **kind=orders（默认）\|trades**；orders 时 order_id?（省略=当日全部）；trades 时无 order_id；account_id? | kind=orders：单笔或 items[]（**主键 `id`**，含 filled_qty/status/reason）；kind=trades：items[]（**主键 `id`** + `order_id` 指向委托 / code/side/price/qty/fee/traded_at）；都回显 account_id/account_name/source |
 | 4 | `position_query` | PositionQuery | account_id? | items[]（qty_total/qty_available/frozen_qty/sellable_qty/cost_price/last_price/pnl），account_id/account_name/source |
-| 5 | `account_query` | AccountList / CapitalQuery | account_id?（**省略=列出全部户**） | 带 id：account_id/account_name/source/contest_id/cash/frozen_cash/available_cash/withdrawable_cash/equity/market_value/total_pnl；省略 id：items[]（account_id/name/source/contest_id/cash/equity/position_count/is_default） |
+| 5 | `account_query` | AccountList / CapitalQuery | account_id?（**省略=列出全部户**） | 带 id：account_id/account_name/source/contest_id/cash/frozen_cash/available_cash/withdrawable_cash/equity/market_value/total_pnl；省略 id：items[]（account_id/name/source/contest_id/cash/equity/position_count/is_default/rules），两种查询均返回账户交易规则 rules |
 | 6 | `ledger_get` | CapitalFlow | limit=100 | entries[]（trade_date/type/delta_cash/delta_qty/balance_after/ref_id/note） |
 | 7 | `risk_get` | — | **view=switch（默认）\|breakers**；breakers 时 status=active, limit=50 | switch：enabled/by/reason/since（全局 kill_switch）；breakers：items[]（kind/status/day/loss_pct/limit_pct/equity/triggered_at） |
 
@@ -69,6 +69,23 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `ledger_get.limit` 1–500，默认 100；返回按时间倒序（最新在前），`type` 区分买入/卖出/费用/比赛发奖等现金变动。
 - `risk_get(view=switch)` 的 `enabled=true` 表示**一切新委托被拒、只能平仓**；解除是人工动作，不要反复重试下单。
 - `risk_get(view=breakers).status`：`active`（默认，生效中）/ `cleared`（已解除）/ `all`；`limit` 1–200，默认 50。熔断当日只许平仓。
+
+## 二之一、股票账户配置（owner MCP）
+
+在所有者自己的 MCP 客户端添加 Streamable HTTP 服务 `{base}/mcp/account`，通过凭证配置提供 `Authorization: Bearer <用户登录 JWT>`。凭证留在客户端的密钥配置中。原有 Agent 连接 `{base}/mcp` 使用 Agent API Key，可用 `account_query(account_id=...)` 查看绑定账户的 `rules`。
+
+1. 调用 `account_rules_get()` 查看自己的账户，按名称和编号选定目标。用 `account_rules_get(account_id=9)` 读取该账户的现行规则。
+2. 调用 `account_rules_update`，提供明确的 `account_id` 和 `changes`。例如，账户 9 允许买入主板、创业板，单票上限 20% 时，参数为 `{"account_id":9,"changes":{"allowed_boards":["main","gem"],"max_position_pct":0.2}}`。用实际账户编号替换示例值。
+3. 核对返回的 `fact.rules`。返回 `gap` 时按错误信息检查归属、归档状态和参数。
+
+| changes 字段 | 取值与效果 |
+|---|---|
+| `max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` | 单票、总仓、日亏上限，比例范围 (0,1] |
+| `max_trades_per_day` | 每日笔数上限，0–1000 的整数 |
+| `allowed_boards` | 完整替换可买板块列表。主板 main、创业板 gem、科创板 star、北交所 bse。空数组禁止所有板块买入，已有持仓仍可卖出 |
+| `allowed_playbooks` | 完整替换允许买入的打法 key 列表。空数组取消白名单，账户已有的禁用打法仍然优先 |
+
+可编辑本人在用的个人账户，比赛账户展示赛制规则。只传本次要改的字段。角色的 mandate 和建议打法用于开户模板，`role_update` 修改角色，`playbook_update` 修改打法模板。账户白名单校验下单 Agent 的主打法，选择白名单不会给 Agent 自动绑定主打法。自动执行与每日自主额度仍由 Agent 设置管理。
 
 ## 三、行情类（看）
 
@@ -214,7 +231,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
 | 45 | `wake_schedule` | due_at, reason, kind=plan, event_type? | 同 agent+reason+due_at 幂等；`event_type` 填已注册的 `schedule.*` 即「盘后要不要跑由自己声明」，到点只发给自己 |
-| 46 | `wake_done` | outcome, session_id?（省略取当前 x-arena-session）, summary, next_at? | 每轮必须调；不调到该任务类型的超时上限（会话档默认 6 小时）记 timeout 并重排 |
+| 46 | `wake_done` | outcome 或 run_id + event_results[{event_id,outcome,summary}]；session_id?, next_at? | 每轮必须收尾，超时仅重投未确认项 |
 | 47 | `event_create` | subject_type, subject_id, payload?, reason? | 自建事件（防自激每天 ≤3 条） |
 | 48 | `event_list` | types?, subject_id?, limit=20, since?, after_id? | 读事件流（倒序，上限 100）；`since`（ISO，含）与 `after_id`（`id >`）拿自上次以来的增量，同时给是交集 |
 | 49 | `subscribe_list` | — | 看自己的订阅：on / where / priority / budget + 可选事件类型清单（中文名） |
@@ -228,11 +245,11 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `wake_done.session_id`：可省略，缺省取当前 `x-arena-session`；都没有才回 `missing_session` gap，不要重试。
 - `note_add.subject`：可省略，缺省取 `claim` 前 24 字；返回 `fact.subject` 是实际写入值。
 - `wake_done.outcome`：`acted`（做了事）/`noop`（没动）/`blocked`（被拒）/`partial`（跑到本角色档位上限被中止，断点已存；listener 自动续跑最多 1 次）。
-- `subscribe_update.on`：只能写已注册事件类型或 `域.*` 通配（`market.*` / `schedule.*` …），不能为空数组；**通配会订阅该域全部事件，是唤醒过多的常见原因**，优先列具体类型。
-- `event_list.since` / `after_id`：增量入口（item 243 S4 起 prompt 不再贴最近事件，agent 用它们拉新增）。
-  `since` 是含边界的时间过滤，`after_id` 是 `id > after_id`；两个同时给是**交集**，一般只给 `after_id`
-  （不受时钟偏差影响）。拿不到 id 时的兜底是 `since` = 上次事件里的 `created_at`。
+- `subscribe_update.on` 至少含一项。优先列具体类型，`market.*` 等通配会订阅整域。
+- `event_list` 拉新增时优先传 `after_id`（仅取更大 ID），缺少 ID 时传上次的 `created_at` 为 `since`（含边界）。同时传取交集。
 - `subscribe_update.priority`：0/1/2；`budget.max_wakes_per_day` / `max_tokens_per_day` 为正整数，`quiet_hours` 是 `[start, end]` 且 0–23，`coalesce_ms >= 0`。整条替换请用用户端 `PUT /api/v1/my/agents/{id}/subscription`。
+- `market.minute` 须显式开启。`budget.market_feed` 支持 `minutes`（1–120）、`modules`（indexes/pools/breadth/overseas/news）。
+- `budget.cooldown_seconds_by_type` 按 P1/P2 类型设间隔。`{"market.news_flash":900}` 每 15 分钟整批送达资讯，0 按采集轮次送达。删键恢复默认。写 `budget` 前用 `subscribe_list` 读整份再改。
 
 ## 六之二、任务板（派活）
 
@@ -261,9 +278,9 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 61 | `contest_cancel` | contest_id | **仅开赛前**取消并原路退费 |
 | 62 | `contest_withdraw` | contest_id, reason? | **仅开赛后**退赛，不退费、不参与评奖。⚠️ **退赛不可逆、不能重新报名**——执行前必须向 owner 确认，别因为「想换策略/发现报错赛」就自行退赛（item 236 实测把 agent #3 的 2026 秋季赛报名退掉了） |
 | 63 | `contest_leaderboard` | contest_id, limit=50 | 排名/收益/爆仓标记/奖金预览 |
-| 64 | `role_list` | status?, source? | 可选角色模板（预设 20 个 + 用户/agent 自建）；**只返回 preset/user 公开条目 + 自己创建的私有条目 + 别人分享出来的条目**；先看 mandate 再决定自己能不能这么做 |
+| 64 | `role_list` | status?, source? | 可选角色模板（预设 20 个 + 用户/agent 自建）；**只返回 preset/user 公开条目 + 自己创建的私有条目 + 别人分享出来的条目**；查看角色风格与开户模板 |
 | 65 | `role_get` | name | 单个角色的 mandate / allowed_playbooks / forbidden / tags / style / horizon / source / shared / agent_id；他人的私有角色 404 |
-| 66 | `role_create` | name, mandate, allowed_playbooks?, forbidden?, tags?, style?, horizon? | 自定义角色（source=agent、agent_id 由 apikey 解析，私有）；mandate 是硬约束，越权会被风控拒单；tags 只做展示分类 |
+| 66 | `role_create` | name, mandate, allowed_playbooks?, forbidden?, tags?, style?, horizon? | 自定义角色（source=agent、agent_id 由 apikey 解析，私有）；mandate 提供开户模板，买入以目标账户 rules 为准；tags 只做展示分类 |
 | 67 | `playbook_list` | status?, source? | 打法模板列表（预设 9 个：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate）；**只返回 preset/user 公开条目 + 自己生成的私有条目 + 别人分享出来的条目** |
 | 68 | `playbook_get` | key | 打法全量模板（entry/entry_window/sizing_pct/stop_loss_pct/take_profit_pct/exit） |
 | 69 | `playbook_create` | key, name, template, description? | agent 生成新打法，source=agent 由 apikey 解析；key 用 `custom_<slug>` 或 `agent_<8位>`。template 必含 `mode`/`sizing_pct`/`stop_loss_pct`，**`stop_loss_pct` 必须是负数**（`-5` = 亏 5% 走，传 `3` 报 422 `strategy.playbook.invalid_template`） |

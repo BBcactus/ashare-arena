@@ -33,6 +33,7 @@ from app.shared.events.domain.admin import (
     ensure_manual_severity,
 )
 from app.shared.events.domain.catalog import EVENT_LABELS, is_registered
+from app.shared.events.domain.market_feed import MARKET_FEED, same_window
 from app.shared.events.domain.matching import (
     MatchOutcome,
     expand_patterns,
@@ -235,8 +236,12 @@ class ReplayEvent:
                 skipped.append({"agent_id": policy.agent_id, "reason": outcome.value})
                 continue
             wake = existing.get(policy.agent_id)
+            if record.type == MARKET_FEED and not same_window(record.as_of, now):
+                skipped.append({"agent_id": policy.agent_id, "reason": "expired"})
+                continue
             if wake is None:
-                created = await self.store.enqueue_wake(
+                enqueue = self.store.enqueue_news_batch if record.type == MARKET_FEED else self.store.enqueue_wake
+                created = await enqueue(
                     event_id=record.id,
                     agent_id=policy.agent_id,
                     priority=min(policy.priority, record.severity),
@@ -246,6 +251,12 @@ class ReplayEvent:
                     enqueued.append(policy.agent_id)
                 else:
                     skipped.append({"agent_id": policy.agent_id, "reason": "duplicate"})
+                continue
+            if wake.item_receipts and wake.status == "done":
+                skipped.append({"agent_id": policy.agent_id, "reason": "already_completed"})
+                continue
+            if (wake.item_receipts or record.type in {"market.news_flash", MARKET_FEED}) and wake.status in ("queued", "claimed", "running"):
+                skipped.append({"agent_id": policy.agent_id, "reason": "already_pending"})
                 continue
             # 已有行（含 done / dead / discarded）：复位成 queued 再投一次
             await self.store.update_wake(

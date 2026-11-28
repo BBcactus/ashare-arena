@@ -64,7 +64,6 @@ export function AgentOverview({
     <div className="grid gap-4 md:grid-cols-2">
       <TodayCard agentId={agent.agent_id} onOpenCalendar={onOpenCalendar} />
       <AccountsCard
-        agent={agent}
         bindings={bindings}
         loading={bindingsLoading}
         onOpenSettings={onOpenSettings}
@@ -184,12 +183,10 @@ function TodayCard({
 }
 
 function AccountsCard({
-  agent,
   bindings,
   loading,
   onOpenSettings,
 }: {
-  agent: MyAgentDetail;
   bindings: AgentBindingList | undefined;
   loading: boolean;
   onOpenSettings: () => void;
@@ -199,7 +196,7 @@ function AccountsCard({
   return (
     <Card>
       <CardHeaderRow>
-        <CardTitle className="text-sm">账户与边界</CardTitle>
+        <CardTitle className="text-sm">管理账户</CardTitle>
         <Button
           type="button"
           variant="ghost"
@@ -244,42 +241,9 @@ function AccountsCard({
           </div>
         )}
 
-        <div className="grid grid-cols-2 gap-x-3 gap-y-1 border-t pt-2 text-xs sm:grid-cols-4">
-          <div>
-            <div className="text-[11px] text-muted-foreground">单票</div>
-            <div className="tabular-nums">
-              {formatRatioPct(agent.mandate.max_position_pct, 0, false)}
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-muted-foreground">总仓</div>
-            <div className="tabular-nums">
-              {formatRatioPct(agent.mandate.max_gross_pct, 0, false)}
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-muted-foreground">日亏熔断</div>
-            <div className="tabular-nums">
-              {formatRatioPct(agent.mandate.max_daily_loss_pct, 1, false)}
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-muted-foreground">日交易</div>
-            <div className="tabular-nums">
-              {agent.mandate.max_trades_per_day} 笔
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-muted-foreground">日自主</div>
-            <div className="tabular-nums">
-              {agent.held_orders_today ?? "—"}
-              {agent.max_held_orders_per_day !== undefined
-                ? ` / ${agent.max_held_orders_per_day}`
-                : ""}{" "}
-              笔
-            </div>
-          </div>
-        </div>
+        <p className="border-t pt-2 text-[11px] text-muted-foreground">
+          仓位边界和允许打法按账户设置；每日自主下单额度在 agent 设置中管理。
+        </p>
       </CardContent>
     </Card>
   );

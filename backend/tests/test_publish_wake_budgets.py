@@ -31,10 +31,11 @@ from app.shared.events.domain.models import (
     WakePolicyRecord,
 )
 from app.shared.kernel.time import CN_TZ
+from tests.support_events import RecordingSubscriptionSkips
 
 AGENT_ID = 7
 # P1：走预算闸；P0 用来验证「风控不能被预算吞掉」
-P1_TYPE = "market.news_flash"
+P1_TYPE = "market.limit_up"
 P0_TYPE = "risk.stop_loss"
 
 
@@ -42,7 +43,7 @@ def _at(hour: int, minute: int = 0) -> datetime:
     return datetime(2026, 11, 24, hour, minute, tzinfo=CN_TZ)
 
 
-class FakeStore:
+class FakeStore(RecordingSubscriptionSkips):
     """只够 publish 跑完的内存实现：单 policy、单 agent、可注入当日用量。"""
 
     def __init__(
@@ -100,9 +101,9 @@ class FakeStore:
     async def has_pending_wake(self, agent_id: int, event_type: str) -> bool:
         return False
 
-    async def find_events(self, *, types=None, agent_id=None, since=None, limit=50, **_: object):
-        hits = 1 if self.woken_recently else 0
-        return hits, []
+    async def has_recent_wake(self, agent_id: int, event_type: str, since: datetime):
+        self.recent_since = since
+        return self.woken_recently
 
     async def enqueue_wake(
         self,
@@ -262,6 +263,17 @@ async def test_wake_cooldown_does_not_apply_without_config():
     receipt = await _publish(store, event_type=P1_TYPE, now=_at(10))
 
     assert receipt.woken_agents == [AGENT_ID]
+
+
+@pytest.mark.parametrize("seconds,expected_since", [(0, None), (1800, _at(9, 30))])
+async def test_subscription_overrides_event_source_cooldown(seconds, expected_since):
+    store = FakeStore({"cooldown_seconds_by_type": {P1_TYPE: seconds}}, woken_recently=True)
+    receipt = await PublishEvent(store, wake_cooldowns={P1_TYPE: 900}).execute(
+        NewEvent(type=P1_TYPE, subject_type="news", subject_id="n1"), now=_at(10)
+    )
+    assert getattr(store, "recent_since", None) == expected_since
+    assert receipt.woken_agents == ([] if seconds else [AGENT_ID])
+    assert store.subscription_skips == ({(AGENT_ID, 1): SKIP_WAKE_COOLDOWN} if seconds else {})
 
 
 @pytest.mark.asyncio

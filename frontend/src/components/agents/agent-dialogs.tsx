@@ -21,13 +21,10 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Picker } from "@/components/strategy/picker";
-import { PlaybookMultiSelect } from "@/components/strategy/playbook-multi-select";
 import {
-  PlaybookCreateDialog,
   RoleCreateDialog,
 } from "@/components/strategy/create-dialogs";
-import { listPlaybooks, listRoles } from "@/lib/strategy-api";
-import { mergeSelectedIds, withoutMain } from "@/lib/playbook-selection";
+import { listRoles } from "@/lib/strategy-api";
 import { strategyOwnershipLabel } from "@/lib/strategy-ownership";
 import {
   useAgentDeletePreview,
@@ -54,7 +51,7 @@ function ErrorLine({ error }: { error: unknown }) {
   );
 }
 
-/** 编辑展示信息、角色与打法绑定：身份不动，记忆 / 笔记 / 交割单全保留。 */
+/** 编辑 agent 名称与角色；交易限制和打法授权属于股票账户。 */
 export function EditAgentDialog({
   agent,
   open,
@@ -66,24 +63,7 @@ export function EditAgentDialog({
 }) {
   const [name, setName] = useState(agent.name);
   const [role, setRole] = useState(agent.role);
-  const [playbookId, setPlaybookId] = useState<number | null>(
-    agent.playbook_id ?? null,
-  );
-  const [additionalIds, setAdditionalIds] = useState<number[]>(
-    agent.additional_playbook_ids ?? [],
-  );
-  const [maxPosition, setMaxPosition] = useState(
-    String(agent.mandate.max_position_pct),
-  );
-  const [maxGross, setMaxGross] = useState(String(agent.mandate.max_gross_pct));
-  const [maxDailyLoss, setMaxDailyLoss] = useState(
-    String(agent.mandate.max_daily_loss_pct),
-  );
-  const [maxTrades, setMaxTrades] = useState(
-    String(agent.mandate.max_trades_per_day),
-  );
   const [roleCreateOpen, setRoleCreateOpen] = useState(false);
-  const [playbookCreateOpen, setPlaybookCreateOpen] = useState(false);
   // 换角色时后端可能刚按预设带出订阅：先把回执显示出来再关窗（item 137）。
   const [receipt, setReceipt] = useState<AgentSubscriptionPreset | null>(null);
   const mutation = useUpdateMyAgent();
@@ -102,47 +82,18 @@ export function EditAgentDialog({
   });
   // 打法下拉不再写死 `status=active`（item 119）：草稿打法也能绑定，可见性由后端按当前
   // 用户算；`["strategy","playbooks"]` 就是「全部可见」的约定缓存。
-  const playbooks = useQuery({
-    queryKey: ["strategy", "playbooks"],
-    queryFn: () => listPlaybooks(),
-    staleTime: 60_000,
-  });
-
   const roleOptions = (roles.data?.fact?.items ?? []).map((item) => ({
     value: item.name,
     label: item.name,
     hint: strategyOwnershipLabel(item),
   }));
-  const playbookChoices = (playbooks.data?.fact?.items ?? []).flatMap((item) =>
-    item.id == null ? [] : [{ id: item.id, name: item.name, hint: item.key }],
-  );
-  const selectedIds = mergeSelectedIds(additionalIds, playbookId);
-  // 单票不能大于总仓：后端也会 422（agent.mandate_inconsistent），这里先挡一次，
-  // 免得点了保存才看到红字。非数字（清空再输入）不算越界，交给后端按 min/max 报。
-  const positionExceedsGross =
-    maxPosition.trim() !== "" &&
-    maxGross.trim() !== "" &&
-    Number.isFinite(Number(maxPosition)) &&
-    Number.isFinite(Number(maxGross)) &&
-    Number(maxPosition) > Number(maxGross);
-
   const submit = () => {
-    const num = (value: string) => {
-      const parsed = Number(value);
-      return Number.isFinite(parsed) ? parsed : undefined;
-    };
     mutation.mutate(
       {
         agentId: agent.agent_id,
         input: {
           name: name.trim() || undefined,
           role,
-          playbook_id: playbookId,
-          additional_playbook_ids: withoutMain(additionalIds, playbookId),
-          max_position_pct: num(maxPosition),
-          max_gross_pct: num(maxGross),
-          max_daily_loss_pct: num(maxDailyLoss),
-          max_trades_per_day: num(maxTrades),
         },
       },
       {
@@ -194,83 +145,6 @@ export function EditAgentDialog({
                 placeholder={roles.isPending ? "加载中…" : "选择角色"}
               />
             </div>
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <Label>打法</Label>
-                <div className="flex items-center gap-3">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="link"
-                    className="h-auto px-0"
-                    onClick={() => {
-                      setPlaybookId(null);
-                      setAdditionalIds([]);
-                    }}
-                    disabled={selectedIds.length === 0}
-                  >
-                    清空
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="link"
-                    className="h-auto px-0"
-                    onClick={() => setPlaybookCreateOpen(true)}
-                  >
-                    新建打法
-                  </Button>
-                </div>
-              </div>
-              <PlaybookMultiSelect
-                choices={playbookChoices}
-                mainId={playbookId}
-                selectedIds={selectedIds}
-                onMainChange={setPlaybookId}
-                onSelectedChange={(ids) =>
-                  setAdditionalIds(withoutMain(ids, playbookId))
-                }
-              />
-            </div>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Label htmlFor="edit-position">单票上限（0–1）</Label>
-                <Input
-                  id="edit-position"
-                  value={maxPosition}
-                  onChange={(event) => setMaxPosition(event.target.value)}
-                  inputMode="decimal"
-                  aria-invalid={positionExceedsGross}
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="edit-gross">总仓上限（0–1）</Label>
-                <Input
-                  id="edit-gross"
-                  value={maxGross}
-                  onChange={(event) => setMaxGross(event.target.value)}
-                  inputMode="decimal"
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="edit-daily-loss">日亏熔断（0–1）</Label>
-                <Input
-                  id="edit-daily-loss"
-                  value={maxDailyLoss}
-                  onChange={(event) => setMaxDailyLoss(event.target.value)}
-                  inputMode="decimal"
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="edit-trades">每日最大笔数</Label>
-                <Input
-                  id="edit-trades"
-                  value={maxTrades}
-                  onChange={(event) => setMaxTrades(event.target.value)}
-                  inputMode="numeric"
-                />
-              </div>
-            </div>
             <ErrorLine error={mutation.error} />
             {receipt ? (
               <Alert>
@@ -287,12 +161,6 @@ export function EditAgentDialog({
               onClick={() => {
                 setName(agent.name);
                 setRole(agent.role);
-                setPlaybookId(agent.playbook_id ?? null);
-                setAdditionalIds(agent.additional_playbook_ids ?? []);
-                setMaxPosition(String(agent.mandate.max_position_pct));
-                setMaxGross(String(agent.mandate.max_gross_pct));
-                setMaxDailyLoss(String(agent.mandate.max_daily_loss_pct));
-                setMaxTrades(String(agent.mandate.max_trades_per_day));
                 setReceipt(null);
               }}
             >
@@ -300,7 +168,7 @@ export function EditAgentDialog({
             </Button>
             <Button
               onClick={receipt ? () => onOpenChange(false) : submit}
-              disabled={mutation.isPending || !name.trim() || positionExceedsGross}
+              disabled={mutation.isPending || !name.trim()}
             >
               {mutation.isPending ? "保存中…" : receipt ? "完成" : "保存"}
             </Button>
@@ -314,18 +182,6 @@ export function EditAgentDialog({
         onCreated={async (created) => {
           await roles.refetch();
           setRole(created);
-        }}
-      />
-      <PlaybookCreateDialog
-        open={playbookCreateOpen}
-        onOpenChange={setPlaybookCreateOpen}
-        onCreated={async (created) => {
-          await playbooks.refetch();
-          const createdId = created.id;
-          if (createdId == null) return;
-          setAdditionalIds((current) =>
-            current.includes(createdId) ? current : [...current, createdId],
-          );
         }}
       />
     </>

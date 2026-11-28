@@ -130,6 +130,12 @@ class EventStorePort(Protocol):
 
     async def upsert_policy(self, policy: WakePolicyRecord) -> WakePolicyRecord: ...
 
+    async def record_subscription_skips(self, event_id: int, reasons: Mapping[int, str]) -> None:
+        """记录已匹配且属于该 agent 的事件，和未单独唤醒的原因。"""
+
+    async def has_recent_wake(self, agent_id: int, event_type: str, since: datetime) -> bool:
+        """串行检查同一订阅的最近入队时间，锁持续到发布事务提交。"""
+
     # -- 唤醒队列 ---------------------------------------------------------
 
     async def has_pending_wake(self, agent_id: int, event_type: str) -> bool:
@@ -156,6 +162,23 @@ class EventStorePort(Protocol):
         """入队；同一事件对同一 agent 只入一次（唯一键兜底）。"""
 
     async def count_wakes_since(self, agent_id: int, since: datetime) -> int: ...
+
+    async def attach_ready_market_event(
+        self, agent_id: int, event: EventRecord, due: datetime, priority: int,
+    ) -> tuple[bool, bool]:
+        """Return (listener accepts individual receipts, attached to an existing wake)."""
+        ...
+
+    async def append_to_news_batch(
+        self, agent_id: int, event_id: int, due: datetime,
+    ) -> bool:
+        """锁住订阅，将事件并入同窗、尚未认领的批次。没有批次时持锁至新建或放弃。"""
+
+    async def enqueue_news_batch(
+        self, *, event_id: int, agent_id: int, priority: int, run_after: datetime,
+    ) -> bool: ...
+
+    async def news_batch_events(self, wake_id: int) -> list[EventRecord]: ...
 
     async def sum_tokens_since(self, agent_id: int, since: datetime) -> int:
         """`since` 之后这个 agent 计入预算的 token 总数（`run_record.token_billed` 求和）。
@@ -197,8 +220,11 @@ class EventStorePort(Protocol):
         *,
         agent_id: int | None = None,
         status: str | None = None,
+        ready_at: datetime | None = None,
         limit: int = 50,
     ) -> list[WakeItem]: ...
+
+    async def lock_wake(self, wake_id: int) -> WakeItem | None: ...
 
     async def get_wake(self, wake_id: int) -> WakeItem | None: ...
 

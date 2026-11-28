@@ -12,7 +12,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.identity.api.deps import UserDep
 from app.identity.application.users import ListMyAgents
@@ -22,7 +22,7 @@ from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import NotFound
+from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.trading.application.binding import (
     BindAccount,
@@ -31,6 +31,7 @@ from app.trading.application.binding import (
     UnbindAccount,
 )
 from app.trading.application.portfolio import _quote_map
+from app.trading.domain.account_rules import MANDATE_FIELDS, update_account_rules
 
 router = APIRouter(
     prefix="/api/v1", tags=["trading"],
@@ -68,6 +69,19 @@ class RenameAccountBody(BaseModel):
     name: str = Field(..., min_length=1, max_length=32)
 
 
+class MyAccountRulesBody(BaseModel):
+    """用户自有股票账户的执行边界；mandate 是硬风控，打法列表是允许使用的白名单。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_position_pct: Decimal | None = Field(None, gt=0, le=1)
+    max_gross_pct: Decimal | None = Field(None, gt=0, le=1)
+    max_daily_loss_pct: Decimal | None = Field(None, gt=0, le=1)
+    max_trades_per_day: int | None = Field(None, ge=0, le=1000)
+    allowed_boards: list[str] | None = None
+    allowed_playbooks: list[str] | None = None
+
+
 class BindBody(BaseModel):
     account_id: int = Field(..., ge=1)
     is_default: bool = False
@@ -96,8 +110,8 @@ async def _owned_agent(session, user, agent_id: int) -> Agent:
     raise NotFound("agent 不存在", code="agent.not_owned")
 
 
-async def _owned_account(repo, session, user, account_id: int):
-    account = await repo.get_account(account_id)
+async def _owned_account(repo, session, user, account_id: int, *, for_update: bool = False):
+    account = await repo.get_account(account_id, for_update=for_update)
     if account is None or account.principal_id not in await _my_principals(session, user):
         # 与「不存在」同码：不暴露别人账户是否存在
         raise NotFound("账户不存在", code="account.not_found")
@@ -287,8 +301,54 @@ async def my_account_detail(user: UserDep, request: Request, account_id: int):
     )
 
 
+@router.patch("/my/accounts/{account_id}/rules")
+async def update_my_account_rules(
+    user: UserDep, request: Request, account_id: int, body: MyAccountRulesBody
+):
+    """更新用户自有账户的实际交易约束（下单立即读取此账户 rules）。"""
+    if not body.model_dump(exclude_none=True):
+        raise InvalidArgument("没有要更新的账户规则", code="account.no_rules_change")
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        account = await _owned_account(repo, repo.session, user, account_id, for_update=True)
+        if account.archived:
+            raise InvalidArgument("已归档账户不可修改交易规则", code="account.archived")
+        if account.source == "contest" or account.contest_id is not None:
+            raise InvalidArgument("比赛账户的交易规则由赛制指定", code="account.contest_rules")
+        before = account.rules.to_payload()
+        mandate = {
+            name: getattr(body, name)
+            for name in MANDATE_FIELDS
+            if getattr(body, name) is not None
+        }
+        account.rules = update_account_rules(
+            account.rules,
+            mandate=mandate or None,
+            allowed_boards=body.allowed_boards,
+            allowed_playbooks=body.allowed_playbooks,
+        )
+        if account.rules.mandate.max_position_pct > account.rules.mandate.max_gross_pct:
+            raise InvalidArgument("单票上限不能高于总仓上限", code="account.bad_mandate")
+        await repo.save_account(account)
+        await audit_record(
+            repo.session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=str(user.user.id),
+                action="account.rules.update",
+                subject_type="account",
+                subject_id=str(account_id),
+                result="success",
+                detail={"before": before, "after": account.rules.to_payload()},
+            ),
+        )
+        await repo.commit()
+        bindings = await repo.list_bindings_by_account(account_id)
+    return api_ok(_account_payload(account, bound_agent_ids=[b.agent_id for b in bindings]))
+
+
 # 账户的开通 / 改名 / 归档 / 删除统一在管理后台（`admin_account_routes.py`）。
-# 用户侧只读：GET /my/accounts 与 GET /my/accounts/{id}。
+# 用户侧只允许修改自己拥有账户的交易规则；资金与账户生命周期操作仍由后台管理。
 
 # ----------------------------------------------------------- agent ↔ 账户绑定
 

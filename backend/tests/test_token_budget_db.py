@@ -52,6 +52,7 @@ class LiveSchema:
         from app.core.config import settings
         from app.shared.events.infrastructure.models import (
             Event,
+            NewsBatchEvent,
             WakeQueue,
         )
         from app.shared.events.infrastructure.models import (
@@ -77,6 +78,7 @@ class LiveSchema:
                         Event.__table__,
                         RunRecordRow.__table__,
                         WakeQueue.__table__,
+                        NewsBatchEvent.__table__,
                     ],
                 )
             )

@@ -650,6 +650,7 @@ function RunsTab({ agentId }: { agentId: number }) {
               <TableCell title={run.state}>{labelOf(RUN_STATE_LABEL, run.state)}</TableCell>
               <TableCell title={run.outcome ?? undefined}>
                 {run.outcome ? labelOf(WAKE_OUTCOME_LABEL, run.outcome) : "—"}
+                {run.batch_outcomes && <div className="text-xs text-muted-foreground">同批 {Object.values(run.batch_outcomes).reduce((sum, n) => sum + n, 0)} 条</div>}
               </TableCell>
               <TableCell className="text-muted-foreground" title={run.origin}>
                 {formatOrigin(run.origin)}
@@ -678,6 +679,8 @@ function RunsTab({ agentId }: { agentId: number }) {
               {selected.event_type ? <span className="ml-2 font-mono text-xs text-muted-foreground">{selected.event_type}</span> : null}
             </RecordField>
             <RecordField label="结果">{selected.outcome ? labelOf(WAKE_OUTCOME_LABEL, selected.outcome) : "—"}</RecordField>
+            {selected.batch_outcomes && <RecordField label="本批累计">{Object.entries(selected.batch_outcomes).map(([k, n]) =>
+              `${k === "pending" ? "待确认" : k === "expired" ? "行情已过期" : labelOf(WAKE_OUTCOME_LABEL, k)} ${n} 条`).join(" · ")}</RecordField>}
             <RecordField label="来源">{formatOrigin(selected.origin)}</RecordField>
             <RecordField label="授权">{labelOf(ACCESS_LEVEL_LABEL, selected.access)}</RecordField>
             <RecordField label="会话" mono>{selected.session_id || "—"}</RecordField>

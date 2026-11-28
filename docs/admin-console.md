@@ -159,14 +159,14 @@ POST /api/v1/admin/auth/login  {username, password}
 | 功能 | 说明 |
 |---|---|
 | Agent 列表 | 名称 / 角色 / 打法 / 归属用户 / 存活（online/idle/offline）/ auto_level / 总资产 / 今日盈亏 / 最后唤醒 / 未处理事件数（含死信）/ 在赛；按名称或角色搜索、按存活筛选 |
-| 详情 · 概览 | 归属、角色、打法、执行端（engine + 绑定时间）、资金（现金 / 市值 / 总资产 / 今日盈亏 / 缺价只数）、mandate 四项上限、唤醒订阅 |
-| 详情 · 风控 | mandate 四项编辑：比例按百分数输入（`0.2` 显示 `20`），`max_position_pct <= max_gross_pct` 交叉校验，保存后重取详情 |
+| 详情 · 概览 | 归属、角色、执行端（engine + 绑定时间）、资金（现金 / 市值 / 总资产 / 今日盈亏 / 缺价只数）、唤醒订阅；账户链接进入各自执行边界配置 |
+| 详情 · 风控 | Agent 不编辑仓位 mandate；真实执行边界在股票账户详情中配置，用户侧 `PATCH /my/accounts/{id}/rules` 保存并立即进入下单硬校验 |
 | 详情 · 凭据 | 该 agent principal 名下 apikey：名称 / 状态 / 最后使用 / 创建时间 + 逐把吊销（已吊销置灰）；库里只有 sha256，**无明文可查看** |
 | 详情 · 运行账 | `run_record` 分页：触发事件类型、状态、结果、来源、权限档（full/held）、耗词、起止日期时间；通过 `session_id=wake:{id}` 关联 `wake_queue` 与原事件 |
 | 详情 · 记忆 | desk（立场 / 自选 / 未决问题 / 约束）、未完成 agenda、最近 note（信心）、未结束 plan 只读浏览 |
 | 详情 · 审计 | 该 agent 的 `audit_log` 流水（`subject_type='agent'`） |
 | 详情 · Prompt | 只读审计：轮次列表（时间 / 变体 / 会话 / 来源 / 字数 / 组装）→ 详情（完整正文 + 分段表 + 会话事实）→ 两轮 diff。契约见 `prompt-management.md` §8–§10 与 `api-reference.md` 的 admin prompts 四端点 |
-| 绑定角色 / 打法 | 行内「绑定」按钮开弹窗：角色按 tags 分组下拉（数据来自 `GET /strategy/roles`），打法下拉（`GET /strategy/playbooks`，按 id 映射成名字），选角色时显示该角色 `brief.persona` 前 80 字 |
+| 编辑 Agent | 仅编辑名字与角色；角色用于 agent 的决策人设。仓位边界、日亏和允许打法在账户级配置；角色中的 mandate / allowed_playbooks 仅作为开户模板或决策提示，不替代账户门禁 |
 | 暂停 / 恢复 / 停用 | 行内状态菜单（`DropdownMenu`）：`active ↔ paused` 可逆，`→ disabled` 需二次确认且不可逆；`disabled` 行的菜单置灰。列表中非 `active` 的行显示状态徽章（绿 / 黄 / 红） |
 
 - **绑定口径**：`agent.role` 存角色**名**（`strategy.role.name`）、`agent.playbook_id` 存打法 **id**，两列都没有外键——所以写入时必须回查存在性：角色名查不到 409 `agent.role_not_found`、打法 id 查不到 409 `agent.playbook_not_found`。`role` 是 NOT NULL，**不能清空**（只改不删）；`playbook_id: null` 表示解绑，允许。字段不传 = 不动，看的是 pydantic `model_fields_set`，不是 `is None`。

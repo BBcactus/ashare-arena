@@ -29,11 +29,12 @@ from app.shared.events.domain.models import (
     WakePolicyRecord,
 )
 from app.shared.kernel.time import CN_TZ
+from tests.support_events import RecordingSubscriptionSkips
 
 NOW = datetime(2026, 11, 23, 10, 30, 0, tzinfo=CN_TZ)
 
 
-class FakeStore:
+class FakeStore(RecordingSubscriptionSkips):
     """只实现 `PublishEvent` 这条路径需要的事件流 + 唤醒队列语义。"""
 
     def __init__(self) -> None:

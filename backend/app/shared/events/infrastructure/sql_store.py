@@ -8,7 +8,8 @@
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
@@ -27,6 +28,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
@@ -43,8 +45,11 @@ from app.shared.events.domain.models import (
 )
 from app.shared.events.domain.usage import TokenUsage, UsageSummary
 from app.shared.events.domain.visibility import visible_to_agent
+from app.shared.events.infrastructure.batch_delivery import expire_quotes, freeze_members
 from app.shared.events.infrastructure.models import (
     Event,
+    NewsBatchEvent,
+    SubscriptionSkip,
     WakePolicy,
     WakeQueue,
 )
@@ -92,6 +97,7 @@ def _wake(row: WakeQueue) -> WakeItem:
         attempts=int(row.attempts),
         run_after=row.run_after,
         claimed_at=row.claimed_at,
+        item_receipts=row.item_receipts,
         created_at=row.created_at,
     )
 
@@ -230,7 +236,11 @@ def _admin_event_where(
         conditions.append(Event.severity.in_(list(severities)))
     if agent_id is not None:
         conditions.append(
-            Event.id.in_(select(WakeQueue.event_id).where(WakeQueue.agent_id == agent_id))
+            Event.id.in_(
+                select(WakeQueue.event_id).where(WakeQueue.agent_id == agent_id).union_all(
+                    select(NewsBatchEvent.event_id).where(NewsBatchEvent.agent_id == agent_id)
+                )
+            )
         )
     if trace_id:
         conditions.append(Event.trace_id == trace_id)
@@ -278,8 +288,9 @@ def _reapable_runs_stmt(*, grace_before: datetime, hard_cap_before: datetime) ->
 
 
 class SqlEventStore:
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(self, session: AsyncSession, *, event_receipts: bool = False) -> None:
         self.session = session
+        self.event_receipts = event_receipts
 
     async def commit(self) -> None:
         await self.session.commit()
@@ -443,6 +454,12 @@ class SqlEventStore:
         return total, [_event(r) for r in rows]
 
     # ------------------------------------------------------------------ 订阅
+    async def lock_subscription_edit(self, agent_id: int) -> None:
+        # 首次订阅还没有行可以 FOR UPDATE。所有订阅编辑入口共用同一事务锁。
+        await self.session.execute(select(func.pg_advisory_xact_lock(
+            func.hashtextextended(f"subscription-edit:{agent_id}", 0)
+        )))
+
     async def list_policies(
         self, *, agent_ids: Sequence[int] | None = None
     ) -> list[WakePolicyRecord]:
@@ -478,6 +495,141 @@ class SqlEventStore:
 
     # ------------------------------------------------------------------ 队列
 
+    async def attach_ready_market_event(
+        self, agent_id: int, event: EventRecord, due: datetime, priority: int,
+    ) -> tuple[bool, bool]:
+        capabilities = await self.session.scalar(select(_BRIDGE_CHANNEL.c.capabilities).where(
+            _BRIDGE_CHANNEL.c.agent_id == agent_id, _BRIDGE_CHANNEL.c.kind == "listener"
+        ).order_by(_BRIDGE_CHANNEL.c.id.desc()).limit(1))
+        if "event_receipts" not in (capabilities or []):
+            return False, False
+        # Lock the same policy row as the news producer before reserving the last daily slot.
+        await self.session.execute(select(WakePolicy.agent_id).where(WakePolicy.agent_id == agent_id).with_for_update())
+        scope = Event.payload["account_id"].astext
+        account = event.payload.get("account_id")
+        wake = await self.session.scalar(select(WakeQueue).join(Event, Event.id == WakeQueue.event_id).where(
+            WakeQueue.agent_id == agent_id, WakeQueue.status == "queued", WakeQueue.attempts == 0,
+            WakeQueue.claimed_at.is_(None), WakeQueue.run_after <= due,
+            Event.origin.in_(("scheduler", "rule")), Event.severity > 0, Event.payload["room_id"].astext.is_(None),
+            func.split_part(Event.type, ".", 1).in_(("market", "trading", "risk")),
+            scope.is_(None) if account is None else scope == str(account),
+        ).order_by(WakeQueue.priority, WakeQueue.id).limit(1).with_for_update(of=WakeQueue))
+        if wake is None:
+            return True, False
+        await self.session.execute(pg_insert(NewsBatchEvent).values(
+            wake_id=wake.id, agent_id=agent_id, event_id=wake.event_id).on_conflict_do_nothing())
+        await self._add_news_member(wake.id, agent_id, event.id)
+        wake.priority = min(priority, wake.priority)
+        wake.item_receipts = True
+        await self.session.flush()
+        return True, True
+
+    async def append_to_news_batch(self, agent_id: int, event_id: int, due: datetime) -> bool:
+        # 两个发布者不能各自创建同一窗口的首条唤醒；认领与追加则通过队列行锁互斥。
+        await self.session.execute(
+            select(WakePolicy.agent_id).where(WakePolicy.agent_id == agent_id).with_for_update()
+        )
+        wake_id = await self.session.scalar(
+            select(WakeQueue.id)
+            .join(NewsBatchEvent, and_(
+                NewsBatchEvent.wake_id == WakeQueue.id, NewsBatchEvent.event_id == WakeQueue.event_id,
+            ))
+            .join(Event, Event.id == WakeQueue.event_id)
+            .where(Event.type == "market.news_flash", WakeQueue.agent_id == agent_id, WakeQueue.run_after == due,
+                   WakeQueue.status == "queued", WakeQueue.claimed_at.is_(None), WakeQueue.attempts == 0)
+            .order_by(WakeQueue.id).limit(1).with_for_update(of=WakeQueue)
+        )
+        if wake_id is None:
+            return False
+        await self._add_news_member(wake_id, agent_id, event_id)
+        return True
+
+    async def _add_news_member(self, wake_id: int, agent_id: int, event_id: int) -> None:
+        await self.session.execute(pg_insert(NewsBatchEvent).values(
+            wake_id=wake_id, agent_id=agent_id, event_id=event_id,
+        ))
+
+    async def news_batch_events(self, wake_id: int) -> list[EventRecord]:
+        rows = await self.session.scalars(
+            select(Event).join(NewsBatchEvent, NewsBatchEvent.event_id == Event.id)
+            .where(NewsBatchEvent.wake_id == wake_id, NewsBatchEvent.outcome.is_(None)).order_by(Event.as_of, Event.id)
+        )
+        return [_event(row) for row in rows]
+
+    async def event_receipts_for(self, agent_id: int, events: Sequence[int]) -> dict[int, dict]:
+        rows = await self.session.execute(select(NewsBatchEvent.event_id, NewsBatchEvent.outcome,
+            NewsBatchEvent.summary).where(NewsBatchEvent.agent_id == agent_id, NewsBatchEvent.event_id.in_(events)))
+        return {eid: {"outcome": outcome, "summary": summary} for eid, outcome, summary in rows if outcome}
+
+    async def completed_news_ids(self, session_id: str, agent_id: int) -> list[int]:
+        prefix, _, value = session_id.partition(":")
+        if prefix != "wake" or not value.isascii() or not value.isdecimal():
+            return []
+        ids = await self.session.scalars(
+            select(NewsBatchEvent.event_id).join(WakeQueue, WakeQueue.id == NewsBatchEvent.wake_id)
+            .where(NewsBatchEvent.wake_id == int(value), NewsBatchEvent.agent_id == agent_id,
+                   WakeQueue.status == "done", NewsBatchEvent.outcome.is_distinct_from("expired"))
+            .order_by(NewsBatchEvent.event_id)
+        )
+        return list(ids)
+
+    async def record_subscription_skips(self, event_id: int, reasons: Mapping[int, str]) -> None:
+        await self.session.execute(
+            pg_insert(SubscriptionSkip).values([
+                {"agent_id": agent_id, "event_id": event_id, "reason": reason}
+                for agent_id, reason in reasons.items()
+            ]).on_conflict_do_nothing()
+        )
+
+    async def has_recent_wake(self, agent_id: int, event_type: str, since: datetime) -> bool:
+        await self.session.execute(
+            select(WakePolicy.agent_id).where(WakePolicy.agent_id == agent_id).with_for_update()
+        )
+        stmt = select(WakeQueue.id).join(Event, Event.id == WakeQueue.event_id).where(
+            WakeQueue.agent_id == agent_id, WakeQueue.created_at > since, Event.type == event_type
+        ).limit(1)
+        return (await self.session.scalar(stmt)) is not None
+
+    async def subscription_history(
+        self, agent_id: int, event_type: str, *, before_id: int | None, limit: int,
+        delivery: str = "all",
+    ) -> list[tuple[EventRecord, WakeItem | None, str | None, int]]:
+        # 只读实际的匹配凭据。旧唤醒、人工重放也可回查；重放后的队列状态优先于跳过记录。
+        stmt = (
+            select(Event, WakeQueue, SubscriptionSkip.reason, NewsBatchEvent.wake_id)
+            .outerjoin(NewsBatchEvent, and_(
+                NewsBatchEvent.event_id == Event.id, NewsBatchEvent.agent_id == agent_id,
+            ))
+            .outerjoin(WakeQueue, and_(
+                WakeQueue.agent_id == agent_id,
+                or_(WakeQueue.id == NewsBatchEvent.wake_id, WakeQueue.event_id == Event.id),
+            ))
+            .outerjoin(SubscriptionSkip, and_(
+                SubscriptionSkip.event_id == Event.id, SubscriptionSkip.agent_id == agent_id
+            ))
+            .where(Event.type == event_type, or_(WakeQueue.id.is_not(None), SubscriptionSkip.reason.is_not(None)))
+            .order_by(Event.id.desc()).limit(limit)
+        )
+        if before_id is not None:
+            stmt = stmt.where(Event.id < before_id)
+        if delivery == "queued":
+            stmt = stmt.where(WakeQueue.id.is_not(None))
+        elif delivery == "skipped":
+            stmt = stmt.where(WakeQueue.id.is_(None))
+        rows = (await self.session.execute(stmt)).all()
+        batch_ids = {batch_id for _, _, _, batch_id in rows if batch_id is not None}
+        sizes = {}
+        if batch_ids:
+            counts = await self.session.execute(
+                select(NewsBatchEvent.wake_id, func.count()).where(NewsBatchEvent.wake_id.in_(batch_ids))
+                .group_by(NewsBatchEvent.wake_id)
+            )
+            sizes = {wake_id: count for wake_id, count in counts}
+        return [
+            (_event(event), _wake(wake) if wake else None, reason, sizes.get(batch_id, 0))
+            for event, wake, reason, batch_id in rows
+        ]
+
     async def has_pending_wake(self, agent_id: int, event_type: str) -> bool:
         stmt = (
             select(WakeQueue.id)
@@ -506,14 +658,14 @@ class SqlEventStore:
         )
         return (await self.session.execute(stmt)).first() is not None
 
-    async def enqueue_wake(
+    async def _insert_wake(
         self,
         *,
         event_id: int,
         agent_id: int,
         priority: int,
         run_after: datetime | None = None,
-    ) -> bool:
+    ) -> int | None:
         stmt = (
             pg_insert(WakeQueue)
             .values(
@@ -527,7 +679,25 @@ class SqlEventStore:
             .on_conflict_do_nothing(index_elements=[WakeQueue.event_id, WakeQueue.agent_id])
             .returning(WakeQueue.id)
         )
-        return (await self.session.execute(stmt)).scalar_one_or_none() is not None
+        return await self.session.scalar(stmt)
+
+    async def enqueue_wake(
+        self, *, event_id: int, agent_id: int, priority: int, run_after: datetime | None = None,
+    ) -> bool:
+        wake_id = await self._insert_wake(
+            event_id=event_id, agent_id=agent_id, priority=priority, run_after=run_after,
+        )
+        return wake_id is not None
+
+    async def enqueue_news_batch(
+        self, *, event_id: int, agent_id: int, priority: int, run_after: datetime,
+    ) -> bool:
+        wake_id = await self._insert_wake(
+            event_id=event_id, agent_id=agent_id, priority=priority, run_after=run_after,
+        )
+        if wake_id is not None:
+            await self._add_news_member(wake_id, agent_id, event_id)
+        return wake_id is not None
 
     async def count_wakes_since(self, agent_id: int, since: datetime) -> int:
         stmt = (
@@ -579,22 +749,47 @@ class SqlEventStore:
     async def claim_wakes(
         self, *, limit: int, now: datetime, agent_id: int | None = None
     ) -> list[WakeItem]:
-        # 子查询 + SKIP LOCKED：并发 worker 各拿各的，不互相等锁
+        # listener 的认领总是按 Agent。将同一 Agent 的并发认领事务串行化，
+        # 这样第二个 listener 检查 active 时能看到第一个已经打开的 run。
+        if agent_id is not None:
+            await advisory_lock(self.session, agent_id)
+            await expire_quotes(self.session, agent_id, now)
+        active = aliased(WakeQueue)
+        busy = exists(select(active.id).where(
+            active.agent_id == WakeQueue.agent_id, active.status.in_(("claimed", "running"))
+        ))
+        news = exists(select(NewsBatchEvent.event_id).where(NewsBatchEvent.wake_id == WakeQueue.id))
+        urgent = exists(select(Event.id).where(Event.id == WakeQueue.event_id, Event.severity == 0))
         inner = (
-            select(WakeQueue.id)
+            select(WakeQueue.id, WakeQueue.agent_id, news.label("news"))
             .where(
                 WakeQueue.status == "queued",
                 (WakeQueue.run_after.is_(None)) | (WakeQueue.run_after <= now),
+                or_(~news, ~busy) if not self.event_receipts else ~busy,
+                True if self.event_receipts else WakeQueue.item_receipts.is_(False),
             )
-            .order_by(WakeQueue.priority, WakeQueue.created_at)
+            .order_by(urgent.desc(), WakeQueue.priority, WakeQueue.created_at, WakeQueue.id)
             .limit(limit)
             .with_for_update(skip_locked=True)
         )
         if agent_id is not None:
             inner = inner.where(WakeQueue.agent_id == agent_id)
-        ids = list((await self.session.execute(inner)).scalars())
+        ids: list[int] = []
+        selected_agents: set[int] = set()
+        selected_news: set[int] = set()
+        for row in await self.session.execute(inner):
+            if row.agent_id in selected_news or (row.news and row.agent_id in selected_agents):
+                continue
+            ids.append(row.id)
+            selected_agents.add(row.agent_id)
+            if row.news:
+                selected_news.add(row.agent_id)
         if not ids:
             return []
+        if self.event_receipts and agent_id is not None:
+            ids = ids[:1]
+            if not await freeze_members(self.session, ids[0], now):
+                return []
         stmt = (
             update(WakeQueue)
             .where(WakeQueue.id.in_(ids))
@@ -626,6 +821,7 @@ class SqlEventStore:
         *,
         agent_id: int | None = None,
         status: str | None = None,
+        ready_at: datetime | None = None,
         limit: int = 50,
     ) -> list[WakeItem]:
         stmt = select(WakeQueue).order_by(WakeQueue.id.desc())
@@ -633,6 +829,8 @@ class SqlEventStore:
             stmt = stmt.where(WakeQueue.agent_id == agent_id)
         if status is not None:
             stmt = stmt.where(WakeQueue.status == status)
+        if ready_at is not None:
+            stmt = stmt.where(or_(WakeQueue.run_after.is_(None), WakeQueue.run_after <= ready_at))
         rows = (await self.session.execute(stmt.limit(limit))).scalars()
         return [_wake(r) for r in rows]
 
@@ -640,21 +838,23 @@ class SqlEventStore:
         row = await self.session.get(WakeQueue, wake_id)
         return _wake(row) if row is not None else None
 
+    async def lock_wake(self, wake_id: int) -> WakeItem | None:
+        row = await self.session.get(WakeQueue, wake_id, with_for_update=True, populate_existing=True)
+        return _wake(row) if row is not None else None
+
     async def list_wakes_for_event(self, event_id: int) -> list[WakeItem]:
-        stmt = (
-            select(WakeQueue)
-            .where(WakeQueue.event_id == event_id)
-            .order_by(WakeQueue.priority, WakeQueue.id)
-        )
-        rows = (await self.session.execute(stmt)).scalars()
-        return [_wake(r) for r in rows]
+        return await self.list_wakes_for_events([event_id])
 
     async def list_wakes_for_events(self, event_ids: Sequence[int]) -> list[WakeItem]:
         if not event_ids:
             return []
-        stmt = select(WakeQueue).where(WakeQueue.event_id.in_(list(event_ids)))
-        rows = (await self.session.execute(stmt)).scalars()
-        return [_wake(r) for r in rows]
+        stmt = (
+            select(WakeQueue, Event.id).select_from(Event)
+            .outerjoin(NewsBatchEvent, NewsBatchEvent.event_id == Event.id)
+            .join(WakeQueue, or_(WakeQueue.event_id == Event.id, WakeQueue.id == NewsBatchEvent.wake_id))
+            .where(Event.id.in_(event_ids)).distinct().order_by(WakeQueue.priority, WakeQueue.id)
+        )
+        return [replace(_wake(row), event_id=event_id) for row, event_id in await self.session.execute(stmt)]
 
     async def list_dead_letters(
         self, *, limit: int = 50, offset: int = 0

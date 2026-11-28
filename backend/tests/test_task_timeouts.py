@@ -93,6 +93,9 @@ class FakeRunStore:
                 result.append(run)
         return result
 
+    async def lock_wake(self, wake_id: int) -> WakeItem | None:
+        return await self.get_wake(wake_id)
+
     async def get_wake(self, wake_id: int) -> WakeItem | None:
         return self.wakes.get(wake_id)
 

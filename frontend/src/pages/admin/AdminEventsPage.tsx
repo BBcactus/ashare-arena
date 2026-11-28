@@ -493,6 +493,7 @@ function EventDetail({
             <DialogDescription>
               按当前订阅重新投递：已有唤醒项复位为排队（含已完成、死信），没有的新建。
               不会新建事件，也不会改 payload。
+              {event.type === "market.news_flash" && "资讯按原批次重放；排队中或执行中的批次继续原投递。"}
             </DialogDescription>
           </DialogHeader>
           {replay.error ? (

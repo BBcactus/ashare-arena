@@ -1,8 +1,12 @@
-import { Activity, CircleHelp, Megaphone, Plus } from "lucide-react";
+import { useLayoutEffect, useRef, useState } from "react";
+import { Activity, CircleHelp, Ellipsis, Megaphone, Plus, Users } from "lucide-react";
 
 import { AgentAvatar } from "@/components/chat/agent-avatar";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem,
+} from "@/components/ui/dropdown-menu";
 import {
   Tooltip,
   TooltipContent,
@@ -21,7 +25,6 @@ export interface IdentityRailProps {
   /** 右活动栏是否展开（三横开关的按下态） */
   activityOpen?: boolean;
   onToggleActivity?: () => void;
-  compact?: boolean;
 }
 
 function initials(name: string): string {
@@ -30,39 +33,15 @@ function initials(name: string): string {
   return trimmed.slice(0, 2).toUpperCase();
 }
 
-function RailButton({
-  active,
-  label,
-  onClick,
-  children,
-}: {
-  active?: boolean;
-  label: string;
-  onClick?: () => void;
-  children: React.ReactNode;
-}) {
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <button
-          type="button"
-          aria-label={label}
-          onClick={onClick}
-          className={cn(
-            "group relative flex size-10 items-center justify-center rounded-xl transition-colors",
-            "hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-            active && "bg-accent",
-          )}
-        >
-          {active ? (
-            <span className="absolute -left-2 top-1/2 h-6 w-[3px] -translate-y-1/2 rounded-r bg-primary" />
-          ) : null}
-          {children}
-        </button>
-      </TooltipTrigger>
-      <TooltipContent side="right">{label}</TooltipContent>
-    </Tooltip>
-  );
+function ConversationAvatar({ item }: { item: Conversation }) {
+  if (item.kind === "room") {
+    return <AgentAvatar name={item.title} icon={<Users className="size-4" />} unread={item.unread}
+      size="md" cornerBadge={item.memberCount} cornerBadgeLabel={`${item.memberCount} 个成员`} />;
+  }
+  // 同前缀名称（如 awu-alpha、awu-beta）用最后一段的首字区分。
+  const initial = item.title.split(/[-_\s]+/).filter(Boolean).pop()?.slice(0, 1).toUpperCase();
+  return <AgentAvatar name={item.title} icon={initial} online={item.online}
+    lost={item.listenerState === "lost"} unread={item.unread} size="md" />;
 }
 
 /** 最左身份栏（`docs/chat-ui.md` §3.1）：我 / 各 agent / 接入 / 大使·反馈。 */
@@ -74,65 +53,82 @@ export function IdentityRail({
   onConnectAgent,
   activityOpen = false,
   onToggleActivity,
-  compact = false,
 }: IdentityRailProps) {
-  const dmItems = conversations.filter((c) => c.kind === "dm");
+  const slots = useRef<HTMLDivElement>(null);
+  const [capacity, setCapacity] = useState(1);
+  useLayoutEffect(() => {
+    const element = slots.current;
+    if (!element) return;
+    const measure = () => {
+      const style = getComputedStyle(element);
+      const row = parseFloat(style.gridAutoRows);
+      const gap = parseFloat(style.rowGap);
+      setCapacity(Math.max(1, Math.floor((element.clientHeight + gap) / (row + gap))));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  const visibleCount = conversations.length > capacity ? capacity - 1 : conversations.length;
+  const visible = conversations.slice(0, visibleCount);
+  const activeItem = conversations.find(c => c.id === activeId);
+  if (visibleCount > 0 && activeItem && !visible.includes(activeItem)) {
+    visible[visibleCount - 1] = activeItem;
+  }
+  const visibleIds = new Set(visible.map(c => c.id));
+  const overflow = conversations.filter(c => !visibleIds.has(c.id));
+
   return (
-    <aside
-      className={cn(
-        "flex h-full shrink-0 flex-col items-center gap-2 border-r bg-muted/30 py-3",
-        compact ? "w-14" : "w-[72px]",
-      )}
-    >
-      <RailButton label={`我（${userName ?? "未登录"}）`} active={activeId === "me"}>
-        <Avatar className="size-9">
-          <AvatarFallback className="bg-primary/10 text-xs font-semibold text-primary">
-            {initials(userName ?? "我")}
-          </AvatarFallback>
-        </Avatar>
-      </RailButton>
+    <aside aria-label="会话快捷栏"
+      className="flex h-full w-14 shrink-0 flex-col items-center gap-2 overflow-y-auto border-r bg-muted/30 py-2 lg:w-[72px]">
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Avatar className="size-9 shrink-0" aria-label={`我（${userName ?? "未登录"}）`}>
+            <AvatarFallback className="bg-primary/10 text-xs font-semibold text-primary">
+              {initials(userName ?? "我")}
+            </AvatarFallback>
+          </Avatar>
+        </TooltipTrigger>
+        <TooltipContent side="right">{userName ?? "我"}</TooltipContent>
+      </Tooltip>
 
-      <div className="my-1 h-px w-8 bg-border" />
-
-      {/*
-        宽度必须撑满 + 留出内边距：`overflow-y-auto` 会把 overflow-x 算成 auto，
-        容器若只收缩到按钮宽度（40px），头像右上角的未读角标会被裁掉顶端与右沿。
-      */}
-      <div className="flex w-full min-h-0 flex-1 flex-col items-center gap-2 overflow-y-auto px-2 py-1.5">
-        {dmItems.map((conversation) => {
-          const item = conversation as Extract<Conversation, { kind: "dm" }>;
-          const active = activeId === item.id;
-          return (
-            <Tooltip key={item.id}>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  aria-label={item.title}
-                  onClick={() => onSelect(item.id)}
-                  className={cn(
-                    "group relative flex size-10 items-center justify-center rounded-xl transition-colors",
-                    "hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                    active && "bg-accent",
-                  )}
-                >
-                  {active ? (
-                    <span className="absolute -left-2 top-1/2 h-6 w-[3px] -translate-y-1/2 rounded-r bg-primary" />
-                  ) : null}
-                  <AgentAvatar
-                    name={item.title}
-                    online={item.online}
-                    unread={item.unread}
-                    size="md"
-                  />
-                </button>
-              </TooltipTrigger>
-              <TooltipContent side="right">
-                {item.title}
-                {item.engine ? ` · ${item.engine}` : " · 未绑定"}
-              </TooltipContent>
-            </Tooltip>
-          );
-        })}
+      <div className="h-px w-8 shrink-0 bg-border" />
+      <div ref={slots} className="grid min-h-10 w-full flex-1 auto-rows-[2.5rem] content-start justify-items-center gap-2">
+        {visible.map(item => (
+          <Tooltip key={item.id}>
+            <TooltipTrigger asChild>
+              <Button type="button" variant="ghost" size="icon" aria-label={item.title}
+                aria-current={activeId === item.id ? "true" : undefined} onClick={() => onSelect(item.id)}
+                className={cn("relative size-10 rounded-xl", activeId === item.id && "bg-accent")}>
+                {activeId === item.id && <span className="absolute -left-1.5 top-2 h-6 w-[3px] rounded-r bg-primary" />}
+                <ConversationAvatar item={item} />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="right">{item.title}{item.kind === "dm" && item.engine ? ` · ${item.engine}` : ""}</TooltipContent>
+          </Tooltip>
+        ))}
+        {overflow.length > 0 && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button type="button" size="icon" variant="ghost" className="size-10 rounded-xl"
+                aria-label={`更多会话（${overflow.length}）`} title="更多会话">
+                <Ellipsis />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent side="right" align="start" collisionPadding={8} aria-label="更多会话"
+              className="max-h-[min(22rem,var(--radix-dropdown-menu-content-available-height))] w-56 max-w-[calc(100vw-5rem)] overflow-y-auto overscroll-contain">
+              {overflow.map(item => (
+                <DropdownMenuItem key={item.id} textValue={item.title} onSelect={() => onSelect(item.id)}
+                  className={cn("gap-3 py-1.5", item.id === activeId && "bg-accent")}>
+                  <ConversationAvatar item={item} />
+                  <span className="truncate">{item.title}</span>
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
       </div>
 
       <div className="flex flex-col items-center gap-1">
@@ -176,7 +172,7 @@ export function IdentityRail({
               variant="ghost"
               size="icon"
               aria-label="大使计划"
-              className="size-9 rounded-xl"
+              className="size-9 rounded-xl [@media(max-height:540px)]:hidden"
               disabled
             >
               <Megaphone className="size-4" />
@@ -191,7 +187,7 @@ export function IdentityRail({
               variant="ghost"
               size="icon"
               aria-label="反馈"
-              className="size-9 rounded-xl"
+              className="size-9 rounded-xl [@media(max-height:540px)]:hidden"
               disabled
             >
               <CircleHelp className="size-4" />

@@ -14,6 +14,7 @@ import type {
   CreateAccountInput,
   MyAccount,
   MyOverview,
+  AccountRulesInput,
 } from "@/lib/account-types";
 
 const ACCOUNT_KEY = ["accounts"] as const;
@@ -49,6 +50,19 @@ export function useAccountDetail(accountId: number | null) {
     queryFn: () => apiGet<AccountDetail>(`/my/accounts/${accountId}`),
     enabled: accountId !== null && Number.isFinite(accountId),
     refetchInterval: 5_000,
+  });
+}
+
+export function useUpdateAccountRules(accountId: number) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: AccountRulesInput) =>
+      apiPatch<MyAccount>(`/my/accounts/${accountId}/rules`, input),
+    onSuccess: (account) => {
+      queryClient.setQueryData<AccountDetail>([...ACCOUNT_KEY, "detail", accountId],
+        (detail) => detail && { ...detail, rules: account.rules });
+      void queryClient.invalidateQueries({ queryKey: ACCOUNT_KEY });
+    },
   });
 }
 

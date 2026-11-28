@@ -39,6 +39,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.agent.listener.market_bulletin import batch_lines, market_lines
 from app.shared.events.domain.config_diff import CONFIG_FIELDS
 from app.shared.kernel.capabilities import CAP_ALL, can_trade
 from app.shared.kernel.trading_rules import MARKET_LABELS, Board
@@ -464,6 +465,7 @@ class WakeContext:
     access: str = "held"
     event_type: str = ""
     event_payload: dict[str, Any] = field(default_factory=dict)
+    event_receipts: bool = False
     mandate: dict[str, Any] = field(default_factory=dict)
     #: 平台唤醒会话每日自主下单上限（`agent.max_held_orders_per_day`；None=不知道，不写进 prompt）
     max_held_orders_per_day: int | None = None
@@ -1082,7 +1084,25 @@ def _directive_lines(ctx: WakeContext) -> list[str]:
     离线队列合并时 payload 里有 `directives`（>1 条）：按发送时间逐条列出，并明确要求
     一起回答。否则沿用旧格式（整段 payload 打出来），保持对存量唤醒的字节级兼容。
     """
-    directives = (ctx.event_payload or {}).get("directives")
+    payload = ctx.event_payload or {}
+    if ctx.event_receipts:
+        return batch_lines(payload)
+    if ctx.event_type == "market.minute":
+        return market_lines(payload.get("modules", {}))
+    if ctx.event_type == "market.news_flash" and isinstance(payload.get("events"), list):
+        news = payload["events"]
+        lines = [f"- 本批有 {len(news)} 条资讯。请一并研判，处理完本批后调用一次 `wake_done`。"]
+        for item in news:
+            if not isinstance(item, dict):
+                continue
+            lines.append(
+                f"  - #{item.get('event_id')} [{item.get('published_at')}] "
+                f"{item.get('source', '')} {item.get('title', '')}（{item.get('news_id', '')}）"
+            )
+            if item.get("summary"):
+                lines.append(f"    {item['summary']}")
+        return lines
+    directives = payload.get("directives")
     if isinstance(directives, list) and len(directives) > 1:
         lines = [
             (
@@ -1936,7 +1956,7 @@ def build_prompt_sections(
         sections.append(PromptSection("config", "## 当前配置", "agent.me", _config_lines(ctx)))
     if "closing" in wanted:
         sections.append(PromptSection("closing", "## 收尾（必须）", "static.prompt", CLOSING_RULES))
-    if "situation" in wanted:
+    if "situation" in wanted or ctx.event_receipts:
         sections.append(
             PromptSection(
                 "situation",
