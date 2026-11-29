@@ -288,6 +288,11 @@ class ListenerConfig:
     #: 客户端技能目录根（Claude Code 是 `~/.claude/skills`；包解到其下的 ashare-arena/）。
     #: 用 `ARENA_SKILL_DIR` 可指向别的客户端目录；测试也用它隔离，绝不碰真机目录。
     skills_dir: Path = field(default_factory=lambda: Path.home() / ".claude" / "skills")
+    #: 同时执行的唤醒轮上限（`docs/design/agent-concurrency.md` 阶段 1 的底座）。
+    #: **默认 1 = 严格串行，与改造前完全等价**：`_drain` 仍逐条 claim、逐条 await，
+    #: 这个值只在阶段 2 换成 TaskGroup 后才决定真正的并发度。环境变量
+    #: `ARENA_MAX_CONCURRENT_RUNS`，下限由 `Listener` 收敛到 1。
+    max_concurrent_runs: int = 1
 
     @property
     def preset(self) -> CliPreset:
@@ -520,9 +525,14 @@ class Listener:
         self._wake_signal = asyncio.Event()
         self._stop = asyncio.Event()
         self._locks: list[FileLock] = []
-        #: 正在跑一次唤醒：此时绝不换代码（同一轮前后半段逻辑不一致最难查）
-        self._busy = False
-        #: 本机正在跑的 run（run_id → 开始的 monotonic 秒）。心跳带上它，服务端据此
+        #: 同时执行的唤醒轮上限。阶段 1 的 `_drain` 仍是逐条认领、逐条 await，所以
+        #: 这里只是把配置收口（默认 1 与改造前等价）；真正用它放行并发的是阶段 2。
+        self._max_concurrent_runs = max(1, int(config.max_concurrent_runs))
+        #: 记忆读-改-写临界区：`_memory_index` 的「读 meta → 下发 → 写 meta → 建索引」
+        #: 与 `_flush_memory` 的「读 meta → 上传 → 写 meta」各自整段加锁。两轮若各读到
+        #: 同一版本再各自写回，后写会覆盖先写——`os.replace` 只防写半截，不防丢版本。
+        self._memory_lock = asyncio.Lock()
+        #: 正在跑的 run（run_id → 开始的 monotonic 秒）。心跳带上它，服务端据此
         #: 判活（`docs/agent-bridge.md` §5）：还在跑就一直新鲜，listener 死了自然过期。
         self._active_runs: dict[int, float] = {}
         #: 正在跑的 run 的累计 token（run_id → 本轮到目前的用量）。心跳带上它，
@@ -720,6 +730,14 @@ class Listener:
         if new_version:
             await self.client.say(f"skill 已更新到 v{new_version}")
 
+    @property
+    def _busy(self) -> bool:
+        """是否有一轮正在跑：自更新闸用（跑唤醒期间绝不换代码）。
+
+        原来是单值 bool；多 run 底座下「容器非空」即忙，语义与改造前一致。
+        """
+        return bool(self._active_runs)
+
     async def _maybe_auto_update(self, payload: dict | None) -> None:
         """空闲时把运行包换成服务端最新版，然后退出等待重启（见 updater 模块头）。"""
         if not payload or not self.config.auto_update or self._busy:
@@ -803,23 +821,42 @@ class Listener:
             for item in items:
                 if self._stop.is_set():
                     break
-                # 跑唤醒期间禁止自更新：codex/claude 正在改文件、下单，代码不能在脚下换
-                self._busy = True
                 run_id = self._tracked_run_id(item)
-                if run_id is not None:
-                    self._active_runs[run_id] = time.monotonic()
+                # 跑唤醒期间禁止自更新：codex/claude 正在改文件、下单，代码不能在脚下换
+                self._begin_run(run_id)
                 try:
                     await self._run_session(item)
                 finally:
                     # wake.done 成功或抛异常都要摘掉：留在表里等于这个 run 永远被报活、
                     # 永远不被回收（比不改造更糟）。放在这里而不是 done 的 try 里——
                     # 会话体任何一处抛异常都要能兜住。
-                    if run_id is not None:
-                        self._active_runs.pop(run_id, None)
-                        self._active_tokens.pop(run_id, None)
-                    self._busy = False
+                    self._end_run(run_id)
                 processed += 1
         return processed
+
+    def _begin_run(self, run_id: int | None) -> None:
+        """登记一轮开始；容器按 run_id 键控，多轮并存时互不覆盖。
+
+        阶段 1 的 `_drain` 是串行执行，最多只有一项。超过上限只可能是调用方写错：
+        这里 warning 但**不拦**——已经认领的 run 没有心跳会被服务端判死重投，
+        比多跑一轮更糟；真正的并发放行留给阶段 2 的 TaskGroup。
+        """
+        if run_id is None:
+            return
+        if len(self._active_runs) >= self._max_concurrent_runs:
+            logger.warning(
+                "并发唤醒超过上限 %d，仍继续执行 run=%s（阶段 1 串行，不应出现）",
+                self._max_concurrent_runs,
+                run_id,
+            )
+        self._active_runs[run_id] = time.monotonic()
+
+    def _end_run(self, run_id: int | None) -> None:
+        """摘掉一轮的状态；done 成功或异常都必须走到这里，否则该 run 会被永久报活。"""
+        if run_id is None:
+            return
+        self._active_runs.pop(run_id, None)
+        self._active_tokens.pop(run_id, None)
 
     @staticmethod
     def _tracked_run_id(item: dict) -> int | None:
@@ -833,26 +870,37 @@ class Listener:
             return None
 
     async def _memory_index(self, agent_id: str, agent_dir: Path) -> str:
-        """唤醒时同步记忆文件并生成 prompt 索引；任何失败都只降级成空串。"""
+        """唤醒时同步记忆文件并生成 prompt 索引；任何失败都只降级成空串。
+
+        整段在 `_memory_lock` 里：读 meta → 下发 → 写 meta → 建索引是一条读-改-写
+        链（`sync_from_server` 的网络等待就在链中间），两轮并发时后写会覆盖先写。
+        索引也放在锁内，避免读到另一轮正在上传的中间状态。
+        """
         if not memory_sync_enabled() or not agent_id:
             return ""
         try:
-            result = await sync_from_server(self.client, agent_id, agent_dir)
-            if result.error:
-                logger.warning("记忆下发降级：%s", result.error)
-            elif result.synced:
-                logger.info("记忆下发 agent=%s files=%s", agent_id, result.synced)
-            return build_memory_index(agent_dir)
+            async with self._memory_lock:
+                result = await sync_from_server(self.client, agent_id, agent_dir)
+                if result.error:
+                    logger.warning("记忆下发降级：%s", result.error)
+                elif result.synced:
+                    logger.info("记忆下发 agent=%s files=%s", agent_id, result.synced)
+                return build_memory_index(agent_dir)
         except Exception as exc:  # noqa: BLE001 - 记忆坏了也不能不唤醒
             logger.warning("记忆索引生成失败 agent=%s err=%s", agent_id, exc)
             return ""
 
     async def _flush_memory(self, agent_id: str, agent_dir: Path) -> None:
-        """轮末上传本地记忆改动；冲突时服务端版本另存 `*.server.md`，下一轮提示 agent。"""
+        """轮末上传本地记忆改动；冲突时服务端版本另存 `*.server.md`，下一轮提示 agent。
+
+        锁覆盖「读 meta → 逐文件上传 → 写 meta」整段：`upload_to_server` 的每次上传
+        都在链中间让出事件循环，不串行化就会两轮各写一份 meta，丢一轮的版本记录。
+        """
         if not memory_sync_enabled() or not agent_id:
             return
         try:
-            result = await upload_to_server(self.client, agent_id, agent_dir)
+            async with self._memory_lock:
+                result = await upload_to_server(self.client, agent_id, agent_dir)
         except Exception as exc:  # noqa: BLE001 - 收尾失败不改变本轮结局
             logger.warning("记忆上传失败 agent=%s err=%s", agent_id, exc)
             return

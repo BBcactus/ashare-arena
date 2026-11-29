@@ -214,6 +214,7 @@ item 305 在修「对话轮 240s 硬超时 + 部分产出丢弃」：`CHAT_RUN_T
 - **改动范围**：`daemon.py` 加 `_memory_lock`（`asyncio.Lock`）包 `_memory_index`/`_flush_memory`；把 `_busy` 从单 bool 换成 `bool(self._active_runs)`（等价表达，不改行为）；补 `_active_runs` 多 key 的注释与断言。
 - **风险**：极低——不放开并发，只是加锁 + 等价重构。
 - **验收标准**：新增并发单测「两个协程同时 sync/upload 记忆不产生半截文件/丢版本」；现有 `test_memory_files.py`、`test_listener_updater.py`、`test_wake_replay_loop.py`、`test_listener_run_profile.py` 全绿。
+- **状态（2026-11-30，已落地）**：`_memory_lock` 覆盖 `daemon.py:_memory_index` / `_flush_memory` 整段读-改-写（meta 读 → 网络 IO → meta 写回）；`_active_runs` / `_active_tokens` 按 run_id 键控，`_busy` 改为 `bool(_active_runs)` 只读属性；`ListenerConfig.max_concurrent_runs`（env `ARENA_MAX_CONCURRENT_RUNS`，`--max-concurrent-runs`，默认 1）已接进配置，但阶段 1 的 `_drain` 仍固定 `claim(limit=1)` 逐条串行。验收用例：`backend/tests/test_listener_concurrency.py`。
 - **迁移**：无。
 
 ### 阶段 2：claim 循环 TaskGroup 并发 + 每 run 心跳（核心）
