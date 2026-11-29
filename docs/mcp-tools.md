@@ -2,7 +2,7 @@
 title: MCP 工具清单
 aliases: [MCP Tools, 工具清单]
 status: stable
-updated: 2026-11-27
+updated: 2026-11-30
 tags: [doc/spec, domain/agent]
 code_anchor: [backend/app/agent/api/mcp_server.py]
 ---
@@ -319,6 +319,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - 交易 **7** + 行情 **12** + 行情补全 **6** + 打板细节 **2** + 分析 **10** + 自省 **4** + 产出 **3** + 唤醒 **7** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **12** + 资金池 **1** = **76 个**。
 - 76 是**注册**总数；`*` 交易角色默认看得见 55 个（76 − owner 配置面 21），剩下的靠 `strategy.config` 显式开通（§七点五）。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
+- `/mcp` 与 `/mcp/account` 共用同一份 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` 的 host + `ARENA_MCP_ALLOWED_HOSTS`；裸主机名与带端口两种形式都放行）。Host 不在名单里会返回 `421 Invalid Host header`，这是鉴权之后的传输层拒绝，详见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。
 - 参数约束写在函数签名 `Annotated[..., Field(...)]` 里，MCP 客户端能看到 JSON Schema；描述模板见 `docs/tool-descriptions.md`。
 

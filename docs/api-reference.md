@@ -367,7 +367,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 
 资讯批次从 `/wakes/claim` 返回 `event_payload={count,events:[...]}`，每项保留新闻载荷、事件 ID 和发布时间，按发布时间排序。用本轮的 `session_id` 调一次 `/agent/wake/done` 即完成整批，响应的 `acknowledged_event_ids` 列出本批成员。重复回执幂等，运行中新增资讯归下一批。
 
-**会话权限头**：listener 唤起 agent CLI 时注入 `ARENA_SESSION={session_id}`，CLI 经 MCP / REST 调用带 `X-Arena-Session` 头。后端下单前置回查该会话 `run_record.access`：`held`（平台自动唤醒）**连续竞价内可限量自主下单**（受 mandate 三档 + `agent.max_held_orders_per_day` 每日笔数），集合竞价与非交易时段 `403`，撤单任何时候都不拦。边界表见 `risk-control.md` §五·补二。
+**会话权限头**：listener 唤起 agent CLI 时把 `X-Arena-Session: {session_id}` 直接写进 CLI 的 MCP 配置头（stdio 调试传输用 `--session` 显式传，不读环境变量），CLI 经 MCP / REST 调用带 `X-Arena-Session` 头。后端下单前置回查该会话 `run_record.access`：`held`（平台自动唤醒）**连续竞价内可限量自主下单**（受 mandate 三档 + `agent.max_held_orders_per_day` 每日笔数），集合竞价与非交易时段 `403`，撤单任何时候都不拦。边界表见 `risk-control.md` §五·补二。
 
 **不带该头时按身份判（fail-closed）**：`full` 只给 owner 身份——用户 JWT（`Authorization: Bearer <user token>` + 可选 `X-Arena-Agent`）或本地 dev 无凭证兜底；**apikey 认证的 agent 请求一律按 `held`**。原先是「没有会话头就是 full」，agent 拿 apikey 直连 REST、省掉 `X-Arena-Session` 即可绕过每日自主额度，N 形同虚设；身份是凭证带出来的，不能靠省略请求头给自己提权。会话头存在但查不到 run（已回收/伪造）也按 `held`。
 

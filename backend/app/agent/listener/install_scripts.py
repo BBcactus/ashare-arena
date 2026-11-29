@@ -17,17 +17,22 @@ from __future__ import annotations
 
 PS1 = r'''<#
   Arena Listener 一键安装（Windows）
-  install : irm __BASE_URL__/api/v1/listener/install.ps1 -OutFile i.ps1; .\i.ps1 -ApiKey zt_xxx -Cli claude -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
+  install : irm __BASE_URL__/api/v1/listener/install.ps1 -OutFile i.ps1; .\i.ps1 -ApiKeyFile .\api-key.txt -Cli claude -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
   status  : .\i.ps1 -Action status -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
   update  : .\i.ps1 -Action update -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
   uninstall: .\i.ps1 -Action uninstall -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
-  timeout : .\i.ps1 -ApiKey zt_xxx -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003 -RunTimeout 3600   # 单 run 兜底超时（可选）
+  timeout : .\i.ps1 -ApiKeyFile .\api-key.txt -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003 -RunTimeout 3600   # 单 run 兜底超时（可选）
+
+  apikey 两种给法（同时给时 -ApiKeyFile 优先）：
+    -ApiKeyFile <path>  推荐：key 只存在文件里，不进命令行 / 进程列表 / WMI
+    -ApiKey <apikey>    不推荐：明文会留在命令行、PowerShell 历史与 WMI 查询结果里
 
   apikey 落盘在 %USERPROFILE%\.arena-runs\agent-<id>\api-key，安装目录按 agent 分开。
   同一台机器接多个 agent 时必须给 -AgentId（或先设 ARENA_AGENT_ID），否则拒绝安装。
 #>
 param(
     [string]$ApiKey = "",
+    [string]$ApiKeyFile = "",
     [string]$Cli = "claude",
     [string]$BaseUrl = "__BASE_URL__",
     [string]$Notes = "",
@@ -84,12 +89,21 @@ function Installed-AgentIds {
     return @($ids | Sort-Object -Unique)
 }
 
+function Read-ApiKeyFile([string]$Path) {
+    # -ApiKeyFile 是推荐入口：key 只存在文件里，不经过命令行 / 进程列表 / WMI。
+    if (-not (Test-Path -LiteralPath $Path)) { throw "找不到 -ApiKeyFile 指定的文件：$Path" }
+    $value = (Get-Content -LiteralPath $Path -Raw -ErrorAction Stop).Trim()
+    if (-not $value) { throw "-ApiKeyFile 指定的文件是空的：$Path" }
+    return $value
+}
+
 function Resolve-AgentId {
     # 隔离全靠 id：能从 key / 已装实例推断就推断，推断不唯一就拒绝，绝不退回共享目录。
     if ($AgentId) { return Convert-AgentId $AgentId }
-    if ($ApiKey) {
+    $key = if ($ApiKeyFile) { Read-ApiKeyFile $ApiKeyFile } elseif ($ApiKey) { $ApiKey } else { "" }
+    if ($key) {
         try {
-            $me = Invoke-RestMethod -Uri "$BaseUrl/api/v1/agent/me" -Headers @{ Authorization = "Bearer $ApiKey" } -TimeoutSec 20 -ErrorAction Stop
+            $me = Invoke-RestMethod -Uri "$BaseUrl/api/v1/agent/me" -Headers @{ Authorization = "Bearer $key" } -TimeoutSec 20 -ErrorAction Stop
             if ($me.data.agent_id) { return Convert-AgentId $me.data.agent_id }
         } catch {}
     }
@@ -118,8 +132,9 @@ $WorkDir     = Join-Path $WorkRoot $Slug
 $KeyFile     = Join-Path $WorkDir "api-key"
 
 function Resolve-ApiKey {
-    # 唯一来源：显式参数 → 本项目落盘的 key 文件。不读任何环境变量：
+    # 唯一来源（按优先级）：-ApiKeyFile → -ApiKey → 本项目落盘的 key 文件。不读任何环境变量：
     # 同机多个 agent 时共享变量会把另一个 agent 的 key 带进来。
+    if ($ApiKeyFile) { return (Read-ApiKeyFile $ApiKeyFile) }
     if ($ApiKey) { return $ApiKey }
     if (Test-Path $KeyFile) {
         $stored = (Get-Content $KeyFile -Raw).Trim()
@@ -318,7 +333,7 @@ function Wait-Online([int]$Seconds = 60, [string]$Expect = "") {
 function Invoke-Install([bool]$IsUpdate) {
     $script:ApiKey = Resolve-ApiKey
     if (-not $ApiKey) {
-        throw "缺少 apikey：在平台「我的 agent」里签发一个，或把它写进 $KeyFile（权限 600）"
+        throw "缺少 apikey。推荐：把 key 写进一个文件，加 -ApiKeyFile <path>（key 不进命令行）；也可用 -ApiKey <apikey>（不推荐，明文会进命令行与进程列表）；或写进 $KeyFile（权限 600）"
     }
     Assert-KeyMatchesAgent
     # 兜底档位（平台按角色下发 run_timeout_seconds 覆盖它）：落到 run.cmd，记进 install.json，
@@ -471,16 +486,21 @@ switch ($Action) {
 
 SH = r'''#!/bin/sh
 # Arena Listener 一键安装（macOS / Linux）
-#   install : curl -fsSL __BASE_URL__/api/v1/listener/install.sh | sh -s -- --api-key zt_xxx --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
+#   install : curl -fsSL __BASE_URL__/api/v1/listener/install.sh | sh -s -- --api-key-file ./api-key.txt --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
 #   status  : sh install.sh --action status --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
 #   update  : sh install.sh --action update --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
-#   timeout : sh install.sh --api-key zt_xxx --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --run-timeout 3600   # 单 run 兜底超时（可选）
+#   timeout : sh install.sh --api-key-file ./api-key.txt --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --run-timeout 3600   # 单 run 兜底超时（可选）
+#
+# apikey 两种给法（同时给时 --api-key-file 优先）：
+#   --api-key-file <path>  推荐：key 只存在文件里，不进命令行 / 进程列表
+#   --api-key <apikey>     不推荐：明文会留在命令行、shell 历史与 ps 输出里
 #
 # apikey 落盘在 ~/.arena-runs/agent-<id>/api-key（0600）；安装目录、systemd 单元都带 agent id。
 # 同一台机器接多个 agent 时必须给 --agent-id（或先设 ARENA_AGENT_ID），否则拒绝安装。
 set -eu
 
 API_KEY=""
+API_KEY_FILE=""
 AGENT_ID="${ARENA_AGENT_ID:-}"
 CLI="claude"
 BASE_URL="__BASE_URL__"
@@ -493,6 +513,7 @@ RUN_TIMEOUT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --api-key) API_KEY="$2"; shift 2 ;;
+    --api-key-file) API_KEY_FILE="$2"; shift 2 ;;
     --cli) CLI="$2"; shift 2 ;;
     --base-url) BASE_URL="$2"; shift 2 ;;
     --notes) NOTES="$2"; shift 2 ;;
@@ -502,6 +523,19 @@ while [ $# -gt 0 ]; do
     *) echo "未知参数: $1"; exit 2 ;;
   esac
 done
+
+# --api-key-file 优先于 --api-key；显式给了文件却读不到就直接停，不静默退回。
+if [ -n "$API_KEY_FILE" ]; then
+  if [ ! -f "$API_KEY_FILE" ]; then
+    echo "找不到 --api-key-file 指定的文件：$API_KEY_FILE" >&2
+    exit 2
+  fi
+  API_KEY="$(tr -d '\r\n' < "$API_KEY_FILE")"
+  if [ -z "$API_KEY" ]; then
+    echo "--api-key-file 指定的文件是空的：$API_KEY_FILE" >&2
+    exit 2
+  fi
+fi
 
 say()  { printf '%s\n' "$*"; }
 section() { printf '\n== %s ==\n' "$*"; }
@@ -594,13 +628,13 @@ read_key_file() {
 }
 
 resolve_api_key() {
-  # 唯一来源：--api-key 参数 → 本机落盘的 key 文件。不读环境变量（同机多个
-  # agent 共享变量会把别人的 key 带进来）。
+  # 唯一来源（按优先级）：--api-key-file / --api-key（已合并进 API_KEY）→ 本机落盘的 key 文件。
+  # 不读环境变量（同机多个 agent 共享变量会把别人的 key 带进来）。
   if [ -z "$API_KEY" ] && [ -f "$KEY_FILE" ]; then
     API_KEY="$(read_key_file)"
   fi
   if [ -z "$API_KEY" ]; then
-    echo "找不到 apikey：$KEY_FILE 不存在或为空。首次安装请加 --api-key <apikey>，之后从这里读取。" >&2
+    echo "找不到 apikey：$KEY_FILE 不存在或为空。首次安装请加 --api-key-file <path>（推荐，key 不进命令行），或 --api-key <apikey>（不推荐，明文会进进程列表）；之后从这里读取。" >&2
     exit 2
   fi
 }

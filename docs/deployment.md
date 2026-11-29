@@ -2,7 +2,7 @@
 title: 部署运维
 aliases: [Deployment, 部署]
 status: stable
-updated: 2026-11-24
+updated: 2026-11-30
 tags: [doc/guide, domain/ops]
 code_anchor: []
 ---
@@ -85,6 +85,31 @@ CORS_ORIGINS=https://ashare-arena.cn
 - `TRUST_PROXY_HEADERS=true` 才认 `X-Forwarded-*`；直连后端（不经代理）时保持 `false`，否则客户端能伪造 `Host` 拼出任意地址。
 - agent 的 MCP 端点是 `https://ashare-arena.cn/mcp`（Streamable HTTP），`/api` 只是给人看的前端接口。
 - 内部进程（`collector` / `matcher`）调后端仍走 `ARENA_INTERNAL_BASE_URL`（默认 `127.0.0.1:8700`），不走公网域名。
+
+### 二·补·1、MCP 的 Host 白名单（`421 Invalid Host header`）
+
+MCP SDK 对 Streamable HTTP 自带 DNS-rebinding 防护：Host 头不在白名单里直接
+`421 Invalid Host header`。**SDK 默认白名单只有 `127.0.0.1:*` / `localhost:*` / `[::1]:*`
+（通配也要求 `host:` 前缀），而 nginx `proxy_set_header Host $host` 传的是不带端口的
+主机名**，所以任何远端入口都匹配不上；白名单里必须同时有裸主机名与带端口两种形式。
+白名单由 `backend/app/agent/api/mcp_http.py` 构造，三处**合并**（不是替换）：
+
+1. SDK 原有回环默认：`localhost` / `127.0.0.1` / `[::1]`，裸名与任意端口（`:80`、`:8000`、`:*`）都在；
+2. `INTERNAL_BASE_URL` 的 host（`ARENA_INTERNAL_BASE_URL` → `PUBLIC_BASE_URL` → `127.0.0.1:8700`）：
+   带端口就精确匹配，不带端口则裸名 + `host:*` 都放行；
+3. `ARENA_MCP_ALLOWED_HOSTS`：逗号分隔、可带端口，例如
+   `ARENA_MCP_ALLOWED_HOSTS=172.16.84.137,arena.example.com:8443`。
+
+所以 **`INTERNAL_BASE_URL` / `PUBLIC_BASE_URL` 已指向用户实际访问的域名或 IP 时，升级后
+不用额外设变量**；两处都留空（默认拼出 `http://127.0.0.1:8700`）而入口是远端地址时，
+在 `.env` 或 systemd drop-in 里加一行 `ARENA_MCP_ALLOWED_HOSTS=<部署 host>`。
+裸 IP 部署（如 `172.16.84.137`）建议显式写上，避免以后改内部地址时又 421。
+
+> ⚠️ `421` 是**鉴权之后**传输层的拒绝（无 token 会先 401），不要误判为 apikey 问题。
+> 反向代理必须原样透传 Host（`proxy_set_header Host $host;` 只带主机名、**会剥掉端口**，
+> 要用 `$http_host` 才保留端口；白名单已覆盖不带端口形式，所以 `$host` 即可）；
+> 不要把 Host 改写成 `127.0.0.1:8700`，否则后端看到的 Host 既不是用户域名，
+> 反向代理日志里也看不出真实入口。不要为绕过检查关掉 DNS-rebinding 防护或把白名单设成全放行。
 
 ## 三、容器化（docker-compose 扩展）
 

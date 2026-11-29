@@ -13,6 +13,10 @@
   批量快照同样只在「目标日=今天 且 已过收盘」时启用；
 - **可续跑**：进度就是 `kline_daily` 里已落库的行——中断后重跑，`latest_dates` 已到 end 的
   票不会再被逐只拉；当日批量快照幂等且只有约 60 个请求，重跑代价可忽略。
+- **分批提交**：每批落库后按 `commit_every`（默认 1 = 每批）提交，不在一个事务里跑完全场。
+  全量回补动辄几十分钟，只在收尾 commit 会让中途被杀前的几百万行全丢，还会长期挂
+  `idle in transaction`。中途提交不改变本轮逻辑（`latest` 是循环前的快照，
+  `upsert_kline_daily` 是 `ON CONFLICT DO NOTHING` 幂等），只让重跑更便宜。
 - **限速**：逐只回补仍按 `throttle` 串行；批量快照只在收盘后跑，不占盘中带宽。
 - **单位守卫**（item 181）：`volume` 与 `amount/close` 量级差 20 倍以上（典型是上游按「手」
   给、我们按「股」存）的 bar **不写**，按 `volume_unit_suspect` 写进 gap；不猜、不自动 ×100，
@@ -110,6 +114,7 @@ class CollectDailyKline:
         *,
         throttle: float = 0.9,
         batch_rows: int = BATCH_ROWS,
+        commit_every: int = 1,
         snapshot: DailySnapshotPort | None = None,
         calendar: TradingCalendarPort | None = None,
         clock: Callable[[], float] = time_module.monotonic,
@@ -118,6 +123,12 @@ class CollectDailyKline:
         self._repo_scope = repo_scope
         self._throttle = max(0.0, throttle)
         self._batch_rows = max(1, batch_rows)
+        # 每落多少批提交一次：默认 1 = 每批都提交。全量回补 5900 只若只在收尾提交，
+        # 中途挂掉/被杀就前功尽弃（实测 38 分钟、415 万行全丢，库内一直是 0 行），
+        # 而且 `idle in transaction` 会挂很久，autovacuum 收不回死元组、结束时一次性
+        # 刷巨量 WAL。中途提交只影响「重跑」不影响本轮逻辑：`latest` 是循环前一次
+        # 读的快照，`upsert_kline_daily` 是 ON CONFLICT DO NOTHING，重复提交安全。
+        self._commit_every = max(1, commit_every)
         self._snapshot = snapshot
         self._calendar = calendar
         # 预算用的时钟单独可注入：单测用假时钟模拟「跑到第 N 只被中断」
@@ -254,6 +265,10 @@ class CollectDailyKline:
             skipped = 0
             stopped: str | None = None
             buffer = []
+            #: 已落库的批次数 / 已随 commit 落盘的批次数（快照那一次不算：它和后续批次
+            #: 共用一个 session，随下一批 commit 一起提交）
+            batches = 0
+            committed = 0
             for index, code in enumerate(ordered, start=1):
                 if budget_seconds is not None and self._clock() - started >= budget_seconds:
                     stopped = "budget"
@@ -295,6 +310,10 @@ class CollectDailyKline:
                         buffer, ingested_at=as_of
                     )
                     buffer = []
+                    batches += 1
+                    if batches - committed >= self._commit_every:
+                        await repo.commit()  # type: ignore[attr-defined]
+                        committed = batches
                 if index % LOG_EVERY == 0:
                     logger.info(
                         "日线回补进度 %d/%d，已取 %d 行，新增 %d 行",
@@ -310,6 +329,10 @@ class CollectDailyKline:
                 inserted += await repo.upsert_kline_daily(  # type: ignore[attr-defined]
                     buffer, ingested_at=as_of
                 )
+                batches += 1
+            if batches > committed:
+                # 收尾的零头批也要落盘：否则「预算用尽 / 进程被杀」时最后一批白拿
+                await repo.commit()  # type: ignore[attr-defined]
 
             if suspect:
                 sample = "、".join(

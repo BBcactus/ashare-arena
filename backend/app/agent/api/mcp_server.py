@@ -3,8 +3,8 @@
 两种传输：
 - **远程 Streamable HTTP（默认，用户接入用）**：挂载在 `{base}/mcp`，
   `Authorization: Bearer <apikey>` 每请求鉴权，接入方不需要本机源码；
-- **stdio（本机开发调试）**：`python -m app.agent.api.mcp_server`，从环境变量
-  `ARENA_BASE_URL` / `ARENA_API_KEY` 取配置。
+- **stdio（本机开发调试）**：`python -m app.agent.api.mcp_server --api-key-file <key文件>`，
+  后端地址、凭证、会话号全部走显式参数（**不读任何环境变量**，避免误用别的 agent 的 key）。
 
 两种传输都只通过 HTTP 调后端 REST——MCP 进程不直连数据库，权限收敛在后端一处。
 
@@ -38,17 +38,14 @@ from app.agent.domain.tool_capabilities import visible_tool_names
 from app.core.config import settings
 from app.shared.kernel.uuid_values import optional_uuid
 
-BASE_URL = (
-    os.environ.get("ARENA_BASE_URL")
-    or settings.public_base_url
-    or "http://127.0.0.1:8700"
-).rstrip("/")
-API_KEY = os.environ.get("ARENA_API_KEY", "").strip()
-#: listener 唤起时注入的会话号；后端据此判当次授权（held = 连续竞价内限量自主下单）
-SESSION_ID = os.environ.get("ARENA_SESSION", "").strip()
+BASE_URL = (settings.public_base_url or "http://127.0.0.1:8700").rstrip("/")
+#: stdio 调试的凭据由 `main()` 从命令行参数注入（`--api-key-file` / `--api-key` / `--session`）。
+#: 不从环境变量读：同机多个 agent 时 `ARENA_API_KEY` 这种共享变量会把别人的 key 带进来。
+API_KEY = ""
+SESSION_ID = ""
 HTTP_TIMEOUT = float(os.environ.get("ARENA_HTTP_TIMEOUT", "30"))
 
-#: 远程 MCP（HTTP 挂载）按请求绑定凭证；stdio 模式保持环境变量。
+#: 远程 MCP（HTTP 挂载）按请求绑定凭证；stdio 由 `main()` 启动时写入上面的全局。
 _CTX_KEY: ContextVar[str | None] = ContextVar("arena_api_key", default=None)
 _CTX_SESSION: ContextVar[str | None] = ContextVar("arena_session", default=None)
 _CTX_BASE: ContextVar[str | None] = ContextVar("arena_base_url", default=None)
@@ -1756,7 +1753,7 @@ async def wake_done(
         return {
             "fact": None,
             "gap": "[invalid_argument.missing_session] 当前进程没有会话上下文"
-            "（x-arena-session / ARENA_SESSION 都为空）｜下一步：显式传 session_id"
+            "（x-arena-session 头与 stdio 的 --session 都为空）｜下一步：显式传 session_id"
             "（唤醒消息里带着），或确认 listener 以 HTTP 传输接入",
             "evidence": "MCP 参数校验（未发出上游请求）",
             "as_of": None,
@@ -2684,8 +2681,39 @@ async def session_rotate(
         return _gap(exc)
 
 
-def main() -> None:
-    """stdio 启动（Claude Code / Codex CLI 会以子进程方式拉起）。"""
+def main(argv: list[str] | None = None) -> None:
+    """stdio 启动（本机调试；Claude Code / Codex CLI 用的是远程 HTTP 传输）。
+
+    凭据只从显式参数取：`--api-key-file`（推荐）→ `--api-key`。**不读环境变量**：
+    `ARENA_API_KEY` 是全机共享名，同机多个 agent 时会拿到别人的 key。
+    """
+    import argparse
+    from pathlib import Path
+
+    global API_KEY, BASE_URL, SESSION_ID
+    parser = argparse.ArgumentParser(
+        prog="python -m app.agent.api.mcp_server",
+        description="ashare-arena MCP Server（stdio 本机调试传输）",
+    )
+    parser.add_argument("--base-url", default=BASE_URL, help="后端地址（默认取 public_base_url）")
+    parser.add_argument("--api-key", default="", help="agent apikey（不推荐：明文会进进程列表）")
+    parser.add_argument(
+        "--api-key-file",
+        default="",
+        help="只含 apikey 的文件（推荐）；与 --api-key 同时给时以文件为准",
+    )
+    parser.add_argument("--session", default="", help="会话号（唤醒上下文），可省略")
+    args = parser.parse_args(argv)
+
+    BASE_URL = args.base_url.rstrip("/")
+    SESSION_ID = args.session.strip()
+    if args.api_key_file:
+        try:
+            API_KEY = Path(args.api_key_file).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            parser.error(f"读取 --api-key-file 失败：{exc}")
+    else:
+        API_KEY = args.api_key.strip()
     server.run(transport="stdio")
 
 

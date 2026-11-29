@@ -155,7 +155,7 @@ sequenceDiagram
 
 - `auto_level`（L0 只建议 / L1 只读 / L2 可写）是 agent 的**常设授权**；唤醒来源是**当次授权**。两者取交集：`held` 来源下即使 L2 也仍受时段 + 每日笔数闸。
 - 落库字段：session 记录 `origin`（owner/event/schedule/agenda）+ `access`（full/held），下单审计 `detail.access`/`detail.session_id` 与之对应，审计可追。
-- **没有会话头不等于 full**：REST 下单的判据是「凭证 + 会话头」，不是「有没有带头」。用户 JWT / 本地 dev → `full`；**agent 的 apikey 一律 `held`**（省掉 `X-Arena-Session` 不能给自己提权）。listener 唤起 CLI 时注入 `ARENA_SESSION`，MCP 会把它转成请求头，所以正常唤醒路径不受影响；受影响的是绕开 listener 用 apikey 直连 REST 的脚本——那本来就该走 held 规则。
+- **没有会话头不等于 full**：REST 下单的判据是「凭证 + 会话头」，不是「有没有带头」。用户 JWT / 本地 dev → `full`；**agent 的 apikey 一律 `held`**（省掉 `X-Arena-Session` 不能给自己提权）。listener 唤起 CLI 时把 `X-Arena-Session` 直接写进 CLI 的 MCP server 配置头（`listener/runner.py` 与 ACP `transport.py`），所以正常唤醒路径不受影响；受影响的是绕开 listener 用 apikey 直连 REST 的脚本——那本来就该走 held 规则。
 - **这条是防自激、防失控的硬约束**：平台自动触发的唤醒只能「限量自主」——额度（N）+ 时段（只连续竞价）+ mandate 三档，三道都不通过就拒；owner 显式说「去交易」才不受 N 限制（仍受 mandate）。边界表见 `risk-control.md` §五·补二。
 
 ### 6.1 本地工具权限：默认全放行，服务端一行收回（item 242）
@@ -330,7 +330,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 **权限分级已闭环**：
 
 - 认领时服务端按**事件 origin** 定 `access` 落 `run_record`（`human:*` / `owner` → `full`，其余 → `held`），`ClaimWakes` 内完成，规则在 `shared/events/domain/models.py:access_for_origin`；
-- Listener 把 `ARENA_SESSION={session_id}` 注入 CLI 环境，MCP 进程透传成 `X-Arena-Session` 请求头；
+- Listener 把 `X-Arena-Session: {session_id}` 直接写进 CLI 的 MCP server 配置头（`listener/runner.py` 的 `mcpServers.headers`、ACP `transport.py` 的 headers）；stdio 调试传输用 `--session` 显式传，不读环境变量；
 - 后端 `trading` 下单前置（`app/shared/events/infrastructure/access.py:access_of_session`）回查该会话的 `access`：`held` 仅在连续竞价（09:30–11:30 / 13:00–14:57）内可下单，且受 mandate 三档 + `agent.max_held_orders_per_day` 每日笔数约束；集合竞价 `403 risk.held_auction_forbidden`、非交易时段 `403 risk.held_session_forbidden`、超额度 `403 risk.held_order_quota_exceeded`；**撤单任何时候都不拦**（风控告警下的止损手段）。
 
 **与本文档仍有差距**（后续补）：
@@ -434,10 +434,10 @@ if settings.listener_watch_enabled:
 
 ```bash
 # 体检：平台 / 凭据 / CLI / 后端目录 + ACP adapter（第五项不阻断安装，见 13.2）
-python -m app.agent.listener.installer check --cli claude --api-key zt_xxx --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
+python -m app.agent.listener.installer check --cli claude --api-key-file ~/.arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000003/api-key --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
 
 # 安装（--agent-id 强烈建议显式给；key 用 --api-key-file 指向 workdir 的 api-key，见 13.3）
-python -m app.agent.listener.installer install --cli claude --api-key zt_xxx --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --notes ~/notes.md
+python -m app.agent.listener.installer install --cli claude --api-key-file ~/.arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000003/api-key --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --notes ~/notes.md
 
 # 运维（本机只装了一个 agent 时可省略 --agent-id；多个时必须给，否则报「本机装了多个 agent」）
 python -m app.agent.listener.installer status --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003      # 回读 install.json，不用重复传参
@@ -483,7 +483,7 @@ python -m app.agent.listener.installer uninstall --agent-id d51d9b8e-4a3b-4733-9
 - installer 接受两种来源，优先级从高到低：`--api-key-file`（推荐，指向上面的 key 文件）→
   `--api-key` / `--api-keys`（多 agent 一个进程，明文只在该次命令行里）。**不读环境变量**，
   安装成功后一律写到上面的 key 文件。
-- 轮换：`installer install --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --api-key <新key>` 或分发脚本 `-Action update -ApiKey <新key> -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003`；
+- 轮换：`installer install --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --api-key-file <新key文件>` 或分发脚本 `-Action update -ApiKeyFile .\api-key.txt -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003`；
   文件被覆盖，旧 key 在服务端吊销即可。**不要**手工 `setx` 任何 key 变量——listener 不读环境变量，
   也不会因为环境变量里有 key 就把两个 agent 绑到一起。
 - 版本下限：listener **≥ 1.2.0**。服务端按 run 签发 prompt 快照，1.2.0 起才消费；更老的版本会静默拿不到快照。
@@ -997,24 +997,34 @@ bearer_token_env_var = "ARENA_AGENT_KEY"
 
 ```powershell
 irm https://<平台>/api/v1/listener/install.ps1 -OutFile install-listener.ps1
-.\install-listener.ps1 -ApiKey <apikey> -Cli claude -AgentId <agent_id>
+# 推荐：key 先进临时文件，再让脚本从文件读——key 不会出现在命令行 / 进程列表 / WMI 里
+$key = Read-Host "粘贴 apikey"; Set-Content .\api-key.txt -Value $key -NoNewline -Encoding ascii
+.\install-listener.ps1 -ApiKeyFile .\api-key.txt -Cli claude -AgentId <agent_id>
+Remove-Item .\api-key.txt
 ```
 
 macOS / Linux：
 
 ```bash
-curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <apikey> --cli claude --agent-id <agent_id>
+curl -fsSL https://<平台>/api/v1/listener/install.sh -o install-listener.sh
+read -r KEY; printf '%s' "$KEY" > api-key.txt   # 交互输入，不进 shell 历史
+sh install-listener.sh --api-key-file ./api-key.txt --cli claude --agent-id <agent_id>
+rm api-key.txt
 ```
+
+`-ApiKey <apikey>` / `--api-key <apikey>` 仍可用，但**不推荐**：明文会留在命令行、PowerShell /
+shell 历史以及 `ps` / WMI 的进程参数里。两个参数都给时以 `-ApiKeyFile` / `--api-key-file` 为准。
+key 最终落在 `~/.arena-runs/agent-<id>/api-key`（600），安装后临时文件可以删掉。
 
 单 run 兜底超时可选传（默认 900s = 交易档；**正常以平台按角色下发的 `run_timeout_seconds` 为准**，
 改角色档位不用重装）：
 
 ```powershell
-.\install-listener.ps1 -ApiKey <apikey> -Cli claude -AgentId <agent_id> -RunTimeout 3600
+.\install-listener.ps1 -ApiKeyFile .\api-key.txt -Cli claude -AgentId <agent_id> -RunTimeout 3600
 ```
 
 ```bash
-curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <apikey> --cli claude --agent-id <agent_id> --run-timeout 3600
+sh install-listener.sh --api-key-file ./api-key.txt --cli claude --agent-id <agent_id> --run-timeout 3600
 ```
 
 没有 `--agent-id` 时脚本会先用 key 调 `/api/v1/agent/me` 问出归属；问不到就**拒绝安装**并要求显式给，
@@ -1042,7 +1052,7 @@ agent 的操作步骤）。要强制某一边，在 `install.json` 或 `run.cmd`
 ```powershell
 .\install-listener.ps1 -Action status -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003      # 版本 vs 服务器、任务与进程、在线、缺失能力、日志尾
 .\install-listener.ps1 -Action update -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003      # 只换 pkg 与 run 脚本，保留 venv/install.json/key；装完照样验证在线
-.\install-listener.ps1 -Action update -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003 -ApiKey <新key>   # 轮换 key（覆盖该 agent 的 key 文件）
+.\install-listener.ps1 -Action update -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003 -ApiKeyFile .\api-key.txt   # 轮换 key（覆盖该 agent 的 key 文件）
 .\install-listener.ps1 -Action uninstall -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003   # 停任务、删注册、杀残留进程；key 与日志保留
 ```
 
@@ -1050,8 +1060,8 @@ agent 的操作步骤）。要强制某一边，在 `install.json` 或 `run.cmd`
 （安装版本 / 服务器版本）、**有没有新功能**（`缺 N 项能力：xxx`，无缺失则不打印）。
 
 - **重装 / 换绑**：同一台机器重装先 `uninstall` 再按首次安装走；换绑另一个 agent 也必须先
-  `uninstall`（旧 key 的实例还在跑会抢锁、继续以旧身份报活）。换 apikey 用 `update` 带上新 key，
-  脚本只覆盖该 agent 的 `api-key` 文件，不影响同机其他 agent。
+  `uninstall`（旧 key 的实例还在跑会抢锁、继续以旧身份报活）。换 apikey 用 `update` 带上新 key
+  （`-ApiKeyFile`；`-ApiKey` 不推荐），脚本只覆盖该 agent 的 `api-key` 文件，不影响同机其他 agent。
 - **同名 server 的旧配置**：早期文档用统一的 MCP server 名 `ashare-arena`。同一个客户端里如果已有
   这个条目，先备份文件、diff 后再**只删那一条**；新条目是 `arena-agent-<id>`，与旧条目可以短暂并存，
   确认新条目能连上（`agent_whoami` 返回的 agent id 对得上）再删旧的。
@@ -1104,13 +1114,18 @@ http_headers = { Authorization = "Bearer <agent-d51d9b8e-4a3b-4733-9f2c-00000000
 安装两个 listener：
 
 ```powershell
-.\install-listener.ps1 -ApiKey <key-3> -Cli claude -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
-.\install-listener.ps1 -ApiKey <key-4> -Cli claude -AgentId d51d9b8e-4a3b-4733-9f2c-000000000004
+Set-Content .\key-3.txt -Value '<key-3>' -NoNewline -Encoding ascii
+Set-Content .\key-4.txt -Value '<key-4>' -NoNewline -Encoding ascii
+.\install-listener.ps1 -ApiKeyFile .\key-3.txt -Cli claude -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
+.\install-listener.ps1 -ApiKeyFile .\key-4.txt -Cli claude -AgentId d51d9b8e-4a3b-4733-9f2c-000000000004
+Remove-Item .\key-3.txt, .\key-4.txt
 ```
 
 ```bash
-curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <key-3> --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
-curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <key-4> --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000004
+printf '%s' '<key-3>' > key-3.txt; printf '%s' '<key-4>' > key-4.txt
+sh install-listener.sh --api-key-file ./key-3.txt --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
+sh install-listener.sh --api-key-file ./key-4.txt --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000004
+rm key-3.txt key-4.txt
 ```
 
 两个客户端（例如两个项目里的 Claude Code）各自 `claude mcp add` 一个 server 名即可：
@@ -1126,8 +1141,11 @@ curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <key
 # 1) 对每个 agent 重新签发 key（旧的继续有效，迁移完再吊销）
 #    POST /api/v1/my/agents/<id>/apikeys  ← 从「我的 agent」或 connect 接口拿
 # 2) 用新 key 装新实例（新任务名、新 workdir、新 key 文件）
-.\install-listener.ps1 -ApiKey <key-3> -Cli claude -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
-.\install-listener.ps1 -ApiKey <key-4> -Cli claude -AgentId d51d9b8e-4a3b-4733-9f2c-000000000004
+Set-Content .\key-3.txt -Value '<key-3>' -NoNewline -Encoding ascii
+Set-Content .\key-4.txt -Value '<key-4>' -NoNewline -Encoding ascii
+.\install-listener.ps1 -ApiKeyFile .\key-3.txt -Cli claude -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
+.\install-listener.ps1 -ApiKeyFile .\key-4.txt -Cli claude -AgentId d51d9b8e-4a3b-4733-9f2c-000000000004
+Remove-Item .\key-3.txt, .\key-4.txt
 # 3) 两个都确认在线且 agent_id 对得上
 .\install-listener.ps1 -Action status -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
 .\install-listener.ps1 -Action status -AgentId d51d9b8e-4a3b-4733-9f2c-000000000004
@@ -1194,8 +1212,9 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 ### 15.2 验收脚本（本机端到端）
 
 ```powershell
-# 1) 拿一条新 apikey，跑安装
-.\install-listener.ps1 -ApiKey <key> -Cli echo
+# 1) 拿一条新 apikey，写进文件后跑安装
+Set-Content .\api-key.txt -Value '<key>' -NoNewline -Encoding ascii
+.\install-listener.ps1 -ApiKeyFile .\api-key.txt -Cli echo
 # 2) 三条运维命令
 .\install-listener.ps1 -Action status      # 期望：在线=True、安装版本=服务器版本、进程≥1
 .\install-listener.ps1 -Action update      # 期望：验证阶段再次「已连上」
@@ -1215,7 +1234,7 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 | 装完怎么算活着 | `status` 返回 `online=true` 且 `last_seen_at` 在 90 秒内。**但这不证明新实例起来了**：同版本重装时旧实例的残留心跳也能满足（`presence` 只判断 90 秒内有心跳）；还要看本机旧进程是否已停、新进程日志是不是本次启动，根治方案见 `docs/audit-2026-11-24-rebind.md` §A1 |
 
 - **`update` 不需要再带 key**：key 在 `~/.arena-runs/agent-<id>/api-key`，两侧脚本都从文件读；
-  换 key 才带 `--api-key` / `-ApiKey`（覆盖该 agent 的文件）。`--agent-id` 建议每次都带，
+  换 key 才带 `--api-key-file` / `-ApiKeyFile`（覆盖该 agent 的文件；`--api-key` / `-ApiKey` 明文进命令行，不推荐）。`--agent-id` 建议每次都带，
   尤其本机装了多个 agent 时——不带会让脚本去猜归属，猜不出就报错退出。
 - **版本号没变 ≠ 更新失败**：自动更新是「先退出（退出码 75）再被启动器拉起来」，`listener_version` 仍是旧的
   说明它还没重启过（`_busy` 时只在下一轮心跳切），等空闲或手动 `-Action update`。

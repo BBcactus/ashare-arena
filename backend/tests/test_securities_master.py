@@ -9,17 +9,21 @@
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
 import pytest
 from sqlalchemy import select, text
+from sqlalchemy.dialects import postgresql
 
 from app.marketdata.application.sync_securities import SyncSecurities
 from app.marketdata.domain.models import SecurityMaster, SecuritySyncResult
 from app.marketdata.domain.turnover import turnover_rate
+from app.marketdata.infrastructure import sync_repository
 from app.marketdata.infrastructure.eastmoney import parse_listed_date, parse_security_master
+from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.shared.kernel.errors import DataUnavailable
 
 AS_OF = datetime(2026, 11, 24, 7, 35, tzinfo=UTC)
@@ -143,6 +147,77 @@ def test_parse_security_master_divides_float_cap_by_price() -> None:
     assert parsed.float_shares == 19_405_684_991
     assert parsed.float_cap == Decimal("238689925389.3")
     assert parsed.listed_date == date(1991, 4, 3)
+
+
+# ------------------------------------------------- 分批 INSERT（asyncpg 32767 上限）
+class _All:
+    def __init__(self, rows: list[Any]) -> None:
+        self._rows = rows
+
+    def all(self) -> list[Any]:
+        return self._rows
+
+
+class _ChunkSession:
+    """假 session：记录每条 insert 的行数与绑定参数数，RETURNING 把代码全回传。
+
+    行数/参数数都从编译结果里取（`code_m0`、`code_m1`… 的行后缀 + `len(params)`），
+    不碰 SQLAlchemy 私有结构；`len(params)` 正是 asyncpg 32767 上限在数的那个东西。
+    """
+
+    def __init__(self, existing: list[tuple[str, date | None]] | None = None) -> None:
+        self._existing = existing or []
+        self.chunk_rows: list[int] = []
+        self.chunk_params: list[int] = []
+
+    async def execute(self, stmt):
+        return _All(self._existing)
+
+    async def scalars(self, stmt):
+        params = stmt.compile(dialect=postgresql.dialect()).params
+        self.chunk_params.append(len(params))
+        codes = [value for key, value in params.items() if key.startswith("code_m")]
+        self.chunk_rows.append(len(codes))
+        return _All(codes)
+
+
+def _chunk_result(session: _ChunkSession, rows: list[SecurityMaster]) -> SecuritySyncResult:
+    repo = SqlSyncRepository(session)  # type: ignore[arg-type]
+    return asyncio.run(
+        repo.sync_security_master(
+            rows, as_of_date=date(2026, 11, 24), ingested_at=AS_OF
+        )
+    )
+
+
+def test_full_market_insert_splits_under_bind_param_limit() -> None:
+    # 首次全量：5928 只 × 12 列 = 71,136 个绑定参数，单语句必炸 asyncpg
+    codes = [f"{i:06d}" for i in range(1, 5929)]
+    rows = [_master(code, listed=date(2026, 11, 10)) for code in codes]
+    session = _ChunkSession()
+
+    result = _chunk_result(session, rows)
+
+    assert len(session.chunk_rows) > 1
+    assert max(session.chunk_params) <= 32767
+    # 列数 × 行数 = 参数数：证明「按列数反推块大小」真的生效
+    assert all(params == count * 12 for count, params in zip(session.chunk_rows, session.chunk_params))
+    assert sum(session.chunk_rows) == len(rows)
+    # RETURNING 必须取并集：只留最后一块的话这里会少掉前面所有代码
+    assert result.inserted == tuple((code, date(2026, 11, 10)) for code in codes)
+
+
+def test_chunk_size_is_derived_from_column_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 预算 24 个参数 / 12 列 = 每块 2 行；5 只 → 2 + 2 + 1
+    monkeypatch.setattr(sync_repository, "_MAX_BIND_PARAMS", 24)
+    rows = [_master(f"{i:06d}", listed=date(2026, 11, 10)) for i in range(1, 6)]
+    session = _ChunkSession()
+
+    result = _chunk_result(session, rows)
+
+    assert session.chunk_rows == [2, 2, 1]
+    assert session.chunk_params == [24, 24, 12]
+    assert len(result.inserted) == 5
 
 
 # ------------------------------------------------------------------ 落库用例
@@ -369,3 +444,24 @@ async def test_security_master_backfills_only_null_and_is_idempotent() -> None:
         assert (await live.session.scalar(select(Security).where(Security.code == "600000"))).listed_date == date(1999, 11, 10)
         count = await live.session.scalar(text("SELECT count(*) FROM securities"))
         assert count == 4
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_security_master_bulk_insert_stays_under_asyncpg_param_limit() -> None:
+    """真库：3500 只（4.2 万参数）一次性落库不炸 asyncpg。
+
+    单测用假 session 数的是「语句里有多少个参数」，只有这条真库用例能证明
+    asyncpg 侧真的接受——没库时 LiveSchema 自动 skip。
+    """
+    ingested = datetime(2026, 11, 24, 15, 15, tzinfo=UTC)
+    async with LiveSchema() as live:
+        rows = [_master(f"{i:06d}", listed=date(2026, 11, 10)) for i in range(1, 3501)]
+        repo = SqlSyncRepository(live.session)
+
+        result = await repo.sync_security_master(
+            rows, as_of_date=date(2026, 11, 24), ingested_at=ingested
+        )
+        await live.session.commit()
+
+        assert len(result.inserted) == 3500
+        assert await live.session.scalar(text("SELECT count(*) FROM securities")) == 3500
