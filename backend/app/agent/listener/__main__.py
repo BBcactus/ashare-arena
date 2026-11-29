@@ -22,7 +22,7 @@ from pathlib import Path
 from app.agent.listener.daemon import Listener, ListenerConfig
 from app.agent.listener.runner import PRESETS
 from app.agent.listener.skill_sync import DEFAULT_INTERVAL_HOURS
-from app.shared.kernel.agent_naming import canonical_agent_id, env_var_name
+from app.shared.kernel.agent_naming import canonical_agent_id
 
 
 def _auto_update_enabled(args: argparse.Namespace) -> bool:
@@ -70,7 +70,7 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig | list[ListenerC
     parser.add_argument(
         "--api-key",
         default="",
-        help="agent 的 apikey（兼容用法；默认从 --api-key-file 或按 agent 的环境变量读）",
+        help="agent 的 apikey（兼容用法；通常用 --api-key-file 指向 workdir/agent-<id>/api-key）",
     )
     parser.add_argument(
         "--api-key-file",
@@ -193,7 +193,7 @@ def _read_key_file(raw: str) -> str:
 
 
 def _resolve_keys(args: argparse.Namespace) -> list[str]:
-    """优先级：显式多 key > 显式单 key > key 文件 > 按 agent 的环境变量 > 老全局变量。"""
+    """优先级：显式多 key > 显式单 key > key 文件。不读环境变量。"""
     keys = [k.strip() for k in (args.api_keys or "").split(",") if k.strip()]
     if keys:
         return keys
@@ -201,12 +201,6 @@ def _resolve_keys(args: argparse.Namespace) -> list[str]:
         return [args.api_key.strip()]
     if args.api_key_file:
         return [_read_key_file(args.api_key_file)]
-    names = [env_var_name(args.agent_id)] if args.agent_id else []
-    names.append("ARENA_API_KEY")
-    for name in names:
-        value = os.environ.get(name, "").strip()
-        if value:
-            return [value]
     return [""]
 
 

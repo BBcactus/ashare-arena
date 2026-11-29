@@ -112,7 +112,7 @@ def test_main_check_survives_gbk_stdout(monkeypatch) -> None:
         "preflight",
         lambda spec, **_kw: [
             Check("platform", True, "http://127.0.0.1:8700/health"),
-            Check("credentials", False, "缺少 apikey（--api-key 或 ARENA_API_KEY）"),
+            Check("credentials", False, "缺少 apikey（--api-key-file 或 --api-key）"),
         ],
     )
 

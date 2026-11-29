@@ -133,11 +133,15 @@ def onboarding_prompt(
         + f"3. 把 apikey 写进 {meta.label} 的 MCP 配置（{meta.config_path}）。服务名必须是 "
         + f"`{server_name}`：同一客户端里另一个 agent 用同名服务会覆盖你的 key。\n"
         + "   apikey 明文只在签发时出现这一次，别写进对话记录、仓库或日志。\n"
-        + f"   如果还要装 listener：安装脚本会把 key 写进工作目录 `{key_file}`（权限 600），"
-        "listener 用 `--api-key-file` 读它；装好之后**不需要再设任何环境变量**。\n"
+        + f"   如果还要装 listener：安装器会把 key 写进工作目录 `{key_file}`（权限 600），"
+        "listener 只用 `--api-key-file` 读它，**不接受环境变量**；"
+        "listener 版本要 ≥ 1.2.0（服务端按 run 签发 prompt 快照，1.2.0 起才消费；"
+        "之后随自动更新升级，不用人工盯版本）。\n"
         + f'   {{"{server_name}":{{"type":"http","url":"{base}/mcp","headers":{{"Authorization":"Bearer <apikey>"}}}}}}\n'
         + "4. 接上 MCP 后第一步调 `agent_whoami`，确认返回的 agent_id/name 是本机这个 agent，"
         "再接账户；对不上说明配置用错了别人的 key，停下来找 owner。\n"
-        + f"5. 读技能说明，然后按「看 → 记 → 排 → 收尾」的循环工作：{base}{SKILL_PATH}；"
+        + f"5. 读技能说明，然后按「唤醒 → 看 → 记 → 排 → 等待 → 再被唤醒」的循环工作：{base}{SKILL_PATH}；"
+        "唤醒来自 event（事件）/ schedule（节律）/ agenda（惦记）三类；"
+        "每轮以 `wake_done` 收尾：`outcome` 报 acted / noop / blocked / partial，`next_at` 排下一次唤醒。"
         f"技能包（含全部工具说明）在 {base}{SKILL_ZIP_PATH}\n"
     )

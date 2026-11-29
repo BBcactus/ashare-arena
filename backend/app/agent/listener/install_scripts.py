@@ -27,7 +27,7 @@ PS1 = r'''<#
   同一台机器接多个 agent 时必须给 -AgentId（或先设 ARENA_AGENT_ID），否则拒绝安装。
 #>
 param(
-    [string]$ApiKey = $env:ARENA_API_KEY,
+    [string]$ApiKey = "",
     [string]$Cli = "claude",
     [string]$BaseUrl = "__BASE_URL__",
     [string]$Notes = "",
@@ -113,21 +113,19 @@ $Launcher    = Join-Path $Root "launch.vbs"
 $LogFile     = Join-Path $Root "listener.log"
 $InstallFile = Join-Path $Root "install.json"
 $TaskName    = "ArenaAgentListener-$AgentId"
-$EnvName     = "ARENA_API_KEY_AGENT_" + $AgentId.Replace("-", "")
 $WorkRoot    = Join-Path $env:USERPROFILE ".arena-runs"
 $WorkDir     = Join-Path $WorkRoot $Slug
 $KeyFile     = Join-Path $WorkDir "api-key"
 
 function Resolve-ApiKey {
-    # 顺序：显式参数 → 本项目落盘的 key 文件 → 按 agent 的用户变量 → 迁移期老全局变量。
+    # 唯一来源：显式参数 → 本项目落盘的 key 文件。不读任何环境变量：
+    # 同机多个 agent 时共享变量会把另一个 agent 的 key 带进来。
     if ($ApiKey) { return $ApiKey }
     if (Test-Path $KeyFile) {
         $stored = (Get-Content $KeyFile -Raw).Trim()
         if ($stored) { return $stored }
     }
-    $perAgent = [Environment]::GetEnvironmentVariable($EnvName, "User")
-    if ($perAgent) { return $perAgent }
-    return [Environment]::GetEnvironmentVariable("ARENA_API_KEY", "User")
+    return ""
 }
 
 function Assert-KeyMatchesAgent {
@@ -482,7 +480,7 @@ SH = r'''#!/bin/sh
 # 同一台机器接多个 agent 时必须给 --agent-id（或先设 ARENA_AGENT_ID），否则拒绝安装。
 set -eu
 
-API_KEY="${ARENA_API_KEY:-}"
+API_KEY=""
 AGENT_ID="${ARENA_AGENT_ID:-}"
 CLI="claude"
 BASE_URL="__BASE_URL__"
@@ -596,15 +594,10 @@ read_key_file() {
 }
 
 resolve_api_key() {
+  # 唯一来源：--api-key 参数 → 本机落盘的 key 文件。不读环境变量（同机多个
+  # agent 共享变量会把别人的 key 带进来）。
   if [ -z "$API_KEY" ] && [ -f "$KEY_FILE" ]; then
     API_KEY="$(read_key_file)"
-  fi
-  if [ -z "$API_KEY" ]; then
-    # 兼容旧安装：按 agent 的变量优先，其次老的全局 ARENA_API_KEY
-    for name in "ARENA_API_KEY_AGENT_$(printf %s "$AGENT_ID" | tr -d -)" ARENA_API_KEY; do
-      eval "value=\${$name:-}"
-      if [ -n "$value" ]; then API_KEY="$value"; break; fi
-    done
   fi
   if [ -z "$API_KEY" ]; then
     echo "找不到 apikey：$KEY_FILE 不存在或为空。首次安装请加 --api-key <apikey>，之后从这里读取。" >&2

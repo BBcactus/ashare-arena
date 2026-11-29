@@ -357,7 +357,7 @@ payload 无 `batch_id` 的旧唤醒仍走老路径（流式拼 `chat_message`）
 
 ## 12. 在线状态（切片 3 实现）
 
-- listener 启动即打一次、之后每 **30 秒** `POST /api/v1/agent/heartbeat`（`ARENA_API_KEY` 或用户 JWT 身份），
+- listener 启动即打一次、之后每 **30 秒** `POST /api/v1/agent/heartbeat`（apikey 由 key 文件带入，或用户 JWT 身份），
   服务端把 `bridge_channel(kind="listener")` 的 `last_seen_at` 更新、`status="connected"`。
 - 心跳 body 带 `active_runs`（本机正在跑的 `run_record.id` 列表，v0.4.0 起）与 `run_tokens`
   （`{run_id: 累计 token}`，item 111 / S3 起）：服务端在同一次事务里给这些
@@ -436,7 +436,7 @@ if settings.listener_watch_enabled:
 # 体检：平台 / 凭据 / CLI / 后端目录 + ACP adapter（第五项不阻断安装，见 13.2）
 python -m app.agent.listener.installer check --cli claude --api-key zt_xxx --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
 
-# 安装（--agent-id 强烈建议显式给；key 默认取 ARENA_API_KEY_AGENT_d51d9b8e4a3b47339f2c000000000003，见 13.3）
+# 安装（--agent-id 强烈建议显式给；key 用 --api-key-file 指向 workdir 的 api-key，见 13.3）
 python -m app.agent.listener.installer install --cli claude --api-key zt_xxx --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --notes ~/notes.md
 
 # 运维（本机只装了一个 agent 时可省略 --agent-id；多个时必须给，否则报「本机装了多个 agent」）
@@ -480,12 +480,15 @@ python -m app.agent.listener.installer uninstall --agent-id d51d9b8e-4a3b-4733-9
 
 - 两个平台的启动脚本都读**同一个相对位置**：`<workdir>/agent-<uuid>/api-key`，命令行只传 `--api-key-file`，
   key 不进命令行、也不进环境变量（`ps`/环境块里看不到，两个 agent 也不会串）。
-- installer 接受三种来源，优先级从高到低：`--api-key` / `--api-keys`（多 agent 一个进程）→
-  `ARENA_API_KEY_AGENT_<UUID的32位小写十六进制>` → 老的全机 `ARENA_API_KEY`。安装成功后一律写到上面的 key 文件。
+- installer 接受两种来源，优先级从高到低：`--api-key-file`（推荐，指向上面的 key 文件）→
+  `--api-key` / `--api-keys`（多 agent 一个进程，明文只在该次命令行里）。**不读环境变量**，
+  安装成功后一律写到上面的 key 文件。
 - 轮换：`installer install --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --api-key <新key>` 或分发脚本 `-Action update -ApiKey <新key> -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003`；
-  文件被覆盖，旧 key 在服务端吊销即可。**不要**手工 `setx ARENA_API_KEY`，那会把两个 agent 绑到同一个 key。
-- 兼容：老版本存在全机环境变量 `ARENA_API_KEY` 时仍能读（只作为兜底），但安装器不再写它；
-  检测到旧布局（`~/.arena-runs/listener` 或 `~/.arena-runs/agent-default`）会提示迁移，不自动删除。
+  文件被覆盖，旧 key 在服务端吊销即可。**不要**手工 `setx` 任何 key 变量——listener 不读环境变量，
+  也不会因为环境变量里有 key 就把两个 agent 绑到一起。
+- 版本下限：listener **≥ 1.2.0**。服务端按 run 签发 prompt 快照，1.2.0 起才消费；更老的版本会静默拿不到快照。
+  默认 **自动更新**（心跳发现落后就空闲换包重启），不需要人工盯版本；检测到旧布局
+  （`~/.arena-runs/listener` 或 `~/.arena-runs/agent-default`）会提示迁移，不自动删除。
 - **反面教材**：早期版本用 `icacls <home> /inheritance:r` 收紧整个目录 ACL，把 `SYSTEM`/`Administrators`
   的继承权限一并剥掉，结果脚本不可执行、日志写不进去，任务启动静默失败。现在只对 key 文件本身收紧。
 
@@ -1062,7 +1065,7 @@ key、workdir、MCP server 名、计划任务/systemd 单元**全部带 agent id
 |---|---|---|
 | MCP server 名 | `arena-agent-d51d9b8e-4a3b-4733-9f2c-000000000003` | `arena-agent-d51d9b8e-4a3b-4733-9f2c-000000000004` |
 | key 文件 | `~/.arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000003/api-key` | `~/.arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000004/api-key` |
-| env 兜底 | `ARENA_API_KEY_AGENT_d51d9b8e4a3b47339f2c000000000003` | `ARENA_API_KEY_AGENT_d51d9b8e4a3b47339f2c000000000004` |
+| key 来源 | `--api-key-file`（`~/.arena-runs/agent-<id>/api-key`） | 同左，各自一个文件 |
 | Windows 计划任务 | `ArenaAgentListener-d51d9b8e-4a3b-4733-9f2c-000000000003` | `ArenaAgentListener-d51d9b8e-4a3b-4733-9f2c-000000000004` |
 | Linux 单元 | `arena-listener-d51d9b8e-4a3b-4733-9f2c-000000000003.service` | `arena-listener-d51d9b8e-4a3b-4733-9f2c-000000000004.service` |
 | 安装目录 | `~/.arena/listener/agent-d51d9b8e-4a3b-4733-9f2c-000000000003/` | `~/.arena/listener/agent-d51d9b8e-4a3b-4733-9f2c-000000000004/` |
@@ -1186,7 +1189,7 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 | 重装报「已连上」，实际一个新实例都没起 | 同版本重装时旧心跳同时满足 `online` 与 `$Expect`；旧进程占锁让新进程以退出码 2 静默退出 | 装完另看本机进程与日志启动时间；根治要 `last_seen_at >= 安装开始` 或 `boot_id`（见 `docs/audit-2026-11-24-rebind.md` §A1） |
 | 计划任务里日志全是乱码 | 无控制台时 Windows 按 ANSI 代码页编码 stdout | `run.cmd` 里 `chcp 65001` + `PYTHONUTF8/PYTHONIOENCODING`，bootstrap 里再 `reconfigure(encoding="utf-8")` |
 | 中文 Windows 跑 `python -m app.agent.listener.installer check` 直接 traceback 退出 | 体检输出用 `✓`/`✗`，控制台代码页 936（GBK）没有这两个字符，`UnicodeEncodeError` 冒到 CLI；用户侧 agent 把「崩了」读成「装失败」并错误降级 cli | `console_output.py`：入口按流探测编码，能安全切 UTF-8 就 `reconfigure`（Windows 真控制台先 `SetConsoleOutputCP(65001)`，切不成回滚代码页），否则符号退化成 `[OK]`/`[!!]` 且 `errors="replace"`；所有输出经 `emit()` 兜底，任何路径都不抛编码异常 |
-| 同机两个 agent 接同一客户端，后装的把先装的顶掉 | MCP server 名都叫 `ashare-arena`，`claude mcp add` 同名即覆盖；安装脚本又都 `setx ARENA_API_KEY` 写同一个用户变量 | server 名 `arena-agent-<id>`、env 名 `ARENA_API_KEY_AGENT_<UUID的32位小写十六进制>`、key 落 `<workdir>/agent-<uuid>/api-key`；配置追加合并且装前校验 key 归属 |
+| 同机两个 agent 接同一客户端，后装的把先装的顶掉 | MCP server 名都叫 `ashare-arena`，`claude mcp add` 同名即覆盖；安装脚本又都 `setx ARENA_API_KEY` 写同一个用户变量 | server 名 `arena-agent-<id>`、key 落 `<workdir>/agent-<uuid>/api-key` 且只从 `--api-key-file` 读（不读环境变量）；配置追加合并且装前校验 key 归属 |
 
 ### 15.2 验收脚本（本机端到端）
 
@@ -1247,7 +1250,7 @@ agent 读的工具说明、交易纪律、脚本）落后。两者是两条独�
   `skill_manifest_url` / `skill_zip_sha256` / `skill_size` / `mcp_servers` / `mcp_rename_rule` /
   `transport_hint` / `docs{install,acp}` / `credential_hint`。
   - **绝不回明文 key**：`headers_hint` 只写 `Authorization: Bearer <本机凭据>`，`credential_hint` 说明
-    「key 由 listener 用本机凭据（`~/.arena-runs/agent-<id>/api-key` 或 `ARENA_API_KEY*`）带入」。bootstrap
+    「key 由 listener 从本机 key 文件（`~/.arena-runs/agent-<id>/api-key`）读入后带入」。bootstrap
     是给「已经拿到 key 的人」核对配置的，不是发凭据的地方。
   - `mcp_servers[].name` 来自 `listener/acp/mcp_names.BASE_MCP_NAME`，与 ACP `session/new` 实际下发的
     名字同源；codex 撞名时的 `-agent` 后缀也在同一常量里，**不手抄第二份**。

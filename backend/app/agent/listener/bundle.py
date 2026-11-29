@@ -52,9 +52,9 @@ README = """# Arena Listener v{version}
 3. 常驻交给系统（Windows 计划任务 / systemd），**别用 python -m app.agent.listener.installer**
    —— 那是给开发者在本仓库里用的。
 
-同一台机器接多个 agent 时，每个 agent 一份 workdir、一份 key 文件、一个 `--agent-id`；
-新安装**不需要设任何环境变量**（旧安装留下的 `ARENA_API_KEY_AGENT_<...>` / `ARENA_API_KEY`
-只作兼容读取）。
+同一台机器接多个 agent 时，每个 agent 一份 workdir、一份 key 文件、一个 `--agent-id`。
+key 只从 `--api-key-file` 或 `--api-key` 来，**不接受环境变量**；本包要求 listener ≥ 1.2.0
+（运行包就是当前版本，直接用 `install.ps1` / `install.sh` 装或 `-Action update` 升级即可）。
 
 权限：owner 指令 = full（可下单，仍受 mandate/熔断约束）；平台事件 = held（只能看/记/排/撤单）。
 """

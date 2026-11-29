@@ -1,7 +1,7 @@
 """多 agent 隔离：同一台机器上的两个 agent 不能共用任何落盘位置或 MCP 标识。
 
 owner 的原话是「如果两个 agent 连接同一个 claude code 或者 codex，将 apikey 给替换了」——
-这里守的就是那件事：路径、server 名、env 名、任务/单元名都按 agent id 分开，
+这里守的就是那件事：路径、server 名、任务/单元名都按 agent id 分开，
 并且把两份配置合并进同一个文件时是追加而不是替换。
 """
 
@@ -11,7 +11,6 @@ import json
 
 from app.identity.application.engines import mcp_config_for
 from app.shared.kernel.agent_naming import (
-    env_var_name,
     installer_home_for,
     key_path_for,
     mcp_server_name,
@@ -28,7 +27,6 @@ def test_every_naming_surface_differs_between_agents(tmp_path) -> None:
         (key_path_for(AGENT_3, home=tmp_path), key_path_for(AGENT_4, home=tmp_path)),
         (installer_home_for(AGENT_3, home=tmp_path), installer_home_for(AGENT_4, home=tmp_path)),
         (mcp_server_name(AGENT_3), mcp_server_name(AGENT_4)),
-        (env_var_name(AGENT_3), env_var_name(AGENT_4)),
         (task_name(AGENT_3), task_name(AGENT_4)),
         (unit_name(AGENT_3), unit_name(AGENT_4)),
     ]
