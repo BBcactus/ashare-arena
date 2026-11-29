@@ -117,6 +117,9 @@ class Job:
     `every` / `until`：**窗口轮询**（目前只有龙虎榜）。`at` 起每 `every` 秒试一次，
     `until` 之后的第一轮是收尾尝试，跑完当天不再触发。为什么不给 37 个时点各注册
     一个 Job：`task_run` 会被同一天 37 行「空结果」刷满，执行历史反而看不出哪天真缺数据。
+
+    `trading_day_only`：默认 `True`（A 股交易日才跑）。外盘这类跟别人市场日历的任务
+    置 `False`——A 股休市它照样收盘，被 A 股日历拦掉就会整段假期停在旧日期。
     """
 
     name: str
@@ -127,6 +130,8 @@ class Job:
     every: float | None = None
     #: 窗口收尾时点；None = 不收尾（配合 `every` 使用）。
     until: time | None = None
+    #: 是否只在 A 股交易日运行；False = 非交易日（周末/假期）也跑。
+    trading_day_only: bool = True
 
 
 @dataclass(frozen=True)
@@ -426,11 +431,16 @@ class DataScheduler:
         moment = now or now_cn()
         day = moment.date()
         started = await self._tick_intervals(moment)
-        if not await self._is_trading_day(day):
+        # 非交易日只放行 `trading_day_only=False` 的任务（外盘跟的是别人的日历，
+        # A 股休市它照常收盘）；`_ensure_history` 照旧要用，否则周末重启会把同一时点
+        # 再跑一遍。
+        trading_day = await self._is_trading_day(day)
+        due_jobs = [job for job in self._jobs if trading_day or not job.trading_day_only]
+        if not due_jobs:
             return started
         if not await self._ensure_history(day):
             return started
-        for job in self._jobs:
+        for job in due_jobs:
             if job.name in self._running or self._done.get(job.name) == day:
                 continue
             if not self.enabled(job.name):
@@ -680,8 +690,11 @@ class DataScheduler:
             Job("lhb", time(17, 0), _lhb, every=LHB_POLL_SECONDS, until=LHB_WINDOW_END),
             # 池内资金流：吃当天已落库的池子(15:05)/个股资金流(15:20)/板块资金流(15:40)/成分(16:00)
             Job("pool-flow", time(16, 15), _pool_flow),
-            # 外盘日线：美股收盘后任意时点都能拿到最近一根已收盘的日线，排在 A 股采集之后
-            Job("overseas", time(16, 20), _overseas),
+            # 外盘日线：美股收盘后任意时点都能拿到最近一根已收盘的日线，排在 A 股采集之后。
+            # 跟的是美/亚/欧的日历，不受 A 股交易日历限制（`trading_day_only=False`）：
+            # 美股周五（半日市）收盘在北京 11-28 02:00，周末不跑就得到下周一 16:20 才入库，
+            # 整个周末「外盘」卡片停在 11-25（实测：美股三只 11-25，亚欧七只已是 11-27）。
+            Job("overseas", time(16, 20), _overseas, trading_day_only=False),
             # 两融 T+1 发布：16:25 取到的「最新一行」就是昨天（或上一交易日）那行；
             # 排在 16:30 的 data-freshness 只读守卫之前，让守卫读到的是已完成的两融写入（同点触发顺序不确定）
             Job("margin", time(16, 25), _margin),

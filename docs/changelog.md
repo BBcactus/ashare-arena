@@ -18,6 +18,16 @@ code_anchor: []
 - 文档：`docs/design/market-indexes.md` 新建，`docs/README.md` 领域索引登记一行；给出「目录常量收敛 6 处硬编码 + `/market/indexes`、扩展日线、指数分时」三个接口与 A0–A4 切片估时。
 - 验证：`python scripts/check_docs.py` → 0 error 0 warning；`(cd backend && python -m scripts.check_changelog_monotonic)` → 通过（纯新增段落）。
 
+### ✅ 已落地：外盘日线不再被 A 股交易日历拦掉（item 308，2026-11-30）
+
+- 现象：owner 2026-11-30 00:39 在 `/market` 的「外盘」卡片看到日期停在 **2026-11-25**，问「最近外盘行情挂了？」。
+- 诊断（只读，未写任何数据）：`overseas_kline` 里美股三只（`100.DJIA` / `100.NDX` / `100.SPX`）最新 `us_date = 2026-11-25`，亚欧七个标的（`100.HSI` / `100.N225` / `100.KS11` / `100.GDAXI` / `100.FTSE` / `100.UDI` / `101.GC00Y`）已到 **2026-11-27**；按日期分布 11-27 有 7 个 secid、11-26 有 7 个（美股缺席 = 感恩节休市）、11-25 有 10 个。`task_run` 里 `overseas` 11-23～11-27 每天 16:20:0x 全 `ok`（1.7–2.0s），**11-28/29 无记录**（周末）。上游实测（东财 `push2his` kline，10 个 secid 全 HTTP 200）**现在就有 11-27**：DJIA 50774.94 / NDX 24129.50 / SPX 7297.49 —— 不是上游变更、不是封禁、也不是解析/写入失败。
+- 根因：`overseas`（10 个标的）跟的是美/亚/欧的市场日历，却被挂在 A 股交易日历下面——`DataScheduler.tick()` 一进 `if not await self._is_trading_day(day): return started` 就整轮返回。11-27 16:20 那次运行时美股当日还没开盘（北京 16:20 = 美东 03:20），11-26 感恩节休市，所以美股「最近一根已收盘日线」确实是 11-25；而 11-27 是**半日市**（收盘在北京 11-28 02:00），周末不跑就得到 11-30 16:20 才入库。卡片块尾日期又取的是 `rows[0]`（道琼斯），于是整条横条看起来停在 11-25，实际 7/10 已是 11-27。
+- 修法：`Job` 新增 `trading_day_only: bool = True`；`tick()` 改成非交易日只放行 `trading_day_only=False` 的任务（`_ensure_history` 照旧要跑，否则周末重启会把同一时点再跑一遍）；`overseas` 置 `False`。副作用是长假期间外盘也不再整段冻结（A 股休市、美股照常收盘）。其余日任务（三池/日线/龙虎榜/两融/新鲜度守卫）仍只在 A 股交易日跑。
+- 回归：`backend/tests/test_scheduler.py` 新增 `test_non_trading_day_still_runs_overseas`（非交易日只跑 overseas、且当天仍只跑一次）与 `test_job_is_trading_day_only_by_default`（默认仍按 A 股日历）。
+- 文档：`docs/collection-schedule.md` 两处标注 `overseas` 含非交易日，并说明为什么（顺带把「9 条」订正为「10 条」）。
+- 遗留（需 owner 批准，本次**未执行**）：11-27 的美股三根日线要等 11-30 16:20 的自动任务才入库；想立刻补齐跑 `cd backend && python -m scripts.sync_marketdata --what overseas`（10 个 secid × 520 根 upsert，实际新增 3 行：`100.DJIA` / `100.NDX` / `100.SPX` 的 2026-11-27）。另：卡片块尾日期是 `rows[0]`（道琼斯）的日期，语义是「最旧一行」的保守口径，是否改成逐行标注由 owner 定。
+
 ### ✅ 已落地：对话与唤醒并发架构设计文档（`docs/design/agent-concurrency.md`，item 306，2026-11-30）
 
 - 调研（不改代码）：listener 现为单进程串行 `claim(limit=1)` → 跑完 → 再 claim（`backend/app/agent/listener/daemon.py:765-810`），对话轮与后台唤醒轮互相排队；ACP 会话按 CLI 名单键复用（`session_reuse.py:75-77`），一条线重建/轮换会断另一条线；记忆每轮同步本地文件（`daemon.py:823`/`:838`），并发会丢更新；回复落库服务端已按 batch_id 原子分配序号（`backend/app/agent/infrastructure/sql_repository.py:1397-1409`），但 daemon 侧另有 `room_id` 兜底（`daemon.py:2085-2089`）形成两套路由。

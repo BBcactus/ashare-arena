@@ -35,6 +35,10 @@ def _at(hour: int, minute: int) -> datetime:
     return datetime(2026, 11, 20, hour, minute, tzinfo=CN_TZ)
 
 
+async def _noop() -> dict:
+    return {}
+
+
 def _scheduler(trading: bool = True) -> DataScheduler:
     scheduler = DataScheduler(settings, _Market(trading))  # type: ignore[arg-type]
     scheduler._jobs = []  # 用测试自己的任务表
@@ -69,6 +73,40 @@ def test_non_trading_day_skips_everything():
     scheduler = _scheduler(trading=False)
     scheduler._jobs = [Job("pools", time(0, 0), _run)]
     assert asyncio.run(scheduler.tick(now=_at(15, 30))) == []
+
+
+def test_non_trading_day_still_runs_overseas():
+    """外盘跟的是美/亚/欧的日历：A 股休市（周末/假期）它照常收盘，必须照跑。
+
+    2026-11-27 美股半日市收盘在北京 11-28 02:00，周末不跑就要等到 11-30 16:20 才入库——
+    整个周末「外盘」卡片停在 11-25，owner 当成采集挂了报上来。
+    """
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("ran")
+        return {}
+
+    scheduler = _scheduler(trading=False)
+    scheduler._jobs = [
+        Job("pools", time(15, 5), _run),
+        Job("overseas", time(16, 20), _run, trading_day_only=False),
+    ]
+
+    async def scenario() -> None:
+        assert await scheduler.tick(now=_at(16, 19)) == []
+        assert await scheduler.tick(now=_at(16, 20)) == ["overseas"]
+        await asyncio.sleep(0)
+        assert await scheduler.tick(now=_at(16, 21)) == []
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+    assert calls == ["ran"]
+
+
+def test_job_is_trading_day_only_by_default():
+    """默认仍按 A 股交易日跑：只有显式置 `False` 的任务才享受非交易日放行。"""
+    assert Job("pools", time(15, 5), _noop).trading_day_only is True
 
 
 def test_running_job_is_not_started_twice():
