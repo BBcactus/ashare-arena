@@ -226,6 +226,21 @@ def test_listener_doc_persists_key_and_uses_agent_id() -> None:
     assert "setx" not in text
 
 
+def test_docs_do_not_ask_agents_to_set_env_vars() -> None:
+    # 安装器把 key 写进 workdir/api-key（0600），listener 用 --api-key-file 读；
+    # 环境变量这套不再支持，文档里不能出现任何一处。
+    for engine in ENGINES:
+        text = render_install_md(BASE, engine)  # type: ignore[arg-type]
+
+        assert "只做 MCP 的客户端（Cursor / Cline）放进按 agent 命名的环境变量" not in text
+        assert "环境变量（仅备选）" not in text
+        assert "ARENA_API_KEY" not in text
+        assert "旧安装兼容" not in text
+        assert "apikey 文件（安装器写入，0600）" in text
+        assert "--api-key-file" in text
+        assert "1.2.0" in text
+
+
 def test_index_doc_also_covers_multi_agent() -> None:
     text = render_install_index_md(BASE)
 

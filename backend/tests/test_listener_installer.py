@@ -26,7 +26,6 @@ from app.agent.listener.daemon import FileLock, ListenerConfig
 from app.agent.listener.installer import Check, InstallSpec
 from app.agent.listener.win_console import EXIT_NOT_FOUND, decode_console, run_win
 from app.shared.kernel.agent_naming import (
-    env_var_name,
     key_path_for,
     mcp_server_name,
     task_name,
@@ -155,6 +154,33 @@ def test_run_script_reads_key_file_and_never_embeds_clear_text_key(spec: Install
         assert "ARENA_API_KEY" not in script
 
 
+def test_installer_ignores_api_key_environment(monkeypatch, tmp_path) -> None:
+    # 防回退：安装器只认 --api-key / --api-key-file；环境里留着旧变量也不能被读进来。
+    monkeypatch.setenv("ARENA_API_KEY", "zt_env_global")
+    monkeypatch.setenv("ARENA_API_KEY_AGENT_" + AGENT_3.replace("-", ""), "zt_env_agent")
+    args = SimpleNamespace(
+        agent_id=AGENT_3,
+        api_key="",
+        api_key_file="",
+        cli="claude",
+        base_url="http://h",
+        notes="",
+        workdir=str(tmp_path),
+        backend=str(tmp_path),
+    )
+    spec = installer._spec_from_args(args)
+    assert spec.api_key == ""
+
+
+def test_listener_runtime_ignores_api_key_environment(monkeypatch) -> None:
+    # 运行时同样只认参数 / key 文件：环境变量里有 key 也不读。
+    from app.agent.listener.__main__ import _resolve_keys
+
+    monkeypatch.setenv("ARENA_API_KEY", "zt_env_global")
+    args = SimpleNamespace(api_keys="", api_key="", api_key_file="", agent_id=AGENT_3)
+    assert _resolve_keys(args) == [""]
+
+
 def test_key_file_lives_in_agent_workdir(spec: InstallSpec) -> None:
     assert spec.key_path == spec.resolved_workdir / "api-key"
     assert spec.key_path == spec.workdir / f"agent-{spec.agent_id}" / "api-key"
@@ -180,7 +206,6 @@ def test_two_agents_get_distinct_paths_and_names(spec: InstallSpec) -> None:
     assert task_name(AGENT_3) != task_name(AGENT_4)
     assert unit_name(AGENT_3) != unit_name(AGENT_4)
     assert mcp_server_name(AGENT_3) != mcp_server_name(AGENT_4)
-    assert env_var_name(AGENT_3) != env_var_name(AGENT_4)
 
 
 def test_key_file_is_written_into_workdir(spec: InstallSpec, monkeypatch) -> None:

@@ -316,10 +316,23 @@ def test_install_sh_errors_with_expected_key_path(tmp_path: Path) -> None:
 def test_install_ps1_isolates_agent_paths_and_names() -> None:
     script = render_install_ps1("https://arena.example.com")
     assert "ArenaAgentListener-$AgentId" in script
-    assert '"ARENA_API_KEY_AGENT_" + $AgentId.Replace("-", "")' in script
     assert "--api-key-file" in script
     # key 由脚本写进 agent workdir，不再 setx 一个全机共享的 ARENA_API_KEY
     assert "setx" not in script.lower()
+    # env 回退已删：脚本里不再出现任何 apikey 环境变量（ARENA_AGENT_ID 是 agent id，不算 key）
+    assert "ARENA_API_KEY" not in script
+    assert "GetEnvironmentVariable" not in script
+
+
+def test_generated_install_scripts_never_read_api_key_from_env() -> None:
+    # 防回退：Windows / Linux 两段生成文本都不许再把 apikey 从环境变量读回来，
+    # 且必须仍然用 --api-key-file 把落盘的 key 交给 listener。
+    for script in (
+        render_install_ps1("https://arena.example.com"),
+        render_install_sh("https://arena.example.com"),
+    ):
+        assert "ARENA_API_KEY" not in script
+        assert "--api-key-file" in script
 
 
 def test_capabilities_cover_listener_features() -> None:
