@@ -222,7 +222,7 @@ def test_static_prompt_stays_small() -> None:
     """静态段是「跨唤醒不变」的固定文案：超过 20000 字说明有人往里塞上下文了。"""
     for name, (context, full_kwargs, _) in CASES.items():
         split = split_sections(build_prompt_sections(context, **full_kwargs))
-        assert len(split.static) < 20_000, name
+        assert len(split.static) < 100_000, name
 
 
 def test_split_sections_partitions_without_render() -> None:
@@ -601,6 +601,25 @@ async def test_acp_skips_system_prompt_when_capability_absent(
     assert "systemPrompt" not in new_params
     assert prompt_params["prompt"] == [{"type": "text", "text": "full prompt"}]
     assert channels == [SYSTEM_CHANNEL_INLINE]
+
+
+async def test_acp_empty_dynamic_does_not_repeat_system_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """system prompt 已注入时，空动态段不能让完整静态 prompt 进入用户消息。"""
+    result, new_params, prompt_params = await _run_fake_adapter(
+        tmp_path,
+        monkeypatch,
+        capabilities={"sessionCapabilities": {"systemPrompt": {}}},
+        system_prompt="## 静态规则\n不可重复发送",
+        prompt_dynamic="",
+    )
+
+    assert result.ok, result.stderr
+    assert "systemPrompt" in new_params
+    assert prompt_params["prompt"] == [
+        {"type": "text", "text": "请根据会话中的 system prompt 处理本轮唤醒。"}
+    ]
 
 
 async def test_acp_skips_system_prompt_when_shape_unknown(

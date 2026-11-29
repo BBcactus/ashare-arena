@@ -349,11 +349,6 @@ export function ContextTab({ agentId }: { agentId: AgentId }) {
                     </TableCell>
                     <TableCell className="text-xs">
                       <div>{view.injection}</div>
-                      {item.unused_full > 0 ? (
-                        <div className="text-muted-foreground">
-                          {item.unused_full} 条未发送
-                        </div>
-                      ) : null}
                     </TableCell>
                     <TableCell className="max-w-[16rem] text-xs">
                       <span title={view.verdictFull ?? undefined}>

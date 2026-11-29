@@ -146,9 +146,7 @@ _RUN_PROFILE_KEYS = frozenset(_BASE_RUN_PROFILE)
 _BUDGET_KEYS = frozenset({"max_tokens_per_day", "max_runs_per_day", "max_cost_per_day_cny"})
 _OUTPUT_CONTRACT_KEYS = frozenset({"deliverable", "format", "sections", "requires_evidence"})
 
-#: prompt 段键（与 `app/agent/listener/prompt.py` 的 `PROMPT_SECTION_KEYS` 逐字一致）。
-#: 11 段 system 全部由 listener 强制保留（`docs/design/system-prompt-composition.md`
-#: §2.1），这里的 `sections` 只是默认值；动态段由 listener 自己决定是否渲染。
+#: 默认启用的 prompt 段。system 11 段由 listener 强制保留，动态段由本轮数据决定是否渲染。
 _PROMPT_SECTIONS: tuple[str, ...] = (
     "platform",
     "who",
@@ -161,6 +159,11 @@ _PROMPT_SECTIONS: tuple[str, ...] = (
     "subscriptions",
     "config",
     "closing",
+    "situation",
+    "market_stream",
+    "event_delta",
+    "capital_delta",
+    "owner_notes",
 )
 
 #: 轻唤醒（lite 轮）默认只接平台随机主动唤醒；`market.watch_hit` 通常要动作，仍走完整轮

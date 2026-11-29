@@ -42,6 +42,7 @@ from app.identity.infrastructure.account_rules import SqlAgentAccountRules
 from app.identity.infrastructure.agent_environment import (
     contest_rows,
     environment_snapshot,
+    prompt_environment_signature,
 )
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
@@ -531,9 +532,13 @@ async def agent_environment_rebuild_key(identity: AgentIdentityDep):
     """
     async with session_scope() as session:
         rows = await contest_rows(session, agent_id=identity.agent.id)
+        prompt_signature = await prompt_environment_signature(
+            session, agent_id=identity.agent.id
+        )
     return api_ok(
         {
             "competition_signature": competition_signature(rows),
+            "prompt_environment_signature": prompt_signature,
             "contest_count": len(rows),
             "as_of": to_beijing_iso(now_cn()),
         }

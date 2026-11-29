@@ -342,10 +342,32 @@ def test_role_kind_default_profiles_are_wired(kind: str) -> None:
     prompt_profile = default_prompt_profile(kind)
     lite = default_lite_profile(kind)
 
-    assert prompt_profile["sections"] == list(PROMPT_SECTION_KEYS)
+    assert prompt_profile["sections"] == [
+        *PROMPT_SECTION_KEYS,
+        "situation",
+        "market_stream",
+        "event_delta",
+        "capital_delta",
+        "owner_notes",
+    ]
     assert prompt_profile["lite"] == lite
     assert lite["event_types"] == ["agent.proactive_glance"]
     assert lite["enabled"] is (kind != "review")
+
+
+def test_server_profile_keeps_dynamic_context_out_of_system_prompt() -> None:
+    """服务端默认 profile 只列静态段时，唤醒说明、记忆索引和 owner 补充仍进 user 段。"""
+    context = _ctx(prompt_profile=default_prompt_profile("trading"))
+    split = split_prompt(
+        context,
+        owner_notes="不追高。",
+        memory_index="## 记忆索引\n- 交易复盘",
+    )
+
+    assert "## 现在什么情况" not in split.static
+    assert "## 现在什么情况" in split.dynamic
+    assert "## 记忆索引" in split.dynamic
+    assert "## owner 的持久指令" in split.dynamic
 
 
 # ---- 账户板块（item 275-S4）：板块行落在 role 段 ------------------------------

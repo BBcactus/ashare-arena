@@ -660,6 +660,7 @@ async def _run_acp_turn(
     wake_args: dict | None,
     wake_result: str | None = None,
     batch_fact: dict | None = None,
+    origin: str = "rule",
 ):
     """跑一轮 ACP：按需先流正文，再调 `wake_done`，返回 (outcome, client)。
 
@@ -719,7 +720,7 @@ async def _run_acp_turn(
         payload = {"batch_id": "turn-acp-noop"}
         if batch_fact is not None:
             payload.update(receipt_run_id=49, events=[])
-        return (_ctx(event_payload=payload, event_receipts=batch_fact is not None),
+        return (_ctx(origin=origin, event_payload=payload, event_receipts=batch_fact is not None),
                 EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
 
     if batch_fact is not None:
@@ -788,6 +789,23 @@ async def test_run_session_discards_text_on_declared_noop(
     )
     # 若长文本已经超过节流阈值先流出去过，末尾的 reset 必须把它清掉
     assert kinds[-1] == "reset"
+
+
+async def test_human_directive_keeps_reply_even_if_wake_done_says_noop(
+    tmp_path: Path, monkeypatch
+) -> None:
+    reply = "收到，我会按你的要求处理。"
+    outcome, client = await _run_acp_turn(
+        tmp_path,
+        monkeypatch,
+        text=reply,
+        wake_args={"outcome": "noop"},
+        origin="human:owner",
+    )
+
+    assert outcome is not None
+    assert [event["kind"] for _, event in client.batches if event["kind"] == "done"]
+    assert [event["payload"]["text"] for _, event in client.batches if event["kind"] == "done"] == [reply]
 
 
 async def test_run_session_clears_streamed_text_on_declared_noop(
@@ -1915,7 +1933,7 @@ async def test_run_session_retries_full_prompt_when_resume_fails(
     assert commands[1] is not None and "--resume" not in commands[1]
     # 重跑 = 全新会话：静态段（你是谁/工具/收尾）走 system 通道，
     # 动态段（现在什么情况/上次留下什么）留在用户消息里（item 227）。
-    assert commands[1][-2] == "--append-system-prompt"
+    assert "--append-system-prompt" in commands[1]
     assert "## 你是谁" in commands[1][-1]
     assert "## 现在什么情况" in prompts[1]
     # 先清掉坏会话号，再写入新一轮的

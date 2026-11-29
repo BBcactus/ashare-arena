@@ -1359,11 +1359,11 @@ async def run_acp_streaming(
         prompt_text = resume_prompt if used_resume else prompt
         if system_channel != SYSTEM_CHANNEL_INLINE:
             # 静态段已经在会话的 system 里（本轮新注入，或上一轮遗留），用户消息只发动态段；
-            # 动态段为空时退回全量——宁可重复，不可丢内容。
+            # 动态段为空时只发一个短触发语，绝不能把 system prompt 再塞进用户消息。
             dynamic_text = (
                 resume_prompt_dynamic if used_resume else prompt_dynamic
             )
-            prompt_text = dynamic_text or prompt_text
+            prompt_text = dynamic_text or "请根据会话中的 system prompt 处理本轮唤醒。"
         prompt_future = asyncio.ensure_future(
             request(
                 "session/prompt",

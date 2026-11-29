@@ -101,6 +101,63 @@ def test_owner_section_renders_name_accounts_and_pool() -> None:
     assert "account_query" in prompt and "position_query" in prompt
 
 
+def test_owner_section_renders_each_account_rules_and_playbook_details() -> None:
+    prompt = build_prompt(
+        _ctx(
+            owner_user_id=9,
+            owner_name="阿戊",
+            accounts={
+                "active": 2,
+                "limit": 5,
+                "contest": 0,
+                "list": [
+                    {
+                        "id": "acct-a",
+                        "name": "账户 A",
+                        "is_default": True,
+                        "rules": {
+                            "max_position_pct": 0.2,
+                            "max_gross_pct": 0.6,
+                            "max_daily_loss_pct": 0.03,
+                            "max_trades_per_day": 5,
+                            "allowed_boards": ["main"],
+                            "allowed_playbooks": ["breakout"],
+                            "forbidden": ["ST"],
+                        },
+                        "playbooks": [
+                            {
+                                "key": "breakout",
+                                "name": "Breakout",
+                                "template": {"entry": "volume breakout", "exit": "below moving average"},
+                            }
+                        ],
+                    },
+                    {
+                        "id": "acct-b",
+                        "name": "账户 B",
+                        "rules": {
+                            "max_position_pct": 0.1,
+                            "max_gross_pct": 0.3,
+                            "max_daily_loss_pct": 0.02,
+                            "max_trades_per_day": 2,
+                            "allowed_boards": ["main"],
+                            "allowed_playbooks": [],
+                            "forbidden": [],
+                        },
+                        "playbooks": [],
+                    },
+                ],
+            },
+        )
+    )
+    assert "#### 账户 A（account_id=acct-a）（默认账户）" in prompt
+    assert "#### 账户 B（account_id=acct-b）" in prompt
+    assert "Breakout" in prompt and "breakout" in prompt
+    assert "volume breakout" in prompt
+    assert "below moving average" in prompt
+    assert "总仓 ≤ 30%" in prompt
+
+
 def test_platform_agent_owner_wording() -> None:
     prompt = build_prompt(_ctx(owner_is_platform=True))
     assert "平台公共 agent，没有 owner" in prompt
@@ -237,11 +294,11 @@ def test_signature_changes_when_entry_disappears() -> None:
 def test_rebuild_fingerprint_includes_competition_signature() -> None:
     me = _me()
     assert rebuild_fingerprint(me, "sig-a") != rebuild_fingerprint(me, "sig-b")
-    assert PROMPT_BUILD_VERSION == 1
+    assert PROMPT_BUILD_VERSION == 2
 
 
-def test_rebuild_fingerprint_ignores_copy_and_subscriptions() -> None:
-    """文案/打法正文/订阅/盯盘数不进指纹：改了只通知（S2a），不重建会话。"""
+def test_rebuild_fingerprint_tracks_role_and_playbook_prompt_content() -> None:
+    """注入 system 的角色或打法名称变化时必须重建会话。"""
     base = _me()
     copy_changed = _me(
         brief={"tagline": "进取"},
@@ -250,7 +307,7 @@ def test_rebuild_fingerprint_ignores_copy_and_subscriptions() -> None:
         watch_count=9,
     )
     assert base != copy_changed  # 字段确实多出来了
-    assert rebuild_fingerprint(base, "sig") == rebuild_fingerprint(copy_changed, "sig")
+    assert rebuild_fingerprint(base, "sig") != rebuild_fingerprint(copy_changed, "sig")
     # 权限边界一变就必须重建
     assert rebuild_fingerprint(base, "sig") != rebuild_fingerprint(
         _me(mandate={"max_position_pct": 0.1}), "sig"

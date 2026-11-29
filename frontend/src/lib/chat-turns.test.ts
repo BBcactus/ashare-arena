@@ -75,7 +75,7 @@ test("当前 agent 已落库的回合让位给服务端消息，不再算 pendin
   assert.equal(derived.activeBatchId, "turn-alpha");
 });
 
-test("当前 agent 最后一条用户消息没被回复时接上它的 batch", () => {
+test("刷新后未回复的历史用户消息不被误认为仍在运行", () => {
   const items = [
     message("user", { client_message_id: "c-1", batch_id: "turn-1" }),
     message("user", { client_message_id: "c-2", batch_id: "turn-2" }),
@@ -83,7 +83,7 @@ test("当前 agent 最后一条用户消息没被回复时接上它的 batch", (
 
   const derived = deriveChatTurns([], items, fixtureId(3));
 
-  assert.equal(derived.activeBatchId, "turn-2");
+  assert.equal(derived.activeBatchId, null);
 });
 
 test("规则唤醒：没有用户消息，服务端说还在跑就订阅它的 batch", () => {

@@ -929,7 +929,12 @@ class Listener:
         me = await self.client.me()
         env = await self.client.environment()
         rebuild = await self.client.rebuild_key()
-        competition_sig = str(rebuild.get("competition_signature") or "")
+        competition_sig = ":".join(
+            (
+                str(rebuild.get("competition_signature") or ""),
+                str(rebuild.get("prompt_environment_signature") or ""),
+            )
+        )
         owner = env.get("owner") or {}
         return WakeContext(
             agent_id=self.config.agent_id,
@@ -2016,7 +2021,9 @@ class Listener:
                     duration_s=round(result.duration_s, 1),
                     timing=timing,
                 )
-            elif text and result.ok and not noop_declared:
+            elif text and result.ok and (
+                not noop_declared or ctx.origin.startswith("human:")
+            ):
                 # 只有 CLI 真跑成功才把正文当 agent 回复；非 0 退出的 stdout 可能是
                 # 上游网关的报错（如 403 IP 白名单），物化进气泡会被误认成 agent 说的话
                 turn_extra: dict[str, Any] = {}
@@ -2040,7 +2047,9 @@ class Listener:
                     await self.client.room_reply(
                         int(room_id), text, batch_id=batch_id or None
                     )
-            elif result.ok and (noop_declared or wake_done_seen):
+            elif result.ok and (noop_declared or wake_done_seen) and not ctx.origin.startswith(
+                "human:"
+            ):
                 # 空转（noop）：agent 自己说了「这轮不说话」。即使它顺手写了正文
                 # （解释为什么不说），也不物化——控制台不该为「没有结论」留一条消息。
                 # 「看过但决定不说」不是失败：不报红，只留一行日志。

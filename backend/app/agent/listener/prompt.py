@@ -246,7 +246,7 @@ ROLE_TRUNCATED_MARK = "……（已按角色档位 max_chars={label} 截断角�
 PLAYBOOK_TRUNCATED_MARK = "……（已按角色档位 max_chars={label} 截断打法模板）"
 
 #: static 段长度上限：超了说明有人往「不变」的段里塞了动态内容，本轮退回 inline。
-STATIC_PROMPT_MAX_CHARS = 20_000
+STATIC_PROMPT_MAX_CHARS = 100_000
 
 #: system 通道开关（`docs/prompt-management.md`）：
 #: - `auto`（默认）：客户端有能力就走 system 通道，没有就 inline；
@@ -276,7 +276,7 @@ def static_fingerprint(static_text: str) -> str:
 
 
 #: rebuild_key 的算法版本：改了 payload 结构或段的语义就 +1，让存量会话重建一次。
-PROMPT_BUILD_VERSION = 1
+PROMPT_BUILD_VERSION = 2
 
 
 def rebuild_fingerprint(me: Mapping[str, Any], competition_sig: str) -> str:
@@ -301,6 +301,17 @@ def rebuild_fingerprint(me: Mapping[str, Any], competition_sig: str) -> str:
     payload = {
         "v": PROMPT_BUILD_VERSION,
         "role": str(me.get("role") or ""),
+        "role_description": {
+            "brief": me.get("brief") or {},
+            "style": me.get("style") or "",
+            "horizon": me.get("horizon") or "",
+            "allowed_playbooks": me.get("allowed_playbooks") or [],
+            "forbidden": me.get("forbidden") or [],
+        },
+        "playbooks": {
+            "main": me.get("playbook") or {},
+            "additional": me.get("additional_playbooks") or [],
+        },
         "role_kind": str(me.get("role_kind") or ""),
         "trading_enabled": me.get("trading_enabled") is not False,
         "capabilities": sorted(str(item) for item in (me.get("capabilities") or [])),
@@ -771,6 +782,56 @@ def _owner_lines(ctx: WakeContext) -> str:
                 head += f"，其中比赛账户 {contest} 个，见「比赛」段"
             head += "）。"
         lines.append(head)
+        account_items = accounts.get("list")
+        if isinstance(account_items, list) and account_items:
+            lines.extend(["", "### 股票账户配置"])
+            for index, account in enumerate(account_items):
+                if not isinstance(account, Mapping):
+                    continue
+                label = str(account.get("name") or f"账户 {index + 1}")
+                account_id = account.get("id")
+                if account_id is not None:
+                    label += f"（account_id={account_id}）"
+                if account.get("is_default") is True:
+                    label += "（默认账户）"
+                lines.extend(["", f"#### {label}"])
+                rules = account.get("rules")
+                if not isinstance(rules, Mapping):
+                    lines.append("- 账户规则：未取得")
+                    continue
+                lines.append(
+                    "- 委托限制："
+                    f"单票 ≤ {_percent(rules.get('max_position_pct'))}、"
+                    f"总仓 ≤ {_percent(rules.get('max_gross_pct'))}、"
+                    f"日亏 ≤ {_percent(rules.get('max_daily_loss_pct'))}、"
+                    f"每日 ≤ {rules.get('max_trades_per_day') if rules.get('max_trades_per_day') is not None else '?'} 笔"
+                )
+                lines.append(
+                    "- 允许板块："
+                    + (" / ".join(str(value) for value in rules.get("allowed_boards", [])) or "未配置")
+                )
+                lines.append(
+                    "- 允许打法："
+                    + (" / ".join(str(value) for value in rules.get("allowed_playbooks", [])) or "不限")
+                )
+                forbidden = rules.get("forbidden", [])
+                lines.append("- 禁止事项：" + (" / ".join(str(value) for value in forbidden) or "无"))
+                playbooks = account.get("playbooks")
+                if isinstance(playbooks, list) and playbooks:
+                    lines.append("- 打法详情：")
+                    for playbook in playbooks:
+                        if not isinstance(playbook, Mapping):
+                            continue
+                        lines.append(
+                            f"  - {playbook.get('name') or playbook.get('key')} "
+                            f"（{playbook.get('key') or '?'}）"
+                        )
+                        template = playbook.get("template")
+                        if isinstance(template, Mapping):
+                            for key, value in template.items():
+                                lines.append(f"    - {key}：{value}")
+                elif rules.get("allowed_playbooks"):
+                    lines.append("- 打法详情：账户允许的打法配置未取得，请查询 playbook_get。")
         if capital:
             if capital.get("has_pool") is False:
                 lines.append("- 本金池：未建（owner 还没分配资金，不能开新账户）。")
@@ -784,6 +845,12 @@ def _owner_lines(ctx: WakeContext) -> str:
         "- 实时权益、可用资金、持仓以 `account_query` / `position_query` 为准；这里只是背景。"
     )
     return "\n".join(lines)
+
+
+def _percent(value: Any) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{value:.0%}"
+    return "?"
 
 
 #: 比赛规则快照的截断阈值（字符）：单场规则太长会把 system 撑爆，截断并给查询入口。
@@ -1649,19 +1716,7 @@ def _capital_delta_text(ctx: WakeContext) -> str:
 
 def _non_trader_tools() -> str:
     """非交易角色的工具段：只列读/记/排，并明说没有 order_*。"""
-    return """## 你能用什么工具
-
-全部经 MCP 提供，返回统一 `{fact, gap, evidence, as_of}`——**数字以 fact 为准，gap 表示拿不到，
-gap 不是 0**，不要自己估算补齐。
-
-- 读：`quote_get` `kline_get` `pool_get` `dragon_tiger_get` `sector_flow_get`
-  `news_get` `emotion_get` `seal_snapshot_get` `account_query` `position_query` `order_query`
-  `ledger_get` `desk_get` `candidate_get`
-- 记：`note_add`（claim + evidence 必填，confidence 0~1）、`desk_set`、`plan_create` `plan_update`
-- 排：`wake_schedule`（到点再唤醒自己）、`agenda_add`、`event_create`（每天最多 3 条）
-- 动作：`watch_create` `watch_cancel`
-- **没有** `order_place` / `order_cancel`：你的角色不交易（工具清单里也不会出现）
-"""
+    return _registered_tools_text(trading_enabled=False, capabilities=())
 
 
 def _tools(ctx: WakeContext) -> str:
@@ -1672,21 +1727,68 @@ def _tools(ctx: WakeContext) -> str:
     每轮抖动，续用判定「system 段变更」→ 每两轮丢一次会话、重发全量（item 243 S1a）。
     与授权相关的话写在 `_situation`（dynamic）里。
     """
-    if not is_trader(ctx):
-        return _non_trader_tools()
-    body = """\
-## 你能用什么工具
+    return _registered_tools_text(
+        trading_enabled=ctx.trading_enabled,
+        capabilities=list(ctx.capabilities),
+    )
 
-全部经 MCP 提供，返回统一 `{fact, gap, evidence, as_of}`——**数字以 fact 为准，gap 表示拿不到，
-gap 不是 0**，不要自己估算补齐。
 
-- 读：`quote_get` `kline_get` `overseas_get` `pool_get` `dragon_tiger_get`
-  `sector_flow_get` `news_get` `account_query` `position_query` `order_query` `desk_get`
-- 记：`note_add`（claim + evidence 必填，confidence 0~1）、`desk_set`、`plan_create` `plan_update`
-- 排：`wake_schedule`（到点再唤醒自己）、`agenda_add`、`event_create`（每天最多 3 条）
-- 动作：`order_place` `order_cancel` `watch_create` `watch_cancel`
-"""
-    return body
+def _registered_tools_text(*, trading_enabled: bool, capabilities: Sequence[str]) -> str:
+    """从 MCP 实际注册表生成分类清单，并复用 tools/list 的能力过滤。"""
+    from app.agent.api.mcp_server import registered_tools
+    from app.agent.domain.tool_capabilities import (
+        ACCOUNT_READ_TOOLS,
+        MARKET_READ_TOOLS,
+        OWNER_CONFIG_TOOLS,
+        STRATEGY_READ_TOOLS,
+        STRATEGY_WRITE_TOOLS,
+        TRADING_WRITE_TOOLS,
+        visible_tool_names,
+    )
+
+    category_sets = (
+        ("行情与研究", MARKET_READ_TOOLS),
+        ("账户与交易", ACCOUNT_READ_TOOLS | TRADING_WRITE_TOOLS),
+        ("订阅、唤醒与记忆", STRATEGY_READ_TOOLS | STRATEGY_WRITE_TOOLS),
+        ("角色、打法与账户配置", OWNER_CONFIG_TOOLS),
+    )
+    tools = registered_tools()
+    names = [tool.name for tool in tools]
+    visible = set(visible_tool_names(names, capabilities, trading_enabled))
+    categories: dict[str, list[tuple[str, str]]] = {label: [] for label, _ in category_sets}
+    categories["其它"] = []
+    for tool in tools:
+        if tool.name not in visible:
+            continue
+        description = next(
+            (line.strip() for line in str(getattr(tool, "description", "") or "").splitlines() if line.strip()),
+            "",
+        )
+        for label, members in category_sets:
+            if tool.name in members:
+                categories[label].append((tool.name, description))
+                break
+        else:
+            categories["其它"].append((tool.name, description))
+
+    lines = [
+        "## 你能用什么工具",
+        "",
+        "以下清单来自本服务当前 MCP 注册表，并已按你的角色能力过滤。工具返回统一",
+        "`{fact, gap, evidence, as_of}`；数字以 `fact` 为准，`gap` 表示缺失或限制，不代表 0。",
+    ]
+    for label, _ in category_sets:
+        if categories[label]:
+            lines.extend(["", f"### {label}"])
+            for name, description in categories[label]:
+                summary = f" — {description}" if description else ""
+                lines.append(f"- `{name}`{summary}")
+    if categories["其它"]:
+        lines.extend(["", "### 其它"])
+        for name, description in categories["其它"]:
+            summary = f" — {description}" if description else ""
+            lines.append(f"- `{name}`{summary}")
+    return "\n".join(lines)
 
 
 #: 整份 prompt 的字符预算（item 219）。100k 是**上限不是目标**：正常一轮约 5k，
@@ -1893,7 +1995,7 @@ def build_prompt_sections(
     `PROMPT_SECTION_KEYS` 一次给全，动态段（`situation` / `owner_notes`）跟在后面——
     所以 inline 模式下 `static + "\\n\\n" + dynamic` 就等于 `full`。
 
-    `ctx.prompt_profile.sections` 决定哪些段出现（system 11 段强制保留），`max_chars`
+    `ctx.prompt_profile.sections` 决定哪些段出现（system 11 段强制保留）；`max_chars`
     是角色设定 + 打法模板的合计上限，`playbooks` 覆盖同名打法模板。
 
     记忆（desk / 笔记）与最近事件**故意不在段里**：改由 `desk_get` / `note_list` /

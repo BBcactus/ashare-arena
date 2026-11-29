@@ -14,6 +14,8 @@ listener 拼 system 段需要四类事实：owner/账户/本金池（owner 段�
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any
 from uuid import UUID
 
@@ -40,6 +42,7 @@ _CONTESTS = table(
     column("initial_capital"),
     column("prompt_version"),
     column("prompt_text"),
+    column("params", JSONB),
 )
 _ENTRIES = table(
     "contest_entry",
@@ -57,7 +60,24 @@ _ACCOUNTS = table(
     column("archived_at"),
     column("contest_id"),
     column("owner_agent_id"),
+    column("max_position_pct"),
+    column("max_gross_pct"),
+    column("max_daily_loss_pct"),
+    column("max_trades_per_day"),
+    column("allowed_boards", JSONB),
+    column("allowed_playbooks", JSONB),
+    column("forbidden", JSONB),
 )
+_ACCOUNT_BINDINGS = table(
+    "agent_account_binding",
+    column("agent_id"),
+    column("account_id"),
+    column("is_default"),
+    column("created_at"),
+    column("id"),
+    column("revoked_at"),
+)
+_PLAYBOOKS = table("playbook", column("key"), column("name"), column("template", JSONB))
 _USER_ACCOUNTS = table("user_account", column("id"), column("principal_id"), column("display_name"))
 _POOLS = table(
     "user_capital", column("principal_id"), column("total_capital"), column("available_capital")
@@ -113,13 +133,78 @@ async def _accounts(session: AsyncSession, *, agent_id: UUID) -> list[dict]:
                 _ACCOUNTS.c.id,
                 _ACCOUNTS.c.name,
                 _ACCOUNTS.c.contest_id,
-            ).where(
-                _ACCOUNTS.c.owner_agent_id == agent_id,
+                _ACCOUNTS.c.max_position_pct,
+                _ACCOUNTS.c.max_gross_pct,
+                _ACCOUNTS.c.max_daily_loss_pct,
+                _ACCOUNTS.c.max_trades_per_day,
+                _ACCOUNTS.c.allowed_boards,
+                _ACCOUNTS.c.allowed_playbooks,
+                _ACCOUNTS.c.forbidden,
+                _ACCOUNT_BINDINGS.c.is_default,
+            )
+            .select_from(
+                _ACCOUNT_BINDINGS.join(
+                    _ACCOUNTS, _ACCOUNT_BINDINGS.c.account_id == _ACCOUNTS.c.id
+                )
+            )
+            .where(
+                _ACCOUNT_BINDINGS.c.agent_id == agent_id,
+                _ACCOUNT_BINDINGS.c.revoked_at.is_(None),
                 _ACCOUNTS.c.archived_at.is_(None),
+            )
+            .order_by(
+                _ACCOUNT_BINDINGS.c.is_default.desc(),
+                _ACCOUNT_BINDINGS.c.created_at.desc(),
+                _ACCOUNT_BINDINGS.c.id.desc(),
             )
         )
     ).all()
-    return [{"id": row.id, "name": row.name or "", "contest_id": row.contest_id} for row in rows]
+    accounts = []
+    keys: set[str] = set()
+    for row in rows:
+        allowed = [str(key) for key in (row.allowed_playbooks or []) if str(key).strip()]
+        keys.update(allowed)
+        accounts.append(
+            {
+                "id": row.id,
+                "name": row.name or "",
+                "contest_id": row.contest_id,
+                "is_default": bool(row.is_default),
+                "rules": {
+                    "max_position_pct": float(row.max_position_pct) if row.max_position_pct is not None else None,
+                    "max_gross_pct": float(row.max_gross_pct) if row.max_gross_pct is not None else None,
+                    "max_daily_loss_pct": float(row.max_daily_loss_pct) if row.max_daily_loss_pct is not None else None,
+                    "max_trades_per_day": row.max_trades_per_day,
+                    "allowed_boards": list(row.allowed_boards or []),
+                    "allowed_playbooks": allowed,
+                    "forbidden": list(row.forbidden or []),
+                },
+                "playbooks": [],
+            }
+        )
+    if keys:
+        playbook_rows = (
+            await session.execute(
+                select(_PLAYBOOKS.c.key, _PLAYBOOKS.c.name, _PLAYBOOKS.c.template).where(
+                    _PLAYBOOKS.c.key.in_(keys)
+                )
+            )
+        ).all()
+        details = {
+            str(row.key): {
+                "key": str(row.key),
+                "name": str(row.name or row.key),
+                "template": dict(row.template) if isinstance(row.template, dict) else {},
+            }
+            for row in playbook_rows
+        }
+        for account in accounts:
+            account["playbooks"] = [
+                details[key]
+                for key in account["rules"]["allowed_playbooks"]
+                if key in details
+            ]
+    return accounts
 
 
 async def _pool(session: AsyncSession, *, principal_id: UUID | None) -> dict:
@@ -344,3 +429,13 @@ async def contest_rows(session: AsyncSession, *, agent_id: UUID) -> list[dict[st
         }
         for row in rows
     ]
+
+
+async def prompt_environment_signature(session: AsyncSession, *, agent_id: UUID) -> str:
+    """签署会话静态 prompt 用到的账户规则、账户打法模板与订阅。"""
+    payload = {
+        "accounts": await _accounts(session, agent_id=agent_id),
+        "subscriptions": await _subscriptions(session, agent_id=agent_id),
+    }
+    serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]

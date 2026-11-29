@@ -9,8 +9,7 @@ import { EmptyState, ErrorState } from "@/components/market/data-state";
  *
  * - 顶部是**会话头**（完整 session id、端口、时长、static 段变更次数、最近 verdict）；
  * - 中间是**轮次表**，点一行把这一轮展开在下面，`↑`/`↓` 直接换轮；
- * - 单轮按「agent 实际看到什么」排：实际发送 → 未发送备选 → 静态段 → 工具时间线 →
- *   消息 → 原始事件。
+ * - 单轮按实际发送的 prompt、静态段、工具时间线、消息和原始事件排列。
  *
  * 大字段（prompt 正文、tool_result）**默认不拉**：`include=content` 只在用户点开时
  * 才发，一份 prompt 可能几十 KB，进页面就拉会把接口拖垮。
@@ -132,10 +131,10 @@ function SectionBlock({
   children: React.ReactNode;
 }) {
   return (
-    <section className="space-y-2">
-      <div className="flex items-baseline gap-2">
-        <h3 className="text-sm font-medium">{title}</h3>
-        {meta ? <span className="text-xs text-muted-foreground">{meta}</span> : null}
+    <section className="space-y-3">
+      <div className="flex items-center gap-2 border-b pb-2">
+        <h3 className="text-sm font-semibold">{title}</h3>
+        {meta ? <span className="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">{meta}</span> : null}
       </div>
       {children}
     </section>
@@ -539,7 +538,6 @@ function RawEvents({ runId }: { runId: number }) {
 
 function TurnDetail({ runId, turn }: { runId: number; turn: AdminContextTurn }) {
   const [withContent, setWithContent] = useState(false);
-  const [showAlternates, setShowAlternates] = useState(false);
   const context = useQuery({
     queryKey: ["admin", "run", runId, "context", withContent ? "content" : "summary"],
     queryFn: () =>
@@ -563,8 +561,7 @@ function TurnDetail({ runId, turn }: { runId: number; turn: AdminContextTurn }) 
   if (!data) return null;
 
   const sent = data.sent;
-  const alternates = data.alternates;
-  const staticFrom = sent[0] ?? alternates[0] ?? null;
+  const staticFrom = sent[0] ?? null;
   const staticList = staticFrom ? staticSections(staticFrom.sections ?? []) : [];
   const userMessages = data.messages.user;
   const assistantMessages = data.messages.assistant;
@@ -622,50 +619,7 @@ function TurnDetail({ runId, turn }: { runId: number; turn: AdminContextTurn }) 
       </SectionBlock>
 
       <SectionBlock
-        title="② 未发送的备选"
-        meta={alternates.length ? `${alternates.length} 条` : "无"}
-      >
-        {alternates.length ? (
-          <div className="space-y-2">
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => setShowAlternates((value) => !value)}
-            >
-              {showAlternates ? <ChevronUp /> : <ChevronDown />}
-              {showAlternates ? "收起备选" : `展开 ${alternates.length} 条未发送`}
-            </Button>
-            {showAlternates
-              ? alternates.map((prompt, index) => (
-                  <Card key={prompt.id ?? `alt-${index}`} className="border-dashed">
-                    <CardContent className="space-y-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Badge variant="outline" className="font-normal">
-                          未发送
-                        </Badge>
-                        <Badge variant="secondary" className="font-normal">
-                          {labelOf(PROMPT_VARIANT_LABEL, prompt.variant) || prompt.variant}
-                        </Badge>
-                        <span className="text-xs text-muted-foreground">
-                          {formatChars(prompt.content_chars)} 字 ·{" "}
-                          {prompt.sections?.length ?? 0} 段
-                        </span>
-                      </div>
-                      <p className="text-xs text-muted-foreground">
-                        生成了但没有发送：本轮选中了另一条变体。
-                      </p>
-                    </CardContent>
-                  </Card>
-                ))
-              : null}
-          </div>
-        ) : (
-          <p className="text-xs text-muted-foreground">没有未发送的备选。</p>
-        )}
-      </SectionBlock>
-
-      <SectionBlock
-        title="③ 静态 system_prompt"
+        title="② 静态 system_prompt"
         meta={`${STATIC_SECTION_KEYS.length} 段`}
       >
         {staticList.length ? (
@@ -708,7 +662,7 @@ function TurnDetail({ runId, turn }: { runId: number; turn: AdminContextTurn }) 
         )}
       </SectionBlock>
 
-      <SectionBlock title="④ 工具时间线" meta={toolsMeta(data)}>
+      <SectionBlock title="③ 工具时间线" meta={toolsMeta(data)}>
         <ToolTimeline
           runId={runId}
           tools={data.tools}
@@ -718,7 +672,7 @@ function TurnDetail({ runId, turn }: { runId: number; turn: AdminContextTurn }) 
       </SectionBlock>
 
       <SectionBlock
-        title="⑤ 消息"
+        title="④ 消息"
         meta={`用户 ${userMessages.length} · 助手 ${assistantMessages.length}`}
       >
         {userMessages.length ? (
@@ -904,7 +858,7 @@ export function AdminContextSessionPage() {
     <div className="space-y-4">
       <PageHeader title="上下文会话" back={{ to: `/admin/agents/${agentId}?tab=context` }} />
 
-      <Card>
+      <Card className="overflow-hidden">
         <CardHeader>
           <div className="flex flex-wrap items-center gap-2">
             <CardTitle className="font-mono text-sm break-all">
@@ -923,52 +877,38 @@ export function AdminContextSessionPage() {
             </span>
           </div>
         </CardHeader>
-        <CardContent className="grid grid-cols-2 gap-3 text-sm md:grid-cols-4">
+        <CardContent className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border bg-border sm:grid-cols-3 xl:grid-cols-4">
           <div>
-            <div className="text-xs text-muted-foreground">首末</div>
-            <div>{view.range}</div>
-          </div>
-          <div>
-            <div className="text-xs text-muted-foreground">时长</div>
-            <div>{view.duration}</div>
-          </div>
-          <div>
-            <div className="text-xs text-muted-foreground">轮数</div>
-            <div>
-              {view.turns}
-              {detail.turns_total !== turns.length
-                ? `（显示 ${turns.length}）`
-                : ""}
+            <div className="h-full bg-card p-3">
+              <div className="mb-1 text-xs text-muted-foreground">会话时间</div>
+              <div className="text-sm font-medium">{view.range}</div>
+              <div className="mt-1 text-xs text-muted-foreground">持续 {view.duration}</div>
             </div>
           </div>
           <div>
-            <div className="text-xs text-muted-foreground">注入</div>
-            <div>
-              {view.injection}
-              {detail.session.unused_full > 0
-                ? ` · ${detail.session.unused_full} 条未发送`
-                : ""}
+            <div className="h-full bg-card p-3">
+              <div className="mb-1 text-xs text-muted-foreground">轮次</div>
+              <div className="text-lg font-semibold tabular-nums">{view.turns}</div>
+              {detail.turns_total !== turns.length ? <div className="mt-1 text-xs text-muted-foreground">当前显示 {turns.length} 轮</div> : null}
             </div>
           </div>
           <div>
-            <div className="text-xs text-muted-foreground">static 段变更</div>
-            <div>{staticRebuilds} 次</div>
+            <div className="h-full bg-card p-3"><div className="mb-1 text-xs text-muted-foreground">Prompt 注入</div><div className="text-sm font-medium">{view.injection}</div></div>
           </div>
           <div>
-            <div className="text-xs text-muted-foreground">最近 verdict</div>
-            <div title={view.verdictFull ?? undefined}>
-              {truncateText(view.verdictFull, 48) || "—"}
+            <div className="h-full bg-card p-3"><div className="mb-1 text-xs text-muted-foreground">静态段变更</div><div className="text-sm font-medium">{staticRebuilds} 次</div></div>
+          </div>
+          <div>
+            <div className="h-full bg-card p-3"><div className="mb-1 text-xs text-muted-foreground">Token</div><div className="text-sm font-medium tabular-nums">{view.tokenTotal}</div><div className="mt-1 text-xs text-muted-foreground">{view.tokenDelta}</div></div>
+          </div>
+          <div>
+            <div className="h-full bg-card p-3">
+              <div className="mb-1 text-xs text-muted-foreground">最近结论</div>
+              <div className="text-sm" title={view.verdictFull ?? undefined}>{truncateText(view.verdictFull, 72) || "—"}</div>
             </div>
           </div>
           <div>
-            <div className="text-xs text-muted-foreground">token</div>
-            <div>
-              {view.tokenTotal} <span className="text-muted-foreground">{view.tokenDelta}</span>
-            </div>
-          </div>
-          <div>
-            <div className="text-xs text-muted-foreground">listener</div>
-            <div className="font-mono text-xs">{view.listenerVersion}</div>
+            <div className="h-full bg-card p-3"><div className="mb-1 text-xs text-muted-foreground">Listener</div><div className="font-mono text-xs">{view.listenerVersion}</div></div>
           </div>
         </CardContent>
       </Card>
@@ -1065,11 +1005,6 @@ export function AdminContextSessionPage() {
                       </TableCell>
                       <TableCell className="max-w-[18rem] text-xs">
                         <span title={turn.verdict ?? undefined}>{row.verdict}</span>
-                        {row.unusedFull > 0 ? (
-                          <div className="text-muted-foreground">
-                            {row.unusedFull} 条未发送
-                          </div>
-                        ) : null}
                       </TableCell>
                     </TableRow>
                   );
