@@ -27,6 +27,12 @@
 
 `--from-rev` 是**已应用**的下界（不含），`--to-rev` 是上界（含）。只跑区间时会先
 静默把 schema 升到 `--from-rev`（bootstrap），再跑区间内的往返。
+
+**不可降级 revision**：少数迁移有意写成不可原地回滚（例如 `20261250_identity_uuid`
+削掉 UUID 前必须恢复快照并回退应用版本）。这种迁移只能显式登记在
+`NON_DOWNGRADABLE_REVISIONS` 里，脚本对它跳过 downgrade 并标注
+`skipped (non-downgradable, registered)`，其余 revision 仍然严格往返。白名单只认精确
+revision id：未登记的 downgrade 抛异常仍然判失败，不会被这里兜住。
 """
 from __future__ import annotations
 
@@ -57,6 +63,16 @@ EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_USAGE = 2
 
+#: 显式登记的「不可降级」revision：key = 精确 revision id，value = 原因。
+#: 只有登记在这里的 downgrade 会被跳过；未登记的 raise 仍然判失败。
+#: 登记前先确认回滚路径真的走「恢复快照」，而不是「懒得写 downgrade」。
+NON_DOWNGRADABLE_REVISIONS: dict[str, str] = {
+    "20261250_identity_uuid": (
+        "UUID 身份切换把主键/外键原地改成 uuid，回滚必须恢复切换前的数据快照并回退到"
+        "匹配的应用版本，不能原地 downgrade"
+    ),
+}
+
 
 @dataclass
 class Step:
@@ -64,12 +80,13 @@ class Step:
 
     direction: str  # upgrade | downgrade | bootstrap | recover
     revision: str
-    status: str = "ok"  # ok | failed
+    status: str = "ok"  # ok | failed | skipped
     elapsed_ms: int = 0
     error: str = ""
     location: str = ""
     traceback: str = ""
     log_tail: str = ""
+    reason: str = ""  # status == "skipped" 时登记的原因
 
 
 @dataclass
@@ -221,6 +238,27 @@ def _interval(script: Any, from_rev: str | None, to_rev: str | None) -> list[Any
             f"--from-rev ({from_rev or 'base'}) 必须早于 --to-rev ({to_rev or 'head'})"
         )
     return chain[idx_from + 1 : idx_to + 1]
+
+
+def _segments(interval: list[Any]) -> list[list[Any]]:
+    """按不可降级 revision 把区间切成若干段（段内 base → head 排序）。
+
+    不可降级 revision 是所在段的**下界**：它的 downgrade 永远不执行，所以段内其余
+    revision 仍然严格往返；它下方的 revision 由前一段独立往返（bootstrap 到段首时
+    再把下面整段走一遍）。这样不需要改写 `alembic_version` 假装降级过。
+    """
+    segments: list[list[Any]] = []
+    current: list[Any] = []
+    for rev in interval:
+        if rev.revision in NON_DOWNGRADABLE_REVISIONS:
+            if current:
+                segments.append(current)
+            current = [rev]
+        else:
+            current.append(rev)
+    if current:
+        segments.append(current)
+    return segments
 
 
 def _format_location(exc: BaseException, versions_dir: Path) -> str:
@@ -422,29 +460,43 @@ async def run_smoke(
                 report.fatal = "bootstrap 失败"
                 return report
 
-        # 1) 逐条 upgrade 到上界
+        # 1)–3) 逐段往返：段内 upgrade → 逐条 downgrade → 恢复 upgrade。
+        #    不可降级 revision 是段的下界：跳过它的 downgrade 即停在该 revision，
+        #    段内其余 revision 仍严格往返；不通过改写 alembic_version 假装降级过。
         upgrade_ok = True
-        for rev in interval:
-            step = await _run_one(
-                engine,
-                cfg,
-                schema,
-                versions_dir,
-                direction="upgrade",
-                revision=rev.revision,
-                target=rev.revision,
-                verbose=verbose,
-            )
-            report.add(step)
-            if step.status != "ok":
-                upgrade_ok = False
+        for segment in _segments(interval):
+            for rev in segment:
+                step = await _run_one(
+                    engine,
+                    cfg,
+                    schema,
+                    versions_dir,
+                    direction="upgrade",
+                    revision=rev.revision,
+                    target=rev.revision,
+                    verbose=verbose,
+                )
+                report.add(step)
+                if step.status != "ok":
+                    upgrade_ok = False
+                    break
+            if not upgrade_ok:
                 break
 
-        # 2) 逐条 downgrade 回下界；任一失败即停在原地，报告所有已跑步骤
-        downgrade_ok = False
-        if upgrade_ok:
-            downgrade_ok = True
-            for rev in reversed(interval):
+            # 2) 逐条 downgrade 回段首；登记过的 revision 跳过并标注原因。
+            downgraded: list[Any] = []
+            for rev in reversed(segment):
+                reason = NON_DOWNGRADABLE_REVISIONS.get(rev.revision)
+                if reason is not None:
+                    report.add(
+                        Step(
+                            direction="downgrade",
+                            revision=rev.revision,
+                            status="skipped",
+                            reason=reason,
+                        )
+                    )
+                    break
                 parent = rev.down_revision
                 target = "base" if parent is None else str(parent)
                 step = await _run_one(
@@ -459,13 +511,13 @@ async def run_smoke(
                 )
                 report.add(step)
                 if step.status != "ok":
-                    downgrade_ok = False
+                    upgrade_ok = False
                     break
+                downgraded.append(rev)
 
-            # 3) 再 upgrade 回上界。降级腿失败时只做一次恢复性 upgrade，
-            #    仍保留失败记录与退出码，便于 --keep-schema 排障。
-            legs = interval if downgrade_ok else [interval[-1]]
-            for rev in legs:
+            # 3) 只 upgrade 回真正降过的步骤。降级腿失败时仍做恢复，
+            #    保留失败记录与退出码，便于 --keep-schema 排障。
+            for rev in reversed(downgraded):
                 step = await _run_one(
                     engine,
                     cfg,
@@ -478,7 +530,10 @@ async def run_smoke(
                 )
                 report.add(step)
                 if step.status != "ok":
+                    upgrade_ok = False
                     break
+            if not upgrade_ok:
+                break
 
         report.public_after = await _public_version(engine)
         report.public_untouched = report.public_before == report.public_after
@@ -520,12 +575,12 @@ def _print_report(report: Report, verbose: bool) -> None:
             print(tb)
     if report.steps:
         print()
-        header = f"{'#':>3}  {'direction':<10} {'status':<7} {'ms':>6}  revision"
+        header = f"{'#':>3}  {'direction':<10} {'status':<8} {'ms':>6}  revision"
         print(header)
         print("-" * len(header))
         for idx, step in enumerate(report.steps, 1):
             print(
-                f"{idx:>3}  {step.direction:<10} {step.status:<7}"
+                f"{idx:>3}  {step.direction:<10} {step.status:<8}"
                 f" {step.elapsed_ms:>6}  {step.revision}"
             )
             if step.status == "failed":
@@ -535,6 +590,11 @@ def _print_report(report: Report, verbose: bool) -> None:
                 if step.traceback:
                     for line in step.traceback.rstrip().splitlines():
                         print(f"      | {line}")
+            elif step.status == "skipped":
+                print(
+                    "      skipped (non-downgradable, registered): "
+                    f"{step.reason}"
+                )
             elif verbose and step.log_tail:
                 for line in step.log_tail.rstrip().splitlines():
                     print(f"      | {line}")
@@ -573,6 +633,7 @@ def _report_payload(report: Report) -> dict[str, Any]:
                 "elapsed_ms": s.elapsed_ms,
                 "error": s.error,
                 "location": s.location,
+                "reason": s.reason,
             }
             for s in report.steps
         ],

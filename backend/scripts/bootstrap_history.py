@@ -38,6 +38,8 @@ DEFAULT_THROTTLE = 0.9
 #: 没有库可查时的全市场规模估算，只用于 dry-run 打印。
 FALLBACK_UNIVERSE = 5900
 
+logger = logging.getLogger(__name__)
+
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="回补个股日线历史（只补缺，可中断可重跑）")
@@ -70,7 +72,7 @@ async def _active_codes() -> list[str] | None:
         async with session_scope() as session:
             return await SqlSyncRepository(session).active_security_codes()
     except Exception as exc:  # noqa: BLE001 - dry-run 不该因为没库就报错
-        logging.warning("读 securities 失败，按全市场规模估算：%s", exc)
+        logger.warning("读 securities 失败，按全市场规模估算：%s", exc)
         return None
 
 

@@ -2,7 +2,7 @@
 title: 测试规范
 aliases: [Testing, 测试]
 status: stable
-updated: 2026-11-25
+updated: 2026-11-29
 tags: [doc/reference, domain/shared, domain/testing]
 code_anchor: [backend/tests]
 ---
@@ -134,6 +134,24 @@ cd backend && .venv/Scripts/python.exe -m scripts.alembic_roundtrip_smoke --to-r
   这一步是唯一能证明新 `downgrade()` 可用的东西。
 - 脚本自身的判定逻辑由 `backend/tests/test_alembic_roundtrip_smoke.py` 守着：用假迁移目录造一个
   「传全名」的坏降级，断言脚本判失败且报出被二次加前缀的真约束名；外加一条对照组证明不是见谁都报红。
+
+### 不可降级迁移：显式登记，不是跳过检查（item 294）
+
+个别迁移**有意不可原地回滚**：`20261250_identity_uuid` 把主键/外键原地改成 uuid，
+正确回滚路径是「恢复切换前的数据快照 + 回退到匹配的应用版本」，因此它的
+`downgrade()` 无条件 `raise RuntimeError`。在此之前往返脚本与 CI 都没有对应机制，
+全链往返必然卡死在这一步。
+
+- **登记**：在 `backend/scripts/alembic_roundtrip_smoke.py` 的
+  `NON_DOWNGRADABLE_REVISIONS` 里写 `{revision id: 原因}`，只认精确 revision id。
+  登记的前提是回滚真的有快照路径，不是「懒得写 downgrade」。
+- **行为**：`downgrade` 腿遇到登记项时跳过，输出明确标注
+  `skipped (non-downgradable, registered)`；该 revision 成为所在段的下界，
+  段内其余 revision 仍然严格 upgrade → downgrade → upgrade。
+- **兜底**：`backend/tests/test_migrations.py` 扫描全部迁移，`downgrade()` 里出现
+  无条件 `raise` 却未登记即失败——防止下次偷偷引入未登记的不可降级点。
+- **边界**：未登记的 `downgrade` 抛异常仍然判失败；白名单不是万能开关。
+- **回滚**：走快照恢复（`docs/plan/identity-uuid-cutover.md`），不是 `alembic downgrade`。
 
 ### `alembic check`：模型声明 vs 库结构（CI 门禁，item 230 / 2c）
 
