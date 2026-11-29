@@ -85,18 +85,22 @@ backend/tests/
   `ARENA_TEST_ALLOW_EMPTY_DB=1`（只在 `.github/workflows/ci.yml` 的 backend job 设）
   且探测到 `securities` / `kline_daily` 都没有行时，把标了该 marker 的用例 `pytest.skip`。
   探测失败（连不上/表不存在）**不**当空库——那种情况由 `api_client` 夹具的 skip 兜底。
-- 本机不设该变量 → 行为完全不变：缺数据就是失败，不许悄悄跳过。本地门禁必须
-  `2553 passed` 全绿（skip 只有 3 条：2 条 volume 单位已回补 + 1 条 Windows-only）。
+- 本机不设该变量 → 行为完全不变：缺数据就是失败，不许悄悄跳过。基线（2026-11-29，
+  本分支基点 `origin/develop@499571b`，一次性空库 `alembic upgrade head` + `ARENA_TEST_ALLOW_EMPTY_DB=1`）：
+  收集 **3800** 条，**3761 passed / 39 skipped**（跳过全是空库缺数据或需要一次性迁移库的已知用例；
+  本分支改动前为 3754 passed，多出的 7 条是这批加的防回退用例）。
+  有真库数据时不许靠 skip 变绿。
 - 数据可回补的用例不要写死条数（`1239` → 1240 就会误报），断「total 覆盖全量 /
   本页只截 N 条」这类契约。
 
 ## 六点五、静态检查
 
 ```bash
-cd backend && .venv/Scripts/python.exe -m ruff check app scripts tests   # 风格/未用导入
-cd backend && .venv/Scripts/python.exe -m mypy app/trading/application     # 类型
-cd frontend && npm run typecheck                                           # 前端类型
-cd frontend && npm test                                                    # 前端纯逻辑单测（node:test）
+cd backend && .venv/Scripts/python.exe -m ruff check app tests   # CI 跑的（风格/未用导入）
+cd backend && .venv/Scripts/python.exe -m ruff check scripts     # 本地建议再跑一遍（CI 不覆盖）
+cd backend && .venv/Scripts/python.exe -m mypy app/trading/application   # 类型（存量债见下，按改过的文件跑）
+cd frontend && npm run typecheck                                  # 前端类型
+cd frontend && npm test                                           # 前端纯逻辑单测（node:test）
 ```
 
 - **前端单测**用 Node 内置 `node:test`（不引 vitest/jest）：Node 24 能直接跑 `.ts`（类型擦除），
@@ -106,7 +110,10 @@ cd frontend && npm test                                                    # 前
 
 - `mypy` 配置在 `backend/pyproject.toml`（`explicit_package_bases = true`，否则 `app.x` 和 `x` 会被
   当成两个模块报 "Source file found twice"）。
-- **存量代码还有约 140 条历史类型告警**（主要是 `X | None` 容器属性的 `union-attr`），
+- **存量代码还有约 460 条历史类型告警**（2026-11-29 基线 `origin/main@0fabdd1`，mypy 2.4.1 跑
+  `python -m mypy app` 实测 **459 errors / 102 files**；mypy 1.13 / 1.18 口径 **497 errors / 107 files**，
+  量级一致。主要是 `X | None` 容器属性的 `union-attr`）。这是**非阻塞债**：CI 当前不跑 mypy，
+  等 CI 恢复 mypy 后按当时的 mypy 版本重新统计，不拿旧数字当门禁。
   当前口径是「新改的文件不新增告警」，不是「一次清零」。改动后至少对改过的文件跑一遍：
   `.venv/Scripts/python.exe -m mypy app/trading/application/orders.py`。
 

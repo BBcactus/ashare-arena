@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：一键安装补 `-ApiKeyFile`、stdio 调试去环境变量、测试文档口径对齐（2026-11-29）
+
+- 背景：`--api-key` 明文会进命令行/进程列表（Windows WMI 可读）；`ARENA_API_KEY` 是全机共享名，同机多 agent 时会串 key。安装脚本上一轮已删环境变量回退，本轮补「key 文件优先」入口，并把 stdio 调试传输同样改成只认显式参数。
+- `agent/listener/install_scripts.py`：
+  - PS1：`param` 增 `[string]$ApiKeyFile = ""`；新增 `Read-ApiKeyFile`（文件不存在/为空直接 throw）；`Resolve-AgentId`、`Resolve-ApiKey` 统一按 **`-ApiKeyFile` → `-ApiKey` → 落盘 `$KeyFile`** 取 key，仍不读环境变量；缺 key 文案说明两种用法并标 `-ApiKey` 不推荐。
+  - SH：参数解析增 `--api-key-file`，解析后立即读文件（不存在/为空 exit 2，消息带路径），因此文件同样优先于 `--api-key`；`resolve_api_key` 只兜底落盘文件；头注释改成推荐 `--api-key-file`。
+- `docs/agent-listener.md`：§13/§14/§14.1/§14.2/§15.2 的一键安装、轮换、迁移、验收示例全部改成 `-ApiKeyFile` / `--api-key-file`（推荐），`-ApiKey` / `--api-key` 标注不推荐且「同时给时文件优先」；key 最终仍落 `~/.arena-runs/agent-<id>/api-key`（600）。
+- `agent/api/mcp_server.py`：stdio 调试传输不再读 `ARENA_API_KEY` / `ARENA_BASE_URL` / `ARENA_SESSION`，改为 `main()` 的 `--api-key-file`（优先）/ `--api-key` / `--base-url` / `--session`；`wake_done` 缺会话文案同步。生产 agent 走 HTTP 传输按请求绑定凭证，不受影响；listener 给 CLI 子进程下发 `ARENA_*` 环境那处保留（属子进程上下文，不是 MCP 读取）。
+- `docs/testing.md`：ruff 命令拆成 CI 的 `ruff check app tests` + 本地建议 `ruff check scripts`；pytest 基线改为实测 3800 收集 / 3761 passed / 39 skipped（改动前 3754）；mypy 存量告警从「约 140 条」改为实测 **459 errors / 102 files**（mypy 2.4.1，在 `origin/main@0fabdd1` 与当前 develop 基点上结果一致；mypy 1.13/1.18 口径 497/107），并写明是非阻塞债、CI 恢复 mypy 后重新统计。
+- 防回退测试：`tests/test_listener_distribution.py` 新增 4 条（文件优先于内联 key、sh 同时给不存在文件不许静默回退、生成 PS1 经 PowerShell Parser `PARSE_OK`）；新增 `tests/test_mcp_stdio_config.py` 3 条（环境变量被忽略、`--api-key` 无文件时生效、`--api-key-file` 缺失 exit 2）。
+- 验证：`ruff check app tests` → All checks passed；`ruff check scripts` → All checks passed；一次性空库 `alembic upgrade head` 后全量 `pytest tests -q -rs` → **3761 passed, 39 skipped**；`check_docs.py` → 0 error 0 warning；`check_changelog_monotonic` → OK；生成 `install.ps1` PowerShell Parser → `PARSE_OK`，`install.sh` `bash -n` → 0。前端用例未跑（`frontend/node_modules` 缺失）。
+
 ### ✅ 已落地：删掉 listener 的 apikey 环境变量兼容（item 295b，2026-11-29）
 
 - 背景：owner 新口径——现在没有旧 listener 在用，后续自动更新 listener，因此不做旧版本兼容；`ARENA_API_KEY_AGENT_<UUID32>` / 全局 `ARENA_API_KEY` 从「兼容兜底」改为**彻底删除**。listener 版本下限定为 **1.2.0**（服务端按 run 签发 prompt 快照，1.2.0 起才消费）。
