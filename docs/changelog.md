@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-11-28
+updated: 2026-11-29
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,16 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：接入 prompt 与安装文档改为「key 落工作目录，不设环境变量」（item 295，2026-11-29）
+
+- 背景：安装器早已把 apikey 写进 `<workdir>/api-key`（0600）并用 `--api-key-file` 启动 listener，但配对 prompt 与 `install.md` 仍教 agent「环境变量名用 `ARENA_API_KEY_AGENT_<UUID32>`」，与真实能力不符，多 agent 机器上容易照旧 setx 共享变量。
+- `identity/application/onboarding.py`：第 3 步删掉环境变量指令（不再 import `env_var_name`），改为「apikey 明文只出现一次，别写进对话/仓库/日志；装 listener 时安装脚本写入 `~/.arena-runs/agent-<id>/api-key`（600），listener 用 `--api-key-file` 读，装好不需要再设任何环境变量」。
+- `identity/api/install_docs.py`：第 2 步主流程改为 MCP 客户端直写配置 / listener 落盘，不再推荐环境变量；旧环境变量只留一句「旧安装兼容」。同机多 agent 表格删掉「环境变量（仅备选）」行，保留 apikey 文件行并标注「安装器写入，0600」。
+- `agent/listener/bundle.py`：README 启动说明同步为「新安装不需要设任何环境变量」，旧 env 只作兼容读取。
+- 运行时未改：`installer.py:1413-1414` 与安装脚本里的 env fallback、key 文件路径/权限逻辑均保留。
+- 测试：`tests/test_user_auth.py` 新增 `test_onboarding_prompt_points_at_workdir_key_file_not_env_var`（prompt 不含「环境变量名用」/`ARENA_API_KEY`，指向 `~/.arena-runs/agent-<id>/api-key` 与 `--api-key-file`）；`tests/test_install_docs.py` 新增 `test_docs_do_not_ask_agents_to_set_env_vars`（各引擎文档主流程不再出现 env 指令、保留旧安装兼容小节）。
+- 验证：`ruff check app tests` → All checks passed；`pytest tests -q --ignore=tests/test_token_budget_admin_db.py` → 3629 passed, 153 skipped；`python scripts/check_docs.py` → 0 error 0 warning。`tests/test_token_budget_admin_db.py` 在本机无法跑：无一次性库（`ashare_arena_app` 无 CREATEDB），其余可写库含真实数据，按约束不连。
 
 ### ✅ 已落地：noop 静默改从 `wake_done` 返回体判（item 292，2026-11-28）
 

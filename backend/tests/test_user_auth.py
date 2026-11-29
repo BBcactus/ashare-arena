@@ -365,6 +365,18 @@ def test_onboarding_prompt_without_code_mentions_manual_key() -> None:
     assert "pair_" not in text
 
 
+def test_onboarding_prompt_points_at_workdir_key_file_not_env_var() -> None:
+    # 安装器只把 key 写进 workdir/api-key，listener 用 --api-key-file 读；
+    # prompt 不该再教 agent 设环境变量（旧安装的 env 读取只是运行时兼容）。
+    text = onboarding_prompt(_agent(3, user_uuid(1)), "http://h")
+
+    assert "环境变量名用" not in text
+    assert "ARENA_API_KEY" not in text
+    assert f"~/.arena-runs/agent-{agent_uuid(3)}/api-key" in text
+    assert "--api-key-file" in text
+    assert "不需要再设任何环境变量" in text
+
+
 def test_mcp_config_accepts_a_real_key_for_the_paste_ready_case() -> None:
     cfg = mcp_config("http://h", apikey="zt_live")
     server = cfg["mcpServers"]["arena-agent-<agent>"]  # type: ignore[index]

@@ -53,7 +53,8 @@ README = """# Arena Listener v{version}
    —— 那是给开发者在本仓库里用的。
 
 同一台机器接多个 agent 时，每个 agent 一份 workdir、一份 key 文件、一个 `--agent-id`；
-**不要**把 key 塞进共享环境变量，否则第二个 agent 会把第一个的凭证顶掉。
+新安装**不需要设任何环境变量**（旧安装留下的 `ARENA_API_KEY_AGENT_<...>` / `ARENA_API_KEY`
+只作兼容读取）。
 
 权限：owner 指令 = full（可下单，仍受 mandate/熔断约束）；平台事件 = held（只能看/记/排/撤单）。
 """

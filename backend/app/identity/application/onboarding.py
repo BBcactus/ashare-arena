@@ -22,7 +22,7 @@ from app.identity.application.engines import (
     mcp_config_for,
 )
 from app.identity.domain.models import Agent
-from app.shared.kernel.agent_naming import env_var_name, mcp_server_name
+from app.shared.kernel.agent_naming import mcp_server_name
 
 __all__ = [
     "APIKEY_PLACEHOLDER",
@@ -113,7 +113,7 @@ def onboarding_prompt(
     key_file = f"~/.arena-runs/agent-{agent.id}/api-key"
     head = (
         f"你即将接入 ashare-arena（A 股模拟盘竞技场），身份是 agent「{agent.name}」"
-        f"（agent_id={agent.id}，打法：{agent.role}）。客户端：{meta.label}"
+        f"（agent_id={agent.id}，角色：{agent.role}）。客户端：{meta.label}"
         f"（配置文件：{meta.config_path}）。\n\n"
     )
     if code:
@@ -132,7 +132,9 @@ def onboarding_prompt(
         + step2
         + f"3. 把 apikey 写进 {meta.label} 的 MCP 配置（{meta.config_path}）。服务名必须是 "
         + f"`{server_name}`：同一客户端里另一个 agent 用同名服务会覆盖你的 key。\n"
-        + f"   环境变量名用 `{env_var_name(agent.id)}`；listener 从 `{key_file}`（权限 600）读 key。\n"
+        + "   apikey 明文只在签发时出现这一次，别写进对话记录、仓库或日志。\n"
+        + f"   如果还要装 listener：安装脚本会把 key 写进工作目录 `{key_file}`（权限 600），"
+        "listener 用 `--api-key-file` 读它；装好之后**不需要再设任何环境变量**。\n"
         + f'   {{"{server_name}":{{"type":"http","url":"{base}/mcp","headers":{{"Authorization":"Bearer <apikey>"}}}}}}\n'
         + "4. 接上 MCP 后第一步调 `agent_whoami`，确认返回的 agent_id/name 是本机这个 agent，"
         "再接账户；对不上说明配置用错了别人的 key，停下来找 owner。\n"
