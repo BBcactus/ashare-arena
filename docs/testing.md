@@ -85,28 +85,46 @@ backend/tests/
   `ARENA_TEST_ALLOW_EMPTY_DB=1`（只在 `.github/workflows/ci.yml` 的 backend job 设）
   且探测到 `securities` / `kline_daily` 都没有行时，把标了该 marker 的用例 `pytest.skip`。
   探测失败（连不上/表不存在）**不**当空库——那种情况由 `api_client` 夹具的 skip 兜底。
-- 本机不设该变量 → 行为完全不变：缺数据就是失败，不许悄悄跳过。本地门禁必须
-  `2553 passed` 全绿（skip 只有 3 条：2 条 volume 单位已回补 + 1 条 Windows-only）。
+- 本机不设该变量 → 行为完全不变：缺数据就是失败，不许悄悄跳过。基线（2026-11-29，
+  本分支基点 `origin/develop@499571b`，一次性空库 `alembic upgrade head` + `ARENA_TEST_ALLOW_EMPTY_DB=1`）：
+  收集 **3800** 条，**3761 passed / 39 skipped**（跳过全是空库缺数据或需要一次性迁移库的已知用例；
+  本分支改动前为 3754 passed，多出的 7 条是这批加的防回退用例）。
+  有真库数据时不许靠 skip 变绿。
 - 数据可回补的用例不要写死条数（`1239` → 1240 就会误报），断「total 覆盖全量 /
   本页只截 N 条」这类契约。
 
 ## 六点五、静态检查
 
 ```bash
-cd backend && .venv/Scripts/python.exe -m ruff check app scripts tests   # 风格/未用导入
-cd backend && .venv/Scripts/python.exe -m mypy app/trading/application     # 类型
-cd frontend && npm run typecheck                                           # 前端类型
-cd frontend && npm test                                                    # 前端纯逻辑单测（node:test）
+cd backend && .venv/Scripts/python.exe -m ruff check app tests   # CI 跑的（风格/未用导入）
+cd backend && .venv/Scripts/python.exe -m ruff check scripts     # 本地建议再跑一遍（CI 不覆盖）
+cd backend && .venv/Scripts/python.exe -m mypy app/trading/application   # 类型（存量债见下，按改过的文件跑）
+cd frontend && npm run typecheck                                  # 前端类型
+cd frontend && npm test                                           # 前端纯逻辑单测（node:test）
 ```
 
 - **前端单测**用 Node 内置 `node:test`（不引 vitest/jest）：Node 24 能直接跑 `.ts`（类型擦除），
   所以测试文件里只能写纯逻辑——不碰 JSX、不碰 React 组件。放 `src/lib/*.test.ts`，`npm test`
   用 `node --test "src/**/*.test.ts"` 扫全目录；`tsc -b` 也照常类型检查它们。
   典型对象：解包/映射/AI 状态串这类「错了页面就空白」的纯函数（如 `src/lib/account-scope.ts`）。
+  实测基线（2026-11-29，本分支基点，Node 24.14.0，`npm ci` 后）：`npm test` → **217 passed / 0 failed**；
+  `npm run lint` → 15 处存量命中、新增 0（EXIT=0）；`npm run typecheck`（`tsc -b`）→ 0 error。
 
 - `mypy` 配置在 `backend/pyproject.toml`（`explicit_package_bases = true`，否则 `app.x` 和 `x` 会被
   当成两个模块报 "Source file found twice"）。
-- **存量代码还有约 140 条历史类型告警**（主要是 `X | None` 容器属性的 `union-attr`），
+- **存量代码还有一批历史类型告警，属于非阻塞债**（CI 当前不跑 mypy）。引用这些数字必须带命令和版本：
+  2026-11-29 在 `origin/develop@499571b`（`origin/main@0fabdd1` 同结果）用 **mypy 2.4.1 / Python 3.12.10** 实测：
+
+  | 命令 | 结果 |
+  |---|---|
+  | `python -m mypy app` | **459 errors / 102 files**（检查 435 个源文件） |
+  | `python -m mypy app tests` | 3234 errors / 270 files（697） |
+  | `python -m mypy app tests scripts` | 3248 errors / 275 files（727） |
+  | `python -m mypy .` | 3250 errors / 276 files（826） |
+  | `python -m mypy app/trading/application` | 57 errors / 9 files |
+
+  历史记录里出现过「382 errors / 90 files」，同机同提交复跑不出来（mypy 1.13 / 1.18 上 `mypy app` 是 497 / 107），
+  多半是当时 mypy 版本或插件不同；再引用前先按上表重跑，不要留孤立数字。
   当前口径是「新改的文件不新增告警」，不是「一次清零」。改动后至少对改过的文件跑一遍：
   `.venv/Scripts/python.exe -m mypy app/trading/application/orders.py`。
 

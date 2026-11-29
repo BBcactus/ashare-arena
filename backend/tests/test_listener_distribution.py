@@ -335,6 +335,119 @@ def test_generated_install_scripts_never_read_api_key_from_env() -> None:
         assert "--api-key-file" in script
 
 
+def test_install_scripts_accept_api_key_file_first() -> None:
+    """key 进命令行会留在进程列表 / WMI / shell 历史里，所以文件入口必须存在且优先。"""
+    ps1 = render_install_ps1("https://arena.example.com")
+    assert "[string]$ApiKeyFile" in ps1
+    assert "function Read-ApiKeyFile" in ps1
+    # 解析顺序写死：文件优先于明文，两者都没有才回落到落盘的 key 文件
+    assert "if ($ApiKeyFile) { return (Read-ApiKeyFile $ApiKeyFile) }" in ps1
+    assert ps1.index("if ($ApiKeyFile) { return (Read-ApiKeyFile $ApiKeyFile) }") < ps1.index(
+        "if ($ApiKey) { return $ApiKey }"
+    )
+
+    sh = render_install_sh("https://arena.example.com")
+    assert '--api-key-file) API_KEY_FILE="$2"; shift 2 ;;' in sh
+    # 文件读不出来就直接停，不静默退回 --api-key
+    assert "找不到 --api-key-file 指定的文件" in sh
+
+
+def test_install_ps1_resolves_api_key_file_before_inline_key(tmp_path: Path) -> None:
+    # 真跑发布脚本里的 Read-ApiKeyFile + Resolve-ApiKey：文件优先于 -ApiKey。
+    ps = _powershell_exe()
+    if ps is None:
+        pytest.skip("本机没有 PowerShell")
+    key_file = tmp_path / "api-key.txt"
+    key_file.write_text("zt_from_file\r\n", encoding="ascii")
+    script = render_install_ps1("https://arena.example.com")
+
+    def _function(name: str) -> str:
+        start = script.index(f"function {name}")
+        return script[start:].split("\n}", 1)[0] + "\n}"
+
+    wrapper = tmp_path / "resolve.ps1"
+    wrapper.write_text(
+        "$ApiKeyFile = '" + str(key_file).replace("'", "''") + "'\n"
+        "$ApiKey = 'zt_inline'\n"
+        "$KeyFile = '" + str(tmp_path / "missing").replace("'", "''") + "'\n"
+        + _function("Read-ApiKeyFile")
+        + "\n\n"
+        + _function("Resolve-ApiKey")
+        + "\n\nResolve-ApiKey\n",
+        encoding="utf-8-sig",
+    )
+    result = subprocess.run(
+        [ps, "-NoProfile", "-NonInteractive", "-File", str(wrapper)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == "zt_from_file"
+
+
+def test_install_sh_api_key_file_wins_over_inline_key(tmp_path: Path) -> None:
+    # 真跑：同时给 --api-key-file（不存在）与 --api-key 时必须报文件错误退出 2，
+    # 证明文件优先、且不会悄悄用明文 key 继续装。
+    sh = shutil.which("sh")
+    if sh is None:
+        pytest.skip("本机没有 sh")
+    script = render_install_sh("http://127.0.0.1:1")
+    missing = tmp_path / "nope.txt"
+    result = subprocess.run(
+        [
+            sh,
+            "-s",
+            "--",
+            "--api-key-file",
+            str(missing),
+            "--api-key",
+            "zt_inline",
+            "--action",
+            "install",
+            "--agent-id",
+            AGENT_3,
+        ],
+        input=script,
+        text=True,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path)},
+    )
+    assert result.returncode == 2
+    assert "找不到 --api-key-file 指定的文件" in result.stderr
+
+
+def test_generated_install_ps1_parses(tmp_path: Path) -> None:
+    # 发布出去的脚本语法错 = 用户第一条命令就红；PowerShell Parser 是唯一真判据。
+    ps = _powershell_exe()
+    if ps is None:
+        pytest.skip("本机没有 PowerShell")
+    script = tmp_path / "install.ps1"
+    # 服务端按 BOM 下发（PowerShell 5.1 没有 BOM 会用 GBK 解码中文注释，直接语法报错）
+    script.write_text(render_install_ps1("https://arena.example.com"), encoding="utf-8-sig")
+    quoted = str(script).replace("'", "''")
+    command = (
+        f"$errs = $null; "
+        f"[System.Management.Automation.Language.Parser]::ParseFile('{quoted}', [ref]$null, [ref]$errs) | Out-Null; "
+        f"if ($errs) {{ $errs | ForEach-Object {{ $_.Message }}; exit 1 }}; 'PARSE_OK'"
+    )
+    result = subprocess.run(
+        [ps, "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "PARSE_OK" in result.stdout
+
+
 def test_capabilities_cover_listener_features() -> None:
     # 能力清单是前端「你缺什么」的唯一依据，写死在这里防止悄悄少一项
     assert set(CAPABILITIES) >= {"turn_stream", "blocks", "cancel", "room_chat", "attachments"}
