@@ -5,7 +5,9 @@
  * 共 241 个 1 分钟槽位，**没有 bar 的槽位留空**（不压缩 x 轴），所以午休不会
  * 被连成一条假的价格线；折线只连有数据的点，5 分钟线的历史数据同样适用。
  */
+import { useState } from "react";
 import { formatPrice, toNumber } from "@/lib/format";
+import { formatBeijingDate, formatBeijingTime } from "@/lib/time";
 import type { MinuteBarItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -37,6 +39,7 @@ const TIME_TICKS = [
 
 interface Point {
   index: number;
+  time: string;
   close: number;
   volume: number;
   amount: number | null;
@@ -48,7 +51,7 @@ function minuteOfDay(barTime: string): number | null {
   return matched ? Number(matched[1]) * 60 + Number(matched[2]) : null;
 }
 
-function toPoints(bars: MinuteBarItem[]): Point[] {
+function toPoints(bars: MinuteBarItem[], continuous: boolean): Point[] {
   const points: Point[] = [];
   for (const bar of bars) {
     const minute = minuteOfDay(bar.bar_time);
@@ -57,10 +60,18 @@ function toPoints(bars: MinuteBarItem[]): Point[] {
     if (index === undefined || close === null) continue;
     points.push({
       index,
+      time: bar.bar_time,
       close,
       volume: bar.volume > 0 ? bar.volume : 0,
       amount: toNumber(bar.amount),
     });
+  }
+  points.sort((a, b) => a.time.localeCompare(b.time));
+  if (continuous && points.length > 1) {
+    return points.map((point, index) => ({
+      ...point,
+      index: (index / (points.length - 1)) * LAST_SLOT,
+    }));
   }
   return points.sort((a, b) => a.index - b.index);
 }
@@ -70,10 +81,13 @@ interface MinuteChartProps {
   /** 昨收：分时图的基准线。取不到传 null（画不出基准就只在副标题留白，不拿 0 冒充）。 */
   prevClose: string | null;
   className?: string;
+  /** 多日 5 分钟序列使用等距时间轴，不把不同日期压在同一时刻。 */
+  continuous?: boolean;
 }
 
-export function MinuteChart({ bars, prevClose, className }: MinuteChartProps) {
-  const points = toPoints(bars);
+export function MinuteChart({ bars, prevClose, className, continuous = false }: MinuteChartProps) {
+  const [hovered, setHovered] = useState<Point | null>(null);
+  const points = toPoints(bars, continuous);
   if (points.length === 0) return null;
 
   const prev = toNumber(prevClose);
@@ -131,11 +145,29 @@ export function MinuteChart({ bars, prevClose, className }: MinuteChartProps) {
     previousClose = point.close;
     return { ...point, rising };
   });
+  const timeTicks = continuous
+    ? [
+        { index: 0, label: formatBeijingDate(points[0].time) },
+        { index: LAST_SLOT / 2, label: formatBeijingDate(points[Math.floor(points.length / 2)].time) },
+        { index: LAST_SLOT, label: formatBeijingDate(points[points.length - 1].time) },
+      ]
+    : TIME_TICKS;
 
   return (
     <div className={cn("space-y-1", className)}>
       <div className="flex gap-1">
-        <div className="relative h-[200px] w-full sm:h-[240px]">
+        <div
+          className="relative h-[200px] w-full touch-pan-y sm:h-[240px]"
+          onPointerMove={(event) => {
+            const bounds = event.currentTarget.getBoundingClientRect();
+            const target = Math.max(0, Math.min(LAST_SLOT, ((event.clientX - bounds.left) / bounds.width) * LAST_SLOT));
+            const nearest = points.reduce((best, point) =>
+              Math.abs(point.index - target) < Math.abs(best.index - target) ? point : best
+            );
+            setHovered(nearest);
+          }}
+          onPointerLeave={() => setHovered(null)}
+        >
           <svg
             viewBox={`0 0 ${W} ${PRICE_H}`}
             preserveAspectRatio="none"
@@ -181,7 +213,20 @@ export function MinuteChart({ bars, prevClose, className }: MinuteChartProps) {
               strokeWidth={1.5}
               vectorEffect="non-scaling-stroke"
             />
+            {hovered ? (
+              <>
+                <line x1={x(hovered.index)} x2={x(hovered.index)} y1={0} y2={PRICE_H} className="stroke-foreground/50" strokeWidth={1} strokeDasharray="3 3" vectorEffect="non-scaling-stroke" />
+                <circle cx={x(hovered.index)} cy={y(hovered.close)} r={4} className="fill-background stroke-foreground" strokeWidth={2} vectorEffect="non-scaling-stroke" />
+              </>
+            ) : null}
           </svg>
+          {hovered ? (
+            <div className="pointer-events-none absolute top-1 z-10 rounded-md border bg-popover px-2 py-1 text-[11px] leading-4 text-popover-foreground shadow-sm" style={{ left: `${Math.max(12, Math.min(88, (hovered.index / LAST_SLOT) * 100))}%`, transform: "translateX(-50%)" }}>
+              <div>{continuous ? `${formatBeijingDate(hovered.time)} ${formatBeijingTime(hovered.time)}` : formatBeijingTime(hovered.time)}</div>
+              <div>价格 {formatPrice(hovered.close)}</div>
+              <div>成交量 {hovered.volume.toLocaleString("zh-CN")}</div>
+            </div>
+          ) : null}
         </div>
         <div className="flex h-[200px] w-11 shrink-0 flex-col justify-between text-right text-[10px] tabular-nums text-muted-foreground sm:h-[240px]">
           <span>{formatPrice(hi)}</span>
@@ -218,7 +263,7 @@ export function MinuteChart({ bars, prevClose, className }: MinuteChartProps) {
       </div>
 
       <div className="relative h-4 text-[10px] tabular-nums text-muted-foreground">
-        {TIME_TICKS.map((tick, i) => (
+        {timeTicks.map((tick, i) => (
           <span
             key={tick.label}
             className="absolute top-0 -translate-x-1/2 whitespace-nowrap"

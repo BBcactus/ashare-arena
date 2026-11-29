@@ -7,7 +7,7 @@ import { useNavigate } from "react-router-dom";
 import { AuctionCard } from "@/components/market/auction-card";
 import { EmotionSummary } from "@/components/market/emotion-summary";
 import { EmotionTrend } from "@/components/market/emotion-trend";
-import { IndexBar } from "@/components/market/index-bar";
+import { MarketIndexesOverviewCard } from "@/components/market/market-indexes-overview-card";
 import { LeadersCard } from "@/components/market/leaders-card";
 import { CapitalLhbCard } from "@/components/market/capital-lhb-card";
 import { NewsMiniCard } from "@/components/market/news-mini-card";
@@ -15,7 +15,6 @@ import { LimitUpBoard } from "@/components/market/limit-up-board";
 import { PoolMiniCard } from "@/components/market/pool-mini-card";
 import { SealTrendCard } from "@/components/market/seal-trend-card";
 import { SectorFlowBoard } from "@/components/market/sector-flow-board";
-import { OverseasCard } from "@/components/market/overseas-card";
 import { SectorWaterCard } from "@/components/market/sector-water-card";
 import { StockTable } from "@/components/market/stock-table";
 import { ThemeCard } from "@/components/market/theme-card";
@@ -48,8 +47,7 @@ export function MarketPage() {
   return (
     <div className="space-y-4">
       <PageHeader title="行情" />
-      <IndexBar />
-      <OverseasCard />
+      <MarketIndexesOverviewCard />
       {fact ? <WeatherGrid cells={fact.weather} /> : null}
       {emotion.isError ? <ErrorState message={emotion.error.message} onRetry={() => void emotion.refetch()} /> : <EmotionSummary fact={fact} gap={emotion.data?.gap ?? null} />}
 
