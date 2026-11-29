@@ -97,10 +97,14 @@ class _FakeRepo:
         self.universe = universe
         self.latest = dict(latest)
         self.upserts: list[list[DailyBar]] = []
+        self.commits = 0
 
     @asynccontextmanager
     async def scope(self):
         yield self
+
+    async def commit(self) -> None:
+        self.commits += 1
 
     async def active_security_codes(self) -> list[str]:
         return list(self.universe)
