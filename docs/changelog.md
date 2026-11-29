@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-11-29
+updated: 2026-11-30
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -20,6 +20,33 @@ code_anchor: []
 - 文档：`docs/deployment.md` 新增 §二·补·1（SDK 回环默认必须带端口的坑、421 是鉴权后传输层拒绝、白名单三来源、nginx `$host` 剥端口、禁止改写 Host 或全放行）；`docs/mcp-tools.md` §八 补一句指向。
 - 测试：`backend/tests/test_mcp_allowed_hosts.py` —— 用 FastAPI 按 `app.main` 的挂法复现 `POST /mcp`：`INTERNAL_BASE_URL=http://172.16.84.137` 时 Host `172.16.84.137`（代理路径，无端口）、`172.16.84.137:80`、`172.16.84.137:8000` 均**不是 421**；`evil.example.com` **仍 421**（证明防护未关）；回环裸名与 `:80` / `:8000` / `[::1]:8000` 放行；另有环境变量解析单测（带端口精确、裸域名补 `:*`、空白项、与默认值/`INTERNAL_BASE_URL` 合并去重）、`ARENA_MCP_ALLOWED_HOSTS` 经 `Settings` 读到、两个挂载共用同一 `security_settings` 实例、`enable_dns_rebinding_protection is True`。
 - 验证：见下方门禁输出（ruff / pytest / check_docs / changelog_monotonic）。
+### ✅ 已落地：首全量同步两处硬伤（主数据分批 INSERT / 日线采集分批提交，2026-11-29）
+
+- 背景：新环境首次全量同步这条链路上有两处只在「量全」时才炸的问题——① `sync_security_master` 把全市场塞进一条 INSERT，5928 行 × 12 列 = 71,136 个绑定参数，超 asyncpg 单语句 32767 上限必抛 `InterfaceError: number of query arguments cannot exceed 32767`（增量只有几十只，所以一直没暴露）；② `CollectDailyKline.execute()` 用 `async with self._repo_scope()` 把 5928 只全包在一个事务里，批次 upsert 只是 flush，收尾才 commit —— owner 实测跑 38 分钟写了 4,158,710 行，中途库里仍是 0 行，`idle in transaction` 挂 4 小时、autovacuum 收不回死元组、RSS 持续上涨、结束时一次性刷巨量 WAL。
+- `backend/app/marketdata/infrastructure/sync_repository.py:108`：新增 `_MAX_BIND_PARAMS = 30000`（硬上限 32767 留 2767 余量）。`sync_security_master` 的 INSERT（`:2986`）按 `rows_per_chunk = max(1, _MAX_BIND_PARAMS // len(inserts[0]))` 反推每块行数，不依赖 `_chunks()` 默认的 1000 行；各块 `RETURNING code` 取**并集**写进 `done`（只留最后一块会把前面的新代码全漏掉）。12 列时 2500 行/块 = 30000 参数。下游 `inserted_by_code` 过滤与 `SecuritySyncResult` 契约不变。
+- `backend/app/marketdata/application/collect_daily_kline.py:117`：`CollectDailyKline.__init__` 新增 `commit_every: int = 1`（`self._commit_every = max(1, commit_every)`，默认**每批都提交**，不允许调大成「攒到最后一次提交」）。`execute()` 循环内每 flush 一批 `batches += 1`，按 `batches - committed >= self._commit_every` 判据 `await repo.commit()`（`:313-316`）；循环后的零头批 flush 后同样补一次提交（`:328-335`）。判据不用 `batches % commit_every` 是为了堵「尾批正好落在边界、组内一次都没提交」的洞。
+- 语义变化（为什么正确性无损）：`latest` 字典是循环前一次性读的快照，中途 commit 不影响本轮逻辑，只影响重跑（下一轮从库里的真实最新日接上）；`upsert_kline_daily` 是 `ON CONFLICT DO NOTHING`，重复提交幂等；当日快照修复（`repair_zero=True`）与逐只批次共用一个 scope，同样自动受益。改完之后脚本层 `budget_seconds` 的「到点停」才真正有意义——以前停了也白停，库里的东西还在那个未提交事务里。
+- 测试：`backend/tests/test_securities_master.py` 新增 `test_full_market_insert_splits_under_bind_param_limit`（5928 只 → 3 块，实测 `chunk_rows=[2500,2500,928]`、`chunk_params=[30000,30000,11136]`，断言每块 ≤ 32767、参数数 = 行数 × 12、`inserted` 是各块 RETURNING 的并集）、`test_chunk_size_is_derived_from_column_count`（monkeypatch 预算 24 → 5 只拆成 2+2+1）、`test_security_master_bulk_insert_stays_under_asyncpg_param_limit`（真库 3500 只落库不报错，无库时自动 skip）；`backend/tests/test_collect_daily_kline.py` 的 `FakeRepo` 按真实 session 建模提交语义（pending / durable / rollback 三态），新增 `commit_every=1 → 3 批 3 次提交`、`commit_every=3 → 4 批 2 次提交`、默认值必须为 1、以及「`CancelledError` 半路杀进程时已提交的 2 行还在、未提交的 1 行被回滚」四条；另加 `SqlSyncRepository.commit()` 透传用例。`tests/test_volume_unit_guard.py`、`tests/test_sync_source_ports.py` 的 fake repo 补上 `commit()`。
+- 验证（真实退出码）：`ruff check app tests` / `ruff check scripts` → EXIT=0；`pytest tests -q --ignore=tests/test_token_budget_admin_db.py` → EXIT=0（3641 passed, 154 skipped）；起一次性 WSL PG16（`/tmp/pg_b7`，端口 55432，`initdb -A trust` + `alembic upgrade head`）后 `pytest tests -q` → 3763 passed, 9 skipped, 29 failed，这 29 条全部是「空库没有行情种子数据」的数据依赖用例（`test_pagination_envelope` / `test_serialization_contract` / `test_relative_strength` / `test_pattern_screening` / `test_margin_units` / `test_limit_pool_pagination`），在未改动的 `499571b` 基线 worktree 上对同一批文件重跑同样 29 failed，与本次改动无关；`test_token_budget_admin_db.py` 在该一次性库上通过。`python scripts/check_docs.py` → 0 error 0 warning（EXIT=0）；`python -m scripts.check_changelog_monotonic` → EXIT=0。未连共享开发库、未跑真实全量同步。
+
+### ✅ 已落地：mypy/前端数字带命令可复现、会话头文档对齐（PR #138 补丁，2026-11-29）
+
+- `docs/testing.md`：mypy 存量告警改成「命令 + 数字」表——`mypy app` **459 errors / 102 files**、`mypy app tests` 3234 / 270、`mypy app tests scripts` 3248 / 275、`mypy .` 3250 / 276、`mypy app/trading/application` 57 / 9（mypy 2.4.1 / Python 3.12.10，基点 `499571b` 与 `0fabdd1` 结果一致）。历史「382 errors / 90 files」同机同提交复跑不出来（mypy 1.13 / 1.18 上 `mypy app` 为 497 / 107），写明再引用前按表重跑、不留孤立数字。
+- 前端数字补实测（此前因 `node_modules` 缺失没核）：`npm ci` 后 `npm test` → **217 passed / 0 failed**、`npm run lint` → 15 处存量命中 / 新增 0、`npm run typecheck` → 0 error（Node 24.14.0）。
+- stdio 去 env 后会话头口径修正：`docs/agent-listener.md`（:158 的「没有会话头不等于 full」、:333 的权限闭环）与 `docs/api-reference.md`（:370 会话权限头）不再说「listener 注入 `ARENA_SESSION`、MCP 进程转请求头」，改为「listener 直接把 `X-Arena-Session` 写进 CLI 的 MCP server 配置头」（`listener/runner.py` 的 `mcpServers.headers`、ACP `transport.py`）；stdio 调试用 `--session`。
+- 验证：`grep -rn "ARENA_API_KEY\|ARENA_BASE_URL\|ARENA_SESSION" backend docs` 除 `listener/daemon.py:1293-1295` 的子进程下发、listener 自身 CLI 的 `--base-url` 默认值、注释与测试夹具外无读取点；`grep -rn "environ.*ARENA_API_KEY" backend/app` 无命中；`check_docs.py` 0 error 0 warning；前端 `npm test` 217 passed、`npm run lint` EXIT=0。
+
+### ✅ 已落地：一键安装补 `-ApiKeyFile`、stdio 调试去环境变量、测试文档口径对齐（2026-11-29）
+
+- 背景：`--api-key` 明文会进命令行/进程列表（Windows WMI 可读）；`ARENA_API_KEY` 是全机共享名，同机多 agent 时会串 key。安装脚本上一轮已删环境变量回退，本轮补「key 文件优先」入口，并把 stdio 调试传输同样改成只认显式参数。
+- `agent/listener/install_scripts.py`：
+  - PS1：`param` 增 `[string]$ApiKeyFile = ""`；新增 `Read-ApiKeyFile`（文件不存在/为空直接 throw）；`Resolve-AgentId`、`Resolve-ApiKey` 统一按 **`-ApiKeyFile` → `-ApiKey` → 落盘 `$KeyFile`** 取 key，仍不读环境变量；缺 key 文案说明两种用法并标 `-ApiKey` 不推荐。
+  - SH：参数解析增 `--api-key-file`，解析后立即读文件（不存在/为空 exit 2，消息带路径），因此文件同样优先于 `--api-key`；`resolve_api_key` 只兜底落盘文件；头注释改成推荐 `--api-key-file`。
+- `docs/agent-listener.md`：§13/§14/§14.1/§14.2/§15.2 的一键安装、轮换、迁移、验收示例全部改成 `-ApiKeyFile` / `--api-key-file`（推荐），`-ApiKey` / `--api-key` 标注不推荐且「同时给时文件优先」；key 最终仍落 `~/.arena-runs/agent-<id>/api-key`（600）。
+- `agent/api/mcp_server.py`：stdio 调试传输不再读 `ARENA_API_KEY` / `ARENA_BASE_URL` / `ARENA_SESSION`，改为 `main()` 的 `--api-key-file`（优先）/ `--api-key` / `--base-url` / `--session`；`wake_done` 缺会话文案同步。生产 agent 走 HTTP 传输按请求绑定凭证，不受影响；listener 给 CLI 子进程下发 `ARENA_*` 环境那处保留（属子进程上下文，不是 MCP 读取）。
+- `docs/testing.md`：ruff 命令拆成 CI 的 `ruff check app tests` + 本地建议 `ruff check scripts`；pytest 基线改为实测 3800 收集 / 3761 passed / 39 skipped（改动前 3754）；mypy 存量告警从「约 140 条」改为实测 **459 errors / 102 files**（mypy 2.4.1，在 `origin/main@0fabdd1` 与当前 develop 基点上结果一致；mypy 1.13/1.18 口径 497/107），并写明是非阻塞债、CI 恢复 mypy 后重新统计。
+- 防回退测试：`tests/test_listener_distribution.py` 新增 4 条（文件优先于内联 key、sh 同时给不存在文件不许静默回退、生成 PS1 经 PowerShell Parser `PARSE_OK`）；新增 `tests/test_mcp_stdio_config.py` 3 条（环境变量被忽略、`--api-key` 无文件时生效、`--api-key-file` 缺失 exit 2）。
+- 验证：`ruff check app tests` → All checks passed；`ruff check scripts` → All checks passed；一次性空库 `alembic upgrade head` 后全量 `pytest tests -q -rs` → **3761 passed, 39 skipped**；`check_docs.py` → 0 error 0 warning；`check_changelog_monotonic` → OK；生成 `install.ps1` PowerShell Parser → `PARSE_OK`，`install.sh` `bash -n` → 0。前端用例未跑（`frontend/node_modules` 缺失）。
 
 ### ✅ 已落地：删掉 listener 的 apikey 环境变量兼容（item 295b，2026-11-29）
 

@@ -113,7 +113,13 @@ class FakeCalendar:
 
 
 class FakeRepo:
-    """内存仓储：presence / latest 随写入更新，用来模拟「第二轮续跑」。"""
+    """内存仓储：presence / latest 随写入更新，用来模拟「第二轮续跑」。
+
+    提交语义按真实 session 建模：upsert 先进 pending，`commit()` 才算落盘
+    （`durable_rows`）；scope 异常退出时 pending 丢弃（等价 session_scope 的
+    rollback），已提交的部分不动。`commits` 只数用例显式调的 `commit()`，
+    不数 session_scope 退出时那次兜底提交。
+    """
 
     def __init__(
         self,
@@ -126,10 +132,24 @@ class FakeRepo:
         self.presence = dict(presence or {})
         self.latest = dict(latest or {})
         self.upserts: list[tuple[list[DailyBar], bool]] = []
+        self.commits = 0
+        self.durable_rows = 0
+        self.rolled_back_rows = 0
+        self.pending_rows = 0
 
     @asynccontextmanager
     async def scope(self):
-        yield self
+        try:
+            yield self
+        except BaseException:
+            self.rolled_back_rows += self.pending_rows
+            self.pending_rows = 0
+            raise
+
+    async def commit(self) -> None:
+        self.commits += 1
+        self.durable_rows += self.pending_rows
+        self.pending_rows = 0
 
     async def active_security_codes(self) -> list[str]:
         return list(self.universe)
@@ -143,6 +163,7 @@ class FakeRepo:
     async def upsert_kline_daily(self, bars, *, ingested_at, repair_zero=False) -> int:
         rows = list(bars)
         self.upserts.append((rows, repair_zero))
+        self.pending_rows += len(rows)
         for bar in rows:
             self.presence[bar.code] = (bar.volume, bar.amount, bar.close)
             if self.latest.get(bar.code, date.min) < bar.trade_date:
@@ -342,6 +363,84 @@ def test_per_stock_only_fetches_codes_behind_end():
     assert result.pending == 2
 
 
+# ---------------------------------------------------------------- 分批提交（可中断可重跑）
+
+
+def test_commit_every_one_commits_after_each_batch():
+    repo = FakeRepo(universe=[f"{i:06d}" for i in range(1, 7)])  # 6 只、2 行/批 → 3 批
+    use_case = CollectDailyKline(
+        FakeSource(), repo.scope, throttle=0, batch_rows=2, commit_every=1
+    )
+
+    result = _run(use_case)
+
+    assert result.inserted == 6
+    assert repo.commits == 3  # commit_every=1 → 提交次数 = 批次数
+    assert repo.durable_rows == 6
+    assert repo.pending_rows == 0
+
+
+def test_commit_every_three_groups_batches():
+    repo = FakeRepo(universe=[f"{i:06d}" for i in range(1, 8)])  # 7 只、2 行/批 → 2/2/2/1
+    use_case = CollectDailyKline(
+        FakeSource(), repo.scope, throttle=0, batch_rows=2, commit_every=3
+    )
+
+    result = _run(use_case)
+
+    assert result.inserted == 7
+    assert repo.commits == 2  # ceil(4/3)：第 3 批一次 + 收尾零头批一次
+    assert repo.durable_rows == 7  # 收尾批也必须落盘
+
+
+def test_default_commit_every_commits_every_batch():
+    # 默认值必须是 1：调大就等于把「可中断可重跑」又还回去了
+    repo = FakeRepo(universe=["600000", "000001", "600002", "600003"])
+    use_case = CollectDailyKline(FakeSource(), repo.scope, throttle=0, batch_rows=1)
+
+    result = _run(use_case)
+
+    assert use_case._commit_every == 1
+    assert result.inserted == 4
+    assert repo.commits == 4
+
+
+class _KilledSource(FakeSource):
+    """取到 fail_at 时抛 CancelledError：模拟进程被杀/任务取消。
+
+    用 BaseException 而不是普通异常，是因为循环里 `except Exception` 会把单只
+    失败吞成 gap——那样测不到「中途死掉时已提交的批次还在」。
+    """
+
+    def __init__(self, fail_at: str) -> None:
+        super().__init__()
+        self.fail_at = fail_at
+
+    async def get_daily_kline(self, code: str, beg: date, end: date):
+        if code == self.fail_at:
+            raise asyncio.CancelledError
+        return await super().get_daily_kline(code, beg, end)
+
+
+def test_committed_batches_survive_a_kill():
+    # 1 行/批、2 批才提交一次：第 2 批落盘后（2 行已提交），第 3 批还在事务里就被杀
+    repo = FakeRepo(universe=[f"{i:06d}" for i in range(1, 6)])
+    use_case = CollectDailyKline(
+        _KilledSource("000004"),
+        repo.scope,
+        throttle=0,
+        batch_rows=1,
+        commit_every=2,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        _run(use_case)
+
+    assert repo.commits == 1
+    assert repo.durable_rows == 2  # 已提交的两批不回滚
+    assert repo.rolled_back_rows == 1  # 事务里没提交的那批随回滚消失
+
+
 # ---------------------------------------------------------------- 快照解析 / 分页
 
 
@@ -450,10 +549,23 @@ class _FakeExecuteResult:
 class _RecordingSession:
     def __init__(self) -> None:
         self.statements: list[str] = []
+        self.commits = 0
 
     async def execute(self, stmt):
         self.statements.append(str(stmt.compile(dialect=postgresql.dialect())))
         return _FakeExecuteResult()
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+
+def test_repository_commit_delegates_to_session() -> None:
+    session = _RecordingSession()
+    repo = SqlSyncRepository(session)  # type: ignore[arg-type]
+
+    asyncio.run(repo.commit())
+
+    assert session.commits == 1
 
 
 def test_repository_repair_zero_only_updates_placeholder_rows():
