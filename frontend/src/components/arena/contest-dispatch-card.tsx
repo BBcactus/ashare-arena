@@ -1,10 +1,6 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
@@ -25,10 +21,11 @@ import { formatBeijingTime } from "@/lib/time";
 interface ContestDispatchCardProps {
   fact: ContestAnnouncementFact | null;
   /** agent_id → 名称；缺名字时退回 `#id`，不编一个假名。 */
-  agentNames: Record<number, string>;
+  agentNames: Record<string, string>;
   loading?: boolean;
   /** 拉取失败要说失败：「还没有报名」和「查不到」是两件事。 */
   error?: Error | null;
+  onRetry?: () => void;
 }
 
 /**
@@ -42,13 +39,14 @@ export function ContestDispatchCard({
   agentNames,
   loading = false,
   error = null,
+  onRetry,
 }: ContestDispatchCardProps) {
   const rows = dispatchRows(fact);
   const summary = dispatchSummary(rows);
 
   return (
     <Card>
-      <CardHeader className="flex-row items-center justify-between space-y-0 pb-3">
+      <CardHeaderRow>
         <CardTitle className="text-base">下发状态</CardTitle>
         {error ? null : (
           <span className="text-xs tabular-nums text-muted-foreground">
@@ -57,25 +55,21 @@ export function ContestDispatchCard({
               : `${summary.delivered}/${summary.total} 已下发`}
           </span>
         )}
-      </CardHeader>
+      </CardHeaderRow>
       <CardContent>
         {error ? (
-          <p className="py-6 text-center text-sm text-muted-foreground">
-            拉取失败：{error.message}
-          </p>
+          <ErrorState message={error.message} onRetry={onRetry} />
         ) : loading ? (
           <Skeleton className="h-24 w-full" />
         ) : rows.length === 0 ? (
-          <p className="py-6 text-center text-sm text-muted-foreground">
-            还没有报名
-          </p>
+          <EmptyState message="还没有报名" />
         ) : (
           <Table>
             <TableHeader>
               <TableRow>
                 <TableHead>agent</TableHead>
                 <TableHead className="w-20">状态</TableHead>
-                <TableHead className="text-right">下发时间</TableHead>
+                <TableHead className="text-right tabular-nums">下发时间</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>

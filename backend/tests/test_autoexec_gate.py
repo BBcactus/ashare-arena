@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
+from uuid import UUID
 
 import pytest
 
@@ -20,6 +21,7 @@ from app.shared.kernel.errors import Forbidden
 from app.shared.kernel.time import CN_TZ
 from app.trading.application.autoexec_gate import CODE_AUTOEXEC_DISABLED
 from app.trading.application.orders import PlaceOrderCommand, cancel_order, place_order
+from tests.identity_fixtures import agent_uuid
 from tests.test_trading_order_flow import (
     FakeMarket,
     _bind,
@@ -28,11 +30,13 @@ from tests.test_trading_order_flow import (
     _setup,
 )
 
+AGENT_ID = agent_uuid(2)
+
 NOW = datetime(2026, 11, 19, 10, 0, tzinfo=CN_TZ)  # 周四 10:00，连续竞价
 TODAY = date(2026, 11, 19)
 
 
-def _cmd(*, agent_id: int = 2, access: str = "held") -> PlaceOrderCommand:
+def _cmd(*, agent_id: UUID = AGENT_ID, access: str = "held") -> PlaceOrderCommand:
     return PlaceOrderCommand(
         code="600000",
         side="buy",
@@ -47,8 +51,8 @@ def _cmd(*, agent_id: int = 2, access: str = "held") -> PlaceOrderCommand:
 
 def _repo(*, enabled: bool):
     repo, _ = _setup()
-    _bind(repo, 2)
-    repo.agent_autoexec[2] = enabled
+    _bind(repo, AGENT_ID)
+    repo.agent_autoexec[AGENT_ID] = enabled
     return repo, FakeMarket(replace(_quote(), as_of=NOW, trade_date=TODAY))
 
 
@@ -95,7 +99,7 @@ async def test_cancel_is_never_blocked_by_autoexec_switch():
     result = await place_order(repo, market, _settings(), _cmd(access="full"), now=NOW)
     order_id = result.fact["id"]
 
-    repo.agent_autoexec[2] = False
-    await cancel_order(repo, _settings(), order_id, agent_id=2, now=NOW)
+    repo.agent_autoexec[AGENT_ID] = False
+    await cancel_order(repo, _settings(), order_id, agent_id=AGENT_ID, now=NOW)
 
     assert repo.orders[order_id].status.value == "cancelled"

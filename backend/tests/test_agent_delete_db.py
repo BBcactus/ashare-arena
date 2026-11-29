@@ -35,9 +35,10 @@ from app.shared.agent_purge.domain import (
     PRINCIPAL_KEYED_TABLES,
 )
 from app.shared.infra.db import session_scope
+from tests.identity_fixtures import user_uuid
 
 LOOP_SCOPE = "session"
-OWNER_ID = 999151
+OWNER_ID = user_uuid(999151)
 ACTOR = "test-agent-delete-db"
 
 
@@ -101,7 +102,7 @@ async def _spawn(
     """造一个临时 agent 及其运行时行；账户/持仓/笔记按用例需要加。"""
     tag = f"del151-{uuid.uuid4().hex[:10]}"
     async with session_scope() as session:
-        principal_id = int(
+        principal_id = (
             (
                 await session.execute(
                     text(
@@ -112,7 +113,7 @@ async def _spawn(
                 )
             ).scalar_one()
         )
-        agent_id = int(
+        agent_id = (
             (
                 await session.execute(
                     text(
@@ -171,7 +172,7 @@ async def _spawn(
         )
         account_id: int | None = None
         if with_position:
-            account_id = int(
+            account_id = (
                 (
                     await session.execute(
                         text(

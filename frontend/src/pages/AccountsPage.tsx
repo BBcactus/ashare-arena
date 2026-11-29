@@ -1,5 +1,7 @@
+import type { AgentId } from "@/lib/identity-ids";
+import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
-import { Bot, ChevronLeft, ChevronRight, Wallet } from "lucide-react";
+import { Bot, ChevronRight, Wallet } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { ErrorState } from "@/components/market/data-state";
@@ -22,7 +24,7 @@ export function AccountsPage() {
   const agentsQuery = useMyAgents();
   const poolQuery = useCapitalPool();
   const items = accountsQuery.data?.items ?? [];
-  const agentName = (agentId: number | null) =>
+  const agentName = (agentId: AgentId | null) =>
     (agentsQuery.data?.items ?? []).find((a) => a.agent_id === agentId)?.name ??
     `agent #${agentId}`;
   // 池子读不到时显示「—」而不是 ¥0.00：缺数据不是零余额。
@@ -31,31 +33,23 @@ export function AccountsPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Button
-            asChild
-            variant="ghost"
-            size="icon"
-            className="size-8"
-            aria-label="返回我的"
-          >
-            <Link to="/me">
-              <ChevronLeft className="size-4" />
-            </Link>
-          </Button>
-          <h1 className="text-base font-semibold">股票账户</h1>
-        </div>
-        <div className="flex items-center gap-3">
-          <div className="text-right text-[11px] tabular-nums text-muted-foreground">
-            <div>池中可用 {poolText(poolQuery.data?.available_capital)}</div>
-            <div>已分配 {poolText(poolQuery.data?.allocated_capital)}</div>
-          </div>
-          <Button asChild size="sm" variant="outline">
-            <Link to="/capital">我的本金</Link>
-          </Button>
-        </div>
-      </div>
+      <PageHeader
+        title={<>股票账户</>}
+        back={{ to: "/me", label: "返回我的" }}
+        actions={
+          <>
+            <div className="flex items-center gap-3">
+              <div className="text-right text-[11px] tabular-nums text-muted-foreground">
+                <div>池中可用 {poolText(poolQuery.data?.available_capital)}</div>
+                <div>已分配 {poolText(poolQuery.data?.allocated_capital)}</div>
+              </div>
+              <Button asChild size="sm" variant="outline">
+                <Link to="/capital">我的本金</Link>
+              </Button>
+            </div>
+          </>
+        }
+      />
 
       <div className="flex items-center gap-2">
         <Button
@@ -79,7 +73,7 @@ export function AccountsPage() {
         </div>
       ) : accountsQuery.isError ? (
         <Card>
-          <CardContent className="p-4">
+          <CardContent>
             <ErrorState
               message={`读不到账户列表：${(accountsQuery.error as Error).message}`}
               onRetry={() => void accountsQuery.refetch()}
@@ -88,7 +82,7 @@ export function AccountsPage() {
         </Card>
       ) : items.length === 0 ? (
         <Card>
-          <CardContent className="flex flex-col items-center gap-3 p-8 text-center">
+          <CardContent className="flex flex-col items-center gap-3 text-center">
             <Wallet className="size-6 text-muted-foreground" />
             <p className="text-sm text-muted-foreground">账户由管理员开通</p>
           </CardContent>
@@ -107,7 +101,7 @@ export function AccountsPage() {
                   account.archived && "opacity-70",
                 )}
               >
-                <CardContent className="flex items-center gap-3 p-3 sm:p-4">
+                <CardContent className="flex items-center gap-3">
                   <span className="rounded-md bg-muted p-2 text-muted-foreground">
                     <Wallet className="size-4" />
                   </span>

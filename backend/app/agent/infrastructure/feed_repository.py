@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime
+from uuid import UUID
 
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -40,7 +41,7 @@ def _wake_id(session_id: str) -> int | None:
     return int(raw)
 
 
-def _event_scope(agent_id: int):
+def _event_scope(agent_id: UUID):
     """「该 agent 的事件」= 关于它的 ∪ 经唤醒队列投递给它的（与 history 同口径）。"""
     wake_event_ids = select(WakeQueue.event_id).where(WakeQueue.agent_id == agent_id)
     return or_(
@@ -55,7 +56,7 @@ class SqlAgentEventRepository(AgentEventPort):
 
     async def page_events(
         self,
-        agent_id: int,
+        agent_id: UUID,
         *,
         offset: int,
         limit: int,
@@ -115,7 +116,7 @@ class SqlAgentActionRepository(AgentActionPort):
         self.session = session
 
     async def page_actions(
-        self, agent_id: int, *, offset: int, limit: int
+        self, agent_id: UUID, *, offset: int, limit: int
     ) -> tuple[list[ActionEntry], int]:
         total = int(
             (
@@ -213,7 +214,7 @@ class SqlAgentActionRepository(AgentActionPort):
         return buckets
 
     async def _outputs(
-        self, agent_id: int, *, start: datetime, end: datetime
+        self, agent_id: UUID, *, start: datetime, end: datetime
     ) -> list[dict]:
         """窗口内的记忆产出：笔记 / 计划 / 议程（它们才是「这一轮做了什么判断」）。"""
         items: list[dict] = []

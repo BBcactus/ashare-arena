@@ -1,24 +1,11 @@
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
+import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { Link, useNavigate } from "react-router-dom";
 
-import {
-  DashboardCard,
-  DashboardCardBody,
-  DashboardCardHeader,
-} from "@/components/market/dashboard-card";
-import { CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { changeClass, formatAmount, formatRatioPct } from "@/lib/format";
+import { changeClass, formatAmount, formatAmountShort, formatRatioPct } from "@/lib/format";
 import { useBoardHistory, useLhbDetail } from "@/lib/queries";
 import { cn } from "@/lib/utils";
-
-/** 两融余额在库里以「元」为单位存，这里统一折算成易读的万亿/亿。 */
-function yiLabel(raw: string | null | undefined): string {
-  if (!raw) return "-";
-  const yuan = Number(raw);
-  if (!Number.isFinite(yuan)) return "-";
-  const yi = yuan / 1e8;
-  return yi >= 10000 ? `${(yi / 10000).toFixed(2)} 万亿` : `${yi.toFixed(0)} 亿`;
-}
 
 const num = (value: string | null | undefined) => {
   const parsed = Number(value ?? 0);
@@ -33,6 +20,8 @@ export function CapitalLhbCard({ onSelect }: { onSelect: (code: string) => void 
   const navigate = useNavigate();
   const history = useBoardHistory();
   const detail = useLhbDetail();
+  if (history.isError) return <ErrorState message={history.error?.message} onRetry={() => void history.refetch()} />;
+  if (detail.isError) return <ErrorState message={detail.error?.message} onRetry={() => void detail.refetch()} />;
   const margin = history.data?.fact?.margin ?? null;
   const marketLhb = history.data?.fact?.lhb_market?.[0] ?? null;
   const emotion = history.data?.fact?.emotion ?? [];
@@ -43,21 +32,22 @@ export function CapitalLhbCard({ onSelect }: { onSelect: (code: string) => void 
     .sort((a, b) => num(b.net_buy) - num(a.net_buy))
     .slice(0, 6);
 
+  // 两融余额在库里以「元」为单位存，交给 formatAmountShort 折算成万亿/亿。
   const cells = [
-    { label: "两融余额", value: yiLabel(margin?.margin_balance) },
-    { label: "融资余额", value: yiLabel(margin?.margin_finance) },
-    { label: "融券余额", value: yiLabel(margin?.margin_securities) },
+    { label: "两融余额", value: formatAmountShort(margin?.margin_balance) },
+    { label: "融资余额", value: formatAmountShort(margin?.margin_finance) },
+    { label: "融券余额", value: formatAmountShort(margin?.margin_securities) },
   ];
 
   return (
-    <DashboardCard size="auto">
-      <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
+    <Card size="auto">
+      <CardHeaderRow>
         <CardTitle className="text-sm">资金面 · 龙虎榜</CardTitle>
         <span className="text-[11px] text-muted-foreground">
           {margin?.trade_date ?? lhbFact?.trade_date?.slice(5) ?? "无数据"}
         </span>
-      </DashboardCardHeader>
-      <DashboardCardBody scroll={false} className="space-y-2">
+      </CardHeaderRow>
+      <CardContent scroll={false} className="space-y-2">
         {history.isLoading ? (
           <Skeleton className="h-14 w-full" />
         ) : (
@@ -66,7 +56,7 @@ export function CapitalLhbCard({ onSelect }: { onSelect: (code: string) => void 
               {cells.map((cell) => (
                 <div key={cell.label}>
                   <div className="text-[10px] text-muted-foreground">{cell.label}</div>
-                  <div className="num text-xs font-medium">{cell.value}</div>
+                  <div className="tabular-nums text-xs font-medium">{cell.value}</div>
                 </div>
               ))}
             </div>
@@ -101,7 +91,7 @@ export function CapitalLhbCard({ onSelect }: { onSelect: (code: string) => void 
 
         {detail.isLoading && !lhbFact ? <Skeleton className="h-20 w-full" /> : null}
         {!detail.isLoading && rows.length === 0 ? (
-          <p className="py-3 text-center text-[11px] text-muted-foreground">当日榜单未公布</p>
+          <EmptyState message="当日榜单未公布" />
         ) : null}
         {rows.map((row) => (
           <button
@@ -112,15 +102,15 @@ export function CapitalLhbCard({ onSelect }: { onSelect: (code: string) => void 
           >
             <span className="min-w-0 flex-1 truncate text-xs">
               {row.name}
-              <span className="num ml-1 text-[10px] text-muted-foreground">{row.code}</span>
+              <span className="tabular-nums ml-1 text-[10px] text-muted-foreground">{row.code}</span>
             </span>
             <span className="min-w-0 max-w-[38%] truncate text-[10px] text-muted-foreground">
               {row.top_buy?.alias ?? row.top_buy?.name ?? "—"}
             </span>
             <span
               className={cn(
-                "num w-16 shrink-0 text-right text-xs",
-                num(row.net_buy) >= 0 ? "text-up" : "text-down",
+                "w-16 shrink-0 text-right tabular-nums text-xs",
+                changeClass(row.net_buy),
               )}
             >
               {formatAmount(row.net_buy)}
@@ -136,7 +126,7 @@ export function CapitalLhbCard({ onSelect }: { onSelect: (code: string) => void 
             席位 · 活跃席位 · 资金画像 →
           </button>
         ) : null}
-      </DashboardCardBody>
-    </DashboardCard>
+      </CardContent>
+    </Card>
   );
 }

@@ -42,7 +42,7 @@ import type {
   TurnUsage,
   UnknownTurnEvent,
 } from "@/lib/turn-events";
-import { changeClass, formatRatioPct, toNumber } from "@/lib/format";
+import { changeClass, formatRatioPct, sideClass, toNumber } from "@/lib/format";
 import { DATA_SOURCE_LABEL, labelOf } from "@/lib/labels";
 import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -57,12 +57,12 @@ import { cn } from "@/lib/utils";
 
 function fmtPrice(value: unknown): string {
   const num = toNumber(value as string | number | null | undefined);
-  return num === null ? "--" : num.toFixed(2);
+  return num === null ? "—" : num.toFixed(2);
 }
 
 function fmtQty(value: unknown): string {
   const num = toNumber(value as string | number | null | undefined);
-  return num === null ? "--" : String(Math.round(num));
+  return num === null ? "—" : String(Math.round(num));
 }
 
 
@@ -146,7 +146,7 @@ export function ToolCallCard({ card }: { card: TurnToolCard }) {
 
   return (
     <Card className="gap-0 border-l-2 py-0 shadow-none" data-block="tool">
-      <CardContent className="space-y-1 px-2.5 py-1.5 text-xs">
+      <CardContent className="space-y-1 text-xs">
         <Button
           type="button"
           variant="ghost"
@@ -233,7 +233,7 @@ export function ToolCallGroup({ tools }: { tools: TurnToolCard[] }) {
 
   return (
     <Card className="gap-0 border-l-2 py-0 shadow-none" data-block="tool-group">
-      <CardContent className="space-y-1 px-2.5 py-1.5 text-xs">
+      <CardContent className="space-y-1 text-xs">
         <Button
           type="button"
           variant="ghost"
@@ -400,17 +400,16 @@ export function TradeBlock({ block }: { block: TradeBlockData }) {
   const sideLabel = SIDE_LABEL[side] ?? block.side ?? "委托";
   const status = String(block.status || "").toLowerCase();
   const statusLabel = STATUS_LABEL[status] ?? block.status ?? "";
-  const sideClass =
-    side === "buy" ? "text-up" : side === "sell" ? "text-down" : "";
+  const sideTone = sideClass(side);
   const filledQty = toNumber(block.filled_qty) ?? 0;
   const qty = toNumber(block.qty) ?? 0;
   const avgPrice = toNumber(block.avg_fill_price);
 
   return (
     <Card className="gap-0 border-l-2 py-0 shadow-none" data-block="trade">
-      <CardContent className="space-y-1.5 px-2.5 py-2 text-xs">
+      <CardContent className="space-y-1.5 text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className={cn("font-semibold", sideClass)}>{sideLabel}</span>
+          <span className={cn("font-semibold", sideTone)}>{sideLabel}</span>
           <span className="font-medium">{block.code}</span>
           {block.name ? (
             <span className="text-muted-foreground">{block.name}</span>
@@ -452,7 +451,7 @@ export function TradeBlock({ block }: { block: TradeBlockData }) {
 export function QuoteBlock({ block }: { block: QuoteBlockData }) {
   return (
     <Card className="gap-0 border-l-2 py-0 shadow-none" data-block="quote">
-      <CardContent className="space-y-1.5 px-2.5 py-2 text-xs">
+      <CardContent className="space-y-1.5 text-xs">
         <div className="flex flex-wrap items-baseline gap-1.5">
           <span className="font-medium">{block.code}</span>
           {block.name ? (

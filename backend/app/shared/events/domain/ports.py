@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
+from uuid import UUID
 
 from app.shared.events.domain.models import (
     EventRecord,
@@ -23,7 +24,7 @@ from app.shared.events.domain.usage import TokenUsage, UsageSummary
 class AgentSummary:
     """订阅清单要展示的 agent 身份（只读快照，不碰 identity 的领域模型）。"""
 
-    agent_id: int
+    agent_id: UUID
     name: str
     status: str
 
@@ -36,7 +37,7 @@ class AgentDirectoryPort(Protocol):
     逐行查库就是 N+1。
     """
 
-    async def get_many(self, agent_ids: list[int]) -> dict[int, AgentSummary]:
+    async def get_many(self, agent_ids: list[UUID]) -> dict[UUID, AgentSummary]:
         """返回 `{agent_id: 快照}`；`agent` 行已不存在的 id 不出现在结果里。"""
         ...
 
@@ -49,7 +50,7 @@ class AccountAudiencePort(Protocol):
     因此只按协议问一句「这个账户归哪些 agent」；查不到账户 / 没绑定都返回空集。
     """
 
-    async def agents_for_account(self, account_id: int) -> set[int]:
+    async def agents_for_account(self, account_id: UUID) -> set[UUID]:
         """返回绑定该账户且在用的 `agent_id` 集合；无绑定时返回空集。"""
         ...
 
@@ -72,7 +73,8 @@ class EventStorePort(Protocol):
         subject_id: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
-        viewer_agent_id: int | None = None,
+        after_id: int | None = None,
+        viewer_agent_id: UUID | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[EventRecord]:
@@ -81,6 +83,9 @@ class EventStorePort(Protocol):
         `viewer_agent_id` 是「谁在读」：带它时只返回这个 agent 有资格看到的事件
         （subject 是别的 agent、或 payload.agent_id 是别人的，都过滤掉）。过滤放在
         SQL 里做，`limit/offset` 的分页语义才不会被事后裁剪打乱。
+
+        `since`（含）与 `after_id`（`id > after_id`）是增量拉取的两个入口：给 `after_id`
+        不会因时钟偏差漏事件，给 `since` 不用先知道 id。两个同时给是**交集**。
         """
 
     async def list_events_by_ids(self, ids: Sequence[int]) -> list[EventRecord]:
@@ -105,7 +110,7 @@ class EventStorePort(Protocol):
         *,
         types: Sequence[str] | None = None,
         severities: Sequence[int] | None = None,
-        agent_id: int | None = None,
+        agent_id: UUID | None = None,
         trace_id: str | None = None,
         dedupe_key: str | None = None,
         since: datetime | None = None,
@@ -121,30 +126,62 @@ class EventStorePort(Protocol):
     # -- 订阅 -------------------------------------------------------------
 
     async def list_policies(
-        self, *, agent_ids: Sequence[int] | None = None
+        self, *, agent_ids: Sequence[UUID] | None = None
     ) -> list[WakePolicyRecord]: ...
 
     async def upsert_policy(self, policy: WakePolicyRecord) -> WakePolicyRecord: ...
 
+    async def record_subscription_skips(self, event_id: int, reasons: Mapping[UUID, str]) -> None:
+        """记录已匹配且属于该 agent 的事件，和未单独唤醒的原因。"""
+
+    async def has_recent_wake(self, agent_id: UUID, event_type: str, since: datetime) -> bool:
+        """串行检查同一订阅的最近入队时间，锁持续到发布事务提交。"""
+
     # -- 唤醒队列 ---------------------------------------------------------
 
-    async def has_pending_wake(self, agent_id: int, event_type: str) -> bool:
+    async def has_pending_wake(self, agent_id: UUID, event_type: str) -> bool:
         """该 agent 是否已有一条同类型、未认领的唤醒（用于 P1/P2 合并，防刷屏）。"""
+        ...
+
+    async def has_any_pending_wake(self, agent_id: UUID) -> bool:
+        """该 agent 是否**还有任何未收尾的唤醒**（queued / claimed / running，不分类型）。
+
+        `has_pending_wake` 问的是「同一类事件能不能合并」，这个问题问的是「它是不是
+        已经在醒着」——随机主动唤醒（item 265）用它做第三道闸：人正在干活就别再敲一下，
+        那一拍直接跳过（不是失败，也不占当日额度）。
+        """
         ...
 
     async def enqueue_wake(
         self,
         *,
         event_id: int,
-        agent_id: int,
+        agent_id: UUID,
         priority: int,
         run_after: datetime | None = None,
     ) -> bool:
         """入队；同一事件对同一 agent 只入一次（唯一键兜底）。"""
 
-    async def count_wakes_since(self, agent_id: int, since: datetime) -> int: ...
+    async def count_wakes_since(self, agent_id: UUID, since: datetime) -> int: ...
 
-    async def sum_tokens_since(self, agent_id: int, since: datetime) -> int:
+    async def attach_ready_market_event(
+        self, agent_id: UUID, event: EventRecord, due: datetime, priority: int,
+    ) -> tuple[bool, bool]:
+        """Return (listener accepts individual receipts, attached to an existing wake)."""
+        ...
+
+    async def append_to_news_batch(
+        self, agent_id: UUID, event_id: int, due: datetime,
+    ) -> bool:
+        """锁住订阅，将事件并入同窗、尚未认领的批次。没有批次时持锁至新建或放弃。"""
+
+    async def enqueue_news_batch(
+        self, *, event_id: int, agent_id: UUID, priority: int, run_after: datetime,
+    ) -> bool: ...
+
+    async def news_batch_events(self, wake_id: int) -> list[EventRecord]: ...
+
+    async def sum_tokens_since(self, agent_id: UUID, since: datetime) -> int:
         """`since` 之后这个 agent 计入预算的 token 总数（`run_record.token_billed` 求和）。
 
         token 预算（`budget.max_tokens_per_day` / 三级硬闸）的数据源。`token_billed`
@@ -163,7 +200,7 @@ class EventStorePort(Protocol):
         ...
 
     async def claim_wakes(
-        self, *, limit: int, now: datetime, agent_id: int | None = None
+        self, *, limit: int, now: datetime, agent_id: UUID | None = None
     ) -> list[WakeItem]:
         """`FOR UPDATE SKIP LOCKED` 认领 queued 项（at-least-once）。
 
@@ -182,10 +219,13 @@ class EventStorePort(Protocol):
     async def list_wakes(
         self,
         *,
-        agent_id: int | None = None,
+        agent_id: UUID | None = None,
         status: str | None = None,
+        ready_at: datetime | None = None,
         limit: int = 50,
     ) -> list[WakeItem]: ...
+
+    async def lock_wake(self, wake_id: int) -> WakeItem | None: ...
 
     async def get_wake(self, wake_id: int) -> WakeItem | None: ...
 
@@ -200,19 +240,19 @@ class EventStorePort(Protocol):
     ) -> tuple[int, list[tuple[WakeItem, EventRecord]]]:
         """死信视图：`(总数, [(唤醒项, 事件)])`，按 attempts 降序（死得越多越靠前）。"""
 
-    async def purge_agent_wakes(self, agent_id: int) -> int:
+    async def purge_agent_wakes(self, agent_id: UUID) -> int:
         """删掉某 agent 的全部唤醒项（queued/done/dead 一起），返回删除行数。
 
         agent 删除时同事务调用：行的意义挂在本 agent 上，agent 没了就是垃圾。
         """
 
-    async def purge_agent_policy(self, agent_id: int) -> int:
+    async def purge_agent_policy(self, agent_id: UUID) -> int:
         """删该 agent 的 `wake_policy` 行（订阅声明）。返回删除行数。
 
         `DeleteAgent` 最后一步调用：订阅是唤醒的来源，源不断，清了队列还会再进。
         """
 
-    async def purge_agent_runs(self, agent_id: int) -> int:
+    async def purge_agent_runs(self, agent_id: UUID) -> int:
         """删该 agent 的 `run_record` 行（唤醒运行记录）。返回删除行数。"""
 
     async def inspect_orphan_wakes(self) -> dict[str, int]:
@@ -227,7 +267,7 @@ class EventStorePort(Protocol):
 
     # -- 运行账 -----------------------------------------------------------
 
-    async def list_runs(self, agent_id: int, limit: int = 50) -> Sequence[RunRecord]:
+    async def list_runs(self, agent_id: UUID, limit: int = 50) -> Sequence[RunRecord]:
         """该 agent 最近的运行账（按 id 倒序）。"""
         ...
 
@@ -238,7 +278,7 @@ class EventStorePort(Protocol):
     async def open_run(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         session_id: str,
         origin: str = "",
         access: str = "held",
@@ -286,7 +326,7 @@ class EventStorePort(Protocol):
         """
         ...
 
-    async def summarize_usage_since(self, agent_id: int, since: datetime) -> UsageSummary:
+    async def summarize_usage_since(self, agent_id: UUID, since: datetime) -> UsageSummary:
         """`since` 之后这个 agent 的用量汇总（成本视图：实测 / 未计量 / 计入预算各多少）。
 
         拆开返回而不是只给一个总数，是为了让「已用 0」不出现歧义：`measured_tokens=0`
@@ -330,7 +370,7 @@ class RunHeartbeatPort(Protocol):
     async def touch_runs(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         run_ids: Sequence[int],
         now: datetime,
         tokens: Mapping[int, int] | None = None,

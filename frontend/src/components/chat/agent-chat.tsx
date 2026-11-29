@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
+import type { AgentId, UserId } from "@/lib/identity-ids";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { Bot, Loader2, RotateCcw } from "lucide-react";
 
 import {
@@ -11,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import type { OptimisticTurn, TurnStreamState } from "@/lib/agent-queries";
 import { parseMessageBlocks, type ChatMessage } from "@/lib/agent-types";
 import { canRecallMessage } from "@/lib/chat-recall";
+import { placeFailedTurn } from "@/lib/chat-failed-turn";
 import { shouldLoadOlder } from "@/lib/chat-history";
 
 export interface AgentChatProps {
@@ -22,11 +24,11 @@ export interface AgentChatProps {
   onRetry: (clientMessageId: string) => void;
   retrying?: boolean;
   /** 当前用户 id：单聊里自己发的消息可撤 */
-  userId?: number | null;
+  userId?: UserId | null;
   /** 本会话 agent id：owner 可撤自己名下 agent 的消息；附件下载也按它取（群聊为 null） */
-  ownAgentIds?: ReadonlySet<number>;
+  ownAgentIds?: ReadonlySet<string>;
   /** 单聊附件属于哪个 agent（群聊不传）：附件下载是 agent 通道 */
-  agentId?: number | null;
+  agentId?: AgentId | null;
   onRecall?: (message: ChatMessage) => void;
   recallingId?: number | null;
   /** 更早的消息还有没有（首屏 `has_more` 或上一页的 `has_more`） */
@@ -75,11 +77,17 @@ export function AgentChat({
   const streamLive =
     activeStream?.status === "streaming" || activeStream?.status === "cancelling";
   const showStream = activeBatchId !== null && !materialized && streamLive;
-  // 轮次已经结束（error）：流式气泡让位，折叠成一行历史 + 可展开的原始错误
-  const failedTurn =
-    activeBatchId !== null &&
-    !materialized &&
-    activeStream?.status === "error";
+  // 轮次已经结束（error）：流式气泡让位，折叠成一行历史 + 可展开的原始错误。
+  // 位置按 batch_id 认领（挂在失败那一轮最后一条消息之后 = agent 气泡位），
+  // 不再钉在列表末尾——否则失败后发新消息，它会掉到新消息下面。
+  // 认领规则与回归用例见 `lib/chat-failed-turn.ts`。
+  const failedTurn = placeFailedTurn({
+    items,
+    activeBatchId,
+    streamBatchId: stream.batchId,
+    streamStatus: stream.status,
+    materialized,
+  });
 
   const firstId = items.length > 0 ? items[0]!.id : null;
   const newestId = items.length > 0 ? items[items.length - 1]!.id : null;
@@ -139,7 +147,12 @@ export function AgentChat({
     return () => scroller.removeEventListener("scroll", handleScroll);
   }, [hasOlder, loadingOlder, olderError, requestOlder]);
 
-  if (items.length === 0 && pending.length === 0 && !showStream) {
+  if (
+    items.length === 0 &&
+    pending.length === 0 &&
+    !showStream &&
+    !failedTurn.visible
+  ) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-sm text-muted-foreground">
         <Bot className="size-8 opacity-40" />
@@ -171,38 +184,52 @@ export function AgentChat({
           <span>没有更早的消息了</span>
         )}
       </div>
-      {items.map((message) => {
+      {items.map((message, index) => {
         const recalled = Boolean(message.recalled_at);
         return (
-          <MessageBubble
-            key={message.id}
-            role={message.role}
-            content={message.content}
-            createdAt={message.created_at}
-            blocks={parseMessageBlocks(message.meta?.blocks)}
-            attachments={message.attachments}
-            agentId={agentId}
-            recalled={recalled}
-            canRecall={
-              onRecall != null &&
-              canRecallMessage(
-                {
-                  sender: message.role,
-                  // 单聊是「我 ↔ 这一个 agent」：user 消息的作者就是当前用户，
-                  // agent 消息的归属看 agent_id 在不在这条会话的 agent 里
-                  senderId:
-                    message.role === "user"
-                      ? (userId ?? -1)
-                      : (message.agent_id ?? -1),
-                  createdAt: message.created_at,
-                  recalled,
-                },
-                { userId, ownAgentIds }
-              )
-            }
-            recalling={recallingId === message.id}
-            onRecall={onRecall ? () => onRecall(message) : undefined}
-          />
+          // 修复前：失败行不在 items 里，单独渲染在 items + pending 之后 →
+          //   {items.map(...)}
+          //   {pending.map(...)}
+          //   {failedTurn && activeStream ? <TurnFailureRow .../> : null}
+          // 修复后：跟着自己那一轮走，插在该轮最后一条消息之后（= agent 气泡位）——
+          //   <Fragment key={message.id}>
+          //     <MessageBubble .../>
+          //     {failedTurn.visible && failedTurn.afterIndex === index ? <TurnFailureRow .../> : null}
+          //   </Fragment>
+          // Fragment 不产生 DOM，父级 flex gap-4 的间距照旧。
+          <Fragment key={message.id}>
+            <MessageBubble
+              role={message.role}
+              content={message.content}
+              createdAt={message.created_at}
+              blocks={parseMessageBlocks(message.meta?.blocks)}
+              attachments={message.attachments}
+              agentId={agentId}
+              recalled={recalled}
+              canRecall={
+                onRecall != null &&
+                canRecallMessage(
+                  {
+                    sender: message.role,
+                    // 单聊是「我 ↔ 这一个 agent」：user 消息的作者就是当前用户，
+                    // agent 消息的归属看 agent_id 在不在这条会话的 agent 里
+                    senderId:
+                      message.role === "user"
+                        ? (userId ?? null)
+                        : (message.agent_id ?? null),
+                    createdAt: message.created_at,
+                    recalled,
+                  },
+                  { userId, ownAgentIds }
+                )
+              }
+              recalling={recallingId === message.id}
+              onRecall={onRecall ? () => onRecall(message) : undefined}
+            />
+            {failedTurn.visible && failedTurn.afterIndex === index ? (
+              <TurnFailureRow stream={stream} />
+            ) : null}
+          </Fragment>
         );
       })}
       {pending.map((turn) => (
@@ -219,9 +246,15 @@ export function AgentChat({
           onRetry={() => onRetry(turn.clientMessageId)}
         />
       ))}
-      {failedTurn && activeStream ? (
-        <TurnFailureRow stream={activeStream} />
+      {/* 规则唤醒轮（`/chat/active-turn` 派生）没有 user 消息可挂：退回列表末尾，
+          这种轮次本来就在最下面，位置是对的 */}
+      {failedTurn.visible && failedTurn.afterIndex < 0 ? (
+        <TurnFailureRow stream={stream} />
       ) : null}
+      {/* 流式气泡也钉在列表末尾，但不会错位：在线时 `running` 禁用发送
+          （`input-bar.tsx` 的 `submit` 直接 return），正在跑的那一轮必然是最后一轮。
+          失败行不同——轮次已经结束，用户紧接着就能发新消息，所以只有它按 batch_id
+          认领位置（见 `lib/chat-failed-turn.ts`）。 */}
       {showStream && activeStream ? (
         <StreamingBubble stream={activeStream} />
       ) : null}

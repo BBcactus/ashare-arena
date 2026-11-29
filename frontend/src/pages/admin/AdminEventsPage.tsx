@@ -1,3 +1,7 @@
+import { isIdentityId } from "@/lib/identity-ids";
+import type { AgentId } from "@/lib/identity-ids";
+import { PageHeader } from "@/components/layout/page-header";
+import { EmptyState } from "@/components/market/data-state";
 import { Fragment, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, ChevronDown, RotateCcw, Send, Trash2 } from "lucide-react";
@@ -72,6 +76,7 @@ import {
 import {
   EVENT_TYPES,
   MANUAL_PUBLISH_SEVERITIES,
+  eventTypeDescription,
   eventTypeLabel,
 } from "@/lib/event-catalog";
 import {
@@ -125,6 +130,7 @@ export function AdminEventsPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="事件管理" />
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Tabs value={tab} onValueChange={(value) => setTab(value as EventsTabKey)}>
           <TabsList>
@@ -174,7 +180,7 @@ function EventsTab({
   const query: AdminEventQuery = {
     types: filters.types.length > 0 ? filters.types : undefined,
     severities: filters.severities.length > 0 ? filters.severities : undefined,
-    agent: filters.agent.trim() ? Number(filters.agent.trim()) : undefined,
+    agent: filters.agent.trim() ? filters.agent.trim() : undefined,
     trace_id: filters.trace_id.trim() || undefined,
     dedupe_key: filters.dedupe_key.trim() || undefined,
     from: toIso(filters.from),
@@ -183,10 +189,12 @@ function EventsTab({
     page_size: pageSize,
   };
 
+  const agentFilterValid = !query.agent || isIdentityId(query.agent);
   const events = useQuery({
     queryKey: ["admin", "events", query],
     queryFn: () => listAdminEvents(query),
-    placeholderData: (prev) => prev,
+    enabled: agentFilterValid,
+    placeholderData: agentFilterValid ? (prev) => prev : undefined,
   });
 
   const filtered =
@@ -213,9 +221,10 @@ function EventsTab({
         />
         <Input
           className="h-8 w-24"
-          inputMode="numeric"
+          autoCapitalize="none"
           value={filters.agent}
-          placeholder="agent id"
+          placeholder="Agent UUID"
+          aria-invalid={!agentFilterValid}
           aria-label="agent id"
           onChange={(event) => update({ agent: event.target.value })}
         />
@@ -263,17 +272,17 @@ function EventsTab({
       </div>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">
             事件
             {events.data ? (
-              <span className="ml-1.5 font-normal text-muted-foreground num">
+              <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
                 {events.data.total}
               </span>
             ) : null}
           </CardTitle>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {events.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-40 w-full" />
@@ -376,7 +385,7 @@ function EventsTab({
               />
             </div>
           ) : null}
-        </CardContent>
+        </div></CardContent>
       </Card>
     </div>
   );
@@ -468,7 +477,7 @@ function EventDetail({
                 <TableCell>
                   <StatusBadge status={wake.status} />
                 </TableCell>
-                <TableCell className="text-sm num">{wake.attempts}</TableCell>
+                <TableCell className="text-sm tabular-nums">{wake.attempts}</TableCell>
                 <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
                   {formatBeijingTime(wake.created_at)}
                 </TableCell>
@@ -489,6 +498,7 @@ function EventDetail({
             <DialogDescription>
               按当前订阅重新投递：已有唤醒项复位为排队（含已完成、死信），没有的新建。
               不会新建事件，也不会改 payload。
+              {event.type === "market.news_flash" && "资讯按原批次重放；排队中或执行中的批次继续原投递。"}
             </DialogDescription>
           </DialogHeader>
           {replay.error ? (
@@ -555,17 +565,17 @@ function DeadLettersTab() {
 
   return (
     <Card>
-      <CardHeader className="pb-2">
+      <CardHeader>
         <CardTitle className="text-sm">
           死信
           {deadLetters.data ? (
-            <span className="ml-1.5 font-normal text-muted-foreground num">
+            <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
               {deadLetters.data.total}
             </span>
           ) : null}
         </CardTitle>
       </CardHeader>
-      <CardContent className="p-0">
+      <CardContent><div className="-mx-4 -mb-4">
         {deadLetters.isLoading ? (
           <div className="p-4">
             <Skeleton className="h-40 w-full" />
@@ -591,7 +601,7 @@ function DeadLettersTab() {
             <TableBody>
               {items.map((row) => (
                 <TableRow key={row.id}>
-                  <TableCell className="text-sm num">{row.attempts}</TableCell>
+                  <TableCell className="text-sm tabular-nums">{row.attempts}</TableCell>
                   <TableCell className="text-sm">#{row.agent_id}</TableCell>
                   <TableCell className="text-sm">
                     {row.event.type_label ?? eventTypeLabel(row.event.type)}
@@ -613,7 +623,7 @@ function DeadLettersTab() {
                   <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
                     {formatBeijingTime(row.created_at)}
                   </TableCell>
-                  <TableCell className="text-right">
+                  <TableCell className="text-right tabular-nums">
                     <Button
                       size="sm"
                       variant="ghost"
@@ -658,7 +668,7 @@ function DeadLettersTab() {
             />
           </div>
         ) : null}
-      </CardContent>
+      </div></CardContent>
 
       <Dialog
         open={discarding !== null}
@@ -712,15 +722,39 @@ function DeadLettersTab() {
 
 /* ---------------------------------- 订阅 ---------------------------------- */
 
-/** `budget` / `where` 是自由 JSON：压成一串 `k=v`，空对象给 `—`。 */
+const SUBSCRIPTION_FIELD_LABEL: Record<string, string> = {
+  coalesce_ms: "合并窗口",
+  quiet_hours: "静默时段",
+  max_wakes_per_day: "每日唤醒上限",
+  max_tokens_per_day: "每日 Token 上限",
+};
+
+function subscriptionValue(key: string, value: unknown): string {
+  if (key === "quiet_hours" && Array.isArray(value) && value.length === 2) {
+    return `${String(value[0]).padStart(2, "0")}:00–${String(value[1]).padStart(2, "0")}:00`;
+  }
+  if (key === "coalesce_ms" && typeof value === "number") {
+    return value >= 1000 ? `${value / 1000} 秒` : `${value} 毫秒`;
+  }
+  if (key === "max_tokens_per_day" && typeof value === "number" && value >= 10000) {
+    return `${(value / 10000).toFixed(value % 10000 === 0 ? 0 : 1)} 万`;
+  }
+  if (value === null || value === undefined) return "—";
+  return typeof value === "object" ? JSON.stringify(value) : String(value);
+}
+
+function subscriptionEntries(value: Record<string, unknown>) {
+  return Object.entries(value ?? {}).map(([key, item]) => ({
+    key,
+    label: SUBSCRIPTION_FIELD_LABEL[key] ?? key,
+    value: subscriptionValue(key, item),
+  }));
+}
+
+/** `budget` / `where` 是自由 JSON；压成标签-值对，保留未知字段便于排查。 */
 function formatConditions(value: Record<string, unknown>): string {
-  const entries = Object.entries(value ?? {});
-  if (entries.length === 0) return "—";
-  return entries
-    .map(([key, item]) =>
-      `${key}=${typeof item === "object" ? JSON.stringify(item) : String(item)}`
-    )
-    .join(" · ");
+  const entries = subscriptionEntries(value);
+  return entries.length ? entries.map(({ label, value: item }) => `${label} ${item}`).join(" · ") : "—";
 }
 
 /** 通配（`market.*`）用实心 badge 区分，精确类型用描边。 */
@@ -728,9 +762,11 @@ function SubscriptionBadge({ pattern }: { pattern: string }) {
   return (
     <Badge
       variant={pattern.includes("*") ? "secondary" : "outline"}
-      className="text-[10px] font-normal"
+      className="gap-1 font-normal"
+      title={eventTypeDescription(pattern) || pattern}
     >
-      {pattern}
+      <span>{eventTypeLabel(pattern)}</span>
+      <span className="font-mono text-[10px] text-muted-foreground">{pattern}</span>
     </Badge>
   );
 }
@@ -761,7 +797,7 @@ function SubscriptionsTab({
   const [pageSize, setPageSize] = useState(50);
   const [hasBudget, setHasBudget] = useState(false);
   const [includeOrphans, setIncludeOrphans] = useState(false);
-  const [selected, setSelected] = useState<number | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
 
   const query: AdminEventSubscriptionQuery = {
     event_type: eventType ?? undefined,
@@ -812,22 +848,22 @@ function SubscriptionsTab({
       </div>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">
             订阅
             {subscriptions.data ? (
-              <span className="ml-1.5 font-normal text-muted-foreground num">
+              <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
                 {subscriptions.data.total}
               </span>
             ) : null}
             {!includeOrphans && (subscriptions.data?.orphan_count ?? 0) > 0 ? (
-              <span className="ml-1.5 font-normal text-muted-foreground num">
+              <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
                 +{subscriptions.data?.orphan_count} 条已删除 agent
               </span>
             ) : null}
           </CardTitle>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {subscriptions.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-40 w-full" />
@@ -843,65 +879,61 @@ function SubscriptionsTab({
                 : "还没有任何 agent 配置订阅"}
             </p>
           ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Agent</TableHead>
-                  <TableHead>状态</TableHead>
-                  <TableHead>订阅</TableHead>
-                  <TableHead>优先级</TableHead>
-                  <TableHead>预算</TableHead>
-                  <TableHead>条件</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {items.map((row) => {
-                  // `agent` 行已不存在：整行置灰并明说，别让管理员以为这是个真 agent
-                  const orphan = row.agent_name === null;
-                  return (
-                    <TableRow
-                      key={row.agent_id}
-                      className={cn("cursor-pointer", orphan && "opacity-60")}
-                      onClick={() => setSelected(row.agent_id)}
-                    >
-                      <TableCell className="text-sm">
-                        <span className="flex items-center gap-1.5">
-                          {row.agent_name ?? (
-                            <span className="text-muted-foreground">
-                              #{row.agent_id}
-                            </span>
-                          )}
-                          {orphan ? (
-                            <Badge variant="outline" className="text-xs">
-                              agent 已删除
-                            </Badge>
-                          ) : null}
-                        </span>
-                      </TableCell>
-                      <TableCell>
-                        <AgentStatusBadge status={row.agent_status} />
-                      </TableCell>
-                      <TableCell>
-                        <span className="flex flex-wrap gap-1">
-                          {row.on.map((pattern) => (
-                            <SubscriptionBadge key={pattern} pattern={pattern} />
-                          ))}
-                        </span>
-                      </TableCell>
-                      <TableCell className="text-sm">
+            <div className="grid gap-2 p-3 md:grid-cols-2">
+              {items.map((row) => {
+                const orphan = row.agent_name === null;
+                const visiblePatterns = row.on.slice(0, 8);
+                const budget = subscriptionEntries(row.budget);
+                const conditions = subscriptionEntries(row.where);
+                return (
+                  <Button
+                    key={row.agent_id}
+                    type="button"
+                    variant="ghost"
+                    className={cn(
+                      "h-auto min-w-0 flex-col items-stretch gap-3 whitespace-normal rounded-md border px-3 py-3 text-left font-normal hover:bg-accent/40",
+                      orphan && "opacity-60",
+                    )}
+                    aria-label={`查看 ${row.agent_name ?? `已删除 Agent ${row.agent_id}`} 的订阅详情`}
+                    onClick={() => setSelected(row.agent_id)}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
+                        {row.agent_name ?? `#${row.agent_id}`}
+                      </span>
+                      {orphan ? <Badge variant="outline" className="shrink-0">已删除</Badge> : null}
+                      <AgentStatusBadge status={row.agent_status} />
+                      <Badge variant="secondary" className="shrink-0 whitespace-nowrap font-normal">
                         {labelOf(SEVERITY_LABEL, String(row.priority))}
-                      </TableCell>
-                      <TableCell className="text-xs text-muted-foreground">
-                        {formatConditions(row.budget)}
-                      </TableCell>
-                      <TableCell className="text-xs text-muted-foreground">
-                        {formatConditions(row.where)}
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
+                      </Badge>
+                    </span>
+
+                    <span className="flex w-full flex-wrap gap-1.5">
+                      {visiblePatterns.map((pattern) => (
+                        <SubscriptionBadge key={pattern} pattern={pattern} />
+                      ))}
+                      {row.on.length > visiblePatterns.length ? (
+                        <Badge variant="outline" className="font-normal">+{row.on.length - visiblePatterns.length}</Badge>
+                      ) : null}
+                    </span>
+
+                    <span className="grid w-full gap-x-3 gap-y-1 border-t pt-2 text-xs sm:grid-cols-2">
+                      <span className="min-w-0">
+                        <span className="mr-1 text-muted-foreground">预算</span>
+                        {budget.length ? budget.slice(0, 2).map(({ key, label, value }) => (
+                          <span key={key} className="mr-2 inline-block max-w-full truncate align-bottom text-foreground" title={`${label}: ${value}`}>{label} {value}</span>
+                        )) : <span className="text-muted-foreground">—</span>}
+                        {budget.length > 2 ? <span className="text-muted-foreground">+{budget.length - 2}</span> : null}
+                      </span>
+                      <span className="min-w-0 truncate" title={formatConditions(row.where)}>
+                        <span className="mr-1 text-muted-foreground">条件</span>
+                        <span className="text-foreground">{conditions.length ? formatConditions(row.where) : "—"}</span>
+                      </span>
+                    </span>
+                  </Button>
+                );
+              })}
+            </div>
           )}
           {subscriptions.data ? (
             <div className="px-4 pb-3 pt-1">
@@ -920,7 +952,7 @@ function SubscriptionsTab({
               />
             </div>
           ) : null}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <Sheet
@@ -937,7 +969,7 @@ function SubscriptionsTab({
   );
 }
 
-function SubscriptionDetail({ agentId }: { agentId: number }) {
+function SubscriptionDetail({ agentId }: { agentId: AgentId }) {
   const detail = useQuery({
     queryKey: ["admin", "event-subscription", agentId],
     queryFn: () => getAdminEventSubscription(agentId),
@@ -998,7 +1030,7 @@ function SubscriptionDetail({ agentId }: { agentId: number }) {
       </div>
 
       {subscription.recent_wakes.length === 0 ? (
-        <p className="text-xs text-muted-foreground">还没有唤醒记录</p>
+        <EmptyState message="还没有唤醒记录" />
       ) : (
         <Table>
           <TableHeader>
@@ -1014,12 +1046,12 @@ function SubscriptionDetail({ agentId }: { agentId: number }) {
           <TableBody>
             {subscription.recent_wakes.map((wake) => (
               <TableRow key={wake.id}>
-                <TableCell className="text-sm num">#{wake.id}</TableCell>
-                <TableCell className="text-sm num">#{wake.event_id}</TableCell>
+                <TableCell className="text-sm tabular-nums">#{wake.id}</TableCell>
+                <TableCell className="text-sm tabular-nums">#{wake.event_id}</TableCell>
                 <TableCell>
                   <StatusBadge status={wake.status} />
                 </TableCell>
-                <TableCell className="text-sm num">{wake.attempts}</TableCell>
+                <TableCell className="text-sm tabular-nums">{wake.attempts}</TableCell>
                 <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
                   {formatBeijingTime(wake.created_at)}
                 </TableCell>
@@ -1164,7 +1196,9 @@ function PublishDialog({
     payload: payloadError ? {} : JSON.parse(payload || "{}"),
     dedupe_key: dedupeKey.trim() || undefined,
   };
-  const ready = !payloadError && input.subject_type !== "" && input.subject_id !== "";
+  const uuidSubject = ["agent", "principal", "user", "account"].includes(input.subject_type);
+  const subjectValid = uuidSubject ? isIdentityId(input.subject_id) : input.subject_id !== "";
+  const ready = !payloadError && input.subject_type !== "" && subjectValid;
 
   return (
     <>
@@ -1228,6 +1262,8 @@ function PublishDialog({
               <Input
                 id="publish-subject-id"
                 value={subjectId}
+                aria-invalid={subjectId.trim() !== "" && !subjectValid}
+                title={uuidSubject ? "请输入完整 UUID" : undefined}
                 onChange={(event) => setSubjectId(event.target.value)}
               />
             </div>
@@ -1344,27 +1380,27 @@ function DeliveryBadges({
   return (
     <span className="flex flex-wrap items-center gap-1">
       {delivery.pending > 0 ? (
-        <Badge variant="secondary" className="text-[10px] font-normal num">
+        <Badge variant="secondary" className="text-[10px] font-normal tabular-nums">
           待 {delivery.pending}
         </Badge>
       ) : null}
       {delivery.delivered > 0 ? (
-        <Badge variant="outline" className="text-[10px] font-normal num">
+        <Badge variant="outline" className="text-[10px] font-normal tabular-nums">
           投 {delivery.delivered}
         </Badge>
       ) : null}
       {delivery.failed > 0 ? (
-        <Badge variant="destructive" className="text-[10px] font-normal num">
+        <Badge variant="destructive" className="text-[10px] font-normal tabular-nums">
           死 {delivery.failed}
         </Badge>
       ) : null}
       {delivery.discarded > 0 ? (
-        <Badge variant="outline" className="text-[10px] font-normal num text-muted-foreground">
+        <Badge variant="outline" className="text-[10px] font-normal tabular-nums text-muted-foreground">
           弃 {delivery.discarded}
         </Badge>
       ) : null}
       {delivery.unknown > 0 ? (
-        <Badge variant="outline" className="text-[10px] font-normal num text-destructive">
+        <Badge variant="outline" className="text-[10px] font-normal tabular-nums text-destructive">
           ? {delivery.unknown}
         </Badge>
       ) : null}

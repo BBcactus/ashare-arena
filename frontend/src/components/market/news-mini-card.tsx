@@ -1,11 +1,7 @@
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
+import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { Link } from "react-router-dom";
 
-import {
-  DashboardCard,
-  DashboardCardBody,
-  DashboardCardHeader,
-} from "@/components/market/dashboard-card";
-import { CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatTime } from "@/lib/format";
 import { useNews } from "@/lib/queries";
@@ -21,11 +17,12 @@ const MINI_ROWS = 6;
 /** 行情页资讯入口：最近几条电报，整条点进 /market/news。 */
 export function NewsMiniCard() {
   const news = useNews("", MINI_ROWS);
+  if (news.isError) return <ErrorState message={news.error?.message} onRetry={() => void news.refetch()} />;
   const items = news.data?.fact?.news ?? [];
 
   return (
-    <DashboardCard size="auto">
-      <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
+    <Card size="auto">
+      <CardHeaderRow>
         <CardTitle className="text-sm">资讯</CardTitle>
         <Link
           to="/market/news"
@@ -33,16 +30,14 @@ export function NewsMiniCard() {
         >
           电报流 ↗
         </Link>
-      </DashboardCardHeader>
-      <DashboardCardBody scroll={false} className="space-y-1">
+      </CardHeaderRow>
+      <CardContent scroll={false} className="space-y-1">
         {news.isLoading ? (
           Array.from({ length: MINI_ROWS }).map((_, index) => (
             <Skeleton key={index} className="h-7 w-full" />
           ))
         ) : items.length === 0 ? (
-          <p className="py-6 text-center text-xs text-muted-foreground">
-            采集还没写入，稍后再取
-          </p>
+          <EmptyState message="还没有资讯" />
         ) : (
           items.map((item) => (
             <Link
@@ -50,7 +45,7 @@ export function NewsMiniCard() {
               to="/market/news"
               className="flex items-start gap-2 rounded-md px-1 py-1 transition-colors hover:bg-muted/60"
             >
-              <span className="num w-8 shrink-0 pt-px text-[11px] text-muted-foreground">
+              <span className="tabular-nums w-8 shrink-0 pt-px text-[11px] text-muted-foreground">
                 {formatTime(item.published_at)}
               </span>
               <span className="min-w-0 flex-1">
@@ -69,7 +64,7 @@ export function NewsMiniCard() {
             </Link>
           ))
         )}
-      </DashboardCardBody>
-    </DashboardCard>
+      </CardContent>
+    </Card>
   );
 }

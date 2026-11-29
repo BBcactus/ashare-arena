@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from uuid import UUID
 
 from app.competition.domain.contest_prompt import (
     CONTEST_PROMPT_VERSION,
@@ -40,6 +41,42 @@ from app.shared.kernel.time import now_cn, to_beijing_iso, trade_date_of
 
 MAX_CONTESTS_PER_LIST = 200
 MAX_LEADERBOARD_ROWS = 200
+
+#: 赛制 params 里映射到账户 mandate 的四档键（与 trading.domain.account_rules 同名）
+_MANDATE_PARAM_KEYS: tuple[str, ...] = (
+    "max_position_pct",
+    "max_gross_pct",
+    "max_daily_loss_pct",
+    "max_trades_per_day",
+)
+
+
+def _contest_rules_spec(contest: Contest) -> dict[str, object]:
+    """把赛制参数转成账户规则入参（item 275 S3，设计 §5.3 / §7.2）。
+
+    `contest.params` 是唯一事实源，账户规则只是报名时的快照：
+    - 四档取 params 同名键，缺失由 `build_account_rules` 回落 settings 默认；
+    - `allow_boards`：`"all"` → 全板块，数组 → 子集，缺失 / 空数组 → `{main}`；
+    - `forbidden`：缺省空（空 = 不禁）；
+    - 打法白名单赛制暂未定义 → 空（不限），未来接 `params["allowed_playbooks"]`。
+    """
+    params = contest.params or {}
+    boards = params.get("allow_boards")
+    if isinstance(boards, (list, tuple)) and not boards:
+        # 空 = 没配，按 fail-closed 落 {main}；「一个板块都不许」不属于赛制语义。
+        boards = None
+    return {
+        "mandate": {
+            key: params[key]
+            for key in _MANDATE_PARAM_KEYS
+            if params.get(key) is not None
+        },
+        "allowed_boards": boards,
+        # 赛制暂未定义打法白名单；将来加 `contest.params["allowed_playbooks"]` 即可。
+        "allowed_playbooks": [],
+        "forbidden": params.get("forbidden") or [],
+    }
+
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +171,16 @@ class UpdateContest:
         entries = await self.repo.count_entries(contest_id)
         if entries and (entry_fee is not None or initial_capital is not None):
             raise Conflict("已有报名，不能再改报名费/初始资金", code="contest.has_entries")
+        if entries and params:
+            # 账户规则是报名时的快照（设计 §5.3）：已建户后改四档 / 板块会让同赛
+            # 不同 agent 的规则分叉，一律拒绝；要调就取消报名重新报。
+            locked = sorted({*_MANDATE_PARAM_KEYS, "allow_boards"} & params.keys())
+            if locked:
+                raise Conflict(
+                    "已有报名，不能再改赛制四档或板块授权（账户规则是报名时的快照）",
+                    code="contest.has_entries",
+                    detail={"locked": locked},
+                )
 
         merged = dict(contest.params)
         if params:
@@ -338,10 +385,11 @@ class GetAnnouncementStatus:
 
 async def _fund_contest_account(
     trading: TradingAccountPort, *, agent: AgentBrief, contest: Contest
-) -> int:
+) -> UUID:
     """比赛账户的钱只能来自用户本金池：先校验池够（初始资金 + 报名费），再建账户并分配。
 
     账户先以 0 资金创建，随后 `AllocateCapital` 分配；dedupe_key 保证重试不双扣。
+    建户时把赛制派生的规则落成快照（`_contest_rules_spec`）。
     """
     principal_id = await trading.user_principal(agent.agent_id)
     fee = contest.entry_fee
@@ -357,6 +405,7 @@ async def _fund_contest_account(
         Decimal("0.00"),
         agent_id=agent.agent_id,
         contest_id=contest.id,
+        rules_spec=_contest_rules_spec(contest),
     )
     await trading.allocate_capital(
         principal_id,
@@ -366,6 +415,29 @@ async def _fund_contest_account(
         dedupe_key=f"contest:{contest.id}:capital:{agent.agent_id}",
     )
     return account_id
+
+
+#: 参赛即需订阅的生命周期事件（item 273-S2b）。
+#:
+#: agent 默认订阅不含 `contest.*`；报名/退赛/淘汰/结算这些关系变化如果不进订阅，
+#: 事件只会落库、不会进唤醒队列，agent 会一直以为「我还在比赛里」。
+#: 只补参赛生命周期这几条，不订排行榜（排名天天变，订阅了就是给自己刷唤醒）。
+CONTEST_LIFECYCLE_EVENTS: tuple[str, ...] = (
+    "contest.joined",
+    "contest.entry_approved",
+    "contest.withdrawn",
+    "contest.eliminated",
+    "contest.finished",
+    "contest.cancelled",
+)
+
+
+async def _ensure_lifecycle_subscriptions(
+    repo: ContestRepositoryPort, agent_id: UUID
+) -> None:
+    """把参赛生命周期事件并入该 agent 的订阅（只加不删，幂等）。"""
+    for event_type in CONTEST_LIFECYCLE_EVENTS:
+        await repo.ensure_wake_subscription(agent_id, event_type)
 
 
 class JoinContest:
@@ -381,7 +453,7 @@ class JoinContest:
         self.directory = directory
         self.trading = trading
 
-    async def execute(self, *, contest_id: int, agent_id: int) -> dict:
+    async def execute(self, *, contest_id: int, agent_id: UUID) -> dict:
         contest = await self.repo.get_contest(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
@@ -417,6 +489,8 @@ class JoinContest:
                     reason="待管理员审批",
                 )
             )
+            # 审批通过/被拒也是参赛关系变化，先把生命周期订阅补上再等审批
+            await _ensure_lifecycle_subscriptions(self.repo, agent_id)
             await self.repo.emit(
                 NewEvent(
                     type="contest.entry_requested",
@@ -456,6 +530,8 @@ class JoinContest:
                     account_id=account_id,
                 )
             )
+            # 参赛关系建立了：退赛/淘汰/结算都要能叫醒它（与报名同事务）
+            await _ensure_lifecycle_subscriptions(self.repo, agent_id)
             # 奖金池 = Σ 报名费（见 contest-config §2.2）
             contest.prize_pool = (contest.prize_pool + fee).quantize(Decimal("0.01"))
             await self.repo.save_contest(contest)
@@ -510,7 +586,7 @@ class GetMyEntry:
     def __init__(self, repo: ContestRepositoryPort) -> None:
         self.repo = repo
 
-    async def execute(self, *, contest_id: int, agent_id: int) -> dict:
+    async def execute(self, *, contest_id: int, agent_id: UUID) -> dict:
         entry = await self.repo.get_entry(contest_id, agent_id)
         if entry is None:
             return {"contest_id": contest_id, "agent_id": agent_id, "status": None}
@@ -524,7 +600,7 @@ class CancelEntry:
         self.repo = repo
         self.trading = trading
 
-    async def execute(self, *, contest_id: int, agent_id: int) -> dict:
+    async def execute(self, *, contest_id: int, agent_id: UUID) -> dict:
         contest = await self.repo.get_contest(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
@@ -581,7 +657,7 @@ class WithdrawContest:
     def __init__(self, repo: ContestRepositoryPort) -> None:
         self.repo = repo
 
-    async def execute(self, *, contest_id: int, agent_id: int, reason: str = "") -> dict:
+    async def execute(self, *, contest_id: int, agent_id: UUID, reason: str = "") -> dict:
         contest = await self.repo.get_contest(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
@@ -663,24 +739,13 @@ class ApproveEntry:
         entry.account_id = account_id
         entry.reason = "审批通过"
         await self.repo.save_entry(entry)
+        # 审批通过 = 参赛关系正式建立：退赛/淘汰/结算要能叫醒它
+        await _ensure_lifecycle_subscriptions(self.repo, entry.agent_id)
         contest.prize_pool = (contest.prize_pool + fee).quantize(Decimal("0.01"))
         await self.repo.save_contest(contest)
-        await self.repo.emit(
-            NewEvent(
-                type="contest.joined",
-                subject_type="contest",
-                subject_id=str(contest_id),
-                payload={
-                    "contest_id": contest_id,
-                    "agent_id": entry.agent_id,
-                    "account_id": account_id,
-                    "entry_fee": str(fee),
-                },
-                dedupe_key=f"entry:{contest_id}:{entry.agent_id}",
-                origin="rule",
-                as_of=now_cn(),
-            )
-        )
+        # 审批通过只投 `contest.entry_approved` 一条：`contest.joined` 表示「agent 自己
+        # 直接报上名」，免审批路径投；审批路径再补一条 joined 会让同一个 agent 同一次
+        # 报名收到两条语义不同、订阅者却相同的唤醒（item 288 §3.1 双投治理）。
         await self.repo.emit(
             NewEvent(
                 type="contest.entry_approved",
@@ -788,6 +853,8 @@ class AnnounceContest:
         for entry in entries:
             # 参赛即订阅：默认订阅不含 contest.*，先把这一类并进 wake_policy。
             await self.repo.ensure_wake_subscription(entry.agent_id, self.EVENT_TYPE)
+            # 老赛事/存量报名没走上面的补订阅路径：开赛时按在册名单补齐生命周期（幂等）
+            await _ensure_lifecycle_subscriptions(self.repo, entry.agent_id)
             created = await self.repo.emit(
                 NewEvent(
                     type=self.EVENT_TYPE,
@@ -994,7 +1061,7 @@ class GetLeaderboard:
         )
 
 
-def _empty_record_summary(agent_id: int) -> dict:
+def _empty_record_summary(agent_id: UUID) -> dict:
     """无战绩时的零值汇总（不报错，见 proposal-agent-record §2.2）。"""
     return {
         "agent_id": agent_id,
@@ -1063,7 +1130,7 @@ class GetAgentRecords:
         self.repo = repo
         self.directory = directory
 
-    async def execute(self, *, agent_id: int, limit: int = 50, offset: int = 0) -> dict:
+    async def execute(self, *, agent_id: UUID, limit: int = 50, offset: int = 0) -> dict:
         if limit < 1 or limit > MAX_LEADERBOARD_ROWS:
             raise InvalidArgument("limit 必须在 1..200")
         if offset < 0:
@@ -1140,7 +1207,7 @@ class SettleContest:
         items = fact["items"]
         paid: list[dict] = []
         eliminated: list[dict] = []
-        account_ids: set[int] = set()
+        account_ids: set[UUID] = set()
         gaps = list(fact.get("gaps") or [])
 
         for row in items:

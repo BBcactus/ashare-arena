@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
+from uuid import UUID
 
 from app.shared.events.domain.models import NewEvent
 from app.trading.domain.models import Order, OrderStatus, Trade
@@ -77,8 +78,8 @@ def order_event(
 
 def rejected_event(
     *,
-    account_id: int,
-    agent_id: int | None,
+    account_id: UUID,
+    agent_id: UUID | None,
     code: str,
     side: str,
     price: Decimal,

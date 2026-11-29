@@ -12,12 +12,12 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime
+from uuid import UUID
 
 from app.identity.application.agents import SetAgentStatus
 from app.identity.domain.models import Agent, AgentStatus, PrincipalKind, UserAccount
 from app.identity.domain.password import hash_password, verify_password
 from app.identity.domain.ports import IdentityRepositoryPort
-from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.jwt import encode_token
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, attach_pagination, clamp
@@ -33,7 +33,7 @@ class UserContext:
     """当前登录用户（从 JWT 解出后再回库确认一遍状态）。"""
 
     user: UserAccount
-    principal_id: int
+    principal_id: UUID
 
     @property
     def username(self) -> str:
@@ -90,7 +90,7 @@ class LoginUser:
             raise Forbidden("账号已停用", code="auth.user_disabled")
         token, expires_at = encode_token(
             subject=user.principal_id,
-            claims={"uid": user.id, "name": user.username},
+            claims={"uid": str(user.id), "name": user.username},
             secret=self.jwt_secret,
             ttl_hours=self.ttl_hours,
         )
@@ -108,8 +108,8 @@ class LoginUser:
 class ListMyAgents:
     repo: IdentityRepositoryPort
 
-    async def execute(self, principal_id: int) -> list[Agent]:
-        return await self.repo.list_agents_by_owner(principal_id)
+    async def execute(self, owner_user_id: UUID) -> list[Agent]:
+        return await self.repo.list_agents_by_owner(owner_user_id)
 
 
 @dataclass(slots=True)
@@ -123,7 +123,7 @@ class ListMyAgentsPage:
 
     async def execute(
         self,
-        owner_user_id: int,
+        owner_user_id: UUID,
         *,
         page: int = 1,
         page_size: int = DEFAULT_PAGE_SIZE,
@@ -154,7 +154,7 @@ class GetMyAgent:
 
     repo: IdentityRepositoryPort
 
-    async def execute(self, owner_user_id: int, agent_id: int) -> Agent:
+    async def execute(self, owner_user_id: UUID, agent_id: UUID) -> Agent:
         agent = await self.repo.get_agent_by_owner(owner_user_id, agent_id)
         if agent is None:
             raise NotFound("agent 不存在", code="agent.not_owned")
@@ -170,15 +170,14 @@ class SetMyAgentStatus:
     """
 
     repo: IdentityRepositoryPort
-    events: EventStorePort
 
     async def execute(
-        self, owner_user_id: int, agent_id: int, status: AgentStatus | str
+        self, owner_user_id: UUID, agent_id: UUID, status: AgentStatus | str
     ) -> Agent:
         agent = await self.repo.get_agent_by_owner(owner_user_id, agent_id)
         if agent is None:
             raise NotFound("agent 不存在", code="agent.not_owned")
-        return await SetAgentStatus(self.repo, self.events).execute(
+        return await SetAgentStatus(self.repo).execute(
             agent_id=agent.id, status=status
         )
 
@@ -213,7 +212,7 @@ def agent_payload(agent: Agent) -> dict[str, object]:
     }
 
 
-def pick_owned_agent(agents: list[Agent], wanted: int | str | None) -> Agent:
+def pick_owned_agent(agents: list[Agent], wanted: UUID | str | None) -> Agent:
     """在「我的 agent」里选一个：带了 id 就必须是自己的，没带就按 active 优先取第一个。
 
     选不到一律 403/404，不泄露他人 agent 是否存在。
@@ -224,16 +223,16 @@ def pick_owned_agent(agents: list[Agent], wanted: int | str | None) -> Agent:
         active = [a for a in agents if a.tradable]
         return (active or agents)[0]
     try:
-        agent_id = int(wanted)
+        agent_id = UUID(str(wanted))
     except (TypeError, ValueError) as exc:
-        raise InvalidArgument("agent_id 必须是数字", code="agent.bad_id") from exc
+        raise InvalidArgument("agent_id 必须是 UUID", code="agent.bad_id") from exc
     for agent in agents:
         if agent.id == agent_id:
             return agent
     raise NotFound("agent 不存在", code="agent.not_owned")
 
 
-async def load_user(repo: IdentityRepositoryPort, principal_id: int) -> UserContext:
+async def load_user(repo: IdentityRepositoryPort, principal_id: UUID) -> UserContext:
     user = await repo.get_user_by_principal(principal_id)
     if user is None:
         raise NotFound("用户不存在", code="user.not_found")

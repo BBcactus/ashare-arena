@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from decimal import Decimal
+from uuid import UUID
 
 from app.core.config import Settings
 from app.shared.kernel.errors import DataUnavailable
@@ -72,12 +73,13 @@ def _account_payload(account: Account, market_value: Decimal) -> dict:
 
 
 def _account_echo(account: Account) -> dict:
-    """账户维度的最小回显：账户 id / 名称 / 来源（personal|contest）/ 比赛 id。"""
+    """账户维度的最小回显：账户 id / 名称 / 来源（personal|contest）/ 比赛 id / 交易规则。"""
     return {
         "account_id": account.id,
         "account_name": account.name,
         "source": account.source,
         "contest_id": account.contest_id,
+        "rules": account.rules.to_payload(),
     }
 
 
@@ -90,8 +92,8 @@ async def list_accounts(
     market: MarketReadPort,
     settings: Settings,
     *,
-    principal_id: int | None = None,
-    agent_id: int | None = None,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
 ) -> ToolResult:
     """该 agent **全部未撤销绑定**的账户（多账户维度，item 159）。
 
@@ -124,13 +126,15 @@ async def list_accounts(
                 "equity": str((account.cash + market_value).quantize(Decimal("0.01"))),
                 "position_count": len(rows),
                 "is_default": account.id == default.id,
+                "rules": account.rules.to_payload(),
             }
         )
     return ok(
         {"items": items, "count": len(items)},
         evidence=(
             "账户为该 agent 全部未撤销绑定；equity=现金+市值（实时行情重估）；"
-            "is_default=不传 account_id 时命中的账户（个人户优先，没有个人户才退到第一条绑定）"
+            "is_default=不传 account_id 时命中的账户（个人户优先，没有个人户才退到第一条绑定）；"
+            "rules=该账户的交易规则（mandate 四档 / 可买板块 / 打法白名单 / 禁买）"
         ),
         gaps=gaps,
         as_of=now_cn(),
@@ -142,9 +146,9 @@ async def get_account(
     market: MarketReadPort,
     settings: Settings,
     *,
-    principal_id: int | None = None,
-    agent_id: int | None = None,
-    account_id: int | None = None,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
+    account_id: UUID | None = None,
 ) -> ToolResult:
     account = await resolve_account(
         repo, settings, principal_id, agent_id=agent_id, account_id=account_id
@@ -160,9 +164,9 @@ async def list_positions(
     market: MarketReadPort,
     settings: Settings,
     *,
-    principal_id: int | None = None,
-    agent_id: int | None = None,
-    account_id: int | None = None,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
+    account_id: UUID | None = None,
 ) -> ToolResult:
     account = await resolve_account(
         repo, settings, principal_id, agent_id=agent_id, account_id=account_id
@@ -182,9 +186,9 @@ async def list_orders(
     *,
     statuses: list[str] | None = None,
     limit: int = 100,
-    principal_id: int | None = None,
-    agent_id: int | None = None,
-    account_id: int | None = None,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
+    account_id: UUID | None = None,
 ) -> ToolResult:
     from app.trading.domain.models import OrderStatus
 
@@ -209,9 +213,9 @@ async def list_trades(
     settings: Settings,
     *,
     limit: int = 100,
-    principal_id: int | None = None,
-    agent_id: int | None = None,
-    account_id: int | None = None,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
+    account_id: UUID | None = None,
 ) -> ToolResult:
     account = await resolve_account(
         repo, settings, principal_id, agent_id=agent_id, account_id=account_id
@@ -233,9 +237,9 @@ async def get_order(
     settings: Settings,
     order_id: int,
     *,
-    principal_id: int | None = None,
-    agent_id: int | None = None,
-    account_id: int | None = None,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
+    account_id: UUID | None = None,
 ) -> ToolResult:
     from app.shared.kernel.errors import NotFound
 

@@ -28,6 +28,7 @@ from app.trading.domain.capital import (
     CapitalTransferKind,
 )
 from app.trading.domain.models import ZERO, Account, money
+from tests.identity_fixtures import account_uuid
 
 
 class FakeRepo:
@@ -141,7 +142,7 @@ class FakeRepo:
 
 def _account(repo: FakeRepo, *, cash="0.00", principal_id=1, source="personal") -> Account:
     account = Account(
-        id=len(repo.accounts) + 1,
+        id=account_uuid(len(repo.accounts) + 1),
         principal_id=principal_id,
         initial_capital=money(cash),
         cash=money(cash),

@@ -16,6 +16,8 @@
 """
 from __future__ import annotations
 
+from uuid import UUID
+
 from sqlalchemy import column, select, table
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -43,7 +45,7 @@ class SqlAgentDirectory:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
-    async def get_many(self, agent_ids: list[int]) -> dict[int, AgentSummary]:
+    async def get_many(self, agent_ids: list[UUID]) -> dict[UUID, AgentSummary]:
         ids = list(dict.fromkeys(agent_ids))
         if not ids:
             return {}
@@ -51,13 +53,13 @@ class SqlAgentDirectory:
             await self.session.execute(select(_AGENTS).where(_AGENTS.c.id.in_(ids)))
         ).all()
         return {
-            int(row.id): AgentSummary(
-                agent_id=int(row.id), name=row.name, status=row.status
+            row.id: AgentSummary(
+                agent_id=row.id, name=row.name, status=row.status
             )
             for row in rows
         }
 
-    async def owned_by(self, agent_id: int, owner_user_id: int) -> bool:
+    async def owned_by(self, agent_id: UUID, owner_user_id: UUID) -> bool:
         """这个 agent 是否属于该用户（软删视同不存在，与 `/my/agents` 口径一致）。
 
         共享内核不 import identity 的 domain/application，只按表名只读——与 `get_many`
@@ -77,7 +79,7 @@ class SqlAccountAudience:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
-    async def agents_for_account(self, account_id: int) -> set[int]:
+    async def agents_for_account(self, account_id: UUID) -> set[UUID]:
         stmt = (
             select(_BINDINGS.c.agent_id)
             .select_from(
@@ -90,7 +92,7 @@ class SqlAccountAudience:
             )
         )
         rows = (await self.session.execute(stmt)).scalars().all()
-        return {int(row) for row in rows}
+        return {row for row in rows}
 
 
 __all__ = ["SqlAccountAudience", "SqlAgentDirectory"]

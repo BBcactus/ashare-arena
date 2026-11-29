@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
@@ -18,9 +19,9 @@ from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import NotFound
+from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
-from app.trading.api.binding_routes import _account_payload, _container
+from app.trading.api.binding_routes import _account_payload, _container, role_template_of
 from app.trading.application.binding import (
     ArchiveAccount,
     BindAccount,
@@ -31,6 +32,7 @@ from app.trading.application.binding import (
     UnbindAccount,
 )
 from app.trading.application.capital import AdminGrantCapital, ListUserCapitals
+from app.trading.domain.account_rules import MANDATE_FIELDS, update_account_rules
 
 router = APIRouter(
     prefix="/api/v1/admin", tags=["admin-account"],
@@ -43,17 +45,32 @@ _AgentReadDep = Annotated[AdminPrincipal, Depends(require_admin("agent:agent:rea
 
 
 class AdminCreateAccountBody(BaseModel):
-    principal_id: int = Field(..., ge=1)
+    principal_id: UUID = Field(...)
     name: str = Field("", max_length=32)
     initial_capital: float = Field(1_000_000.0, gt=0, le=1_000_000_000)
+    role_name: str | None = Field(
+        None, max_length=64, description="角色模板名；给了就从 role.mandate 回填账户规则"
+    )
 
 
 class AdminRenameAccountBody(BaseModel):
     name: str = Field(..., min_length=1, max_length=32)
 
 
+class AdminAccountRulesBody(BaseModel):
+    """全部可选：传了就改、没传不动。`allowed_boards` 支持 `"all"` 或板块数组。"""
+
+    max_position_pct: Decimal | None = Field(None, gt=0, le=1)
+    max_gross_pct: Decimal | None = Field(None, gt=0, le=1)
+    max_daily_loss_pct: Decimal | None = Field(None, gt=0, le=1)
+    max_trades_per_day: int | None = Field(None, ge=0, le=1000)
+    allowed_boards: list[str] | str | None = None
+    allowed_playbooks: list[str] | None = None
+    forbidden: list[str] | None = None
+
+
 class AdminBindBody(BaseModel):
-    agent_id: int = Field(..., ge=1)
+    agent_id: UUID = Field(...)
     is_default: bool = False
 
 
@@ -81,7 +98,7 @@ async def admin_principals(admin: _AdminDep):
 async def admin_accounts(
     request: Request,
     admin: _AdminDep,
-    principal_id: int | None = Query(None, ge=1),
+    principal_id: UUID | None = None,
     include_archived: bool = Query(True),
 ):
     container = _container(request)
@@ -114,6 +131,7 @@ async def admin_create_account(request: Request, body: AdminCreateAccountBody, a
             principal_id=body.principal_id,
             initial_capital=Decimal(str(body.initial_capital)),
             name=body.name,
+            role_template=await role_template_of(repo.session, body.role_name),
         )
         await audit_record(
             repo.session,
@@ -137,7 +155,7 @@ async def admin_create_account(request: Request, body: AdminCreateAccountBody, a
 
 @router.patch("/accounts/{account_id}")
 async def admin_rename_account(
-    request: Request, account_id: int, body: AdminRenameAccountBody, admin: _AdminWriteDep
+    request: Request, account_id: UUID, body: AdminRenameAccountBody, admin: _AdminWriteDep
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -159,8 +177,58 @@ async def admin_rename_account(
     return api_ok(_account_payload(account, bound_agent_ids=[b.agent_id for b in bindings]))
 
 
+@router.patch("/accounts/{account_id}/rules")
+async def admin_update_account_rules(
+    request: Request,
+    account_id: UUID,
+    body: AdminAccountRulesBody,
+    admin: _AdminWriteDep,
+):
+    """改账户交易规则（四档 / 板块 / 打法白名单 / 禁买）。
+
+    发布后「一键放开存量账户板块」的入口（item 275 S3）：只改传了的字段，
+    没传的保持现状；写 account 行 + `admin.account.rules` 审计。
+    """
+    if not body.model_fields_set:
+        raise InvalidArgument("没有要修改的字段", code="account.no_rules_change")
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        account = await repo.get_account(account_id)
+        if account is None:
+            raise NotFound(f"账户 {account_id} 不存在", code="account.not_found")
+        before = account.rules.to_payload()
+        mandate = {
+            name: getattr(body, name)
+            for name in MANDATE_FIELDS
+            if getattr(body, name) is not None
+        }
+        account.rules = update_account_rules(
+            account.rules,
+            mandate=mandate or None,
+            allowed_boards=body.allowed_boards,
+            allowed_playbooks=body.allowed_playbooks,
+            forbidden=body.forbidden,
+        )
+        await repo.save_account(account)
+        await audit_record(
+            repo.session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.account.rules",
+                subject_type="account",
+                subject_id=str(account_id),
+                result="success",
+                detail={"before": before, "after": account.rules.to_payload()},
+            ),
+        )
+        await repo.commit()
+        bindings = await repo.list_bindings_by_account(account_id)
+    return api_ok(_account_payload(account, bound_agent_ids=[b.agent_id for b in bindings]))
+
+
 @router.post("/accounts/{account_id}/archive")
-async def admin_archive_account(request: Request, account_id: int, admin: _AdminWriteDep):
+async def admin_archive_account(request: Request, account_id: UUID, admin: _AdminWriteDep):
     container = _container(request)
     async with container.repo_scope() as repo:
         account = await ArchiveAccount(repo).execute(account_id=account_id)
@@ -180,7 +248,7 @@ async def admin_archive_account(request: Request, account_id: int, admin: _Admin
 
 
 @router.post("/accounts/{account_id}/unarchive")
-async def admin_unarchive_account(request: Request, account_id: int, admin: _AdminWriteDep):
+async def admin_unarchive_account(request: Request, account_id: UUID, admin: _AdminWriteDep):
     container = _container(request)
     async with container.repo_scope() as repo:
         account = await RestoreAccount(repo).execute(account_id=account_id)
@@ -200,7 +268,7 @@ async def admin_unarchive_account(request: Request, account_id: int, admin: _Adm
 
 
 @router.delete("/accounts/{account_id}")
-async def admin_delete_account(request: Request, account_id: int, admin: _AdminWriteDep):
+async def admin_delete_account(request: Request, account_id: UUID, admin: _AdminWriteDep):
     container = _container(request)
     async with container.repo_scope() as repo:
         counts = await DeleteAccount(repo).execute(account_id=account_id)
@@ -222,7 +290,7 @@ async def admin_delete_account(request: Request, account_id: int, admin: _AdminW
 
 @router.post("/accounts/{account_id}/bind")
 async def admin_bind_account(
-    request: Request, account_id: int, body: AdminBindBody, admin: _AdminWriteDep
+    request: Request, account_id: UUID, body: AdminBindBody, admin: _AdminWriteDep
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -260,7 +328,7 @@ async def admin_bind_account(
 
 @router.delete("/accounts/{account_id}/bind")
 async def admin_unbind_account(
-    request: Request, account_id: int, agent_id: int, admin: _AdminWriteDep
+    request: Request, account_id: UUID, agent_id: UUID, admin: _AdminWriteDep
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -316,7 +384,7 @@ async def admin_list_capital(
 @router.post("/capital/{principal_id}/grant")
 async def admin_grant_capital(
     request: Request,
-    principal_id: int,
+    principal_id: UUID,
     body: AdminGrantCapitalBody,
     admin: _AdminWriteDep,
 ):

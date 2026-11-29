@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Protocol
+from uuid import UUID
 
 from app.shared.audit.records import AuditRecord
 from app.shared.events.domain.models import NewEvent
@@ -69,9 +70,9 @@ class AgentProfilePort(Protocol):
     巡检退回 Settings 默认阈值，事件 dedupe 退回 `p{principal_id}`（见 `Breaker.agent_key`）。
     """
 
-    async def profile_of_principal(self, principal_id: int) -> AgentProfile | None: ...
+    async def profile_of_principal(self, principal_id: UUID) -> AgentProfile | None: ...
 
-    async def profile_of_agent(self, agent_id: int) -> AgentProfile | None: ...
+    async def profile_of_agent(self, agent_id: UUID) -> AgentProfile | None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,16 +99,16 @@ class TradingRepository(Protocol):
 
     # 账户
     async def get_account(
-        self, account_id: int, *, for_update: bool = False
+        self, account_id: UUID, *, for_update: bool = False
     ) -> Account | None: ...
 
     async def get_account_by_principal(
-        self, principal_id: int, *, for_update: bool = False
+        self, principal_id: UUID, *, for_update: bool = False
     ) -> Account | None:
         """取个人账户（`contest_id IS NULL` 的最新未归档账户）。"""
 
     async def get_contest_account(
-        self, contest_id: int, agent_id: int, *, for_update: bool = False
+        self, contest_id: int, agent_id: UUID, *, for_update: bool = False
     ) -> Account | None: ...
 
     async def list_accounts(self) -> list[Account]: ...
@@ -118,15 +119,15 @@ class TradingRepository(Protocol):
 
     # 账户绑定（agent ↔ account）：授权叠加层，不动 `capital_account.principal_id`
     async def list_bindings_by_agent(
-        self, agent_id: int, *, active_only: bool = True
+        self, agent_id: UUID, *, active_only: bool = True
     ) -> list[AccountBinding]: ...
 
     async def list_bindings_by_account(
-        self, account_id: int, *, active_only: bool = True
+        self, account_id: UUID, *, active_only: bool = True
     ) -> list[AccountBinding]: ...
 
     async def get_binding(
-        self, agent_id: int, account_id: int, *, active_only: bool = True
+        self, agent_id: UUID, account_id: UUID, *, active_only: bool = True
     ) -> AccountBinding | None: ...
 
     async def add_binding(self, binding: AccountBinding) -> AccountBinding: ...
@@ -134,28 +135,28 @@ class TradingRepository(Protocol):
     async def save_binding(self, binding: AccountBinding) -> None: ...
 
     async def clear_default_binding(
-        self, agent_id: int, *, except_binding_id: int | None = None
+        self, agent_id: UUID, *, except_binding_id: int | None = None
     ) -> None: ...
 
     async def list_accounts_by_principal(
-        self, principal_id: int, *, include_archived: bool = False
+        self, principal_id: UUID, *, include_archived: bool = False
     ) -> list[Account]: ...
 
-    async def count_account_activity(self, account_id: int) -> dict[str, int]: ...
+    async def count_account_activity(self, account_id: UUID) -> dict[str, int]: ...
 
-    async def delete_account(self, account_id: int) -> None: ...
+    async def delete_account(self, account_id: UUID) -> None: ...
 
-    async def delete_bindings_by_account(self, account_id: int) -> None: ...
+    async def delete_bindings_by_account(self, account_id: UUID) -> None: ...
 
     # 证券
     async def security(self, code: str) -> Security | None: ...
 
     # 持仓
     async def get_position(
-        self, account_id: int, code: str, *, for_update: bool = False
+        self, account_id: UUID, code: str, *, for_update: bool = False
     ) -> Position | None: ...
 
-    async def list_positions(self, account_id: int) -> list[Position]: ...
+    async def list_positions(self, account_id: UUID) -> list[Position]: ...
 
     async def save_position(self, position: Position) -> None: ...
 
@@ -172,7 +173,7 @@ class TradingRepository(Protocol):
 
     async def list_orders(
         self,
-        account_id: int,
+        account_id: UUID,
         *,
         statuses: list[OrderStatus] | None = None,
         limit: int = 100,
@@ -196,26 +197,26 @@ class TradingRepository(Protocol):
     # 成交 / 流水
     async def add_trade(self, trade: Trade) -> Trade: ...
 
-    async def list_trades(self, account_id: int, limit: int = 100) -> list[Trade]: ...
+    async def list_trades(self, account_id: UUID, limit: int = 100) -> list[Trade]: ...
 
     async def add_ledger(self, entry: LedgerEntry) -> None: ...
 
-    async def list_ledger(self, account_id: int, limit: int = 100) -> list[LedgerEntry]: ...
+    async def list_ledger(self, account_id: UUID, limit: int = 100) -> list[LedgerEntry]: ...
 
     # 并发控制：账户级事务咨询锁（拿不到就跳过，不阻塞撮合循环）
-    async def try_lock_account(self, account_id: int) -> bool: ...
+    async def try_lock_account(self, account_id: UUID) -> bool: ...
 
     # T+1 解锁
-    async def get_roll(self, account_id: int, trade_date: date) -> T1Roll | None: ...
+    async def get_roll(self, account_id: UUID, trade_date: date) -> T1Roll | None: ...
 
     async def add_roll(self, roll: T1Roll) -> T1Roll: ...
 
     async def count_trades(
-        self, account_id: int, trade_date: date, *, side: Side | None = None
+        self, account_id: UUID, trade_date: date, *, side: Side | None = None
     ) -> int: ...
 
     async def count_orders_since(
-        self, account_id: int, since: datetime, *, until: datetime | None = None
+        self, account_id: UUID, since: datetime, *, until: datetime | None = None
     ) -> int:
         """统计 `submitted_at ∈ [since, until)` 的委托数（**不分状态**）。
 
@@ -232,7 +233,7 @@ class TradingRepository(Protocol):
         """
         ...
 
-    async def agent_autoexec_enabled(self, agent_id: int) -> bool | None:
+    async def agent_autoexec_enabled(self, agent_id: UUID) -> bool | None:
         """agent 的自动执行总开关（`agent.autoexec_enabled`，item 136）。
 
         返回 `None` 表示查不到该 agent——下单路径随后会因没有账户绑定而拒，
@@ -240,7 +241,7 @@ class TradingRepository(Protocol):
         """
         ...
 
-    async def agent_role_gate(self, agent_id: int) -> RoleTradingGate | None:
+    async def agent_role_gate(self, agent_id: UUID) -> RoleTradingGate | None:
         """agent 绑定角色的交易闸门（item 111 / S2）。
 
         `None` 表示 agent 不存在 / 角色行已删 / 角色字段缺——三种都按「历史行为」
@@ -250,13 +251,23 @@ class TradingRepository(Protocol):
         """
         ...
 
+    async def agent_playbook_key(self, agent_id: UUID) -> str | None:
+        """agent 的主打法 key（item 275 / S2 打法白名单闸门用）。
+
+        订单本身不携带打法（`PlaceOrderCommand` 没有 playbook 字段，MCP 面也不透传），
+        所以「这张单按什么打法下」只能取 agent 绑定的主打法（`agent.playbook_id`）。
+        `None` 表示 agent 不存在 / 没绑主打法 / 打法行已删——由调用方按
+        `AccountRules.allowed_playbooks` 是否非空决定放过还是 fail-closed 拒。
+        """
+        ...
+
     # 熔断（事故态，账户 × 交易日 × 种类唯一）
     async def add_breaker(self, breaker: Breaker) -> Breaker:
         """置位一条熔断；同账户同日同类已存在时返回既有记录（幂等）。"""
         ...
 
     async def get_breaker(
-        self, account_id: int, day: date, kind: BreakerKind = BreakerKind.DAILY_LOSS
+        self, account_id: UUID, day: date, kind: BreakerKind = BreakerKind.DAILY_LOSS
     ) -> Breaker | None: ...
 
     async def list_breakers(
@@ -271,7 +282,7 @@ class TradingRepository(Protocol):
     async def add_audit(self, record: AuditRecord) -> None: ...
 
     # 日权益快照（见 `trading/domain/equity_daily.py`）
-    async def sum_ledger_flow(self, account_id: int, *, after: date, upto: date) -> Decimal:
+    async def sum_ledger_flow(self, account_id: UUID, *, after: date, upto: date) -> Decimal:
         """汇总 `(after, upto]` 内的净出入金（只算资金通道流水，买卖不算）。
 
         左开右闭是为了让周末/节假日发生的充值归属到下一个交易日的快照。
@@ -284,13 +295,13 @@ class TradingRepository(Protocol):
 
     # 用户本金池
     async def ensure_user_capital(
-        self, principal_id: int, *, total: Decimal, available: Decimal
+        self, principal_id: UUID, *, total: Decimal, available: Decimal
     ) -> None:
         """无行则建（ON CONFLICT DO NOTHING）；已有行不动。"""
         ...
 
     async def get_user_capital(
-        self, principal_id: int, *, for_update: bool = False
+        self, principal_id: UUID, *, for_update: bool = False
     ) -> UserCapitalPool | None: ...
 
     async def save_user_capital(self, pool: UserCapitalPool) -> None: ...
@@ -306,16 +317,16 @@ class TradingRepository(Protocol):
     ) -> CapitalTransferRecord | None: ...
 
     async def list_capital_transfers(
-        self, principal_id: int, *, limit: int = 50
+        self, principal_id: UUID, *, limit: int = 50
     ) -> list[CapitalTransferRecord]: ...
 
     async def sum_capital_transfers(
-        self, principal_id: int, *, kind: str, since: datetime
+        self, principal_id: UUID, *, kind: str, since: datetime
     ) -> Decimal:
         """某主体自 `since` 起、指定类型流水的金额合计（每日模拟入账额度用）。"""
         ...
 
-    async def resolve_user_principal(self, principal_id: int) -> int | None:
+    async def resolve_user_principal(self, principal_id: UUID) -> UUID | None:
         """principal → 用户本金 principal。
 
         kind=user 原样返回；agent principal 走 owner_user_id → user_account.principal_id；
@@ -323,7 +334,7 @@ class TradingRepository(Protocol):
         """
         ...
 
-    async def count_active_personal_accounts(self, principal_id: int) -> int:
+    async def count_active_personal_accounts(self, principal_id: UUID) -> int:
         """用户本人 + 名下 agent principal 名下的活跃个人账户数。"""
         ...
 

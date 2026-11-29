@@ -1,8 +1,8 @@
 ---
 title: 角色类型与非交易硬闸
-aliases: [Role Kind, 角色类型, 非交易角色, role.trading_disabled]
+aliases: [Role Kind, 角色类型, 非交易角色, role.trading_disabled, strategy.config]
 status: implemented
-updated: 2026-11-24
+updated: 2026-11-27
 tags: [doc/reference, domain/strategy, domain/identity, domain/trading]
 code_anchor: [backend/app/strategy/domain/role_profile.py, backend/app/shared/kernel/capabilities.py, backend/app/agent/domain/tool_capabilities.py, backend/alembic/versions/20261227_role_kind.py]
 ---
@@ -39,12 +39,13 @@ code_anchor: [backend/app/strategy/domain/role_profile.py, backend/app/shared/ke
 
 | 能力 | 覆盖什么 |
 |---|---|
-| `*` | 全量（交易角色的默认值；归一化后单独成数组，不再和细项混写） |
+| `*` | 全量（交易角色的默认值）。**不覆盖 `strategy.config`**——见下方「owner 配置面」 |
 | `market.read` | 行情 / 涨跌停池 / 龙虎榜 / 板块 / 新闻 / 情绪 / 竞价… |
 | `account.read` | 账户 / 持仓 / 委托 / 成交 / 资金流水 / 风控状态 / whoami |
 | `trading.write` | `order_place` / `order_cancel` |
-| `strategy.read` | 角色 / 打法 / 计划 / 笔记 / 议程 / 订阅 / 赛事查询 |
-| `strategy.write` | 桌台 / 计划 / 笔记 / 自选 / 事件 / 订阅 / 报名 / 角色 / 打法 / 本金调配 |
+| `strategy.read` | 计划 / 笔记 / 议程 / 订阅 / 赛事查询 |
+| `strategy.write` | 桌台 / 计划 / 笔记 / 自选 / 事件 / 订阅 / 报名 / 任务回执 |
+| `strategy.config` | **owner 配置面**（21 个工具，默认谁都不挂）：角色模板 6 / 打法模板 6 / 比赛 7 / 派活 `task_assign` / 本金池 `capital_pool_get` |
 
 - 词表定义在 **`backend/app/shared/kernel/capabilities.py`**，不是 strategy 域。理由：strategy 写角色、
   identity 透传给 agent、trading 在用例层判定，三方共用一份常量；任何一方自建一份词表，
@@ -53,10 +54,31 @@ code_anchor: [backend/app/strategy/domain/role_profile.py, backend/app/shared/ke
   两个都满足才放行。`/agent/me`、MCP `tools/list`、`place_order` 都调它。
 - 未知能力在写入时 400 `strategy.role.invalid_capability`（不静默忽略，否则打错一个字就变成「没这个权限」）。
 
+### owner 配置面（item 274 片4）
+
+- **为什么不放进 `*`**：交易角色的默认能力就是 `*`，配置面若被 `*` 通则分层永远不生效。
+  判据是 `has_explicit_capability()`——`strategy.config` 必须**字面写着**才算有；
+  `CAPABILITIES_NOT_IMPLIED_BY_ALL` 就是这条例外的登记处。
+- **归一化保留例外**：`["*", "strategy.config"]` 不会被压成 `["*"]`（其余细项照旧被 `*` 压掉）。
+- **怎么开**（item 274 片5 起有单 agent 入口）：两条路二选一——
+  1. **单个 agent**（推荐）：后台 Agent 详情 →「工具」tab 打开「owner 配置面」开关，或直接调
+     `PATCH /api/v1/admin/agents/{id}/capabilities`，body `{"capabilities_override": [...]}`。
+     写入 agent 表的 `capabilities_override`（jsonb，可空）：**null = 跟随角色**；数组 = 整份替换角色能力。
+     关掉开关时若这个数组恰好等于角色能力，会写回 null，不留一份「和角色一样」的死覆盖。
+  2. **整个角色**：改角色 capabilities（`PUT /api/v1/strategy/roles/{name}`，MCP `role_update` 同样可用，
+     但它本身也是配置面工具，所以第一次开通得走 REST），例如 `["*", "strategy.config"]`。
+  读路径（MCP `tools/list`、`/agent/me`、`place_order`）统一走
+  `effective_capabilities(role_capabilities, override)`：**覆盖优先，null 回落角色**。
+  单个 agent 覆盖只影响工具可见面，不参与下单门禁（下单看 `trading.write` + `trading_enabled`）。
+- **默认可见面**：`*` 交易角色 55 个工具（注册 76 − 配置面 21）。设计稿预估的「约 45」多算了
+  `session_rotate`——它在 `ALWAYS_VISIBLE_TOOLS` 里（会话生命线，任何角色都该能轮换自己的上下文），本片不动它。
+
 ## 三、三道闸（从外到内，同一份判据）
 
 1. **工具清单（看得见）**：MCP `tools/list` 按 agent 的 `capabilities + trading_enabled` 过滤。
-   非交易角色看不到 `order_place` / `order_cancel`（`order_query` 是只读查单，保留）。
+   非交易角色看不到 `order_place` / `order_cancel`（`order_query` 是只读查单，保留）；
+   owner 配置面 21 个工具（`role_*` / `playbook_*` / `contest_*` / `task_assign` / `capital_pool_get`）
+   **任何角色默认都看不到**，要 `strategy.config` 显式开通（§二）。
    映射表在 `backend/app/agent/domain/tool_capabilities.py`，**全量工具每个都必须登记**，
    有单测盯住「注册的工具集合 == 映射表集合」——新加工具忘了登记会直接红。
    后端不可达时回退全量（老 agent 不该因为读不到 `/agent/me` 就失去工具）。

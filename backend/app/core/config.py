@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from uuid import UUID
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -43,6 +44,8 @@ class Settings(BaseSettings):
     raw_store_enabled: bool = True
     # 房间附件（本地盘；`{attachment_dir}/{room_id}/{uuid}{ext}`）
     attachment_dir: str = "var/attachments"
+    # agent 产出的大正文（>256KB；`{output_dir}/{agent_id}/{output_id}/content.md`）
+    output_dir: str = "data/outputs"
     http_timeout: float = 10.0
     quote_ttl: float = 20.0
     kline_ttl: float = 20.0
@@ -65,7 +68,7 @@ class Settings(BaseSettings):
     em_edge_probe_ttl: float = 600.0
 
     # 交易（切片 B）
-    dev_principal_id: int = 1  # dev 免鉴权时使用的种子账户主人；切片 D 接 identity 后废弃
+    dev_principal_id: UUID | None = None  # dev 免鉴权时使用的种子账户主人；切片 D 接 identity 后废弃
     matcher_enabled: bool = True
     matcher_interval_seconds: float = 3.0
     matcher_batch_size: int = 50
@@ -90,14 +93,24 @@ class Settings(BaseSettings):
     # 盘中巡检（pulse）：涨停/炸板/板块异动/持仓止损止盈 → 事件
     pulse_enabled: bool = True
     pulse_interval_seconds: float = 300.0
-    # 板块资金本地实时（Σ成分股个股资金流 → 内存快照，不落库）：
-    # 盘中 5 分钟一拍，只覆盖 09:30–11:30 / 13:00–15:00 + 15:00 后一轮收尾。
+    # 板块资金本地实时（Σ成分股个股资金流 → 内存快照 + 逐只快照落 sector_flow_tick）：
+    # 盘中 2 分钟一拍（owner 2026-11-27 定，5 → 2），只覆盖 09:30–11:30 / 13:00–15:00 + 15:00 后一轮收尾。
     # 与 pulse 各占自己的 interval job 名（sector-flow-live），互不影响。
     sector_live_enabled: bool = True
-    sector_live_interval_seconds: float = 300.0
+    sector_live_interval_seconds: float = 120.0
+    # 盘中逐只资金流快照（sector_flow_tick）保留期：2 分钟一拍、一天约 120 拍 ≈ 67 万行，
+    # 只服务「当天 + 最近几个交易日」的实时水位与对拍，16:36 清掉更早的
+    sector_flow_tick_retention_days: int = 5
     # watch 评估（agent 观察池命中涨跌停 → market.watch_hit 定向唤醒 owner）
     watch_eval_enabled: bool = True
     watch_eval_interval_seconds: float = 30.0
+    # 随机主动唤醒（item 265）：非静默时段按指数到达抽签叫醒 agent「主动看盘」。
+    # 日上限 3 / 最小间隔 30min 是代码常量，故意不进 env 也不进 budget（防刷不能交给被限流方）。
+    proactive_glance_enabled: bool = True
+    proactive_glance_interval_seconds: float = 60.0
+    proactive_glance_mean_interval_minutes: float = 90.0
+    # 种子盐：留空 → 进程启动时随机；填了就能离线复现抽签序列（只该用于调试）
+    proactive_glance_salt: str = ""
     # 执行端失联巡检（item 204）：心跳停 > lost 秒判「执行端失联」并发一条告警；
     # 停 > manual 秒仍未回，前端改口「需要人工处理」（进程可能连看门狗都没活）。
     listener_watch_enabled: bool = True
@@ -112,12 +125,26 @@ class Settings(BaseSettings):
     snapshot_symbols: str = ""  # 逗号分隔，额外强制采集的代码
     # 资讯周期采集（同花顺 7×24 → news 表）：源站不翻页，间隔过大会永久丢消息
     news_enabled: bool = True
-    news_interval_seconds: float = 1200.0  # 20 分钟
+    news_interval_seconds: float = 180.0  # 3 分钟：单页 50 条只够 2 小时，间隔越大挤掉越多
     news_page_size: int = 50  # 上游单页上限 50
+    # 资讯汇总周期。每个 Agent 的一批只占一次唤醒额度，0 表示逐采集轮次投递。
+    news_wake_cooldown_seconds: float = 900.0
     # 集合竞价每日快照（auction_daily）：09:25 定开盘价后抓一次
     auction_enabled: bool = True
     # 盘中情绪快照（market_intraday）保留期：每 3 分钟一行，超过这个天数的每天 16:35 清掉
     market_intraday_retention_days: int = 90
+    # Agent 上下文保留期（item 243 S5，docs/prompt-management.md §5.3）：
+    # run_prompt 正文与 agent_conversation_events 的 tool_result 大字段超过这个天数后
+    # 由 `agent-context-cleanup` 清空/截断，**只清大字段、不删行**。元数据（会话/轮次/
+    # verdict/token/字数/sha）永久保留。
+    agent_context_retention_days: int = 30
+    # 清理默认干跑：只统计命中行数并写审计，不改数据。首次部署先看计数再关。
+    agent_context_cleanup_dry_run: bool = True
+    # 单批上限：每次 UPDATE 处理多少行，分批提交，避免长事务锁表。
+    agent_context_cleanup_batch_size: int = 500
+    # tool_result 保留正文上限（UTF-8 字节）。设计稿 §5.4 的「8KB」；按字节截断，
+    # 不切半个汉字。同时写进 payload.truncated=true + purged_at，便于读侧标注。
+    agent_context_tool_result_max_bytes: int = 8192
 
     # 长任务超时按任务类型分档（owner 2026-11-23）：`类型=秒`，逗号分隔。
     # 只有一个来源——唤醒代关、采集任务孤儿回收、事件流自检都读这里，别在调用点写死。
@@ -168,6 +195,10 @@ class Settings(BaseSettings):
     # 与 MAX_ACTIVE_ACCOUNTS 对齐——一天最多能筹措到「五个满仓账户」的量，再多没有去处。
     capital_deposit_max_per_request: float = 1_000_000.0
     capital_deposit_daily_limit: float = 5_000_000.0
+    # item 281 起停用：owner 定案不允许用户主动加钱（默认 100 万够用，亏完说明策略不行；
+    # 以后要加钱走 admin 申请流，尚未实现）。路由保留，重开只需把本开关置 True，
+    # 置 False 时 POST /my/capital/deposit 一律 403 capital.deposit_disabled。
+    capital_deposit_enabled: bool = False
     default_max_position_pct: float = 0.20
     default_max_gross_pct: float = 1.00
     default_max_daily_loss_pct: float = 0.03

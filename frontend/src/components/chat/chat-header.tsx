@@ -10,6 +10,7 @@ import {
 } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
 import type { AgentMe } from "@/lib/agent-types";
+import { formatRatioPct } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 const STATUS_LABEL: Record<AgentMe["status"], string> = {
@@ -34,8 +35,8 @@ const LEVEL_HINT: Record<AgentMe["auto_level"], string> = {
 export function ChatHeader({ me, online }: { me: AgentMe; online?: boolean }) {
   const active = me.status === "active";
   return (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-4 py-3">
-      <div className="flex items-center gap-2">
+    <div className="flex min-w-0 items-center gap-1 py-2 pr-2 sm:gap-2">
+      <div className="flex min-w-0 items-center gap-1.5">
         <Popover>
           <PopoverTrigger asChild>
             <Button
@@ -64,11 +65,11 @@ export function ChatHeader({ me, online }: { me: AgentMe; online?: boolean }) {
               <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
                 <dt className="text-muted-foreground">单票上限</dt>
                 <dd className="text-right tabular-nums text-foreground">
-                  {(me.mandate.max_position_pct * 100).toFixed(0)}%
+                  {formatRatioPct(me.mandate.max_position_pct, 0, false)}
                 </dd>
                 <dt className="text-muted-foreground">当日亏损熔断</dt>
                 <dd className="text-right tabular-nums text-foreground">
-                  {(me.mandate.max_daily_loss_pct * 100).toFixed(1)}%
+                  {formatRatioPct(me.mandate.max_daily_loss_pct, 1, false)}
                 </dd>
                 <dt className="text-muted-foreground">每日交易</dt>
                 <dd className="text-right tabular-nums text-foreground">
@@ -86,9 +87,9 @@ export function ChatHeader({ me, online }: { me: AgentMe; online?: boolean }) {
             </div>
           </PopoverContent>
         </Popover>
-        <div className="leading-tight">
-          <div className="flex items-center gap-2">
-            <span className="text-sm font-semibold">{me.name}</span>
+        <div className="min-w-0 leading-tight">
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+            <span className="max-w-full truncate text-sm font-semibold" title={me.name}>{me.name}</span>
             <Badge variant={active ? "secondary" : "outline"} className="gap-1">
               <CircleDot
                 className={cn("size-3", active ? "text-emerald-600" : "")}

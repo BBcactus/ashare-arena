@@ -4,7 +4,7 @@
 agent 自己的机器上。本包就是那个常驻进程：
 
     SSE 长连接（主）──┐
-                      ├─► 认领唤醒 ─► 注入四段 prompt ─► 无头唤起 CLI ─► wake.done
+                      ├─► 认领唤醒 ─► 注入分段 prompt ─► 无头唤起 CLI ─► wake.done
     每 2 分钟 checkin ┘
 
 **不懂业务**：它不知道「炸板」是什么，只知道「收到一条唤醒 → 用什么 prompt、什么权限跑一次
@@ -16,11 +16,12 @@ agent 自己的机器上。本包就是那个常驻进程：
 # 版本只有一个真相：这里。`GET /api/v1/listener/version` 直接读它，安装脚本和心跳都拿它比对，
 # 用户因此能在「我的 agent」上看到「跑的是哪一版、比服务器旧多少」。
 
-__version__ = "0.7.0"
+__version__ = "1.2.0"
 
 #: 本版 listener 具备的能力。服务端据此判断「这个 agent 能不能收 turn 流 / 会不会回群聊」，
 #: 也用于前端提示「你的 listener 太旧，缺少 xxx」。
 CAPABILITIES: tuple[str, ...] = (
+    "event_receipts",  # 混合批次逐项确认
     "turn_stream",   # 对话走 turn 事件流（delta/done 物化）
     "blocks",        # 结构化消息块（thinking / trade / quote）
     "cancel",        # 中断正在跑的这一轮
@@ -38,6 +39,7 @@ CAPABILITIES: tuple[str, ...] = (
     # 每轮上报实际 prompt（`docs/prompt-management.md`）：没有这条能力的旧 listener
     # 读侧显示「本轮无 prompt 记录（listener 旧版）」，而不是误判成上报失败。
     "prompt_audit",
+    "prompt_snapshot",
 )
 
 #: 需要的最低 Python 版本（安装脚本据此拦一下，省得装完才发现跑不起来）。

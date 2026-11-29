@@ -39,8 +39,9 @@ from app.strategy.infrastructure.seed import (
     PRESET_ROLE_SUBSCRIPTIONS,
     PRESET_ROLES,
 )
+from tests.identity_fixtures import agent_uuid
 
-AGENT_ID = 990001
+AGENT_ID = agent_uuid(990001)
 
 
 class FakeStore:
@@ -159,6 +160,8 @@ async def test_empty_subscription_gets_preset_plus_safety_floor() -> None:
         "market.sector_surge",
         "market.zt_pool_final",
         *SAFETY_FLOOR,
+        # 不可退订：新建/带出订阅必须带配置变更通知（item 273-S2a）
+        "agent.config_changed",
     ]
     assert result["suggested"] == []
     written = store.upserts[-1]
@@ -420,8 +423,16 @@ _SETUP_SQL = [
         "allowed_playbooks jsonb, preset_subscriptions jsonb)"
     ),
     "CREATE TABLE playbook (id serial PRIMARY KEY, key varchar(64) UNIQUE, template jsonb)",
+    # 订阅变更会发 `agent.config_changed`（item 273-S2a），落库要一张真 event 表。
     (
-        'CREATE TABLE wake_policy (agent_id integer PRIMARY KEY, "on" jsonb NOT NULL '
+        "CREATE TABLE event (id serial PRIMARY KEY, type text NOT NULL, "
+        "severity smallint NOT NULL DEFAULT 2, subject_type text NOT NULL, "
+        "subject_id text NOT NULL, payload jsonb NOT NULL DEFAULT '{}'::jsonb, "
+        "dedupe_key text NOT NULL UNIQUE, origin text NOT NULL, trace_id text NOT NULL, "
+        "as_of timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now())"
+    ),
+    (
+        'CREATE TABLE wake_policy (agent_id uuid PRIMARY KEY, "on" jsonb NOT NULL '
         "DEFAULT '[]'::jsonb, \"where\" jsonb NOT NULL DEFAULT '{}'::jsonb, "
         "priority smallint NOT NULL DEFAULT 2, budget jsonb NOT NULL DEFAULT '{}'::jsonb)"
     ),

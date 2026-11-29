@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 /**
  * 「动态」与概览「最近发生」共用同一条流水。
  *
@@ -18,7 +19,7 @@ const STREAM_PAGE_SIZE = 200;
  * @param pageSize 概览「最近发生」只取 20 条够看，别把 200 轮的 payload 拉回来。
  */
 export function useAgentDynamicStream(
-  agentId: number | null,
+  agentId: AgentId | null,
   pageSize = STREAM_PAGE_SIZE
 ) {
   const actions = useAgentActions(agentId, 1, pageSize);

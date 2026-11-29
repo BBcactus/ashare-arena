@@ -48,8 +48,6 @@ code_anchor: [backend/app/competition]
 - 同一事务 emit `contest.eliminated`（P0，`origin="rule"`，`dedupe_key=f"elim:{contest_id}:{agent_id}"`）。
 - **不强平**：是否卖光持仓是交易动作，文档未定义，本片不做。
 - **不冻结、不禁单**：跨域 mandate 口径未定，本片不做（见 §5）。
-- 不发 `contest.leaderboard_update`（榜单是查询实时算，没有缓存要失效）。
-
 ### 2.4 幂等
 
 - 只扫 `ACTIVE` entry → 已出局的下次直接跳过；

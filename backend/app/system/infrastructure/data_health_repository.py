@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from uuid import UUID
 
 from sqlalchemy import (
     Date,
@@ -306,7 +307,7 @@ _ACCOUNT_POSITION = health_table("oms_position", "account_id", "code", "qty_tota
 _ACCOUNT_ACTIVE = health_table("capital_account", "id", "archived_at")
 
 
-def account_facts_statement(account_id: int) -> Select:
+def account_facts_statement(account_id: UUID) -> Select:
     """一个账户的归档前事实 + 该系统当前未归档账户数（一次往返）。"""
     return select(
         _ACCOUNT_ARCHIVE.c.id,
@@ -328,7 +329,7 @@ def account_facts_statement(account_id: int) -> Select:
     ).where(_ACCOUNT_ARCHIVE.c.id == account_id)
 
 
-def open_positions_statement(account_id: int) -> Select:
+def open_positions_statement(account_id: UUID) -> Select:
     """还没卖光的持仓（`qty_total > 0`）：有仓位就不许归档。"""
     return (
         select(_ACCOUNT_POSITION.c.code, _ACCOUNT_POSITION.c.qty_total)
@@ -338,7 +339,7 @@ def open_positions_statement(account_id: int) -> Select:
     )
 
 
-def archive_account_statement(account_id: int, at: datetime):
+def archive_account_statement(account_id: UUID, at: datetime):
     """只置 `archived_at`，且只对还没归档的行生效（重复调用不会改时间戳）。"""
     return (
         update(_ACCOUNT_ARCHIVE)
@@ -401,8 +402,8 @@ class SqlDataHealthRepository:
         ).all()
         return tuple(
             OrphanAccountRef(
-                id=int(row.id),
-                principal_id=int(row.principal_id)
+                id=row.id,
+                principal_id=row.principal_id
                 if row.principal_id is not None
                 else None,
                 cash=Decimal(str(row.cash)) if row.cash is not None else None,
@@ -410,7 +411,7 @@ class SqlDataHealthRepository:
             for row in rows
         )
 
-    async def account_facts(self, account_id: int) -> AccountArchiveFacts | None:
+    async def account_facts(self, account_id: UUID) -> AccountArchiveFacts | None:
         """归档预览用的事实快照；账户不存在返回 None。"""
         row = (await self.session.execute(account_facts_statement(account_id))).first()
         if row is None:
@@ -419,8 +420,8 @@ class SqlDataHealthRepository:
             await self.session.execute(open_positions_statement(account_id))
         ).all()
         return AccountArchiveFacts(
-            id=int(row.id),
-            principal_id=None if row.principal_id is None else int(row.principal_id),
+            id=row.id,
+            principal_id=None if row.principal_id is None else row.principal_id,
             name="" if row.name is None else str(row.name),
             cash=Decimal(str(row.cash)) if row.cash is not None else None,
             frozen_cash=(
@@ -440,7 +441,7 @@ class SqlDataHealthRepository:
             active_accounts=int(row.active_accounts or 0),
         )
 
-    async def archive_account(self, account_id: int, at: datetime) -> int:
+    async def archive_account(self, account_id: UUID, at: datetime) -> int:
         """置 `archived_at`（只归档不删行），返回实际改动的行数。"""
         result = await self.session.execute(archive_account_statement(account_id, at))
         return int(result.rowcount or 0)

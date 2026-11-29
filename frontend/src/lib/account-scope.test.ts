@@ -1,3 +1,4 @@
+import { fixtureId } from "./test-identity.ts";
 /**
  * 账户详情页作用域的回归测试（item 154）。
  *
@@ -11,14 +12,14 @@ import { test } from "node:test";
 import { accountTradeScope } from "./account-scope.ts";
 
 test("账户绑定了 agent：作用域 = 账户 + 绑定的 agent", () => {
-  assert.deepEqual(accountTradeScope({ account_id: 9, bound_agent_id: 3 }), {
-    accountId: 9,
-    agentId: 3,
+  assert.deepEqual(accountTradeScope({ account_id: fixtureId(9), bound_agent_id: fixtureId(3) }), {
+    accountId: fixtureId(9),
+    agentId: fixtureId(3),
   });
 });
 
 test("账户没绑定 agent：返回 null（查不了），不退化成「不带 agent」去读默认账户", () => {
-  assert.equal(accountTradeScope({ account_id: 9, bound_agent_id: null }), null);
+  assert.equal(accountTradeScope({ account_id: fixtureId(9), bound_agent_id: null }), null);
 });
 
 test("账户还没加载出来（undefined / null）：返回 null，查询先不发", () => {

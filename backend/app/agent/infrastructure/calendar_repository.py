@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import date, datetime
 from decimal import Decimal
+from uuid import UUID
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,9 +29,10 @@ from app.agent.domain.calendar import (
     agenda_entry_kind,
 )
 from app.agent.infrastructure.models import AgendaItem, Note, Plan
+from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.identity.infrastructure.models import Agent as AgentRow
 from app.shared.events.domain.render import first_sentence, render_event, render_wake
-from app.shared.events.infrastructure.models import RunRecord
+from app.shared.events.infrastructure.models import Event, RunRecord, WakeQueue
 from app.shared.kernel.time import to_cn
 from app.trading.infrastructure.models import AccountEquityDaily, AgentAccountBinding
 
@@ -41,7 +43,7 @@ HUMAN_ORIGIN_PREFIX = "human"
 def _wake_title(state: str, outcome: str | None, origin: str) -> str:
     """一次唤醒的标题：人指令 > 异常态 > 有产出 > 兜底。
 
-    规则只有一份（`render.render_wake` / `agent.wake_done`），日历不再自写一套。
+    规则只有一份（`render.render_wake`），日历不再自写一套。
     """
     return render_wake(origin=origin, state=state, outcome=outcome)[0]
 
@@ -53,7 +55,7 @@ class SqlCalendarRepository:
         self.session = session
 
     async def collect_entries(
-        self, *, agent_ids: list[int], start: datetime, end: datetime
+        self, *, agent_ids: list[UUID], start: datetime, end: datetime
     ) -> list[CalendarEntry]:
         if not agent_ids:
             return []
@@ -68,7 +70,7 @@ class SqlCalendarRepository:
         return entries
 
     async def collect_stats(
-        self, *, agent_ids: list[int], start: datetime, end: datetime
+        self, *, agent_ids: list[UUID], start: datetime, end: datetime
     ) -> dict[date, DayStats]:
         """按北京日期全量计数。口径见 `CalendarDay.stats` / `DayStats`。
 
@@ -153,7 +155,7 @@ class SqlCalendarRepository:
 
         return {day: DayStats(**counts) for day, counts in counters.items()}
 
-    async def _agent_names(self, agent_ids: list[int]) -> dict[int, str]:
+    async def _agent_names(self, agent_ids: list[UUID]) -> dict[UUID, str]:
         rows = (
             await self.session.execute(
                 select(AgentRow.id, AgentRow.name).where(AgentRow.id.in_(agent_ids))
@@ -162,11 +164,13 @@ class SqlCalendarRepository:
         return {int(row.id): str(row.name) for row in rows}
 
     async def _notes(
-        self, agent_ids: list[int], start: datetime, end: datetime, names: dict[int, str]
+        self, agent_ids: list[UUID], start: datetime, end: datetime, names: dict[int, str]
     ) -> list[CalendarEntry]:
         rows = (
             await self.session.execute(
-                select(Note.id, Note.agent_id, Note.subject, Note.created_at).where(
+                select(
+                    Note.id, Note.agent_id, Note.subject, Note.claim, Note.evidence, Note.created_at
+                ).where(
                     Note.agent_id.in_(agent_ids),
                     Note.created_at >= start,
                     Note.created_at < end,
@@ -177,18 +181,20 @@ class SqlCalendarRepository:
             CalendarEntry(
                 kind=CalendarEntryKind.NOTE,
                 entry_id=f"note:{row.id}",
-                agent_id=int(row.agent_id),
-                agent_name=names.get(int(row.agent_id), ""),
+                agent_id=row.agent_id,
+                agent_name=names.get(row.agent_id, ""),
                 title=str(row.subject),
                 at=row.created_at,
                 status=None,
                 source="note",
+                body=row.claim,
+                details={"evidence": row.evidence},
             )
             for row in rows
         ]
 
     async def _agenda(
-        self, agent_ids: list[int], start: datetime, end: datetime, names: dict[int, str]
+        self, agent_ids: list[UUID], start: datetime, end: datetime, names: dict[int, str]
     ) -> list[CalendarEntry]:
         rows = (
             await self.session.execute(
@@ -200,6 +206,10 @@ class SqlCalendarRepository:
                     AgendaItem.status,
                     AgendaItem.created_by,
                     AgendaItem.body,
+                    Note.claim.label("result"),
+                ).outerjoin(
+                    Note,
+                    and_(Note.id == AgendaItem.result_note_id, Note.agent_id == AgendaItem.agent_id),
                 ).where(
                     AgendaItem.agent_id.in_(agent_ids),
                     AgendaItem.due_at >= start,
@@ -216,8 +226,8 @@ class SqlCalendarRepository:
                 CalendarEntry(
                     kind=kind,
                     entry_id=f"agenda:{row.id}",
-                    agent_id=int(row.agent_id),
-                    agent_name=names.get(int(row.agent_id), ""),
+                    agent_id=row.agent_id,
+                    agent_name=names.get(row.agent_id, ""),
                     title=(
                         render_event(event_type, {})[0]
                         if event_type is not None
@@ -228,12 +238,19 @@ class SqlCalendarRepository:
                     source="agenda_item",
                     created_by=created_by,
                     body=row.body,
+                    details={
+                        "result": row.result,
+                        "origin": created_by,
+                        "event_type": event_type,
+                        "event_name": render_event(event_type, {})[0] if event_type else None,
+                        "event_summary": str(row.question) if event_type else None,
+                    },
                 )
             )
         return entries
 
     async def _plans(
-        self, agent_ids: list[int], start: datetime, end: datetime, names: dict[int, str]
+        self, agent_ids: list[UUID], start: datetime, end: datetime, names: dict[int, str]
     ) -> list[CalendarEntry]:
         rows = (
             await self.session.execute(
@@ -244,6 +261,11 @@ class SqlCalendarRepository:
                     Plan.status,
                     Plan.created_at,
                     Plan.expiry,
+                    Plan.evidence,
+                    Plan.triggers,
+                    Plan.sizing,
+                    Plan.stop,
+                    Plan.invalidations,
                 ).where(
                     Plan.agent_id.in_(agent_ids),
                     or_(
@@ -253,14 +275,29 @@ class SqlCalendarRepository:
                 )
             )
         ).all()
+        # Reuse the plan endpoint's audit reader; one batch for the whole range.
+        changes = await SqlAgentRepository(self.session).list_plan_status_changes(
+            [row.plan_id for row in rows]
+        )
+        latest = {change.plan_id: change for change in changes}
         entries: list[CalendarEntry] = []
         for row in rows:
+            change = latest.get(row.plan_id)
             common = {
                 "kind": CalendarEntryKind.PLAN,
-                "agent_id": int(row.agent_id),
-                "agent_name": names.get(int(row.agent_id), ""),
+                "agent_id": row.agent_id,
+                "agent_name": names.get(row.agent_id, ""),
                 "status": str(row.status),
                 "source": "plan",
+                "body": str(row.thesis),
+                "details": {
+                    "reason": change.reason if change and change.to_status == row.status else None,
+                    "evidence": row.evidence,
+                    "triggers": row.triggers,
+                    "sizing": row.sizing,
+                    "stop": row.stop,
+                    "invalidations": row.invalidations,
+                },
             }
             if start <= row.created_at < end:
                 entries.append(
@@ -284,7 +321,7 @@ class SqlCalendarRepository:
         return entries
 
     async def _wakes(
-        self, agent_ids: list[int], start: datetime, end: datetime, names: dict[int, str]
+        self, agent_ids: list[UUID], start: datetime, end: datetime, names: dict[int, str]
     ) -> list[CalendarEntry]:
         """只取值得上日历的唤醒：有产出 / 异常态 / 人指令，纯 noop 是噪声。"""
         rows = (
@@ -296,6 +333,8 @@ class SqlCalendarRepository:
                     RunRecord.outcome,
                     RunRecord.origin,
                     RunRecord.started_at,
+                    RunRecord.session_id,
+                    RunRecord.failure_reason,
                 ).where(
                     RunRecord.agent_id.in_(agent_ids),
                     RunRecord.started_at >= start,
@@ -308,23 +347,51 @@ class SqlCalendarRepository:
                 )
             )
         ).all()
+        wake_ids = [
+            int(row.session_id[5:])
+            for row in rows
+            if row.session_id.startswith("wake:") and row.session_id[5:].isdigit()
+        ]
+        event_by_session = {}
+        if wake_ids:
+            events = (
+                await self.session.execute(
+                    select(WakeQueue.id, Event.type, Event.payload)
+                    .join(Event, Event.id == WakeQueue.event_id)
+                    .where(WakeQueue.id.in_(wake_ids), WakeQueue.agent_id.in_(agent_ids))
+                )
+            ).all()
+            event_by_session = {f"wake:{event.id}": event for event in events}
         return [
             CalendarEntry(
                 kind=CalendarEntryKind.WAKE,
                 entry_id=f"run:{row.id}",
-                agent_id=int(row.agent_id),
-                agent_name=names.get(int(row.agent_id), ""),
+                agent_id=row.agent_id,
+                agent_name=names.get(row.agent_id, ""),
                 title=_wake_title(str(row.state), row.outcome, str(row.origin)),
                 at=row.started_at,
                 status=str(row.outcome or row.state),
                 source="run_record",
+                details={
+                    "outcome": row.outcome,
+                    "origin": row.origin,
+                    "reason": row.failure_reason,
+                    **self._wake_event_details(event_by_session.get(row.session_id)),
+                },
             )
             for row in rows
         ]
 
+    @staticmethod
+    def _wake_event_details(event) -> dict:
+        if event is None:
+            return {}
+        title, summary = render_event(event.type, event.payload)
+        return {"event_type": event.type, "event_name": title, "event_summary": summary}
+
     # ------------------------------------------------ CalendarEquityPort（只读）
 
-    async def account_ids_of_agents(self, agent_ids: list[int]) -> list[int]:
+    async def account_ids_of_agents(self, agent_ids: list[UUID]) -> list[UUID]:
         """当前有效绑定（`revoked_at IS NULL`）的账户 id，去重升序。"""
         if not agent_ids:
             return []
@@ -342,7 +409,7 @@ class SqlCalendarRepository:
         return [int(row) for row in rows]
 
     async def daily_equity(
-        self, account_ids: list[int], *, start: date, end: date
+        self, account_ids: list[UUID], *, start: date, end: date
     ) -> list[EquityPoint]:
         """`[start, end]` 的日快照；缺的日期不出现（日历据此留白，不填 0）。"""
         if not account_ids:
@@ -363,7 +430,7 @@ class SqlCalendarRepository:
         ).all()
         return [
             EquityPoint(
-                account_id=int(row.account_id),
+                account_id=row.account_id,
                 trade_date=row.trade_date,
                 equity_close=Decimal(row.equity_close),
                 net_flow=Decimal(row.net_flow),

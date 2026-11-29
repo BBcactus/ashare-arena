@@ -28,6 +28,7 @@ from app.identity.application.agents import UpdateAgentProfile
 from app.identity.domain.models import Agent, AgentStatus, AutoLevel, Mandate
 from app.main import app
 from app.shared.audit.records import AuditRecord
+from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import InvalidArgument
 
 
@@ -59,6 +60,7 @@ class _QuotaRepo:
         self.agent = agent
         self.calls: list[dict[str, Any]] = []
         self.committed = False
+        self.emitted: list[NewEvent] = []
 
     async def get_agent(self, agent_id: int) -> Agent:
         return self.agent
@@ -69,6 +71,11 @@ class _QuotaRepo:
         if quota is not None:
             self.agent = replace(self.agent, max_held_orders_per_day=int(quota))
         return self.agent
+
+    async def emit(self, event: NewEvent) -> bool:
+        """派发口径的桩（item 288 片2）：真实现走 `PublishEvent`，这里只记录。"""
+        self.emitted.append(event)
+        return True
 
     async def commit(self) -> None:
         self.committed = True

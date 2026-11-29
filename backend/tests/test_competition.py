@@ -179,6 +179,8 @@ class FakeTrading:
         # 用户本金池：默认 100 万，按用户 principal 记
         self.pools: dict[int, Decimal] = {}
         self.allocated: list[tuple[int, int, Decimal]] = []
+        # item 275 S3：报名建户时传入的赛制规则快照
+        self.rules_specs: list[dict | None] = []
 
     async def user_principal(self, agent_id: int) -> int | None:
         return 10 + agent_id
@@ -263,11 +265,13 @@ class FakeTrading:
         *,
         agent_id: int | None = None,
         contest_id: int | None = None,
+        rules_spec: dict | None = None,
     ) -> int:
         if principal_id in self._account_by_principal:
             return self._account_by_principal[principal_id]
         account_id = 100 + principal_id
         self.created.append((principal_id, initial_capital))
+        self.rules_specs.append(rules_spec)
         self._account_by_principal[principal_id] = account_id
         self.snapshots.setdefault(
             account_id,
@@ -411,6 +415,69 @@ async def test_join_rejects_finished_contest() -> None:
         await JoinContest(repo, FakeDirectory(), FakeTrading()).execute(
             contest_id=finished["id"], agent_id=1
         )
+
+
+async def test_join_writes_contest_params_as_account_rules() -> None:
+    """item 275 S3：报名建户时把赛制四档 / 板块 / 禁买落成账户规则快照。"""
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(
+        repo,
+        params={
+            "max_position_pct": 0.30,
+            "allow_boards": ["main", "gem"],
+            "forbidden": ["ST"],
+        },
+    )
+
+    await JoinContest(repo, FakeDirectory(), trading).execute(
+        contest_id=created["id"], agent_id=1
+    )
+
+    spec = trading.rules_specs[-1]
+    assert spec is not None
+    assert spec["mandate"]["max_position_pct"] == 0.30
+    assert spec["allowed_boards"] == ["main", "gem"]
+    assert spec["forbidden"] == ["ST"]
+    # 赛制暂未定义打法白名单 → 空数组（不限）
+    assert spec["allowed_playbooks"] == []
+
+
+async def test_join_defaults_board_from_contest_params() -> None:
+    """赛制默认 `allow_boards="all"`：账户规则快照也是全板块，不是只主板。"""
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo)
+
+    await JoinContest(repo, FakeDirectory(), trading).execute(
+        contest_id=created["id"], agent_id=1
+    )
+
+    assert trading.rules_specs[-1]["allowed_boards"] == "all"
+
+
+async def test_update_contest_locks_rules_after_entries_exist() -> None:
+    """已有报名 = 账户规则已快照：再改四档 / 板块会让同赛 agent 规则分叉，必须拒绝。"""
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo)
+    await JoinContest(repo, FakeDirectory(), trading).execute(
+        contest_id=created["id"], agent_id=1
+    )
+
+    update = UpdateContest(repo)
+    with pytest.raises(Conflict, match="四档或板块"):
+        await update.execute(
+            contest_id=created["id"], params={"max_position_pct": 0.50}
+        )
+    with pytest.raises(Conflict, match="四档或板块"):
+        await update.execute(contest_id=created["id"], params={"allow_boards": ["main"]})
+
+    # 与账户规则无关的赛制参数仍可调（如爆仓线）
+    changed = await update.execute(
+        contest_id=created["id"], params={"bust_threshold": -0.50}
+    )
+    assert changed["params"]["bust_threshold"] == -0.50
 
 
 # ---------------------------------------------------------------- 排行榜
@@ -873,7 +940,9 @@ async def test_approval_contest_join_is_pending_then_approve_charges() -> None:
         (111, Decimal("1000.00"), f"contest:{created['id']}:entry")
     ]
     assert repo.contests[created["id"]].prize_pool == Decimal("1000.00")
-    assert any(e.type == "contest.joined" for e in repo.emitted)
+    # 审批通过只投一条 entry_approved；`contest.joined` 只属于免审批直接报名路径。
+    assert [e.type for e in repo.emitted].count("contest.entry_approved") == 1
+    assert not any(e.type == "contest.joined" for e in repo.emitted)
 
     with pytest.raises(Conflict, match="待审批"):
         await ApproveEntry(repo, FakeDirectory(), trading).execute(
@@ -973,8 +1042,21 @@ async def test_starting_contest_announces_once_per_participant() -> None:
         "forbidden",
         "allow_transfer",
     }
-    # 参赛即订阅：不补这一条，比赛通知不会进唤醒队列
-    assert set(repo.subscriptions) == {(1, "contest.announced"), (2, "contest.announced")}
+    # 参赛即订阅：不补这一条，比赛通知不会进唤醒队列；
+    # 外加参赛生命周期（item 273-S2b：报名/退赛/淘汰/结算/取消要能叫醒 agent）
+    lifecycle = {
+        "contest.joined",
+        "contest.entry_approved",
+        "contest.withdrawn",
+        "contest.eliminated",
+        "contest.finished",
+        "contest.cancelled",
+    }
+    assert set(repo.subscriptions) == {
+        (agent_id, event_type)
+        for agent_id in (1, 2)
+        for event_type in {"contest.announced", *lifecycle}
+    }
     # 状态事件照旧发出，不被通知挤掉
     assert any(event.type == "contest.status_changed" for event in repo.emitted)
 

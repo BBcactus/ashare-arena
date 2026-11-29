@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 /**
  * 本场提示词 + 逐人下发状态（item 173）：把接口事实整理成页面直接渲染的行。
  *
@@ -15,7 +16,7 @@ import type {
 } from "@/lib/competition-types";
 
 export interface DispatchRow {
-  agentId: number;
+  agentId: AgentId;
   entryStatus: ContestAnnouncementItem["entry_status"];
   announced: boolean;
   /** 下发时点（原始 ISO）；未下发为 null，页面不显示假时间。 */
@@ -45,7 +46,7 @@ export function dispatchRows(fact: ContestAnnouncementFact | null): DispatchRow[
     }))
     .sort((left, right) => {
       if (left.announced !== right.announced) return left.announced ? 1 : -1;
-      return left.agentId - right.agentId;
+      return left.agentId.localeCompare(right.agentId);
     });
 }
 

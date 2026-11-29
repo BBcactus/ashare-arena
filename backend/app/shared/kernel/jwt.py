@@ -8,21 +8,23 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 import jwt
 
-from app.shared.kernel.errors import Forbidden
+from app.shared.kernel.errors import Unauthorized
+from app.shared.kernel.uuid_values import uuid_strings
 
 ALGORITHM = "HS256"
 TOKEN_TYPE = "user"
 
 
-class TokenError(Forbidden):
+class TokenError(Unauthorized):
     code = "auth.token_invalid"
 
 
 def encode_token(
-    *, subject: int, claims: dict[str, Any] | None = None, secret: str, ttl_hours: int
+    *, subject: UUID, claims: dict[str, Any] | None = None, secret: str, ttl_hours: int
 ) -> tuple[str, datetime]:
     now = datetime.now(UTC)
     expires_at = now + timedelta(hours=ttl_hours)
@@ -33,7 +35,7 @@ def encode_token(
         "exp": int(expires_at.timestamp()),
         **(claims or {}),
     }
-    return jwt.encode(payload, secret, algorithm=ALGORITHM), expires_at
+    return jwt.encode(uuid_strings(payload), secret, algorithm=ALGORITHM), expires_at
 
 
 def decode_token(token: str, *, secret: str) -> dict[str, Any]:
@@ -46,7 +48,8 @@ def decode_token(token: str, *, secret: str) -> dict[str, Any]:
     if payload.get("typ") != TOKEN_TYPE:
         raise TokenError("登录凭证类型不对")
     try:
-        payload["subject"] = int(payload["sub"])
-    except (KeyError, TypeError, ValueError) as exc:
+        payload["subject"] = UUID(payload["sub"])
+        payload["uid"] = UUID(payload["uid"])
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise TokenError("登录凭证缺少主体") from exc
     return payload

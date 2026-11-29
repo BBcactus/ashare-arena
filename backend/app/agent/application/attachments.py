@@ -11,6 +11,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import UUID
 
 from app.agent.domain.models import (
     ATTACHMENT_MIME_ALLOWLIST,
@@ -20,10 +21,11 @@ from app.agent.domain.models import (
 )
 from app.core.config import settings
 from app.shared.kernel.errors import DomainError, InvalidArgument
+from app.shared.kernel.uuid_values import UUID_TEXT_PATTERN
 
 #: `{scope}/{32 位 hex}{后缀}`——只认自己生成的形状，避免把任意路径塞进库。
-#: scope 允许 `123`（历史房间）、`room_123`、`chat_7`。
-STORAGE_KEY_RE = re.compile(r"^(\d+|room_\d+|chat_\d+)/([0-9a-f]{32})(\.[a-z0-9]{1,8})?$")
+#: scope 允许 `123`（历史房间）、`room_123`、`chat_<uuid>`。
+STORAGE_KEY_RE = re.compile(rf"^(\d+|room_\d+|chat_{UUID_TEXT_PATTERN})/([0-9a-f]{{32}})(\.[a-z0-9]{{1,8}})?$")
 _EXT_RE = re.compile(r"^[A-Za-z0-9]{1,8}$")
 
 
@@ -31,7 +33,7 @@ def room_scope(room_id: int) -> str:
     return str(room_id)  # 兼容已落库的历史 key
 
 
-def chat_scope(agent_id: int) -> str:
+def chat_scope(agent_id: UUID) -> str:
     return f"chat_{agent_id}"
 
 
@@ -76,7 +78,7 @@ class AttachmentStore:
 
     def path(self, storage_key: str) -> Path:
         """把 key 还原成盘上路径；形状不对或越界一律当不存在。"""
-        match = STORAGE_KEY_RE.match(storage_key or "")
+        match = STORAGE_KEY_RE.fullmatch(storage_key or "")
         if match is None:
             raise InvalidArgument("附件标识不合法")
         target = (self.root / match.group(1) / f"{match.group(2)}{match.group(3) or ''}").resolve()
@@ -124,7 +126,7 @@ def validate_uploads(*, scope: str, uploads: list[dict], store: AttachmentStore)
     total = 0
     for item in uploads:
         key = str(item.get("storage_key") or "")
-        match = STORAGE_KEY_RE.match(key)
+        match = STORAGE_KEY_RE.fullmatch(key)
         if match is None or match.group(1) != str(scope):
             raise InvalidArgument("附件不属于这条对话")
         mime = str(item.get("mime") or "application/octet-stream")

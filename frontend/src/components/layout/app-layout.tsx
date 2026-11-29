@@ -11,16 +11,11 @@ import {
 
 import { Button } from "@/components/ui/button";
 import { ErrorBoundary } from "@/components/ui/error-boundary";
-import {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet";
 import { GlobalSearch } from "@/components/layout/global-search";
 import { IndexTicker } from "@/components/layout/index-ticker";
 import { MarketClock } from "@/components/layout/market-clock";
 import { MarketSession } from "@/components/layout/market-session";
+import { MobileTabBar } from "@/components/layout/mobile-tab-bar";
 import { NotificationBell } from "@/components/layout/notification-bell";
 import { UserMenu } from "@/components/layout/user-menu";
 import { cn } from "@/lib/utils";
@@ -94,11 +89,6 @@ function NavLinks({ pathname, collapsed = false, onNavigate }: NavLinksProps) {
 export function AppLayout() {
   const { pathname, search } = useLocation();
   const [collapsed, setCollapsed] = useRailCollapsed();
-  const [drawerOpen, setDrawerOpen] = useState(false);
-
-  useEffect(() => {
-    setDrawerOpen(false);
-  }, [pathname]);
 
   return (
     <div className="flex min-h-screen bg-background">
@@ -135,7 +125,7 @@ export function AppLayout() {
           </Button>
           <MarketSession />
           <IndexTicker />
-          <div className="ml-auto flex items-center gap-3">
+          <div className="ml-auto flex shrink-0 items-center gap-3">
             <GlobalSearch />
             <NotificationBell />
             <UserMenu />
@@ -144,23 +134,15 @@ export function AppLayout() {
         </header>
 
         <header className="sticky top-0 z-30 flex h-14 items-center gap-2 border-b bg-background/95 px-2 backdrop-blur min-[900px]:hidden sm:px-4">
-          <Button
-            variant="ghost"
-            size="icon"
-            aria-label="打开导航"
-            onClick={() => setDrawerOpen(true)}
-          >
-            <Menu />
-          </Button>
           <span className="hidden shrink-0 text-sm font-semibold sm:inline">缅A竞技台</span>
-          <GlobalSearch className="min-w-0 w-auto flex-1" />
+          <GlobalSearch className="ml-auto min-w-0 shrink" />
           <NotificationBell />
           <UserMenu collapsed />
           <MarketClock />
         </header>
 
         <main className="flex-1">
-          <div className="mx-auto w-full max-w-[1200px] px-4 py-4">
+          <div className="mx-auto w-full max-w-[1200px] px-4 pt-4 pb-[calc(4rem+env(safe-area-inset-bottom))] min-[900px]:pb-4">
             <ErrorBoundary key={pathname + search}>
               <Outlet />
             </ErrorBoundary>
@@ -168,19 +150,7 @@ export function AppLayout() {
         </main>
       </div>
 
-      <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
-        <SheetContent side="left" className="w-[240px] p-0">
-          <SheetHeader className="border-b px-4 py-3 text-left">
-            <SheetTitle>缅A竞技台</SheetTitle>
-          </SheetHeader>
-          <div className="p-2">
-            <NavLinks
-              pathname={pathname}
-              onNavigate={() => setDrawerOpen(false)}
-            />
-          </div>
-        </SheetContent>
-      </Sheet>
+      <MobileTabBar />
     </div>
   );
 }

@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
+from uuid import UUID
 
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as _audit_record
@@ -27,9 +28,9 @@ AUDIT_SUBJECT_TYPE = "capital_account"
 
 
 class ArchiveStorePort(Protocol):
-    async def account_facts(self, account_id: int) -> AccountArchiveFacts | None: ...
+    async def account_facts(self, account_id: UUID) -> AccountArchiveFacts | None: ...
 
-    async def archive_account(self, account_id: int, at: datetime) -> int: ...
+    async def archive_account(self, account_id: UUID, at: datetime) -> int: ...
 
 
 class AuditStorePort(Protocol):
@@ -67,7 +68,7 @@ class ArchiveOrphanAccount:
 
     async def execute(
         self,
-        account_id: int,
+        account_id: UUID,
         *,
         dry_run: bool,
         audit: Any = None,

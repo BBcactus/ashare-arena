@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import date, datetime, time
 from decimal import Decimal
+from uuid import UUID
 
 import pytest
 
@@ -21,6 +22,7 @@ from app.trading.application.orders import (
     place_order,
 )
 from app.trading.application.portfolio import get_order as get_order_uc
+from app.trading.domain.account_rules import ALL_BOARDS, AccountRules
 from app.trading.domain.breaker import CODE_DAILY_LOSS_BREAKER, BreakerStatus
 from app.trading.domain.fill_probability import FillFeatures
 from app.trading.domain.kill_switch import CODE_KILL_SWITCH, KillSwitch
@@ -45,6 +47,12 @@ from app.trading.domain.models import (
     Security,
     T1Roll,
 )
+from tests.identity_fixtures import account_uuid, agent_uuid, principal_uuid
+
+PERSONAL_ACCOUNT_ID = account_uuid(1)
+CONTEST_ACCOUNT_ID = account_uuid(9)
+OWNER_PRINCIPAL_ID = principal_uuid(1)
+TRADING_AGENT_ID = agent_uuid(2)
 
 NOW = datetime(2026, 11, 19, 10, 0, 0, tzinfo=CN_TZ)
 TODAY = date(2026, 11, 19)
@@ -52,8 +60,8 @@ TODAY = date(2026, 11, 19)
 
 class FakeRepo:
     def __init__(self) -> None:
-        self.accounts: dict[int, Account] = {}
-        self.positions: dict[tuple[int, str], Position] = {}
+        self.accounts: dict[UUID, Account] = {}
+        self.positions: dict[tuple[UUID, str], Position] = {}
         self.orders: dict[int, Order] = {}
         self.trades: list = []
         self.breakers: dict[int, object] = {}
@@ -62,24 +70,26 @@ class FakeRepo:
         self.ledger: list = []
         self.audits: list = []
         self.rolls: dict[tuple[int, date], T1Roll] = {}
-        self.bindings: dict[tuple[int, int], AccountBinding] = {}
+        self.bindings: dict[tuple[UUID, UUID], AccountBinding] = {}
         # item 136：agent_id → autoexec_enabled；缺省 None = 假仓储没有这个 agent
         self.agent_autoexec: dict[int, bool] = {}
         # item 111 / S2：agent_id → 角色闸门；缺省 None = 角色缺失/老库，按无闸门处理
         self.role_gates: dict[int, object] = {}
+        # item 275 / S2：agent_id → 主打法 key（打法白名单闸门用）
+        self.playbooks: dict[int, str] = {}
         self.securities = {"600000": Security("600000", "浦发银行", "SH", "main", False, "listed")}
         self._next_order_id = 1
         self.commits = 0
 
     def add_account(self, acc: Account) -> Account:
-        acc.id = acc.id or (max(self.accounts) + 1 if self.accounts else 1)
+        acc.id = acc.id or account_uuid(len(self.accounts) + 1)
         self.accounts[acc.id] = acc
         return acc
 
-    async def get_account(self, account_id: int, *, for_update: bool = False):
+    async def get_account(self, account_id: UUID, *, for_update: bool = False):
         return self.accounts.get(account_id)
 
-    async def get_account_by_principal(self, principal_id: int, *, for_update: bool = False):
+    async def get_account_by_principal(self, principal_id: UUID, *, for_update: bool = False):
         return next((a for a in self.accounts.values() if a.principal_id == principal_id), None)
 
     async def list_accounts(self):
@@ -88,7 +98,7 @@ class FakeRepo:
     async def save_account(self, account: Account) -> None:
         self.accounts[account.id] = account
 
-    async def list_bindings_by_agent(self, agent_id: int, *, active_only: bool = True):
+    async def list_bindings_by_agent(self, agent_id: UUID, *, active_only: bool = True):
         rows = [
             b
             for (aid, _), b in self.bindings.items()
@@ -96,25 +106,28 @@ class FakeRepo:
         ]
         return sorted(rows, key=lambda b: (not b.is_default, -(b.id or 0)))
 
-    async def get_binding(self, agent_id: int, account_id: int, *, active_only: bool = True):
+    async def get_binding(self, agent_id: UUID, account_id: UUID, *, active_only: bool = True):
         binding = self.bindings.get((agent_id, account_id))
         if binding is None or (active_only and binding.revoked_at is not None):
             return None
         return binding
 
-    async def agent_autoexec_enabled(self, agent_id: int) -> bool | None:
+    async def agent_autoexec_enabled(self, agent_id: UUID) -> bool | None:
         return self.agent_autoexec.get(agent_id)
 
-    async def agent_role_gate(self, agent_id: int):
+    async def agent_role_gate(self, agent_id: UUID):
         return self.role_gates.get(agent_id)
+
+    async def agent_playbook_key(self, agent_id: UUID):
+        return self.playbooks.get(agent_id)
 
     async def security(self, code: str):
         return self.securities.get(code)
 
-    async def get_position(self, account_id: int, code: str, *, for_update: bool = False):
+    async def get_position(self, account_id: UUID, code: str, *, for_update: bool = False):
         return self.positions.get((account_id, code))
 
-    async def list_positions(self, account_id: int):
+    async def list_positions(self, account_id: UUID):
         return [p for (aid, _), p in self.positions.items() if aid == account_id and p.qty_total > 0]
 
     async def save_position(self, position: Position) -> None:
@@ -138,7 +151,7 @@ class FakeRepo:
     async def save_order(self, order: Order) -> None:
         self.orders[order.id] = order
 
-    async def list_orders(self, account_id: int, *, statuses=None, limit: int = 100):
+    async def list_orders(self, account_id: UUID, *, statuses=None, limit: int = 100):
         rows = [o for o in self.orders.values() if o.account_id == account_id]
         if statuses:
             rows = [o for o in rows if o.status in statuses]
@@ -155,19 +168,19 @@ class FakeRepo:
         self.trades.append(trade)
         return trade
 
-    async def list_trades(self, account_id: int, limit: int = 100):
+    async def list_trades(self, account_id: UUID, limit: int = 100):
         return [t for t in self.trades if t.account_id == account_id][:limit]
 
     async def add_ledger(self, entry):
         self.ledger.append(entry)
 
-    async def list_ledger(self, account_id: int, limit: int = 100):
+    async def list_ledger(self, account_id: UUID, limit: int = 100):
         return self.ledger[:limit]
 
-    async def try_lock_account(self, account_id: int) -> bool:
+    async def try_lock_account(self, account_id: UUID) -> bool:
         return True
 
-    async def get_roll(self, account_id: int, trade_date: date):
+    async def get_roll(self, account_id: UUID, trade_date: date):
         return self.rolls.get((account_id, trade_date))
 
     async def add_roll(self, roll: T1Roll) -> T1Roll:
@@ -175,7 +188,7 @@ class FakeRepo:
         self.rolls[(roll.account_id, roll.trade_date)] = roll
         return roll
 
-    async def count_orders_since(self, account_id: int, since, *, until=None) -> int:
+    async def count_orders_since(self, account_id: UUID, since, *, until=None) -> int:
         return sum(
             1
             for o in self.orders.values()
@@ -208,7 +221,7 @@ class FakeRepo:
         self.breakers[breaker.id] = breaker
         return breaker
 
-    async def get_breaker(self, account_id: int, day, kind=None):
+    async def get_breaker(self, account_id: UUID, day, kind=None):
         for breaker in self.breakers.values():
             if (
                 breaker.account_id == account_id
@@ -233,7 +246,7 @@ class FakeRepo:
         self.breakers[breaker_id] = cleared  # 假仓储也要真的落库，否则「解除后可再买」测不出来
         return cleared
 
-    async def count_trades(self, account_id: int, trade_date: date, *, side=None) -> int:
+    async def count_trades(self, account_id: UUID, trade_date: date, *, side=None) -> int:
         return sum(
             1
             for t in self.trades
@@ -306,7 +319,7 @@ def _book() -> BookView:
 
 
 def _settings() -> Settings:
-    return Settings(dev_principal_id=1)
+    return Settings(dev_principal_id=OWNER_PRINCIPAL_ID)
 
 
 def _setup(cash: str = "100000.00") -> tuple[FakeRepo, FakeMarket]:
@@ -314,7 +327,7 @@ def _setup(cash: str = "100000.00") -> tuple[FakeRepo, FakeMarket]:
     repo.add_account(
         Account(
             id=None,
-            principal_id=1,
+            principal_id=OWNER_PRINCIPAL_ID,
             initial_capital=Decimal(cash),
             cash=Decimal(cash),
             withdrawable_cash=Decimal(cash),
@@ -337,7 +350,7 @@ async def test_place_buy_freezes_limit_amount_plus_fee_and_cancel_releases():
     est_fee = calc_fee(Side.BUY, Decimal("1000.00")).total
     assert order.status is OrderStatus.SUBMITTED
     assert order.est_fee == est_fee
-    account = repo.accounts[1]
+    account = repo.accounts[PERSONAL_ACCOUNT_ID]
     assert account.frozen_cash == Decimal("1000.00") + est_fee
     assert account.available_cash == Decimal("100000.00") - Decimal("1000.00") - est_fee
     assert repo.audits[-1].result == "success"
@@ -345,15 +358,15 @@ async def test_place_buy_freezes_limit_amount_plus_fee_and_cancel_releases():
 
     await cancel_order(repo, _settings(), order.id, now=NOW)
     assert repo.orders[1].status is OrderStatus.CANCELLED
-    assert repo.accounts[1].frozen_cash == Decimal("0.00")
-    assert repo.accounts[1].available_cash == Decimal("100000.00")
+    assert repo.accounts[PERSONAL_ACCOUNT_ID].frozen_cash == Decimal("0.00")
+    assert repo.accounts[PERSONAL_ACCOUNT_ID].available_cash == Decimal("100000.00")
 
 
 @pytest.mark.asyncio
 async def test_place_sell_freezes_position_qty():
     repo, market = _setup()
-    repo.positions[(1, "600000")] = Position(
-        account_id=1, code="600000", qty_total=500, qty_available=500
+    repo.positions[(PERSONAL_ACCOUNT_ID, "600000")] = Position(
+        account_id=PERSONAL_ACCOUNT_ID, code="600000", qty_total=500, qty_available=500
     )
     await place_order(
         repo,
@@ -362,12 +375,12 @@ async def test_place_sell_freezes_position_qty():
         PlaceOrderCommand(code="600000", side="sell", price=Decimal("10.00"), qty=200),
         now=NOW,
     )
-    position = repo.positions[(1, "600000")]
+    position = repo.positions[(PERSONAL_ACCOUNT_ID, "600000")]
     assert position.frozen_qty == 200
     assert position.sellable_qty == 300
 
     await cancel_order(repo, _settings(), 1, now=NOW)
-    assert repo.positions[(1, "600000")].frozen_qty == 0
+    assert repo.positions[(PERSONAL_ACCOUNT_ID, "600000")].frozen_qty == 0
 
 
 @pytest.mark.asyncio
@@ -383,7 +396,7 @@ async def test_reject_when_cash_insufficient_and_audit_rejected():
         )
     assert exc.value.code == "risk.insufficient_cash"
     assert repo.orders == {}
-    assert repo.accounts[1].frozen_cash == Decimal("0.00")
+    assert repo.accounts[PERSONAL_ACCOUNT_ID].frozen_cash == Decimal("0.00")
     assert repo.audits[-1].result == "rejected"
 
 
@@ -410,7 +423,7 @@ async def test_reject_emits_order_rejected_event_with_scope():
     assert event.payload["reason_code"] == "risk.auto_level.readonly"
     assert event.payload["scope"] == "platform"
     assert event.payload["code"] == "600000"
-    assert event.dedupe_key == f"reject:1:{NOW.isoformat()}:600000"
+    assert event.dedupe_key == f"reject:{PERSONAL_ACCOUNT_ID}:{NOW.isoformat()}:600000"
 
 
 @pytest.mark.asyncio
@@ -430,8 +443,8 @@ async def test_reject_bad_lot():
 @pytest.mark.asyncio
 async def test_reject_t1_sell_of_today_buy():
     repo, market = _setup()
-    repo.positions[(1, "600000")] = Position(
-        account_id=1, code="600000", qty_total=300, qty_available=0
+    repo.positions[(PERSONAL_ACCOUNT_ID, "600000")] = Position(
+        account_id=PERSONAL_ACCOUNT_ID, code="600000", qty_total=300, qty_available=0
     )
     with pytest.raises(Conflict) as exc:
         await place_order(
@@ -455,46 +468,46 @@ async def test_idempotent_place_does_not_double_freeze():
         idempotency_key="abc",
     )
     first = await place_order(repo, market, _settings(), cmd, now=NOW)
-    frozen = repo.accounts[1].frozen_cash
+    frozen = repo.accounts[PERSONAL_ACCOUNT_ID].frozen_cash
     second = await place_order(repo, market, _settings(), cmd, now=NOW)
     assert first.fact["id"] == second.fact["id"]
     assert second.extra["duplicate"] is True
-    assert repo.accounts[1].frozen_cash == frozen
+    assert repo.accounts[PERSONAL_ACCOUNT_ID].frozen_cash == frozen
     assert len(repo.orders) == 1
 
 
 @pytest.mark.asyncio
 async def test_roll_t1_unlocks_once_per_day():
     repo = FakeRepo()
-    repo.add_account(Account(id=None, principal_id=1))
-    repo.positions[(1, "600000")] = Position(
-        account_id=1, code="600000", qty_total=500, qty_available=0
+    repo.add_account(Account(id=None, principal_id=OWNER_PRINCIPAL_ID))
+    repo.positions[(PERSONAL_ACCOUNT_ID, "600000")] = Position(
+        account_id=PERSONAL_ACCOUNT_ID, code="600000", qty_total=500, qty_available=0
     )
     morning = datetime(2026, 11, 19, 9, 20, tzinfo=CN_TZ)
     results = await roll_t1(repo, calendar=None, now=morning, force_session=True)
-    assert results == [{"account_id": 1, "status": "done"}]
-    assert repo.positions[(1, "600000")].qty_available == 500
+    assert results == [{"account_id": PERSONAL_ACCOUNT_ID, "status": "done"}]
+    assert repo.positions[(PERSONAL_ACCOUNT_ID, "600000")].qty_available == 500
     assert await roll_t1(repo, calendar=None, now=morning, force_session=True) == []
 
 
 @pytest.mark.asyncio
 async def test_roll_t1_skips_when_buy_filled_today():
     repo = FakeRepo()
-    repo.add_account(Account(id=None, principal_id=1))
-    repo.positions[(1, "600000")] = Position(
-        account_id=1, code="600000", qty_total=500, qty_available=0
+    repo.add_account(Account(id=None, principal_id=OWNER_PRINCIPAL_ID))
+    repo.positions[(PERSONAL_ACCOUNT_ID, "600000")] = Position(
+        account_id=PERSONAL_ACCOUNT_ID, code="600000", qty_total=500, qty_available=0
     )
 
     class _Trade:
-        account_id = 1
+        account_id = PERSONAL_ACCOUNT_ID
         side = Side.BUY
         traded_at = datetime(2026, 11, 19, 10, 0, tzinfo=CN_TZ)
 
     repo.trades.append(_Trade())
     morning = datetime(2026, 11, 19, 10, 30, tzinfo=CN_TZ)
     results = await roll_t1(repo, calendar=None, now=morning, force_session=True)
-    assert results == [{"account_id": 1, "status": "skipped"}]
-    assert repo.positions[(1, "600000")].qty_available == 0
+    assert results == [{"account_id": PERSONAL_ACCOUNT_ID, "status": "skipped"}]
+    assert repo.positions[(PERSONAL_ACCOUNT_ID, "600000")].qty_available == 0
 
 
 # --------------------------------------------------------------------- mandate 前置风控
@@ -512,13 +525,15 @@ def _sell(qty: int, price: str = "10.00") -> PlaceOrderCommand:
 @pytest.mark.asyncio
 async def test_mandate_position_rejects_and_reports_value():
     repo, market = _setup()
+    repo.accounts[PERSONAL_ACCOUNT_ID].rules = AccountRules(
+        mandate=MandateLimits(max_position_pct=Decimal("0.10"))
+    )
     with pytest.raises(Forbidden) as excinfo:
         await place_order(
             repo,
             market,
             _settings(),
             _buy(2000),  # 20000 / 100000 = 20%
-            mandate=MandateLimits(max_position_pct=Decimal("0.10")),
             now=NOW,
         )
     assert excinfo.value.code == CODE_POSITION
@@ -533,8 +548,8 @@ async def test_mandate_position_rejects_and_reports_value():
 @pytest.mark.asyncio
 async def test_mandate_position_counts_existing_holding():
     repo, market = _setup(cash="90000.00")
-    repo.positions[(1, "600000")] = Position(
-        account_id=1,
+    repo.positions[(PERSONAL_ACCOUNT_ID, "600000")] = Position(
+        account_id=PERSONAL_ACCOUNT_ID,
         code="600000",
         qty_total=1000,
         qty_available=1000,
@@ -545,8 +560,8 @@ async def test_mandate_position_counts_existing_holding():
     await place_order(repo, market, _settings(), _buy(1000), now=NOW)
 
     repo2, market2 = _setup(cash="90000.00")
-    repo2.positions[(1, "600000")] = Position(
-        account_id=1,
+    repo2.positions[(PERSONAL_ACCOUNT_ID, "600000")] = Position(
+        account_id=PERSONAL_ACCOUNT_ID,
         code="600000",
         qty_total=1000,
         qty_available=1000,
@@ -561,8 +576,13 @@ async def test_mandate_position_counts_existing_holding():
 @pytest.mark.asyncio
 async def test_mandate_gross_rejects():
     repo, market = _setup(cash="60000.00")
-    repo.positions[(1, "600000")] = Position(
-        account_id=1,
+    repo.accounts[PERSONAL_ACCOUNT_ID].rules = AccountRules(
+        mandate=MandateLimits(
+            max_position_pct=Decimal("0.60"), max_gross_pct=Decimal("0.50")
+        )
+    )
+    repo.positions[(PERSONAL_ACCOUNT_ID, "600000")] = Position(
+        account_id=PERSONAL_ACCOUNT_ID,
         code="600000",
         qty_total=4000,
         qty_available=4000,
@@ -575,9 +595,6 @@ async def test_mandate_gross_rejects():
             market,
             _settings(),
             _buy(1500),  # 市值 40000 + 15000 = 55%
-            mandate=MandateLimits(
-                max_position_pct=Decimal("0.60"), max_gross_pct=Decimal("0.50")
-            ),
             now=NOW,
         )
     assert excinfo.value.code == CODE_GROSS
@@ -586,7 +603,7 @@ async def test_mandate_gross_rejects():
 @pytest.mark.asyncio
 async def test_mandate_daily_loss_rejects():
     repo, market = _setup(cash="96000.00")
-    account = repo.accounts[1]
+    account = repo.accounts[PERSONAL_ACCOUNT_ID]
     account.day_start_equity = Decimal("100000.00")
     account.day_start_date = TODAY
     with pytest.raises(Forbidden) as excinfo:
@@ -599,7 +616,7 @@ async def test_mandate_daily_loss_rejects():
 async def test_daily_loss_trips_breaker_then_only_sells_pass():
     """§三「触及即熔断」：第一单被 mandate 拒 + 置位；之后买单被熔断拦，卖单放行。"""
     repo, market = _setup(cash="96000.00")
-    account = repo.accounts[1]
+    account = repo.accounts[PERSONAL_ACCOUNT_ID]
     account.day_start_equity = Decimal("100000.00")
     account.day_start_date = TODAY
 
@@ -611,7 +628,7 @@ async def test_daily_loss_trips_breaker_then_only_sells_pass():
         "risk.daily_loss_limit",
         "trading.order_rejected",
     ]
-    assert repo.events[0].payload["account_id"] == 1
+    assert repo.events[0].payload["account_id"] == PERSONAL_ACCOUNT_ID
 
     with pytest.raises(Forbidden) as second:
         await place_order(repo, market, _settings(), _buy(100), now=NOW)
@@ -619,8 +636,8 @@ async def test_daily_loss_trips_breaker_then_only_sells_pass():
     assert second.value.detail["breaker_id"] == 1
 
     # 卖出（平仓）不被熔断挡：需要可卖持仓
-    repo.positions[(1, "600000")] = Position(
-        account_id=1,
+    repo.positions[(PERSONAL_ACCOUNT_ID, "600000")] = Position(
+        account_id=PERSONAL_ACCOUNT_ID,
         code="600000",
         qty_total=500,
         qty_available=500,
@@ -644,8 +661,8 @@ async def test_kill_switch_rejects_both_sides():
     assert buy.value.code == CODE_KILL_SWITCH
     assert buy.value.detail["reason"] == "演练"
 
-    repo.positions[(1, "600000")] = Position(
-        account_id=1,
+    repo.positions[(PERSONAL_ACCOUNT_ID, "600000")] = Position(
+        account_id=PERSONAL_ACCOUNT_ID,
         code="600000",
         qty_total=500,
         qty_available=500,
@@ -664,7 +681,7 @@ async def test_kill_switch_rejects_both_sides():
 async def test_mandate_lazy_baseline_written_on_first_buy():
     repo, market = _setup()
     await place_order(repo, market, _settings(), _buy(100), now=NOW)
-    account = repo.accounts[1]
+    account = repo.accounts[PERSONAL_ACCOUNT_ID]
     assert account.day_start_equity == Decimal("100000.00")
     assert account.day_start_date == TODAY
 
@@ -672,10 +689,11 @@ async def test_mandate_lazy_baseline_written_on_first_buy():
 @pytest.mark.asyncio
 async def test_mandate_trades_rejects_over_limit():
     repo, market = _setup()
-    mandate = MandateLimits(max_trades_per_day=1)
-    await place_order(repo, market, _settings(), _buy(100), mandate=mandate, now=NOW)
+    # item 275：四档上限读账户规则（不再走 agent mandate / Settings）
+    repo.accounts[PERSONAL_ACCOUNT_ID].rules = AccountRules(mandate=MandateLimits(max_trades_per_day=1))
+    await place_order(repo, market, _settings(), _buy(100), now=NOW)
     with pytest.raises(Forbidden) as excinfo:
-        await place_order(repo, market, _settings(), _buy(100), mandate=mandate, now=NOW)
+        await place_order(repo, market, _settings(), _buy(100), now=NOW)
     assert excinfo.value.code == CODE_TRADES
     assert excinfo.value.detail["orders_today"] == "1"
 
@@ -683,8 +701,16 @@ async def test_mandate_trades_rejects_over_limit():
 @pytest.mark.asyncio
 async def test_mandate_never_blocks_sell():
     repo, market = _setup()
-    repo.positions[(1, "600000")] = Position(
-        account_id=1,
+    repo.accounts[PERSONAL_ACCOUNT_ID].rules = AccountRules(
+        mandate=MandateLimits(
+            max_position_pct=Decimal("0.0001"),
+            max_gross_pct=Decimal("0.0001"),
+            max_daily_loss_pct=Decimal("0.0001"),
+            max_trades_per_day=0,
+        )
+    )
+    repo.positions[(PERSONAL_ACCOUNT_ID, "600000")] = Position(
+        account_id=PERSONAL_ACCOUNT_ID,
         code="600000",
         qty_total=500,
         qty_available=500,
@@ -696,23 +722,17 @@ async def test_mandate_never_blocks_sell():
         market,
         _settings(),
         PlaceOrderCommand(code="600000", side="sell", price=Decimal("10.00"), qty=200),
-        mandate=MandateLimits(
-            max_position_pct=Decimal("0.0001"),
-            max_gross_pct=Decimal("0.0001"),
-            max_daily_loss_pct=Decimal("0.0001"),
-            max_trades_per_day=0,
-        ),
         now=NOW,
     )
     assert result.fact["status"] == "submitted"
-    assert repo.positions[(1, "600000")].frozen_qty == 200
+    assert repo.positions[(PERSONAL_ACCOUNT_ID, "600000")].frozen_qty == 200
 
 
 @pytest.mark.asyncio
 async def test_mandate_unpriced_position_fails_closed():
     repo, market = _setup(cash="90000.00")
-    repo.positions[(1, "600000")] = Position(
-        account_id=1,
+    repo.positions[(PERSONAL_ACCOUNT_ID, "600000")] = Position(
+        account_id=PERSONAL_ACCOUNT_ID,
         code="600000",
         qty_total=1000,
         qty_available=1000,
@@ -741,12 +761,13 @@ async def test_auto_level_blocks_order_before_market_lookup() -> None:
     assert not repo.orders
 
 
-async def test_mandate_defaults_used_when_not_passed():
+async def test_mandate_defaults_used_when_not_configured():
+    """账户没配规则时按 `AccountRules.default()`（与 Settings 缺省同值）兜底。"""
     repo, market = _setup()
     with pytest.raises(Forbidden) as excinfo:
         await place_order(repo, market, _settings(), _buy(2500), now=NOW)  # 25% > 默认 20%
     assert excinfo.value.code == CODE_POSITION
-    assert excinfo.value.detail["mandate_value"] == "0.2"
+    assert Decimal(excinfo.value.detail["mandate_value"]) == Decimal("0.20")
 
 
 @pytest.mark.asyncio
@@ -762,7 +783,7 @@ async def test_count_orders_since_counts_all_statuses():
         ]
     ):
         order = Order(
-            account_id=1,
+            account_id=PERSONAL_ACCOUNT_ID,
             code="600000",
             side=Side.BUY,
             price=Decimal("10.00"),
@@ -772,8 +793,8 @@ async def test_count_orders_since_counts_all_statuses():
         )
         repo.orders[index + 1] = order
     today_start = combine_cn(TODAY, time.min)
-    assert await repo.count_orders_since(1, today_start) == 3  # 昨日那笔不算
-    assert await repo.count_orders_since(1, today_start, until=NOW) == 0  # until 是开区间
+    assert await repo.count_orders_since(PERSONAL_ACCOUNT_ID, today_start) == 3  # 昨日那笔不算
+    assert await repo.count_orders_since(PERSONAL_ACCOUNT_ID, today_start, until=NOW) == 0  # until 是开区间
 
 
 # ---------------------------------------------------------------- 日终废单（收盘过期）
@@ -784,7 +805,7 @@ async def test_expire_buy_order_after_close_releases_frozen_cash():
     repo, market = _setup()
     placed = await place_order(repo, market, _settings(), _buy(100), now=NOW)
     order_id = placed.to_dict()["fact"]["id"]
-    account = repo.accounts[1]
+    account = repo.accounts[PERSONAL_ACCOUNT_ID]
     frozen_before = account.frozen_cash
     assert frozen_before > 0
 
@@ -795,8 +816,8 @@ async def test_expire_buy_order_after_close_releases_frozen_cash():
     assert repo.orders[order_id].status is OrderStatus.EXPIRED
     assert repo.orders[order_id].expired_at == after_close
     assert "收盘废单" in repo.orders[order_id].reason
-    assert repo.accounts[1].frozen_cash == Decimal("0.00")
-    assert repo.accounts[1].withdrawable_cash == repo.accounts[1].cash
+    assert repo.accounts[PERSONAL_ACCOUNT_ID].frozen_cash == Decimal("0.00")
+    assert repo.accounts[PERSONAL_ACCOUNT_ID].withdrawable_cash == repo.accounts[PERSONAL_ACCOUNT_ID].cash
     assert repo.audits[-1].action == "expire_order"  # 前面还有一条 place_order
     assert [e.type for e in repo.events] == ["trading.order_expired"]
 
@@ -804,8 +825,8 @@ async def test_expire_buy_order_after_close_releases_frozen_cash():
 async def test_expire_partial_sell_order_releases_frozen_qty():
     """部分成交的卖单作废：只解冻剩余未成交部分，已成交部分不动。"""
     repo, _ = _setup()
-    repo.positions[(1, "600000")] = Position(
-        account_id=1,
+    repo.positions[(PERSONAL_ACCOUNT_ID, "600000")] = Position(
+        account_id=PERSONAL_ACCOUNT_ID,
         code="600000",
         qty_total=1000,
         qty_available=400,
@@ -813,7 +834,7 @@ async def test_expire_partial_sell_order_releases_frozen_qty():
         cost_price=Decimal("10.00"),
     )
     repo.orders[7] = Order(
-        account_id=1,
+        account_id=PERSONAL_ACCOUNT_ID,
         code="600000",
         side=Side.SELL,
         price=Decimal("10.20"),
@@ -830,7 +851,7 @@ async def test_expire_partial_sell_order_releases_frozen_qty():
 
     assert result.fact["expired"] == 1
     assert repo.orders[7].status is OrderStatus.EXPIRED
-    position = repo.positions[(1, "600000")]
+    position = repo.positions[(PERSONAL_ACCOUNT_ID, "600000")]
     assert position.frozen_qty == 0
     assert position.qty_total == 1000  # 持仓数量不变，只是不再被占用
 
@@ -853,7 +874,7 @@ async def test_expire_yesterday_survivor_is_due_any_time():
     """隔夜残留（昨天下的单）不管几点都算到期，重启后能被补作废。"""
     repo, _ = _setup()
     repo.orders[9] = Order(
-        account_id=1,
+        account_id=PERSONAL_ACCOUNT_ID,
         code="600000",
         side=Side.BUY,
         price=Decimal("10.00"),
@@ -878,12 +899,12 @@ async def test_expire_is_idempotent():
     after_close = datetime(2026, 11, 19, 15, 6, tzinfo=CN_TZ)
 
     first = await expire_open_orders(repo, _settings(), now=after_close)
-    cash_after_first = repo.accounts[1].withdrawable_cash
+    cash_after_first = repo.accounts[PERSONAL_ACCOUNT_ID].withdrawable_cash
     second = await expire_open_orders(repo, _settings(), now=after_close)
 
     assert first.fact["expired"] == 1
     assert second.fact["expired"] == 0
-    assert repo.accounts[1].withdrawable_cash == cash_after_first
+    assert repo.accounts[PERSONAL_ACCOUNT_ID].withdrawable_cash == cash_after_first
 
 
 # ------------------------------------------------- 订单归属鉴权（切片 R 批次 2 收尾）
@@ -893,7 +914,7 @@ async def test_expire_is_idempotent():
 
 
 def _bind(
-    repo: FakeRepo, agent_id: int, account_id: int = 1, *, default: bool = True
+    repo: FakeRepo, agent_id: UUID, account_id: UUID = PERSONAL_ACCOUNT_ID, *, default: bool = True
 ) -> None:
     repo.bindings[(agent_id, account_id)] = AccountBinding(
         id=len(repo.bindings) + 1,
@@ -903,7 +924,7 @@ def _bind(
     )
 
 
-async def _buy_as(repo: FakeRepo, market: FakeMarket, agent_id: int) -> Order:
+async def _buy_as(repo: FakeRepo, market: FakeMarket, agent_id: UUID) -> Order:
     result = await place_order(
         repo,
         market,
@@ -915,7 +936,7 @@ async def _buy_as(repo: FakeRepo, market: FakeMarket, agent_id: int) -> Order:
             qty=100,
             agent_id=agent_id,
         ),
-        principal_id=1,
+        principal_id=OWNER_PRINCIPAL_ID,
         now=NOW,
     )
     return repo.orders[result.fact["id"]]
@@ -924,49 +945,49 @@ async def _buy_as(repo: FakeRepo, market: FakeMarket, agent_id: int) -> Order:
 @pytest.mark.asyncio
 async def test_cancel_rejects_without_binding_and_keeps_frozen_cash():
     repo, market = _setup()
-    _bind(repo, 2)
-    order = await _buy_as(repo, market, 2)
-    frozen = repo.accounts[1].frozen_cash
+    _bind(repo, TRADING_AGENT_ID)
+    order = await _buy_as(repo, market, TRADING_AGENT_ID)
+    frozen = repo.accounts[PERSONAL_ACCOUNT_ID].frozen_cash
 
     with pytest.raises(NotFound) as exc:
         await cancel_order(
-            repo, _settings(), order.id, principal_id=1, agent_id=3, now=NOW
+            repo, _settings(), order.id, principal_id=OWNER_PRINCIPAL_ID, agent_id=agent_uuid(3), now=NOW
         )
 
     assert exc.value.code == "order.not_found"
     assert repo.orders[order.id].status is OrderStatus.SUBMITTED
-    assert repo.accounts[1].frozen_cash == frozen
+    assert repo.accounts[PERSONAL_ACCOUNT_ID].frozen_cash == frozen
 
 
 @pytest.mark.asyncio
 async def test_cancel_own_order_records_agent_actor():
     repo, market = _setup()
-    _bind(repo, 2)
-    order = await _buy_as(repo, market, 2)
+    _bind(repo, TRADING_AGENT_ID)
+    order = await _buy_as(repo, market, TRADING_AGENT_ID)
 
-    await cancel_order(repo, _settings(), order.id, principal_id=1, agent_id=2, now=NOW)
+    await cancel_order(repo, _settings(), order.id, principal_id=OWNER_PRINCIPAL_ID, agent_id=TRADING_AGENT_ID, now=NOW)
 
     assert repo.orders[order.id].status is OrderStatus.CANCELLED
     assert repo.audits[-1].action == "cancel_order"
-    assert repo.audits[-1].actor_id == "2"
+    assert repo.audits[-1].actor_id == str(TRADING_AGENT_ID)
 
 
 @pytest.mark.asyncio
 async def test_cancel_with_other_bound_account_is_still_not_found():
     """共享账户下 agent 有多个绑定，但用错 account_id 撤单也不能穿透。"""
     repo, market = _setup()
-    _bind(repo, 2, 1)
-    _bind(repo, 2, 9, default=False)
-    order = await _buy_as(repo, market, 2)
+    _bind(repo, TRADING_AGENT_ID, PERSONAL_ACCOUNT_ID)
+    _bind(repo, TRADING_AGENT_ID, CONTEST_ACCOUNT_ID, default=False)
+    order = await _buy_as(repo, market, TRADING_AGENT_ID)
 
     with pytest.raises(NotFound) as exc:
         await cancel_order(
             repo,
             _settings(),
             order.id,
-            principal_id=1,
-            agent_id=2,
-            account_id=9,
+            principal_id=OWNER_PRINCIPAL_ID,
+            agent_id=TRADING_AGENT_ID,
+            account_id=CONTEST_ACCOUNT_ID,
             now=NOW,
         )
 
@@ -977,43 +998,43 @@ async def test_cancel_with_other_bound_account_is_still_not_found():
 @pytest.mark.asyncio
 async def test_get_order_hides_other_agents_order_but_returns_agent_id():
     repo, market = _setup()
-    _bind(repo, 2)
-    order = await _buy_as(repo, market, 2)
+    _bind(repo, TRADING_AGENT_ID)
+    order = await _buy_as(repo, market, TRADING_AGENT_ID)
 
     with pytest.raises(NotFound) as exc:
         await get_order_uc(
-            repo, _settings(), order.id, principal_id=1, agent_id=3
+            repo, _settings(), order.id, principal_id=OWNER_PRINCIPAL_ID, agent_id=agent_uuid(3)
         )
     assert exc.value.code == "order.not_found"
 
-    result = await get_order_uc(repo, _settings(), order.id, principal_id=1, agent_id=2)
+    result = await get_order_uc(repo, _settings(), order.id, principal_id=OWNER_PRINCIPAL_ID, agent_id=TRADING_AGENT_ID)
     assert result.fact["id"] == order.id
-    assert result.fact["agent_id"] == 2
+    assert result.fact["agent_id"] == TRADING_AGENT_ID
 
 
 @pytest.mark.asyncio
 async def test_get_order_principal_only_path_enforced():
     repo, market = _setup()
-    _bind(repo, 2)
-    order = await _buy_as(repo, market, 2)
+    _bind(repo, TRADING_AGENT_ID)
+    order = await _buy_as(repo, market, TRADING_AGENT_ID)
 
-    own = await get_order_uc(repo, _settings(), order.id, principal_id=1)
+    own = await get_order_uc(repo, _settings(), order.id, principal_id=OWNER_PRINCIPAL_ID)
     assert own.fact["id"] == order.id
 
     with pytest.raises(NotFound):
-        await get_order_uc(repo, _settings(), order.id, principal_id=99)
+        await get_order_uc(repo, _settings(), order.id, principal_id=principal_uuid(99))
 
 
 # ------------------------------------------------- 账户维度（item 159）
 
 
 def _add_contest_account(
-    repo: FakeRepo, cash: str = "100000.00", *, account_id: int = 9
+    repo: FakeRepo, cash: str = "100000.00", *, account_id: UUID = CONTEST_ACCOUNT_ID
 ) -> None:
     repo.add_account(
         Account(
             id=account_id,
-            principal_id=1,
+            principal_id=OWNER_PRINCIPAL_ID,
             initial_capital=Decimal(cash),
             cash=Decimal(cash),
             withdrawable_cash=Decimal(cash),
@@ -1028,14 +1049,14 @@ async def test_default_account_prefers_personal_over_contest():
     """不传 account_id → 默认户是**个人户**，即使比赛户被标成 is_default。"""
     repo, market = _setup()
     _add_contest_account(repo)
-    _bind(repo, 2, 1, default=False)  # 个人户
-    _bind(repo, 2, 9, default=True)  # 比赛户（仓库排序会把它排第一）
+    _bind(repo, TRADING_AGENT_ID, PERSONAL_ACCOUNT_ID, default=False)  # 个人户
+    _bind(repo, TRADING_AGENT_ID, CONTEST_ACCOUNT_ID, default=True)  # 比赛户（仓库排序会把它排第一）
 
-    order = await _buy_as(repo, market, 2)
+    order = await _buy_as(repo, market, TRADING_AGENT_ID)
 
-    assert order.account_id == 1
-    assert repo.accounts[1].frozen_cash > 0
-    assert repo.accounts[9].frozen_cash == Decimal("0.00")
+    assert order.account_id == PERSONAL_ACCOUNT_ID
+    assert repo.accounts[PERSONAL_ACCOUNT_ID].frozen_cash > 0
+    assert repo.accounts[CONTEST_ACCOUNT_ID].frozen_cash == Decimal("0.00")
 
 
 @pytest.mark.asyncio
@@ -1044,22 +1065,22 @@ async def test_default_account_falls_back_to_contest_when_only_contest_bound():
     repo = FakeRepo()
     _add_contest_account(repo)
     market = FakeMarket(_quote())
-    _bind(repo, 2, 9)
+    _bind(repo, TRADING_AGENT_ID, CONTEST_ACCOUNT_ID)
 
     result = await place_order(
         repo,
         market,
         _settings(),
         PlaceOrderCommand(
-            code="600000", side="buy", price=Decimal("10.00"), qty=100, agent_id=2
+            code="600000", side="buy", price=Decimal("10.00"), qty=100, agent_id=TRADING_AGENT_ID
         ),
-        principal_id=1,
+        principal_id=OWNER_PRINCIPAL_ID,
         now=NOW,
     )
 
-    assert result.fact["account_id"] == 9
+    assert result.fact["account_id"] == CONTEST_ACCOUNT_ID
     assert result.fact["source"] == "contest"
-    assert repo.accounts[9].frozen_cash > 0
+    assert repo.accounts[CONTEST_ACCOUNT_ID].frozen_cash > 0
 
 
 @pytest.mark.asyncio
@@ -1067,21 +1088,21 @@ async def test_get_order_with_other_account_id_is_not_found():
     """多账户下用错 account_id 查委托 → 404 `order.not_found`（不暴露单号存在）。"""
     repo, market = _setup()
     _add_contest_account(repo)
-    _bind(repo, 2, 1)
-    _bind(repo, 2, 9, default=False)
-    order = await _buy_as(repo, market, 2)
+    _bind(repo, TRADING_AGENT_ID, PERSONAL_ACCOUNT_ID)
+    _bind(repo, TRADING_AGENT_ID, CONTEST_ACCOUNT_ID, default=False)
+    order = await _buy_as(repo, market, TRADING_AGENT_ID)
 
     with pytest.raises(NotFound) as exc:
         await get_order_uc(
-            repo, _settings(), order.id, principal_id=1, agent_id=2, account_id=9
+            repo, _settings(), order.id, principal_id=OWNER_PRINCIPAL_ID, agent_id=TRADING_AGENT_ID, account_id=CONTEST_ACCOUNT_ID
         )
     assert exc.value.code == "order.not_found"
 
     result = await get_order_uc(
-        repo, _settings(), order.id, principal_id=1, agent_id=2, account_id=1
+        repo, _settings(), order.id, principal_id=OWNER_PRINCIPAL_ID, agent_id=TRADING_AGENT_ID, account_id=PERSONAL_ACCOUNT_ID
     )
-    assert result.fact["account_id"] == 1
-    assert result.fact["account_name"] == repo.accounts[1].name
+    assert result.fact["account_id"] == PERSONAL_ACCOUNT_ID
+    assert result.fact["account_name"] == repo.accounts[PERSONAL_ACCOUNT_ID].name
     assert result.fact["source"] == "personal"
 
 
@@ -1090,7 +1111,7 @@ async def test_place_and_cancel_echo_account_dimension():
     """下单/撤单响应顶层回显 account_name 与 source（嵌套 account 保持原样）。"""
     repo, market = _setup()
     _add_contest_account(repo)
-    _bind(repo, 2, 9)
+    _bind(repo, TRADING_AGENT_ID, CONTEST_ACCOUNT_ID)
 
     result = await place_order(
         repo,
@@ -1101,35 +1122,35 @@ async def test_place_and_cancel_echo_account_dimension():
             side="buy",
             price=Decimal("10.00"),
             qty=100,
-            agent_id=2,
-            account_id=9,
+            agent_id=TRADING_AGENT_ID,
+            account_id=CONTEST_ACCOUNT_ID,
         ),
-        principal_id=1,
+        principal_id=OWNER_PRINCIPAL_ID,
         now=NOW,
     )
 
-    assert result.fact["account_id"] == 9
-    assert result.fact["account_name"] == repo.accounts[9].name
+    assert result.fact["account_id"] == CONTEST_ACCOUNT_ID
+    assert result.fact["account_name"] == repo.accounts[CONTEST_ACCOUNT_ID].name
     assert result.fact["source"] == "contest"
     assert result.fact["account"]["contest_id"] == 1
 
     cancelled = await cancel_order(
-        repo, _settings(), result.fact["id"], principal_id=1, agent_id=2, account_id=9
+        repo, _settings(), result.fact["id"], principal_id=OWNER_PRINCIPAL_ID, agent_id=TRADING_AGENT_ID, account_id=CONTEST_ACCOUNT_ID
     )
-    assert cancelled.fact["account_id"] == 9
+    assert cancelled.fact["account_id"] == CONTEST_ACCOUNT_ID
     assert cancelled.fact["source"] == "contest"
 
 
 @pytest.mark.asyncio
 async def test_revoked_binding_loses_order_access():
     repo, market = _setup()
-    _bind(repo, 2)
-    order = await _buy_as(repo, market, 2)
-    repo.bindings[(2, 1)] = replace(repo.bindings[(2, 1)], revoked_at=NOW)
+    _bind(repo, TRADING_AGENT_ID)
+    order = await _buy_as(repo, market, TRADING_AGENT_ID)
+    repo.bindings[(TRADING_AGENT_ID, PERSONAL_ACCOUNT_ID)] = replace(repo.bindings[(TRADING_AGENT_ID, PERSONAL_ACCOUNT_ID)], revoked_at=NOW)
 
     with pytest.raises(NotFound):
         await cancel_order(
-            repo, _settings(), order.id, principal_id=1, agent_id=2, now=NOW
+            repo, _settings(), order.id, principal_id=OWNER_PRINCIPAL_ID, agent_id=TRADING_AGENT_ID, now=NOW
         )
     assert repo.orders[order.id].status is OrderStatus.SUBMITTED
 
@@ -1141,14 +1162,14 @@ async def test_idempotency_key_cannot_cross_accounts():
     repo.add_account(
         Account(
             id=None,
-            principal_id=1,
+            principal_id=OWNER_PRINCIPAL_ID,
             initial_capital=Decimal("100000.00"),
             cash=Decimal("100000.00"),
             withdrawable_cash=Decimal("100000.00"),
         )
     )
-    _bind(repo, 2, 1)
-    _bind(repo, 3, 2)
+    _bind(repo, TRADING_AGENT_ID, PERSONAL_ACCOUNT_ID)
+    _bind(repo, agent_uuid(3), account_uuid(2))
     key = "shared-key"
 
     first = await place_order(
@@ -1160,10 +1181,10 @@ async def test_idempotency_key_cannot_cross_accounts():
             side="buy",
             price=Decimal("10.00"),
             qty=100,
-            agent_id=2,
+            agent_id=TRADING_AGENT_ID,
             idempotency_key=key,
         ),
-        principal_id=1,
+        principal_id=OWNER_PRINCIPAL_ID,
         now=NOW,
     )
     with pytest.raises(Conflict) as exc:
@@ -1176,10 +1197,10 @@ async def test_idempotency_key_cannot_cross_accounts():
                 side="buy",
                 price=Decimal("10.00"),
                 qty=100,
-                agent_id=3,
+                agent_id=agent_uuid(3),
                 idempotency_key=key,
             ),
-            principal_id=1,
+            principal_id=OWNER_PRINCIPAL_ID,
             now=NOW,
         )
     assert exc.value.code == "order.idempotency_conflict"
@@ -1193,10 +1214,10 @@ async def test_idempotency_key_cannot_cross_accounts():
             side="buy",
             price=Decimal("10.00"),
             qty=100,
-            agent_id=2,
+            agent_id=TRADING_AGENT_ID,
             idempotency_key=key,
         ),
-        principal_id=1,
+        principal_id=OWNER_PRINCIPAL_ID,
         now=NOW,
     )
     assert repeated.fact["id"] == first.fact["id"]
@@ -1206,8 +1227,8 @@ async def test_idempotency_key_cannot_cross_accounts():
 async def test_script_without_identity_keeps_access():
     """内部任务/脚本不带身份：与 resolve_account 的 dev 兜底一致，不额外收紧。"""
     repo, market = _setup()
-    _bind(repo, 2)
-    order = await _buy_as(repo, market, 2)
+    _bind(repo, TRADING_AGENT_ID)
+    order = await _buy_as(repo, market, TRADING_AGENT_ID)
 
     assert await can_access_account(repo, 1) is True
     await cancel_order(repo, _settings(), order.id, now=NOW)
@@ -1221,6 +1242,8 @@ async def test_script_without_identity_keeps_access():
 async def test_place_order_allowed_when_no_price_limit():
     """北交所上市首日无涨跌幅：真实成交价不能按板块比例判越界拒单。"""
     repo, market = _setup()
+    # item 275：板块闸门放进下单路径后，买北交所必须先给账户开通 bse
+    repo.accounts[PERSONAL_ACCOUNT_ID].rules = AccountRules(allowed_boards=ALL_BOARDS)
     repo.securities["920067"] = Security("920067", "某北交所新股", "BJ", "bse", False, "listed")
     market._quote = replace(
         _quote(),
@@ -1246,6 +1269,7 @@ async def test_place_order_allowed_when_no_price_limit():
 async def test_place_order_rejected_when_limits_known_and_price_out_of_range():
     """回归对照：同样的价格，有涨跌幅时仍然按越界拒单。"""
     repo, market = _setup()
+    repo.accounts[PERSONAL_ACCOUNT_ID].rules = AccountRules(allowed_boards=ALL_BOARDS)
     repo.securities["920067"] = Security("920067", "某北交所新股", "BJ", "bse", False, "listed")
     market._quote = replace(
         _quote(),
@@ -1281,7 +1305,7 @@ def _matcher(repo: FakeRepo, market: FakeMarket) -> OrderMatcher:
     return OrderMatcher(
         repo_scope=scope,
         market=market,
-        settings=Settings(dev_principal_id=1, matcher_force_session=True),
+        settings=Settings(dev_principal_id=OWNER_PRINCIPAL_ID, matcher_force_session=True),
     )
 
 
@@ -1293,7 +1317,7 @@ async def _sell_setup(
     account = repo.add_account(
         Account(
             id=None,
-            principal_id=1,
+            principal_id=OWNER_PRINCIPAL_ID,
             initial_capital=Decimal("100000.00"),
             cash=Decimal("0.00"),
             withdrawable_cash=Decimal("0.00"),
@@ -1426,7 +1450,7 @@ async def _limit_up_buy_setup(volume: int = 1_000_000, *, repo=None):
     repo.add_account(
         Account(
             id=None,
-            principal_id=1,
+            principal_id=OWNER_PRINCIPAL_ID,
             initial_capital=Decimal("100000.00"),
             cash=Decimal("100000.00"),
             withdrawable_cash=Decimal("100000.00"),
@@ -1497,8 +1521,8 @@ async def test_limit_up_buy_fills_after_queue_is_consumed():
     assert summary.filled_trades == 1
     (trade,) = repo.trades
     assert trade.price == Decimal("10.00")
-    assert repo.accounts[1].cash < Decimal("91000.00")
-    assert repo.positions[(1, "600000")].qty_total == 1000
+    assert repo.accounts[PERSONAL_ACCOUNT_ID].cash < Decimal("91000.00")
+    assert repo.positions[(PERSONAL_ACCOUNT_ID, "600000")].qty_total == 1000
 
 
 @pytest.mark.asyncio
@@ -1539,7 +1563,7 @@ async def test_queue_disabled_restores_plain_limit_up_skip():
         repo_scope=scope,
         market=FakeMarket(_limit_up_quote(1_000_000), book),
         settings=Settings(
-            dev_principal_id=1, matcher_force_session=True, match_queue_enabled=False
+            dev_principal_id=OWNER_PRINCIPAL_ID, matcher_force_session=True, match_queue_enabled=False
         ),
     )
     summary = MatchSummary()
@@ -1619,7 +1643,7 @@ async def test_fill_probability_switch_off_is_deterministic_queue():
         repo_scope=scope,
         market=FakeMarket(_limit_up_quote(1_000_000), book),
         settings=Settings(
-            dev_principal_id=1,
+            dev_principal_id=OWNER_PRINCIPAL_ID,
             matcher_force_session=True,
             match_fill_probability_enabled=False,
         ),

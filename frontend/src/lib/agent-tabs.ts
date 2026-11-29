@@ -1,27 +1,34 @@
 /**
  * agent 详情页的 tab 结构与 URL 解析（单一来源）。
  *
- * item 126 把内容 tab 从 8 个收到 3 个（概览 / 动态 / 记忆），item 111 加回「任务」，订阅、接入、边界、
- * 危险操作搬进页头齿轮抽屉。TabsTrigger、`?tab=` 白名单、旧链接重定向都从这里
+ * 内容 tab 包含概览、动态、工具、记忆、任务和产出，运行配置放在页头齿轮抽屉。
+ * TabsTrigger、`?tab=` 白名单、旧链接重定向都从这里
  * 生成——别再在页面里手写一份数组，否则又会出现「有按钮、没白名单」的分叉。
  */
 
 export const AGENT_TABS = [
   { value: "overview", label: "概览" },
   { value: "dynamic", label: "动态" },
+  { value: "subscription", label: "订阅" },
+  { value: "tools", label: "工具" },
   { value: "memory", label: "记忆" },
   { value: "tasks", label: "任务" },
+  { value: "outputs", label: "产出" },
 ] as const;
 
 export type AgentTab = (typeof AGENT_TABS)[number]["value"];
 
-/** 「动态」的筛选：一行是一轮唤醒，按这一轮做了什么收窄。 */
+/** 按 docs/event-catalog.md 的事件类型筛选，与 category 维度独立。 */
 export const DYNAMIC_FILTERS = [
   { value: "all", label: "全部" },
-  { value: "notes", label: "有判断" },
-  { value: "actions", label: "有动手" },
-  { value: "scheduled", label: "有排程" },
-  { value: "error", label: "异常" },
+  { value: "human.directive", label: "人工指令" },
+  { value: "market.*", label: "行情事件" },
+  { value: "trading.*", label: "交易事件" },
+  { value: "schedule.*", label: "节律事件" },
+  { value: "agent.*", label: "Agent 自身事件" },
+  { value: "risk.*", label: "风控事件" },
+  { value: "contest.*", label: "比赛事件" },
+  { value: "system.*", label: "系统事件" },
 ] as const;
 
 export type DynamicFilter = (typeof DYNAMIC_FILTERS)[number]["value"];
@@ -40,9 +47,8 @@ export interface LegacyAgentTab {
 const LEGACY_AGENT_TABS: Record<string, LegacyAgentTab> = {
   events: { tab: "dynamic" },
   actions: { tab: "dynamic" },
-  notes: { tab: "dynamic", filter: "notes" },
+  notes: { tab: "dynamic", filter: "all" },
   calendar: { tab: "dynamic", view: "calendar" },
-  subscription: { tab: "overview", openSettings: true },
   manage: { tab: "overview", openSettings: true },
 };
 
@@ -87,5 +93,6 @@ export function resolveDynamicFilter(
   raw: string | null | undefined
 ): DynamicFilter {
   const match = DYNAMIC_FILTERS.find((item) => item.value === raw);
+  // 旧值 notes/actions/scheduled/error 已不在 DYNAMIC_FILTERS，统一回落 all
   return match ? match.value : "all";
 }

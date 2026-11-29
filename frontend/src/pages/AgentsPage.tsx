@@ -1,13 +1,8 @@
+import type { AccountId } from "@/lib/identity-ids";
+import { PageHeader } from "@/components/layout/page-header";
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
-import {
-  Bot,
-  ChevronLeft,
-  ChevronRight,
-  Clock,
-  Pause,
-  Play,
-  Wallet,
-} from "lucide-react";
+import { Bot, ChevronRight, Clock, Pause, Play, Wallet } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { CreateAgentDialog } from "@/components/agent-create-dialog";
@@ -74,13 +69,13 @@ function AgentRow({
   accounts,
 }: {
   agent: MyAgent;
-  accounts: { account_id: number; name: string; equity?: number }[];
+  accounts: { account_id: AccountId; name: string; equity?: number }[];
 }) {
   const equity = accounts.reduce((sum, a) => sum + (a.equity ?? 0), 0);
   return (
     <Link to={`/me/agents/${agent.agent_id}`} className="group block">
       <Card className="transition-colors hover:bg-accent/40">
-        <CardContent className="flex items-center gap-3 p-3 sm:p-4">
+        <CardContent className="flex items-center gap-3">
           <span className="rounded-md bg-muted p-2 text-muted-foreground">
             <Bot className="size-4" />
           </span>
@@ -116,7 +111,7 @@ function AgentRow({
                 aria-label={agent.online ? "listener 在线" : "listener 不在线"}
                 className={cn(
                   "size-1.5 rounded-full",
-                  agent.online ? "bg-[#0aa869]" : "bg-muted-foreground/40",
+                  agent.online ? "bg-down" : "bg-muted-foreground/40",
                 )}
                 title={agent.online ? "listener 在线" : "listener 不在线"}
               />
@@ -149,7 +144,7 @@ function AgentRow({
             </div>
           </div>
           <div
-            className="hidden text-right sm:block"
+            className="hidden text-right tabular-nums sm:block"
             title="绑定账户合计权益"
           >
             <div className="text-sm font-medium tabular-nums">
@@ -175,7 +170,7 @@ export function AgentsPage() {
   const accounts = accountsQuery.data?.items ?? [];
 
   const byAgent = useMemo(() => {
-    const map = new Map<number, typeof accounts>();
+    const map = new Map<string, typeof accounts>();
     for (const account of accounts) {
       if (account.bound_agent_id == null) continue;
       const list = map.get(account.bound_agent_id) ?? [];
@@ -187,27 +182,17 @@ export function AgentsPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Button
-            asChild
-            variant="ghost"
-            size="icon"
-            className="size-8"
-            aria-label="返回我的"
-          >
-            <Link to="/me">
-              <ChevronLeft className="size-4" />
-            </Link>
-          </Button>
-          <div>
-            <h1 className="text-base font-semibold">Agent 管理</h1>
-          </div>
-        </div>
-        <div className="flex items-center gap-1">
-          <CreateAgentDialog />
-        </div>
-      </div>
+      <PageHeader
+        title={<>Agent 管理</>}
+        back={{ to: "/me", label: "返回我的" }}
+        actions={
+          <>
+            <div className="flex items-center gap-1">
+              <CreateAgentDialog />
+            </div>
+          </>
+        }
+      />
 
       <div className="flex flex-wrap items-center gap-1">
         {STATUS_FILTERS.map((item) => (
@@ -232,18 +217,28 @@ export function AgentsPage() {
         </div>
       ) : agentsQuery.error ? (
         <Card>
-          <CardContent className="p-4 text-sm text-destructive">
-            {(agentsQuery.error as Error).message}
+          <CardContent>
+            <ErrorState
+              message={agentsQuery.error?.message}
+              onRetry={() => void agentsQuery.refetch()}
+            />
           </CardContent>
         </Card>
       ) : agents.length === 0 ? (
         <Card>
-          <CardContent className="flex flex-col items-center gap-3 p-8 text-center">
-            <Bot className="size-6 text-muted-foreground" />
-            <p className="text-sm text-muted-foreground">
-              {status === "all" ? "还没有 agent" : "没有符合条件的 agent"}
-            </p>
-            {status === "all" ? <CreateAgentDialog /> : null}
+          <CardContent>
+            <EmptyState
+              message={status === "all" ? "还没有 agent" : "没有符合条件的 agent"}
+              action={
+                status === "all" ? (
+                  <CreateAgentDialog />
+                ) : (
+                  <Button variant="outline" size="sm" onClick={() => setStatus("all")}>
+                    清除筛选
+                  </Button>
+                )
+              }
+            />
           </CardContent>
         </Card>
       ) : (

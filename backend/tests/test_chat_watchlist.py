@@ -47,6 +47,8 @@ from app.shared.events.domain.models import (
 )
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.time import CN_TZ
+from tests.identity_fixtures import agent_uuid
+from tests.support_events import RecordingSubscriptionSkips
 
 NOW = datetime(2026, 11, 20, 10, 0, 0, tzinfo=CN_TZ)
 
@@ -166,6 +168,9 @@ class FakeAgentRepo:
         conditions: list[dict] | None = None,
         on_trigger: WatchOnTrigger | str = WatchOnTrigger.EVERY,
         expires_at: datetime | None = None,
+        add_price=None,
+        add_change_pct=None,
+        add_quote_at: datetime | None = None,
     ) -> WatchItem:
         item = WatchItem(
             id=self._next_watch,
@@ -178,6 +183,9 @@ class FakeAgentRepo:
             conditions=list(conditions or []),
             on_trigger=WatchOnTrigger(str(on_trigger)),
             expires_at=expires_at,
+            add_price=add_price,
+            add_change_pct=add_change_pct,
+            add_quote_at=add_quote_at,
         )
         self._next_watch += 1
         self.watch.append(item)
@@ -224,7 +232,7 @@ class FakeAgentRepo:
         return len(await self.list_watch_items(agent_id=agent_id, source=source))
 
 
-class FakeStore:
+class FakeStore(RecordingSubscriptionSkips):
     """事件端口最小实现：只关心「发出来了」和「投给了谁」。"""
 
     def __init__(self) -> None:
@@ -324,33 +332,33 @@ class FakeConversationRepo:
 async def test_send_directive_persists_and_wakes_only_target() -> None:
     repo = FakeAgentRepo()
     store = FakeStore()
-    store.subscribe(1)
-    store.subscribe(2)
+    store.subscribe(agent_uuid(1))
+    store.subscribe(agent_uuid(2))
 
     fact = await SendDirective(repo, PublishEvent(store)).execute(
-        agent_id=1, content="看下 600000 为什么涨停"
+        agent_id=agent_uuid(1), content="看下 600000 为什么涨停"
     )
 
     assert fact["message"]["role"] == "user"
     assert fact["message"]["content"] == "看下 600000 为什么涨停"
-    assert repo.chat[0].meta["origin"] == "human:1"
+    assert repo.chat[0].meta["origin"] == f"human:{agent_uuid(1)}"
     assert fact["event_id"] == 1
     # 定向投递：只有 agent 1 被唤醒
-    assert store.wakes == [(1, 1)]
-    assert fact["woken_agents"] == [1]
+    assert store.wakes == [(1, agent_uuid(1))]
+    assert fact["woken_agents"] == [agent_uuid(1)]
     assert store.events[0].type == "human.directive"
-    assert store.events[0].payload["target_agent_id"] == 1
+    assert store.events[0].payload["target_agent_id"] == agent_uuid(1)
 
 
 async def test_send_directive_acks_before_listener_claims() -> None:
     """发完立刻有一条 progress：前端 1 秒内必有可见状态，不用本地计时猜。"""
     repo = FakeAgentRepo()
     store = FakeStore()
-    store.subscribe(1)
+    store.subscribe(agent_uuid(1))
     conversations = FakeConversationRepo()
 
     fact = await SendDirective(repo, PublishEvent(store), conversations=conversations).execute(
-        agent_id=1, content="在吗", client_message_id="c-ack"
+        agent_id=agent_uuid(1), content="在吗", client_message_id="c-ack"
     )
 
     assert fact["batch_id"] == "turn-c-ack"
@@ -363,11 +371,11 @@ async def test_send_directive_skips_ack_without_batch() -> None:
     """老入口（`/chat/messages`，不带 client_message_id）没有 batch，写不了回执。"""
     repo = FakeAgentRepo()
     store = FakeStore()
-    store.subscribe(1)
+    store.subscribe(agent_uuid(1))
     conversations = FakeConversationRepo()
 
     await SendDirective(repo, PublishEvent(store), conversations=conversations).execute(
-        agent_id=1, content="老入口"
+        agent_id=agent_uuid(1), content="老入口"
     )
 
     assert conversations.events == []
@@ -377,14 +385,14 @@ async def test_human_directive_coalesces_to_one_pending_wake() -> None:
     """离线连发几条：事件照旧落库（消息不丢），队列里只留一条唤醒（醒来合并成一轮）。"""
     repo = FakeAgentRepo()
     store = FakeStore()
-    store.subscribe(1)
+    store.subscribe(agent_uuid(1))
     case = SendDirective(repo, PublishEvent(store))
 
-    await case.execute(agent_id=1, content="第一条", client_message_id="c-1")
-    second = await case.execute(agent_id=1, content="第二条", client_message_id="c-2")
+    await case.execute(agent_id=agent_uuid(1), content="第一条", client_message_id="c-1")
+    second = await case.execute(agent_id=agent_uuid(1), content="第二条", client_message_id="c-2")
 
     assert [e.payload["content"] for e in store.events] == ["第一条", "第二条"]
-    assert store.wakes == [(1, 1)]
+    assert store.wakes == [(1, agent_uuid(1))]
     assert second["event_id"] == 2
     assert second["woken_agents"] == []
 
@@ -732,7 +740,6 @@ def test_category_of_maps_event_prefixes() -> None:
     assert str(category_of("trading.order_filled")) == "trade"
     assert str(category_of("market.limit_up")) == "market"
     assert str(category_of("risk.stop_loss")) == "risk"
-    assert str(category_of("agent.plan_invalidated")) == "plan"
-    assert str(category_of("agent.note_created")) == "memory"
+    assert str(category_of("agent.agenda_due")) == "plan"
     assert str(category_of("human.directive")) == "system"
     assert str(category_of("")) == "system"

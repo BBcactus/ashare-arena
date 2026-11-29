@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from typing import Any
 
 from app.shared.events.domain.usage import TokenUsage
@@ -50,6 +50,41 @@ EXEMPT_TYPES: frozenset[str] = frozenset(
 )
 #: 前缀豁免：风控全家（止损/止盈/越权/熔断）都是安全链路
 EXEMPT_PREFIXES: tuple[str, ...] = ("risk.",)
+
+
+def _quiet_window(raw: Any) -> tuple[int, int] | None:
+    """`quiet_hours=[start, end]`（上海小时）→ 元组；不合法或空窗口返回 `None`。
+
+    `start == end` 按「不静默」处理（空区间），不是「静默 24 小时」——写反了不该
+    让一个 agent 整天收不到唤醒。
+    """
+    if not isinstance(raw, list | tuple) or len(raw) != 2:
+        return None
+    try:
+        start, end = (int(item) for item in raw)
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= start <= 23 and 0 <= end <= 23) or start == end:
+        return None
+    return start, end
+
+
+def _in_quiet_hours(moment: datetime, window: tuple[int, int]) -> bool:
+    """上海墙上时间是否落在静默窗口里（`[23, 8]` 这种跨零点也算）。"""
+    start, end = window
+    hour = moment.astimezone(CN_TZ).hour
+    if start < end:
+        return start <= hour < end
+    return hour >= start or hour < end
+
+
+def quiet_until(moment: datetime, budget: dict[str, Any]) -> datetime | None:
+    window = _quiet_window(budget.get("quiet_hours"))
+    if window is None or not _in_quiet_hours(moment, window):
+        return None
+    local = moment.astimezone(CN_TZ)
+    end = local.replace(hour=window[1], minute=0, second=0, microsecond=0)
+    return end if end > local else end + timedelta(days=1)
 
 
 def day_start(moment: datetime) -> datetime:

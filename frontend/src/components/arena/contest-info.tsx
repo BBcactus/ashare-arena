@@ -1,4 +1,4 @@
-import { Badge } from "@/components/ui/badge";
+import { Badge, chipClass } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import type { Contest } from "@/lib/competition-types";
@@ -43,7 +43,7 @@ function Metric({ label, value }: { label: string; value: string }) {
 
 function Constraint({ label, value }: { label: string; value: string }) {
   return (
-    <span className="rounded-md border px-2 py-0.5 text-xs text-muted-foreground">
+    <span className={cn("rounded-md border text-muted-foreground", chipClass)}>
       {label} {value}
     </span>
   );
@@ -53,7 +53,7 @@ export function ContestInfo({ contest }: { contest: Contest }) {
   const params = contest.params ?? {};
   return (
     <Card>
-      <CardHeader className="pb-3">
+      <CardHeader>
         <div className="flex flex-wrap items-center gap-2">
           <CardTitle className="text-base">{contest.name}</CardTitle>
           <Badge className={cn(STATUS_CLASS[contest.status])}>
@@ -81,7 +81,7 @@ export function ContestInfo({ contest }: { contest: Contest }) {
           <Metric
             label="奖金分配"
             value={contest.prize_split
-              .map((part) => `${Math.round(part * 100)}%`)
+              .map((part) => formatRatioPct(part, 0, false))
               .join(" / ")}
           />
         </div>

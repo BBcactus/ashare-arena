@@ -150,7 +150,8 @@ def test_step_five_asks_owner_for_init_config() -> None:
     assert "`additional_playbooks`（附加参考清单" in text
     assert f"{BASE}/me/agents/<agent_id>?tab=manage" in text
     assert f"{BASE}/admin/accounts" in text
-    assert "用户端 `/me/accounts` 只能看" in text
+    assert f"{BASE}/me/accounts/<account_id>" in text
+    assert f"{BASE}/mcp/account" in text and "account_rules_update" in text
     assert "subscribe_list" in text and "account_query" in text
 
 
@@ -205,11 +206,11 @@ def test_docs_show_two_agents_can_coexist() -> None:
 
     assert "同一台机器接多个 agent" in text
     # 两个 server 名、两个 key 路径、两套任务/单元名都要出现在同一个文件里
-    assert "arena-agent-3" in text and "arena-agent-4" in text
-    assert "~/.arena-runs/agent-3/api-key" in text
-    assert "~/.arena-runs/agent-4/api-key" in text
-    assert "ArenaAgentListener-3" in text and "ArenaAgentListener-4" in text
-    assert "arena-listener-3.service" in text and "arena-listener-4.service" in text
+    assert "arena-agent-d51d9b8e-4a3b-4733-9f2c-000000000003" in text and "arena-agent-d51d9b8e-4a3b-4733-9f2c-000000000004" in text
+    assert "~/.arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000003/api-key" in text
+    assert "~/.arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000004/api-key" in text
+    assert "ArenaAgentListener-d51d9b8e-4a3b-4733-9f2c-000000000003" in text and "ArenaAgentListener-d51d9b8e-4a3b-4733-9f2c-000000000004" in text
+    assert "arena-listener-d51d9b8e-4a3b-4733-9f2c-000000000003.service" in text and "arena-listener-d51d9b8e-4a3b-4733-9f2c-000000000004.service" in text
     # 追加合并，不整段替换
     assert "追加合并" in text
 
@@ -229,7 +230,7 @@ def test_index_doc_also_covers_multi_agent() -> None:
     text = render_install_index_md(BASE)
 
     assert "同一台机器接多个 agent" in text
-    assert "arena-agent-3" in text and "arena-agent-4" in text
+    assert "arena-agent-d51d9b8e-4a3b-4733-9f2c-000000000003" in text and "arena-agent-d51d9b8e-4a3b-4733-9f2c-000000000004" in text
 
 
 # -- ACP 接入（agent 自己装、自己判断、装不上降级 cli） ---------------------------------

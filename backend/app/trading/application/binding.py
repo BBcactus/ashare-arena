@@ -7,12 +7,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Any
+from uuid import UUID
 
 from app.shared.kernel.errors import Conflict, NotFound
 from app.shared.kernel.time import now_utc
-from app.trading.application.capital import refund_archived_account
+from app.trading.application.capital import announce_capital_change, refund_archived_account
+from app.trading.domain.account_rules import build_account_rules
 from app.trading.domain.models import Account, AccountBinding
 from app.trading.domain.ports import TradingRepository
 
@@ -21,7 +25,7 @@ from app.trading.domain.ports import TradingRepository
 class ListAgentAccounts:
     repo: TradingRepository
 
-    async def execute(self, agent_id: int) -> list[tuple[AccountBinding, Account]]:
+    async def execute(self, agent_id: UUID) -> list[tuple[AccountBinding, Account]]:
         out: list[tuple[AccountBinding, Account]] = []
         for binding in await self.repo.list_bindings_by_agent(agent_id):
             account = await self.repo.get_account(binding.account_id)
@@ -37,10 +41,10 @@ class BindAccount:
     async def execute(
         self,
         *,
-        agent_id: int,
-        account_id: int,
+        agent_id: UUID,
+        account_id: UUID,
         is_default: bool = False,
-        owner_user_id: int | None = None,
+        owner_user_id: UUID | None = None,
         source: str = "user",
         created_by: str = "",
     ) -> tuple[AccountBinding, bool]:
@@ -104,7 +108,7 @@ class BindAccount:
         await self.repo.commit()
         return revived, True
 
-    async def _switch_default(self, agent_id: int, binding: AccountBinding) -> None:
+    async def _switch_default(self, agent_id: UUID, binding: AccountBinding) -> None:
         await self.repo.clear_default_binding(agent_id, except_binding_id=binding.id)
         await self.repo.save_binding(
             AccountBinding(
@@ -124,7 +128,7 @@ class BindAccount:
 class UnbindAccount:
     repo: TradingRepository
 
-    async def execute(self, *, agent_id: int, account_id: int) -> tuple[AccountBinding, int | None]:
+    async def execute(self, *, agent_id: UUID, account_id: UUID) -> tuple[AccountBinding, int | None]:
         """撤销绑定；若撤的是默认，把剩下最新的一个提升为默认（返回它的 account_id）。"""
         binding = await self.repo.get_binding(agent_id, account_id)
         if binding is None:
@@ -172,7 +176,7 @@ class UnbindAccount:
 class SetDefaultAccount:
     repo: TradingRepository
 
-    async def execute(self, *, agent_id: int, account_id: int) -> AccountBinding:
+    async def execute(self, *, agent_id: UUID, account_id: UUID) -> AccountBinding:
         binding = await self.repo.get_binding(agent_id, account_id)
         if binding is None:
             raise NotFound("绑定不存在", code="binding.not_found")
@@ -202,11 +206,14 @@ class CreateAccount:
     async def execute(
         self,
         *,
-        principal_id: int,
+        principal_id: UUID,
         initial_capital: Decimal,
         source: str = "personal",
         name: str = "",
+        rules_spec: Mapping[str, Any] | None = None,
+        role_template: Mapping[str, Any] | None = None,
     ) -> Account:
+        """管理员手工建户。规则同样走「显式 > 角色模板 > 缺省」（item 275 S3）。"""
         if initial_capital <= 0:
             raise Conflict("初始资金必须大于 0", code="account.bad_capital")
         clean_name = (name or "").strip()
@@ -222,6 +229,7 @@ class CreateAccount:
             withdrawable_cash=initial_capital,
             source=source,
             name=clean_name,
+            rules=build_account_rules(explicit=rules_spec, template=role_template),
         )
         account = await self.repo.add_account(account)
         await self.repo.commit()
@@ -234,7 +242,7 @@ class RenameAccount:
 
     MAX_NAME = 32
 
-    async def execute(self, *, account_id: int, name: str) -> Account:
+    async def execute(self, *, account_id: UUID, name: str) -> Account:
         account = await self.repo.get_account(account_id)
         if account is None:
             raise NotFound("账户不存在", code="account.not_found")
@@ -258,7 +266,7 @@ class ArchiveAccount:
 
     repo: TradingRepository
 
-    async def execute(self, *, account_id: int) -> Account:
+    async def execute(self, *, account_id: UUID) -> Account:
         account = await self.repo.get_account(account_id)
         if account is None:
             raise NotFound("账户不存在", code="account.not_found")
@@ -282,6 +290,10 @@ class ArchiveAccount:
         await self.repo.save_account(account)
         # 销户即退钱：可用现金全额退回用户本金池（找不到归属用户则跳过）
         await refund_archived_account(self.repo, account)
+        # 归档是 agent 必须知道的事（§5.8.4：不要再用它下单），钱已退回、余额为 0
+        await announce_capital_change(
+            self.repo, account, kind="account_archived", amount=None, reason="账户已归档"
+        )
         await self.repo.commit()
         return account
 
@@ -292,7 +304,7 @@ class RestoreAccount:
 
     repo: TradingRepository
 
-    async def execute(self, *, account_id: int) -> Account:
+    async def execute(self, *, account_id: UUID) -> Account:
         account = await self.repo.get_account(account_id)
         if account is None:
             raise NotFound("账户不存在", code="account.not_found")
@@ -310,7 +322,7 @@ class DeleteAccount:
 
     repo: TradingRepository
 
-    async def execute(self, *, account_id: int) -> dict[str, int]:
+    async def execute(self, *, account_id: UUID) -> dict[str, int]:
         account = await self.repo.get_account(account_id)
         if account is None:
             raise NotFound("账户不存在", code="account.not_found")

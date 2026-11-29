@@ -9,15 +9,16 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from datetime import datetime
 from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.agent.application.prompt_claim import freeze_prompt_claim
 from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, extract_key
 from app.identity.application.presence import (
@@ -31,6 +32,7 @@ from app.shared.events.application.publish import PublishEvent
 from app.shared.events.application.wake import (
     ClaimWakes,
     CompleteWake,
+    FailWake,
     PeekWakes,
     ReapOrphanWakes,
     ReapStaleClaims,
@@ -47,14 +49,18 @@ from app.shared.events.domain.ports import EventStorePort
 from app.shared.events.domain.timeouts import TaskKind, TimeoutPolicy
 from app.shared.events.domain.turn_batch import turn_batch_for_wake
 from app.shared.events.domain.usage import TokenUsage
+from app.shared.events.infrastructure.batch_delivery import record_results
 from app.shared.events.infrastructure.directory import SqlAccountAudience
+from app.shared.events.infrastructure.models import WakeQueue
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import jsonable
+from app.shared.kernel.schemas import AwareDateTime
 from app.shared.kernel.time import now_utc
+from app.shared.kernel.uuid_values import json_dumps, optional_uuid
 from app.strategy.domain.role_profile import resolve_run_profile
 
 logger = logging.getLogger(__name__)
@@ -88,11 +94,23 @@ class PublishEventBody(BaseModel):
     as_of: datetime | None = None
 
 
-class WakeDoneBody(BaseModel):
-    session_id: str
+class EventReceipt(BaseModel):
+    event_id: int = Field(gt=0)
     outcome: WakeOutcome
+    summary: str = Field("", max_length=1000)
+
+
+class WakeDoneBody(BaseModel):
+    expected_run_id: int | None = Field(None, gt=0)
+    run_id: int | None = Field(None, gt=0)
+    event_results: list[EventReceipt] | None = None
+    finish_attempt: bool = False
+    session_id: str
+    outcome: WakeOutcome | None = None
     summary: str = Field("", max_length=2000)
-    next_at: datetime | None = None
+    #: naive 按上海墙上时间补时区（`AwareDateTime`）：这类「下次唤醒时间」字段迟早要和
+    #: `now` 比较，不能留 naive 在库/下游。
+    next_at: AwareDateTime | None = None
     token_used: int = Field(0, ge=0)
     #: 计量的拆分口径（item 111 / S1）。**都不传 = 未计量**，不是「消耗 0」：
     #: 服务端落 `token_measured=False` 并按每次估算记账（见 `domain/budget.py`）。
@@ -150,6 +168,7 @@ async def publish_event(body: PublishEventBody):
             "dedupe_key": receipt.event.dedupe_key,
             "deduped": not receipt.created,
             "woken_agents": receipt.woken_agents,
+            "batched_agents": receipt.batched_agents,
             "skipped_agents": receipt.skipped_agents,
         }
     )
@@ -161,20 +180,26 @@ async def list_events(
     types: Annotated[list[str] | None, Query(description="事件类型，可多值")] = None,
     subject_type: Annotated[str | None, Query()] = None,
     subject_id: Annotated[str | None, Query()] = None,
+    since: Annotated[datetime | None, Query(description="只要该时间（含）之后的事件")] = None,
+    after_id: Annotated[int | None, Query(ge=1, description="只要 id 大于该值的事件")] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ):
     """读事件流（agent 通道）。
 
     带 agent 身份时只看得到**与自己有关**的事件：别的 agent 的事件（subject 是它 /
-    payload 里点名它）一律不返回。这是投递收敛在「读」侧的对应项——listener 的
-    「最近事件」段正是用这个接口补上下文，不能把别人的事件串进来。
+    payload 里点名它）一律不返回。这是投递收敛在「读」侧的对应项，不能把别人的事件串进来。
+
+    `since` / `after_id` 是增量入口（S4 起 prompt 不再贴最近事件，agent 用它们拉自上次
+    唤醒以来的新增）；两个同时给是交集。
     """
     async with session_scope() as session:
         rows = await SqlEventStore(session).list_events(
             types=types,
             subject_type=subject_type,
             subject_id=subject_id,
+            since=since,
+            after_id=after_id,
             viewer_agent_id=identity.agent.id,
             limit=limit,
             offset=offset,
@@ -247,7 +272,7 @@ async def get_event_detail(
     )
 
 
-def _agent_scope(request: Request, identity, requested: int | None) -> int:
+def _agent_scope(request: Request, identity, requested: UUID | None) -> UUID:
     """带凭证时只认自己（防领他人队列）；dev 无凭证时沿用 query 的 agent_id。
 
     唤醒通道是「谁的 agent 谁来领」，不是管理员通道：凭证 = apikey 或用户 JWT。
@@ -270,7 +295,7 @@ def _awake(identity) -> bool:
 async def stream_events(
     request: Request,
     identity: AgentIdentityDep,
-    agent_id: Annotated[int | None, Query(ge=1, description="订阅唤醒的 agent")] = None,
+    agent_id: Annotated[UUID | None, Query(description="订阅唤醒的 agent")] = None,
 ):
     """SSE 长连接：只是**通知**，不认领（每 2 秒看一眼 queued）。
 
@@ -307,7 +332,7 @@ async def stream_events(
                         "priority": wake.priority,
                         "status": wake.status,
                     }
-                    yield f"event: wake\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                    yield f"event: wake\ndata: {json_dumps(payload)}\n\n"
                 last_ids = ids
                 last_beat = now_utc()
             elif not ids:
@@ -331,7 +356,7 @@ async def stream_events(
 async def _announce_budget_blocked(
     publish: PublishEvent,
     *,
-    agent_id: int | None,
+    agent_id: UUID | None,
     rejected: list[dict],
     limits: BudgetLimits,
 ) -> None:
@@ -342,9 +367,11 @@ async def _announce_budget_blocked(
     同一天反复撞不会刷屏。
     """
     now = now_utc()
-    seen: set[tuple[int, str]] = set()
+    seen: set[tuple[UUID, str]] = set()
     for item in rejected:
-        target = int(item["agent_id"]) if item.get("agent_id") else (agent_id or 0)
+        target = optional_uuid(item.get("agent_id")) or agent_id
+        if target is None:
+            continue
         level = str(item.get("level") or "")
         if (target, level) in seen:
             continue
@@ -372,7 +399,7 @@ async def _announce_budget_blocked(
                     dedupe_key=f"budget.exceeded:{target}:{level}:{day_start(now).date()}",
                     origin="system",
                 ),
-                now=now,
+                now=now, commit=False,
             )
         except InvalidArgument:  # 类型没注册时不该把认领整条链路打挂
             logger.warning("budget.exceeded 未在事件目录登记，跳过知会")
@@ -425,7 +452,7 @@ def run_limits(profile: dict[str, Any] | None, *, cap_seconds: int) -> dict[str,
 async def claim_wakes(
     request: Request,
     identity: AgentIdentityDep,
-    agent_id: Annotated[int | None, Query(ge=1)] = None,
+    agent_id: Annotated[UUID | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
 ):
     """轮询兜底：长连接不可用时，listener 定时来这里取唤醒项。
@@ -446,10 +473,10 @@ async def claim_wakes(
     )
     cap_seconds = policy.cap_for(TaskKind.AGENT_WAKE)
     async with session_scope() as session:
-        store = SqlEventStore(session)
+        store = SqlEventStore(session, event_receipts=request.headers.get("x-arena-event-receipts") == "1")
         catalog = SqlRoleCatalog(session)
         claimer = ClaimWakes(store, limits=limits)
-        claimed = await claimer.execute(limit=limit, agent_id=agent_id)
+        claimed = await claimer.execute(limit=limit, agent_id=agent_id, commit=False)
         # 每个 agent 只查一次角色档案（一次认领里常见的是同一个 agent 的多条唤醒）
         profiles: dict[int, dict[str, Any] | None] = {}
         for wake, _run in claimed:
@@ -505,19 +532,42 @@ async def claim_wakes(
             )
         # 唤醒项带上事件类型与载荷：listener 要用它写 prompt（它不懂业务，只负责转述）
         events = {wake.event_id: await store.get_event(wake.event_id) for wake, _ in claimed}
-        await store.commit()
-
-    items: list[dict[str, Any]] = []
-    for wake, run in claimed:
-        event = events.get(wake.event_id)
-        payload = event.payload if event is not None else {}
-        # 这一轮的 turn batch（顶层字段，与载荷分开）：人工指令自带 `turn-{cmid}`；
-        # 规则唤醒没有用户消息，按 run 主键派生（见 `turn_batch.py`）。
-        # 只走回执，不进 `event_payload`——载荷会原样进 prompt，多一个字段就改了提示词。
-        batch_id = turn_batch_for_wake(run.id, payload)
-        # 这一轮的执行档位（角色 run_profile 下发，item 111 / S3）：一次认领只查一次角色
-        items.append(
-            {
+        news_batches = {
+            wake.id: await store.news_batch_events(wake.id)
+            for wake, _ in claimed
+            if wake.item_receipts or ((trigger := events[wake.event_id]) and trigger.type == "market.news_flash")
+        }
+        items: list[dict[str, Any]] = []
+        for wake, run in claimed:
+            event = events.get(wake.event_id)
+            payload = event.payload if event is not None else {}
+            members = news_batches.get(wake.id)
+            if wake.item_receipts:
+                payload = {
+                    "receipt_run_id": run.id,
+                    "events": [
+                        {"event_id": m.id, "type": m.type, "as_of": jsonable(m.as_of), "data": m.payload}
+                        for m in members or []
+                    ],
+                }
+            elif members:
+                # 集合以认领时已冻结的数据库成员为准；旧 listener 也会原样把 event_payload 交给 CLI。
+                payload = {
+                    "count": len(members),
+                    "events": [
+                        {
+                            **member.payload, "event_id": member.id,
+                            "published_at": jsonable(member.as_of),
+                        }
+                        for member in members
+                    ],
+                }
+            # 这一轮的 turn batch（顶层字段，与载荷分开）：人工指令自带 `turn-{cmid}`；
+            # 规则唤醒没有用户消息，按 run 主键派生（见 `turn_batch.py`）。
+            # 只走回执，不进 `event_payload`——载荷会原样进 prompt，多一个字段就改了提示词。
+            batch_id = turn_batch_for_wake(run.id, payload)
+            # 这一轮的执行档位（角色 run_profile 下发，item 111 / S3）：一次认领只查一次角色
+            item = {
                 **run_limits(profiles.get(wake.agent_id), cap_seconds=cap_seconds),
                 "wake_id": wake.id,
                 "event_id": wake.event_id,
@@ -534,14 +584,19 @@ async def claim_wakes(
                 # 从这一轮开始计，超过 listener 就掐断进程树
                 "token_budget": limits.max_run_tokens,
             }
-        )
+            if wake.item_receipts:
+                item["event_receipts"] = True
+            if request.headers.get("x-arena-prompt-snapshot") == "1":
+                await freeze_prompt_claim(session, item)
+            items.append(item)
+        await store.commit()
     # `rejected` 是加成字段（契约只加不改）：listener 只 log 一行，不当错误
     return api_ok({"items": items, "count": len(items), "rejected": claimer.rejected})
 
 
 @router.get("/wakes")
 async def list_wakes(
-    agent_id: Annotated[int | None, Query(ge=1)] = None,
+    agent_id: Annotated[UUID | None, Query()] = None,
     status: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ):
@@ -578,15 +633,48 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
             run = await SqlEventStore(session).get_run_by_session(body.session_id)
             if run is None or run.agent_id != identity.agent.id:
                 raise Forbidden("这个唤醒会话不属于当前 agent", code="wake.not_owned")
-        fact = await CompleteWake(SqlEventStore(session)).execute(
+        store = SqlEventStore(session)
+        outcome = body.outcome
+        public_summary = None
+        prefix, _, wid = body.session_id.partition(":")
+        wake = (await session.get(WakeQueue, int(wid), with_for_update=True)
+                if prefix == "wake" and wid.isascii() and wid.isdigit() and len(wid) < 19 else None)
+        if body.expected_run_id is not None:
+            current = await store.get_run_by_session(body.session_id)
+            if current is None or current.id != body.expected_run_id:
+                raise Conflict("唤醒已经重新认领", code="wake.run_replaced")
+        if wake and wake.item_receipts:
+            if body.run_id is None:
+                raise InvalidArgument("批次回执须带 Prompt 中的运行编号 run_id")
+            missing, outcome, public_summary = await record_results(
+                session, wake, body.run_id, [r.model_dump() for r in body.event_results or []],
+            )
+            if missing:
+                if body.finish_attempt:
+                    await FailWake(store).execute(
+                        wake_id=wake.id, run_id=body.run_id, reason="缺少逐事件回执",
+                        usage=body.to_usage(), unmeasured_charge=settings.budget_unmeasured_run_tokens,
+                    )
+                return api_ok({"run_closed": False, "pending_event_ids": missing,
+                               "attempt_finished": body.finish_attempt})
+        elif body.event_results is not None or body.run_id is not None:
+            raise InvalidArgument("本轮未使用逐事件回执")
+        if outcome is None:
+            raise InvalidArgument("请提供本轮 outcome")
+        fact = await CompleteWake(store).execute(
             session_id=body.session_id,
-            outcome=body.outcome,
+            outcome=outcome,
             summary=body.summary,
             next_at=body.next_at,
             token_used=body.token_used,
             usage=body.to_usage(),
             unmeasured_charge=settings.budget_unmeasured_run_tokens,
         )
+        if public_summary is not None:
+            fact["public_summary"] = public_summary
+        acknowledged = await store.completed_news_ids(body.session_id, identity.agent.id)
+        if acknowledged:
+            fact["acknowledged_event_ids"] = acknowledged
     return api_ok(fact)
 
 

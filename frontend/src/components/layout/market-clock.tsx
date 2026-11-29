@@ -14,7 +14,7 @@ export function MarketClock() {
   const time = formatBeijingTime(now.toISOString(), { seconds: true });
 
   return (
-    <span className="num text-xs text-muted-foreground tabular-nums" title="北京时间">
+    <span className="text-xs text-muted-foreground tabular-nums" title="北京时间">
       {time}
     </span>
   );

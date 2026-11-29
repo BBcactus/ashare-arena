@@ -17,11 +17,11 @@ from __future__ import annotations
 
 PS1 = r'''<#
   Arena Listener 一键安装（Windows）
-  install : irm __BASE_URL__/api/v1/listener/install.ps1 -OutFile i.ps1; .\i.ps1 -ApiKey zt_xxx -Cli claude -AgentId 3
-  status  : .\i.ps1 -Action status -AgentId 3
-  update  : .\i.ps1 -Action update -AgentId 3
-  uninstall: .\i.ps1 -Action uninstall -AgentId 3
-  timeout : .\i.ps1 -ApiKey zt_xxx -AgentId 3 -RunTimeout 3600   # 单 run 兜底超时（可选）
+  install : irm __BASE_URL__/api/v1/listener/install.ps1 -OutFile i.ps1; .\i.ps1 -ApiKey zt_xxx -Cli claude -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
+  status  : .\i.ps1 -Action status -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
+  update  : .\i.ps1 -Action update -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
+  uninstall: .\i.ps1 -Action uninstall -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
+  timeout : .\i.ps1 -ApiKey zt_xxx -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003 -RunTimeout 3600   # 单 run 兜底超时（可选）
 
   apikey 落盘在 %USERPROFILE%\.arena-runs\agent-<id>\api-key，安装目录按 agent 分开。
   同一台机器接多个 agent 时必须给 -AgentId（或先设 ARENA_AGENT_ID），否则拒绝安装。
@@ -31,7 +31,7 @@ param(
     [string]$Cli = "claude",
     [string]$BaseUrl = "__BASE_URL__",
     [string]$Notes = "",
-    [int]$AgentId = 0,
+    [string]$AgentId = "",
     # 单 run 兜底超时秒数（0 = 未指定）：正常由平台按 agent 角色下发 run_timeout_seconds，
     # 这里只是老平台 / 离线排查时的兜底。900 = 交易档位（与 listener 默认一致）；
     # 研究 / 复盘角色由平台下发 3600–7200，改角色档位不用重装本机。
@@ -61,6 +61,11 @@ function Get-AgentStatus {
     }
 }
 
+function Convert-AgentId([string]$Value) {
+    try { return [guid]::ParseExact($Value, 'D').ToString('D') }
+    catch { throw "agent_id 必须是带连字符的完整 UUID" }
+}
+
 function Installed-AgentIds {
     # 只扫新布局（~/.arena/listener/agent-<id>/install.json）；老布局没有 agent_id，不能猜。
     $ids = @()
@@ -71,7 +76,7 @@ function Installed-AgentIds {
             if (Test-Path $cfg) {
                 try {
                     $data = Get-Content $cfg -Raw | ConvertFrom-Json
-                    if ($data.agent_id) { $ids += [int]$data.agent_id }
+                    if ($data.agent_id) { $ids += Convert-AgentId $data.agent_id }
                 } catch {}
             }
         }
@@ -81,25 +86,19 @@ function Installed-AgentIds {
 
 function Resolve-AgentId {
     # 隔离全靠 id：能从 key / 已装实例推断就推断，推断不唯一就拒绝，绝不退回共享目录。
-    if ($AgentId -gt 0) { return $AgentId }
+    if ($AgentId) { return Convert-AgentId $AgentId }
     if ($ApiKey) {
         try {
             $me = Invoke-RestMethod -Uri "$BaseUrl/api/v1/agent/me" -Headers @{ Authorization = "Bearer $ApiKey" } -TimeoutSec 20 -ErrorAction Stop
-            if ($me.data.agent_id) { return [int]$me.data.agent_id }
+            if ($me.data.agent_id) { return Convert-AgentId $me.data.agent_id }
         } catch {}
     }
-    if ($env:ARENA_AGENT_ID) { return [int]$env:ARENA_AGENT_ID }
+    if ($env:ARENA_AGENT_ID) { return Convert-AgentId $env:ARENA_AGENT_ID }
     $ids = @(Installed-AgentIds)
     if ($ids.Count -eq 1) { return $ids[0] }
     if ($ids.Count -gt 1) {
         throw "本机装了多个 agent 实例（$($ids -join ', ')），请加 -AgentId <id> 指定要操作哪一个"
     }
-    # 老版本脚本给 agent 4 留过 ArenaAgentListener-4；能唯一定位时沿用，但安装仍换到新布局。
-    $tasks = @(Get-ScheduledTask -TaskName "ArenaAgentListener-*" -ErrorAction SilentlyContinue)
-    $fromTask = @($tasks | ForEach-Object {
-        if ($_.TaskName -match '^ArenaAgentListener-(\d+)$') { [int]$Matches[1] }
-    } | Sort-Object -Unique)
-    if ($fromTask.Count -eq 1) { return $fromTask[0] }
     throw "缺少 -AgentId：同一台机器接多个 agent 时无法安全推断。先在平台查到 agent id，再加 -AgentId <id>"
 }
 
@@ -114,8 +113,9 @@ $Launcher    = Join-Path $Root "launch.vbs"
 $LogFile     = Join-Path $Root "listener.log"
 $InstallFile = Join-Path $Root "install.json"
 $TaskName    = "ArenaAgentListener-$AgentId"
-$EnvName     = "ARENA_API_KEY_AGENT_$AgentId"
-$WorkDir     = Join-Path $env:USERPROFILE ".arena-runs\$Slug"
+$EnvName     = "ARENA_API_KEY_AGENT_" + $AgentId.Replace("-", "")
+$WorkRoot    = Join-Path $env:USERPROFILE ".arena-runs"
+$WorkDir     = Join-Path $WorkRoot $Slug
 $KeyFile     = Join-Path $WorkDir "api-key"
 
 function Resolve-ApiKey {
@@ -136,10 +136,9 @@ function Assert-KeyMatchesAgent {
     try {
         $me = Invoke-RestMethod -Uri "$BaseUrl/api/v1/agent/me" -Headers @{ Authorization = "Bearer $ApiKey" } -TimeoutSec 20 -ErrorAction Stop
     } catch {
-        Say "提示：暂时无法校验 apikey 归属（$($_.Exception.Message)），继续安装，靠在线检查兜底" "Yellow"
-        return
+        throw "无法校验 apikey 的 agent UUID，请确认服务器可连接后重试"
     }
-    if ($me.data.agent_id -and [int]$me.data.agent_id -ne $AgentId) {
+    if ((Convert-AgentId $me.data.agent_id) -ne $AgentId) {
         throw "apikey 属于 agent $($me.data.agent_id)，与 -AgentId $AgentId 不一致；拒绝安装，避免两个 agent 互相覆盖"
     }
 }
@@ -175,13 +174,22 @@ function Find-Python {
     throw "没找到 Python 3.10+。装一个再来：https://www.python.org/downloads/"
 }
 
+function Test-CommandLineHasPath([string]$CommandLine, [string]$Path) {
+    # 路径前后必须是分隔符/引号/行尾：`*$Path*` 会让 agent-d51d9b8e-4a3b-4733-9f2c-000000000003 匹配 agent-d51d9b8e-4a3b-4733-9f2c-00000000001e
+    # （前缀关系），把别的 agent 的进程当成自己的——安装时报健康、卸载时误杀。
+    if (-not $CommandLine -or -not $Path) { return $false }
+    $boundary = '(^|[\s"/\\])' + [regex]::Escape($Path) + '($|[\s"/\\])'
+    return [bool]($CommandLine -match $boundary)
+}
+
 function Get-ListenerProcs([string]$Work) {
-    # venv 的 python.exe 只是 launcher，真正跑起来的进程命令行里带的是 --workdir <Work>，
-    # 不含安装根目录，所以要两个特征都认；Root/Work 都带 agent id，不会误伤别的实例。
+    # venv 的 python.exe 只是 launcher，真正跑起来的进程命令行包含该 agent 的 --api-key-file，
+    # 不含安装根目录，所以要两个特征都认；两边都按路径边界匹配，别被 agent-d51d9b8e-4a3b-4733-9f2c-00000000001e 骗到。
     Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
         Where-Object {
             $_.CommandLine -like "*run_listener.py*" -and
-            ($_.CommandLine -like "*$Root*" -or ($Work -and $_.CommandLine -like "*$Work*"))
+            ((Test-CommandLineHasPath $_.CommandLine $Root) -or
+             ($Work -and (Test-CommandLineHasPath $_.CommandLine $Work)))
         }
 }
 
@@ -194,7 +202,7 @@ function Stop-Listener {
     # 先杀守护循环的 cmd.exe（它不在 python 列表里，漏了就一直在旧目录里反复拉起进程），
     # 再杀 python；顺序反了会被循环立刻补一个回来。
     Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -like "*$Root*run.cmd*" } |
+        Where-Object { Test-CommandLineHasPath $_.CommandLine $RunScript } |
         ForEach-Object { taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }
     Get-ListenerProcs -Work $WorkDir | ForEach-Object { taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }
 }
@@ -222,9 +230,28 @@ function Ensure-Venv([string]$Python) {
         & $Python -m venv $Venv
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $cfg)) { throw "创建虚拟环境失败（$Python -m venv）" }
     }
-    Say "安装依赖（httpx）..."
-    & $VenvPy -m pip install --quiet --disable-pip-version-check httpx
-    if ($LASTEXITCODE -ne 0) { throw "pip install httpx 失败" }
+    Say "安装依赖（httpx, tzdata）..."
+    # tzdata 必装：time.py 在 import 时 ZoneInfo("Asia/Shanghai")，Windows 没有系统时区库
+    & $VenvPy -m pip install --quiet --disable-pip-version-check httpx tzdata
+    if ($LASTEXITCODE -ne 0) { throw "pip install httpx tzdata 失败" }
+}
+
+function Assert-PackageImports([string]$PackageDir) {
+    # 0.7.0 的包少了 app/shared/kernel/capabilities.py：进程能起、心跳能发，第一次唤醒
+    # import prompt 才崩——「已连上」根本管不到这种「能启动但 import 失败」。启动前把运行包
+    # 核心模块真 import 一遍，坏了当场回滚，不让用户去翻日志。
+    Say "运行包 import 自检 ..."
+    Push-Location $PackageDir
+    try {
+        $output = & $VenvPy -c "import app.agent.listener.__main__, app.agent.listener.daemon, app.agent.listener.prompt, app.shared.kernel.capabilities" 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
+    if ($code -ne 0) {
+        $output | ForEach-Object { Say "  $_" "Red" }
+        throw "运行包不完整：核心模块 import 失败（退出码 $code）"
+    }
 }
 
 function Write-RunScript {
@@ -249,7 +276,7 @@ function Write-RunScript {
         ")",
         # 每次拉起记一行版本、agent 与目录：更新完还在跑旧版/两个 agent 抢同一个 workdir，日志能直接定位
         "echo [%DATE% %TIME%] listener version %ARENA_VER% agent $AgentId dir %CD% >> `"$LogFile`"",
-        "`"$VenvPy`" run_listener.py --base-url $BaseUrl --cli $Cli --api-key-file `"$KeyFile`" --agent-id $AgentId$notesArg --run-timeout $RunTimeout --workdir `"$WorkDir`" >> `"$LogFile`" 2>&1",
+        "`"$VenvPy`" run_listener.py --base-url $BaseUrl --cli $Cli --api-key-file `"$KeyFile`" --agent-id $AgentId$notesArg --run-timeout $RunTimeout --workdir `"$WorkRoot`" >> `"$LogFile`" 2>&1",
         "set RC=%ERRORLEVEL%",
         "if `"%RC%`"==`"0`" goto :done",
         "if `"%RC%`==`"2`" goto :done",
@@ -283,7 +310,7 @@ function Wait-Online([int]$Seconds = 60, [string]$Expect = "") {
     while ((Get-Date) -lt $deadline) {
         $status = Get-AgentStatus
         if ($status -and $status.data -and $status.data.online -and
-            [int]$status.data.agent_id -eq $AgentId -and
+            [string]$status.data.agent_id -eq $AgentId -and
             (-not $Expect -or $status.data.listener_version -eq $Expect)) { return $status.data }
         Start-Sleep -Seconds 3
     }
@@ -320,6 +347,9 @@ function Invoke-Install([bool]$IsUpdate) {
     Section "依赖"
     Ensure-Venv $python
 
+    Section "自检"
+    Assert-PackageImports $pkg
+
     Section "自启"
     Stop-Listener
     New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
@@ -344,6 +374,14 @@ function Invoke-Install([bool]$IsUpdate) {
     if (-not $status) {
         Stop-Listener
         Say "没连上服务端。日志：$LogFile" "Red"
+        if (Test-Path $LogFile) { Get-Content $LogFile -Tail 20 }
+        throw "安装失败（已回滚）"
+    }
+    # 心跳先于崩溃也会满足 Wait-Online（在线状态有 90 秒 TTL，0.7.0 正是这样骗过安装器）：
+    # 再确认一次进程真的还活着。
+    if (@(Get-ListenerProcs -Work $WorkDir).Count -eq 0) {
+        Stop-Listener
+        Say "进程起来后立刻退出了。日志：$LogFile" "Red"
         if (Test-Path $LogFile) { Get-Content $LogFile -Tail 20 }
         throw "安装失败（已回滚）"
     }
@@ -435,17 +473,17 @@ switch ($Action) {
 
 SH = r'''#!/bin/sh
 # Arena Listener 一键安装（macOS / Linux）
-#   install : curl -fsSL __BASE_URL__/api/v1/listener/install.sh | sh -s -- --api-key zt_xxx --cli claude --agent-id 3
-#   status  : sh install.sh --action status --agent-id 3
-#   update  : sh install.sh --action update --agent-id 3
-#   timeout : sh install.sh --api-key zt_xxx --agent-id 3 --run-timeout 3600   # 单 run 兜底超时（可选）
+#   install : curl -fsSL __BASE_URL__/api/v1/listener/install.sh | sh -s -- --api-key zt_xxx --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
+#   status  : sh install.sh --action status --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
+#   update  : sh install.sh --action update --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
+#   timeout : sh install.sh --api-key zt_xxx --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --run-timeout 3600   # 单 run 兜底超时（可选）
 #
 # apikey 落盘在 ~/.arena-runs/agent-<id>/api-key（0600）；安装目录、systemd 单元都带 agent id。
 # 同一台机器接多个 agent 时必须给 --agent-id（或先设 ARENA_AGENT_ID），否则拒绝安装。
 set -eu
 
 API_KEY="${ARENA_API_KEY:-}"
-AGENT_ID="${ARENA_AGENT_ID:-0}"
+AGENT_ID="${ARENA_AGENT_ID:-}"
 CLI="claude"
 BASE_URL="__BASE_URL__"
 NOTES=""
@@ -485,22 +523,35 @@ remote_version() {
   curl -fsSL "$BASE_URL/api/v1/listener/version" | sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' | head -1
 }
 
+json_agent_id() {
+  "$PYTHON" -c 'import json, sys, uuid
+try:
+    payload = json.load(sys.stdin)
+    value = payload.get("data", payload)["agent_id"]
+    parsed = uuid.UUID(value)
+    if str(parsed) != value.lower():
+        raise ValueError
+    print(parsed)
+except (AttributeError, KeyError, TypeError, ValueError):
+    sys.exit(1)'
+}
+
 installed_agent_ids() {
   # 只扫新布局；老布局（共享目录）没有 agent_id，不能猜。
   for cfg in "$HOME"/.arena/listener/agent-*/install.json; do
     [ -f "$cfg" ] || continue
-    sed -n 's/.*"agent_id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$cfg" | head -1
+    json_agent_id < "$cfg" || true
   done | sort -u
 }
 
 resolve_agent_id() {
   case "$AGENT_ID" in
-    ''|0) ;;
+    '') ;;
     *) printf '%s\n' "$AGENT_ID"; return 0 ;;
   esac
   if [ -n "$API_KEY" ]; then
     detected=$(curl -fsSL -H "Authorization: Bearer $API_KEY" "$BASE_URL/api/v1/agent/me" 2>/dev/null \
-      | sed -n 's/.*"agent_id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -1)
+      | json_agent_id)
     if [ -n "$detected" ]; then printf '%s\n' "$detected"; return 0; fi
   fi
   ids=$(installed_agent_ids)
@@ -514,7 +565,17 @@ resolve_agent_id() {
   return 2
 }
 
+PYTHON="$(find_python)"
 AGENT_ID="$(resolve_agent_id)"
+AGENT_ID=$("$PYTHON" -c 'import sys, uuid
+value = sys.argv[1].lower()
+try:
+    parsed = str(uuid.UUID(value))
+    if parsed != value:
+        raise ValueError
+except ValueError:
+    sys.exit("agent_id 必须是带连字符的完整 UUID")
+print(parsed)' "$AGENT_ID")
 SLUG="agent-$AGENT_ID"
 ROOT="$HOME/.arena/listener/$SLUG"
 PKG_ROOT="$ROOT/pkg"
@@ -522,7 +583,8 @@ VENV="$ROOT/venv"
 RUN_SCRIPT="$ROOT/run.sh"
 LOG_FILE="$ROOT/listener.log"
 INSTALL_FILE="$ROOT/install.json"
-WORK_DIR="$HOME/.arena-runs/$SLUG"
+WORK_ROOT="$HOME/.arena-runs"
+WORK_DIR="$WORK_ROOT/$SLUG"
 KEY_FILE="$WORK_DIR/api-key"
 UNIT_DIR="$HOME/.config/systemd/user"
 UNIT_NAME="arena-listener-$AGENT_ID.service"
@@ -539,7 +601,7 @@ resolve_api_key() {
   fi
   if [ -z "$API_KEY" ]; then
     # 兼容旧安装：按 agent 的变量优先，其次老的全局 ARENA_API_KEY
-    for name in "ARENA_API_KEY_AGENT_$AGENT_ID" ARENA_API_KEY; do
+    for name in "ARENA_API_KEY_AGENT_$(printf %s "$AGENT_ID" | tr -d -)" ARENA_API_KEY; do
       eval "value=\${$name:-}"
       if [ -n "$value" ]; then API_KEY="$value"; break; fi
     done
@@ -553,8 +615,8 @@ resolve_api_key() {
 verify_key_matches_agent() {
   [ -n "$API_KEY" ] || return 0
   actual=$(curl -fsSL -H "Authorization: Bearer $API_KEY" "$BASE_URL/api/v1/agent/me" 2>/dev/null \
-    | sed -n 's/.*"agent_id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -1)
-  [ -n "$actual" ] || return 0
+    | json_agent_id)
+  [ -n "$actual" ] || { echo "服务端没有返回 agent UUID" >&2; exit 2; }
   if [ "$actual" != "$AGENT_ID" ]; then
     echo "apikey 属于 agent $actual，与 --agent-id $AGENT_ID 不一致；拒绝安装，避免两个 agent 互相覆盖" >&2
     exit 2
@@ -569,13 +631,17 @@ write_key_file() {
     chmod 600 "$KEY_FILE" )
 }
 
+listener_pid_pattern() {
+  printf '%s' "run_listener.py .*--agent-id \"?$AGENT_ID([ \"']|$)"
+}
+
 stop_listener() {
   if command -v systemctl >/dev/null 2>&1; then
     systemctl --user stop "$UNIT_NAME" 2>/dev/null || true
     systemctl --user disable "$UNIT_NAME" 2>/dev/null || true
   fi
-  # 只杀本 agent 的进程：按 --workdir 精确匹配，老脚本的 `pkill -f run_listener.py` 会误杀同机别的 agent
-  pkill -f "run_listener.py .*--workdir $WORK_DIR" 2>/dev/null || true
+  # 只杀本 agent 的进程：老脚本的 `pkill -f run_listener.py` 会误杀同机别的 agent
+  pkill -f "$(listener_pid_pattern)" 2>/dev/null || true
   sleep 1
 }
 
@@ -597,8 +663,26 @@ install_package() {
 ensure_venv() {
   python="$1"
   [ -x "$VENV/bin/python" ] || { say "创建独立环境 ..."; "$python" -m venv "$VENV"; }
-  say "安装依赖（httpx）..."
-  "$VENV/bin/python" -m pip install --quiet --disable-pip-version-check httpx
+  say "安装依赖（httpx, tzdata）..."
+  # tzdata 必装：time.py 在 import 时 ZoneInfo("Asia/Shanghai")，Windows 没有系统时区库
+  "$VENV/bin/python" -m pip install --quiet --disable-pip-version-check httpx tzdata
+}
+
+assert_package_imports() {
+  # 0.7.0 的包少了 app/shared/kernel/capabilities.py：进程能起、心跳能发，第一次唤醒
+  # import prompt 才崩。启动前真 import 一遍，坏了当场回滚。
+  package_dir="$1"
+  say "运行包 import 自检 ..."
+  if ! ( cd "$package_dir" && "$VENV/bin/python" -c \
+      "import app.agent.listener.__main__, app.agent.listener.daemon, app.agent.listener.prompt, app.shared.kernel.capabilities" ); then
+    say "运行包不完整：核心模块 import 失败" "Red"
+    exit 1
+  fi
+}
+
+listener_alive() {
+  command -v pgrep >/dev/null 2>&1 || return 0
+  pgrep -f "$(listener_pid_pattern)" >/dev/null 2>&1
 }
 
 write_run_script() {
@@ -616,7 +700,7 @@ if [ ! -f "\$KEY_FILE" ]; then
   exit 77
 fi
 cd "$ROOT" || exit 1
-exec "$VENV/bin/python" run_listener.py --base-url "$BASE_URL" --cli "$CLI" --api-key-file "\$KEY_FILE" --agent-id "$AGENT_ID"$notes_arg --run-timeout "$RUN_TIMEOUT" --workdir "$WORK_DIR" >> "$LOG_FILE" 2>&1
+exec "$VENV/bin/python" run_listener.py --base-url "$BASE_URL" --cli "$CLI" --api-key-file "\$KEY_FILE" --agent-id "$AGENT_ID"$notes_arg --run-timeout "$RUN_TIMEOUT" --workdir "$WORK_ROOT" >> "$LOG_FILE" 2>&1
 EOF
   chmod 700 "$RUN_SCRIPT"
 }
@@ -626,7 +710,7 @@ wait_online() {
   while [ "$i" -lt 20 ]; do
     response=$(curl -fsSL -H "Authorization: Bearer $API_KEY" "$BASE_URL/api/v1/listener/status" 2>/dev/null) || response=""
     if printf '%s' "$response" | grep -q '"online": *true' && \
-       printf '%s' "$response" | grep -q "\"agent_id\": *$AGENT_ID[,}]"; then
+       [ "$(printf '%s' "$response" | json_agent_id)" = "$AGENT_ID" ]; then
       return 0
     fi
     sleep 3; i=$((i + 1))
@@ -645,8 +729,10 @@ do_install() {
   fi
   RUN_TIMEOUT="${RUN_TIMEOUT:-900}"
   say "单 run 兜底超时: ${RUN_TIMEOUT}s"
-  section "运行包"; install_package "$(remote_version)"
+  pkg_version="$(remote_version)"
+  section "运行包"; install_package "$pkg_version"
   section "依赖"; ensure_venv "$python"
+  section "自检"; assert_package_imports "$PKG_ROOT/$pkg_version"
   section "自启"
   write_key_file
   mkdir -p "$WORK_DIR"; stop_listener; write_run_script
@@ -675,9 +761,14 @@ EOF
   fi
   section "验证"
   if wait_online; then
+    if ! listener_alive; then
+      stop_listener
+      say "进程起来后立刻退出了，已回滚。日志：$LOG_FILE" "Red"; tail -20 "$LOG_FILE" 2>/dev/null || true
+      exit 1
+    fi
     say "已连上服务端（agent $AGENT_ID）"
-    printf '{"version":"%s","cli":"%s","base_url":"%s","agent_id":%s,"workdir":"%s","key_file":"%s","unit_name":"%s","run_timeout":%s,"installed_at":"%s"}\n' \
-      "$(remote_version)" "$CLI" "$BASE_URL" "$AGENT_ID" "$WORK_DIR" "$KEY_FILE" "$UNIT_NAME" "$RUN_TIMEOUT" "$(date -u +%FT%TZ)" > "$INSTALL_FILE"
+    printf '{"version":"%s","cli":"%s","base_url":"%s","agent_id":"%s","workdir":"%s","key_file":"%s","unit_name":"%s","run_timeout":%s,"installed_at":"%s"}\n' \
+      "$pkg_version" "$CLI" "$BASE_URL" "$AGENT_ID" "$WORK_DIR" "$KEY_FILE" "$UNIT_NAME" "$RUN_TIMEOUT" "$(date -u +%FT%TZ)" > "$INSTALL_FILE"
   else
     stop_listener
     say "没连上服务端，已回滚。日志：$LOG_FILE"; tail -20 "$LOG_FILE" 2>/dev/null || true

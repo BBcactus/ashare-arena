@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
@@ -22,6 +23,7 @@ from app.trading.api.binding_routes import (
     _account_payload,
     _container,
     _owned_account,
+    role_template_of,
 )
 from app.trading.application.capital import (
     AllocateCapital,
@@ -43,6 +45,11 @@ router = APIRouter(
 class OpenAccountBody(BaseModel):
     name: str = Field("", max_length=32, description="账户显示名，留空自动取「账户 #id」")
     amount: Decimal = Field(..., gt=0, description="从本金池分配给该账户的金额")
+    role_name: str | None = Field(
+        None,
+        max_length=64,
+        description="角色模板名；给了就从 role.mandate 回填四档/打法/禁买（item 275）",
+    )
 
 
 class AmountBody(BaseModel):
@@ -59,7 +66,7 @@ class DepositBody(BaseModel):
         max_length=64,
         description="幂等键；也接受 `Idempotency-Key` 头，头优先",
     )
-    principal_id: int | None = Field(
+    principal_id: UUID | None = Field(
         None,
         description="只做越权断言：与登录身份不一致回 403，正常调用不要传",
     )
@@ -85,7 +92,7 @@ def _pool_payload(pool, active_accounts: int, deposit_limits=None) -> dict[str, 
     return payload
 
 
-async def _deposit_limits(repo, principal_id: int) -> dict[str, float]:
+async def _deposit_limits(repo, principal_id: UUID) -> dict[str, float]:
     """模拟入账额度（单次 / 每日 / 今日已用 / 今日剩余），供前端输入框提示。"""
     per_request = Decimal(str(settings.capital_deposit_max_per_request))
     per_day = Decimal(str(settings.capital_deposit_daily_limit))
@@ -199,7 +206,16 @@ async def my_deposit_capital(user: UserDep, request: Request, body: DepositBody)
       （`duplicate=true`），不会加两次；
     - 身份只认用户 JWT：apikey（agent）一律 403；body 里的 `principal_id`
       与登录身份不一致一律 403（只做越权断言，不参与取身份）。
+
+    item 281 起**默认停用**（`CAPITAL_DEPOSIT_ENABLED=False`）：本金池不允许用户主动
+    加钱，一律 403 `capital.deposit_disabled`；路由与用例保留，便于以后接 admin 申请流
+    或恢复自助入账（改配置即可，不用改代码）。
     """
+    if not settings.capital_deposit_enabled:
+        raise Forbidden(
+            "模拟入账已停用：本金池额度固定，不再支持自行加钱",
+            code="capital.deposit_disabled",
+        )
     if body.principal_id is not None and body.principal_id != user.principal_id:
         raise Forbidden("只能给自己的本金池模拟入账", code="capital.not_owner")
     idempotency_key = (
@@ -278,13 +294,14 @@ async def my_open_account(user: UserDep, request: Request, body: OpenAccountBody
             principal_id=user.principal_id,
             name=body.name,
             amount=body.amount,
+            role_template=await role_template_of(repo.session, body.role_name),
         )
     return api_ok(_account_payload(account, bound_agent_ids=[]))
 
 
 @router.post("/my/accounts/{account_id}/allocate")
 async def my_allocate_capital(
-    user: UserDep, request: Request, account_id: int, body: AmountBody
+    user: UserDep, request: Request, account_id: UUID, body: AmountBody
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -302,7 +319,7 @@ async def my_allocate_capital(
 
 @router.post("/my/accounts/{account_id}/withdraw")
 async def my_withdraw_capital(
-    user: UserDep, request: Request, account_id: int, body: AmountBody
+    user: UserDep, request: Request, account_id: UUID, body: AmountBody
 ):
     container = _container(request)
     async with container.repo_scope() as repo:

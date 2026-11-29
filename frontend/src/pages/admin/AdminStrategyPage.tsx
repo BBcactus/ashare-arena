@@ -1,4 +1,8 @@
+import type { AgentId } from "@/lib/identity-ids";
+import { PageHeader } from "@/components/layout/page-header";
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useEffect, useState } from "react";
+import { Plus } from "lucide-react";
 import {
   useMutation,
   useQueries,
@@ -8,7 +12,7 @@ import {
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -230,7 +234,7 @@ function Attribution({
   agentId,
 }: {
   source: StrategySource;
-  agentId: number | null | undefined;
+  agentId: AgentId | null | undefined;
 }) {
   return (
     <div className="flex items-center gap-1.5">
@@ -239,7 +243,7 @@ function Attribution({
       </Badge>
       <span
         className={cn(
-          "num text-xs tabular-nums",
+          "text-xs tabular-nums",
           source === "agent" ? "font-medium text-up" : "text-muted-foreground"
         )}
       >
@@ -710,7 +714,7 @@ export function AdminStrategyPage() {
       <div className="space-y-1.5">
         <Label>允许打法</Label>
         {playbookItems.length === 0 ? (
-          <p className="text-xs text-muted-foreground">还没有打法</p>
+          <EmptyState message="还没有打法" />
         ) : (
           <div className="flex flex-wrap gap-1">
             {playbookItems.map((playbook) => {
@@ -864,6 +868,7 @@ export function AdminStrategyPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="策略管理" />
       <Tabs defaultValue="roles" className="space-y-4">
         <TabsList>
           <TabsTrigger value="roles">角色</TabsTrigger>
@@ -872,12 +877,13 @@ export function AdminStrategyPage() {
 
         <TabsContent value="roles">
           <Card>
-            <CardHeader className="flex-row items-center justify-between space-y-0">
+            <CardHeaderRow>
               <CardTitle>角色</CardTitle>
               <Button size="sm" onClick={openRoleCreate}>
+                <Plus />
                 新建角色
               </Button>
-            </CardHeader>
+            </CardHeaderRow>
             <CardContent>
               {roles.isPending ? (
                 <div className="space-y-2">
@@ -886,20 +892,9 @@ export function AdminStrategyPage() {
                   ))}
                 </div>
               ) : roles.isError ? (
-                <div className="flex flex-col items-center gap-3 py-8 text-sm text-destructive">
-                  <span>{(roles.error as Error).message}</span>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => void roles.refetch()}
-                  >
-                    重试
-                  </Button>
-                </div>
+                <ErrorState message={roles.error.message} onRetry={() => void roles.refetch()} />
               ) : roleItems.length === 0 ? (
-                <p className="py-8 text-center text-sm text-muted-foreground">
-                  还没有角色
-                </p>
+                <EmptyState message="还没有角色" />
               ) : (
                 <Table>
                   <TableHeader>
@@ -912,7 +907,7 @@ export function AdminStrategyPage() {
                       <TableHead>风格 / 周期</TableHead>
                       <TableHead>来源</TableHead>
                       <TableHead>状态</TableHead>
-                      <TableHead className="text-right">操作</TableHead>
+                      <TableHead className="text-right tabular-nums">操作</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -965,7 +960,7 @@ export function AdminStrategyPage() {
                             {STATUS_LABEL[role.status] ?? role.status}
                           </Badge>
                         </TableCell>
-                        <TableCell className="text-right">
+                        <TableCell className="text-right tabular-nums">
                           <div className="flex flex-wrap justify-end gap-1">
                             <Button
                               size="sm"
@@ -998,9 +993,7 @@ export function AdminStrategyPage() {
                 <p className="pt-2 text-xs text-muted-foreground">{notice}</p>
               ) : null}
               {removeRole.isError ? (
-                <p className="pt-2 text-sm text-destructive">
-                  {(removeRole.error as Error).message}
-                </p>
+                <p className="text-sm text-destructive">{removeRole.error.message}</p>
               ) : null}
             </CardContent>
           </Card>
@@ -1008,12 +1001,13 @@ export function AdminStrategyPage() {
 
         <TabsContent value="playbooks">
           <Card>
-            <CardHeader className="flex-row items-center justify-between space-y-0">
+            <CardHeaderRow>
               <CardTitle>打法</CardTitle>
               <Button size="sm" onClick={openPlaybookCreate}>
+                <Plus />
                 新建打法
               </Button>
-            </CardHeader>
+            </CardHeaderRow>
             <CardContent>
               {playbooks.isPending ? (
                 <div className="space-y-2">
@@ -1022,43 +1016,32 @@ export function AdminStrategyPage() {
                   ))}
                 </div>
               ) : playbooks.isError ? (
-                <div className="flex flex-col items-center gap-3 py-8 text-sm text-destructive">
-                  <span>{(playbooks.error as Error).message}</span>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => void playbooks.refetch()}
-                  >
-                    重试
-                  </Button>
-                </div>
+                <ErrorState message={playbooks.error.message} onRetry={() => void playbooks.refetch()} />
               ) : playbookItems.length === 0 ? (
-                <p className="py-8 text-center text-sm text-muted-foreground">
-                  还没有打法
-                </p>
+                <EmptyState message="还没有打法" />
               ) : (
                 <Table>
                   <TableHeader>
                     <TableRow>
                       <TableHead>key</TableHead>
                       <TableHead>名称</TableHead>
-                      <TableHead className="text-right">版本</TableHead>
+                      <TableHead className="text-right tabular-nums">版本</TableHead>
                       <TableHead>说明</TableHead>
                       <TableHead>来源</TableHead>
                       <TableHead>状态</TableHead>
-                      <TableHead className="text-right">操作</TableHead>
+                      <TableHead className="text-right tabular-nums">操作</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {playbookItems.map((playbook) => (
                       <TableRow key={playbook.key}>
-                        <TableCell className="num text-xs text-muted-foreground">
+                        <TableCell className="tabular-nums text-xs text-muted-foreground">
                           {playbook.key}
                         </TableCell>
                         <TableCell className="text-sm font-medium">
                           {playbook.name}
                         </TableCell>
-                        <TableCell className="num text-right text-xs tabular-nums">
+                        <TableCell className="text-right text-xs tabular-nums">
                           v{playbook.version}
                         </TableCell>
                         <TableCell className="max-w-[280px] truncate text-xs text-muted-foreground">
@@ -1079,7 +1062,7 @@ export function AdminStrategyPage() {
                             {STATUS_LABEL[playbook.status] ?? playbook.status}
                           </Badge>
                         </TableCell>
-                        <TableCell className="text-right">
+                        <TableCell className="text-right tabular-nums">
                           <Button
                             size="sm"
                             variant="ghost"
@@ -1170,9 +1153,7 @@ export function AdminStrategyPage() {
             </DialogDescription>
           </DialogHeader>
           {removeRole.isError ? (
-            <p className="text-sm text-destructive">
-              {(removeRole.error as Error).message}
-            </p>
+            <p className="text-sm text-destructive">{removeRole.error.message}</p>
           ) : null}
           <DialogFooter>
             <Button variant="outline" onClick={() => setRoleDeleteTarget(null)}>

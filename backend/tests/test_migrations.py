@@ -109,13 +109,78 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261236_driftalign01"], heads
+    assert heads == ["20261251_run_prompt_snapshot"], heads
+    assert revisions["20261251_run_prompt_snapshot"] == "20261250_identity_uuid"
+    assert revisions["20261250_identity_uuid"] == "20261249_event_receipts"
+
+
+def test_prompt_subscriptions_sits_on_agent_capabilities() -> None:
+    """item 273 S2：回填两条默认订阅（只追加 jsonb 数组元素，不动表结构）。"""
+    revisions, _ = _chain()
+    assert revisions["20261245_promptsub01"] == "20261244_agentcaps01"
+
+
+def test_event_catalog_cleanup_sits_on_prompt_subscriptions() -> None:
+    """item 288 片1：事件目录收敛，从存量订阅剔掉 9 个死事件（纯 UPDATE，不加列）。"""
+    revisions, _ = _chain()
+    assert revisions["20261246_catclean01"] == "20261245_promptsub01"
+    assert revisions["20261247_subscription_skips"] == "20261246_catclean01"
+    assert revisions["20261248_news_batch"] == "20261247_subscription_skips"
+    assert revisions["20261249_event_receipts"] == "20261248_news_batch"
+
+
+def test_account_rules_sits_on_sector_flow_tick() -> None:
+    """item 275 S1：capital_account 加账户级规则 7 列，挂在链尾（water01 之后，只加列）。"""
+    revisions, _ = _chain()
+    assert revisions["20261243_rules01"] == "20261242_water01"
+
+
+def test_agent_capabilities_override_sits_on_account_rules() -> None:
+    """item 274 片5：agent 加能力覆盖列，挂在链尾（rules01 之后，只加一列）。"""
+    revisions, _ = _chain()
+    assert revisions["20261244_agentcaps01"] == "20261243_rules01"
+
+
+def test_context_session_id_sits_on_watch_price() -> None:
+    """item 243 S1b：run_prompt 加 context_session_id，挂在链尾（只加列 + 索引）。"""
+    revisions, _ = _chain()
+    assert revisions["20261238_ctxsession01"] == "20261237_watchprice01"
+
+
+def test_memory_file_sits_on_context_session() -> None:
+    """item 243 S4：新表 agent_memory_file，接在 context_session 之后（只加表）。"""
+    revisions, _ = _chain()
+    assert revisions["20261239_memfile01"] == "20261238_ctxsession01"
+
+
+def test_agent_output_sits_on_memory_file() -> None:
+    """item 243 S5：新表 agent_output，接在 memfile 之后（只加表）。"""
+    revisions, _ = _chain()
+    assert revisions["20261240_output01"] == "20261239_memfile01"
+
+
+def test_proactive_glance_sits_on_agent_output() -> None:
+    """item 265：订阅回填（无 DDL），挂在链尾（agent_output 之后）。"""
+    revisions, _ = _chain()
+    assert revisions["20261241_glance01"] == "20261240_output01"
+
+
+def test_sector_flow_tick_sits_on_proactive_glance() -> None:
+    """item 270：盘中逐只资金流快照表 sector_flow_tick，挂在链尾（glance01 之后，只加表）。"""
+    revisions, _ = _chain()
+    assert revisions["20261242_water01"] == "20261241_glance01"
 
 
 def test_channel_skill_version_sits_on_agent_task() -> None:
     """item 199：bridge_channel 加 skill_version，挂在 agent_task 之后（只加列，不改历史迁移）。"""
     revisions, _ = _chain()
     assert revisions["20261230_skillver01"] == "20261229_agent_task"
+
+
+def test_watch_item_add_price_sits_on_driftalign() -> None:
+    """自选创建时快照三列：接在 20261236_driftalign01 之后（只加列，不改历史迁移）。"""
+    revisions, _ = _chain()
+    assert revisions["20261237_watchprice01"] == "20261236_driftalign01"
 
 
 def test_acp_reuse_sits_on_skill_version() -> None:

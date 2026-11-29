@@ -20,24 +20,37 @@ from contextlib import asynccontextmanager
 from datetime import time, timedelta
 
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app.agent.api.admin_agent_routes import router as admin_agent_router
+from app.agent.api.admin_context_routes import router as admin_context_router
 from app.agent.api.admin_prompt_routes import router as admin_prompt_router
 from app.agent.api.calendar_routes import router as calendar_router
 from app.agent.api.listener_routes import router as listener_router
 from app.agent.api.mcp_http import McpPathMiddleware
+from app.agent.api.mcp_http import account_app as account_mcp_app
 from app.agent.api.mcp_http import app as mcp_app
 from app.agent.api.mcp_http import lifespan as mcp_lifespan
 from app.agent.api.rooms_routes import router as rooms_router
 from app.agent.api.routes import router as agent_router
 from app.agent.api.tasks_routes import router as tasks_router
+from app.agent.application.context_cleanup import PurgeAgentContext
 from app.agent.application.wake import AgendaDispatcher, ExpirePlans
 from app.agent.application.watch_evaluator import EvaluateWatches
+from app.agent.infrastructure.context_cleanup_repository import (
+    SqlContextCleanupRepository,
+)
+from app.agent.infrastructure.local_tools import ensure_local_tools_entry
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.agent.infrastructure.watch_quotes import MarketWatchQuoteAdapter
+from app.agent.infrastructure.watch_subjects import (
+    MarketWatchBreadthAdapter,
+    MarketWatchIndexAdapter,
+)
+from app.agent.infrastructure.web_gate import ensure_web_entry
 from app.analysis.api.routes import router as analysis_router
 from app.analysis.application.scoring import RefreshCandidates
 from app.analysis.infrastructure.repository import (
@@ -58,6 +71,7 @@ from app.identity.api.routes import router as identity_router
 from app.identity.api.user_routes import router as user_router
 from app.identity.application.admin_auth import AdminAuthPolicy, ensure_bootstrap_admin
 from app.identity.application.listener_watch import WatchListeners
+from app.identity.application.proactive_glance import ProactiveGlance
 from app.identity.infrastructure.admin_repository import SqlAdminRepository
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.marketdata.api.routes import router as market_router
@@ -65,7 +79,9 @@ from app.marketdata.application.collect_auction import CollectAuction
 from app.marketdata.application.collect_daily_kline import KLINE_TASK_BUDGET_SECONDS
 from app.marketdata.application.collect_news import CollectNews
 from app.marketdata.application.collect_snapshot import CollectQuoteSnapshot
+from app.marketdata.application.market_feed import publish_market_slot
 from app.marketdata.application.purge_market_intraday import PurgeMarketIntraday
+from app.marketdata.application.purge_sector_flow_ticks import PurgeSectorFlowTicks
 from app.marketdata.application.sync_daily_tables import SyncMarketIntraday
 from app.marketdata.domain.snapshot import (
     SCOPE_ACTIVE,
@@ -73,6 +89,7 @@ from app.marketdata.domain.snapshot import (
     SCOPE_POSITION,
     SCOPE_WATCH,
 )
+from app.marketdata.domain.trading_days import is_trading_day
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.marketdata.infrastructure.quote_snapshot_repository import (
     SqlQuoteSnapshotRepository,
@@ -92,11 +109,13 @@ from app.shared.audit.context import (
 from app.shared.events.api.admin_events_routes import router as admin_events_router
 from app.shared.events.api.routes import router as events_router
 from app.shared.events.api.subscription_routes import router as subscription_router
+from app.shared.events.application.publish import PublishEvent
 from app.shared.events.application.wake import (
     ReapOrphanWakes,
     ReapStaleClaims,
     ReapTimeouts,
 )
+from app.shared.events.domain.market_feed import session_window, slot_due
 from app.shared.events.domain.timeouts import TaskKind, TimeoutPolicy
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
@@ -203,6 +222,20 @@ async def lifespan(app: FastAPI):
             await seed_presets(session)
     except Exception:  # 迁移还没跑时表不存在，不能让整个后台起不来
         logger.exception("strategy 预设种子写入失败（检查是否已跑 alembic upgrade head）")
+    # 本地工具总闸（item 242）：补一行默认值（放行），让配置中心页面能看到并一键关闭。
+    # 已有行（管理员改过）不动；ON CONFLICT DO NOTHING 幂等，多 worker 同起也安全。
+    try:
+        async with session_scope() as session:
+            await ensure_local_tools_entry(session)
+    except Exception:  # 数据库未起 / 迁移没跑：按代码默认（放行）跑，别拖垮后台启动
+        logger.warning("本地工具开关默认行写入失败，按默认值（放行）运行", exc_info=True)
+    # 出网总闸（S3）：补一行默认值（关闭）。关闭时本机读写/命令照常，只断 WebSearch /
+    # WebFetch / codex web_search；管理员在配置中心打开后下一轮唤醒生效。
+    try:
+        async with session_scope() as session:
+            await ensure_web_entry(session)
+    except Exception:  # 同上：按代码默认（关闭）跑，别拖垮后台启动
+        logger.warning("出网开关默认行写入失败，按默认值（关闭）运行", exc_info=True)
     marketdata = MarketDataContainer(settings)
     await marketdata.start()
     app.state.marketdata = marketdata
@@ -273,6 +306,8 @@ async def lifespan(app: FastAPI):
                     SqlAgentRepository(session),
                     MarketWatchQuoteAdapter(marketdata.quote_port),
                     SqlEventStore(session),
+                    indexes=MarketWatchIndexAdapter(marketdata.get_index_snapshot),
+                    breadth=MarketWatchBreadthAdapter(marketdata.get_market_breadth),
                 ).execute()
             ).to_payload()
 
@@ -282,6 +317,30 @@ async def lifespan(app: FastAPI):
     if settings.watch_eval_enabled:
         scheduler.add_interval_job(
             "watch-evaluate", settings.watch_eval_interval_seconds, _evaluate_watches
+        )
+
+    # 随机主动唤醒（item 265）：非静默时段对每个在册 agent 抽签，抽中就投
+    # `agent.proactive_glance`（P2）叫它「主动看盘」。与 watch-evaluate 同一套
+    # interval job：窗口、概率、日上限、静默全在服务端，agent 只能退订/设 quiet_hours 关掉。
+    async def _proactive_glance() -> dict:
+        async with session_scope() as session:
+            # 计数与发布共用一个 store/session：`find_events` 读当日已用次数，
+            # `PublishEvent` 的 append/enqueue 都落在这个事务里，结尾由 `agents.commit()` 提交。
+            store = SqlEventStore(session)
+            return await ProactiveGlance(
+                SqlIdentityRepository(session),
+                store,
+                PublishEvent(store),  # agent.* 带 payload.agent_id → 不需要 audience
+                salt=settings.proactive_glance_salt,
+                interval_seconds=settings.proactive_glance_interval_seconds,
+                mean_interval_minutes=settings.proactive_glance_mean_interval_minutes,
+            ).execute()
+
+    if settings.proactive_glance_enabled:
+        scheduler.add_interval_job(
+            "proactive-glance",
+            settings.proactive_glance_interval_seconds,
+            _proactive_glance,
         )
 
     # 执行端失联巡检（item 204）：心跳停超阈值 → `system.listener_lost`（P1）喊 owner。
@@ -321,6 +380,36 @@ async def lifespan(app: FastAPI):
             ).to_dict()
 
     scheduler.add_daily_job("intraday-purge", time(16, 35), _purge_intraday)
+
+    # 盘中逐只资金流快照（item 270）：2 分钟一拍、一天约 67 万行，只留最近几天；
+    # 排在 intraday-purge 之后，避开收盘采集与对拍（15:45）。
+    async def _purge_sector_flow_ticks() -> dict:
+        async with session_scope() as session:
+            return (
+                await PurgeSectorFlowTicks(
+                    SqlSyncRepository(session),
+                    retention_days=settings.sector_flow_tick_retention_days,
+                ).execute()
+            ).to_dict()
+
+    scheduler.add_daily_job("sector-flow-tick-purge", time(16, 36), _purge_sector_flow_ticks)
+
+    # Agent 上下文保留期（item 243 S5）：run_prompt 正文与 tool_result 大字段超期后
+    # 置空/截断，元数据全留；**不删行**。排在凌晨 04:10，避开采集与盘中。
+    # `AGENT_CONTEXT_CLEANUP_DRY_RUN` 默认 true：只统计命中行数并写审计，不改数据。
+    async def _purge_agent_context() -> dict:
+        async with session_scope() as session:
+            return (
+                await PurgeAgentContext(
+                    SqlContextCleanupRepository(session),
+                    retention_days=settings.agent_context_retention_days,
+                    batch_size=settings.agent_context_cleanup_batch_size,
+                    dry_run=settings.agent_context_cleanup_dry_run,
+                    tool_result_max_bytes=settings.agent_context_tool_result_max_bytes,
+                ).execute()
+            ).to_dict()
+
+    scheduler.add_daily_job("agent-context-cleanup", time(4, 10), _purge_agent_context)
 
     await scheduler.start()
     app.state.scheduler = scheduler
@@ -447,15 +536,41 @@ async def lifespan(app: FastAPI):
             "quote-snapshot", settings.snapshot_interval_seconds, _collect_snapshot
         )
 
-    # 资讯周期采集：三源并发拉最新一页，24×7 每 20 分钟一次（去重靠 news 主键）
+    # 资讯周期采集：三源并发拉最新一页，按 news 主键去重，新增事件进入各订阅者的汇总窗口。
+    last_market_slot = None
+
+    async def _market_feed() -> dict:
+        nonlocal last_market_slot
+        now = now_cn()
+        slot = now.replace(second=0, microsecond=0)
+        if last_market_slot == slot:
+            return {"skipped": "same_minute"}
+        async with session_scope() as session:
+            count = await publish_market_slot(marketdata, SqlEventStore(session), now)
+        last_market_slot = slot
+        return {"published": count}
+
+    scheduler.add_interval_job(
+        "market-minute", 10.0, _market_feed,
+        due=lambda moment: slot_due(moment, 1) and is_trading_day(moment.date())
+        and last_market_slot != moment.replace(second=0, microsecond=0),
+    )
+
     async def _collect_news() -> dict:
+        now = now_cn()
+        feed_open = session_window(now) is not None and is_trading_day(now.date())
         async with session_scope() as session:
             return (
                 await CollectNews(
                     marketdata.news_sources,
                     SqlSyncRepository(session),
                     page_size=settings.news_page_size,
-                ).execute()
+                    market_feed_open=feed_open,
+                    # 资讯落库后逐条发 market.news_flash（item 271）：只落库不发事件，
+                    # 订阅了该事件的 agent 永远收不到资讯推送。
+                    events=SqlEventStore(session),
+                    wake_cooldown_seconds=int(settings.news_wake_cooldown_seconds),
+                ).execute(now=now)
             ).to_payload()
 
     if settings.news_enabled:
@@ -604,7 +719,7 @@ async def _audit_client_middleware(request: Request, call_next):
 async def domain_error_handler(request: Request, exc: DomainError) -> JSONResponse:
     """领域异常统一转 `{code,message,data}`；code 用默认 HTTP 状态码。"""
     logger.warning("domain error %s: %s", exc.code, exc.message)
-    return JSONResponse(status_code=exc.http_status, content=api_error(exc))
+    return JSONResponse(status_code=exc.http_status, content=jsonable_encoder(api_error(exc)))
 
 
 @app.exception_handler(Exception)
@@ -635,6 +750,7 @@ app.include_router(admin_user_router)
 app.include_router(admin_admin_router)
 app.include_router(admin_agent_router)
 app.include_router(admin_prompt_router)
+app.include_router(admin_context_router)
 app.include_router(agent_router)
 app.include_router(calendar_router)
 app.include_router(rooms_router)
@@ -664,6 +780,7 @@ app.include_router(notification_router)
 # 后台通知通道（全站检索/统计/发测试消息/通道状态），见 docs/admin-console.md §3.4
 app.include_router(admin_notification_router)
 # 远程 MCP（Streamable HTTP）：https://host/mcp，接入方无需本地代码
+app.mount("/mcp/account", account_mcp_app)
 app.mount("/mcp", mcp_app)
 
 

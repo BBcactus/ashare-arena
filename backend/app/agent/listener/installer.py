@@ -15,10 +15,10 @@
 
 用法::
 
-    python -m app.agent.listener.installer check   --cli claude --agent-id 3
-    python -m app.agent.listener.installer install --cli claude --agent-id 3 --api-key zt_xxx
-    python -m app.agent.listener.installer status  --agent-id 3
-    python -m app.agent.listener.installer uninstall --agent-id 3
+    python -m app.agent.listener.installer check   --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
+    python -m app.agent.listener.installer install --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --api-key zt_xxx
+    python -m app.agent.listener.installer status  --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
+    python -m app.agent.listener.installer uninstall --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
 """
 from __future__ import annotations
 
@@ -62,8 +62,11 @@ from app.agent.listener.usage import CLI_CODEX
 from app.agent.listener.win_console import decode_console, run_win
 from app.shared.kernel.agent_naming import (
     LEGACY_TASK_NAME,
+    agent_slug,
+    canonical_agent_id,
     env_var_name,
     installer_home_for,
+    mcp_server_name,
     task_name,
     unit_name,
     workdir_for,
@@ -96,7 +99,7 @@ class InstallSpec:
     cli: str = "claude"
     base_url: str = "http://127.0.0.1:8700"
     api_key: str = ""
-    agent_id: int = 0
+    agent_id: str | None = None
     notes: Path | None = None
     workdir: Path | None = None
     python: str = field(default_factory=lambda: sys.executable)
@@ -165,7 +168,7 @@ class InstallSpec:
     @property
     def resolved_workdir(self) -> Path:
         if self.workdir is not None:
-            return self.workdir.expanduser()
+            return self.workdir.expanduser().resolve() / agent_slug(self.agent_id)
         return workdir_for(self.agent_id)
 
     @property
@@ -230,7 +233,7 @@ class InstallSpec:
             "--cli",
             self.cli,
             "--workdir",
-            str(self.resolved_workdir),
+            str(self.resolved_workdir.parent),
             "--api-key-file",
             str(self.key_path),
         ]
@@ -315,8 +318,11 @@ def check_credentials(spec: InstallSpec, *, timeout: float = 8.0) -> Check:
     if response.status_code != 200:
         return Check("credentials", False, f"{url} 返回 HTTP {response.status_code}")
     data = response.json().get("data") or {}
-    agent_id = data.get("agent_id")
-    if spec.agent_id and agent_id and int(agent_id) != spec.agent_id:
+    try:
+        agent_id = canonical_agent_id(data.get("agent_id"))
+    except ValueError as exc:
+        return Check("credentials", False, str(exc))
+    if spec.agent_id and agent_id != spec.agent_id:
         return Check(
             "credentials",
             False,
@@ -612,7 +618,7 @@ def _xml_escape(value: object) -> str:
 def render_task_xml(spec: InstallSpec, *, start_boundary: str = "") -> str:
     """计划任务 XML（`schtasks /Create /XML` 的输入）。
 
-    与原来那条 `/SC ONLOGON /RL LIMITED` 命令语义逐项对齐（导出 agent-3 的 XML 核对过）：
+    与原来那条 `/SC ONLOGON /RL LIMITED` 命令语义逐项对齐（导出 agent-d51d9b8e-4a3b-4733-9f2c-000000000003 的 XML 核对过）：
     `LogonType=InteractiveToken`（登录才跑）、`LeastPrivilege`（LIMITED）、
     `MultipleInstancesPolicy=IgnoreNew`（`/F` 重建 + 同名只跑一个）、
     `DisallowStartIfOnBatteries` / `StopIfGoingOnBatteries` 保持 schtasks 默认值。
@@ -741,7 +747,7 @@ def codex_config_snippet(spec: InstallSpec) -> str:
                 "url": item["url"],
                 "headers_hint": [f"{h['name']}: {h['value']}" for h in item.get("headers", [])],
             }
-            for item in arena_mcp_servers(spec.base_url)
+            for item in arena_mcp_servers(spec.base_url, name=mcp_server_name(spec.agent_id))
         ]
     return render_codex_toml_snippet(
         servers,  # type: ignore[arg-type]
@@ -1025,14 +1031,14 @@ def _wait_connected(
 # ---------------------------------------------------------------- 用例
 
 
-def _resolve_agent_id(spec: InstallSpec, *, timeout: float = 8.0) -> tuple[int, str]:
+def _resolve_agent_id(spec: InstallSpec, *, timeout: float = 8.0) -> tuple[str | None, str]:
     """没传 `--agent-id` 时用 key 向服务端问一次：隔离全靠 id，绝不退到共享的 agent-default。"""
     if spec.agent_id:
         return spec.agent_id, ""
     if not spec.api_key:
-        return 0, (
+        return None, (
             "缺少 --agent-id 和 apikey。先加 --agent-id <id>"
-            f"（或设 {env_var_name('<id>')}），否则两个 agent 会共用同一份配置"
+            f"（或设 {env_var_name(None)}），否则两个 agent 会共用同一份配置"
         )
     url = f"{spec.base_url.rstrip('/')}/api/v1/agent/me"
     try:
@@ -1040,13 +1046,16 @@ def _resolve_agent_id(spec: InstallSpec, *, timeout: float = 8.0) -> tuple[int, 
             url, headers={"authorization": f"Bearer {spec.api_key}"}, timeout=timeout
         )
     except httpx.HTTPError as exc:
-        return 0, f"无法从 {url} 确认 agent_id（{exc.__class__.__name__}）；请显式传 --agent-id"
+        return None, f"无法从 {url} 确认 agent_id（{exc.__class__.__name__}）；请显式传 --agent-id"
     if response.status_code != 200:
-        return 0, f"无法从 {url} 确认 agent_id（HTTP {response.status_code}）；请显式传 --agent-id"
+        return None, f"无法从 {url} 确认 agent_id（HTTP {response.status_code}）；请显式传 --agent-id"
     agent_id = (response.json().get("data") or {}).get("agent_id")
     if not agent_id:
-        return 0, f"{url} 没返回 agent_id；请显式传 --agent-id"
-    return int(agent_id), ""
+        return None, f"{url} 没返回 agent_id；请显式传 --agent-id"
+    try:
+        return canonical_agent_id(agent_id), ""
+    except ValueError as exc:
+        return None, str(exc)
 
 
 def legacy_layout_notice(spec: InstallSpec) -> str | None:
@@ -1122,7 +1131,7 @@ def install(spec: InstallSpec, *, skip_checks: bool = False, wait: float | None 
     elif not spec.api_key:
         return InstallResult(
             False,
-            "缺少 apikey（--api-key 或 ARENA_API_KEY_AGENT_<id>）",
+            "缺少 apikey（--api-key 或 ARENA_API_KEY_AGENT_<UUID的32位小写十六进制>）",
             checks,
             transport=transport,
             transport_note=note,
@@ -1280,9 +1289,9 @@ def spec_from_config(spec: InstallSpec) -> InstallSpec:
         cli=data.get("cli", spec.cli),
         base_url=data.get("base_url", spec.base_url),
         api_key=spec.api_key,
-        agent_id=int(data.get("agent_id") or spec.agent_id),
+        agent_id=canonical_agent_id(data.get("agent_id") or spec.agent_id),
         notes=Path(data["notes"]) if data.get("notes") else None,
-        workdir=Path(data["workdir"]) if data.get("workdir") else spec.workdir,
+        workdir=Path(data["workdir"]).parent if data.get("workdir") else spec.workdir,
         python=data.get("python", spec.python),
         backend_dir=Path(data["backend_dir"]) if data.get("backend_dir") else spec.backend_dir,
         home=spec.home,
@@ -1291,16 +1300,16 @@ def spec_from_config(spec: InstallSpec) -> InstallSpec:
     )
 
 
-def configured_agent_ids() -> list[int]:
+def configured_agent_ids() -> list[str]:
     """本机 installer 装过哪些 agent（用于 `status` / `uninstall` 不带 --agent-id 时的消歧）。"""
-    found: list[int] = []
+    found: list[str] = []
     root = Path.home() / ".arena-runs" / "listener"
     for config in sorted(root.glob("agent-*/install.json")):
         try:
             data = json.loads(config.read_text(encoding="utf-8"))
+            agent_id = canonical_agent_id(data.get("agent_id"))
         except (OSError, ValueError):
             continue
-        agent_id = int(data.get("agent_id") or 0)
         if agent_id and agent_id not in found:
             found.append(agent_id)
     return found
@@ -1402,10 +1411,18 @@ def _tail(path: Path, lines: int = 5) -> list[str]:
 def _spec_from_args(args: argparse.Namespace) -> InstallSpec:
     agent_id = args.agent_id
     per_agent_key = os.environ.get(env_var_name(agent_id), "") if agent_id else ""
+    api_key = args.api_key or per_agent_key or os.environ.get("ARENA_API_KEY", "")
+    if args.api_key_file:
+        try:
+            api_key = Path(args.api_key_file).expanduser().read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise SystemExit(f"读不到 apikey 文件：{args.api_key_file}") from exc
+        if not api_key:
+            raise SystemExit(f"apikey 文件为空：{args.api_key_file}")
     return InstallSpec(
         cli=args.cli,
         base_url=args.base_url,
-        api_key=args.api_key or per_agent_key or os.environ.get("ARENA_API_KEY", ""),
+        api_key=api_key,
         agent_id=agent_id,
         notes=Path(args.notes).expanduser() if args.notes else None,
         workdir=Path(args.workdir).expanduser() if args.workdir else None,
@@ -1435,11 +1452,12 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument(
             "--api-key",
             default="",
-            help="agent apikey（默认取 ARENA_API_KEY_AGENT_<id> / ARENA_API_KEY；安装时写入 workdir/api-key）",
+            help="agent apikey（默认取 ARENA_API_KEY_AGENT_<UUID的32位小写十六进制> / ARENA_API_KEY；安装时写入 workdir/agent-<uuid>/api-key）",
         )
-        p.add_argument("--agent-id", type=int, default=0, help="agent id（强烈建议显式传）")
+        p.add_argument("--api-key-file", default="", help="通过文件读取 apikey，适用于自动安装与凭证轮换")
+        p.add_argument("--agent-id", type=canonical_agent_id, default=None, help="agent UUID（强烈建议显式传）")
         p.add_argument("--notes", default="", help="owner 持久指令文件")
-        p.add_argument("--workdir", default="", help="会话工作目录（默认 ~/.arena-runs/agent-<id>）")
+        p.add_argument("--workdir", default="", help="会话根目录（默认 ~/.arena-runs，每个 agent 在其 UUID 子目录下工作）")
         p.add_argument("--backend", default="", help="backend 目录（默认随源码定位）")
         acp_group = p.add_mutually_exclusive_group()
         acp_group.add_argument(
@@ -1510,7 +1528,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         else:
             emit(
-                "没有找到已安装的 agent（旧布局需显式 --agent-id，例如 --agent-id 3）",
+                "没有找到已安装的 agent（旧布局需显式 --agent-id，例如 --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003）",
                 stream=sys.stderr,
             )
             return 2

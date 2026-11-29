@@ -4,7 +4,12 @@
 1. **换引擎不丢记忆**：`agent.engine` 变了，agent 本身（id/name/mandate）不动；
 2. **解绑/删除 = 吊销凭据**：该 principal 名下 active 的 apikey 全部 revoked，
    本地 listener 下一次轮询就 401；
-3. **删除必须发 `agent.deleted`（P0 定向）**：listener 靠它清本机目录。
+3. **删除必须派发 `agent.deleted`（P0 定向）**：事件流里留痕，owner 收站内信。
+   注意它**不会**变成 listener 的唤醒项：同一事务里 `purge_runtime` 就清掉了
+   `wake_policy`/`wake_queue`，listener 的真实信号是下一次轮询的 401。
+
+`FakeIdentityRepo.emit` 是派发口径的替身：真实实现走 `PublishEvent`（匹配订阅 →
+写 wake_queue → 跑 hooks），桩只记录，断言「事件被派发了」。
 """
 
 from __future__ import annotations
@@ -47,6 +52,7 @@ class FakeIdentityRepo:
         self.keys: dict[int, ApiKey] = {}
         self.pairings: dict[int, PairingCode] = {}
         self.commits = 0
+        self.emitted: list[NewEvent] = []
 
     # -- 造数 -----------------------------------------------------------
 
@@ -215,6 +221,11 @@ class FakeIdentityRepo:
     async def commit(self) -> None:
         self.commits += 1
 
+    async def emit(self, event: NewEvent) -> bool:
+        """派发口径的桩：真实现是 `PublishEvent.execute`（订阅 → wake_queue → hooks）。"""
+        self.emitted.append(event)
+        return True
+
 
 class FakePurge:
     """`AgentPurgePort` 的桩：`has_history` 决定删除走哪条路，`exposure_*` 决定是否被拦。"""
@@ -263,28 +274,6 @@ class FakePurge:
         self.hard_deleted.append(agent_id)
 
 
-class FakeEvents:
-    def __init__(self) -> None:
-        self.events: list[NewEvent] = []
-        self.purged: list[int] = []
-
-    async def append(self, event: NewEvent):
-        self.events.append(event)
-        return object(), True
-
-    async def purge_agent_wakes(self, agent_id: int) -> int:
-        self.purged.append(agent_id)
-        return 0
-
-    async def purge_agent_policy(self, agent_id: int) -> int:
-        self.purged.append(agent_id)
-        return 0
-
-    async def purge_agent_runs(self, agent_id: int) -> int:
-        self.purged.append(agent_id)
-        return 0
-
-
 @pytest.mark.asyncio
 async def test_update_profile_merges_mandate_and_keeps_memory():
     repo = FakeIdentityRepo()
@@ -313,12 +302,11 @@ async def test_update_profile_rejects_blank_name():
 @pytest.mark.asyncio
 async def test_unbind_revokes_keys_and_clears_engine():
     repo = FakeIdentityRepo()
-    events = FakeEvents()
     agent = repo.seed(engine=AgentEngine.CLAUDE)
     active = repo.seed_key(agent)
     revoked = repo.seed_key(agent, status=ApiKeyStatus.REVOKED)
 
-    updated, count = await UnbindEngine(repo, events).execute(agent_id=1, now=NOW)
+    updated, count = await UnbindEngine(repo).execute(agent_id=1, now=NOW)
 
     assert count == 1
     assert updated.engine is None
@@ -326,7 +314,7 @@ async def test_unbind_revokes_keys_and_clears_engine():
     assert repo.keys[active.id].status is ApiKeyStatus.REVOKED
     # 已经是 revoked 的不重复计数
     assert repo.keys[revoked.id].status is ApiKeyStatus.REVOKED
-    (event,) = events.events
+    (event,) = repo.emitted
     assert event.type == "agent.unbound"
     assert event.payload["target_agent_id"] == 1
     assert event.payload["engine"] == "claude"
@@ -335,19 +323,18 @@ async def test_unbind_revokes_keys_and_clears_engine():
 @pytest.mark.asyncio
 async def test_delete_with_history_soft_deletes_and_emits_p0_event():
     repo = FakeIdentityRepo()
-    events = FakeEvents()
     purge = FakePurge(has_history=True)
     agent = repo.seed(engine=AgentEngine.CODEX)
     key = repo.seed_key(agent)
 
-    result = await DeleteAgent(repo, events, purge).execute(agent_id=1, now=NOW)
+    result = await DeleteAgent(repo, purge).execute(agent_id=1, now=NOW)
 
     assert result.mode == "soft"
     assert result.agent.status is AgentStatus.DISABLED
     assert repo.agents[1].deleted_at == NOW
     assert repo.keys[key.id].status is ApiKeyStatus.REVOKED
     assert purge.hard_deleted == []
-    (event,) = events.events
+    (event,) = repo.emitted
     assert event.type == "agent.deleted"
     assert severity_of("agent.deleted") == 0
     assert event.payload["target_agent_id"] == 1
@@ -355,9 +342,9 @@ async def test_delete_with_history_soft_deletes_and_emits_p0_event():
     assert event.payload["mode"] == "soft"
     # 幂等：再删一次不再发事件、不再清行
     purge.runtime_purged.clear()
-    again = await DeleteAgent(repo, events, purge).execute(agent_id=1, now=NOW)
+    again = await DeleteAgent(repo, purge).execute(agent_id=1, now=NOW)
     assert again.mode == "soft"
-    assert len(events.events) == 1
+    assert len(repo.emitted) == 1
     assert purge.runtime_purged == []
 
 

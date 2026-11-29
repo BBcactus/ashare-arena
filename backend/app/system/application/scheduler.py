@@ -25,7 +25,7 @@ import logging
 import time as time_module
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from app.core.config import Settings
@@ -136,6 +136,7 @@ class IntervalJob:
     name: str
     seconds: float
     run: Callable[[], Awaitable[object]]
+    due: Callable[[datetime], bool] | None = None
 
 
 class DataScheduler:
@@ -195,10 +196,11 @@ class DataScheduler:
         return bool(self._settings.scheduler_force_session)
 
     def add_interval_job(
-        self, name: str, seconds: float, run: Callable[[], Awaitable[object]]
+        self, name: str, seconds: float, run: Callable[[], Awaitable[object]],
+        *, due: Callable[[datetime], bool] | None = None,
     ) -> None:
         """注册常驻节律任务（如议程派发 / 唤醒超时代关）。"""
-        self._interval_jobs.append(IntervalJob(name, seconds, run))
+        self._interval_jobs.append(IntervalJob(name, seconds, run, due))
 
     def add_daily_job(self, name: str, at: time, run: Callable[[], Awaitable[object]]) -> None:
         """注册「每交易日 `at` 之后跑一次」的任务（如 09:20 记录当日基准权益）。"""
@@ -423,7 +425,7 @@ class DataScheduler:
         """跑一轮到点的任务，返回本轮启动的任务名。"""
         moment = now or now_cn()
         day = moment.date()
-        started = await self._tick_intervals()
+        started = await self._tick_intervals(moment)
         if not await self._is_trading_day(day):
             return started
         if not await self._ensure_history(day):
@@ -466,13 +468,15 @@ class DataScheduler:
         self._last_run[job.name] = loop_now
         return True
 
-    async def _tick_intervals(self) -> list[str]:
+    async def _tick_intervals(self, moment: datetime | None = None) -> list[str]:
         """常驻节律任务：按 monotonic 冷却时间触发，与交易日无关。"""
         if not self._interval_jobs:
             return []
         loop_now = asyncio.get_running_loop().time()
         started: list[str] = []
         for job in self._interval_jobs:
+            if job.due and not job.due(moment or now_cn()):
+                continue
             if job.name in self._running:
                 continue
             if not self.enabled(job.name):

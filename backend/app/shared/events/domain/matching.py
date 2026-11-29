@@ -13,9 +13,11 @@ from dataclasses import replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
+from uuid import UUID
 
 from app.shared.events.domain.catalog import EVENT_SEVERITY, match_type
 from app.shared.events.domain.models import EventRecord, WakePolicyRecord
+from app.shared.kernel.uuid_values import optional_uuid
 
 # 回灌防护窗口（`security.md` §四：agent 自激）
 REFLOW_GUARD_SECONDS = 60
@@ -61,15 +63,12 @@ def where_matches(payload: dict[str, Any], where: dict[str, Any]) -> bool:
     return True
 
 
-def targeted_away(payload: dict[str, Any], agent_id: int) -> bool:
+def targeted_away(payload: dict[str, Any], agent_id: UUID) -> bool:
     """payload 带 `target_agent_id` 时是定向事件，只投给指定 agent。"""
     target = payload.get("target_agent_id")
     if target is None:
         return False
-    try:
-        return int(target) != int(agent_id)
-    except (TypeError, ValueError):
-        return False
+    return optional_uuid(target) != agent_id
 
 
 def is_reflow(policy: WakePolicyRecord, event: EventRecord, now: datetime) -> bool:

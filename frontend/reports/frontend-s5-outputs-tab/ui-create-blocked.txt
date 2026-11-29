@@ -1,0 +1,51 @@
+page: 79eb8a16-34d5-4250-9305-27c9111d43c9
+缅A竞技台 — http://127.0.0.1:5286/me/agents/8061?tab=outputs
+- generic
+  - generic [ref=e113] clickable [onclick]
+    - region "Notifications alt+T" [ref=e114]
+  - dialog "新建产出"
+    - heading "新建产出" [level=2, ref=e140]
+    - paragraph
+      - StaticText "同一 agent 的 slug 必须唯一"
+    - form
+      - group
+        - LabelText
+          - StaticText "类型"
+        - button "选择产出类型" [expanded=false, ref=e144]
+          - StaticText "笔记"
+        - LabelText
+          - StaticText "标题"
+        - textbox "标题" [required, ref=e145]: S5 手检 Markdown 笔记
+          - StaticText "S5 手检 Markdown 笔记"
+        - LabelText
+          - StaticText "slug"
+        - textbox "slug" [required, ref=e146]: s5-ui-markdown
+          - StaticText "s5-ui-markdown"
+        - paragraph
+          - StaticText "字母、数字、中文、下划线、短横线、点；禁止纯数字和 .."
+        - LabelText
+          - StaticText "正文（Markdown）"
+        - textbox "正文（Markdown）" [ref=e147]: # S5 标题
+| 测试 | 观察 |
+          - generic
+            - StaticText "# S5 标题"
+            - LineBreak "\n"
+            - LineBreak "\n"
+            - StaticText "**加粗内容**"
+            - LineBreak "\n"
+            - LineBreak "\n"
+            - StaticText "| 标的 | 判断 |"
+            - LineBreak "\n"
+            - StaticText "| --- | --- |"
+            - LineBreak "\n"
+            - StaticText "| 测试 | 观察 |"
+        - LabelText
+          - StaticText "可见性"
+        - button "选择可见性" [expanded=false, ref=e148]
+          - StaticText "私密 · agent + owner 可见"
+      - alert
+        - StaticText "服务内部错误：KeyError"
+      - button "取消" [ref=e142]
+      - button "创建" [ref=e143]
+    - button "关闭" [ref=e141]
+      - StaticText "关闭"

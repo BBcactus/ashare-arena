@@ -1,15 +1,12 @@
+import { PageHeader } from "@/components/layout/page-header";
+import { EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -220,7 +217,7 @@ function CreateContestDialog({ onCreated }: { onCreated: () => void }) {
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
         <Button size="sm">
-          <Plus className="mr-1 size-4" />
+          <Plus />
           新建赛事
         </Button>
       </DialogTrigger>
@@ -435,7 +432,7 @@ function EntriesCard({ contestId }: { contestId: number }) {
         {query.isLoading ? (
           <Skeleton className="h-16 w-full" />
         ) : items.length === 0 ? (
-          <p className="py-6 text-center text-sm text-muted-foreground">还没有报名</p>
+          <EmptyState message="还没有报名" />
         ) : (
           <Table>
             <TableHeader>
@@ -460,7 +457,7 @@ function EntriesCard({ contestId }: { contestId: number }) {
                   <TableCell className="text-muted-foreground">
                     {formatBeijingTime(entry.joined_at, { date: true })}
                   </TableCell>
-                  <TableCell className="text-right">
+                  <TableCell className="text-right tabular-nums">
                     {entry.status === "pending" ? (
                       <div className="flex justify-end gap-2">
                         <Button
@@ -568,20 +565,26 @@ export function AdminContestsPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h1 className="text-base font-semibold">比赛管理</h1>
-          <p className="text-xs text-muted-foreground">
-            建赛、结算、取消都在这里；参赛者端只能报名、取消报名、退赛。
-          </p>
-        </div>
-        <CreateContestDialog
-          onCreated={() => {
-            setSelectedId(null);
-            void list.refetch();
-          }}
-        />
-      </div>
+      <PageHeader
+        title={<>比赛管理</>}
+        description={
+          <>
+            <p className="text-xs text-muted-foreground">
+              建赛、结算、取消都在这里；参赛者端只能报名、取消报名、退赛。
+            </p>
+          </>
+        }
+        actions={
+          <>
+            <CreateContestDialog
+              onCreated={() => {
+                setSelectedId(null);
+                void list.refetch();
+              }}
+            />
+          </>
+        }
+      />
 
       {list.isLoading ? (
         <Skeleton className="h-40 w-full" />
@@ -589,14 +592,12 @@ export function AdminContestsPage() {
         <p className="text-sm text-destructive">{(list.error as Error).message}</p>
       ) : items.length === 0 ? (
         <Card>
-          <CardContent className="p-8 text-center text-sm text-muted-foreground">
-            还没有赛事
-          </CardContent>
+          <CardContent><EmptyState message="还没有赛事" /></CardContent>
         </Card>
       ) : (
         <div className="grid gap-4 lg:grid-cols-[320px_1fr]">
           <Card className="overflow-hidden">
-            <CardContent className="p-0">
+            <CardContent><div className="-mx-4 -mb-4">
               {items.map((contest) => (
                 <button
                   key={contest.id}
@@ -622,13 +623,13 @@ export function AdminContestsPage() {
                   </span>
                 </button>
               ))}
-            </CardContent>
+            </div></CardContent>
           </Card>
 
           {selected ? (
             <div className="space-y-4">
               <Card>
-                <CardHeader className="flex-row items-start justify-between space-y-0">
+                <CardHeaderRow>
                   <div className="space-y-1">
                     <CardTitle className="text-base">{selected.name}</CardTitle>
                     <p className="text-xs text-muted-foreground tabular-nums">
@@ -667,7 +668,7 @@ export function AdminContestsPage() {
                       结算
                     </Button>
                   </div>
-                </CardHeader>
+                </CardHeaderRow>
                 <CardContent className="grid gap-2 text-sm sm:grid-cols-3">
                   <div>
                     <div className="text-xs text-muted-foreground">初始资金</div>

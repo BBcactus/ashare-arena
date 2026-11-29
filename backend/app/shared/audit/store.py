@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import ColumnElement, and_, func, select
+from sqlalchemy import ColumnElement, String, and_, cast, column, func, or_, select, table
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.shared.audit.context import current_client_meta
@@ -20,6 +20,7 @@ from app.shared.audit.records import HELD_ACCESS, ORDER_ACCESS_KEY, AuditRecord
 from app.shared.infra.models import AuditLog
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, clamp, page_meta
 from app.shared.kernel.time import to_beijing_iso
+from app.shared.kernel.uuid_values import optional_uuid, uuid_strings
 
 
 async def record(session: AsyncSession, entry: AuditRecord) -> AuditLog:
@@ -31,19 +32,44 @@ async def record(session: AsyncSession, entry: AuditRecord) -> AuditLog:
     meta = current_client_meta()
     row = AuditLog(
         actor_type=entry.actor_type,
-        actor_id=entry.actor_id,
+        actor_id=str(entry.actor_id),
         action=entry.action,
         subject_type=entry.subject_type,
-        subject_id=entry.subject_id,
+        subject_id=str(entry.subject_id) if entry.subject_id is not None else None,
         trace_id=entry.trace_id,
         result=entry.result,
-        detail=dict(entry.detail),
+        detail=uuid_strings(dict(entry.detail)),
         client_ip=entry.client_ip or meta.ip,
         user_agent=entry.user_agent or meta.user_agent,
     )
     session.add(row)
     await session.flush()
     return row
+
+
+
+# History keeps its original IDs. Restrict the lookup by both row type and mapping kind.
+_ID_MAP = table("identity_uuid_map", column("kind"), column("legacy_id"), column("value"))
+_SUBJECT_KINDS = {
+    "account": "capital_account",
+    "capital_account": "capital_account",
+    "user": "user_account",
+    "principal": "principal",
+    "agent": "agent",
+}
+
+
+def _identity_filter(id_column, type_column, value, kinds):
+    direct = id_column == value
+    parsed = optional_uuid(value)
+    if parsed is None:
+        return direct
+    legacy = select(cast(_ID_MAP.c.legacy_id, String)).where(
+        _ID_MAP.c.value == parsed,
+        or_(*(and_(type_column == name, _ID_MAP.c.kind == kind)
+              for name, kind in kinds.items())),
+    )
+    return or_(direct, id_column.in_(legacy))
 
 
 def audit_where(
@@ -70,11 +96,11 @@ def audit_where(
     if actor_type:
         conditions.append(AuditLog.actor_type == actor_type)
     if actor_id:
-        conditions.append(AuditLog.actor_id == actor_id)
+        conditions.append(_identity_filter(AuditLog.actor_id, AuditLog.actor_type, actor_id, {"agent": "agent", "owner": "user_account"}))
     if subject_type:
         conditions.append(AuditLog.subject_type == subject_type)
     if subject_id:
-        conditions.append(AuditLog.subject_id == subject_id)
+        conditions.append(_identity_filter(AuditLog.subject_id, AuditLog.subject_type, subject_id, _SUBJECT_KINDS))
     if trace_id:
         conditions.append(AuditLog.trace_id == trace_id)
     if result:

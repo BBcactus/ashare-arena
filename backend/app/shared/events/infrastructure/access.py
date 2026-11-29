@@ -24,6 +24,7 @@ listener 唤起 agent CLI 时把自己的会话号注入环境（`ARENA_SESSION`
 from __future__ import annotations
 
 import logging
+from uuid import UUID
 
 from app.shared.events.domain.models import AccessLevel, RunState
 from app.shared.events.infrastructure.sql_store import SqlEventStore
@@ -35,7 +36,16 @@ logger = logging.getLogger(__name__)
 SESSION_HEADER = "X-Arena-Session"
 
 
-async def access_of_session(session_id: str, *, agent_id: int) -> AccessLevel | None:
+async def batch_order_key_required(session_id: str, agent_id: UUID) -> bool:
+    prefix, _, value = session_id.partition(":")
+    if prefix != "wake" or not value.isascii() or not value.isdecimal() or len(value) > 18:
+        return False
+    async with session_scope() as session:
+        wake = await SqlEventStore(session).get_wake(int(value))
+        return bool(wake and wake.agent_id == agent_id and wake.item_receipts)
+
+
+async def access_of_session(session_id: str, *, agent_id: UUID) -> AccessLevel | None:
     """回查会话授权；**不可用**（不存在 / 不属于这个 agent / run 已收尾）一律返回 None。
 
     调用方的约定：None = 这个会话头不作数，等价于没带头（由调用方按身份决定 full/held）。

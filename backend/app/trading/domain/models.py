@@ -14,9 +14,14 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from enum import StrEnum
+from typing import TYPE_CHECKING
+from uuid import UUID
 
 from app.shared.kernel.time import to_beijing_iso
 from app.shared.kernel.trading_rules import Fee, Side
+
+if TYPE_CHECKING:  # 循环 import：account_rules → mandate → models，只能声明期引用
+    from app.trading.domain.account_rules import AccountRules
 
 ZERO = Decimal("0.00")
 
@@ -59,12 +64,20 @@ class LedgerType(StrEnum):
 # --------------------------------------------------------------------------- 账户
 
 
+def _default_account_rules() -> AccountRules:
+    """缺省账户规则。函数内 import：`account_rules → mandate → models` 是循环链，
+    模块顶层直接 import 会在 models 尚未定义 `ZERO`/`Position` 时炸掉。"""
+    from app.trading.domain.account_rules import AccountRules
+
+    return AccountRules.default()
+
+
 @dataclass(slots=True)
 class Account:
     """资金账户（一个 principal 下可以有多个，各自独立核算）。"""
 
-    id: int | None
-    principal_id: int
+    id: UUID | None
+    principal_id: UUID
     currency: str = "CNY"
     initial_capital: Decimal = Decimal("1000000.00")
     cash: Decimal = Decimal("1000000.00")
@@ -80,7 +93,9 @@ class Account:
     archived_at: datetime | None = None
     # 比赛账户归属：contest_id 非空即比赛账户（与个人账户硬隔离，不复用）
     contest_id: int | None = None
-    owner_agent_id: int | None = None
+    owner_agent_id: UUID | None = None
+    # 账户级交易规则（item 275）：缺省按 fail-closed 兜底，历史账户也能直接读
+    rules: AccountRules = field(default_factory=_default_account_rules)
 
     @property
     def available_cash(self) -> Decimal:
@@ -118,6 +133,7 @@ class Account:
             "archived_at": self.archived_at,
             "contest_id": self.contest_id,
             "owner_agent_id": self.owner_agent_id,
+            "rules": self.rules.to_payload(),
         }
 
 
@@ -134,10 +150,10 @@ class AccountBinding:
     `revoked_at` 为软撤销：保留授权历史，重绑同一对时清空即可。
     """
 
-    agent_id: int
-    account_id: int
+    agent_id: UUID
+    account_id: UUID
     id: int | None = None
-    owner_user_id: int | None = None
+    owner_user_id: UUID | None = None
     is_default: bool = False
     source: str = "user"
     created_by: str = ""
@@ -164,7 +180,7 @@ class AccountBinding:
 
 @dataclass(slots=True)
 class Position:
-    account_id: int
+    account_id: UUID
     code: str
     qty_total: int = 0                # 总持仓
     qty_available: int = 0            # 可卖（T+1 之前买入的不计入）
@@ -203,7 +219,7 @@ class Position:
 
 @dataclass(slots=True)
 class Order:
-    account_id: int
+    account_id: UUID
     code: str
     side: Side
     price: Decimal                   # 限价（拦截线）
@@ -219,7 +235,7 @@ class Order:
     filled_at: datetime | None = None
     cancelled_at: datetime | None = None
     expired_at: datetime | None = None  # 收盘废单时间（日终作业写入）
-    agent_id: int | None = None      # 哪个 agent 下的单（归因；脚本路径为 None）
+    agent_id: UUID | None = None      # 哪个 agent 下的单（归因；脚本路径为 None）
     # 贴板排队状态（item 209）：涨停/跌停贴板时按队列推进，而不是一律不成交。
     # `queue_ahead is None` = 不在队列；四个字段同事务随成交/推进落库。
     queue_ahead: int | None = None       # 本单前面还有多少股（含让位后的剩余）
@@ -293,7 +309,7 @@ class Order:
 @dataclass(slots=True)
 class Trade:
     order_id: int
-    account_id: int
+    account_id: UUID
     code: str
     side: Side
     price: Decimal
@@ -322,7 +338,7 @@ class Trade:
 
 @dataclass(slots=True)
 class LedgerEntry:
-    account_id: int
+    account_id: UUID
     trade_date: date
     type: LedgerType
     delta_cash: Decimal
@@ -352,7 +368,7 @@ class LedgerEntry:
 class T1Roll:
     """T+1 解锁记录（幂等表，一天一账户一行）。"""
 
-    account_id: int
+    account_id: UUID
     trade_date: date
     status: str = "done"          # done / skipped
     skip_reason: str | None = None

@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import case, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,7 +24,7 @@ from app.shared.events.infrastructure.models import RunRecord as RunRecordRow
 
 def touch_runs_stmt(
     *,
-    agent_id: int,
+    agent_id: UUID,
     run_ids: Sequence[int],
     now: datetime,
     tokens: Mapping[int, int] | None = None,
@@ -65,7 +66,7 @@ class SqlRunHeartbeat:
     async def touch_runs(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         run_ids: Sequence[int],
         now: datetime,
         tokens: Mapping[int, int] | None = None,

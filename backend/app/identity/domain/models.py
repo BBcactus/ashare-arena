@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
+from uuid import UUID
 
 from app.shared.kernel.time import to_beijing_iso
 
@@ -100,7 +101,7 @@ class Mandate:
 
 @dataclass(frozen=True, slots=True)
 class Principal:
-    id: int
+    id: UUID
     kind: PrincipalKind
     display_name: str
     created_at: datetime | None = None
@@ -110,8 +111,8 @@ class Principal:
 class Agent:
     """agent 身份 + mandate。`principal_id` 指向它的 principal 行。"""
 
-    id: int
-    principal_id: int
+    id: UUID
+    principal_id: UUID
     name: str
     role: str
     mandate: Mandate
@@ -124,9 +125,12 @@ class Agent:
     max_held_orders_per_day: int = 10
     engine: AgentEngine | None = None  # 绑定的执行端；None=未绑定
     engine_bound_at: datetime | None = None
-    owner_user_id: int | None = None  # 归属用户（principal kind=user）；NULL=平台公共 agent
+    owner_user_id: UUID | None = None  # 归属用户（principal kind=user）；NULL=平台公共 agent
     #: **主打法**：prompt 拼装 / 预设订阅 / 风控读的就是这一个（`agent.playbook_id`）。
     playbook_id: int | None = None
+    #: agent 级能力覆盖（item 274 片5）：None = 跟随角色的 capabilities；
+    #: 非 None 时整份替换角色能力，用于只给单个 agent 开通 owner 配置面。
+    capabilities_override: tuple[str, ...] | None = None
     #: 附加打法（`agent_playbook_link`）：只作参考清单，不参与 prompt 与风控判定。
     #: 主打法永远不会出现在这里（服务层归一，见 `UpdateAgentProfile`）。
     additional_playbook_ids: tuple[int, ...] = ()
@@ -152,8 +156,8 @@ class UserAccount:
     与 agent 的 principal 分开：agent 用 `sk-xxx` 接入 MCP，用户用账号密码换 JWT 访问前端。
     """
 
-    id: int
-    principal_id: int
+    id: UUID
+    principal_id: UUID
     username: str
     display_name: str
     status: str = "active"
@@ -179,7 +183,7 @@ class UserAccount:
 @dataclass(frozen=True, slots=True)
 class ApiKey:
     id: int
-    principal_id: int
+    principal_id: UUID
     name: str
     status: ApiKeyStatus
     expires_at: datetime | None
@@ -193,8 +197,8 @@ class PairingCode:
     """一次性配对码（24h 有效），只存 hash。"""
 
     id: int
-    principal_id: int
-    agent_id: int | None
+    principal_id: UUID
+    agent_id: UUID | None
     code_hash: str
     expires_at: datetime
     used_at: datetime | None
@@ -207,8 +211,8 @@ class PrincipalSession:
     """一次唤醒/对话一个 session，token 只存 hash（明文只在 bind 响应出现一次）。"""
 
     session_id: str
-    principal_id: int
-    agent_id: int | None
+    principal_id: UUID
+    agent_id: UUID | None
     kind: SessionKind
     origin: str
     access: AccessLevel
@@ -224,7 +228,7 @@ class AgentIdentity:
     principal: Principal
     agent: Agent
     api_key_id: int | None = None
-    user_id: int | None = None  # 走用户 JWT 选 agent 时记下是谁（审计归因）
+    user_id: UUID | None = None  # 走用户 JWT 选 agent 时记下是谁（审计归因）
 
     @property
     def is_owner(self) -> bool:

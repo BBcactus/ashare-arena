@@ -31,6 +31,7 @@ from app.competition.infrastructure.models import AgentRecordRow
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.kernel.errors import InvalidArgument, NotFound
+from tests.identity_fixtures import agent_uuid
 
 # ---------------------------------------------------------------------------
 # SQLite + 同步 session 适配：仓储只依赖 execute / scalar 两个方法
@@ -116,20 +117,20 @@ def _commit(session: Session) -> None:
 async def test_aggregate_win_rate_and_bust_rate(store):
     repo, session = store
     # agent 1：赢 / 赢 / 爆仓；agent 2：赢
-    _insert(session, 1, agent_id=1, contest_id=1, return_pct="0.2000", rank=1,
+    _insert(session, 1, agent_id=agent_uuid(1), contest_id=1, return_pct="0.2000", rank=1,
             win_rate="1.0000", bust_rate="0.0000")
-    _insert(session, 2, agent_id=1, contest_id=2, return_pct="0.1000", rank=2,
+    _insert(session, 2, agent_id=agent_uuid(1), contest_id=2, return_pct="0.1000", rank=2,
             win_rate="1.0000", bust_rate="0.0000")
-    _insert(session, 3, agent_id=1, contest_id=3, return_pct="-0.9500", rank=5,
+    _insert(session, 3, agent_id=agent_uuid(1), contest_id=3, return_pct="-0.9500", rank=5,
             win_rate="0.0000", bust_rate="1.0000")
-    _insert(session, 4, agent_id=2, contest_id=1, return_pct="0.0500", rank=3,
+    _insert(session, 4, agent_id=agent_uuid(2), contest_id=1, return_pct="0.0500", rank=3,
             win_rate="1.0000", bust_rate="0.0000")
     _commit(session)
 
     rows, total = await repo.aggregate_agent_records(limit=50, offset=0)
 
     assert total == 2
-    assert [row.agent_id for row in rows] == [2, 1]  # 胜率 1.0 排在前
+    assert [row.agent_id for row in rows] == [agent_uuid(2), agent_uuid(1)]  # 胜率 1.0 排在前
     summary = rows[1]
     assert summary.contests == 3
     assert summary.wins == 2
@@ -148,20 +149,20 @@ async def test_aggregate_win_rate_and_bust_rate(store):
 async def test_aggregate_orders_by_bust_then_return(store):
     repo, session = store
     # 胜率全为 1.0：先按爆仓率升序，再按平均收益降序
-    _insert(session, 1, agent_id=1, contest_id=1, return_pct="0.1000", rank=3,
+    _insert(session, 1, agent_id=agent_uuid(1), contest_id=1, return_pct="0.1000", rank=3,
             win_rate="1.0000", bust_rate="0.0000")
-    _insert(session, 2, agent_id=2, contest_id=2, return_pct="0.2000", rank=2,
+    _insert(session, 2, agent_id=agent_uuid(2), contest_id=2, return_pct="0.2000", rank=2,
             win_rate="1.0000", bust_rate="0.0000")
-    _insert(session, 3, agent_id=3, contest_id=3, return_pct="0.5000", rank=1,
+    _insert(session, 3, agent_id=agent_uuid(3), contest_id=3, return_pct="0.5000", rank=1,
             win_rate="1.0000", bust_rate="1.0000")
-    _insert(session, 4, agent_id=4, contest_id=4, return_pct="0.9000", rank=1,
+    _insert(session, 4, agent_id=agent_uuid(4), contest_id=4, return_pct="0.9000", rank=1,
             win_rate="0.5000", bust_rate="0.0000")
     _commit(session)
 
     rows, _ = await repo.aggregate_agent_records(limit=50, offset=0)
 
     # a2(收益 .2) → a1(收益 .1) → a3(爆仓) → a4(胜率低)
-    assert [row.agent_id for row in rows] == [2, 1, 3, 4]
+    assert [row.agent_id for row in rows] == [agent_uuid(i) for i in (2, 1, 3, 4)]
 
 
 async def test_aggregate_filters_null_win_rate_in_sql(store):
@@ -171,7 +172,7 @@ async def test_aggregate_filters_null_win_rate_in_sql(store):
     所以这里断言编译后的 WHERE，而不是造一条 NULL 行（那会和表约束冲突）。
     """
     _, session = store
-    _insert(session, 1, agent_id=1, contest_id=1, return_pct="0.1000", rank=1,
+    _insert(session, 1, agent_id=agent_uuid(1), contest_id=1, return_pct="0.1000", rank=1,
             win_rate="1.0000", bust_rate="0.0000")
     _commit(session)
 
@@ -202,7 +203,7 @@ async def test_aggregate_filters_null_win_rate_in_sql(store):
 async def test_aggregate_pagination_total_is_not_page_size(store):
     repo, session = store
     for agent_id in (1, 2, 3):
-        _insert(session, agent_id, agent_id=agent_id, contest_id=1,
+        _insert(session, agent_id, agent_id=agent_uuid(agent_id), contest_id=1,
                 return_pct="0.1000", rank=agent_id,
                 win_rate="1.0000", bust_rate="0.0000")
     _commit(session)
@@ -213,20 +214,20 @@ async def test_aggregate_pagination_total_is_not_page_size(store):
 
     last, total = await repo.aggregate_agent_records(limit=2, offset=2)
     assert total == 3
-    assert [row.agent_id for row in last] == [3]
+    assert [row.agent_id for row in last] == [agent_uuid(3)]
 
 
 async def test_list_agent_records_newest_contest_first(store):
     repo, session = store
-    _insert(session, 1, agent_id=7, contest_id=10, return_pct="0.1000", rank=1,
+    _insert(session, 1, agent_id=agent_uuid(7), contest_id=10, return_pct="0.1000", rank=1,
             win_rate="1.0000", bust_rate="0.0000")
-    _insert(session, 2, agent_id=7, contest_id=12, return_pct="-0.1000", rank=4,
+    _insert(session, 2, agent_id=agent_uuid(7), contest_id=12, return_pct="-0.1000", rank=4,
             win_rate="0.0000", bust_rate="0.0000")
-    _insert(session, 3, agent_id=8, contest_id=11, return_pct="0.0000", rank=2,
+    _insert(session, 3, agent_id=agent_uuid(8), contest_id=11, return_pct="0.0000", rank=2,
             win_rate="0.0000", bust_rate="0.0000")
     _commit(session)
 
-    records, total = await repo.list_agent_records(agent_id=7, limit=50, offset=0)
+    records, total = await repo.list_agent_records(agent_id=agent_uuid(7), limit=50, offset=0)
 
     assert total == 2
     assert [record.contest_id for record in records] == [12, 10]

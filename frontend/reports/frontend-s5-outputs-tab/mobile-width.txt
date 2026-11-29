@@ -1,0 +1,11 @@
+{
+  "id": "9504a5f8-4543-4828-8944-45fdb26e0e51",
+  "ok": true,
+  "result": {
+    "result": "{\"width\":375,\"scrollWidth\":375}",
+    "origin": "http://127.0.0.1:5286/me/agents/8061?tab=outputs"
+  },
+  "_meta": {
+    "runtimeId": "1c3bec69-8c44-4eb8-9a78-8307e966fb24"
+  }
+}

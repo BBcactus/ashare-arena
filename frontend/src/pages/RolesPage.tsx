@@ -1,3 +1,5 @@
+import { PageHeader } from "@/components/layout/page-header";
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 /**
  * 我的角色（/me/roles）：用户看 / 建 / 改 / 删角色模板。
  *
@@ -150,6 +152,16 @@ export function RolesPage() {
     onError: (error: Error) => setFormError(error.message),
   });
 
+  if (playbooks.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="我的角色" />
+        <ErrorState
+          message={playbooks.error?.message}
+          onRetry={() => void playbooks.refetch()}
+        />
+      </div>
+    );
   function submitCreate() {
     setFormError(null);
     const body = buildRoleBody(form);
@@ -175,20 +187,24 @@ export function RolesPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-2">
-        <h1 className="text-base font-semibold">我的角色</h1>
-        <Button
-          size="sm"
-          onClick={() => {
-            setFormError(null);
-            setForm({ ...EMPTY_ROLE_FORM });
-            setCreateOpen(true);
-          }}
-        >
-          <Plus className="size-4" />
-          新建角色
-        </Button>
-      </div>
+      <PageHeader
+        title={<>我的角色</>}
+        actions={
+          <>
+            <Button
+              size="sm"
+              onClick={() => {
+                setFormError(null);
+                setForm({ ...EMPTY_ROLE_FORM });
+                setCreateOpen(true);
+              }}
+            >
+              <Plus />
+              新建角色
+            </Button>
+          </>
+        }
+      />
 
       {warnings.length > 0 ? (
         <p className="text-xs text-muted-foreground">
@@ -197,7 +213,7 @@ export function RolesPage() {
       ) : null}
 
       <Card>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {roles.isPending ? (
             <div className="space-y-2 p-4">
               <Skeleton className="h-8 w-full" />
@@ -205,33 +221,20 @@ export function RolesPage() {
               <Skeleton className="h-8 w-2/3" />
             </div>
           ) : roles.isError ? (
-            <div className="flex items-center justify-between gap-3 p-4 text-sm">
-              <span className="text-destructive">
-                {(roles.error as Error).message}
-              </span>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => void roles.refetch()}
-              >
-                重试
-              </Button>
-            </div>
+            <ErrorState message={roles.error.message} onRetry={() => void roles.refetch()} />
           ) : items.length === 0 ? (
-            <p className="p-4 text-sm text-muted-foreground">
-              还没有角色，右上角新建一个。
-            </p>
+            <EmptyState message="还没有角色" action={<Button size="sm" variant="outline" onClick={() => setCreateOpen(true)}>新建角色</Button>} />
           ) : (
             <Table>
               <TableHeader>
                 <TableRow>
                   <TableHead>角色</TableHead>
                   <TableHead>标签</TableHead>
-                  <TableHead className="text-right">打法</TableHead>
+                  <TableHead className="text-right tabular-nums">打法</TableHead>
                   <TableHead>归属</TableHead>
                   <TableHead>可见性</TableHead>
                   <TableHead>状态</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
+                  <TableHead className="text-right tabular-nums">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -282,7 +285,7 @@ export function RolesPage() {
                     <TableCell className="text-xs text-muted-foreground">
                       {labelOf(STRATEGY_STATUS_LABEL, role.status)}
                     </TableCell>
-                    <TableCell className="text-right">
+                    <TableCell className="text-right tabular-nums">
                       {role.can_edit ? (
                         <div className="flex justify-end gap-1">
                           <Button
@@ -323,7 +326,7 @@ export function RolesPage() {
               </TableBody>
             </Table>
           )}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>

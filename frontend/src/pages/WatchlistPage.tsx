@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { Bot, Star } from "lucide-react";
@@ -6,13 +7,7 @@ import { ErrorState } from "@/components/market/data-state";
 import { AddWatchForm } from "@/components/watchlist/add-watch-form";
 import { WatchTable } from "@/components/watchlist/watch-table";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -28,7 +23,7 @@ import { useMyAgents } from "@/lib/user-queries";
 import type { Quote } from "@/lib/types";
 
 type Scope = "all" | "user" | "agent";
-type AgentFilter = "all" | number;
+type AgentFilter = "all" | string;
 
 const SCOPES: { value: Scope; label: string }[] = [
   { value: "all", label: "全部" },
@@ -43,7 +38,7 @@ const SCOPES: { value: Scope; label: string }[] = [
 export function WatchlistPage() {
   const [scope, setScope] = useState<Scope>("all");
   const [agentFilter, setAgentFilter] = useState<AgentFilter>("all");
-  const [targetId, setTargetId] = useState<number | null>(null);
+  const [targetId, setTargetId] = useState<string | null>(null);
 
   const agentsQuery = useMyAgents();
   const agents = useMemo(
@@ -89,25 +84,29 @@ export function WatchlistPage() {
 
   if (!agentsQuery.isPending && agents.length === 0) {
     return (
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2">
-            <Star className="size-4 text-primary" />
-            自选
-          </CardTitle>
-          <CardDescription>还没有 agent。</CardDescription>
-          <Button variant="outline" size="sm" className="mt-2" asChild>
-            <Link to="/chat">去「对话」接入</Link>
-          </Button>
-        </CardHeader>
-      </Card>
+      <div className="space-y-4">
+        <PageHeader title="自选" />
+        <Card>
+          <CardHeader variant="description">
+            <CardTitle className="flex items-center gap-2">
+              <Star className="size-4 text-primary" />
+              自选
+            </CardTitle>
+            <CardDescription>还没有 agent。</CardDescription>
+            <Button variant="outline" size="sm" className="mt-2" asChild>
+              <Link to="/chat">去「对话」接入</Link>
+            </Button>
+          </CardHeader>
+        </Card>
+      </div>
     );
   }
 
   return (
     <div className="space-y-4">
+      <PageHeader title="自选" />
       <Card>
-        <CardHeader className="flex flex-col gap-3 space-y-0 sm:flex-row sm:items-start sm:justify-between">
+        <CardHeaderRow>
           <div className="space-y-1.5">
             <CardTitle className="flex items-center gap-2">
               <Star className="size-4 text-primary" />
@@ -132,7 +131,7 @@ export function WatchlistPage() {
                   <DropdownMenuRadioGroup
                     value={agentFilter === "all" ? "all" : String(agentFilter)}
                     onValueChange={(value) =>
-                      setAgentFilter(value === "all" ? "all" : Number(value))
+                      setAgentFilter(value)
                     }
                   >
                     <DropdownMenuRadioItem value="all">
@@ -160,7 +159,7 @@ export function WatchlistPage() {
               </TabsList>
             </Tabs>
           </div>
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent className="space-y-3">
           <AddWatchForm
             agents={agents}

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import ROUND_CEILING, Decimal
 from enum import StrEnum
+from uuid import UUID
 
 from app.shared.kernel.time import to_beijing_iso
 
@@ -44,10 +45,10 @@ class Breaker:
     """一条熔断记录（账户 × 交易日 × 种类唯一）。"""
 
     kind: BreakerKind
-    account_id: int
+    account_id: UUID
     day: date
-    principal_id: int | None = None
-    agent_id: int | None = None
+    principal_id: UUID | None = None
+    agent_id: UUID | None = None
     status: BreakerStatus = BreakerStatus.ACTIVE
     loss_pct: Decimal = Decimal(0)
     limit_pct: Decimal = Decimal(0)

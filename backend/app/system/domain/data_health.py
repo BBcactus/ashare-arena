@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any, Literal
+from uuid import UUID
 
 from app.shared.kernel.task_run import RUN_OK, RUN_RUNNING
 from app.shared.kernel.time import CN_TZ, to_beijing_iso
@@ -524,8 +525,8 @@ class TableStat:
 class OrphanAccountRef:
     """`capital_account` 里 principal 不存在的账户（异常描述要用到 id 和现金）。"""
 
-    id: int
-    principal_id: int | None
+    id: UUID
+    principal_id: UUID | None
     cash: Decimal | None
 
 
@@ -533,8 +534,8 @@ class OrphanAccountRef:
 class AccountArchiveFacts:
     """归档一个 `capital_account` 前要先看清的事实，全是只读快照。"""
 
-    id: int
-    principal_id: int | None
+    id: UUID
+    principal_id: UUID | None
     name: str
     cash: Decimal | None
     frozen_cash: Decimal | None
@@ -696,7 +697,7 @@ class Anomaly:
     table: str | None = None
     #: 可定位到具体对象时给出来（如 `capital_account` 的 id），前端才能挂受控动作。
     subject_type: str | None = None
-    subject_id: int | None = None
+    subject_id: UUID | None = None
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -707,7 +708,7 @@ class Anomaly:
             "subject": (
                 None
                 if self.subject_type is None or self.subject_id is None
-                else {"type": self.subject_type, "id": self.subject_id}
+                else {"type": self.subject_type, "id": str(self.subject_id)}
             ),
         }
 

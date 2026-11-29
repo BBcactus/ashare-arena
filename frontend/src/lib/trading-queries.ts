@@ -30,7 +30,7 @@ export interface PlaceOrderInput {
 }
 
 /** 作用域两段摊进 queryKey，换账户或换 agent 都是不同的缓存条目。 */
-function scopeKey(scope: TradeScope | null): [number | null, number | null] {
+function scopeKey(scope: TradeScope | null): [string | null, string | null] {
   return [scope?.accountId ?? null, scope?.agentId ?? null];
 }
 

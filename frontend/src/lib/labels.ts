@@ -15,7 +15,14 @@ import type {
   AdminRepairMode,
   AdminTaskKind,
 } from "./admin-api";
-import type { ActivityCategory } from "./agent-types";
+import type { ActivityCategory, OutputKind, OutputVisibility } from "./agent-types";
+
+export const OUTPUT_KIND_LABEL: Record<OutputKind, string> = {
+  diary: "日记", plan_review: "计划复盘", daily_review: "日复盘", research: "深度研究", note: "笔记",
+};
+export const OUTPUT_VISIBILITY_LABEL: Record<OutputVisibility, string> = {
+  private: "私密 · agent + owner 可见", owner: "owner 已确认", room: "房间内共享",
+};
 import type { ContestStatus } from "./competition-types";
 import type { StrategySource, StrategyStatus } from "./strategy-types";
 
@@ -61,6 +68,8 @@ export type AuditSubjectType =
   | "agenda"
   | "agent"
   | "agent_conversation"
+  | "agent_memory_file"
+  | "agent_output"
   | "agent_task"
   | "apikey"
   | "binding"
@@ -125,6 +134,7 @@ export type EventSubjectType =
   | "agenda"
   | "contest"
   | "market"
+  | "news"
   | "order"
   | "plan"
   | "position"
@@ -251,6 +261,8 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
   agenda: "议程",
   agent: "Agent",
   agent_conversation: "Agent 对话",
+  agent_memory_file: "记忆文件",
+  agent_output: "Agent 产出",
   agent_task: "Agent 任务",
   apikey: "API Key",
   binding: "账户绑定",
@@ -285,6 +297,7 @@ export const EVENT_SUBJECT_LABEL: Record<EventSubjectType, string> = {
   agenda: "日程",
   contest: "大赛",
   market: "大盘",
+  news: "资讯",
   order: "委托",
   plan: "交易计划",
   position: "持仓",
@@ -730,8 +743,11 @@ export const PROMPT_VARIANT_LABEL: Record<string, string> = {
  */
 export const PROMPT_SECTION_SOURCE_LABEL: Record<string, string> = {
   "agent.me": "角色设定",
+  "agent.environment": "owner 与账户",
+  "contest.snapshot": "比赛规则快照",
   "wake.claim": "唤醒上下文",
   "static.prompt": "固定提示词",
+  playbook: "打法模板",
   "event.recent": "最近事件",
   "owner.notes": "owner 指令",
   "desk+note": "记忆与笔记",

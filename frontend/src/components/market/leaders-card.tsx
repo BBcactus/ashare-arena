@@ -1,9 +1,5 @@
-import { CardTitle } from "@/components/ui/card";
-import {
-  DashboardCard,
-  DashboardCardBody,
-  DashboardCardHeader,
-} from "@/components/market/dashboard-card";
+import { CardTitle, Card, CardContent, CardHeader } from "@/components/ui/card";
+import { ErrorState } from "@/components/market/data-state";
 import { changeClass, formatAmount, formatPrice, formatRatioPct } from "@/lib/format";
 import { useRanking } from "@/lib/queries";
 import { cn } from "@/lib/utils";
@@ -13,15 +9,17 @@ export function LeadersCard({ onSelect }: { onSelect: (code: string) => void }) 
   const gainers = useRanking("change_pct");
   const amount = useRanking("amount");
 
+  if (gainers.isError) return <ErrorState message={gainers.error?.message} onRetry={() => void gainers.refetch()} />;
+  if (amount.isError) return <ErrorState message={amount.error?.message} onRetry={() => void amount.refetch()} />;
   const top = (gainers.data?.fact?.items ?? []).slice(0, 6);
   const heavy = (amount.data?.fact?.items ?? []).slice(0, 4);
 
   return (
-    <DashboardCard size="auto">
-      <DashboardCardHeader>
+    <Card size="auto">
+      <CardHeader>
         <CardTitle className="text-sm">领涨与活跃</CardTitle>
-      </DashboardCardHeader>
-      <DashboardCardBody scroll={false} className="space-y-3">
+      </CardHeader>
+      <CardContent scroll={false} className="space-y-3">
         {top.length === 0 && (
           <p className="text-xs text-muted-foreground">涨幅榜暂无数据</p>
         )}
@@ -36,7 +34,7 @@ export function LeadersCard({ onSelect }: { onSelect: (code: string) => void }) 
               <span className="block truncate text-sm">{item.name}</span>
               <span className="block text-xs text-muted-foreground">{item.code}</span>
             </span>
-            <span className="shrink-0 text-right">
+            <span className="shrink-0 text-right tabular-nums">
               <span className={cn("block text-sm font-medium tabular-nums", changeClass(item.change_pct))}>
                 {formatRatioPct(item.change_pct, 2)}
               </span>
@@ -66,7 +64,7 @@ export function LeadersCard({ onSelect }: { onSelect: (code: string) => void }) 
             </div>
           </div>
         )}
-      </DashboardCardBody>
-    </DashboardCard>
+      </CardContent>
+    </Card>
   );
 }

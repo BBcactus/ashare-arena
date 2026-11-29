@@ -1,19 +1,15 @@
+import { PageHeader } from "@/components/layout/page-header";
+import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
+import { MobileDataCards } from "@/components/market/mobile-data-cards";
 import { useEffect, useState } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { ArrowLeft, ChevronLeft, ChevronRight } from "lucide-react";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import { ChevronLeft, ChevronRight } from "lucide-react";
 
 import { FactorPanel, LimitUpBoard } from "@/components/market/limit-up-board";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
   TableBody,
@@ -69,21 +65,38 @@ function PoolList({
   extraValue: (row: PoolFact["stocks"][number]) => string;
 }) {
   const navigate = useNavigate();
-  if (isLoading && !data) return <Skeleton className="h-64 w-full" />;
+  const selectStock = (code: string) => navigate(`/market/stock/${code}`);
+  if (isLoading && !data) return <TableSkeleton rows={8} />;
   const rows = data?.stocks ?? [];
   if (rows.length === 0) {
-    return <p className="py-10 text-center text-xs text-muted-foreground">{empty}</p>;
+    return <EmptyState message={empty} />;
   }
   return (
     <div className="min-h-0 flex-1 overflow-auto">
+      <MobileDataCards
+        onSelect={selectStock}
+        rows={rows.map((row) => ({
+          code: row.code,
+          title: row.name,
+          fields: [
+            { label: "代码", value: row.code },
+            { label: "名称", value: row.name },
+            { label: "现价", value: formatPrice(row.price) },
+            { label: "涨跌幅", value: formatRatioPct(row.change_pct, 2), className: changeClass(row.change_pct) },
+            { label: extraLabel, value: extraValue(row) },
+            { label: "行业", value: row.sector ?? "—" },
+          ],
+        }))}
+      />
+      <div className="hidden sm:block">
       <Table className="min-w-[640px]">
         <TableHeader className="sticky top-0 z-10 bg-card">
           <TableRow>
             <TableHead className="w-16">代码</TableHead>
             <TableHead>名称</TableHead>
-            <TableHead className="text-right">现价</TableHead>
-            <TableHead className="text-right">涨跌幅</TableHead>
-            <TableHead className="text-right">{extraLabel}</TableHead>
+            <TableHead className="text-right tabular-nums">现价</TableHead>
+            <TableHead className="text-right tabular-nums">涨跌幅</TableHead>
+            <TableHead className="text-right tabular-nums">{extraLabel}</TableHead>
             <TableHead>行业</TableHead>
           </TableRow>
         </TableHeader>
@@ -92,15 +105,15 @@ function PoolList({
             <TableRow
               key={row.code}
               className="cursor-pointer"
-              onClick={() => navigate(`/market/stock/${row.code}`)}
+              onClick={() => selectStock(row.code)}
             >
-              <TableCell className="num text-xs text-muted-foreground">{row.code}</TableCell>
+              <TableCell className="tabular-nums text-xs text-muted-foreground">{row.code}</TableCell>
               <TableCell className="text-xs font-medium">{row.name}</TableCell>
-              <TableCell className="num text-right text-xs">{formatPrice(row.price)}</TableCell>
-              <TableCell className={cn("num text-right text-xs", changeClass(row.change_pct))}>
+              <TableCell className="tabular-nums text-right text-xs">{formatPrice(row.price)}</TableCell>
+              <TableCell className={cn("tabular-nums text-right text-xs", changeClass(row.change_pct))}>
                 {formatRatioPct(row.change_pct, 2)}
               </TableCell>
-              <TableCell className="num text-right text-xs">{extraValue(row)}</TableCell>
+              <TableCell className="tabular-nums text-right text-xs">{extraValue(row)}</TableCell>
               <TableCell className="max-w-[140px] truncate text-xs text-muted-foreground">
                 {row.sector ?? "—"}
               </TableCell>
@@ -108,6 +121,7 @@ function PoolList({
           ))}
         </TableBody>
       </Table>
+      </div>
     </div>
   );
 }
@@ -168,6 +182,66 @@ export function LimitUpPage() {
     const first = fact?.ladder?.[0]?.stocks?.[0];
     if (first?.code) setSelected(first as unknown as LadderStockItem);
   }, [fact?.ladder, selected]);
+  if (ladder.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="涨停全景" back={{ to: "/market" }} />
+        <ErrorState
+          message={ladder.error?.message}
+          onRetry={() => void ladder.refetch()}
+        />
+      </div>
+    );
+  if (emotion.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="涨停全景" back={{ to: "/market" }} />
+        <ErrorState
+          message={emotion.error?.message}
+          onRetry={() => void emotion.refetch()}
+        />
+      </div>
+    );
+  if (broken.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="涨停全景" back={{ to: "/market" }} />
+        <ErrorState
+          message={broken.error?.message}
+          onRetry={() => void broken.refetch()}
+        />
+      </div>
+    );
+  if (limitDown.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="涨停全景" back={{ to: "/market" }} />
+        <ErrorState
+          message={limitDown.error?.message}
+          onRetry={() => void limitDown.refetch()}
+        />
+      </div>
+    );
+  if (sprint.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="涨停全景" back={{ to: "/market" }} />
+        <ErrorState
+          message={sprint.error?.message}
+          onRetry={() => void sprint.refetch()}
+        />
+      </div>
+    );
+  if (datesQuery.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="涨停全景" back={{ to: "/market" }} />
+        <ErrorState
+          message={datesQuery.error?.message}
+          onRetry={() => void datesQuery.refetch()}
+        />
+      </div>
+    );
   const counts: Record<PoolKey, number | null> = {
     zt: emotionFact?.zt_count ?? fact?.count ?? null,
     zb: emotionFact?.zb_count ?? null,
@@ -183,8 +257,9 @@ export function LimitUpPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="涨停全景" back={{ to: "/market" }} />
       <Card>
-        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 space-y-0">
+        <CardHeaderRow>
           <div className="min-w-0 space-y-2">
             <CardTitle className="flex items-center gap-2">
               涨停全景
@@ -240,12 +315,8 @@ export function LimitUpPage() {
               ) : null}
             </div>
           </div>
-          <Button variant="outline" size="sm" asChild>
-            <Link to="/market">
-              <ArrowLeft /> 返回行情
-            </Link>
-          </Button>
-        </CardHeader>
+
+        </CardHeaderRow>
         <CardContent className="space-y-3">
           <div className="flex flex-wrap items-center gap-1.5">
             {POOL_TABS.map((tab) => (
@@ -258,7 +329,7 @@ export function LimitUpPage() {
               >
                 {tab.label}
                 {counts[tab.key] != null ? (
-                  <span className="num ml-1 opacity-70">{counts[tab.key]}</span>
+                  <span className="tabular-nums ml-1 opacity-70">{counts[tab.key]}</span>
                 ) : null}
               </Button>
             ))}

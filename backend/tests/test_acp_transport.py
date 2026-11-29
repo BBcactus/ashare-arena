@@ -11,11 +11,13 @@ from pathlib import Path
 
 import pytest
 
+from app.agent.domain.local_tools import LOCAL_TOOLS_DISABLED_HINT
 from app.agent.listener import acp
 from app.agent.listener.acp import (
     AcpAdapterNotFound,
     AcpMapper,
     detect_adapter,
+    local_tools_policy,
     permission_outcome,
     redact_secrets,
     resolve_adapter_command,
@@ -182,32 +184,87 @@ def test_permission_allows_mcp_tool_once() -> None:
     }
 
 
-def test_permission_denies_disallowed_builtin_tools() -> None:
-    for name, kind in (("Bash", "execute"), ("Read", "read"), ("Write", "edit")):
-        params = {"toolCall": _call(name, kind), "options": _options("allow_once", "reject_once")}
+def test_permission_allows_builtin_tools_by_default() -> None:
+    """item 242：本地工具默认全放行——文件 / 命令不再按 kind 拒。
+
+    出网（S3）是唯一的例外：`WebFetch`/`WebSearch` 默认关，见
+    `tests/test_web_gate.py`，这里只钉「本地工具不受它影响」。
+    """
+    for name, kind in (
+        ("Bash", "execute"),
+        ("Read", "read"),
+        ("Write", "edit"),
+        ("Edit", "edit"),
+        ("Glob", "search"),
+        ("Delete", "delete"),
+    ):
+        params = {"toolCall": _call(name, kind), "options": _options("reject_once", "allow_once")}
         assert permission_outcome(params) == {
-            "outcome": {"outcome": "selected", "optionId": "opt-reject_once"}
+            "outcome": {"outcome": "selected", "optionId": "opt-allow_once"}
         }, name
 
 
-def test_permission_matches_cli_disallowed_list() -> None:
+def test_permission_locked_policy_denies_local_tools() -> None:
+    """配置中心关掉 `agent.local_tools_allowed` 时回到旧的「全禁」。"""
+    disallowed, deny_kinds = local_tools_policy(False)
+    assert "Bash" in disallowed
+    assert "execute" in deny_kinds
+    for name, kind in (("Bash", "execute"), ("Read", "read"), ("Write", "edit")):
+        params = {"toolCall": _call(name, kind), "options": _options("allow_once", "reject_once")}
+        assert permission_outcome(
+            params, disallowed=disallowed, deny_kinds=deny_kinds
+        ) == {"outcome": {"outcome": "selected", "optionId": "opt-reject_once"}}, name
+    # MCP 工具不受总闸影响（它是平台自己的工具，不是本机能力）
+    params = {
+        "toolCall": _call("mcp__ashare-arena__order_place"),
+        "options": _options("reject_once", "allow_once"),
+    }
+    assert permission_outcome(
+        params, disallowed=disallowed, deny_kinds=deny_kinds
+    ) == {"outcome": {"outcome": "selected", "optionId": "opt-allow_once"}}
+
+
+def test_permission_matches_cli_disallowed_list_when_locked() -> None:
     assert "Bash" in CHAT_DISALLOWED_TOOLS
-    assert not tool_allowed(_call("Bash", "execute"))
-    assert not tool_allowed({"toolCallId": "c", "title": "Bash: 跑个命令", "kind": "other"})
-    assert tool_allowed(_call("mcp__ashare-arena__order_place"))
+    disallowed, deny_kinds = local_tools_policy(False)
+    assert not tool_allowed(
+        _call("Bash", "execute"), disallowed=disallowed, deny_kinds=deny_kinds
+    )
+    assert not tool_allowed(
+        {"toolCallId": "c", "title": "Bash: 跑个命令", "kind": "other"},
+        disallowed=disallowed,
+        deny_kinds=deny_kinds,
+    )
     # 与 `--disallowedTools` 同一批：TodoWrite 这类也只当工具名比对
-    assert not tool_allowed(_call("TodoWrite", "other"))
+    assert not tool_allowed(
+        _call("TodoWrite", "other"), disallowed=disallowed, deny_kinds=deny_kinds
+    )
     # 不在禁用表、kind 也不是文件/执行类：放行
-    assert tool_allowed(_call("SomeFutureTool", "other"))
+    assert tool_allowed(
+        _call("SomeFutureTool", "other"), disallowed=disallowed, deny_kinds=deny_kinds
+    )
+    # 默认策略下同一批工具都放行
+    assert tool_allowed(_call("Bash", "execute"))
+    assert tool_allowed(_call("TodoWrite", "other"))
 
 
 def test_permission_without_options_is_cancelled() -> None:
     assert permission_outcome({"toolCall": _call("mcp__x__y"), "options": []}) == {
         "outcome": {"outcome": "cancelled"}
     }
-    # 拒绝不降级成 allow_always
+    # 收紧模式下只有 allow_once 可选：拒绝不降级成 allow_always
+    disallowed, deny_kinds = local_tools_policy(False)
     params = {"toolCall": _call("Bash", "execute"), "options": _options("allow_once")}
-    assert permission_outcome(params) == {"outcome": {"outcome": "cancelled"}}
+    assert permission_outcome(
+        params, disallowed=disallowed, deny_kinds=deny_kinds
+    ) == {"outcome": {"outcome": "cancelled"}}
+
+
+def test_locked_hint_replaces_adapter_copy() -> None:
+    """拒绝路径不能再报 `input must be a string`，要给出「被服务端关了」的明确指路。"""
+    assert "agent.local_tools_allowed" in LOCAL_TOOLS_DISABLED_HINT
+    assert "配置中心" in LOCAL_TOOLS_DISABLED_HINT
+    assert "input must be a string" not in LOCAL_TOOLS_DISABLED_HINT
 
 
 # ---------------------------------------------------------------- 事件映射

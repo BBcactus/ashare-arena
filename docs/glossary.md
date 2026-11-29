@@ -2,12 +2,14 @@
 title: 术语表
 aliases: [Glossary, 术语]
 status: stable
-updated: 2026-11-25
+updated: 2026-11-27
 tags: [doc/reference, domain/shared]
 code_anchor: []
 ---
 
 # 术语表（Glossary）
+
+**用户、主体、Agent、资金账户** 各自使用服务端生成的 UUID。用户账号控制登录，principal 承载鉴权和资金归属，agent 承载执行身份，资金账户承载委托及账务。用户 JWT 的 sub 和 uid 分别标识 principal 和用户账号。
 
 > 本项目所有代码、文档、prompt、数据库字段，一律以本表为准。**禁止自造同义词。** 新增术语必须先在这里登记，再写代码。
 
@@ -38,6 +40,7 @@ code_anchor: []
 | **集合竞价** | 09:15–09:25（可撤单至 09:20，09:25 才定开盘价）与 14:57–15:00 | 竞价 |
 | **连续竞价** | 09:30–11:30、13:00–14:57 | — |
 | **板块水位** | 板块当前热度在自身 60 日窗口中的分位（share/rankPct/crowd/shareDelta） | 板块热度、板块分位 |
+| **盘中板块水位** | 交易日 09:30–15:00 由 `sector_flow_tick`（每 2 分钟全市场逐只快照）实时聚合的 share/crowd，`share` 分母 = 同 kind 全部板块成交额之和（与收盘同口径）；`crowd` 分母只用已收盘 `sector_daily` 的近 5 日 share 均值，历史不足给 null | 实时水位、盘中水位 |
 | **相对强度 RS** | 个股窗口收益 − 基准窗口收益（**差值**，0.05 = 跑赢 5 个百分点），基准为所属一级行业等权或指定指数；配套 `rs_percentile`（同口径有效样本经验分位）与 `rank`（降序名次）。口径见 [relative-strength](relative-strength.md) | 强度值、超额收益、相对涨幅比（**不要**把 RS 当比值） |
 | **情绪** | 由连板高度、涨停家数、炸板率等算出的市场投机温度，**代码算，不靠 agent 猜** | 情绪面 |
 | **题材** | 涨停股的归因标签，**来自板块标签，涨停池本身没有"原因"** | 概念、板块（指代题材时统一叫"题材"） |
@@ -67,24 +70,33 @@ code_anchor: []
 | 术语 | 定义 |
 |---|---|
 | **agent** | 接入平台竞技、通过 MCP 工具主动交易与分析的外部智能体（Claude Code / Codex 等） |
-| **Role** | agent 的**授权对象**（mandate + 风格 + 记忆命名空间），mandate 是代码可校验的（max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day/allowed_playbooks/horizon），**越权直接拒单** |
+| **Role** | agent 的**角色模板**（打法风格 + 记忆命名空间 + 开户期 mandate 默认值）。运行时授权对象是**资金账户**（见 mandate / 板块权限 / 打法白名单）；Role 的 mandate 只在建户与「无任何账户绑定时」作回退，不参与下单判定 |
 | **角色类型（role kind）** | `role.kind` 的四个取值：`trading`（会交易）/ `research`（研究）/ `risk`（风控）/ `review`（复盘）。**是硬闸不是标签**：非交易类型的 agent 即使 owner full 调 `order_place` 也返回 `role.trading_disabled`，MCP `tools/list` 里也没有 `order_*`（`role-kinds.md`） |
-| **能力（capabilities）** | `role.capabilities`：`*` / `market.read` / `account.read` / `trading.write` / `strategy.read` / `strategy.write`，决定 agent 看得见哪些 MCP 工具。与 `trading_enabled` 是「与」关系：两个都满足才算会交易 |
+| **能力（capabilities）** | 决定 agent 看得见哪些 MCP 工具，读路径一律走 `effective_capabilities(role_capabilities, override)`。词表：`*` / `market.read` / `account.read` / `trading.write` / `strategy.read` / `strategy.write` / `strategy.config`。来源两层：`role.capabilities`（默认）→ `agent.capabilities_override`（可空；非空则**整份替换**角色能力，null=跟随角色）。与 `trading_enabled` 是「与」关系：两个都满足才算会交易。`strategy.config` 是 owner 配置面，**`*` 不覆盖**，必须字面写进清单才生效 |
 | **运行档案（run_profile）** | `role.run_profile`：单轮墙钟上限 / 每日唤醒上限 / 单轮 token 上限 / 是否必须 checkpoint / 续跑次数 / 模型。S2 只落字段与默认值，**执行归 S3** 的编排层 |
 | **产出契约（output_contract）** | `role.output_contract`：这个角色该交什么（`deliverable`）/ 格式 / 必需段落 / 是否要证据。写进非交易 agent 的 system prompt，S3 用它收集交付物 |
 | **tags（角色标签）** | Role 的**展示用分类**（游资 / 基金经理 / 短线…），给列表分组和筛选看；**不进 mandate、不参与风控判定**，改标签不影响拒单 |
 | **Playbook** | 声明式打法模板（**打法是数据不是代码**）：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate |
 | **Plan** | 一等公民交易计划（plan_id/thesis/evidence/triggers/sizing/stop/invalidations/expiry/status），状态机 `draft→active→triggered→executed→closed`，否决触发 `plan.invalidated` |
-| **mandate** | Role 里的授权字段（仓位上限 / 日亏熔断 / 每日笔数 / 允许打法 / 禁止项 / 时间视野），比例基数一律是账户权益；真钱见「交易域」的 user_capital，**「授权额度」`capital` 已废弃** |
+| **mandate** | **资金账户**的授权字段（仓位上限 / 日亏熔断 / 每日笔数），比例基数一律是账户权益；同一 agent 多账户各自一份，下单读**下单账户**的 `rules.mandate`。`agent.mandate` 四列只是开户模板，运行时不读（仅在该 agent 无任何账户绑定时回退）；真钱见「交易域」的 user_capital，**「授权额度」`capital` 已废弃** |
+| **板块权限** | 资金账户的 `rules.allowed_boards`（`main/gem/star/bse`）：允许**买入**的板块，默认 `{main}`，**未配按主板 fail-closed**（不回退全放开）；卖出永远放行，越权拒单 `risk.mandate.board` |
+| **打法白名单** | 资金账户的 `rules.allowed_playbooks`（playbook key 数组）：空数组 = 不限；非空时下单与绑定主打法/附加打法都必须命中，越权拒单 `risk.mandate.playbook`。`rules.forbidden` 是同口径的黑名单 |
 | **分享（share）** | 把自己的角色/打法开放给其他登录用户可见可选用（`role.shared` / `playbook.shared`，工具 `role_share` / `playbook_share`）。`shared` 是**与 `visibility` 同步的兼容列**（`public` ⇔ `shared=true`）。**只放宽可见，不放宽可改**——别人能看能用，改/删仍然只有创建者（或 admin）；预设条目无意义（422 `strategy.share.not_private`） |
 | **私有条目 / 公开条目** | 角色/打法的 `visibility`：`private`（默认）只有创建者可见可改，同一用户名下所有 agent 共用；`public` 其他登录用户只读可选。归属看 `user_id`（`agent_id` 只是来源标记）。**禁止用 `source=user` + `user_id=NULL` 表达私有**——那会被当成公共基线 |
-| **初始配额** | 新建角色时 mandate 的默认值（配置中心 `risk.default.max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` / `max_trades_per_day`，scope `global`）；**只是默认值不是平台限额**——平台不做实时限额风控，风控口径由每个 agent 的 mandate 决定（`risk-control.md` §四） |
+| **初始配额** | 新建角色时 mandate 的默认值（配置中心 `risk.default.max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` / `max_trades_per_day`，scope `global`）；**只是默认值不是平台限额**——平台不做实时限额风控，风控口径由每个**资金账户**的 `rules` 决定（`risk-control.md` §四） |
 | **唤醒（wake）** | 平台经 Agent Bridge 激活某 agent 处理一件事；工具 `wake.schedule(at,reason)` / `wake.done(summary,next_at)` |
+| **唤醒槽（wake slot）** | 一次 claim 占用的执行名额：`/agent/{id}/wake/claim?limit=1` 每次只发一个槽，同一 agent 的槽串行执行（租约保证），槽内一次会话跑完才算结束。**槽数才是成本单位**——把多件事装进同一个槽（批量投递）比多发几个槽便宜一个数量级 |
+| **重建指纹（rebuild key）** | `rebuild_fingerprint(me, competition_signature) = sha256(json(权限边界 + 账户归属 + 参赛签名 + profile))[:12]`。listener 每轮先比它：相等 → 复用会话、system 不重发；不等 → `session/new` 重发全量（约 18 万 token）。它**不含** brief / 打法文案 / 订阅 / 盯盘 / 净值名次（那些变了只发通知），含 `role_kind` / `capabilities` / `mandate` / `local_tools_allowed` / `allow_web` / `owner_user_id` / 参赛签名 / `prompt_profile.sections`。会话记录键 `rk`（旧记录是 `sh`） |
+| **静态指纹（static fingerprint）** | `static_fingerprint(static) = sha256(system 段)[:12]`。item 273 S1 之前用它判重建；现在只作调试日志，判据是**重建指纹**。 |
+| **参赛签名（competition signature）** | 每场取 `(contest_id, account_id, account_name, prompt_version)`，按 `(contest_id, account_id)` 排序后哈希；无 active 参赛 = 空串。报名 / 退赛 / 结算 / 换比赛账户 / 规则升版会让它变，赛事改名与净值名次不会。 |
+| **静默轮** | 不产生聊天气泡、不流式、不打断正在进行的轮，但必须 `wake_done` 落库、运行账与「为什么没动作」可查的唤醒。**只是不显示，不是不记账** |
+| **轻唤醒（lite 轮）** | 静默轮的一种执行形态（S3/S4）：0 工具、单次模型调用、无会话（不建也不复用），只接 `agent.proactive_glance`，输出单行 ≤40 字 `SILENT <理由>` / `WAKE <理由>`；模型仍由 listener 起 CLI 走 ACP。计入轻唤醒池（池 B，默认 500 次/天），与完整轮的 96/24/12 档并行 |
 | **订阅（subscribe）** | agent 声明对某类事件的关注（`wake_policy`：on/where/priority + budget） |
 | **预设订阅（preset_subscriptions）** | 角色 / 打法上配的「选它就该关注这几条」的事件类型清单（`role.preset_subscriptions`、`playbook.template.preset_subscriptions`）。**只是默认值不是规则**：绑定角色时只在 agent 订阅为空时写入一次，之后用户与 agent 照常增删；已有订阅时只回 `suggested_subscriptions` 当建议，绝不覆盖。角色 ∪ 打法取并集去重，**`schedule.*` 不进预设**（agent 没声明 agenda 就不会有节律事件） |
 | **安全底线（safety floor）** | 带出预设时**必定附加**的 P0 事件集（`P0_SUBSCRIPTIONS`：owner 指令 / 熔断 / 亏损上限 / 计划失效 / 淘汰…）。按角色定制订阅不能顺手剪掉安全网，所以它不进角色的预设表、由带出逻辑统一附加 |
 | **事件（event）** | 平台与 agent 之间的最小通信单位（type/severity/subject_type/subject_id/payload/dedupe_key/origin/trace_id） |
-| **watch** | 观察条件（code/thesis/conditions/on_trigger/expires_at），命中生成事件或直接下单。**当前实现**：`watch_item` 已有 `conditions[]`（`{metric,op,value}`，AND，`price`/`change_pct`/`limit_up`/`limit_down`）、`on_trigger`（`every`/`once`）、`expires_at`；评估器判自定义阈值（`trigger=custom`）或客观涨跌停（`trigger=limit_up/limit_down`）并发 `market.watch_hit` 定向唤醒 owner。`once` 靠「命中即把 `expires_at` 置为命中时刻」实现，不额外存状态；`source=user` 自选仍不评估 |
+| **watch** | 观察条件（code/thesis/conditions/on_trigger/expires_at），命中生成事件或直接下单。**当前实现**：`watch_item` 已有 `conditions[]`（`{metric,op,value}`，AND；个股 `price`/`change_pct`/`limit_up`/`limit_down`，指数 `price`/`change_pct`，`market` 见「涨跌家数」）、`on_trigger`（`every`/`once`）、`expires_at`（新增自选不传即默认 now+30 天，过去时间回 422；列可空以兼容历史数据）；评估器判自定义阈值（`trigger=custom`）或客观涨跌停（`trigger=limit_up/limit_down`）并发 `market.watch_hit` 定向唤醒 owner，**两类来源都评估**（`source=user` 是用户自选提醒，同样唤醒该条自选所属 agent）。`once` 靠「命中即把 `expires_at` 置为命中时刻」实现，不额外存状态 |
+| **涨跌家数（市场广度）** | 全市场 A 股按当日涨跌幅符号统计的上涨 / 下跌 / 平盘家数，外加涨停 / 跌停 / 炸板家数（后三者直接数三池）。口径见 `app/marketdata/application/breadth.py`：停牌或无涨跌幅的不计入涨跌家数，拿不到写 `gap` 不当 0。watch 目标写 `market`（别名 `breadth`），metric 为 `advancing_count`/`declining_count`/`limit_up_count`/`limit_down_count`/`broken_board_count`。**不使用「市场宽度」「涨跌比」等同义词** |
 | **trigger_card** | watch 触发瞬间的市场快照（price/vwap/pct/l2/orderbook_imbalance/tape_1m/bounce/sector_rank） |
 | **agenda** | agent 自己排的"回头要查"（agenda_item：kind/question/due_at/priority/status），到期生成事件 |
 | **desk** | agent 工作台（thesis/watchlist/open_questions/constraints/last_review） |

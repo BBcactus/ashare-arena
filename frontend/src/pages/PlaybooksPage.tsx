@@ -1,3 +1,5 @@
+import { PageHeader } from "@/components/layout/page-header";
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 /**
  * 我的打法（/me/playbooks）：用户看 / 建 / 改 / 删打法模板。
  *
@@ -190,16 +192,20 @@ export function PlaybooksPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-2">
-        <h1 className="text-base font-semibold">我的打法</h1>
-        <Button size="sm" onClick={() => setCreateOpen(true)}>
-          <Plus className="size-4" />
-          新建打法
-        </Button>
-      </div>
+      <PageHeader
+        title={<>我的打法</>}
+        actions={
+          <>
+            <Button size="sm" onClick={() => setCreateOpen(true)}>
+              <Plus />
+              新建打法
+            </Button>
+          </>
+        }
+      />
 
       <Card>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {playbooks.isPending ? (
             <div className="space-y-2 p-4">
               <Skeleton className="h-8 w-full" />
@@ -207,33 +213,20 @@ export function PlaybooksPage() {
               <Skeleton className="h-8 w-2/3" />
             </div>
           ) : playbooks.isError ? (
-            <div className="flex items-center justify-between gap-3 p-4 text-sm">
-              <span className="text-destructive">
-                {(playbooks.error as Error).message}
-              </span>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => void playbooks.refetch()}
-              >
-                重试
-              </Button>
-            </div>
+            <ErrorState message={playbooks.error.message} onRetry={() => void playbooks.refetch()} />
           ) : items.length === 0 ? (
-            <p className="p-4 text-sm text-muted-foreground">
-              还没有打法，右上角新建一个。
-            </p>
+            <EmptyState message="还没有打法" action={<Button size="sm" variant="outline" onClick={() => setCreateOpen(true)}>新建打法</Button>} />
           ) : (
             <Table>
               <TableHeader>
                 <TableRow>
                   <TableHead>Key</TableHead>
                   <TableHead>名称</TableHead>
-                  <TableHead className="text-right">版本</TableHead>
+                  <TableHead className="text-right tabular-nums">版本</TableHead>
                   <TableHead>来源</TableHead>
                   <TableHead>可见性</TableHead>
                   <TableHead>状态</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
+                  <TableHead className="text-right tabular-nums">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -277,7 +270,7 @@ export function PlaybooksPage() {
                       <TableCell className="text-xs text-muted-foreground">
                         {labelOf(STRATEGY_STATUS_LABEL, playbook.status)}
                       </TableCell>
-                      <TableCell className="text-right">
+                      <TableCell className="text-right tabular-nums">
                         {mine ? (
                           <div className="flex justify-end gap-1">
                             <Button
@@ -329,7 +322,7 @@ export function PlaybooksPage() {
               </TableBody>
             </Table>
           )}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <PlaybookCreateDialog

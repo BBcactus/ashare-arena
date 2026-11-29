@@ -1,3 +1,5 @@
+import type { UserId } from "@/lib/identity-ids";
+import { ErrorState } from "@/components/market/data-state";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCheck,
@@ -9,11 +11,11 @@ import {
 } from "lucide-react";
 
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
-import { Badge } from "@/components/ui/badge";
+import { Badge, chipClass } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { AttachmentList } from "@/components/chat/attachments";
 import { CollapsibleContent } from "@/components/chat/collapsible-content";
-import { Markdown } from "@/components/ui/markdown";
+import { AgentMessageContent } from "@/components/chat/agent-message-content";
 import { canRecallMessage } from "@/lib/chat-recall";
 import { formatMessageTime } from "@/lib/conversation-types";
 import { formatBeijingTime } from "@/lib/time";
@@ -24,20 +26,20 @@ import { cn } from "@/lib/utils";
 export interface RoomThreadProps {
   messages: RoomMessageItem[];
   /** agent_id → 名字（渲染作者名与 @ 高亮） */
-  names: Map<number, string>;
+  names: Map<string, string>;
   /** 进房时的已读游标快照：第一条 id 更大的消息前画「N 条新消息」 */
   lastReadSeq: number;
   /** 自己的 agent id：只有它们的消息带「你的 agent」徽章 */
-  ownAgentIds?: Set<number>;
+  ownAgentIds?: Set<string>;
   /** 当前登录用户 id（决定能否撤回自己的消息） */
-  userId?: number | null;
+  userId?: UserId | null;
   loading?: boolean;
   error?: string | null;
   onReply?: (message: RoomMessageItem) => void;
   onRecall?: (message: RoomMessageItem) => void;
   recallingId?: number | null;
   /** 本轮发言被唤醒的 agent（顶部显示「{n} 个 agent 已接收」） */
-  woken?: number[];
+  woken?: string[];
 }
 
 function initials(label: string): string {
@@ -45,7 +47,7 @@ function initials(label: string): string {
 }
 
 /** 把 `@名字` 渲染成 chip，其余原样（不做 markdown，避免用户消息被格式化）。 */
-function MentionText({ text, names }: { text: string; names: Map<number, string> }) {
+function MentionText({ text, names }: { text: string; names: Map<string, string> }) {
   const list = useMemo(
     () => [...names.values()].filter(Boolean).sort((a, b) => b.length - a.length),
     [names],
@@ -110,7 +112,7 @@ function DigestActivity({
   onJumpTo,
 }: {
   message: RoomMessageItem;
-  names: Map<number, string>;
+  names: Map<string, string>;
   byId: Map<number, RoomMessageItem>;
   onJumpTo: (messageId: number) => void;
 }) {
@@ -125,14 +127,14 @@ function DigestActivity({
   const senderLabel = (item: RoomMessageItem) =>
     item.sender === "user"
       ? "我"
-      : names.get(item.sender_id) ?? `agent#${item.sender_id}`;
+      : (item.sender_id && names.get(item.sender_id)) ?? `agent#${item.sender_id}`;
 
   return (
     <div className="py-1" data-message-id={message.id}>
       <div className="flex justify-center">
         <button
           type="button"
-          className="flex items-center gap-1.5 rounded-full bg-muted px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted/80"
+          className={cn("flex items-center gap-1.5 rounded-full bg-muted text-muted-foreground transition-colors hover:bg-muted/80", chipClass)}
           aria-expanded={open}
           onClick={() => setOpen((value) => !value)}
         >
@@ -185,11 +187,11 @@ function NoopActivity({
   names,
 }: {
   message: RoomMessageItem;
-  names: Map<number, string>;
+  names: Map<string, string>;
 }) {
   const rawAgentId = message.meta.agent_id;
   const agentId =
-    typeof rawAgentId === "number" ? rawAgentId : message.sender_id;
+    typeof rawAgentId === "string" ? rawAgentId : message.sender_id;
   const reason = typeof message.meta.reason === "string" ? message.meta.reason : "";
   return (
     <div
@@ -197,9 +199,9 @@ function NoopActivity({
       className="flex justify-center py-1"
       data-message-id={message.id}
     >
-      <span className="flex max-w-[min(680px,92%)] items-center gap-1.5 rounded-full border border-dashed px-2.5 py-1 text-[11px] text-muted-foreground">
+      <span className={cn("flex max-w-[min(680px,92%)] items-center gap-1.5 rounded-full border border-dashed text-muted-foreground", chipClass)}>
         <MinusCircle className="size-3 shrink-0" />
-        <span className="shrink-0">{names.get(agentId) ?? `agent#${agentId}`} 已跳过</span>
+        <span className="shrink-0">{(agentId && names.get(agentId)) ?? `agent#${agentId}`} 已跳过</span>
         {reason ? (
           <span className="truncate opacity-70">· {reason}</span>
         ) : null}
@@ -221,10 +223,10 @@ function MessageRow({
   onJumpTo,
 }: {
   message: RoomMessageItem;
-  names: Map<number, string>;
+  names: Map<string, string>;
   byId: Map<number, RoomMessageItem>;
-  ownAgentIds: Set<number>;
-  userId?: number | null;
+  ownAgentIds: Set<string>;
+  userId?: UserId | null;
   highlighted: boolean;
   onReply?: (message: RoomMessageItem) => void;
   onRecall?: (message: RoomMessageItem) => void;
@@ -241,7 +243,7 @@ function MessageRow({
   const author =
     message.sender === "user"
       ? "我"
-      : names.get(message.sender_id) ?? `agent#${message.sender_id}`;
+      : (message.sender_id && names.get(message.sender_id)) ?? `agent#${message.sender_id}`;
 
   if (isSystem) {
     if (message.meta.kind === ROOM_DIGEST_ACTIVITY) {
@@ -263,7 +265,7 @@ function MessageRow({
         className="flex justify-center py-1"
         data-message-id={message.id}
       >
-        <span className="rounded-full bg-muted px-2.5 py-1 text-[11px] text-muted-foreground">
+        <span className={cn("rounded-full bg-muted text-muted-foreground", chipClass)}>
           {message.content}
         </span>
       </div>
@@ -302,7 +304,7 @@ function MessageRow({
         </AvatarFallback>
       </Avatar>
 
-      <div className={cn("min-w-0 max-w-[min(680px,84%)]", isUser && "items-end text-right")}>
+      <div className={cn("min-w-0 max-w-[min(680px,84%)]", isUser && "items-end text-right tabular-nums")}>
         <div
           className={cn(
             "flex items-center gap-1.5 text-[11px] text-muted-foreground",
@@ -310,7 +312,7 @@ function MessageRow({
           )}
         >
           <span className="font-medium text-foreground/80">{author}</span>
-          {!isUser && ownAgentIds.has(message.sender_id) ? (
+          {!isUser && message.sender_id != null && ownAgentIds.has(message.sender_id) ? (
             <Badge variant="outline" className="h-4 px-1 text-[10px]">
               你的 agent
             </Badge>
@@ -347,9 +349,7 @@ function MessageRow({
                 <MentionText text={message.content} names={names} />
               </CollapsibleContent>
             ) : (
-              <CollapsibleContent fadeClassName="from-muted/70">
-                <Markdown className="markdown">{message.content}</Markdown>
-              </CollapsibleContent>
+              <AgentMessageContent content={message.content} fadeClassName="from-muted/70" />
             )}
           </div>
         ) : null}
@@ -453,9 +453,7 @@ export function RoomThread({
 
   if (error) {
     return (
-      <div className="flex flex-1 items-center justify-center px-4 text-center text-sm text-destructive">
-        {error}
-      </div>
+      <ErrorState message={error} />
     );
   }
 
@@ -471,7 +469,7 @@ export function RoomThread({
     <div ref={scrollerRef} className="flex-1 overflow-y-auto px-2 py-3 sm:px-4" data-chat-scroller>
       {woken.length > 0 ? (
         <div className="mb-2 flex justify-center">
-          <span className="rounded-full bg-primary/10 px-2.5 py-1 text-[11px] text-primary">
+          <span className={cn("rounded-full bg-primary/10 text-primary", chipClass)}>
             {woken.length} 个 agent 已接收，正在处理…
           </span>
         </div>

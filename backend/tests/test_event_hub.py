@@ -48,11 +48,12 @@ from app.shared.events.domain.models import (
 from app.shared.events.domain.usage import TokenUsage
 from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import CN_TZ
+from tests.support_events import RecordingSubscriptionSkips
 
 NOW = datetime(2026, 11, 20, 10, 0, 0, tzinfo=CN_TZ)
 
 
-class FakeStore:
+class FakeStore(RecordingSubscriptionSkips):
     """事件流 + 唤醒队列 + 运行账的内存实现。"""
 
     def __init__(self) -> None:
@@ -262,6 +263,9 @@ class FakeStore:
         if status is not None:
             rows = [w for w in rows if w.status == status]
         return rows[:limit]
+
+    async def lock_wake(self, wake_id: int) -> WakeItem | None:
+        return await self.get_wake(wake_id)
 
     async def get_wake(self, wake_id: int) -> WakeItem | None:
         return next((w for w in self.wakes if w.id == wake_id), None)
@@ -509,12 +513,12 @@ async def test_publish_reflow_guard_blocks_self_echo() -> None:
     store.subscribe(1, "agent.*")
     publisher = PublishEvent(store)
 
-    early = await publisher.execute(event("agent.note_created", origin="agent:1"), now=NOW)
+    early = await publisher.execute(event("agent.self_trigger", origin="agent:1"), now=NOW)
     assert early.woken_agents == []
     assert early.skipped_agents == [1]
 
     late = await publisher.execute(
-        event("agent.note_created", origin="agent:1", dedupe_key="late"),
+        event("agent.self_trigger", origin="agent:1", dedupe_key="late"),
         now=NOW + timedelta(seconds=REFLOW_GUARD_SECONDS + 1),
     )
     assert late.woken_agents == [1]

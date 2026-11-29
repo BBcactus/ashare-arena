@@ -24,6 +24,7 @@ from app.marketdata.application.board_history import (
     GetSealSeries,
     GetSectorWater,
 )
+from app.marketdata.application.breadth import GetMarketBreadth
 from app.marketdata.application.collect_daily_kline import CollectDailyKline
 from app.marketdata.application.emotion import GetEmotion
 from app.marketdata.application.get_minute import GetMinuteBars
@@ -56,6 +57,7 @@ from app.marketdata.application.lhb_history import (
     GetLhbSeats,
 )
 from app.marketdata.application.lhb_view import enrich_lhb_rows
+from app.marketdata.application.market_session import GetMarketSession
 from app.marketdata.application.relative_strength import (
     GetRelativeStrength,
     GetRelativeStrengthRanking,
@@ -163,6 +165,7 @@ class MarketDataContainer:
         # 当日全市场日线快照（收盘后一次 clist）；主源不是东财时为 None
         self.daily_snapshot_source: EastmoneyDailySnapshotAdapter | None = None
         self.get_quote: GetQuote | None = None
+        self.get_market_session: GetMarketSession | None = None
         self.get_quotes: GetQuotes | None = None
         self.get_depth: GetDepth | None = None
         self.get_kline: GetKline | None = None
@@ -257,6 +260,7 @@ class MarketDataContainer:
         self.calendar = EastmoneyCalendarAdapter(self.primary, cache=self.cache)
 
         # 板块资金流备源 / 指数 K 线备源
+        self.index_quote_source = self._source("tencent", plugins)
         self.sina = self._source("sina", plugins)
         self.sina_kline = self._source("sina", plugins, capability="kline")
 
@@ -323,6 +327,8 @@ class MarketDataContainer:
             self.source_kline_port,
         )
         self.get_quote = GetQuote(self.quote_port)
+        # 顶栏/agent 时间语境：纯函数（market_phase + 休市表），不依赖任何 adapter
+        self.get_market_session = GetMarketSession()
         self.get_quotes = GetQuotes(self.quote_port)
         self.get_depth = GetDepth(self.depth_port)
         self.get_kline = GetKline(self.kline_port)
@@ -343,12 +349,20 @@ class MarketDataContainer:
         self.sector_live = LocalSectorFlowAdapter(
             market_repo_scope,
             self.eastmoney,
-            max_age_seconds=max(s.sector_live_interval_seconds * 2, 600.0),
+            # 两拍（2 分钟一拍 → 4 分钟）算「还在更新」，退一步也留 4 分钟下限。
+            max_age_seconds=max(s.sector_live_interval_seconds * 2, 240.0),
         )
         self.poll_sector_flow = PollSectorFlow(
             self.sector_live, interval_seconds=s.sector_live_interval_seconds
         )
         self.reconcile_sector_flow = ReconcileSectorFlow(self.sector_live)
+        # 全市场涨跌家数：复用 sector_live 的全市场逐只快照 + 三池只数（60s 进程内缓存）
+        self.get_market_breadth = GetMarketBreadth(
+            self.sector_live,
+            self.get_zt_pool,
+            self.get_zb_pool,
+            self.get_dt_pool,
+        )
         self.get_sector_flow = GetSectorFlow(
             self.snapshot_port, fallback=self.sina, local=self.sector_live
         )
@@ -399,7 +413,10 @@ class MarketDataContainer:
         self.get_limit_up_dates = GetLimitUpDates(market_repo_scope)
         self.get_seal_day = GetSealDay(market_repo_scope)
         self.get_seal_series = GetSealSeries(market_repo_scope)
-        self.get_sector_water = GetSectorWater(market_repo_scope)
+        self.get_sector_water = GetSectorWater(
+            market_repo_scope,
+            live_max_age_seconds=max(s.sector_live_interval_seconds * 2, 240.0),
+        )
         self.get_sector_board = GetSectorBoard(market_repo_scope)
         self.get_sector_pool = GetSectorPool(market_repo_scope)
         self.get_sector_profile = GetSectorProfile(market_repo_scope)

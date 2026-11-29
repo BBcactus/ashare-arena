@@ -1,3 +1,4 @@
+import { PageHeader } from "@/components/layout/page-header";
 import {
   BookOpen,
   Bot,
@@ -10,7 +11,6 @@ import {
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 
-import { DepositButton } from "@/components/capital/deposit-dialog";
 import { Badge } from "@/components/ui/badge";
 import {
   Card,
@@ -29,6 +29,7 @@ import { isOwnStrategy } from "@/lib/strategy-ownership";
 import {
   formatAmount,
   formatSignedAmount,
+  toneClass,
 } from "@/lib/format";
 import { beijingToday } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -51,8 +52,7 @@ function Stat({
       <div
         className={cn(
           "text-lg font-semibold tabular-nums",
-          tone === "up" && "text-[#e64545]",
-          tone === "down" && "text-[#0aa869]",
+          toneClass(tone),
         )}
       >
         {value}
@@ -81,7 +81,7 @@ function EntryCard({
   return (
     <Link to={to} className="group block">
       <Card className="h-full transition-colors hover:bg-accent/40">
-        <CardHeader className="pb-2">
+        <CardHeader>
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="rounded-md bg-muted p-1.5 text-muted-foreground">
@@ -97,7 +97,7 @@ function EntryCard({
             <ChevronRight className="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
           </div>
         </CardHeader>
-        <CardContent className="grid grid-cols-3 gap-2 pt-0">
+        <CardContent className="grid grid-cols-3 gap-2">
           {stats.map((s) => (
             <div key={s.label}>
               <div className="text-[11px] text-muted-foreground">{s.label}</div>
@@ -110,18 +110,15 @@ function EntryCard({
   );
 }
 
-/** 本金池卡：余额 + 加钱（模拟入账）——加钱不再埋进 /capital 两跳。 */
+/** 本金池卡：余额 + 明细入口（item 281 起不再提供「加钱」）。 */
 function CapitalPoolCard({ pool }: { pool?: CapitalPool }) {
   return (
     <Card className="h-full">
-      <CardHeader className="pb-2">
-        <div className="flex items-center justify-between gap-2">
-          <CardTitle className="flex items-center gap-2 text-sm font-medium">
-            <Coins className="size-4" />
-            本金池
-          </CardTitle>
-          <DepositButton variant="ghost" className="h-7 px-2 text-xs" />
-        </div>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2 text-sm font-medium">
+          <Coins className="size-4" />
+          本金池
+        </CardTitle>
       </CardHeader>
       <CardContent className="space-y-2">
         <Stat
@@ -175,10 +172,13 @@ export function MePage() {
   if (overview.isLoading) {
     return (
       <div className="space-y-4">
-        <Skeleton className="h-40 w-full" />
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Skeleton className="h-32 w-full" />
-          <Skeleton className="h-32 w-full" />
+        <PageHeader title="我的" />
+        <div className="space-y-4">
+          <Skeleton className="h-40 w-full" />
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Skeleton className="h-32 w-full" />
+            <Skeleton className="h-32 w-full" />
+          </div>
         </div>
       </div>
     );
@@ -189,8 +189,9 @@ export function MePage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="我的" />
       <Card>
-        <CardHeader className="pb-3">
+        <CardHeader>
           <div className="flex items-center justify-between">
             <CardTitle className="text-base">资产总览</CardTitle>
             {data ? (

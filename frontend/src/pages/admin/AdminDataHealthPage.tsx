@@ -1,3 +1,5 @@
+import type { AccountId } from "@/lib/identity-ids";
+import { PageHeader } from "@/components/layout/page-header";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -11,7 +13,7 @@ import { useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -108,13 +110,13 @@ function AnomalyRow({
 }: {
   anomaly: AdminDataHealthAnomaly;
   busy: boolean;
-  onArchive: (accountId: number) => void;
+  onArchive: (accountId: AccountId) => void;
 }) {
   const fail = anomaly.severity === "fail";
   const Icon = fail ? XCircle : AlertTriangle;
   const advice = anomaly.repair;
   const accountId =
-    anomaly.subject?.type === "capital_account" ? anomaly.subject.id : null;
+    anomaly.subject?.type === "capital_account" && typeof anomaly.subject.id === "string" ? anomaly.subject.id : null;
   return (
     <li className="flex items-start gap-2 px-4 py-2">
       <Icon
@@ -239,7 +241,7 @@ type RepairDialogState = {
 };
 
 type ArchiveDialogState = {
-  accountId: number;
+  accountId: AccountId;
   /** `dry_run` 的预览与 `apply` 的结果是同一结构，只有 `applied` 不同。 */
   result: AdminArchiveResult;
 };
@@ -315,7 +317,7 @@ export function AdminDataHealthPage() {
     }
   }
 
-  async function inspectAccount(accountId: number) {
+  async function inspectAccount(accountId: AccountId) {
     setArchivePending(true);
     setArchiveError(null);
     try {
@@ -349,8 +351,9 @@ export function AdminDataHealthPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="数据健康" />
       <Card>
-        <CardHeader className="flex flex-row items-center justify-between gap-2 space-y-0 pb-2">
+        <CardHeaderRow>
           <CardTitle className="text-sm">检查结果</CardTitle>
           <div className="flex items-center gap-2">
             <span className="text-[11px] tabular-nums text-muted-foreground">
@@ -381,7 +384,7 @@ export function AdminDataHealthPage() {
               重新检查
             </Button>
           </div>
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent>
           {report.isLoading ? (
             <Skeleton className="h-16 w-full" />
@@ -410,7 +413,7 @@ export function AdminDataHealthPage() {
       </Card>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">
             异常
             {anomalies.length > 0 ? (
@@ -420,7 +423,7 @@ export function AdminDataHealthPage() {
             ) : null}
           </CardTitle>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {report.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-20 w-full" />
@@ -439,11 +442,11 @@ export function AdminDataHealthPage() {
               ))}
             </ul>
           )}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">
             表新鲜度
             <span className="ml-1.5 text-xs font-normal text-muted-foreground">
@@ -451,7 +454,7 @@ export function AdminDataHealthPage() {
             </span>
           </CardTitle>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {report.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-64 w-full" />
@@ -464,12 +467,12 @@ export function AdminDataHealthPage() {
                 <TableRow>
                   <TableHead>表名</TableHead>
                   <TableHead>日期列</TableHead>
-                  <TableHead className="text-right">行数</TableHead>
+                  <TableHead className="text-right tabular-nums">行数</TableHead>
                   <TableHead>最后数据日</TableHead>
                   <TableHead>最近交易日</TableHead>
-                  <TableHead className="text-right">落后天数</TableHead>
+                  <TableHead className="text-right tabular-nums">落后天数</TableHead>
                   <TableHead>状态</TableHead>
-                  <TableHead className="text-right">修复</TableHead>
+                  <TableHead className="text-right tabular-nums">修复</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -530,7 +533,7 @@ export function AdminDataHealthPage() {
                           ) : null}
                         </div>
                       </TableCell>
-                      <TableCell className="text-right">
+                      <TableCell className="text-right tabular-nums">
                         <span title={hint} className="inline-block">
                           <Button
                             size="sm"
@@ -556,11 +559,11 @@ export function AdminDataHealthPage() {
               </TableBody>
             </Table>
           )}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       {repairError ? (
-        <p className="text-right text-[11px] text-destructive">{repairError}</p>
+        <p className="text-right tabular-nums text-[11px] text-destructive">{repairError}</p>
       ) : null}
 
       {report.isFetching && !report.isLoading ? (

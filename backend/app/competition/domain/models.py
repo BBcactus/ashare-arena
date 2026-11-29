@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
+from uuid import UUID
 
 from app.shared.kernel.time import to_beijing_iso
 
@@ -210,8 +211,8 @@ class ContestEntry:
 
     id: int | None
     contest_id: int
-    agent_id: int
-    account_id: int | None = None
+    agent_id: UUID
+    account_id: UUID | None = None
     status: EntryStatus = EntryStatus.ACTIVE
     joined_at: datetime | None = None
     eliminated_at: datetime | None = None
@@ -239,7 +240,7 @@ class AgentRecord:
     `win_rate` / `bust_rate` 在单场行里只取 0 或 1，跨场聚合 = AVG。
     """
 
-    agent_id: int
+    agent_id: UUID
     contest_id: int
     return_pct: Decimal
     rank: int
@@ -265,7 +266,7 @@ class AgentRecordSummary:
     `PCT` 列是 `NUMERIC(5,4)`、`RATIO` 列是 `NUMERIC(7,4)`，所以统一量化到 4 位。
     """
 
-    agent_id: int
+    agent_id: UUID
     contests: int  # 参与聚合的场次（win_rate 非 NULL 的）
     wins: int  # win_rate == 1 的场次
     busts: int  # bust_rate == 1 的场次

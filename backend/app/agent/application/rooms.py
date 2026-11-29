@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 from app.agent.application.attachments import AttachmentStore, room_scope, validate_uploads
 from app.agent.application.content_guard import ensure_plain_text
@@ -37,6 +38,7 @@ from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import DomainError, InvalidArgument, NotFound
 from app.shared.kernel.time import to_beijing_iso
+from app.shared.kernel.uuid_values import optional_uuid
 
 
 class RoomBadRequest(DomainError):
@@ -70,7 +72,7 @@ DIGEST_SUMMARY_CHARS = 40
 MAX_DIGEST_TARGETS = MAX_ROOM_MEMBERS
 
 
-def room_batch_id(room_id: int, agent_id: int, client_message_id: str) -> str:
+def room_batch_id(room_id: int, agent_id: UUID, client_message_id: str) -> str:
     """群聊里每个 agent 各有一个 turn（互不影响、可各自中断）。"""
     return f"room{room_id}-{client_message_id}-{agent_id}"
 
@@ -80,7 +82,7 @@ def digest_window(now: datetime, window_seconds: int = DIGEST_WINDOW_SECONDS) ->
     return int(now.timestamp()) // window_seconds
 
 
-def room_digest_batch_id(room_id: int, agent_id: int, window: int) -> str:
+def room_digest_batch_id(room_id: int, agent_id: UUID, window: int) -> str:
     """digest 唤醒的 batch_id：同一 agent 在同一房间同一 10 分钟桶里只有一个。
 
     agent 回灌时把它原样带回来，`AppendRoomAgentReply` 用 `room-agent:{batch_id}`
@@ -101,7 +103,7 @@ def is_all_mention(text: str) -> bool:
 ROOM_BATCH_PREFIX = "room"
 
 
-def parse_room_batch_id(batch_id: str) -> tuple[int, int] | None:
+def parse_room_batch_id(batch_id: str) -> tuple[int, UUID] | None:
     """从 `room{room_id}-{client_message_id}-{agent_id}` 里解析 `(room_id, agent_id)`。
 
     `client_message_id` 由前端生成，可能自带 `-`，所以房间号只取开头的数字、
@@ -115,13 +117,13 @@ def parse_room_batch_id(batch_id: str) -> tuple[int, int] | None:
     head, sep, tail = rest.partition("-")
     if not sep or not head.isdigit():
         return None
-    _middle, sep2, agent_part = tail.rpartition("-")
-    if not sep2 or not agent_part.isdigit():
+    agent_part = optional_uuid(tail[-36:])
+    if len(tail) < 37 or tail[-37] != "-" or agent_part is None:
         return None
-    return int(head), int(agent_part)
+    return int(head), agent_part
 
 
-def parse_mentions(text: str, agent_names: dict[int, str]) -> list[int]:
+def parse_mentions(text: str, agent_names: dict[UUID, str]) -> list[UUID]:
     """解析 @ 提及：`@all` 全房，否则按 agent 名最长匹配。
 
     名字按长度降序匹配并占用区间，避免「阿戊」把「@阿戊2」吃掉一半。
@@ -133,7 +135,7 @@ def parse_mentions(text: str, agent_names: dict[int, str]) -> list[int]:
         if f"@{alias}" in lowered:
             return sorted(agent_names)
     taken: list[tuple[int, int]] = []
-    hits: list[int] = []
+    hits: list[UUID] = []
     for agent_id, name in sorted(agent_names.items(), key=lambda kv: -len(kv[1] or "")):
         needle = f"@{name}".lower()
         if not name or needle not in lowered:
@@ -149,7 +151,7 @@ def parse_mentions(text: str, agent_names: dict[int, str]) -> list[int]:
     return sorted(hits)
 
 
-def sender_label(sender_type: str, sender_id: int, names: dict[int, str]) -> str:
+def sender_label(sender_type: str, sender_id: UUID | None, names: dict[UUID, str]) -> str:
     """消息在 UI 里的作者标签：user 是我，system 是系统，agent 是它的名字。"""
     if sender_type == RoomSender.USER.value:
         return "我"
@@ -163,22 +165,22 @@ def _preview(content: str) -> str:
     return one_line[:PREVIEW_CHARS]
 
 
-def _room_fact(room: ChatRoom, names: dict[int, str] | None = None) -> dict:
+def _room_fact(room: ChatRoom, names: dict[UUID, str] | None = None) -> dict:
     payload = room.to_payload()
     last = payload.get("last_message")
     if last:
         last["sender_label"] = sender_label(
-            str(last.get("sender_type")), int(last.get("sender_id") or 0), names or {}
+            str(last.get("sender_type")), optional_uuid(last.get("sender_id")), names or {}
         )
     return payload
 
 
-def _message_fact(message: RoomMessage, names: dict[int, str] | None = None) -> dict:
+def _message_fact(message: RoomMessage, names: dict[UUID, str] | None = None) -> dict:
     payload = message.to_payload()
     reply = payload.get("reply_to")
     if reply:
         reply["sender_name"] = sender_label(
-            str(reply.get("sender")), int(reply.get("sender_id") or 0), names or {}
+            str(reply.get("sender")), optional_uuid(reply.get("sender_id")), names or {}
         )
         # 引用块只要单行摘要，太长会把列表撑爆
         reply["content"] = " ".join(str(reply.get("content") or "").split())[
@@ -187,7 +189,7 @@ def _message_fact(message: RoomMessage, names: dict[int, str] | None = None) -> 
     return payload
 
 
-def _context_line(message: RoomMessage, names: dict[int, str], *, self_id: int) -> dict:
+def _context_line(message: RoomMessage, names: dict[UUID, str], *, self_id: int) -> dict:
     who = "用户" if message.sender is RoomSender.USER else names.get(
         message.sender_id, f"agent#{message.sender_id}"
     )
@@ -198,7 +200,7 @@ def _context_line(message: RoomMessage, names: dict[int, str], *, self_id: int) 
     }
 
 
-def _digest_summary(recent: list[RoomMessage], names: dict[int, str]) -> str:
+def _digest_summary(recent: list[RoomMessage], names: dict[UUID, str]) -> str:
     """把窗口里最近几条消息压成一句摘要（`room.digest` 的正文）。
 
     digest 要的是「在聊什么」，不是全文：每条 40 字、最多 5 条，一行到底。完整上下文
@@ -215,7 +217,7 @@ def _digest_summary(recent: list[RoomMessage], names: dict[int, str]) -> str:
     return f"{len(tail)} 条新消息 —— " + " / ".join(parts)
 
 
-async def _load_room(repo: RoomRepositoryPort, *, room_id: int, owner_user_id: int) -> ChatRoom:
+async def _load_room(repo: RoomRepositoryPort, *, room_id: int, owner_user_id: UUID) -> ChatRoom:
     room = await repo.get_room(room_id=room_id)
     if room is None or room.owner_user_id != owner_user_id:
         # 别人的房间也回 404，防枚举
@@ -223,8 +225,8 @@ async def _load_room(repo: RoomRepositoryPort, *, room_id: int, owner_user_id: i
     return room
 
 
-def _validate_agents(agent_ids: list[int], allowed_agent_ids: set[int]) -> list[int]:
-    members = list(dict.fromkeys(int(a) for a in agent_ids or []))
+def _validate_agents(agent_ids: list[UUID], allowed_agent_ids: set[UUID]) -> list[UUID]:
+    members = list(dict.fromkeys(agent_ids or []))
     outsiders = [a for a in members if a not in allowed_agent_ids]
     if outsiders:
         raise NotFound(f"agent 不存在：{outsiders}", code="room.agent_not_found")
@@ -240,11 +242,11 @@ class CreateRoom:
     async def execute(
         self,
         *,
-        owner_user_id: int,
+        owner_user_id: UUID,
         name: str,
-        agent_ids: list[int],
-        allowed_agent_ids: set[int],
-        agent_names: dict[int, str] | None = None,
+        agent_ids: list[UUID],
+        allowed_agent_ids: set[UUID],
+        agent_names: dict[UUID, str] | None = None,
     ) -> dict:
         title = (name or "").strip()
         if not title:
@@ -269,9 +271,9 @@ class ListRooms:
     async def execute(
         self,
         *,
-        owner_user_id: int,
+        owner_user_id: UUID,
         with_preview: bool = True,
-        agent_names: dict[int, str] | None = None,
+        agent_names: dict[UUID, str] | None = None,
     ) -> dict:
         rooms = await self.repo.list_rooms(
             owner_user_id=owner_user_id, with_preview=with_preview
@@ -297,7 +299,7 @@ class GetRoom:
         self.repo = repo
 
     async def execute(
-        self, *, room_id: int, owner_user_id: int, agent_names: dict[int, str] | None = None
+        self, *, room_id: int, owner_user_id: UUID, agent_names: dict[UUID, str] | None = None
     ) -> dict:
         room = await _load_room(self.repo, room_id=room_id, owner_user_id=owner_user_id)
         return _room_fact(room, agent_names)
@@ -311,9 +313,9 @@ class RenameRoom:
         self,
         *,
         room_id: int,
-        owner_user_id: int,
+        owner_user_id: UUID,
         name: str,
-        agent_names: dict[int, str] | None = None,
+        agent_names: dict[UUID, str] | None = None,
     ) -> dict:
         title = (name or "").strip()
         if not title:
@@ -339,10 +341,10 @@ class SetRoomReplyMode:
         self,
         *,
         room_id: int,
-        owner_user_id: int,
+        owner_user_id: UUID,
         reply_mode: str,
         digest_window_seconds: int | None = None,
-        agent_names: dict[int, str] | None = None,
+        agent_names: dict[UUID, str] | None = None,
     ) -> dict:
         mode = (reply_mode or "").strip()
         if mode not in REPLY_MODES:
@@ -382,7 +384,7 @@ class DissolveRoom:
     def __init__(self, repo: RoomRepositoryPort) -> None:
         self.repo = repo
 
-    async def execute(self, *, room_id: int, owner_user_id: int) -> dict:
+    async def execute(self, *, room_id: int, owner_user_id: UUID) -> dict:
         await _load_room(self.repo, room_id=room_id, owner_user_id=owner_user_id)
         await self.repo.update_room(room_id=room_id, archived_at=datetime.now(UTC))
         return {"room_id": room_id, "archived": True}
@@ -396,10 +398,10 @@ class AddRoomMembers:
         self,
         *,
         room_id: int,
-        owner_user_id: int,
-        agent_ids: list[int],
-        allowed_agent_ids: set[int],
-        agent_names: dict[int, str] | None = None,
+        owner_user_id: UUID,
+        agent_ids: list[UUID],
+        allowed_agent_ids: set[UUID],
+        agent_names: dict[UUID, str] | None = None,
     ) -> dict:
         room = await _load_room(self.repo, room_id=room_id, owner_user_id=owner_user_id)
         members = _validate_agents(agent_ids, allowed_agent_ids)
@@ -421,12 +423,12 @@ class RemoveRoomMembers:
         self,
         *,
         room_id: int,
-        owner_user_id: int,
-        agent_ids: list[int],
-        agent_names: dict[int, str] | None = None,
+        owner_user_id: UUID,
+        agent_ids: list[UUID],
+        agent_names: dict[UUID, str] | None = None,
     ) -> dict:
         room = await _load_room(self.repo, room_id=room_id, owner_user_id=owner_user_id)
-        drop = [a for a in dict.fromkeys(int(x) for x in agent_ids or []) if a in room.agent_ids]
+        drop = [a for a in dict.fromkeys(agent_ids or []) if a in room.agent_ids]
         if not drop:
             raise NotFound("成员不在房间里", code="room.agent_not_found")
         if len(room.agent_ids) - len(drop) < 1:
@@ -446,11 +448,11 @@ class ListRoomMessages:
         self,
         *,
         room_id: int,
-        owner_user_id: int,
+        owner_user_id: UUID,
         after_id: int | None = None,
         before_id: int | None = None,
         limit: int = 50,
-        agent_names: dict[int, str] | None = None,
+        agent_names: dict[UUID, str] | None = None,
     ) -> dict:
         if limit < 1 or limit > 200:
             raise InvalidArgument("limit 必须在 1..200")
@@ -484,7 +486,7 @@ class MarkRoomRead:
     def __init__(self, repo: RoomRepositoryPort) -> None:
         self.repo = repo
 
-    async def execute(self, *, room_id: int, owner_user_id: int, last_read_id: int) -> dict:
+    async def execute(self, *, room_id: int, owner_user_id: UUID, last_read_id: int) -> dict:
         room = await _load_room(self.repo, room_id=room_id, owner_user_id=owner_user_id)
         target = max(int(last_read_id or 0), int(room.owner_last_read_seq or 0))
         await self.repo.set_read_cursor(room_id=room_id, seq=target)
@@ -508,11 +510,11 @@ class SendRoomMessage:
         self,
         *,
         room_id: int,
-        owner_user_id: int,
-        user_id: int,
+        owner_user_id: UUID,
+        user_id: UUID,
         content: str,
         client_message_id: str | None = None,
-        agent_names: dict[int, str] | None = None,
+        agent_names: dict[UUID, str] | None = None,
         reply_to_id: int | None = None,
         attachments: list[dict] | None = None,
         now: datetime | None = None,
@@ -583,7 +585,7 @@ class SendRoomMessage:
         recent = await self.repo.recent_messages(
             room_id=room_id, limit=ROOM_CONTEXT_MESSAGES
         )
-        woken: list[int] = []
+        woken: list[UUID] = []
         if room.reply_mode == REPLY_MODE_DIGEST:
             # digest 模式：@all 不再逐人 P0（那是 8 条 full 会话），显式 @ 的单人仍 P0
             p0_targets: list[int] = [] if is_all_mention(text) else list(targets)
@@ -648,7 +650,7 @@ class SendRoomMessage:
         self,
         *,
         room: ChatRoom,
-        names: dict[int, str],
+        names: dict[UUID, str],
         message_id: int,
         recent: list[RoomMessage],
         targets: list[int],
@@ -687,7 +689,7 @@ class SendRoomMessage:
         )
         summary = _digest_summary(recent, names)
         summary_ids = [item.id for item in recent[-DIGEST_SUMMARY_MESSAGES:]]
-        woken: list[int] = []
+        woken: list[UUID] = []
         delivered: list[int] = []
         for agent_id in targets[:MAX_DIGEST_TARGETS]:
             if agent_id in already:
@@ -727,7 +729,7 @@ class SendRoomMessage:
             await self.repo.append_message(
                 room_id=room.id,
                 sender=RoomSender.SYSTEM,
-                sender_id=0,
+                sender_id=None,
                 content=f"已聚合 {len(summary_ids)} 条 · {len(delivered)} 个 agent",
                 meta={
                     "kind": ROOM_DIGEST_ACTIVITY,
@@ -756,7 +758,7 @@ class RecallRoomMessage:
         self,
         *,
         room_id: int,
-        owner_user_id: int,
+        owner_user_id: UUID,
         actor: RecallActor,
         message_id: int,
         now: datetime | None = None,
@@ -788,7 +790,7 @@ class AppendRoomAgentReply:
         self,
         *,
         room_id: int,
-        agent_id: int,
+        agent_id: UUID,
         content: str,
         batch_id: str | None = None,
     ) -> dict:
@@ -845,7 +847,7 @@ class AppendRoomNoop:
         self,
         *,
         room_id: int,
-        agent_id: int,
+        agent_id: UUID,
         reason: str = "",
         now: datetime | None = None,
     ) -> dict:

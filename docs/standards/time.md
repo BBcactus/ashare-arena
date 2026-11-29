@@ -70,6 +70,8 @@ def to_beijing_iso(dt: datetime | None) -> str | None:
 | `to_utc(dt)` | `time.py:70` | 反向 |
 | `to_beijing_iso(dt)` | `time.py:75` | **出口唯一入口** |
 
+**入口**：要和 `now` 比较的请求字段（`due_at` / `next_at` …）用 `backend/app/shared/kernel/schemas.py` 的 `AwareDateTime`（`AfterValidator(to_cn)`）——naive 按上海墙上时间补 tzinfo，aware 只做同瞬转换。裸 `datetime` 收进来会让 `naive <= aware` 抛 `TypeError` 变成 500（2026-11-26 的 `wake_schedule` 事故）。
+
 另有一条**半兜底**：`backend/app/shared/kernel/result.py:15-21` 的 `jsonable()` 对 `datetime` 调 `to_cn(value).isoformat()`，且**递归进 dict / list**。所以「把 `datetime` 对象原样放进 payload」确实自动得到 `+08:00`。
 
 > ⚠️ **但它只对「`datetime` 对象」生效。**一旦 payload 里已经写成 `dt.isoformat()`，`jsonable` 看到的是 `str`，**原样放行**——`+00:00` 就这么漏出去的。这是审计 `D1` 的核心，也是本页最容易读错的一句。
@@ -102,7 +104,7 @@ def to_beijing_iso(dt: datetime | None) -> str | None:
 | `backend/app/agent/application/chat.py` | `:37`、`:205` | `created_at` | **高**（聊天时间戳，用户直接看） |
 | `backend/app/agent/application/turns.py` | `:113`、`:312` | `created_at` | **高** |
 | `backend/app/agent/application/rooms.py` | `:537`、`:544` | `recalled_at` | 中 |
-| `backend/app/agent/application/watchlist.py` | `:47`、`:48` | `expires_at`、`created_at` | 中 |
+| `backend/app/agent/application/watchlist.py` | `:63`、`:64` | `expires_at`、`created_at` | 中 |
 | `backend/app/agent/application/workspace.py` | `:130` | `due_at` | **高**（agenda 到期时间） |
 | `backend/app/agent/application/wake.py` | `:133` | `due_at` | **高** |
 | `backend/app/agent/application/feed.py` | `:232`、`:249`、`:257` | `at`、`last_review`、`expiry` | 中 |

@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 /**
  * 「接入 agent」弹窗：对话页的接入入口与群管理的「添加成员」共用同一个组件。
  *
@@ -33,11 +34,11 @@ export interface AgentConnectDialogProps {
   onOpenChange: (open: boolean) => void;
   agents: MyAgent[];
   /** 默认选中的 agent；省略时选列表第一个 */
-  initialAgentId?: number | null;
+  initialAgentId?: AgentId | null;
   /** 提供时显示「加入本群」；宿主负责真正的入群请求（`useAddRoomMembers`） */
-  onJoinRoom?: (agentId: number) => Promise<unknown>;
+  onJoinRoom?: (agentId: AgentId) => Promise<unknown>;
   /** 已在群里的 agent id：避免重复加入 */
-  memberIds?: number[];
+  memberIds?: AgentId[];
   roomName?: string;
   onAgentCreated?: (agent: MyAgent) => void;
   title?: string;
@@ -56,10 +57,10 @@ export function AgentConnectDialog({
 }: AgentConnectDialogProps) {
   /** 刚新建、还没进 `agents` 缓存的 agent：先并进选项，别让接入表单空着。 */
   const [created, setCreated] = useState<MyAgent | null>(null);
-  const [selectedId, setSelectedId] = useState<number | null>(
+  const [selectedId, setSelectedId] = useState<AgentId | null>(
     initialAgentId ?? null,
   );
-  const [joiningId, setJoiningId] = useState<number | null>(null);
+  const [joiningId, setJoiningId] = useState<AgentId | null>(null);
   const [joinError, setJoinError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -86,7 +87,7 @@ export function AgentConnectDialog({
     pool.find((agent) => agent.agent_id === selectedId) ?? pool[0] ?? null;
   const joined = memberIds ?? [];
 
-  const join = async (agentId: number) => {
+  const join = async (agentId: AgentId) => {
     if (!onJoinRoom) return;
     setJoiningId(agentId);
     setJoinError(null);
@@ -128,7 +129,7 @@ export function AgentConnectDialog({
               </span>
               <Picker
                 value={selected ? String(selected.agent_id) : ""}
-                onChange={(value) => setSelectedId(Number(value))}
+                onChange={(value) => setSelectedId(value)}
                 options={pool.map((agent) => ({
                   value: String(agent.agent_id),
                   label: agent.name,
@@ -141,7 +142,7 @@ export function AgentConnectDialog({
             <CreateAgentDialog
               trigger={
                 <Button type="button" variant="outline">
-                  <Plus className="mr-1 size-4" />
+                  <Plus />
                   新建
                 </Button>
               }

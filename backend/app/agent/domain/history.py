@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from typing import Protocol
+from uuid import UUID
 
 from app.shared.events.domain.models import EventRecord, RunRecord
 
@@ -53,9 +54,9 @@ class AgentHistoryPort(Protocol):
     """历史时间线仓储：分页在 SQL 里（`UNION ALL` + `ORDER BY at DESC`），不在 Python 里切。"""
 
     async def page(
-        self, agent_id: int, *, offset: int, limit: int
+        self, agent_id: UUID, *, offset: int, limit: int
     ) -> tuple[list[HistoryEntry], int]:
         """返回 (本页条目, 总条数)；条目按 `at` 倒序。"""
         ...
 
-    async def summary(self, agent_id: int) -> HistorySummary: ...
+    async def summary(self, agent_id: UUID) -> HistorySummary: ...

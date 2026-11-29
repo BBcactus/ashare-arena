@@ -66,6 +66,7 @@ class FakeIdentityRepo:
     def __init__(self, agents: list[Agent]) -> None:
         self.agents = agents
         self.committed = False
+        self.emitted = []
 
     async def get_agent_by_owner(self, owner_user_id: int, agent_id: int) -> Agent | None:
         for agent in self.agents:
@@ -87,17 +88,13 @@ class FakeIdentityRepo:
         self.agents = [updated if item.id == agent_id else item for item in self.agents]
         return updated
 
+    async def emit(self, event) -> bool:
+        """派发口径的桩（item 288 片2）：真实现走 `PublishEvent`，这里只记录。"""
+        self.emitted.append(event)
+        return True
+
     async def commit(self) -> None:
         self.committed = True
-
-
-class FakeEvents:
-    def __init__(self) -> None:
-        self.appended = []
-
-    async def append(self, event):
-        self.appended.append(event)
-        return len(self.appended)
 
 
 # ---------------------------------------------------------------- 管理（写）
@@ -105,13 +102,12 @@ class FakeEvents:
 
 async def test_pause_emits_status_event_and_commits():
     repo = FakeIdentityRepo([_agent(1, 1)])
-    events = FakeEvents()
-    agent = await SetMyAgentStatus(repo, events).execute(1, 1, "paused")
+    agent = await SetMyAgentStatus(repo).execute(1, 1, "paused")
 
     assert agent.status is AgentStatus.PAUSED
     assert repo.committed is True
-    assert len(events.appended) == 1
-    event = events.appended[0]
+    assert len(repo.emitted) == 1
+    event = repo.emitted[0]
     assert event.type == "agent.status_changed"
     assert event.subject_type == "agent"
     assert event.subject_id == "1"
@@ -122,27 +118,25 @@ async def test_pause_emits_status_event_and_commits():
 
 async def test_pause_is_idempotent_and_silent():
     repo = FakeIdentityRepo([_agent(1, 1, AgentStatus.PAUSED)])
-    events = FakeEvents()
-    agent = await SetMyAgentStatus(repo, events).execute(1, 1, "paused")
+    agent = await SetMyAgentStatus(repo).execute(1, 1, "paused")
 
     assert agent.status is AgentStatus.PAUSED
-    assert events.appended == []  # 重复点「暂停」不重复记账
+    assert repo.emitted == []  # 重复点「暂停」不重复记账
     assert repo.committed is False
 
 
 async def test_resume_from_paused():
     repo = FakeIdentityRepo([_agent(1, 1, AgentStatus.PAUSED)])
-    events = FakeEvents()
-    agent = await SetMyAgentStatus(repo, events).execute(1, 1, AgentStatus.ACTIVE)
+    agent = await SetMyAgentStatus(repo).execute(1, 1, AgentStatus.ACTIVE)
 
     assert agent.status is AgentStatus.ACTIVE
-    assert events.appended[0].payload == {"agent_id": 1, "from": "paused", "to": "active", "target_agent_id": 1}
+    assert repo.emitted[0].payload == {"agent_id": 1, "from": "paused", "to": "active", "target_agent_id": 1}
 
 
 async def test_disabled_is_rejected_not_implemented_as_pause():
     repo = FakeIdentityRepo([_agent(1, 1)])
     with pytest.raises(InvalidArgument) as exc:
-        await SetMyAgentStatus(repo, FakeEvents()).execute(1, 1, "disabled")
+        await SetMyAgentStatus(repo).execute(1, 1, "disabled")
     assert "停用不是删除" in exc.value.message
     assert repo.committed is False
 
@@ -151,7 +145,7 @@ async def test_other_owners_agent_cannot_be_paused():
     """A 对 B 的 agent 做写操作 → 404 `agent.not_owned`（不是 403、不是静默成功）。"""
     repo = FakeIdentityRepo([_agent(1, 1), _agent(2, 2)])
     with pytest.raises(NotFound) as exc:
-        await SetMyAgentStatus(repo, FakeEvents()).execute(1, 2, "paused")
+        await SetMyAgentStatus(repo).execute(1, 2, "paused")
     assert exc.value.code == "agent.not_owned"
     assert exc.value.http_status == 404
     assert repo.committed is False
@@ -160,7 +154,7 @@ async def test_other_owners_agent_cannot_be_paused():
 
 async def test_pause_unknown_agent_is_404():
     with pytest.raises(NotFound):
-        await SetMyAgentStatus(FakeIdentityRepo([_agent(1, 1)]), FakeEvents()).execute(1, 99, "paused")
+        await SetMyAgentStatus(FakeIdentityRepo([_agent(1, 1)])).execute(1, 99, "paused")
 
 
 async def test_require_user_without_token_is_401():
@@ -217,7 +211,7 @@ async def test_events_page_uses_real_total_and_category_prefixes():
     port = FakeEventPort(
         [
             _event(3, "trading.order_filled", 3),
-            _event(2, "risk.mandate_violation", 2),
+            _event(2, "risk.stop_loss", 2),
             _event(1, "market.limit_up", 1),
         ]
     )
@@ -284,7 +278,7 @@ class FakeActionPort:
 
 
 async def test_actions_carry_trigger_and_outputs():
-    trigger = _event(5, "risk.mandate_violation", 0)
+    trigger = _event(5, "risk.stop_loss", 0)
     entry = ActionEntry(
         run=_run(1, 0),
         trigger=trigger,
@@ -297,7 +291,7 @@ async def test_actions_carry_trigger_and_outputs():
     item = result.fact["items"][0]
     assert item["detail"]["run_id"] == 1
     assert item["detail"]["duration_ms"] == 8000
-    assert item["detail"]["trigger"] == "risk.mandate_violation"
+    assert item["detail"]["trigger"] == "risk.stop_loss"
     assert item["category"] == "risk"
     assert item["output_count"] == 1
     assert item["outputs"][0] == {
@@ -350,9 +344,9 @@ def _plan(plan_id: str, status: PlanStatus) -> Plan:
         thesis=f"thesis-{plan_id}",
         evidence="evidence",
         triggers={"price": 10},
-        sizing={},
-        stop={},
-        invalidations=[],
+        sizing={"max_pct": 0.2},
+        stop={"price": 9},
+        invalidations=["跌破支撑"],
         expiry=None,
         status=status,
         created_at=NOW,
@@ -415,6 +409,18 @@ class FakeWorkspace:
             rows = [item for item in rows if item.status.value == str(status)]
         return rows[:limit]
 
+    async def count_agenda(self, *, agent_id: int, status=None) -> int:
+        if status is None:
+            return len(self.agenda)
+        return sum(1 for item in self.agenda if item.status.value == str(status))
+
+    async def count_pending_agenda(self, agent_id: int) -> int:
+        return sum(
+            1
+            for item in self.agenda
+            if item.status in (AgendaStatus.PENDING, AgendaStatus.DUE)
+        )
+
     async def get_note(self, note_id: int):
         return next((note for note in self.notes if note.id == note_id), None)
 
@@ -464,6 +470,11 @@ async def test_memory_orders_open_agenda_first_then_recent_done_with_result():
     assert fact["desk"]["thesis"] == "只做主线首板"
     assert fact["desk"]["last_review"] == "2026-11-19"
     assert [plan["plan_id"] for plan in fact["plans"]] == ["p1", "p3"]
+    for plan in fact["plans"]:
+        assert plan["evidence"] == "evidence"
+        assert plan["sizing"] == {"max_pct": 0.2}
+        assert plan["stop"] == {"price": 9}
+        assert plan["invalidations"] == ["跌破支撑"]
     # due 在前、pending 次之、done 收尾；dropped 是历史，不进记忆快照
     assert [item["agenda_id"] for item in fact["agenda"]] == [3, 1, 2]
     closed = fact["agenda"][2]
@@ -473,6 +484,8 @@ async def test_memory_orders_open_agenda_first_then_recent_done_with_result():
     assert closed["result"]["claim"] == "claim"
     assert closed["completed_at"] is not None
     assert fact["notes"] == {"count": 2}
+    # 计数是独立 count(*)：open = pending+due（dropped 不算），closed 只数 done
+    assert fact["agenda_totals"] == {"open": 2, "closed": 1}
     assert result.evidence == "desk + plan + agenda_item + note"
 
 

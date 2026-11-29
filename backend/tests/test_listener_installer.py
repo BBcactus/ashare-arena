@@ -33,6 +33,7 @@ from app.shared.kernel.agent_naming import (
     unit_name,
     workdir_for,
 )
+from tests.listener_uuid_fixtures import AGENT_3, AGENT_4, AGENT_7, AGENT_8, AGENT_97
 
 
 class FakeRunner:
@@ -66,7 +67,7 @@ def spec(tmp_path: Path) -> InstallSpec:
         cli="claude",
         base_url="http://127.0.0.1:8700",
         api_key="zt_test",
-        agent_id=7,
+        agent_id=AGENT_7,
         notes=tmp_path / "notes.md",
         workdir=tmp_path / "work",
         home=tmp_path / "listener",
@@ -128,7 +129,7 @@ def test_run_script_windows_has_encoding_cwd_and_launch_args(spec: InstallSpec) 
     assert f"cd /d {spec.backend_dir}" in script
     assert "-m app.agent.listener" in script
     assert "--cli claude" in script
-    assert "--agent-id 7" in script
+    assert "--agent-id d51d9b8e-4a3b-4733-9f2c-000000000007" in script
     assert str(spec.log_path) in script
 
 
@@ -156,9 +157,9 @@ def test_run_script_reads_key_file_and_never_embeds_clear_text_key(spec: Install
 
 def test_key_file_lives_in_agent_workdir(spec: InstallSpec) -> None:
     assert spec.key_path == spec.resolved_workdir / "api-key"
-    assert spec.key_path == spec.workdir / "api-key"
+    assert spec.key_path == spec.workdir / f"agent-{spec.agent_id}" / "api-key"
     # 没有显式 --workdir 时才回落到 ~/.arena-runs/agent-<id>（见 test_naming_helpers_are_per_agent）
-    assert workdir_for(7).name == "agent-7"
+    assert workdir_for(AGENT_7).name == "agent-d51d9b8e-4a3b-4733-9f2c-000000000007"
 
 
 def test_two_agents_get_distinct_paths_and_names(spec: InstallSpec) -> None:
@@ -166,7 +167,7 @@ def test_two_agents_get_distinct_paths_and_names(spec: InstallSpec) -> None:
         cli="claude",
         base_url=spec.base_url,
         api_key="zt_other",
-        agent_id=8,
+        agent_id=AGENT_8,
         notes=spec.notes,
         workdir=spec.workdir.parent / "work-8",
         home=spec.home.parent / "listener-8",
@@ -176,10 +177,10 @@ def test_two_agents_get_distinct_paths_and_names(spec: InstallSpec) -> None:
     )
     assert spec.key_path != other.key_path
     assert spec.run_script != other.run_script
-    assert task_name(3) != task_name(4)
-    assert unit_name(3) != unit_name(4)
-    assert mcp_server_name(3) != mcp_server_name(4)
-    assert env_var_name(3) != env_var_name(4)
+    assert task_name(AGENT_3) != task_name(AGENT_4)
+    assert unit_name(AGENT_3) != unit_name(AGENT_4)
+    assert mcp_server_name(AGENT_3) != mcp_server_name(AGENT_4)
+    assert env_var_name(AGENT_3) != env_var_name(AGENT_4)
 
 
 def test_key_file_is_written_into_workdir(spec: InstallSpec, monkeypatch) -> None:
@@ -204,7 +205,7 @@ def test_key_file_permissions_600(spec: InstallSpec) -> None:
 
 
 def test_install_requires_agent_id_when_it_cannot_resolve(spec: InstallSpec, monkeypatch) -> None:
-    spec.agent_id = 0
+    spec.agent_id = None
 
     def _boom(*_a, **_k):
         raise installer.httpx.HTTPError("offline")
@@ -217,9 +218,9 @@ def test_install_requires_agent_id_when_it_cannot_resolve(spec: InstallSpec, mon
 
 
 def test_naming_helpers_are_per_agent() -> None:
-    assert workdir_for(3) != workdir_for(4)
-    assert key_path_for(3) != key_path_for(4)
-    assert key_path_for(3).name == "api-key"
+    assert workdir_for(AGENT_3) != workdir_for(AGENT_4)
+    assert key_path_for(AGENT_3) != key_path_for(AGENT_4)
+    assert key_path_for(AGENT_3).name == "api-key"
 
 
 def test_systemd_unit_restarts_on_failure(spec: InstallSpec) -> None:
@@ -433,7 +434,7 @@ def test_install_writes_script_registers_and_starts(spec: InstallSpec, monkeypat
     assert spec.config_path.exists()
     joined = " | ".join(runner.commands)
     # 走 XML 注册：schtasks 命令行没有隐藏窗口的参数，任务定义只能整份放进 XML
-    assert f"schtasks /Create /TN {task_name(7)} /XML {spec.task_xml_path} /F" in joined
+    assert f"schtasks /Create /TN {task_name(AGENT_7)} /XML {spec.task_xml_path} /F" in joined
     assert "schtasks /Run" in joined
 
 
@@ -471,7 +472,7 @@ def test_register_writes_hidden_task_xml_and_launcher(spec: InstallSpec, monkeyp
 
 def test_render_task_xml_escapes_paths(tmp_path: Path) -> None:
     spec = InstallSpec(
-        agent_id=97,
+        agent_id=AGENT_97,
         home=tmp_path / "a&b",
         backend_dir=tmp_path / "backend",
         os_name="nt",
@@ -479,7 +480,7 @@ def test_render_task_xml_escapes_paths(tmp_path: Path) -> None:
     xml = installer.render_task_xml(spec, start_boundary="2026-11-25T12:00:00")
     assert "&amp;b" in xml
     assert "2026-11-25T12:00:00" in xml
-    assert "\\ArenaAgentListener-97" in xml
+    assert "\\ArenaAgentListener-d51d9b8e-4a3b-4733-9f2c-000000000061" in xml
 
 
 def test_uninstall_removes_launcher_and_task_xml(spec: InstallSpec, monkeypatch) -> None:
@@ -588,17 +589,17 @@ def test_run_win_reports_missing_command_instead_of_raising() -> None:
 
 def test_installer_lock_path_matches_listener_algorithm() -> None:
     # item 135：两处拼法不一致 → 安装器永远看不到 listener 拿的那把锁
-    spec = InstallSpec(agent_id=3, api_key="zt_abc")
-    config = ListenerConfig(base_url="http://127.0.0.1:8700", api_key="zt_abc", agent_id=3)
+    spec = InstallSpec(agent_id=AGENT_3, api_key="zt_abc")
+    config = ListenerConfig(base_url="http://127.0.0.1:8700", api_key="zt_abc", agent_id=AGENT_3)
     assert spec.lock_path == config.lock_path
 
 
 def test_installer_lock_identifier_ignores_api_key_rotation() -> None:
     """item 183：重装补发新 key 也要撞同一把身份锁，否则装完两个 listener 一起轮询。"""
-    before = InstallSpec(agent_id=3, api_key="k-old")
-    after = InstallSpec(agent_id=3, api_key="k-new")
+    before = InstallSpec(agent_id=AGENT_3, api_key="k-old")
+    after = InstallSpec(agent_id=AGENT_3, api_key="k-new")
 
-    assert before.lock_identifier() == after.lock_identifier() == "agent-3"
+    assert before.lock_identifier() == after.lock_identifier() == "agent-d51d9b8e-4a3b-4733-9f2c-000000000003"
     assert before.lock_path == after.lock_path
     # 身份锁 + 旧指纹锁：只看身份锁会漏掉 0.5.0 及更早的残留进程
     assert len(after.lock_paths()) == 2
@@ -607,7 +608,7 @@ def test_installer_lock_identifier_ignores_api_key_rotation() -> None:
 
 def test_lock_held_treats_legacy_lock_as_running(tmp_path: Path) -> None:
     """旧版 listener 只握 apikey 指纹锁——看不见它就会再装一个（item 183）。"""
-    identity = tmp_path / "listener-agent-3.lock"
+    identity = tmp_path / "listener-agent-d51d9b8e-4a3b-4733-9f2c-000000000003.lock"
     legacy = tmp_path / "listener-8bcd1f59a7fc.lock"
     spec = SimpleNamespace(lock_paths=lambda: (identity, legacy))
 

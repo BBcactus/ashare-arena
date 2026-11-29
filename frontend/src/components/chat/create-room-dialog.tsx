@@ -1,3 +1,5 @@
+import type { AgentId } from "@/lib/identity-ids";
+import { EmptyState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
 import { Check, Loader2, Users } from "lucide-react";
 import { Link } from "react-router-dom";
@@ -38,12 +40,12 @@ export function CreateRoomDialog({
 }: CreateRoomDialogProps) {
   const [innerOpen, setInnerOpen] = useState(false);
   const [name, setName] = useState("");
-  const [picked, setPicked] = useState<number[]>([]);
+  const [picked, setPicked] = useState<AgentId[]>([]);
   const create = useCreateRoom();
   const controlled = open !== undefined;
   const isOpen = controlled ? Boolean(open) : innerOpen;
 
-  const toggle = (agentId: number) => {
+  const toggle = (agentId: AgentId) => {
     setPicked((prev) =>
       prev.includes(agentId)
         ? prev.filter((id) => id !== agentId)
@@ -124,7 +126,7 @@ export function CreateRoomDialog({
             <div className="max-h-64 space-y-1 overflow-y-auto pr-1">
               {agents.length === 0 ? (
                 <div className="flex flex-col items-center gap-2 rounded-md border border-dashed px-3 py-4 text-center">
-                  <p className="text-xs text-muted-foreground">还没有 agent</p>
+                  <EmptyState message="还没有 agent" />
                   <Button asChild variant="outline" size="sm" className="h-7 text-xs">
                     <Link to="/me">去「我的」创建</Link>
                   </Button>

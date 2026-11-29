@@ -9,6 +9,8 @@ statement 在 SQLite 上跑，断言"预设 role/playbook 不会被带走""audit
 """
 from __future__ import annotations
 
+from uuid import UUID
+
 from sqlalchemy import (
     Delete,
     Select,
@@ -57,7 +59,7 @@ _ORDER = table("oms_order", column("agent_id"), column("status"))
 OPEN_ORDER_STATUSES: tuple[str, ...] = ("submitted", "partial")
 
 
-def inspect_statement(agent_id: int) -> Select[tuple[str, int]]:
+def inspect_statement(agent_id: UUID) -> Select[tuple[str, int]]:
     """每张历史表一行计数，`UNION ALL` 一次往返拿全。"""
     parts = [
         select(literal(name).label("table_name"), func.count().label("rows"))
@@ -68,7 +70,7 @@ def inspect_statement(agent_id: int) -> Select[tuple[str, int]]:
     return union_all(*parts)
 
 
-def runtime_delete_statements(agent_id: int, principal_id: int) -> list[Delete]:
+def runtime_delete_statements(agent_id: UUID, principal_id: UUID) -> list[Delete]:
     """清运行时行：多数表按 `agent_id`，`apikey` 只能按 agent 的 `principal_id`。
 
     `principal_id` 必须由调用方在删 `agent` 行**之前**读好传进来——硬删后 agent 行已不存在，
@@ -85,7 +87,7 @@ def runtime_delete_statements(agent_id: int, principal_id: int) -> list[Delete]:
     return statements
 
 
-def account_ids_statement(agent_id: int, principal_id: int) -> Select[tuple[int]]:
+def account_ids_statement(agent_id: UUID, principal_id: UUID) -> Select[tuple[UUID]]:
     """该 agent 能动到的资金账户，三个来源缺一不可。
 
     只按绑定算会漏掉「账户建在 agent 自己 principal 下、还没走绑定」的情况（这种
@@ -103,7 +105,7 @@ def account_ids_statement(agent_id: int, principal_id: int) -> Select[tuple[int]
     return union(owned, bound, by_principal)
 
 
-def exposure_statement(agent_id: int, principal_id: int) -> Select[tuple[int, int, int]]:
+def exposure_statement(agent_id: UUID, principal_id: UUID) -> Select[tuple[int, int, int]]:
     """一次往返拿「账户数 / 持仓条数 / 在途委托数」。
 
     两种在途的口径不同，别混：
@@ -132,14 +134,14 @@ def exposure_statement(agent_id: int, principal_id: int) -> Select[tuple[int, in
     )
 
 
-def owned_delete_statements(agent_id: int) -> list[Delete]:
+def owned_delete_statements(agent_id: UUID) -> list[Delete]:
     return [
         delete(_TABLES[name]).where(_TABLES[name].c.agent_id == agent_id)
         for name in OWNED_TABLES
     ]
 
 
-def hard_delete_statement(agent_id: int) -> Delete:
+def hard_delete_statement(agent_id: UUID) -> Delete:
     return delete(_AGENT).where(_AGENT.c.id == agent_id)
 
 
@@ -147,12 +149,12 @@ class SqlAgentPurge:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
-    async def inspect(self, agent_id: int) -> AgentPurgeReport:
+    async def inspect(self, agent_id: UUID) -> AgentPurgeReport:
         rows = (await self.session.execute(inspect_statement(agent_id))).all()
         counts = {str(row.table_name): int(row.rows) for row in rows if int(row.rows) > 0}
         return AgentPurgeReport(has_history=bool(counts), counts=counts)
 
-    async def open_exposure(self, agent_id: int, principal_id: int) -> AgentExposure:
+    async def open_exposure(self, agent_id: UUID, principal_id: UUID) -> AgentExposure:
         row = (await self.session.execute(exposure_statement(agent_id, principal_id))).one()
         return AgentExposure(
             account_count=int(row.accounts),
@@ -160,21 +162,21 @@ class SqlAgentPurge:
             open_order_count=int(row.orders),
         )
 
-    async def purge_runtime(self, agent_id: int, principal_id: int) -> int:
+    async def purge_runtime(self, agent_id: UUID, principal_id: UUID) -> int:
         deleted = 0
         for statement in runtime_delete_statements(agent_id, principal_id):
             result = await self.session.execute(statement)
             deleted += int(result.rowcount or 0)
         return deleted
 
-    async def purge_owned(self, agent_id: int) -> int:
+    async def purge_owned(self, agent_id: UUID) -> int:
         deleted = 0
         for statement in owned_delete_statements(agent_id):
             result = await self.session.execute(statement)
             deleted += int(result.rowcount or 0)
         return deleted
 
-    async def hard_delete(self, agent_id: int) -> None:
+    async def hard_delete(self, agent_id: UUID) -> None:
         await self.session.execute(hard_delete_statement(agent_id))
 
 

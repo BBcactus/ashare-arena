@@ -1,9 +1,12 @@
+import { PageHeader } from "@/components/layout/page-header";
+import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
+import { Plus } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -216,8 +219,9 @@ export function AdminAdminsPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="管理员账号" />
       <Card>
-        <CardHeader className="flex-row items-center justify-between space-y-0">
+        <CardHeaderRow>
           <CardTitle>管理员</CardTitle>
           <div className="flex items-center gap-2">
             <Input
@@ -227,10 +231,11 @@ export function AdminAdminsPage() {
               className="h-8 w-52"
             />
             <Button size="sm" onClick={openCreate}>
+              <Plus />
               新建管理员
             </Button>
           </div>
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent>
           {admins.isPending ? (
             <div className="space-y-2">
@@ -239,13 +244,9 @@ export function AdminAdminsPage() {
               ))}
             </div>
           ) : admins.isError ? (
-            <p className="py-8 text-center text-sm text-destructive">
-              {(admins.error as Error).message}
-            </p>
+            <ErrorState message={(admins.error as Error).message} onRetry={() => void admins.refetch()} />
           ) : filtered.length === 0 ? (
-            <p className="py-8 text-center text-sm text-muted-foreground">
-              没有匹配的管理员
-            </p>
+            <EmptyState message="没有匹配的管理员" />
           ) : (
             <Table>
               <TableHeader>
@@ -255,7 +256,7 @@ export function AdminAdminsPage() {
                   <TableHead>状态</TableHead>
                   <TableHead>最近登录</TableHead>
                   <TableHead>创建</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
+                  <TableHead className="text-right tabular-nums">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -301,7 +302,7 @@ export function AdminAdminsPage() {
                       <TableCell className="text-sm text-muted-foreground">
                         {formatLocal(item.created_at)}
                       </TableCell>
-                      <TableCell className="text-right">
+                      <TableCell className="text-right tabular-nums">
                         <div className="flex flex-wrap justify-end gap-1">
                           <Button
                             size="sm"

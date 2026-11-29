@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 /** 详情页后四个分区：事件 / 行动 / 日记 / 记忆。
  *
  * 和后端的四个只读视角一一对应（`docs/my-agent.md` §8）：
@@ -20,6 +21,7 @@ import {
   formatRecordTime,
 } from "@/components/agents/agent-record-sheet";
 import { TimelineRow } from "@/components/agents/agent-history";
+import { MemoryFilesCard, PlanDetailFields } from "@/components/agents/agent-memory-details";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -34,7 +36,7 @@ import { Markdown } from "@/components/ui/markdown";
 import { Pagination } from "@/components/ui/pagination";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
-import { formatDate, formatTime } from "@/lib/format";
+import { formatDate, formatRatioPct, formatTime } from "@/lib/format";
 import {
   planHistoryRows,
   planRecentlyChanged,
@@ -50,6 +52,7 @@ import {
   useAgentActions,
   useAgentEvents,
   useAgentMemory,
+  useAgentMemoryFiles,
   useAgentNotes,
   useCloseAgentAgenda,
 } from "@/lib/user-queries";
@@ -88,7 +91,7 @@ function FeedSection<T>({
 }) {
   return (
     <Card>
-      <CardHeader className="pb-2">
+      <CardHeader>
         <CardTitle className="flex items-center gap-1.5 text-sm">
           {icon}
           {title}
@@ -114,7 +117,7 @@ function FeedSection<T>({
 }
 
 /** 事件：关于它的 + 投递给它的，可按分类过滤。 */
-export function AgentEvents({ agentId }: { agentId: number }) {
+export function AgentEvents({ agentId }: { agentId: AgentId }) {
   const [page, setPage] = useState(1);
   const [category, setCategory] = useState<string | null>(null);
   const [selected, setSelected] = useState<AgentHistoryItem | null>(null);
@@ -184,7 +187,7 @@ export function AgentEvents({ agentId }: { agentId: number }) {
 }
 
 /** 行动：一轮唤醒 = 一条；唤起原因、耗时、结果，以及这一轮的产出。 */
-export function AgentActions({ agentId }: { agentId: number }) {
+export function AgentActions({ agentId }: { agentId: AgentId }) {
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<AgentActionItem | null>(null);
   const query = useAgentActions(agentId, page, PAGE_SIZE);
@@ -270,7 +273,7 @@ export function AgentActions({ agentId }: { agentId: number }) {
 }
 
 /** 日记：`note` 时间倒序，一条 = 一次判断。 */
-export function AgentNotes({ agentId }: { agentId: number }) {
+export function AgentNotes({ agentId }: { agentId: AgentId }) {
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<AgentNoteItem | null>(null);
   const query = useAgentNotes(agentId, page, PAGE_SIZE);
@@ -301,7 +304,7 @@ export function AgentNotes({ agentId }: { agentId: number }) {
                 <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                   <span className="text-sm font-medium">{note.subject}</span>
                   <Badge variant="outline" className="text-[10px] font-normal">
-                    置信 {(note.confidence * 100).toFixed(0)}%
+                    置信 {formatRatioPct(note.confidence, 0, false)}
                   </Badge>
                   <span className="ml-auto text-[11px] tabular-nums text-muted-foreground">
                     {formatDate(note.created_at)} {formatTime(note.created_at)}
@@ -329,7 +332,7 @@ export function AgentNotes({ agentId }: { agentId: number }) {
         badges={
           selected ? (
             <Badge variant="outline" className="text-[10px] font-normal">
-              置信 {(selected.confidence * 100).toFixed(0)}%
+              置信 {formatRatioPct(selected.confidence, 0, false)}
             </Badge>
           ) : null
         }
@@ -353,7 +356,7 @@ export function AgentNotes({ agentId }: { agentId: number }) {
               </RecordField>
               <RecordField label="主体">{selected.subject || "—"}</RecordField>
               <RecordField label="置信度">
-                {(selected.confidence * 100).toFixed(0)}%
+                {formatRatioPct(selected.confidence, 0, false)}
               </RecordField>
               <CopyableId label="note_id" value={String(selected.note_id)} />
             </RecordSection>
@@ -365,6 +368,12 @@ export function AgentNotes({ agentId }: { agentId: number }) {
 }
 
 type MemoryPlan = AgentMemoryFact["plans"][number];
+
+function AgentMemoryFiles({ agentId }: { agentId: AgentId }) {
+  const query = useAgentMemoryFiles(agentId);
+  return <MemoryFilesCard items={query.data?.items} loading={query.isLoading}
+    error={query.error} onRetry={() => void query.refetch()} />;
+}
 type MemoryAgenda = AgentMemoryFact["agenda"][number];
 
 /** 未结议程排序：到点的（due）在前，其次待办（pending）；同档按到期时间升序。 */
@@ -390,7 +399,7 @@ type MemoryRecord =
   | { kind: "agenda"; agenda: MemoryAgenda };
 
 /** 记忆：当前快照。议程分两段——未结的（due / pending）在前，已收尾的折在下面。 */
-export function AgentMemory({ agentId }: { agentId: number }) {
+export function AgentMemory({ agentId }: { agentId: AgentId }) {
   const query = useAgentMemory(agentId);
   const [selected, setSelected] = useState<MemoryRecord | null>(null);
   const [closing, setClosing] = useState<MemoryAgenda | null>(null);
@@ -403,7 +412,7 @@ export function AgentMemory({ agentId }: { agentId: number }) {
   if (query.error) {
     return (
       <Card>
-        <CardContent className="p-4 text-sm text-destructive">
+        <CardContent className="text-sm text-destructive">
           {(query.error as Error).message}
         </CardContent>
       </Card>
@@ -411,7 +420,7 @@ export function AgentMemory({ agentId }: { agentId: number }) {
   }
   if (!memory) return null;
 
-  const { desk, plans, agenda, notes } = memory;
+  const { desk, plans, agenda, notes, agenda_totals: agendaTotals } = memory;
   const openAgenda = agenda
     .filter((item) => item.status === "due" || item.status === "pending")
     .sort(
@@ -469,7 +478,7 @@ export function AgentMemory({ agentId }: { agentId: number }) {
   return (
     <div className="space-y-2">
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="flex items-center gap-1.5 text-sm">
             <Brain className="size-4 text-muted-foreground" />
             记忆
@@ -518,7 +527,7 @@ export function AgentMemory({ agentId }: { agentId: number }) {
 
       {plans.length > 0 ? (
         <Card>
-          <CardHeader className="pb-2">
+          <CardHeader>
             <CardTitle className="text-sm">活着的计划</CardTitle>
           </CardHeader>
           <CardContent className="space-y-1.5">
@@ -550,10 +559,17 @@ export function AgentMemory({ agentId }: { agentId: number }) {
         </Card>
       ) : null}
 
+      <AgentMemoryFiles agentId={agentId} />
+
       {openAgenda.length > 0 ? (
         <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-sm">惦记着的事</CardTitle>
+          <CardHeader>
+            <CardTitle className="text-sm">
+              惦记着的事
+              <span className="ml-1.5 text-[11px] font-normal tabular-nums text-muted-foreground">
+                {agendaTotals.open}
+              </span>
+            </CardTitle>
           </CardHeader>
           <CardContent className="space-y-1.5">
             {openAgenda.map((item) => (
@@ -594,9 +610,9 @@ export function AgentMemory({ agentId }: { agentId: number }) {
         </Card>
       ) : null}
 
-      {closedAgenda.length > 0 ? (
+      {agendaTotals.closed > 0 ? (
         <Card>
-          <CardHeader className="pb-2">
+          <CardHeader>
             <Button
               variant="ghost"
               size="sm"
@@ -611,8 +627,8 @@ export function AgentMemory({ agentId }: { agentId: number }) {
                 }`}
               />
               已收尾
-              <span className="text-[11px] font-normal text-muted-foreground">
-                {closedAgenda.length}
+              <span className="text-[11px] font-normal tabular-nums text-muted-foreground">
+                {agendaTotals.closed}
               </span>
             </Button>
           </CardHeader>
@@ -706,6 +722,7 @@ export function AgentMemory({ agentId }: { agentId: number }) {
             <RecordSection title="计划正文">
               <Markdown>{selected.plan.thesis}</Markdown>
             </RecordSection>
+            <PlanDetailFields plan={selected.plan} />
             <RecordSection title="基本信息">
               <RecordField label="状态">
                 {labelOf(PLAN_STATUS_LABEL, selected.plan.status)}

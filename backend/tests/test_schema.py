@@ -18,6 +18,8 @@ EXPECTED_TABLES = {
     "task_run",
     # 事件中枢
     "event",
+    "news_batch_event",
+    "subscription_skip",
     "wake_policy",
     "wake_queue",
     "run_record",
@@ -38,6 +40,7 @@ EXPECTED_TABLES = {
     "sector_member",
     "sector_meta",
     "sector_flow_recon",
+    "sector_flow_tick",
     "news",
     "lhb_record",
     "lhb_seat",
@@ -80,6 +83,7 @@ EXPECTED_TABLES = {
     # 日终权益快照（日历两种盈亏口径的唯一数据源）
     "account_equity_daily",
     # identity（身份接入）
+    "identity_uuid_map",
     "principal",
     "agent",
     "agent_playbook_link",
@@ -101,6 +105,10 @@ EXPECTED_TABLES = {
     "agent_conversation",
     "agent_conversation_events",
     "watch_item",
+    # 记忆文件的服务端快照（item 243 S4；本地文件为准，这里只镜像）
+    "agent_memory_file",
+    # agent 产出的服务端索引 + 正文快照（item 243 S5）
+    "agent_output",
     # 群聊房间：房间/成员/消息，消息时间即 created_at（无 ingested_at）
     "chat_room",
     "chat_room_member",
@@ -121,6 +129,8 @@ EXPECTED_TABLES = {
 
 # 每一张行情表都必须带 ingested_at（双时间戳铁律，docs/time-semantics.md）
 MARKETDATA_TABLES = EXPECTED_TABLES - {
+    "news_batch_event",
+    "subscription_skip",
     "audit_log",
     "config",
     "task_run",
@@ -141,6 +151,7 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "risk_breaker",
     "agent_account_binding",
     "account_equity_daily",
+    "identity_uuid_map",
     # identity / agent 表由各自领域管理（无 ingested_at）
     "principal",
     "agent",
@@ -161,6 +172,10 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     # agent 对话事件表用 created_at（事件时间即写入时间），无 ingested_at
     "agent_conversation",
     "agent_conversation_events",
+    # 记忆快照是 agent 自己的文件，updated_at 即写入时间，没有外部采集口径
+    "agent_memory_file",
+    # 产出的 as_of 由 agent 报（内容对应的市场时点），不来自采集器
+    "agent_output",
     "watch_item",
     # 群聊房间同属 agent 领域，消息用 created_at
     "chat_room",

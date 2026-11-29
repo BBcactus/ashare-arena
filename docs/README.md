@@ -2,7 +2,7 @@
 title: 文档总览（LLM Wiki 入口）
 aliases: [Docs Index, 文档索引, MOC]
 status: living
-updated: 2026-11-25
+updated: 2026-11-28
 tags: [doc/index, domain/shared]
 code_anchor: [docs, scripts/check_docs.py]
 ---
@@ -27,7 +27,8 @@ code_anchor: [docs, scripts/check_docs.py]
 | 改行情采集 / 数据源 | [data-source-port](data-source-port.md) | [data-source-adapter](data-source-adapter.md) → [data-source-inventory](data-source-inventory.md) → [collection-schedule](collection-schedule.md) → [time-semantics](time-semantics.md) |
 | 做选股 / 形态筛选 | [pattern-screening](pattern-screening.md) | [glossary](glossary.md) → [data-model](data-model.md) kline 节 → [testing](testing.md) |
 | 改 token 计量 / 预算闸 | [cost-budget](cost-budget.md) | [agent-listener](agent-listener.md) 计量与单 run 闸 → [event-catalog](event-catalog.md) 的 `budget.*` → [data-model](data-model.md) run_record |
-| 查某轮 agent 到底收到了什么 prompt | [prompt-management](prompt-management.md) | [agent-wake-flow](agent-wake-flow.md) §4 prompt 拼接 → [agent-memory](agent-memory.md) |
+| 查某个事件怎样产生、投给谁、为什么没有唤醒 | [事件订阅、投递与消费](event-subscription-flow.md) | [事件类型目录](event-catalog.md) → [唤醒流转](agent-wake-flow.md) → [站内信分发](notification.md) |
+| 查某轮 agent 到底收到了什么 prompt | [prompt-management](prompt-management.md) | [agent-context-management](design/agent-context-management.md)（按 CLI 会话看）→ [agent-wake-flow](agent-wake-flow.md) §4 prompt 拼接 → [agent-memory](agent-memory.md) |
 | 改角色类型 / 做非交易 agent | [role-kinds](role-kinds.md) | [risk-control](risk-control.md) 授权节 → [mcp-tools](mcp-tools.md) 工具清单闸 → [agent-listener](agent-listener.md) prompt 分支 → [data-model](data-model.md) role 节 |
 | 接 agent / 加 MCP 工具 | [mcp-tools](mcp-tools.md) | [tool-descriptions](tool-descriptions.md) → [agent-cycle-and-arena](agent-cycle-and-arena.md) → [agent-bridge](agent-bridge.md) → [event-catalog](event-catalog.md) → [security](security.md) |
 | 写前端页面 | `frontend/CLAUDE.md` | **[standards/](standards/README.md)（先读，参数/单位/时间/组件/标签全在这里）** → [frontend-pages](frontend-pages.md) → [chat-ui](chat-ui.md) → [api-reference](api-reference.md) → [admin-console](admin-console.md) |
@@ -38,6 +39,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 开分支 / 写 commit / 开 PR / 处理 worktree | `.claude/skills/arena-git/SKILL.md` | `CONTRIBUTING.md`（分支 / commit / 合并 / PR 四节） |
 | 定新术语 / 新领域 | [glossary](glossary.md) | [architecture](architecture.md) → [config-and-decoupling](config-and-decoupling.md) |
 | 看接下来做什么 | [roadmap](roadmap.md) | [next-slices](next-slices.md) → [changelog](changelog.md)（已完成） |
+| 评审用户与 Agent UUID 切换及测试数据清理 | [实施方案](plan/identity-uuid-cutover.md) | [数据模型](data-model.md) → [管理后台](admin-console.md) → [listener](agent-listener.md) |
 
 ## 领域索引
 
@@ -89,13 +91,17 @@ code_anchor: [docs, scripts/check_docs.py]
 | [agent-bridge](agent-bridge.md) | 桥接接口 / 会话生命周期 / 容错契约 |
 | [agent-wake-flow](agent-wake-flow.md) | 唤醒流转（事件→队列→claim→CLI→收尾）/ 四种会话 / prompt 拼接 |
 | [prompt-management](prompt-management.md) | prompt 管理与审计设计（draft）：分段结构化 / 每轮上报入库 / 后台按轮查看与 diff / 模板分期 |
+| [agent-context-management](design/agent-context-management.md) | 上下文管理（draft）：按 CLI 会话看 prompt / system_prompt 与易变内容的边界 / 全量注入根因 / session 视图数据模型与分片 |
+| [wake-cost-and-dynamic-prompt](design/wake-cost-and-dynamic-prompt.md) | 唤醒成本与动态 prompt（draft 定稿）：2.6 万固定地板 / 缓存折扣与 500 次成本模型 / prompt 三层与角色组装 / lite 静默轮 / 批量投递 / S1–S6 |
+| [wake-quote-stream](design/wake-quote-stream.md) | 唤醒行情流与轨迹（draft 调研）：复用 events SSE 推 `event: quote` / 3 秒 × 敞口子集 + 30 秒 × 关注面全量 / listener ring buffer 与 `quote/` 目录 / 与 A 快照的「快照 vs 胶片」划界 / 推送≠唤醒 |
+| [event-catalog-audit](design/event-catalog-audit.md) | 事件目录审计（draft 调研）：58 事件查死事件（9 个无 producer）/ 4 个 append 无派发 / 合并候选 / P0 收紧到 7 个 / 11 处契约面 / 6 片落地 |
 | [agent-memory](agent-memory.md) | 记忆三层 / 四张记忆表 / 换机器·换 CLI·换 agent 的丢失边界 |
 | [agent-listener](agent-listener.md) | 常驻 daemon / SSE / 本机唤起 / 权限分级 / 安装器五项体检 / ACP adapter 与传输降级（§13.8） |
 | [cost-budget](cost-budget.md) | token 计量口径 / 三级硬闸（单 run·单 agent 日·单 room 日）/ 成本视图 |
 | [agent-lifecycle](agent-lifecycle.md) | agent 身份与状态迁移 |
 | [agent-onboarding](agent-onboarding.md) | 首次配置向导 / 与 owner 的初始化问答 / agent 自读的接入七步（`/api/v1/install.md`、`/api/v1/install/{engine}.md`、技能包 `/api/v1/skill.zip`） |
 | [agent-chat-latency](agent-chat-latency.md) | 对话时延基线 / 分层归因 |
-| [notification](notification.md) | 通知三方向 / Push 唤醒 / 人侧站内信（✅ 已实现） |
+| [notification](notification.md) | 唤醒提示与站内信 / 通知白名单 / 收件人解析与查询 |
 
 ### 契约与数据
 
@@ -103,6 +109,7 @@ code_anchor: [docs, scripts/check_docs.py]
 |---|---|
 | [data-model](data-model.md) | 7 领域表结构 / 字段 / 约束 |
 | [event-catalog](event-catalog.md) | 全部事件 type / severity / payload |
+| [事件订阅、投递与消费](event-subscription-flow.md) | 事件生产者 / 订阅与账户受众 / 资讯批次 / 消费确认与历史排查 |
 | [api-reference](api-reference.md) | REST API 清单（前端调用） |
 | [mcp-tools](mcp-tools.md) | MCP 工具清单（agent 调用）；技能包按场景从本文件切出 `references/tools-{index,market,trading,agent,strategy}.md`（构建时现切，不手抄） |
 | [tool-descriptions](tool-descriptions.md) | 工具描述 = prompt / 七段模板 |

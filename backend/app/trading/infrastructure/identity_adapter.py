@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from uuid import UUID
 
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import session_scope
@@ -18,7 +19,7 @@ def _profile(agent) -> AgentProfile | None:
         return None
     mandate = agent.mandate
     return AgentProfile(
-        agent_id=agent.id or 0,
+        agent_id=agent.id,
         limits=MandateLimits(
             max_position_pct=Decimal(str(mandate.max_position_pct)),
             max_gross_pct=Decimal(str(mandate.max_gross_pct)),
@@ -29,12 +30,12 @@ def _profile(agent) -> AgentProfile | None:
 
 
 class SqlAgentProfileAdapter:
-    async def profile_of_agent(self, agent_id: int) -> AgentProfile | None:
+    async def profile_of_agent(self, agent_id: UUID) -> AgentProfile | None:
         async with session_scope() as session:
             agent = await SqlIdentityRepository(session).get_agent(agent_id)
         return _profile(agent)
 
-    async def profile_of_principal(self, principal_id: int) -> AgentProfile | None:
+    async def profile_of_principal(self, principal_id: UUID) -> AgentProfile | None:
         async with session_scope() as session:
             agent = await SqlIdentityRepository(session).get_agent_by_principal(principal_id)
         return _profile(agent)

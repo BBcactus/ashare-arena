@@ -34,6 +34,7 @@ from app.agent.domain.models import AgendaKind, AgendaStatus
 from app.shared.events.domain.render import render_event
 from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import CN_TZ
+from tests.identity_fixtures import agent_uuid, user_uuid
 from tests.test_schedule_events import (
     AFTER_DUE,
     DUE,
@@ -42,12 +43,12 @@ from tests.test_schedule_events import (
     FakeEventStore,
 )
 
-OWNER = 2
+OWNER = user_uuid(2)
 
 
 async def _leave(repo, **overrides) -> dict:
     kwargs = {
-        "agent_id": 1,
+        "agent_id": agent_uuid(1),
         "owner_user_id": OWNER,
         "title": "明早开盘看竞价",
         "body": "盯 600000 的集合竞价，量能不到昨天的六成就算了。",
@@ -62,21 +63,21 @@ async def _leave(repo, **overrides) -> dict:
 
 
 def test_owner_origin_round_trip() -> None:
-    assert owner_origin(2) == "owner:2"
-    assert owner_origin(2, wake=False) == "owner:2;nowake"
-    assert is_owner_origin("owner:2") and is_owner_origin("owner:2;nowake")
-    assert not is_owner_origin("agent:1") and not is_owner_origin("human:2")
-    assert owner_user_id("owner:2;nowake") == 2
-    assert owner_user_id("agent:1") is None
-    assert is_wake_muted("owner:2;nowake") and not is_wake_muted("owner:2")
+    assert owner_origin(OWNER) == f"owner:{OWNER}"
+    assert owner_origin(OWNER, wake=False) == f"owner:{OWNER};nowake"
+    assert is_owner_origin(f"owner:{OWNER}") and is_owner_origin(f"owner:{OWNER};nowake")
+    assert not is_owner_origin(f"agent:{agent_uuid(1)}") and not is_owner_origin("human:2")
+    assert owner_user_id(f"owner:{OWNER};nowake") == OWNER
+    assert owner_user_id(f"agent:{agent_uuid(1)}") is None
+    assert is_wake_muted(f"owner:{OWNER};nowake") and not is_wake_muted(f"owner:{OWNER}")
 
 
 def test_agenda_entry_kind_separates_owner_from_agent() -> None:
     """三类来源各有自己的日历 kind：人留的不能被算成 agent 的议程或唤醒。"""
-    assert agenda_entry_kind("owner:2") is CalendarEntryKind.OWNER_AGENDA
-    assert agenda_entry_kind("owner:2;nowake") is CalendarEntryKind.OWNER_AGENDA
-    assert agenda_entry_kind("agent:7") is CalendarEntryKind.AGENDA
-    assert agenda_entry_kind("agent:7;schedule=schedule.reflect") is CalendarEntryKind.WAKE
+    assert agenda_entry_kind(f"owner:{OWNER}") is CalendarEntryKind.OWNER_AGENDA
+    assert agenda_entry_kind(f"owner:{OWNER};nowake") is CalendarEntryKind.OWNER_AGENDA
+    assert agenda_entry_kind(f"agent:{agent_uuid(7)}") is CalendarEntryKind.AGENDA
+    assert agenda_entry_kind(f"agent:{agent_uuid(7)};schedule=schedule.reflect") is CalendarEntryKind.WAKE
 
 
 # ------------------------------------------------------------------ 写入
@@ -87,11 +88,11 @@ async def test_owner_entry_is_written_as_owner_origin_agenda() -> None:
     fact = await _leave(repo)
 
     assert fact["created"] is True
-    assert fact["created_by"] == "owner:2"
+    assert fact["created_by"] == f"owner:{OWNER}"
     assert fact["wake"] is True
     assert fact["due_at"] == "2026-11-23T15:30:00+08:00"
     item = repo.agenda[fact["agenda_id"]]
-    assert item.agent_id == 1
+    assert item.agent_id == agent_uuid(1)
     assert item.question == "明早开盘看竞价"  # title 进 question：日历与事件标题都用它
     assert item.body and item.body.startswith("盯 600000")
     assert item.status is AgendaStatus.PENDING
@@ -153,7 +154,7 @@ async def test_title_and_body_limits_and_window() -> None:
 async def test_owner_entry_wakes_the_agent_at_due_time() -> None:
     """item 127 的核心：到点真的叫醒它，走的是既有 `agent.agenda_due` 那套派发。"""
     repo, store = FakeAgentRepo(), FakeEventStore()
-    store.subscribe(1, "agent.*")
+    store.subscribe(agent_uuid(1), "agent.*")
     long_body = "正文" * 200  # 400 字，超过事件摘要上限：证明整段随 payload 交给 agent
     fact = await _leave(repo, body=long_body)
 
@@ -166,10 +167,10 @@ async def test_owner_entry_wakes_the_agent_at_due_time() -> None:
     event = store.events[0]
     assert event.subject_type == "agenda" and event.subject_id == str(fact["agenda_id"])
     assert event.payload["from_owner"] is True
-    assert event.payload["created_by"] == "owner:2"
+    assert event.payload["created_by"] == f"owner:{OWNER}"
     assert event.payload["question"] == "明早开盘看竞价"
     assert event.payload["body"] == long_body  # 正文完整，不被摘要口径截断
-    assert [wake.agent_id for wake in store.wakes] == [1]  # 订阅的 agent 真的入队了
+    assert [wake.agent_id for wake in store.wakes] == [agent_uuid(1)]  # 订阅的 agent 真的入队了
     assert repo.agenda[fact["agenda_id"]].status is AgendaStatus.DUE
 
     # 同一条议程只叫一次（dedupe_key = agenda_due:{id}）
@@ -180,9 +181,9 @@ async def test_owner_entry_wakes_the_agent_at_due_time() -> None:
 async def test_wake_false_marks_done_without_waking() -> None:
     """关了唤醒：到点只把这条议程收掉，不投事件、不入队。"""
     repo, store = FakeAgentRepo(), FakeEventStore()
-    store.subscribe(1, "agent.*")
+    store.subscribe(agent_uuid(1), "agent.*")
     fact = await _leave(repo, wake=False)
-    assert fact["created_by"] == "owner:2;nowake"
+    assert fact["created_by"] == f"owner:{OWNER};nowake"
 
     assert await AgendaDispatcher(repo, store).execute(now=AFTER_DUE) == 0
     assert store.events == [] and store.wakes == []
@@ -196,7 +197,7 @@ def test_owner_agenda_due_is_rendered_as_a_user_message() -> None:
         {
             "question": "明早开盘看竞价",
             "kind": "plan",
-            "created_by": "owner:2",
+            "created_by": f"owner:{OWNER}",
             "from_owner": True,
             "body": "盯 600000 的集合竞价。",
         },
@@ -215,35 +216,35 @@ async def test_owner_can_delete_own_entry_only() -> None:
     repo = FakeAgentRepo()
     fact = await _leave(repo)
     await DeleteOwnerAgenda(repo).execute(
-        agent_id=1, owner_user_id=OWNER, agenda_id=fact["agenda_id"]
+        agent_id=agent_uuid(1), owner_user_id=OWNER, agenda_id=fact["agenda_id"]
     )
     assert repo.agenda == {}
 
     # agent 自己排的议程：人不能替它删（403，不是 404——它确实在我的 agent 名下）
     own = await repo.create_agenda(
-        agent_id=1, kind=AgendaKind.REVIEW, question="复盘", due_at=DUE, created_by="agent:1"
+        agent_id=agent_uuid(1), kind=AgendaKind.REVIEW, question="复盘", due_at=DUE, created_by=f"agent:{agent_uuid(1)}"
     )
     with pytest.raises(Forbidden, match="只能删除自己"):
         await DeleteOwnerAgenda(repo).execute(
-            agent_id=1, owner_user_id=OWNER, agenda_id=own.id
+            agent_id=agent_uuid(1), owner_user_id=OWNER, agenda_id=own.id
         )
     assert own.id in repo.agenda
 
     # 别人的议程 / 不属于这个 agent / 别人留的：一律 404
     with pytest.raises(NotFound):
         await DeleteOwnerAgenda(repo).execute(
-            agent_id=1, owner_user_id=OWNER, agenda_id=own.id + 99
+            agent_id=agent_uuid(1), owner_user_id=OWNER, agenda_id=own.id + 99
         )
     with pytest.raises(NotFound):
         await DeleteOwnerAgenda(repo).execute(
-            agent_id=2, owner_user_id=OWNER, agenda_id=own.id
+            agent_id=agent_uuid(2), owner_user_id=OWNER, agenda_id=own.id
         )
     stranger = await repo.create_agenda(
-        agent_id=1, kind=AgendaKind.PLAN, question="别人的留言", due_at=DUE, created_by="owner:9"
+        agent_id=agent_uuid(1), kind=AgendaKind.PLAN, question="别人的留言", due_at=DUE, created_by="owner:9"
     )
     with pytest.raises(NotFound):
         await DeleteOwnerAgenda(repo).execute(
-            agent_id=1, owner_user_id=OWNER, agenda_id=stranger.id
+            agent_id=agent_uuid(1), owner_user_id=OWNER, agenda_id=stranger.id
         )
 
 
@@ -254,17 +255,17 @@ async def test_calendar_entry_carries_owner_kind_and_created_by() -> None:
     entry = CalendarEntry(
         kind=CalendarEntryKind.OWNER_AGENDA,
         entry_id="agenda:11",
-        agent_id=1,
+        agent_id=agent_uuid(1),
         agent_name="ag1",
         title="明早开盘看竞价",
         at=DUE,
         status=str(AgendaStatus.PENDING),
         source="agenda_item",
-        created_by="owner:2",
+        created_by=f"owner:{OWNER}",
     )
     payload = entry_item(entry)
     assert payload["kind"] == "owner_agenda"
-    assert payload["created_by"] == "owner:2"
+    assert payload["created_by"] == f"owner:{OWNER}"
     assert payload["status"] == "未到期"
 
 
@@ -308,10 +309,10 @@ async def test_route_404s_before_touching_other_peoples_agent(monkeypatch):
         title="留给它的一句话", due_at=DUE, wake=True
     )
     with pytest.raises(NotFound):
-        await routes.create_my_agent_calendar_entry(user=_FakeUser(), agent_id=99, body=body)
+        await routes.create_my_agent_calendar_entry(user=_FakeUser(), agent_id=agent_uuid(99), body=body)
     with pytest.raises(NotFound):
         await routes.delete_my_agent_calendar_entry(
-            user=_FakeUser(), agent_id=99, agenda_id=1
+            user=_FakeUser(), agent_id=agent_uuid(99), agenda_id=1
         )
 
 
@@ -358,12 +359,12 @@ async def test_route_passes_user_as_owner_and_audits(monkeypatch):
         title="留给它的一句话", body="正文", due_at=DUE, wake=True
     )
     payload = await routes.create_my_agent_calendar_entry(
-        user=_FakeUser(), agent_id=3, body=body
+        user=_FakeUser(), agent_id=agent_uuid(3), body=body
     )
     assert payload["data"]["agenda_id"] == 5
-    assert captured["owner_check"] == (7, 3)
+    assert captured["owner_check"] == (7, agent_uuid(3))
     assert captured["kwargs"]["owner_user_id"] == 7
-    assert captured["kwargs"]["agent_id"] == 3
+    assert captured["kwargs"]["agent_id"] == agent_uuid(3)
     assert captured["kwargs"]["wake"] is True
     record = audits[0]
     assert record.actor_type == "owner"
@@ -382,13 +383,13 @@ async def test_calendar_read_buckets_owner_entry_on_its_due_date() -> None:
                 CalendarEntry(
                     kind=CalendarEntryKind.OWNER_AGENDA,
                     entry_id="agenda:11",
-                    agent_id=1,
+                    agent_id=agent_uuid(1),
                     agent_name="ag1",
                     title="明早开盘看竞价",
                     at=DUE,
                     status="pending",
                     source="agenda_item",
-                    created_by="owner:2",
+                    created_by=f"owner:{OWNER}",
                 )
             ]
 
@@ -400,4 +401,4 @@ async def test_calendar_read_buckets_owner_entry_on_its_due_date() -> None:
     )
     entries = result.fact["days"][0]["entries"]
     assert [item["kind"] for item in entries] == ["owner_agenda"]
-    assert entries[0]["created_by"] == "owner:2"
+    assert entries[0]["created_by"] == f"owner:{OWNER}"

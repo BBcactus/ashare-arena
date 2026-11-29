@@ -1,3 +1,5 @@
+import { PageHeader } from "@/components/layout/page-header";
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Fragment, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Download, Globe } from "lucide-react";
@@ -139,6 +141,7 @@ export function AdminAuditPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="审计日志" />
       <div className="flex flex-wrap items-center gap-2">
         <Input
           className="h-8 w-44"
@@ -209,29 +212,25 @@ export function AdminAuditPage() {
       ) : null}
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">
             审计流水
             {audit.data ? (
-              <span className="ml-1.5 font-normal text-muted-foreground num">
+              <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
                 {audit.data.total}
               </span>
             ) : null}
           </CardTitle>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {audit.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-40 w-full" />
             </div>
           ) : audit.error ? (
-            <p className="p-4 text-sm text-destructive">
-              {(audit.error as Error).message}
-            </p>
+            <ErrorState message={audit.error?.message} onRetry={() => void audit.refetch()} />
           ) : items.length === 0 ? (
-            <p className="p-4 text-sm text-muted-foreground">
-              {filtered ? "这组条件下没有记录" : "还没有审计记录"}
-            </p>
+            <EmptyState message={filtered ? "这组条件下没有记录" : "还没有审计记录"} />
           ) : (
             <Table>
               <TableHeader>
@@ -346,7 +345,7 @@ export function AdminAuditPage() {
               />
             </div>
           ) : null}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <AdminAuditTraceSheet

@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import date, time, timedelta
 from decimal import Decimal
 from typing import Any
+from uuid import UUID
 
 from app.agent.domain.calendar import (
     CalendarEntry,
@@ -64,12 +65,14 @@ def entry_item(entry: CalendarEntry) -> dict[str, Any]:
         "at": to_beijing_iso(entry.at),
         # 契约里 status 是给人看的：后端认原始枚举，展示一律中文
         "status": status_label(entry.status),
+        "raw_status": entry.status,
         "agent_id": entry.agent_id,
         "agent_name": entry.agent_name,
         "source": entry.source,
         # 来源编码：`owner:2` 是人在日历上留的，`agent:7` 是它自己排的（item 127）
         "created_by": entry.created_by,
         "body": entry.body,
+        "details": entry.details,
     }
 
 
@@ -99,7 +102,7 @@ class GetCalendar:
     equity: CalendarEquityPort | None = None
 
     async def execute(
-        self, agent_ids: list[int], *, start: date, end: date
+        self, agent_ids: list[UUID], *, start: date, end: date
     ) -> ToolResult:
         if end < start:
             raise InvalidArgument("to 不能早于 from")
@@ -153,7 +156,7 @@ class GetCalendar:
         )
 
     async def _pnl_by_day(
-        self, agent_ids: list[int], flags: list[tuple[date, bool, bool]]
+        self, agent_ids: list[UUID], flags: list[tuple[date, bool, bool]]
     ) -> tuple[dict[date, dict[str, Any]], list[str]]:
         """有快照的交易日给两种口径，其余留空；返回 (按日的 pnl, 缺口码)。"""
         trading_days = [day for day, is_trading, _ in flags if is_trading]

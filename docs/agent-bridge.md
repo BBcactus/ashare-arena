@@ -9,6 +9,8 @@ code_anchor: [backend/app/agent, backend/app/identity]
 
 # Agent Bridge —— 桥接层 + 会话事件 + 容错契约
 
+Agent UUID 取自凭证对应的 /agent/me。桥接端在心跳、订阅、认领与事件载荷传回完整标识；用于增量读取的事件游标继续递增。
+
 > 本文定义平台与外部 agent 之间的连接层。**项目与 agent 分离，靠事件流桥接。** 这是本项目的核心组件之一。
 >
 > 本地执行端（Listener 常驻进程、SSE 长连接、本机唤起 CLI、权限分级）见 `docs/agent-listener.md`。

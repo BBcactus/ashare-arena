@@ -26,6 +26,7 @@ from app.shared.events.application.wake import CompleteWake
 from app.shared.events.domain.models import RunState
 from app.shared.events.infrastructure.models import WakeQueue
 from app.shared.events.infrastructure.sql_store import SqlEventStore
+from tests.listener_uuid_fixtures import AGENT_4
 
 SESSION_ID = "wake:529"
 NOW = datetime(2026, 11, 24, 11, 5, tzinfo=UTC)
@@ -44,8 +45,9 @@ def sqlite_session(tmp_path):
         conn.execute(
             text(
                 "CREATE TABLE run_record ("
-                "id BIGINT PRIMARY KEY, agent_id BIGINT NOT NULL, "
+                "id BIGINT PRIMARY KEY, agent_id CHAR(32) NOT NULL, "
                 "session_id VARCHAR(128) NOT NULL, state TEXT NOT NULL, "
+                "prompt_claim JSON, prompt_snapshot JSON, "
                 "outcome TEXT, failure_reason TEXT, token_used BIGINT NOT NULL DEFAULT 0, "
                 # 成本列（item 111 / S1）：`close_run` 会写、`_run()` 会读
                 "token_measured BOOLEAN NOT NULL DEFAULT 0, "
@@ -89,11 +91,12 @@ def _seed_run(
         text(
             "INSERT INTO run_record "
             "(id, agent_id, session_id, state, outcome, started_at) "
-            "VALUES (:id, 4, :sid, :state, :outcome, :started)"
+            "VALUES (:id, :aid, :sid, :state, :outcome, :started)"
         ),
         {
             "id": run_id,
             "sid": SESSION_ID,
+            "aid": AGENT_4.replace("-", ""),
             "state": state,
             "outcome": outcome,
             "started": started,
@@ -105,9 +108,9 @@ def _seed_wake(session: Session, *, status: str, attempts: int) -> None:
     session.execute(
         text(
             "INSERT INTO wake_queue (id, agent_id, event_id, status, attempts) "
-            "VALUES (529, 4, 10192, :status, :attempts)"
+            "VALUES (529, :aid, 10192, :status, :attempts)"
         ),
-        {"status": status, "attempts": attempts},
+        {"status": status, "attempts": attempts, "aid": AGENT_4.replace("-", "")},
     )
 
 
@@ -239,7 +242,7 @@ async def test_run_session_skips_redelivery_when_batch_already_finished(
 
     monkeypatch.setattr(daemon_mod, "run_cli_streaming", explode)
     listener = daemon_mod.Listener(
-        daemon_mod.ListenerConfig(agent_id=4, cli="codex", workdir=tmp_path)
+        daemon_mod.ListenerConfig(agent_id=AGENT_4, cli="codex", workdir=tmp_path)
     )
     client = _FakeStateClient(finished=True)
     listener.client = client  # type: ignore[assignment]
@@ -248,7 +251,7 @@ async def test_run_session_skips_redelivery_when_batch_already_finished(
         {
             "session_id": SESSION_ID,
             "run_id": 342,
-            "agent_id": 4,
+            "agent_id": AGENT_4,
             "event_payload": {"batch_id": "turn-e03596dc"},
         }
     )
@@ -257,7 +260,7 @@ async def test_run_session_skips_redelivery_when_batch_already_finished(
     assert client.state_calls == ["turn-e03596dc"]
     assert client.done_calls == [(SESSION_ID, "blocked", "本轮已有终态，重投跳过")]
     # 没有建 runs 目录、没有写任何 turn 事件（FakeStateClient 压根没实现）
-    assert not (tmp_path / "agent-4" / "runs").exists()
+    assert not (tmp_path / "agent-d51d9b8e-4a3b-4733-9f2c-000000000004" / "runs").exists()
 
 
 async def test_drain_claims_one_at_a_time(tmp_path) -> None:
@@ -279,7 +282,7 @@ async def test_drain_claims_one_at_a_time(tmp_path) -> None:
 
     client = _Client()
     listener = daemon_mod.Listener(
-        daemon_mod.ListenerConfig(agent_id=4, cli="codex", workdir=tmp_path)
+        daemon_mod.ListenerConfig(agent_id=AGENT_4, cli="codex", workdir=tmp_path)
     )
     listener.client = client  # type: ignore[assignment]
 

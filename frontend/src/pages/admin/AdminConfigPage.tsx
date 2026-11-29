@@ -1,3 +1,5 @@
+import { PageHeader } from "@/components/layout/page-header";
+import { EmptyState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Lock } from "lucide-react";
@@ -193,6 +195,7 @@ export function AdminConfigPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="配置中心" />
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1">
           {groups.map((value) => (
@@ -217,17 +220,17 @@ export function AdminConfigPage() {
       </div>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">
             可调参数
             {config.data ? (
-              <span className="ml-1.5 font-normal text-muted-foreground num">
+              <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
                 {items.length}
               </span>
             ) : null}
           </CardTitle>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {config.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-40 w-full" />
@@ -251,7 +254,7 @@ export function AdminConfigPage() {
                   <TableHead>类型</TableHead>
                   <TableHead>说明</TableHead>
                   <TableHead>更新</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
+                  <TableHead className="text-right tabular-nums">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -294,7 +297,7 @@ export function AdminConfigPage() {
                         {entry.updated_at ? formatBeijingTime(entry.updated_at) : ""}
                       </div>
                     </TableCell>
-                    <TableCell className="text-right align-top">
+                    <TableCell className="text-right tabular-nums align-top">
                       <div className="flex justify-end gap-1">
                         {canWrite ? (
                           <Button
@@ -321,11 +324,11 @@ export function AdminConfigPage() {
               </TableBody>
             </Table>
           )}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">写死配置（只读）</CardTitle>
         </CardHeader>
         <CardContent className="grid gap-4 sm:grid-cols-2">
@@ -465,7 +468,7 @@ export function AdminConfigPage() {
                 {(history.error as Error).message}
               </p>
             ) : (history.data?.items.length ?? 0) === 0 ? (
-              <p className="text-sm text-muted-foreground">还没有变更记录</p>
+              <EmptyState message="还没有变更记录" />
             ) : (
               history.data!.items.map((version) => (
                 <div

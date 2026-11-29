@@ -1,5 +1,5 @@
 import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { Markdown } from "@/components/ui/markdown";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import type { Contest } from "@/lib/competition-types";
@@ -21,7 +21,7 @@ export function ContestPromptCard({ contest }: { contest: Contest }) {
 
   return (
     <Card>
-      <CardHeader className="flex-row items-center justify-between space-y-0 pb-3">
+      <CardHeaderRow>
         <div className="flex flex-wrap items-center gap-2">
           <CardTitle className="text-base">本场提示词</CardTitle>
           {meta.version ? <Badge variant="outline">{meta.version}</Badge> : null}
@@ -29,7 +29,7 @@ export function ContestPromptCard({ contest }: { contest: Contest }) {
         {meta.version ? (
           <span className="text-xs text-muted-foreground">{note}</span>
         ) : null}
-      </CardHeader>
+      </CardHeaderRow>
       <CardContent>
         {prompt ? (
           <ScrollArea className="max-h-72">

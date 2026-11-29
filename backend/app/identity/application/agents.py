@@ -12,6 +12,7 @@ import secrets
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
+from uuid import UUID
 
 from app.core.config import settings
 from app.identity.domain.models import (
@@ -26,31 +27,23 @@ from app.identity.domain.models import (
     PairingCode,
     PrincipalKind,
 )
-from app.identity.domain.ports import IdentityRepositoryPort, RoleCatalogPort
+from app.identity.domain.ports import (
+    AgentAccountRulesPort,
+    IdentityRepositoryPort,
+    RoleCatalogPort,
+)
 from app.shared.agent_purge.domain import AgentPurgePort
-from app.shared.events.domain.catalog import EVENT_SEVERITY
+
+# 默认订阅放在 `shared/events/domain`（`shared/events` 判定「是否默认订阅」时要用，
+# 不能反向依赖 identity）；这里 re-export 保持调用方 import 路径不变（item 286-S2）。
+from app.shared.events.domain.config_diff import config_changed_event
+from app.shared.events.domain.defaults import DEFAULT_SUBSCRIPTIONS
 from app.shared.events.domain.models import NewEvent, WakePolicyRecord
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import now_utc
 
-# 默认订阅：P0 全订 + 节律 + 行情/风控/成交 + owner 指令
-DEFAULT_SUBSCRIPTIONS: tuple[str, ...] = (
-    *(t for t, s in sorted(EVENT_SEVERITY.items()) if s == 0),
-    "schedule.*",
-    "market.*",
-    "risk.*",
-    "trading.order_filled",
-    "trading.order_partial",
-    "trading.order_rejected",
-    "trading.order_cancelled",
-    "agent.agenda_due",
-    "agent.plan_invalidated",
-    # 任务板（item 111 / S5）：只订「收到任务」，不订「任务回执」——发起方下次唤醒
-    # 用 task_list 读状态，避免每条 accept/decline 再唤醒一次（100 条任务=100 次风暴）。
-    "agent.task_assigned",
-    "human.directive",
-)
+# 默认订阅的定义已移到 `app.shared.events.domain.defaults`（re-export 见上方 import）。
 
 # 注意力预算（`agent-cycle-and-arena.md` §5）
 # token 上限按「一次唤醒跑一个长会话」的实测量级给：复盘/调研/挖掘这类活一天
@@ -67,8 +60,27 @@ PAIRING_CODE_TTL_HOURS = 24
 APIKEY_TTL_DAYS = 365
 
 
+def _actor_origin(agent: Agent) -> str:
+    """owner 操作的 `agent.*` 事件用哪个 `origin`。
+
+    **不能写 `agent:{id}`**：那是「agent 自己的副作用」，`matching.is_reflow` 会把它当成
+    回灌、60 秒内不给同一个 agent 派唤醒——owner 点「恢复」就永远叫不醒它（item 288 片2
+    把启停/解绑/删除的投递从 `append` 改成 `emit` 之后才暴露出来：改之前它们根本不派发，
+    所以这个 origin 写错也没人发现）。同一件事在 `agent.config_changed` 上已经踩过一次，
+    口径与那里一致：`user:{owner}`，没有归属人时退回 `owner`。
+    """
+    if agent.owner_user_id is None:
+        return "owner"
+    return f"user:{agent.owner_user_id}"
+
+
 def hash_secret(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+#: agent apikey 的固定前缀。签发与「凭证类型判定」（`require_user` 区分 apikey/JWT）共用，
+#: 别在两处各写一个字面量——改前缀时只改这里。
+APIKEY_PREFIX = "zt_"
 
 
 def new_secret(prefix: str = "") -> str:
@@ -100,7 +112,7 @@ class CreateAgent:
         max_held_orders_per_day: int | None = None,
         auto_level: str = AutoLevel.L2.value,
         memory_namespace: str | None = None,
-        owner_user_id: int | None = None,
+        owner_user_id: UUID | None = None,
     ) -> Agent:
         if not name.strip():
             raise InvalidArgument("agent name 必填")
@@ -172,7 +184,9 @@ class CreateAgent:
         await self.events.upsert_policy(
             WakePolicyRecord(
                 agent_id=agent.id,
-                subscribe_on=list(DEFAULT_SUBSCRIPTIONS),
+                # 去重：默认订阅里 P0 全订与显式项可能重叠，写库前再兜一次，避免
+                # 管理端表格出现两行同 pattern（item 286-S2）。
+                subscribe_on=list(dict.fromkeys(DEFAULT_SUBSCRIPTIONS)),
                 subscribe_where={},
                 priority=2,
                 budget=dict(DEFAULT_BUDGET),
@@ -191,7 +205,7 @@ class IssuePairingCode:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         ttl_hours: int = PAIRING_CODE_TTL_HOURS,
         engine: str | None = None,
         now: datetime | None = None,
@@ -246,7 +260,7 @@ class ExchangePairingCode:
             for key in await self.repo.list_api_keys(agent.principal_id):
                 if key.status == ApiKeyStatus.ACTIVE:
                     await self.repo.revoke_api_key(key.id, now)
-        plain = new_secret("zt_")
+        plain = new_secret(APIKEY_PREFIX)
         api_key = await self.repo.create_api_key(
             principal_id=pairing.principal_id,
             key_hash=hash_secret(plain),
@@ -270,7 +284,7 @@ class IssueApiKey:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         name: str = "default",
         ttl_days: int = APIKEY_TTL_DAYS,
         now: datetime | None = None,
@@ -279,7 +293,7 @@ class IssueApiKey:
         agent = await self.repo.get_agent(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
-        plain = new_secret("zt_")
+        plain = new_secret(APIKEY_PREFIX)
         api_key = await self.repo.create_api_key(
             principal_id=agent.principal_id,
             key_hash=hash_secret(plain),
@@ -368,20 +382,24 @@ class UpdateAgentProfile:
     - 附加越出角色 `allowed_playbooks` 只 warning 不拦——`allowed_playbooks` 在角色侧
       本来就是软校验（`strategy.domain.models.check_allowed_playbooks`），硬拦会把
       已有 agent 卡死，也与「真正越权在交易风控做」的口径一致。
+    - **账户级打法白名单（item 275-S4）是硬拦**：改主打法 / 附加打法时 key 必须在
+      「该 agent 默认账户」的 `allowed_playbooks` 里（空数组 = 不限），否则 403
+      `risk.mandate.playbook`。没有账户绑定 / 没注入账户端口时跳过，保持老数据可改。
     """
 
     repo: IdentityRepositoryPort
     catalog: RoleCatalogPort | None = None
+    account_rules: AgentAccountRulesPort | None = None
 
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         name: str | None = None,
         role: str | None = None,
         playbook_id: int | None | object = _UNSET,
         additional_playbook_ids: list[int] | None | object = _UNSET,
-        viewer_user_id: int | None = None,
+        viewer_user_id: UUID | None = None,
         viewer_is_admin: bool = False,
         max_position_pct: float | None = None,
         max_gross_pct: float | None = None,
@@ -427,6 +445,15 @@ class UpdateAgentProfile:
                 viewer_is_admin=viewer_is_admin,
                 warnings=warnings,
             )
+        await self._check_account_playbooks(
+            agent_id,
+            main=(
+                int(playbook_id)  # type: ignore[arg-type]
+                if playbook_id is not _UNSET and playbook_id is not None
+                else None
+            ),
+            additional=additional,
+        )
         mandate_fields = {
             "max_position_pct": max_position_pct,
             "max_gross_pct": max_gross_pct,
@@ -484,11 +511,112 @@ class UpdateAgentProfile:
         )
         if additional is not None:
             await self.repo.replace_additional_playbooks(agent_id, additional)
-        await self.repo.commit()
-        fresh = await self.repo.get_agent(agent_id) if additional is not None else None
-        return AgentProfileUpdate(
-            agent=fresh or updated or agent, warnings=tuple(warnings)
+        after_agent = (
+            await self.repo.get_agent(agent_id) if additional is not None else None
+        ) or updated or agent
+        before = await self._profile_snapshot(agent)
+        after = await self._profile_snapshot(after_agent)
+        event = config_changed_event(
+            agent_id=agent_id,
+            before=before,
+            after=after,
+            by=f"user:{viewer_user_id}" if viewer_user_id is not None else "owner",
+            at=now_utc(),
+            # 不能写 `agent:{id}`：那是「agent 自己的副作用」，matching.is_reflow 会当成
+            # 回灌、60 秒内不给同一个 agent 派唤醒——owner 改配置就永远叫不醒它。
+            origin=f"user:{viewer_user_id}" if viewer_user_id is not None else "owner",
         )
+        if event is not None:
+            # 走 `repo.emit`（派发）而不是 `EventStorePort.append`（只落库）：
+            # 改了配置却不叫醒 agent，它下一轮 prompt 里还是旧快照（item 288 片2）。
+            # 与写库同一个事务：`emit` 用仓储自己的 session，`commit` 在本方法末尾。
+            await self.repo.emit(event)
+        await self.repo.commit()
+        return AgentProfileUpdate(agent=after_agent, warnings=tuple(warnings))
+
+    async def _profile_snapshot(self, agent: Agent) -> dict[str, object]:
+        """把 agent 的配置面拍平成 `config_diff.CONFIG_FIELDS` 认的键（`agent.config_changed`）。
+
+        打法用**目录 key**而不是 `#id`：agent 在 prompt 里看到的是名字，`playbook 34 → 37`
+        对它没有意义。目录端口没注入 / 查不到时退回 id，至少还能看出「变了」。
+        """
+        ids = {
+            playbook_id
+            for playbook_id in (
+                agent.playbook_id,
+                *agent.additional_playbook_ids,
+            )
+            if playbook_id is not None
+        }
+        keys: dict[int, str] = {}
+        if ids and self.catalog is not None:
+            keys = await self.catalog.playbook_keys(sorted(ids))
+
+        def _name(playbook_id: int | None) -> str:
+            if playbook_id is None:
+                return ""
+            return keys.get(playbook_id) or f"#{playbook_id}"
+
+        mandate = agent.mandate
+        return {
+            "role": agent.role,
+            "playbook": _name(agent.playbook_id),
+            "additional_playbooks": [_name(pid) for pid in agent.additional_playbook_ids],
+            "mandate.max_position_pct": mandate.max_position_pct,
+            "mandate.max_gross_pct": mandate.max_gross_pct,
+            "mandate.max_daily_loss_pct": mandate.max_daily_loss_pct,
+            "mandate.max_trades_per_day": mandate.max_trades_per_day,
+            "max_held_orders_per_day": agent.max_held_orders_per_day,
+            "autoexec_enabled": agent.autoexec_enabled,
+            "auto_level": str(agent.auto_level),
+            "owner_user_id": agent.owner_user_id,
+            "capabilities": agent.capabilities_override,
+        }
+
+    async def _check_account_playbooks(
+        self,
+        agent_id: UUID,
+        *,
+        main: int | None,
+        additional: list[int] | None,
+    ) -> None:
+        """账户打法白名单硬校验（item 275-S4）。
+
+        只校验**这次请求实际写入**的 id：没改主打法时不去复核存量主打法，免得账户
+        白名单一收紧就把「只想加一条附加」的旧 agent 全部卡死。默认账户没有规则 /
+        没有绑定 / 用例没注入账户端口 → 跳过（老数据与旧调用口径不变）。
+        """
+        if self.account_rules is None or self.catalog is None:
+            return
+        requested: list[int] = []
+        if main is not None:
+            requested.append(main)
+        if additional:
+            requested.extend(int(pid) for pid in additional)
+        requested = list(dict.fromkeys(requested))
+        if not requested:
+            return
+        snapshot = await self.account_rules.default_account_rules(agent_id)
+        if snapshot is None:
+            return
+        allowed = list(snapshot.allowed_playbooks)
+        if not allowed:
+            return  # 空数组 = 不限
+        keys = await self.catalog.playbook_keys(requested)
+        for playbook_id in requested:
+            key = keys.get(playbook_id)
+            if key is None:
+                continue
+            if key not in allowed:
+                raise Forbidden(
+                    f"打法 {key} 不在该 agent 默认账户的允许打法内（允许：{'、'.join(allowed)}）",
+                    code="risk.mandate.playbook",
+                    detail={
+                        "playbook": key,
+                        "playbook_id": playbook_id,
+                        "allowed_playbooks": allowed,
+                    },
+                )
 
     async def _normalize_additional(
         self,
@@ -496,7 +624,7 @@ class UpdateAgentProfile:
         *,
         requested: list[int],
         main: int | None,
-        viewer_user_id: int | None,
+        viewer_user_id: UUID | None,
         viewer_is_admin: bool,
         warnings: list[str],
     ) -> list[int]:
@@ -562,10 +690,9 @@ class SetAgentStatus:
     """
 
     repo: IdentityRepositoryPort
-    events: EventStorePort
 
     async def execute(
-        self, *, agent_id: int, status: AgentStatus | str, now: datetime | None = None
+        self, *, agent_id: UUID, status: AgentStatus | str, now: datetime | None = None
     ) -> Agent:
         target = status if isinstance(status, AgentStatus) else AgentStatus(str(status))
         if target == AgentStatus.DISABLED:
@@ -581,7 +708,9 @@ class SetAgentStatus:
             return agent  # 幂等：重复点「暂停」不重复记账
         previous = agent.status
         updated = await self.repo.set_agent_status(agent_id, target.value)
-        await self.events.append(
+        # 派发（不是 append）：恢复唤醒的那一次必须真的叫醒它，否则 agent 不知道自己
+        # 已经被恢复；暂停时事件同样入队，`/wakes/claim` 按 status 扣着，恢复后补送。
+        await self.repo.emit(
             NewEvent(
                 type="agent.status_changed",
                 subject_type="agent",
@@ -593,7 +722,7 @@ class SetAgentStatus:
                     "target_agent_id": agent_id,
                 },
                 dedupe_key=f"agent.status_changed:{agent_id}:{now.isoformat()}",
-                origin=f"agent:{agent_id}",
+                origin=_actor_origin(agent),
                 as_of=now,
             )
         )
@@ -606,10 +735,9 @@ class UnbindEngine:
     """解绑执行端：吊销全部凭据 + 清 engine，记忆/笔记/计划全保留。"""
 
     repo: IdentityRepositoryPort
-    events: EventStorePort
 
     async def execute(
-        self, *, agent_id: int, reason: str = "owner_unbind", now: datetime | None = None
+        self, *, agent_id: UUID, reason: str = "owner_unbind", now: datetime | None = None
     ) -> tuple[Agent, int]:
         now = now or now_utc()
         agent = await self.repo.get_agent(agent_id)
@@ -622,7 +750,7 @@ class UnbindEngine:
                 revoked += 1
         previous_engine = agent.engine.value if agent.engine is not None else None
         updated = await self.repo.set_agent_engine(agent_id, None, None)
-        await self.events.append(
+        await self.repo.emit(
             NewEvent(
                 type="agent.unbound",
                 subject_type="agent",
@@ -634,7 +762,7 @@ class UnbindEngine:
                     "target_agent_id": agent_id,
                 },
                 dedupe_key=f"agent.unbound:{agent_id}:{now.isoformat()}",
-                origin=f"agent:{agent_id}",
+                origin=_actor_origin(agent),
                 as_of=now,
             )
         )
@@ -661,15 +789,28 @@ class DeleteAgent:
       名字由部分唯一索引 `uq_agent_name_active` 放出来，也能重建同名 agent。
 
     两条路都：吊销 apikey、解绑引擎、清运行时行（凭据/绑定/唤醒队列/会话）、
-    发 `agent.deleted`（listener 收到后清本机目录）。
+    派发 `agent.deleted`（事件流留痕 + 旁路钩子；listener 真正的下线信号是它下一次
+    轮询拿到的 401，见 `agent/listener/daemon.py` `_drain`）。
 
     **在途资产拒绝删除**（item 151）：单独一个 agent 只要在它名下的账户上还有非零持仓
     或未完成委托，就直接 409 `agent.delete_blocked`，什么都不写。理由与券商销户一致——
     删掉绑定行之后账户失去操作者，持仓没人平、冻结资金没人解，事后只能靠人肉修库。
 
     顺序：先查在途（只读）→ 再吊销与解绑（写操作）→ inspect（此时不会新增历史行）
-    → 按分流删除。分流的判定必须在**写之前**：inspect 之后如果先改 `status`，旧实现会把
-    「有没有历史」和「是不是删过」混在一个字段里，分不清。
+    → **先发 `agent.deleted`** → 按分流删除 → 清运行时行。分流的判定必须在**写之前**：
+    inspect 之后如果先改 `status`，旧实现会把「有没有历史」和「是不是删过」混在一个
+    字段里，分不清。
+
+    **为什么事件要先发后清**（item 288 片2）：`PublishEvent` 靠 `wake_policy` 匹配订阅，
+    而 `purge_runtime` 正是删 `wake_policy` / `wake_queue` 的那一步——放在清之后派发，
+    订阅已经没了，事件只会落库、匹配不到任何人；放在硬删（`purge_owned` /
+    `hard_delete`）之后，旁路钩子拿到的是「agent 行已经不在了」（站内信按
+    `agent_contact(agent_id)` 取 owner），只能跳过。所以顺序是先派发、再删。
+
+    但这**只**保证「派发那一刻订阅还在」：同一事务里 `purge_runtime` 随后就会把刚进
+    `wake_queue` 的行删掉，所以 `agent.deleted` 不会成为 listener 的唤醒项。listener 真正
+    的下线信号是下一次轮询 `/wakes/*` 的 401（`app/agent/listener/daemon.py` 的
+    `_retire`），`agent.deleted` 是事件流里的留痕与旁路钩子的输入，不是投递通道。
 
     `audit_log` / `event` 一律不动——删除之后仍要能追溯谁在什么时候做了什么。
 
@@ -678,10 +819,9 @@ class DeleteAgent:
     """
 
     repo: IdentityRepositoryPort
-    events: EventStorePort
     purge: AgentPurgePort
 
-    async def execute(self, *, agent_id: int, now: datetime | None = None) -> DeleteAgentResult:
+    async def execute(self, *, agent_id: UUID, now: datetime | None = None) -> DeleteAgentResult:
         now = now or now_utc()
         agent = await self.repo.get_agent(agent_id)
         if agent is None:
@@ -702,19 +842,10 @@ class DeleteAgent:
         await self.repo.set_agent_engine(agent_id, None, None)
 
         report = await self.purge.inspect(agent_id)
-        if report.has_history:
-            mode = "soft"
-            updated = await self.repo.mark_agent_deleted(agent_id, now)
-        else:
-            mode = "hard"
-            await self.purge.purge_owned(agent_id)
-            await self.purge.hard_delete(agent_id)
-            # agent 行已物理删除，返回的内存对象要反映终态（响应里不显示「活跃」）
-            updated = replace(agent, status=AgentStatus.DISABLED, deleted_at=now)
-
-        # `apikey` 没有 agent_id（挂在 principal 上），principal_id 必须在硬删之前取好
-        purged = {"runtime": await self.purge.purge_runtime(agent_id, agent.principal_id)}
-        await self.events.append(
+        mode = "soft" if report.has_history else "hard"
+        # 先发后清：`purge_runtime` 会删 `wake_policy`（订阅）与 `wake_queue`，硬删还会
+        # 删掉 agent 行；放在它们之后派发就匹配不到订阅、旁路钩子也查不到 agent 行。
+        await self.repo.emit(
             NewEvent(
                 type="agent.deleted",
                 subject_type="agent",
@@ -727,10 +858,20 @@ class DeleteAgent:
                     "mode": mode,
                 },
                 dedupe_key=f"agent.deleted:{agent_id}",
-                origin=f"agent:{agent_id}",
+                origin=_actor_origin(agent),
                 as_of=now,
             )
         )
+        if mode == "soft":
+            updated = await self.repo.mark_agent_deleted(agent_id, now)
+        else:
+            await self.purge.purge_owned(agent_id)
+            await self.purge.hard_delete(agent_id)
+            # agent 行已物理删除，返回的内存对象要反映终态（响应里不显示「活跃」）
+            updated = replace(agent, status=AgentStatus.DISABLED, deleted_at=now)
+
+        # `apikey` 没有 agent_id（挂在 principal 上），principal_id 必须在硬删之前取好
+        purged = {"runtime": await self.purge.purge_runtime(agent_id, agent.principal_id)}
         # 与删除同一个事务：失败一起回滚，不留「agent 已删但订阅还在」的中间态
         await self.repo.commit()
         return DeleteAgentResult(agent=updated or agent, mode=mode, purged=purged)
@@ -750,6 +891,7 @@ def _to_decimal(value: float | str) -> Decimal:
 
 
 __all__ = [
+    "APIKEY_PREFIX",
     "AgentProfileUpdate",
     "Authenticate",
     "CreateAgent",

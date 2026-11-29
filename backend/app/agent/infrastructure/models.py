@@ -1,7 +1,9 @@
 """编排领域持久化表（desk / agenda_item / note / plan / chat_message / conversation / watch_item）。"""
 from __future__ import annotations
 
+import uuid
 from datetime import date, datetime
+from decimal import Decimal
 
 from sqlalchemy import (
     Boolean,
@@ -10,8 +12,10 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     UniqueConstraint,
+    Uuid,
     desc,
     func,
     text,
@@ -28,7 +32,7 @@ class Desk(Base):
 
     __tablename__ = "desk"
 
-    agent_id: Mapped[int] = mapped_column(ID, primary_key=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
     thesis: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     watchlist: Mapped[list] = mapped_column(
         JSONB, nullable=False, server_default=text("'[]'::jsonb")
@@ -54,7 +58,7 @@ class AgendaItem(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     kind: Mapped[str] = mapped_column(TEXT, nullable=False)  # plan/risk/review/research/opportunity
     question: Mapped[str] = mapped_column(TEXT, nullable=False)
     due_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
@@ -79,7 +83,7 @@ class Note(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     subject: Mapped[str] = mapped_column(TEXT, nullable=False)
     claim: Mapped[str] = mapped_column(TEXT, nullable=False)
     evidence: Mapped[str] = mapped_column(TEXT, nullable=False)
@@ -98,7 +102,7 @@ class Plan(Base):
     )
 
     plan_id: Mapped[str] = mapped_column(TEXT, primary_key=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     thesis: Mapped[str] = mapped_column(TEXT, nullable=False)
     evidence: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     triggers: Mapped[dict] = mapped_column(
@@ -144,7 +148,7 @@ class ChatMessage(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     role: Mapped[str] = mapped_column(TEXT, nullable=False)  # user/agent/system
     content: Mapped[str] = mapped_column(TEXT, nullable=False)
     trace_id: Mapped[str | None] = mapped_column(TEXT)
@@ -167,7 +171,7 @@ class AgentConversation(Base):
     __tablename__ = "agent_conversation"
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False, unique=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, unique=True)
     title: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     # 由 `UPDATE ... last_sequence = last_sequence + N RETURNING` 原子分配
     last_sequence: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
@@ -221,7 +225,7 @@ class WatchItem(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     code: Mapped[str] = mapped_column(TEXT, nullable=False)
     name: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'user'"))
@@ -231,6 +235,11 @@ class WatchItem(Base):
     )
     on_trigger: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'every'"))
     expires_at: Mapped[datetime | None] = mapped_column(TZ)
+    # 创建时的行情快照：加入价 / 加入时涨跌幅（ratio）/ 行情时间。
+    # 写入后不再更新；「加入后涨跌幅」由前端用现价与 add_price 现算，不落库。
+    add_price: Mapped[Decimal | None] = mapped_column(Numeric(18, 4))
+    add_change_pct: Mapped[Decimal | None] = mapped_column(Numeric(18, 6))
+    add_quote_at: Mapped[datetime | None] = mapped_column(TZ)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 
@@ -249,7 +258,7 @@ class ChatRoom(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    owner_user_id: Mapped[int] = mapped_column(ID, nullable=False)
+    owner_user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     name: Mapped[str] = mapped_column(TEXT, nullable=False)
     kind: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'group'"))
     #: 回复模式：`mention`（只有 @ 唤醒，历史行为）/ `digest`（免 @，按窗口合并）
@@ -279,7 +288,7 @@ class ChatRoomMember(Base):
     __table_args__ = (Index("ix_chat_room_member_agent", "agent_id"),)
 
     room_id: Mapped[int] = mapped_column(ID, primary_key=True)
-    agent_id: Mapped[int] = mapped_column(ID, primary_key=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
     role: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'agent'"))
     joined_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
@@ -293,7 +302,7 @@ class ChatRoomMessage(Base):
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     room_id: Mapped[int] = mapped_column(ID, nullable=False)
     sender_type: Mapped[str] = mapped_column(TEXT, nullable=False)  # user/agent/system
-    sender_id: Mapped[int] = mapped_column(ID, nullable=False)
+    sender_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     content: Mapped[str] = mapped_column(TEXT, nullable=False)
     #: 引用回复：指向同房间另一条消息（撤回后仍保留，前端显示「原消息已撤回」）
     reply_to_id: Mapped[int | None] = mapped_column(ID, nullable=True)
@@ -354,8 +363,8 @@ class ChatDmRead(Base):
     __tablename__ = "chat_dm_read"
     __table_args__ = (Index("ix_chat_dm_read_agent", "agent_id"),)
 
-    principal_id: Mapped[int] = mapped_column(ID, primary_key=True)
-    agent_id: Mapped[int] = mapped_column(ID, primary_key=True)
+    principal_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
     last_read_id: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
@@ -383,8 +392,8 @@ class AgentTask(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    from_agent_id: Mapped[int] = mapped_column(ID, nullable=False)
-    to_agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    from_agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    to_agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     title: Mapped[str] = mapped_column(TEXT, nullable=False)
     brief: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     status: Mapped[str] = mapped_column(
@@ -412,17 +421,10 @@ class RunPrompt(Base):
 
     __tablename__ = "run_prompt"
     __table_args__ = (
-        # 库里是**唯一索引**（迁移 `20261234_prompt01_run_prompt` 用 create_index 建），
-        # 不是 UNIQUE 约束；声明成 Index(unique=True) 与库形态一致。应用层写冲突走
-        # `index_elements=[...]`（见 `prompt_repository.py`），两种形态都能命中。
-        Index(
-            "uq_run_prompt_turn",
-            "agent_id",
-            "session_id",
-            "variant",
-            "attempt",
-            unique=True,
-        ),
+        Index("uq_run_prompt_turn", "agent_id", "session_id", "variant", "attempt",
+              unique=True, postgresql_where=text("run_id IS NULL")),
+        Index("uq_run_prompt_attempt", "agent_id", "run_id", "session_id", "variant", "attempt",
+              unique=True, postgresql_where=text("run_id IS NOT NULL")),
         Index(
             "ix_run_prompt_agent_time",
             "agent_id",
@@ -431,11 +433,20 @@ class RunPrompt(Base):
         ),
         Index("ix_run_prompt_session", "session_id"),
         Index("ix_run_prompt_sha", "content_sha256"),
+        # 按「CLI 会话」聚合（item 243 S1b）：一个会话里发了几轮、其中几次走了全量。
+        # 老行 context_session_id 是 NULL（真值不可知，不回填），聚合时单独一组。
+        Index(
+            "ix_run_prompt_context_session",
+            "agent_id",
+            "context_session_id",
+            desc("ingested_at"),
+        ),
+        Index("ix_run_prompt_batch", "batch_id"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     #: 不建跨域外键（`docs/prompt-management.md` §5.1）：run 记录在 shared.events
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     run_id: Mapped[int | None] = mapped_column(ID, nullable=True)
     session_id: Mapped[str] = mapped_column(TEXT, nullable=False)
     batch_id: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
@@ -471,6 +482,10 @@ class RunPrompt(Base):
     system_channel: Mapped[str | None] = mapped_column(TEXT, nullable=True)
     #: 进 system 段的字数；inline 时为 0（静态段仍在 content 里），未上报为 NULL。
     system_chars: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: 本轮**实际使用**的 CLI 会话 id（item 243 S1b）：ACP 是 `session/new` 返回 /
+    #: `session/load` 成功的 id，CLI 是 `--resume` 的会话号。NULL = 本轮没有会话
+    #: （inline / 起进程就失败）**或**老 listener 不上报——两种都不可知，不回填。
+    context_session_id: Mapped[str | None] = mapped_column(TEXT, nullable=True)
     #: 列名是 `session`（文档 DDL），属性叫 session_info 以避免和 ORM Session 混淆
     session_info: Mapped[dict] = mapped_column(
         "session", JSONB, nullable=False, server_default=text("'{}'::jsonb")
@@ -479,3 +494,86 @@ class RunPrompt(Base):
     ingested_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now()
     )
+
+
+class AgentMemoryFile(Base):
+    """agent 记忆文件的服务端快照（`docs/agent-memory.md` §3）。
+
+    口径是「文件为准 + 服务端快照」：agent 在 workdir 里读写 `AGENTS.md` / `SOUL.md` / `MEMORY.md` /
+    `memory/**/*.md`，listener 轮末把变化上传到这里、唤醒时按 `version` 下发。
+    这张表**不替代** desk / note / plan——结构化记忆仍走那四张表，这里只镜像文件。
+
+    `(agent_id, path)` 唯一；`version` 是乐观锁，listener 上传必须带 `base_version`，
+    对不上就 409（服务端内容另存本地副本、本地版本保留，谁也不自动覆盖）。
+    """
+
+    __tablename__ = "agent_memory_file"
+    __table_args__ = (
+        UniqueConstraint("agent_id", "path", name="uq_agent_memory_file_agent_path"),
+        CheckConstraint("version >= 1", name="version_positive"),
+        CheckConstraint("size >= 0", name="size_non_negative"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    #: 相对 workdir 的路径，由 domain 层校验。
+    path: Mapped[str] = mapped_column(TEXT, nullable=False)
+    content: Mapped[str] = mapped_column(TEXT, nullable=False)
+    #: 服务端按收到的 UTF-8 字节重算，不信任客户端上报。
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    size: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+
+
+class AgentOutput(Base):
+    """agent 产出（日记 / 计划复盘 / 日复盘 / 深度研究 / 笔记）的服务端索引与正文快照。
+
+    口径见 `docs/design/agent-capabilities.md` §3.7：workdir 的
+    `outputs/<kind>/<date>-<slug>.md` 是草稿，这张表是**索引 + 快照**（前端列表/搜索/
+    详情、跨机器、按可见性分享）。正文 ≤256KB 落 `content_md`，更大的落盘，
+    `content_path` 存相对路径（`data/outputs/<agent_id>/<id>/content.md`）。
+
+    `(agent_id, slug)` 唯一；`version` 只在正文变化时 +1（改可见性不动它）。
+    """
+
+    __tablename__ = "agent_output"
+    __table_args__ = (
+        UniqueConstraint("agent_id", "slug", name="uq_agent_output_agent_slug"),
+        CheckConstraint("version >= 1", name="version_positive"),
+        CheckConstraint("size_bytes >= 0", name="size_bytes_non_negative"),
+        Index("ix_agent_output_agent_created", "agent_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    #: `diary | plan_review | daily_review | research | note`（domain 层校验）。
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)
+    title: Mapped[str] = mapped_column(TEXT, nullable=False)
+    #: 服务端索引键，URL 里直接用它；不允许纯数字（会和 `id` 查询混淆）。
+    slug: Mapped[str] = mapped_column(TEXT, nullable=False)
+    #: 正文；超 256KB 时为空串，正文在 `content_path`。
+    content_md: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    #: 服务端按收到的 UTF-8 字节重算，不信任客户端上报。
+    content_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    #: 大正文的盘上相对路径（`data/outputs/<agent_id>/<id>/content.md`）；小正文为空。
+    content_path: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    #: 相对 workdir 的来源路径（`outputs/<kind>/<date>-<slug>.md`），审计用。
+    source_path: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    #: `private | owner | room`；默认 private，room 只能 owner 显式设。
+    visibility: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'private'")
+    )
+    room_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    #: 内容对应的市场时点（不是入库时间，见 `docs/time-semantics.md`）。
+    as_of: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    trace_id: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    size_bytes: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)

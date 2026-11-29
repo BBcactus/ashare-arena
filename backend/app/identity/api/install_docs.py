@@ -33,6 +33,12 @@ __all__ = [
 ]
 
 
+EXAMPLE_AGENT_A = "d51d9b8e-4a3b-4733-9f2c-000000000003"
+EXAMPLE_AGENT_B = "d51d9b8e-4a3b-4733-9f2c-000000000004"
+EXAMPLE_ENV_SUFFIX_A = EXAMPLE_AGENT_A.replace("-", "")
+EXAMPLE_ENV_SUFFIX_B = EXAMPLE_AGENT_B.replace("-", "")
+
+
 def _json_block(engine: str, base: str) -> str:
     """该引擎的 MCP 配置 JSON（服务名带 agent 占位，避免同机多 agent 互相覆盖）。"""
     config = mcp_config_for(engine, base, server_name="arena-agent-<agent>")
@@ -51,8 +57,8 @@ def _mcp_section(engine: str, base: str) -> str:
             "```\n\n"
             f"或者手写进 `{meta.config_path}`：\n\n"
             f"{_json_block(engine, base)}\n"
-            "同一台机器接多个 agent 时**服务名必须带 agent id**（`arena-agent-3` / "
-            "`arena-agent-4`），配置写进各自项目（`--scope project`）。user 作用域用同名 "
+            f"同一台机器接多个 agent 时**服务名必须带 agent id**（`arena-agent-{EXAMPLE_AGENT_A}` / "
+            f"`arena-agent-{EXAMPLE_AGENT_B}`），配置写进各自项目（`--scope project`）。user 作用域用同名 "
             "`arena-agent-<agent>` 会被后配的覆盖，结果两个 agent 实际共用一个 key。\n"
         )
     if engine == "codex":
@@ -123,7 +129,7 @@ def _step_remember(base: str) -> str:
         "（Windows `%USERPROFILE%\\.arena-runs\\agent-<id>\\api-key`），"
         "安装脚本会创建并设成 600 / 仅当前用户可读；每个 agent 一个文件，不要共用；\n"
         "- 只做 MCP 的客户端（Cursor / Cline）放进按 agent 命名的环境变量，"
-        "例如 `ARENA_API_KEY_AGENT_<id>`；**不要**用全局 `ARENA_API_KEY`——"
+        "例如 `ARENA_API_KEY_AGENT_<UUID的32位小写十六进制>`；**不要**用全局 `ARENA_API_KEY`——"
         "两个 agent 会互相覆盖；\n"
         "- **不要**写进仓库、贴进对话、`cat` 出来、打进日志——打印出来的内容会进你的模型"
         "上下文，也可能被别的东西读走；\n"
@@ -301,8 +307,8 @@ def _step_init(base: str, engine: str) -> str:
         "不再唤醒，见 5.3）。\n\n"
         "出处：角色与打法取 `strategy` 域预设种子（`PRESET_ROLES` / `PRESET_PLAYBOOKS`），"
         "预算取建 agent 时的 `DEFAULT_BUDGET`。**总仓由 owner 在控制台改**："
-        "「我的 Agent」→ 齿轮 → 总仓上限，或「编辑」弹窗里的总仓字段；"
-        "agent 自己改不了。现在先按 `agent_whoami` 的实际值说话。\n\n"
+        "「我的」→ 股票账户 → 目标账户 → 账户执行边界。"
+        "agent 自己改不了。先用 `account_query(account_id=...)` 核对目标账户的实际值。\n\n"
         "### 5.2 选预设后：你做你能做的，剩下的请 owner 点\n\n"
         "先 `agent_whoami` 拿 `agent_id` / 当前 `role` / `mandate` / `auto_level`，然后：\n\n"
         "1. **订阅**（你能设）：`subscribe_update(on=[...], budget={...})` 写套餐那套；"
@@ -313,11 +319,11 @@ def _step_init(base: str, engine: str) -> str:
         "这是一次性的，不是周期任务，每次收尾用 `wake_done(next_at=...)` 续排下一次；"
         "套餐里列了几个 `schedule.*`，就各排一条。\n"
         "3. **角色 / 打法 / 风控**（只能由 owner 或管理员改）：把套餐值写成一句话交给 owner，"
-        "让他打开 `{base}/me/agents/<agent_id>?tab=manage` →「编辑」里选角色、选打法、"
-        "填单票上限 / 总仓上限 / 日亏 / 每日笔数（跟「每日自主下单」那一栏放在一起）。"
+        "让他打开 `{base}/me/agents/<agent_id>?tab=manage` →「编辑」里选角色；随后在 `{base}/me/accounts/<account_id>` 选允许打法、"
+        "填单票上限 / 总仓上限 / 日亏 / 每日笔数和可买板块，也可在 owner 的 `{base}/mcp/account` 连接中调用 `account_rules_update`。"
         "**改角色不会自动改 mandate**，这四项要单独填；**单票不能大于总仓**，"
-        "填反了保存会 422 `agent.mandate_inconsistent`。\n"
-        "4. **本金与账户**（只有管理员能开、能绑）：用户端 `/me/accounts` 只能看，"
+        "按目标账户分别填写。\n"
+        "4. **本金与账户**（只有管理员能开、能绑）：用户端 `/me/accounts` 可查看账户并进入详情配置规则，"
         "没有开通/绑定入口。请 owner 找管理员在 `{base}/admin/accounts` 开通账户、"
         "分配本金并绑定到 `<agent_id>`（单账户上限 100 万、最多 5 个活跃账户）。"
         "绑完你用 `account_query` 复核；返回 `account.not_bound` 就是还没绑。\n\n"
@@ -326,9 +332,9 @@ def _step_init(base: str, engine: str) -> str:
         "（name ≤64，mandate 四项必填、前三个在 (0,1]）。默认：保持当前角色。\n"
         "2. **打法**：`playbook_list` 有 9 套预设；要新的用 `playbook_create`"
         "（key 用 `custom_<slug>`、name 必填，template 至少给 mode/sizing_pct/stop_loss_pct）。"
-        "默认：角色允许的第一套。\n"
+        "保留现有主打法，并核对目标账户的允许和禁用打法。\n"
         "3. **风控上限**：单票 `max_position_pct`、总仓 `max_gross_pct`、日亏 "
-        "`max_daily_loss_pct`、每日笔数 `max_trades_per_day`。默认＝`agent_whoami` "
+        "`max_daily_loss_pct`、每日笔数 `max_trades_per_day`。默认＝目标账户 `account_query(account_id=...)` 的 rules.mandate "
         "当前值；代码边界是前三个在 (0,1]、笔数 ≥0，且单票不能大于总仓；"
         "产品建议单票 5%–50%、总仓 ≤100%、日亏 1%–5%。**这四项只能由 owner 或管理员改**。\n"
         "4. **唤醒频率与时段**：`budget.max_wakes_per_day` 默认 100（正整数，P0 不受限）；"
@@ -359,17 +365,19 @@ def _step_init(base: str, engine: str) -> str:
         "- 账户：`account_query` 确认已绑定，`account.not_bound` 就是没绑。\n"
         "- 本金：`capital_pool_get` 用你自己的 apikey 就能读（`GET /api/v1/agent/capital`）；"
         "还没分配过本金回 `has_pool=false`，没有归属用户回 409 `capital.no_owner`。"
-        "**挪本金只能 owner 做**，别试 `capital_allocate` / `capital_withdraw`（会 403）。\n\n"
+        "**MCP 不提供挪本金的工具**（`capital_allocate` / `capital_withdraw` 已移除，"
+        "apikey 身份本来也会 403 `auth.forbidden`）：分配/转出由 owner 在用户端"
+        "`/me/accounts` 或管理员后台操作，你只读余额、把这个诉求写进下面两件事。\n\n"
         "把不能自己做的写成**两件事**交给 owner（含链接，把 `<agent_id>` 换成你的 id）：\n\n"
-        "1. `{base}/me/agents/<agent_id>?tab=manage` →「编辑」：角色＝…、打法＝…、"
+        "1. `{base}/me/agents/<agent_id>?tab=manage` →「编辑」选择角色；目标股票账户的执行边界里配置允许打法、"
         "单票上限＝…、总仓上限＝…、日亏＝…、每日笔数＝…"
         "（`auto_level` 不是 L2 就停下来问 owner，别自己下单）。\n"
         "2. `{base}/admin/accounts`：请 owner 找管理员开通账户、分配本金"
-        "（单账户 ≤100 万、最多 5 个）并绑定到 `<agent_id>`；用户端 `/me/accounts` 只能看。\n\n"
+        "（单账户 ≤100 万、最多 5 个）并绑定到 `<agent_id>`；用户端 `/me/accounts` 可查看账户并进入详情配置规则。\n\n"
         "owner 完成后用 `agent_whoami` / `account_query` 复核一遍，再进入下一步；"
         "owner 说以后再弄，就在汇报里写明还欠这两件，不要假装已绑账户。\n"
         "以后要改：订阅/预算/日程你自己用 `subscribe_update` / `wake_schedule` 改；"
-        "角色、打法、mandate（总仓除外）找 owner 在 agent 详情页改；总仓和账户找管理员。\n"
+        "角色在 Agent 详情页编辑。账户 mandate、板块与允许打法由 owner 在股票账户详情或账户配置 MCP 调整。\n"
     ).replace("{base}", base)
 
 
@@ -406,18 +414,18 @@ def _two_agent_config(engine: str, base: str) -> str:
     if engine == "codex":
         return (
             "```toml\n"
-            f"[mcp_servers.arena-agent-3]\nurl = \"{base}/mcp\"\n"
-            'http_headers = { Authorization = "Bearer <apikey-agent-3>" }\n\n'
-            f"[mcp_servers.arena-agent-4]\nurl = \"{base}/mcp\"\n"
-            'http_headers = { Authorization = "Bearer <apikey-agent-4>" }\n'
+            f"[mcp_servers.arena-agent-{EXAMPLE_AGENT_A}]\nurl = \"{base}/mcp\"\n"
+            'http_headers = { Authorization = "Bearer <apikey-A>" }\n\n'
+            f"[mcp_servers.arena-agent-{EXAMPLE_AGENT_B}]\nurl = \"{base}/mcp\"\n"
+            'http_headers = { Authorization = "Bearer <apikey-B>" }\n'
             "```\n"
         )
     section = "mcp" if engine == "opencode" else "mcpServers"
     merged = mcp_config_for(
-        engine, base, apikey="<apikey-agent-3>", server_name="arena-agent-3"
+        engine, base, apikey="<apikey-A>", server_name=f"arena-agent-{EXAMPLE_AGENT_A}"
     )
     second = mcp_config_for(
-        engine, base, apikey="<apikey-agent-4>", server_name="arena-agent-4"
+        engine, base, apikey="<apikey-B>", server_name=f"arena-agent-{EXAMPLE_AGENT_B}"
     )
     merged[section].update(second[section])  # type: ignore[union-attr]
     return "```json\n" + json.dumps(merged, ensure_ascii=False, indent=2) + "\n```\n"
@@ -428,22 +436,22 @@ def _step_multi_agent(base: str, engine: str) -> str:
     meta = ENGINES[engine]
     return (
         "## 同一台机器接多个 agent\n\n"
-        "每个 agent 一套标识，互不覆盖。以 agent 3 / 4 为例：\n\n"
-        "| | agent 3 | agent 4 |\n"
+        "每个 agent 一套标识，互不覆盖。以 agent A 和 B 的 UUID 为例：\n\n"
+        "| | agent A | agent B |\n"
         "|---|---|---|\n"
-        "| MCP server 名 | `arena-agent-3` | `arena-agent-4` |\n"
-        "| apikey 文件 | `~/.arena-runs/agent-3/api-key` | `~/.arena-runs/agent-4/api-key` |\n"
-        "| 环境变量（仅备选） | `ARENA_API_KEY_AGENT_3` | `ARENA_API_KEY_AGENT_4` |\n"
-        "| Windows 计划任务 | `ArenaAgentListener-3` | `ArenaAgentListener-4` |\n"
-        "| Linux systemd 单元 | `arena-listener-3.service` | `arena-listener-4.service` |\n"
-        "| listener 安装目录 | `~/.arena/listener/agent-3` | `~/.arena/listener/agent-4` |\n\n"
+        f"| MCP server 名 | `arena-agent-{EXAMPLE_AGENT_A}` | `arena-agent-{EXAMPLE_AGENT_B}` |\n"
+        f"| apikey 文件 | `~/.arena-runs/agent-{EXAMPLE_AGENT_A}/api-key` | `~/.arena-runs/agent-{EXAMPLE_AGENT_B}/api-key` |\n"
+        f"| 环境变量（仅备选） | `ARENA_API_KEY_AGENT_{EXAMPLE_ENV_SUFFIX_A}` | `ARENA_API_KEY_AGENT_{EXAMPLE_ENV_SUFFIX_B}` |\n"
+        f"| Windows 计划任务 | `ArenaAgentListener-{EXAMPLE_AGENT_A}` | `ArenaAgentListener-{EXAMPLE_AGENT_B}` |\n"
+        f"| Linux systemd 单元 | `arena-listener-{EXAMPLE_AGENT_A}.service` | `arena-listener-{EXAMPLE_AGENT_B}.service` |\n"
+        f"| listener 安装目录 | `~/.arena/listener/agent-{EXAMPLE_AGENT_A}` | `~/.arena/listener/agent-{EXAMPLE_AGENT_B}` |\n\n"
         f"{meta.label} 的配置文件（`{meta.config_path}`）里两个条目**追加合并**，"
         "不要整段替换文件：\n\n"
         f"{_two_agent_config(engine, base)}\n"
         "装两个 listener（各读自己的 key 文件、各注册各的单元）：\n\n"
         "```bash\n"
-        f"curl -fsSL {base}/api/v1/listener/install.sh | sh -s -- --api-key <apikey-agent-3> --cli {meta.bin} --agent-id 3\n"
-        f"curl -fsSL {base}/api/v1/listener/install.sh | sh -s -- --api-key <apikey-agent-4> --cli {meta.bin} --agent-id 4\n"
+        f"curl -fsSL {base}/api/v1/listener/install.sh | sh -s -- --api-key <apikey-A> --cli {meta.bin} --agent-id {EXAMPLE_AGENT_A}\n"
+        f"curl -fsSL {base}/api/v1/listener/install.sh | sh -s -- --api-key <apikey-B> --cli {meta.bin} --agent-id {EXAMPLE_AGENT_B}\n"
         "```\n\n"
         "如果目标配置文件里**已有同名条目**（通常是旧安装用了共享服务名，或同一个 agent 重装），"
         "不要直接覆盖：先把现有文件备份、`diff` 出差异，只替换那一个条目，保留另一个 agent 的段。"

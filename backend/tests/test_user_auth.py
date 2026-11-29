@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 import jwt
 import pytest
@@ -37,7 +38,8 @@ from app.identity.domain.models import (
 )
 from app.identity.domain.password import hash_password, verify_password
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
-from app.shared.kernel.jwt import TokenError, decode_token, encode_token
+from app.shared.kernel.jwt import ALGORITHM, TokenError, decode_token, encode_token
+from tests.identity_fixtures import agent_uuid, principal_uuid, user_uuid
 
 SECRET = "test-secret-0123456789abcdef0123456789"
 NOW = datetime(2026, 11, 20, 10, 0, tzinfo=UTC)
@@ -54,7 +56,7 @@ class FakeRepo:
 
     async def create_principal(self, *, kind: str, display_name: str) -> Principal:
         principal = Principal(
-            id=len(self.principals) + 1,
+            id=principal_uuid(len(self.principals) + 1),
             kind=PrincipalKind(kind),
             display_name=display_name,
             created_at=NOW,
@@ -66,7 +68,7 @@ class FakeRepo:
         self, *, principal_id: int, username: str, password_hash: str, display_name: str
     ) -> UserAccount:
         user = UserAccount(
-            id=len(self.users) + 1,
+            id=user_uuid(len(self.users) + 1),
             principal_id=principal_id,
             username=username,
             display_name=display_name,
@@ -123,11 +125,11 @@ class FakeRepo:
         self.commits += 1
 
 
-def _agent(agent_id: int, owner: int | None) -> Agent:
+def _agent(number: int, owner: UUID | None) -> Agent:
     return Agent(
-        id=agent_id,
-        principal_id=100 + agent_id,
-        name=f"a{agent_id}",
+        id=agent_uuid(number),
+        principal_id=principal_uuid(100 + number),
+        name=f"a{number}",
         role="稳健打板手",
         mandate=Mandate(
             max_position_pct=0.2,  # type: ignore[arg-type]
@@ -138,7 +140,7 @@ def _agent(agent_id: int, owner: int | None) -> Agent:
         status=AgentStatus.ACTIVE,
         auto_level=AutoLevel.L2,
         autoexec_enabled=False,
-        memory_namespace=f"agent.a{agent_id}",
+        memory_namespace=f"agent.a{number}",
         owner_user_id=owner,
     )
 
@@ -168,12 +170,23 @@ def test_empty_password_refused():
 
 def test_token_round_trip():
     token, expires_at = encode_token(
-        subject=42, claims={"uid": 7, "name": "awu"}, secret=SECRET, ttl_hours=1
+        subject=principal_uuid(42), claims={"uid": user_uuid(7), "name": "awu"}, secret=SECRET, ttl_hours=1
     )
     payload = decode_token(token, secret=SECRET)
-    assert payload["subject"] == 42
-    assert payload["uid"] == 7
+    assert payload["subject"] == principal_uuid(42)
+    assert payload["uid"] == user_uuid(7)
     assert expires_at > datetime.now(UTC)
+
+
+@pytest.mark.parametrize(
+    ("subject", "uid"),
+    [("42", str(user_uuid(7))), (str(principal_uuid(42)), 7)],
+)
+def test_numeric_identity_claims_require_a_new_login(subject, uid):
+    token = jwt.encode({"sub": subject, "uid": uid, "typ": "user"}, SECRET, algorithm=ALGORITHM)
+    with pytest.raises(TokenError) as error:
+        decode_token(token, secret=SECRET)
+    assert error.value.http_status == 401
 
 
 def test_expired_token_rejected():
@@ -186,7 +199,7 @@ def test_expired_token_rejected():
 
 
 def test_wrong_secret_and_wrong_type_rejected():
-    token, _ = encode_token(subject=1, secret=SECRET, ttl_hours=1)
+    token, _ = encode_token(subject=principal_uuid(1), secret=SECRET, ttl_hours=1)
     with pytest.raises(TokenError):
         decode_token(token, secret="other-secret-0123456789abcdef0123456")
     agent_token = jwt.encode(
@@ -285,7 +298,7 @@ async def test_my_agents_only_returns_owned():
     repo.agents = [_agent(1, user.id), _agent(2, other.id), _agent(3, None)]
 
     mine = await repo.list_agents_by_owner(user.id)
-    assert [a.id for a in mine] == [1]  # 别人的、平台的都不出现
+    assert [a.id for a in mine] == [agent_uuid(1)]  # 别人的、平台的都不出现
 
 
 @pytest.mark.asyncio
@@ -298,17 +311,17 @@ async def test_load_user_missing_principal():
 
 
 def test_pick_owned_agent_prefers_active_then_first():
-    agents = [replace(_agent(1, 1), status=AgentStatus.PAUSED), _agent(2, 1), _agent(3, 1)]
-    assert pick_owned_agent(agents, None).id == 2  # 跳过 paused
-    assert pick_owned_agent(agents, "").id == 2
-    assert pick_owned_agent(agents, "3").id == 3
-    assert pick_owned_agent(agents, 1).id == 1  # 显式指定，paused 也照给（后续下单才拦）
+    agents = [replace(_agent(1, user_uuid(1)), status=AgentStatus.PAUSED), _agent(2, user_uuid(1)), _agent(3, user_uuid(1))]
+    assert pick_owned_agent(agents, None).id == agent_uuid(2)  # 跳过 paused
+    assert pick_owned_agent(agents, "").id == agent_uuid(2)
+    assert pick_owned_agent(agents, str(agent_uuid(3))).id == agent_uuid(3)
+    assert pick_owned_agent(agents, agent_uuid(1)).id == agent_uuid(1)  # 显式指定，paused 也照给（后续下单才拦）
 
 
 def test_pick_owned_agent_rejects_foreign_and_bad_ids():
-    agents = [_agent(2, 1)]
+    agents = [_agent(2, user_uuid(1))]
     with pytest.raises(NotFound):
-        pick_owned_agent(agents, "9")  # 不在「我的」列表里
+        pick_owned_agent(agents, str(agent_uuid(9)))  # 不在「我的」列表里
     with pytest.raises(InvalidArgument):
         pick_owned_agent(agents, "abc")
     with pytest.raises(NotFound):
@@ -319,16 +332,16 @@ def test_pick_owned_agent_rejects_foreign_and_bad_ids():
 
 
 def test_connect_info_points_at_the_documented_endpoints() -> None:
-    info = connect_info(_agent(3, 1), "http://127.0.0.1:8700/")
+    info = connect_info(_agent(3, user_uuid(1)), "http://127.0.0.1:8700/")
 
     assert info["base_url"] == "http://127.0.0.1:8700"  # 尾斜杠要去掉，否则拼出 //
-    assert info["agent"]["agent_id"] == 3
+    assert info["agent"]["agent_id"] == agent_uuid(3)
     urls = info["urls"]
     assert urls["install_md"] == "http://127.0.0.1:8700/api/v1/install.md"
     assert urls["skill_md"] == "http://127.0.0.1:8700/api/v1/skill.md"
-    assert urls["stream"].endswith("/agent/events/stream?agent_id=3")
+    assert urls["stream"].endswith(f"/agent/events/stream?agent_id={agent_uuid(3)}")
 
-    server = info["mcp_config"]["mcpServers"]["arena-agent-3"]  # type: ignore[index]
+    server = info["mcp_config"]["mcpServers"][f"arena-agent-{agent_uuid(3)}"]  # type: ignore[index]
     assert server["type"] == "http"
     assert server["url"] == "http://127.0.0.1:8700/mcp"
     # 明文 apikey 只会出现在签发响应里，模板里永远是占位符
@@ -336,7 +349,7 @@ def test_connect_info_points_at_the_documented_endpoints() -> None:
 
 
 def test_onboarding_prompt_with_code_carries_the_exchange_command() -> None:
-    text = onboarding_prompt(_agent(3, 1), "http://h", code="pair_abc")
+    text = onboarding_prompt(_agent(3, user_uuid(1)), "http://h", code="pair_abc")
 
     assert "pair_abc" in text
     assert "/api/v1/pairing/exchange" in text
@@ -346,7 +359,7 @@ def test_onboarding_prompt_with_code_carries_the_exchange_command() -> None:
 
 
 def test_onboarding_prompt_without_code_mentions_manual_key() -> None:
-    text = onboarding_prompt(_agent(3, 1), "http://h")
+    text = onboarding_prompt(_agent(3, user_uuid(1)), "http://h")
 
     assert "人会把 apikey 直接给你" in text
     assert "pair_" not in text
@@ -361,10 +374,10 @@ def test_mcp_config_accepts_a_real_key_for_the_paste_ready_case() -> None:
 def test_connect_info_uses_agent_id_not_agent_name_in_server_key() -> None:
     # 服务名必须带 agent id：用 agent 名会让「改名」把别人的配置顶掉，
     # 用同一个共享名则后装的直接覆盖先装的。
-    info = connect_info(_agent(7, 1), "http://h")
-    assert "arena-agent-7" in info["mcp_config"]["mcpServers"]  # type: ignore[index]
+    info = connect_info(_agent(7, user_uuid(1)), "http://h")
+    assert f"arena-agent-{agent_uuid(7)}" in info["mcp_config"]["mcpServers"]  # type: ignore[index]
     assert all(
-        "arena-agent-7" in client["mcp_config"]["mcpServers"]  # type: ignore[index]
+        f"arena-agent-{agent_uuid(7)}" in client["mcp_config"]["mcpServers"]  # type: ignore[index]
         for client in info["clients"]  # type: ignore[union-attr]
         if client["kind"] == "mcp"
     )

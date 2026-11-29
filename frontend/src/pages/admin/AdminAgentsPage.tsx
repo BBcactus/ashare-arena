@@ -1,10 +1,21 @@
+import { CopyButton } from "@/components/ui/copy-button";
+import { isIdentityId } from "@/lib/identity-ids";
+import type { AgentId } from "@/lib/identity-ids";
+import { PageHeader } from "@/components/layout/page-header";
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bot, Check, ChevronsUpDown, Link2, Power, RefreshCw, Search } from "lucide-react";
+import { Bot, Check, ChevronsUpDown, Link2, Power, RefreshCw } from "lucide-react";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
+import { Markdown } from "@/components/ui/markdown";
+import { AgentRecordSheet, RecordField, RecordSection, formatRecordTime, durationText } from "@/components/agents/agent-record-sheet";
+import { AdminAgentMemoryTab } from "@/pages/admin/AdminAgentMemoryTab";
+import { AdminAgentSubscriptionsTab } from "@/pages/admin/AdminAgentSubscriptionsTab";
+import { AdminAgentToolsTab } from "@/pages/admin/AdminAgentToolsTab";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import {
   Command,
   CommandEmpty,
@@ -28,16 +39,10 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Input } from "@/components/ui/input";
+import { SearchInput } from "@/components/ui/search-input";
 import { Label } from "@/components/ui/label";
 import { Pagination } from "@/components/ui/pagination";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
-import {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
@@ -53,11 +58,10 @@ import {
   TabsList,
   TabsTrigger,
 } from "@/components/ui/tabs";
-import { PromptTab } from "@/pages/admin/AdminPromptTab";
+import { ContextTab } from "@/pages/admin/AdminContextTab";
 import {
   getAdminAgent,
   getAdminAgentCost,
-  getAdminAgentMemory,
   listAdminAgentApiKeys,
   listAdminAgentAudit,
   listAdminAgentPage,
@@ -70,6 +74,8 @@ import {
   updateAdminAgentStatus,
   type AdminAgentBindingInput,
   type AdminAgentDetail,
+  type AdminAgentRun,
+  type AdminAgentTokenBreakdown,
   type AdminAgentMandateInput,
   type AdminAgentRow,
   type AdminAgentStatus,
@@ -77,17 +83,19 @@ import {
 import {
   changeClass,
   formatAmount,
+  formatAmountShort,
   formatDate,
   formatRatioPct,
   formatSignedAmount,
 } from "@/lib/format";
 import { formatBeijingTime } from "@/lib/time";
+import { cacheHitRate } from "@/lib/agent-usage";
+import { eventTypeLabel } from "@/lib/event-catalog";
 import {
   ACCESS_LEVEL_LABEL,
   AGENT_DELETED_LABEL,
   AGENT_STATUS_LABEL,
   LIVENESS_LABEL,
-  PLAN_STATUS_LABEL,
   RUN_STATE_LABEL,
   WAKE_OUTCOME_LABEL,
   formatOrigin,
@@ -262,7 +270,7 @@ function BindingDialog({
 
   const save = useMutation({
     mutationFn: (input: AdminAgentBindingInput) =>
-      updateAdminAgent(agent?.id as number, input),
+      updateAdminAgent(agent!.id, input),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["admin", "agents"] });
       void queryClient.invalidateQueries({ queryKey: ["admin", "agent"] });
@@ -422,7 +430,7 @@ function AgentTable({
 }: {
   items: AdminAgentRow[];
   playbookName: Map<number, string>;
-  onSelect: (agentId: number) => void;
+  onSelect: (agentId: AgentId) => void;
   onBind: (agent: AdminAgentRow) => void;
   onStatus: (agent: AdminAgentRow, status: AdminAgentStatus) => void;
   onDisable: (agent: AdminAgentRow) => void;
@@ -437,12 +445,12 @@ function AgentTable({
           <TableHead>归属</TableHead>
           <TableHead>存活</TableHead>
           <TableHead>自动档</TableHead>
-          <TableHead className="text-right">总资产</TableHead>
-          <TableHead className="text-right">今日盈亏</TableHead>
+          <TableHead className="text-right tabular-nums">总资产</TableHead>
+          <TableHead className="text-right tabular-nums">今日盈亏</TableHead>
           <TableHead>最后唤醒</TableHead>
-          <TableHead className="text-right">待处理</TableHead>
+          <TableHead className="text-right tabular-nums">待处理</TableHead>
           <TableHead>在赛</TableHead>
-          <TableHead className="text-right">操作</TableHead>
+          <TableHead className="text-right tabular-nums">操作</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -456,7 +464,9 @@ function AgentTable({
               <div className="flex items-center gap-2">
                 <Bot className="size-4 text-muted-foreground" />
                 <span className="font-medium">{agent.name}</span>
-                <span className="text-xs text-muted-foreground">#{agent.id}</span>
+                <span onClick={(event) => event.stopPropagation()}>
+                  <CopyButton value={agent.id} label="复制 Agent ID" variant="ghost" className="h-6 px-1 text-xs" />
+                </span>
               </div>
             </TableCell>
             <TableCell className="whitespace-nowrap text-sm">
@@ -506,7 +516,7 @@ function AgentTable({
                 : "—"}
             </TableCell>
             <TableCell className="text-muted-foreground">
-              {agent.last_wake_at ? formatBeijingTime(agent.last_wake_at) : "从未"}
+              {agent.last_wake_at ? formatBeijingTime(agent.last_wake_at, { date: true }) : "从未"}
             </TableCell>
             <TableCell className="text-right tabular-nums">
               {agent.pending_events}
@@ -517,7 +527,7 @@ function AgentTable({
             <TableCell className="text-muted-foreground">
               {agent.contest ? agent.contest.name : "—"}
             </TableCell>
-            <TableCell className="text-right">
+            <TableCell className="text-right tabular-nums">
               <div className="flex items-center justify-end">
                 <Button
                   variant="ghost"
@@ -604,62 +614,48 @@ function OverviewTab({
           <Field label="单日笔数" value={detail.mandate.max_trades_per_day} />
         </div>
       </div>
-      <Separator />
-      <div>
-        <div className="mb-2 font-medium">唤醒订阅</div>
-        <div className="flex flex-wrap gap-1">
-          {detail.wake_policy.on.length ? (
-            detail.wake_policy.on.map((event) => (
-              <Badge key={event} variant="secondary" className="font-normal">
-                {event}
-              </Badge>
-            ))
-          ) : (
-            <span className="text-muted-foreground">未配置</span>
-          )}
-        </div>
-        <div className="mt-2 text-xs text-muted-foreground">
-          优先级 {detail.wake_policy.priority ?? "—"} · 预算{" "}
-          {Object.keys(detail.wake_policy.budget).length
-            ? JSON.stringify(detail.wake_policy.budget)
-            : "—"}
-        </div>
-      </div>
     </div>
   );
 }
 
-function RunsTab({ agentId }: { agentId: number }) {
+function RunsTab({ agentId }: { agentId: AgentId }) {
   const [page, setPage] = useState(1);
+  const [selected, setSelected] = useState<AdminAgentRun | null>(null);
   const runs = useQuery({
     queryKey: ["admin", "agent", agentId, "runs", page],
     queryFn: () => listAdminAgentRuns(agentId, page, 20),
   });
   if (runs.isLoading) return <Skeleton className="h-40 w-full" />;
   const items = runs.data?.items ?? [];
-  if (!items.length) return <p className="text-sm text-muted-foreground">还没有唤醒记录。</p>;
+  if (!items.length) return <EmptyState message="还没有唤醒记录" />;
   return (
     <div className="space-y-2">
       <Table>
         <TableHeader>
           <TableRow>
-            <TableHead>开始</TableHead>
+            <TableHead>触发 / 开始时间</TableHead>
             <TableHead>状态</TableHead>
             <TableHead>结果</TableHead>
             <TableHead>来源</TableHead>
             <TableHead>授权</TableHead>
-            <TableHead className="text-right">耗词</TableHead>
+            <TableHead className="text-right tabular-nums">耗词</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {items.map((run) => (
-            <TableRow key={run.id}>
+            <TableRow key={run.id} className="cursor-pointer" onClick={() => setSelected(run)}>
               <TableCell className="text-muted-foreground">
-                {formatBeijingTime(run.started_at)}
+                <Button variant="link" size="sm" className="h-auto p-0 whitespace-nowrap" aria-label={`查看运行 #${run.id} 详情`}>
+                  <span className="flex flex-col items-start">
+                    <span className="text-foreground">{run.event_type ? eventTypeLabel(run.event_type) : formatOrigin(run.origin)}</span>
+                    <span className="text-xs text-muted-foreground">{formatBeijingTime(run.started_at, { date: true })}</span>
+                  </span>
+                </Button>
               </TableCell>
               <TableCell title={run.state}>{labelOf(RUN_STATE_LABEL, run.state)}</TableCell>
               <TableCell title={run.outcome ?? undefined}>
                 {run.outcome ? labelOf(WAKE_OUTCOME_LABEL, run.outcome) : "—"}
+                {run.batch_outcomes && <div className="text-xs text-muted-foreground">同批 {Object.values(run.batch_outcomes).reduce((sum, n) => sum + n, 0)} 条</div>}
               </TableCell>
               <TableCell className="text-muted-foreground" title={run.origin}>
                 {formatOrigin(run.origin)}
@@ -679,18 +675,65 @@ function RunsTab({ agentId }: { agentId: number }) {
         </TableBody>
       </Table>
       <Pagination pagination={runs.data?.pagination} onChange={setPage} />
+      <AgentRecordSheet open={selected !== null} onOpenChange={(open) => { if (!open) setSelected(null); }} title={`运行 #${selected?.id ?? ""}`} time={selected?.started_at}>
+        {selected ? <>
+          <RecordSection title="运行信息">
+            <RecordField label="状态">{labelOf(RUN_STATE_LABEL, selected.state)}</RecordField>
+            <RecordField label="触发类型">
+              {selected.event_type ? eventTypeLabel(selected.event_type) : formatOrigin(selected.origin)}
+              {selected.event_type ? <span className="ml-2 font-mono text-xs text-muted-foreground">{selected.event_type}</span> : null}
+            </RecordField>
+            <RecordField label="结果">{selected.outcome ? labelOf(WAKE_OUTCOME_LABEL, selected.outcome) : "—"}</RecordField>
+            {selected.batch_outcomes && <RecordField label="本批累计">{Object.entries(selected.batch_outcomes).map(([k, n]) =>
+              `${k === "pending" ? "待确认" : k === "expired" ? "行情已过期" : labelOf(WAKE_OUTCOME_LABEL, k)} ${n} 条`).join(" · ")}</RecordField>}
+            <RecordField label="来源">{formatOrigin(selected.origin)}</RecordField>
+            <RecordField label="授权">{labelOf(ACCESS_LEVEL_LABEL, selected.access)}</RecordField>
+            <RecordField label="会话" mono>{selected.session_id || "—"}</RecordField>
+            <RecordField label="开始">{formatRecordTime(selected.started_at)}</RecordField>
+            <RecordField label="结束">{formatRecordTime(selected.ended_at)}</RecordField>
+            <RecordField label="耗时">{selected.started_at && selected.ended_at ? durationText(Date.parse(selected.ended_at) - Date.parse(selected.started_at)) ?? "—" : "—"}</RecordField>
+            <RecordField label="最近心跳">{formatRecordTime(selected.last_heartbeat_at)}</RecordField>
+            {selected.room_id != null ? <RecordField label="群聊房间">#{selected.room_id}</RecordField> : null}
+          </RecordSection>
+          {selected.failure_reason ? <RecordSection title="失败原因"><Markdown>{selected.failure_reason}</Markdown></RecordSection> : null}
+          <RecordSection title="Token 用量">
+            <RecordField label="计入预算">{formatAmountShort(selected.token_billed)}</RecordField>
+            <RecordField label="计量方式">{selected.token_measured ? "实测" : "未计量（预算按估算入账）"}</RecordField>
+            <RecordField label="用量来源" mono>{selected.usage_source || "未上报"}</RecordField>
+            {selected.state === "running" ? <RecordField label="进行中累计">{selected.token_live == null ? "—" : formatAmountShort(selected.token_live)}</RecordField> : null}
+            <TokenBreakdown usage={selected} measuredRuns={selected.token_measured ? 1 : 0} />
+          </RecordSection>
+        </> : null}
+      </AgentRecordSheet>
     </div>
   );
 }
 
-/** token 数按中文量级缩写：100M 的额度写成 1.0亿 才看得懂。 */
-function formatTokens(value: number): string {
-  if (value >= 1e8) return `${(value / 1e8).toFixed(2)}亿`;
-  if (value >= 1e4) return `${(value / 1e4).toFixed(1)}万`;
-  return value.toLocaleString("zh-CN");
+function TokenBreakdown({ usage, measuredRuns }: { usage: AdminAgentTokenBreakdown; measuredRuns: number }) {
+  const hitRate = measuredRuns > 0 ? cacheHitRate(usage) : null;
+  return (
+    <div className="grid grid-cols-2 gap-x-6 gap-y-3 text-sm">
+      {([
+        ["token_input", "输入（不含缓存）"], ["token_output", "输出"],
+        ["token_cache_read", "缓存读取"], ["token_cache_write", "缓存写入"],
+      ] as const).map(([key, label]) => (
+        <div key={key}>
+          <div className="text-xs text-muted-foreground">{label}</div>
+          <div className="tabular-nums" title={usage[key]?.toLocaleString("zh-CN")}>
+            {measuredRuns > 0 && usage[key] != null ? formatAmountShort(usage[key]) : "—"}
+          </div>
+        </div>
+      ))}
+      <div>
+        <div className="text-xs text-muted-foreground">缓存命中率</div>
+        <div className="tabular-nums">{hitRate == null ? "—" : formatRatioPct(hitRate, 1, false)}</div>
+      </div>
+      <p className="col-span-2 text-xs text-muted-foreground">仅统计实测用量；命中率 = 缓存读取 ÷（输入 + 缓存读取 + 缓存写入）。</p>
+    </div>
+  );
 }
 
-function CostTab({ agentId }: { agentId: number }) {
+function CostTab({ agentId }: { agentId: AgentId }) {
   const cost = useQuery({
     queryKey: ["admin", "agent", agentId, "cost"],
     queryFn: () => getAdminAgentCost(agentId),
@@ -704,48 +747,57 @@ function CostTab({ agentId }: { agentId: number }) {
       <div className="grid grid-cols-2 gap-3 text-sm">
         <div>
           <div className="text-muted-foreground">今日合计</div>
-          <div className="text-lg tabular-nums">{formatTokens(today.total_tokens)}</div>
+          <div className="text-lg tabular-nums">{formatAmountShort(today.total_tokens)}</div>
         </div>
         <div>
           <div className="text-muted-foreground">今日剩余</div>
-          <div className="text-lg tabular-nums">{formatTokens(remaining.agent_day)}</div>
+          <div className="text-lg tabular-nums">{formatAmountShort(remaining.agent_day)}</div>
         </div>
         <div>
           <div className="text-muted-foreground">实测</div>
           <div className="tabular-nums">
-            {formatTokens(today.measured_tokens)}
+            {formatAmountShort(today.measured_tokens)}
             <span className="text-muted-foreground"> / {today.measured_runs} 次</span>
           </div>
         </div>
         <div>
           <div className="text-muted-foreground">未计量估算</div>
           <div className="tabular-nums">
-            {formatTokens(today.unmeasured_tokens)}
+            {formatAmountShort(today.unmeasured_tokens)}
             <span className="text-muted-foreground"> / {today.unmeasured_runs} 次</span>
           </div>
         </div>
       </div>
+      <Card>
+        <CardHeader><CardTitle className="text-sm">今日实测明细</CardTitle></CardHeader>
+        <CardContent><TokenBreakdown usage={today} measuredRuns={today.measured_runs} /></CardContent>
+      </Card>
       {today.unmeasured_runs ? (
         <p className="text-xs text-muted-foreground">
-          未计量 = CLI 没报 usage，按每次 {formatTokens(limits.unmeasured_run_tokens)} 估算入账
+          未计量 = CLI 没报 usage，按每次 {formatAmountShort(limits.unmeasured_run_tokens)} 估算入账
         </p>
       ) : null}
       <div className="flex flex-wrap gap-x-6 gap-y-1 text-xs text-muted-foreground">
         <span>
-          单日上限 {formatTokens(limits.max_agent_tokens_per_day)}
+          单日上限 {formatAmountShort(limits.max_agent_tokens_per_day)}
           {limits.agent_day_source === "policy" ? "（本 agent 自定）" : ""}
         </span>
-        <span>单次上限 {formatTokens(limits.max_run_tokens)}</span>
-        <span>单房间日上限 {formatTokens(limits.max_room_tokens_per_day)}</span>
+        <span>单次上限 {formatAmountShort(limits.max_run_tokens)}</span>
+        <span>单房间日上限 {formatAmountShort(limits.max_room_tokens_per_day)}</span>
         <span>今日被拦 {today.skipped_wakes} 次</span>
       </div>
       <Table>
         <TableHeader>
           <TableRow>
             <TableHead>日期</TableHead>
-            <TableHead className="text-right">运行</TableHead>
-            <TableHead className="text-right">未计量</TableHead>
-            <TableHead className="text-right">合计</TableHead>
+            <TableHead className="text-right tabular-nums">运行</TableHead>
+            <TableHead className="text-right tabular-nums">未计量</TableHead>
+            <TableHead className="text-right tabular-nums">合计</TableHead>
+            <TableHead className="text-right tabular-nums whitespace-nowrap">输入</TableHead>
+            <TableHead className="text-right tabular-nums whitespace-nowrap">输出</TableHead>
+            <TableHead className="text-right tabular-nums whitespace-nowrap">缓存读取</TableHead>
+            <TableHead className="text-right tabular-nums whitespace-nowrap">缓存写入</TableHead>
+            <TableHead className="text-right tabular-nums whitespace-nowrap">命中率</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -757,7 +809,15 @@ function CostTab({ agentId }: { agentId: number }) {
                 {day.runs - day.measured_runs}
               </TableCell>
               <TableCell className="text-right tabular-nums">
-                {formatTokens(day.total_tokens)}
+                {formatAmountShort(day.total_tokens)}
+              </TableCell>
+              {(["token_input", "token_output", "token_cache_read", "token_cache_write"] as const).map((key) => (
+                <TableCell key={key} className="text-right tabular-nums" title={day[key]?.toLocaleString("zh-CN")}>
+                  {day.measured_runs > 0 && day[key] != null ? formatAmountShort(day[key]) : "—"}
+                </TableCell>
+              ))}
+              <TableCell className="text-right tabular-nums">
+                {day.measured_runs > 0 && cacheHitRate(day) != null ? formatRatioPct(cacheHitRate(day)!, 1, false) : "—"}
               </TableCell>
             </TableRow>
           ))}
@@ -767,87 +827,11 @@ function CostTab({ agentId }: { agentId: number }) {
   );
 }
 
-function MemoryTab({ agentId }: { agentId: number }) {
-  const memory = useQuery({
-    queryKey: ["admin", "agent", agentId, "memory"],
-    queryFn: () => getAdminAgentMemory(agentId),
-  });
-  if (memory.isLoading) return <Skeleton className="h-40 w-full" />;
-  const data = memory.data;
-  if (!data) return null;
-  return (
-    <div className="space-y-4 text-sm">
-      <div>
-        <div className="mb-1 font-medium">立场</div>
-        <p className="whitespace-pre-wrap text-muted-foreground">
-          {data.desk.thesis || "还没有写下立场。"}
-        </p>
-      </div>
-      {data.agenda.length ? (
-        <div>
-          <div className="mb-1 font-medium">待回答</div>
-          <ul className="space-y-1">
-            {data.agenda.map((item) => (
-              <li key={item.id} className="flex items-baseline justify-between gap-3">
-                <span>{item.question}</span>
-                <span className="shrink-0 text-xs text-muted-foreground">
-                  {formatBeijingTime(item.due_at)}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
-      <div>
-        <div className="mb-1 font-medium">最近判断</div>
-        {data.notes.length ? (
-          <ul className="space-y-2">
-            {data.notes.map((note) => (
-              <li key={note.id} className="rounded-md border p-2">
-                <div className="flex items-baseline justify-between gap-2">
-                  <span className="font-medium">
-                    {note.subject} · {note.claim}
-                  </span>
-                  <span className="shrink-0 text-xs text-muted-foreground">
-                    信心 {formatRatioPct(note.confidence)}
-                  </span>
-                </div>
-                <p className="mt-1 text-xs text-muted-foreground">{note.evidence}</p>
-                <div className="mt-1 text-xs text-muted-foreground">
-                  {formatBeijingTime(note.created_at)}
-                </div>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="text-muted-foreground">还没有笔记。</p>
-        )}
-      </div>
-      {data.plans.length ? (
-        <div>
-          <div className="mb-1 font-medium">未结束的计划</div>
-          <ul className="space-y-2">
-            {data.plans.map((plan) => (
-              <li key={plan.plan_id} className="rounded-md border p-2">
-                <div className="flex items-baseline justify-between gap-2">
-                  <span>{plan.thesis}</span>
-                  <Badge variant="outline" className="font-normal" title={plan.status}>
-                    {labelOf(PLAN_STATUS_LABEL, plan.status)}
-                  </Badge>
-                </div>
-                <div className="mt-1 text-xs text-muted-foreground">
-                  {plan.plan_id} · 到期 {formatBeijingTime(plan.expiry)}
-                </div>
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
-    </div>
-  );
+function MemoryTab({ agentId }: { agentId: AgentId }) {
+  return <AdminAgentMemoryTab agentId={agentId} />;
 }
 
-function AuditTab({ agentId }: { agentId: number }) {
+function AuditTab({ agentId }: { agentId: AgentId }) {
   const [page, setPage] = useState(1);
   const audit = useQuery({
     queryKey: ["admin", "agent", agentId, "audit", page],
@@ -855,7 +839,7 @@ function AuditTab({ agentId }: { agentId: number }) {
   });
   if (audit.isLoading) return <Skeleton className="h-40 w-full" />;
   const items = audit.data?.items ?? [];
-  if (!items.length) return <p className="text-sm text-muted-foreground">还没有审计记录。</p>;
+  if (!items.length) return <EmptyState message="还没有审计记录" />;
   return (
     <div className="space-y-2">
       <Table>
@@ -871,7 +855,7 @@ function AuditTab({ agentId }: { agentId: number }) {
           {items.map((row) => (
             <TableRow key={row.id}>
               <TableCell className="text-muted-foreground">
-                {formatBeijingTime(row.created_at)}
+                  {formatBeijingTime(row.created_at, { date: true })}
               </TableCell>
               <TableCell>{row.action}</TableCell>
               <TableCell>{row.result}</TableCell>
@@ -1007,7 +991,7 @@ function MandateTab({ detail }: { detail: AdminAgentDetail }) {
   );
 }
 
-function ApiKeysTab({ agentId }: { agentId: number }) {
+function ApiKeysTab({ agentId }: { agentId: AgentId }) {
   const queryClient = useQueryClient();
   const keys = useQuery({
     queryKey: ["admin", "agent", agentId, "apikeys"],
@@ -1023,7 +1007,7 @@ function ApiKeysTab({ agentId }: { agentId: number }) {
   if (keys.isLoading) return <Skeleton className="h-40 w-full" />;
   const items = keys.data?.items ?? [];
   if (!items.length) {
-    return <p className="text-sm text-muted-foreground">还没有 API key。</p>;
+    return <EmptyState message="还没有 API key" />;
   }
   return (
     <div className="space-y-2">
@@ -1034,7 +1018,7 @@ function ApiKeysTab({ agentId }: { agentId: number }) {
             <TableHead>状态</TableHead>
             <TableHead>最后使用</TableHead>
             <TableHead>创建</TableHead>
-            <TableHead className="text-right">操作</TableHead>
+            <TableHead className="text-right tabular-nums">操作</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -1052,12 +1036,12 @@ function ApiKeysTab({ agentId }: { agentId: number }) {
                   </Badge>
                 </TableCell>
                 <TableCell className="text-muted-foreground">
-                  {key.last_used_at ? formatBeijingTime(key.last_used_at) : "从未"}
+                  {key.last_used_at ? formatBeijingTime(key.last_used_at, { date: true }) : "从未"}
                 </TableCell>
                 <TableCell className="text-muted-foreground">
-                  {key.created_at ? formatBeijingTime(key.created_at) : "—"}
+                  {key.created_at ? formatBeijingTime(key.created_at, { date: true }) : "—"}
                 </TableCell>
-                <TableCell className="text-right">
+                <TableCell className="text-right tabular-nums">
                   <Button
                     variant="ghost"
                     size="sm"
@@ -1120,87 +1104,134 @@ function DisableDialog({
   );
 }
 
-function AgentSheet({
-  agentId,
-  onClose,
-}: {
-  agentId: number | null;
-  onClose: () => void;
-}) {
+const AGENT_DETAIL_TABS = [
+  "overview",
+  "mandate",
+  "tools",
+  "subscriptions",
+  "apikeys",
+  "runs",
+  "cost",
+  "context",
+  "memory",
+  "audit",
+] as const;
+
+export function AdminAgentDetailPage() {
+  const { agentId: rawAgentId } = useParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const agentId = isIdentityId(rawAgentId) ? rawAgentId : null;
+  // 旧链接 `?tab=prompts` 落到新的「上下文」tab（item 243 S3）：老书签/外链不能 404。
+  const requestedTab =
+    searchParams.get("tab") === "prompts" ? "context" : searchParams.get("tab");
+  const tab = AGENT_DETAIL_TABS.find((item) => item === requestedTab) ?? "overview";
   const detail = useQuery({
     queryKey: ["admin", "agent", agentId],
-    queryFn: () => getAdminAgent(agentId as number),
+    queryFn: () => getAdminAgent(agentId!),
     enabled: agentId !== null,
   });
   const { playbookName } = useStrategyOptions();
+
+  const changeTab = (value: string) => {
+    if (!AGENT_DETAIL_TABS.some((item) => item === value)) return;
+    const next = new URLSearchParams(searchParams);
+    if (value === "overview") next.delete("tab");
+    else next.set("tab", value);
+    setSearchParams(next, { replace: true });
+  };
+
+  if (agentId === null) {
+    return (
+      <div className="space-y-4">
+        <PageHeader title="Agent 详情" />
+        <p className="text-sm text-destructive">Agent 编号无效。</p>
+      </div>
+    );
+  }
+
   return (
-    <Sheet open={agentId !== null} onOpenChange={(open) => !open && onClose()}>
-      <SheetContent side="right" className="w-full sm:max-w-2xl">
-        <SheetHeader>
-          <SheetTitle>
-            {detail.data ? (
-              <span className="flex items-center gap-2">
-                {detail.data.name}
-                <LivenessBadge value={detail.data.liveness} />
-              </span>
-            ) : (
-              "Agent"
-            )}
-          </SheetTitle>
-        </SheetHeader>
-        {detail.isLoading || !detail.data ? (
-          <Skeleton className="mt-4 h-64 w-full" />
-        ) : (
-          <ScrollArea className="mt-4 h-[calc(100vh-8rem)] pr-3">
-            <Tabs defaultValue="overview">
-              <TabsList>
-                <TabsTrigger value="overview">概览</TabsTrigger>
-                <TabsTrigger value="mandate">风控</TabsTrigger>
-                <TabsTrigger value="apikeys">凭据</TabsTrigger>
-                <TabsTrigger value="runs">运行账</TabsTrigger>
-                <TabsTrigger value="cost">成本</TabsTrigger>
-                <TabsTrigger value="prompts">Prompt</TabsTrigger>
-                <TabsTrigger value="memory">记忆</TabsTrigger>
-                <TabsTrigger value="audit">审计</TabsTrigger>
-              </TabsList>
-              <TabsContent value="overview" className="mt-3">
-                <OverviewTab detail={detail.data} playbookName={playbookName} />
-              </TabsContent>
-              <TabsContent value="mandate" className="mt-3">
-                <MandateTab key={detail.data.id} detail={detail.data} />
-              </TabsContent>
-              <TabsContent value="apikeys" className="mt-3">
-                <ApiKeysTab agentId={detail.data.id} />
-              </TabsContent>
-              <TabsContent value="runs" className="mt-3">
-                <RunsTab agentId={detail.data.id} />
-              </TabsContent>
-              <TabsContent value="cost" className="mt-3">
-                <CostTab agentId={detail.data.id} />
-              </TabsContent>
-              <TabsContent value="prompts" className="mt-3">
-                <PromptTab agentId={detail.data.id} />
-              </TabsContent>
-              <TabsContent value="memory" className="mt-3">
-                <MemoryTab agentId={detail.data.id} />
-              </TabsContent>
-              <TabsContent value="audit" className="mt-3">
-                <AuditTab agentId={detail.data.id} />
-              </TabsContent>
-            </Tabs>
-          </ScrollArea>
-        )}
-      </SheetContent>
-    </Sheet>
+    <div className="space-y-4">
+      <PageHeader
+        title={detail.data?.name ?? "Agent 详情"}
+        back={{ to: "/admin/agents", label: "返回 Agent 管理" }}
+        badges={
+          detail.data ? (
+            <>
+              <LivenessBadge value={detail.data.liveness} />
+              {detail.data.status !== "active" ? (
+                <StatusBadge value={detail.data.status} />
+              ) : null}
+            </>
+          ) : null
+        }
+      />
+
+      {detail.isLoading ? (
+        <Skeleton className="h-64 w-full" />
+      ) : detail.isError || !detail.data ? (
+        <Card>
+          <CardContent className="text-sm text-destructive">
+            {(detail.error as Error | null)?.message ?? "找不到这个 Agent。"}
+          </CardContent>
+        </Card>
+      ) : (
+        <Tabs value={tab} onValueChange={changeTab} className="space-y-4">
+          <TabsList className="h-auto flex-wrap justify-start">
+            <TabsTrigger value="overview">概览</TabsTrigger>
+            <TabsTrigger value="mandate">风控</TabsTrigger>
+            <TabsTrigger value="tools">工具</TabsTrigger>
+            <TabsTrigger value="subscriptions">订阅</TabsTrigger>
+            <TabsTrigger value="apikeys">凭据</TabsTrigger>
+            <TabsTrigger value="runs">运行账</TabsTrigger>
+            <TabsTrigger value="cost">成本</TabsTrigger>
+            <TabsTrigger value="context">上下文</TabsTrigger>
+            <TabsTrigger value="memory">记忆</TabsTrigger>
+            <TabsTrigger value="audit">审计</TabsTrigger>
+          </TabsList>
+          <div className="min-w-0">
+            <TabsContent value="overview" className="mt-0">
+              <OverviewTab detail={detail.data} playbookName={playbookName} />
+            </TabsContent>
+            <TabsContent value="mandate" className="mt-0">
+              <MandateTab key={detail.data.id} detail={detail.data} />
+            </TabsContent>
+            <TabsContent value="tools" className="mt-0">
+              <AdminAgentToolsTab agentId={detail.data.id} />
+            </TabsContent>
+            <TabsContent value="subscriptions" className="mt-0">
+              <AdminAgentSubscriptionsTab agentId={detail.data.id} />
+            </TabsContent>
+            <TabsContent value="apikeys" className="mt-0">
+              <ApiKeysTab agentId={detail.data.id} />
+            </TabsContent>
+            <TabsContent value="runs" className="mt-0">
+              <RunsTab agentId={detail.data.id} />
+            </TabsContent>
+            <TabsContent value="cost" className="mt-0">
+              <CostTab agentId={detail.data.id} />
+            </TabsContent>
+            <TabsContent value="context" className="mt-0">
+              <ContextTab agentId={detail.data.id} />
+            </TabsContent>
+            <TabsContent value="memory" className="mt-0">
+              <MemoryTab agentId={detail.data.id} />
+            </TabsContent>
+            <TabsContent value="audit" className="mt-0">
+              <AuditTab agentId={detail.data.id} />
+            </TabsContent>
+          </div>
+        </Tabs>
+      )}
+    </div>
   );
 }
 
 export function AdminAgentsPage() {
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const [keyword, setKeyword] = useState("");
   const [status, setStatus] = useState("");
   const [page, setPage] = useState(1);
-  const [openId, setOpenId] = useState<number | null>(null);
   const [binding, setBinding] = useState<AdminAgentRow | null>(null);
   const [disabling, setDisabling] = useState<AdminAgentRow | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -1241,21 +1272,19 @@ export function AdminAgentsPage() {
 
   return (
     <Card>
-      <CardHeader className="flex flex-row items-center justify-between gap-3">
+      <PageHeader title="Agent 管理" />
+      <CardHeaderRow>
         <CardTitle className="text-base">Agent 管理</CardTitle>
         <div className="flex items-center gap-2">
-          <div className="relative">
-            <Search className="absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              value={keyword}
-              onChange={(event) => {
-                setKeyword(event.target.value);
-                setPage(1);
-              }}
-              placeholder="名称 / 角色"
-              className="h-8 w-44 pl-7"
-            />
-          </div>
+          <SearchInput
+            value={keyword}
+            onChange={(event) => {
+              setKeyword(event.target.value);
+              setPage(1);
+            }}
+            placeholder="名称 / 角色 / UUID"
+            aria-label="搜索 agent 名称、角色或 UUID"
+          />
           <div className="flex items-center gap-1">
             {[
               { value: "", label: "全部" },
@@ -1285,30 +1314,27 @@ export function AdminAgentsPage() {
             <RefreshCw className="size-4" />
           </Button>
         </div>
-      </CardHeader>
+      </CardHeaderRow>
       <CardContent className="space-y-3">
         {statusError && !disabling ? (
           <p className="text-sm text-destructive">{statusError}</p>
         ) : null}
         {agents.isLoading ? (
           <Skeleton className="h-48 w-full" />
-        ) : items.length ? (
+        ) : agents.isError ? (<ErrorState message={agents.error.message} onRetry={() => void agents.refetch()} />) : items.length ? (
           <AgentTable
             items={items}
             playbookName={playbookName}
-            onSelect={setOpenId}
+            onSelect={(agentId) => navigate(`/admin/agents/${agentId}`)}
             onBind={setBinding}
             onStatus={requestStatus}
             onDisable={(agent) => requestStatus(agent, "disabled")}
           />
         ) : (
-          <p className="py-10 text-center text-sm text-muted-foreground">
-            没有匹配的 Agent。
-          </p>
+          <EmptyState message="没有匹配的 Agent" />
         )}
         <Pagination pagination={agents.data?.pagination} onChange={setPage} unit="个" />
       </CardContent>
-      <AgentSheet agentId={openId} onClose={() => setOpenId(null)} />
       <BindingDialog
         key={binding?.id ?? "closed"}
         agent={binding}

@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from uuid import UUID
 
 from app.shared.events.domain.budget import (
     LEVEL_AGENT_DAY,
@@ -22,6 +23,7 @@ from app.shared.events.domain.budget import (
     budget_exempt_reason,
     day_start,
     evaluate_daily,
+    quiet_until,
 )
 from app.shared.events.domain.models import (
     RunRecord,
@@ -85,13 +87,12 @@ class PeekWakes:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         now: datetime | None = None,
         limit: int = 20,
     ) -> list[WakeItem]:
         now = now or now_utc()
-        queued = await self.store.list_wakes(agent_id=agent_id, status="queued", limit=limit)
-        return [w for w in queued if w.run_after is None or w.run_after <= now]
+        return await self.store.list_wakes(agent_id=agent_id, status="queued", ready_at=now, limit=limit)
 
 
 @dataclass(slots=True)
@@ -117,13 +118,14 @@ class ClaimWakes:
         self,
         *,
         limit: int = 20,
+        commit: bool = True,
         now: datetime | None = None,
-        agent_id: int | None = None,
+        agent_id: UUID | None = None,
     ) -> list[tuple[WakeItem, RunRecord]]:
         now = now or now_utc()
         day_start = self._day_start(now)
         self.rejected = []
-        agent_used: dict[int, int] = {}
+        agent_used: dict[UUID, int] = {}
         room_used: dict[int, int] = {}
         claimed = await self.store.claim_wakes(limit=limit, now=now, agent_id=agent_id)
         result: list[tuple[WakeItem, RunRecord]] = []
@@ -132,6 +134,15 @@ class ClaimWakes:
             origin = event.origin if event is not None else ""
             event_type = event.type if event is not None else ""
             payload = event.payload if event is not None else {}
+            if event_type in {"market.news_flash", "market.minute"} or wake.item_receipts:
+                policies = await self.store.list_policies(agent_ids=[wake.agent_id])
+                resume_at = quiet_until(now, policies[0].budget) if policies else None
+                if resume_at is not None:
+                    # 例如 22:45–23:00 的批次正好在静默开始时到期，留到早上。
+                    await self.store.update_wake(
+                        wake.id, status="queued", attempts=max(0, wake.attempts - 1), run_after=resume_at,
+                    )
+                    continue
             room_id = _room_id(payload)
             verdict = await self._blocked(
                 wake=wake,
@@ -164,7 +175,8 @@ class ClaimWakes:
             )
             await self.store.update_wake(wake.id, status="running")
             result.append((wake, run))
-        await self.store.commit()
+        if commit:
+            await self.store.commit()
         return result
 
     async def _blocked(
@@ -174,7 +186,7 @@ class ClaimWakes:
         event_type: str,
         room_id: int | None,
         day_start: datetime,
-        agent_used: dict[int, int],
+        agent_used: dict[UUID, int],
         room_used: dict[int, int],
     ) -> BudgetVerdict | None:
         """这一条唤醒该不该被预算挡掉；不挡返回 None。
@@ -287,29 +299,19 @@ class CompleteWake:
 class FailWake:
     """一次唤醒失败（agent 主动报错）：按退避重试，用完额度进死信（状态 dead）。
 
-    **当前没有生产调用点**，这是有意保留的契约实现，不是漏接：
-
-    - listener 的失败分支（CLI 退出码非 0 / 无产出）统一走
-      `wake.done(outcome="blocked")` → `CompleteWake`，它分不清「agent 判定被挡下」
-      与「CLI 崩了」，也没有失败原因字段；
-    - 系统侧的卡死由 `ReapTimeouts` 按心跳活性判，两者共用 `_retry_or_dead` 的
-      重试/死信口径；
-    - 所以今天没有任何入口会携带「这一轮失败了」这个事实。真要接上，得先在
-      listener 侧区分退出码并新增一次上报，属于另一片工作量——生造一条「随时会
-      失败」的服务端路径只会制造假失败。
-
-    本用例仍被 conformance（`test_failure_reason_is_retained`）与单元测试直接调用，
-    契约（重试退避 + 失败原因落 `run_record.failure_reason`）在这里钉住。
+    支持逐项回执的 listener 在进程退出时报告遗漏项。失败尝试单独计量费用，
+    已确认的事件保留结果，剩余成员按退避重新投递。
     """
 
     store: EventStorePort
 
     async def execute(
-        self, *, wake_id: int, run_id: int, reason: str = "", now: datetime | None = None
+        self, *, wake_id: int, run_id: int, reason: str = "", now: datetime | None = None,
+        usage: TokenUsage | None = None, unmeasured_charge: int | None = None,
     ) -> str:
         now = now or now_utc()
-        wakes = [w for w in await self.store.list_wakes(limit=1_000) if w.id == wake_id]
-        attempts = wakes[0].attempts if wakes else MAX_ATTEMPTS
+        wake = await self.store.get_wake(wake_id)
+        attempts = wake.attempts if wake else MAX_ATTEMPTS
         await _retry_or_dead(self.store, wake_id=wake_id, attempts=attempts, now=now)
         await self.store.close_run(
             run_id,
@@ -317,6 +319,8 @@ class FailWake:
             outcome=None,
             failure_reason=reason or None,
             ended_at=now,
+            usage=usage,
+            unmeasured_charge=unmeasured_charge,
         )
         await self.store.commit()
         return RunState.FAILED.value
@@ -357,8 +361,16 @@ class ReapTimeouts:
         stale = await find_stale_runs(
             self.store, self.policy, now=now, force_seconds=self.timeout_seconds
         )
+        reaped = []
         for item in stale:
             run = item.run
+            wake_id = _wake_id(run.session_id)
+            wake = await self.store.lock_wake(wake_id) if wake_id is not None else None
+            if wake and wake.item_receipts:
+                current = await self.store.get_run_by_session(run.session_id)
+                if wake.status != "running" or not current or current.id != run.id or current.state != "running":
+                    continue
+            reaped.append(item)
             logger.warning("唤醒超时回收：%s", describe_stale(item))
             await self.store.close_run(
                 run.id,
@@ -369,15 +381,10 @@ class ReapTimeouts:
                 failure_reason=describe_stale(item),
                 ended_at=now,
             )
-            wake_id = _wake_id(run.session_id)
-            if wake_id is not None:
-                wake = await self.store.get_wake(wake_id)
-                if wake is not None:
-                    await _retry_or_dead(
-                        self.store, wake_id=wake_id, attempts=wake.attempts, now=now
-                    )
+            if wake:
+                await _retry_or_dead(self.store, wake_id=wake.id, attempts=wake.attempts, now=now)
         await self.store.commit()
-        return stale
+        return reaped
 
 
 @dataclass(slots=True)

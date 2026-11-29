@@ -12,7 +12,8 @@
     "preview": "vite preview",
     "lint": "node scripts/lint-time-usage.mjs && node scripts/lint-ui-standards.mjs",
     "lint:time": "node scripts/lint-time-usage.mjs",
-    "lint:ui": "node scripts/lint-ui-standards.mjs"
+    "lint:ui": "node scripts/lint-ui-standards.mjs",
+    "lint:card-spacing": "node scripts/lint-card-spacing.mjs"
   },
   "dependencies": {
     "@radix-ui/react-avatar": "^1.3.1",

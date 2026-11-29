@@ -1,12 +1,15 @@
+import { isIdentityId } from "@/lib/identity-ids";
+import { PageHeader } from "@/components/layout/page-header";
 import { useState, type ReactNode } from "react";
-import { Bot, ChevronLeft } from "lucide-react";
+import { Bot } from "lucide-react";
 import { Link, useParams } from "react-router-dom";
 
 import { OrderPanel } from "@/components/portfolio/order-panel";
+import { AccountRulesCard } from "@/components/portfolio/account-rules-card";
 import { OrdersTable } from "@/components/portfolio/orders-table";
 import { PositionsTable } from "@/components/portfolio/positions-table";
 import { TradesTable } from "@/components/portfolio/trades-table";
-import { ErrorState, TableSkeleton } from "@/components/market/data-state";
+import { ErrorState, TableSkeleton, EmptyState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -25,7 +28,7 @@ import {
 } from "@/components/ui/tooltip";
 import { useAccountDetail } from "@/lib/account-queries";
 import { accountTradeScope } from "@/lib/account-scope";
-import { formatAmount, formatSignedAmount } from "@/lib/format";
+import { changeClass, formatAmount, formatSignedAmount } from "@/lib/format";
 import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import {
   useOrders,
@@ -65,8 +68,8 @@ function DataBranch({
 
 export function AccountDetailPage() {
   const { accountId } = useParams();
-  const id = Number(accountId);
-  const validId = Number.isFinite(id) ? id : null;
+  const id = accountId;
+  const validId = isIdentityId(id) ? id : null;
   const detail = useAccountDetail(validId);
   const agentsQuery = useMyAgents();
   // 交易列表/下单都要按这个账户**绑定的 agent** 查，不能用全局选中的 agent（item 154）。
@@ -93,78 +96,76 @@ export function AccountDetailPage() {
   };
 
   if (detail.isLoading) {
-    return <Skeleton className="h-64 w-full" />;
+    return (
+      <div className="space-y-4">
+        <PageHeader title="账户详情" back={{ to: "/me/accounts" }} />
+        <Skeleton className="h-64 w-full" />
+      </div>
+    );
   }
 
   if (detail.isError) {
     return (
-      <ErrorState
-        message={`读不到这个账户：${(detail.error as Error).message}`}
-        onRetry={() => void detail.refetch()}
-      />
+      <div className="space-y-4">
+        <PageHeader title="账户详情" back={{ to: "/me/accounts" }} />
+        <ErrorState
+          message={`读不到这个账户：${(detail.error as Error).message}`}
+          onRetry={() => void detail.refetch()}
+        />
+      </div>
     );
   }
 
   if (!account) {
     return (
-      <Card>
-        <CardContent className="p-4 text-sm text-muted-foreground">
-          找不到这个账户。
-          <Link to="/me/accounts" className="ml-1 underline">
-            回列表
-          </Link>
-        </CardContent>
-      </Card>
+      <div className="space-y-4">
+        <PageHeader title="账户详情" back={{ to: "/me/accounts" }} />
+        <Card>
+          <CardContent className="text-sm text-muted-foreground">
+            找不到这个账户。
+            <Link to="/me/accounts" className="ml-1 underline">
+              回列表
+            </Link>
+          </CardContent>
+        </Card>
+      </div>
     );
   }
 
   return (
     <TooltipProvider delayDuration={200}>
       <div className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Button
-            asChild
-            variant="ghost"
-            size="icon"
-            className="size-8"
-            aria-label="返回账户列表"
-          >
-            <Link to="/me/accounts">
-              <ChevronLeft className="size-4" />
-            </Link>
-          </Button>
-          <div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <h1 className="text-base font-semibold">{account.name}</h1>
-              {account.archived ? (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span className="inline-flex" tabIndex={0}>
-                      <Badge
-                        variant="outline"
-                        className="text-[10px] font-normal"
-                      >
-                        已归档
-                      </Badge>
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent>不参与汇总，也不能下单</TooltipContent>
-                </Tooltip>
-              ) : (
-                <Badge variant="secondary" className="text-[10px] font-normal">
-                  可用
-                </Badge>
-              )}
-            </div>
-            <p className="text-xs text-muted-foreground">
-              #{account.account_id}
-            </p>
-          </div>
-        </div>
-      </div>
+      <PageHeader
+        title={<>{account.name}</>}
+        back={{ to: "/me/accounts", label: "返回账户列表" }}
+        badges={
+          <>
+            {account.archived ? (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="inline-flex" tabIndex={0}>
+                    <Badge variant="outline" className="text-[10px] font-normal">
+                      已归档
+                    </Badge>
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>不参与汇总，也不能下单</TooltipContent>
+              </Tooltip>
+            ) : (
+              <Badge variant="secondary" className="text-[10px] font-normal">
+                可用
+              </Badge>
+            )}
+          </>
+        }
+        description={
+          <>
+            <p className="text-xs text-muted-foreground">#{account.account_id}</p>
+          </>
+        }
+      />
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">账户概览</CardTitle>
         </CardHeader>
         <CardContent className="grid grid-cols-2 gap-4 sm:grid-cols-4">
@@ -182,8 +183,7 @@ export function AccountDetailPage() {
             <div
               className={cn(
                 "text-lg font-semibold tabular-nums",
-                (account.total_pnl ?? 0) > 0 && "text-[#e64545]",
-                (account.total_pnl ?? 0) < 0 && "text-[#0aa869]",
+                changeClass(account.total_pnl),
               )}
             >
               {formatSignedAmount(account.total_pnl ?? 0)}
@@ -211,7 +211,7 @@ export function AccountDetailPage() {
       </Card>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">绑定的 agent</CardTitle>
         </CardHeader>
         <CardContent>
@@ -253,14 +253,14 @@ export function AccountDetailPage() {
         </CardContent>
       </Card>
 
+      <AccountRulesCard account={account} />
+
       {account.archived ? null : <OrderPanel preset={preset} scope={scope} />}
 
       <Card>
-        <CardContent className="p-3 sm:p-4">
+        <CardContent>
           {scope === null ? (
-            <p className="py-8 text-center text-sm text-muted-foreground">
-              这个账户还没绑定 agent，持仓/委托/成交要按绑定的 agent 查
-            </p>
+            <EmptyState message="账户还没绑定 agent" action={<Button variant="outline" size="sm" asChild><Link to="/me/agents">绑定 agent</Link></Button>} />
           ) : (
             <Tabs defaultValue="positions">
               <TabsList className="grid w-full grid-cols-3">

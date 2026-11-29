@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
@@ -93,7 +94,7 @@ def _user_payload(
     return payload
 
 
-async def _account_counts(session, model) -> dict[int, int]:
+async def _account_counts(session, model) -> dict[UUID, int]:
     """按 principal 汇总某张账户子表的行数（一个 principal 可能有多个账户，求和）。"""
     return dict(
         (
@@ -106,7 +107,7 @@ async def _account_counts(session, model) -> dict[int, int]:
     )
 
 
-def _sum_for_principals(counts: dict[int, int], principals: set[int]) -> int:
+def _sum_for_principals(counts: dict[UUID, int], principals: set[UUID]) -> int:
     """把按 principal 汇总的计数折算到「这个用户」：本人 + 名下每个 agent 的 principal。"""
     return sum(counts.get(pid, 0) for pid in principals)
 
@@ -130,7 +131,7 @@ async def admin_users(
             ).all()
         )
         # 每个 agent 有自己的 principal，账户可能挂在那里（比赛账户就是）
-        agent_principals: dict[int, set[int]] = {}
+        agent_principals: dict[UUID, set[UUID]] = {}
         for owner_id, principal_id in (
             await session.execute(
                 select(AgentRow.owner_user_id, AgentRow.principal_id).where(
@@ -138,7 +139,7 @@ async def admin_users(
                 )
             )
         ).all():
-            agent_principals.setdefault(int(owner_id), set()).add(int(principal_id))
+            agent_principals.setdefault(owner_id, set()).add(principal_id)
         account_counts = dict(
             (
                 await session.execute(
@@ -167,7 +168,7 @@ async def admin_users(
     for user in users:
         if wanted_status and user.status != wanted_status:
             continue
-        if keyword and keyword not in user.username.lower() and keyword not in user.display_name.lower():
+        if keyword and keyword != str(user.id) and keyword not in user.username.lower() and keyword not in user.display_name.lower():
             continue
         principals = {user.principal_id} | agent_principals.get(user.id, set())
         items.append(
@@ -219,7 +220,7 @@ async def admin_create_user(body: AdminCreateUserBody, admin: _AdminWriteDep):
 
 @router.post("/users/{user_id}/password")
 async def admin_reset_user_password(
-    user_id: int, body: AdminResetPasswordBody, admin: _AdminWriteDep
+    user_id: UUID, body: AdminResetPasswordBody, admin: _AdminWriteDep
 ):
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
@@ -248,7 +249,7 @@ async def admin_reset_user_password(
 
 @router.patch("/users/{user_id}")
 async def admin_update_user(
-    user_id: int, body: AdminUpdateUserBody, admin: _AdminWriteDep
+    user_id: UUID, body: AdminUpdateUserBody, admin: _AdminWriteDep
 ):
     """改显示名 / 启停用；两个字段都可以单独传。"""
     changed: dict[str, object] = {}
@@ -283,7 +284,7 @@ async def admin_update_user(
 
 @router.delete("/users/{user_id}")
 async def admin_delete_user(
-    user_id: int,
+    user_id: UUID,
     admin: _AdminWriteDep,
     confirm: str = Query(..., min_length=1, max_length=32, description="回传该用户的用户名"),
 ):

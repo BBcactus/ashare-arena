@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 /**
  * 对话页的「会话」统一模型（`docs/chat-ui.md` §2）。
  *
@@ -25,7 +26,7 @@ export interface DmConversation {
   kind: "dm";
   /** 列表 key，也是 URL 态的选中标识 */
   id: string;
-  agentId: number;
+  agentId: AgentId;
   title: string;
   role: string;
   engine: string | null;
@@ -44,7 +45,7 @@ export interface RoomConversation {
   roomId: number;
   title: string;
   memberCount: number;
-  agentIds: number[];
+  agentIds: AgentId[];
   unread: number;
   preview: ConversationPreview | null;
   updatedAt: string;
@@ -53,7 +54,7 @@ export interface RoomConversation {
 
 export type Conversation = DmConversation | RoomConversation;
 
-export function dmId(agentId: number): string {
+export function dmId(agentId: AgentId): string {
   return `dm:${agentId}`;
 }
 

@@ -1,3 +1,5 @@
+import type { AgentId } from "@/lib/identity-ids";
+import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 
@@ -14,7 +16,7 @@ import { useMyAgents } from "@/lib/user-queries";
 
 interface CalendarPageProps {
   /** 固定只看某个 agent（agent 详情页的「日历」tab）；省略 = 页面顶部可切「全部 / 某个」。 */
-  agentId?: number;
+  agentId?: AgentId;
 }
 
 /**
@@ -27,7 +29,7 @@ export function CalendarPage({ agentId }: CalendarPageProps) {
   const today = beijingToday();
   const [month, setMonth] = useState(() => monthOf(today));
   const [selected, setSelected] = useState<string | null>(null);
-  const [agentFilter, setAgentFilter] = useState<number | null>(null);
+  const [agentFilter, setAgentFilter] = useState<string | null>(null);
 
   const fixed = agentId !== undefined;
   const effectiveAgent = fixed ? agentId : agentFilter;
@@ -49,7 +51,8 @@ export function CalendarPage({ agentId }: CalendarPageProps) {
     null;
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
+      {agentId == null ? <PageHeader title="日历" /> : null}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1">
           <Button
@@ -136,7 +139,7 @@ export function CalendarPage({ agentId }: CalendarPageProps) {
 
       <div className="grid gap-3 xl:grid-cols-[minmax(0,400px)_minmax(0,1fr)] xl:items-start">
         <Card>
-          <CardContent className="p-3">
+          <CardContent>
             {calendar.isLoading ? (
               <Skeleton className="h-80 w-full" />
             ) : calendar.error ? (

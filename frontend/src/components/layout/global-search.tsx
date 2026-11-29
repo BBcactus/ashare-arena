@@ -1,7 +1,9 @@
+import { ErrorState, EmptyState, TableSkeleton } from "@/components/market/data-state";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Search } from "lucide-react";
 
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
   changeClass,
@@ -22,8 +24,14 @@ export function GlobalSearch({ className }: { className?: string }) {
   const [text, setText] = useState("");
   const [keyword, setKeyword] = useState("");
   const [open, setOpen] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [active, setActive] = useState(0);
   const boxRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (expanded) inputRef.current?.focus();
+  }, [expanded]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setKeyword(text.trim()), 220);
@@ -32,7 +40,10 @@ export function GlobalSearch({ className }: { className?: string }) {
 
   useEffect(() => {
     const onClick = (event: MouseEvent) => {
-      if (!boxRef.current?.contains(event.target as Node)) setOpen(false);
+      if (!boxRef.current?.contains(event.target as Node)) {
+        setOpen(false);
+        if (!text.trim()) setExpanded(false);
+      }
     };
     document.addEventListener("mousedown", onClick);
     return () => document.removeEventListener("mousedown", onClick);
@@ -46,7 +57,6 @@ export function GlobalSearch({ className }: { className?: string }) {
     ...stocks.map((row) => ({ kind: "stock", row }) as Hit),
     ...sectors.map((row) => ({ kind: "sector", row }) as Hit),
   ];
-  const ready = keyword.length >= 1 && !query.isFetching;
 
   useEffect(() => {
     setActive(0);
@@ -56,6 +66,7 @@ export function GlobalSearch({ className }: { className?: string }) {
     setOpen(false);
     setText("");
     setKeyword("");
+    setExpanded(false);
     if (hit.kind === "stock") {
       navigate(`/market/stock/${hit.row.code}`);
     } else {
@@ -66,6 +77,12 @@ export function GlobalSearch({ className }: { className?: string }) {
   const onKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Escape") {
       setOpen(false);
+      if (text) {
+        setText("");
+        setKeyword("");
+      } else {
+        setExpanded(false);
+      }
       return;
     }
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -82,27 +99,41 @@ export function GlobalSearch({ className }: { className?: string }) {
   };
 
   return (
-    <div ref={boxRef} className={cn("relative w-[260px] shrink-0", className)}>
-      <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-      <Input
-        value={text}
-        onChange={(event) => {
-          setText(event.target.value);
-          setOpen(true);
-        }}
-        onFocus={() => setOpen(true)}
-        onKeyDown={onKeyDown}
-        placeholder="搜索代码或名称"
-        className="h-8 pl-8 text-xs"
-        aria-label="全局搜索"
-      />
+    <div ref={boxRef} className={cn("relative shrink-0 transition-[width]", expanded ? "w-[min(260px,55vw)]" : "w-9", className)}>
+      {expanded ? (
+        <>
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            ref={inputRef}
+            value={text}
+            onChange={(event) => {
+              setText(event.target.value);
+              setOpen(true);
+            }}
+            onFocus={() => setOpen(true)}
+            onKeyDown={onKeyDown}
+            placeholder="搜索代码或名称"
+            className="h-8 pl-8 text-xs"
+            aria-label="全局搜索"
+          />
+        </>
+      ) : (
+        <Button
+          type="button"
+          size="icon"
+          variant="ghost"
+          aria-label="打开全局搜索"
+          title="搜索代码或名称"
+          onClick={() => setExpanded(true)}
+        >
+          <Search />
+        </Button>
+      )}
 
       {open && keyword.length > 0 && (
-        <div className="absolute right-0 top-full z-50 mt-2 max-h-[min(50vh,360px)] w-[340px] overflow-y-auto rounded-lg border bg-card p-1 shadow-xl">
-          {hits.length === 0 && (
-            <div className="px-3 py-4 text-center text-xs text-muted-foreground">
-              {ready ? `没有匹配「${keyword}」的个股或板块` : "搜索中…"}
-            </div>
+        <div className="absolute right-0 top-full z-50 mt-2 max-h-[min(50vh,360px)] w-[340px] overflow-y-auto rounded-lg border bg-card p-1 shadow-xl max-sm:fixed max-sm:inset-x-2 max-sm:top-14 max-sm:mt-0 max-sm:w-auto">
+          {query.isError ? <ErrorState message={query.error.message} onRetry={() => void query.refetch()} /> : query.isFetching ? <TableSkeleton rows={3} /> : hits.length === 0 && (
+            <EmptyState message={`没有匹配「${keyword}」的结果`} action={<Button size="sm" variant="outline" onClick={() => { setText(""); setKeyword(""); inputRef.current?.focus(); }}>重新搜索</Button>} />
           )}
 
           {stocks.length > 0 && (
@@ -123,11 +154,11 @@ export function GlobalSearch({ className }: { className?: string }) {
             >
               <span className="min-w-0 truncate">
                 {row.name}{" "}
-                <span className="num text-muted-foreground">{row.code}</span>
+                <span className="tabular-nums text-muted-foreground">{row.code}</span>
               </span>
               <span className="flex shrink-0 items-baseline gap-2 tabular-nums">
-                <span className="num">{formatPrice(row.price)}</span>
-                <span className={cn("num w-14 text-right", changeClass(row.change_pct))}>
+                <span className="tabular-nums">{formatPrice(row.price)}</span>
+                <span className={cn("tabular-nums w-14 text-right", changeClass(row.change_pct))}>
                   {formatRatioPct(row.change_pct)}
                 </span>
               </span>
@@ -154,9 +185,9 @@ export function GlobalSearch({ className }: { className?: string }) {
               >
                 <span className="min-w-0 truncate">
                   {row.sector_name}{" "}
-                  <span className="num text-muted-foreground">{row.sector_code}</span>
+                  <span className="tabular-nums text-muted-foreground">{row.sector_code}</span>
                 </span>
-                <span className={cn("num shrink-0 tabular-nums", changeClass(row.change_pct))}>
+                <span className={cn("shrink-0 tabular-nums", changeClass(row.change_pct))}>
                   {formatRatioPct(row.change_pct)}
                 </span>
               </button>

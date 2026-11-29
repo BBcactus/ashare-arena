@@ -11,7 +11,7 @@
 import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
 
-import { Badge } from "@/components/ui/badge";
+import { Badge, chipClass } from "@/components/ui/badge";
 import { CopyButton } from "@/components/ui/copy-button";
 import {
   Sheet,
@@ -363,7 +363,7 @@ export function TimelineRecordDetail({
             {item.related.map((related) => (
               <span
                 key={`${related.type}-${related.value}`}
-                className="rounded-full border px-2 py-0.5 text-[11px]"
+                className={cn("rounded-full border", chipClass)}
               >
                 <span className="text-muted-foreground">{related.label} </span>
                 <span className="font-mono">{related.value}</span>

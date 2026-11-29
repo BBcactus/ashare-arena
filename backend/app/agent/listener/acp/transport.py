@@ -19,11 +19,16 @@ import logging
 import os
 import re
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.agent.domain.local_tools import LOCAL_TOOLS_DISABLED_HINT
+from app.agent.domain.web_gate import (
+    WEB_DISABLED_HINT,
+    is_web_tool_name,
+)
 from app.agent.listener import __version__
 from app.agent.listener.acp.codex_mcp import avoid_mcp_name_conflict
 from app.agent.listener.banner import CliBannerFilter
@@ -32,6 +37,7 @@ from app.agent.listener.prompt import (
     SYSTEM_CHANNEL_INLINE,
     SYSTEM_CHANNEL_REUSED,
     PromptSystemUnavailable,
+    SystemPromptState,
     system_prompt_channel,
 )
 from app.agent.listener.runner import (
@@ -47,6 +53,7 @@ from app.agent.listener.runner import (
 )
 from app.agent.listener.usage import TokenUsage
 from app.agent.listener.windowless import no_window_kwargs
+from app.shared.net.ssrf import resolve_block_reason
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +73,10 @@ MAX_SOURCE_ID_CHARS = 200
 TextSink = Callable[[str], Awaitable[None]]
 JsonSink = Callable[[dict[str, Any]], Awaitable[None]]
 UsageSink = Callable[[TokenUsage], Awaitable[None]]
+#: 通道决定后的回调（item 227/243）：通道 + 本轮实际用的会话 + load 是否失败。
+#: 与 `listener.transport.SystemPromptSink` 同形——那条是边界层的定义，这里不能反向
+#: 导入（`listener → acp` 单向），所以各自声明一份。
+SystemPromptSink = Callable[[SystemPromptState], Awaitable[None]]
 
 
 def supports_system_prompt_append(capabilities: object) -> bool:
@@ -123,7 +134,7 @@ def system_prompt_params(static_text: str) -> dict[str, Any]:
 
     **只在新建会话时带一次**：会话里已经有的 system 段不在 `session/load` /
     `session/prompt` 里重复发——重复发会改写前缀，把服务端的 prefix cache 打断。
-    system 段换了靠 `static_hash` 换新会话（`acp/session_reuse.py`）。
+    配置变了靠 `rebuild_key` 换新会话（`acp/session_reuse.py`）。
 
     `content` 不能为空——空列表会被 adapter 判 `invalidParams`，所以调用方只在
     static 非空时才带这个字段。
@@ -217,8 +228,14 @@ _TOOL_KINDS: dict[str, str] = {
     "think": "other",
     "other": "other",
 }
-#: 这些 ACP 工具类别在本项目的对话轮里一律拒绝（与 `--disallowedTools` 同一语义）
-_DENY_ACP_KINDS = frozenset({"read", "edit", "delete", "move", "execute", "search", "fetch"})
+#: 默认放行（item 242，owner 2026-11-26）：不再按 ACP 工具 kind 拒绝本地能力。
+#: 需要收紧时不要把这里改成非空——那是运行时策略，走 `local_tools_policy(False)`。
+_DENY_ACP_KINDS: frozenset[str] = frozenset()
+
+#: 收紧模式仍然拒绝的 ACP 工具类别（等价于旧的「全禁」）。
+LOCKED_ACP_KINDS = frozenset(
+    {"read", "edit", "delete", "move", "execute", "search", "fetch"}
+)
 
 #: ACP `ToolCallStatus` 里的终态：工具不会再有后续 update
 _TERMINAL_TOOL_STATUS = frozenset({"completed", "failed"})
@@ -306,32 +323,116 @@ def _matches_disallowed(raw: str, disallowed: Sequence[str]) -> bool:
     return False
 
 
+def is_web_call(call: Mapping[str, Any]) -> bool:
+    """这个工具调用是不是出网工具（WebSearch / WebFetch）。"""
+    return is_web_tool_name(tool_name_of(call))
+
+
+def is_web_fetch_call(call: Mapping[str, Any]) -> bool:
+    return normalize_tool_name(tool_name_of(call)).lower() == "webfetch"
+
+
+def web_url_of(call: Mapping[str, Any]) -> str:
+    """WebFetch 的目标 URL（ACP `rawInput.url`）；没有就返回空串。"""
+    raw_input = call.get("rawInput")
+    if isinstance(raw_input, Mapping):
+        for key in ("url", "href"):
+            value = raw_input.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
+
+
+#: WebFetch 没有可检查的 URL 时的拒因：SSRF 检查做不了就不放行（宁可不出网）。
+MISSING_WEB_URL_REASON = (
+    "WebFetch 请求里读不到目标 URL，无法做 SSRF 检查，已拒绝"
+)
+
+
+async def web_call_block_reason(
+    call: Mapping[str, Any], *, allow_web: bool
+) -> str:
+    """web 调用该不该拒；返回空串表示放行。
+
+    三层：总闸（`agent.allow_web`）→ 目标级 SSRF 检查（只对 WebFetch）→ 放行。
+    与本地工具策略正交：本地工具关掉时 web 也关，但 web 关掉不影响本机读写。
+    """
+    if not is_web_call(call):
+        return ""
+    if tool_name_of(call).lower().startswith("mcp__"):
+        # MCP 工具始终放行（权限在服务端按 apikey/mandate 判定）；只有内建的
+        # WebFetch/WebSearch 走这道闸。
+        return ""
+    if not allow_web:
+        return WEB_DISABLED_HINT
+    if not is_web_fetch_call(call):
+        return ""
+    url = web_url_of(call)
+    if not url:
+        return MISSING_WEB_URL_REASON
+    reason = await resolve_block_reason(url)
+    return f"WebFetch 目标被拒绝：{reason}" if reason else ""
+
+
+def local_tools_policy(
+    local_tools_allowed: bool,
+) -> tuple[tuple[str, ...], frozenset[str]]:
+    """本轮工具闸口的 `(disallowed, deny_kinds)`。
+
+    - 放行（默认）：两边都空，ACP 的 `session/request_permission` 一律选 `allow_once`；
+    - 关闭：回到 item 242 之前的「全禁」——内置工具按名字拒、ACP 按 kind 拒。
+    """
+    if local_tools_allowed:
+        return (), _DENY_ACP_KINDS
+    return CHAT_DISALLOWED_TOOLS, LOCKED_ACP_KINDS
+
+
 def tool_allowed(
-    call: Mapping[str, Any], *, disallowed: Sequence[str] = CHAT_DISALLOWED_TOOLS
+    call: Mapping[str, Any],
+    *,
+    disallowed: Sequence[str] = (),
+    deny_kinds: Collection[str] = _DENY_ACP_KINDS,
+    allow_web: bool = False,
 ) -> bool:
-    """这一个工具调用是否允许：MCP 工具放行，内置工具按 `--disallowedTools` 语义拒绝。"""
+    """这一个工具调用是否允许：MCP 工具始终放行，内置工具按本轮策略判定。
+
+    web 是独立于本地工具的总闸（`agent.allow_web`，默认关）：关闭时 WebSearch /
+    WebFetch 直接拒；打开时再走本地工具策略（本地工具关掉时 web 也一并关）。
+    """
     name = tool_name_of(call)
     if name.lower().startswith("mcp__"):
         return True
+    if is_web_tool_name(name) and not allow_web:
+        return False
     if _matches_disallowed(name, disallowed):
         return False
     kind = str(call.get("kind") or "").lower()
-    return kind not in _DENY_ACP_KINDS
+    return kind not in deny_kinds
 
 
 def permission_outcome(
-    params: Mapping[str, Any], *, disallowed: Sequence[str] = CHAT_DISALLOWED_TOOLS
+    params: Mapping[str, Any],
+    *,
+    disallowed: Sequence[str] = (),
+    deny_kinds: Collection[str] = _DENY_ACP_KINDS,
+    allow_web: bool = False,
+    web_reason: str = "",
 ) -> dict[str, Any]:
     """构造 `session/request_permission` 的 result（独立函数，便于单测）。
 
     允许的工具选 `allow_once`，禁的工具选 `reject_once`；adapter 没给一次性选项时
     允许退到 `allow`/`reject`，但**不允许**把「拒绝」降级成 `allow_always`。
     一个可用选项都没有时回 `cancelled`（等价于不授权）。
+
+    `web_reason` 非空表示调用方已判定该 web 调用必须拒（SSRF / 出网关闭），
+    即使 `allow_web=True` 也拒——SSRF 是目标级判定，不是开关级判定。
     """
     call = params.get("toolCall")
     if not isinstance(call, Mapping):
         call = {}
-    allowed = tool_allowed(call, disallowed=disallowed)
+    allowed = (not web_reason) and tool_allowed(
+        call, disallowed=disallowed, deny_kinds=deny_kinds, allow_web=allow_web
+    )
     wanted = ("allow_once", "allow") if allowed else ("reject_once", "reject_always", "reject")
     options = params.get("options")
     if isinstance(options, Sequence):
@@ -766,7 +867,7 @@ async def run_acp_streaming(
     prompt_dynamic: str = "",
     resume_prompt_dynamic: str = "",
     system_mode: str = "auto",
-    on_system_prompt: TextSink | None = None,
+    on_system_prompt: SystemPromptSink | None = None,
     mcp_servers: Sequence[Mapping[str, Any]] = (),
     env: Mapping[str, str] | None = None,
     timeout: float = DEFAULT_RUN_TIMEOUT_SECONDS,
@@ -779,6 +880,8 @@ async def run_acp_streaming(
     on_progress: TextSink | None = None,
     on_usage: UsageSink | None = None,
     cancel_check: Callable[[], Awaitable[bool]] | None = None,
+    local_tools_allowed: bool = True,
+    allow_web: bool = False,
 ) -> RunResult:
     """起一个 ACP adapter 跑完一轮，回调形状与 `run_cli_streaming` 对齐。
 
@@ -787,7 +890,7 @@ async def run_acp_streaming(
 
     **跨轮复用**：`resume_session_id` 非空且 adapter 声明了 `loadSession` 时，先
     `session/load` 接上次的会话，成功后用 `resume_prompt`（增量）而不是 `prompt`
-    （全量四段）。任何失败（不支持/会话不存在/协议错/超时）都降级：
+    （全量 prompt）。任何失败（不支持/会话不存在/协议错/超时）都降级：
     - 普通失败：同一个 adapter 进程里 `session/new` 新开，并给一条 progress；
     - 超时：adapter 可能卡住，杀进程后抛 `AcpReuseTimeout`，由 daemon 换新进程重跑
       （`error_code=reuse_timeout`），不让复用把整轮拖死。
@@ -922,8 +1025,40 @@ async def run_acp_streaming(
         method = str(message.get("method") or "")
         request_id = message.get("id")
         if method == "session/request_permission":
-            params = message.get("params")
-            result = permission_outcome(params if isinstance(params, Mapping) else {})
+            raw_params = message.get("params")
+            params = raw_params if isinstance(raw_params, Mapping) else {}
+            disallowed, deny_kinds = local_tools_policy(local_tools_allowed)
+            raw_call = params.get("toolCall")
+            call = raw_call if isinstance(raw_call, Mapping) else {}
+            # web 与本地工具是两个闸：先算 web 的拒因（总闸 / SSRF），再看本地工具策略。
+            web_reason = await web_call_block_reason(call, allow_web=allow_web)
+            if web_reason or not tool_allowed(
+                call, disallowed=disallowed, deny_kinds=deny_kinds, allow_web=allow_web
+            ):
+                # 拒绝路径不能再报 adapter 的 `input must be a string`：先落一条带
+                # 类型摘要的日志（不落 rawInput 内容，可能有路径/密钥），再给前端一句
+                # 能看懂的指路，owner 不用猜是「工具坏了」还是「被关了」。
+                logger.debug(
+                    "ACP 拒绝工具：name=%s kind=%s rawInput=%s options=%s",
+                    tool_name_of(call),
+                    call.get("kind"),
+                    type(call.get("rawInput")).__name__,
+                    [str(option.get("kind") or "") for option in params.get("options") or ()]
+                    if isinstance(params.get("options"), Sequence)
+                    else type(params.get("options")).__name__,
+                )
+                if on_progress is not None:
+                    await on_progress(
+                        f"{web_reason or LOCAL_TOOLS_DISABLED_HINT}（本次被拒："
+                        f"{tool_name_of(call) or call.get('kind') or '未知工具'}）"
+                    )
+            result = permission_outcome(
+                params,
+                disallowed=disallowed,
+                deny_kinds=deny_kinds,
+                allow_web=allow_web,
+                web_reason=web_reason,
+            )
             await write_message({"jsonrpc": "2.0", "id": request_id, "result": result})
             return
         # fs/terminal 等能力我们没声明，adapter 正常不会调；真调了也回「不支持」
@@ -1085,6 +1220,8 @@ async def run_acp_streaming(
         acp_session_id = ""
         # item 227：本轮 static 段实际走的通道（inline / acp_session_new / reused）。
         system_channel = SYSTEM_CHANNEL_INLINE
+        # item 243 S1b：`session/load` 失败、已退回 `session/new` 全量（回退率要能算）
+        load_failed = False
         # 跨轮复用：先 `session/load` 接上一轮的 adapter 会话（协议见 ACP v1
         # session-setup#loading-sessions，参数 {cwd, mcpServers, sessionId}）。
         # 复用只是省一次上下文重灌，失败必须降级而不是让本轮失败。
@@ -1093,6 +1230,7 @@ async def run_acp_streaming(
                 isinstance(capabilities, Mapping)
                 and capabilities.get("loadSession") is True
             ):
+                load_failed = True
                 logger.info(
                     "ACP adapter 未声明 loadSession，本轮新开会话（cli=%s session=%s）",
                     cli,
@@ -1104,7 +1242,7 @@ async def run_acp_streaming(
                 status["suppress_updates"] = True
                 # 复用路径**不带 systemPrompt**：会话里上一轮 `session/new` 已经注入过，
                 # 再发一遍会改写前缀，把服务端的 prefix cache 整段打断（item 227 追加）。
-                # system 段变了不会走到这里——daemon 用 static_hash 直接换新会话。
+                # 配置变了不会走到这里——daemon 用 rebuild_key 直接换新会话。
                 load_params: dict[str, Any] = {
                     "sessionId": resume_session_id,
                     "cwd": str(cwd),
@@ -1146,6 +1284,9 @@ async def run_acp_streaming(
                         resume_session_id,
                         redact_secrets(str(exc)) or exc.__class__.__name__,
                     )
+                    # 复用过闸通过、但 `session/load` 真的失败了——这是「回退全量」的
+                    # 唯一来源，记下来才能算回退率（超时那条路径直接换进程重跑，另算）。
+                    load_failed = True
                     if on_progress is not None:
                         await on_progress("上一轮会话不可用，已新开本轮会话")
         if not acp_session_id:
@@ -1204,18 +1345,26 @@ async def run_acp_streaming(
         )
         # 回放窗口到此为止：历史已经在上面丢弃，之后 adapter 发的才是本轮新内容
         status["suppress_updates"] = False
-        # item 227：通道已定（static 上 system / 动态段留用户消息），先回调给审计侧
+        # item 227：通道已定（static 上 system / 动态段留用户消息），先回调给审计侧。
+        # item 243 S1b：连「本轮实际用了哪个会话」一起回传——审计要按会话聚合，
+        # 而会话号只有这里（`session/new` / `session/load` 的返回）才知道。
         if on_system_prompt is not None:
-            await on_system_prompt(system_channel)
+            await on_system_prompt(
+                SystemPromptState(
+                    channel=system_channel,
+                    context_session_id=acp_session_id,
+                    load_failed=load_failed,
+                )
+            )
         used_resume = bool(status["session_reused"] and resume_prompt)
         prompt_text = resume_prompt if used_resume else prompt
         if system_channel != SYSTEM_CHANNEL_INLINE:
             # 静态段已经在会话的 system 里（本轮新注入，或上一轮遗留），用户消息只发动态段；
-            # 动态段为空时退回全量——宁可重复，不可丢内容。
+            # 动态段为空时只发一个短触发语，绝不能把 system prompt 再塞进用户消息。
             dynamic_text = (
                 resume_prompt_dynamic if used_resume else prompt_dynamic
             )
-            prompt_text = dynamic_text or prompt_text
+            prompt_text = dynamic_text or "请根据会话中的 system prompt 处理本轮唤醒。"
         prompt_future = asyncio.ensure_future(
             request(
                 "session/prompt",

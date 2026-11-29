@@ -1,15 +1,9 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
-import {
-  ArrowDownToLine,
-  ArrowUpFromLine,
-  ChevronLeft,
-  Plus,
-  Wallet,
-} from "lucide-react";
+import { ArrowDownToLine, ArrowUpFromLine, Plus, Wallet } from "lucide-react";
 import { Link } from "react-router-dom";
 
-import { DepositButton } from "@/components/capital/deposit-dialog";
-import { ErrorState } from "@/components/market/data-state";
+import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -151,41 +145,34 @@ export function CapitalPage() {
 
   if (poolQuery.isLoading) {
     return (
-      <div className="space-y-3">
-        <Skeleton className="h-28 w-full" />
-        <Skeleton className="h-48 w-full" />
+      <div className="space-y-4">
+        <PageHeader title="我的本金" />
+        <div className="space-y-3">
+          <Skeleton className="h-28 w-full" />
+          <Skeleton className="h-48 w-full" />
+        </div>
       </div>
     );
   }
 
   if (poolQuery.isError) {
     return (
-      <ErrorState
-        message={`读不到本金池：${(poolQuery.error as Error).message}`}
-        onRetry={() => void poolQuery.refetch()}
-      />
+      <div className="space-y-4">
+        <PageHeader title="我的本金" />
+        <ErrorState
+          message={`读不到本金池：${(poolQuery.error as Error).message}`}
+          onRetry={() => void poolQuery.refetch()}
+        />
+      </div>
     );
   }
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Button
-            asChild
-            variant="ghost"
-            size="icon"
-            className="size-8"
-            aria-label="返回我的"
-          >
-            <Link to="/me">
-              <ChevronLeft className="size-4" />
-            </Link>
-          </Button>
-          <h1 className="text-base font-semibold">我的本金</h1>
-        </div>
-        <div className="flex items-center gap-2">
-          <DepositButton />
+      <PageHeader
+        title={<>我的本金</>}
+        back={{ to: "/me", label: "返回我的" }}
+        actions={
           <Button
             size="sm"
             onClick={() => {
@@ -194,14 +181,14 @@ export function CapitalPage() {
             }}
             disabled={atAccountLimit || createMax <= 0}
           >
-            <Plus className="mr-1 size-3.5" />
+            <Plus />
             新建账户
           </Button>
-        </div>
-      </div>
+        }
+      />
 
       <Card>
-        <CardContent className="grid grid-cols-2 gap-4 p-4 sm:grid-cols-4">
+        <CardContent className="grid grid-cols-2 gap-4 sm:grid-cols-4">
           <PoolStat
             label="总本金"
             value={`¥${formatAmount(pool?.total_capital ?? 0)}`}
@@ -222,7 +209,7 @@ export function CapitalPage() {
       </Card>
 
       <Card>
-        <CardHeader className="pb-3">
+        <CardHeader>
           <div className="flex items-center justify-between">
             <CardTitle className="text-base">账户</CardTitle>
             <Link
@@ -233,7 +220,7 @@ export function CapitalPage() {
             </Link>
           </div>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {accountsQuery.isError ? (
             <ErrorState
               message={`读不到账户：${(accountsQuery.error as Error).message}`}
@@ -251,10 +238,10 @@ export function CapitalPage() {
               <TableHeader>
                 <TableRow>
                   <TableHead>账户</TableHead>
-                  <TableHead className="text-right">现金</TableHead>
-                  <TableHead className="text-right">可用</TableHead>
-                  <TableHead className="text-right">本金</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
+                  <TableHead className="text-right tabular-nums">现金</TableHead>
+                  <TableHead className="text-right tabular-nums">可用</TableHead>
+                  <TableHead className="text-right tabular-nums">本金</TableHead>
+                  <TableHead className="text-right tabular-nums">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -284,7 +271,7 @@ export function CapitalPage() {
                     <TableCell className="text-right tabular-nums">
                       ¥{formatAmount(account.initial_capital)}
                     </TableCell>
-                    <TableCell className="text-right">
+                    <TableCell className="text-right tabular-nums">
                       <div className="flex justify-end gap-1">
                         <Button
                           size="sm"
@@ -321,14 +308,14 @@ export function CapitalPage() {
               </TableBody>
             </Table>
           )}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <Card>
-        <CardHeader className="pb-3">
+        <CardHeader>
           <CardTitle className="text-base">资金流水</CardTitle>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {transfersQuery.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-24 w-full" />
@@ -339,16 +326,16 @@ export function CapitalPage() {
               onRetry={() => void transfersQuery.refetch()}
             />
           ) : (transfersQuery.data?.items.length ?? 0) === 0 ? (
-            <p className="p-4 text-sm text-muted-foreground">还没有流水</p>
+            <EmptyState message="还没有流水" />
           ) : (
             <Table>
               <TableHeader>
                 <TableRow>
                   <TableHead>时间</TableHead>
                   <TableHead>类型</TableHead>
-                  <TableHead className="text-right">金额</TableHead>
-                  <TableHead className="text-right">池余额</TableHead>
-                  <TableHead className="text-right">账户</TableHead>
+                  <TableHead className="text-right tabular-nums">金额</TableHead>
+                  <TableHead className="text-right tabular-nums">池余额</TableHead>
+                  <TableHead className="text-right tabular-nums">账户</TableHead>
                   <TableHead>备注</TableHead>
                 </TableRow>
               </TableHeader>
@@ -367,7 +354,7 @@ export function CapitalPage() {
                     <TableCell className="text-right tabular-nums">
                       ¥{formatAmount(item.pool_balance_after)}
                     </TableCell>
-                    <TableCell className="text-right text-xs text-muted-foreground">
+                    <TableCell className="text-right tabular-nums text-xs text-muted-foreground">
                       {item.account_id != null ? `#${item.account_id}` : "—"}
                     </TableCell>
                     <TableCell className="max-w-48 truncate text-xs text-muted-foreground">
@@ -378,7 +365,7 @@ export function CapitalPage() {
               </TableBody>
             </Table>
           )}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <Dialog

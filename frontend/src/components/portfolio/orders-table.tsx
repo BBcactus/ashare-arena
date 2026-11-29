@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
@@ -13,6 +14,7 @@ import {
 import {
   formatPrice,
   formatTime,
+  sideClass,
 } from "@/lib/format";
 import { useCancelOrder } from "@/lib/trading-queries";
 import type { TradeScope } from "@/lib/account-scope";
@@ -50,9 +52,7 @@ export function OrdersTable({
 
   if (orders.length === 0) {
     return (
-      <p className="py-8 text-center text-sm text-muted-foreground">
-        暂无委托
-      </p>
+      <EmptyState message="暂无委托" />
     );
   }
 
@@ -69,13 +69,13 @@ export function OrdersTable({
             <TableHead>时间</TableHead>
             <TableHead>股票</TableHead>
             <TableHead>方向</TableHead>
-            <TableHead className="text-right">价格</TableHead>
-            <TableHead className="text-right">委托</TableHead>
-            <TableHead className="hidden text-right sm:table-cell">
+            <TableHead className="text-right tabular-nums">价格</TableHead>
+            <TableHead className="text-right tabular-nums">委托</TableHead>
+            <TableHead className="hidden text-right tabular-nums sm:table-cell">
               成交
             </TableHead>
             <TableHead>状态</TableHead>
-            <TableHead className="text-right">操作</TableHead>
+            <TableHead className="text-right tabular-nums">操作</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -89,11 +89,7 @@ export function OrdersTable({
                 </TableCell>
                 <TableCell className="font-medium">{order.code}</TableCell>
                 <TableCell>
-                  <span
-                    className={
-                      order.side === "buy" ? "text-up" : "text-down"
-                    }
-                  >
+                  <span className={sideClass(order.side)}>
                     {order.side === "buy" ? "买入" : "卖出"}
                   </span>
                 </TableCell>
@@ -117,7 +113,7 @@ export function OrdersTable({
                     {STATUS_LABEL[order.status]}
                   </Badge>
                 </TableCell>
-                <TableCell className="text-right">
+                <TableCell className="text-right tabular-nums">
                   {open ? (
                     <Button
                       variant="outline"

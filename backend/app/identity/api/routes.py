@@ -6,6 +6,7 @@ owner 通道（`X-ZT-Key`）管 agent 与凭据；agent 通道（`Authorization:
 from __future__ import annotations
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import PlainTextResponse, Response
@@ -29,11 +30,16 @@ from app.identity.application.agents import (
     RevokeApiKey,
 )
 from app.identity.application.bootstrap import build_bootstrap
-from app.identity.application.presence import presence_map
+from app.identity.application.prompt_identity import prompt_identity
 from app.identity.application.skill_package import (
     build_skill_manifest,
     build_skill_zip,
     render_skill_body,
+)
+from app.identity.infrastructure.agent_environment import (
+    contest_rows,
+    environment_snapshot,
+    prompt_environment_signature,
 )
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
@@ -43,8 +49,9 @@ from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.base_url import public_base
 from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.prompt_key import competition_signature
 from app.shared.kernel.query import reject_unknown_query_params
-from app.shared.kernel.time import to_beijing_iso
+from app.shared.kernel.time import now_cn, to_beijing_iso
 
 router = APIRouter(
     prefix="/api/v1", tags=["identity"],
@@ -171,7 +178,7 @@ async def list_agents():
 
 
 @router.get("/agents/{agent_id}")
-async def get_agent(agent_id: int):
+async def get_agent(agent_id: UUID):
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
         agent = await repo.get_agent(agent_id)
@@ -215,7 +222,7 @@ async def get_agent(agent_id: int):
 
 @router.post("/agents/{agent_id}/pairing-code")
 async def issue_pairing_code(
-    agent_id: int,
+    agent_id: UUID,
     actor: OwnerDep,
     ttl_hours: Annotated[int, Query(ge=1, le=720)] = PAIRING_CODE_TTL_HOURS,
 ):
@@ -281,7 +288,7 @@ async def exchange_pairing_code(body: ExchangeBody):
 
 
 @router.post("/agents/{agent_id}/apikeys")
-async def issue_api_key(agent_id: int, body: IssueKeyBody, actor: OwnerDep):
+async def issue_api_key(agent_id: UUID, body: IssueKeyBody, actor: OwnerDep):
     async with session_scope() as session:
         plain, key = await IssueApiKey(SqlIdentityRepository(session)).execute(
             agent_id=agent_id, name=body.name, ttl_days=body.ttl_days
@@ -337,76 +344,52 @@ async def me(identity: AgentIdentityDep):
     `playbook` / `additional_playbooks`（item 132：带 key 与名字）。**只返回当前查看者
     可见的打法**（同一套 `is_visible_to_user`），看不到的不出现——agent 照 id 编不出
     名字，也拿不到别人的私有打法。
+
+    **mandate / 板块 / 打法 / 禁买读默认账户的规则**（item 275-S4，设计 §7.1）：
+    账户规则 > `agent.mandate` > `settings` 默认。没有账户绑定时 mandate 回退
+    `agent.mandate`；账户没配打法/禁买（空）再回退 role profile（item 261 的数据
+    来源只当兜底）。板块不回退「全放开」：账户未配时给 `["main"]`（fail-closed）。
     """
-    agent = identity.agent
-    viewer_user_id = identity.user_id or agent.owner_user_id
-    ids = [agent.playbook_id] if agent.playbook_id is not None else []
-    ids.extend(agent.additional_playbook_ids)
-    catalog: dict[int, object] = {}
-    # 角色闸门（item 111 / S2）：listener 拼 prompt、MCP 过滤 tools/list 都读这里。
-    # 角色行不存在 → gate=None，按「交易角色、全量能力」返回，保持存量 agent 行为。
     async with session_scope() as session:
-        role_catalog = SqlRoleCatalog(session)
-        if ids:
-            catalog = await role_catalog.visible_playbooks(
-                ids, viewer_user_id=viewer_user_id
-            )
-        gate = await role_catalog.role_gate(agent.role)
-        # 真实在线判据：`status` 是身份状态（启用/暂停/停用），不是「执行端活着」——
-        # listener 进程死了 status 仍是 active。online 取 bridge_channel 心跳（TTL 90s，
-        # 与 `/my/agents` 同一份 presence.py），前端据此显示在线/离线。
-        presence = (await presence_map(SqlIdentityRepository(session), [agent.id]))[agent.id]
+        return api_ok(await prompt_identity(session, identity))
 
-    def _ref(playbook_id: int | None) -> dict[str, object] | None:
-        if playbook_id is None:
-            return None
-        ref = catalog.get(playbook_id)
-        if ref is None:  # 不存在 / 不可见：id 照给，名字留空，不编
-            return {"id": playbook_id, "key": None, "name": None}
-        return {"id": ref.playbook_id, "key": ref.key, "name": ref.name}
 
+@router.get("/agent/environment")
+async def agent_environment(identity: AgentIdentityDep):
+    """system prompt 的环境快照（listener 组装 system 段时调，item 273 S1）。
+
+    四块事实各归各域：owner / 账户 / 本金池（identity + trading）、比赛（competition）、
+    订阅（events）。这里只读、逐块降级：缺的块给空值 + `gaps` 里一句人话，
+    listener 据此少渲染一段，但不许把「拿不到」写成「没有」。
+    """
+    async with session_scope() as session:
+        snapshot = await environment_snapshot(
+            session,
+            agent_id=identity.agent.id,
+            owner_user_id=identity.agent.owner_user_id,
+        )
+    return api_ok(snapshot)
+
+
+@router.get("/agent/environment/rebuild-key")
+async def agent_environment_rebuild_key(identity: AgentIdentityDep):
+    """会话重建键里「只有服务端知道」的那半：比赛签名（每轮调，轻查询）。
+
+    listener 把它连同 `/agent/me` 交给 `rebuild_fingerprint()`；签名不变就续用上一轮
+    会话（system 段逐字节不变，前缀缓存命中）。**不读规则全文**——那是
+    `/agent/environment` 的事，只在真渲染 system 段时才值得拉。
+    """
+    async with session_scope() as session:
+        rows = await contest_rows(session, agent_id=identity.agent.id)
+        prompt_signature = await prompt_environment_signature(
+            session, agent_id=identity.agent.id
+        )
     return api_ok(
         {
-            "agent_id": agent.id,
-            "principal_id": identity.principal.id,
-            "name": agent.name,
-            "role": agent.role,
-            "status": agent.status.value,
-            "auto_level": agent.auto_level.value,
-            "can_write": agent.can_write,
-            "autoexec_enabled": agent.autoexec_enabled,
-            # 主打法 + 附加打法（item 122）：主只有一个，附加是参考清单。
-            # 老版本 agent 读不到这两个键也不影响（没用它们做权限判定）。
-            "playbook_id": agent.playbook_id,
-            "additional_playbook_ids": list(agent.additional_playbook_ids),
-            # item 132：id 之外还带 key 与名字，agent 不用再调 playbook_list 反查。
-            "playbook": _ref(agent.playbook_id),
-            "additional_playbooks": [
-                ref for ref in (_ref(i) for i in agent.additional_playbook_ids) if ref
-            ],
-            "memory_namespace": agent.memory_namespace,
-            "max_held_orders_per_day": agent.max_held_orders_per_day,
-            "mandate": {
-                "max_position_pct": float(agent.mandate.max_position_pct),
-                "max_gross_pct": float(agent.mandate.max_gross_pct),
-                "max_daily_loss_pct": float(agent.mandate.max_daily_loss_pct),
-                "max_trades_per_day": agent.mandate.max_trades_per_day,
-            },
-            # ---- 角色闸门（item 111 / S2，只加字段，不改老键语义）
-            "role_kind": gate.kind if gate is not None else "trading",
-            "trading_enabled": gate.trading_enabled if gate is not None else True,
-            "capabilities": list(gate.capabilities) if gate is not None else ["*"],
-            "budget": gate.budget if gate is not None else {},
-            "run_profile": gate.run_profile if gate is not None else {},
-            "output_contract": gate.output_contract if gate is not None else {},
-            # ---- 执行端在线状态（与 `/my/agents` 同口径：bridge_channel 心跳，TTL 90s）
-            "online": bool(presence["online"]),
-            "last_seen_at": presence["last_seen_at"],
-            # ---- 本机技能包（item 199）：listener 心跳自报，服务端比对后给小字提示用
-            "skill_version": presence["skill_version"],
-            "skill_outdated": bool(presence["skill_outdated"]),
-            "latest_skill_version": presence["latest_skill_version"],
-            "dev_mode": not settings.api_auth_required,
+            "competition_signature": competition_signature(rows),
+            "prompt_environment_signature": prompt_signature,
+            "contest_count": len(rows),
+            "as_of": to_beijing_iso(now_cn()),
         }
     )
 
@@ -419,7 +402,7 @@ async def agent_bootstrap(request: Request, identity: AgentIdentityDep):
     从本机凭据读（`docs/security.md`）。agent key 鉴权只为「查自己的 agent」，不传 id。
     返回体保持加字段兼容：旧 listener 不认这个接口时 404，按「服务端太老」静默跳过。
     """
-    payload = build_bootstrap(_base_url(request))
+    payload = build_bootstrap(_base_url(request), agent_id=identity.agent.id)
     payload["agent_id"] = identity.agent.id
     payload["agent_name"] = identity.agent.name
     return api_ok(payload)

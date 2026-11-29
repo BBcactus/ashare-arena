@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
+from uuid import UUID
 
 from app.identity.domain.models import (
     Agent,
@@ -15,6 +16,7 @@ from app.identity.domain.models import (
     PrincipalSession,
     UserAccount,
 )
+from app.shared.events.domain.models import NewEvent
 
 
 class IdentityRepositoryPort(Protocol):
@@ -22,12 +24,12 @@ class IdentityRepositoryPort(Protocol):
 
     async def create_principal(self, *, kind: str, display_name: str) -> Principal: ...
 
-    async def get_principal(self, principal_id: int) -> Principal | None: ...
+    async def get_principal(self, principal_id: UUID) -> Principal | None: ...
 
     async def create_agent(
         self,
         *,
-        principal_id: int,
+        principal_id: UUID,
         name: str,
         role: str,
         max_position_pct: float,
@@ -38,20 +40,20 @@ class IdentityRepositoryPort(Protocol):
         memory_namespace: str,
         max_held_orders_per_day: int = 10,
         playbook_id: int | None = None,
-        owner_user_id: int | None = None,
+        owner_user_id: UUID | None = None,
     ) -> Agent: ...
 
-    async def get_agent(self, agent_id: int) -> Agent | None: ...
+    async def get_agent(self, agent_id: UUID) -> Agent | None: ...
 
-    async def get_agent_by_principal(self, principal_id: int) -> Agent | None: ...
+    async def get_agent_by_principal(self, principal_id: UUID) -> Agent | None: ...
 
     async def list_agents(self) -> list[Agent]: ...
 
-    async def list_agents_by_owner(self, owner_user_id: int) -> list[Agent]: ...
+    async def list_agents_by_owner(self, owner_user_id: UUID) -> list[Agent]: ...
 
     async def list_agents_by_owner_page(
         self,
-        owner_user_id: int,
+        owner_user_id: UUID,
         *,
         offset: int,
         limit: int,
@@ -66,13 +68,13 @@ class IdentityRepositoryPort(Protocol):
         """
         ...
 
-    async def get_agent_by_owner(self, owner_user_id: int, agent_id: int) -> Agent | None:
+    async def get_agent_by_owner(self, owner_user_id: UUID, agent_id: UUID) -> Agent | None:
         """按「归属人 + id」取单个 agent；别人的 id 查不到（调用方转 404）。"""
         ...
 
     async def update_agent_profile(
         self,
-        agent_id: int,
+        agent_id: UUID,
         *,
         name: str | None = None,
         role: str | None = None,
@@ -93,7 +95,7 @@ class IdentityRepositoryPort(Protocol):
         ...
 
     async def replace_additional_playbooks(
-        self, agent_id: int, playbook_ids: Sequence[int]
+        self, agent_id: UUID, playbook_ids: Sequence[int]
     ) -> None:
         """整组替换附加打法（空列表 = 清空），由调用方负责去重与可见性校验。
 
@@ -103,17 +105,31 @@ class IdentityRepositoryPort(Protocol):
         ...
 
     async def set_agent_engine(
-        self, agent_id: int, engine: str | None, bound_at: datetime | None
+        self, agent_id: UUID, engine: str | None, bound_at: datetime | None
     ) -> Agent | None:
         """绑定 / 解绑执行端（`engine=None` = 解绑）。"""
         ...
 
-    async def set_agent_status(self, agent_id: int, status: str) -> Agent | None:
+    async def set_agent_status(self, agent_id: UUID, status: str) -> Agent | None:
         """改状态（`disabled` = 停用）。"""
         ...
 
-    async def mark_agent_deleted(self, agent_id: int, at: datetime) -> Agent | None:
+    async def mark_agent_deleted(self, agent_id: UUID, at: datetime) -> Agent | None:
         """软删：置 `deleted_at` 并把状态落到 `disabled`（有历史的 agent 用）。"""
+        ...
+
+    # -- 事件派发 ----------------------------------------------------------
+
+    async def emit(self, event: NewEvent) -> bool:
+        """落一条事件并**真正派发**（匹配订阅 → 写 `wake_queue` → 跑 hooks）。
+
+        与 `EventStorePort.append` 的区别只有一个：`append` 只 INSERT，不叫醒任何人。
+        身份域的 agent 生命周期事件（改配置 / 启停 / 解绑 / 删除）都必须走这里，
+        否则 owner 在界面上改了半天，agent 那边永远收不到通知。
+
+        用仓储自己的 session 构造 `PublishEvent`，所以事件与业务写入天然同一个事务；
+        **不 commit**，由调用方在业务写完之后统一收口。返回是否新建（去重后重复投递为 False）。
+        """
         ...
 
     # -- 用户账号（前端登录） ----------------------------------------------
@@ -121,7 +137,7 @@ class IdentityRepositoryPort(Protocol):
     async def create_user_account(
         self,
         *,
-        principal_id: int,
+        principal_id: UUID,
         username: str,
         password_hash: str,
         display_name: str,
@@ -129,27 +145,27 @@ class IdentityRepositoryPort(Protocol):
 
     async def get_user_by_username(self, username: str) -> UserAccount | None: ...
 
-    async def get_user_by_principal(self, principal_id: int) -> UserAccount | None: ...
+    async def get_user_by_principal(self, principal_id: UUID) -> UserAccount | None: ...
 
-    async def get_user_by_id(self, user_account_id: int) -> UserAccount | None: ...
+    async def get_user_by_id(self, user_account_id: UUID) -> UserAccount | None: ...
 
     async def list_user_accounts(self) -> list[UserAccount]:
         """管理后台用户列表（按 id 升序，注册顺序）。"""
         ...
 
-    async def update_user_password(self, user_account_id: int, *, password_hash: str) -> None: ...
+    async def update_user_password(self, user_account_id: UUID, *, password_hash: str) -> None: ...
 
-    async def update_user_status(self, user_account_id: int, *, status: str) -> UserAccount | None:
+    async def update_user_status(self, user_account_id: UUID, *, status: str) -> UserAccount | None:
         """active / disabled；停用后登录与已登录用户都会被拒。"""
         ...
 
     async def update_user_display_name(
-        self, user_account_id: int, *, display_name: str
+        self, user_account_id: UUID, *, display_name: str
     ) -> UserAccount | None: ...
 
-    async def touch_user_login(self, user_account_id: int, *, at: datetime) -> None: ...
+    async def touch_user_login(self, user_account_id: UUID, *, at: datetime) -> None: ...
 
-    async def get_password_hash(self, user_account_id: int) -> str | None:
+    async def get_password_hash(self, user_account_id: UUID) -> str | None:
         """只给登录校验用：哈希不挂在值对象上，避免到处流转。"""
         ...
 
@@ -158,7 +174,7 @@ class IdentityRepositoryPort(Protocol):
     async def create_api_key(
         self,
         *,
-        principal_id: int,
+        principal_id: UUID,
         key_hash: str,
         name: str,
         expires_at: datetime | None,
@@ -172,15 +188,15 @@ class IdentityRepositoryPort(Protocol):
 
     async def revoke_api_key(self, key_id: int, at: datetime) -> None: ...
 
-    async def list_api_keys(self, principal_id: int) -> list[ApiKey]: ...
+    async def list_api_keys(self, principal_id: UUID) -> list[ApiKey]: ...
 
     # -- pairing ----------------------------------------------------------
 
     async def create_pairing_code(
         self,
         *,
-        principal_id: int,
-        agent_id: int | None,
+        principal_id: UUID,
+        agent_id: UUID | None,
         code_hash: str,
         expires_at: datetime,
         engine: str | None = None,
@@ -196,8 +212,8 @@ class IdentityRepositoryPort(Protocol):
         self,
         *,
         session_id: str,
-        principal_id: int,
-        agent_id: int | None,
+        principal_id: UUID,
+        agent_id: UUID | None,
         kind: str,
         origin: str,
         access: str,
@@ -207,7 +223,7 @@ class IdentityRepositoryPort(Protocol):
 
     async def get_session(self, session_id: str) -> PrincipalSession | None: ...
 
-    async def revoke_sessions_for_agent(self, agent_id: int, at: datetime) -> int: ...
+    async def revoke_sessions_for_agent(self, agent_id: UUID, at: datetime) -> int: ...
 
     async def commit(self) -> None: ...
 
@@ -277,11 +293,26 @@ class RoleCatalogPort(Protocol):
 
     async def playbook_exists(self, playbook_id: int) -> bool: ...
 
+    async def playbook_keys(self, playbook_ids: Sequence[int]) -> dict[int, str]:
+        """id → key（打法目录的主键与白名单键），不按可见性过滤。
+
+        只给「账户打法白名单」做绑定前校验用：主打法历史上只校验存在、不校验可见，
+        这里保持同一口径，免得新校验顺手把老数据卡死。不存在的 id 不出现在返回里。
+        """
+        ...
+
     async def allowed_playbooks(self, name: str) -> list[str] | None:
         """角色允许的打法 key 列表。
 
         `None` = 不限制；`[]` = **什么都不允许**。两者不是一回事，调用方不要用
         `or []` 把 `None` 折成空列表。
+        """
+
+    async def role_profile(self, name: str) -> dict[str, Any] | None:
+        """角色的长文本描述：`brief/style/horizon/forbidden/allowed_playbooks`。
+
+        供 listener 拼 prompt 的「你是谁」段（软指导身份），**不参与权限判定**。
+        角色行不存在返回 `None`；缺字段原样缺着，默认值由调用方决定（同 `role_gate`）。
         """
         ...
 
@@ -289,7 +320,7 @@ class RoleCatalogPort(Protocol):
         self,
         playbook_ids: list[int],
         *,
-        viewer_user_id: int | None,
+        viewer_user_id: UUID | None,
         viewer_is_admin: bool = False,
     ) -> dict[int, PlaybookRef]:
         """这批打法里**当前查看者可见**的那些（id → 目录行 id/key/name）。
@@ -299,3 +330,30 @@ class RoleCatalogPort(Protocol):
         `strategy.playbook_not_visible`。
         """
         ...
+
+
+@dataclass(frozen=True, slots=True)
+class AccountRulesSnapshot:
+    """agent 默认账户的交易规则（trading `capital_account` 的只读投影，item 275-S4）。
+
+    identity 侧只读、不解释规则语义：`mandate` 已转成 JSON 数字（与 `/agent/me`
+    的老契约一致），`allowed_boards/playbooks/forbidden` 是账户规则归一后的值。
+    `allowed_boards` 不会是空——账户未配时是 `("main",)`（fail-closed）。
+    """
+
+    account_id: UUID
+    mandate: dict[str, Any]
+    allowed_boards: tuple[str, ...]
+    allowed_playbooks: tuple[str, ...]
+    forbidden: tuple[str, ...]
+
+
+class AgentAccountRulesPort(Protocol):
+    """按 agent 取「默认账户」的账户规则（identity → trading 只读跨域通道）。
+
+    默认账户 = 绑定里 `is_default=true` 的那条；没有默认则按绑定创建时间取第一条
+    活跃绑定。**没有任何绑定返回 `None`**，调用方回退 `agent.mandate` /
+    role profile / settings 默认（设计 §7.1 的二级兜底）。
+    """
+
+    async def default_account_rules(self, agent_id: UUID) -> AccountRulesSnapshot | None: ...

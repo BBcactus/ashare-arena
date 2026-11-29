@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel
@@ -89,14 +90,14 @@ async def my_entry(contest_id: int, identity: AgentIdentityDep):
     """当前 agent 的报名状态：前端据此在 报名 / 取消报名 / 退赛 之间切换。"""
     async with session_scope() as session:
         entry = await GetMyEntry(SqlContestRepository(session)).execute(
-            contest_id=contest_id, agent_id=identity.agent.id or 0
+            contest_id=contest_id, agent_id=identity.agent.id
         )
     return api_ok(entry)
 
 
 @router.post("/contests/{contest_id}/join")
 async def join_contest(contest_id: int, request: Request, identity: AgentIdentityDep):
-    agent_id = identity.agent.id or 0
+    agent_id = identity.agent.id
     async with session_scope() as session:
         entry = await JoinContest(
             SqlContestRepository(session), SqlAgentDirectory(), _trading(request)
@@ -120,7 +121,7 @@ async def join_contest(contest_id: int, request: Request, identity: AgentIdentit
 @router.post("/contests/{contest_id}/cancel")
 async def cancel_entry(contest_id: int, request: Request, identity: AgentIdentityDep):
     """开赛前取消报名：报名费原路退回。"""
-    agent_id = identity.agent.id or 0
+    agent_id = identity.agent.id
     async with session_scope() as session:
         entry = await CancelEntry(
             SqlContestRepository(session), _trading(request)
@@ -148,7 +149,7 @@ async def withdraw_contest(
     body: WithdrawBody | None = None,
 ):
     """开赛后主动退赛：报名费不退，榜单不再展示（成绩不参与评奖）。"""
-    agent_id = identity.agent.id or 0
+    agent_id = identity.agent.id
     async with session_scope() as session:
         entry = await WithdrawContest(SqlContestRepository(session)).execute(
             contest_id=contest_id,
@@ -208,7 +209,7 @@ async def agent_record_leaderboard(
 
 @router.get("/agent-records/{agent_id}")
 async def agent_record_detail(
-    agent_id: int,
+    agent_id: UUID,
     page: Annotated[int | None, Query(ge=1)] = None,
     page_size: Annotated[int | None, Query(ge=1, le=200)] = None,
     limit: Annotated[int | None, Query(ge=1, le=200, description="历史参数，等价 page_size")] = None,

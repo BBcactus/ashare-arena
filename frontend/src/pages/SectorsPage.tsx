@@ -1,22 +1,23 @@
+import { PageHeader } from "@/components/layout/page-header";
+import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { ArrowLeft, Search } from "lucide-react";
+import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { PoolRows, SectorRankList, SortSwitch } from "@/components/market/sector-rank-list";
 import { SectorDetail } from "@/components/market/sector-detail";
 import { SectorFlowSource } from "@/components/market/sector-flow-source";
-import { Button } from "@/components/ui/button";
+
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
+import { SearchInput } from "@/components/ui/search-input";
+import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useSectorBoard, useSectorFlowEnds, useSectorProfile } from "@/lib/queries";
 import { isUpstreamValueRow, rowValueHint } from "@/lib/sector-flow";
 import type { SectorBoardRow, SectorFlowFact, SectorFlowItem } from "@/lib/types";
-import { cn } from "@/lib/utils";
 
 const KINDS = [
-  { key: "industry", label: "行业" },
-  { key: "concept", label: "概念" },
+  { value: "industry", label: "行业" },
+  { value: "concept", label: "概念" },
 ] as const;
 
 /** 资金流行 → 资金池行。本地口径下没算出来的行标「上游」，缺值不补 0。 */
@@ -84,61 +85,43 @@ export function SectorsPage() {
   };
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
+      <PageHeader title="板块资金" back={{ to: "/market" }} />
       <div className="flex flex-wrap items-center gap-2">
-        <Button variant="ghost" size="sm" asChild>
-          <Link to="/market">
-            <ArrowLeft /> 返回行情
-          </Link>
-        </Button>
-        <div className="flex items-center gap-1 rounded-md bg-muted p-0.5">
-          {KINDS.map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              onClick={() => patch({ kind: item.key, board: null, page: null })}
-              className={cn(
-                "rounded px-2.5 py-1 text-xs text-muted-foreground",
-                kind === item.key && "bg-background text-foreground shadow-sm",
-              )}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
-        <div className="relative ml-auto w-[260px]">
-          <Search className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") submitKeyword();
-            }}
-            placeholder="板块名称 / 代码 / 拼音"
-            className="h-8 pl-7 text-xs"
-          />
-        </div>
+
+        <SegmentedControl
+          options={KINDS}
+          value={kind}
+          onValueChange={(next) => patch({ kind: next, board: null, page: null })}
+        />
+        <SearchInput
+          className="ml-auto w-[260px]"
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") submitKeyword();
+          }}
+          placeholder="板块名称 / 代码 / 拼音"
+        />
         <SortSwitch value={sort} onChange={(next) => patch({ sort: next, page: null })} />
       </div>
 
       <SectorFlowSource fact={flowFact} asOf={flowQuery.asOf} className="px-0.5" />
 
       <Card>
-        <CardHeader className="space-y-0 pb-2 pt-4">
+        <CardHeader>
           <CardTitle className="flex items-center justify-between text-sm">
             <span>{kind === "concept" ? "概念" : "行业"}资金</span>
             <span className="text-[10px] font-normal text-muted-foreground">主力净流入</span>
           </CardTitle>
         </CardHeader>
-        <CardContent className="grid gap-x-6 gap-y-2 pb-3 sm:grid-cols-2">
+        <CardContent className="grid gap-x-6 gap-y-2 sm:grid-cols-2">
           <div>
             <p className="mb-1 text-[10px] text-muted-foreground">净流入靠前</p>
             {flowQuery.isLoading ? (
               <Skeleton className="h-24 w-full" />
             ) : flowQuery.isError ? (
-              <p className="py-3 text-center text-[11px] text-muted-foreground">
-                {flowQuery.error?.message ?? "板块资金流不可用"}
-              </p>
+              <ErrorState message={flowQuery.error?.message ?? "板块资金流不可用"} onRetry={() => void flowQuery.refetch()} />
             ) : (
               <PoolRows rows={inflowRows} onSelect={(code) => patch({ board: code })} tone="in" />
             )}
@@ -148,9 +131,7 @@ export function SectorsPage() {
             {flowQuery.isLoading ? (
               <Skeleton className="h-24 w-full" />
             ) : flowQuery.isError ? (
-              <p className="py-3 text-center text-[11px] text-muted-foreground">
-                {flowQuery.error?.message ?? "板块资金流不可用"}
-              </p>
+              <ErrorState message={flowQuery.error?.message ?? "板块资金流不可用"} onRetry={() => void flowQuery.refetch()} />
             ) : (
               <PoolRows rows={outflowRows} onSelect={(code) => patch({ board: code })} tone="out" />
             )}
@@ -160,7 +141,7 @@ export function SectorsPage() {
 
       <div className="grid gap-3 lg:grid-cols-[360px_minmax(0,1fr)]">
         <Card className="min-w-0">
-          <CardHeader className="space-y-0 pb-2 pt-4">
+          <CardHeader>
             <CardTitle className="flex items-center justify-between text-sm">
               <span>板块榜</span>
               <span className="text-[10px] font-normal text-muted-foreground">
@@ -168,34 +149,38 @@ export function SectorsPage() {
               </span>
             </CardTitle>
           </CardHeader>
-          <CardContent className="min-w-0 px-2 pb-3 pt-1">
-            <SectorRankList
+          <CardContent className="min-w-0">
+            {boardQuery.isError ? <ErrorState message={boardQuery.error.message} onRetry={() => void boardQuery.refetch()} /> : <SectorRankList
               rows={rows}
               selected={selectedCode}
               onSelect={pick}
               pagination={fact?.pagination}
               onPageChange={(next) => patch({ page: String(next) })}
               isLoading={boardQuery.isLoading}
-            />
+            />}
           </CardContent>
         </Card>
 
         <Card className="min-w-0">
-          <CardContent className="p-3">
-            {profileQuery.isLoading ? (
+          {profileQuery.isLoading ? (
+            <CardContent>
               <div className="space-y-2">
                 <Skeleton className="h-6 w-40" />
                 <Skeleton className="h-24 w-full" />
                 <Skeleton className="h-40 w-full" />
               </div>
-            ) : profileQuery.data?.fact ? (
-              <SectorDetail fact={profileQuery.data.fact} onOpenStock={openStock} />
-            ) : (
-              <div className="py-10 text-center text-xs text-muted-foreground">
-                {selected ? `板块「${selected.board_name}」暂无详情数据` : "暂无详情数据"}
-              </div>
-            )}
-          </CardContent>
+            </CardContent>
+          ) : profileQuery.isError ? (
+            <CardContent>
+              <ErrorState message={profileQuery.error.message} onRetry={() => void profileQuery.refetch()} />
+            </CardContent>
+          ) : profileQuery.data?.fact ? (
+            <SectorDetail fact={profileQuery.data.fact} onOpenStock={openStock} />
+          ) : (
+            <CardContent>
+              <EmptyState message={selected ? `板块「${selected.board_name}」暂无详情数据` : "暂无详情数据"} />
+            </CardContent>
+          )}
         </Card>
       </div>
     </div>

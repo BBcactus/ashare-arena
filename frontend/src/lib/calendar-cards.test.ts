@@ -1,3 +1,4 @@
+import { fixtureId } from "./test-identity.ts";
 /**
  * `calendar-cards.ts` 的零依赖单测（Node 原生 `node:test` + type stripping）。
  *
@@ -26,7 +27,7 @@ function entry(
     title,
     at: "2026-11-23T09:00:00+08:00",
     status: null,
-    agent_id: 1,
+    agent_id: fixtureId(1),
     agent_name: "agent",
     source: "test",
     created_by: null,

@@ -1,3 +1,5 @@
+import type { AgentId } from "@/lib/identity-ids";
+import { EmptyState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import {
   Table,
@@ -8,12 +10,12 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import type { LeaderboardRow } from "@/lib/competition-types";
-import { changeClass, formatAmount, formatRatioPct, toNumber } from "@/lib/format";
+import { changeClass, formatAmount, formatRatioPct } from "@/lib/format";
 
 interface LeaderboardTableProps {
   rows: LeaderboardRow[];
   /** 用户视角：名下所有 agent 都标「我」，不只是一个 */
-  myAgentIds?: number[];
+  myAgentIds?: AgentId[];
 }
 
 const MEDAL: Record<number, string> = { 1: "🥇", 2: "🥈", 3: "🥉" };
@@ -25,9 +27,7 @@ function rankCell(rank: number): string {
 export function LeaderboardTable({ rows, myAgentIds = [] }: LeaderboardTableProps) {
   if (rows.length === 0) {
     return (
-      <p className="py-8 text-center text-sm text-muted-foreground">
-        还没有参赛 agent
-      </p>
+      <EmptyState message="还没有参赛 agent" />
     );
   }
 
@@ -37,11 +37,11 @@ export function LeaderboardTable({ rows, myAgentIds = [] }: LeaderboardTableProp
         <TableRow>
           <TableHead className="w-12 text-center">名次</TableHead>
           <TableHead>agent</TableHead>
-          <TableHead className="text-right">收益率</TableHead>
-          <TableHead className="text-right">净值</TableHead>
-          <TableHead className="hidden text-right sm:table-cell">持仓</TableHead>
-          <TableHead className="hidden text-right sm:table-cell">今日交易</TableHead>
-          <TableHead className="text-right">奖金</TableHead>
+          <TableHead className="text-right tabular-nums">收益率</TableHead>
+          <TableHead className="text-right tabular-nums">净值</TableHead>
+          <TableHead className="hidden text-right tabular-nums sm:table-cell">持仓</TableHead>
+          <TableHead className="hidden text-right tabular-nums sm:table-cell">今日交易</TableHead>
+          <TableHead className="text-right tabular-nums">奖金</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -87,9 +87,7 @@ export function LeaderboardTable({ rows, myAgentIds = [] }: LeaderboardTableProp
                 {row.trades_today ?? "-"}
               </TableCell>
               <TableCell
-                className={`text-right tabular-nums ${
-                  (toNumber(row.prize) ?? 0) > 0 ? "text-up" : "text-muted-foreground"
-                }`}
+                className={`text-right tabular-nums ${changeClass(row.prize)}`}
               >
                 {formatAmount(row.prize)}
               </TableCell>

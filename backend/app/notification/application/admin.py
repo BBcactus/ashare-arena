@@ -18,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from app.core.config import Settings, settings
 from app.notification.domain.models import (
@@ -53,7 +54,7 @@ class ListAdminNotifications:
     async def execute(
         self,
         *,
-        recipient_user_id: int | None = None,
+        recipient_user_id: UUID | None = None,
         kind: str | None = None,
         severity: int | None = None,
         read: bool | None = None,
@@ -147,7 +148,7 @@ class SendTestNotification:
         self,
         *,
         admin_username: str,
-        recipient_user_id: int | None = None,
+        recipient_user_id: UUID | None = None,
         kind: str = NotificationKind.TEST,
         severity: int = int(Severity.P2),
         now: datetime | None = None,

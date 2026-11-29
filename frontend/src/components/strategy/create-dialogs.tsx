@@ -1,3 +1,4 @@
+import { ErrorState, TableSkeleton } from "@/components/market/data-state";
 /**
  * 弹窗内新建角色 / 打法（agent 编辑弹窗复用）。
  *
@@ -121,7 +122,7 @@ export function RoleCreateDialog({
             return result.fact.warnings ?? [];
           }}
         />
-        <RoleFields form={form} setForm={setForm} playbooks={playbookItems} />
+        {playbooks.isPending ? <TableSkeleton rows={3} /> : playbooks.isError ? <ErrorState message={playbooks.error.message} onRetry={() => void playbooks.refetch()} /> : <RoleFields form={form} setForm={setForm} playbooks={playbookItems} />}
         {error ? <p className="text-sm text-destructive">{error}</p> : null}
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>

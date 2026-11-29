@@ -1,3 +1,4 @@
+import type { AgentId, PrincipalId } from "@/lib/identity-ids";
 /**
  * agent 领域接口类型（对话 / 自选 / 身份）。
  *
@@ -8,13 +9,67 @@
 import type { RoomAttachment, UploadedAttachment } from "@/lib/room-types";
 import type { Quote, ToolResult } from "@/lib/types";
 
+export type OutputKind = "diary" | "plan_review" | "daily_review" | "research" | "note";
+export type OutputVisibility = "private" | "owner" | "room";
+
+export interface AgentOutput {
+  id: number;
+  agent_id: AgentId;
+  slug: string;
+  kind: OutputKind;
+  title: string;
+  as_of: string;
+  visibility: OutputVisibility;
+  room_id: number | null;
+  excerpt: string;
+  source_path: string | null;
+  content_path: string | null;
+  version: number;
+  size_bytes: number;
+  content_sha256: string;
+  trace_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentOutputDetail extends AgentOutput {
+  content_md: string;
+}
+
+export interface AgentOutputsFact {
+  items: AgentOutput[];
+  count: number;
+  limit: number;
+}
+
+/** REST OutputWriteBody uses content/path; read results use content_md/source_path. */
+export interface OutputWriteBody {
+  kind: OutputKind;
+  title: string;
+  slug: string;
+  content: string;
+  path?: string | null;
+  visibility?: OutputVisibility | null;
+  room_id?: number | null;
+  confirm_share?: boolean;
+  as_of?: string;
+}
+
+export interface OutputWriteFact {
+  id: number;
+  slug: string;
+  created: boolean;
+  changed: boolean;
+  visibility: OutputVisibility;
+}
+
 export type MessageRole = "user" | "agent" | "system";
 export type WatchSource = "agent" | "user";
 
 export interface ChatMessage {
   id: number;
   /** 这条对话属于哪个 agent（单聊归属判定用） */
-  agent_id?: number | null;
+  agent_id?: AgentId | null;
   role: MessageRole;
   content: string;
   trace_id: string | null;
@@ -104,13 +159,39 @@ export interface ActiveTurnFact {
 
 export type ActiveTurnResult = ToolResult<ActiveTurnFact>;
 
+/** 自选条件的三个维度（与后端 `app/agent/domain/watch.py` 的 CONDITION_METRICS 对齐）。 */
+export type WatchConditionMetric = "price" | "change_pct" | "limit_up" | "limit_down";
+
+export type WatchConditionOp = ">=" | "<=" | ">" | "<";
+
+/** 一条阈值。`value` 是字符串化的 Decimal：涨跌幅是比例（0.05 = 5%），价格是元。 */
+export interface WatchCondition {
+  metric: WatchConditionMetric;
+  op: WatchConditionOp;
+  value: string;
+}
+
+/** 命中后：every 每天再报（同一方向每日一次），once 只报一次并自动到期。 */
+export type WatchOnTrigger = "every" | "once";
+
 export interface WatchItem {
   id: number;
   code: string;
   name: string;
   source: WatchSource;
   note: string;
+  /** 到期时间（北京 ISO）；null = 不过期（历史数据） */
+  expires_at: string | null;
+  /** AND 语义；空数组 = 按涨跌停提醒 */
+  conditions: WatchCondition[];
+  on_trigger: WatchOnTrigger;
   created_at: string | null;
+  /** 加入时快照：现价（元），null = 创建时无有效行情 */
+  add_price: string | null;
+  /** 加入时当日涨跌幅（ratio，0.0512 = +5.12%），null = 无快照 */
+  add_change_pct: string | null;
+  /** 加入时行情 as_of（北京 ISO），null = 无快照 */
+  add_quote_at: string | null;
 }
 
 export interface WatchFact {
@@ -120,7 +201,7 @@ export interface WatchFact {
 
 /** 用户视角的自选条目：多一个归属 agent（写操作要打给这个 agent）。 */
 export interface MyWatchItem extends WatchItem {
-  agent_id: number;
+  agent_id: AgentId;
   agent_name: string;
 }
 
@@ -145,8 +226,8 @@ export interface Mandate {
 
 /** `GET /api/v1/agent/me`（开发模式未配 apikey 时后端退化为第一个 agent）。 */
 export interface AgentMe {
-  agent_id: number;
-  principal_id: number;
+  agent_id: AgentId;
+  principal_id: PrincipalId;
   name: string;
   role: string;
   status: "active" | "paused" | "disabled";
@@ -176,13 +257,13 @@ export type QuotesResult = ToolResult<QuotesFact>;
 export interface SendDirectiveResult {
   message: ChatMessage;
   event_id: number;
-  woken_agents: number[];
+  woken_agents: AgentId[];
 }
 
 export interface SendMessageResult {
   message: ChatMessage;
   event_id: number | null;
-  woken_agents: number[];
+  woken_agents: AgentId[];
   batch_id: string;
   /** 幂等命中：同一条 message 已存在，不会再唤醒 */
   deduped: boolean;
@@ -305,6 +386,6 @@ export interface EventDetailFact {
   event: EventRecord;
   /** 同 trace 的上下游事件（按 id 升序） */
   chain: EventRecord[];
-  agent_id: number;
+  agent_id: AgentId;
 }
 

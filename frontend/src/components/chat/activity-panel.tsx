@@ -1,3 +1,5 @@
+import type { AgentId } from "@/lib/identity-ids";
+import { ErrorState, EmptyState } from "@/components/market/data-state";
 /**
  * agent 活动流：一眼看到它被什么唤醒、记了什么、计划怎么变。
  *
@@ -8,7 +10,6 @@
  */
 import { useState } from "react";
 import {
-  Activity,
   ArrowRight,
   BellRing,
   CalendarClock,
@@ -19,6 +20,7 @@ import {
   StickyNote,
 } from "lucide-react";
 
+import { chipClass, chipSmClass } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CopyButton } from "@/components/ui/copy-button";
 import {
@@ -138,10 +140,11 @@ function ActivityDetail({
 }: {
   item: MyActivityItem;
   /** 条目自己没有归属时的回落 agent（单聊视图）；`/events/*` 是 agent 通道，必填 */
-  agentId: number | null;
+  agentId: AgentId | null;
 }) {
   // 有源事件才拉链路（笔记/计划/议程没有 trace）；聚合视图按条目自己的 agent 查
   const trace = useEventTrace(item.event_id ?? null, itemAgentId(item, agentId));
+  if (trace.isError) return <ErrorState message={trace.error?.message} onRetry={() => void trace.refetch()} />;
   const chain = trace.data?.chain ?? [];
   const payload = (item.detail?.payload ?? {}) as Record<string, unknown>;
   const agentLabel = itemAgentLabel(item);
@@ -154,7 +157,8 @@ function ActivityDetail({
           {item.severity !== null && item.severity !== undefined ? (
             <span
               className={cn(
-                "rounded px-1.5 py-0.5 text-[10px] font-medium",
+                "rounded font-medium",
+                chipSmClass,
                 SEVERITY_LABEL[item.severity]?.className
               )}
             >
@@ -202,7 +206,7 @@ function ActivityDetail({
             {(item.related ?? []).map((related) => (
               <span
                 key={`${related.type}-${related.value}`}
-                className="rounded-full border px-2 py-0.5 text-[11px]"
+                className={cn("rounded-full border", chipClass)}
               >
                 <span className="text-muted-foreground">{related.label} </span>
                 <span className="font-mono">{related.value}</span>
@@ -286,12 +290,12 @@ export function ActivityPanel({
    * 活动流属于哪个 agent；`null` = 名下全部 agent 的聚合视图
    * （此时事件详情按条目自身的 `agent_id` 查）
    */
-  agentId: number | null;
+  agentId: AgentId | null;
   /** 聚合视图的 agent 下拉；不传就不显示（单聊视图只有一个 agent，没什么可筛） */
   agentFilter?: {
-    agents: { id: number; name: string }[];
-    value: number | null;
-    onChange: (agentId: number | null) => void;
+    agents: { id: string; name: string }[];
+    value: string | null;
+    onChange: (agentId: AgentId | null) => void;
   };
   emptyHint?: string;
 }) {
@@ -367,7 +371,8 @@ export function ActivityPanel({
                 type="button"
                 onClick={() => setCategory(filter.value)}
                 className={cn(
-                  "rounded-full border px-2.5 py-0.5 text-[11px] transition-colors",
+                  "rounded-full border transition-colors",
+                  chipClass,
                   active
                     ? "border-primary bg-primary text-primary-foreground"
                     : "text-muted-foreground hover:bg-muted/60"
@@ -386,10 +391,7 @@ export function ActivityPanel({
       </div>
 
       {visible.length === 0 ? (
-        <div className="flex flex-col items-center gap-2 p-6 text-center text-xs text-muted-foreground">
-          <Activity className="size-6 opacity-40" />
-          <p>{emptyHint}</p>
-        </div>
+        <EmptyState message={emptyHint} />
       ) : (
         <ol className="space-y-1 p-3">
           {visible.map((item, index) => {

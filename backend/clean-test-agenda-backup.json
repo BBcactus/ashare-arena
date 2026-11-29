@@ -1,0 +1,172 @@
+{
+  "agenda_item": {
+    "target": "dropped",
+    "rows": [
+      {
+        "id": 74,
+        "agent_id": 3,
+        "status": "done",
+        "due_at": "2026-11-25 08:52:54.465023+00:00",
+        "result_note_id": 634,
+        "question": "token 记账自检（item 224）"
+      },
+      {
+        "id": 75,
+        "agent_id": 3,
+        "status": "done",
+        "due_at": "2026-11-25 09:12:13+00:00",
+        "result_note_id": 639,
+        "question": "prompt audit self-check: review unchanged state, report only new findings"
+      },
+      {
+        "id": 76,
+        "agent_id": 3,
+        "status": "done",
+        "due_at": "2026-11-25 09:42:37+00:00",
+        "result_note_id": 646,
+        "question": "prompt audit verification: state unchanged, report only deltas"
+      },
+      {
+        "id": 77,
+        "agent_id": 3,
+        "status": "done",
+        "due_at": "2026-11-25 09:44:23+00:00",
+        "result_note_id": null,
+        "question": "prompt audit second sample: state unchanged, report only deltas"
+      },
+      {
+        "id": 79,
+        "agent_id": 3,
+        "status": "done",
+        "due_at": "2026-11-25 11:45:15+00:00",
+        "result_note_id": 691,
+        "question": "item227 验收轮 A：一句话说明这一轮你收到的是 system 提示词还是用户消息"
+      },
+      {
+        "id": 80,
+        "agent_id": 3,
+        "status": "done",
+        "due_at": "2026-11-25 11:48:15+00:00",
+        "result_note_id": 691,
+        "question": "item227 验收轮 B：同样一句话回答"
+      },
+      {
+        "id": 84,
+        "agent_id": 3,
+        "status": "done",
+        "due_at": "2026-11-25 16:53:30+00:00",
+        "result_note_id": 690,
+        "question": "listener 0.7.1 重装后链路自测：到点应收到 schedule.research，确认 claim→起一轮 agent 正常（owner 要求测试重装的 listener）"
+      },
+      {
+        "id": 85,
+        "agent_id": 3,
+        "status": "done",
+        "due_at": "2026-12-20 01:00:00+00:00",
+        "result_note_id": null,
+        "question": "MCP 工具测试议程（测试后立即 done）"
+      },
+      {
+        "id": 99,
+        "agent_id": 3,
+        "status": "done",
+        "due_at": "2026-11-27 01:23:00+00:00",
+        "result_note_id": 802,
+        "question": "续用路复验：查 run_prompt 中本轮（09:20 后的第二/三转）context_session_id 是否仍是 99e05686…、session.turns>0、reuse_hit=true；若为 NULL 或换号则记 gap 并提示 owner"
+      },
+      {
+        "id": 105,
+        "agent_id": 3,
+        "status": "done",
+        "due_at": "2026-11-26 13:22:00+00:00",
+        "result_note_id": 768,
+        "question": "item244 修复后复验：无时区 due_at 应正常"
+      },
+      {
+        "id": 106,
+        "agent_id": 3,
+        "status": "done",
+        "due_at": "2026-11-26 13:40:00+00:00",
+        "result_note_id": null,
+        "question": "item244 复验：naive due_at（不带时区）归一测试，创建后立即关闭"
+      },
+      {
+        "id": 107,
+        "agent_id": 3,
+        "status": "done",
+        "due_at": "2026-11-26 13:45:00+00:00",
+        "result_note_id": null,
+        "question": "item244 复验：agenda_add 的 naive due_at 归一测试，创建后立即关闭"
+      },
+      {
+        "id": 152,
+        "agent_id": 3,
+        "status": "done",
+        "due_at": "2026-11-27 10:51:53.983711+00:00",
+        "result_note_id": 869,
+        "question": "复验 S1 分层 + 唤醒快照（listener 重启后首次唤醒）"
+      },
+      {
+        "id": 81,
+        "agent_id": 4,
+        "status": "done",
+        "due_at": "2026-11-25 11:52:55+00:00",
+        "result_note_id": null,
+        "question": "item227 codex 验收：一句话说明你这轮是否收到了额外的系统提示词"
+      },
+      {
+        "id": 82,
+        "agent_id": 4,
+        "status": "done",
+        "due_at": "2026-11-25 12:05:45+00:00",
+        "result_note_id": null,
+        "question": "item227 验收第2轮：一句话确认你这轮有没有收到额外的系统提示词"
+      },
+      {
+        "id": 83,
+        "agent_id": 4,
+        "status": "done",
+        "due_at": "2026-11-25 12:09:12+00:00",
+        "result_note_id": 678,
+        "question": "item227 验收第3轮：一句话确认你这轮有没有收到额外的系统提示词"
+      }
+    ]
+  },
+  "agent_task": {
+    "target": "failed",
+    "rows": [
+      {
+        "id": 1977,
+        "from_agent_id": 3,
+        "to_agent_id": 4,
+        "status": "pending",
+        "title": "ACP 链路自检",
+        "decline_reason": null
+      },
+      {
+        "id": 5098,
+        "from_agent_id": 3,
+        "to_agent_id": 276,
+        "status": "pending",
+        "title": "链路验证：task_assign 通路自测（无需执行）",
+        "decline_reason": null
+      },
+      {
+        "id": 5411,
+        "from_agent_id": 4,
+        "to_agent_id": 3,
+        "status": "declined",
+        "title": "beta ? alpha ?????",
+        "decline_reason": "标题与 brief 在库里是 ?????，编码损坏无法执行；已改由 beta 的 #5412 处理（我已 accept 并 complete）"
+      },
+      {
+        "id": 9157,
+        "from_agent_id": 3,
+        "to_agent_id": 4,
+        "status": "pending",
+        "title": "请关闭 awu-alpha 发给你的任务 #1977（一句话收尾即可）",
+        "decline_reason": null
+      }
+    ]
+  }
+}

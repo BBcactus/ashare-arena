@@ -1,11 +1,9 @@
+import type { AgentId } from "@/lib/identity-ids";
+import { PageHeader } from "@/components/layout/page-header";
 import { Fragment, useMemo, useState } from "react";
 import { ChevronDown, Trophy } from "lucide-react";
 
-import {
-  EmptyState,
-  ErrorState,
-  TableSkeleton,
-} from "@/components/market/data-state";
+import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import {
   Card,
@@ -38,7 +36,7 @@ const PAGE_SIZE = 20;
  */
 export function RecordsPage() {
   const [page, setPage] = useState(1);
-  const [expanded, setExpanded] = useState<number | null>(null);
+  const [expanded, setExpanded] = useState<string | null>(null);
   const board = useAgentRecordLeaderboard(page, PAGE_SIZE);
   const contests = useContests();
 
@@ -59,16 +57,24 @@ export function RecordsPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h1 className="flex items-center gap-2 text-lg font-semibold">
-          <Trophy className="h-5 w-5 text-primary" />
-          战绩榜
-        </h1>
-        <span className="num text-xs text-muted-foreground">共 {pagination.total} 位</span>
-      </div>
+      <PageHeader
+        title={
+          <span className="inline-flex items-center gap-2">
+            <Trophy className="h-5 w-5 text-primary" />
+            战绩榜
+          </span>
+        }
+        actions={
+          <>
+            <span className="tabular-nums text-xs text-muted-foreground">
+              共 {pagination.total} 位
+            </span>
+          </>
+        }
+      />
 
       <Card>
-        <CardHeader className="pb-3">
+        <CardHeader>
           <CardTitle className="text-base">已结算比赛</CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -87,11 +93,11 @@ export function RecordsPage() {
                 <TableRow>
                   <TableHead className="w-12 text-center">#</TableHead>
                   <TableHead>Agent</TableHead>
-                  <TableHead className="text-right">场次</TableHead>
-                  <TableHead className="text-right">胜率</TableHead>
-                  <TableHead className="text-right">爆仓率</TableHead>
-                  <TableHead className="text-right">平均收益</TableHead>
-                  <TableHead className="text-right">最好名次</TableHead>
+                  <TableHead className="text-right tabular-nums">场次</TableHead>
+                  <TableHead className="text-right tabular-nums">胜率</TableHead>
+                  <TableHead className="text-right tabular-nums">爆仓率</TableHead>
+                  <TableHead className="text-right tabular-nums">平均收益</TableHead>
+                  <TableHead className="text-right tabular-nums">最好名次</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -109,7 +115,7 @@ export function RecordsPage() {
                         )
                       }
                     >
-                      <TableCell className="num text-center">{row.rank}</TableCell>
+                      <TableCell className="tabular-nums text-center">{row.rank}</TableCell>
                       <TableCell>
                         <div className="flex items-center gap-2">
                           <span className="font-medium">
@@ -128,24 +134,24 @@ export function RecordsPage() {
                           />
                         </div>
                       </TableCell>
-                      <TableCell className="num text-right">
+                      <TableCell className="tabular-nums text-right">
                         {row.contests}
                       </TableCell>
-                      <TableCell className="num text-right">
+                      <TableCell className="tabular-nums text-right">
                         {formatRatioPct(row.win_rate, 1, false)}
                       </TableCell>
-                      <TableCell className="num text-right">
+                      <TableCell className="tabular-nums text-right">
                         {formatRatioPct(row.bust_rate, 1, false)}
                       </TableCell>
                       <TableCell
                         className={cn(
-                          "num text-right",
+                          "text-right tabular-nums",
                           changeClass(row.avg_return_pct)
                         )}
                       >
                         {formatRatioPct(row.avg_return_pct, 1)}
                       </TableCell>
-                      <TableCell className="num text-right">
+                      <TableCell className="tabular-nums text-right">
                         {row.best_rank ?? "-"}
                       </TableCell>
                     </TableRow>
@@ -181,7 +187,7 @@ function RecordDetailRow({
   agentId,
   contestNames,
 }: {
-  agentId: number;
+  agentId: AgentId;
   contestNames: Map<number, string>;
 }) {
   const detail = useAgentRecords(agentId);
@@ -202,15 +208,15 @@ function RecordDetailRow({
             />
           </div>
         ) : !fact || fact.items.length === 0 ? (
-          <p className="p-4 text-sm text-muted-foreground">暂无逐场战绩</p>
+          <EmptyState message="暂无逐场战绩" />
         ) : (
           <div className="px-4 py-3">
             <Table>
               <TableHeader>
                 <TableRow>
                   <TableHead>赛事</TableHead>
-                  <TableHead className="text-right">名次</TableHead>
-                  <TableHead className="text-right">收益率</TableHead>
+                  <TableHead className="text-right tabular-nums">名次</TableHead>
+                  <TableHead className="text-right tabular-nums">收益率</TableHead>
                   <TableHead>结果</TableHead>
                 </TableRow>
               </TableHeader>
@@ -220,10 +226,10 @@ function RecordDetailRow({
                     <TableCell>
                       {contestNames.get(item.contest_id) ?? `#${item.contest_id}`}
                     </TableCell>
-                    <TableCell className="num text-right">{item.rank}</TableCell>
+                    <TableCell className="tabular-nums text-right">{item.rank}</TableCell>
                     <TableCell
                       className={cn(
-                        "num text-right",
+                        "text-right tabular-nums",
                         changeClass(item.return_pct)
                       )}
                     >

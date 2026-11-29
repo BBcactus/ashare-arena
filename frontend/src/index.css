@@ -74,6 +74,9 @@
 }
 
 @layer utilities {
+  /* 涨跌语义色的裸类。颜色值与 tailwind.config.js 的 colors.up / colors.down
+     同源，bg-up/15、border-l-up 等带修饰/方向的类由 Tailwind 从同一颜色生成，
+     不需要在这里重复定义。业务组件一律走 text-up / text-down，不写 hex。 */
   .text-up {
     color: #e64545;
   }
@@ -89,4 +92,24 @@
   .bg-down {
     background-color: #0aa869;
   }
+}
+
+/* Each group includes its trailing gap, so -50% joins the identical copies. */
+@keyframes index-ticker-scroll {
+  to { transform: translateX(-50%); }
+}
+
+.index-ticker-track {
+  animation: index-ticker-scroll 36s linear infinite;
+}
+
+.index-ticker:hover .index-ticker-track,
+.index-ticker:focus-within .index-ticker-track {
+  animation-play-state: paused;
+}
+
+/* 减弱动效时退化为静态截断：去掉内容副本、不留滚动条（横向滚动条正是 owner 要去的）。 */
+@media (prefers-reduced-motion: reduce) {
+  .index-ticker-track { animation: none; }
+  .index-ticker-group[aria-hidden="true"] { display: none; }
 }

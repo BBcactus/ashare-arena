@@ -1,4 +1,8 @@
+import { CopyButton } from "@/components/ui/copy-button";
+import type { AgentId } from "@/lib/identity-ids";
+import { PageHeader } from "@/components/layout/page-header";
 import { useMemo, useState } from "react";
+import { Plus } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { Badge } from "@/components/ui/badge";
@@ -63,7 +67,8 @@ export function AdminAccountsPage() {
   const queryClient = useQueryClient();
   const [filter, setFilter] = useState<Filter>("all");
   const [createOpen, setCreateOpen] = useState(false);
-  const [principalId, setPrincipalId] = useState<number | null>(null);
+  const [removeTarget, setRemoveTarget] = useState<AdminAccount | null>(null);
+  const [principalId, setPrincipalId] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [capital, setCapital] = useState("1000000");
 
@@ -87,7 +92,7 @@ export function AdminAccountsPage() {
   // principal_id → 归属人展示名：个人主体用用户名，agent 主体用「agent 编号 · 名字」。
   // 账户接口只回 principal_id，这里用两份已有列表做客户端 join，不新增后端字段。
   const owners = useMemo(() => {
-    const map = new Map<number, string>();
+    const map = new Map<string, string>();
     for (const user of users.data?.items ?? []) {
       map.set(user.principal_id, user.username);
     }
@@ -103,7 +108,7 @@ export function AdminAccountsPage() {
   const create = useMutation({
     mutationFn: () =>
       createAdminAccount({
-        principal_id: principalId ?? 0,
+        principal_id: principalId!,
         name: name.trim(),
         initial_capital: Number(capital),
       }),
@@ -115,7 +120,7 @@ export function AdminAccountsPage() {
     },
   });
   const rename = useMutation({
-    mutationFn: ({ id, value }: { id: number; value: string }) =>
+    mutationFn: ({ id, value }: { id: string; value: string }) =>
       renameAdminAccount(id, value),
     onSuccess: () => void refresh(),
   });
@@ -129,15 +134,18 @@ export function AdminAccountsPage() {
   });
   const remove = useMutation({
     mutationFn: deleteAdminAccount,
-    onSuccess: () => void refresh(),
+    onSuccess: () => {
+      setRemoveTarget(null);
+      void refresh();
+    },
   });
   const bind = useMutation({
-    mutationFn: ({ id, agentId }: { id: number; agentId: number }) =>
+    mutationFn: ({ id, agentId }: { id: string; agentId: AgentId }) =>
       bindAdminAccount(id, agentId),
     onSuccess: () => void refresh(),
   });
   const unbind = useMutation({
-    mutationFn: ({ id, agentId }: { id: number; agentId: number }) =>
+    mutationFn: ({ id, agentId }: { id: string; agentId: AgentId }) =>
       unbindAdminAccount(id, agentId),
     onSuccess: () => void refresh(),
   });
@@ -152,6 +160,7 @@ export function AdminAccountsPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="账户管理" />
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1">
           {FILTERS.map((item) => (
@@ -166,15 +175,16 @@ export function AdminAccountsPage() {
           ))}
         </div>
         <Button size="sm" onClick={() => setCreateOpen(true)}>
+          <Plus />
           新建账户
         </Button>
       </div>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="text-sm">账户</CardTitle>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent><div className="-mx-4 -mb-4">
           {accounts.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-24 w-full" />
@@ -187,10 +197,10 @@ export function AdminAccountsPage() {
                 <TableRow>
                   <TableHead>账户</TableHead>
                   <TableHead>归属</TableHead>
-                  <TableHead className="text-right">初始本金</TableHead>
-                  <TableHead className="text-right">现金</TableHead>
-                  <TableHead className="text-right">可用</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
+                  <TableHead className="text-right tabular-nums">初始本金</TableHead>
+                  <TableHead className="text-right tabular-nums">现金</TableHead>
+                  <TableHead className="text-right tabular-nums">可用</TableHead>
+                  <TableHead className="text-right tabular-nums">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -217,7 +227,7 @@ export function AdminAccountsPage() {
                         ) : null}
                       </div>
                       <div className="text-[11px] text-muted-foreground">
-                        #{account.account_id}
+                        <CopyButton value={account.account_id} label="复制账户 ID" variant="ghost" className="h-6 px-1 text-xs" />
                         {account.bound_agent_ids.length
                           ? ` · agent ${account.bound_agent_ids.join(", ")}`
                           : ""}
@@ -245,7 +255,7 @@ export function AdminAccountsPage() {
                     <TableCell className="text-right tabular-nums">
                       ¥{formatAmount(account.available_cash)}
                     </TableCell>
-                    <TableCell className="text-right">
+                    <TableCell className="text-right tabular-nums">
                       <div className="flex flex-wrap justify-end gap-1">
                         <BindButton
                           account={account}
@@ -300,13 +310,8 @@ export function AdminAccountsPage() {
                           className="text-destructive"
                           disabled={remove.isPending}
                           onClick={() => {
-                            if (
-                              window.confirm(
-                                "删除后不可恢复；有交易记录的账户只能归档。"
-                              )
-                            ) {
-                              remove.mutate(account.account_id);
-                            }
+                            remove.reset();
+                            setRemoveTarget(account);
                           }}
                         >
                           删除
@@ -318,7 +323,7 @@ export function AdminAccountsPage() {
               </TableBody>
             </Table>
           )}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
@@ -394,6 +399,39 @@ export function AdminAccountsPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <Dialog
+        open={removeTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setRemoveTarget(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>删除账户</DialogTitle>
+            <DialogDescription>
+              {removeTarget ? `「${removeTarget.name}」删除后不可恢复；有交易记录的账户只能归档。` : ""}
+            </DialogDescription>
+          </DialogHeader>
+          {remove.isError ? (
+            <p className="text-xs text-destructive">{(remove.error as Error).message}</p>
+          ) : null}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRemoveTarget(null)}>
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={remove.isPending}
+              onClick={() => {
+                if (removeTarget) remove.mutate(removeTarget.account_id);
+              }}
+            >
+              {remove.isPending ? "删除中…" : "确认删除"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -449,7 +487,6 @@ function RenameButton({
   );
 }
 
-
 function BindButton({
   account,
   agents,
@@ -457,9 +494,9 @@ function BindButton({
   onBind,
 }: {
   account: AdminAccount;
-  agents: { agent_id: number; name: string; status: string }[];
+  agents: { agent_id: AgentId; name: string; status: string }[];
   pending: boolean;
-  onBind: (agentId: number) => void;
+  onBind: (agentId: AgentId) => void;
 }) {
   const [open, setOpen] = useState(false);
   const bound = new Set(account.bound_agent_ids);

@@ -3,13 +3,24 @@
 包里保持 `app/agent/listener/` 的原目录结构——listener 内部用的是
 `from app.agent.listener.xxx import ...` 绝对导入，改成扁平结构会直接 ImportError
 （早期版本就这么错过一次）。
+
+**源码收集按 import 闭包走**，不是手写白名单：0.7.0 的包只带了
+`app/shared/kernel/agent_naming.py`，`prompt.py` 里的
+`from app.shared.kernel.capabilities import ...` 在用户机器上直接 ModuleNotFoundError，
+进程起来发完心跳就崩。手写名单每加一条 import 就得记得同步，迟早再漏一次；
+这里从 listener 入口静态解析 `app.*` 导入并递归收文件，新增 import 自动进包。
+`app/shared/kernel/**` 另外整目录带上：内核是所有领域共用的语义层，listener 以后
+import 其中任何一个都不该再让打包逻辑跟着改；这些模块没被 import 时是惰性的，
+带进包不影响启动。
 """
 
 from __future__ import annotations
 
+import ast
 import io
 import pathlib
 import zipfile
+from collections import deque
 
 from app.agent.listener import MIN_PYTHON, __version__
 from app.agent.listener.install_scripts import PS1, SH
@@ -47,32 +58,102 @@ README = """# Arena Listener v{version}
 权限：owner 指令 = full（可下单，仍受 mandate/熔断约束）；平台事件 = held（只能看/记/排/撤单）。
 """
 
-REQUIREMENTS = "httpx>=0.27\n"
+# tzdata 不是可选依赖：`app/shared/kernel/time.py` 在 import 时就 `ZoneInfo("Asia/Shanghai")`，
+# Windows 没有系统 IANA 时区库，缺这个包会立刻 ZoneInfoNotFoundError（0.7.0 修好 import 闭包
+# 后暴露的第二个装完即崩点）。Linux/macOS 装了也只是无害地提供同一份数据。
+REQUIREMENTS = "httpx>=0.27\ntzdata>=2024.1\n"
 
 #: 不打进包里：本仓库专用的安装器（分发侧由 install.ps1 / install.sh 负责）
 EXCLUDED = {"bundle.py", "install_scripts.py", "installer.py"}
 
+#: 后端根目录（`app` 的上一级）。模块名与文件路径按它解析。
+APP_DIR = pathlib.Path(__file__).resolve().parents[2]
+
+#: 整目录带上的共享内核：listener 与平台共用这套语义，不按当前 import 裁剪。
+ALWAYS_INCLUDE_DIRS = ("shared/kernel",)
+
+
+def _imported_modules(source: pathlib.Path) -> list[str]:
+    """静态解析一个 .py 里的顶层 `app.*` 导入（含 `from pkg import name` 的 name）。"""
+    tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+    names: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            names.append(node.module)
+            # `from app.shared.kernel import capabilities`：真正的模块是第三段
+            names.extend(f"{node.module}.{alias.name}" for alias in node.names)
+    return [name for name in names if name.split(".", 1)[0] == "app"]
+
+
+def _module_sources(module: str) -> list[pathlib.Path]:
+    """把 `app.a.b` 解析成磁盘文件；沿途每个包的 `__init__.py` 也带上。"""
+    parts = module.split(".")
+    if parts[0] != "app":
+        return []
+    # APP_DIR 本身就是 `app/`，去掉模块名里的 `app` 前缀再拼，否则会找成 app/app/...
+    parts = parts[1:]
+    if not parts:
+        return []
+    base = APP_DIR.joinpath(*parts)
+    module_file = base.with_suffix(".py")
+    if module_file.is_file():
+        found = [module_file]
+    elif (base / "__init__.py").is_file():
+        found = [base / "__init__.py"]
+    else:
+        return []
+    # 缺了中间层的 __init__.py，`app.shared.kernel.xxx` 在用户机器上会成为 namespace
+    # 包的一部分——能 import，但包边界不对，容易和别的 shadow 目录混在一起。
+    for depth in range(1, len(parts)):
+        init = APP_DIR.joinpath(*parts[:depth], "__init__.py")
+        if init.is_file() and init not in found:
+            found.append(init)
+    return found
+
+
+def _runtime_sources() -> list[pathlib.Path]:
+    """运行包要带的全部源码：listener 自身 + 它 import 闭包里的 `app.*` + 共享内核整目录。"""
+    package = pathlib.Path(__file__).parent
+    seeds = [
+        path
+        for path in sorted(package.rglob("*.py"))
+        if path.relative_to(package).as_posix() not in EXCLUDED
+    ]
+
+    ordered: list[pathlib.Path] = []
+    seen: set[pathlib.Path] = set()
+    queue: deque[pathlib.Path] = deque(seeds)
+    while queue:
+        source = queue.popleft()
+        if source in seen:
+            continue
+        seen.add(source)
+        ordered.append(source)
+        for module in _imported_modules(source):
+            queue.extend(path for path in _module_sources(module) if path not in seen)
+
+    # 共享内核整目录作为额外载荷：不跟着它继续展开 import（那些模块没被 listener 用到时
+    # 是惰性的，展开只会把 app.core.config 之类无关文件也拖进包）。
+    for rel in ALWAYS_INCLUDE_DIRS:
+        for source in sorted((APP_DIR / rel).rglob("*.py")):
+            if source not in seen:
+                seen.add(source)
+                ordered.append(source)
+    return ordered
+
 
 def build_zip(base_url: str) -> bytes:
-    pkg = pathlib.Path(__file__).parent
+    backend_dir = APP_DIR.parent
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         # 包内保留 app.agent.listener 的层次，绝对导入才不会断
         zf.writestr("app/__init__.py", "")
-        zf.writestr("app/agent/__init__.py", pkg.parent.joinpath("__init__.py").read_text(encoding="utf-8"))
-        # 递归：listener 下已有子包（acp/ 拆成 detect + transport），只打平级 *.py 会让
-        # 运行包里的 `from app.agent.listener.acp import ...` 直接 ImportError。
-        for f in sorted(pkg.rglob("*.py")):
-            rel = f.relative_to(pkg).as_posix()
-            if rel in EXCLUDED:
-                continue
-            zf.writestr(f"app/agent/listener/{rel}", f.read_text(encoding="utf-8"))
-        # listener 与身份域共用同一份命名规则（`app.shared.kernel.agent_naming`），
-        # 包里必须带上，否则 `--api-key-file` 的默认值在用户机器上 ImportError。
-        app_dir = pkg.parent.parent
-        for rel in ("shared/__init__.py", "shared/kernel/__init__.py", "shared/kernel/agent_naming.py"):
-            source = app_dir / rel
-            zf.writestr(f"app/{rel}", source.read_text(encoding="utf-8"))
+        for source in _runtime_sources():
+            rel = source.relative_to(backend_dir).as_posix()
+            zf.writestr(rel, source.read_text(encoding="utf-8"))
+        # 分发侧模块给个空壳：运行包里万一有 `import ...` 也不会断，但不带安装器实现
         zf.writestr("app/agent/listener/bundle.py", "# 分发侧模块，运行包内不需要\n")
         zf.writestr("app/agent/listener/install_scripts.py", "# 分发侧模块，运行包内不需要\n")
         zf.writestr("run_listener.py", BOOTSTRAP)

@@ -13,7 +13,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
+from decimal import Decimal
+from uuid import UUID
 
 from app.agent.domain.models import (
     MAX_WATCH_ITEMS,
@@ -21,11 +23,46 @@ from app.agent.domain.models import (
     WatchOnTrigger,
     WatchSource,
 )
-from app.agent.domain.ports import AgentRepositoryPort
-from app.agent.domain.watch import InvalidWatchCondition, normalize_conditions
+from app.agent.domain.ports import AgentRepositoryPort, WatchQuotePort
+from app.agent.domain.watch import (
+    InvalidWatchCondition,
+    WatchQuote,
+    WatchTargetKind,
+    normalize_conditions,
+    normalize_watch_target,
+    watch_target_kind,
+    watch_target_name,
+)
+from app.shared.events.domain.config_diff import config_changed_event
+from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import Conflict, DomainError, InvalidArgument, NotFound
-from app.shared.kernel.time import to_beijing_iso, to_utc
-from app.shared.kernel.trading_rules import normalize_code
+from app.shared.kernel.time import now_cn, now_utc, to_beijing_iso, to_utc
+
+#: 不传 `expires_at` 时的默认有效期：盘面在换，一个月前的阈值不该继续叫醒人
+DEFAULT_WATCH_EXPIRY_DAYS = 30
+
+
+async def _announce_watch_count(
+    events: EventStorePort | None, agent_id: UUID, *, before: int, after: int
+) -> None:
+    """盯盘数量变化 → `agent.config_changed`（§5.3 只通知组，prompt 里只报数量）。
+
+    数量没变（理论上只在「删一只又加回来同一只」这种分步操作里出现）就不发：
+    `config_changed_event` 自己会返回 None。
+    """
+    if events is None:
+        return
+    event = config_changed_event(
+        agent_id=agent_id,
+        before={"watch_count": before},
+        after={"watch_count": after},
+        by="owner",
+        at=now_utc(),
+        # agent 自己在加/删盯盘：标成自触发，别因为自己刚做的事再叫醒自己一轮。
+        origin=f"agent:{agent_id}",
+    )
+    if event is not None:
+        await events.append(event)
 
 
 class WatchBadRequest(DomainError):
@@ -35,17 +72,45 @@ class WatchBadRequest(DomainError):
     http_status = 400
 
 
+class WatchAlreadyExpired(DomainError):
+    """到期时间已过去 → 422：建一条永远不触发的 watch 是配置错误，不当成成功。"""
+
+    code = "watch.expires_at_in_past"
+    http_status = 422
+
+
+#: `add_price` / `add_change_pct` 的库列小数位（alembic 20261237_watchprice01）
+_PRICE_SCALE = Decimal("0.0001")
+_PCT_SCALE = Decimal("0.000001")
+
+
 def _item(item: WatchItem) -> dict:
     return {
         "id": item.id,
         "code": item.code,
         "name": item.name,
+        # stock / index / breadth：前端据此决定「行情列」还是「家数列」
+        "target_kind": watch_target_kind(item.code).value,
         "source": item.source.value,
         "note": item.note,
         "conditions": list(item.conditions),
         "on_trigger": item.on_trigger.value,
         "expires_at": to_beijing_iso(item.expires_at) if item.expires_at else None,
         "created_at": to_beijing_iso(item.created_at) if item.created_at else None,
+        # 创建时快照：Decimal 转字符串保精度。量化到库列的小数位（add_price 4 位、
+        # add_change_pct 6 位，见 alembic 20261237_watchprice01），否则同一条 watch
+        # 刚建时（内存 Decimal）与再读时（Numeric 回读）会给出 "10.50"/"10.5000" 两种写法。
+        "add_price": (
+            str(item.add_price.quantize(_PRICE_SCALE)) if item.add_price is not None else None
+        ),
+        "add_change_pct": (
+            str(item.add_change_pct.quantize(_PCT_SCALE))
+            if item.add_change_pct is not None
+            else None
+        ),
+        "add_quote_at": (
+            to_beijing_iso(item.add_quote_at) if item.add_quote_at else None
+        ),
     }
 
 
@@ -73,9 +138,22 @@ def _expires_at(value: datetime | str | None) -> datetime | None:
         ) from exc
 
 
-def _conditions(value: list[dict] | None) -> list[dict]:
+def _target(code: str) -> tuple[WatchTargetKind, str]:
+    """归一化目标：个股 6 位码 / 指数短键 / 全市场 `market`，非法转 400。"""
+    raw = str(code or "").strip()
+    if not raw:
+        raise InvalidArgument("code 必填")
     try:
-        return normalize_conditions(value)
+        return normalize_watch_target(raw)
+    except InvalidWatchCondition as exc:
+        raise WatchBadRequest(str(exc)) from exc
+
+
+def _conditions(
+    value: list[dict] | None, kind: WatchTargetKind = WatchTargetKind.STOCK
+) -> list[dict]:
+    try:
+        return normalize_conditions(value, kind=kind)
     except InvalidWatchCondition as exc:
         raise WatchBadRequest(str(exc)) from exc
 
@@ -85,7 +163,7 @@ class ListWatch:
         self.repo = repo
 
     async def execute(
-        self, *, agent_id: int, source: WatchSource | str | None = None
+        self, *, agent_id: UUID, source: WatchSource | str | None = None
     ) -> list[dict]:
         items = await self.repo.list_watch_items(agent_id=agent_id, source=source)
         return [_item(i) for i in items]
@@ -106,7 +184,7 @@ class ListWatchForAgents:
         self,
         *,
         agents: Sequence[tuple[int, str]],
-        agent_id: int | None = None,
+        agent_id: UUID | None = None,
         source: WatchSource | str | None = None,
     ) -> list[dict]:
         # 传了 agent_id 但不在 `agents` 里（别人的 agent）时返回空列表，不报错
@@ -125,13 +203,20 @@ class ListWatchForAgents:
 
 
 class AddWatch:
-    def __init__(self, repo: AgentRepositoryPort) -> None:
+    def __init__(
+        self,
+        repo: AgentRepositoryPort,
+        quotes: WatchQuotePort | None = None,
+        events: EventStorePort | None = None,
+    ) -> None:
         self.repo = repo
+        self.quotes = quotes
+        self.events = events
 
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         code: str,
         name: str = "",
         source: WatchSource | str = WatchSource.USER,
@@ -139,15 +224,22 @@ class AddWatch:
         conditions: list[dict] | None = None,
         on_trigger: WatchOnTrigger | str = WatchOnTrigger.EVERY,
         expires_at: datetime | str | None = None,
+        now: datetime | None = None,
     ) -> dict:
-        c = normalize_code(code)
-        if not c:
-            raise InvalidArgument("code 必填")
+        kind, c = _target(code)
         if len(note) > 200:
             raise InvalidArgument("备注最多 200 字")
         triggers = _on_trigger(on_trigger)
-        rules = _conditions(conditions)
+        rules = _conditions(conditions, kind)
+        moment = to_utc(now) if now is not None else now_cn()
         deadline = _expires_at(expires_at)
+        if deadline is None:
+            deadline = moment + timedelta(days=DEFAULT_WATCH_EXPIRY_DAYS)
+        elif deadline <= moment:
+            raise WatchAlreadyExpired(
+                "expires_at 必须晚于当前时间；不传则默认 "
+                f"{DEFAULT_WATCH_EXPIRY_DAYS} 天后到期"
+            )
 
         existing = await self.repo.get_watch_item(agent_id=agent_id, code=c, source=source)
         if existing is not None:
@@ -157,30 +249,62 @@ class AddWatch:
         if used >= MAX_WATCH_ITEMS:
             raise Conflict(f"自选已满 {MAX_WATCH_ITEMS} 只，先删一些")
 
+        # 指数/广度没有个股行情，建仓快照留空；个股仍记创建时价格
+        quote = await self._quote(c) if kind is WatchTargetKind.STOCK else None
+
         item = await self.repo.create_watch_item(
             agent_id=agent_id,
             code=c,
-            name=name.strip(),
+            name=name.strip() or watch_target_name(c),
             source=source,
             note=note.strip(),
             conditions=rules,
             on_trigger=triggers,
             expires_at=deadline,
+            add_price=quote.price if quote else None,
+            add_change_pct=quote.change_pct if quote else None,
+            add_quote_at=quote.as_of if quote else None,
         )
+        # 盯盘清单也是配置面（§5.3 只通知组）：只报数量，不把票名塞进事件。
+        await _announce_watch_count(self.events, agent_id, before=used, after=used + 1)
         return _item(item)
+
+    async def _quote(self, code: str) -> WatchQuote | None:
+        """取创建时刻的行情快照；拿不到（源不可用 / 无该代码 / 无有效价）返回 None，不阻断建 watch。
+
+        `price <= 0` 视为**无有效行情**（与 `domain/watch.py` `evaluate_watch`、
+        `watch_evaluator` 同口径；`GetQuotes` 也把 `price <= 0` 当缺失）：零价快照
+        会给前端派生收益一个 0 分母，还会留下一条非法快照，宁可不记。
+        """
+        if self.quotes is None:
+            return None
+        try:
+            quote = (await self.quotes.get_quotes([code])).get(code)
+        except DomainError:
+            return None
+        if quote is None or quote.price <= 0:
+            return None
+        return quote
 
 
 class RemoveWatch:
-    def __init__(self, repo: AgentRepositoryPort) -> None:
+    def __init__(
+        self, repo: AgentRepositoryPort, events: EventStorePort | None = None
+    ) -> None:
         self.repo = repo
+        self.events = events
 
     async def execute(
-        self, *, agent_id: int, code: str, source: WatchSource | str | None = None
+        self, *, agent_id: UUID, code: str, source: WatchSource | str | None = None
     ) -> dict:
-        c = normalize_code(code)
+        _kind, c = _target(code)
         removed = await self.repo.delete_watch_item(
             agent_id=agent_id, code=c, source=source
         )
         if removed == 0:
             raise NotFound(f"{c} 不在自选里")
+        remaining = await self.repo.count_watch_items(agent_id=agent_id)
+        await _announce_watch_count(
+            self.events, agent_id, before=remaining + removed, after=remaining
+        )
         return {"code": c, "removed": removed}

@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from uuid import UUID
 
 from app.identity.domain.models import Mandate
 from app.shared.events.domain.catalog import EVENT_SEVERITY, is_registered
@@ -443,8 +444,8 @@ def validate_visibility(value: Any, *, code: str) -> str:
 def is_visible_to_user(
     *,
     source: str,
-    owner_user_id: int | None,
-    viewer_user_id: int | None,
+    owner_user_id: UUID | None,
+    viewer_user_id: UUID | None,
     viewer_is_admin: bool = False,
     visibility: str = "private",
 ) -> bool:
@@ -484,9 +485,9 @@ class Playbook:
     source: str = "user"
     description: str | None = None
     version: int = 1
-    agent_id: int | None = None
+    agent_id: UUID | None = None
     #: 归属用户：打法与角色一样是用户私有资源，同一用户名下所有 agent 都能选用。
-    user_id: int | None = None
+    user_id: UUID | None = None
     #: 可见性 private（默认，仅归属用户）/ public（其他登录用户只读可选）。
     visibility: str = "private"
     status: str = "active"
@@ -553,9 +554,9 @@ class Role:
     #: 交付什么：deliverable / format / sections / requires_evidence。
     output_contract: dict[str, Any] = field(default_factory=dict)
     source: str = "user"
-    agent_id: int | None = None  # source=agent 时记创建者 agent，仅作来源标记
+    agent_id: UUID | None = None  # source=agent 时记创建者 agent，仅作来源标记
     #: 归属用户：角色是用户私有资源，同一用户名下所有 agent 都可选用。
-    user_id: int | None = None
+    user_id: UUID | None = None
     #: 可见性 private（默认，仅本人）/ public（其他登录用户只读可选）。
     visibility: str = "private"
     status: str = "active"
@@ -612,8 +613,8 @@ def build_role(
     run_profile: Any = None,
     output_contract: Any = None,
     source: Any = "user",
-    agent_id: int | None = None,
-    user_id: int | None = None,
+    agent_id: UUID | None = None,
+    user_id: UUID | None = None,
     visibility: Any = "private",
     status: Any = "active",
     role_id: int | None = None,

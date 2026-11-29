@@ -1,3 +1,5 @@
+import type { AgentId } from "@/lib/identity-ids";
+import { EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
 import { Info, KeyRound, Link2, ShieldAlert, Terminal } from "lucide-react";
 import { toast } from "sonner";
@@ -82,6 +84,7 @@ const FALLBACK_CLIENTS: ClientInfo[] = [
 
 /** 缺失能力的人话（能力名见 `app/agent/listener/__init__.py`）。 */
 const CAPABILITY_HINTS: Record<string, string> = {
+  event_receipts: "升级后可将行情和资讯合并成一轮，并逐条确认结果",
   run_liveness: "心跳不上报在跑的 run，超时判活会退化成 6 小时硬上限",
   turn_stream: "对话不走 turn 事件流，回复只能整段出现",
   blocks: "不支持结构化消息块（thinking / trade / quote）",
@@ -177,7 +180,7 @@ function ClientPath({ clients, value }: { clients: ClientInfo[]; value: string }
   );
 }
 
-function PairingTab({ agentId }: { agentId: number }) {
+function PairingTab({ agentId }: { agentId: AgentId }) {
   const connect = useAgentConnect(agentId);
   const issue = useIssuePairingCode(agentId);
   const clients = clientsOf(connect.data);
@@ -225,13 +228,13 @@ function PairingTab({ agentId }: { agentId: number }) {
   );
 }
 
-function KeyList({ agentId }: { agentId: number }) {
+function KeyList({ agentId }: { agentId: AgentId }) {
   const keys = useMyKeys(agentId);
   const revoke = useRevokeMyKey(agentId);
 
   if (keys.isPending) return <Skeleton className="h-16 w-full" />;
   if ((keys.data?.items.length ?? 0) === 0) {
-    return <p className="text-sm text-muted-foreground">还没有 apikey。</p>;
+    return <EmptyState message="还没有 apikey" />;
   }
   return (
     <ul className="divide-y rounded-md border text-sm">
@@ -268,7 +271,7 @@ function KeyList({ agentId }: { agentId: number }) {
 }
 
 /** 生成 apikey 后直接把 key 渲染进 MCP 配置：一个「生成」+ 一个「复制」。 */
-function ApiKeyAndConfigTab({ agentId }: { agentId: number }) {
+function ApiKeyAndConfigTab({ agentId }: { agentId: AgentId }) {
   const connect = useAgentConnect(agentId);
   const issue = useIssueMyKey(agentId);
   const status = useListenerStatus(agentId);
@@ -442,7 +445,7 @@ export function AgentConnectPanel({
   agentId,
   defaultTab = "pairing",
 }: {
-  agentId: number;
+  agentId: AgentId;
   defaultTab?: string;
 }) {
   const [tab, setTab] = useState(defaultTab);
@@ -468,7 +471,7 @@ export function AgentConnectCard({
   agentName,
 }: {
   /** 必填：接入卡片属于哪个 agent。以前省略 = 用全局选中的 agent（item 157 拆掉了） */
-  agentId: number;
+  agentId: AgentId;
   agentName?: string;
 }) {
   const resolvedName = agentName ?? "agent";

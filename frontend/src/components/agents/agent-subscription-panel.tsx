@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 /**
  * 单个 agent 的事件订阅（agent 详情页「订阅」分区）。
  *
@@ -13,12 +14,7 @@ import { BellRing, Check, Plus, TriangleAlert, X } from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -181,7 +177,7 @@ function BudgetInput({
   );
 }
 
-export function AgentSubscriptionPanel({ agentId }: { agentId: number }) {
+export function AgentSubscriptionPanel({ agentId }: { agentId: AgentId }) {
   const subscription = useAgentSubscription(agentId);
   const update = useUpdateAgentSubscription(agentId);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -357,14 +353,14 @@ export function AgentSubscriptionPanel({ agentId }: { agentId: number }) {
 
       {suggested.length > 0 ? (
         <Card>
-          <CardHeader className="flex-row items-center justify-between gap-2 pb-3">
+          <CardHeaderRow>
             <CardTitle className="text-base">
               {subscription.data?.role ?? "角色"} 建议再订阅 {suggested.length} 条
             </CardTitle>
             <Button size="sm" variant="outline" onClick={() => adopt(suggested)}>
               一键采用
             </Button>
-          </CardHeader>
+          </CardHeaderRow>
           <CardContent className="flex flex-wrap gap-1.5">
             {suggested.map((pattern) => {
               const item = typeByPattern.get(pattern);
@@ -378,7 +374,7 @@ export function AgentSubscriptionPanel({ agentId }: { agentId: number }) {
                   title={item?.description}
                   onClick={() => adopt([pattern])}
                 >
-                  <Plus className="size-3" />
+                  <Plus />
                   {item?.label ?? pattern}
                   <span className="font-mono text-[10px] text-muted-foreground">
                     {pattern}
@@ -391,7 +387,7 @@ export function AgentSubscriptionPanel({ agentId }: { agentId: number }) {
       ) : null}
 
       <Card>
-        <CardHeader className="pb-3">
+        <CardHeader>
           <CardTitle className="text-base">事件类型</CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -417,7 +413,7 @@ export function AgentSubscriptionPanel({ agentId }: { agentId: number }) {
       </Card>
 
       <Card>
-        <CardHeader className="pb-3">
+        <CardHeader>
           <CardTitle className="text-base">唤醒预算</CardTitle>
         </CardHeader>
         <CardContent className="grid gap-4 sm:grid-cols-3">

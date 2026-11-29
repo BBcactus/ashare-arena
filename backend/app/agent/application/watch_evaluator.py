@@ -4,13 +4,14 @@
 - **数字归工具，判断归 agent**：判定规则在 `domain/watch.py`（自定义阈值优先，
   空条件退回客观涨跌停），这里负责取数、投事件、写自过期；
 - **事件定向**：payload 带 `target_agent_id`，只唤醒 watch 的 owner，不惊动其他 agent；
-- **防自激**：同一 agent + 同一代码 + 同一方向每天只投一次（`dedupe_key`），
-  过期行情（as_of 超过 `MAX_QUOTE_AGE_SECONDS`）不当事实使用，只记 gap；
+- **防自激**：同一 watch + 同一方向每天只投一次（`dedupe_key`），过期行情（as_of
+  超过 `MAX_QUOTE_AGE_SECONDS`）不当事实使用，只记 gap；
 - **只发一次**：`on_trigger="once"` 的 watch 首次命中后把 `expires_at` 置为本次评估
   时刻（命中即自过期），下一轮直接跳过——与 `dedupe_key` 同处一个事务，不会「发了没标」。
 
-只评估 `source=agent` 的观察池：`source=user` 是用户自己的自选展示，不对 agent 构成判断承诺
-（`docs/data-model.md` 的 watch_item 口径）。
+两类来源都评估：`source=agent` 是 agent 自己的观察池；`source=user` 是用户在自选页
+建的提醒（阈值由用户给，agent 只负责把它当事实转成事件、定向唤醒自己）——
+用户建了提醒却永远收不到，比多叫醒一次更糟。
 """
 from __future__ import annotations
 
@@ -18,9 +19,22 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from app.agent.domain.models import WatchOnTrigger, WatchSource
-from app.agent.domain.ports import AgentRepositoryPort, WatchQuotePort
-from app.agent.domain.watch import WatchQuote, evaluate_watches, is_expired
+from app.agent.domain.models import WatchItem, WatchOnTrigger
+from app.agent.domain.ports import (
+    AgentRepositoryPort,
+    WatchBreadthPort,
+    WatchIndexPort,
+    WatchQuotePort,
+)
+from app.agent.domain.watch import (
+    WatchQuote,
+    WatchSubject,
+    WatchTargetKind,
+    evaluate_subjects,
+    evaluate_watches,
+    is_expired,
+    watch_target_kind,
+)
 from app.marketdata.domain.trading_days import is_trading_day
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.catalog import severity_of
@@ -76,8 +90,9 @@ class EvaluateWatches:
     repo: AgentRepositoryPort
     quotes: WatchQuotePort
     events: EventStorePort
-    #: 只评估 agent 自己的观察池；用户自选不构成 agent 的判断承诺
-    source: WatchSource | None = WatchSource.AGENT
+    #: 指数 / 广度端口可选：未装配时对应目标记 gap，不影响个股 watch（旧部署兼容）
+    indexes: WatchIndexPort | None = None
+    breadth: WatchBreadthPort | None = None
 
     async def execute(
         self, *, now: datetime | None = None, force: bool = False
@@ -96,7 +111,7 @@ class EvaluateWatches:
             return result
 
         result.ran = True
-        items = await self.repo.list_all_watch_items(source=self.source)
+        items = await self.repo.list_all_watch_items()
         # 已过期的 watch（含 `once` 命中后自过期的）不再评估，也不占行情批次
         active = [item for item in items if not is_expired(item, as_of)]
         result.expired = len(items) - len(active)
@@ -104,9 +119,29 @@ class EvaluateWatches:
         if not active:
             return result
 
-        codes = sorted({item.code for item in active})
-        quote_map = await self._quotes(codes, as_of, result.gaps)
-        hits = evaluate_watches(active, quote_map, at=as_of)
+        # 三类目标各走各的数据源：个股批量报价、指数一次快照、广度一拍全市场
+        stock_items: list[WatchItem] = []
+        index_items: list[WatchItem] = []
+        breadth_items: list[WatchItem] = []
+        for item in active:
+            kind = watch_target_kind(item.code)
+            if kind is WatchTargetKind.INDEX:
+                index_items.append(item)
+            elif kind is WatchTargetKind.BREADTH:
+                breadth_items.append(item)
+            else:
+                stock_items.append(item)
+
+        quote_map = await self._quotes(
+            sorted({item.code for item in stock_items}), as_of, result.gaps
+        )
+        index_map = await self._indexes(index_items, as_of, result.gaps)
+        breadth_map = await self._breadth(breadth_items, as_of, result.gaps)
+        hits = (
+            evaluate_watches(stock_items, quote_map, at=as_of)
+            + evaluate_subjects(index_items, index_map, at=as_of)
+            + evaluate_subjects(breadth_items, breadth_map, at=as_of)
+        )
         result.hits = len(hits)
         if not hits:
             return result
@@ -115,6 +150,7 @@ class EvaluateWatches:
         day = trade_date_of(as_of).isoformat()
         publisher = PublishEvent(self.events)
         for hit in hits:
+            fired = by_id.get(hit.watch_item_id)
             receipt = await publisher.execute(
                 NewEvent(
                     type=WATCH_HIT_EVENT,
@@ -127,13 +163,25 @@ class EvaluateWatches:
                         "target_agent_id": hit.agent_id,
                         "code": hit.code,
                         "name": hit.name,
+                        # 目标类型：agent 一眼分清是个股、指数还是全市场涨跌家数
+                        "subject_kind": hit.kind.value,
                         "trigger": hit.trigger.value,
-                        "price": str(hit.price),
-                        "change_pct": str(hit.change_pct),
+                        "price": str(hit.price) if hit.price is not None else None,
+                        "change_pct": (
+                            str(hit.change_pct) if hit.change_pct is not None else None
+                        ),
+                        # 命中指标快照（广度目标带家数），不用 agent 再查一次
+                        "metrics": {
+                            name: str(value) for name, value in hit.metrics.items()
+                        },
+                        # 条件快照：事件要能自解释「凭什么算异动」，不能只留一个 trigger
+                        "conditions": list(fired.conditions) if fired else [],
                         "as_of": to_beijing_iso(hit.as_of),
+                        "triggered_at": to_beijing_iso(as_of),
                     },
                     dedupe_key=(
-                        f"watch_hit:{hit.agent_id}:{hit.code}:{day}:{hit.trigger.value}"
+                        f"watch_hit:{hit.agent_id}:{hit.watch_item_id}:"
+                        f"{hit.code}:{day}:{hit.trigger.value}"
                     ),
                     origin="rule",
                     severity=severity_of(WATCH_HIT_EVENT),
@@ -143,12 +191,61 @@ class EvaluateWatches:
             )
             if receipt.created:
                 result.published += 1
-            fired = by_id.get(hit.watch_item_id)
             if fired is not None and fired.on_trigger is WatchOnTrigger.ONCE:
                 # 命中即自过期；写与事件同一事务（`events.commit()`）落库
                 await self.repo.mark_watch_fired(hit.watch_item_id, as_of)
         await self.events.commit()
         return result
+
+    # -- 指数 / 广度 -----------------------------------------------------
+
+    async def _indexes(
+        self, items: list[WatchItem], as_of: datetime, gaps: list[str]
+    ) -> dict[str, WatchSubject]:
+        """取指数快照；缺端口 / 缺某个指数 / 快照过旧都记 gap，不拿旧点位判定。"""
+        if not items:
+            return {}
+        if self.indexes is None:
+            gaps.append("watch.index:unavailable")
+            return {}
+        keys = sorted({item.code for item in items})
+        try:
+            snapshots = await self.indexes.get_index_snapshots(keys)
+        except DomainError as exc:
+            gaps.append(f"watch.index:{exc.code}")
+            return {}
+        usable: dict[str, WatchSubject] = {}
+        for key, subject in snapshots.items():
+            age = (to_cn(as_of) - to_cn(subject.as_of)).total_seconds()
+            if age > MAX_QUOTE_AGE_SECONDS:
+                gaps.append(f"watch.index:{key}:stale")
+                continue
+            usable[key] = subject
+        gaps.extend(f"watch.index:{key}:missing" for key in keys if key not in usable)
+        return usable
+
+    async def _breadth(
+        self, items: list[WatchItem], as_of: datetime, gaps: list[str]
+    ) -> dict[str, WatchSubject]:
+        """取全市场涨跌家数；缺端口 / 拿不到 / 快照过旧都记 gap。"""
+        if not items:
+            return {}
+        if self.breadth is None:
+            gaps.append("watch.breadth:unavailable")
+            return {}
+        try:
+            subject = await self.breadth.get_breadth()
+        except DomainError as exc:
+            gaps.append(f"watch.breadth:{exc.code}")
+            return {}
+        if subject is None:
+            gaps.append("watch.breadth:missing")
+            return {}
+        age = (to_cn(as_of) - to_cn(subject.as_of)).total_seconds()
+        if age > MAX_QUOTE_AGE_SECONDS:
+            gaps.append("watch.breadth:stale")
+            return {}
+        return {subject.code: subject}
 
     # -- 行情 -----------------------------------------------------------
 

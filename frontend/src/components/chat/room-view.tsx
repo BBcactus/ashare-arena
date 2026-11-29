@@ -1,6 +1,6 @@
+import type { UserId } from "@/lib/identity-ids";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeft,
   AtSign,
   Loader2,
   MoreHorizontal,
@@ -60,9 +60,9 @@ import { engineLabel } from "@/lib/user-auth";
 
 export interface RoomViewProps {
   roomId: number;
-  userId: number | null;
+  userId: UserId | null;
   agents: MyAgent[];
-  onBack?: () => void;
+  listToggle: React.ReactNode;
   onDissolved?: () => void;
 }
 
@@ -98,7 +98,7 @@ function newClientMessageId(): string {
 }
 
 /** 群聊详情区：群头 + 消息流 + 输入栏（`docs/chat-ui.md` §3.3–3.4）。 */
-export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomViewProps) {
+export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: RoomViewProps) {
   const detail = useRoomDetail(roomId);
   const messages = useRoomMessages(roomId);
   const send = useSendRoomMessage(roomId);
@@ -116,7 +116,7 @@ export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomVi
   const [uploading, setUploading] = useState(0);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [replyTo, setReplyTo] = useState<ReplyTarget | null>(null);
-  const [woken, setWoken] = useState<number[]>([]);
+  const [woken, setWoken] = useState<string[]>([]);
   const [manageOpen, setManageOpen] = useState(false);
   const [addMemberOpen, setAddMemberOpen] = useState(false);
   const [dissolveOpen, setDissolveOpen] = useState(false);
@@ -232,22 +232,11 @@ export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomVi
   const memberCount = (room?.agent_ids.length ?? 0) + 1;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {/* 群头 */}
-      <div className="flex items-center gap-2 border-b px-3 py-2.5">
-        {onBack ? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="size-7 md:hidden"
-            aria-label="返回会话列表"
-            onClick={onBack}
-          >
-            <ArrowLeft className="size-4" />
-          </Button>
-        ) : null}
-        <span className="flex size-8 items-center justify-center rounded-full bg-primary/10 text-primary">
+      <div className="flex shrink-0 items-center gap-1 border-b py-2 pl-1 pr-2 sm:gap-2">
+        {listToggle}
+        <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary">
           <Users className="size-4" />
         </span>
         <div className="min-w-0 leading-tight">
@@ -257,7 +246,7 @@ export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomVi
             </span>
             <Tooltip>
               <TooltipTrigger asChild>
-                <span className="inline-flex shrink-0 cursor-help" tabIndex={0}>
+                <span className="hidden shrink-0 cursor-help sm:inline-flex" tabIndex={0}>
                   <Badge variant="outline" className="text-[10px]">
                     {room ? `${room.agent_ids.length} 个 agent · ${memberCount} 人` : "…"}
                   </Badge>
@@ -356,7 +345,7 @@ export function RoomView({ roomId, userId, agents, onBack, onDissolved }: RoomVi
             senderName:
               message.sender === "user"
                 ? "我"
-                : names.get(message.sender_id) ?? `agent#${message.sender_id}`,
+                : (message.sender_id && names.get(message.sender_id)) ?? `agent#${message.sender_id}`,
             content: message.content.slice(0, 120),
           })
         }

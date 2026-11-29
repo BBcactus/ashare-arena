@@ -1,10 +1,12 @@
+import { PageHeader } from "@/components/layout/page-header";
+import { ErrorState } from "@/components/market/data-state";
 import { useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Pause, Pencil, Play, RefreshCw, Wifi, Zap } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -325,6 +327,23 @@ export function AdminDatasourcesPage() {
       }));
   }, [editing, draft]);
 
+  if (me.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="数据接口" />
+        <ErrorState message={me.error?.message} onRetry={() => void me.refetch()} />
+      </div>
+    );
+  if (scheduler.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="数据接口" />
+        <ErrorState
+          message={scheduler.error?.message}
+          onRetry={() => void scheduler.refetch()}
+        />
+      </div>
+    );
   const intervalLimit = editing?.limits.interval_seconds;
   const intervalInvalid =
     draft !== null &&
@@ -365,6 +384,7 @@ export function AdminDatasourcesPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="数据接口" />
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1">
           <Button
@@ -373,7 +393,7 @@ export function AdminDatasourcesPage() {
             onClick={() => setSource("")}
           >
             全部
-            <span className="ml-1.5 text-xs text-muted-foreground num">
+            <span className="ml-1.5 text-xs text-muted-foreground tabular-nums">
               {items.length}
             </span>
           </Button>
@@ -385,7 +405,7 @@ export function AdminDatasourcesPage() {
               onClick={() => setSource(item.id)}
             >
               {item.label}
-              <span className="ml-1.5 text-xs text-muted-foreground num">
+              <span className="ml-1.5 text-xs text-muted-foreground tabular-nums">
                 {items.filter((row) => row.source === item.id).length}
               </span>
             </Button>
@@ -413,7 +433,7 @@ export function AdminDatasourcesPage() {
       </div>
 
       <Card>
-        <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
+        <CardHeaderRow>
           <CardTitle className="text-sm">采集端点</CardTitle>
           <Badge
             variant="outline"
@@ -422,28 +442,24 @@ export function AdminDatasourcesPage() {
           >
             健康·基础版
           </Badge>
-        </CardHeader>
-        <CardContent className="p-0">
+        </CardHeaderRow>
+        <CardContent><div className="-mx-4 -mb-4">
           {endpoints.isLoading ? (
             <div className="p-4">
               <Skeleton className="h-56 w-full" />
             </div>
-          ) : endpoints.error ? (
-            <p className="p-4 text-sm text-destructive">
-              {(endpoints.error as Error).message}
-            </p>
-          ) : (
+          ) : endpoints.isError ? (<ErrorState message={endpoints.error.message} onRetry={() => void endpoints.refetch()} />) : (
             <Table>
               <TableHeader>
                 <TableRow>
                   <TableHead>端点</TableHead>
                   <TableHead>功能模块</TableHead>
                   <TableHead>时点</TableHead>
-                  <TableHead className="text-right">间隔</TableHead>
-                  <TableHead className="text-right">超时/重试</TableHead>
+                  <TableHead className="text-right tabular-nums">间隔</TableHead>
+                  <TableHead className="text-right tabular-nums">超时/重试</TableHead>
                   <TableHead>降级链</TableHead>
                   <TableHead>最近一次</TableHead>
-                  <TableHead className="sticky right-0 border-l bg-card text-right">
+                  <TableHead className="sticky right-0 border-l bg-card text-right tabular-nums">
                     操作
                   </TableHead>
                 </TableRow>
@@ -564,7 +580,7 @@ export function AdminDatasourcesPage() {
                         </div>
                       </TableCell>
                       <TableCell
-                        className="sticky right-0 border-l bg-card text-right align-top group-hover:bg-muted/50"
+                        className="sticky right-0 border-l bg-card text-right tabular-nums align-top group-hover:bg-muted/50"
                         onClick={(event) => event.stopPropagation()}
                       >
                         <div className="flex items-center justify-end gap-1">
@@ -633,7 +649,7 @@ export function AdminDatasourcesPage() {
               </TableBody>
             </Table>
           )}
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       {toggleEnabled.isError ? (

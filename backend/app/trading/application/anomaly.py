@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from uuid import UUID
 
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.time import combine_cn
@@ -58,7 +59,7 @@ def anomaly_event(
 
 
 async def active_anomaly(
-    repo: TradingRepository, account_id: int, today: date
+    repo: TradingRepository, account_id: UUID, today: date
 ) -> Breaker | None:
     """当日仍生效的异常暂停（跨日自动失效，解除后不再返回）。"""
     breaker = await repo.get_breaker(account_id, today, BreakerKind.ANOMALY_PAUSE)
@@ -74,15 +75,15 @@ async def trip_anomaly(
     trip: AnomalyTrip,
     today: date,
     now: datetime,
-    agent_id: int | None = None,
+    agent_id: UUID | None = None,
 ) -> Breaker:
     """置位并投 P0 事件；已置位返回既有记录（不重复投事件）。"""
-    existing = await active_anomaly(repo, account.id or 0, today)
+    existing = await active_anomaly(repo, account.id, today)
     if existing is not None:
         return existing
     breaker = Breaker(
         kind=BreakerKind.ANOMALY_PAUSE,
-        account_id=account.id or 0,
+        account_id=account.id,
         principal_id=account.principal_id,
         agent_id=agent_id,
         day=today,
@@ -104,13 +105,13 @@ async def detect_order_anomaly(
     thresholds: AnomalyThresholds = DEFAULT_THRESHOLDS,
 ) -> AnomalyTrip | None:
     """按三条规则判本单；已暂停时不再重复判定（不重复投事件）。"""
-    if await active_anomaly(repo, account.id or 0, today) is not None:
+    if await active_anomaly(repo, account.id, today) is not None:
         return None
     orders_last_hour = await repo.count_orders_since(
-        account.id or 0, now - timedelta(hours=1)
+        account.id, now - timedelta(hours=1)
     )
     orders_today = await repo.count_orders_since(
-        account.id or 0, combine_cn(today, time.min)
+        account.id, combine_cn(today, time.min)
     )
     return detect_anomaly(
         notional=notional,

@@ -15,6 +15,8 @@ SQL 级验证用真库（没有库时 skip）：脚本的 `UPDATE` 用了 `jsonb
 """
 from __future__ import annotations
 
+from uuid import UUID
+
 import pytest
 from sqlalchemy import text
 
@@ -26,9 +28,10 @@ from scripts.bump_wake_budget import (
     bump_budget,
     merge_budget,
 )
+from tests.identity_fixtures import agent_uuid
 
 LOOP_SCOPE = "session"
-_SENTINELS = (900_001, 900_002, 900_003)
+_SENTINELS = tuple(agent_uuid(i) for i in (900_001, 900_002, 900_003))
 
 
 def test_default_token_budget_is_100m() -> None:
@@ -66,7 +69,7 @@ async def _seed(session) -> None:
     await session.flush()
 
 
-async def _budget(session, agent_id: int) -> dict:
+async def _budget(session, agent_id: UUID) -> dict:
     row = (
         await session.execute(
             text("SELECT budget FROM wake_policy WHERE agent_id = :a"), {"a": agent_id}

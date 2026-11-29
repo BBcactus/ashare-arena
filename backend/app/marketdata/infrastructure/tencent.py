@@ -227,6 +227,25 @@ class TencentAdapter:
             source="tencent",
         )
 
+    async def index_quotes(self) -> list[dict]:
+        """指数使用带市场前缀的专用符号，避免 000001 被当作深市个股。"""
+        text = await self._fetch_text(",".join(INDEX_SYMBOLS.values()), what="指数快照")
+        rows = []
+        symbols = {symbol: key for key, symbol in INDEX_SYMBOLS.items()}
+        for line in text.split(";"):
+            symbol, _, body = line.strip().partition('="')
+            key = symbols.get(symbol.removeprefix("v_"))
+            fields = body.rstrip('"').split("~")
+            if not key or len(fields) < 33:
+                continue
+            ts = self._parse_ts(fields[30])
+            price, pct = _dec(fields[3]), _dec(fields[32])
+            if ts is not None and price is not None and price > 0:
+                rows.append({"key": key, "name": fields[1], "price": float(price),
+                             "change_pct": float(pct / 100) if pct is not None else None,
+                             "as_of": ts.isoformat(), "source": "tencent"})
+        return rows
+
     async def get_quote(self, code: str) -> Quote:
         """单只实时行情（东财不可用时的兜底源）。"""
         c = normalize_code(code)

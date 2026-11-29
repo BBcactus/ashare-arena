@@ -1,24 +1,16 @@
-/**
- * 页头齿轮抽屉：订阅、接入、边界、危险操作从内容 tab 里搬到这里。
- *
- * 内容 tab 只回答「它现在怎么样」；改设置是低频动作，抽屉里做完就关。
- * 表单仍用原来的 AgentConnectCard / AgentSubscriptionPanel，不复制一份，
- * 避免两个入口写出两套口径。
- */
+import type { AgentId } from "@/lib/identity-ids";
+/** 页头齿轮抽屉：运行配置、接入与危险操作。 */
 import {
   Link2,
   Pause,
-  Pencil,
   Play,
   ShieldAlert,
-  ShieldCheck,
   Trash2,
   Unlink,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { AgentConnectCard } from "@/components/agents/agent-connect-card";
-import { AgentSubscriptionPanel } from "@/components/agents/agent-subscription-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -48,10 +40,6 @@ const HELD_QUOTA_MIN = 1;
 const HELD_QUOTA_MAX = 50;
 const HELD_QUOTA_FALLBACK = 10;
 
-/** 总仓上限按百分比编辑（接口传比例）：1%–100%，且不得低于单票上限（后端 422 agent.mandate_inconsistent）。 */
-const GROSS_PCT_MIN = 1;
-const GROSS_PCT_MAX = 100;
-
 export function AgentSettingsSheet({
   agent,
   open,
@@ -73,77 +61,40 @@ export function AgentSettingsSheet({
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent
         side="right"
-        className="flex w-full flex-col p-0 sm:max-w-lg"
+        className="flex w-full flex-col gap-0 overflow-hidden p-0 sm:max-w-lg"
       >
-        <SheetHeader className="border-b px-5 py-4 pr-12 text-left">
+        <SheetHeader className="shrink-0 border-b px-5 py-4 pr-12 text-left">
           <SheetTitle className="break-words text-base">
             {agent.name} · 设置
           </SheetTitle>
           <SheetDescription className="sr-only">
-            启停用、边界、订阅、接入与危险操作
+            启停用、自动执行、每日自主额度、改名字与角色、接入与危险操作
           </SheetDescription>
         </SheetHeader>
 
-        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 py-4">
+        {/* 普通文档流保持卡片自然高度，避免 flex 收缩后内容覆盖下一张卡片。 */}
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4 sm:px-5">
           <AgentStatusCard
             agentId={agent.agent_id}
             status={agent.status}
           />
 
           <Card>
-            <CardHeader className="pb-2">
+            <CardHeader>
               <CardTitle className="flex items-center gap-1.5 text-sm">
-                <ShieldCheck className="size-4 text-muted-foreground" />
-                边界
+                执行设置
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-3">
-              <div className="grid grid-cols-2 gap-3 text-sm">
-                <div>
-                  <div className="text-[11px] text-muted-foreground">
-                    单票上限
-                  </div>
-                  <div className="tabular-nums">
-                    {(agent.mandate.max_position_pct * 100).toFixed(0)}%
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[11px] text-muted-foreground">
-                    总仓上限
-                  </div>
-                  <div className="tabular-nums">
-                    {(agent.mandate.max_gross_pct * 100).toFixed(0)}%
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[11px] text-muted-foreground">
-                    日亏熔断
-                  </div>
-                  <div className="tabular-nums">
-                    {(agent.mandate.max_daily_loss_pct * 100).toFixed(1)}%
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[11px] text-muted-foreground">
-                    每日交易笔数
-                  </div>
-                  <div className="tabular-nums">
-                    {agent.mandate.max_trades_per_day}
-                  </div>
-                </div>
-              </div>
               <Button size="sm" variant="outline" onClick={onEdit}>
-                <Pencil className="mr-1 size-4" />
-                改名字与边界
+                改名字与角色
               </Button>
               <AutoexecToggle agent={agent} />
-              <GrossCapField agent={agent} />
               <HeldQuotaField agent={agent} />
               <AcpReuseToggle agent={agent} />
+              <p className="text-xs text-muted-foreground">仓位、止损和允许使用的打法，按股票账户分别配置。</p>
             </CardContent>
           </Card>
-
-          <AgentSubscriptionPanel agentId={agent.agent_id} />
 
           <AgentConnectCard
             agentId={agent.agent_id}
@@ -153,7 +104,6 @@ export function AgentSettingsSheet({
           <Button
             size="sm"
             variant="outline"
-            className="self-start"
             onClick={onBind}
           >
             <Link2 className="mr-1 size-4" />
@@ -164,7 +114,7 @@ export function AgentSettingsSheet({
           </Button>
 
           <Card>
-            <CardHeader className="pb-2">
+            <CardHeader>
               <CardTitle className="flex items-center gap-1.5 text-sm">
                 <ShieldAlert className="size-4 text-muted-foreground" />
                 危险操作
@@ -192,7 +142,7 @@ function AgentStatusCard({
   agentId,
   status,
 }: {
-  agentId: number;
+  agentId: AgentId;
   status: string;
 }) {
   const mutation = useSetAgentStatus(agentId);
@@ -201,7 +151,7 @@ function AgentStatusCard({
 
   return (
     <Card>
-      <CardHeader className="pb-2">
+      <CardHeader>
         <CardTitle className="text-sm">启停用</CardTitle>
       </CardHeader>
       <CardContent className="space-y-2">
@@ -349,87 +299,6 @@ function AcpReuseToggle({ agent }: { agent: MyAgentDetail }) {
 }
 
 /**
- * 总仓上限（item 132）：mandate 里一直有这个字段，但控制台没有编辑位置，
- * 只能让管理员去后台改。这里就地编辑，保存走同一个 `PATCH /my/agents/{id}`。
- *
- * 单票上限是它的下界——单票比总仓还大没有意义，后端会 422（`agent.mandate_inconsistent`），
- * 所以先在前端把「保存」按掉，别让用户点了才看到红字。
- */
-function GrossCapField({ agent }: { agent: MyAgentDetail }) {
-  const mutation = useUpdateMyAgent();
-  const toPercent = (ratio: number) => String(Math.round(ratio * 10_000) / 100);
-  const saved = toPercent(agent.mandate.max_gross_pct);
-  const floor = agent.mandate.max_position_pct * 100;
-  const [draft, setDraft] = useState(saved);
-
-  useEffect(() => setDraft(saved), [saved]);
-
-  const next = Number(draft);
-  const inRange =
-    draft.trim() !== "" &&
-    Number.isFinite(next) &&
-    next >= GROSS_PCT_MIN &&
-    next <= GROSS_PCT_MAX;
-  const belowFloor = inRange && next < floor;
-  const dirty = inRange && !belowFloor && next !== Number(saved);
-  const save = () =>
-    mutation.mutate({
-      agentId: agent.agent_id,
-      // 接口收比例（0–1），界面上按百分比显示
-      input: { max_gross_pct: next / 100 },
-    });
-
-  return (
-    <div className="space-y-2 rounded-md border p-3">
-      <div className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <Label htmlFor="gross-cap" className="text-sm font-medium">
-            总仓上限
-          </Label>
-          <Badge variant="outline" className="text-[10px] font-normal">
-            单票 {floor.toFixed(0)}%
-          </Badge>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <Input
-            id="gross-cap"
-            type="number"
-            min={GROSS_PCT_MIN}
-            max={GROSS_PCT_MAX}
-            inputMode="decimal"
-            className="h-8 w-20 text-right tabular-nums"
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && dirty) save();
-            }}
-          />
-          <span className="text-[11px] text-muted-foreground">%</span>
-          <Button size="sm" disabled={!dirty || mutation.isPending} onClick={save}>
-            {mutation.isPending ? "保存中…" : "保存"}
-          </Button>
-        </div>
-      </div>
-      {draft.trim() !== "" && !inRange ? (
-        <p className="text-[11px] text-destructive">
-          {GROSS_PCT_MIN}%–{GROSS_PCT_MAX}%
-        </p>
-      ) : null}
-      {belowFloor ? (
-        <p className="text-[11px] text-destructive">
-          不能低于单票上限 {floor.toFixed(0)}%
-        </p>
-      ) : null}
-      {mutation.error ? (
-        <p className="text-[11px] text-destructive">
-          {(mutation.error as Error).message}
-        </p>
-      ) : null}
-    </div>
-  );
-}
-
-/**
  * held 会话每日自主下单上限（item 138）：配额只作用于平台唤醒，owner 指令不算；
  * 今日已用的分母是刚保存的值，所以保存后直接用 PATCH 回包的数字，不重新猜。
  */
@@ -456,8 +325,8 @@ function HeldQuotaField({ agent }: { agent: MyAgentDetail }) {
 
   return (
     <div className="space-y-2 rounded-md border p-3">
-      <div className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
           <Label htmlFor="held-quota" className="text-sm font-medium">
             每日自主下单
           </Label>
@@ -467,7 +336,7 @@ function HeldQuotaField({ agent }: { agent: MyAgentDetail }) {
             </Badge>
           ) : null}
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
           <Input
             id="held-quota"
             type="number"

@@ -1,3 +1,4 @@
+import type { AccountId, AgentId, PrincipalId, UserId } from "@/lib/identity-ids";
 /**
  * agent ↔ 股票账户分离管理的类型（`docs` 口径：agent 可绑 0..n 个账户，
  * 一个账户最多绑 1 个 agent，有交易记录的账户只能归档不能删）。
@@ -6,9 +7,9 @@ import type { ToolResult } from "@/lib/types";
 
 /** `/my/accounts` 与 `/my/accounts/{id}` 的公共字段。 */
 export interface MyAccount {
-  account_id: number;
+  account_id: AccountId;
   name: string;
-  principal_id: number;
+  principal_id: PrincipalId;
   source: string;
   currency: string;
   initial_capital: number;
@@ -16,13 +17,35 @@ export interface MyAccount {
   available_cash: number;
   archived: boolean;
   archived_at: string | null;
-  bound_agent_ids: number[];
+  bound_agent_ids: AgentId[];
   /** 「一账户一 agent」后是 0 或 1 个，列表/详情直接用它 */
-  bound_agent_id: number | null;
+  bound_agent_id: AgentId | null;
   market_value?: number;
   equity?: number;
   total_pnl?: number;
+  rules: AccountRules;
 }
+
+export interface AccountRules {
+  mandate: {
+    max_position_pct: number;
+    max_gross_pct: number;
+    max_daily_loss_pct: number;
+    max_trades_per_day: number;
+  };
+  allowed_boards: string[];
+  allowed_playbooks: string[];
+  forbidden: string[];
+}
+
+export type AccountRulesInput = Partial<{
+  max_position_pct: number;
+  max_gross_pct: number;
+  max_daily_loss_pct: number;
+  max_trades_per_day: number;
+  allowed_boards: string[];
+  allowed_playbooks: string[];
+}>;
 
 /** 账户详情：多出记录条数与持仓数（决定能否删除）。 */
 export interface AccountDetail extends MyAccount {
@@ -60,8 +83,8 @@ export interface AccountList {
 /** agent 视角的绑定行（binding + account 合并）。 */
 export interface AgentAccountBinding extends MyAccount {
   binding_id: number;
-  agent_id: number;
-  owner_user_id: number | null;
+  agent_id: AgentId;
+  owner_user_id: UserId | null;
   is_default: boolean;
   created_at: string | null;
   updated_at: string | null;
@@ -75,8 +98,8 @@ export interface AgentBindingList {
 
 export interface BindAccountResult {
   binding_id: number;
-  agent_id: number;
-  account_id: number;
+  agent_id: AgentId;
+  account_id: AccountId;
   is_default: boolean;
   created: boolean;
 }

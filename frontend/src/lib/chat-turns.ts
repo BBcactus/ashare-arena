@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 /**
  * 单聊乐观回合的 agent 归属（纯函数，`chat-turns.test.ts` 覆盖）。
  *
@@ -22,7 +23,7 @@ export interface TurnLike {
 
 /** 一条乐观回合 + 它发给了谁。 */
 export interface AgentScopedTurn<T extends TurnLike> {
-  agentId: number | null;
+  agentId: AgentId | null;
   turn: T;
 }
 
@@ -36,7 +37,7 @@ export interface ChatTurnDerivation<T extends TurnLike> {
 export function deriveChatTurns<T extends TurnLike>(
   turns: AgentScopedTurn<T>[],
   items: Pick<ChatMessage, "role" | "batch_id" | "client_message_id">[],
-  agentId: number | null,
+  agentId: AgentId | null,
   /**
    * 服务端事实：该 agent 当前正在跑的一轮的 batch（`GET /chat/active-turn`）。
    * 规则唤醒没有用户消息，`items` 里派生不出 batch——这一轮的思考 / 工具调用
@@ -57,20 +58,12 @@ export function deriveChatTurns<T extends TurnLike>(
     (turn) => !serverClientIds.has(turn.clientMessageId)
   );
 
-  // 本轮的 batch：刚发出的那轮优先；刷新后若最后一轮还没落 agent 气泡，也接上。
-  // 服务端消息按 agent 查询，`lastUser` 天然属于当前 agent。
+  // 只用本地仍在跟踪的已发送轮次或服务端活动轮事实订阅事件流。
+  // 历史 chat_message 中最后一条尚无回复，不足以证明 listener 仍在运行。否则
+  // listener 已结束但未物化回复时，刷新页面会把旧 batch 永久显示成「思考中」。
   const lastSent = [...scoped].reverse().find((turn) => turn.status === "sent");
-  const lastUser = [...items]
-    .reverse()
-    .find((item) => item.role === "user" && item.batch_id);
-  const lastUserAnswered = lastUser
-    ? items.some(
-        (item) => item.role === "agent" && item.batch_id === lastUser.batch_id
-      )
-    : true;
-  const userBatchId =
-    lastSent?.batchId ?? (!lastUserAnswered ? lastUser?.batch_id : null) ?? null;
-  // 用户轮优先（刚发的那轮 / 还没回复的那轮）；都没有时才信服务端的「正在跑」。
+  const userBatchId = lastSent?.batchId ?? null;
+  // 用户正在跟踪的轮次优先；否则只信服务端的「正在跑」事实。
   // 规则唤醒就是这种情况：没有 user 消息，但平台 run 还在跑，事件流照订。
   const activeBatchId = userBatchId ?? activeTurnBatchId ?? null;
 

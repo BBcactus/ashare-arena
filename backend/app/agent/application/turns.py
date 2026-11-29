@@ -12,6 +12,9 @@ listener 只把 CLI 输出映射成 `delta/progress/done/error/reset/...` 事件
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping, Sequence
+from typing import Any
+from uuid import UUID
 
 from app.agent.application.acp_sessions import (
     ACP_KEY_PREFIX,
@@ -31,13 +34,76 @@ from app.agent.domain.ports import (
     ConversationRepositoryPort,
     RoomRepositoryPort,
 )
+from app.agent.domain.web_gate import is_web_tool_name, normalize_web_tool_name
 from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import to_beijing_iso
+from app.shared.security.redact import egress_target
 
 MAX_TURN_EVENTS = 200
 #: 物化进 `meta.blocks` 的上限：卡片条数与思考全文长度（避免一条消息撑爆）
 MAX_BLOCKS = 20
 MAX_THINKING_CHARS = 8000
+
+#: 出网审计的动作码（`app/shared/audit/actions.py` 里有中文名）。
+WEB_FETCH_ACTION = "agent.web.fetch"
+WEB_SEARCH_ACTION = "agent.web.search"
+
+#: 为什么纯读也记审计：出网是安全事件，不是业务读（与「纯读不记审计」的唯一例外）。
+WEB_EGRESS_NOTE = (
+    "出网是安全事件，不是业务读：WebFetch/WebSearch 的调用一律落审计（S3）。"
+    "query/URL 里的敏感参数已脱敏，目标保留可读以便回溯。"
+)
+
+
+def _event_kind(kind: object) -> str:
+    """事件 kind 可能是枚举也可能是字符串（listener 回灌的两条路径）。"""
+    return str(getattr(kind, "value", kind) or "")
+
+
+def _egress_result(status: str) -> str:
+    """审计的 result 三态：工具自己报错算 failed，其余算 success（原始 status 进 detail）。"""
+    return "failed" if status.lower() in {"error", "failed"} else "success"
+
+
+def web_egress_calls(
+    events: Sequence[tuple[object, Mapping[str, Any], str]],
+) -> list[dict[str, Any]]:
+    """本批事件里要落审计的出网调用，每个 `call_id` 一条（保持首次出现顺序）。
+
+    ACP 一个工具调用会发多帧（pending → running → ok/error）：只取第一帧的入参
+    （带 URL/query），`status` 用最后一帧覆盖，作为这次出网的 result。
+
+    为什么按工具名而不是 payload 的 `kind`：ACP 的 `kind` 已被 mapper 归一成
+    read/write/exec/mcp/other（fetch 与 search 都落 "other"），拿不到原始种类。
+    """
+    calls: dict[str, dict[str, Any]] = {}
+    for kind, payload, source_event_id in events:
+        if _event_kind(kind) != ConversationEventKind.TOOL_CALL.value:
+            continue
+        if not isinstance(payload, Mapping):
+            continue
+        name = str(payload.get("name") or "")
+        if not is_web_tool_name(name):
+            continue
+        call_id = str(payload.get("call_id") or source_event_id or "")
+        status = str(payload.get("status") or "")
+        existing = calls.get(call_id)
+        if existing is not None:
+            if status:
+                existing["status"] = status
+                existing["result"] = _egress_result(status)
+            continue
+        is_fetch = normalize_web_tool_name(name) == "webfetch"
+        calls[call_id] = {
+            "call_id": call_id,
+            "tool": name,
+            "action": WEB_FETCH_ACTION if is_fetch else WEB_SEARCH_ACTION,
+            "target": egress_target(payload.get("input")),
+            "status": status,
+            "result": _egress_result(status),
+            "source_event_id": str(source_event_id or ""),
+        }
+    return list(calls.values())
 #: 收尾兜底扫一个 batch 已落库事件的条数上限（与 `batch_text` 同口径）
 TURN_EVENTS_SCAN_LIMIT = 10000
 #: 终态事件：一轮在这里结束，之后不会再有人补工具结果
@@ -70,7 +136,7 @@ class AppendTurnEvents:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         batch_id: str,
         events: list[tuple[ConversationEventKind, dict, str]],
     ) -> dict:
@@ -121,47 +187,54 @@ class AppendTurnEvents:
                     batch_id,
                 )
             text = text[:MAX_CHAT_CHARS]
-            room_message, room_id = await self._append_room_reply(
-                agent_id=agent_id, batch_id=batch_id, text=text
-            )
-            if room_message is not None:
-                # 群聊轮：回复只落房间，绝不写进单聊（否则用户在单聊里会看到群里的回答）
-                message = {
-                    "id": room_message["id"],
-                    "batch_id": batch_id,
-                    "room_id": room_id,
-                    "content": room_message["content"],
-                    "blocks": [],
-                    "created_at": room_message.get("created_at"),
-                }
+            if not text:
+                # 空正文不物化消息：这是 agent 的 noop 轮（listener 侧已按 wake_done 判定收尾），
+                # 物化出来就是 /chat 里一条空气泡（历史脏数据 `content=''` 即此来源）。
+                logger.info(
+                    "turn.empty agent=%s batch=%s 空正文不物化消息", agent_id, batch_id
+                )
             else:
-                meta: dict = {"batch_id": batch_id, "streaming": False, "done": True}
-                # 离线队列合并：这一轮回答的是哪几条用户消息带来的几个 batch
-                # （回复只物化在最新 batch 上，原始 batch 记在 meta 里可追溯）
-                merged_batch_ids = done_payload.get("merged_batch_ids")
-                if isinstance(merged_batch_ids, list) and merged_batch_ids:
-                    meta["merged_batch_ids"] = [str(item) for item in merged_batch_ids]
-                blocks = _collect_blocks(
-                    await self.conversations.list_events(
-                        conversation_id=conversation.id, batch_id=batch_id, limit=5000
+                room_message, room_id = await self._append_room_reply(
+                    agent_id=agent_id, batch_id=batch_id, text=text
+                )
+                if room_message is not None:
+                    # 群聊轮：回复只落房间，绝不写进单聊（否则用户在单聊里会看到群里的回答）
+                    message = {
+                        "id": room_message["id"],
+                        "batch_id": batch_id,
+                        "room_id": room_id,
+                        "content": room_message["content"],
+                        "blocks": [],
+                        "created_at": room_message.get("created_at"),
+                    }
+                else:
+                    meta: dict = {"batch_id": batch_id, "streaming": False, "done": True}
+                    # 离线队列合并：这一轮回答的是哪几条用户消息带来的几个 batch
+                    # （回复只物化在最新 batch 上，原始 batch 记在 meta 里可追溯）
+                    merged_batch_ids = done_payload.get("merged_batch_ids")
+                    if isinstance(merged_batch_ids, list) and merged_batch_ids:
+                        meta["merged_batch_ids"] = [str(item) for item in merged_batch_ids]
+                    blocks = _collect_blocks(
+                        await self.conversations.list_events(
+                            conversation_id=conversation.id, batch_id=batch_id, limit=5000
+                        )
                     )
-                )
-                if blocks:
-                    meta["blocks"] = blocks
-                row, _created = await self.chat.ensure_chat_message(
-                    agent_id=agent_id,
-                    role=ChatRole.AGENT,
-                    content=text,
-                    batch_id=batch_id,
-                    meta=meta,
-                )
-                message = {
-                    "id": row.id,
-                    "batch_id": batch_id,
-                    "content": row.content,
-                    "blocks": blocks,
-                    "created_at": to_beijing_iso(row.created_at) if row.created_at else None,
-                }
+                    if blocks:
+                        meta["blocks"] = blocks
+                    row, _created = await self.chat.ensure_chat_message(
+                        agent_id=agent_id,
+                        role=ChatRole.AGENT,
+                        content=text,
+                        batch_id=batch_id,
+                        meta=meta,
+                    )
+                    message = {
+                        "id": row.id,
+                        "batch_id": batch_id,
+                        "content": row.content,
+                        "blocks": blocks,
+                        "created_at": to_beijing_iso(row.created_at) if row.created_at else None,
+                    }
 
         return {
             "conversation_id": conversation.id,
@@ -230,7 +303,7 @@ class AppendTurnEvents:
         return [*events[:terminal_index], *fallbacks, *events[terminal_index:]]
 
     async def _append_room_reply(
-        self, *, agent_id: int, batch_id: str, text: str
+        self, *, agent_id: UUID, batch_id: str, text: str
     ) -> tuple[dict | None, int | None]:
         """群聊轮：把回复写回 batch 指定的房间；不是群聊轮或房间已不可写则返回 `(None, None)`。
 
@@ -261,7 +334,7 @@ class ListTurnEvents:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         batch_id: str,
         after_sequence: int | None = None,
         limit: int = 500,
@@ -295,7 +368,7 @@ class RequestTurnCancel:
     def __init__(self, conversations: ConversationRepositoryPort) -> None:
         self.conversations = conversations
 
-    async def execute(self, *, agent_id: int, batch_id: str) -> dict:
+    async def execute(self, *, agent_id: UUID, batch_id: str) -> dict:
         if not batch_id.strip():
             raise InvalidArgument("batch_id 不能为空")
         await _ensure_batch_belongs_to_agent(
@@ -333,7 +406,7 @@ class GetTurnCancel:
     def __init__(self, conversations: ConversationRepositoryPort) -> None:
         self.conversations = conversations
 
-    async def execute(self, *, agent_id: int, batch_id: str) -> dict:
+    async def execute(self, *, agent_id: UUID, batch_id: str) -> dict:
         await _ensure_batch_belongs_to_agent(
             self.conversations, agent_id=agent_id, batch_id=batch_id
         )
@@ -352,7 +425,7 @@ class GetTurnCancel:
 
 
 async def _ensure_batch_belongs_to_agent(
-    conversations: ConversationRepositoryPort, *, agent_id: int, batch_id: str
+    conversations: ConversationRepositoryPort, *, agent_id: UUID, batch_id: str
 ) -> None:
     """batch 必须属于该 agent，否则 409 且不写事件。
 
@@ -375,7 +448,7 @@ class GetCliSession:
     def __init__(self, conversations: ConversationRepositoryPort) -> None:
         self.conversations = conversations
 
-    async def execute(self, *, agent_id: int, cli: str) -> dict:
+    async def execute(self, *, agent_id: UUID, cli: str) -> dict:
         session_id = await self.conversations.get_cli_session(agent_id=agent_id, cli=cli)
         # 服务端关了 ACP 复用：listener 视为没有记录（下一轮 session/new）。
         # 记录本身保留，重开开关还能接上——与 `ARENA_ACP_REUSE` 的本地口径一致。
@@ -399,7 +472,7 @@ class SetCliSession:
         self.conversations = conversations
 
     async def execute(
-        self, *, agent_id: int, cli: str, session_id: str, batch_id: str = ""
+        self, *, agent_id: UUID, cli: str, session_id: str, batch_id: str = ""
     ) -> dict:
         await self.conversations.set_cli_session(
             agent_id=agent_id, cli=cli, session_id=session_id

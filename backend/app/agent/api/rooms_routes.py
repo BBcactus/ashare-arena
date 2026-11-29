@@ -6,6 +6,7 @@ agent 侧回灌走 apikey（`AgentIdentityDep`），与 turn 事件同一条鉴�
 from __future__ import annotations
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Query, UploadFile
 from fastapi.responses import FileResponse
@@ -61,7 +62,7 @@ def ok(fact=None, **kwargs) -> dict:
 
 class RoomCreateBody(BaseModel):
     name: str = Field(min_length=1, max_length=64)
-    agent_ids: list[int] = Field(default_factory=list)
+    agent_ids: list[UUID] = Field(default_factory=list)
 
 
 class RoomRenameBody(BaseModel):
@@ -80,7 +81,7 @@ class RoomReplyModeBody(BaseModel):
 
 
 class RoomMembersBody(BaseModel):
-    agent_ids: list[int] = Field(min_length=1)
+    agent_ids: list[UUID] = Field(min_length=1)
 
 
 class AttachmentInput(BaseModel):
@@ -123,12 +124,12 @@ class RoomNoopBody(BaseModel):
     reason: str = Field(default="", max_length=200)
 
 
-async def _owned_agents(session, owner_user_id: int) -> dict[int, str]:
+async def _owned_agents(session, owner_user_id: UUID) -> dict[UUID, str]:
     agents = await SqlIdentityRepository(session).list_agents_by_owner(owner_user_id)
     return {a.id: a.name for a in agents}
 
 
-async def _owned_agent_details(session, owner_user_id: int) -> dict[int, dict]:
+async def _owned_agent_details(session, owner_user_id: UUID) -> dict[UUID, dict]:
     """成员详情：名字 / 引擎 / 在线 / 可达（群头与 @ 选择器用）。"""
     agents = await SqlIdentityRepository(session).list_agents_by_owner(owner_user_id)
     return {
@@ -285,7 +286,7 @@ async def add_room_members(room_id: int, body: RoomMembersBody, user: UserDep):
 
 
 @router.delete("/rooms/{room_id}/members/{agent_id}")
-async def remove_room_member(room_id: int, agent_id: int, user: UserDep):
+async def remove_room_member(room_id: int, agent_id: UUID, user: UserDep):
     """移除成员：只影响之后的唤醒，历史消息不变。"""
     async with session_scope() as session:
         names = await _owned_agents(session, user.user.id)
@@ -412,7 +413,7 @@ async def mark_room_read(room_id: int, body: RoomReadBody, user: UserDep):
 
 
 @router.post("/agent/inbox/{agent_id}/read")
-async def mark_dm_read(agent_id: int, body: DmReadBody, user: UserDep):
+async def mark_dm_read(agent_id: UUID, body: DmReadBody, user: UserDep):
     """推进 DM 已读游标（只前进，重复调用幂等）；别人的 agent 一律 404。"""
     async with session_scope() as session:
         agents = await SqlIdentityRepository(session).list_agents_by_owner(user.user.id)

@@ -17,17 +17,20 @@ import {
   resolveDynamicView,
 } from "./agent-tabs.ts";
 
-test("内容 tab = 概览 / 动态 / 记忆 / 任务", () => {
+test("内容 tab 包含订阅并位于动态之后", () => {
   assert.deepEqual(
     AGENT_TABS.map((tab) => tab.value),
-    ["overview", "dynamic", "memory", "tasks"]
+    ["overview", "dynamic", "subscription", "tools", "memory", "tasks", "outputs"]
   );
 });
 
 test("新 tab 原样返回，缺省/未知回概览", () => {
   assert.equal(resolveAgentTab("dynamic"), "dynamic");
+  assert.equal(resolveAgentTab("subscription"), "subscription");
+  assert.equal(resolveAgentTab("tools"), "tools");
   assert.equal(resolveAgentTab("memory"), "memory");
   assert.equal(resolveAgentTab("tasks"), "tasks");
+  assert.equal(resolveAgentTab("outputs"), "outputs");
   assert.equal(resolveAgentTab(null), "overview");
   assert.equal(resolveAgentTab("nope"), "overview");
 });
@@ -42,7 +45,7 @@ test("事件 / 行动 合流到 dynamic", () => {
 test("日记带 filter=notes 混进 dynamic", () => {
   assert.deepEqual(legacyAgentTabRedirect("notes"), {
     tab: "dynamic",
-    filter: "notes",
+    filter: "all",
   });
 });
 
@@ -56,11 +59,8 @@ test("旧日历落到 dynamic 的月历视图", () => {
   assert.equal(resolveDynamicView("nope"), "list");
 });
 
-test("订阅 / 管理落到概览并打开设置抽屉", () => {
-  assert.deepEqual(legacyAgentTabRedirect("subscription"), {
-    tab: "overview",
-    openSettings: true,
-  });
+test("订阅直达新 tab，管理仍落到概览设置", () => {
+  assert.equal(legacyAgentTabRedirect("subscription"), null);
   assert.deepEqual(legacyAgentTabRedirect("manage"), {
     tab: "overview",
     openSettings: true,
@@ -76,9 +76,9 @@ test("旧链接改写后的 URL：替换不追加、顺手清掉作废参数", (
 
   const notes = legacyAgentSearchParams(new URLSearchParams("tab=notes"), {
     tab: "dynamic",
-    filter: "notes",
+    filter: "all",
   });
-  assert.equal(notes.toString(), "tab=dynamic&filter=notes");
+  assert.equal(notes.toString(), "tab=dynamic&filter=all");
 
   const calendar = legacyAgentSearchParams(
     new URLSearchParams("tab=calendar"),
@@ -94,8 +94,27 @@ test("旧链接改写后的 URL：替换不追加、顺手清掉作废参数", (
 });
 
 test("filter 只认白名单", () => {
-  assert.equal(resolveDynamicFilter("notes"), "notes");
-  assert.equal(resolveDynamicFilter("scheduled"), "scheduled");
+  assert.equal(resolveDynamicFilter("notes"), "all");
+  assert.equal(resolveDynamicFilter("scheduled"), "all");
   assert.equal(resolveDynamicFilter(null), "all");
   assert.equal(resolveDynamicFilter("nope"), "all");
+});
+
+
+test("event type filters and old bookmarks resolve safely", () => {
+  for (const value of ["market.*", "human.directive", "schedule.*", "agent.*", "risk.*", "contest.*", "system.*", "trading.*"]) {
+    assert.equal(resolveDynamicFilter(value), value);
+  }
+  for (const value of ["notes", "actions", "scheduled", "error"]) {
+    assert.equal(resolveAgentTab("dynamic"), "dynamic");
+    assert.equal(resolveDynamicFilter(value), "all");
+  }
+});
+
+test("工具链接保留 tab，切换时清除动态视图参数", () => {
+  assert.equal(legacyAgentTabRedirect("tools"), null);
+  assert.equal(legacyAgentSearchParams(
+    new URLSearchParams("tab=events&view=calendar&filter=notes&keep=1"),
+    { tab: "tools" },
+  ).toString(), "tab=tools&keep=1");
 });

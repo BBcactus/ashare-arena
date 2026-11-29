@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Any, Protocol
+from uuid import UUID
 
 from app.shared.kernel.errors import Forbidden, InvalidArgument
 from app.shared.kernel.result import ToolResult, ok
@@ -39,7 +40,7 @@ class PlaybookRepositoryPort(Protocol):
         *,
         status: str | None = None,
         source: str | None = None,
-        visible_to_user_id: int | None = None,
+        visible_to_user_id: UUID | None = None,
         include_private: bool = False,
     ) -> list[Playbook]: ...
 
@@ -66,7 +67,7 @@ class PlaybookRepositoryPort(Protocol):
 def playbook_payload(
     playbook: Playbook,
     *,
-    viewer_user_id: int | None = None,
+    viewer_user_id: UUID | None = None,
     viewer_is_admin: bool = False,
     summary: bool = False,
 ) -> dict[str, Any]:
@@ -92,7 +93,7 @@ class ListPlaybooks:
         *,
         status: str | None = None,
         source: str | None = None,
-        viewer_user_id: int | None = None,
+        viewer_user_id: UUID | None = None,
         viewer_is_admin: bool = False,
     ) -> ToolResult:
         if status is not None:
@@ -122,7 +123,7 @@ class ListPlaybooks:
 
 
 def _visible(
-    playbook: Playbook, *, viewer_user_id: int | None, viewer_is_admin: bool
+    playbook: Playbook, *, viewer_user_id: UUID | None, viewer_is_admin: bool
 ) -> bool:
     return is_visible_to_user(
         source=playbook.source,
@@ -133,7 +134,7 @@ def _visible(
     )
 
 
-def _owns(playbook: Playbook, *, actor_user_id: int | None, actor_is_admin: bool) -> bool:
+def _owns(playbook: Playbook, *, actor_user_id: UUID | None, actor_is_admin: bool) -> bool:
     return actor_is_admin or (
         playbook.source != "preset"
         and playbook.user_id is not None
@@ -149,7 +150,7 @@ class GetPlaybook:
         self,
         key: str,
         *,
-        viewer_user_id: int | None = None,
+        viewer_user_id: UUID | None = None,
         viewer_is_admin: bool = False,
     ) -> ToolResult:
         playbook = await self._repository.get(validate_playbook_key(key))
@@ -183,8 +184,8 @@ class CreatePlaybook:
         template: Any,
         description: Any = None,
         source: Any = "user",
-        agent_id: int | None = None,
-        user_id: int | None = None,
+        agent_id: UUID | None = None,
+        user_id: UUID | None = None,
         visibility: Any = "private",
         status: Any = "active",
     ) -> ToolResult:
@@ -245,7 +246,7 @@ class UpdatePlaybook:
         status: Any = None,
         visibility: Any = None,
         actor_is_admin: bool = False,
-        actor_user_id: int | None = None,
+        actor_user_id: UUID | None = None,
     ) -> ToolResult:
         checked_key = validate_playbook_key(key)
         existing = await self._repository.get(checked_key)
@@ -308,7 +309,7 @@ class DeletePlaybook:
         key: str,
         *,
         actor_is_admin: bool = False,
-        actor_user_id: int | None = None,
+        actor_user_id: UUID | None = None,
     ) -> ToolResult:
         checked_key = validate_playbook_key(key)
         existing = await self._repository.get(checked_key)
@@ -352,7 +353,7 @@ class SetPlaybookShared:
         key: str,
         *,
         shared: bool,
-        actor_user_id: int | None = None,
+        actor_user_id: UUID | None = None,
         actor_is_admin: bool = False,
     ) -> ToolResult:
         checked_key = validate_playbook_key(key)

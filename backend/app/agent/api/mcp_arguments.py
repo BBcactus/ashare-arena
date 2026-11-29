@@ -27,6 +27,51 @@ TRADE_DATE = "trade_date"
 #: 有日期参数的工具没给日期时，`gap` 必须说明按哪个交易日返回。
 DATE_DEFAULT_NOTE = "未指定交易日，按最近交易日 {day} 返回"
 
+#: 列表类工具的分页参数有三套名字：`limit` / `page_size` / `count`。全局别名表不能用，
+#: 因为同一个名字在不同工具里指的不是同一个参数（`kline_get` 的 `count` 是「几根 K 线」，
+#: 列表工具的 `count` 是「几条记录」）。这里按工具登记，只在该工具自己的签名里生效。
+_PAGE_SIZE_ALIASES = {"limit": "page_size", "count": "page_size", "size": "page_size"}
+_LIMIT_ALIASES = {"page_size": "limit", "count": "limit", "size": "limit"}
+
+TOOL_ARGUMENT_ALIASES: dict[str, dict[str, str]] = {
+    # agent 实测写 limit（kline_get/pool_get）、page_size/count 混用；见
+    # docs/design/mcp-tools-consolidation.md §4 第 7 条。
+    "kline_get": {"limit": "count", "page_size": "count", "size": "count"},
+    "ledger_get": _LIMIT_ALIASES,
+    "risk_get": _LIMIT_ALIASES,
+    "news_get": _LIMIT_ALIASES,
+    "sector_water_get": _LIMIT_ALIASES,
+    "sector_pool_get": _LIMIT_ALIASES,
+    "stock_get": _LIMIT_ALIASES,
+    "event_list": _LIMIT_ALIASES,
+    "task_list": _LIMIT_ALIASES,
+    "plan_list": _LIMIT_ALIASES,
+    "note_list": _LIMIT_ALIASES,
+    "agenda_list": _LIMIT_ALIASES,
+    "contest_list": _LIMIT_ALIASES,
+    "contest_leaderboard": _LIMIT_ALIASES,
+    "output_list": _LIMIT_ALIASES,
+    "pool_get": _PAGE_SIZE_ALIASES,
+    "sector_flow_get": _PAGE_SIZE_ALIASES,
+    "ranking_get": _PAGE_SIZE_ALIASES,
+    "sector_board_get": _PAGE_SIZE_ALIASES,
+    # 板块代码长成 BK0475，agent 以为参数该叫 board_code（§4 第 11 条）。
+    "sector_members_get": {
+        "board_code": "code",
+        "sector_code": "code",
+        **_PAGE_SIZE_ALIASES,
+    },
+    # 唤醒时间参数 agent 会写 at，事由会写 question/prompt（§4 第 8 条）。
+    "wake_schedule": {"at": "due_at", "question": "reason", "prompt": "reason"},
+    # 策略/角色/盯盘的主键叫法不统一（§4 第 12/13 条）。
+    "playbook_get": {"playbook_id": "key"},
+    "role_get": {"role_id": "name"},
+    "role_update": {"role_id": "name"},
+    "watch_cancel": {"watch_item_id": "code"},
+    # 上游本来就是 `?codes=`；单只 `code` 保持原样（§4 第 1 条）。
+    "quote_get": {"symbols": "codes"},
+}
+
 
 @dataclass(frozen=True, slots=True)
 class ArgumentCheck:
@@ -68,7 +113,9 @@ def _properties(tool: Tool) -> set[str]:
 def _unknown_error(
     unknown: list[str], expected: list[str], aliases: dict[str, str]
 ) -> dict[str, Any]:
-    suggestions = {name: suggest_argument(name, expected) for name in unknown}
+    suggestions = {
+        name: suggest_argument(name, expected, aliases) for name in unknown
+    }
     suggest = suggestions[unknown[0]] if len(unknown) == 1 else suggestions
     text = f"未知参数：{', '.join(unknown)}；本工具接受：{', '.join(expected)}"
     if aliases:
@@ -103,7 +150,10 @@ def check_arguments(tool: Tool, arguments: dict[str, Any] | None) -> ArgumentChe
     properties = _properties(tool)
     aliases = {
         alias: canonical
-        for alias, canonical in ARGUMENT_ALIASES.items()
+        for alias, canonical in (
+            *ARGUMENT_ALIASES.items(),
+            *TOOL_ARGUMENT_ALIASES.get(tool.name, {}).items(),
+        )
         # 工具自己声明了同名参数时以工具为准（别名只补它没声明的名字）
         if canonical in properties and alias not in properties
     }

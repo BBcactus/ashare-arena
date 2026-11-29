@@ -27,9 +27,10 @@ from app.identity.application.users import UserContext
 from app.identity.domain.models import UserAccount as DomainUser
 from app.shared.events.domain.models import AccessLevel, access_for_origin
 from app.shared.infra.db import session_scope
+from tests.identity_fixtures import principal_uuid, user_uuid
 
 LOOP_SCOPE = "session"
-OWNER_ID = 993111
+OWNER_ID = user_uuid(993111)
 ACTOR = "test-agent-tasks-db"
 BASE_PRINCIPAL = 99311100
 
@@ -76,13 +77,13 @@ async def env() -> AsyncIterator[Env]:
                     "values (:principal, :name, 'tester', :ns, :owner) returning id"
                 ),
                 {
-                    "principal": BASE_PRINCIPAL + index,
+                    "principal": principal_uuid(BASE_PRINCIPAL + index),
                     "name": f"task-{key}-{suffix}",
                     "ns": f"task-{suffix}-{key}",
                     "owner": OWNER_ID if key == "A" else None,
                 },
             )
-            ids[key] = int(row.scalar_one())
+            ids[key] = row.scalar_one()
         # 目标 agent 默认会订 agent.task_assigned；测试里手动建 policy，避免走完整建号流程
         await session.execute(
             text(
@@ -149,7 +150,7 @@ async def _assign(env: Env, *, sender: str, target: str, title: str, **extra) ->
     env.holder["agent_id"] = env.ids[sender]
     response = await env.client.post(
         "/api/v1/agent/tasks",
-        json={"to_agent_id": env.ids[target], "title": title, **extra},
+        json={"to_agent_id": str(env.ids[target]), "title": title, **extra},
     )
     return _fact(response)
 
@@ -160,7 +161,7 @@ async def test_assign_decline_owner_view_and_audit(env: Env) -> None:
     task_id = created["task"]["id"]
     assert created["task"]["status"] == "pending"
     assert created["task"]["from_agent_name"].startswith("task-A-")
-    assert created["woken_agents"] == [env.ids["B"]]  # 定向：只叫醒 B
+    assert created["woken_agents"] == [str(env.ids["B"])]  # 定向：只叫醒 B
 
     # 任务通知的 origin 是 agent:A → held；不会给 B 任何 full / 下单权
     async with session_scope() as session:
@@ -245,7 +246,7 @@ async def test_depth_three_rejected_over_http(env: Env) -> None:
     response = await env.client.post(
         "/api/v1/agent/tasks",
         json={
-            "to_agent_id": env.ids["A"],
+            "to_agent_id": str(env.ids["A"]),
             "title": "D->A",
             "parent_task_id": third["task"]["id"],
         },
@@ -274,7 +275,7 @@ async def test_100_task_soak_produces_one_wake(env: Env) -> None:
             response = await env.client.post(
                 "/api/v1/agent/tasks",
                 json={
-                    "to_agent_id": env.ids["B"],
+                    "to_agent_id": str(env.ids["B"]),
                     "title": f"soak {index}",
                     "brief": "批量派发，验证唤醒不随任务数线性增长",
                 },

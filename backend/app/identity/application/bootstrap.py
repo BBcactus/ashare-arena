@@ -16,8 +16,10 @@
 from __future__ import annotations
 
 from typing import Any
+from uuid import UUID
 
 from app.identity.application.skill_package import build_skill_manifest
+from app.shared.kernel.agent_naming import mcp_server_name
 
 __all__ = ["build_bootstrap"]
 
@@ -28,7 +30,7 @@ CREDENTIAL_HINT = (
 )
 
 
-def build_bootstrap(base_url: str) -> dict[str, Any]:
+def build_bootstrap(base_url: str, agent_id: str | UUID | None = None) -> dict[str, Any]:
     """组装 agent 启动自检包。`base_url` 是客户端可达的对外地址。"""
     from app.agent.listener import CAPABILITIES
     from app.agent.listener import __version__ as listener_version
@@ -39,7 +41,8 @@ def build_bootstrap(base_url: str) -> dict[str, Any]:
     manifest = build_skill_manifest(base)
     # 占位值而不是空串：空串会让 `arena_mcp_servers` 少掉 Authorization 头，
     # 下发的形状就和真实挂载不一致了（agent 照着抄会漏头）。
-    servers = arena_mcp_servers(base, api_key="<本机凭据>", session_id="<会话 ID>")
+    name = mcp_server_name(agent_id) if agent_id else BASE_MCP_NAME
+    servers = arena_mcp_servers(base, api_key="<本机凭据>", session_id="<会话 ID>", name=name)
     mcp_servers = [
         {
             "name": item["name"],
@@ -62,11 +65,11 @@ def build_bootstrap(base_url: str) -> dict[str, Any]:
         # MCP：名字/URL/头与传输层实际下发的一致；凭据是占位说明。
         "mcp_servers": mcp_servers,
         "mcp_rename_rule": (
-            f"客户端已有同名 MCP 时，listener 改名避让为 {BASE_MCP_NAME}{RENAME_SUFFIX}"
+            f"客户端已有同名 MCP 时，listener 改名避让为 {name}{RENAME_SUFFIX}"
         ),
         "transport_hint": (
             "claude：listener 每轮经 ACP `session/new` 的 `mcpServers` 注入，不用写配置；"
-            f"codex：可写 `~/.codex/config.toml` 的 `[mcp_servers.{BASE_MCP_NAME}]`，"
+            f"codex：可写 `~/.codex/config.toml` 的 `[mcp_servers.{name}]`，"
             "撞名时 listener 自动改名，别手工删别人的配置"
         ),
         "docs": {

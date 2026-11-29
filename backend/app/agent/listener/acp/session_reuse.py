@@ -1,7 +1,7 @@
 """ACP 会话跨轮复用的记录编码与门槛判断（纯函数，不碰网络/进程）。
 
 为什么要有这一层：ACP 每轮唤醒是一个独立进程，adapter 会话号只活在进程内；不复用
-就等于每轮重新灌四段上下文。
+就等于每轮重新灌全量上下文。
 
 **策略对齐 CLI 模式：一个 agent 一个 cli 长期续用，默认不过期。** 真实使用里没人
 频繁换会话，上下文压力由客户端压缩（owner 装了 billion-context），不靠「隔一会儿
@@ -48,8 +48,8 @@ logger = logging.getLogger(__name__)
 
 #: 落库键前缀：`acp:<cli>`，与 CLI 索引用同一个 JSONB 字段但互不覆盖
 SESSION_KEY_PREFIX = "acp:"
-#: CLI 会话的 static 段指纹键前缀：`sh:<cli>`（裸键只放纯会话号）
-SESSION_STATIC_KEY_PREFIX = "sh:"
+#: CLI 会话的重建指纹键前缀：`rk:<cli>`（裸键只放纯会话号）
+SESSION_REBUILD_KEY_PREFIX = "rk:"
 #: 空闲窗口（分钟）：0 = 不设窗口，会话一直复用（对齐 CLI 的长期续用）
 DEFAULT_REUSE_MINUTES = 0
 #: 可选的空闲窗口；只有显式配 >0 才生效
@@ -77,7 +77,7 @@ def session_key(cli: str) -> str:
     return f"{SESSION_KEY_PREFIX}{cli}"
 
 
-def cli_static_key(cli: str) -> str:
+def cli_rebuild_key(cli: str) -> str:
     """CLI 会话的 static 段指纹键（与裸 `<cli>` 键并列，不覆盖会话号）。
 
     CLI 的裸键存的是**纯会话号**（服务端接口/前端按字符串直接展示），塞不下元数据，
@@ -85,7 +85,7 @@ def cli_static_key(cli: str) -> str:
     之所以也跟着换会话：保持「system 段变了就换会话」这一条对所有客户端一致，
     不让两种传输在同一个 agent 上留下两套会话语义。
     """
-    return f"{SESSION_STATIC_KEY_PREFIX}{cli}"
+    return f"{SESSION_REBUILD_KEY_PREFIX}{cli}"
 
 
 def workdir_key(workdir: str | Path) -> str:
@@ -117,15 +117,21 @@ class SessionRecord:
     rotate_requested_at: float = 0.0
     #: 轮换原因（agent 自己写的短句，最多保留 24 字符，避免撑爆 200 字符上限）
     rotate_reason: str = ""
-    #: 写入这条会话时的 static 段指纹（`prompt.static_fingerprint`，12 位）。
+    #: 写入这条会话时的重建指纹（`prompt.rebuild_fingerprint`，12 位，item 273 S1）。
     #: 唤醒时与当前指纹比对：变了就**不 resume**，新开会话重新注入 system 段——
     #: system 提示词只在会话新建时注入一次，改了必须换会话才能生效（且保住前缀缓存）。
-    #: 老记录没有这个字段 → 空串 → 按「不一致」处理，换一次会话。
-    static_hash: str = ""
+    #: 与旧的 static 文本哈希不同：只哈希「会改变 system 段内容」的配置，静态文本
+    #: 里 role/playbook 文案变了但重建键没变时，续用会话沿用旧段（owner 拍板：只通知不重建）。
+    #: 老记录还是 `"sh"` 键（static 文本哈希）→ 当成不一致，换一次会话。
+    rebuild_key: str = ""
+    #: 写入这条会话时的 owner 笔记哈希（`daemon.py` 算的 `sha256[:12]`，item 273-S3）。
+    #: 唤醒时与当前笔记哈希比对：相同 → 续用轮省略 owner_notes 段（笔记没变，会话里
+    #: 已经有了）。空 = 没存过（老记录 / 没有笔记文件）→ 按「必发」处理。
+    notes_hash: str = ""
 
 
 def encode_record(record: SessionRecord) -> str:
-    """紧凑 JSON：约 120 字符，稳在服务端 200 字符上限内。"""
+    """紧凑 JSON：约 140 字符，稳在服务端 200 字符上限内。"""
     return json.dumps(
         {
             "s": record.session_id,
@@ -137,7 +143,8 @@ def encode_record(record: SessionRecord) -> str:
             "c": record.total_tokens,
             "ra": round(record.rotate_requested_at, 3),
             "rr": record.rotate_reason[:ROTATE_REASON_MAX],
-            "sh": record.static_hash,
+            "rk": record.rebuild_key,
+            "nh": record.notes_hash,
         },
         ensure_ascii=False,
         separators=(",", ":"),
@@ -172,7 +179,11 @@ def decode_record(raw: object) -> SessionRecord | None:
     total_tokens = data.get("c", 0)
     rotate_requested_at = data.get("ra", 0)
     rotate_reason = data.get("rr", "")
-    static_hash = data.get("sh", "")
+    # 兼容 item 273 之前的记录：那时存的是 static 文本哈希（键 `"sh"`）。算法不同，
+    # 读出来必然与当前 rebuild_key 不一致 → 首次唤醒重建一次会话（有意的行为）。
+    rebuild_key = data.get("rk", data.get("sh", ""))
+    # owner 笔记哈希（item 273-S3）：老记录没有这个键 → 空 → 续用轮按「必发」处理。
+    notes_hash = data.get("nh", "")
     # 老记录（没有这些键）按 0/空读；写了但类型不对就是脏数据
     if isinstance(turns, bool) or not isinstance(turns, int) or turns < 0:
         return None
@@ -196,7 +207,9 @@ def decode_record(raw: object) -> SessionRecord | None:
         return None
     if not isinstance(rotate_reason, str):
         return None
-    if not isinstance(static_hash, str):
+    if not isinstance(rebuild_key, str):
+        return None
+    if not isinstance(notes_hash, str):
         return None
     return SessionRecord(
         session_id=session_id.strip(),
@@ -208,7 +221,8 @@ def decode_record(raw: object) -> SessionRecord | None:
         total_tokens=total_tokens,
         rotate_requested_at=float(rotate_requested_at),
         rotate_reason=rotate_reason,
-        static_hash=static_hash,
+        rebuild_key=rebuild_key,
+        notes_hash=notes_hash,
     )
 
 
@@ -239,15 +253,15 @@ def reuse_verdict(
     now: float,
     minutes: int,
     enabled: bool = True,
-    static_hash: str | None = None,
+    rebuild_key: str | None = None,
 ) -> str:
     """返回空串 = 可以复用；否则是**给人看的不复用原因**（进日志/进度）。
 
     判断顺序按「先排除不可能复用的」排，原因要具体到能排查（开关关了 vs 工作目录变了
     vs system 段换了 vs 上轮没正常结束 vs 显式窗口过期）。`minutes<=0` = 不设窗口。
 
-    `static_hash` 传了才校验 system 段指纹：静态段只在 `session/new` 注入一次，
-    指纹变了必须换新会话才能生效（`docs/agent-listener.md` §18.1）。老记录没有指纹，
+    `rebuild_key` 传了才校验重建指纹：system 段只在 `session/new` 注入一次，指纹变了
+    必须换新会话才能生效（`docs/agent-listener.md` §18.1、item 273）。老记录没有指纹，
     按不一致处理——宁可换一次会话，也不要让旧会话带着过期契约继续跑。
     """
     if not enabled:
@@ -256,9 +270,9 @@ def reuse_verdict(
         return "没有上一轮会话记录"
     if record.workdir != workdir:
         return "工作目录已变"
-    if static_hash is not None and record.static_hash != static_hash:
-        old = record.static_hash or "无"
-        return f"system 段变更（{old}→{static_hash}）"
+    if rebuild_key is not None and record.rebuild_key != rebuild_key:
+        old = record.rebuild_key or "无"
+        return f"配置需要重建会话（{old}→{rebuild_key}）"
     if record.stop_reason not in REUSABLE_STOP_REASONS:
         return f"上轮结束状态为 {record.stop_reason or '未知'}"
     age = now - record.ended_at

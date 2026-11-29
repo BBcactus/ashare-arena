@@ -1,3 +1,5 @@
+import { isIdentityId } from "@/lib/identity-ids";
+import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw, Send } from "lucide-react";
@@ -5,7 +7,7 @@ import { RefreshCw, Send } from "lucide-react";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -72,11 +74,10 @@ function severityVariant(severity: number) {
   return "outline" as const;
 }
 
-function parseRecipient(value: string): number | undefined {
+function parseRecipient(value: string): string | undefined {
   const text = value.trim();
   if (!text) return undefined;
-  const parsed = Number(text);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+  return text;
 }
 
 function ChannelRow({ channel }: { channel: AdminNotificationChannel }) {
@@ -124,6 +125,8 @@ export function AdminNotificationsPage() {
         me.data.permissions.includes("notification:notification:write"))
   );
 
+  const recipientValid = !filters.recipient.trim() || isIdentityId(filters.recipient.trim());
+  const testRecipientValid = !testRecipient.trim() || isIdentityId(testRecipient.trim());
   const filtered = JSON.stringify(filters) !== JSON.stringify(EMPTY_FILTERS);
 
   const update = (patch: Partial<Filters>) => {
@@ -133,6 +136,7 @@ export function AdminNotificationsPage() {
 
   const list = useQuery({
     queryKey: ["admin", "notifications", filters, page, pageSize],
+    enabled: recipientValid,
     queryFn: () =>
       listAdminNotifications({
         recipient_user_id: parseRecipient(filters.recipient),
@@ -144,7 +148,7 @@ export function AdminNotificationsPage() {
         page,
         page_size: pageSize,
       }),
-    placeholderData: (prev) => prev,
+    placeholderData: recipientValid ? (prev) => prev : undefined,
   });
 
   const stats = useQuery({
@@ -186,13 +190,15 @@ export function AdminNotificationsPage() {
   const kindLabels = fact?.kind_labels ?? {};
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
+      <PageHeader title="通知通道" />
       <div className="flex flex-wrap items-center gap-2">
         <Input
           className="h-8 w-28"
-          inputMode="numeric"
+          autoCapitalize="none"
           value={filters.recipient}
-          placeholder="收件人 ID"
+          placeholder="收件人 UUID"
+          aria-invalid={!recipientValid}
           aria-label="收件人 ID"
           onChange={(event) => update({ recipient: event.target.value })}
         />
@@ -276,7 +282,7 @@ export function AdminNotificationsPage() {
 
       <div className="grid gap-3 md:grid-cols-3">
         <Card>
-          <CardHeader className="pb-2">
+          <CardHeader>
             <CardTitle className="text-sm">通知</CardTitle>
           </CardHeader>
           <CardContent className="flex items-end gap-6">
@@ -296,7 +302,7 @@ export function AdminNotificationsPage() {
         </Card>
 
         <Card>
-          <CardHeader className="pb-2">
+          <CardHeader>
             <CardTitle className="text-sm">按类型</CardTitle>
           </CardHeader>
           <CardContent className="space-y-1">
@@ -316,7 +322,7 @@ export function AdminNotificationsPage() {
         </Card>
 
         <Card>
-          <CardHeader className="pb-2">
+          <CardHeader>
             <CardTitle className="text-sm">按级别</CardTitle>
           </CardHeader>
           <CardContent className="space-y-1">
@@ -337,11 +343,11 @@ export function AdminNotificationsPage() {
       </div>
 
       <Card>
-        <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
+        <CardHeaderRow>
           <CardTitle className="text-sm">
             通道
             {channels.data ? (
-              <span className="ml-1.5 font-normal text-muted-foreground num">
+              <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
                 {channels.data.channels.filter((channel) => channel.enabled).length}/
                 {channels.data.channels.length}
               </span>
@@ -350,7 +356,7 @@ export function AdminNotificationsPage() {
           {notice ? (
             <span className="text-xs text-muted-foreground">{notice}</span>
           ) : null}
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent className="divide-y">
           {channels.isLoading ? (
             <TableSkeleton rows={4} />
@@ -368,11 +374,11 @@ export function AdminNotificationsPage() {
       </Card>
 
       <Card>
-        <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
+        <CardHeaderRow>
           <CardTitle className="text-sm">
             通知
             {list.data ? (
-              <span className="ml-1.5 font-normal text-muted-foreground num">
+              <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
                 {list.data.total}
               </span>
             ) : null}
@@ -402,8 +408,8 @@ export function AdminNotificationsPage() {
               发送测试通知
             </Button>
           </div>
-        </CardHeader>
-        <CardContent className="p-0">
+        </CardHeaderRow>
+        <CardContent><div className="-mx-4 -mb-4">
           {list.isLoading ? (
             <div className="p-4">
               <TableSkeleton rows={8} />
@@ -492,7 +498,7 @@ export function AdminNotificationsPage() {
             }}
             pageSizeOptions={[20, 50, 100]}
           />
-        </CardContent>
+        </div></CardContent>
       </Card>
 
       <Sheet open={selected !== null} onOpenChange={(open) => !open && setSelected(null)}>
@@ -578,9 +584,10 @@ export function AdminNotificationsPage() {
           </DialogHeader>
           <div className="space-y-3">
             <Input
-              inputMode="numeric"
+              autoCapitalize="none"
               value={testRecipient}
-              placeholder="收件人 ID（默认自己）"
+              placeholder="收件人 UUID（默认自己）"
+              aria-invalid={!testRecipientValid}
               aria-label="收件人 ID"
               onChange={(event) => setTestRecipient(event.target.value)}
             />
@@ -597,12 +604,13 @@ export function AdminNotificationsPage() {
               ))}
             </div>
           </div>
+          {!testRecipientValid ? <p className="text-sm text-destructive">请输入完整的收件人 UUID。</p> : null}
           {testError ? <p className="text-sm text-destructive">{testError}</p> : null}
           <DialogFooter>
             <Button variant="outline" onClick={() => setTestOpen(false)}>
               取消
             </Button>
-            <Button disabled={send.isPending} onClick={() => send.mutate()}>
+            <Button disabled={send.isPending || !testRecipientValid} onClick={() => send.mutate()}>
               {send.isPending ? "发送中…" : "发送"}
             </Button>
           </DialogFooter>

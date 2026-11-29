@@ -764,15 +764,17 @@ class StockFlowRow:
 
 @dataclass(frozen=True, slots=True)
 class FlowTick:
-    """一只个股在某一拍的资金流三件事（盘中 `ulist` f62 / f6 / f3）。
+    """一只个股在某一拍的资金流四件事（盘中 `ulist` f62 / f6 / f3 / f2）。
 
     `f62` 是**当日累计**主力净额（不是瞬时增量），`f6` 是当日累计成交额，`f3` 是涨跌幅
-    （ratio）。三个字段都可能单独缺失：缺就留 `None`，聚合时不计入（缺数据不当 0）。
+    （ratio），`f2` 是现价。四个字段都可能单独缺失：缺就留 `None`，聚合时不计入
+    （缺数据不当 0）。
     """
 
     main_net: AMOUNT | None = None
     amount: AMOUNT | None = None
     change_pct: RATIO | None = None
+    price: PRICE | None = None
 
 
 #: 两融余额按「元」口径的量级下限：单日全市场两融余额是万亿量级（≈2e12），

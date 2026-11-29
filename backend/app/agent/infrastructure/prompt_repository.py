@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 import sqlalchemy as sa
 from sqlalchemy import BigInteger, Column, DateTime, Table, func, select
@@ -12,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.domain.prompt import PromptSnapshot
 from app.agent.infrastructure.models import RunPrompt
+from app.shared.audit.store import audit_where
 from app.shared.events.infrastructure.models import RunRecord
 from app.shared.infra.models import AuditLog
 
@@ -57,20 +59,13 @@ class SqlPromptStore:
             "session": snapshot.session,
             "system_channel": snapshot.system_channel,
             "system_chars": snapshot.system_chars,
+            "context_session_id": snapshot.context_session_id,
             "reported_at": snapshot.reported_at,
         }
         statement = (
             pg_insert(RunPrompt)
             .values(**values)
-            # 用 `index_elements` 而不是 `constraint="uq_run_prompt_turn"`：迁移
-            # `20261234_prompt01` 建的是**唯一索引**（`op.create_index(..., unique=True)`），
-            # 而 `ON CONFLICT ON CONSTRAINT` 只认 `pg_constraint` 里的真约束——库里
-            # `pg_constraint` 只有 `pk_run_prompt`，于是每次上报都
-            # `constraint "uq_run_prompt_turn" for table "run_prompt" does not exist` → 500。
-            # 按列推断在「唯一索引」和「唯一约束」两种形态下都能用，故这里不依赖名字。
-            .on_conflict_do_nothing(
-                index_elements=["agent_id", "session_id", "variant", "attempt"]
-            )
+            .on_conflict_do_nothing()
             .returning(RunPrompt.id)
         )
         created_id = (await self.session.execute(statement)).scalar_one_or_none()
@@ -81,6 +76,7 @@ class SqlPromptStore:
             select(RunPrompt.id).where(
                 RunPrompt.agent_id == snapshot.agent_id,
                 RunPrompt.session_id == snapshot.session_id,
+                RunPrompt.run_id == snapshot.run_id,
                 RunPrompt.variant == snapshot.variant,
                 RunPrompt.attempt == snapshot.attempt,
             )
@@ -103,7 +99,7 @@ class SqlPromptReader:
 
     async def list_for_agent(
         self,
-        agent_id: int,
+        agent_id: UUID,
         *,
         page: int,
         page_size: int,
@@ -146,7 +142,7 @@ class SqlPromptReader:
 
     async def runs_for_agent(
         self,
-        agent_id: int,
+        agent_id: UUID,
         *,
         page: int,
         page_size: int,
@@ -177,7 +173,7 @@ class SqlPromptReader:
         return rows, total
 
     async def prompts_for_sessions(
-        self, agent_id: int, session_ids: list[str]
+        self, agent_id: UUID, session_ids: list[str]
     ) -> list[RunPrompt]:
         """一次取回这一页所有会话的 prompt 行（避免 N+1）。"""
         if not session_ids:
@@ -190,15 +186,14 @@ class SqlPromptReader:
 
     async def command_audits(
         self,
-        agent_id: int,
+        agent_id: UUID,
         *,
         since: datetime | None = None,
         until: datetime | None = None,
     ) -> list[AuditLog]:
         """`/new` `/resume` 审计：时间线的「人什么时候切了会话」。"""
         filters = [
-            AuditLog.subject_type == "agent",
-            AuditLog.subject_id == str(agent_id),
+            audit_where(subject_type="agent", subject_id=str(agent_id)),
             AuditLog.action.in_(("chat.command.new", "chat.command.resume")),
         ]
         if since is not None:
@@ -208,7 +203,7 @@ class SqlPromptReader:
         statement = select(AuditLog).where(*filters).order_by(AuditLog.created_at.asc())
         return list((await self.session.execute(statement)).scalars())
 
-    async def listener_state(self, agent_id: int) -> tuple[str, list[str]]:
+    async def listener_state(self, agent_id: UUID) -> tuple[str, list[str]]:
         """最近一次心跳自报的 listener 版本与能力（判断「旧版没上报」还是「上报失败」）。"""
         statement = (
             select(_BRIDGE_CHANNEL.c.listener_version, _BRIDGE_CHANNEL.c.capabilities)

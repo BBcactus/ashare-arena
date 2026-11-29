@@ -22,6 +22,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
+from uuid import UUID
 
 from app.trading.domain.models import LedgerType, money
 
@@ -56,7 +57,7 @@ def net_flow_of(entries: Iterable[tuple[str, Decimal]]) -> Decimal:
 class EquityDaily:
     """一天一行快照（写入模型）。`net_flow` 正=流入、负=流出（见模块文档）。"""
 
-    account_id: int
+    account_id: UUID
     trade_date: date
     equity_close: Decimal
     cash_close: Decimal

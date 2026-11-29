@@ -1,0 +1,11 @@
+﻿{
+  "id": "c5ef3ded-916c-4962-b56f-bf40fa9dc9c0",
+  "ok": true,
+  "result": {
+    "result": "[{\"title\":\"用户管理\",\"font\":\"16px\",\"weight\":\"600\",\"x\":240,\"y\":76,\"header\":\"flex flex-wrap items-center justify-between gap-2 min-h-8\",\"root\":\"space-y-4\",\"space\":\"16px\",\"headerWidth\":512,\"overflow\":false}]",
+    "origin": "http://127.0.0.1:5188/admin/users"
+  },
+  "_meta": {
+    "runtimeId": "1c3bec69-8c44-4eb8-9a78-8307e966fb24"
+  }
+}

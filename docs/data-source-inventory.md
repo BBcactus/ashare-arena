@@ -2,7 +2,7 @@
 title: 数据源清单
 aliases: [Data Source Inventory, 数据源]
 status: stable
-updated: 2026-11-19
+updated: 2026-11-27
 tags: [doc/reference, domain/marketdata]
 code_anchor: [backend/app/marketdata]
 ---
@@ -45,7 +45,7 @@ code_anchor: [backend/app/marketdata]
 | 源 | 接口 | 状态 | 作用 |
 |---|---|---|---|
 | 财联社电报 | `cls.cn/v1/roll/get_roll_list` | 已接入（主源） | A 股最快，**唯一带题材标签**（`subjects`，栏目名需过滤），`sign=md5(sha1(...))` 公开算法，`rn` 上限 50 不翻页 |
-| 华尔街见闻全球 | `api-one.wallstcn.com/apiv1/content/lives` | 已接入 | 海外/宏观，`score>=2` 标重要；无 A 股题材（sectors 常空） |
+| 华尔街见闻全球 | `api-one-wscn.awtmt.com/apiv1/content/lives`（旧域 `api-one.wallstcn.com` 已退役，保留作兜底） | 已接入 | 海外/宏观，`score>=2` 标重要；无 A 股题材（sectors 常空） |
 | 同花顺 7×24 | `news.10jqka.com.cn/tapp/news/push/stock` | 已接入 | 国内公司新闻，`tags` 当题材、`stock` 当股票 |
 | 东财快讯 102/103 | `newsapi.eastmoney.com/kuaixun/v1/getlist_102_ajaxResult_50_{page}_.html` | 兜底 | 无题材/级别字段，响应前缀 `var ajaxResult=` |
 | 金十 | `flash-api.jin10.com/get_flash_list` | **502 不可用** | 别接 |
@@ -126,6 +126,9 @@ code_anchor: [backend/app/marketdata]
 16. **池子字段刷新必须用 `excluded`**：`insert ... on conflict do update set_={col: table.c[col]}` 是「保持旧值」的空操作，只有 `stmt.excluded[col]` 才会用本次抓到的值（曾导致涨停池的 `name/封单` 一直是 NULL）。
 17. **asyncpg 单语句参数上限 32767**：批量入库按 1000 行分批，否则 `InterfaceError: the number of query arguments cannot exceed 32767`。
 18. **同一个 `f84`/`f85` 在不同端点上是两个东西**：`stock/get`（单只）里 `f84`=总股本、`f85`=流通股本；而 `clist/get`（列表）里 `f84`=小单净流入、`f85`=小单净占比——**列表里根本没有股本字段**。全市场流通股本只能用 `clist` 的 `f21`（流通市值）÷ `f2`（最新价）推：实测 `000001` 238,689,925,389.3 / 12.3 = 19,405,684,991，与 `stock/get` 的 `f85` 逐位一致；`688981` 得到的 2,000,593,909 是**科创板 A 股流通股本**（不是总股本）。停牌/无价时 `f2` 返回 `"-"`，此时整条丢弃、库里保持 NULL（不填 0）。
+19. **三池（`getTopic{ZT,ZB,DT}Pool`）按 `pagesize` 截断、不报错**：上游返回体里的 `tc` 是当日总条数，`pool` 只是本页。2026-11-27 实测 `pagesize=300` 时 `tc=419` 只回 300 条，采集原样落库，页面就显示「涨停 300 家」（实际 400+）。必须按 `Pageindex`（**0 起**）翻页取到 `len >= tc` 或空页为止（`eastmoney.py` 的 `_fetch_pool_items`，`POOL_PAGE_SIZE=500`）；盘中列表会整体后移，跨页要按代码去重。
+
+20. **华尔街见闻换了 API 域**：2026-11-27 实测旧域 `api-one.wallstcn.com` 已从公共 DNS 摘除（阿里 DNS 返回 NXDOMAIN、TLS 握手直接断、HTTP 明文返回空），官方站点现用 `*-wscn.awtmt.com` 一族（`api-ddc-wscn` 行情 / `wpimg-wscn` 图片 / `api-one-wscn` 快讯）。现用 `api-one-wscn.awtmt.com/apiv1/content/lives` 实测 HTTP 200，`data.items` 字段与旧解析器逐一对应（`id/title/content_text/display_time/highlight_title/score/related_themes/tags/symbols`）。`WscnNewsAdapter` 按 `WSCN_NEWS_URLS` 顺序各试一次（多域时不重试，换域不是瞬时抖动），全失败才记 `news:fetch_failed:wscn`。
 
 ### 采集入库（Sync）
 

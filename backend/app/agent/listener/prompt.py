@@ -1,23 +1,48 @@
-"""四段 prompt 构造（`docs/agent-listener.md` §5）。
+"""唤醒 prompt 构造（`docs/agent-listener.md` §5、`docs/design/system-prompt-composition.md`）。
 
-固定四段，顺序不变——agent 每次被唤醒看到的结构一致，才不会「每次重新理解自己」：
+**system 段 11 个，session 内一次组装、之后逐字节不变**（item 273 S1）：
 
-1. **你是谁**：身份 + mandate 边界
-2. **现在什么情况**：唤醒来源、事件、时点、当次授权（full / held）
-3. **你能用什么工具**：MCP 工具 + held 的限制（写进 prompt，让 agent 自己别越界）
-4. **上次你留了什么**：desk（thesis / open questions）+ 最近笔记（有字符上限，超限折叠最老的笔记）
+1. **平台**：虚拟盘、撮合节奏、交易时段、数据以工具为准
+2. **你是谁**：身份骨架 + 权限口径，**不含** brief / mandate / 授权
+3. **你的 owner 与账户**：owner 显示名、账户数、本金池（实时数字仍走工具）
+4. **比赛**（条件段）：每场规则快照 `contest.prompt_text`；没参赛时整段不出现
+5. **角色设定**：brief / 风格 / 持有周期 / 打法约束（mandate 已移到「当前配置」）
+6. **这一轮怎么打**：按事件类取 `EVENT_PLAYBOOKS` 模板一次给全，不按轮次变
+7. **你能做什么**：能力清单（交易 / 本机 / 出网）+ 技能包入口
+8. **你能用什么工具**：MCP 工具名与返回结构（**不写授权**，授权在动态段）
+9. **你的订阅**：订阅模式 / 过滤 / 优先级快照
+10. **当前配置**：角色 / 打法 / mandate / 额度 / 自动执行 / 盯盘
+11. **收尾**：`wake_done` 契约
 
-再加一段 **owner 的持久指令**（`notes.md`），由 owner 维护、run 不改。
+动态段（`DYNAMIC_SECTION_KEYS`）跟用户消息走：`situation` / `owner_notes` / 续用轮的
+`delta`，以及 S2/S3 才落地的 `market_stream` / `event_delta` / `config_delta` /
+`capital_delta`（本片不渲染）。
+
+**为什么 system 必须冻结**（`docs/design/system-prompt-composition.md` §4.1）：system 段一旦
+逐字节变化，客户端会话里的前缀缓存整段作废，还要换新会话重发上下文（改一次角色约
+18 万 token）。所以会话重建判据不再是「system 文本哈希」，而是 `rebuild_fingerprint`
+（配置口径 + `competition_signature`）：只影响文案的变更（role brief / playbook /
+订阅 / 盯盘数）按设计走 `agent.config_changed` 通知，不重建会话（S2a 落地）。
+
+**记忆与最近事件不再注入**（`docs/design/agent-context-management.md` §4 O1）：desk / 笔记 /
+事件内容会随时间变，每轮全量重发既占上下文又让新会话更贵。agent 需要时用 `desk_get` /
+`note_list` / `event_list` 自己拉；prompt 只留一句计数 + 入口。
 """
+
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.agent.listener.market_bulletin import batch_lines, market_lines
+from app.shared.events.domain.config_diff import CONFIG_FIELDS
 from app.shared.kernel.capabilities import CAP_ALL, can_trade
+from app.shared.kernel.trading_rules import MARKET_LABELS, Board
 
 logger = logging.getLogger(__name__)
 
@@ -43,59 +68,186 @@ SOURCE_LABELS: dict[str, str] = {
     "api": "人工经 API 发布",
 }
 
-#: 四段之外的收尾指令（每次都要求，否则唤醒没有闭环）
-def _recent(
-    events: list[dict[str, Any]], limit: int = 10, *, folded: int = 0, label: str = ""
-) -> str:
-    """一次性事件洪峰（如一轮 28 只涨停）只唤醒一次，这里把这一批补齐。
+#: 平台段（system 首段，`docs/design/system-prompt-composition.md` §3.1）：只写「这个场子
+#: 是什么、什么时候能交易、数据口径」，不写涨跌停比例 / mandate 数字 / 工具数量 / 当前
+#: 资金持仓——那些在别的段或用工具查。这一段必须**跨 agent 逐字节相同**，才能共享前缀。
+PLATFORM_SECTION = """\
+## 平台：A股模拟盘竞技场
 
-    `folded > 0` 表示这轮为了压 100k 预算把更早的事件也折掉了：此时用预算标记替代
-    「还有 N 条去查全量」的提示（两者说的是同一件事，不该同时出现）。
-    """
-    lines = ["## 最近事件（倒序，最新在前）", ""]
-    for event in events[:limit]:
-        subject = event.get("subject_id") or ""
-        payload = event.get("payload") or {}
-        detail = payload.get("name") or payload.get("sector_name") or ""
-        stamp = str(event.get("as_of") or event.get("created_at") or "")[:19]
-        lines.append(
-            f"- [{stamp}] {event.get('type')} · {subject} {detail}".rstrip()
-        )
-    if folded:
-        lines.append(PROMPT_FOLDED_EVENTS.format(label=label, count=folded))
-    elif len(events) > limit:
-        lines.append(f"- …… 还有 {len(events) - limit} 条，用 `event_list` 工具查全量")
-    return "\n".join(lines)
+- 虚拟资金的模拟盘：委托按盘口价成交，撮合每 3 秒扫一次队列，不是实时成交。
+- 交易时段对齐真实 A 股：09:15–09:25 与 14:57–15:00 集合竞价，09:30–11:30 与 13:00–14:57 连续竞价；其余时间不能下单。
+- 你的每一次下单都受 mandate 与当次授权约束，越权会被风控直接拒单。
+- 行情、账户、成交都以工具返回为准；拿不到数据看 `gap`，不要当 0，也不要凭记忆推算。"""
 
-
+#: 收尾指令（每次唤醒都要求，否则唤醒没有闭环）
 CLOSING_RULES = """\
 ## 收尾（必须）
 
 做完任何事（包括决定什么都不做）后，**必须**调一次 `wake_done`：
 - `outcome=acted`：真的做了（写 note / 排 agenda / 建或改 plan / 下单）
-- `outcome=noop`：看了一圈没有值得动的
+- `outcome=noop`：看了一圈没有值得动的（这就是静默 silent——是常态，不是异常）
 - `outcome=blocked`：被权限或数据缺失挡住（说明卡在哪）
+
+**收尾前补两件闭环**：
+- 处理了到点的议程（`agenda_list` 里 `status=due`）就先 `note_add` 落结论，再 `agenda_done`
+  带上 `result_note_id`——只标 `done` 不挂结论，下一轮还得重查一遍。
+- 有值得留档的结论 / 报告（复盘、专题、风险清单），调 `output_write` 存一份产出：
+  消息会被刷走，产出留在你的档案里。
 
 **增量原则（开口前先判断）**：
 - 只有出现**新东西**才写消息：新发现 / 新动作 / 状态变化 / 被证伪的判断。
 - **没有新东西就不发消息**：直接 `wake_done outcome=noop`，不要写「核对完毕，持仓 0 只，
   委托全部终结」这类复述——不发消息不影响记账，硬写只会稀释你的输出。
+- **`outcome=noop` 的轮次正文一律不展示**：控制台只认「有结论才开口」，所以不要在正文里
+  写「判断」「核对」「本轮 noop」这类解释——直接调 `wake_done outcome=noop` 结束。要留档的
+  理由写进 `note_add` / `output_write`，那里不会丢。
 - 真要写就**只写增量**：「上次你留了什么」那段里已经写过的判断、持仓、盯的标的不要重抄，
   交代延续就一句「不变」；也不要把持仓/委托表格在消息里再排一遍。
 
+**行情流可以静默**：
+- 收到实时行情流（`market_stream`）或主动看盘时，如果只是价格在波动、没有越过你的判据，
+  就直接 `wake_done outcome=noop` 静默收尾，别把「看了几眼」写成消息。
+- 事件类唤醒（human / risk / trading / contest / system）不适用：那些必须给出判断，
+  哪怕结论是「无需动作」。
+
 连续空转会被平台降频，所以 `noop` 也要如实写，不要硬凑动作。
 """
+
+#: 按事件类的打法模板（item 273 起属 system 段；`docs/design/system-prompt-composition.md`）。
+#:
+#: 为什么按事件类而不是按角色写：同一类唤醒逐轮重复，模板逐字节相同才可能命中前缀
+#: 缓存；按角色写会把「同一个 agent 的同一类唤醒」拆成多份前缀。键是 `event_type`
+#: 本身（精确匹配）或 `域.*`（按前缀匹配，见 `playbook_key`），角色可以在
+#: `prompt_profile.playbooks` 里覆盖同名键。
+#:
+#: 写法约束：只写「这一轮先做什么、判断顺序、什么时候可以什么都不做」，不写权限口径与
+#: 额度（那些在必稳段与 situation 里），也不要出现角色设定块的中文标签——空角色档位
+#: 下整段必须干净（`tests/test_listener_prompt.py::test_prompt_skips_empty_role_description`）。
+EVENT_PLAYBOOKS: dict[str, str] = {
+    "human.directive": (
+        "owner 在跟你说话：先回答他问的那件事，再决定要不要动仓位。\n"
+        "- 先用读工具把事实查清楚（行情 / 持仓 / 委托 / 账户），别凭上一轮的记忆回答。\n"
+        "- 问题与动作无关时可以只回答不动手；做完用 `wake_done` 记下结论。"
+    ),
+    "market.watch_hit": (
+        "你订阅的标的触发了异动：这是「去看一眼」的信号，不是「必须交易」的指令。\n"
+        "- 先确认是哪个标的、哪条阈值触发，再看现在盘口是否仍然成立。\n"
+        "- 成立就按计划处理；不成立就在 note 里记一笔「假信号」并写明原因。\n"
+        "- 无操作就静默收尾：`wake_done outcome=noop`，不要为了回应这次唤醒硬造一条消息。"
+    ),
+    "agent.config_changed": (
+        "配置变了：平台改了你的角色 / 打法 / 订阅 / 额度中的一项或几项。\n"
+        "- 以 `config_delta` 那条为最新值；system 里的是旧快照，不要拿旧数字推算仓位与额度。\n"
+        "- 权限 / 额度类变更平台已生效，按新配置继续；觉得这次变更不该发生时，"
+        "用 `note_add` 记一笔并提醒 owner，不要自行改回。"
+    ),
+    "trading.capital_changed": (
+        "钱变了：账户入金 / 转出 / 报名费 / 奖金 / 退款 / 归档。钱变了不代表要动仓。\n"
+        "- 先用 `account_query` / `position_query` 核对真实的总额与可用，再决定要不要动作。\n"
+        "- 写着「已归档」「已结束」的账户不要再下单；名次只是结算快照，不是实时排名。"
+    ),
+    "agent.proactive_glance": (
+        "这是你主动排的看盘，没有外部事件驱动。\n"
+        "- 只看几件事：持仓风险、自选异动、指数与涨跌家数；看不到变化就直接收尾。\n"
+        "- 没有新东西不要写消息；真要写只写增量。\n"
+        "- 无操作就静默收尾：`wake_done outcome=noop` 就是「这轮没什么可说的」，不是异常。"
+    ),
+    "risk.*": (
+        "风控在提醒你：先把当前风险状态查清楚，再决定动不动。\n"
+        "- 看持仓、当日盈亏与已触发的限制，确认这件事的影响范围。\n"
+        "- 触及硬线的按已有边界处理；只是提醒的写进 note / 改 plan，不要自行砍仓。"
+    ),
+    "trading.*": (
+        "成交通知不是新判断：订单状态变了，计划不一定变。\n"
+        "- 核对成交价、成交量与剩余委托，更新持仓与可用资金的心算。\n"
+        "- 符合原计划就只记一笔；偏离计划的（滑点、部分成交）再决定改 plan 或撤余单。"
+    ),
+    "competition.*": (
+        "赛事状态变了：先确认这件事对你的赛程意味着什么。\n"
+        "- 看名次、规则与截止时间，再看自己的持仓是否还符合赛制。\n"
+        "- 赛制与既有边界冲突时以边界为准；不确定就写结论，不硬凑交易。"
+    ),
+    "schedule.*": (
+        "定时节律唤醒：这是你自己排的检查点，没有外部事件。\n"
+        "- 按这个时间点该做的事走（盘前定调 / 盘中巡检 / 盘后复盘），做完排下一次唤醒。\n"
+        "- 该时点没有值得动的，直接收尾。"
+    ),
+    "default": (
+        "按你的角色与计划处理这一轮：先看事实（读工具），再判断要不要动作。\n"
+        "- 没有新信息就不动作；有动作就按既有边界来。"
+    ),
+}
+
+#: 打法模板段的标题（不带编号：不动「一、二、三、四」的既有编号）。
+EVENT_PLAYBOOK_TITLE = "## 这一轮怎么打"
+
+#: 角色设定段的标题（system 段，延续「你是谁」的正文，所以不带 `##` 编号）。
+ROLE_SECTION_TITLE = "**角色设定**"
 
 #: 交接摘要的标题（`acp/session_reuse.py` 的 `build_handoff_summary` 首行）。
 #: 单独导出是因为 daemon 把摘要作为一段 append 进 sections 时要用它当 title。
 HANDOFF_TITLE = "## 交接摘要（上一会话已轮换，你是接手的新会话）"
 
-#: 走 system 提示词通道的**静态段**（跨唤醒不变）：身份、工具清单、收尾契约。
-#: 其余段（situation / memory / recent / owner_notes / handoff）是动态段，留在用户消息里。
-STATIC_SECTION_KEYS: frozenset[str] = frozenset({"who", "tools", "closing"})
+#: system 段的键与注入顺序（`docs/design/system-prompt-composition.md` §2.1）。
+#: 这 11 段全部进 system 通道、session 内一次组装后逐字节不变；`competition` 是条件段
+#: （没参赛时整段不出现，也不留标题）。
+PROMPT_SECTION_KEYS: tuple[str, ...] = (
+    "platform",
+    "who",
+    "owner",
+    "competition",
+    "role",
+    "playbook",
+    "capabilities",
+    "tools",
+    "subscriptions",
+    "config",
+    "closing",
+)
+
+#: 跟用户消息走的动态段（S2/S3 才落地的四个块也在列，本片只渲染 situation / owner_notes；
+#: `handoff` 只出现在轮换轮，由 `split_prompt` 追加）。
+DYNAMIC_SECTION_KEYS: tuple[str, ...] = (
+    "situation",
+    "memory",
+    "market_stream",
+    "event_delta",
+    "config_delta",
+    "capital_delta",
+    "owner_notes",
+    "handoff",
+)
+
+#: 全部段键（含「这一轮」的拼接顺序）。`sections` 只认这里面的名字，白名单防 typo 静默失效。
+ALL_SECTION_KEYS: tuple[str, ...] = PROMPT_SECTION_KEYS + DYNAMIC_SECTION_KEYS
+
+#: 走 system 提示词通道的**静态段**：system 全段一次组装冻结，之后只有 `rebuild_key`
+#: 变化才重建会话。这 11 个键在任何角色档位下都强制保留（权限口径与收尾契约是运行必需）。
+STATIC_SECTION_KEYS: frozenset[str] = frozenset(PROMPT_SECTION_KEYS)
+
+#: 角色档位关不掉的段（`prompt_profile.sections` 里给了也会被放回）。
+REQUIRED_SECTION_KEYS: frozenset[str] = STATIC_SECTION_KEYS | {"memory"}
+
+#: 角色设定 + 打法模板的字符上限（`prompt_profile.max_chars` 的默认值）。4000 是
+#: **上限不是目标**：正常角色 brief 约 1k 字，只有把五个 brief 区块都写满才可能触顶。
+#: 两段现在都进 system，但因为条件段/长 brief 会让 system 超过 `STATIC_PROMPT_MAX_CHARS`
+#: 而退回 inline，这里仍按角色档位收口（改 max_chars 会改 rebuild_key，见 §5.2）。
+DEFAULT_PROMPT_MAX_CHARS_HALF_STABLE = 4000
+
+#: 角色档位默认值（`/agent/me` 下发；DB 里还没有这一列，S1 只落默认形状）。
+DEFAULT_PROMPT_PROFILE: dict[str, Any] = {
+    "sections": list(ALL_SECTION_KEYS),
+    "max_chars": DEFAULT_PROMPT_MAX_CHARS_HALF_STABLE,
+    "playbooks": {},
+    "lite": {},
+}
+
+#: 角色档位被上限截断时补的标记（让 agent 知道「不是没有，是被截了」）。
+ROLE_TRUNCATED_MARK = "……（已按角色档位 max_chars={label} 截断角色设定）"
+PLAYBOOK_TRUNCATED_MARK = "……（已按角色档位 max_chars={label} 截断打法模板）"
 
 #: static 段长度上限：超了说明有人往「不变」的段里塞了动态内容，本轮退回 inline。
-STATIC_PROMPT_MAX_CHARS = 20_000
+STATIC_PROMPT_MAX_CHARS = 100_000
 
 #: system 通道开关（`docs/prompt-management.md`）：
 #: - `auto`（默认）：客户端有能力就走 system 通道，没有就 inline；
@@ -122,6 +274,78 @@ def static_fingerprint(static_text: str) -> str:
     混着发会让 agent 看到两套契约——所以指纹变了就换一个新会话，重新注入一次。
     """
     return hashlib.sha256(static_text.encode("utf-8")).hexdigest()[:12]
+
+
+#: rebuild_key 的算法版本：改了 payload 结构或段的语义就 +1，让存量会话重建一次。
+PROMPT_BUILD_VERSION = 2
+
+
+def rebuild_fingerprint(me: Mapping[str, Any], competition_sig: str) -> str:
+    """会话重建指纹（`docs/design/system-prompt-composition.md` §5.2）。
+
+    只哈希「会改变 system 段或权限口径」的字段：role / role_kind / trading_enabled /
+    capabilities / mandate / local_tools_allowed / allow_web / owner_user_id /
+    competition / prompt_profile.sections / max_chars。角色说明与打法也参与计算，
+    以便控制台调整角色后，下一轮重新注入配置。订阅与盯盘数走增量通知。
+
+    旧记录存的是静态文本哈希（键 `"sh"`），与新指纹算法不同，读出来必然不一致 →
+    首次唤醒重建一次会话。一次性成本，好过让旧会话带着过期契约继续跑。
+    """
+    profile = me.get("prompt_profile")
+    profile_map: Mapping[str, Any] = profile if isinstance(profile, Mapping) else {}
+    sections = profile_map.get("sections")
+    if not isinstance(sections, Sequence) or isinstance(sections, str):
+        section_keys = list(ALL_SECTION_KEYS)
+    else:
+        section_keys = [str(item) for item in sections]
+    payload = {
+        "v": PROMPT_BUILD_VERSION,
+        "role": str(me.get("role") or ""),
+        "role_description": {
+            "brief": me.get("brief") or {},
+            "style": me.get("style") or "",
+            "horizon": me.get("horizon") or "",
+            "allowed_playbooks": me.get("allowed_playbooks") or [],
+            "forbidden": me.get("forbidden") or [],
+        },
+        "playbooks": {
+            "main": me.get("playbook") or {},
+            "additional": me.get("additional_playbooks") or [],
+        },
+        "role_kind": str(me.get("role_kind") or ""),
+        "trading_enabled": me.get("trading_enabled") is not False,
+        "capabilities": sorted(str(item) for item in (me.get("capabilities") or [])),
+        "mandate": me.get("mandate") or {},
+        "local_tools_allowed": me.get("local_tools_allowed", True) is not False,
+        "allow_web": me.get("allow_web", False) is True,
+        "owner_user_id": me.get("owner_user_id"),
+        "competition": competition_sig,
+        "sections": sorted(section_keys),
+        "max_chars": profile_map.get("max_chars"),
+    }
+    text = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+@dataclass(frozen=True, slots=True)
+class SystemPromptState:
+    """静态段通道定下来的那一刻，传输层能提供的会话事实（item 243 S1b）。
+
+    `SystemPromptSink` 的入参。通道要等 `session/new` / `session/load` 回来才知道，
+    而「本轮实际用了哪个 CLI 会话」也在同一时刻才确定——两件事一起回传，审计才能把
+    这一轮的 prompt 快照挂到具体的客户端会话上（`run_prompt.context_session_id`）。
+
+    - `channel`：`SYSTEM_CHANNEL_*`，本轮 static 段走的通道；
+    - `context_session_id`：本轮**实际使用**的客户端会话号（ACP = `session/new`
+      返回或 `session/load` 成功的 id；CLI = 本轮 `--resume` 的会话号）。空串 =
+      本轮既没新建也没续用会话，**上报时落 NULL，不要编一个**；
+    - `load_failed`：`session/load` 失败、本轮已退回 `session/new` 全量注入
+      （留给「回退率」用；CLI 传输恒为 False）。
+    """
+
+    channel: str
+    context_session_id: str = ""
+    load_failed: bool = False
 
 
 class PromptSystemUnavailable(RuntimeError):
@@ -185,18 +409,19 @@ class PromptSection:
     title: str
     source: str
     text: str
-    #: 这段内容是否被 listener 的预算裁剪动过（memory / recent / tools 可能被裁：
-    #: 见 `_trim_prompt_sections`）；分段上报照它展示「这段被折叠过」。
+    #: 这段内容是否被 listener 的预算裁剪动过（只有 tools 可能被裁：见
+    #: `_trim_prompt_sections`）；分段上报照它展示「这段被折叠过」。
     truncated: bool = False
 
 
 #: 段来源枚举（后台按来源解释「这段为什么长这样」）
 SECTION_SOURCES: dict[str, str] = {
-    "agent.me": "agent 身份与 mandate",
+    "agent.me": "agent 身份 / 角色设定 / mandate / 配置",
+    "agent.environment": "owner / 账户 / 本金池 / 订阅快照（组装 system 时取）",
+    "contest.snapshot": "比赛规则快照（contest.prompt_text）",
     "wake.claim": "本轮唤醒事实（来源/事件/时权）",
     "static.prompt": "listener 内置静态文案",
-    "desk+note": "agent 自己维护的桌面与最近笔记",
-    "event.recent": "本轮之前最近 10 条事件",
+    "playbook": "listener 内置事件打法模板（角色可覆盖）",
     "owner.notes": "owner 维护的持久指令",
     "session.handoff": "上一会话的交接摘要（轮换轮才有）",
 }
@@ -212,9 +437,7 @@ def render(sections: list[PromptSection]) -> str:
     return "\n\n".join(section.text for section in sections) + "\n"
 
 
-def section_spans(
-    sections: list[PromptSection], content: str
-) -> list[dict[str, Any]]:
+def section_spans(sections: list[PromptSection], content: str) -> list[dict[str, Any]]:
     """按出现顺序算出每段在 content 里的 `[start, end)`，供上报侧存区间。
 
     用 `find(text, cursor)` 而不是「上一段 end + 2」：轮换轮的 handoff 段与上一段之间
@@ -246,13 +469,15 @@ def section_spans(
 class WakeContext:
     """一次唤醒的输入事实（全部来自服务端，Listener 不加工业务）。"""
 
-    agent_id: int
+    agent_id: str
     agent_name: str
     session_id: str
+    registered_tools: dict[str, str] | None = None
     origin: str = ""
     access: str = "held"
     event_type: str = ""
     event_payload: dict[str, Any] = field(default_factory=dict)
+    event_receipts: bool = False
     mandate: dict[str, Any] = field(default_factory=dict)
     #: 平台唤醒会话每日自主下单上限（`agent.max_held_orders_per_day`；None=不知道，不写进 prompt）
     max_held_orders_per_day: int | None = None
@@ -263,6 +488,121 @@ class WakeContext:
     trading_enabled: bool = True
     capabilities: tuple[str, ...] = (CAP_ALL,)
     output_contract: dict[str, Any] = field(default_factory=dict)
+    #: 本机本地工具总闸（item 242）：服务端 `/agent/me` 的 `local_tools_allowed`。
+    #: 默认 True = 放行；老服务端不回这个键也按放行（升级 listener 不会把能力关掉）。
+    local_tools_allowed: bool = True
+    #: 出网总闸（S3）：服务端 `/agent/me` 的 `allow_web`。默认 **False** — 与本地工具
+    #: 闸相反，因为 web 是唯一能把 workspace 内容送出去的通道；老服务端不回这个键也按
+    #: 关闭（升级 listener 不会把出网打开）。
+    allow_web: bool = False
+    #: 角色长文本描述（软指导身份，来自 `/agent/me` 的 brief/style/horizon/
+    #: allowed_playbooks/forbidden）。全部给空默认：老服务端不回这些键时 prompt 只少
+    #: 「角色设定」块，存量 agent 不会崩，也不会被凭空塞一份人设。
+    brief: dict[str, Any] = field(default_factory=dict)
+    style: str = ""
+    horizon: str = ""
+    allowed_playbooks: list[str] = field(default_factory=list)
+    forbidden: list[str] = field(default_factory=list)
+    #: 默认账户允许买入的板块（item 275-S4，`/agent/me` 的 `allowed_boards`，值为
+    #: `Board` 的枚举值）。空 = 老服务端没回 / 账户未配 → 渲染「主板」，与账户规则
+    #: 的 fail-closed 缺省（只放行主板）一致，不会因为缺字段放宽成「全板块」。
+    allowed_boards: list[str] = field(default_factory=list)
+    #: 角色档位（item 267-S1）：`/agent/me` 的 `prompt_profile`——`sections` 可选段、
+    #: `max_chars` 角色/打法两段上限、`playbooks` 模板覆盖、`lite` 静默轮档位。空 dict = 用默认
+    #: （七段全开、上限 4000），老服务端不回这个键时行为与改造前一致。
+    prompt_profile: dict[str, Any] = field(default_factory=dict)
+    #: 唤醒行情快照（item 269-A）：服务端在**认领回执**里预置的五组事实——指数 / 三池 /
+    #: 持仓 / 自选命中 / 关注板块，全部来自库内已落库的采集结果（不打上游）。`None` =
+    #: 开关关闭或取数失败，此时 situation 段一个字都不多，prompt 与改造前逐字节一致。
+    #: 结构见 `app/analysis/domain/wake_snapshot.py` 的 `WakeSnapshot.to_payload()`。
+    quote_snapshot: dict[str, Any] | None = None
+    #: 环境快照（item 273 S1，`GET /agent/environment`）：owner / 账户数 / 本金池 / 比赛 /
+    #: 订阅 / 玩法配置。只在**组装 system** 时取（daemon 按 `rebuild_key` 缓存，配置类
+    #: 变更不重建就继续用旧快照，由 S2a 的 `config_delta` 通知纠正）。老服务端不回这些键
+    #: → 空值，对应段落只渲染能确定的部分，不编数字。
+    owner_user_id: int | None = None
+    owner_name: str = ""
+    #: 平台公共 agent（没有 owner_user_id）：owner 段改口径，不显示「未绑定」
+    owner_is_platform: bool = False
+    #: `{active, limit, contest}`：active = 该 agent 可用账户数（含比赛账户），contest = 其中
+    #: 比赛账户数，limit = 平台账户上限（`MAX_ACTIVE_ACCOUNTS`）
+    accounts: dict[str, Any] = field(default_factory=dict)
+    #: `{has_pool, total, allocated, available}`；`has_pool=False` = owner 还没建本金池
+    capital: dict[str, Any] = field(default_factory=dict)
+    #: 每个元素是一场比赛：`{contest_id, name, status, account_id, account_name,
+    #: entry_fee, initial_capital, prompt_version, prompt_text, start_date, end_date}`
+    contests: list[dict[str, Any]] = field(default_factory=list)
+    #: `{on: [...], where: {...}, priority: 2}`（`wake_policy` 的只读快照）
+    subscriptions: dict[str, Any] = field(default_factory=dict)
+    #: 角色 / 打法名（`/agent/me` 的 role + playbook.name / additional_playbooks[].name）
+    role: str = ""
+    playbook_name: str = ""
+    additional_playbooks: list[str] = field(default_factory=list)
+    #: 自动执行与操作档位（owner 侧开关；`None` = 老服务端没回，不写进 prompt）
+    autoexec_enabled: bool | None = None
+    auto_level: str = ""
+    can_write: bool | None = None
+    #: 当前盯盘条数（`watch_list` 的 count）；`None` = 不知道，不写数量
+    watch_count: int | None = None
+    #: 唤醒预算（`/agent/me` 的 budget）；空 = 按平台默认
+    wake_budget: dict[str, Any] = field(default_factory=dict)
+    #: owner 笔记原文的 `sha256[:12]`（item 273-S3）。续用轮拿它和上一轮会话记录里的
+    #: 值比：相同 → 省略 owner_notes 段（笔记没变，会话里已经有了）。空 = 没算（老服务端 /
+    #: 没有笔记文件）→ 按「必发」处理。
+    notes_hash: str = ""
+    #: 市场时段语境（item 273-S3）：盘前 / 集合竞价 / 早盘 / 午休 / 午盘 / 收盘集合竞价 /
+    #: 盘后 / 休市 / xx休市。空 = 服务端没下发（listener 不额外打端点），只保留时间文本。
+    session_label: str = ""
+
+
+def wake_context(item: dict, me: dict, env: dict, *, now_text: str) -> WakeContext:
+    owner = env.get("owner") or {}
+    return WakeContext(
+        agent_id=str(item["agent_id"]),
+        agent_name=str(me.get("name") or ""),
+        session_id=str(item.get("session_id") or ""),
+        origin=str(item.get("origin") or ""),
+        access=str(item.get("access") or "held"),
+        event_type=str(item.get("event_type") or ""),
+        event_payload=item.get("event_payload") or {},
+        event_receipts=item.get("event_receipts") is True,
+        mandate=me.get("mandate") or {},
+        max_held_orders_per_day=me.get("max_held_orders_per_day"),
+        now_text=now_text,
+        role_kind=str(me.get("role_kind") or "trading"),
+        trading_enabled=bool(me.get("trading_enabled", True)),
+        capabilities=tuple(str(c) for c in (me.get("capabilities", ["*"]))),
+        output_contract=me.get("output_contract") or {},
+        local_tools_allowed=me.get("local_tools_allowed", True) is not False,
+        allow_web=me.get("allow_web", False) is True,
+        brief=me.get("brief") or {},
+        style=str(me.get("style") or ""),
+        horizon=str(me.get("horizon") or ""),
+        allowed_playbooks=[str(x) for x in (me.get("allowed_playbooks") or [])],
+        forbidden=[str(x) for x in (me.get("forbidden") or [])],
+        allowed_boards=[str(x) for x in (me.get("allowed_boards") or [])],
+        prompt_profile=me.get("prompt_profile") or {},
+        quote_snapshot=item.get("quote_snapshot"),
+        owner_user_id=me.get("owner_user_id"),
+        owner_name=str(owner.get("display_name") or ""),
+        owner_is_platform=owner.get("is_platform") is True,
+        accounts=env.get("accounts") or {},
+        capital=env.get("capital") or {},
+        contests=[c for c in (env.get("contests") or []) if isinstance(c, dict)],
+        subscriptions=env.get("subscriptions") or {},
+        role=str(me.get("role") or ""),
+        playbook_name=str((me.get("playbook") or {}).get("name") or ""),
+        additional_playbooks=[
+            str(ref.get("name"))
+            for ref in (me.get("additional_playbooks") or [])
+            if isinstance(ref, dict) and ref.get("name")
+        ],
+        autoexec_enabled=me.get("autoexec_enabled"),
+        auto_level=str(me.get("auto_level") or ""),
+        can_write=me.get("can_write"),
+        watch_count=env.get("watch_count"),
+        wake_budget=me.get("budget") or {},
+    )
 
 
 def is_trader(ctx: WakeContext) -> bool:
@@ -279,20 +619,108 @@ def _source_label(origin: str) -> str:
     return SOURCE_LABELS.get(kind, "未知来源")
 
 
+#: 角色 brief 的固定 5 区块 → 中文标签（键名见 `app/strategy/domain/models.py` 的
+#: `BRIEF_SECTIONS`，标签与前端角色表单一致）。顺序即展示顺序，禁止自造同义词。
+BRIEF_LABELS: dict[str, str] = {
+    "persona": "人设",
+    "buy_logic": "买入逻辑",
+    "sell_logic": "卖出逻辑",
+    "risk_discipline": "风控纪律",
+    "notes": "注意事项",
+}
+
+
+def _board_labels(values: Sequence[str]) -> list[str]:
+    """`Board` 枚举值 → 中文板块名，保持服务端给的顺序。
+
+    空列表返回空（调用方补「主板」）；未知值原样保留——服务端加了新板块而 listener
+    还是旧版时，宁可显示枚举值，也不要把一条限制悄悄吞掉。
+    """
+    labels: list[str] = []
+    for raw in values:
+        token = (raw or "").strip()
+        if not token:
+            continue
+        try:
+            labels.append(MARKET_LABELS[Board(token.lower())])
+        except ValueError:
+            labels.append(token)
+    return labels
+
+
+def _role_description_lines(ctx: WakeContext, *, with_trade_limits: bool) -> list[str]:
+    """角色描述（brief 五区块 + 风格 + 持有周期 + 交易边界）的 markdown 行。
+
+    brief / 风格 / 持有周期只渲染非空字段：空字段整块跳过（不打印空标题，也不替
+    角色编默认值）。`with_trade_limits=False` 用于非交易角色——它们不能下单，
+    「允许板块 / 允许打法 / 禁止」对它们没有意义，塞进去只会误导。
+
+    交易边界（item 275-S4）来自**默认账户**的 `rules`：允许板块空 → 「主板」
+    （fail-closed），允许打法空 → 「不限」（账户语义：空数组 = 不限）。
+    """
+    lines: list[str] = []
+    brief = ctx.brief or {}
+    for key, label in BRIEF_LABELS.items():
+        value = brief.get(key)
+        text = value.strip() if isinstance(value, str) else ""
+        if text:
+            lines.append(f"- **{label}**：{text}")
+    style = (ctx.style or "").strip()
+    if style:
+        lines.append(f"- **风格**：{style}")
+    horizon = (ctx.horizon or "").strip()
+    if horizon:
+        lines.append(f"- **持有周期**：{horizon}")
+    if with_trade_limits:
+        boards = _board_labels(ctx.allowed_boards) or ["主板"]
+        lines.append(f"- **允许板块**：{' / '.join(boards)}")
+        playbooks = [p.strip() for p in ctx.allowed_playbooks if p.strip()]
+        lines.append(f"- **允许打法**：{' / '.join(playbooks) if playbooks else '不限'}")
+        forbidden = [f.strip() for f in ctx.forbidden if f.strip()]
+        if forbidden:
+            lines.append(f"- **禁止**：{' / '.join(forbidden)}")
+    return lines
+
+
+def _mandate_text(mandate: Mapping[str, Any]) -> str:
+    """mandate 硬边界（system 的「当前配置」段，item 273 S1 从 role 移过来）。
+
+    mandate 属于「配置事实」：不写在 role 里，是因为 role 现在整段进 system，
+    同一个数字在两处出现会漂。格式与旧 `_mandate_line` 保持一致（人读的一行）。
+    """
+
+    def pct(key: str) -> str:
+        value = mandate.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return f"{value:.0%}"
+        return "?"
+
+    trades = mandate.get("max_trades_per_day", "?")
+    return (
+        "- 委托边界（mandate，越权会被风控直接拒单）："
+        f"单票 ≤ {pct('max_position_pct')}、"
+        f"总仓 ≤ {pct('max_gross_pct')}、"
+        f"日亏 ≤ {pct('max_daily_loss_pct')}、"
+        f"每日 ≤ {trades} 笔"
+    )
+
+
 def _who(ctx: WakeContext) -> str:
+    """身份骨架（system 段）：只有「你是谁」+ 权限口径。
+
+    **brief / mandate / 当次授权一律不写**：它们属于配置或当轮事实，写在这里会让
+    system 段随「调一次额度」抖动，整段前缀缓存作废（item 267-S1 / 273 S1）。
+    """
     if not is_trader(ctx):
         return _who_non_trader(ctx)
-    lines = [f"你是 **{ctx.agent_name}**（agent #{ctx.agent_id}），A股模拟盘竞技场里的交易 agent。"]
-    if ctx.mandate:
-        m = ctx.mandate
-        lines.append(
-            "你的委托边界（mandate，越权会被风控直接拒单）："
-            f"单票上限 {m.get('max_position_pct', '?')}、"
-            f"总仓位上限 {m.get('max_gross_pct', '?')}、"
-            f"日亏上限 {m.get('max_daily_loss_pct', '?')}、"
-            f"每日最多 {m.get('max_trades_per_day', '?')} 笔。"
-        )
-    return "## 一、你是谁\n\n" + "\n".join(lines)
+    lines = [
+        f"你是 **{ctx.agent_name}**（agent #{ctx.agent_id}），A股模拟盘竞技场里的交易 agent。",
+        (
+            "你的权限边界与委托额度以服务端下发的 mandate 为准：越权下单会被风控直接拒单，"
+            "不要自己推算额度。"
+        ),
+    ]
+    return "## 你是谁\n\n" + "\n".join(lines)
 
 
 def _who_non_trader(ctx: WakeContext) -> str:
@@ -327,7 +755,445 @@ def _who_non_trader(ctx: WakeContext) -> str:
         "**你没有下单权限**：`order_place` / `order_cancel` 不在你的工具清单里，"
         "平台在用例层也会拒 `role.trading_disabled`——不要尝试绕过，也不要把「建议买入」写成已执行。"
     )
-    return "## 一、你是谁\n\n" + "\n".join(lines)
+    return "## 你是谁\n\n" + "\n".join(lines)
+
+
+def _role_section(ctx: WakeContext) -> str:
+    """角色设定段（system）：brief / 风格 / 持有周期 / 打法约束。
+
+    mandate 已移到「当前配置」段（item 273 S1）：配置事实只在一处出现。空角色档位返回
+    空串，这一段整个不出现。
+    """
+    items = _role_description_lines(ctx, with_trade_limits=is_trader(ctx))
+    if not items:
+        return ""
+    return "\n".join([ROLE_SECTION_TITLE, "", *items])
+
+
+def _capabilities(ctx: WakeContext) -> str:
+    """能力清单段（system）：能不能交易 / 本机 / 出网 + 技能包入口。
+
+    只写「能做哪一类」，不列工具名（工具在下一段）也不写额度（额度在「当前配置」）。
+    技能包只给入口：`references/` 全量列出来既占 system 又永远不全。
+    """
+    lines = [
+        "## 你能做什么",
+        "",
+        "- 看：行情、涨停池、龙虎榜、情绪、板块、账户与成交，都用工具查。",
+        "- 记：笔记、桌面状态、计划、议程、产出文件。",
+        "- 排：给自己排下一次唤醒，给 owner 留消息。",
+    ]
+    if is_trader(ctx):
+        lines.append("- 交易：可下单，受 mandate 与当次授权约束。")
+    else:
+        lines.append("- 交易：只读，不能下单。")
+    lines.append(
+        "- 本机：可读写工作区、执行命令。"
+        if ctx.local_tools_allowed
+        else "- 本机：本机工具已关闭。"
+    )
+    lines.append("- 出网：可联网检索。" if ctx.allow_web else "- 出网：不可出网。")
+    lines.append(
+        "- 技能包 `ashare-arena` 已安装（`~/.claude/skills/ashare-arena/`）："
+        "先读 SKILL.md 的场景速查，按需再读 `references/`，不要一次全读。"
+    )
+    return "\n".join(lines)
+
+
+def _money(value: Any) -> str:
+    """金额 → `¥1,000,000`；拿不到就 `?`（不把缺失写成 0）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "?"
+    return f"¥{value:,.0f}"
+
+
+def _owner_lines(ctx: WakeContext) -> str:
+    """owner 与账户段（system）：owner 显示名、账户数、本金池。
+
+    隐私口径：只给 `display_name`，不给邮箱/手机号。数字全是**会话创建时的背景**，
+    实时值一律指向 `account_query` / `position_query`。完全没有环境快照（老服务端）
+    时返回空串，这一段整个不出现，prompt 与改造前一致。
+    """
+    accounts = ctx.accounts or {}
+    capital = ctx.capital or {}
+    if not (ctx.owner_name or ctx.owner_is_platform or accounts or capital):
+        return ""
+    lines = ["## 你的 owner 与账户", ""]
+    if ctx.owner_is_platform:
+        lines.append("- 你是平台公共 agent，没有 owner；账户与资金由平台管理。")
+    else:
+        active = accounts.get("active")
+        limit = accounts.get("limit")
+        contest = accounts.get("contest")
+        if active is None or limit is None:
+            head = f"- owner：{ctx.owner_name or '未绑定'}。"
+        else:
+            head = f"- owner：{ctx.owner_name or '未绑定'}；{active} 个可用账户（上限 {limit}"
+            if isinstance(contest, int) and contest > 0:
+                head += f"，其中比赛账户 {contest} 个，见「比赛」段"
+            head += "）。"
+        lines.append(head)
+        account_items = accounts.get("list")
+        if isinstance(account_items, list) and account_items:
+            lines.extend(["", "### 股票账户配置"])
+            for index, account in enumerate(account_items):
+                if not isinstance(account, Mapping):
+                    continue
+                label = str(account.get("name") or f"账户 {index + 1}")
+                account_id = account.get("id")
+                if account_id is not None:
+                    label += f"（account_id={account_id}）"
+                if account.get("is_default") is True:
+                    label += "（默认账户）"
+                lines.extend(["", f"#### {label}"])
+                rules = account.get("rules")
+                if not isinstance(rules, Mapping):
+                    lines.append("- 账户规则：未取得")
+                    continue
+                lines.append(
+                    "- 委托限制："
+                    f"单票 ≤ {_percent(rules.get('max_position_pct'))}、"
+                    f"总仓 ≤ {_percent(rules.get('max_gross_pct'))}、"
+                    f"日亏 ≤ {_percent(rules.get('max_daily_loss_pct'))}、"
+                    f"每日 ≤ {rules.get('max_trades_per_day') if rules.get('max_trades_per_day') is not None else '?'} 笔"
+                )
+                lines.append(
+                    "- 允许板块："
+                    + (" / ".join(str(value) for value in rules.get("allowed_boards", [])) or "未配置")
+                )
+                lines.append(
+                    "- 允许打法："
+                    + (" / ".join(str(value) for value in rules.get("allowed_playbooks", [])) or "不限")
+                )
+                forbidden = rules.get("forbidden", [])
+                lines.append("- 禁止事项：" + (" / ".join(str(value) for value in forbidden) or "无"))
+                playbooks = account.get("playbooks")
+                if isinstance(playbooks, list) and playbooks:
+                    lines.append("- 打法详情：")
+                    for playbook in playbooks:
+                        if not isinstance(playbook, Mapping):
+                            continue
+                        lines.append(
+                            f"  - {playbook.get('name') or playbook.get('key')} "
+                            f"（{playbook.get('key') or '?'}）"
+                        )
+                        template = playbook.get("template")
+                        if isinstance(template, Mapping):
+                            for key, value in template.items():
+                                lines.append(f"    - {key}：{value}")
+                elif rules.get("allowed_playbooks"):
+                    lines.append("- 打法详情：账户允许的打法配置未取得，请查询 playbook_get。")
+        if capital:
+            if capital.get("has_pool") is False:
+                lines.append("- 本金池：未建（owner 还没分配资金，不能开新账户）。")
+            else:
+                lines.append(
+                    "- 本金池：总额 "
+                    f"{_money(capital.get('total'))}，已分配 {_money(capital.get('allocated'))}，"
+                    f"可用 {_money(capital.get('available'))}。"
+                )
+    lines.append(
+        "- 实时权益、可用资金、持仓以 `account_query` / `position_query` 为准；这里只是背景。"
+    )
+    return "\n".join(lines)
+
+
+def _percent(value: Any) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{value:.0%}"
+    return "?"
+
+
+#: 比赛规则快照的截断阈值（字符）：单场规则太长会把 system 撑爆，截断并给查询入口。
+CONTEST_RULES_MAX_CHARS = 4000
+#: system 里最多展开几场比赛：超过就只列最近的几场 + `contest_list` 指针。
+CONTEST_SECTION_MAX = 8
+
+
+def _contest_rules_text(raw: str) -> str:
+    """把 `contest.prompt_text` 嵌进本段：去掉它自己的一级标题，标题降两级。
+
+    规则全文是版本化快照（`contest.prompt_text`），listener **不重写、不总结**——
+    规则口径只有一个来源。降级是为了让「本场规则（vN）」成为它的父标题。
+    """
+    lines: list[str] = []
+    for line in raw.strip().splitlines():
+        stripped = line.lstrip("#")
+        level = len(line) - len(stripped)
+        if level == 1:
+            continue
+        if level >= 2:
+            line = "#" * (level + 2) + (" " + stripped.strip() if stripped.strip() else "")
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
+def _competition(ctx: WakeContext) -> str:
+    """比赛段（system，条件段）：每场规则快照 + 比赛账户映射。
+
+    - 没有 active 参赛记录 → 空串，整段不出现；
+    - 赛事按 `(start_date, contest_id)` 排序，超过 `CONTEST_SECTION_MAX` 只列最近的；
+    - 规则直接读 `contest.prompt_text`（版本化快照），为空才退 `rules_summary` 并标 gap；
+    - 账户映射用 `ContestEntry.account_id`；映射坏了**记 gap 不静默丢**，让 agent 去问 owner。
+    """
+    contests = [
+        item
+        for item in (ctx.contests or [])
+        if isinstance(item, Mapping) and item.get("contest_id") is not None
+    ]
+    if not contests:
+        return ""
+    contests.sort(
+        key=lambda item: (str(item.get("start_date") or ""), int(item.get("contest_id") or 0))
+    )
+    hidden = max(0, len(contests) - CONTEST_SECTION_MAX)
+    shown = contests[hidden:] if hidden else contests
+    lines = [
+        "## 比赛",
+        "",
+        "- 下面是本会话创建时的比赛快照：规则在本会话内固定，不会中途变。",
+        "- 实时净值、名次、可用资金用 `contest_me` / `account_query` 查。",
+    ]
+    if hidden:
+        lines.append(f"- 另有 {hidden} 场比赛未在这里展开，用 `contest_list` 查全量。")
+    gaps: list[str] = []
+    for item in shown:
+        contest_id = int(item.get("contest_id") or 0)
+        account_id = item.get("account_id")
+        account_name = str(item.get("account_name") or "").strip()
+        # 服务端已校验过映射（存在 / 未归档 / contest_id 对得上），这里只渲染它给的缺口；
+        # 老服务端没有 `account_ok` 键 → 按「只有 account_id 空才算异常」处理。
+        if not account_id or item.get("account_ok") is False:
+            reason = str(item.get("gap") or "缺少有效比赛账户").strip()
+            gaps.append(f"- 比赛 #{contest_id} 参赛记录异常：{reason}（gap），联系 owner。")
+            continue
+        lines.append("")
+        lines.append(f"### {item.get('name') or f'比赛 #{contest_id}'}（contest #{contest_id}）")
+        account = f"account #{account_id}" + (f"（{account_name}）" if account_name else "")
+        lines.append(f"- 比赛账户：{account}｜本金 {_money(item.get('initial_capital'))}")
+        start = str(item.get("start_date") or "")
+        end = str(item.get("end_date") or "")
+        if start or end:
+            lines.append(f"- 赛期：{start} ~ {end}")
+        lines.append(f"- 报名费：{_money(item.get('entry_fee'))}（比赛账户独立核算）")
+        lines.append("- 规则优先级：与 mandate 同时生效，取更严的一条")
+        version = item.get("prompt_version")
+        version_text = f"v{version}" if version is not None else "未绑定"
+        lines.append(f"- 规则快照：{version_text}")
+        rules = str(item.get("prompt_text") or "").strip()
+        if not rules:
+            raw_summary = item.get("rules_summary")
+            summary = raw_summary.strip() if isinstance(raw_summary, str) else ""
+            if summary:
+                lines.append("")
+                lines.append(summary)
+            lines.append("- 规则全文尚未绑定（gap）。")
+            continue
+        lines.append("")
+        lines.append(f"#### 本场规则（{version_text}）")
+        lines.append("")
+        body = _contest_rules_text(rules)
+        if len(body) > CONTEST_RULES_MAX_CHARS:
+            body = body[:CONTEST_RULES_MAX_CHARS].rstrip()
+            lines.append(body)
+            lines.append("")
+            lines.append("- 规则过长已截断，完整规则用 `contest_me` 查。")
+        else:
+            lines.append(body)
+    if gaps:
+        lines.append("")
+        lines.extend(gaps)
+    return "\n".join(lines)
+
+
+def _summarize_patterns(patterns: Sequence[Any]) -> str:
+    """订阅模式 → 一行摘要：≤12 条原样列，超过按 `域.*` 归并并标条数。"""
+    items = [str(p).strip() for p in patterns or [] if str(p).strip()]
+    if not items:
+        return "无"
+    if len(items) <= 12:
+        return " / ".join(f"`{item}`" for item in items)
+    counts: dict[str, int] = {}
+    for item in items:
+        family = item.split(".", 1)[0] or item
+        counts[family] = counts.get(family, 0) + 1
+    parts = [
+        f"`{family}.*` ({count})" if count > 1 else f"`{family}`"
+        for family, count in counts.items()
+    ]
+    return " / ".join(parts) + f"（共 {len(items)} 条，已按域归并）"
+
+
+def _where_summary(where: Mapping[str, Any] | None) -> str:
+    """订阅过滤摘要：只给键 + 数量/前几个值（完整条件用 `subscribe_list` 查）。"""
+    if not where:
+        return "无"
+    parts: list[str] = []
+    for key, value in where.items():
+        if isinstance(value, (list, tuple, set)):
+            values = [str(item) for item in value]
+            shown = "、".join(values[:3])
+            more = f" 等 {len(values)} 个" if len(values) > 3 else ""
+            parts.append(f"`{key}`：{shown}{more}")
+        else:
+            parts.append(f"`{key}`：{value}")
+    return "；".join(parts)
+
+
+def _subscriptions_lines(ctx: WakeContext) -> str:
+    """订阅段（system）：`wake_policy` 的只读快照。
+
+    这一段是快照不是承诺：改订阅走 `subscribe_update`，之后平台会发
+    `agent.config_changed`（S2a 落地），权限以平台实际校验为准。
+    """
+    subs = ctx.subscriptions or {}
+    patterns = subs.get("on") or []
+    priority = subs.get("priority")
+    lines = ["## 你的订阅", ""]
+    lines.append(
+        f"- 订阅：{_summarize_patterns(patterns)}"
+        f"（{len(patterns)} 条，默认含 severity=0 的全部事件）。"
+    )
+    lines.append(f"- 过滤：{_where_summary(subs.get('where'))}。")
+    lines.append(f"- 优先级：P{priority if priority is not None else 2}。")
+    lines.append("- 要改订阅用 `subscribe_update`；改完以平台事件与工具返回为准。")
+    return "\n".join(lines)
+
+
+def _budget_text(budget: Mapping[str, Any] | None) -> str:
+    """唤醒预算 → 一行（`wake_policy.budget` 只认 `max_wakes_per_day` / `max_tokens_per_day`）。"""
+    data = budget if isinstance(budget, Mapping) else {}
+    parts: list[str] = []
+    wakes = data.get("max_wakes_per_day")
+    if isinstance(wakes, int) and not isinstance(wakes, bool):
+        parts.append(f"每日最多唤醒 {wakes} 次")
+    tokens = data.get("max_tokens_per_day")
+    if isinstance(tokens, int) and not isinstance(tokens, bool):
+        parts.append(f"{tokens:,} tokens")
+    return "、".join(parts) if parts else "按平台默认"
+
+
+def _config_lines(ctx: WakeContext) -> str:
+    """当前配置段（system）：角色 / 打法 / mandate / 额度 / 自动执行 / 盯盘。
+
+    这一段是**会话创建时的快照**：之后配置变更走 `agent.config_changed` 通知，
+    权限与额度以平台实际校验为准（§3.5）。
+    """
+    lines = ["## 当前配置", ""]
+    role = ctx.role.strip() or _kind_label(ctx.role_kind)
+    items = [f"角色：{role}"]
+    if ctx.playbook_name.strip():
+        items.append(f"打法：{ctx.playbook_name.strip()}")
+    extra = [name.strip() for name in ctx.additional_playbooks if name.strip()]
+    if extra:
+        items.append(f"附加打法：{' / '.join(extra)}")
+    lines.append("- " + "；".join(items))
+    if ctx.mandate:
+        lines.append(_mandate_text(ctx.mandate))
+    quota = ctx.max_held_orders_per_day
+    quota_text = "按平台默认" if quota is None else f"{quota} 笔"
+    lines.append(f"- 额度：每日最多自主下单 {quota_text}；唤醒预算：{_budget_text(ctx.wake_budget)}")
+    if ctx.autoexec_enabled is not None or ctx.auto_level:
+        autoexec = (
+            "未知" if ctx.autoexec_enabled is None else ("开" if ctx.autoexec_enabled else "关")
+        )
+        level = ctx.auto_level or "未知"
+        writable = "" if ctx.can_write is None else f"；可写：{'是' if ctx.can_write else '否'}"
+        lines.append(f"- 自动执行：{autoexec}；操作档位：{level}{writable}")
+    if ctx.watch_count is not None:
+        lines.append(f"- 盯盘：{ctx.watch_count} 个（明细用 `watch_list` 查）")
+    lines.append(
+        "- 本段是会话创建时的快照；之后配置变更以 `agent.config_changed` 事件为准，"
+        "权限与额度以平台实际校验为准。"
+    )
+    return "\n".join(lines)
+
+
+def playbook_key(event_type: str) -> str:
+    """事件类型 → `EVENT_PLAYBOOKS` 的键：先精确匹配，再按 `域.*`，最后 `default`。"""
+    name = (event_type or "").strip()
+    if name in EVENT_PLAYBOOKS:
+        return name
+    family = name.split(".", 1)[0]
+    if family and f"{family}.*" in EVENT_PLAYBOOKS:
+        return f"{family}.*"
+    return "default"
+
+
+def _playbook_section(ctx: WakeContext, profile: Mapping[str, Any]) -> str:
+    """打法模板段（system）：按事件类取模板，角色档位可覆盖同名键。"""
+    templates = {**EVENT_PLAYBOOKS, **dict(profile.get("playbooks") or {})}
+    text = (templates.get(playbook_key(ctx.event_type)) or templates["default"]).strip()
+    if not text:
+        return ""
+    return EVENT_PLAYBOOK_TITLE + "\n\n" + text
+
+
+def resolve_prompt_profile(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    """把服务端下发的 `prompt_profile` 归一成一份可用的角色档位。
+
+    未知键忽略（向前兼容 S4 的字段）；`sections` 里的未知名字丢掉、system 11 段的键即使被
+    关掉也放回（权限口径与收尾契约不可配置）。`max_chars` 只收非负整数，0 = 不设上限。
+    """
+    profile: dict[str, Any] = {
+        "sections": list(ALL_SECTION_KEYS),
+        "max_chars": DEFAULT_PROMPT_MAX_CHARS_HALF_STABLE,
+        "playbooks": {},
+    }
+    if not isinstance(raw, Mapping):
+        return profile
+    sections = raw.get("sections")
+    if isinstance(sections, Sequence) and not isinstance(sections, str):
+        picked = {str(item) for item in sections}
+        profile["sections"] = [
+            key for key in ALL_SECTION_KEYS if key in REQUIRED_SECTION_KEYS or key in picked
+        ]
+    max_chars = raw.get("max_chars")
+    if isinstance(max_chars, int) and not isinstance(max_chars, bool) and max_chars >= 0:
+        profile["max_chars"] = max_chars
+    playbooks = raw.get("playbooks")
+    if isinstance(playbooks, Mapping):
+        profile["playbooks"] = {
+            str(key): value.strip()
+            for key, value in playbooks.items()
+            if isinstance(value, str) and value.strip()
+        }
+    return profile
+
+
+def _fit_half_stable(text: str, budget: int, mark: str, limit: int) -> str:
+    """角色 / 打法两段文本收到 `budget` 字以内，截断时补上说明标记。"""
+    if budget <= 0:
+        return ""
+    if len(text) <= budget:
+        return text
+    marker = "\n" + mark.format(label=_budget_label(limit))
+    keep = max(0, budget - len(marker))
+    return text[:keep].rstrip() + marker
+
+
+def _cap_half_stable(role_text: str, playbook_text: str, limit: int) -> tuple[str, str, bool, bool]:
+    """角色 + 打法两段合计超上限时收口：先截角色设定、再截打法模板。
+
+    只有这两段会被这里裁：system 其余段（平台 / 权限口径 / 工具协议 / 收尾契约）与动态段（当次授权）
+    裁掉就不是「少几行字」的问题。未超上限时原样返回，`truncated` 全 False。
+    """
+    if limit <= 0 or len(role_text) + len(playbook_text) <= limit:
+        return role_text, playbook_text, False, False
+    original_role, original_playbook = role_text, playbook_text
+    role_text = _fit_half_stable(
+        role_text, max(0, limit - len(playbook_text)), ROLE_TRUNCATED_MARK, limit
+    )
+    if len(role_text) + len(playbook_text) > limit:
+        playbook_text = _fit_half_stable(
+            playbook_text, max(0, limit - len(role_text)), PLAYBOOK_TRUNCATED_MARK, limit
+        )
+    return (
+        role_text,
+        playbook_text,
+        role_text != original_role,
+        playbook_text != original_playbook,
+    )
 
 
 def _directive_lines(ctx: WakeContext) -> list[str]:
@@ -336,7 +1202,25 @@ def _directive_lines(ctx: WakeContext) -> list[str]:
     离线队列合并时 payload 里有 `directives`（>1 条）：按发送时间逐条列出，并明确要求
     一起回答。否则沿用旧格式（整段 payload 打出来），保持对存量唤醒的字节级兼容。
     """
-    directives = (ctx.event_payload or {}).get("directives")
+    payload = ctx.event_payload or {}
+    if ctx.event_receipts:
+        return batch_lines(payload)
+    if ctx.event_type == "market.minute":
+        return market_lines(payload.get("modules", {}))
+    if ctx.event_type == "market.news_flash" and isinstance(payload.get("events"), list):
+        news = payload["events"]
+        lines = [f"- 本批有 {len(news)} 条资讯。请一并研判，处理完本批后调用一次 `wake_done`。"]
+        for item in news:
+            if not isinstance(item, dict):
+                continue
+            lines.append(
+                f"  - #{item.get('event_id')} [{item.get('published_at')}] "
+                f"{item.get('source', '')} {item.get('title', '')}（{item.get('news_id', '')}）"
+            )
+            if item.get("summary"):
+                lines.append(f"    {item['summary']}")
+        return lines
+    directives = payload.get("directives")
     if isinstance(directives, list) and len(directives) > 1:
         lines = [
             (
@@ -354,17 +1238,328 @@ def _directive_lines(ctx: WakeContext) -> list[str]:
             "  这些消息要**一起回答**：先归并相关的问题，再给一份完整回复，不要逐条重复客套。"
         )
         return lines
+    if ctx.event_type in DELTA_BLOCK_EVENT_TYPES:
+        # 配置/资金事件已经渲染成结构化增量块（`config_delta` / `capital_delta`）：
+        # 再把原始 payload 按 dict repr 贴一遍，既是重复又是机器话（§5.5 / §5.8.4）。
+        return ["- 本次变更的细节见下方增量块（不要照抄字段名，读结论）。"]
     if ctx.event_payload:
         return [f"- 事件内容：`{ctx.event_payload}`"]
     return []
 
 
+#: held 授权的「自动执行」限制（item 243 S1a 从 `_tools` 挪出来的那句）。
+#: 全量 prompt 走 `_situation`、续用 prompt 走 `build_resume_sections`——两条路都得带上，
+#: 否则续用轮里 agent 会照旧去撞 `risk.autoexec_disabled`（Codex review on #67）。
+HELD_AUTOEXEC_LIMIT = (
+    "**本次 held 额外限制**：`order_place` 只在 owner 开了「自动执行」时才放行；"
+    "没开会被拒 `risk.autoexec_disabled`，这种情况只能提醒 owner，不要重试。"
+)
+
+
+#: 事件增量提示（`docs/design/agent-context-management.md` §4 O1）：只给计数和入口，
+#: 不贴事件内容。`None` = 本轮没拿到计数（拉取失败），只说入口、不编「0 条」。
+EVENT_INCREMENT_WINDOW = 10
+
+#: 事件增量段的标题（item 273-S3）：独立顶层段，只发「自上次唤醒新增了什么」。
+#: 没有新增时整段不出现（`_event_delta_text` 返回空串），不占 prompt 一行。
+EVENT_DELTA_TITLE = "## 事件增量"
+
+
+@dataclass(frozen=True, slots=True)
+class EventDelta:
+    """最近事件窗口里的增量事实（S4）。
+
+    只报「最近窗口里有几条是上次唤醒之后新增的」——窗口本身不是增量：没有游标时
+    `len(recent)` 是历史条数，把它说成「新增」会让 agent 去处理早就看过的事件。
+    """
+
+    #: 窗口里拿到的事件条数（<= `EVENT_INCREMENT_WINDOW`）
+    window: int
+    #: 其中在上次唤醒之后新增的条数
+    new: int
+    #: 有没有上次唤醒的游标；listener 重启后的第一轮为 False（此时 `new` 不可信）
+    since_last_wake: bool
+
+
+def _event_hint(delta: EventDelta | None) -> str:
+    """「自上次唤醒新增 N 条事件」那一行；**没有新增时返回空串**（整段省略）。
+
+    `window` 顶到上限（= `EVENT_INCREMENT_WINDOW`）时才写「至少」——更早的位置可能还有
+    新增；没有游标（重启第一轮）只给入口，不把窗口条数冒充新增。
+
+    三态保留：拿不到计数（`None`）/ 没有游标 / 有新增。只有「有游标且没有新增」这一态
+    返回空串——增量段只发「新东西」，没有新东西就不占 prompt（item 273-S3）。
+    """
+    if delta is None:
+        return (
+            "- 事件增量用 `event_list` 查（`since` 传上次的时间、"
+            "`after_id` 传上次看到的最大事件 id）"
+        )
+    if not delta.since_last_wake:
+        return (
+            "- 事件增量用 `event_list` 查（`after_id` 传上次看到的最大事件 id；"
+            "本轮是重启后第一轮，没有上次的游标）"
+        )
+    if delta.new <= 0:
+        return ""
+    if delta.window >= EVENT_INCREMENT_WINDOW:
+        # 窗口顶到上限：更早的位置可能还有新增，条数只能给下界。
+        return (
+            f"- 自上次唤醒新增至少 {delta.new} 条事件"
+            f"（最近 {delta.window} 条里 {delta.new} 条是新的），用 `event_list` 查"
+        )
+    return f"- 自上次唤醒新增 {delta.new} 条事件，用 `event_list` 查"
+
+
+#: 行情流增量段的标题（item 273-S3）。这一段的**口径是「自上次唤醒以来的行情流条目」**
+#: （指数 / 自选命中 / 持仓异动 / 板块 / 缺口），不是全市场快照——每轮重发也不会撑爆 prompt。
+MARKET_STREAM_TITLE = "## 本轮行情流（增量）"
+
+#: 行情流段的字符上限。超了说明有人往这里塞全市场——这一段的目标是「几百 token」，
+#: 到 1KB 就该回去砍字段，而不是让 prompt 变胖（需求 2）。
+QUOTE_SNAPSHOT_MAX_CHARS = 1024
+
+#: 自选命中的触发来源中文标签（与 `app/shared/events/domain/render.py` 同义）
+WATCH_TRIGGER_LABELS: dict[str, str] = {
+    "limit_up": "涨停",
+    "limit_down": "跌停",
+    "custom": "自定义阈值",
+}
+
+
+def _fmt_price(value: Any) -> str:
+    """点位 / 价格：两位小数；拿不到给 `—`（**不写 0**，缺数据不当 0）。"""
+    try:
+        return f"{float(value):.2f}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _fmt_pct(value: Any, *, signed: bool = True) -> str:
+    """比例（`0.0312` = 3.12%）→ `+3.12%`；拿不到给 `—`。
+
+    `RATIO` 列存的是比例不是百分数，展示层统一走这里，别各自 ×100。
+    `signed=False` 用于「炸板率」这类没有方向的比率。
+    """
+    try:
+        return f"{float(value) * 100:{'+' if signed else ''}.2f}%"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _fmt_amount(value: Any, *, signed: bool = False) -> str:
+    """金额：≥1 万用「万」（`12.35万`），否则按元（`+2340.50`）。"""
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    sign = "+" if signed else ""
+    return f"{amount / 10000:{sign}.2f}万" if abs(amount) >= 10000 else f"{amount:{sign}.2f}"
+
+
+def _fmt_weight(value: Any) -> str:
+    """净值占比（`0.624` → `62.4%`）；拿不到给 `—`。"""
+    try:
+        return f"{float(value) * 100:.1f}%"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _fmt_clock(value: Any) -> str:
+    """ISO 时间串 → `HH:MM`（秒没有信息量，快照只到分钟）。"""
+    text = str(value or "")
+    return text[11:16] if len(text) >= 16 else "—"
+
+
+def _fmt_day(value: Any) -> str:
+    """`2026-11-26` → `11-26`（同年不重复年份，跨年也不会歧义到「哪天」。）"""
+    text = str(value or "")
+    return text[5:10] if len(text) >= 10 else text
+
+
+def _daily_label(items: list[dict[str, Any]]) -> str:
+    """日线类数据（指数 / 板块）的时点：**全部同一个交易日**就只标一次。
+
+    盘中所有指数/板块都是上一交易日的收盘，逐条标 `（11-26 收盘）` 会重复六次，
+    把一段本该几百 token 的块撑成噪声。只有日期不一致（部分缺失/部分旧）时才逐条标。
+    """
+    days = {_fmt_day(item.get("as_of")) for item in items if item.get("stale")}
+    if len(days) == 1:
+        return f"（{next(iter(days))} 收盘）"
+    return ""
+
+
+def _item_mark(item: dict[str, Any], *, grouped: bool) -> str:
+    """单条的时点标记：`grouped=True` 时整组已经标过，这里就不再重复。"""
+    if item.get("price") is None and item.get("change_pct") is None:
+        return "（缺失）"
+    if item.get("stale") and not grouped:
+        return f"（{_fmt_day(item.get('as_of'))} 收盘）"
+    return ""
+
+
+def _quote_snapshot_lines(ctx: WakeContext) -> list[str]:
+    """唤醒行情快照（item 269-A）：agent 醒来零工具调用就能看懂的五行。
+
+    数据由服务端在**认领回执**里从库装配好（`app/analysis/application/wake_snapshot.py`），
+    这里只做渲染——listener 不查库、不打接口。
+
+    `None` / 空壳 = 开关关或取数失败 → 返回空列表，prompt 与改造前逐字节一致
+    （需求 1「关闭时行为与今天一致」、需求 5「降级为无快照段」）。
+    """
+    snapshot = ctx.quote_snapshot
+    if not isinstance(snapshot, dict):
+        return []
+
+    lines: list[str] = []
+
+    indexes = [item for item in (snapshot.get("indexes") or []) if isinstance(item, dict)]
+    if indexes:
+        label = _daily_label(indexes)
+        parts = [
+            f"{item.get('name') or item.get('key')} {_fmt_price(item.get('price'))} "
+            f"{_fmt_pct(item.get('change_pct'))}"
+            f"{_item_mark(item, grouped=bool(label))}"
+            for item in indexes
+        ]
+        lines.append(f"- 指数{label}：" + " ｜ ".join(parts))
+
+    pools = snapshot.get("pools")
+    if isinstance(pools, dict):
+        text = (
+            f"- 三池：涨停 {_fmt_count(pools.get('limit_up_count'))}"
+            f" / 炸板 {_fmt_count(pools.get('broken_board_count'))}"
+            f" / 跌停 {_fmt_count(pools.get('limit_down_count'))}"
+            f"，炸板率 {_fmt_pct(pools.get('broken_board_rate'), signed=False)}"
+            f"，最高 {_fmt_count(pools.get('max_board'))} 板"
+            f"（{_fmt_clock(pools.get('as_of'))} 拍）"
+        )
+        if pools.get("stale"):
+            text += " **陈旧**"
+        lines.append(text)
+
+    positions = snapshot.get("positions")
+    if isinstance(positions, dict):
+        if not positions.get("count"):
+            # 空仓是事实（查询成功、一只都没有），写出来比留白有用；
+            # 但「查不到」走的是 `positions=None` + `gaps`，两条路不能混。
+            lines.append("- 持仓：空仓")
+        else:
+            text = (
+                f"- 持仓：{_fmt_count(positions.get('count'))} 只，"
+                f"市值 {_fmt_amount(positions.get('market_value'))}，"
+                f"浮盈亏 {_fmt_amount(positions.get('unrealized_pnl'), signed=True)}，"
+                f"占比 {_fmt_weight(positions.get('weight'))}"
+                f"（{_fmt_clock(positions.get('as_of'))} 估值"
+            )
+            text += "，**陈旧**）" if positions.get("stale") else "）"
+            lines.append(text)
+
+    hits = [item for item in (snapshot.get("watch_hits") or []) if isinstance(item, dict)]
+    if hits:
+        parts = [
+            f"{item.get('name') or item.get('code')}"
+            f"（{WATCH_TRIGGER_LABELS.get(str(item.get('trigger')), item.get('trigger') or '命中')}）"
+            f" {_fmt_pct(item.get('change_pct'))}"
+            for item in hits
+        ]
+        lines.append("- 自选命中：" + " ｜ ".join(parts))
+
+    sectors = [item for item in (snapshot.get("sectors") or []) if isinstance(item, dict)]
+    if sectors:
+        label = _daily_label(sectors)
+        parts = [
+            f"{item.get('board_name') or item.get('board_code')} "
+            f"{_fmt_pct(item.get('change_pct'))}"
+            f"{_item_mark(item, grouped=bool(label))}"
+            for item in sectors
+        ]
+        lines.append(f"- 板块{label}：" + " ｜ ".join(parts))
+
+    gaps = [str(gap) for gap in (snapshot.get("gaps") or []) if gap]
+    if gaps:
+        # 缺口必须写在段里：agent 要知道「这几个数不是没有，是没采到」，
+        # 否则会把「缺」当成「平静」。
+        lines.append("- 缺口：" + "；".join(gaps))
+
+    if not lines:
+        return []
+    text = "\n".join(lines)
+    if len(text) > QUOTE_SNAPSHOT_MAX_CHARS:
+        # 超预算说明有人往行情流里塞了全市场：截断并明说，别悄悄变胖。
+        logger.warning(
+            "行情流段超长（%d 字，上限 %d），已截断", len(text), QUOTE_SNAPSHOT_MAX_CHARS
+        )
+        return (text[: QUOTE_SNAPSHOT_MAX_CHARS - 1] + "…").split("\n")
+    return lines
+
+
+def _fmt_count(value: Any) -> str:
+    """计数：整数原样，拿不到给 `—`（不写 0）。"""
+    if value is None:
+        return "—"
+    try:
+        return str(int(value))
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _event_delta_text(delta: EventDelta | None) -> str:
+    """事件增量段正文（item 273-S3）：没有可说的就返回空串，整段不出现。
+
+    「无新增」不发——增量段只承载**新东西**；拿不到计数（`None`）与重启后第一轮仍发，
+    因为那不是「没有新增」，而是「不知道怎么算」，agent 需要那条查询入口。
+    """
+    hint = _event_hint(delta)
+    if not hint:
+        return ""
+    return f"{EVENT_DELTA_TITLE}\n\n{hint}"
+
+
+def _market_stream_text(ctx: WakeContext) -> str:
+    """行情流增量段正文（item 273-S3）：快照为空时整段不出现（不写「无行情流」占行）。"""
+    lines = _quote_snapshot_lines(ctx)
+    if not lines:
+        return ""
+    return f"{MARKET_STREAM_TITLE}\n\n" + "\n".join(lines)
+
+
+def _now_text(ctx: WakeContext, *, fallback: str) -> str:
+    """「现在」那一行：时间 + 市场时段语境（item 273-S3）。
+
+    语境（盘前 / 集合竞价 / 早盘 / 午休 / 午盘 / 收盘集合竞价 / 盘后 / 休市 / xx休市）
+    由服务端下发；listener 本片不额外打 `/market/session`（不依赖网络），没有语境时只保留
+    时间文本，一个字都不多。
+    """
+    text = ctx.now_text or fallback
+    session_label = ctx.session_label.strip()
+    return f"{text}（{session_label}）" if session_label else text
+
+
+def _session_memory(ctx: WakeContext, memory_index: str) -> PromptSection:
+    title = "## 你记得的事"
+    lines = [title]
+    if memory_index.strip():
+        lines.append(memory_index.strip())
+    if ctx.local_tools_allowed:
+        lines.append(
+            "阅读 `AGENTS.md` 和 `SOUL.md` 恢复长期协作约定。"
+            "已记录的事实见 `MEMORY.md`，主题详情见 `memory/`。"
+        )
+    lines.append(
+        "按需调用 `desk_get` 查看立场、`note_list` 查日记、"
+        "`plan_list` 查计划、`agenda_list` 查议程。"
+    )
+    return PromptSection("memory", title, "workspace.memory", "\n\n".join(lines))
+
+
 def _situation(ctx: WakeContext) -> str:
+    now_text = _now_text(ctx, fallback="（见 MCP 工具返回的 as_of，不要凭记忆猜时间）")
     lines = [
         f"- 唤醒来源：**{ctx.origin or 'unknown'}**（{_source_label(ctx.origin)}）",
         f"- 触发事件：`{ctx.event_type or '未指定'}`",
         f"- 会话号：`{ctx.session_id}`",
-        f"- 现在：{ctx.now_text or '（见 MCP 工具返回的 as_of，不要凭记忆猜时间）'}",
+        f"- 现在：{now_text}",
     ]
     lines.extend(_directive_lines(ctx))
     lines.append("")
@@ -376,7 +1571,9 @@ def _situation(ctx: WakeContext) -> str:
         )
     elif ctx.access == "held":
         quota = ctx.max_held_orders_per_day
-        quota_text = "每日自主下单上限以服务端返回为准" if quota is None else f"今天最多自主下 {quota} 笔"
+        quota_text = (
+            "每日自主下单上限以服务端返回为准" if quota is None else f"今天最多自主下 {quota} 笔"
+        )
         lines.append(
             "**当次授权：held（连续竞价内限量自主）**\n"
             "这次是平台自动触发的唤醒。**连续竞价（09:30–11:30 / 13:00–14:57）里你可以"
@@ -384,66 +1581,288 @@ def _situation(ctx: WakeContext) -> str:
             "`risk.held_order_quota_exceeded`（消息里有已用/上限），别重试。\n"
             "集合竞价（09:15–09:25 / 14:57–15:00）与非交易时段不要下单——价格未定或盘已收，"
             "`order_place` 会被风控拒。持仓有风险时先写 note / 改 plan / 排 agenda，"
-            "必要时调 `order_cancel` 撤掉未成交的旧单（撤单任何时候都不受限）。"
+            "必要时调 `order_cancel` 撤掉未成交的旧单（撤单任何时候都不受限）。\n"
+            + HELD_AUTOEXEC_LIMIT
         )
     else:
         lines.append(
             "**当次授权：full（按 mandate 全权）**\n"
             "owner 已明确让你自主行动；仍受风控前置检查（涨跌停价 / 价格笼子 / 仓位 / 日亏 / 流动性 / 禁买池 / 重复单）。"
         )
-    return "## 二、现在什么情况\n\n" + "\n".join(lines)
+    return "## 现在什么情况\n\n" + "\n".join(lines)
+
+
+#: 配置变更增量块的标题（**只在续用轮出现**，见 `_config_delta_text`）。
+CONFIG_DELTA_TITLE = "## 配置变更（增量）"
+
+#: 资金/比赛增量块的标题（全量轮也出现：钱变了要立刻醒目）。
+CAPITAL_DELTA_TITLE = "## 资金与比赛变化（增量）"
+
+#: 配置变更事件类型（`shared/events/domain/config_diff.py`）。
+CONFIG_DELTA_EVENT_TYPE = "agent.config_changed"
+
+#: 归到资金块的比赛事件（§5.8.4）：名次与赛程变化不值得单独开段。
+CAPITAL_BLOCK_EVENT_TYPES: frozenset[str] = frozenset(
+    {"trading.capital_changed", "contest.status_changed"}
+)
+
+#: 已经渲染成结构化增量块的事件类型：这些事件不再把原始 payload 贴进「事件内容」。
+DELTA_BLOCK_EVENT_TYPES: frozenset[str] = CAPITAL_BLOCK_EVENT_TYPES | {
+    CONFIG_DELTA_EVENT_TYPE
+}
+
+#: 配置块最多逐条列几项（其余折成一行指向工具）：一次批量改配置不该把段撑爆。
+CONFIG_DELTA_MAX_FIELDS = 12
+
+#: 资金块最多列几条（一轮可能合并了多条资金事件）。
+CAPITAL_DELTA_MAX_LINES = 12
+
+#: 单个新旧值的展示上限：配置里可能有长 brief，整段贴进来会挤掉真正重要的字段。
+DELTA_VALUE_MAX_CHARS = 60
+
+#: 比赛状态 → 中文（只用于资金块那一行；别处仍用枚举值）。
+_CONTEST_STATUS_LABELS: dict[str, str] = {
+    "draft": "草稿",
+    "announcing": "报名中",
+    "applying": "报名中",
+    "running": "进行中",
+    "settling": "结算中",
+    "finished": "已结束",
+    "archived": "已归档",
+    "cancelled": "已取消",
+}
+
+
+def _delta_value(value: Any) -> str:
+    """配置新旧值 → 一行可读文本；`None`/空串表示「未设置」，不写成 0 或空。"""
+    if value is None or value == "":
+        return "（未设置）"
+    if isinstance(value, bool):
+        return "开" if value else "关"
+    if isinstance(value, (list, tuple)):
+        items = [str(item) for item in value if str(item)]
+        return "、".join(items) if items else "（空）"
+    text = str(value)
+    if len(text) > DELTA_VALUE_MAX_CHARS:
+        return text[: DELTA_VALUE_MAX_CHARS - 1] + "…"
+    return text
+
+
+def _delta_money(value: Any) -> str:
+    """金额 → `¥100,000.00`；拿不到返回空串（资金块里就少那半句，不写 0）。"""
+    if value is None or isinstance(value, bool):
+        return ""
+    try:
+        amount = float(str(value))
+    except (TypeError, ValueError):
+        return ""
+    return f"¥{amount:,.2f}"
+
+
+def _config_delta_text(ctx: WakeContext) -> str:
+    """配置变更增量块（§5.5）。**只给续用轮**：重建轮的新会话 system 里已是最新配置。
+
+    payload 里没有 `changed`（老服务端 / 手工造的事件）时返回空串——宁可这段不出现，
+    也不写一句「有东西变了但说不清」让 agent 自己猜。
+    """
+    if ctx.event_type != CONFIG_DELTA_EVENT_TYPE:
+        return ""
+    payload = ctx.event_payload or {}
+    raw = payload.get("changed")
+    changed = [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+    if not changed:
+        return ""
+    lines = [CONFIG_DELTA_TITLE, ""]
+    summary = str(payload.get("summary") or "").strip()
+    head = summary or f"平台改了 {len(changed)} 项配置"
+    lines.append(f"- {head}（**以本条为准，system 里的旧快照作废**）")
+    for item in changed[:CONFIG_DELTA_MAX_FIELDS]:
+        name = str(item.get("field") or "")
+        label = CONFIG_FIELDS[name].label if name in CONFIG_FIELDS else ""
+        suffix = f"（{label}）" if label else ""
+        lines.append(
+            f"  - `{name}`{suffix}：{_delta_value(item.get('old'))} → "
+            f"{_delta_value(item.get('new'))}"
+        )
+    if len(changed) > CONFIG_DELTA_MAX_FIELDS:
+        rest = len(changed) - CONFIG_DELTA_MAX_FIELDS
+        lines.append(f"  - （还有 {rest} 项，用 `agent_whoami` 查完整现状）")
+    lines.append(
+        "- 权限 / 额度类变更平台已生效，按新配置继续；需要完整现状用 `agent_whoami` / "
+        "`subscribe_list`，不要用旧数字推算。"
+    )
+    return "\n".join(lines)
+
+
+def _capital_line(payload: Mapping[str, Any]) -> str:
+    """一条资金事件的渲染（§5.8.4）。"""
+    kind = str(payload.get("kind") or "")
+    account = payload.get("account_id")
+    account_text = f"账户 #{account}" if account else "账户"
+    if str(payload.get("account_kind") or "") == "contest":
+        account_text += "（比赛账户）"
+    contest = payload.get("contest_id")
+    if contest:
+        account_text += f"，比赛 #{contest}"
+    if kind == "account_archived":
+        # 归档必须显式说「别再用它下单」：钱已退回本金池，这个账户不再是它的可用资金
+        return f"- {account_text} 已归档，余额已退回本金池，**不要再用它下单**。"
+    head = {
+        "allocate": "入金",
+        "withdraw": "转出",
+        "pool_topup": "本金池充值",
+        "pool_withdraw": "本金池取回",
+        "contest_fund": "比赛入金",
+        "contest_fee": "报名费扣款",
+        "contest_prize": "比赛奖金",
+        "contest_refund": "比赛退款",
+    }.get(kind, kind or "资金变动")
+    amount = _delta_money(payload.get("amount"))
+    total = _delta_money(payload.get("total"))
+    available = _delta_money(payload.get("available"))
+    text = f"- {head}" + (f" {amount}" if amount else "")
+    parts = [account_text]
+    if total:
+        parts.append(f"总额 {total}")
+    if available:
+        parts.append(f"可用 {available}")
+    text += "（" + "；".join(parts) + "）"
+    tails = [
+        str(item).strip()
+        for item in (payload.get("as_of"), payload.get("reason"))
+        if str(item or "").strip()
+    ]
+    if tails:
+        text += "：" + "，".join(tails)
+    return text + "。"
+
+
+def _contest_line(payload: Mapping[str, Any]) -> str:
+    """比赛状态事件的渲染。"""
+    contest = payload.get("contest_id")
+    contest_text = f"比赛 #{contest}" if contest else "比赛"
+    status = str(payload.get("to") or payload.get("status") or "").strip()
+    label = _CONTEST_STATUS_LABELS.get(status, status)
+    return f"- {contest_text} 状态：{label}。" if label else ""
+
+
+def _capital_delta_text(ctx: WakeContext) -> str:
+    """资金/比赛增量块（§5.8.4）。全量轮也渲染：钱变了必须醒目。
+
+    payload 带 `events`（这一轮合并了多条资金事件）时逐条渲染，否则只渲染触发那条。
+    """
+    if ctx.event_type not in CAPITAL_BLOCK_EVENT_TYPES:
+        return ""
+    payload = ctx.event_payload or {}
+    if ctx.event_type == "trading.capital_changed":
+        raw = payload.get("events")
+        items = (
+            [item for item in raw if isinstance(item, dict)]
+            if isinstance(raw, list)
+            else [payload]
+        )
+        rendered = [line for line in (_capital_line(item) for item in items) if line]
+    else:
+        rendered = [line for line in [_contest_line(payload)] if line]
+    if not rendered:
+        return ""
+    lines = [CAPITAL_DELTA_TITLE, ""]
+    lines.extend(rendered[:CAPITAL_DELTA_MAX_LINES])
+    if len(rendered) > CAPITAL_DELTA_MAX_LINES:
+        rest = len(rendered) - CAPITAL_DELTA_MAX_LINES
+        lines.append(f"- （还有 {rest} 条，用 `account_query` 查当前余额）")
+    lines.append(
+        "- 金额以本条与工具返回为准；持仓与可用的实时值用 `account_query` / `position_query`。"
+    )
+    return "\n".join(lines)
 
 
 def _non_trader_tools() -> str:
     """非交易角色的工具段：只列读/记/排，并明说没有 order_*。"""
-    return """## 三、你能用什么工具
-
-全部经 MCP 提供，返回统一 `{fact, gap, evidence, as_of}`——**数字以 fact 为准，gap 表示拿不到，
-gap 不是 0**，不要自己估算补齐。
-
-- 读：`quote_get` `kline_get` `limit_up_pool_get` `dragon_tiger_get` `sector_flow_get`
-  `news_get` `emotion_get` `seal_snapshot_get` `account_query` `position_query` `order_query`
-  `trade_query` `ledger_get` `desk_get` `candidate_list`
-- 记：`note_add`（claim + evidence 必填，confidence 0~1）、`desk_set`、`plan_create` `plan_update`
-- 排：`wake_schedule`（到点再唤醒自己）、`agenda_add`、`event_create`（每天最多 3 条）
-- 动作：`watch_create` `watch_cancel`
-- **没有** `order_place` / `order_cancel`：你的角色不交易（工具清单里也不会出现）
-"""
+    return _registered_tools_text(trading_enabled=False, capabilities=())
 
 
 def _tools(ctx: WakeContext) -> str:
-    if not is_trader(ctx):
-        return _non_trader_tools()
-    blocked = (
-        "`order_place`（本次 held：owner 开了「自动执行」才能在连续竞价内下；"
-        "没开会被拒 `risk.autoexec_disabled`，只能提醒 owner）"
-        if ctx.access == "held"
-        else "`order_place`"
+    """交易角色的工具段。
+
+    **这一段属于 static（走 system 通道），内容必须与 `ctx.access` 无关**：`access`
+    随唤醒来源在 full / held 之间翻，任何一处跟着它变都会让 `static_fingerprint`
+    每轮抖动，续用判定「system 段变更」→ 每两轮丢一次会话、重发全量（item 243 S1a）。
+    与授权相关的话写在 `_situation`（dynamic）里。
+    """
+    return _registered_tools_text(
+        trading_enabled=ctx.trading_enabled,
+        capabilities=list(ctx.capabilities),
+        catalog=ctx.registered_tools,
     )
-    body = f"""\
-## 三、你能用什么工具
 
-全部经 MCP 提供，返回统一 `{{fact, gap, evidence, as_of}}`——**数字以 fact 为准，gap 表示拿不到，
-gap 不是 0**，不要自己估算补齐。
 
-- 读：`quote_get` `kline_get` `overseas_get` `limit_up_pool_get` `dragon_tiger_get`
-  `sector_flow_get` `news_get` `account_query` `position_query` `order_query` `trade_query` `desk_get`
-- 记：`note_add`（claim + evidence 必填，confidence 0~1）、`desk_set`、`plan_create` `plan_update`
-- 排：`wake_schedule`（到点再唤醒自己）、`agenda_add`、`event_create`（每天最多 3 条）
-- 动作：{blocked} `order_cancel` `watch_create` `watch_cancel`
-"""
-    return body
+def _registered_tools_text(*, trading_enabled: bool, capabilities: Sequence[str], catalog: dict[str, str] | None = None) -> str:
+    """从轻量能力目录生成工具清单，避免 listener 导入服务端 MCP/FastAPI 栈。"""
+    from app.agent.domain.tool_capabilities import (
+        ACCOUNT_READ_TOOLS,
+        MARKET_READ_TOOLS,
+        OWNER_CONFIG_TOOLS,
+        STRATEGY_READ_TOOLS,
+        STRATEGY_WRITE_TOOLS,
+        TRADING_WRITE_TOOLS,
+        visible_tool_names,
+    )
+
+    category_sets = (
+        ("行情与研究", MARKET_READ_TOOLS),
+        ("账户与交易", ACCOUNT_READ_TOOLS | TRADING_WRITE_TOOLS),
+        ("订阅、唤醒与记忆", STRATEGY_READ_TOOLS | STRATEGY_WRITE_TOOLS),
+        ("角色、打法与账户配置", OWNER_CONFIG_TOOLS),
+    )
+    names = sorted(catalog) if catalog is not None else sorted(
+        MARKET_READ_TOOLS
+        | ACCOUNT_READ_TOOLS
+        | TRADING_WRITE_TOOLS
+        | STRATEGY_READ_TOOLS
+        | STRATEGY_WRITE_TOOLS
+        | OWNER_CONFIG_TOOLS
+    )
+    visible = set(visible_tool_names(names, capabilities, trading_enabled))
+    categories: dict[str, list[tuple[str, str]]] = {label: [] for label, _ in category_sets}
+    categories["其它"] = []
+    for name in names:
+        if name not in visible:
+            continue
+        for label, members in category_sets:
+            if name in members:
+                categories[label].append((name, (catalog or {}).get(name, "")))
+                break
+        else:
+            categories["其它"].append((name, (catalog or {}).get(name, "")))
+
+    lines = [
+        "## 你能用什么工具",
+        "",
+        "以下清单按本服务的工具能力目录生成，并已按你的角色能力过滤。工具返回统一",
+        "`{fact, gap, evidence, as_of}`；数字以 `fact` 为准，`gap` 表示缺失或限制，不代表 0。",
+    ]
+    for label, _ in category_sets:
+        if categories[label]:
+            lines.extend(["", f"### {label}"])
+            for name, description in categories[label]:
+                summary = f" — {description}" if description else ""
+                lines.append(f"- `{name}`{summary}")
+    if categories["其它"]:
+        lines.extend(["", "### 其它"])
+        for name, description in categories["其它"]:
+            summary = f" — {description}" if description else ""
+            lines.append(f"- `{name}`{summary}")
+    return "\n".join(lines)
 
 
 #: 整份 prompt 的字符预算（item 219）。100k 是**上限不是目标**：正常一轮约 5k，
-#: 只有 memory 笔记/事件堆到异常多时才裁，避免一次唤醒把上下文撑爆。
+#: 只有工具段异常膨胀时才裁，避免一次唤醒把上下文撑爆。
 DEFAULT_PROMPT_MAX_CHARS = 100_000
 #: 覆盖整份 prompt 预算的环境变量；`0` = 不裁（全量，排障用）。
 PROMPT_MAX_CHARS_ENV = "ARENA_PROMPT_MAX_CHARS"
 
 #: 预算标记（折在正文里，让 agent 知道「旧内容不是不存在，是被折叠了」）
-PROMPT_FOLDED_NOTES = "……（已按 {label} 预算折叠更早的笔记 {count} 条）"
-PROMPT_FOLDED_EVENTS = "- ……（已按 {label} 预算折叠更早的事件 {count} 条）"
 PROMPT_FOLDED_TOOLS = "……（已按 {label} 预算折叠工具段的说明）"
 
 
@@ -463,59 +1882,38 @@ def _budget_label(budget: int) -> str:
     return f"{budget // 1000}k" if budget and budget % 1000 == 0 else str(budget)
 
 
-def _last_time(
-    desk: dict[str, Any] | None,
-    notes: list[dict[str, Any]] | None,
-    *,
-    keep_notes: int | None = None,
-    folded: int = 0,
-    label: str = "",
-) -> str:
-    """拼「## 四、上次你留了什么」。
-
-    `keep_notes` / `folded` / `label` 只在压预算时用：保留最新 N 条笔记，被折掉的条数
-    写成 `……（已按 100k 预算折叠更早的笔记 N 条）`。不传时逐字节等于改动前的全量输出。
-    """
-    head = "## 四、上次你留了什么\n\n"
-    lines: list[str] = []
-    if desk:
-        if desk.get("thesis"):
-            lines.append(f"- 你的主线判断：{desk['thesis']}")
-        questions = desk.get("open_questions") or []
-        if questions:
-            lines.append("- 还挂着的疑问：" + "；".join(str(q) for q in questions[:5]))
-        watch = desk.get("watchlist") or []
-        if watch:
-            lines.append("- 你在盯的标的：" + "、".join(str(c) for c in watch[:10]))
-    note_list = list(notes or [])[:3]
-    keep = len(note_list) if keep_notes is None else max(0, min(keep_notes, len(note_list)))
-    for note in note_list[:keep]:
-        lines.append(
-            f"- 笔记「{note.get('subject', '')}」：{note.get('claim', '')}"
-            f"（置信度 {note.get('confidence', '?')}）"
-        )
-    if folded:
-        lines.append(PROMPT_FOLDED_NOTES.format(label=label, count=folded))
-    if not lines:
-        lines.append("- 你还没有留下任何东西（desk 是空的、没有笔记）——先弄清楚再动手。")
-    return head + "\n".join(lines)
-
-
 def build_resume_sections(
-    ctx: WakeContext, *, owner_notes: str = ""
+    ctx: WakeContext,
+    *,
+    owner_notes: str = "",
+    event_delta: EventDelta | None = None,
+    memory_index: str = "",
+    last_notes_hash: str = "",
 ) -> list[PromptSection]:
     """续用会话时的增量 prompt 分段（`docs/agent-chat-latency.md` 优化项 C）。
 
     `--resume` 已经把上一轮的身份、desk、笔记、owner 指令全部带回来了，
     这里只补「这一轮新发生了什么 + 当次授权」，避免每次重灌 3.6KB 上下文。
+    **静态段一概不发**（item 273 S1）：system 11 段在会话创建时注入过一次，续用轮
+    再发会重复且破坏 `rebuild_key` 的语义（要更新 system 就重建会话，不是补发）。
+    记忆索引每轮都补：本地文件可能刚被同步/冲突另存，上一轮的索引已经过期。
+    `config_delta` / `capital_delta`（item 273-S2）也在这里补：会话创建后发生的配置与
+    资金变化，system 里没有，只能靠增量块让 agent 知道「旧快照作废」。
+
+    owner_notes 哈希门控（item 273-S3）：`ctx.notes_hash` 与本轮复用会话记录里的
+    `last_notes_hash` 相同 → 笔记没变，上一轮会话里已经有了，**整段省略**。任一侧为空
+    （没有笔记文件 / 老记录没存哈希 / 不是复用轮）→ 按「必发」处理，宁可重复一次。
     """
     delta_lines = [
         f"- 唤醒来源：**{ctx.origin or 'unknown'}**（{_source_label(ctx.origin)}）",
         f"- 触发事件：`{ctx.event_type or '未指定'}`",
         f"- 会话号：`{ctx.session_id}`",
-        f"- 现在：{ctx.now_text or '以 MCP 工具返回的 as_of 为准'}",
+        f"- 现在：{_now_text(ctx, fallback='以 MCP 工具返回的 as_of 为准')}",
     ]
     delta_lines.extend(_directive_lines(ctx))
+    if memory_index.strip():
+        delta_lines.append("")
+        delta_lines.append(memory_index.strip())
     if ctx.access == "held":
         quota = ctx.max_held_orders_per_day
         quota_text = "额度以服务端为准" if quota is None else f"今日最多自主下 {quota} 笔"
@@ -523,6 +1921,9 @@ def build_resume_sections(
             "- **当次授权：held**（连续竞价 09:30–11:30 / 13:00–14:57 内可自主下单，"
             f"{quota_text}，受 mandate 约束；集合竞价与非交易时段会被拒；撤单不受限）"
         )
+        # 续用轮也要带上授权限制：上一轮的静态段里没有它（S1a 已把它从 tools 挪走）。
+        if is_trader(ctx):
+            delta_lines.append(f"- {HELD_AUTOEXEC_LIMIT}")
     else:
         delta_lines.append("- **当次授权：full**（按 mandate 全权，仍受风控前置检查）")
     if not is_trader(ctx):
@@ -541,7 +1942,33 @@ def build_resume_sections(
             ),
         )
     ]
-    if owner_notes.strip():
+    # 增量段（item 273-S3）：事件增量与行情流跟在同一处——续用轮只发「自上次唤醒以来
+    # 新增的东西」，没有内容时整段省略（不写「无新增」「无行情流」占行）。
+    for key, title, text in (
+        ("event_delta", EVENT_DELTA_TITLE, _event_delta_text(event_delta)),
+        ("market_stream", MARKET_STREAM_TITLE, _market_stream_text(ctx)),
+    ):
+        if text:
+            sections.append(
+                PromptSection(key=key, title=title, source="wake.claim", text=text)
+            )
+    # 增量块（item 273-S2）：续用轮的 system 是**创建会话那一刻**的快照，之后的配置/资金
+    # 变化只能靠这里补。`config_delta` 只在这条路径出现——重建轮走 `build_prompt_sections`
+    # （新 session、system 已是最新），同一份变更再叠一遍会自相矛盾。
+    for key, title, text in (
+        ("config_delta", CONFIG_DELTA_TITLE, _config_delta_text(ctx)),
+        ("capital_delta", CAPITAL_DELTA_TITLE, _capital_delta_text(ctx)),
+    ):
+        if text:
+            sections.append(
+                PromptSection(key=key, title=title, source="event.payload", text=text)
+            )
+    notes_unchanged = (
+        bool(owner_notes.strip())
+        and bool(ctx.notes_hash)
+        and ctx.notes_hash == last_notes_hash
+    )
+    if owner_notes.strip() and not notes_unchanged:
         sections.append(
             PromptSection(
                 key="owner_notes",
@@ -550,34 +1977,37 @@ def build_resume_sections(
                 text="## owner 的持久指令（只读，不许改）\n" + owner_notes.strip(),
             )
         )
-    sections.append(
-        PromptSection(
-            key="closing",
-            title="## 收尾（必须）",
-            source="static.prompt",
-            text=CLOSING_RULES,
-        )
-    )
     return sections
 
 
-def build_resume_prompt(ctx: WakeContext, *, owner_notes: str = "") -> str:
-    """续用会话时的增量 prompt 字符串（薄壳，内容由 `build_resume_sections` 决定）。"""
-    return render(build_resume_sections(ctx, owner_notes=owner_notes))
-
-
-def _trim_prompt_sections(
-    sections: list[PromptSection],
+def build_resume_prompt(
+    ctx: WakeContext,
     *,
-    desk: dict[str, Any] | None,
-    notes: list[dict[str, Any]] | None,
-    recent: list[dict[str, Any]] | None,
-) -> list[PromptSection]:
+    owner_notes: str = "",
+    event_delta: EventDelta | None = None,
+    memory_index: str = "",
+    last_notes_hash: str = "",
+) -> str:
+    """续用会话时的增量 prompt 字符串（薄壳，内容由 `build_resume_sections` 决定）。"""
+    return render(
+        build_resume_sections(
+            ctx,
+            owner_notes=owner_notes,
+            event_delta=event_delta,
+            memory_index=memory_index,
+            last_notes_hash=last_notes_hash,
+        )
+    )
+
+
+def _trim_prompt_sections(sections: list[PromptSection]) -> list[PromptSection]:
     """整份 prompt 超预算时才裁（item 219 的 100k 上限）。
 
-    顺序：**memory**（先丢最旧的笔记，保留「还挂着的疑问」与「主线判断」）→ **recent**
-    （从最旧的往前丢）→ **tools**（先丢「返回统一 {fact,gap,…}」说明段，再截尾部）。
-    `who` / `situation` / `closing` 永不裁：会话号、当次授权、收尾契约是运行必需。
+    记忆/事件段已不再注入后，唯一会被裁的是 **tools**：先丢「返回统一 {fact,gap,…}」
+    说明段，再退化成截尾部。`who` / `role` / `playbook` / `situation` / `owner_notes` /
+    `closing` 永不在这里裁：会话号、当次授权、只读契约、收尾契约是运行必需；角色 / 打法两段
+    有角色档位自己的 `max_chars`（`_cap_half_stable`），在这里再动会让「同类事件逐字节
+    相同」这条前提失效。
 
     未超预算时原样返回（逐字节不变，`truncated` 全 False）；裁过的段才置 `truncated=True`，
     并在正文里留预算标记。
@@ -597,36 +2027,17 @@ def _trim_prompt_sections(
                 )
                 return
 
-    # 1) memory：先丢最旧的笔记（新→旧保留），疑问与主线判断不动。
-    note_list = list(notes or [])[:3]
-    kept = len(note_list)
-    while len(render(trimmed)) > budget and kept > 0:
-        kept -= 1
-        replace(
-            "memory",
-            _last_time(
-                desk, note_list, keep_notes=kept, folded=len(note_list) - kept, label=label
-            ),
-        )
-
-    # 2) recent：从最旧的往前丢（可见条数从 10 往下收）。
-    events = list(recent or [])
-    visible = min(10, len(events))
-    limit = visible
-    while len(render(trimmed)) > budget and limit > 0:
-        limit -= 1
-        replace(
-            "recent", _recent(events, limit, folded=visible - limit, label=label)
-        )
-
-    # 3) tools：先丢说明段（次要说明），再退化成截尾部。
+    # 1) tools：先丢说明段（次要说明），再退化成截尾部。
     if len(render(trimmed)) > budget:
         tools_text = next((s.text for s in trimmed if s.key == "tools"), "")
         blocks = tools_text.split("\n\n")
         if len(blocks) > 2:
             replace(
                 "tools",
-                "\n\n".join(blocks[:1] + blocks[2:]) + "\n" + PROMPT_FOLDED_TOOLS + "\n",
+                "\n\n".join(blocks[:1] + blocks[2:])
+                + "\n"
+                + PROMPT_FOLDED_TOOLS.format(label=label)
+                + "\n",
             )
     if len(render(trimmed)) > budget:
         tools_text = next((s.text for s in trimmed if s.key == "tools"), "")
@@ -639,67 +2050,167 @@ def _trim_prompt_sections(
 def build_prompt_sections(
     ctx: WakeContext,
     *,
-    desk: dict[str, Any] | None = None,
-    notes: list[dict[str, Any]] | None = None,
     owner_notes: str = "",
-    recent: list[dict[str, Any]] | None = None,
+    event_delta: EventDelta | None = None,
+    memory_index: str = "",
 ) -> list[PromptSection]:
-    """拼出一次唤醒的完整 prompt 分段（四段 + 最近事件 + owner 持久指令 + 收尾规则）。"""
-    sections = [
-        PromptSection("who", "## 一、你是谁", "agent.me", _who(ctx)),
-        PromptSection("situation", "## 二、现在什么情况", "wake.claim", _situation(ctx)),
-        PromptSection("tools", "## 三、你能用什么工具", "static.prompt", _tools(ctx)),
-        PromptSection("memory", "## 四、上次你留了什么", "desk+note", _last_time(desk, notes)),
-    ]
-    if recent:
+    """拼出一次唤醒的完整 prompt 分段（system 11 段 + 动态段）。
+
+    段顺序固定（`docs/design/system-prompt-composition.md` §2.1）：system 段按
+    `PROMPT_SECTION_KEYS` 一次给全，动态段（`situation` / `owner_notes`）跟在后面——
+    所以 inline 模式下 `static + "\\n\\n" + dynamic` 就等于 `full`。
+
+    `ctx.prompt_profile.sections` 决定哪些段出现（system 11 段强制保留）；`max_chars`
+    是角色设定 + 打法模板的合计上限，`playbooks` 覆盖同名打法模板。
+
+    记忆（desk / 笔记）与最近事件**故意不在段里**：改由 `desk_get` / `note_list` /
+    `event_list` 按需拉（`docs/design/agent-context-management.md` §4 O1），这里只在
+    `situation` 里留一行计数与入口。`memory_index` 是 workdir 里 `MEMORY.md` 的
+    标题索引（≤2KB，item 243 S4）——同样只给入口，全文让 agent 用 Read 打开。
+    """
+    profile = resolve_prompt_profile(ctx.prompt_profile)
+    wanted = set(profile["sections"])
+    role_text, playbook_text, role_truncated, playbook_truncated = _cap_half_stable(
+        _role_section(ctx), _playbook_section(ctx, profile), int(profile["max_chars"])
+    )
+
+    sections: list[PromptSection] = []
+    if "platform" in wanted:
+        sections.append(
+            PromptSection("platform", "## 平台：A股模拟盘竞技场", "static.prompt", PLATFORM_SECTION)
+        )
+    if "who" in wanted:
+        sections.append(PromptSection("who", "## 你是谁", "agent.me", _who(ctx)))
+    if "owner" in wanted:
+        owner_text = _owner_lines(ctx)
+        if owner_text:
+            sections.append(
+                PromptSection("owner", "## 你的 owner 与账户", "agent.environment", owner_text)
+            )
+    if "competition" in wanted:
+        competition_text = _competition(ctx)
+        if competition_text:
+            sections.append(
+                PromptSection("competition", "## 比赛", "contest.snapshot", competition_text)
+            )
+    if "role" in wanted and role_text:
+        sections.append(
+            PromptSection("role", ROLE_SECTION_TITLE, "agent.me", role_text, role_truncated)
+        )
+    if "playbook" in wanted and playbook_text:
         sections.append(
             PromptSection(
-                "recent", "## 最近事件（倒序，最新在前）", "event.recent", _recent(recent)
+                "playbook",
+                EVENT_PLAYBOOK_TITLE,
+                "playbook",
+                playbook_text,
+                playbook_truncated,
             )
         )
-    if owner_notes.strip():
+    if "capabilities" in wanted:
+        sections.append(
+            PromptSection("capabilities", "## 你能做什么", "static.prompt", _capabilities(ctx))
+        )
+    if "tools" in wanted:
+        source = "mcp.registry" if ctx.registered_tools is not None else "static.prompt"
+        sections.append(PromptSection("tools", "## 你能用什么工具", source, _tools(ctx)))
+    if "subscriptions" in wanted:
+        sections.append(
+            PromptSection(
+                "subscriptions", "## 你的订阅", "agent.environment", _subscriptions_lines(ctx)
+            )
+        )
+    if "config" in wanted:
+        sections.append(PromptSection("config", "## 当前配置", "agent.me", _config_lines(ctx)))
+    if "closing" in wanted:
+        sections.append(PromptSection("closing", "## 收尾（必须）", "static.prompt", CLOSING_RULES))
+    if "situation" in wanted or ctx.event_receipts:
+        sections.append(
+            PromptSection(
+                "situation",
+                "## 现在什么情况",
+                "wake.claim",
+                _situation(ctx),
+            )
+        )
+    sections.append(_session_memory(ctx, memory_index))
+    # 增量段（item 273-S3）：`event_delta`（自上次唤醒新增了什么）与 `market_stream`
+    # （自上次唤醒以来的行情流条目）跟在同一处——先给现状再给变化。两段都是 user_prompt
+    # 通道的动态段（**不能**进 STATIC_SECTION_KEYS，否则每轮都破前缀缓存）；没有内容时
+    # 整段省略，不写「无新增」「无行情流」占行。
+    if "event_delta" in wanted:
+        event_delta_text = _event_delta_text(event_delta)
+        if event_delta_text:
+            sections.append(
+                PromptSection(
+                    "event_delta", EVENT_DELTA_TITLE, "wake.claim", event_delta_text
+                )
+            )
+    if "market_stream" in wanted:
+        market_stream_text = _market_stream_text(ctx)
+        if market_stream_text:
+            sections.append(
+                PromptSection(
+                    "market_stream", MARKET_STREAM_TITLE, "wake.claim", market_stream_text
+                )
+            )
+    # 资金/比赛增量（item 273-S2b）：全量轮也渲染——钱变了必须立刻醒目，且这一段与
+    # system 里的配置快照无关，重建与否都成立。
+    # `config_delta` **故意不在这里**：全量轮就是新会话，system 段已是最新配置，
+    # 再叠加一份增量会让同一事实出现两次（§5.5「重建轮跳过 config_delta」）。
+    if "capital_delta" in wanted:
+        capital_text = _capital_delta_text(ctx)
+        if capital_text:
+            sections.append(
+                PromptSection(
+                    "capital_delta", CAPITAL_DELTA_TITLE, "event.payload", capital_text
+                )
+            )
+    if "owner_notes" in wanted and owner_notes.strip():
         sections.append(
             PromptSection(
                 "owner_notes",
-                "## 五、owner 的持久指令（只读，不许改）",
+                "## owner 的持久指令（只读，不许改）",
                 "owner.notes",
-                "## 五、owner 的持久指令（只读，不许改）\n\n" + owner_notes.strip(),
+                "## owner 的持久指令（只读，不许改）\n\n" + owner_notes.strip(),
             )
         )
-    sections.append(
-        PromptSection("closing", "## 收尾（必须）", "static.prompt", CLOSING_RULES)
-    )
-    return _trim_prompt_sections(sections, desk=desk, notes=notes, recent=recent)
+    return _trim_prompt_sections(sections)
 
 
 def build_prompt(
     ctx: WakeContext,
     *,
-    desk: dict[str, Any] | None = None,
-    notes: list[dict[str, Any]] | None = None,
     owner_notes: str = "",
-    recent: list[dict[str, Any]] | None = None,
+    event_delta: EventDelta | None = None,
+    memory_index: str = "",
 ) -> str:
     """拼出一次唤醒的完整 prompt 字符串（薄壳，内容由 `build_prompt_sections` 决定）。"""
     return render(
         build_prompt_sections(
-            ctx, desk=desk, notes=notes, owner_notes=owner_notes, recent=recent
+            ctx,
+            owner_notes=owner_notes,
+            event_delta=event_delta,
+            memory_index=memory_index,
         )
     )
 
 
 @dataclass(frozen=True, slots=True)
 class PromptSplit:
-    """一轮 prompt 的两层视图（item 227）。
+    """一轮 prompt 的两层视图（item 227 / 267-S1）。
 
-    - `static`：跨唤醒不变的段（`STATIC_SECTION_KEYS`），有 system 通道的客户端走通道；
-    - `dynamic`：本轮才变的段，留在用户消息里；
-    - `full`：改造前的完整 prompt（段顺序、字节都不变）——**inline 时用的就是它**。
+    - `static`：跨唤醒不变的段（`STATIC_SECTION_KEYS` = `PROMPT_SECTION_KEYS` 的 11 个
+      system 段：platform / who / owner / competition / role / playbook / capabilities /
+      tools / subscriptions / config / closing），有 system 通道的客户端走通道，它的
+      `static_fingerprint` 决定「能不能复用会话」；
+    - `dynamic`：本轮才变的段（`DYNAMIC_SECTION_KEYS`：situation / market_stream /
+      event_delta / config_delta / capital_delta / owner_notes / handoff），留在用户消息里；
+    - `full`：完整 prompt（段顺序、字节都不变）——**inline 时用的就是它**。
 
-    注意：`static + "\\n\\n" + dynamic` **不等于** `full`。改造前的段顺序是
-    who / situation / tools / memory / …，static 与 dynamic 是交错的；任何重新拼接
-    都会改动 agent 看到的字节。所以只有 `full` 能当正文，`static` / `dynamic` 只用于
-    「静态段上 system 通道、动态段留用户消息」这一种分发。
+    注意：`static + "\\n\\n" + dynamic` **不等于** `full`（两段各自 `render` 都会补
+    末尾换行）。任何重新拼接都会改动 agent 看到的字节。所以只有 `full` 能当正文，
+    `static` / `dynamic` 只用于「静态段上 system 通道、动态段留用户消息」这一种分发。
     """
 
     full: str
@@ -736,28 +2247,28 @@ def split_sections(sections: list[PromptSection]) -> PromptSplit:
 def split_prompt(
     ctx: WakeContext,
     *,
-    desk: dict[str, Any] | None = None,
-    notes: list[dict[str, Any]] | None = None,
     owner_notes: str = "",
-    recent: list[dict[str, Any]] | None = None,
+    event_delta: EventDelta | None = None,
     handoff: str = "",
+    memory_index: str = "",
 ) -> PromptSplit:
     """拼出一次唤醒的两层 prompt（item 227）。
 
-    `full` 与改造前的 `build_prompt()` 逐字节一致（含轮换轮 handoff 的手工拼接形状）：
+    `full` 与 `build_prompt()` 逐字节一致（含轮换轮 handoff 的手工拼接形状）：
     `build_prompt` 末尾已带两个换行，handoff 段再补两个换行，不加末尾换行。
     """
     sections = list(
         build_prompt_sections(
-            ctx, desk=desk, notes=notes, owner_notes=owner_notes, recent=recent
+            ctx,
+            owner_notes=owner_notes,
+            event_delta=event_delta,
+            memory_index=memory_index,
         )
     )
     full = render(sections)
     if handoff:
         full = f"{full}\n\n{handoff}"
-        sections.append(
-            PromptSection("handoff", HANDOFF_TITLE, "session.handoff", handoff)
-        )
+        sections.append(PromptSection("handoff", HANDOFF_TITLE, "session.handoff", handoff))
     static, dynamic = _partition(sections)
     return PromptSplit(
         full=full,

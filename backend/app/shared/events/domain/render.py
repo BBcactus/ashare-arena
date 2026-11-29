@@ -39,6 +39,30 @@ _WATCH_TRIGGER_LABELS: dict[str, str] = {
     "limit_down": "跌停",
     "custom": "自定义阈值",
 }
+#: watch 条件的中文口径（与 `app/agent/domain/watch.py` 的 metric 同名同义）
+_WATCH_METRIC_LABELS: dict[str, str] = {
+    "price": "价格",
+    "change_pct": "涨幅",
+    "limit_up": "涨停价",
+    "limit_down": "跌停价",
+    # 全市场涨跌家数（单位：家）
+    "advancing_count": "上涨家数",
+    "declining_count": "下跌家数",
+    "limit_up_count": "涨停家数",
+    "limit_down_count": "跌停家数",
+    "broken_board_count": "炸板家数",
+}
+#: 家数指标：条件值渲染成 `3200 家`，不要按价格补两位小数
+_WATCH_COUNT_METRICS: frozenset[str] = frozenset(
+    {
+        "advancing_count",
+        "declining_count",
+        "limit_up_count",
+        "limit_down_count",
+        "broken_board_count",
+    }
+)
+_WATCH_OP_LABELS: dict[str, str] = {">=": "≥", "<=": "≤", ">": ">", "<": "<"}
 _OUTCOME_LABELS: dict[str, str] = {
     "acted": "有动作",
     "noop": "空转",
@@ -196,15 +220,59 @@ def _render_limit_down(payload: dict[str, Any]) -> tuple[str, str]:
 
 def _render_watch_hit(payload: dict[str, Any]) -> tuple[str, str]:
     code, name = _text(payload, "code"), _text(payload, "name")
+    kind = _text(payload, "subject_kind") or "stock"
     trigger = _text(payload, "trigger")
+    conditions = _watch_conditions(payload.get("conditions"))
     detail = [_WATCH_TRIGGER_LABELS.get(trigger, trigger)] if trigger else []
+    if conditions:
+        detail.append(conditions)
+    if kind == "breadth":
+        # 广度目标的标题不写伪代码（code=market），摘要给家数事实
+        metrics = payload.get("metrics")
+        metrics = metrics if isinstance(metrics, dict) else {}
+        summary = _join(
+            f"上涨 {count} 家" if (count := _int(metrics.get("advancing_count"))) is not None else "",
+            f"下跌 {count} 家" if (count := _int(metrics.get("declining_count"))) is not None else "",
+            f"涨停 {count} 家" if (count := _int(metrics.get("limit_up_count"))) is not None else "",
+            f"跌停 {count} 家" if (count := _int(metrics.get("limit_down_count"))) is not None else "",
+            f"炸板 {count} 家" if (count := _int(metrics.get("broken_board_count"))) is not None else "",
+        )
+        return _head("", name, "观察池命中", [item for item in detail if item]), clip(
+            summary, SUMMARY_MAX
+        )
+    # 指数/个股：行情代码有意义；指数摘要仍是点位 + 涨幅
     summary = _join(
         f"现价 {_price(payload.get('price'))} 元" if payload.get("price") is not None else "",
         f"涨幅 {_percent(payload.get('change_pct'))}" if payload.get("change_pct") is not None else "",
     )
-    return _head(code, name, "观察池命中", [item for item in detail if item]), clip(
-        summary, SUMMARY_MAX
-    )
+    return _head(
+        code if kind == "stock" else "", name, "观察池命中", [item for item in detail if item]
+    ), clip(summary, SUMMARY_MAX)
+
+
+def _watch_conditions(raw: Any) -> str:
+    """条件快照 → `涨幅≥5.00%、价格≤10.00`；形状不对就少写，不抛异常。"""
+    if not isinstance(raw, list):
+        return ""
+    parts: list[str] = []
+    for condition in raw:
+        if not isinstance(condition, dict):
+            continue
+        metric = _flatten(condition.get("metric"))
+        op = _WATCH_OP_LABELS.get(_flatten(condition.get("op")), "")
+        label = _WATCH_METRIC_LABELS.get(metric, metric)
+        if not label or not op:
+            continue
+        if metric in _WATCH_COUNT_METRICS:
+            count = _int(condition.get("value"))
+            value = f"{count} 家" if count is not None else ""
+        elif metric == "change_pct":
+            value = _percent(condition.get("value"))
+        else:
+            value = _price(condition.get("value"))
+        if value:
+            parts.append(f"{label}{op}{value}")
+    return clip("、".join(parts), SUMMARY_MAX)
 
 
 def _render_sector_surge(payload: dict[str, Any]) -> tuple[str, str]:
@@ -215,10 +283,26 @@ def _render_sector_surge(payload: dict[str, Any]) -> tuple[str, str]:
     return title, clip(summary, SUMMARY_MAX)
 
 
+#: 资讯来源 → 唤醒卡片上的中文名。三源都发 `market.news_flash`（item 271），
+#: 一律写「财联社快讯」会让 agent 把华尔街见闻的宏观消息误判成题材快讯。
+_NEWS_SOURCE_LABELS = {
+    "cls": "财联社快讯",
+    "wscn": "华尔街见闻",
+    "ths": "同花顺快讯",
+    "em": "东财快讯",
+}
+
+
 def _render_news_flash(payload: dict[str, Any]) -> tuple[str, str]:
+    label = _NEWS_SOURCE_LABELS.get(_text(payload, "source"), "资讯快讯")
     headline = first_sentence(_text(payload, "title", "summary", "content"), TITLE_MAX - 7)
-    title = clip(f"财联社快讯 · {headline}" if headline else "财联社快讯", TITLE_MAX)
-    return title, clip(_text(payload, "content", "summary"), SUMMARY_MAX)
+    title = clip(f"{label} · {headline}" if headline else label, TITLE_MAX)
+    published = _text(payload, "published_at")
+    summary = _join(
+        _text(payload, "content", "summary"),
+        f"发布 {published}" if published else "",
+    )
+    return title, clip(summary, SUMMARY_MAX)
 
 
 def _render_stop_loss(payload: dict[str, Any]) -> tuple[str, str]:
@@ -301,20 +385,6 @@ def _render_directive(payload: dict[str, Any]) -> tuple[str, str]:
     return title, clip(text, SUMMARY_MAX)
 
 
-def _render_plan_invalidated(payload: dict[str, Any]) -> tuple[str, str]:
-    plan_id = _text(payload, "plan_id")
-    reason = _text(payload, "reason", "message")
-    title = clip(f"计划失效 · {plan_id}" if plan_id else "计划失效", TITLE_MAX)
-    return title, clip(reason, SUMMARY_MAX)
-
-
-def _render_note_created(payload: dict[str, Any]) -> tuple[str, str]:
-    subject = _text(payload, "subject", "claim")
-    claim = _text(payload, "claim", "subject")
-    title = clip(f"笔记落笔 · {first_sentence(subject, TITLE_MAX - 6)}" if subject else "笔记落笔", TITLE_MAX)
-    return title, clip(claim, SUMMARY_MAX)
-
-
 def _render_wake_done(payload: dict[str, Any]) -> tuple[str, str]:
     """一次唤醒的收尾：人指令 > 异常态 > 有产出 > 兜底（就是原 `_wake_title` 的规则）。"""
     origin, state, outcome = _text(payload, "origin"), _text(payload, "state"), _text(payload, "outcome")
@@ -373,9 +443,9 @@ _RENDERERS: dict[str, Renderer] = {
     "market.watch_hit": _render_watch_hit,
     "market.sector_surge": _render_sector_surge,
     "market.news_flash": _render_news_flash,
+    "market.minute": lambda p: ("实时行情", "交易时段行情快照"),
     "risk.stop_loss": _render_stop_loss,
     "risk.take_profit": _render_take_profit,
-    "risk.mandate_violation": _render_rejected,
     "trading.order_filled": lambda p: _render_order(p, "成交"),
     "trading.order_partial": lambda p: _render_order(p, "部分成交"),
     "trading.order_cancelled": lambda p: _render_order(p, "撤单成功"),
@@ -384,9 +454,6 @@ _RENDERERS: dict[str, Renderer] = {
     "agent.agenda_due": _render_agenda_due,
     "agent.self_trigger": _render_self_trigger,
     "human.directive": _render_directive,
-    "agent.plan_invalidated": _render_plan_invalidated,
-    "agent.note_created": _render_note_created,
-    "agent.wake_done": _render_wake_done,
     "system.kill_switch": _render_switch,
     "agent.status_changed": lambda p: _render_agent_lifecycle("agent.status_changed", p),
     "agent.unbound": lambda p: _render_agent_lifecycle("agent.unbound", p),
@@ -441,12 +508,11 @@ def render_wake(
     outcome: str | None,
     summary: str | None = None,
 ) -> tuple[str, str]:
-    """运行账（`run_record`）没有源事件类型，用 `agent.wake_done` 的同一套规则渲染。
+    """运行账（`run_record`）没有源事件类型，用唤醒收尾的同一套规则渲染。
 
     日历 / 历史时间线拿到的是一次「唤醒」而不是一条事件：把 origin/state/outcome
-    塞进 wake_done 的 payload，标题规则仍然只有 `_render_wake_done` 一份。
+    直接交给 `_render_wake_done`，标题规则仍然只有它一份。
     """
-    return render_event(
-        "agent.wake_done",
-        {"origin": origin, "state": state, "outcome": outcome, "summary": summary},
+    return _render_wake_done(
+        {"origin": origin, "state": state, "outcome": outcome, "summary": summary}
     )

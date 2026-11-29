@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import contextlib
 from datetime import datetime, time
-from typing import Literal
+from typing import Annotated, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
@@ -21,6 +22,7 @@ from app.agent.application.feed import (
     ListAgentNotes,
 )
 from app.agent.application.history import GetAgentHistorySummary, ListAgentHistory
+from app.agent.application.memory_files import ListMemoryFiles
 from app.agent.application.workspace import (
     AddOwnerAgenda,
     CloseAgenda,
@@ -28,6 +30,7 @@ from app.agent.application.workspace import (
     WriteNote,
 )
 from app.agent.domain.models import AgendaStatus
+from app.agent.domain.tool_capabilities import split_tools, tool_item
 from app.agent.infrastructure.feed_repository import (
     SqlAgentActionRepository,
     SqlAgentEventRepository,
@@ -66,6 +69,7 @@ from app.identity.application.users import (
     agent_payload,
 )
 from app.identity.domain.models import Agent, AgentEngine
+from app.identity.infrastructure.account_rules import SqlAgentAccountRules
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.agent_purge.sql_store import SqlAgentPurge
@@ -77,6 +81,11 @@ from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.agent_naming import mcp_server_name
 from app.shared.kernel.base_url import public_base
+from app.shared.kernel.capabilities import (
+    CAP_STRATEGY_CONFIG,
+    effective_capabilities,
+    has_explicit_capability,
+)
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
@@ -301,7 +310,7 @@ async def create_my_agent(user: UserDep, body: MyAgentBody):
 
 
 @router.get("/my/agents/{agent_id}")
-async def get_my_agent(user: UserDep, agent_id: int):
+async def get_my_agent(user: UserDep, agent_id: UUID):
     """详情：基础信息 + 在线状态 + 历史数据摘要（完整时间线走 `/history`）。"""
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
@@ -328,10 +337,62 @@ async def get_my_agent(user: UserDep, agent_id: int):
     return api_ok(payload)
 
 
+@router.get("/my/agents/{agent_id}/tools")
+async def my_agent_tools(user: UserDep, agent_id: UUID):
+    """我这个 agent 的 MCP 工具清单（只读，item 286）。
+
+    口径与 MCP `tools/list` 完全一致（`visible_tool_names` + 同一份有效能力），
+    全部已注册工具都列出并标 `visible`；`strategy_config_granted` 回答 owner 配置面
+    （`strategy.config`）是否已显式开通。用户作用域不提供写入口——改可见性仍是 admin 的
+    `PATCH /agents/{id}/capabilities`。
+    """
+    # 延迟导入：mcp_server 会拉起全部工具模块，模块级导入会和 api 层成环。
+    from app.agent.api.mcp_server import registered_tools
+
+    async with session_scope() as session:
+        repo = SqlIdentityRepository(session)
+        # 归属校验在 SQL 里：不是自己的 id 直接 404，不泄露存在性
+        agent = await GetMyAgent(repo).execute(user.user.id, agent_id)
+        gate = await SqlRoleCatalog(session).role_gate(agent.role)
+
+    role_capabilities = list(gate.capabilities) if gate is not None else ["*"]
+    trading_enabled = gate.trading_enabled if gate is not None else True
+    override = (
+        list(agent.capabilities_override)
+        if agent.capabilities_override is not None
+        else None
+    )
+    capabilities = effective_capabilities(tuple(role_capabilities), override)
+    items = [tool_item(tool) for tool in registered_tools()]
+    groups = split_tools(items, list(capabilities), trading_enabled)
+    visible_names = {item["name"] for item in groups["visible"]}
+    tools = [
+        {**item, "visible": item["name"] in visible_names} for item in items
+    ]
+    return api_ok(
+        {
+            "agent_id": agent_id,
+            "role": agent.role,
+            "trading_enabled": trading_enabled,
+            "capabilities": list(capabilities),
+            "capabilities_source": "agent" if override is not None else "role",
+            "strategy_config_granted": has_explicit_capability(
+                list(capabilities), CAP_STRATEGY_CONFIG
+            ),
+            "counts": {
+                "registered": len(items),
+                "visible": len(groups["visible"]),
+                "hidden": len(groups["locked"]) + len(groups["hidden"]),
+            },
+            "tools": tools,
+        }
+    )
+
+
 @router.get("/my/agents/{agent_id}/history")
 async def my_agent_history(
     user: UserDep,
-    agent_id: int,
+    agent_id: UUID,
     page: int = Query(1, ge=1, description="页码，从 1 起"),
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE, description="每页条数"),
 ):
@@ -353,7 +414,7 @@ async def my_activity(
     user: UserDep,
     page: int = Query(1, ge=1, description="页码，从 1 起"),
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE, description="每页条数"),
-    agent_id: int | None = Query(None, description="只看某个 agent 的活动；不在名下 → 404"),
+    agent_id: Annotated[UUID | None, Query(description="只看某个 agent 的活动；不在名下 → 404")] = None,
     category: str | None = Query(
         None, description="trade / market / risk / plan / memory / system，不传=全部"
     ),
@@ -384,7 +445,7 @@ async def my_activity(
 @router.get("/my/agents/{agent_id}/events")
 async def my_agent_events(
     user: UserDep,
-    agent_id: int,
+    agent_id: UUID,
     page: int = Query(1, ge=1, description="页码，从 1 起"),
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE, description="每页条数"),
     category: str | None = Query(
@@ -404,7 +465,7 @@ async def my_agent_events(
 @router.get("/my/agents/{agent_id}/actions")
 async def my_agent_actions(
     user: UserDep,
-    agent_id: int,
+    agent_id: UUID,
     page: int = Query(1, ge=1, description="页码，从 1 起"),
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE, description="每页条数"),
 ):
@@ -421,7 +482,7 @@ async def my_agent_actions(
 @router.get("/my/agents/{agent_id}/notes")
 async def my_agent_notes(
     user: UserDep,
-    agent_id: int,
+    agent_id: UUID,
     page: int = Query(1, ge=1, description="页码，从 1 起"),
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE, description="每页条数"),
 ):
@@ -436,7 +497,7 @@ async def my_agent_notes(
 
 
 @router.get("/my/agents/{agent_id}/memory")
-async def my_agent_memory(user: UserDep, agent_id: int):
+async def my_agent_memory(user: UserDep, agent_id: UUID):
     """记忆快照：当前立场 + 未收尾计划 + 议程（未结的 + 最近收尾的）+ 笔记条数。"""
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
@@ -445,6 +506,22 @@ async def my_agent_memory(user: UserDep, agent_id: int):
             SqlAgentRepository(session), SqlEventStore(session)
         ).execute(agent_id)
     return api_ok(result.fact)
+
+
+@router.get("/my/agents/{agent_id}/memory/files")
+async def my_agent_memory_files(user: UserDep, agent_id: UUID):
+    """Owner 只读服务端快照清单；listener 本地文件尚未上报。"""
+    async with session_scope() as session:
+        await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id)
+        listing = await ListMemoryFiles(SqlAgentRepository(session)).execute(agent_id)
+    return api_ok({
+        **listing,
+        "items": [
+            {key: value for key, value in item.items() if key != "content"}
+            | {"source": "server"}
+            for item in listing["items"]
+        ],
+    })
 
 
 class DoneMyAgendaBody(BaseModel):
@@ -464,7 +541,7 @@ OWNER_AGENDA_NOTE_EVIDENCE = "owner 在记忆页收尾议程时补记（无外�
 
 @router.post("/my/agents/{agent_id}/agenda/{agenda_id}/done")
 async def done_my_agenda(
-    user: UserDep, agent_id: int, agenda_id: int, body: DoneMyAgendaBody
+    user: UserDep, agent_id: UUID, agenda_id: int, body: DoneMyAgendaBody
 ):
     """owner 手动收尾一条议程：pending/due → done，重复调用幂等。
 
@@ -532,7 +609,7 @@ class OwnerCalendarEntryBody(BaseModel):
 
 @router.post("/my/agents/{agent_id}/calendar/entries")
 async def create_my_agent_calendar_entry(
-    user: UserDep, agent_id: int, body: OwnerCalendarEntryBody
+    user: UserDep, agent_id: UUID, body: OwnerCalendarEntryBody
 ):
     """给自己名下 agent 留一件事：落 `agenda_item`（`created_by=owner:{user_id}`）。
 
@@ -571,7 +648,7 @@ async def create_my_agent_calendar_entry(
 
 
 @router.delete("/my/agents/{agent_id}/calendar/entries/{agenda_id}")
-async def delete_my_agent_calendar_entry(user: UserDep, agent_id: int, agenda_id: int):
+async def delete_my_agent_calendar_entry(user: UserDep, agent_id: UUID, agenda_id: int):
     """撤掉自己留的事项。agent 自己写的议程不归 owner 删（403），别人的 agent 404。"""
     async with session_scope() as session:
         await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id)
@@ -600,16 +677,16 @@ class SetMyAgentStatusBody(BaseModel):
 
 
 @router.post("/my/agents/{agent_id}/status")
-async def set_my_agent_status(user: UserDep, agent_id: int, body: SetMyAgentStatusBody):
+async def set_my_agent_status(user: UserDep, agent_id: UUID, body: SetMyAgentStatusBody):
     """暂停 / 恢复唤醒。
 
     暂停不是删除：凭据、记忆、笔记、计划、历史、比赛报名全保留，只是不再被唤醒；
     已进队列的事件不丢，恢复后照常补送（`shared/events` 认领口按 status 过滤）。
     """
     async with session_scope() as session:
-        agent = await SetMyAgentStatus(
-            SqlIdentityRepository(session), SqlEventStore(session)
-        ).execute(user.user.id, agent_id, body.status)
+        agent = await SetMyAgentStatus(SqlIdentityRepository(session)).execute(
+            user.user.id, agent_id, body.status
+        )
         await audit_record(
             session,
             AuditRecord(
@@ -656,7 +733,7 @@ class UpdateMyAgentBody(BaseModel):
 
 
 @router.patch("/my/agents/{agent_id}")
-async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody):
+async def update_my_agent(user: UserDep, agent_id: UUID, body: UpdateMyAgentBody):
     """改名 / 改打法 / 改 mandate / 开关自动执行——身份不动，记忆与历史全保留。
 
     **换角色（或换打法）会带出预设订阅**：当前订阅为空就写入角色 ∪ 打法的预设
@@ -668,7 +745,9 @@ async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody)
     async with session_scope() as session:
         before = await _owned_agent(session, user, agent_id)
         outcome = await UpdateAgentProfile(
-            SqlIdentityRepository(session), SqlRoleCatalog(session)
+            SqlIdentityRepository(session),
+            SqlRoleCatalog(session),
+            SqlAgentAccountRules(session),
         ).execute(
             agent_id=agent_id,
             viewer_user_id=user.user.id,
@@ -744,13 +823,13 @@ async def update_my_agent(user: UserDep, agent_id: int, body: UpdateMyAgentBody)
 
 
 @router.post("/my/agents/{agent_id}/unbind")
-async def unbind_my_agent(user: UserDep, agent_id: int):
+async def unbind_my_agent(user: UserDep, agent_id: UUID):
     """解绑引擎：吊销全部凭据 + 清 engine。记忆 / 笔记 / 计划 / 交割单不动。"""
     async with session_scope() as session:
         await _owned_agent(session, user, agent_id)
-        agent, revoked = await UnbindEngine(
-            SqlIdentityRepository(session), SqlEventStore(session)
-        ).execute(agent_id=agent_id)
+        agent, revoked = await UnbindEngine(SqlIdentityRepository(session)).execute(
+            agent_id=agent_id
+        )
         await audit_record(
             session,
             AuditRecord(
@@ -768,7 +847,7 @@ async def unbind_my_agent(user: UserDep, agent_id: int):
 
 
 @router.get("/my/agents/{agent_id}/delete-preview")
-async def my_agent_delete_preview(user: UserDep, agent_id: int):
+async def my_agent_delete_preview(user: UserDep, agent_id: UUID):
     """删除前预检：有没有历史决定这次是硬删还是软删，前端据此写清对话框里的后果。
 
     `exposure.blocked` 为真时删除会被 409 拒掉——前端要在这时就告诉用户「先平仓撤单」，
@@ -783,7 +862,7 @@ async def my_agent_delete_preview(user: UserDep, agent_id: int):
 
 
 @router.delete("/my/agents/{agent_id}")
-async def delete_my_agent(user: UserDep, agent_id: int):
+async def delete_my_agent(user: UserDep, agent_id: UUID):
     """删除：**没有历史就硬删**（名字可再用），**有历史就软删**（`deleted_at` + 停用）。
 
     两条路都吊销凭据、清运行时行、发 `agent.deleted`（本地 listener 收到后清目录）；
@@ -792,7 +871,7 @@ async def delete_my_agent(user: UserDep, agent_id: int):
     async with session_scope() as session:
         await _owned_agent(session, user, agent_id)
         result = await DeleteAgent(
-            SqlIdentityRepository(session), SqlEventStore(session), SqlAgentPurge(session)
+            SqlIdentityRepository(session), SqlAgentPurge(session)
         ).execute(agent_id=agent_id)
         await audit_record(
             session,
@@ -818,7 +897,7 @@ def _base_url(request: Request) -> str:
     return public_base(request)
 
 
-async def _owned_agent(session, user, agent_id: int) -> Agent:
+async def _owned_agent(session, user, agent_id: UUID) -> Agent:
     """取「我的 agent」里指定的那个；不是自己的一律 404，不回显他人 id 是否存在。"""
     agents = await ListMyAgents(SqlIdentityRepository(session)).execute(user.user.id)
     for agent in agents:
@@ -855,7 +934,7 @@ def _key_payload(key) -> dict[str, object]:
 
 
 @router.get("/my/agents/{agent_id}/connect")
-async def my_agent_connect(request: Request, user: UserDep, agent_id: int):
+async def my_agent_connect(request: Request, user: UserDep, agent_id: UUID):
     """接入总览：base URL、两份文档地址、MCP 配置模板、给 agent 的一段话。"""
     async with session_scope() as session:
         agent = await _owned_agent(session, user, agent_id)
@@ -864,7 +943,7 @@ async def my_agent_connect(request: Request, user: UserDep, agent_id: int):
 
 @router.post("/my/agents/{agent_id}/pairing-code")
 async def my_pairing_code(
-    request: Request, user: UserDep, agent_id: int, body: IssuePairingBody | None = None
+    request: Request, user: UserDep, agent_id: UUID, body: IssuePairingBody | None = None
 ):
     """签发一次性配对码（24h），并把「交给 agent 的一段话」一起返回。
 
@@ -931,7 +1010,7 @@ async def my_pairing_code(
 
 @router.post("/my/agents/{agent_id}/apikeys")
 async def my_issue_key(
-    request: Request, user: UserDep, agent_id: int, body: IssueMyKeyBody | None = None
+    request: Request, user: UserDep, agent_id: UUID, body: IssueMyKeyBody | None = None
 ):
     """跳过配对码直接签 apikey；指定 client 时直接返回填好 key 的 MCP 配置。
 
@@ -976,7 +1055,7 @@ async def my_issue_key(
 
 
 @router.get("/my/agents/{agent_id}/apikeys")
-async def my_api_keys(user: UserDep, agent_id: int):
+async def my_api_keys(user: UserDep, agent_id: UUID):
     async with session_scope() as session:
         agent = await _owned_agent(session, user, agent_id)
         keys = await SqlIdentityRepository(session).list_api_keys(agent.principal_id)

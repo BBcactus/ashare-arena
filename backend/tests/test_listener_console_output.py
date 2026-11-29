@@ -14,6 +14,7 @@ from app.agent.listener import console_output, installer
 from app.agent.listener.acp_probe import STATUS_MISSING, AdapterProbe
 from app.agent.listener.console_output import emit, prepare_console
 from app.agent.listener.installer import Check, InstallResult
+from tests.listener_uuid_fixtures import AGENT_3
 
 
 def _gbk_stream() -> tuple[io.TextIOWrapper, io.BytesIO]:
@@ -115,7 +116,7 @@ def test_main_check_survives_gbk_stdout(monkeypatch) -> None:
         ],
     )
 
-    code = installer.main(["check", "--cli", "claude", "--agent-id", "3"])
+    code = installer.main(["check", "--cli", "claude", "--agent-id", AGENT_3])
     assert code == 1
     stream.flush()
     text = buffer.getvalue().decode("utf-8")
@@ -135,7 +136,7 @@ def test_main_uninstall_survives_gbk_stdout(monkeypatch) -> None:
         lambda spec: InstallResult(ok=True, message="已卸载 agent 3", transport_note="传输走 cli"),
     )
 
-    code = installer.main(["uninstall", "--agent-id", "3"])
+    code = installer.main(["uninstall", "--agent-id", AGENT_3])
     assert code == 0
     stream.flush()
     text = buffer.getvalue().decode("utf-8")

@@ -68,7 +68,7 @@ listener 的知识，服务端不该随 CLI 版本变化改代码；且 listener
   结束才生效，等于没闸。
 - **超限是「先知会、再拒绝」**：
   - 知会：`/wakes/claim` 回执里的 `rejected[{wake_id, code:"token_budget", level, limit, used, remaining}]`，
-    listener 据此知道是预算拦的不是故障；同时投一条 `budget.exceeded`（P1，同一 agent×level×天只投一条）
+    listener 据此知道是预算拦的不是故障；同时投一条 `budget.exceeded`（P2，同一 agent×level×天只投一条）
     给后台与事件流。
   - 拒绝：被拦的唤醒落 `wake_queue.status=skipped`（**不是 failed/dead**——它不是失败，也没重试价值），
     回执不返回它的 `session_id`，于是不会被认领开跑。
@@ -103,6 +103,13 @@ CLI 没报 usage 时（老版本 listener、未知 CLI、进程被杀来不及�
 
 `today` 一律分实测与估算两栏（`measured_*` / `unmeasured_*`），`measured` 布尔表示「今天全是实测值」。
 不分栏的「今天用了 23 万」在有一半是估算时是误导。
+
+管理后台成本页的 `today` 和 `days[]` 另带 `token_input`、`token_output`、
+`token_cache_read`、`token_cache_write`，只汇总 `token_measured=true` 的运行，按北京时间的运行开始日分组。
+缓存命中率 = `token_cache_read / (token_input + token_cache_read + token_cache_write)`；
+分母不含输出。无实测运行、缺少明细或分母为零时显示「—」，估算不参与命中率。
+运行账可点击打开单次详情，展示会话、时间、失败原因、心跳、预算记账与上述实测分项；
+接口额外返回 `failure_reason`、`last_heartbeat_at`。
 
 ## 5. 本片的边界（S1 没做，S2–S5 依赖）
 

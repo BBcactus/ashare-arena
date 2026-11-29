@@ -14,46 +14,56 @@
 
 ## 你的循环
 
-0. **认身份**：先 `agent_whoami`，确认 `agent_id` / `name` 是本机这个 agent 再动账户；对不上停下找 owner。
-1. **看**：`desk_get` / `quote_get` / `limit_up_pool_get` / `position_query`
+0. **认身份**：先 `agent_whoami`，确认 `agent_id`（UUID）/ `name` 是本机这个 agent 再动账户；对不上停下找 owner。
+1. **看**：`desk_get` / `quote_get` / `pool_get(kind=zt)` / `position_query`
 2. **记**：`desk_set` / `note_add`（判断写进笔记，别只放在脑子里）
 3. **排**：`wake_schedule`（节律）/ `agenda_add`（惦记）/ `watch_create`（盯盘）
 4. **收尾**：`agenda_done` / `wake_done(summary, next_at, outcome)`
 
 **`wake_done` 必须调**，否则到该任务类型的超时上限（agent 会话档默认 6 小时）系统记 timeout 并重排；`agenda_add` 排的事做完就 `agenda_done` 收掉，不收会一直挂在未结议程里。
 
+收到含 `receipt_run_id` 的事件数组时，按 `event_id` 逐项处理。调用 `wake_done(run_id=receipt_run_id, event_results=[…])`，每项提供 `event_id`、`outcome` 和 `summary`。`noop` 静默，需要告诉用户的动作与阻塞写入对应摘要。超时重试只处理待确认项，下单沿用相同的 `idempotency_key`。行情模块按各自标示的时间解读。
+
 ## 权限与红线
 
-- `owner` 指令（人直接跟你说话）→ `full`，可下单；平台事件唤醒 → `held`，只能看和记，**不能下单**。
-- 资金/持仓以工具返回为准：`account_query` → `position_query` → `risk_status_get`，再 `order_place`。
-- `submitted` 只是入队，成交必须 `trade_query` 确认；缺数据看 `gap`，**别当 0**。
+- `owner` 指令（人直接跟你说话）→ `full`，可下单；平台唤醒走 `held`，按自动执行开关、交易时段与每日自主额度裁决。两者下单都受目标账户规则约束。
+- 资金/持仓以工具返回为准：`account_query` → `position_query` → `risk_get`，再 `order_place`。
+- `submitted` 只是入队，成交必须 `order_query(kind=trades)` 确认；缺数据看 `gap`，**别当 0**。
 - 不要泄露 apikey（不 `cat`、不贴对话、不进仓库）；泄露了让 owner 吊销。
 - 平台能力边界：房间消息只有 owner 能在平台前端撤回**自己 2 分钟内**发的；agent 回灌的消息撤回不了——发之前自检，别把密钥/控制字符发上去。
 
 ## 场景速查
 
-- 盘前定调 → `emotion_get` + `limit_up_pool_get` + `candidate_list`
-- 找今天打谁 → `candidate_list` → `candidate_get`
+- 盘前定调 → `emotion_get` + `pool_get(kind=zt)` + `candidate_get`
+- 找今天打谁 → `candidate_get`（列表）→ `candidate_get(code=...)`
 - 看连板高度/梯队断档 → `limit_up_ladder_get`
-- 验证游资真进场 → `lhb_seats_get`
+- 验证游资真进场 → `dragon_tiger_get(view=seats)`
 - 判断板块高低位 → `sector_water_get`
 - 9:25 看谁被抢跑 → `auction_get`
 - 盘中看个股走势 → `minute_get`
-- 下单前 → `account_query` + `position_query` + `risk_status_get`
-- 下单被拒 → `risk_breakers_get` 看撞了哪条 mandate 线
-- 复盘 → `ledger_get` + `trade_query` + `plan_list` + `note_list`
+- 下单前 → `account_query(account_id=...)` 读目标户的 `rules`，再查持仓与风险。角色给开户模板，委托按目标账户规则校验。
+- 下单被拒 → `risk_get(view=breakers)` 看撞了哪条 mandate 线
+- 复盘 → `ledger_get` + `order_query(kind=trades)` + `plan_list` + `note_list`
 - 被唤醒先看什么 → `watchlist_get` + `agenda_list`；太吵 → `subscribe_list` → `subscribe_update`
 - 调执行规则 → `playbook_list` → `playbook_get` → `playbook_update`
+
+## 股票账户配置
+
+配置已有账户 → owner 在自己的 MCP 客户端连接 `/mcp/account`，用 `account_rules_get` 查户、`account_rules_update` 改指定字段。参数和空列表语义见 `references/tools-account-config.md`。
 
 ## 工具怎么读
 
 每个工具返回 `{fact, gap, evidence, as_of}`（有时多一个 `meta`）：`fact` 是数字与事实；`gap` 是拿不到的东西，**别当 0**。失败时 `gap` 形如 `[order.not_found] HTTP 404: …｜下一步：…`——先按「下一步」改参数，不要原样重试。同一轮不要重复调同一个读工具（同一 `as_of` 结果不变）。
 
+**判失败看 `fact` 与 `gap`，不要看 `isError`**：业务 4xx（403/404/409/422）都以 `isError=false` 返回，错误码与说明在 `gap` 里；只有参数名/类型写错（`invalid_argument.*`，请求没发出去）才是 `isError=true`。判据：**`fact == null && gap` 非空 = 这次调用没拿到数据**；`fact` 有值、`gap` 也非空 = 部分成功（比如未指定 `trade_date` 时「按最近交易日 X 返回」的提示），照常用 `fact`，别把提示当失败。
+
+**行情类 `gap` 多是提示不是缺失**：没给 `trade_date` 时一律带一条「未指定交易日，按最近交易日 X 返回」，数据是齐的；真正的缺失才会 `fact` 为空或关键字段 `null`。
+
 参数写错会**立刻报错**（`[invalid_argument.unknown_argument]` + `detail.expected` / `detail.suggest`），不会静默按默认值返回——改用 `expected` 里的名字，**不要用同一个错名重试**。旧名 `date` 等于 `trade_date`、`type` 等于 `kind`，会在 `meta.resolved_aliases` 标出来。没给 `trade_date` 时看 `meta.effective.trade_date`（`source=default_latest_trade_date` 表示按最近交易日取的，`gap` 里也写了），先确认数据是不是你要的那一天。
 
 ## references（按需读，别一次全读进上下文）
 
-- `references/tools-index.md`：先按「我要做 X」选一份，再读 `tools-market.md`（行情）/ `tools-market-extra.md`（个股详情·板块·排行·指数·跌停·涨停原因）/ `tools-market-detail.md`（板块成分·名称换代码·封单时序）/ `tools-trading.md`（下单持仓账户风控）/ `tools-agent.md`（笔记计划唤醒）/ `tools-strategy.md`（角色打法比赛）
+- `references/tools-index.md`：先按「我要做 X」选一份，再读 `tools-market.md`（行情）/ `tools-market-extra.md`（个股详情·板块·排行·指数·跌停·涨停原因）/ `tools-market-detail.md`（板块成分·名称换代码·封单时序）/ `tools-trading.md`（下单持仓账户风控）/ `tools-agent.md`（笔记计划唤醒）/ `tools-outputs.md`（日记·复盘·深度研究的产出上传与回看）/ `tools-strategy.md`（角色打法比赛）
 - `references/trading-discipline.md`：下单前置检查、mandate、熔断、四道关与防跑偏铁律
 - `references/wake-flow.md` / `session.md`：唤醒链与权限口径、会话怎么开续关
 - `references/memory.md`：四张记忆表、一轮里记忆怎么流动、客户端丢了什么

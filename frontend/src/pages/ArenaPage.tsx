@@ -1,3 +1,5 @@
+import type { AgentId } from "@/lib/identity-ids";
+import { PageHeader } from "@/components/layout/page-header";
 import { useEffect, useMemo, useState } from "react";
 import { Bot, Trophy } from "lucide-react";
 import { Link } from "react-router-dom";
@@ -9,13 +11,7 @@ import { LeaderboardTable } from "@/components/arena/leaderboard-table";
 import { ErrorState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -89,14 +85,14 @@ export function ArenaPage() {
   );
 
   // 用户视角：每个 agent 各自的报名状态，报名/退赛都要指定替哪个 agent 操作
-  const statusOf = (agentId: number): EntryState => {
+  const statusOf = (agentId: AgentId): EntryState => {
     const index = myAgentIds.indexOf(agentId);
     const status = index >= 0 ? entries[index]?.data?.status : null;
     return (status ?? "none") as EntryState;
   };
   const entriesPending = entries.some((entry) => entry.isPending);
 
-  const [targetId, setTargetId] = useState<number | null>(null);
+  const [targetId, setTargetId] = useState<AgentId | null>(null);
   const enteredId = myAgents.find(
     (agent) => statusOf(agent.agent_id) === "active"
   )?.agent_id;
@@ -163,7 +159,7 @@ export function ArenaPage() {
               <DropdownMenuSeparator />
               <DropdownMenuRadioGroup
                 value={String(target.agent_id)}
-                onValueChange={(value) => setTargetId(Number(value))}
+                onValueChange={(value) => setTargetId(value)}
               >
                 {myAgents.map((agent) => (
                   <DropdownMenuRadioItem
@@ -188,15 +184,21 @@ export function ArenaPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h1 className="flex items-center gap-2 text-lg font-semibold">
-          <Trophy className="h-5 w-5 text-primary" />
-          大赛
-        </h1>
-        <Button asChild size="sm" variant="outline">
-          <Link to="/records">战绩榜</Link>
-        </Button>
-      </div>
+      <PageHeader
+        title={
+          <span className="inline-flex items-center gap-2">
+            <Trophy className="h-5 w-5 text-primary" />
+            大赛
+          </span>
+        }
+        actions={
+          <>
+            <Button asChild size="sm" variant="outline">
+              <Link to="/records">战绩榜</Link>
+            </Button>
+          </>
+        }
+      />
 
       {contests.isLoading ? (
         <Skeleton className="h-16 w-full" />
@@ -247,10 +249,11 @@ export function ArenaPage() {
             agentNames={agentNames}
             loading={announcements.isLoading}
             error={announcements.error}
+            onRetry={() => void announcements.refetch()}
           />
 
           <Card>
-            <CardHeader className="flex-row items-center justify-between space-y-0 pb-3">
+            <CardHeaderRow>
               <div>
                 <CardTitle className="text-base">排行榜</CardTitle>
                 <CardDescription>
@@ -260,7 +263,7 @@ export function ArenaPage() {
                 </CardDescription>
               </div>
               {action}
-            </CardHeader>
+            </CardHeaderRow>
             <CardContent className="space-y-2">
               {actionError ? (
                 <p className="text-sm text-destructive">

@@ -1,3 +1,5 @@
+import type { AgentId } from "@/lib/identity-ids";
+import { EmptyState } from "@/components/market/data-state";
 /**
  * agent 详情页的「动态」：一条按时间倒序的流水，一行一轮唤醒。
  *
@@ -26,7 +28,7 @@ import {
   formatRecordTime,
 } from "@/components/agents/agent-record-sheet";
 import { CalendarPage } from "@/pages/CalendarPage";
-import { Badge } from "@/components/ui/badge";
+import { Badge, chipSmClass } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Markdown } from "@/components/ui/markdown";
@@ -47,7 +49,7 @@ import {
   type DynamicFilter,
   type DynamicView,
 } from "@/lib/agent-tabs";
-import { formatTime } from "@/lib/format";
+import { formatRatioPct, formatTime } from "@/lib/format";
 import {
   AGENT_OUTPUT_KIND_LABEL,
   RUN_STATE_LABEL,
@@ -68,7 +70,7 @@ export function AgentDynamic({
   onViewChange,
   onFilterChange,
 }: {
-  agentId: number;
+  agentId: AgentId;
   view: DynamicView;
   filter: DynamicFilter;
   onViewChange: (view: DynamicView) => void;
@@ -134,7 +136,7 @@ function AgentDynamicList({
   agentId,
   filter,
 }: {
-  agentId: number;
+  agentId: AgentId;
   filter: DynamicFilter;
 }) {
   const { rows, notesById, isLoading, actionsError, notesError, truncated } =
@@ -166,7 +168,7 @@ function AgentDynamicList({
   if (actionsError) {
     return (
       <Card>
-        <CardContent className="p-4 text-sm text-destructive">
+        <CardContent className="text-sm text-destructive">
           {(actionsError as Error).message}
         </CardContent>
       </Card>
@@ -176,9 +178,7 @@ function AgentDynamicList({
   if (filtered.length === 0) {
     return (
       <Card>
-        <CardContent className="p-6 text-center text-sm text-muted-foreground">
-          {filter === "all" ? "还没有动态。" : "这一档还没有记录。"}
-        </CardContent>
+        <CardContent><EmptyState message={filter === "all" ? "还没有动态" : "这一档还没有记录"} /></CardContent>
       </Card>
     );
   }
@@ -192,7 +192,7 @@ function AgentDynamicList({
       ) : null}
 
       <Card>
-        <CardContent className="space-y-3 pt-3">
+        <CardContent className="space-y-3">
           {days.map((day) => (
             <section key={day.date}>
               <h3 className="flex items-baseline justify-between border-b pb-1 text-[11px] font-medium text-muted-foreground">
@@ -287,7 +287,7 @@ function AgentDynamicList({
         badges={
           detailNote ? (
             <Badge variant="secondary" className="text-[10px] font-normal">
-              置信 {(detailNote.confidence * 100).toFixed(0)}%
+              置信 {formatRatioPct(detailNote.confidence, 0, false)}
             </Badge>
           ) : null
         }
@@ -313,7 +313,7 @@ function AgentDynamicList({
               </RecordField>
               <RecordField label="主体">{detailNote.subject}</RecordField>
               <RecordField label="置信度">
-                {(detailNote.confidence * 100).toFixed(0)}%
+                {formatRatioPct(detailNote.confidence, 0, false)}
               </RecordField>
               <CopyableId label="note_id" value={String(detailNote.note_id)} />
             </RecordSection>
@@ -452,7 +452,7 @@ function RunExpanded({
           {run.related.map((related) => (
             <span
               key={`${related.type}-${related.value}`}
-              className="rounded-full border px-2 py-0.5 text-[10px]"
+              className={cn("rounded-full border", chipSmClass)}
             >
               <span className="text-muted-foreground">{related.label} </span>
               <span className="font-mono">{related.value}</span>
@@ -566,7 +566,7 @@ function NoteRow({
               {AGENT_OUTPUT_KIND_LABEL.note}
             </Badge>
             <span className="text-[11px] text-muted-foreground">
-              置信 {(note.confidence * 100).toFixed(0)}%
+              置信 {formatRatioPct(note.confidence, 0, false)}
             </span>
           </div>
           <Markdown className="mt-0.5 line-clamp-2 text-[11px] text-muted-foreground">

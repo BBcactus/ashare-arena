@@ -10,13 +10,25 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
+from uuid import UUID
 
-from app.shared.events.domain.catalog import EVENT_LABELS, EVENT_SEVERITY, is_registered
+from app.shared.events.domain.catalog import (
+    EVENT_LABELS,
+    EVENT_SEVERITY,
+    REQUIRED_SUBSCRIPTIONS,
+    is_registered,
+    match_type,
+    origin_of,
+)
+from app.shared.events.domain.config_diff import config_changed_event
+from app.shared.events.domain.defaults import DEFAULT_SUBSCRIPTIONS
+from app.shared.events.domain.market_feed import MARKET_FEED, feed_settings
 from app.shared.events.domain.models import WakePolicyRecord
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.time import now_utc
 
 #: 没有策略行时对外呈现的优先级（P2 = 最低，与建 agent 的默认档位一致）。
 DEFAULT_PRIORITY = 2
@@ -31,6 +43,8 @@ GROUP_LABELS: dict[str, str] = {
     "system": "系统",
     "contest": "比赛",
     "human": "人",
+    "room": "群聊",
+    "budget": "成本",
 }
 
 #: 预算里必须是正整数的两个上限。
@@ -38,10 +52,25 @@ POSITIVE_INT_BUDGET_KEYS = ("max_wakes_per_day", "max_tokens_per_day")
 
 INVALID_CODE = "agent.subscription_invalid"
 EMPTY_CODE = "agent.subscription_empty"
+REQUIRED_CODE = "agent.config_changed_required"
+
+
+def _is_default(event_type: str) -> bool:
+    """该事件是否默认订阅：type 本身或其域通配命中 `DEFAULT_SUBSCRIPTIONS` 即算。
+
+    「默认」按**事件类型**判定，不是按 pattern——默认订阅里有 `market.*` 这类通配，
+    用户看到的是「涨停默认订阅」，而不是「market.* 这一行默认」。
+    """
+    return any(match_type(pattern, event_type) for pattern in DEFAULT_SUBSCRIPTIONS)
 
 
 def available_event_types() -> list[dict[str, Any]]:
-    """可订阅事件类型全量（注册表顺序），带中文名、说明、severity 与分组。"""
+    """可订阅事件类型全量（注册表顺序），带中文名、说明、severity、分组与生产者。
+
+    `origin` 是「怎么产生的」（巡检/定时/撮合/agent/人/管理员/系统），`default` 是
+    「是否默认订阅」。本函数是纯函数、不带 agent 上下文；按具体 agent 的覆盖态
+    （`covered_by`）由 `with_covered_by` 在拿到 `on` 之后补。
+    """
     types: list[dict[str, Any]] = []
     for event_type, severity in EVENT_SEVERITY.items():
         label = EVENT_LABELS.get(event_type)
@@ -53,8 +82,26 @@ def available_event_types() -> list[dict[str, Any]]:
                 "description": label.description if label else "",
                 "severity": severity,
                 "group": GROUP_LABELS.get(domain, domain),
+                "origin": origin_of(event_type),
+                "default": _is_default(event_type),
+                "required": event_type in REQUIRED_SUBSCRIPTIONS,
             }
         )
+    return types
+
+
+def with_covered_by(
+    types: list[dict[str, Any]], patterns: Iterable[str]
+) -> list[dict[str, Any]]:
+    """给每个 `available_types` 项补 `covered_by`：当前订阅里覆盖该 type 的 pattern 列表。
+
+    `covered_by` 非空即「已订阅」（可能只靠 `market.*` 通配）；它让前端不必自己复刻
+    `match_type`——那正是「默认订阅显示为未订阅」这个 bug 的来源（item 286-S2）。
+    原地补字段并返回同一个 list，方便链式调用。
+    """
+    subscribed = list(patterns)
+    for item in types:
+        item["covered_by"] = [p for p in subscribed if match_type(p, item["type"])]
     return types
 
 
@@ -64,13 +111,11 @@ class GetAgentSubscription:
 
     store: EventStorePort
 
-    async def execute(self, agent_id: int) -> dict[str, Any]:
+    async def execute(self, agent_id: UUID) -> dict[str, Any]:
         policy = await self._load(agent_id)
-        payload = _payload(agent_id, policy)
-        payload["available_types"] = available_event_types()
-        return payload
+        return _payload(agent_id, policy)
 
-    async def _load(self, agent_id: int) -> WakePolicyRecord | None:
+    async def _load(self, agent_id: UUID) -> WakePolicyRecord | None:
         policies = await self.store.list_policies(agent_ids=[agent_id])
         return policies[0] if policies else None
 
@@ -88,12 +133,13 @@ class UpdateAgentSubscription:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         on: Iterable[str] | None = None,
         where: dict[str, Any] | None = None,
         priority: int | None = None,
         budget: dict[str, Any] | None = None,
         partial: bool,
+        by: str = "owner",
     ) -> dict[str, Any]:
         current = await self._load(agent_id)
         if partial:
@@ -115,20 +161,95 @@ class UpdateAgentSubscription:
 
         policy = WakePolicyRecord(
             agent_id=agent_id,
-            subscribe_on=_validate_on(on),
+            subscribe_on=_require_always_on(_validate_on(on)),
             subscribe_where=_validate_where(where),
             priority=_validate_priority(priority),
             budget=_validate_budget(budget),
         )
+        return await self._save(current, policy, by)
+
+    async def update_daily_limit(self, agent_id: UUID, limit: int, *, by: str) -> dict[str, Any]:
+        change = _validate_budget({"max_wakes_per_day": limit})
+        current = await self._load(agent_id)
+        if current is None:
+            return await self.execute(
+                agent_id=agent_id, on=REQUIRED_SUBSCRIPTIONS, budget=change, partial=True, by=by,
+            )
+        return await self._save(current, replace(current, budget={**current.budget, **change}), by)
+
+    async def _save(
+        self, current: WakePolicyRecord | None, policy: WakePolicyRecord, by: str,
+    ) -> dict[str, Any]:
+        agent_id = policy.agent_id
         saved = await self.store.upsert_policy(policy)
+        # 订阅本身也是配置面：改了就让 agent 在下一次唤醒看到 `config_delta`（item 273-S2a）。
+        # 与 upsert 同一事务——调用方（两条路由）负责 commit。
+        event = config_changed_event(
+            agent_id=agent_id,
+            before=_subscription_snapshot(current),
+            after=_subscription_snapshot(saved),
+            by=by,
+            at=now_utc(),
+            # agent 自己改订阅：`agent:{id}` 会被 is_reflow 拦下（自改自的不必叫醒自己）；
+            # owner 改：用真实来源，否则 owner 的修改永远叫不醒 agent。
+            origin=by if not by.startswith("agent:") else f"agent:{agent_id}",
+        )
+        if event is not None:
+            await self.store.append(event)
         return _payload(agent_id, saved)
 
-    async def _load(self, agent_id: int) -> WakePolicyRecord | None:
+    async def update_type(
+        self, agent_id: UUID, event_type: str, *, subscribed: bool,
+        cooldown_seconds: int | None, by: str, market_feed: dict | None = None,
+    ) -> dict[str, Any]:
+        if not is_registered(event_type):
+            raise InvalidArgument("未知事件类型", code=INVALID_CODE)
+        if not subscribed and event_type in REQUIRED_SUBSCRIPTIONS:
+            raise InvalidArgument("此事件为必订事件", code=REQUIRED_CODE)
+        current = await self._load(agent_id)
+        on = list(current.subscribe_on) if current else []
+        covered = [pattern for pattern in on if match_type(pattern, event_type)]
+        if subscribed and not covered:
+            on.append(event_type)
+        elif not subscribed and covered:
+            on = [pattern for pattern in on if pattern not in covered]
+            # 从通配里去掉一项时保留其余已覆盖的事件，前端在保存前提示这一变化。
+            for candidate in EVENT_SEVERITY:
+                if (
+                    candidate != event_type and any(match_type(p, candidate) for p in covered)
+                    and not any(match_type(p, candidate) for p in on)
+                ):
+                    on.append(candidate)
+        # 兼容早于必订规则的旧策略，以及第一次创建策略的 agent。
+        for required in REQUIRED_SUBSCRIPTIONS:
+            if not any(match_type(p, required) for p in on):
+                on.append(required)
+        budget = dict(current.budget) if current else {}
+        if market_feed is not None:
+            if event_type != MARKET_FEED:
+                raise InvalidArgument("仅实时行情支持行情模块")
+            budget["market_feed"] = feed_settings({"market_feed": market_feed})
+        if event_type == MARKET_FEED and cooldown_seconds is not None:
+            raise InvalidArgument("实时行情使用交易时段内的分钟间隔")
+        overrides = dict(budget.get("cooldown_seconds_by_type", {}))
+        if cooldown_seconds is None:
+            overrides.pop(event_type, None)
+        else:
+            overrides[event_type] = cooldown_seconds
+        if overrides:
+            budget["cooldown_seconds_by_type"] = overrides
+        else:
+            budget.pop("cooldown_seconds_by_type", None)
+        return await self.execute(
+            agent_id=agent_id, on=on, budget=budget, priority=None, where=None, partial=True, by=by,
+        )
+
+    async def _load(self, agent_id: UUID) -> WakePolicyRecord | None:
         policies = await self.store.list_policies(agent_ids=[agent_id])
         return policies[0] if policies else None
 
 
-def _payload(agent_id: int, policy: WakePolicyRecord | None) -> dict[str, Any]:
+def _payload(agent_id: UUID, policy: WakePolicyRecord | None) -> dict[str, Any]:
     if policy is None:
         return {
             "agent_id": agent_id,
@@ -137,6 +258,7 @@ def _payload(agent_id: int, policy: WakePolicyRecord | None) -> dict[str, Any]:
             "where": {},
             "priority": DEFAULT_PRIORITY,
             "budget": {},
+            "available_types": with_covered_by(available_event_types(), []),
         }
     return {
         "agent_id": agent_id,
@@ -145,6 +267,7 @@ def _payload(agent_id: int, policy: WakePolicyRecord | None) -> dict[str, Any]:
         "where": dict(policy.subscribe_where),
         "priority": policy.priority,
         "budget": dict(policy.budget),
+        "available_types": with_covered_by(available_event_types(), policy.subscribe_on),
     }
 
 
@@ -181,6 +304,31 @@ def _known_pattern(pattern: str) -> bool:
     return any(event_type.startswith(prefix) for event_type in EVENT_SEVERITY)
 
 
+def _require_always_on(on: list[str]) -> list[str]:
+    """`REQUIRED_SUBSCRIPTIONS` 里的类型必须被订阅覆盖（精确命中或 `域.*` 通配），否则 422。"""
+    for required in REQUIRED_SUBSCRIPTIONS:
+        prefix = required.split(".", 1)[0] + ".*"
+        if required not in on and prefix not in on:
+            raise InvalidArgument(
+                f"订阅不能去掉 {required}：平台改配置时要靠它通知 agent，"
+                "删了 agent 会一直按旧快照行动",
+                code=REQUIRED_CODE,
+            )
+    return on
+
+
+def _subscription_snapshot(policy: WakePolicyRecord | None) -> dict[str, Any]:
+    """订阅面快照（键见 `config_diff.CONFIG_FIELDS`）；没有策略行时给空字典。"""
+    if policy is None:
+        return {}
+    return {
+        "subscriptions.on": list(policy.subscribe_on),
+        "subscriptions.where": dict(policy.subscribe_where),
+        "subscriptions.priority": policy.priority,
+        "budget": dict(policy.budget),
+    }
+
+
 def _validate_where(where: dict[str, Any] | None) -> dict[str, Any]:
     if where is None:
         return {}
@@ -201,6 +349,18 @@ def _validate_budget(budget: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(budget, dict):
         raise InvalidArgument("budget 必须是对象", code=INVALID_CODE)
     cleaned = dict(budget)
+    if "market_feed" in cleaned:
+        cleaned["market_feed"] = feed_settings(cleaned)
+
+    if "cooldown_seconds_by_type" in cleaned:
+        overrides = cleaned["cooldown_seconds_by_type"]
+        if not isinstance(overrides, dict):
+            raise InvalidArgument("事件唤醒间隔必须按事件类型设置", code=INVALID_CODE)
+        for event_type, seconds in overrides.items():
+            if not is_registered(event_type) or EVENT_SEVERITY[event_type] == 0:
+                raise InvalidArgument(f"{event_type} 不支持设置唤醒间隔", code=INVALID_CODE)
+            if type(seconds) is not int or not 0 <= seconds <= 2_147_483_647:
+                raise InvalidArgument("唤醒间隔须为非负整数秒，最大 2147483647", code=INVALID_CODE)
 
     for key in POSITIVE_INT_BUDGET_KEYS:
         if key in cleaned:

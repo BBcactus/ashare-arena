@@ -2,7 +2,7 @@
 title: 采集调度表
 aliases: [Collection Schedule, 采集调度]
 status: stable
-updated: 2026-11-23
+updated: 2026-11-27
 tags: [doc/spec, domain/marketdata, domain/system]
 code_anchor: [backend/app/system, backend/app/marketdata]
 ---
@@ -20,6 +20,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 | 时点 | 任务 | 落库表 |
 |---|---|---|
+| 04:10 | `agent-context-cleanup` 清理 30 天前的 `run_prompt` 正文与 `tool_result` 大字段（保留期 `AGENT_CONTEXT_RETENTION_DAYS`；`AGENT_CONTEXT_CLEANUP_DRY_RUN` 默认开，只统计不改数；只清大字段**不删行**，重跑幂等） | `run_prompt` / `agent_conversation_events` |
 | 10:00 / 11:00 / 14:30 / 15:00 | `seal` 封单快照 | `seal_snapshot` |
 | 15:05 | `pools` 涨停/炸板/跌停池 | `zt_pool` / `zb_pool` / `dt_pool` |
 | 15:06 | `sprint-pool` 强势股池定格 | `sprint_pool` |
@@ -41,8 +42,19 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 16:25 | `margin` 两融余额（东财 datacenter 最新一行，T+1 发布；排在 16:30 新鲜度守卫之前） | `margin_trade_daily` |
 | 16:30 | `data-freshness` 盘后数据新鲜度守卫（只读体检，不写行情表） | 结论进 `task_run.result` + warning 日志 |
 | 16:35 | `intraday-purge` 清理 90 天前的盘中情绪快照（保留期 `MARKET_INTRADAY_RETENTION_DAYS`，默认 90；重跑幂等） | `market_intraday` |
+| 16:36 | `sector-flow-tick-purge` 清理 5 天前的盘中逐只资金流快照（保留期 `SECTOR_FLOW_TICK_RETENTION_DAYS`，默认 5；重跑幂等） | `sector_flow_tick` |
+| 交易日每分钟窗口结束 | `market-minute` 按 Agent 订阅间隔生成，覆盖 09:15–09:25、09:30–11:30、13:00–15:00，按选中的模块共享采集 | `event` / `wake_queue` |
 | 连续竞价每 3 分钟 | `intraday-snapshot` 盘中情绪快照（三池家数，周期任务，非交易日/午休不落库） | `market_intraday` |
-| 连续竞价每 5 分钟 | `sector-flow-live` 盘中板块资金快照（全市场 `ulist` 56 批 → 内存聚合，**不落库**） | 无（内存 `SectorLiveCache`） |
+| 连续竞价每 2 分钟 | `sector-flow-live` 盘中板块资金快照（全市场 `ulist` 56 批 → 逐只快照落库 + 内存聚合） | `sector_flow_tick`（一拍约 5570 行，一天约 67 万行） |
+
+> **item 243 S5（2026-11-26）**：新增 `agent-context-cleanup`（04:10，排在采集与盘中之前）。它沿用
+> `add_daily_job`，**只在交易日跑**——长假期间不跑不影响结果，下一个交易日补跑即可（扫描谓词按
+> `ingested_at/created_at < cutoff`，不依赖「昨天」）。它只清大字段、不删行：`run_prompt` 正文置空
+> 但保留元数据；`agent_conversation_events` 的 `tool_result.payload.content` 截到 8KB（按 UTF-8 字节，
+> 不切半个汉字）并写 `truncated/purged_at/purged_chars`。`AGENT_CONTEXT_CLEANUP_DRY_RUN` 默认 `true`，
+> 首次部署只统计并把计数写进审计 `system.agent_context.cleanup`；确认无误后在 `.env` 关掉。单批
+> `AGENT_CONTEXT_CLEANUP_BATCH_SIZE`（默认 500），每批独立事务，重跑命中 0 行。语义详见
+> `docs/prompt-management.md` §5.3。
 
 > **item 115（2026-11-23）**：上表 `pool-flow` / `overseas` / `margin` / `intraday-snapshot` 是这次补上来的日更生产者。> 此前这四张表只有 11-19 的一次性 bootstrap 写入，没有任何任务续写，于是「表存在、数据停在 11-19」。四张表的
 > 新鲜度与可修性同时接进了「数据健康」看板：`pool_flow` 走 `pool-flow` 重算（可按日指定），`overseas_kline` 走
@@ -58,11 +70,17 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 > 生产者与 `TABLE_SPECS` 新鲜度检查保留不动。
 >
 > **item 170（2026-11-24）**：`flows` 的 universe 从「三池 ∪ 持仓」（11-23 实测 199 只）改成**当日 `kline_daily` 全体代码**
-> （实测 5570 只，56 批 × 100，2.8s），否则板块聚合只有 3.5% 的成分股有资金流；盘中另有 `sector-flow-live` 每 5 分钟
-> 抓一次全市场 `f62`（累计主力净额）+ `f6`（成交额）只放内存，收盘 15:45 用 `sector-flow-recon` 与上游 `sector_flow_daily`
+> （实测 5570 只，56 批 × 100，2.8s），否则板块聚合只有 3.5% 的成分股有资金流；盘中另有 `sector-flow-live` 每 2 分钟
+> 抓一次全市场 `f62`（累计主力净额）+ `f6`（成交额）+ `f3`（涨跌）+ `f2`（最新价），只放内存，收盘 15:45 用 `sector-flow-recon` 与上游 `sector_flow_daily`
 > 逐板块对拍并留 5 天记录。三个新任务的开关与间隔：`SECTOR_LIVE_ENABLED`（默认 true）、`SECTOR_LIVE_INTERVAL_SECONDS`
 > （默认 300）；`sector-flow-recon` 随 `SECTOR_LIVE_ENABLED` 一起注册。它们与 `pulse`（默认 300s）各占自己的
 > interval job 名，互不抢占。
+>
+> **item 270（2026-11-27）**：`sector-flow-live` 抓到的逐只值不再只放内存——每次采集（约 5570 只）批量写
+> `sector_flow_tick`（主键 `(captured_at, code)`，同一拍重跑幂等），盘中板块水位 `/market/sector-water` 与
+> MCP `sector_water_get` 只从这张表聚合（`source=local`，`as_of` = 那一拍时点），**读路径不打上游**；
+> 当天 15:25 `sector_daily` 落库后立刻切回收盘定格值。写入失败不抛穿调度器，只记 `sector_flow.tick_not_persisted`
+> gap（资金流读路径不受影响）。保留 5 天（`SECTOR_FLOW_TICK_RETENTION_DAYS`），16:36 `sector-flow-tick-purge` 清理。
 >
 > **item 172（2026-11-24）**：新增 `float-shares`（15:15，`securities.float_shares`）：`/market/ranking` 的换手率需要一个
 > 分母「流通股本」，此前 `securities` 没有这一列，排行只能整表打上游。**为什么是 15:15**：排行读库的定格时点是 15:30
@@ -156,13 +174,15 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 ## 资讯周期采集（interval · news）
 
-任务名 `news-collect`，`DataScheduler.add_interval_job`，默认每 **20 分钟**一次（`NEWS_INTERVAL_SECONDS`，`NEWS_ENABLED` 可关）。源：**财联社电报 + 华尔街见闻全球 + 同花顺 7×24，三源并发**（`app/marketdata/infrastructure/news_source.py` 的 `ClsNewsAdapter` / `WscnNewsAdapter` / `ThsNewsAdapter`）。
+任务名 `news-collect`，`DataScheduler.add_interval_job`，默认每 **3 分钟**一次（`NEWS_INTERVAL_SECONDS=180`，`NEWS_ENABLED` 可关）。落库后逐条发 `market.news_flash`（item 271，唤醒冷却 `NEWS_WAKE_COOLDOWN_SECONDS=900`）。源：**财联社电报 + 华尔街见闻全球 + 同花顺 7×24，三源并发**（`app/marketdata/infrastructure/news_source.py` 的 `ClsNewsAdapter` / `WscnNewsAdapter` / `ThsNewsAdapter`）。
 
 为什么从单源改成三源：单一源都有盲区——同花顺 7×24 是国内公司新闻但缺快讯级的 A 股题材；财联社 A 股最快、`subjects` 带题材标签，但只有网页端签名接口（`md5(sha1(...))`，算法一换就 `errno=10012`）；华尔街见闻补隔夜外盘与全球宏观，但没有 A 股题材（`sectors` 常为空是预期，不伪造）。三者的失败模式也不同（签名换算法 / 限流 / 改 JSON 字段），**并发拉取 + 单源隔离**后，任一源挂掉都不影响另外两源落库。
 
 | 项 | 取值 | 理由 |
 |---|---|---|
-| 采集频率 | 20 分钟（`NEWS_INTERVAL_SECONDS=1200`） | 三源都不翻页、每页约 50 条 ≈ 覆盖约 2 小时；20 分钟一轮远小于窗口，既不会漏也不会堆 |
+| 采集频率 | 3 分钟（`NEWS_INTERVAL_SECONDS=180`） | 三源都不翻页、每页约 50 条 ≈ 覆盖约 2 小时；**20 分钟太长**——owner 2026-11-27 实损：12:30 的国家队稳市消息到下一轮才可能被看到，agent 踏空（item 271 从 1200 降到 180）。去重靠主键、事件靠 `dedupe_key`，频率提高不会重复推送 |
+| 事件发布 | 每轮把**真正新写入**的资讯逐条发 `market.news_flash`（`{news_id, title, topics, source, published_at, summary}`，`dedupe_key=news:{id}`） | 只落库不发事件 = 订阅了 `market.news_flash` 的 agent 永远收不到资讯（此前就是这样）。三源都发、不按题材过滤：只有 cls 带 A 股题材，wscn 是宏观主源，按题材筛会剪掉宏观消息 |
+| 资讯汇总 | `NEWS_WAKE_COOLDOWN_SECONDS=900`（15 分钟） | 每个订阅者在一个窗口中共用一条延迟唤醒，到期即可以数组领取该窗所有新闻。入队与认领可受静默及预算限制。无新闻时不创建批次。 |
 | 并发方式 | `CollectNews` 用 `asyncio.gather` 同时拉三源 | 串行只会把最慢一源的延迟叠加三倍；三源互不依赖，没有先后顺序 |
 | 是否只在交易时段 | **否，24×7 全天采** | 资讯的决策价值恰恰在盘前（隔夜公告/宏观）、午休、盘后（业绩/监管）；只采盘中会丢掉「开盘前发生了什么」。三请求成本仍极低，靠主键去重不重复堆 |
 | 各源职责 | `cls`：A 股电报 + 题材（`subjects`，过滤栏目名）与个股（`stock_list`）；`wscn`：海外/宏观/大宗（`related_themes`/`tags`，常空）；`ths`：国内公司新闻（`tags`/`stock`） | 互补而不是互为备份：同一事件谁先报谁落库，展示层再按主源归并 |
@@ -198,11 +218,12 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 进程 | 周期 | 单实例锁 | 租约心跳 | 职责 |
 |---|---|---|---|---|
 | collector | 30 秒（默认，可配） | 无（单进程 interval 任务 `quote-snapshot`） | — | 采「持仓/在途委托/观察池/配置/强势股」并集：≤200 只 tick + ≤50 只五档，落 `quote_tick` / `quote_book` |
-| news | 20 分钟（默认，可配） | 无（同一调度器 interval 任务 `news-collect`） | — | 同花顺 7×24 快讯，24×7 全天采，去重落 `news` |
+| news | 3 分钟（默认，可配） | 无（同一调度器 interval 任务 `news-collect`） | — | 三源快讯（财联社/华尔街见闻/同花顺），24×7 全天采，去重落 `news` 并发 `market.news_flash` |
 | auction | 每交易日 09:25:05 | 无（同一调度器 daily 任务 `auction-snapshot`） | — | 东财全市场竞价快照，09:25–09:31 窗口内跑一次，落 `auction_daily` |
 | matcher | 3 秒 | 无（扫 `oms_order` 表） | — | 撮合委托队列 |
 | sched | 30 秒 | `pg_try_advisory_lock('v2:sched')` 单实例 | — | agenda 到期→事件→唤醒 |
 | evaluator | 3–30 秒 | `collector_lease(name='watch')` | 同 collector | watch 条件评估（已落地：`main.py` 的 `watch-evaluate` 周期任务，默认 30s，只判 `source=agent` 观察池的涨跌停并投 `market.watch_hit`） |
+| glance | 60 秒（默认，可配） | 无（同一调度器 interval 任务 `proactive-glance`） | — | 非静默时段随机主动唤醒：连续竞价内每人每分钟 p≈1.1% 抽签，投 `agent.proactive_glance`（P2，日上限 3、最小间隔 30min、有未收尾唤醒就跳过） |
 | watchdog | 30 秒 | — | — | 风控监控（当日亏损/止损止盈） |
 
 ## 二、交易日采集调度表（按时间轴）
@@ -212,7 +233,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 09:15–09:25 | 集合竞价 | 竞价采集（旧链路） | 09:25 开盘价确定 |
 | 09:25:05 | 竞价快照 | `auction-snapshot`（daily，东财 clist 全市场） | 09:25–09:31 窗口内跑一次，落 `auction_daily`；09:30 后混入连续竞价就采不到真竞价 |
 | 09:30–11:30 / 13:00–15:00 | 五档盘口 + 现价 | collector（`quote-snapshot`，≤200 只 tick / ≤50 只五档） | 每 30 秒（旧链路为 3 秒，见上节边界） |
-| 24×7（每 20 分钟） | 资讯 | `news-collect`（同花顺 7×24） | 全天采，盘前/盘后公告同样影响决策；不翻页必须定时抓 |
+| 24×7（每 3 分钟） | 资讯 | `news-collect`（三源 7×24） | 全天采，盘前/盘后公告同样影响决策；不翻页必须定时抓 |
 | 15:05 后 | 涨停池（最终版） | 东财 | 15:05 才给当日完整名单 |
 | 盘后当晚 | 龙虎榜 | 东财/交易所 | 陆续发布，通常 19:20 后才稳定 |
 | 16:15 | 池内资金流 | 本库同日四张表聚合（`pool-flow`） | 依赖 15:05 三池 + 15:20 个股资金流 + 15:40 板块资金流 + 16:00 成分 |

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
@@ -57,7 +58,7 @@ _WriteDep = Annotated[AdminPrincipal, Depends(require_admin(WRITE_PERMISSION))]
 class SendTestBody(BaseModel):
     """`kind` 留成可选只为让 OpenAPI 说清「只有 test 被接受」，用例里照样硬校验。"""
 
-    recipient_user_id: int | None = Field(
+    recipient_user_id: UUID | None = Field(
         default=None,
         ge=1,
         description="不传 = 发给当前管理员（按用户名匹配 user_account）",
@@ -111,7 +112,7 @@ def _bounds(since: datetime | None, until: datetime | None) -> tuple[datetime | 
 @router.get("")
 async def list_notifications(
     admin: _ReadDep,
-    recipient_user_id: Annotated[int | None, Query(ge=1)] = None,
+    recipient_user_id: UUID | None = None,
     kind: Annotated[str | None, Query()] = None,
     severity: Annotated[int | None, Query(ge=0, le=2)] = None,
     read: Annotated[bool | None, Query()] = None,

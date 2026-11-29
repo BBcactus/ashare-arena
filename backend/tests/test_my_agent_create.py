@@ -20,6 +20,7 @@ from app.core.config import settings
 from app.identity.application.agents import CreateAgent
 from app.identity.domain.models import Agent, AgentStatus, AutoLevel, Mandate, Principal
 from app.identity.domain.ports import PlaybookRef
+from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Conflict, Forbidden
 
 
@@ -97,6 +98,10 @@ class FakeCatalog:
 
     async def playbook_exists(self, playbook_id: int) -> bool:
         return playbook_id in self.playbooks
+
+    async def playbook_keys(self, playbook_ids: list[int]) -> dict[int, str]:
+        # 配置变更事件用：id → 目录 key（这里只造个稳定的假名字）。
+        return {pid: f"pb{pid}" for pid in playbook_ids if pid in self.playbooks}
 
     async def allowed_playbooks(self, name: str) -> list[str] | None:
         return self.allowed
@@ -212,6 +217,7 @@ class ProfileRepo:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
         self.committed = False
+        self.emitted: list[NewEvent] = []
 
     async def get_agent(self, agent_id: int) -> Agent:
         return Agent(
@@ -237,6 +243,11 @@ class ProfileRepo:
         self.calls.append({"agent_id": agent_id, **kwargs})
         return await self.get_agent(agent_id)
 
+    async def emit(self, event: NewEvent) -> bool:
+        """派发口径的桩（item 288 片2）：真实现走 `PublishEvent`，这里只记录。"""
+        self.emitted.append(event)
+        return True
+
     async def commit(self) -> None:
         self.committed = True
 
@@ -245,7 +256,7 @@ def _update_use_case(catalog: FakeCatalog | None = None):  # type: ignore[no-unt
     from app.identity.application.agents import UpdateAgentProfile
 
     repo = ProfileRepo()
-    return UpdateAgentProfile(repo, catalog or FakeCatalog()), repo
+    return UpdateAgentProfile(repo, catalog or FakeCatalog()), repo  # type: ignore[arg-type]
 
 
 async def test_update_agent_rejects_unknown_playbook_before_write():
@@ -310,7 +321,7 @@ def _link_use_case(catalog: FakeCatalog | None = None) -> tuple[Any, LinkRepo]:
     from app.identity.application.agents import UpdateAgentProfile
 
     repo = LinkRepo()
-    return UpdateAgentProfile(repo, catalog or FakeCatalog()), repo
+    return UpdateAgentProfile(repo, catalog or FakeCatalog()), repo  # type: ignore[arg-type]
 
 
 async def test_additional_excludes_main_and_dedupes():

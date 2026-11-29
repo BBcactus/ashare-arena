@@ -1,7 +1,7 @@
 import type { CalendarDay } from "@/lib/calendar-api";
 import { groupCalendarEntries } from "@/lib/calendar-cards";
 import { weekdayLabel } from "@/lib/calendar-month";
-import { formatRatioPct, formatSignedAmount } from "@/lib/format";
+import { changeClass, formatRatioPct, formatSignedAmount } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { Card, CardContent } from "@/components/ui/card";
 import { CalendarEntryCard } from "@/components/calendar/calendar-entry-card";
@@ -22,7 +22,7 @@ export function CalendarDayPanel({ day, showAgent }: CalendarDayPanelProps) {
   if (!day) {
     return (
       <Card>
-        <CardContent className="p-4 text-sm text-muted-foreground">
+        <CardContent className="text-sm text-muted-foreground">
           选一天看当天记录。
         </CardContent>
       </Card>
@@ -34,7 +34,7 @@ export function CalendarDayPanel({ day, showAgent }: CalendarDayPanelProps) {
   return (
     <div className="min-w-0 space-y-3">
       <Card>
-        <CardContent className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 p-3">
+        <CardContent className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
           <div className="flex flex-wrap items-baseline gap-2">
             <span className="text-sm font-medium tabular-nums">{day.date}</span>
             <span className="text-[11px] text-muted-foreground">
@@ -60,7 +60,7 @@ export function CalendarDayPanel({ day, showAgent }: CalendarDayPanelProps) {
 
       {groups.length === 0 ? (
         <Card>
-          <CardContent className="p-4 text-sm text-muted-foreground">
+          <CardContent className="text-sm text-muted-foreground">
             这天没有记录。
           </CardContent>
         </Card>
@@ -89,13 +89,7 @@ function PnlRow({
   amount: string;
   pct: number | null;
 }) {
-  const num = Number(amount);
-  const tone =
-    !Number.isFinite(num) || num === 0
-      ? "text-muted-foreground"
-      : num > 0
-        ? "text-up"
-        : "text-down";
+  const tone = changeClass(amount);
   return (
     <div className="flex items-baseline gap-1.5 text-xs">
       <span className="text-muted-foreground">{label}</span>

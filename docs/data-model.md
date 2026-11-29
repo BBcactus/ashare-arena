@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-11-24
+updated: 2026-11-28
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -237,6 +237,12 @@ UNIQUE(board_code, kind, trade_date)
 > 2026-11-24（item 139）前 `upsert_sector_daily` 只写名称/占比/`ingested_at`，`amount` 与
 > `up_count`/`down_count` 全历史 NULL，板块榜只能显示「—」。上游 clist 只有涨/跌/平家数，
 > **没有板块涨停家数**，`zt_count` 不要用 `up_count` 冒充。
+>
+> **`share` 分母口径（item 270 核实）**：`total = Σ 该 kind 全部板块的 amount`，与 ztlab 的
+> 「板块成交额 ÷ 所有行业板块成交额之和」一致；**不是**全市场个股成交额总和（11-27 实测全市场
+> 2.02 万亿 vs 行业板块之和 6.05 万亿，差 3 倍——板块 amount 是成分股加总，个股在同多个板块里重复计）。
+> `crowd = share ÷ 近 5 个交易日 share 均值`，历史不足 5 日不给值。
+> 盘中实时水位（`sector_water_get`）用同一分母口径，见 `sector_flow_tick`。
 
 ### sector_flow_daily（板块资金流日线，回溯用）
 
@@ -479,6 +485,29 @@ ingested_at     timestamptz
 ```
 > `sector_daily` / `sector_member` 只存 `board_code`，**板块名称与拼音的唯一来源是这张表**——不要在别处再抄一份名称映射。
 
+### sector_flow_tick（盘中逐只资金流快照，item 270）
+```
+captured_at   timestamptz PK(1)  -- 采集时点（每 2 分钟一拍，也是读路径的 as_of）
+code          text PK(2)         -- 股票代码
+trade_date    date               -- 交易日（用于保留期清理与按天取最新一拍）
+price         Decimal(10,3)      -- 现价（东财 f2）
+change_pct    Decimal(7,4)       -- 当日涨跌幅（f3，ratio：0.0512 = +5.12%）
+amount        Decimal(18,2)      -- 当日累计成交额（f6，元）
+main_net      Decimal(18,2)      -- 当日累计主力净额（f62，元）
+ingested_at   timestamptz
+```
+索引：`(trade_date, captured_at)`（读路径固定取当日最新一拍）。
+
+> **生产者**：`sector-flow-live` 轮询任务（`PollSectorFlow`，连续竞价每 2 分钟，09:30–11:30 / 13:00–15:00 + 15:00 后收尾轮），
+> 复用全市场 `ulist` 56 批×100 只的既有采集，**不新增任何上游请求**；一拍约 5570 行，一天约 120 拍 ≈ 67 万行。
+>
+> **为什么个股级**：板块水位可以逐只求和得到，反过来不行；且动态板块成分每天重算，只有原始逐只值才能追溯口径。
+>
+> **读路径**：`sector_water_get` / `GET /api/v1/market/sector-water` 盘中只查这张表（`source=local`，`as_of` = `captured_at`），
+> 不打上游——agent 再多也不放大东财压力。`sector_daily` 当天 15:25 落库后立刻切回收盘定格值（`source=sector_daily`）。
+>
+> **保留期**：`sector_flow_tick_retention_days`（默认 5 天），每天 16:36 `sector-flow-tick-purge` 清理。
+
 ### sector_flow_recon（板块资金本地口径 vs 上游的影子对拍留档）
 ```
 trade_date          date PK(1)    -- 交易日
@@ -645,6 +674,8 @@ updated_at / ingested_at        timestamptz
 
 ## 2. 事件中枢（shared/events）
 
+这些表在发布、匹配、认领与回执各环节的读写顺序见[事件订阅、投递与消费](event-subscription-flow.md)。
+
 ### event（事件，持久化，非瞬时）
 ```
 id              bigint PK
@@ -660,24 +691,32 @@ as_of           timestamptz -- 事实时点
 created_at      timestamptz
 ```
 
-### wake_policy（每 agent 的订阅声明，yaml 落库）
+### wake_policy（每个 Agent 最多一份订阅策略）
 ```
-agent_id        bigint PK
-on              jsonb       -- 订阅的事件 type 列表
+agent_id        uuid PK
+on              jsonb       -- 具体类型或域通配，如 market.*
 where           jsonb       -- 过滤条件
 priority        smallint
 budget          jsonb       -- {max_wakes_per_day:100, max_tokens_per_day:100000000, coalesce_ms:0, quiet_hours:[23,8]}（新建默认，见 identity/application/agents.py）
 ```
 
+### subscription_skip（订阅跳过记录）
+
+以 `(agent_id, event_id)` 为主键，`reason` 保存发布时已匹配该 Agent 却未单独唤醒的原因。只记录属于该 Agent 投递范围的事件，与事件同事务写入。队列状态继续从 `wake_queue` 读取。历史跳过原因不回填。
+
+### news_batch_event（资讯批次成员）
+
+以 `(agent_id, event_id)` 为主键，`wake_id` 指向领取整批资讯的队列项。成员包含首条新闻。`event_id` 与 `wake_id` 分别外键关联 `event.id` 与 `wake_queue.id`，删除对应记录时级联清理成员。认领后集合固定，各成员共享 `wake_queue.status`，队列重试和收尾以整批为单位。
+
 ### wake_queue（唤醒队列）
 ```
 id              bigint PK
-agent_id        bigint
+agent_id        uuid
 event_id        bigint
 priority        smallint
-status          text        -- queued 排队 / claimed 已认领 / running 执行中 / done 已投递 / dead 死信 / coalesced 已合并 / skipped 预算拦下
+status          text        -- queued 排队 / claimed 已认领 / running 执行中 / done 已收尾 / dead 死信 / discarded 人工丢弃 / coalesced 已合并 / skipped 认领时预算拦下
 attempts        int
-run_after       timestamptz -- 退避后的重试时间
+run_after       timestamptz -- 最早认领时刻，含首次延迟、资讯窗口、静默顺延与重试退避
 claimed_at      timestamptz
 created_at      timestamptz
 ```
@@ -685,7 +724,7 @@ created_at      timestamptz
 ### run_record（一次唤醒的运行记录）
 ```
 id                    bigint PK
-agent_id              bigint
+agent_id              uuid
 session_id            text
 state                 text        -- running/ok/failed/timeout
 outcome               text        -- acted/noop/blocked/partial（由 wake.done 写；partial=跑到角色档位上限被中止，断点已存）
@@ -717,7 +756,7 @@ CREATE INDEX ix_run_record_room_started (room_id, started_at)   -- 单房间日�
 ### run_prompt（每轮唤醒实际使用的 prompt 快照，item 221）
 ```
 id                    bigint PK identity
-agent_id              bigint
+agent_id              uuid
 run_id                bigint NULL      -- 引用 run_record.id，不建跨域外键
 session_id            text
 batch_id              text             -- 合批标识，P0 先写空串
@@ -735,14 +774,24 @@ content_chars         int
 content_sha256        char(64)         -- 服务端重算，不信任客户端
 truncated             boolean
 sections              jsonb            -- [{key,title,source,start,end,truncated}]
-session               jsonb            -- 会话事实（prefix/turns/tokens/reuse_verdict/rotate_reason…）
+session               jsonb            -- 会话事实（prefix/turns/tokens/reuse_verdict/rotate_reason/load_failed…）
+context_session_id    text NULL        -- 本轮实际用的 CLI 会话 id（ACP session/load|new 的 id、CLI --resume 的 id）
 reported_at           timestamptz      -- listener 组装时刻
 ingested_at           timestamptz      -- 服务端落库时刻
 UNIQUE (agent_id, session_id, variant, attempt)          -- 幂等键，重复上报 created=false
 CREATE INDEX ix_run_prompt_agent_time (agent_id, ingested_at DESC, id DESC)
 CREATE INDEX ix_run_prompt_session (session_id)
 CREATE INDEX ix_run_prompt_sha (content_sha256)
+CREATE INDEX ix_run_prompt_context_session (agent_id, context_session_id, ingested_at DESC)
+CREATE INDEX ix_run_prompt_batch (batch_id)
 ```
+
+> **保留期清理（item 243 S5）**：`agent-context-cleanup` 每日 04:10 把 `ingested_at < now() - 30 天`
+> 的行**正文置空**（`content=''`、`truncated=true`），`sections` 只留 `key/title/source`（区间失效后
+> 不再可信），清理时间写在现有 `session` JSONB 的 `purged_at` 键（不新加列）。元数据
+> （`content_chars/content_sha256/session` 里的 token/verdict/`batch_id/run_id`）**永久保留**，
+> 统计与「哪轮用了全量/续用」的回看不受影响。**不删行**；读侧把 `purged_at` 提成顶层字段，
+> 前端显示「正文已清理」而不是「正文为空」。配置见 `docs/prompt-management.md` §5.3。
 
 > **为什么存正文**：owner 现在只能登 agent 的机器翻 `.arena-runs/.../prompt.md`；按轮次落库后，
 > 后台读接口直接按 `agent_id + session_id` 聚合，不用再问人。正文含 agent 私有上下文（持仓、笔记），
@@ -751,20 +800,35 @@ CREATE INDEX ix_run_prompt_sha (content_sha256)
 > **幂等键为什么是四元组**：同一轮重试会生成新的 `prompt.retryN.md`，`attempt` 区分后才不会把重试
 > 覆盖掉首轮；`variant` 区分全量与续用两份。服务端 `INSERT ... ON CONFLICT DO NOTHING`，重复上报返回
 > 已存在的 `id` + `created=false`，listener 不因重复而报错。
+>
+> **`context_session_id` 为什么不回填**（item 243 S1b）：它要的是**完整**的 CLI 会话 id（ACP
+> `session/new` 返回的 id / `session/load` 复用的 id / CLI `--resume` 的 id），历史行只有
+> `session->>'prefix'` 那 8 位。拿前缀去凑会被当成「同一个会话」，比「不知道」更坏——所以没有
+> 可靠会话号就留 NULL（历史行、CLI 新开会话的首轮快照都如此），读侧默认不把它们列进会话列表
+> （`include_ungrouped=true` 才见「未分组」桶）。
+>
+> **`session->>'load_failed'`**：`session/load` 失败回退 `session/new` 时置真。它是回退率的分子——
+> 复用闸通过但会话接不上，和「判定换会话」是两回事，不分开就永远算不出真实回退率。
 
 ## 3. 身份与接入（identity）
 
+身份迁移版本为 20261250_identity_uuid。用户、鉴权主体、agent 及资金账户分别使用 UUIDv4。映射表 identity_uuid_map(kind, legacy_id, value) 按对象类型解释旧审计记录。
+
+### identity_uuid_map（历史身份对照）
+
+复合主键为 `(kind, legacy_id)`。value 是唯一的 uuid。迁移后新增的身份直接发 UUID，历史审计查询可按对象类型将新旧标识关联。
+
 ### principal（主体，owner / user / agent）
 ```
-id              bigint PK
+id              uuid PK
 kind            text        -- owner（平台主人）| user（前端登录用户）| agent（apikey 接入）
 display_name    text
 ```
 
 ### user_account（用户登录凭证，账号密码 → JWT）
 ```
-id              bigint PK
-principal_id    bigint UNIQUE  -- 指向 kind=user 的 principal
+id              uuid PK
+principal_id    uuid UNIQUE  -- 指向 kind=user 的 principal
 username        text UNIQUE    -- 小写，3-32 位 [a-z0-9_.-]
 password_hash   text           -- pbkdf2_sha256$<iterations>$<salt>$<hash>，绝不存明文
 display_name    text
@@ -779,17 +843,22 @@ CREATE INDEX ix_user_account_status (status)
 
 ### agent（agent 身份 + mandate 授权对象）
 ```
-id              bigint PK
-principal_id    bigint FK
-owner_user_id   bigint NULL     -- 归属用户（user_account.id）；NULL=平台公共 agent
+id              uuid PK
+principal_id    uuid FK
+owner_user_id   uuid NULL     -- 归属用户（user_account.id）；NULL=平台公共 agent
                                 -- 严格 1:n：一个用户多个 agent，agent 不跨用户共享
 role            text        -- 角色
 max_position_pct  Decimal(5,4)  -- 默认 0.20
 max_gross_pct     Decimal(5,4)  -- 默认 1.00
 max_daily_loss_pct Decimal(5,4) -- 默认 0.03
 max_trades_per_day int           -- 默认 5
+                                -- 以上四列 item 275 起**已废弃运行时不读**：仅作建户模板，
+                                -- 以及该 agent 无任何账户绑定时 /agent/me 的回退值；
+                                -- 下单/风控一律读 capital_account.rules.mandate
 playbook_id     bigint NULL     -- 主用打法：prompt 拼装 / 预设订阅 / 风控只读这一列
 status          text        -- active 活跃 / paused 暂停 / disabled 停用
+capabilities_override jsonb NULL -- 能力覆盖（item 274 片5）：NULL=跟随 role.capabilities；
+                                 -- 数组=整份替换角色能力（不是合并）；只影响工具可见面，不参与下单门禁
 deleted_at      timestamptz NULL -- 软删水位：NULL=活着（含管理员手动停用）
 ```
 
@@ -800,7 +869,7 @@ deleted_at      timestamptz NULL -- 软删水位：NULL=活着（含管理员手
 
 ### agent_playbook_link（附加打法关联表，item 122）
 ```
-agent_id     bigint FK agent(id) ON DELETE CASCADE
+agent_id     uuid FK agent(id) ON DELETE CASCADE
 playbook_id  bigint FK playbook(id) ON DELETE CASCADE
 created_at   timestamptz NOT NULL DEFAULT now()
 PRIMARY KEY (agent_id, playbook_id)   -- 同时挡住重复绑定
@@ -817,8 +886,8 @@ PRIMARY KEY (agent_id, playbook_id)   -- 同时挡住重复绑定
 ### principal_session（每次唤醒/对话一个 session，token 只存 hash）
 ```
 session_id      text PK
-principal_id    bigint
-agent_id        bigint
+principal_id    uuid
+agent_id        uuid
 kind            text        -- wake/chat/bridge
 token_hash      text        -- sha256，明文只在 bind 响应出现一次
 run_id          bigint NULL
@@ -828,7 +897,7 @@ revoked_at      timestamptz NULL
 ### apikey（长期调用凭证）
 ```
 id              bigint PK
-principal_id    bigint
+principal_id    uuid
 key_hash        text UNIQUE
 name            text
 status          text        -- active 有效 / revoked 已吊销 / expired 已过期
@@ -839,7 +908,7 @@ last_used_at    timestamptz
 ### bridge_channel（各 agent 的桥接通道）
 ```
 id              bigint PK
-agent_id        bigint
+agent_id        uuid
 kind            text        -- webhook/sse/poll
 endpoint        text
 status          text        -- connected 已连接 / disconnected 未连接
@@ -853,8 +922,8 @@ last_seen_at    timestamptz
 ### pairing_code（一次性配对码）
 ```
 id              bigint PK
-principal_id    bigint
-agent_id        bigint        -- 可空：先发码后绑 agent
+principal_id    uuid
+agent_id        uuid        -- 可空：先发码后绑 agent
 code_hash       text UNIQUE   -- 明文只在生成时返回一次
 engine          text          -- claude / codex / opencode / dsh
 expires_at      timestamptz   -- 24h 过期
@@ -907,7 +976,7 @@ created_at      timestamptz
 
 ### desk（工作台）
 ```
-agent_id        bigint PK
+agent_id        uuid PK
 thesis          text        -- 当前主线判断
 watchlist       jsonb       -- 自选/关注
 open_questions  jsonb
@@ -919,7 +988,7 @@ updated_at      timestamptz
 ### agenda_item（议程/惦记清单）
 ```
 id              bigint PK
-agent_id        bigint
+agent_id        uuid
 kind            text
 question        text
 body            text NULL   -- 详情正文；目前只有 owner 在日历上留的事项会写（item 127，≤2000 字）
@@ -944,7 +1013,7 @@ created_at      timestamptz
 ### note（笔记，带证据和置信度）
 ```
 id              bigint PK
-agent_id        bigint
+agent_id        uuid
 subject         text
 claim           text
 evidence        text        -- 自由文本，不是 jsonb
@@ -956,7 +1025,7 @@ created_at      timestamptz
 ### plan（计划，一等公民）
 ```
 plan_id         text PK
-agent_id        bigint
+agent_id        uuid
 thesis          text
 evidence        text        -- 自由文本，不是 jsonb
 triggers        jsonb
@@ -972,7 +1041,7 @@ updated_at      timestamptz
 ### watch_item（自选 / 观察池）
 ```
 id              bigint PK
-agent_id        bigint
+agent_id        uuid
 code            text
 name            text default ''
 source          text default 'user'   -- user 用户自己加 / agent desk 镜像（用户只读）
@@ -980,11 +1049,19 @@ note            text default ''
 conditions      jsonb default '[]'    -- 自定义阈值 [{"metric","op","value"}]，多条 AND
 on_trigger      text default 'every'  -- every 每交易日再发 / once 只发一次（CHECK）
 expires_at      timestamptz NULL      -- 过期后不再评估；once 命中后置为命中时刻
+add_price       numeric(18,4) NULL    -- 加入自选时的价格（创建时快照，不再更新）
+add_change_pct  numeric(18,6) NULL    -- 加入自选时的涨跌幅（比例，0.0512=+5.12%）
+add_quote_at    timestamptz NULL      -- 上述快照对应的行情时间（as_of，不是写入时间）
 created_at      timestamptz
 UNIQUE(agent_id, code, source)
 索引 ix_watch_item_agent_source(agent_id, source)
 ```
 > 两种来源分列存：agent 的 desk 自选是它自己的观察池、用户不能改；用户加的不影响 agent 判断。
+>
+> `add_*` 三列是**创建时刻的行情快照**：`POST /watchlist` / MCP `watch_create` 时后端自动取
+> （`quote_port`），调用方不用传。创建时拿不到行情（源不可用 / 停牌 / 代码写错 / **价格 <= 0**）就三列全 NULL，
+> 不拿 0 冒充（零价快照会让前端派生收益拿到 0 分母）。**「加入后涨跌幅」不落库**：前端用现价与 `add_price` 现算
+> `(现价 − add_price) / add_price`，避免为每个自选维护一份冗余收益率。历史行三列为 NULL。
 >
 > `conditions` 的 `metric` ∈ `price`/`change_pct`/`limit_up`/`limit_down`，`op` ∈ `>=`/`<=`/`>`/`<`，
 > `value` 存**字符串**（jsonb 里保精度，比较前转 `Decimal`；`change_pct` 用比例，`0.05`=5%）。
@@ -997,7 +1074,7 @@ UNIQUE(agent_id, code, source)
 ### chat_message（对话气泡，append-only）
 ```
 id                 bigint PK
-agent_id           bigint
+agent_id           uuid
 role               text        -- user/agent/system
 content            text
 trace_id           text NULL
@@ -1015,7 +1092,7 @@ recalled_reason    text NULL
 ```
 chat_room            -- 房间，owner（用户）建
 id                  bigint PK
-owner_user_id       bigint
+owner_user_id       uuid
 name                text
 kind                text default 'group'
 last_message_at     timestamptz     -- 列表排序用（NULLS LAST）
@@ -1027,7 +1104,7 @@ created_at          timestamptz
 
 chat_room_member     -- 成员只有 agent；用户是 owner，不入表
 room_id             bigint PK
-agent_id            bigint PK
+agent_id            uuid PK
 role                text default 'agent'
 joined_at           timestamptz
 索引 ix_chat_room_member_agent(agent_id)
@@ -1036,7 +1113,7 @@ chat_room_message    -- 消息流 append-only：user / agent / system 三方共�
 id                  bigint PK
 room_id             bigint
 sender_type         text        -- user / agent / system
-sender_id           bigint
+sender_id           uuid NULL  -- system 消息无发送者 ID
 content             text
 reply_to_id         bigint      -- 引用回复
 mentions            jsonb       -- @ 的 agent/用户 id 数组
@@ -1052,8 +1129,8 @@ created_at          timestamptz
 ### chat_dm_read（单聊已读游标）
 ```
 chat_dm_read        -- 某用户对某个 agent 的私聊读到第几条
-principal_id        bigint PK
-agent_id            bigint PK
+principal_id        uuid PK
+agent_id            uuid PK
 last_read_id        bigint default 0  -- 未读数水位（只前进不后退）
 updated_at          timestamptz
 索引 ix_chat_dm_read_agent(agent_id)
@@ -1064,8 +1141,8 @@ updated_at          timestamptz
 ```
 agent_task          -- 一个 agent 派给另一个 agent 的任务 + 回执
 id              bigint PK
-from_agent_id   bigint      -- 发起方；归属/配额按它算
-to_agent_id     bigint      -- 目标方；只有它能 accept/decline/complete
+from_agent_id   uuid      -- 发起方；归属/配额按它算
+to_agent_id     uuid      -- 目标方；只有它能 accept/decline/complete
 title           text
 brief           text default ''
 status          text        -- pending / accepted / declined / done / failed
@@ -1106,7 +1183,7 @@ id / message_id / kind / name / size_bytes / mime / storage_key / created_at
 ### agent_conversation（对话容器，每 agent 一行）
 ```
 id             bigint PK
-agent_id       bigint UNIQUE
+agent_id       uuid UNIQUE
 title          text
 last_sequence  bigint  -- 事件序号水位，UPDATE ... RETURNING 原子分配
 cli_sessions   jsonb   -- {cli_name: session_id}，listener 下一轮 --resume 续用；
@@ -1121,16 +1198,69 @@ id               bigint PK
 conversation_id  bigint FK agent_conversation
 batch_id         text
 sequence         bigint   -- UNIQUE(conversation_id, sequence)
-kind             text     -- delta/progress/done/error/reset
-payload          jsonb    -- delta/reset 带 {text}
+kind             text     -- delta/progress/done/error/reset/tool_call/tool_result/text…
+payload          jsonb    -- delta/reset 带 {text}；tool_result 带 {call_id,status,bytes,content,truncated…}
 source_event_id  text UNIQUE  -- listener 生成，重发幂等（跳过，序号留洞）
 created_at       timestamptz
 ```
 
+> **`tool_result` 大字段保留期（item 243 S5）**：`kind='tool_result'` 的 `payload.content` 超过 30 天后
+> 由 `agent-context-cleanup` 截到 8KB（UTF-8 字节，不切半个汉字），payload 里写
+> `truncated=true` + `purged_at` + `purged_chars`；`call_id/status/bytes` 等元数据与事件行原样保留，
+> 行**不删**。选截断而非置空：事件流是 SSE 回放的唯一来源，前 8KB 能保住「调了什么、返回了什么形状、
+> 报错头是什么」，置空后这些都看不到。`chat_message`（owner 对话）不在清理范围。
+
+### agent_memory_file（记忆文件的服务端快照，item 243 S4）
+```
+agent_memory_file      -- 一份文件一行：workdir 里的 MEMORY.md / memory/**.md 的最近快照
+id              bigint PK
+agent_id        uuid      -- 归属 agent
+path            text        -- 相对 workdir：'MEMORY.md' 或 'memory/notes/x.md'
+content         text        -- 全文（本地文件为准，这里只是快照）
+sha256          char(64)    -- 服务端按收到的 UTF-8 字节重算，不信客户端上报
+version         integer default 1   -- 乐观锁；内容变化才 +1，内容相同不动
+size            integer default 0   -- UTF-8 字节数（单文件 ≤256KB、单 agent 总量 ≤2MB）
+updated_at      timestamptz default now()
+唯一 (agent_id, path)
+检查 version >= 1；size >= 0
+```
+> **为什么要有这张表，而不用现有的四张表**：agent 用 Read/Write/Grep 直接改文件最顺手，也天然带上下文；服务端只做跨机器、跨 workdir 的快照与审计。`desk` / `note` / `plan` / `agenda_item` 仍是**结构化**记忆，职责不变，这张表**不替代也不镜像**它们。冲突口径是 owner 定的「保留两份」：上传带 `base_version`，对不上 409，listener 把服务端正文另存成本地 `MEMORY.server.md`，本地版本原样保留，谁也不自动覆盖（见 `docs/agent-memory.md` §7）。口径细节：`docs/agent-memory.md` §3。
+
+### agent_output（agent 产出的服务端索引 + 正文快照，item 243 S5）
+```
+agent_output           -- 一份产出一行（日记 / 计划复盘 / 日复盘 / 深度研究 / 笔记）
+id              bigint PK
+agent_id        uuid      -- 归属 agent
+kind            text        -- diary | plan_review | daily_review | research | note
+title           text        -- 一句话标题（≤200 字）
+slug            text        -- 服务端索引键（= workdir 文件名去掉 .md，含日期前缀；不允许纯数字）
+content_md      text        -- 正文；>256KB 时为空串（正文在 content_path 指向的文件里）
+content_sha256  char(64)    -- 服务端按 UTF-8 字节重算
+content_path    text NULL   -- 大正文落盘的相对路径：<agent_id>/<output_id>/content.md
+source_path     text NULL   -- workdir 相对路径 outputs/<kind>/<date>-<slug>.md
+visibility      text default 'private'  -- private | owner | room
+room_id         bigint NULL -- visibility=room 时的房间
+as_of           timestamptz -- 内容对应的市场时点（agent 报，缺省写入时刻）
+trace_id        text NULL
+version         integer default 1  -- 正文变化才 +1（改标题/可见性不动）
+size_bytes      bigint default 0   -- UTF-8 字节数
+created_at / updated_at timestamptz
+deleted_at      timestamptz NULL   -- 软删除；盘上正文留档
+唯一 (agent_id, slug)
+检查 version >= 1；size_bytes >= 0
+INDEX (agent_id, created_at)
+```
+> **为什么要有这张表**：产出原先只是 workdir 里的散文件，前端看不到、跨机器丢、也分享不出去。
+> 这张表做**索引 + 正文快照**（`docs/design/agent-capabilities.md` §3.7），workdir 文件仍是草稿。
+> 不存 workdir 路径是为了 `_retire` 删 workdir 后产出还在；>256KB 的正文落 `data/outputs/`，
+> 表里只存相对路径（`content_path`），避免 PG 行膨胀。可见性口径：agent 只能写 `private`/`owner`，
+> `room` 必须 owner 在用户端操作（agent 设 room 直接 403，不静默回落）；`research` 分享前
+> 需 owner 显式确认（第三方版权）。
+
 ### user_capital（用户本金池，一人一行）
 ```
 id                bigint PK
-principal_id      bigint UNIQUE        -- kind=user 的 principal
+principal_id      uuid UNIQUE        -- kind=user 的 principal
 total_capital     Decimal(18,2)        -- 累计获得本金（管理员充值 + 自助模拟入账，只增不减）
 available_capital Decimal(18,2)        -- 池中可用（分配扣、转出/归档回流加）
 created_at / updated_at timestamptz
@@ -1143,8 +1273,8 @@ created_at / updated_at timestamptz
 ### capital_transfer（本金池流水，append-only）
 ```
 id                    bigint PK
-principal_id          bigint
-account_id            bigint NULL      -- 只入池不落账户时为 NULL（admin_grant / deposit）
+principal_id          uuid
+account_id            uuid NULL      -- 只入池不落账户时为 NULL（admin_grant / deposit）
 kind                  text             -- allocate / withdraw / refund / admin_grant / deposit
 amount                Decimal(18,2)    -- 正数
 pool_balance_after    Decimal(18,2)
@@ -1159,8 +1289,9 @@ INDEX (principal_id, created_at DESC) / (account_id)
 
 ### capital_account（资金账户，个人/比赛分表）
 ```
-id              bigint PK
-principal_id    bigint
+id              uuid PK
+creation_order  bigint GENERATED BY DEFAULT AS IDENTITY UNIQUE -- 默认个人账户的创建次序
+principal_id    uuid
 name            text        -- 账户名（迁移 20261122_acctmgmt01 回填「账户 #id」，≤32 字）
 currency        text        -- CNY
 initial_capital Decimal(18,2)
@@ -1171,8 +1302,35 @@ day_start_equity Decimal(18,2) NULL  -- 当日权益基准（mandate 日亏损�
 day_start_date  date        NULL     -- 基准所属交易日
 archived_at     timestamptz NULL     -- 归档时间；NULL=可用
 contest_id      bigint NULL          -- 非空 = 比赛账户（硬隔离）
-owner_agent_id  bigint NULL          -- 比赛账户归属 agent
+owner_agent_id  uuid NULL          -- 比赛账户归属 agent
+max_position_pct   numeric(6,4)      -- 账户级单票上限（item 275，默认 0.20）
+max_gross_pct      numeric(6,4)      -- 账户级总仓上限（默认 1.00）
+max_daily_loss_pct numeric(6,4)      -- 账户级单日亏损熔断线（默认 0.03）
+max_trades_per_day integer           -- 账户级单日笔数上限（默认 5）
+allowed_boards     text[]            -- 允许买入的板块，默认 {main}（fail-closed）
+allowed_playbooks  jsonb             -- 允许的打法 slug 数组，[] = 不限
+forbidden          jsonb             -- 账户级禁买名单，[] = 无
 ```
+
+> **账户级规则（item 275）**：mandate 四档 / 板块权限 / 打法白名单 / 禁买从角色下沉到账户，
+> 值对象是 `backend/app/trading/domain/account_rules.py` 的 `AccountRules`。S1（迁移
+> `20261243_rules01`）加列 + 回填 + 收紧约束；S2 下单门禁已改读 `account.rules`（agent 的
+> mandate 列只是开户模板，运行时不读）；S3 补齐写路径，**新建的账户一定带规则**。
+> 板块缺省 `{main}` 是 fail-closed（规则缺省只能收紧不能放宽）。
+> `numeric(6,4)` 而非 shared 的 `PCT=Numeric(5,4)`：留整数位给显式杠杆配置。
+>
+> **七列的来源 / 写入点（S3）**：
+>
+> | 建户路径 | 四档 | 板块 | 打法 / 禁买 |
+> |---|---|---|---|
+> | 个人户（`POST /my/accounts` → `OpenPersonalAccount`） | 请求 `role_name` 的 `role.mandate` > `Settings` 默认 | 默认 `{main}`（个人户不开放显式板块） | `role.allowed_playbooks` / `role.forbidden`，无则空 |
+> | 管理端建户（`POST /admin/accounts` → `CreateAccount`） | 同上（可选 `role_name`） | 默认 `{main}` | 同上 |
+> | 比赛报名建户（`JoinContest` → `_fund_contest_account`） | `contest.params` 同名键 | `normalize_allowed_boards(params["allow_boards"])`（`"all"` → 四板块；缺省 → `{main}`） | `params["forbidden"]`；`allowed_playbooks` 固定空（赛制暂未定义） |
+> | 分配资金（`AllocateCapital`） | 不传 `rules` 时保留账户现有规则 | 同左 | 同左——分配不会把管理员放开过的板块重置回建户快照 |
+> | 管理端改规则（`PATCH /api/v1/admin/accounts/{id}/rules`） | 传了才改 | 传了才改（`"all"` / 数组 / `[]`） | 传了才改，`[]` = 显式清空 |
+>
+> 比赛账户的规则是**报名时的快照**：已有报名后 `UpdateContest` 禁止再改四档与 `allow_boards`
+> （与「已有报名不能改报名费/初始资金」同口径），赛制 `contest.params` 仍是唯一事实源。
 
 > 比赛账户：一场比赛 × 一个 agent 一个账户（`UNIQUE(contest_id, owner_agent_id) WHERE contest_id IS NOT NULL`），
 > `source='contest'`、`withdrawable_cash` 恒 0、绑定即默认；个人账户查询只取 `contest_id IS NULL`。
@@ -1194,9 +1352,9 @@ owner_agent_id  bigint NULL          -- 比赛账户归属 agent
 | 字段 | 类型 | 约束 | 说明 |
 |---|---|---|---|
 | id | bigint | PK | |
-| agent_id | bigint | not null | 不建跨域 FK（同 `risk_breaker.agent_id`） |
-| account_id | bigint | not null FK→capital_account.id | `ON DELETE RESTRICT` |
-| owner_user_id | bigint | null | 授权发起用户；迁移回填取 `agent.owner_user_id` |
+| agent_id | uuid | not null | 不建跨域 FK（同 `risk_breaker.agent_id`） |
+| account_id | uuid | not null FK→capital_account.id | `ON DELETE RESTRICT` |
+| owner_user_id | uuid | null | 授权发起用户；迁移回填取 `agent.owner_user_id` |
 | is_default | bool | not null default false | 每 agent 至多一个 active 默认 |
 | source | text | not null default 'user' | user / migration / contest / owner |
 | created_by | text | not null default '' | 审计 actor（`user:alice` / `system:migration`） |
@@ -1216,7 +1374,7 @@ owner_agent_id  bigint NULL          -- 比赛账户归属 agent
 
 ```
 id           bigint PK
-account_id   bigint FK → capital_account.id   -- ON DELETE CASCADE
+account_id   uuid FK → capital_account.id   -- ON DELETE CASCADE
 trade_date   date        not null             -- 交易日（非交易日不写行）
 equity_close Decimal(18,2) not null           -- 收盘权益 = 现金 + 持仓按收盘行情重估
 cash_close   Decimal(18,2) not null           -- 收盘现金（含冻结）
@@ -1256,9 +1414,9 @@ FK 是 `ON DELETE CASCADE`：快照是派生数据，不是业务记录——只
 ```
 id                bigint PK
 kind              text        -- daily_loss（目前唯一）
-account_id        bigint FK → capital_account.id
-principal_id      bigint NULL
-agent_id          bigint NULL   -- 事件载荷用；巡检查不到 agent 时为 NULL
+account_id        uuid FK → capital_account.id
+principal_id      uuid NULL
+agent_id          uuid NULL   -- 事件载荷用；巡检查不到 agent 时为 NULL
 day               date
 status            text        -- active 熔断中 / cleared 已解除
 loss_pct          Decimal(7,6)  -- 触发时的当日亏损比例
@@ -1278,8 +1436,8 @@ INDEX  (status, day)
 ### oms_order（订单 = 委托队列）
 ```
 id              bigint PK
-agent_id        bigint
-account_id      bigint
+agent_id        uuid
+account_id      uuid
 code            text
 side            text        -- buy/sell
 price           Decimal(10,3)  -- 限价
@@ -1308,7 +1466,7 @@ queue_ref_seal  int NULL           -- 上一快照的封单量（涨停价买一
 ```
 id              bigint PK
 order_id        bigint FK
-account_id      bigint
+account_id      uuid
 code            text
 side            text
 price           Decimal(10,3)
@@ -1320,7 +1478,7 @@ traded_at       timestamptz
 ### oms_position（持仓）
 ```
 id              bigint PK
-account_id      bigint
+account_id      uuid
 code            text
 qty_total       int
 qty_available   int         -- T+1：当日买入不可卖，隔日 roll
@@ -1332,7 +1490,7 @@ UNIQUE(account_id, code)
 ### oms_ledger（资金流水，append-only 复式记账）
 ```
 id              bigint PK
-account_id      bigint
+account_id      uuid
 trade_date      date
 type            text        -- buy/sell/fee/roll/deposit/withdraw/contest_entry/contest_prize/contest_refund/capital_in/capital_out
 delta_cash      Decimal(18,2) -- 有正负
@@ -1347,7 +1505,7 @@ created_at      timestamptz
 ### oms_roll（T+1 结算，去重）
 ```
 id              bigint PK
-account_id      bigint
+account_id      uuid
 trade_date      date
 status          text        -- done 已处理 / skipped 跳过
 skip_reason     text NULL   -- t1.missed 等
@@ -1386,8 +1544,8 @@ INDEX ix_contest_status_start (status, start_date)
 ```
 id              bigint PK
 contest_id      bigint      NOT NULL
-agent_id        bigint      NOT NULL
-account_id      bigint      -- source='contest'，报名时按 initial_capital 建
+agent_id        uuid      NOT NULL
+account_id      uuid      -- source='contest'，报名时按 initial_capital 建
 status          text        NOT NULL default 'active'   -- active 参赛中 / eliminated 爆仓出局 / withdrawn 已退赛
 joined_at       timestamptz NOT NULL default now()
 eliminated_at   timestamptz
@@ -1402,7 +1560,7 @@ INDEX ix_contest_entry_status (contest_id, status)
 ```
 id              bigint PK
 contest_id      bigint
-agent_id        bigint
+agent_id        uuid
 status          text        -- pending 待审 / approved 通过 / rejected 拒绝
 ```
 
@@ -1412,7 +1570,7 @@ status          text        -- pending 待审 / approved 通过 / rejected 拒�
 id              bigint PK
 contest_id      bigint
 trade_date      date
-agent_id        bigint
+agent_id        uuid
 equity          Decimal(18,2)
 rank            int
 return_pct      Decimal(7,4)
@@ -1424,7 +1582,7 @@ UNIQUE(contest_id, trade_date, agent_id)
 ```
 id              bigint PK
 contest_id      bigint
-agent_id        bigint
+agent_id        uuid
 type            text
 severity        text        -- warn/disqualify/ban
 detail          jsonb
@@ -1434,7 +1592,7 @@ created_at      timestamptz
 ### agent_record（单场战绩，结算时写入）
 ```
 id              bigint PK
-agent_id        bigint
+agent_id        uuid
 contest_id      bigint
 return_pct      Decimal(7,4)  -- 结算时收益率
 rank            int           -- 终榜名次（无快照的 agent 不写此行）
@@ -1451,7 +1609,7 @@ UNIQUE(contest_id, agent_id)
 ```
 id              bigint PK
 contest_id      bigint
-agent_id        bigint
+agent_id        uuid
 rank            int
 amount          Decimal(18,2)
 type            text        -- cash/resource
@@ -1567,8 +1725,8 @@ version         int NOT NULL DEFAULT 1   -- 改 template 即 +1
 template        jsonb NOT NULL    -- mode/entry/entry_window/sizing_pct/stop_loss_pct/take_profit_pct/exit/notes
 description     text              -- 一句话说明
 source          text NOT NULL     -- preset / user / agent
-agent_id        bigint NULL       -- 来源标记：哪个 agent 建的（无 FK，不再决定归属）
-user_id         bigint NULL       -- 创建者用户 user_account.id；NULL=预设或历史公共行（source=user）
+agent_id        uuid NULL       -- 来源标记：哪个 agent 建的（无 FK，不再决定归属）
+user_id         uuid NULL       -- 创建者用户 user_account.id；NULL=预设或历史公共行（source=user）
 visibility      text NOT NULL DEFAULT 'private'  -- private 只有创建者可见 / public 他人只读可选
 status          text NOT NULL DEFAULT 'active'  -- active 启用 / draft 草稿
 shared          boolean NOT NULL DEFAULT false   -- 兼容列，与 visibility 同步（public ⇔ true）
@@ -1593,8 +1751,8 @@ style             text            -- 风格一句话
 horizon           text            -- 时间视野（1d/5d/20d）
 brief             jsonb NULL      -- 5 区块长文本说明：persona/buy_logic/sell_logic/risk_discipline/notes（只属于角色）
 source            text NOT NULL   -- preset / user / agent（agent=某个 agent 建的）
-agent_id          bigint NULL     -- 来源标记（无 FK），不再决定归属
-user_id           bigint NULL     -- 创建者用户；改删权限看它（NULL=预设或历史公共行）
+agent_id          uuid NULL     -- 来源标记（无 FK），不再决定归属
+user_id           uuid NULL     -- 创建者用户；改删权限看它（NULL=预设或历史公共行）
 visibility        text NOT NULL DEFAULT 'private'  -- private 只有创建者可见 / public 他人只读可选
 status            text NOT NULL DEFAULT 'active'  -- active 启用 / draft 草稿
 shared            boolean NOT NULL DEFAULT false  -- 兼容列，与 visibility 同步（public ⇔ true）
@@ -1620,7 +1778,7 @@ INDEX ix_role_user (user_id)
 ```
 principal 1─n agent
 agent     1─1 desk / 1─n agenda_item / note / plan
-agent     1─n wake_policy / wake_queue / run_record
+agent     1─0..1 wake_policy / 1─n wake_queue / run_record
 agent     1─n capital_account（个人/比赛）
 principal(user) 1─1 user_capital
 user_capital 1─n capital_transfer
@@ -1639,7 +1797,7 @@ user_account 1─n notification
 
 ```sql
 id                bigint PK AUTOINCREMENT
-recipient_user_id bigint NOT NULL        -- user_account.id（不是 principal.id）
+recipient_user_id uuid NOT NULL        -- user_account.id（不是 principal.id）
 kind              text NOT NULL          -- 模板类型：risk_alert / bust / contest / anomaly / test（test 只由管理端手动发，不在事件白名单）
 severity          smallint NOT NULL      -- 0=P0 / 1=P1 / 2=P2（与 shared.events.Severity 同源）
 channel           text NOT NULL DEFAULT 'inbox'  -- inbox / email / sms（邮件短信待做）

@@ -5,10 +5,11 @@
 """
 from __future__ import annotations
 
+import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Index, func, text
+from sqlalchemy import Index, Uuid, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -35,7 +36,7 @@ class NotificationRow(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    recipient_user_id: Mapped[int] = mapped_column(ID, nullable=False)
+    recipient_user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     kind: Mapped[str] = mapped_column(TEXT, nullable=False)
     severity: Mapped[int] = mapped_column(SMALLINT, nullable=False)
     channel: Mapped[str] = mapped_column(

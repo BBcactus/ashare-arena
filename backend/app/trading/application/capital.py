@@ -8,12 +8,21 @@
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from typing import Any
+from uuid import UUID
 
+from app.shared.events.domain.capital_changed import (
+    ACCOUNT_KIND_CONTEST,
+    ACCOUNT_KIND_PERSONAL,
+    capital_changed_event,
+)
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
-from app.shared.kernel.time import now_cn, trade_date_of
+from app.shared.kernel.time import now_cn, now_utc, trade_date_of
+from app.trading.domain.account_rules import AccountRules, build_account_rules
 from app.trading.domain.capital import (
     DEFAULT_USER_CAPITAL,
     MAX_ACCOUNT_CASH,
@@ -37,7 +46,41 @@ def _amount(value: Decimal | str | float) -> Decimal:
     return amount
 
 
-def _operator(principal_id: int) -> str:
+async def announce_capital_change(
+    repo: TradingRepository,
+    account: Account,
+    *,
+    kind: str,
+    amount: Decimal,
+    reason: str = "",
+    by: str = "",
+) -> None:
+    """发 `trading.capital_changed`（P1 定向：只叫醒这个账户的 owner agent）。
+
+    **必须定向**：A agent 的钱变了不能叫醒 B（§5.8.2）。没有 `owner_agent_id` 的账户
+    （owner 手工开的、平台户）没人可叫，直接不发——绝不能退化成广播。
+    与账务写在同一事务里：钱改了却没通知，agent 会按旧余额下单。
+    """
+    if account.owner_agent_id is None:
+        return
+    await repo.emit(
+        capital_changed_event(
+            agent_id=account.owner_agent_id,
+            account_id=account.id,
+            account_kind=ACCOUNT_KIND_CONTEST if account.is_contest else ACCOUNT_KIND_PERSONAL,
+            contest_id=account.contest_id,
+            kind=kind,
+            amount=amount,
+            total=account.cash,
+            available=account.available_cash,
+            as_of=now_utc(),
+            reason=reason,
+            by=by,
+        )
+    )
+
+
+def _operator(principal_id: UUID) -> str:
     return f"user:{principal_id}"
 
 
@@ -46,7 +89,7 @@ class EnsureUserCapital:
     repo: TradingRepository
 
     async def execute(
-        self, principal_id: int, *, for_update: bool = False
+        self, principal_id: UUID, *, for_update: bool = False
     ) -> UserCapitalPool:
         await self.repo.ensure_user_capital(
             principal_id,
@@ -66,15 +109,21 @@ class AllocateCapital:
     async def execute(
         self,
         *,
-        principal_id: int,
-        account_id: int,
+        principal_id: UUID,
+        account_id: UUID,
         amount: Decimal | str | float,
         note: str = "",
         operator: str = "",
         dedupe_key: str | None = None,
         check_account_limit: bool = False,
+        rules: AccountRules | None = None,
+        capital_kind: str = "allocate",
     ) -> tuple[CapitalTransferRecord, Account]:
-        """池 → 账户。`principal_id` 是用户本金 principal。"""
+        """池 → 账户。`principal_id` 是用户本金 principal。
+
+        `rules` 只在显式传时写入（item 275 S3）：分配不覆盖账户已有规则——
+        否则管理员 PATCH 放开板块后，下一次追加本金会把它重置回建户快照。
+        """
         value = _amount(amount)
 
         pool = await EnsureUserCapital(self.repo).execute(
@@ -127,6 +176,15 @@ class AllocateCapital:
             note=note,
             operator=operator or _operator(principal_id),
             dedupe_key=dedupe_key,
+            rules=rules,
+        )
+        await announce_capital_change(
+            self.repo,
+            account,
+            kind=capital_kind,
+            amount=value,
+            reason=note,
+            by=operator,
         )
         await self.repo.commit()
         return transfer, account
@@ -139,8 +197,8 @@ class WithdrawCapital:
     async def execute(
         self,
         *,
-        principal_id: int,
-        account_id: int,
+        principal_id: UUID,
+        account_id: UUID,
         amount: Decimal | str | float,
         note: str = "",
         operator: str = "",
@@ -203,7 +261,7 @@ class WithdrawCapital:
         )
         await self.repo.add_ledger(
             LedgerEntry(
-                account_id=account.id or 0,
+                account_id=account.id,
                 trade_date=trade_date_of(now_cn()),
                 type=LedgerType.CAPITAL_OUT,
                 delta_cash=money(-value),
@@ -212,6 +270,14 @@ class WithdrawCapital:
                 note=note or "本金转出",
                 dedupe_key=f"capital:{transfer.id}",
             )
+        )
+        await announce_capital_change(
+            self.repo,
+            account,
+            kind="withdraw",
+            amount=value,
+            reason=note,
+            by=operator,
         )
         await self.repo.commit()
         return transfer, account
@@ -224,12 +290,18 @@ class OpenPersonalAccount:
     async def execute(
         self,
         *,
-        principal_id: int,
+        principal_id: UUID,
         name: str,
         amount: Decimal | str | float,
         dedupe_key: str | None = None,
+        rules_spec: Mapping[str, Any] | None = None,
+        role_template: Mapping[str, Any] | None = None,
     ) -> tuple[Account, CapitalTransferRecord]:
-        """新建个人账户并一次性分配本金。账户归属用户本人 principal。"""
+        """新建个人账户并一次性分配本金。账户归属用户本人 principal。
+
+        `rules_spec` 是请求显式规则，`role_template` 是用户选择的角色模板
+        （`role.mandate` + 打法/禁买）；优先级与缺省见 `build_account_rules`。
+        """
         value = _amount(amount)
         clean_name = (name or "").strip()
         if len(clean_name) > 32:
@@ -264,6 +336,7 @@ class OpenPersonalAccount:
             withdrawable_cash=ZERO,
             source="personal",
             name=clean_name,
+            rules=build_account_rules(explicit=rules_spec, template=role_template),
         )
         account = await self.repo.add_account(account)
         transfer = await _apply_allocation(
@@ -286,7 +359,7 @@ class AdminGrantCapital:
     async def execute(
         self,
         *,
-        principal_id: int,
+        principal_id: UUID,
         amount: Decimal | str | float,
         admin_id: str | int,
         note: str,
@@ -356,7 +429,7 @@ class DepositCapital:
     async def execute(
         self,
         *,
-        principal_id: int,
+        principal_id: UUID,
         amount: Decimal | str | float,
         max_per_request: Decimal | str | float,
         daily_limit: Decimal | str | float,
@@ -430,11 +503,11 @@ class DepositCapital:
             daily_used=money(used + value),
         )
 
-    async def _used_today(self, principal_id: int) -> Decimal:
+    async def _used_today(self, principal_id: UUID) -> Decimal:
         return await deposit_used_today(self.repo, principal_id)
 
 
-async def deposit_used_today(repo: TradingRepository, principal_id: int) -> Decimal:
+async def deposit_used_today(repo: TradingRepository, principal_id: UUID) -> Decimal:
     """今天（北京时间自然日）已模拟入账的总额；池接口与额度校验共用同一口径。"""
     return await repo.sum_capital_transfers(
         principal_id,
@@ -448,7 +521,7 @@ def _day_start_cn() -> datetime:
     return now_cn().replace(hour=0, minute=0, second=0, microsecond=0)
 
 
-def _deposit_dedupe_key(principal_id: int, idempotency_key: str | None) -> str:
+def _deposit_dedupe_key(principal_id: UUID, idempotency_key: str | None) -> str:
     """幂等键加主体命名空间：同一个客户端 key 不会串到别人或别的业务上。"""
     raw = (idempotency_key or "").strip()
     if not raw:
@@ -475,7 +548,7 @@ async def refund_archived_account(
 
     # 固定加锁顺序：先池后账户（与 Allocate/Withdraw 一致）
     pool = await EnsureUserCapital(repo).execute(owner_principal, for_update=True)
-    locked = await repo.get_account(account.id or 0, for_update=True)
+    locked = await repo.get_account(account.id, for_update=True)
     if locked is None:
         return None
     amount = locked.available_cash
@@ -502,7 +575,7 @@ async def refund_archived_account(
     )
     await repo.add_ledger(
         LedgerEntry(
-            account_id=locked.id or 0,
+            account_id=locked.id,
             trade_date=trade_date_of(now_cn()),
             type=LedgerType.CAPITAL_OUT,
             delta_cash=money(-amount),
@@ -520,14 +593,14 @@ async def refund_archived_account(
 
 
 async def _account_owned_by(
-    repo: TradingRepository, principal_id: int, account: Account
+    repo: TradingRepository, principal_id: UUID, account: Account
 ) -> bool:
     if account.principal_id == principal_id:
         return True
     return await repo.resolve_user_principal(account.principal_id) == principal_id
 
 
-async def _assert_account_quota(repo: TradingRepository, principal_id: int) -> None:
+async def _assert_account_quota(repo: TradingRepository, principal_id: UUID) -> None:
     active = await repo.count_active_personal_accounts(principal_id)
     if active >= MAX_ACTIVE_ACCOUNTS:
         raise Conflict(
@@ -546,7 +619,10 @@ async def _apply_allocation(
     note: str,
     operator: str,
     dedupe_key: str | None,
+    rules: AccountRules | None = None,
 ) -> CapitalTransferRecord:
+    if rules is not None:
+        account.rules = rules
     account.cash = money(account.cash + amount)
     account.initial_capital = money(account.initial_capital + amount)
     account.sync_withdrawable()
@@ -568,7 +644,7 @@ async def _apply_allocation(
     )
     await repo.add_ledger(
         LedgerEntry(
-            account_id=account.id or 0,
+            account_id=account.id,
             trade_date=trade_date_of(now_cn()),
             type=LedgerType.CAPITAL_IN,
             delta_cash=amount,

@@ -33,6 +33,7 @@ from app.shared.events.domain.models import (
 )
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.time import CN_TZ
+from tests.identity_fixtures import agent_uuid
 
 NOW = datetime(2026, 11, 23, 15, 5, tzinfo=CN_TZ)
 DUE = datetime(2026, 11, 23, 15, 30, tzinfo=CN_TZ)
@@ -246,12 +247,12 @@ async def _declare(
 
 
 def test_created_by_encoding_round_trip() -> None:
-    assert agent_origin(7) == "agent:7"
-    assert schedule_origin(7, "schedule.reflect") == "agent:7;schedule=schedule.reflect"
-    assert scheduled_event_type("agent:7") is None
+    assert agent_origin(agent_uuid(7)) == f"agent:{agent_uuid(7)}"
+    assert schedule_origin(agent_uuid(7), "schedule.reflect") == f"agent:{agent_uuid(7)};schedule=schedule.reflect"
+    assert scheduled_event_type(f"agent:{agent_uuid(7)}") is None
     assert scheduled_event_type("human:2") is None
-    assert scheduled_event_type("agent:7;schedule=schedule.reflect") == "schedule.reflect"
-    assert scheduled_event_type("agent:7;schedule=") is None
+    assert scheduled_event_type(f"agent:{agent_uuid(7)};schedule=schedule.reflect") == "schedule.reflect"
+    assert scheduled_event_type(f"agent:{agent_uuid(7)};schedule=") is None
 
 
 def test_rest_api_body_accepts_event_type() -> None:
@@ -279,19 +280,19 @@ async def test_event_type_must_be_a_registered_schedule_event() -> None:
     repo = FakeAgentRepo()
     for bad in ("schedule.nope", "agent.agenda_due", "market.limit_up"):
         with pytest.raises(InvalidArgument, match="schedule"):
-            await _declare(repo, 1, event_type=bad)
+            await _declare(repo, agent_uuid(1), event_type=bad)
     assert repo.agenda == {}  # 校验失败不能留下半条议程
 
 
 async def test_declared_agent_is_woken_undeclared_agent_is_not() -> None:
     repo, store = FakeAgentRepo(), FakeEventStore()
-    store.subscribe(1, "schedule.*")  # 默认订阅就是这个（identity 的 DEFAULT_SUBSCRIPTIONS）
-    store.subscribe(2, "schedule.*")
+    store.subscribe(agent_uuid(1), "schedule.*")  # 默认订阅就是这个（identity 的 DEFAULT_SUBSCRIPTIONS）
+    store.subscribe(agent_uuid(2), "schedule.*")
 
-    fact = await _declare(repo, 1, event_type="schedule.reflect")
+    fact = await _declare(repo, agent_uuid(1), event_type="schedule.reflect")
     assert fact["event_type"] == "schedule.reflect"
     assert fact["scheduled"] is True
-    assert next(iter(repo.agenda.values())).created_by == "agent:1;schedule=schedule.reflect"
+    assert next(iter(repo.agenda.values())).created_by == f"agent:{agent_uuid(1)};schedule=schedule.reflect"
 
     # 到点前不投
     assert await AgendaDispatcher(repo, store).execute(now=AFTER_DUE - timedelta(minutes=2)) == 0
@@ -301,19 +302,19 @@ async def test_declared_agent_is_woken_undeclared_agent_is_not() -> None:
     assert store.types() == ["schedule.reflect"]
     event = store.events[0]
     assert event.origin == "scheduler"  # 发布点必须是平台，agent 自建会被 Forbidden
-    assert event.payload["target_agent_id"] == 1
-    assert event.subject_type == "agent" and event.subject_id == "1"
+    assert event.payload["target_agent_id"] == agent_uuid(1)
+    assert event.subject_type == "agent" and event.subject_id == str(agent_uuid(1))
     # 只唤醒声明了的 agent 1；agent 2 虽然订阅了 schedule.* 也被定向过滤掉
-    assert [wake.agent_id for wake in store.wakes] == [1]
+    assert [wake.agent_id for wake in store.wakes] == [agent_uuid(1)]
     assert next(iter(repo.agenda.values())).status is AgendaStatus.DUE
 
 
 async def test_same_day_same_minute_is_published_once() -> None:
     """agent 重复声明同一时点（或同一分钟里排了两次）：只发一条、只唤醒一次。"""
     repo, store = FakeAgentRepo(), FakeEventStore()
-    store.subscribe(1, "schedule.close")
-    await _declare(repo, 1, due_at=DUE, event_type="schedule.close")
-    await _declare(repo, 1, due_at=DUE + timedelta(seconds=20), event_type="schedule.close")
+    store.subscribe(agent_uuid(1), "schedule.close")
+    await _declare(repo, agent_uuid(1), due_at=DUE, event_type="schedule.close")
+    await _declare(repo, agent_uuid(1), due_at=DUE + timedelta(seconds=20), event_type="schedule.close")
 
     assert await AgendaDispatcher(repo, store).execute(now=AFTER_DUE) == 2  # 两条议程都处理了
     assert store.types() == ["schedule.close"]  # 但事件只有一条
@@ -323,13 +324,13 @@ async def test_same_day_same_minute_is_published_once() -> None:
 async def test_restart_does_not_republish_the_same_slot() -> None:
     """服务重启后 agent 又声明了一遍同一时点：dedupe_key 命中，当天不再发第二条。"""
     repo, store = FakeAgentRepo(), FakeEventStore()
-    store.subscribe(1, "schedule.research")
-    await _declare(repo, 1, event_type="schedule.research")
+    store.subscribe(agent_uuid(1), "schedule.research")
+    await _declare(repo, agent_uuid(1), event_type="schedule.research")
     assert await AgendaDispatcher(repo, store).execute(now=AFTER_DUE) == 1
     first_event_id = store.events[0].id
 
     # 重启：新的用例对象读同一份「库」（store 与 repo 都是持久层替身），再声明同一时点
-    await _declare(repo, 1, event_type="schedule.research")
+    await _declare(repo, agent_uuid(1), event_type="schedule.research")
     assert await AgendaDispatcher(repo, store).execute(now=AFTER_DUE) == 1
     assert store.types() == ["schedule.research"]
     assert store.events[0].id == first_event_id
@@ -339,28 +340,28 @@ async def test_restart_does_not_republish_the_same_slot() -> None:
 async def test_plain_agenda_keeps_agent_agenda_due() -> None:
     """没声明 event_type 的议程行为不变（回归：别把普通议程也发成 schedule.*）。"""
     repo, store = FakeAgentRepo(), FakeEventStore()
-    store.subscribe(1, "agent.*")
-    fact = await _declare(repo, 1, event_type=None)
+    store.subscribe(agent_uuid(1), "agent.*")
+    fact = await _declare(repo, agent_uuid(1), event_type=None)
     assert fact["event_type"] is None
-    assert next(iter(repo.agenda.values())).created_by == "agent:1"
+    assert next(iter(repo.agenda.values())).created_by == f"agent:{agent_uuid(1)}"
 
     assert await AgendaDispatcher(repo, store).execute(now=AFTER_DUE) == 1
     assert store.types() == ["agent.agenda_due"]
     assert store.events[0].subject_type == "agenda"
     assert store.events[0].dedupe_key == f"agenda_due:{fact['agenda_id']}"
-    assert [wake.agent_id for wake in store.wakes] == [1]
+    assert [wake.agent_id for wake in store.wakes] == [agent_uuid(1)]
 
 
 async def test_event_type_removed_from_catalog_degrades_to_plain_agenda() -> None:
     """catalog 后来砍了这个事件：降级成普通议程把 agent 叫醒，而不是永远不发。"""
     repo, store = FakeAgentRepo(), FakeEventStore()
-    store.subscribe(1, "agent.*")
+    store.subscribe(agent_uuid(1), "agent.*")
     item = await repo.create_agenda(
-        agent_id=1,
+        agent_id=agent_uuid(1),
         kind=AgendaKind.REVIEW,
         question="盘后复盘",
         due_at=DUE,
-        created_by="agent:1;schedule=schedule.gone",
+        created_by=f"agent:{agent_uuid(1)};schedule=schedule.gone",
     )
     assert item.created_by.endswith("schedule.gone")
     assert await AgendaDispatcher(repo, store).execute(now=AFTER_DUE) == 1

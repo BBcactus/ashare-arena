@@ -9,7 +9,8 @@
 2. 超单次 / 超每日上限 → 422 且余额、流水都不变；
 3. 幂等键重复（头 + body request_id 两种）→ 只加一次、返回同一笔；
 4. apikey 身份 → 403；别人的 principal → 403；
-5. 加钱**不自动**进账户（仍须显式 allocate）。
+5. 加钱**不自动**进账户（仍须显式 allocate）；
+6. item 281 起开关默认关 → 403 `capital.deposit_disabled`，池与流水不变。
 """
 from __future__ import annotations
 
@@ -30,17 +31,23 @@ LOOP_SCOPE = "session"
 pytestmark = pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
 
 
+@pytest.fixture(autouse=True)
+def _deposit_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """item 281 起模拟入账默认停用；本文件验证入账语义，逐例打开开关。"""
+    monkeypatch.setattr(settings, "capital_deposit_enabled", True)
+
+
 class Fixture(NamedTuple):
-    principal_id: int
-    user_id: int
-    other_principal_id: int
+    principal_id: uuid.UUID
+    user_id: uuid.UUID
+    other_principal_id: uuid.UUID
     headers: dict[str, str]
     other_headers: dict[str, str]
 
 
 async def _make_user(session) -> tuple[int, int]:
     tag = f"item153-{uuid.uuid4().hex[:10]}"
-    principal_id = int(
+    principal_id = (
         (
             await session.execute(
                 text(
@@ -51,7 +58,7 @@ async def _make_user(session) -> tuple[int, int]:
             )
         ).scalar_one()
     )
-    user_id = int(
+    user_id = (
         (
             await session.execute(
                 text(
@@ -66,10 +73,10 @@ async def _make_user(session) -> tuple[int, int]:
     return principal_id, user_id
 
 
-def _headers(principal_id: int, user_id: int, tag: str) -> dict[str, str]:
+def _headers(principal_id: uuid.UUID, user_id: uuid.UUID, tag: str) -> dict[str, str]:
     token, _ = encode_token(
         subject=principal_id,
-        claims={"uid": user_id, "name": tag},
+        claims={"uid": str(user_id), "name": tag},
         secret=settings.user_jwt_secret,
         ttl_hours=1,
     )
@@ -122,6 +129,23 @@ async def _transfers(client: AsyncClient, headers: dict[str, str]) -> list[dict]
     response = await client.get("/api/v1/my/capital/transfers", headers=headers)
     assert response.status_code == 200, response.text
     return response.json()["data"]["items"]
+
+
+async def test_deposit_disabled_by_default_403(
+    api_client: AsyncClient, fixture: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """item 281：开关默认关，停用后 403 且池与流水都不变。"""
+    monkeypatch.setattr(settings, "capital_deposit_enabled", False)
+    response = await api_client.post(
+        "/api/v1/my/capital/deposit",
+        json={"amount": 1000},
+        headers=fixture.headers,
+    )
+    assert response.status_code == 403, response.text
+    assert response.json()["data"]["code"] == "capital.deposit_disabled"
+    pool = await _pool(api_client, fixture.headers)
+    assert pool["total_capital"] == pytest.approx(1_000_000)
+    assert await _transfers(api_client, fixture.headers) == []
 
 
 async def test_deposit_increases_pool_and_ledger(
@@ -269,7 +293,7 @@ async def test_apikey_cannot_deposit(
 
     tag = f"item153-agent-{uuid.uuid4().hex[:10]}"
     async with session_scope() as session:
-        agent_principal_id = int(
+        agent_principal_id = (
             (
                 await session.execute(
                     text(
@@ -280,7 +304,7 @@ async def test_apikey_cannot_deposit(
                 )
             ).scalar_one()
         )
-        agent_id = int(
+        agent_id = (
             (
                 await session.execute(
                     text(
@@ -309,7 +333,8 @@ async def test_apikey_cannot_deposit(
             headers={"Authorization": f"Bearer {apikey}"},
         )
         assert response.status_code == 403, response.text
-        assert response.json()["data"]["code"] == "auth.token_invalid"
+        # item 236 D1：apikey 有效但没用户通道权限 = auth.forbidden，不是 token_invalid
+        assert response.json()["data"]["code"] == "auth.forbidden"
         pool = await _pool(api_client, fixture.headers)
         assert pool["total_capital"] == pytest.approx(1_000_000)
         assert await _transfers(api_client, fixture.headers) == []
@@ -334,7 +359,7 @@ async def test_other_principal_forbidden(
 ) -> None:
     response = await api_client.post(
         "/api/v1/my/capital/deposit",
-        json={"amount": 1000, "principal_id": fixture.other_principal_id},
+        json={"amount": 1000, "principal_id": str(fixture.other_principal_id)},
         headers=fixture.headers,
     )
     assert response.status_code == 403, response.text

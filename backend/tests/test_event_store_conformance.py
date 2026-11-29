@@ -50,7 +50,7 @@ class Namespace:
     """
 
     token: str
-    agent_id: int
+    agent_id: uuid.UUID
 
     @property
     def trace_prefix(self) -> str:
@@ -73,7 +73,7 @@ def _new_namespace() -> Namespace:
     token = uuid.uuid4().hex[:12]
     # 真实 agent_id 目前是几千以内；取一个远离真实区间的随机值，既不会撞种子数据，
     # 也不需要依赖 agent 表有对应的行（这三张表对 agent_id 都没有外键）。
-    agent_id = 1_500_000_000 + int(uuid.uuid4().int % 400_000_000)
+    agent_id = uuid.uuid4()
     return Namespace(token=token, agent_id=agent_id)
 
 

@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 /**
  * 房间附件渲染（`docs/chat-ui.md` §4.3）：图片走鉴权 blob 预览，其余按文件卡片下载。
  *
@@ -34,7 +35,7 @@ export function formatBytes(size: number): string {
 /** 把带鉴权的附件取成 objectURL（同一 id + agent 复用缓存）。 */
 export function useAttachmentUrl(
   item: RoomAttachment | null | undefined,
-  agentId: number | null
+  agentId: AgentId | null
 ) {
   const { data, isPending, isError } = useQuery({
     queryKey: ["attachment", item?.id, agentId],
@@ -52,7 +53,7 @@ export function useAttachmentUrl(
   return { url, isPending, isError };
 }
 
-async function saveAttachment(item: RoomAttachment, agentId: number | null) {
+async function saveAttachment(item: RoomAttachment, agentId: AgentId | null) {
   const blob = await apiGetBlob(item.url, agentId);
   const href = URL.createObjectURL(blob);
   const link = document.createElement("a");
@@ -69,7 +70,7 @@ function ImageAttachment({
   agentId,
 }: {
   item: RoomAttachment;
-  agentId: number | null;
+  agentId: AgentId | null;
 }) {
   const { url, isPending, isError } = useAttachmentUrl(item, agentId);
   const [open, setOpen] = useState(false);
@@ -121,7 +122,7 @@ function FileAttachment({
   agentId,
 }: {
   item: RoomAttachment;
-  agentId: number | null;
+  agentId: AgentId | null;
 }) {
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -176,7 +177,7 @@ export function AttachmentList({
 }: {
   items: RoomAttachment[];
   /** 单聊附件属于哪个 agent（群聊 / 用户附件传 null） */
-  agentId?: number | null;
+  agentId?: AgentId | null;
   className?: string;
 }) {
   if (!items.length) return null;

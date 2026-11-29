@@ -1,15 +1,11 @@
+import { EmptyState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
-import { Bot, Menu, PlugZap, Plus, Users } from "lucide-react";
+import { Bot, PlugZap, Plus, Users } from "lucide-react";
 
 import { AgentAvatar } from "@/components/chat/agent-avatar";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
 import {
   formatListTime,
   type Conversation,
@@ -26,8 +22,6 @@ export interface ConversationListProps {
   onCreateRoom: () => void;
   /** 「接入 agent」：弹的是与 agent 管理页同一套的接入表单 */
   onConnectAgent: () => void;
-  /** 收起整个左侧栏（身份栏 + 会话列表），把宽度还给消息区 */
-  onCollapseSidebar?: () => void;
   /** 列表加载中（首次进入显示骨架行） */
   loading?: boolean;
 }
@@ -107,7 +101,6 @@ export function ConversationList({
   onSelect,
   onCreateRoom,
   onConnectAgent,
-  onCollapseSidebar,
   loading = false,
 }: ConversationListProps) {
   const [tab, setTab] = useState("chats");
@@ -121,24 +114,9 @@ export function ConversationList({
   );
 
   return (
-    <div className="flex h-full w-full min-w-0 flex-col border-r bg-background md:w-[288px] md:shrink-0">
+    <div className="flex h-full w-full min-w-0 flex-col bg-background">
       <div className="flex items-center gap-2 px-3 pb-2 pt-3">
         <h2 className="text-sm font-semibold">对话</h2>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="size-7 shrink-0"
-              aria-label="收起侧栏"
-              onClick={onCollapseSidebar}
-            >
-              <Menu className="size-4" />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent side="bottom">收起侧栏</TooltipContent>
-        </Tooltip>
         <Tabs value={tab} onValueChange={setTab} className="ml-auto">
           <TabsList className="h-7">
             <TabsTrigger value="chats" className="h-6 px-2 text-xs">
@@ -167,9 +145,7 @@ export function ConversationList({
                   />
                 ))
               ) : chats.length === 0 ? (
-                <p className="px-2 py-6 text-center text-xs text-muted-foreground">
-                  还没有会话
-                </p>
+                <EmptyState message="还没有会话" />
               ) : (
                 chats.map((conversation) => {
                   const isRoom = conversation.kind === "room";
@@ -216,9 +192,7 @@ export function ConversationList({
           <ScrollArea className={SCROLL_VIEWPORT_CLASS}>
             <div className="space-y-0.5 px-2 pb-3">
               {contacts.length === 0 ? (
-                <p className="px-2 py-6 text-center text-xs text-muted-foreground">
-                  账号下还没有 agent。
-                </p>
+                <EmptyState message="还没有 agent" />
               ) : (
                 contacts.map((dm) => (
                   <Row
@@ -249,7 +223,7 @@ export function ConversationList({
           className="w-full justify-start gap-2 text-xs"
           onClick={onCreateRoom}
         >
-          <Plus className="size-3.5" />
+          <Plus />
           建群
         </Button>
         <Button

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -105,7 +106,7 @@ class SqlUserPurge:
 
     session: AsyncSession
 
-    async def footprint(self, user_id: int, principal_id: int) -> UserFootprint:
+    async def footprint(self, user_id: UUID, principal_id: UUID) -> UserFootprint:
         row = (
             await self.session.execute(
                 text(_FOOTPRINT_SQL), {"uid": user_id, "pid": principal_id}
@@ -121,7 +122,7 @@ class SqlUserPurge:
             entries=row["entries"],
         )
 
-    async def purge(self, user_id: int, principal_id: int) -> None:
+    async def purge(self, user_id: UUID, principal_id: UUID) -> None:
         params = {"uid": user_id, "pid": principal_id}
         for statement in _PURGE_SQL:
             await self.session.execute(text(statement), params)

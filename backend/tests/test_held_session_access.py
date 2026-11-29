@@ -19,6 +19,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
+from uuid import UUID
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -34,19 +35,21 @@ from app.shared.kernel.time import CN_TZ
 from app.trading.api import routes as trading_routes
 from app.trading.application.orders import PlaceOrderCommand, place_order
 from app.trading.application.session_window import CODE_HELD_QUOTA_EXCEEDED
+from tests.identity_fixtures import agent_uuid
 from tests.test_trading_order_flow import FakeMarket, _quote, _settings, _setup
 
+AGENT_ID = agent_uuid(1)
 
 class _Agent:
     """只用到三个字段：id（会话归属校验）+ apikey 标记 + 每日自主额度。"""
 
-    def __init__(self, quota: int, agent_id: int = 1) -> None:
+    def __init__(self, quota: int, agent_id: UUID = AGENT_ID) -> None:
         self.id = agent_id
         self.max_held_orders_per_day = quota
 
 
 def _identity(
-    *, api_key_id: int | None, user_id: int | None = None, quota: int = 3, agent_id: int = 1
+    *, api_key_id: int | None, user_id: int | None = None, quota: int = 3, agent_id: UUID = AGENT_ID
 ):
     return AgentIdentity(
         principal=None,  # type: ignore[arg-type]  # 只验证授权判定，不碰 principal
@@ -80,7 +83,7 @@ def run_db(tmp_path, monkeypatch: pytest.MonkeyPatch):
         conn.execute(
             text(
                 "CREATE TABLE run_record ("
-                "id BIGINT PRIMARY KEY, agent_id BIGINT NOT NULL, "
+                "id BIGINT PRIMARY KEY, agent_id CHAR(32) NOT NULL, "
                 "session_id VARCHAR(128) NOT NULL, state VARCHAR(16) NOT NULL, "
                 "outcome VARCHAR(16), failure_reason VARCHAR(255), "
                 "token_used BIGINT NOT NULL DEFAULT 0, "
@@ -112,7 +115,7 @@ def run_db(tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(access_module, "session_scope", _fake_scope)
 
     def seed(
-        *, session_id: str, agent_id: int, access: str = "held", state: str = "running"
+        *, session_id: str, agent_id: UUID, access: str = "held", state: str = "running"
     ) -> None:
         session.execute(
             text(
@@ -121,7 +124,7 @@ def run_db(tmp_path, monkeypatch: pytest.MonkeyPatch):
             ),
             {
                 "id": abs(hash(session_id)) % 10_000,
-                "agent_id": agent_id,
+                "agent_id": agent_id.hex,
                 "session_id": session_id,
                 "state": state,
                 "access": access,
@@ -156,9 +159,9 @@ async def test_apikey_with_session_header_follows_origin(
 ) -> None:
     """自己的、还在跑的会话：按原 origin 规则（平台事件 = held，owner 指令 = full）。"""
 
-    async def fake_access_of_session(session_id: str, *, agent_id: int) -> AccessLevel:
+    async def fake_access_of_session(session_id: str, *, agent_id: UUID) -> AccessLevel:
         assert session_id == "run-1"
-        assert agent_id == 1, "会话归属必须按当前 agent 校验"
+        assert agent_id == AGENT_ID, "会话归属必须按当前 agent 校验"
         return AccessLevel(run_access)
 
     monkeypatch.setattr(trading_routes, "access_of_session", fake_access_of_session)
@@ -173,7 +176,7 @@ async def test_apikey_with_session_header_follows_origin(
 async def test_unusable_session_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     """会话不可用（伪造 / 别人的 / 已收尾）→ api-key 调用降级 held，不因为「给了头」放行。"""
 
-    async def fake_access_of_session(session_id: str, *, agent_id: int) -> None:
+    async def fake_access_of_session(session_id: str, *, agent_id: UUID) -> None:
         return None
 
     monkeypatch.setattr(trading_routes, "access_of_session", fake_access_of_session)
@@ -194,8 +197,8 @@ async def test_owner_credential_without_session_header_is_full(user_id: int | No
 @pytest.mark.asyncio
 async def test_own_running_full_session_is_full(run_db) -> None:
     """绑定正向：本人 agent 名下、还在跑的 owner 指令 run → full。"""
-    run_db(session_id="wake:7", agent_id=1, access="full", state="running")
-    assert await access_of_session("wake:7", agent_id=1) is AccessLevel.FULL
+    run_db(session_id="wake:7", agent_id=AGENT_ID, access="full", state="running")
+    assert await access_of_session("wake:7", agent_id=AGENT_ID) is AccessLevel.FULL
 
 
 @pytest.mark.asyncio
@@ -204,22 +207,22 @@ async def test_foreign_session_is_not_usable(run_db) -> None:
 
     会话号可枚举，所以「查得到 → 按 full」就是把别人的 owner 指令借来下单。
     """
-    run_db(session_id="wake:7", agent_id=2, access="full", state="running")
-    assert await access_of_session("wake:7", agent_id=1) is None
+    run_db(session_id="wake:7", agent_id=agent_uuid(2), access="full", state="running")
+    assert await access_of_session("wake:7", agent_id=AGENT_ID) is None
 
 
 @pytest.mark.asyncio
 async def test_closed_run_session_is_not_usable(run_db) -> None:
     """run 收尾后会话号仍查得到：不判活性的话历史 full run 可以永久复用。"""
-    run_db(session_id="wake:7", agent_id=1, access="full", state="ok")
-    assert await access_of_session("wake:7", agent_id=1) is None
+    run_db(session_id="wake:7", agent_id=AGENT_ID, access="full", state="ok")
+    assert await access_of_session("wake:7", agent_id=AGENT_ID) is None
 
 
 @pytest.mark.asyncio
 async def test_foreign_session_degrades_to_held_end_to_end(run_db) -> None:
     """链路断言：别人的 full 会话头 → 本次下单按 held 走（不 403，但拿不到 full）。"""
-    run_db(session_id="wake:7", agent_id=2, access="full", state="running")
-    identity = _identity(api_key_id=7, agent_id=1)
+    run_db(session_id="wake:7", agent_id=agent_uuid(2), access="full", state="running")
+    identity = _identity(api_key_id=7, agent_id=AGENT_ID)
     access, session_id = await trading_routes._session_access(_request("wake:7"), identity)
     assert access is AccessLevel.HELD
     # 会话号照样带下去落审计：事后要看得出「它声称是哪条会话」。

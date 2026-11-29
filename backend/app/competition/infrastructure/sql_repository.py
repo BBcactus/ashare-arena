@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
@@ -27,6 +28,7 @@ from app.shared.events.domain.catalog import match_type
 from app.shared.events.domain.models import NewEvent, WakePolicyRecord
 from app.shared.events.infrastructure.models import Event
 from app.shared.events.infrastructure.sql_store import SqlEventStore
+from app.shared.kernel.uuid_values import optional_uuid
 
 
 def _record(row: AgentRecordRow) -> AgentRecord:
@@ -47,7 +49,7 @@ def _summary(row) -> AgentRecordSummary:
         return Decimal(str(value)) if value is not None else default
 
     return AgentRecordSummary(
-        agent_id=int(row.agent_id),
+        agent_id=row.agent_id,
         contests=int(row.contests),
         wins=int(row.wins),
         busts=int(row.busts),
@@ -195,7 +197,7 @@ class SqlContestRepository:
         entry.joined_at = row.joined_at
         return entry
 
-    async def get_entry(self, contest_id: int, agent_id: int) -> ContestEntry | None:
+    async def get_entry(self, contest_id: int, agent_id: UUID) -> ContestEntry | None:
         stmt = select(EntryRow).where(
             EntryRow.contest_id == contest_id, EntryRow.agent_id == agent_id
         )
@@ -238,12 +240,12 @@ class SqlContestRepository:
         rows = (await self.session.execute(stmt)).scalars().all()
         announcements = []
         for row in rows:
-            agent_id = (row.payload or {}).get("agent_id")
+            agent_id = optional_uuid((row.payload or {}).get("agent_id"))
             if agent_id is None:  # 没有 agent_id 就不是「逐人下发」，不当成已下发
                 continue
             announcements.append(
                 ContestAnnouncement(
-                    agent_id=int(agent_id),
+                    agent_id=agent_id,
                     prompt_version=(row.payload or {}).get("prompt_version"),
                     announced_at=row.as_of,
                 )
@@ -307,7 +309,7 @@ class SqlContestRepository:
         )
         return [_summary(row) for row in rows], int(total or 0)
 
-    async def agent_record_summary(self, agent_id: int) -> AgentRecordSummary | None:
+    async def agent_record_summary(self, agent_id: UUID) -> AgentRecordSummary | None:
         row = (
             await self.session.execute(
                 select(*_aggregate_columns())
@@ -321,7 +323,7 @@ class SqlContestRepository:
         return _summary(row) if row is not None else None
 
     async def list_agent_records(
-        self, *, agent_id: int, limit: int, offset: int
+        self, *, agent_id: UUID, limit: int, offset: int
     ) -> tuple[list[AgentRecord], int]:
         where = AgentRecordRow.agent_id == agent_id
         rows = (
@@ -354,7 +356,7 @@ class SqlContestRepository:
         )
         return receipt.created
 
-    async def ensure_wake_subscription(self, agent_id: int, event_type: str) -> None:
+    async def ensure_wake_subscription(self, agent_id: UUID, event_type: str) -> None:
         """参赛即订阅：只往 `wake_policy.subscribe_on` 里加 pattern，不动原有 where/预算。
 
         agent 默认订阅不含 `contest.*`，不补这一条比赛通知只会落事件、不会进唤醒队列。

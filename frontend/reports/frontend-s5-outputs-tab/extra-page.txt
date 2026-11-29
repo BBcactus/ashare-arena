@@ -1,0 +1,8 @@
+扫描文件：48
+baseline：5 条；本次命中 4 条；新增 0 条
+提示：baseline 有 1 条已不再命中，可跑 --write-baseline 收敛。
+  base frontend/src/pages/admin/AdminContestsPage.tsx:595 [raw-html] 裸 <button>，改用 components/ui 对应组件（frontend/CLAUDE.md §1）
+  base frontend/src/pages/ArenaPage.tsx:208 [raw-html] 裸 <button>，改用 components/ui 对应组件（frontend/CLAUDE.md §1）
+  base frontend/src/pages/DragonTigerPage.tsx:82 [raw-html] 裸 <button>，改用 components/ui 对应组件（frontend/CLAUDE.md §1）
+  base frontend/src/pages/SectorsPage.tsx:97 [raw-html] 裸 <button>，改用 components/ui 对应组件（frontend/CLAUDE.md §1）
+OK：没有新增问题。

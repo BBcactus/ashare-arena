@@ -1,4 +1,6 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { currentToken, useAuthStore } from "@/lib/auth-storage";
+import { ApiError } from "@/lib/api-error";
 
 export const API_PREFIX = "/api/v1";
 
@@ -11,11 +13,11 @@ export interface ApiOptions {
    * （`account-scope.ts` 的 `accountTradeScope`），单聊 / agent 详情 → 路由里的 agent。
    * 判断标准是数据归属，不是「界面当前停在哪」。
    */
-  agentId?: number | null;
+  agentId?: AgentId | null;
 }
 
 /** 请求头：登录后带 JWT；`agentId` 显式给了才带 `X-Arena-Agent`（未登录则一个都不带，兼容 dev）。 */
-export function authHeaders(agentId?: number | null): Record<string, string> {
+export function authHeaders(agentId?: AgentId | null): Record<string, string> {
   const token = currentToken();
   if (!token) return {};
   const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
@@ -131,7 +133,7 @@ export async function apiUpload<T>(
  */
 export async function apiGetBlob(
   path: string,
-  agentId?: number | null
+  agentId?: AgentId | null
 ): Promise<Blob> {
   const normalized = path.startsWith("/") ? path : `/${path}`;
   const url = normalized.startsWith(API_PREFIX)
@@ -158,15 +160,15 @@ async function readEnvelope<T>(response: Response): Promise<T> {
       useAuthStore.getState().logout();
     }
     // 后端的业务错误也走统一 envelope（code/message），优先透出 message
-    throw new Error(
-      payload?.message || `请求失败：HTTP ${response.status}`
+    throw new ApiError(
+      payload?.message || `请求失败：HTTP ${response.status}`, response.status, payload?.data
     );
   }
   if (payload === null) {
     throw new Error("响应不是合法 JSON");
   }
   if (payload.code !== 0) {
-    throw new Error(payload.message || `请求失败：code ${payload.code}`);
+    throw new ApiError(payload.message || `请求失败：code ${payload.code}`, response.status, payload.data);
   }
   return payload.data;
 }

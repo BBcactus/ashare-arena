@@ -1,10 +1,11 @@
+import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Pause, Play, RefreshCw, RotateCcw } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -212,6 +213,7 @@ export function AdminTasksPage() {
 
   return (
     <Tabs value={tab} onValueChange={setTab} className="space-y-4">
+      <PageHeader title="任务管理" />
       <div className="flex items-center justify-between gap-2">
         <TabsList>
           <TabsTrigger value="tasks">任务</TabsTrigger>
@@ -233,10 +235,10 @@ export function AdminTasksPage() {
 
       <TabsContent value="tasks">
         <Card>
-          <CardHeader className="pb-2">
+          <CardHeader>
             <CardTitle className="text-sm">调度任务</CardTitle>
           </CardHeader>
-          <CardContent className="p-0">
+          <CardContent><div className="-mx-4 -mb-4">
             {tasks.isLoading ? (
               <div className="p-4">
                 <Skeleton className="h-56 w-full" />
@@ -253,7 +255,7 @@ export function AdminTasksPage() {
                     <TableHead>计划</TableHead>
                     <TableHead>下次执行</TableHead>
                     <TableHead>最近一次</TableHead>
-                    <TableHead className="text-right">操作</TableHead>
+                    <TableHead className="text-right tabular-nums">操作</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -297,7 +299,7 @@ export function AdminTasksPage() {
                         {formatWhen(task.next_run)}
                       </TableCell>
                       <TableCell>{lastRunCell(task.last)}</TableCell>
-                      <TableCell className="text-right">
+                      <TableCell className="text-right tabular-nums">
                         <div className="flex justify-end gap-1">
                           <Button
                             size="sm"
@@ -330,13 +332,13 @@ export function AdminTasksPage() {
                 </TableBody>
               </Table>
             )}
-          </CardContent>
+          </div></CardContent>
         </Card>
       </TabsContent>
 
       <TabsContent value="history">
         <Card>
-          <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
+          <CardHeaderRow>
             <CardTitle className="text-sm">执行历史</CardTitle>
             <div className="flex items-center gap-1.5">
               <Input
@@ -374,8 +376,8 @@ export function AdminTasksPage() {
                 </Button>
               ) : null}
             </div>
-          </CardHeader>
-          <CardContent className="p-0">
+          </CardHeaderRow>
+          <CardContent><div className="-mx-4 -mb-4">
             {history.isLoading ? (
               <div className="p-4">
                 <Skeleton className="h-56 w-full" />
@@ -394,7 +396,7 @@ export function AdminTasksPage() {
                     <TableHead>状态</TableHead>
                     <TableHead>耗时</TableHead>
                     <TableHead>结果</TableHead>
-                    <TableHead className="text-right">操作</TableHead>
+                    <TableHead className="text-right tabular-nums">操作</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -443,7 +445,7 @@ export function AdminTasksPage() {
                             {row.error ?? summarize(row.result)}
                           </span>
                         </TableCell>
-                        <TableCell className="text-right">
+                        <TableCell className="text-right tabular-nums">
                           {row.status === "error" && task && canRun ? (
                             <Button
                               size="sm"
@@ -471,7 +473,7 @@ export function AdminTasksPage() {
               }}
               pageSizeOptions={[20, 50, 100]}
             />
-          </CardContent>
+          </div></CardContent>
         </Card>
       </TabsContent>
 

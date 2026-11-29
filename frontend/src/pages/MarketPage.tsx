@@ -1,12 +1,10 @@
+import { PageHeader } from "@/components/layout/page-header";
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
+import { ErrorState } from "@/components/market/data-state";
 import { Link } from "react-router-dom";
 import { useNavigate } from "react-router-dom";
 
 import { AuctionCard } from "@/components/market/auction-card";
-import {
-  DashboardCard,
-  DashboardCardBody,
-  DashboardCardHeader,
-} from "@/components/market/dashboard-card";
 import { EmotionSummary } from "@/components/market/emotion-summary";
 import { EmotionTrend } from "@/components/market/emotion-trend";
 import { IndexBar } from "@/components/market/index-bar";
@@ -22,7 +20,6 @@ import { SectorWaterCard } from "@/components/market/sector-water-card";
 import { StockTable } from "@/components/market/stock-table";
 import { ThemeCard } from "@/components/market/theme-card";
 import { WeatherGrid } from "@/components/market/weather-grid";
-import { CardTitle } from "@/components/ui/card";
 import {
   useBrokenBoardPool,
   useEmotion,
@@ -50,15 +47,16 @@ export function MarketPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="行情" />
       <IndexBar />
       <OverseasCard />
       {fact ? <WeatherGrid cells={fact.weather} /> : null}
-      <EmotionSummary fact={fact} gap={emotion.data?.gap ?? null} />
+      {emotion.isError ? <ErrorState message={emotion.error.message} onRetry={() => void emotion.refetch()} /> : <EmotionSummary fact={fact} gap={emotion.data?.gap ?? null} />}
 
       <div className="grid gap-4 lg:grid-cols-12">
         <div className="space-y-4 lg:col-span-8">
-          <DashboardCard size="auto">
-            <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
+          <Card size="auto">
+            <CardHeaderRow>
               <CardTitle className="text-sm">连板梯队</CardTitle>
               <div className="flex items-center gap-3">
                 <Link
@@ -74,18 +72,18 @@ export function MarketPage() {
                   历史 / 全景 ↗
                 </Link>
               </div>
-            </DashboardCardHeader>
-            <DashboardCardBody scroll={false} className="p-3">
-              <LimitUpBoard
+            </CardHeaderRow>
+            <CardContent scroll={false}>
+              {ladder.isError ? <ErrorState message={ladder.error.message} onRetry={() => void ladder.refetch()} /> : <LimitUpBoard
                 selected={null}
                 onSelect={(stock) => openStock(stock.code)}
                 data={ladder.data?.fact ?? null}
                 isLoading={ladder.isLoading}
                 maxStocks={10}
                 compact
-              />
-            </DashboardCardBody>
-          </DashboardCard>
+              />}
+            </CardContent>
+          </Card>
 
           <div className="grid gap-4 sm:grid-cols-2">
             <EmotionTrend />
@@ -97,6 +95,8 @@ export function MarketPage() {
             title="炸板股"
             data={brokenBoard.data}
             isLoading={brokenBoard.isLoading}
+            error={brokenBoard.error}
+            onRetry={() => void brokenBoard.refetch()}
             onSelect={openStock}
             hint={(row) => (row.open_times ? `炸 ${row.open_times} 次` : null)}
           />
@@ -104,6 +104,8 @@ export function MarketPage() {
             title="跌停股"
             data={limitDown.data}
             isLoading={limitDown.isLoading}
+            error={limitDown.error}
+            onRetry={() => void limitDown.refetch()}
             onSelect={openStock}
             hint={(row) => {
               const days = row.days ?? row.limit_days;
@@ -116,8 +118,8 @@ export function MarketPage() {
         <div className="space-y-4 lg:col-span-4">
           <LeadersCard onSelect={openStock} />
           <NewsMiniCard />
-          <DashboardCard size="auto">
-            <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
+          <Card size="auto">
+            <CardHeaderRow>
               <CardTitle className="text-sm">主线板块</CardTitle>
               <Link
                 to="/market/sectors"
@@ -125,11 +127,11 @@ export function MarketPage() {
               >
                 板块全景 ↗
               </Link>
-            </DashboardCardHeader>
-            <DashboardCardBody className="p-3">
+            </CardHeaderRow>
+            <CardContent scroll>
               <SectorFlowBoard compact />
-            </DashboardCardBody>
-          </DashboardCard>
+            </CardContent>
+          </Card>
           <CapitalLhbCard onSelect={openStock} />
         </div>
       </div>
@@ -140,8 +142,8 @@ export function MarketPage() {
         <ThemeCard />
       </div>
 
-      <DashboardCard size="auto">
-        <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
+      <Card size="auto">
+        <CardHeaderRow>
           <CardTitle className="text-sm">个股行情</CardTitle>
           <Link
             to="/market/stocks"
@@ -149,11 +151,11 @@ export function MarketPage() {
           >
             全市场筛选 ↗
           </Link>
-        </DashboardCardHeader>
-        <DashboardCardBody scroll={false} className="p-3 pt-0">
+        </CardHeaderRow>
+        <CardContent scroll={false}>
           <StockTable onSelect={openStock} />
-        </DashboardCardBody>
-      </DashboardCard>
+        </CardContent>
+      </Card>
     </div>
   );
 }

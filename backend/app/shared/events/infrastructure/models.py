@@ -10,9 +10,10 @@
 """
 from __future__ import annotations
 
+import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, Index, UniqueConstraint, func, text
+from sqlalchemy import Boolean, ForeignKey, Index, UniqueConstraint, Uuid, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -55,7 +56,7 @@ class WakePolicy(Base):
 
     __tablename__ = "wake_policy"
 
-    agent_id: Mapped[int] = mapped_column(ID, primary_key=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
     # `on` / `where` 是 SQL 保留字，属性名用 subscribe_*，列名保持文档口径
     subscribe_on: Mapped[dict] = mapped_column(
         "on", JSONB, nullable=False, server_default=text("'[]'::jsonb")
@@ -67,6 +68,18 @@ class WakePolicy(Base):
     budget: Mapped[dict] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
+
+
+class SubscriptionSkip(Base):
+    """有投递资格、但发布时未单独唤醒该 agent 的事件。实际投递由 wake_queue 记录。"""
+
+    __tablename__ = "subscription_skip"
+
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    event_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("event.id", ondelete="CASCADE"), primary_key=True, index=True
+    )
+    reason: Mapped[str] = mapped_column(TEXT, nullable=False)
 
 
 class WakeQueue(Base):
@@ -81,20 +94,38 @@ class WakeQueue(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     event_id: Mapped[int] = mapped_column(ID, nullable=False)
     priority: Mapped[int] = mapped_column(SMALLINT, nullable=False, server_default=text("2"))
     status: Mapped[str] = mapped_column(
         TEXT, nullable=False, server_default=text("'queued'")
     )  # queued/claimed/running/done/dead/coalesced
+    item_receipts: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     attempts: Mapped[int] = mapped_column(SMALLINT, nullable=False, server_default=text("0"))
     run_after: Mapped[datetime | None] = mapped_column(TZ)  # 退避后的重试时间
     claimed_at: Mapped[datetime | None] = mapped_column(TZ)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 
+class NewsBatchEvent(Base):
+    """每个匹配的新闻事件归属一个唤醒。所有成员共享该唤醒的认领、重试与收尾状态。"""
+
+    __tablename__ = "news_batch_event"
+
+    outcome: Mapped[str | None] = mapped_column(TEXT)
+    summary: Mapped[str | None] = mapped_column(TEXT)
+
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    event_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("event.id", ondelete="CASCADE"), primary_key=True, index=True,
+    )
+    wake_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("wake_queue.id", ondelete="CASCADE"), nullable=False, index=True,
+    )
+
+
 class RunRecord(Base):
-    """一次唤醒的运行记录：state 是运行态，outcome 由 `agent.wake_done` 写。"""
+    """一次唤醒的运行记录：state 是运行态，outcome 由收尾接口 `CompleteWake` 写。"""
 
     __tablename__ = "run_record"
     __table_args__ = (
@@ -112,11 +143,13 @@ class RunRecord(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     session_id: Mapped[str] = mapped_column(TEXT, nullable=False)
     state: Mapped[str] = mapped_column(
         TEXT, nullable=False, server_default=text("'running'")
     )  # running/ok/failed/timeout
+    prompt_claim: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), deferred=True)
+    prompt_snapshot: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), deferred=True)
     outcome: Mapped[str | None] = mapped_column(TEXT)  # acted/noop/blocked/partial
     #: 失败原因（`FailWake(reason=...)` / 超时代关的判据）。只在 failed/timeout 上有值；
     #: 空串转 NULL——「没给原因」与「原因为空」不该在事后查询里长得一样。

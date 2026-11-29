@@ -1,12 +1,7 @@
+import { isIdentityId } from "@/lib/identity-ids";
+import { PageHeader } from "@/components/layout/page-header";
 import { useEffect, useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
-import {
-  AlertTriangle,
-  ChevronLeft,
-  RefreshCw,
-  Settings,
-  Star,
-} from "lucide-react";
+import { AlertTriangle, RefreshCw, Settings } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { AgentDynamic } from "@/components/agents/agent-dynamic";
@@ -14,11 +9,14 @@ import { AgentOverview } from "@/components/agents/agent-overview";
 import { AgentSettingsSheet } from "@/components/agents/agent-settings-sheet";
 import { AgentMemory } from "@/components/agents/agent-feed";
 import { AgentTasks } from "@/components/agents/agent-tasks";
+import { AgentOutputs } from "@/components/agents/outputs-tab";
 import {
   BindEngineDialog,
   ConfirmAgentDialog,
   EditAgentDialog,
 } from "@/components/agents/agent-dialogs";
+import { AgentToolsPanel } from "@/components/agents/agent-tools-panel";
+import { AgentSubscriptions } from "@/components/agents/agent-subscriptions";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -42,14 +40,13 @@ import {
   type DynamicView,
 } from "@/lib/agent-tabs";
 import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
-import { listPlaybooks } from "@/lib/strategy-api";
 import { useMyAgent } from "@/lib/user-queries";
 import { engineLabel } from "@/lib/user-auth";
 
 /**
- * agent 详情：内容 tab 只有概览 / 动态 / 记忆三片。
+ * agent 详情：内容 tab 从 AGENT_TABS 生成，产出提供 owner 的快照管理入口。
  *
- * - 订阅、接入、边界、危险操作收进页头齿轮抽屉（低频动作不占版面）。
+ * - 工具清单单独展示为只读 tab，页头齿轮抽屉保留运行配置、接入与危险操作。
  * - 「动态」= 事件 + 行动 + 日记合流，原子是一轮唤醒；日历是它的月历视图。
  * - tab / view / filter 全部进 URL；旧 `?tab=events|actions|notes|calendar`
  *   会 replace 到新位置，书签不 404（映射见 `lib/agent-tabs.ts`）。
@@ -77,7 +74,7 @@ export function AgentDetailPage() {
   const { agentId } = useParams();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const id = Number(agentId);
+  const id = agentId ?? "";
   const rawTab = searchParams.get("tab");
   const legacy = legacyAgentTabRedirect(rawTab);
   const tab = resolveAgentTab(rawTab);
@@ -85,14 +82,8 @@ export function AgentDetailPage() {
   const filter = resolveDynamicFilter(
     searchParams.get("filter") ?? legacy?.filter
   );
-  const agentQuery = useMyAgent(Number.isFinite(id) ? id : null);
-  const bindings = useAgentAccounts(Number.isFinite(id) ? id : null);
-  // 只为了把 id 翻成名字；可见性 / 状态都交给后端，前端不自己筛。
-  const playbooks = useQuery({
-    queryKey: ["strategy", "playbooks"],
-    queryFn: () => listPlaybooks(),
-    staleTime: 60_000,
-  });
+  const agentQuery = useMyAgent(isIdentityId(id) ? id : null);
+  const bindings = useAgentAccounts(isIdentityId(id) ? id : null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [dialog, setDialog] = useState<
     "edit" | "bind" | "unbind" | "delete" | null
@@ -152,139 +143,108 @@ export function AgentDetailPage() {
   };
 
   const agent = agentQuery.data;
-  const playbookNames = new Map(
-    (playbooks.data?.fact?.items ?? []).flatMap((item) =>
-      item.id == null ? [] : [[item.id, item.name] as const],
-    ),
-  );
-
   if (agentQuery.isLoading) {
-    return <Skeleton className="h-40 w-full" />;
+    return (
+      <div className="space-y-4">
+        <PageHeader title="Agent 详情" back={{ to: "/me/agents" }} />
+        <Skeleton className="h-40 w-full" />
+      </div>
+    );
   }
 
   if (!agent) {
     return (
-      <Card>
-        <CardContent className="p-4 text-sm text-muted-foreground">
-          {agentQuery.error
-            ? (agentQuery.error as Error).message
-            : "找不到这个 agent（可能已经删了）。"}
-          <Link to="/me/agents" className="ml-1 underline">
-            回列表
-          </Link>
-        </CardContent>
-      </Card>
+      <div className="space-y-4">
+        <PageHeader title="Agent 详情" back={{ to: "/me/agents" }} />
+        <Card>
+          <CardContent className="text-sm text-muted-foreground">
+            {agentQuery.error
+              ? (agentQuery.error as Error).message
+              : "找不到这个 agent（可能已经删了）。"}
+            <Link to="/me/agents" className="ml-1 underline">
+              回列表
+            </Link>
+          </CardContent>
+        </Card>
+      </div>
     );
   }
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Button
-            asChild
-            variant="ghost"
-            size="icon"
-            className="size-8"
-            aria-label="返回 agent 列表"
-          >
-            <Link to="/me/agents">
-              <ChevronLeft className="size-4" />
-            </Link>
-          </Button>
-          <div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <h1 className="text-base font-semibold">{agent.name}</h1>
-              <Badge
-                variant={agent.status === "active" ? "secondary" : "outline"}
-                className="text-[10px] font-normal"
-              >
-                {labelOf(AGENT_STATUS_LABEL, agent.status)}
-              </Badge>
-              <Badge variant="outline" className="text-[10px] font-normal">
-                {engineLabel(agent.engine)}
-              </Badge>
-              <span
-                className={`size-1.5 rounded-full ${
-                  agent.online ? "bg-emerald-500" : "bg-muted-foreground/40"
-                }`}
-                title={agent.online ? "listener 在线" : "listener 离线"}
-              />
-              {agent.listener_version ? (
-                <Hint content={agent.outdated ? "会自动更新" : "已是最新"}>
-                  <Badge
-                    variant={agent.outdated ? "outline" : "secondary"}
-                    className="gap-1 text-[10px] font-normal"
-                  >
-                    listener v{agent.listener_version}
-                    {agent.outdated ? ` → v${agent.latest_version}` : ""}
-                    {agent.outdated ? <RefreshCw className="size-3" /> : null}
-                  </Badge>
-                </Hint>
-              ) : (
+      <PageHeader
+        title={<>{agent.name}</>}
+        back={{ to: "/me/agents", label: "返回 agent 列表" }}
+        badges={
+          <>
+            <Badge
+              variant={agent.status === "active" ? "secondary" : "outline"}
+              className="text-[10px] font-normal"
+            >
+              {labelOf(AGENT_STATUS_LABEL, agent.status)}
+            </Badge>
+            <Badge variant="outline" className="text-[10px] font-normal">
+              {engineLabel(agent.engine)}
+            </Badge>
+            <span
+              className={`size-1.5 rounded-full ${
+                agent.online ? "bg-emerald-500" : "bg-muted-foreground/40"
+              }`}
+              title={agent.online ? "listener 在线" : "listener 离线"}
+            />
+            {agent.listener_version ? (
+              <Hint content={agent.outdated ? "会自动更新" : "已是最新"}>
                 <Badge
-                  variant="outline"
-                  className="text-[10px] font-normal text-muted-foreground"
+                  variant={agent.outdated ? "outline" : "secondary"}
+                  className="gap-1 text-[10px] font-normal"
                 >
-                  未安装 listener
+                  listener v{agent.listener_version}
+                  {agent.outdated ? ` → v${agent.latest_version}` : ""}
+                  {agent.outdated ? <RefreshCw className="size-3" /> : null}
                 </Badge>
-              )}
-              {agent.missing_capabilities &&
-              agent.missing_capabilities.length > 0 ? (
-                <Hint
-                  content={`缺少 ${agent.missing_capabilities.length} 项能力`}
-                >
-                  <Badge
-                    variant="outline"
-                    className="gap-1 text-[10px] font-normal"
-                  >
-                    <AlertTriangle className="size-3" />
-                    缺能力
-                  </Badge>
-                </Hint>
-              ) : null}
-            </div>
+              </Hint>
+            ) : (
+              <Badge
+                variant="outline"
+                className="text-[10px] font-normal text-muted-foreground"
+              >
+                未安装 listener
+              </Badge>
+            )}
+            {agent.missing_capabilities && agent.missing_capabilities.length > 0 ? (
+              <Hint content={`缺少 ${agent.missing_capabilities.length} 项能力`}>
+                <Badge variant="outline" className="gap-1 text-[10px] font-normal">
+                  <AlertTriangle className="size-3" />
+                  缺能力
+                </Badge>
+              </Hint>
+            ) : null}
+          </>
+        }
+        description={
+          <>
             <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
               <span>
                 {agent.role || "未设角色"} · 历史 {agent.history_summary.total} 条
               </span>
-              {agent.playbook_id != null &&
-              playbookNames.has(agent.playbook_id) ? (
-                <Badge
-                  variant="secondary"
-                  className="gap-1 text-[10px] font-normal"
-                >
-                  <Star className="size-3 fill-current" />
-                  {playbookNames.get(agent.playbook_id)}
-                </Badge>
-              ) : null}
-              {(agent.additional_playbook_ids ?? [])
-                .filter((playbookId) => playbookId !== agent.playbook_id)
-                .map((playbookId) =>
-                  playbookNames.has(playbookId) ? (
-                    <Badge
-                      key={playbookId}
-                      variant="outline"
-                      className="text-[10px] font-normal"
-                    >
-                      {playbookNames.get(playbookId)}
-                    </Badge>
-                  ) : null
-                )}
             </div>
-          </div>
-        </div>
-        <Button
-          type="button"
-          variant="outline"
-          size="icon"
-          className="size-8"
-          aria-label="agent 设置"
-          onClick={() => setSettingsOpen(true)}
-        >
-          <Settings className="size-4" />
-        </Button>
-      </div>
+          </>
+        }
+        actions={
+          <>
+            <Button
+              type="button"
+              variant="outline"
+              size="icon"
+              className="size-8"
+              aria-label="agent 设置"
+              onClick={() => setSettingsOpen(true)}
+            >
+              <Settings className="size-4" />
+            </Button>
+          </>
+        }
+      />
 
       <Tabs value={tab} onValueChange={changeTab} className="space-y-3">
         <TabsList className="h-auto w-full flex-wrap justify-start gap-1">
@@ -316,12 +276,24 @@ export function AgentDetailPage() {
           />
         </TabsContent>
 
+        <TabsContent value="subscription">
+          <AgentSubscriptions key={id} agentId={id} />
+        </TabsContent>
+
+        <TabsContent value="tools">
+          <AgentToolsPanel agentId={id} />
+        </TabsContent>
+
         <TabsContent value="memory">
           <AgentMemory agentId={id} />
         </TabsContent>
 
         <TabsContent value="tasks">
           <AgentTasks agentId={id} />
+        </TabsContent>
+
+        <TabsContent value="outputs">
+          <AgentOutputs key={id} agentId={id} />
         </TabsContent>
       </Tabs>
 

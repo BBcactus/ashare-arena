@@ -6,7 +6,10 @@
 """
 from __future__ import annotations
 
-from app.agent.listener.prompt import WakeContext, build_prompt
+from dataclasses import replace
+
+from app.agent.listener.prompt import WakeContext, build_prompt, build_resume_prompt
+from tests.listener_uuid_fixtures import AGENT_3
 
 MANDATE = {
     "max_position_pct": 0.2,
@@ -18,16 +21,27 @@ MANDATE = {
 
 def _ctx(mandate: dict | None = None) -> WakeContext:
     return WakeContext(
-        agent_id=3,
+        agent_id=AGENT_3,
         agent_name="grunt",
         session_id="s-1",
         origin="scheduler",
         access="held",
         event_type="agent.agenda_due",
-        event_payload={"agent_id": 3, "agenda_id": 18},
+        event_payload={"agent_id": AGENT_3, "agenda_id": 18},
         mandate=MANDATE if mandate is None else mandate,
         now_text="2026-11-23 13:10 (Asia/Shanghai)",
     )
+
+
+def test_full_and_resume_prompts_include_each_news_item() -> None:
+    ctx = replace(_ctx(), event_type="market.news_flash", event_payload={"events": [
+        {"event_id": 51, "title": "开盘公告", "news_id": "cls-a", "source": "cls"},
+        {"event_id": 52, "title": "盘中快讯", "news_id": "ths-b", "source": "ths"},
+    ]})
+    for prompt in (build_prompt(ctx), build_resume_prompt(ctx)):
+        assert prompt.index("开盘公告") < prompt.index("盘中快讯")
+        assert "#51" in prompt and "#52" in prompt
+        assert "处理完本批后调用一次" in prompt
 
 
 def test_prompt_never_mentions_capital() -> None:
@@ -41,10 +55,10 @@ def test_prompt_prints_the_agents_real_mandate() -> None:
     """委托边界打印的是这个 agent 的真实 mandate，不是 DEFAULT_MANDATE 的兜底值。"""
     prompt = build_prompt(_ctx())
 
-    assert "单票上限 0.2" in prompt
-    assert "总仓位上限 0.6" in prompt
-    assert "日亏上限 0.03" in prompt
-    assert "每日最多 8 笔" in prompt
+    assert "单票 ≤ 20%" in prompt
+    assert "总仓 ≤ 60%" in prompt
+    assert "日亏 ≤ 3%" in prompt
+    assert "每日 ≤ 8 笔" in prompt
 
 
 def test_prompt_follows_a_custom_mandate() -> None:
@@ -60,7 +74,99 @@ def test_prompt_follows_a_custom_mandate() -> None:
         )
     )
 
-    assert "单票上限 0.35" in prompt
-    assert "总仓位上限 0.9" in prompt
-    assert "日亏上限 0.05" in prompt
-    assert "每日最多 12 笔" in prompt
+    assert "单票 ≤ 35%" in prompt
+    assert "总仓 ≤ 90%" in prompt
+    assert "日亏 ≤ 5%" in prompt
+    assert "每日 ≤ 12 笔" in prompt
+
+
+# ---------------------------------------------------------------- 角色描述
+# owner 反馈（2026-11-27）：角色的 brief/style/horizon/allowed_playbooks/forbidden
+# 一条都没进 prompt，agent 不知道自己的 人设/买卖逻辑/打法约束。下面钉住渲染口径：
+# 非空才出、位置在 mandate 之前、非交易角色不渲染打法约束。
+
+_BRIEF = {
+    "persona": "你是盘感极好的短线猎手，说话只讲结论。",
+    "buy_logic": "首板竞价放量高开且板块有龙头时买。",
+    "sell_logic": "断板当天竞价走弱立刻走，不恋战。",
+    "risk_discipline": "单票不超过两成，连续两笔亏损当日停手。",
+    "notes": "不碰 ST 与退市风险股。",
+}
+
+
+def _role_ctx(**overrides: object) -> WakeContext:
+    return replace(
+        _ctx(),
+        brief=dict(_BRIEF),
+        style="激进短线",
+        horizon="1-3 天",
+        allowed_playbooks=["dragon_head", "first_board"],
+        forbidden=["buy_limit_down", "averaging_down"],
+        **overrides,
+    )
+
+
+def test_prompt_renders_role_description() -> None:
+    """brief 五区块 + 风格/周期/打法约束都进「你是谁」段，值与标签逐条对齐。"""
+    prompt = build_prompt(_role_ctx())
+
+    assert "**角色设定**" in prompt
+    for label, key in [
+        ("人设", "persona"),
+        ("买入逻辑", "buy_logic"),
+        ("卖出逻辑", "sell_logic"),
+        ("风控纪律", "risk_discipline"),
+        ("注意事项", "notes"),
+    ]:
+        assert f"- **{label}**：{_BRIEF[key]}" in prompt
+    assert "- **风格**：激进短线" in prompt
+    assert "- **持有周期**：1-3 天" in prompt
+    assert "- **允许打法**：dragon_head / first_board" in prompt
+    assert "- **禁止**：buy_limit_down / averaging_down" in prompt
+
+
+def test_prompt_role_description_precedes_mandate() -> None:
+    """软指导身份（brief）在 mandate 硬边界之前，两件事不混。"""
+    prompt = build_prompt(_role_ctx())
+
+    assert prompt.index("**角色设定**") < prompt.index("委托边界")
+
+
+def test_prompt_skips_empty_role_text_but_keeps_account_limits() -> None:
+    """空 brief/style/horizon/playbooks：不打印空标题；账户边界（板块/打法）始终在。
+
+    账户规则是下单风控实际执行的那一份，即使角色描述为空也必须让 agent 看见；
+    这里锁的是「空字段不多出空壳」，不是「角色设定整块消失」（item 275-S4）。
+    """
+    prompt = build_prompt(_ctx())
+
+    for label in ("人设", "买入逻辑", "卖出逻辑", "风控纪律", "注意事项", "风格", "持有周期", "禁止"):
+        assert label not in prompt
+    assert "**角色设定**" in prompt
+    assert "- **允许板块**：主板" in prompt
+    assert "- **允许打法**：不限" in prompt
+
+
+def test_prompt_renders_partial_role_description_only() -> None:
+    """只有部分字段时只渲染有值的那几行；账户边界行不受 brief 影响。"""
+    prompt = build_prompt(
+        replace(_ctx(), brief={"persona": "稳健型"}, style="", horizon="", allowed_playbooks=[])
+    )
+
+    assert "- **人设**：稳健型" in prompt
+    assert "买入逻辑" not in prompt
+    assert "- **允许板块**：主板" in prompt
+    assert "- **允许打法**：不限" in prompt
+    assert "禁止" not in prompt
+
+
+def test_non_trader_prompt_keeps_brief_but_drops_playbooks() -> None:
+    """非交易角色：brief/style/horizon 照渲染，允许打法/禁止不渲染（不能下单，没意义）。"""
+    prompt = build_prompt(
+        _role_ctx(role_kind="research", trading_enabled=False, capabilities=("market.read",))
+    )
+
+    assert "- **人设**：" in prompt
+    assert "- **风格**：激进短线" in prompt
+    assert "允许打法" not in prompt
+    assert "禁止" not in prompt

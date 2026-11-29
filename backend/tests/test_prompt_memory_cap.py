@@ -1,8 +1,9 @@
-"""item 219：prompt 收尾的增量原则 + 整份 prompt 的 100k 字符预算。
+"""prompt 的收尾增量原则 + 段结构 + 整份 100k 字符预算（item 219 / 243 S4）。
 
-背景：agent 每轮把「上次你留了什么」里的判断/持仓/标的再抄一遍发出消息（run 1062 的
-`noop` 轮仍发 456 字持仓表格）。两条一起压：收尾静态段写清「没新东西就不发、要发只写增量」；
-另给整份 prompt 一个 100k 上限（`ARENA_PROMPT_MAX_CHARS`），只在异常膨胀时才裁。
+S4（`docs/design/agent-context-management.md` §4 O1）：记忆（desk / 笔记）与最近事件
+**不再注入 prompt**，agent 用 `desk_get` / `note_list` / `event_list` 按需拉；prompt 只在
+`situation` 里留一行「自上次唤醒新增 N 条事件」的计数与入口。于是超预算时唯一还会被裁的
+段是 `tools`，`who` / `situation` / `owner_notes` / `closing` 永不裁。
 """
 from __future__ import annotations
 
@@ -11,11 +12,11 @@ import pytest
 from app.agent.listener.prompt import (
     CLOSING_RULES,
     DEFAULT_PROMPT_MAX_CHARS,
+    EVENT_INCREMENT_WINDOW,
     PROMPT_MAX_CHARS_ENV,
+    EventDelta,
     PromptSection,
     WakeContext,
-    _last_time,
-    _recent,
     build_prompt,
     build_prompt_sections,
     build_resume_sections,
@@ -25,34 +26,30 @@ from app.agent.listener.prompt import (
 )
 
 
-def _ctx() -> WakeContext:
-    return WakeContext(agent_id=3, agent_name="grunt", session_id="s-1", origin="scheduler")
-
-
-def _desk() -> dict:
-    return {
-        "thesis": "主线在算力，等二次确认",
-        "open_questions": ["成交量能不能续", "海外算力链是否跟涨"],
-        "watchlist": ["000001", "600519"],
+def _ctx(**overrides) -> WakeContext:
+    base: dict = {
+        "agent_id": 3,
+        "agent_name": "grunt",
+        "session_id": "s-1",
+        "origin": "scheduler",
+        "access": "held",
+        "event_type": "market.limit_up",
+        "event_payload": {"code": "600001"},
+        "mandate": {"max_position_pct": 0.2},
+        "max_held_orders_per_day": 5,
+        "now_text": "2026-11-26 10:30:00",
     }
+    base.update(overrides)
+    return WakeContext(**base)
 
 
-def _notes(count: int = 3, size: int = 800) -> list[dict]:
-    return [
-        {"subject": f"标的{i}", "claim": "A" * size, "confidence": 0.6} for i in range(count)
-    ]
-
-
-def _events(count: int = 12, size: int = 300) -> list[dict]:
-    return [
-        {
-            "type": "market.limit_up",
-            "subject_id": f"0000{index:02d}",
-            "payload": {"name": "B" * size},
-            "as_of": "2026-11-25T09:35:00+08:00",
-        }
-        for index in range(count)
-    ]
+def _delta(new: int, *, window: int | None = None, since_last_wake: bool = True) -> EventDelta:
+    """窗口条数默认为 `new`（窗口里全是新的）；测「窗口里有旧事件」时显式传 window。"""
+    return EventDelta(
+        window=new if window is None else window,
+        new=new,
+        since_last_wake=since_last_wake,
+    )
 
 
 def _by_key(sections: list[PromptSection]) -> dict[str, PromptSection]:
@@ -65,101 +62,211 @@ def test_closing_rules_require_increment_only_messages() -> None:
     assert "没有新东西就不发消息" in CLOSING_RULES
     assert "只写增量" in CLOSING_RULES
     assert "不要重抄" in CLOSING_RULES
-    # 静态段同时进全量与续用两种 prompt
-    assert CLOSING_RULES in [section.text for section in build_resume_sections(_ctx())]
+    # item 273 S1：closing 也是 system 段（11 段之一）——全量里有，续用轮不再重发
+    assert CLOSING_RULES in [section.text for section in build_prompt_sections(_ctx())]
+    assert CLOSING_RULES not in [section.text for section in build_resume_sections(_ctx())]
+
+
+def test_prompt_has_no_memory_or_recent_sections() -> None:
+    """S4：记忆段（desk / 笔记）与最近事件段都不在 prompt 里了。"""
+    prompt = build_prompt(_ctx(), owner_notes="不追高，单票不超过 15%。", event_delta=_delta(2))
+    sections = build_prompt_sections(
+        _ctx(), owner_notes="不追高，单票不超过 15%。", event_delta=_delta(2)
+    )
+
+    # item 273 S1：system 11 段（platform → … → closing）在前，动态段 situation →
+    # event_delta → owner_notes 在后（owner / competition 是条件段，这个 ctx 没有环境
+    # 快照；market_stream 没有行情快照也整段省略）。
+    assert [section.key for section in sections] == [
+        "platform",
+        "who",
+        "role",
+        "playbook",
+        "capabilities",
+        "tools",
+        "subscriptions",
+        "config",
+        "closing",
+        "situation",
+        "memory",
+        "event_delta",
+        "owner_notes",
+    ]
+    assert "## 四、上次你留了什么" not in prompt
+    assert "## 最近事件" not in prompt
+    assert "desk+note" not in {section.source for section in sections}
+
+
+def _event_delta_text_of(**kwargs) -> str:
+    """取出 `event_delta` 段正文；没有这段（窗口里没有新增）返回空串。"""
+    section = _by_key(build_prompt_sections(_ctx(), **kwargs)).get("event_delta")
+    return section.text if section is not None else ""
+
+
+def test_event_delta_only_reports_event_count_and_entry() -> None:
+    """只给计数与入口，不贴事件内容；顶到窗口说「至少」，拉不到时说入口不说 0 条。
+
+    item 273-S3 起这一段是独立顶层段（`## 事件增量`），不再折在 situation 里。
+    """
+    assert "自上次唤醒新增 2 条事件，用 `event_list` 查" in _event_delta_text_of(
+        event_delta=_delta(2)
+    )
+
+    at_window = _event_delta_text_of(event_delta=_delta(EVENT_INCREMENT_WINDOW))
+    assert "自上次唤醒新增至少 10 条事件" in at_window
+
+    # 窗口顶到 10 条、但只有 2 条是上次唤醒后新增：只说「至少 2 条」，不说 10 条。
+    partly_old = _event_delta_text_of(event_delta=_delta(2, window=10))
+    assert "自上次唤醒新增至少 2 条事件" in partly_old
+    assert "新增 10 条" not in partly_old
+
+    # 窗口里全是旧事件 / 空窗口：没有新增就是没有，整段省略（不写「没有新事件」占行）。
+    assert _event_delta_text_of(event_delta=_delta(0, window=10)) == ""
+    assert _event_delta_text_of(event_delta=_delta(0)) == ""
+
+    # listener 刚起、没有游标：只说入口，不把窗口条数说成新增。
+    cold = _event_delta_text_of(
+        event_delta=_delta(0, window=6, since_last_wake=False)
+    )
+    assert "事件增量用 `event_list` 查" in cold
+    assert "重启后第一轮" in cold
+    assert "新增" not in cold
+
+    unknown = _event_delta_text_of(event_delta=None)
+    assert "事件增量用 `event_list` 查" in unknown
+    assert "自上次唤醒新增 0 条" not in unknown
+
+
+def test_situation_no_longer_carries_event_delta() -> None:
+    """事件增量与行情流都从 situation 里搬走：这一段只说来源/触发/会话号/授权。"""
+    situation = _by_key(build_prompt_sections(_ctx(), event_delta=_delta(2)))[
+        "situation"
+    ].text
+    assert "事件增量" not in situation
+    assert "自上次唤醒新增" not in situation
+    assert "行情" not in situation
+
+
+def test_resume_prompt_also_carries_event_hint() -> None:
+    """续用轮同样只看计数：上一轮会话里有旧记忆，但这一轮新增了什么要说。"""
+    resume = render(build_resume_sections(_ctx(), event_delta=_delta(3)))
+
+    assert "自上次唤醒新增 3 条事件" in resume
+    assert "## 四、上次你留了什么" not in resume
+    assert "## 最近事件" not in resume
+
+
+OWNER = "不追高，单票不超过 15%。"
+
+
+def _resume_keys(*, notes_hash: str = "", last_notes_hash: str = "") -> list[str]:
+    """续用轮段 key 序列；`notes_hash` 走 ctx（当前笔记哈希），`last_notes_hash` 走参数。"""
+    return [
+        section.key
+        for section in build_resume_sections(
+            _ctx(notes_hash=notes_hash),
+            owner_notes=OWNER,
+            last_notes_hash=last_notes_hash,
+        )
+    ]
+
+
+def test_resume_skips_owner_notes_when_hash_unchanged() -> None:
+    """笔记哈希与上一会话记录相同 → 续用轮省略 owner_notes 段（会话里已经有了）。"""
+    keys = _resume_keys(notes_hash="abc123def456", last_notes_hash="abc123def456")
+    assert "owner_notes" not in keys
+    assert "delta" in keys
+
+
+@pytest.mark.parametrize(
+    ("notes_hash", "last_notes_hash"),
+    [
+        ("abc123def456", ""),  # 老记录没存哈希 → 必发
+        ("abc123def456", "ffffffffffff"),  # 笔记变了 → 必发
+        ("", "abc123def456"),  # 本轮没算哈希（无笔记文件）→ 必发
+    ],
+)
+def test_resume_sends_owner_notes_when_hash_differs(
+    notes_hash: str, last_notes_hash: str
+) -> None:
+    """任何一侧缺哈希 / 哈希不同都按「必发」处理——宁多重发一次，不吞 owner 指令。"""
+    assert "owner_notes" in _resume_keys(
+        notes_hash=notes_hash, last_notes_hash=last_notes_hash
+    )
+
+
+def test_market_stream_section_renders_when_snapshot_present() -> None:
+    """行情流从 situation 里拎成独立顶层段 `## 本轮行情流（增量）`；无条目整段省略。"""
+    snapshot = {
+        "indexes": [
+            {"key": "sh", "name": "上证指数", "price": 3421.56, "change_pct": 0.0082}
+        ]
+    }
+    sections = _by_key(
+        build_prompt_sections(_ctx(quote_snapshot=snapshot), event_delta=_delta(1))
+    )
+    assert "market_stream" in sections
+    assert "## 本轮行情流（增量）" in sections["market_stream"].text
+    assert "上证指数 3421.56 +0.82%" in sections["market_stream"].text
+    # 没有快照 → 整段省略，不写「无行情流」占行。
+    assert "market_stream" not in _by_key(build_prompt_sections(_ctx()))
 
 
 def test_under_budget_is_byte_identical_to_untrimmed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """100k 是上限不是目标：正常一轮（约 5k）不裁、不出现预算标记，逐字节等于全量拼装。"""
+    """100k 是上限不是目标：正常一轮（约 2k）不裁、不出现预算标记，逐字节等于全量拼装。"""
     monkeypatch.delenv(PROMPT_MAX_CHARS_ENV, raising=False)
-    desk, notes = _desk(), _notes(count=2, size=100)
-    prompt = build_prompt(_ctx(), desk=desk, notes=notes)
-    sections = build_prompt_sections(_ctx(), desk=desk, notes=notes)
+    owner_notes = "不追高，单票不超过 15%。"
+    prompt = build_prompt(_ctx(), owner_notes=owner_notes, event_delta=_delta(2))
+    sections = build_prompt_sections(_ctx(), owner_notes=owner_notes, event_delta=_delta(2))
 
     assert prompt_max_chars() == DEFAULT_PROMPT_MAX_CHARS == 100_000
     assert len(prompt) < DEFAULT_PROMPT_MAX_CHARS
     assert all(section.truncated is False for section in sections)
     assert "预算折叠" not in prompt
-    assert _by_key(sections)["memory"].text == _last_time(desk, notes)
+    assert prompt == render(sections)
 
 
-def test_default_budget_marker_says_100k(monkeypatch: pytest.MonkeyPatch) -> None:
-    """默认 100k 预算触发时，正文标记就是「已按 100k 预算折叠更早的笔记 N 条」。"""
-    monkeypatch.delenv(PROMPT_MAX_CHARS_ENV, raising=False)
-    notes = _notes(count=3, size=40_000)  # memory 约 120k，必然超默认预算
-
-    sections = build_prompt_sections(_ctx(), desk=_desk(), notes=notes)
-    memory = _by_key(sections)["memory"]
-
-    assert len(render(sections)) <= DEFAULT_PROMPT_MAX_CHARS
-    assert memory.truncated is True
-    assert "……（已按 100k 预算折叠更早的笔记" in memory.text
-
-
-def test_over_budget_folds_oldest_notes_first(monkeypatch: pytest.MonkeyPatch) -> None:
-    """超预算先裁 memory：丢最旧的笔记、留疑问与主线判断、正文写清折叠条数。"""
-    monkeypatch.setenv(PROMPT_MAX_CHARS_ENV, "2500")
-    desk, notes = _desk(), _notes(count=3, size=800)
-    sections = build_prompt_sections(_ctx(), desk=desk, notes=notes)
-    memory = _by_key(sections)["memory"]
-
-    assert len(render(sections)) <= 2500
-    assert memory.truncated is True
-    assert "预算折叠更早的笔记 2 条" in memory.text
-    assert "还挂着的疑问" in memory.text
-    assert "主线判断" in memory.text
-
-
-def test_over_budget_folds_oldest_events_after_notes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """笔记折完还超才动 recent：从最旧的往前丢，正文写清折叠条数。"""
-    monkeypatch.setenv(PROMPT_MAX_CHARS_ENV, "2200")
-    sections = build_prompt_sections(_ctx(), desk=_desk(), notes=_notes(), recent=_events())
-    recent = _by_key(sections)["recent"]
-
-    assert len(render(sections)) <= 2200
-    assert recent.truncated is True
-    assert "预算折叠更早的事件" in recent.text
-    assert "event_list" not in recent.text  # 预算标记取代「还有 N 条去查全量」提示
-
-
-def test_tools_is_the_last_thing_trimmed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """笔记与事件都折完还超，才动 tools 的次要说明（并只把它自己标成 truncated）。"""
-    monkeypatch.setenv(PROMPT_MAX_CHARS_ENV, "1200")
-    sections = build_prompt_sections(_ctx(), desk=_desk(), notes=_notes(), recent=_events())
+def test_tools_is_the_only_trimmed_section(monkeypatch: pytest.MonkeyPatch) -> None:
+    """在其他段之外给 tools 留 100 字，验证超预算只裁工具说明。"""
+    monkeypatch.setenv(PROMPT_MAX_CHARS_ENV, "0")
+    full = build_prompt_sections(_ctx(), owner_notes="不追高，单票不超过 15%。")
+    budget = len(render([s for s in full if s.key != "tools"])) + 100
+    monkeypatch.setenv(PROMPT_MAX_CHARS_ENV, str(budget))
+    sections = build_prompt_sections(_ctx(), owner_notes="不追高，单票不超过 15%。")
     by_key = _by_key(sections)
 
-    assert len(render(sections)) <= 1200
+    assert len(render(sections)) <= budget
     assert by_key["tools"].truncated is True
-    assert by_key["who"].truncated is False
-    assert by_key["closing"].truncated is False
+    assert by_key["tools"].text.strip()  # 还有内容，不是被压成空串
+    for key in ("who", "situation", "memory", "owner_notes", "closing"):
+        assert by_key[key].truncated is False
 
 
 def test_protected_sections_never_truncated(monkeypatch: pytest.MonkeyPatch) -> None:
-    """who / situation / closing 永不裁：授权、会话号、收尾契约是运行必需。"""
+    """who / situation / owner_notes / closing 永不裁：身份、授权、契约、收尾是运行必需。"""
     monkeypatch.setenv(PROMPT_MAX_CHARS_ENV, "300")
-    sections = build_prompt_sections(_ctx(), desk=_desk(), notes=_notes(), recent=_events())
+    sections = build_prompt_sections(_ctx(), owner_notes="不追高，单票不超过 15%。")
     by_key = _by_key(sections)
 
-    for key in ("who", "situation", "closing"):
+    for key in ("who", "situation", "owner_notes", "closing"):
         assert by_key[key].truncated is False
-    assert by_key["memory"].truncated is True
+    assert by_key["tools"].truncated is True
     # 只标真正被裁的段
     spans = {span["key"]: span for span in section_spans(sections, render(sections))}
     assert spans["situation"]["truncated"] is False
-    assert spans["memory"]["truncated"] is True
+    assert spans["tools"]["truncated"] is True
 
 
 def test_budget_can_be_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     """`ARENA_PROMPT_MAX_CHARS=0` 关闭裁剪（全量，排障用）。"""
     monkeypatch.setenv(PROMPT_MAX_CHARS_ENV, "0")
-    sections = build_prompt_sections(_ctx(), desk=_desk(), notes=_notes(), recent=_events())
+    sections = build_prompt_sections(_ctx(), owner_notes="不追高，单票不超过 15%。")
 
     assert prompt_max_chars() == 0
     assert all(section.truncated is False for section in sections)
     assert "预算折叠" not in render(sections)
-    assert _by_key(sections)["recent"].text == _recent(_events())
 
 
 def test_budget_reads_env_and_falls_back_on_garbage(

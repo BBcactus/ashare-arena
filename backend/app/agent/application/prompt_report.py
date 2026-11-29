@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from app.agent.domain.prompt import (
     SYSTEM_CHANNELS,
@@ -51,7 +52,7 @@ class ReportPrompt:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         session_id: str,
         variant: str,
         content: str,
@@ -71,6 +72,7 @@ class ReportPrompt:
         reported_at: datetime | None = None,
         system_channel: str | None = None,
         system_chars: int | None = None,
+        context_session_id: str | None = None,
     ) -> dict[str, Any]:
         session_id = str(session_id or "").strip()
         if not session_id:
@@ -101,6 +103,9 @@ class ReportPrompt:
             raise InvalidArgument(
                 "system_chars 不能为负", detail={"field": "system_chars"}
             )
+        # CLI 会话号（item 243 S1b）：空/缺省 = 本轮没建也没续会话（或老 listener
+        # 没上报），落 NULL 让读侧显示「未分组」——**不回填、不按 prefix 猜**。
+        context_session = _text(context_session_id) or None
 
         cleaned, digest, chars, truncated, scrub_spans = normalize_content(content)
         spans, sections_ok = validate_sections(
@@ -109,7 +114,7 @@ class ReportPrompt:
         spans = trim_sections(spans, chars)
         moment = to_utc(reported_at) if reported_at is not None else to_utc(self.clock())
         snapshot = PromptSnapshot(
-            agent_id=int(agent_id),
+            agent_id=agent_id,
             session_id=session_id,
             variant=variant,
             attempt=int(attempt),
@@ -133,6 +138,7 @@ class ReportPrompt:
             session=session if isinstance(session, dict) else {},
             system_channel=channel,
             system_chars=static_chars,
+            context_session_id=context_session,
         )
         row_id, created = await self.store.insert_if_absent(snapshot)
         return {

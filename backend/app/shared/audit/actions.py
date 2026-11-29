@@ -33,6 +33,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "admin.account.delete": "删除股票账户",
     "admin.account.bind": "把账户绑给 Agent",
     "admin.account.unbind": "解绑账户与 Agent",
+    "admin.account.rules": "修改账户交易规则",
     "admin.capital.grant": "管理员注资",
     # ---- 管理端：管理员账号 ----
     "admin.admin.create": "新建管理员",
@@ -53,9 +54,13 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "admin.user.reset_password": "重置用户密码",
     # ---- 管理端：Agent ----
     "admin.agent.update": "修改 Agent 绑定",
+    "admin.agent.capabilities": "修改 Agent 能力覆盖",
     "risk.mandate.updated": "修改 Agent 风控参数",
     "admin.apikey.revoke": "吊销 Agent API Key",
     "admin.prompt.read": "查看 Agent 唤醒 prompt",
+    "admin.context.session.read": "查看 Agent 上下文会话详情",
+    "admin.context.run.read": "查看 Agent 单轮上下文",
+    "admin.context.events.read": "查看 Agent 单轮事件流",
     # ---- 管理端：风控 ----
     "admin.risk.kill_switch": "全站熔断开关",
     "admin.risk.breaker.clear": "人工解除熔断",
@@ -94,6 +99,9 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "calendar.entry_create": "在日历上给 Agent 留一件事",
     "calendar.entry_delete": "撤掉自己留的日历事项",
     "note.write": "写笔记",
+    "memory.write": "上传记忆文件快照",
+    "output.write": "写入 Agent 产出",
+    "output.delete": "删除 Agent 产出",
     "plan.create": "新建交易计划",
     "plan.update": "修改交易计划",
     "desk.set": "更新交易台（thesis / 观察池）",
@@ -111,6 +119,9 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "room.reply_mode": "修改群聊唤醒口径",
     "turn.cancel": "撤销唤醒回合",
     "turn.events": "上报唤醒回合事件",
+    # 出网（S3）：agent 每次 WebFetch / WebSearch 都记一条，query/URL 已脱敏
+    "agent.web.fetch": "Agent 出网抓取网页",
+    "agent.web.search": "Agent 出网搜索",
     # ---- 我的（用户端） ----
     "my.agent.create": "用户新建 Agent",
     "my.agent.update": "用户修改 Agent",
@@ -118,6 +129,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "my.agent.status": "用户启停 Agent",
     "my.agent.unbind": "用户解绑引擎",
     "my.agent.account.bind": "绑定股票账户",
+    "account.rules.update": "更新股票账户交易规则",
     "my.agent.account.unbind": "解绑股票账户",
     "my.agent.account.default": "设为默认账户",
     "my.apikey.issue": "用户签发 API Key",
@@ -146,6 +158,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "task.complete": "完成任务",
     # ---- 系统 ----
     "system.kill_switch": "人工拨动熔断开关",
+    "system.agent_context.cleanup": "清理 Agent 上下文大字段",
 }
 
 

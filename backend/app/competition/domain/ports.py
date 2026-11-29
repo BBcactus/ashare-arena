@@ -1,10 +1,12 @@
 """竞技领域端口（domain 定义，infrastructure 实现）。"""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import Protocol
+from typing import Any, Protocol
+from uuid import UUID
 
 from app.competition.domain.models import (
     AgentRecord,
@@ -20,10 +22,10 @@ from app.shared.events.domain.models import NewEvent
 class AgentBrief:
     """排行榜要展示的 agent 身份（只读快照）。"""
 
-    agent_id: int
+    agent_id: UUID
     name: str
     role: str
-    principal_id: int
+    principal_id: UUID
     status: str
 
 
@@ -31,7 +33,7 @@ class AgentBrief:
 class AccountSnapshot:
     """一个账户的净值快照（跨领域只读，交易领域算好再给）。"""
 
-    account_id: int
+    account_id: UUID
     initial_capital: Decimal
     cash: Decimal
     market_value: Decimal
@@ -49,7 +51,7 @@ class ContestAnnouncement:
     「该 agent 已收到本场提示词」，`dedupe_key` 保证同场同人只有一条。
     """
 
-    agent_id: int
+    agent_id: UUID
     prompt_version: int | None
     announced_at: datetime
 
@@ -63,7 +65,7 @@ class ContestRepositoryPort(Protocol):
     async def save_contest(self, contest: Contest) -> None: ...
 
     async def create_entry(self, entry: ContestEntry) -> ContestEntry: ...
-    async def get_entry(self, contest_id: int, agent_id: int) -> ContestEntry | None: ...
+    async def get_entry(self, contest_id: int, agent_id: UUID) -> ContestEntry | None: ...
     async def get_entry_by_id(self, entry_id: int) -> ContestEntry | None: ...
     async def list_entries(self, contest_id: int) -> list[ContestEntry]: ...
     async def count_entries(self, contest_id: int) -> int: ...
@@ -80,12 +82,12 @@ class ContestRepositoryPort(Protocol):
         """跨场聚合，按「胜率降 → 爆仓率升 → 平均收益降」排序，返回 (当页, 总数)。"""
         ...
 
-    async def agent_record_summary(self, agent_id: int) -> AgentRecordSummary | None:
+    async def agent_record_summary(self, agent_id: UUID) -> AgentRecordSummary | None:
         """单个 agent 的跨场聚合；没有任何可用战绩时返回 None。"""
         ...
 
     async def list_agent_records(
-        self, *, agent_id: int, limit: int, offset: int
+        self, *, agent_id: UUID, limit: int, offset: int
     ) -> tuple[list[AgentRecord], int]:
         """单个 agent 的逐场明细，按 contest_id 倒序（新的在前），返回 (当页, 总数)。"""
         ...
@@ -93,7 +95,7 @@ class ContestRepositoryPort(Protocol):
     async def emit(self, event: NewEvent) -> bool: ...
     async def commit(self) -> None: ...
 
-    async def ensure_wake_subscription(self, agent_id: int, event_type: str) -> None:
+    async def ensure_wake_subscription(self, agent_id: UUID, event_type: str) -> None:
         """确保该 agent 的唤醒订阅覆盖 `event_type`（参赛即订阅，只加不删）。
 
         agent 默认订阅不含 `contest.*`；比赛通知必须走既有事件/唤醒通道，
@@ -105,9 +107,9 @@ class ContestRepositoryPort(Protocol):
 class AgentDirectoryPort(Protocol):
     """按 agent_id 取身份信息（identity 领域提供）。"""
 
-    async def agent(self, agent_id: int) -> AgentBrief | None: ...
+    async def agent(self, agent_id: UUID) -> AgentBrief | None: ...
 
-    async def get_many(self, agent_ids: list[int]) -> dict[int, AgentBrief]:
+    async def get_many(self, agent_ids: list[UUID]) -> dict[UUID, AgentBrief]:
         """批量取 agent 身份，避免榜单逐行查库（N+1）。"""
         ...
 
@@ -117,28 +119,32 @@ class TradingAccountPort(Protocol):
 
     async def ensure_account(
         self,
-        principal_id: int,
+        principal_id: UUID,
         initial_capital: Decimal,
         *,
-        agent_id: int | None = None,
+        agent_id: UUID | None = None,
         contest_id: int | None = None,
-    ) -> int:
-        """确保该 agent 在这场比赛的专用账户存在，返回 account_id（硬隔离，不复用个人账户）。"""
+        rules_spec: Mapping[str, Any] | None = None,
+    ) -> UUID:
+        """确保该 agent 在这场比赛的专用账户存在，返回 account_id（硬隔离，不复用个人账户）。
+
+        `rules_spec` 是赛制派生的账户规则（四档 / 板块 / 禁买），建户时落成快照。
+        """
         ...
 
-    async def ensure_personal_account(self, principal_id: int) -> int:
+    async def ensure_personal_account(self, principal_id: UUID) -> UUID:
         """取（或建一个零余额的）个人账户；奖金只进个人账户，不进已归档的比赛账户。"""
 
-    async def user_principal(self, agent_id: int) -> int | None:
+    async def user_principal(self, agent_id: UUID) -> UUID | None:
         """agent 的归属用户 principal（agent → owner user → principal）；无归属返回 None。"""
 
-    async def ensure_pool_funds(self, principal_id: int, required: Decimal) -> None:
+    async def ensure_pool_funds(self, principal_id: UUID, required: Decimal) -> None:
         """校验用户本金池可用 ≥ required，不足抛 `contest.insufficient_funds`。"""
 
     async def allocate_capital(
         self,
-        principal_id: int,
-        account_id: int,
+        principal_id: UUID,
+        account_id: UUID,
         amount: Decimal,
         *,
         note: str = "",
@@ -146,14 +152,14 @@ class TradingAccountPort(Protocol):
     ) -> None:
         """从用户本金池分配本金进账户（比赛账户初始资金走这条路）。"""
 
-    async def snapshot(self, account_id: int) -> AccountSnapshot | None: ...
+    async def snapshot(self, account_id: UUID) -> AccountSnapshot | None: ...
 
-    async def archive_account(self, account_id: int) -> None:
+    async def archive_account(self, account_id: UUID) -> None:
         """赛后归档比赛账户：撤绑定、退出下单解析，历史保留。"""
 
     async def charge(
         self,
-        account_id: int,
+        account_id: UUID,
         amount: Decimal,
         *,
         note: str = "",
@@ -165,7 +171,7 @@ class TradingAccountPort(Protocol):
 
     async def credit(
         self,
-        account_id: int,
+        account_id: UUID,
         amount: Decimal,
         *,
         note: str = "",

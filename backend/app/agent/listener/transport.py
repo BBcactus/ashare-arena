@@ -42,6 +42,7 @@ from app.agent.listener.prompt import (
     SYSTEM_CHANNEL_CLI_FLAG,
     SYSTEM_CHANNEL_INLINE,
     PromptSystemUnavailable,
+    SystemPromptState,
     system_prompt_channel,
 )
 from app.agent.listener.runner import CliPreset, RunResult, run_cli_streaming
@@ -139,6 +140,8 @@ class TurnRequest:
     timeout: float = 900.0
     token_limit: int | None = None
     session_id: str = ""
+    #: 本轮续用的客户端会话 id：ACP 走 `session/load`，CLI 走 `--resume`。两条传输
+    #: 各自只读自己那份；同时它是 `run_prompt.context_session_id` 的来源（item 243）。
     resume_session_id: str = ""
     resume_prompt: str = ""
     mcp_servers: Sequence[Mapping[str, Any]] = ()
@@ -155,6 +158,10 @@ class TurnRequest:
     system_mode: str = "auto"
     #: 通道决定后的回调（daemon 用来记 `run_prompt.system_channel`）。
     on_system_prompt: SystemPromptSink | None = None
+    #: 本机本地工具总闸（服务端 `/agent/me` 的 `local_tools_allowed`）：默认放行。
+    local_tools_allowed: bool = True
+    #: 出网总闸（服务端 `/agent/me` 的 `allow_web`）：默认关闭，与本地工具闸正交。
+    allow_web: bool = False
 
     def prompt_for_acp(self) -> str:
         """ACP 永远发全量 prompt（复用失败时由它自己退回），CLI 由 daemon 选择增量/全量。"""
@@ -185,8 +192,10 @@ class TurnEmitter:
 
 
 CancelCheck = Callable[[], Awaitable[bool]]
-#: 通道决定后的回调：入参是 `SYSTEM_CHANNEL_*`（item 227 的审计字段）。
-SystemPromptSink = Callable[[str], Awaitable[None]]
+#: 通道决定后的回调（item 227 的审计字段）：入参是本轮 static 段的通道 + 实际用了
+#: 哪个客户端会话（item 243 S1b）。通道要等 `session/new` / `session/load` 回来才
+#: 知道，会话号也只在同一时刻才确定，所以两件事一起回传。
+SystemPromptSink = Callable[[SystemPromptState], Awaitable[None]]
 
 
 @runtime_checkable
@@ -249,7 +258,15 @@ class CliTransport:
         if channel == SYSTEM_CHANNEL_CLI_FLAG and self._preset.system_prompt_flag:
             system_args = (*self._preset.system_prompt_flag, request.system_prompt)
         if request.on_system_prompt is not None:
-            await request.on_system_prompt(channel)
+            # CLI 传输的这一轮「客户端会话」就是 `--resume` 的那个；没续用（新开会话）
+            # 时为空——CLI 的会话号要等进程吐出来才知道，而 prompt 快照是 spawn 前
+            # 就上报的（审计先于执行），所以这里只能给 NULL，不回填事后值。
+            await request.on_system_prompt(
+                SystemPromptState(
+                    channel=channel,
+                    context_session_id=request.resume_session_id,
+                )
+            )
         prompt = request.prompt
         if channel != SYSTEM_CHANNEL_INLINE and request.prompt_dynamic:
             # 静态段已经在 system 里，用户消息只发动态段
@@ -365,6 +382,8 @@ class AcpTransport:
             on_progress=on_progress,
             on_usage=on_usage,
             cancel_check=cancel_check,
+            local_tools_allowed=request.local_tools_allowed,
+            allow_web=request.allow_web,
         )
 
 

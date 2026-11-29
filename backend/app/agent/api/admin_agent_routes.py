@@ -15,36 +15,59 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Any, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
 from app.agent.application.admin_agent_ops import (
+    CapabilitiesChange,
     RevokeAgentApiKey,
+    UpdateAgentCapabilities,
     UpdateAgentMandate,
     UpdateAgentStatus,
 )
 from app.agent.application.admin_binding import KEEP, UpdateAgentBinding
+from app.agent.domain.tool_capabilities import split_tools
+from app.agent.domain.tool_capabilities import tool_item as _tool_item
 from app.agent.infrastructure.admin_agent_repository import SqlAdminAgentRepository
 from app.agent.infrastructure.admin_binding_repository import SqlAgentBindingRepository
 from app.agent.infrastructure.models import AgendaItem, Desk, Note, Plan
 from app.competition.infrastructure.models import Contest, ContestEntry
 from app.core.config import settings
 from app.identity.api.admin_deps import require_admin
+from app.identity.application.agents import DEFAULT_SUBSCRIPTIONS
+from app.identity.application.presence import ONLINE_TTL_SECONDS, is_online
+from app.identity.application.preset_subscriptions import DescribeAgentPresets
 from app.identity.domain.admin import AdminPrincipal
 from app.identity.domain.models import ApiKey, Mandate
 from app.identity.infrastructure.models import Agent as AgentRow
 from app.identity.infrastructure.models import AgentPlaybookLink as AgentPlaybookLinkRow
 from app.identity.infrastructure.models import UserAccount as UserAccountRow
+from app.identity.infrastructure.role_catalog import SqlRoleCatalog
+from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import audit_where
 from app.shared.audit.store import record as audit_record
+from app.shared.events.application.subscription import available_event_types, with_covered_by
 from app.shared.events.domain.budget import BudgetLimits, day_start
 from app.shared.events.domain.usage import UsageSummary
-from app.shared.events.infrastructure.models import RunRecord, WakePolicy, WakeQueue
+from app.shared.events.infrastructure.models import (
+    Event,
+    NewsBatchEvent,
+    RunRecord,
+    WakePolicy,
+    WakeQueue,
+)
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import AuditLog
+from app.shared.kernel.capabilities import (
+    CAP_STRATEGY_CONFIG,
+    effective_capabilities,
+    has_explicit_capability,
+)
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pagination import attach_pagination, page_fact
@@ -68,7 +91,7 @@ _MandateDep = Annotated[AdminPrincipal, Depends(require_admin("risk:mandate:writ
 _CredentialDep = Annotated[AdminPrincipal, Depends(require_admin("agent:credential:rotate"))]
 _AuditDep = Annotated[AdminPrincipal, Depends(require_admin("audit:log:read"))]
 
-# 存活判定没有心跳字段，按最近一次唤醒时间推（口径写进 docs/admin-console.md）
+# 没有 listener 心跳记录的旧 agent，继续用最近唤醒作为降级口径。
 ONLINE_WINDOW = timedelta(minutes=2)
 IDLE_WINDOW = timedelta(minutes=10)
 PENDING_STATUSES = ("queued", "claimed", "running")
@@ -93,11 +116,29 @@ def _liveness(last_started: datetime | None, *, running: bool, now: datetime) ->
     return "offline"
 
 
+def _agent_liveness(
+    last_started: datetime | None,
+    *,
+    running: bool,
+    listener_seen_at: datetime | None,
+    has_listener_channel: bool,
+    now: datetime,
+) -> str:
+    """优先按 listener 心跳判在线；只有没有心跳通道记录时才退回唤醒时间。"""
+    if has_listener_channel:
+        return (
+            "online"
+            if is_online(listener_seen_at, now=now, ttl_seconds=ONLINE_TTL_SECONDS)
+            else "offline"
+        )
+    return _liveness(last_started, running=running, now=now)
+
+
 def _iso(value: datetime | None) -> str | None:
     return to_beijing_iso(value) if value else None
 
 
-async def _agent_core(session, agents: list[AgentRow]) -> dict[int, dict[str, Any]]:
+async def _agent_core(session, agents: list[AgentRow]) -> dict[UUID, dict[str, Any]]:
     """一次批量取齐：归属人 / 最近唤醒 / 待处理唤醒 / 默认账户与权益 / 在赛比赛。
 
     返回 `{agent_id: 增量字段}`，调用方与基础字段合并。
@@ -106,7 +147,7 @@ async def _agent_core(session, agents: list[AgentRow]) -> dict[int, dict[str, An
     if not ids:
         return {}
     now = now_utc()
-    core: dict[int, dict[str, Any]] = {i: {} for i in ids}
+    core: dict[UUID, dict[str, Any]] = {i: {} for i in ids}
 
     owners = {
         user_id: username
@@ -120,6 +161,9 @@ async def _agent_core(session, agents: list[AgentRow]) -> dict[int, dict[str, An
     }
     for agent in agents:
         core[agent.id]["owner_username"] = owners.get(agent.owner_user_id)
+
+    # listener 心跳才代表执行端在线；最近唤醒只是旧 agent / 未安装 listener 时的降级信号。
+    listener_channels = await SqlIdentityRepository(session).list_channels(ids, kind="listener")
 
     # 附加打法（item 122）：一次查完，避免逐 agent 查询
     additional: dict[int, list[int]] = {}
@@ -179,7 +223,7 @@ async def _agent_core(session, agents: list[AgentRow]) -> dict[int, dict[str, An
     )
 
     # 绑定：一个 agent 可能绑多个账户，列表按「默认 > 最早绑定」取一个做门面
-    bindings: dict[int, tuple[int, bool]] = {}
+    bindings: dict[UUID, tuple[UUID, bool]] = {}
     for agent_id, account_id, is_default in (
         await session.execute(
             select(
@@ -253,11 +297,19 @@ async def _agent_core(session, agents: list[AgentRow]) -> dict[int, dict[str, An
 
     for agent in agents:
         account_id, is_default = bindings.get(agent.id, (None, False))
+        listener = listener_channels.get(agent.id)
+        listener_seen_at = getattr(listener, "last_seen_at", None)
+        liveness = _agent_liveness(
+            last_runs.get(agent.id),
+            running=agent.id in running,
+            listener_seen_at=listener_seen_at,
+            has_listener_channel=listener is not None,
+            now=now,
+        )
         core[agent.id].update(
             {
-                "liveness": _liveness(
-                    last_runs.get(agent.id), running=agent.id in running, now=now
-                ),
+                "liveness": liveness,
+                "listener_last_seen_at": _iso(listener_seen_at),
                 "last_wake_at": _iso(last_runs.get(agent.id)),
                 "pending_events": int(pending.get(agent.id, 0)),
                 "dead_events": int(dead.get(agent.id, 0)),
@@ -301,6 +353,7 @@ def _agent_payload(agent: AgentRow, core: dict[str, Any]) -> dict[str, Any]:
         "status": agent.status,
         "deleted_at": _iso(agent.deleted_at),
         "liveness": core.get("liveness", "offline"),
+        "listener_last_seen_at": core.get("listener_last_seen_at"),
         "auto_level": agent.auto_level,
         "autoexec_enabled": agent.autoexec_enabled,
         "engine": agent.engine,
@@ -330,14 +383,14 @@ async def admin_agents(
     async with session_scope() as session:
         rows = list(
             (
-                await session.execute(select(AgentRow).order_by(AgentRow.id))
+                await session.execute(select(AgentRow).order_by(AgentRow.created_at, AgentRow.id))
             ).scalars()
         )
         if keyword:
             rows = [
                 a
                 for a in rows
-                if keyword in a.name.lower()
+                if keyword == str(a.id) or keyword in a.name.lower()
                 or keyword in (a.role or "").lower()
             ]
         core = await _agent_core(session, rows)
@@ -354,7 +407,7 @@ async def admin_agents(
 
 
 @router.get("/agents/{agent_id}")
-async def admin_agent_detail(admin: _AdminDep, agent_id: int):
+async def admin_agent_detail(admin: _AdminDep, agent_id: UUID):
     """详情：mandate + 唤醒策略 + 记忆规模；写操作（冻结/改授权）不在这一片。"""
     async with session_scope() as session:
         agent = await session.get(AgentRow, agent_id)
@@ -421,7 +474,7 @@ class AdminAgentBindingBody(BaseModel):
 
 @router.patch("/agents/{agent_id}")
 async def admin_update_agent_binding(
-    agent_id: int, body: AdminAgentBindingBody, admin: _AdminWriteDep
+    agent_id: UUID, body: AdminAgentBindingBody, admin: _AdminWriteDep
 ):
     """绑定 agent 的角色与打法；两列都没有外键，所以存在性每次写入时查一次。"""
     fields = body.model_fields_set
@@ -462,6 +515,180 @@ async def admin_update_agent_binding(
     )
 
 
+@router.get("/agents/{agent_id}/tools")
+async def admin_agent_tools(admin: _AdminDep, agent_id: UUID):
+    """这个 agent 的可见工具清单（item 274 片5）。
+
+    口径与 MCP `tools/list` 完全一致（`visible_tool_names` + 同一份有效能力），只是
+    这里把「没看见的」也列出来，并按原因分成两类给后台两栏展示：
+
+    - `locked`：owner 配置面（`strategy.config`）没开——后台的开关就是给这一栏用的；
+    - `hidden`：其它不可见（非交易角色的下单工具、缺 `strategy.*` 的策略工具），
+      属于角色配置问题，不在本页改。
+
+    不调 MCP 的 `/agent/me`：后台要的是「按库里当前状态算」，不是「按某个 apikey 算」。
+    """
+    # 延迟导入：mcp_server 模块会拉起全部工具模块，模块级导入会和 api 层成环。
+    from app.agent.api.mcp_server import registered_tools
+
+    async with session_scope() as session:
+        agent = await session.get(AgentRow, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        gate = await SqlRoleCatalog(session).role_gate(agent.role)
+        role = agent.role
+        raw_override = agent.capabilities_override
+        override = (
+            [str(item) for item in raw_override]
+            if isinstance(raw_override, list)
+            else None
+        )
+
+    role_capabilities = list(gate.capabilities) if gate is not None else ["*"]
+    trading_enabled = gate.trading_enabled if gate is not None else True
+    capabilities = effective_capabilities(tuple(role_capabilities), override)
+    tools = [_tool_item(tool) for tool in registered_tools()]
+    groups = split_tools(tools, list(capabilities), trading_enabled)
+    visible = groups["visible"]
+    locked = groups["locked"]
+    hidden = groups["hidden"]
+    return api_ok(
+        {
+            "agent_id": agent_id,
+            "role": role,
+            "trading_enabled": trading_enabled,
+            "role_capabilities": role_capabilities,
+            "capabilities": list(capabilities),
+            "capabilities_source": "agent" if override is not None else "role",
+            "capabilities_override": override,
+            "strategy_config_enabled": has_explicit_capability(
+                list(capabilities), CAP_STRATEGY_CONFIG
+            ),
+            "counts": {
+                "registered": len(tools),
+                "visible": len(visible),
+                "locked": len(locked),
+                "hidden": len(hidden),
+            },
+            "visible": visible,
+            "locked": locked,
+            "hidden": hidden,
+        }
+    )
+
+
+class AdminAgentCapabilitiesBody(BaseModel):
+    """整份能力集替换；`null` = 删除覆盖、回到跟随角色。
+
+    与 `PATCH /agents/{id}` 一样要求「显式传」：把 null 当默认值会让「漏传字段」
+    静默清掉一个 agent 的覆盖，这类事故比多一个 400 难查得多。
+    """
+
+    capabilities_override: list[str] | None = Field(
+        default=None, description="整份能力集；null = 跟随角色"
+    )
+
+
+@router.patch("/agents/{agent_id}/capabilities")
+async def admin_agent_capabilities(
+    agent_id: UUID, body: AdminAgentCapabilitiesBody, admin: _AdminWriteDep
+):
+    """只给**单个 agent** 覆盖能力（item 274 片5），不影响同角色的其它 agent。"""
+    if "capabilities_override" not in body.model_fields_set:
+        raise InvalidArgument(
+            "要显式传 capabilities_override；null 表示回到跟随角色",
+            code="agent.capabilities_required",
+        )
+    async with session_scope() as session:
+        change: CapabilitiesChange = await UpdateAgentCapabilities(
+            SqlAdminAgentRepository(session), SqlEventStore(session)
+        ).execute(agent_id, body.capabilities_override)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.agent.capabilities",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                result="success",
+                detail={
+                    "before": change.before,
+                    "after": change.after,
+                    "changed": change.changed,
+                },
+            ),
+        )
+    return api_ok(
+        {
+            "agent_id": change.agent_id,
+            "capabilities_override": change.after,
+            "changed": change.changed,
+        }
+    )
+
+
+@router.get("/agents/{agent_id}/subscriptions")
+async def admin_agent_subscriptions(admin: _AdminDep, agent_id: UUID):
+    """结构化订阅：唤醒策略的 on/where/priority/budget + 每个模式的来源与是否默认。
+
+    数据本来就在详情响应的 `wake_policy` 里；单独一条是为了给「订阅」tab 一个稳定契约
+    （详情页字段会随概览页演进，订阅页不该跟着改）。来源判定复用 `DescribeAgentPresets`，
+    与 owner 端 `GET /my/agents/{id}/subscription` 同一份口径。
+
+    `available_types` 与 owner 端同源（`shared.events.application.subscription`）——
+    58 个事件的中文名/说明/分组/origin/default 与 `covered_by` 由后端算，前端不再镜像拼，
+    否则「后端加了事件、前端没同步」会出现空窗（item 286-S2）。
+    """
+    async with session_scope() as session:
+        agent = await session.get(AgentRow, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        policy = await session.get(WakePolicy, agent_id)
+        role, playbook_id = agent.role, agent.playbook_id
+        on = [str(item) for item in (policy.subscribe_on or [])] if policy else []
+        where = dict(policy.subscribe_where or {}) if policy else {}
+        priority = int(policy.priority) if policy and policy.priority is not None else None
+        budget = dict(policy.budget or {}) if policy else {}
+        presets = await DescribeAgentPresets(SqlRoleCatalog(session)).execute(
+            role=role, playbook_id=playbook_id, on=on
+        )
+
+    sources = presets["sources"]
+    items = []
+    for pattern in on:
+        if pattern in sources.get("role", []):
+            source = "role"
+        elif pattern in sources.get("playbook", []):
+            source = "playbook"
+        else:
+            source = "manual"
+        items.append(
+            {
+                "pattern": pattern,
+                "source": source,
+                "default": pattern in DEFAULT_SUBSCRIPTIONS,
+            }
+        )
+    return api_ok(
+        {
+            "agent_id": agent_id,
+            "role": role,
+            "playbook_id": playbook_id,
+            "on": on,
+            "where": where,
+            "priority": priority,
+            "budget": budget,
+            "items": items,
+            "available_types": with_covered_by(available_event_types(), on),
+            "default_subscriptions": list(DEFAULT_SUBSCRIPTIONS),
+            "role_preset": presets["role_preset"],
+            "playbook_preset": presets["playbook_preset"],
+            "suggested_subscriptions": presets["suggested_subscriptions"],
+        }
+    )
+
+
 class AdminAgentStatusBody(BaseModel):
     """只认三个值；别的值 pydantic 直接 422，不落到状态机里。"""
 
@@ -470,7 +697,7 @@ class AdminAgentStatusBody(BaseModel):
 
 @router.patch("/agents/{agent_id}/status")
 async def admin_agent_status(
-    agent_id: int, body: AdminAgentStatusBody, admin: _FreezeDep
+    agent_id: UUID, body: AdminAgentStatusBody, admin: _FreezeDep
 ):
     """暂停 / 恢复 / 停用。停用是不可逆终态，再改一律 409 `agent.status_terminal`。"""
     async with session_scope() as session:
@@ -518,11 +745,13 @@ def _mandate_payload(mandate: Mandate) -> dict[str, float | int]:
 
 @router.patch("/agents/{agent_id}/mandate")
 async def admin_agent_mandate(
-    agent_id: int, body: AdminAgentMandateBody, admin: _MandateDep
+    agent_id: UUID, body: AdminAgentMandateBody, admin: _MandateDep
 ):
     """改 mandate（风控硬约束）与自动执行总开关：越界 422 `agent.mandate_invalid`，单票>总仓 422 `agent.mandate_inconsistent`。"""
     async with session_scope() as session:
-        change = await UpdateAgentMandate(SqlAdminAgentRepository(session)).execute(
+        change = await UpdateAgentMandate(
+            SqlAdminAgentRepository(session), SqlEventStore(session)
+        ).execute(
             agent_id,
             max_position_pct=body.max_position_pct,
             max_gross_pct=body.max_gross_pct,
@@ -572,7 +801,7 @@ def _apikey_payload(key: ApiKey) -> dict[str, Any]:
 
 
 @router.get("/agents/{agent_id}/apikeys")
-async def admin_agent_apikeys(admin: _AdminDep, agent_id: int):
+async def admin_agent_apikeys(admin: _AdminDep, agent_id: UUID):
     """该 agent principal 名下的全部 key（含已吊销/已过期），给后台看凭据状态。"""
     async with session_scope() as session:
         repo = SqlAdminAgentRepository(session)
@@ -585,7 +814,7 @@ async def admin_agent_apikeys(admin: _AdminDep, agent_id: int):
 
 @router.post("/agents/{agent_id}/apikeys/{key_id}/revoke")
 async def admin_revoke_agent_apikey(
-    agent_id: int, key_id: int, admin: _CredentialDep
+    agent_id: UUID, key_id: int, admin: _CredentialDep
 ):
     """吊销 apikey：只置 revoked + revoked_at，不删行（审计要留痕）；重复吊销幂等。"""
     async with session_scope() as session:
@@ -617,7 +846,7 @@ async def admin_revoke_agent_apikey(
 @router.get("/agents/{agent_id}/runs")
 async def admin_agent_runs(
     admin: _AdminDep,
-    agent_id: int,
+    agent_id: UUID,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=200),
 ):
@@ -639,12 +868,44 @@ async def admin_agent_runs(
                 )
             ).scalars()
         )
+        wake_ids = [
+            int(run.session_id.removeprefix("wake:"))
+            for run in rows
+            if run.session_id.startswith("wake:")
+            and run.session_id.removeprefix("wake:").isdigit()
+        ]
+        wake_event_types = {}
+        batch_counts: dict[str, dict[str, int]] = {}
+        if wake_ids:
+            counts = await session.execute(select(NewsBatchEvent.wake_id, NewsBatchEvent.outcome, func.count())
+                .join(WakeQueue, WakeQueue.id == NewsBatchEvent.wake_id)
+                .where(WakeQueue.agent_id == agent_id, WakeQueue.item_receipts.is_(True), WakeQueue.id.in_(wake_ids))
+                .group_by(NewsBatchEvent.wake_id, NewsBatchEvent.outcome))
+            for wake_id, outcome, count in counts:
+                batch_counts.setdefault(f"wake:{wake_id}", {})[outcome or "pending"] = count
+            wake_event_types = dict(
+                (
+                    await session.execute(
+                        select(WakeQueue.id, Event.type)
+                        .join(Event, Event.id == WakeQueue.event_id)
+                        .where(
+                            WakeQueue.agent_id == agent_id,
+                            WakeQueue.id.in_(wake_ids),
+                        )
+                    )
+                ).all()
+            )
     items = [
         {
             "id": r.id,
             "session_id": r.session_id,
+            "batch_outcomes": batch_counts.get(r.session_id),
+            "event_type": wake_event_types.get(
+                int(r.session_id.removeprefix("wake:"))
+            ) if r.session_id.startswith("wake:") and r.session_id.removeprefix("wake:").isdigit() else None,
             "state": r.state,
             "outcome": r.outcome,
+            "failure_reason": r.failure_reason,
             "origin": r.origin,
             "access": r.access,
             "token_used": int(r.token_used),
@@ -661,6 +922,7 @@ async def admin_agent_runs(
             "room_id": r.room_id,
             "started_at": _iso(r.started_at),
             "ended_at": _iso(r.ended_at),
+            "last_heartbeat_at": _iso(r.last_heartbeat_at),
         }
         for r in rows
     ]
@@ -673,7 +935,7 @@ async def admin_agent_runs(
 @router.get("/agents/{agent_id}/cost")
 async def admin_agent_cost(
     admin: _AdminDep,
-    agent_id: int,
+    agent_id: UUID,
     days: int = Query(7, ge=1, le=30),
 ):
     """成本视图（item 111 / S1）：某 agent 当日用量、三级上限、剩余额度、近 N 天曲线。
@@ -712,6 +974,15 @@ async def admin_agent_cost(
                         .filter(RunRecord.token_measured.is_(True))
                         .label("measured_runs"),
                         func.coalesce(func.sum(RunRecord.token_billed), 0).label("tokens"),
+                        *[
+                            func.coalesce(
+                                func.sum(getattr(RunRecord, field))
+                                .filter(RunRecord.token_measured.is_(True)), 0,
+                            ).label(field)
+                            for field in (
+                                "token_input", "token_output", "token_cache_read", "token_cache_write"
+                            )
+                        ],
                     )
                     .where(
                         RunRecord.agent_id == agent_id,
@@ -726,12 +997,19 @@ async def admin_agent_cost(
         policy.budget if policy is not None else None
     )
     billed = today.billed
+    usage_fields = ("token_input", "token_output", "token_cache_read", "token_cache_write")
+    today_usage = next(
+        ({field: int(getattr(row, field)) for field in usage_fields}
+         for row in series if row.day.date() == window_start.date()),
+        dict.fromkeys(usage_fields, 0),
+    )
     fact = {
         "agent_id": agent_id,
         "agent_name": agent.name,
         "day": window_start.date().isoformat(),
         "today": {
             **today.as_dict(),
+            **today_usage,
             "skipped_wakes": int(skipped_today or 0),
         },
         "limits": {
@@ -756,6 +1034,7 @@ async def admin_agent_cost(
                 "runs": int(row.runs),
                 "measured_runs": int(row.measured_runs),
                 "total_tokens": int(row.tokens),
+                **{field: int(getattr(row, field)) for field in usage_fields},
             }
             for row in series
         ],
@@ -781,7 +1060,7 @@ async def admin_cost_overview(
         agents = list(
             (
                 await session.execute(
-                    select(AgentRow).order_by(AgentRow.id).offset((page - 1) * page_size).limit(page_size)
+                    select(AgentRow).order_by(AgentRow.created_at, AgentRow.id).offset((page - 1) * page_size).limit(page_size)
                 )
             ).scalars()
         )
@@ -817,7 +1096,7 @@ async def admin_cost_overview(
                     .group_by(RunRecord.agent_id)
                 )
             ).all()
-            usage = {int(r.agent_id): r for r in rows}
+            usage = {r.agent_id: r for r in rows}
         policies = {
             p.agent_id: dict(p.budget)
             for p in (
@@ -857,7 +1136,7 @@ async def admin_cost_overview(
 @router.get("/agents/{agent_id}/memory")
 async def admin_agent_memory(
     admin: _AdminDep,
-    agent_id: int,
+    agent_id: UUID,
     limit: int = Query(20, ge=1, le=100),
 ):
     """记忆只读：立场 desk + 未完成议程 + 最近笔记 + 未结束计划。"""
@@ -953,7 +1232,7 @@ async def admin_agent_memory(
 @router.get("/agents/{agent_id}/audit")
 async def admin_agent_audit(
     admin: _AuditDep,
-    agent_id: int,
+    agent_id: UUID,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=200),
 ):
@@ -961,7 +1240,7 @@ async def admin_agent_audit(
     async with session_scope() as session:
         if await session.get(AgentRow, agent_id) is None:
             raise NotFound("agent 不存在", code="agent.not_found")
-        where = (AuditLog.subject_type == "agent") & (AuditLog.subject_id == str(agent_id))
+        where = audit_where(subject_type="agent", subject_id=str(agent_id))
         total = await session.scalar(select(func.count()).select_from(AuditLog).where(where))
         rows = list(
             (

@@ -1,0 +1,11 @@
+﻿{
+  "id": "5bafa9d8-23ac-4dbd-aa6a-9b6a69806fbb",
+  "ok": true,
+  "result": {
+    "result": "[{\"text\":\"S1 验证：网络暂不可用\\n\\n重试\",\"color\":\"rgb(239, 68, 68)\",\"retry\":true}]",
+    "origin": "http://127.0.0.1:5178/market/dragon-tiger"
+  },
+  "_meta": {
+    "runtimeId": "1c3bec69-8c44-4eb8-9a78-8307e966fb24"
+  }
+}

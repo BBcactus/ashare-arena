@@ -1,10 +1,11 @@
+import type { AgentId } from "@/lib/identity-ids";
 /**
  * 登录态相关的查询 hooks。
  * queryKey 约定：['user', resource]、['user', 'agents']。
  */
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { apiGet, apiPost, apiPut } from "@/lib/api";
+import { apiGet, apiPatch, apiPost, apiPut } from "@/lib/api";
 import type { ActivityFact } from "@/lib/agent-types";
 import { useAuthStore } from "@/lib/auth-storage";
 import type { PaginationMeta } from "@/lib/types";
@@ -17,6 +18,7 @@ import {
   fetchAgentEvents,
   fetchAgentHistory,
   fetchAgentMemory,
+  fetchAgentMemoryFiles,
   fetchAgentNotes,
   fetchConnect,
   fetchListenerStatus,
@@ -69,11 +71,11 @@ export function useMyAgents(
 }
 
 /** 删除预检：弹窗打开时才查，决定文案写「彻底移除」还是「保留历史」。 */
-export function useAgentDeletePreview(agentId: number | null, enabled = true) {
+export function useAgentDeletePreview(agentId: AgentId | null, enabled = true) {
   const token = useSession();
   return useQuery({
     queryKey: ["user", "agent", agentId, "delete-preview"],
-    queryFn: () => fetchAgentDeletePreview(agentId as number),
+    queryFn: () => fetchAgentDeletePreview(agentId!),
     enabled: Boolean(token) && agentId != null && enabled,
     retry: false,
     staleTime: 0,
@@ -81,11 +83,11 @@ export function useAgentDeletePreview(agentId: number | null, enabled = true) {
 }
 
 /** 单个 agent 的详情（含历史条数/最近时间）；别人的 id 后端返 404。 */
-export function useMyAgent(agentId: number | null) {
+export function useMyAgent(agentId: AgentId | null) {
   const token = useSession();
   return useQuery({
     queryKey: ["user", "agent", agentId],
-    queryFn: () => fetchMyAgent(agentId as number),
+    queryFn: () => fetchMyAgent(agentId!),
     enabled: Boolean(token) && agentId != null,
     retry: false,
     staleTime: 15_000,
@@ -93,11 +95,11 @@ export function useMyAgent(agentId: number | null) {
 }
 
 /** 历史时间线（运行账 + 事件，后端分页、时间倒序）。 */
-export function useAgentHistory(agentId: number | null, page = 1, pageSize = 20) {
+export function useAgentHistory(agentId: AgentId | null, page = 1, pageSize = 20) {
   const token = useSession();
   return useQuery({
     queryKey: ["user", "agent", agentId, "history", page, pageSize],
-    queryFn: () => fetchAgentHistory(agentId as number, page, pageSize),
+    queryFn: () => fetchAgentHistory(agentId!, page, pageSize),
     enabled: Boolean(token) && agentId != null,
     retry: false,
     staleTime: 15_000,
@@ -106,7 +108,7 @@ export function useAgentHistory(agentId: number | null, page = 1, pageSize = 20)
 
 /** 事件时间线：只留事件（下单成交、风控拦截、比赛状态…），可按 category 过滤。 */
 export function useAgentEvents(
-  agentId: number | null,
+  agentId: AgentId | null,
   page = 1,
   pageSize = 20,
   category?: string | null,
@@ -114,7 +116,7 @@ export function useAgentEvents(
   const token = useSession();
   return useQuery({
     queryKey: ["user", "agent", agentId, "events", page, pageSize, category ?? ""],
-    queryFn: () => fetchAgentEvents(agentId as number, page, pageSize, category),
+    queryFn: () => fetchAgentEvents(agentId!, page, pageSize, category),
     enabled: Boolean(token) && agentId != null,
     retry: false,
     staleTime: 15_000,
@@ -124,7 +126,7 @@ export function useAgentEvents(
 /** `/my/activity` 的响应：`/my/*` 家族的信封是 `data` 直接放 fact（不是 `ToolResult`）。 */
 export interface MyActivityFact extends ActivityFact {
   /** 当前筛选的 agent；`null` = 名下全部 agent */
-  agent_id: number | null;
+  agent_id: AgentId | null;
   pagination: PaginationMeta;
   /** 本页不是全部（后端聚合后的口径：`total` 是下界，见 `app/shared/kernel/pagination.py`） */
   truncated: boolean;
@@ -140,7 +142,7 @@ export interface MyActivityFact extends ActivityFact {
  * `enabled` 给页面控制——聊天页没打开活动面板时不用拉。
  */
 export function useMyActivity(
-  agentId: number | null = null,
+  agentId: AgentId | null = null,
   page = 1,
   pageSize = 50,
   enabled = true,
@@ -162,11 +164,11 @@ export function useMyActivity(
 }
 
 /** 行动：每轮唤醒的原因、耗时、结果，以及这一轮落库的产出。 */
-export function useAgentActions(agentId: number | null, page = 1, pageSize = 20) {
+export function useAgentActions(agentId: AgentId | null, page = 1, pageSize = 20) {
   const token = useSession();
   return useQuery({
     queryKey: ["user", "agent", agentId, "actions", page, pageSize],
-    queryFn: () => fetchAgentActions(agentId as number, page, pageSize),
+    queryFn: () => fetchAgentActions(agentId!, page, pageSize),
     enabled: Boolean(token) && agentId != null,
     retry: false,
     staleTime: 15_000,
@@ -174,11 +176,11 @@ export function useAgentActions(agentId: number | null, page = 1, pageSize = 20)
 }
 
 /** 日记：agent 写下的判断（`note`），时间倒序。 */
-export function useAgentNotes(agentId: number | null, page = 1, pageSize = 20) {
+export function useAgentNotes(agentId: AgentId | null, page = 1, pageSize = 20) {
   const token = useSession();
   return useQuery({
     queryKey: ["user", "agent", agentId, "notes", page, pageSize],
-    queryFn: () => fetchAgentNotes(agentId as number, page, pageSize),
+    queryFn: () => fetchAgentNotes(agentId!, page, pageSize),
     enabled: Boolean(token) && agentId != null,
     retry: false,
     staleTime: 15_000,
@@ -186,11 +188,22 @@ export function useAgentNotes(agentId: number | null, page = 1, pageSize = 20) {
 }
 
 /** 记忆快照：立场 + 未收尾计划 + 议程（未结在前、最近收尾在后）+ 笔记数。 */
-export function useAgentMemory(agentId: number | null) {
+export function useAgentMemory(agentId: AgentId | null) {
   const token = useSession();
   return useQuery({
     queryKey: ["user", "agent", agentId, "memory"],
-    queryFn: () => fetchAgentMemory(agentId as number),
+    queryFn: () => fetchAgentMemory(agentId!),
+    enabled: Boolean(token) && agentId != null,
+    retry: false,
+    staleTime: 15_000,
+  });
+}
+
+export function useAgentMemoryFiles(agentId: AgentId | null) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "memory", "files"],
+    queryFn: () => fetchAgentMemoryFiles(agentId!),
     enabled: Boolean(token) && agentId != null,
     retry: false,
     staleTime: 15_000,
@@ -201,7 +214,7 @@ export function useAgentMemory(agentId: number | null) {
  * owner 兜底收尾议程：agent 自己该在 `agenda_done` 里收尾，忘了就由人补上。
  * 成功后刷新记忆快照（议程从「未结」挪到「已收尾」，带结论）。
  */
-export function useCloseAgentAgenda(agentId: number) {
+export function useCloseAgentAgenda(agentId: AgentId) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({
@@ -223,14 +236,14 @@ export function useCloseAgentAgenda(agentId: number) {
  * 启停用：乐观改所有已缓存页里的 `status`，失败整页回滚再抛给调用方。
  * 暂停不是删除——持仓、凭据、记忆都不动，只是不再被唤醒。
  */
-export function useSetAgentStatus(agentId?: number | null) {
+export function useSetAgentStatus(agentId?: AgentId | null) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({
       agentId,
       status,
     }: {
-      agentId: number;
+      agentId: AgentId;
       status: "active" | "paused";
     }) => setMyAgentStatus(agentId, status),
     onMutate: async ({ agentId, status }) => {
@@ -275,20 +288,20 @@ export function useCreateMyAgent() {
   });
 }
 
-export function useAgentConnect(agentId: number | null) {
+export function useAgentConnect(agentId: AgentId | null) {
   return useQuery({
     queryKey: ["user", "connect", agentId],
-    queryFn: () => fetchConnect(agentId as number),
+    queryFn: () => fetchConnect(agentId!),
     enabled: agentId != null,
     staleTime: 60_000,
   });
 }
 
 /** listener 心跳 30s 一次，查询跟着 30s 刷一次；拿不到 apikey 是常态，不重试也不报红。 */
-export function useListenerStatus(agentId: number | null) {
+export function useListenerStatus(agentId: AgentId | null) {
   return useQuery({
     queryKey: ["user", "listener-status", agentId],
-    queryFn: () => fetchListenerStatus(agentId as number),
+    queryFn: () => fetchListenerStatus(agentId!),
     enabled: agentId != null,
     staleTime: 15_000,
     refetchInterval: 30_000,
@@ -314,7 +327,7 @@ export function useUpdateMyAgent() {
       agentId,
       input,
     }: {
-      agentId: number;
+      agentId: AgentId;
       input: UpdateMyAgentInput;
     }) => updateMyAgent(agentId, input),
     onSuccess: (_data, { agentId }) => {
@@ -337,7 +350,7 @@ export function useUpdateMyAgent() {
 export function useUnbindMyAgent() {
   const invalidate = useInvalidateAgents();
   return useMutation({
-    mutationFn: (agentId: number) => unbindMyAgent(agentId),
+    mutationFn: (agentId: AgentId) => unbindMyAgent(agentId),
     onSuccess: invalidate,
   });
 }
@@ -346,41 +359,41 @@ export function useUnbindMyAgent() {
 export function useDeleteMyAgent() {
   const invalidate = useInvalidateAgents();
   return useMutation({
-    mutationFn: (agentId: number) => deleteMyAgent(agentId),
+    mutationFn: (agentId: AgentId) => deleteMyAgent(agentId),
     onSuccess: invalidate,
   });
 }
 
-export function useIssuePairingCode(agentId: number | null) {
+export function useIssuePairingCode(agentId: AgentId | null) {
   const invalidate = useInvalidateAgents();
   return useMutation({
     mutationFn: (options?: { engine?: AgentEngine; client?: string }) =>
-      issuePairingCode(agentId as number, 24, options),
+      issuePairingCode(agentId!, 24, options),
     onSuccess: invalidate,
   });
 }
 
-export function useMyKeys(agentId: number | null) {
+export function useMyKeys(agentId: AgentId | null) {
   return useQuery({
     queryKey: ["user", "apikeys", agentId],
-    queryFn: () => fetchMyKeys(agentId as number),
+    queryFn: () => fetchMyKeys(agentId!),
     enabled: agentId != null,
     staleTime: 30_000,
   });
 }
 
-export function useIssueMyKey(agentId: number | null) {
+export function useIssueMyKey(agentId: AgentId | null) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (options?: { name?: string; client?: string }) =>
-      issueMyKey(agentId as number, options),
+      issueMyKey(agentId!, options),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["user", "apikeys"] });
     },
   });
 }
 
-export function useRevokeMyKey(agentId: number | null) {
+export function useRevokeMyKey(agentId: AgentId | null) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (keyId: number) => revokeMyKey(keyId),
@@ -398,17 +411,47 @@ export function useMarkDmRead() {
       agentId,
       lastReadId,
     }: {
-      agentId: number;
+      agentId: AgentId;
       lastReadId: number;
     }) => {
       const data = await apiPost<{
-        fact: { agent_id: number; last_read_id: number; unread: number };
+        fact: { agent_id: AgentId; last_read_id: number; unread: number };
       }>(`/agent/inbox/${agentId}/read`, { last_read_id: lastReadId });
       return data.fact;
     },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["agent", "inbox"] });
     },
+  });
+}
+
+export interface MyAgentTool {
+  name: string;
+  description: string;
+  capability: string;
+  visible: boolean;
+}
+
+export interface MyAgentTools {
+  agent_id: AgentId;
+  role: string;
+  trading_enabled: boolean;
+  capabilities: string[];
+  capabilities_source: "agent" | "role";
+  strategy_config_granted: boolean;
+  counts: { registered: number; visible: number; hidden: number };
+  tools: MyAgentTool[];
+}
+
+/** 属主只读工具清单；可见性由后端判定，本页不提供能力写入口。 */
+export function useMyAgentTools(agentId: AgentId | null) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "tools"],
+    queryFn: () => apiGet<MyAgentTools>(`/my/agents/${agentId}/tools`),
+    enabled: Boolean(token) && agentId != null,
+    retry: false,
+    staleTime: 15_000,
   });
 }
 
@@ -419,6 +462,13 @@ export interface SubscriptionEventType {
   description: string;
   severity: number;
   group: string;
+  /** 事件产生方，来源于后端事件目录。 */
+  origin?: string;
+  /** 是否默认订阅。 */
+  default?: boolean;
+  /** 实际匹配本事件的订阅 pattern；null/缺失表示未订阅。 */
+  covered_by?: string[] | string | null;
+  required?: boolean;
 }
 
 /** `wake_policy.budget`：两个日上限、静默时段、合并窗口；其余键原样保留。 */
@@ -427,6 +477,8 @@ export interface SubscriptionBudget {
   max_tokens_per_day?: number;
   quiet_hours?: [number, number];
   coalesce_ms?: number;
+  cooldown_seconds_by_type?: Record<string, number>;
+  market_feed?: { minutes: number; modules: string[] };
   [key: string]: unknown;
 }
 
@@ -438,7 +490,7 @@ export interface SubscriptionSources {
 }
 
 export interface AgentSubscription {
-  agent_id: number;
+  agent_id: AgentId;
   /** 没建过策略行时为 false（此时 on 为空，第一次保存必须带上 on）。 */
   has_policy: boolean;
   on: string[];
@@ -446,6 +498,9 @@ export interface AgentSubscription {
   priority: number;
   budget: SubscriptionBudget;
   available_types: SubscriptionEventType[];
+  default_cooldown_seconds: Record<string, number>;
+  news_interval_seconds: number;
+  effective_max_wakes_per_day: number;
   /** 当前角色与打法带出的预设（含未采纳的），后端按 agent 现绑定的角色算。 */
   role?: string;
   role_preset?: string[];
@@ -463,35 +518,86 @@ export interface SubscriptionUpdateInput {
   budget: Record<string, unknown>;
 }
 
-export function fetchAgentSubscription(agentId: number) {
+export function fetchAgentSubscription(agentId: AgentId) {
   return apiGet<AgentSubscription>(`/my/agents/${agentId}/subscription`);
 }
 
 export function updateAgentSubscription(
-  agentId: number,
+  agentId: AgentId,
   input: SubscriptionUpdateInput,
 ) {
   return apiPut<AgentSubscription>(`/my/agents/${agentId}/subscription`, input);
 }
 
 /** 一个 agent 的订阅；agent 属于别人时后端返 404。 */
-export function useAgentSubscription(agentId: number | null) {
+export function useAgentSubscription(agentId: AgentId | null) {
   const token = useSession();
   return useQuery({
     queryKey: ["user", "agent", agentId, "subscription"],
-    queryFn: () => fetchAgentSubscription(agentId as number),
+    queryFn: () => fetchAgentSubscription(agentId!),
     enabled: Boolean(token) && agentId != null,
     retry: false,
     staleTime: 15_000,
   });
 }
 
+export type DeliveryFilter = "all" | "queued" | "skipped";
+
+export function useUpdateDailyWakeLimit(agentId: AgentId) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (limit: number) => apiPatch<AgentSubscription>(
+      `/my/agents/${agentId}/subscription/budget`, { max_wakes_per_day: limit },
+    ),
+    onSuccess: (data) => qc.setQueryData(["user", "agent", agentId, "subscription"], data),
+  });
+}
+
+export interface SubscriptionDelivery {
+  event_id: number;
+  title: string;
+  summary: string;
+  as_of: string;
+  created_at: string;
+  payload: Record<string, unknown>;
+  wake_id: number | null;
+  wake_status: string | null;
+  queued_at: string | null;
+  claimed_at: string | null;
+  skip_reason: string | null;
+  news_batch_size: number;
+  event_receipt?: { outcome: string; summary: string } | null;
+  run_after: string | null;
+}
+
+export function useSubscriptionDeliveries(agentId: AgentId, type: string, delivery: DeliveryFilter) {
+  return useInfiniteQuery({
+    queryKey: ["user", "agent", agentId, "subscription-events", type, delivery],
+    initialPageParam: null as number | null,
+    queryFn: ({ pageParam }) => apiGet<{ items: SubscriptionDelivery[]; next_before_id: number | null }>(
+      `/my/agents/${agentId}/subscription/types/${encodeURIComponent(type)}/events`, { before_id: pageParam, delivery },
+    ),
+    getNextPageParam: (last) => last.next_before_id ?? undefined,
+  });
+}
+
+export function useUpdateSubscriptionType(agentId: AgentId, type: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { subscribed: boolean; cooldown_seconds: number | null; market_feed?: { minutes: number; modules: string[] } }) =>
+      apiPut<AgentSubscription>(`/my/agents/${agentId}/subscription/types/${encodeURIComponent(type)}`, input),
+    onSuccess: (data) => {
+      qc.setQueryData(["user", "agent", agentId, "subscription"], data);
+    },
+  });
+}
+
 /** 整条替换：后端 upsert 后把返回值写回缓存，页面不用再拉一次。 */
-export function useUpdateAgentSubscription(agentId: number | null) {
+export function useUpdateAgentSubscription(agentId: AgentId | null) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (input: SubscriptionUpdateInput) =>
-      updateAgentSubscription(agentId as number, input),
+      updateAgentSubscription(agentId!, input),
     onSuccess: (data) => {
       qc.setQueryData(["user", "agent", agentId, "subscription"], data);
       void qc.invalidateQueries({ queryKey: ["user", "agents"] });
@@ -512,9 +618,9 @@ export type AgentTaskBox = "sent" | "received";
 
 export interface AgentTaskItem {
   id: number;
-  from_agent_id: number;
+  from_agent_id: AgentId;
   from_agent_name: string | null;
-  to_agent_id: number;
+  to_agent_id: AgentId;
   to_agent_name: string | null;
   title: string;
   brief: string;
@@ -529,22 +635,22 @@ export interface AgentTaskItem {
 }
 
 export interface AgentTaskBoard {
-  agent_id: number;
+  agent_id: AgentId;
   box: AgentTaskBox;
   count: number;
   items: AgentTaskItem[];
 }
 
-export function fetchAgentTasks(agentId: number, box: AgentTaskBox) {
+export function fetchAgentTasks(agentId: AgentId, box: AgentTaskBox) {
   return apiGet<AgentTaskBoard>(`/my/agents/${agentId}/tasks`, { box });
 }
 
 /** owner 视角的任务板；agent 属于别人时后端返 404。 */
-export function useAgentTasks(agentId: number | null, box: AgentTaskBox) {
+export function useAgentTasks(agentId: AgentId | null, box: AgentTaskBox) {
   const token = useSession();
   return useQuery({
     queryKey: ["user", "agent", agentId, "tasks", box],
-    queryFn: () => fetchAgentTasks(agentId as number, box),
+    queryFn: () => fetchAgentTasks(agentId!, box),
     enabled: Boolean(token) && agentId != null,
     retry: false,
     staleTime: 15_000,

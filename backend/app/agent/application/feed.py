@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 from app.agent.application.activity import category_filter, event_item
 from app.agent.application.history import EVIDENCE as HISTORY_EVIDENCE
@@ -74,7 +75,7 @@ class ListAgentEvents:
 
     async def execute(
         self,
-        agent_id: int,
+        agent_id: UUID,
         *,
         page: int = 1,
         page_size: int = DEFAULT_PAGE_SIZE,
@@ -110,7 +111,7 @@ class ListAgentActions:
     actions: AgentActionPort
 
     async def execute(
-        self, agent_id: int, *, page: int = 1, page_size: int = DEFAULT_PAGE_SIZE
+        self, agent_id: UUID, *, page: int = 1, page_size: int = DEFAULT_PAGE_SIZE
     ) -> ToolResult:
         safe_page, safe_size = clamp(page, page_size)
         entries, total = await self.actions.page_actions(
@@ -146,7 +147,7 @@ class ListAgentNotes:
     agents: AgentRepositoryPort
 
     async def execute(
-        self, agent_id: int, *, page: int = 1, page_size: int = DEFAULT_PAGE_SIZE
+        self, agent_id: UUID, *, page: int = 1, page_size: int = DEFAULT_PAGE_SIZE
     ) -> ToolResult:
         safe_page, safe_size = clamp(page, page_size)
         notes, total = await self.agents.page_notes(
@@ -172,13 +173,16 @@ class GetAgentMemory:
 
     完成时间说明：`agenda_item` 没有 `done_at` 列（本片不加迁移），所以 `completed_at`
     取收尾时挂的结论 note 的 `created_at`；没写结论的 done 议程 `completed_at` 为 `None`。
+
+    计数说明：`agenda` 列表按 `MEMORY_AGENDA_LIMIT` 截断（done 由仓储按收尾时间倒排），
+    `agenda_totals` 是独立 `count(*)` 的全量数——前端「已收尾」用它，不要拿列表长度当总数。
     """
 
     agents: AgentRepositoryPort
     #: 有 events 才把状态变更关联到唤醒轮次（执行过程）；没有只给 session_id
     events: EventStorePort | None = None
 
-    async def execute(self, agent_id: int) -> ToolResult:
+    async def execute(self, agent_id: UUID) -> ToolResult:
         # 没建过 desk 的 agent 也要能看（复用 GetDesk 的空 desk 口径，不在这里再定一份）
         desk = await GetDesk(self.agents).execute(agent_id)
         plans = await self.agents.list_plans(
@@ -195,6 +199,11 @@ class GetAgentMemory:
         )
         done_agenda = await self.agents.list_agenda(
             agent_id=agent_id, status=AgendaStatus.DONE, limit=MEMORY_AGENDA_LIMIT
+        )
+        # 计数走独立 count(*)：列表被 MEMORY_AGENDA_LIMIT 截断，长度不是总数
+        open_total = await self.agents.count_pending_agenda(agent_id)
+        closed_total = await self.agents.count_agenda(
+            agent_id=agent_id, status=AgendaStatus.DONE
         )
         agenda_notes: dict[int, Any] = {}
         for item in done_agenda:
@@ -263,6 +272,10 @@ class GetAgentMemory:
                 {
                     "plan_id": plan.plan_id,
                     "thesis": plan.thesis,
+                    "evidence": plan.evidence,
+                    "sizing": plan.sizing,
+                    "stop": plan.stop,
+                    "invalidations": plan.invalidations,
                     "status": plan.status,
                     "expiry": to_beijing_iso(plan.expiry) if plan.expiry else None,
                     "triggers": plan.triggers,
@@ -271,6 +284,7 @@ class GetAgentMemory:
                 for plan in open_plans
             ],
             "agenda": agenda,
+            "agenda_totals": {"open": open_total, "closed": closed_total},
             "notes": {"count": note_count},
         }
         return ok(fact, evidence=EVIDENCE_MEMORY, as_of=now_cn())

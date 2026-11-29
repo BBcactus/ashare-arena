@@ -5,9 +5,9 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from datetime import date, datetime
 from typing import Annotated, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -35,14 +35,26 @@ from app.agent.application.chat import (
     SendDirective,
 )
 from app.agent.application.content_guard import ensure_plain_text
+from app.agent.application.memory_files import ListMemoryFiles, WriteMemoryFile
+from app.agent.application.outputs import (
+    DEFAULT_OUTPUT_LIMIT,
+    MAX_OUTPUT_LIMIT,
+    DeleteOutput,
+    ListOutputs,
+    ReadOutput,
+    WriteOutput,
+)
 from app.agent.application.prompt_report import ReportPrompt
+from app.agent.application.prompt_snapshot import issue_prompt, record_delivery
 from app.agent.application.turns import (
+    WEB_EGRESS_NOTE,
     AppendTurnEvents,
     GetCliSession,
     GetTurnCancel,
     ListTurnEvents,
     RequestTurnCancel,
     SetCliSession,
+    web_egress_calls,
 )
 from app.agent.application.wake import CreateSelfTrigger, ExpirePlans, ScheduleWake
 from app.agent.application.watchlist import (
@@ -64,6 +76,7 @@ from app.agent.application.workspace import (
     UpdatePlan,
     WriteNote,
 )
+from app.agent.domain.memory_files import MAX_MEMORY_PATH_CHARS
 from app.agent.domain.models import (
     AgendaKind,
     AgendaStatus,
@@ -72,13 +85,16 @@ from app.agent.domain.models import (
     RecallActor,
     WatchSource,
 )
+from app.agent.domain.outputs import MAX_OUTPUT_TITLE_CHARS, OUTPUT_KINDS, OUTPUT_VISIBILITIES
+from app.agent.infrastructure.output_store import OutputFileStore
 from app.agent.infrastructure.prompt_repository import SqlPromptStore
 from app.agent.infrastructure.room_repository import SqlRoomRepository
 from app.agent.infrastructure.sql_repository import (
     SqlAgentRepository,
     SqlConversationRepository,
 )
-from app.identity.api.deps import AgentIdentityDep, UserDep
+from app.agent.infrastructure.watch_quotes import MarketWatchQuoteAdapter
+from app.identity.api.deps import AgentIdentityDep, AgentScope, AgentScopeDep, UserDep
 from app.identity.application.users import ListMyAgents
 from app.identity.domain.models import AgentIdentity
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
@@ -89,9 +105,12 @@ from app.shared.events.infrastructure.access import SESSION_HEADER
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import InvalidArgument, NotFound
+from app.shared.kernel.errors import Conflict, DomainError, InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import ok as _tool_ok
+from app.shared.kernel.schemas import AwareDateTime
+from app.shared.kernel.trace import get_trace_id
+from app.shared.kernel.uuid_values import json_dumps
 
 _SSE_NL = chr(10)
 
@@ -107,6 +126,12 @@ def ok(fact=None, **kwargs) -> dict:
     return api_ok(_tool_ok(fact, **kwargs).to_dict())
 
 
+def _require_own_agent(identity: AgentIdentity, agent_id: UUID) -> None:
+    """路径里的 `agent_id` 必须就是凭据对应的 agent；越权一律 404（不泄露存在性）。"""
+    if identity.agent.id != agent_id:
+        raise NotFound("agent 不存在", code="agent.not_found")
+
+
 class DeskBody(BaseModel):
     thesis: str | None = Field(None, max_length=2000)
     watchlist: list[str] | None = None
@@ -118,7 +143,9 @@ class DeskBody(BaseModel):
 class AgendaBody(BaseModel):
     kind: AgendaKind = AgendaKind.PLAN
     question: str = Field(..., min_length=1, max_length=500)
-    due_at: datetime
+    #: naive 按上海墙上时间补时区（`AwareDateTime`）：agent 常忘带 `+08:00`，
+    #: 原样透传会让 `due_at <= now` 抛 TypeError 变成 500。
+    due_at: AwareDateTime
     priority: int = Field(2, ge=0, le=2)
 
 
@@ -167,7 +194,8 @@ class PlanPatch(BaseModel):
 
 
 class ScheduleWakeBody(BaseModel):
-    due_at: datetime
+    #: 同 `AgendaBody.due_at`：naive 按上海墙上时间补时区。
+    due_at: AwareDateTime
     reason: str = Field(..., min_length=1, max_length=500)
     kind: AgendaKind = AgendaKind.PLAN
     priority: int = Field(2, ge=0, le=2)
@@ -212,6 +240,10 @@ class PromptReportBody(BaseModel):
         "acp_session_new", "cli_flag", "inline", "reused"
     ] | None = None
     system_chars: int | None = Field(None, ge=0)
+    #: 本轮**实际使用**的 CLI 会话 id（item 243 S1b）。**可空**：inline / 起进程就
+    #: 失败时真的没有会话；老 listener 也不传——落 NULL，读侧显示「未分组」，
+    #: 不拿 8 位 prefix 编一个（那个前缀只够定位、不够分组）。
+    context_session_id: str | None = Field(None, max_length=200)
 
 
 class ChatAttachmentBody(BaseModel):
@@ -318,10 +350,16 @@ async def list_agenda(
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ):
     async with session_scope() as session:
-        items = await ListAgenda(SqlAgentRepository(session)).execute(
+        repo = SqlAgentRepository(session)
+        items = await ListAgenda(repo).execute(
             agent_id=identity.agent.id, status=status, limit=limit
         )
-    return ok(fact={"items": items, "count": len(items)}, evidence="agenda_item 表")
+        # total 是独立的 count(*)：count 只是这一页的条数，别当总数用
+        total = await repo.count_agenda(agent_id=identity.agent.id, status=status)
+    return ok(
+        fact={"items": items, "count": len(items), "total": total},
+        evidence="agenda_item 表",
+    )
 
 
 @router.post("/agenda")
@@ -623,6 +661,47 @@ async def self_trigger(body: SelfTriggerBody, identity: AgentIdentityDep):
     return ok(fact=fact, evidence="event 表已追加（agent.self_trigger）")
 
 
+class PromptInputs(BaseModel):
+    owner_notes: str = Field("", max_length=131072)
+    candidate_record: str = Field("", max_length=1024)
+    rotation_reason: str = Field("", max_length=256)
+    handoff_limit: int = Field(8, ge=0, le=50)
+    last_notes_hash: str = Field("", max_length=64)
+    candidate_key: str = Field("", max_length=64)
+    event_cursor: int | None = Field(None, ge=0)
+    memory_enabled: bool = True
+    memory_notices: list[Annotated[str, Field(max_length=512)]] = Field(default_factory=list, max_length=32)
+
+
+@router.post("/agent/runs/{run_id}/prompt")
+async def run_prompt(run_id: int, body: PromptInputs, identity: AgentIdentityDep):
+    async with session_scope() as session:
+        snapshot = await issue_prompt(session, identity, run_id, **body.model_dump())
+    return api_ok(snapshot)
+
+
+class PromptDelivery(BaseModel):
+    snapshot_id: UUID
+    variant: Literal["full", "resume"]
+    attempt: int = Field(ge=0, le=32767)
+    transport: Literal["cli", "acp"]
+    cli: str = Field(max_length=64)
+    listener_version: str = Field(max_length=32)
+    system_channel: Literal["inline", "cli_flag", "acp_session_new", "reused"] | None = None
+    outcome: Literal["completed", "failed", "timeout", "cancelled", "token_cutoff"]
+    context_session_id: str | None = Field(None, max_length=200)
+    session: dict = Field(default_factory=dict)
+
+
+@router.post("/agent/runs/{run_id}/prompt/delivery")
+async def prompt_delivery(run_id: int, body: PromptDelivery, identity: AgentIdentityDep):
+    async with session_scope() as session:
+        report = await record_delivery(
+            session, identity, run_id, session_info=body.session, **body.model_dump(exclude={"session"})
+        )
+    return api_ok(report)
+
+
 @router.post("/agent/prompts")
 async def report_prompt(body: PromptReportBody, identity: AgentIdentityDep):
     """prompt 审计上报（listener 调用）。
@@ -881,7 +960,7 @@ def stream_chat_messages(
                     changed.append(payload)
             if changed:
                 idle = 0
-                payload = json.dumps(changed, ensure_ascii=False)
+                payload = json_dumps(changed)
                 yield f"event: messages{_SSE_NL}data: {payload}{_SSE_NL}{_SSE_NL}"
             else:
                 idle += 1
@@ -937,7 +1016,7 @@ async def list_watchlist(
 @router.get("/my/watchlist")
 async def my_watchlist(
     user: UserDep,
-    agent_id: Annotated[int | None, Query()] = None,
+    agent_id: Annotated[UUID | None, Query()] = None,
     source: Annotated[WatchSource | None, Query()] = None,
 ):
     """用户作用域：当前用户名下全部 agent 的自选，每条带 `agent_id`/`agent_name`。
@@ -959,9 +1038,13 @@ async def my_watchlist(
 
 
 @router.post("/watchlist")
-async def add_watchlist(body: WatchBody, identity: AgentIdentityDep):
+async def add_watchlist(body: WatchBody, request: Request, identity: AgentIdentityDep):
+    # 创建时快照行情：此时拿不到也能建 watch，只是三字段为 None
+    quotes = MarketWatchQuoteAdapter(request.app.state.marketdata.quote_port)
     async with session_scope() as session:
-        fact = await AddWatch(SqlAgentRepository(session)).execute(
+        fact = await AddWatch(
+            SqlAgentRepository(session), quotes, SqlEventStore(session)
+        ).execute(
             agent_id=identity.agent.id,
             code=body.code,
             name=body.name,
@@ -999,7 +1082,9 @@ async def remove_watchlist(
     source: Annotated[WatchSource | None, Query()] = None,
 ):
     async with session_scope() as session:
-        fact = await RemoveWatch(SqlAgentRepository(session)).execute(
+        fact = await RemoveWatch(
+            SqlAgentRepository(session), SqlEventStore(session)
+        ).execute(
             agent_id=identity.agent.id, code=code, source=source
         )
         await audit_record(
@@ -1016,6 +1101,266 @@ async def remove_watchlist(
         )
         await session.commit()
     return ok(fact=fact, evidence="watch_item 已删除")
+
+
+# ----------------------------------------------------------- memory files
+#
+# 本地文件为准、服务端存快照（`docs/agent-memory.md` §3）。listener 唤醒时 GET 清单
+# 按 version 下发，轮末 POST 带 `base_version` 上传；对不上就 409，调用方把服务端
+# 版本另存成 `*.server.md`，本地版本保留——两边都不自动覆盖。
+
+
+class MemoryFileBody(BaseModel):
+    #: `AGENTS.md` / `SOUL.md` / `MEMORY.md` 或 `memory/**/*.md`。
+    path: str = Field(..., min_length=1, max_length=MAX_MEMORY_PATH_CHARS)
+    content: str = Field(..., description="文件全文（UTF-8；单文件 ≤256KB、总量 ≤2MB）")
+    #: 本地这份内容基于的服务端版本；0 = 本地新建/首次上传。
+    base_version: int = Field(0, ge=0)
+
+
+@router.get("/agents/{agent_id}/memory/files")
+async def list_memory_files(agent_id: UUID, identity: AgentIdentityDep):
+    _require_own_agent(identity, agent_id)
+    async with session_scope() as session:
+        fact = await ListMemoryFiles(SqlAgentRepository(session)).execute(agent_id)
+    return ok(fact=fact, evidence="agent_memory_file（服务端快照；正文以本地文件为准）")
+
+
+@router.post("/agents/{agent_id}/memory/files")
+async def write_memory_file(
+    body: MemoryFileBody, agent_id: UUID, identity: AgentIdentityDep
+):
+    _require_own_agent(identity, agent_id)
+    async with session_scope() as session:
+        try:
+            fact = await WriteMemoryFile(SqlAgentRepository(session)).execute(
+                agent_id=agent_id,
+                path=body.path,
+                content=body.content,
+                base_version=body.base_version,
+            )
+        except Conflict as exc:
+            current = exc.detail.get("current") or {}
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="agent",
+                    actor_id=str(identity.agent.id),
+                    action="memory.write",
+                    subject_type="agent_memory_file",
+                    subject_id=body.path,
+                    result="rejected",
+                    detail={
+                        "path": body.path,
+                        "base_version": body.base_version,
+                        "current_version": current.get("version"),
+                    },
+                ),
+            )
+            await session.commit()
+            raise
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="memory.write",
+                subject_type="agent_memory_file",
+                subject_id=body.path,
+                result="success",
+                detail={
+                    "path": fact["path"],
+                    "base_version": body.base_version,
+                    "version": fact["version"],
+                    "size": fact["size"],
+                    "changed": fact["changed"],
+                },
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="agent_memory_file 已快照（本地文件未受影响）")
+
+
+# -------------------------------------------------------------- outputs
+#
+# agent 产出（日记 / 计划复盘 / 日复盘 / 深度研究 / 笔记，`docs/design/agent-capabilities.md`
+# §3.7）。workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里是**索引 + 正文快照**。
+# 两条通道共用同一批路由：apikey（agent 自己）与用户 JWT（owner）——可见性权限不同
+# （agent 不能设 room，research 分享需 owner 确认），由 `WriteOutput` 的 `actor` 判定。
+
+
+class OutputWriteBody(BaseModel):
+    #: `diary | plan_review | daily_review | research | note`（domain 层校验）。
+    kind: Literal["diary", "plan_review", "daily_review", "research", "note"]
+    title: str = Field(..., min_length=1, max_length=MAX_OUTPUT_TITLE_CHARS)
+    #: 正文（UTF-8）。≤256KB 存库；更大的落 `data/outputs/<agent_id>/<id>/content.md`。
+    content: str = Field(..., description="产出全文（markdown，服务端按 UTF-8 计字节）")
+    #: workdir 相对路径 `outputs/<kind>/<date>-<slug>.md`；给了就按它推 slug。
+    path: str | None = Field(None, description="workdir 相对路径，形如 outputs/diary/2026-11-26-盘后复盘.md")
+    #: 服务端索引键；path 与 slug 至少给一个。
+    slug: str | None = Field(None, description="URL 索引键；不能是纯数字")
+    #: `private | owner | room`；缺省新建 private、更新沿用现有。room 只有 owner 能设。
+    visibility: Literal["private", "owner", "room"] | None = None
+    room_id: int | None = Field(None, description="visibility=room 时的房间 id")
+    #: 内容对应的市场时点；缺省为写入时刻（服务端时间）。
+    as_of: AwareDateTime | None = None
+    trace_id: str | None = None
+    #: owner 把 research 设为 owner/room 时必须显式确认（第三方版权）。
+    confirm_share: bool = False
+
+
+def _output_actor(scope: AgentScope) -> tuple[str, str]:
+    """审计用 `(actor_type, actor_id)`：agent 通道记 agent id，JWT 通道记用户 id。"""
+    if scope.actor == "owner":
+        return "owner", str(scope.user_id or "")
+    return "agent", str(scope.agent_id)
+
+
+@router.get("/agents/{agent_id}/outputs")
+async def list_agent_outputs(
+    scope: AgentScopeDep,
+    kind: Annotated[str | None, Query(description="按产出类型过滤")] = None,
+    since: Annotated[AwareDateTime | None, Query(description="只要 as_of >= since 的")] = None,
+    q: Annotated[str | None, Query(description="标题/正文关键词")] = None,
+    limit: Annotated[int, Query(ge=1, le=MAX_OUTPUT_LIMIT)] = DEFAULT_OUTPUT_LIMIT,
+):
+    """产出列表（不含正文，带 160 字摘要）。"""
+    if kind is not None and kind not in OUTPUT_KINDS:
+        raise InvalidArgument(
+            f"kind 只能是 {'/'.join(OUTPUT_KINDS)}", code="output.invalid_kind"
+        )
+    async with session_scope() as session:
+        fact = await ListOutputs(SqlAgentRepository(session)).execute(
+            agent_id=scope.agent_id, kind=kind, since=since, q=q, limit=limit
+        )
+    return ok(
+        fact=fact,
+        gap="q 只搜标题与行内正文；>256KB 的产出只按标题命中" if q else None,
+        evidence="agent_output 表（按 as_of 倒序；软删除的不返回）",
+    )
+
+
+@router.get("/agents/{agent_id}/outputs/{slug}")
+async def read_agent_output(scope: AgentScopeDep, slug: str):
+    """产出详情（带正文）。`slug` 是纯数字时按 `id` 取（MCP `output_read(id|slug)`）。"""
+    async with session_scope() as session:
+        fact = await ReadOutput(
+            SqlAgentRepository(session), OutputFileStore()
+        ).execute(agent_id=scope.agent_id, ref=slug)
+    return ok(fact=fact, evidence="agent_output 表 + 盘上大正文（>256KB）")
+
+
+@router.post("/agents/{agent_id}/outputs")
+async def write_agent_output(scope: AgentScopeDep, body: OutputWriteBody):
+    """写入产出（按 `(agent_id, slug)` upsert）。agent 通道也走这里。"""
+    if body.visibility is not None and body.visibility not in OUTPUT_VISIBILITIES:
+        raise InvalidArgument(
+            f"visibility 只能是 {'/'.join(OUTPUT_VISIBILITIES)}",
+            code="output.invalid_visibility",
+        )
+    actor_type, actor_id = _output_actor(scope)
+    async with session_scope() as session:
+        try:
+            fact = await WriteOutput(
+                SqlAgentRepository(session), OutputFileStore()
+            ).execute(
+                agent_id=scope.agent_id,
+                actor=scope.actor,
+                kind=body.kind,
+                title=body.title,
+                content=body.content,
+                path=body.path,
+                slug=body.slug,
+                visibility=body.visibility,
+                room_id=body.room_id,
+                as_of=body.as_of,
+                trace_id=body.trace_id or get_trace_id(),
+                confirm_share=body.confirm_share,
+            )
+        except DomainError as exc:
+            # 拒单也是事实：可见性越权 / research 未确认，留痕给 owner 查。
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    action="output.write",
+                    subject_type="agent_output",
+                    subject_id=body.slug or body.path or "",
+                    result="rejected",
+                    detail={
+                        "code": exc.code,
+                        "kind": body.kind,
+                        "slug": body.slug or body.path or "",
+                        "visibility": body.visibility,
+                    },
+                ),
+            )
+            await session.commit()
+            raise
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type=actor_type,
+                actor_id=actor_id,
+                action="output.write",
+                subject_type="agent_output",
+                subject_id=fact["slug"],
+                result="success",
+                trace_id=str(fact["trace_id"] or ""),
+                detail={
+                    "id": fact["id"],
+                    "kind": fact["kind"],
+                    "slug": fact["slug"],
+                    "version": fact["version"],
+                    "visibility": fact["visibility"],
+                    "size_bytes": fact["size_bytes"],
+                    "changed": fact["changed"],
+                    "source_path": fact["source_path"],
+                },
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="agent_output 已快照（workdir 文件未受影响）")
+
+
+@router.delete("/agents/{agent_id}/outputs/{slug}")
+async def delete_agent_output(scope: AgentScopeDep, slug: str):
+    """软删除（盘上正文留档，可从备份恢复）；幂等——已删过返回 404。"""
+    actor_type, actor_id = _output_actor(scope)
+    async with session_scope() as session:
+        try:
+            fact = await DeleteOutput(SqlAgentRepository(session)).execute(
+                agent_id=scope.agent_id, slug=slug
+            )
+        except DomainError as exc:
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    action="output.delete",
+                    subject_type="agent_output",
+                    subject_id=slug,
+                    result="rejected",
+                    detail={"code": exc.code},
+                ),
+            )
+            await session.commit()
+            raise
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type=actor_type,
+                actor_id=actor_id,
+                action="output.delete",
+                subject_type="agent_output",
+                subject_id=fact["slug"],
+                result="success",
+            ),
+        )
+        await session.commit()
+    return ok(fact=fact, evidence="agent_output 已软删除（deleted_at 置位）")
 
 
 # ---------------------------------------------------------------- turns
@@ -1279,6 +1624,9 @@ async def append_turn_events(batch_id: str, body: TurnEventsBody, identity: Agen
     """listener 写事件：`source_event_id` 幂等；`done` 触发服务端物化 agent 气泡。"""
     async with session_scope() as session:
         agent_id = identity.agent.id
+        # 一份事件列表用两次：入库（会补 fallback 帧）与出网审计（只看原始帧）。
+        turn_events = [(e.kind, e.payload, e.source_event_id) for e in body.events]
+        egress_calls = web_egress_calls(turn_events)
         fact = await AppendTurnEvents(
             SqlConversationRepository(session),
             SqlAgentRepository(session),
@@ -1286,7 +1634,7 @@ async def append_turn_events(batch_id: str, body: TurnEventsBody, identity: Agen
         ).execute(
             agent_id=agent_id,
             batch_id=batch_id,
-            events=[(e.kind, e.payload, e.source_event_id) for e in body.events],
+            events=turn_events,
         )
         await audit_record(
             session,
@@ -1304,6 +1652,30 @@ async def append_turn_events(batch_id: str, body: TurnEventsBody, identity: Agen
                 },
             ),
         )
+        # S3：出网 = 安全事件，纯读也记（「纯读不记审计」的唯一例外）。逐次调用落一条，
+        # 与 turn.events 分开，便于按 action 过滤出「所有出网记录」。
+        for call in egress_calls:
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="agent",
+                    actor_id=str(agent_id),
+                    action=call["action"],
+                    subject_type="agent_conversation",
+                    subject_id=str(fact["conversation_id"]),
+                    trace_id=get_trace_id(),
+                    result=call["result"],
+                    detail={
+                        "tool": call["tool"],
+                        "target": call["target"],
+                        "call_id": call["call_id"],
+                        "batch_id": batch_id,
+                        "source_event_id": call["source_event_id"],
+                        "status": call["status"],
+                        "note": WEB_EGRESS_NOTE,
+                    },
+                ),
+            )
         await session.commit()
     return ok(fact=fact, evidence="agent_conversation_events 已追加")
 
@@ -1379,7 +1751,7 @@ async def stream_turn_events(
             for item in result["items"]:
                 cursor = item["sequence"]
                 emitted = True
-                data = json.dumps(item, ensure_ascii=False)
+                data = json_dumps(item)
                 yield (
                     f"id: {item['sequence']}{_SSE_NL}"
                     f"event: {item['kind']}{_SSE_NL}"

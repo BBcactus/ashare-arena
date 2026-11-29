@@ -2,7 +2,7 @@
 title: 风控引擎
 aliases: [Risk Control, 风控]
 status: stable
-updated: 2026-11-24
+updated: 2026-11-27
 tags: [doc/reference, domain/trading]
 code_anchor: [backend/app/trading]
 ---
@@ -55,27 +55,78 @@ code_anchor: [backend/app/trading]
 
 ---
 
-## 三、Role mandate（授权对象，平台风控的根）
+## 三、账户 mandate（授权对象，平台风控的根）
 
-每个 agent 有一个 **mandate（授权书）**，是**代码可校验的授权对象**，越权直接拒单。字段参照早期 `identity.py` 的 `agent` 表 + `caps`：
+每个**证券账户**有一个 **mandate（授权书）**，是**代码可校验的授权对象**，越权直接拒单。
+item 275 把这几档从 `role` / `agent` 下沉到 `capital_account`（`docs/design/account-level-config.md`）：
+同一 agent 可以管多个账户，每个账户有自己的上限；`agent.mandate` 四列从此只是**开户模板**，
+运行时不再读——下单只认 `account.rules.mandate`。
 
-| 字段 | 默认 | 含义 | 越权处理 |
+| 字段（`AccountRules`） | 默认 | 含义 | 越权处理 |
 |---|---|---|---|
-| `role` | 值班研究员 | 角色名（展示用） | — |
-| `max_position_pct` | 20 | 单票仓位上限（占权益 %） | 拒单 `risk.mandate.position` |
-| `max_gross_pct` | 100 | 总仓位上限（占权益 %） | 拒单 `risk.mandate.gross` |
-| `max_daily_loss_pct` | 3 | 单日最大亏损（占权益 %），触及即熔断当日禁新仓 | 拒单 + 熔断 |
-| `max_trades_per_day` | 5 | 单日最大下单笔数 | 拒单 `risk.mandate.trades` |
-| `allowed_playbooks` | 全部 | 允许的打法（daban/jieli/…） | 拒单 `risk.mandate.playbook` |
-| `forbidden` | [] | 禁买池（个股/板块黑名单） | 拒单 `risk.mandate.forbidden` |
-| `horizon` | — | 持股周期（短/中/长） | 提示不硬拒 |
+| `mandate.max_position_pct` | 20 | 单票仓位上限（占权益 %） | 拒单 `risk.mandate.position` |
+| `mandate.max_gross_pct` | 100 | 总仓位上限（占权益 %） | 拒单 `risk.mandate.gross` |
+| `mandate.max_daily_loss_pct` | 3 | 单日最大亏损（占权益 %），触及即熔断当日禁新仓 | 拒单 + 熔断 |
+| `mandate.max_trades_per_day` | 5 | 单日最大下单笔数 | 拒单 `risk.mandate.trades` |
+| `allowed_boards` | `{main}` | 允许买入的板块（main/gem/star/bse） | 拒单 `risk.mandate.board` |
+| `allowed_playbooks` | `[]` | 允许的打法 key；空 = 不限 | 拒单 `risk.mandate.playbook` |
+| `forbidden` | `[]` | 打法 key 黑名单（与 role/playbook 的 `forbidden` 同口径） | 拒单 `risk.mandate.forbidden` |
+
+> `role.horizon`（持股周期）仍是角色上「提示不硬拒」的字段，不随 mandate 下沉。
 
 > **越权拒单不是 bug，是特性**。agent 试越权时，返回明确的 `risk.mandate.*` 码 + 它在 mandate 里的现值，让 agent 知道自己超了什么，而不是黑盒拒绝。
 
-### 实现现状（2026-11-20）
+### 实现现状（2026-11-27）
 
-已落地的四项（`max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` / `max_trades_per_day`），
-`allowed_playbooks` / `forbidden` / `horizon` 仍是待补（`playbook` / `forbidden` 码已在映射表里预留）。
+全部七项已在下单路径生效（`risk.mandate.board` / `playbook` / `forbidden` 从「预留码」变成真闸门）：
+
+- **四档**：`backend/app/trading/domain/mandate.py` 纯函数（`MandateLimits` / `equity_snapshot` /
+  `check_mandate` + 四个单项函数），`place_order` 在「资金/持仓检查之后、入队之前」调用，
+  拒单时 `audit_log.detail.scope="platform"`。`limits` 现在固定取 `account.rules.mandate`——
+  agent 的 mandate 列只是开户模板，**运行时不读**（item 275 S2，`place_order` 的 `mandate` 入参已删）。
+- **板块 + 打法**：`account_rules.check_account_rules(rules, side=, code=, playbook=)` 纯函数，
+  **只拦 BUY**（卖出永远放行，避免规则收紧把已有仓位锁成裸仓）。板块用
+  `shared/kernel/trading_rules.board_of(code)`，不看 `securities.board`（那是细分行业）。
+  打法取 **agent 绑定的主打法**（`agent.playbook_id → playbook.key`，`TradingRepository.agent_playbook_key`）：
+  订单与 MCP 面都不携带 playbook，能表达「这张单按什么打法下」的只有 agent 的主打法；
+  账户配了白名单但拿不到打法时 **fail-closed 拒**（否则白名单对「没绑主打法的 agent」形同虚设）。
+  只想配黑名单时，脚本单（无 agent / 无打法）照常放行——没有打法就没有越权。
+- **行为变更（发布须知）**：迁移把存量账户 `allowed_boards` 回填为 `{main}`，上线后
+  **创业板 / 科创板 / 北交所买入会被 `risk.mandate.board` 拒**，需按账户批量放开。
+- **存量放开入口**：`PATCH /api/v1/admin/accounts/{id}/rules`（权限点 `account:account:write`），
+  body 里 `max_position_pct / max_gross_pct / max_daily_loss_pct / max_trades_per_day /
+  allowed_boards / allowed_playbooks / forbidden` 全部可选——传了就改、没传不动，`[]` 是显式清空。
+  写 `AccountRules` 并落审计 `admin.account.rules`（detail 带 before/after）。这是 S3 之后
+  「一键放开存量账户板块」的唯一入口，不需要直接改库。
+- **新建账户的规则来源（S3）**：个人户 `role_name` 对应角色的 mandate / 打法 / 禁买回填，
+  板块默认 `{main}`；比赛户按 `contest.params`（四档同名键 + `allow_boards` + `forbidden`）
+  在建户时落快照，赛后不再随赛制变动（`UpdateContest` 对已有报名的比赛拒绝改四档/板块）。
+  账户一旦建好，分配资金不会重置规则。
+- **还没做**：`forbidden` 目前只按「打法 key 黑名单」判定，个股 / ST / 次新这类**标的禁买池没有实现**；
+  `PulseEngine` 盘中日亏巡检仍按 agent mandate 口径（账户维度的巡检在后续切片）。
+
+### 读路径与 prompt 口径（S4）
+
+- **优先级固定为「账户规则 > `agent.mandate` > `Settings` 默认」**（设计稿 §7.1）：
+  - mandate 四档取该 agent **默认账户**（`agent_account_binding.is_default=true`；没有默认则取第一条
+    active 绑定）的 `rules.mandate`；**无任何账户绑定**才回退 `agent.mandate` → `Settings`。
+  - `allowed_playbooks` / `forbidden` 取默认账户 rules；账户这两项为空时回退 role profile
+    （item 261 的软描述），不把「未配」当成「禁止」。
+  - `allowed_boards` 取默认账户 `rules.allowed_boards`；**无绑定 / 账户未配一律 `["main"]`
+    （fail-closed）**，绝不回退成「全放开」。
+  - 跨域取数走 identity 的 `AgentAccountRulesPort`（`backend/app/identity/infrastructure/account_rules.py`），
+    adapter 用 `table()` 只读投影 `capital_account` + `agent_account_binding`，不 import trading 的 ORM。
+    选投影而非复用 `SqlTradingRepository`：与 `SqlRoleCatalog` / events directory 同口径，避免 identity
+    依赖 trading 的 ORM 会话边界（backend/CLAUDE.md §1 单向依赖）。
+- **prompt 渲染**（`backend/app/agent/listener/prompt.py`）：`_role_description_lines` 在「允许打法」前
+  输出「**允许板块**：主板 / 创业板 / 科创板 / 北交所」（按 `MARKET_LABELS` 取中文名；空 → 主板），
+  打法白名单空 → 「不限」。板块/打法行只落 system 的 `role` 段（agent 会话内一次组装）；
+  `who` 段只写身份与权限口径（板块数字不进 `who`），改板块/打法只发 `agent.config_changed`（S2a），
+  不触发会话重建——重建判据是 `rebuild_key`，它不含这些文案。
+- **绑定硬校验**：`UpdateAgentProfile` 改主打法 / 附加打法时，`playbook.key` 必须在默认账户
+  `allowed_playbooks` 白名单内（空数组 = 不限）；不在 → 403 `risk.mandate.playbook`，detail 带
+  `playbook` / `playbook_id` / `allowed_playbooks`。**无账户绑定 / 未注入端口时跳过**（老 agent 不阻断）；
+  role 侧 `allowed_playbooks` 仍只 warning，硬拦只在账户层。
 
 > **没有「授权额度」这个基数**（2026-11-22 砍掉 `agent.capital`）：比例一律按账户权益
 > `equity = cash + Σ(qty_total × last_price)` 算，真钱只有 `user_capital` 池与账户资金；
@@ -84,8 +135,9 @@ code_anchor: [backend/app/trading]
 **落点**：`backend/app/trading/domain/mandate.py` 纯函数（`MandateLimits` / `equity_snapshot` /
 `check_mandate` + 四个单项函数）；`place_order` 在「资金/持仓检查之后、入队之前」调用，
 排在券商检查之后，拒单时 `audit_log.detail.scope="platform"`；
-mandate 只来自认证身份 `identity.agent.mandate`，**不看请求体 `agent_id`**（可伪造），
-不传 mandate 的内部调用（脚本/测试）回落到 `Settings.default_max_*`，**没有旁路**。
+mandate 一律取**下单账户**的 `account.rules.mandate`（`place_order` 里已通过 `resolve_account`
+拿到账户，零额外查询），**不看请求体 `agent_id`**（可伪造），也**不接受调用方传 mandate**
+（S1 之前的 `mandate=` 入参已删，脚本/测试同样走账户规则，**没有旁路**）。
 
 **公式**（`equity = cash + Σ(qty_total × last_price)`，同 `account-ledger.md` §五）：
 

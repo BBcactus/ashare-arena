@@ -3,8 +3,8 @@
 用法（agent 机器上常驻；key 落盘，权限 600，一个 agent 一份）：
 
     python -m app.agent.listener --base-url http://127.0.0.1:8700 --cli claude \\
-        --api-key-file ~/.arena-runs/agent-3/api-key --agent-id 3 \\
-        --notes ~/notes.md --workdir ~/.arena-runs/agent-3
+        --api-key-file ~/.arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000003/api-key --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 \\
+        --notes ~/notes.md --workdir ~/.arena-runs
 
 自测（不调模型，直接把 prompt 打到 stdout）：
 
@@ -22,7 +22,7 @@ from pathlib import Path
 from app.agent.listener.daemon import Listener, ListenerConfig
 from app.agent.listener.runner import PRESETS
 from app.agent.listener.skill_sync import DEFAULT_INTERVAL_HOURS
-from app.shared.kernel.agent_naming import env_var_name
+from app.shared.kernel.agent_naming import canonical_agent_id, env_var_name
 
 
 def _auto_update_enabled(args: argparse.Namespace) -> bool:
@@ -57,7 +57,7 @@ def _skill_sync_settings(args: argparse.Namespace) -> tuple[bool, float, Path]:
     return enabled, hours, root
 
 
-def parse_args(argv: list[str] | None = None) -> ListenerConfig:
+def parse_args(argv: list[str] | None = None) -> ListenerConfig | list[ListenerConfig]:
     parser = argparse.ArgumentParser(
         prog="app.agent.listener",
         description="A股竞技场 agent 监听进程：收唤醒 → 本机唤起 CLI → 回传产出",
@@ -82,7 +82,7 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig:
         default="",
         help="多个 agent 的 apikey，逗号分隔；一个进程内并行服务多个 agent",
     )
-    parser.add_argument("--agent-id", type=int, default=0, help="agent id（不填则从 /agent/me 取）")
+    parser.add_argument("--agent-id", type=canonical_agent_id, default=None, help="agent UUID（不填则从 /agent/me 取）")
     parser.add_argument("--agent-name", default="", help="agent 名（仅日志用）")
     parser.add_argument(
         "--cli",
@@ -92,8 +92,8 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig:
     )
     parser.add_argument(
         "--workdir",
-        default=str(Path.cwd() / ".arena-runs"),
-        help="会话工作目录（每次唤醒一个子目录）",
+        default=str(Path.home() / ".arena-runs"),
+        help="工作根目录，ACP 在其下的 agent-<UUID> 中运行",
     )
     parser.add_argument("--notes", default="", help="owner 持久指令文件（notes.md）")
     parser.add_argument(
@@ -224,10 +224,10 @@ def _multi_configs(
         ListenerConfig(
             base_url=args.base_url,
             api_key=key,
-            agent_id=0,
+            agent_id=None,
             agent_name="",
             cli=args.cli,
-            workdir=base / f"agent-{i + 1}",
+            workdir=base,
             notes_path=Path(args.notes).expanduser() if args.notes else None,
             poll_interval=args.poll_interval,
             run_timeout=args.run_timeout,
@@ -241,7 +241,7 @@ def _multi_configs(
             skill_sync_hours=skill_hours,
             skills_dir=skills_dir,
         )
-        for i, key in enumerate(keys)
+        for key in keys
     ]
 
 
@@ -249,12 +249,15 @@ async def _amain_many(configs: list[ListenerConfig]) -> int:
     """每个 agent 一个 Listener，共享进程与事件循环（并发上限由各自 claim limit 控制）。"""
     listeners = [Listener(c) for c in configs]
     loop = asyncio.get_running_loop()
-    for listener in listeners:
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            try:
-                loop.add_signal_handler(sig, listener.stop)
-            except (NotImplementedError, RuntimeError):
-                pass
+    def stop_all() -> None:
+        for listener in listeners:
+            listener.stop()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_all)
+        except (NotImplementedError, RuntimeError):
+            pass
     return max(await asyncio.gather(*(listener.run() for listener in listeners)))
 
 

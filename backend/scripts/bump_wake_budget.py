@@ -26,6 +26,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -61,7 +62,7 @@ _UPDATE_SQL = text(
 
 @dataclass(frozen=True, slots=True)
 class BumpRow:
-    agent_id: int
+    agent_id: UUID
     name: str | None
     budget: dict[str, Any]
 
@@ -100,7 +101,7 @@ async def bump_budget(
         _SELECT_SQL, {"from_value": str(int(from_value))}
     )
     rows = [
-        BumpRow(agent_id=int(row.agent_id), name=row.name, budget=dict(row.budget or {}))
+        BumpRow(agent_id=row.agent_id, name=row.name, budget=dict(row.budget or {}))
         for row in result
     ]
     if not apply or not rows:
@@ -136,11 +137,11 @@ def _print_report(report: BumpReport) -> None:
     )
     if report.rows:
         print()
-        print(f"{'agent_id':>8}  {'name':<24}  {'当前':>12}")
-        print(f"{'-' * 8}  {'-' * 24}  {'-' * 12}")
+        print(f"{'agent_id':<36}  {'name':<24}  {'当前':>12}")
+        print(f"{'-' * 36}  {'-' * 24}  {'-' * 12}")
         for row in report.rows:
             name = row.name or "—"
-            print(f"{row.agent_id:>8}  {name:<24}  {row.current!s:>12}")
+            print(f"{row.agent_id!s:<36}  {name:<24}  {row.current!s:>12}")
         print()
     if not report.applied:
         print(f"dry run: 未写库；确认后加 --apply 改写 {len(report.rows)} 行")

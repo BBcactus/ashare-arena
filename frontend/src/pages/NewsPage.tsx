@@ -1,16 +1,14 @@
+import { PageHeader } from "@/components/layout/page-header";
+import { EmptyState } from "@/components/market/data-state";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { ArrowLeft, ChevronLeft, ChevronRight, Search, X } from "lucide-react";
+import { ChevronLeft, ChevronRight } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { SearchInput } from "@/components/ui/search-input";
 import { Pagination } from "@/components/ui/pagination";
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -121,7 +119,7 @@ function NewsRow({
 
   return (
     <div className="flex gap-3 border-b px-4 py-3 last:border-b-0">
-      <span className="num w-10 shrink-0 pt-0.5 text-xs text-muted-foreground">
+      <span className="tabular-nums w-10 shrink-0 pt-0.5 text-xs text-muted-foreground">
         {formatTime(item.published_at)}
       </span>
       <div className="min-w-0 flex-1">
@@ -329,12 +327,13 @@ export function NewsPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="资讯" back={{ to: "/market" }} />
       <Card>
-        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 space-y-0">
+        <CardHeaderRow>
           <div className="space-y-1">
             <CardTitle className="flex items-center gap-2">
               资讯
-              <Badge variant="secondary" className="num">
+              <Badge variant="secondary" className="tabular-nums">
                 共 {totalCount} 条
               </Badge>
             </CardTitle>
@@ -343,34 +342,17 @@ export function NewsPage() {
               {asOf ? ` · ${formatDate(asOf)} ${formatTime(asOf)} 更新` : ""}
             </div>
           </div>
-          <Button variant="outline" size="sm" asChild>
-            <Link to="/market">
-              <ArrowLeft /> 返回行情
-            </Link>
-          </Button>
-        </CardHeader>
+
+        </CardHeaderRow>
         <CardContent className="space-y-3">
-          <div className="relative max-w-sm">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder="搜索标题 / 正文"
-              aria-label="搜索资讯"
-              className="h-8 pl-8 pr-8 text-sm"
-            />
-            {search ? (
-              <Button
-                variant="ghost"
-                size="icon"
-                className="absolute right-1 top-1/2 size-6 -translate-y-1/2"
-                onClick={() => setSearch("")}
-                aria-label="清空搜索"
-              >
-                <X className="size-3.5" />
-              </Button>
-            ) : null}
-          </div>
+          <SearchInput
+            className="w-full max-w-sm"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            placeholder="搜索标题 / 正文"
+            aria-label="搜索资讯"
+            onClear={() => setSearch("")}
+          />
 
           <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -454,7 +436,7 @@ export function NewsPage() {
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
               <span>
                 共{" "}
-                <b className="num text-foreground">{statsFact.total}</b> 条
+                <b className="tabular-nums text-foreground">{statsFact.total}</b> 条
               </span>
               {STAT_SOURCES.map((item) => {
                 const count = statsFact.by_source[item.value] ?? 0;
@@ -473,7 +455,7 @@ export function NewsPage() {
                     onClick={() => selectSource(active ? "" : item.value)}
                   >
                     {item.label}
-                    <span className="num">{count}</span>
+                    <span className="tabular-nums">{count}</span>
                   </Button>
                 );
               })}
@@ -526,10 +508,10 @@ export function NewsPage() {
               {visibleGroups.map((group) => (
                 <section key={group.key}>
                   <div className="sticky top-14 z-10 flex items-baseline gap-2 border-b bg-card px-4 py-2">
-                    <span className="num text-xs font-semibold">
+                    <span className="tabular-nums text-xs font-semibold">
                       {group.day}
                     </span>
-                    <span className="num text-xs text-muted-foreground">
+                    <span className="tabular-nums text-xs text-muted-foreground">
                       {Number(group.hour)} 时
                     </span>
                     <span className="text-[11px] text-muted-foreground">
@@ -562,7 +544,7 @@ export function NewsPage() {
 
         <div className="order-1 h-fit space-y-4 lg:order-2 lg:sticky lg:top-[72px] lg:self-start">
           <Card>
-            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+            <CardHeaderRow>
               <CardTitle className="text-sm">题材榜</CardTitle>
               {topic ? (
                 <Button
@@ -574,12 +556,10 @@ export function NewsPage() {
                   清除
                 </Button>
               ) : null}
-            </CardHeader>
+            </CardHeaderRow>
             <CardContent>
               {topics.length === 0 ? (
-                <p className="py-6 text-center text-xs text-muted-foreground">
-                  —
-                </p>
+                <EmptyState message="还没有记录" />
               ) : (
                 <div className="flex flex-wrap gap-1.5 lg:flex-col lg:gap-1">
                   {topics.map((item) => (
@@ -599,7 +579,7 @@ export function NewsPage() {
                       <span className="max-w-[180px] truncate">
                         {item.name}
                       </span>
-                      <span className="num shrink-0 text-[11px] text-muted-foreground">
+                      <span className="tabular-nums shrink-0 text-[11px] text-muted-foreground">
                         {item.count}
                       </span>
                     </Button>
@@ -610,7 +590,7 @@ export function NewsPage() {
           </Card>
 
           <Card>
-            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+            <CardHeaderRow>
               <CardTitle className="text-sm">按天</CardTitle>
               {date ? (
                 <Button
@@ -622,12 +602,10 @@ export function NewsPage() {
                   取消
                 </Button>
               ) : null}
-            </CardHeader>
+            </CardHeaderRow>
             <CardContent>
               {byDay.length === 0 ? (
-                <p className="py-6 text-center text-xs text-muted-foreground">
-                  —
-                </p>
+                <EmptyState message="还没有记录" />
               ) : (
                 <div className="grid max-h-40 grid-cols-3 gap-1 overflow-y-auto lg:max-h-[60vh] lg:grid-cols-1">
                   {byDay.map((row) => {
@@ -643,8 +621,8 @@ export function NewsPage() {
                           active && "bg-primary/10 text-primary"
                         )}
                       >
-                        <span className="num">{row.date.slice(5)}</span>
-                        <span className="num text-[11px] text-muted-foreground">
+                        <span className="tabular-nums">{row.date.slice(5)}</span>
+                        <span className="tabular-nums text-[11px] text-muted-foreground">
                           {row.count}
                         </span>
                       </Button>

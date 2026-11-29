@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, time
 from decimal import Decimal
+from uuid import UUID
 
 from app.core.config import Settings
 from app.shared.audit.records import FULL_ACCESS, HELD_ACCESS, ORDER_ACCESS_KEY, AuditRecord
@@ -42,8 +43,9 @@ from app.trading.application.autoexec_gate import ensure_autoexec_allowed
 from app.trading.application.breaker import active_breaker, trip_daily_loss
 from app.trading.application.events import order_event, rejected_event
 from app.trading.application.kill_switch import ensure_not_killed
-from app.trading.application.mandate import ensure_day_start_equity, limits_from_settings
+from app.trading.application.mandate import ensure_day_start_equity
 from app.trading.application.session_window import CODE_HELD_QUOTA_EXCEEDED, ensure_held_window
+from app.trading.domain.account_rules import check_account_rules
 from app.trading.domain.anomaly import CODE_ANOMALY_PAUSE
 from app.trading.domain.auto_level import check_auto_level
 from app.trading.domain.breaker import CODE_DAILY_LOSS_BREAKER
@@ -51,7 +53,6 @@ from app.trading.domain.mandate import (
     CODE_DAILY_LOSS,
     CODE_EQUITY_INVALID,
     CODE_UNPRICED,
-    MandateLimits,
     check_mandate,
     equity_snapshot,
 )
@@ -82,8 +83,8 @@ class PlaceOrderCommand:
     qty: int
     reason: str = ""
     idempotency_key: str | None = None
-    agent_id: int | None = None
-    account_id: int | None = None
+    agent_id: UUID | None = None
+    account_id: UUID | None = None
     confirmed: bool = False        # L1 半自动档的显式确认
     auto_level: str | None = None  # 当次授权档位（api 从身份取）
     # 当次会话授权（api 从 `X-Arena-Session` 回查）：held = 平台唤醒后自主，full = owner 指令。
@@ -141,10 +142,10 @@ async def _default_binding_account(
 async def resolve_account(
     repo: TradingRepository,
     settings: Settings,
-    principal_id: int | None = None,
+    principal_id: UUID | None = None,
     *,
-    agent_id: int | None = None,
-    account_id: int | None = None,
+    agent_id: UUID | None = None,
+    account_id: UUID | None = None,
 ) -> Account:
     """按请求身份取账户；未带身份（如命令行脚本）退化到 `settings.dev_principal_id`。
 
@@ -174,7 +175,7 @@ async def resolve_account(
             raise NotFound("账户不存在", code="account.not_found")
         return hit
     target = principal_id if principal_id is not None else settings.dev_principal_id
-    account = await repo.get_account_by_principal(target)
+    account = await repo.get_account_by_principal(target) if target is not None else None
     if account is None:
         raise NotFound(
             f"principal={target} 没有模拟盘账户，请先跑 scripts/seed_dev_account.py 或报名赛事开户",
@@ -185,10 +186,10 @@ async def resolve_account(
 
 async def can_access_account(
     repo: TradingRepository,
-    account_id: int,
+    account_id: UUID,
     *,
-    principal_id: int | None = None,
-    agent_id: int | None = None,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
 ) -> bool:
     """请求身份是否有权操作该账户（委托查询/撤单的归属校验）。
 
@@ -252,8 +253,7 @@ async def place_order(
     settings: Settings,
     cmd: PlaceOrderCommand,
     *,
-    principal_id: int | None = None,
-    mandate: MandateLimits | None = None,
+    principal_id: UUID | None = None,
     now: datetime | None = None,
 ) -> ToolResult:
     now = now or now_cn()
@@ -426,6 +426,29 @@ async def place_order(
                     detail={"qty": cmd.qty, "sellable": sellable},
                 )
 
+        # ---- 账户规则闸门（item 275 / S2）：板块权限 + 打法白/黑名单 ----
+        # 位置：资金/持仓之后、额度与 mandate 之前——「这笔钱够不够」是账务事实，
+        # 先给具体理由；「该不该让这个账户买这个板块」是授权问题，放在账务之后、
+        # 仓位上限之前（板块无权限时谈仓位上限没有意义）。
+        # 只拦 BUY：卖出永远放行，否则规则收紧会把已有仓位锁成裸仓。
+        if side is Side.BUY:
+            account_rules = account.rules
+            # 打法只在账户配了白/黑名单时才查（多一次只读查询，普通账户不受影响）
+            playbook = None
+            if cmd.agent_id is not None and (
+                account_rules.allowed_playbooks or account_rules.forbidden
+            ):
+                playbook = await repo.agent_playbook_key(cmd.agent_id)
+            violation = check_account_rules(
+                account_rules, side=side, code=code, playbook=playbook
+            )
+            if violation is not None:
+                raise Forbidden(
+                    violation.message,
+                    code=violation.code,
+                    detail=violation.to_detail(),
+                )
+
         # ---- 每日自主下单笔数（只数 held；owner 指令不受 N 约束） ----
         # 位置在资金/持仓之后：先给「钱不够」这种具体理由，再谈额度。
         # 口径见 TradingRepository.count_held_orders_since：成功入队的 held 委托，
@@ -459,7 +482,9 @@ async def place_order(
                 raise Conflict(
                     "账户正在记账（撮合结算中），请稍后重试", code="account.busy"
                 )
-            limits = mandate or limits_from_settings(settings)
+            # 四档上限一律读账户规则（item 275）：agent 的 mandate 列只是开户模板，
+            # 运行时不再读——同一 agent 管多个账户时，每个账户有自己的上限。
+            limits = account.rules.mandate
             # 异常暂停（§五）：只看下单行为（金额/笔数），不依赖持仓估值，
             # 所以放在快照之前——账户被暂停时不该报「持仓估值缺失」这种误导性理由
             paused = await active_anomaly(repo, account.id, today)
@@ -695,9 +720,9 @@ async def cancel_order(
     order_id: int,
     *,
     reason: str = "",
-    principal_id: int | None = None,
-    agent_id: int | None = None,
-    account_id: int | None = None,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
+    account_id: UUID | None = None,
     now: datetime | None = None,
 ) -> ToolResult:
     now = now or now_cn()
@@ -790,7 +815,7 @@ class ExpirySummary:
     scanned: int = 0
     expired: int = 0
     skipped: list[str] = field(default_factory=list)
-    accounts: list[int] = field(default_factory=list)
+    accounts: list[UUID] = field(default_factory=list)
 
     def to_payload(self) -> dict:
         return {

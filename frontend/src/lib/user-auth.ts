@@ -1,3 +1,4 @@
+import type { AgentId, PrincipalId, UserId } from "@/lib/identity-ids";
 /**
  * 用户登录态 API 层：JWT（+ 调用方显式声明的 agent 作用域）。
  *
@@ -12,8 +13,8 @@ import type { PaginationMeta } from "@/lib/types";
 export { currentToken, useAuthStore } from "@/lib/auth-storage";
 
 export interface UserMe {
-  id: number;
-  principal_id: number;
+  id: UserId;
+  principal_id: PrincipalId;
   username: string;
   display_name: string;
   status: string;
@@ -61,8 +62,8 @@ export interface AgentSubscriptionPreset {
 }
 
 export interface MyAgent {
-  agent_id: number;
-  principal_id: number;
+  agent_id: AgentId;
+  principal_id: PrincipalId;
   name: string;
   role: string;
   /** 主打法：prompt 拼装 / 预设订阅 / 风控只读这一个；编辑弹窗用它回显。 */
@@ -73,7 +74,7 @@ export interface MyAgent {
   auto_level: string;
   /** 自动执行总开关：false 时平台唤醒不代下单（owner 直接指令仍可执行）；撤单永远放行 */
   autoexec_enabled: boolean;
-  owner_user_id: number | null;
+  owner_user_id: UserId | null;
   mandate: MyAgentMandate;
   /** 平台唤醒（held）会话每日自主下单上限；owner 指令不受此限 */
   max_held_orders_per_day?: number;
@@ -164,14 +165,14 @@ export interface AgentDeletePreview {
   counts: Record<string, number>;
 }
 
-export function fetchAgentDeletePreview(agentId: number) {
+export function fetchAgentDeletePreview(agentId: AgentId) {
   return apiGet<AgentDeletePreview>(`/my/agents/${agentId}/delete-preview`);
 }
 
 /** 详情：基础信息 + 在线状态 + 历史摘要（完整时间线走 `fetchAgentHistory`）。 */
 export type MyAgentDetail = MyAgent & { history_summary: AgentHistorySummary };
 
-export function fetchMyAgent(agentId: number) {
+export function fetchMyAgent(agentId: AgentId) {
   return apiGet<MyAgentDetail>(`/my/agents/${agentId}`);
 }
 
@@ -212,7 +213,7 @@ export interface AgentHistorySummary {
   latest_at: string | null;
 }
 
-export function fetchAgentHistory(agentId: number, page = 1, pageSize = 20) {
+export function fetchAgentHistory(agentId: AgentId, page = 1, pageSize = 20) {
   return apiGet<AgentHistoryFact>(`/my/agents/${agentId}/history`, {
     page,
     page_size: pageSize,
@@ -240,7 +241,7 @@ export const AGENT_EVENT_CATEGORIES = [
 ] as const;
 
 export function fetchAgentEvents(
-  agentId: number,
+  agentId: AgentId,
   page = 1,
   pageSize = 20,
   category?: string | null
@@ -271,7 +272,7 @@ export interface AgentActionFact {
   pagination: PaginationMeta;
 }
 
-export function fetchAgentActions(agentId: number, page = 1, pageSize = 20) {
+export function fetchAgentActions(agentId: AgentId, page = 1, pageSize = 20) {
   return apiGet<AgentActionFact>(`/my/agents/${agentId}/actions`, {
     page,
     page_size: pageSize,
@@ -295,7 +296,7 @@ export interface AgentNoteFact {
   pagination: PaginationMeta;
 }
 
-export function fetchAgentNotes(agentId: number, page = 1, pageSize = 20) {
+export function fetchAgentNotes(agentId: AgentId, page = 1, pageSize = 20) {
   return apiGet<AgentNoteFact>(`/my/agents/${agentId}/notes`, {
     page,
     page_size: pageSize,
@@ -348,6 +349,10 @@ export interface AgentMemory {
     status: string;
     expiry: string | null;
     triggers: unknown;
+    evidence: string | string[];
+    sizing: Record<string, unknown>;
+    stop: Record<string, unknown>;
+    invalidations: unknown[];
     history: AgentPlanHistoryEntry[];
   }[];
   agenda: {
@@ -360,11 +365,33 @@ export interface AgentMemory {
     result: AgentAgendaResult | null;
     completed_at: string | null;
   }[];
+  /** 议程全量计数：列表按页截断，这两项是独立 count(*)，不要拿 `agenda.length` 当总数。 */
+  agenda_totals: { open: number; closed: number };
   notes: { count: number };
 }
 
-export function fetchAgentMemory(agentId: number) {
+export function fetchAgentMemory(agentId: AgentId) {
   return apiGet<AgentMemory>(`/my/agents/${agentId}/memory`);
+}
+
+export interface AgentMemoryFile {
+  path: string;
+  sha256: string;
+  size: number;
+  version: number | null;
+  updated_at: string | null;
+  source: "server" | "local";
+  conflict?: boolean;
+}
+
+export interface AgentMemoryFiles {
+  items: AgentMemoryFile[];
+  count: number;
+  total_size: number;
+}
+
+export function fetchAgentMemoryFiles(agentId: AgentId) {
+  return apiGet<AgentMemoryFiles>(`/my/agents/${agentId}/memory/files`);
 }
 
 /**
@@ -372,7 +399,7 @@ export function fetchAgentMemory(agentId: number) {
  * `result_note_id` 挂已有 note，都不给就直接置 done。重复调用幂等（`changed=false`）。
  */
 export function closeMyAgentAgenda(
-  agentId: number,
+  agentId: AgentId,
   agendaId: number,
   input: { result_note_id?: number | null; result_claim?: string | null } = {}
 ) {
@@ -388,7 +415,7 @@ export function closeMyAgentAgenda(
 }
 
 /** 启停用：`paused` = 不再被唤醒（唤醒事件留在队列，恢复后补送），不动持仓与凭据。 */
-export function setMyAgentStatus(agentId: number, status: "active" | "paused") {
+export function setMyAgentStatus(agentId: AgentId, status: "active" | "paused") {
   return apiPost<MyAgent>(`/my/agents/${agentId}/status`, { status });
 }
 
@@ -407,7 +434,7 @@ export function createMyAgent(input: {
 // -- 接入配置（切片 Q） -------------------------------------------------------
 
 export interface ConnectAgent {
-  agent_id: number;
+  agent_id: AgentId;
   name: string;
   role: string;
   status: string;
@@ -449,7 +476,7 @@ export interface ConnectInfo {
 
 /** `GET /listener/status`：listener 心跳自报的版本与能力。 */
 export interface ListenerStatus {
-  agent_id: number;
+  agent_id: AgentId;
   agent_name: string;
   online: boolean;
   last_seen_at: string | null;
@@ -465,7 +492,7 @@ export interface ListenerStatus {
 
 export interface PairingCodeResult {
   code: string;
-  agent_id: number;
+  agent_id: AgentId;
   expires_at: string;
   exchange_url: string;
   onboarding_prompt: string;
@@ -480,7 +507,7 @@ export interface PairingCodeResult {
 export interface IssuedKey {
   apikey: string;
   key_id: number;
-  agent_id: number;
+  agent_id: AgentId;
   expires_at: string | null;
   note: string;
   /** 签 key 时选的客户端：后端已把 apikey 填进这份 MCP 配置。 */
@@ -517,33 +544,33 @@ export interface UpdateMyAgentInput {
 }
 
 /** 局部改：只传要改的字段，mandate 未传项沿用原值。 */
-export function updateMyAgent(agentId: number, input: UpdateMyAgentInput) {
+export function updateMyAgent(agentId: AgentId, input: UpdateMyAgentInput) {
   return apiPatch<MyAgent>(`/my/agents/${agentId}`, input);
 }
 
 /** 解绑引擎：吊销全部凭据 + 清 engine；记忆 / 笔记 / 计划 / 交割单保留。 */
-export function unbindMyAgent(agentId: number) {
+export function unbindMyAgent(agentId: AgentId) {
   return apiPost<MyAgent & { revoked_keys: number }>(
     `/my/agents/${agentId}/unbind`
   );
 }
 
 /** 删除：没有历史走后端硬删（名字可再用），有历史走软删（历史仍可查）。 */
-export function deleteMyAgent(agentId: number) {
+export function deleteMyAgent(agentId: AgentId) {
   return apiDelete<MyAgent & { mode: "hard" | "soft" }>(`/my/agents/${agentId}`);
 }
 
-export function fetchConnect(agentId: number) {
+export function fetchConnect(agentId: AgentId) {
   return apiGet<ConnectInfo>(`/my/agents/${agentId}/connect`);
 }
 
 /** listener 在线/版本/能力。身份走登录态 + `X-Arena-Agent`（前端没有明文 apikey）。 */
-export function fetchListenerStatus(agentId: number) {
+export function fetchListenerStatus(agentId: AgentId) {
   return apiGet<ListenerStatus>("/listener/status", undefined, { agentId });
 }
 
 export function issuePairingCode(
-  agentId: number,
+  agentId: AgentId,
   ttlHours = 24,
   options?: { engine?: AgentEngine; client?: string }
 ) {
@@ -555,7 +582,7 @@ export function issuePairingCode(
 }
 
 export function issueMyKey(
-  agentId: number,
+  agentId: AgentId,
   options?: { name?: string; client?: string }
 ) {
   return apiPost<IssuedKey>(`/my/agents/${agentId}/apikeys`, {
@@ -564,7 +591,7 @@ export function issueMyKey(
   });
 }
 
-export function fetchMyKeys(agentId: number) {
+export function fetchMyKeys(agentId: AgentId) {
   return apiGet<{ items: ApiKeyItem[]; count: number }>(
     `/my/agents/${agentId}/apikeys`
   );

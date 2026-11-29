@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 from app.agent.application.activity import ActivityCategory, category_of, event_item, related
 from app.agent.domain.history import (
@@ -95,7 +96,7 @@ class ListAgentHistory:
     history: AgentHistoryPort
 
     async def execute(
-        self, agent_id: int, *, page: int = 1, page_size: int = DEFAULT_PAGE_SIZE
+        self, agent_id: UUID, *, page: int = 1, page_size: int = DEFAULT_PAGE_SIZE
     ) -> ToolResult:
         safe_page, safe_size = clamp(page, page_size)
         entries, total = await self.history.page(
@@ -122,5 +123,5 @@ class GetAgentHistorySummary:
 
     history: AgentHistoryPort
 
-    async def execute(self, agent_id: int) -> HistorySummary:
+    async def execute(self, agent_id: UUID) -> HistorySummary:
         return await self.history.summary(agent_id)

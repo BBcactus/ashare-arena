@@ -2,145 +2,104 @@
 title: 通知通道
 aliases: [Notification, 通知]
 status: stable
-updated: 2026-11-22
+updated: 2026-11-28
 tags: [doc/spec, domain/system]
 code_anchor: [backend/app/notification, backend/app/shared/events/application/publish.py, frontend/src/pages/NotificationsPage.tsx]
 ---
 
 # 通知通道
 
-> 平台与 agent、平台与人之间的消息推送。对齐真实世界的「券商委托回报推送 + 行情推送 + 风控预警」三件套：**该推的推，不该推的不推，推了要可靠**。
+一次止损可以同时产生两份记录。Agent 的唤醒记录使用 `wake_queue.agent_id`，用户的站内信使用 `notification.recipient_user_id`。事件发布时分别计算二者。用户把信标为已读，只会更新自己那份通知的 `read_at`。[事件订阅与消费全流程](event-subscription-flow.md)
 
-## 一、三个方向
+## 一、事件的两个消费方向
 
-| 方向 | 载体 | 典型内容 |
+```mermaid
+flowchart TD
+    E["PublishEvent 首次写入 event"] --> H["调用已注册的站内信钩子"]
+    H --> T{"类型在通知白名单内？"}
+    T -->|是| R{"可以找到 Agent 及其 Owner？"}
+    R -->|是| I["写入 notification · channel=inbox"]
+    I --> U["用户以自己的身份读取或标记已读"]
+    T -->|否| P["继续按 wake_policy 为各 Agent 判定投递"]
+    R -->|否| P
+    I --> P
+    P -->|入队| Q["wake_queue"]
+    Q --> A["Listener 认领并执行，回报本轮结果"]
+```
+
+图中用户读取发生在事务提交之后。通知钩子在 Agent 策略匹配**之前**运行。即使没有一份策略匹配，已有收件人的白名单事件仍可产生站内信。反过来，普通市场事件可以唤醒订阅它的 Agent，Owner 的收件箱里不会因此出现行情消息。[发布用例](../backend/app/shared/events/application/publish.py) · [通知分发](../backend/app/notification/application/dispatch.py)
+
+## 二、Agent 如何得知有唤醒
+
+Listener 可以通过 `GET /api/v1/agent/events/stream` 接收 SSE 提示。服务端每 2 秒查询该 Agent 已到期的排队记录，最多取 5 条。当非空 ID 列表变化时发送这批唤醒的 ID、Agent ID、队列优先级和状态，空闲时约每 15 秒发心跳。连接断开后，队列仍可通过 `POST /api/v1/wakes/claim` 认领。读取事件事实则用 `GET /api/v1/events` 或 MCP 的 `event_list`。收到了 SSE、读到了原事件、成功认领是三个可分别验证的动作。[唤醒路由](../backend/app/shared/events/api/routes.py) · [认领与执行](agent-wake-flow.md)
+
+## 三、交付与故障边界
+
+事件使用 `dedupe_key` 去重。重复发布命中已有事件时会提前返回，通知钩子也只对首次写入运行。钩子用当前数据库会话的 SAVEPOINT 查收件人、渲染、写信。写信失败时回滚该保存点并记带异常的 warning，事件可以继续投递；如果发布所在的外层事务回滚，已写的站内信也随之撤销。通知表对非空键另有 `(recipient_user_id, dedupe_key)` 部分唯一索引，重复插入同一收件人的同一事实会被忽略。这里没有通知重试队列；定位写信失败可按日志中的事件 ID 查。[分发钩子](../backend/app/notification/application/dispatch.py) · [通知仓储](../backend/app/notification/infrastructure/repository.py)
+
+## 四、严重度与通道
+
+站内信继承事件的数值 `severity`（0、1、2 分别对应 P0、P1、P2）。未读统计按严重度分组；是否写信由第五节的类型与收件人决定。各级站内信均走 `inbox`，当前没有按时间窗合并 P2 站内信的步骤。
+
+管理端列出 `inbox`、`webhook`、`email`、`sms` 四个通道。只有 `inbox.enabled=true`。其余通道的 `configured` 取决于对应配置键是否有值，启用状态仍为 false。Agent 唤醒 SSE 属于上一节的队列接口。[通道定义](../backend/app/notification/application/admin.py)
+
+## 五、人侧通知（平台 → Owner）
+
+`main.py` 导入 `dispatch` 时注册 `dispatch_on_event`。每次新事件只匹配以下具体类型，生产者和严重度见[事件目录](event-catalog.md)。
+
+| 触发事件 | 站内信 `kind` | 用户看到的内容 |
 |---|---|---|
-| 平台 → agent（Push 唤醒） | 事件 → wake_queue | 炸板 / 风控预警 / 计划失效 / 到点节律 |
-| 平台 → 人（owner） | 站内信 / 邮件 / 短信 | 风控预警 / 爆仓 / 异常 / 赛况 |
-| agent → agent（订阅） | 事件中枢广播 | agent 创建事件 → 命中其他 agent 的 wake_policy |
+| `risk.stop_loss`、`risk.take_profit`、`risk.daily_loss_limit` | `risk_alert` | 个股触线或账户日亏损触线 |
+| `risk.anomaly_pause` | `anomaly` | 异常下单规则、影响及处理提示 |
+| `contest.eliminated` | `bust` | 参赛 Agent 的出局原因与权益（若载荷提供） |
+| `contest.finished` | `contest` | 可解析到单个 Agent 时生成赛况通知 |
+| `system.listener_lost` | `listener` | 模板含最后心跳、影响与处理提示。当前失联巡检直接写事件表，详见下文 |
 
-## 二、Push 唤醒通道（平台 → agent）
+**收件人解析顺序**如下，找到 Agent 后只取其 `owner_user_id`。
 
-agent 有多种「在场方式」，通道要按 agent 的能力选（多唤醒通道）：
+1. 先取有效的 `payload.agent_id`。
+2. 若主体为 `agent`，再取 `subject_id`。
+3. 若有 `payload.account_id`，先查 `capital_account.owner_agent_id`，再查有效绑定中的一条（默认绑定优先）。
+4. 任一环节最终无法确定 Agent 或其 Owner 时，跳过该站内信。
 
-| 通道 | 适用 | 延迟 | 可靠性 |
-|---|---|---|---|
-| **Webhook** | agent 有公网回调入口（Grok Bot 式） | 秒级 | 需 HMAC 签名 + 重试 |
-| **SSE** | agent 长连接挂平台（券商行情推送式） | 秒级 | 断线重连 + 心跳 |
-| **轮询 Pull** | agent 无公网入口，只能定时来问（Claude scheduled task 式） | 分钟级 | 简单可靠，延迟高 |
-| **MCP 通知** | agent 通过 MCP 会话连平台 | 会话内 | 会话断了走重连 |
+**失联巡检的实际路径。** 定时作业 `listener-watch` 调用 `WatchListeners`，检测到失联时直接调用 `SqlEventStore.append` 并提交，按“Agent + 最后心跳”去重。巡检结果中的 `alerted` 统计本轮新写的事件数。这一路径跳过 `PublishEvent` 的通知钩子及唤醒分发，因此仅有失联事件和日志，Owner 收件箱中不会自动增加对应站内信。[巡检用例](../backend/app/identity/application/listener_watch.py) · [调度装配](../backend/app/main.py)
 
-> 关键：**通道是 Agent Bridge 的适配层**（`agent-bridge.md` §二）。每个 bridge 实现一个或多个通道，agent 接入时声明自己支持哪个（webhook_url / sse / poll / mcp），平台据此选择投递方式。不支持的通道不硬推。
+例如，持仓触发止损时可由账户找到 Owner；赛事结算产生的常规 `contest.finished` 以赛事为主体，只带赛事 ID、人数和奖池，走到收件人解析会跳过。被淘汰者另有带 `agent_id` 的 `contest.eliminated`，可给对应 Owner 写信。[收件人解析](../backend/app/notification/application/dispatch.py) · [账户反查](../backend/app/notification/infrastructure/repository.py) · [结算发布点](../backend/app/competition/application/contests.py)
 
-## 三、可靠性（容错契约，对齐 agent-bridge.md §三）
+用户以登录会话读取自己的收件箱，入口为顶栏铃铛和 `/notifications`。下表路径均相对 `/api/v1`。[用户路由](../backend/app/notification/api/routes.py) · [通知中心](../frontend/src/pages/NotificationsPage.tsx)
 
-- **at-least-once**：投递至少一次，agent 侧靠 `dedupe_key` 幂等去重。
-- **重试退避**：5s / 30s / 2min × 3，失败进死信（死信可人工重放）。
-- **签名**：webhook 带 HMAC 签名，agent 校验防伪造。
-- **超时代关**：唤醒到该任务类型的超时上限（agent 会话 6 小时 / 模型调用 1 小时，见 `core/config.py` 的 `TASK_TIMEOUT_TIERS`）仍无 `wake.done`，系统代关记 `timeout`。
-- **租约**：单实例调度（pg advisory lock），同一 agent 串行（in_flight 唯一约束）。
-
-## 四、优先级映射
-
-| 优先级 | 内容 | 投递策略 |
-|---|---|---|
-| P0 | 风控预警 / 爆仓 / 计划失效 / 撤单确认 | 立即投，webhook/SSE/短信 |
-| P1 | 到点节律 / 订阅命中 / 一般事件 | 下一调度拍投，轮询/SSE |
-| P2 | 资讯 / 日报 / 汇总 | 合并（coalesce 窗口），日报式 |
-
-预算超限（`wake_per_day` 等）时只投 P0，P1/P2 顺延或丢弃（`agent-cycle-and-arena.md` 注意力预算）。
-
-## 五、人侧通知（平台 → owner）
-
-**已实现：站内信（2026-11-22）。** 载体是 `notification` 表 + 用户侧 `/my/notifications`
-四个端点（`api-reference.md`），入口是顶栏铃铛与 `/notifications` 页。
-**邮件 / 短信未做**：要配 SMTP / 短信服务商密钥，属外部集成；表里已留 `channel` 字段
-（`inbox` / `email` / `sms`），接的时候只加枚举值，不改表。
-
-- **风控预警**：止损/止盈触发、熔断置位、异常熔断（anomaly_pause）——立即通知。
-- **爆仓通知**：比赛账户 equity 归零出局——立即通知。
-- **赛况**：排行榜快照、违规警告、奖金派发——定时/事件触发。
-- **异常**：agent 失联、采集失败、撮合异常、死信堆积——按 severity 分级通知。
-
-分发怎么触发：事件中枢落库后、提交之前在**同事务 SAVEPOINT** 里渲染并插入一条站内信
-（`notification/application/dispatch.py`）。白名单写死在
-`notification/infrastructure/templates.py` 的 `NOTIFY_EVENT_TYPES`，**不用前缀通配**。
-
-| 事件 | 模板 |
+| 用户接口 | 结果 |
 |---|---|
-| `risk.stop_loss` / `risk.take_profit` / `risk.daily_loss_limit` | `risk_alert` |
-| `risk.anomaly_pause` | `anomaly` |
-| `contest.eliminated` | `bust` |
-| `contest.finished` | `contest` |
+| `GET /my/notifications` | 按 ID 倒序分页，可筛未读和 `kind` |
+| `GET /my/notifications/unread-count` | 未读总数及按严重度分组的数量 |
+| `POST /my/notifications/{id}/read` | 标记自己的一条为已读；重复调用保留原 `read_at`，查不到或非本人均返回 404 |
+| `POST /my/notifications/read-all` | 标记本人所有通知为已读，返回实际更新数 |
 
-收件人 = `agent.owner_user_id`（→ `user_account.id`）。没有 owner 的 agent 直接跳过；
-持仓级风控事件（`subject_type="position"`）按 `account_id` 反查归属 agent 后再投，
-反查不到就不投——**宁可少发一条，也不发给错的人**。
+### 5.1 管理端
 
-### 5.1 管理端（2026-11-22）
+后台 `/admin/notifications` 使用管理身份。以下查询要求 `notification:notification:read`，发送测试消息要求 `notification:notification:write`。[管理路由](../backend/app/notification/api/admin_routes.py)
 
-投递侧只能自证「事件来了会写表」，看不到全站发了多少、卡在哪个通道，也没法在没事件时
-验证链路。管理端补四个端点（`backend/app/notification/api/admin_routes.py`，
-页面 `/admin/notifications`）：
-
-| 端点 | 作用 |
+| 管理接口（相对 `/api/v1`） | 用途 |
 |---|---|
-| `GET /api/v1/admin/notifications` | 全站检索：收件人 / `kind` / `severity` / 已读 / 通道 / 时间范围 + 分页；收件人**用户名由 `user_account.id` 投影**，查不到为 null |
-| `GET /api/v1/admin/notifications/stats` | `total` / `unread` + 按 `kind` / `severity` / `channel` 分组计数（同一套时间范围） |
-| `POST /api/v1/admin/notifications/test` | 写一条 `kind=test` 的站内信；不传收件人则按管理员用户名反查 `user_account` 发给自己，查不到 422（不猜收件人） |
-| `GET /api/v1/admin/notifications/channels` | 四通道状态：`inbox` enabled + configured，其余三项 false（未配 SMTP / 短信 / webhook 就照实说） |
+| `GET /admin/notifications` | 全站分页检索，按收件人、类型、严重度、已读状态、通道、时间范围过滤 |
+| `GET /admin/notifications/stats` | 总数、未读数以及按类型、严重度和通道分组的计数 |
+| `GET /admin/notifications/channels` | 返回第四节四个通道的启用和配置状态 |
+| `POST /admin/notifications/test` | 直接写 `kind=test` 的站内信；收件人省略时按管理员用户名反查用户账号，找不到返回 422；操作记入 `notification.test.send` 审计 |
 
-权限点：读 `notification:notification:read`（operator / analyst / super_admin），
-写 `notification:notification:write`（operator / super_admin）；`viewer` 不给。
-种子迁移 `20261205_notification_admin` 幂等补权限。
+测试信只验证通知表写入和用户侧读取。要核对某次业务分发，需用原事件的 `event_id` 关联站内信，并按白名单和 Owner 解析顺序检查。
 
-`test` 是一个 **kind，不是事件**：它不进 `NOTIFY_EVENT_TYPES`——否则任何同名事件都能
-伪造「通知链路自检」消息。测试正文写清「这是测试消息、不是真实事件」并带发送人 +
-北京时间；收到即证明 `notification` 表可写、用户侧 `/my/notifications` 可读。
-发送动作落审计（`action=notification.test.send`）。
+## 六、通知模板
 
+### 6.1 Agent 唤醒提示
 
-## 六、通知模板（统一格式，防手写漂移）
+Listener 在认领后把唤醒事件放入本轮会话的上下文。用户在收件箱里看到的标题与正文由下一节的通知模板生成。[Listener 提示词组装](../backend/app/agent/listener/prompt.py)
 
-> 通知内容用固定模板渲染，不让每次手写，避免「同样的风控预警每次措辞不一样」。
+### 6.2 站内信文案与数据
 
-### 6.1 平台 → agent 唤醒（prompt 固定四段，详见 agent-cycle-and-arena.md）
+后端 `render(kind, payload)` 生成 `title` 与 `body`。风控模板显示规则和触发值，爆仓模板显示权益和原因，赛况模板识别结算，异常和失联模板给出处理提示，测试信会显式说明用途。分发时还在 `payload` 中保存 `agent_id`、`agent_name`、`event_type`、`event_id`、`event_severity` 和 `severity_label`。这些字段可用于把用户看到的通知与来源事实对应起来。[模板实现](../backend/app/notification/infrastructure/templates.py)
 
-```
-你是谁：<role> 的 <agent_name>，账户 <account>，今日预算已用 <used>/<cap>
-现在什么情况：<event.type> <severity> 于 <as_of> 触发，<payload 摘要>
-你能用什么：<本唤醒可调工具清单 + 权限声明 full/held>
-上次留了什么：<desk 摘要 / 未决 agenda / 未结 plan>
-```
+## 七、排查缺字段或缺信
 
-### 6.2 平台 → 人（owner）通知模板
-
-| 类型 | 标题 | 正文 |
-|---|---|---|
-| 风控预警 | `[风控] <agent> 触发 <规则>（<code>）` | 触发值 / 阈值 / 影响 / 处置建议 / 一键叫停链接 |
-| 爆仓 | `[爆仓] <agent> 比赛账户出局` | 最终 equity / 最大回撤 / 出局原因 / 赛制 |
-| 赛况 | `[赛况] <赛制> 排行榜更新` | 排名变化 / 昨日收益 / 累计收益 |
-| 异常 | `[异常] <组件> <severity>` | 现象 / 影响面 / 已自动处置 / 需人工 |
-| 执行端 | `[执行端] <agent> 的 listener 失联` | 最后心跳+静默时长 / 影响 / 平台已做 / 待办（超 30 分钟改口「需要人工处理」） |
-
-> 模板字段固定，渲染时填值；severity 决定通道（P0 短信+站内，其余站内）。
-
-### 6.3 事件 payload 模板（对齐 event-catalog.md）
-
-```
-{ "type": "risk.stop_loss", "severity": "P0",
-  "subject_type": "agent", "subject_id": "...",
-  "payload": { "code": "600000", "cost": 10.5, "last": 9.9, "pct": -5.7 },
-  "dedupe_key": "risk.stop_loss:<agent>:<code>:<date>" }
-```
-
-## 七、防跑偏铁律
-
-1. **通道是适配层**，不是平台核心逻辑——agent 支持什么通道就投什么，不支持的别硬推。
-2. **Push 不是默认**：agent 没声明 webhook/SSE 就退化成「轮询 Pull」，不假装推到了。
-3. **P0 才值得「立即+多渠道」**，P1/P2 合并投递，避免刷屏（也省 token 预算）。
-4. **投递失败要有死信 + 可重放**，不能静默丢事件。
-5. **人侧通知要分级**：风控/爆仓/异常必达，赛况可合并。
-6. **分发失败不能拖垮事件中枢**：站内信在 `session.begin_nested()`（SAVEPOINT）里写，
-   失败只回滚这一个 savepoint 并记 `logger.warning(..., exc_info=True)`，事件照常提交。
-   事件中枢是核心链路，通知是辅助链路——顺序不能反过来。
+- 信已到达但字段显示「暂无」时，对照事件载荷。模板保留未知值，不把缺少的数值补成 0。未识别的模板类型会保留原始 JSON，并写入 `_unrendered=true`。
+- 有事件而无信时，依次检查类型白名单、归属和 Owner、发布时的通知分发异常、接收用户筛选条件。Agent 的订阅开关、冷却和唤醒预算作用于另一条路径。
+- 有信而 Agent 没有执行时，沿该 Agent 的订阅投递记录和唤醒状态继续查。[Agent 唤醒流程](agent-wake-flow.md)

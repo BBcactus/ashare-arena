@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
+from uuid import UUID
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -46,6 +47,9 @@ from app.identity.infrastructure.models import (
 from app.identity.infrastructure.models import (
     UserAccount as UserAccountRow,
 )
+from app.shared.events.application.publish import PublishEvent
+from app.shared.events.domain.models import NewEvent
+from app.shared.events.infrastructure.sql_store import SqlEventStore
 
 
 def _principal(row: PrincipalRow) -> Principal:
@@ -78,6 +82,11 @@ def _agent(row: AgentRow) -> Agent:
         engine_bound_at=row.engine_bound_at,
         owner_user_id=row.owner_user_id,
         playbook_id=row.playbook_id,
+        capabilities_override=(
+            tuple(str(item) for item in row.capabilities_override)
+            if isinstance(row.capabilities_override, list)
+            else None
+        ),
         created_at=row.created_at,
         updated_at=row.updated_at,
         deleted_at=row.deleted_at,
@@ -144,7 +153,7 @@ class SqlIdentityRepository:
 
     async def touch_channel(
         self,
-        agent_id: int,
+        agent_id: UUID,
         *,
         kind: str,
         endpoint: str = "",
@@ -202,7 +211,7 @@ class SqlIdentityRepository:
                 existing.skill_version = skill_version
         await self.session.flush()
 
-    async def get_channel(self, agent_id: int, *, kind: str):
+    async def get_channel(self, agent_id: UUID, *, kind: str):
         from app.identity.infrastructure.models import BridgeChannel
 
         row = (
@@ -273,10 +282,23 @@ class SqlIdentityRepository:
     async def commit(self) -> None:
         await self.session.commit()
 
+    # -- 事件派发 ----------------------------------------------------------
+
+    async def emit(self, event: NewEvent) -> bool:
+        """落一条事件并派发（`PublishEvent`：匹配订阅 → 写 wake_queue → 跑 hooks）。
+
+        **不要换成 `SqlEventStore.append`**：`append` 只 INSERT，不匹配订阅也不写
+        `wake_queue`，agent 永远收不到通知（item 288 片2，`docs/design/event-catalog-audit.md` §2.3）。
+        `commit=False`：与业务写入同一个事务，由调用方 `commit()` 收口；
+        `PublishEvent` 里的 store 由本仓储的 session 构造，所以不会跨事务。
+        """
+        receipt = await PublishEvent(SqlEventStore(self.session)).execute(event, commit=False)
+        return receipt.created
+
     # -- 附加打法（agent_playbook_link，item 122） -------------------------
 
     async def _additional_links(
-        self, agent_ids: Sequence[int]
+        self, agent_ids: Sequence[UUID]
     ) -> dict[int, tuple[int, ...]]:
         """一次查完一批 agent 的附加打法，避免列表页 N+1。"""
         ids = list(dict.fromkeys(agent_ids))
@@ -310,7 +332,7 @@ class SqlIdentityRepository:
         ]
 
     async def replace_additional_playbooks(
-        self, agent_id: int, playbook_ids: Sequence[int]
+        self, agent_id: UUID, playbook_ids: Sequence[int]
     ) -> None:
         """整组替换附加打法（空列表 = 清空）；调用方负责去重与可见性校验。"""
         await self.session.execute(
@@ -332,12 +354,12 @@ class SqlIdentityRepository:
         await self.session.flush()
         return _principal(row)
 
-    async def get_principal(self, principal_id: int) -> Principal | None:
+    async def get_principal(self, principal_id: UUID) -> Principal | None:
         row = await self.session.get(PrincipalRow, principal_id)
         return _principal(row) if row is not None else None
 
     async def list_principals(self, *, kind: str | None = None) -> list[Principal]:
-        stmt = select(PrincipalRow).order_by(PrincipalRow.id)
+        stmt = select(PrincipalRow).order_by(PrincipalRow.created_at, PrincipalRow.id)
         if kind is not None:
             stmt = stmt.where(PrincipalRow.kind == kind)
         rows = (await self.session.execute(stmt)).scalars().all()
@@ -346,7 +368,7 @@ class SqlIdentityRepository:
     async def create_agent(
         self,
         *,
-        principal_id: int,
+        principal_id: UUID,
         name: str,
         role: str,
         max_position_pct: float,
@@ -357,7 +379,7 @@ class SqlIdentityRepository:
         memory_namespace: str,
         max_held_orders_per_day: int = 10,
         playbook_id: int | None = None,
-        owner_user_id: int | None = None,
+        owner_user_id: UUID | None = None,
     ) -> Agent:
         row = AgentRow(
             principal_id=principal_id,
@@ -378,13 +400,13 @@ class SqlIdentityRepository:
         await self.session.flush()
         return _agent(row)
 
-    async def get_agent(self, agent_id: int) -> Agent | None:
+    async def get_agent(self, agent_id: UUID) -> Agent | None:
         row = await self.session.get(AgentRow, agent_id)
         if row is None:
             return None
         return (await self._with_links([_agent(row)]))[0]
 
-    async def get_agents(self, agent_ids: list[int]) -> dict[int, Agent]:
+    async def get_agents(self, agent_ids: list[UUID]) -> dict[UUID, Agent]:
         """批量取 agent（榜单一次查完，避免逐行 N+1）。"""
         ids = list(dict.fromkeys(agent_ids))
         if not ids:
@@ -397,9 +419,9 @@ class SqlIdentityRepository:
         agents = await self._with_links([_agent(row) for row in rows])
         return {agent.id: agent for agent in agents}
 
-    async def get_agent_by_principal(self, principal_id: int) -> Agent | None:
+    async def get_agent_by_principal(self, principal_id: UUID) -> Agent | None:
         stmt = (
-            select(AgentRow).where(AgentRow.principal_id == principal_id).order_by(AgentRow.id)
+            select(AgentRow).where(AgentRow.principal_id == principal_id).order_by(AgentRow.created_at, AgentRow.id)
         )
         row = (await self.session.execute(stmt)).scalars().first()
         if row is None:
@@ -407,22 +429,36 @@ class SqlIdentityRepository:
         return (await self._with_links([_agent(row)]))[0]
 
     async def list_agents(self) -> list[Agent]:
-        rows = (await self.session.execute(select(AgentRow).order_by(AgentRow.id))).scalars()
+        rows = (await self.session.execute(select(AgentRow).order_by(AgentRow.created_at, AgentRow.id))).scalars()
         return await self._with_links([_agent(r) for r in rows])
 
-    async def list_agents_by_owner(self, owner_user_id: int) -> list[Agent]:
+    async def list_active_agents(self) -> list[tuple[UUID, str]]:
+        """在册 agent 的 `(id, name)`：`status='active'` 且未软删（item 265 随机唤醒用）。
+
+        只取这两列、不装配 `Agent` 聚合：随机唤醒只需要「名单」，装配角色/订阅是每次
+        唤醒自己的事。判停用**只看 `deleted_at` + `status`**，不看是否在线——唤醒由平台
+        入队，agent 不在线时 listener 拉起来时自然补上。
+        """
+        rows = await self.session.execute(
+            select(AgentRow.id, AgentRow.name)
+            .where(AgentRow.status == "active", AgentRow.deleted_at.is_(None))
+            .order_by(AgentRow.created_at, AgentRow.id)
+        )
+        return [(row.id, str(row.name)) for row in rows]
+
+    async def list_agents_by_owner(self, owner_user_id: UUID) -> list[Agent]:
         rows = (
             await self.session.execute(
                 select(AgentRow)
                 .where(AgentRow.owner_user_id == owner_user_id)
-                .order_by(AgentRow.id)
+                .order_by(AgentRow.created_at, AgentRow.id)
             )
         ).scalars()
         return await self._with_links([_agent(r) for r in rows])
 
     async def list_agents_by_owner_page(
         self,
-        owner_user_id: int,
+        owner_user_id: UUID,
         *,
         offset: int,
         limit: int,
@@ -459,14 +495,14 @@ class SqlIdentityRepository:
             await self.session.execute(
                 select(AgentRow)
                 .where(where_owner)
-                .order_by(AgentRow.id)
+                .order_by(AgentRow.created_at, AgentRow.id)
                 .offset(offset)
                 .limit(limit)
             )
         ).scalars()
         return await self._with_links([_agent(r) for r in rows]), total
 
-    async def get_agent_by_owner(self, owner_user_id: int, agent_id: int) -> Agent | None:
+    async def get_agent_by_owner(self, owner_user_id: UUID, agent_id: UUID) -> Agent | None:
         row = (
             await self.session.execute(
                 select(AgentRow).where(
@@ -478,7 +514,7 @@ class SqlIdentityRepository:
             return None
         return (await self._with_links([_agent(row)]))[0]
 
-    async def _update_agent_row(self, agent_id: int, values: dict[str, object]) -> Agent | None:
+    async def _update_agent_row(self, agent_id: UUID, values: dict[str, object]) -> Agent | None:
         if values:
             await self.session.execute(
                 update(AgentRow).where(AgentRow.id == agent_id).values(**values)
@@ -493,7 +529,7 @@ class SqlIdentityRepository:
 
     async def update_agent_profile(
         self,
-        agent_id: int,
+        agent_id: UUID,
         *,
         name: str | None = None,
         role: str | None = None,
@@ -535,16 +571,16 @@ class SqlIdentityRepository:
         return await self._update_agent_row(agent_id, values)
 
     async def set_agent_engine(
-        self, agent_id: int, engine: str | None, bound_at: datetime | None
+        self, agent_id: UUID, engine: str | None, bound_at: datetime | None
     ) -> Agent | None:
         return await self._update_agent_row(
             agent_id, {"engine": engine, "engine_bound_at": bound_at}
         )
 
-    async def set_agent_status(self, agent_id: int, status: str) -> Agent | None:
+    async def set_agent_status(self, agent_id: UUID, status: str) -> Agent | None:
         return await self._update_agent_row(agent_id, {"status": status})
 
-    async def mark_agent_deleted(self, agent_id: int, at: datetime) -> Agent | None:
+    async def mark_agent_deleted(self, agent_id: UUID, at: datetime) -> Agent | None:
         return await self._update_agent_row(
             agent_id, {"status": AgentStatus.DISABLED.value, "deleted_at": at}
         )
@@ -554,7 +590,7 @@ class SqlIdentityRepository:
     async def create_user_account(
         self,
         *,
-        principal_id: int,
+        principal_id: UUID,
         username: str,
         password_hash: str,
         display_name: str,
@@ -577,7 +613,7 @@ class SqlIdentityRepository:
         ).scalar_one_or_none()
         return _user_account(row) if row is not None else None
 
-    async def get_user_by_principal(self, principal_id: int) -> UserAccount | None:
+    async def get_user_by_principal(self, principal_id: UUID) -> UserAccount | None:
         row = (
             await self.session.execute(
                 select(UserAccountRow).where(UserAccountRow.principal_id == principal_id)
@@ -585,7 +621,7 @@ class SqlIdentityRepository:
         ).scalar_one_or_none()
         return _user_account(row) if row is not None else None
 
-    async def get_user_by_id(self, user_account_id: int) -> UserAccount | None:
+    async def get_user_by_id(self, user_account_id: UUID) -> UserAccount | None:
         row = (
             await self.session.execute(
                 select(UserAccountRow).where(UserAccountRow.id == user_account_id)
@@ -595,14 +631,14 @@ class SqlIdentityRepository:
 
     async def list_user_accounts(self) -> list[UserAccount]:
         rows = (
-            (await self.session.execute(select(UserAccountRow).order_by(UserAccountRow.id)))
+            (await self.session.execute(select(UserAccountRow).order_by(UserAccountRow.created_at, UserAccountRow.id)))
             .scalars()
             .all()
         )
         return [_user_account(row) for row in rows]
 
     async def update_user_password(
-        self, user_account_id: int, *, password_hash: str
+        self, user_account_id: UUID, *, password_hash: str
     ) -> None:
         await self.session.execute(
             update(UserAccountRow)
@@ -612,17 +648,17 @@ class SqlIdentityRepository:
         await self.session.flush()
 
     async def update_user_status(
-        self, user_account_id: int, *, status: str
+        self, user_account_id: UUID, *, status: str
     ) -> UserAccount | None:
         return await self._update_user_row(user_account_id, {"status": status})
 
     async def update_user_display_name(
-        self, user_account_id: int, *, display_name: str
+        self, user_account_id: UUID, *, display_name: str
     ) -> UserAccount | None:
         return await self._update_user_row(user_account_id, {"display_name": display_name})
 
     async def _update_user_row(
-        self, user_account_id: int, values: dict[str, object]
+        self, user_account_id: UUID, values: dict[str, object]
     ) -> UserAccount | None:
         if values:
             await self.session.execute(
@@ -633,14 +669,14 @@ class SqlIdentityRepository:
             await self.session.flush()
         return await self.get_user_by_id(user_account_id)
 
-    async def get_password_hash(self, user_account_id: int) -> str | None:
+    async def get_password_hash(self, user_account_id: UUID) -> str | None:
         return (
             await self.session.execute(
                 select(UserAccountRow.password_hash).where(UserAccountRow.id == user_account_id)
             )
         ).scalar_one_or_none()
 
-    async def touch_user_login(self, user_account_id: int, *, at: datetime) -> None:
+    async def touch_user_login(self, user_account_id: UUID, *, at: datetime) -> None:
         await self.session.execute(
             update(UserAccountRow)
             .where(UserAccountRow.id == user_account_id)
@@ -652,7 +688,7 @@ class SqlIdentityRepository:
     async def create_api_key(
         self,
         *,
-        principal_id: int,
+        principal_id: UUID,
         key_hash: str,
         name: str,
         expires_at: datetime | None,
@@ -689,7 +725,7 @@ class SqlIdentityRepository:
             .values(status=ApiKeyStatus.REVOKED.value, revoked_at=at)
         )
 
-    async def list_api_keys(self, principal_id: int) -> list[ApiKey]:
+    async def list_api_keys(self, principal_id: UUID) -> list[ApiKey]:
         stmt = (
             select(ApiKeyRow)
             .where(ApiKeyRow.principal_id == principal_id)
@@ -703,8 +739,8 @@ class SqlIdentityRepository:
     async def create_pairing_code(
         self,
         *,
-        principal_id: int,
-        agent_id: int | None,
+        principal_id: UUID,
+        agent_id: UUID | None,
         code_hash: str,
         expires_at: datetime,
         engine: str | None = None,
@@ -736,8 +772,8 @@ class SqlIdentityRepository:
         self,
         *,
         session_id: str,
-        principal_id: int,
-        agent_id: int | None,
+        principal_id: UUID,
+        agent_id: UUID | None,
         kind: str,
         origin: str,
         access: str,
@@ -762,7 +798,7 @@ class SqlIdentityRepository:
         row = await self.session.get(SessionRow, session_id)
         return _session(row) if row is not None else None
 
-    async def revoke_sessions_for_agent(self, agent_id: int, at: datetime) -> int:
+    async def revoke_sessions_for_agent(self, agent_id: UUID, at: datetime) -> int:
         result = await self.session.execute(
             update(SessionRow)
             .where(SessionRow.agent_id == agent_id, SessionRow.revoked_at.is_(None))

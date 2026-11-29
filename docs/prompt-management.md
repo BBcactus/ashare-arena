@@ -2,12 +2,23 @@
 title: Prompt 管理（组装 / 上报 / 审计 / 模板）
 aliases: [prompt-management, prompt 审计, prompt 快照, 唤醒 prompt 查看]
 status: draft
-updated: 2026-11-25
+updated: 2026-11-29
 tags: [domain/agent, doc/design]
-code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/daemon.py, backend/app/agent/api/routes.py, backend/app/shared/events/api/routes.py, backend/app/agent/api/admin_agent_routes.py, frontend/src/pages/admin/AdminAgentsPage.tsx]
+code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/daemon.py, backend/app/agent/api/routes.py, backend/app/shared/events/api/routes.py, backend/app/agent/api/admin_agent_routes.py, backend/app/agent/api/admin_context_routes.py, backend/app/agent/application/context_audit.py, frontend/src/pages/admin/AdminAgentsPage.tsx, frontend/src/pages/admin/AdminContextTab.tsx, frontend/src/pages/admin/AdminContextSessionPage.tsx, frontend/src/lib/context-audit.ts]
 ---
 
 # Prompt 管理
+
+## 当前签发流程（listener 1.2.0）
+
+1. Listener 通过 `X-Arena-Prompt-Snapshot: 1` 认领唤醒。服务端在同一事务内记录 run、事件批次、合并后的 owner 指令和可用行情。
+2. Listener 同步 UUID 工作区，然后用 agent key 请求 `POST /api/v1/agent/runs/{run_id}/prompt`。请求可带本机 owner 笔记、事件游标和会话恢复信息。服务端校验归属和运行状态，按当前角色、可见 MCP 注册工具及已同步的记忆版本生成 system、full 和 resume。对同一活动 run 重试会得到同一份正文和快照 ID。
+3. CLI 或 ACP 根据握手结果选择内联或独立 system 通道。旧会话加载失败时使用当前快照的 full。角色或可见工具变化会触发会话重建。
+4. 服务端将生成记录写入 `run_prompt`。Listener 向同一路径下的 `/delivery` 回报快照 ID、attempt、所用变体、通道和执行结果。收尾后仍可补报投递结果。关闭 run 时清除原始签发数据，审计副本沿用正文脱敏、截断及保留策略。
+
+发布时先应用 `20261251_run_prompt_snapshot` 并升级服务端，再升级 listener。旧版 listener 在过渡期沿用原有认领及正文上报接口。若回滚数据库，同一唤醒多次认领后可能已有相同 session、variant 和 attempt 的审计记录，需要先归档并消除重复键才能恢复旧唯一索引。以下章节记录早期设计和历次演进。
+
+> **2026-11-26 演进（item 243）**：本文的存储/上报/分段/diff（§5–§9）仍是底座；读侧页面 IA 从「按轮看 prompt」升级为「按 CLI 会话看上下文」，见 [`design/agent-context-management.md`](design/agent-context-management.md)。两份文档的关系与取代范围写在新文档 §7。另：§2.1 的「服务端 0%」是 item 220 当时的现状，item 221/222 已落地上报与查看，以 §15.1 为准。
 
 ## 1. 一句话
 
@@ -95,7 +106,7 @@ code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/d
 |---|---|---|
 | **唤醒 prompt** | 平台为一次唤醒拼给 agent 的完整文本，本轮不再二次加工 | 提示词、system prompt、上下文包（「上下文包」是 Bridge 启动注入的另一物） |
 | **prompt 段（section）** | 唤醒 prompt 里一个连续区块（标题 + 正文） | 章节、模块、part |
-| **prompt 变体** | `full`（全量四段）与 `resume`（续用增量） | 完整版 / 精简版、长 prompt / 短 prompt |
+| **prompt 变体** | `full`（全量：按角色档位选段）与 `resume`（续用增量） | 完整版 / 精简版、长 prompt / 短 prompt |
 | **prompt 快照** | 上报入库的那一条记录（含正文、分段、会话事实） | 存档、dump |
 | **唤醒 prompt 模板** | 服务端可下发的段落骨架（P3 才存在），占位符引用各段文本 | 提示词模板、prompt 版本（与比赛的 `prompt_version` 冲突） |
 
@@ -168,13 +179,32 @@ CREATE INDEX ix_run_prompt_sha       ON run_prompt (content_sha256);
 |---|---|---|---|
 | 10 agent × 96 轮/天 | ≈ 5.8 MB | ≈ 175 MB | ≈ 530 MB |
 
-保留策略（一条调度任务，P1 落地）：
+保留策略（调度任务 `agent-context-cleanup`，item 243 S5 已落地，每日 04:10）：
 
 | 数据 | 保留 | 到期动作 |
 |---|---|---|
-| 正文 `content` + `sections[].start/end` 的有效性 | 90 天 | 置 `content=''`、`truncated=true`，保留 `content_chars/content_sha256/sections[].key/title/source` |
-| 行（元数据：谁、哪轮、哪变体、多少字、复用判定） | 180 天 | 物理删除 |
+| `run_prompt` 正文 `content` + `sections[].start/end` 的有效性 | **30 天**（`AGENT_CONTEXT_RETENTION_DAYS`） | 置 `content=''`、`truncated=true`；`sections` 只留 `key/title/source`；清理时间写 `session.purged_at`（不新加列） |
+| `agent_conversation_events` 的 `tool_result.payload.content` | **30 天**（同一保留期） | 按 UTF-8 字节截到 **8KB**（`AGENT_CONTEXT_TOOL_RESULT_MAX_BYTES`），payload 里写 `truncated=true` + `purged_at` + `purged_chars`；事件行与 `call_id/status/bytes` 等元数据原样 |
+| 行（元数据：谁、哪轮、哪变体、多少字、复用判定） | 不在本片范围 | **不删行**（行级删除另拍板，设计稿 §9 明确本次不做） |
 | 单条上限 | 65536 字符 | 超限截断，`truncated=true`，越界的段从 `sections` 里去掉并在详情页标注「被截断」 |
+
+**为什么是 30 天而不是 90 天**：owner 在 S5 拍板。页面从「按轮看 prompt」升级成「按 CLI 会话看上下文」
+之后，正文只是排查窗口（「上周那轮为什么这么干」），长期资产是元数据——token/verdict/复用判定/字数/sha
+全部永久保留，统计与回看不受清理影响。库存量按 30 天算只有上表 90 天列的三分之一。
+
+**释放语义（只清大字段，绝不删行）**：
+`run_prompt` 清 `content` 与 `sections` 的有效区间，保留 `content_chars/content_sha256/sections[].key/title/source/session` 里除 `purged_at` 外的全部字段；
+读侧 `_prompt_brief` 把 `session.purged_at` 提成顶层 `purged_at`，前端据此显示「正文已清理」而不是「正文为空」。
+`tool_result` 选**截断**而不是置空：`agent_conversation_events` 是 SSE 回放的唯一来源，置空后连
+「调了什么工具、返回了什么形状、报错头是什么」都看不到；前 8KB 足够保留常见行情/订单 JSON 与错误摘要，
+完整内容仍在本机 listener 日志里。`chat_message`（owner 对话）**不在清理范围**。
+
+**dry-run 默认开**：`AGENT_CONTEXT_CLEANUP_DRY_RUN=true`（默认），只统计命中行数、写日志与审计，
+不改任何数据。首次部署后先看审计里的 `tables.*.hit` 再关：`.env` 里写 `AGENT_CONTEXT_CLEANUP_DRY_RUN=false`。
+单批上限 `AGENT_CONTEXT_CLEANUP_BATCH_SIZE`（默认 500）：每批一次事务提交，游标按 id 前移；
+扫描谓词本身排除「已清干净」的行，所以重跑命中 0 行。每次运行落一条审计
+`system.agent_context.cleanup`（detail = 保留期/cutoff/dry_run/各表 scanned·hit·processed·batches·skipped_batches）。
+
 
 **不按 prompt 内容做「合规删除」**：它是审计对象，删正文只按时间，不按内容（否则审计可被选择性抹掉）。
 
@@ -285,15 +315,17 @@ claim → 拉四件套(desk/notes/events/agent.me) → 拼 full(+resume)
 ```python
 @dataclass(frozen=True, slots=True)
 class PromptSection:
-    key: str        # who / situation / tools / memory / recent / owner_notes / closing（续用：delta）
+    key: str        # who / role / playbook / situation / tools / owner_notes / closing（续用：delta；轮换：handoff）
     title: str      # 与正文里的 ## 标题一致
-    source: str     # agent.me / wake.claim / static.prompt / desk+note / event.recent / owner.notes
+    source: str     # agent.me / playbook / wake.claim / static.prompt / owner.notes / session.handoff
     text: str
 
-def build_prompt_sections(ctx, *, desk=None, notes=None, owner_notes="", recent=None) -> list[PromptSection]: ...
+def build_prompt_sections(ctx, *, owner_notes="", event_delta=None, memory_index="") -> list[PromptSection]: ...
 def build_prompt(...) -> str:            # 保留，内部 = render(build_prompt_sections(...))
-def build_resume_sections(ctx, *, owner_notes="") -> list[PromptSection]: ...
+def build_resume_sections(ctx, *, owner_notes="", event_delta=None, memory_index="") -> list[PromptSection]: ...
 def build_resume_prompt(...) -> str:     # 保留
+def resolve_prompt_profile(raw) -> dict  # 角色档位 → {sections, max_chars, playbooks}，必留段强制放回
+def split_prompt(ctx, ...) -> PromptSplit  # full / static / dynamic / sections，static 参与指纹
 def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 ```
 
@@ -305,20 +337,36 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 
 ### 7.2 段的实际清单（与 `docs/agent-wake-flow.md` §4.1 对齐）
 
-| key | 标题 | source | 全量 | 续用 | 备注 |
-|---|---|---|---|---|---|
-| `who` | `## 一、你是谁` | `agent.me` | ✓ | — | 非交易角色走 `_who_non_trader`（`prompt.py:122`） |
-| `situation` | `## 二、现在什么情况` | `wake.claim` | ✓ | — | **授权块（held/full）嵌在这一段里**，不是独立段 |
-| `tools` | `## 三、你能用什么工具` | `static.prompt` | ✓ | — | 静态常量；非交易角色换 `_non_trader_tools` |
-| `memory` | `## 四、上次你留了什么` | `desk+note` | ✓ | — | 截断：`open_questions` 5 / `watchlist` 10 / notes 3 |
-| `recent` | `## 最近事件（倒序）` | `event.recent` | 有则 ✓ | — | 10 条，超出追加「还有 N 条」 |
-| `owner_notes` | `## 五、owner 的持久指令` | `owner.notes` | 有则 ✓ | 有则 ✓ | 来自本机 `--notes` 文件 |
+> **item 273 S1 起口径变了**：system 段 = 下面 11 段全部（`PROMPT_SECTION_KEYS`，
+> `STATIC_SECTION_KEYS == frozenset(PROMPT_SECTION_KEYS)`），判据从「静态文本哈希」换成
+> `rebuild_key`（见 §15.6）。「必稳 / 半稳」二分只在 S1 之前的历史记录里有效。
+
+| # | key | 标题 | source | 全量 | 续用 | 备注 |
+|---|---|---|---|---|---|---|
+| 1 | `platform` | `## 平台：A股模拟盘竞技场` | `static.prompt` | ✓ | — | 常量 `PLATFORM_SECTION`：虚拟资金、3 秒撮合、交易时段、受 mandate 约束、数据以工具为准 |
+| 2 | `who` | `## 你是谁` | `agent.me` | ✓ | — | 只有身份句 + 权限口径；brief / mandate / 授权不在这里。非交易角色走 `_who_non_trader` |
+| 3 | `owner` | `## 你的 owner 与账户` | `agent.environment` | 有则 ✓ | — | **条件段**：没 owner 快照就整段消失；只给 display_name 与本金池，实时数字指向 `account_query` |
+| 4 | `competition` | `## 比赛` | `contest.snapshot` | 有则 ✓ | — | **条件段**：没 active 参赛整段消失；规则读 `contest.prompt_text`（版本化快照，标题降级嵌入）；>8 场截断给 `contest_list` 指针；账户映射异常记 gap |
+| 5 | `role` | `**角色设定**` | `agent.me` | 有则 ✓ | — | brief / 风格 / 持有周期 / 允许与禁止打法（mandate 已移到 `config`）；超出档位 `max_chars` 先截这一段 |
+| 6 | `playbook` | `## 这一轮怎么打` | `playbook`（listener 内置） | ✓ | — | 按事件类型选 `EVENT_PLAYBOOKS` 模板，角色档位 `playbooks` 可覆盖同名条目 |
+| 7 | `capabilities` | `## 你能做什么` | `agent.me` | ✓ | — | 六条：看 / 记 / 排 / 交易（可下单或只读）/ 本机 / 出网 + 技能包位置；由 `capabilities`、`trading_enabled`、`local_tools_allowed`、`allow_web` 拼 |
+| 8 | `tools` | `## 你能用什么工具` | `static.prompt` | ✓ | — | 静态常量，**必须与 `access` 无关**；非交易角色换 `_non_trader_tools` |
+| 9 | `subscriptions` | `## 你的订阅` | `agent.environment` | ✓ | — | `wake_policy` 快照：`on`（>12 条按域归并）/ `where` 摘要 / 优先级 |
+| 10 | `config` | `## 当前配置` | `agent.environment` + `agent.me` | ✓ | — | 角色 / 打法 / 附加打法 / mandate 四档 / 每日额度 / 自动执行 / 盯盘数 |
+| 11 | `closing` | `## 收尾（必须）` | `static.prompt` | ✓ | — | `CLOSING_RULES`；续用轮不再重发（S1 起它也在 system 里） |
+| — | `situation` | `## 现在什么情况` | `wake.claim` | ✓ | — | **动态段**：来源 / 事件 / 会话号 / 时间 / 事件增量 / 授权块（held/full） |
+| — | `owner_notes` | `## owner 的持久指令（只读，不许改）` | `owner.notes` | 有则 ✓ | 有则 ✓ | **动态段**：来自本机 `--notes` 文件 |
 | `delta` | `## 新的一轮唤醒…` | `wake.claim` | — | ✓ | 来源/事件/会话号/时间/授权/角色提示 |
 | `handoff` | `## 交接摘要（上一会话已轮换…）` | `session.handoff` | 轮换轮才有 | — | 由 `daemon.py` 追加（`daemon.py:1125`），**不在 `build_prompt` 里**；内容是最近 8 条 DM（`ARENA_ACP_HANDOFF_TURNS`，单条截 500 字） |
-| `closing` | `## 收尾（必须）` | `static.prompt` | ✓ | ✓ | `CLOSING_RULES`（`prompt.py:58`） |
+| — | `closing` | `## 收尾（必须）` | `static.prompt` | ✓ | — | `CLOSING_RULES`；S1 起它也在 system 里，续用轮不再重发 |
 
-> 续用只带 3 段（`delta`/`owner_notes`/`closing`），这正是「首次发送 vs 续用」在页面上的可见差异：
-> 同一个页面能算出「本轮省了 full 与 resume 的字数差」。
+> 记忆（desk / 笔记）与最近事件**不再是段**（item 243-S4 起改由 `desk_get` / `note_list` / `event_list` 按需拉，
+> `situation` 只留计数与入口）。旧版这里的两行 `memory` / `recent` 已删除。
+> system 段 = `PROMPT_SECTION_KEYS` 的 11 段全部（`STATIC_SECTION_KEYS` 与它相等），session 内一次组装、
+> 之后逐字节不变；判据是 `rebuild_key`（`rebuild_fingerprint(me, competition_signature)`），不是静态文本哈希。
+
+> 续用只带动态段（`delta` / `owner_notes`，有交接轮再加 `handoff`），这正是「首次发送 vs 续用」在页面上的
+> 可见差异：同一个页面能算出「本轮省了 full 与 resume 的字数差」。
 
 **分段必须在 `daemon.py` 组装，不能只改 `prompt.py`**：`handoff` 是 `build_prompt` 之外追加的（`daemon.py:1125`），
 只改 `prompt.py` 会让轮换轮的分段丢掉最后一段，页面上「段区间不重叠、覆盖正文实质内容」这条自查就对不上。
@@ -407,20 +455,76 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 - 服务端用 `difflib.unified_diff` 生成文本 diff；**截断到 200KB**，超了返回 `truncated=true` 让前端提示。
 - 段级比对按 `key` 对齐（不按顺序），这样「全量 vs 续用」也能比：缺的段标 `missing`，不是 `removed`（语义不同）。
 
+### 9.4 按 CLI 会话看上下文（item 243 S2）
+
+§9.2 的主键是「一行 prompt」，回答不了「这个 CLI 会话一共醒了多少轮、每轮是不是全量重发」。S2 加一组按会话/轮次聚合的只读端点，权限仍是 `agent:prompt:read`：
+
+| 端点 | 主键 | 关键返回 |
+|---|---|---|
+| `GET /api/v1/admin/agents/{agent_id}/context-sessions` | 一个 `context_session_id` 一行 | 起止、`turns`、`full_used`/`resume_used`/`unused_full`、`tokens{total,delta,samples}`、`origins{}`、`load_failed`、`last_verdict`；游标 `cursor` + `limit` |
+| `GET /api/v1/admin/agents/{agent_id}/context-sessions/{session_key}` | 会话 | 聚合头 + `turns[]`（每轮 `used` 变体 / `variants[]` / `unused_full` / `verdict` / `tool_calls`） |
+| `GET /api/v1/admin/runs/{run_id}/context` | 一轮（run） | `sent[]`（`used=true`）与 `alternates[]`（`used=false` 的备选，通常是 full）分开、`messages{user,assistant}`、`tools`（配对 + 分页）、`events.by_kind`、`gap` |
+| `GET /api/v1/admin/runs/{run_id}/events` | 一轮的事件流 | `kind` 过滤 + `sequence` 游标；`content`/`text` 提升为统一正文并默认截断 600 字符，`include=content` 才给全文（每页收到 20 条） |
+
+口径（每条都是踩过的坑，别改）：
+
+- **分组键是 `run_prompt.context_session_id`，不是 `session->>'prefix'`**。历史行只有 8 位前缀，凑不出完整 id；拿前缀当 id 会把两个不同会话并成一个，比「不知道」更坏。`context_session_id IS NULL` 的行**默认不进列表**（不只是历史：CLI 新开会话的首轮快照在 spawn 前上报，同样没会话号）；排查时显式传 `include_ungrouped=true` 才归一为 `session_key="__ungrouped__"` 一行（`reported=false`），详情接口对该 key 返回 404，单轮上下文按 run 查。
+- **「一轮」用 `run_id` 认，老数据没有 run 时退回 `session_id`（`wake:1234`）**。不能用 `'turn-run-'||run_id` 拼 batch 去 join：人工轮的 batch 是 `turn-<client_message_id>`（§5.4），拼出来永远 join 不上。
+- **`used` 是唯一事实**。一轮里 `full used=false` + `resume used=true` 是「续用轮」，实际发送的是 resume；`full_used` 只数 `used=true` 的 full，未发送的备选单列 `unused_full`，并在详情里放 `alternates`——混在一列会让「换了多少会话」变成「拼了多少次全量」。
+- **token 用 `session->>'total_tokens'`**（CLI 会话累计吞吐），不是 `run_record.token_used`（那是单轮消耗）。`total` 取最新值，`delta` = 末 − 首，`samples` 是取到值的行数——老 listener 没这个字段时是 `null`，不填 0。
+- **大字段默认摘要**：prompt 正文、消息（8K）、tool_result（600）、事件 payload 都要 `include=content` 才给全文（硬上限 200KB）；敏感内容（持仓、本机路径）不进列表响应，也不进审计 detail。
+- **工具调用按 `call_id` 配对**（兼容 `tool_call_id` / `tool_use_id`），缺结果的一条也保留（`result=null` + `status=running/error`），不静默丢掉；`tool_result` 的兜底行带 `unreported=true`。
+
+为什么没有做「事件清理 / 跨 agent 对比 / 在线编辑 prompt」：见设计稿 §9「不做」——本片只补读接口。
+
+
 ## 10. 前端页面
 
-不新建页面壳，落在既有后台（`frontend/src/pages/admin/AdminAgentsPage.tsx`）：
+页面壳仍在既有后台（`frontend/src/pages/admin/AdminAgentsPage.tsx`），主键从「一行 prompt」换成**一个 CLI 会话**（item 243 S3，设计稿 `docs/design/agent-context-management.md` §6）。
 
-1. **Agent 详情新增 `Prompt` tab**（现有 tab 列表 `:1156-1162`）。列表用 `Table` + 既有 `Pagination`，
-   徽章用 `Badge`，正文用 `react-markdown`（`components/ui/markdown.tsx`，与笔记同一份渲染）。
-2. **分段视图**：`Table` 三列（段 / 来源 / 字数），点一行滚到正文对应位置（用 `start/end` 定位）；
-   不写「下面是各段说明」这类小字（`frontend/CLAUDE.md` §0.1）。
-3. **两轮对比**：列表勾选两条 → 抽屉里两栏 diff（`same` 灰、`changed` 黄、`missing` 虚线），
-   顶部只给一个结论：`字数 +32，situation 变了`。
-4. **空态/异常态**：老 listener → 表格空态只写「listener 旧，未上报」+ 版本号；分段被拒 → 正文照常 + 一个 `无分段` 徽章。
-5. **owner 侧**（P2）：`/me/agents/:id` 加同一个只读面板，复用组件，只去掉跨 agent 的过滤能力。
+### 10.1 三个页面
 
-`admin-api.ts` 加 4 个 query 函数 + `queryKey: ["admin","agent",id,"prompts",...]`，与现有 `["admin","agent",id,"runs"]` 同构。
+| 路由 | 组件 | 看什么 |
+|---|---|---|
+| `/admin/agents/:agentId?tab=context` | `AdminContextTab.tsx` | 会话列表：一行一个 CLI 会话，点行进详情 |
+| `/admin/agents/:agentId/context/:sessionKey` | `AdminContextSessionPage.tsx` | 会话头 + 轮次表 + 选中轮详情 |
+| 同上 `?turn=<run_id>` | 同一个组件 | 单轮深链：实际发送 / 未发送备选 / 静态三段 / 工具时间线 / 消息 / 原始事件 |
+
+- tab 标签由 `Prompt` 改成「上下文」（`value="context"`）；**旧链接 `?tab=prompts` 在 `AdminAgentDetailPage` 里重定向到 `context`**，老书签不会 404。旧的 `AdminPromptTab.tsx` 先留着（`PromptDiffPane` 被会话详情复用），等新页面稳一轮再删。
+- 老分组已下线：列表不再出现 `session_key="__ungrouped__"`；旧书签访问 `/context/__ungrouped__` 时页面直接给「该分组已不再展示」空状态，不发请求（后端该 key 也是 404）。
+- 纯逻辑（每列显示什么、怎么截断、缺字段兜什么）全在 `frontend/src/lib/context-audit.ts`，`node --test` 钉住；页面组件只渲染，不再各自 `??`。
+
+### 10.2 列表每列的数据来源（字段名以后端 `context_audit.session_item` 为准）
+
+| 列 | 字段 | 备注 |
+|---|---|---|
+| 会话 | `context_session_id` 前 8 位 + `CopyButton` | 默认列表里没有 `null`；只在 `include_ungrouped=true` 时出现，显示「未分组」且不提供复制 |
+| 起止 / 时长 | `first_at` → `last_at`、`duration_seconds` | 只给一端时不拼 `— →` |
+| 轮数 | `turns` | `count(distinct run_id)`，不是 prompt 行数 |
+| 注入 | `full_used` / `resume_used` | `unused_full` 另起一行「N 条未发送」，**不进**注入计数 |
+| 换会话原因 | `last_verdict` | 截 24 字 + `title` 给全文；全是续用时为 `null` → `—` |
+| token | `tokens.total` / `tokens.delta` | 最新总量 + 本会话增量，`null` 显示 `—` 不当 0 |
+| 来源 | `origins{origin: 轮数}` | `formatOrigin` 转人话，按轮数倒序 |
+| 端口 | `transport` / `cli` / `listener_version` | `reported=false` 或没版本时整行标灰（这类记录的计数不可信） |
+
+筛选：`from`/`to`（`datetime-local` → UTC ISO）、`cli`、`transport`、只看新会话（`full_used > 0`，**前端过滤**——后端没有这个参数）。分页是**游标**：`limit=20` + `next_cursor` 压栈，翻回上一页用栈里的游标，不换算 offset。
+
+### 10.3 「实际发送」与「未发送」怎么区分
+
+- 列表/轮次表：`used=null` 的轮次变体列写「未发送」（不是灰色全量）；`unused_full>0` 时额外一行「N 条未发送」。
+- 单轮详情：**① 实际发送**（`used=true`，默认展开，胶囊标 `system_channel`：新会话 / 沿用 / inline）与 **② 未发送的备选**（`used=false`，默认折叠，徽章写死「未发送」+ 一句「生成了但没有发送」）是两块独立卡片，不混一列。这条是本次要修的核心误读——原来 63 行里有 24 行是没发送的 full 备选。
+
+### 10.4 其余交互
+
+1. **分段视图**：`Table` 六列（段 / 静态·动态 / 来源 / 字数 / 占比 / 区间）；区间在没拉正文时是 `—`。
+2. **两轮对比**：保留，但改成**会话内**（同一 `sessionKey` 的相邻两轮），默认取最近两个带 prompt 的轮次；勾选两条可指定。
+3. **大字段按需**：进页面只拉摘要（`include` 不传）；点「加载正文」才带 `include=content`，工具结果全文走 `GET /admin/runs/{run_id}/events?kind=tool_result&include=content&limit=20`。原始事件默认折叠。
+4. **键盘**：轮次详情区 `↑`/`↓` 换轮（跳过没有 `run_id` 的老数据行，到边界停住），深链 `?turn=` 打开时自动滚到详情。
+5. **空态三种**：没跑过 / 老 listener 没上报（`listener.can_report_prompts === false`，带版本号）/ 筛选无结果；三者标题必须不同（下一步动作不同）。
+6. **owner 侧**（P2）：`/me/agents/:id` 复用同一面板，只去掉跨 agent 的过滤能力。
+
+`admin-api.ts` 新增 4 个请求函数（`listAdminContextSessions` / `getAdminContextSession` / `getAdminRunContext` / `listAdminRunEvents`）+ 对应类型，`queryKey` 走 `["admin","agent",id,"context-sessions"]` / `["admin","run",runId,"context"]`，与既有 `["admin","agent",id,"prompts"]` 同构。
+
 
 ## 11. 敏感信息与保留（取舍写清）
 
@@ -438,7 +542,7 @@ prompt 里有：mandate 比例、desk 主线判断、最近 3 条笔记（含 ev
 | 看正文要不要留痕 | **要**：详情接口写 `audit_log`（`action=admin.prompt.read`、`subject_type=prompt`、`subject_id`、`actor_type=admin`） | 读敏感数据本身是可审计事件；append-only，不提供「查看谁看过我的 prompt」以外的写入口 |
 | 脱敏 | **不做内容级脱敏**（会毁掉审计价值），但落库前做**密钥擦洗**：命中 `ARENA_[A-Z_]*KEY`、`sk-[A-Za-z0-9]{16,}`、`X-ZT-Key:` 的行替换为 `***` | 审计对象要原样，事故对象（误贴的 apikey）要抹掉 |
 | 是否导出 | 本期不给导出按钮/接口 | 导出会把私有上下文搬出可控边界；需要时按「一次一授权」另立接口 |
-| 正文保留 | 90 天（§5.3） | 覆盖「上周那轮为什么这么干」的排查窗口，控制库容 |
+| 正文保留 | 30 天（§5.3） | 覆盖「上周那轮为什么这么干」的排查窗口，控制库容；元数据永久保留 |
 | 日志级别 | listener 侧失败日志只记 `run_id/session/variant/error`，**不打正文**；服务端访问日志同样不打 body | 日志一旦带正文，保留期就被日志系统接管了 |
 
 ## 12. 模板管理：分期与理由
@@ -498,7 +602,7 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
 | **P0-d 读侧 API + 权限** | `backend/app/identity/domain/permissions.py`；迁移（角色加权限码）；`backend/app/agent/api/admin_prompt_routes.py`（列表/详情/diff）；`backend/app/main.py` 注册；`docs/api-reference.md`、`docs/admin-console.md` §3.2 | 无权限 403；列表不返回正文；详情写 `admin.prompt.read` 审计；diff 段级对齐（含 full vs resume） | 1 人日 | P0-a |
 | **P0-e 前端只读页** | `frontend/src/pages/admin/AdminAgentsPage.tsx`（Prompt tab）；`frontend/src/lib/admin-api.ts`；`frontend/src/lib/labels.ts`（段来源中文名/变体）；`docs/admin-console.md` | `npm run typecheck` + `build`；手机宽度不破版；老 listener/无分段/正文截断三态都有明确表现 | 1.5 人日 | P0-d |
 | **P0 合计** | — | — | **≈5.5 人日** | — |
-| **P1 保留期 + 会话时间线** | 调度任务 `prompt_cleanup`（`docs/collection-schedule.md` 登记）；`prompt-sessions` 端点 + 前端时间线 | 90 天外正文清空、元数据留 180 天；时间线能对上 `/new` `/resume` 审计 | 2 人日 | P0 |
+| **P1 保留期 + 会话时间线** | 调度任务 `agent-context-cleanup`（`docs/collection-schedule.md` 登记，item 243 S5 已落地）；`prompt-sessions` 端点 + 前端时间线（S2/S4） | 30 天外正文清空/截断，元数据保留；dry-run 默认开；时间线能对上 `/new` `/resume` 审计 | 2 人日 | P0 |
 | **P1.5 fallback 回写 + owner 侧** | `daemon.py` transport 回调 → 二次上报 `fallback=true`；`/api/v1/my/agents/{id}/prompts`（`UserDep` + `GetMyAgent`） | 退回全量的轮次页面标「全量(退回)」；owner 只能看自己的 agent（越权 404） | 1.5 人日 | P0 |
 | **P2 模板注册表 + 影子渲染** | 新表 + `backend/app/agent/application/prompt_template.py`（渲染器）+ admin 预览端点/页面；`docs/prompt-management.md` 补 P2 细节 | 影子 diff 能跑通现有 9 段（含 `handoff`）不丢段；不改变任何实际发送 | 3 人日 | P0 |
 | **P3 下发 + 灰度** | claim 响应扩字段；listener 渲染 + 回落；白名单开关；上报 `template_version` | 渲染失败自动回落且无异常；灰度开关能一键回滚；历史快照带模板版本 | 4~6 人日 | P2 |
@@ -590,8 +694,9 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
   再发一遍会让服务端的前缀缓存**整段失效**（对话前缀从第一句就变了），而内容其实没变——纯亏。
   所以复用轮 `session/load` 不带 `systemPrompt`，`session/prompt` 也从不带，通道记 `reused`。
   CLI 每轮新进程、绕不开每次都带 `--append-system-prompt`，那就把**文本本身**固定住：static 段只由
-  角色/mandate/工具表/收尾契约决定，不含时间、run id、会话号（`test_static_prompt_is_deterministic` 钉死）。
-- **system 段变了就换会话**：static 的指纹 `prompt.static_fingerprint(text)`（sha256 前 12 位）跟着会话记录走——
+  角色骨架（`who`）/ 工具表 / 收尾契约决定（item 267-S1：mandate 与 brief 已移出，见 §15.5），
+  不含时间、run id、会话号（`test_static_prompt_is_deterministic` 钉死）。
+- **system 段变了就换会话**：（item 273 S1 起这段换成 `rebuild_key`，见 §15.6；下面是当年的形状）static 的指纹 `prompt.static_fingerprint(text)`（sha256 前 12 位）跟着会话记录走——
   ACP 存在 `acp:<cli>` 紧凑 JSON 的 `sh` 字段，CLI 单独存在 `sh:<cli>` 键（裸键只放纯会话号，前端/服务端
   按纯字符串读）。每轮唤醒先比指纹：相等 → 复用、不注入；不等 → **不 resume，直接新开会话并注入**，并在
   本轮 progress 写「system 段变更（old→new），已换新会话」。老记录没有 `sh` 时按不一致处理（换一次会话），
@@ -615,6 +720,149 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
   的客户端本轮失败；③static 段预算不做内容裁剪（只守住 20000 字上限），超了先查是谁往里加东西；
   ④老 listener 不上报 `system_channel`，页面显示为空，不代表当时是 inline；
   ⑤换会话会丢一次对话上下文（代价是 agent 不会带着旧契约跑），指纹只覆盖 static，dynamic 变了不换会话。
+
+## 15.3 实现注记（item 243 S1a + S1b，2026-11-26）：静态段彻底不随授权变 + CLI 会话 id 落库
+
+- **根因（S1a）**：`prompt._tools()` 里混了一句随 `access` 变的 `order_place` 说明——
+  `held` 时是「本次 held：owner 开了「自动执行」才能在连续竞价内下……」，`full` 时只有
+  `` `order_place` ``。于是同一 agent 的 `static_hash` 每换一次唤醒来源就翻转（owner 发言
+  `human:N` → `full`，下一条平台事件 → `held`），续用闸判「system 段变更」→ 放弃复用、
+  `session/new` 重发全量。线上实测（2026-11-25~26，2 个 agent、63 行 `run_prompt`）15 次
+  全量里 **10 次**是这条，占已发送轮次的 1/4。
+- **改法**：`_tools()` 只留工具名（``- 动作：`order_place` `order_cancel` `watch_create` `watch_cancel` ``），
+  那句 held 限制挪进 `_situation()` 的 `elif ctx.access == "held":` 分支（该分支本来就在讲
+  「当次授权」，是它该待的地方）。**静态段从此只由角色/mandate/工具表/收尾契约决定**
+  （item 267-S1 又把 mandate 与 brief 移出必稳段，见 §15.5），
+  `test_static_section_ignores_wake_access` 钉死「human/full 与平台/held 的 static 逐字节相同」，
+  同时钉死「授权差异仍出现在 dynamic 里、`risk.autoexec_disabled` 不能丢」。
+- **一次性成本**：static 变了，部署后每个 agent 第一次唤醒会换一次会话（`session/new` + 全量）。
+  这是预期行为，不是回归——不换反而说明指纹没生效。`backend/tests/prompt_golden.json` 里
+  `trading_held_full_context.full` 的 sha256 因此变化（`aac9c618…` → `90a1d8cd…`），其余四个
+  case 逐字节不变。
+- **可观测（S1b）**：`run_prompt` 加 `context_session_id text NULL`——**本轮实际使用的 CLI 会话 id**：
+  ACP 是 `session/new` 返回的 `sessionId` 或 `session/load` 复用的那个 id，CLI 是 `--resume` 的 id，
+  没有会话（inline / 首轮 CLI 还不知道自己的会话号）就是 NULL。数据来源是传输层回调
+  `SystemPromptState(channel, context_session_id, load_failed)`——它本来就在 spawn 之前把
+  「这一轮走了哪个 system 通道」报给 daemon，会话 id 是同一时刻的同一份事实，所以扩这个回调
+  而不是新加一条上报路径。索引 `(agent_id, context_session_id, ingested_at DESC)` + `(batch_id)`：
+  前者给「按 CLI 会话分组」的聚合，后者给「按合批 join `chat_message` / `agent_conversation_events`」。
+  迁移 `20261238_ctxsession01_run_prompt_context_session`，`down_revision="20261237_watchprice01"`，只加列 + 索引。
+- **`session_info.load_failed`**：`session/load` 失败回退 `session/new` 时置真（`acp/transport.py` 的
+  `except (_AcpRpcError, AcpProtocolError, AcpAdapterExited, OSError, ValueError)` 分支）。它和
+  「判定换会话」是两回事：前者是会话接不上，后者是主动换。不分开就算不出真实回退率。
+  `session/load` 超时（`AcpReuseTimeout`）**不置真**——那条路径会 kill 进程重跑，走的是另一条分支。
+- **老行不回填**：历史 `run_prompt` 只有 `session->>'prefix'` 的 8 位前缀，凑不出完整 id；拿前缀
+  当 id 会让「两个不同会话」看起来是同一个，比「不知道」更坏。读侧默认不把它们列进会话列表（`include_ungrouped=true` 才见「未分组」桶）。
+- **验证**：`backend/tests/test_prompt_static_hash.py` 新增三条（授权无关的 static 哈希、有会话时
+  `context_session_id` 两轮都是同一 id、inline 轮落 NULL）；`test_prompt_system_channel.py` 在复用轮
+  与 load 失败回退轮各断言 `context_session_id` / `load_failed`；`test_prompt_report_contract.py`
+  的字段契约集合加 `context_session_id`。
+
+## 15.4 实现注记（item 243 S5，2026-11-26）：保留期清理落地 + dry-run 默认开
+
+- **代码**：领域规则 `app/agent/domain/context_cleanup.py`（保留期口径、UTF-8 截断、
+  `PURGED_AT_KEY`）；用例 `app/agent/application/context_cleanup.py`（`PurgeAgentContext`，
+  分批 + 游标 + dry-run + 审计）；adapter `app/agent/infrastructure/context_cleanup_repository.py`
+  （`SqlContextCleanupRepository`）。调度注册在 `app/main.py` 的 `scheduler.add_daily_job("agent-context-cleanup", time(4, 10), ...)`。
+- **配置**（`backend/app/core/config.py`，环境变量同名大写）：`AGENT_CONTEXT_RETENTION_DAYS=30`、
+  `AGENT_CONTEXT_CLEANUP_DRY_RUN=true`、`AGENT_CONTEXT_CLEANUP_BATCH_SIZE=500`、
+  `AGENT_CONTEXT_TOOL_RESULT_MAX_BYTES=8192`。
+- **SQL 语义**：`run_prompt` 一条 `UPDATE ... SET content='', truncated=true, sections=<只留 key/title/source>,
+  session = session || {"purged_at": ...} WHERE ingested_at < cutoff AND content <> ''`；
+  tool_result 先按 `kind='tool_result' AND jsonb_typeof(payload->'content')='string' AND
+  octet_length(payload->>'content') > 8192 AND created_at < cutoff` 取 id，逐行取 payload 在 Python
+  按 UTF-8 字节截断后 executemany 写回（SQL 切不干净多字节字符）。两表都**不 DELETE**。
+- **不新加列**：清理时间写在现有 `session` JSONB 的 `purged_at` 键，读侧
+  `prompt_audit._prompt_brief` 提成顶层 `purged_at`。共享开发库没有（也不需要）迁移；
+  没有 `alembic` 变更。
+- **批次与幂等**：扫描谓词排除「正文已空 / 已截断」的行，keyset 按 id 前移；`batch_size` 同时是
+  单批扫描上限与单批 UPDATE 上限。重跑时两张表的 `hit` 都是 0。
+- **可观测**：每次运行一条 `logger.info` + 一条审计 `system.agent_context.cleanup`，detail 含
+  `retention_days/cutoff/dry_run/batch_size/tool_result_max_bytes` 与每张表的
+  `scanned/hit/processed/batches/skipped_batches`。dry-run 时 `processed=0`、`skipped_batches=batches`。
+- **真库现状（2026-11-26，只读统计，未执行清理）**：`run_prompt` 共 64 行、最老 2026-11-25，
+  30 天命中 `0`；`agent_conversation_events` 共 4722 行、最老 2026-11-20，30 天命中 `0`；
+  其中 `tool_result` 945 条、正文超 8KB 的 15 条（满 30 天后会被截断）。当前库龄不足 30 天，
+  所以 dry-run 的计数会全是 0——这是预期，不是任务没跑。
+- **验证**：`backend/tests/test_agent_context_cleanup.py`（dry-run 不写、分批游标、幂等、UTF-8 边界）
+  + `test_agent_context_cleanup_db.py`（真库：正文真空了、sections 去区间、元数据全留、tool_result
+  截到 8KB、未超期不动、重跑 0 行、批次上限生效）。真库用例用探针 agent `993711` + 固定 `now`
+  限定范围，不碰共享库里的真数据。
+
+## 15.5 实现注记（item 267-S1，2026-11-27）：prompt 三层分层 + 按角色组装
+
+设计稿 `docs/design/wake-cost-and-dynamic-prompt.md` §4.2/§4.3。目的不是「少写几个字」，而是让**同一角色的
+静态前缀在两种事件类型、两种 `access` 下逐字节不变**——前缀缓存命中（每次省约 2.4 万 token）与
+「改角色不触发会话重建」（每次省约 18 万 token）都靠这条。
+
+- **三层归位**（**已被 item 273 S1 取代**：11 段全进 system、判据换 `rebuild_key`，见 §15.6）：必稳 = `who` / `tools` / `closing`（仍在 system 通道，参与 `static_fingerprint`）；
+  半稳 = `role`（角色设定）+ `playbook`（这一轮怎么打），跟用户消息走、不进指纹；
+  动态 = `situation`（含授权块）/ `owner_notes` / `delta`。
+- **`who` 只剩身份骨架**：一句身份 + 一句权限口径（「以 mandate 为准，越权会被拒单，不要自己推算」）。
+  brief / 风格 / 持有周期 / 打法约束 / mandate 数字全部搬进 `role` 段——调一次额度不再换会话。
+- **`EVENT_PLAYBOOKS`**（`backend/app/agent/listener/prompt.py`）：8 类事件各一段「先看什么、什么时候不动手」，
+  按 `event_type` 精确匹配 → 域前缀（`risk.*` / `trading.*` …）→ `default`。模板是常量，同类事件逐字节相同。
+- **角色档位 `prompt_profile`**（`backend/app/strategy/domain/role_profile.py` 的 `default_prompt_profile(kind)`）：
+  `{sections, max_chars, playbooks, lite}`。`sections` 只筛可选段，`who` / `tools` / `closing` 由
+  `resolve_prompt_profile` 强制放回（收尾契约与权限口径不可被配置掉）；`max_chars`（默认 4000，0 = 不限）
+  只截半稳两段，先截角色再截打法，并留截断标记；`playbooks` 覆盖同名事件模板。
+- **下发链路**：`/agent/me`（`backend/app/identity/api/routes.py`，不是设计稿写的 `agent/api/routes.py`）
+  新增 `prompt_profile` 与它的平铺副本 `lite_profile`；`daemon._context` 读进 `WakeContext.prompt_profile`
+  再交给 `split_prompt`。`role` 表**没有** prompt_profile 列，S1 不写迁移，只按 kind 下发代码默认值；
+  老服务端不回这两个键 → `resolve_prompt_profile({})` 七段全开，信息量与改造前一致。
+- **lite 档位**：`default_lite_profile(kind)` 给出 `{enabled, event_types, max_per_day, max_output_chars}`，
+  默认只接 `agent.proactive_glance`，复盘角色默认关（`_LITE_DISABLED_KINDS`）。**执行路径不在本片**（S3/S4）。
+- **行为变更（合并后必读）**：段结构与静态段字节都变了 → 重启 listener 后每个 agent 换一次会话
+  （`session/new` + 全量，约 18 万 token/agent）。这是预期的一次性成本，选收盘后重启。
+  `backend/tests/prompt_golden.json` 五个 case 的 `full` 重生成；`resume` 一字未变（半稳段不进 resume）。
+- **验证**：新增 `backend/tests/test_prompt_layering.py` 15 条——同角色 × 4 组（`rule:limit_up`/held、
+  `human:directive`/full、`agent.proactive_glance`/held、`schedule.pre_plan`/full）static 逐字节相同且指纹相同；
+  改 brief / 风格 / 打法 / mandate 后指纹不变（动态变）；`who/tools/closing` 里不含 access、角色文本、mandate 数字；
+  必留段在最小 profile 下仍出现；半稳截断不碰必稳段；打法模板按事件类型切换。全量门禁与输出见 `docs/changelog.md`。
+
+## 15.6 实现注记（item 273 S1，2026-11-27）：system 组装 11 段 + `rebuild_key`
+
+设计稿 `docs/design/system-prompt-composition.md` §8 S1。目标：agent 一醒来就知道「我是谁、给谁打工、
+有多少钱、在比什么赛、能干什么、订阅了什么、边界在哪」，这些**全部进 system**，session 内一次组装、
+之后逐字节不变（前缀缓存）；**要不要重建**改由 `rebuild_key` 判，不再看静态文本。
+
+- **11 段**（`backend/app/agent/listener/prompt.py` 的 `PROMPT_SECTION_KEYS`，顺序即渲染顺序）：
+  `platform` → `who` → `owner` → `competition` → `role` → `playbook` → `capabilities` → `tools` →
+  `subscriptions` → `config` → `closing`。`STATIC_SECTION_KEYS = frozenset(PROMPT_SECTION_KEYS)`；
+  `DYNAMIC_SECTION_KEYS` = `situation` / `market_stream` / `event_delta` / `config_delta` /
+  `capital_delta` / `owner_notes` / `handoff`（后四个是 S2/S3 的预留键）。标题全部去编号。
+- **`owner` / `competition` 是条件段**：没有快照就整段不出现（连标题都没有），不硬凑。
+- **`competition` 不新造规则文案**：直接读 `contest.prompt_text`（版本化快照，`prompt_version` 一起渲染），
+  一级标题去掉、`##`→`####` 嵌入；无 active 参赛返回空串；多赛事按 `(start_date, contest_id)` 排序，
+  超 8 场只展开最近 8 场 + `contest_list` 指针；`ContestEntry.account_id` 映射坏了记 gap 行（不静默丢一场）。
+- **数据来源**：`GET /api/v1/agent/environment`（`backend/app/identity/infrastructure/agent_environment.py`
+  的 `environment_snapshot`，只组装时调一次）给 owner / 本金池 / 比赛账户 / 订阅 / 配置；
+  `GET /api/v1/agent/environment/rebuild-key`（`contest_rows`，轻查询，不读 `prompt_text`）每轮调。
+  后者仅返回 `competition_signature`，避免每轮把规则全文搬一遍。
+- **`rebuild_key`**：`rebuild_fingerprint(me, competition_signature)` = 对
+  `{v, role, role_kind, trading_enabled, capabilities, mandate, local_tools_allowed, allow_web,
+  owner_user_id, competition, sections, max_chars}` 做 `json.dumps(sort_keys)` 后 sha256 前 12 位。
+  **不含** brief / 打法文案 / 订阅 / 盯盘 / 净值名次——这些变只通知（S2a），不重建（owner 拍板：
+  不为文案更新扔掉 18 万 token 前缀缓存）。`PROMPT_BUILD_VERSION = 1`，段结构再变就 +1。
+- **`competition_signature`**：每场取 `(contest_id, account_id, account_name, prompt_version)`，
+  按 `(contest_id, account_id or 0)` 排序后哈希；无参赛 = 空串。报名 / 退赛 / 结算 / 换比赛账户 /
+  规则升版 → 签名变 → 重建；赛事改名、净值名次资金变 → 不变。
+- **会话记录**：`SessionRecord.static_hash` → `rebuild_key`，紧凑 JSON 键 `"sh"` → `"rk"`，
+  CLI 裸键前缀 `sh:` → `rk:`；`decode_record` 读 `data.get("rk", data.get("sh", ""))`——老记录存的是
+  静态文本哈希，算法不同必然不相等 → **每个 agent 首次唤醒换一次会话**（预期的一次性成本）。
+- **续用不再发静态段**：`build_resume_sections` 只发 `delta` + `owner_notes`（含 `closing` 也不发了，
+  它在 system 里）；`handoff` 仍由 `daemon.py` 追加。
+- **验证**：`backend/tests/test_prompt_layering.py`（22 条：`rebuild_key` 跨唤醒来源稳定、权限/账户/参赛变必重建、
+  文案与订阅变不重建）、`test_prompt_environment_sections.py`（19 条：条件段、排序截断、坏映射记 gap、
+  签名口径）、`test_prompt_rebuild_key.py`（12 条，替代已删除的 `test_prompt_static_hash.py`）、
+  `test_prompt_system_channel.py` / `test_acp_session_reuse.py` / `test_listener.py` / `prompt_golden.json`
+  同步重生成。`python scripts/check_docs.py` 0 error。
+- **未做（后续片）**：S2a（`agent.config_changed` 事件 + `config_delta`）、S2b（资金/比赛事件 + `capital_delta`）、
+  S3（`event_delta` / `market_stream` 拆分）、S4（silent 行为）、S5（`run_record.summary`，本期不做）。
+- **已知风险**：①`playbook` 按事件类型取模板但仍属 system，复用的会话看到的是**首次组装那轮**的打法模板
+  （设计稿 §3.6 的既定取舍：不为文案换会话，S3 由 `event_delta` 纠正）；②`competition` 段会把规则全文带进
+  system（单场 >4000 字截断），赛事多的 agent 首次成本更高；③老 listener 不认识新端点 → 三个新段缺席，
+  prompt 仍可跑（`_owner_lines` / `_competition` 空串）。
 
 ## 16. 参考
 

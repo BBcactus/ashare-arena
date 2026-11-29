@@ -31,6 +31,18 @@ class ArenaError(RuntimeError):
     """平台返回非 0 code 或网络不可达。"""
 
 
+class MemoryFileConflict(ArenaError):
+    """上传记忆快照撞版本（409）：`current` 是服务端当前那份（含正文）。
+
+    调用方必须把 `current.content` 另存成本地 `*.server.md`，本地版本保留——
+    「冲突保留两份」是 owner 定的口径，任何一边都不自动覆盖。
+    """
+
+    def __init__(self, message: str, *, current: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.current: dict[str, Any] = current or {}
+
+
 class ArenaClient:
     def __init__(
         self,
@@ -173,6 +185,45 @@ class ArenaClient:
         )
         response.raise_for_status()
         return self._unwrap(response.json())
+
+    # -- 记忆文件快照（item 243 S4，`docs/agent-memory.md` §3）-------------
+
+    async def memory_files(self, agent_id: str) -> list[dict[str, Any]] | None:
+        """拉服务端记忆快照（含正文）。失败返回 `None`：本轮沿用本地文件，绝不清空。"""
+        try:
+            response = await self._shared().get(
+                self._url(f"/agents/{agent_id}/memory/files"),
+                headers=self._headers,
+            )
+            response.raise_for_status()
+            fact = self._unwrap(response.json()).get("fact") or {}
+            items = fact.get("items")
+            return list(items) if isinstance(items, list) else []
+        except Exception as exc:  # noqa: BLE001 - 同步失败不能挡住唤醒
+            logger.warning("拉记忆清单失败（agent=%s）：%s", agent_id, exc)
+            return None
+
+    async def upload_memory_file(
+        self, agent_id: str, *, path: str, content: str, base_version: int
+    ) -> dict[str, Any]:
+        """上传一份记忆快照；409 抛 `MemoryFileConflict`（带服务端当前正文）。"""
+        response = await self._shared().post(
+            self._url(f"/agents/{agent_id}/memory/files"),
+            json={"path": path, "content": content, "base_version": int(base_version)},
+            headers=self._headers,
+        )
+        if response.status_code == 409:
+            try:
+                payload: dict[str, Any] = response.json()
+            except ValueError:
+                payload = {}
+            detail = (payload.get("data") or {}).get("detail") or {}
+            raise MemoryFileConflict(
+                str(payload.get("message") or "记忆版本冲突"),
+                current=detail.get("current") or {},
+            )
+        response.raise_for_status()
+        return dict(self._unwrap(response.json()).get("fact") or {})
 
     async def chat_messages(self, limit: int = 8) -> list[dict[str, Any]]:
         """读最近几条会话消息（升序）；拿不到返回空列表。
@@ -338,18 +389,45 @@ class ArenaClient:
         except Exception:  # noqa: BLE001 - 群聊回灌失败不该拖垮整轮
             return None
 
-    async def claim(self, *, agent_id: int | None = None, limit: int = 5) -> list[dict]:
+    async def issued_prompt(self, run_id: int, inputs: dict) -> dict:
+        for attempt in range(3):
+            try:
+                snapshot = await self._post(f"/agent/runs/{run_id}/prompt", inputs)
+                if (snapshot.get("run_id") != run_id or not snapshot.get("snapshot_id")
+                        or not isinstance(snapshot.get("system"), str)
+                        or "event_cursor" not in snapshot
+                        or not isinstance(snapshot.get("rebuild_key"), str)
+                        or not all(isinstance(snapshot.get(k), bool) for k in ("local_tools_allowed", "allow_web"))
+                        or not all(isinstance(snapshot.get(v), dict)
+                                   and all(isinstance(snapshot[v].get(k), str) for k in ("inline", "user"))
+                                   for v in ("full", "resume"))):
+                    raise ArenaError("平台返回的 prompt 快照格式错误")
+                return snapshot
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code < 500 or attempt == 2:
+                    raise
+            except httpx.TransportError:
+                if attempt == 2:
+                    raise
+            await asyncio.sleep(0.5 * (attempt + 1))
+        raise ArenaError("无法获取 prompt 快照")
+
+    async def report_delivery(self, run_id: int, body: dict) -> dict:
+        return await self._post(f"/agent/runs/{run_id}/prompt/delivery", body)
+
+    async def claim(self, *, agent_id: str | None = None, limit: int = 5) -> list[dict]:
         """取走待投递的唤醒项（幂等：同一 wake 不会被两个 listener 同时拿到）。"""
         params: dict[str, Any] = {"limit": limit}
         if agent_id is not None:
             params["agent_id"] = agent_id
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             response = await client.post(
-                self._url("/wakes/claim"), params=params, headers=self._headers
+                self._url("/wakes/claim"), params=params,
+                headers={**self._headers, "x-arena-event-receipts": "1", "x-arena-prompt-snapshot": "1"}
             )
             response.raise_for_status()
             data = self._unwrap(response.json())
-        return list(data.get("items") or [])
+        return [{**item, "requires_snapshot": True} for item in data.get("items") or []]
 
     async def done(
         self,
@@ -359,6 +437,8 @@ class ArenaClient:
         summary: str = "",
         next_at: str | None = None,
         token_used: int = 0,
+        run_id: int | None = None,
+        expected_run_id: int | None = None,
         usage: Mapping[str, int | str] | None = None,
     ) -> dict[str, Any]:
         """收尾一轮。
@@ -374,6 +454,10 @@ class ArenaClient:
             "next_at": next_at,
             "token_used": token_used,
         }
+        if expected_run_id is not None:
+            body["expected_run_id"] = expected_run_id
+        if run_id is not None:
+            body.update(run_id=run_id, finish_attempt=True)
         if usage:
             body.update(usage)
         async with httpx.AsyncClient(timeout=self.timeout) as client:
@@ -405,18 +489,12 @@ class ArenaClient:
             logger.warning("读未处理指令失败（按单条执行）：%s", exc)
             return []
 
-    async def desk(self) -> dict[str, Any]:
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.get(self._url("/desk"), headers=self._headers)
-                response.raise_for_status()
-                return self._unwrap(response.json()).get("fact") or {}
-        except (httpx.HTTPError, ArenaError) as exc:  # 上下文包缺失不该挡住唤醒
-            logger.warning("读 desk 失败：%s", exc)
-            return {}
+    async def recent_events(self, limit: int = 10) -> list[dict[str, Any]] | None:
+        """最近事件（S4 起 prompt 不再贴内容，只用来算「自上次唤醒新增 N 条」）。
 
-    async def recent_events(self, limit: int = 10) -> list[dict[str, Any]]:
-        """最近事件：合并投递后一次唤醒可能代表一批事件，读回来补全上下文。"""
+        返回 `None` 表示这次没拉到（HTTP 错误/结构不对）——调用方要说「用 event_list 查」，
+        不能把「不知道」写成「0 条」。
+        """
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 response = await client.get(
@@ -427,22 +505,7 @@ class ArenaClient:
                 response.raise_for_status()
                 return list(self._unwrap(response.json()).get("events") or [])
         except (httpx.HTTPError, KeyError, ValueError):
-            return []
-
-    async def notes(self, limit: int = 3) -> list[dict[str, Any]]:
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.get(
-                    self._url("/notes"),
-                    params={"limit": limit},
-                    headers=self._headers,
-                )
-                response.raise_for_status()
-                fact = self._unwrap(response.json()).get("fact") or {}
-                return list(fact.get("items") or [])
-        except (httpx.HTTPError, ArenaError) as exc:
-            logger.warning("读 notes 失败：%s", exc)
-            return []
+            return None
 
     async def me(self) -> dict[str, Any]:
         """`GET /agent/me` 的 data 是扁平的（agent_id/name/mandate/auto_level…）。"""
@@ -451,7 +514,44 @@ class ArenaClient:
             response.raise_for_status()
             return self._unwrap(response.json())
 
-    async def stream_wakes(self, *, agent_id: int) -> AsyncIterator[dict[str, Any]]:
+    async def environment(self) -> dict[str, Any]:
+        """`GET /agent/environment`：owner / 账户 / 本金池 / 比赛 / 订阅快照。
+
+        只在**渲染 system 段**时有意义（owner、competition、subscriptions 三段）。
+        读失败返回空 dict：那三段不渲染，其余段照旧——老服务端没有这个端点，
+        升级 listener 不能因此唤起失败。
+        """
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.get(
+                    self._url("/agent/environment"), headers=self._headers
+                )
+                response.raise_for_status()
+                data = self._unwrap(response.json())
+            return data if isinstance(data, dict) else {}
+        except (httpx.HTTPError, KeyError, ValueError) as exc:
+            logger.warning("读环境快照失败（环境段不渲染）：%s", exc)
+            return {}
+
+    async def rebuild_key(self) -> dict[str, Any]:
+        """`GET /agent/environment/rebuild-key`：每轮拉一次比赛签名（轻查询）。
+
+        失败返回空 dict（签名按「没有参赛」算）：本轮可能多想一次「配置变了」，
+        代价只是重建一次会话，比拿旧 system 段跑要好。
+        """
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.get(
+                    self._url("/agent/environment/rebuild-key"), headers=self._headers
+                )
+                response.raise_for_status()
+                data = self._unwrap(response.json())
+            return data if isinstance(data, dict) else {}
+        except (httpx.HTTPError, KeyError, ValueError) as exc:
+            logger.warning("读重建键失败（本轮按无参赛算）：%s", exc)
+            return {}
+
+    async def stream_wakes(self, *, agent_id: str) -> AsyncIterator[dict[str, Any]]:
         """SSE 长连接：服务端推一条唤醒就 yield 一次；断线由调用方退避重连。"""
         timeout = httpx.Timeout(self.timeout, read=SSE_READ_TIMEOUT_SECONDS)
         async with httpx.AsyncClient(timeout=timeout) as client, client.stream(

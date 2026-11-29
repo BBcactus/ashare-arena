@@ -84,47 +84,25 @@ test("run 与 note 合成倒序流水，被 run 挂过的 note 不单独成行",
   );
 });
 
-test("有判断 = 带 note 产出的 run + 独立 note 行", () => {
-  const rows = mergeDynamicRows(
-    [
-      run({
-        detail: { run_id: 1, state: "ok", outcome: "acted" },
-        outputs: [{ kind: "note", id: 7, title: "判断", at: "2026-11-23T10:00:30+08:00" }],
-      }),
-      run({
-        detail: { run_id: 2, state: "ok", outcome: "noop" },
-        at: "2026-11-23T09:00:00+08:00",
-      }),
-    ],
-    [note({ note_id: 9 })]
-  );
-  const filtered = filterDynamicRows(rows, "notes");
-  assert.equal(filtered.length, 2);
-  assert.ok(filtered.some((row) => row.kind === "note"));
-  assert.ok(
-    filtered.every((row) => row.kind === "note" || row.run.detail.run_id === 1)
-  );
-});
-
-test("有动手 / 有排程 / 异常 只看 run", () => {
-  const acted = run({ detail: { run_id: 1, outcome: "acted" } });
-  const noop = run({ detail: { run_id: 2, outcome: "noop" } });
-  const scheduled = run({
-    detail: { run_id: 3, outcome: "acted" },
-    outputs: [{ kind: "agenda", id: 5, title: "复盘", at: "2026-11-23T10:00:00+08:00" }],
-  });
-  const blocked = run({ detail: { run_id: 4, outcome: "blocked" } });
-  const failed = run({ detail: { run_id: 5, state: "timeout" } });
-  const p0 = run({ detail: { run_id: 6, state: "ok" }, severity: 0 });
-
-  assert.equal(runMatchesFilter(acted, "actions"), true);
-  assert.equal(runMatchesFilter(noop, "actions"), false);
-  assert.equal(runMatchesFilter(scheduled, "scheduled"), true);
-  assert.equal(runMatchesFilter(acted, "scheduled"), false);
-  assert.equal(isAnomaly(blocked), true);
-  assert.equal(isAnomaly(failed), true);
-  assert.equal(isAnomaly(p0), true);
-  assert.equal(isAnomaly(acted), false);
+test("filters match source event types independently of category and outcome", () => {
+  const rows = mergeDynamicRows([
+    run({ event_type: "human.directive" }),
+    run({ event_type: "market.limit_up", category: "system", detail: { outcome: "noop" } }),
+    run({ event_type: "market.break_board" }),
+    run({ event_type: "schedule.open" }),
+    run({ event_type: null }),
+    run({ event_type: "marketplace.limit_up" }),
+  ], [note()]);
+  assert.equal(filterDynamicRows(rows, "all"), rows);
+  assert.equal(filterDynamicRows(rows, "market.*").length, 2);
+  assert.equal(filterDynamicRows(rows, "human.directive").length, 1);
+  assert.equal(filterDynamicRows(rows, "schedule.*").length, 1);
+  assert.equal(filterDynamicRows(rows, "risk.*").length, 0);
+  assert.equal(runMatchesFilter(run({ event_type: "human.directive.extra" }), "human.directive"), false);
+  for (const prefix of ["agent", "risk", "contest", "system", "trading"] as const) {
+    assert.equal(runMatchesFilter(run({ event_type: `${prefix}.test` }), `${prefix}.*`), true);
+  }
+  assert.equal(isAnomaly(run({ severity: 0 })), true);
 });
 
 test("标题优先触发原因，产出摘要按 kind 计数", () => {

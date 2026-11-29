@@ -204,6 +204,38 @@ test("分段切块：区间乱序 / 重叠 / 越界都整份退化成段落切�
   }
 });
 
+test("分段切块：透传 segment，gap/tail/退化块为空串", () => {
+  const content = "AAAxxBBB";
+  const { blocks, sectioned } = buildPromptBlocks(content, [
+    { key: "who", title: "你是谁", source: "agent.me", start: 0, end: 3, segment: "static" },
+    {
+      key: "situation",
+      title: "情况",
+      source: "wake.claim",
+      start: 5,
+      end: 8,
+      segment: "dynamic",
+    },
+  ]);
+  assert.equal(sectioned, true);
+  assert.deepEqual(
+    blocks.map((block) => [block.title, block.segment]),
+    [
+      ["你是谁", "static"],
+      ["（无归属）", ""],
+      ["情况", "dynamic"],
+    ]
+  );
+
+  // 退化分块没有静态/动态信息，全部为空串，页面据此保持平铺。
+  const degraded = buildPromptBlocks("AAA\n\nBBB", []);
+  assert.equal(degraded.sectioned, false);
+  assert.deepEqual(
+    degraded.blocks.map((block) => block.segment),
+    [""]
+  );
+});
+
 test("无分段：长段落硬切，偏移能拼回原文", () => {
   const content = "a".repeat(5000);
   const chunks = chunkPromptText(content);

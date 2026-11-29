@@ -1,4 +1,6 @@
+import { EmptyState } from "@/components/market/data-state";
 import { Pagination } from "@/components/ui/pagination";
+import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Tooltip,
@@ -38,7 +40,7 @@ export function SectorRankList({
     );
   }
   if (rows.length === 0) {
-    return <p className="py-8 text-center text-xs text-muted-foreground">没有匹配的板块</p>;
+    return <EmptyState message="没有匹配的板块" />;
   }
   return (
     <TooltipProvider delayDuration={200}>
@@ -99,28 +101,12 @@ export function SortSwitch({
   value: string;
   onChange: (next: string) => void;
 }) {
-  const options: Array<{ key: string; label: string }> = [
-    { key: "share", label: "占比" },
-    { key: "change", label: "涨幅" },
-    { key: "zt", label: "涨停" },
+  const options = [
+    { value: "share", label: "占比" },
+    { value: "change", label: "涨幅" },
+    { value: "zt", label: "涨停" },
   ];
-  return (
-    <div className="flex shrink-0 items-center gap-1 rounded-md bg-muted p-0.5">
-      {options.map((option) => (
-        <button
-          key={option.key}
-          type="button"
-          onClick={() => onChange(option.key)}
-          className={cn(
-            "rounded px-2 py-0.5 text-[11px] text-muted-foreground",
-            value === option.key && "bg-background text-foreground shadow-sm",
-          )}
-        >
-          {option.label}
-        </button>
-      ))}
-    </div>
-  );
+  return <SegmentedControl options={options} value={value} onValueChange={onChange} />;
 }
 
 /** 资金池行（净流入/净流出）。 */
@@ -143,7 +129,7 @@ export function PoolRows({
   tone: "in" | "out";
 }) {
   if (rows.length === 0) {
-    return <p className="py-3 text-center text-[11px] text-muted-foreground">暂无数据</p>;
+    return <EmptyState message="暂无数据" />;
   }
   const max = Math.max(...rows.map((row) => Math.abs(toNumber(row.main_net) ?? 0)), 1);
   return (

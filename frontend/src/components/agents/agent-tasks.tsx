@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { ArrowDownLeft, ArrowUpRight } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -63,7 +64,7 @@ function TaskTable({
           <TableHead>标题</TableHead>
           <TableHead>{peerLabel}</TableHead>
           <TableHead>状态</TableHead>
-          <TableHead className="text-right">更新</TableHead>
+          <TableHead className="text-right tabular-nums">更新</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -109,14 +110,14 @@ function TaskTable({
 }
 
 /** 任务板：这个 agent 收到的 / 发起的任务，状态一眼可见（只读）。 */
-export function AgentTasks({ agentId }: { agentId: number }) {
+export function AgentTasks({ agentId }: { agentId: AgentId }) {
   const received = useAgentTasks(agentId, "received");
   const sent = useAgentTasks(agentId, "sent");
 
   return (
     <div className="grid gap-3 lg:grid-cols-2">
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="flex items-center gap-1.5 text-sm">
             <ArrowDownLeft className="size-4" />
             收到
@@ -135,7 +136,7 @@ export function AgentTasks({ agentId }: { agentId: number }) {
       </Card>
 
       <Card>
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="flex items-center gap-1.5 text-sm">
             <ArrowUpRight className="size-4" />
             发起

@@ -30,8 +30,9 @@
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime
+from decimal import Decimal
 from typing import ClassVar
 
 from app.marketdata.domain.models import (
@@ -387,6 +388,56 @@ class TemplateAdapter:
         """写板块资金流历史。返回写入行数；按 (board_code, trade_date) 幂等。"""
         raise _todo("upsert_sector_flow")
 
+    async def persist_sector_flow_ticks(
+        self,
+        *,
+        trade_date: date,
+        captured_at: datetime,
+        ticks: Mapping[str, object],
+        ingested_at: datetime,
+    ) -> int:
+        """写一拍的全市场逐只资金流快照（`sector_flow_tick`）。返回写入行数。
+
+        口径：`ticks` 是 `{6 位代码: FlowTick}`（main_net/amount/change_pct/price 都是原生单位，
+        缺就是 None，不填 0）；按 (captured_at, code) 幂等 upsert，同一拍重跑不产生重复行；
+        `captured_at` 是这一拍的采集时刻（不是 `ingested_at`）。盘中每 2 分钟一拍、约 5500+ 行。
+        不实现：盘中板块水位的读路径会退回最近一个收盘定格。
+        """
+        raise _todo("persist_sector_flow_ticks")
+
+    async def delete_sector_flow_ticks_before(self, cutoff: date) -> int:
+        """删除 trade_date < cutoff 的盘中逐只快照。返回删除行数；重跑幂等（删 0 行）。"""
+        raise _todo("delete_sector_flow_ticks_before")
+
+    async def sector_daily_latest(self, *, kind: str) -> date | None:
+        """该 kind 已收盘定格的最近交易日（`sector_daily` 有数据的最新 `trade_date`）。
+
+        读法：当天已有值 = 收盘口径已落库，水位读路径以它为准；没有返回 None。
+        """
+        raise _todo("sector_daily_latest")
+
+    async def latest_sector_flow_capture(self, *, trade_date: date) -> datetime | None:
+        """该交易日最新一拍盘中快照的 `captured_at`；没有返回 None。"""
+        raise _todo("latest_sector_flow_capture")
+
+    async def sector_live_board_amounts(self, *, captured_at: datetime) -> dict:
+        """把某一拍的逐只成交额按板块成分聚合成 `{board_code: Σamount}`。
+
+        返回：`{"amounts": Mapping[str, Decimal], "names": Mapping[str, str],
+        "kinds": Mapping[str, str]}`；`amount` 为 None 的个股不计入（不填 0）。
+        """
+        raise _todo("sector_live_board_amounts")
+
+    async def sector_share_history(
+        self, *, kind: str, before: date, days: int = 5
+    ) -> dict[str, list[Decimal]]:
+        """`before` 之前最近 `days` 个交易日的收盘 `sector_daily.share`，按日倒序。
+
+        返回：`{board_code: [share, ...]}`（只含非空 share）；不足 `days` 天时列表短于 days，
+        调用方据此判断 crowd 能不能算（不足给 null，不外推）。
+        """
+        raise _todo("sector_share_history")
+
     async def replace_sector_members(
         self,
         board_code: str,
@@ -493,8 +544,8 @@ class TemplateAdapter:
 
     async def upsert_news(
         self, items: Sequence[NewsItem], *, ingested_at: datetime
-    ) -> int:
-        """写资讯。返回写入行数；按 (source, external_id) 幂等去重。"""
+    ) -> list[str]:
+        """写资讯。返回真正新写入的 id 列表（已存在的不返回）；按 id 幂等去重。"""
         raise _todo("upsert_news")
 
     # ---- 集合竞价 ------------------------------------------------------------

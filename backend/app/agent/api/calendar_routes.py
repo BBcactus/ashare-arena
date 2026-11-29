@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import date
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 
@@ -34,7 +35,7 @@ async def calendar(
     from_: Annotated[date, Query(alias="from", description="起始日（含），北京日期")],
     to: Annotated[date, Query(description="结束日（含），北京日期，最多 62 天")],
     agent_id: Annotated[
-        int | None, Query(description="只看某个 agent；不传=我的全部 agent 并集")
+        UUID | None, Query(description="只看某个 agent；不传=我的全部 agent 并集")
     ] = None,
 ) -> dict:
     """按月取日历：每天是否交易日 + 当天条目（笔记/计划/议程/唤醒）+ 当天盈亏。"""

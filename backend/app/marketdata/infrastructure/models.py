@@ -356,6 +356,33 @@ class SectorMeta(Base):
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 
+class SectorFlowTick(Base):
+    """盘中逐只资金流快照（`sector-flow-live` 每 5 分钟一拍，item 270）。
+
+    `sector_flow_tick` 是盘中水位（`sector_water_get`）的**唯一**数据源：读路径只查这张表，
+    不现场打上游，agent 再多也不会放大东财压力（owner 2026-11-27 明确要求）。
+
+    粒度选个股而不是板块：板块级可以从个股级聚合，反过来不行；动态板块的成分每天重算，
+    只有逐只原始值才能保持口径可追溯。一天约 48 拍 × 5570 只 ≈ 27 万行，
+    保留期 `settings.sector_flow_tick_retention_days`（默认 5 天）由 16:36 清理任务删。
+    """
+
+    __tablename__ = "sector_flow_tick"
+    __table_args__ = (
+        # 读路径固定按 (trade_date, max(captured_at)) 取最新一拍
+        Index("ix_sector_flow_tick_date_captured", "trade_date", "captured_at"),
+    )
+
+    captured_at: Mapped[datetime] = mapped_column(TZ, primary_key=True)
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    price: Mapped[Decimal | None] = mapped_column(PRICE)  # 现价（f2）
+    change_pct: Mapped[Decimal | None] = mapped_column(RATIO)  # 当日涨跌幅（f3，ratio）
+    amount: Mapped[Decimal | None] = mapped_column(AMOUNT)  # 当日累计成交额（f6，元）
+    main_net: Mapped[Decimal | None] = mapped_column(AMOUNT)  # 当日累计主力净额（f62，元）
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
 class SectorFlowRecon(Base):
     """板块资金「本地 Σ成分股 vs 上游」的影子对拍留档（每天每 kind 一行，只留 5 天）。
 

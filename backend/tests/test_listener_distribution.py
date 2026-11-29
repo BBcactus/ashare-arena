@@ -6,17 +6,22 @@
 
 from __future__ import annotations
 
+import ast
 import io
 import os
+import re
 import shutil
 import subprocess
+import sys
 import zipfile
+from collections import deque
 from pathlib import Path
 
 import pytest
 
 from app.agent.listener import CAPABILITIES, __version__
 from app.agent.listener.bundle import build_zip, render_install_ps1, render_install_sh
+from tests.listener_uuid_fixtures import AGENT_3
 
 
 def _names(blob: bytes) -> set[str]:
@@ -38,12 +43,123 @@ def test_zip_keeps_package_layout_for_absolute_imports() -> None:
     assert "app/agent/listener/acp/transport.py" in names
 
 
+def _zip_module_index(archive: zipfile.ZipFile) -> dict[str, str]:
+    """包内 `.py` 条目 → 模块名（`app/a/b.py` → `app.a.b`，包的 `__init__.py` 归到包名）。"""
+    index: dict[str, str] = {}
+    for name in archive.namelist():
+        if not name.endswith(".py") or not name.startswith("app/"):
+            continue
+        module = name[:-3].replace("/", ".").removesuffix(".__init__")
+        index[module] = name
+    return index
+
+
+def _missing_app_imports(archive: zipfile.ZipFile) -> list[str]:
+    """从 listener 入口走一遍 import 闭包，返回包内缺失的 `app.*` 模块。
+
+    0.7.0 的教训：手写白名单只带了 `app/shared/kernel/agent_naming.py`，
+    `prompt.py` 的 `from app.shared.kernel.capabilities import ...` 在用户机器上直接
+    ModuleNotFoundError。这个检查按真实 import 关系验证包自洽，不是断言某几个文件名。
+    """
+    index = _zip_module_index(archive)
+    seen: set[str] = set()
+    missing: set[str] = set()
+    queue: deque[str] = deque(
+        [
+            "app.agent.listener.__main__",
+            "app.agent.listener.prompt",
+            "app.shared.kernel.capabilities",
+        ]
+    )
+    while queue:
+        module = queue.popleft()
+        if module in seen or module not in index:
+            continue
+        seen.add(module)
+        tree = ast.parse(archive.read(index[module]).decode("utf-8"), filename=index[module])
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if not alias.name.startswith("app."):
+                        continue
+                    if alias.name in index:
+                        queue.append(alias.name)
+                    else:
+                        missing.add(alias.name)
+            elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+                if not node.module.startswith("app"):
+                    continue
+                if node.module in index:
+                    queue.append(node.module)
+                else:
+                    missing.add(node.module)
+                # `from app.shared.kernel import capabilities`：name 也可能是子模块
+                for alias in node.names:
+                    full = f"{node.module}.{alias.name}"
+                    if full in index:
+                        queue.append(full)
+    return sorted(missing)
+
+
+def test_zip_contains_full_import_closure() -> None:
+    archive = zipfile.ZipFile(io.BytesIO(build_zip("http://arena.local")))
+    assert _missing_app_imports(archive) == []
+
+
+def test_zip_ships_whole_shared_kernel() -> None:
+    names = _names(build_zip("http://arena.local"))
+    # listener 与平台共用内核语义；以后 import 任何一个 kernel 模块都不该再漏
+    kernel = sorted(n for n in names if n.startswith("app/shared/kernel/") and n.endswith(".py"))
+    assert "app/shared/kernel/capabilities.py" in names
+    assert "app/shared/kernel/time.py" in names
+    assert len(kernel) >= 16
+
+
+def test_extracted_package_imports_without_repo_sources(tmp_path: Path) -> None:
+    """解压到空目录后只靠包内源码就能 import——这是 0.7.0 崩溃的真实场景。"""
+    zipfile.ZipFile(io.BytesIO(build_zip("http://arena.local"))).extractall(tmp_path)
+    code = (
+        "import sys; sys.path.insert(0, '.'); "
+        "import app.agent.listener.__main__, app.agent.listener.prompt, "
+        "app.shared.kernel.capabilities"
+    )
+    env = {key: value for key, value in os.environ.items() if key not in ("PYTHONPATH", "PYTHONHOME")}
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_extracted_bootstrap_runs_help(tmp_path: Path) -> None:
+    zipfile.ZipFile(io.BytesIO(build_zip("http://arena.local"))).extractall(tmp_path)
+    env = {key: value for key, value in os.environ.items() if key not in ("PYTHONPATH", "PYTHONHOME")}
+    result = subprocess.run(
+        [sys.executable, "run_listener.py", "--help"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_zip_is_self_contained() -> None:
     archive = zipfile.ZipFile(io.BytesIO(build_zip("http://arena.local")))
     names = set(archive.namelist())
     assert "requirements.txt" in names
     assert archive.read("VERSION").decode() == __version__
     assert "httpx" in archive.read("requirements.txt").decode()
+    assert "mcp" not in archive.read("requirements.txt").decode().lower()
     # 开发用的安装器不该混进运行包
     assert "app/agent/listener/installer.py" not in names
 
@@ -65,6 +181,8 @@ def test_install_ps1_inlines_base_url_and_actions() -> None:
     # 自启与探活是这套脚本的核心承诺（用 ScheduledTasks 模块，避免 schtasks.exe 的引号坑）
     assert "Register-ScheduledTask" in script
     assert "/api/v1/listener/status" in script
+    # 启动前 import 自检：能启动但 import 失败的包（0.7.0）必须在安装阶段就拦住
+    assert "Assert-PackageImports" in script
 
 
 def test_install_sh_inlines_base_url_and_systemd() -> None:
@@ -75,10 +193,102 @@ def test_install_sh_inlines_base_url_and_systemd() -> None:
     assert 'UNIT_NAME="arena-listener-$AGENT_ID.service"' in script
     assert 'systemctl --user enable --now "$UNIT_NAME"' in script
     assert "wait_online" in script
+    # 启动前 import 自检 + 心跳后进程存活确认
+    assert "assert_package_imports" in script
+    assert "listener_alive" in script
     # key 落盘到 agent workdir，不再是共享环境变量
     assert 'KEY_FILE="$WORK_DIR/api-key"' in script
     assert "--api-key-file" in script
     assert "chmod 600" in script
+
+
+def _sh_function(script: str, name: str) -> str:
+    start = script.index(f"{name}() {{")
+    return script[start:].split("\n}", 1)[0] + "\n}"
+
+
+def _powershell_exe() -> str | None:
+    for exe in ("powershell", "pwsh"):
+        found = shutil.which(exe)
+        if found:
+            return found
+    return None
+
+
+def test_ps_listener_proc_match_requires_path_boundary(tmp_path: Path) -> None:
+    """agent 3 与 agent 30 共存时，谁也不能认领对方的进程（前缀关系误判）。
+
+    0.7.x 的 `-like "*$Root*"` 会让 `...agent-d51d9b8e-4a3b-4733-9f2c-000000000003` 匹配 `...agent-d51d9b8e-4a3b-4733-9f2c-00000000001e`：安装器可能把
+    另一个 agent 的进程当成自己的，误报「已连上」，卸载时又误杀。这里真跑一遍
+    发布脚本里的匹配函数，不是断言字符串长得对。
+    """
+    ps = _powershell_exe()
+    if ps is None:
+        pytest.skip("本机没有 PowerShell")
+    script = render_install_ps1("https://arena.example.com")
+    start = script.index("function Test-CommandLineHasPath")
+    func = script[start:].split("\n}", 1)[0] + "\n}"
+
+    root = r"C:\Users\u\.arena\listener\agent-d51d9b8e-4a3b-4733-9f2c-000000000003"
+    work = r"C:\Users\u\.arena-runs\agent-d51d9b8e-4a3b-4733-9f2c-000000000003"
+    other_root = r"C:\Users\u\.arena\listener\agent-d51d9b8e-4a3b-4733-9f2c-00000000001e"
+    other_work = r"C:\Users\u\.arena-runs\agent-d51d9b8e-4a3b-4733-9f2c-00000000001e"
+    cases = [
+        ("own run.cmd", f'cmd.exe /c "{root}\\run.cmd"', root, "True"),
+        ("other run.cmd", f'cmd.exe /c "{other_root}\\run.cmd"', root, "False"),
+        ("own listener", f'python.exe run_listener.py --workdir "{work}"', work, "True"),
+        ("other listener", f'python.exe run_listener.py --workdir "{other_work}"', work, "False"),
+        # 反向：agent 30 的检查也不能认领 agent 3 的进程
+        ("reverse listener", f'python.exe run_listener.py --workdir "{work}"', other_work, "False"),
+        ("reverse run.cmd", f'cmd.exe /c "{root}\\run.cmd"', other_root, "False"),
+    ]
+    lines = [func, ""]
+    for name, cmdline, path, want in cases:
+        lines.append(
+            f"$got = Test-CommandLineHasPath '{cmdline}' '{path}'; "
+            f"if ($got -ne ${want}) {{ Write-Output 'FAIL: {name}'; exit 1 }}"
+        )
+    lines.append("Write-Output 'ok'; exit 0")
+    runner = tmp_path / "match.ps1"
+    runner.write_text("\n".join(lines), encoding="utf-8")
+    result = subprocess.run(
+        [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(runner)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "ok" in result.stdout
+
+
+def test_sh_listener_pattern_requires_agent_id_boundary() -> None:
+    # 同一套边界规则在 sh 侧：pkill/pgrep 的 ERE 里 agent-d51d9b8e-4a3b-4733-9f2c-000000000003 不能匹配 agent-d51d9b8e-4a3b-4733-9f2c-00000000001e
+    sh = shutil.which("sh")
+    if sh is None:
+        pytest.skip("本机没有 sh")
+    script = render_install_sh("https://arena.example.com")
+    func = _sh_function(script, "listener_pid_pattern")
+    for work, other in (
+        ("d51d9b8e-4a3b-4733-9f2c-000000000003", "d51d9b8e-4a3b-4733-9f2c-00000000001e"),
+        ("d51d9b8e-4a3b-4733-9f2c-00000000001e", "d51d9b8e-4a3b-4733-9f2c-000000000003"),
+    ):
+        code = f"AGENT_ID='{work}'\n{func}\nlistener_pid_pattern\n"
+        result = subprocess.run(
+            [sh, "-c", code],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        pattern = result.stdout
+        assert re.search(pattern, f'python run_listener.py --agent-id "{work}"')
+        assert re.search(pattern, f"python run_listener.py --agent-id {work}")
+        assert re.search(pattern, f"python run_listener.py --agent-id {work} --other 1")
+        assert not re.search(pattern, f'python run_listener.py --agent-id "{other}"')
 
 
 def test_install_sh_errors_with_expected_key_path(tmp_path: Path) -> None:
@@ -88,7 +298,7 @@ def test_install_sh_errors_with_expected_key_path(tmp_path: Path) -> None:
         pytest.skip("本机没有 sh")
     script = render_install_sh("http://127.0.0.1:1")
     result = subprocess.run(
-        [sh, "-s", "--", "--action", "install", "--agent-id", "3"],
+        [sh, "-s", "--", "--action", "install", "--agent-id", AGENT_3],
         input=script,
         text=True,
         capture_output=True,
@@ -99,14 +309,14 @@ def test_install_sh_errors_with_expected_key_path(tmp_path: Path) -> None:
     )
     assert result.returncode == 2
     # sh 里 $HOME 可能是 MSYS 映射后的路径，按相对后缀断言更稳
-    assert ".arena-runs/agent-3/api-key" in result.stderr
+    assert ".arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000003/api-key" in result.stderr
     assert "找不到 apikey" in result.stderr
 
 
 def test_install_ps1_isolates_agent_paths_and_names() -> None:
     script = render_install_ps1("https://arena.example.com")
     assert "ArenaAgentListener-$AgentId" in script
-    assert 'ARENA_API_KEY_AGENT_$AgentId' in script
+    assert '"ARENA_API_KEY_AGENT_" + $AgentId.Replace("-", "")' in script
     assert "--api-key-file" in script
     # key 由脚本写进 agent workdir，不再 setx 一个全机共享的 ARENA_API_KEY
     assert "setx" not in script.lower()

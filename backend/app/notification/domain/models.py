@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
+from uuid import UUID
 
 from app.shared.events.domain.models import Severity
 from app.shared.kernel.time import to_beijing_iso
@@ -75,16 +76,16 @@ class AgentContact:
     `owner_user_id` 为空 = 这个 agent 没有主人（真库里有），分发时跳过、不报错。
     """
 
-    agent_id: int
+    agent_id: UUID
     name: str
-    owner_user_id: int | None
+    owner_user_id: UUID | None
 
 
 @dataclass(frozen=True, slots=True)
 class Notification:
     """一条站内信。`id` 为 `None` 表示还没落库。"""
 
-    recipient_user_id: int
+    recipient_user_id: UUID
     kind: str
     severity: int
     title: str

@@ -1,5 +1,6 @@
+import type { AgentId, UserId } from "@/lib/identity-ids";
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, Loader2 } from "lucide-react";
+import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
 
 import { AcpSessionPicker } from "@/components/chat/acp-session-picker";
@@ -7,7 +8,7 @@ import { AgentChat, AgentChatSkeleton } from "@/components/chat/agent-chat";
 import { ChatHeader } from "@/components/chat/chat-header";
 import { INITIAL_PAGE_SIZE } from "@/lib/chat-history";
 import { InputBar } from "@/components/chat/input-bar";
-import { Button } from "@/components/ui/button";
+import { ErrorState } from "@/components/market/data-state";
 import {
   useAgentChat,
   useAgentMe,
@@ -21,11 +22,10 @@ import type { UploadedAttachment } from "@/lib/room-types";
 import { useMarkDmRead } from "@/lib/user-queries";
 
 export interface DmViewProps {
-  agentId: number;
+  agentId: AgentId;
   /** 当前登录用户 id：自己发的消息可撤（未登录为 null） */
-  userId?: number | null;
-  /** 移动端两级导航的返回（桌面端不渲染） */
-  onBack?: () => void;
+  userId?: UserId | null;
+  listToggle: React.ReactNode;
 }
 
 /**
@@ -34,7 +34,7 @@ export interface DmViewProps {
  * 这里的所有请求都以 `agentId`（这条会话属于哪个 agent）发 `X-Arena-Agent`；
  * 不再把 agentId 写进全局 store——那是 item 157 拆掉的隐式兜底。
  */
-export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
+export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
   const me = useAgentMe(agentId);
   const chat = useAgentChat(INITIAL_PAGE_SIZE, agentId);
   const stream = useTurnStream(chat.activeBatchId, agentId);
@@ -47,6 +47,11 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
   const [pendingFiles, setPendingFiles] = useState<UploadedAttachment[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [sessionPickerOpen, setSessionPickerOpen] = useState(false);
+  const [commandError, setCommandError] = useState<{
+    agentId: AgentId;
+    message: string;
+    command?: string;
+  } | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const readSentFor = useRef<string>("");
   const draftKey = `chat:draft:dm:${agentId}`;
@@ -76,8 +81,13 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
     // （`chat-turns.ts`），这里再确认一轮在跑，避免对已结束/归属不明的 batch 写 cancel
     if (turnRunning && chat.activeBatchId) cancelTurn.mutate(chat.activeBatchId);
   };
-  /** `/new`、`/resume`：服务端解析成会话操作，结果用 toast 回一句。 */
+  const showCommandError = (message: string, command?: string) => {
+    setSessionPickerOpen(false);
+    setCommandError({ agentId, message, command });
+  };
+  /** `/new`、`/resume`：成功用 toast，失败留在输入区供重试。 */
   const sendCommand = (text: string) => {
+    setCommandError(null);
     runCommand.mutate(text, {
       onSuccess: (result) => {
         // 不带参数的 `/resume` 先给列表，选中后由这里再发一次带 id 的指令
@@ -90,9 +100,9 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
           toast.success(result.message || "已切换会话");
           return;
         }
-        toast.error(result.reason || "这条指令现在用不了");
+        showCommandError(result.reason || "这条指令现在用不了", text);
       },
-      onError: (error) => toast.error((error as Error).message),
+      onError: (error) => showCommandError((error as Error).message, text),
     });
   };
 
@@ -124,20 +134,9 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
   }, [agentId, chat.items, markRead]);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex items-center border-b">
-        {onBack ? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="ml-1 size-7 md:hidden"
-            aria-label="返回会话列表"
-            onClick={onBack}
-          >
-            <ArrowLeft className="size-4" />
-          </Button>
-        ) : null}
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="flex shrink-0 items-center gap-1 border-b pl-1">
+        {listToggle}
         <div className="min-w-0 flex-1">
           {me.data ? (
             <ChatHeader me={me.data} online={online} />
@@ -187,6 +186,22 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
         </p>
       ) : null}
 
+      {commandError?.agentId === agentId ? (
+        <div className="px-3 pb-2">
+          <ErrorState
+            inline
+            message={commandError.message}
+            onRetry={() => {
+              if (commandError.command) sendCommand(commandError.command);
+              else {
+                setCommandError(null);
+                textareaRef.current?.focus();
+              }
+            }}
+          />
+        </div>
+      ) : null}
+
       <InputBar
         ref={textareaRef}
         value={draft}
@@ -222,7 +237,7 @@ export function DmView({ agentId, userId = null, onBack }: DmViewProps) {
           setPendingFiles([]);
         }}
         onCommand={sendCommand}
-        onUnsupported={(name, reason) => toast.error(reason || `不支持 ${name}`)}
+        onUnsupported={(name, reason) => showCommandError(reason || `不支持 ${name}`)}
       />
 
       <AcpSessionPicker

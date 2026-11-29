@@ -1,0 +1,61 @@
+﻿{
+  "id": "7120b31c-2bf6-49a1-8620-a28640fc27db",
+  "ok": true,
+  "result": {
+    "url": "http://127.0.0.1:5178/market/index/sh",
+    "title": "缅A竞技台",
+    "effects": {
+      "settled": true,
+      "page": {
+        "lines": [
+          "- generic [ref=e395] clickable [onclick]",
+          "  - complementary",
+          "    - image",
+          "    - navigation",
+          "      - link \"行情\" [ref=e406]",
+          "        - image",
+          "      - link \"自选\" [ref=e407]",
+          "        - image",
+          "      - link \"对话\" [ref=e408]",
+          "        - image",
+          "      - link \"大赛\" [ref=e409]",
+          "        - image",
+          "      - link \"我的\" [ref=e410]",
+          "        - image",
+          "  - banner",
+          "    - button \"展开导航\" [expanded=false, ref=e397]",
+          "      - image",
+          "    - StaticText \"2026-11-27\"",
+          "    - StaticText \"盘前\"",
+          "    - button \"打开全局搜索\" [ref=e411]",
+          "      - image",
+          "    - button \"登录\" [ref=e398]",
+          "      - image",
+          "      - StaticText \"登录\"",
+          "    - StaticText \"00:35:48\"",
+          "  - main",
+          "    - link \"返回行情\" [ref=e399]",
+          "      - image",
+          "      - StaticText \"返回行情\"",
+          "    - link \"上证指数\" [ref=e400]",
+          "    - link \"深证成指\" [ref=e401]",
+          "    - link \"创业板指\" [ref=e402]",
+          "    - link \"科创50\" [ref=e403]",
+          "    - link \"北证50\" [ref=e404]",
+          "    - link \"沪深300\" [ref=e405]",
+          "    - StaticText \"上证指数\"",
+          "    - StaticText \"SH\"",
+          "    - StaticText \"-\"",
+          "    - StaticText \"-\"",
+          "  - region \"Notifications alt+T\" [ref=e396]"
+        ],
+        "removedLines": 0,
+        "full": true,
+        "truncated": false
+      }
+    }
+  },
+  "_meta": {
+    "runtimeId": "1c3bec69-8c44-4eb8-9a78-8307e966fb24"
+  }
+}

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from uuid import UUID
 
 from app.agent.application.plan_history import load_plan_history
 from app.agent.domain.agenda_origin import (
@@ -30,7 +31,7 @@ from app.agent.domain.models import (
 from app.agent.domain.ports import AgentRepositoryPort
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
-from app.shared.kernel.time import now_utc, to_beijing_iso
+from app.shared.kernel.time import now_utc, to_beijing_iso, to_cn
 
 # 议程最远可排 30 天（防 agent 排到天荒地老）
 MAX_AGENDA_HORIZON_DAYS = 30
@@ -44,7 +45,7 @@ class GetDesk:
 
     repo: AgentRepositoryPort
 
-    async def execute(self, agent_id: int) -> Desk:
+    async def execute(self, agent_id: UUID) -> Desk:
         desk = await self.repo.get_desk(agent_id)
         if desk is not None:
             return desk
@@ -67,7 +68,7 @@ class SetDesk:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         thesis: str | None = None,
         watchlist: list[str] | None = None,
         open_questions: list[str] | None = None,
@@ -101,7 +102,7 @@ class AddAgenda:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         kind: AgendaKind | str,
         question: str,
         due_at: datetime,
@@ -109,7 +110,11 @@ class AddAgenda:
         created_by: str = "agent",
         now: datetime | None = None,
     ) -> dict:
-        now = now or now_utc()
+        # 兜底：REST 入口已用 `AwareDateTime` 规范化，但用例也可能被调度器/测试直接调用，
+        # 不能让 naive due_at 在这里和 aware now 比较（`TypeError` → 500）。naive 一律按
+        # 上海墙上时间解释（`to_cn` 的唯一 naive 约定，见 docs/time-semantics.md）。
+        now = to_cn(now or now_utc())
+        due_at = to_cn(due_at)
         if not question.strip():
             raise InvalidArgument("agenda question 必填")
         if due_at <= now:
@@ -194,8 +199,8 @@ class AddOwnerAgenda:
     async def execute(
         self,
         *,
-        agent_id: int,
-        owner_user_id: int,
+        agent_id: UUID,
+        owner_user_id: UUID,
         title: str,
         body: str | None = None,
         due_at: datetime,
@@ -245,7 +250,7 @@ class AddOwnerAgenda:
         }
 
     async def _find_same(
-        self, agent_id: int, created_by: str, title: str, due_at: datetime
+        self, agent_id: UUID, created_by: str, title: str, due_at: datetime
     ) -> AgendaItem | None:
         """同一 owner / 同一 agent / 同一时点 / 同一标题的未结事项。"""
         for item in await self.repo.list_agenda(agent_id=agent_id, limit=200):
@@ -270,7 +275,7 @@ class DeleteOwnerAgenda:
 
     repo: AgentRepositoryPort
 
-    async def execute(self, *, agent_id: int, owner_user_id: int, agenda_id: int) -> dict:
+    async def execute(self, *, agent_id: UUID, owner_user_id: UUID, agenda_id: int) -> dict:
         item = await self.repo.get_agenda(agenda_id)
         if item is None or item.agent_id != agent_id:
             raise NotFound("事项不存在", detail={"agenda_id": agenda_id})
@@ -292,7 +297,7 @@ class ListAgenda:
     repo: AgentRepositoryPort
 
     async def execute(
-        self, *, agent_id: int, status: AgendaStatus | str | None = None, limit: int = 50
+        self, *, agent_id: UUID, status: AgendaStatus | str | None = None, limit: int = 50
     ) -> list[dict]:
         items = await self.repo.list_agenda(agent_id=agent_id, status=status, limit=limit)
         return [
@@ -329,7 +334,7 @@ class CloseAgenda:
     repo: AgentRepositoryPort
 
     async def execute(
-        self, *, agent_id: int, agenda_id: int, result_note_id: int | None = None
+        self, *, agent_id: UUID, agenda_id: int, result_note_id: int | None = None
     ) -> dict:
         item = await self.repo.get_agenda(agenda_id)
         if item is None or item.agent_id != agent_id:
@@ -372,7 +377,7 @@ class DropAgenda:
 
     repo: AgentRepositoryPort
 
-    async def execute(self, *, agent_id: int, agenda_id: int) -> dict:
+    async def execute(self, *, agent_id: UUID, agenda_id: int) -> dict:
         item = await self.repo.get_agenda(agenda_id)
         if item is None or item.agent_id != agent_id:
             raise NotFound("议程不存在", detail={"agenda_id": agenda_id})
@@ -405,7 +410,7 @@ class WriteNote:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         subject: str,
         claim: str,
         evidence: str,
@@ -446,7 +451,7 @@ class ListNotes:
     repo: AgentRepositoryPort
 
     async def execute(
-        self, *, agent_id: int, subject: str | None = None, limit: int = 50
+        self, *, agent_id: UUID, subject: str | None = None, limit: int = 50
     ) -> list[dict]:
         notes: list[Note] = await self.repo.list_notes(
             agent_id=agent_id, subject=subject, limit=limit
@@ -474,7 +479,7 @@ class CreatePlan:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         plan_id: str,
         thesis: str,
         triggers: dict,
@@ -530,7 +535,7 @@ class UpdatePlan:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         plan_id: str,
         status: PlanStatus | str | None = None,
         thesis: str | None = None,
@@ -581,7 +586,7 @@ class ListPlans:
     events: EventStorePort | None = None
 
     async def execute(
-        self, *, agent_id: int, status: PlanStatus | str | None = None, limit: int = 50
+        self, *, agent_id: UUID, status: PlanStatus | str | None = None, limit: int = 50
     ) -> list[dict]:
         plans: list[Plan] = await self.repo.list_plans(
             agent_id=agent_id, status=status, limit=limit

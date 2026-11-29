@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from uuid import UUID
 
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.time import now_cn, trade_date_of
@@ -60,7 +61,7 @@ async def trip_daily_loss(
     limits: MandateLimits,
     today: date,
     now: datetime,
-    agent_id: int | None = None,
+    agent_id: UUID | None = None,
     note: str = "",
 ) -> Breaker | None:
     """亏到线就置位并投 P0 事件；没到线返回 `None`，已置位返回既有记录（不重复投）。"""
@@ -76,7 +77,7 @@ async def trip_daily_loss(
 
     breaker = Breaker(
         kind=BreakerKind.DAILY_LOSS,
-        account_id=account.id or 0,
+        account_id=account.id,
         principal_id=account.principal_id,
         agent_id=agent_id,
         day=today,
@@ -93,7 +94,7 @@ async def trip_daily_loss(
 
 
 async def active_breaker(
-    repo: TradingRepository, account_id: int, today: date
+    repo: TradingRepository, account_id: UUID, today: date
 ) -> Breaker | None:
     """当日仍生效的熔断（跨日自动失效，解除后不再返回）。"""
     breaker = await repo.get_breaker(account_id, today)
@@ -122,16 +123,16 @@ async def scan_daily_loss(
 
     for account in await repo.list_accounts():
         if account.day_start_equity is None or account.day_start_equity <= 0:
-            skipped.append(account.id or 0)
+            skipped.append(account.id)
             continue
-        positions = await repo.list_positions(account.id or 0)
+        positions = await repo.list_positions(account.id)
         snapshot = equity_snapshot(account.cash, positions)
         if not snapshot.priced:
             gaps.append(f"account:{account.id}.quote.missing")
             continue
 
         # 阈值按 agent：账户上有绑定就逐个用各自 mandate；孤儿账户退回 principal 口径
-        bindings = await repo.list_bindings_by_account(account.id or 0)
+        bindings = await repo.list_bindings_by_account(account.id)
         candidates: list[tuple[int | None, MandateLimits]] = []
         if bindings:
             for binding in bindings:
@@ -173,7 +174,7 @@ async def scan_daily_loss(
         trigger_agent, trigger_limits = min(
             breaching, key=lambda pair: (pair[1].max_daily_loss_pct, pair[0] or 0)
         )
-        existing = await repo.get_breaker(account.id or 0, today)
+        existing = await repo.get_breaker(account.id, today)
         breaker = await trip_daily_loss(
             repo,
             account=account,

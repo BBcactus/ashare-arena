@@ -1,0 +1,54 @@
+## npm run typecheck
+
+> ashare-arena-web@0.1.0 typecheck
+> tsc -b
+
+EXIT=0
+
+## npm run lint
+
+> ashare-arena-web@0.1.0 lint
+> node scripts/lint-time-usage.mjs && node scripts/lint-ui-standards.mjs
+
+
+时间出口 lint：0 处违规 （口径 docs/standards/time.md §4.2；时间出口是 src/lib/time.ts，别处不许另算时区）
+
+UI 标准 lint：52 个图标按钮 / 19 个 Plus 图标 / 0 处违规（口径 docs/standards/ui-components.md §3 §6.3 §7 §10）
+EXIT=0
+
+## npm run lint:card-spacing
+
+> ashare-arena-web@0.1.0 lint:card-spacing
+> node scripts/lint-card-spacing.mjs
+
+Card spacing: PASS (295 headers/contents checked; 0 violations)
+EXIT=0
+
+## npm test
+✔ 合组摘要：有工具在跑 → 组头露出正在跑的那个名字 (0.0981ms)
+✔ 合组摘要：没在跑但有失败 → error；全完成 → ok (0.1263ms)
+✔ 合组摘要：标题优先于 name（适配器给的人话） (0.0961ms)
+✔ 合组摘要：空轮次返回零值（调用方据此不渲染） (0.0914ms)
+ℹ tests 210
+ℹ suites 0
+ℹ pass 210
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 603.2644
+
+## npm run build
+[32m✓[39m 2794 modules transformed.
+rendering chunks...
+computing gzip size...
+[2mdist/[22m[32mindex.html                 [39m[1m[2m    0.41 kB[22m[1m[22m[2m │ gzip:   0.30 kB[22m
+[2mdist/[22m[35massets/index-VtmTkMRF.css  [39m[1m[2m   59.32 kB[22m[1m[22m[2m │ gzip:  11.56 kB[22m
+[2mdist/[22m[36massets/index-b-h8XFlY.js   [39m[1m[33m2,476.13 kB[39m[22m[2m │ gzip: 763.79 kB[22m
+[33m
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-manualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.[39m
+[32m✓ built in 8.67s[39m
+EXIT=0

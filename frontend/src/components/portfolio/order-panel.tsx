@@ -116,7 +116,7 @@ export function OrderPanel({ preset, scope }: OrderPanelProps) {
   return (
     <TooltipProvider delayDuration={200}>
       <Card>
-        <CardHeader className="pb-3">
+        <CardHeader>
           <CardTitle>下单</CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">

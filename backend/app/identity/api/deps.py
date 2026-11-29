@@ -6,17 +6,19 @@
 """
 from __future__ import annotations
 
-from typing import Annotated
+from dataclasses import dataclass
+from typing import Annotated, Literal
+from uuid import UUID
 
 from fastapi import Depends, Request
 
 from app.core.config import settings
-from app.identity.application.agents import Authenticate
+from app.identity.application.agents import APIKEY_PREFIX, Authenticate
 from app.identity.application.users import UserContext, load_user, pick_owned_agent
 from app.identity.domain.models import AgentIdentity
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import session_scope
-from app.shared.kernel.errors import Forbidden, Unauthorized
+from app.shared.kernel.errors import Forbidden, NotFound, Unauthorized
 from app.shared.kernel.jwt import decode_token
 
 
@@ -36,7 +38,8 @@ async def dev_identity() -> AgentIdentity:
     """dev 兜底：取 `dev_principal_id` 对应 agent，否则取第一个 agent。"""
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
-        agent = await repo.get_agent(settings.dev_principal_id)
+        agent = (await repo.get_agent_by_principal(settings.dev_principal_id)
+                 if settings.dev_principal_id is not None else None)
         if agent is None:
             agents = await repo.list_agents()
             agent = agents[0] if agents else None
@@ -64,6 +67,8 @@ async def user_identity(token: str, wanted: str) -> AgentIdentity:
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
         user = await load_user(repo, payload["subject"])
+        if user.user.id != payload["uid"]:
+            raise Unauthorized("登录凭证与账号不匹配")
         agent = pick_owned_agent(await repo.list_agents_by_owner(user.user.id), wanted)
         principal = await repo.get_principal(agent.principal_id)
         if principal is None:
@@ -115,14 +120,76 @@ async def require_user(request: Request) -> UserContext:
     """需要用户身份（前端登录后的 `/my/*` 接口）：`Authorization: Bearer <jwt>`。
 
     与 agent 的 apikey 分开：一个 header，两种凭证，按前缀解出 `typ=user` 才算用户。
+
+    **apikey 不是「凭证坏了」**（item 236 D1）：agent 的 `zt_` apikey 本身有效，
+    只是没有用户通道权限（挪本金等 owner-only 操作）。以前这里统一报
+    `auth.token_invalid`（「登录凭证无效」），会把 agent/owner 引去查 apikey 或重新登录；
+    现在按凭证类型分开报：`auth.forbidden` = 没权限，`auth.token_invalid` = JWT 真坏了。
     """
     token = extract_key(request)
     if not token:
         raise Unauthorized("缺少登录凭证（Authorization: Bearer <token>）", code="auth.missing_token")
+    if not _looks_like_jwt(token) and token.startswith(APIKEY_PREFIX):
+        raise Forbidden(
+            "该 agent 的 apikey 没有用户通道权限：这类操作只接受 owner 登录凭证"
+            "（资金管理等 owner-only 操作请由 owner 在用户端完成）",
+            code="auth.forbidden",
+        )
+    return await user_from_token(token)
+
+
+async def user_from_token(token: str) -> UserContext:
+    """JWT → 当前用户（回库确认状态，权限每次从库读）。"""
     payload = decode_token(token, secret=settings.user_jwt_secret)
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
-        return await load_user(repo, payload["subject"])
+        user = await load_user(repo, payload["subject"])
+        if user.user.id != payload["uid"]:
+            raise Unauthorized("登录凭证与账号不匹配")
+        return user
 
 
 UserDep = Annotated[UserContext, Depends(require_user)]
+
+
+# ---------------------------------------------------------------- 双通道（owner / agent 共用）
+
+
+@dataclass(frozen=True, slots=True)
+class AgentScope:
+    """「对某个 agent 操作」的调用方身份。
+
+    `actor` 决定可见性权限（产出分享等）：`owner` 走用户 JWT，`agent` 走 apikey/ dev。
+    两条通道共用同一批 REST 路由，避免为「owner 能不能设 room」再开一套接口。
+    """
+
+    agent_id: UUID
+    actor: Literal["agent", "owner"]
+    user_id: UUID | None = None
+
+
+async def require_agent_scope(request: Request, agent_id: UUID) -> AgentScope:
+    """路径里的 `agent_id` 必须归调用方所有：JWT 查归属，apikey/dev 查自身。
+
+    越权一律 404（不泄露别人 agent 是否存在），与 `_require_own_agent` 同口径。
+    """
+    key = extract_key(request)
+    if key and _looks_like_jwt(key):
+        user = await user_from_token(key)
+        async with session_scope() as session:
+            agent = await SqlIdentityRepository(session).get_agent(agent_id)
+        if (
+            agent is None
+            or agent.deleted_at is not None
+            or agent.owner_user_id != user.user.id
+        ):
+            raise NotFound("agent 不存在", code="agent.not_owned")
+        return AgentScope(agent_id=agent.id, actor="owner", user_id=user.user.id)
+
+    identity = await require_agent(request)
+    if identity.agent.id != agent_id:
+        raise NotFound("agent 不存在", code="agent.not_found")
+    return AgentScope(agent_id=identity.agent.id, actor="agent", user_id=None)
+
+
+AgentScopeDep = Annotated[AgentScope, Depends(require_agent_scope)]

@@ -20,6 +20,11 @@
 - `output_contract`：`{deliverable, format, sections, requires_evidence}`，描述「交付什么」，
   供 prompt 生成与赛后评审读，不参与权限判断。
 
+prompt 组装档位（item 267-S1）走 `default_prompt_profile(kind)` / `default_lite_profile(kind)`，
+不在这里的 JSONB 里：`role` 表还没有 `prompt_profile` 列，S1 只由 `/agent/me` 下发按 kind
+算出的默认值，形状 `{sections, max_chars, playbooks, lite}`——`sections` 可选段、`max_chars`
+半稳段上限、`playbooks` 覆盖 listener 的事件打法模板、`lite` 静默轮档位。
+
 `capabilities` 用扁平字符串（`market.read` / `trading.write` 这种 `域.动作`），
 `"*"` 表示全量。**只做粗粒度闸门**：细粒度权限仍在各域用例里（如 role 的 can_edit、
 mandate 的归属校验），capability 只回答「这类工具/接口对这个角色开不开」。
@@ -33,10 +38,12 @@ from app.shared.kernel.capabilities import (
     CAP_ACCOUNT_READ,
     CAP_ALL,
     CAP_MARKET_READ,
+    CAP_STRATEGY_CONFIG,
     CAP_STRATEGY_READ,
     CAP_STRATEGY_WRITE,
     CAP_TRADING_WRITE,
     CAPABILITIES,
+    CAPABILITIES_NOT_IMPLIED_BY_ALL,
     can_trade,
     has_capability,
 )
@@ -139,6 +146,37 @@ _RUN_PROFILE_KEYS = frozenset(_BASE_RUN_PROFILE)
 _BUDGET_KEYS = frozenset({"max_tokens_per_day", "max_runs_per_day", "max_cost_per_day_cny"})
 _OUTPUT_CONTRACT_KEYS = frozenset({"deliverable", "format", "sections", "requires_evidence"})
 
+#: 默认启用的 prompt 段。system 11 段由 listener 强制保留，动态段由本轮数据决定是否渲染。
+_PROMPT_SECTIONS: tuple[str, ...] = (
+    "platform",
+    "who",
+    "owner",
+    "competition",
+    "role",
+    "playbook",
+    "capabilities",
+    "tools",
+    "subscriptions",
+    "config",
+    "closing",
+    "situation",
+    "market_stream",
+    "event_delta",
+    "capital_delta",
+    "owner_notes",
+)
+
+#: 轻唤醒（lite 轮）默认只接平台随机主动唤醒；`market.watch_hit` 通常要动作，仍走完整轮
+#: （`docs/design/wake-cost-and-dynamic-prompt.md` §4.4）。
+_LITE_EVENT_TYPES: tuple[str, ...] = ("agent.proactive_glance",)
+
+#: 默认关掉 lite 的角色类型：复盘是深度轮，没有「看一眼就收」的语义。
+_LITE_DISABLED_KINDS: frozenset[str] = frozenset({KIND_REVIEW})
+
+#: 半稳段（角色设定 + 打法模板）的合计字符上限默认值，与 listener 的
+#: `DEFAULT_PROMPT_MAX_CHARS_HALF_STABLE` 同值。
+_PROMPT_MAX_CHARS_HALF_STABLE = 4000
+
 
 
 def validate_kind(value: Any) -> str:
@@ -158,6 +196,12 @@ def default_trading_enabled(kind: str) -> bool:
 
 
 def default_capabilities(kind: str) -> list[str]:
+    """按 kind 的默认能力。
+
+    **默认不含 `strategy.config`**（owner 配置面：角色/打法/比赛/派活/本金池工具）：
+    交易角色默认 `*`，而 `*` 也不覆盖它——owner 要开就在角色 capabilities 里显式写
+    `strategy.config`。见 `docs/role-kinds.md` §二与 `agent/domain/tool_capabilities.py`。
+    """
     return [CAP_ALL] if kind == KIND_TRADING else list(READ_CAPABILITIES) + [CAP_STRATEGY_WRITE]
 
 
@@ -171,6 +215,37 @@ def default_run_profile(kind: str) -> dict[str, Any]:
 
 def default_output_contract(kind: str) -> dict[str, Any]:
     return dict(_DEFAULT_PROFILES[kind]["output_contract"])
+
+
+def default_lite_profile(kind: str) -> dict[str, Any]:
+    """轻唤醒档位（item 267-S1）：谁来判 lite、一天几次、输出多长。
+
+    只描述「静默轮怎么跑」，不含执行路径——lite 轮本身是 S3/S4 的活；这里先把档位
+    放进 `/agent/me`，让角色配置（比如复盘角色关掉 lite）从第一天起就有落点。
+    """
+    checked = validate_kind(kind)
+    return {
+        "enabled": checked not in _LITE_DISABLED_KINDS,
+        "event_types": list(_LITE_EVENT_TYPES),
+        "max_per_day": None,
+        "max_output_chars": 40,
+    }
+
+
+def default_prompt_profile(kind: str) -> dict[str, Any]:
+    """prompt 组装档位（item 267-S1）：可选段 / 半稳上限 / 打法模板覆盖 / lite 档。
+
+    为什么不在 `_DEFAULT_PROFILES` 里：`role` 表还没有 `prompt_profile` 列（S1 不写迁移），
+    这个函数是**唯一来源**，`/agent/me` 直接下发；等 S4 加列时再把 `resolve_*` 补上，
+    形状保持不变（`sections` / `max_chars` / `playbooks` / `lite`）。
+    """
+    checked = validate_kind(kind)
+    return {
+        "sections": list(_PROMPT_SECTIONS),
+        "max_chars": _PROMPT_MAX_CHARS_HALF_STABLE,
+        "playbooks": {},
+        "lite": default_lite_profile(checked),
+    }
 
 
 def default_profile(kind: str) -> dict[str, Any]:
@@ -233,8 +308,12 @@ def resolve_capabilities(value: Any, kind: str) -> list[str]:
             items.append(name)
     if not items:
         raise InvalidArgument("capabilities 不能为空", code=_CAPABILITY_CODE)
-    # 通配符压掉其余项：`["*", "market.read"]` 与 `["*"]` 语义相同，不存两种写法
-    return [CAP_ALL] if CAP_ALL in items else items
+    # 通配符压掉其余项：`["*", "market.read"]` 与 `["*"]` 语义相同，不存两种写法。
+    # 例外是 `*` 不覆盖的能力（`strategy.config`）——它靠「字面写着」才生效，压掉就等于
+    # 没开（item 274 片4），所以 `["*", "strategy.config"]` 原样保留。
+    if CAP_ALL in items:
+        return [CAP_ALL, *[i for i in items if i in CAPABILITIES_NOT_IMPLIED_BY_ALL]]
+    return items
 
 
 def resolve_budget(value: Any, kind: str) -> dict[str, Any]:
@@ -348,6 +427,7 @@ __all__ = [
     "CAP_ACCOUNT_READ",
     "CAP_ALL",
     "CAP_MARKET_READ",
+    "CAP_STRATEGY_CONFIG",
     "CAP_STRATEGY_READ",
     "CAP_STRATEGY_WRITE",
     "CAP_TRADING_WRITE",
@@ -360,8 +440,10 @@ __all__ = [
     "can_trade",
     "default_budget",
     "default_capabilities",
+    "default_lite_profile",
     "default_output_contract",
     "default_profile",
+    "default_prompt_profile",
     "default_run_profile",
     "default_trading_enabled",
     "has_capability",

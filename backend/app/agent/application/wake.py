@@ -14,6 +14,7 @@ import logging
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, time
+from uuid import UUID
 
 from app.agent.application.workspace import AddAgenda
 from app.agent.domain.agenda_origin import (
@@ -43,7 +44,7 @@ def _day_start(moment: datetime) -> datetime:
     return datetime.combine(local.date(), time.min, tzinfo=CN_TZ)
 
 
-def schedule_dedupe_key(event_type: str, agent_id: int, due_at: datetime) -> str:
+def schedule_dedupe_key(event_type: str, agent_id: UUID, due_at: datetime) -> str:
     """盘后时点的幂等键：**同一天同一时点（分钟粒度）只发一次**。
 
     不带 agenda_id 是刻意的：agent 重复声明同一时点、或服务重启后重新声明，都应该
@@ -68,7 +69,7 @@ class ScheduleWake:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         due_at: datetime,
         reason: str,
         kind: AgendaKind | str = AgendaKind.PLAN,
@@ -116,7 +117,7 @@ class CreateSelfTrigger:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         subject_type: str,
         subject_id: str,
         payload: dict,

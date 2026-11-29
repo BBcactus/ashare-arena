@@ -1,0 +1,77 @@
+﻿{
+  "id": "3aeeaf87-8a3a-444d-82cc-06c6a81c19b8",
+  "ok": true,
+  "result": {
+    "origin": "http://127.0.0.1:5178/market/limit-up",
+    "refs": {
+      "e372": {
+        "name": "",
+        "role": "generic"
+      },
+      "e373": {
+        "name": "Notifications alt+T",
+        "role": "region"
+      },
+      "e374": {
+        "name": "展开导航",
+        "role": "button"
+      },
+      "e375": {
+        "name": "登录",
+        "role": "button"
+      },
+      "e383": {
+        "name": "行情",
+        "role": "link"
+      },
+      "e384": {
+        "name": "自选",
+        "role": "link"
+      },
+      "e385": {
+        "name": "对话",
+        "role": "link"
+      },
+      "e386": {
+        "name": "大赛",
+        "role": "link"
+      },
+      "e387": {
+        "name": "我的",
+        "role": "link"
+      },
+      "e388": {
+        "name": "打开全局搜索",
+        "role": "button"
+      },
+      "e393": {
+        "name": "重试",
+        "role": "button"
+      },
+      "e394": {
+        "name": "重试",
+        "role": "button"
+      }
+    },
+    "removedRefs": [
+      "@e376",
+      "@e377",
+      "@e378",
+      "@e379",
+      "@e380",
+      "@e381",
+      "@e382",
+      "@e389",
+      "@e390",
+      "@e391",
+      "@e392"
+    ],
+    "snapshot": "- generic [ref=e372] clickable [onclick]\n  - complementary\n    - image\n    - navigation\n      - link \"行情\" [ref=e383]\n        - image\n      - link \"自选\" [ref=e384]\n        - image\n      - link \"对话\" [ref=e385]\n        - image\n      - link \"大赛\" [ref=e386]\n        - image\n      - link \"我的\" [ref=e387]\n        - image\n  - banner\n    - button \"展开导航\" [expanded=false, ref=e374]\n      - image\n    - StaticText \"2026-11-27\"\n    - StaticText \"盘前\"\n    - alert\n      - paragraph\n        - StaticText \"S1 验证：网络暂不可用\"\n      - button \"重试\" [ref=e393]\n    - button \"打开全局搜索\" [ref=e388]\n      - image\n    - button \"登录\" [ref=e375]\n      - image\n      - StaticText \"登录\"\n    - StaticText \"00:35:44\"\n  - main\n    - alert\n      - paragraph\n        - StaticText \"S1 验证：网络暂不可用\"\n      - button \"重试\" [ref=e394]\n  - region \"Notifications alt+T\" [ref=e373]",
+    "browserPageId": "6fb28248-7683-495e-b50d-f7499de2b68c",
+    "url": "http://127.0.0.1:5178/market/limit-up",
+    "title": "缅A竞技台"
+  },
+  "_meta": {
+    "runtimeId": "1c3bec69-8c44-4eb8-9a78-8307e966fb24"
+  }
+}

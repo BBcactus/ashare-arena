@@ -18,9 +18,10 @@ from typing import Any
 
 from app.agent.listener import daemon as daemon_mod
 from app.agent.listener.daemon import Listener, ListenerConfig, claim_tier
-from app.agent.listener.prompt import WakeContext
+from app.agent.listener.prompt import EventDelta, WakeContext
 from app.agent.listener.runner import RunResult
 from app.agent.listener.usage import TokenUsage
+from tests.listener_uuid_fixtures import AGENT_7
 
 
 class FakeClient:
@@ -75,7 +76,7 @@ class FakeClient:
 
 def _ctx(**kwargs) -> WakeContext:
     base = {
-        "agent_id": 7,
+        "agent_id": AGENT_7,
         "agent_name": "阿武",
         "session_id": "wake:120",
         "origin": "market:limit_up",
@@ -102,18 +103,22 @@ def _timed_out(session_id: str = "cli-s1", **kwargs: Any) -> RunResult:
 
 
 def _listener(tmp_path: Path, client: FakeClient | None = None) -> Listener:
-    listener = Listener(ListenerConfig(agent_id=7, cli="claude", workdir=tmp_path))
+    listener = Listener(ListenerConfig(agent_id=AGENT_7, cli="claude", workdir=tmp_path))
     listener.client = client or FakeClient()
     return listener
 
 
 def _run_dir(tmp_path: Path, session_id: str) -> Path:
-    return tmp_path / "agent-7" / "runs" / session_id.replace(":", "-")
+    return tmp_path / "agent-d51d9b8e-4a3b-4733-9f2c-000000000007" / "runs" / session_id.replace(":", "-")
 
 
 async def _patch_context(monkeypatch: Any, listener: Listener) -> None:
     async def fake_context(item: dict[str, Any]):
-        return (_ctx(), {"thesis": ""}, [], [])
+        return (
+            _ctx(),
+            EventDelta(window=2, new=2, since_last_wake=True),
+            "rk:profile-test",
+        )
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
@@ -153,7 +158,7 @@ async def test_run_session_uses_claim_timeout_for_research(
     await listener._run_session(
         {
             "session_id": "wake:120",
-            "agent_id": 7,
+            "agent_id": AGENT_7,
             "event_payload": {},
             "run_timeout_seconds": 1200,
             "resume_limit": 1,
@@ -181,14 +186,14 @@ async def test_run_session_keeps_900s_for_trading(
     await listener._run_session(
         {
             "session_id": "wake:121",
-            "agent_id": 7,
+            "agent_id": AGENT_7,
             "event_payload": {},
             "run_timeout_seconds": 900,
             "resume_limit": 0,
         }
     )
     await listener._run_session(
-        {"session_id": "wake:122", "agent_id": 7, "event_payload": {}}
+        {"session_id": "wake:122", "agent_id": AGENT_7, "event_payload": {}}
     )
 
     assert seen == [900, 900]
@@ -216,7 +221,7 @@ async def test_run_session_timeout_then_resume_finishes(
     await listener._run_session(
         {
             "session_id": "wake:123",
-            "agent_id": 7,
+            "agent_id": AGENT_7,
             "event_payload": {},
             "run_timeout_seconds": 1200,
             "resume_limit": 1,
@@ -248,7 +253,7 @@ async def test_run_session_timeout_resumes_at_most_once(
     await listener._run_session(
         {
             "session_id": "wake:124",
-            "agent_id": 7,
+            "agent_id": AGENT_7,
             "event_payload": {},
             "run_timeout_seconds": 1200,
             "resume_limit": 5,
@@ -267,7 +272,7 @@ async def test_run_session_timeout_resumes_at_most_once(
     await listener._run_session(
         {
             "session_id": "wake:124",
-            "agent_id": 7,
+            "agent_id": AGENT_7,
             "event_payload": {},
             "run_timeout_seconds": 1200,
             "resume_limit": 5,
@@ -293,7 +298,7 @@ async def test_run_session_cancel_wins_over_resume(
     await listener._run_session(
         {
             "session_id": "wake:125",
-            "agent_id": 7,
+            "agent_id": AGENT_7,
             "event_payload": {},
             "run_timeout_seconds": 1200,
             "resume_limit": 1,
@@ -324,7 +329,7 @@ async def test_heartbeat_reports_live_tokens(tmp_path: Path, monkeypatch) -> Non
     listener._active_runs[55] = 0.0
     try:
         await listener._run_session(
-            {"session_id": "wake:126", "agent_id": 7, "run_id": 55, "event_payload": {}}
+            {"session_id": "wake:126", "agent_id": AGENT_7, "run_id": 55, "event_payload": {}}
         )
         # 心跳报的是「在跑的 run + 它的进度 token」（run_id 由 _drain 在收尾时摘掉）
         assert listener._heartbeat_args() == ([55], {55: 980})
@@ -354,14 +359,18 @@ async def test_chat_timeout_is_still_blocked_and_never_resumes(
     listener = _listener(tmp_path)
 
     async def chat_context(item: dict[str, Any]):
-        return (_ctx(origin="human:directive", access="full"), {}, [], [])
+        return (
+            _ctx(origin="human:directive", access="full"),
+            EventDelta(window=2, new=2, since_last_wake=True),
+            "rk:chat-test",
+        )
 
     monkeypatch.setattr(listener, "_context", chat_context)
 
     await listener._run_session(
         {
             "session_id": "wake:130",
-            "agent_id": 7,
+            "agent_id": AGENT_7,
             "event_payload": {},
             "run_timeout_seconds": 3600,  # 研究角色也会被对话超时压回 240s
             "resume_limit": 1,

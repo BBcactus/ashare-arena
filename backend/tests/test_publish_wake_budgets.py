@@ -22,6 +22,7 @@ from app.shared.events.application.publish import (
     SKIP_QUIET_HOURS,
     SKIP_TOKEN_BUDGET,
     SKIP_WAKE_BUDGET,
+    SKIP_WAKE_COOLDOWN,
     PublishEvent,
 )
 from app.shared.events.domain.models import (
@@ -30,10 +31,12 @@ from app.shared.events.domain.models import (
     WakePolicyRecord,
 )
 from app.shared.kernel.time import CN_TZ
+from tests.identity_fixtures import agent_uuid
+from tests.support_events import RecordingSubscriptionSkips
 
-AGENT_ID = 7
+AGENT_ID = agent_uuid(7)
 # P1：走预算闸；P0 用来验证「风控不能被预算吞掉」
-P1_TYPE = "market.news_flash"
+P1_TYPE = "market.limit_up"
 P0_TYPE = "risk.stop_loss"
 
 
@@ -41,10 +44,17 @@ def _at(hour: int, minute: int = 0) -> datetime:
     return datetime(2026, 11, 24, hour, minute, tzinfo=CN_TZ)
 
 
-class FakeStore:
+class FakeStore(RecordingSubscriptionSkips):
     """只够 publish 跑完的内存实现：单 policy、单 agent、可注入当日用量。"""
 
-    def __init__(self, budget: dict[str, object], *, wakes_today: int = 0, tokens_used: int = 0):
+    def __init__(
+        self,
+        budget: dict[str, object],
+        *,
+        wakes_today: int = 0,
+        tokens_used: int = 0,
+        woken_recently: bool = False,
+    ):
         self.policy = WakePolicyRecord(
             agent_id=AGENT_ID,
             subscribe_on=["market.*", "risk.*"],
@@ -54,6 +64,8 @@ class FakeStore:
         )
         self.wakes_today = wakes_today
         self.tokens_used = tokens_used
+        #: 冷却窗口内是否已经叫醒过这个 agent（模拟 wake_queue 里的历史投递）
+        self.woken_recently = woken_recently
         self.enqueued: list[tuple[int, int]] = []
         self.commits = 0
 
@@ -89,6 +101,10 @@ class FakeStore:
 
     async def has_pending_wake(self, agent_id: int, event_type: str) -> bool:
         return False
+
+    async def has_recent_wake(self, agent_id: int, event_type: str, since: datetime):
+        self.recent_since = since
+        return self.woken_recently
 
     async def enqueue_wake(
         self,
@@ -220,3 +236,54 @@ async def test_wake_budget_skip_reason() -> None:
 
     assert receipt.skipped_reasons == {AGENT_ID: SKIP_WAKE_BUDGET}
     assert store.enqueued == []
+
+
+# --------------------------------------------------------------------- 唤醒冷却
+
+
+@pytest.mark.asyncio
+async def test_wake_cooldown_skips_wake_but_keeps_event():
+    """冷却只压「叫醒」不压「落库」：回执里 created=True、woken 为空、原因可查。"""
+    store = FakeStore({}, woken_recently=True)
+
+    receipt = await PublishEvent(store, wake_cooldowns={P1_TYPE: 900}).execute(
+        NewEvent(type=P1_TYPE, subject_type="news", subject_id="ths-1"), now=_at(10)
+    )
+
+    assert receipt.created is True
+    assert receipt.woken_agents == []
+    assert receipt.skipped_reasons == {AGENT_ID: SKIP_WAKE_COOLDOWN}
+    assert store.enqueued == []
+
+
+@pytest.mark.asyncio
+async def test_wake_cooldown_does_not_apply_without_config():
+    """默认不冷却：没配 `wake_cooldowns` 的事件照旧每次都叫醒（历史行为不变）。"""
+    store = FakeStore({}, woken_recently=True)
+
+    receipt = await _publish(store, event_type=P1_TYPE, now=_at(10))
+
+    assert receipt.woken_agents == [AGENT_ID]
+
+
+@pytest.mark.parametrize("seconds,expected_since", [(0, None), (1800, _at(9, 30))])
+async def test_subscription_overrides_event_source_cooldown(seconds, expected_since):
+    store = FakeStore({"cooldown_seconds_by_type": {P1_TYPE: seconds}}, woken_recently=True)
+    receipt = await PublishEvent(store, wake_cooldowns={P1_TYPE: 900}).execute(
+        NewEvent(type=P1_TYPE, subject_type="news", subject_id="n1"), now=_at(10)
+    )
+    assert getattr(store, "recent_since", None) == expected_since
+    assert receipt.woken_agents == ([] if seconds else [AGENT_ID])
+    assert store.subscription_skips == ({(AGENT_ID, 1): SKIP_WAKE_COOLDOWN} if seconds else {})
+
+
+@pytest.mark.asyncio
+async def test_wake_cooldown_never_blocks_p0():
+    """P0（风控/止损）永远叫醒，冷却不能把它们吞掉。"""
+    store = FakeStore({}, woken_recently=True)
+
+    receipt = await PublishEvent(store, wake_cooldowns={P0_TYPE: 900}).execute(
+        NewEvent(type=P0_TYPE, subject_type="account", subject_id="1"), now=_at(10)
+    )
+
+    assert receipt.woken_agents == [AGENT_ID]

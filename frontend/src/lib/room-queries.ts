@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 /**
  * 群聊 / 会话列表的查询 hooks（`docs/chat-ui.md` §5）。
  *
@@ -85,7 +86,7 @@ export function useInbox() {
 export function useCreateRoom() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (input: { name: string; agent_ids: number[] }) => {
+    mutationFn: async (input: { name: string; agent_ids: AgentId[] }) => {
       const data = await apiPost<{ fact: ChatRoom }>("/rooms", input);
       return data.fact;
     },
@@ -140,7 +141,7 @@ export function useDissolveRoom() {
 export function useAddRoomMembers(roomId: number | null) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (agentIds: number[]) => {
+    mutationFn: async (agentIds: AgentId[]) => {
       const data = await apiPost<{ fact: ChatRoom }>(`/rooms/${roomId}/members`, {
         agent_ids: agentIds,
       });
@@ -155,7 +156,7 @@ export function useAddRoomMembers(roomId: number | null) {
 export function useRemoveRoomMember(roomId: number | null) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (agentId: number) => apiDelete(`/rooms/${roomId}/members/${agentId}`),
+    mutationFn: (agentId: AgentId) => apiDelete(`/rooms/${roomId}/members/${agentId}`),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ROOM_KEY });
     },

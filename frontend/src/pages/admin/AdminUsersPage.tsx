@@ -1,9 +1,13 @@
+import { CopyButton } from "@/components/ui/copy-button";
+import { PageHeader } from "@/components/layout/page-header";
+import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
+import { Plus } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -138,6 +142,7 @@ export function AdminUsersPage() {
     const key = keyword.trim().toLowerCase();
     if (!key) return true;
     return (
+      user.id === key ||
       user.username.toLowerCase().includes(key) ||
       user.display_name.toLowerCase().includes(key)
     );
@@ -145,21 +150,23 @@ export function AdminUsersPage() {
 
   return (
     <div className="space-y-4">
+      <PageHeader title="用户管理" />
       <Card>
-        <CardHeader className="flex-row items-center justify-between space-y-0">
+        <CardHeaderRow>
           <CardTitle>用户</CardTitle>
           <div className="flex items-center gap-2">
             <Input
               value={keyword}
               onChange={(event) => setKeyword(event.target.value)}
-              placeholder="用户名 / 显示名"
+              placeholder="用户名 / 显示名 / UUID"
               className="h-8 w-48"
             />
             <Button size="sm" onClick={() => setCreateOpen(true)}>
+              <Plus />
               新建用户
             </Button>
           </div>
-        </CardHeader>
+        </CardHeaderRow>
         <CardContent>
           {users.isPending ? (
             <div className="space-y-2">
@@ -168,31 +175,30 @@ export function AdminUsersPage() {
               ))}
             </div>
           ) : users.isError ? (
-            <p className="py-8 text-center text-sm text-destructive">
-              {(users.error as Error).message}
-            </p>
+            <ErrorState message={(users.error as Error).message} onRetry={() => void users.refetch()} />
           ) : items.length === 0 ? (
-            <p className="py-8 text-center text-sm text-muted-foreground">
-              没有匹配的用户
-            </p>
+            <EmptyState message="没有匹配的用户" />
           ) : (
             <Table>
               <TableHeader>
                 <TableRow>
                   <TableHead>用户</TableHead>
                   <TableHead>状态</TableHead>
-                  <TableHead className="text-right">Agent</TableHead>
-                  <TableHead className="text-right">账户</TableHead>
+                  <TableHead className="text-right tabular-nums">Agent</TableHead>
+                  <TableHead className="text-right tabular-nums">账户</TableHead>
                   <TableHead>最近登录</TableHead>
                   <TableHead>注册</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
+                  <TableHead className="text-right tabular-nums">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {items.map((user) => (
                   <TableRow key={user.id}>
                     <TableCell>
-                      <div className="text-sm font-medium">{user.username}</div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-medium">{user.username}</span>
+                        <CopyButton value={user.id} label="复制用户 ID" variant="ghost" className="h-6 px-1 text-xs" />
+                      </div>
                       {user.display_name && user.display_name !== user.username ? (
                         <div className="text-[11px] text-muted-foreground">
                           {user.display_name}
@@ -218,7 +224,7 @@ export function AdminUsersPage() {
                     <TableCell className="text-sm text-muted-foreground">
                       {formatLocal(user.created_at)}
                     </TableCell>
-                    <TableCell className="text-right">
+                    <TableCell className="text-right tabular-nums">
                       <div className="flex flex-wrap justify-end gap-1">
                         <Button
                           size="sm"

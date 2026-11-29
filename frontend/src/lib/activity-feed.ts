@@ -1,3 +1,5 @@
+import { isIdentityId } from "./identity-ids.ts";
+import type { AgentId } from "@/lib/identity-ids";
 /**
  * 活动流的纯函数口径（item 158）。
  *
@@ -14,7 +16,7 @@ import type { ActivityCategory, ActivityItem } from "./agent-types.ts";
  * 所以这两个字段只能是可选的（`AgentItem[]` 也要能直接喂进面板）。
  */
 export type MyActivityItem = ActivityItem & {
-  agent_id?: number | null;
+  agent_id?: AgentId | null;
   agent_name?: string | null;
 };
 
@@ -35,7 +37,7 @@ export function filterActivity(
   items: MyActivityItem[],
   { category = "all", agentId = null }: {
     category?: ActivityCategoryFilter;
-    agentId?: number | null;
+    agentId?: AgentId | null;
   } = {},
 ): MyActivityItem[] {
   return items.filter(
@@ -51,8 +53,8 @@ export function filterActivity(
  */
 export function itemAgentId(
   item: Pick<MyActivityItem, "agent_id">,
-  fallback: number | null,
-): number | null {
+  fallback: AgentId | null,
+): AgentId | null {
   return item.agent_id ?? fallback;
 }
 
@@ -66,10 +68,9 @@ export function itemAgentLabel(
 }
 
 /** 下拉值 → 查询用的 `agent_id`；`all` / 非法值都是「不过滤」。 */
-export function agentFilterValue(value: string): number | null {
+export function agentFilterValue(value: string): AgentId | null {
   if (value === ALL_AGENTS) return null;
-  const parsed = Number(value);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+  return isIdentityId(value) ? value : null;
 }
 
 /**
@@ -78,10 +79,10 @@ export function agentFilterValue(value: string): number | null {
  * 没活动的 agent 也列——否则用户会以为它没绑定成功。
  */
 export function agentFilterOptions(
-  agents: { id: number; name: string }[],
+  agents: { id: AgentId; name: string }[],
   items: MyActivityItem[] = [],
 ): { value: string; label: string; count: number | null }[] {
-  const counts = items.reduce<Record<number, number>>((acc, item) => {
+  const counts = items.reduce<Record<AgentId, number>>((acc, item) => {
     if (item.agent_id != null) acc[item.agent_id] = (acc[item.agent_id] ?? 0) + 1;
     return acc;
   }, {});

@@ -1,5 +1,7 @@
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Link } from "react-router-dom";
 
+import { chipSmClass } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { changeClass, formatPrice, formatRatioPct } from "@/lib/format";
@@ -13,7 +15,7 @@ function AsOfBadge({ item }: { item: IndexSnapshotItem }) {
   if (!item.stale || !item.as_of) return null;
   return (
     <span
-      className="rounded bg-muted px-1 py-0.5 text-[10px] font-normal text-muted-foreground"
+      className={cn("rounded bg-muted font-normal text-muted-foreground", chipSmClass)}
       title={`最新数据日 ${item.as_of}`}
     >
       截至 {formatBeijingMonthDay(item.as_of)}
@@ -28,7 +30,7 @@ function IndexCard({ item, hint }: { item: IndexSnapshotItem; hint?: string }) {
 
   return (
     <Card className="transition-colors hover:border-primary/50">
-      <CardContent className="p-4" title={close === null ? hint : undefined}>
+      <CardContent title={close === null ? hint : undefined}>
         <div className="flex items-center justify-between text-xs text-muted-foreground">
           <span className="flex items-center gap-1.5">
             {item.name}
@@ -67,12 +69,14 @@ export function IndexBar() {
   const query = useIndexSnapshot();
   const indexes = query.data?.fact?.indexes;
 
+  if (query.isError) return <ErrorState message={query.error.message} onRetry={() => void query.refetch()} />;
+  if (!query.isLoading && !indexes?.length) return <EmptyState message={query.data?.gap ?? "暂无指数数据"} />;
   if (!indexes) {
     return (
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 xl:grid-cols-6">
         {Array.from({ length: 6 }).map((_, i) => (
           <Card key={i}>
-            <CardContent className="space-y-2 p-4">
+            <CardContent className="space-y-2">
               <Skeleton className="h-3 w-16" />
               <Skeleton className="h-7 w-24" />
               <Skeleton className="h-3 w-20" />

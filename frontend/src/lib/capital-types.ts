@@ -1,3 +1,4 @@
+import type { AccountId, PrincipalId } from "@/lib/identity-ids";
 /** 用户本金池与资金流水（后端 `app/trading/api/capital_routes.py` 的返回结构）。 */
 
 /** 模拟入账额度（单次 / 每日），来自配置；`daily_*` 按北京时间自然日算。 */
@@ -9,7 +10,7 @@ export interface DepositLimits {
 }
 
 export interface CapitalPool {
-  principal_id: number;
+  principal_id: PrincipalId;
   total_capital: number;
   available_capital: number;
   allocated_capital: number;
@@ -28,8 +29,8 @@ export type CapitalTransferKind =
 
 export interface CapitalTransfer {
   transfer_id: number;
-  principal_id: number;
-  account_id: number | null;
+  principal_id: PrincipalId;
+  account_id: AccountId | null;
   kind: CapitalTransferKind;
   amount: number;
   pool_balance_after: number;
@@ -46,7 +47,7 @@ export interface CapitalTransferList {
 
 /** `POST /my/capital/deposit` 的返回：一次模拟入账 + 入账后的池与额度快照。 */
 export interface CapitalDepositResult {
-  principal_id: number;
+  principal_id: PrincipalId;
   transfer_id: number;
   kind: CapitalTransferKind;
   amount: number;

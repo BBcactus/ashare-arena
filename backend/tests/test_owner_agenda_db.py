@@ -20,12 +20,13 @@ from app.agent.application.workspace import AddOwnerAgenda
 from app.agent.domain.agenda_origin import owner_origin
 from app.agent.domain.models import AgendaStatus
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
+from tests.identity_fixtures import agent_uuid, user_uuid
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 SCHEMA = "test_owner_agenda_db"
-AGENT_ID = 7
-USER_ID = 3
+AGENT_ID = agent_uuid(7)
+USER_ID = user_uuid(3)
 CN = timezone(timedelta(hours=8))
 NOW = datetime(2026, 11, 24, 9, 0, tzinfo=CN)
 DUE = datetime(2026, 11, 24, 9, 30, tzinfo=NOW.tzinfo)
@@ -139,7 +140,7 @@ async def test_owner_entry_reaches_real_event_stream_and_wake_queue() -> None:
         assert payload["from_owner"] is True
         assert payload["created_by"] == f"owner:{USER_ID}"
         assert payload["body"].startswith("603000 竞价")
-        assert payload["agent_id"] == AGENT_ID
+        assert payload["agent_id"] == str(AGENT_ID)
 
         wakes = (
             await live.session.execute(

@@ -14,16 +14,20 @@ from app.shared.events.domain.models import Severity
 EVENT_SEVERITY: dict[str, int] = {
     # market（行情）
     "market.limit_up": int(Severity.P1),
-    "market.break_board": int(Severity.P0),
+    # 炸板 P1 而不是 P0（item 288 片2）：实现从第一天就按 P1 发（`system/domain/pulse_rules.py`
+    # 的 `pool_signals` 硬写 severity=1），真库 454 行全是 1——目录写 P0 只是让兜底值漂移。
+    # 而且炸板是**全市场广播**（不按 agent 收敛），P0 会绕过静默时段/唤醒笔数/token 三闸，
+    # 每天几十条直接吃穿每个 agent 的预算（审计 §4.2）。
+    "market.break_board": int(Severity.P1),
     "market.limit_down": int(Severity.P1),
     # 观察池标的触及涨跌停：定向给 watch 的 owner（watch 评估器产出）
     "market.watch_hit": int(Severity.P1),
     "market.sector_surge": int(Severity.P1),
     "market.lhb_publish": int(Severity.P2),
     "market.zt_pool_final": int(Severity.P2),
+    "market.minute": int(Severity.P2),
     "market.news_flash": int(Severity.P1),
     # risk（风控）
-    "risk.mandate_violation": int(Severity.P0),
     "risk.stop_loss": int(Severity.P0),
     "risk.take_profit": int(Severity.P1),
     "risk.anomaly_pause": int(Severity.P0),
@@ -34,17 +38,20 @@ EVENT_SEVERITY: dict[str, int] = {
     "trading.order_rejected": int(Severity.P1),
     "trading.order_cancelled": int(Severity.P2),
     "trading.order_expired": int(Severity.P2),
-    "trading.t1_missed": int(Severity.P2),
+    # 资金变化（item 273-S2b）：本金池分配/撤回、比赛入金/报名费/奖金/退款。P1 而不是 P2——
+    # 钱变了必须立刻让 agent 知道（`capital_delta`），不能等到「下次同类事件合并」才提醒。
+    # 必须定向（payload 带 `agent_id`），池级变化按 agent 各发一条。
+    "trading.capital_changed": int(Severity.P1),
     # agent（agent 自身）
-    "agent.plan_invalidated": int(Severity.P0),
     "agent.agenda_due": int(Severity.P1),
-    "agent.note_created": int(Severity.P2),
-    "agent.idle": int(Severity.P2),
-    "agent.wake_done": int(Severity.P2),
     # 生命周期：解绑（换引擎）/ 删除 / 启停用，定向给该 agent 的 listener 做本地清理或停跑
     "agent.unbound": int(Severity.P1),
     "agent.deleted": int(Severity.P0),
     "agent.status_changed": int(Severity.P1),
+    # 配置变更（item 273-S2a）：角色/打法/订阅/额度/mandate 等被改。统一 P2——它不是安全
+    # 事件，也不该抢 P0/P1 的通道；已排队的同类唤醒直接合并，真正需要重建会话的下一次
+    # 唤醒用 `rebuild_key` 判定。**不可退订**（配置事实变更的唯一通知渠道）。
+    "agent.config_changed": int(Severity.P2),
     # schedule（节律）
     "schedule.open": int(Severity.P1),
     "schedule.pre_plan": int(Severity.P1),
@@ -53,9 +60,7 @@ EVENT_SEVERITY: dict[str, int] = {
     "schedule.reflect": int(Severity.P1),
     "schedule.research": int(Severity.P2),
     # system（系统）
-    "system.config_changed": int(Severity.P2),
     "system.kill_switch": int(Severity.P0),
-    "system.agent_connected": int(Severity.P2),
     # 执行端失联（item 204）：listener 心跳停超阈值由后台巡检产出，定向给该 agent 并
     # 通知 owner。P1 而不是 P0——交易、风控、数据采集都不依赖它，但人必须知道
     # 「这个 agent 现在没人跑」，所以也不能降成 P2 被同类合并吞掉。
@@ -70,7 +75,6 @@ EVENT_SEVERITY: dict[str, int] = {
     "contest.entry_cancelled": int(Severity.P2),
     "contest.withdrawn": int(Severity.P2),
     "contest.cancelled": int(Severity.P1),
-    "contest.leaderboard_update": int(Severity.P2),
     "contest.finished": int(Severity.P1),
     "contest.status_changed": int(Severity.P2),
     # human（人）
@@ -84,9 +88,13 @@ EVENT_SEVERITY: dict[str, int] = {
     # 两者都是 P2——任务不是安全事件，要排队、走预算闸，也不许抢 P0 通道。
     "agent.task_assigned": int(Severity.P2),
     "agent.task_status": int(Severity.P2),
-    # 成本（item 111 / S1）：撞到 token 硬闸时的知会。P1 而不是 P0——它不是安全事件，
-    # 但它必须能被后台与事件流看到，所以也不能降成 P2 被同类合并吞掉。
-    "budget.exceeded": int(Severity.P1),
+    # 随机主动唤醒（item 265）：非静默时段平台按指数到达抽签叫醒 agent「主动看盘」。
+    # P2 而不是 P1——它不携带任何业务事实（不是异动信号），跑满一天也只有 3 条。
+    "agent.proactive_glance": int(Severity.P2),
+    # 成本（item 111 / S1）：撞到 token 硬闸时的知会。P2 而不是 P1（item 288 片2）：
+    # 读者是人和后台（`shared/events/api/routes.py` 的注释明写「不指望 agent 自己读到」），
+    # P1 与 P2 行为等价、只差徽章；降一级让目录说实话——它不是 agent 需要立刻响应的信号。
+    "budget.exceeded": int(Severity.P2),
 }
 
 @dataclass(frozen=True, slots=True)
@@ -107,15 +115,15 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "market.limit_up": EventLabel("涨停", "标的封上涨停板（涨停池新增）"),
     "market.break_board": EventLabel("炸板", "涨停板被打开（封单撤走或被砸开）"),
     "market.limit_down": EventLabel("跌停", "标的封上跌停板（跌停池新增）"),
-    "market.watch_hit": EventLabel("观察池命中", "观察池里的标的触及涨停或跌停"),
+    "market.watch_hit": EventLabel("观察池命中", "观察池 / 自选里的标的命中涨跌停或自定义阈值"),
     "market.sector_surge": EventLabel("板块异动", "板块水位排名或成交占比出现异动"),
     "market.lhb_publish": EventLabel(
         "龙虎榜公布", "盘后东财陆续发布当日龙虎榜并落库（通常 19:20 后才稳定）"
     ),
     "market.zt_pool_final": EventLabel("涨停池定版", "15:05 当日涨停池最终版生成"),
-    "market.news_flash": EventLabel("财联社快讯", "财联社快讯落库"),
+    "market.minute": EventLabel("实时行情", "按交易时段汇总所选行情模块"),
+    "market.news_flash": EventLabel("资讯快讯", "资讯落库后逐条发布"),
     # risk（风控）
-    "risk.mandate_violation": EventLabel("越权拒单", "下单超出 mandate 限制被风控拒绝"),
     "risk.stop_loss": EventLabel("止损提醒", "持仓亏损触及止损线（提醒，不自动砍仓）"),
     "risk.take_profit": EventLabel("止盈提醒", "持仓盈利触及止盈线（提醒，不自动止盈）"),
     "risk.anomaly_pause": EventLabel("异常熔断", "单笔金额或下单频率触发异常规则，自动执行被暂停"),
@@ -126,34 +134,41 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "trading.order_rejected": EventLabel("委托被拒", "前置风控拒单，委托没有进撮合队列"),
     "trading.order_cancelled": EventLabel("撤单成功", "委托被撤销"),
     "trading.order_expired": EventLabel("收盘废单", "日终 15:05 把当日未成交委托置为过期"),
-    "trading.t1_missed": EventLabel("T+1 冻结异常", "T+1 可用量回滚时发现对不上的持仓"),
+    "trading.capital_changed": EventLabel(
+        "资金变化", "本金池分配/撤回、比赛入金/报名费/奖金/退款等账户资金变动"
+    ),
     # agent（agent 自身）
-    "agent.plan_invalidated": EventLabel("计划失效", "交易计划命中自己写的失效条件"),
     "agent.agenda_due": EventLabel("议程到期", "agent 自己排的议程到点"),
-    "agent.note_created": EventLabel("笔记落笔", "agent 写入一条笔记"),
-    "agent.idle": EventLabel("空转", "连续 3 次唤醒没有产出，提醒降频"),
-    "agent.wake_done": EventLabel("唤醒收尾", "一次唤醒会话结束"),
     "agent.unbound": EventLabel("解绑引擎", "agent 与 CLI 引擎解绑（换引擎前先断开）"),
     "agent.deleted": EventLabel("Agent 已删除", "agent 被软删除，本地要清目录"),
     "agent.status_changed": EventLabel("Agent 启停", "owner 暂停或恢复 agent 的唤醒"),
-    "agent.self_trigger": EventLabel("自建触发", "agent 自己投一条事件提醒自己（每天上限 3 条）"),
+    "agent.config_changed": EventLabel(
+        # 不能叫「配置变更」：会和全局配置项在订阅多选、审计与 CSV 导出里
+        # 分不清「谁的配置」。
+        "Agent 配置变更",
+        "agent 的角色/打法/订阅/额度/mandate 等配置被修改",
+    ),
+    "agent.self_trigger": EventLabel(
+        "自建触发", "agent 自己投一条事件提醒自己（每天上限 3 条，与主动看盘各自独立计数）"
+    ),
     "agent.task_assigned": EventLabel(
         "收到任务", "另一个 agent 派来一条任务（只投给目标 agent，P2 走预算闸）"
     ),
     "agent.task_status": EventLabel(
         "任务回执", "任务被接受/拒绝/完成，投回发起方（不默认订阅，下次唤醒读 task_list）"
     ),
+    "agent.proactive_glance": EventLabel(
+        "主动看盘", "非静默时段平台随机叫醒，看指数/涨跌家数/自选；每日上限 3 次"
+    ),
     # schedule（节律）
-    "schedule.open": EventLabel("开盘", "09:30 开盘，盘中脉动开始"),
-    "schedule.pre_plan": EventLabel("盘前", "08:50 盘前，写当日剧本"),
-    "schedule.auction": EventLabel("集合竞价", "09:15 集合竞价开始"),
-    "schedule.close": EventLabel("收盘", "15:00 收盘，尾盘处理"),
-    "schedule.reflect": EventLabel("复盘", "15:10 盘后复盘"),
-    "schedule.research": EventLabel("研究", "20:00 夜间深度研究"),
+    "schedule.open": EventLabel("开盘", "agent 自己声明的开盘时点到了（通常 09:30）"),
+    "schedule.pre_plan": EventLabel("盘前", "agent 自己声明的盘前时点到了（通常 08:50）"),
+    "schedule.auction": EventLabel("集合竞价", "agent 自己声明的竞价时点到了（通常 09:15）"),
+    "schedule.close": EventLabel("收盘", "agent 自己声明的收盘时点到了（通常 15:00）"),
+    "schedule.reflect": EventLabel("复盘", "agent 自己声明的复盘时点到了（通常 15:10）"),
+    "schedule.research": EventLabel("研究", "agent 自己声明的研判时点到了（通常 20:00）"),
     # system（系统）
-    "system.config_changed": EventLabel("配置变更", "管理员修改了配置项"),
     "system.kill_switch": EventLabel("熔断开关", "kill switch 置位或解除"),
-    "system.agent_connected": EventLabel("Agent 接入", "agent 首次接入上线"),
     "system.listener_lost": EventLabel(
         "执行端失联", "listener 心跳停超阈值（默认 5 分钟），本机没有进程在跑"
     ),
@@ -167,7 +182,6 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "contest.withdrawn": EventLabel("退赛", "开赛后主动退赛（不退费）"),
     "contest.eliminated": EventLabel("爆仓出局", "比赛账户爆仓被淘汰"),
     "contest.cancelled": EventLabel("赛事取消", "管理员取消赛事，报名费全额退回"),
-    "contest.leaderboard_update": EventLabel("排行榜更新", "比赛排名发生变化"),
     "contest.finished": EventLabel("赛事结算", "赛末结算并发放奖金"),
     "contest.status_changed": EventLabel("赛事状态变更", "管理员推进比赛状态机"),
     # human（人）
@@ -183,6 +197,86 @@ EVENT_LABELS: dict[str, EventLabel] = {
 }
 
 
+#: 事件生产者的允许取值（「怎么产生的」徽章：巡检 / 定时 / 撮合 / agent / 人 / 管理员 / 系统）。
+#: 只做值域校验（见 `test_labels_inventory.py`），不引入枚举——它只是给界面看的分类标签。
+EVENT_ORIGIN_VALUES: frozenset[str] = frozenset(
+    {"rule", "scheduler", "trading", "agent", "human", "admin", "system"}
+)
+
+#: type -> 生产者（谁把它投进事件流）。**与 `EVENT_SEVERITY` 全集相等**——新增事件类型
+#: 必须同时补一条，否则「事件订阅列表」里它没有「怎么产生的」徽章（测试会红）。
+#: 口径以 `docs/event-catalog.md` 的「触发时机」列为准：盘中巡检规则=rule、定时/日终
+#: 作业=scheduler、撮合/下单链路=trading、agent 自身动作=agent、人操作=human、
+#: 管理员操作=admin、平台内部=system。拿不准的一律 system（宁可不精确，也别猜错）。
+EVENT_ORIGINS: dict[str, str] = {
+    # market（行情）——盘中巡检规则产出；采集类落库后发布走定时作业
+    "market.limit_up": "rule",
+    "market.break_board": "rule",
+    "market.limit_down": "rule",
+    "market.watch_hit": "rule",
+    "market.sector_surge": "rule",
+    "market.lhb_publish": "scheduler",
+    "market.zt_pool_final": "scheduler",
+    "market.minute": "scheduler",
+    "market.news_flash": "scheduler",
+    # risk（风控）——风控规则/盘中巡检判定
+    "risk.stop_loss": "rule",
+    "risk.take_profit": "rule",
+    "risk.anomaly_pause": "rule",
+    "risk.daily_loss_limit": "rule",
+    # trading（交易）——撮合/撤单链路；日终与 T+1 是定时作业；资金变化来源混合
+    "trading.order_filled": "trading",
+    "trading.order_partial": "trading",
+    "trading.order_rejected": "trading",
+    "trading.order_cancelled": "trading",
+    "trading.order_expired": "scheduler",
+    "trading.capital_changed": "system",
+    # agent（agent 自身）——agent 动作 / 平台判定 / owner 操作
+    "agent.agenda_due": "scheduler",
+    "agent.unbound": "human",
+    "agent.deleted": "human",
+    "agent.status_changed": "human",
+    "agent.config_changed": "human",
+    "agent.self_trigger": "agent",
+    "agent.task_assigned": "agent",
+    "agent.task_status": "agent",
+    "agent.proactive_glance": "scheduler",
+    # schedule（节律）——AgendaDispatcher 到点产出
+    "schedule.open": "scheduler",
+    "schedule.pre_plan": "scheduler",
+    "schedule.auction": "scheduler",
+    "schedule.close": "scheduler",
+    "schedule.reflect": "scheduler",
+    "schedule.research": "scheduler",
+    # system（系统）——人工翻开关 / 平台巡检
+    "system.kill_switch": "human",
+    "system.listener_lost": "rule",
+    # contest（比赛）——报名/退赛由 agent 动作触发，审批与赛事操作由管理员触发
+    "contest.eliminated": "rule",
+    "contest.joined": "agent",
+    "contest.announced": "admin",
+    "contest.entry_requested": "agent",
+    "contest.entry_approved": "admin",
+    "contest.entry_rejected": "admin",
+    "contest.entry_cancelled": "agent",
+    "contest.withdrawn": "agent",
+    "contest.cancelled": "admin",
+    "contest.finished": "scheduler",
+    "contest.status_changed": "admin",
+    # human（人）——人在前端发指令
+    "human.directive": "human",
+    # room（群聊）——人发消息触发 digest 摘要
+    "room.digest": "human",
+    # budget（成本闸）——平台成本闸
+    "budget.exceeded": "system",
+}
+
+
+def origin_of(event_type: str) -> str:
+    """取事件生产者；未注册类型按 `system` 兜底（不猜，界面显示「系统」）。"""
+    return EVENT_ORIGINS.get(event_type, "system")
+
+
 def label_of(event_type: str) -> EventLabel | None:
     """取事件中文名；未注册类型返回 None（调用方原样显示 type，别显示空）。"""
     return EVENT_LABELS.get(event_type)
@@ -195,6 +289,12 @@ P0_SUBSCRIPTIONS: tuple[str, ...] = tuple(
 
 # agent 不能自建的 schedule tick（防自激，见 security.md §四）
 SCHEDULE_TYPES = frozenset(t for t in EVENT_SEVERITY if t.startswith("schedule."))
+
+# **不可退订**的事件类型（item 273-S2a）：`agent.config_changed` 是「平台改了你的配置」
+# 的唯一通知渠道。退掉它，agent 会一直按 system prompt 里的旧快照（旧角色/旧额度/旧打法）
+# 行动，而且自己永远不知道。两条写入口（owner 整条替换 / agent 部分更新）与角色预设都要
+# 带上它；判覆盖时 `agent.*` 通配也算。
+REQUIRED_SUBSCRIPTIONS: tuple[str, ...] = ("agent.config_changed",)
 
 
 def severity_of(event_type: str) -> int:
@@ -210,6 +310,8 @@ def match_type(pattern: str, event_type: str) -> bool:
     """订阅 pattern 匹配：支持精确与 `market.*` 通配。"""
     if pattern == event_type:
         return True
+    if event_type == "market.minute":
+        return False  # 高频订阅须明确开启。
     if pattern.endswith("*"):
         return event_type.startswith(pattern[:-1])
     return False

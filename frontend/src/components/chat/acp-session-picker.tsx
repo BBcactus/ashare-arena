@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { useAcpSessions } from "@/lib/agent-queries";
 import { formatSessionTokens } from "@/lib/chat-commands";
 import { formatBeijingTime } from "@/lib/time";
@@ -32,7 +33,7 @@ export function AcpSessionPicker({
   onPick,
   picking = false,
 }: {
-  agentId: number;
+  agentId: AgentId;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onPick: (sessionId: string) => void;
@@ -67,8 +68,8 @@ export function AcpSessionPicker({
             <TableHeader>
               <TableRow>
                 <TableHead className="w-36">时间</TableHead>
-                <TableHead className="w-16 text-right">轮数</TableHead>
-                <TableHead className="w-20 text-right">累计</TableHead>
+                <TableHead className="w-16 text-right tabular-nums">轮数</TableHead>
+                <TableHead className="w-20 text-right tabular-nums">累计</TableHead>
                 <TableHead>首条消息</TableHead>
                 <TableHead className="w-20" />
               </TableRow>
@@ -93,7 +94,7 @@ export function AcpSessionPicker({
                       {item.summary || "（没有记录首条消息）"}
                     </span>
                   </TableCell>
-                  <TableCell className="text-right">
+                  <TableCell className="text-right tabular-nums">
                     {item.current ? (
                       <Badge variant="secondary">当前</Badge>
                     ) : (

@@ -94,6 +94,12 @@ _POOL_TOPICS = {
     "dt": "getTopicDTPool",
 }
 _POOL_LABELS = {"zt": "涨停池", "zb": "炸板池", "dt": "跌停池"}
+# 三池（涨/炸/跌停）单页条数：上游按 `pagesize` 返回、不封顶，但也不会一次给全，
+# 必须按 `Pageindex` 翻页取到 `tc`（总条数）。2026-11-27 实测 `pagesize=300` 只回
+# 300 条而 `tc=419`，落库只剩 300 家——页面「涨停 300 家」的根因。
+POOL_PAGE_SIZE = 500
+# 兜底上限：单日 A 股全部标的也不过 5000 出头，20 页足够；只防上游 `tc` 乱跳导致死循环。
+POOL_MAX_PAGES = 20
 
 QUOTE_FIELDS = "f43,f44,f45,f46,f47,f48,f57,f58,f59,f60,f86,f169,f170"
 # ulist.np/get 的字段编号与 stock/get 不同：f2 现价 / f3 涨跌幅% / f12 代码 /
@@ -106,8 +112,10 @@ KLINE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
 # 日线回补只要主列 + 涨跌幅：f58 是**振幅**，f59 才是涨跌幅（11-23 实测），别取错。
 DAILY_BAR_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59"
 FLOW_FIELDS = "f12,f14,f62,f184,f66,f69,f72,f75,f84,f87"
-# 盘中一拍：上面那套资金流字段 + f6 成交额 + f3 涨跌幅（板块本地聚合要用成交额与涨跌幅）。
-FLOW_TICK_FIELDS = f"{FLOW_FIELDS},f6,f3"
+# 盘中一拍：上面那套资金流字段 + f6 成交额 + f3 涨跌幅 + f2 现价
+# （板块本地聚合用成交额与涨跌幅，盘中快照表落最新价供复盘；都在同一个 ulist 请求里，
+#  不额外增加上游请求，见 item 270）。
+FLOW_TICK_FIELDS = f"{FLOW_FIELDS},f6,f3,f2"
 THEME_FIELDS = "f57,f58,f127,f128,f129,f100"
 MINUTE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57"
 # 进程内同时打给东财的分钟线请求上限（见 get_minute_bars 里的闸）
@@ -484,10 +492,11 @@ class EastmoneyAdapter:
         return out
 
     async def get_market_flow_ticks(self, codes: list[str]) -> MarketFlowTickBatch:
-        """盘中一拍：全市场逐只 `f62`（当日累计主力净额）+ `f6`（累计成交额）+ `f3`（涨跌幅）。
+        """盘中一拍：全市场逐只 `f62`（当日累计主力净额）+ `f6`（累计成交额）+ `f3`（涨跌幅）
+        + `f2`（现价）。
 
-        与 `get_stock_flows` 同一个 `ulist` 接口、同样 100 只一批，区别只多要两个字段
-        （`f3`/`f6`）且**不落库**。失败语义按「拍」而不是按「天」：
+        与 `get_stock_flows` 同一个 `ulist` 接口、同样 100 只一批，区别只多要三个字段
+        （`f3`/`f6`/`f2`）。失败语义按「拍」而不是按「天」：
         - 单批断连 → `failed_batches += 1`，继续抓下一批（少的那批由上层用上一拍兜底）；
         - 一批都没拿到 → 抛 `DataUnavailable`，让轮询记 stale 而不是写一份空快照。
         """
@@ -524,6 +533,7 @@ class EastmoneyAdapter:
                     main_net=_dec(item.get("f62")),
                     amount=_dec(item.get("f6")),
                     change_pct=_percent_to_ratio(item.get("f3")),
+                    price=_dec(item.get("f2")),
                 )
         if not ticks and failures:
             raise DataUnavailable("盘中资金流整批缺失")
@@ -1012,28 +1022,59 @@ class EastmoneyAdapter:
         )
 
     async def _fetch_pool_items(self, kind: str, trade_date: date) -> list[dict[str, Any]]:
+        """按 `Pageindex` 翻页取齐三池，直到拿满上游 `tc`（总条数）或遇到空页。
+
+        为什么不能只打一页（item 265，2026-11-27）：东财 `getTopic{ZT,ZB,DT}Pool`
+        接受 `pagesize` 但**按页截断**，`pagesize=300` 时 `tc=419` 只回 300 条，
+        采集落库后页面/情绪/连板天梯全按 300 算（owner 报「涨停 300 家，实际 400+」）。
+        上游不报错，只是安静少给——所以必须用 `tc` 自校验。
+        """
         topic = _POOL_TOPICS[kind]
         # 跌停池没有 fbt 字段，必须按 zdp 排序，否则上游返回 tc=15 但 pool=[]
         sort = "zdp:asc" if kind == "dt" else "fbt:asc"
-        payload = await self._get_json(
-            f"{self._ex}/{topic}",
-            {
-                "ut": ZT_POOL_UT,
-                "dpt": "wz.ztzt",
-                "Pageindex": "0",
-                "pagesize": "300",
-                "sort": sort,
-                "date": trade_date.strftime("%Y%m%d"),
-            },
-            endpoint=topic,
-        )
-        data = (payload or {}).get("data")
-        if data is None:
-            label = _POOL_LABELS[kind]
-            raise DataUnavailable(
-                f"{trade_date} {label}无返回（可能非交易日或超 15 日回溯）"
+        merged: dict[str, dict[str, Any]] = {}
+        total: int | None = None
+        for page_index in range(POOL_MAX_PAGES):
+            payload = await self._get_json(
+                f"{self._ex}/{topic}",
+                {
+                    "ut": ZT_POOL_UT,
+                    "dpt": "wz.ztzt",
+                    "Pageindex": str(page_index),
+                    "pagesize": str(POOL_PAGE_SIZE),
+                    "sort": sort,
+                    "date": trade_date.strftime("%Y%m%d"),
+                },
+                endpoint=topic,
             )
-        return list(data.get("pool") or [])
+            data = (payload or {}).get("data")
+            if data is None:
+                if page_index == 0:
+                    label = _POOL_LABELS[kind]
+                    raise DataUnavailable(
+                        f"{trade_date} {label}无返回（可能非交易日或超 15 日回溯）"
+                    )
+                # 首页有数据、后续页为空：上游提前结束，按已取到的返回。
+                break
+            page = list(data.get("pool") or [])
+            if total is None:
+                total = _int(data.get("tc"))
+            for item in page:
+                # 盘中列表会变（新封板插入会把后面整体后移），按代码去重防重复；
+                # 缺代码的行原样保留，交给解析器抛 gap，不在这里静默吞掉。
+                code = str(item.get("c") or "").strip()
+                if code:
+                    merged.setdefault(code, item)
+                else:
+                    merged[f"__missing_code_{len(merged)}"] = item
+            if not page or (total is None and len(page) < POOL_PAGE_SIZE):
+                break
+            if total is not None and len(merged) >= total:
+                break
+            await asyncio.sleep(0.2)
+        if total is not None and len(merged) < total:
+            raise DataUnavailable(f"{trade_date} {_POOL_LABELS[kind]}分页不完整：取到 {len(merged)}/{total} 家")
+        return list(merged.values())
 
     async def _fetch_pool(self, kind: str, trade_date: date):
         items = await self._fetch_pool_items(kind, trade_date)

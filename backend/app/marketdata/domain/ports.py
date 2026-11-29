@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Protocol, runtime_checkable
 
 from app.marketdata.domain.models import (
@@ -201,6 +202,22 @@ class SyncRepository(Protocol):
 
     async def delete_market_intraday_before(self, cutoff: date) -> int: ...
 
+    async def persist_sector_flow_ticks(
+        self, *, trade_date, captured_at, ticks, ingested_at
+    ) -> int: ...
+
+    async def delete_sector_flow_ticks_before(self, cutoff: date) -> int: ...
+
+    async def sector_daily_latest(self, *, kind: str) -> date | None: ...
+
+    async def latest_sector_flow_capture(self, *, trade_date: date) -> datetime | None: ...
+
+    async def sector_live_board_amounts(self, *, captured_at) -> dict: ...
+
+    async def sector_share_history(
+        self, *, kind: str, before: date, days: int = 5
+    ) -> dict[str, list[Decimal]]: ...
+
     async def upsert_margin_trade(self, row, *, ingested_at) -> int: ...
 
     async def replace_pool_flow(self, trade_date, rows, *, ingested_at) -> int: ...
@@ -238,11 +255,16 @@ class NewsSourcePort(Protocol):
 
 @runtime_checkable
 class NewsRepositoryPort(Protocol):
-    """资讯落库：按 `id` 幂等去重，返回真正新写入的行数。"""
+    """资讯落库：按 `id` 幂等去重，返回**真正新写入的 id**（已存在的不返回）。
+
+    返回 id 而不是行数，是因为落库之后要按条发 `market.news_flash` 事件（item 271）：
+    「哪几条是新的」只有仓储答得准（`ON CONFLICT DO NOTHING ... RETURNING id`），
+    用例自己先查一遍再插入会跟同事实时写撞车。
+    """
 
     async def upsert_news(
         self, items: Sequence[NewsItem], *, ingested_at: datetime
-    ) -> int: ...
+    ) -> list[str]: ...
 
 
 @runtime_checkable

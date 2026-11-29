@@ -1,39 +1,38 @@
+import { CardTitle, Card, CardContent, CardHeaderRow, CardHeader } from "@/components/ui/card";
+import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useBoardHistory } from "@/lib/queries"
-import { CardTitle } from "@/components/ui/card"
-import {
-  DashboardCard,
-  DashboardCardBody,
-  DashboardCardHeader,
-} from "@/components/market/dashboard-card"
 import { Skeleton } from "@/components/ui/skeleton"
+import { DOWN_COLOR, UP_COLOR, ZB_COLOR } from "@/components/charts/chart-theme"
 import { formatRatioPct } from "@/lib/format"
 import type { EmotionPoint } from "@/lib/types"
 
 /** 情绪趋势：涨停/炸板/跌停三条线的迷你走势（纯 SVG，避免为一张小图引入图表实例）。 */
 export function EmotionTrend() {
-  const { data, isLoading } = useBoardHistory()
+  const dataQuery = useBoardHistory();
+  const { data, isLoading } = dataQuery
+  if (dataQuery.isError) return <ErrorState message={dataQuery.error?.message} onRetry={() => void dataQuery.refetch()} />;
   const points = data?.fact?.emotion ?? []
 
   if (isLoading) return <Skeleton className="h-40 w-full" />
   if (points.length === 0) {
     return (
-      <DashboardCard size="sm">
-        <DashboardCardHeader>
+      <Card size="sm">
+        <CardHeader>
           <CardTitle className="text-sm">情绪趋势</CardTitle>
-        </DashboardCardHeader>
-        <DashboardCardBody className="text-xs text-muted-foreground">
-          本地库暂无情绪历史
-        </DashboardCardBody>
-      </DashboardCard>
+        </CardHeader>
+        <CardContent scroll className="text-xs text-muted-foreground">
+          <EmptyState message="暂无情绪历史" />
+        </CardContent>
+      </Card>
     )
   }
 
   const width = 320
   const height = 96
   const series: { key: "zt_count" | "zb_count" | "dt_count"; color: string; label: string }[] = [
-    { key: "zt_count", color: "#e64545", label: "涨停" },
-    { key: "zb_count", color: "#ff9f0a", label: "炸板" },
-    { key: "dt_count", color: "#0aa869", label: "跌停" },
+    { key: "zt_count", color: UP_COLOR, label: "涨停" },
+    { key: "zb_count", color: ZB_COLOR, label: "炸板" },
+    { key: "dt_count", color: DOWN_COLOR, label: "跌停" },
   ]
   const max = Math.max(
     1,
@@ -54,8 +53,8 @@ export function EmotionTrend() {
   const first = points[0]
 
   return (
-    <DashboardCard size="sm">
-      <DashboardCardHeader className="flex flex-row items-center justify-between space-y-0">
+    <Card size="sm">
+      <CardHeaderRow>
         <CardTitle className="text-sm">情绪趋势</CardTitle>
         <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
           {series.map((item) => (
@@ -65,8 +64,8 @@ export function EmotionTrend() {
             </span>
           ))}
         </div>
-      </DashboardCardHeader>
-      <DashboardCardBody className="space-y-2">
+      </CardHeaderRow>
+      <CardContent scroll className="space-y-2">
         <svg viewBox={`0 0 ${width} ${height}`} className="h-24 w-full" preserveAspectRatio="none">
           <line x1="0" y1={height - 4} x2={width} y2={height - 4} stroke="#e5e5ea" strokeWidth="1" />
           {series.map((item) => (
@@ -81,7 +80,7 @@ export function EmotionTrend() {
             {last.zb_rate == null ? "-" : formatRatioPct(last.zb_rate)}
           </span>
         </div>
-      </DashboardCardBody>
-    </DashboardCard>
+      </CardContent>
+    </Card>
   )
 }

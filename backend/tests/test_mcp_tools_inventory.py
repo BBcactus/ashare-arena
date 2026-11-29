@@ -21,40 +21,38 @@ import pytest
 
 from app.agent.api import mcp_server
 from app.identity.application.skill_package import build_skill_zip
+from tests.identity_fixtures import agent_uuid
 
 BACKEND = Path(__file__).resolve().parents[1]
 SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 
-#: 全量工具数：58 + 资金池 3 + 分享 2（role_share / playbook_share）+ 分时 1（minute_get）
-#: + 议程收尾 1（agenda_done）+ 订阅 2（subscribe_list / subscribe_update）+ 外盘 1（overseas_get）
-#: + 行情补全 7（item 147：个股详情/排行/指数/板块榜/资金池/跌停池/涨停原因）。
-#: + 群聊摘要跳过 1（item 111 S4a：room_noop）。
-#: + 任务板 5（item 111 S5：task_assign/list/accept/decline/complete）。
-#: + 会话轮换 1（item 203：session_rotate）。
-EXPECTED_TOOL_COUNT = 86
+#: 全量工具数。2026-11-27 item 274 片 3 合并同形族 8 组：87 → 76
+#: （池四工具 / 账户两工具 / 委托成交 / 风控两视角 / 龙虎榜两切面 / 候选两粒度 /
+#: 标的入口 / 任务三动作）。P0 已移除 capital_allocate / capital_withdraw，资金池只留
+#: 只读 capital_pool_get。
+EXPECTED_TOOL_COUNT = 76
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
     "ledger_get": ("GET", "/api/v1/portfolio/ledger"),
     "session_rotate": ("POST", "/api/v1/agent/session/rotate"),
-    "risk_status_get": ("GET", "/api/v1/risk/kill-switch"),
-    "risk_breakers_get": ("GET", "/api/v1/risk/breakers"),
+    # item 274 片 3：同形族合并后的判别参数工具
+    "account_query": ("GET", "/api/v1/portfolio/accounts"),
+    "order_query": ("GET", "/api/v1/portfolio/order"),
+    "pool_get": ("GET", "/api/v1/market/limit-up-pool"),
+    "risk_get": ("GET", "/api/v1/risk/kill-switch"),
+    "dragon_tiger_get": ("GET", "/api/v1/market/dragon-tiger"),
+    "stock_get": ("GET", "/api/v1/market/stock/{code}/profile"),
+    "task_update": ("POST", "/api/v1/agent/tasks/{task_id}/accept"),
     "emotion_get": ("GET", "/api/v1/market/emotion"),
     "limit_up_ladder_get": ("GET", "/api/v1/market/limit-up-ladder"),
-    "sprint_pool_get": ("GET", "/api/v1/market/sprint-pool"),
-    "broken_board_pool_get": ("GET", "/api/v1/market/broken-board-pool"),
     "auction_get": ("GET", "/api/v1/market/auction"),
-    # 个股席位买卖明细在 /lhb/detail；/lhb/seats 是活跃席位画像（不同口径）
-    "lhb_seats_get": ("GET", "/api/v1/market/lhb/detail"),
     "sector_water_get": ("GET", "/api/v1/market/sector-water"),
-    "stock_profile_get": ("GET", "/api/v1/market/stock/{code}/profile"),
     "ranking_get": ("GET", "/api/v1/market/ranking"),
     "index_snapshot_get": ("GET", "/api/v1/market/index-snapshot"),
     "sector_board_get": ("GET", "/api/v1/market/sector-board"),
     "sector_pool_get": ("GET", "/api/v1/market/sector-pool"),
-    "limit_down_pool_get": ("GET", "/api/v1/market/limit-down-pool"),
     "zt_reasons_get": ("GET", "/api/v1/market/zt-reasons"),
-    "candidate_list": ("GET", "/api/v1/analysis/candidates"),
     "candidate_get": ("GET", "/api/v1/analysis/candidates/{code}"),
     "watchlist_get": ("GET", "/api/v1/watchlist"),
     "plan_list": ("GET", "/api/v1/plans"),
@@ -71,33 +69,40 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "subscribe_update": ("PATCH", "/api/v1/agent/subscription"),
     # item 152：打板细节 / 板块成分 / 名称解析
     "sector_members_get": ("GET", "/api/v1/market/sector/{sector_code}/members"),
-    "resolve_code_get": ("GET", "/api/v1/market/resolve"),
     "seal_snapshot_get": ("GET", "/api/v1/market/seal-snapshot/{code}"),
     # item 111 S5：任务板
     "task_assign": ("POST", "/api/v1/agent/tasks"),
     "task_list": ("GET", "/api/v1/agent/tasks"),
-    "task_accept": ("POST", "/api/v1/agent/tasks/{task_id}/accept"),
-    "task_decline": ("POST", "/api/v1/agent/tasks/{task_id}/decline"),
-    "task_complete": ("POST", "/api/v1/agent/tasks/{task_id}/complete"),
+    # item 243 S5：agent 产出（日记 / 计划复盘 / 日复盘 / 深度研究 / 笔记）
+    "output_write": ("POST", "/api/v1/agents/{agent_id}/outputs"),
+    "output_list": ("GET", "/api/v1/agents/{agent_id}/outputs"),
+    "output_read": ("GET", "/api/v1/agents/{agent_id}/outputs/{slug}"),
 }
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
 REQUIRED_ARGS: dict[str, dict[str, Any]] = {
+    "pool_get": {"kind": "zt"},
     "candidate_get": {"code": "600519"},
     "minute_get": {"code": "600519"},
-    "stock_profile_get": {"code": "600519"},
+    "stock_get": {"code": "600519"},
     "sector_members_get": {"code": "BK0475"},
-    "resolve_code_get": {"q": "东晶电子"},
     "seal_snapshot_get": {"code": "002199"},
     "agenda_done": {"agenda_id": 1},
+    "note_add": {"claim": "缩量回踩", "evidence": "stub", "confidence": 0.5},
+    "wake_done": {"session_id": "test-session", "outcome": "noop"},
     "playbook_update": {"key": "daban"},
     "playbook_delete": {"key": "daban"},
     "role_share": {"name": "自定义低吸", "shared": True},
     "playbook_share": {"key": "agent_mine", "shared": True},
-    "task_assign": {"to_agent_id": 2, "title": "调研银行板块"},
-    "task_accept": {"task_id": 1},
-    "task_decline": {"task_id": 1},
-    "task_complete": {"task_id": 1},
+    "task_assign": {"to_agent_id": agent_uuid(2), "title": "调研银行板块"},
+    "task_update": {"task_id": 1, "action": "accept"},
+    "output_write": {
+        "path": "outputs/diary/2026-11-26-盘后复盘.md",
+        "kind": "diary",
+        "title": "盘后复盘",
+        "content": "# 盘后复盘\n\n空仓过夜。",
+    },
+    "output_read": {"slug": "2026-11-26-盘后复盘"},
 }
 
 
@@ -115,6 +120,9 @@ class _Recorder:
 
     async def __call__(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         self.calls.append({"method": method, "path": path, **kwargs})
+        if path == "/api/v1/agent/me":
+            # 产出工具靠 `agent/me` 的 fact.agent_id 拼 `/agents/{agent_id}/...`
+            return {**self.response, "fact": {"ok": True, "agent_id": str(agent_uuid(1))}}
         return self.response
 
 
@@ -126,7 +134,14 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> _Recorder:
 
 
 async def _tool_names() -> list[str]:
-    return [tool.name for tool in await mcp_server.server.list_tools()]
+    """**注册**的工具名（不过角色闸门）。
+
+    这里测的是注册完整性（工具数、文档/技能包覆盖），不是可见性——`tools/list` 的输出
+    依赖 `/api/v1/agent/me`，本机起了后端时会真的读到角色能力（item 274 片4 之后普通
+    角色看不到 owner 配置面工具），计数会随环境变。可见性由 `tests/test_role_gate.py`
+    覆盖。
+    """
+    return [tool.name for tool in mcp_server.server._tool_manager.list_tools()]
 
 
 # ---------------------------------------------------------------- 工具总数
@@ -163,18 +178,18 @@ async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder
     tool = getattr(mcp_server, tool_name)
     result = await tool(**REQUIRED_ARGS.get(tool_name, {}))
     method, path = NEW_TOOLS[tool_name]
-    if "{code}" in path:
-        path = path.format(code=REQUIRED_ARGS[tool_name]["code"])
-    if "{sector_code}" in path:
-        path = path.format(sector_code=REQUIRED_ARGS[tool_name]["code"])
-    if "{key}" in path:
-        path = path.format(key=REQUIRED_ARGS[tool_name]["key"])
-    if "{name}" in path:
-        path = path.format(name=REQUIRED_ARGS[tool_name]["name"])
-    if "{agenda_id}" in path:
-        path = path.format(agenda_id=REQUIRED_ARGS[tool_name]["agenda_id"])
-    if "{task_id}" in path:
-        path = path.format(task_id=REQUIRED_ARGS[tool_name]["task_id"])
+    required = REQUIRED_ARGS.get(tool_name, {})
+    # 一次填完所有占位符（分多次 format 会因未消费的占位符报 KeyError）
+    path = path.format(
+        code=required.get("code"),
+        sector_code=required.get("code"),
+        key=required.get("key"),
+        name=required.get("name"),
+        agenda_id=required.get("agenda_id"),
+        task_id=required.get("task_id"),
+        agent_id=agent_uuid(1),
+        slug=required.get("slug"),
+    )
     assert calls.calls[-1]["method"] == method
     assert calls.calls[-1]["path"] == path
     assert result["fact"] is not None and result["gap"] is None
@@ -187,14 +202,18 @@ async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder
 async def test_default_params(calls: _Recorder) -> None:
     await mcp_server.ledger_get()
     assert calls.calls[-1]["params"] == {"limit": 100}
-    await mcp_server.risk_breakers_get()
+    await mcp_server.risk_get()
+    assert calls.calls[-1]["path"] == "/api/v1/risk/kill-switch"
+    await mcp_server.risk_get(view="breakers")
     assert calls.calls[-1]["params"] == {"status": "active", "limit": 50}
-    await mcp_server.broken_board_pool_get()
+    await mcp_server.pool_get(kind="broken")
     assert calls.calls[-1]["params"] == {"page": 1, "page_size": 200}
-    await mcp_server.limit_up_pool_get()
+    await mcp_server.pool_get(kind="zt")
     assert calls.calls[-1]["params"] == {"page": 1, "page_size": 200}
-    await mcp_server.limit_up_pool_get(page=2, page_size=50)
+    await mcp_server.pool_get(kind="zt", page=2, page_size=50)
     assert calls.calls[-1]["params"] == {"page": 2, "page_size": 50}
+    await mcp_server.pool_get(kind="sprint", trade_date=None)
+    assert calls.calls[-1]["params"] == {"page": 1, "page_size": 200}
     await mcp_server.sector_flow_get()
     assert calls.calls[-1]["params"] == {"kind": "industry", "page": 1, "page_size": 200}
     await mcp_server.auction_get()
@@ -234,14 +253,12 @@ async def test_default_params(calls: _Recorder) -> None:
     }
     await mcp_server.sector_pool_get()
     assert calls.calls[-1]["params"] == {"kind": "industry", "limit": 10}
-    await mcp_server.limit_down_pool_get()
+    await mcp_server.pool_get(kind="dt")
     assert calls.calls[-1]["params"] == {"page": 1, "page_size": 200}
     await mcp_server.index_snapshot_get()
     assert "params" not in calls.calls[-1]
     await mcp_server.zt_reasons_get()
     assert "params" not in calls.calls[-1]
-    await mcp_server.sprint_pool_get()
-    assert calls.calls[-1]["params"] == {"page": 1, "page_size": 200}
     await mcp_server.news_get()
     assert calls.calls[-1]["params"] == {"limit": 20, "page": 1}
     await mcp_server.news_get(limit=5, page=2)
@@ -283,7 +300,7 @@ async def test_trade_date_uses_canonical_market_name(calls: _Recorder) -> None:
 
     await mcp_server.emotion_get(trade_date=date(2026, 11, 21))
     assert calls.calls[-1]["params"] == {"trade_date": "2026-11-21"}
-    await mcp_server.candidate_list(trade_date=date(2026, 11, 21), role="真龙")
+    await mcp_server.candidate_get(trade_date=date(2026, 11, 21), role="真龙")
     assert calls.calls[-1]["params"] == {"trade_date": "2026-11-21", "role": "真龙"}
     await mcp_server.candidate_get(code="600519")
     assert calls.calls[-1]["path"] == "/api/v1/analysis/candidates/600519"
@@ -335,7 +352,7 @@ async def test_lhb_seats_filters_by_code(calls: _Recorder) -> None:
         "evidence": "龙虎榜明细",
         "as_of": "2026-11-21T16:30:00+08:00",
     }
-    result = await mcp_server.lhb_seats_get(code="600519")
+    result = await mcp_server.dragon_tiger_get(view="seats", code="600519")
     assert [item["code"] for item in result["fact"]["stocks"]] == ["600519"]
     assert result["fact"]["count"] == 1
     assert calls.calls[-1]["path"] == "/api/v1/market/lhb/detail"
@@ -348,9 +365,108 @@ async def test_lhb_seats_code_not_on_board_returns_gap(calls: _Recorder) -> None
         "evidence": "龙虎榜明细",
         "as_of": "2026-11-21T16:30:00+08:00",
     }
-    result = await mcp_server.lhb_seats_get(code="600519")
+    result = await mcp_server.dragon_tiger_get(view="seats", code="600519")
     assert result["fact"] is None
     assert "龙虎榜没有 600519" in result["gap"]
+
+
+# ------------------------------------------------- 同码消歧（item 238）
+
+
+async def test_quote_get_pure_index_code_returns_gap_without_calling_backend(
+    calls: _Recorder,
+) -> None:
+    """纯指数代码没有同码个股：不查个股行情，直接给 gap 指路（仍是成功信封、不抛错）。"""
+    result = await mcp_server.quote_get(code="399001")
+    assert calls.calls == []
+    assert result["fact"] is None
+    assert "index.code:399001" in result["gap"]
+    assert "深证成指" in result["gap"]
+    assert "index_snapshot_get" in result["gap"]
+    assert set(result) == {"fact", "gap", "evidence", "as_of"}
+
+
+async def test_quote_get_ambiguous_code_keeps_stock_but_warns(calls: _Recorder) -> None:
+    """000001 深市是平安银行：个股事实照返回，但 gap 必须点明上证指数是 000001.SH。"""
+    calls.response = {
+        "fact": {
+            "items": [{"code": "000001", "name": "平安银行"}],
+            "as_of": "2026-11-25T15:00:00+08:00",
+        },
+        "gap": None,
+        "evidence": "东财批量行情",
+        "as_of": "2026-11-25T15:00:00+08:00",
+    }
+    result = await mcp_server.quote_get(code="000001")
+    assert result["fact"]["name"] == "平安银行"
+    assert "code.ambiguous:000001" in result["gap"]
+    assert "000001.SH" in result["gap"]
+    assert "index_snapshot_get" in result["gap"]
+    assert calls.calls[-1]["params"] == {"codes": "000001"}
+
+
+async def test_quote_get_normal_stock_has_no_gap(calls: _Recorder) -> None:
+    """没有同码歧义的个股保持原样：gap 仍是 null，不被消歧提示污染。"""
+    calls.response = {
+        "fact": {"items": [{"code": "600000", "name": "浦发银行"}], "as_of": None},
+        "gap": None,
+        "evidence": "东财批量行情",
+        "as_of": None,
+    }
+    result = await mcp_server.quote_get(code="600000")
+    assert result["gap"] is None
+    assert result["fact"]["name"] == "浦发银行"
+
+
+@pytest.mark.parametrize("code", ["sh000001", "SH.000001", "000001.SH", "sh.000001"])
+async def test_quote_get_market_qualified_index_code_never_returns_stock(
+    calls: _Recorder, code: str
+) -> None:
+    """item 263 回归：写成 sh000001 / 000001.SH 时，marketdata 的 normalize_code 会把市场
+    前缀剥成 000001 → 静默查出深市平安银行。带指数的市场就按指数处理，不查个股。"""
+    result = await mcp_server.quote_get(code=code)
+    assert calls.calls == []
+    assert result["fact"] is None
+    assert "index.code:000001.SH" in result["gap"]
+    assert "上证指数" in result["gap"]
+    assert "index_snapshot_get" in result["gap"]
+    assert "key=sh" in result["gap"]
+    assert set(result) == {"fact", "gap", "evidence", "as_of"}
+
+
+@pytest.mark.parametrize("code", ["399001.SZ", "sz399001"])
+async def test_quote_get_market_qualified_pure_index_code_returns_gap(
+    calls: _Recorder, code: str
+) -> None:
+    """纯指数代码带不带市场都不查个股：指数没有同码可撞，问了就指路。"""
+    result = await mcp_server.quote_get(code=code)
+    assert calls.calls == []
+    assert result["fact"] is None
+    assert "深证成指" in result["gap"]
+
+
+async def test_quote_get_market_qualified_stock_still_quotes(calls: _Recorder) -> None:
+    """写了市场就是消歧完成：sh600000 查浦发、sz000001 查平安银行且不再挂歧义提示。"""
+    calls.response = {
+        "fact": {"items": [{"code": "600000", "name": "浦发银行"}], "as_of": None},
+        "gap": None,
+        "evidence": "东财批量行情",
+        "as_of": None,
+    }
+    assert (await mcp_server.quote_get(code="sh600000"))["fact"]["name"] == "浦发银行"
+    assert calls.calls[-1]["params"] == {"codes": "600000"}
+
+    calls.response = {
+        "fact": {"items": [{"code": "000001", "name": "平安银行"}], "as_of": None},
+        "gap": None,
+        "evidence": "东财批量行情",
+        "as_of": None,
+    }
+    result = await mcp_server.quote_get(code="sz000001")
+    assert result["fact"]["name"] == "平安银行"
+    assert result["gap"] is None
+    assert calls.calls[-1]["params"] == {"codes": "000001"}
+
 
 
 # ------------------------------------------------------------ 议程的读法

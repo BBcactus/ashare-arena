@@ -2,7 +2,7 @@
 title: 组件与交互规范
 aliases: [UI Components, 组件规范, 交互规范]
 status: stable
-updated: 2026-11-24
+updated: 2026-11-27
 tags: [doc/reference, domain/frontend, doc/standards]
 code_anchor: [frontend/src/components/ui, frontend/src/components/market/data-state.tsx, frontend/src/pages]
 ---
@@ -14,20 +14,32 @@ code_anchor: [frontend/src/components/ui, frontend/src/components/market/data-st
 
 ## 1. 可用的基础组件
 
-`frontend/src/components/ui/` 有 **24 个** shadcn 组件，新代码只能从这里选：
+`frontend/src/components/ui/` 有 **27 个**组件（`ls frontend/src/components/ui/`，2026-11-27 复核），新代码只能从这里选：
 
 ```
 alert  avatar  badge  button  card  command  copy-button  dialog
-dropdown-menu  input  label  markdown  pagination  popover
-scroll-area  separator  sheet  skeleton  table  tabs
-textarea  tooltip
+dropdown-menu  error-boundary  input  label  markdown  pagination
+popover  scroll-area  search-input  segmented-control  separator
+sheet  skeleton  sonner  switch  table  tabs  textarea  tooltip
 ```
+
+其中三个不是 shadcn 原件而是本地封装，别去找上游文档：`copy-button.tsx`（复制到剪贴板 + toast）、
+`search-input.tsx`（带清除按钮的搜索框，S6 统一）、`segmented-control.tsx`（分段控件，S6 统一）。
+
+**Toast / Snackbar 已有**：`components/ui/sonner.tsx` 封装 sonner，`main.tsx:26` 已挂载 `<Toaster />`。当前 3 个使用文件（路径相对 `frontend/src/`，行号指反馈调用，2026-11-27 复核）：
+
+| 文件 | 用途 |
+|---|---|
+| `components/agents/agent-connect-card.tsx:130` | 复制成功 |
+| `components/agents/agent-connect-dialog.tsx:95` | 加入群聊成功 |
+| `components/chat/dm-view.tsx:101` | 会话切换成功；指令拒绝、执行失败和不支持的指令使用内联 `ErrorState` |
+
+**反馈约定**：成功反馈 → sonner toast；错误反馈 → 内联 `ErrorState`（`components/market/data-state.tsx`，`role="alert"`、`text-destructive`，紧凑场景用 `inline`）。同一操作的同一结果只显示一种反馈，不同时弹 toast 和内联提示；失败分支不调用 `toast.error`。
 
 **没有的，就是没有**（不要自己造，也不要从别处拷）：
 
 | 缺什么 | 现状 | 替代 |
 |---|---|---|
-| **Toast / Snackbar** | 全仓 0 处（`grep -rln "sonner\|useToast"` 零命中） | 内联错误块（见 §4.3） |
 | **AlertDialog**（确认弹窗） | 只有静态 `alert.tsx`（一个横幅，不是弹窗） | `Dialog` + 两个按钮（见 §5） |
 | 日期选择器 | 无 | 原生 `<input type="date">` 或 `Select` |
 | 表单校验库 | 无（无 `react-hook-form` / `zod`） | 手写 `useState` + 内联错误 |
@@ -65,27 +77,29 @@ textarea  tooltip
 
 ### 3.1 盘点结果
 
-**「新建<对象>」工具栏按钮：10 处 / 8 个文件**
+**「新建<对象>」按钮：10 处 / 9 个文件，已全部收敛（S6）**
 
 | # | 文件:行 | 文案 | 图标 | variant / size |
 |---|---|---|---|---|
-| 1 | `frontend/src/pages/admin/AdminAccountsPage.tsx:168` | 新建账户 | **无** | `default` / `sm` |
-| 2 | `frontend/src/pages/admin/AdminAdminsPage.tsx:229` | 新建管理员 | **无** | `default` / `sm` |
-| 3 | `frontend/src/pages/admin/AdminContestsPage.tsx:221` | 新建赛事 | `Plus mr-1 size-4` | `default` / `sm` |
-| 4 | `frontend/src/pages/admin/AdminStrategyPage.tsx:877` | 新建角色 | **无** | `default` / `sm` |
-| 5 | `frontend/src/pages/admin/AdminStrategyPage.tsx:1013` | 新建打法 | **无** | `default` / `sm` |
-| 6 | `frontend/src/pages/admin/AdminUsersPage.tsx:158` | 新建用户 | **无** | `default` / `sm` |
-| 7 | `frontend/src/pages/RolesPage.tsx:513` | 新建角色 | `Plus size-4` | `default` / `sm` |
-| 8 | `frontend/src/pages/PlaybooksPage.tsx:393` | 新建打法 | `Plus size-4` | `default` / `sm` |
-| 9 | `frontend/src/pages/CapitalPage.tsx:177` | 新建账户 | `Plus mr-1 size-3.5` | `default` / `sm` |
-| 10 | `frontend/src/pages/CapitalPage.tsx:219`（**空态**） | 新建账户 | **无** | **`outline`** / `sm` |
+| 1 | `pages/admin/AdminAccountsPage.tsx:165` | 新建账户 | `<Plus />` | `default` / `sm` |
+| 2 | `pages/admin/AdminAdminsPage.tsx:233` | 新建管理员 | `<Plus />` | `default` / `sm` |
+| 3 | `pages/admin/AdminContestsPage.tsx:219` | 新建赛事 | `<Plus />` | `default` / `sm` |
+| 4 | `pages/admin/AdminStrategyPage.tsx:881` | 新建角色 | `<Plus />` | `default` / `sm` |
+| 5 | `pages/admin/AdminStrategyPage.tsx:1005` | 新建打法 | `<Plus />` | `default` / `sm` |
+| 6 | `pages/admin/AdminUsersPage.tsx:162` | 新建用户 | `<Plus />` | `default` / `sm` |
+| 7 | `pages/RolesPage.tsx:194` | 新建角色 | `<Plus />` | `default` / `sm` |
+| 8 | `pages/PlaybooksPage.tsx:199` | 新建打法 | `<Plus />` | `default` / `sm` |
+| 9 | `pages/CapitalPage.tsx:180` | 新建账户 | `<Plus />` | `default` / `sm` |
+| 10 | `components/agents/outputs-tab.tsx:188`（产出页签） | 新建产出 | `<Plus />` | `default` / `sm` |
+
+另有 **3 处空态「新建」**：`pages/CapitalPage.tsx:238`、`pages/PlaybooksPage.tsx:218`、`pages/RolesPage.tsx:226`——都是 `outline` / `sm`、不带图标（空态引导是次要操作，正确）。
+
+还有 **2 处表单内的「新建关联对象」**：`components/agents/agent-dialogs.tsx:180`（新建角色）、`:214`（新建打法），`variant="link"`，在编辑弹窗里就地开子弹窗。它们不是页头工具栏按钮，不套 §3.2 的默认样式。
 
 **结论**：
 
-- 文案**已经统一**成「新建<对象>」——这是好事，别改。
-- **图标 5 处没有、5 处有**，且 `Plus` 的类名有 `mr-1 size-4` / `size-4` / `mr-1 size-3.5` **三种**写法。
-- 空态那处用 `outline`（**正确**，空态引导是次要操作），其余 `default`（**正确**）。
-- **`AdminStrategyPage` 一个文件里两个「新建」**，说明页签切换下应该复用同一个按钮组件。
+- 文案统一「新建<对象>」，`Plus` 一律不写 `className`，尺寸由 Button 基类给——S6 已收敛，`lint-ui-standards.mjs` 的 `plus-icon-classname` 规则守着（0 违规）。
+- **`AdminStrategyPage` 一个文件里两个「新建」**（角色 / 打法两个页签），目前各自复制一遍；真要动它再抽公共按钮，别为抽而抽。
 
 ### 3.2 规范
 
@@ -105,48 +119,45 @@ textarea  tooltip
 | size | 一律 `sm` |
 | 弹窗提交 | 见 §6.3 |
 
-**`Plus` 图标现状（8 处）**：`components/agent-create-dialog.tsx:282`、`components/chat/conversation-list.tsx:208`、`components/chat/identity-rail.tsx:156`、`components/watchlist/add-watch-form.tsx:124`、`pages/admin/AdminContestsPage.tsx:229`、`pages/CapitalPage.tsx:177`、`pages/PlaybooksPage.tsx:393`、`pages/RolesPage.tsx:513`。
+**`<Plus />` 现状（18 处 / 16 个文件，2026-11-27 复核）**——含上表 10 处工具栏按钮；余下为「添加」类操作，同样不写 `className`：
 
-### 3.3 迁移表
+`components/agent-create-dialog.tsx:291`、`components/agents/agent-connect-dialog.tsx:144`、`components/agents/agent-subscription-panel.tsx:376`、`components/calendar/owner-entry-dialog.tsx:66`、`components/chat/conversation-list.tsx:249`、`components/chat/identity-rail.tsx:149`、`components/watchlist/add-watch-form.tsx:242,332`、`components/agents/outputs-tab.tsx:188`、`pages/admin/AdminAccountsPage.tsx:176`、`pages/admin/AdminAdminsPage.tsx:234`、`pages/admin/AdminContestsPage.tsx:220`、`pages/admin/AdminStrategyPage.tsx:882,1006`、`pages/admin/AdminUsersPage.tsx:163`、`pages/CapitalPage.tsx:188`、`pages/PlaybooksPage.tsx:200`、`pages/RolesPage.tsx:202`。
 
-| 文件:行 | 现在 | 应改成 |
-|---|---|---|
-| `pages/admin/AdminAccountsPage.tsx:168-170` | `<Button size="sm" onClick={...}>新建账户</Button>` | 加 `<Plus />` |
-| `pages/admin/AdminAdminsPage.tsx:235-237` | 无图标 | 加 `<Plus />` |
-| `pages/admin/AdminStrategyPage.tsx:882-884` | 无图标 | 加 `<Plus />` |
-| `pages/admin/AdminStrategyPage.tsx:1018-1020` | 无图标 | 加 `<Plus />`（并抽公共组件） |
-| `pages/admin/AdminUsersPage.tsx:158-160` | 无图标 | 加 `<Plus />` |
-| `pages/admin/AdminContestsPage.tsx:229` | `<Plus className="mr-1 size-4" />` | `<Plus />` |
-| `pages/RolesPage.tsx:513` | `<Plus className="size-4" />` | `<Plus />` |
-| `pages/PlaybooksPage.tsx:393` | `<Plus className="size-4" />` | `<Plus />` |
-| `pages/CapitalPage.tsx:177` | `<Plus className="mr-1 size-3.5" />` | `<Plus />` |
+### 3.3 迁移状态：已完成（S6）
+
+上版本文档里的迁移表（5 处补 `<Plus />`、4 处去掉 `className`）在 S6 已全部执行，`lint-ui-standards.mjs` 现在会拦住回退。这里不再保留逐条迁移表——它只会过期。
 
 ## 4. 三件套：空态 / 加载态 / 错误态
 
 ### 4.1 唯一实现在 `components/market/data-state.tsx`
 
 ```tsx
-export function TableSkeleton({ rows = 8 }: { rows?: number })
-export function EmptyState({ message }: { message: string })
-export function ErrorState({ message, onRetry }: { message?: string; onRetry?: () => void })
+export function TableSkeleton({ rows = 8 }: { rows?: number })          // data-state.tsx:7
+export function EmptyState({ message, action, inline = false })        // data-state.tsx:19
+export function ErrorState({ message, onRetry, inline = false })       // data-state.tsx:41
 ```
 
 - `TableSkeleton` → `<div aria-label="加载中">` + 1 行 `h-9` + N 行 `h-8`
-- `EmptyState` → `py-10 text-center text-sm text-muted-foreground`，`message || "暂无数据"`
-- `ErrorState` → 同上 + `variant="outline" size="sm"` 的「重试」按钮
+- `EmptyState` → `flex flex-col gap-3 py-10 text-sm text-muted-foreground`，`message || "暂无数据"`；`action` 传按钮（不传则给「刷新」），`inline` 用于表格行内（`flex-row items-center py-0`）
+- `ErrorState` → 同上 + `role="alert"` + `text-destructive` + `variant="outline" size="sm"` 的「重试」按钮
 
-**已被 11 个文件使用**：`components/layout/notification-bell.tsx`、`components/market/{dragon-tiger-table,limit-up-pool-table,sector-flow-board,stock-detail,stock-table}.tsx`、`pages/admin/AdminNotificationsPage.tsx`、`pages/CandidatesPage.tsx`、`pages/StockDetailPage.tsx` 等。
+**使用面（2026-11-27 复核）**：三件套被 **78 个文件**引用（`EmptyState` 65、`ErrorState` 57、`TableSkeleton` 13，有重叠）。
 
-**`Skeleton` 本身在 68 个 tsx 里出现**——大部分是页面自己拼的骨架，没走 `TableSkeleton`。
+**`Skeleton` 本身在 65 个 tsx 里出现**——大部分是页面自己拼的骨架，没走 `TableSkeleton`。这不算违规（形状各异），但表格列表页应当用 `TableSkeleton`。
+
+**已知例外**：`pages/admin/AdminContextSessionPage.tsx:108` 与 `pages/admin/AdminContextTab.tsx:94` 各有一个本地 `EmptyCard`（吃 `{title, hint}` 结构体，按状态给不同文案）。它们没走 `EmptyState`，是 S8 之前的遗留；要统一得先把这两个文件的空态状态机并起来，不在门禁范围（`lint-ui-standards.mjs` 只认 `EmptyCard` 这个组件名，不展开看实现）。
 
 ### 4.2 现状问题
 
 | 问题 | 现状 | 数量 |
 |---|---|---|
-| 空态文案不统一 | 「暂无比赛。」「还没有 agent」「没有符合条件的 agent」「这组条件下没有记录」「暂无数据」「还没有笔记。」 | **28 处** |
-| 空态实现不统一 | 有的用 `EmptyState`，有的写 `<p className="py-6 text-center text-sm text-muted-foreground">` | 混用 |
+| 空态实现不统一 | 手写裸 `<p>/<div className="…text-muted-foreground…">` 的空态 | **15 处**（`lint-ui-standards.mjs` 的 `inline-empty-state`，已进 baseline） |
+| 空态文案不统一 | 「暂无比赛」「还没有 agent」「没有符合条件的 agent」「这组条件下没有记录」「暂无数据」「还没有笔记」 | 混用 |
+| 空态文案带句号 | 「正文为空。」「还没有事件。」「今天还没有记录。」 | **22 处**（`check-copy.mjs` 的 `empty-copy-period`，已进 baseline） |
 | 错误态不统一 | 有的用 `ErrorState`，有的写内联 `<Alert>`，有的只 `return null` | 混用 |
 | 加载态 | 有的 `TableSkeleton`，有的 `<Skeleton className="h-64 w-full" />`，有的干脆不显示 | 混用 |
+
+手写空态存量清单（15 处，S8 只入 baseline 不改代码）：`components/agents/agent-feed.tsx` 2、`components/agents/agent-overview.tsx` 1、`pages/AccountsPage.tsx` 1、`pages/CapitalPage.tsx` 1、`pages/NewsPage.tsx` 1、`pages/admin/AdminAccountsPage.tsx` 3、`pages/admin/AdminDataHealthPage.tsx` 2、`pages/admin/AdminEventsPage.tsx` 2、`pages/admin/AdminPromptTab.tsx` 1、`pages/admin/AdminRiskPage.tsx` 1。
 
 ### 4.3 规范
 
@@ -168,7 +179,8 @@ if (!query.data?.items.length) return <EmptyState message="还没有<对象>" />
 
 **禁止**：
 
-- ❌ 空态文案带句号（「暂无比赛。」→「暂无比赛」）。**全仓 1 处**：`pages/admin/AdminDashboardPage.tsx:309`
+- ❌ 空态文案带句号（「暂无比赛。」→「暂无比赛」）。当前存量 **22 处**，集中在 `components/agents/**`（agent-feed / agent-overview / agent-dynamic / agent-connect-card / agent-connect-dialog）与 `pages/admin/AdminContextSessionPage.tsx`；规则 `empty-copy-period` 已上，改完一处 baseline 就少一条。
+- ❌ 手写空态：`rows.length === 0 ? <p className="…text-muted-foreground">…</p> : …`。当前存量 **15 处**，规则 `inline-empty-state` 已上。
 - ❌ `data ?? []` 把错误变成空态
 - ❌ 错误只 `console.error` 不显示
 - ❌ 加载态什么都不渲染（白屏分不清「加载中」和「挂了」）
@@ -178,8 +190,8 @@ if (!query.data?.items.length) return <EmptyState message="还没有<对象>" />
 **现状**：
 
 - **没有 AlertDialog 组件**（`components/ui/` 只有静态 `alert.tsx`）
-- **全仓仅 1 处 `window.confirm`**：`frontend/src/pages/admin/AdminAccountsPage.tsx:304`
-- 其它删除/危险操作**直接执行**，没有二次确认
+- **全仓 0 处 `window.confirm`**（S7 清掉了最后一处 `pages/admin/AdminAccountsPage.tsx`；`lint-ui-standards.mjs` 的 `no-window-confirm` 规则守着，回退即红）
+- 其它删除/危险操作走 `Dialog` + `destructive` 按钮，标题写对象名（`pages/admin/AdminAccountsPage.tsx:409`「删除账户」、`AdminUsersPage.tsx:444`「删除」、`PlaybooksPage.tsx:383`「删除」等）
 
 **规范**：
 
@@ -205,7 +217,7 @@ if (!query.data?.items.length) return <EmptyState message="还没有<对象>" />
 | 确认 | 筛选面板 |
 | 短内容、需要焦点 | 侧边滑出的记录详情（如 `components/agents/agent-record-sheet.tsx`） |
 
-**现状**：`Dialog` 被 24 个文件引用，`Sheet` 被 9 个引用。**都合理**，但同一类内容要用同一种。
+**现状**：`Dialog` 被 30 个文件引用，`Sheet` 被 11 个引用（2026-11-27 复核）。**都合理**，但同一类内容要用同一种。
 
 ### 6.2 结构
 
@@ -229,20 +241,22 @@ if (!query.data?.items.length) return <EmptyState message="还没有<对象>" />
 
 **规范**：
 
-1. **`DialogTitle` 与触发按钮文案一致**（「新建账户」→ 标题「新建账户」）。现状**已经一致**（`AdminAccountsPage.tsx:327`、`AdminAdminsPage.tsx:382`、`AdminContestsPage.tsx:235`、`AdminStrategyPage.tsx:1110,1202`、`AdminUsersPage.tsx:285`、`CapitalPage.tsx:362`、`PlaybooksPage.tsx:546`、`RolesPage.tsx:687`、`components/agent-create-dialog.tsx:289`）。
+1. **`DialogTitle` 与触发按钮文案一致**（「新建账户」→ 标题「新建账户」）。现状**已一致**：`AdminAccountsPage.tsx:330`、`AdminAdminsPage.tsx:377`、`AdminContestsPage.tsx:226`、`AdminStrategyPage.tsx:1087,1177`、`AdminUsersPage.tsx:286`、`CapitalPage.tsx:386`、`PlaybooksPage.tsx:199`（编辑 → `:346`）、`RolesPage.tsx:335`、`components/agent-create-dialog.tsx:298`、`components/strategy/create-dialogs.tsx:111,186`。
 2. 提交按钮在**右**，取消在**左**。
 3. 提交中要 `disabled` + 改文案（「提交中…」），防重复提交。
 
 ### 6.3 弹窗提交按钮文案
 
-**现状：20 处，4 种文案**
+**现状：`DialogFooter` 里的单行动作文案 28 处，11 种**
 
 | 文案 | 处数 | 语义 |
 |---|---|---|
-| 「保存」 | **10** | 编辑已有对象 |
-| 「创建」 | **7** | 新建对象 |
+| 「保存」 | **8** | 编辑已有对象 |
+| 「创建」 | **6** | 新建对象 |
+| 「删除」 | **5** | 危险操作（动词，正确） |
 | 「确认」 | **2** | 确认类弹窗 |
-| 「新建」 | **1** | ← **不一致**：`pages/admin/AdminAccountsPage.tsx:392` |
+| 「解除」/「重置」/「停用」/「发布」/「确认发布」/「确认入账」/「归档该账户」 | 各 **1** | 各自指代具体动作（动词，正确） |
+| 「新建」 | **0** | ✅ 已清零（item 106 的最后一处在 `AdminAccountsPage`） |
 
 **规范**：
 
@@ -255,42 +269,38 @@ if (!query.data?.items.length) return <EmptyState message="还没有<对象>" />
 
 **迁移**：✅ item 106 已完成——`pages/admin/AdminAccountsPage.tsx` 的「新建」→「创建」（补齐 pending 态「创建中…」）。
 item 106 复核时 DialogFooter 已长到 20+ 处，新增的都是「创建 / 保存 / 确认」，口径没再漂。
+S8 起由 `lint-ui-standards.mjs` 的 `dialog-submit-label` 规则守：`DialogFooter` 区块里单独一行写「新建/添加/新增」直接报错。
 
 ## 7. 图标按钮（`size="icon"`）
 
 ### 7.1 盘点结果
 
-**42 个 `<Button size="icon">`，分布 21 个文件**（另有 2 处非 `Button` 元素也用 `size="icon"`，`grep -c 'size="icon"'` 得到 44）：
+**51 处 `<Button size="icon">`，分布 29 个业务文件**（另有 `components/ui/search-input.tsx` 内部 1 处，`grep -c 'size="icon"'` 全 `src` 得到 54，差值来自非 `Button` 元素；统计口径见 `lint-ui-standards.mjs` 的输出）：
 
 | 文件 | 数量 |
 |---|---|
 | `components/chat/identity-rail.tsx` | 4 |
 | `components/chat/room-composer.tsx` | 4 |
 | `pages/admin/AdminDatasourcesPage.tsx` | 4 |
-| `pages/NewsPage.tsx` | 3 |
 | `components/chat/room-view.tsx` | 3 |
 | `pages/admin/AdminAgentsPage.tsx` | 3 |
-| `pages/AgentsPage.tsx` | 2 |
-| `pages/LimitUpPage.tsx` | 2 |
-| `components/chat/attachments.tsx` | 2 |
-| `components/chat/input-bar.tsx` | 2 |
-| `components/layout/app-layout.tsx` | 2 |
-| `components/market/stock-detail.tsx` | 2 |
-| 其余 9 个文件各 1（`AccountDetailPage` / `AccountsPage` / `AgentDetailPage` / `CapitalPage` / `chat/dm-view` / `layout/notification-bell` / `notification/notification-row` / `portfolio/order-panel` / `watchlist/watch-table`） | 9 |
+| `components/chat/attachments.tsx`、`components/chat/input-bar.tsx`、`components/layout/app-layout.tsx`、`components/layout/page-header.tsx`、`components/market/stock-detail.tsx`、`pages/CalendarPage.tsx`、`pages/ChatPage.tsx`、`pages/LimitUpPage.tsx`、`pages/NewsPage.tsx` | 各 2 |
+| 其余 15 个文件各 1（`chat/chat-display`、`chat/chat-header`、`chat/conversation-list`、`chat/dm-view`、`layout/global-search`、`layout/notification-bell`、`notification/notification-row`、`portfolio/order-panel`、`strategy/playbook-multi-select`、`watchlist/add-watch-form`、`watchlist/watch-table`、`AgentDetailPage`、`AgentsPage`、`admin/AdminContextSessionPage`、`admin/AdminPromptTab`） | 15 |
 
-**无障碍覆盖**（item 106 复测：46 个 `<Button size="icon">`）：
+**无障碍覆盖**（2026-11-27 复核）：
 
 | 状态 | 数量 | 占比 |
 |---|---|---|
-| 有 `aria-label`（写在 `<Button>` 本体） | **46** | 100% |
-| 有 `Tooltip` 包裹 | 8 | 17% |
+| 有 `aria-label`（写在 `<Button>` 本体） | **52/52** | 100%（`lint-ui-standards.mjs` 0 违规） |
+| 有 `Tooltip` 包裹 | 19 | 37%（`<Tooltip>` 18 处 / 11 个文件） |
 
 **上面那张「缺 9 处」的表是假阳性，已作废。** 根因：审计用 `/<Button[^>]*>/` 抓开标签，
 属性里有 `onClick={() => …}` 时正则会在 `=>` 的 `>` 处提前截断，于是后面明明写着的
-`aria-label` 落在截断之外，被判成缺失。真正的情况是：41 处标签本来就在按钮上，
+`aria-label` 落在截断之外，被判成缺失。当时真正的情况是：41 处标签本来就在按钮上，
 另外 5 处（`AccountDetailPage` / `AccountsPage` / `AgentDetailPage` / `AgentsPage` /
 `CapitalPage` 的返回按钮）写在 `asChild` 的子 `<Link>` 上——运行时有效，静态查不到。
-item 106 把这 5 处上移到 `<Button>`（Slot 透传，渲染不变），现在 46/46 都能机器校验。
+item 106 把这 5 处上移到 `<Button>`（Slot 透传，渲染不变），之后新增的图标按钮也都写在按钮本体上，
+现在 52/52 都能机器校验。
 
 教训：**审计脚本的正则要按 JSX 实际语法写**（花括号嵌套 + 引号），别用 `[^>]*`；
 否则统计出的「违规数」本身不可信，修起来是白工。
@@ -318,11 +328,12 @@ item 106 把这 5 处上移到 `<Button>`（Slot 透传，渲染不变），现�
 
 **本规范由什么保证**：✅ `frontend/scripts/lint-ui-standards.mjs`（零依赖，`npm run lint` 与 CI 都跑）：
 `<Button size="icon">` 缺 `aria-label` 直接报错并退出码 1；`asChild` 时也要求写在 `<Button>` 上，
-写在子节点算违规（宁可静态查不到就等于没有）。
+写在子节点算违规（宁可静态查不到就等于没有）。存量债走 `frontend/scripts/baseline-ui-standards.txt`，
+只拦新增（`--write-baseline` 收敛基线，`--no-baseline` 看全量）。
 
 ## 8. 表单校验提示
 
-**现状**：`text-destructive` 出现 **136 处**，写法各异。
+**现状**：`text-destructive` 出现 **173 处**（2026-11-27 复核），写法各异。
 
 **规范**：
 
@@ -336,10 +347,10 @@ item 106 把这 5 处上移到 `<Button>`（Slot 透传，渲染不变），现�
 
 | 规则 | 说明 |
 |---|---|
-| 错误文案在**输入框下方** | 不要弹 toast（没有）、不要只变红框 |
+| 错误文案在**输入框下方** | 用内联 `ErrorState`（紧凑场景用 `inline`），不要弹错误 toast、不要只变红框 |
 | 用 `text-xs text-destructive` | 统一字号与颜色 |
 | 必须 `aria-invalid` + `aria-describedby` | 无障碍 |
-| **提交失败的错误**放弹窗底部，不是字段下方 | 后端错误没有字段归属 |
+| **提交失败的错误**放弹窗底部，不是字段下方 | 后端错误没有字段归属，用内联 `ErrorState` |
 
 **现状问题**：大部分表单没有 `aria-invalid`/`aria-describedby`，只有视觉红字。
 
@@ -352,27 +363,36 @@ item 106 把这 5 处上移到 `<Button>`（Slot 透传，渲染不变），现�
 | 数字列 | `text-right tabular-nums`（等宽，小数点对齐） |
 | 涨跌列 | `changeClass(value)`（`frontend/src/lib/format.ts`），红涨绿跌 |
 | 行内操作 | 图标按钮 + `aria-label` + `Tooltip`，最多 **3 个**，多的进 `DropdownMenu` |
-| 分页 | 用 `components/ui/pagination.tsx`，**不要自己写「上一页/下一页」** |
+| 分页 | 用 `components/ui/pagination.tsx` 的 `Pagination`（页码，`:92`）或 `CursorPagination`（游标，`:25`），**不要自己写「上一页/下一页」**；游标只显示总数和前后翻页，不显示页码，游标栈由业务组件维护 |
 
-**现状**：`components/ui/table.tsx` 与 `components/ui/pagination.tsx` 都有，但**并非所有列表页都用 pagination**（部分用「加载更多」）。两者都允许，同一页面只选一种。
+**现状**：`components/ui/table.tsx` 与 `components/ui/pagination.tsx` 都有，但**并非所有列表页都用 pagination**（部分用「加载更多」）。两者都允许，同一页面只选一种。S7 加的 `CursorPagination` 已覆盖游标分页的列表；`AdminContextTab` 一类自拼页码的页面还没换，记在 `docs/plan/frontend-issues.md`。
 
 ## 10. 本规范由什么保证
 
-**能机器查的只有两条，但这两条已经真的在 CI 里跑**（`npm run lint` → `frontend/scripts/lint-ui-standards.mjs`，
-零依赖、不需要 eslint；item 106 落地）。为什么不用 ESLint：本仓库没有 eslint 依赖与配置，
-装 `eslint` + `eslint-plugin-jsx-a11y` 是新增前端依赖，得先过「要新增依赖先问」这一关；
-对这两条结构检查，一个 120 行的 Node 脚本扫描到的范围和插件一样，还不用维护 ignore 清单。
+四条零依赖 Node 脚本，都真的在跑（`npm run lint` = `lint-time-usage.mjs` + `lint-ui-standards.mjs`；
+另外两条由 CI / 交付前手跑）：
 
-| 规范 | 现状 | 应该写成什么 |
-|---|---|---|
-| 「新建」按钮有 `<Plus />` 且不写 className | ⬜ 5 处缺失、3 种写法 | ESLint：`<Button>` 子元素含「新建」时必须含 `<Plus />`；`<Plus className=...>` 报错 |
-| 弹窗提交文案 ∈ {创建, 保存, 确认} | ✅ 0 违规（`lint-ui-standards.mjs` 扫 DialogFooter） | 同上 |
-| 图标按钮必须有 `aria-label` | ✅ 0 违规（46/46，`lint-ui-standards.mjs`） | 自写脚本代替 `eslint-plugin-jsx-a11y`（本仓库不装 eslint，见下） |
-| 空态用 `EmptyState` | ⬜ 28 处自写 | 扫描脚本：`pages/**` 里出现 `py-10 text-center text-sm text-muted-foreground` 就报错 |
-| 禁 `window.confirm` | ⬜ 1 处 | ESLint `no-alert` |
-| 空态文案不带句号 | ⬜ 1 处 | 扫描脚本 |
-| 三件套齐全 | ⬜ | 代码评审清单（[frontend-integration-checklist](frontend-integration-checklist.md)） |
+| 脚本 | 规则 | 存量 | 拦新增 |
+|---|---|---|---|
+| `frontend/scripts/lint-ui-standards.mjs` | `icon-button-aria-label` | 0 | ✅ |
+| 同上 | `plus-icon-classname`（`<Plus className>`） | 0 | ✅ |
+| 同上 | `dialog-submit-label`（`DialogFooter` 里「新建/添加/新增」） | 0 | ✅ |
+| 同上 | `no-window-confirm` | 0 | ✅ |
+| 同上 | `hex-color-token`（散落 `#e64545` / `#0aa869`） | 0 | ✅ |
+| 同上 | `inline-empty-state`（手写空态） | 15 | ✅ `frontend/scripts/baseline-ui-standards.txt` |
+| `.claude/skills/arena-ui-design/scripts/check-copy.mjs` | `empty-copy-long` / `empty-copy-instructional` / `empty-copy-period` / `card-description-restates` / `window-confirm` | 27 | ✅ `baseline-copy.txt` |
+| `.claude/skills/arena-ui-design/scripts/check-page.mjs` | `raw-html`（pages + components，跳过 `components/ui/`）/ `swallowed-array` | 27 / 0 | ✅ `baseline-page.txt` |
+| `frontend/scripts/lint-time-usage.mjs` | 时间出口（见 `docs/standards/time.md`） | 0 | ✅ |
+| `frontend/scripts/lint-card-spacing.mjs` | 卡片间距 | — | `npm run lint:card-spacing` 手动 |
 
-⬜ 的由后续切片实现。「空态用 `EmptyState`」「禁 `window.confirm`」「空态文案不带句号」三条同样是
-结构检查，可以直接加进 `lint-ui-standards.mjs`（不需要新依赖）；`<Plus />` 那条要先定「图标尺寸谁说了算」，
-现在 5 处各写各的 `className`，定完再上规则。
+**baseline 怎么用**：三个 baseline 都是「文件::规则::细节」，不含行号（行号天天漂，进了 baseline 就天天误报）。
+脚本只对**不在 baseline 里**的命中返回 1；修完存量跑 `--write-baseline` 让基线收敛，stale 条目会提示。
+`--no-baseline` 看全量。往 baseline 里加什么都没修的新条目，等于关掉那条规则——评审时必须拒绝。
+
+**为什么不用 ESLint**：本仓库没有 eslint 依赖与配置，装 `eslint` + `eslint-plugin-jsx-a11y` 是新增前端依赖，
+得先过「要新增依赖先问」这一关；上面这些检查都是结构匹配，一百多行的 Node 脚本扫到的范围和插件一样，
+还不用维护 ignore 清单。
+
+**还用脚本查不了、只能靠评审的**：「主操作一个页面只有一个」（语义判断）、三件套是否齐全（要看请求分支）、
+`aria-label` 与 `TooltipContent` 文案一致（跨属性比对）、移动端破版（S9 用 375px 实机过一遍）。
+清单在 [frontend-integration-checklist](frontend-integration-checklist.md)。

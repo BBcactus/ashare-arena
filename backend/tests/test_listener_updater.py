@@ -11,6 +11,7 @@ import pytest
 
 from app.agent.listener import __version__, updater
 from app.agent.listener.daemon import Listener, ListenerConfig
+from tests.listener_uuid_fixtures import AGENT_7
 
 
 def _make_zip(*, with_sentinel: bool = True) -> bytes:
@@ -106,7 +107,7 @@ class _FakeUpdateClient:
 
 def _listener(tmp_path: Path, *, auto_update: bool = True) -> Listener:
     return Listener(
-        ListenerConfig(agent_id=7, cli="echo", workdir=tmp_path, auto_update=auto_update)
+        ListenerConfig(agent_id=AGENT_7, cli="echo", workdir=tmp_path, auto_update=auto_update)
     )
 
 

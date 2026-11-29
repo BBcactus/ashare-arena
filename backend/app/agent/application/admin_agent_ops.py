@@ -24,8 +24,12 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Protocol
+from uuid import UUID
 
 from app.identity.domain.models import AgentStatus, ApiKey, ApiKeyStatus, Mandate
+from app.shared.events.domain.config_diff import config_changed_event
+from app.shared.events.domain.ports import EventStorePort
+from app.shared.kernel.capabilities import CAP_ALL, CAPABILITIES
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.time import now_utc
 
@@ -49,16 +53,18 @@ STATUS_TRANSITIONS: frozenset[tuple[AgentStatus, AgentStatus]] = frozenset(
 class AgentAdminState:
     """后台写操作需要的最小现状：谁能吊销 key（principal）+ 当前状态 + mandate + 总开关。"""
 
-    agent_id: int
-    principal_id: int
+    agent_id: UUID
+    principal_id: UUID
     status: str
     mandate: Mandate
     autoexec_enabled: bool = False
+    #: agent 级能力覆盖（item 274 片5）；None = 跟随角色。
+    capabilities_override: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class StatusChange:
-    agent_id: int
+    agent_id: UUID
     before: str
     after: str
     changed: bool
@@ -66,7 +72,7 @@ class StatusChange:
 
 @dataclass(frozen=True, slots=True)
 class MandateChange:
-    agent_id: int
+    agent_id: UUID
     before: Mandate
     after: Mandate
     changed: bool
@@ -78,23 +84,37 @@ class MandateChange:
 
 @dataclass(frozen=True, slots=True)
 class ApiKeyRevocation:
-    agent_id: int
+    agent_id: UUID
     key_id: int
     name: str
     status: str
     changed: bool
 
 
+@dataclass(frozen=True, slots=True)
+class CapabilitiesChange:
+    """agent 级能力覆盖的前后值（None = 跟随角色），给 api 层落审计。"""
+
+    agent_id: UUID
+    before: list[str] | None
+    after: list[str] | None
+    changed: bool
+
+
 class AdminAgentPort(Protocol):
-    async def get_state(self, agent_id: int) -> AgentAdminState | None: ...
+    async def get_state(self, agent_id: UUID) -> AgentAdminState | None: ...
 
-    async def set_status(self, agent_id: int, status: str) -> str: ...
+    async def set_status(self, agent_id: UUID, status: str) -> str: ...
 
-    async def set_mandate(self, agent_id: int, mandate: Mandate) -> Mandate: ...
+    async def set_mandate(self, agent_id: UUID, mandate: Mandate) -> Mandate: ...
 
-    async def set_autoexec(self, agent_id: int, enabled: bool) -> bool: ...
+    async def set_autoexec(self, agent_id: UUID, enabled: bool) -> bool: ...
 
-    async def list_api_keys(self, principal_id: int) -> list[ApiKey]: ...
+    async def set_capabilities_override(
+        self, agent_id: UUID, value: list[str] | None
+    ) -> list[str] | None: ...
+
+    async def list_api_keys(self, principal_id: UUID) -> list[ApiKey]: ...
 
     async def get_api_key(self, key_id: int) -> ApiKey | None: ...
 
@@ -172,7 +192,7 @@ class UpdateAgentStatus:
     def __init__(self, repo: AdminAgentPort) -> None:
         self._repo = repo
 
-    async def execute(self, agent_id: int, status: str) -> StatusChange:
+    async def execute(self, agent_id: UUID, status: str) -> StatusChange:
         target = _parse_status(status)
         state = await self._repo.get_state(agent_id)
         if state is None:
@@ -210,14 +230,20 @@ class UpdateAgentStatus:
 
 
 class UpdateAgentMandate:
-    """局部改 mandate；只校验传了的 + 改完之后的交叉约束。"""
+    """局部改 mandate；只校验传了的 + 改完之后的交叉约束。
 
-    def __init__(self, repo: AdminAgentPort) -> None:
+    `events` 用于发布 `agent.config_changed`（item 273-S2a）：mandate 是 rebuild 字段，
+    改完 agent 的 system 里那份就成了旧快照，必须在下一次唤醒告诉它。测试里不关心事件时
+    可以不传。
+    """
+
+    def __init__(self, repo: AdminAgentPort, events: EventStorePort | None = None) -> None:
         self._repo = repo
+        self._events = events
 
     async def execute(
         self,
-        agent_id: int,
+        agent_id: UUID,
         *,
         max_position_pct: Decimal | float | str | None = None,
         max_gross_pct: Decimal | float | str | None = None,
@@ -272,6 +298,7 @@ class UpdateAgentMandate:
             )
 
         saved = await self._repo.set_mandate(agent_id, after) if mandate_changed else after
+        await self._announce(agent_id, state, saved, autoexec_after)
         return MandateChange(
             agent_id=agent_id,
             before=state.mandate,
@@ -281,6 +308,29 @@ class UpdateAgentMandate:
             autoexec_after=autoexec_after,
             autoexec_changed=autoexec_changed,
         )
+
+    async def _announce(
+        self,
+        agent_id: UUID,
+        state: AgentAdminState,
+        after: Mandate,
+        autoexec_after: bool,
+    ) -> None:
+        """发 `agent.config_changed`（P2 定向，与写库同一事务）。"""
+        if self._events is None:
+            return
+        event = config_changed_event(
+            agent_id=agent_id,
+            before=_mandate_snapshot(state.mandate, autoexec_enabled=state.autoexec_enabled),
+            after=_mandate_snapshot(after, autoexec_enabled=autoexec_after),
+            by="admin",
+            at=now_utc(),
+            # 管理员改的是「agent 的配置」，不是 agent 自己做了什么：用 `agent:{id}`
+            # 会被 matching.is_reflow 当成自触发回灌，60 秒内不派唤醒。
+            origin="admin:agent-config",
+        )
+        if event is not None:
+            await self._events.append(event)
 
 
 class RevokeAgentApiKey:
@@ -294,7 +344,7 @@ class RevokeAgentApiKey:
         self._repo = repo
 
     async def execute(
-        self, *, agent_id: int, key_id: int, now: datetime | None = None
+        self, *, agent_id: UUID, key_id: int, now: datetime | None = None
     ) -> ApiKeyRevocation:
         state = await self._repo.get_state(agent_id)
         if state is None:
@@ -320,6 +370,93 @@ class RevokeAgentApiKey:
         )
 
 
+class UpdateAgentCapabilities:
+    """只给**单个 agent** 开/关能力（item 274 片5）。
+
+    设计上是「整份替换」：传 `null` 回到跟随角色，传数组就是该 agent 的完整能力集。
+    这样后台的「开通 strategy.config」开关不用猜角色现在有什么——读出有效能力、加/减
+    一项、整份写回；关掉后若与角色能力一致就写回 `null`（前端负责这层比较）。
+
+    为什么不是布尔开关：同一条路径以后还要支持给单个 agent 收窄能力（例如把
+    `trading.write` 从某个 agent 拿掉），布尔开关会把模型锁死在「只加不减」。
+    """
+
+    def __init__(self, repo: AdminAgentPort, events: EventStorePort | None = None) -> None:
+        self._repo = repo
+        self._events = events
+
+    async def execute(
+        self, agent_id: UUID, capabilities_override: list[str] | None
+    ) -> CapabilitiesChange:
+        state = await self._repo.get_state(agent_id)
+        if state is None:
+            raise NotFound(f"agent {agent_id} 不存在", code="agent.not_found")
+        after = _capabilities(capabilities_override)
+        before = (
+            list(state.capabilities_override)
+            if state.capabilities_override is not None
+            else None
+        )
+        if before == after:
+            return CapabilitiesChange(
+                agent_id=agent_id, before=before, after=after, changed=False
+            )
+        stored = await self._repo.set_capabilities_override(agent_id, after)
+        if self._events is not None:
+            event = config_changed_event(
+                agent_id=agent_id,
+                before={"capabilities": before},
+                after={"capabilities": stored},
+                by="admin",
+                at=now_utc(),
+                origin="admin:agent-config",
+            )
+            if event is not None:
+                await self._events.append(event)
+        return CapabilitiesChange(
+            agent_id=agent_id, before=before, after=stored, changed=True
+        )
+
+
+def _mandate_snapshot(mandate: Mandate, *, autoexec_enabled: bool) -> dict[str, object]:
+    """mandate + 自动执行开关 → `config_diff.CONFIG_FIELDS` 认的扁平快照。"""
+    return {
+        "mandate.max_position_pct": mandate.max_position_pct,
+        "mandate.max_gross_pct": mandate.max_gross_pct,
+        "mandate.max_daily_loss_pct": mandate.max_daily_loss_pct,
+        "mandate.max_trades_per_day": mandate.max_trades_per_day,
+        "autoexec_enabled": autoexec_enabled,
+    }
+
+
+def _capabilities(value: list[str] | None) -> list[str] | None:
+    """校验并去重（保序）；未知能力直接 400，不静默丢弃。
+
+    与角色写入同一条口径：打错一个词等于「没这个权限」，静默过滤会让后台显示已开通、
+    实际工具一个没多——那是最难查的一类配置 bug。
+    """
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise InvalidArgument(
+            "capabilities_override 必须是字符串数组或 null",
+            code="agent.capabilities_invalid",
+            detail={"value": str(value)},
+        )
+    cleaned: list[str] = []
+    allowed = (*CAPABILITIES, CAP_ALL)
+    for item in value:
+        if not isinstance(item, str) or item not in allowed:
+            raise InvalidArgument(
+                f"未知能力 {item!r}；可用值见 docs/glossary.md 能力词表",
+                code="agent.capabilities_invalid",
+                detail={"capability": item, "allowed": list(allowed)},
+            )
+        if item not in cleaned:
+            cleaned.append(item)
+    return cleaned
+
+
 __all__ = [
     "MANDATE_FIELDS",
     "RATIO_FIELDS",
@@ -327,9 +464,11 @@ __all__ = [
     "AdminAgentPort",
     "AgentAdminState",
     "ApiKeyRevocation",
+    "CapabilitiesChange",
     "MandateChange",
     "RevokeAgentApiKey",
     "StatusChange",
+    "UpdateAgentCapabilities",
     "UpdateAgentMandate",
     "UpdateAgentStatus",
 ]

@@ -10,18 +10,20 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.identity.api.deps import UserDep
 from app.identity.application.users import ListMyAgents
 from app.identity.domain.models import Agent
+from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import NotFound
+from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.trading.application.binding import (
     BindAccount,
@@ -30,6 +32,7 @@ from app.trading.application.binding import (
     UnbindAccount,
 )
 from app.trading.application.portfolio import _quote_map
+from app.trading.domain.account_rules import MANDATE_FIELDS, update_account_rules
 
 router = APIRouter(
     prefix="/api/v1", tags=["trading"],
@@ -38,6 +41,24 @@ router = APIRouter(
 )
 
 _CENT = Decimal("0.01")
+
+
+async def role_template_of(session, role_name: str | None) -> dict[str, object] | None:
+    """取角色模板作为建户规则的兜底来源（item 275 S3）；未指定角色返回 None。
+
+    角色不存在直接 404，不静默落默认——否则用户以为自己选的角色生效了。
+    """
+    if not role_name:
+        return None
+    catalog = SqlRoleCatalog(session)
+    profile = await catalog.role_profile(role_name)
+    if profile is None:
+        raise NotFound(f"角色模板 {role_name} 不存在", code="account.bad_role")
+    template: dict[str, object] = dict(profile)
+    mandate = await catalog.role_mandate(role_name)
+    if mandate:
+        template["mandate"] = mandate
+    return template
 
 
 class CreateAccountBody(BaseModel):
@@ -49,8 +70,21 @@ class RenameAccountBody(BaseModel):
     name: str = Field(..., min_length=1, max_length=32)
 
 
+class MyAccountRulesBody(BaseModel):
+    """用户自有股票账户的执行边界；mandate 是硬风控，打法列表是允许使用的白名单。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_position_pct: Decimal | None = Field(None, gt=0, le=1)
+    max_gross_pct: Decimal | None = Field(None, gt=0, le=1)
+    max_daily_loss_pct: Decimal | None = Field(None, gt=0, le=1)
+    max_trades_per_day: int | None = Field(None, ge=0, le=1000)
+    allowed_boards: list[str] | None = None
+    allowed_playbooks: list[str] | None = None
+
+
 class BindBody(BaseModel):
-    account_id: int = Field(..., ge=1)
+    account_id: UUID = Field(...)
     is_default: bool = False
 
 
@@ -62,7 +96,7 @@ async def _own_agents(session, user) -> list[Agent]:
     return await ListMyAgents(SqlIdentityRepository(session)).execute(user.user.id)
 
 
-async def _my_principals(session, user) -> set[int]:
+async def _my_principals(session, user) -> set[UUID]:
     """「我的账户」覆盖的 principal：用户本人 + 名下每个 agent 各自的 principal。"""
     principals = {user.principal_id}
     for agent in await _own_agents(session, user):
@@ -70,15 +104,15 @@ async def _my_principals(session, user) -> set[int]:
     return principals
 
 
-async def _owned_agent(session, user, agent_id: int) -> Agent:
+async def _owned_agent(session, user, agent_id: UUID) -> Agent:
     for agent in await _own_agents(session, user):
         if agent.id == agent_id:
             return agent
     raise NotFound("agent 不存在", code="agent.not_owned")
 
 
-async def _owned_account(repo, session, user, account_id: int):
-    account = await repo.get_account(account_id)
+async def _owned_account(repo, session, user, account_id: UUID, *, for_update: bool = False):
+    account = await repo.get_account(account_id, for_update=for_update)
     if account is None or account.principal_id not in await _my_principals(session, user):
         # 与「不存在」同码：不暴露别人账户是否存在
         raise NotFound("账户不存在", code="account.not_found")
@@ -88,7 +122,7 @@ async def _owned_account(repo, session, user, account_id: int):
 def _account_payload(
     account,
     *,
-    bound_agent_ids: list[int] | None = None,
+    bound_agent_ids: list[UUID] | None = None,
     market_value: Decimal | None = None,
 ) -> dict[str, object]:
     payload: dict[str, object] = {
@@ -102,6 +136,7 @@ def _account_payload(
         "available_cash": float(account.available_cash),
         "archived_at": account.archived_at,
         "archived": account.archived,
+        "rules": account.rules.to_payload(),
     }
     if bound_agent_ids is not None:
         payload["bound_agent_ids"] = bound_agent_ids
@@ -147,7 +182,7 @@ async def my_overview(user: UserDep, request: Request):
         initial = Decimal("0.00")
         day_start_total = Decimal("0.00")
         day_start_complete = True
-        bound_agent_ids: set[int] = set()
+        bound_agent_ids: set[UUID] = set()
         unbound = 0
         for account in active:
             cash += account.cash
@@ -231,7 +266,7 @@ async def my_accounts(
 
 
 @router.get("/my/accounts/{account_id}")
-async def my_account_detail(user: UserDep, request: Request, account_id: int):
+async def my_account_detail(user: UserDep, request: Request, account_id: UUID):
     """账户详情：资金 / 市值重估 + 业务记录计数（决定能否删除）。
 
     归属校验与列表同口径：别人的账户和「不存在」一律 404 `account.not_found`（防枚举）。
@@ -267,14 +302,60 @@ async def my_account_detail(user: UserDep, request: Request, account_id: int):
     )
 
 
+@router.patch("/my/accounts/{account_id}/rules")
+async def update_my_account_rules(
+    user: UserDep, request: Request, account_id: UUID, body: MyAccountRulesBody
+):
+    """更新用户自有账户的实际交易约束（下单立即读取此账户 rules）。"""
+    if not body.model_dump(exclude_none=True):
+        raise InvalidArgument("没有要更新的账户规则", code="account.no_rules_change")
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        account = await _owned_account(repo, repo.session, user, account_id, for_update=True)
+        if account.archived:
+            raise InvalidArgument("已归档账户不可修改交易规则", code="account.archived")
+        if account.source == "contest" or account.contest_id is not None:
+            raise InvalidArgument("比赛账户的交易规则由赛制指定", code="account.contest_rules")
+        before = account.rules.to_payload()
+        mandate = {
+            name: getattr(body, name)
+            for name in MANDATE_FIELDS
+            if getattr(body, name) is not None
+        }
+        account.rules = update_account_rules(
+            account.rules,
+            mandate=mandate or None,
+            allowed_boards=body.allowed_boards,
+            allowed_playbooks=body.allowed_playbooks,
+        )
+        if account.rules.mandate.max_position_pct > account.rules.mandate.max_gross_pct:
+            raise InvalidArgument("单票上限不能高于总仓上限", code="account.bad_mandate")
+        await repo.save_account(account)
+        await audit_record(
+            repo.session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=str(user.user.id),
+                action="account.rules.update",
+                subject_type="account",
+                subject_id=str(account_id),
+                result="success",
+                detail={"before": before, "after": account.rules.to_payload()},
+            ),
+        )
+        await repo.commit()
+        bindings = await repo.list_bindings_by_account(account_id)
+    return api_ok(_account_payload(account, bound_agent_ids=[b.agent_id for b in bindings]))
+
+
 # 账户的开通 / 改名 / 归档 / 删除统一在管理后台（`admin_account_routes.py`）。
-# 用户侧只读：GET /my/accounts 与 GET /my/accounts/{id}。
+# 用户侧只允许修改自己拥有账户的交易规则；资金与账户生命周期操作仍由后台管理。
 
 # ----------------------------------------------------------- agent ↔ 账户绑定
 
 
 @router.get("/my/agents/{agent_id}/accounts")
-async def my_agent_accounts(user: UserDep, request: Request, agent_id: int):
+async def my_agent_accounts(user: UserDep, request: Request, agent_id: UUID):
     """某个 agent 绑了哪些账户（带市值/权益，前端直接算「它管着多少钱」）。"""
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -305,7 +386,7 @@ async def my_agent_accounts(user: UserDep, request: Request, agent_id: int):
 
 @router.post("/my/agents/{agent_id}/accounts")
 async def bind_my_account(
-    user: UserDep, request: Request, agent_id: int, body: BindBody
+    user: UserDep, request: Request, agent_id: UUID, body: BindBody
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -344,7 +425,7 @@ async def bind_my_account(
 
 @router.delete("/my/agents/{agent_id}/accounts/{account_id}")
 async def unbind_my_account(
-    user: UserDep, request: Request, agent_id: int, account_id: int
+    user: UserDep, request: Request, agent_id: UUID, account_id: UUID
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -379,7 +460,7 @@ async def unbind_my_account(
 
 @router.post("/my/agents/{agent_id}/accounts/{account_id}/default")
 async def set_default_my_account(
-    user: UserDep, request: Request, agent_id: int, account_id: int
+    user: UserDep, request: Request, agent_id: UUID, account_id: UUID
 ):
     container = _container(request)
     async with container.repo_scope() as repo:

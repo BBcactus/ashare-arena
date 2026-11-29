@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/market/data-state";
 import {
   Table,
   TableBody,
@@ -6,15 +7,13 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { formatPrice, formatTime } from "@/lib/format";
+import { formatPrice, formatTime, sideClass } from "@/lib/format";
 import type { TradeItem } from "@/lib/types";
 
 export function TradesTable({ trades }: { trades: TradeItem[] }) {
   if (trades.length === 0) {
     return (
-      <p className="py-8 text-center text-sm text-muted-foreground">
-        暂无成交
-      </p>
+      <EmptyState message="暂无成交" />
     );
   }
 
@@ -25,10 +24,10 @@ export function TradesTable({ trades }: { trades: TradeItem[] }) {
           <TableHead>时间</TableHead>
           <TableHead>股票</TableHead>
           <TableHead>方向</TableHead>
-          <TableHead className="text-right">成交价</TableHead>
-          <TableHead className="text-right">数量</TableHead>
-          <TableHead className="hidden text-right sm:table-cell">金额</TableHead>
-          <TableHead className="text-right">费用</TableHead>
+          <TableHead className="text-right tabular-nums">成交价</TableHead>
+          <TableHead className="text-right tabular-nums">数量</TableHead>
+          <TableHead className="hidden text-right tabular-nums sm:table-cell">金额</TableHead>
+          <TableHead className="text-right tabular-nums">费用</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -39,7 +38,7 @@ export function TradesTable({ trades }: { trades: TradeItem[] }) {
             </TableCell>
             <TableCell className="font-medium">{trade.code}</TableCell>
             <TableCell>
-              <span className={trade.side === "buy" ? "text-up" : "text-down"}>
+              <span className={sideClass(trade.side)}>
                 {trade.side === "buy" ? "买入" : "卖出"}
               </span>
             </TableCell>

@@ -42,7 +42,13 @@ from app.shared.audit.actions import (
     AUDIT_RESULT_LABELS,
     AUDIT_SUBJECT_TYPE_LABELS,
 )
-from app.shared.events.domain.catalog import EVENT_LABELS, EVENT_SEVERITY
+from app.shared.events.application.subscription import GROUP_LABELS
+from app.shared.events.domain.catalog import (
+    EVENT_LABELS,
+    EVENT_ORIGIN_VALUES,
+    EVENT_ORIGINS,
+    EVENT_SEVERITY,
+)
 from app.system.api.admin_audit_routes import ACTOR_TYPES, CSV_HEADER, RESULTS
 
 BACKEND = Path(__file__).resolve().parents[1]
@@ -72,6 +78,7 @@ _PERMISSION_RE = re.compile(r"""["']([a-z_]+:[a-z_]+:[a-z_]+)["']""")
 #: `{ type: "...", severity: 1, group: "...", label: "...", description: "..." }`
 _FRONTEND_ENTRY_RE = re.compile(
     r'\{\s*type:\s*"(?P<type>[a-z0-9_.]+)"'
+    r'.*?group:\s*"(?P<group>[^"]*)"'
     r'.*?label:\s*"(?P<label>[^"]*)"'
     r'.*?description:\s*"(?P<description>[^"]*)"\s*\}',
     re.DOTALL,
@@ -129,11 +136,26 @@ def test_event_labels_are_usable():
         seen[label.name] = event_type
 
 
+def test_event_origins_cover_every_type():
+    """每个事件类型都要有「怎么产生的」（origin）——界面靠它给徽章，漏了就显示空。"""
+    assert set(EVENT_ORIGINS) == set(EVENT_SEVERITY), {
+        "缺 origin": sorted(set(EVENT_SEVERITY) - set(EVENT_ORIGINS)),
+        "多余（没有对应类型）": sorted(set(EVENT_ORIGINS) - set(EVENT_SEVERITY)),
+    }
+
+
+def test_event_origins_are_known_values():
+    """origin 值域固定：巡检 / 定时 / 撮合 / agent / 人 / 管理员 / 系统，不许自造。"""
+    unknown = {t: o for t, o in EVENT_ORIGINS.items() if o not in EVENT_ORIGIN_VALUES}
+    assert not unknown, f"这些事件的 origin 不在值域内 {sorted(EVENT_ORIGIN_VALUES)}：{unknown}"
+
+
 def test_frontend_event_catalog_matches_backend():
-    """前端 `event-catalog.ts` 的中文名与说明必须与后端一字不差。"""
+    """前端 `event-catalog.ts` 的分组、中文名与说明必须与后端一字不差。"""
     text = FRONTEND_CATALOG.read_text(encoding="utf-8")
     entries = {
         match.group("type"): (
+            match.group("group"),
             match.group("label"),
             match.group("description"),
         )
@@ -145,10 +167,14 @@ def test_frontend_event_catalog_matches_backend():
         "前端多": sorted(set(entries) - set(EVENT_LABELS)),
     }
     for event_type, label in EVENT_LABELS.items():
+        expected = (
+            GROUP_LABELS[event_type.split(".", 1)[0]],
+            label.name,
+            label.description,
+        )
         rendered = entries[event_type]
-        assert rendered == (label.name, label.description), (
-            f"{event_type} 前端与后端不一致：前端 {rendered}，后端 "
-            f"{(label.name, label.description)}"
+        assert rendered == expected, (
+            f"{event_type} 前端与后端不一致：前端 {rendered}，后端 {expected}"
         )
 
 

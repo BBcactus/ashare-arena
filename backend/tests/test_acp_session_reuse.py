@@ -29,8 +29,10 @@ from app.agent.listener.acp.session_reuse import (
     workdir_key,
 )
 from app.agent.listener.acp.transport import run_acp_streaming
+from app.agent.listener.prompt import EventDelta
 from app.agent.listener.runner import RunResult
 from app.agent.listener.usage import TokenUsage
+from tests.listener_uuid_fixtures import AGENT_7
 from tests.test_listener import FakeTurnClient, _ctx
 
 # --- 记录编码与复用闸（纯函数）------------------------------------------------
@@ -39,7 +41,7 @@ from tests.test_listener import FakeTurnClient, _ctx
 def _record(**over: Any) -> SessionRecord:
     base = {
         "session_id": "sess-old",
-        "workdir": workdir_key("/tmp/agent-7"),
+        "workdir": workdir_key("/tmp/agent-d51d9b8e-4a3b-4733-9f2c-000000000007"),
         "ended_at": time.time(),
         "stop_reason": "end_turn",
     }
@@ -105,8 +107,8 @@ def test_decode_record_treats_dirty_data_as_missing(raw: object) -> None:
 
 
 def test_workdir_key_is_stable_and_path_insensitive() -> None:
-    assert workdir_key("/tmp/agent-7") == workdir_key(Path("/tmp/agent-7/"))
-    assert workdir_key("/tmp/agent-7") != workdir_key("/tmp/agent-8")
+    assert workdir_key("/tmp/agent-d51d9b8e-4a3b-4733-9f2c-000000000007") == workdir_key(Path("/tmp/agent-d51d9b8e-4a3b-4733-9f2c-000000000007/"))
+    assert workdir_key("/tmp/agent-d51d9b8e-4a3b-4733-9f2c-000000000007") != workdir_key("/tmp/agent-d51d9b8e-4a3b-4733-9f2c-000000000008")
 
 
 def test_reuse_defaults_to_long_lived_session() -> None:
@@ -122,7 +124,7 @@ def test_reuse_defaults_to_long_lived_session() -> None:
 
 def test_reuse_verdict_rejects_only_real_blockers() -> None:
     now = 1_800_000_000.0
-    workdir = workdir_key("/tmp/agent-7")
+    workdir = workdir_key("/tmp/agent-d51d9b8e-4a3b-4733-9f2c-000000000007")
     fresh = _record(workdir=workdir, ended_at=now - 6 * 3600)
 
     # 六小时前结束、没配窗口：仍然复用（CLI 的长期续用语义）
@@ -285,6 +287,7 @@ async def _run(
         prompt="FULL-PROMPT 四段上下文",
         resume_session_id=resume_session_id,
         resume_prompt=resume_prompt,
+        resume_prompt_dynamic=resume_prompt,
         cwd=tmp_path,
         session_id="wake:1",
         mcp_servers=arena_mcp_servers("http://127.0.0.1:8700", session_id="wake:1"),
@@ -425,12 +428,16 @@ def _daemon(
         },
     )
     listener = listener_mod.Listener(
-        listener_mod.ListenerConfig(agent_id=7, cli="claude", workdir=workdir, transport="acp")
+        listener_mod.ListenerConfig(agent_id=AGENT_7, cli="claude", workdir=workdir, transport="acp")
     )
     listener.client = client
 
     async def fake_context(item):
-        return (_ctx(event_payload={"batch_id": "turn-1"}), {"thesis": ""}, [], [])
+        return (
+            _ctx(event_payload={"batch_id": "turn-1"}),
+            EventDelta(window=2, new=2, since_last_wake=True),
+            _rebuild_key(),
+        )
 
     monkeypatch.setattr(listener, "_context", fake_context)
     return listener
@@ -439,7 +446,7 @@ def _daemon(
 _ITEM = {
     "session_id": "wake:91",
     "run_id": 46,
-    "agent_id": 7,
+    "agent_id": AGENT_7,
     "event_payload": {"batch_id": "turn-1"},
 }
 
@@ -474,18 +481,17 @@ def _result(
     return RunResult(**base)
 
 
-def _static_hash() -> str:
-    from app.agent.listener.prompt import split_prompt, static_fingerprint
-
-    return static_fingerprint(split_prompt(_ctx(event_payload={"batch_id": "turn-1"})).static)
+def _rebuild_key() -> str:
+    """会话重建键（item 273 S1）：测试只关心「上一轮存的和本轮一致」。"""
+    return "rk:turn-1"
 
 
 def _seeded_client(tmp_path: Path, **over: Any) -> ReuseClient:
     record = _record(
-        workdir=workdir_key(tmp_path / "agent-7"),
+        workdir=workdir_key(tmp_path / "agent-d51d9b8e-4a3b-4733-9f2c-000000000007"),
         ended_at=over.pop("ended_at", time.time()),
-        # 上一轮存的 system 段指纹要和本轮一致，否则会被判成「system 段变更」换会话
-        static_hash=over.pop("static_hash", _static_hash()),
+        # 上一轮存的重建键要和本轮一致，否则会被判成「配置需要重建会话」
+        rebuild_key=over.pop("rebuild_key", _rebuild_key()),
         **over,
     )
     return ReuseClient({session_key("claude"): encode_record(record)})
@@ -521,8 +527,8 @@ async def test_daemon_reuses_previous_session_with_resume_prompt(
     assert outcome is not None and outcome.outcome == "acted"
     assert len(calls) == 1
     assert calls[0]["resume_session_id"] == "sess-old"
-    assert "## 四、" in calls[0]["prompt"]
-    assert "## 四、" not in calls[0]["resume_prompt"]
+    assert "## 你是谁" in calls[0]["prompt"]
+    assert "## 你是谁" not in calls[0]["resume_prompt"]
     assert _done_payload(client)["timing"]["acp_session_reused"] is True
 
     stored = decode_record(client.sessions[session_key("claude")])
@@ -590,7 +596,7 @@ async def test_daemon_dirty_record_falls_back_to_new_session(
 
     assert outcome is not None and outcome.outcome == "acted"
     assert calls[0]["resume_session_id"] == ""
-    assert "## 四、" in calls[0]["prompt"]
+    assert "## 你是谁" in calls[0]["prompt"]
     # 脏数据在开头就被清掉，不是拿来试 load
     assert client.session_writes[0] == ""
     stored = decode_record(client.sessions[session_key("claude")])

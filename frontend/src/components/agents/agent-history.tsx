@@ -1,3 +1,5 @@
+import type { AgentId } from "@/lib/identity-ids";
+import { EmptyState } from "@/components/market/data-state";
 import { useState, type ReactNode } from "react";
 import { Bot, History, Zap } from "lucide-react";
 
@@ -85,7 +87,7 @@ export function TimelineRow({
 }
 
 /** 历史时间线：运行账 + 相关事件，后端分页、时间倒序。 */
-export function AgentHistory({ agentId }: { agentId: number }) {
+export function AgentHistory({ agentId }: { agentId: AgentId }) {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [selected, setSelected] = useState<AgentHistoryItem | null>(null);
@@ -95,7 +97,7 @@ export function AgentHistory({ agentId }: { agentId: number }) {
 
   return (
     <Card>
-      <CardHeader className="pb-2">
+      <CardHeader>
         <CardTitle className="flex items-center gap-1.5 text-sm">
           <History className="size-4 text-muted-foreground" />
           历史记录
@@ -112,7 +114,7 @@ export function AgentHistory({ agentId }: { agentId: number }) {
             {(query.error as Error).message}
           </p>
         ) : items.length === 0 ? (
-          <p className="py-3 text-sm text-muted-foreground">还没有记录。</p>
+          <EmptyState message="还没有记录" />
         ) : (
           <ol>
             {items.map((item, index) => (

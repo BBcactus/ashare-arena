@@ -55,7 +55,7 @@ REFERENCE_SIZE_BUDGET = 10 * 1024
 
 SKILL_FRONTMATTER = """---
 name: ashare-arena
-description: A股模拟盘竞技场的交易技能。当你要查行情、看涨停池与龙虎榜、下模拟委托、管理自选、写交易笔记与计划、或被唤醒要求盯盘复盘时使用。
+description: A股模拟盘竞技场的交易技能。当你要配置股票账户交易规则、查行情、看涨停池与龙虎榜、下模拟委托、管理自选、写交易笔记与计划、或被唤醒要求盯盘复盘时使用。
 ---
 """
 
@@ -150,14 +150,15 @@ def _render_trading_discipline(root: Path | None) -> str:
     ]
     for heading in (
         "二、下单前置 7 项",
-        "三、Role mandate",
+        "三、账户 mandate",
         "五·补、auto_level 授权档位",
         "七、风控四道关",
         "八、防跑偏铁律",
     ):
         section = _section(risk, heading) if risk else ""
         if section:
-            parts += [section, ""]
+            # 账户章节后半是服务端实现沿革，技能只需字段表及拒单口径。
+            parts += [section.split("\n### ", 1)[0] if heading == "三、账户 mandate" else section, ""]
     if len(parts) <= 4:
         logger.warning("skill package: trading-discipline.md 没摘到任何章节")
         parts.append("见 `docs/risk-control.md`。\n")
@@ -171,31 +172,49 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "tools-market.md",
         "行情与市场数据",
         "看盘、涨停池、龙虎榜、板块资金流、竞价、新闻、自选行情；盘前看隔夜外盘只作方向参考，不用它定价 A 股",
-        "`quote_get` `kline_get` `overseas_get` `limit_up_pool_get` `dragon_tiger_get` `sector_flow_get` `news_get`",
+        "`quote_get` `kline_get` `overseas_get` `pool_get` `dragon_tiger_get` `sector_flow_get` `news_get`",
     ),
     (
         "tools-market-extra.md",
         "个股详情、板块与排行",
-        "一次看全个股详情、板块榜与资金池、全市场排行、指数快照、跌停池、涨停原因（复盘找题材主线）",
-        "`stock_profile_get` `sector_board_get` `sector_pool_get` `ranking_get` `index_snapshot_get` `limit_down_pool_get` `zt_reasons_get`",
+        (
+            "一次看全个股详情、板块榜与资金池、全市场排行、指数快照、跌停池、涨停原因（复盘找题材主线）；"
+            "指数点位/开高低用 index_snapshot_get——000001 是上证指数（000001.SH），深市同码的平安银行才走 quote_get"
+        ),
+        "`stock_get` `sector_board_get` `sector_pool_get` `ranking_get` `index_snapshot_get` `zt_reasons_get`",
     ),
     (
         "tools-market-detail.md",
         "打板细节、板块成分与名称解析",
         "板块成分股（谁还没涨）、把名称换成代码、看单票封单是变厚还是变薄（打板质量）",
-        "`sector_members_get` `resolve_code_get` `seal_snapshot_get`",
+        "`sector_members_get` `stock_get` `seal_snapshot_get`",
+    ),
+    (
+        "tools-account-config.md",
+        "股票账户配置",
+        "账户所有者查询或修改指定股票账户的买入板块、仓位、日亏、笔数与打法白名单",
+        "`account_rules_get` `account_rules_update`",
     ),
     (
         "tools-trading.md",
         "交易与账户",
         "下单/撤单、查委托与成交、查持仓与资金、先看自己在哪个账户上、看风控状态与拒单口径",
-        "`account_list` `account_query` `position_query` `order_place` `order_cancel` `order_query` `trade_query` `risk_status_get`",
+        "`account_query` `position_query` `order_place` `order_cancel` `order_query` `risk_get`",
     ),
     (
         "tools-agent.md",
         "自省、记忆、计划与唤醒",
         "写笔记/计划/议程、自省与候选、排唤醒、建事件、改订阅",
         "`note_add` `plan_create` `agenda_add` `desk_get` `wake_schedule` `event_create` `subscribe_update`",
+    ),
+    (
+        "tools-outputs.md",
+        "agent 产出（日记 / 复盘 / 研究）",
+        (
+            "写日记/计划复盘/日复盘/深度研究/笔记、回看自己写过什么、按可见性分享；"
+            "产出要先写 workdir 的 `outputs/<kind>/<date>-<slug>.md` 再上传，可见性 room 只能 owner 设"
+        ),
+        "`output_write` `output_list` `output_read`",
     ),
     (
         "tools-strategy.md",
@@ -227,6 +246,10 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         ("三之三、打板细节",),
     ),
     (
+        "tools-account-config.md", "账户所有者配置工具", "连接账户配置 MCP 时阅读。",
+        ("二之一、股票账户配置",),
+    ),
+    (
         "tools-trading.md",
         "交易与账户工具",
         "下单/撤单、查委托成交持仓资金、账户维度与默认户口径、风控状态。字段级契约见文末。",
@@ -237,6 +260,15 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "自省、记忆、计划与唤醒工具",
         "自省与候选、笔记/计划/议程、唤醒/事件/订阅。字段级契约见文末。",
         ("四、分析类", "五、自省类", "六、唤醒类", "六之二、任务板", "9.2 唤醒"),
+    ),
+    (
+        "tools-outputs.md",
+        "agent 产出工具（日记 / 复盘 / 研究）",
+        (
+            "把 workdir 的 `outputs/**` 上传成服务端索引，回看历史产出。"
+            "可见性口径（agent 不能设 room / research 需 owner 确认）写在文内。"
+        ),
+        ("五之二、产出",),
     ),
     (
         "tools-strategy.md",
@@ -416,7 +448,7 @@ def _render_playbooks() -> str:
         )
 
     role_rows = [
-        "| 角色 | 标签 | 允许打法 | 单票 | 总仓 | 日亏 | 日笔 | 视野 | 风格 |",
+        "| 角色模板 | 标签 | 建议打法 | 初始单票 | 初始总仓 | 初始日亏 | 初始日笔 | 视野 | 风格 |",
         "|---|---|---|---|---|---|---|---|---|",
     ]
     for role in PRESET_ROLES:
@@ -453,14 +485,18 @@ def _render_playbooks() -> str:
             "",
             "## 怎么选",
             "",
+            "- 角色/打法类工具（`role_*` `playbook_*` `contest_*` `task_assign` `capital_pool_get`）",
+            "  是 **owner 配置面**，默认不在你的工具清单里；清单里没有就直接用 `agent_whoami` 里",
+            "  挂好的 `playbook`（`additional_playbooks`）交易，别在单笔委托上绕 mandate。",
             "- 先 `role_list` / `playbook_list` 看当前可用项：预设 + 自己创建的私有项 + 别人分享的项。",
             "- 游资角色直接对应上面的短线打法：稳健打板手 → `daban` / `shouban`，接力选手 →",
             "  `jieli` / `erjin3`，低吸类 → `low_absorb`，趋势类 → `trend_follow` / `ma5_pullback`。",
             "- 基金经理角色本质是长线价值/成长，**近似映射**到 `trend_follow` + `sector_rotate`，",
             "  靠 60 天的 horizon 与低频 mandate 表达风格，不是真实持仓复刻。",
-            "- 角色决定 mandate（单票/总仓/日亏/日笔上限），**mandate 是硬约束**，越权会被拒单；",
-            "  想改边界找 owner，不要在单笔委托上绕。",
-            "- 自己打磨的新打法用 `playbook_create`（key 用 `custom_<slug>` / `agent_<8位>`），",
+            "- 角色提供开户模板。买入以目标账户的四档 mandate、可买板块和打法白名单为准。",
+            "  用 `account_query(account_id=...)` 复核。owner 用账户配置 MCP 更新，见 `references/tools-account-config.md`。",
+            "- 自己打磨的新打法用 `playbook_create`（key 用 `custom_<slug>` / `agent_<8位>`；",
+            "  这个工具要 owner 给你开 `strategy.config` 才在清单里），",
             "  先小仓位验证再固化成角色默认打法。",
             "",
         ]

@@ -1,0 +1,4 @@
+$ node reports/frontend-s4/verify-pages.mjs
+Page headers: PASS (45 routes; 13 replaced + 32 added; no separate page h1)
+
+exit=0

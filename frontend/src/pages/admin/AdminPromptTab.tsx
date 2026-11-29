@@ -1,3 +1,5 @@
+import type { AgentId } from "@/lib/identity-ids";
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 /**
  * Agent 详情 · Prompt 审计 tab（item 222）。
  *
@@ -13,6 +15,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { CopyButton } from "@/components/ui/copy-button";
+import { Markdown } from "@/components/ui/markdown";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Pagination } from "@/components/ui/pagination";
@@ -127,20 +130,14 @@ function hasAnyFilter(filters: PromptFilters): boolean {
 
 function EmptyCard({
   state,
-  icon: Icon = Inbox,
+  icon: _icon = Inbox,
 }: {
   state: PromptEmptyState;
   icon?: typeof Inbox;
 }) {
   return (
     <Card>
-      <CardContent className="flex flex-col items-center gap-1 py-10 text-center">
-        <Icon className="h-5 w-5 text-muted-foreground" />
-        <div className="text-sm font-medium">{state.title}</div>
-        {state.hint ? (
-          <div className="text-xs text-muted-foreground">{state.hint}</div>
-        ) : null}
-      </CardContent>
+      <CardContent><EmptyState message={state.title} /></CardContent>
     </Card>
   );
 }
@@ -185,7 +182,7 @@ function Meta({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-export function PromptTab({ agentId }: { agentId: number }) {
+export function PromptTab({ agentId }: { agentId: AgentId }) {
   const me = useQuery(adminMeQueryOptions);
   const canRead = canReadPrompts(
     me.data?.permissions,
@@ -245,7 +242,7 @@ export function PromptTab({ agentId }: { agentId: number }) {
     if (status === 403) {
       return <EmptyCard state={promptEmptyState("permission")} icon={ShieldAlert} />;
     }
-    return <EmptyCard state={promptEmptyState("error", list.error.message)} />;
+    return <ErrorState message={list.error.message} onRetry={() => void list.refetch()} />;
   }
   if (list.isLoading) return <Skeleton className="h-40 w-full" />;
 
@@ -374,7 +371,7 @@ export function PromptTab({ agentId }: { agentId: number }) {
                 <TableHead>变体</TableHead>
                 <TableHead>会话</TableHead>
                 <TableHead>来源</TableHead>
-                <TableHead className="text-right">字数</TableHead>
+                <TableHead className="text-right tabular-nums">字数</TableHead>
                 <TableHead>组装</TableHead>
               </TableRow>
             </TableHeader>
@@ -403,7 +400,7 @@ export function PromptTab({ agentId }: { agentId: number }) {
                       </Button>
                     </TableCell>
                     <TableCell className="text-muted-foreground">
-                      <div>{formatBeijingTime(row.ingested_at)}</div>
+                      <div>{formatBeijingTime(row.ingested_at, { date: true })}</div>
                       {row.run_id != null ? (
                         <div className="text-xs">run #{row.run_id}</div>
                       ) : null}
@@ -489,7 +486,7 @@ function PromptDetailPane({
   agentId,
   promptId,
 }: {
-  agentId: number;
+  agentId: AgentId;
   promptId: number | null;
 }) {
   const detail = useQuery({
@@ -502,7 +499,7 @@ function PromptDetailPane({
   if (detail.isError) {
     return (
       <div className="mt-4">
-        <EmptyCard state={promptEmptyState("error", detail.error.message)} />
+        <ErrorState message={detail.error.message} onRetry={() => void detail.refetch()} />
       </div>
     );
   }
@@ -544,7 +541,7 @@ function PromptDetailBody({ detail }: { detail: AdminPromptDetail }) {
         </div>
 
         <div className="grid grid-cols-2 gap-3">
-          <Meta label="时间">{formatBeijingTime(detail.ingested_at)}</Meta>
+          <Meta label="时间">{formatBeijingTime(detail.ingested_at, { date: true })}</Meta>
           <Meta label="会话">
             <span className="font-mono text-xs">{detail.session_id || "—"}</span>
           </Meta>
@@ -584,9 +581,9 @@ function PromptDetailBody({ detail }: { detail: AdminPromptDetail }) {
                 <TableRow>
                   <TableHead>段</TableHead>
                   <TableHead>来源</TableHead>
-                  <TableHead className="text-right">字数</TableHead>
-                  <TableHead className="text-right">占比</TableHead>
-                  <TableHead className="text-right">区间</TableHead>
+                  <TableHead className="text-right tabular-nums">字数</TableHead>
+                  <TableHead className="text-right tabular-nums">占比</TableHead>
+                  <TableHead className="text-right tabular-nums">区间</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -600,7 +597,9 @@ function PromptDetailBody({ detail }: { detail: AdminPromptDetail }) {
                       data-state={highlight === blockKey ? "selected" : undefined}
                       onClick={() => setHighlight(blockKey)}
                     >
-                      <TableCell className="text-sm">{section.title || section.key}</TableCell>
+                      <TableCell>
+                        <Markdown>{section.title || section.key}</Markdown>
+                      </TableCell>
                       <TableCell className="text-xs text-muted-foreground">
                         {labelOf(PROMPT_SECTION_SOURCE_LABEL, section.source) || "—"}
                       </TableCell>
@@ -610,7 +609,7 @@ function PromptDetailBody({ detail }: { detail: AdminPromptDetail }) {
                       <TableCell className="text-right tabular-nums">
                         {formatSectionShare(chars, detail.content_chars)}
                       </TableCell>
-                      <TableCell className="text-right font-mono text-xs text-muted-foreground">
+                      <TableCell className="text-right tabular-nums font-mono text-xs text-muted-foreground">
                         {formatSectionSpan(section)}
                       </TableCell>
                     </TableRow>
@@ -638,14 +637,16 @@ function PromptDetailBody({ detail }: { detail: AdminPromptDetail }) {
                 )}
               >
                 {block.title && block.title !== "（无归属）" ? (
-                  <div className="mb-1 flex items-center gap-2 text-xs text-muted-foreground">
-                    <span className="font-medium text-foreground">{block.title}</span>
+                  <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                    {block.text.trimStart().split("\n", 1)[0].trimEnd() !== block.title.trim() ? (
+                      <Markdown className="text-xs font-medium text-foreground">
+                        {block.title}
+                      </Markdown>
+                    ) : null}
                     <span>{labelOf(PROMPT_SECTION_SOURCE_LABEL, block.source)}</span>
                   </div>
                 ) : null}
-                <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed">
-                  {block.text}
-                </pre>
+                <Markdown className="text-xs">{block.text}</Markdown>
               </div>
             ))}
             {hiddenCount > 0 ? (
@@ -666,7 +667,8 @@ function PromptDetailBody({ detail }: { detail: AdminPromptDetail }) {
   );
 }
 
-function PromptDiffPane({ left, right }: { left: number; right: number }) {
+/** 两轮 diff 面板：上下文管理页也在用（会话内对比），所以导出。 */
+export function PromptDiffPane({ left, right }: { left: number; right: number }) {
   const [showAll, setShowAll] = useState(false);
   const diff = useQuery({
     queryKey: ["admin", "prompt", "diff", left, right],
@@ -677,7 +679,7 @@ function PromptDiffPane({ left, right }: { left: number; right: number }) {
   if (diff.isError) {
     return (
       <div className="mt-4">
-        <EmptyCard state={promptEmptyState("error", diff.error.message)} />
+        <ErrorState message={diff.error.message} onRetry={() => void diff.refetch()} />
       </div>
     );
   }
@@ -731,7 +733,7 @@ function PromptDiffBody({
               <TableRow>
                 <TableHead>段</TableHead>
                 <TableHead>状态</TableHead>
-                <TableHead className="text-right">字数变化</TableHead>
+                <TableHead className="text-right tabular-nums">字数变化</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>

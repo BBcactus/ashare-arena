@@ -1,3 +1,5 @@
+import type { AgentId } from "@/lib/identity-ids";
+import { EmptyState } from "@/components/market/data-state";
 /**
  * 概览页四张卡：今天 / 账户与边界 / 最近发生 / 接入。
  *
@@ -14,12 +16,7 @@ import { Link } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { AgentBindingList } from "@/lib/account-types";
 import {
@@ -30,6 +27,7 @@ import {
 import { useAgentDynamicStream } from "@/lib/agent-dynamic-queries";
 import { useCalendar } from "@/lib/calendar-queries";
 import {
+  changeClass,
   formatAmount,
   formatRatioPct,
   formatSignedAmount,
@@ -67,7 +65,6 @@ export function AgentOverview({
     <div className="grid gap-4 md:grid-cols-2">
       <TodayCard agentId={agent.agent_id} onOpenCalendar={onOpenCalendar} />
       <AccountsCard
-        agent={agent}
         bindings={bindings}
         loading={bindingsLoading}
         onOpenSettings={onOpenSettings}
@@ -82,7 +79,7 @@ function TodayCard({
   agentId,
   onOpenCalendar,
 }: {
-  agentId: number;
+  agentId: AgentId;
   onOpenCalendar: () => void;
 }) {
   const today = beijingToday();
@@ -115,17 +112,11 @@ function TodayCard({
   ].filter((item) => item.value > 0);
   const offCalendarRuns = stats ? stats.runs - stats.wakes : 0;
   const pnl = day?.pnl ?? null;
-  const pnlAmount = pnl ? Number(pnl.amount_net) : 0;
-  const pnlTone =
-    !Number.isFinite(pnlAmount) || pnlAmount === 0
-      ? "text-muted-foreground"
-      : pnlAmount > 0
-        ? "text-up"
-        : "text-down";
+  const pnlTone = changeClass(pnl?.amount_net);
 
   return (
     <Card>
-      <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+      <CardHeaderRow>
         <CardTitle className="text-sm">今天</CardTitle>
         <Button
           type="button"
@@ -137,7 +128,7 @@ function TodayCard({
           月历
           <ChevronRight className="size-3.5" />
         </Button>
-      </CardHeader>
+      </CardHeaderRow>
       <CardContent className="space-y-2">
         {query.isLoading ? (
           <Skeleton className="h-12 w-full" />
@@ -183,9 +174,7 @@ function TodayCard({
                 </span>
               </div>
             ) : (
-              <p className="text-xs text-muted-foreground">
-                还没有今日权益快照。
-              </p>
+              <EmptyState message="还没有今日权益快照" />
             )}
           </>
         )}
@@ -195,12 +184,10 @@ function TodayCard({
 }
 
 function AccountsCard({
-  agent,
   bindings,
   loading,
   onOpenSettings,
 }: {
-  agent: MyAgentDetail;
   bindings: AgentBindingList | undefined;
   loading: boolean;
   onOpenSettings: () => void;
@@ -209,8 +196,8 @@ function AccountsCard({
 
   return (
     <Card>
-      <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-        <CardTitle className="text-sm">账户与边界</CardTitle>
+      <CardHeaderRow>
+        <CardTitle className="text-sm">管理账户</CardTitle>
         <Button
           type="button"
           variant="ghost"
@@ -221,7 +208,7 @@ function AccountsCard({
           设置
           <ChevronRight className="size-3.5" />
         </Button>
-      </CardHeader>
+      </CardHeaderRow>
       <CardContent className="space-y-2">
         {loading ? (
           <Skeleton className="h-14 w-full" />
@@ -255,42 +242,9 @@ function AccountsCard({
           </div>
         )}
 
-        <div className="grid grid-cols-2 gap-x-3 gap-y-1 border-t pt-2 text-xs sm:grid-cols-4">
-          <div>
-            <div className="text-[11px] text-muted-foreground">单票</div>
-            <div className="tabular-nums">
-              {(agent.mandate.max_position_pct * 100).toFixed(0)}%
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-muted-foreground">总仓</div>
-            <div className="tabular-nums">
-              {(agent.mandate.max_gross_pct * 100).toFixed(0)}%
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-muted-foreground">日亏熔断</div>
-            <div className="tabular-nums">
-              {(agent.mandate.max_daily_loss_pct * 100).toFixed(1)}%
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-muted-foreground">日交易</div>
-            <div className="tabular-nums">
-              {agent.mandate.max_trades_per_day} 笔
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-muted-foreground">日自主</div>
-            <div className="tabular-nums">
-              {agent.held_orders_today ?? "—"}
-              {agent.max_held_orders_per_day !== undefined
-                ? ` / ${agent.max_held_orders_per_day}`
-                : ""}{" "}
-              笔
-            </div>
-          </div>
-        </div>
+        <p className="border-t pt-2 text-[11px] text-muted-foreground">
+          仓位边界和允许打法按账户设置；每日自主下单额度在 agent 设置中管理。
+        </p>
       </CardContent>
     </Card>
   );
@@ -300,7 +254,7 @@ function RecentCard({
   agentId,
   onOpenAll,
 }: {
-  agentId: number;
+  agentId: AgentId;
   onOpenAll: () => void;
 }) {
   const { rows, isLoading, actionsError, notesError } =
@@ -309,7 +263,7 @@ function RecentCard({
 
   return (
     <Card>
-      <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+      <CardHeaderRow>
         <CardTitle className="text-sm">最近发生</CardTitle>
         <Button
           type="button"
@@ -321,7 +275,7 @@ function RecentCard({
           查看全部
           <ChevronRight className="size-3.5" />
         </Button>
-      </CardHeader>
+      </CardHeaderRow>
       <CardContent>
         {isLoading ? (
           <Skeleton className="h-24 w-full" />
@@ -330,7 +284,7 @@ function RecentCard({
             {(actionsError as Error).message}
           </p>
         ) : recent.length === 0 ? (
-          <p className="text-xs text-muted-foreground">还没有动态。</p>
+          <EmptyState message="还没有动态" />
         ) : (
           <div>
             {recent.map((row) => {
@@ -382,7 +336,7 @@ function ConnectCard({
 
   return (
     <Card>
-      <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+      <CardHeaderRow>
         <CardTitle className="text-sm">接入</CardTitle>
         <Button
           type="button"
@@ -394,7 +348,7 @@ function ConnectCard({
           设置
           <ChevronRight className="size-3.5" />
         </Button>
-      </CardHeader>
+      </CardHeaderRow>
       <CardContent className="space-y-2 text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
           <span

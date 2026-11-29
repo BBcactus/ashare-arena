@@ -1,0 +1,2 @@
+scripts/check-page.mjs and frontend/scripts/check-page.mjs do not exist at base 2ef5c3a.
+Not run (conditional requirement); separate page-coverage.txt verifies all 45 current routes.

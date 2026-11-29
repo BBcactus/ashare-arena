@@ -1,11 +1,14 @@
+import { PageHeader } from "@/components/layout/page-header";
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Link, useParams } from "react-router-dom";
 import { ArrowLeft } from "lucide-react";
 
 import { KlineChart } from "@/components/charts/KlineChart";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Skeleton } from "@/components/ui/skeleton";
-import { changeClass, formatAmount, formatPrice, toNumber } from "@/lib/format";
+import { changeClass, formatAmount, formatPrice, formatRatioPct, toNumber } from "@/lib/format";
 import { DATA_SOURCE_LABEL, labelOf } from "@/lib/labels";
 import { INDEX_ITEMS, useIndexHistory, useIndexSnapshot } from "@/lib/queries";
 import type { IndexKey } from "@/lib/queries";
@@ -35,6 +38,26 @@ export function IndexDetailPage() {
   const meta = INDEX_ITEMS.find((item) => item.key === key);
   const history = useIndexHistory((meta?.key ?? "sh") as IndexKey, 250);
   const snapshot = useIndexSnapshot();
+  if (history.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="指数详情" back={{ to: "/market" }} />
+        <ErrorState
+          message={history.error?.message}
+          onRetry={() => void history.refetch()}
+        />
+      </div>
+    );
+  if (snapshot.isError)
+    return (
+      <div className="space-y-4">
+        <PageHeader title="指数详情" back={{ to: "/market" }} />
+        <ErrorState
+          message={snapshot.error?.message}
+          onRetry={() => void snapshot.refetch()}
+        />
+      </div>
+    );
   const bars = history.data?.fact?.bars ?? [];
   const quote = snapshot.data?.fact?.indexes.find((item) => item.key === key);
   const stats = summarize(bars);
@@ -45,48 +68,40 @@ export function IndexDetailPage() {
 
   if (!meta) {
     return (
-      <Card>
-        <CardContent className="space-y-3 p-6 text-sm">
-          <p>未知指数：{key}</p>
-          <Button variant="outline" size="sm" asChild>
-            <Link to="/market">
-              <ArrowLeft /> 返回行情
-            </Link>
-          </Button>
-        </CardContent>
-      </Card>
+      <div className="space-y-4">
+        <PageHeader title="指数详情" back={{ to: "/market" }} />
+        <Card>
+          <CardContent className="space-y-3 text-sm">
+            <p>未知指数：{key}</p>
+            <Button variant="outline" size="sm" asChild>
+              <Link to="/market">
+                <ArrowLeft /> 返回行情
+              </Link>
+            </Button>
+          </CardContent>
+        </Card>
+      </div>
     );
   }
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
+      <PageHeader title="指数详情" back={{ to: "/market" }} />
       <div className="flex flex-wrap items-center gap-2">
-        <Button variant="ghost" size="sm" asChild>
-          <Link to="/market">
-            <ArrowLeft /> 返回行情
-          </Link>
-        </Button>
-        <div className="flex items-center gap-1 rounded-md bg-muted p-0.5">
-          {INDEX_ITEMS.map((item) => (
-            <Link
-              key={item.key}
-              to={`/market/index/${item.key}`}
-              replace
-              className={
-                "rounded px-2 py-0.5 text-[11px] " +
-                (item.key === meta.key
-                  ? "bg-background text-foreground shadow-sm"
-                  : "text-muted-foreground hover:text-foreground")
-              }
-            >
-              {item.label}
-            </Link>
-          ))}
-        </div>
+
+        <SegmentedControl
+          options={INDEX_ITEMS.map((item) => ({
+            value: item.key,
+            label: item.label,
+            to: `/market/index/${item.key}`,
+          }))}
+          value={meta.key}
+          replace
+        />
       </div>
 
       <Card>
-        <CardHeader className="space-y-1 pb-2 pt-4">
+        <CardHeader>
           <CardTitle className="flex flex-wrap items-baseline gap-3 text-base">
             <span>{meta.label}</span>
             <span className="text-xs font-normal text-muted-foreground">{meta.key.toUpperCase()}</span>
@@ -94,7 +109,7 @@ export function IndexDetailPage() {
               {formatPrice(latest)}
             </span>
             <span className={"text-xs tabular-nums " + changeClass(pct)}>
-              {pct === null ? "-" : `${pct > 0 ? "+" : ""}${(pct * 100).toFixed(2)}%`}
+              {formatRatioPct(pct, 2)}
             </span>
             <span className="text-[10px] font-normal text-muted-foreground">
               {quote?.as_of
@@ -115,7 +130,7 @@ export function IndexDetailPage() {
               <div>
                 <p className="text-[10px] text-muted-foreground">区间涨跌</p>
                 <p className={"text-xs tabular-nums " + changeClass(stats.pct)}>
-                  {stats.pct === null ? "-" : `${(stats.pct * 100).toFixed(2)}%`}
+                  {formatRatioPct(stats.pct, 2, false)}
                 </p>
               </div>
               <div>
@@ -137,9 +152,7 @@ export function IndexDetailPage() {
           ) : bars.length > 0 ? (
             <KlineChart bars={bars} />
           ) : (
-            <p className="py-10 text-center text-xs text-muted-foreground">
-              {history.data?.gap ?? "暂无该指数日线"}
-            </p>
+            <EmptyState message={history.data?.gap ?? "暂无该指数日线"} />
           )}
         </CardContent>
       </Card>

@@ -1,0 +1,11 @@
+﻿{
+  "id": "11ea8f81-fc4b-4f64-a86e-db4d2794809d",
+  "ok": true,
+  "result": {
+    "result": "[{\"title\":\"个股\",\"font\":\"16px\",\"weight\":\"600\",\"x\":206,\"y\":76,\"header\":\"flex flex-wrap items-center justify-between gap-2 min-h-8\",\"root\":\"space-y-4\",\"space\":\"16px\",\"headerWidth\":1168,\"backX\":166,\"overflow\":false}]",
+    "origin": "http://127.0.0.1:5188/market/stocks"
+  },
+  "_meta": {
+    "runtimeId": "1c3bec69-8c44-4eb8-9a78-8307e966fb24"
+  }
+}
