@@ -268,7 +268,12 @@ owner 2026-11-26 拍板「直接全放行」，因此默认行为：
   续跑把活干完 → `acted`（摘要里注明续跑过）；仍超时 → `partial`，断点留盘，同一 session 重投时
   按断点里的 `resumes` 继续封顶，**不会无限续**。
 - **cancel 优先**：用户中断（`cancelled`）不续跑、不留断点，即时生效。
-- **对话轮不适用**：`human:*` 来源仍按 240s 跑（owner 在等回话），超时记 `blocked`、不续跑、不留断点。
+- **对话轮同源**：`human:*` 对话轮与唤醒轮用**同一个超时**（平台下发的
+  `run_timeout_seconds`，缺省回落 `--run-timeout`），续跑 / checkpoint / `partial` 语义也一致
+  ——不再有 240s 的对话轮专用超时。超时时已产出的正文按 `done` + `partial` 落库
+  （消息 `meta.partial=true` / `meta.timed_out=true`），不会被 `error` 整段丢掉；一条正文都
+  没有才落 `error`。日志里 `turn.timeout` 一行给出本轮超时值、来源（`platform:*` / `config:*`）
+  与续跑预算，续跑 / 终止各一条 warning。
 
 **装到本机要做什么**：换新版运行包（`-Action update` / `sh -s -- --action update`）即可；
 `run_timeout_seconds` 走平台下发，**改角色档位不用重装**。安装脚本另透出 `-RunTimeout` /

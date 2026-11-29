@@ -46,8 +46,9 @@ DEFAULT_RUN_TIMEOUT_SECONDS = 900
 STREAM_LIMIT_BYTES = 32 * 1024 * 1024
 #: 中断轮询间隔：1s 够快（用户感知），又不会把平台打满
 CANCEL_POLL_SECONDS = 1.0
-#: 对话轮（human 指令）等不起 15 分钟：CLI 挂住要尽快失败并让前端可重试
-CHAT_RUN_TIMEOUT_SECONDS = float(os.environ.get("ARENA_CHAT_RUN_TIMEOUT", "240"))
+# 对话轮不另设超时：与唤醒轮同源（平台按角色下发 `run_timeout_seconds`，缺省回落
+# `--run-timeout`）。此前这里有一条 `ARENA_CHAT_RUN_TIMEOUT` 的 240s 一刀切，导致
+# 平台给 900s/3600s 的档位对对话轮无效，长任务跑到 240s 被掐。（owner 2026-11-30）
 
 #: 解析器类型：raw = 原样透传（逐行文本），claude = stream-json（含 partial messages），
 #: codex = `codex exec --json` 的 JSONL 事件流

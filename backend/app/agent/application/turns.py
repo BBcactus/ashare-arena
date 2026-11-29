@@ -209,6 +209,13 @@ class AppendTurnEvents:
                     }
                 else:
                     meta: dict = {"batch_id": batch_id, "streaming": False, "done": True}
+                    # 跑到档位超时被中断：正文是「已产出的部分」，不是完整回复。标记落
+                    # 在消息 meta 上（`partial` 与 `timed_out`），刷新/换端后前端据此
+                    # 展示「部分完成 + 被中断」，不再当成正常收尾（owner 2026-11-30）。
+                    if done_payload.get("partial"):
+                        meta["partial"] = True
+                    if done_payload.get("timed_out"):
+                        meta["timed_out"] = True
                     # 离线队列合并：这一轮回答的是哪几条用户消息带来的几个 batch
                     # （回复只物化在最新 batch 上，原始 batch 记在 meta 里可追溯）
                     merged_batch_ids = done_payload.get("merged_batch_ids")

@@ -75,7 +75,6 @@ from app.agent.listener.prompt import (
     wake_context,
 )
 from app.agent.listener.runner import (
-    CHAT_RUN_TIMEOUT_SECONDS,
     PRESETS,
     CliPreset,
     claude_session_args,
@@ -181,6 +180,25 @@ def wake_outcome_of_result(payload: Mapping[str, Any]) -> str:
     return str(fact.get("outcome") or "").strip()
 
 
+def claim_timeout_of(item: Mapping[str, Any], fallback: float) -> tuple[float, str]:
+    """本轮单 run 超时 → `(秒数, 来源)`。**对话轮与唤醒轮共用这一个口子。**
+
+    来源只进日志：排障先看「本轮用的是哪个超时、谁给的」。`platform` = 认领回执
+    按角色档下发（`role.run_profile`）；`config` = 回执没带或值不可用，回落本机
+    `--run-timeout`（`ListenerConfig.run_timeout`，默认 900s）。
+    """
+    raw_timeout = item.get("run_timeout_seconds")
+    if raw_timeout is None:
+        return fallback, "config:--run-timeout"
+    try:
+        timeout = float(raw_timeout)
+    except (TypeError, ValueError):
+        return fallback, "config:--run-timeout（平台下发值不是数字）"
+    if timeout <= 0:
+        return fallback, "config:--run-timeout（平台下发值 <= 0）"
+    return timeout, "platform:run_timeout_seconds"
+
+
 def claim_tier(item: Mapping[str, Any], fallback: float) -> tuple[float, int, bool]:
     """认领回执的执行档位 → `(单 run 超时秒数, 续跑次数, 是否要求 checkpoint)`。
 
@@ -191,13 +209,7 @@ def claim_tier(item: Mapping[str, Any], fallback: float) -> tuple[float, int, bo
     老服务端不回这三个字段：回落 listener 自己的 `--run-timeout`（默认 900s）
     且不续跑，升级 listener 不改变它在旧平台上的行为。脏值同样回落而不是报错。
     """
-    raw_timeout = item.get("run_timeout_seconds")
-    try:
-        timeout = float(raw_timeout) if raw_timeout is not None else fallback
-    except (TypeError, ValueError):
-        timeout = fallback
-    if timeout <= 0:
-        timeout = fallback
+    timeout, _source = claim_timeout_of(item, fallback)
     try:
         resumes = int(item.get("resume_limit") or 0)
     except (TypeError, ValueError):
@@ -1117,6 +1129,7 @@ class Listener:
         claim_timeout, claim_resumes, checkpoint_required = claim_tier(
             item, self.config.run_timeout
         )
+        claim_source = claim_timeout_of(item, self.config.run_timeout)[1]
         run_id = self._tracked_run_id(item)
         server_prompt = bool(item.get("prompt_protocol") or item.get("requires_snapshot"))
         expected_run = {"expected_run_id": run_id} if server_prompt else {}
@@ -1700,11 +1713,18 @@ class Listener:
                     progress_text = "加载上下文"
                 await writer.progress(progress_text)
             spawn_at = time.monotonic()
-            # 对话轮等不起 15 分钟：超时即失败，前端给重试；唤醒轮用平台下发的角色档位
-            run_timeout = (
-                CHAT_RUN_TIMEOUT_SECONDS
-                if ctx.origin.startswith("human")
-                else claim_timeout
+            # 对话轮与唤醒轮同一个超时源（owner 2026-11-30）：平台按角色下发
+            # `run_timeout_seconds`，缺省回落 `--run-timeout`。这里不再按 origin 分叉——
+            # 之前的 240s 一刀切会让「平台给 900s/3600s」对对话轮失效。
+            run_timeout = claim_timeout
+            logger.info(
+                "turn.timeout session=%s origin=%s run_timeout=%.0fs source=%s "
+                "resume_budget=%d",
+                session_id,
+                ctx.origin,
+                run_timeout,
+                claim_source,
+                resume_budget,
             )
             # 一轮任务交给传输边界：CLI / ACP / 以后的长连接机器人同一个入口。
             # daemon 只准备输入（prompt/命令/预算/会话号）并接收事件，不判断走哪个实现。
@@ -1842,14 +1862,14 @@ class Listener:
                     await writer.start()  # reset：覆盖刚才流出去的半截内容
                 continue
             # 超时续跑（item 111 / S3）：深度研究 20 分钟被 900s 腰斩是配置问题，不是
-            # 任务失败。续跑的前提是**有 CLI 会话号**——没有会话号等于从头再来，那不算
-            # 续跑，反而白烧一遍。`resume_budget` 已按角色档位与历史断点封顶（最多 1 次）；
-            # 用户取消（cancelled）不在此列：cancel 必须即时生效，不能被续跑吞掉。
+            # 任务失败。**对话轮与唤醒轮同一套**（owner 2026-11-30）——对话轮超时也先
+            # 接着断点续跑，而不是按 origin 直接判死。续跑的前提是**有 CLI 会话号**——
+            # 没有会话号等于从头再来，那不算续跑，反而白烧一遍。`resume_budget` 已按
+            # 角色档位与历史断点封顶（最多 1 次）；用户取消（cancelled）不在此列：
+            # cancel 必须即时生效，不能被续跑吞掉。
             if (
                 result.timed_out
                 and not result.cancelled
-                # 对话轮不续跑：owner 在等回话，240s 到了就该给他「重试」而不是再挂 4 分钟
-                and not ctx.origin.startswith("human")
                 and preset.resume
                 # 续跑靠的是 CLI 会话号，ACP 没有这条路径（adapter 进程已死）
                 and not use_acp
@@ -1868,8 +1888,10 @@ class Listener:
                     tail=parseable_output("".join(streamed) or result.stdout)[-2000:],
                 )
                 logger.warning(
-                    "CLI 超时（%.0fs），带断点续跑第 %d 次：session=%s",
+                    "CLI 超时（%.0fs，来源=%s），%s：带断点续跑第 %d 次 session=%s",
                     run_timeout,
+                    claim_source,
+                    "对话轮" if ctx.origin.startswith("human") else "唤醒轮",
                     resumes_used,
                     session_id,
                 )
@@ -1882,6 +1904,21 @@ class Listener:
                 attempt += 1
                 continue
             break
+
+        # 超时且这一轮不会再续：和上面的「续跑」成对，日志能直接看出是续跑还是终止，
+        # 以及本轮用的超时值/来源（排障不用再翻认领回执）
+        if result.timed_out and not result.cancelled:
+            logger.warning(
+                "CLI 超时（%.0fs，来源=%s）：%s终止，不再续跑（已续 %d/%d 次，"
+                "session=%s acp=%s）",
+                run_timeout,
+                claim_source,
+                "对话轮" if ctx.origin.startswith("human") else "唤醒轮",
+                resumes_used,
+                claim_resumes,
+                session_id,
+                use_acp,
+            )
 
         # CLI 会话号：中断的不值得续用（下次还是新的一轮）
         if result.session_id and not result.cancelled and not use_acp:
@@ -1952,8 +1989,9 @@ class Listener:
         elif started_acp and acp_record_raw:
             # 本轮从 ACP 降级到 cli：这一轮的对话不在 adapter 会话里，旧会话不再连续
             await self.client.set_cli_session(session_reuse.session_key(cli), "")
-        # 「跑到档位上限被中止」= partial：唤醒轮才适用。对话轮超时仍是失败（owner 在等回话）。
-        partial = result.timed_out and not result.cancelled and not ctx.origin.startswith("human")
+        # 「跑到档位上限被中止」= partial：对话轮同样适用（owner 2026-11-30）——
+        # 已产出的内容要按 partial 落库，不能整段丢弃，也不能笼统记成 failed。
+        partial = result.timed_out and not result.cancelled
         # 断点收尾：超时未收工就留断点（重投/续跑从这接着跑）；正常、取消、超预算都清掉
         if partial:
             write_checkpoint(
@@ -2028,17 +2066,33 @@ class Listener:
                     timing=timing,
                 )
             elif result.timed_out:
-                # 挂住的轮次不能当正常产出：落 error，前端显示可重试；
-                # 续过跑就说明是「跑不完」而不是「卡死」，如实写出来
-                await writer.error(
-                    f"CLI 超时（{run_timeout:.0f}s 无输出），已中止本轮"
-                    + (f"（已续跑 {resumes_used} 次）" if resumes_used else ""),
-                    exit_code=result.exit_code,
-                    timed_out=True,
-                    checkpoint=partial,
-                    duration_s=round(result.duration_s, 1),
-                    timing=timing,
-                )
+                # 超时不能再用 error 把已产出的内容整段丢掉（owner 2026-11-30）：只要这一轮
+                # 吐过正文，就按 `done` + partial 落库——服务端照常物化气泡（meta 带
+                # `partial`/`timed_out` 标记），刷新/换端还能看到已经跑出来的部分。
+                # 一条正文都没有（真挂住）才落 error 报超时，前端给重试。
+                extra = {
+                    "exit_code": result.exit_code,
+                    "timed_out": True,
+                    "partial": True,
+                    "checkpoint": partial,
+                    "duration_s": round(result.duration_s, 1),
+                    "timing": timing,
+                }
+                if text:
+                    logger.info(
+                        "turn.partial session=%s origin=%s chars=%d 超时中断，已产出部分按 partial 落库",
+                        session_id,
+                        ctx.origin,
+                        len(text),
+                    )
+                    await writer.done(text, **extra)
+                else:
+                    # 续过跑就说明是「跑不完」而不是「卡死」，如实写出来
+                    await writer.error(
+                        f"CLI 超时（{run_timeout:.0f}s 无输出），已中止本轮"
+                        + (f"（已续跑 {resumes_used} 次）" if resumes_used else ""),
+                        **extra,
+                    )
             elif result.token_cutoff:
                 # 撞到单 run 上限被自己掐断：半截内容保留，前端显示可继续
                 await writer.error(

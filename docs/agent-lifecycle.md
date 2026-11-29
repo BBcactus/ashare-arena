@@ -80,7 +80,9 @@ reset → (delta|progress)* → done | error | cancelled
 ```
 
 - 前端看到 `reset` = `running`，`done/error/cancelled` = 结束；
-- 超过 `CHAT_RUN_TIMEOUT_SECONDS` 无事件 = `stalled`（前端显示「可能卡住，可中断」）。
+- 超过本轮超时（平台下发 `run_timeout_seconds`，缺省 `--run-timeout`；对话轮与唤醒轮同源）
+  无事件 = `stalled`（前端显示「可能卡住，可中断」）。超时后先按断点续跑（额度由角色档
+  `resume_limit` 给），续不上则把已产出正文按 `partial` 落库，而不是丢弃。
 
 ## 4. API 契约（`identity` 领域）
 
