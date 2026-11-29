@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-11-29
+updated: 2026-11-30
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：远程 MCP 的 Host 白名单可配置（`/mcp` 421，2026-11-30）
+
+- 背景：owner 另一处部署（nginx → FastAPI）REST 正常，`POST/GET /mcp` 带正确 Bearer 一律 `421 Invalid Host header`；换 `172.16.84.137` / `localhost` / `127.0.0.1:8000` 等 Host 全部 421。
+- 根因：`backend/app/agent/api/mcp_http.py:33-40` 调 `streamable_http_app()` 时没传 `transport_security`；MCP SDK 在 `host` 默认 `127.0.0.1` 时自动开启 DNS-rebinding 防护，白名单只有 `127.0.0.1:* / localhost:* / [::1]:*`（`mcp/server/lowlevel/server.py` 的 auto-enable 分支）。这些模式都要求 `host:` 前缀，而 nginx `proxy_set_header Host $host` **会剥掉端口**，远端 Host 一律匹配不上。
+- 修法：新增 `build_transport_security()`——`enable_dns_rebinding_protection` 恒为 True，白名单三处**合并**：SDK 回环默认（裸名 + 任意端口）、`INTERNAL_BASE_URL` 的 host（`ARENA_INTERNAL_BASE_URL` → `PUBLIC_BASE_URL` → `127.0.0.1:8700`，`urlsplit` 推导，带端口精确、不带端口补裸名与 `:*`）、新环境变量 `ARENA_MCP_ALLOWED_HOSTS`（逗号/分号分隔，空白项丢弃，裸 host 自动补 `:*`）。`allowed_origins` 由同一份 Host 名单推出 `http/https` 两种 scheme；模块级 `TRANSPORT_SECURITY` 显式一份，`/mcp` 与 `/mcp/account` 两个挂载共用同一实例（`build_streamable_app()` 默认用它，测试可注入）。没有关防护或全放行的口子。
+- 配置：`app/core/config.py` 新增 `mcp_allowed_hosts`，环境变量名 `ARENA_MCP_ALLOWED_HOSTS`（`validation_alias`，与 owner 服务器热修复的 systemd drop-in 对齐）；`backend/.env.example` 补说明。**部署升级后是否要设变量**：`INTERNAL_BASE_URL` / `PUBLIC_BASE_URL` 已指向用户访问的域名/IP 时不需要；两处都空且入口是远端地址（裸 IP 部署）时设 `ARENA_MCP_ALLOWED_HOSTS=<部署 host>`。
+- 文档：`docs/deployment.md` 新增 §二·补·1（SDK 回环默认必须带端口的坑、421 是鉴权后传输层拒绝、白名单三来源、nginx `$host` 剥端口、禁止改写 Host 或全放行）；`docs/mcp-tools.md` §八 补一句指向。
+- 测试：`backend/tests/test_mcp_allowed_hosts.py` —— 用 FastAPI 按 `app.main` 的挂法复现 `POST /mcp`：`INTERNAL_BASE_URL=http://172.16.84.137` 时 Host `172.16.84.137`（代理路径，无端口）、`172.16.84.137:80`、`172.16.84.137:8000` 均**不是 421**；`evil.example.com` **仍 421**（证明防护未关）；回环裸名与 `:80` / `:8000` / `[::1]:8000` 放行；另有环境变量解析单测（带端口精确、裸域名补 `:*`、空白项、与默认值/`INTERNAL_BASE_URL` 合并去重）、`ARENA_MCP_ALLOWED_HOSTS` 经 `Settings` 读到、两个挂载共用同一 `security_settings` 实例、`enable_dns_rebinding_protection is True`。
+- 验证：见下方门禁输出（ruff / pytest / check_docs / changelog_monotonic）。
 ### ✅ 已落地：首全量同步两处硬伤（主数据分批 INSERT / 日线采集分批提交，2026-11-29）
 
 - 背景：新环境首次全量同步这条链路上有两处只在「量全」时才炸的问题——① `sync_security_master` 把全市场塞进一条 INSERT，5928 行 × 12 列 = 71,136 个绑定参数，超 asyncpg 单语句 32767 上限必抛 `InterfaceError: number of query arguments cannot exceed 32767`（增量只有几十只，所以一直没暴露）；② `CollectDailyKline.execute()` 用 `async with self._repo_scope()` 把 5928 只全包在一个事务里，批次 upsert 只是 flush，收尾才 commit —— owner 实测跑 38 分钟写了 4,158,710 行，中途库里仍是 0 行，`idle in transaction` 挂 4 小时、autovacuum 收不回死元组、RSS 持续上涨、结束时一次性刷巨量 WAL。

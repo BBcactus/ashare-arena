@@ -13,7 +13,10 @@ import json
 import os
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import urlsplit
 
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.applications import Starlette
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.agent.api import account_mcp
@@ -30,14 +33,114 @@ INTERNAL_BASE_URL = (
     or "http://127.0.0.1:8700"
 ).rstrip("/")
 
-mcp_asgi: ASGIApp = server.streamable_http_app(
-    streamable_http_path="/",
-    stateless_http=True,
-    json_response=True,
-)
-account_asgi = account_mcp.server.streamable_http_app(
-    streamable_http_path="/", stateless_http=True, json_response=True,
-)
+#: DNS-rebinding 防护永远放行的本机回环地址（不限端口）。
+LOCAL_ALLOWED_HOSTS = ("localhost", "127.0.0.1", "[::1]")
+
+
+def _split_host_entries(raw: str) -> list[str]:
+    """逗号（容忍分号与空白）拆 Host 白名单；空项直接丢掉。"""
+    return [part.strip() for part in raw.replace(";", ",").split(",") if part.strip()]
+
+
+def _has_port(entry: str) -> bool:
+    """`host:port` / `[::1]:port` / 已带 `: *` 通配的都算带端口。"""
+    if entry.endswith(":*"):
+        return True
+    return ":" in entry.rsplit("]", 1)[-1]
+
+
+def _expand_host(entry: str) -> list[str]:
+    """裸 host 同时放行「无端口」与「任意端口」两种 Host 头形式。
+
+    SDK 的匹配规则是精确字符串或 `host:*` 前缀，所以 `example.com` 不会
+    自动匹配 `example.com:8000`；部署端口不固定时要两种都给。
+    """
+    entry = entry.strip()
+    if not entry:
+        return []
+    if _has_port(entry):
+        return [entry]
+    return [entry, f"{entry}:*"]
+
+
+def _hosts_from_base_url(base_url: str) -> list[str]:
+    """从 `INTERNAL_BASE_URL` 推出 Host 白名单项（带端口就精确，不带就两种形式）。
+
+    nginx `proxy_set_header Host $host` 会把端口剥掉，`$http_host` 才保留；
+    所以裸主机名与任意端口形式都要放行，不能只写 `host:port`。
+    """
+    raw = base_url.strip()
+    if not raw:
+        return []
+    parsed = urlsplit(raw if "://" in raw else f"//{raw}")
+    if not parsed.hostname:
+        return []
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    if parsed.port is not None:
+        return [f"{host}:{parsed.port}"]
+    return _expand_host(host)
+
+
+def allowed_host_entries(allowed_hosts: str, internal_base_url: str) -> list[str]:
+    """最终 Host 白名单：SDK 回环默认 + `INTERNAL_BASE_URL` + `ARENA_MCP_ALLOWED_HOSTS`。
+
+    三处**合并**（不是替换）：`ARENA_MCP_ALLOWED_HOSTS` 只做增量，删不掉回环项。
+    """
+    entries = [item for host in LOCAL_ALLOWED_HOSTS for item in _expand_host(host)]
+    entries.extend(_hosts_from_base_url(internal_base_url))
+    for entry in _split_host_entries(allowed_hosts):
+        entries.extend(_expand_host(entry))
+    return list(dict.fromkeys(entries))
+
+
+def allowed_origin_entries(hosts: list[str]) -> list[str]:
+    """由 Host 白名单推出允许的 Origin（浏览器直连 MCP 时才会带 Origin）。"""
+    origins: list[str] = []
+    for host in hosts:
+        base = host.removesuffix(":*")
+        origins.append(f"http://{base}")
+        origins.append(f"https://{base}")
+        if host.endswith(":*"):
+            origins.append(f"http://{base}:*")
+            origins.append(f"https://{base}:*")
+    return list(dict.fromkeys(origins))
+
+
+def build_transport_security(
+    *, allowed_hosts: str | None = None, internal_base_url: str | None = None
+) -> TransportSecuritySettings:
+    """构造 MCP 传输层防护配置；防护本身保持开启（不提供关掉的口子）。
+
+    参数为 None 时读当前 settings / `INTERNAL_BASE_URL`，便于测试注入。
+    """
+    hosts_text = settings.mcp_allowed_hosts if allowed_hosts is None else allowed_hosts
+    base = INTERNAL_BASE_URL if internal_base_url is None else internal_base_url
+    hosts = allowed_host_entries(hosts_text, base)
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=hosts,
+        allowed_origins=allowed_origin_entries(hosts),
+    )
+
+
+#: `/mcp` 与 `/mcp/account` 显式共用这一份配置（两个入口必须同口径）。
+TRANSPORT_SECURITY = build_transport_security()
+
+
+def build_streamable_app(
+    mcp_server_obj: Any, *, transport_security: TransportSecuritySettings | None = None
+) -> Starlette:
+    """挂一个 Streamable HTTP MCP 应用，传输层默认用统一的 `TRANSPORT_SECURITY`。"""
+    return mcp_server_obj.streamable_http_app(
+        streamable_http_path="/",
+        stateless_http=True,
+        json_response=True,
+        transport_security=transport_security or TRANSPORT_SECURITY,
+    )
+
+
+mcp_asgi: ASGIApp = build_streamable_app(server)
+account_asgi = build_streamable_app(account_mcp.server)
 
 
 def _header(scope: Scope, name: bytes) -> str:
@@ -151,4 +254,15 @@ async def lifespan(app: Any):
         yield
 
 
-__all__ = ["McpPathMiddleware", "account_app", "app", "lifespan", "mcp_asgi"]
+__all__ = [
+    "TRANSPORT_SECURITY",
+    "McpPathMiddleware",
+    "account_app",
+    "allowed_host_entries",
+    "allowed_origin_entries",
+    "app",
+    "build_streamable_app",
+    "build_transport_security",
+    "lifespan",
+    "mcp_asgi",
+]
