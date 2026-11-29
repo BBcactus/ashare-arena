@@ -233,6 +233,9 @@ export function AgentDetailPage() {
         }
         actions={
           <>
+            <Button type="button" variant="outline" size="sm" onClick={() => setDialog("accounts")}>
+              绑定账户
+            </Button>
             <Button
               type="button"
               variant="outline"

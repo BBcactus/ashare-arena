@@ -4,7 +4,8 @@ import { useState } from "react";
 import { Bot, ChevronRight, Wallet } from "lucide-react";
 import { Link } from "react-router-dom";
 
-import { ErrorState } from "@/components/market/data-state";
+import { EmptyState, ErrorState } from "@/components/market/data-state";
+import { AccountAgentBindingDialog } from "@/components/agents/account-agent-binding-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -17,6 +18,48 @@ import { useCapitalPool } from "@/lib/capital-queries";
 import { formatAmount } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useMyAgents } from "@/lib/user-queries";
+
+function AccountRow({
+  account,
+  agentName,
+}: {
+  account: NonNullable<ReturnType<typeof useMyAccounts>["data"]>["items"][number];
+  agentName: string;
+}) {
+  const [bindingOpen, setBindingOpen] = useState(false);
+  return (
+    <Card className={cn("transition-colors hover:bg-accent/40", account.archived && "opacity-70")}>
+      <CardContent className="flex items-center gap-3">
+        <span className="rounded-md bg-muted p-2 text-muted-foreground"><Wallet className="size-4" /></span>
+        <Link to={`/me/accounts/${account.account_id}`} className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="truncate text-sm font-medium">{account.name}</span>
+            {account.archived ? <Badge variant="outline" className="text-[10px] font-normal">已归档</Badge> : null}
+            {account.bound_agent_id != null ? (
+              <Badge variant="secondary" className="text-[10px] font-normal"><Bot className="mr-1 size-3" />{agentName}</Badge>
+            ) : <Badge variant="outline" className="text-[10px] font-normal">未绑定</Badge>}
+          </div>
+          <div className="mt-1 flex flex-wrap gap-x-3 text-[11px] text-muted-foreground">
+            <span className="tabular-nums">可用 ¥{formatAmount(account.cash)}</span>
+            {account.equity != null ? <span className="tabular-nums">权益 ¥{formatAmount(account.equity)}</span> : null}
+          </div>
+        </Link>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          aria-label={`${account.bound_agent_id == null ? "绑定" : "改绑"} ${account.name} 的 agent`}
+          disabled={account.archived}
+          onClick={() => setBindingOpen(true)}
+        >
+          {account.bound_agent_id == null ? "绑定 agent" : "改绑 agent"}
+        </Button>
+        <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+      </CardContent>
+      <AccountAgentBindingDialog account={account} open={bindingOpen} onOpenChange={setBindingOpen} />
+    </Card>
+  );
+}
 
 export function AccountsPage() {
   const [includeArchived, setIncludeArchived] = useState(false);
@@ -84,66 +127,16 @@ export function AccountsPage() {
         <Card>
           <CardContent className="flex flex-col items-center gap-3 text-center">
             <Wallet className="size-6 text-muted-foreground" />
-            <p className="text-sm text-muted-foreground">账户由管理员开通</p>
+            <EmptyState
+              message="还没有账户"
+              action={<Button asChild size="sm" variant="outline"><Link to="/capital">前往资金池创建账户</Link></Button>}
+            />
           </CardContent>
         </Card>
       ) : (
         <div className="space-y-2">
           {items.map((account) => (
-            <Link
-              key={account.account_id}
-              to={`/me/accounts/${account.account_id}`}
-              className="group block"
-            >
-              <Card
-                className={cn(
-                  "transition-colors hover:bg-accent/40",
-                  account.archived && "opacity-70",
-                )}
-              >
-                <CardContent className="flex items-center gap-3">
-                  <span className="rounded-md bg-muted p-2 text-muted-foreground">
-                    <Wallet className="size-4" />
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="truncate text-sm font-medium">
-                        {account.name}
-                      </span>
-                      {account.archived ? (
-                        <Badge variant="outline" className="text-[10px] font-normal">
-                          已归档
-                        </Badge>
-                      ) : null}
-                      {account.bound_agent_id != null ? (
-                        <Badge
-                          variant="secondary"
-                          className="text-[10px] font-normal"
-                        >
-                          <Bot className="mr-1 size-3" />
-                          {agentName(account.bound_agent_id)}
-                        </Badge>
-                      ) : (
-                        <Badge variant="outline" className="text-[10px] font-normal">
-                          未绑定
-                        </Badge>
-                      )}
-                    </div>
-                    <div className="mt-1 flex flex-wrap gap-x-3 text-[11px] text-muted-foreground">
-                      <span className="tabular-nums">
-                        可用 ¥{formatAmount(account.cash)}
-                      </span>
-                      {account.equity != null ? (
-                        <span className="tabular-nums">
-                          权益 ¥{formatAmount(account.equity)}
-                        </span>
-                      ) : null}
-                    </div>
-                  </div>
-                  <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
-                </CardContent>
-              </Card>
-            </Link>
+            <AccountRow key={account.account_id} account={account} agentName={agentName(account.bound_agent_id)} />
           ))}
         </div>
       )}

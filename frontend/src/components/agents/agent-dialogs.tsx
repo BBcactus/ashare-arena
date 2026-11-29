@@ -48,6 +48,7 @@ import {
 import type { MyAccount } from "@/lib/account-types";
 import { formatAmount } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { Link } from "react-router-dom";
 
 function AccountLabel({ account }: { account: MyAccount }) {
   return (
@@ -78,8 +79,9 @@ export function AccountBindDialog({
   const busy = bind.isPending || unbind.isPending || setDefault.isPending ||
     bindings.isFetching || accounts.isFetching;
   const bound = bindings.data?.items;
+  const accountItems = accounts.data?.items ?? [];
   const boundIds = new Set(bound?.map((row) => row.account_id));
-  const candidates = accounts.data?.items.filter((account) =>
+  const candidates = accountItems.filter((account) =>
     !account.archived && account.bound_agent_id !== agent.agent_id && !boundIds.has(account.account_id)
   );
 
@@ -132,7 +134,23 @@ export function AccountBindDialog({
             </section>
             <section className="space-y-2">
               <h3 className="text-sm font-medium">可绑定账户</h3>
-              {candidates.length === 0 && <EmptyState message="没有可绑定的账户" />}
+              {candidates.length === 0 && accountItems.filter((account) => !account.archived).length === 0 ? (
+                <EmptyState
+                  message="还没有账户"
+                  action={<Button asChild variant="outline" size="sm"><Link to="/capital">前往资金池创建账户</Link></Button>}
+                />
+              ) : null}
+              {candidates.length === 0 && bound.length === 0 && accountItems.some((account) =>
+                !account.archived && account.bound_agent_id != null && account.bound_agent_id !== agent.agent_id
+              ) ? (
+                <EmptyState
+                  message="所有账户已被其他 agent 绑定，可先在账户页解绑或新建账户"
+                  action={<Button asChild variant="outline" size="sm"><Link to="/me/accounts">前往账户页</Link></Button>}
+                />
+              ) : null}
+              {candidates.length === 0 && accountItems.some((account) =>
+                !account.archived && (account.bound_agent_id == null || account.bound_agent_id === agent.agent_id)
+              ) ? <EmptyState message="没有可绑定的账户" /> : null}
               {candidates.map((account) => {
                 const occupied = account.bound_agent_id != null && account.bound_agent_id !== agent.agent_id;
                 return (
