@@ -33,9 +33,19 @@ class FakeClient:
         self.done_token_used = 0
         self.session_id = ""
         self.session_writes: list[str] = []
+        #: turn 事件流（batch_id, event）：断言 partial / done / error 用
+        self.batches: list[tuple[str, dict]] = []
 
     async def turn_state(self, batch_id: str) -> dict[str, bool]:
         return {"cancelled": False, "finished": False}
+
+    async def turn_events(self, batch_id: str, events: list[dict]) -> dict:
+        for event in events:
+            self.batches.append((batch_id, event))
+        return {"count": len(events)}
+
+    def kinds(self) -> list[str]:
+        return [event["kind"] for _, event in self.batches]
 
     async def start_message(self, content: str) -> None:
         return None
@@ -338,14 +348,115 @@ async def test_heartbeat_reports_live_tokens(tmp_path: Path, monkeypatch) -> Non
         listener._active_tokens.pop(55, None)
 
 
-async def test_chat_timeout_is_still_blocked_and_never_resumes(
+def test_no_separate_chat_timeout_default() -> None:
+    """对话轮不许再有独立超时默认值（owner 2026-11-30 删掉的 240s 一刀切）。
+
+    曾经 `runner.CHAT_RUN_TIMEOUT_SECONDS`（env `ARENA_CHAT_RUN_TIMEOUT`，默认 240）只在
+    `human:*` 轮生效，把平台按角色下发的 900s/3600s 压回 240s，长任务跑到 247s 被杀。
+    这里钉住「那个常量不存在」，回归时会直接红。
+    """
+    from app.agent.listener import runner
+
+    assert not hasattr(runner, "CHAT_RUN_TIMEOUT_SECONDS")
+    assert not hasattr(daemon_mod, "CHAT_RUN_TIMEOUT_SECONDS")
+
+
+def test_claim_timeout_source_is_reported() -> None:
+    """超时值只有一个来源链：平台字段优先，缺/脏值才回落 `--run-timeout`。"""
+    assert daemon_mod.claim_timeout_of({"run_timeout_seconds": 1200}, 900) == (
+        1200.0,
+        "platform:run_timeout_seconds",
+    )
+    assert daemon_mod.claim_timeout_of({}, 900) == (900.0, "config:--run-timeout")
+    for dirty in ("abc", 0, -1, None):
+        timeout, source = daemon_mod.claim_timeout_of({"run_timeout_seconds": dirty}, 900)
+        assert timeout == 900.0
+        assert source.startswith("config:--run-timeout")
+
+
+async def _patch_chat_context(monkeypatch, listener) -> None:
+    """把上下文换成 `origin=human:*`（对话轮）。"""
+
+    async def chat_context(item: dict[str, Any]):
+        return (
+            _ctx(origin="human:directive", access="full"),
+            EventDelta(window=2, new=2, since_last_wake=True),
+            "rk:chat-test",
+        )
+
+    monkeypatch.setattr(listener, "_context", chat_context)
+
+
+async def test_chat_timeout_uses_the_same_timeout_and_resumes(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """对话轮不进这套语义：240s 超时就是失败（owner 在等回话），不续跑、不留断点。"""
+    """对话轮与唤醒轮同源：拿平台档位的 1200s，超时后照样带断点续跑一次。"""
+    timeouts: list[float] = []
     calls: list[str | None] = []
 
-    async def fake_run(preset, prompt, *, timeout=0, command=None, **kwargs):
-        calls.append(command)
+    async def fake_run(preset, prompt, *, timeout=0, command=None, on_line=None, **kwargs):
+        timeouts.append(timeout)
+        resumed = bool(command) and "--resume" in command
+        calls.append(command[command.index("--resume") + 1] if resumed else None)
+        if len(calls) == 1:
+            return RunResult(
+                exit_code=-9,
+                stdout="",
+                stderr="",
+                duration_s=timeout,
+                timed_out=True,
+                session_id="cli-s1",
+            )
+        return RunResult(exit_code=0, stdout="续跑完成", stderr="", duration_s=30.0, session_id="cli-s1")
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+    listener = _listener(tmp_path)
+    await _patch_chat_context(monkeypatch, listener)
+
+    await listener._run_session(
+        {
+            "session_id": "wake:130",
+            "agent_id": AGENT_7,
+            "event_payload": {},
+            "run_timeout_seconds": 1200,  # 平台按角色下发；对话轮不再压回 240s
+            "resume_limit": 1,
+        }
+    )
+
+    assert timeouts == [1200, 1200]  # 两段都用平台档位，不是 240
+    assert calls == [None, "cli-s1"]  # 第二次带 --resume 接着断点跑
+    assert listener.client.done_outcome == "acted"
+    assert "续跑 1 次" in listener.client.done_summary
+    assert daemon_mod.read_checkpoint(_run_dir(tmp_path, "wake:130")) == {}
+
+
+async def test_chat_timeout_falls_back_to_config_timeout(tmp_path: Path, monkeypatch) -> None:
+    """平台没下发时对话轮回落 `--run-timeout`（仍是同一个配置，不是第二套 env）。"""
+    timeouts: list[float] = []
+
+    async def fake_run(preset, prompt, *, timeout=0, **kwargs):
+        timeouts.append(timeout)
+        return RunResult(exit_code=-9, stdout="", stderr="", duration_s=timeout, timed_out=True)
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+    listener = _listener(tmp_path)
+    listener.config.run_timeout = 777.0
+    await _patch_chat_context(monkeypatch, listener)
+
+    await listener._run_session(
+        {"session_id": "wake:131", "agent_id": AGENT_7, "event_payload": {}}
+    )
+
+    assert timeouts == [777]
+
+
+async def test_chat_timeout_persists_partial_output(tmp_path: Path, monkeypatch) -> None:
+    """超时不再整段丢弃：已产出的正文按 `done` + partial 落库（带中断标记）。"""
+    produced = "半截复盘：涨停池 28 只，主线在算力"
+
+    async def fake_run(preset, prompt, *, timeout=0, on_line=None, **kwargs):
+        if on_line is not None:
+            await on_line(produced)
         return RunResult(
             exit_code=-9,
             stdout="",
@@ -357,26 +468,58 @@ async def test_chat_timeout_is_still_blocked_and_never_resumes(
 
     monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
     listener = _listener(tmp_path)
-
-    async def chat_context(item: dict[str, Any]):
-        return (
-            _ctx(origin="human:directive", access="full"),
-            EventDelta(window=2, new=2, since_last_wake=True),
-            "rk:chat-test",
-        )
-
-    monkeypatch.setattr(listener, "_context", chat_context)
+    await _patch_chat_context(monkeypatch, listener)
 
     await listener._run_session(
         {
-            "session_id": "wake:130",
+            "session_id": "wake:132",
             "agent_id": AGENT_7,
+            "batch_id": "turn-c1",
             "event_payload": {},
-            "run_timeout_seconds": 3600,  # 研究角色也会被对话超时压回 240s
-            "resume_limit": 1,
+            "run_timeout_seconds": 1200,
+            "resume_limit": 0,  # 没有续跑额度：这一轮到此为止
         }
     )
 
-    assert len(calls) == 1  # 没有续跑
-    assert listener.client.done_outcome == "blocked"  # 不是 partial
-    assert daemon_mod.read_checkpoint(_run_dir(tmp_path, "wake:130")) == {}
+    kinds = listener.client.kinds()
+    assert "error" not in kinds  # 不是 blocked 全丢
+    assert kinds[-1] == "done"
+    payload = listener.client.batches[-1][1]["payload"]
+    assert payload["text"] == produced
+    assert payload["partial"] is True
+    assert payload["timed_out"] is True
+    assert listener.client.done_outcome == "partial"
+    checkpoint = daemon_mod.read_checkpoint(_run_dir(tmp_path, "wake:132"))
+    assert checkpoint["resumes"] == 0
+    assert checkpoint["tail"]
+
+
+async def test_chat_timeout_without_output_still_reports_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """一条正文都没吐（真挂住）时仍落 `error`：前端要有可重试的原因。"""
+
+    async def fake_run(preset, prompt, *, timeout=0, **kwargs):
+        return RunResult(exit_code=-9, stdout="", stderr="", duration_s=timeout, timed_out=True)
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+    listener = _listener(tmp_path)
+    await _patch_chat_context(monkeypatch, listener)
+
+    await listener._run_session(
+        {
+            "session_id": "wake:133",
+            "agent_id": AGENT_7,
+            "batch_id": "turn-c2",
+            "event_payload": {},
+            "run_timeout_seconds": 1200,
+            "resume_limit": 0,
+        }
+    )
+
+    kinds = listener.client.kinds()
+    assert kinds[-1] == "error"
+    payload = listener.client.batches[-1][1]["payload"]
+    assert payload["timed_out"] is True
+    assert "1200s" in payload["message"]
+    assert listener.client.done_outcome == "partial"

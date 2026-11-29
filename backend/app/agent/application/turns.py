@@ -194,8 +194,11 @@ class AppendTurnEvents:
                     "turn.empty agent=%s batch=%s 空正文不物化消息", agent_id, batch_id
                 )
             else:
+                # 超时中断标记：单聊物化与群聊回灌写同一份（`partial` / `timed_out`），
+                # 刷新/换端后前端据此展示「已完成的部分 + 被中断」（owner 2026-11-30）。
+                marks = _interruption_marks(done_payload)
                 room_message, room_id = await self._append_room_reply(
-                    agent_id=agent_id, batch_id=batch_id, text=text
+                    agent_id=agent_id, batch_id=batch_id, text=text, marks=marks
                 )
                 if room_message is not None:
                     # 群聊轮：回复只落房间，绝不写进单聊（否则用户在单聊里会看到群里的回答）
@@ -205,10 +208,16 @@ class AppendTurnEvents:
                         "room_id": room_id,
                         "content": room_message["content"],
                         "blocks": [],
+                        "meta": room_message.get("meta") or {},
                         "created_at": room_message.get("created_at"),
+                        **marks,
                     }
                 else:
                     meta: dict = {"batch_id": batch_id, "streaming": False, "done": True}
+                    # 跑到档位超时被中断：正文是「已产出的部分」，不是完整回复。标记落
+                    # 在消息 meta 上（`partial` 与 `timed_out`），刷新/换端后前端据此
+                    # 展示「部分完成 + 被中断」，不再当成正常收尾（owner 2026-11-30）。
+                    meta.update(marks)
                     # 离线队列合并：这一轮回答的是哪几条用户消息带来的几个 batch
                     # （回复只物化在最新 batch 上，原始 batch 记在 meta 里可追溯）
                     merged_batch_ids = done_payload.get("merged_batch_ids")
@@ -234,6 +243,7 @@ class AppendTurnEvents:
                         "content": row.content,
                         "blocks": blocks,
                         "created_at": to_beijing_iso(row.created_at) if row.created_at else None,
+                        **marks,
                     }
 
         return {
@@ -303,11 +313,12 @@ class AppendTurnEvents:
         return [*events[:terminal_index], *fallbacks, *events[terminal_index:]]
 
     async def _append_room_reply(
-        self, *, agent_id: UUID, batch_id: str, text: str
+        self, *, agent_id: UUID, batch_id: str, text: str, marks: dict | None = None
     ) -> tuple[dict | None, int | None]:
         """群聊轮：把回复写回 batch 指定的房间；不是群聊轮或房间已不可写则返回 `(None, None)`。
 
         房间被解散 / agent 被移出成员时退回单聊物化——回复不能凭空丢掉。
+        `marks` 是超时中断标记（`partial` / `timed_out`），与单聊物化写同一份 meta。
         """
         parsed = parse_room_batch_id(batch_id)
         if not text or parsed is None or self.rooms is None:
@@ -321,6 +332,7 @@ class AppendTurnEvents:
             agent_id=agent_id,
             content=text,
             batch_id=batch_id,
+            meta=marks,
         )
         return fact["message"], room_id
 
@@ -497,6 +509,19 @@ class SetCliSession:
                 ),
             )
         return {"cli": cli, "session_id": session_id}
+
+
+def _interruption_marks(done_payload: dict) -> dict:
+    """超时中断标记：单聊物化与群聊回灌共用同一份，别让两条落库路径漂。
+
+    值只取 `True`（缺键 = 正常收尾），前端按 `meta.partial` 标「部分完成」。
+    """
+    marks: dict = {}
+    if done_payload.get("partial"):
+        marks["partial"] = True
+    if done_payload.get("timed_out"):
+        marks["timed_out"] = True
+    return marks
 
 
 def _collect_blocks(events) -> list[dict]:

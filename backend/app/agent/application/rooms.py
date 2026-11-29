@@ -793,6 +793,7 @@ class AppendRoomAgentReply:
         agent_id: UUID,
         content: str,
         batch_id: str | None = None,
+        meta: dict | None = None,
     ) -> dict:
         text = (content or "").strip()
         if not text:
@@ -820,6 +821,8 @@ class AppendRoomAgentReply:
             sender_id=agent_id,
             content=text,
             batch_id=batch_id,
+            # 超时中断标记（`partial` / `timed_out`）与单聊同源，写进消息 meta 供前端标注
+            meta=meta,
             dedupe_key=dedupe_key,
         )
         await self.repo.touch_room(

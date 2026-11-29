@@ -35,6 +35,17 @@ code_anchor: []
 - 文档：`docs/design/agent-concurrency.md` 新建，`docs/README.md` 领域索引登记一行。
 - 验证：`python scripts/check_docs.py` → 0 error 0 warning；`(cd backend && python -m scripts.check_changelog_monotonic)` → 通过（纯新增段落，原有段落一段不少）。
 
+### ✅ 已落地：对话轮与唤醒轮统一超时、超时产出按 partial 落库（2026-11-30）
+
+- 现象（owner 实测）：`wake:3` 对话轮（`origin=human`）first_delta 16s 就有输出，跑满 **247s** 被杀，`outcome=blocked`，产出没落库 → 前端「输出一半断了 / 没有输出」；同期 `wake:5` 70s 正常收尾。
+- 根因两处：① `backend/app/agent/listener/runner.py:50` 的 `CHAT_RUN_TIMEOUT_SECONDS`（env `ARENA_CHAT_RUN_TIMEOUT`，默认 **240**）只在 `human:*` 轮生效（`daemon.py:1704-1708`），把平台按角色下发的 900s/3600s 压回 240s，两个超时源不一致；② 超时分支走 `writer.error`，服务端只物化 `done`（`agent/application/turns.py`），已产出正文整段丢弃。
+- 修法：删掉 `CHAT_RUN_TIMEOUT_SECONDS` 与其 env，对话轮与唤醒轮同用 `claim_tier` 的 `run_timeout_seconds`（缺省回落 `--run-timeout`）。新增 `daemon.claim_timeout_of(item, fallback)` 返回 `(秒, 来源)`，`claim_tier` 复用它，来源字符串 `platform:run_timeout_seconds` / `config:--run-timeout`（脏值 / <=0 带括号原因）。续跑条件去掉 `not ctx.origin.startswith("human")`——对话轮超时同样带断点续跑（额度仍受角色 `resume_limit` 与 `MAX_TIMEOUT_RESUMES` 约束）。`partial` 改为 `result.timed_out and not result.cancelled`。
+- 超时终止时若这一轮吐过正文：改发 `done` + `partial=True/timed_out=True`（不再 `error`），服务端照常物化气泡，`meta` 记 `partial` / `timed_out`；一条正文都没有才仍发 `error`（前端可重试）。群聊轮与单聊**同一条落库路径**：`_interruption_marks()` 生成的标记同时写进单聊 `ensure_chat_message(meta=…)` 与 `_append_room_reply(…, marks=…)` → `AppendRoomAgentReply(meta=…)` → `chat_room_message.meta`，返回的 `message` 也带 `partial` / `timed_out`（`tests/test_room_turn_routing.py` 两条：群聊超时写标记、正常收尾不写）。
+- 可观测：每轮 `turn.timeout session=… origin=… run_timeout=…s source=… resume_budget=…`；续跑 `CLI 超时（…s，来源=…），对话轮/唤醒轮：带断点续跑第 N 次`；终止 `CLI 超时（…s，来源=…）：…终止，不再续跑（已续 a/b 次…）`；部分落库 `turn.partial session=… chars=…`。
+- 测试：`backend/tests/test_listener_run_profile.py`——替换旧的「对话轮 240s 必 blocked」用例，新增 `test_no_separate_chat_timeout_default`、`test_claim_timeout_source_is_reported`、`test_chat_timeout_uses_the_same_timeout_and_resumes`（对话轮 `run_timeout_seconds=1200` → 两段都是 1200s、第二次带 `--resume cli-s1`、`acted` + 摘要「续跑 1 次」）、`test_chat_timeout_falls_back_to_config_timeout`（无平台字段 → `--run-timeout` 777）、`test_chat_timeout_persists_partial_output`（最后一事件是 `done`、payload `partial/timed_out`、正文完整、`wake.done` outcome=`partial`、断点 `resumes=0` 且有 `tail`）、`test_chat_timeout_without_output_still_reports_error`。`backend/tests/test_turn_stream.py` 新增 partial / 非 partial 两条 meta 断言。
+- 验证（真实退出码）：`ruff check app tests` → EXIT=0；`ruff check scripts` → EXIT=0；一次性 WSL PG16（`/tmp/arena_verify_pg`，`initdb --locale=C -E UTF8`，端口 **55433**——55432 被另一会话的 `/tmp/pg_cal` 占用）`alembic upgrade head` 后 `pytest tests -q` → **3785 passed, 39 skipped**（不带 `ARENA_TEST_ALLOW_EMPTY_DB=1` 时 27 failed，全部是空库缺行情种子的 `env_data` 用例，与本次改动无关）；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → EXIT=0。
+- 前端未改：`done.partial` 目前没有展示（`frontend/src/lib/turn-events.ts` 只读 `payload.text`），气泡刷新后是正常回复；要标「部分完成」读消息 `meta.partial` 即可，另开一片。
+
 ### ✅ 已落地：agent 详情页管理账户绑定（item 302，2026-11-30）
 
 - 在齿轮抽屉的引擎绑定按钮下新增「管理账户绑定」。弹窗展示账户名称、可用资金和默认标记，支持绑定、设为默认以及二次确认解绑。
