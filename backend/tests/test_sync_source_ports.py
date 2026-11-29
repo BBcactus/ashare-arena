@@ -243,6 +243,10 @@ class _DailyRepo:
         self._codes = codes
         self._latest = latest or {}
         self.written: list[Kline] = []
+        self.commits = 0
+
+    async def commit(self) -> None:
+        self.commits += 1
 
     async def active_security_codes(self) -> list[str]:
         return list(self._codes)

@@ -103,6 +103,9 @@ def _escape_like(value: str) -> str:
 
 # asyncpg 单条语句最多 32767 个参数（index_kline 10 列 → 3000 行就爆），按 1000 行分批
 _CHUNK = 1000
+# 单条语句的绑定参数预算：硬上限是 32767，留 2767 个余量按 30000 算，
+# 多列宽表（如 Securities 12 列）按「列数 × 行数」反推每块行数，不靠 _CHUNK 的默认值。
+_MAX_BIND_PARAMS = 30000
 
 # 封单快照 upsert 时要刷新的列（主键 trade_date+slot+code 不动）
 _SEAL_UPDATE_COLUMNS = (
@@ -2976,13 +2979,20 @@ class SqlSyncRepository:
         if inserts:
             # 冲突即忽略：另一个进程可能刚插了同一只票。那种情况下本轮不改它（不覆盖别人的值），
             # 上市日/股本留给下一轮增量按「只补空」补齐。
-            returned = await self._session.scalars(
-                insert(securities)
-                .values(inserts)
-                .on_conflict_do_nothing(index_elements=[securities.c.code])
-                .returning(securities.c.code)
-            )
-            done = set(returned.all())
+            #
+            # 必须分批：首次全量同步是 ~5900 行 × 12 列 = 7 万+ 个绑定参数，一次塞进
+            # asyncpg 会炸 `InterfaceError: number of query arguments cannot exceed 32767`
+            # （增量只有几十只，所以以前侥幸没炸）。每块行数按列数反推，不依赖 _CHUNK 默认值。
+            rows_per_chunk = max(1, _MAX_BIND_PARAMS // len(inserts[0]))
+            done: set[str] = set()
+            for chunk in _chunks(inserts, size=rows_per_chunk):
+                returned = await self._session.scalars(
+                    insert(securities)
+                    .values(chunk)
+                    .on_conflict_do_nothing(index_elements=[securities.c.code])
+                    .returning(securities.c.code)
+                )
+                done.update(returned.all())
             inserted = tuple(
                 (code, listed) for code, listed in inserted_by_code.items() if code in done
             )
