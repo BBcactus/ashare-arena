@@ -96,6 +96,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [wake-cost-and-dynamic-prompt](design/wake-cost-and-dynamic-prompt.md) | 唤醒成本与动态 prompt（draft 定稿）：2.6 万固定地板 / 缓存折扣与 500 次成本模型 / prompt 三层与角色组装 / lite 静默轮 / 批量投递 / S1–S6 |
 | [wake-quote-stream](design/wake-quote-stream.md) | 唤醒行情流与轨迹（draft 调研）：复用 events SSE 推 `event: quote` / 3 秒 × 敞口子集 + 30 秒 × 关注面全量 / listener ring buffer 与 `quote/` 目录 / 与 A 快照的「快照 vs 胶片」划界 / 推送≠唤醒 |
 | [event-catalog-audit](design/event-catalog-audit.md) | 事件目录审计（draft 调研）：58 事件查死事件（9 个无 producer）/ 4 个 append 无派发 / 合并候选 / P0 收紧到 7 个 / 11 处契约面 / 6 片落地 |
+| [market-indexes](design/market-indexes.md) | 行情页全量指数（draft 盘点）：现有 6+10 日线 / 参考图品类缺口与东财 secid / 分时可行性 / `/indexes`·日线·分时三接口 / 不新增数据源边界 |
 | [agent-memory](agent-memory.md) | 记忆三层 / 四张记忆表 / 换机器·换 CLI·换 agent 的丢失边界 |
 | [agent-listener](agent-listener.md) | 常驻 daemon / SSE / 本机唤起 / 权限分级 / 安装器五项体检 / ACP adapter 与传输降级（§13.8） |
 | [cost-budget](cost-budget.md) | token 计量口径 / 三级硬闸（单 run·单 agent 日·单 room 日）/ 成本视图 |

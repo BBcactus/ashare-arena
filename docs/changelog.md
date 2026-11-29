@@ -11,6 +11,13 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：行情页全量指数盘点与接口方案（`docs/design/market-indexes.md`，item 310，2026-11-30）
+
+- 只读盘点（不改代码、不写库、不补采）：库里只有 6 个 A 股指数日线（`index_kline` 29,610 行）和 10 个外盘/商品/汇率日线（`overseas_kline` 5,422 行）；`kline_minute` 仅覆盖 1,178 只个股的 5 分钟线，没有指数分钟数据；`index_meta` 的 6 行是建表种子，`upsert_index_meta` 无调用者。
+- 差距与可行性：参考图里的上证50/中证500/中证1000/中证A500/创业板50/深证100/中小100、恒生科技/国企/中国互联网30/恒生医疗/港股创新药、台湾加权、离岸人民币、A50期指/纳指期货/布伦特原油在东财 `push2his` 都有日线（逐条实测 secid），现有 `get_overseas_kline` / `get_index_kline_all` 无需新增外部数据源；国内指数 1 分钟分时上游只回最近一个交易日，历史分时要新建 `index_minute`。
+- 文档：`docs/design/market-indexes.md` 新建，`docs/README.md` 领域索引登记一行；给出「目录常量收敛 6 处硬编码 + `/market/indexes`、扩展日线、指数分时」三个接口与 A0–A4 切片估时。
+- 验证：`python scripts/check_docs.py` → 0 error 0 warning；`(cd backend && python -m scripts.check_changelog_monotonic)` → 通过（纯新增段落）。
+
 ### ✅ 已落地：对话与唤醒并发架构设计文档（`docs/design/agent-concurrency.md`，item 306，2026-11-30）
 
 - 调研（不改代码）：listener 现为单进程串行 `claim(limit=1)` → 跑完 → 再 claim（`backend/app/agent/listener/daemon.py:765-810`），对话轮与后台唤醒轮互相排队；ACP 会话按 CLI 名单键复用（`session_reuse.py:75-77`），一条线重建/轮换会断另一条线；记忆每轮同步本地文件（`daemon.py:823`/`:838`），并发会丢更新；回复落库服务端已按 batch_id 原子分配序号（`backend/app/agent/infrastructure/sql_repository.py:1397-1409`），但 daemon 侧另有 `room_id` 兜底（`daemon.py:2085-2089`）形成两套路由。
