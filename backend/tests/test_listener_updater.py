@@ -156,7 +156,7 @@ async def test_busy_listener_defers_update(monkeypatch, tmp_path):
     listener = _listener(tmp_path)
     client = _FakeUpdateClient(_make_zip())
     listener.client = client  # type: ignore[assignment]
-    listener._busy = True
+    listener._active_runs[1] = 0.0  # 有一轮在跑
 
     await listener._maybe_auto_update({"latest_version": "9.9.9"})
 

@@ -112,6 +112,15 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig | list[ListenerC
             "改角色档位不用重装本机"
         ),
     )
+    parser.add_argument(
+        "--max-concurrent-runs",
+        type=int,
+        default=None,
+        help=(
+            "同时执行的唤醒轮上限（默认 1 = 严格串行，与改造前等价；"
+            "不填读 ARENA_MAX_CONCURRENT_RUNS）。阶段 1 只落配置，阶段 2 才真正并发"
+        ),
+    )
     parser.add_argument("--no-sse", action="store_true", help="只用轮询，不开长连接")
     parser.add_argument("--once", action="store_true", help="跑完一批就退出（自测/手跑）")
     parser.add_argument(
@@ -157,8 +166,16 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig | list[ListenerC
 
     keys = _resolve_keys(args)
     skill_sync, skill_hours, skills_dir = _skill_sync_settings(args)
+    max_concurrent_runs = _max_concurrent_runs(args)
     if len(keys) > 1:
-        return _multi_configs(args, keys, skill_sync=skill_sync, skill_hours=skill_hours, skills_dir=skills_dir)
+        return _multi_configs(
+            args,
+            keys,
+            skill_sync=skill_sync,
+            skill_hours=skill_hours,
+            skills_dir=skills_dir,
+            max_concurrent_runs=max_concurrent_runs,
+        )
     return ListenerConfig(
         base_url=args.base_url,
         api_key=keys[0],
@@ -177,7 +194,19 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig | list[ListenerC
         skill_sync=skill_sync,
         skill_sync_hours=skill_hours,
         skills_dir=skills_dir,
+        max_concurrent_runs=max_concurrent_runs,
     )
+
+
+def _max_concurrent_runs(args: argparse.Namespace) -> int:
+    """参数 > `ARENA_MAX_CONCURRENT_RUNS` > 1。下限 1：0/负数会把唤醒永久堵死。"""
+    raw = args.max_concurrent_runs
+    if raw is None:
+        raw = os.environ.get("ARENA_MAX_CONCURRENT_RUNS", "1")
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError) as exc:
+        raise SystemExit(f"max_concurrent_runs 不是整数：{raw!r}") from exc
 
 
 def _read_key_file(raw: str) -> str:
@@ -211,6 +240,7 @@ def _multi_configs(
     skill_sync: bool,
     skill_hours: float,
     skills_dir: Path,
+    max_concurrent_runs: int,
 ) -> list[ListenerConfig]:
     """一个进程服务多个 agent：每个 apikey 一份配置，各自独立工作目录与单实例锁。"""
     base = Path(args.workdir).expanduser()
@@ -234,6 +264,7 @@ def _multi_configs(
             skill_sync=skill_sync,
             skill_sync_hours=skill_hours,
             skills_dir=skills_dir,
+            max_concurrent_runs=max_concurrent_runs,
         )
         for key in keys
     ]

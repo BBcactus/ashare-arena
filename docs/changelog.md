@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：并发阶段 1 —— 记忆读写加锁 + 多 run 状态底座（`docs/design/agent-concurrency.md` 阶段 1，item 309，2026-11-30）
+
+- 目标：只换地基、不改并发行为——默认上限 1，跑起来与改造前严格等价；阶段 2 的 TaskGroup 才有地方落。
+- 记忆锁：`Listener._memory_lock`（`asyncio.Lock`，`daemon.py:534`）整段包住 `_memory_index`（`daemon.py:872-891`）与 `_flush_memory`（`daemon.py:893-910`）。锁范围覆盖「读 `.arena-meta.json` → 网络下发/逐文件上传 → 写回 meta」整条读-改-写链，不只是写一次；`_memory_index` 里的 `build_memory_index` 也留在锁内，避免读到另一轮上传的中间态。根因：`upload_to_server` 在 `load_meta` 与 `save_meta` 之间 `await client.upload_memory_file`（`memory_files.py:369/394/425`），两轮各读到同一版本再各写回，后写覆盖先写；`_write_atomic` 的 `os.replace` 只防写半截，不防丢版本。
+- 多 run 状态底座：`_active_runs: dict[int, float]` / `_active_tokens: dict[int, int]` 保持按 `run_id` 键控，登记/摘除收口到 `Listener._begin_run`（`daemon.py:837`）/ `_end_run`（`daemon.py:854`）；`_busy` 从单 bool 改成只读 property `bool(self._active_runs)`（`daemon.py:734`），自更新闸语义不变。并发上限配置项 `ListenerConfig.max_concurrent_runs: int = 1`（`daemon.py:295`，env `ARENA_MAX_CONCURRENT_RUNS`，CLI `--max-concurrent-runs`，`__main__.py:201` 收敛下限 1）；阶段 1 的 `_drain` 仍固定 `claim(limit=1)` 逐条 await，超限只 warning 不拦（已认领的 run 没心跳会被判死重投，比多跑一轮更糟）。
+- 不改：`claim(limit=1)` 批大小、ACP session 键、回复路由、`wake_done` 语义；无迁移、无新表。
+- 用例（`backend/tests/test_listener_concurrency.py`，7 passed）：①`test_memory_lock_keeps_updates_from_both_turns`——上传卡在网络等待时并发下发，两轮的 `memory/a.md` 与 `SOUL.md` 版本记录都保留；对照 `test_memory_race_reproduces_without_lock` 把锁换成空壳，同一时序下 `SOUL.md` 被旧 meta 覆盖（旧代码丢更新的实证）。②`test_default_limit_one_keeps_drain_serial`——默认上限 1 时 `peak == 1`、`_active_runs` 永远只有当前 run、claim 序列 `[1,1,1,1]`；`test_limit_is_clamped_to_at_least_one` 覆盖 0/负数收敛。③`test_limit_above_one_holds_multiple_runs`——上限 2 时容器同时持有 run 11/22，`_heartbeat_args()` 报 `([11, 22], {11: 120, 22: 340})`，逐个摘除互不影响；`test_max_concurrent_runs_from_env_and_cli` / `test_max_concurrent_runs_rejects_non_integer` 覆盖配置接线。
+- 验证（真实退出码）：`ruff check app tests` → 0；`ruff check scripts` → 0；一次性 WSL PG16（`/tmp/arena_phase1_pg`，`initdb --locale=C -E UTF8`，端口 **55441**）`alembic upgrade head` 后 `pytest tests -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1`）→ **3798 passed, 39 skipped**，EXIT=0；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → EXIT=0。
+- 文档：`docs/design/agent-concurrency.md` 阶段 1 补「已落地」状态；阶段 2 的 `max_concurrent_runs` 说明改为「阶段 1 已接入配置与状态底座」。
+
 ### ✅ 已落地：行情页全量指数盘点与接口方案（`docs/design/market-indexes.md`，item 310，2026-11-30）
 
 - 只读盘点（不改代码、不写库、不补采）：库里只有 6 个 A 股指数日线（`index_kline` 29,610 行）和 10 个外盘/商品/汇率日线（`overseas_kline` 5,422 行）；`kline_minute` 仅覆盖 1,178 只个股的 5 分钟线，没有指数分钟数据；`index_meta` 的 6 行是建表种子，`upsert_index_meta` 无调用者。
