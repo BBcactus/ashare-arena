@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
+from uuid import UUID
 
 from app.agent.domain.ports import AgentRepositoryPort
 from app.shared.events.domain.models import EventRecord, RunRecord
@@ -212,7 +213,7 @@ def _normalize_category(category: str | None) -> str:
 async def _collect_activity(
     agents: AgentRepositoryPort,
     events: EventStorePort,
-    agent_id: int,
+    agent_id: UUID,
     limit: int,
     wanted: str,
 ) -> list[dict[str, Any]]:
@@ -311,7 +312,7 @@ class GetActivity:
     events: EventStorePort
 
     async def execute(
-        self, agent_id: int, limit: int = 50, category: str | None = None
+        self, agent_id: UUID, limit: int = 50, category: str | None = None
     ) -> ToolResult:
         limit = max(1, min(limit, MAX_ACTIVITY_ITEMS))
         wanted = _normalize_category(category)
@@ -349,7 +350,7 @@ class ListMyActivity:
         self,
         *,
         agents: Sequence[tuple[int, str]],
-        agent_id: int | None = None,
+        agent_id: UUID | None = None,
         page: int = 1,
         page_size: int = 50,
         category: str | None = None,

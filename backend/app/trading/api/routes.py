@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
@@ -12,7 +13,11 @@ from app.identity.domain.models import AgentIdentity
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.domain.models import AccessLevel
-from app.shared.events.infrastructure.access import SESSION_HEADER, access_of_session, batch_order_key_required
+from app.shared.events.infrastructure.access import (
+    SESSION_HEADER,
+    access_of_session,
+    batch_order_key_required,
+)
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.query import reject_unknown_query_params
@@ -81,14 +86,14 @@ class PlaceOrderBody(BaseModel):
     qty: int = Field(..., gt=0, description="申报数量（股）")
     reason: str = Field("", max_length=500, description="下单理由（审计用）")
     idempotency_key: str | None = Field(None, max_length=80)
-    account_id: int | None = Field(None, ge=1, description="绑定的账户 id（不传走默认绑定）")
+    account_id: UUID | None = Field(None, description="绑定的账户 id（不传走默认绑定）")
     confirmed: bool = Field(False, description="L1 半自动档的显式确认")
 
 
 class CancelOrderBody(BaseModel):
     reason: str = Field("", max_length=200)
-    account_id: int | None = Field(
-        None, ge=1, description="账户 id（多账户时显式指定；不传走默认户）"
+    account_id: UUID | None = Field(
+        None, description="账户 id（多账户时显式指定；不传走默认户）"
     )
 
 
@@ -96,7 +101,7 @@ class CancelOrderBody(BaseModel):
 async def get_account(
     request: Request,
     identity: AgentIdentityDep,
-    account_id: Annotated[int | None, Query(ge=1, description="指定账户；不传走默认绑定")] = None,
+    account_id: Annotated[UUID | None, Query(description="指定账户；不传走默认绑定")] = None,
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -137,7 +142,7 @@ async def list_accounts(
 async def list_positions(
     request: Request,
     identity: AgentIdentityDep,
-    account_id: Annotated[int | None, Query(ge=1, description="指定账户；不传走默认绑定")] = None,
+    account_id: Annotated[UUID | None, Query(description="指定账户；不传走默认绑定")] = None,
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -160,7 +165,7 @@ async def list_orders(
         list[str] | None, Query(description="submitted/partial/filled/cancelled/expired")
     ] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
-    account_id: Annotated[int | None, Query(ge=1, description="指定账户；不传走默认绑定")] = None,
+    account_id: Annotated[UUID | None, Query(description="指定账户；不传走默认绑定")] = None,
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -181,7 +186,7 @@ async def list_trades(
     request: Request,
     identity: AgentIdentityDep,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
-    account_id: Annotated[int | None, Query(ge=1, description="指定账户；不传走默认绑定")] = None,
+    account_id: Annotated[UUID | None, Query(description="指定账户；不传走默认绑定")] = None,
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -201,7 +206,7 @@ async def list_ledger(
     request: Request,
     identity: AgentIdentityDep,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
-    account_id: Annotated[int | None, Query(ge=1, description="指定账户；不传走默认绑定")] = None,
+    account_id: Annotated[UUID | None, Query(description="指定账户；不传走默认绑定")] = None,
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -221,7 +226,7 @@ async def get_order(
     request: Request,
     order_id: int,
     identity: AgentIdentityDep,
-    account_id: Annotated[int | None, Query(ge=1, description="指定账户；不传走默认户")] = None,
+    account_id: Annotated[UUID | None, Query(description="指定账户；不传走默认户")] = None,
 ):
     container = _container(request)
     async with container.repo_scope() as repo:

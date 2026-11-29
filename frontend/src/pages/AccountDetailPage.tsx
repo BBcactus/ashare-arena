@@ -1,3 +1,4 @@
+import { isIdentityId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { useState, type ReactNode } from "react";
 import { Bot } from "lucide-react";
@@ -67,8 +68,8 @@ function DataBranch({
 
 export function AccountDetailPage() {
   const { accountId } = useParams();
-  const id = Number(accountId);
-  const validId = Number.isFinite(id) ? id : null;
+  const id = accountId;
+  const validId = isIdentityId(id) ? id : null;
   const detail = useAccountDetail(validId);
   const agentsQuery = useMyAgents();
   // 交易列表/下单都要按这个账户**绑定的 agent** 查，不能用全局选中的 agent（item 154）。

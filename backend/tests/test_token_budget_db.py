@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from uuid import UUID
 
 import pytest
 from sqlalchemy import text
@@ -26,12 +27,13 @@ from app.shared.events.domain.budget import (
     BudgetLimits,
 )
 from app.shared.events.domain.usage import TokenUsage
+from tests.identity_fixtures import agent_uuid
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 SCHEMA = "test_token_budget_db"
-AGENT_ID = 7
-OTHER_AGENT_ID = 8
+AGENT_ID = agent_uuid(7)
+OTHER_AGENT_ID = agent_uuid(8)
 OTHER_ROOM_ID = 66
 CN = timezone(timedelta(hours=8))
 NOW = datetime(2026, 11, 24, 10, 0, tzinfo=CN)  # 上海 10:00，跨日边界由 day_start 保证
@@ -97,7 +99,7 @@ class LiveSchema:
     async def seed_run(
         self,
         *,
-        agent_id: int = AGENT_ID,
+        agent_id: UUID = AGENT_ID,
         room_id: int | None = None,
         usage: TokenUsage | None = None,
         started: datetime | None = None,
@@ -128,7 +130,7 @@ class LiveSchema:
         event_type: str,
         origin: str,
         payload: dict | None = None,
-        agent_id: int = AGENT_ID,
+        agent_id: UUID = AGENT_ID,
         wake_id: int | None = None,
     ) -> tuple[int, int]:
         """一条事件 + 一条排队中的唤醒（真表、真列，不绕开状态机）。"""

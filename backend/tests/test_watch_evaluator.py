@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from decimal import Decimal
+from uuid import UUID
 
 import pytest
 
@@ -18,14 +19,18 @@ from app.agent.domain.watch import WatchQuote, WatchTrigger, evaluate_watch
 from app.shared.events.domain.models import EventRecord, NewEvent, WakePolicyRecord
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.time import CN_TZ
+from tests.identity_fixtures import agent_uuid
 
 NOW = datetime(2026, 11, 20, 10, 0, 0, tzinfo=CN_TZ)
+
+
+DEFAULT_AGENT_ID = agent_uuid(1)
 
 
 def _item(
     *,
     item_id: int = 1,
-    agent_id: int = 1,
+    agent_id: UUID = DEFAULT_AGENT_ID,
     code: str = "600000",
     name: str = "浦发银行",
     source: WatchSource = WatchSource.AGENT,
@@ -105,10 +110,10 @@ class FakeEventStore:
         self.events: list[EventRecord] = []
         self.by_dedupe: dict[str, EventRecord] = {}
         self.policies: list[WakePolicyRecord] = []
-        self.wakes: list[tuple[int, int]] = []
+        self.wakes: list[tuple[int, UUID]] = []
         self._next = 1
 
-    def subscribe(self, agent_id: int, on: Sequence[str] = ("market.*",)) -> None:
+    def subscribe(self, agent_id: UUID, on: Sequence[str] = ("market.*",)) -> None:
         self.policies.append(
             WakePolicyRecord(
                 agent_id=agent_id,
@@ -143,29 +148,29 @@ class FakeEventStore:
         return record, True
 
     async def list_policies(
-        self, *, agent_ids: Sequence[int] | None = None
+        self, *, agent_ids: Sequence[UUID] | None = None
     ) -> list[WakePolicyRecord]:
         if agent_ids is None:
             return list(self.policies)
         return [policy for policy in self.policies if policy.agent_id in agent_ids]
 
-    async def has_pending_wake(self, agent_id: int, event_type: str) -> bool:
+    async def has_pending_wake(self, agent_id: UUID, event_type: str) -> bool:
         return False
 
     async def enqueue_wake(
         self,
         *,
         event_id: int,
-        agent_id: int,
+        agent_id: UUID,
         priority: int,
         run_after: datetime | None = None,
     ) -> bool:
         self.wakes.append((event_id, agent_id))
         return True
 
-    async def count_wakes_since(self, agent_id: int, since: datetime) -> int:
+    async def count_wakes_since(self, agent_id: UUID, since: datetime) -> int:
         return sum(1 for _, woke in self.wakes if woke == agent_id)
-    async def sum_tokens_since(self, agent_id: int, since: datetime) -> int:
+    async def sum_tokens_since(self, agent_id: UUID, since: datetime) -> int:
         # 测试里没有运行记录（= 0 token），token 预算不生效；要测超预算的用例自带假实现
         return 0
 
@@ -181,7 +186,7 @@ def test_limit_up_hit() -> None:
     hit = evaluate_watch(_item(), _quote(price="11.00", limit_up="11.00"))
     assert hit is not None
     assert hit.trigger is WatchTrigger.LIMIT_UP
-    assert hit.agent_id == 1
+    assert hit.agent_id == agent_uuid(1)
     assert hit.price == Decimal("11.00")
 
 
@@ -211,7 +216,7 @@ def test_missing_quote_or_zero_price_is_not_a_hit() -> None:
 
 async def test_hit_publishes_targeted_event_and_wakes_owner() -> None:
     store = FakeEventStore()
-    store.subscribe(1)
+    store.subscribe(agent_uuid(1))
     case = EvaluateWatches(
         FakeWatchRepo([_item()]), FakeQuotes({"600000": _quote()}), store
     )
@@ -222,31 +227,31 @@ async def test_hit_publishes_targeted_event_and_wakes_owner() -> None:
     assert result.ran is True
     assert (result.evaluated, result.hits, result.published) == (1, 1, 1)
     assert store.events[0].type == "market.watch_hit"
-    assert store.events[0].payload["target_agent_id"] == 1
+    assert store.events[0].payload["target_agent_id"] == agent_uuid(1)
     assert store.events[0].payload["trigger"] == "limit_up"
     # 事件要能自解释「凭什么算异动」：空条件 + 触发时刻
     assert store.events[0].payload["conditions"] == []
     assert store.events[0].payload["triggered_at"] == "2026-11-20T10:00:00+08:00"
-    assert store.wakes == [(1, 1)]
+    assert store.wakes == [(1, agent_uuid(1))]
 
 
 async def test_two_agents_get_their_own_targeted_events() -> None:
     store = FakeEventStore()
-    store.subscribe(1)
-    store.subscribe(2)
-    items = [_item(item_id=1, agent_id=1), _item(item_id=2, agent_id=2)]
+    store.subscribe(agent_uuid(1))
+    store.subscribe(agent_uuid(2))
+    items = [_item(item_id=1, agent_id=agent_uuid(1)), _item(item_id=2, agent_id=agent_uuid(2))]
     case = EvaluateWatches(FakeWatchRepo(items), FakeQuotes({"600000": _quote()}), store)
 
     result = await case.execute(now=NOW)
 
     assert result.published == 2
-    assert [(event.payload["target_agent_id"]) for event in store.events] == [1, 2]
-    assert store.wakes == [(1, 1), (2, 2)]
+    assert [(event.payload["target_agent_id"]) for event in store.events] == [agent_uuid(1), agent_uuid(2)]
+    assert store.wakes == [(1, agent_uuid(1)), (2, agent_uuid(2))]
 
 
 async def test_same_day_second_run_does_not_rewake() -> None:
     store = FakeEventStore()
-    store.subscribe(1)
+    store.subscribe(agent_uuid(1))
     case = EvaluateWatches(
         FakeWatchRepo([_item()]), FakeQuotes({"600000": _quote()}), store
     )
@@ -257,7 +262,7 @@ async def test_same_day_second_run_does_not_rewake() -> None:
     assert first.published == 1
     assert second.published == 0
     assert len(store.events) == 1
-    assert store.wakes == [(1, 1)]
+    assert store.wakes == [(1, agent_uuid(1))]
 
 
 async def test_no_watch_does_not_call_market() -> None:
@@ -291,7 +296,7 @@ async def test_non_trading_hours_skips_unless_forced() -> None:
 async def test_user_source_watch_is_evaluated_too() -> None:
     """用户自选也是提醒：用户建了阈值就得收到事件（否则前端表单等于摆设）。"""
     store = FakeEventStore()
-    store.subscribe(1)
+    store.subscribe(agent_uuid(1))
     case = EvaluateWatches(
         FakeWatchRepo([_item(source=WatchSource.USER)]),
         FakeQuotes({"600000": _quote()}),
@@ -302,7 +307,7 @@ async def test_user_source_watch_is_evaluated_too() -> None:
 
     assert result.evaluated == 1
     assert result.published == 1
-    assert store.events[0].payload["target_agent_id"] == 1
+    assert store.events[0].payload["target_agent_id"] == agent_uuid(1)
 
 
 async def test_missing_quote_records_gap() -> None:

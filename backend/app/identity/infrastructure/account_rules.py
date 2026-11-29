@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from uuid import UUID
 
 from sqlalchemy import column, select, table
 from sqlalchemy.dialects.postgresql import JSONB
@@ -54,7 +55,7 @@ class SqlAgentAccountRules:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
-    async def default_account_rules(self, agent_id: int) -> AccountRulesSnapshot | None:
+    async def default_account_rules(self, agent_id: UUID) -> AccountRulesSnapshot | None:
         row = (
             await self.session.execute(
                 select(_ACCOUNTS)
@@ -99,7 +100,7 @@ class SqlAgentAccountRules:
             forbidden=tuple(row["forbidden"] or ()),
         )
         return AccountRulesSnapshot(
-            account_id=int(row["id"]),
+            account_id=row["id"],
             mandate={
                 "max_position_pct": float(rules.mandate.max_position_pct),
                 "max_gross_pct": float(rules.mandate.max_gross_pct),

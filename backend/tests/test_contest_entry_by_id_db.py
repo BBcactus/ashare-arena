@@ -33,11 +33,12 @@ from app.competition.infrastructure.models import ContestEntry as EntryRow
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.shared.events.infrastructure.models import Event, WakeQueue
 from app.shared.infra.db import session_scope
+from tests.identity_fixtures import agent_uuid
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 # 合成 agent id：避开真库里真实 agent 的数据。
-AGENT_ID = 9_990_180
+AGENT_ID = agent_uuid(9_990_180)
 
 
 async def _cleanup(contest_id: int) -> None:
@@ -131,6 +132,6 @@ async def test_reject_entry_uses_get_entry_by_id_on_real_repo(api_client) -> Non
                 )
             )
             assert event is not None
-            assert event.payload["agent_id"] == AGENT_ID
+            assert event.payload["agent_id"] == str(AGENT_ID)
     finally:
         await _cleanup(contest_id)

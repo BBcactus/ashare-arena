@@ -1,3 +1,4 @@
+import { fixtureId } from "./test-identity.ts";
 /**
  * 本场提示词 / 下发状态纯函数的用例（`node --test src/lib/*.test.ts`）。
  *
@@ -30,18 +31,18 @@ function fact(
 }
 
 const delivered = (agentId: number, announcedAt = "2026-11-24T09:25:00+08:00") => ({
-  agent_id: agentId,
+  agent_id: fixtureId(agentId),
   entry_status: "active" as const,
-  account_id: 100 + agentId,
+  account_id: fixtureId(100) + agentId,
   announced: true,
   announced_at: announcedAt,
   prompt_version: 1,
 });
 
 const pending = (agentId: number) => ({
-  agent_id: agentId,
+  agent_id: fixtureId(agentId),
   entry_status: "active" as const,
-  account_id: 100 + agentId,
+  account_id: fixtureId(100) + agentId,
   announced: false,
   announced_at: null,
   prompt_version: 1,
@@ -52,7 +53,7 @@ test("未下发排在前，同组内按 agent_id 升序", () => {
 
   assert.deepEqual(
     rows.map((row) => row.agentId),
-    [2, 9, 3, 5]
+    [2, 9, 3, 5].map(fixtureId)
   );
   assert.deepEqual(
     rows.map((row) => row.announced),

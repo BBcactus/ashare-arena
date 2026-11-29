@@ -17,6 +17,7 @@ import logging
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from app.analysis.domain.wake_snapshot import WakeSnapshotPort, expected_trade_date
 from app.shared.kernel.result import ToolResult, missing, ok
@@ -56,7 +57,7 @@ class GetWakeQuoteSnapshot:
         self._snapshots = snapshots
         self._clock = clock
 
-    async def execute(self, *, agent_id: int, now: datetime | None = None) -> ToolResult:
+    async def execute(self, *, agent_id: UUID, now: datetime | None = None) -> ToolResult:
         moment = now or self._clock()
         try:
             snapshot = await self._snapshots.load(agent_id=agent_id, now=moment)

@@ -1,3 +1,4 @@
+import { isIdentityId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { useEffect, useState, type ReactNode } from "react";
 import { AlertTriangle, RefreshCw, Settings } from "lucide-react";
@@ -73,7 +74,7 @@ export function AgentDetailPage() {
   const { agentId } = useParams();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const id = Number(agentId);
+  const id = agentId ?? "";
   const rawTab = searchParams.get("tab");
   const legacy = legacyAgentTabRedirect(rawTab);
   const tab = resolveAgentTab(rawTab);
@@ -81,8 +82,8 @@ export function AgentDetailPage() {
   const filter = resolveDynamicFilter(
     searchParams.get("filter") ?? legacy?.filter
   );
-  const agentQuery = useMyAgent(Number.isFinite(id) ? id : null);
-  const bindings = useAgentAccounts(Number.isFinite(id) ? id : null);
+  const agentQuery = useMyAgent(isIdentityId(id) ? id : null);
+  const bindings = useAgentAccounts(isIdentityId(id) ? id : null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [dialog, setDialog] = useState<
     "edit" | "bind" | "unbind" | "delete" | null

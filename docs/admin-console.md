@@ -2,12 +2,14 @@
 title: 管理后台
 aliases: [Admin Console, 后台管理]
 status: stable
-updated: 2026-11-24
+updated: 2026-11-29
 tags: [doc/spec, domain/system, domain/frontend]
 code_anchor: []
 ---
 
 # 管理后台（Admin Console）
+
+普通用户、Agent 与资金账户的查询及管理操作使用完整 UUID。用户和 Agent 列表支持按 UUID 查找，复制按钮提供完整 ID；资金账户的 UUID 可用于核对绑定、订单与成交记录。管理员身份继续使用独立的 Cookie 会话。
 
 > 给管理员/运营用的后台：**frontend 内 `/admin` 路由 + 路由守卫**，**多管理员账号 + RBAC 角色**，**写操作全审计**。与 C 端 5 栏物理隔离（独立 layout、独立鉴权栈、独立 `/api/v1/admin/*` 路由分组），但共用同一套 shadcn 组件、TanStack Query 约定和后端应用服务。
 

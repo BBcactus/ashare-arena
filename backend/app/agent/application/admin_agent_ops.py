@@ -24,6 +24,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Protocol
+from uuid import UUID
 
 from app.identity.domain.models import AgentStatus, ApiKey, ApiKeyStatus, Mandate
 from app.shared.events.domain.config_diff import config_changed_event
@@ -52,8 +53,8 @@ STATUS_TRANSITIONS: frozenset[tuple[AgentStatus, AgentStatus]] = frozenset(
 class AgentAdminState:
     """后台写操作需要的最小现状：谁能吊销 key（principal）+ 当前状态 + mandate + 总开关。"""
 
-    agent_id: int
-    principal_id: int
+    agent_id: UUID
+    principal_id: UUID
     status: str
     mandate: Mandate
     autoexec_enabled: bool = False
@@ -63,7 +64,7 @@ class AgentAdminState:
 
 @dataclass(frozen=True, slots=True)
 class StatusChange:
-    agent_id: int
+    agent_id: UUID
     before: str
     after: str
     changed: bool
@@ -71,7 +72,7 @@ class StatusChange:
 
 @dataclass(frozen=True, slots=True)
 class MandateChange:
-    agent_id: int
+    agent_id: UUID
     before: Mandate
     after: Mandate
     changed: bool
@@ -83,7 +84,7 @@ class MandateChange:
 
 @dataclass(frozen=True, slots=True)
 class ApiKeyRevocation:
-    agent_id: int
+    agent_id: UUID
     key_id: int
     name: str
     status: str
@@ -94,26 +95,26 @@ class ApiKeyRevocation:
 class CapabilitiesChange:
     """agent 级能力覆盖的前后值（None = 跟随角色），给 api 层落审计。"""
 
-    agent_id: int
+    agent_id: UUID
     before: list[str] | None
     after: list[str] | None
     changed: bool
 
 
 class AdminAgentPort(Protocol):
-    async def get_state(self, agent_id: int) -> AgentAdminState | None: ...
+    async def get_state(self, agent_id: UUID) -> AgentAdminState | None: ...
 
-    async def set_status(self, agent_id: int, status: str) -> str: ...
+    async def set_status(self, agent_id: UUID, status: str) -> str: ...
 
-    async def set_mandate(self, agent_id: int, mandate: Mandate) -> Mandate: ...
+    async def set_mandate(self, agent_id: UUID, mandate: Mandate) -> Mandate: ...
 
-    async def set_autoexec(self, agent_id: int, enabled: bool) -> bool: ...
+    async def set_autoexec(self, agent_id: UUID, enabled: bool) -> bool: ...
 
     async def set_capabilities_override(
-        self, agent_id: int, value: list[str] | None
+        self, agent_id: UUID, value: list[str] | None
     ) -> list[str] | None: ...
 
-    async def list_api_keys(self, principal_id: int) -> list[ApiKey]: ...
+    async def list_api_keys(self, principal_id: UUID) -> list[ApiKey]: ...
 
     async def get_api_key(self, key_id: int) -> ApiKey | None: ...
 
@@ -191,7 +192,7 @@ class UpdateAgentStatus:
     def __init__(self, repo: AdminAgentPort) -> None:
         self._repo = repo
 
-    async def execute(self, agent_id: int, status: str) -> StatusChange:
+    async def execute(self, agent_id: UUID, status: str) -> StatusChange:
         target = _parse_status(status)
         state = await self._repo.get_state(agent_id)
         if state is None:
@@ -242,7 +243,7 @@ class UpdateAgentMandate:
 
     async def execute(
         self,
-        agent_id: int,
+        agent_id: UUID,
         *,
         max_position_pct: Decimal | float | str | None = None,
         max_gross_pct: Decimal | float | str | None = None,
@@ -310,7 +311,7 @@ class UpdateAgentMandate:
 
     async def _announce(
         self,
-        agent_id: int,
+        agent_id: UUID,
         state: AgentAdminState,
         after: Mandate,
         autoexec_after: bool,
@@ -343,7 +344,7 @@ class RevokeAgentApiKey:
         self._repo = repo
 
     async def execute(
-        self, *, agent_id: int, key_id: int, now: datetime | None = None
+        self, *, agent_id: UUID, key_id: int, now: datetime | None = None
     ) -> ApiKeyRevocation:
         state = await self._repo.get_state(agent_id)
         if state is None:
@@ -385,7 +386,7 @@ class UpdateAgentCapabilities:
         self._events = events
 
     async def execute(
-        self, agent_id: int, capabilities_override: list[str] | None
+        self, agent_id: UUID, capabilities_override: list[str] | None
     ) -> CapabilitiesChange:
         state = await self._repo.get_state(agent_id)
         if state is None:

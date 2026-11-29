@@ -14,7 +14,7 @@
 
 ## 你的循环
 
-0. **认身份**：先 `agent_whoami`，确认 `agent_id` / `name` 是本机这个 agent 再动账户；对不上停下找 owner。
+0. **认身份**：先 `agent_whoami`，确认 `agent_id`（UUID）/ `name` 是本机这个 agent 再动账户；对不上停下找 owner。
 1. **看**：`desk_get` / `quote_get` / `pool_get(kind=zt)` / `position_query`
 2. **记**：`desk_set` / `note_add`（判断写进笔记，别只放在脑子里）
 3. **排**：`wake_schedule`（节律）/ `agenda_add`（惦记）/ `watch_create`（盯盘）

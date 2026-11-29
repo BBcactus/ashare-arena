@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { ArrowDownLeft, ArrowUpRight } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -109,7 +110,7 @@ function TaskTable({
 }
 
 /** 任务板：这个 agent 收到的 / 发起的任务，状态一眼可见（只读）。 */
-export function AgentTasks({ agentId }: { agentId: number }) {
+export function AgentTasks({ agentId }: { agentId: AgentId }) {
   const received = useAgentTasks(agentId, "received");
   const sent = useAgentTasks(agentId, "sent");
 

@@ -20,6 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, time
 from typing import Any, Protocol
+from uuid import UUID
 
 from app.agent.domain.models import (
     MAX_TASK_BRIEF_CHARS,
@@ -104,11 +105,11 @@ def _receipt_fact(
     remaining_today: int | None = None,
 ) -> dict:
     event_id = None
-    woken: list[int] = []
+    woken: list[UUID] = []
     if receipt is not None:
         event = getattr(receipt, "event", None)
         event_id = getattr(event, "id", None)
-        woken = [int(a) for a in getattr(receipt, "woken_agents", []) or []]
+        woken = list(getattr(receipt, "woken_agents", []) or [])
     fact: dict = {"task": task.to_payload(), "event_id": event_id, "woken_agents": woken}
     if remaining_today is not None:
         fact["remaining_today"] = remaining_today
@@ -140,7 +141,7 @@ def _assigned_event(task: AgentTask) -> NewEvent:
     )
 
 
-def _status_event(task: AgentTask, status: AgentTaskStatus, by_agent_id: int) -> NewEvent:
+def _status_event(task: AgentTask, status: AgentTaskStatus, by_agent_id: UUID) -> NewEvent:
     return NewEvent(
         type=TASK_STATUS_EVENT,
         subject_type="agent",
@@ -173,8 +174,8 @@ class AssignTask:
     async def execute(
         self,
         *,
-        from_agent_id: int,
-        to_agent_id: int,
+        from_agent_id: UUID,
+        to_agent_id: UUID,
         title: str,
         brief: str = "",
         parent_task_id: int | None = None,
@@ -287,7 +288,7 @@ class ListTasks:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         box: str = "received",
         status: AgentTaskStatus | str | None = None,
         limit: int = 50,
@@ -318,7 +319,7 @@ class _ReceiptAction:
     repo: AgentTaskRepositoryPort
     publish: EventPublisherPort | None = None
 
-    async def _load_for_target(self, task_id: int, agent_id: int) -> AgentTask:
+    async def _load_for_target(self, task_id: int, agent_id: UUID) -> AgentTask:
         task = await self.repo.get_task(task_id)
         if task is None:
             raise NotFound("任务不存在", code=CODE_NOT_FOUND)
@@ -372,7 +373,7 @@ class _ReceiptAction:
 class AcceptTask(_ReceiptAction):
     """`task_update(action=accept)`：目标 agent 接单（pending → accepted）。"""
 
-    async def execute(self, *, agent_id: int, task_id: int) -> dict:
+    async def execute(self, *, agent_id: UUID, task_id: int) -> dict:
         task = await self._load_for_target(task_id, agent_id)
         return await self._transition(
             task,
@@ -386,7 +387,7 @@ class AcceptTask(_ReceiptAction):
 class DeclineTask(_ReceiptAction):
     """`task_update(action=decline)`：目标 agent 拒绝（pending → declined）。"""
 
-    async def execute(self, *, agent_id: int, task_id: int, reason: str = "") -> dict:
+    async def execute(self, *, agent_id: UUID, task_id: int, reason: str = "") -> dict:
         task = await self._load_for_target(task_id, agent_id)
         clean_reason = (reason or "").strip()
         if len(clean_reason) > MAX_TASK_RESULT_CHARS:
@@ -406,7 +407,7 @@ class DeclineTask(_ReceiptAction):
 class CompleteTask(_ReceiptAction):
     """`task_update(action=complete)`：目标 agent 交付（accepted → done）。"""
 
-    async def execute(self, *, agent_id: int, task_id: int, result: str = "") -> dict:
+    async def execute(self, *, agent_id: UUID, task_id: int, result: str = "") -> dict:
         task = await self._load_for_target(task_id, agent_id)
         clean_result = (result or "").strip()
         if len(clean_result) > MAX_TASK_RESULT_CHARS:

@@ -15,6 +15,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Any, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
@@ -47,6 +48,7 @@ from app.identity.infrastructure.models import UserAccount as UserAccountRow
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import audit_where
 from app.shared.audit.store import record as audit_record
 from app.shared.events.application.subscription import available_event_types, with_covered_by
 from app.shared.events.domain.budget import BudgetLimits, day_start
@@ -136,7 +138,7 @@ def _iso(value: datetime | None) -> str | None:
     return to_beijing_iso(value) if value else None
 
 
-async def _agent_core(session, agents: list[AgentRow]) -> dict[int, dict[str, Any]]:
+async def _agent_core(session, agents: list[AgentRow]) -> dict[UUID, dict[str, Any]]:
     """一次批量取齐：归属人 / 最近唤醒 / 待处理唤醒 / 默认账户与权益 / 在赛比赛。
 
     返回 `{agent_id: 增量字段}`，调用方与基础字段合并。
@@ -145,7 +147,7 @@ async def _agent_core(session, agents: list[AgentRow]) -> dict[int, dict[str, An
     if not ids:
         return {}
     now = now_utc()
-    core: dict[int, dict[str, Any]] = {i: {} for i in ids}
+    core: dict[UUID, dict[str, Any]] = {i: {} for i in ids}
 
     owners = {
         user_id: username
@@ -221,7 +223,7 @@ async def _agent_core(session, agents: list[AgentRow]) -> dict[int, dict[str, An
     )
 
     # 绑定：一个 agent 可能绑多个账户，列表按「默认 > 最早绑定」取一个做门面
-    bindings: dict[int, tuple[int, bool]] = {}
+    bindings: dict[UUID, tuple[UUID, bool]] = {}
     for agent_id, account_id, is_default in (
         await session.execute(
             select(
@@ -381,14 +383,14 @@ async def admin_agents(
     async with session_scope() as session:
         rows = list(
             (
-                await session.execute(select(AgentRow).order_by(AgentRow.id))
+                await session.execute(select(AgentRow).order_by(AgentRow.created_at, AgentRow.id))
             ).scalars()
         )
         if keyword:
             rows = [
                 a
                 for a in rows
-                if keyword in a.name.lower()
+                if keyword == str(a.id) or keyword in a.name.lower()
                 or keyword in (a.role or "").lower()
             ]
         core = await _agent_core(session, rows)
@@ -405,7 +407,7 @@ async def admin_agents(
 
 
 @router.get("/agents/{agent_id}")
-async def admin_agent_detail(admin: _AdminDep, agent_id: int):
+async def admin_agent_detail(admin: _AdminDep, agent_id: UUID):
     """详情：mandate + 唤醒策略 + 记忆规模；写操作（冻结/改授权）不在这一片。"""
     async with session_scope() as session:
         agent = await session.get(AgentRow, agent_id)
@@ -472,7 +474,7 @@ class AdminAgentBindingBody(BaseModel):
 
 @router.patch("/agents/{agent_id}")
 async def admin_update_agent_binding(
-    agent_id: int, body: AdminAgentBindingBody, admin: _AdminWriteDep
+    agent_id: UUID, body: AdminAgentBindingBody, admin: _AdminWriteDep
 ):
     """绑定 agent 的角色与打法；两列都没有外键，所以存在性每次写入时查一次。"""
     fields = body.model_fields_set
@@ -514,7 +516,7 @@ async def admin_update_agent_binding(
 
 
 @router.get("/agents/{agent_id}/tools")
-async def admin_agent_tools(admin: _AdminDep, agent_id: int):
+async def admin_agent_tools(admin: _AdminDep, agent_id: UUID):
     """这个 agent 的可见工具清单（item 274 片5）。
 
     口径与 MCP `tools/list` 完全一致（`visible_tool_names` + 同一份有效能力），只是
@@ -589,7 +591,7 @@ class AdminAgentCapabilitiesBody(BaseModel):
 
 @router.patch("/agents/{agent_id}/capabilities")
 async def admin_agent_capabilities(
-    agent_id: int, body: AdminAgentCapabilitiesBody, admin: _AdminWriteDep
+    agent_id: UUID, body: AdminAgentCapabilitiesBody, admin: _AdminWriteDep
 ):
     """只给**单个 agent** 覆盖能力（item 274 片5），不影响同角色的其它 agent。"""
     if "capabilities_override" not in body.model_fields_set:
@@ -627,7 +629,7 @@ async def admin_agent_capabilities(
 
 
 @router.get("/agents/{agent_id}/subscriptions")
-async def admin_agent_subscriptions(admin: _AdminDep, agent_id: int):
+async def admin_agent_subscriptions(admin: _AdminDep, agent_id: UUID):
     """结构化订阅：唤醒策略的 on/where/priority/budget + 每个模式的来源与是否默认。
 
     数据本来就在详情响应的 `wake_policy` 里；单独一条是为了给「订阅」tab 一个稳定契约
@@ -695,7 +697,7 @@ class AdminAgentStatusBody(BaseModel):
 
 @router.patch("/agents/{agent_id}/status")
 async def admin_agent_status(
-    agent_id: int, body: AdminAgentStatusBody, admin: _FreezeDep
+    agent_id: UUID, body: AdminAgentStatusBody, admin: _FreezeDep
 ):
     """暂停 / 恢复 / 停用。停用是不可逆终态，再改一律 409 `agent.status_terminal`。"""
     async with session_scope() as session:
@@ -743,7 +745,7 @@ def _mandate_payload(mandate: Mandate) -> dict[str, float | int]:
 
 @router.patch("/agents/{agent_id}/mandate")
 async def admin_agent_mandate(
-    agent_id: int, body: AdminAgentMandateBody, admin: _MandateDep
+    agent_id: UUID, body: AdminAgentMandateBody, admin: _MandateDep
 ):
     """改 mandate（风控硬约束）与自动执行总开关：越界 422 `agent.mandate_invalid`，单票>总仓 422 `agent.mandate_inconsistent`。"""
     async with session_scope() as session:
@@ -799,7 +801,7 @@ def _apikey_payload(key: ApiKey) -> dict[str, Any]:
 
 
 @router.get("/agents/{agent_id}/apikeys")
-async def admin_agent_apikeys(admin: _AdminDep, agent_id: int):
+async def admin_agent_apikeys(admin: _AdminDep, agent_id: UUID):
     """该 agent principal 名下的全部 key（含已吊销/已过期），给后台看凭据状态。"""
     async with session_scope() as session:
         repo = SqlAdminAgentRepository(session)
@@ -812,7 +814,7 @@ async def admin_agent_apikeys(admin: _AdminDep, agent_id: int):
 
 @router.post("/agents/{agent_id}/apikeys/{key_id}/revoke")
 async def admin_revoke_agent_apikey(
-    agent_id: int, key_id: int, admin: _CredentialDep
+    agent_id: UUID, key_id: int, admin: _CredentialDep
 ):
     """吊销 apikey：只置 revoked + revoked_at，不删行（审计要留痕）；重复吊销幂等。"""
     async with session_scope() as session:
@@ -844,7 +846,7 @@ async def admin_revoke_agent_apikey(
 @router.get("/agents/{agent_id}/runs")
 async def admin_agent_runs(
     admin: _AdminDep,
-    agent_id: int,
+    agent_id: UUID,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=200),
 ):
@@ -933,7 +935,7 @@ async def admin_agent_runs(
 @router.get("/agents/{agent_id}/cost")
 async def admin_agent_cost(
     admin: _AdminDep,
-    agent_id: int,
+    agent_id: UUID,
     days: int = Query(7, ge=1, le=30),
 ):
     """成本视图（item 111 / S1）：某 agent 当日用量、三级上限、剩余额度、近 N 天曲线。
@@ -1058,7 +1060,7 @@ async def admin_cost_overview(
         agents = list(
             (
                 await session.execute(
-                    select(AgentRow).order_by(AgentRow.id).offset((page - 1) * page_size).limit(page_size)
+                    select(AgentRow).order_by(AgentRow.created_at, AgentRow.id).offset((page - 1) * page_size).limit(page_size)
                 )
             ).scalars()
         )
@@ -1094,7 +1096,7 @@ async def admin_cost_overview(
                     .group_by(RunRecord.agent_id)
                 )
             ).all()
-            usage = {int(r.agent_id): r for r in rows}
+            usage = {r.agent_id: r for r in rows}
         policies = {
             p.agent_id: dict(p.budget)
             for p in (
@@ -1134,7 +1136,7 @@ async def admin_cost_overview(
 @router.get("/agents/{agent_id}/memory")
 async def admin_agent_memory(
     admin: _AdminDep,
-    agent_id: int,
+    agent_id: UUID,
     limit: int = Query(20, ge=1, le=100),
 ):
     """记忆只读：立场 desk + 未完成议程 + 最近笔记 + 未结束计划。"""
@@ -1230,7 +1232,7 @@ async def admin_agent_memory(
 @router.get("/agents/{agent_id}/audit")
 async def admin_agent_audit(
     admin: _AuditDep,
-    agent_id: int,
+    agent_id: UUID,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=200),
 ):
@@ -1238,7 +1240,7 @@ async def admin_agent_audit(
     async with session_scope() as session:
         if await session.get(AgentRow, agent_id) is None:
             raise NotFound("agent 不存在", code="agent.not_found")
-        where = (AuditLog.subject_type == "agent") & (AuditLog.subject_id == str(agent_id))
+        where = audit_where(subject_type="agent", subject_id=str(agent_id))
         total = await session.scalar(select(func.count()).select_from(AuditLog).where(where))
         rows = list(
             (

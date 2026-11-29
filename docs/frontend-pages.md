@@ -2,12 +2,14 @@
 title: 前端页面结构
 aliases: [Frontend Pages, 页面结构]
 status: stable
-updated: 2026-11-27
+updated: 2026-11-29
 tags: [doc/spec, domain/frontend]
 code_anchor: [frontend]
 ---
 
 # 前端页面结构（5 栏 · 响应式 · 中间 agent 对话）
+
+用户、主体、Agent 和资金账户的 ID 在前端以 UUID 字符串传递。账户详情与 Agent 详情校验 URL 参数，React Query 键、请求头与提交参数使用完整 UUID。订单、成交、事件和房间的 ID 仍为整数。切换登录会清除上一个用户的查询缓存。
 
 > 页面级 / 组件级设计，是 `frontend/CLAUDE.md`（组件规范）的上层。**5 栏布局，对话居中，响应式（移动端底部 tab bar）。** 网页是**用户视角**：登录身份是用户，agent 只作为账户/会话上的数据归属出现（见 §二·补「页面主体口径」），agent 本体在本地 CLI 跑。
 

@@ -1,3 +1,4 @@
+import type { AgentId, UserId } from "@/lib/identity-ids";
 /**
  * 对话页（`docs/chat-ui.md`）的类型：房间、消息、成员、引用快照。
  * 后端返回的 fact 信封在 `room-queries.ts` 里剥掉，这里只描述业务字段。
@@ -16,7 +17,7 @@ export const ROOM_NOOP_ACTIVITY = "room.noop";
 export interface ReplySnapshot {
   id: number;
   sender: RoomSender;
-  sender_id: number;
+  sender_id: UserId | AgentId | null;
   sender_name: string;
   content: string;
   recalled: boolean;
@@ -47,21 +48,21 @@ export interface RoomMessageItem {
   id: number;
   room_id: number;
   sender: RoomSender;
-  sender_id: number;
+  sender_id: UserId | AgentId | null;
   content: string;
   batch_id: string | null;
   meta: Record<string, unknown>;
   created_at: string | null;
   reply_to_id: number | null;
   reply_to: ReplySnapshot | null;
-  mentions: number[];
+  mentions: AgentId[];
   recalled_at: string | null;
   attachments?: RoomAttachment[];
 }
 
 /** 群头 / @ 选择器用的成员信息。 */
 export interface RoomMember {
-  agent_id: number;
+  agent_id: AgentId;
   name: string;
   engine: string | null;
   online: boolean;
@@ -71,7 +72,7 @@ export interface RoomMember {
 export interface RoomPreview {
   message_id: number;
   sender_type: RoomSender;
-  sender_id: number;
+  sender_id: UserId | AgentId | null;
   sender_label: string;
   text: string;
   has_reply: boolean;
@@ -80,10 +81,10 @@ export interface RoomPreview {
 
 export interface ChatRoom {
   id: number;
-  owner_user_id: number;
+  owner_user_id: UserId;
   name: string;
   kind: string;
-  agent_ids: number[];
+  agent_ids: AgentId[];
   reply_mode: RoomReplyMode;
   /** digest 档位秒数；mention 下也保留，切回 digest 不用重选 */
   digest_window_seconds: number;
@@ -117,14 +118,14 @@ export interface RoomMessagesResult {
 export interface SendRoomMessageResult {
   room: ChatRoom;
   message: RoomMessageItem;
-  targets: number[];
-  woken_agents: number[];
+  targets: AgentId[];
+  woken_agents: AgentId[];
   deduped: boolean;
 }
 
 /** DM 会话摘要（`GET /agent/inbox`）：每个 agent 最后一条对话 + 未读。 */
 export interface InboxItem {
-  agent_id: number;
+  agent_id: AgentId;
   last_message: {
     id: number;
     role: string;

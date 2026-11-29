@@ -12,6 +12,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager, contextmanager
 from decimal import Decimal
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 from starlette.testclient import TestClient
@@ -20,6 +21,7 @@ from app.core.config import Settings
 from app.identity.api.deps import require_agent
 from app.main import app
 from app.trading.domain.models import Account, AccountBinding
+from tests.identity_fixtures import account_uuid, agent_uuid, principal_uuid
 
 URL = "/api/v1/portfolio/account"
 LIST_URL = "/api/v1/portfolio/accounts"
@@ -30,15 +32,15 @@ class FakeRepo:
         self.accounts = {a.id: a for a in accounts}
         self.bindings = bindings
 
-    async def get_account(self, account_id: int, *, for_update: bool = False):
+    async def get_account(self, account_id: UUID, *, for_update: bool = False):
         return self.accounts.get(account_id)
 
-    async def get_account_by_principal(self, principal_id: int, *, for_update: bool = False):
+    async def get_account_by_principal(self, principal_id: UUID, *, for_update: bool = False):
         return next(
             (a for a in self.accounts.values() if a.principal_id == principal_id), None
         )
 
-    async def list_bindings_by_agent(self, agent_id: int, *, active_only: bool = True):
+    async def list_bindings_by_agent(self, agent_id: UUID, *, active_only: bool = True):
         rows = [
             b
             for b in self.bindings
@@ -46,7 +48,7 @@ class FakeRepo:
         ]
         return sorted(rows, key=lambda b: (not b.is_default, -(b.id or 0)))
 
-    async def get_binding(self, agent_id: int, account_id: int, *, active_only: bool = True):
+    async def get_binding(self, agent_id: UUID, account_id: UUID, *, active_only: bool = True):
         for b in self.bindings:
             if b.agent_id == agent_id and b.account_id == account_id:
                 if active_only and b.revoked_at is not None:
@@ -54,7 +56,7 @@ class FakeRepo:
                 return b
         return None
 
-    async def list_positions(self, account_id: int):
+    async def list_positions(self, account_id: UUID):
         return []
 
 
@@ -63,7 +65,7 @@ class FakeContainer:
 
     def __init__(self, repo: FakeRepo) -> None:
         self.repo = repo
-        self.settings = Settings(dev_principal_id=1)
+        self.settings = Settings(dev_principal_id=principal_uuid(1))
         self.market = object()
 
     @asynccontextmanager
@@ -71,12 +73,12 @@ class FakeContainer:
         yield self.repo
 
 
-IDENTITY = SimpleNamespace(principal=SimpleNamespace(id=1), agent=SimpleNamespace(id=7))
+IDENTITY = SimpleNamespace(principal=SimpleNamespace(id=principal_uuid(1)), agent=SimpleNamespace(id=agent_uuid(7)))
 
 
 def _account(
-    account_id: int,
-    principal_id: int,
+    account_id: UUID,
+    principal_id: UUID,
     cash: str,
     name: str,
     *,
@@ -116,13 +118,13 @@ def _client(repo: FakeRepo):
 def client():
     repo = FakeRepo(
         accounts=[
-            _account(1, 1, "1000.00", "默认户"),
-            _account(2, 1, "2500.00", "第二户"),
-            _account(3, 2, "9999.00", "别人的户"),
+            _account(account_uuid(1), principal_uuid(1), "1000.00", "默认户"),
+            _account(account_uuid(2), principal_uuid(1), "2500.00", "第二户"),
+            _account(account_uuid(3), principal_uuid(2), "9999.00", "别人的户"),
         ],
         bindings=[
-            AccountBinding(agent_id=7, account_id=1, id=1, is_default=True),
-            AccountBinding(agent_id=7, account_id=2, id=2),
+            AccountBinding(agent_id=agent_uuid(7), account_id=account_uuid(1), id=1, is_default=True),
+            AccountBinding(agent_id=agent_uuid(7), account_id=account_uuid(2), id=2),
         ],
     )
     with _client(repo) as test_client:
@@ -135,23 +137,23 @@ def test_default_account_when_account_id_omitted(client: TestClient):
 
     assert response.status_code == 200
     fact = response.json()["data"]["fact"]
-    assert fact["id"] == 1
+    assert fact["id"] == str(account_uuid(1))
     assert fact["cash"] == "1000.00"
 
 
 def test_explicit_bound_account(client: TestClient):
     """传绑定过的账户 → 返回该账户自己的资金。"""
-    response = client.get(URL, params={"account_id": 2})
+    response = client.get(URL, params={"account_id": str(account_uuid(2))})
 
     assert response.status_code == 200
     fact = response.json()["data"]["fact"]
-    assert fact["id"] == 2
+    assert fact["id"] == str(account_uuid(2))
     assert fact["cash"] == "2500.00"
 
 
 def test_other_agents_account_is_404(client: TestClient):
     """传未绑定的账户 → 404 `account.not_found`（与其它按账户查询的路由同口径）。"""
-    response = client.get(URL, params={"account_id": 3})
+    response = client.get(URL, params={"account_id": str(account_uuid(3))})
 
     assert response.status_code == 404
     assert response.json()["data"]["code"] == "account.not_found"
@@ -168,12 +170,12 @@ def _default_repo() -> FakeRepo:
     """
     return FakeRepo(
         accounts=[
-            _account(1, 1, "200000.00", "个人户"),
-            _account(2, 1, "100000.00", "比赛户", source="contest", contest_id=1),
+            _account(account_uuid(1), principal_uuid(1), "200000.00", "个人户"),
+            _account(account_uuid(2), principal_uuid(1), "100000.00", "比赛户", source="contest", contest_id=1),
         ],
         bindings=[
-            AccountBinding(agent_id=7, account_id=2, id=1, is_default=True),
-            AccountBinding(agent_id=7, account_id=1, id=2),
+            AccountBinding(agent_id=agent_uuid(7), account_id=account_uuid(2), id=1, is_default=True),
+            AccountBinding(agent_id=agent_uuid(7), account_id=account_uuid(1), id=2),
         ],
     )
 
@@ -185,22 +187,22 @@ def test_default_account_prefers_personal_even_when_contest_is_default():
 
     assert response.status_code == 200
     fact = response.json()["data"]["fact"]
-    assert fact["id"] == 1
+    assert fact["id"] == str(account_uuid(1))
     assert fact["source"] == "personal"
 
 
 def test_default_account_falls_back_to_contest_when_no_personal():
     """只绑了比赛户 → 默认户退到比赛户（比赛账户可交易，owner 2026-11-24 定）。"""
     repo = FakeRepo(
-        accounts=[_account(2, 1, "100000.00", "比赛户", source="contest", contest_id=1)],
-        bindings=[AccountBinding(agent_id=7, account_id=2, id=1, is_default=True)],
+        accounts=[_account(account_uuid(2), principal_uuid(1), "100000.00", "比赛户", source="contest", contest_id=1)],
+        bindings=[AccountBinding(agent_id=agent_uuid(7), account_id=account_uuid(2), id=1, is_default=True)],
     )
     with _client(repo) as client:
         response = client.get(URL)
 
     assert response.status_code == 200
     fact = response.json()["data"]["fact"]
-    assert fact["id"] == 2
+    assert fact["id"] == str(account_uuid(2))
     assert fact["source"] == "contest"
     assert fact["contest_id"] == 1
 
@@ -211,15 +213,15 @@ def test_default_account_falls_back_to_contest_when_no_personal():
 def test_accounts_route_only_lists_own_bindings():
     """`/portfolio/accounts` 只列自己绑的：别人的账户**压根不出现**（不是 403）。"""
     repo = _default_repo()
-    repo.accounts[3] = _account(3, 2, "9999.00", "别人的户")
+    repo.accounts[account_uuid(3)] = _account(account_uuid(3), principal_uuid(2), "9999.00", "别人的户")
     with _client(repo) as client:
         response = client.get(LIST_URL)
 
     assert response.status_code == 200
     fact = response.json()["data"]["fact"]
     assert fact["count"] == 2
-    assert {item["account_id"] for item in fact["items"]} == {1, 2}
-    assert all(item["account_id"] != 3 for item in fact["items"])
+    assert {item["account_id"] for item in fact["items"]} == {str(account_uuid(1)), str(account_uuid(2))}
+    assert all(item["account_id"] != str(account_uuid(3)) for item in fact["items"])
 
 
 def test_accounts_route_marks_default_and_reads_source_contest_id():
@@ -228,21 +230,21 @@ def test_accounts_route_marks_default_and_reads_source_contest_id():
         response = client.get(LIST_URL)
 
     items = {item["account_id"]: item for item in response.json()["data"]["fact"]["items"]}
-    assert items[1]["is_default"] is True
-    assert items[1]["source"] == "personal"
-    assert items[1]["contest_id"] is None
-    assert items[1]["cash"] == "200000.00"
-    assert items[1]["equity"] == "200000.00"
-    assert items[1]["position_count"] == 0
-    assert items[2]["is_default"] is False
-    assert items[2]["source"] == "contest"
-    assert items[2]["contest_id"] == 1
+    assert items[str(account_uuid(1))]["is_default"] is True
+    assert items[str(account_uuid(1))]["source"] == "personal"
+    assert items[str(account_uuid(1))]["contest_id"] is None
+    assert items[str(account_uuid(1))]["cash"] == "200000.00"
+    assert items[str(account_uuid(1))]["equity"] == "200000.00"
+    assert items[str(account_uuid(1))]["position_count"] == 0
+    assert items[str(account_uuid(2))]["is_default"] is False
+    assert items[str(account_uuid(2))]["source"] == "contest"
+    assert items[str(account_uuid(2))]["contest_id"] == 1
 
 
 def test_accounts_route_requires_binding():
     """没绑过任何账户 → 404 `account.not_bound`（不是空列表：空列表会被当成「没有账户」）。"""
     repo = FakeRepo(
-        accounts=[_account(1, 1, "1000.00", "个人户")],
+        accounts=[_account(account_uuid(1), principal_uuid(1), "1000.00", "个人户")],
         bindings=[],
     )
     with _client(repo) as client:
@@ -262,7 +264,7 @@ def test_position_response_echoes_account_dimension():
 
     assert response.status_code == 200
     fact = response.json()["data"]["fact"]
-    assert fact["account_id"] == 1
+    assert fact["account_id"] == str(account_uuid(1))
     assert fact["account_name"] == "个人户"
     assert fact["source"] == "personal"
     assert fact["items"] == []
@@ -275,6 +277,6 @@ def test_account_response_echoes_account_name():
         response = client.get(URL)
 
     fact = response.json()["data"]["fact"]
-    assert fact["account_id"] == 1
+    assert fact["account_id"] == str(account_uuid(1))
     assert fact["account_name"] == "个人户"
     assert fact["source"] == "personal"

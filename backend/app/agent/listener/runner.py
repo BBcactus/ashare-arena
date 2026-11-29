@@ -154,6 +154,7 @@ def claude_session_args(
     api_key: str,
     session_id: str,
     trim_tools: bool,
+    mcp_name: str = "ashare-arena",
     allow_web: bool = True,
 ) -> tuple[str, ...]:
     """claude 每次唤起都要显式挂竞技场 MCP（全局配置里没有），并按轮次裁内置工具。
@@ -167,7 +168,7 @@ def claude_session_args(
     """
     mcp = {
         "mcpServers": {
-            "ashare-arena": {
+            mcp_name: {
                 "type": "http",
                 "url": f"{base_url.rstrip('/')}/mcp",
                 "headers": {

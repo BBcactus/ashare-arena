@@ -20,6 +20,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
+from uuid import UUID
 
 import pytest
 
@@ -55,8 +56,11 @@ from app.trading.application.orders import (
 )
 from app.trading.domain.models import OrderStatus, Position
 from app.trading.domain.ports import RoleTradingGate
+from tests.identity_fixtures import account_uuid, agent_uuid
 from tests.test_mcp_tools_inventory import EXPECTED_TOOL_COUNT
 from tests.test_trading_order_flow import FakeMarket, _bind, _quote, _settings, _setup
+
+AGENT_ID = agent_uuid(2)
 
 NOW = datetime(2026, 11, 19, 10, 0, tzinfo=CN_TZ)
 TODAY = date(2026, 11, 19)
@@ -73,7 +77,7 @@ TRADING_GATE = RoleTradingGate(
 )
 
 
-def _cmd(*, agent_id: int = 2, side: str = "buy", **overrides) -> PlaceOrderCommand:
+def _cmd(*, agent_id: UUID = AGENT_ID, side: str = "buy", **overrides) -> PlaceOrderCommand:
     cmd = PlaceOrderCommand(
         code="600000",
         side=side,
@@ -89,10 +93,10 @@ def _cmd(*, agent_id: int = 2, side: str = "buy", **overrides) -> PlaceOrderComm
 
 def _repo(gate: RoleTradingGate | None):
     repo, _ = _setup()
-    _bind(repo, 2)
-    repo.agent_autoexec[2] = True
+    _bind(repo, AGENT_ID)
+    repo.agent_autoexec[AGENT_ID] = True
     if gate is not None:
-        repo.role_gates[2] = gate
+        repo.role_gates[AGENT_ID] = gate
     return repo, FakeMarket(replace(_quote(), as_of=NOW, trade_date=TODAY))
 
 
@@ -109,7 +113,7 @@ async def test_non_trading_role_buy_rejected_even_owner_full():
 
     assert exc.value.code == CODE_ROLE_TRADING_DISABLED == "role.trading_disabled"
     assert repo.orders == {}  # 拒单不入队
-    assert repo.accounts[1].frozen_cash == Decimal("0.00")  # 没有冻结资金
+    assert repo.accounts[account_uuid(1)].frozen_cash == Decimal("0.00")  # 没有冻结资金
     assert repo.audits[-1].result == "rejected"
     assert repo.audits[-1].detail["error"] == CODE_ROLE_TRADING_DISABLED
     # 拒单要进事件流，agent 才能被叫醒知道自己被拒
@@ -120,13 +124,13 @@ async def test_non_trading_role_buy_rejected_even_owner_full():
 async def test_non_trading_role_sell_allowed_no_naked_position():
     """平仓放行：挡住卖出 = 造裸仓，比「角色不交易」更危险。"""
     repo, market = _repo(RESEARCH_GATE)
-    repo.positions[(1, "600000")] = Position(
-        account_id=1, code="600000", qty_total=500, qty_available=500
+    repo.positions[(account_uuid(1), "600000")] = Position(
+        account_id=account_uuid(1), code="600000", qty_total=500, qty_available=500
     )
 
     await place_order(repo, market, _settings(), _cmd(side="sell", qty=200), now=NOW)
 
-    assert repo.positions[(1, "600000")].frozen_qty == 200
+    assert repo.positions[(account_uuid(1), "600000")].frozen_qty == 200
 
 
 @pytest.mark.asyncio
@@ -140,7 +144,7 @@ async def test_non_trading_role_cancel_allowed():
         PlaceOrderCommand(code="600000", side="buy", price=Decimal("10.00"), qty=100),
         now=NOW,
     )
-    await cancel_order(repo, _settings(), order.fact["id"], agent_id=2, now=NOW)
+    await cancel_order(repo, _settings(), order.fact["id"], agent_id=AGENT_ID, now=NOW)
     assert next(iter(repo.orders.values())).status is OrderStatus.CANCELLED
 
 
@@ -149,7 +153,7 @@ async def test_trading_role_behaviour_unchanged():
     repo, market = _repo(TRADING_GATE)
     result = await place_order(repo, market, _settings(), _cmd(), now=NOW)
     assert result.fact["status"] == "submitted"
-    assert repo.accounts[1].frozen_cash > 0
+    assert repo.accounts[account_uuid(1)].frozen_cash > 0
 
 
 @pytest.mark.asyncio
@@ -318,7 +322,7 @@ async def test_mcp_tools_list_falls_back_to_full_when_me_unavailable(monkeypatch
 
 def _ctx(**overrides) -> WakeContext:
     base = WakeContext(
-        agent_id=7,
+        agent_id=agent_uuid(7),
         agent_name="研报小助手",
         session_id="run-1",
         origin="market:limit_up",

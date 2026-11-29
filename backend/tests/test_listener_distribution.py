@@ -21,6 +21,7 @@ import pytest
 
 from app.agent.listener import CAPABILITIES, __version__
 from app.agent.listener.bundle import build_zip, render_install_ps1, render_install_sh
+from tests.listener_uuid_fixtures import AGENT_3
 
 
 def _names(blob: bytes) -> set[str]:
@@ -216,7 +217,7 @@ def _powershell_exe() -> str | None:
 def test_ps_listener_proc_match_requires_path_boundary(tmp_path: Path) -> None:
     """agent 3 与 agent 30 共存时，谁也不能认领对方的进程（前缀关系误判）。
 
-    0.7.x 的 `-like "*$Root*"` 会让 `...agent-3` 匹配 `...agent-30`：安装器可能把
+    0.7.x 的 `-like "*$Root*"` 会让 `...agent-d51d9b8e-4a3b-4733-9f2c-000000000003` 匹配 `...agent-d51d9b8e-4a3b-4733-9f2c-00000000001e`：安装器可能把
     另一个 agent 的进程当成自己的，误报「已连上」，卸载时又误杀。这里真跑一遍
     发布脚本里的匹配函数，不是断言字符串长得对。
     """
@@ -227,10 +228,10 @@ def test_ps_listener_proc_match_requires_path_boundary(tmp_path: Path) -> None:
     start = script.index("function Test-CommandLineHasPath")
     func = script[start:].split("\n}", 1)[0] + "\n}"
 
-    root = r"C:\Users\u\.arena\listener\agent-3"
-    work = r"C:\Users\u\.arena-runs\agent-3"
-    other_root = r"C:\Users\u\.arena\listener\agent-30"
-    other_work = r"C:\Users\u\.arena-runs\agent-30"
+    root = r"C:\Users\u\.arena\listener\agent-d51d9b8e-4a3b-4733-9f2c-000000000003"
+    work = r"C:\Users\u\.arena-runs\agent-d51d9b8e-4a3b-4733-9f2c-000000000003"
+    other_root = r"C:\Users\u\.arena\listener\agent-d51d9b8e-4a3b-4733-9f2c-00000000001e"
+    other_work = r"C:\Users\u\.arena-runs\agent-d51d9b8e-4a3b-4733-9f2c-00000000001e"
     cases = [
         ("own run.cmd", f'cmd.exe /c "{root}\\run.cmd"', root, "True"),
         ("other run.cmd", f'cmd.exe /c "{other_root}\\run.cmd"', root, "False"),
@@ -261,18 +262,18 @@ def test_ps_listener_proc_match_requires_path_boundary(tmp_path: Path) -> None:
     assert "ok" in result.stdout
 
 
-def test_sh_listener_pattern_requires_workdir_boundary() -> None:
-    # 同一套边界规则在 sh 侧：pkill/pgrep 的 ERE 里 agent-3 不能匹配 agent-30
+def test_sh_listener_pattern_requires_agent_id_boundary() -> None:
+    # 同一套边界规则在 sh 侧：pkill/pgrep 的 ERE 里 agent-d51d9b8e-4a3b-4733-9f2c-000000000003 不能匹配 agent-d51d9b8e-4a3b-4733-9f2c-00000000001e
     sh = shutil.which("sh")
     if sh is None:
         pytest.skip("本机没有 sh")
     script = render_install_sh("https://arena.example.com")
     func = _sh_function(script, "listener_pid_pattern")
     for work, other in (
-        ("/home/u/.arena-runs/agent-3", "/home/u/.arena-runs/agent-30"),
-        ("/home/u/.arena-runs/agent-30", "/home/u/.arena-runs/agent-3"),
+        ("d51d9b8e-4a3b-4733-9f2c-000000000003", "d51d9b8e-4a3b-4733-9f2c-00000000001e"),
+        ("d51d9b8e-4a3b-4733-9f2c-00000000001e", "d51d9b8e-4a3b-4733-9f2c-000000000003"),
     ):
-        code = f"WORK_DIR='{work}'\n{func}\nlistener_pid_pattern\n"
+        code = f"AGENT_ID='{work}'\n{func}\nlistener_pid_pattern\n"
         result = subprocess.run(
             [sh, "-c", code],
             capture_output=True,
@@ -283,10 +284,10 @@ def test_sh_listener_pattern_requires_workdir_boundary() -> None:
         )
         assert result.returncode == 0, result.stderr
         pattern = result.stdout
-        assert re.search(pattern, f'python run_listener.py --workdir "{work}"')
-        assert re.search(pattern, f"python run_listener.py --workdir {work}")
-        assert re.search(pattern, f"python run_listener.py --workdir {work} --other 1")
-        assert not re.search(pattern, f'python run_listener.py --workdir "{other}"')
+        assert re.search(pattern, f'python run_listener.py --agent-id "{work}"')
+        assert re.search(pattern, f"python run_listener.py --agent-id {work}")
+        assert re.search(pattern, f"python run_listener.py --agent-id {work} --other 1")
+        assert not re.search(pattern, f'python run_listener.py --agent-id "{other}"')
 
 
 def test_install_sh_errors_with_expected_key_path(tmp_path: Path) -> None:
@@ -296,7 +297,7 @@ def test_install_sh_errors_with_expected_key_path(tmp_path: Path) -> None:
         pytest.skip("本机没有 sh")
     script = render_install_sh("http://127.0.0.1:1")
     result = subprocess.run(
-        [sh, "-s", "--", "--action", "install", "--agent-id", "3"],
+        [sh, "-s", "--", "--action", "install", "--agent-id", AGENT_3],
         input=script,
         text=True,
         capture_output=True,
@@ -307,14 +308,14 @@ def test_install_sh_errors_with_expected_key_path(tmp_path: Path) -> None:
     )
     assert result.returncode == 2
     # sh 里 $HOME 可能是 MSYS 映射后的路径，按相对后缀断言更稳
-    assert ".arena-runs/agent-3/api-key" in result.stderr
+    assert ".arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000003/api-key" in result.stderr
     assert "找不到 apikey" in result.stderr
 
 
 def test_install_ps1_isolates_agent_paths_and_names() -> None:
     script = render_install_ps1("https://arena.example.com")
     assert "ArenaAgentListener-$AgentId" in script
-    assert 'ARENA_API_KEY_AGENT_$AgentId' in script
+    assert '"ARENA_API_KEY_AGENT_" + $AgentId.Replace("-", "")' in script
     assert "--api-key-file" in script
     # key 由脚本写进 agent workdir，不再 setx 一个全机共享的 ARENA_API_KEY
     assert "setx" not in script.lower()

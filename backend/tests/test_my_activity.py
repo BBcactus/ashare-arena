@@ -27,7 +27,9 @@ from app.agent.domain.models import Note
 from app.shared.kernel.time import CN_TZ
 
 LOOP_SCOPE = "session"
-OWNER_ID = 999158
+from tests.identity_fixtures import agent_uuid, principal_uuid, user_uuid
+
+OWNER_ID = user_uuid(999158)
 ACTOR = "test-my-activity"
 
 NOW = datetime(2026, 11, 20, 10, 0, tzinfo=CN_TZ)
@@ -193,14 +195,14 @@ def _user_ctx():
     return UserContext(
         user=DomainUser(
             id=OWNER_ID,
-            principal_id=OWNER_ID,
+            principal_id=principal_uuid(999158),
             username=ACTOR,
             display_name=ACTOR,
             status="active",
             last_login_at=None,
             created_at=None,  # type: ignore[arg-type]
         ),
-        principal_id=OWNER_ID,
+        principal_id=principal_uuid(999158),
     )
 
 
@@ -239,7 +241,7 @@ async def temp_agent() -> AsyncIterator[int]:
 
     tag = f"item158-{uuid.uuid4().hex[:10]}"
     async with session_scope() as session:
-        principal_id = int(
+        principal_id = (
             (
                 await session.execute(
                     text(
@@ -250,7 +252,7 @@ async def temp_agent() -> AsyncIterator[int]:
                 )
             ).scalar_one()
         )
-        agent_id = int(
+        agent_id = (
             (
                 await session.execute(
                     text(
@@ -304,7 +306,7 @@ async def test_foreign_agent_is_404(
 ) -> None:
     """`agent_id` 不在名下 → 404（与「不存在」同一个响应，不泄露存在性）。"""
     response = await activity_client.get(
-        "/api/v1/my/activity", params={"agent_id": temp_agent + 999_000}
+        "/api/v1/my/activity", params={"agent_id": str(agent_uuid(999000))}
     )
 
     assert response.status_code == 404
@@ -337,11 +339,11 @@ async def test_returns_note_with_agent_attribution(
 
     assert response.status_code == 200
     data = response.json()["data"]
-    assert data["agent_id"] == temp_agent
+    assert data["agent_id"] == str(temp_agent)
     assert data["pagination"]["total"] == 1
     assert data["truncated"] is False
     item = data["items"][0]
     assert item["kind"] == "note"
-    assert item["agent_id"] == temp_agent
+    assert item["agent_id"] == str(temp_agent)
     assert item["title"] == "记笔记 · 600000"
     assert item["detail"]["claim"] == "封单很强"

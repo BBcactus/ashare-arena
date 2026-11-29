@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 /**
  * turn 事件流客户端（`GET /api/v1/turns/{batch}/events`）。
  *
@@ -20,7 +21,7 @@ export interface StreamTurnOptions {
   /** 已消费到的序号：断线重连只补后面的 */
   afterSequence?: number | null;
   /** 这一轮属于哪个 agent（必填：`/turns/*` 是 agent 通道，没有全局兜底） */
-  agentId: number | null;
+  agentId: AgentId | null;
   onEvent: (event: TurnStreamEvent) => void;
 }
 

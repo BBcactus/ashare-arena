@@ -20,6 +20,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 import pytest
 from pydantic import BaseModel
@@ -309,9 +310,10 @@ async def test_account_money_fields_are_strings(api_client) -> None:
         "total_pnl",
     ):
         _assert_str(fact, field)
-    # id 类是 number（account_id 才是规范名，id 是历史别名，见 api-contract §3.2）
     for field in ("id", "account_id", "principal_id"):
-        _assert_int(fact, field)
+        value = _assert_str(fact, field)
+        assert str(UUID(value)) == value
+    assert fact["id"] == fact["account_id"]
     day = _assert_str(fact, "day_start_date")
     assert DATE_RE.match(day), f"day_start_date 必须是 YYYY-MM-DD，实际 {day!r}"
     _assert_all_times_beijing(data)

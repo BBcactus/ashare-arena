@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
+from uuid import UUID
 
 from app.identity.domain.models import (
     Agent,
@@ -23,12 +24,12 @@ class IdentityRepositoryPort(Protocol):
 
     async def create_principal(self, *, kind: str, display_name: str) -> Principal: ...
 
-    async def get_principal(self, principal_id: int) -> Principal | None: ...
+    async def get_principal(self, principal_id: UUID) -> Principal | None: ...
 
     async def create_agent(
         self,
         *,
-        principal_id: int,
+        principal_id: UUID,
         name: str,
         role: str,
         max_position_pct: float,
@@ -39,20 +40,20 @@ class IdentityRepositoryPort(Protocol):
         memory_namespace: str,
         max_held_orders_per_day: int = 10,
         playbook_id: int | None = None,
-        owner_user_id: int | None = None,
+        owner_user_id: UUID | None = None,
     ) -> Agent: ...
 
-    async def get_agent(self, agent_id: int) -> Agent | None: ...
+    async def get_agent(self, agent_id: UUID) -> Agent | None: ...
 
-    async def get_agent_by_principal(self, principal_id: int) -> Agent | None: ...
+    async def get_agent_by_principal(self, principal_id: UUID) -> Agent | None: ...
 
     async def list_agents(self) -> list[Agent]: ...
 
-    async def list_agents_by_owner(self, owner_user_id: int) -> list[Agent]: ...
+    async def list_agents_by_owner(self, owner_user_id: UUID) -> list[Agent]: ...
 
     async def list_agents_by_owner_page(
         self,
-        owner_user_id: int,
+        owner_user_id: UUID,
         *,
         offset: int,
         limit: int,
@@ -67,13 +68,13 @@ class IdentityRepositoryPort(Protocol):
         """
         ...
 
-    async def get_agent_by_owner(self, owner_user_id: int, agent_id: int) -> Agent | None:
+    async def get_agent_by_owner(self, owner_user_id: UUID, agent_id: UUID) -> Agent | None:
         """按「归属人 + id」取单个 agent；别人的 id 查不到（调用方转 404）。"""
         ...
 
     async def update_agent_profile(
         self,
-        agent_id: int,
+        agent_id: UUID,
         *,
         name: str | None = None,
         role: str | None = None,
@@ -94,7 +95,7 @@ class IdentityRepositoryPort(Protocol):
         ...
 
     async def replace_additional_playbooks(
-        self, agent_id: int, playbook_ids: Sequence[int]
+        self, agent_id: UUID, playbook_ids: Sequence[int]
     ) -> None:
         """整组替换附加打法（空列表 = 清空），由调用方负责去重与可见性校验。
 
@@ -104,16 +105,16 @@ class IdentityRepositoryPort(Protocol):
         ...
 
     async def set_agent_engine(
-        self, agent_id: int, engine: str | None, bound_at: datetime | None
+        self, agent_id: UUID, engine: str | None, bound_at: datetime | None
     ) -> Agent | None:
         """绑定 / 解绑执行端（`engine=None` = 解绑）。"""
         ...
 
-    async def set_agent_status(self, agent_id: int, status: str) -> Agent | None:
+    async def set_agent_status(self, agent_id: UUID, status: str) -> Agent | None:
         """改状态（`disabled` = 停用）。"""
         ...
 
-    async def mark_agent_deleted(self, agent_id: int, at: datetime) -> Agent | None:
+    async def mark_agent_deleted(self, agent_id: UUID, at: datetime) -> Agent | None:
         """软删：置 `deleted_at` 并把状态落到 `disabled`（有历史的 agent 用）。"""
         ...
 
@@ -136,7 +137,7 @@ class IdentityRepositoryPort(Protocol):
     async def create_user_account(
         self,
         *,
-        principal_id: int,
+        principal_id: UUID,
         username: str,
         password_hash: str,
         display_name: str,
@@ -144,27 +145,27 @@ class IdentityRepositoryPort(Protocol):
 
     async def get_user_by_username(self, username: str) -> UserAccount | None: ...
 
-    async def get_user_by_principal(self, principal_id: int) -> UserAccount | None: ...
+    async def get_user_by_principal(self, principal_id: UUID) -> UserAccount | None: ...
 
-    async def get_user_by_id(self, user_account_id: int) -> UserAccount | None: ...
+    async def get_user_by_id(self, user_account_id: UUID) -> UserAccount | None: ...
 
     async def list_user_accounts(self) -> list[UserAccount]:
         """管理后台用户列表（按 id 升序，注册顺序）。"""
         ...
 
-    async def update_user_password(self, user_account_id: int, *, password_hash: str) -> None: ...
+    async def update_user_password(self, user_account_id: UUID, *, password_hash: str) -> None: ...
 
-    async def update_user_status(self, user_account_id: int, *, status: str) -> UserAccount | None:
+    async def update_user_status(self, user_account_id: UUID, *, status: str) -> UserAccount | None:
         """active / disabled；停用后登录与已登录用户都会被拒。"""
         ...
 
     async def update_user_display_name(
-        self, user_account_id: int, *, display_name: str
+        self, user_account_id: UUID, *, display_name: str
     ) -> UserAccount | None: ...
 
-    async def touch_user_login(self, user_account_id: int, *, at: datetime) -> None: ...
+    async def touch_user_login(self, user_account_id: UUID, *, at: datetime) -> None: ...
 
-    async def get_password_hash(self, user_account_id: int) -> str | None:
+    async def get_password_hash(self, user_account_id: UUID) -> str | None:
         """只给登录校验用：哈希不挂在值对象上，避免到处流转。"""
         ...
 
@@ -173,7 +174,7 @@ class IdentityRepositoryPort(Protocol):
     async def create_api_key(
         self,
         *,
-        principal_id: int,
+        principal_id: UUID,
         key_hash: str,
         name: str,
         expires_at: datetime | None,
@@ -187,15 +188,15 @@ class IdentityRepositoryPort(Protocol):
 
     async def revoke_api_key(self, key_id: int, at: datetime) -> None: ...
 
-    async def list_api_keys(self, principal_id: int) -> list[ApiKey]: ...
+    async def list_api_keys(self, principal_id: UUID) -> list[ApiKey]: ...
 
     # -- pairing ----------------------------------------------------------
 
     async def create_pairing_code(
         self,
         *,
-        principal_id: int,
-        agent_id: int | None,
+        principal_id: UUID,
+        agent_id: UUID | None,
         code_hash: str,
         expires_at: datetime,
         engine: str | None = None,
@@ -211,8 +212,8 @@ class IdentityRepositoryPort(Protocol):
         self,
         *,
         session_id: str,
-        principal_id: int,
-        agent_id: int | None,
+        principal_id: UUID,
+        agent_id: UUID | None,
         kind: str,
         origin: str,
         access: str,
@@ -222,7 +223,7 @@ class IdentityRepositoryPort(Protocol):
 
     async def get_session(self, session_id: str) -> PrincipalSession | None: ...
 
-    async def revoke_sessions_for_agent(self, agent_id: int, at: datetime) -> int: ...
+    async def revoke_sessions_for_agent(self, agent_id: UUID, at: datetime) -> int: ...
 
     async def commit(self) -> None: ...
 
@@ -319,7 +320,7 @@ class RoleCatalogPort(Protocol):
         self,
         playbook_ids: list[int],
         *,
-        viewer_user_id: int | None,
+        viewer_user_id: UUID | None,
         viewer_is_admin: bool = False,
     ) -> dict[int, PlaybookRef]:
         """这批打法里**当前查看者可见**的那些（id → 目录行 id/key/name）。
@@ -340,7 +341,7 @@ class AccountRulesSnapshot:
     `allowed_boards` 不会是空——账户未配时是 `("main",)`（fail-closed）。
     """
 
-    account_id: int
+    account_id: UUID
     mandate: dict[str, Any]
     allowed_boards: tuple[str, ...]
     allowed_playbooks: tuple[str, ...]
@@ -355,4 +356,4 @@ class AgentAccountRulesPort(Protocol):
     role profile / settings 默认（设计 §7.1 的二级兜底）。
     """
 
-    async def default_account_rules(self, agent_id: int) -> AccountRulesSnapshot | None: ...
+    async def default_account_rules(self, agent_id: UUID) -> AccountRulesSnapshot | None: ...

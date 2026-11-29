@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from typing import Any, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
@@ -92,7 +93,7 @@ class DailyWakeLimitBody(BaseModel):
     max_wakes_per_day: StrictInt = Field(gt=0)
 
 
-async def _owned_agent_id(session, user, agent_id: int) -> int:
+async def _owned_agent_id(session, user, agent_id: UUID) -> UUID:
     """确认这个 agent 属于当前用户；不是就 404（与 `user_routes._owned_agent` 同口径）。"""
     if not await SqlAgentDirectory(session).owned_by(agent_id, user.user.id):
         raise NotFound("agent 不存在", code="agent.not_owned")
@@ -100,7 +101,7 @@ async def _owned_agent_id(session, user, agent_id: int) -> int:
 
 
 @router.get("/my/agents/{agent_id}/subscription")
-async def get_my_agent_subscription(user: UserDep, agent_id: int):
+async def get_my_agent_subscription(user: UserDep, agent_id: UUID):
     """当前订阅 + 可订阅事件类型全量（用户端「订阅」页的一次性读）。
 
     附带 `sources` / `suggested_subscriptions`：每条订阅是角色预设、打法预设还是手动，
@@ -116,7 +117,7 @@ async def get_my_agent_subscription(user: UserDep, agent_id: int):
 
 @router.put("/my/agents/{agent_id}/subscription")
 async def put_my_agent_subscription(
-    user: UserDep, agent_id: int, body: SubscriptionBody
+    user: UserDep, agent_id: UUID, body: SubscriptionBody
 ):
     """整条替换订阅；空 `on` / 未知类型 / 非法预算一律 422。"""
     async with session_scope() as session:
@@ -161,7 +162,7 @@ async def put_my_agent_subscription(
 
 
 @router.patch("/my/agents/{agent_id}/subscription/budget")
-async def patch_my_subscription_budget(user: UserDep, agent_id: int, body: DailyWakeLimitBody):
+async def patch_my_subscription_budget(user: UserDep, agent_id: UUID, body: DailyWakeLimitBody):
     async with session_scope() as session:
         await _owned_agent_id(session, user, agent_id)
         store = SqlEventStore(session)
@@ -183,7 +184,7 @@ async def patch_my_subscription_budget(user: UserDep, agent_id: int, body: Daily
 
 @router.put("/my/agents/{agent_id}/subscription/types/{event_type}")
 async def put_my_subscription_type(
-    user: UserDep, agent_id: int, event_type: str, body: SubscriptionTypeBody
+    user: UserDep, agent_id: UUID, event_type: str, body: SubscriptionTypeBody
 ):
     async with session_scope() as session:
         await _owned_agent_id(session, user, agent_id)
@@ -206,7 +207,7 @@ async def put_my_subscription_type(
 
 @router.get("/my/agents/{agent_id}/subscription/types/{event_type}/events")
 async def my_subscription_events(
-    user: UserDep, agent_id: int, event_type: str,
+    user: UserDep, agent_id: UUID, event_type: str,
     before_id: int | None = Query(None, ge=1), limit: int = Query(20, ge=1, le=100),
     delivery: Literal["all", "queued", "skipped"] = "all",
 ):

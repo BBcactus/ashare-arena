@@ -458,7 +458,7 @@ def section_spans(sections: list[PromptSection], content: str) -> list[dict[str,
 class WakeContext:
     """一次唤醒的输入事实（全部来自服务端，Listener 不加工业务）。"""
 
-    agent_id: int
+    agent_id: str
     agent_name: str
     session_id: str
     origin: str = ""

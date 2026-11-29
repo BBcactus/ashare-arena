@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 /**
  * 单聊乐观回合的 agent 归属（纯函数，`chat-turns.test.ts` 覆盖）。
  *
@@ -22,7 +23,7 @@ export interface TurnLike {
 
 /** 一条乐观回合 + 它发给了谁。 */
 export interface AgentScopedTurn<T extends TurnLike> {
-  agentId: number | null;
+  agentId: AgentId | null;
   turn: T;
 }
 
@@ -36,7 +37,7 @@ export interface ChatTurnDerivation<T extends TurnLike> {
 export function deriveChatTurns<T extends TurnLike>(
   turns: AgentScopedTurn<T>[],
   items: Pick<ChatMessage, "role" | "batch_id" | "client_message_id">[],
-  agentId: number | null,
+  agentId: AgentId | null,
   /**
    * 服务端事实：该 agent 当前正在跑的一轮的 batch（`GET /chat/active-turn`）。
    * 规则唤醒没有用户消息，`items` 里派生不出 batch——这一轮的思考 / 工具调用

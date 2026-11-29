@@ -26,10 +26,11 @@ from app.agent.infrastructure.models import (
     RunPrompt,
 )
 from app.shared.infra.db import session_scope
+from tests.identity_fixtures import agent_uuid
 
 LOOP_SCOPE = "session"
 #: 探针 agent：99 段避开真 agent（同 `test_agent_context_read_db` 的约定）。
-PROBE_AGENT_ID = 993711
+PROBE_AGENT_ID = agent_uuid(993711)
 NOW = datetime(2026, 11, 26, 4, 10, tzinfo=UTC)
 OLD = NOW - timedelta(days=40)  # 超期（保留 30 天）
 FRESH = NOW - timedelta(days=1)  # 未超期

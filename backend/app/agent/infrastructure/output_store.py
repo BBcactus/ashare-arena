@@ -13,11 +13,13 @@ import os
 import re
 import tempfile
 from pathlib import Path
+from uuid import UUID
 
 from app.core.config import settings
+from app.shared.kernel.uuid_values import UUID_TEXT_PATTERN
 
 _CONTENT_NAME = "content.md"
-_REL_PATH_RE = re.compile(r"^(\d{1,19})/(\d{1,19})/content\.md$")
+_REL_PATH_RE = re.compile(rf"^({UUID_TEXT_PATTERN})/(\d{{1,19}})/content\.md$")
 
 
 class OutputFileStore:
@@ -26,8 +28,8 @@ class OutputFileStore:
     def __init__(self, root: str | Path | None = None) -> None:
         self.root = Path(root if root is not None else settings.output_dir).resolve()
 
-    def put(self, *, agent_id: int, output_id: int, content: str) -> str:
-        target = self.root / str(int(agent_id)) / str(int(output_id)) / _CONTENT_NAME
+    def put(self, *, agent_id: UUID, output_id: int, content: str) -> str:
+        target = self.root / str(agent_id) / str(int(output_id)) / _CONTENT_NAME
         target.parent.mkdir(parents=True, exist_ok=True)
         # 先写临时文件再 os.replace：进程被杀也不会留下半个正文。
         fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".tmp-", suffix=".md")
@@ -38,11 +40,11 @@ class OutputFileStore:
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
-        return f"{int(agent_id)}/{int(output_id)}/{_CONTENT_NAME}"
+        return f"{agent_id}/{int(output_id)}/{_CONTENT_NAME}"
 
     def path(self, rel_path: str) -> Path | None:
         """相对路径 → 盘上路径；形状不对或越界返回 None（当不存在）。"""
-        match = _REL_PATH_RE.match(rel_path or "")
+        match = _REL_PATH_RE.fullmatch(rel_path or "")
         if match is None:
             return None
         return self.root / match.group(1) / match.group(2) / _CONTENT_NAME

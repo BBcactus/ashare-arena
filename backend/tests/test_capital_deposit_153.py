@@ -38,16 +38,16 @@ def _deposit_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class Fixture(NamedTuple):
-    principal_id: int
-    user_id: int
-    other_principal_id: int
+    principal_id: uuid.UUID
+    user_id: uuid.UUID
+    other_principal_id: uuid.UUID
     headers: dict[str, str]
     other_headers: dict[str, str]
 
 
 async def _make_user(session) -> tuple[int, int]:
     tag = f"item153-{uuid.uuid4().hex[:10]}"
-    principal_id = int(
+    principal_id = (
         (
             await session.execute(
                 text(
@@ -58,7 +58,7 @@ async def _make_user(session) -> tuple[int, int]:
             )
         ).scalar_one()
     )
-    user_id = int(
+    user_id = (
         (
             await session.execute(
                 text(
@@ -73,10 +73,10 @@ async def _make_user(session) -> tuple[int, int]:
     return principal_id, user_id
 
 
-def _headers(principal_id: int, user_id: int, tag: str) -> dict[str, str]:
+def _headers(principal_id: uuid.UUID, user_id: uuid.UUID, tag: str) -> dict[str, str]:
     token, _ = encode_token(
         subject=principal_id,
-        claims={"uid": user_id, "name": tag},
+        claims={"uid": str(user_id), "name": tag},
         secret=settings.user_jwt_secret,
         ttl_hours=1,
     )
@@ -293,7 +293,7 @@ async def test_apikey_cannot_deposit(
 
     tag = f"item153-agent-{uuid.uuid4().hex[:10]}"
     async with session_scope() as session:
-        agent_principal_id = int(
+        agent_principal_id = (
             (
                 await session.execute(
                     text(
@@ -304,7 +304,7 @@ async def test_apikey_cannot_deposit(
                 )
             ).scalar_one()
         )
-        agent_id = int(
+        agent_id = (
             (
                 await session.execute(
                     text(
@@ -359,7 +359,7 @@ async def test_other_principal_forbidden(
 ) -> None:
     response = await api_client.post(
         "/api/v1/my/capital/deposit",
-        json={"amount": 1000, "principal_id": fixture.other_principal_id},
+        json={"amount": 1000, "principal_id": str(fixture.other_principal_id)},
         headers=fixture.headers,
     )
     assert response.status_code == 403, response.text

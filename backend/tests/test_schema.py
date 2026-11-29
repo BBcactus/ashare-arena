@@ -83,6 +83,7 @@ EXPECTED_TABLES = {
     # 日终权益快照（日历两种盈亏口径的唯一数据源）
     "account_equity_daily",
     # identity（身份接入）
+    "identity_uuid_map",
     "principal",
     "agent",
     "agent_playbook_link",
@@ -150,6 +151,7 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "risk_breaker",
     "agent_account_binding",
     "account_equity_daily",
+    "identity_uuid_map",
     # identity / agent 表由各自领域管理（无 ingested_at）
     "principal",
     "agent",

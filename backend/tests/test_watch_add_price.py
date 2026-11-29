@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import uuid
 from typing import Any
+from uuid import UUID
 
 import pytest
 from httpx import AsyncClient
@@ -26,6 +27,7 @@ from app.agent.application.watchlist import AddWatch
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.time import to_beijing_iso
+from tests.identity_fixtures import agent_uuid
 from tests.test_chat_watchlist import FakeAgentRepo
 from tests.test_watch_evaluator import NOW, FakeQuotes, _quote
 
@@ -44,7 +46,7 @@ def repo() -> FakeAgentRepo:
 async def test_add_watch_snapshots_quote(repo: FakeAgentRepo) -> None:
     quotes = FakeQuotes({"600000": _quote(price="10.50", change_pct="0.0512")})
 
-    fact = await AddWatch(repo, quotes).execute(agent_id=1, code="600000", now=NOW)
+    fact = await AddWatch(repo, quotes).execute(agent_id=agent_uuid(1), code="600000", now=NOW)
 
     assert fact["add_price"] == "10.5000"
     assert fact["add_change_pct"] == "0.051200"  # ratio 原样，前端自己乘 100
@@ -57,7 +59,7 @@ async def test_add_watch_snapshots_quote(repo: FakeAgentRepo) -> None:
 async def test_add_watch_without_quote_source_keeps_snapshot_null(
     repo: FakeAgentRepo,
 ) -> None:
-    fact = await AddWatch(repo).execute(agent_id=1, code="600000", now=NOW)
+    fact = await AddWatch(repo).execute(agent_id=agent_uuid(1), code="600000", now=NOW)
 
     assert fact["add_price"] is None
     assert fact["add_change_pct"] is None
@@ -69,7 +71,7 @@ async def test_add_watch_with_quote_miss_keeps_snapshot_null(repo: FakeAgentRepo
     """行情端口在，但这只票没报价（停牌 / 代码写错）——建 watch 成功、三字段 None。"""
     quotes = FakeQuotes({"000001": _quote(code="000001")})
 
-    fact = await AddWatch(repo, quotes).execute(agent_id=1, code="600000", now=NOW)
+    fact = await AddWatch(repo, quotes).execute(agent_id=agent_uuid(1), code="600000", now=NOW)
 
     assert fact["add_price"] is None
     assert fact["add_quote_at"] is None
@@ -85,7 +87,7 @@ async def test_add_watch_zero_price_is_not_a_snapshot(repo: FakeAgentRepo) -> No
         {"600000": _quote(price="0", limit_up=None, limit_down=None, change_pct="0")}
     )
 
-    fact = await AddWatch(repo, quotes).execute(agent_id=1, code="600000", now=NOW)
+    fact = await AddWatch(repo, quotes).execute(agent_id=agent_uuid(1), code="600000", now=NOW)
 
     assert fact["add_price"] is None
     assert fact["add_change_pct"] is None
@@ -98,7 +100,7 @@ async def test_add_watch_zero_price_is_not_a_snapshot(repo: FakeAgentRepo) -> No
 async def test_add_watch_survives_quote_source_failure(repo: FakeAgentRepo) -> None:
     quotes = FakeQuotes(error=DataUnavailable("行情源不可用"))
 
-    fact = await AddWatch(repo, quotes).execute(agent_id=1, code="600000", now=NOW)
+    fact = await AddWatch(repo, quotes).execute(agent_id=agent_uuid(1), code="600000", now=NOW)
 
     assert fact["add_price"] is None
     assert fact["add_change_pct"] is None
@@ -118,7 +120,7 @@ async def _temp_agent() -> tuple[int, dict[str, str]]:
 
     tag = f"watchprice-{uuid.uuid4().hex[:10]}"
     async with session_scope() as session:
-        principal_id = int(
+        principal_id = (
             (
                 await session.execute(
                     text(
@@ -129,7 +131,7 @@ async def _temp_agent() -> tuple[int, dict[str, str]]:
                 )
             ).scalar_one()
         )
-        agent_id = int(
+        agent_id = (
             (
                 await session.execute(
                     text(
@@ -147,7 +149,7 @@ async def _temp_agent() -> tuple[int, dict[str, str]]:
     return agent_id, {"Authorization": f"Bearer {plain}"}
 
 
-async def _drop_temp_agent(agent_id: int) -> None:
+async def _drop_temp_agent(agent_id: UUID) -> None:
     async with session_scope() as session:
         await session.execute(
             text("DELETE FROM watch_item WHERE agent_id = :aid"), {"aid": agent_id}

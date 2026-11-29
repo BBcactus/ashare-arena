@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Any
+from uuid import UUID
 
 from app.shared.events.domain.catalog import (
     EVENT_LABELS,
@@ -110,11 +111,11 @@ class GetAgentSubscription:
 
     store: EventStorePort
 
-    async def execute(self, agent_id: int) -> dict[str, Any]:
+    async def execute(self, agent_id: UUID) -> dict[str, Any]:
         policy = await self._load(agent_id)
         return _payload(agent_id, policy)
 
-    async def _load(self, agent_id: int) -> WakePolicyRecord | None:
+    async def _load(self, agent_id: UUID) -> WakePolicyRecord | None:
         policies = await self.store.list_policies(agent_ids=[agent_id])
         return policies[0] if policies else None
 
@@ -132,7 +133,7 @@ class UpdateAgentSubscription:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         on: Iterable[str] | None = None,
         where: dict[str, Any] | None = None,
         priority: int | None = None,
@@ -167,7 +168,7 @@ class UpdateAgentSubscription:
         )
         return await self._save(current, policy, by)
 
-    async def update_daily_limit(self, agent_id: int, limit: int, *, by: str) -> dict[str, Any]:
+    async def update_daily_limit(self, agent_id: UUID, limit: int, *, by: str) -> dict[str, Any]:
         change = _validate_budget({"max_wakes_per_day": limit})
         current = await self._load(agent_id)
         if current is None:
@@ -198,7 +199,7 @@ class UpdateAgentSubscription:
         return _payload(agent_id, saved)
 
     async def update_type(
-        self, agent_id: int, event_type: str, *, subscribed: bool,
+        self, agent_id: UUID, event_type: str, *, subscribed: bool,
         cooldown_seconds: int | None, by: str, market_feed: dict | None = None,
     ) -> dict[str, Any]:
         if not is_registered(event_type):
@@ -243,12 +244,12 @@ class UpdateAgentSubscription:
             agent_id=agent_id, on=on, budget=budget, priority=None, where=None, partial=True, by=by,
         )
 
-    async def _load(self, agent_id: int) -> WakePolicyRecord | None:
+    async def _load(self, agent_id: UUID) -> WakePolicyRecord | None:
         policies = await self.store.list_policies(agent_ids=[agent_id])
         return policies[0] if policies else None
 
 
-def _payload(agent_id: int, policy: WakePolicyRecord | None) -> dict[str, Any]:
+def _payload(agent_id: UUID, policy: WakePolicyRecord | None) -> dict[str, Any]:
     if policy is None:
         return {
             "agent_id": agent_id,

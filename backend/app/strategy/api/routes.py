@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, Field
@@ -71,8 +72,8 @@ class Actor:
 
     actor_type: str  # admin / agent / owner
     actor_id: str
-    agent_id: int | None = None
-    user_id: int | None = None
+    agent_id: UUID | None = None
+    user_id: UUID | None = None
     is_admin: bool = False
 
 
@@ -144,7 +145,7 @@ class PlaybookCreateBody(BaseModel):
     template: dict[str, Any] = Field(..., description="声明式模板，至少含 mode/sizing_pct/stop_loss_pct")
     description: str | None = Field(None, max_length=2000)
     source: str | None = Field(None, description="preset / user / agent（agent 凭证调用时强制 agent）")
-    agent_id: int | None = Field(None, description="仅管理员可指定；agent 调用时忽略")
+    agent_id: UUID | None = Field(None, description="仅管理员可指定；agent 调用时忽略")
     visibility: str | None = Field(None, description="private / public，默认 private")
     status: str | None = Field(None, description="active / draft，默认 active")
 
@@ -210,7 +211,7 @@ class RoleCreateBody(BaseModel):
         None, description="交付契约：deliverable / format / sections / requires_evidence"
     )
     source: str | None = Field(None, description="preset / user / agent（agent 调用时强制 agent）")
-    agent_id: int | None = Field(None, description="仅管理员可指定；agent 调用时忽略")
+    agent_id: UUID | None = Field(None, description="仅管理员可指定；agent 调用时忽略")
     visibility: str | None = Field(None, description="private / public，默认 private")
     status: str | None = Field(None, description="active / draft")
 

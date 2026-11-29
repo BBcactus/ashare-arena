@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Lock } from "lucide-react";
 
@@ -87,7 +88,7 @@ function ToolColumn({
  * strategy.config」，开关直接给**这一个 agent** 写能力覆盖（`capabilities_override`），
  * 不动同角色的其它 agent。左栏之外的「其它不可见」是角色配置问题，这里只报数。
  */
-export function AdminAgentToolsTab({ agentId }: { agentId: number }) {
+export function AdminAgentToolsTab({ agentId }: { agentId: AgentId }) {
   const queryClient = useQueryClient();
   const tools = useQuery({
     queryKey: ["admin", "agent", agentId, "tools"],

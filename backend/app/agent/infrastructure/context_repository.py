@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 import sqlalchemy as sa
 from sqlalchemy import and_, func, or_, select
@@ -70,7 +71,7 @@ class SqlContextReader:
 
     @staticmethod
     def _filters(
-        agent_id: int,
+        agent_id: UUID,
         *,
         since: datetime | None = None,
         until: datetime | None = None,
@@ -103,7 +104,7 @@ class SqlContextReader:
 
     async def sessions(
         self,
-        agent_id: int,
+        agent_id: UUID,
         *,
         since: datetime | None = None,
         until: datetime | None = None,
@@ -127,7 +128,7 @@ class SqlContextReader:
         return await self._session_items(filters, cursor=cursor, limit=limit)
 
     async def session(
-        self, agent_id: int, context_session_id: str | None
+        self, agent_id: UUID, context_session_id: str | None
     ) -> dict[str, Any] | None:
         """单个会话的聚合头；`None` 表示未分组桶（老 listener、CLI 新会话首轮等没会话号的行）。"""
         filters = self._filters(agent_id)
@@ -296,7 +297,7 @@ class SqlContextReader:
     # ------------------------------------------------------------ 会话内轮次
 
     async def context_prompts(
-        self, agent_id: int, context_session_id: str | None
+        self, agent_id: UUID, context_session_id: str | None
     ) -> list[RunPrompt]:
         """一个会话下所有轮的元数据行（`content` 延迟加载，列表不吐正文）。"""
         statement = (
@@ -322,7 +323,7 @@ class SqlContextReader:
         }
 
     async def tool_counts(
-        self, agent_id: int, batch_ids: list[str]
+        self, agent_id: UUID, batch_ids: list[str]
     ) -> dict[str, int]:
         """每个 batch 的 tool_call 次数（按 call_id 去重，状态推进不重复计数）。"""
         if not batch_ids:
@@ -363,7 +364,7 @@ class SqlContextReader:
         return await self.db.get(RunRecord, run_id)
 
     async def chat_messages(
-        self, agent_id: int, batch_ids: list[str]
+        self, agent_id: UUID, batch_ids: list[str]
     ) -> list[ChatMessage]:
         if not batch_ids:
             return []
@@ -379,7 +380,7 @@ class SqlContextReader:
         return list((await self.db.execute(statement)).scalars())
 
     async def tool_events(
-        self, agent_id: int, batch_ids: list[str]
+        self, agent_id: UUID, batch_ids: list[str]
     ) -> list[AgentConversationEvent]:
         """单轮所有 tool_call/tool_result，按会话序号升序，供应用层配对。"""
         if not batch_ids:
@@ -403,7 +404,7 @@ class SqlContextReader:
         return list((await self.db.execute(statement)).scalars())
 
     async def event_kind_counts(
-        self, agent_id: int, batch_ids: list[str]
+        self, agent_id: UUID, batch_ids: list[str]
     ) -> dict[str, int]:
         if not batch_ids:
             return {}
@@ -429,7 +430,7 @@ class SqlContextReader:
 
     async def events(
         self,
-        agent_id: int,
+        agent_id: UUID,
         batch_ids: list[str],
         *,
         kind: str | None = None,

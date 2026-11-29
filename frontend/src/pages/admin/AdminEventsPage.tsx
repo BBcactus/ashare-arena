@@ -1,3 +1,5 @@
+import { isIdentityId } from "@/lib/identity-ids";
+import type { AgentId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState } from "@/components/market/data-state";
 import { Fragment, useMemo, useState } from "react";
@@ -178,7 +180,7 @@ function EventsTab({
   const query: AdminEventQuery = {
     types: filters.types.length > 0 ? filters.types : undefined,
     severities: filters.severities.length > 0 ? filters.severities : undefined,
-    agent: filters.agent.trim() ? Number(filters.agent.trim()) : undefined,
+    agent: filters.agent.trim() ? filters.agent.trim() : undefined,
     trace_id: filters.trace_id.trim() || undefined,
     dedupe_key: filters.dedupe_key.trim() || undefined,
     from: toIso(filters.from),
@@ -187,10 +189,12 @@ function EventsTab({
     page_size: pageSize,
   };
 
+  const agentFilterValid = !query.agent || isIdentityId(query.agent);
   const events = useQuery({
     queryKey: ["admin", "events", query],
     queryFn: () => listAdminEvents(query),
-    placeholderData: (prev) => prev,
+    enabled: agentFilterValid,
+    placeholderData: agentFilterValid ? (prev) => prev : undefined,
   });
 
   const filtered =
@@ -217,9 +221,10 @@ function EventsTab({
         />
         <Input
           className="h-8 w-24"
-          inputMode="numeric"
+          autoCapitalize="none"
           value={filters.agent}
-          placeholder="agent id"
+          placeholder="Agent UUID"
+          aria-invalid={!agentFilterValid}
           aria-label="agent id"
           onChange={(event) => update({ agent: event.target.value })}
         />
@@ -792,7 +797,7 @@ function SubscriptionsTab({
   const [pageSize, setPageSize] = useState(50);
   const [hasBudget, setHasBudget] = useState(false);
   const [includeOrphans, setIncludeOrphans] = useState(false);
-  const [selected, setSelected] = useState<number | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
 
   const query: AdminEventSubscriptionQuery = {
     event_type: eventType ?? undefined,
@@ -964,7 +969,7 @@ function SubscriptionsTab({
   );
 }
 
-function SubscriptionDetail({ agentId }: { agentId: number }) {
+function SubscriptionDetail({ agentId }: { agentId: AgentId }) {
   const detail = useQuery({
     queryKey: ["admin", "event-subscription", agentId],
     queryFn: () => getAdminEventSubscription(agentId),
@@ -1191,7 +1196,9 @@ function PublishDialog({
     payload: payloadError ? {} : JSON.parse(payload || "{}"),
     dedupe_key: dedupeKey.trim() || undefined,
   };
-  const ready = !payloadError && input.subject_type !== "" && input.subject_id !== "";
+  const uuidSubject = ["agent", "principal", "user", "account"].includes(input.subject_type);
+  const subjectValid = uuidSubject ? isIdentityId(input.subject_id) : input.subject_id !== "";
+  const ready = !payloadError && input.subject_type !== "" && subjectValid;
 
   return (
     <>
@@ -1255,6 +1262,8 @@ function PublishDialog({
               <Input
                 id="publish-subject-id"
                 value={subjectId}
+                aria-invalid={subjectId.trim() !== "" && !subjectValid}
+                title={uuidSubject ? "请输入完整 UUID" : undefined}
                 onChange={(event) => setSubjectId(event.target.value)}
               />
             </div>

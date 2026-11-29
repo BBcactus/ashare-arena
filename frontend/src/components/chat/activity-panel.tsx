@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { ErrorState, EmptyState } from "@/components/market/data-state";
 /**
  * agent 活动流：一眼看到它被什么唤醒、记了什么、计划怎么变。
@@ -139,7 +140,7 @@ function ActivityDetail({
 }: {
   item: MyActivityItem;
   /** 条目自己没有归属时的回落 agent（单聊视图）；`/events/*` 是 agent 通道，必填 */
-  agentId: number | null;
+  agentId: AgentId | null;
 }) {
   // 有源事件才拉链路（笔记/计划/议程没有 trace）；聚合视图按条目自己的 agent 查
   const trace = useEventTrace(item.event_id ?? null, itemAgentId(item, agentId));
@@ -289,12 +290,12 @@ export function ActivityPanel({
    * 活动流属于哪个 agent；`null` = 名下全部 agent 的聚合视图
    * （此时事件详情按条目自身的 `agent_id` 查）
    */
-  agentId: number | null;
+  agentId: AgentId | null;
   /** 聚合视图的 agent 下拉；不传就不显示（单聊视图只有一个 agent，没什么可筛） */
   agentFilter?: {
-    agents: { id: number; name: string }[];
-    value: number | null;
-    onChange: (agentId: number | null) => void;
+    agents: { id: string; name: string }[];
+    value: string | null;
+    onChange: (agentId: AgentId | null) => void;
   };
   emptyHint?: string;
 }) {

@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
 import { Bot, ChevronRight, Wallet } from "lucide-react";
@@ -23,7 +24,7 @@ export function AccountsPage() {
   const agentsQuery = useMyAgents();
   const poolQuery = useCapitalPool();
   const items = accountsQuery.data?.items ?? [];
-  const agentName = (agentId: number | null) =>
+  const agentName = (agentId: AgentId | null) =>
     (agentsQuery.data?.items ?? []).find((a) => a.agent_id === agentId)?.name ??
     `agent #${agentId}`;
   // 池子读不到时显示「—」而不是 ¥0.00：缺数据不是零余额。

@@ -9,6 +9,8 @@ code_anchor: [backend/app]
 
 # REST API 清单（前端调用）
 
+路径、查询参数、事件载荷以及 X-Arena-Agent 中的用户、agent、principal、资金账户 ID 使用完整 UUID 字符串。房间、委托、成交与事件游标使用原有整数。例如请求头 X-Arena-Agent 的值可以是 477f30e4-0ff1-4be8-9889-24f2a3273bd0，实际值取自名下 agent 列表或 GET /api/v1/agent/me。
+
 > 前端通过 REST 调后端；**MCP 是 agent 调的，REST 是前端调的**，两者并行。本文定义前端需要的全部端点，前后端对不上会返工，开发以此为准。
 
 ## 约定

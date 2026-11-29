@@ -23,6 +23,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol
+from uuid import UUID
 
 OUTPUT_KINDS: tuple[str, ...] = (
     "diary",
@@ -53,7 +54,7 @@ class AgentOutput:
     """
 
     id: int
-    agent_id: int
+    agent_id: UUID
     kind: str
     title: str
     slug: str
@@ -219,7 +220,7 @@ def ensure_visibility_allowed(
 class OutputContentStorePort(Protocol):
     """超 256KB 的正文落盘（`data/outputs/<agent_id>/<id>/content.md`）。"""
 
-    def put(self, *, agent_id: int, output_id: int, content: str) -> str:
+    def put(self, *, agent_id: UUID, output_id: int, content: str) -> str:
         """写盘并返回**相对路径**（落库用，不存绝对路径）。"""
         ...
 

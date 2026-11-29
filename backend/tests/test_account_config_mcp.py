@@ -12,17 +12,18 @@ from app.identity.api.deps import require_user
 from app.shared.kernel.envelope import api_error
 from app.shared.kernel.errors import DomainError, Unauthorized
 from app.trading.api import binding_routes
+from tests.identity_fixtures import principal_uuid, user_uuid
 from tests.test_account_rules_write import _Container
 from tests.test_capital_pool import FakeRepo, _account
 
 
 def test_owner_config_transport_and_account_boundaries(monkeypatch):
-    owner = SimpleNamespace(principal_id=1, user=SimpleNamespace(id=7))
+    owner = SimpleNamespace(principal_id=principal_uuid(1), user=SimpleNamespace(id=user_uuid(7)))
     repo = FakeRepo()
     repo.session = None
-    mine = _account(repo)
-    other = _account(repo, principal_id=2)
-    contest = _account(repo, source="contest")
+    mine = _account(repo, principal_id=principal_uuid(1))
+    other = _account(repo, principal_id=principal_uuid(2))
+    contest = _account(repo, principal_id=principal_uuid(1), source="contest")
     audit = AsyncMock()
 
     async def authenticate(token):
@@ -43,7 +44,7 @@ def test_owner_config_transport_and_account_boundaries(monkeypatch):
     async def domain_error(request, exc):
         return JSONResponse(api_error(exc), status_code=exc.http_status)
 
-    monkeypatch.setattr(binding_routes, "_my_principals", AsyncMock(return_value={1}))
+    monkeypatch.setattr(binding_routes, "_my_principals", AsyncMock(return_value={principal_uuid(1)}))
     monkeypatch.setattr(binding_routes, "audit_record", audit)
     repo.list_positions = AsyncMock(return_value=[])
     repo.count_account_activity = AsyncMock(return_value={"total": 0})
@@ -67,7 +68,7 @@ def test_owner_config_transport_and_account_boundaries(monkeypatch):
             )
 
         def update(account_id, changes):
-            args = {"account_id": account_id, "changes": changes}
+            args = {"account_id": str(account_id), "changes": changes}
             return rpc("tools/call", {"name": "account_rules_update", "arguments": args}).json()["result"]
 
         def read(args):
@@ -77,11 +78,11 @@ def test_owner_config_transport_and_account_boundaries(monkeypatch):
         assert rpc("tools/list", {}, token="invalid.owner.jwt").status_code == 401
         inventory = rpc("tools/list", {}).json()["result"]["tools"]
         assert {item["name"] for item in inventory} == {"account_rules_get", "account_rules_update"}
-        assert {item["account_id"] for item in read({})["fact"]["items"]} == {mine.id, contest.id}
+        assert {item["account_id"] for item in read({})["fact"]["items"]} == {str(mine.id), str(contest.id)}
         result = update(mine.id, {"allowed_boards": [], "max_trades_per_day": 0})
         assert result["structuredContent"]["fact"]["rules"]["allowed_boards"] == []
         assert mine.rules.mandate.max_trades_per_day == 0
-        assert read({"account_id": mine.id})["fact"]["rules"] == result["structuredContent"]["fact"]["rules"]
+        assert read({"account_id": str(mine.id)})["fact"]["rules"] == result["structuredContent"]["fact"]["rules"]
         assert audit.await_count == 1
         for account_id, code in [(other.id, "account.not_found"), (contest.id, "account.contest_rules")]:
             denied = update(account_id, {"allowed_boards": ["star"]})

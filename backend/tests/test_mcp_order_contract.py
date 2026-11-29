@@ -12,6 +12,7 @@ import pytest
 
 from app.agent.api import mcp_server
 from app.trading.api.routes import PlaceOrderBody
+from tests.identity_fixtures import account_uuid
 
 
 async def test_order_place_body_is_accepted_by_rest_contract(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -76,11 +77,11 @@ async def test_account_id_is_passed_as_query_param(
 
     monkeypatch.setattr(mcp_server, "_request", fake_request)
 
-    await getattr(mcp_server, tool)(account_id=17, **extra)
+    await getattr(mcp_server, tool)(account_id=account_uuid(17), **extra)
 
     assert captured["method"] == "GET"
     assert captured["path"] == path
-    assert captured["params"] == {"account_id": 17}
+    assert captured["params"] == {"account_id": account_uuid(17)}
 
 
 @pytest.mark.parametrize(("case", "path_and_kwargs"), sorted(TRADING_PATHS.items()))
@@ -132,14 +133,14 @@ async def test_order_place_and_cancel_carry_account_id(monkeypatch: pytest.Monke
     monkeypatch.setattr(mcp_server, "_request", fake_request)
 
     await mcp_server.order_place(
-        code="600000", side="buy", price=10.0, qty=100, reason="测试", account_id=17
+        code="600000", side="buy", price=10.0, qty=100, reason="测试", account_id=account_uuid(17)
     )
-    await mcp_server.order_cancel(order_id=9, account_id=17)
+    await mcp_server.order_cancel(order_id=9, account_id=account_uuid(17))
     await mcp_server.order_place(code="600000", side="buy", price=10.0, qty=100, reason="测试")
     await mcp_server.order_cancel(order_id=9)
 
     place_body = PlaceOrderBody(**captured[0]["json"])
-    assert place_body.account_id == 17
-    assert captured[1]["json"] == {"account_id": 17}
+    assert place_body.account_id == account_uuid(17)
+    assert captured[1]["json"] == {"account_id": account_uuid(17)}
     assert PlaceOrderBody(**captured[2]["json"]).account_id is None
     assert captured[3]["json"] is None

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Any, Protocol
+from uuid import UUID
 
 from app.shared.kernel.errors import Forbidden, InvalidArgument
 from app.shared.kernel.result import ToolResult, ok
@@ -41,7 +42,7 @@ class RoleRepositoryPort(Protocol):
         *,
         status: str | None = None,
         source: str | None = None,
-        visible_to_user_id: int | None = None,
+        visible_to_user_id: UUID | None = None,
         include_private: bool = False,
     ) -> list[Role]: ...
 
@@ -65,7 +66,7 @@ class MandateDefaultsPort(Protocol):
 def role_payload(
     role: Role,
     *,
-    viewer_user_id: int | None = None,
+    viewer_user_id: UUID | None = None,
     viewer_is_admin: bool = False,
 ) -> dict[str, Any]:
     """角色响应：附带 `can_edit`，前端不用自己猜归属。"""
@@ -87,7 +88,7 @@ class ListRoles:
         *,
         status: str | None = None,
         source: str | None = None,
-        viewer_user_id: int | None = None,
+        viewer_user_id: UUID | None = None,
         viewer_is_admin: bool = False,
     ) -> ToolResult:
         if status is not None:
@@ -116,7 +117,7 @@ class ListRoles:
 
 
 def _visible(
-    role: Role, *, viewer_user_id: int | None, viewer_is_admin: bool
+    role: Role, *, viewer_user_id: UUID | None, viewer_is_admin: bool
 ) -> bool:
     return is_visible_to_user(
         source=role.source,
@@ -127,7 +128,7 @@ def _visible(
     )
 
 
-def _owns(role: Role, *, actor_user_id: int | None, actor_is_admin: bool) -> bool:
+def _owns(role: Role, *, actor_user_id: UUID | None, actor_is_admin: bool) -> bool:
     return actor_is_admin or (
         role.source != "preset"
         and role.user_id is not None
@@ -143,7 +144,7 @@ class GetRole:
         self,
         name: str,
         *,
-        viewer_user_id: int | None = None,
+        viewer_user_id: UUID | None = None,
         viewer_is_admin: bool = False,
     ) -> ToolResult:
         role = await self._repository.get(name)
@@ -193,8 +194,8 @@ class CreateRole:
         run_profile: Any = None,
         output_contract: Any = None,
         source: Any = "user",
-        agent_id: int | None = None,
-        user_id: int | None = None,
+        agent_id: UUID | None = None,
+        user_id: UUID | None = None,
         visibility: Any = "private",
         status: Any = "active",
     ) -> ToolResult:
@@ -269,8 +270,8 @@ class UpdateRole:
         visibility: Any = None,
         new_name: Any = None,
         actor_is_admin: bool = False,
-        actor_user_id: int | None = None,
-        actor_agent_id: int | None = None,
+        actor_user_id: UUID | None = None,
+        actor_agent_id: UUID | None = None,
     ) -> ToolResult:
         existing = await self._repository.get(name)
         if existing is None or not _visible(
@@ -371,7 +372,7 @@ class DeleteRole:
         self,
         name: str,
         *,
-        actor_user_id: int | None = None,
+        actor_user_id: UUID | None = None,
         actor_is_admin: bool = False,
     ) -> ToolResult:
         existing = await self._repository.get(name)
@@ -408,7 +409,7 @@ class SetRoleShared:
         name: str,
         *,
         shared: bool,
-        actor_user_id: int | None = None,
+        actor_user_id: UUID | None = None,
         actor_is_admin: bool = False,
     ) -> ToolResult:
         existing = await self._repository.get(name)

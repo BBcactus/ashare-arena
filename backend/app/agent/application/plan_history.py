@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from typing import Any
+from uuid import UUID
 
 from app.agent.domain.models import PlanStatusChange
 from app.agent.domain.ports import AgentRepositoryPort
@@ -58,7 +59,7 @@ def history_item(
 async def load_plan_history(
     agents: AgentRepositoryPort,
     *,
-    agent_id: int,
+    agent_id: UUID,
     plan_ids: Sequence[str],
     events: EventStorePort | None = None,
 ) -> dict[str, list[dict[str, Any]]]:

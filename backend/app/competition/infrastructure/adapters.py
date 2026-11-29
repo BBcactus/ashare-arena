@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from decimal import Decimal
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
 
@@ -39,14 +40,14 @@ from app.trading.infrastructure.sql_repository import trading_repo_scope
 class SqlAgentDirectory:
     """`AgentDirectoryPort`：按 agent_id 查身份（identity 领域）。"""
 
-    async def agent(self, agent_id: int) -> AgentBrief | None:
+    async def agent(self, agent_id: UUID) -> AgentBrief | None:
         async with session_scope() as session:
             found = await SqlIdentityRepository(session).get_agent(agent_id)
         if found is None:
             return None
         return self._brief(found, agent_id)
 
-    async def get_many(self, agent_ids: list[int]) -> dict[int, AgentBrief]:
+    async def get_many(self, agent_ids: list[UUID]) -> dict[UUID, AgentBrief]:
         """一次查完榜单所有 agent，避免 N+1。"""
         ids = list(dict.fromkeys(agent_ids))
         if not ids:
@@ -56,7 +57,7 @@ class SqlAgentDirectory:
         return {agent_id: self._brief(agent, agent_id) for agent_id, agent in found.items()}
 
     @staticmethod
-    def _brief(found, agent_id: int) -> AgentBrief:
+    def _brief(found, agent_id: UUID) -> AgentBrief:
         return AgentBrief(
             agent_id=found.id or agent_id,
             name=found.name,
@@ -84,13 +85,13 @@ class TradingAccountAdapter:
 
     async def ensure_account(
         self,
-        principal_id: int,
+        principal_id: UUID,
         initial_capital: Decimal,
         *,
-        agent_id: int | None = None,
+        agent_id: UUID | None = None,
         contest_id: int | None = None,
         rules_spec: Mapping[str, Any] | None = None,
-    ) -> int:
+    ) -> UUID:
         """比赛账户硬隔离：一场比赛一个 agent 一个账户，绝不复用个人账户。
 
         只有带 `contest_id + agent_id` 的调用才建比赛账户；缺归属信息时退化为
@@ -150,7 +151,7 @@ class TradingAccountAdapter:
             raise RuntimeError("账户创建失败")
         return account.id
 
-    async def user_principal(self, agent_id: int) -> int | None:
+    async def user_principal(self, agent_id: UUID) -> UUID | None:
         """agent → 归属用户 principal（owner_user_id 存的是 user_account.id）。"""
         async with trading_repo_scope() as repo:
             agent = await SqlIdentityRepository(repo.session).get_agent(agent_id)
@@ -158,7 +159,7 @@ class TradingAccountAdapter:
                 return None
             return await repo.resolve_user_principal(agent.principal_id)
 
-    async def ensure_pool_funds(self, principal_id: int, required: Decimal) -> None:
+    async def ensure_pool_funds(self, principal_id: UUID, required: Decimal) -> None:
         async with trading_repo_scope() as repo:
             pool = await EnsureUserCapital(repo).execute(principal_id)
             if pool.available_capital < required:
@@ -175,8 +176,8 @@ class TradingAccountAdapter:
 
     async def allocate_capital(
         self,
-        principal_id: int,
-        account_id: int,
+        principal_id: UUID,
+        account_id: UUID,
         amount: Decimal,
         *,
         note: str = "",
@@ -196,8 +197,8 @@ class TradingAccountAdapter:
     @staticmethod
     async def _ensure_binding(
         repo,
-        account_id: int | None,
-        agent_id: int | None,
+        account_id: UUID | None,
+        agent_id: UUID | None,
         *,
         make_default: bool = False,
     ) -> None:
@@ -226,7 +227,7 @@ class TradingAccountAdapter:
 
     async def charge(
         self,
-        account_id: int,
+        account_id: UUID,
         amount: Decimal,
         *,
         note: str = "",
@@ -245,7 +246,7 @@ class TradingAccountAdapter:
 
     async def credit(
         self,
-        account_id: int,
+        account_id: UUID,
         amount: Decimal,
         *,
         note: str = "",
@@ -264,7 +265,7 @@ class TradingAccountAdapter:
 
     async def _move(
         self,
-        account_id: int,
+        account_id: UUID,
         amount: Decimal,
         *,
         note: str,
@@ -315,7 +316,7 @@ class TradingAccountAdapter:
                 return True
         return True
 
-    async def ensure_personal_account(self, principal_id: int) -> int:
+    async def ensure_personal_account(self, principal_id: UUID) -> UUID:
         async with trading_repo_scope() as repo:
             existing = await repo.get_account_by_principal(principal_id)
             if existing is not None:
@@ -335,11 +336,11 @@ class TradingAccountAdapter:
             await repo.commit()
             return created.id
 
-    async def archive_account(self, account_id: int) -> None:
+    async def archive_account(self, account_id: UUID) -> None:
         async with trading_repo_scope() as repo:
             await ArchiveAccount(repo).execute(account_id=account_id)
 
-    async def snapshot(self, account_id: int) -> AccountSnapshot | None:
+    async def snapshot(self, account_id: UUID) -> AccountSnapshot | None:
         async with trading_repo_scope() as repo:
             account = await repo.get_account(account_id)
             if account is None:

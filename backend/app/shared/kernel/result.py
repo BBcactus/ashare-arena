@@ -8,20 +8,21 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
+from uuid import UUID
 
 from app.shared.kernel.time import to_cn
 
 
 def jsonable(value: Any) -> Any:
     """递归转换为可 JSON 序列化的结构：Decimal → str，datetime → ISO 字符串。"""
-    if isinstance(value, Decimal):
+    if isinstance(value, (Decimal, UUID)):
         return str(value)
     if isinstance(value, datetime):
         return to_cn(value).isoformat()
     if isinstance(value, date):
         return value.isoformat()
     if isinstance(value, dict):
-        return {k: jsonable(v) for k, v in value.items()}
+        return {str(k) if isinstance(k, UUID) else k: jsonable(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [jsonable(v) for v in value]
     return value

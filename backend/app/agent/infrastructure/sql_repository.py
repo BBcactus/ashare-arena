@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -242,14 +243,14 @@ class SqlAgentRepository:
 
     # -- desk -------------------------------------------------------------
 
-    async def get_desk(self, agent_id: int) -> Desk | None:
+    async def get_desk(self, agent_id: UUID) -> Desk | None:
         row = await self.session.get(DeskRow, agent_id)
         return _desk(row) if row is not None else None
 
     async def upsert_desk(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         thesis: str | None = None,
         watchlist: list[str] | None = None,
         open_questions: list[str] | None = None,
@@ -285,7 +286,7 @@ class SqlAgentRepository:
     async def create_agenda(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         kind: AgendaKind | str,
         question: str,
         due_at: datetime,
@@ -314,7 +315,7 @@ class SqlAgentRepository:
     async def list_agenda(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         status: AgendaStatus | str | None = None,
         limit: int = 50,
     ) -> list[AgendaItem]:
@@ -340,7 +341,7 @@ class SqlAgentRepository:
         return [_agenda(r) for r in rows]
 
     async def count_agenda(
-        self, *, agent_id: int, status: AgendaStatus | str | None = None
+        self, *, agent_id: UUID, status: AgendaStatus | str | None = None
     ) -> int:
         """议程总数：独立 `count(*)`，不受 `list_agenda` 的 `limit` 截断。
 
@@ -355,7 +356,7 @@ class SqlAgentRepository:
             stmt = stmt.where(AgendaRow.status == str(status))
         return int((await self.session.execute(stmt)).scalar_one())
 
-    async def count_pending_agenda(self, agent_id: int) -> int:
+    async def count_pending_agenda(self, agent_id: UUID) -> int:
         stmt = (
             select(func.count())
             .select_from(AgendaRow)
@@ -405,7 +406,7 @@ class SqlAgentRepository:
     async def create_note(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         subject: str,
         claim: str,
         evidence: str,
@@ -429,7 +430,7 @@ class SqlAgentRepository:
         return _note(row) if row is not None else None
 
     async def list_notes(
-        self, *, agent_id: int, subject: str | None = None, limit: int = 50
+        self, *, agent_id: UUID, subject: str | None = None, limit: int = 50
     ) -> list[Note]:
         stmt = (
             select(NoteRow)
@@ -443,7 +444,7 @@ class SqlAgentRepository:
         return [_note(r) for r in rows]
 
     async def page_notes(
-        self, agent_id: int, *, offset: int, limit: int
+        self, agent_id: UUID, *, offset: int, limit: int
     ) -> tuple[list[Note], int]:
         total = await self.count_notes(agent_id)
         rows = (
@@ -457,7 +458,7 @@ class SqlAgentRepository:
         ).scalars()
         return [_note(row) for row in rows], total
 
-    async def count_notes(self, agent_id: int) -> int:
+    async def count_notes(self, agent_id: UUID) -> int:
         stmt = (
             select(func.count())
             .select_from(NoteRow)
@@ -471,7 +472,7 @@ class SqlAgentRepository:
         self,
         *,
         plan_id: str,
-        agent_id: int,
+        agent_id: UUID,
         thesis: str,
         evidence: str,
         triggers: dict,
@@ -504,7 +505,7 @@ class SqlAgentRepository:
     async def list_plans(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         status: PlanStatus | str | None = None,
         limit: int = 50,
     ) -> list[Plan]:
@@ -617,7 +618,7 @@ class SqlAgentRepository:
 
     # -- memory files -----------------------------------------------------
 
-    async def list_memory_files(self, agent_id: int) -> list[MemoryFile]:
+    async def list_memory_files(self, agent_id: UUID) -> list[MemoryFile]:
         stmt = (
             select(MemoryFileRow)
             .where(MemoryFileRow.agent_id == agent_id)
@@ -626,7 +627,7 @@ class SqlAgentRepository:
         rows = (await self.session.execute(stmt)).scalars()
         return [_memory_file(row) for row in rows]
 
-    async def get_memory_file(self, agent_id: int, path: str) -> MemoryFile | None:
+    async def get_memory_file(self, agent_id: UUID, path: str) -> MemoryFile | None:
         stmt = select(MemoryFileRow).where(
             MemoryFileRow.agent_id == agent_id, MemoryFileRow.path == path
         )
@@ -634,7 +635,7 @@ class SqlAgentRepository:
         return _memory_file(row) if row is not None else None
 
     async def memory_files_size(
-        self, agent_id: int, *, exclude_path: str | None = None
+        self, agent_id: UUID, *, exclude_path: str | None = None
     ) -> int:
         stmt = select(func.coalesce(func.sum(MemoryFileRow.size), 0)).where(
             MemoryFileRow.agent_id == agent_id
@@ -646,7 +647,7 @@ class SqlAgentRepository:
     async def write_memory_file(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         path: str,
         content: str,
         sha256: str,
@@ -707,7 +708,7 @@ class SqlAgentRepository:
     async def list_outputs(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         kind: str | None = None,
         since: datetime | None = None,
         q: str | None = None,
@@ -729,7 +730,7 @@ class SqlAgentRepository:
         rows = (await self.session.execute(stmt)).scalars()
         return [_output(row) for row in rows]
 
-    async def get_output(self, *, agent_id: int, ref: str) -> AgentOutput | None:
+    async def get_output(self, *, agent_id: UUID, ref: str) -> AgentOutput | None:
         """按 `slug` 取；`ref` 是纯数字时按 `id` 取（MCP `output_read(id|slug)`）。"""
         stmt = select(OutputRow).where(
             OutputRow.agent_id == agent_id, OutputRow.deleted_at.is_(None)
@@ -743,7 +744,7 @@ class SqlAgentRepository:
     async def write_output(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         kind: str,
         title: str,
         slug: str,
@@ -839,7 +840,7 @@ class SqlAgentRepository:
         )
         await self.session.flush()
 
-    async def delete_output(self, *, agent_id: int, slug: str) -> bool:
+    async def delete_output(self, *, agent_id: UUID, slug: str) -> bool:
         """软删除（保留审计痕迹）；盘上正文不删，留档。"""
         now = now_utc()
         result = await self.session.execute(
@@ -859,7 +860,7 @@ class SqlAgentRepository:
     async def create_chat_message(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         role: ChatRole | str,
         content: str,
         trace_id: str | None = None,
@@ -883,7 +884,7 @@ class SqlAgentRepository:
     async def ensure_chat_message(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         role: ChatRole | str,
         content: str,
         batch_id: str | None = None,
@@ -974,7 +975,7 @@ class SqlAgentRepository:
     async def list_chat_messages(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         after_id: int | None = None,
         before_id: int | None = None,
         limit: int = 50,
@@ -996,7 +997,7 @@ class SqlAgentRepository:
             for m in messages
         ]
 
-    async def user_text_for_batch(self, *, agent_id: int, batch_id: str) -> str:
+    async def user_text_for_batch(self, *, agent_id: UUID, batch_id: str) -> str:
         """该 batch 里用户的第一条正文；`/resume` 历史摘要只取这一条。"""
         stmt = (
             select(ChatRow.content)
@@ -1011,7 +1012,7 @@ class SqlAgentRepository:
         return str((await self.session.execute(stmt)).scalar() or "")
 
     async def list_pending_directives(
-        self, *, agent_id: int, after_id: int | None = None, limit: int = 50
+        self, *, agent_id: UUID, after_id: int | None = None, limit: int = 50
     ) -> list[ChatMessage]:
         """未处理的用户指令（按 id 升序）：同 `batch_id` 还没有 agent 回复。
 
@@ -1049,7 +1050,7 @@ class SqlAgentRepository:
             for m in messages
         ]
 
-    async def latest_running_turn(self, agent_id: int) -> ActiveTurn | None:
+    async def latest_running_turn(self, agent_id: UUID) -> ActiveTurn | None:
         """最近一条 `state=running` 的 run（规则唤醒的 batch 由 run 主键派生）。"""
         run = (
             await self.session.execute(
@@ -1084,7 +1085,7 @@ class SqlAgentRepository:
         )
 
     async def latest_chat_messages(
-        self, *, agent_ids: list[int]
+        self, *, agent_ids: list[UUID]
     ) -> dict[int, ChatMessage]:
         """每个 agent 最后一条消息（一条 `DISTINCT ON` 查完，不做 N+1）。"""
         if not agent_ids:
@@ -1097,10 +1098,10 @@ class SqlAgentRepository:
                 .order_by(ChatRow.agent_id, ChatRow.id.desc())
             )
         ).scalars()
-        return {int(row.agent_id): _chat(row) for row in rows}
+        return {row.agent_id: _chat(row) for row in rows}
 
     async def unread_dm_counts(
-        self, *, principal_id: int, agent_ids: list[int]
+        self, *, principal_id: UUID, agent_ids: list[UUID]
     ) -> dict[int, int]:
         """每个 agent 的未读条数：`role='agent'` 且 `id > 已读游标`（无游标视为 0）。
 
@@ -1126,11 +1127,11 @@ class SqlAgentRepository:
             )
         ).all()
         # 没有未读的 agent 不会被 group by 到，补 0（调用方按 agent_ids 顺序取值）
-        counts = {int(agent_id): int(count) for agent_id, count in rows}
-        return {int(agent_id): counts.get(int(agent_id), 0) for agent_id in agent_ids}
+        counts = {agent_id: int(count) for agent_id, count in rows}
+        return {agent_id: counts.get(agent_id, 0) for agent_id in agent_ids}
 
     async def set_dm_read_cursor(
-        self, *, principal_id: int, agent_id: int, last_read_id: int
+        self, *, principal_id: UUID, agent_id: UUID, last_read_id: int
     ) -> int:
         """推进 DM 已读游标（`greatest`，只前进不后退），返回落库后的游标。"""
         stmt = (
@@ -1234,7 +1235,7 @@ class SqlAgentRepository:
     async def create_watch_item(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         code: str,
         name: str = "",
         source: WatchSource | str = WatchSource.USER,
@@ -1264,7 +1265,7 @@ class SqlAgentRepository:
         return _watch(row)
 
     async def list_watch_items(
-        self, *, agent_id: int, source: WatchSource | str | None = None
+        self, *, agent_id: UUID, source: WatchSource | str | None = None
     ) -> list[WatchItem]:
         stmt = (
             select(WatchRow)
@@ -1292,7 +1293,7 @@ class SqlAgentRepository:
         return [_watch(r) for r in rows]
 
     async def get_watch_item(
-        self, *, agent_id: int, code: str, source: WatchSource | str
+        self, *, agent_id: UUID, code: str, source: WatchSource | str
     ) -> WatchItem | None:
         stmt = select(WatchRow).where(
             WatchRow.agent_id == agent_id,
@@ -1303,7 +1304,7 @@ class SqlAgentRepository:
         return _watch(row) if row is not None else None
 
     async def delete_watch_item(
-        self, *, agent_id: int, code: str, source: WatchSource | str | None = None
+        self, *, agent_id: UUID, code: str, source: WatchSource | str | None = None
     ) -> int:
         stmt = delete(WatchRow).where(WatchRow.agent_id == agent_id, WatchRow.code == code)
         if source is not None:
@@ -1312,7 +1313,7 @@ class SqlAgentRepository:
         return int(result.rowcount or 0)
 
     async def count_watch_items(
-        self, *, agent_id: int, source: WatchSource | str | None = None
+        self, *, agent_id: UUID, source: WatchSource | str | None = None
     ) -> int:
         stmt = (
             select(func.count())
@@ -1369,7 +1370,7 @@ class SqlConversationRepository:
         self.session = session
 
     async def get_or_create_conversation(
-        self, *, agent_id: int, title: str = ""
+        self, *, agent_id: UUID, title: str = ""
     ) -> AgentConversation:
         stmt = (
             pg_insert(ConversationRow)
@@ -1484,7 +1485,7 @@ class SqlConversationRepository:
         )
         return (await self.session.execute(stmt)).first() is not None
 
-    async def batch_belongs_to_agent(self, *, agent_id: int, batch_id: str) -> bool:
+    async def batch_belongs_to_agent(self, *, agent_id: UUID, batch_id: str) -> bool:
         event_stmt = (
             select(EventRow.id)
             .join(ConversationRow, ConversationRow.id == EventRow.conversation_id)
@@ -1501,11 +1502,11 @@ class SqlConversationRepository:
         )
         return (await self.session.execute(message_stmt)).first() is not None
 
-    async def get_cli_session(self, *, agent_id: int, cli: str) -> str:
+    async def get_cli_session(self, *, agent_id: UUID, cli: str) -> str:
         conversation = await self.get_or_create_conversation(agent_id=agent_id)
         return str((conversation.cli_sessions or {}).get(cli) or "")
 
-    async def set_cli_session(self, *, agent_id: int, cli: str, session_id: str) -> None:
+    async def set_cli_session(self, *, agent_id: UUID, cli: str, session_id: str) -> None:
         conversation = await self.get_or_create_conversation(agent_id=agent_id)
         expression = (
             ConversationRow.cli_sessions.op("||")(func.jsonb_build_object(cli, session_id))
@@ -1518,7 +1519,7 @@ class SqlConversationRepository:
             .values(cli_sessions=expression, updated_at=func.now())
         )
 
-    async def get_acp_reuse_enabled(self, *, agent_id: int) -> bool:
+    async def get_acp_reuse_enabled(self, *, agent_id: UUID) -> bool:
         # 只读：listener 每轮开跑前都会问一次（经 `GetCliSession`），
         # 不能为了读一个默认值顺手 upsert 一行会话
         value = await self.session.scalar(
@@ -1528,7 +1529,7 @@ class SqlConversationRepository:
         )
         return True if value is None else bool(value)
 
-    async def set_acp_reuse_enabled(self, *, agent_id: int, enabled: bool) -> None:
+    async def set_acp_reuse_enabled(self, *, agent_id: UUID, enabled: bool) -> None:
         conversation = await self.get_or_create_conversation(agent_id=agent_id)
         await self.session.execute(
             update(ConversationRow)
@@ -1536,7 +1537,7 @@ class SqlConversationRepository:
             .values(acp_reuse_enabled=enabled, updated_at=func.now())
         )
 
-    async def latest_open_batch(self, *, agent_id: int) -> dict | None:
+    async def latest_open_batch(self, *, agent_id: UUID) -> dict | None:
         """最近一个没有 done/error 的 batch；按最后一条事件时间取，不扫全表。
 
         `bool_and` 不方便跨库，这里用 `count(*) filter (where kind in ('done','error'))`：
@@ -1560,7 +1561,7 @@ class SqlConversationRepository:
             return None
         return {"batch_id": str(row.batch_id), "last_at": row.last_at}
 
-    async def latest_batch_id(self, *, agent_id: int) -> str:
+    async def latest_batch_id(self, *, agent_id: UUID) -> str:
         conversation = await self.get_or_create_conversation(agent_id=agent_id)
         stmt = (
             select(EventRow.batch_id)

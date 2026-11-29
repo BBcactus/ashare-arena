@@ -22,6 +22,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 from app.shared.events.domain.budget import BudgetLimits, day_start, quiet_until
 from app.shared.events.domain.catalog import (
@@ -44,6 +45,7 @@ from app.shared.events.domain.models import (
 from app.shared.events.domain.ports import AccountAudiencePort, EventStorePort
 from app.shared.kernel.errors import Forbidden, InvalidArgument
 from app.shared.kernel.time import now_utc
+from app.shared.kernel.uuid_values import optional_uuid
 
 logger = logging.getLogger(__name__)
 
@@ -138,18 +140,7 @@ _ACCOUNT_SCOPED_PREFIXES = ("trading.", "risk.")
 _AGENT_SCOPED_PREFIX = "agent."
 
 
-def _parse_agent_id(raw: object) -> int | None:
-    """把 payload 里的 id 解析成 int；bool / float / 杂七杂八一律不认。"""
-    # bool 是 int 的子类，要排掉；float 也不认，免得把 `27.5` 截成 27 投给错的人。
-    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
-        return None
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return None
-
-
-def _account_scoped_account_id(event: EventRecord) -> int | None:
+def _account_scoped_account_id(event: EventRecord) -> UUID | None:
     """`trading.` / `risk.` 事件里带了合法 `account_id` 时返回它，否则 None（不收敛）。
 
     保守退化：payload 没带 / 不是数字都按广播投递——宁可多投一次，也不要因为某个事件
@@ -158,10 +149,10 @@ def _account_scoped_account_id(event: EventRecord) -> int | None:
     """
     if not event.type.startswith(_ACCOUNT_SCOPED_PREFIXES):
         return None
-    return _parse_agent_id(event.payload.get("account_id"))
+    return optional_uuid(event.payload.get("account_id"))
 
 
-def _agent_scoped_agent_id(event: EventRecord) -> int | None:
+def _agent_scoped_agent_id(event: EventRecord) -> UUID | None:
     """`agent.*` 事件里带了合法 `agent_id` 时返回它，否则 None（不收敛）。
 
     事故背景（2026-11-23）：`agent.agenda_due` 的 payload 带 `agent_id=3`，却被广播给
@@ -170,12 +161,12 @@ def _agent_scoped_agent_id(event: EventRecord) -> int | None:
     """
     if not event.type.startswith(_AGENT_SCOPED_PREFIX):
         return None
-    return _parse_agent_id(event.payload.get("agent_id"))
+    return optional_uuid(event.payload.get("agent_id"))
 
 
 async def _scoped_agent_ids(
     event: EventRecord, audience: AccountAudiencePort | None
-) -> set[int] | None:
+) -> set[UUID] | None:
     """这条事件只该投给哪些 agent；`None` 表示不收敛（广播）。
 
     - `agent.*` 带 `agent_id` → 只投该 agent（不需要 audience port）；
@@ -185,9 +176,13 @@ async def _scoped_agent_ids(
     agent_id = _agent_scoped_agent_id(event)
     if agent_id is not None:
         return {agent_id}
+    if event.type.startswith(_AGENT_SCOPED_PREFIX) and event.payload.get("agent_id") is not None:
+        return set()
     account_id = _account_scoped_account_id(event)
     if account_id is not None and audience is not None:
         return await audience.agents_for_account(account_id)
+    if account_id is None and event.type.startswith(_ACCOUNT_SCOPED_PREFIXES) and event.payload.get("account_id") is not None:
+        return set()
     return None
 
 
@@ -255,12 +250,12 @@ class PublishEvent:
         policies = await self.store.list_policies()
         # 主角收敛一次算完（账户受众也不在循环里按 policy 查）：整条事件只有一个受众集合。
         scoped_agents = await _scoped_agent_ids(record, self.audience)
-        woken: list[int] = []
-        batched: list[int] = []
-        skipped: list[int] = []
-        reasons: dict[int, str] = {}
+        woken: list[UUID] = []
+        batched: list[UUID] = []
+        skipped: list[UUID] = []
+        reasons: dict[UUID, str] = {}
 
-        def skip(agent_id: int, reason: str) -> None:
+        def skip(agent_id: UUID, reason: str) -> None:
             """记一条跳过：回执里可查、日志里可 grep（同一个原因只说一次）。"""
             skipped.append(agent_id)
             reasons[agent_id] = reason
@@ -412,7 +407,7 @@ class PublishEvent:
         )
         targets: set[int] = set()
         for event in events:
-            agent_id = _parse_agent_id(event.payload.get("target_agent_id"))
+            agent_id = optional_uuid(event.payload.get("target_agent_id"))
             if agent_id is not None:
                 targets.add(agent_id)
         return targets

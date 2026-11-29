@@ -12,6 +12,7 @@ import secrets
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
+from uuid import UUID
 
 from app.core.config import settings
 from app.identity.domain.models import (
@@ -111,7 +112,7 @@ class CreateAgent:
         max_held_orders_per_day: int | None = None,
         auto_level: str = AutoLevel.L2.value,
         memory_namespace: str | None = None,
-        owner_user_id: int | None = None,
+        owner_user_id: UUID | None = None,
     ) -> Agent:
         if not name.strip():
             raise InvalidArgument("agent name 必填")
@@ -204,7 +205,7 @@ class IssuePairingCode:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         ttl_hours: int = PAIRING_CODE_TTL_HOURS,
         engine: str | None = None,
         now: datetime | None = None,
@@ -283,7 +284,7 @@ class IssueApiKey:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         name: str = "default",
         ttl_days: int = APIKEY_TTL_DAYS,
         now: datetime | None = None,
@@ -393,12 +394,12 @@ class UpdateAgentProfile:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         name: str | None = None,
         role: str | None = None,
         playbook_id: int | None | object = _UNSET,
         additional_playbook_ids: list[int] | None | object = _UNSET,
-        viewer_user_id: int | None = None,
+        viewer_user_id: UUID | None = None,
         viewer_is_admin: bool = False,
         max_position_pct: float | None = None,
         max_gross_pct: float | None = None,
@@ -574,7 +575,7 @@ class UpdateAgentProfile:
 
     async def _check_account_playbooks(
         self,
-        agent_id: int,
+        agent_id: UUID,
         *,
         main: int | None,
         additional: list[int] | None,
@@ -623,7 +624,7 @@ class UpdateAgentProfile:
         *,
         requested: list[int],
         main: int | None,
-        viewer_user_id: int | None,
+        viewer_user_id: UUID | None,
         viewer_is_admin: bool,
         warnings: list[str],
     ) -> list[int]:
@@ -691,7 +692,7 @@ class SetAgentStatus:
     repo: IdentityRepositoryPort
 
     async def execute(
-        self, *, agent_id: int, status: AgentStatus | str, now: datetime | None = None
+        self, *, agent_id: UUID, status: AgentStatus | str, now: datetime | None = None
     ) -> Agent:
         target = status if isinstance(status, AgentStatus) else AgentStatus(str(status))
         if target == AgentStatus.DISABLED:
@@ -736,7 +737,7 @@ class UnbindEngine:
     repo: IdentityRepositoryPort
 
     async def execute(
-        self, *, agent_id: int, reason: str = "owner_unbind", now: datetime | None = None
+        self, *, agent_id: UUID, reason: str = "owner_unbind", now: datetime | None = None
     ) -> tuple[Agent, int]:
         now = now or now_utc()
         agent = await self.repo.get_agent(agent_id)
@@ -820,7 +821,7 @@ class DeleteAgent:
     repo: IdentityRepositoryPort
     purge: AgentPurgePort
 
-    async def execute(self, *, agent_id: int, now: datetime | None = None) -> DeleteAgentResult:
+    async def execute(self, *, agent_id: UUID, now: datetime | None = None) -> DeleteAgentResult:
         now = now or now_utc()
         agent = await self.repo.get_agent(agent_id)
         if agent is None:

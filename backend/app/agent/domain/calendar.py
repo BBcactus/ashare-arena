@@ -16,6 +16,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
 from typing import Any
+from uuid import UUID
 
 from app.agent.domain.agenda_origin import is_owner_origin, scheduled_event_type
 
@@ -59,7 +60,7 @@ class CalendarEntry:
 
     kind: CalendarEntryKind
     entry_id: str
-    agent_id: int
+    agent_id: UUID
     agent_name: str
     title: str
     at: datetime
@@ -149,7 +150,7 @@ class EquityPoint:
     日历算 pnl 只要权益 + 净出入金两列（`cash_close` 不参与）。
     """
 
-    account_id: int
+    account_id: UUID
     trade_date: date
     equity_close: Decimal
     net_flow: Decimal  # 正=资金流入，负=流出（trading/domain/equity_daily.py）

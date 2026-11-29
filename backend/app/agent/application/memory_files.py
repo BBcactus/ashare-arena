@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from uuid import UUID
 
 from app.agent.domain.memory_files import (
     MAX_MEMORY_FILE_BYTES,
@@ -45,7 +46,7 @@ def memory_file_dict(file: MemoryFile) -> dict:
 class ListMemoryFiles:
     repo: AgentRepositoryPort
 
-    async def execute(self, agent_id: int) -> dict:
+    async def execute(self, agent_id: UUID) -> dict:
         files = await self.repo.list_memory_files(agent_id)
         return {
             "items": [memory_file_dict(file) for file in files],
@@ -61,7 +62,7 @@ class WriteMemoryFile:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         path: str,
         content: str,
         base_version: int = 0,

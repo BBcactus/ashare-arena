@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from uuid import UUID
 
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -56,8 +57,8 @@ class SqlAgentTaskRepository:
     async def create_task(
         self,
         *,
-        from_agent_id: int,
-        to_agent_id: int,
+        from_agent_id: UUID,
+        to_agent_id: UUID,
         title: str,
         brief: str,
         depth: int,
@@ -129,7 +130,7 @@ class SqlAgentTaskRepository:
     async def list_tasks(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         box: str = "received",
         status: AgentTaskStatus | str | None = None,
         limit: int = 50,
@@ -158,18 +159,18 @@ class SqlAgentTaskRepository:
         rows = (await self.session.execute(stmt)).all()
         return [_task(row[0], row[1], row[2]) for row in rows], total
 
-    async def count_out_since(self, *, from_agent_id: int, since: datetime) -> int:
+    async def count_out_since(self, *, from_agent_id: UUID, since: datetime) -> int:
         return await self._count(
             TaskRow.from_agent_id == from_agent_id, TaskRow.created_at >= since
         )
 
-    async def count_in_since(self, *, to_agent_id: int, since: datetime) -> int:
+    async def count_in_since(self, *, to_agent_id: UUID, since: datetime) -> int:
         return await self._count(
             TaskRow.to_agent_id == to_agent_id, TaskRow.created_at >= since
         )
 
     async def count_pair_since(
-        self, *, from_agent_id: int, to_agent_id: int, since: datetime
+        self, *, from_agent_id: UUID, to_agent_id: UUID, since: datetime
     ) -> int:
         return await self._count(
             TaskRow.from_agent_id == from_agent_id,
@@ -177,7 +178,7 @@ class SqlAgentTaskRepository:
             TaskRow.created_at >= since,
         )
 
-    async def agent_exists(self, agent_id: int) -> bool:
+    async def agent_exists(self, agent_id: UUID) -> bool:
         exists = await self.session.execute(
             select(AgentRow.id)
             .where(AgentRow.id == agent_id)
@@ -192,7 +193,7 @@ class SqlAgentTaskRepository:
         return int((await self.session.execute(stmt)).scalar() or 0)
 
 
-def _box_condition(*, agent_id: int, box: str):
+def _box_condition(*, agent_id: UUID, box: str):
     """收件箱 / 发件箱 / 全部（`all` 只看与这个 agent 有关的行）。"""
     if box == "sent":
         return TaskRow.from_agent_id == agent_id

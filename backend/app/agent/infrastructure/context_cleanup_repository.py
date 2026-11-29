@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import BigInteger, bindparam, func, select, text, update
 from sqlalchemy.dialects.postgresql import ARRAY
@@ -58,7 +59,7 @@ class SqlContextCleanupRepository:
         *,
         after_id: int,
         limit: int,
-        agent_ids: list[int] | None,
+        agent_ids: list[UUID] | None,
     ) -> list[int]:
         stmt = select(RunPrompt.id).where(
             RunPrompt.ingested_at < cutoff,
@@ -95,7 +96,7 @@ class SqlContextCleanupRepository:
         max_bytes: int,
         after_id: int,
         limit: int,
-        agent_ids: list[int] | None,
+        agent_ids: list[UUID] | None,
     ) -> list[int]:
         content = AgentConversationEvent.payload["content"]
         stmt = select(AgentConversationEvent.id).where(

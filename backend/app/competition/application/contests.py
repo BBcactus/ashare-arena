@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from uuid import UUID
 
 from app.competition.domain.contest_prompt import (
     CONTEST_PROMPT_VERSION,
@@ -384,7 +385,7 @@ class GetAnnouncementStatus:
 
 async def _fund_contest_account(
     trading: TradingAccountPort, *, agent: AgentBrief, contest: Contest
-) -> int:
+) -> UUID:
     """比赛账户的钱只能来自用户本金池：先校验池够（初始资金 + 报名费），再建账户并分配。
 
     账户先以 0 资金创建，随后 `AllocateCapital` 分配；dedupe_key 保证重试不双扣。
@@ -432,7 +433,7 @@ CONTEST_LIFECYCLE_EVENTS: tuple[str, ...] = (
 
 
 async def _ensure_lifecycle_subscriptions(
-    repo: ContestRepositoryPort, agent_id: int
+    repo: ContestRepositoryPort, agent_id: UUID
 ) -> None:
     """把参赛生命周期事件并入该 agent 的订阅（只加不删，幂等）。"""
     for event_type in CONTEST_LIFECYCLE_EVENTS:
@@ -452,7 +453,7 @@ class JoinContest:
         self.directory = directory
         self.trading = trading
 
-    async def execute(self, *, contest_id: int, agent_id: int) -> dict:
+    async def execute(self, *, contest_id: int, agent_id: UUID) -> dict:
         contest = await self.repo.get_contest(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
@@ -585,7 +586,7 @@ class GetMyEntry:
     def __init__(self, repo: ContestRepositoryPort) -> None:
         self.repo = repo
 
-    async def execute(self, *, contest_id: int, agent_id: int) -> dict:
+    async def execute(self, *, contest_id: int, agent_id: UUID) -> dict:
         entry = await self.repo.get_entry(contest_id, agent_id)
         if entry is None:
             return {"contest_id": contest_id, "agent_id": agent_id, "status": None}
@@ -599,7 +600,7 @@ class CancelEntry:
         self.repo = repo
         self.trading = trading
 
-    async def execute(self, *, contest_id: int, agent_id: int) -> dict:
+    async def execute(self, *, contest_id: int, agent_id: UUID) -> dict:
         contest = await self.repo.get_contest(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
@@ -656,7 +657,7 @@ class WithdrawContest:
     def __init__(self, repo: ContestRepositoryPort) -> None:
         self.repo = repo
 
-    async def execute(self, *, contest_id: int, agent_id: int, reason: str = "") -> dict:
+    async def execute(self, *, contest_id: int, agent_id: UUID, reason: str = "") -> dict:
         contest = await self.repo.get_contest(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
@@ -1060,7 +1061,7 @@ class GetLeaderboard:
         )
 
 
-def _empty_record_summary(agent_id: int) -> dict:
+def _empty_record_summary(agent_id: UUID) -> dict:
     """无战绩时的零值汇总（不报错，见 proposal-agent-record §2.2）。"""
     return {
         "agent_id": agent_id,
@@ -1129,7 +1130,7 @@ class GetAgentRecords:
         self.repo = repo
         self.directory = directory
 
-    async def execute(self, *, agent_id: int, limit: int = 50, offset: int = 0) -> dict:
+    async def execute(self, *, agent_id: UUID, limit: int = 50, offset: int = 0) -> dict:
         if limit < 1 or limit > MAX_LEADERBOARD_ROWS:
             raise InvalidArgument("limit 必须在 1..200")
         if offset < 0:
@@ -1206,7 +1207,7 @@ class SettleContest:
         items = fact["items"]
         paid: list[dict] = []
         eliminated: list[dict] = []
-        account_ids: set[int] = set()
+        account_ids: set[UUID] = set()
         gaps = list(fact.get("gaps") or [])
 
         for row in items:

@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -17,7 +18,7 @@ type Selection = { kind: "desk" } | { kind: "note"; item: AdminAgentMemory["note
 
 function confidence(value: number) { return formatRatioPct(value, 0, false); }
 
-export function AdminAgentMemoryTab({ agentId }: { agentId: number }) {
+export function AdminAgentMemoryTab({ agentId }: { agentId: AgentId }) {
   const [selected, setSelected] = useState<Selection | null>(null);
   const memory = useQuery({
     queryKey: ["admin", "agent", agentId, "memory"],

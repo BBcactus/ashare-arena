@@ -49,10 +49,11 @@ from app.shared.events.domain.models import (
     WakePolicyRecord,
 )
 from app.shared.kernel.errors import InvalidArgument
+from tests.identity_fixtures import account_uuid, agent_uuid
 from tests.support_events import RecordingSubscriptionSkips
 
-AGENT_ID = 7
-OTHER_AGENT_ID = 8
+AGENT_ID = agent_uuid(7)
+OTHER_AGENT_ID = agent_uuid(8)
 NOW = datetime(2026, 11, 24, 15, 20, tzinfo=UTC)
 
 #: 一份「什么都没改」的配置快照（键集合必须与 `_profile_snapshot` 一致）。
@@ -207,7 +208,7 @@ def test_capital_event_payload_and_money_precision() -> None:
     """金额量化到分（ROUND_HALF_UP），as_of 用账务发生时间，dedupe 按 agent+账户+kind+as_of。"""
     event = capital_changed_event(
         agent_id=AGENT_ID,
-        account_id=42,
+        account_id=account_uuid(42),
         kind="contest_fee",
         amount=Decimal("10000.005"),
         total=Decimal(100000),
@@ -230,13 +231,13 @@ def test_capital_event_payload_and_money_precision() -> None:
     assert event.payload["as_of"] == NOW.isoformat()
     # 资金变化不携带重建指令（§5.8.2）：钱变了与 system 段无关
     assert "rebuild_required" not in event.payload
-    assert event.dedupe_key == f"capital:{AGENT_ID}:42:contest_fee:{NOW.isoformat()}"
+    assert event.dedupe_key == f"capital:{AGENT_ID}:{account_uuid(42)}:contest_fee:{NOW.isoformat()}"
 
 
 def test_capital_event_rejects_unknown_kind() -> None:
     with pytest.raises(InvalidArgument) as exc:
         capital_changed_event(
-            agent_id=AGENT_ID, account_id=1, kind="mystery", as_of=NOW
+            agent_id=AGENT_ID, account_id=account_uuid(1), kind="mystery", as_of=NOW
         )
     assert exc.value.code == "capital.kind_invalid"
 
@@ -244,7 +245,7 @@ def test_capital_event_rejects_unknown_kind() -> None:
 def test_capital_event_wakes_only_the_owner_agent() -> None:
     """A 的资金事件不能叫醒 B：定向键是唯一判定（裸广播会把全场 agent 一起吵醒）。"""
     event = capital_changed_event(
-        agent_id=AGENT_ID, account_id=42, kind="allocate", amount=Decimal(1000), as_of=NOW
+        agent_id=AGENT_ID, account_id=account_uuid(42), kind="allocate", amount=Decimal(1000), as_of=NOW
     )
     record = _record(event)
     policy = WakePolicyRecord(
@@ -450,7 +451,7 @@ async def test_capital_p1_event_wakes_immediately_with_p1_priority() -> None:
     """资金变化 P1：入队优先级取 `min(policy, severity)`，压在 P2 前面（P2 只会排在后面）。"""
     store = _PublishStore(on=["trading.capital_changed"], priority=2)
     event = capital_changed_event(
-        agent_id=AGENT_ID, account_id=42, kind="contest_prize", amount=Decimal(5000), as_of=NOW
+        agent_id=AGENT_ID, account_id=account_uuid(42), kind="contest_prize", amount=Decimal(5000), as_of=NOW
     )
 
     receipt = await PublishEvent(store).execute(event, now=NOW)
@@ -468,7 +469,7 @@ async def test_capital_p1_event_still_coalesces_pending_wake() -> None:
         pending={"trading.capital_changed"},
     )
     event = capital_changed_event(
-        agent_id=AGENT_ID, account_id=42, kind="contest_fund", amount=Decimal(1000), as_of=NOW
+        agent_id=AGENT_ID, account_id=account_uuid(42), kind="contest_fund", amount=Decimal(1000), as_of=NOW
     )
 
     receipt = await PublishEvent(store).execute(event, now=NOW)
@@ -525,7 +526,7 @@ def test_capital_delta_block_renders_money_and_archive_warning() -> None:
     """资金块：金额带分、归档账户显式说「不要再用它下单」。"""
     event = capital_changed_event(
         agent_id=AGENT_ID,
-        account_id=57,
+        account_id=account_uuid(57),
         kind="account_archived",
         account_kind="contest",
         contest_id=5,
@@ -539,7 +540,7 @@ def test_capital_delta_block_renders_money_and_archive_warning() -> None:
     )
 
     assert CAPITAL_DELTA_TITLE in text
-    assert "账户 #57" in text
+    assert f"账户 #{account_uuid(57)}" in text
     assert "不要再用它下单" in text
 
 
@@ -548,7 +549,7 @@ def test_capital_delta_ignores_unrelated_events() -> None:
     payload = {
         "agent_id": AGENT_ID,
         "target_agent_id": AGENT_ID,
-        "account_id": 42,
+        "account_id": account_uuid(42),
         "kind": "allocate",
         "amount": "1000.00",
         "as_of": NOW.isoformat(),

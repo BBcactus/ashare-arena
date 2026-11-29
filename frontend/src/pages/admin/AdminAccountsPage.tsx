@@ -1,3 +1,5 @@
+import { CopyButton } from "@/components/ui/copy-button";
+import type { AgentId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { useMemo, useState } from "react";
 import { Plus } from "lucide-react";
@@ -66,7 +68,7 @@ export function AdminAccountsPage() {
   const [filter, setFilter] = useState<Filter>("all");
   const [createOpen, setCreateOpen] = useState(false);
   const [removeTarget, setRemoveTarget] = useState<AdminAccount | null>(null);
-  const [principalId, setPrincipalId] = useState<number | null>(null);
+  const [principalId, setPrincipalId] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [capital, setCapital] = useState("1000000");
 
@@ -90,7 +92,7 @@ export function AdminAccountsPage() {
   // principal_id → 归属人展示名：个人主体用用户名，agent 主体用「agent 编号 · 名字」。
   // 账户接口只回 principal_id，这里用两份已有列表做客户端 join，不新增后端字段。
   const owners = useMemo(() => {
-    const map = new Map<number, string>();
+    const map = new Map<string, string>();
     for (const user of users.data?.items ?? []) {
       map.set(user.principal_id, user.username);
     }
@@ -106,7 +108,7 @@ export function AdminAccountsPage() {
   const create = useMutation({
     mutationFn: () =>
       createAdminAccount({
-        principal_id: principalId ?? 0,
+        principal_id: principalId!,
         name: name.trim(),
         initial_capital: Number(capital),
       }),
@@ -118,7 +120,7 @@ export function AdminAccountsPage() {
     },
   });
   const rename = useMutation({
-    mutationFn: ({ id, value }: { id: number; value: string }) =>
+    mutationFn: ({ id, value }: { id: string; value: string }) =>
       renameAdminAccount(id, value),
     onSuccess: () => void refresh(),
   });
@@ -138,12 +140,12 @@ export function AdminAccountsPage() {
     },
   });
   const bind = useMutation({
-    mutationFn: ({ id, agentId }: { id: number; agentId: number }) =>
+    mutationFn: ({ id, agentId }: { id: string; agentId: AgentId }) =>
       bindAdminAccount(id, agentId),
     onSuccess: () => void refresh(),
   });
   const unbind = useMutation({
-    mutationFn: ({ id, agentId }: { id: number; agentId: number }) =>
+    mutationFn: ({ id, agentId }: { id: string; agentId: AgentId }) =>
       unbindAdminAccount(id, agentId),
     onSuccess: () => void refresh(),
   });
@@ -225,7 +227,7 @@ export function AdminAccountsPage() {
                         ) : null}
                       </div>
                       <div className="text-[11px] text-muted-foreground">
-                        #{account.account_id}
+                        <CopyButton value={account.account_id} label="复制账户 ID" variant="ghost" className="h-6 px-1 text-xs" />
                         {account.bound_agent_ids.length
                           ? ` · agent ${account.bound_agent_ids.join(", ")}`
                           : ""}
@@ -492,9 +494,9 @@ function BindButton({
   onBind,
 }: {
   account: AdminAccount;
-  agents: { agent_id: number; name: string; status: string }[];
+  agents: { agent_id: AgentId; name: string; status: string }[];
   pending: boolean;
-  onBind: (agentId: number) => void;
+  onBind: (agentId: AgentId) => void;
 }) {
   const [open, setOpen] = useState(false);
   const bound = new Set(account.bound_agent_ids);

@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
 import { Info, KeyRound, Link2, ShieldAlert, Terminal } from "lucide-react";
@@ -179,7 +180,7 @@ function ClientPath({ clients, value }: { clients: ClientInfo[]; value: string }
   );
 }
 
-function PairingTab({ agentId }: { agentId: number }) {
+function PairingTab({ agentId }: { agentId: AgentId }) {
   const connect = useAgentConnect(agentId);
   const issue = useIssuePairingCode(agentId);
   const clients = clientsOf(connect.data);
@@ -227,7 +228,7 @@ function PairingTab({ agentId }: { agentId: number }) {
   );
 }
 
-function KeyList({ agentId }: { agentId: number }) {
+function KeyList({ agentId }: { agentId: AgentId }) {
   const keys = useMyKeys(agentId);
   const revoke = useRevokeMyKey(agentId);
 
@@ -270,7 +271,7 @@ function KeyList({ agentId }: { agentId: number }) {
 }
 
 /** 生成 apikey 后直接把 key 渲染进 MCP 配置：一个「生成」+ 一个「复制」。 */
-function ApiKeyAndConfigTab({ agentId }: { agentId: number }) {
+function ApiKeyAndConfigTab({ agentId }: { agentId: AgentId }) {
   const connect = useAgentConnect(agentId);
   const issue = useIssueMyKey(agentId);
   const status = useListenerStatus(agentId);
@@ -444,7 +445,7 @@ export function AgentConnectPanel({
   agentId,
   defaultTab = "pairing",
 }: {
-  agentId: number;
+  agentId: AgentId;
   defaultTab?: string;
 }) {
   const [tab, setTab] = useState(defaultTab);
@@ -470,7 +471,7 @@ export function AgentConnectCard({
   agentName,
 }: {
   /** 必填：接入卡片属于哪个 agent。以前省略 = 用全局选中的 agent（item 157 拆掉了） */
-  agentId: number;
+  agentId: AgentId;
   agentName?: string;
 }) {
   const resolvedName = agentName ?? "agent";

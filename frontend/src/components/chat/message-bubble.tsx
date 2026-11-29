@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { useEffect, useState } from "react";
 import {
   AlertTriangle,
@@ -27,8 +28,8 @@ import {
 } from "@/components/chat/message-blocks";
 import type { ChatAttachment, MessageBlock, MessageRole } from "@/lib/agent-types";
 import type { TurnStreamState } from "@/lib/agent-queries";
-import type { EventJsonSummary } from "@/lib/event-json";
-import { parseCliEventJson, summarizeLongToken } from "@/lib/event-json";
+import type { LongTextSummary } from "@/lib/long-text";
+import { summarizeLongToken } from "@/lib/long-text";
 import { cn } from "@/lib/utils";
 import { formatBeijingTime } from "@/lib/time";
 
@@ -60,16 +61,7 @@ function Avatar({ role }: { role: MessageRole }) {
   );
 }
 
-/**
- * 折叠展示：CLI 原始事件 JSON（识别逻辑见 `lib/event-json.ts`）与「超长无空白正文」。
- * 老数据已经在库里，渲染层只折叠不删除，点开仍能看原文（item 223）。
- */
-function foldedSummary(content: string): EventJsonSummary | null {
-  return parseCliEventJson(content) ?? summarizeLongToken(content);
-}
-
-/** 事件 JSON 默认折叠成一行摘要：点开看全文，再点收起（高度封顶，不撑长对话）。 */
-function EventJsonContent({ event }: { event: EventJsonSummary }) {
+function LongTextContent({ event }: { event: LongTextSummary }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="min-w-0 max-w-full">
@@ -106,7 +98,7 @@ export interface MessageBubbleProps {
   /** 单聊附件：正文下方按图片 / 文件卡片渲染 */
   attachments?: ChatAttachment[];
   /** 单聊附件属于哪个 agent（群聊传 null）：附件下载是 agent 通道 */
-  agentId?: number | null;
+  agentId?: AgentId | null;
   /** 已撤回：正文换成灰色占位，时间戳照旧（不显示是谁撤的） */
   recalled?: boolean;
   /** 有撤回权限时给入口（2 分钟窗口由调用方判） */
@@ -138,13 +130,13 @@ export function MessageBubble({
   onRetry,
 }: MessageBubbleProps) {
   if (role === "system") {
-    const event = foldedSummary(content);
+    const event = summarizeLongToken(content);
     return (
       <div className="flex justify-center">
         <div className="flex min-w-0 max-w-[90%] items-start gap-2 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
           <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
           {event ? (
-            <EventJsonContent event={event} />
+            <LongTextContent event={event} />
           ) : (
             <span className="min-w-0 break-all whitespace-pre-wrap">
               {content}
@@ -163,8 +155,8 @@ export function MessageBubble({
   const files = recalled ? [] : (attachments ?? []);
   // 只发了附件：正文是占位符，不渲染空气泡
   const showText = !(isUser && content.trim() === "[附件]" && files.length > 0);
-  // CLI 原始事件 JSON / 超长无空白串：折叠成一行摘要，别把整段原文铺开
-  const event = recalled ? null : foldedSummary(content);
+  // 超长无空白串可展开查看原文。
+  const event = recalled ? null : summarizeLongToken(content);
   return (
     <div
       className={cn(
@@ -201,7 +193,7 @@ export function MessageBubble({
             )}
           >
             {event ? (
-              <EventJsonContent event={event} />
+              <LongTextContent event={event} />
             ) : isUser ? (
               <CollapsibleContent
                 fadeClassName="from-primary"

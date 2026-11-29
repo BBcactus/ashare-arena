@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from decimal import Decimal
+from uuid import UUID
 
 import pytest
 from starlette.requests import Request
@@ -33,6 +34,7 @@ from app.trading.domain.anomaly import (
 )
 from app.trading.domain.breaker import BreakerKind, BreakerStatus
 from app.trading.domain.models import Account, Position
+from tests.identity_fixtures import account_uuid, principal_uuid
 from tests.test_trading_order_flow import (
     TODAY,
     FakeRepo,
@@ -92,7 +94,7 @@ def test_notional_takes_priority_over_counts():
 @pytest.mark.asyncio
 async def test_trip_anomaly_marks_breaker_and_emits_p0_once():
     repo, _ = _setup()
-    account = repo.accounts[1]
+    account = repo.accounts[account_uuid(1)]
 
     trip = detect_anomaly(notional=Decimal(300000), orders_last_hour=0, orders_today=0)
     assert trip is not None
@@ -104,9 +106,9 @@ async def test_trip_anomaly_marks_breaker_and_emits_p0_once():
     event = repo.events[-1]
     assert event.type == EVENT_ANOMALY_PAUSE
     assert severity_of(event.type) == 0  # P0：异常必须叫醒人
-    assert event.dedupe_key == f"anomaly:p1:{AnomalyRule.ORDER_NOTIONAL}:2026-11-19"
+    assert event.dedupe_key == f"anomaly:p{principal_uuid(1)}:{AnomalyRule.ORDER_NOTIONAL}:2026-11-19"
     assert event.payload["rule"] == "order_notional"
-    assert event.payload["account_id"] == 1
+    assert event.payload["account_id"] == account_uuid(1)
 
     # 再置位一次：不新增行、不重复投事件
     again = await trip_anomaly(
@@ -120,26 +122,26 @@ async def test_trip_anomaly_marks_breaker_and_emits_p0_once():
 @pytest.mark.asyncio
 async def test_active_anomaly_expires_next_day_and_after_clear():
     repo, _ = _setup()
-    account = repo.accounts[1]
+    account = repo.accounts[account_uuid(1)]
     trip = detect_anomaly(notional=Decimal(300000), orders_last_hour=0, orders_today=0)
     assert trip is not None
     await trip_anomaly(repo, account=account, trip=trip, today=TODAY, now=T0)
 
-    assert await active_anomaly(repo, 1, TODAY) is not None
+    assert await active_anomaly(repo, account_uuid(1), TODAY) is not None
     # 跨日自然失效：不需要任何人操作
-    assert await active_anomaly(repo, 1, datetime(2026, 11, 20, tzinfo=CN_TZ).date()) is None
+    assert await active_anomaly(repo, account_uuid(1), datetime(2026, 11, 20, tzinfo=CN_TZ).date()) is None
 
     cleared = await repo.clear_breaker(
         1, by="admin:ops", now=T0 + timedelta(minutes=5), note="已核查"
     )
     assert cleared.status is BreakerStatus.CLEARED
-    assert await active_anomaly(repo, 1, TODAY) is None
+    assert await active_anomaly(repo, account_uuid(1), TODAY) is None
 
 
 class _BusyRepo(FakeRepo):
     """模拟「一小时内已经下了 20 笔」，只影响笔数统计。"""
 
-    async def count_orders_since(self, account_id: int, since, *, until=None) -> int:
+    async def count_orders_since(self, account_id: UUID, since, *, until=None) -> int:
         return 20
 
 
@@ -148,7 +150,7 @@ async def test_detect_order_anomaly_reads_order_counts_from_repo():
     repo = _BusyRepo()
     account = Account(
         id=1,
-        principal_id=1,
+        principal_id=principal_uuid(1),
         initial_capital=Decimal(100000),
         cash=Decimal(100000),
         withdrawable_cash=Decimal(100000),
@@ -180,8 +182,8 @@ async def test_oversized_order_is_rejected_and_pauses_account_for_the_day():
     assert repo.audits[-1].detail["scope"] == "platform"
     assert repo.orders == {}  # 本单没落地
 
-    repo.positions[(1, "600000")] = Position(
-        account_id=1, code="600000", qty_total=500, qty_available=500
+    repo.positions[(account_uuid(1), "600000")] = Position(
+        account_id=account_uuid(1), code="600000", qty_total=500, qty_available=500
     )
     with pytest.raises(Forbidden) as second:
         await place_order(repo, market, _settings(), _buy(100), now=T0 + timedelta(seconds=10))

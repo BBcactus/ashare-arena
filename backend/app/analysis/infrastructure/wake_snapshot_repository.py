@@ -15,6 +15,7 @@ from collections.abc import Awaitable, Callable
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
 from typing import Any, TypeVar
+from uuid import UUID
 
 from sqlalchemy import column, func, select, table
 from sqlalchemy.dialects.postgresql import JSONB
@@ -120,7 +121,7 @@ _SECTOR_FLOW = table(
 )
 
 
-def _agent_account_ids(agent_id: int) -> Any:
+def _agent_account_ids(agent_id: UUID) -> Any:
     """该 agent 能动的账户：直属（`owner_agent_id`）∪ 未撤销的绑定。"""
     owned = (
         select(_ACCOUNT.c.id)
@@ -141,7 +142,7 @@ class SqlWakeSnapshotRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def load(self, *, agent_id: int, now: datetime) -> WakeSnapshot:
+    async def load(self, *, agent_id: UUID, now: datetime) -> WakeSnapshot:
         moment = to_cn(now)
         day = trade_date_of(moment)
         expected = expected_trade_date(moment)
@@ -255,7 +256,7 @@ class SqlWakeSnapshotRepository:
     # -- 持仓汇总 --------------------------------------------------------
 
     async def _positions(
-        self, agent_id: int, moment: datetime
+        self, agent_id: UUID, moment: datetime
     ) -> tuple[PositionSummary, tuple[str, ...]]:
         """返回 (汇总, 持仓代码)。
 
@@ -325,7 +326,7 @@ class SqlWakeSnapshotRepository:
 
     # -- 自选异动 --------------------------------------------------------
 
-    async def _watch_hits(self, agent_id: int, day: date) -> tuple[WatchHit, ...]:
+    async def _watch_hits(self, agent_id: UUID, day: date) -> tuple[WatchHit, ...]:
         stmt = (
             select(_EVENT.c.payload, _EVENT.c.as_of)
             .where(_EVENT.c.type == WATCH_HIT_EVENT)
@@ -356,7 +357,7 @@ class SqlWakeSnapshotRepository:
     # -- 关注板块 --------------------------------------------------------
 
     async def _sectors(
-        self, agent_id: int, expected: date, position_codes: tuple[str, ...]
+        self, agent_id: UUID, expected: date, position_codes: tuple[str, ...]
     ) -> tuple[SectorMove, ...]:
         """持仓 + 自选所属行业里**最集中**的几个板块，取它们最新一天的涨跌。"""
         watched = (

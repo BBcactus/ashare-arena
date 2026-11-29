@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { useMemo, useState } from "react";
 
 import { RecordRow } from "@/components/agents/agent-record-sheet";
@@ -59,7 +60,7 @@ function EventRow({ item, onOpen }: { item: SubscriptionEventType; onOpen: () =>
   );
 }
 
-function DailyWakeLimit({ agentId, limit }: { agentId: number; limit: number }) {
+function DailyWakeLimit({ agentId, limit }: { agentId: AgentId; limit: number }) {
   const update = useUpdateDailyWakeLimit(agentId);
   const [draft, setDraft] = useState<string | null>(null);
   const value = draft ?? String(limit);
@@ -94,7 +95,7 @@ function DailyWakeLimit({ agentId, limit }: { agentId: number; limit: number }) 
   );
 }
 
-export function AgentSubscriptions({ agentId }: { agentId: number }) {
+export function AgentSubscriptions({ agentId }: { agentId: AgentId }) {
   const query = useAgentSubscription(agentId);
   const [selectedType, setSelectedType] = useState<string | null>(null);
   const [search, setSearch] = useState("");

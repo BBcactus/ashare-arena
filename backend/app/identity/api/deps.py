@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Annotated, Literal
+from uuid import UUID
 
 from fastapi import Depends, Request
 
@@ -37,7 +38,8 @@ async def dev_identity() -> AgentIdentity:
     """dev 兜底：取 `dev_principal_id` 对应 agent，否则取第一个 agent。"""
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
-        agent = await repo.get_agent(settings.dev_principal_id)
+        agent = (await repo.get_agent_by_principal(settings.dev_principal_id)
+                 if settings.dev_principal_id is not None else None)
         if agent is None:
             agents = await repo.list_agents()
             agent = agents[0] if agents else None
@@ -65,6 +67,8 @@ async def user_identity(token: str, wanted: str) -> AgentIdentity:
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
         user = await load_user(repo, payload["subject"])
+        if user.user.id != payload["uid"]:
+            raise Unauthorized("登录凭证与账号不匹配")
         agent = pick_owned_agent(await repo.list_agents_by_owner(user.user.id), wanted)
         principal = await repo.get_principal(agent.principal_id)
         if principal is None:
@@ -139,7 +143,10 @@ async def user_from_token(token: str) -> UserContext:
     payload = decode_token(token, secret=settings.user_jwt_secret)
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
-        return await load_user(repo, payload["subject"])
+        user = await load_user(repo, payload["subject"])
+        if user.user.id != payload["uid"]:
+            raise Unauthorized("登录凭证与账号不匹配")
+        return user
 
 
 UserDep = Annotated[UserContext, Depends(require_user)]
@@ -156,12 +163,12 @@ class AgentScope:
     两条通道共用同一批 REST 路由，避免为「owner 能不能设 room」再开一套接口。
     """
 
-    agent_id: int
+    agent_id: UUID
     actor: Literal["agent", "owner"]
-    user_id: int | None = None
+    user_id: UUID | None = None
 
 
-async def require_agent_scope(request: Request, agent_id: int) -> AgentScope:
+async def require_agent_scope(request: Request, agent_id: UUID) -> AgentScope:
     """路径里的 `agent_id` 必须归调用方所有：JWT 查归属，apikey/dev 查自身。
 
     越权一律 404（不泄露别人 agent 是否存在），与 `_require_own_agent` 同口径。

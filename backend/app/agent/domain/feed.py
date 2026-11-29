@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+from uuid import UUID
 
 from app.shared.events.domain.models import EventRecord, RunRecord
 
@@ -38,7 +39,7 @@ class AgentEventPort(Protocol):
 
     async def page_events(
         self,
-        agent_id: int,
+        agent_id: UUID,
         *,
         offset: int,
         limit: int,
@@ -56,5 +57,5 @@ class AgentActionPort(Protocol):
     """按 agent 分页读运行账，并把每轮的产出挂到对应那一轮上。"""
 
     async def page_actions(
-        self, agent_id: int, *, offset: int, limit: int
+        self, agent_id: UUID, *, offset: int, limit: int
     ) -> tuple[list[ActionEntry], int]: ...

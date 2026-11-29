@@ -99,6 +99,7 @@ from app.agent.listener.transport import (
 )
 from app.agent.listener.turn import TurnWriter
 from app.agent.listener.usage import TokenUsage
+from app.shared.kernel.agent_naming import agent_slug, canonical_agent_id, mcp_server_name
 from app.shared.kernel.time import now_utc
 
 logger = logging.getLogger(__name__)
@@ -247,10 +248,10 @@ def clear_checkpoint(run_dir: Path) -> None:
 class ListenerConfig:
     base_url: str = "http://127.0.0.1:8700"
     api_key: str = ""
-    agent_id: int = 0
+    agent_id: str | None = None
     agent_name: str = ""
     cli: str = "claude"
-    workdir: Path = field(default_factory=lambda: Path.cwd() / ".arena-runs")
+    workdir: Path = field(default_factory=lambda: Path.home() / ".arena-runs")
     notes_path: Path | None = None
     poll_interval: float = POLL_INTERVAL_SECONDS
     run_timeout: float = 900.0
@@ -280,6 +281,12 @@ class ListenerConfig:
                 f"未知 CLI {self.cli!r}，可选：{', '.join(sorted(PRESETS))}"
             )
         return PRESETS[self.cli]
+
+    @property
+    def agent_dir(self) -> Path:
+        if not self.agent_id:
+            raise ValueError("尚未解析 agent UUID")
+        return self.workdir.expanduser().resolve() / agent_slug(self.agent_id)
 
     @property
     def lock_identifier(self) -> str:
@@ -524,8 +531,13 @@ class Listener:
         #: 断连兜底（`docs/agent-listener.md` §17）：发不出去的 turn 事件先落本地 sqlite，
         #: 后台协程（挂在心跳旁边，不是新线程）连上后按序幂等补发。进程重启后库还在，
         #: 所以「服务端重启那几分钟」的结果不会丢。
-        self.outbox = Outbox(config.workdir / "outbox.db")
-        self._outbox_flusher = OutboxFlusher(self.outbox, self.client)
+        self._outbox: Outbox | None = None
+
+    @property
+    def outbox(self) -> Outbox:
+        if self._outbox is None:
+            self._outbox = Outbox(self.config.agent_dir / "outbox.db")
+        return self._outbox
 
     # -- 入口 -----------------------------------------------------------
 
@@ -553,7 +565,7 @@ class Listener:
             )
             # 离线事件补发：和心跳并列的后台协程（服务端恢复后几秒内把积压的 turn 事件补上）
             outbox_task = asyncio.create_task(
-                self._outbox_flusher.run(self._stop), name="listener-outbox"
+                OutboxFlusher(self.outbox, self.client).run(self._stop), name="listener-outbox"
             )
             # 启动时对齐一次 skill（后台跑，不挡唤醒）；之后由心跳循环按间隔触发。
             asyncio.create_task(self._maybe_sync_skill(force=True), name="listener-skill-sync")
@@ -572,7 +584,8 @@ class Listener:
                         await sse_task
         finally:
             await self.client.aclose()
-            self.outbox.close()
+            if self._outbox is not None:
+                self._outbox.close()
             self._release_locks()
         return self._exit_code
 
@@ -619,10 +632,11 @@ class Listener:
     # -- 身份 -----------------------------------------------------------
 
     async def _resolve_identity(self) -> None:
-        if self.config.agent_id and self.config.agent_name:
-            return
         me = await self.client.me()
-        self.config.agent_id = int(me.get("agent_id") or self.config.agent_id or 0)
+        resolved = canonical_agent_id(me.get("agent_id"))
+        if self.config.agent_id and self.config.agent_id != resolved:
+            raise ValueError("apikey 所属 agent 与 --agent-id 不一致")
+        self.config.agent_id = resolved
         self.config.agent_name = (
             self.config.agent_name or str(me.get("name") or f"agent-{self.config.agent_id}")
         )
@@ -631,7 +645,7 @@ class Listener:
 
     async def _greet(self) -> None:
         """首次连接才打招呼（之后靠心跳与在线圆点表示状态，不再刷屏）。"""
-        marker = self.config.workdir / ".greeted"
+        marker = self.config.agent_dir / ".greeted"
         if marker.exists():
             return
         preset = self.config.cli
@@ -800,7 +814,7 @@ class Listener:
         except (TypeError, ValueError):
             return None
 
-    async def _memory_index(self, agent_id: int, agent_dir: Path) -> str:
+    async def _memory_index(self, agent_id: str, agent_dir: Path) -> str:
         """唤醒时同步记忆文件并生成 prompt 索引；任何失败都只降级成空串。"""
         if not memory_sync_enabled() or not agent_id:
             return ""
@@ -815,7 +829,7 @@ class Listener:
             logger.warning("记忆索引生成失败 agent=%s err=%s", agent_id, exc)
             return ""
 
-    async def _flush_memory(self, agent_id: int, agent_dir: Path) -> None:
+    async def _flush_memory(self, agent_id: str, agent_dir: Path) -> None:
         """轮末上传本地记忆改动；冲突时服务端版本另存 `*.server.md`，下一轮提示 agent。"""
         if not memory_sync_enabled() or not agent_id:
             return
@@ -834,11 +848,20 @@ class Listener:
     async def _retire(self, reason: str) -> None:
         """本机执行端退役：清工作目录（runs / cli 会话 / 日志）并停掉主循环。"""
         logger.warning("listener 退役：%s", reason)
-        agent_dir = self.config.workdir / f"agent-{self.config.agent_id}"
+        agent_dir = self.config.agent_dir
         # 退役前把记忆传上去：目录一删，agent 在这个 workdir 里写的东西就没了。
         # 被解绑/删除时接口可能已经 401，best-effort，失败不改变退役流程。
-        await self._flush_memory(int(self.config.agent_id or 0), agent_dir)
-        shutil.rmtree(agent_dir, ignore_errors=True)
+        await self._flush_memory(self.config.agent_id, agent_dir)
+        # 退役保留安装凭据与待补发事件；工作区与运行状态现在共享 agent 目录。
+        for child in agent_dir.iterdir() if agent_dir.is_dir() else ():
+            if child.name in {"api-key", "outbox.db", "outbox.db-wal", "outbox.db-shm", ".greeted"}:
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            agent_dir.rmdir()
         # 77 = 身份没了，重启也没用：启动脚本看到这个退出码就不再拉起来
         self._exit_code = 77
         self.stop()
@@ -909,7 +932,7 @@ class Listener:
         competition_sig = str(rebuild.get("competition_signature") or "")
         owner = env.get("owner") or {}
         return WakeContext(
-            agent_id=int(item.get("agent_id") or self.config.agent_id),
+            agent_id=self.config.agent_id,
             agent_name=str(me.get("name") or self.config.agent_name),
             session_id=str(item.get("session_id") or ""),
             origin=str(item.get("origin") or ""),
@@ -1130,6 +1153,8 @@ class Listener:
                 )
 
     async def _run_session(self, item: dict[str, Any]) -> SessionOutcome | None:
+        if item.get("agent_id") is not None and item["agent_id"] != self.config.agent_id:
+            raise ValueError("唤醒项的 agent_id 与当前 listener 不一致")
         claimed_at = time.monotonic()
         session_id = str(item.get("session_id") or "")
         # 单 run token 上限由认领回执下发（`budget.max_run_tokens`）；0/缺省 = 不设闸
@@ -1203,14 +1228,14 @@ class Listener:
 
         # CLI 的工作目录必须稳定（claude/codex 的会话按 cwd 归档，换目录就 resume 不上）；
         # 每轮的 prompt/日志另放 runs/<session> 下，方便排查。
-        agent_dir = self.config.workdir / f"agent-{item.get('agent_id') or self.config.agent_id}"
+        agent_dir = self.config.agent_dir
         run_dir = agent_dir / "runs" / session_id.replace(":", "-")
         run_dir.mkdir(parents=True, exist_ok=True)
 
         # 记忆文件（item 243 S4）：唤醒时按版本下发本地 `MEMORY.md` / `memory/**`，
         # 并压出 ≤2KB 索引塞进 prompt（全文让 agent 用 Read 看）。同步失败只降级，
         # 不许挡住这一轮——唤醒比记忆新鲜更重要。
-        agent_id = int(item.get("agent_id") or self.config.agent_id or 0)
+        agent_id = self.config.agent_id
         memory_index = await self._memory_index(agent_id, agent_dir)
 
         # 断点（item 111 / S3）：同一个 session 重投时 run_dir 不变，续跑次数要接着算——
@@ -1278,6 +1303,7 @@ class Listener:
         extra_args: tuple[str, ...] = ()
         if active.profile.is_cli and cli == "claude":
             extra_args = claude_session_args(
+                mcp_name=mcp_server_name(self.config.agent_id),
                 python=sys.executable,
                 backend_dir=str(Path(__file__).resolve().parents[3]),
                 base_url=self.config.base_url,
@@ -1680,6 +1706,7 @@ class Listener:
                 mcp_servers=(
                     arena_mcp_servers(
                         self.config.base_url,
+                        name=mcp_server_name(self.config.agent_id),
                         api_key=self.config.api_key,
                         session_id=session_id,
                     )

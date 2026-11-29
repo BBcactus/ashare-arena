@@ -1,6 +1,7 @@
 """编排领域持久化表（desk / agenda_item / note / plan / chat_message / conversation / watch_item）。"""
 from __future__ import annotations
 
+import uuid
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -14,6 +15,7 @@ from sqlalchemy import (
     Numeric,
     String,
     UniqueConstraint,
+    Uuid,
     desc,
     func,
     text,
@@ -30,7 +32,7 @@ class Desk(Base):
 
     __tablename__ = "desk"
 
-    agent_id: Mapped[int] = mapped_column(ID, primary_key=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
     thesis: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     watchlist: Mapped[list] = mapped_column(
         JSONB, nullable=False, server_default=text("'[]'::jsonb")
@@ -56,7 +58,7 @@ class AgendaItem(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     kind: Mapped[str] = mapped_column(TEXT, nullable=False)  # plan/risk/review/research/opportunity
     question: Mapped[str] = mapped_column(TEXT, nullable=False)
     due_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
@@ -81,7 +83,7 @@ class Note(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     subject: Mapped[str] = mapped_column(TEXT, nullable=False)
     claim: Mapped[str] = mapped_column(TEXT, nullable=False)
     evidence: Mapped[str] = mapped_column(TEXT, nullable=False)
@@ -100,7 +102,7 @@ class Plan(Base):
     )
 
     plan_id: Mapped[str] = mapped_column(TEXT, primary_key=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     thesis: Mapped[str] = mapped_column(TEXT, nullable=False)
     evidence: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     triggers: Mapped[dict] = mapped_column(
@@ -146,7 +148,7 @@ class ChatMessage(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     role: Mapped[str] = mapped_column(TEXT, nullable=False)  # user/agent/system
     content: Mapped[str] = mapped_column(TEXT, nullable=False)
     trace_id: Mapped[str | None] = mapped_column(TEXT)
@@ -169,7 +171,7 @@ class AgentConversation(Base):
     __tablename__ = "agent_conversation"
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False, unique=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, unique=True)
     title: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     # 由 `UPDATE ... last_sequence = last_sequence + N RETURNING` 原子分配
     last_sequence: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
@@ -223,7 +225,7 @@ class WatchItem(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     code: Mapped[str] = mapped_column(TEXT, nullable=False)
     name: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'user'"))
@@ -256,7 +258,7 @@ class ChatRoom(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    owner_user_id: Mapped[int] = mapped_column(ID, nullable=False)
+    owner_user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     name: Mapped[str] = mapped_column(TEXT, nullable=False)
     kind: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'group'"))
     #: 回复模式：`mention`（只有 @ 唤醒，历史行为）/ `digest`（免 @，按窗口合并）
@@ -286,7 +288,7 @@ class ChatRoomMember(Base):
     __table_args__ = (Index("ix_chat_room_member_agent", "agent_id"),)
 
     room_id: Mapped[int] = mapped_column(ID, primary_key=True)
-    agent_id: Mapped[int] = mapped_column(ID, primary_key=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
     role: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'agent'"))
     joined_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
@@ -300,7 +302,7 @@ class ChatRoomMessage(Base):
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     room_id: Mapped[int] = mapped_column(ID, nullable=False)
     sender_type: Mapped[str] = mapped_column(TEXT, nullable=False)  # user/agent/system
-    sender_id: Mapped[int] = mapped_column(ID, nullable=False)
+    sender_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     content: Mapped[str] = mapped_column(TEXT, nullable=False)
     #: 引用回复：指向同房间另一条消息（撤回后仍保留，前端显示「原消息已撤回」）
     reply_to_id: Mapped[int | None] = mapped_column(ID, nullable=True)
@@ -361,8 +363,8 @@ class ChatDmRead(Base):
     __tablename__ = "chat_dm_read"
     __table_args__ = (Index("ix_chat_dm_read_agent", "agent_id"),)
 
-    principal_id: Mapped[int] = mapped_column(ID, primary_key=True)
-    agent_id: Mapped[int] = mapped_column(ID, primary_key=True)
+    principal_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
     last_read_id: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
@@ -390,8 +392,8 @@ class AgentTask(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    from_agent_id: Mapped[int] = mapped_column(ID, nullable=False)
-    to_agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    from_agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    to_agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     title: Mapped[str] = mapped_column(TEXT, nullable=False)
     brief: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     status: Mapped[str] = mapped_column(
@@ -451,7 +453,7 @@ class RunPrompt(Base):
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     #: 不建跨域外键（`docs/prompt-management.md` §5.1）：run 记录在 shared.events
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     run_id: Mapped[int | None] = mapped_column(ID, nullable=True)
     session_id: Mapped[str] = mapped_column(TEXT, nullable=False)
     batch_id: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
@@ -520,7 +522,7 @@ class AgentMemoryFile(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     #: 相对 workdir 的路径：`MEMORY.md` 或 `memory/**/*.md`（domain 层校验）。
     path: Mapped[str] = mapped_column(TEXT, nullable=False)
     content: Mapped[str] = mapped_column(TEXT, nullable=False)
@@ -553,7 +555,7 @@ class AgentOutput(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     #: `diary | plan_review | daily_review | research | note`（domain 层校验）。
     kind: Mapped[str] = mapped_column(TEXT, nullable=False)
     title: Mapped[str] = mapped_column(TEXT, nullable=False)

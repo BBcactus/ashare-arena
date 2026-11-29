@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+from uuid import UUID
+
 from sqlalchemy import and_, func, literal, or_, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -39,7 +41,7 @@ class SqlAgentHistoryRepository(AgentHistoryPort):
 
     # -- 查询构造 ---------------------------------------------------------
 
-    def _timeline(self, agent_id: int):
+    def _timeline(self, agent_id: UUID):
         """两张表统一成 `(source, source_id, at)`，供排序 / 分页 / 计数共用。"""
         run_q = select(
             literal(HistoryKind.RUN.value).label("source"),
@@ -63,7 +65,7 @@ class SqlAgentHistoryRepository(AgentHistoryPort):
     # -- 读取 -------------------------------------------------------------
 
     async def page(
-        self, agent_id: int, *, offset: int, limit: int
+        self, agent_id: UUID, *, offset: int, limit: int
     ) -> tuple[list[HistoryEntry], int]:
         timeline = self._timeline(agent_id)
         total = int(
@@ -151,7 +153,7 @@ class SqlAgentHistoryRepository(AgentHistoryPort):
             if (wake_event_id := event_by_wake.get(wake_id)) in events
         }
 
-    async def summary(self, agent_id: int) -> HistorySummary:
+    async def summary(self, agent_id: UUID) -> HistorySummary:
         timeline = self._timeline(agent_id)
         total, latest_at = (
             await self.session.execute(

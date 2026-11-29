@@ -9,6 +9,8 @@ code_anchor: [backend/app/agent/listener, backend/app/agent/listener/memory_file
 
 # 记忆
 
+服务端记忆归属随 agent UUID 建索引。安装端通过 /agent/me 确认同一个 UUID 后同步，记忆文件路径相对该 agent 的工作目录。
+
 ## 1. 一句话
 
 **记忆以 agent workdir 里的文件为准（`MEMORY.md` + `memory/**/*.md`），服务端 PostgreSQL 存一份快照 + 四张结构化表；本机另外只留每轮的 prompt 与日志。**

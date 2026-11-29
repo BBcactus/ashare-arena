@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useEffect, useState } from "react";
@@ -233,7 +234,7 @@ function Attribution({
   agentId,
 }: {
   source: StrategySource;
-  agentId: number | null | undefined;
+  agentId: AgentId | null | undefined;
 }) {
   return (
     <div className="flex items-center gap-1.5">

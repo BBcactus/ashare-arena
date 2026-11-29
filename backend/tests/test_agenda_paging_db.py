@@ -22,10 +22,11 @@ from app.agent.infrastructure.models import AgendaItem as AgendaRow
 from app.agent.infrastructure.models import Note as NoteRow
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.shared.infra.db import session_scope
+from tests.identity_fixtures import agent_uuid
 
 LOOP_SCOPE = "session"
 #: 探针 agent：不建外键，用 993 段避开真 agent（同其它 `*_db.py` 的约定）。
-PROBE_AGENT_ID = 993278
+PROBE_AGENT_ID = agent_uuid(993278)
 T0 = datetime(2026, 11, 20, 1, 0, tzinfo=UTC)
 
 

@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
+from uuid import UUID
 
 from app.shared.events.domain.models import NewEvent, Severity
 
@@ -169,7 +170,7 @@ def summarize(changes: Sequence[ConfigChange], *, by: str, at: datetime) -> str:
 
 def config_changed_event(
     *,
-    agent_id: int,
+    agent_id: UUID,
     before: Mapping[str, Any],
     after: Mapping[str, Any],
     by: str,

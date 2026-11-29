@@ -34,10 +34,11 @@ from app.agent.infrastructure.models import (
 from app.identity.domain.admin import AdminPrincipal, AdminRole, AdminStatus, AdminUser
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import InvalidArgument, NotFound
+from tests.identity_fixtures import agent_uuid
 
 LOOP_SCOPE = "session"
 #: 探针 agent：不建外键，用 993 段避开真 agent（同 `test_agent_tasks_db` 的约定）。
-PROBE_AGENT_ID = 993192
+PROBE_AGENT_ID = agent_uuid(993192)
 T0 = datetime(2026, 11, 26, 1, 0, tzinfo=UTC)
 
 

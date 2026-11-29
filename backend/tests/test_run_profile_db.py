@@ -21,6 +21,7 @@ from sqlalchemy import text
 from app.identity.infrastructure.models import Agent
 from app.shared.events.infrastructure.models import RunRecord as RunRecordRow
 from app.strategy.infrastructure.models import RoleRow
+from tests.identity_fixtures import agent_uuid, principal_uuid
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -79,7 +80,7 @@ class LiveSchema:
             ),
             {"name": role, "kind": kind, "profile": __import__("json").dumps(run_profile)},
         )
-        agent_id = int(
+        agent_id = (
             (
                 await self.session.execute(
                     text(
@@ -87,7 +88,7 @@ class LiveSchema:
                         "VALUES (:principal, :name, :role, :ns) RETURNING id"
                     ),
                     {
-                        "principal": 900 + len(name),
+                        "principal": principal_uuid(900 + len(name)),
                         "name": name,
                         "role": role,
                         "ns": f"ns-test-{name}",
@@ -123,7 +124,7 @@ async def test_run_profile_of_unknown_agent_is_none() -> None:
     async with LiveSchema() as db:
         from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 
-        assert await SqlRoleCatalog(db.session).run_profile_of_agent(12345) is None
+        assert await SqlRoleCatalog(db.session).run_profile_of_agent(agent_uuid(12345)) is None
 
 
 async def test_heartbeat_writes_token_live_per_run() -> None:
@@ -134,15 +135,15 @@ async def test_heartbeat_writes_token_live_per_run() -> None:
 
         store = SqlEventStore(db.session)
         mine = await store.open_run(
-            agent_id=7, session_id="wake:301", origin="schedule", access="held"
+            agent_id=agent_uuid(7), session_id="wake:301", origin="schedule", access="held"
         )
         other = await store.open_run(
-            agent_id=8, session_id="wake:302", origin="schedule", access="held"
+            agent_id=agent_uuid(8), session_id="wake:302", origin="schedule", access="held"
         )
 
         beat = SqlRunHeartbeat(db.session)
         touched = await beat.touch_runs(
-            agent_id=7, run_ids=[mine.id, other.id], now=NOW, tokens={mine.id: 1234}
+            agent_id=agent_uuid(7), run_ids=[mine.id, other.id], now=NOW, tokens={mine.id: 1234}
         )
         await db.session.commit()
 
@@ -162,7 +163,7 @@ async def test_heartbeat_writes_token_live_per_run() -> None:
         assert theirs == 0
 
         # 老 listener 不带 run_tokens：心跳照打，进度列保持原值（不能被打回 0）
-        await beat.touch_runs(agent_id=7, run_ids=[mine.id], now=NOW + timedelta(seconds=30))
+        await beat.touch_runs(agent_id=agent_uuid(7), run_ids=[mine.id], now=NOW + timedelta(seconds=30))
         await db.session.commit()
         again = (
             await db.session.execute(

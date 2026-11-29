@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 /** 页头齿轮抽屉：运行配置、接入与危险操作。 */
 import {
   Link2,
@@ -141,7 +142,7 @@ function AgentStatusCard({
   agentId,
   status,
 }: {
-  agentId: number;
+  agentId: AgentId;
   status: string;
 }) {
   const mutation = useSetAgentStatus(agentId);

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from uuid import UUID
 
 from app.shared.events.domain.capital_changed import (
     ACCOUNT_KIND_CONTEST,
@@ -65,7 +66,7 @@ async def announce_capital_change(
     await repo.emit(
         capital_changed_event(
             agent_id=account.owner_agent_id,
-            account_id=account.id or 0,
+            account_id=account.id,
             account_kind=ACCOUNT_KIND_CONTEST if account.is_contest else ACCOUNT_KIND_PERSONAL,
             contest_id=account.contest_id,
             kind=kind,
@@ -79,7 +80,7 @@ async def announce_capital_change(
     )
 
 
-def _operator(principal_id: int) -> str:
+def _operator(principal_id: UUID) -> str:
     return f"user:{principal_id}"
 
 
@@ -88,7 +89,7 @@ class EnsureUserCapital:
     repo: TradingRepository
 
     async def execute(
-        self, principal_id: int, *, for_update: bool = False
+        self, principal_id: UUID, *, for_update: bool = False
     ) -> UserCapitalPool:
         await self.repo.ensure_user_capital(
             principal_id,
@@ -108,8 +109,8 @@ class AllocateCapital:
     async def execute(
         self,
         *,
-        principal_id: int,
-        account_id: int,
+        principal_id: UUID,
+        account_id: UUID,
         amount: Decimal | str | float,
         note: str = "",
         operator: str = "",
@@ -196,8 +197,8 @@ class WithdrawCapital:
     async def execute(
         self,
         *,
-        principal_id: int,
-        account_id: int,
+        principal_id: UUID,
+        account_id: UUID,
         amount: Decimal | str | float,
         note: str = "",
         operator: str = "",
@@ -260,7 +261,7 @@ class WithdrawCapital:
         )
         await self.repo.add_ledger(
             LedgerEntry(
-                account_id=account.id or 0,
+                account_id=account.id,
                 trade_date=trade_date_of(now_cn()),
                 type=LedgerType.CAPITAL_OUT,
                 delta_cash=money(-value),
@@ -289,7 +290,7 @@ class OpenPersonalAccount:
     async def execute(
         self,
         *,
-        principal_id: int,
+        principal_id: UUID,
         name: str,
         amount: Decimal | str | float,
         dedupe_key: str | None = None,
@@ -358,7 +359,7 @@ class AdminGrantCapital:
     async def execute(
         self,
         *,
-        principal_id: int,
+        principal_id: UUID,
         amount: Decimal | str | float,
         admin_id: str | int,
         note: str,
@@ -428,7 +429,7 @@ class DepositCapital:
     async def execute(
         self,
         *,
-        principal_id: int,
+        principal_id: UUID,
         amount: Decimal | str | float,
         max_per_request: Decimal | str | float,
         daily_limit: Decimal | str | float,
@@ -502,11 +503,11 @@ class DepositCapital:
             daily_used=money(used + value),
         )
 
-    async def _used_today(self, principal_id: int) -> Decimal:
+    async def _used_today(self, principal_id: UUID) -> Decimal:
         return await deposit_used_today(self.repo, principal_id)
 
 
-async def deposit_used_today(repo: TradingRepository, principal_id: int) -> Decimal:
+async def deposit_used_today(repo: TradingRepository, principal_id: UUID) -> Decimal:
     """今天（北京时间自然日）已模拟入账的总额；池接口与额度校验共用同一口径。"""
     return await repo.sum_capital_transfers(
         principal_id,
@@ -520,7 +521,7 @@ def _day_start_cn() -> datetime:
     return now_cn().replace(hour=0, minute=0, second=0, microsecond=0)
 
 
-def _deposit_dedupe_key(principal_id: int, idempotency_key: str | None) -> str:
+def _deposit_dedupe_key(principal_id: UUID, idempotency_key: str | None) -> str:
     """幂等键加主体命名空间：同一个客户端 key 不会串到别人或别的业务上。"""
     raw = (idempotency_key or "").strip()
     if not raw:
@@ -547,7 +548,7 @@ async def refund_archived_account(
 
     # 固定加锁顺序：先池后账户（与 Allocate/Withdraw 一致）
     pool = await EnsureUserCapital(repo).execute(owner_principal, for_update=True)
-    locked = await repo.get_account(account.id or 0, for_update=True)
+    locked = await repo.get_account(account.id, for_update=True)
     if locked is None:
         return None
     amount = locked.available_cash
@@ -574,7 +575,7 @@ async def refund_archived_account(
     )
     await repo.add_ledger(
         LedgerEntry(
-            account_id=locked.id or 0,
+            account_id=locked.id,
             trade_date=trade_date_of(now_cn()),
             type=LedgerType.CAPITAL_OUT,
             delta_cash=money(-amount),
@@ -592,14 +593,14 @@ async def refund_archived_account(
 
 
 async def _account_owned_by(
-    repo: TradingRepository, principal_id: int, account: Account
+    repo: TradingRepository, principal_id: UUID, account: Account
 ) -> bool:
     if account.principal_id == principal_id:
         return True
     return await repo.resolve_user_principal(account.principal_id) == principal_id
 
 
-async def _assert_account_quota(repo: TradingRepository, principal_id: int) -> None:
+async def _assert_account_quota(repo: TradingRepository, principal_id: UUID) -> None:
     active = await repo.count_active_personal_accounts(principal_id)
     if active >= MAX_ACTIVE_ACCOUNTS:
         raise Conflict(
@@ -643,7 +644,7 @@ async def _apply_allocation(
     )
     await repo.add_ledger(
         LedgerEntry(
-            account_id=account.id or 0,
+            account_id=account.id,
             trade_date=trade_date_of(now_cn()),
             type=LedgerType.CAPITAL_IN,
             delta_cash=amount,

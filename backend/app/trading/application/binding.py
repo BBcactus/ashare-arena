@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
+from uuid import UUID
 
 from app.shared.kernel.errors import Conflict, NotFound
 from app.shared.kernel.time import now_utc
@@ -24,7 +25,7 @@ from app.trading.domain.ports import TradingRepository
 class ListAgentAccounts:
     repo: TradingRepository
 
-    async def execute(self, agent_id: int) -> list[tuple[AccountBinding, Account]]:
+    async def execute(self, agent_id: UUID) -> list[tuple[AccountBinding, Account]]:
         out: list[tuple[AccountBinding, Account]] = []
         for binding in await self.repo.list_bindings_by_agent(agent_id):
             account = await self.repo.get_account(binding.account_id)
@@ -40,10 +41,10 @@ class BindAccount:
     async def execute(
         self,
         *,
-        agent_id: int,
-        account_id: int,
+        agent_id: UUID,
+        account_id: UUID,
         is_default: bool = False,
-        owner_user_id: int | None = None,
+        owner_user_id: UUID | None = None,
         source: str = "user",
         created_by: str = "",
     ) -> tuple[AccountBinding, bool]:
@@ -107,7 +108,7 @@ class BindAccount:
         await self.repo.commit()
         return revived, True
 
-    async def _switch_default(self, agent_id: int, binding: AccountBinding) -> None:
+    async def _switch_default(self, agent_id: UUID, binding: AccountBinding) -> None:
         await self.repo.clear_default_binding(agent_id, except_binding_id=binding.id)
         await self.repo.save_binding(
             AccountBinding(
@@ -127,7 +128,7 @@ class BindAccount:
 class UnbindAccount:
     repo: TradingRepository
 
-    async def execute(self, *, agent_id: int, account_id: int) -> tuple[AccountBinding, int | None]:
+    async def execute(self, *, agent_id: UUID, account_id: UUID) -> tuple[AccountBinding, int | None]:
         """撤销绑定；若撤的是默认，把剩下最新的一个提升为默认（返回它的 account_id）。"""
         binding = await self.repo.get_binding(agent_id, account_id)
         if binding is None:
@@ -175,7 +176,7 @@ class UnbindAccount:
 class SetDefaultAccount:
     repo: TradingRepository
 
-    async def execute(self, *, agent_id: int, account_id: int) -> AccountBinding:
+    async def execute(self, *, agent_id: UUID, account_id: UUID) -> AccountBinding:
         binding = await self.repo.get_binding(agent_id, account_id)
         if binding is None:
             raise NotFound("绑定不存在", code="binding.not_found")
@@ -205,7 +206,7 @@ class CreateAccount:
     async def execute(
         self,
         *,
-        principal_id: int,
+        principal_id: UUID,
         initial_capital: Decimal,
         source: str = "personal",
         name: str = "",
@@ -241,7 +242,7 @@ class RenameAccount:
 
     MAX_NAME = 32
 
-    async def execute(self, *, account_id: int, name: str) -> Account:
+    async def execute(self, *, account_id: UUID, name: str) -> Account:
         account = await self.repo.get_account(account_id)
         if account is None:
             raise NotFound("账户不存在", code="account.not_found")
@@ -265,7 +266,7 @@ class ArchiveAccount:
 
     repo: TradingRepository
 
-    async def execute(self, *, account_id: int) -> Account:
+    async def execute(self, *, account_id: UUID) -> Account:
         account = await self.repo.get_account(account_id)
         if account is None:
             raise NotFound("账户不存在", code="account.not_found")
@@ -303,7 +304,7 @@ class RestoreAccount:
 
     repo: TradingRepository
 
-    async def execute(self, *, account_id: int) -> Account:
+    async def execute(self, *, account_id: UUID) -> Account:
         account = await self.repo.get_account(account_id)
         if account is None:
             raise NotFound("账户不存在", code="account.not_found")
@@ -321,7 +322,7 @@ class DeleteAccount:
 
     repo: TradingRepository
 
-    async def execute(self, *, account_id: int) -> dict[str, int]:
+    async def execute(self, *, account_id: UUID) -> dict[str, int]:
         account = await self.repo.get_account(account_id)
         if account is None:
             raise NotFound("账户不存在", code="account.not_found")

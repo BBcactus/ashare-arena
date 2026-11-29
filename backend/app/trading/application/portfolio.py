@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from decimal import Decimal
+from uuid import UUID
 
 from app.core.config import Settings
 from app.shared.kernel.errors import DataUnavailable
@@ -91,8 +92,8 @@ async def list_accounts(
     market: MarketReadPort,
     settings: Settings,
     *,
-    principal_id: int | None = None,
-    agent_id: int | None = None,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
 ) -> ToolResult:
     """该 agent **全部未撤销绑定**的账户（多账户维度，item 159）。
 
@@ -145,9 +146,9 @@ async def get_account(
     market: MarketReadPort,
     settings: Settings,
     *,
-    principal_id: int | None = None,
-    agent_id: int | None = None,
-    account_id: int | None = None,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
+    account_id: UUID | None = None,
 ) -> ToolResult:
     account = await resolve_account(
         repo, settings, principal_id, agent_id=agent_id, account_id=account_id
@@ -163,9 +164,9 @@ async def list_positions(
     market: MarketReadPort,
     settings: Settings,
     *,
-    principal_id: int | None = None,
-    agent_id: int | None = None,
-    account_id: int | None = None,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
+    account_id: UUID | None = None,
 ) -> ToolResult:
     account = await resolve_account(
         repo, settings, principal_id, agent_id=agent_id, account_id=account_id
@@ -185,9 +186,9 @@ async def list_orders(
     *,
     statuses: list[str] | None = None,
     limit: int = 100,
-    principal_id: int | None = None,
-    agent_id: int | None = None,
-    account_id: int | None = None,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
+    account_id: UUID | None = None,
 ) -> ToolResult:
     from app.trading.domain.models import OrderStatus
 
@@ -212,9 +213,9 @@ async def list_trades(
     settings: Settings,
     *,
     limit: int = 100,
-    principal_id: int | None = None,
-    agent_id: int | None = None,
-    account_id: int | None = None,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
+    account_id: UUID | None = None,
 ) -> ToolResult:
     account = await resolve_account(
         repo, settings, principal_id, agent_id=agent_id, account_id=account_id
@@ -236,9 +237,9 @@ async def get_order(
     settings: Settings,
     order_id: int,
     *,
-    principal_id: int | None = None,
-    agent_id: int | None = None,
-    account_id: int | None = None,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
+    account_id: UUID | None = None,
 ) -> ToolResult:
     from app.shared.kernel.errors import NotFound
 

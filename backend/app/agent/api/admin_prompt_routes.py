@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 
@@ -63,7 +64,7 @@ def _window(from_: str | None, to: str | None) -> tuple[datetime | None, datetim
 
 @router.get("/agents/{agent_id}/prompts")
 async def list_agent_prompts(
-    agent_id: int,
+    agent_id: UUID,
     admin: _ReadDep,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=200),
@@ -100,7 +101,7 @@ async def list_agent_prompts(
 
 @router.get("/agents/{agent_id}/prompt-sessions")
 async def list_agent_prompt_sessions(
-    agent_id: int,
+    agent_id: UUID,
     admin: _ReadDep,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=200),

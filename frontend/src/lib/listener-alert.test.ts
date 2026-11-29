@@ -1,3 +1,4 @@
+import { fixtureId } from "./test-identity.ts";
 /**
  * 执行端失联的展示口径（item 204）。
  *
@@ -18,14 +19,14 @@ import {
 
 function agent(overrides: Partial<MyAgent>): MyAgent {
   return {
-    agent_id: 1,
-    principal_id: 1,
+    agent_id: fixtureId(1),
+    principal_id: fixtureId(1),
     name: "awu-beta",
     role: "trader",
     status: "active",
     auto_level: "L1",
     autoexec_enabled: true,
-    owner_user_id: 1,
+    owner_user_id: fixtureId(1),
     mandate: {} as MyAgent["mandate"],
     online: false,
     ...overrides,
@@ -34,14 +35,14 @@ function agent(overrides: Partial<MyAgent>): MyAgent {
 
 test("只挑出 lost 的 agent，stale 与 absent 不算失联", () => {
   const alerts = buildListenerAlerts([
-    agent({ agent_id: 1, name: "a", listener_state: "lost", listener_silent_seconds: 600 }),
-    agent({ agent_id: 2, name: "b", listener_state: "stale" }),
-    agent({ agent_id: 3, name: "c", listener_state: "absent" }),
-    agent({ agent_id: 4, name: "d", listener_state: "online", online: true }),
+    agent({ agent_id: fixtureId(1), name: "a", listener_state: "lost", listener_silent_seconds: 600 }),
+    agent({ agent_id: fixtureId(2), name: "b", listener_state: "stale" }),
+    agent({ agent_id: fixtureId(3), name: "c", listener_state: "absent" }),
+    agent({ agent_id: fixtureId(4), name: "d", listener_state: "online", online: true }),
   ]);
   assert.deepEqual(
     alerts.map((item) => item.agentId),
-    [1],
+    [fixtureId(1)],
   );
   assert.equal(alerts[0].silentText, "10 分钟");
   assert.equal(alerts[0].needManual, false);
@@ -56,8 +57,8 @@ test("已删除的 agent 不再报失联", () => {
 
 test("需要人工处理的排在前面（红条按顺序读）", () => {
   const alerts = buildListenerAlerts([
-    agent({ agent_id: 1, name: "等自愈", listener_state: "lost", listener_need_manual: false }),
-    agent({ agent_id: 2, name: "要人上手", listener_state: "lost", listener_need_manual: true }),
+    agent({ agent_id: fixtureId(1), name: "等自愈", listener_state: "lost", listener_need_manual: false }),
+    agent({ agent_id: fixtureId(2), name: "要人上手", listener_state: "lost", listener_need_manual: true }),
   ]);
   assert.deepEqual(
     alerts.map((item) => item.name),
@@ -102,9 +103,9 @@ test("一个两个报名字，多了报数量", () => {
   const one = buildListenerAlerts([agent({ name: "awu-beta", listener_state: "lost" })]);
   assert.equal(alertHeadline(one), "执行端失联：awu-beta");
   const three = buildListenerAlerts([
-    agent({ agent_id: 1, name: "a", listener_state: "lost" }),
-    agent({ agent_id: 2, name: "b", listener_state: "lost" }),
-    agent({ agent_id: 3, name: "c", listener_state: "lost" }),
+    agent({ agent_id: fixtureId(1), name: "a", listener_state: "lost" }),
+    agent({ agent_id: fixtureId(2), name: "b", listener_state: "lost" }),
+    agent({ agent_id: fixtureId(3), name: "c", listener_state: "lost" }),
   ]);
   assert.equal(alertHeadline(three), "执行端失联：a 等 3 个 agent");
 });

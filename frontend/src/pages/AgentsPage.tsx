@@ -1,3 +1,4 @@
+import type { AccountId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
@@ -68,7 +69,7 @@ function AgentRow({
   accounts,
 }: {
   agent: MyAgent;
-  accounts: { account_id: number; name: string; equity?: number }[];
+  accounts: { account_id: AccountId; name: string; equity?: number }[];
 }) {
   const equity = accounts.reduce((sum, a) => sum + (a.equity ?? 0), 0);
   return (
@@ -169,7 +170,7 @@ export function AgentsPage() {
   const accounts = accountsQuery.data?.items ?? [];
 
   const byAgent = useMemo(() => {
-    const map = new Map<number, typeof accounts>();
+    const map = new Map<string, typeof accounts>();
     for (const account of accounts) {
       if (account.bound_agent_id == null) continue;
       const list = map.get(account.bound_agent_id) ?? [];

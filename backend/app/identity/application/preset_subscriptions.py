@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 from app.identity.domain.ports import RolePresetPort
 from app.shared.events.domain.catalog import (
@@ -107,7 +108,7 @@ class ApplyRolePresetSubscriptions:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         role: str,
         playbook_id: int | None = None,
         priority: int = DEFAULT_PRIORITY,
@@ -147,7 +148,7 @@ class ApplyRolePresetSubscriptions:
         )
         return {**base, "applied": on, "suggested": []}
 
-    async def _load(self, agent_id: int) -> WakePolicyRecord | None:
+    async def _load(self, agent_id: UUID) -> WakePolicyRecord | None:
         policies = await self.events.list_policies(agent_ids=[agent_id])
         return policies[0] if policies else None
 

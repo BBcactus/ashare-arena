@@ -39,9 +39,10 @@ from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.agent_purge.sql_store import SqlAgentPurge
 from app.shared.infra.db import session_scope
+from tests.identity_fixtures import user_uuid
 
 LOOP_SCOPE = "session"
-OWNER_ID = 999152
+OWNER_ID = user_uuid(999152)
 
 
 class TempAgent(NamedTuple):
@@ -65,7 +66,7 @@ async def _seed(*, subscribe_on: list[str], priority: int = 2) -> TempAgent:
     """造一个 active agent + 一条订阅；`budget={}` 表示不设静默时段/日限额覆盖。"""
     tag = f"evt288-{uuid.uuid4().hex[:10]}"
     async with session_scope() as session:
-        principal_id = int(
+        principal_id = (
             (
                 await session.execute(
                     text(
@@ -76,7 +77,7 @@ async def _seed(*, subscribe_on: list[str], priority: int = 2) -> TempAgent:
                 )
             ).scalar_one()
         )
-        agent_id = int(
+        agent_id = (
             (
                 await session.execute(
                     text(
@@ -247,7 +248,7 @@ async def test_delete_emits_event_but_leaves_no_wake(real_db: None) -> None:
         payload = event["payload"]
         assert isinstance(payload, dict)
         assert payload["mode"] == "hard"
-        assert payload["target_agent_id"] == temp.agent_id
+        assert payload["target_agent_id"] == str(temp.agent_id)
 
         # 派发确实跑过（订阅 `agent.*` 且 origin 不再是 agent:{id}，匹配这一关能过），
         # 但 purge_runtime 在同一事务里把 wake_policy / wake_queue 一起清了。

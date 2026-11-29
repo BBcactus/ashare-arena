@@ -6,6 +6,7 @@ API 层只管把它们映射成 409；并发下的竞态也由数据库约束兜
 from __future__ import annotations
 
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -78,7 +79,7 @@ class SqlPlaybookRepository:
         *,
         status: str | None = None,
         source: str | None = None,
-        visible_to_user_id: int | None = None,
+        visible_to_user_id: UUID | None = None,
         include_private: bool = False,
     ) -> list[Playbook]:
         stmt = select(PlaybookRow).order_by(PlaybookRow.id)
@@ -194,7 +195,7 @@ class SqlRoleRepository:
         *,
         status: str | None = None,
         source: str | None = None,
-        visible_to_user_id: int | None = None,
+        visible_to_user_id: UUID | None = None,
         include_private: bool = False,
     ) -> list[Role]:
         stmt = select(RoleRow).order_by(RoleRow.id)

@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from app.notification.domain.models import SEVERITY_LABELS, Notification
 from app.notification.domain.ports import NotificationPort
@@ -31,7 +32,7 @@ class ListNotifications:
 
     async def execute(
         self,
-        user_id: int,
+        user_id: UUID,
         *,
         unread_only: bool = False,
         kind: str | None = None,
@@ -65,7 +66,7 @@ class CountUnread:
 
     repo: NotificationPort
 
-    async def execute(self, user_id: int) -> dict[str, Any]:
+    async def execute(self, user_id: UUID) -> dict[str, Any]:
         counts = await self.repo.unread_counts(user_id)
         # 三个严重度都给出：0 是「确实没有未读」，不是缺数据
         by_severity = {
@@ -81,7 +82,7 @@ class MarkNotificationRead:
 
     repo: NotificationPort
 
-    async def execute(self, user_id: int, notification_id: int) -> Notification:
+    async def execute(self, user_id: UUID, notification_id: int) -> Notification:
         row = await self.repo.mark_read(user_id, notification_id, now=now_utc())
         if row is None:
             raise _missing()
@@ -94,6 +95,6 @@ class MarkAllNotificationsRead:
 
     repo: NotificationPort
 
-    async def execute(self, user_id: int, *, now: datetime | None = None) -> dict[str, int]:
+    async def execute(self, user_id: UUID, *, now: datetime | None = None) -> dict[str, int]:
         updated = await self.repo.mark_all_read(user_id, now=now or now_utc())
         return {"updated": updated}

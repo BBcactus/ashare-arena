@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import column, func, select, table, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -95,7 +96,7 @@ class SqlNotificationRepository:
         return replace(notification, id=row.id, created_at=row.created_at)
 
     async def mark_read(
-        self, user_id: int, notification_id: int, *, now: datetime
+        self, user_id: UUID, notification_id: int, *, now: datetime
     ) -> Notification | None:
         updated = await self.session.execute(
             update(NotificationRow)
@@ -125,7 +126,7 @@ class SqlNotificationRepository:
         ).scalar_one()
         return _notification(row)
 
-    async def mark_all_read(self, user_id: int, *, now: datetime) -> int:
+    async def mark_all_read(self, user_id: UUID, *, now: datetime) -> int:
         result = await self.session.execute(
             update(NotificationRow)
             .where(
@@ -140,7 +141,7 @@ class SqlNotificationRepository:
 
     def _filters(
         self,
-        user_id: int,
+        user_id: UUID,
         *,
         unread_only: bool,
         kind: str | None,
@@ -154,7 +155,7 @@ class SqlNotificationRepository:
 
     async def list_for_user(
         self,
-        user_id: int,
+        user_id: UUID,
         *,
         unread_only: bool = False,
         kind: str | None = None,
@@ -178,7 +179,7 @@ class SqlNotificationRepository:
         ).scalars()
         return [_notification(row) for row in rows], int(total)
 
-    async def unread_counts(self, user_id: int) -> dict[int, int]:
+    async def unread_counts(self, user_id: UUID) -> dict[int, int]:
         rows = await self.session.execute(
             select(NotificationRow.severity, func.count())
             .where(
@@ -191,7 +192,7 @@ class SqlNotificationRepository:
 
     # -- 分发用 -----------------------------------------------------------
 
-    async def agent_contact(self, agent_id: int) -> AgentContact | None:
+    async def agent_contact(self, agent_id: UUID) -> AgentContact | None:
         row = (
             await self.session.execute(
                 select(_AGENT.c.id, _AGENT.c.name, _AGENT.c.owner_user_id).where(
@@ -202,19 +203,19 @@ class SqlNotificationRepository:
         if row is None:
             return None
         return AgentContact(
-            agent_id=int(row.id),
+            agent_id=row.id,
             name=row.name or f"agent#{row.id}",
             owner_user_id=row.owner_user_id,
         )
 
-    async def agent_id_for_account(self, account_id: int) -> int | None:
+    async def agent_id_for_account(self, account_id: UUID) -> UUID | None:
         owner = (
             await self.session.execute(
                 select(_ACCOUNT.c.owner_agent_id).where(_ACCOUNT.c.id == account_id)
             )
         ).scalar_one_or_none()
         if owner is not None:
-            return int(owner)
+            return owner
         bound = (
             await self.session.execute(
                 select(_BINDING.c.agent_id)
@@ -226,14 +227,14 @@ class SqlNotificationRepository:
                 .limit(1)
             )
         ).scalar_one_or_none()
-        return int(bound) if bound is not None else None
+        return bound
 
     # -- 管理端 -----------------------------------------------------------
 
     @staticmethod
     def _admin_clauses(
         *,
-        recipient_user_id: int | None,
+        recipient_user_id: UUID | None,
         kind: str | None,
         severity: int | None,
         read: bool | None,
@@ -264,7 +265,7 @@ class SqlNotificationRepository:
     async def list_admin(
         self,
         *,
-        recipient_user_id: int | None = None,
+        recipient_user_id: UUID | None = None,
         kind: str | None = None,
         severity: int | None = None,
         read: bool | None = None,
@@ -348,16 +349,16 @@ class SqlNotificationRepository:
             "by_channel": await grouped(NotificationRow.channel),
         }
 
-    async def usernames(self, user_ids: Sequence[int]) -> dict[int, str]:
-        ids = {int(user_id) for user_id in user_ids}
+    async def usernames(self, user_ids: Sequence[UUID]) -> dict[UUID, str]:
+        ids = set(user_ids)
         if not ids:
             return {}
         rows = await self.session.execute(
             select(_USER.c.id, _USER.c.username).where(_USER.c.id.in_(ids))
         )
-        return {int(row.id): str(row.username) for row in rows.all()}
+        return {row.id: str(row.username) for row in rows.all()}
 
-    async def user_id_for_username(self, username: str) -> int | None:
+    async def user_id_for_username(self, username: str) -> UUID | None:
         found = (
             await self.session.execute(
                 select(_USER.c.id).where(_USER.c.username == username).limit(1)

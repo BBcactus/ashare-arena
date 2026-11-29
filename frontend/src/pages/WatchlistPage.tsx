@@ -23,7 +23,7 @@ import { useMyAgents } from "@/lib/user-queries";
 import type { Quote } from "@/lib/types";
 
 type Scope = "all" | "user" | "agent";
-type AgentFilter = "all" | number;
+type AgentFilter = "all" | string;
 
 const SCOPES: { value: Scope; label: string }[] = [
   { value: "all", label: "全部" },
@@ -38,7 +38,7 @@ const SCOPES: { value: Scope; label: string }[] = [
 export function WatchlistPage() {
   const [scope, setScope] = useState<Scope>("all");
   const [agentFilter, setAgentFilter] = useState<AgentFilter>("all");
-  const [targetId, setTargetId] = useState<number | null>(null);
+  const [targetId, setTargetId] = useState<string | null>(null);
 
   const agentsQuery = useMyAgents();
   const agents = useMemo(
@@ -131,7 +131,7 @@ export function WatchlistPage() {
                   <DropdownMenuRadioGroup
                     value={agentFilter === "all" ? "all" : String(agentFilter)}
                     onValueChange={(value) =>
-                      setAgentFilter(value === "all" ? "all" : Number(value))
+                      setAgentFilter(value)
                     }
                   >
                     <DropdownMenuRadioItem value="all">

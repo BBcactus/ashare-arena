@@ -9,6 +9,8 @@ code_anchor: [backend/app/shared/security]
 
 # 安全细则
 
+用户 JWT 的 sub 对应 principal UUID，uid 对应用户 UUID。切换后需重新登录。后端按用户 UUID 校验 agent 归属，再按绑定校验资金账户。管理员使用独立 Cookie 与权限点。
+
 > 对齐真实券商 / 交易所的安全模型：**身份认证（谁在操作）→ 授权（能做什么）→ 风控（能做多大）→ 审计（做了什么）→ 隔离（账户隔离）**。任何一层缺失，agent 都可能越界操作。
 
 ## 一、身份认证（谁在操作）

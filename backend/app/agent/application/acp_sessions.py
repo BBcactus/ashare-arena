@@ -26,6 +26,7 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from app.agent.domain.ports import AgentRepositoryPort, ConversationRepositoryPort
 
@@ -204,7 +205,7 @@ def parse_chat_command(text: str) -> ChatCommand:
 
 
 async def _running_batch(
-    conversations: ConversationRepositoryPort, *, agent_id: int
+    conversations: ConversationRepositoryPort, *, agent_id: UUID
 ) -> dict[str, Any] | None:
     """最近一个未收尾且仍在活跃窗口内的 batch；超时视为监听端已失联，不拦用户。"""
     latest = await conversations.latest_open_batch(agent_id=agent_id)
@@ -230,7 +231,7 @@ class ListAcpSessions:
         self.conversations = conversations
         self.chat = chat
 
-    async def execute(self, *, agent_id: int, cli: str | None) -> dict[str, Any]:
+    async def execute(self, *, agent_id: UUID, cli: str | None) -> dict[str, Any]:
         supported = bool(cli) and cli in ACP_REUSE_CLIS
         enabled = (
             await self.conversations.get_acp_reuse_enabled(agent_id=agent_id)
@@ -294,7 +295,7 @@ class ResumeAcpSession:
         self.conversations = conversations
 
     async def execute(
-        self, *, agent_id: int, cli: str | None, target: str
+        self, *, agent_id: UUID, cli: str | None, target: str
     ) -> dict[str, Any]:
         if not cli or cli not in ACP_REUSE_CLIS:
             return {
@@ -371,7 +372,7 @@ class ResetAcpSession:
     def __init__(self, conversations: ConversationRepositoryPort) -> None:
         self.conversations = conversations
 
-    async def execute(self, *, agent_id: int, cli: str | None) -> dict[str, Any]:
+    async def execute(self, *, agent_id: UUID, cli: str | None) -> dict[str, Any]:
         if not cli:
             return {
                 "command": "new",
@@ -431,7 +432,7 @@ class GetAcpReuse:
     def __init__(self, conversations: ConversationRepositoryPort) -> None:
         self.conversations = conversations
 
-    async def execute(self, *, agent_id: int, cli: str | None) -> dict[str, Any]:
+    async def execute(self, *, agent_id: UUID, cli: str | None) -> dict[str, Any]:
         supported = bool(cli) and cli in ACP_REUSE_CLIS
         current = None
         if supported:
@@ -474,7 +475,7 @@ class RequestSessionRotate:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         cli: str | None,
         reason: str = "",
         now: float | None = None,
@@ -531,6 +532,6 @@ class SetAcpReuse:
     def __init__(self, conversations: ConversationRepositoryPort) -> None:
         self.conversations = conversations
 
-    async def execute(self, *, agent_id: int, enabled: bool) -> dict[str, Any]:
+    async def execute(self, *, agent_id: UUID, enabled: bool) -> dict[str, Any]:
         await self.conversations.set_acp_reuse_enabled(agent_id=agent_id, enabled=enabled)
         return {"enabled": enabled}

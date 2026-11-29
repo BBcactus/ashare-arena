@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, Protocol
+from uuid import UUID
 
 from app.notification.domain.models import AgentContact, Notification
 
@@ -21,18 +22,18 @@ class NotificationPort(Protocol):
         """插入一条通知；`dedupe_key` 冲突时返回 `None`（幂等，不抛错）。"""
 
     async def mark_read(
-        self, user_id: int, notification_id: int, *, now: datetime
+        self, user_id: UUID, notification_id: int, *, now: datetime
     ) -> Notification | None:
         """置为已读；已读再点返回原行（`read_at` 不变）。不属于该用户返回 `None`。"""
 
-    async def mark_all_read(self, user_id: int, *, now: datetime) -> int:
+    async def mark_all_read(self, user_id: UUID, *, now: datetime) -> int:
         """把该用户全部未读置已读，返回本次更新条数。"""
 
     # -- 读 ---------------------------------------------------------------
 
     async def list_for_user(
         self,
-        user_id: int,
+        user_id: UUID,
         *,
         unread_only: bool = False,
         kind: str | None = None,
@@ -41,15 +42,15 @@ class NotificationPort(Protocol):
     ) -> tuple[list[Notification], int]:
         """某一页通知 + 总数（总数不受 page 影响）。"""
 
-    async def unread_counts(self, user_id: int) -> dict[int, int]:
+    async def unread_counts(self, user_id: UUID) -> dict[int, int]:
         """未读数按 severity 分组：`{0: 2, 1: 8}`；没读到的严重度不补 0。"""
 
     # -- 分发用 -----------------------------------------------------------
 
-    async def agent_contact(self, agent_id: int) -> AgentContact | None:
+    async def agent_contact(self, agent_id: UUID) -> AgentContact | None:
         """agent 的显示名 + owner（跨域只读投影）。"""
 
-    async def agent_id_for_account(self, account_id: int) -> int | None:
+    async def agent_id_for_account(self, account_id: UUID) -> UUID | None:
         """账户 → 当前在用它的 agent（风控事件不带 agent_id 时兜底解析）。
 
         先看 `capital_account.owner_agent_id`（比赛账户 / 显式归属），
@@ -67,7 +68,7 @@ class AdminNotificationPort(NotificationPort, Protocol):
     async def list_admin(
         self,
         *,
-        recipient_user_id: int | None = None,
+        recipient_user_id: UUID | None = None,
         kind: str | None = None,
         severity: int | None = None,
         read: bool | None = None,
@@ -87,8 +88,8 @@ class AdminNotificationPort(NotificationPort, Protocol):
     ) -> dict[str, Any]:
         """`{total, unread, by_kind, by_severity, by_channel}`；键统一为字符串。"""
 
-    async def usernames(self, user_ids: Sequence[int]) -> dict[int, str]:
+    async def usernames(self, user_ids: Sequence[UUID]) -> dict[UUID, str]:
         """`user_account.id → username` 投影；查不到的不补假名。"""
 
-    async def user_id_for_username(self, username: str) -> int | None:
+    async def user_id_for_username(self, username: str) -> UUID | None:
         """按 `user_account.username` 反查 id（管理端「发给自己」兜底用）。"""

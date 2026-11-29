@@ -21,6 +21,7 @@ import pytest
 
 from app.agent.api import mcp_server
 from app.identity.application.skill_package import build_skill_zip
+from tests.identity_fixtures import agent_uuid
 
 BACKEND = Path(__file__).resolve().parents[1]
 SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
@@ -93,7 +94,7 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "playbook_delete": {"key": "daban"},
     "role_share": {"name": "自定义低吸", "shared": True},
     "playbook_share": {"key": "agent_mine", "shared": True},
-    "task_assign": {"to_agent_id": 2, "title": "调研银行板块"},
+    "task_assign": {"to_agent_id": agent_uuid(2), "title": "调研银行板块"},
     "task_update": {"task_id": 1, "action": "accept"},
     "output_write": {
         "path": "outputs/diary/2026-11-26-盘后复盘.md",
@@ -121,7 +122,7 @@ class _Recorder:
         self.calls.append({"method": method, "path": path, **kwargs})
         if path == "/api/v1/agent/me":
             # 产出工具靠 `agent/me` 的 fact.agent_id 拼 `/agents/{agent_id}/...`
-            return {**self.response, "fact": {"ok": True, "agent_id": 1}}
+            return {**self.response, "fact": {"ok": True, "agent_id": str(agent_uuid(1))}}
         return self.response
 
 
@@ -186,7 +187,7 @@ async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder
         name=required.get("name"),
         agenda_id=required.get("agenda_id"),
         task_id=required.get("task_id"),
-        agent_id=1,
+        agent_id=agent_uuid(1),
         slug=required.get("slug"),
     )
     assert calls.calls[-1]["method"] == method

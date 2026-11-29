@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
@@ -88,7 +89,7 @@ def _audit(
 
 
 class TaskAssignBody(BaseModel):
-    to_agent_id: int = Field(gt=0, description="目标 agent id")
+    to_agent_id: UUID = Field(description="目标 agent id")
     title: str = Field(min_length=1, max_length=MAX_TASK_TITLE_CHARS)
     brief: str = Field(default="", max_length=MAX_TASK_BRIEF_CHARS)
     parent_task_id: int | None = Field(default=None, gt=0)
@@ -234,7 +235,7 @@ async def complete_task(
 @router.get("/my/agents/{agent_id}/tasks")
 async def my_agent_tasks(
     user: UserDep,
-    agent_id: int,
+    agent_id: UUID,
     box: str = Query("received", description="received / sent / all"),
     status: str | None = Query(None),
     limit: int = Query(50, ge=1, le=200),

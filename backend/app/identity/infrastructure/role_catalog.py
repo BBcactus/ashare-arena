@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import column, select, table
 from sqlalchemy.dialects.postgresql import JSONB
@@ -149,7 +150,7 @@ class SqlRoleCatalog:
             ),
         }
 
-    async def run_profile_of_agent(self, agent_id: int) -> dict[str, Any] | None:
+    async def run_profile_of_agent(self, agent_id: UUID) -> dict[str, Any] | None:
         """agent → 所属角色的 `{kind, run_profile}` 原始档案（item 111 / S3）。
 
         **不在这里补默认值**：角色没配的字段原样缺着，由调用方用
@@ -207,7 +208,7 @@ class SqlRoleCatalog:
         self,
         playbook_ids: list[int],
         *,
-        viewer_user_id: int | None,
+        viewer_user_id: UUID | None,
         viewer_is_admin: bool = False,
     ) -> dict[int, PlaybookRef]:
         """按 strategy 域的同一套可见性规则筛（**不重写一份判定**）。

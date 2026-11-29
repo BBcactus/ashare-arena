@@ -30,10 +30,10 @@ pytestmark = pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
 
 
 class Fixture(NamedTuple):
-    agent_id: int
-    agent_principal_id: int
-    owner_user_id: int
-    owner_principal_id: int
+    agent_id: uuid.UUID
+    agent_principal_id: uuid.UUID
+    owner_user_id: uuid.UUID
+    owner_principal_id: uuid.UUID
     apikey: str
     tag: str
 
@@ -44,7 +44,7 @@ async def _create_agent() -> Fixture:
 
     tag = f"item156-{uuid.uuid4().hex[:10]}"
     async with session_scope() as session:
-        owner_principal_id = int(
+        owner_principal_id = (
             (
                 await session.execute(
                     text(
@@ -55,7 +55,7 @@ async def _create_agent() -> Fixture:
                 )
             ).scalar_one()
         )
-        owner_user_id = int(
+        owner_user_id = (
             (
                 await session.execute(
                     text(
@@ -67,7 +67,7 @@ async def _create_agent() -> Fixture:
                 )
             ).scalar_one()
         )
-        agent_principal_id = int(
+        agent_principal_id = (
             (
                 await session.execute(
                     text(
@@ -78,7 +78,7 @@ async def _create_agent() -> Fixture:
                 )
             ).scalar_one()
         )
-        agent_id = int(
+        agent_id = (
             (
                 await session.execute(
                     text(

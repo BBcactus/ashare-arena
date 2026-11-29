@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 /**
  * 日历读接口（`GET /api/v1/calendar`）的类型与请求。
  *
@@ -21,7 +22,7 @@ export interface CalendarEntry {
   at: string;
   status: string | null;
   raw_status?: string | null;
-  agent_id: number;
+  agent_id: AgentId;
   agent_name: string;
   source: string;
   /**
@@ -101,7 +102,7 @@ export interface CalendarFact {
 }
 
 /** 取 `[from, to]`（含两端，≤62 天）的日历；`agentId` 为空 = 我的全部 agent 并集。 */
-export function fetchCalendar(from: string, to: string, agentId: number | null) {
+export function fetchCalendar(from: string, to: string, agentId: AgentId | null) {
   return apiGet<CalendarFact>("/calendar", {
     from,
     to,
@@ -132,7 +133,7 @@ export interface OwnerCalendarEntryFact {
 }
 
 export function createOwnerCalendarEntry(
-  agentId: number,
+  agentId: AgentId,
   input: OwnerCalendarEntryInput,
 ) {
   return apiPost<OwnerCalendarEntryFact>(
@@ -142,7 +143,7 @@ export function createOwnerCalendarEntry(
 }
 
 /** 只删我自己留的；agent 自己写的会被后端 403。 */
-export function deleteOwnerCalendarEntry(agentId: number, agendaId: number) {
+export function deleteOwnerCalendarEntry(agentId: AgentId, agendaId: number) {
   return apiDelete<{ agenda_id: number; deleted: boolean }>(
     `/my/agents/${agentId}/calendar/entries/${agendaId}`,
   );

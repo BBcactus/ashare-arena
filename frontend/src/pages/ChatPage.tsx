@@ -165,7 +165,7 @@ export function ChatPage() {
   //   靠 agent 下拉收窄（item 158）。
   const activityAgentId = active?.kind === "dm" ? active.agentId : null;
   const activity = useAgentActivity(50, null, activityAgentId);
-  const [activityAgentFilter, setActivityAgentFilter] = useState<number | null>(null);
+  const [activityAgentFilter, setActivityAgentFilter] = useState<string | null>(null);
   const myActivity = useMyActivity(
     activityAgentFilter,
     1,

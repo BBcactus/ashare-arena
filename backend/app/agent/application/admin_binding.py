@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Final, Protocol
+from uuid import UUID
 
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 
@@ -27,20 +28,20 @@ KEEP: Final = object()
 class AgentBinding:
     """绑定现状（before / after 都用这一份，审计的 detail 直接取它）。"""
 
-    agent_id: int
+    agent_id: UUID
     role: str
     playbook_id: int | None
 
 
 class AgentBindingPort(Protocol):
-    async def get_binding(self, agent_id: int) -> AgentBinding | None: ...
+    async def get_binding(self, agent_id: UUID) -> AgentBinding | None: ...
 
     async def role_exists(self, name: str) -> bool: ...
 
     async def playbook_exists(self, playbook_id: int) -> bool: ...
 
     async def update_binding(
-        self, agent_id: int, *, role: str, playbook_id: int | None
+        self, agent_id: UUID, *, role: str, playbook_id: int | None
     ) -> AgentBinding: ...
 
 
@@ -52,7 +53,7 @@ class UpdateAgentBinding:
 
     async def execute(
         self,
-        agent_id: int,
+        agent_id: UUID,
         *,
         role: str | None = None,
         playbook_id: int | None | object = KEEP,

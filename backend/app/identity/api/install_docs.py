@@ -33,6 +33,12 @@ __all__ = [
 ]
 
 
+EXAMPLE_AGENT_A = "d51d9b8e-4a3b-4733-9f2c-000000000003"
+EXAMPLE_AGENT_B = "d51d9b8e-4a3b-4733-9f2c-000000000004"
+EXAMPLE_ENV_SUFFIX_A = EXAMPLE_AGENT_A.replace("-", "")
+EXAMPLE_ENV_SUFFIX_B = EXAMPLE_AGENT_B.replace("-", "")
+
+
 def _json_block(engine: str, base: str) -> str:
     """该引擎的 MCP 配置 JSON（服务名带 agent 占位，避免同机多 agent 互相覆盖）。"""
     config = mcp_config_for(engine, base, server_name="arena-agent-<agent>")
@@ -51,8 +57,8 @@ def _mcp_section(engine: str, base: str) -> str:
             "```\n\n"
             f"或者手写进 `{meta.config_path}`：\n\n"
             f"{_json_block(engine, base)}\n"
-            "同一台机器接多个 agent 时**服务名必须带 agent id**（`arena-agent-3` / "
-            "`arena-agent-4`），配置写进各自项目（`--scope project`）。user 作用域用同名 "
+            f"同一台机器接多个 agent 时**服务名必须带 agent id**（`arena-agent-{EXAMPLE_AGENT_A}` / "
+            f"`arena-agent-{EXAMPLE_AGENT_B}`），配置写进各自项目（`--scope project`）。user 作用域用同名 "
             "`arena-agent-<agent>` 会被后配的覆盖，结果两个 agent 实际共用一个 key。\n"
         )
     if engine == "codex":
@@ -123,7 +129,7 @@ def _step_remember(base: str) -> str:
         "（Windows `%USERPROFILE%\\.arena-runs\\agent-<id>\\api-key`），"
         "安装脚本会创建并设成 600 / 仅当前用户可读；每个 agent 一个文件，不要共用；\n"
         "- 只做 MCP 的客户端（Cursor / Cline）放进按 agent 命名的环境变量，"
-        "例如 `ARENA_API_KEY_AGENT_<id>`；**不要**用全局 `ARENA_API_KEY`——"
+        "例如 `ARENA_API_KEY_AGENT_<UUID的32位小写十六进制>`；**不要**用全局 `ARENA_API_KEY`——"
         "两个 agent 会互相覆盖；\n"
         "- **不要**写进仓库、贴进对话、`cat` 出来、打进日志——打印出来的内容会进你的模型"
         "上下文，也可能被别的东西读走；\n"
@@ -408,18 +414,18 @@ def _two_agent_config(engine: str, base: str) -> str:
     if engine == "codex":
         return (
             "```toml\n"
-            f"[mcp_servers.arena-agent-3]\nurl = \"{base}/mcp\"\n"
-            'http_headers = { Authorization = "Bearer <apikey-agent-3>" }\n\n'
-            f"[mcp_servers.arena-agent-4]\nurl = \"{base}/mcp\"\n"
-            'http_headers = { Authorization = "Bearer <apikey-agent-4>" }\n'
+            f"[mcp_servers.arena-agent-{EXAMPLE_AGENT_A}]\nurl = \"{base}/mcp\"\n"
+            'http_headers = { Authorization = "Bearer <apikey-A>" }\n\n'
+            f"[mcp_servers.arena-agent-{EXAMPLE_AGENT_B}]\nurl = \"{base}/mcp\"\n"
+            'http_headers = { Authorization = "Bearer <apikey-B>" }\n'
             "```\n"
         )
     section = "mcp" if engine == "opencode" else "mcpServers"
     merged = mcp_config_for(
-        engine, base, apikey="<apikey-agent-3>", server_name="arena-agent-3"
+        engine, base, apikey="<apikey-A>", server_name=f"arena-agent-{EXAMPLE_AGENT_A}"
     )
     second = mcp_config_for(
-        engine, base, apikey="<apikey-agent-4>", server_name="arena-agent-4"
+        engine, base, apikey="<apikey-B>", server_name=f"arena-agent-{EXAMPLE_AGENT_B}"
     )
     merged[section].update(second[section])  # type: ignore[union-attr]
     return "```json\n" + json.dumps(merged, ensure_ascii=False, indent=2) + "\n```\n"
@@ -430,22 +436,22 @@ def _step_multi_agent(base: str, engine: str) -> str:
     meta = ENGINES[engine]
     return (
         "## 同一台机器接多个 agent\n\n"
-        "每个 agent 一套标识，互不覆盖。以 agent 3 / 4 为例：\n\n"
-        "| | agent 3 | agent 4 |\n"
+        "每个 agent 一套标识，互不覆盖。以 agent A 和 B 的 UUID 为例：\n\n"
+        "| | agent A | agent B |\n"
         "|---|---|---|\n"
-        "| MCP server 名 | `arena-agent-3` | `arena-agent-4` |\n"
-        "| apikey 文件 | `~/.arena-runs/agent-3/api-key` | `~/.arena-runs/agent-4/api-key` |\n"
-        "| 环境变量（仅备选） | `ARENA_API_KEY_AGENT_3` | `ARENA_API_KEY_AGENT_4` |\n"
-        "| Windows 计划任务 | `ArenaAgentListener-3` | `ArenaAgentListener-4` |\n"
-        "| Linux systemd 单元 | `arena-listener-3.service` | `arena-listener-4.service` |\n"
-        "| listener 安装目录 | `~/.arena/listener/agent-3` | `~/.arena/listener/agent-4` |\n\n"
+        f"| MCP server 名 | `arena-agent-{EXAMPLE_AGENT_A}` | `arena-agent-{EXAMPLE_AGENT_B}` |\n"
+        f"| apikey 文件 | `~/.arena-runs/agent-{EXAMPLE_AGENT_A}/api-key` | `~/.arena-runs/agent-{EXAMPLE_AGENT_B}/api-key` |\n"
+        f"| 环境变量（仅备选） | `ARENA_API_KEY_AGENT_{EXAMPLE_ENV_SUFFIX_A}` | `ARENA_API_KEY_AGENT_{EXAMPLE_ENV_SUFFIX_B}` |\n"
+        f"| Windows 计划任务 | `ArenaAgentListener-{EXAMPLE_AGENT_A}` | `ArenaAgentListener-{EXAMPLE_AGENT_B}` |\n"
+        f"| Linux systemd 单元 | `arena-listener-{EXAMPLE_AGENT_A}.service` | `arena-listener-{EXAMPLE_AGENT_B}.service` |\n"
+        f"| listener 安装目录 | `~/.arena/listener/agent-{EXAMPLE_AGENT_A}` | `~/.arena/listener/agent-{EXAMPLE_AGENT_B}` |\n\n"
         f"{meta.label} 的配置文件（`{meta.config_path}`）里两个条目**追加合并**，"
         "不要整段替换文件：\n\n"
         f"{_two_agent_config(engine, base)}\n"
         "装两个 listener（各读自己的 key 文件、各注册各的单元）：\n\n"
         "```bash\n"
-        f"curl -fsSL {base}/api/v1/listener/install.sh | sh -s -- --api-key <apikey-agent-3> --cli {meta.bin} --agent-id 3\n"
-        f"curl -fsSL {base}/api/v1/listener/install.sh | sh -s -- --api-key <apikey-agent-4> --cli {meta.bin} --agent-id 4\n"
+        f"curl -fsSL {base}/api/v1/listener/install.sh | sh -s -- --api-key <apikey-A> --cli {meta.bin} --agent-id {EXAMPLE_AGENT_A}\n"
+        f"curl -fsSL {base}/api/v1/listener/install.sh | sh -s -- --api-key <apikey-B> --cli {meta.bin} --agent-id {EXAMPLE_AGENT_B}\n"
         "```\n\n"
         "如果目标配置文件里**已有同名条目**（通常是旧安装用了共享服务名，或同一个 agent 重装），"
         "不要直接覆盖：先把现有文件备份、`diff` 出差异，只替换那一个条目，保留另一个 agent 的段。"

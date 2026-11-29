@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from uuid import UUID
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -41,7 +42,7 @@ def _not_activity():
 
 def _room(
     row: RoomRow,
-    agent_ids: list[int],
+    agent_ids: list[UUID],
     *,
     unread: int = 0,
     last_message: dict | None = None,
@@ -94,7 +95,7 @@ def _message(
         created_at=row.created_at,
         reply_to_id=row.reply_to_id,
         reply_to=reply_to,
-        mentions=[int(a) for a in (row.mentions or [])],
+        mentions=[UUID(str(a)) for a in row.mentions or []],
         recalled_at=row.recalled_at,
         recalled_by=row.recalled_by,
         recalled_reason=row.recalled_reason,
@@ -111,9 +112,9 @@ class SqlRoomRepository:
     async def create_room(
         self,
         *,
-        owner_user_id: int,
+        owner_user_id: UUID,
         name: str,
-        agent_ids: list[int],
+        agent_ids: list[UUID],
         kind: str = "group",
         reply_mode: str = REPLY_MODE_MENTION,
         digest_window_seconds: int = DIGEST_WINDOW_SECONDS,
@@ -131,7 +132,7 @@ class SqlRoomRepository:
         return _room(row, agent_ids)
 
     async def list_rooms(
-        self, *, owner_user_id: int, with_preview: bool = False
+        self, *, owner_user_id: UUID, with_preview: bool = False
     ) -> list[ChatRoom]:
         rows = (
             (
@@ -261,7 +262,7 @@ class SqlRoomRepository:
             update(RoomRow).where(RoomRow.id == room_id).values(**values)
         )
 
-    async def add_members(self, *, room_id: int, agent_ids: list[int]) -> None:
+    async def add_members(self, *, room_id: int, agent_ids: list[UUID]) -> None:
         if not agent_ids:
             return
         await self.session.execute(
@@ -270,7 +271,7 @@ class SqlRoomRepository:
             .on_conflict_do_nothing(index_elements=["room_id", "agent_id"])
         )
 
-    async def remove_members(self, *, room_id: int, agent_ids: list[int]) -> None:
+    async def remove_members(self, *, room_id: int, agent_ids: list[UUID]) -> None:
         if not agent_ids:
             return
         await self.session.execute(
@@ -471,13 +472,13 @@ class SqlRoomRepository:
         *,
         room_id: int,
         sender: RoomSender | str,
-        sender_id: int,
+        sender_id: UUID | None,
         content: str,
         batch_id: str | None = None,
         meta: dict | None = None,
         dedupe_key: str | None = None,
         reply_to_id: int | None = None,
-        mentions: list[int] | None = None,
+        mentions: list[UUID] | None = None,
     ) -> RoomMessage:
         payload = dict(meta or {})
         if batch_id:
@@ -493,7 +494,7 @@ class SqlRoomRepository:
             sender_id=sender_id,
             content=content,
             reply_to_id=reply_to_id,
-            mentions=[int(a) for a in (mentions or [])],
+            mentions=[str(a) for a in mentions or []],
             meta=payload,
         )
         self.session.add(row)

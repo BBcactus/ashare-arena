@@ -1,10 +1,11 @@
 """竞技领域 ORM（表 contest / contest_entry / agent_record）。"""
 from __future__ import annotations
 
+import uuid
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import Index, Integer, UniqueConstraint, func, text
+from sqlalchemy import Index, Integer, UniqueConstraint, Uuid, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -58,8 +59,8 @@ class ContestEntry(Base):
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     contest_id: Mapped[int] = mapped_column(ID, nullable=False)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
-    account_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    account_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
     joined_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     eliminated_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
@@ -76,7 +77,7 @@ class AgentRecordRow(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     contest_id: Mapped[int] = mapped_column(ID, nullable=False)
     return_pct: Mapped[Decimal] = mapped_column(RATIO, nullable=False)
     rank: Mapped[int] = mapped_column(Integer, nullable=False)

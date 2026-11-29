@@ -14,7 +14,6 @@ import type {
   AdminContextTurn,
 } from "./admin-api.ts";
 import {
-  UNGROUPED_SESSION_KEY,
   contextEmptyState,
   contextSessionRow,
   contextSessionSearch,
@@ -26,7 +25,6 @@ import {
   formatDurationSeconds,
   injectionLabel,
   isStaticHashRebuild,
-  isUngroupedSession,
   nextTurnIndex,
   originSummary,
   partitionPrompts,
@@ -101,31 +99,15 @@ function makeTurn(overrides: Partial<AdminContextTurn> = {}): AdminContextTurn {
   };
 }
 
-test("sessionShortId：真实 id 取前 8 位，老数据给「未分组」", () => {
+test("sessionShortId 使用会话 id 的前八位", () => {
   assert.equal(sessionShortId(makeSession()), "0f3a9c1e");
-  assert.equal(
-    sessionShortId(
-      makeSession({
-        context_session_id: null,
-        session_key: UNGROUPED_SESSION_KEY,
-      })
-    ),
-    "未分组"
-  );
-  // 没有 CLI id 但有别的 key：退化成 key 前 8 位，不编一个会话 id。
-  assert.equal(
-    sessionShortId({ context_session_id: null, session_key: "fallback-key" }),
-    "fallback"
-  );
+  assert.equal(sessionShortId({ context_session_id: null }), "—");
 });
 
-test("sessionCopyValue：老数据不可复制", () => {
+test("sessionCopyValue：缺少会话 id 时不能复制", () => {
   assert.equal(sessionCopyValue(makeSession()), "0f3a9c1e-8b2d-4a77-9c55-1d2e3f4a5b6c");
   assert.equal(sessionCopyValue(makeSession({ context_session_id: null })), null);
   assert.equal(sessionCopyValue(makeSession({ context_session_id: "   " })), null);
-  assert.equal(isUngroupedSession(UNGROUPED_SESSION_KEY), true);
-  assert.equal(isUngroupedSession("0f3a"), false);
-  assert.equal(isUngroupedSession(null), false);
 });
 
 test("注入计数：只算真正发送的，unused_full 不进式子", () => {
@@ -145,7 +127,6 @@ test("contextSessionRow：每列都从对应字段来，缺失给 —", () => {
   const view = contextSessionRow(makeSession(), formatTime);
   assert.equal(view.sessionId, "0f3a9c1e");
   assert.equal(view.copyValue, "0f3a9c1e-8b2d-4a77-9c55-1d2e3f4a5b6c");
-  assert.equal(view.ungrouped, false);
   assert.equal(
     view.range,
     "2026-11-26T10:00:00+08:00 → 2026-11-26T10:02:30+08:00"
@@ -167,11 +148,11 @@ test("contextSessionRow：每列都从对应字段来，缺失给 —", () => {
   assert.equal(view.verdictFull, "system 段变更（abc→def），旧会话不再复用");
 });
 
-test("contextSessionRow：老数据整行标灰且不显示假 id", () => {
+test("contextSessionRow：缺报字段使用占位符", () => {
   const view = contextSessionRow(
     makeSession({
       context_session_id: null,
-      session_key: UNGROUPED_SESSION_KEY,
+      session_key: "",
       reported: false,
       listener_version: "",
       tokens: { total: null, delta: null, samples: 0 },
@@ -181,9 +162,8 @@ test("contextSessionRow：老数据整行标灰且不显示假 id", () => {
     }),
     formatTime
   );
-  assert.equal(view.sessionId, "未分组");
+  assert.equal(view.sessionId, "—");
   assert.equal(view.copyValue, null);
-  assert.equal(view.ungrouped, true);
   assert.equal(view.environmentMuted, true);
   assert.equal(view.listenerVersion, "—");
   assert.equal(view.tokenTotal, "—");
@@ -401,16 +381,14 @@ test("contextSessionSearch：游标分页带 limit，不带 page", () => {
   );
 });
 
-test("空态四种标题互不相同，老分组下线有独立文案", () => {
+test("三种空态分别展示", () => {
   const titles = new Set(
-    (["no-record", "old-listener", "filtered", "ungrouped-retired"] as const).map(
+    (["no-record", "old-listener", "filtered"] as const).map(
       (kind) => contextEmptyState(kind).title
     )
   );
-  assert.equal(titles.size, 4);
+  assert.equal(titles.size, 3);
   assert.match(contextEmptyState("old-listener", "0.2.0").hint ?? "", /0\.2\.0/);
-  // 旧深链空态要说清「不再展示」，不是「没记录」。
-  assert.equal(contextEmptyState("ungrouped-retired").title, "该分组已不再展示");
 });
 
 test("truncateText：短文本不截，空文本给空串", () => {

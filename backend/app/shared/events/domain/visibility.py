@@ -15,20 +15,18 @@
 """
 from __future__ import annotations
 
+from uuid import UUID
+
 from app.shared.events.domain.models import EventRecord
+from app.shared.kernel.uuid_values import optional_uuid
 
 
-def _names_other_agent(raw: object, agent_id: int) -> bool:
+def _names_other_agent(raw: object, agent_id: UUID) -> bool:
     """`payload.agent_id` 是否明确点名了另一个 agent（解析不了的按「别人」处理）。"""
-    if isinstance(raw, bool):
-        return True
-    try:
-        return int(raw) != agent_id  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return True
+    return optional_uuid(raw) != agent_id
 
 
-def visible_to_agent(record: EventRecord, agent_id: int) -> bool:
+def visible_to_agent(record: EventRecord, agent_id: UUID) -> bool:
     """这条事件该不该出现在 `agent_id` 的读结果里。
 
     `payload.agent_id` 是 `null` 等同于「没带」：事件没有主角，照常可见

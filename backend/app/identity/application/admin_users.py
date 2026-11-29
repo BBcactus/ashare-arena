@@ -13,6 +13,7 @@ from __future__ import annotations
 import secrets
 from dataclasses import dataclass
 from typing import Protocol
+from uuid import UUID
 
 from app.identity.application.users import MIN_PASSWORD_LEN, RegisterUser
 from app.identity.domain.models import UserAccount
@@ -64,7 +65,7 @@ class CreateUser:
 class ResetUserPassword:
     repo: IdentityRepositoryPort
 
-    async def execute(self, user_id: int, *, password: str | None = None) -> PasswordReset:
+    async def execute(self, user_id: UUID, *, password: str | None = None) -> PasswordReset:
         user = await self.repo.get_user_by_id(user_id)
         if user is None:
             raise NotFound("用户不存在", code="user.not_found")
@@ -84,7 +85,7 @@ class ResetUserPassword:
 class SetUserStatus:
     repo: IdentityRepositoryPort
 
-    async def execute(self, user_id: int, *, status: str) -> UserAccount:
+    async def execute(self, user_id: UUID, *, status: str) -> UserAccount:
         status = status.strip().lower()
         if status not in USER_STATUSES:
             raise InvalidArgument(
@@ -101,7 +102,7 @@ class SetUserStatus:
 class UpdateUserProfile:
     repo: IdentityRepositoryPort
 
-    async def execute(self, user_id: int, *, display_name: str) -> UserAccount:
+    async def execute(self, user_id: UUID, *, display_name: str) -> UserAccount:
         name = display_name.strip()
         if not name:
             raise InvalidArgument("显示名不能为空", code="user.bad_display_name")
@@ -154,9 +155,9 @@ class UserFootprint:
 class UserPurgePort(Protocol):
     """跨域清库：identity 不反向依赖 agent / trading，由基础设施侧实现。"""
 
-    async def footprint(self, user_id: int, principal_id: int) -> UserFootprint: ...
+    async def footprint(self, user_id: UUID, principal_id: UUID) -> UserFootprint: ...
 
-    async def purge(self, user_id: int, principal_id: int) -> None: ...
+    async def purge(self, user_id: UUID, principal_id: UUID) -> None: ...
 
 
 @dataclass(slots=True)
@@ -170,7 +171,7 @@ class DeleteUser:
     repo: IdentityRepositoryPort
     purge: UserPurgePort
 
-    async def execute(self, user_id: int, *, confirm_username: str) -> UserAccount:
+    async def execute(self, user_id: UUID, *, confirm_username: str) -> UserAccount:
         user = await self.repo.get_user_by_id(user_id)
         if user is None:
             raise NotFound("用户不存在", code="user.not_found")

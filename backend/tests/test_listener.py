@@ -16,6 +16,7 @@ from app.agent.listener.prompt import (
     split_prompt,
 )
 from app.agent.listener.runner import PRESETS, CliPreset, run_cli, run_cli_streaming
+from tests.listener_uuid_fixtures import AGENT_2, AGENT_3, AGENT_7
 
 #: 测试里 `_context` 的假重建键：fake_context 返回它，`_seed_rebuild_key` 存它。
 _REBUILD_KEY = "rk:test"
@@ -42,7 +43,7 @@ def _no_real_acp_adapter(monkeypatch):
 
 def _ctx(**kwargs) -> WakeContext:
     base = {
-        "agent_id": 7,
+        "agent_id": AGENT_7,
         "agent_name": "阿武",
         "session_id": "wake:12",
         "origin": "market:limit_up",
@@ -153,7 +154,7 @@ def test_event_delta_counts_only_events_after_last_wake(tmp_path: Path) -> None:
     """窗口条数不是增量：第二次唤醒只数上次游标之后的，重启后如实说没有游标。"""
     from app.agent.listener.daemon import Listener, ListenerConfig
 
-    listener = Listener(ListenerConfig(agent_id=3, workdir=tmp_path))
+    listener = Listener(ListenerConfig(agent_id=AGENT_3, workdir=tmp_path))
     # 第一次唤醒：没有游标 → 只说入口（`new` 不可信），但游标推到 102。
     cold = listener._event_delta([{"id": 102}, {"id": 101}, {"id": 100}])
     assert cold is not None and cold.since_last_wake is False
@@ -178,7 +179,7 @@ def test_event_delta_counts_only_events_after_last_wake(tmp_path: Path) -> None:
     assert listener._last_event_id == 104
 
     # 重启等价于新实例：游标丢了，第一轮照实说「没有上次的游标」。
-    restarted = Listener(ListenerConfig(agent_id=3, workdir=tmp_path))
+    restarted = Listener(ListenerConfig(agent_id=AGENT_3, workdir=tmp_path))
     again = restarted._event_delta([{"id": 104}, {"id": 103}])
     assert again is not None and again.since_last_wake is False
 
@@ -268,11 +269,11 @@ def test_listener_lock_is_keyed_by_agent_not_api_key(tmp_path: Path) -> None:
     """
     from app.agent.listener.daemon import ListenerConfig
 
-    before = ListenerConfig(api_key="k-old", agent_id=3, workdir=tmp_path / "a")
-    after = ListenerConfig(api_key="k-new", agent_id=3, workdir=tmp_path / "b")
+    before = ListenerConfig(api_key="k-old", agent_id=AGENT_3, workdir=tmp_path / "a")
+    after = ListenerConfig(api_key="k-new", agent_id=AGENT_3, workdir=tmp_path / "b")
 
     assert before.lock_path == after.lock_path
-    assert before.lock_path == Path.home() / ".arena-runs" / "listener-agent-3.lock"
+    assert before.lock_path == Path.home() / ".arena-runs" / "listener-agent-d51d9b8e-4a3b-4733-9f2c-000000000003.lock"
     # 旧指纹锁也抢：0.5.0 及更早的残留进程只认它（同 key 重装 / 滚动升级的现场）
     assert before.legacy_lock_path is not None
     assert before.lock_paths[0] == before.lock_path
@@ -284,13 +285,13 @@ def test_listener_exits_when_legacy_lock_is_held(tmp_path: Path, monkeypatch) ->
     """旧版 listener 占着旧指纹锁：新版必须退出，且**不能留自己的锁**（否则下次启动被残留挡住）。"""
     from app.agent.listener.daemon import Listener, ListenerConfig
 
-    identity = tmp_path / "listener-agent-3.lock"
+    identity = tmp_path / "listener-agent-d51d9b8e-4a3b-4733-9f2c-000000000003.lock"
     legacy = tmp_path / "listener-legacy.lock"
     monkeypatch.setattr(
         ListenerConfig, "lock_paths", property(lambda _self: (identity, legacy))
     )
 
-    listener = Listener(ListenerConfig(api_key="k-new", agent_id=3, workdir=tmp_path))
+    listener = Listener(ListenerConfig(api_key="k-new", agent_id=AGENT_3, workdir=tmp_path))
     holder = FileLock(legacy)
     assert holder.acquire()
     try:
@@ -306,7 +307,7 @@ def test_listener_exits_when_legacy_lock_is_held(tmp_path: Path, monkeypatch) ->
 def test_prompt_does_not_inline_merged_event_batch() -> None:
     """一次唤醒代表一批事件时，也只说「新增 N 条」——内容让 agent 自己用 event_list 拉。"""
     ctx = WakeContext(
-        agent_id=2,
+        agent_id=AGENT_2,
         agent_name="阿戊",
         session_id="wake:12",
         origin="rule",
@@ -469,7 +470,7 @@ async def test_run_session_uses_turn_events_when_batch_present(
     monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
 
     listener = daemon_mod.Listener(
-        daemon_mod.ListenerConfig(agent_id=7, cli="echo", workdir=tmp_path)
+        daemon_mod.ListenerConfig(agent_id=AGENT_7, cli="echo", workdir=tmp_path)
     )
     client = FakeTurnClient()
     listener.client = client
@@ -480,7 +481,7 @@ async def test_run_session_uses_turn_events_when_batch_present(
     monkeypatch.setattr(listener, "_context", fake_context)
 
     outcome = await listener._run_session(
-        {"session_id": "wake:90", "run_id": 45, "agent_id": 7, "event_payload": {"batch_id": "turn-m4"}}
+        {"session_id": "wake:90", "run_id": 45, "agent_id": AGENT_7, "event_payload": {"batch_id": "turn-m4"}}
     )
 
     assert outcome is not None and outcome.outcome == "acted"
@@ -536,7 +537,7 @@ async def test_run_session_acp_emits_typed_turn_events(tmp_path: Path, monkeypat
 
     listener = daemon_mod.Listener(
         daemon_mod.ListenerConfig(
-            agent_id=7, cli="claude", workdir=tmp_path, transport="acp"
+            agent_id=AGENT_7, cli="claude", workdir=tmp_path, transport="acp"
         )
     )
     client = FakeTurnClient()
@@ -548,7 +549,7 @@ async def test_run_session_acp_emits_typed_turn_events(tmp_path: Path, monkeypat
     monkeypatch.setattr(listener, "_context", fake_context)
 
     outcome = await listener._run_session(
-        {"session_id": "wake:91", "run_id": 46, "agent_id": 7, "event_payload": {"batch_id": "turn-acp"}}
+        {"session_id": "wake:91", "run_id": 46, "agent_id": AGENT_7, "event_payload": {"batch_id": "turn-acp"}}
     )
 
     assert outcome is not None and outcome.outcome == "acted"
@@ -624,7 +625,7 @@ async def test_run_session_silences_noop_turn_with_wake_done(
 
     listener = daemon_mod.Listener(
         daemon_mod.ListenerConfig(
-            agent_id=7, cli="claude", workdir=tmp_path, transport="acp"
+            agent_id=AGENT_7, cli="claude", workdir=tmp_path, transport="acp"
         )
     )
     client = FakeTurnClient()
@@ -636,7 +637,7 @@ async def test_run_session_silences_noop_turn_with_wake_done(
     monkeypatch.setattr(listener, "_context", fake_context)
 
     outcome = await listener._run_session(
-        {"session_id": "wake:93", "run_id": 48, "agent_id": 7, "event_payload": {"batch_id": "turn-noop"}}
+        {"session_id": "wake:93", "run_id": 48, "agent_id": AGENT_7, "event_payload": {"batch_id": "turn-noop"}}
     )
 
     assert outcome is not None and outcome.outcome == "acted"
@@ -708,7 +709,7 @@ async def _run_acp_turn(
 
     listener = daemon_mod.Listener(
         daemon_mod.ListenerConfig(
-            agent_id=7, cli="claude", workdir=tmp_path, transport="acp"
+            agent_id=AGENT_7, cli="claude", workdir=tmp_path, transport="acp"
         )
     )
     client = FakeTurnClient()
@@ -733,7 +734,7 @@ async def _run_acp_turn(
         {
             "session_id": "wake:94",
             "run_id": 49,
-            "agent_id": 7,
+            "agent_id": AGENT_7,
             "event_payload": {"batch_id": "turn-acp-noop"},
         }
     )
@@ -913,7 +914,7 @@ async def test_run_session_acp_missing_adapter_writes_error(
 
     listener = daemon_mod.Listener(
         daemon_mod.ListenerConfig(
-            agent_id=7,
+            agent_id=AGENT_7,
             cli="claude",
             workdir=tmp_path,
             transport="acp",
@@ -929,7 +930,7 @@ async def test_run_session_acp_missing_adapter_writes_error(
     listener._context = fake_context  # type: ignore[method-assign]
 
     outcome = await listener._run_session(
-        {"session_id": "wake:92", "run_id": 47, "agent_id": 7, "event_payload": {"batch_id": "turn-acp2"}}
+        {"session_id": "wake:92", "run_id": 47, "agent_id": AGENT_7, "event_payload": {"batch_id": "turn-acp2"}}
     )
 
     assert outcome is not None and outcome.outcome == "blocked"
@@ -946,7 +947,7 @@ async def test_run_session_acp_unknown_transport_is_per_turn_error(tmp_path: Pat
 
     listener = daemon_mod.Listener(
         daemon_mod.ListenerConfig(
-            agent_id=7, cli="echo", workdir=tmp_path, transport="acp"
+            agent_id=AGENT_7, cli="echo", workdir=tmp_path, transport="acp"
         )
     )
     client = FakeTurnClient()
@@ -958,7 +959,7 @@ async def test_run_session_acp_unknown_transport_is_per_turn_error(tmp_path: Pat
     listener._context = fake_context  # type: ignore[method-assign]
 
     outcome = await listener._run_session(
-        {"session_id": "wake:93", "run_id": 48, "agent_id": 7, "event_payload": {"batch_id": "turn-acp3"}}
+        {"session_id": "wake:93", "run_id": 48, "agent_id": AGENT_7, "event_payload": {"batch_id": "turn-acp3"}}
     )
 
     assert outcome is not None and outcome.outcome == "blocked"
@@ -988,7 +989,7 @@ def _auto_listener(tmp_path: Path, transport: str = "auto"):
     from app.agent.listener import daemon as daemon_mod
 
     listener = daemon_mod.Listener(
-        daemon_mod.ListenerConfig(agent_id=7, cli="claude", workdir=tmp_path, transport=transport)
+        daemon_mod.ListenerConfig(agent_id=AGENT_7, cli="claude", workdir=tmp_path, transport=transport)
     )
     client = FakeTurnClient()
     listener.client = client
@@ -1021,7 +1022,7 @@ async def test_run_session_auto_uses_acp_when_adapter_found(tmp_path: Path, monk
     listener, client = _auto_listener(tmp_path)
 
     outcome = await listener._run_session(
-        {"session_id": "wake:a1", "run_id": 60, "agent_id": 7, "event_payload": {"batch_id": "turn-auto"}}
+        {"session_id": "wake:a1", "run_id": 60, "agent_id": AGENT_7, "event_payload": {"batch_id": "turn-auto"}}
     )
 
     assert outcome is not None and outcome.outcome == "acted"
@@ -1049,7 +1050,7 @@ async def test_run_session_auto_falls_back_to_cli_when_adapter_missing(
     listener, client = _auto_listener(tmp_path)
 
     outcome = await listener._run_session(
-        {"session_id": "wake:a2", "run_id": 61, "agent_id": 7, "event_payload": {"batch_id": "turn-auto"}}
+        {"session_id": "wake:a2", "run_id": 61, "agent_id": AGENT_7, "event_payload": {"batch_id": "turn-auto"}}
     )
 
     assert outcome is not None and outcome.outcome == "acted"
@@ -1088,7 +1089,7 @@ async def test_run_session_auto_falls_back_to_cli_when_adapter_crashes(
     listener, client = _auto_listener(tmp_path)
 
     outcome = await listener._run_session(
-        {"session_id": "wake:a3", "run_id": 62, "agent_id": 7, "event_payload": {"batch_id": "turn-auto"}}
+        {"session_id": "wake:a3", "run_id": 62, "agent_id": AGENT_7, "event_payload": {"batch_id": "turn-auto"}}
     )
 
     assert outcome is not None and outcome.outcome == "acted"
@@ -1110,7 +1111,7 @@ async def test_run_session_cli_never_probes_adapter(tmp_path: Path, monkeypatch)
     listener, client = _auto_listener(tmp_path, transport="cli")
 
     outcome = await listener._run_session(
-        {"session_id": "wake:a4", "run_id": 63, "agent_id": 7, "event_payload": {"batch_id": "turn-auto"}}
+        {"session_id": "wake:a4", "run_id": 63, "agent_id": AGENT_7, "event_payload": {"batch_id": "turn-auto"}}
     )
 
     assert outcome is not None and outcome.outcome == "acted"
@@ -1159,7 +1160,7 @@ async def test_run_session_rejects_raw_stream_json_instead_of_done(
     monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
 
     listener = daemon_mod.Listener(
-        daemon_mod.ListenerConfig(agent_id=7, cli="echo", workdir=tmp_path)
+        daemon_mod.ListenerConfig(agent_id=AGENT_7, cli="echo", workdir=tmp_path)
     )
     client = FakeTurnClient()
     listener.client = client
@@ -1173,7 +1174,7 @@ async def test_run_session_rejects_raw_stream_json_instead_of_done(
         {
             "session_id": "wake:91",
             "run_id": 46,
-            "agent_id": 7,
+            "agent_id": AGENT_7,
             "event_payload": {"batch_id": "turn-m5"},
         }
     )
@@ -1220,7 +1221,7 @@ async def test_run_session_reports_token_usage_to_done(
     monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
 
     listener = daemon_mod.Listener(
-        daemon_mod.ListenerConfig(agent_id=7, cli="echo", workdir=tmp_path)
+        daemon_mod.ListenerConfig(agent_id=AGENT_7, cli="echo", workdir=tmp_path)
     )
     client = FakeTurnClient()
     listener.client = client
@@ -1231,7 +1232,7 @@ async def test_run_session_reports_token_usage_to_done(
     monkeypatch.setattr(listener, "_context", fake_context)
 
     await listener._run_session(
-        {"session_id": "wake:92", "agent_id": 7, "event_payload": {}}
+        {"session_id": "wake:92", "agent_id": AGENT_7, "event_payload": {}}
     )
 
     assert client.done_token_used == 1234 + 56
@@ -1276,7 +1277,7 @@ async def test_run_session_reports_cutoff_usage_as_blocked(
     monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
 
     listener = daemon_mod.Listener(
-        daemon_mod.ListenerConfig(agent_id=7, cli="codex", workdir=tmp_path)
+        daemon_mod.ListenerConfig(agent_id=AGENT_7, cli="codex", workdir=tmp_path)
     )
     client = FakeTurnClient()
     listener.client = client
@@ -1287,7 +1288,7 @@ async def test_run_session_reports_cutoff_usage_as_blocked(
     monkeypatch.setattr(listener, "_context", fake_context)
 
     await listener._run_session(
-        {"session_id": "wake:93", "agent_id": 7, "event_payload": {}, "token_budget": 800}
+        {"session_id": "wake:93", "agent_id": AGENT_7, "event_payload": {}, "token_budget": 800}
     )
 
     assert client.done_outcome == "blocked"
@@ -1313,7 +1314,7 @@ async def test_run_session_falls_back_to_legacy_without_batch(
     monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
 
     listener = daemon_mod.Listener(
-        daemon_mod.ListenerConfig(agent_id=7, cli="echo", workdir=tmp_path)
+        daemon_mod.ListenerConfig(agent_id=AGENT_7, cli="echo", workdir=tmp_path)
     )
     client = FakeTurnClient()
     listener.client = client
@@ -1323,7 +1324,7 @@ async def test_run_session_falls_back_to_legacy_without_batch(
 
     monkeypatch.setattr(listener, "_context", fake_context)
 
-    await listener._run_session({"session_id": "wake:91", "agent_id": 7, "event_payload": {}})
+    await listener._run_session({"session_id": "wake:91", "agent_id": AGENT_7, "event_payload": {}})
 
     assert client.kinds() == []
     assert client.say_calls == 1  # 旧链路：没有流式就一次性发送
@@ -1364,7 +1365,7 @@ async def test_run_session_failed_cli_stdout_becomes_error_not_reply(
     _patch_failed_cli_run(monkeypatch)
 
     listener = daemon_mod.Listener(
-        daemon_mod.ListenerConfig(agent_id=7, cli="claude", workdir=tmp_path)
+        daemon_mod.ListenerConfig(agent_id=AGENT_7, cli="claude", workdir=tmp_path)
     )
     client = FakeTurnClient()
     listener.client = client
@@ -1375,7 +1376,7 @@ async def test_run_session_failed_cli_stdout_becomes_error_not_reply(
     monkeypatch.setattr(listener, "_context", fake_context)
 
     outcome = await listener._run_session(
-        {"session_id": "wake:95", "run_id": 51, "agent_id": 7, "event_payload": {"batch_id": "turn-f1"}}
+        {"session_id": "wake:95", "run_id": 51, "agent_id": AGENT_7, "event_payload": {"batch_id": "turn-f1"}}
     )
 
     assert outcome is not None and outcome.outcome == "blocked"
@@ -1397,7 +1398,7 @@ async def test_run_session_failed_cli_legacy_path_does_not_say(
     _patch_failed_cli_run(monkeypatch)
 
     listener = daemon_mod.Listener(
-        daemon_mod.ListenerConfig(agent_id=7, cli="claude", workdir=tmp_path)
+        daemon_mod.ListenerConfig(agent_id=AGENT_7, cli="claude", workdir=tmp_path)
     )
     client = FakeTurnClient()
     listener.client = client
@@ -1408,7 +1409,7 @@ async def test_run_session_failed_cli_legacy_path_does_not_say(
     monkeypatch.setattr(listener, "_context", fake_context)
 
     outcome = await listener._run_session(
-        {"session_id": "wake:96", "agent_id": 7, "event_payload": {}}
+        {"session_id": "wake:96", "agent_id": AGENT_7, "event_payload": {}}
     )
 
     assert client.say_calls == 0  # 403 文本没有物化成消息
@@ -1832,7 +1833,7 @@ async def test_run_session_resumes_cli_session(tmp_path: Path, monkeypatch) -> N
     monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
 
     listener = daemon_mod.Listener(
-        daemon_mod.ListenerConfig(agent_id=7, cli="claude", workdir=tmp_path)
+        daemon_mod.ListenerConfig(agent_id=AGENT_7, cli="claude", workdir=tmp_path)
     )
     client = FakeTurnClient()
     client.session_id = "sid-old"
@@ -1846,7 +1847,7 @@ async def test_run_session_resumes_cli_session(tmp_path: Path, monkeypatch) -> N
     monkeypatch.setattr(listener, "_context", fake_context)
 
     await listener._run_session(
-        {"session_id": "wake:92", "agent_id": 7, "event_payload": {"batch_id": "turn-r1"}}
+        {"session_id": "wake:92", "agent_id": AGENT_7, "event_payload": {"batch_id": "turn-r1"}}
     )
 
     command = seen["command"]
@@ -1854,12 +1855,12 @@ async def test_run_session_resumes_cli_session(tmp_path: Path, monkeypatch) -> N
     # 续用参数与运行时注入的 MCP 配置共存
     assert command[command.index("--resume") + 1] == "sid-old"
     assert "--strict-mcp-config" in command
-    assert "ashare-arena" in command[command.index("--mcp-config") + 1]
+    assert f"arena-agent-{AGENT_7}" in command[command.index("--mcp-config") + 1]
     # 续用走增量 prompt：不再有四段上下文
     assert "新的一轮唤醒" in str(seen["prompt"])
     assert "## 你是谁" not in str(seen["prompt"])
     # 工作目录稳定在 agent 级（否则 --resume 找不到会话）
-    assert str(seen["cwd"]).endswith("agent-7")
+    assert str(seen["cwd"]).endswith("agent-d51d9b8e-4a3b-4733-9f2c-000000000007")
     assert client.session_writes == ["sid-new"]
 
 
@@ -1892,7 +1893,7 @@ async def test_run_session_retries_full_prompt_when_resume_fails(
     monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
 
     listener = daemon_mod.Listener(
-        daemon_mod.ListenerConfig(agent_id=7, cli="claude", workdir=tmp_path)
+        daemon_mod.ListenerConfig(agent_id=AGENT_7, cli="claude", workdir=tmp_path)
     )
     client = FakeTurnClient()
     client.session_id = "sid-dead"
@@ -1906,7 +1907,7 @@ async def test_run_session_retries_full_prompt_when_resume_fails(
     monkeypatch.setattr(listener, "_context", fake_context)
 
     outcome = await listener._run_session(
-        {"session_id": "wake:93", "agent_id": 7, "event_payload": {"batch_id": "turn-r2"}}
+        {"session_id": "wake:93", "agent_id": AGENT_7, "event_payload": {"batch_id": "turn-r2"}}
     )
 
     assert outcome is not None and outcome.outcome == "acted"
@@ -1947,7 +1948,7 @@ async def test_run_session_cancel_writes_error_without_retry(
     monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
 
     listener = daemon_mod.Listener(
-        daemon_mod.ListenerConfig(agent_id=7, cli="claude", workdir=tmp_path)
+        daemon_mod.ListenerConfig(agent_id=AGENT_7, cli="claude", workdir=tmp_path)
     )
     client = FakeTurnClient()
     client.session_id = "sid-alive"
@@ -1959,7 +1960,7 @@ async def test_run_session_cancel_writes_error_without_retry(
     monkeypatch.setattr(listener, "_context", fake_context)
 
     await listener._run_session(
-        {"session_id": "wake:94", "agent_id": 7, "event_payload": {"batch_id": "turn-c3"}}
+        {"session_id": "wake:94", "agent_id": AGENT_7, "event_payload": {"batch_id": "turn-c3"}}
     )
 
     assert len(commands) == 1  # 没有重跑
@@ -2052,3 +2053,43 @@ def test_claude_parser_collects_token_usage() -> None:
     assert parser.usage["input_tokens"] == 1234
     assert parser.usage["output_tokens"] == 56
     assert parser.usage["total_cost_usd"] == 0.01
+
+@pytest.mark.asyncio
+async def test_reordering_keys_keeps_uuid_workspace_and_outbox(tmp_path, monkeypatch):
+    from app.agent.listener.__main__ import parse_args
+    from app.agent.listener.daemon import Listener
+    from tests.listener_uuid_fixtures import AGENT_4
+
+    ids = {"alpha": AGENT_3, "beta": AGENT_4}
+    for keys in ("alpha,beta", "beta,alpha"):
+        configs = parse_args(["--api-keys", keys, "--workdir", str(tmp_path)])
+        for config in configs:
+            listener = Listener(config)
+            identity = ids[config.api_key]
+
+            async def me(agent_id=identity):
+                return {"agent_id": agent_id}
+
+            monkeypatch.setattr(listener.client, "me", me)
+            await listener._resolve_identity()
+            assert config.agent_dir == tmp_path / f"agent-{identity}"
+            assert config.lock_path.name == f"listener-agent-{identity}.lock"
+            assert listener.outbox.path == config.agent_dir / "outbox.db"
+            listener.outbox.close()
+            await listener.client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_named_listener_checks_credential_before_opening_workspace(tmp_path, monkeypatch):
+    from app.agent.listener.daemon import Listener, ListenerConfig
+    from tests.listener_uuid_fixtures import AGENT_4
+
+    listener = Listener(ListenerConfig(agent_id=AGENT_3, agent_name="explicit", workdir=tmp_path))
+
+    async def me():
+        return {"agent_id": AGENT_4}
+
+    monkeypatch.setattr(listener.client, "me", me)
+    with pytest.raises(ValueError, match="apikey"):
+        await listener.run()
+    assert list(tmp_path.iterdir()) == []

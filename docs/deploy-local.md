@@ -9,6 +9,8 @@ code_anchor: [start-dev.ps1, start-dev.sh, backend/run.py, backend/.env.example,
 
 # 本地部署（五平台）
 
+从停写快照恢复到独立候选库。先运行 python -m scripts.check_market_snapshot --save baseline.json。通过 python -m scripts.clean_identity_fixtures --help 选择测试记录，预览后在候选库显式传入数据库名执行。再运行 python -m alembic upgrade head 和 python -m scripts.check_market_snapshot --compare baseline.json。发布配套前后端及 listener。回滚使用旧包和快照。
+
 > 把仓库在**一台开发机**上跑起来：中间件（PostgreSQL，Redis 可选）→ 建表 → 初始化数据 → 后端 8700 + 前端 5173。
 > 生产部署（CI/CD、备份、监控）不在这里，见 `docs/deployment.md`。
 > 历史数据的口径与耗时见 `docs/data-bootstrap.md`，本文只给平台差异与坑。

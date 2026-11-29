@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { Fragment, useMemo, useState } from "react";
 import { ChevronDown, Trophy } from "lucide-react";
@@ -35,7 +36,7 @@ const PAGE_SIZE = 20;
  */
 export function RecordsPage() {
   const [page, setPage] = useState(1);
-  const [expanded, setExpanded] = useState<number | null>(null);
+  const [expanded, setExpanded] = useState<string | null>(null);
   const board = useAgentRecordLeaderboard(page, PAGE_SIZE);
   const contests = useContests();
 
@@ -186,7 +187,7 @@ function RecordDetailRow({
   agentId,
   contestNames,
 }: {
-  agentId: number;
+  agentId: AgentId;
   contestNames: Map<number, string>;
 }) {
   const detail = useAgentRecords(agentId);

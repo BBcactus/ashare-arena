@@ -1,3 +1,4 @@
+import type { AccountId } from "@/lib/identity-ids";
 /**
  * 用户本金池的查询/变更（TanStack Query）。
  * queryKey 约定：['capital', ...]；任何写操作后同时刷本金池、账户与「我的」汇总。
@@ -70,7 +71,7 @@ export function useDepositCapital() {
 export function useAllocateCapital() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ accountId, amount }: { accountId: number; amount: string }) =>
+    mutationFn: ({ accountId, amount }: { accountId: AccountId; amount: string }) =>
       apiPost<MyAccount>(`/my/accounts/${accountId}/allocate`, { amount }),
     onSuccess: () => invalidateAll(queryClient),
   });
@@ -79,7 +80,7 @@ export function useAllocateCapital() {
 export function useWithdrawCapital() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ accountId, amount }: { accountId: number; amount: string }) =>
+    mutationFn: ({ accountId, amount }: { accountId: AccountId; amount: string }) =>
       apiPost<MyAccount>(`/my/accounts/${accountId}/withdraw`, { amount }),
     onSuccess: () => invalidateAll(queryClient),
   });

@@ -40,6 +40,7 @@ from app.trading.infrastructure.selfcheck.event_stream import (
     EVENT_BACKLOG_WARN,
     evaluate_event_stream,
 )
+from tests.identity_fixtures import agent_uuid
 from tests.test_agent_lifecycle import FakeIdentityRepo, FakePurge
 
 NOW = datetime(2026, 11, 22, 9, 30, tzinfo=UTC)
@@ -187,12 +188,12 @@ def sqlite_session(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'wake_orphans.db'}")
     WakeQueue.__table__.create(engine)
     with engine.begin() as conn:
-        conn.execute(text("CREATE TABLE agent (id BIGINT PRIMARY KEY)"))
-        conn.execute(text("CREATE TABLE wake_policy (agent_id BIGINT PRIMARY KEY)"))
+        conn.execute(text("CREATE TABLE agent (id CHAR(32) PRIMARY KEY)"))
+        conn.execute(text("CREATE TABLE wake_policy (agent_id CHAR(32) PRIMARY KEY)"))
         conn.execute(
             text(
                 "CREATE TABLE run_record ("
-                "id BIGINT PRIMARY KEY, agent_id BIGINT NOT NULL, "
+                "id BIGINT PRIMARY KEY, agent_id CHAR(32) NOT NULL, "
                 "session_id VARCHAR(128) NOT NULL)"
             )
         )
@@ -247,16 +248,16 @@ def _run_agents(session: Session) -> set[int]:
 async def test_inspect_orphan_wakes_groups_by_table_with_total(sqlite_session: Session):
     session = sqlite_session
     # agent 1 正常、agent 2 软删（行还在）；3/4/5/6 的行真的没了 = 孤儿
-    session.execute(text("INSERT INTO agent (id) VALUES (1), (2)"))
-    _seed_wake(session, 1, 1, "queued")
-    _seed_wake(session, 2, 2, "dead")
-    _seed_wake(session, 3, 3, "done")  # 孤儿
-    _seed_policy(session, 1)
-    _seed_policy(session, 2)  # 软删 agent 的订阅：不删
-    _seed_policy(session, 4)  # 孤儿
-    _seed_policy(session, 5)  # 孤儿
-    _seed_run(session, 1, 2)
-    _seed_run(session, 2, 6)  # 孤儿
+    session.execute(text("INSERT INTO agent (id) VALUES (:one), (:two)"), {"one": agent_uuid(1).hex, "two": agent_uuid(2).hex})
+    _seed_wake(session, 1, agent_uuid(1), "queued")
+    _seed_wake(session, 2, agent_uuid(2), "dead")
+    _seed_wake(session, 3, agent_uuid(3), "done")  # 孤儿
+    _seed_policy(session, agent_uuid(1))
+    _seed_policy(session, agent_uuid(2))  # 软删 agent 的订阅：不删
+    _seed_policy(session, agent_uuid(4))  # 孤儿
+    _seed_policy(session, agent_uuid(5))  # 孤儿
+    _seed_run(session, 1, agent_uuid(2))
+    _seed_run(session, 2, agent_uuid(6))  # 孤儿
     session.flush()
 
     counts = await SqlEventStore(_AsyncSessionAdapter(session)).inspect_orphan_wakes()
@@ -271,24 +272,24 @@ async def test_purge_orphan_wakes_deletes_only_orphans_in_three_tables(
     sqlite_session: Session,
 ):
     session = sqlite_session
-    session.execute(text("INSERT INTO agent (id) VALUES (1), (2)"))
-    _seed_wake(session, 1, 1, "queued")
-    _seed_wake(session, 2, 2, "dead")
-    _seed_wake(session, 3, 3, "queued")  # 孤儿
-    _seed_policy(session, 1)
-    _seed_policy(session, 2)
-    _seed_policy(session, 4)  # 孤儿
-    _seed_run(session, 1, 2)
-    _seed_run(session, 2, 6)  # 孤儿
+    session.execute(text("INSERT INTO agent (id) VALUES (:one), (:two)"), {"one": agent_uuid(1).hex, "two": agent_uuid(2).hex})
+    _seed_wake(session, 1, agent_uuid(1), "queued")
+    _seed_wake(session, 2, agent_uuid(2), "dead")
+    _seed_wake(session, 3, agent_uuid(3), "queued")  # 孤儿
+    _seed_policy(session, agent_uuid(1))
+    _seed_policy(session, agent_uuid(2))
+    _seed_policy(session, agent_uuid(4))  # 孤儿
+    _seed_run(session, 1, agent_uuid(2))
+    _seed_run(session, 2, agent_uuid(6))  # 孤儿
     session.flush()
 
     purged = await SqlEventStore(_AsyncSessionAdapter(session)).purge_orphan_wakes()
 
     assert purged == {"wake_queue": 1, "wake_policy": 1, "run_record": 1, "total": 3}
     # 正常行与软删 agent（行还在）的行原样保留
-    assert _wake_agents(session) == {1, 2}
-    assert _policy_agents(session) == {1, 2}
-    assert _run_agents(session) == {2}
+    assert _wake_agents(session) == {agent_uuid(1), agent_uuid(2)}
+    assert _policy_agents(session) == {agent_uuid(1), agent_uuid(2)}
+    assert _run_agents(session) == {agent_uuid(2)}
 
 
 def test_orphan_predicate_is_shared_not_exists_for_three_tables(
@@ -320,28 +321,28 @@ def test_orphan_predicate_is_shared_not_exists_for_three_tables(
 
 def test_purge_agent_wakes_statement_targets_one_agent(sqlite_session: Session):
     session = sqlite_session
-    _seed_wake(session, 1, 7, "queued")
-    _seed_wake(session, 2, 7, "dead")
-    _seed_wake(session, 3, 8, "queued")
+    _seed_wake(session, 1, agent_uuid(7), "queued")
+    _seed_wake(session, 2, agent_uuid(7), "dead")
+    _seed_wake(session, 3, agent_uuid(8), "queued")
     session.flush()
 
-    assert session.execute(_purge_agent_wakes_stmt(7)).rowcount == 2
-    assert _wake_agents(session) == {8}
+    assert session.execute(_purge_agent_wakes_stmt(agent_uuid(7))).rowcount == 2
+    assert _wake_agents(session) == {agent_uuid(8)}
 
 
 def test_purge_agent_policy_and_runs_target_one_agent(sqlite_session: Session):
     session = sqlite_session
-    _seed_policy(session, 7)
-    _seed_policy(session, 8)
-    _seed_run(session, 1, 7)
-    _seed_run(session, 2, 7)
-    _seed_run(session, 3, 8)
+    _seed_policy(session, agent_uuid(7))
+    _seed_policy(session, agent_uuid(8))
+    _seed_run(session, 1, agent_uuid(7))
+    _seed_run(session, 2, agent_uuid(7))
+    _seed_run(session, 3, agent_uuid(8))
     session.flush()
 
-    assert session.execute(_purge_agent_policy_stmt(7)).rowcount == 1
-    assert session.execute(_purge_agent_runs_stmt(7)).rowcount == 2
-    assert _policy_agents(session) == {8}
-    assert _run_agents(session) == {8}
+    assert session.execute(_purge_agent_policy_stmt(agent_uuid(7))).rowcount == 1
+    assert session.execute(_purge_agent_runs_stmt(agent_uuid(7))).rowcount == 2
+    assert _policy_agents(session) == {agent_uuid(8)}
+    assert _run_agents(session) == {agent_uuid(8)}
 
 
 @pytest.mark.asyncio

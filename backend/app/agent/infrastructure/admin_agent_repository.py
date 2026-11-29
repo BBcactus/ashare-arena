@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
+from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -47,7 +48,7 @@ class SqlAdminAgentRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def get_state(self, agent_id: int) -> AgentAdminState | None:
+    async def get_state(self, agent_id: UUID) -> AgentAdminState | None:
         row = await self._session.get(AgentRow, agent_id)
         if row is None:
             return None
@@ -64,7 +65,7 @@ class SqlAdminAgentRepository:
             ),
         )
 
-    async def set_status(self, agent_id: int, status: str) -> str:
+    async def set_status(self, agent_id: UUID, status: str) -> str:
         row = await self._session.get(AgentRow, agent_id)
         if row is None:  # 用例已查过；并发删掉时按 404 处理，不写幽灵行
             raise NotFound(f"agent {agent_id} 不存在", code="agent.not_found")
@@ -72,7 +73,7 @@ class SqlAdminAgentRepository:
         await self._session.flush()
         return row.status
 
-    async def set_mandate(self, agent_id: int, mandate: Mandate) -> Mandate:
+    async def set_mandate(self, agent_id: UUID, mandate: Mandate) -> Mandate:
         row = await self._session.get(AgentRow, agent_id)
         if row is None:
             raise NotFound(f"agent {agent_id} 不存在", code="agent.not_found")
@@ -83,7 +84,7 @@ class SqlAdminAgentRepository:
         await self._session.flush()
         return _mandate_of(row)
 
-    async def set_autoexec(self, agent_id: int, enabled: bool) -> bool:
+    async def set_autoexec(self, agent_id: UUID, enabled: bool) -> bool:
         row = await self._session.get(AgentRow, agent_id)
         if row is None:
             raise NotFound(f"agent {agent_id} 不存在", code="agent.not_found")
@@ -92,7 +93,7 @@ class SqlAdminAgentRepository:
         return bool(row.autoexec_enabled)
 
     async def set_capabilities_override(
-        self, agent_id: int, value: list[str] | None
+        self, agent_id: UUID, value: list[str] | None
     ) -> list[str] | None:
         row = await self._session.get(AgentRow, agent_id)
         if row is None:
@@ -106,7 +107,7 @@ class SqlAdminAgentRepository:
             else None
         )
 
-    async def list_api_keys(self, principal_id: int) -> list[ApiKey]:
+    async def list_api_keys(self, principal_id: UUID) -> list[ApiKey]:
         rows = (
             await self._session.execute(
                 select(ApiKeyRow)

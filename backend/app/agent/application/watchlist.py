@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from decimal import Decimal
+from uuid import UUID
 
 from app.agent.domain.models import (
     MAX_WATCH_ITEMS,
@@ -42,7 +43,7 @@ DEFAULT_WATCH_EXPIRY_DAYS = 30
 
 
 async def _announce_watch_count(
-    events: EventStorePort | None, agent_id: int, *, before: int, after: int
+    events: EventStorePort | None, agent_id: UUID, *, before: int, after: int
 ) -> None:
     """盯盘数量变化 → `agent.config_changed`（§5.3 只通知组，prompt 里只报数量）。
 
@@ -162,7 +163,7 @@ class ListWatch:
         self.repo = repo
 
     async def execute(
-        self, *, agent_id: int, source: WatchSource | str | None = None
+        self, *, agent_id: UUID, source: WatchSource | str | None = None
     ) -> list[dict]:
         items = await self.repo.list_watch_items(agent_id=agent_id, source=source)
         return [_item(i) for i in items]
@@ -183,7 +184,7 @@ class ListWatchForAgents:
         self,
         *,
         agents: Sequence[tuple[int, str]],
-        agent_id: int | None = None,
+        agent_id: UUID | None = None,
         source: WatchSource | str | None = None,
     ) -> list[dict]:
         # 传了 agent_id 但不在 `agents` 里（别人的 agent）时返回空列表，不报错
@@ -215,7 +216,7 @@ class AddWatch:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         code: str,
         name: str = "",
         source: WatchSource | str = WatchSource.USER,
@@ -294,7 +295,7 @@ class RemoveWatch:
         self.events = events
 
     async def execute(
-        self, *, agent_id: int, code: str, source: WatchSource | str | None = None
+        self, *, agent_id: UUID, code: str, source: WatchSource | str | None = None
     ) -> dict:
         _kind, c = _target(code)
         removed = await self.repo.delete_watch_item(

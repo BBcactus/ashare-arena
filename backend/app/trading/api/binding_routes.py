@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -83,7 +84,7 @@ class MyAccountRulesBody(BaseModel):
 
 
 class BindBody(BaseModel):
-    account_id: int = Field(..., ge=1)
+    account_id: UUID = Field(...)
     is_default: bool = False
 
 
@@ -95,7 +96,7 @@ async def _own_agents(session, user) -> list[Agent]:
     return await ListMyAgents(SqlIdentityRepository(session)).execute(user.user.id)
 
 
-async def _my_principals(session, user) -> set[int]:
+async def _my_principals(session, user) -> set[UUID]:
     """「我的账户」覆盖的 principal：用户本人 + 名下每个 agent 各自的 principal。"""
     principals = {user.principal_id}
     for agent in await _own_agents(session, user):
@@ -103,14 +104,14 @@ async def _my_principals(session, user) -> set[int]:
     return principals
 
 
-async def _owned_agent(session, user, agent_id: int) -> Agent:
+async def _owned_agent(session, user, agent_id: UUID) -> Agent:
     for agent in await _own_agents(session, user):
         if agent.id == agent_id:
             return agent
     raise NotFound("agent 不存在", code="agent.not_owned")
 
 
-async def _owned_account(repo, session, user, account_id: int, *, for_update: bool = False):
+async def _owned_account(repo, session, user, account_id: UUID, *, for_update: bool = False):
     account = await repo.get_account(account_id, for_update=for_update)
     if account is None or account.principal_id not in await _my_principals(session, user):
         # 与「不存在」同码：不暴露别人账户是否存在
@@ -121,7 +122,7 @@ async def _owned_account(repo, session, user, account_id: int, *, for_update: bo
 def _account_payload(
     account,
     *,
-    bound_agent_ids: list[int] | None = None,
+    bound_agent_ids: list[UUID] | None = None,
     market_value: Decimal | None = None,
 ) -> dict[str, object]:
     payload: dict[str, object] = {
@@ -181,7 +182,7 @@ async def my_overview(user: UserDep, request: Request):
         initial = Decimal("0.00")
         day_start_total = Decimal("0.00")
         day_start_complete = True
-        bound_agent_ids: set[int] = set()
+        bound_agent_ids: set[UUID] = set()
         unbound = 0
         for account in active:
             cash += account.cash
@@ -265,7 +266,7 @@ async def my_accounts(
 
 
 @router.get("/my/accounts/{account_id}")
-async def my_account_detail(user: UserDep, request: Request, account_id: int):
+async def my_account_detail(user: UserDep, request: Request, account_id: UUID):
     """账户详情：资金 / 市值重估 + 业务记录计数（决定能否删除）。
 
     归属校验与列表同口径：别人的账户和「不存在」一律 404 `account.not_found`（防枚举）。
@@ -303,7 +304,7 @@ async def my_account_detail(user: UserDep, request: Request, account_id: int):
 
 @router.patch("/my/accounts/{account_id}/rules")
 async def update_my_account_rules(
-    user: UserDep, request: Request, account_id: int, body: MyAccountRulesBody
+    user: UserDep, request: Request, account_id: UUID, body: MyAccountRulesBody
 ):
     """更新用户自有账户的实际交易约束（下单立即读取此账户 rules）。"""
     if not body.model_dump(exclude_none=True):
@@ -354,7 +355,7 @@ async def update_my_account_rules(
 
 
 @router.get("/my/agents/{agent_id}/accounts")
-async def my_agent_accounts(user: UserDep, request: Request, agent_id: int):
+async def my_agent_accounts(user: UserDep, request: Request, agent_id: UUID):
     """某个 agent 绑了哪些账户（带市值/权益，前端直接算「它管着多少钱」）。"""
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -385,7 +386,7 @@ async def my_agent_accounts(user: UserDep, request: Request, agent_id: int):
 
 @router.post("/my/agents/{agent_id}/accounts")
 async def bind_my_account(
-    user: UserDep, request: Request, agent_id: int, body: BindBody
+    user: UserDep, request: Request, agent_id: UUID, body: BindBody
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -424,7 +425,7 @@ async def bind_my_account(
 
 @router.delete("/my/agents/{agent_id}/accounts/{account_id}")
 async def unbind_my_account(
-    user: UserDep, request: Request, agent_id: int, account_id: int
+    user: UserDep, request: Request, agent_id: UUID, account_id: UUID
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -459,7 +460,7 @@ async def unbind_my_account(
 
 @router.post("/my/agents/{agent_id}/accounts/{account_id}/default")
 async def set_default_my_account(
-    user: UserDep, request: Request, agent_id: int, account_id: int
+    user: UserDep, request: Request, agent_id: UUID, account_id: UUID
 ):
     container = _container(request)
     async with container.repo_scope() as repo:

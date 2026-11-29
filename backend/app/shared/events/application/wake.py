@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from uuid import UUID
 
 from app.shared.events.domain.budget import (
     LEVEL_AGENT_DAY,
@@ -86,7 +87,7 @@ class PeekWakes:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         now: datetime | None = None,
         limit: int = 20,
     ) -> list[WakeItem]:
@@ -118,12 +119,12 @@ class ClaimWakes:
         *,
         limit: int = 20,
         now: datetime | None = None,
-        agent_id: int | None = None,
+        agent_id: UUID | None = None,
     ) -> list[tuple[WakeItem, RunRecord]]:
         now = now or now_utc()
         day_start = self._day_start(now)
         self.rejected = []
-        agent_used: dict[int, int] = {}
+        agent_used: dict[UUID, int] = {}
         room_used: dict[int, int] = {}
         claimed = await self.store.claim_wakes(limit=limit, now=now, agent_id=agent_id)
         result: list[tuple[WakeItem, RunRecord]] = []
@@ -183,7 +184,7 @@ class ClaimWakes:
         event_type: str,
         room_id: int | None,
         day_start: datetime,
-        agent_used: dict[int, int],
+        agent_used: dict[UUID, int],
         room_used: dict[int, int],
     ) -> BudgetVerdict | None:
         """这一条唤醒该不该被预算挡掉；不挡返回 None。

@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 /** 详情页后四个分区：事件 / 行动 / 日记 / 记忆。
  *
  * 和后端的四个只读视角一一对应（`docs/my-agent.md` §8）：
@@ -116,7 +117,7 @@ function FeedSection<T>({
 }
 
 /** 事件：关于它的 + 投递给它的，可按分类过滤。 */
-export function AgentEvents({ agentId }: { agentId: number }) {
+export function AgentEvents({ agentId }: { agentId: AgentId }) {
   const [page, setPage] = useState(1);
   const [category, setCategory] = useState<string | null>(null);
   const [selected, setSelected] = useState<AgentHistoryItem | null>(null);
@@ -186,7 +187,7 @@ export function AgentEvents({ agentId }: { agentId: number }) {
 }
 
 /** 行动：一轮唤醒 = 一条；唤起原因、耗时、结果，以及这一轮的产出。 */
-export function AgentActions({ agentId }: { agentId: number }) {
+export function AgentActions({ agentId }: { agentId: AgentId }) {
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<AgentActionItem | null>(null);
   const query = useAgentActions(agentId, page, PAGE_SIZE);
@@ -272,7 +273,7 @@ export function AgentActions({ agentId }: { agentId: number }) {
 }
 
 /** 日记：`note` 时间倒序，一条 = 一次判断。 */
-export function AgentNotes({ agentId }: { agentId: number }) {
+export function AgentNotes({ agentId }: { agentId: AgentId }) {
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<AgentNoteItem | null>(null);
   const query = useAgentNotes(agentId, page, PAGE_SIZE);
@@ -368,7 +369,7 @@ export function AgentNotes({ agentId }: { agentId: number }) {
 
 type MemoryPlan = AgentMemoryFact["plans"][number];
 
-function AgentMemoryFiles({ agentId }: { agentId: number }) {
+function AgentMemoryFiles({ agentId }: { agentId: AgentId }) {
   const query = useAgentMemoryFiles(agentId);
   return <MemoryFilesCard items={query.data?.items} loading={query.isLoading}
     error={query.error} onRetry={() => void query.refetch()} />;
@@ -398,7 +399,7 @@ type MemoryRecord =
   | { kind: "agenda"; agenda: MemoryAgenda };
 
 /** 记忆：当前快照。议程分两段——未结的（due / pending）在前，已收尾的折在下面。 */
-export function AgentMemory({ agentId }: { agentId: number }) {
+export function AgentMemory({ agentId }: { agentId: AgentId }) {
   const query = useAgentMemory(agentId);
   const [selected, setSelected] = useState<MemoryRecord | null>(null);
   const [closing, setClosing] = useState<MemoryAgenda | null>(null);

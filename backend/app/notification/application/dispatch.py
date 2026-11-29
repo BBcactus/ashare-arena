@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,34 +31,27 @@ from app.notification.infrastructure.repository import SqlNotificationRepository
 from app.notification.infrastructure.templates import NOTIFY_EVENT_TYPES, render
 from app.shared.events.application.publish import register_event_hook
 from app.shared.events.domain.models import EventRecord
+from app.shared.kernel.uuid_values import optional_uuid
 
 logger = logging.getLogger(__name__)
 
 
-def _positive_int(value: Any) -> int | None:
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return None
-    return parsed if parsed > 0 else None
-
-
 async def _agent_id_for(
     repo: NotificationPort, event: EventRecord
-) -> int | None:
+) -> UUID | None:
     """事件 → 涉及的 agent id；判定不出来返回 `None`。"""
     payload = event.payload or {}
     # 1) 载荷里的 agent_id 是权威值（`subject_id` 在主体不是 agent 时不是 agent id）
-    agent_id = _positive_int(payload.get("agent_id"))
+    agent_id = optional_uuid(payload.get("agent_id"))
     if agent_id is not None:
         return agent_id
     # 2) 主体就是 agent
     if event.subject_type == "agent":
-        agent_id = _positive_int(event.subject_id)
+        agent_id = optional_uuid(event.subject_id)
         if agent_id is not None:
             return agent_id
     # 3) 按账户反查（持仓级风控事件只带 account_id）
-    account_id = _positive_int(payload.get("account_id"))
+    account_id = optional_uuid(payload.get("account_id"))
     if account_id is not None:
         return await repo.agent_id_for_account(account_id)
     return None

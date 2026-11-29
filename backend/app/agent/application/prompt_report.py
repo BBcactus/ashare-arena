@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from app.agent.domain.prompt import (
     SYSTEM_CHANNELS,
@@ -51,7 +52,7 @@ class ReportPrompt:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         session_id: str,
         variant: str,
         content: str,
@@ -113,7 +114,7 @@ class ReportPrompt:
         spans = trim_sections(spans, chars)
         moment = to_utc(reported_at) if reported_at is not None else to_utc(self.clock())
         snapshot = PromptSnapshot(
-            agent_id=int(agent_id),
+            agent_id=agent_id,
             session_id=session_id,
             variant=variant,
             attempt=int(attempt),

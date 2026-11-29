@@ -6,6 +6,7 @@ owner 通道（`X-ZT-Key`）管 agent 与凭据；agent 通道（`Authorization:
 from __future__ import annotations
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import PlainTextResponse, Response
@@ -184,7 +185,7 @@ async def list_agents():
 
 
 @router.get("/agents/{agent_id}")
-async def get_agent(agent_id: int):
+async def get_agent(agent_id: UUID):
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
         agent = await repo.get_agent(agent_id)
@@ -228,7 +229,7 @@ async def get_agent(agent_id: int):
 
 @router.post("/agents/{agent_id}/pairing-code")
 async def issue_pairing_code(
-    agent_id: int,
+    agent_id: UUID,
     actor: OwnerDep,
     ttl_hours: Annotated[int, Query(ge=1, le=720)] = PAIRING_CODE_TTL_HOURS,
 ):
@@ -294,7 +295,7 @@ async def exchange_pairing_code(body: ExchangeBody):
 
 
 @router.post("/agents/{agent_id}/apikeys")
-async def issue_api_key(agent_id: int, body: IssueKeyBody, actor: OwnerDep):
+async def issue_api_key(agent_id: UUID, body: IssueKeyBody, actor: OwnerDep):
     async with session_scope() as session:
         plain, key = await IssueApiKey(SqlIdentityRepository(session)).execute(
             agent_id=agent_id, name=body.name, ttl_days=body.ttl_days
@@ -547,7 +548,7 @@ async def agent_bootstrap(request: Request, identity: AgentIdentityDep):
     从本机凭据读（`docs/security.md`）。agent key 鉴权只为「查自己的 agent」，不传 id。
     返回体保持加字段兼容：旧 listener 不认这个接口时 404，按「服务端太老」静默跳过。
     """
-    payload = build_bootstrap(_base_url(request))
+    payload = build_bootstrap(_base_url(request), agent_id=identity.agent.id)
     payload["agent_id"] = identity.agent.id
     payload["agent_name"] = identity.agent.name
     return api_ok(payload)

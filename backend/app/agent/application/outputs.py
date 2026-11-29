@@ -14,6 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
 from app.agent.domain.outputs import (
     MAX_OUTPUT_INLINE_BYTES,
@@ -81,7 +82,7 @@ class WriteOutput:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         actor: Literal["agent", "owner"],
         kind: str,
         title: str,
@@ -197,7 +198,7 @@ class ListOutputs:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         kind: str | None = None,
         since: datetime | None = None,
         q: str | None = None,
@@ -221,7 +222,7 @@ class ReadOutput:
     repo: AgentRepositoryPort
     store: OutputContentStorePort
 
-    async def execute(self, *, agent_id: int, ref: str) -> dict[str, object]:
+    async def execute(self, *, agent_id: UUID, ref: str) -> dict[str, object]:
         output = await self.repo.get_output(agent_id=agent_id, ref=str(ref).strip())
         if output is None:
             raise NotFound("产出不存在", code="output.not_found")
@@ -235,7 +236,7 @@ class ReadOutput:
 class DeleteOutput:
     repo: AgentRepositoryPort
 
-    async def execute(self, *, agent_id: int, slug: str) -> dict[str, object]:
+    async def execute(self, *, agent_id: UUID, slug: str) -> dict[str, object]:
         slug = normalize_slug(slug)
         removed = await self.repo.delete_output(agent_id=agent_id, slug=slug)
         if not removed:

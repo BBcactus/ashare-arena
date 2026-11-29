@@ -21,6 +21,10 @@ owner 来源（item 127）：`owner:{user_id}` 让「人在日历上留的事」
 """
 from __future__ import annotations
 
+from uuid import UUID
+
+from app.shared.kernel.uuid_values import optional_uuid
+
 #: created_by 里「到点该发哪个 schedule 事件」的分隔标记
 SCHEDULE_MARK = ";schedule="
 #: owner 留的事项来源前缀（`owner:{user_id}`）
@@ -29,17 +33,17 @@ OWNER_PREFIX = "owner:"
 NOWAKE_MARK = ";nowake"
 
 
-def agent_origin(agent_id: int) -> str:
+def agent_origin(agent_id: UUID) -> str:
     """普通议程的来源写法（与改造前的 `f"agent:{id}"` 逐字一致）。"""
     return f"agent:{agent_id}"
 
 
-def schedule_origin(agent_id: int, event_type: str) -> str:
+def schedule_origin(agent_id: UUID, event_type: str) -> str:
     """声明了盘后时点的议程来源写法。"""
     return f"{agent_origin(agent_id)}{SCHEDULE_MARK}{event_type}"
 
 
-def owner_origin(user_id: int, *, wake: bool = True) -> str:
+def owner_origin(user_id: UUID, *, wake: bool = True) -> str:
     """owner 在日历上留的事项：`wake=False` 时多带 `;nowake` 尾巴。"""
     origin = f"{OWNER_PREFIX}{user_id}"
     return origin if wake else f"{origin}{NOWAKE_MARK}"
@@ -50,12 +54,12 @@ def is_owner_origin(created_by: str) -> bool:
     return created_by.startswith(OWNER_PREFIX)
 
 
-def owner_user_id(created_by: str) -> int | None:
+def owner_user_id(created_by: str) -> UUID | None:
     """`owner:2` / `owner:2;nowake` → 2；不是 owner 来源返回 `None`。"""
     if not is_owner_origin(created_by):
         return None
     head = created_by.partition(";")[0][len(OWNER_PREFIX) :]
-    return int(head) if head.isdigit() else None
+    return optional_uuid(head)
 
 
 def is_wake_muted(created_by: str) -> bool:

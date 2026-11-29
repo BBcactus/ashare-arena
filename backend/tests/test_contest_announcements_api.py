@@ -34,12 +34,13 @@ from app.competition.infrastructure.models import ContestEntry as EntryRow
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.shared.events.infrastructure.models import Event, WakePolicy, WakeQueue
 from app.shared.infra.db import session_scope
+from tests.identity_fixtures import account_uuid, agent_uuid
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 # 合成 agent id：避开真库里真实 agent 的订阅与唤醒记录。
-AGENT_A = 9_990_001
-AGENT_B = 9_990_002
+AGENT_A = agent_uuid(9_990_001)
+AGENT_B = agent_uuid(9_990_002)
 AGENT_IDS = (AGENT_A, AGENT_B)
 # 合成账户 id：报名必须有账户才会被下发（`account_id is not None`）。
 ACCOUNT_BASE = 9_900_000
@@ -85,12 +86,12 @@ async def _seed(*, started: bool) -> int:
         repo = SqlContestRepository(session)
         created = await repo.create_contest(contest)
         assert created.id is not None
-        for agent_id in AGENT_IDS:
+        for index, agent_id in enumerate(AGENT_IDS):
             await session.execute(
                 EntryRow.__table__.insert().values(
                     contest_id=created.id,
                     agent_id=agent_id,
-                    account_id=ACCOUNT_BASE + agent_id,
+                    account_id=account_uuid(ACCOUNT_BASE + index),
                     status=EntryStatus.ACTIVE.value,
                 )
             )
@@ -127,12 +128,12 @@ async def test_announcement_status_reads_events_back_per_agent(api_client) -> No
 
         after = await _status(api_client, contest_id)
         items = {item["agent_id"]: item for item in after["data"]["items"]}
-        assert set(items) == set(AGENT_IDS)
+        assert set(items) == {str(a) for a in AGENT_IDS}
         assert after["data"]["announced_count"] == 2
         for agent_id in AGENT_IDS:
-            assert items[agent_id]["announced"] is True
-            assert items[agent_id]["announced_at"]  # 北京时间 ISO 串，页面直接显示
-            assert items[agent_id]["prompt_version"] == CONTEST_PROMPT_VERSION
+            assert items[str(agent_id)]["announced"] is True
+            assert items[str(agent_id)]["announced_at"]  # 北京时间 ISO 串，页面直接显示
+            assert items[str(agent_id)]["prompt_version"] == CONTEST_PROMPT_VERSION
     finally:
         await _cleanup([contest_id])
 
@@ -149,7 +150,7 @@ async def test_announcement_status_keeps_single_row_on_repeat(api_client) -> Non
         assert status["data"]["count"] == 2
         assert status["data"]["announced_count"] == 2
         agent_ids = [item["agent_id"] for item in status["data"]["items"]]
-        assert sorted(agent_ids) == sorted(AGENT_IDS)  # 每人一行，没有重复行
+        assert sorted(agent_ids) == sorted(map(str, AGENT_IDS))  # 每人一行，没有重复行
     finally:
         await _cleanup([contest_id])
 

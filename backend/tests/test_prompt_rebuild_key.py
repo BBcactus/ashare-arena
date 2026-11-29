@@ -42,6 +42,7 @@ from app.agent.listener.prompt import (
     split_prompt,
 )
 from app.agent.listener.runner import RunResult
+from tests.listener_uuid_fixtures import AGENT_7
 from tests.test_listener import FakeTurnClient, _ctx
 
 
@@ -136,7 +137,7 @@ def _listener(
     """`rounds` = 每轮 `(ctx, rebuild_key)`；fake `_context` 直接返回它们。"""
     listener = daemon_mod.Listener(
         daemon_mod.ListenerConfig(
-            agent_id=7, cli=cli, workdir=tmp_path, transport=transport
+            agent_id=AGENT_7, cli=cli, workdir=tmp_path, transport=transport
         )
     )
     client = FakeTurnClient()
@@ -155,7 +156,7 @@ def _run_item(batch: str) -> dict:
     return {
         "session_id": f"wake:{batch}",
         "run_id": 60,
-        "agent_id": 7,
+        "agent_id": AGENT_7,
         "event_payload": {"batch_id": batch},
     }
 

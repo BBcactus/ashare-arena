@@ -1,3 +1,4 @@
+import type { AccountId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -109,13 +110,13 @@ function AnomalyRow({
 }: {
   anomaly: AdminDataHealthAnomaly;
   busy: boolean;
-  onArchive: (accountId: number) => void;
+  onArchive: (accountId: AccountId) => void;
 }) {
   const fail = anomaly.severity === "fail";
   const Icon = fail ? XCircle : AlertTriangle;
   const advice = anomaly.repair;
   const accountId =
-    anomaly.subject?.type === "capital_account" ? anomaly.subject.id : null;
+    anomaly.subject?.type === "capital_account" && typeof anomaly.subject.id === "string" ? anomaly.subject.id : null;
   return (
     <li className="flex items-start gap-2 px-4 py-2">
       <Icon
@@ -240,7 +241,7 @@ type RepairDialogState = {
 };
 
 type ArchiveDialogState = {
-  accountId: number;
+  accountId: AccountId;
   /** `dry_run` 的预览与 `apply` 的结果是同一结构，只有 `applied` 不同。 */
   result: AdminArchiveResult;
 };
@@ -316,7 +317,7 @@ export function AdminDataHealthPage() {
     }
   }
 
-  async function inspectAccount(accountId: number) {
+  async function inspectAccount(accountId: AccountId) {
     setArchivePending(true);
     setArchiveError(null);
     try {

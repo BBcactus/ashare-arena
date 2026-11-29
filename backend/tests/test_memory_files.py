@@ -34,8 +34,9 @@ from app.agent.listener.memory_files import (
 )
 from app.agent.listener.prompt import WakeContext, build_prompt_sections, render
 from app.shared.kernel.errors import Conflict, InvalidArgument
+from tests.identity_fixtures import agent_uuid
 
-AGENT_ID = 7
+AGENT_ID = agent_uuid(7)
 
 
 # ------------------------------------------------------------------ 假依赖

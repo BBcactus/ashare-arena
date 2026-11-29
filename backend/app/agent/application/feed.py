@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 from app.agent.application.activity import category_filter, event_item
 from app.agent.application.history import EVIDENCE as HISTORY_EVIDENCE
@@ -74,7 +75,7 @@ class ListAgentEvents:
 
     async def execute(
         self,
-        agent_id: int,
+        agent_id: UUID,
         *,
         page: int = 1,
         page_size: int = DEFAULT_PAGE_SIZE,
@@ -110,7 +111,7 @@ class ListAgentActions:
     actions: AgentActionPort
 
     async def execute(
-        self, agent_id: int, *, page: int = 1, page_size: int = DEFAULT_PAGE_SIZE
+        self, agent_id: UUID, *, page: int = 1, page_size: int = DEFAULT_PAGE_SIZE
     ) -> ToolResult:
         safe_page, safe_size = clamp(page, page_size)
         entries, total = await self.actions.page_actions(
@@ -146,7 +147,7 @@ class ListAgentNotes:
     agents: AgentRepositoryPort
 
     async def execute(
-        self, agent_id: int, *, page: int = 1, page_size: int = DEFAULT_PAGE_SIZE
+        self, agent_id: UUID, *, page: int = 1, page_size: int = DEFAULT_PAGE_SIZE
     ) -> ToolResult:
         safe_page, safe_size = clamp(page, page_size)
         notes, total = await self.agents.page_notes(
@@ -181,7 +182,7 @@ class GetAgentMemory:
     #: 有 events 才把状态变更关联到唤醒轮次（执行过程）；没有只给 session_id
     events: EventStorePort | None = None
 
-    async def execute(self, agent_id: int) -> ToolResult:
+    async def execute(self, agent_id: UUID) -> ToolResult:
         # 没建过 desk 的 agent 也要能看（复用 GetDesk 的空 desk 口径，不在这里再定一份）
         desk = await GetDesk(self.agents).execute(agent_id)
         plans = await self.agents.list_plans(

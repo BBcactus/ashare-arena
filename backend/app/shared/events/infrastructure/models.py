@@ -10,9 +10,10 @@
 """
 from __future__ import annotations
 
+import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, ForeignKey, Index, UniqueConstraint, func, text
+from sqlalchemy import Boolean, ForeignKey, Index, UniqueConstraint, Uuid, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -55,7 +56,7 @@ class WakePolicy(Base):
 
     __tablename__ = "wake_policy"
 
-    agent_id: Mapped[int] = mapped_column(ID, primary_key=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
     # `on` / `where` 是 SQL 保留字，属性名用 subscribe_*，列名保持文档口径
     subscribe_on: Mapped[dict] = mapped_column(
         "on", JSONB, nullable=False, server_default=text("'[]'::jsonb")
@@ -74,7 +75,7 @@ class SubscriptionSkip(Base):
 
     __tablename__ = "subscription_skip"
 
-    agent_id: Mapped[int] = mapped_column(ID, primary_key=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
     event_id: Mapped[int] = mapped_column(
         ID, ForeignKey("event.id", ondelete="CASCADE"), primary_key=True, index=True
     )
@@ -93,7 +94,7 @@ class WakeQueue(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     event_id: Mapped[int] = mapped_column(ID, nullable=False)
     priority: Mapped[int] = mapped_column(SMALLINT, nullable=False, server_default=text("2"))
     status: Mapped[str] = mapped_column(
@@ -114,7 +115,7 @@ class NewsBatchEvent(Base):
     outcome: Mapped[str | None] = mapped_column(TEXT)
     summary: Mapped[str | None] = mapped_column(TEXT)
 
-    agent_id: Mapped[int] = mapped_column(ID, primary_key=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
     event_id: Mapped[int] = mapped_column(
         ID, ForeignKey("event.id", ondelete="CASCADE"), primary_key=True, index=True,
     )
@@ -142,7 +143,7 @@ class RunRecord(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     session_id: Mapped[str] = mapped_column(TEXT, nullable=False)
     state: Mapped[str] = mapped_column(
         TEXT, nullable=False, server_default=text("'running'")

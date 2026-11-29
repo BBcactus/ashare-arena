@@ -9,7 +9,7 @@
 唤醒了 agent 3/4。所以真实执行默认**拒绝在交易时段跑**，必须显式 `--allow-during-session`
 才越过，并打印醒目警告。交易日判定走离线休市表（`is_trading_day`），不看当日日线。
 
-脚本自建 principal=999 的临时账户，跑完删掉，不动 dev 账户。
+脚本自建 冒烟专用 UUID 的临时账户，跑完删掉，不动 dev 账户。
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
+from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -47,7 +48,7 @@ from app.trading.infrastructure.models import (
     OmsTrade,
 )
 
-PRINCIPAL = 999
+PRINCIPAL = UUID("4de1e836-1aae-4da1-be52-a07295a1b1ab")
 CODE = "600000"
 
 #: 交易时段：集合竞价 09:15 开始，收盘集合竞价 15:00 结束。
@@ -92,7 +93,7 @@ def session_guard(
             True,
             f"{clock:%H:%M:%S} 在交易时段，已由 --allow-during-session 放行",
             warning=(
-                "⚠️  正在交易时段真实执行：会写库（临时账户 999）、下单、撮合，"
+                "⚠️  正在交易时段真实执行：会写库（冒烟专用账户）、下单、撮合，"
                 "并可能发出真实事件唤醒正在跑的 agent。"
             ),
         )

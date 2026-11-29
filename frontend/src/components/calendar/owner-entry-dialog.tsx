@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 /**
  * 「给 agent 留一件事」（item 127）：标题 + 正文 + 时间 + 是否到点叫醒。
  *
@@ -35,9 +36,9 @@ import { cn } from "@/lib/utils";
 
 interface OwnerEntryDialogProps {
   /** 我的 agent 列表；固定 agent 的页面只传那一个（不显示选择器） */
-  agents: { agent_id: number; name: string }[];
+  agents: { agent_id: AgentId; name: string }[];
   /** 当前视图选中的 agent（「全部」时为 null）；用作默认值 */
-  defaultAgentId: number | null;
+  defaultAgentId: AgentId | null;
   /** 日历上选中的那天 `YYYY-MM-DD`；用作默认日期 */
   day: string | null;
   today: string;
@@ -98,7 +99,7 @@ function OwnerEntryForm({
   onCreated: (day: string) => void;
 }) {
   const initialAgent = defaultAgentId ?? agents[0]?.agent_id ?? null;
-  const [agentId, setAgentId] = useState<number | null>(initialAgent);
+  const [agentId, setAgentId] = useState<AgentId | null>(initialAgent);
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [local, setLocal] = useState(() => defaultOwnerLocal(day, today));

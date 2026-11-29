@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
+from uuid import UUID
 
 from app.shared.kernel.trading_rules import Side
 from app.trading.domain.models import ZERO, Position, money
@@ -261,5 +262,5 @@ class AgentProfile:
     测试可注入假实现。`agent_id` 进事件载荷，`limits` 决定该账户的熔断阈值。
     """
 
-    agent_id: int
+    agent_id: UUID
     limits: MandateLimits

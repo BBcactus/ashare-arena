@@ -1,3 +1,4 @@
+import type { AgentId, UserId } from "@/lib/identity-ids";
 /**
  * strategy 域的用户侧类型（后端 `app/strategy/api/routes.py`）。
  *
@@ -43,9 +44,9 @@ export interface StrategyRole {
   brief: StrategyBrief | null;
   source: StrategySource;
   /** 创建者用户；预设角色为 null。 */
-  user_id: number | null;
+  user_id: UserId | null;
   /** 来源标记（用户建的角色也会记下经由哪个 agent 创建），不再决定归属。 */
-  agent_id: number | null;
+  agent_id: AgentId | null;
   /** 旧分享开关，与 visibility 同步：public ⇔ shared=true。 */
   shared: boolean;
   visibility: StrategyVisibility;
@@ -65,9 +66,9 @@ export interface StrategyPlaybookSummary {
   description: string | null;
   source: StrategySource;
   /** 来源标记（哪个 agent 建的），不再决定归属。 */
-  agent_id: number | null;
+  agent_id: AgentId | null;
   /** 归属用户；预设与历史公共行（source=user）为 null。 */
-  user_id: number | null;
+  user_id: UserId | null;
   /** 旧分享开关，与 visibility 同步：public ⇔ shared=true。 */
   shared: boolean;
   visibility: StrategyVisibility;

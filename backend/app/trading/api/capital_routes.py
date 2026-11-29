@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
@@ -65,7 +66,7 @@ class DepositBody(BaseModel):
         max_length=64,
         description="幂等键；也接受 `Idempotency-Key` 头，头优先",
     )
-    principal_id: int | None = Field(
+    principal_id: UUID | None = Field(
         None,
         description="只做越权断言：与登录身份不一致回 403，正常调用不要传",
     )
@@ -91,7 +92,7 @@ def _pool_payload(pool, active_accounts: int, deposit_limits=None) -> dict[str, 
     return payload
 
 
-async def _deposit_limits(repo, principal_id: int) -> dict[str, float]:
+async def _deposit_limits(repo, principal_id: UUID) -> dict[str, float]:
     """模拟入账额度（单次 / 每日 / 今日已用 / 今日剩余），供前端输入框提示。"""
     per_request = Decimal(str(settings.capital_deposit_max_per_request))
     per_day = Decimal(str(settings.capital_deposit_daily_limit))
@@ -300,7 +301,7 @@ async def my_open_account(user: UserDep, request: Request, body: OpenAccountBody
 
 @router.post("/my/accounts/{account_id}/allocate")
 async def my_allocate_capital(
-    user: UserDep, request: Request, account_id: int, body: AmountBody
+    user: UserDep, request: Request, account_id: UUID, body: AmountBody
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -318,7 +319,7 @@ async def my_allocate_capital(
 
 @router.post("/my/accounts/{account_id}/withdraw")
 async def my_withdraw_capital(
-    user: UserDep, request: Request, account_id: int, body: AmountBody
+    user: UserDep, request: Request, account_id: UUID, body: AmountBody
 ):
     container = _container(request)
     async with container.repo_scope() as repo:

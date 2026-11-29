@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from uuid import UUID
 
 from sqlalchemy import column, delete, func, select, table, text, update
 from sqlalchemy.dialects.postgresql import JSONB
@@ -315,7 +316,7 @@ class SqlTradingRepository:
 
     # ------------------------------------------------------------------ 账户
 
-    async def get_account(self, account_id: int, *, for_update: bool = False) -> Account | None:
+    async def get_account(self, account_id: UUID, *, for_update: bool = False) -> Account | None:
         stmt = select(CapitalAccount).where(CapitalAccount.id == account_id)
         if for_update:
             stmt = stmt.with_for_update()
@@ -323,7 +324,7 @@ class SqlTradingRepository:
         return _account(row) if row else None
 
     async def get_account_by_principal(
-        self, principal_id: int, *, for_update: bool = False
+        self, principal_id: UUID, *, for_update: bool = False
     ) -> Account | None:
         """个人账户口径：比赛账户不算，避免个人充值/汇总/默认下单误落比赛资金池。"""
         stmt = (
@@ -333,7 +334,7 @@ class SqlTradingRepository:
                 CapitalAccount.archived_at.is_(None),
                 CapitalAccount.contest_id.is_(None),
             )
-            .order_by(CapitalAccount.id.desc())
+            .order_by(CapitalAccount.creation_order.desc())
             .limit(1)
         )
         if for_update:
@@ -342,7 +343,7 @@ class SqlTradingRepository:
         return _account(row) if row else None
 
     async def get_contest_account(
-        self, contest_id: int, agent_id: int, *, for_update: bool = False
+        self, contest_id: int, agent_id: UUID, *, for_update: bool = False
     ) -> Account | None:
         """比赛专用账户：一场比赛一个 agent 一个，不复用个人账户。"""
         stmt = select(CapitalAccount).where(
@@ -360,16 +361,16 @@ class SqlTradingRepository:
         return [_account(row) for row in rows]
 
     async def list_accounts_by_principal(
-        self, principal_id: int, *, include_archived: bool = False
+        self, principal_id: UUID, *, include_archived: bool = False
     ) -> list[Account]:
         stmt = select(CapitalAccount).where(CapitalAccount.principal_id == principal_id)
         if not include_archived:
             stmt = stmt.where(CapitalAccount.archived_at.is_(None))
-        stmt = stmt.order_by(CapitalAccount.id)
+        stmt = stmt.order_by(CapitalAccount.creation_order)
         rows = (await self.session.execute(stmt)).scalars().all()
         return [_account(r) for r in rows]
 
-    async def count_account_activity(self, account_id: int) -> dict[str, int]:
+    async def count_account_activity(self, account_id: UUID) -> dict[str, int]:
         """数账户名下的业务记录：有记录就只能归档不能删（用户定）。"""
         counts: dict[str, int] = {}
         for key, model in (
@@ -383,13 +384,13 @@ class SqlTradingRepository:
         counts["total"] = sum(counts.values())
         return counts
 
-    async def delete_account(self, account_id: int) -> None:
+    async def delete_account(self, account_id: UUID) -> None:
         row = await self.session.get(CapitalAccount, account_id)
         if row is not None:
             await self.session.delete(row)
             await self.session.flush()
 
-    async def delete_bindings_by_account(self, account_id: int) -> None:
+    async def delete_bindings_by_account(self, account_id: UUID) -> None:
         """物理删账户前清掉全部绑定行（含已软撤销的历史，FK 是 RESTRICT）。"""
         await self.session.execute(
             delete(AgentAccountBinding).where(AgentAccountBinding.account_id == account_id)
@@ -399,7 +400,7 @@ class SqlTradingRepository:
     # -------------------------------------------------------------- 账户绑定
 
     async def list_bindings_by_agent(
-        self, agent_id: int, *, active_only: bool = True
+        self, agent_id: UUID, *, active_only: bool = True
     ) -> list[AccountBinding]:
         stmt = select(AgentAccountBinding).where(AgentAccountBinding.agent_id == agent_id)
         if active_only:
@@ -413,7 +414,7 @@ class SqlTradingRepository:
         return [_binding(r) for r in rows]
 
     async def list_bindings_by_account(
-        self, account_id: int, *, active_only: bool = True
+        self, account_id: UUID, *, active_only: bool = True
     ) -> list[AccountBinding]:
         stmt = select(AgentAccountBinding).where(AgentAccountBinding.account_id == account_id)
         if active_only:
@@ -422,7 +423,7 @@ class SqlTradingRepository:
         return [_binding(r) for r in rows]
 
     async def get_binding(
-        self, agent_id: int, account_id: int, *, active_only: bool = True
+        self, agent_id: UUID, account_id: UUID, *, active_only: bool = True
     ) -> AccountBinding | None:
         stmt = select(AgentAccountBinding).where(
             AgentAccountBinding.agent_id == agent_id,
@@ -456,7 +457,7 @@ class SqlTradingRepository:
         await self.session.flush()
 
     async def clear_default_binding(
-        self, agent_id: int, *, except_binding_id: int | None = None
+        self, agent_id: UUID, *, except_binding_id: int | None = None
     ) -> None:
         stmt = (
             update(AgentAccountBinding)
@@ -553,7 +554,7 @@ class SqlTradingRepository:
     # ------------------------------------------------------------------ 持仓
 
     async def get_position(
-        self, account_id: int, code: str, *, for_update: bool = False
+        self, account_id: UUID, code: str, *, for_update: bool = False
     ) -> Position | None:
         stmt = select(OmsPosition).where(
             OmsPosition.account_id == account_id, OmsPosition.code == code
@@ -563,7 +564,7 @@ class SqlTradingRepository:
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return _position(row) if row else None
 
-    async def list_positions(self, account_id: int) -> list[Position]:
+    async def list_positions(self, account_id: UUID) -> list[Position]:
         rows = (
             await self.session.execute(
                 select(OmsPosition)
@@ -661,7 +662,7 @@ class SqlTradingRepository:
 
     async def list_orders(
         self,
-        account_id: int,
+        account_id: UUID,
         *,
         statuses: list[OrderStatus] | None = None,
         limit: int = 100,
@@ -795,7 +796,7 @@ class SqlTradingRepository:
         trade.traded_at = row.traded_at
         return trade
 
-    async def list_trades(self, account_id: int, limit: int = 100) -> list[Trade]:
+    async def list_trades(self, account_id: UUID, limit: int = 100) -> list[Trade]:
         rows = (
             await self.session.execute(
                 select(OmsTrade)
@@ -842,7 +843,7 @@ class SqlTradingRepository:
             dedupe_key=row.dedupe_key,
         )
 
-    async def list_ledger(self, account_id: int, limit: int = 100) -> list[LedgerEntry]:
+    async def list_ledger(self, account_id: UUID, limit: int = 100) -> list[LedgerEntry]:
         rows = (
             await self.session.execute(
                 select(OmsLedger)
@@ -869,15 +870,15 @@ class SqlTradingRepository:
 
     # ------------------------------------------------------------------ 锁 / T+1
 
-    async def try_lock_account(self, account_id: int) -> bool:
+    async def try_lock_account(self, account_id: UUID) -> bool:
         """账户级事务咨询锁：拿不到说明另一笔成交正在记账，本轮跳过、3 秒后再来。"""
         result = await self.session.execute(
-            text("SELECT pg_try_advisory_xact_lock(:ns, :key)"),
-            {"ns": _LOCK_NS, "key": account_id},
+            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, :ns))"),
+            {"ns": _LOCK_NS, "key": str(account_id)},
         )
         return bool(result.scalar())
 
-    async def get_roll(self, account_id: int, trade_date: date) -> T1Roll | None:
+    async def get_roll(self, account_id: UUID, trade_date: date) -> T1Roll | None:
         row = (
             await self.session.execute(
                 select(OmsRoll).where(
@@ -908,7 +909,7 @@ class SqlTradingRepository:
         return roll
 
     async def count_trades(
-        self, account_id: int, trade_date: date, *, side: Side | None = None
+        self, account_id: UUID, trade_date: date, *, side: Side | None = None
     ) -> int:
         start = to_utc(combine_cn(trade_date, time.min))
         end = to_utc(combine_cn(trade_date + timedelta(days=1), time.min))
@@ -922,7 +923,7 @@ class SqlTradingRepository:
         return int((await self.session.execute(stmt)).scalar() or 0)
 
     async def count_orders_since(
-        self, account_id: int, since: datetime, *, until: datetime | None = None
+        self, account_id: UUID, since: datetime, *, until: datetime | None = None
     ) -> int:
         # 不分状态：submitted/partial/filled/cancelled/expired 都算「已入队」；命中 ix_oms_order_account_submitted
         stmt = select(func.count(OmsOrder.id)).where(
@@ -940,7 +941,7 @@ class SqlTradingRepository:
             self.session, actor_id=actor_id, since=to_utc(since)
         )
 
-    async def agent_autoexec_enabled(self, agent_id: int) -> bool | None:
+    async def agent_autoexec_enabled(self, agent_id: UUID) -> bool | None:
         # 自动执行总开关（item 136）：只读 identity.agent 的一列，不绕过仓储直接摸表
         return (
             await self.session.execute(
@@ -948,7 +949,7 @@ class SqlTradingRepository:
             )
         ).scalar_one_or_none()
 
-    async def agent_role_gate(self, agent_id: int) -> RoleTradingGate | None:
+    async def agent_role_gate(self, agent_id: UUID) -> RoleTradingGate | None:
         # 角色闸门（item 111 / S2）：identity.agent.role 存的是角色名，JOIN 到 role 表。
         # 只读、只取四列；agent 不存在或 role 名对不上（角色被删）→ None（无闸门）。
         row = (
@@ -982,7 +983,7 @@ class SqlTradingRepository:
             ),
         )
 
-    async def agent_playbook_key(self, agent_id: int) -> str | None:
+    async def agent_playbook_key(self, agent_id: UUID) -> str | None:
         # 打法白名单闸门（item 275 / S2）：agent.playbook_id → strategy.playbook.key。
         # 只读投影，不 import 对方 ORM、不建 FK；agent 不存在 / 没绑主打法 / 打法行已删
         # → None（fail-closed 与否由 AccountRules.allowed_playbooks 是否非空决定）。
@@ -1026,7 +1027,7 @@ class SqlTradingRepository:
         return _breaker(row)
 
     async def get_breaker(
-        self, account_id: int, day: date, kind: BreakerKind = BreakerKind.DAILY_LOSS
+        self, account_id: UUID, day: date, kind: BreakerKind = BreakerKind.DAILY_LOSS
     ) -> Breaker | None:
         row = (
             await self.session.execute(
@@ -1129,7 +1130,7 @@ class SqlTradingRepository:
     # ------------------------------------------------------------- 用户本金池
 
     async def ensure_user_capital(
-        self, principal_id: int, *, total, available
+        self, principal_id: UUID, *, total, available
     ) -> None:
         # 并发首访：唯一索引 + ON CONFLICT DO NOTHING，只有一个事务会真正插入
         stmt = (
@@ -1144,7 +1145,7 @@ class SqlTradingRepository:
         await self.session.execute(stmt)
 
     async def get_user_capital(
-        self, principal_id: int, *, for_update: bool = False
+        self, principal_id: UUID, *, for_update: bool = False
     ) -> UserCapitalPool | None:
         stmt = select(UserCapitalRow).where(UserCapitalRow.principal_id == principal_id)
         if for_update:
@@ -1191,7 +1192,7 @@ class SqlTradingRepository:
         return _capital_transfer(row) if row else None
 
     async def list_capital_transfers(
-        self, principal_id: int, *, limit: int = 50
+        self, principal_id: UUID, *, limit: int = 50
     ) -> list[CapitalTransferRecord]:
         rows = (
             await self.session.execute(
@@ -1204,7 +1205,7 @@ class SqlTradingRepository:
         return [_capital_transfer(row) for row in rows]
 
     async def sum_capital_transfers(
-        self, principal_id: int, *, kind: str, since: datetime
+        self, principal_id: UUID, *, kind: str, since: datetime
     ) -> Decimal:
         value = (
             await self.session.execute(
@@ -1217,7 +1218,7 @@ class SqlTradingRepository:
         ).scalar_one()
         return money(Decimal(str(value)))
 
-    async def resolve_user_principal(self, principal_id: int) -> int | None:
+    async def resolve_user_principal(self, principal_id: UUID) -> UUID | None:
         principal = await self.session.get(Principal, principal_id)
         if principal is None:
             return None
@@ -1234,7 +1235,7 @@ class SqlTradingRepository:
             )
         ).scalar_one_or_none()
 
-    async def _owned_principals(self, principal_id: int) -> set[int]:
+    async def _owned_principals(self, principal_id: UUID) -> set[UUID]:
         """用户本金 principal + 其名下 agent 的 principal。"""
         principals = {principal_id}
         user_ids = (
@@ -1253,7 +1254,7 @@ class SqlTradingRepository:
             principals.update(agent_principals)
         return principals
 
-    async def count_active_personal_accounts(self, principal_id: int) -> int:
+    async def count_active_personal_accounts(self, principal_id: UUID) -> int:
         principals = await self._owned_principals(principal_id)
         return (
             await self.session.execute(
@@ -1290,7 +1291,7 @@ class SqlTradingRepository:
             )
         ).all()
         user_id_to_principal = {uid: pid for uid, pid in user_rows}
-        agents_of: dict[int, list[int]] = {pid: [] for pid in principal_ids}
+        agents_of: dict[UUID, list[UUID]] = {pid: [] for pid in principal_ids}
         if user_id_to_principal:
             agent_rows = (
                 await self.session.execute(
@@ -1335,7 +1336,7 @@ class SqlTradingRepository:
 
     # ------------------------------------------------------- 日权益快照
 
-    async def sum_ledger_flow(self, account_id: int, *, after: date, upto: date) -> Decimal:
+    async def sum_ledger_flow(self, account_id: UUID, *, after: date, upto: date) -> Decimal:
         """`(after, upto]` 的净出入金；`delta_cash` 自带符号，这里只筛选求和。"""
         total = (
             await self.session.execute(

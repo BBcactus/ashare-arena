@@ -16,6 +16,8 @@ owner 的裁决（2026-11-24）：`autoexec_enabled=false`（建表默认值）�
 """
 from __future__ import annotations
 
+from uuid import UUID
+
 from app.shared.events.domain.models import AccessLevel
 from app.shared.kernel.errors import Forbidden
 
@@ -26,7 +28,7 @@ CODE_AUTOEXEC_DISABLED = "risk.autoexec_disabled"
 def ensure_autoexec_allowed(
     *,
     enabled: bool | None,
-    agent_id: int,
+    agent_id: UUID,
     session_access: str,
     session_id: str | None = None,
 ) -> None:

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime
+from uuid import UUID
 
 from app.agent.application.attachments import AttachmentStore, chat_scope, validate_uploads
 from app.agent.application.content_guard import ensure_plain_text
@@ -91,7 +92,7 @@ class ListMessages:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         after_id: int | None = None,
         before_id: int | None = None,
         limit: int = CHAT_MESSAGES_DEFAULT_LIMIT,
@@ -123,7 +124,7 @@ class GetActiveTurn:
     def __init__(self, repo: AgentRepositoryPort) -> None:
         self.repo = repo
 
-    async def execute(self, *, agent_id: int) -> dict:
+    async def execute(self, *, agent_id: UUID) -> dict:
         turn = await self.repo.latest_running_turn(agent_id)
         if turn is None:
             return {
@@ -152,7 +153,7 @@ class ListPendingDirectives:
         self.repo = repo
 
     async def execute(
-        self, *, agent_id: int, after_id: int | None = None, limit: int = 50
+        self, *, agent_id: UUID, after_id: int | None = None, limit: int = 50
     ) -> list[dict]:
         if limit < 1 or limit > 200:
             raise InvalidArgument("limit 必须在 1..200")
@@ -181,7 +182,7 @@ class SendDirective:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         content: str,
         trace_id: str | None = None,
         client_message_id: str | None = None,
@@ -261,7 +262,7 @@ class SendDirective:
             "deduped": False,
         }
 
-    async def _ack(self, *, agent_id: int, batch_id: str | None) -> None:
+    async def _ack(self, *, agent_id: UUID, batch_id: str | None) -> None:
         """发消息即回执：往本轮 batch 写一条 `progress`。
 
         「发出去」到「listener 认领」之间服务端原本一条事件都没有，前端只能本地计时，
@@ -296,7 +297,7 @@ class AppendAgentReply:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         content: str,
         role: ChatRole = ChatRole.AGENT,
         trace_id: str | None = None,
@@ -324,7 +325,7 @@ class ListDmInbox:
     def __init__(self, repo: AgentRepositoryPort) -> None:
         self.repo = repo
 
-    async def execute(self, *, principal_id: int, agent_ids: list[int]) -> dict:
+    async def execute(self, *, principal_id: UUID, agent_ids: list[UUID]) -> dict:
         latest = await self.repo.latest_chat_messages(agent_ids=agent_ids)
         unread = await self.repo.unread_dm_counts(
             principal_id=principal_id, agent_ids=agent_ids
@@ -368,10 +369,10 @@ class MarkDmRead:
     async def execute(
         self,
         *,
-        principal_id: int,
-        agent_id: int,
+        principal_id: UUID,
+        agent_id: UUID,
         last_read_id: int,
-        allowed_agent_ids: set[int],
+        allowed_agent_ids: set[UUID],
     ) -> dict:
         # 只能推进自己名下 agent 的游标：别人的 agent 一律 404（防枚举）
         if agent_id not in allowed_agent_ids:

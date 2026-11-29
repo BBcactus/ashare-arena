@@ -69,7 +69,7 @@ def evaluate_capital_pool(
         if actual_used is None:
             mismatches.append(
                 {
-                    "principal_id": int(owner_principal),
+                    "principal_id": owner_principal,
                     "expected_used": str(expected),
                     "actual_used": None,
                     "diff": str(expected),
@@ -81,7 +81,7 @@ def evaluate_capital_pool(
         if expected != actual:
             mismatches.append(
                 {
-                    "principal_id": int(owner_principal),
+                    "principal_id": owner_principal,
                     "expected_used": str(expected),
                     "actual_used": str(actual),
                     "diff": str(expected - actual),

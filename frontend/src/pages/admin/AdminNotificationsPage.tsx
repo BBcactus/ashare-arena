@@ -1,3 +1,4 @@
+import { isIdentityId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -73,11 +74,10 @@ function severityVariant(severity: number) {
   return "outline" as const;
 }
 
-function parseRecipient(value: string): number | undefined {
+function parseRecipient(value: string): string | undefined {
   const text = value.trim();
   if (!text) return undefined;
-  const parsed = Number(text);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+  return text;
 }
 
 function ChannelRow({ channel }: { channel: AdminNotificationChannel }) {
@@ -125,6 +125,8 @@ export function AdminNotificationsPage() {
         me.data.permissions.includes("notification:notification:write"))
   );
 
+  const recipientValid = !filters.recipient.trim() || isIdentityId(filters.recipient.trim());
+  const testRecipientValid = !testRecipient.trim() || isIdentityId(testRecipient.trim());
   const filtered = JSON.stringify(filters) !== JSON.stringify(EMPTY_FILTERS);
 
   const update = (patch: Partial<Filters>) => {
@@ -134,6 +136,7 @@ export function AdminNotificationsPage() {
 
   const list = useQuery({
     queryKey: ["admin", "notifications", filters, page, pageSize],
+    enabled: recipientValid,
     queryFn: () =>
       listAdminNotifications({
         recipient_user_id: parseRecipient(filters.recipient),
@@ -145,7 +148,7 @@ export function AdminNotificationsPage() {
         page,
         page_size: pageSize,
       }),
-    placeholderData: (prev) => prev,
+    placeholderData: recipientValid ? (prev) => prev : undefined,
   });
 
   const stats = useQuery({
@@ -192,9 +195,10 @@ export function AdminNotificationsPage() {
       <div className="flex flex-wrap items-center gap-2">
         <Input
           className="h-8 w-28"
-          inputMode="numeric"
+          autoCapitalize="none"
           value={filters.recipient}
-          placeholder="收件人 ID"
+          placeholder="收件人 UUID"
+          aria-invalid={!recipientValid}
           aria-label="收件人 ID"
           onChange={(event) => update({ recipient: event.target.value })}
         />
@@ -580,9 +584,10 @@ export function AdminNotificationsPage() {
           </DialogHeader>
           <div className="space-y-3">
             <Input
-              inputMode="numeric"
+              autoCapitalize="none"
               value={testRecipient}
-              placeholder="收件人 ID（默认自己）"
+              placeholder="收件人 UUID（默认自己）"
+              aria-invalid={!testRecipientValid}
               aria-label="收件人 ID"
               onChange={(event) => setTestRecipient(event.target.value)}
             />
@@ -599,12 +604,13 @@ export function AdminNotificationsPage() {
               ))}
             </div>
           </div>
+          {!testRecipientValid ? <p className="text-sm text-destructive">请输入完整的收件人 UUID。</p> : null}
           {testError ? <p className="text-sm text-destructive">{testError}</p> : null}
           <DialogFooter>
             <Button variant="outline" onClick={() => setTestOpen(false)}>
               取消
             </Button>
-            <Button disabled={send.isPending} onClick={() => send.mutate()}>
+            <Button disabled={send.isPending || !testRecipientValid} onClick={() => send.mutate()}>
               {send.isPending ? "发送中…" : "发送"}
             </Button>
           </DialogFooter>

@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping, Sequence
 from typing import Any
+from uuid import UUID
 
 from app.agent.application.acp_sessions import (
     ACP_KEY_PREFIX,
@@ -135,7 +136,7 @@ class AppendTurnEvents:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         batch_id: str,
         events: list[tuple[ConversationEventKind, dict, str]],
     ) -> dict:
@@ -302,7 +303,7 @@ class AppendTurnEvents:
         return [*events[:terminal_index], *fallbacks, *events[terminal_index:]]
 
     async def _append_room_reply(
-        self, *, agent_id: int, batch_id: str, text: str
+        self, *, agent_id: UUID, batch_id: str, text: str
     ) -> tuple[dict | None, int | None]:
         """群聊轮：把回复写回 batch 指定的房间；不是群聊轮或房间已不可写则返回 `(None, None)`。
 
@@ -333,7 +334,7 @@ class ListTurnEvents:
     async def execute(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         batch_id: str,
         after_sequence: int | None = None,
         limit: int = 500,
@@ -367,7 +368,7 @@ class RequestTurnCancel:
     def __init__(self, conversations: ConversationRepositoryPort) -> None:
         self.conversations = conversations
 
-    async def execute(self, *, agent_id: int, batch_id: str) -> dict:
+    async def execute(self, *, agent_id: UUID, batch_id: str) -> dict:
         if not batch_id.strip():
             raise InvalidArgument("batch_id 不能为空")
         await _ensure_batch_belongs_to_agent(
@@ -405,7 +406,7 @@ class GetTurnCancel:
     def __init__(self, conversations: ConversationRepositoryPort) -> None:
         self.conversations = conversations
 
-    async def execute(self, *, agent_id: int, batch_id: str) -> dict:
+    async def execute(self, *, agent_id: UUID, batch_id: str) -> dict:
         await _ensure_batch_belongs_to_agent(
             self.conversations, agent_id=agent_id, batch_id=batch_id
         )
@@ -424,7 +425,7 @@ class GetTurnCancel:
 
 
 async def _ensure_batch_belongs_to_agent(
-    conversations: ConversationRepositoryPort, *, agent_id: int, batch_id: str
+    conversations: ConversationRepositoryPort, *, agent_id: UUID, batch_id: str
 ) -> None:
     """batch 必须属于该 agent，否则 409 且不写事件。
 
@@ -447,7 +448,7 @@ class GetCliSession:
     def __init__(self, conversations: ConversationRepositoryPort) -> None:
         self.conversations = conversations
 
-    async def execute(self, *, agent_id: int, cli: str) -> dict:
+    async def execute(self, *, agent_id: UUID, cli: str) -> dict:
         session_id = await self.conversations.get_cli_session(agent_id=agent_id, cli=cli)
         # 服务端关了 ACP 复用：listener 视为没有记录（下一轮 session/new）。
         # 记录本身保留，重开开关还能接上——与 `ARENA_ACP_REUSE` 的本地口径一致。
@@ -471,7 +472,7 @@ class SetCliSession:
         self.conversations = conversations
 
     async def execute(
-        self, *, agent_id: int, cli: str, session_id: str, batch_id: str = ""
+        self, *, agent_id: UUID, cli: str, session_id: str, batch_id: str = ""
     ) -> dict:
         await self.conversations.set_cli_session(
             agent_id=agent_id, cli=cli, session_id=session_id

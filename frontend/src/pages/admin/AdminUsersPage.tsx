@@ -1,3 +1,4 @@
+import { CopyButton } from "@/components/ui/copy-button";
 import { PageHeader } from "@/components/layout/page-header";
 import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
@@ -141,6 +142,7 @@ export function AdminUsersPage() {
     const key = keyword.trim().toLowerCase();
     if (!key) return true;
     return (
+      user.id === key ||
       user.username.toLowerCase().includes(key) ||
       user.display_name.toLowerCase().includes(key)
     );
@@ -156,7 +158,7 @@ export function AdminUsersPage() {
             <Input
               value={keyword}
               onChange={(event) => setKeyword(event.target.value)}
-              placeholder="用户名 / 显示名"
+              placeholder="用户名 / 显示名 / UUID"
               className="h-8 w-48"
             />
             <Button size="sm" onClick={() => setCreateOpen(true)}>
@@ -193,7 +195,10 @@ export function AdminUsersPage() {
                 {items.map((user) => (
                   <TableRow key={user.id}>
                     <TableCell>
-                      <div className="text-sm font-medium">{user.username}</div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-medium">{user.username}</span>
+                        <CopyButton value={user.id} label="复制用户 ID" variant="ghost" className="h-6 px-1 text-xs" />
+                      </div>
                       {user.display_name && user.display_name !== user.username ? (
                         <div className="text-[11px] text-muted-foreground">
                           {user.display_name}

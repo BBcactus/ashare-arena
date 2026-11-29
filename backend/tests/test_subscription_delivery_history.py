@@ -1,5 +1,7 @@
 """Owner changes the cadence and reads real SQL delivery receipts, inside a rolled-back transaction."""
 
+
+
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -19,12 +21,13 @@ from app.shared.events.domain.models import NewEvent
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import get_engine
 from app.shared.kernel.time import CN_TZ, now_cn
+from tests.identity_fixtures import user_uuid
 
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_owner_delivery_history_and_cadence(api_client, monkeypatch):
     tag = f"subscription-test-{uuid4().hex}"
-    owner = SimpleNamespace(user=SimpleNamespace(id=-500), username=tag)
+    owner = SimpleNamespace(user=SimpleNamespace(id=user_uuid(500)), username=tag)
     async with get_engine().connect() as conn:
         transaction = await conn.begin()
         session = AsyncSession(bind=conn, join_transaction_mode="create_savepoint", expire_on_commit=False)
@@ -66,7 +69,7 @@ async def test_owner_delivery_history_and_cadence(api_client, monkeypatch):
             def news(key):
                 return NewEvent(
                     type="market.news_flash", subject_type="news", subject_id=key,
-                    payload={"target_agent_id": agent, "title": key}, dedupe_key=f"{tag}-{key}",
+                    payload={"target_agent_id": str(agent), "title": key}, dedupe_key=f"{tag}-{key}",
                 )
 
             start = now_cn().replace(hour=10, minute=0, second=0, microsecond=0)
@@ -134,7 +137,7 @@ async def test_owner_delivery_history_and_cadence(api_client, monkeypatch):
 
             reset = await api_client.put(url, json={**config, "cooldown_seconds": None})
             assert "cooldown_seconds_by_type" not in reset.json()["data"]["budget"]
-            owner.user.id -= 1
+            owner.user.id = user_uuid(501)
             assert (await api_client.patch(budget_url, json={"max_wakes_per_day": 30})).status_code == 404
             assert (await api_client.get(f"{url}/events")).status_code == 404
             assert (await api_client.put(url, json=config)).status_code == 404
@@ -146,7 +149,7 @@ async def test_owner_delivery_history_and_cadence(api_client, monkeypatch):
 @pytest.mark.asyncio(loop_scope="session")
 async def test_mixed_feed_receipts_retry_and_expiry(api_client, monkeypatch):
     tag = f"subscription-test-{uuid4().hex}"
-    owner = SimpleNamespace(user=SimpleNamespace(id=-500), username=tag)
+    owner = SimpleNamespace(user=SimpleNamespace(id=user_uuid(500)), username=tag)
     async with get_engine().connect() as conn:
         transaction = await conn.begin()
         session = AsyncSession(bind=conn, join_transaction_mode="create_savepoint", expire_on_commit=False)
@@ -187,12 +190,12 @@ async def test_mixed_feed_receipts_retry_and_expiry(api_client, monkeypatch):
             async def news(key):
                 return await publisher.execute(NewEvent(type="market.news_flash", subject_type="news",
                     subject_id=key, dedupe_key=f"{tag}-{key}", as_of=clock,
-                    payload={"target_agent_id": agent, "title": key}), now=clock)
+                    payload={"target_agent_id": str(agent), "title": key}), now=clock)
 
             async def quote():
                 return await publisher.execute(NewEvent(type="market.minute", subject_type="agent",
                     subject_id=str(agent), dedupe_key=f"{tag}-{clock.isoformat()}", as_of=clock,
-                    payload={"target_agent_id": agent, "modules": {"indexes": {"items": []}}}), now=clock)
+                    payload={"target_agent_id": str(agent), "modules": {"indexes": {"items": []}}}), now=clock)
 
             async def claim(*, upgraded=True):
                 response = await api_client.post("/api/v1/wakes/claim",

@@ -31,6 +31,7 @@ from app.shared.events.api.routes import WakeDoneBody
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.time import CN_TZ, now_cn
+from tests.identity_fixtures import agent_uuid
 from tests.test_schedule_events import FakeAgentRepo
 
 #: REST 用例要和 `api_client`（session 级事件循环）同一个 loop；纯用例用 auto 即可。
@@ -42,7 +43,7 @@ FUTURE = datetime(2026, 12, 1, 9, 30, tzinfo=CN_TZ)
 PAST = datetime(2026, 11, 26, 20, 0, tzinfo=CN_TZ)
 
 #: 假身份用的 agent id 故意取大，避开共享库里真实 agent 的待办计数。
-FAKE_AGENT_ID = 903_001
+FAKE_AGENT_ID = agent_uuid(903_001)
 
 
 def _fake_identity() -> SimpleNamespace:

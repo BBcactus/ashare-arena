@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 /**
  * 执行端失联的展示口径（item 204）。
  *
@@ -15,7 +16,7 @@ import { formatBeijingTime } from "./time.ts";
 export type ListenerState = "online" | "stale" | "lost" | "absent";
 
 export interface ListenerAlert {
-  agentId: number;
+  agentId: AgentId;
   name: string;
   /** 「最后心跳 11-25 00:02:55」里的时刻；从没有心跳时是 `null` */
   lastSeenAt: string | null;

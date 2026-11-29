@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Protocol
+from uuid import UUID
 
 from app.marketdata.domain.trading_days import is_trading_day, previous_trading_day
 from app.shared.kernel.time import to_cn, trade_date_of
@@ -196,7 +197,7 @@ class WakeSnapshotPort(Protocol):
     （失败的那组进 `gaps`，其余照常返回）。
     """
 
-    async def load(self, *, agent_id: int, now: datetime) -> WakeSnapshot:
+    async def load(self, *, agent_id: UUID, now: datetime) -> WakeSnapshot:
         """返回这一刻的快照；一组都取不到时返回 `empty=True` 的快照。"""
         ...
 

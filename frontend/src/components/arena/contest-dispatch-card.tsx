@@ -21,7 +21,7 @@ import { formatBeijingTime } from "@/lib/time";
 interface ContestDispatchCardProps {
   fact: ContestAnnouncementFact | null;
   /** agent_id → 名称；缺名字时退回 `#id`，不编一个假名。 */
-  agentNames: Record<number, string>;
+  agentNames: Record<string, string>;
   loading?: boolean;
   /** 拉取失败要说失败：「还没有报名」和「查不到」是两件事。 */
   error?: Error | null;

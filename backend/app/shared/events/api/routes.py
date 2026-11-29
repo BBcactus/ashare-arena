@@ -9,10 +9,10 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from datetime import datetime
 from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
@@ -59,6 +59,7 @@ from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import jsonable
 from app.shared.kernel.schemas import AwareDateTime
 from app.shared.kernel.time import now_utc
+from app.shared.kernel.uuid_values import json_dumps, optional_uuid
 from app.strategy.domain.role_profile import resolve_run_profile
 
 logger = logging.getLogger(__name__)
@@ -269,7 +270,7 @@ async def get_event_detail(
     )
 
 
-def _agent_scope(request: Request, identity, requested: int | None) -> int:
+def _agent_scope(request: Request, identity, requested: UUID | None) -> UUID:
     """带凭证时只认自己（防领他人队列）；dev 无凭证时沿用 query 的 agent_id。
 
     唤醒通道是「谁的 agent 谁来领」，不是管理员通道：凭证 = apikey 或用户 JWT。
@@ -292,7 +293,7 @@ def _awake(identity) -> bool:
 async def stream_events(
     request: Request,
     identity: AgentIdentityDep,
-    agent_id: Annotated[int | None, Query(ge=1, description="订阅唤醒的 agent")] = None,
+    agent_id: Annotated[UUID | None, Query(description="订阅唤醒的 agent")] = None,
 ):
     """SSE 长连接：只是**通知**，不认领（每 2 秒看一眼 queued）。
 
@@ -329,7 +330,7 @@ async def stream_events(
                         "priority": wake.priority,
                         "status": wake.status,
                     }
-                    yield f"event: wake\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                    yield f"event: wake\ndata: {json_dumps(payload)}\n\n"
                 last_ids = ids
                 last_beat = now_utc()
             elif not ids:
@@ -353,7 +354,7 @@ async def stream_events(
 async def _announce_budget_blocked(
     publish: PublishEvent,
     *,
-    agent_id: int | None,
+    agent_id: UUID | None,
     rejected: list[dict],
     limits: BudgetLimits,
 ) -> None:
@@ -364,9 +365,11 @@ async def _announce_budget_blocked(
     同一天反复撞不会刷屏。
     """
     now = now_utc()
-    seen: set[tuple[int, str]] = set()
+    seen: set[tuple[UUID, str]] = set()
     for item in rejected:
-        target = int(item["agent_id"]) if item.get("agent_id") else (agent_id or 0)
+        target = optional_uuid(item.get("agent_id")) or agent_id
+        if target is None:
+            continue
         level = str(item.get("level") or "")
         if (target, level) in seen:
             continue
@@ -447,7 +450,7 @@ def run_limits(profile: dict[str, Any] | None, *, cap_seconds: int) -> dict[str,
 async def claim_wakes(
     request: Request,
     identity: AgentIdentityDep,
-    agent_id: Annotated[int | None, Query(ge=1)] = None,
+    agent_id: Annotated[UUID | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
 ):
     """轮询兜底：长连接不可用时，listener 定时来这里取唤醒项。
@@ -590,7 +593,7 @@ async def claim_wakes(
 
 @router.get("/wakes")
 async def list_wakes(
-    agent_id: Annotated[int | None, Query(ge=1)] = None,
+    agent_id: Annotated[UUID | None, Query()] = None,
     status: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ):

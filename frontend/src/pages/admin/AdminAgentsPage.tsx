@@ -1,3 +1,6 @@
+import { CopyButton } from "@/components/ui/copy-button";
+import { isIdentityId } from "@/lib/identity-ids";
+import type { AgentId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useState } from "react";
@@ -267,7 +270,7 @@ function BindingDialog({
 
   const save = useMutation({
     mutationFn: (input: AdminAgentBindingInput) =>
-      updateAdminAgent(agent?.id as number, input),
+      updateAdminAgent(agent!.id, input),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["admin", "agents"] });
       void queryClient.invalidateQueries({ queryKey: ["admin", "agent"] });
@@ -427,7 +430,7 @@ function AgentTable({
 }: {
   items: AdminAgentRow[];
   playbookName: Map<number, string>;
-  onSelect: (agentId: number) => void;
+  onSelect: (agentId: AgentId) => void;
   onBind: (agent: AdminAgentRow) => void;
   onStatus: (agent: AdminAgentRow, status: AdminAgentStatus) => void;
   onDisable: (agent: AdminAgentRow) => void;
@@ -461,7 +464,9 @@ function AgentTable({
               <div className="flex items-center gap-2">
                 <Bot className="size-4 text-muted-foreground" />
                 <span className="font-medium">{agent.name}</span>
-                <span className="text-xs text-muted-foreground">#{agent.id}</span>
+                <span onClick={(event) => event.stopPropagation()}>
+                  <CopyButton value={agent.id} label="复制 Agent ID" variant="ghost" className="h-6 px-1 text-xs" />
+                </span>
               </div>
             </TableCell>
             <TableCell className="whitespace-nowrap text-sm">
@@ -613,7 +618,7 @@ function OverviewTab({
   );
 }
 
-function RunsTab({ agentId }: { agentId: number }) {
+function RunsTab({ agentId }: { agentId: AgentId }) {
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<AdminAgentRun | null>(null);
   const runs = useQuery({
@@ -728,7 +733,7 @@ function TokenBreakdown({ usage, measuredRuns }: { usage: AdminAgentTokenBreakdo
   );
 }
 
-function CostTab({ agentId }: { agentId: number }) {
+function CostTab({ agentId }: { agentId: AgentId }) {
   const cost = useQuery({
     queryKey: ["admin", "agent", agentId, "cost"],
     queryFn: () => getAdminAgentCost(agentId),
@@ -822,11 +827,11 @@ function CostTab({ agentId }: { agentId: number }) {
   );
 }
 
-function MemoryTab({ agentId }: { agentId: number }) {
+function MemoryTab({ agentId }: { agentId: AgentId }) {
   return <AdminAgentMemoryTab agentId={agentId} />;
 }
 
-function AuditTab({ agentId }: { agentId: number }) {
+function AuditTab({ agentId }: { agentId: AgentId }) {
   const [page, setPage] = useState(1);
   const audit = useQuery({
     queryKey: ["admin", "agent", agentId, "audit", page],
@@ -986,7 +991,7 @@ function MandateTab({ detail }: { detail: AdminAgentDetail }) {
   );
 }
 
-function ApiKeysTab({ agentId }: { agentId: number }) {
+function ApiKeysTab({ agentId }: { agentId: AgentId }) {
   const queryClient = useQueryClient();
   const keys = useQuery({
     queryKey: ["admin", "agent", agentId, "apikeys"],
@@ -1115,15 +1120,14 @@ const AGENT_DETAIL_TABS = [
 export function AdminAgentDetailPage() {
   const { agentId: rawAgentId } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
-  const parsedId = Number(rawAgentId);
-  const agentId = Number.isSafeInteger(parsedId) && parsedId > 0 ? parsedId : null;
+  const agentId = isIdentityId(rawAgentId) ? rawAgentId : null;
   // 旧链接 `?tab=prompts` 落到新的「上下文」tab（item 243 S3）：老书签/外链不能 404。
   const requestedTab =
     searchParams.get("tab") === "prompts" ? "context" : searchParams.get("tab");
   const tab = AGENT_DETAIL_TABS.find((item) => item === requestedTab) ?? "overview";
   const detail = useQuery({
     queryKey: ["admin", "agent", agentId],
-    queryFn: () => getAdminAgent(agentId as number),
+    queryFn: () => getAdminAgent(agentId!),
     enabled: agentId !== null,
   });
   const { playbookName } = useStrategyOptions();
@@ -1278,8 +1282,8 @@ export function AdminAgentsPage() {
               setKeyword(event.target.value);
               setPage(1);
             }}
-            placeholder="名称 / 角色"
-            aria-label="搜索 agent 名称或角色"
+            placeholder="名称 / 角色 / UUID"
+            aria-label="搜索 agent 名称、角色或 UUID"
           />
           <div className="flex items-center gap-1">
             {[

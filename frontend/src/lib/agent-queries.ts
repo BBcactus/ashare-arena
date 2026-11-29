@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 /**
  * agent 查询/变更定义（TanStack Query）：身份 / 对话 / 自选。
  * queryKey 约定：['agent', resource, ...params]、['watch', resource, ...params]。
@@ -46,7 +47,7 @@ import type { ToolResult } from "@/lib/types";
 export type { TurnStreamState } from "@/lib/turn-events";
 
 /** 某个 agent 的身份（dev 模式下后端退化为第一个 agent）。`agentId` 必填：不知道属于谁就别发。 */
-export function useAgentMe(agentId: number | null) {
+export function useAgentMe(agentId: AgentId | null) {
   return useQuery({
     queryKey: ["agent", "me", agentId],
     queryFn: () => apiGet<AgentMe>("/agent/me", undefined, { agentId }),
@@ -64,7 +65,7 @@ export function useCreateAgent() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (input: { name: string; role?: string }) =>
-      apiPost<{ agent_id: number; name: string }>("/agents", input),
+      apiPost<{ agent_id: AgentId; name: string }>("/agents", input),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["agent", "me"] });
     },
@@ -77,7 +78,7 @@ export function useCreateAgent() {
  * `agentId` 显式指定会话属于哪个 agent——queryKey 里也带上它，否则切会话会先看到
  * 上一个 agent 的缓存消息。
  */
-export function useChatMessages(limit = INITIAL_PAGE_SIZE, agentId: number | null) {
+export function useChatMessages(limit = INITIAL_PAGE_SIZE, agentId: AgentId | null) {
   return useQuery({
     queryKey: ["agent", "messages", agentId, limit],
     queryFn: () =>
@@ -94,7 +95,7 @@ export function useChatMessages(limit = INITIAL_PAGE_SIZE, agentId: number | nul
  * `run_record.state=running` 对应的 turn batch。轮次结束服务端立刻回 `batch_id=null`，
  * 前端据此退订——已结束的历史轮次不会重放事件流。
  */
-export function useActiveTurn(agentId: number | null) {
+export function useActiveTurn(agentId: AgentId | null) {
   return useQuery({
     queryKey: ["agent", "active-turn", agentId],
     queryFn: () => apiGet<ActiveTurnResult>("/chat/active-turn", undefined, { agentId }),
@@ -104,7 +105,7 @@ export function useActiveTurn(agentId: number | null) {
 }
 
 /** 撤回单聊消息：自己发的 / 自己名下 agent 发的，2 分钟内（后端 `chat.recall_expired`）。 */
-export function useRecallChatMessage(agentId: number | null) {
+export function useRecallChatMessage(agentId: AgentId | null) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async (messageId: number) =>
@@ -120,7 +121,7 @@ export interface OptimisticTurn {
   clientMessageId: string;
   batchId: string;
   /** 这一轮发给了哪个 agent（发起时捕获）：切会话后旧回合不能算到新 agent 头上 */
-  agentId: number | null;
+  agentId: AgentId | null;
   content: string;
   /** 随消息一起发出的附件（乐观气泡直接展示文件名） */
   attachments?: UploadedAttachment[];
@@ -129,7 +130,7 @@ export interface OptimisticTurn {
 }
 
 /** 单聊附件上传（两步式第一步）：落盘拿 `storage_key`，发消息时回传。 */
-export function useUploadChatAttachment(agentId?: number | null) {
+export function useUploadChatAttachment(agentId?: AgentId | null) {
   return useMutation({
     mutationFn: async (file: File) => {
       const form = new FormData();
@@ -164,7 +165,7 @@ export function newClientMessageId(): string {
  *   往前翻 `OLDER_PAGE_SIZE` 条，合并后按 id 去重。翻页请求独立于轮询 query，
  *   失败只影响顶部提示，不会打断正在跑的 turn 事件流。
  */
-export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: number | null) {
+export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: AgentId | null) {
   const qc = useQueryClient();
   const messages = useChatMessages(limit, agentId);
   const activeTurn = useActiveTurn(agentId);
@@ -198,7 +199,7 @@ export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: number | null) 
     mutationFn: (input: {
       content: string;
       clientMessageId: string;
-      agentId: number | null;
+      agentId: AgentId | null;
       attachments?: UploadedAttachment[];
     }) =>
       apiPost<ToolResult<SendMessageResult>>(
@@ -333,7 +334,7 @@ export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: number | null) 
  */
 export function useTurnStream(
   batchId: string | null,
-  agentId: number | null
+  agentId: AgentId | null
 ): TurnStreamState {
   const qc = useQueryClient();
   const [state, setState] = useState<TurnStreamState>(IDLE_TURN);
@@ -373,7 +374,7 @@ export function useTurnStream(
 }
 
 /** 用户中断当前轮：写一条 cancel 事件，listener 轮询到后杀 CLI 并落终态。 */
-export function useCancelTurn(agentId: number | null) {
+export function useCancelTurn(agentId: AgentId | null) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (batchId: string) =>
@@ -391,7 +392,7 @@ export function useCancelTurn(agentId: number | null) {
 }
 
 /** 自选清单（`source` 省略 = 用户 + agent 全部）。用户页看全部 agent 用 `useMyWatchlist`。 */
-export function useMyWatchlist(agentId?: number | null) {
+export function useMyWatchlist(agentId?: AgentId | null) {
   return useQuery({
     queryKey: ["watch", "mine", agentId ?? "all"],
     queryFn: () =>
@@ -423,7 +424,7 @@ export interface AddWatchInput {
   /** 到期时间（ISO，须晚于当前）；不传后端默认 30 天 */
   expires_at?: string;
   /** 写到哪个 agent 名下（用户页面跨 agent 时必须显式指定） */
-  agentId: number;
+  agentId: AgentId;
 }
 
 export function useAddWatch() {
@@ -447,7 +448,7 @@ export function useRemoveWatch() {
     }: {
       code: string;
       source?: WatchSource;
-      agentId: number;
+      agentId: AgentId;
     }) =>
       apiDelete<ToolResult<{ code: string; removed: number }>>(
         `/watchlist/${code}`,
@@ -469,7 +470,7 @@ export function useRemoveWatch() {
 export function useAgentActivity(
   limit = 50,
   category: ActivityCategory | null | undefined,
-  agentId: number | null
+  agentId: AgentId | null
 ) {
   return useQuery({
     queryKey: ["agent", "activity", limit, category ?? "all", agentId],
@@ -488,7 +489,7 @@ export function useAgentActivity(
 }
 
 /** 单条事件详情 + 同 trace 的上下游链路（详情面板打开时才拉；事件同样按 agent 作用域读）。 */
-export function useEventTrace(eventId: number | null, agentId: number | null) {
+export function useEventTrace(eventId: number | null, agentId: AgentId | null) {
   return useQuery({
     queryKey: ["agent", "event", eventId, agentId],
     queryFn: () => apiGet<EventDetailFact>(`/events/${eventId}`, undefined, { agentId }),
@@ -504,7 +505,7 @@ export function useEventTrace(eventId: number | null, agentId: number | null) {
  * 服务端读的是 `agent_conversation.cli_sessions` 里的 `acp:<cli>:history`，
  * 最多 10 条，最新的在前——所以 `staleTime` 短一点，切完会话回来能看到变化。
  */
-export function useAcpSessions(agentId: number | null, enabled = true) {
+export function useAcpSessions(agentId: AgentId | null, enabled = true) {
   return useQuery({
     queryKey: ["agent", "acp-sessions", agentId],
     queryFn: () =>
@@ -515,7 +516,7 @@ export function useAcpSessions(agentId: number | null, enabled = true) {
 }
 
 /** ACP 会话复用开关（服务端配置；`ARENA_ACP_REUSE` 是 listener 本机覆盖）。 */
-export function useAcpReuse(agentId: number | null) {
+export function useAcpReuse(agentId: AgentId | null) {
   return useQuery({
     queryKey: ["agent", "acp-reuse", agentId],
     queryFn: () =>
@@ -526,7 +527,7 @@ export function useAcpReuse(agentId: number | null) {
 }
 
 /** 改开关：只影响下一轮，不清已存会话；重开还能接上。 */
-export function useSetAcpReuse(agentId: number) {
+export function useSetAcpReuse(agentId: AgentId) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (enabled: boolean) =>
@@ -543,7 +544,7 @@ export function useSetAcpReuse(agentId: number) {
  * 指令**不落 chat_message**：服务端把它解析成会话操作（清记录 / 写回记录），
  * 返回 `applied` 与一句给人看的话。未知指令服务端会拒（422 `chat.unknown_command`）。
  */
-export function useRunChatCommand(agentId: number | null) {
+export function useRunChatCommand(agentId: AgentId | null) {
   return useMutation({
     mutationFn: (text: string) =>
       apiPost<ChatCommandResult>("/chat/commands", { text }, { agentId }),

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
@@ -221,7 +222,7 @@ async def admin_list_events(
     session: _SessionDep,
     types: Annotated[list[str] | None, Query(alias="type")] = None,
     severities: Annotated[list[int] | None, Query(alias="severity")] = None,
-    agent: Annotated[int | None, Query(ge=1)] = None,
+    agent: UUID | None = None,
     trace_id: str | None = None,
     dedupe_key: str | None = None,
     from_: Annotated[str | None, Query(alias="from")] = None,
@@ -288,7 +289,7 @@ async def admin_list_event_subscriptions(
 
 @router.get("/subscriptions/{agent_id}")
 async def admin_get_event_subscription(
-    agent_id: int, _admin: _EventReadDep, session: _SessionDep
+    agent_id: UUID, _admin: _EventReadDep, session: _SessionDep
 ):
     """单个 agent 的订阅详情：`on` 里的通配展开 + 最近 10 条唤醒。
 

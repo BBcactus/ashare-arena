@@ -19,6 +19,7 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
+from uuid import UUID
 
 from app.shared.events.domain.models import NewEvent, Severity
 from app.shared.kernel.errors import InvalidArgument
@@ -55,8 +56,8 @@ def _money_text(value: Decimal | float | str | None) -> str | None:
 
 def capital_changed_event(
     *,
-    agent_id: int,
-    account_id: int,
+    agent_id: UUID,
+    account_id: UUID,
     kind: str,
     as_of: datetime,
     amount: Decimal | float | str | None = None,

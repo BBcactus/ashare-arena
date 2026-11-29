@@ -9,6 +9,9 @@ code_anchor: [backend/app/agent/listener]
 
 # Agent Listener —— 本地常驻监听进程
 
+从 listener 1.0 起，agent 身份使用服务端签发的 UUID。启动时 listener 用 API key 请求 /agent/me 确认身份，默认 ACP 工作目录为 ~/.arena-runs/agent-<uuid>，--workdir 指定其父目录。无论单 key 启动或调整多 key 列表顺序，同一 agent 的目录、单实例锁、记忆及待补发队列保持一致。命令、文件和任务名使用带连字符 UUID，按 agent 的环境变量后缀使用 32 位小写十六进制。数字 ID 发行版应先停用再重新安装。
+
+
 > 本文定义平台与 agent 之间的**本地执行端**：一个常驻在 agent 机器上的进程，保持到平台的长连接，收到唤醒事件后在本机唤起 agent CLI。这是「agent 自动化」落地的关键组件，参考业界成熟的多唤醒通道实现，并按本项目「交易系统」场景细化权限分级。
 
 ## 1. 为什么需要 Listener
@@ -320,7 +323,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 | `client.py` | `ArenaClient`：`claim` / `done` / `me` / `desk` / `notes` / `stream_wakes`（SSE，读超时 60s > 服务端心跳 15s） |
 | `prompt.py` | 分段 prompt（system 11 段：平台 / 你是谁 / owner 与账户 / 比赛 / 角色 / 打法 / 能做什么 / 工具 / 订阅 / 当前配置 / 收尾；动态段：现在什么情况 / owner 持久指令）+ 事件计数提示；**记忆与事件内容不注入**（S4，由 `desk_get` / `note_list` / `event_list` 拉）；`access=held` 时第 2 段写明「连续竞价内限量自主（带 N）+ 竞价与非交易时段不可下」；「你是谁」段含**角色设定**块（`/agent/me` 的 brief 五区块 + style + horizon + 允许板块/允许打法/禁止，只渲染非空字段，位于 mandate 硬边界之前；非交易角色不渲染交易约束）。允许板块来自默认账户 `rules.allowed_boards`（空→主板，fail-closed）；允许打法空 → 「不限」；板块/打法行属半稳段，`who` 静态前缀不含任何板块/数字（item 275-S4） |
 | `runner.py` | `CliPreset` + `run_cli`：prompt 走 stdin、stdout/stderr 落会话目录、超时 kill；预设 `claude -p --output-format stream-json --verbose`、`codex exec -`、`echo`（自测） |
-| `__main__.py` | `python -m app.agent.listener --base-url ... --cli claude --agent-id 3 --api-key-file ~/.arena-runs/agent-3/api-key --workdir ~/.arena-runs/agent-3` |
+| `__main__.py` | `python -m app.agent.listener --base-url ... --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --api-key-file ~/.arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000003/api-key --workdir ~/.arena-runs` |
 
 一次唤醒的落盘结构：`{workdir}/{wake-N}/prompt.md`、`stdout.log`、`stderr.log`。
 
@@ -431,14 +434,14 @@ if settings.listener_watch_enabled:
 
 ```bash
 # 体检：平台 / 凭据 / CLI / 后端目录 + ACP adapter（第五项不阻断安装，见 13.2）
-python -m app.agent.listener.installer check --cli claude --api-key zt_xxx --agent-id 3
+python -m app.agent.listener.installer check --cli claude --api-key zt_xxx --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
 
-# 安装（--agent-id 强烈建议显式给；key 默认取 ARENA_API_KEY_AGENT_3，见 13.3）
-python -m app.agent.listener.installer install --cli claude --api-key zt_xxx --agent-id 3 --notes ~/notes.md
+# 安装（--agent-id 强烈建议显式给；key 默认取 ARENA_API_KEY_AGENT_d51d9b8e4a3b47339f2c000000000003，见 13.3）
+python -m app.agent.listener.installer install --cli claude --api-key zt_xxx --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --notes ~/notes.md
 
 # 运维（本机只装了一个 agent 时可省略 --agent-id；多个时必须给，否则报「本机装了多个 agent」）
-python -m app.agent.listener.installer status --agent-id 3      # 回读 install.json，不用重复传参
-python -m app.agent.listener.installer uninstall --agent-id 3
+python -m app.agent.listener.installer status --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003      # 回读 install.json，不用重复传参
+python -m app.agent.listener.installer uninstall --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
 ```
 
 传输相关的开关（默认 `auto`：探测到 adapter 走 ACP，没有就降级 cli 并打印原因，见 13.8）：
@@ -475,11 +478,11 @@ python -m app.agent.listener.installer uninstall --agent-id 3
 | Windows | `%USERPROFILE%\.arena-runs\agent-<id>\api-key` | `icacls` 去继承、只授当前用户 Full |
 | Linux/macOS | `~/.arena-runs/agent-<id>/api-key` | 目录 700、文件 `chmod 600` |
 
-- 两个平台的启动脚本都读**同一个相对位置**：`<workdir>/api-key`，命令行只传 `--api-key-file`，
+- 两个平台的启动脚本都读**同一个相对位置**：`<workdir>/agent-<uuid>/api-key`，命令行只传 `--api-key-file`，
   key 不进命令行、也不进环境变量（`ps`/环境块里看不到，两个 agent 也不会串）。
 - installer 接受三种来源，优先级从高到低：`--api-key` / `--api-keys`（多 agent 一个进程）→
-  `ARENA_API_KEY_AGENT_<id>` → 老的全机 `ARENA_API_KEY`。安装成功后一律写到上面的 key 文件。
-- 轮换：`installer install --agent-id 3 --api-key <新key>` 或分发脚本 `-Action update -ApiKey <新key> -AgentId 3`；
+  `ARENA_API_KEY_AGENT_<UUID的32位小写十六进制>` → 老的全机 `ARENA_API_KEY`。安装成功后一律写到上面的 key 文件。
+- 轮换：`installer install --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --api-key <新key>` 或分发脚本 `-Action update -ApiKey <新key> -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003`；
   文件被覆盖，旧 key 在服务端吊销即可。**不要**手工 `setx ARENA_API_KEY`，那会把两个 agent 绑到同一个 key。
 - 兼容：老版本存在全机环境变量 `ARENA_API_KEY` 时仍能读（只作为兜底），但安装器不再写它；
   检测到旧布局（`~/.arena-runs/listener` 或 `~/.arena-runs/agent-default`）会提示迁移，不自动删除。
@@ -955,7 +958,7 @@ schtask `ArenaAgentListener-<id>`（`/SC ONLOGON`）只负责「开机启动一�
 
 ```toml
 # 由 `python -m app.agent.listener.installer install --cli codex` 打印，**安装器不会自动写入**
-# 这里**故意没有 key**：agent 的凭据是本机文件 ~/.arena-runs/agent-4/api-key，
+# 这里**故意没有 key**：agent 的凭据是本机文件 ~/.arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000004/api-key，
 # 由 listener 启动时自己读。
 [mcp_servers.ashare-arena]
 url = "http://127.0.0.1:8700/api/v1/mcp"
@@ -1034,10 +1037,10 @@ agent 的操作步骤）。要强制某一边，在 `install.json` 或 `run.cmd`
 运维命令（脚本自带 `-Action` / `--action`；首次安装不带 action。`-AgentId` / `--agent-id` 建议每次都给）：
 
 ```powershell
-.\install-listener.ps1 -Action status -AgentId 3      # 版本 vs 服务器、任务与进程、在线、缺失能力、日志尾
-.\install-listener.ps1 -Action update -AgentId 3      # 只换 pkg 与 run 脚本，保留 venv/install.json/key；装完照样验证在线
-.\install-listener.ps1 -Action update -AgentId 3 -ApiKey <新key>   # 轮换 key（覆盖该 agent 的 key 文件）
-.\install-listener.ps1 -Action uninstall -AgentId 3   # 停任务、删注册、杀残留进程；key 与日志保留
+.\install-listener.ps1 -Action status -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003      # 版本 vs 服务器、任务与进程、在线、缺失能力、日志尾
+.\install-listener.ps1 -Action update -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003      # 只换 pkg 与 run 脚本，保留 venv/install.json/key；装完照样验证在线
+.\install-listener.ps1 -Action update -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003 -ApiKey <新key>   # 轮换 key（覆盖该 agent 的 key 文件）
+.\install-listener.ps1 -Action uninstall -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003   # 停任务、删注册、杀残留进程；key 与日志保留
 ```
 
 `status` 的输出就是用户问的那三件事：**连上没有**（`在线=True` + 上次心跳时间）、**是哪一版**
@@ -1057,27 +1060,27 @@ key、workdir、MCP server 名、计划任务/systemd 单元**全部带 agent id
 
 | 项 | agent 3 | agent 4 |
 |---|---|---|
-| MCP server 名 | `arena-agent-3` | `arena-agent-4` |
-| key 文件 | `~/.arena-runs/agent-3/api-key` | `~/.arena-runs/agent-4/api-key` |
-| env 兜底 | `ARENA_API_KEY_AGENT_3` | `ARENA_API_KEY_AGENT_4` |
-| Windows 计划任务 | `ArenaAgentListener-3` | `ArenaAgentListener-4` |
-| Linux 单元 | `arena-listener-3.service` | `arena-listener-4.service` |
-| 安装目录 | `~/.arena/listener/agent-3/` | `~/.arena/listener/agent-4/` |
+| MCP server 名 | `arena-agent-d51d9b8e-4a3b-4733-9f2c-000000000003` | `arena-agent-d51d9b8e-4a3b-4733-9f2c-000000000004` |
+| key 文件 | `~/.arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000003/api-key` | `~/.arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000004/api-key` |
+| env 兜底 | `ARENA_API_KEY_AGENT_d51d9b8e4a3b47339f2c000000000003` | `ARENA_API_KEY_AGENT_d51d9b8e4a3b47339f2c000000000004` |
+| Windows 计划任务 | `ArenaAgentListener-d51d9b8e-4a3b-4733-9f2c-000000000003` | `ArenaAgentListener-d51d9b8e-4a3b-4733-9f2c-000000000004` |
+| Linux 单元 | `arena-listener-d51d9b8e-4a3b-4733-9f2c-000000000003.service` | `arena-listener-d51d9b8e-4a3b-4733-9f2c-000000000004.service` |
+| 安装目录 | `~/.arena/listener/agent-d51d9b8e-4a3b-4733-9f2c-000000000003/` | `~/.arena/listener/agent-d51d9b8e-4a3b-4733-9f2c-000000000004/` |
 
 `~/.mcp.json` 里两个条目共存（追加合并，不是整段替换）：
 
 ```json
 {
   "mcpServers": {
-    "arena-agent-3": {
+    "arena-agent-d51d9b8e-4a3b-4733-9f2c-000000000003": {
       "type": "http",
       "url": "https://<平台>/mcp",
-      "headers": { "Authorization": "Bearer <agent-3-apikey>" }
+      "headers": { "Authorization": "Bearer <agent-d51d9b8e-4a3b-4733-9f2c-000000000003-apikey>" }
     },
-    "arena-agent-4": {
+    "arena-agent-d51d9b8e-4a3b-4733-9f2c-000000000004": {
       "type": "http",
       "url": "https://<平台>/mcp",
-      "headers": { "Authorization": "Bearer <agent-4-apikey>" }
+      "headers": { "Authorization": "Bearer <agent-d51d9b8e-4a3b-4733-9f2c-000000000004-apikey>" }
     }
   }
 }
@@ -1086,29 +1089,29 @@ key、workdir、MCP server 名、计划任务/systemd 单元**全部带 agent id
 Codex 的 `~/.codex/config.toml` 同理，两段并存：
 
 ```toml
-[mcp_servers.arena-agent-3]
+[mcp_servers.arena-agent-d51d9b8e-4a3b-4733-9f2c-000000000003]
 url = "https://<平台>/mcp"
-http_headers = { Authorization = "Bearer <agent-3-apikey>" }
+http_headers = { Authorization = "Bearer <agent-d51d9b8e-4a3b-4733-9f2c-000000000003-apikey>" }
 
-[mcp_servers.arena-agent-4]
+[mcp_servers.arena-agent-d51d9b8e-4a3b-4733-9f2c-000000000004]
 url = "https://<平台>/mcp"
-http_headers = { Authorization = "Bearer <agent-4-apikey>" }
+http_headers = { Authorization = "Bearer <agent-d51d9b8e-4a3b-4733-9f2c-000000000004-apikey>" }
 ```
 
 安装两个 listener：
 
 ```powershell
-.\install-listener.ps1 -ApiKey <key-3> -Cli claude -AgentId 3
-.\install-listener.ps1 -ApiKey <key-4> -Cli claude -AgentId 4
+.\install-listener.ps1 -ApiKey <key-3> -Cli claude -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
+.\install-listener.ps1 -ApiKey <key-4> -Cli claude -AgentId d51d9b8e-4a3b-4733-9f2c-000000000004
 ```
 
 ```bash
-curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <key-3> --cli claude --agent-id 3
-curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <key-4> --cli claude --agent-id 4
+curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <key-3> --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
+curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <key-4> --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000004
 ```
 
 两个客户端（例如两个项目里的 Claude Code）各自 `claude mcp add` 一个 server 名即可：
-`claude mcp add --transport http arena-agent-3 https://<平台>/mcp ...` 与 `arena-agent-4`。
+`claude mcp add --transport http arena-agent-d51d9b8e-4a3b-4733-9f2c-000000000003 https://<平台>/mcp ...` 与 `arena-agent-d51d9b8e-4a3b-4733-9f2c-000000000004`。
 **不要**给两个 agent 用同一个 server 名——`claude mcp add` 同名时是覆盖，后装的会把先装的顶掉。
 
 ### 14.2 从旧布局迁移（本机已有 agent 3 / agent 4）
@@ -1120,21 +1123,21 @@ curl -fsSL https://<平台>/api/v1/listener/install.sh | sh -s -- --api-key <key
 # 1) 对每个 agent 重新签发 key（旧的继续有效，迁移完再吊销）
 #    POST /api/v1/my/agents/<id>/apikeys  ← 从「我的 agent」或 connect 接口拿
 # 2) 用新 key 装新实例（新任务名、新 workdir、新 key 文件）
-.\install-listener.ps1 -ApiKey <key-3> -Cli claude -AgentId 3
-.\install-listener.ps1 -ApiKey <key-4> -Cli claude -AgentId 4
+.\install-listener.ps1 -ApiKey <key-3> -Cli claude -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
+.\install-listener.ps1 -ApiKey <key-4> -Cli claude -AgentId d51d9b8e-4a3b-4733-9f2c-000000000004
 # 3) 两个都确认在线且 agent_id 对得上
-.\install-listener.ps1 -Action status -AgentId 3
-.\install-listener.ps1 -Action status -AgentId 4
+.\install-listener.ps1 -Action status -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
+.\install-listener.ps1 -Action status -AgentId d51d9b8e-4a3b-4733-9f2c-000000000004
 # 4) 卸载旧实例（只停旧任务、不删日志；旧 workdir 不自动删）
 schtasks /End /TN ArenaAgentListener ; schtasks /Delete /TN ArenaAgentListener /F
 # 5) 确认新实例稳定后，手工把旧 workdir 的会话记录挪过去（旧实例是 agent 3 的）
-move %USERPROFILE%\.arena-runs\agent-default\* %USERPROFILE%\.arena-runs\agent-3\
+move %USERPROFILE%\.arena-runs\agent-default\* %USERPROFILE%\.arena-runs\agent-d51d9b8e-4a3b-4733-9f2c-000000000003\
 # 6) 清掉全机环境变量，避免以后误读
 [Environment]::SetEnvironmentVariable("ARENA_API_KEY", $null, "User")
 ```
 
 Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单元，旧 workdir
-`~/.arena-runs/agent-default` 手工并入 `~/.arena-runs/agent-3`。安装器检测到旧布局会打印同样的提示
+`~/.arena-runs/agent-default` 手工并入 `~/.arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000003`。安装器检测到旧布局会打印同样的提示
 （`legacy_layout` 检查项），不会替你删任何东西。
 
 ## 15. 版本、能力与升级
@@ -1183,7 +1186,7 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 | 重装报「已连上」，实际一个新实例都没起 | 同版本重装时旧心跳同时满足 `online` 与 `$Expect`；旧进程占锁让新进程以退出码 2 静默退出 | 装完另看本机进程与日志启动时间；根治要 `last_seen_at >= 安装开始` 或 `boot_id`（见 `docs/audit-2026-11-24-rebind.md` §A1） |
 | 计划任务里日志全是乱码 | 无控制台时 Windows 按 ANSI 代码页编码 stdout | `run.cmd` 里 `chcp 65001` + `PYTHONUTF8/PYTHONIOENCODING`，bootstrap 里再 `reconfigure(encoding="utf-8")` |
 | 中文 Windows 跑 `python -m app.agent.listener.installer check` 直接 traceback 退出 | 体检输出用 `✓`/`✗`，控制台代码页 936（GBK）没有这两个字符，`UnicodeEncodeError` 冒到 CLI；用户侧 agent 把「崩了」读成「装失败」并错误降级 cli | `console_output.py`：入口按流探测编码，能安全切 UTF-8 就 `reconfigure`（Windows 真控制台先 `SetConsoleOutputCP(65001)`，切不成回滚代码页），否则符号退化成 `[OK]`/`[!!]` 且 `errors="replace"`；所有输出经 `emit()` 兜底，任何路径都不抛编码异常 |
-| 同机两个 agent 接同一客户端，后装的把先装的顶掉 | MCP server 名都叫 `ashare-arena`，`claude mcp add` 同名即覆盖；安装脚本又都 `setx ARENA_API_KEY` 写同一个用户变量 | server 名 `arena-agent-<id>`、env 名 `ARENA_API_KEY_AGENT_<id>`、key 落 `<workdir>/api-key`；配置追加合并且装前校验 key 归属 |
+| 同机两个 agent 接同一客户端，后装的把先装的顶掉 | MCP server 名都叫 `ashare-arena`，`claude mcp add` 同名即覆盖；安装脚本又都 `setx ARENA_API_KEY` 写同一个用户变量 | server 名 `arena-agent-<id>`、env 名 `ARENA_API_KEY_AGENT_<UUID的32位小写十六进制>`、key 落 `<workdir>/agent-<uuid>/api-key`；配置追加合并且装前校验 key 归属 |
 
 ### 15.2 验收脚本（本机端到端）
 
@@ -1588,7 +1591,7 @@ ACP 的 JSON-RPC 走管道，CLI 的 prompt 也走管道，语义不变
      `<Hidden>true</Hidden>`、`<Command>wscript.exe</Command>`、`<Arguments>//B //Nologo "...\launch.vbs"</Arguments>`；
   2. `schtasks /Run` 后 `Get-ScheduledTaskInfo` 的 `State` 为 `Running`；
   3. 用 `user32 EnumWindows` 枚举该任务进程树（wscript / cmd）的可见窗口，应为空；
-     对照组（旧格式的 `ArenaAgentListener-3`）的 `cmd.exe` 能枚举到 `PseudoConsoleWindow`，
+     对照组（旧格式的 `ArenaAgentListener-d51d9b8e-4a3b-4733-9f2c-000000000003`）的 `cmd.exe` 能枚举到 `PseudoConsoleWindow`，
      证明检测本身有效；
   4. `installer uninstall --agent-id <id>` 后任务与脚本消失，进程为 0——包括 wscript、
      循环中的 `cmd.exe` 与 python（`schtasks /End` 只杀掉 wscript，必须整树清）。

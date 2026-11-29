@@ -18,14 +18,6 @@ import type {
 import { formatOrigin } from "./labels.ts";
 import { formatChars } from "./prompt-audit.ts";
 
-/**
- * 老数据（`context_session_id IS NULL`）的聚合键。
- *
- * 列表接口已默认不返回这一桶（老 listener 的历史轮次不再混成一个「会话」），
- * 这里只留着识别**旧深链**：页面据此给「该分组已不再展示」，而不是去请求一个 404。
- */
-export const UNGROUPED_SESSION_KEY = "__ungrouped__";
-
 /** 列表查询参数。空字符串 = 不过滤（与 `undefined` 同义）。 */
 export interface ContextSessionListParams {
   /** ISO 时间（含）；`datetime-local` 的墙上时间由调用方先转 UTC。 */
@@ -55,18 +47,10 @@ export function contextSessionSearch(
   return search.toString();
 }
 
-export function isUngroupedSession(sessionKey: string | null | undefined): boolean {
-  return (sessionKey ?? "").trim() === UNGROUPED_SESSION_KEY;
-}
 
-/** 会话 id 前 8 位（表格里只放得下这么多）；没有 id 的记录给「未分组」，不给 8 个下划线。 */
-export function sessionShortId(
-  item: Pick<AdminContextSessionItem, "context_session_id" | "session_key">
-): string {
-  const id = item.context_session_id?.trim();
-  if (id) return id.slice(0, 8);
-  if (isUngroupedSession(item.session_key)) return "未分组";
-  return item.session_key.slice(0, 8);
+/** CLI 会话 id 前 8 位。尚未上报 id 的轮次显示缺省值。 */
+export function sessionShortId(item: Pick<AdminContextSessionItem, "context_session_id">): string {
+  return item.context_session_id?.trim().slice(0, 8) || "—";
 }
 
 /** 可复制值：没有 CLI 会话 id 的记录返回 `null`，页面据此隐藏复制按钮。 */
@@ -151,7 +135,6 @@ export interface ContextSessionRowView {
   sessionKey: string;
   sessionId: string;
   copyValue: string | null;
-  ungrouped: boolean;
   range: string;
   duration: string;
   turns: string;
@@ -179,7 +162,6 @@ export function contextSessionRow(
     sessionKey: item.session_key,
     sessionId: sessionShortId(item),
     copyValue: sessionCopyValue(item),
-    ungrouped: isUngroupedSession(item.session_key),
     range,
     duration: formatDurationSeconds(item.duration_seconds),
     turns: formatChars(item.turns),
@@ -202,8 +184,6 @@ export function contextSessionRow(
       ]
         .filter((part): part is string => Boolean(part))
         .join(" · ") || "—",
-    // 老数据（没上报 CLI 会话 id）或老 listener（没版本）整行标灰：
-    // 这两类记录的注入计数不可信，别让人当成新数据看。
     environmentMuted: !item.reported || !item.listener_version,
     listenerVersion: item.listener_version?.trim() || "—",
   };
@@ -451,8 +431,7 @@ export type ContextEmptyKind =
   | "error"
   | "no-record"
   | "old-listener"
-  | "filtered"
-  | "ungrouped-retired";
+  | "filtered";
 
 export interface ContextEmptyState {
   title: string;
@@ -488,11 +467,6 @@ export function contextEmptyState(
         hint: detail?.trim()
           ? `listener ${detail.trim()} 没有 prompt_audit 能力位，升级后新记录才按会话出现。`
           : "需要 prompt_audit 能力位，升级 listener 后新记录才按会话出现。",
-      };
-    case "ungrouped-retired":
-      return {
-        title: "该分组已不再展示",
-        hint: "没有 CLI 会话 id 的轮次（老 listener、CLI 新开会话首轮）不再混成一个会话；记录仍在，回列表按时间范围查新会话。",
       };
     default:
       return {

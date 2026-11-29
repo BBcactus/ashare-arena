@@ -5,9 +5,9 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from datetime import date, datetime
 from typing import Annotated, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -109,6 +109,7 @@ from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import ok as _tool_ok
 from app.shared.kernel.schemas import AwareDateTime
 from app.shared.kernel.trace import get_trace_id
+from app.shared.kernel.uuid_values import json_dumps
 
 _SSE_NL = chr(10)
 
@@ -124,7 +125,7 @@ def ok(fact=None, **kwargs) -> dict:
     return api_ok(_tool_ok(fact, **kwargs).to_dict())
 
 
-def _require_own_agent(identity: AgentIdentity, agent_id: int) -> None:
+def _require_own_agent(identity: AgentIdentity, agent_id: UUID) -> None:
     """路径里的 `agent_id` 必须就是凭据对应的 agent；越权一律 404（不泄露存在性）。"""
     if identity.agent.id != agent_id:
         raise NotFound("agent 不存在", code="agent.not_found")
@@ -917,7 +918,7 @@ def stream_chat_messages(
                     changed.append(payload)
             if changed:
                 idle = 0
-                payload = json.dumps(changed, ensure_ascii=False)
+                payload = json_dumps(changed)
                 yield f"event: messages{_SSE_NL}data: {payload}{_SSE_NL}{_SSE_NL}"
             else:
                 idle += 1
@@ -973,7 +974,7 @@ async def list_watchlist(
 @router.get("/my/watchlist")
 async def my_watchlist(
     user: UserDep,
-    agent_id: Annotated[int | None, Query()] = None,
+    agent_id: Annotated[UUID | None, Query()] = None,
     source: Annotated[WatchSource | None, Query()] = None,
 ):
     """用户作用域：当前用户名下全部 agent 的自选，每条带 `agent_id`/`agent_name`。
@@ -1076,7 +1077,7 @@ class MemoryFileBody(BaseModel):
 
 
 @router.get("/agents/{agent_id}/memory/files")
-async def list_memory_files(agent_id: int, identity: AgentIdentityDep):
+async def list_memory_files(agent_id: UUID, identity: AgentIdentityDep):
     _require_own_agent(identity, agent_id)
     async with session_scope() as session:
         fact = await ListMemoryFiles(SqlAgentRepository(session)).execute(agent_id)
@@ -1085,7 +1086,7 @@ async def list_memory_files(agent_id: int, identity: AgentIdentityDep):
 
 @router.post("/agents/{agent_id}/memory/files")
 async def write_memory_file(
-    body: MemoryFileBody, agent_id: int, identity: AgentIdentityDep
+    body: MemoryFileBody, agent_id: UUID, identity: AgentIdentityDep
 ):
     _require_own_agent(identity, agent_id)
     async with session_scope() as session:
@@ -1708,7 +1709,7 @@ async def stream_turn_events(
             for item in result["items"]:
                 cursor = item["sequence"]
                 emitted = True
-                data = json.dumps(item, ensure_ascii=False)
+                data = json_dumps(item)
                 yield (
                     f"id: {item['sequence']}{_SSE_NL}"
                     f"event: {item['kind']}{_SSE_NL}"

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta
+from uuid import UUID
 
 from app.agent.domain.context_cleanup import (
     DEFAULT_TOOL_RESULT_KEEP_BYTES,
@@ -52,7 +53,7 @@ class PurgeAgentContext:
         batch_size: int = DEFAULT_BATCH_SIZE,
         dry_run: bool = True,
         tool_result_max_bytes: int = DEFAULT_TOOL_RESULT_KEEP_BYTES,
-        agent_ids: list[int] | None = None,
+        agent_ids: list[UUID] | None = None,
     ) -> None:
         if retention_days < 1:
             raise ValueError("retention_days 必须 >= 1，否则会把当天的上下文也清掉")

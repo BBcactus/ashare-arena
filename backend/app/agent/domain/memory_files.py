@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from datetime import datetime
+from uuid import UUID
 
 #: 单文件上限（字节）。超了拒绝并让 agent 拆分，不静默截断。
 MAX_MEMORY_FILE_BYTES = 256 * 1024
@@ -39,7 +40,7 @@ class MemoryFile:
     `size` / `sha256` 由服务端按收到的字节重算，不信任客户端上报。
     """
 
-    agent_id: int
+    agent_id: UUID
     path: str
     content: str
     sha256: str

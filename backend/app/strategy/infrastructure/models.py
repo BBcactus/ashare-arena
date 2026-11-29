@@ -7,10 +7,11 @@
 """
 from __future__ import annotations
 
+import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, Index, Integer, UniqueConstraint, func, text
+from sqlalchemy import Boolean, Index, Integer, UniqueConstraint, Uuid, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -35,8 +36,8 @@ class PlaybookRow(Base):
     template: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     description: Mapped[str | None] = mapped_column(TEXT)
     source: Mapped[str] = mapped_column(TEXT, nullable=False)  # preset / user / agent
-    agent_id: Mapped[int | None] = mapped_column(ID)  # 生成者 agent（来源标记，不再决定归属）
-    user_id: Mapped[int | None] = mapped_column(ID)  # 归属用户：同一用户名下 agent 都可选用
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)  # 生成者 agent（来源标记，不再决定归属）
+    user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)  # 归属用户：同一用户名下 agent 都可选用
     visibility: Mapped[str] = mapped_column(
         TEXT, nullable=False, server_default=text("'private'")
     )  # private / public
@@ -103,8 +104,8 @@ class RoleRow(Base):
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
     source: Mapped[str] = mapped_column(TEXT, nullable=False)  # preset / user / agent
-    agent_id: Mapped[int | None] = mapped_column(ID)  # 创建者 agent（来源标记，不再决定归属）
-    user_id: Mapped[int | None] = mapped_column(ID)  # 归属用户：同一用户名下 agent 都可选用
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)  # 创建者 agent（来源标记，不再决定归属）
+    user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)  # 归属用户：同一用户名下 agent 都可选用
     visibility: Mapped[str] = mapped_column(
         TEXT, nullable=False, server_default=text("'private'")
     )  # private / public

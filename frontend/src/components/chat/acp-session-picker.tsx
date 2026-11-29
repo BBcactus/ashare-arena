@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { useAcpSessions } from "@/lib/agent-queries";
 import { formatSessionTokens } from "@/lib/chat-commands";
 import { formatBeijingTime } from "@/lib/time";
@@ -32,7 +33,7 @@ export function AcpSessionPicker({
   onPick,
   picking = false,
 }: {
-  agentId: number;
+  agentId: AgentId;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onPick: (sessionId: string) => void;

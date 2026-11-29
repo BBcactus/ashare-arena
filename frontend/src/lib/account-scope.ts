@@ -1,3 +1,4 @@
+import type { AccountId, AgentId } from "@/lib/identity-ids";
 /**
  * 账户详情页的交易数据作用域（账户 + 该账户绑定的 agent）。
  *
@@ -13,12 +14,12 @@
  * 返回的是**另一个账户**的数据，比报错更危险。
  */
 export interface TradeScope {
-  accountId: number;
-  agentId: number;
+  accountId: AccountId;
+  agentId: AgentId;
 }
 
 export function accountTradeScope(
-  account: { account_id: number; bound_agent_id: number | null } | null | undefined
+  account: { account_id: AccountId; bound_agent_id: AgentId | null } | null | undefined
 ): TradeScope | null {
   if (!account || account.bound_agent_id === null) return null;
   return { accountId: account.account_id, agentId: account.bound_agent_id };

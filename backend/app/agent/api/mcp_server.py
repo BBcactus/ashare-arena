@@ -21,8 +21,10 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date
 from typing import Annotated, Any, Literal
+from uuid import UUID
 
 import httpx
+from fastapi.encoders import jsonable_encoder
 from mcp.server.mcpserver import Context, MCPServer
 from pydantic import Field
 
@@ -34,6 +36,7 @@ from app.agent.api.mcp_arguments import (
 )
 from app.agent.domain.tool_capabilities import visible_tool_names
 from app.core.config import settings
+from app.shared.kernel.uuid_values import optional_uuid
 
 BASE_URL = (
     os.environ.get("ARENA_BASE_URL")
@@ -50,7 +53,7 @@ _CTX_KEY: ContextVar[str | None] = ContextVar("arena_api_key", default=None)
 _CTX_SESSION: ContextVar[str | None] = ContextVar("arena_session", default=None)
 _CTX_BASE: ContextVar[str | None] = ContextVar("arena_base_url", default=None)
 #: 产出工具要拼 `/agents/{agent_id}/outputs`；每轮第一次从 `agent/me` 拿，之后复用。
-_CTX_AGENT_ID: ContextVar[int | None] = ContextVar("arena_agent_id", default=None)
+_CTX_AGENT_ID: ContextVar[UUID | None] = ContextVar("arena_agent_id", default=None)
 
 #: 交易日参数：省略 = 最近交易日；各工具的描述里写清自己的时点口径。
 TradeDate = Annotated[date | None, Field(description="交易日 YYYY-MM-DD；省略=最近交易日")]
@@ -285,6 +288,8 @@ async def _request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
     if session:
         headers["x-arena-session"] = session
     base_url = _base_url()
+    if "json" in kwargs:
+        kwargs["json"] = jsonable_encoder(kwargs["json"])
     try:
         async with httpx.AsyncClient(base_url=base_url, timeout=HTTP_TIMEOUT) as client:
             response = await client.request(method, path, headers=headers, **kwargs)
@@ -323,7 +328,7 @@ def _gap(exc: Exception) -> dict[str, Any]:
     return {"fact": None, "gap": str(exc), "evidence": "MCP → REST", "as_of": None}
 
 
-async def _my_agent_id() -> int:
+async def _my_agent_id() -> UUID:
     """当前 apikey 对应的 agent id（产出工具的 REST 路径带 `{agent_id}`）。
 
     MCP 工具的参数里没有 agent_id（也不该让 agent 自己报），只能从 `agent/me` 取；
@@ -334,14 +339,14 @@ async def _my_agent_id() -> int:
         return cached
     payload = await _request("GET", "/api/v1/agent/me")
     fact = payload.get("fact")
-    agent_id = fact.get("agent_id") if isinstance(fact, dict) else None
-    if not isinstance(agent_id, int):
+    agent_id = optional_uuid(fact.get("agent_id")) if isinstance(fact, dict) else None
+    if agent_id is None:
         raise ArenaError("拿不到当前 agent_id（agent/me 没有该字段）", code="agent.not_found")
     _CTX_AGENT_ID.set(agent_id)
     return agent_id
 
 
-def _account_params(account_id: int | None) -> dict[str, int] | None:
+def _account_params(account_id: UUID | None) -> dict[str, UUID] | None:
     """多账户维度（item 159）：不传就**不塞这个参数**，让后端走默认户。
 
     FastAPI 会把 `?account_id=None` 当字符串校验失败（422），所以 None 必须省掉，
@@ -352,8 +357,8 @@ def _account_params(account_id: int | None) -> dict[str, int] | None:
 
 #: 账户类工具共用的 account_id 参数说明（口径统一，别每个工具各写一套）。
 AccountId = Annotated[
-    int | None,
-    Field(description="账户 id；不传列全部户（个人户优先）。先用 account_query 看有哪些户", ge=1),
+    UUID | None,
+    Field(description="账户 id；不传列全部户（个人户优先）。先用 account_query 看有哪些户"),
 ]
 
 
@@ -1847,7 +1852,7 @@ async def event_list(
     "task.self_assign=不能派给自己。任务通知只叫醒对方，不给对方任何额外权限。"
 )
 async def task_assign(
-    to_agent_id: Annotated[int, Field(description="目标 agent id（整数）", gt=0)],
+    to_agent_id: Annotated[UUID, Field(description="目标 agent UUID")],
     title: Annotated[str, Field(description="一句话说清要做什么", min_length=1, max_length=120)],
     brief: Annotated[str, Field(description="具体要求/验收标准", max_length=2000)] = "",
     parent_task_id: Annotated[

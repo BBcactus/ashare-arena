@@ -12,6 +12,7 @@ from pathlib import Path
 
 from app.agent.listener.daemon import Listener, ListenerConfig
 from app.agent.listener.skill_sync import SkillSyncer
+from tests.listener_uuid_fixtures import AGENT_7
 from tests.test_skill_sync import V1, V2, FakeClient, make_zip, payload_for
 
 
@@ -28,7 +29,7 @@ def make_listener(tmp_path: Path, client, *, enabled: bool = True) -> Listener:
     config = ListenerConfig(
         base_url="http://127.0.0.1:8700",
         api_key="test-key",
-        agent_id=7,
+        agent_id=AGENT_7,
         cli="echo",
         workdir=tmp_path,
         skills_dir=tmp_path / "skills",

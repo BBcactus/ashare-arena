@@ -18,6 +18,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
+from uuid import UUID
 
 from app.shared.audit.records import AuditRecord
 from app.shared.events.application.publish import PublishEvent
@@ -137,7 +138,7 @@ class ListAdminEvents:
         *,
         types: Sequence[str] | None = None,
         severities: Sequence[int] | None = None,
-        agent_id: int | None = None,
+        agent_id: UUID | None = None,
         trace_id: str | None = None,
         dedupe_key: str | None = None,
         since: datetime | None = None,
@@ -614,7 +615,7 @@ class GetSubscription:
     store: AdminEventStorePort
     directory: AgentDirectoryPort
 
-    async def execute(self, *, agent_id: int) -> dict[str, Any]:
+    async def execute(self, *, agent_id: UUID) -> dict[str, Any]:
         policies = await self.store.list_policies(agent_ids=[agent_id])
         policy = policies[0] if policies else None
         if policy is None:

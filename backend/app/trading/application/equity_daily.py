@@ -22,6 +22,7 @@ import logging
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
+from uuid import UUID
 
 from app.marketdata.domain.trading_days import is_trading_day, previous_trading_day
 from app.shared.kernel.time import now_cn, trade_date_of
@@ -99,7 +100,7 @@ class SnapshotDailyEquity:
 
     async def _positions_by_account(
         self, accounts: list[Account]
-    ) -> tuple[dict[int, list[Position]], set[int]]:
+    ) -> tuple[dict[UUID, list[Position]], set[UUID]]:
         """批量取持仓；返回 (账户→持仓, 读失败的账户 id)。CancelledError 照旧上抛。"""
         held: dict[int, list[Position]] = {}
         failed: set[int] = set()

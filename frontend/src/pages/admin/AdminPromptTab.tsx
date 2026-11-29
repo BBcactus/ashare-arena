@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 /**
  * Agent 详情 · Prompt 审计 tab（item 222）。
@@ -181,7 +182,7 @@ function Meta({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-export function PromptTab({ agentId }: { agentId: number }) {
+export function PromptTab({ agentId }: { agentId: AgentId }) {
   const me = useQuery(adminMeQueryOptions);
   const canRead = canReadPrompts(
     me.data?.permissions,
@@ -485,7 +486,7 @@ function PromptDetailPane({
   agentId,
   promptId,
 }: {
-  agentId: number;
+  agentId: AgentId;
   promptId: number | null;
 }) {
   const detail = useQuery({

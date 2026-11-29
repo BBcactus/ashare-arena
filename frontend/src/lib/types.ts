@@ -1,3 +1,4 @@
+import type { AccountId, PrincipalId } from "@/lib/identity-ids";
 /** 后端统一分页元数据（`fact.pagination`）。 */
 export interface PaginationMeta {
   page: number;
@@ -390,8 +391,8 @@ export type OrderStatus =
 
 /** 资金账户（金额均为字符串 Decimal）。 */
 export interface TradingAccount {
-  id: number;
-  principal_id: number;
+  id: AccountId;
+  principal_id: PrincipalId;
   currency: string;
   initial_capital: string;
   cash: string;
@@ -425,7 +426,7 @@ export interface PositionItem {
 
 export interface OrderItem {
   id: number;
-  account_id: number;
+  account_id: AccountId;
   code: string;
   side: OrderSide;
   price: string;

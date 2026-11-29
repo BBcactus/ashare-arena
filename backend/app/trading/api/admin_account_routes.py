@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
@@ -44,7 +45,7 @@ _AgentReadDep = Annotated[AdminPrincipal, Depends(require_admin("agent:agent:rea
 
 
 class AdminCreateAccountBody(BaseModel):
-    principal_id: int = Field(..., ge=1)
+    principal_id: UUID = Field(...)
     name: str = Field("", max_length=32)
     initial_capital: float = Field(1_000_000.0, gt=0, le=1_000_000_000)
     role_name: str | None = Field(
@@ -69,7 +70,7 @@ class AdminAccountRulesBody(BaseModel):
 
 
 class AdminBindBody(BaseModel):
-    agent_id: int = Field(..., ge=1)
+    agent_id: UUID = Field(...)
     is_default: bool = False
 
 
@@ -97,7 +98,7 @@ async def admin_principals(admin: _AdminDep):
 async def admin_accounts(
     request: Request,
     admin: _AdminDep,
-    principal_id: int | None = Query(None, ge=1),
+    principal_id: UUID | None = None,
     include_archived: bool = Query(True),
 ):
     container = _container(request)
@@ -154,7 +155,7 @@ async def admin_create_account(request: Request, body: AdminCreateAccountBody, a
 
 @router.patch("/accounts/{account_id}")
 async def admin_rename_account(
-    request: Request, account_id: int, body: AdminRenameAccountBody, admin: _AdminWriteDep
+    request: Request, account_id: UUID, body: AdminRenameAccountBody, admin: _AdminWriteDep
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -179,7 +180,7 @@ async def admin_rename_account(
 @router.patch("/accounts/{account_id}/rules")
 async def admin_update_account_rules(
     request: Request,
-    account_id: int,
+    account_id: UUID,
     body: AdminAccountRulesBody,
     admin: _AdminWriteDep,
 ):
@@ -227,7 +228,7 @@ async def admin_update_account_rules(
 
 
 @router.post("/accounts/{account_id}/archive")
-async def admin_archive_account(request: Request, account_id: int, admin: _AdminWriteDep):
+async def admin_archive_account(request: Request, account_id: UUID, admin: _AdminWriteDep):
     container = _container(request)
     async with container.repo_scope() as repo:
         account = await ArchiveAccount(repo).execute(account_id=account_id)
@@ -247,7 +248,7 @@ async def admin_archive_account(request: Request, account_id: int, admin: _Admin
 
 
 @router.post("/accounts/{account_id}/unarchive")
-async def admin_unarchive_account(request: Request, account_id: int, admin: _AdminWriteDep):
+async def admin_unarchive_account(request: Request, account_id: UUID, admin: _AdminWriteDep):
     container = _container(request)
     async with container.repo_scope() as repo:
         account = await RestoreAccount(repo).execute(account_id=account_id)
@@ -267,7 +268,7 @@ async def admin_unarchive_account(request: Request, account_id: int, admin: _Adm
 
 
 @router.delete("/accounts/{account_id}")
-async def admin_delete_account(request: Request, account_id: int, admin: _AdminWriteDep):
+async def admin_delete_account(request: Request, account_id: UUID, admin: _AdminWriteDep):
     container = _container(request)
     async with container.repo_scope() as repo:
         counts = await DeleteAccount(repo).execute(account_id=account_id)
@@ -289,7 +290,7 @@ async def admin_delete_account(request: Request, account_id: int, admin: _AdminW
 
 @router.post("/accounts/{account_id}/bind")
 async def admin_bind_account(
-    request: Request, account_id: int, body: AdminBindBody, admin: _AdminWriteDep
+    request: Request, account_id: UUID, body: AdminBindBody, admin: _AdminWriteDep
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -327,7 +328,7 @@ async def admin_bind_account(
 
 @router.delete("/accounts/{account_id}/bind")
 async def admin_unbind_account(
-    request: Request, account_id: int, agent_id: int, admin: _AdminWriteDep
+    request: Request, account_id: UUID, agent_id: UUID, admin: _AdminWriteDep
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -383,7 +384,7 @@ async def admin_list_capital(
 @router.post("/capital/{principal_id}/grant")
 async def admin_grant_capital(
     request: Request,
-    principal_id: int,
+    principal_id: UUID,
     body: AdminGrantCapitalBody,
     admin: _AdminWriteDep,
 ):

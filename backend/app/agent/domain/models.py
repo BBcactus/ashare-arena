@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
+from uuid import UUID
 
 from app.shared.kernel.time import to_beijing_iso
 
@@ -68,7 +69,7 @@ MAX_NOTE_CHARS = 2000
 class Desk:
     """当前立场。唤醒时第一眼读它，判断结束写回它。"""
 
-    agent_id: int
+    agent_id: UUID
     thesis: str
     watchlist: list[str]
     open_questions: list[str]
@@ -80,7 +81,7 @@ class Desk:
 @dataclass(frozen=True, slots=True)
 class AgendaItem:
     id: int
-    agent_id: int
+    agent_id: UUID
     kind: AgendaKind
     question: str
     due_at: datetime
@@ -96,7 +97,7 @@ class AgendaItem:
 @dataclass(frozen=True, slots=True)
 class Note:
     id: int
-    agent_id: int
+    agent_id: UUID
     subject: str
     claim: str
     evidence: str
@@ -108,7 +109,7 @@ class Note:
 @dataclass(frozen=True, slots=True)
 class Plan:
     plan_id: str
-    agent_id: int
+    agent_id: UUID
     thesis: str
     evidence: str
     triggers: dict
@@ -174,7 +175,7 @@ class ChatMessage:
     """对话记录（append-only）：谁说的、说了什么、贯穿哪条 trace。"""
 
     id: int
-    agent_id: int
+    agent_id: UUID
     role: ChatRole
     content: str
     trace_id: str | None = None
@@ -251,7 +252,7 @@ class AgentConversation:
     """一个 agent 的对话容器，持有事件序号水位。"""
 
     id: int
-    agent_id: int
+    agent_id: UUID
     title: str = ""
     last_sequence: int = 0
     #: `{cli_name: session_id}`——下一轮 `--resume` 用（`docs/agent-chat-latency.md` 优化项 C）
@@ -286,7 +287,7 @@ class WatchItem:
     """
 
     id: int
-    agent_id: int
+    agent_id: UUID
     code: str
     name: str
     source: WatchSource
@@ -371,10 +372,10 @@ class ChatRoom:
     """群聊房间（`docs/agent-lifecycle.md` §7.5）：owner 建，成员只放自己的 agent。"""
 
     id: int
-    owner_user_id: int
+    owner_user_id: UUID
     name: str
     kind: str = "group"
-    agent_ids: list[int] = field(default_factory=list)
+    agent_ids: list[UUID] = field(default_factory=list)
     #: 回复模式：`mention`（只有 @ 唤醒，默认）/ `digest`（免 @，按窗口合并成 room.digest）
     reply_mode: str = REPLY_MODE_MENTION
     #: digest 档位窗口（秒）：只有 `reply_mode=digest` 时有意义，切回 mention 也保留
@@ -423,7 +424,7 @@ class ReplySnapshot:
 
     id: int
     sender: RoomSender
-    sender_id: int
+    sender_id: UUID | None
     sender_name: str
     content: str
     recalled: bool = False
@@ -500,7 +501,7 @@ class RoomMessage:
     id: int
     room_id: int
     sender: RoomSender
-    sender_id: int
+    sender_id: UUID | None
     content: str
     batch_id: str | None = None
     meta: dict = field(default_factory=dict)
@@ -509,7 +510,7 @@ class RoomMessage:
     reply_to_id: int | None = None
     reply_to: ReplySnapshot | None = None
     #: 服务端解析出的被 @ 的 agent（便于回放与前端高亮）
-    mentions: list[int] = field(default_factory=list)
+    mentions: list[UUID] = field(default_factory=list)
     #: 撤回时间（内容保留做审计）
     recalled_at: datetime | None = None
     #: 谁撤的：`human:<user_id>` / `agent:<agent_id>`；不对外暴露，避免群聊里泄露是谁动的手
@@ -549,9 +550,9 @@ class RecallActor:
     撤回是**纠错**不是下单：不受 held 权限限制（held 的 agent 一样能撤自己 2 分钟内的消息）。
     """
 
-    user_id: int | None = None
-    agent_id: int | None = None
-    owned_agent_ids: frozenset[int] = frozenset()
+    user_id: UUID | None = None
+    agent_id: UUID | None = None
+    owned_agent_ids: frozenset[UUID] = frozenset()
 
     @property
     def is_human(self) -> bool:
@@ -564,7 +565,7 @@ class RecallActor:
             return f"human:{self.user_id}"
         return f"agent:{self.agent_id}"
 
-    def may_recall_agent_message(self, agent_id: int) -> bool:
+    def may_recall_agent_message(self, agent_id: UUID) -> bool:
         """agent 发的消息：agent 身份只能撤自己的，人只能撤自己名下 agent 的。"""
         if self.is_human:
             return agent_id in self.owned_agent_ids
@@ -640,8 +641,8 @@ class AgentTask:
     """
 
     id: int
-    from_agent_id: int
-    to_agent_id: int
+    from_agent_id: UUID
+    to_agent_id: UUID
     title: str
     brief: str
     status: AgentTaskStatus

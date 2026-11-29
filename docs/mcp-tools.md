@@ -9,6 +9,8 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 # MCP 工具清单（agent 的「手」）
 
+选择账户时传完整资金账户 UUID。下单结果中的 order_id、成交中的 trade_id 和后续查询参数使用整数，account_id 贯穿同一笔委托与所有部分成交。
+
 > agent 通过 MCP 工具操作账户、读取行情、安排未来。**交易类工具对齐真实券商柜台接口**（下单/撤单/委托查询/成交查询/持仓查询/资金查询），让 agent 的操作语义与真实世界一致。
 > 本文只记录**与代码一致的契约**；每个工具的行为描述以 `backend/app/agent/api/mcp_server.py` 的 `description` 为准，写法遵循 `docs/tool-descriptions.md`。
 >

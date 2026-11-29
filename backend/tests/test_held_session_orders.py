@@ -24,6 +24,7 @@ from app.trading.application.session_window import (
     CODE_HELD_SESSION_FORBIDDEN,
 )
 from app.trading.domain.mandate import CODE_DAILY_LOSS
+from tests.identity_fixtures import account_uuid
 from tests.test_trading_order_flow import FakeMarket, _quote, _settings, _setup
 
 TODAY = date(2026, 11, 19)  # 周四，非节假日
@@ -150,7 +151,7 @@ async def test_cancel_is_never_blocked_by_session_or_time(hh: int, mm: int) -> N
 async def test_daily_loss_gate_applies_to_held_too() -> None:
     """两道闸并列：过了时段闸与 N 闸，mandate 日亏熔断照样拦住 held 并置位熔断。"""
     repo, _ = _setup(cash="96000.00")
-    account = repo.accounts[1]
+    account = repo.accounts[account_uuid(1)]
     account.day_start_equity = Decimal("100000.00")
     account.day_start_date = TODAY
 

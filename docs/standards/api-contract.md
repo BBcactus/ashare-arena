@@ -9,6 +9,8 @@ code_anchor: [backend/app/marketdata/api/routes.py, backend/app/analysis/api/rou
 
 # 前后端接口契约
 
+用户 ID、agent ID、principal ID、资金账户 ID 的数据库类型为 uuid，API 类型为 string(format=uuid)。前端请求直接传完整字符串。订单、成交、房间和事件游标继续用 number。测试为账号、主体和 agent 分别建立不同的 UUID。
+
 > 本页是「同一个东西在 DB / API / 前端各叫什么」的**唯一对照表**。
 > 全量字段以 `docs/data-model.md` 为准；本页只记**差异**与**规范**。
 
@@ -138,10 +140,10 @@ TradeDateParam = Annotated[date | None, Depends(resolve_trade_date)]
 
 | 概念 | 参数名 | 类型 | 说明 |
 |---|---|---|---|
-| 交易账户 | `account_id` | `int` | `user_account.id`。**不是** `capital_account.id` |
-| Agent | `agent_id` | `int` | `agent.id` |
-| 管理员 | `admin_id` | `int` | `admin_user.id` |
-| 用户 | `user_id` / `recipient_user_id` | `int` | `principal.id`。列表筛选用 `recipient_user_id`（`notification/api/admin/routes.py`） |
+| 交易账户 | `account_id` | `UUID` | `capital_account.id` |
+| Agent | `agent_id` | `UUID` | `agent.id` |
+| 管理员 | `admin_id` | `UUID` | `admin_user.id` |
+| 用户 | `user_id` / `recipient_user_id` | `UUID` | `user_account.id` |
 | 证券代码 | `code` | `str` | **6 位字符串**，`"000001"`。永远不当数字 |
 | 指数代码 | `index` | `str` | `"sh000001"` |
 | 赛事 | `contest_id` | `int` | — |
@@ -150,7 +152,7 @@ TradeDateParam = Annotated[date | None, Depends(resolve_trade_date)]
 | 会话 | `room_id` / `session_id` | `int` / `str` | `session_id` 是字符串 |
 | trace | `trace_id` | `str` | 32 位十六进制 |
 
-**规范**：主键参数一律 `<实体单数>_id`；路径参数用同名（`@router.get("/agents/{agent_id}")` → `agent_id: int`）。**禁止** `id`、`aid`、`agentId`（camelCase 只允许出现在前端本地变量，不能出现在 wire 上）。
+**规范**：主键参数一律 `<实体单数>_id`；路径参数用同名（`@router.get("/agents/{agent_id}")` → `agent_id: UUID`）。**禁止** `id`、`aid`、`agentId`（camelCase 只允许出现在前端本地变量，不能出现在 wire 上）。
 
 **已知例外（审计 `A4` / `A5`，历史遗留，不要求本片修）**：
 
@@ -223,8 +225,8 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 
 | DB 列 | API 字段 | TS 类型 | 备注 |
 |---|---|---|---|
-| `id` | `agent_id` | `number` | **改名**，在 `_agent_payload` 里（`backend/app/agent/api/admin_agent_routes.py:263`、`backend/app/identity/application/users.py:188`） |
-| `principal_id` | `agent_id`（`/agent/me` 上下文） | `number` | 同一列在不同端点有不同名，见 §8 |
+| `id` | `agent_id` | `string` | **改名**，在 `_agent_payload` 里（`backend/app/agent/api/admin_agent_routes.py:263`、`backend/app/identity/application/users.py:188`） |
+| `principal_id` | `principal_id` | `string` | 该 agent 的鉴权主体 UUID |
 | `max_position_pct` | `max_position_pct` | `string` | **比例**，Decimal→字符串 |
 | `max_gross_pct` | `max_gross_pct` | `string` | 比例 |
 | `max_daily_loss_pct` | `max_daily_loss_pct` | `string` | 比例 |
@@ -235,19 +237,13 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 | `deleted_at` | `deleted_at` | `string \| null` | 软删除，配合 `include_deleted` |
 | `memory_namespace` | `memory_namespace` | `string` | 内部用，前端不显示 |
 
-### 3.2 account（`user_account`）
+### 3.2 用户与资金账户
 
-| DB 列 | API 字段 | TS 类型 | 备注 |
+| DB 列 | API 字段 | TS 类型 | 语义 |
 |---|---|---|---|
-| `user_account.id` | `account_id` | `number` | 交易账户主键 |
-| `user_account.id` | `account.id`（嵌套对象） | `number` | 同一实体在 `/my/accounts` 里是对象 |
-| `username` | `username` | `string` | — |
-| `display_name` | `display_name` | `string` | 展示名 |
-| `password_hash` | **不出现** | — | 永不出 wire |
-| `status` | `status` | `string` | `active`/`suspended`/`archived` |
-| `last_login_at` | `last_login_at` | `string \| null` | ISO `+08:00` |
-
-**注意**：`capital_account`（`capital_account` 表）是**资金账户**，与 `user_account`（登录账户）不是一回事。API 里 `account_id` 指 `user_account.id`。资金账户在 `/my/capital` 下，没有独立 id 参数。
+| `capital_account.id` | `account_id` | `string` | 交易资金账户 UUID |
+| `user_account.id` | `user_id` | `string` | 登录账号 UUID |
+| `capital_account.principal_id` | `principal_id` | `string` | 账户归属主体 UUID |
 
 ### 3.3 position（`oms_position`）
 
@@ -268,7 +264,7 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 | DB 列 | API 字段 | TS 类型 | 备注 |
 |---|---|---|---|
 | `id` | `order_id` | `number` | — |
-| `agent_id` | `agent_id` | `number \| null` | 手工单为 `null` |
+| `agent_id` | `agent_id` | `string \| null` | 手工单为 `null` |
 | `side` | `side` | `string` | **`buy`/`sell`**，不是 `B`/`S` |
 | `price` | `price` | `string` | 限价，Decimal→字符串 |
 | `qty` | `qty` | `number` | 股 |
@@ -343,7 +339,7 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 | `style` / `horizon` | 同名 | `string \| null` | — |
 | `shared` | `shared` | `boolean` | 兼容列，与 `visibility` 同步（`public` ⇔ `true`） |
 | `source` | `source` | `string` | `preset`/`user`/`agent`（来源标记，不决定归属） |
-| `user_id` | `user_id` | `number \| null` | 创建者用户；NULL=预设或历史公共行 |
+| `user_id` | `user_id` | `string \| null` | 创建者用户；NULL=预设或历史公共行 |
 | `visibility` | `visibility` | `"private" \| "public"` | 默认 private |
 | — | `can_edit` | `boolean` | 后端按 `user_id` 算好，前端不自己猜归属 |
 
@@ -354,7 +350,7 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 | `key` | `key` | `string` | **字符串主键**，路径参数用它 |
 | `version` | `version` | `number` | 打法版本 |
 | `template` | `template` | `Record<string, unknown>` | JSONB；列表项不带它，详情才带 |
-| `user_id` | `user_id` | `number \| null` | 创建者用户；NULL=预设或历史公共行 |
+| `user_id` | `user_id` | `string \| null` | 创建者用户；NULL=预设或历史公共行 |
 | `visibility` | `visibility` | `"private" \| "public"` | 默认 private |
 | — | `can_edit` | `boolean` | 与角色同口径 |
 
@@ -416,7 +412,7 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 
 | DB 列 | API 字段 | TS 类型 | 备注 |
 |---|---|---|---|
-| `recipient_user_id` | `recipient_user_id` | `number` | 接收人（`principal.id`） |
+| `recipient_user_id` | `recipient_user_id` | `string` | 接收人（`user_account.id`） |
 | `kind` | `kind` | `string` | 见 `NOTIFICATION_KIND_LABELS` |
 | `severity` | `severity` | `number` | **1–4 整数**，不是字符串 |
 | `channel` | `channel` | `string` | `inbox`/`push`/… |

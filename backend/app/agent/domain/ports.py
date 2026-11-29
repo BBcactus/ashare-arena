@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Protocol
+from uuid import UUID
 
 from app.agent.domain.calendar import CalendarEntry, DayStats, EquityPoint
 from app.agent.domain.memory_files import MemoryFile
@@ -43,12 +44,12 @@ from app.agent.domain.watch import WatchQuote, WatchSubject
 class AgentRepositoryPort(Protocol):
     # -- desk -------------------------------------------------------------
 
-    async def get_desk(self, agent_id: int) -> Desk | None: ...
+    async def get_desk(self, agent_id: UUID) -> Desk | None: ...
 
     async def upsert_desk(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         thesis: str | None = None,
         watchlist: list[str] | None = None,
         open_questions: list[str] | None = None,
@@ -61,7 +62,7 @@ class AgentRepositoryPort(Protocol):
     async def create_agenda(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         kind: AgendaKind | str,
         question: str,
         due_at: datetime,
@@ -75,16 +76,16 @@ class AgentRepositoryPort(Protocol):
     async def list_agenda(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         status: AgendaStatus | str | None = None,
         limit: int = 50,
     ) -> list[AgendaItem]: ...
 
     async def count_agenda(
-        self, *, agent_id: int, status: AgendaStatus | str | None = None
+        self, *, agent_id: UUID, status: AgendaStatus | str | None = None
     ) -> int: ...
 
-    async def count_pending_agenda(self, agent_id: int) -> int: ...
+    async def count_pending_agenda(self, agent_id: UUID) -> int: ...
 
     async def update_agenda(
         self,
@@ -103,7 +104,7 @@ class AgentRepositoryPort(Protocol):
     async def create_note(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         subject: str,
         claim: str,
         evidence: str,
@@ -114,16 +115,16 @@ class AgentRepositoryPort(Protocol):
     async def get_note(self, note_id: int) -> Note | None: ...
 
     async def list_notes(
-        self, *, agent_id: int, subject: str | None = None, limit: int = 50
+        self, *, agent_id: UUID, subject: str | None = None, limit: int = 50
     ) -> list[Note]: ...
 
     async def page_notes(
-        self, agent_id: int, *, offset: int, limit: int
+        self, agent_id: UUID, *, offset: int, limit: int
     ) -> tuple[list[Note], int]:
         """`(当前页, 全量条数)`——前端「日记」分页要真 total，不做窗口内自欺。"""
         ...
 
-    async def count_notes(self, agent_id: int) -> int: ...
+    async def count_notes(self, agent_id: UUID) -> int: ...
 
     # -- plan -------------------------------------------------------------
 
@@ -131,7 +132,7 @@ class AgentRepositoryPort(Protocol):
         self,
         *,
         plan_id: str,
-        agent_id: int,
+        agent_id: UUID,
         thesis: str,
         evidence: str,
         triggers: dict,
@@ -147,7 +148,7 @@ class AgentRepositoryPort(Protocol):
     async def list_plans(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         status: PlanStatus | str | None = None,
         limit: int = 50,
     ) -> list[Plan]: ...
@@ -162,12 +163,12 @@ class AgentRepositoryPort(Protocol):
 
     # -- memory files（本地文件的服务端快照，docs/agent-memory.md §3）---------
 
-    async def list_memory_files(self, agent_id: int) -> list[MemoryFile]: ...
+    async def list_memory_files(self, agent_id: UUID) -> list[MemoryFile]: ...
 
-    async def get_memory_file(self, agent_id: int, path: str) -> MemoryFile | None: ...
+    async def get_memory_file(self, agent_id: UUID, path: str) -> MemoryFile | None: ...
 
     async def memory_files_size(
-        self, agent_id: int, *, exclude_path: str | None = None
+        self, agent_id: UUID, *, exclude_path: str | None = None
     ) -> int:
         """该 agent 记忆快照的字节总量（`exclude_path` 用于「覆盖写」时先减掉旧版）。"""
         ...
@@ -175,7 +176,7 @@ class AgentRepositoryPort(Protocol):
     async def write_memory_file(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         path: str,
         content: str,
         sha256: str,
@@ -194,21 +195,21 @@ class AgentRepositoryPort(Protocol):
     async def list_outputs(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         kind: str | None = None,
         since: datetime | None = None,
         q: str | None = None,
         limit: int = 50,
     ) -> list[AgentOutput]: ...
 
-    async def get_output(self, *, agent_id: int, ref: str) -> AgentOutput | None:
+    async def get_output(self, *, agent_id: UUID, ref: str) -> AgentOutput | None:
         """`ref` 是纯数字按 `id` 取，否则按 `slug` 取（都要限定 `agent_id`）。"""
         ...
 
     async def write_output(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         kind: str,
         title: str,
         slug: str,
@@ -234,7 +235,7 @@ class AgentRepositoryPort(Protocol):
         """大正文落盘后回填相对路径（与写入同一事务）。"""
         ...
 
-    async def delete_output(self, *, agent_id: int, slug: str) -> bool:
+    async def delete_output(self, *, agent_id: UUID, slug: str) -> bool:
         """软删除；返回是否真的删掉了（幂等：已删/不存在返回 False）。"""
         ...
 
@@ -243,7 +244,7 @@ class AgentRepositoryPort(Protocol):
     async def create_chat_message(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         role: ChatRole | str,
         content: str,
         trace_id: str | None = None,
@@ -255,7 +256,7 @@ class AgentRepositoryPort(Protocol):
     async def ensure_chat_message(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         role: ChatRole | str,
         content: str,
         batch_id: str | None = None,
@@ -269,18 +270,18 @@ class AgentRepositoryPort(Protocol):
     async def list_chat_messages(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         after_id: int | None = None,
         before_id: int | None = None,
         limit: int = 50,
     ) -> list[ChatMessage]: ...
 
-    async def user_text_for_batch(self, *, agent_id: int, batch_id: str) -> str:
+    async def user_text_for_batch(self, *, agent_id: UUID, batch_id: str) -> str:
         """该 batch 里用户的第一条消息正文（`/resume` 历史摘要用，不做全表扫）。"""
         ...
 
     async def list_pending_directives(
-        self, *, agent_id: int, after_id: int | None = None, limit: int = 50
+        self, *, agent_id: UUID, after_id: int | None = None, limit: int = 50
     ) -> list[ChatMessage]:
         """还没被处理的用户指令：同 `batch_id` 尚无 agent 回复。
 
@@ -290,7 +291,7 @@ class AgentRepositoryPort(Protocol):
         """
         ...
 
-    async def latest_running_turn(self, agent_id: int) -> ActiveTurn | None:
+    async def latest_running_turn(self, agent_id: UUID) -> ActiveTurn | None:
         """该 agent 当前正在跑的一轮（`run_record.state=running` 里最近的一条）。
 
         只读投影：`run.id` 用来派生规则唤醒的 batch（`turn-run-{run_id}`），
@@ -301,19 +302,19 @@ class AgentRepositoryPort(Protocol):
     # -- DM 已读游标（单聊未读数，`docs/chat-ui.md` §2.2）-------------------
 
     async def latest_chat_messages(
-        self, *, agent_ids: list[int]
+        self, *, agent_ids: list[UUID]
     ) -> dict[int, ChatMessage]:
         """每个 agent 的最后一条消息（一条 `DISTINCT ON` 查完，不做 N+1）。"""
         ...
 
     async def unread_dm_counts(
-        self, *, principal_id: int, agent_ids: list[int]
+        self, *, principal_id: UUID, agent_ids: list[UUID]
     ) -> dict[int, int]:
         """每个 agent 的未读条数：`role='agent'` 且 `id > 已读游标`（无游标视为 0）。"""
         ...
 
     async def set_dm_read_cursor(
-        self, *, principal_id: int, agent_id: int, last_read_id: int
+        self, *, principal_id: UUID, agent_id: UUID, last_read_id: int
     ) -> int:
         """推进 DM 已读游标（只前进不后退），返回落库后的游标。"""
         ...
@@ -348,7 +349,7 @@ class AgentRepositoryPort(Protocol):
     async def create_watch_item(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         code: str,
         name: str = "",
         source: WatchSource | str = WatchSource.USER,
@@ -362,7 +363,7 @@ class AgentRepositoryPort(Protocol):
     ) -> WatchItem: ...
 
     async def list_watch_items(
-        self, *, agent_id: int, source: WatchSource | str | None = None
+        self, *, agent_id: UUID, source: WatchSource | str | None = None
     ) -> list[WatchItem]: ...
 
     async def list_all_watch_items(
@@ -375,15 +376,15 @@ class AgentRepositoryPort(Protocol):
         ...
 
     async def get_watch_item(
-        self, *, agent_id: int, code: str, source: WatchSource | str
+        self, *, agent_id: UUID, code: str, source: WatchSource | str
     ) -> WatchItem | None: ...
 
     async def delete_watch_item(
-        self, *, agent_id: int, code: str, source: WatchSource | str | None = None
+        self, *, agent_id: UUID, code: str, source: WatchSource | str | None = None
     ) -> int: ...
 
     async def count_watch_items(
-        self, *, agent_id: int, source: WatchSource | str | None = None
+        self, *, agent_id: UUID, source: WatchSource | str | None = None
     ) -> int: ...
 
     async def mark_watch_fired(self, watch_item_id: int, at: datetime) -> None:
@@ -397,7 +398,7 @@ class ConversationRepositoryPort(Protocol):
     """turn 事件流仓储：序号分配、幂等写入、按 batch 回放。"""
 
     async def get_or_create_conversation(
-        self, *, agent_id: int, title: str = ""
+        self, *, agent_id: UUID, title: str = ""
     ) -> AgentConversation: ...
 
     async def append_events(
@@ -433,7 +434,7 @@ class ConversationRepositoryPort(Protocol):
         """该 batch 是否已出现终态事件（done/error）：决定 SSE 能否收尾。"""
         ...
 
-    async def batch_belongs_to_agent(self, *, agent_id: int, batch_id: str) -> bool:
+    async def batch_belongs_to_agent(self, *, agent_id: UUID, batch_id: str) -> bool:
         """该 batch 是否属于这个 agent（跨 agent 操作的兜底）。
 
         归属凭据有两条：事件落在这个 agent 的会话里，或 `chat_message` 里有
@@ -442,27 +443,27 @@ class ConversationRepositoryPort(Protocol):
         """
         ...
 
-    async def get_cli_session(self, *, agent_id: int, cli: str) -> str:
+    async def get_cli_session(self, *, agent_id: UUID, cli: str) -> str:
         """取该 agent 在某个 CLI 上的上一轮会话号（空 = 没有，走全量 prompt）。"""
         ...
 
-    async def set_cli_session(self, *, agent_id: int, cli: str, session_id: str) -> None:
+    async def set_cli_session(self, *, agent_id: UUID, cli: str, session_id: str) -> None:
         """记录 CLI 会话号；`session_id` 为空 = 清掉（续用失败时降级）。"""
         ...
 
-    async def get_acp_reuse_enabled(self, *, agent_id: int) -> bool:
+    async def get_acp_reuse_enabled(self, *, agent_id: UUID) -> bool:
         """服务端配置的 ACP 会话复用开关（默认开；`ARENA_ACP_REUSE` 是本机覆盖）。"""
         ...
 
-    async def set_acp_reuse_enabled(self, *, agent_id: int, enabled: bool) -> None:
+    async def set_acp_reuse_enabled(self, *, agent_id: UUID, enabled: bool) -> None:
         """改复用开关；关掉**不清**已存会话，重开还能接上（与 listener 本地开关口径一致）。"""
         ...
 
-    async def latest_open_batch(self, *, agent_id: int) -> dict | None:
+    async def latest_open_batch(self, *, agent_id: UUID) -> dict | None:
         """最近一个没有 done/error 的 batch：`{batch_id, last_at}`；没有则 None。"""
         ...
 
-    async def latest_batch_id(self, *, agent_id: int) -> str:
+    async def latest_batch_id(self, *, agent_id: UUID) -> str:
         """最近一个写过事件的 batch（不论是否收尾），`/new` 归档时补摘要用。"""
         ...
 
@@ -473,16 +474,16 @@ class RoomRepositoryPort(Protocol):
     async def create_room(
         self,
         *,
-        owner_user_id: int,
+        owner_user_id: UUID,
         name: str,
-        agent_ids: list[int],
+        agent_ids: list[UUID],
         kind: str = "group",
         reply_mode: str = REPLY_MODE_MENTION,
         digest_window_seconds: int = DIGEST_WINDOW_SECONDS,
     ) -> ChatRoom: ...
 
     async def list_rooms(
-        self, *, owner_user_id: int, with_preview: bool = False
+        self, *, owner_user_id: UUID, with_preview: bool = False
     ) -> list[ChatRoom]:
         """我的房间（`archived_at IS NULL`）；`with_preview` 时带上未读数与最后一条摘要。"""
         ...
@@ -501,9 +502,9 @@ class RoomRepositoryPort(Protocol):
         """改名 / 软删（解散）/ 改回复模式与 digest 档位。"""
         ...
 
-    async def add_members(self, *, room_id: int, agent_ids: list[int]) -> None: ...
+    async def add_members(self, *, room_id: int, agent_ids: list[UUID]) -> None: ...
 
-    async def remove_members(self, *, room_id: int, agent_ids: list[int]) -> None: ...
+    async def remove_members(self, *, room_id: int, agent_ids: list[UUID]) -> None: ...
 
     async def list_messages(
         self,
@@ -529,13 +530,13 @@ class RoomRepositoryPort(Protocol):
         *,
         room_id: int,
         sender: RoomSender | str,
-        sender_id: int,
+        sender_id: UUID | None,
         content: str,
         batch_id: str | None = None,
         meta: dict | None = None,
         dedupe_key: str | None = None,
         reply_to_id: int | None = None,
-        mentions: list[int] | None = None,
+        mentions: list[UUID] | None = None,
     ) -> RoomMessage:
         """写一条房间消息；`dedupe_key` 命中已有消息时直接返回旧的那条（幂等）。"""
         ...
@@ -618,13 +619,13 @@ class CalendarRepositoryPort(Protocol):
     """
 
     async def collect_entries(
-        self, *, agent_ids: list[int], start: datetime, end: datetime
+        self, *, agent_ids: list[UUID], start: datetime, end: datetime
     ) -> list[CalendarEntry]:
         """返回区间内全部条目（含 agent_name），按 `at` 升序。"""
         ...
 
     async def collect_stats(
-        self, *, agent_ids: list[int], start: datetime, end: datetime
+        self, *, agent_ids: list[UUID], start: datetime, end: datetime
     ) -> dict[date, DayStats]:
         """按北京日期给出**全量**计数（runs/notes/plans/agenda/wakes）。
 
@@ -641,12 +642,12 @@ class CalendarEquityPort(Protocol):
     测试可以只假其中一边；`GetCalendar` 拿不到 equity 端口时退回「pnl 恒 null + gap」。
     """
 
-    async def account_ids_of_agents(self, agent_ids: list[int]) -> list[int]:
+    async def account_ids_of_agents(self, agent_ids: list[UUID]) -> list[UUID]:
         """这些 agent **当前有效**绑定的账户 id（去重、升序）；没有就是空列表。"""
         ...
 
     async def daily_equity(
-        self, account_ids: list[int], *, start: date, end: date
+        self, account_ids: list[UUID], *, start: date, end: date
     ) -> list[EquityPoint]:
         """`[start, end]`（含两端）的日快照，缺的日期不出现在结果里。"""
         ...
@@ -662,8 +663,8 @@ class AgentTaskRepositoryPort(Protocol):
     async def create_task(
         self,
         *,
-        from_agent_id: int,
-        to_agent_id: int,
+        from_agent_id: UUID,
+        to_agent_id: UUID,
         title: str,
         brief: str,
         depth: int,
@@ -679,7 +680,7 @@ class AgentTaskRepositoryPort(Protocol):
     async def list_tasks(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         box: str = "received",
         status: AgentTaskStatus | str | None = None,
         limit: int = 50,
@@ -700,20 +701,20 @@ class AgentTaskRepositoryPort(Protocol):
         """原子推进状态：`WHERE id=? AND status=expected`；被别人抢先返回 None。"""
         ...
 
-    async def count_out_since(self, *, from_agent_id: int, since: datetime) -> int:
+    async def count_out_since(self, *, from_agent_id: UUID, since: datetime) -> int:
         """该 agent 自 `since` 以来派出的任务数（每日发件配额）。"""
         ...
 
-    async def count_in_since(self, *, to_agent_id: int, since: datetime) -> int:
+    async def count_in_since(self, *, to_agent_id: UUID, since: datetime) -> int:
         """该 agent 自 `since` 以来收到的任务数（每日收件配额）。"""
         ...
 
     async def count_pair_since(
-        self, *, from_agent_id: int, to_agent_id: int, since: datetime
+        self, *, from_agent_id: UUID, to_agent_id: UUID, since: datetime
     ) -> int:
         """同一对 agent 自 `since` 以来的派发数（防单点骚扰）。"""
         ...
 
-    async def agent_exists(self, agent_id: int) -> bool:
+    async def agent_exists(self, agent_id: UUID) -> bool:
         """目标 agent 是否存在且未删除（派发前置校验）。"""
         ...

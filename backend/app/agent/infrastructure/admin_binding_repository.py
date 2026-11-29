@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from uuid import UUID
+
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,7 +22,7 @@ class SqlAgentBindingRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def get_binding(self, agent_id: int) -> AgentBinding | None:
+    async def get_binding(self, agent_id: UUID) -> AgentBinding | None:
         row = await self._session.get(AgentRow, agent_id)
         if row is None:
             return None
@@ -37,7 +39,7 @@ class SqlAgentBindingRepository:
         return found is not None
 
     async def update_binding(
-        self, agent_id: int, *, role: str, playbook_id: int | None
+        self, agent_id: UUID, *, role: str, playbook_id: int | None
     ) -> AgentBinding:
         row = await self._session.get(AgentRow, agent_id)
         if row is None:  # 用例已查过；并发删掉时按 404 处理，不写幽灵行

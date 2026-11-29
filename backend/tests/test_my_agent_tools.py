@@ -27,10 +27,11 @@ from sqlalchemy import text
 from app.identity.api.deps import require_user
 from app.identity.application.users import UserContext
 from app.identity.domain.models import UserAccount as DomainUser
+from tests.identity_fixtures import agent_uuid, principal_uuid, user_uuid
 
 LOOP_SCOPE = "session"
-OWNER_ID = 999286
-OTHER_ID = 999287
+OWNER_ID = user_uuid(999286)
+OTHER_ID = user_uuid(999287)
 ACTOR = "test-my-agent-tools"
 
 
@@ -38,14 +39,14 @@ def _user_ctx() -> UserContext:
     return UserContext(
         user=DomainUser(
             id=OWNER_ID,
-            principal_id=OWNER_ID,
+            principal_id=principal_uuid(999286),
             username=ACTOR,
             display_name=ACTOR,
             status="active",
             last_login_at=None,
             created_at=None,  # type: ignore[arg-type]
         ),
-        principal_id=OWNER_ID,
+        principal_id=principal_uuid(999286),
     )
 
 
@@ -84,7 +85,7 @@ async def spawn_agent() -> AsyncIterator[
     async def _spawn(*, owner: int, override: list[str] | None = None) -> int:
         tag = f"item286b-{uuid.uuid4().hex[:10]}"
         async with session_scope() as session:
-            principal_id = int(
+            principal_id = (
                 (
                     await session.execute(
                         text(
@@ -95,7 +96,7 @@ async def spawn_agent() -> AsyncIterator[
                     )
                 ).scalar_one()
             )
-            agent_id = int(
+            agent_id = (
                 (
                     await session.execute(
                         text(
@@ -163,7 +164,7 @@ async def test_foreign_agent_is_404(
 @pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
 async def test_missing_agent_is_404_too(tools_client: AsyncClient) -> None:
     """不存在的 id 与「不属于我」同一响应，防止枚举。"""
-    response = await tools_client.get("/api/v1/my/agents/999999999/tools")
+    response = await tools_client.get(f"/api/v1/my/agents/{agent_uuid(999999999)}/tools")
 
     assert response.status_code == 404, response.text
     assert response.json()["data"]["code"] == "agent.not_owned"
@@ -180,7 +181,7 @@ async def test_owner_gets_flat_tool_list(
 
     assert response.status_code == 200, response.text
     data = response.json()["data"]
-    assert data["agent_id"] == agent_id
+    assert data["agent_id"] == str(agent_id)
     assert data["strategy_config_granted"] is False
     assert data["capabilities_source"] == "role"
 

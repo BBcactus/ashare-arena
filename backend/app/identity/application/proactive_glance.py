@@ -30,6 +30,7 @@ import random
 import secrets
 from datetime import datetime, time, timedelta
 from typing import Any, Protocol
+from uuid import UUID
 
 from app.marketdata.domain.trading_days import is_trading_day
 from app.shared.events.application.publish import PublishEvent
@@ -80,12 +81,12 @@ _PROCESS_SALT = secrets.token_hex(16)
 class ProactiveGlanceAgentsPort(Protocol):
     """抽签只需要「在册 agent 的 (id, name)」+ commit；不引入整个身份仓储。"""
 
-    async def list_active_agents(self) -> list[tuple[int, str]]: ...
+    async def list_active_agents(self) -> list[tuple[UUID, str]]: ...
 
     async def commit(self) -> None: ...
 
 
-def glance_dedupe_key(agent_id: int, as_of: datetime) -> str:
+def glance_dedupe_key(agent_id: UUID, as_of: datetime) -> str:
     """幂等键：`proactive_glance:<agent>:<秒级时刻>`。
 
     单实例单拍对同一 agent 只抽一次，天然唯一；重启后同秒重复的概率可忽略，
@@ -154,7 +155,7 @@ class ProactiveGlance:
         anchor = combine_cn(trade_date_of(at), SEED_ANCHOR)
         return int((at - anchor).total_seconds() // self._interval_seconds)
 
-    def seed(self, at: datetime, agent_id: int) -> int:
+    def seed(self, at: datetime, agent_id: UUID) -> int:
         """`sha256(salt|交易日|agent_id|slot)` → 整数种子。
 
         salt 只在这里用到；它不进 payload / 日志 / 任何读接口，所以 agent 无法离线
@@ -163,7 +164,7 @@ class ProactiveGlance:
         raw = f"{self._salt}|{trade_date_of(at):%Y-%m-%d}|{agent_id}|{self.slot(at)}"
         return int(hashlib.sha256(raw.encode("utf-8")).hexdigest(), 16)
 
-    def draw(self, at: datetime, agent_id: int) -> bool:
+    def draw(self, at: datetime, agent_id: UUID) -> bool:
         """这一拍是否抽中该 agent（同一 (salt, 日期, agent, slot) 结果恒定）。"""
         return random.Random(self.seed(at, agent_id)).random() < self.probability()
 
@@ -233,7 +234,7 @@ class ProactiveGlance:
         await self._agents.commit()
         return stats
 
-    def _event(self, at: datetime, agent_id: int, used: int) -> NewEvent:
+    def _event(self, at: datetime, agent_id: UUID, used: int) -> NewEvent:
         """payload 只放能自解释的东西：不放 salt / slot / 抽中概率 / 下次抽签时刻。"""
         return NewEvent(
             type=GLANCE_TYPE,

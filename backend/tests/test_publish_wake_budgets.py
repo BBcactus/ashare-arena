@@ -31,9 +31,10 @@ from app.shared.events.domain.models import (
     WakePolicyRecord,
 )
 from app.shared.kernel.time import CN_TZ
+from tests.identity_fixtures import agent_uuid
 from tests.support_events import RecordingSubscriptionSkips
 
-AGENT_ID = 7
+AGENT_ID = agent_uuid(7)
 # P1：走预算闸；P0 用来验证「风控不能被预算吞掉」
 P1_TYPE = "market.limit_up"
 P0_TYPE = "risk.stop_loss"

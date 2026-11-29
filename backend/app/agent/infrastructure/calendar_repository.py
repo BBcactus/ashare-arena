@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import date, datetime
 from decimal import Decimal
+from uuid import UUID
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -54,7 +55,7 @@ class SqlCalendarRepository:
         self.session = session
 
     async def collect_entries(
-        self, *, agent_ids: list[int], start: datetime, end: datetime
+        self, *, agent_ids: list[UUID], start: datetime, end: datetime
     ) -> list[CalendarEntry]:
         if not agent_ids:
             return []
@@ -69,7 +70,7 @@ class SqlCalendarRepository:
         return entries
 
     async def collect_stats(
-        self, *, agent_ids: list[int], start: datetime, end: datetime
+        self, *, agent_ids: list[UUID], start: datetime, end: datetime
     ) -> dict[date, DayStats]:
         """按北京日期全量计数。口径见 `CalendarDay.stats` / `DayStats`。
 
@@ -154,7 +155,7 @@ class SqlCalendarRepository:
 
         return {day: DayStats(**counts) for day, counts in counters.items()}
 
-    async def _agent_names(self, agent_ids: list[int]) -> dict[int, str]:
+    async def _agent_names(self, agent_ids: list[UUID]) -> dict[UUID, str]:
         rows = (
             await self.session.execute(
                 select(AgentRow.id, AgentRow.name).where(AgentRow.id.in_(agent_ids))
@@ -163,7 +164,7 @@ class SqlCalendarRepository:
         return {int(row.id): str(row.name) for row in rows}
 
     async def _notes(
-        self, agent_ids: list[int], start: datetime, end: datetime, names: dict[int, str]
+        self, agent_ids: list[UUID], start: datetime, end: datetime, names: dict[int, str]
     ) -> list[CalendarEntry]:
         rows = (
             await self.session.execute(
@@ -180,8 +181,8 @@ class SqlCalendarRepository:
             CalendarEntry(
                 kind=CalendarEntryKind.NOTE,
                 entry_id=f"note:{row.id}",
-                agent_id=int(row.agent_id),
-                agent_name=names.get(int(row.agent_id), ""),
+                agent_id=row.agent_id,
+                agent_name=names.get(row.agent_id, ""),
                 title=str(row.subject),
                 at=row.created_at,
                 status=None,
@@ -193,7 +194,7 @@ class SqlCalendarRepository:
         ]
 
     async def _agenda(
-        self, agent_ids: list[int], start: datetime, end: datetime, names: dict[int, str]
+        self, agent_ids: list[UUID], start: datetime, end: datetime, names: dict[int, str]
     ) -> list[CalendarEntry]:
         rows = (
             await self.session.execute(
@@ -225,8 +226,8 @@ class SqlCalendarRepository:
                 CalendarEntry(
                     kind=kind,
                     entry_id=f"agenda:{row.id}",
-                    agent_id=int(row.agent_id),
-                    agent_name=names.get(int(row.agent_id), ""),
+                    agent_id=row.agent_id,
+                    agent_name=names.get(row.agent_id, ""),
                     title=(
                         render_event(event_type, {})[0]
                         if event_type is not None
@@ -249,7 +250,7 @@ class SqlCalendarRepository:
         return entries
 
     async def _plans(
-        self, agent_ids: list[int], start: datetime, end: datetime, names: dict[int, str]
+        self, agent_ids: list[UUID], start: datetime, end: datetime, names: dict[int, str]
     ) -> list[CalendarEntry]:
         rows = (
             await self.session.execute(
@@ -284,8 +285,8 @@ class SqlCalendarRepository:
             change = latest.get(row.plan_id)
             common = {
                 "kind": CalendarEntryKind.PLAN,
-                "agent_id": int(row.agent_id),
-                "agent_name": names.get(int(row.agent_id), ""),
+                "agent_id": row.agent_id,
+                "agent_name": names.get(row.agent_id, ""),
                 "status": str(row.status),
                 "source": "plan",
                 "body": str(row.thesis),
@@ -320,7 +321,7 @@ class SqlCalendarRepository:
         return entries
 
     async def _wakes(
-        self, agent_ids: list[int], start: datetime, end: datetime, names: dict[int, str]
+        self, agent_ids: list[UUID], start: datetime, end: datetime, names: dict[int, str]
     ) -> list[CalendarEntry]:
         """只取值得上日历的唤醒：有产出 / 异常态 / 人指令，纯 noop 是噪声。"""
         rows = (
@@ -365,8 +366,8 @@ class SqlCalendarRepository:
             CalendarEntry(
                 kind=CalendarEntryKind.WAKE,
                 entry_id=f"run:{row.id}",
-                agent_id=int(row.agent_id),
-                agent_name=names.get(int(row.agent_id), ""),
+                agent_id=row.agent_id,
+                agent_name=names.get(row.agent_id, ""),
                 title=_wake_title(str(row.state), row.outcome, str(row.origin)),
                 at=row.started_at,
                 status=str(row.outcome or row.state),
@@ -390,7 +391,7 @@ class SqlCalendarRepository:
 
     # ------------------------------------------------ CalendarEquityPort（只读）
 
-    async def account_ids_of_agents(self, agent_ids: list[int]) -> list[int]:
+    async def account_ids_of_agents(self, agent_ids: list[UUID]) -> list[UUID]:
         """当前有效绑定（`revoked_at IS NULL`）的账户 id，去重升序。"""
         if not agent_ids:
             return []
@@ -408,7 +409,7 @@ class SqlCalendarRepository:
         return [int(row) for row in rows]
 
     async def daily_equity(
-        self, account_ids: list[int], *, start: date, end: date
+        self, account_ids: list[UUID], *, start: date, end: date
     ) -> list[EquityPoint]:
         """`[start, end]` 的日快照；缺的日期不出现（日历据此留白，不填 0）。"""
         if not account_ids:
@@ -429,7 +430,7 @@ class SqlCalendarRepository:
         ).all()
         return [
             EquityPoint(
-                account_id=int(row.account_id),
+                account_id=row.account_id,
                 trade_date=row.trade_date,
                 equity_close=Decimal(row.equity_close),
                 net_flow=Decimal(row.net_flow),

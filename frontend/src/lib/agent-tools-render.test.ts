@@ -1,3 +1,4 @@
+import { fixtureId } from "./test-identity.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { registerHooks } from "node:module";
@@ -37,11 +38,11 @@ const { AgentToolsPanel } = await import("../components/agents/agent-tools-panel
 
 function render(query: { data?: MyAgentTools; isLoading?: boolean; isError?: boolean; error?: Error }) {
   Object.assign(globalThis, { __agentToolsQuery: { refetch() {}, ...query } });
-  return renderToStaticMarkup(createElement(AgentToolsPanel, { agentId: 42 }));
+  return renderToStaticMarkup(createElement(AgentToolsPanel, { agentId: fixtureId(42) }));
 }
 
 const data: MyAgentTools = {
-  agent_id: 42, role: "trader", trading_enabled: true,
+  agent_id: fixtureId(42), role: "trader", trading_enabled: true,
   capabilities: ["market.read"], capabilities_source: "role",
   strategy_config_granted: false,
   counts: { registered: 2, visible: 1, hidden: 1 },

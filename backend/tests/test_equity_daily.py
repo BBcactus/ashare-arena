@@ -29,6 +29,7 @@ from app.trading.domain.equity_daily import (
     pnl_measures,
 )
 from app.trading.domain.models import Account, Position, QuoteView
+from tests.identity_fixtures import principal_uuid
 
 module_loop = pytest.mark.asyncio(loop_scope="session")
 
@@ -461,13 +462,10 @@ async def test_save_equity_daily_upserts_on_conflict():
     day = date(2026, 11, 23)
     async with session_scope() as session:
         repo = SqlTradingRepository(session)
-        account_id = int(
-            await session.scalar(
-                text(
-                    "insert into capital_account (principal_id, name, cash) "
-                    "values (0, 'equity-daily-idempotency', 100.00) returning id"
-                )
-            )
+        account_id = await session.scalar(
+            text("insert into capital_account (principal_id, name, cash) "
+                 "values (:pid, 'equity-daily-idempotency', 100.00) returning id"),
+            {"pid": principal_uuid(9831)},
         )
         try:
             await repo.save_equity_daily(

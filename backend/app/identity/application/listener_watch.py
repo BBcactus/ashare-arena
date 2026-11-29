@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from typing import Any, Protocol
+from uuid import UUID
 
 from app.identity.application.presence import (
     DEFAULT_KIND,
@@ -53,7 +54,7 @@ class ListenerChannelPort(Protocol):
     async def commit(self) -> None: ...
 
 
-def lost_dedupe_key(agent_id: int, last_seen_at: datetime) -> str:
+def lost_dedupe_key(agent_id: UUID, last_seen_at: datetime) -> str:
     """失联 episode 的幂等键：`system.listener_lost:<agent>:<最后心跳 ISO>`。
 
     不带巡检轮次的时间：同一轮失联每轮都会重算，带上时间就等于每轮都发一条。

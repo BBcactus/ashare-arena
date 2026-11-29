@@ -8,7 +8,7 @@ owner 的要求（2026-11-24）：两个 agent 接同一个 Claude Code / Codex 
     安装产物目录    ~/.arena-runs/listener/agent-<id>/    （installer.py）
     分发安装目录    ~/.arena/listener/agent-<id>/         （install-listener.ps1/.sh）
     MCP server 名   arena-agent-<id>
-    环境变量        ARENA_API_KEY_AGENT_<id>
+    环境变量        ARENA_API_KEY_AGENT_<UUID的32位小写十六进制>
     计划任务        ArenaAgentListener-<id>
     systemd 单元    arena-listener-<id>.service
 
@@ -19,6 +19,7 @@ owner 的要求（2026-11-24）：两个 agent 接同一个 Claude Code / Codex 
 from __future__ import annotations
 
 from pathlib import Path
+from uuid import UUID
 
 #: 会话工作目录与密钥的父目录
 RUNS_DIR = ".arena-runs"
@@ -33,49 +34,60 @@ LEGACY_TASK_NAME = "ArenaAgentListener"
 LEGACY_UNIT_NAME = "arena-listener.service"
 
 
-def agent_slug(agent_id: int | None) -> str:
-    """`agent-3` / `agent-4`；没有 id 时退回 `agent-default`（只给兼容路径用）。"""
-    return f"agent-{agent_id}" if agent_id else "agent-default"
+def canonical_agent_id(value: str | UUID) -> str:
+    """在拼工作目录、任务名或环境变量前，把 agent UUID 转成规范形式。"""
+    try:
+        parsed = UUID(str(value))
+    except ValueError as exc:
+        raise ValueError("agent_id 必须是 UUID") from exc
+    if str(value).lower() != str(parsed):
+        raise ValueError("agent_id 必须是带连字符的完整 UUID")
+    return str(parsed)
 
 
-def workdir_for(agent_id: int | None, home: Path | None = None) -> Path:
+def agent_slug(agent_id: str | UUID | None) -> str:
+    """`agent-<uuid>`；没有 id 时退回 `agent-default`（只给兼容路径用）。"""
+    return f"agent-{canonical_agent_id(agent_id)}" if agent_id else "agent-default"
+
+
+def workdir_for(agent_id: str | UUID | None, home: Path | None = None) -> Path:
     """会话工作目录，也是 apikey 文件的父目录。"""
     return (home or Path.home()) / RUNS_DIR / agent_slug(agent_id)
 
 
-def key_path_for(agent_id: int | None, home: Path | None = None) -> Path:
+def key_path_for(agent_id: str | UUID | None, home: Path | None = None) -> Path:
     """apikey 落盘位置：workdir 内，一个 agent 一份，绝不共享。"""
     return workdir_for(agent_id, home) / KEY_FILE_NAME
 
 
-def installer_home_for(agent_id: int | None, home: Path | None = None) -> Path:
+def installer_home_for(agent_id: str | UUID | None, home: Path | None = None) -> Path:
     """installer.py 的安装产物目录（run 脚本 / install.json / 日志）。"""
     return (home or Path.home()) / INSTALLER_ROOT / agent_slug(agent_id)
 
 
-def dist_home_for(agent_id: int | None, home: Path | None = None) -> Path:
+def dist_home_for(agent_id: str | UUID | None, home: Path | None = None) -> Path:
     """分发脚本的安装根目录（pkg / venv / run 脚本 / 日志）。"""
     return (home or Path.home()) / DIST_ROOT / agent_slug(agent_id)
 
 
-def mcp_server_name(agent_id: int | None) -> str:
+def mcp_server_name(agent_id: str | UUID | None) -> str:
     """MCP server 名。必须带 agent id：同名 server 会互相覆盖，两个 agent 共用一个 key。"""
-    return f"arena-agent-{agent_id}" if agent_id else "arena-agent-<agent>"
+    return f"arena-agent-{canonical_agent_id(agent_id)}" if agent_id else "arena-agent-<agent>"
 
 
-def env_var_name(agent_id: int | None) -> str:
+def env_var_name(agent_id: str | UUID | None) -> str:
     """按 agent 区分的环境变量名；没有 id 时给文档占位符。"""
-    return f"ARENA_API_KEY_AGENT_{agent_id}" if agent_id else "ARENA_API_KEY_AGENT_<agent>"
+    return "ARENA_API_KEY_AGENT_" + canonical_agent_id(agent_id).replace("-", "") if agent_id else "ARENA_API_KEY_AGENT_<agent>"
 
 
-def task_name(agent_id: int | None) -> str:
+def task_name(agent_id: str | UUID | None) -> str:
     """Windows 计划任务名；迁移前的无后缀名不再复用。"""
-    return f"{LEGACY_TASK_NAME}-{agent_id}" if agent_id else LEGACY_TASK_NAME
+    return f"{LEGACY_TASK_NAME}-{canonical_agent_id(agent_id)}" if agent_id else LEGACY_TASK_NAME
 
 
-def unit_name(agent_id: int | None) -> str:
+def unit_name(agent_id: str | UUID | None) -> str:
     """systemd user 单元名；迁移前的共享单元名不再复用。"""
-    return f"arena-listener-{agent_id}.service" if agent_id else LEGACY_UNIT_NAME
+    return f"arena-listener-{canonical_agent_id(agent_id)}.service" if agent_id else LEGACY_UNIT_NAME
 
 
 __all__ = [
@@ -86,6 +98,7 @@ __all__ = [
     "LEGACY_UNIT_NAME",
     "RUNS_DIR",
     "agent_slug",
+    "canonical_agent_id",
     "dist_home_for",
     "env_var_name",
     "installer_home_for",

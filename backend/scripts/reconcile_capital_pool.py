@@ -35,10 +35,11 @@ import argparse
 import asyncio
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import Protocol
+from uuid import UUID
 
 _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
@@ -62,8 +63,8 @@ STATUS_MISMATCH = "mismatch"  # 账户缺口合计与池差额对不上
 
 @dataclass(frozen=True, slots=True)
 class AccountSnapshot:
-    id: int
-    principal_id: int
+    id: UUID
+    principal_id: UUID
     initial_capital: Decimal
     cash: Decimal
     archived: bool = False
@@ -71,7 +72,7 @@ class AccountSnapshot:
 
 @dataclass(slots=True)
 class PoolSnapshot:
-    principal_id: int
+    principal_id: UUID
     display_name: str
     total_capital: Decimal
     available_capital: Decimal
@@ -83,16 +84,16 @@ class PoolSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class TransferSnapshot:
-    account_id: int | None
-    principal_id: int
+    account_id: UUID | None
+    principal_id: UUID
     kind: str
     amount: Decimal
 
 
 @dataclass(frozen=True, slots=True)
 class AccountGap:
-    account_id: int
-    principal_id: int
+    account_id: UUID
+    principal_id: UUID
     initial_capital: Decimal
     transferred_net: Decimal
     gap: Decimal
@@ -100,7 +101,7 @@ class AccountGap:
 
 @dataclass(frozen=True, slots=True)
 class PrincipalPlan:
-    principal_id: int
+    principal_id: UUID
     display_name: str
     expected_used: Decimal
     actual_used: Decimal
@@ -137,11 +138,11 @@ class PoolStore(Protocol):
 
     async def load_transfers(self) -> list[TransferSnapshot]: ...
 
-    async def load_owner_map(self) -> dict[int, int | None]:
+    async def load_owner_map(self) -> dict[UUID, int | None]:
         """账户 principal → 用户本金 principal；无归属返回 None。"""
         ...
 
-    async def get_pool_for_update(self, principal_id: int) -> PoolSnapshot | None: ...
+    async def get_pool_for_update(self, principal_id: UUID) -> PoolSnapshot | None: ...
 
     async def save_pool(self, pool: PoolSnapshot) -> None: ...
 
@@ -150,8 +151,8 @@ class PoolStore(Protocol):
     async def add_transfer(
         self,
         *,
-        principal_id: int,
-        account_id: int,
+        principal_id: UUID,
+        account_id: UUID,
         amount: Decimal,
         pool_balance_after: Decimal,
         account_balance_after: Decimal,
@@ -163,8 +164,8 @@ class PoolStore(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class AppliedTransfer:
-    principal_id: int
-    account_id: int
+    principal_id: UUID
+    account_id: UUID
     amount: Decimal
     pool_balance_after: Decimal
 
@@ -172,15 +173,15 @@ class AppliedTransfer:
 @dataclass(frozen=True, slots=True)
 class ApplyResult:
     applied: tuple[AppliedTransfer, ...] = ()
-    skipped: tuple[tuple[int, str], ...] = ()  # (principal_id, 原因)
+    skipped: tuple[tuple[UUID, str], ...] = ()  # (principal_id, 原因)
 
 
 # ---------------------------------------------------------------- 规划（纯函数）
 
 
-def _net_by_account(transfers: Sequence[TransferSnapshot]) -> dict[int, Decimal]:
+def _net_by_account(transfers: Sequence[TransferSnapshot]) -> dict[UUID, Decimal]:
     """每账户净入金：allocate - withdraw - refund（与 capital.py 的回流路径对应）。"""
-    net: dict[int, Decimal] = {}
+    net: dict[UUID, Decimal] = {}
     for transfer in transfers:
         if transfer.account_id is None:
             continue
@@ -204,7 +205,7 @@ def plan_reconciliation(
     net = _net_by_account(transfers)
     pools_by_id = {pool.principal_id: pool for pool in pools}
 
-    owned: dict[int, list[AccountSnapshot]] = {}
+    owned: dict[UUID, list[AccountSnapshot]] = {}
     unattributed: list[UnattributedAccount] = []
     archived_skipped: list[AccountSnapshot] = []
     for account in accounts:
@@ -321,7 +322,7 @@ async def run_reconciliation(
 async def apply_backfill(store: PoolStore, plan: ReconcilePlan) -> ApplyResult:
     """对 `backfill` 状态的 principal 补扣池子并按账户写回填流水。"""
     applied: list[AppliedTransfer] = []
-    skipped: list[tuple[int, str]] = []
+    skipped: list[tuple[UUID, str]] = []
     for principal in plan.by_status(STATUS_BACKFILL):
         pool = await store.get_pool_for_update(principal.principal_id)
         if pool is None:
@@ -376,7 +377,7 @@ async def apply_backfill(store: PoolStore, plan: ReconcilePlan) -> ApplyResult:
     return ApplyResult(applied=tuple(applied), skipped=tuple(skipped))
 
 
-def _dedupe_key(account_id: int) -> str:
+def _dedupe_key(account_id: UUID) -> str:
     return f"{RECONCILE_DEDUPE_PREFIX}{account_id}"
 
 
@@ -386,7 +387,7 @@ def _dedupe_key(account_id: int) -> str:
 class SqlPoolStore:
     """基于 AsyncConnection 的最小实现；金额一律 Decimal，不加锁以外的推测。"""
 
-    def __init__(self, conn) -> None:  # noqa: ANN001 - AsyncConnection（避免脚本 import sqlalchemy 类型）
+    def __init__(self, conn) -> None:
         self._conn = conn
 
     async def load_accounts(self) -> list[AccountSnapshot]:
@@ -400,8 +401,8 @@ class SqlPoolStore:
         )
         return [
             AccountSnapshot(
-                id=int(row.id),
-                principal_id=int(row.principal_id),
+                id=row.id,
+                principal_id=row.principal_id,
                 initial_capital=Decimal(row.initial_capital),
                 cash=Decimal(row.cash),
                 archived=row.archived_at is not None,
@@ -423,7 +424,7 @@ class SqlPoolStore:
         )
         return [
             PoolSnapshot(
-                principal_id=int(row.principal_id),
+                principal_id=row.principal_id,
                 display_name=str(row.display_name),
                 total_capital=Decimal(row.total_capital),
                 available_capital=Decimal(row.available_capital),
@@ -442,15 +443,15 @@ class SqlPoolStore:
         )
         return [
             TransferSnapshot(
-                account_id=int(row.account_id),
-                principal_id=int(row.principal_id),
+                account_id=row.account_id,
+                principal_id=row.principal_id,
                 kind=str(row.kind),
                 amount=Decimal(row.amount),
             )
             for row in rows
         ]
 
-    async def load_owner_map(self) -> dict[int, int | None]:
+    async def load_owner_map(self) -> dict[UUID, int | None]:
         from sqlalchemy import text
 
         # 与 TradingRepository.resolve_user_principal 同口径：
@@ -466,13 +467,13 @@ class SqlPoolStore:
             )
         )
         return {
-            int(row.principal_id): (
+            row.principal_id: (
                 int(row.owner_principal) if row.owner_principal is not None else None
             )
             for row in rows
         }
 
-    async def get_pool_for_update(self, principal_id: int) -> PoolSnapshot | None:
+    async def get_pool_for_update(self, principal_id: UUID) -> PoolSnapshot | None:
         from sqlalchemy import text
 
         row = (
@@ -491,7 +492,7 @@ class SqlPoolStore:
         if row is None:
             return None
         return PoolSnapshot(
-            principal_id=int(row.principal_id),
+            principal_id=row.principal_id,
             display_name=str(row.display_name),
             total_capital=Decimal(row.total_capital),
             available_capital=Decimal(row.available_capital),
@@ -523,8 +524,8 @@ class SqlPoolStore:
         if row is None:
             return None
         return TransferSnapshot(
-            account_id=int(row.account_id) if row.account_id is not None else None,
-            principal_id=int(row.principal_id),
+            account_id=row.account_id if row.account_id is not None else None,
+            principal_id=row.principal_id,
             kind=str(row.kind),
             amount=Decimal(row.amount),
         )
@@ -532,8 +533,8 @@ class SqlPoolStore:
     async def add_transfer(
         self,
         *,
-        principal_id: int,
-        account_id: int,
+        principal_id: UUID,
+        account_id: UUID,
         amount: Decimal,
         pool_balance_after: Decimal,
         account_balance_after: Decimal,
@@ -692,10 +693,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="本金池对账（默认只读）")
     parser.add_argument("--apply", action="store_true", help="真补扣（默认只打印差异）")
     args = parser.parse_args()
-    try:
+    if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    except Exception:  # noqa: BLE001 - 老终端不支持就按原编码输出
-        pass
     return asyncio.run(_main(args.apply))
 
 

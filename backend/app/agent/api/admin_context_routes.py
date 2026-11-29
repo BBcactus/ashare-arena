@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 
@@ -94,7 +95,7 @@ async def _audit_view(
     admin: AdminPrincipal,
     *,
     action: str,
-    agent_id: int,
+    agent_id: UUID,
     detail: dict[str, Any],
 ) -> None:
     await audit_record(
@@ -115,7 +116,7 @@ async def _audit_view(
 
 @router.get("/agents/{agent_id}/context-sessions")
 async def list_context_sessions(
-    agent_id: int,
+    agent_id: UUID,
     admin: _ReadDep,
     from_: Annotated[str | None, Query(alias="from")] = None,
     to: str | None = None,
@@ -172,7 +173,7 @@ async def list_context_sessions(
 
 @router.get("/agents/{agent_id}/context-sessions/{session_key}")
 async def get_context_session(
-    agent_id: int,
+    agent_id: UUID,
     session_key: str,
     admin: _ReadDep,
 ) -> dict[str, Any]:
@@ -252,7 +253,7 @@ async def get_run_context(
         prompts = await reader.prompts_for_run(run_id)
         if not prompts:
             raise NotFound("run 不存在或没有 prompt 快照", detail={"run_id": run_id})
-        agent_id = int(prompts[0].agent_id)
+        agent_id = prompts[0].agent_id
         run = await reader.run(run_id)
         batch_ids = sorted({row.batch_id for row in prompts if row.batch_id})
         messages = await reader.chat_messages(agent_id, batch_ids)
@@ -310,7 +311,7 @@ async def list_run_events(
         prompts = await reader.prompts_for_run(run_id)
         if not prompts:
             raise NotFound("run 不存在或没有 prompt 快照", detail={"run_id": run_id})
-        agent_id = int(prompts[0].agent_id)
+        agent_id = prompts[0].agent_id
         batch_ids = sorted({row.batch_id for row in prompts if row.batch_id})
         rows, has_more, total = await reader.events(
             agent_id,

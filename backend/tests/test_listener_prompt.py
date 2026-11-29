@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from app.agent.listener.prompt import WakeContext, build_prompt, build_resume_prompt
+from tests.listener_uuid_fixtures import AGENT_3
 
 MANDATE = {
     "max_position_pct": 0.2,
@@ -20,13 +21,13 @@ MANDATE = {
 
 def _ctx(mandate: dict | None = None) -> WakeContext:
     return WakeContext(
-        agent_id=3,
+        agent_id=AGENT_3,
         agent_name="grunt",
         session_id="s-1",
         origin="scheduler",
         access="held",
         event_type="agent.agenda_due",
-        event_payload={"agent_id": 3, "agenda_id": 18},
+        event_payload={"agent_id": AGENT_3, "agenda_id": 18},
         mandate=MANDATE if mandate is None else mandate,
         now_text="2026-11-23 13:10 (Asia/Shanghai)",
     )

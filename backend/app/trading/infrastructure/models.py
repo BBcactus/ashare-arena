@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import uuid
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -16,10 +17,12 @@ from sqlalchemy import (
     Boolean,
     Date,
     ForeignKey,
+    Identity,
     Index,
     Integer,
     Numeric,
     UniqueConstraint,
+    Uuid,
     func,
     text,
 )
@@ -52,8 +55,9 @@ class CapitalAccount(Base):
         ),
     )
 
-    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    principal_id: Mapped[int] = mapped_column(ID, nullable=False)
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, server_default=text("gen_random_uuid()"))
+    creation_order: Mapped[int] = mapped_column(BigInteger, Identity(), unique=True)
+    principal_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     # 账户显示名：列表与详情页要靠它认账户（历史行由迁移回填「账户 #id」）
     name: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     currency: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'CNY'"))
@@ -75,7 +79,7 @@ class CapitalAccount(Base):
     archived_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
     # 比赛账户归属：contest_id 非空 = 比赛专用账户（与个人账户硬隔离）
     contest_id: Mapped[int | None] = mapped_column(ID, nullable=True)
-    owner_agent_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    owner_agent_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     # 账户级交易规则（item 275，`docs/design/account-level-config.md` §2.2）。
     # 设计稿写明 numeric(6,4)（不是 shared 的 PCT=Numeric(5,4)）：留两位整数位，
     # 栏杆"总仓 1.5 倍"之类的显式杠杆配置不用改类型。
@@ -119,10 +123,10 @@ class OmsOrder(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    account_id: Mapped[int] = mapped_column(
-        ID, ForeignKey("capital_account.id"), nullable=False
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("capital_account.id"), nullable=False
     )
-    agent_id: Mapped[int | None] = mapped_column(ID)
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     code: Mapped[str] = mapped_column(TEXT, nullable=False)
     side: Mapped[str] = mapped_column(TEXT, nullable=False)  # buy / sell
     price: Mapped[Decimal] = mapped_column(PRICE, nullable=False)  # 限价（拦截线）
@@ -164,8 +168,8 @@ class OmsTrade(Base):
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     order_id: Mapped[int] = mapped_column(ID, ForeignKey("oms_order.id"), nullable=False)
-    account_id: Mapped[int] = mapped_column(
-        ID, ForeignKey("capital_account.id"), nullable=False
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("capital_account.id"), nullable=False
     )
     code: Mapped[str] = mapped_column(TEXT, nullable=False)
     side: Mapped[str] = mapped_column(TEXT, nullable=False)
@@ -187,8 +191,8 @@ class OmsPosition(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    account_id: Mapped[int] = mapped_column(
-        ID, ForeignKey("capital_account.id"), nullable=False
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("capital_account.id"), nullable=False
     )
     code: Mapped[str] = mapped_column(TEXT, nullable=False)
     qty_total: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
@@ -223,8 +227,8 @@ class OmsLedger(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    account_id: Mapped[int] = mapped_column(
-        ID, ForeignKey("capital_account.id"), nullable=False
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("capital_account.id"), nullable=False
     )
     trade_date: Mapped[date] = mapped_column(Date, nullable=False)
     type: Mapped[str] = mapped_column(TEXT, nullable=False)  # buy/sell/fee
@@ -242,8 +246,8 @@ class OmsRoll(Base):
     __table_args__ = (UniqueConstraint("account_id", "trade_date"),)
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    account_id: Mapped[int] = mapped_column(
-        ID, ForeignKey("capital_account.id"), nullable=False
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("capital_account.id"), nullable=False
     )
     trade_date: Mapped[date] = mapped_column(Date, nullable=False)
     status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'done'"))
@@ -282,11 +286,11 @@ class AgentAccountBinding(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
-    account_id: Mapped[int] = mapped_column(
-        ID, ForeignKey("capital_account.id", ondelete="RESTRICT"), nullable=False
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("capital_account.id", ondelete="RESTRICT"), nullable=False
     )
-    owner_user_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'user'"))
     created_by: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
@@ -312,11 +316,11 @@ class RiskBreaker(Base):
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     kind: Mapped[str] = mapped_column(TEXT, nullable=False)
-    account_id: Mapped[int] = mapped_column(
-        ID, ForeignKey("capital_account.id"), nullable=False
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("capital_account.id"), nullable=False
     )
-    principal_id: Mapped[int | None] = mapped_column(ID)
-    agent_id: Mapped[int | None] = mapped_column(ID)
+    principal_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     day: Mapped[date] = mapped_column(Date, nullable=False)
     status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
     loss_pct: Mapped[Decimal] = mapped_column(Numeric(7, 6), nullable=False)
@@ -336,7 +340,7 @@ class UserCapital(Base):
     __table_args__ = (UniqueConstraint("principal_id", name="uq_user_capital_principal"),)
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    principal_id: Mapped[int] = mapped_column(ID, nullable=False)
+    principal_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     # 累计获得的本金：管理员充值累加，只增不减
     total_capital: Mapped[Decimal] = mapped_column(
         AMOUNT, nullable=False, server_default=text("1000000.00")
@@ -371,8 +375,8 @@ class CapitalTransfer(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    principal_id: Mapped[int] = mapped_column(ID, nullable=False)
-    account_id: Mapped[int | None] = mapped_column(ID)
+    principal_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    account_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     kind: Mapped[str] = mapped_column(TEXT, nullable=False)
     amount: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
     pool_balance_after: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
@@ -407,8 +411,8 @@ class AccountEquityDaily(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    account_id: Mapped[int] = mapped_column(
-        ID, ForeignKey("capital_account.id", ondelete="CASCADE"), nullable=False
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("capital_account.id", ondelete="CASCADE"), nullable=False
     )
     trade_date: Mapped[date] = mapped_column(Date, nullable=False)
     # 收盘权益 = 现金 + 持仓市值（按收盘行情重估）

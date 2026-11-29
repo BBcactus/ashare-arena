@@ -20,6 +20,7 @@ from contextlib import asynccontextmanager
 from datetime import time, timedelta
 
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
@@ -718,7 +719,7 @@ async def _audit_client_middleware(request: Request, call_next):
 async def domain_error_handler(request: Request, exc: DomainError) -> JSONResponse:
     """领域异常统一转 `{code,message,data}`；code 用默认 HTTP 状态码。"""
     logger.warning("domain error %s: %s", exc.code, exc.message)
-    return JSONResponse(status_code=exc.http_status, content=api_error(exc))
+    return JSONResponse(status_code=exc.http_status, content=jsonable_encoder(api_error(exc)))
 
 
 @app.exception_handler(Exception)

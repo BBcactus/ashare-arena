@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
+from uuid import UUID
 
 
 class ContextCleanupPort(Protocol):
@@ -24,7 +25,7 @@ class ContextCleanupPort(Protocol):
         *,
         after_id: int,
         limit: int,
-        agent_ids: list[int] | None,
+        agent_ids: list[UUID] | None,
     ) -> list[int]:
         """超期且正文非空的 `run_prompt.id`（按 id 升序，最多 `limit` 条）。"""
         ...
@@ -42,7 +43,7 @@ class ContextCleanupPort(Protocol):
         max_bytes: int,
         after_id: int,
         limit: int,
-        agent_ids: list[int] | None,
+        agent_ids: list[UUID] | None,
     ) -> list[int]:
         """超期且 `payload.content` 超过 `max_bytes` 的 tool_result 事件 id。"""
         ...

@@ -1,3 +1,4 @@
+import type { AccountId, AgentId } from "@/lib/identity-ids";
 /**
  * agent ↔ 股票账户的查询/变更（TanStack Query）。
  * queryKey 约定：['accounts', ...] 一族；任何写操作后同时刷账户、汇总与组合。
@@ -44,16 +45,16 @@ export function useMyAccounts(includeArchived = false) {
   });
 }
 
-export function useAccountDetail(accountId: number | null) {
+export function useAccountDetail(accountId: AccountId | null) {
   return useQuery({
     queryKey: [...ACCOUNT_KEY, "detail", accountId],
     queryFn: () => apiGet<AccountDetail>(`/my/accounts/${accountId}`),
-    enabled: accountId !== null && Number.isFinite(accountId),
+    enabled: accountId !== null,
     refetchInterval: 5_000,
   });
 }
 
-export function useUpdateAccountRules(accountId: number) {
+export function useUpdateAccountRules(accountId: AccountId) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (input: AccountRulesInput) =>
@@ -66,7 +67,7 @@ export function useUpdateAccountRules(accountId: number) {
   });
 }
 
-export function useAgentAccounts(agentId: number | null) {
+export function useAgentAccounts(agentId: AgentId | null) {
   return useQuery({
     queryKey: [...ACCOUNT_KEY, "agent", agentId],
     queryFn: () => apiGet<AgentBindingList>(`/my/agents/${agentId}/accounts`),
@@ -87,7 +88,7 @@ export function useCreateAccount() {
 export function useRenameAccount() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ accountId, name }: { accountId: number; name: string }) =>
+    mutationFn: ({ accountId, name }: { accountId: AccountId; name: string }) =>
       apiPatch<MyAccount>(`/my/accounts/${accountId}`, { name }),
     onSuccess: () => invalidateAll(queryClient),
   });
@@ -96,7 +97,7 @@ export function useRenameAccount() {
 export function useArchiveAccount() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (accountId: number) =>
+    mutationFn: (accountId: AccountId) =>
       apiPost<MyAccount>(`/my/accounts/${accountId}/archive`),
     onSuccess: () => invalidateAll(queryClient),
   });
@@ -105,7 +106,7 @@ export function useArchiveAccount() {
 export function useUnarchiveAccount() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (accountId: number) =>
+    mutationFn: (accountId: AccountId) =>
       apiPost<MyAccount>(`/my/accounts/${accountId}/unarchive`),
     onSuccess: () => invalidateAll(queryClient),
   });
@@ -114,38 +115,38 @@ export function useUnarchiveAccount() {
 export function useDeleteAccount() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (accountId: number) =>
-      apiDelete<{ account_id: number; deleted: boolean }>(
+    mutationFn: (accountId: AccountId) =>
+      apiDelete<{ account_id: AccountId; deleted: boolean }>(
         `/my/accounts/${accountId}`,
       ),
     onSuccess: () => invalidateAll(queryClient),
   });
 }
 
-export function useBindAccount(agentId: number) {
+export function useBindAccount(agentId: AgentId) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (input: { account_id: number; is_default?: boolean }) =>
+    mutationFn: (input: { account_id: AccountId; is_default?: boolean }) =>
       apiPost<BindAccountResult>(`/my/agents/${agentId}/accounts`, input),
     onSuccess: () => invalidateAll(queryClient),
   });
 }
 
-export function useUnbindAccount(agentId: number) {
+export function useUnbindAccount(agentId: AgentId) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (accountId: number) =>
-      apiDelete<{ binding: AgentAccountBinding; promoted_default_account_id: number | null }>(
+    mutationFn: (accountId: AccountId) =>
+      apiDelete<{ binding: AgentAccountBinding; promoted_default_account_id: AccountId | null }>(
         `/my/agents/${agentId}/accounts/${accountId}`,
       ),
     onSuccess: () => invalidateAll(queryClient),
   });
 }
 
-export function useSetDefaultAccount(agentId: number) {
+export function useSetDefaultAccount(agentId: AgentId) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (accountId: number) =>
+    mutationFn: (accountId: AccountId) =>
       apiPost<AgentAccountBinding>(
         `/my/agents/${agentId}/accounts/${accountId}/default`,
       ),

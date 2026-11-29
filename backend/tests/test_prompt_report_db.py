@@ -33,11 +33,12 @@ from app.agent.infrastructure.prompt_repository import SqlPromptStore
 from app.identity.api.deps import require_agent
 from app.main import app
 from app.shared.infra.db import session_scope
+from tests.identity_fixtures import agent_uuid
 
 LOOP_SCOPE = "session"
 PROMPTS_URL = "/api/v1/agent/prompts"
-#: 探针 agent：不建外键，用一个大到不会与真 agent 撞的号（同 `test_agent_tasks_db` 的 993 段）。
-PROBE_AGENT_ID = 993191
+#: 探针 agent：不建外键，使用该测试专属的稳定 UUID。
+PROBE_AGENT_ID = agent_uuid(993191)
 
 
 @pytest_asyncio.fixture(loop_scope=LOOP_SCOPE)

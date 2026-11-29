@@ -37,10 +37,10 @@ pytestmark = pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
 
 
 class Fixture(NamedTuple):
-    agent_id: int
-    agent_principal_id: int
-    owner_user_id: int
-    owner_principal_id: int
+    agent_id: uuid.UUID
+    agent_principal_id: uuid.UUID
+    owner_user_id: uuid.UUID
+    owner_principal_id: uuid.UUID
     apikey: str
     playbook_id: int
     user_headers: dict[str, str]
@@ -53,7 +53,7 @@ async def _create_agent_with_playbook() -> Fixture:
 
     tag = f"item132-{uuid.uuid4().hex[:10]}"
     async with session_scope() as session:
-        owner_principal_id = int(
+        owner_principal_id = (
             (
                 await session.execute(
                     text(
@@ -64,7 +64,7 @@ async def _create_agent_with_playbook() -> Fixture:
                 )
             ).scalar_one()
         )
-        owner_user_id = int(
+        owner_user_id = (
             (
                 await session.execute(
                     text(
@@ -76,7 +76,7 @@ async def _create_agent_with_playbook() -> Fixture:
                 )
             ).scalar_one()
         )
-        agent_principal_id = int(
+        agent_principal_id = (
             (
                 await session.execute(
                     text(
@@ -87,7 +87,7 @@ async def _create_agent_with_playbook() -> Fixture:
                 )
             ).scalar_one()
         )
-        agent_id = int(
+        agent_id = (
             (
                 await session.execute(
                     text(
@@ -116,7 +116,7 @@ async def _create_agent_with_playbook() -> Fixture:
                         "VALUES (:key, :name, '{}'::jsonb, 'user', :uid, 'private') "
                         "RETURNING id"
                     ),
-                    {"key": f"pb-{tag}", "name": f"打法-{tag}", "uid": owner_user_id},
+                    {"key": f"pb-{tag}", "name": f"打法-{tag}", "uid": str(owner_user_id)},
                 )
             ).scalar_one()
         )
@@ -129,7 +129,7 @@ async def _create_agent_with_playbook() -> Fixture:
 
     token, _expires = encode_token(
         subject=owner_principal_id,
-        claims={"uid": owner_user_id, "name": tag},
+        claims={"uid": str(owner_user_id), "name": tag},
         secret=settings.user_jwt_secret,
         ttl_hours=1,
     )
@@ -198,9 +198,9 @@ async def test_apikey_reads_own_capital(
 
     assert response.status_code == 200, response.text
     data = response.json()["data"]
-    assert data["agent_id"] == fixture.agent_id
+    assert data["agent_id"] == str(fixture.agent_id)
     # 资金池按**用户** principal 记账，不是 agent principal
-    assert data["principal_id"] == fixture.owner_principal_id
+    assert data["principal_id"] == str(fixture.owner_principal_id)
     assert data["accounts"]["limit"] == 5
     # 还没分配过本金：回 has_pool=false + 0 值，而不是静默建一个 100 万的池
     assert data["has_pool"] is False

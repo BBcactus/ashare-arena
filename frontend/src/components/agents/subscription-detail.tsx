@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { useState } from "react";
 import { ChevronRight, RefreshCw } from "lucide-react";
 
@@ -70,7 +71,7 @@ function DeliveryRow({ item }: { item: SubscriptionDelivery }) {
   );
 }
 
-function DeliveryHistory({ agentId, type }: { agentId: number; type: string }) {
+function DeliveryHistory({ agentId, type }: { agentId: AgentId; type: string }) {
   const [filter, setFilter] = useState<DeliveryFilter>("all");
   const query = useSubscriptionDeliveries(agentId, type, filter);
   const items = query.data?.pages.flatMap((page) => page.items) ?? [];
@@ -100,7 +101,7 @@ function DeliveryHistory({ agentId, type }: { agentId: number; type: string }) {
 }
 
 export function SubscriptionDetail({ agentId, item, data, coverage, onClose }: {
-  agentId: number; item: SubscriptionEventType; data: AgentSubscription; coverage: string[]; onClose: () => void;
+  agentId: AgentId; item: SubscriptionEventType; data: AgentSubscription; coverage: string[]; onClose: () => void;
 }) {
   const update = useUpdateSubscriptionType(agentId, item.type);
   const saved = data.budget.cooldown_seconds_by_type?.[item.type] ?? null;

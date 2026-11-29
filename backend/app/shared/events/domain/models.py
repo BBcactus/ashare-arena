@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import IntEnum, StrEnum
 from typing import Any
+from uuid import UUID
 
 
 class Severity(IntEnum):
@@ -125,7 +126,7 @@ class EventRecord:
 class WakePolicyRecord:
     """agent 的订阅声明（`wake_policy` 行）。"""
 
-    agent_id: int
+    agent_id: UUID
     subscribe_on: list[str]
     subscribe_where: dict[str, Any]
     priority: int
@@ -137,7 +138,7 @@ class WakeItem:
     """唤醒队列项。"""
 
     id: int
-    agent_id: int
+    agent_id: UUID
     event_id: int
     priority: int
     status: str
@@ -153,7 +154,7 @@ class RunRecord:
     """一次唤醒的运行账（`run_record` 行）。"""
 
     id: int
-    agent_id: int
+    agent_id: UUID
     session_id: str
     state: str
     outcome: str | None
@@ -186,7 +187,7 @@ class RunRecord:
 class Subscriber:
     """订阅匹配结果：谁对这条事件感兴趣、用什么优先级。"""
 
-    agent_id: int
+    agent_id: UUID
     priority: int
     budget: dict[str, Any]
 
@@ -203,7 +204,7 @@ class PublishReceipt:
 
     event: EventRecord
     created: bool
-    woken_agents: list[int]
-    skipped_agents: list[int]
-    skipped_reasons: dict[int, str] = field(default_factory=dict)
-    batched_agents: list[int] = field(default_factory=list)
+    woken_agents: list[UUID]
+    skipped_agents: list[UUID]
+    skipped_reasons: dict[UUID, str] = field(default_factory=dict)
+    batched_agents: list[UUID] = field(default_factory=list)

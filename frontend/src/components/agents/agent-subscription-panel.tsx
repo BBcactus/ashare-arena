@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 /**
  * 单个 agent 的事件订阅（agent 详情页「订阅」分区）。
  *
@@ -176,7 +177,7 @@ function BudgetInput({
   );
 }
 
-export function AgentSubscriptionPanel({ agentId }: { agentId: number }) {
+export function AgentSubscriptionPanel({ agentId }: { agentId: AgentId }) {
   const subscription = useAgentSubscription(agentId);
   const update = useUpdateAgentSubscription(agentId);
   const [draft, setDraft] = useState<Draft | null>(null);

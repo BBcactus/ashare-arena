@@ -29,13 +29,13 @@ def competition_signature(contests: Sequence[Mapping[str, Any]]) -> str:
         rows.append(
             {
                 "contest_id": int(item.get("contest_id") or 0),
-                "account_id": item.get("account_id"),
+                "account_id": str(item["account_id"]) if item.get("account_id") else None,
                 "account_name": str(item.get("account_name") or ""),
                 "prompt_version": item.get("prompt_version"),
             }
         )
     if not rows:
         return ""
-    rows.sort(key=lambda row: (row["contest_id"], row["account_id"] or 0))
+    rows.sort(key=lambda row: (row["contest_id"], row["account_id"] or ""))
     payload = json.dumps(rows, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]

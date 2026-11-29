@@ -15,6 +15,7 @@ listener 拼 system 段需要四类事实：owner/账户/本金池（owner 段�
 from __future__ import annotations
 
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import column, func, select, table
 from sqlalchemy.dialects.postgresql import JSONB
@@ -83,7 +84,7 @@ def _money(value: Any) -> float | None:
     return float(value)
 
 
-async def _owner(session: AsyncSession, *, owner_user_id: int | None, gaps: list[str]) -> dict:
+async def _owner(session: AsyncSession, *, owner_user_id: UUID | None, gaps: list[str]) -> dict:
     if owner_user_id is None:
         return {"display_name": "", "is_platform": True, "user_id": None}
     row = (
@@ -105,7 +106,7 @@ async def _owner(session: AsyncSession, *, owner_user_id: int | None, gaps: list
     }
 
 
-async def _accounts(session: AsyncSession, *, agent_id: int) -> list[dict]:
+async def _accounts(session: AsyncSession, *, agent_id: UUID) -> list[dict]:
     rows = (
         await session.execute(
             select(
@@ -121,7 +122,7 @@ async def _accounts(session: AsyncSession, *, agent_id: int) -> list[dict]:
     return [{"id": row.id, "name": row.name or "", "contest_id": row.contest_id} for row in rows]
 
 
-async def _pool(session: AsyncSession, *, principal_id: int | None) -> dict:
+async def _pool(session: AsyncSession, *, principal_id: UUID | None) -> dict:
     if principal_id is None:
         return {"has_pool": False, "total": None, "allocated": None, "available": None}
     row = (
@@ -169,7 +170,7 @@ def _rules_summary_text(params: Any) -> str:
     )
 
 
-async def _contests(session: AsyncSession, *, agent_id: int, gaps: list[str]) -> list[dict]:
+async def _contests(session: AsyncSession, *, agent_id: UUID, gaps: list[str]) -> list[dict]:
     """active 参赛 + 赛事规则快照（版本化 `contest.prompt_text`）。
 
     比赛账户的校验（存在 / 未归档 / contest_id 对得上）在这里做，结果以
@@ -246,7 +247,7 @@ async def _contests(session: AsyncSession, *, agent_id: int, gaps: list[str]) ->
     return contests
 
 
-async def _watch_count(session: AsyncSession, *, agent_id: int) -> int:
+async def _watch_count(session: AsyncSession, *, agent_id: UUID) -> int:
     """盯盘条数（config 段的「盯盘 N 个」）。明细用 `watch_list` 查，这里只给计数。"""
     total = (
         await session.execute(
@@ -256,7 +257,7 @@ async def _watch_count(session: AsyncSession, *, agent_id: int) -> int:
     return int(total or 0)
 
 
-async def _subscriptions(session: AsyncSession, *, agent_id: int) -> dict:
+async def _subscriptions(session: AsyncSession, *, agent_id: UUID) -> dict:
     row = (
         await session.execute(
             select(_WAKE_POLICIES.c.on, _WAKE_POLICIES.c.where, _WAKE_POLICIES.c.priority).where(
@@ -276,8 +277,8 @@ async def _subscriptions(session: AsyncSession, *, agent_id: int) -> dict:
 async def environment_snapshot(
     session: AsyncSession,
     *,
-    agent_id: int,
-    owner_user_id: int | None,
+    agent_id: UUID,
+    owner_user_id: UUID | None,
 ) -> dict[str, Any]:
     """组装一次环境快照（`GET /agent/environment`）。
 
@@ -308,7 +309,7 @@ async def environment_snapshot(
     }
 
 
-async def contest_rows(session: AsyncSession, *, agent_id: int) -> list[dict[str, Any]]:
+async def contest_rows(session: AsyncSession, *, agent_id: UUID) -> list[dict[str, Any]]:
     """只查比赛签名需要的列（`GET /agent/environment/rebuild-key`，每轮调）。
 
     和 `_contests()` 分开：这里不读 `prompt_text`（可能几千字），

@@ -1,3 +1,4 @@
+import { isIdentityId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 /**
@@ -74,7 +75,6 @@ import {
   eventKindLabel,
   formatContextSectionSpan,
   formatDurationMs,
-  isUngroupedSession,
   pickAdjacentTurnPair,
   staticSections,
   toPromptSections,
@@ -616,7 +616,7 @@ function TurnDetail({ runId, turn }: { runId: number; turn: AdminContextTurn }) 
           </div>
         ) : (
           <p className="text-xs text-muted-foreground">
-            这一轮没有发送 prompt（老数据或上报失败）。
+            尚未收到本轮已发送的 prompt。
           </p>
         )}
       </SectionBlock>
@@ -789,7 +789,7 @@ function toolsMeta(data: AdminContextRunContext): string {
 
 export function AdminContextSessionPage() {
   const params = useParams<{ agentId: string; sessionKey: string }>();
-  const agentId = Number(params.agentId);
+  const agentId = params.agentId ?? "";
   const sessionKey = params.sessionKey ?? "";
   const [searchParams, setSearchParams] = useSearchParams();
   const detailRef = useRef<HTMLDivElement | null>(null);
@@ -809,7 +809,7 @@ export function AdminContextSessionPage() {
     queryFn: () => getAdminContextSession(agentId, sessionKey),
     // 老分组已下线，旧深链不请求接口（后端会 404），直接给空状态。
     enabled:
-      canRead && Number.isFinite(agentId) && !isUngroupedSession(sessionKey),
+      canRead && isIdentityId(agentId),
   });
 
   const [selected, setSelected] = useState<number[]>([]);
@@ -828,7 +828,7 @@ export function AdminContextSessionPage() {
     setSearchParams(next, { replace: true });
   };
 
-  /** 键盘换轮：跳过没有 run_id 的老数据行，到边界停住。 */
+  /** 键盘换轮：跳过尚无 run_id 的轮次，到边界停住。 */
   const stepTurn = (delta: 1 | -1) => {
     if (activeTurn?.run_id == null) return;
     for (let index = activeIndex + delta; index >= 0 && index < turns.length; index += delta) {
@@ -872,14 +872,6 @@ export function AdminContextSessionPage() {
       <div className="space-y-4">
         <PageHeader title="上下文会话" back={{ to: "/admin/agents" }} />
         <EmptyCard state={contextEmptyState("permission")} icon={ShieldAlert} />
-      </div>
-    );
-  }
-  if (isUngroupedSession(sessionKey)) {
-    return (
-      <div className="space-y-4">
-        <PageHeader title="上下文会话" back={{ to: "/admin/agents" }} />
-        <EmptyCard state={contextEmptyState("ungrouped-retired")} />
       </div>
     );
   }

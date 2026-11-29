@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import (
     ColumnElement,
@@ -58,6 +59,7 @@ from app.shared.events.infrastructure.models import (
 )
 from app.shared.kernel.time import now_utc
 from app.shared.kernel.trace import ensure_trace_id
+from app.shared.kernel.uuid_values import uuid_strings
 
 
 def _event(row: Event) -> EventRecord:
@@ -187,17 +189,17 @@ _ORPHAN_TABLES: tuple[tuple[str, Any, Any], ...] = (
 )
 
 
-def _purge_agent_wakes_stmt(agent_id: int):
+def _purge_agent_wakes_stmt(agent_id: UUID):
     """删该 agent 的全部唤醒项（所有状态：queued/claimed/running/done/dead）。"""
     return delete(WakeQueue).where(WakeQueue.agent_id == agent_id)
 
 
-def _purge_agent_policy_stmt(agent_id: int):
+def _purge_agent_policy_stmt(agent_id: UUID):
     """删该 agent 的订阅声明（`wake_policy` 一个 agent 一行）。"""
     return delete(WakePolicy).where(WakePolicy.agent_id == agent_id)
 
 
-def _purge_agent_runs_stmt(agent_id: int):
+def _purge_agent_runs_stmt(agent_id: UUID):
     """删该 agent 的唤醒运行账。"""
     return delete(RunRecordRow).where(RunRecordRow.agent_id == agent_id)
 
@@ -218,7 +220,7 @@ def _admin_event_where(
     *,
     types: Sequence[str] | None = None,
     severities: Sequence[int] | None = None,
-    agent_id: int | None = None,
+    agent_id: UUID | None = None,
     trace_id: str | None = None,
     dedupe_key: str | None = None,
     since: datetime | None = None,
@@ -309,7 +311,7 @@ class SqlEventStore:
                 ),
                 subject_type=event.subject_type,
                 subject_id=event.subject_id,
-                payload=event.payload,
+                payload=uuid_strings(event.payload),
                 dedupe_key=event.dedupe_key,
                 origin=event.origin,
                 # 审计要求「全程带 trace_id」（docs/observability.md）：没给就生成一个，
@@ -341,7 +343,7 @@ class SqlEventStore:
         since: datetime | None = None,
         until: datetime | None = None,
         after_id: int | None = None,
-        viewer_agent_id: int | None = None,
+        viewer_agent_id: UUID | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[EventRecord]:
@@ -423,7 +425,7 @@ class SqlEventStore:
         *,
         types: Sequence[str] | None = None,
         severities: Sequence[int] | None = None,
-        agent_id: int | None = None,
+        agent_id: UUID | None = None,
         trace_id: str | None = None,
         dedupe_key: str | None = None,
         since: datetime | None = None,
@@ -454,14 +456,14 @@ class SqlEventStore:
         return total, [_event(r) for r in rows]
 
     # ------------------------------------------------------------------ 订阅
-    async def lock_subscription_edit(self, agent_id: int) -> None:
+    async def lock_subscription_edit(self, agent_id: UUID) -> None:
         # 首次订阅还没有行可以 FOR UPDATE。所有订阅编辑入口共用同一事务锁。
         await self.session.execute(select(func.pg_advisory_xact_lock(
             func.hashtextextended(f"subscription-edit:{agent_id}", 0)
         )))
 
     async def list_policies(
-        self, *, agent_ids: Sequence[int] | None = None
+        self, *, agent_ids: Sequence[UUID] | None = None
     ) -> list[WakePolicyRecord]:
         stmt = select(WakePolicy)
         if agent_ids:
@@ -496,7 +498,7 @@ class SqlEventStore:
     # ------------------------------------------------------------------ 队列
 
     async def attach_ready_market_event(
-        self, agent_id: int, event: EventRecord, due: datetime, priority: int,
+        self, agent_id: UUID, event: EventRecord, due: datetime, priority: int,
     ) -> tuple[bool, bool]:
         capabilities = await self.session.scalar(select(_BRIDGE_CHANNEL.c.capabilities).where(
             _BRIDGE_CHANNEL.c.agent_id == agent_id, _BRIDGE_CHANNEL.c.kind == "listener"
@@ -524,7 +526,7 @@ class SqlEventStore:
         await self.session.flush()
         return True, True
 
-    async def append_to_news_batch(self, agent_id: int, event_id: int, due: datetime) -> bool:
+    async def append_to_news_batch(self, agent_id: UUID, event_id: int, due: datetime) -> bool:
         # 两个发布者不能各自创建同一窗口的首条唤醒；认领与追加则通过队列行锁互斥。
         await self.session.execute(
             select(WakePolicy.agent_id).where(WakePolicy.agent_id == agent_id).with_for_update()
@@ -544,7 +546,7 @@ class SqlEventStore:
         await self._add_news_member(wake_id, agent_id, event_id)
         return True
 
-    async def _add_news_member(self, wake_id: int, agent_id: int, event_id: int) -> None:
+    async def _add_news_member(self, wake_id: int, agent_id: UUID, event_id: int) -> None:
         await self.session.execute(pg_insert(NewsBatchEvent).values(
             wake_id=wake_id, agent_id=agent_id, event_id=event_id,
         ))
@@ -556,12 +558,12 @@ class SqlEventStore:
         )
         return [_event(row) for row in rows]
 
-    async def event_receipts_for(self, agent_id: int, events: Sequence[int]) -> dict[int, dict]:
+    async def event_receipts_for(self, agent_id: UUID, events: Sequence[int]) -> dict[int, dict]:
         rows = await self.session.execute(select(NewsBatchEvent.event_id, NewsBatchEvent.outcome,
             NewsBatchEvent.summary).where(NewsBatchEvent.agent_id == agent_id, NewsBatchEvent.event_id.in_(events)))
         return {eid: {"outcome": outcome, "summary": summary} for eid, outcome, summary in rows if outcome}
 
-    async def completed_news_ids(self, session_id: str, agent_id: int) -> list[int]:
+    async def completed_news_ids(self, session_id: str, agent_id: UUID) -> list[int]:
         prefix, _, value = session_id.partition(":")
         if prefix != "wake" or not value.isascii() or not value.isdecimal():
             return []
@@ -573,7 +575,7 @@ class SqlEventStore:
         )
         return list(ids)
 
-    async def record_subscription_skips(self, event_id: int, reasons: Mapping[int, str]) -> None:
+    async def record_subscription_skips(self, event_id: int, reasons: Mapping[UUID, str]) -> None:
         await self.session.execute(
             pg_insert(SubscriptionSkip).values([
                 {"agent_id": agent_id, "event_id": event_id, "reason": reason}
@@ -581,7 +583,7 @@ class SqlEventStore:
             ]).on_conflict_do_nothing()
         )
 
-    async def has_recent_wake(self, agent_id: int, event_type: str, since: datetime) -> bool:
+    async def has_recent_wake(self, agent_id: UUID, event_type: str, since: datetime) -> bool:
         await self.session.execute(
             select(WakePolicy.agent_id).where(WakePolicy.agent_id == agent_id).with_for_update()
         )
@@ -591,7 +593,7 @@ class SqlEventStore:
         return (await self.session.scalar(stmt)) is not None
 
     async def subscription_history(
-        self, agent_id: int, event_type: str, *, before_id: int | None, limit: int,
+        self, agent_id: UUID, event_type: str, *, before_id: int | None, limit: int,
         delivery: str = "all",
     ) -> list[tuple[EventRecord, WakeItem | None, str | None, int]]:
         # 只读实际的匹配凭据。旧唤醒、人工重放也可回查；重放后的队列状态优先于跳过记录。
@@ -630,7 +632,7 @@ class SqlEventStore:
             for event, wake, reason, batch_id in rows
         ]
 
-    async def has_pending_wake(self, agent_id: int, event_type: str) -> bool:
+    async def has_pending_wake(self, agent_id: UUID, event_type: str) -> bool:
         stmt = (
             select(WakeQueue.id)
             .join(Event, Event.id == WakeQueue.event_id)
@@ -647,7 +649,7 @@ class SqlEventStore:
     #: discarded/skipped 之外的三态）
     _OPEN_WAKE_STATUSES = ("queued", "claimed", "running")
 
-    async def has_any_pending_wake(self, agent_id: int) -> bool:
+    async def has_any_pending_wake(self, agent_id: UUID) -> bool:
         stmt = (
             select(WakeQueue.id)
             .where(
@@ -662,7 +664,7 @@ class SqlEventStore:
         self,
         *,
         event_id: int,
-        agent_id: int,
+        agent_id: UUID,
         priority: int,
         run_after: datetime | None = None,
     ) -> int | None:
@@ -682,7 +684,7 @@ class SqlEventStore:
         return await self.session.scalar(stmt)
 
     async def enqueue_wake(
-        self, *, event_id: int, agent_id: int, priority: int, run_after: datetime | None = None,
+        self, *, event_id: int, agent_id: UUID, priority: int, run_after: datetime | None = None,
     ) -> bool:
         wake_id = await self._insert_wake(
             event_id=event_id, agent_id=agent_id, priority=priority, run_after=run_after,
@@ -690,7 +692,7 @@ class SqlEventStore:
         return wake_id is not None
 
     async def enqueue_news_batch(
-        self, *, event_id: int, agent_id: int, priority: int, run_after: datetime,
+        self, *, event_id: int, agent_id: UUID, priority: int, run_after: datetime,
     ) -> bool:
         wake_id = await self._insert_wake(
             event_id=event_id, agent_id=agent_id, priority=priority, run_after=run_after,
@@ -699,7 +701,7 @@ class SqlEventStore:
             await self._add_news_member(wake_id, agent_id, event_id)
         return wake_id is not None
 
-    async def count_wakes_since(self, agent_id: int, since: datetime) -> int:
+    async def count_wakes_since(self, agent_id: UUID, since: datetime) -> int:
         stmt = (
             select(func.count())
             .select_from(WakeQueue)
@@ -707,7 +709,7 @@ class SqlEventStore:
         )
         return int((await self.session.execute(stmt)).scalar_one())
 
-    async def sum_tokens_since(self, agent_id: int, since: datetime) -> int:
+    async def sum_tokens_since(self, agent_id: UUID, since: datetime) -> int:
         # 求和读 `token_billed`：收尾时已把「实测总量」或「未计量估算」定稿进这一列，
         # 所以未计量的轮次也计入预算（item 111：token_used 恒 0 时预算等于没开）。
         stmt = select(func.coalesce(func.sum(RunRecordRow.token_billed), 0)).where(
@@ -721,7 +723,7 @@ class SqlEventStore:
         )
         return int((await self.session.execute(stmt)).scalar_one() or 0)
 
-    async def summarize_usage_since(self, agent_id: int, since: datetime) -> UsageSummary:
+    async def summarize_usage_since(self, agent_id: UUID, since: datetime) -> UsageSummary:
         stmt = select(
             func.count(),
             func.count().filter(RunRecordRow.token_measured.is_(True)),
@@ -747,7 +749,7 @@ class SqlEventStore:
         )
 
     async def claim_wakes(
-        self, *, limit: int, now: datetime, agent_id: int | None = None
+        self, *, limit: int, now: datetime, agent_id: UUID | None = None
     ) -> list[WakeItem]:
         # listener 的认领总是按 Agent。将同一 Agent 的并发认领事务串行化，
         # 这样第二个 listener 检查 active 时能看到第一个已经打开的 run。
@@ -775,8 +777,8 @@ class SqlEventStore:
         if agent_id is not None:
             inner = inner.where(WakeQueue.agent_id == agent_id)
         ids: list[int] = []
-        selected_agents: set[int] = set()
-        selected_news: set[int] = set()
+        selected_agents: set[UUID] = set()
+        selected_news: set[UUID] = set()
         for row in await self.session.execute(inner):
             if row.agent_id in selected_news or (row.news and row.agent_id in selected_agents):
                 continue
@@ -819,7 +821,7 @@ class SqlEventStore:
     async def list_wakes(
         self,
         *,
-        agent_id: int | None = None,
+        agent_id: UUID | None = None,
         status: str | None = None,
         ready_at: datetime | None = None,
         limit: int = 50,
@@ -879,17 +881,17 @@ class SqlEventStore:
         rows = (await self.session.execute(stmt)).all()
         return total, [(_wake(wake), _event(event)) for wake, event in rows]
 
-    async def purge_agent_wakes(self, agent_id: int) -> int:
+    async def purge_agent_wakes(self, agent_id: UUID) -> int:
         """删该 agent 的全部唤醒项；与 `DeleteAgent` 同一个事务，失败一起回滚。"""
         result = await self.session.execute(_purge_agent_wakes_stmt(agent_id))
         return int(result.rowcount or 0)
 
-    async def purge_agent_policy(self, agent_id: int) -> int:
+    async def purge_agent_policy(self, agent_id: UUID) -> int:
         """删该 agent 的订阅声明；与 `DeleteAgent` 同一个事务。"""
         result = await self.session.execute(_purge_agent_policy_stmt(agent_id))
         return int(result.rowcount or 0)
 
-    async def purge_agent_runs(self, agent_id: int) -> int:
+    async def purge_agent_runs(self, agent_id: UUID) -> int:
         """删该 agent 的运行账；与 `DeleteAgent` 同一个事务。"""
         result = await self.session.execute(_purge_agent_runs_stmt(agent_id))
         return int(result.rowcount or 0)
@@ -918,7 +920,7 @@ class SqlEventStore:
 
     # ---------------------------------------------------------------- 运行账
 
-    async def list_runs(self, agent_id: int, limit: int = 50) -> list[RunRecord]:
+    async def list_runs(self, agent_id: UUID, limit: int = 50) -> list[RunRecord]:
         rows = (
             await self.session.execute(
                 select(RunRecordRow)
@@ -942,7 +944,7 @@ class SqlEventStore:
     async def open_run(
         self,
         *,
-        agent_id: int,
+        agent_id: UUID,
         session_id: str,
         origin: str = "",
         access: str = "held",
@@ -1087,6 +1089,6 @@ class SqlEventStore:
         return _run(row) if row is not None else None
 
 
-async def advisory_lock(session: AsyncSession, key: int) -> None:
+async def advisory_lock(session: AsyncSession, key: UUID) -> None:
     """每 agent 串行唤醒：会话级 advisory lock（`docs/agent-bridge.md` §5）。"""
-    await session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": key})
+    await session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"), {"k": str(key)})

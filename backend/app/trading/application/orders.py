@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, time
 from decimal import Decimal
+from uuid import UUID
 
 from app.core.config import Settings
 from app.shared.audit.records import FULL_ACCESS, HELD_ACCESS, ORDER_ACCESS_KEY, AuditRecord
@@ -82,8 +83,8 @@ class PlaceOrderCommand:
     qty: int
     reason: str = ""
     idempotency_key: str | None = None
-    agent_id: int | None = None
-    account_id: int | None = None
+    agent_id: UUID | None = None
+    account_id: UUID | None = None
     confirmed: bool = False        # L1 半自动档的显式确认
     auto_level: str | None = None  # 当次授权档位（api 从身份取）
     # 当次会话授权（api 从 `X-Arena-Session` 回查）：held = 平台唤醒后自主，full = owner 指令。
@@ -141,10 +142,10 @@ async def _default_binding_account(
 async def resolve_account(
     repo: TradingRepository,
     settings: Settings,
-    principal_id: int | None = None,
+    principal_id: UUID | None = None,
     *,
-    agent_id: int | None = None,
-    account_id: int | None = None,
+    agent_id: UUID | None = None,
+    account_id: UUID | None = None,
 ) -> Account:
     """按请求身份取账户；未带身份（如命令行脚本）退化到 `settings.dev_principal_id`。
 
@@ -174,7 +175,7 @@ async def resolve_account(
             raise NotFound("账户不存在", code="account.not_found")
         return hit
     target = principal_id if principal_id is not None else settings.dev_principal_id
-    account = await repo.get_account_by_principal(target)
+    account = await repo.get_account_by_principal(target) if target is not None else None
     if account is None:
         raise NotFound(
             f"principal={target} 没有模拟盘账户，请先跑 scripts/seed_dev_account.py 或报名赛事开户",
@@ -185,10 +186,10 @@ async def resolve_account(
 
 async def can_access_account(
     repo: TradingRepository,
-    account_id: int,
+    account_id: UUID,
     *,
-    principal_id: int | None = None,
-    agent_id: int | None = None,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
 ) -> bool:
     """请求身份是否有权操作该账户（委托查询/撤单的归属校验）。
 
@@ -252,7 +253,7 @@ async def place_order(
     settings: Settings,
     cmd: PlaceOrderCommand,
     *,
-    principal_id: int | None = None,
+    principal_id: UUID | None = None,
     now: datetime | None = None,
 ) -> ToolResult:
     now = now or now_cn()
@@ -719,9 +720,9 @@ async def cancel_order(
     order_id: int,
     *,
     reason: str = "",
-    principal_id: int | None = None,
-    agent_id: int | None = None,
-    account_id: int | None = None,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
+    account_id: UUID | None = None,
     now: datetime | None = None,
 ) -> ToolResult:
     now = now or now_cn()
@@ -814,7 +815,7 @@ class ExpirySummary:
     scanned: int = 0
     expired: int = 0
     skipped: list[str] = field(default_factory=list)
-    accounts: list[int] = field(default_factory=list)
+    accounts: list[UUID] = field(default_factory=list)
 
     def to_payload(self) -> dict:
         return {

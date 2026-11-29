@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { EmptyState } from "@/components/market/data-state";
 /**
  * agent 详情页的「动态」：一条按时间倒序的流水，一行一轮唤醒。
@@ -69,7 +70,7 @@ export function AgentDynamic({
   onViewChange,
   onFilterChange,
 }: {
-  agentId: number;
+  agentId: AgentId;
   view: DynamicView;
   filter: DynamicFilter;
   onViewChange: (view: DynamicView) => void;
@@ -135,7 +136,7 @@ function AgentDynamicList({
   agentId,
   filter,
 }: {
-  agentId: number;
+  agentId: AgentId;
   filter: DynamicFilter;
 }) {
   const { rows, notesById, isLoading, actionsError, notesError, truncated } =

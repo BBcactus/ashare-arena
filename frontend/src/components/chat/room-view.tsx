@@ -1,3 +1,4 @@
+import type { UserId } from "@/lib/identity-ids";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AtSign,
@@ -59,7 +60,7 @@ import { engineLabel } from "@/lib/user-auth";
 
 export interface RoomViewProps {
   roomId: number;
-  userId: number | null;
+  userId: UserId | null;
   agents: MyAgent[];
   listToggle: React.ReactNode;
   onDissolved?: () => void;
@@ -115,7 +116,7 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
   const [uploading, setUploading] = useState(0);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [replyTo, setReplyTo] = useState<ReplyTarget | null>(null);
-  const [woken, setWoken] = useState<number[]>([]);
+  const [woken, setWoken] = useState<string[]>([]);
   const [manageOpen, setManageOpen] = useState(false);
   const [addMemberOpen, setAddMemberOpen] = useState(false);
   const [dissolveOpen, setDissolveOpen] = useState(false);
@@ -344,7 +345,7 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
             senderName:
               message.sender === "user"
                 ? "我"
-                : names.get(message.sender_id) ?? `agent#${message.sender_id}`,
+                : (message.sender_id && names.get(message.sender_id)) ?? `agent#${message.sender_id}`,
             content: message.content.slice(0, 120),
           })
         }

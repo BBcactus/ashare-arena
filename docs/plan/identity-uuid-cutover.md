@@ -1,7 +1,7 @@
 ---
 title: 用户与 Agent 身份 UUID 切换及测试数据清理方案
 aliases: [身份 UUID 迁移, 测试环境数据清理]
-status: draft
+status: living
 updated: 2026-11-29
 tags: [doc/plan, domain/identity, domain/agent, domain/database]
 code_anchor: [backend/app/identity/infrastructure/models.py, backend/app/shared/kernel/jwt.py, backend/app/agent/listener, backend/app/marketdata/infrastructure/models.py, frontend/src/lib, frontend/src/pages/admin]
@@ -9,7 +9,7 @@ code_anchor: [backend/app/identity/infrastructure/models.py, backend/app/shared/
 
 # 用户与 Agent 身份 UUID 切换及测试数据清理方案
 
-本次交付是一份测试环境切换草案。目标是用服务端生成的 UUID 标识用户、agent 和鉴权主体，让用户端、管理后台、listener 和技术文档使用同一契约，并退役仅为历史测试数据保留的逻辑。已有行情数据完整保留。
+本页记录测试环境的迁移设计与验收方法。目标是用服务端生成的 UUID 标识用户、agent 和鉴权主体，让用户端、管理后台、listener 和技术文档使用同一契约，并退役仅为历史测试数据保留的逻辑。已有行情数据完整保留。
 
 ## 1. 身份契约
 
@@ -27,7 +27,7 @@ code_anchor: [backend/app/identity/infrastructure/models.py, backend/app/shared/
 
 ### 资金账户、委托和成交
 
-- **资金账户采用 UUIDv4。** 用户端、admin 和 MCP 都需要用稳定标识指定同一个账户。所有引用 capital_account.id 的 account_id 一起迁移，包括软引用、JSON 和事件载荷。个人账户选择目前按 CapitalAccount.id DESC 取第一条；迁移前记录每个主体选中的账户，新查询明确按创建次序选取。对创建时间相同的保留行显式保留原优先级，再验证默认账户选择与原库一致。
+- **资金账户采用 UUIDv4。** 用户端、admin 和 MCP 都需要用稳定标识指定同一个账户。所有引用 capital_account.id 的 account_id 一起迁移，包括软引用、JSON 和事件载荷。个人账户选择目前按 CapitalAccount.id DESC 取第一条；迁移前记录每个主体选中的账户，新查询明确按创建次序选取。通过 creation_order 保存旧整数 ID 的优先级，新账户由数据库继续按创建顺序分配序号。
 - **委托和成交保留整数主键。** 待撮合委托按 submitted_at、id 升序，提交时间相同也有确定的处理顺序。成交历史按 id 倒序。订单查询、撤单和账务可沿账户 UUID、整数委托号与成交号追溯；重试继续使用 idempotency_key。后续若要跨实例汇集订单和成交，可增加对外 UUID，保留内部次序与关联。如果选择完全替换主键，要先建立独立委托入队序号与成交序号，核对流水 ref_id 和事件去重键。
 - **增量游标和数据源键保留各自协议。** 事件增量读取使用 Event.id > after_id。行情按证券代码、日期、板块或数据源标识关联。龙虎榜的 trade_id 是数据商的上榜记录编号，在榜单和席位表间有关联，与模拟盘 oms_trade.id 分属不同体系。
 

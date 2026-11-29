@@ -1,3 +1,4 @@
+import type { AccountId, AgentId } from "@/lib/identity-ids";
 /**
  * 竞技（大赛）相关类型：与 `backend/app/competition/` 的 REST 返回一一对应。
  * 金额/比例都以字符串返回（后端 Decimal），比例是 ratio（0.2 = 20%）。
@@ -64,9 +65,9 @@ export interface Contest {
  * 事实来源是事件中枢里的 `contest.announced`，同场同人只有一条。
  */
 export interface ContestAnnouncementItem {
-  agent_id: number;
+  agent_id: AgentId;
   entry_status: ContestEntry["status"];
-  account_id: number | null;
+  account_id: AccountId | null;
   announced: boolean;
   /** 下发时点（北京时间 ISO 串）；未下发为 null。 */
   announced_at: string | null;
@@ -84,8 +85,8 @@ export interface ContestAnnouncementFact {
 export interface ContestEntry {
   id: number;
   contest_id: number;
-  agent_id: number;
-  account_id: number | null;
+  agent_id: AgentId;
+  account_id: AccountId | null;
   status: "pending" | "active" | "rejected" | "eliminated" | "withdrawn" | "cancelled";
   joined_at: string | null;
   eliminated_at: string | null;
@@ -94,7 +95,7 @@ export interface ContestEntry {
 
 export interface LeaderboardRow {
   rank: number;
-  agent_id: number;
+  agent_id: AgentId;
   agent_name: string;
   role: string;
   status: string;
@@ -119,7 +120,7 @@ export interface LeaderboardFact {
 
 /** 跨场聚合（`agent_record` 读侧）：比例是 0.6667 这样的 ratio。 */
 export interface AgentRecordSummary {
-  agent_id: number;
+  agent_id: AgentId;
   contests: number;
   wins: number;
   busts: number;
@@ -138,7 +139,7 @@ export interface AgentRecordLeaderboardRow extends AgentRecordSummary {
 
 /** 单个 agent 的逐场战绩（单场 win_rate / bust_rate 只有 0 或 1）。 */
 export interface AgentRecordDetailRow {
-  agent_id: number;
+  agent_id: AgentId;
   contest_id: number;
   return_pct: string;
   rank: number;
@@ -157,7 +158,7 @@ export interface AgentRecordLeaderboardFact {
 }
 
 export interface AgentRecordDetailFact {
-  agent_id: number;
+  agent_id: AgentId;
   agent_name: string;
   summary: AgentRecordSummary;
   items: AgentRecordDetailRow[];

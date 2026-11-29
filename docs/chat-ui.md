@@ -2,12 +2,14 @@
 title: 对话页结构
 aliases: [Chat UI, 对话页]
 status: stable
-updated: 2026-11-25
+updated: 2026-11-29
 tags: [doc/spec, domain/frontend]
 code_anchor: [frontend]
 ---
 
 # 对话页结构与交互（三栏会话模型）
+
+私聊键采用 `dm:<agent UUID>`，房间键采用 `room:<房间整数 ID>`。群聊用户和 Agent 的 sender_id 是 UUID，系统消息允许 sender_id 为空。消息 ID 和已读游标使用整数，活动流、@ 成员和撤回权限按完整身份 ID 匹配。
 
 > 三栏会话模型（身份栏 / 会话列表 / 消息流），落到我们「对话」栏（`frontend-pages.md` §三.3）。
 > 本文定义**页面结构与交互规则**；数据落库与 `@` 唤醒语义见 `agent-lifecycle.md` §7.5，turn 事件流见 `agent-chat-latency.md`。
@@ -75,7 +77,7 @@ code_anchor: [frontend]
 - 头像 = agent 的平台图标；`[你的 agent]` 徽章只在「我的」agent 上出现（别人的 agent 不带）。
 - 引用块左侧 2px 竖线 + 作者名 + 原文单行截断（120 字）；点击滚到原消息并高亮 1.5s。
 - 长消息默认折叠：正文高度超过 `320px` 即收起，底部渐隐 + 「展开全文」/「收起」；完整正文始终在 DOM 里，复制/引用/`@` 不受折叠影响（`components/chat/collapsible-content.tsx`）。
-- **CLI 原始事件 JSON 不进正文**：老 listener 在流式为空时会拿 CLI stdout 兜底，把 `{"type":"system","subtype":"hook_started","hook_name":"SessionStart:resume",…}` 整行当回复落库（还被 `[:4000]` 截断，收尾的 `}` 都切掉了），渲染出来横着撑破气泡（item 223）。两层处理：落库侧 `application/content_guard.py` 的 `fold_cli_event_text` 把「整行 = 一个 CLI 事件对象」折成一句「系统钩子 SessionStart:resume（原始事件已省略）」，并 `logger.warning` 留痕；渲染侧 `lib/event-json.ts` 的 `parseCliEventJson` 对历史脏数据同样折成一行、点击展开原文（截断到不以 `}` 结尾的也认）。判据是 `type` + `subtype`/`hook_name`，正常回复里贴的 JSON 代码块不误伤。另：无空白且 ≥200 字的超长串折成「超长文本 · N 字」，正文样式带 `overflow-wrap:anywhere`，任何内容都不再撑破容器。
+- 聊天正文按原文渲染，CLI 流事件由运行事件组件展示。用户主动粘贴的 JSON 允许作为普通消息阅读；超过 200 字的无空白长串可折叠并展开查看全文。
 - 悬停才出操作条（桌面）；移动端长按出菜单。
 - 系统消息（入群/改名/撤回通知）居中灰条，`type=system`，不可回复。
 - **工具调用合组**：同一轮的工具卡默认折成一行「N 个工具调用 · ToolSearch×6 Terminal×5 …」，点击才铺开逐张明细。十几个工具卡平铺会把正文挤没，而逐个默认展开对旁观者没有信息量。组头右侧露出**正在跑的那个工具名**（`运行中 · Terminal`），折叠也不丢「它还在转」；单个工具仍走原卡片（合组要两个以上才有意义）。派生逻辑是纯函数 `summarizeToolCalls`（`lib/turn-events.ts`），单测在 `lib/turn-events.test.ts`。

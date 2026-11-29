@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 /**
  * Agent 详情 · 上下文管理 tab（item 243 S3）。
@@ -7,8 +8,7 @@ import { EmptyState, ErrorState } from "@/components/market/data-state";
  * 契约来源 `docs/design/agent-context-management.md` §6.2，字段逐字对齐
  * `app/agent/application/context_audit.py` 的 `session_item`。
  *
- * 老数据（`context_session_id IS NULL`）不在列表里出现：没有 CLI 会话 id 的轮次
- * 混成一个「未分组」既点不开也解释不清，后端默认过滤掉了（见 `include_ungrouped`）。
+ * 服务端按已上报的 CLI 会话 id 聚合，缺报字段按运行状态展示。
  */
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -129,7 +129,7 @@ function SessionCell({ item }: { item: AdminContextSessionItem }) {
   );
 }
 
-export function ContextTab({ agentId }: { agentId: number }) {
+export function ContextTab({ agentId }: { agentId: AgentId }) {
   const navigate = useNavigate();
   const me = useQuery(adminMeQueryOptions);
   const canRead = canReadPrompts(

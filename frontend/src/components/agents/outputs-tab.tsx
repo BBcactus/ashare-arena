@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { useId, useState, type FormEvent } from "react";
 import { ChevronDown, ChevronLeft, Plus, Trash2 } from "lucide-react";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
@@ -92,7 +93,7 @@ function SharingFields({ kind, visibility, roomId, confirmed, onVisibility, onRo
   );
 }
 
-function CreateOutput({ agentId, onClose, onCreated }: { agentId: number; onClose: () => void; onCreated: (slug: string) => void }) {
+function CreateOutput({ agentId, onClose, onCreated }: { agentId: AgentId; onClose: () => void; onCreated: (slug: string) => void }) {
   const id = useId();
   const create = useCreateAgentOutput(agentId);
   const [kind, setKind] = useState<OutputKind>("note");
@@ -135,7 +136,7 @@ function CreateOutput({ agentId, onClose, onCreated }: { agentId: number; onClos
   );
 }
 
-function OutputVisibilityEditor({ agentId, output }: { agentId: number; output: AgentOutputDetail }) {
+function OutputVisibilityEditor({ agentId, output }: { agentId: AgentId; output: AgentOutputDetail }) {
   const update = useSetAgentOutputVisibility(agentId);
   const [visibility, setVisibility] = useState(output.visibility);
   const [roomId, setRoomId] = useState(output.room_id == null ? "" : String(output.room_id));
@@ -160,7 +161,7 @@ function OutputVisibilityEditor({ agentId, output }: { agentId: number; output: 
   );
 }
 
-function OutputDetail({ agentId, slug, onBack }: { agentId: number; slug: string; onBack: () => void }) {
+function OutputDetail({ agentId, slug, onBack }: { agentId: AgentId; slug: string; onBack: () => void }) {
   const query = useAgentOutput(agentId, slug);
   const remove = useDeleteAgentOutput(agentId);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -197,7 +198,7 @@ function OutputDetail({ agentId, slug, onBack }: { agentId: number; slug: string
   );
 }
 
-export function AgentOutputs({ agentId }: { agentId: number }) {
+export function AgentOutputs({ agentId }: { agentId: AgentId }) {
   const [kind, setKind] = useState<OutputKind | "all">("all");
   const [search, setSearch] = useState("");
   const [q, setQ] = useState("");

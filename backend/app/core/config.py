@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from uuid import UUID
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -67,7 +68,7 @@ class Settings(BaseSettings):
     em_edge_probe_ttl: float = 600.0
 
     # 交易（切片 B）
-    dev_principal_id: int = 1  # dev 免鉴权时使用的种子账户主人；切片 D 接 identity 后废弃
+    dev_principal_id: UUID | None = None  # dev 免鉴权时使用的种子账户主人；切片 D 接 identity 后废弃
     matcher_enabled: bool = True
     matcher_interval_seconds: float = 3.0
     matcher_batch_size: int = 50

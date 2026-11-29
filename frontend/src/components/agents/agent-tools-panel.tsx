@@ -1,10 +1,11 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useMyAgentTools } from "@/lib/user-queries";
 
 /** 用户作用域的只读工具清单，包含服务端标记为隐藏的工具。 */
-export function AgentToolsPanel({ agentId }: { agentId: number }) {
+export function AgentToolsPanel({ agentId }: { agentId: AgentId }) {
   const query = useMyAgentTools(agentId);
 
   if (query.isLoading) return <TableSkeleton />;

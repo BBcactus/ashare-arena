@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { EmptyState } from "@/components/market/data-state";
 /**
  * 概览页四张卡：今天 / 账户与边界 / 最近发生 / 接入。
@@ -78,7 +79,7 @@ function TodayCard({
   agentId,
   onOpenCalendar,
 }: {
-  agentId: number;
+  agentId: AgentId;
   onOpenCalendar: () => void;
 }) {
   const today = beijingToday();
@@ -253,7 +254,7 @@ function RecentCard({
   agentId,
   onOpenAll,
 }: {
-  agentId: number;
+  agentId: AgentId;
   onOpenAll: () => void;
 }) {
   const { rows, isLoading, actionsError, notesError } =

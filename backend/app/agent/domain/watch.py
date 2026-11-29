@@ -38,6 +38,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Any
+from uuid import UUID
 
 from app.agent.domain.models import WatchItem
 from app.shared.kernel.errors import InvalidArgument
@@ -177,7 +178,7 @@ class WatchHit:
     """一次命中：把 watch 记录与当时的行情事实绑在一起（可审计）。"""
 
     watch_item_id: int
-    agent_id: int
+    agent_id: UUID
     code: str
     name: str
     trigger: WatchTrigger

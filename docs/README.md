@@ -39,7 +39,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 开分支 / 写 commit / 开 PR / 处理 worktree | `.claude/skills/arena-git/SKILL.md` | `CONTRIBUTING.md`（分支 / commit / 合并 / PR 四节） |
 | 定新术语 / 新领域 | [glossary](glossary.md) | [architecture](architecture.md) → [config-and-decoupling](config-and-decoupling.md) |
 | 看接下来做什么 | [roadmap](roadmap.md) | [next-slices](next-slices.md) → [changelog](changelog.md)（已完成） |
-| 评审用户与 Agent UUID 切换及测试数据清理 | [整改方案（草案）](plan/identity-uuid-cutover.md) | [数据模型](data-model.md) → [管理后台](admin-console.md) → [listener](agent-listener.md) |
+| 评审用户与 Agent UUID 切换及测试数据清理 | [实施方案](plan/identity-uuid-cutover.md) | [数据模型](data-model.md) → [管理后台](admin-console.md) → [listener](agent-listener.md) |
 
 ## 领域索引
 

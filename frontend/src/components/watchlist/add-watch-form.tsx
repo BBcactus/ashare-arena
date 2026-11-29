@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { useEffect, useRef, useState } from "react";
 import { Bot, Loader2, Plus, X } from "lucide-react";
 
@@ -28,8 +29,8 @@ import type { MyAgent } from "@/lib/user-auth";
 export interface AddWatchFormProps {
   agents: MyAgent[];
   /** 写进哪个 agent 名下；null = 还没选（有多个 agent 时必须先选，不替用户决定） */
-  agentId: number | null;
-  onAgentIdChange: (agentId: number) => void;
+  agentId: AgentId | null;
+  onAgentIdChange: (agentId: AgentId) => void;
   disabled?: boolean;
 }
 
@@ -122,7 +123,7 @@ export function AddWatchForm({
         on_trigger: once ? "once" : "every",
         // 到期日当天收盘后失效：日期只到天，补北京时间日终
         expires_at: `${expiry}T23:59:59+08:00`,
-        agentId: agentId as number,
+        agentId: agentId!,
       },
       {
         onSuccess: () => {
@@ -221,7 +222,7 @@ export function AddWatchForm({
               <DropdownMenuSeparator />
               <DropdownMenuRadioGroup
                 value={agentId === null ? "" : String(agentId)}
-                onValueChange={(value) => onAgentIdChange(Number(value))}
+                onValueChange={(value) => onAgentIdChange(value)}
               >
                 {agents.map((agent) => (
                   <DropdownMenuRadioItem

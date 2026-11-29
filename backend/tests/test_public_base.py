@@ -27,6 +27,7 @@ from app.identity.domain.models import (
 )
 from app.main import app
 from app.shared.kernel.base_url import public_base
+from tests.identity_fixtures import agent_uuid, principal_uuid, user_uuid
 
 DOMAIN = "https://ashare-arena.cn"
 
@@ -51,8 +52,8 @@ def _request(headers: dict[str, str] | None = None, scheme: str = "http") -> Req
 
 def _agent() -> Agent:
     return Agent(
-        id=7,
-        principal_id=107,
+        id=agent_uuid(7),
+        principal_id=principal_uuid(107),
         name="a7",
         role="稳健打板手",
         mandate=Mandate(
@@ -65,7 +66,7 @@ def _agent() -> Agent:
         auto_level=AutoLevel.L2,
         autoexec_enabled=False,
         memory_namespace="agent.a7",
-        owner_user_id=1,
+        owner_user_id=user_uuid(1),
     )
 
 
@@ -132,7 +133,7 @@ def test_connect_payload_uses_the_public_domain(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(user_routes, "_owned_agent", _owned)
     app.dependency_overrides[require_user] = lambda: SimpleNamespace(user=SimpleNamespace(id=1))
     try:
-        response = TestClient(app).get("/api/v1/my/agents/7/connect")
+        response = TestClient(app).get(f"/api/v1/my/agents/{agent_uuid(7)}/connect")
     finally:
         app.dependency_overrides.clear()
 

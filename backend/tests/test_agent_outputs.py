@@ -35,9 +35,10 @@ from app.agent.domain.outputs import (
 )
 from app.agent.infrastructure.output_store import OutputFileStore
 from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
+from tests.identity_fixtures import agent_uuid
 
-AGENT_ID = 7
-OTHER_AGENT_ID = 8
+AGENT_ID = agent_uuid(7)
+OTHER_AGENT_ID = agent_uuid(8)
 AS_OF = datetime(2026, 11, 26, 15, 5, tzinfo=UTC)
 
 

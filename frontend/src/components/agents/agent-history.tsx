@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { EmptyState } from "@/components/market/data-state";
 import { useState, type ReactNode } from "react";
 import { Bot, History, Zap } from "lucide-react";
@@ -86,7 +87,7 @@ export function TimelineRow({
 }
 
 /** 历史时间线：运行账 + 相关事件，后端分页、时间倒序。 */
-export function AgentHistory({ agentId }: { agentId: number }) {
+export function AgentHistory({ agentId }: { agentId: AgentId }) {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [selected, setSelected] = useState<AgentHistoryItem | null>(null);

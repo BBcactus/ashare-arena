@@ -1,3 +1,4 @@
+import type { AgentId, UserId } from "@/lib/identity-ids";
 import { useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
@@ -21,9 +22,9 @@ import type { UploadedAttachment } from "@/lib/room-types";
 import { useMarkDmRead } from "@/lib/user-queries";
 
 export interface DmViewProps {
-  agentId: number;
+  agentId: AgentId;
   /** 当前登录用户 id：自己发的消息可撤（未登录为 null） */
-  userId?: number | null;
+  userId?: UserId | null;
   listToggle: React.ReactNode;
 }
 
@@ -47,7 +48,7 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [sessionPickerOpen, setSessionPickerOpen] = useState(false);
   const [commandError, setCommandError] = useState<{
-    agentId: number;
+    agentId: AgentId;
     message: string;
     command?: string;
   } | null>(null);

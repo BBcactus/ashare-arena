@@ -53,10 +53,10 @@ _MEMORY_SYNC_OFF = frozenset({"0", "off", "false", "no", "disabled"})
 class MemoryFileClient(Protocol):
     """listener 需要的两个平台能力（`ArenaClient` 实现；测试用假客户端）。"""
 
-    async def memory_files(self, agent_id: int) -> list[dict[str, Any]] | None: ...
+    async def memory_files(self, agent_id: str) -> list[dict[str, Any]] | None: ...
 
     async def upload_memory_file(
-        self, agent_id: int, *, path: str, content: str, base_version: int
+        self, agent_id: str, *, path: str, content: str, base_version: int
     ) -> dict[str, Any]: ...
 
 
@@ -295,7 +295,7 @@ def _fit(lines: list[str], max_chars: int) -> str:
 
 
 async def sync_from_server(
-    client: MemoryFileClient, agent_id: int, agent_dir: Path
+    client: MemoryFileClient, agent_id: str, agent_dir: Path
 ) -> MemorySyncResult:
     """唤醒时按版本下发；本地有未上传改动时不覆盖。"""
     result = MemorySyncResult()
@@ -347,7 +347,7 @@ async def sync_from_server(
 
 
 async def upload_to_server(
-    client: MemoryFileClient, agent_id: int, agent_dir: Path
+    client: MemoryFileClient, agent_id: str, agent_dir: Path
 ) -> MemorySyncResult:
     """轮末上传本地改动；409 时保存服务端副本并记下冲突（不再自动重试同一条）。"""
     result = MemorySyncResult()

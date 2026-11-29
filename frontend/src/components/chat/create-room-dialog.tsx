@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { EmptyState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
 import { Check, Loader2, Users } from "lucide-react";
@@ -39,12 +40,12 @@ export function CreateRoomDialog({
 }: CreateRoomDialogProps) {
   const [innerOpen, setInnerOpen] = useState(false);
   const [name, setName] = useState("");
-  const [picked, setPicked] = useState<number[]>([]);
+  const [picked, setPicked] = useState<AgentId[]>([]);
   const create = useCreateRoom();
   const controlled = open !== undefined;
   const isOpen = controlled ? Boolean(open) : innerOpen;
 
-  const toggle = (agentId: number) => {
+  const toggle = (agentId: AgentId) => {
     setPicked((prev) =>
       prev.includes(agentId)
         ? prev.filter((id) => id !== agentId)

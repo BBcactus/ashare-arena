@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
+from uuid import UUID
 
 # 新用户默认本金 100 万
 DEFAULT_USER_CAPITAL = Decimal("1000000.00")
@@ -32,7 +33,7 @@ class UserCapitalPool:
     """一个 user principal 的本金池。"""
 
     id: int | None
-    principal_id: int
+    principal_id: UUID
     total_capital: Decimal
     available_capital: Decimal
     created_at: datetime | None = None
@@ -47,11 +48,11 @@ class UserCapitalPool:
 class CapitalTransferRecord:
     """本金流水（append-only）。"""
 
-    principal_id: int
+    principal_id: UUID
     kind: CapitalTransferKind
     amount: Decimal
     pool_balance_after: Decimal
-    account_id: int | None = None
+    account_id: UUID | None = None
     account_balance_after: Decimal | None = None
     note: str = ""
     operator: str = ""
@@ -64,7 +65,7 @@ class CapitalTransferRecord:
 class CapitalPoolRow:
     """管理端列表：池 + 显示名 + 活跃个人账户数。"""
 
-    principal_id: int
+    principal_id: UUID
     display_name: str
     total_capital: Decimal
     available_capital: Decimal

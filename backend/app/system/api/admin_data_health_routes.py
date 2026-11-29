@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from typing import Annotated, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
@@ -150,7 +151,7 @@ async def admin_data_health_repair_all(
 
 @router.post("/orphan-accounts/{account_id}/archive")
 async def admin_archive_orphan_account(
-    account_id: int,
+    account_id: UUID,
     body: ArchiveAccountBody,
     admin: _WriteDep,
     session: _SessionDep,

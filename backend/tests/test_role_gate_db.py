@@ -30,12 +30,12 @@ RESEARCH_CAPS = ["market.read", "account.read", "strategy.read", "strategy.write
 
 
 class GateFixture(NamedTuple):
-    agent_id: int
-    agent_principal_id: int
-    owner_user_id: int
-    owner_principal_id: int
+    agent_id: uuid.UUID
+    agent_principal_id: uuid.UUID
+    owner_user_id: uuid.UUID
+    owner_principal_id: uuid.UUID
     role_name: str
-    account_id: int
+    account_id: uuid.UUID
     apikey: str
 
 
@@ -66,7 +66,7 @@ async def _create(tag_suffix: str, *, kind: str) -> GateFixture:
     allowed_playbooks = ["dragon_head", "first_board"] if kind == "trading" else []
     forbidden = ["chase_limit_up", "averaging_down"]
     async with session_scope() as session:
-        owner_principal_id = int(
+        owner_principal_id = (
             (
                 await session.execute(
                     text(
@@ -77,7 +77,7 @@ async def _create(tag_suffix: str, *, kind: str) -> GateFixture:
                 )
             ).scalar_one()
         )
-        owner_user_id = int(
+        owner_user_id = (
             (
                 await session.execute(
                     text(
@@ -116,7 +116,7 @@ async def _create(tag_suffix: str, *, kind: str) -> GateFixture:
                 "output_contract": json.dumps(profile["output_contract"]),
             },
         )
-        agent_principal_id = int(
+        agent_principal_id = (
             (
                 await session.execute(
                     text(
@@ -127,7 +127,7 @@ async def _create(tag_suffix: str, *, kind: str) -> GateFixture:
                 )
             ).scalar_one()
         )
-        agent_id = int(
+        agent_id = (
             (
                 await session.execute(
                     text(
@@ -145,7 +145,7 @@ async def _create(tag_suffix: str, *, kind: str) -> GateFixture:
                 )
             ).scalar_one()
         )
-        account_id = int(
+        account_id = (
             (
                 await session.execute(
                     text(

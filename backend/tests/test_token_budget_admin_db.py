@@ -11,6 +11,7 @@ import uuid
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from typing import Any, NamedTuple
+from uuid import UUID
 
 import pytest
 import pytest_asyncio
@@ -19,14 +20,15 @@ from sqlalchemy import text
 from app.agent.api.admin_agent_routes import admin_agent_cost, admin_agent_runs, admin_cost_overview
 from app.shared.events.domain.usage import TokenUsage
 from app.shared.infra.db import session_scope
+from tests.identity_fixtures import agent_uuid
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 CN = timezone(timedelta(hours=8))
 
 
 class Fixture(NamedTuple):
-    agent_id: int
-    principal_id: int
+    agent_id: UUID
+    principal_id: UUID
     measured_run: int
     unmeasured_run: int
     skipped_wake: int
@@ -39,7 +41,7 @@ async def _create_agent() -> Fixture:
     tag = f"item111-{uuid.uuid4().hex[:10]}"
     today = datetime.now(CN).replace(hour=1, minute=0, second=0, microsecond=0)
     async with session_scope() as session:
-        principal_id = int(
+        principal_id = (
             (
                 await session.execute(
                     text(
@@ -50,7 +52,7 @@ async def _create_agent() -> Fixture:
                 )
             ).scalar_one()
         )
-        agent_id = int(
+        agent_id = (
             (
                 await session.execute(
                     text(
@@ -272,22 +274,21 @@ async def test_agent_cost_view_404_for_missing_agent() -> None:
     from app.shared.kernel.errors import NotFound
 
     with pytest.raises(NotFound):
-        await admin_agent_cost(None, 10**9, days=7)  # type: ignore[arg-type]
+        await admin_agent_cost(None, agent_uuid(10**9), days=7)  # type: ignore[arg-type]
 
 
 async def test_overview_lists_agent_with_day_usage_and_limit(fixture: Fixture) -> None:
-    """总览页要能定位到任意 agent：分页取到最后一页（临时 agent 是 id 最大的那个）。"""
+    """按实际分页查找测试 agent，UUID 的字典顺序与创建时间无关。"""
     async with session_scope() as session:
         total = int((await session.execute(text("SELECT count(*) FROM agent"))).scalar_one())
     page_size = 200
-    page = (total + page_size - 1) // page_size
-
-    fact = _fact(
-        await admin_cost_overview(None, page=page, page_size=page_size)  # type: ignore[arg-type]
-    )
-
-    items = {item["agent_id"]: item for item in fact["items"]}
-    mine = items[fixture.agent_id]
+    mine = None
+    for page in range(1, (total + page_size - 1) // page_size + 1):
+        fact = _fact(await admin_cost_overview(None, page=page, page_size=page_size))  # type: ignore[arg-type]
+        mine = next((row for row in fact["items"] if str(row["agent_id"]) == str(fixture.agent_id)), None)
+        if mine is not None:
+            break
+    assert mine is not None
     assert mine["runs"] == 2
     assert mine["measured_tokens"] == 460
     assert mine["unmeasured_runs"] == 1

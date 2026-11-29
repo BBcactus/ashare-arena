@@ -1,6 +1,7 @@
 """Transactional membership and per-event acknowledgements for one listener attempt."""
 
 from datetime import datetime
+from uuid import UUID
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -24,7 +25,7 @@ def compatible(event: Event) -> bool:
     )
 
 
-async def expire_quotes(session: AsyncSession, agent_id: int, now: datetime) -> None:
+async def expire_quotes(session: AsyncSession, agent_id: UUID, now: datetime) -> None:
     rows = (
         await session.execute(
             select(Member, Event.as_of)

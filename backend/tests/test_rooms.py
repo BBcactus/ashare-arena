@@ -34,6 +34,7 @@ from app.agent.domain.models import (
 )
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import DomainError, InvalidArgument, NotFound
+from tests.identity_fixtures import agent_uuid
 
 NOW = datetime(2026, 11, 21, 10, 0, 0, tzinfo=UTC)
 
@@ -513,14 +514,14 @@ async def test_list_room_messages_pages_up_with_before_id() -> None:
 @pytest.mark.asyncio
 async def test_unread_counts_and_mark_read_is_idempotent() -> None:
     repo = FakeRoomRepo()
-    room = await repo.create_room(owner_user_id=7, name="早盘", agent_ids=[1])
+    room = await repo.create_room(owner_user_id=7, name="早盘", agent_ids=[agent_uuid(1)])
     await repo.append_message(
-        room_id=room.id, sender=RoomSender.AGENT, sender_id=1, content="我看好银行"
+        room_id=room.id, sender=RoomSender.AGENT, sender_id=agent_uuid(1), content="我看好银行"
     )
     await repo.append_message(
-        room_id=room.id, sender=RoomSender.AGENT, sender_id=1, content="也在看券商"
+        room_id=room.id, sender=RoomSender.AGENT, sender_id=agent_uuid(1), content="也在看券商"
     )
-    listed = await ListRooms(repo).execute(owner_user_id=7, agent_names={1: "阿戊"})
+    listed = await ListRooms(repo).execute(owner_user_id=7, agent_names={agent_uuid(1): "阿戊"})
     assert listed["items"][0]["unread"] == 2
     assert listed["items"][0]["last_message"]["sender_label"] == "阿戊"
     assert listed["total_unread"] == 2
@@ -532,7 +533,7 @@ async def test_unread_counts_and_mark_read_is_idempotent() -> None:
     # 游标只前进：再传一个更小的 id 不会回退
     again = await read.execute(room_id=room.id, owner_user_id=7, last_read_id=1)
     assert again["owner_last_read_seq"] == latest
-    after = await ListRooms(repo).execute(owner_user_id=7, agent_names={1: "阿戊"})
+    after = await ListRooms(repo).execute(owner_user_id=7, agent_names={agent_uuid(1): "阿戊"})
     assert after["items"][0]["unread"] == 0
 
 

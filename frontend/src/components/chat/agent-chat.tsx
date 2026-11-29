@@ -1,3 +1,4 @@
+import type { AgentId, UserId } from "@/lib/identity-ids";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { Bot, Loader2, RotateCcw } from "lucide-react";
 
@@ -23,11 +24,11 @@ export interface AgentChatProps {
   onRetry: (clientMessageId: string) => void;
   retrying?: boolean;
   /** 当前用户 id：单聊里自己发的消息可撤 */
-  userId?: number | null;
+  userId?: UserId | null;
   /** 本会话 agent id：owner 可撤自己名下 agent 的消息；附件下载也按它取（群聊为 null） */
-  ownAgentIds?: ReadonlySet<number>;
+  ownAgentIds?: ReadonlySet<string>;
   /** 单聊附件属于哪个 agent（群聊不传）：附件下载是 agent 通道 */
-  agentId?: number | null;
+  agentId?: AgentId | null;
   onRecall?: (message: ChatMessage) => void;
   recallingId?: number | null;
   /** 更早的消息还有没有（首屏 `has_more` 或上一页的 `has_more`） */
@@ -214,8 +215,8 @@ export function AgentChat({
                     // agent 消息的归属看 agent_id 在不在这条会话的 agent 里
                     senderId:
                       message.role === "user"
-                        ? (userId ?? -1)
-                        : (message.agent_id ?? -1),
+                        ? (userId ?? null)
+                        : (message.agent_id ?? null),
                     createdAt: message.created_at,
                     recalled,
                   },

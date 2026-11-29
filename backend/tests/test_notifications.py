@@ -28,6 +28,7 @@ from app.notification.infrastructure.templates import NOTIFY_EVENT_TYPES, render
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import EventRecord, NewEvent
 from app.shared.kernel.errors import NotFound
+from tests.identity_fixtures import account_uuid, agent_uuid, user_uuid
 
 NOW = datetime(2026, 11, 22, 10, 0, tzinfo=UTC)
 
@@ -41,10 +42,10 @@ class FakeNotificationRepo:
     def __init__(self) -> None:
         self.rows: list[Notification] = []
         self.contacts: dict[int, AgentContact] = {
-            1: AgentContact(agent_id=1, name="alpha", owner_user_id=7),
-            2: AgentContact(agent_id=2, name="awu", owner_user_id=None),
+            agent_uuid(1): AgentContact(agent_id=agent_uuid(1), name="alpha", owner_user_id=user_uuid(7)),
+            agent_uuid(2): AgentContact(agent_id=agent_uuid(2), name="awu", owner_user_id=None),
         }
-        self.account_agents: dict[int, int] = {10: 1}
+        self.account_agents: dict[int, int] = {account_uuid(10): agent_uuid(1)}
         self._next_id = 1
 
     async def add(self, notification: Notification) -> Notification | None:
@@ -271,11 +272,11 @@ async def test_dispatch_notifies_owner_of_agent_event() -> None:
         "risk.stop_loss",
         subject_type="position",
         subject_id="600519",
-        payload={"account_id": 10, "code": "600519", "return_pct": "-0.1"},
+        payload={"account_id": str(account_uuid(10)), "code": "600519", "return_pct": "-0.1"},
     )
     created = await dispatch.notify_owner(None, event, repo=repo)  # type: ignore[arg-type]
     assert created is not None
-    assert created.recipient_user_id == 7
+    assert created.recipient_user_id == user_uuid(7)
     assert created.kind == "risk_alert"
     assert created.event_id == event.id
     assert "alpha" in created.title
@@ -283,14 +284,14 @@ async def test_dispatch_notifies_owner_of_agent_event() -> None:
 
 async def test_dispatch_skips_agent_without_owner() -> None:
     repo = FakeNotificationRepo()
-    event = _event("risk.daily_loss_limit", subject_id="2", payload={"agent_id": 2})
+    event = _event("risk.daily_loss_limit", subject_id=str(agent_uuid(2)), payload={"agent_id": str(agent_uuid(2))})
     assert await dispatch.notify_owner(None, event, repo=repo) is None  # type: ignore[arg-type]
     assert repo.rows == []
 
 
 async def test_dispatch_skips_non_whitelisted_event() -> None:
     repo = FakeNotificationRepo()
-    event = _event("market.limit_up", payload={"agent_id": 1})
+    event = _event("market.limit_up", payload={"agent_id": str(agent_uuid(1))})
     assert await dispatch.notify_owner(None, event, repo=repo) is None  # type: ignore[arg-type]
     assert repo.rows == []
 
@@ -299,7 +300,7 @@ async def test_dispatch_skips_unresolvable_account() -> None:
     repo = FakeNotificationRepo()
     event = _event(
         "risk.stop_loss", subject_type="position", subject_id="600519",
-        payload={"account_id": 999},
+        payload={"account_id": str(account_uuid(999))},
     )
     assert await dispatch.notify_owner(None, event, repo=repo) is None  # type: ignore[arg-type]
 
@@ -314,7 +315,7 @@ async def test_notification_failure_does_not_block_event(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(dispatch, "notify_owner", boom)
     receipt = await PublishEvent(store).execute(  # type: ignore[arg-type]
-        NewEvent(type="risk.stop_loss", subject_type="agent", subject_id="1")
+        NewEvent(type="risk.stop_loss", subject_type="agent", subject_id=str(agent_uuid(1)))
     )
     assert receipt.created is True
     assert [event.type for event in store.events] == ["risk.stop_loss"]
@@ -326,7 +327,7 @@ async def test_dedupe_key_keeps_single_notification() -> None:
     repo = FakeNotificationRepo()
     event = _event(
         "risk.daily_loss_limit",
-        payload={"agent_id": 1, "loss_pct": "0.08", "limit_pct": "0.05"},
+        payload={"agent_id": str(agent_uuid(1)), "loss_pct": "0.08", "limit_pct": "0.05"},
         dedupe_key="dailyloss:1:2026-11-22",
     )
     first = await dispatch.notify_owner(None, event, repo=repo)  # type: ignore[arg-type]

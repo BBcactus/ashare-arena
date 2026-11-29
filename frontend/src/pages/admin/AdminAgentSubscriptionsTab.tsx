@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { useQuery } from "@tanstack/react-query";
 
 import { EmptyState, ErrorState } from "@/components/market/data-state";
@@ -57,7 +58,7 @@ function budgetValue(key: string, value: unknown): string {
  * 数据与概览页原来的「唤醒订阅」区块同源，单独成页是为了让「工具」与「订阅」
  * 两个可见面各占一个 tab，不再挤在概览里。
  */
-export function AdminAgentSubscriptionsTab({ agentId }: { agentId: number }) {
+export function AdminAgentSubscriptionsTab({ agentId }: { agentId: AgentId }) {
   const subscriptions = useQuery({
     queryKey: ["admin", "agent", agentId, "subscriptions"],
     queryFn: () => getAdminAgentSubscriptions(agentId),

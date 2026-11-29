@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { EmptyState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -14,7 +15,7 @@ import { changeClass, formatAmount, formatRatioPct } from "@/lib/format";
 interface LeaderboardTableProps {
   rows: LeaderboardRow[];
   /** 用户视角：名下所有 agent 都标「我」，不只是一个 */
-  myAgentIds?: number[];
+  myAgentIds?: AgentId[];
 }
 
 const MEDAL: Record<number, string> = { 1: "🥇", 2: "🥈", 3: "🥉" };

@@ -1,3 +1,4 @@
+import type { AgentId, PrincipalId } from "@/lib/identity-ids";
 /**
  * agent 领域接口类型（对话 / 自选 / 身份）。
  *
@@ -13,7 +14,7 @@ export type OutputVisibility = "private" | "owner" | "room";
 
 export interface AgentOutput {
   id: number;
-  agent_id: number;
+  agent_id: AgentId;
   slug: string;
   kind: OutputKind;
   title: string;
@@ -68,7 +69,7 @@ export type WatchSource = "agent" | "user";
 export interface ChatMessage {
   id: number;
   /** 这条对话属于哪个 agent（单聊归属判定用） */
-  agent_id?: number | null;
+  agent_id?: AgentId | null;
   role: MessageRole;
   content: string;
   trace_id: string | null;
@@ -200,7 +201,7 @@ export interface WatchFact {
 
 /** 用户视角的自选条目：多一个归属 agent（写操作要打给这个 agent）。 */
 export interface MyWatchItem extends WatchItem {
-  agent_id: number;
+  agent_id: AgentId;
   agent_name: string;
 }
 
@@ -225,8 +226,8 @@ export interface Mandate {
 
 /** `GET /api/v1/agent/me`（开发模式未配 apikey 时后端退化为第一个 agent）。 */
 export interface AgentMe {
-  agent_id: number;
-  principal_id: number;
+  agent_id: AgentId;
+  principal_id: PrincipalId;
   name: string;
   role: string;
   status: "active" | "paused" | "disabled";
@@ -256,13 +257,13 @@ export type QuotesResult = ToolResult<QuotesFact>;
 export interface SendDirectiveResult {
   message: ChatMessage;
   event_id: number;
-  woken_agents: number[];
+  woken_agents: AgentId[];
 }
 
 export interface SendMessageResult {
   message: ChatMessage;
   event_id: number | null;
-  woken_agents: number[];
+  woken_agents: AgentId[];
   batch_id: string;
   /** 幂等命中：同一条 message 已存在，不会再唤醒 */
   deduped: boolean;
@@ -385,6 +386,6 @@ export interface EventDetailFact {
   event: EventRecord;
   /** 同 trace 的上下游事件（按 id 升序） */
   chain: EventRecord[];
-  agent_id: number;
+  agent_id: AgentId;
 }
 

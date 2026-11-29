@@ -39,8 +39,9 @@ from app.strategy.infrastructure.seed import (
     PRESET_ROLE_SUBSCRIPTIONS,
     PRESET_ROLES,
 )
+from tests.identity_fixtures import agent_uuid
 
-AGENT_ID = 990001
+AGENT_ID = agent_uuid(990001)
 
 
 class FakeStore:
@@ -431,7 +432,7 @@ _SETUP_SQL = [
         "as_of timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now())"
     ),
     (
-        'CREATE TABLE wake_policy (agent_id integer PRIMARY KEY, "on" jsonb NOT NULL '
+        'CREATE TABLE wake_policy (agent_id uuid PRIMARY KEY, "on" jsonb NOT NULL '
         "DEFAULT '[]'::jsonb, \"where\" jsonb NOT NULL DEFAULT '{}'::jsonb, "
         "priority smallint NOT NULL DEFAULT 2, budget jsonb NOT NULL DEFAULT '{}'::jsonb)"
     ),

@@ -1,3 +1,4 @@
+import type { AgentId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { useEffect, useMemo, useState } from "react";
 import { Bot, Trophy } from "lucide-react";
@@ -84,14 +85,14 @@ export function ArenaPage() {
   );
 
   // 用户视角：每个 agent 各自的报名状态，报名/退赛都要指定替哪个 agent 操作
-  const statusOf = (agentId: number): EntryState => {
+  const statusOf = (agentId: AgentId): EntryState => {
     const index = myAgentIds.indexOf(agentId);
     const status = index >= 0 ? entries[index]?.data?.status : null;
     return (status ?? "none") as EntryState;
   };
   const entriesPending = entries.some((entry) => entry.isPending);
 
-  const [targetId, setTargetId] = useState<number | null>(null);
+  const [targetId, setTargetId] = useState<AgentId | null>(null);
   const enteredId = myAgents.find(
     (agent) => statusOf(agent.agent_id) === "active"
   )?.agent_id;
@@ -158,7 +159,7 @@ export function ArenaPage() {
               <DropdownMenuSeparator />
               <DropdownMenuRadioGroup
                 value={String(target.agent_id)}
-                onValueChange={(value) => setTargetId(Number(value))}
+                onValueChange={(value) => setTargetId(value)}
               >
                 {myAgents.map((agent) => (
                   <DropdownMenuRadioItem

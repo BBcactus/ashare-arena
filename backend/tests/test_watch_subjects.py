@@ -26,6 +26,7 @@ from app.agent.domain.watch import (
     normalize_watch_target,
 )
 from app.shared.events.domain.render import render_event
+from tests.identity_fixtures import agent_uuid
 from tests.test_chat_watchlist import FakeAgentRepo
 from tests.test_watch_evaluator import (
     NOW,
@@ -304,12 +305,12 @@ async def test_evaluator_publishes_index_hit_with_subject_kind() -> None:
     assert indexes.calls == [["sh"]]
     event = store.events[0]
     assert event.payload["subject_kind"] == "index"
-    assert event.payload["target_agent_id"] == 1
+    assert event.payload["target_agent_id"] == agent_uuid(1)
     assert event.payload["code"] == "sh"
     assert event.payload["name"] == "上证指数"
     assert event.payload["price"] == "3500"
     assert event.payload["metrics"] == {"price": "3500", "change_pct": "0.03"}
-    assert event.dedupe_key == "watch_hit:1:1:sh:2026-11-20:custom"
+    assert event.dedupe_key == f"watch_hit:{agent_uuid(1)}:1:sh:2026-11-20:custom"
 
 
 @pytest.mark.asyncio
@@ -322,7 +323,7 @@ async def test_evaluator_publishes_breadth_hit() -> None:
         ),
     )
     repo, store = FakeWatchRepo([item]), FakeEventStore()
-    store.subscribe(1)
+    store.subscribe(agent_uuid(1))
     breadth = FakeBreadth(_breadth_subject())
 
     result = await EvaluateWatches(
@@ -334,7 +335,7 @@ async def test_evaluator_publishes_breadth_hit() -> None:
     assert payload["subject_kind"] == "breadth"
     assert payload["price"] is None
     assert payload["metrics"]["advancing_count"] == "3200"
-    assert store.wakes == [(1, 1)]
+    assert store.wakes == [(1, agent_uuid(1))]
 
 
 @pytest.mark.asyncio
@@ -390,7 +391,7 @@ async def test_add_watch_persists_index_target() -> None:
     repo = FakeAgentRepo()
 
     fact = await AddWatch(repo).execute(
-        agent_id=1,
+        agent_id=agent_uuid(1),
         code="SH",
         conditions=[_cond("change_pct", ">=", 0.02)],
         now=NOW,
@@ -408,7 +409,7 @@ async def test_add_watch_persists_breadth_target() -> None:
     repo = FakeAgentRepo()
 
     fact = await AddWatch(repo).execute(
-        agent_id=1,
+        agent_id=agent_uuid(1),
         code="market",
         conditions=[_cond("limit_up_count", ">=", 50)],
         now=NOW,
@@ -423,7 +424,7 @@ async def test_add_watch_persists_breadth_target() -> None:
 async def test_add_watch_rejects_breadth_without_conditions() -> None:
     repo = FakeAgentRepo()
     with pytest.raises(WatchBadRequest) as excinfo:
-        await AddWatch(repo).execute(agent_id=1, code="market", now=NOW)
+        await AddWatch(repo).execute(agent_id=agent_uuid(1), code="market", now=NOW)
     assert excinfo.value.http_status == 400
     assert repo.watch == []
 
@@ -433,7 +434,7 @@ async def test_add_watch_rejects_metric_outside_target_kind() -> None:
     repo = FakeAgentRepo()
     with pytest.raises(WatchBadRequest):
         await AddWatch(repo).execute(
-            agent_id=1, code="sh", conditions=[_cond("limit_up", ">=", 1)], now=NOW
+            agent_id=agent_uuid(1), code="sh", conditions=[_cond("limit_up", ">=", 1)], now=NOW
         )
     assert repo.watch == []
 

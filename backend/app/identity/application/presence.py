@@ -13,6 +13,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from uuid import UUID
 
 from app.core.config import settings
 from app.shared.kernel.time import now_utc, to_beijing_iso
@@ -87,7 +88,7 @@ def manual_after_seconds() -> float:
 async def heartbeat(
     repo,
     *,
-    agent_id: int,
+    agent_id: UUID,
     kind: str = DEFAULT_KIND,
     endpoint: str = "",
     version: str = "",
@@ -126,7 +127,7 @@ async def heartbeat(
     }
 
 
-async def listener_capability_gap(repo, *, agent_id: int) -> tuple[str, list[str]] | None:
+async def listener_capability_gap(repo, *, agent_id: UUID) -> tuple[str, list[str]] | None:
     """认领方 listener 的版本与**缺失能力**；没有通道行（老 listener 不心跳）返回 None。
 
     为什么要在认领这一刻问：listener 版本不同，能报的东西就不同。旧版认领唤醒也能跑，
@@ -154,7 +155,7 @@ _claimers: dict[int, dict[str, float]] = {}
 
 
 def note_claim_listener(
-    agent_id: int, listener_id: str, *, now: float | None = None
+    agent_id: UUID, listener_id: str, *, now: float | None = None
 ) -> list[str]:
     """记下这次认领的 listener 进程，返回窗口内**仍在认领的其它** process id（双跑现场）。
 

@@ -8,12 +8,22 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, ForeignKey, Index, UniqueConstraint, func, text
+from sqlalchemy import Boolean, ForeignKey, Index, UniqueConstraint, Uuid, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.shared.infra.columns import ID, PCT, TEXT, TZ
 from app.shared.infra.db import Base
+
+
+class IdentityUuidMap(Base):
+    """Lookup for pre-cutover audit targets. New identities need no legacy mapping."""
+
+    __tablename__ = "identity_uuid_map"
+
+    kind: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    legacy_id: Mapped[int] = mapped_column(ID, primary_key=True)
+    value: Mapped[uuid.UUID] = mapped_column(Uuid, unique=True, nullable=False)
 
 
 class Principal(Base):
@@ -22,7 +32,7 @@ class Principal(Base):
     __tablename__ = "principal"
     __table_args__ = (Index("ix_principal_kind", "kind"),)
 
-    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, server_default=text("gen_random_uuid()"))
     kind: Mapped[str] = mapped_column(TEXT, nullable=False)  # owner | agent
     display_name: Mapped[str] = mapped_column(TEXT, nullable=False)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
@@ -46,8 +56,8 @@ class Agent(Base):
         Index("ix_agent_owner", "owner_user_id"),
     )
 
-    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    principal_id: Mapped[int] = mapped_column(ID, nullable=False)
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, server_default=text("gen_random_uuid()"))
+    principal_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     name: Mapped[str] = mapped_column(TEXT, nullable=False)
     role: Mapped[str] = mapped_column(TEXT, nullable=False)  # 稳健打板手 / 趋势跟随…
     max_position_pct: Mapped[float] = mapped_column(PCT, nullable=False, server_default=text("0.20"))
@@ -73,7 +83,7 @@ class Agent(Base):
     engine: Mapped[str | None] = mapped_column(TEXT)
     engine_bound_at: Mapped[datetime | None] = mapped_column(TZ)
     # 归属用户（principal kind=user）；NULL = 平台公共 agent（dev/历史数据）
-    owner_user_id: Mapped[int | None] = mapped_column(ID)
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
@@ -104,8 +114,8 @@ class AgentPlaybookLink(Base):
         Index("ix_agent_playbook_link_playbook", "playbook_id"),
     )
 
-    agent_id: Mapped[int] = mapped_column(
-        ID, ForeignKey("agent.id", ondelete="CASCADE"), primary_key=True
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("agent.id", ondelete="CASCADE"), primary_key=True
     )
     playbook_id: Mapped[int] = mapped_column(
         ID, ForeignKey("playbook.id", ondelete="CASCADE"), primary_key=True
@@ -123,8 +133,8 @@ class UserAccount(Base):
         Index("ix_user_account_status", "status"),
     )
 
-    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    principal_id: Mapped[int] = mapped_column(ID, nullable=False)
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, server_default=text("gen_random_uuid()"))
+    principal_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     username: Mapped[str] = mapped_column(TEXT, nullable=False)
     password_hash: Mapped[str] = mapped_column(TEXT, nullable=False)
     display_name: Mapped[str] = mapped_column(TEXT, nullable=False)
@@ -143,7 +153,7 @@ class ApiKey(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    principal_id: Mapped[int] = mapped_column(ID, nullable=False)
+    principal_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     key_hash: Mapped[str] = mapped_column(TEXT, nullable=False)
     name: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'default'"))
     status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
@@ -163,8 +173,8 @@ class PairingCode(Base):
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    principal_id: Mapped[int] = mapped_column(ID, nullable=False)
-    agent_id: Mapped[int | None] = mapped_column(ID)
+    principal_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     code_hash: Mapped[str] = mapped_column(TEXT, nullable=False)
     engine: Mapped[str | None] = mapped_column(TEXT)  # 这个码发给哪个 CLI
     expires_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
@@ -182,8 +192,8 @@ class PrincipalSession(Base):
     )
 
     session_id: Mapped[str] = mapped_column(TEXT, primary_key=True)
-    principal_id: Mapped[int] = mapped_column(ID, nullable=False)
-    agent_id: Mapped[int | None] = mapped_column(ID)
+    principal_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     kind: Mapped[str] = mapped_column(TEXT, nullable=False)  # wake/chat/bridge
     origin: Mapped[str] = mapped_column(
         TEXT, nullable=False, server_default=text("'event'")
@@ -204,7 +214,7 @@ class BridgeChannel(Base):
     __table_args__ = (Index("ix_bridge_channel_agent", "agent_id", "status"),)
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     kind: Mapped[str] = mapped_column(TEXT, nullable=False)  # webhook/sse/poll
     endpoint: Mapped[str | None] = mapped_column(TEXT)
     status: Mapped[str] = mapped_column(

@@ -188,11 +188,11 @@ class ArenaClient:
 
     # -- 记忆文件快照（item 243 S4，`docs/agent-memory.md` §3）-------------
 
-    async def memory_files(self, agent_id: int) -> list[dict[str, Any]] | None:
+    async def memory_files(self, agent_id: str) -> list[dict[str, Any]] | None:
         """拉服务端记忆快照（含正文）。失败返回 `None`：本轮沿用本地文件，绝不清空。"""
         try:
             response = await self._shared().get(
-                self._url(f"/agents/{int(agent_id)}/memory/files"),
+                self._url(f"/agents/{agent_id}/memory/files"),
                 headers=self._headers,
             )
             response.raise_for_status()
@@ -204,11 +204,11 @@ class ArenaClient:
             return None
 
     async def upload_memory_file(
-        self, agent_id: int, *, path: str, content: str, base_version: int
+        self, agent_id: str, *, path: str, content: str, base_version: int
     ) -> dict[str, Any]:
         """上传一份记忆快照；409 抛 `MemoryFileConflict`（带服务端当前正文）。"""
         response = await self._shared().post(
-            self._url(f"/agents/{int(agent_id)}/memory/files"),
+            self._url(f"/agents/{agent_id}/memory/files"),
             json={"path": path, "content": content, "base_version": int(base_version)},
             headers=self._headers,
         )
@@ -389,7 +389,7 @@ class ArenaClient:
         except Exception:  # noqa: BLE001 - 群聊回灌失败不该拖垮整轮
             return None
 
-    async def claim(self, *, agent_id: int | None = None, limit: int = 5) -> list[dict]:
+    async def claim(self, *, agent_id: str | None = None, limit: int = 5) -> list[dict]:
         """取走待投递的唤醒项（幂等：同一 wake 不会被两个 listener 同时拿到）。"""
         params: dict[str, Any] = {"limit": limit}
         if agent_id is not None:
@@ -522,7 +522,7 @@ class ArenaClient:
             logger.warning("读重建键失败（本轮按无参赛算）：%s", exc)
             return {}
 
-    async def stream_wakes(self, *, agent_id: int) -> AsyncIterator[dict[str, Any]]:
+    async def stream_wakes(self, *, agent_id: str) -> AsyncIterator[dict[str, Any]]:
         """SSE 长连接：服务端推一条唤醒就 yield 一次；断线由调用方退避重连。"""
         timeout = httpx.Timeout(self.timeout, read=SSE_READ_TIMEOUT_SECONDS)
         async with httpx.AsyncClient(timeout=timeout) as client, client.stream(

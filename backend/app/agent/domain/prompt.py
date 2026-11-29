@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
+from uuid import UUID
 
 #: 单条 prompt 上限（文档 §5.3）。超限截断而不是拒绝：审计旁路不能因为 prompt 变长
 #: 就让整轮交易失败。
@@ -64,7 +65,7 @@ class PromptSnapshot:
     `agent_id` 来自鉴权身份，不从 body 取——agent 不能替别人写审计。
     """
 
-    agent_id: int
+    agent_id: UUID
     session_id: str
     variant: str
     attempt: int
