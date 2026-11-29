@@ -107,13 +107,24 @@ cd frontend && npm test                                           # 前端纯逻
   所以测试文件里只能写纯逻辑——不碰 JSX、不碰 React 组件。放 `src/lib/*.test.ts`，`npm test`
   用 `node --test "src/**/*.test.ts"` 扫全目录；`tsc -b` 也照常类型检查它们。
   典型对象：解包/映射/AI 状态串这类「错了页面就空白」的纯函数（如 `src/lib/account-scope.ts`）。
+  实测基线（2026-11-29，本分支基点，Node 24.14.0，`npm ci` 后）：`npm test` → **217 passed / 0 failed**；
+  `npm run lint` → 15 处存量命中、新增 0（EXIT=0）；`npm run typecheck`（`tsc -b`）→ 0 error。
 
 - `mypy` 配置在 `backend/pyproject.toml`（`explicit_package_bases = true`，否则 `app.x` 和 `x` 会被
   当成两个模块报 "Source file found twice"）。
-- **存量代码还有约 460 条历史类型告警**（2026-11-29 基线 `origin/main@0fabdd1`，mypy 2.4.1 跑
-  `python -m mypy app` 实测 **459 errors / 102 files**；mypy 1.13 / 1.18 口径 **497 errors / 107 files**，
-  量级一致。主要是 `X | None` 容器属性的 `union-attr`）。这是**非阻塞债**：CI 当前不跑 mypy，
-  等 CI 恢复 mypy 后按当时的 mypy 版本重新统计，不拿旧数字当门禁。
+- **存量代码还有一批历史类型告警，属于非阻塞债**（CI 当前不跑 mypy）。引用这些数字必须带命令和版本：
+  2026-11-29 在 `origin/develop@499571b`（`origin/main@0fabdd1` 同结果）用 **mypy 2.4.1 / Python 3.12.10** 实测：
+
+  | 命令 | 结果 |
+  |---|---|
+  | `python -m mypy app` | **459 errors / 102 files**（检查 435 个源文件） |
+  | `python -m mypy app tests` | 3234 errors / 270 files（697） |
+  | `python -m mypy app tests scripts` | 3248 errors / 275 files（727） |
+  | `python -m mypy .` | 3250 errors / 276 files（826） |
+  | `python -m mypy app/trading/application` | 57 errors / 9 files |
+
+  历史记录里出现过「382 errors / 90 files」，同机同提交复跑不出来（mypy 1.13 / 1.18 上 `mypy app` 是 497 / 107），
+  多半是当时 mypy 版本或插件不同；再引用前先按上表重跑，不要留孤立数字。
   当前口径是「新改的文件不新增告警」，不是「一次清零」。改动后至少对改过的文件跑一遍：
   `.venv/Scripts/python.exe -m mypy app/trading/application/orders.py`。
 

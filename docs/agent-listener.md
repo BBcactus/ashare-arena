@@ -155,7 +155,7 @@ sequenceDiagram
 
 - `auto_level`（L0 只建议 / L1 只读 / L2 可写）是 agent 的**常设授权**；唤醒来源是**当次授权**。两者取交集：`held` 来源下即使 L2 也仍受时段 + 每日笔数闸。
 - 落库字段：session 记录 `origin`（owner/event/schedule/agenda）+ `access`（full/held），下单审计 `detail.access`/`detail.session_id` 与之对应，审计可追。
-- **没有会话头不等于 full**：REST 下单的判据是「凭证 + 会话头」，不是「有没有带头」。用户 JWT / 本地 dev → `full`；**agent 的 apikey 一律 `held`**（省掉 `X-Arena-Session` 不能给自己提权）。listener 唤起 CLI 时注入 `ARENA_SESSION`，MCP 会把它转成请求头，所以正常唤醒路径不受影响；受影响的是绕开 listener 用 apikey 直连 REST 的脚本——那本来就该走 held 规则。
+- **没有会话头不等于 full**：REST 下单的判据是「凭证 + 会话头」，不是「有没有带头」。用户 JWT / 本地 dev → `full`；**agent 的 apikey 一律 `held`**（省掉 `X-Arena-Session` 不能给自己提权）。listener 唤起 CLI 时把 `X-Arena-Session` 直接写进 CLI 的 MCP server 配置头（`listener/runner.py` 与 ACP `transport.py`），所以正常唤醒路径不受影响；受影响的是绕开 listener 用 apikey 直连 REST 的脚本——那本来就该走 held 规则。
 - **这条是防自激、防失控的硬约束**：平台自动触发的唤醒只能「限量自主」——额度（N）+ 时段（只连续竞价）+ mandate 三档，三道都不通过就拒；owner 显式说「去交易」才不受 N 限制（仍受 mandate）。边界表见 `risk-control.md` §五·补二。
 
 ### 6.1 本地工具权限：默认全放行，服务端一行收回（item 242）
@@ -330,7 +330,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 **权限分级已闭环**：
 
 - 认领时服务端按**事件 origin** 定 `access` 落 `run_record`（`human:*` / `owner` → `full`，其余 → `held`），`ClaimWakes` 内完成，规则在 `shared/events/domain/models.py:access_for_origin`；
-- Listener 把 `ARENA_SESSION={session_id}` 注入 CLI 环境，MCP 进程透传成 `X-Arena-Session` 请求头；
+- Listener 把 `X-Arena-Session: {session_id}` 直接写进 CLI 的 MCP server 配置头（`listener/runner.py` 的 `mcpServers.headers`、ACP `transport.py` 的 headers）；stdio 调试传输用 `--session` 显式传，不读环境变量；
 - 后端 `trading` 下单前置（`app/shared/events/infrastructure/access.py:access_of_session`）回查该会话的 `access`：`held` 仅在连续竞价（09:30–11:30 / 13:00–14:57）内可下单，且受 mandate 三档 + `agent.max_held_orders_per_day` 每日笔数约束；集合竞价 `403 risk.held_auction_forbidden`、非交易时段 `403 risk.held_session_forbidden`、超额度 `403 risk.held_order_quota_exceeded`；**撤单任何时候都不拦**（风控告警下的止损手段）。
 
 **与本文档仍有差距**（后续补）：

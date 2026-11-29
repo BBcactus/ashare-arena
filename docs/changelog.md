@@ -11,6 +11,13 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：mypy/前端数字带命令可复现、会话头文档对齐（PR #138 补丁，2026-11-29）
+
+- `docs/testing.md`：mypy 存量告警改成「命令 + 数字」表——`mypy app` **459 errors / 102 files**、`mypy app tests` 3234 / 270、`mypy app tests scripts` 3248 / 275、`mypy .` 3250 / 276、`mypy app/trading/application` 57 / 9（mypy 2.4.1 / Python 3.12.10，基点 `499571b` 与 `0fabdd1` 结果一致）。历史「382 errors / 90 files」同机同提交复跑不出来（mypy 1.13 / 1.18 上 `mypy app` 为 497 / 107），写明再引用前按表重跑、不留孤立数字。
+- 前端数字补实测（此前因 `node_modules` 缺失没核）：`npm ci` 后 `npm test` → **217 passed / 0 failed**、`npm run lint` → 15 处存量命中 / 新增 0、`npm run typecheck` → 0 error（Node 24.14.0）。
+- stdio 去 env 后会话头口径修正：`docs/agent-listener.md`（:158 的「没有会话头不等于 full」、:333 的权限闭环）与 `docs/api-reference.md`（:370 会话权限头）不再说「listener 注入 `ARENA_SESSION`、MCP 进程转请求头」，改为「listener 直接把 `X-Arena-Session` 写进 CLI 的 MCP server 配置头」（`listener/runner.py` 的 `mcpServers.headers`、ACP `transport.py`）；stdio 调试用 `--session`。
+- 验证：`grep -rn "ARENA_API_KEY\|ARENA_BASE_URL\|ARENA_SESSION" backend docs` 除 `listener/daemon.py:1293-1295` 的子进程下发、listener 自身 CLI 的 `--base-url` 默认值、注释与测试夹具外无读取点；`grep -rn "environ.*ARENA_API_KEY" backend/app` 无命中；`check_docs.py` 0 error 0 warning；前端 `npm test` 217 passed、`npm run lint` EXIT=0。
+
 ### ✅ 已落地：一键安装补 `-ApiKeyFile`、stdio 调试去环境变量、测试文档口径对齐（2026-11-29）
 
 - 背景：`--api-key` 明文会进命令行/进程列表（Windows WMI 可读）；`ARENA_API_KEY` 是全机共享名，同机多 agent 时会串 key。安装脚本上一轮已删环境变量回退，本轮补「key 文件优先」入口，并把 stdio 调试传输同样改成只认显式参数。
