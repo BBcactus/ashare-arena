@@ -16,6 +16,7 @@ import { Markdown } from "@/components/ui/markdown";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AttachmentList } from "@/components/chat/attachments";
 import { AgentMessageContent } from "@/components/chat/agent-message-content";
+import { PartialMessageMarker } from "@/components/chat/partial-message-marker";
 import { useChatDisplay } from "@/components/chat/chat-display";
 import { CollapsibleContent } from "@/components/chat/collapsible-content";
 import {
@@ -110,6 +111,8 @@ export interface MessageBubbleProps {
   error?: string;
   retrying?: boolean;
   onRetry?: () => void;
+  partial?: boolean;
+  timedOut?: boolean;
 }
 
 /** 一条对话气泡：user / agent（markdown）/ system（提示条）。 */
@@ -128,6 +131,8 @@ export function MessageBubble({
   error,
   retrying = false,
   onRetry,
+  partial = false,
+  timedOut = false,
 }: MessageBubbleProps) {
   if (role === "system") {
     const event = summarizeLongToken(content);
@@ -174,6 +179,7 @@ export function MessageBubble({
       >
         <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
           <span>{ROLE_LABEL[role]}</span>
+          {partial ? <PartialMessageMarker timedOut={timedOut} /> : null}
           {failed ? <span className="text-destructive">发送失败</span> : null}
           <span>{formatTime(createdAt)}</span>
         </div>
@@ -313,6 +319,7 @@ export function StreamingBubble({ stream }: StreamingBubbleProps) {
       <div className="flex min-w-0 max-w-[85%] flex-col gap-1 sm:max-w-[75%]">
         <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
           <span>{ROLE_LABEL.agent}</span>
+          {stream.partial ? <PartialMessageMarker timedOut={stream.timedOut} /> : null}
           {running ? (
             <span
               className={cn(
