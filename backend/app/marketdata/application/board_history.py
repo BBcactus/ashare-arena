@@ -18,6 +18,7 @@ from app.marketdata.application.sector_flow_local import (
     live_capture_usable,
     live_sector_water,
 )
+from app.marketdata.domain import index_catalog
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.pagination import (
     attach_pagination,
@@ -45,18 +46,9 @@ DEFAULT_LIVE_MAX_AGE_SECONDS = 240.0
 #: seal_snapshot 的时点集合：说清楚「为什么没有记录」，别让 agent 以为脚本挂了
 _SEAL_EVIDENCE = "本地 seal_snapshot（10:00/11:00/14:30/15:00 四个时点采集）"
 
-OVERSEAS_LABELS = {
-    "100.DJIA": "道琼斯",
-    "100.NDX": "纳指100",
-    "100.SPX": "标普500",
-    "100.HSI": "恒生指数",
-    "100.N225": "日经225",
-    "100.KS11": "韩国综合",
-    "100.GDAXI": "德国DAX",
-    "100.FTSE": "英国富时100",
-    "100.UDI": "美元指数",
-    "101.GC00Y": "COMEX黄金",
-}
+#: 旧快照的外盘集合（key→名）。名称与顺序的唯一来源是指数目录；新增外盘默认不进快照，
+#: 否则顶栏顺序与 agent watch 目标会跟着变。
+OVERSEAS_LABELS = index_catalog.snapshot_labels("overseas_kline")
 
 
 def _matches_keyword(row: dict, keyword: str) -> bool:

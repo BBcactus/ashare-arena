@@ -152,6 +152,19 @@ class MinutePort(Protocol):
 
 
 @runtime_checkable
+class IndexMinutePort(Protocol):
+    """指数分钟 K 线（`klt=1` 当日分时 / `klt=5` 多日回看）。
+
+    单独成 port 而非扩 `MinutePort`：指数 secid 与个股不同（`sh` ≠ 平安银行），
+    且主源不一定都提供；能力缺失时用例返回 gap，不冒充空数据。
+    """
+
+    async def get_index_minute_bars(
+        self, index: str, *, klt: int = 1, count: int = 240
+    ) -> list[MinuteBar]: ...
+
+
+@runtime_checkable
 class MarketSnapshotPort(Protocol):
     """快照类数据（涨停池 / 龙虎榜 / 板块资金流）。"""
 
@@ -189,6 +202,8 @@ class SyncRepository(Protocol):
     ) -> int: ...
 
     async def upsert_index_kline(self, index, bars, *, ingested_at) -> int: ...
+
+    async def upsert_index_meta(self, rows, *, ingested_at) -> int: ...
 
     async def upsert_sector_flow(self, board_code, points, *, ingested_at) -> int: ...
 

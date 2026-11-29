@@ -14,6 +14,7 @@ from contextlib import AbstractAsyncContextManager
 from datetime import date, datetime
 
 from app.marketdata.application.board_history import OVERSEAS_LABELS
+from app.marketdata.domain import index_catalog
 from app.marketdata.domain.ports import KlinePort, QuotePort
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.result import ToolResult, jsonable
@@ -24,14 +25,10 @@ logger = logging.getLogger(__name__)
 
 RepoScope = Callable[[], AbstractAsyncContextManager[object]]
 
-INDEX_LABELS: dict[str, str] = {
-    "sh": "上证指数",
-    "sz": "深证成指",
-    "cyb": "创业板指",
-    "kc50": "科创50",
-    "bj50": "北证50",
-    "hs300": "沪深300",
-}
+#: 旧快照的国内集合（key→名，声明顺序）。这是「快照 6 个」而不是全部 14 个国内指数：
+#: `/market/index-snapshot` 与 agent watch 目标共用它，扩容会改顶栏与唤醒内容；
+#: 要看全部指数走 `/market/indexes`。
+INDEX_LABELS: dict[str, str] = index_catalog.snapshot_labels("index_kline")
 
 class SearchMarket:
     """个股 + 板块的模糊搜索（代码/名称/全拼/首字母）。"""

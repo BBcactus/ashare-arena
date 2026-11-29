@@ -382,6 +382,10 @@ class TemplateAdapter:
         """写指数 K 线。返回写入行数；按 (index, time) 幂等 upsert。"""
         raise _todo("upsert_index_kline")
 
+    async def upsert_index_meta(self, rows: Sequence, *, ingested_at: datetime) -> int:
+        """写指数元数据（`index_meta` 父表）。返回写入行数；按 code 幂等 upsert。"""
+        raise _todo("upsert_index_meta")
+
     async def upsert_sector_flow(
         self, board_code: str, points: Sequence, *, ingested_at: datetime
     ) -> int:

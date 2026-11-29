@@ -38,6 +38,7 @@ from app.marketdata.application.sync_extras import (
     pool_universe,
 )
 from app.marketdata.application.sync_securities import SyncSecurities
+from app.marketdata.domain import index_catalog
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.shared.kernel.result import ToolResult, missing, ok
@@ -65,7 +66,7 @@ DAILY_TABLE_WHAT = ("overseas", "margin", "pool-flow", "float-shares", "securiti
 KLINE_WHAT = ("kline",)
 #: `--what kline` 一次的窗口：最近 30 天，重跑就能把断点/漏采的几天补齐。
 KLINE_WINDOW_DAYS = 30
-DEFAULT_INDEXES = ("sh", "sz", "cyb", "kc50", "bj50", "hs300")
+DEFAULT_INDEXES = index_catalog.default_index_keys()
 
 
 #: 自选 / 持仓的只读投影（跨域不 import 对方 ORM 模型，见 _holder_codes）

@@ -40,8 +40,14 @@ RsWindowQuery = Annotated[int, Query(ge=1, le=250)]
 BenchmarkQuery = Annotated[
     str, Query(pattern="^(sector|hs300|sh|sz|cyb|kc50|bj50)$")
 ]
-#: 外盘日线根数：默认 1（只要最新收盘），上限 60（一屏够看，别拿它当历史行情下载器）。
-OverseasCountQuery = Annotated[int, Query(ge=1, le=60)]
+#: 外盘日线根数：默认 1（只要最新收盘），上限 520（日线图要 250 根 + 余量）。
+OverseasCountQuery = Annotated[int, Query(ge=1, le=520)]
+#: 指数分组：`all` = 全部四个分区；其余与 `domain/index_catalog.GROUPS` 一致。
+IndexGroupQuery = Annotated[str, Query(pattern="^(all|cn|hk|global|futures_fx)$")]
+#: 指数分时粒度：1 分钟（当天）/ 5 分钟（近 21 个交易日）。
+IndexGranularityQuery = Annotated[str, Query(pattern="^(1|5)$")]
+#: 指数分时根数上限：1 分钟 240 根 / 5 分钟 1000 根，交给用例与上游卡。
+IndexCountQuery = Annotated[int, Query(ge=1, le=1000)]
 
 
 def _container(request: Request) -> MarketDataContainer:
@@ -107,6 +113,35 @@ async def get_kline(
 async def get_minute(code: str, request: Request, trade_date: DateQuery = None):
     """个股分时：当日实时（1 分钟线），历史读 `kline_minute`（5 分钟线）。"""
     result = await _container(request).get_minute.execute(code, trade_date=trade_date)
+    return api_ok(result.to_dict())
+
+
+@router.get("/indexes")
+async def list_indexes(request: Request, group: IndexGroupQuery = "all"):
+    """全部指数分区列表（一次窗口查询取每个 key 最新两根）。
+
+    `group=all|cn|hk|global|futures_fx`；缺数据的标的照常返回、`available=false`，
+    缺口写进 `gap`（HTTP 200）。行情页的「大盘 + 外盘一张卡」与「全部行情」都用它。
+    """
+    result = await _container(request).list_indexes.execute(group)
+    return api_ok(result.to_dict())
+
+
+@router.get("/index/{index}/minute")
+async def get_index_minute(
+    index: str,
+    request: Request,
+    trade_date: DateQuery = None,
+    granularity: IndexGranularityQuery = "1",
+    count: IndexCountQuery | None = None,
+):
+    """国内指数分时：`granularity=1` 当天 1 分钟，`=5` 近 21 个交易日 5 分钟。
+
+    外盘/港股/期货只提供日线，请求分时返回 200 + gap。分时只读上游、不落库。
+    """
+    result = await _container(request).get_index_minute.execute(
+        index, trade_date=trade_date, granularity=int(granularity), count=count
+    )
     return api_ok(result.to_dict())
 
 

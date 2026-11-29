@@ -126,7 +126,7 @@ async def test_count_returns_newest_first_with_chained_prev_close():
 async def test_count_bounds_are_rejected():
     repo = _Repo({})
     with pytest.raises(InvalidArgument):
-        await _use_case(repo).execute("HSI", count=61)
+        await _use_case(repo).execute("HSI", count=521)
     with pytest.raises(InvalidArgument):
         await _use_case(repo).execute("HSI", count=0)
 
