@@ -285,7 +285,7 @@ async def main() -> int:
         )
         for label, sql in checks:
             rows = await conn.execute(text(sql))
-            print(f"  {label} = {[r[0] for r in rows][0]}")
+            print(f"  {label} = {next(iter(rows))[0]}")
 
     await engine.dispose()
     return 0

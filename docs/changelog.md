@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-11-28
+updated: 2026-11-29
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,17 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：修掉两条迁移门禁红（item 294，2026-11-29）
+
+- 背景：`origin/main @ 8f05f30` 上 12 绿 2 红，两条都是 PR #133 的 UUID 迁移引入的 CI 硬门禁：`alembic check` 报 `identity_uuid_map.value` 唯一约束名漂移；`alembic_roundtrip_smoke` 被 `20261250_identity_uuid.downgrade()` 的无条件 `raise` 卡死。
+- 漂移：新建 `backend/alembic/versions/20261252_identity_uuid_uq.py`（`down_revision = 20261251_run_prompt_snapshot`），用存在性保护的 `DO $$` 把 `identity_uuid_map_value_key` 改名为模型命名约定下的 `uq_identity_uuid_map_value`，`downgrade()` 反向改名、同样做存在性保护；**未改历史迁移**。`backend/app/identity/infrastructure/models.py:25` 的 `unique=True` 本就生成后者（`backend/app/shared/infra/db.py` 的 `NAMING_CONVENTION["uq"]`）。
+- 不可降级：`backend/scripts/alembic_roundtrip_smoke.py` 新增 `NON_DOWNGRADABLE_REVISIONS`（精确 revision id → 原因），登记 `20261250_identity_uuid`（回滚必须恢复切换前快照并回退应用版本）。往返按登记项切段：段内其余 revision 仍严格 upgrade → downgrade → upgrade，登记项只跳过自己的 downgrade 并标注 `skipped (non-downgradable, registered)`；未登记的 raise 仍判失败。
+- 防回归：`backend/tests/test_migrations.py` 新增 `test_unconditional_downgrade_raise_is_registered`，扫描全部迁移，`downgrade()` 函数体里无条件 `raise` 却未登记即失败；`test_single_head` 同步到新 head。
+- 顺带清 3 条 ruff 存量红（让 `ruff check app scripts tests` 全绿）：`backend/scripts/bootstrap_history.py:73` 根 logger 换模块级 `logger`；`backend/scripts/cleanup_dirty_data.py:288` 单元素切片换 `next(iter(rows))[0]`；`backend/scripts/smoke_account_management.py:19` `except Exception` 收窄为 `except ValueError`（非 JSON 响应/编码错误都是 ValueError）。
+- 验证（一次性 PG16 集群 127.0.0.1:55432 / `ashare_verify`，跑完销毁；未碰开发库）：`ruff check app scripts tests` → 0；`alembic heads` → 单头 `20261252_identity_uuid_uq`；`alembic upgrade head` → 0；`alembic check` → `No new upgrade operations detected.`；`scripts.alembic_roundtrip_smoke` → 0（290 步，第 288 步为 20261250 skipped 标注）；`pytest tests -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1 MATCHER_FORCE_SESSION=false`）→ 3748 passed / 39 skipped；`check_docs.py` → 0 error 0 warning。
+- 未做：`mypy` 的 +94 条存量债不在本片范围。
+
 
 ### ✅ 已落地：noop 静默改从 `wake_done` 返回体判（item 292，2026-11-28）
 
