@@ -11,6 +11,13 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：对话与唤醒并发架构设计文档（`docs/design/agent-concurrency.md`，item 306，2026-11-30）
+
+- 调研（不改代码）：listener 现为单进程串行 `claim(limit=1)` → 跑完 → 再 claim（`backend/app/agent/listener/daemon.py:765-810`），对话轮与后台唤醒轮互相排队；ACP 会话按 CLI 名单键复用（`session_reuse.py:75-77`），一条线重建/轮换会断另一条线；记忆每轮同步本地文件（`daemon.py:823`/`:838`），并发会丢更新；回复落库服务端已按 batch_id 原子分配序号（`backend/app/agent/infrastructure/sql_repository.py:1397-1409`），但 daemon 侧另有 `room_id` 兜底（`daemon.py:2085-2089`）形成两套路由。
+- 结论：进程内 `asyncio.TaskGroup` 多轮并发（`max_concurrent_runs` 默认 1 = 现状，一键退回）+ ACP session 按 `dm` / `room:{id}` / `bg` 分键 + 记忆 `asyncio.Lock` 串行化 + 回复统一按 batch_id 路由；分四阶段，阶段 1（记忆锁 + 多 run 状态底座）小到一个 PR 可评；明确不做多进程/多机调度、不碰 item 305 的 240s 超时与产出丢弃、不改服务端序号分配。
+- 文档：`docs/design/agent-concurrency.md` 新建，`docs/README.md` 领域索引登记一行。
+- 验证：`python scripts/check_docs.py` → 0 error 0 warning；`(cd backend && python -m scripts.check_changelog_monotonic)` → 通过（纯新增段落，原有段落一段不少）。
+
 ### ✅ 已落地：agent 详情页管理账户绑定（item 302，2026-11-30）
 
 - 在齿轮抽屉的引擎绑定按钮下新增「管理账户绑定」。弹窗展示账户名称、可用资金和默认标记，支持绑定、设为默认以及二次确认解绑。
