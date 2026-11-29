@@ -159,6 +159,7 @@ def test_zip_is_self_contained() -> None:
     assert "requirements.txt" in names
     assert archive.read("VERSION").decode() == __version__
     assert "httpx" in archive.read("requirements.txt").decode()
+    assert "mcp" not in archive.read("requirements.txt").decode().lower()
     # 开发用的安装器不该混进运行包
     assert "app/agent/listener/installer.py" not in names
 

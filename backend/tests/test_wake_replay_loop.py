@@ -47,6 +47,7 @@ def sqlite_session(tmp_path):
                 "CREATE TABLE run_record ("
                 "id BIGINT PRIMARY KEY, agent_id CHAR(32) NOT NULL, "
                 "session_id VARCHAR(128) NOT NULL, state TEXT NOT NULL, "
+                "prompt_claim JSON, prompt_snapshot JSON, "
                 "outcome TEXT, failure_reason TEXT, token_used BIGINT NOT NULL DEFAULT 0, "
                 # 成本列（item 111 / S1）：`close_run` 会写、`_run()` 会读
                 "token_measured BOOLEAN NOT NULL DEFAULT 0, "

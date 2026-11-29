@@ -421,17 +421,10 @@ class RunPrompt(Base):
 
     __tablename__ = "run_prompt"
     __table_args__ = (
-        # 库里是**唯一索引**（迁移 `20261234_prompt01_run_prompt` 用 create_index 建），
-        # 不是 UNIQUE 约束；声明成 Index(unique=True) 与库形态一致。应用层写冲突走
-        # `index_elements=[...]`（见 `prompt_repository.py`），两种形态都能命中。
-        Index(
-            "uq_run_prompt_turn",
-            "agent_id",
-            "session_id",
-            "variant",
-            "attempt",
-            unique=True,
-        ),
+        Index("uq_run_prompt_turn", "agent_id", "session_id", "variant", "attempt",
+              unique=True, postgresql_where=text("run_id IS NULL")),
+        Index("uq_run_prompt_attempt", "agent_id", "run_id", "session_id", "variant", "attempt",
+              unique=True, postgresql_where=text("run_id IS NOT NULL")),
         Index(
             "ix_run_prompt_agent_time",
             "agent_id",
@@ -506,7 +499,7 @@ class RunPrompt(Base):
 class AgentMemoryFile(Base):
     """agent 记忆文件的服务端快照（`docs/agent-memory.md` §3）。
 
-    口径是「文件为准 + 服务端快照」：agent 在 workdir 里读写 `MEMORY.md` /
+    口径是「文件为准 + 服务端快照」：agent 在 workdir 里读写 `AGENTS.md` / `SOUL.md` / `MEMORY.md` /
     `memory/**/*.md`，listener 轮末把变化上传到这里、唤醒时按 `version` 下发。
     这张表**不替代** desk / note / plan——结构化记忆仍走那四张表，这里只镜像文件。
 
@@ -523,7 +516,7 @@ class AgentMemoryFile(Base):
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
-    #: 相对 workdir 的路径：`MEMORY.md` 或 `memory/**/*.md`（domain 层校验）。
+    #: 相对 workdir 的路径，由 domain 层校验。
     path: Mapped[str] = mapped_column(TEXT, nullable=False)
     content: Mapped[str] = mapped_column(TEXT, nullable=False)
     #: 服务端按收到的 UTF-8 字节重算，不信任客户端上报。

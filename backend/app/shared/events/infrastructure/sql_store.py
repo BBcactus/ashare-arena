@@ -997,6 +997,8 @@ class SqlEventStore:
                 outcome=outcome,
                 # 空串等同没给原因：`fail_wake` 的 reason 默认值是空串
                 failure_reason=failure_reason or None,
+                prompt_claim=None,
+                prompt_snapshot=None,
                 # `token_used` 是历史列（Bridge/历史页在读），与口径总量保持同步
                 token_used=charge,
                 token_measured=usage.measured,

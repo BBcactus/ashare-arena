@@ -148,6 +148,8 @@ class RunRecord(Base):
     state: Mapped[str] = mapped_column(
         TEXT, nullable=False, server_default=text("'running'")
     )  # running/ok/failed/timeout
+    prompt_claim: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), deferred=True)
+    prompt_snapshot: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), deferred=True)
     outcome: Mapped[str | None] = mapped_column(TEXT)  # acted/noop/blocked/partial
     #: 失败原因（`FailWake(reason=...)` / 超时代关的判据）。只在 failed/timeout 上有值；
     #: 空串转 NULL——「没给原因」与「原因为空」不该在事后查询里长得一样。

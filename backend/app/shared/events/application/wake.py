@@ -118,6 +118,7 @@ class ClaimWakes:
         self,
         *,
         limit: int = 20,
+        commit: bool = True,
         now: datetime | None = None,
         agent_id: UUID | None = None,
     ) -> list[tuple[WakeItem, RunRecord]]:
@@ -174,7 +175,8 @@ class ClaimWakes:
             )
             await self.store.update_wake(wake.id, status="running")
             result.append((wake, run))
-        await self.store.commit()
+        if commit:
+            await self.store.commit()
         return result
 
     async def _blocked(

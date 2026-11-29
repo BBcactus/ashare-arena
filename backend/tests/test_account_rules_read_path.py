@@ -17,6 +17,7 @@ from decimal import Decimal
 import pytest
 
 from app.identity.api import routes
+from app.identity.application import prompt_identity
 from app.identity.application.agents import UpdateAgentProfile
 from app.identity.domain.models import (
     Agent,
@@ -134,17 +135,17 @@ async def _fake_scope():
 async def _me(monkeypatch, *, snapshot: AccountRulesSnapshot | None, profile: dict):
     """直接调路由函数，替换掉所有 IO。"""
     monkeypatch.setattr(routes, "session_scope", _fake_scope)
-    monkeypatch.setattr(routes, "SqlRoleCatalog", lambda session: FakeCatalog(profile))
+    monkeypatch.setattr(prompt_identity, "SqlRoleCatalog", lambda session: FakeCatalog(profile))
     monkeypatch.setattr(
-        routes, "SqlAgentAccountRules", lambda session: FakeAccountRules(snapshot)
+        prompt_identity, "SqlAgentAccountRules", lambda session: FakeAccountRules(snapshot)
     )
     monkeypatch.setattr(
-        routes,
+        prompt_identity,
         "presence_map",
         lambda repo, ids: _presence(ids[0]),
     )
-    monkeypatch.setattr(routes, "is_local_tools_allowed", _always(True))
-    monkeypatch.setattr(routes, "is_web_allowed", _always(False))
+    monkeypatch.setattr(prompt_identity, "is_local_tools_allowed", _always(True))
+    monkeypatch.setattr(prompt_identity, "is_web_allowed", _always(False))
     return (await routes.me(_identity()))["data"]
 
 

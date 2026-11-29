@@ -48,10 +48,11 @@ from app.agent.listener.acp.session_reuse import (
     workdir_key,
 )
 from app.agent.listener.banner import strip_cli_banners
-from app.agent.listener.client import ArenaClient
+from app.agent.listener.client import ArenaClient, ArenaError
 from app.agent.listener.memory_files import (
     build_memory_index,
     memory_sync_enabled,
+    pending_conflicts,
     sync_from_server,
     upload_to_server,
 )
@@ -71,6 +72,7 @@ from app.agent.listener.prompt import (
     section_spans,
     split_prompt,
     split_sections,
+    wake_context,
 )
 from app.agent.listener.runner import (
     CHAT_RUN_TIMEOUT_SECONDS,
@@ -99,6 +101,7 @@ from app.agent.listener.transport import (
 )
 from app.agent.listener.turn import TurnWriter
 from app.agent.listener.usage import TokenUsage
+from app.agent.listener.workspace_files import initialize_workspace_files
 from app.shared.kernel.agent_naming import agent_slug, canonical_agent_id, mcp_server_name
 from app.shared.kernel.time import now_utc
 
@@ -548,6 +551,9 @@ class Listener:
             await self._resolve_identity()
             if not self._acquire_locks():
                 return 2
+            initialize_workspace_files(
+                self.config.agent_dir, self.config.cli, self.config.agent_name
+            )
             logger.info(
                 "listener 启动：agent=%s(%s) cli=%s base=%s",
                 self.config.agent_name,
@@ -935,74 +941,8 @@ class Listener:
                 str(rebuild.get("prompt_environment_signature") or ""),
             )
         )
-        owner = env.get("owner") or {}
-        return WakeContext(
-            agent_id=self.config.agent_id,
-            agent_name=str(me.get("name") or self.config.agent_name),
-            session_id=str(item.get("session_id") or ""),
-            origin=str(item.get("origin") or ""),
-            access=str(item.get("access") or "held"),
-            event_type=str(item.get("event_type") or ""),
-            event_payload=item.get("event_payload") or {},
-            event_receipts=item.get("event_receipts") is True,
-            mandate=me.get("mandate") or {},
-            max_held_orders_per_day=me.get("max_held_orders_per_day"),
-            now_text=time.strftime("%Y-%m-%d %H:%M:%S"),
-            # 角色闸门（item 111 / S2）：老服务端不回这些键 → 用默认值（交易角色语义），
-            # listener 升级不会把存量交易 agent 的 prompt 变成「不交易」。
-            role_kind=str(me.get("role_kind") or "trading"),
-            trading_enabled=bool(me.get("trading_enabled", True)),
-            capabilities=tuple(str(c) for c in (me.get("capabilities") or ["*"])),
-            output_contract=me.get("output_contract") or {},
-            # item 242：本地工具总闸由服务端下（配置中心 agent.local_tools_allowed）。
-            # 老服务端不回这个键 → 默认放行，与 owner「直接全放行」的口径一致。
-            local_tools_allowed=me.get("local_tools_allowed", True) is not False,
-            # S3：出网总闸（配置中心 agent.allow_web，默认关）。老服务端不回这个键 →
-            # 按关闭处理：升级 listener 不会把出网打开。
-            allow_web=me.get("allow_web", False) is True,
-            # 角色长文本描述（brief/style/horizon/打法约束）：老服务端不回这些键 →
-            # 空值，prompt 只少「角色设定」块；升级 listener 不会因此崩。
-            brief=me.get("brief") or {},
-            style=str(me.get("style") or ""),
-            horizon=str(me.get("horizon") or ""),
-            allowed_playbooks=[str(x) for x in (me.get("allowed_playbooks") or [])],
-            forbidden=[str(x) for x in (me.get("forbidden") or [])],
-            # 默认账户允许买入的板块（item 275-S4）：老服务端不回 → 空 → prompt 按
-            # 「主板」渲染（fail-closed），不会因为缺字段放宽成「全板块」。
-            allowed_boards=[str(x) for x in (me.get("allowed_boards") or [])],
-            # 角色档位（item 267-S1）：prompt 段选择 / 角色·打法两段上限 / 打法模板覆盖。
-            # 老服务端不回这个键 → 空 dict，`resolve_prompt_profile` 按七段全开处理，
-            # 内容与改造前一致（只是 role/playbook 换了位置）。`lite_profile` 是它的
-            # `lite` 子项的平铺副本，S4 的静默轮才读，这里不缓存。
-            prompt_profile=me.get("prompt_profile") or {},
-            # 唤醒行情快照（item 269-A）：服务端在认领回执里从**库**装配好，listener
-            # 只做渲染。老服务端 / 开关关闭 / 取数失败 → 没有这个键 → None →
-            # prompt 里一个字都不多（与改造前逐字节一致）。
-            quote_snapshot=item.get("quote_snapshot"),
-            # ---- 环境快照（item 273 S1）。老服务端没有这两个端点 → 空 dict → owner /
-            # competition 两段整段不出现，其余段照常渲染。
-            owner_user_id=me.get("owner_user_id"),
-            owner_name=str(owner.get("display_name") or ""),
-            owner_is_platform=owner.get("is_platform") is True,
-            accounts=env.get("accounts") or {},
-            capital=env.get("capital") or {},
-            contests=[c for c in (env.get("contests") or []) if isinstance(c, dict)],
-            subscriptions=env.get("subscriptions") or {},
-            # ---- 「当前配置」段（system）：全部来自 `/agent/me`，老服务端缺键 → 空值。
-            role=str(me.get("role") or ""),
-            playbook_name=str((me.get("playbook") or {}).get("name") or ""),
-            additional_playbooks=[
-                str(ref.get("name"))
-                for ref in (me.get("additional_playbooks") or [])
-                if isinstance(ref, dict) and ref.get("name")
-            ],
-            autoexec_enabled=me.get("autoexec_enabled"),
-            auto_level=str(me.get("auto_level") or ""),
-            can_write=me.get("can_write"),
-            # 盯盘条数只有服务端数得出来（`watch_item`）；老服务端不给 → None → 不渲染
-            watch_count=env.get("watch_count"),
-            wake_budget=me.get("budget") or {},
-        ), event_delta, rebuild_fingerprint(me, competition_sig)
+        ctx = wake_context({**item, "agent_id": self.config.agent_id}, me, env, now_text=time.strftime("%Y-%m-%d %H:%M:%S"))
+        return ctx, event_delta, rebuild_fingerprint(me, competition_sig)
 
     async def _merge_directives(self, item: dict[str, Any]) -> dict[str, Any]:
         """把这一轮要处理的未处理用户消息合并成一份 payload（离线队列）。
@@ -1089,6 +1029,7 @@ class Listener:
         session_id: str,
         batch_id: str,
         attempt: int,
+        delivery: dict | None = None,
         full_prompt: str,
         full_sections: list[PromptSection],
         resume_prompt: str,
@@ -1114,6 +1055,13 @@ class Listener:
         **任何失败都只记 warning**：审计是旁路，不能因为平台 500 / 断网就不干本轮交易。
         日志里只打 run/variant/错误，绝不打正文（正文含持仓、笔记）。
         """
+        if delivery is not None:
+            delivery.update(
+                variant="resume" if resume_prompt and not load_failed else "full",
+                system_channel=system_channel, context_session_id=context_session_id or None,
+                session={**session_info, "load_failed": load_failed},
+            )
+            return
         if system_channel in (SYSTEM_CHANNEL_INLINE, SYSTEM_CHANNEL_REUSED):
             # inline = 静态段还留在用户消息里；reused = 会话里早就有，本轮没注入。
             # 两种情况本轮都没有「发出去的 system 文本」，字数记 0，避免把上一轮的量
@@ -1170,6 +1118,8 @@ class Listener:
             item, self.config.run_timeout
         )
         run_id = self._tracked_run_id(item)
+        server_prompt = bool(item.get("prompt_protocol") or item.get("requires_snapshot"))
+        expected_run = {"expected_run_id": run_id} if server_prompt else {}
         if not session_id:
             logger.warning("唤醒项缺 session_id，跳过：%s", item)
             return None
@@ -1187,7 +1137,7 @@ class Listener:
                 await self.client.set_cli_session(self.config.cli, "")
             elif event_type == "agent.deleted":
                 await self._retire(reason)
-            await self.client.done(session_id=session_id, outcome="skipped", summary=reason)
+            await self.client.done(session_id=session_id, outcome="skipped", summary=reason, **expected_run)
             logger.info("生命周期事件 %s：%s", event_type, reason)
             return None
 
@@ -1204,7 +1154,7 @@ class Listener:
             )
             try:
                 await self.client.done(session_id=session_id, outcome="blocked", summary="本轮已有终态，重投跳过",
-                                       **({"run_id": run_id} if item.get("event_receipts") else {}))
+                                       **expected_run, **({"run_id": run_id} if item.get("event_receipts") else {}))
             except Exception:
                 logger.exception("wake.done 失败（服务端会代关）：%s", session_id)
             return None
@@ -1213,7 +1163,7 @@ class Listener:
         # `shared/events/application/publish.py` 的 COALESCED_WAKE_TYPES），这里把
         # 「同 batch 还没回复」的用户消息合成一轮。batch 归**最新一条**：前端按「最后一条
         # 没有回复的用户消息」定当前轮，回复与流式事件落到那个 batch 才对得上。
-        if event_type == "human.directive":
+        if event_type == "human.directive" and not server_prompt:
             item = await self._merge_directives(item)
             merged_batch = str((item.get("event_payload") or {}).get("batch_id") or "")
             if merged_batch and merged_batch != batch_id:
@@ -1241,7 +1191,9 @@ class Listener:
         # 并压出 ≤2KB 索引塞进 prompt（全文让 agent 用 Read 看）。同步失败只降级，
         # 不许挡住这一轮——唤醒比记忆新鲜更重要。
         agent_id = self.config.agent_id
-        memory_index = await self._memory_index(agent_id, agent_dir)
+        memory_index = ""
+        if not server_prompt:
+            memory_index = await self._memory_index(agent_id, agent_dir)
 
         # 断点（item 111 / S3）：同一个 session 重投时 run_dir 不变，续跑次数要接着算——
         # 平台重投一次、listener 又续一次，合起来也不能无限续。
@@ -1262,7 +1214,77 @@ class Listener:
             if owner_notes.strip()
             else ""
         )
-        ctx, event_delta, rebuild_key = await self._context(item)
+        preset = self.config.preset
+        cli = self.config.cli
+        # 传输边界（S2）：探测顺序与降级判定都收进 `transport.select_transport`，daemon
+        # 只拿回一个实现与可读原因，不再写「cli 走 runner / 否则走 acp」的分支。
+        # runner 与探测函数按本模块全局名注入，测试仍能 monkeypatch
+        # `daemon.run_cli_streaming` / `daemon.run_acp_streaming` / `daemon.detect_adapter`。
+        selection = select_transport(
+            cli,
+            preset,
+            configured=self.config.transport,
+            acp_command=self.config.acp_command,
+            cli_runner=run_cli_streaming,
+            acp_runner=run_acp_streaming,
+            detect=detect_adapter,
+        )
+        active = selection.transport
+        transport_error = selection.error
+        acp_reason = selection.fallback_reason
+        snapshot = None
+        candidate_raw = ""
+        if server_prompt:
+            notices = []
+            try:
+                if memory_sync_enabled():
+                    pulled = await sync_from_server(self.client, agent_id, agent_dir)
+                    if pulled.error:
+                        notices.append("工作区下载失败，索引采用平台已保存版本。")
+                    else:
+                        pushed = await upload_to_server(self.client, agent_id, agent_dir)
+                        if pushed.error:
+                            notices.append("本地修改尚未同步至平台。")
+                        notices.extend(f"{p} 超过大小限制，尚未同步。" for p in pushed.oversized)
+                    notices.extend(f"{p} 有同步冲突，请检查 .server.md 副本。" for p in pending_conflicts(agent_dir))
+                candidate = None
+                reason = ""
+                if active.profile.is_acp and preset.resume:
+                    candidate_raw = await self.client.cli_session(session_reuse.session_key(cli))
+                    candidate = decode_record(candidate_raw)
+                    if candidate and not reuse_verdict(candidate, workdir=workdir_key(agent_dir),
+                            now=time.time(), minutes=reuse_minutes(), enabled=reuse_enabled()):
+                        reason = rotate_verdict(candidate, threshold=rotate_tokens(), now=time.time())
+
+                snapshot = await self.client.issued_prompt(run_id, {
+                    "owner_notes": owner_notes, "candidate_key": candidate.rebuild_key if candidate else "",
+                    "last_notes_hash": candidate.notes_hash if candidate else "", "rotation_reason": reason or "",
+                    "candidate_record": candidate_raw, "handoff_limit": handoff_turns(),
+                    "event_cursor": self._last_event_id, "memory_enabled": memory_sync_enabled(),
+                    "memory_notices": notices[:32],
+                })
+            except (ArenaError, httpx.HTTPError, OSError, ValueError) as exc:
+                reason = f"无法取得本轮 prompt 快照（{type(exc).__name__}）"
+                logger.warning("%s run=%s", reason, run_id)
+                if batch_id:
+                    writer = TurnWriter(self.client, batch_id=batch_id, run_id=str(run_id), outbox=self.outbox)
+                    await writer.start()
+                    await writer.error(reason)
+                try:
+                    await self.client.done(session_id=session_id, outcome="blocked", summary=reason,
+                        **expected_run, **({"run_id": run_id} if item.get("event_receipts") else {}))
+                except Exception:
+                    logger.exception("prompt 失败收尾回调未送达 run=%s", run_id)
+                return None
+            self._last_event_id = snapshot["event_cursor"]
+            rebuild_key = snapshot["rebuild_key"]
+            ctx = WakeContext(agent_id=agent_id, agent_name=self.config.agent_name, session_id=session_id,
+                origin=str(item["origin"]), access=str(item["access"]), event_payload=item.get("event_payload") or {},
+                event_receipts=bool(item.get("event_receipts")), local_tools_allowed=snapshot["local_tools_allowed"],
+                allow_web=snapshot["allow_web"])
+            event_delta = None
+        else:
+            ctx, event_delta, rebuild_key = await self._context(item)
         # 笔记哈希跟着本轮上下文走：续用轮拿它与上一会话记录里的值比，相同就省略
         # owner_notes 段（笔记没变，会话里已经有了）。
         ctx = replace(ctx, notes_hash=notes_hash)
@@ -1284,24 +1306,6 @@ class Listener:
             ctx.origin,
             ctx.access,
         )
-        preset = self.config.preset
-        cli = self.config.cli
-        # 传输边界（S2）：探测顺序与降级判定都收进 `transport.select_transport`，daemon
-        # 只拿回一个实现与可读原因，不再写「cli 走 runner / 否则走 acp」的分支。
-        # runner 与探测函数按本模块全局名注入，测试仍能 monkeypatch
-        # `daemon.run_cli_streaming` / `daemon.run_acp_streaming` / `daemon.detect_adapter`。
-        selection = select_transport(
-            cli,
-            preset,
-            configured=self.config.transport,
-            acp_command=self.config.acp_command,
-            cli_runner=run_cli_streaming,
-            acp_runner=run_acp_streaming,
-            detect=detect_adapter,
-        )
-        active = selection.transport
-        transport_error = selection.error
-        acp_reason = selection.fallback_reason
         # claude 的全局配置里没有竞技场 MCP：每次唤起显式挂上（--strict-mcp-config 顺带挡掉无关 MCP）；
         # 对话轮（human）只有在本地工具被服务端关掉时才裁工具。默认全放行（item 242），
         # 「压 token」不再是裁工具的理由——agent 要能读写文件、跑命令、联网。
@@ -1507,7 +1511,7 @@ class Listener:
             if not preset.resume:
                 acp_reuse_reason = "当前 CLI 不支持续用"
             else:
-                record_raw = await self.client.cli_session(session_reuse.session_key(cli))
+                record_raw = candidate_raw if server_prompt else await self.client.cli_session(session_reuse.session_key(cli))
                 acp_record_raw = record_raw
                 record = decode_record(record_raw)
                 acp_workdir_changed = bool(record and record.workdir != acp_workdir)
@@ -1568,7 +1572,7 @@ class Listener:
                     await self.client.set_cli_session(session_reuse.session_key(cli), "")
         # 交接摘要只算一次：重试/降级都要带着走（新会话从零开始，靠它接上旧上下文）
         handoff = ""
-        if rotation is not None:
+        if rotation is not None and not server_prompt:
             trigger_id = 0
             try:
                 trigger_id = int(ctx.event_payload.get("message_id") or 0)
@@ -1594,33 +1598,47 @@ class Listener:
             # item 227：静态段（你是谁 / 工具 / 收尾）与动态段（现在什么情况 /
             # owner 指令 / 交接）分开攒。能走 system 通道的客户端就别每轮在用户
             # 消息里重念一遍固定内容；探测不到能力的客户端仍发整份 full（字节不变）。
-            full_split = split_prompt(
-                ctx,
-                owner_notes=owner_notes,
-                event_delta=event_delta,
-                handoff=handoff,
-                memory_index=memory_index,
-            )
-            full_prompt = full_split.full
-            full_sections = list(full_split.sections)
-            # 复用命中时只补增量（上一轮的会话里已经有全量上下文）；load 失败时
-            # transport 会退回 full_prompt，所以这里两份都要备着。
-            resume_sections = (
-                build_resume_sections(
+            if snapshot is not None:
+                full_prompt = snapshot["full"]["inline"]
+                full_dynamic = snapshot["full"]["user"]
+                system_text = snapshot["system"]
+                resume_prompt = ""
+                resume_dynamic = full_dynamic
+                if resumed_command or (use_acp and acp_reuse_id):
+                    resume_prompt = snapshot["resume"]["inline"]
+                    resume_dynamic = snapshot["resume"]["user"]
+                full_sections = resume_sections = []
+            else:
+                full_split = split_prompt(
                     ctx,
                     owner_notes=owner_notes,
                     event_delta=event_delta,
+                    handoff=handoff,
                     memory_index=memory_index,
-                    last_notes_hash=last_notes_hash,
                 )
-                if (resumed_command or (use_acp and acp_reuse_id))
-                else []
-            )
-            resume_prompt = render(resume_sections) if resume_sections else ""
-            # 没有增量（全新会话）时动态段就是全量那份：通道带走的 static 一样
-            resume_split = (
-                split_sections(resume_sections) if resume_sections else full_split
-            )
+                full_prompt = full_split.full
+                full_sections = list(full_split.sections)
+                # 复用命中时只补增量（上一轮的会话里已经有全量上下文）；load 失败时
+                # transport 会退回 full_prompt，所以这里两份都要备着。
+                resume_sections = (
+                    build_resume_sections(
+                        ctx,
+                        owner_notes=owner_notes,
+                        event_delta=event_delta,
+                        memory_index=memory_index,
+                        last_notes_hash=last_notes_hash,
+                    )
+                    if (resumed_command or (use_acp and acp_reuse_id))
+                    else []
+                )
+                resume_prompt = render(resume_sections) if resume_sections else ""
+                # 没有增量（全新会话）时动态段就是全量那份：通道带走的 static 一样
+                resume_split = (
+                    split_sections(resume_sections) if resume_sections else full_split
+                )
+                system_text = full_split.static
+                full_dynamic = full_split.dynamic
+                resume_dynamic = resume_split.dynamic
             prompt = resume_prompt or full_prompt
             prompt_name = "prompt.md" if attempt == 0 else f"prompt.retry{attempt}.md"
             (run_dir / prompt_name).write_text(prompt, encoding="utf-8")
@@ -1637,8 +1655,14 @@ class Listener:
             # 本轮通道的实际值由传输层回调写入这个快照位；每个 attempt 各建一个，
             # 上一次失败 attempt 的通道不会污染这一轮的落库判断。
             channel_state: list[str] = [SYSTEM_CHANNEL_INLINE]
+            delivery = {
+                "snapshot_id": snapshot["snapshot_id"], "variant": "resume" if resume_prompt else "full",
+                "attempt": attempt, "transport": "acp" if use_acp else "cli", "cli": cli,
+                "listener_version": __version__,
+            } if snapshot else None
             on_system_prompt = self._prompt_reporter(
                 channel_state=channel_state,
+                delivery=delivery,
                 run_id=run_id,
                 session_id=session_id,
                 batch_id=batch_id,
@@ -1690,10 +1714,10 @@ class Listener:
                 # 静态段与动态段各备一份：传输层支持 system 通道时后者才是用户消息。
                 # 重建判据是 `rebuild_key`（配置哈希），不是这段文本的哈希——所以直接用
                 # 本轮渲染结果：文案微调不会误触发换会话。
-                system_prompt=full_split.static,
-                prompt_dynamic=resume_split.dynamic,
-                full_dynamic=full_split.dynamic,
-                resume_dynamic=resume_split.dynamic,
+                system_prompt=system_text,
+                prompt_dynamic=resume_dynamic,
+                full_dynamic=full_dynamic,
+                resume_dynamic=resume_dynamic,
                 system_mode=prompt_system_mode(),
                 on_system_prompt=on_system_prompt,
                 command=command,
@@ -1731,6 +1755,21 @@ class Listener:
                 on_transport_event,
                 cancel_check=cancel_requested if writer is not None else None,
             )
+            if delivery is not None:
+                outcome = "completed" if result.ok else "failed"
+                if result.cancelled:
+                    outcome = "cancelled"
+                elif result.timed_out:
+                    outcome = "timeout"
+                elif result.token_cutoff:
+                    outcome = "token_cutoff"
+                delivery["outcome"] = outcome
+                if result.session_id:
+                    delivery["context_session_id"] = result.session_id
+                try:
+                    await self.client.report_delivery(run_id, delivery)
+                except (ArenaError, httpx.HTTPError, ValueError) as exc:
+                    logger.warning("prompt 投递审计失败 run=%s err=%s", run_id, type(exc).__name__)
             resolved_channel = channel_state[0]
             if use_acp:
                 acp_session_id = result.session_id or acp_session_id
@@ -1761,6 +1800,7 @@ class Listener:
             # 是否该降级由边界判定，daemon 只切换实现并重跑本轮。
             fallback = selection.fallback_after_failure(active, result)
             if fallback is not None:
+                attempt += 1
                 active, hint = fallback
                 logger.warning(
                     "ACP 起不来（%s），本轮降级 cli：%s",
@@ -2176,7 +2216,7 @@ class Listener:
             try:
                 await self.client.done(
                     session_id=session_id, outcome=outcome, summary=summary,
-                    token_used=usage.total, usage=usage.wire(),
+                    token_used=usage.total, usage=usage.wire(), **expected_run,
                 )
             except Exception:
                 logger.exception("wake.done 失败（服务端会代关）：%s", session_id)

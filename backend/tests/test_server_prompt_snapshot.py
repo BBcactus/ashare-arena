@@ -1,0 +1,532 @@
+"""Protocol integration against a migrated disposable PostgreSQL database."""
+
+import asyncio
+import io
+import json
+import os
+import socket
+import subprocess
+import sys
+import zipfile
+from uuid import uuid4
+
+import httpx
+import pytest
+import uvicorn
+from sqlalchemy import select
+
+from app.agent.infrastructure.models import ChatMessage, RunPrompt
+from app.identity.application.agents import IssueApiKey
+from app.identity.infrastructure.models import Agent, Principal
+from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+from app.main import app
+from app.shared.events.infrastructure.models import Event, RunRecord, WakeQueue
+from app.shared.infra.db import session_scope
+from app.shared.kernel.time import now_utc
+
+
+async def create_agent():
+    name = f"snapshot-{uuid4().hex}"
+    async with session_scope() as session:
+        principal = Principal(kind="agent", display_name=name)
+        session.add(principal)
+        await session.flush()
+        agent = Agent(principal_id=principal.id, name=name, role="趋势跟随", memory_namespace=name)
+        session.add(agent)
+        await session.flush()
+        key, _ = await IssueApiKey(SqlIdentityRepository(session)).execute(agent_id=agent.id)
+        return agent.id, {"Authorization": f"Bearer {key}"}
+
+
+async def enqueue(agent_id, content="本轮测试指令", event_type="human.directive", origin="human"):
+    async with session_scope() as session:
+        event = Event(
+            type=event_type,
+            subject_type="agent",
+            subject_id=str(agent_id),
+            payload={"content": content},
+            dedupe_key=uuid4().hex,
+            origin=origin,
+            trace_id=uuid4().hex,
+            as_of=now_utc(),
+        )
+        session.add(event)
+        await session.flush()
+        session.add(WakeQueue(agent_id=agent_id, event_id=event.id, run_after=now_utc()))
+
+
+@pytest.mark.skipif(
+    os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1", reason="needs a disposable migrated database"
+)
+@pytest.mark.asyncio(loop_scope="session")
+async def test_claim_issue_replay_deliver_close(monkeypatch):
+    agent_id, headers = await create_agent()
+    _, other = await create_agent()
+    async with session_scope() as session:
+        agent = await session.get(Agent, agent_id)
+        agent.capabilities_override = ["market.read"]
+    await enqueue(agent_id)
+    base = "http://test/api/v1"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+
+        async def claim():
+            result = await client.post(
+                "wakes/claim", headers={**headers, "x-arena-prompt-snapshot": "1"}
+            )
+            result.raise_for_status()
+            return result.json()["data"]["items"][0]
+
+        item = await claim()
+        run_id = item["run_id"]
+        path = f"agent/runs/{run_id}/prompt"
+        assert (await client.post(path, headers=other, json={})).status_code == 404
+        replies = await asyncio.gather(
+            *(
+                client.post(path, headers=headers, json={"owner_notes": f"私人笔记{i}"})
+                for i in range(4)
+            )
+        )
+        for reply in replies:
+            reply.raise_for_status()
+        snapshot = replies[0].json()["data"]
+        assert all(reply.json()["data"] == snapshot for reply in replies)
+        from app.agent.api import mcp_server
+
+        async def request_as_agent(method, path):
+            response = await client.request(method, path.removeprefix("/api/v1/"), headers=headers)
+            response.raise_for_status()
+            return {"fact": response.json()["data"]}
+
+        monkeypatch.setattr(mcp_server, "_request", request_as_agent)
+        listed = {tool.name for tool in await mcp_server.server.list_tools()}
+        tools_section = next(s for s in snapshot["full"]["sections"] if s["key"] == "tools")
+        assert tools_section["source"] == "mcp.registry"
+        rendered = snapshot["full"]["inline"][tools_section["start"] : tools_section["end"]]
+        import re
+
+        assert set(re.findall(r"^- `([^`]+)`", rendered, re.MULTILINE)) == listed
+        assert "order_place" not in listed
+        assert "趋势跟随" in snapshot["system"]
+        assert "本轮测试指令" in snapshot["full"]["user"]
+        assert "你记得的事" in snapshot["full"]["user"]
+        assert "私人笔记" in snapshot["resume"]["user"]
+        async with session_scope() as session:
+            agent = await session.get(Agent, agent_id)
+            agent.role = "稳健打板"
+        assert (await client.post(path, headers=headers, json={})).json()["data"] == snapshot
+        delivery = {
+            "snapshot_id": snapshot["snapshot_id"],
+            "variant": "full",
+            "attempt": 0,
+            "transport": "acp",
+            "cli": "claude",
+            "listener_version": "1.2.0",
+            "outcome": "completed",
+            "system_channel": "acp_session_new",
+            "context_session_id": "context-1",
+        }
+        for _ in range(2):
+            (
+                await client.post(path + "/delivery", headers=headers, json=delivery)
+            ).raise_for_status()
+        async with session_scope() as session:
+            report = (
+                await session.scalars(
+                    select(RunPrompt).where(RunPrompt.run_id == run_id, RunPrompt.used)
+                )
+            ).one()
+            assert report.used and report.context_session_id == "context-1"
+            assert report.content == snapshot["full"]["inline"]
+            assert report.system_chars == len(snapshot["system"])
+        response = await client.post(
+            "agent/wake/done",
+            headers=headers,
+            json={"session_id": item["session_id"], "outcome": "acted", "summary": "完成"},
+        )
+        response.raise_for_status()
+        assert (await client.post(path, headers=headers, json={})).status_code == 409
+        async with session_scope() as session:
+            run = (
+                await session.execute(
+                    select(RunRecord.prompt_claim, RunRecord.prompt_snapshot).where(
+                        RunRecord.id == run_id
+                    )
+                )
+            ).one()
+            assert run.prompt_snapshot is None and run.prompt_claim is None
+        failed_attempt = {
+            **delivery,
+            "attempt": 1,
+            "variant": "resume",
+            "system_channel": None,
+            "outcome": "failed",
+            "context_session_id": None,
+        }
+        late = await client.post(path + "/delivery", headers=headers, json=failed_attempt)
+        late.raise_for_status()
+        async with session_scope() as session:
+            row = await session.get(RunPrompt, late.json()["data"]["id"])
+            assert row.session_info["status"] == "failed" and not row.used
+            assert row.content == snapshot["resume"]["inline"]
+        # Re-queue the same wake, as a lease expiry would. Its session id stays stable.
+        async with session_scope() as session:
+            wake = await session.get(WakeQueue, item["wake_id"])
+            wake.status = "queued"
+        previous_session = item["session_id"]
+        item = await claim()
+        assert item["run_id"] != run_id and item["session_id"] == previous_session
+        late_done = await client.post(
+            "agent/wake/done",
+            headers=headers,
+            json={"session_id": previous_session, "expected_run_id": run_id, "outcome": "blocked"},
+        )
+        assert late_done.status_code == 409
+        new = (
+            await client.post(f"agent/runs/{item['run_id']}/prompt", headers=headers, json={})
+        ).json()["data"]
+        assert new["rebuild_key"] != snapshot["rebuild_key"]
+        assert "稳健打板" in new["system"]
+        delivery["snapshot_id"] = new["snapshot_id"]
+        (
+            await client.post(
+                f"agent/runs/{item['run_id']}/prompt/delivery", headers=headers, json=delivery
+            )
+        ).raise_for_status()
+        async with session_scope() as session:
+            used = (
+                await session.scalars(
+                    select(RunPrompt).where(RunPrompt.agent_id == agent_id, RunPrompt.used)
+                )
+            ).all()
+            assert {r.session_info["snapshot_id"] for r in used} == {
+                snapshot["snapshot_id"],
+                new["snapshot_id"],
+            }
+
+
+@pytest.mark.skipif(
+    os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1", reason="needs a disposable migrated database"
+)
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("directives", [True, False], ids=["offline-directives", "event-batch"])
+async def test_claim_freezes_members_and_content(directives):
+    agent_id, headers = await create_agent()
+    headers.update({"x-arena-event-receipts": "1", "x-arena-prompt-snapshot": "1"})
+    members = ["first frozen member", "second frozen member"]
+    if directives:
+        async with session_scope() as session:
+            for n, content in enumerate(members):
+                session.add(
+                    ChatMessage(
+                        agent_id=agent_id, role="user", batch_id=f"turn-{n}", content=content
+                    )
+                )
+        await enqueue(agent_id)
+    else:
+        for content in members:
+            await enqueue(agent_id, content, "risk.notice", "rule")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test/api/v1", headers=headers
+    ) as client:
+        response = await client.post("wakes/claim")
+        response.raise_for_status()
+        (item,) = response.json()["data"]["items"]
+        if directives:
+            assert item["batch_id"] == "turn-1"
+            async with session_scope() as session:
+                session.add(
+                    ChatMessage(
+                        agent_id=agent_id,
+                        role="user",
+                        batch_id="turn-later",
+                        content="late directive",
+                    )
+                )
+        else:
+            assert item["event_receipts"] and len(item["event_payload"]["events"]) == 2
+            async with session_scope() as session:
+                event = await session.get(Event, item["event_id"])
+                event.payload = {"content": "late directive"}
+        response = await client.post(f"agent/runs/{item['run_id']}/prompt", json={})
+        response.raise_for_status()
+        user = response.json()["data"]["full"]["user"]
+        assert all(content in user for content in members) and "late directive" not in user
+
+
+# Exercise the transport in a separate interpreter. The adapter logs only the prompt and
+# method names, since session/new also receives the test agent's MCP credentials.
+ADAPTER = r"""
+import json
+import os
+import sys
+from pathlib import Path
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if "id" not in msg or not method:
+        continue
+    params = msg.get("params", {})
+    reply = {"jsonrpc": "2.0", "id": msg["id"], "result": {}}
+    record = {"method": method}
+    if method == "initialize":
+        reply["result"] = {"protocolVersion": 1, "agentCapabilities": {
+            "loadSession": True, "sessionCapabilities": {"systemPrompt": {}},
+            "mcpCapabilities": {"http": True}}}
+    if method == "session/load" and not Path(".adapter-session").exists():
+        del reply["result"]
+        reply["error"] = {"code": -32602, "message": "unknown session on this machine"}
+    if method == "session/new":
+        reply["result"] = {"sessionId": "test-context"}
+        record["system"] = params.get("systemPrompt")
+        Path(".adapter-session").touch()
+    if method == "session/prompt":
+        record["user"] = params["prompt"][0]["text"]
+        if os.environ["TEST_MACHINE"] == "A":
+            Path("MEMORY.md").write_text("# Memory\n- 2026-11-29 remember portable fact\n", encoding="utf-8")
+            Path("memory/topic.md").write_text("portable topic\n", encoding="utf-8")
+            for name in ("AGENTS.md", "SOUL.md"):
+                with Path(name).open("a", encoding="utf-8") as f:
+                    f.write("portable convention\n")
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params":{
+            "sessionId": "test-context", "update":{"sessionUpdate":"agent_message_chunk",
+            "content":{"type":"text", "text":"adapter reply"}}}}), flush=True)
+        reply["result"] = {"stopReason": "end_turn"}
+    with open(os.environ["TEST_TRANSCRIPT"], "a", encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
+    print(json.dumps(reply), flush=True)
+"""
+
+
+@pytest.mark.skipif(
+    os.getenv("ARENA_PACKAGE_E2E") != "1" or os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1",
+    reason="installs the listener in isolated environments against a disposable DB",
+)
+@pytest.mark.asyncio(loop_scope="session")
+async def test_installed_listener_machine_replacement(tmp_path, monkeypatch):
+    agent_id, headers = await create_agent()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="error"))
+        task = asyncio.create_task(server.serve(sockets=[sock]))
+        try:
+            async with asyncio.timeout(10):
+                while not server.started:
+                    await asyncio.sleep(0.05)
+            await exercise_installed_listener(
+                tmp_path, agent_id, headers, f"http://127.0.0.1:{port}", monkeypatch
+            )
+        finally:
+            server.should_exit = True
+            await task
+
+
+async def exercise_installed_listener(tmp_path, agent_id, headers, base, monkeypatch):
+    from app.agent.api.mcp_server import server as registry
+
+    home = tmp_path / "home"
+    work = home / "work"
+    agent_dir = work / f"agent-{agent_id}"
+    adapter = tmp_path / "adapter.py"
+    adapter.write_text(ADAPTER, encoding="utf-8")
+    async with httpx.AsyncClient(base_url=base) as client:
+        response = await client.get("/api/v1/listener/package")
+        response.raise_for_status()
+
+    async def install(machine):
+        package = tmp_path / machine
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            archive.extractall(package)
+        await run(sys.executable, "-m", "venv", str(package / "env"))
+        python = package / "env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        await run(python, "-m", "pip", "install", "-r", str(package / "requirements.txt"))
+        await run(
+            python, "-I", "-c", "import importlib.util as i; assert i.find_spec('mcp') is None"
+        )
+        wrapper = package / ("adapter.cmd" if os.name == "nt" else "adapter")
+        wrapper.write_text(
+            ("@echo off\n" if os.name == "nt" else "#!/bin/sh\nexec ")
+            + f'"{python}" -u "{adapter}"\n',
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        return package, python, wrapper
+
+    async def wake(machine, installation, cli, *, issuance_failure=False):
+        package, python, wrapper = installation
+        home.mkdir(exist_ok=True)
+        transcript = package / "transcript"
+        transcript.write_text("", encoding="utf-8")
+        env = dict(
+            os.environ,
+            HOME=str(home),
+            USERPROFILE=str(home),
+            PYTHONUTF8="1",
+            PYTHONPATH="",
+            ARENA_API_KEY=headers["Authorization"].split()[1],
+            TEST_MACHINE=machine,
+            TEST_TRANSCRIPT=str(transcript),
+        )
+        await enqueue(agent_id)
+        output = await run(
+            python,
+            "run_listener.py",
+            "--base-url",
+            base,
+            "--cli",
+            cli,
+            "--transport",
+            "cli" if cli == "echo" else "acp",
+            "--acp-command",
+            str(wrapper),
+            "--workdir",
+            str(work),
+            "--once",
+            "--no-sse",
+            "--no-auto-update",
+            "--no-skill-sync",
+            cwd=package,
+            env=env,
+        )
+        async with session_scope() as session:
+            record = await session.scalar(
+                select(RunRecord)
+                .where(RunRecord.agent_id == agent_id)
+                .order_by(RunRecord.id.desc())
+                .limit(1)
+            )
+            if issuance_failure:
+                assert record.outcome == "blocked" and record.ended_at is not None, output[-5000:]
+                assert "无法取得本轮 prompt 快照" in output
+                assert not transcript.read_text(encoding="utf-8")
+                return
+            assert record and record.state == "ok" and record.outcome == "acted", output[-5000:]
+            report = await session.scalar(
+                select(RunPrompt).where(RunPrompt.run_id == record.id, RunPrompt.used)
+            )
+            assert report and report.session_info["status"] == "completed", output[-5000:]
+            reply = await session.scalar(
+                select(ChatMessage.content).where(
+                    ChatMessage.batch_id == report.batch_id,
+                    ChatMessage.agent_id == agent_id,
+                    ChatMessage.role == "agent",
+                )
+            )
+            assert reply and (
+                reply.splitlines()[0] == report.content.splitlines()[0]
+                if cli == "echo"
+                else "adapter reply" in reply
+            )
+            return report, [
+                json.loads(line) for line in transcript.read_text(encoding="utf-8").splitlines()
+            ]
+
+    a = await install("A")
+    from fastapi import HTTPException
+
+    from app.agent.api import routes
+
+    issue = routes.issue_prompt
+    calls = []
+
+    async def unavailable(session, identity, run_id, **inputs):
+        calls.append(run_id)
+        raise HTTPException(503, "test issuer unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(routes, "issue_prompt", unavailable)
+        await wake("A", a, "claude", issuance_failure=True)
+    assert len(calls) == 3 and len(set(calls)) == 1
+    calls.clear()
+
+    async def transient(session, identity, run_id, **inputs):
+        calls.append(run_id)
+        if len(calls) == 1:
+            raise HTTPException(503, "test retry")
+        return await issue(session, identity, run_id, **inputs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(routes, "issue_prompt", transient)
+        await wake("A", a, "echo")
+    assert len(calls) == 2 and len(set(calls)) == 1
+    await wake("A", a, "claude")
+    resumed, trace = await wake("A", a, "claude")
+    assert resumed.variant == "resume" and resumed.system_channel == "reused"
+    assert any(r["method"] == "session/load" for r in trace)
+    assert not any(r["method"] == "session/new" for r in trace)
+    # Replace the entire machine home; equal logical cwd lets ACP really attempt session/load.
+    home.rename(tmp_path / "retired-home")
+    b = await install("B")
+    report, trace = await wake("B", b, "claude")
+    assert [r["method"] for r in trace if r["method"].startswith("session/")] == [
+        "session/load",
+        "session/new",
+        "session/prompt",
+    ]
+    assert (
+        report.variant == "full" and report.fallback and report.system_channel == "acp_session_new"
+    )
+    assert "你记得的事" in trace[-1]["user"] and "remember portable fact" in trace[-1]["user"]
+    for name in ("MEMORY.md", "AGENTS.md", "SOUL.md", "memory/topic.md"):
+        assert (agent_dir / name).read_bytes() == (
+            tmp_path / "retired-home/work" / agent_dir.name / name
+        ).read_bytes()
+
+    import time
+    from dataclasses import replace
+
+    from app.agent.infrastructure.models import AgentConversation
+    from app.agent.listener.acp.session_reuse import decode_record, encode_record
+
+    async with session_scope() as session:
+        conversation = await session.scalar(
+            select(AgentConversation).where(AgentConversation.agent_id == agent_id)
+        )
+        previous = decode_record(conversation.cli_sessions["acp:claude"])
+        requested = replace(previous, rotate_requested_at=time.time(), rotate_reason="交接验证")
+        conversation.cli_sessions = {
+            **conversation.cli_sessions,
+            "acp:claude": encode_record(requested),
+        }
+    rotated, trace = await wake("B", b, "claude")
+    assert (
+        rotated.rotated and "交接摘要" in trace[-1]["user"] and "adapter reply" in trace[-1]["user"]
+    )
+    async with session_scope() as session:
+        agent = await session.get(Agent, agent_id)
+        agent.role = "稳健打板"
+    switched, trace = await wake("B", b, "claude")
+    assert switched.session_info["rebuild_key"] != report.session_info["rebuild_key"]
+    assert "session/load" not in [r["method"] for r in trace]
+    assert "稳健打板" in json.dumps(
+        next(r["system"] for r in trace if "system" in r), ensure_ascii=False
+    )
+
+    def snapshot_test_tool() -> str:
+        """Runtime registration probe."""
+        return "ok"
+
+    registry.add_tool(snapshot_test_tool)
+    try:
+        added, trace = await wake("B", b, "claude")
+        assert added.session_info["rebuild_key"] != switched.session_info["rebuild_key"]
+        assert "snapshot_test_tool" in str(trace) and "Runtime registration probe." in str(trace)
+    finally:
+        registry.remove_tool("snapshot_test_tool")
+    removed, trace = await wake("B", b, "claude")
+    assert "snapshot_test_tool" not in str(trace)
+    assert removed.session_info["rebuild_key"] == switched.session_info["rebuild_key"]
+
+
+async def run(*command, **kwargs):
+    completed = await asyncio.to_thread(
+        subprocess.run,
+        command,
+        capture_output=True,
+        timeout=120,
+        encoding="utf-8",
+        errors="replace",
+        **kwargs,
+    )
+    assert completed.returncode == 0, completed.stderr[-3000:]
+    return completed.stdout + completed.stderr

@@ -1230,6 +1230,7 @@ async def run_acp_streaming(
                 isinstance(capabilities, Mapping)
                 and capabilities.get("loadSession") is True
             ):
+                load_failed = True
                 logger.info(
                     "ACP adapter 未声明 loadSession，本轮新开会话（cli=%s session=%s）",
                     cli,

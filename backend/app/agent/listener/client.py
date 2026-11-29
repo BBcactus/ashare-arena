@@ -389,6 +389,32 @@ class ArenaClient:
         except Exception:  # noqa: BLE001 - 群聊回灌失败不该拖垮整轮
             return None
 
+    async def issued_prompt(self, run_id: int, inputs: dict) -> dict:
+        for attempt in range(3):
+            try:
+                snapshot = await self._post(f"/agent/runs/{run_id}/prompt", inputs)
+                if (snapshot.get("run_id") != run_id or not snapshot.get("snapshot_id")
+                        or not isinstance(snapshot.get("system"), str)
+                        or "event_cursor" not in snapshot
+                        or not isinstance(snapshot.get("rebuild_key"), str)
+                        or not all(isinstance(snapshot.get(k), bool) for k in ("local_tools_allowed", "allow_web"))
+                        or not all(isinstance(snapshot.get(v), dict)
+                                   and all(isinstance(snapshot[v].get(k), str) for k in ("inline", "user"))
+                                   for v in ("full", "resume"))):
+                    raise ArenaError("平台返回的 prompt 快照格式错误")
+                return snapshot
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code < 500 or attempt == 2:
+                    raise
+            except httpx.TransportError:
+                if attempt == 2:
+                    raise
+            await asyncio.sleep(0.5 * (attempt + 1))
+        raise ArenaError("无法获取 prompt 快照")
+
+    async def report_delivery(self, run_id: int, body: dict) -> dict:
+        return await self._post(f"/agent/runs/{run_id}/prompt/delivery", body)
+
     async def claim(self, *, agent_id: str | None = None, limit: int = 5) -> list[dict]:
         """取走待投递的唤醒项（幂等：同一 wake 不会被两个 listener 同时拿到）。"""
         params: dict[str, Any] = {"limit": limit}
@@ -397,11 +423,11 @@ class ArenaClient:
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             response = await client.post(
                 self._url("/wakes/claim"), params=params,
-                headers={**self._headers, "x-arena-event-receipts": "1"}
+                headers={**self._headers, "x-arena-event-receipts": "1", "x-arena-prompt-snapshot": "1"}
             )
             response.raise_for_status()
             data = self._unwrap(response.json())
-        return list(data.get("items") or [])
+        return [{**item, "requires_snapshot": True} for item in data.get("items") or []]
 
     async def done(
         self,
@@ -412,6 +438,7 @@ class ArenaClient:
         next_at: str | None = None,
         token_used: int = 0,
         run_id: int | None = None,
+        expected_run_id: int | None = None,
         usage: Mapping[str, int | str] | None = None,
     ) -> dict[str, Any]:
         """收尾一轮。
@@ -427,6 +454,8 @@ class ArenaClient:
             "next_at": next_at,
             "token_used": token_used,
         }
+        if expected_run_id is not None:
+            body["expected_run_id"] = expected_run_id
         if run_id is not None:
             body.update(run_id=run_id, finish_attempt=True)
         if usage:

@@ -1,7 +1,7 @@
 """记忆文件快照用例（item 243 S4，`docs/agent-memory.md` §3）。
 
 口径：**本地文件为准，服务端只存快照**。agent 用 Read/Write/Grep 直接改 workdir
-里的 `MEMORY.md` 与 `memory/**/*.md` 最顺手，也天然带上下文；服务端只做跨机器 /
+里的协作约定、长期职责与记忆文件最顺手，也天然带上下文；服务端只做跨机器 /
 跨 workdir 的同步与审计，不另造一套「服务端记忆编辑」语义（desk / note / plan
 仍是结构化记忆，职责不变）。
 

@@ -278,7 +278,7 @@ def test_required_sections_survive_minimal_profile() -> None:
     split = split_prompt(_full_ctx(prompt_profile={"sections": ["situation"]}))
     keys = [section.key for section in split.sections]
 
-    assert keys == [*PROMPT_SECTION_KEYS, "situation"]
+    assert keys == [*PROMPT_SECTION_KEYS, "situation", "memory"]
     assert split.static == _static(_full_ctx())
 
 
@@ -294,7 +294,8 @@ def test_truncation_never_touches_other_system_sections() -> None:
     assert "截断角色设定" in role.text
     for key in ("platform", "who", "capabilities", "tools", "closing"):
         section = next(item for item in tight.sections if item.key == key)
-        assert "截断" not in section.text, key
+        assert not section.truncated, key
+        assert section.text == next(s.text for s in split_prompt(_ctx()).sections if s.key == key)
     situation = next(section for section in tight.sections if section.key == "situation")
     assert "截断打法模板" not in situation.text
 
@@ -320,6 +321,7 @@ def test_resolve_prompt_profile_defaults_and_clamps() -> None:
     default = resolve_prompt_profile({})
     assert default["sections"] == list(PROMPT_SECTION_KEYS) + [
         "situation",
+        "memory",
         "market_stream",
         "event_delta",
         "config_delta",
@@ -332,7 +334,7 @@ def test_resolve_prompt_profile_defaults_and_clamps() -> None:
 
     # system 段被配置掉也会被放回；未知段丢弃；负数上限退回默认。
     fixed = resolve_prompt_profile({"sections": ["situation", "unknown"], "max_chars": -1})
-    assert fixed["sections"] == [*PROMPT_SECTION_KEYS, "situation"]
+    assert fixed["sections"] == [*PROMPT_SECTION_KEYS, "situation", "memory"]
     assert fixed["max_chars"] == default["max_chars"]
 
 

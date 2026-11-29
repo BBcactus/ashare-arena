@@ -45,6 +45,7 @@ from app.agent.application.outputs import (
     WriteOutput,
 )
 from app.agent.application.prompt_report import ReportPrompt
+from app.agent.application.prompt_snapshot import issue_prompt, record_delivery
 from app.agent.application.turns import (
     WEB_EGRESS_NOTE,
     AppendTurnEvents,
@@ -660,6 +661,47 @@ async def self_trigger(body: SelfTriggerBody, identity: AgentIdentityDep):
     return ok(fact=fact, evidence="event 表已追加（agent.self_trigger）")
 
 
+class PromptInputs(BaseModel):
+    owner_notes: str = Field("", max_length=131072)
+    candidate_record: str = Field("", max_length=1024)
+    rotation_reason: str = Field("", max_length=256)
+    handoff_limit: int = Field(8, ge=0, le=50)
+    last_notes_hash: str = Field("", max_length=64)
+    candidate_key: str = Field("", max_length=64)
+    event_cursor: int | None = Field(None, ge=0)
+    memory_enabled: bool = True
+    memory_notices: list[Annotated[str, Field(max_length=512)]] = Field(default_factory=list, max_length=32)
+
+
+@router.post("/agent/runs/{run_id}/prompt")
+async def run_prompt(run_id: int, body: PromptInputs, identity: AgentIdentityDep):
+    async with session_scope() as session:
+        snapshot = await issue_prompt(session, identity, run_id, **body.model_dump())
+    return api_ok(snapshot)
+
+
+class PromptDelivery(BaseModel):
+    snapshot_id: UUID
+    variant: Literal["full", "resume"]
+    attempt: int = Field(ge=0, le=32767)
+    transport: Literal["cli", "acp"]
+    cli: str = Field(max_length=64)
+    listener_version: str = Field(max_length=32)
+    system_channel: Literal["inline", "cli_flag", "acp_session_new", "reused"] | None = None
+    outcome: Literal["completed", "failed", "timeout", "cancelled", "token_cutoff"]
+    context_session_id: str | None = Field(None, max_length=200)
+    session: dict = Field(default_factory=dict)
+
+
+@router.post("/agent/runs/{run_id}/prompt/delivery")
+async def prompt_delivery(run_id: int, body: PromptDelivery, identity: AgentIdentityDep):
+    async with session_scope() as session:
+        report = await record_delivery(
+            session, identity, run_id, session_info=body.session, **body.model_dump(exclude={"session"})
+        )
+    return api_ok(report)
+
+
 @router.post("/agent/prompts")
 async def report_prompt(body: PromptReportBody, identity: AgentIdentityDep):
     """prompt 审计上报（listener 调用）。
@@ -1069,7 +1111,7 @@ async def remove_watchlist(
 
 
 class MemoryFileBody(BaseModel):
-    #: `MEMORY.md` 或 `memory/**/*.md`（domain 层 `normalize_memory_path` 校验）。
+    #: `AGENTS.md` / `SOUL.md` / `MEMORY.md` 或 `memory/**/*.md`。
     path: str = Field(..., min_length=1, max_length=MAX_MEMORY_PATH_CHARS)
     content: str = Field(..., description="文件全文（UTF-8；单文件 ≤256KB、总量 ≤2MB）")
     #: 本地这份内容基于的服务端版本；0 = 本地新建/首次上传。

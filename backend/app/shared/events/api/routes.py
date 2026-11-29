@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.agent.application.prompt_claim import freeze_prompt_claim
 from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, extract_key
 from app.identity.application.presence import (
@@ -54,7 +55,7 @@ from app.shared.events.infrastructure.models import WakeQueue
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import jsonable
 from app.shared.kernel.schemas import AwareDateTime
@@ -100,6 +101,7 @@ class EventReceipt(BaseModel):
 
 
 class WakeDoneBody(BaseModel):
+    expected_run_id: int | None = Field(None, gt=0)
     run_id: int | None = Field(None, gt=0)
     event_results: list[EventReceipt] | None = None
     finish_attempt: bool = False
@@ -397,7 +399,7 @@ async def _announce_budget_blocked(
                     dedupe_key=f"budget.exceeded:{target}:{level}:{day_start(now).date()}",
                     origin="system",
                 ),
-                now=now,
+                now=now, commit=False,
             )
         except InvalidArgument:  # 类型没注册时不该把认领整条链路打挂
             logger.warning("budget.exceeded 未在事件目录登记，跳过知会")
@@ -474,7 +476,7 @@ async def claim_wakes(
         store = SqlEventStore(session, event_receipts=request.headers.get("x-arena-event-receipts") == "1")
         catalog = SqlRoleCatalog(session)
         claimer = ClaimWakes(store, limits=limits)
-        claimed = await claimer.execute(limit=limit, agent_id=agent_id)
+        claimed = await claimer.execute(limit=limit, agent_id=agent_id, commit=False)
         # 每个 agent 只查一次角色档案（一次认领里常见的是同一个 agent 的多条唤醒）
         profiles: dict[int, dict[str, Any] | None] = {}
         for wake, _run in claimed:
@@ -535,58 +537,59 @@ async def claim_wakes(
             for wake, _ in claimed
             if wake.item_receipts or ((trigger := events[wake.event_id]) and trigger.type == "market.news_flash")
         }
+        items: list[dict[str, Any]] = []
+        for wake, run in claimed:
+            event = events.get(wake.event_id)
+            payload = event.payload if event is not None else {}
+            members = news_batches.get(wake.id)
+            if wake.item_receipts:
+                payload = {
+                    "receipt_run_id": run.id,
+                    "events": [
+                        {"event_id": m.id, "type": m.type, "as_of": jsonable(m.as_of), "data": m.payload}
+                        for m in members or []
+                    ],
+                }
+            elif members:
+                # 集合以认领时已冻结的数据库成员为准；旧 listener 也会原样把 event_payload 交给 CLI。
+                payload = {
+                    "count": len(members),
+                    "events": [
+                        {
+                            **member.payload, "event_id": member.id,
+                            "published_at": jsonable(member.as_of),
+                        }
+                        for member in members
+                    ],
+                }
+            # 这一轮的 turn batch（顶层字段，与载荷分开）：人工指令自带 `turn-{cmid}`；
+            # 规则唤醒没有用户消息，按 run 主键派生（见 `turn_batch.py`）。
+            # 只走回执，不进 `event_payload`——载荷会原样进 prompt，多一个字段就改了提示词。
+            batch_id = turn_batch_for_wake(run.id, payload)
+            # 这一轮的执行档位（角色 run_profile 下发，item 111 / S3）：一次认领只查一次角色
+            item = {
+                **run_limits(profiles.get(wake.agent_id), cap_seconds=cap_seconds),
+                "wake_id": wake.id,
+                "event_id": wake.event_id,
+                "agent_id": wake.agent_id,
+                "priority": wake.priority,
+                "session_id": run.session_id,
+                "run_id": run.id,
+                "batch_id": batch_id,
+                "origin": run.origin,
+                "access": run.access,
+                "event_type": event.type if event is not None else "",
+                "event_payload": payload,
+                # 单 run 上限由平台给（listener 只是执行端，落库配置变了不用重装它）：
+                # 从这一轮开始计，超过 listener 就掐断进程树
+                "token_budget": limits.max_run_tokens,
+            }
+            if wake.item_receipts:
+                item["event_receipts"] = True
+            if request.headers.get("x-arena-prompt-snapshot") == "1":
+                await freeze_prompt_claim(session, item)
+            items.append(item)
         await store.commit()
-
-    items: list[dict[str, Any]] = []
-    for wake, run in claimed:
-        event = events.get(wake.event_id)
-        payload = event.payload if event is not None else {}
-        members = news_batches.get(wake.id)
-        if wake.item_receipts:
-            payload = {
-                "receipt_run_id": run.id,
-                "events": [
-                    {"event_id": m.id, "type": m.type, "as_of": jsonable(m.as_of), "data": m.payload}
-                    for m in members or []
-                ],
-            }
-        elif members:
-            # 集合以认领时已冻结的数据库成员为准；旧 listener 也会原样把 event_payload 交给 CLI。
-            payload = {
-                "count": len(members),
-                "events": [
-                    {
-                        **member.payload, "event_id": member.id,
-                        "published_at": jsonable(member.as_of),
-                    }
-                    for member in members
-                ],
-            }
-        # 这一轮的 turn batch（顶层字段，与载荷分开）：人工指令自带 `turn-{cmid}`；
-        # 规则唤醒没有用户消息，按 run 主键派生（见 `turn_batch.py`）。
-        # 只走回执，不进 `event_payload`——载荷会原样进 prompt，多一个字段就改了提示词。
-        batch_id = turn_batch_for_wake(run.id, payload)
-        # 这一轮的执行档位（角色 run_profile 下发，item 111 / S3）：一次认领只查一次角色
-        item = {
-            **run_limits(profiles.get(wake.agent_id), cap_seconds=cap_seconds),
-            "wake_id": wake.id,
-            "event_id": wake.event_id,
-            "agent_id": wake.agent_id,
-            "priority": wake.priority,
-            "session_id": run.session_id,
-            "run_id": run.id,
-            "batch_id": batch_id,
-            "origin": run.origin,
-            "access": run.access,
-            "event_type": event.type if event is not None else "",
-            "event_payload": payload,
-            # 单 run 上限由平台给（listener 只是执行端，落库配置变了不用重装它）：
-            # 从这一轮开始计，超过 listener 就掐断进程树
-            "token_budget": limits.max_run_tokens,
-        }
-        if wake.item_receipts:
-            item["event_receipts"] = True
-        items.append(item)
     # `rejected` 是加成字段（契约只加不改）：listener 只 log 一行，不当错误
     return api_ok({"items": items, "count": len(items), "rejected": claimer.rejected})
 
@@ -636,6 +639,10 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
         prefix, _, wid = body.session_id.partition(":")
         wake = (await session.get(WakeQueue, int(wid), with_for_update=True)
                 if prefix == "wake" and wid.isascii() and wid.isdigit() and len(wid) < 19 else None)
+        if body.expected_run_id is not None:
+            current = await store.get_run_by_session(body.session_id)
+            if current is None or current.id != body.expected_run_id:
+                raise Conflict("唤醒已经重新认领", code="wake.run_replaced")
         if wake and wake.item_receipts:
             if body.run_id is None:
                 raise InvalidArgument("批次回执须带 Prompt 中的运行编号 run_id")

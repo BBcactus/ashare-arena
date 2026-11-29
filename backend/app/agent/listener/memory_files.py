@@ -1,10 +1,10 @@
 """workdir 里的记忆文件 + 服务端快照同步（item 243 S4，`docs/agent-memory.md` §3）。
 
-agent 在 workdir 里直接读写 `MEMORY.md` 与 `memory/**/*.md`；这里负责三件事：
+agent 在 workdir 里直接读写 `AGENTS.md`、`SOUL.md`、`MEMORY.md` 与主题文件；这里负责三件事：
 
 1. **唤醒时下发**：拉服务端清单，本地缺失、或本地自上次同步后没改过且服务端
    `version` 更高，才原子写（`os.replace`）。本地有新改动但还没上传时**绝不覆盖**。
-2. **轮末上传**：扫 `MEMORY.md` + `memory/**/*.md`，带 `base_version` 上传；409 时把
+2. **轮末上传**：扫上述根文件与 `memory/**/*.md`，带 `base_version` 上传；409 时把
    服务端版本另存成 `*.server.md`，本地版本保留，并在下一轮 prompt 里告诉 agent。
 3. **索引**：把 `MEMORY.md` 的标题 + 每节首行压成 ≤2KB 的索引放进 prompt，全文让
    agent 用 Read 打开——prompt 里永远不塞全文。
@@ -28,6 +28,7 @@ from app.agent.domain.memory_files import (
     MEMORY_DIR_PREFIX,
     MEMORY_ROOT_PATH,
     MEMORY_SERVER_SUFFIX,
+    WORKSPACE_SYNC_ROOT_PATHS,
     normalize_memory_path,
     sha256_of,
 )
@@ -117,7 +118,7 @@ def _write_atomic(path: Path, text: str) -> None:
     """先写同目录临时文件再 `os.replace`：agent 随时可能在 Read，不能看到半截文件。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
-    tmp.write_text(text, encoding="utf-8")
+    tmp.write_bytes(text.encode("utf-8"))
     os.replace(tmp, path)
 
 
@@ -126,27 +127,29 @@ def _read_local(agent_dir: Path, rel: str) -> str | None:
     if not full.is_file():
         return None
     try:
-        return full.read_text(encoding="utf-8", errors="replace")
+        return full.read_bytes().decode("utf-8", errors="replace")
     except OSError:
         return None
 
 
 def scan_local_memory(agent_dir: Path) -> tuple[dict[str, str], list[str]]:
-    """扫描可上传的记忆文件：`MEMORY.md` + `memory/**/*.md`。
+    """扫描可上传的工作区根文件与 `memory/**/*.md`。
 
     返回 `(路径→正文, 超限被跳过的路径)`。`*.server.md`（冲突副本）、隐藏段、
     超过单文件上限的文件都不上传——副本不是独立记忆，超限的交给 agent 自己拆。
     """
     files: dict[str, str] = {}
     oversized: list[str] = []
-    root = agent_dir / MEMORY_ROOT_PATH
-    if root.is_file():
+    for root_path in sorted(WORKSPACE_SYNC_ROOT_PATHS):
+        root = agent_dir / root_path
+        if not root.is_file():
+            continue
         if root.stat().st_size > MAX_MEMORY_FILE_BYTES:
-            oversized.append(MEMORY_ROOT_PATH)
+            oversized.append(root_path)
         else:
-            content = _read_local(agent_dir, MEMORY_ROOT_PATH)
+            content = _read_local(agent_dir, root_path)
             if content is not None:
-                files[MEMORY_ROOT_PATH] = content
+                files[root_path] = content
     memory_dir = agent_dir / MEMORY_DIR_PREFIX.rstrip("/")
     if memory_dir.is_dir():
         for full in sorted(memory_dir.rglob("*.md")):
@@ -211,19 +214,29 @@ def build_memory_index(
         lines.append(f"⚠️ `{path}` 超过 {limit_kb}KB，没有上传；请拆成 memory/ 下多个文件。")
     for notice in notices:
         lines.append(f"⚠️ {notice}")
-    root_content = _read_local(agent_dir, MEMORY_ROOT_PATH)
+    return memory_index_from_files(files, notices=lines, max_chars=max_chars)
+
+
+def memory_index_from_files(
+    files: dict[str, str], *, versions: dict[str, int] | None = None, notices: Sequence[str] = (), max_chars: int = MEMORY_INDEX_MAX_CHARS
+) -> str:
+    lines = list(notices)
+    versions = versions or {}
+    root_version = f" v{versions[MEMORY_ROOT_PATH]}" if MEMORY_ROOT_PATH in versions else ""
+    root_content = files.get(MEMORY_ROOT_PATH)
     if root_content is not None:
         lines.append(
-            f"**记忆索引**（`{MEMORY_ROOT_PATH}` 的小节；全文用 Read 打开，别凭索引猜）："
+            f"**记忆索引**（`{MEMORY_ROOT_PATH}`{root_version} 的小节；全文用 Read 打开，别凭索引猜）："
         )
         lines.extend(_outline(root_content))
-    others = [path for path in files if path != MEMORY_ROOT_PATH]
+    others = sorted(path for path in files if path.startswith(MEMORY_DIR_PREFIX))
     if others:
         if not lines:
             lines.append("**记忆索引**（全文用 Read 打开，别凭索引猜）：")
         for path in others[:MEMORY_INDEX_MAX_FILES]:
             size_kb = len(files[path].encode("utf-8")) / 1024
-            lines.append(f"- `{path}`（{size_kb:.1f}KB）")
+            version = f" v{versions[path]}" if path in versions else ""
+            lines.append(f"- `{path}`{version}（{size_kb:.1f}KB）")
         if len(others) > MEMORY_INDEX_MAX_FILES:
             lines.append(f"- …还有 {len(others) - MEMORY_INDEX_MAX_FILES} 个文件，用 Grep/Glob 找")
     if not lines:
@@ -375,7 +388,7 @@ async def upload_to_server(
             base_version = int(conflict.get("server_version") or 0)
             meta["conflicts"].pop(path, None)
             dirty = True
-        elif entry and str(entry.get("sha256") or "") == sha:
+        elif base_version > 0 and entry.get("sha256") == sha:
             continue
         try:
             fact = await client.upload_memory_file(

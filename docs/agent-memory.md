@@ -13,7 +13,9 @@ code_anchor: [backend/app/agent/listener, backend/app/agent/listener/memory_file
 
 ## 1. 一句话
 
-**记忆以 agent workdir 里的文件为准（`MEMORY.md` + `memory/**/*.md`），服务端 PostgreSQL 存一份快照 + 四张结构化表；本机另外只留每轮的 prompt 与日志。**
+listener 首次连接并验证身份后，在该 UUID 的工作目录补齐 `AGENTS.md`、`SOUL.md`、`MEMORY.md` 和 `memory/`。Claude 另有引用 `AGENTS.md` 的 `CLAUDE.md`。`AGENTS.md`、`SOUL.md`、`MEMORY.md` 和 `memory/**/*.md` 均按版本同步到服务端快照，换机器可恢复；重连时保留本地未同步修改，冲突时保留两份。
+
+控制台决定当前交易角色和打法。切换角色后，下次唤醒重建会话并注入新 system prompt。`SOUL.md` 由 agent 根据 owner 在对话中明确的长期职责、工作方式和边界更新，并同步到服务端。
 
 2026-11-27（item 243 S4）之前的口径是「记忆全在服务端，本地只留 prompt/日志」。改的原因是：
 agent 改文件（Read/Write/Grep）比调工具顺手，长文本放进文件也才装得下；但只留本地会丢机器、
@@ -25,7 +27,7 @@ agent 改文件（Read/Write/Grep）比调工具顺手，长文本放进文件�
 
 | 层 | 存在哪 | 内容 | 谁写 | 谁读 | 什么时候失效 | 换机器 |
 |---|---|---|---|---|---|---|
-| **记忆文件**（为准） | agent workdir：`<workdir>/agent-<id>/MEMORY.md`、`memory/**/*.md` | 长文清单、观察草稿、给自己看的摘要 | agent 自己（Read/Write），`MEMORY.md` 是入口 | agent 自己（Read/Grep）、唤醒 prompt 里的**索引**（≤2KB） | 没有 TTL；`.arena-meta.json` 记 base version，删了下次唤醒会被服务端快照补回（§8） | 唤醒时自动下发，**不丢** |
+| **工作区长期文件**（为准） | agent workdir：`AGENTS.md`、`SOUL.md`、`MEMORY.md`、`memory/**/*.md` | 协作约定、长期职责、事实与主题资料 | agent 自己读写 | agent 自己（Read/Grep）、唤醒 prompt 的记忆索引 | 没有 TTL；`.arena-meta.json` 记 base version，删了下次唤醒会被服务端快照补回（§8） | 唤醒时自动下发，**不丢** |
 | **快照** | 服务端 `agent_memory_file`（按 `agent_id` + `path` 唯一） | 上面每份文件的最近一次上传全文 | listener 轮末上传（带 `base_version`） | listener 唤醒时下发；管理端/排查 | agent 软删时保留；本地删了不会删服务端行（§8） | 在，能恢复 |
 | **结构化记忆** | 服务端 PG，按 `agent_id` 归属：`desk` / `note` / `plan` / `agenda_item` | 立场、判断、计划、惦记的事 | agent 自己，走 MCP（`desk_set` / `note_add` / `plan_create` / `plan_update` / `agenda_add` / `agenda_done`） | agent 自己走 `*_list`（**prompt 不再注入**，item 243 起按需拉）、前端「记忆 / 日记」tab | `desk` / `note` 永不过期；`plan` 到 `expiry` 自动 `expired`；`agenda_item` 到点转 `due`、收口转 `done`/`dropped`；agent 软删时原样保留 | 全在，一行不丢 |
 | **CLI 会话号** | 服务端 `agent_conversation.cli_sessions`（jsonb，按 CLI 名分键） | `{cli_name: session_id}`，只用于下一轮 `--resume` | listener，`PUT /api/v1/cli-session` | listener，`GET /api/v1/cli-session` | CLI 本地那份会话文本不在、或 cwd 变了就续不上；`agent.unbound` / 续用失败会清空该键 | 号还在，但**会话文本在 CLI 本地**，换机器 resume 不上 |
@@ -79,7 +81,7 @@ agent 改文件（Read/Write/Grep）比调工具顺手，长文本放进文件�
 ### agent_memory_file（文件快照）—— “我那几份文件上次长什么样”
 
 - 一句话：workdir 里每份记忆文件的最近一次上传全文，`(agent_id, path)` 一行，`version` 是乐观锁。
-- 真实列：`id` / `agent_id` / `path`(text，`MEMORY.md` 或 `memory/**/*.md`) / `content`(text) / `sha256`(char 64) / `version`(int，默认 1) / `size`(int，UTF-8 字节) / `updated_at`。
+- 真实列：`id` / `agent_id` / `path`(text，`AGENTS.md`、`SOUL.md`、`MEMORY.md` 或 `memory/**/*.md`) / `content`(text) / `sha256`(char 64) / `version`(int，默认 1) / `size`(int，UTF-8 字节) / `updated_at`。
 - 谁写：只有 listener 轮末上传（`POST /api/v1/agents/{id}/memory/files`），带 `base_version`；内容没变 `changed=false` 且版本不动。
 - 谁读：listener 唤醒时 `GET` 同一路径决定要不要下发；排查时可读。
 - 限额：单文件 ≤256KB、单 agent 总量 ≤2MB，超了 422（`code=memory.too_large`）并提示拆分；路径不在白名单同样 422（`code=memory.invalid_path`）。
@@ -134,8 +136,8 @@ sequenceDiagram
 
 - **prompt 只有索引，没有全文**：`build_memory_index`（`backend/app/agent/listener/memory_files.py:189`）
   产出「冲突/超限提示 + `MEMORY.md` 的标题与每节第一行 + `memory/` 文件清单」，硬上限 2048 字符；
-  接在 `_situation` 段末尾（`backend/app/agent/listener/prompt.py:421`），resume 的增量段同样带。
-  索引为空时不加这一块，prompt 与旧版逐字节一致。全文永远靠 agent 自己 Read。
+  新会话的 user prompt 在「你记得的事」段显示索引和结构化记忆工具入口，本机工具开启时也提示读取工作区文件。
+  索引为空时仍显示入口。续用会话时，有索引就随增量消息发送。
 - **下发是「只补不动」**：`sync_from_server`（`backend/app/agent/listener/memory_files.py:297`）只在
   本地缺失、或本地与服务端上次一致且服务端版本更高时原子写；本地有未上传改动就不碰，避免覆盖 agent 刚写的东西。
 - **上传在轮末、`wake/done` 之前**：`_flush_memory`（`backend/app/agent/listener/daemon.py:799`）在
@@ -188,7 +190,7 @@ sequenceDiagram
 - **`agenda_item.result_note_id` 可以为空**：收口时没挂结论就是 NULL，事后补笔记也不会回填；“这条议程想清楚了什么”不一定能从表里追到。
 - **`desk` 是覆盖写**：`desk_set` 改哪个字段盖哪个字段，没有历史版本；想留“当时怎么想”的证据要写 note。
 - **prompt 读的字段是契约**：`agent.capital` 在 2026-11-22 被砍时，`backend/app/agent/listener/prompt.py` 里的 `.get("capital", "?")` 是同一个 commit 一起删的；只要漏一处，prompt 就会把 `?` 当成真实的委托边界渲染给 agent。改实体字段时，必须同时 grep `backend/app/agent/listener/prompt.py` 和 `backend/app/agent/listener/daemon.py` 的 `_context`；反过来改 prompt 读的字段，也要回头确认实体上还在。这条教训比任何单点修复都重要。
-- **文件快照不是「文件系统」**：只认 `MEMORY.md` 与 `memory/**/*.md` 两类路径，不传二进制、不传别的扩展名；`outputs/` 之类的产物另有归属，不进记忆。
+- **文件快照范围**：`AGENTS.md`、`SOUL.md`、`MEMORY.md` 与 `memory/**/*.md`。Claude 的 `CLAUDE.md` 引用入口由 listener 在本地生成。
 
 ## 7. 冲突：保留两份，谁也不覆盖
 

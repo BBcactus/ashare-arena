@@ -49,7 +49,7 @@ from tests.test_listener import FakeTurnClient, _ctx
 def _me(ctx: WakeContext) -> dict[str, Any]:
     """`/agent/me` 的等价投影：只取 `rebuild_fingerprint` 真正哈希的键。"""
     return {
-        "role": "交易 Agent",
+        "role": ctx.role,
         "role_kind": ctx.role_kind,
         "trading_enabled": ctx.trading_enabled,
         "capabilities": sorted(ctx.capabilities),
@@ -203,14 +203,15 @@ async def test_second_wake_reuses_session_without_system_prompt(
     assert {r["system_chars"] for r in second_reports} == {0}
 
 
-async def test_permission_change_opens_new_session_and_reports_progress(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("changed", [{"mandate": {"max_position_pct": "0.1"}}, {"role": "趋势跟随"}])
+async def test_configuration_change_opens_new_session_and_reports_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: dict
 ) -> None:
     """权限边界变了（mandate 收紧 → 重建键变）：不 resume、新开并注入，并说明原因。"""
-    first_ctx = _ctx(event_payload={"batch_id": "turn-s2"})
+    first_ctx = _ctx(event_payload={"batch_id": "turn-s2"}, role="稳健打板")
     changed_ctx = _ctx(
         event_payload={"batch_id": "turn-s2"},
-        mandate={"max_position_pct": "0.1"},
+        **({"role": first_ctx.role} | changed),
     )
     assert _key(first_ctx) != _key(changed_ctx)
 
@@ -233,6 +234,10 @@ async def test_permission_change_opens_new_session_and_reports_progress(
     # 不做 resume、直接新开并注入（会话里的 system 提示词是旧的，续上等于两套契约）
     assert calls[1]["resume_session_id"] == ""
     assert channels[-1] == SYSTEM_CHANNEL_ACP_NEW
+    if "role" in changed:
+        assert "角色：趋势跟随" in calls[1]["system_prompt"]
+        assert "稳健打板" not in calls[1]["system_prompt"]
+        assert "## 你记得的事" in calls[1]["prompt_dynamic"]
     assert any(
         "配置需要重建会话" in message and "已换新会话" in message
         for message in _progress_messages(client)

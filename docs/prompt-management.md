@@ -2,12 +2,21 @@
 title: Prompt 管理（组装 / 上报 / 审计 / 模板）
 aliases: [prompt-management, prompt 审计, prompt 快照, 唤醒 prompt 查看]
 status: draft
-updated: 2026-11-26
+updated: 2026-11-29
 tags: [domain/agent, doc/design]
 code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/daemon.py, backend/app/agent/api/routes.py, backend/app/shared/events/api/routes.py, backend/app/agent/api/admin_agent_routes.py, backend/app/agent/api/admin_context_routes.py, backend/app/agent/application/context_audit.py, frontend/src/pages/admin/AdminAgentsPage.tsx, frontend/src/pages/admin/AdminContextTab.tsx, frontend/src/pages/admin/AdminContextSessionPage.tsx, frontend/src/lib/context-audit.ts]
 ---
 
 # Prompt 管理
+
+## 当前签发流程（listener 1.2.0）
+
+1. Listener 通过 `X-Arena-Prompt-Snapshot: 1` 认领唤醒。服务端在同一事务内记录 run、事件批次、合并后的 owner 指令和可用行情。
+2. Listener 同步 UUID 工作区，然后用 agent key 请求 `POST /api/v1/agent/runs/{run_id}/prompt`。请求可带本机 owner 笔记、事件游标和会话恢复信息。服务端校验归属和运行状态，按当前角色、可见 MCP 注册工具及已同步的记忆版本生成 system、full 和 resume。对同一活动 run 重试会得到同一份正文和快照 ID。
+3. CLI 或 ACP 根据握手结果选择内联或独立 system 通道。旧会话加载失败时使用当前快照的 full。角色或可见工具变化会触发会话重建。
+4. 服务端将生成记录写入 `run_prompt`。Listener 向同一路径下的 `/delivery` 回报快照 ID、attempt、所用变体、通道和执行结果。收尾后仍可补报投递结果。关闭 run 时清除原始签发数据，审计副本沿用正文脱敏、截断及保留策略。
+
+发布时先应用 `20261251_run_prompt_snapshot` 并升级服务端，再升级 listener。旧版 listener 在过渡期沿用原有认领及正文上报接口。若回滚数据库，同一唤醒多次认领后可能已有相同 session、variant 和 attempt 的审计记录，需要先归档并消除重复键才能恢复旧唯一索引。以下章节记录早期设计和历次演进。
 
 > **2026-11-26 演进（item 243）**：本文的存储/上报/分段/diff（§5–§9）仍是底座；读侧页面 IA 从「按轮看 prompt」升级为「按 CLI 会话看上下文」，见 [`design/agent-context-management.md`](design/agent-context-management.md)。两份文档的关系与取代范围写在新文档 §7。另：§2.1 的「服务端 0%」是 item 220 当时的现状，item 221/222 已落地上报与查看，以 §15.1 为准。
 

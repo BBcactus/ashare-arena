@@ -209,6 +209,7 @@ PROMPT_SECTION_KEYS: tuple[str, ...] = (
 #: `handoff` 只出现在轮换轮，由 `split_prompt` 追加）。
 DYNAMIC_SECTION_KEYS: tuple[str, ...] = (
     "situation",
+    "memory",
     "market_stream",
     "event_delta",
     "config_delta",
@@ -225,7 +226,7 @@ ALL_SECTION_KEYS: tuple[str, ...] = PROMPT_SECTION_KEYS + DYNAMIC_SECTION_KEYS
 STATIC_SECTION_KEYS: frozenset[str] = frozenset(PROMPT_SECTION_KEYS)
 
 #: 角色档位关不掉的段（`prompt_profile.sections` 里给了也会被放回）。
-REQUIRED_SECTION_KEYS: frozenset[str] = STATIC_SECTION_KEYS
+REQUIRED_SECTION_KEYS: frozenset[str] = STATIC_SECTION_KEYS | {"memory"}
 
 #: 角色设定 + 打法模板的字符上限（`prompt_profile.max_chars` 的默认值）。4000 是
 #: **上限不是目标**：正常角色 brief 约 1k 字，只有把五个 brief 区块都写满才可能触顶。
@@ -284,9 +285,8 @@ def rebuild_fingerprint(me: Mapping[str, Any], competition_sig: str) -> str:
 
     只哈希「会改变 system 段或权限口径」的字段：role / role_kind / trading_enabled /
     capabilities / mandate / local_tools_allowed / allow_web / owner_user_id /
-    competition / prompt_profile.sections / max_chars。**role brief、playbook 正文、
-    订阅、盯盘数不参与**——它们只改文案，按设计走 `agent.config_changed` 通知、不重建
-    会话（S2a 落地前，这类漂移靠会话自然轮换收敛）。
+    competition / prompt_profile.sections / max_chars。角色说明与打法也参与计算，
+    以便控制台调整角色后，下一轮重新注入配置。订阅与盯盘数走增量通知。
 
     旧记录存的是静态文本哈希（键 `"sh"`），与新指纹算法不同，读出来必然不一致 →
     首次唤醒重建一次会话。一次性成本，好过让旧会话带着过期契约继续跑。
@@ -472,6 +472,7 @@ class WakeContext:
     agent_id: str
     agent_name: str
     session_id: str
+    registered_tools: dict[str, str] | None = None
     origin: str = ""
     access: str = "held"
     event_type: str = ""
@@ -552,6 +553,56 @@ class WakeContext:
     #: 市场时段语境（item 273-S3）：盘前 / 集合竞价 / 早盘 / 午休 / 午盘 / 收盘集合竞价 /
     #: 盘后 / 休市 / xx休市。空 = 服务端没下发（listener 不额外打端点），只保留时间文本。
     session_label: str = ""
+
+
+def wake_context(item: dict, me: dict, env: dict, *, now_text: str) -> WakeContext:
+    owner = env.get("owner") or {}
+    return WakeContext(
+        agent_id=str(item["agent_id"]),
+        agent_name=str(me.get("name") or ""),
+        session_id=str(item.get("session_id") or ""),
+        origin=str(item.get("origin") or ""),
+        access=str(item.get("access") or "held"),
+        event_type=str(item.get("event_type") or ""),
+        event_payload=item.get("event_payload") or {},
+        event_receipts=item.get("event_receipts") is True,
+        mandate=me.get("mandate") or {},
+        max_held_orders_per_day=me.get("max_held_orders_per_day"),
+        now_text=now_text,
+        role_kind=str(me.get("role_kind") or "trading"),
+        trading_enabled=bool(me.get("trading_enabled", True)),
+        capabilities=tuple(str(c) for c in (me.get("capabilities", ["*"]))),
+        output_contract=me.get("output_contract") or {},
+        local_tools_allowed=me.get("local_tools_allowed", True) is not False,
+        allow_web=me.get("allow_web", False) is True,
+        brief=me.get("brief") or {},
+        style=str(me.get("style") or ""),
+        horizon=str(me.get("horizon") or ""),
+        allowed_playbooks=[str(x) for x in (me.get("allowed_playbooks") or [])],
+        forbidden=[str(x) for x in (me.get("forbidden") or [])],
+        allowed_boards=[str(x) for x in (me.get("allowed_boards") or [])],
+        prompt_profile=me.get("prompt_profile") or {},
+        quote_snapshot=item.get("quote_snapshot"),
+        owner_user_id=me.get("owner_user_id"),
+        owner_name=str(owner.get("display_name") or ""),
+        owner_is_platform=owner.get("is_platform") is True,
+        accounts=env.get("accounts") or {},
+        capital=env.get("capital") or {},
+        contests=[c for c in (env.get("contests") or []) if isinstance(c, dict)],
+        subscriptions=env.get("subscriptions") or {},
+        role=str(me.get("role") or ""),
+        playbook_name=str((me.get("playbook") or {}).get("name") or ""),
+        additional_playbooks=[
+            str(ref.get("name"))
+            for ref in (me.get("additional_playbooks") or [])
+            if isinstance(ref, dict) and ref.get("name")
+        ],
+        autoexec_enabled=me.get("autoexec_enabled"),
+        auto_level=str(me.get("auto_level") or ""),
+        can_write=me.get("can_write"),
+        watch_count=env.get("watch_count"),
+        wake_budget=me.get("budget") or {},
+    )
 
 
 def is_trader(ctx: WakeContext) -> bool:
@@ -1485,7 +1536,24 @@ def _now_text(ctx: WakeContext, *, fallback: str) -> str:
     return f"{text}（{session_label}）" if session_label else text
 
 
-def _situation(ctx: WakeContext, *, memory_index: str = "") -> str:
+def _session_memory(ctx: WakeContext, memory_index: str) -> PromptSection:
+    title = "## 你记得的事"
+    lines = [title]
+    if memory_index.strip():
+        lines.append(memory_index.strip())
+    if ctx.local_tools_allowed:
+        lines.append(
+            "阅读 `AGENTS.md` 和 `SOUL.md` 恢复长期协作约定。"
+            "已记录的事实见 `MEMORY.md`，主题详情见 `memory/`。"
+        )
+    lines.append(
+        "按需调用 `desk_get` 查看立场、`note_list` 查日记、"
+        "`plan_list` 查计划、`agenda_list` 查议程。"
+    )
+    return PromptSection("memory", title, "workspace.memory", "\n\n".join(lines))
+
+
+def _situation(ctx: WakeContext) -> str:
     now_text = _now_text(ctx, fallback="（见 MCP 工具返回的 as_of，不要凭记忆猜时间）")
     lines = [
         f"- 唤醒来源：**{ctx.origin or 'unknown'}**（{_source_label(ctx.origin)}）",
@@ -1494,11 +1562,6 @@ def _situation(ctx: WakeContext, *, memory_index: str = "") -> str:
         f"- 现在：{now_text}",
     ]
     lines.extend(_directive_lines(ctx))
-    if memory_index.strip():
-        # 记忆索引进动态段（item 243 S4）：只给标题+每节首行（≤2KB），全文让 agent 用
-        # Read 打开 workdir 里的 MEMORY.md；绝不把全文塞进 prompt。
-        lines.append("")
-        lines.append(memory_index.strip())
     lines.append("")
     if not is_trader(ctx):
         lines.append(
@@ -1730,12 +1793,12 @@ def _tools(ctx: WakeContext) -> str:
     return _registered_tools_text(
         trading_enabled=ctx.trading_enabled,
         capabilities=list(ctx.capabilities),
+        catalog=ctx.registered_tools,
     )
 
 
-def _registered_tools_text(*, trading_enabled: bool, capabilities: Sequence[str]) -> str:
-    """从 MCP 实际注册表生成分类清单，并复用 tools/list 的能力过滤。"""
-    from app.agent.api.mcp_server import registered_tools
+def _registered_tools_text(*, trading_enabled: bool, capabilities: Sequence[str], catalog: dict[str, str] | None = None) -> str:
+    """从轻量能力目录生成工具清单，避免 listener 导入服务端 MCP/FastAPI 栈。"""
     from app.agent.domain.tool_capabilities import (
         ACCOUNT_READ_TOOLS,
         MARKET_READ_TOOLS,
@@ -1752,29 +1815,31 @@ def _registered_tools_text(*, trading_enabled: bool, capabilities: Sequence[str]
         ("订阅、唤醒与记忆", STRATEGY_READ_TOOLS | STRATEGY_WRITE_TOOLS),
         ("角色、打法与账户配置", OWNER_CONFIG_TOOLS),
     )
-    tools = registered_tools()
-    names = [tool.name for tool in tools]
+    names = sorted(catalog) if catalog is not None else sorted(
+        MARKET_READ_TOOLS
+        | ACCOUNT_READ_TOOLS
+        | TRADING_WRITE_TOOLS
+        | STRATEGY_READ_TOOLS
+        | STRATEGY_WRITE_TOOLS
+        | OWNER_CONFIG_TOOLS
+    )
     visible = set(visible_tool_names(names, capabilities, trading_enabled))
     categories: dict[str, list[tuple[str, str]]] = {label: [] for label, _ in category_sets}
     categories["其它"] = []
-    for tool in tools:
-        if tool.name not in visible:
+    for name in names:
+        if name not in visible:
             continue
-        description = next(
-            (line.strip() for line in str(getattr(tool, "description", "") or "").splitlines() if line.strip()),
-            "",
-        )
         for label, members in category_sets:
-            if tool.name in members:
-                categories[label].append((tool.name, description))
+            if name in members:
+                categories[label].append((name, (catalog or {}).get(name, "")))
                 break
         else:
-            categories["其它"].append((tool.name, description))
+            categories["其它"].append((name, (catalog or {}).get(name, "")))
 
     lines = [
         "## 你能用什么工具",
         "",
-        "以下清单来自本服务当前 MCP 注册表，并已按你的角色能力过滤。工具返回统一",
+        "以下清单按本服务的工具能力目录生成，并已按你的角色能力过滤。工具返回统一",
         "`{fact, gap, evidence, as_of}`；数字以 `fact` 为准，`gap` 表示缺失或限制，不代表 0。",
     ]
     for label, _ in category_sets:
@@ -2047,7 +2112,8 @@ def build_prompt_sections(
             PromptSection("capabilities", "## 你能做什么", "static.prompt", _capabilities(ctx))
         )
     if "tools" in wanted:
-        sections.append(PromptSection("tools", "## 你能用什么工具", "static.prompt", _tools(ctx)))
+        source = "mcp.registry" if ctx.registered_tools is not None else "static.prompt"
+        sections.append(PromptSection("tools", "## 你能用什么工具", source, _tools(ctx)))
     if "subscriptions" in wanted:
         sections.append(
             PromptSection(
@@ -2064,9 +2130,10 @@ def build_prompt_sections(
                 "situation",
                 "## 现在什么情况",
                 "wake.claim",
-                _situation(ctx, memory_index=memory_index),
+                _situation(ctx),
             )
         )
+    sections.append(_session_memory(ctx, memory_index))
     # 增量段（item 273-S3）：`event_delta`（自上次唤醒新增了什么）与 `market_stream`
     # （自上次唤醒以来的行情流条目）跟在同一处——先给现状再给变化。两段都是 user_prompt
     # 通道的动态段（**不能**进 STATIC_SECTION_KEYS，否则每轮都破前缀缓存）；没有内容时

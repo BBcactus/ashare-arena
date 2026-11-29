@@ -1,11 +1,11 @@
 """记忆文件的服务端快照模型（item 243 S4，`docs/agent-memory.md` §3）。
 
 口径：**文件为准、服务端只存快照**。agent 的 workdir 里有一份可读写的
-`MEMORY.md` + `memory/**/*.md`，服务端 `agent_memory_file` 存同一批文件的
+`AGENTS.md`、`SOUL.md`、`MEMORY.md` 和 `memory/**/*.md`，服务端 `agent_memory_file` 存同一批文件的
 最近一次快照（带 `version` 乐观锁）。冲突时两边都保留，谁也不自动覆盖。
 
 路径规则是领域规则（不是 HTTP 校验）：
-- 根目录只认 `MEMORY.md` 一个文件；
+- 根目录允许 `AGENTS.md`、`SOUL.md`、`MEMORY.md`；
 - 其余必须在 `memory/` 下、以 `.md` 结尾；
 - 不允许 `..` / 反斜杠 / 盘符 / 隐藏段 / 保留后缀 `.server.md`
   （`.server.md` 是冲突副本的本地文件名，不能被当成独立记忆上传）。
@@ -24,8 +24,9 @@ MAX_MEMORY_TOTAL_BYTES = 2 * 1024 * 1024
 #: 路径上限（字符）：`memory/notes/<主题>.md` 足够用。
 MAX_MEMORY_PATH_CHARS = 200
 
-#: workdir 根目录下唯一允许的记忆文件。
+#: 唤醒时构建记忆索引的入口文件。
 MEMORY_ROOT_PATH = "MEMORY.md"
+WORKSPACE_SYNC_ROOT_PATHS = frozenset({"AGENTS.md", "SOUL.md", MEMORY_ROOT_PATH})
 #: 其余记忆文件必须落的目录前缀。
 MEMORY_DIR_PREFIX = "memory/"
 #: 冲突时服务端版本另存到本地的后缀：`MEMORY.server.md` / `memory/notes/a.server.md`。
@@ -68,7 +69,7 @@ def normalize_memory_path(path: str) -> str:
 
     raw = (path or "").strip()
     if not raw:
-        raise InvalidArgument("path 必填（MEMORY.md 或 memory/**.md）", code="memory.invalid_path")
+        raise InvalidArgument("path 必填", code="memory.invalid_path")
     if len(raw) > MAX_MEMORY_PATH_CHARS:
         raise InvalidArgument(
             f"path 超过 {MAX_MEMORY_PATH_CHARS} 字符", code="memory.invalid_path"
@@ -77,11 +78,11 @@ def normalize_memory_path(path: str) -> str:
         raise InvalidArgument("path 只能用 / 分隔且不能带盘符", code="memory.invalid_path")
     if raw.startswith("/") or raw.endswith("/"):
         raise InvalidArgument("path 不能以 / 开头或结尾", code="memory.invalid_path")
-    if raw != MEMORY_ROOT_PATH and (
+    if raw not in WORKSPACE_SYNC_ROOT_PATHS and (
         not raw.startswith(MEMORY_DIR_PREFIX) or not raw.endswith(".md")
     ):
         raise InvalidArgument(
-            "path 只允许 MEMORY.md 或 memory/ 下以 .md 结尾的文件",
+            "path 只允许 AGENTS.md、SOUL.md、MEMORY.md 或 memory/ 下以 .md 结尾的文件",
             code="memory.invalid_path",
         )
     segments = raw.split("/")

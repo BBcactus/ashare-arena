@@ -33,6 +33,7 @@ from app.agent.listener.memory_files import (
     upload_to_server,
 )
 from app.agent.listener.prompt import WakeContext, build_prompt_sections, render
+from app.agent.listener.workspace_files import initialize_workspace_files
 from app.shared.kernel.errors import Conflict, InvalidArgument
 from tests.identity_fixtures import agent_uuid
 
@@ -144,9 +145,11 @@ def _repo_file(path: str, content: str, version: int = 1) -> MemoryFile:
     [
         "",
         "../MEMORY.md",
+        "CLAUDE.md",
+        "README.md",
         "/MEMORY.md",
         "MEMORY.md/",
-        "notes/a.md",  # 根目录只认 MEMORY.md
+        "notes/a.md",
         "memory/a.txt",
         "memory//a.md",
         "memory/./a.md",
@@ -162,7 +165,9 @@ def test_normalize_rejects_bad_paths(bad: str) -> None:
         normalize_memory_path(bad)
 
 
-@pytest.mark.parametrize("good", ["MEMORY.md", "memory/notes/a.md", "memory/2026/q4.md"])
+@pytest.mark.parametrize(
+    "good", ["AGENTS.md", "SOUL.md", "MEMORY.md", "memory/notes/a.md", "memory/2026/q4.md"]
+)
 def test_normalize_accepts_memory_paths(good: str) -> None:
     assert normalize_memory_path(good) == good
 
@@ -228,6 +233,53 @@ async def test_list_returns_content_and_total() -> None:
 
 
 # ------------------------------------------------------------- 唤醒下发
+
+
+@pytest.mark.parametrize("cli", ["codex", "claude", "dsh", "workerbuddy"])
+async def test_workspace_survives_reconnect_and_restores_snapshot(tmp_path: Path, cli: str) -> None:
+    initialize_workspace_files(tmp_path, cli, "阿武")
+    assert (tmp_path / "memory").is_dir()
+    assert (tmp_path / "AGENTS.md").is_file()
+    assert (tmp_path / "CLAUDE.md").exists() == (cli == "claude")
+    if cli == "claude":
+        assert (tmp_path / "CLAUDE.md").read_text(encoding="utf-8").strip() == "@AGENTS.md"
+    soul = tmp_path / "SOUL.md"
+    assert "阿武" in soul.read_text(encoding="utf-8")
+    soul.write_text("我负责收盘复核。", encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text("owner约定", encoding="utf-8")
+    snapshot = _server_item("MEMORY.md", "# 复盘\n每周五汇总。", 3)
+    await sync_from_server(FakeClient([snapshot]), AGENT_ID, tmp_path)
+    initialize_workspace_files(tmp_path, cli, "新显示名")
+    assert soul.read_text(encoding="utf-8") == "我负责收盘复核。"
+    assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == "owner约定"
+    assert (tmp_path / "MEMORY.md").read_text(encoding="utf-8") == snapshot["content"]
+    assert load_meta(tmp_path)["files"]["MEMORY.md"]["version"] == 3
+
+
+async def test_workspace_moves_between_machines(tmp_path: Path) -> None:
+    old = tmp_path / "old"
+    new = tmp_path / "new"
+    initialize_workspace_files(old, "claude", "阿武")
+    (old / "SOUL.md").write_text("和 owner 约好周五复盘。", encoding="utf-8")
+    (old / "memory/watch.md").write_text("跟踪成交量。", encoding="utf-8")
+    client = FakeClient([])
+    await upload_to_server(client, AGENT_ID, old)
+    paths = {"AGENTS.md", "SOUL.md", "MEMORY.md", "memory/watch.md"}
+    assert {item["path"] for item in client.uploaded} == paths
+    repo = FakeRepo()
+    for item in client.uploaded:
+        await WriteMemoryFile(repo).execute(agent_id=AGENT_ID, **item)
+    client.listing = (await ListMemoryFiles(repo).execute(AGENT_ID))["items"]
+
+    initialize_workspace_files(new, "codex", "新显示名")
+    result = await sync_from_server(client, AGENT_ID, new)
+    assert set(result.synced) == paths
+    for path in paths:
+        assert (new / path).read_text(encoding="utf-8") == (old / path).read_text(encoding="utf-8")
+    assert (await upload_to_server(client, AGENT_ID, new)).uploaded == []
+    index = build_memory_index(new)
+    assert "memory/watch.md" in index
+    assert "AGENTS.md" not in index and "SOUL.md" not in index
 
 
 async def test_first_dispatch_writes_missing_files(tmp_path: Path) -> None:
@@ -453,10 +505,11 @@ def test_prompt_carries_index_only() -> None:
         "config",
         "closing",
         "situation",
+        "memory",
         "event_delta",
     ]
-    situation = next(section for section in sections if section.key == "situation")
-    assert text in situation.text
+    memory = next(section for section in sections if section.key == "memory")
+    assert text in memory.text
 
 
 def test_prompt_unchanged_without_index() -> None:

@@ -287,6 +287,7 @@ async def _run(
         prompt="FULL-PROMPT 四段上下文",
         resume_session_id=resume_session_id,
         resume_prompt=resume_prompt,
+        resume_prompt_dynamic=resume_prompt,
         cwd=tmp_path,
         session_id="wake:1",
         mcp_servers=arena_mcp_servers("http://127.0.0.1:8700", session_id="wake:1"),

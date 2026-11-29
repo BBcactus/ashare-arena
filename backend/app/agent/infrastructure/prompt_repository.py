@@ -65,15 +65,7 @@ class SqlPromptStore:
         statement = (
             pg_insert(RunPrompt)
             .values(**values)
-            # 用 `index_elements` 而不是 `constraint="uq_run_prompt_turn"`：迁移
-            # `20261234_prompt01` 建的是**唯一索引**（`op.create_index(..., unique=True)`），
-            # 而 `ON CONFLICT ON CONSTRAINT` 只认 `pg_constraint` 里的真约束——库里
-            # `pg_constraint` 只有 `pk_run_prompt`，于是每次上报都
-            # `constraint "uq_run_prompt_turn" for table "run_prompt" does not exist` → 500。
-            # 按列推断在「唯一索引」和「唯一约束」两种形态下都能用，故这里不依赖名字。
-            .on_conflict_do_nothing(
-                index_elements=["agent_id", "session_id", "variant", "attempt"]
-            )
+            .on_conflict_do_nothing()
             .returning(RunPrompt.id)
         )
         created_id = (await self.session.execute(statement)).scalar_one_or_none()
@@ -84,6 +76,7 @@ class SqlPromptStore:
             select(RunPrompt.id).where(
                 RunPrompt.agent_id == snapshot.agent_id,
                 RunPrompt.session_id == snapshot.session_id,
+                RunPrompt.run_id == snapshot.run_id,
                 RunPrompt.variant == snapshot.variant,
                 RunPrompt.attempt == snapshot.attempt,
             )
