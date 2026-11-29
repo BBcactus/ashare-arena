@@ -1,11 +1,9 @@
-/** agent 详情页用的三个操作对话框：编辑 / 绑引擎 / 解绑·删除确认。
- *
- * 拆出来是因为这三个动作原来挤在「我的」页的 MyAgentsCard 里，现在列表页只负责展示，
- * 具体动作放到 `/me/agents/:agentId` 详情页，对话框集中在这里避免两套 UI 漂移。
- */
+/** agent 详情页齿轮抽屉使用的编辑、引擎接入和账户管理对话框。 */
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Check, ShieldAlert } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -40,6 +38,156 @@ import {
   type MyAgent,
   type PairingCodeResult,
 } from "@/lib/user-auth";
+import {
+  useAgentAccounts,
+  useBindAccount,
+  useMyAccounts,
+  useSetDefaultAccount,
+  useUnbindAccount,
+} from "@/lib/account-queries";
+import type { MyAccount } from "@/lib/account-types";
+import { formatAmount } from "@/lib/format";
+import { cn } from "@/lib/utils";
+
+function AccountLabel({ account }: { account: MyAccount }) {
+  return (
+    <div className="min-w-0">
+      <div className="break-words text-sm font-medium">{account.name}</div>
+      <div className="text-xs text-muted-foreground">
+        可用资金 {formatAmount(account.available_cash)} {account.currency}
+      </div>
+    </div>
+  );
+}
+
+export function AccountBindDialog({
+  agent,
+  open,
+  onOpenChange,
+}: {
+  agent: Pick<MyAgent, "agent_id" | "name">;
+  open: boolean;
+  onOpenChange: (next: boolean) => void;
+}) {
+  const bindings = useAgentAccounts(agent.agent_id);
+  const accounts = useMyAccounts();
+  const bind = useBindAccount(agent.agent_id);
+  const unbind = useUnbindAccount(agent.agent_id);
+  const setDefault = useSetDefaultAccount(agent.agent_id);
+  const [confirmAccount, setConfirmAccount] = useState<MyAccount | null>(null);
+  const busy = bind.isPending || unbind.isPending || setDefault.isPending ||
+    bindings.isFetching || accounts.isFetching;
+  const bound = bindings.data?.items;
+  const boundIds = new Set(bound?.map((row) => row.account_id));
+  const candidates = accounts.data?.items.filter((account) =>
+    !account.archived && account.bound_agent_id !== agent.agent_id && !boundIds.has(account.account_id)
+  );
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-h-[85vh] overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle>管理账户绑定 · {agent.name}</DialogTitle>
+          <DialogDescription>首个绑定的股票账户会成为默认账户。</DialogDescription>
+        </DialogHeader>
+        {bindings.isError || accounts.isError ? (
+          <ErrorState
+            message={(bindings.error ?? accounts.error)?.message}
+            onRetry={() => { void bindings.refetch(); void accounts.refetch(); }}
+          />
+        ) : !bound || !candidates ? (
+          <TableSkeleton rows={2} />
+        ) : (
+          <>
+            <section className="space-y-2">
+              <h3 className="text-sm font-medium">已绑定账户</h3>
+              {bound.length === 0 && <EmptyState message="还没有绑定账户" />}
+              {bound.map((account) => (
+                <div key={account.account_id} className="flex flex-wrap items-center gap-2 rounded-md border p-3">
+                  <AccountLabel account={account} />
+                  {account.is_default && <Badge variant="secondary">默认</Badge>}
+                  <div className="ml-auto flex gap-2">
+                    {!account.is_default && (
+                      <Button size="sm" variant="outline" disabled={busy} onClick={() => {
+                        bind.reset();
+                        setDefault.mutate(account.account_id);
+                      }}>
+                        设为默认
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() => {
+                        unbind.reset();
+                        setConfirmAccount(account);
+                      }}
+                    >
+                      解绑
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </section>
+            <section className="space-y-2">
+              <h3 className="text-sm font-medium">可绑定账户</h3>
+              {candidates.length === 0 && <EmptyState message="没有可绑定的账户" />}
+              {candidates.map((account) => {
+                const occupied = account.bound_agent_id != null && account.bound_agent_id !== agent.agent_id;
+                return (
+                  <div
+                    key={account.account_id}
+                    className={cn("flex flex-wrap items-center justify-between gap-2 rounded-md border p-3", occupied && "text-muted-foreground")}
+                  >
+                    <AccountLabel account={account} />
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy || occupied}
+                      onClick={() => {
+                        setDefault.reset();
+                        bind.mutate({ account_id: account.account_id, is_default: bound.length === 0 });
+                      }}
+                    >
+                      {occupied ? "已绑其他 agent" : "绑定"}
+                    </Button>
+                  </div>
+                );
+              })}
+            </section>
+          </>
+        )}
+        <ErrorLine error={bind.error ?? setDefault.error} />
+        <DialogFooter>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>完成</Button>
+        </DialogFooter>
+        {confirmAccount && (
+          <Dialog open onOpenChange={(next) => { if (!next) setConfirmAccount(null); }}>
+            <DialogContent>
+              <DialogHeader>
+                <DialogTitle>解绑账户「{confirmAccount.name}」？</DialogTitle>
+                <DialogDescription>
+                  解绑后，{agent.name} 将无法再使用这个账户交易。账户的持仓和交易记录会保留。
+                </DialogDescription>
+              </DialogHeader>
+              <ErrorLine error={unbind.error} />
+              <DialogFooter>
+                <Button variant="ghost" onClick={() => setConfirmAccount(null)}>取消</Button>
+                <Button variant="destructive" disabled={busy || !boundIds.has(confirmAccount.account_id)}
+                  onClick={() => unbind.mutate(confirmAccount.account_id, {
+                    onSuccess: () => setConfirmAccount(null),
+                  })}>
+                  {unbind.isPending ? "解绑中…" : "确认解绑"}
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
 
 function ErrorLine({ error }: { error: unknown }) {
   if (!error) return null;

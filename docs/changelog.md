@@ -11,6 +11,11 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：agent 详情页管理账户绑定（item 302，2026-11-30）
+
+- 在齿轮抽屉的引擎绑定按钮下新增「管理账户绑定」。弹窗展示账户名称、可用资金和默认标记，支持绑定、设为默认以及二次确认解绑。
+- 首次绑定显式提交 `is_default: true`。其他 agent 占用的账户显示「已绑其他 agent」并禁用绑定按钮。
+
 ### ✅ 已落地：远程 MCP 的 Host 白名单可配置（`/mcp` 421，2026-11-30）
 
 - 背景：owner 另一处部署（nginx → FastAPI）REST 正常，`POST/GET /mcp` 带正确 Bearer 一律 `421 Invalid Host header`；换 `172.16.84.137` / `localhost` / `127.0.0.1:8000` 等 Host 全部 421。

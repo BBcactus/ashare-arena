@@ -11,6 +11,7 @@ import { AgentMemory } from "@/components/agents/agent-feed";
 import { AgentTasks } from "@/components/agents/agent-tasks";
 import { AgentOutputs } from "@/components/agents/outputs-tab";
 import {
+  AccountBindDialog,
   BindEngineDialog,
   ConfirmAgentDialog,
   EditAgentDialog,
@@ -86,7 +87,7 @@ export function AgentDetailPage() {
   const bindings = useAgentAccounts(isIdentityId(id) ? id : null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [dialog, setDialog] = useState<
-    "edit" | "bind" | "unbind" | "delete" | null
+    "edit" | "bind" | "accounts" | "unbind" | "delete" | null
   >(null);
 
   // 旧链接只改写一次 URL（replace，不往历史里塞垃圾）；改写后 rawTab 变成新值，
@@ -303,6 +304,7 @@ export function AgentDetailPage() {
         onOpenChange={setSettingsOpen}
         onEdit={() => setDialog("edit")}
         onBind={() => setDialog("bind")}
+        onBindAccounts={() => setDialog("accounts")}
         onUnbind={() => setDialog("unbind")}
         onDelete={() => setDialog("delete")}
       />
@@ -313,6 +315,9 @@ export function AgentDetailPage() {
           open
           onOpenChange={() => setDialog(null)}
         />
+      ) : null}
+      {dialog === "accounts" ? (
+        <AccountBindDialog agent={agent} open onOpenChange={() => setDialog(null)} />
       ) : null}
       {dialog === "bind" ? (
         <BindEngineDialog

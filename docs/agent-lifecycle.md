@@ -175,7 +175,7 @@ reset → (delta|progress)* → done | error | cancelled
 - 迁移 `20261121_engine01`：`agent.engine` / `agent.engine_bound_at` / `pairing_code.engine`。
 - 应用层：`UpdateAgentProfile`（mandate 局部合并）/ `UnbindEngine` / `DeleteAgent`；`ExchangePairingCode` 换引擎先吊销旧 key。
 - 事件：`agent.unbound`(P1) / `agent.deleted`(P0)，listener 收到后清目录 + 停轮询。
-- 前端：`MyAgentsCard` 管理菜单（编辑 / 换引擎 / 解绑 / 删除）+ 引擎徽章 + `EditAgentDialog` / `BindEngineDialog` / `ConfirmAgentDialog`。
+- 前端：agent 详情页的齿轮抽屉提供编辑（`EditAgentDialog`）、绑定或更换引擎（`BindEngineDialog`）、解绑引擎与删除 agent（`ConfirmAgentDialog`）。「管理账户绑定」（`AccountBindDialog`）可绑定股票账户、切换默认账户或确认解绑。
 
 ### S2 已完成
 
