@@ -73,6 +73,15 @@ def _check_constraint_names(path: pathlib.Path) -> list[tuple[int, str]]:
     return found
 
 
+def _downgrade_unconditional_raises(path: pathlib.Path) -> list[int]:
+    """`downgrade()` 函数体里直接出现的 `raise` 行号（无条件 raise）。"""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "downgrade":
+            return [stmt.lineno for stmt in node.body if isinstance(stmt, ast.Raise)]
+    return []
+
+
 def test_check_constraint_names_are_bare() -> None:
     """CHECK 约束两侧都传裸名，不传 `ck_<table>_<name>` 全名。
 
@@ -109,9 +118,34 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261251_run_prompt_snapshot"], heads
+    assert heads == ["20261252_identity_uuid_uq"], heads
+    assert revisions["20261252_identity_uuid_uq"] == "20261251_run_prompt_snapshot"
     assert revisions["20261251_run_prompt_snapshot"] == "20261250_identity_uuid"
     assert revisions["20261250_identity_uuid"] == "20261249_event_receipts"
+
+
+def test_unconditional_downgrade_raise_is_registered() -> None:
+    """无条件 raise 的 downgrade 必须登记进往返冒烟的白名单。
+
+    否则 `alembic_roundtrip_smoke` 会把它当普通迁移去降级，全链往返必失败（item 294）。
+    登记只给「回滚必须走快照」的迁移开口子，不是给「懒得写 downgrade」开绿灯。
+    """
+    from scripts.alembic_roundtrip_smoke import NON_DOWNGRADABLE_REVISIONS
+
+    revisions, _ = _chain()
+    offenders = []
+    for path in sorted(VERSIONS.glob("*.py")):
+        raises = _downgrade_unconditional_raises(path)
+        revision = _assignments(path).get("revision")
+        if raises and revision not in NON_DOWNGRADABLE_REVISIONS:
+            offenders.append(f"{path.name}:{raises[0]} ({revision})")
+    assert not offenders, (
+        "downgrade() 里无条件 raise 的迁移必须登记到 "
+        f"scripts.alembic_roundtrip_smoke.NON_DOWNGRADABLE_REVISIONS：{offenders}"
+    )
+    for revision, reason in NON_DOWNGRADABLE_REVISIONS.items():
+        assert revision in revisions, f"白名单里有不存在的 revision：{revision}"
+        assert reason.strip(), f"白名单缺原因：{revision}"
 
 
 def test_prompt_subscriptions_sits_on_agent_capabilities() -> None:

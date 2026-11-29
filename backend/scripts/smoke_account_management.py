@@ -16,7 +16,7 @@ BASE = "http://127.0.0.1:8700/api/v1"
 def show(tag: str, resp: httpx.Response) -> dict:
     try:
         body = resp.json()
-    except Exception:
+    except ValueError:  # 非 JSON 响应（JSONDecodeError / 编码错误都是 ValueError）：只留原文片段
         body = {"raw": resp.text[:300]}
     print(f"[{tag}] {resp.status_code} {json.dumps(body, ensure_ascii=False)[:400]}")
     return body
