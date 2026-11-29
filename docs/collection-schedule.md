@@ -16,6 +16,8 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 进程内常驻的 asyncio 调度器（`app/system/application/scheduler.py`），只在交易日触发，每 20 秒扫一次任务表，每个任务当天最多跑一次。**「当天跑过」以 `task_run` 里当天 `status=ok` 且结果不需要续跑为准**：进程重启后先读 `task_run` 恢复已完成集合，只补「时点已过、但当天还没有成功记录」的任务；已成功的不再重跑。读不到 `task_run` 时本轮只跑周期任务，日任务暂停到读取恢复（不能把「读不到」当成「今天没跑」——那会退化成重启全量采集）。采集全部幂等，补跑安全。并发上限 2，避免把上游和数据打满。
 
+> **例外（`Job.trading_day_only=False`）**：`overseas` 跟的是美/亚/欧的日历，A 股休市它照常收盘，所以非交易日也跑。2026-11-27（美股感恩节后**半日市**）收盘在北京 11-28 02:00，被 A 股日历拦到周一 16:20 才入库，整个周末「外盘」卡片停在 11-25（亚欧已是 11-27）。其余日任务（三池/日线/龙虎榜/两融/新鲜度守卫）仍只在 A 股交易日跑。
+
 > 「当天最多跑一次」有两个例外，由 `_needs_another_round(fact)` 判定、**不记 `_done`**，下一个 tick（20s 后）接着跑：`result.stopped == "budget"` 且本轮 `inserted > 0`（单轮预算用尽，还有 `pending` 没补完），以及 `result.skipped in {"empty", "fetch_failed"}`（源站瞬时不可用）。两者都会自然收敛：日线补完 `stopped` 变 `None`，竞价窗口 09:25–09:31 一关就返回 `outside_auction_window`（非续跑态）。否则「报 ok 但空跑」和「15 分钟只补了 800 只」都会被当成「今天跑完了」。
 
 | 时点 | 任务 | 落库表 |
@@ -38,7 +40,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 16:00 | `members` 板块成分股 | `sector_member` |
 | 17:00–20:00（每 5 分钟） | `lhb` 龙虎榜 + 席位 + 派生统计（当天落库即停） | `lhb_record` / `lhb_seat` / `lhb_org` / `lhb_*_stat` |
 | 16:15 | `pool-flow` 池内资金流（读同日已落库的池子/成分/资金流聚合，不打上游） | `pool_flow` |
-| 16:20 | `overseas` 外盘指数日线（9 条，按 `(secid, us_date)` 幂等） | `overseas_kline` |
+| 16:20（**含非交易日**） | `overseas` 外盘指数日线（10 条，按 `(secid, us_date)` 幂等） | `overseas_kline` |
 | 16:25 | `margin` 两融余额（东财 datacenter 最新一行，T+1 发布；排在 16:30 新鲜度守卫之前） | `margin_trade_daily` |
 | 16:30 | `data-freshness` 盘后数据新鲜度守卫（只读体检，不写行情表） | 结论进 `task_run.result` + warning 日志 |
 | 16:35 | `intraday-purge` 清理 90 天前的盘中情绪快照（保留期 `MARKET_INTRADAY_RETENTION_DAYS`，默认 90；重跑幂等） | `market_intraday` |
@@ -237,7 +239,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:05 后 | 涨停池（最终版） | 东财 | 15:05 才给当日完整名单 |
 | 盘后当晚 | 龙虎榜 | 东财/交易所 | 陆续发布，通常 19:20 后才稳定 |
 | 16:15 | 池内资金流 | 本库同日四张表聚合（`pool-flow`） | 依赖 15:05 三池 + 15:20 个股资金流 + 15:40 板块资金流 + 16:00 成分 |
-| 16:20 | 外盘 9 条指数日线 | 东财 push2his（`overseas`） | 日线日期是美股当地交易日 `us_date`，A 股收盘后即可取最近一根已收盘日线 |
+| 16:20（含非交易日） | 外盘 10 条指数日线 | 东财 push2his（`overseas`） | 日线日期是当地交易日 `us_date`，A 股收盘后即可取最近一根已收盘日线；跟的是美/亚/欧日历，非交易日也要跑（见上节 `trading_day_only=False`） |
 | 16:25 | 两融余额 | 东财 datacenter `RPTA_RZRQ_LSHJ`（`margin`） | **T+1 发布**：取到的最新一行是上一交易日；排在 16:30 新鲜度守卫前，北向净买入 2024-08 起停发 |
 | 每日 | 日线回补 | 东财 | 每日一次 |
 | 每日 | 交易日历 | market_clock | 以 index_kline 最大日期为准 |
