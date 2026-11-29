@@ -76,7 +76,10 @@ export function AgentChat({
     activeBatchId !== null && stream.batchId === activeBatchId ? stream : null;
   const streamLive =
     activeStream?.status === "streaming" || activeStream?.status === "cancelling";
-  const showStream = activeBatchId !== null && !materialized && streamLive;
+  const showStream =
+    activeBatchId !== null &&
+    !materialized &&
+    (streamLive || (stream.status === "done" && stream.partial));
   // 轮次已经结束（error）：流式气泡让位，折叠成一行历史 + 可展开的原始错误。
   // 位置按 batch_id 认领（挂在失败那一轮最后一条消息之后 = agent 气泡位），
   // 不再钉在列表末尾——否则失败后发新消息，它会掉到新消息下面。
@@ -202,6 +205,8 @@ export function AgentChat({
               role={message.role}
               content={message.content}
               createdAt={message.created_at}
+              partial={message.meta?.partial === true}
+              timedOut={message.meta?.timed_out === true}
               blocks={parseMessageBlocks(message.meta?.blocks)}
               attachments={message.attachments}
               agentId={agentId}

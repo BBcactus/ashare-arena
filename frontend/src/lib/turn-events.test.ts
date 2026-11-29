@@ -372,6 +372,17 @@ test("end 事件不动状态（终态已由 done/error 定）", () => {
   assert.equal(ended.text, "好了");
 });
 
+test("done.partial 保留已输出正文并标记部分完成", () => {
+  const state = reduce(started(), [
+    event("text", { text: "已有正文" }),
+    event("done", { partial: true }),
+  ]);
+  assert.equal(state.status, "done");
+  assert.equal(state.partial, true);
+  assert.equal(state.text, "已有正文");
+  assert.equal(reduce(started(), [event("done", {})]).partial, false);
+});
+
 test("IDLE_TURN 不被归约污染（共享常量只读）", () => {
   reduce(IDLE_TURN, [
     event("text", { text: "x" }),

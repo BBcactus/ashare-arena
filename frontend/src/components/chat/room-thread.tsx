@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/button";
 import { AttachmentList } from "@/components/chat/attachments";
 import { CollapsibleContent } from "@/components/chat/collapsible-content";
 import { AgentMessageContent } from "@/components/chat/agent-message-content";
+import { PartialMessageMarker } from "@/components/chat/partial-message-marker";
 import { canRecallMessage } from "@/lib/chat-recall";
 import { formatMessageTime } from "@/lib/conversation-types";
 import { formatBeijingTime } from "@/lib/time";
@@ -312,6 +313,9 @@ function MessageRow({
           )}
         >
           <span className="font-medium text-foreground/80">{author}</span>
+          {message.meta.partial === true ? (
+            <PartialMessageMarker timedOut={message.meta.timed_out === true} />
+          ) : null}
           {!isUser && message.sender_id != null && ownAgentIds.has(message.sender_id) ? (
             <Badge variant="outline" className="h-4 px-1 text-[10px]">
               你的 agent
