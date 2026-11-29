@@ -29,6 +29,7 @@ from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from app.core.config import Settings
+from app.marketdata.domain import index_catalog
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Conflict, NotFound
@@ -41,7 +42,7 @@ from app.system.domain.task import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_INDEXES = ("sh", "sz", "cyb", "kc50", "bj50", "hs300")
+DEFAULT_INDEXES = index_catalog.default_index_keys()
 ERROR_TEXT_LIMIT = 500
 
 #: 任务自己声明「本轮没干完、下一 tick 接着来」的跳过原因。

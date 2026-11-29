@@ -11,8 +11,10 @@ from __future__ import annotations
 import asyncio
 from datetime import date, datetime, timedelta
 
+from app.marketdata.domain import index_catalog
 from app.marketdata.domain.models import (
     DtStock,
+    IndexMetaRow,
     LhbDetail,
     SectorFlow,
     ZbStock,
@@ -176,6 +178,14 @@ class SyncIndexKline:
         if not bars:
             return missing(f"{key} 无日线数据", as_of=ingested_at)
         written = await self._repo.upsert_index_kline(key, bars, ingested_at=ingested_at)
+        # 元数据跟着目录走：`index_meta` 是 `index_kline` 的父表（数据健康按它查覆盖），
+        # 新指数第一次同步进来时补一行，避免「有日线但父表没登记」。
+        defn = index_catalog.find_index(key)
+        if defn is not None:
+            await self._repo.upsert_index_meta(
+                [IndexMetaRow(code=defn.key, name=defn.name, secid=defn.secid, kind="index")],
+                ingested_at=ingested_at,
+            )
         await self._repo.commit()
         return ok(
             {

@@ -21,6 +21,14 @@ code_anchor: []
 - 验证（真实退出码）：`ruff check app tests` → 0；`ruff check scripts` → 0；一次性 WSL PG16（`/tmp/arena_phase1_pg`，`initdb --locale=C -E UTF8`，端口 **55441**）`alembic upgrade head` 后 `pytest tests -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1`）→ **3798 passed, 39 skipped**，EXIT=0；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → EXIT=0。
 - 文档：`docs/design/agent-concurrency.md` 阶段 1 补「已落地」状态；阶段 2 的 `max_concurrent_runs` 说明改为「阶段 1 已接入配置与状态底座」。
 
+### ✅ 已落地：行情页全量指数后端（目录收敛 + 读接口，item 310，2026-11-30）
+
+- A0 目录收敛：新增 `backend/app/marketdata/domain/index_catalog.py`（35 个标的：国内 14 + 外盘 21；`IndexDef` 带 key/显示名/分组/secid/币种/收盘判定/是否连续合约/是否进旧快照），替换 `INDEX_SECIDS`、`DEFAULT_INDEXES`（`sync_runner.py` 与 `scheduler.py` 两处）、`INDEX_LABELS`、`OVERSEAS_SECIDS`、`OVERSEAS_LABELS` 六处硬编码；`index_meta` 补迁移 `20261253_index_catalog_seed`（静态 14 行，`ON CONFLICT` 幂等），并让 `SyncIndexKline` 同步时顺带 upsert 元数据（`index_meta` 是 `index_kline` 的父表，数据健康按它算覆盖）。
+- A1/A2 扩容：国内新增上证50 `1.000016`、中证500 `1.000905`、中证1000 `1.000852`、中证A500 `1.000510`、创业板50 `0.399673`、深证100 `0.399330`、中小100 `0.399005`、中证A50 `2.930050`（`secid_for_index` 新支持 `2.` 前缀）；外盘/港股/期货新增恒生科技 `124.HSTECH`、国企指数 `100.HSCEI`、中国互联网30 `2.930604`、恒生医疗保健 `124.HSHCI`、港股创新药 `2.931787`、离岸人民币 `133.USDCNH`、A50期指 `104.CN00Y`、富时A50 `100.XIN9`、纳指期货 `103.NQ00Y`、布伦特原油 `112.B00Y`、台湾加权 `100.TWII`。每个标的都补了 `CLOSE_AT`（国内 15:00 / 港股 16:00 / 美股次日 05:00 / 期货汇率 24h），否则 `is_final` 会晚到次日 05:00。
+- A3 读接口：`GET /market/indexes?group=`（一次窗口查询取每个 key 最新两根，分区返回，缺数据 `available=false` + gap 不填 0）、`GET /market/index/{key}/kline`（国内 `index_kline`、外盘 `overseas_kline`；`/market/overseas` 的 count 上限 60→520）、`GET /market/index/{key}/minute?granularity=1|5`（新增 `EastmoneyAdapter.get_index_minute_bars` 走 `secid_for_index`，现有 `get_minute_bars` 会把指数当个股；分时只读上游不落库，外盘返回 200 + 「只提供日线」）。
+- 验证：`ruff check app tests scripts` 全绿；一次性 PG16（`initdb --locale=C -E UTF8`，端口 55440）上 `alembic upgrade head` 通过并确认 14 行种子；`pytest tests -q` → **3804 passed, 39 skipped**（skipped 是需要真库数据/外网的环境用例）；`python scripts/check_docs.py`、`python -m scripts.check_changelog_monotonic` 通过；`python -m scripts.smoke_index_apis --upstream` 三个接口全 200，实测 sh 1 分钟 240 根（09:31–15:00）、5 分钟 1000 根（约 21 个交易日），港股 1 分钟 330 根、A50 期指 1 分钟 750 根（含夜盘）。
+- 遗留（需 owner 批准，本次**未执行**）：新标的的历史日线补采（国内 8 个 × 约 2 万根、外盘 11 个 × 520 根，命令见交付报告）；分时历史另议（东财 1 分钟只回最近交易日）。
+
 ### ✅ 已落地：行情页全量指数盘点与接口方案（`docs/design/market-indexes.md`，item 310，2026-11-30）
 
 - 只读盘点（不改代码、不写库、不补采）：库里只有 6 个 A 股指数日线（`index_kline` 29,610 行）和 10 个外盘/商品/汇率日线（`overseas_kline` 5,422 行）；`kline_minute` 仅覆盖 1,178 只个股的 5 分钟线，没有指数分钟数据；`index_meta` 的 6 行是建表种子，`upsert_index_meta` 无调用者。

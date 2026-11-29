@@ -12,6 +12,7 @@ from datetime import time as dt_time
 from typing import Protocol
 
 from app.marketdata.application.emotion import GetEmotion
+from app.marketdata.domain import index_catalog
 from app.marketdata.domain.models import (
     DtStock,
     SealRow,
@@ -328,17 +329,10 @@ def _resolve_slot(slot: str | None, moment: datetime) -> tuple[str | None, dt_ti
     return None, dt_time(0, 0)
 
 
-OVERSEAS_SECIDS: tuple[tuple[str, str], ...] = (
-    ("100.DJIA", "道琼斯"),
-    ("100.NDX", "纳斯达克"),
-    ("100.SPX", "标普500"),
-    ("100.HSI", "恒生指数"),
-    ("100.N225", "日经225"),
-    ("100.KS11", "韩国KOSPI"),
-    ("100.GDAXI", "德国DAX"),
-    ("100.FTSE", "英国富时100"),
-    ("100.UDI", "美元指数"),
-    ("101.GC00Y", "COMEX黄金"),
+#: 每日外盘日线采集清单（secid, 名）。来源是指数目录，新增标的改目录即可；
+#: 别在这手写第二份，否则「目录里有、但永远没数据」会静默发生。
+OVERSEAS_SECIDS: tuple[tuple[str, str], ...] = tuple(
+    (item.secid, item.name) for item in index_catalog.overseas_defs()
 )
 
 

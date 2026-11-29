@@ -2,15 +2,23 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 
+from app.marketdata.domain import index_catalog
 from app.marketdata.domain.ports import DepthPort, KlinePort, QuotePort
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.result import ToolResult, missing, ok
+from app.shared.kernel.time import to_beijing_iso
 from app.shared.kernel.trading_rules import normalize_code
+
+logger = logging.getLogger(__name__)
+
+RepoScope = Callable[[], AbstractAsyncContextManager[object]]
 
 _PERIODS = {"1d", "1w", "1m"}
 _ADJUSTS = {"qfq", "hfq", "none"}
-_INDEX_ALIASES = {"sh", "sz", "cyb", "kc50", "bj50", "hs300"}
 # 批量行情上限：自选/持仓一次最多补 50 只，防一次请求打爆上游
 MAX_BATCH_QUOTES = 50
 
@@ -137,15 +145,24 @@ class GetKline:
 
 
 class GetIndexKline:
-    def __init__(self, port: KlinePort) -> None:
+    """指数日线：国内走 `index_kline`，外盘/港股/期货走 `overseas_kline`。
+
+    两条数据链路按 `index_catalog.IndexDef.series` 分派，调用方只需要一个 key
+    （`sh` / `sh50` / `100.HSI` / `104.CN00Y`）。外盘只有日线：`period != 1d` 返回
+    200 + gap，而不是假装能聚合出周线。
+    """
+
+    def __init__(self, port: KlinePort, repo_scope: RepoScope | None = None) -> None:
         self._port = port
+        self._repo_scope = repo_scope
 
     async def execute(
         self, index: str, *, period: str = "1d", count: int = 100, adjust: str = "none"
     ) -> ToolResult:
-        key = index.strip().lower()
-        if key not in _INDEX_ALIASES:
-            raise InvalidArgument(f"指数仅支持 {sorted(_INDEX_ALIASES)}")
+        defn = index_catalog.get_index(index)
+        if defn.series == "overseas_kline":
+            return await self._overseas(defn, period=period, count=count)
+        key = defn.key
         _validate(period, count, adjust)
         try:
             bars = await self._port.get_index_kline(
@@ -158,6 +175,8 @@ class GetIndexKline:
         return ok(
             {
                 "index": key,
+                "name": defn.name,
+                "series": defn.series,
                 "period": period,
                 "count": len(bars),
                 "bars": [bar.to_payload() for bar in bars],
@@ -165,6 +184,85 @@ class GetIndexKline:
             evidence=f"东财 push2his kline/get（指数 {key}）",
             as_of=bars[-1].as_of,
         )
+
+    async def _overseas(
+        self, defn: index_catalog.IndexDef, *, period: str, count: int
+    ) -> ToolResult:
+        if period != "1d":
+            return missing(
+                f"{defn.name} 只有日线，不支持 {period}",
+                evidence="overseas_kline（每日 06:00 后增量采集）",
+            )
+        if not 1 <= count <= 520:
+            raise InvalidArgument("外盘 count 必须在 1..520")
+        if self._repo_scope is None:
+            return missing(
+                f"外盘仓库未接线，读不到 {defn.name} 日线",
+                evidence="overseas_kline",
+            )
+        try:
+            async with self._repo_scope() as repo:
+                grouped = await repo.overseas_bars([defn.secid], count=count + 1)  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001 - 缺库/缺表都要转 gap，不能 500
+            logger.warning("读取外盘日线失败 secid=%s: %s", defn.secid, exc)
+            return missing(
+                f"本地库读取 {defn.name} 日线失败：{exc}",
+                evidence="overseas_kline",
+            )
+        rows = grouped.get(defn.secid) or []
+        if not rows:
+            return missing(
+                f"本地库没有 {defn.name}（{defn.secid}）的日线，需要先跑外盘采集",
+                evidence="overseas_kline",
+            )
+        # 第一根多取的只用于算涨幅，不对外返回；最多返回 count 根。
+        start = max(1, len(rows) - count)
+        bars = [self._overseas_bar(defn, rows[i], rows[i - 1]) for i in range(start, len(rows))]
+        last_moment = index_catalog.close_moment(defn, rows[-1]["us_date"])
+        return ok(
+            {
+                "index": defn.key,
+                "name": defn.name,
+                "series": defn.series,
+                "market": defn.market,
+                "currency": defn.currency,
+                "continuous": defn.continuous,
+                "period": "1d",
+                "count": len(bars),
+                "bars": bars,
+            },
+            evidence=f"本地库 overseas_kline（{defn.secid}，每日增量采集）",
+            as_of=last_moment,
+        )
+
+    @staticmethod
+    def _overseas_bar(defn: index_catalog.IndexDef, row: dict, prev: dict) -> dict:
+        close = _float_or_none(row.get("close"))
+        prev_close = _float_or_none(prev.get("close"))
+        change_pct = (
+            close / prev_close - 1
+            if close is not None and prev_close not in (None, 0)
+            else None
+        )
+        trade_date = row.get("us_date")
+        moment = (
+            index_catalog.close_moment(defn, trade_date)
+            if trade_date is not None
+            else None
+        )
+        return {
+            "trade_date": trade_date.isoformat() if trade_date else None,
+            "open": _str_or_none(row.get("open")),
+            "high": _str_or_none(row.get("high")),
+            "low": _str_or_none(row.get("low")),
+            "close": _str_or_none(row.get("close")),
+            "volume": row.get("volume"),
+            "amount": _str_or_none(row.get("amount")),
+            "change_pct": change_pct,
+            "as_of": to_beijing_iso(moment),
+            "ingested_at": to_beijing_iso(row.get("ingested_at")),
+            "source": "db",
+        }
 
 
 def _validate(period: str, count: int, adjust: str) -> None:
@@ -174,3 +272,16 @@ def _validate(period: str, count: int, adjust: str) -> None:
         raise InvalidArgument(f"adjust 仅支持 {sorted(_ADJUSTS)}")
     if not 1 <= count <= 2000:
         raise InvalidArgument("count 必须在 1..2000")
+
+
+def _float_or_none(value: object) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _str_or_none(value: object) -> str | None:
+    return None if value is None else str(value)

@@ -27,6 +27,8 @@ from app.marketdata.application.board_history import (
 from app.marketdata.application.breadth import GetMarketBreadth
 from app.marketdata.application.collect_daily_kline import CollectDailyKline
 from app.marketdata.application.emotion import GetEmotion
+from app.marketdata.application.get_index_minute import GetIndexMinuteBars
+from app.marketdata.application.get_indexes import ListIndexes
 from app.marketdata.application.get_minute import GetMinuteBars
 from app.marketdata.application.get_overseas import GetOverseas
 from app.marketdata.application.get_profile import GetStockProfile
@@ -170,6 +172,8 @@ class MarketDataContainer:
         self.get_depth: GetDepth | None = None
         self.get_kline: GetKline | None = None
         self.get_index_kline: GetIndexKline | None = None
+        self.list_indexes: ListIndexes | None = None
+        self.get_index_minute: GetIndexMinuteBars | None = None
         self.get_overseas: GetOverseas | None = None
         self.get_zt_pool: GetZtPool | None = None
         self.get_zb_pool: GetZbPool | None = None
@@ -332,7 +336,8 @@ class MarketDataContainer:
         self.get_quotes = GetQuotes(self.quote_port)
         self.get_depth = GetDepth(self.depth_port)
         self.get_kline = GetKline(self.kline_port)
-        self.get_index_kline = GetIndexKline(self.kline_port)
+        # 指数日线：国内读 index_kline / 外盘读 overseas_kline，按目录里的 series 分派。
+        self.get_index_kline = GetIndexKline(self.kline_port, market_repo_scope)
         self.get_zt_reasons = GetZtReasons(
             LockedFirstZtReasons(self.db_snapshot, self.ths), self.calendar
         )
@@ -427,6 +432,12 @@ class MarketDataContainer:
         self.search_market = SearchMarket(market_repo_scope, self.quote_port)
         self.resolve_code = ResolveCode(market_repo_scope, self.quote_port)
         self.get_index_snapshot = GetIndexSnapshot(self.kline_port, market_repo_scope)
+        # 全量指数分区列表：一次窗口查询取每个 key 最新两根（国内 + 外盘）。
+        self.list_indexes = ListIndexes(market_repo_scope, self.calendar)
+        # 指数分时：只读上游、不落库；外盘走同一入口返回 gap。
+        self.get_index_minute = GetIndexMinuteBars(
+            self.primary, self.kline_port, market_repo_scope, self.calendar
+        )
         # 外盘日线：只读 overseas_kline（16:20 同步），请求路径不打上游
         self.get_overseas = GetOverseas(market_repo_scope)
         self.get_stock_profile = GetStockProfile(
