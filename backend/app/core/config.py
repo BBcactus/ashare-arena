@@ -4,6 +4,7 @@ from __future__ import annotations
 from functools import lru_cache
 from uuid import UUID
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -56,6 +57,11 @@ class Settings(BaseSettings):
     # 对外可达的 base（部署到域名时填 https://ashare-arena.cn）。
     # 留空 = 从请求里推（本地开发就是这个行为）；取用统一走 shared/kernel/base_url.py
     public_base_url: str = ""
+    # MCP Streamable HTTP 的 Host 白名单（SDK 的 DNS-rebinding 防护，见
+    # app/agent/api/mcp_http.py）。环境变量名 `ARENA_MCP_ALLOWED_HOSTS`，逗号分隔，
+    # 可带端口。值**合并**进默认白名单（localhost / 127.0.0.1 / [::1] 的裸名与任意
+    # 端口形式 + `INTERNAL_BASE_URL` 的 host），不是替换。反向代理已透传 Host 时通常不用设。
+    mcp_allowed_hosts: str = Field(default="", validation_alias="ARENA_MCP_ALLOWED_HOSTS")
     cors_origins: str = "http://localhost:5173"
     rate_limit_per_min: int = 120
     # 审计 client_ip 是否信 `X-Forwarded-For`：默认**不信**——这个头谁都能自带，
