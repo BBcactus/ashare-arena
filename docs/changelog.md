@@ -16,6 +16,18 @@ code_anchor: []
 - 在齿轮抽屉的引擎绑定按钮下新增「管理账户绑定」。弹窗展示账户名称、可用资金和默认标记，支持绑定、设为默认以及二次确认解绑。
 - 首次绑定显式提交 `is_default: true`。其他 agent 占用的账户显示「已绑其他 agent」并禁用绑定按钮。
 
+### ✅ 已落地：agent 详情页日历 500（`uuid = bigint`，2026-11-30）
+
+- 现象：`/me/agents/{id}` 的「今天」卡（`TodayCard`）与「月历」都显示「服务内部错误：ProgrammingError」。两处同源：都是 `GET /api/v1/calendar`（`backend/app/agent/api/calendar_routes.py:32`）。
+- 根因：`identity_uuid` 迁移（`20261250_identity_uuid`）把 `agent.id` / `capital_account.id` / `account_equity_daily.account_id` 换成 uuid 后，`SqlCalendarRepository` 里两处 `int(row)` 没跟着改：`account_ids_of_agents` 的 `return [int(row) for row in rows]`（`calendar_repository.py:409`）和 `_agent_names` 的 `{int(row.id): name}`（`:164`）。Python 3.12 的 `uuid.UUID` 有 `__int__`，`int(uuid)` **不报错**，只静默变成 128 位整数；绑参时 SQLAlchemy 按整数编成 `$n::BIGINT`，PostgreSQL 抛 `operator does not exist: uuid = bigint` → 接口 500。
+- 两个后果：① `daily_equity` 的 `account_id IN (...)` 直接报错（owner 看到的那个 500）；② `_agent_names` 的键是 int、查询用 UUID，`names.get()` 恒 miss，日历条目里的 `agent_name` 一直是空串——**不报错，所以之前没人发现**。
+- 修法：`account_ids_of_agents` 原样 `return list(rows)`（UUID 出、UUID 进）；`_agent_names` 改成 `{row.id: name}`；`names` 形参与 `application/calendar.py:185-186` 的 `closes/prev_closes` 类型注解从 `dict[int, …]` 纠正为 `dict[UUID, …]`。这是**代码 bug，不是本地库没升级**（开发库 `alembic_version = 20261252_identity_uuid_uq`，即 head；列本来就是 uuid）。
+- 回归：新增 `backend/tests/test_calendar_uuid_db.py`——真库造 agent/账户/绑定/两日权益快照/议程，断言 ① `account_ids_of_agents` 返回的是 `UUID`；② 完整 `GetCalendar` 不抛错、`agent_name` 非空、pnl 真的算出来（100000 → 103000，无出入金 = `3000.00`）。假表用例（`test_calendar_view.py` / `test_equity_daily.py` 用 int 主键替身）碰不到列类型，这是它漏过的原因。已把两行 `int()` 还原验证过：旧代码下该用例报同样的 `uuid = bigint`。
+- 验证：一次性 PG16（55432 / `ashare_verify`，`alembic upgrade head` 后）跑 `pytest tests/test_calendar_uuid_db.py -q` → 2 passed；`pytest tests -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1 ARENA_DISPOSABLE_TEST_DB=1`）见下方门禁记录；`ruff check app tests` / `check_docs.py` / `check_changelog_monotonic` 全绿。只读复现用的是开发库同一条查询（`SET TRANSACTION READ ONLY`），未改任何数据。
+- 同类写法全仓扫过：`int(row)` / `int(row.id)` / `int(x_id)` 其余命中全是 bigint 列（`role_catalog.py:191/245-246` playbook id、`context_repository.py:321` RunRecord.id、`room_repository.py:192` room id、`admin_context_routes.py:211` / `heartbeat.py:45` run_id、`output_store.py:32/43` 只转 output_id、`sql_repository`/`task_repository` 的 priority/version/size/depth）；`calendar_repository.py:353 int(row.session_id[5:])` 是 `wake:<id>` 的 text 切片 + bigint 主键，合法。`f"agent:{uuid}"` / `f"owner:{uuid}"` 全仓统一 UUID 字面量，无 int↔uuid 混用。
+- 策略沉淀：`docs/testing.md` 新增「列类型迁移后：命中该表的读路径要补真库用例（item 304）」——假表用例用 int 主键替身，只验语句/算法，碰不到列类型，迁移改列类型时必须补一条真库用例（本次是 `backend/tests/test_calendar_uuid_db.py`）。
+- 遗留：owner 本机 8700 跑的是 `D:/projects/ashare-arena`（develop），**该修复要合入 develop 并重启后端才生效**；本次按约束没有动那个进程。
+
 ### ✅ 已落地：远程 MCP 的 Host 白名单可配置（`/mcp` 421，2026-11-30）
 
 - 背景：owner 另一处部署（nginx → FastAPI）REST 正常，`POST/GET /mcp` 带正确 Bearer 一律 `421 Invalid Host header`；换 `172.16.84.137` / `localhost` / `127.0.0.1:8000` 等 Host 全部 421。

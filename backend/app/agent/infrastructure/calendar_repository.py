@@ -161,10 +161,12 @@ class SqlCalendarRepository:
                 select(AgentRow.id, AgentRow.name).where(AgentRow.id.in_(agent_ids))
             )
         ).all()
-        return {int(row.id): str(row.name) for row in rows}
+        # 键必须原样用 UUID：`agent` 表主键在 identity_uuid 迁移后是 uuid，
+        # `names.get(row.agent_id)` 拿 UUID 查，转成 int 会永远查不到（名字静默变空）。
+        return {row.id: str(row.name) for row in rows}
 
     async def _notes(
-        self, agent_ids: list[UUID], start: datetime, end: datetime, names: dict[int, str]
+        self, agent_ids: list[UUID], start: datetime, end: datetime, names: dict[UUID, str]
     ) -> list[CalendarEntry]:
         rows = (
             await self.session.execute(
@@ -194,7 +196,7 @@ class SqlCalendarRepository:
         ]
 
     async def _agenda(
-        self, agent_ids: list[UUID], start: datetime, end: datetime, names: dict[int, str]
+        self, agent_ids: list[UUID], start: datetime, end: datetime, names: dict[UUID, str]
     ) -> list[CalendarEntry]:
         rows = (
             await self.session.execute(
@@ -250,7 +252,7 @@ class SqlCalendarRepository:
         return entries
 
     async def _plans(
-        self, agent_ids: list[UUID], start: datetime, end: datetime, names: dict[int, str]
+        self, agent_ids: list[UUID], start: datetime, end: datetime, names: dict[UUID, str]
     ) -> list[CalendarEntry]:
         rows = (
             await self.session.execute(
@@ -321,7 +323,7 @@ class SqlCalendarRepository:
         return entries
 
     async def _wakes(
-        self, agent_ids: list[UUID], start: datetime, end: datetime, names: dict[int, str]
+        self, agent_ids: list[UUID], start: datetime, end: datetime, names: dict[UUID, str]
     ) -> list[CalendarEntry]:
         """只取值得上日历的唤醒：有产出 / 异常态 / 人指令，纯 noop 是噪声。"""
         rows = (
@@ -406,7 +408,9 @@ class SqlCalendarRepository:
                 .order_by(AgentAccountBinding.account_id)
             )
         ).scalars().all()
-        return [int(row) for row in rows]
+        # 原样返回 UUID：`account_id` 是 uuid 列，`int(uuid)` 会静默变成 128 位整数，
+        # 绑参时被编成 `$n::BIGINT`，PG 直接报 `operator does not exist: uuid = bigint`。
+        return list(rows)
 
     async def daily_equity(
         self, account_ids: list[UUID], *, start: date, end: date
