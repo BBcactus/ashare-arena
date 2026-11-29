@@ -92,6 +92,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [agent-wake-flow](agent-wake-flow.md) | 唤醒流转（事件→队列→claim→CLI→收尾）/ 四种会话 / prompt 拼接 |
 | [prompt-management](prompt-management.md) | prompt 管理与审计设计（draft）：分段结构化 / 每轮上报入库 / 后台按轮查看与 diff / 模板分期 |
 | [agent-context-management](design/agent-context-management.md) | 上下文管理（draft）：按 CLI 会话看 prompt / system_prompt 与易变内容的边界 / 全量注入根因 / session 视图数据模型与分片 |
+| [agent-concurrency](design/agent-concurrency.md) | 对话与唤醒并发架构（draft 调研）：串行 claim 根因 / ACP 会话按线分键 / 记忆并发 / 回复按 batch_id 回投 / 四阶段落地 |
 | [wake-cost-and-dynamic-prompt](design/wake-cost-and-dynamic-prompt.md) | 唤醒成本与动态 prompt（draft 定稿）：2.6 万固定地板 / 缓存折扣与 500 次成本模型 / prompt 三层与角色组装 / lite 静默轮 / 批量投递 / S1–S6 |
 | [wake-quote-stream](design/wake-quote-stream.md) | 唤醒行情流与轨迹（draft 调研）：复用 events SSE 推 `event: quote` / 3 秒 × 敞口子集 + 30 秒 × 关注面全量 / listener ring buffer 与 `quote/` 目录 / 与 A 快照的「快照 vs 胶片」划界 / 推送≠唤醒 |
 | [event-catalog-audit](design/event-catalog-audit.md) | 事件目录审计（draft 调研）：58 事件查死事件（9 个无 producer）/ 4 个 append 无派发 / 合并候选 / P0 收紧到 7 个 / 11 处契约面 / 6 片落地 |
