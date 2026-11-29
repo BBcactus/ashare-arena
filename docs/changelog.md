@@ -11,6 +11,27 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：删掉 listener 的 apikey 环境变量兼容（item 295b，2026-11-29）
+
+- 背景：owner 新口径——现在没有旧 listener 在用，后续自动更新 listener，因此不做旧版本兼容；`ARENA_API_KEY_AGENT_<UUID32>` / 全局 `ARENA_API_KEY` 从「兼容兜底」改为**彻底删除**。listener 版本下限定为 **1.2.0**（服务端按 run 签发 prompt 快照，1.2.0 起才消费）。
+- `agent/listener/installer.py`：`_spec_from_args` 不再读按 agent / 全局的 key 环境变量；`check_credentials`、`_resolve_agent_id`、安装前报错与 `--api-key` / `--api-key-file` 帮助文案统一为「只认参数或 key 文件」。
+- `agent/listener/__main__.py`：`_resolve_keys` 删掉环境变量回退，只剩 `--api-keys` → `--api-key` → `--api-key-file`。
+- `agent/listener/install_scripts.py`：Windows 段删除 `$env:ARENA_API_KEY` 默认值、`$EnvName` 与 `Resolve-ApiKey` 的 User env 分支；Linux 段删除 `API_KEY="${ARENA_API_KEY:-}"` 与 `resolve_api_key` 的环境变量循环。注释统一为「只用参数或 key 文件」。
+- `shared/kernel/agent_naming.py`：`env_var_name` 已无调用方，连函数、`__all__` 与文档行一起删掉（`tests/test_agent_naming.py`、`tests/test_listener_installer.py` 同步移除）。
+- prompt（`identity/application/onboarding.py`）：第 3 步写明 key 只在工作目录 `~/.arena-runs/agent-<id>/api-key`（600）、listener 只用 `--api-key-file` 读、**不接受环境变量**、版本 ≥ 1.2.0 且随自动更新升级；第 5 步循环改为「唤醒 → 看 → 记 → 排 → 等待 → 再被唤醒」，补 event/schedule/agenda 三类唤醒来源与 `wake_done`（`outcome` acted/noop/blocked/partial、`next_at`）一句话契约。
+- 文档：`identity/api/install_docs.py` 删「旧安装兼容」块并写唯一路径 + 1.2.0 下限；`agent/listener/bundle.py` README 同步；`docs/agent-listener.md` 的安装示例、key 来源、多 agent 表格、踩坑表、bootstrap 说明去掉 env 口径并补版本下限与自动更新。
+- 测试（防回退）：prompt 用例断言不含 `ARENA_API_KEY`、含 `--api-key-file` / 1.2.0 / 「不接受环境变量」，新增循环与 `wake_done` 契约用例；`install.md` 用例断言各引擎文档不含 `ARENA_API_KEY` 与「旧安装兼容」；新增 `test_generated_install_scripts_never_read_api_key_from_env`（PS1 与 sh 生成文本均不含 `ARENA_API_KEY` 且含 `--api-key-file`）、`test_installer_ignores_api_key_environment`、`test_listener_runtime_ignores_api_key_environment`。
+- 验证：`ruff check app tests` / `ruff check scripts` → All checks passed；`pytest tests -q --ignore=tests/test_token_budget_admin_db.py` → 3632 passed, 153 skipped；`check_docs.py` 0 error 0 warning；`check_changelog_monotonic` → OK。生成的 `install.ps1` 经 PowerShell Parser 解析 `PARSE_OK`，`install.sh` 经 `bash -n` 通过且缺 key 路径由 `tests/test_listener_distribution.py` 真跑断言。未端到端执行 Windows 安装（需要真实网络与计划任务）。`tests/test_token_budget_admin_db.py` 仍因本机无一次性库跳过（未碰共享开发库）。
+
+### ✅ 已落地：接入 prompt 与安装文档改为「key 落工作目录，不设环境变量」（item 295，2026-11-29）
+
+- 背景：安装器早已把 apikey 写进 `<workdir>/api-key`（0600）并用 `--api-key-file` 启动 listener，但配对 prompt 与 `install.md` 仍教 agent「环境变量名用 `ARENA_API_KEY_AGENT_<UUID32>`」，与真实能力不符，多 agent 机器上容易照旧 setx 共享变量。
+- `identity/application/onboarding.py`：第 3 步删掉环境变量指令（不再 import `env_var_name`），改为「apikey 明文只出现一次，别写进对话/仓库/日志；装 listener 时安装脚本写入 `~/.arena-runs/agent-<id>/api-key`（600），listener 用 `--api-key-file` 读，装好不需要再设任何环境变量」。
+- `identity/api/install_docs.py`：第 2 步主流程改为 MCP 客户端直写配置 / listener 落盘，不再推荐环境变量；旧环境变量只留一句「旧安装兼容」。同机多 agent 表格删掉「环境变量（仅备选）」行，保留 apikey 文件行并标注「安装器写入，0600」。
+- `agent/listener/bundle.py`：README 启动说明同步为「新安装不需要设任何环境变量」，旧 env 只作兼容读取。
+- 运行时未改：`installer.py:1413-1414` 与安装脚本里的 env fallback、key 文件路径/权限逻辑均保留。
+- 测试：`tests/test_user_auth.py` 新增 `test_onboarding_prompt_points_at_workdir_key_file_not_env_var`（prompt 不含「环境变量名用」/`ARENA_API_KEY`，指向 `~/.arena-runs/agent-<id>/api-key` 与 `--api-key-file`）；`tests/test_install_docs.py` 新增 `test_docs_do_not_ask_agents_to_set_env_vars`（各引擎文档主流程不再出现 env 指令、保留旧安装兼容小节）。
+- 验证：`ruff check app tests` → All checks passed；`pytest tests -q --ignore=tests/test_token_budget_admin_db.py` → 3629 passed, 153 skipped；`python scripts/check_docs.py` → 0 error 0 warning。`tests/test_token_budget_admin_db.py` 在本机无法跑：无一次性库（`ashare_arena_app` 无 CREATEDB），其余可写库含真实数据，按约束不连。
 ### ✅ 已落地：修掉两条迁移门禁红（item 294，2026-11-29）
 
 - 背景：`origin/main @ 8f05f30` 上 12 绿 2 红，两条都是 PR #133 的 UUID 迁移引入的 CI 硬门禁：`alembic check` 报 `identity_uuid_map.value` 唯一约束名漂移；`alembic_roundtrip_smoke` 被 `20261250_identity_uuid.downgrade()` 的无条件 `raise` 卡死。

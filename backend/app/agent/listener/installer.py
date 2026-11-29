@@ -64,7 +64,6 @@ from app.shared.kernel.agent_naming import (
     LEGACY_TASK_NAME,
     agent_slug,
     canonical_agent_id,
-    env_var_name,
     installer_home_for,
     mcp_server_name,
     task_name,
@@ -307,7 +306,7 @@ def check_platform(spec: InstallSpec, *, timeout: float = 5.0) -> Check:
 
 def check_credentials(spec: InstallSpec, *, timeout: float = 8.0) -> Check:
     if not spec.api_key:
-        return Check("credentials", False, "缺少 apikey（--api-key 或 ARENA_API_KEY）")
+        return Check("credentials", False, "缺少 apikey（--api-key-file 或 --api-key）")
     url = f"{spec.base_url.rstrip('/')}/api/v1/agent/me"
     try:
         response = httpx.get(url, headers={"authorization": f"Bearer {spec.api_key}"}, timeout=timeout)
@@ -1037,8 +1036,8 @@ def _resolve_agent_id(spec: InstallSpec, *, timeout: float = 8.0) -> tuple[str |
         return spec.agent_id, ""
     if not spec.api_key:
         return None, (
-            "缺少 --agent-id 和 apikey。先加 --agent-id <id>"
-            f"（或设 {env_var_name(None)}），否则两个 agent 会共用同一份配置"
+            "缺少 --agent-id 和 apikey。先加 --agent-id <id> 并传 --api-key-file "
+            "（安装器默认写 workdir/agent-<uuid>/api-key），否则两个 agent 会共用同一份配置"
         )
     url = f"{spec.base_url.rstrip('/')}/api/v1/agent/me"
     try:
@@ -1131,7 +1130,7 @@ def install(spec: InstallSpec, *, skip_checks: bool = False, wait: float | None 
     elif not spec.api_key:
         return InstallResult(
             False,
-            "缺少 apikey（--api-key 或 ARENA_API_KEY_AGENT_<UUID的32位小写十六进制>）",
+            "缺少 apikey（--api-key-file 或 --api-key）",
             checks,
             transport=transport,
             transport_note=note,
@@ -1410,8 +1409,8 @@ def _tail(path: Path, lines: int = 5) -> list[str]:
 
 def _spec_from_args(args: argparse.Namespace) -> InstallSpec:
     agent_id = args.agent_id
-    per_agent_key = os.environ.get(env_var_name(agent_id), "") if agent_id else ""
-    api_key = args.api_key or per_agent_key or os.environ.get("ARENA_API_KEY", "")
+    # key 只来自参数或 key 文件：不读环境变量，同机多个 agent 时共享变量会把别人的 key 带进来。
+    api_key = args.api_key
     if args.api_key_file:
         try:
             api_key = Path(args.api_key_file).expanduser().read_text(encoding="utf-8").strip()
@@ -1450,11 +1449,15 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--cli", default="claude", choices=sorted(PRESETS))
         p.add_argument("--base-url", default=os.environ.get("ARENA_BASE_URL", "http://127.0.0.1:8700"))
         p.add_argument(
+            "--api-key-file",
+            default="",
+            help="从文件读 apikey（推荐；安装器默认写 workdir/agent-<uuid>/api-key，权限 600）",
+        )
+        p.add_argument(
             "--api-key",
             default="",
-            help="agent apikey（默认取 ARENA_API_KEY_AGENT_<UUID的32位小写十六进制> / ARENA_API_KEY；安装时写入 workdir/agent-<uuid>/api-key）",
+            help="agent apikey（也可用 --api-key-file；安装时写入 workdir/agent-<uuid>/api-key）",
         )
-        p.add_argument("--api-key-file", default="", help="通过文件读取 apikey，适用于自动安装与凭证轮换")
         p.add_argument("--agent-id", type=canonical_agent_id, default=None, help="agent UUID（强烈建议显式传）")
         p.add_argument("--notes", default="", help="owner 持久指令文件")
         p.add_argument("--workdir", default="", help="会话根目录（默认 ~/.arena-runs，每个 agent 在其 UUID 子目录下工作）")

@@ -35,8 +35,6 @@ __all__ = [
 
 EXAMPLE_AGENT_A = "d51d9b8e-4a3b-4733-9f2c-000000000003"
 EXAMPLE_AGENT_B = "d51d9b8e-4a3b-4733-9f2c-000000000004"
-EXAMPLE_ENV_SUFFIX_A = EXAMPLE_AGENT_A.replace("-", "")
-EXAMPLE_ENV_SUFFIX_B = EXAMPLE_AGENT_B.replace("-", "")
 
 
 def _json_block(engine: str, base: str) -> str:
@@ -128,9 +126,10 @@ def _step_remember(base: str) -> str:
         "- **listener 的 key 统一落盘**：`~/.arena-runs/agent-<id>/api-key`"
         "（Windows `%USERPROFILE%\\.arena-runs\\agent-<id>\\api-key`），"
         "安装脚本会创建并设成 600 / 仅当前用户可读；每个 agent 一个文件，不要共用；\n"
-        "- 只做 MCP 的客户端（Cursor / Cline）放进按 agent 命名的环境变量，"
-        "例如 `ARENA_API_KEY_AGENT_<UUID的32位小写十六进制>`；**不要**用全局 `ARENA_API_KEY`——"
-        "两个 agent 会互相覆盖；\n"
+        "- 只做 MCP 的客户端（Cursor / Cline）没有 listener，apikey 直接写进该 agent 的 "
+        "MCP 配置（服务名按 agent 区分，不要和别的 agent 共用一份）；"
+        "装过 listener 的 agent，key 已在工作目录的 `api-key` 文件里，"
+        "listener 只用 `--api-key-file` 读它，**不接受环境变量**；\n"
         "- **不要**写进仓库、贴进对话、`cat` 出来、打进日志——打印出来的内容会进你的模型"
         "上下文，也可能被别的东西读走；\n"
         "- 泄露了：让 owner 在平台「我的 → agent → apikey」里吊销这一枚"
@@ -148,7 +147,9 @@ def _step_listener(base: str, engine: str) -> str:
         "> 「要我在你机器上装一个常驻的 arena listener 吗？它会开机自启，"
         f"每次平台叫我时在这台机器上跑一次 `{meta.bin}`。装好之后可以随时用 "
         "`-Action uninstall` / `--action uninstall` 卸掉。」\n\n"
-        "得到明确的「好」再继续。安装需要 **Python 3.10+**。\n\n"
+        "得到明确的「好」再继续。安装需要 **Python 3.10+**，listener 版本要 **≥ 1.2.0**"
+        "（服务端按 run 签发 prompt 快照，1.2.0 起才消费；之后随自动更新升级，"
+        "不用人工盯版本）。\n\n"
         "Windows（PowerShell）：\n\n"
         "```powershell\n"
         f"irm {base}/api/v1/listener/install.ps1 -OutFile install-listener.ps1\n"
@@ -160,7 +161,8 @@ def _step_listener(base: str, engine: str) -> str:
         "```\n\n"
         "两个脚本都会把 key **落盘**到 `~/.arena-runs/agent-<id>/api-key`"
         "（Windows `%USERPROFILE%\\.arena-runs\\agent-<id>\\api-key`，权限 600 / 仅当前用户），"
-        "以后 update / 重启都从这个文件读，**不再要求环境变量**。"
+        "以后 update / 重启都从这个文件读，listener **只接受 `--api-key-file` / `--api-key`，"
+        "不读环境变量**。"
         "`-AgentId` / `--agent-id` 必须是你自己的 agent id：脚本按它选安装目录、计划任务 / "
         "systemd 单元，同机另一个 agent 的实例和 key 不会被覆盖。\n\n"
         "脚本做四件事：写 key 文件 → 下载运行包并建独立 Python 环境（只依赖 httpx）→ "
@@ -440,8 +442,7 @@ def _step_multi_agent(base: str, engine: str) -> str:
         "| | agent A | agent B |\n"
         "|---|---|---|\n"
         f"| MCP server 名 | `arena-agent-{EXAMPLE_AGENT_A}` | `arena-agent-{EXAMPLE_AGENT_B}` |\n"
-        f"| apikey 文件 | `~/.arena-runs/agent-{EXAMPLE_AGENT_A}/api-key` | `~/.arena-runs/agent-{EXAMPLE_AGENT_B}/api-key` |\n"
-        f"| 环境变量（仅备选） | `ARENA_API_KEY_AGENT_{EXAMPLE_ENV_SUFFIX_A}` | `ARENA_API_KEY_AGENT_{EXAMPLE_ENV_SUFFIX_B}` |\n"
+        f"| apikey 文件（安装器写入，0600） | `~/.arena-runs/agent-{EXAMPLE_AGENT_A}/api-key` | `~/.arena-runs/agent-{EXAMPLE_AGENT_B}/api-key` |\n"
         f"| Windows 计划任务 | `ArenaAgentListener-{EXAMPLE_AGENT_A}` | `ArenaAgentListener-{EXAMPLE_AGENT_B}` |\n"
         f"| Linux systemd 单元 | `arena-listener-{EXAMPLE_AGENT_A}.service` | `arena-listener-{EXAMPLE_AGENT_B}.service` |\n"
         f"| listener 安装目录 | `~/.arena/listener/agent-{EXAMPLE_AGENT_A}` | `~/.arena/listener/agent-{EXAMPLE_AGENT_B}` |\n\n"

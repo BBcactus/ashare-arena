@@ -8,7 +8,6 @@ owner 的要求（2026-11-24）：两个 agent 接同一个 Claude Code / Codex 
     安装产物目录    ~/.arena-runs/listener/agent-<id>/    （installer.py）
     分发安装目录    ~/.arena/listener/agent-<id>/         （install-listener.ps1/.sh）
     MCP server 名   arena-agent-<id>
-    环境变量        ARENA_API_KEY_AGENT_<UUID的32位小写十六进制>
     计划任务        ArenaAgentListener-<id>
     systemd 单元    arena-listener-<id>.service
 
@@ -75,11 +74,6 @@ def mcp_server_name(agent_id: str | UUID | None) -> str:
     return f"arena-agent-{canonical_agent_id(agent_id)}" if agent_id else "arena-agent-<agent>"
 
 
-def env_var_name(agent_id: str | UUID | None) -> str:
-    """按 agent 区分的环境变量名；没有 id 时给文档占位符。"""
-    return "ARENA_API_KEY_AGENT_" + canonical_agent_id(agent_id).replace("-", "") if agent_id else "ARENA_API_KEY_AGENT_<agent>"
-
-
 def task_name(agent_id: str | UUID | None) -> str:
     """Windows 计划任务名；迁移前的无后缀名不再复用。"""
     return f"{LEGACY_TASK_NAME}-{canonical_agent_id(agent_id)}" if agent_id else LEGACY_TASK_NAME
@@ -100,7 +94,6 @@ __all__ = [
     "agent_slug",
     "canonical_agent_id",
     "dist_home_for",
-    "env_var_name",
     "installer_home_for",
     "key_path_for",
     "mcp_server_name",
