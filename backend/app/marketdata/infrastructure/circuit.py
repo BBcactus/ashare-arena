@@ -16,6 +16,9 @@
 - 冷却期满放**一个**探针：成功清零并恢复，失败立即重新冷却（half-open）；
 - 日志带 `event=upstream.cooling_down` / `upstream.recovered`，冷却期内的每次拦截
   只在 debug 记一条，不刷屏。
+- 与限速（`ratelimit.py`）的分工：限速是**事前**（按 host 令牌桶，掐住扇出），熔断是
+  **事后**（连挂 N 次才冷却）。两者都是「我们主动没发请求」，都继承 `UpstreamBlocked`
+  且都不记熔断失败——否则限速越严，越容易把上游判死。
 """
 from __future__ import annotations
 
@@ -36,13 +39,22 @@ DEFAULT_COOLDOWN_SECONDS = 60.0
 _HTTP_FAILURE_STATUS = frozenset({429, 500, 501, 502, 503, 504, 505, 507, 508})
 
 
-class SourceCoolingDown(httpx.ConnectError):
-    """该上游正在冷却：没有发请求就失败。
+class UpstreamBlocked(httpx.ConnectError):
+    """上游闸门主动拦截：本次请求一个字节都没发出去。
 
     继承 `httpx.ConnectError` 是刻意的——适配器与 fallback 链路已有的
     `except httpx.HTTPError` 分支会自动把它降级成 `DataUnavailable`/日线，
-    不需要逐个改捕获；需要「别再重试」的地方（东财 `_get_json`）再单独识别。
+    不需要逐个改捕获；需要「别再重试」的地方再单独识别（见 `ratelimit`）。
+
+    两个子类区分原因：`SourceCoolingDown`（熔断冷却中）/ `UpstreamRateLimited`
+    （限速等待超时，见 `infrastructure/ratelimit.py`）。共同点是**我们主动没发**，
+    所以 `CircuitBreakerTransport` 不把它们记成上游失败——否则高负载会自己把
+    熔断器打开，形成「限速 → 记失败 → 熔断 → 更久不可用」的自激。
     """
+
+
+class SourceCoolingDown(UpstreamBlocked):
+    """该上游正在冷却：没有发请求就失败（详见模块 docstring）。"""
 
 
 def source_label(host: str) -> str:
@@ -145,6 +157,9 @@ class CircuitBreakerTransport(httpx.AsyncBaseTransport):
         self._breaker.before_call(key)
         try:
             response = await self._inner.handle_async_request(request)
+        except UpstreamBlocked:
+            # 内层闸门（限速等待超时）主动没发请求：不是上游故障，不记账、不触发熔断
+            raise
         except BaseException:
             # 任何异常（含取消）都要把失败记上并交还探针，否则该 host 会被永久卡住
             self._breaker.record_failure(key)

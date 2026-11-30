@@ -49,7 +49,7 @@ from app.marketdata.domain.models import (
     ZbStock,
     ZtStock,
 )
-from app.marketdata.infrastructure.circuit import SourceCoolingDown
+from app.marketdata.infrastructure.circuit import UpstreamBlocked
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.calendar import TradingCalendar
 from app.shared.infra.raw_store import RawStore
@@ -1653,11 +1653,13 @@ class EastmoneyAdapter:
                 payload = resp.json()
                 await self._save_raw(endpoint, params, payload, resp.status_code)
                 return payload
-            except SourceCoolingDown as exc:
-                # 源级熔断：这个 host 正在冷却，重试只会加深封禁 → 立刻交还降级链
+            except UpstreamBlocked as exc:
+                # 上游闸门主动拦截（熔断冷却 / 限速等待超时）：一个字节都没发，
+                # 重试只会加深封禁、把调用方阻塞得更久 → 立刻交还降级链
                 last_error = exc
                 logger.debug(
-                    "eastmoney endpoint=%s 冷却中，跳过重试 source=cooling_down", endpoint
+                    "eastmoney endpoint=%s 上游拦截，跳过重试 source=upstream_blocked",
+                    endpoint,
                 )
                 break
             except (httpx.HTTPError, ValueError) as exc:

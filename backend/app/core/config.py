@@ -43,6 +43,15 @@ class Settings(BaseSettings):
     # 连续失败 N 次后冷却 T 秒，冷却期内一个字节都不发——东财封禁时靠它把重试风暴掐在传输层
     marketdata_circuit_failures: int = 3
     marketdata_circuit_cooldown: float = 60.0
+    # 上游限速（按 host 令牌桶，见 app/marketdata/infrastructure/ratelimit.py）。
+    # 熔断是事后止损，限速是**事前**掐住扇出：同一 host 所有调用方共用一份配额。
+    # 默认值依据：事故现场实测 162 次/60 秒 ≈ 2.7 req/s 就被反爬，8 req/s 给正常合批
+    # 留约 3 倍余量；burst 16 让冷启动的并发批次一次放完（之后按 rate 匀速补）；
+    # 等待上限 2s 远小于 http_timeout，拿不到令牌就按「上游暂不可用」尽快降级。
+    # rate 设为 0 即关闭限速（本地调试/压测用），不同 host 各自独立桶。
+    market_upstream_rate_limit: float = 8.0
+    market_upstream_rate_burst: int = 16
+    market_upstream_rate_max_wait: float = 2.0
 
     # 采集 / 缓存
     raw_store_dir: str = "data/raw"

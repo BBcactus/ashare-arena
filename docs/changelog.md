@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：adapter 层按 host 令牌桶限速（item 327，2026-11-30 东财封禁事故的第二道整改）
+
+- 问题：11-30 封禁（162 次/60 秒）只堵了「事后」——`circuit.py` 要等同一 host 连挂 3 次才冷却；封禁前那一轮扇出本身已经在「越试越像攻击」。而扇出不是某个接口的 bug：**任何调用方**（REST 轮询 / 定时采集 / agent 工具）都能无限打上游，没有任何事前上限。
+- 限速器（`backend/app/marketdata/infrastructure/ratelimit.py`）：`TokenBucket` 按 rate 补令牌、容量 burst；`HostRateLimiter` 按 **host** 维护桶（`dict[str, TokenBucket]`，与熔断同口径，东财的桶满了不拖慢腾讯），`RateLimitTransport` 挂在 HTTP 出口的唯一咽喉上。
+- **预留式排队**：`TokenBucket.reserve()` 预支一个令牌并返回「还要等多久」，并发 N 个请求拿到 now、now+1/rate、now+2/rate… 互不相同的时点，各睡各的那一拍、醒来不重试。首版写成「取不到就 `sleep(wait)` 再试」，并发 50 时实测**活锁**：只有一个能拿到令牌，其余重算出更小的等待，而 `monotonic + 1e-10` 在浮点精度下不前进（虚拟时钟 10 万次睡眠只前进 0.06s）。预留式还让 `reserve()` 成为纯同步调用，单线程 asyncio 下天然原子，不需要锁。
+- 接点（`backend/app/marketdata/infrastructure/transport.py:build_client`）：`transport = AsyncHTTPTransport` → 套 `RateLimitTransport(limiter)` → 套 `CircuitBreakerTransport(breaker)`，**熔断在外、限速在内**。冷却期 `before_call` 先短路，根本不进限速器、**不消耗令牌**；容器 `backend/app/marketdata/infrastructure/container.py` 用 settings 建一份 `HostRateLimiter` 与熔断器共用同一个 client，所有适配器（含插件源）自动覆盖。
+- 与熔断协同：新增基类 `UpstreamBlocked(httpx.ConnectError)`，`SourceCoolingDown`（熔断冷却）与 `UpstreamRateLimited`（排队超上限）都是它的子类——共同点是「我们主动没发请求」，`CircuitBreakerTransport` 识别后**不记失败**（否则限速越严越容易把上游判死，形成「限速 → 失败 → 熔断 → 更久不可用」的自激）。适配器侧只改一处口径：东财 / 同花顺 / 竞价 / 全市场快照四个带重试循环的源改成 `except UpstreamBlocked: break`（排队已超上限，再等一轮只会把调用方阻塞更久），其余 `except httpx.HTTPError` 降级链与 fallback 一字未动。
+- 配置（`backend/app/core/config.py`）与默认值理由：`MARKET_UPSTREAM_RATE_LIMIT=8.0`（事故现场 162 次/60 秒 ≈ 2.7 req/s 就被反爬，8 给正常合批留约 3 倍余量，同时把「逐只扇出」压回个位数）、`MARKET_UPSTREAM_RATE_BURST=16`（冷启动/并发批次一次放完，之后匀速补）、`MARKET_UPSTREAM_RATE_MAX_WAIT=2.0`（远小于 `HTTP_TIMEOUT=10`，排不上就尽快降级）；`RATE_LIMIT=0` 关闭限速（本地调试/压测）。
+- 观测：`event=upstream.rate_limited source=… host=… waited=…s queue=…`——被延后但最终发出记 debug，排队超上限记 warning（多带 `timeout=`）。`queue=wait×rate` 是「前面还有几个请求」：预留式下每个请求只等一拍，`rounds` 恒为 1 没有信息量，故用队列长度代替。
+- 测试：`backend/tests/test_upstream_ratelimit.py` 11 个用例——令牌桶补令牌/容量上限、同 host 被延后而非失败、排队超上限即降级并记日志、不同 host 独立桶、`rate=0` 关闭、**真实时钟下并发 50 的实际速率**、真实时钟压墙钟、冷却期短路不取令牌（假 transport 计数断言只发 1 次）、限速超时不开熔断、东财 `_get_json` 遇限速不重试、`build_client` 组合顺序。
+- 实测（本机，假 transport 计数）：`rate=500 burst=1` 并发 50 → 50 个全发出、耗时 **0.094s**（`49/0.094 ≈ 521 req/s`，含计时器过冲）；默认 `rate=8 burst=16` 并发 50 → 耗时 **4.265s**（16 个 burst 立即放行，余 34 个按 8 req/s ≈ 4.25s）。
+- 文档：`docs/data-source-adapter.md` 四之一 新增「上游限速（事前掐住扇出）」小节（配置表 / 预留式排队 / 与熔断组合顺序 / 剩余风险），三层防线表补「速率」一行，验证命令补新用例。
+- 验证（真实退出码）：`ruff check app tests` EXIT=0、`ruff check scripts` EXIT=0；一次性 PG16 全量 `pytest -q` → **4002 passed, 6 skipped**，EXIT=0；`python scripts/check_docs.py` 0 error 0 warning，EXIT=0；`python -m scripts.check_changelog_monotonic` EXIT=0。
+- 剩余风险：① 桶在**进程内**，多 worker 部署时实际上游速率 = `RATE_LIMIT × worker 数`，与缓存/熔断同一条待办——横向扩容前要换 Redis 令牌桶（或让单一采集进程供数），默认值 8 是「单进程」口径；② 预留式是保守的：请求被取消或排队超上限时，已预支的槽位不回收，稳态下队列会略短于名义容量（不会超发）；③ 限速只按 host，不看端点——同一 host 上「廉价的 ulist」和「昂贵的 kline 扇出」共享一份配额，若要更细只能按 URL 前缀分桶（当前无证据表明需要）。
+
 ### ✅ 已落地：唤醒行情流的指数段盘中用实时（owner 2026-11-30 13:34 报）
 
 - 问题：周一 13:34 盘中实盘唤醒 prompt 的指数段写「指数（11-27 收盘）：上证指数 3606.49 …」（上周五收盘），而同一段的三池是当日 13:26 拍——只有指数是旧的。
