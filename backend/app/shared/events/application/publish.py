@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
+from app.shared.events.application.wake_signal import notify_wake_queued
 from app.shared.events.domain.budget import BudgetLimits, day_start, quiet_until
 from app.shared.events.domain.catalog import (
     SCHEDULE_TYPES,
@@ -43,6 +44,11 @@ from app.shared.events.domain.models import (
     WakePolicyRecord,
 )
 from app.shared.events.domain.ports import AccountAudiencePort, EventStorePort
+from app.shared.events.domain.priority import (
+    HUMAN_DIRECTIVE,
+    MAX_WAKE_PRIORITY,
+    wake_priority,
+)
 from app.shared.kernel.errors import Forbidden, InvalidArgument
 from app.shared.kernel.time import now_utc
 from app.shared.kernel.uuid_values import optional_uuid
@@ -86,7 +92,7 @@ SKIP_WAKE_COOLDOWN = "wake_cooldown"
 #: 事件本身照旧逐条落库（消息不丢），listener 醒来把「同 batch 还没回复的用户消息」
 #: 合成一轮 prompt（`agent/application/chat.py` 的 `ListPendingDirectives`）——
 #: 不加这一条，owner 离线连发 5 条 = agent 回来跑 5 轮 CLI。
-COALESCED_WAKE_TYPES = frozenset({"human.directive"})
+COALESCED_WAKE_TYPES = frozenset({HUMAN_DIRECTIVE})
 
 # 事件落库后的旁路钩子（(store, event) -> None）。辅助链路必须自己兜异常：
 # 事件中枢是核心链路，一个通知失败不能让整条业务链回滚。
@@ -317,7 +323,7 @@ class PublishEvent:
                         and record.origin in {"rule", "scheduler"} and not record.payload.get("room_id")
                         and record.type.startswith(("market.", "trading.", "risk."))):
                     accepts_receipts, attached = await self.store.attach_ready_market_event(
-                        policy.agent_id, record, due, min(policy.priority, record.severity),
+                        policy.agent_id, record, due, wake_priority(policy.priority, record.severity),
                     )
                     if attached:
                         batched.append(policy.agent_id)
@@ -348,14 +354,24 @@ class PublishEvent:
                 skip(policy.agent_id, SKIP_COALESCED)
                 continue
             enqueue = self.store.enqueue_news_batch if news_batch or record.type == MARKET_FEED else self.store.enqueue_wake
+            # 人类指令是交互链路：无论订阅档位/事件级别怎么配，入队一律最高档（`priority DESC`
+            # 认领，所以 owner 的消息永远排在行情/定时批前面）。其余类型按 P 级换算。
+            priority = (
+                MAX_WAKE_PRIORITY
+                if record.type == HUMAN_DIRECTIVE
+                else wake_priority(policy.priority, record.severity)
+            )
             enqueued = await enqueue(
                 event_id=record.id,
                 agent_id=policy.agent_id,
-                priority=min(policy.priority, record.severity),
+                priority=priority,
                 run_after=due,
             )
             if enqueued:
                 woken.append(policy.agent_id)
+                if record.type == HUMAN_DIRECTIVE:
+                    # 入队即唤醒：SSE 心跳立刻去看队列，不等下一个 tick（`application/wake_signal.py`）
+                    notify_wake_queued()
             else:
                 skip(policy.agent_id, SKIP_ENQUEUE_CONFLICT)
         # 被定向/账户范围排除的事件不能出现在其他 owner 的订阅明细中。

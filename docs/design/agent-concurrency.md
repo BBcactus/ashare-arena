@@ -119,6 +119,15 @@ item 305 在修「对话轮 240s 硬超时 + 部分产出丢弃」：`CHAT_RUN_T
 
 方向 B 不满足目标 1，故下文按方向 A 展开；方向 B 的「按 origin 分优先级」可作为方向 A 的**并发上限之外的补充**（例如对话轮优先拿并发额度），但不作为主方案。
 
+**方向 B 已落地（2026-11-30）**，作为方向 A 之前的止血片，实现细节与遗留风险：
+
+- 队列刻度：`backend/app/shared/events/domain/priority.py` 的 `wake_priority(policy_priority, severity) = clamp(2 - min(policy.priority, severity), 0, 2)`。`wake_policy.priority` 仍是 P 级（0 最急），只有 `wake_queue.priority` 是「越大越急」的队列刻度，两列语义不同、不要互相套用。
+- 认领排序：`sql_store.claim_wakes` 改为 `urgent DESC, priority DESC, created_at, id`；`human.directive` 入队固定 `priority=2`（不经过 policy/severity 换算），`attach_ready_market_event` 与资讯批候选合并改 `max`（抬上去不会被降回来）。
+- 入队即唤醒：`application/wake_signal.py` 进程内广播，`human.directive` 入队成功后 `notify_wake_queued()`，SSE 的 `await asyncio.sleep(SSE_TICK_SECONDS)` 换成 `await wait_wake_queued(SSE_TICK_SECONDS)`。信号是进程内的，多进程部署退化为 2 秒轮询（与现在等价）。
+- 忙碌场景的实际行为：`busy`（本 Agent 有 claimed/running 项）只挡资讯批次，所以**当前 run 结束后下一个认领的一定是人类消息**；但人类消息不会插进正在跑的那轮——「对话与后台同时跑」仍留给阶段 2。
+- 遗留风险：① 后台唤醒可能被连续的人类消息饿死（`run_after` 重试退避仍会推后，但没有防饿死配额）；② 单轮 run 超过 `run_timeout_seconds` 时人类消息的最坏等待等于一轮 run 的墙钟时间；③ 跨进程部署时「入队即唤醒」退化为 2 秒轮询延迟。
+- 验收用例：`backend/tests/test_wake_priority.py`（纯单测 + 真库认领排序 / 忙碌场景）。
+
 ### 3.1 claim 循环改 TaskGroup 多轮并发（每轮独立 turn_id/batch_id）
 
 **改动文件与函数**：

@@ -53,9 +53,10 @@ sequenceDiagram
     end
 ```
 
-- **通知**。SSE 建连时检查 Agent 状态，此后每 2 秒查询该 Agent 已到期的排队项，最多取 5 条。非空 ID 列表有变化才推送，空闲时约每 15 秒发 ping。收到提示后 listener 尝试认领。断线按 1、5、30、60 秒退避重连，主循环仍按默认 120 秒轮询。
+- **通知**。SSE 建连时检查 Agent 状态，此后每 2 秒查询该 Agent 已到期的排队项，最多取 5 条。非空 ID 列表有变化才推送，空闲时约每 15 秒发 ping。收到提示后 listener 尝试认领。**人类消息落队即推**：`human.directive` 入队成功后进程内广播（`application/wake_signal.py`）打断 SSE 的 2 秒等待立刻推送；信号仅限本进程，多进程退化为轮询。断线按 1、5、30、60 秒退避重连，主循环仍按默认 120 秒轮询。
 - **认领**。使用凭证时，服务端按解析出的 Agent 身份限定 claim/SSE 的队列。非 active 的身份在 claim 收到 `paused=true` 与空列表；已排队项可在恢复后领取。本机 listener 每次请求 `limit=1`，运行结束后再取下一项，一次 drain 最多处理 20 条。
-- **并发**。SQL 按 `priority, created_at, id` 升序选择已到期的 queued 行，行锁使用 `FOR UPDATE SKIP LOCKED`。指定 Agent 的认领事务使用该 Agent 的 advisory 事务锁。资讯批次还要求本 Agent 没有 claimed/running 项，而且同批认领不会把资讯批次和本 Agent 的其他项一起取走。普通唤醒依赖本机 listener 串行执行；多个 listener 仍能分别领到同一 Agent 的不同普通项。
+- **并发**。SQL 按 `urgent DESC, priority DESC, created_at, id` 选择已到期的 queued 行（`urgent` = 该行事件 severity 0），行锁使用 `FOR UPDATE SKIP LOCKED`。`priority` 是队列刻度、**越大越急**（0 低 / 1 中 / 2 高），入队时由 P 级换算 `2 - min(policy.priority, severity)`，`human.directive` 固定 2，永远排在行情/定时批前面；合并（`attach_ready_market_event`、资讯批候选）取 `max`，不会被后来的低档事件降回来。指定 Agent 的认领事务使用该 Agent 的 advisory 事务锁。资讯批次还要求本 Agent 没有 claimed/running 项，而且同批认领不会把资讯批次和本 Agent 的其他项一起取走。普通唤醒依赖本机 listener 串行执行；多个 listener 仍能分别领到同一 Agent 的不同普通项。
+- **忙碌时**。`busy`（本 Agent 有 claimed/running 项）只挡资讯批次，所以当前 run 结束后下一个认领的一定是人类消息，但不插进正在跑的那一轮（真并发见 `docs/design/agent-concurrency.md` 阶段 2）。
 - **认领预算**。有 `room_id` 时先查房间日 token，其次查 Agent 日 token，使用平台配置、上海自然日。`human.directive`、`risk.*`、`system.kill_switch`、`contest.eliminated` 豁免 Agent 日档，房间日档仍生效。超限的 wake 落 `skipped`，HTTP 回执 `rejected[]` 带级别与用量，并尝试按 Agent、级别、日期发布一次 `budget.exceeded`。
 - **实际载荷**。普通项带触发事件的 payload。规则产生的资讯汇总批次带 `{count, events: [...]}`，成员按事实时点和事件 ID 排序；认领冻结成员，重试沿用它们。listener 一次处理全批。成功收尾已完成的批次时，接口额外返回属于该 Agent 的 `acknowledged_event_ids`。
 
@@ -63,7 +64,7 @@ sequenceDiagram
 
 ### 1.3 时间与权限口径
 
-普通项的 `run_after` 是发布时间加 `budget.coalesce_ms`。采集资讯按窗口末端再加该延迟（§1.7）。优先级取 `min(policy.priority, event.severity)`，值越小越先被选中。SSE、listener 忙闲和认领预算都会影响实际开跑时间。
+普通项的 `run_after` 是发布时间加 `budget.coalesce_ms`。采集资讯按窗口末端再加该延迟（§1.7）。入队优先级按**队列刻度**取 `2 - min(policy.priority, event.severity)`，**值越大越先被选中**；`human.directive` 用最高档 2。SSE、listener 忙闲和认领预算都会影响实际开跑时间。
 
 认领用触发事件的 `origin` 决定 `run_record.access`。以 `human:`、`owner` 或 `chat:` 开头的是 `full`，其余为 `held`，两者还受账户与角色授权限制。回执另带单 run token 上限、角色允许的墙钟时间、续跑次数与断点要求，配置允许时还附行情快照。[access_for_origin](../backend/app/shared/events/domain/models.py) · [认领与执行档位](../backend/app/shared/events/api/routes.py)
 

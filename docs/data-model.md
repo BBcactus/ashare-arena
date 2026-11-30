@@ -696,7 +696,7 @@ created_at      timestamptz
 agent_id        uuid PK
 on              jsonb       -- 具体类型或域通配，如 market.*
 where           jsonb       -- 过滤条件
-priority        smallint
+priority        smallint    -- P 级（0 最急 / 2 最不急），只决定入队时的队列刻度，见 domain/priority.py
 budget          jsonb       -- {max_wakes_per_day:100, max_tokens_per_day:100000000, coalesce_ms:0, quiet_hours:[23,8]}（新建默认，见 identity/application/agents.py）
 ```
 
@@ -713,7 +713,7 @@ budget          jsonb       -- {max_wakes_per_day:100, max_tokens_per_day:100000
 id              bigint PK
 agent_id        uuid
 event_id        bigint
-priority        smallint
+priority        smallint    -- 队列刻度：越大越急（0 低 / 1 中 / 2 高）；P 级 0 最急，入队时换算成 2-min(policy.priority, severity)，human.directive 固定 2
 status          text        -- queued 排队 / claimed 已认领 / running 执行中 / done 已收尾 / dead 死信 / discarded 人工丢弃 / coalesced 已合并 / skipped 认领时预算拦下
 attempts        int
 run_after       timestamptz -- 最早认领时刻，含首次延迟、资讯窗口、静默顺延与重试退避

@@ -539,13 +539,14 @@ async def test_publish_budget_drops_p2_but_keeps_p0() -> None:
     assert critical.woken_agents == [1]
 
 
-async def test_publish_priority_is_min_of_policy_and_severity() -> None:
+async def test_publish_priority_is_queue_scale_of_policy_and_severity() -> None:
     store = FakeStore()
     store.policies[1] = WakePolicyRecord(
         agent_id=1, subscribe_on=["*"], subscribe_where={}, priority=2, budget={}
     )
     await PublishEvent(store).execute(event("risk.stop_loss"), now=NOW)
-    assert store.wakes[0].priority == 0  # P0 事件取 severity
+    # P0 → 队列最高档 2（越大越急）；P1→1、P2→0
+    assert store.wakes[0].priority == 2
 
 
 async def test_p2_same_type_coalesces_into_one_pending_wake() -> None:

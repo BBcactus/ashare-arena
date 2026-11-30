@@ -515,13 +515,14 @@ class SqlEventStore:
             Event.origin.in_(("scheduler", "rule")), Event.severity > 0, Event.payload["room_id"].astext.is_(None),
             func.split_part(Event.type, ".", 1).in_(("market", "trading", "risk")),
             scope.is_(None) if account is None else scope == str(account),
-        ).order_by(WakeQueue.priority, WakeQueue.id).limit(1).with_for_update(of=WakeQueue))
+        ).order_by(WakeQueue.priority.desc(), WakeQueue.id).limit(1).with_for_update(of=WakeQueue))
         if wake is None:
             return True, False
         await self.session.execute(pg_insert(NewsBatchEvent).values(
             wake_id=wake.id, agent_id=agent_id, event_id=wake.event_id).on_conflict_do_nothing())
         await self._add_news_member(wake.id, agent_id, event.id)
-        wake.priority = min(priority, wake.priority)
+        # 队列刻度越大越急：合并取两者中更急的那个（旧刻度是 P 级，才用 min）
+        wake.priority = max(priority, wake.priority)
         wake.item_receipts = True
         await self.session.flush()
         return True, True
@@ -770,7 +771,10 @@ class SqlEventStore:
                 or_(~news, ~busy) if not self.event_receipts else ~busy,
                 True if self.event_receipts else WakeQueue.item_receipts.is_(False),
             )
-            .order_by(urgent.desc(), WakeQueue.priority, WakeQueue.created_at, WakeQueue.id)
+            # 认领顺序 = 队列刻度（`priority` 越大越急，0 低 / 1 中 / 2 高，见
+            # `domain/priority.py`）：人类指令（2）永远排在行情/定时批（P1→1、P2→0）前面。
+            # `urgent` 是「P0 事件」的另一条快车道（风控/止损），与人类指令并列最高档。
+            .order_by(urgent.desc(), WakeQueue.priority.desc(), WakeQueue.created_at, WakeQueue.id)
             .limit(limit)
             .with_for_update(skip_locked=True)
         )
@@ -808,12 +812,15 @@ class SqlEventStore:
         status: str,
         attempts: int | None = None,
         run_after: datetime | None = None,
+        priority: int | None = None,
     ) -> None:
         values: dict = {"status": status}
         if attempts is not None:
             values["attempts"] = attempts
         if run_after is not None:
             values["run_after"] = run_after
+        if priority is not None:
+            values["priority"] = priority
         await self.session.execute(
             update(WakeQueue).where(WakeQueue.id == wake_id).values(**values)
         )
@@ -854,7 +861,8 @@ class SqlEventStore:
             select(WakeQueue, Event.id).select_from(Event)
             .outerjoin(NewsBatchEvent, NewsBatchEvent.event_id == Event.id)
             .join(WakeQueue, or_(WakeQueue.event_id == Event.id, WakeQueue.id == NewsBatchEvent.wake_id))
-            .where(Event.id.in_(event_ids)).distinct().order_by(WakeQueue.priority, WakeQueue.id)
+            .where(Event.id.in_(event_ids)).distinct()
+            .order_by(WakeQueue.priority.desc(), WakeQueue.id)
         )
         return [replace(_wake(row), event_id=event_id) for row, event_id in await self.session.execute(stmt)]
 

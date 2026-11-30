@@ -53,6 +53,7 @@ from app.shared.events.domain.ports import (
     AgentDirectoryPort,
     EventStorePort,
 )
+from app.shared.events.domain.priority import wake_priority
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, clamp, page_meta
 from app.shared.kernel.time import now_utc, to_beijing_iso
@@ -245,7 +246,7 @@ class ReplayEvent:
                 created = await enqueue(
                     event_id=record.id,
                     agent_id=policy.agent_id,
-                    priority=min(policy.priority, record.severity),
+                    priority=wake_priority(policy.priority, record.severity),
                     run_after=now,
                 )
                 if created:
@@ -259,12 +260,14 @@ class ReplayEvent:
             if (wake.item_receipts or record.type in {"market.news_flash", MARKET_FEED}) and wake.status in ("queued", "claimed", "running"):
                 skipped.append({"agent_id": policy.agent_id, "reason": "already_pending"})
                 continue
-            # 已有行（含 done / dead / discarded）：复位成 queued 再投一次
+            # 已有行（含 done / dead / discarded）：复位成 queued 再投一次。
+            # 优先级按当前刻度重算——旧行可能还是「P 级直接落库」时代的值。
             await self.store.update_wake(
                 wake.id,
                 status=WakeStatus.QUEUED.value,
                 attempts=0,
                 run_after=now,
+                priority=wake_priority(policy.priority, record.severity),
             )
             reset.append(policy.agent_id)
 

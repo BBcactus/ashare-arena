@@ -448,7 +448,7 @@ async def test_p2_config_event_merges_into_pending_wake() -> None:
 
 @pytest.mark.asyncio
 async def test_capital_p1_event_wakes_immediately_with_p1_priority() -> None:
-    """资金变化 P1：入队优先级取 `min(policy, severity)`，压在 P2 前面（P2 只会排在后面）。"""
+    """资金变化 P1：入队优先级 = `2 - min(policy, severity)`，压在 P2 前面（P2 只会排在后面）。"""
     store = _PublishStore(on=["trading.capital_changed"], priority=2)
     event = capital_changed_event(
         agent_id=AGENT_ID, account_id=account_uuid(42), kind="contest_prize", amount=Decimal(5000), as_of=NOW
