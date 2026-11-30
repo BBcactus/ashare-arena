@@ -19,17 +19,20 @@ import { formatAmount } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useMyAgents } from "@/lib/user-queries";
 import { useStrategyPlaybooks } from "@/lib/strategy-queries";
+import type { AccountPlaybookPresentation } from "@/components/portfolio/account-playbook";
+import { formatAccountPlaybook } from "@/components/portfolio/account-playbook";
 
 function AccountRow({
   account,
   agentName,
-  playbookName,
+  playbook,
 }: {
   account: NonNullable<ReturnType<typeof useMyAccounts>["data"]>["items"][number];
   agentName: string;
-  playbookName: string;
+  playbook: AccountPlaybookPresentation;
 }) {
   const [bindingOpen, setBindingOpen] = useState(false);
+  const playbookName = `${playbook.name}${playbook.sourceLabel ? `（${playbook.sourceLabel}）` : ""}${playbook.hint ? `：${playbook.hint}` : ""}`;
   return (
     <Card className={cn("transition-colors hover:bg-accent/40", account.archived && "opacity-70")}>
       <CardContent className="flex items-center gap-3">
@@ -75,12 +78,7 @@ export function AccountsPage() {
   const agentName = (agentId: AgentId | null) =>
     (agentsQuery.data?.items ?? []).find((a) => a.agent_id === agentId)?.name ??
     `agent #${agentId}`;
-  const playbookName = (account: (typeof items)[number]) => {
-    const agent = (agentsQuery.data?.items ?? []).find((item) => item.agent_id === account.bound_agent_id);
-    const id = account.playbook_id ?? agent?.playbook_id ?? null;
-    const playbook = (playbooksQuery.data?.fact?.items ?? []).find((item) => item.id === id);
-    return playbook?.name ?? account.playbook_key ?? (id == null ? "未设置打法" : `打法 #${id}`);
-  };
+  const playbookOptions = playbooksQuery.data?.fact?.items ?? [];
   // 池子读不到时显示「—」而不是 ¥0.00：缺数据不是零余额。
   const poolText = (value?: number) =>
     poolQuery.isError || value == null ? "—" : `¥${formatAmount(value)}`;
@@ -147,7 +145,12 @@ export function AccountsPage() {
       ) : (
         <div className="space-y-2">
           {items.map((account) => (
-            <AccountRow key={account.account_id} account={account} agentName={agentName(account.bound_agent_id)} playbookName={playbookName(account)} />
+            <AccountRow
+              key={account.account_id}
+              account={account}
+              agentName={agentName(account.bound_agent_id)}
+              playbook={formatAccountPlaybook(account.playbook_key, account.playbook_source, playbookOptions)}
+            />
           ))}
         </div>
       )}

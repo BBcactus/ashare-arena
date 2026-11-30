@@ -20,10 +20,10 @@ export interface MyAccount {
   bound_agent_ids: AgentId[];
   /** 「一账户一 agent」后是 0 或 1 个，列表/详情直接用它 */
   bound_agent_id: AgentId | null;
-  /** 当前生效打法（后端 D2 字段；旧服务未返回时由前端按账户/agent 推导）。 */
+  /** 当前生效打法（后端解析后的字段）。 */
   playbook_id?: number | null;
-  playbook_key?: string | null;
-  playbook_source?: "account" | "agent_fallback" | null;
+  playbook_key: string | null;
+  playbook_source: "account" | "agent_fallback" | null;
   market_value?: number;
   equity?: number;
   total_pnl?: number;
