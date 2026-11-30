@@ -244,10 +244,11 @@ class TradingRepository(Protocol):
     async def agent_role_gate(self, agent_id: UUID) -> RoleTradingGate | None:
         """agent 绑定角色的交易闸门（item 111 / S2）。
 
-        `None` 表示 agent 不存在 / 角色行已删 / 角色字段缺——三种都按「历史行为」
-        （无角色闸门）放过，**不是** fail closed：角色表是授权模板，删角色不应
-        让存量 agent 在升级后突然不能交易；真正的禁交易靠 `trading_enabled=false`
-        这条显式配置。
+        `None` 只表示 **agent 不存在**（下单路径随后会因没有账户绑定而拒，不必另造错误）。
+
+        agent 存在但角色行查不到（角色被删 / 改名没回写）**不是** `None`：实现必须
+        fail-closed 抛 `Forbidden(code="role.not_found")`。旧口径「查不到按历史行为放过」
+        会让删掉一个禁交易角色变成「给挂在上面的 agent 提权」——授权查不到就当作没有授权。
         """
         ...
 

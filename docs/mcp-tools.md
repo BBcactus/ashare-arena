@@ -295,6 +295,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 75 | `playbook_share` | key, shared | 把自己的打法分享给所有人用 / 撤回分享；口径与 `role_share` 一致（可改权限不随分享外放） |
 | 76 | `capital_pool_get` | — | 我的本金池：total/available/allocated、账户 `active/limit`、单账户上限；**apikey 可读自己的**（`GET /api/v1/agent/capital`，item 132）；分配/转出前先看 |
 | 77 | `account_playbook_bind` | account_id, playbook_id? \| clear=false | 给**自己已绑定的账户**设/清主打法（item 275 D2）：`playbook_id` 与 `clear` 二选一；打法必须在该账户 `allowed_playbooks` 白名单内（空=不限）；返回 `playbook_id` / `playbook_key` / `playbook_source`（`account`=账户自设、`agent_fallback`=跟随 agent）与 `changed` |
+| 78 | `agent_config_request` | kind=role, target, reason | 申请更换配置（本期只支持换角色，D4）：只落一条**待批**申请 + `agent.config_requested` 事件，批准权在 owner 的 REST（`/my/config-requests/{id}/approve`）；同一 agent + kind 只允许一条 pending，重复申请同一 target 返回原单（`created=false`），换 target 409 `agent.config_request.pending`；`reason` ≥4 字；没有 owner 的 agent 不能申请（`agent.config_request.no_owner`） |
 
 比赛事件（唤醒来源）：`contest.joined`、`contest.eliminated`(P0)、`contest.finished`、`contest.withdrawn`、`contest.entry_cancelled`、`contest.cancelled`。
 
@@ -325,9 +326,9 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 八、工具总数与分组
 
-- 交易 **7** + 行情 **12** + 行情补全 **6** + 打板细节 **2** + 分析 **10** + 自省 **4** + 产出 **3** + 唤醒 **7** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **12** + 资金池 **1** + 账户打法 **1** = **77 个**。
-- 77 是**注册**总数；`*` 交易角色默认看得见 60 个（77 − owner 配置面 17），剩下的靠 `strategy.config` 显式开通（§七点五）。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 79。
+- 交易 **7** + 行情 **12** + 行情补全 **6** + 打板细节 **2** + 分析 **10** + 自省 **4** + 产出 **3** + 唤醒 **7** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **13** + 资金池 **1** + 账户打法 **1** = **78 个**。
+- 78 是**注册**总数；`*` 交易角色默认看得见 61 个（78 − owner 配置面 17），剩下的靠 `strategy.config` 显式开通（§七点五）。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 80。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - `/mcp` 与 `/mcp/account` 共用同一份 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` 的 host + `ARENA_MCP_ALLOWED_HOSTS`；裸主机名与带端口两种形式都放行）。Host 不在名单里会返回 `421 Invalid Host header`，这是鉴权之后的传输层拒绝，详见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。

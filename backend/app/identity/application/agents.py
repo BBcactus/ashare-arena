@@ -410,6 +410,7 @@ class UpdateAgentProfile:
         max_trades_per_day: int | None = None,
         max_held_orders_per_day: int | None = None,
         autoexec_enabled: bool | None = None,
+        commit: bool = True,
     ) -> AgentProfileUpdate:
         agent = await self.repo.get_agent(agent_id)
         if agent is None:
@@ -433,6 +434,16 @@ class UpdateAgentProfile:
                     f"打法 {playbook_id} 不存在",
                     code="agent.playbook_not_found",
                     detail={"playbook_id": playbook_id},
+                )
+        if role is not None and role != agent.role:
+            # 换角色前校验角色存在（D4）：`agent.role` 没有 FK，写进一个不存在的名字
+            # 会让下单闸门 fail-closed 把 agent 锁死；这里与 CreateAgent 同口径拒。
+            exists = self.catalog is not None and await self.catalog.role_mandate(role) is not None
+            if not exists:
+                raise Conflict(
+                    f"角色 {role} 不存在",
+                    code="agent.role_not_found",
+                    detail={"role": role},
                 )
         warnings: list[str] = []
         effective_main = (
@@ -534,7 +545,10 @@ class UpdateAgentProfile:
             # 改了配置却不叫醒 agent，它下一轮 prompt 里还是旧快照（item 288 片2）。
             # 与写库同一个事务：`emit` 用仓储自己的 session，`commit` 在本方法末尾。
             await self.repo.emit(event)
-        await self.repo.commit()
+        if commit:
+            # `commit=False` 给「一次请求多步改多张表」的调用方（D4 审批：改角色 +
+            # 改申请状态 + 审计必须同一个事务），由调用方统一提交。
+            await self.repo.commit()
         return AgentProfileUpdate(agent=after_agent, warnings=tuple(warnings))
 
     async def _profile_snapshot(self, agent: Agent) -> dict[str, object]:

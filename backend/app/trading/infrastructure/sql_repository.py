@@ -28,7 +28,7 @@ from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import ConfigEntry
 from app.shared.kernel.capabilities import effective_capabilities
-from app.shared.kernel.errors import NotFound
+from app.shared.kernel.errors import Forbidden, NotFound
 from app.shared.kernel.time import CN_TZ, MARKET_CLOSE, combine_cn, now_utc, to_utc
 from app.shared.kernel.trading_rules import Side
 from app.trading.domain.account_rules import AccountRules, normalize_allowed_boards
@@ -954,8 +954,22 @@ class SqlTradingRepository:
         ).scalar_one_or_none()
 
     async def agent_role_gate(self, agent_id: UUID) -> RoleTradingGate | None:
-        # 角色闸门（item 111 / S2）：identity.agent.role 存的是角色名，JOIN 到 role 表。
-        # 只读、只取四列；agent 不存在或 role 名对不上（角色被删）→ None（无闸门）。
+        # 角色闸门（item 111 / S2）：identity.agent.role 存的是角色名，再按名查 role 表。
+        # 只读、只取需要的列。
+        #   - agent 不存在 → None（下单路径随后会因没有账户绑定而拒，不必另造错误）；
+        #   - **agent 在、角色名对不上 → fail-closed 拒单**（D4）：角色被删/改名没回写
+        #     时，旧实现返回 None 等于「无闸门直接放行」，一个禁交易角色被删掉后
+        #     agent 反而能开仓——权限只能越收越紧，查不到授权就当作没有授权。
+        agent = (
+            await self.session.execute(
+                select(AgentRow.role, AgentRow.capabilities_override).where(
+                    AgentRow.id == agent_id
+                )
+            )
+        ).mappings().first()
+        if agent is None:
+            return None
+        role_name = str(agent["role"])
         row = (
             await self.session.execute(
                 select(
@@ -963,18 +977,18 @@ class SqlTradingRepository:
                     _ROLE_TABLE.c.kind,
                     _ROLE_TABLE.c.trading_enabled,
                     _ROLE_TABLE.c.capabilities,
-                    AgentRow.capabilities_override,
-                )
-                .select_from(AgentRow.__table__.join(
-                    _ROLE_TABLE, _ROLE_TABLE.c.name == AgentRow.role
-                ))
-                .where(AgentRow.id == agent_id)
+                ).where(_ROLE_TABLE.c.name == role_name)
             )
         ).mappings().first()
         if row is None:
-            return None
+            raise Forbidden(
+                f"agent 引用的角色「{role_name}」不存在，不能开仓；请联系 owner 在"
+                "「我的 Agent」里重新指定角色（平仓与撤单不受限）",
+                code="role.not_found",
+                detail={"agent_id": str(agent_id), "role": role_name},
+            )
         caps = row["capabilities"] if isinstance(row["capabilities"], list) else ["*"]
-        override = row["capabilities_override"]
+        override = agent["capabilities_override"]
         enabled = row["trading_enabled"]
         return RoleTradingGate(
             role=str(row["name"]),

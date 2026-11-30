@@ -12,11 +12,12 @@ mandate 的区间校验在 domain 复用 identity 的 `Mandate`，这里不再�
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
 from uuid import UUID
 
-from app.shared.kernel.errors import Forbidden, InvalidArgument
+from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument
 from app.shared.kernel.result import ToolResult, ok
 from app.strategy.domain.errors import RoleNameConflict, RoleNotFound
 from app.strategy.domain.models import (
@@ -61,6 +62,43 @@ class MandateDefaultsPort(Protocol):
     """「初始配额」来源：配置中心 `risk.default.*` 的原始值（键 → 值）。"""
 
     async def get_mandate_defaults(self) -> dict[str, Any]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class RoleReference:
+    """一个正在使用某角色的 agent（跨域只读投影，不 import identity 的 ORM）。"""
+
+    agent_id: UUID
+    name: str
+    owner_user_id: UUID | None
+
+
+class RoleReferencePort(Protocol):
+    """角色被 agent 引用的现状（`agent.role` 是 TEXT 名字，没有 FK）。
+
+    两种必须守住的一致性检查（D4）：
+
+    - **改名同步**：角色改名时同事务把引用该名字的 agent 一起改掉，否则 agent 的
+      `role` 指向不存在的名字，下单闸门会 fail-closed 拒单；
+    - **删除检查**：还有 agent 在用的角色不能删——删掉等于把这些 agent 的授权清空，
+      该由 owner 先给它们换角色，而不是悄悄拿走权限。
+    """
+
+    async def list_agents(self, role_name: str) -> list[RoleReference]:
+        """仍活着（未软删）且 `agent.role == role_name` 的 agent。"""
+        ...
+
+    async def rename(self, old_name: str, new_name: str) -> int:
+        """把仍活着的 agent 的 `role` 从旧名改成新名，返回改动行数（不 commit）。"""
+        ...
+
+
+def _missing_reference_port(action: str) -> InvalidArgument:
+    """没注入引用端口时拒绝改名/删除：静默跳过就是回到「改坏引用还当成功」的老路。"""
+    return InvalidArgument(
+        f"{action}需要角色引用检查（RoleReferencePort 未注入），请从 REST 入口调用",
+        code="strategy.role.reference_port_missing",
+    )
 
 
 def role_payload(
@@ -245,8 +283,13 @@ class CreateRole:
 
 
 class UpdateRole:
-    def __init__(self, repository: RoleRepositoryPort) -> None:
+    def __init__(
+        self,
+        repository: RoleRepositoryPort,
+        references: RoleReferencePort | None = None,
+    ) -> None:
         self._repository = repository
+        self._references = references
 
     async def execute(
         self,
@@ -339,6 +382,15 @@ class UpdateRole:
         if role.name != existing.name and await self._repository.get(role.name) is not None:
             raise RoleNameConflict(f"角色 {role.name} 已存在", detail={"name": role.name})
 
+        # 改名同步（D4）：`agent.role` 存的是角色名字，先同事务把引用回写再改角色行。
+        # 顺序不能反：角色行先提交、回写失败的话，存量 agent 会指向一个不存在的名字，
+        # 下单闸门 fail-closed，等于把用户静默锁死。
+        renamed_agents = 0
+        if role.name != existing.name:
+            if self._references is None:
+                raise _missing_reference_port("角色改名")
+            renamed_agents = await self._references.rename(existing.name, role.name)
+
         updated = await self._repository.update(
             existing.name,
             name=role.name,
@@ -368,6 +420,8 @@ class UpdateRole:
                     viewer_is_admin=actor_is_admin,
                 ),
                 "warnings": warnings,
+                # 改名时同步回写了多少个 agent（0 且没改名 = 没触发同步）。
+                "renamed_agents": renamed_agents,
             },
             evidence=EVIDENCE,
             as_of=datetime.now(UTC),
@@ -375,10 +429,20 @@ class UpdateRole:
 
 
 class DeleteRole:
-    """删角色：只允许删自己创建的（admin 可删任意），预设/他人角色不可删。"""
+    """删角色：只允许删自己创建的（admin 可删任意），预设/他人角色不可删。
 
-    def __init__(self, repository: RoleRepositoryPort) -> None:
+    **引用检查（D4）**：还有 agent 的 `agent.role` 指向这个名字时拒删，并把占用者列出来。
+    删掉被引用的角色不会级联清 agent——只会让这些 agent 的授权查不到（下单侧 fail-closed），
+    所以拒绝在这里、让 owner 先换角色，比删完再让用户自己去猜「为什么突然不能下单」好。
+    """
+
+    def __init__(
+        self,
+        repository: RoleRepositoryPort,
+        references: RoleReferencePort | None = None,
+    ) -> None:
         self._repository = repository
+        self._references = references
 
     async def execute(
         self,
@@ -396,6 +460,30 @@ class DeleteRole:
             raise Forbidden(
                 "只能删除自己创建的角色（他人的角色只能看，预设角色只有管理员能删）",
                 detail={"name": existing.name, "source": existing.source},
+            )
+        if self._references is None:
+            raise _missing_reference_port("删除角色")
+        in_use = await self._references.list_agents(existing.name)
+        if in_use:
+            names = "、".join(ref.name for ref in in_use[:5])
+            more = "" if len(in_use) <= 5 else f" 等 {len(in_use)} 个"
+            raise Conflict(
+                f"角色「{existing.name}」还有 {len(in_use)} 个 agent 在用（{names}{more}），"
+                "不能删除；请先给这些 agent 换角色",
+                code="strategy.role.in_use",
+                detail={
+                    "name": existing.name,
+                    "agents": [
+                        {
+                            "agent_id": str(ref.agent_id),
+                            "name": ref.name,
+                            "owner_user_id": (
+                                str(ref.owner_user_id) if ref.owner_user_id else None
+                            ),
+                        }
+                        for ref in in_use
+                    ],
+                },
             )
         await self._repository.delete(existing.name)
         return ok(
@@ -463,6 +551,8 @@ __all__ = [
     "GetRole",
     "ListRoles",
     "MandateDefaultsPort",
+    "RoleReference",
+    "RoleReferencePort",
     "RoleRepositoryPort",
     "SetRoleShared",
     "UpdateRole",

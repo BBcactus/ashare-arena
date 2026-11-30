@@ -3,11 +3,19 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import Any
+from uuid import UUID
 
 import pytest
 
-from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
-from app.strategy.application.roles import CreateRole, DeleteRole, GetRole, ListRoles, UpdateRole
+from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
+from app.strategy.application.roles import (
+    CreateRole,
+    DeleteRole,
+    GetRole,
+    ListRoles,
+    RoleReference,
+    UpdateRole,
+)
 from app.strategy.domain.errors import RoleNameConflict
 from app.strategy.domain.models import DEFAULT_MANDATE, Role, is_visible_to_user
 
@@ -82,6 +90,26 @@ class FakeRoleRepository:
         )
         self.items[index] = updated
         return updated
+
+
+class FakeRoleReferences:
+    """假的 agent 引用表：`agents` 就是「还有谁在这个角色上」。"""
+
+    def __init__(
+        self, agents: list[RoleReference] | None = None, *, role_name: str | None = None
+    ) -> None:
+        self.agents = list(agents or [])
+        self.role_name = role_name
+        self.renamed: list[tuple[str, str]] = []
+
+    async def list_agents(self, role_name: str) -> list[RoleReference]:
+        if self.role_name is None or role_name == self.role_name:
+            return list(self.agents)
+        return []
+
+    async def rename(self, old_name: str, new_name: str) -> int:
+        self.renamed.append((old_name, new_name))
+        return len(self.agents)
 
 
 def _preset_role(**overrides: Any) -> Role:
@@ -355,7 +383,11 @@ async def test_update_own_user_role_and_rename() -> None:
     repo = FakeRoleRepository(
         [_preset_role(name="我的打法", source="user", user_id=7)]
     )
-    result = await UpdateRole(repo).execute(
+    references = FakeRoleReferences(
+        [RoleReference(agent_id=UUID(int=1), name="阿甲", owner_user_id=7)],
+        role_name="我的打法",
+    )
+    result = await UpdateRole(repo, references).execute(
         "我的打法",
         mandate={**MANDATE, "max_gross_pct": 0.5},
         new_name="我的打法2",
@@ -367,6 +399,9 @@ async def test_update_own_user_role_and_rename() -> None:
     assert role["allowed_playbooks"] == ["daban", "shouban"]
     assert role["can_edit"] is True
     assert repo.items[0].name == "我的打法2"
+    # 改名同步回写引用：先改 agent（同事务）再改角色行
+    assert references.renamed == [("我的打法", "我的打法2")]
+    assert result.fact["renamed_agents"] == 1
 
 
 async def test_update_rename_conflict_409() -> None:
@@ -465,7 +500,7 @@ async def test_public_role_visible_read_only_to_others() -> None:
     with pytest.raises(Forbidden):
         await UpdateRole(repo).execute("公开", style="x", actor_user_id=8)
     with pytest.raises(Forbidden):
-        await DeleteRole(repo).execute("公开", actor_user_id=8)
+        await DeleteRole(repo, FakeRoleReferences()).execute("公开", actor_user_id=8)
 
 
 async def test_delete_own_role_only() -> None:
@@ -477,10 +512,48 @@ async def test_delete_own_role_only() -> None:
     )
     # 他人的私有角色按「不存在」处理（404 不泄露存在性）；预设角色存在但不可删（403）。
     with pytest.raises(NotFound):
-        await DeleteRole(repo).execute("私有", actor_user_id=8)
+        await DeleteRole(repo, FakeRoleReferences()).execute("私有", actor_user_id=8)
     with pytest.raises(Forbidden):
-        await DeleteRole(repo).execute("预设", actor_user_id=7)
-    result = await DeleteRole(repo).execute("私有", actor_user_id=7)
+        await DeleteRole(repo, FakeRoleReferences()).execute("预设", actor_user_id=7)
+    result = await DeleteRole(repo, FakeRoleReferences()).execute("私有", actor_user_id=7)
     assert result.fact["deleted"] == "私有"
     assert [item.name for item in repo.items] == ["预设"]
-    assert (await DeleteRole(repo).execute("预设", actor_is_admin=True)).fact["deleted"] == "预设"
+    assert (
+        await DeleteRole(repo, FakeRoleReferences()).execute("预设", actor_is_admin=True)
+    ).fact["deleted"] == "预设"
+
+
+async def test_rename_without_reference_port_is_rejected() -> None:
+    """没注入引用端口时改名直接拒：静默跳过就是回到「改坏 agent.role 还当成功」。"""
+    repo = FakeRoleRepository([_preset_role(name="我的打法", source="user", user_id=7)])
+    with pytest.raises(InvalidArgument) as exc:
+        await UpdateRole(repo).execute("我的打法", new_name="我的打法2", actor_user_id=7)
+    assert exc.value.code == "strategy.role.reference_port_missing"
+    # 改名前就拒了：角色名没动
+    assert repo.items[0].name == "我的打法"
+
+
+async def test_delete_role_in_use_is_rejected_with_occupants() -> None:
+    """还有 agent 在用就拒删，并把占用者列出来（不让 owner 猜为什么不能删）。"""
+    repo = FakeRoleRepository([_preset_role(name="我的打法", source="user", user_id=7)])
+    references = FakeRoleReferences(
+        [
+            RoleReference(agent_id=UUID(int=1), name="阿甲", owner_user_id=7),
+            RoleReference(agent_id=UUID(int=2), name="阿乙", owner_user_id=7),
+        ],
+        role_name="我的打法",
+    )
+    with pytest.raises(Conflict) as exc:
+        await DeleteRole(repo, references).execute("我的打法", actor_user_id=7)
+    assert exc.value.code == "strategy.role.in_use"
+    assert [row["name"] for row in exc.value.detail["agents"]] == ["阿甲", "阿乙"]
+    # 拒绝时角色还在
+    assert [item.name for item in repo.items] == ["我的打法"]
+
+
+async def test_delete_without_reference_port_is_rejected() -> None:
+    repo = FakeRoleRepository([_preset_role(name="我的打法", source="user", user_id=7)])
+    with pytest.raises(InvalidArgument) as exc:
+        await DeleteRole(repo).execute("我的打法", actor_user_id=7)
+    assert exc.value.code == "strategy.role.reference_port_missing"
+    assert [item.name for item in repo.items] == ["我的打法"]

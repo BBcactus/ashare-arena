@@ -864,6 +864,12 @@ capabilities_override jsonb NULL -- 能力覆盖（item 274 片5）：NULL=跟�
 deleted_at      timestamptz NULL -- 软删水位：NULL=活着（含管理员手动停用）
 ```
 
+> **`role` 是名字字符串，不是外键**（D4）：改角色名时同一事务回写所有引用它的 agent
+> （`strategy.application.roles.UpdateRole` + `SqlRoleReferenceRepository.rename`），
+> 删角色前先查引用，有 agent 在用时 409 并列出占用者。运行时仍有存量脏数据的可能，
+> 所以下单闸门 `agent_role_gate` 查不到角色时 **fail-closed**：拒绝开仓（`role.not_found`），
+> 平仓 / 撤单不受这条限制。
+
 > **打法多选**（item 122）：`playbook_id` 仍是**唯一的主用打法**，附加打法存在关联表
 > `agent_playbook_link`（见下）。
 > 附加清单不参与 prompt 拼装与风控，只是给 agent/owner 看的参考；写主时后端会删掉同 id 的附加行，
@@ -884,6 +890,32 @@ PRIMARY KEY (agent_id, playbook_id)   -- 同时挡住重复绑定
 > 两条路都不碰 `audit_log` / `event`（append-only 是审计底线）。
 > 唯一约束从 `uq_agent_name` 换成部分唯一索引 `uq_agent_name_active (name) WHERE deleted_at IS NULL`：
 > 活着的名字仍唯一，软删后可以再用同一个名字。
+
+### agent_config_request（agent 申请更换配置，D4）
+```
+id              bigint PK
+agent_id        uuid        -- 不建外键：agent 硬删后申请要留审计，删行靠 agent_purge/手清
+owner_user_id   uuid NULL   -- 提交时快照的归属用户；NULL=平台公共 agent（这种 agent 不开放申请）
+kind            text        -- 本期只有 role（换角色）；留扩展位
+current         text        -- 申请时 agent 的角色名（快照）
+requested       text        -- 想要的角色名
+reason          text        -- 理由，至少 4 字（owner 审批要看）
+status          text        -- pending 待批 / approved 已批 / rejected 已拒
+requested_by    text        -- agent:<id>（谁提的）
+requested_at    timestamptz
+decided_by      text NULL   -- user:<username>
+decided_at      timestamptz NULL
+decision_note   text NULL   -- 拒绝必填理由
+event_id        bigint NULL -- 落下的 agent.config_requested 事件
+```
+
+**部分唯一索引 `(agent_id, kind) WHERE status = 'pending'`（`uq_agent_config_request_pending`，
+迁移 `20261256_agent_config_request`）——同一 agent 同一种申请同时只能有一条待批**：
+同目标重复申请幂等返回原单（`created=false`），换目标则 409 `agent.config_request.pending`
+（不排队：owner 按顺序批两条相冲突的角色申请只会更乱）。
+
+> 审批只改 `agent.role`（批准时复用 `UpdateAgentProfile(commit=False)` + 预设订阅带出），
+> 拒绝不动任何授权。两种决定都在同一事务里写审计（`my.agent.config_request.approve|reject`）。
 
 ### principal_session（每次唤醒/对话一个 session，token 只存 hash）
 ```

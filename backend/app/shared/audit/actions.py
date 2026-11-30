@@ -122,9 +122,12 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     # 出网（S3）：agent 每次 WebFetch / WebSearch 都记一条，query/URL 已脱敏
     "agent.web.fetch": "Agent 出网抓取网页",
     "agent.web.search": "Agent 出网搜索",
+    "agent.config.request": "Agent 申请变更配置（换角色）",
     # ---- 我的（用户端） ----
     "my.agent.create": "用户新建 Agent",
     "my.agent.update": "用户修改 Agent",
+    "my.agent.config_request.approve": "用户批准 Agent 配置申请",
+    "my.agent.config_request.reject": "用户拒绝 Agent 配置申请",
     "my.agent.delete": "用户删除 Agent",
     "my.agent.status": "用户启停 Agent",
     "my.agent.unbind": "用户解绑引擎",
