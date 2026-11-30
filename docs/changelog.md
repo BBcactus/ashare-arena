@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：run.cmd 退出码 2 的 `goto :done` 引号手误（看门狗对「需要更新」失效，2026-11-30 报）
+
+- 问题：`backend/app/agent/listener/install_scripts.py:295` 生成 run.cmd 的那行少了 `%RC%` 后的一个反引号——模板里引号靠 PowerShell 的 `` `" `` 转义，写成 `` if `"%RC%`==`"2`" goto :done `` 后实际落到 run.cmd 的是 `if "%RC%=="2" goto :done`（引号错位），cmd 解析语法错误退出 255。同文件 294（0）与 296（77）是对的。
+- 后果：`:loop` 是 listener 更新/崩溃后唯一的自愈机制；退出码 2（需要更新）永远走不到 `goto :done`，看门狗循环失效，只能人工重装。
+- 修复：只改 :295 一处，补回反引号。`installer.py`（项目方式安装器）的同一组三行是 `'if "%ARENA_RC%"=="0" goto arena_end'` 形态，已只读核查正确，无需改。
+- 测试：`backend/tests/test_listener_distribution.py` 新增 `test_install_ps1_run_loop_exit_guards_are_syntactically_valid`，按整行精确比对 0/2/77 三行（旧断言只数 `goto :done` 出现 3 次，测不出引号手误）；保留原 count 断言。
+- 验证（真实退出码）：`ruff check app tests` EXIT=0、`ruff check scripts` EXIT=0；`pytest tests/test_listener_distribution.py` EXIT=0（新增用例在旧模板上会红）；一次性 PG16（WSL 临时集群 127.0.0.1:55461，`alembic upgrade head` EXIT=0）全量 `pytest tests -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1 ARENA_DISPOSABLE_TEST_DB=1`）→ `4001 passed, 37 skipped` EXIT=0；`python scripts/check_docs.py` `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` EXIT=0。
+
 ### ✅ 已落地：脏自选代码杀整批分钟同步（入口校验 + 消费侧按类型过滤 + 逐条容错，2026-11-30 15:28 报）
 
 - 问题：重启后 journal 两条 traceback 指向 `sync_extras.py:238` 的 `asyncio.gather`，`run_sync` 整批中断，那一分钟的涨停封单/板块等全部没跑。
