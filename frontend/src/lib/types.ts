@@ -622,10 +622,19 @@ export interface StockProfileFact {
   quote: Quote;
   extras: StockExtras | null;
   traits: { board: string; is_st: boolean; industry: string | null };
+  concepts?: StockProfileConcept[];
+  concept_count?: number | null;
   limit_up: (ZtStock & { trade_date?: string }) | null;
   lhb: (LhbDetail & { trade_date?: string }) | null;
   zt_reason: (ZtReasonRow & { trade_date?: string }) | null;
   notes: string[];
+}
+
+export interface StockProfileConcept {
+  board_code: string;
+  board_name: string;
+  kind: string;
+  dynamic: boolean;
 }
 
 /** 盘面情绪（GET /market/emotion）。比例字段是 ratio，0.05 = 5%。 */
