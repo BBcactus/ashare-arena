@@ -60,6 +60,7 @@ from app.marketdata.application.lhb_history import (
 )
 from app.marketdata.application.lhb_view import enrich_lhb_rows
 from app.marketdata.application.market_session import GetMarketSession
+from app.marketdata.application.refresh_seat_stats import RefreshLhbSeatStats
 from app.marketdata.application.relative_strength import (
     GetRelativeStrength,
     GetRelativeStrengthRanking,
@@ -409,6 +410,8 @@ class MarketDataContainer:
         self.get_lhb_dates = GetLhbDates(market_repo_scope)
         self.get_lhb_seats = GetLhbSeats(market_repo_scope)
         self.get_lhb_profiles = GetLhbProfiles(market_repo_scope)
+        # 席位画像每日刷新：LHB 窗口结束后跑，写 lhb_seat_stats + 别名画像标签
+        self.refresh_lhb_seat_stats = RefreshLhbSeatStats(market_repo_scope)
         # 排行：盘后 15:30 读库（kline_daily 截面 + securities.float_shares），盘中走 primary。
         # 库空仍允许回源（首次部署还没采当日日线时，宁可慢一次也别给空列表）。
         self.get_ranking = GetRanking(

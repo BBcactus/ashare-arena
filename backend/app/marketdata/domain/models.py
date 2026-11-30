@@ -1050,6 +1050,9 @@ class LhbSeatStatsRow:
     n_buy: int | None = None
     n_sell: int | None = None
     net_sum: AMOUNT | None = None
+    # 买入/卖出总额只用于别名画像聚合，不落 `lhb_seat_stats` 表（表里没有这两列）。
+    buy_sum: AMOUNT | None = None
+    sell_sum: AMOUNT | None = None
     ret1_mean: RATIO | None = None
     ret3_mean: RATIO | None = None
     win1: RATIO | None = None
@@ -1076,3 +1079,53 @@ class LhbSeatStatsRow:
             "grade": self.grade,
             "tags": list(self.tags),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class LhbSeatEvent:
+    """席位在龙虎榜上的一次出现（按 `(trade_date, code, side)` 一行）。
+
+    `ret1` / `ret3` 是该股后续 1/3 个交易日的收盘收益，`next_lianban` 是次日与
+    T+2 是否连续收盘涨停；三者由 `seat_events_with_returns` 用日线补齐，缺数据留 None。
+    """
+
+    trade_date: date
+    code: str
+    seat_code: str
+    seat_name: str
+    side: str
+    buy: AMOUNT | None = None
+    sell: AMOUNT | None = None
+    net: AMOUNT | None = None
+    seat_type: str = "normal"
+    ret1: RATIO | None = None
+    ret3: RATIO | None = None
+    next_lianban: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LhbAliasProfileRow:
+    """游资别名画像的刷新结果；只会更新已存在别名，不新建/删除别名。"""
+
+    alias: str
+    alias_type: str = "youzi"
+    style: str | None = None
+    seat_count: int = 0
+    window_days: int = 90
+    n_buy: int | None = None
+    n_sell: int | None = None
+    buy_sum: AMOUNT | None = None
+    sell_sum: AMOUNT | None = None
+    net_sum: AMOUNT | None = None
+    avg_net: AMOUNT | None = None
+    ret1_mean: RATIO | None = None
+    ret3_mean: RATIO | None = None
+    win1: RATIO | None = None
+    lianban_hit: RATIO | None = None
+    inst_cooccur: RATIO | None = None
+    activity_rank: int | None = None
+    score: RATIO | None = None
+    grade: str | None = None
+    tags: tuple[str, ...] = ()
+    top_seats: tuple[dict, ...] = ()
+    last_active: date | None = None

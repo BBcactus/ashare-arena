@@ -444,6 +444,20 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
             "窗口轮询（当天落库即停），20:00 仍没有才算缺失"
         ),
     ),
+    _daily(
+        "seat-stats",
+        "eastmoney",
+        "龙虎榜席位统计（派生）",
+        time(20, 5),
+        "lhb",
+        description="按 lhb_seat 近 90 天聚合席位画像，落 lhb_seat_stats / lhb_alias_profile",
+        at_min=time(20, 5),
+        job_names=("seat-stats",),
+        note=(
+            "不抓外部接口，派生自当日已落库的 lhb_seat + kline_daily；"
+            "排在 20:05，是因为 lhb 窗口轮询到 20:00 才收尾"
+        ),
+    ),
     EndpointSpec(
         id="quote_snapshot",
         source="eastmoney",
