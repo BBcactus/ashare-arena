@@ -202,9 +202,9 @@ class IndexDef:
 
 ### 4.2 端口一：全部指数列表（分区）
 
-`GET /api/v1/market/indexes?group=all|cn|hk|global|futures_fx&live=true|false`
+`GET /api/v1/market/indexes?group=all|cn|hk|global|futures_fx`
 
-- `group` 缺省 `all`；`live` 缺省 `false`（只读库，页面 10 秒刷新；`true` 时国内指数用一次 `ulist.np` 批量补当日现价，不要 N 次 kline）。
+- `group` 缺省 `all`；**盘中实时自动叠加**（不加 `live` 查询参数）：want-list = 该行未定格（`final=false`）/ 本地缺数 / 「下一交易会话存在、日期 ≤ 今天且尚未收盘」；命中时国内指数用一次 `ulist.np` 批量补当日现价（不要 N 次 kline），结果缓存 10s。周五收盘后 / 周末 / 节假日 want 为空，一次上游都不打；上游失败 warning 回落日线，不 500。判定必须基于「下一个交易会话是否正在进行」，**不能用「全 final 就整组跳过」**——上周五的行在周一盘中仍 `final=true`。
 - 返回：
 
 ```json
@@ -230,7 +230,7 @@ class IndexDef:
       ]
     },
     "gap": null,
-    "evidence": "index_kline / overseas_kline 各取最新 2 根；live=true 时国内指数补东财 ulist",
+    "evidence": "index_kline / overseas_kline 各取最新 2 根；盘中 want-list 命中时国内指数补东财 ulist",
     "as_of": "2026-11-30T09:35:00+08:00"
   }
 }

@@ -171,6 +171,20 @@ def previous_trading_day(day: date) -> date:
     raise ValueError(f"{day.isoformat()} 往前 {MAX_LOOKBACK_DAYS} 天找不到交易日：休市表可能有错")
 
 
+def next_trading_day(day: date) -> date:
+    """`day` 之后最近的一个交易日（严格晚于 `day`，不含当天）。
+
+    用来判断「上一根已收盘的日线之后，下一个交易会话是否已经到来」——盘中实时叠加
+    只看这一个问题，不看「本地行是否 final」（上周五的行在周一盘中同样 final）。
+    """
+    cursor = day + timedelta(days=1)
+    for _ in range(MAX_LOOKBACK_DAYS):
+        if is_trading_day(cursor):
+            return cursor
+        cursor += timedelta(days=1)
+    raise ValueError(f"{day.isoformat()} 往后 {MAX_LOOKBACK_DAYS} 天找不到交易日：休市表可能有错")
+
+
 def day_flags(start: date, end: date) -> list[tuple[date, bool, bool]]:
     """`[start, end]` 每个自然日的 `(日期, 是否交易日, 是否预估)`。
 

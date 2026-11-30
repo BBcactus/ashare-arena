@@ -6,6 +6,7 @@ import pytest
 
 from app.agent.listener.market_bulletin import batch_lines
 from app.marketdata.application.market_feed import publish_market_slot
+from app.marketdata.domain import index_catalog
 from app.marketdata.domain.trading_days import is_trading_day
 from app.marketdata.infrastructure.tencent import INDEX_SYMBOLS, TencentAdapter
 from app.shared.events.domain.market_feed import MARKET_FEED, slot_due
@@ -75,6 +76,42 @@ async def test_indexes_use_exchange_qualified_symbols_and_source_clock():
     assert rows[0]["key"] == "sh" and rows[0]["change_pct"] == pytest.approx(0.0373)
     assert rows[0]["as_of"] == "2026-11-27T10:15:00+08:00"
     adapter._fetch_text.assert_awaited_once_with(",".join(INDEX_SYMBOLS.values()), what="指数快照")
+
+
+async def test_indexes_module_reads_the_same_live_snapshot_as_market_indexes(monkeypatch):
+    """feed 的 indexes 与 `/market/indexes` 同源：本地日线 + 东财盘中实时，不再走腾讯。"""
+    moment = datetime(2026, 11, 30, 10, 15, tzinfo=CN_TZ)
+    labels = index_catalog.snapshot_labels("index_kline")
+    items = [
+        {"key": key, "name": name, "price": 3500.0 if key == "sh" else None,
+         "change_pct": 0.01 if key == "sh" else None, "as_of": moment.isoformat(),
+         "source": "live" if key == "sh" else None, "final": False}
+        for key, name in labels.items()
+    ]
+    snapshot = ok(
+        {"groups": [{"group": "cn", "label": "国内", "items": items}]}, as_of=moment
+    )
+    market = SimpleNamespace(
+        calendar=SimpleNamespace(get_calendar=AsyncMock(return_value=SimpleNamespace(
+            is_trading_day=lambda d, today: True))),
+        list_indexes=SimpleNamespace(execute=AsyncMock(return_value=snapshot)),
+        index_quote_source=SimpleNamespace(
+            index_quotes=AsyncMock(side_effect=AssertionError("不要再用腾讯口径"))),
+    )
+    store = SimpleNamespace(list_policies=AsyncMock(return_value=[
+        WakePolicyRecord(1, [MARKET_FEED], {}, 2, {"market_feed": {"modules": ["indexes"]}}),
+    ]))
+    publish = AsyncMock(return_value=SimpleNamespace(created=True))
+    monkeypatch.setattr("app.marketdata.application.market_feed.PublishEvent.execute", publish)
+
+    assert await publish_market_slot(market, store, moment) == 1
+
+    module = publish.await_args.args[0].payload["modules"]["indexes"]
+    assert module["source"] == "本地日线 + 东财盘中实时"
+    assert [item["key"] for item in module["items"]] == ["sh"]
+    assert module["items"][0]["source"] == "live"
+    assert module["gap"] == "指数报价覆盖 1/6"
+    market.index_quote_source.index_quotes.assert_not_awaited()
 
 
 def test_render_backlog_keeps_ids_and_range_and_each_news():
