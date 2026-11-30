@@ -164,6 +164,7 @@ export function DmView({ agentId, userId = null, listToggle }: DmViewProps) {
             items={chat.items}
             pending={chat.pending}
             stream={stream}
+            activeTurn={chat.activeTurn}
             activeBatchId={chat.activeBatchId}
             onRetry={chat.retry}
             retrying={chat.sending}

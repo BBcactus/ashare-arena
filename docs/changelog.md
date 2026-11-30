@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：对话流式气泡按认领事实显示三态（2026-11-30）
+
+- 根因：`StreamingBubble` 只读取 turn 事件里的 `progress`，旧的「已投递，等待 agent 认领」回执可能在 agent 已运行后继续显示；「可能卡住」又只按本地事件静默计时，没有先确认 `/chat/active-turn` 的同 batch 运行事实。
+- 修法：`useAgentChat` 把 `/chat/active-turn` fact 传入原有 `StreamingBubble`；同 batch 未命中保持「等待 agent 认领」，命中且 60 秒内仍有事件显示「agent 正在处理（已跑 X）」并以 active-turn 的 `started_at` 计时，命中且事件静默满 60 秒才追加「无新输出，可能卡住」。时长解析与中文格式化统一收口到 `lib/time.ts`，秒级刷新沿用流式气泡现有定时器。
+- 用例：`frontend/src/lib/chat-turn-status.test.ts` 覆盖未认领、已认领且事件流在动、已认领且静默满 60 秒三态，并锁住旧 ack 不得覆盖已认领事实。
+- 接口缺口：`/chat/active-turn` 目前没有轮次序号字段，所以前端只能显示耗时，不能可靠显示「第 N 轮」；没有从 `session_id` 或 batch 名猜序号。
+- 验证（真实退出码）：`npm run typecheck`、`npm run lint`、`npm run lint:ui`、`npm run build`、`npm test` 均 EXIT=0（231 passed / 0 failed）；`check-wire-names.py` 0 新增，`check_docs.py` 0 error / 0 warning，`arena-verify verify.sh` EXIT=0。Vite 浏览器冒烟正常跳转登录页且控制台 0 错误；无本地登录态，三态可视内容由真实 `StreamingBubble` SSR 用例覆盖。
+
 ### ✅ 已落地：行情页指数盘中实时叠加（`/market/indexes` 实时层，2026-11-30）
 
 - 问题：`/market/indexes` 只读 `index_kline` 快照，国内大盘指数在盘中停在上一交易日（周一停在 11-27）；顶栏走 `get_quotes` 另一条通道所以是实时，同一页面两套时点。
