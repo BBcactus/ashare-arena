@@ -71,9 +71,11 @@ from app.marketdata.application.sector_view import (
     GetSectorPool,
     GetSectorProfile,
 )
+from app.marketdata.domain import index_catalog
 from app.marketdata.domain.ports import NewsSourcePort
 from app.marketdata.infrastructure import registry
 from app.marketdata.infrastructure.auction_source import EastmoneyAuctionAdapter
+from app.marketdata.infrastructure.circuit import SourceCircuitBreaker
 from app.marketdata.infrastructure.daily_snapshot_source import (
     EastmoneyDailySnapshotAdapter,
 )
@@ -90,6 +92,7 @@ from app.marketdata.infrastructure.db_snapshot import (
 )
 from app.marketdata.infrastructure.eastmoney import EastmoneyCalendarAdapter
 from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
+from app.marketdata.infrastructure.index_quotes import IndexQuoteCache
 from app.marketdata.infrastructure.listing import ListingAwareQuotePort, ListingIndexResolver
 from app.marketdata.infrastructure.sector_flow_local import LocalSectorFlowAdapter
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
@@ -137,6 +140,8 @@ class MarketDataContainer:
         self._client: httpx.AsyncClient | None = None
         self._ctx: registry.SourceContext | None = None
         self._sources: dict[tuple[str, str | None], Any] = {}
+        # 源级熔断器：start() 里按 settings 建，套在共享 client 上（见 circuit.py）
+        self.breaker: SourceCircuitBreaker | None = None
 
         self.cache = TTLCache()
         self.raw_store = RawStore(
@@ -227,9 +232,16 @@ class MarketDataContainer:
         # 先解析主源类：源名写错时在建 client / 装 edge 之前就报清楚
         primary_cls = registry.adapter_class(primary_name, plugins=plugins)
         registry.adapter_class(depth_name, capability="depth", plugins=plugins)
+        # 源级熔断：所有适配器共用这一个 client，也就共用一份「哪个 host 正在冷却」的
+        # 计数。东财封禁时它把重试风暴掐在传输层，适配器与 fallback 链路无需改动。
+        self.breaker = SourceCircuitBreaker(
+            failure_threshold=s.marketdata_circuit_failures,
+            cooldown_seconds=s.marketdata_circuit_cooldown,
+        )
         self._client = build_client(
             headers=registry.default_headers(primary_cls),
             timeout=s.http_timeout,
+            breaker=self.breaker,
         )
         self._ctx = registry.SourceContext(
             client=self._client,
@@ -431,13 +443,26 @@ class MarketDataContainer:
         self.get_auction_board = GetAuctionBoard(market_repo_scope, self.listing)
         self.search_market = SearchMarket(market_repo_scope, self.quote_port)
         self.resolve_code = ResolveCode(market_repo_scope, self.quote_port)
-        self.get_index_snapshot = GetIndexSnapshot(self.kline_port, market_repo_scope)
+        # 指数实时报价：顶栏（6 个）与行情页（14 个）共用一份 10s 进程级缓存，
+        # 任何一次刷新都按整张指数目录补齐 → 上游次数只跟时间有关，跟调用方数量无关。
+        self.index_quotes = (
+            IndexQuoteCache(
+                self.eastmoney.fetch_index_quotes,
+                prefetch=[defn.secid for defn in index_catalog.all_indexes()],
+            )
+            if self.eastmoney is not None
+            else None
+        )
+        self.get_index_snapshot = GetIndexSnapshot(
+            market_repo_scope,
+            live=self.index_quotes.get if self.index_quotes is not None else None,
+        )
         # 全量指数分区列表：一次窗口查询取每个 key 最新两根（国内 + 外盘），
-        # 盘中缺口叠加东财实时报价（10s 缓存，见 EastmoneyAdapter.get_index_quotes）。
+        # 盘中缺口叠加东财实时报价（同上，10s 缓存一次批量 ulist）。
         self.list_indexes = ListIndexes(
             market_repo_scope,
             self.calendar,
-            self.eastmoney.get_index_quotes if self.eastmoney is not None else None,
+            self.index_quotes.get if self.index_quotes is not None else None,
         )
         # 指数分时：只读上游、不落库；外盘走同一入口返回 gap。
         self.get_index_minute = GetIndexMinuteBars(

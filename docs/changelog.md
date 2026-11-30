@@ -37,6 +37,23 @@ code_anchor: []
 - 文档：`docs/event-subscription-flow.md` 新增「静默期资讯摘要」小节（数据源 / 触发时机 / 只附一次 / 内容 / 上限 / 落地位置），`docs/data-model.md` 的 `subscription_skip` 补 `digest_delivered_at`。
 - 剩余风险：① 路由层「把摘要挂到回执 item 上」这 3 行没有独立的路由级用例（需要一次性库 + 建 agent 的集成夹具），靠 application 层用例 + prompt 层用例覆盖两端；② 摘要只覆盖 `market.news_flash`，其它类型静默跳过的事件仍靠 `event_list`；③ 历史待补行一次性消化，若 agent 长期不唤醒，窗口时间范围会跨多个静默窗口（如实展示，不编造窗口边界）。
 
+### ✅ 已落地：止住指数快照的未缓存上游扇出 + 源级熔断（2026-11-30）
+
+- 现场：owner 通报东财按 IP 反爬封禁（11 时 10098 条 `Server disconnected`、12 时 8240、13 时 7602，10 点前每小时个位数），起点≈10:46 指数卡上线后；`push2his` 的 `kline/get`、`stock/get` 全被 reset，`ulist` 还活着。
+- 诊断（假上游回放，一台浏览器顶栏 + 行情页各 10s 一拍，60 秒，`backend/probe_fanout.py` 跑完即删）：**owner 说的「每指数分别打 ulist」在当前代码不成立**——`EastmoneyAdapter.get_index_quotes` 早就 `secids` 逗号合批 + 10s 缓存，一次 `ulist.np/get` 取全 6 个；真凶是 `GetIndexSnapshot._live_index` 逐指数拉 `kline/get count=2`（6 指数 × 20s 缓存）、每次失败 ×3 重试、失败不缓存、腾讯 501 兜底仍逐指数打。上游正常 24 次/分；**上游全 reset 时 162 次/分**（kline/get 108 + ulist 18 + 腾讯 36），越试越像攻击。
+- 改法（四层，职责不重叠）：
+  1. **不再逐只拉 K 线**：`GetIndexSnapshot` 去掉 kline 依赖，改 `GetIndexSnapshot(repo_scope, live=...)`，盘中缺口用**一次批量 `ulist`** 补；live 行追加在库内那根之后，`change` 仍按库内前一根算、`change_pct` 优先用上游比例，`open` 取东财 `f17`（`IndexQuote.open`，带默认值放末尾）。`execute(*, now=None)` 供测试注入时点。
+  2. **进程级合批缓存**：新增 `backend/app/marketdata/infrastructure/index_quotes.py` 的 `IndexQuoteCache`，键是**单个 secid**、`prefetch` 在任一次刷新时按整张指数目录（`index_catalog.all_indexes()`）补齐，所以顶栏要 6 个、行情页要 14 个共享同一份 10s 快照；`asyncio.Lock` 双检 single-flight；刷新失败时 `grace_seconds=120` 内继续返回旧报价（超期才退回日线）。容器注入 `EastmoneyAdapter.fetch_index_quotes`（**不读**适配器缓存，10s 策略只有一层主人），`ListIndexes` 与 `GetIndexSnapshot` 共用同一个 `index_quotes.get`。
+  3. **源级熔断**：新增 `backend/app/marketdata/infrastructure/circuit.py`——`SourceCircuitBreaker` 按 **host** 计连续失败（`MARKETDATA_CIRCUIT_FAILURES=3` / `MARKETDATA_CIRCUIT_COOLDOWN=60`），冷却期内 `before_call` 抛 `SourceCoolingDown`（`httpx.ConnectError` 子类，现有降级链自动生效）、**一个字节都不发**，期满只放一个探针（失败立即重新冷却）；`CircuitBreakerTransport` 套在 `build_client` 的共享 client 上，所有适配器共用一份计数，`push2` 与 `push2his` 两个边缘不互相连坐；429 与**所有 5xx（含 501）**都算源不可用。`EastmoneyAdapter._get_json` 识别 `SourceCoolingDown` 立即 `break`（退避改到「上一次真发过」之后），冷却期不再空转重试。
+  4. **腾讯日线主备 host**：`TENCENT_KLINE_HOSTS = (web.ifzq.gtimg.cn, proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get)`，主失败自动切备并粘住 `TENCENT_HOST_STICKY=600s`，到期回头探主；日志 `event=upstream.host_switched` / `host_failed`。
+- 实测（同一假上游、同一轮询节奏）：上游正常 **24 → 6 次/分**（只剩一次 `ulist`）；上游全 reset（封禁现场）**162 次/分 → 3 次/60 秒**（3 次失败即熔断，其余 11 拍被拦，日志 `upstream.cooling_down source=eastmoney host=push2.eastmoney.com failures=3`）。
+- 用例：新增 `backend/tests/test_upstream_guard.py`（10 passed）——顶栏+行情页同拍只打一次上游且按 prefetch 取全集、TTL 到期只重取一次、刷新失败宽限期内用旧值/超期丢弃、熔断按 host 隔离且冷却期拦截、期满单探针+探针失败重开、transport 对 501 记失败并短路、`_get_json` 冷却期不再发请求、腾讯主 host 501 切备并粘住、主备全挂抛「主备均不可用」、快照一次批量 6 个 secid 且 `open` 来自 `f17`；`tests/test_sync_source_ports.py` 的快照构造改新签名。
+- 文档：`docs/data-source-adapter.md` 新增「§四之一 上游缓存与熔断」（三层防线表 / 事故根因 / 实测量 / 多进程注意）与两条排障行；本条目。
+- 验证（真实退出码）：`ruff check app tests` / `ruff check scripts` → All checks passed，EXIT=0；一次性 PG16（WSL `initdb -A trust /tmp/dg_eelpout`，端口 55461，`alembic upgrade head` EXIT=0，`alembic heads` 单头 `20261253_index_catalog_seed`，`alembic check` No new upgrade operations）全量 `pytest tests -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1 ARENA_DISPOSABLE_TEST_DB=1`）→ **3954 passed, 36 skipped**（rebase 到 `9da7963` 后），EXIT=0；`python scripts/check_docs.py` 0 error 0 warning，EXIT=0；`python -m scripts.check_changelog_monotonic` EXIT=0。
+- 剩余风险：① 缓存与熔断计数都是进程内的，多 worker 部署时上游次数按 worker 数线性放大，需换 Redis 或单一采集进程供数；② `ulist` 只有东财一个源，它整段不可用时顶栏回落日线（无备用实时源）；③ 熔断阈值 3/60s 是经验值，封禁判据变化时要重估；④ 前端 10s 轮询未动，服务端缓存生效后如需再压仍需另评估。
+
+
+
 ### ✅ 已落地：静默时段资讯累计到窗口结束 + 盘中与行情批互斥（item 323/325，2026-11-30）
 
 - 背景：`quiet_hours` 命中的事件在 `publish.py` 里直接 `skip(SKIP_QUIET_HOURS) + continue`——事件落库但既不叫醒也不累计，窗口结束后没人补投；同时开启实时行情的 agent 在盘中会被资讯批和 `market.minute` 批各叫一次。

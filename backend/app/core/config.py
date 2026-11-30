@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     marketdata_fallback_sources: str = "tencent,sina"  # 行情/K 线降级链
     # 追加或覆盖内置源：`name=module:Class` 用 `;` 分隔，或一个 JSON 对象
     marketdata_source_plugins: str = ""
+    # 源级熔断（按 host 计数，见 app/marketdata/infrastructure/circuit.py）：同一 host
+    # 连续失败 N 次后冷却 T 秒，冷却期内一个字节都不发——东财封禁时靠它把重试风暴掐在传输层
+    marketdata_circuit_failures: int = 3
+    marketdata_circuit_cooldown: float = 60.0
 
     # 采集 / 缓存
     raw_store_dir: str = "data/raw"

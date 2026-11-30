@@ -72,6 +72,9 @@ class IndexQuote:
 
     `change_pct` 是比例（0.0123 = +1.23%）。停牌/无现价的标的由适配器直接跳过，
     不会以 0 或昨收冒充——「拿不到」不能变成「没变化」。
+
+    `open` 是当日开盘价（东财 `f17`）。它排在最后且带默认值：只有顶栏快照需要
+    开盘价，别处构造报价不必关心；旧调用点不传就是 `None`，下游按「拿不到」处理。
     """
 
     secid: str
@@ -86,6 +89,7 @@ class IndexQuote:
     as_of: datetime
     ingested_at: datetime
     source: str = "eastmoney_ulist"
+    open: PRICE | None = None
 
 
 @dataclass(frozen=True, slots=True)
