@@ -49,6 +49,7 @@ import { AccountsPage } from "@/pages/AccountsPage";
 import { CapitalPage } from "@/pages/CapitalPage";
 import { AccountDetailPage } from "@/pages/AccountDetailPage";
 import { WatchlistPage } from "@/pages/WatchlistPage";
+import { ConfigRequestsPage } from "@/pages/ConfigRequestsPage";
 
 export default function App() {
   return (
@@ -107,6 +108,7 @@ export default function App() {
           <Route path="/me/roles" element={<RolesPage />} />
           <Route path="/me/playbooks" element={<PlaybooksPage />} />
           <Route path="/me/subscriptions" element={<SubscriptionsPage />} />
+          <Route path="/me/config-requests" element={<ConfigRequestsPage />} />
           <Route path="/me/agents/:agentId" element={<AgentDetailPage />} />
           <Route path="/me/accounts" element={<AccountsPage />} />
           <Route path="/capital" element={<CapitalPage />} />
