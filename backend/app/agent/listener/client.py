@@ -440,12 +440,17 @@ class ArenaClient:
         run_id: int | None = None,
         expected_run_id: int | None = None,
         usage: Mapping[str, int | str] | None = None,
+        attempt_executed: bool = True,
     ) -> dict[str, Any]:
         """收尾一轮。
 
         `usage` 是 `TokenUsage.wire()` 的输出（见 `listener/usage.py`）：拿到用量时带
         input/output/cache_read/cache_write 四个计数，**没拿到时只带 `usage_source`**，
         服务端据此把这一轮记成「未计量」并按估算记账——不能传 0 假装零消耗。
+
+        `attempt_executed=False` = 上游根本没让这一轮跑起来（认证失败 / CLI 不存在）：
+        服务端关掉 run 记真实原因、把 wake 按租约放回队列且**不消耗尝试额度**，
+        所以这种收尾不能带 `run_id`（带了就等于宣告「跑过并交回执」）。
         """
         body: dict[str, Any] = {
             "session_id": session_id,
@@ -458,6 +463,8 @@ class ArenaClient:
             body["expected_run_id"] = expected_run_id
         if run_id is not None:
             body.update(run_id=run_id, finish_attempt=True)
+        if not attempt_executed:
+            body["attempt_executed"] = False
         if usage:
             body.update(usage)
         async with httpx.AsyncClient(timeout=self.timeout) as client:

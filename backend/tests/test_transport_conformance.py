@@ -376,4 +376,33 @@ def test_fallback_only_for_auto_and_active_acp() -> None:
         detect=_detect(available=True),
     )
     assert explicit.fallback_after_failure(explicit.transport, crash) is None
-    assert set(ACP_FALLBACK_ERROR_CODES) == {"crash", "auth", "protocol"}
+    assert set(ACP_FALLBACK_ERROR_CODES) == {"crash", "protocol"}
+
+
+def test_auth_does_not_fall_back_to_cli() -> None:
+    """认证失败不降级（item 318）：adapter 与 CLI 共用同一份凭据/上游。
+
+    降级只会把同一个认证错误再演一遍，还多耗一轮；这类故障要按「本轮根本没跑」
+    上报（`daemon.unexecuted_upstream_reason`），不消耗唤醒的重试额度。
+    """
+    auto = select_transport(
+        "claude",
+        PRESETS["claude"],
+        configured="auto",
+        detect=_detect(available=True),
+    )
+    auth = RunResult(
+        exit_code=127,
+        stdout="",
+        stderr="adapter 认证失败",
+        duration_s=0.1,
+        error_code="auth",
+    )
+
+    assert auto.fallback_after_failure(auto.transport, auth) is None
+    # crash / protocol 仍降级：那是 adapter 实现问题，CLI 可以绕过
+    for code in ("crash", "protocol"):
+        result = RunResult(
+            exit_code=1, stdout="", stderr="", duration_s=0, error_code=code
+        )
+        assert auto.fallback_after_failure(auto.transport, result) is not None

@@ -37,6 +37,20 @@ code_anchor: []
 - 真实链路验证（只读，2026-11-30 11:35 北京，`ListIndexes` + 真适配器 + 假库）：cn 组 14 个**全部** `source=live` 且 `trade_date=2026-11-30`（修前只有 8 个）；hk 组 6 个全 live；global 组 N225/KS11/TWII/HSI live、DJIA/NDX/SPX/GDAXI/FTSE 回落日线（当时确实都不在盘）；futures_fx 组 7 个全 live（含 XIN9）。`get_index_quotes` 返回 14/14 个 secid（修前 8 个）。
 - 验证（真实退出码）：`ruff check app tests` → 0；`ruff check scripts` → 0；一次性 WSL PG16 库（`initdb -A trust`，端口 55441，`alembic upgrade head` 到 `20261253_index_catalog_seed`）`pytest tests -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1 ARENA_DISPOSABLE_TEST_DB=1`）→ **3912 passed, 36 skipped, EXIT=0**；`python scripts/check_docs.py` → 0 error 0 warning；`python scripts/check_changelog_monotonic.py` → EXIT=0。
 - 剩余风险：① 只有东财 `ulist.np` 一个源，它整段失败时整批回落日线（无备用源）；② 各市场节假日没有日历，靠 `f124` 采信闸兜（节假日期间上游停在上一收盘，报价不新 → 不标 live，但每次请求仍会打一次上游）；③ `f124` 缺失时退化为采集时刻 + 会话窗口（已写明是有意的，见 §4.2.1 退化行为）；④ 连续品种的 `trade_date` 取北京日期，与交易所「交易日」口径在夜盘跨零点后可能差一天（与 `overseas_kline.us_date` 现有写法一致，属历史债）。
+
+### ✅ 已落地：上游故障不再烧唤醒重试额度（item 318，2026-11-30）
+
+- 问题：2026-11-30 08:00–08:50 本机出口 IP 不在上游 API Key 白名单 → 403 → claude CLI 报 `Authentication required`；listener 把「根本没跑」当成「跑了没交回执」，16 个秒败 run（2736–2751，p50 7.4s）全记「缺少逐事件回执」，4 个新闻批各重试 4 次进 `dead`，79 条新闻事件无回执。
+- 判据：`backend/app/agent/listener/daemon.py` 新增 `unexecuted_upstream_reason(result, streamed)`——`exit_code == 127`，或 `not ok and error_code in ("auth","crash") and not streamed and token_usage.total == 0` 视为本轮未执行；跑到一半才有产出/用量的失败仍算 agent 违约。
+- listener 上报：未执行时回执轮与普通轮都按 `outcome=blocked` 收尾，summary 写「上游拒绝：<原因>；本轮未执行」，且**不传 `run_id`**（回执轮改传 `attempt_executed=false`）。`client.done` 新增 `attempt_executed`，仅在 `False` 时出现在 body 里（兼容旧假客户端/旧服务端）。
+- 服务端：`backend/app/shared/events/api/routes.py` 的 `wake_done` 识别 `attempt_executed=false`，调新增的 `RequeueUnexecutedWake`（`backend/app/shared/events/application/wake.py`）——run 关成 `failed/blocked` 并记真实原因、`token_billed=0`（`TokenUsage(measured=True)`，不按未计量估 5 万），wake 回 `queued`、`attempts` 回退一次、`run_after=now+120s`（与 `CLAIM_LEASE_SECONDS` 同节奏）；未执行收尾带 `run_id` 直接 422。`FailWake` 的 reason 改为优先 `summary[:200]`，空才回落「缺少逐事件回执」。
+- 降级：`backend/app/agent/listener/transport.py` 的 `ACP_FALLBACK_ERROR_CODES` 去掉 `auth`（adapter 与 CLI 共用凭据/上游，无条件降级只是把 7 秒错误演两遍）；`crash`/`protocol` 仍降级。
+- 诊断：`backend/app/agent/listener/runner.py` 的 `resolve_command` 前后各一行 debug，`FileNotFoundError`/`WinError` 不再只落「命令不存在」——stderr 带命令与异常原文（含 `WinError N`）。
+- 用例：`backend/tests/test_wake_untried.py`（一次性库，5 条）覆盖未执行→wake 回队 `attempts` 回 0、120s 后可再认领且新 run、未执行带 run_id 422、真跑缺回执仍耗额度且原因带原话、原因截 200 字、空 summary 回落；`backend/tests/test_listener.py` 新增判据纯函数 6 档 + auth/127 两条 daemon 收尾 + 「缺回执仍带 run_id」回归；`backend/tests/test_transport_conformance.py` 断言集合改为 `{"crash","protocol"}` 并新增 auth 不降级用例。
+- 文档：`docs/agent-wake-flow.md` 新增 §1.10「上游故障 ≠ agent 违约」（状态图分支不写进 §1.4，技能包摘录已顶到 10KB 预算）；`docs/agent-listener.md` §13.8 交叉引用。
+- 验证（真实退出码）：`ruff check app tests` 0；`ruff check scripts` 0；一次性 WSL PG16 库 `arena_untried_1130`（owner `ashare_arena_app`，`alembic upgrade head`）全量 `pytest tests -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1 ARENA_DISPOSABLE_TEST_DB=1`，rebase 到 `c5a4e73` 后重跑）→ **3935 passed, 36 skipped**，EXIT=0；`python scripts/check_docs.py` 0 error 0 warning；`python -m scripts.check_changelog_monotonic` EXIT=0（308 段，新增 1 段）。
+- 风险：判据靠「零输出 + 零 token + auth/crash」识别未执行，CLI 若把「二进制损坏」报成 auth 会被当成未执行——代价是多等 120 秒回队列，不丢事件；本轮未重放那 79 条历史事件（产品决定另开）。
+
 ### ✅ 已落地：对话流式气泡补「第 N 轮」（2026-11-30）
 
 - 背景：`eee51c9` 已给 `/chat/active-turn` 的 fact 补上 `turn_index`（1 起算，失败/超时轮也占号），但前端上一片只能显示「agent 正在处理（已跑 X）」，用户看不出这是本对话的第几轮。

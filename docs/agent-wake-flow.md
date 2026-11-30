@@ -2,7 +2,7 @@
 title: 唤醒流转与会话管理
 aliases: [Agent Wake Flow, 唤醒链路, 唤醒会话]
 status: implemented
-updated: 2026-11-28
+updated: 2026-11-30
 tags: [domain/agent, domain/events, doc/design]
 code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app/agent/application/wake.py]
 ---
@@ -295,6 +295,32 @@ conformance 与单测直接调 `FailWake` 钉住，接上时实现不用再动�
 为什么上限是代码常量而不是 budget key：budget 是 agent 自己能写的（`subscribe_update`），
 把防刷放进被限流方可写的字段等于没有防刷。agent 唯一能做的是**减少**自己被叫（退订 /
 `quiet_hours`），这是设计意图。设计取舍与概率推导见 `docs/design/random-proactive-wake.md`。
+
+### 1.10 上游故障 ≠ agent 违约（item 318）
+
+「本轮跑没跑」决定这次失败该记在谁头上。2026-11-30 的故障链：本机出口 IP 不在上游
+API Key 白名单 → 403 → claude CLI 报 `Authentication required`；listener 仍按「跑了但
+没交回执」收尾，4 个新闻批各重试 4 次进 `dead`，79 条新闻事件无回执。上游挂 50 分钟
+烧掉的是**唤醒的重试额度**，而 agent 一次都没执行。
+
+两条语义现在是分开的：
+
+| 情形 | listener 上报 | 服务端 |
+|---|---|---|
+| 本轮根本没跑：`exit_code == 127`（命令不存在/起不来），或 `auth`/`crash` 且零输出、零 token | `outcome=blocked`、`attempt_executed=false`、summary 以「上游拒绝：…；本轮未执行」开头，**不带 `run_id`** | 关账 `failed` + `failure_reason` 记真实原因、`token_billed=0`（不按未计量估 5 万）；wake 回 `queued`，`attempts` 回退一次，`run_after=now+120s`（与 `CLAIM_LEASE_SECONDS` 同节奏） |
+| 真跑了但没交回执 | 带 `run_id` + `finish_attempt`，summary 是这一轮的收尾原因 | `FailWake` 消耗尝试额度，`failure_reason` 优先用 summary 前 200 字，空才回落「缺少逐事件回执」 |
+
+状态图上这条路径是 `running → queued`（attempts 回退），与超时回收的重投分开画：
+未执行的轮没有产出可重放，只是把队列项放回去。判据只认「零输出 + 零 token」的
+`auth`/`crash`：跑到一半才 401 是有产出的中途失败，仍按 agent 违约重试。`attempts` 的口径始终是「真正执行过几次」，与 `ReapStaleClaims`
+回减租约内那次认领是同一个语义。代码：`backend/app/agent/listener/daemon.py` 的
+`unexecuted_upstream_reason`、`backend/app/shared/events/application/wake.py` 的
+`RequeueUnexecutedWake`、`backend/app/shared/events/api/routes.py` 的 `wake_done`。
+
+认证失败也不再触发 ACP → CLI 降级（`backend/app/agent/listener/transport.py` 的
+`ACP_FALLBACK_ERROR_CODES` 只留 `crash`/`protocol`）：两者共用同一份凭据与上游，
+降级只是把同一个 7 秒错误再演一遍。剩余风险是判据可能把「claude 二进制损坏
+但报 auth」误判成未执行——代价只是多等 120 秒，不会丢事件。
 
 ## 2. 议程归属与池数据日期
 
