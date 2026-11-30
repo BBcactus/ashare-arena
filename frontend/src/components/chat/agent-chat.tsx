@@ -10,7 +10,11 @@ import {
 } from "@/components/chat/message-bubble";
 import { Button } from "@/components/ui/button";
 import type { OptimisticTurn, TurnStreamState } from "@/lib/agent-queries";
-import { parseMessageBlocks, type ChatMessage } from "@/lib/agent-types";
+import {
+  parseMessageBlocks,
+  type ActiveTurnFact,
+  type ChatMessage,
+} from "@/lib/agent-types";
 import { canRecallMessage } from "@/lib/chat-recall";
 import { placeFailedTurn } from "@/lib/chat-failed-turn";
 import { shouldLoadOlder } from "@/lib/chat-history";
@@ -19,6 +23,8 @@ export interface AgentChatProps {
   items: ChatMessage[];
   pending: OptimisticTurn[];
   stream: TurnStreamState;
+  /** 服务端当前运行轮次：同 batch 命中才算已认领。 */
+  activeTurn: ActiveTurnFact | null;
   /** 当前轮 batch：服务端还没物化 agent 气泡时用流式内容顶上 */
   activeBatchId: string | null;
   onRetry: (clientMessageId: string) => void;
@@ -46,6 +52,7 @@ export function AgentChat({
   items,
   pending,
   stream,
+  activeTurn,
   activeBatchId,
   onRetry,
   retrying = false,
@@ -261,7 +268,7 @@ export function AgentChat({
           失败行不同——轮次已经结束，用户紧接着就能发新消息，所以只有它按 batch_id
           认领位置（见 `lib/chat-failed-turn.ts`）。 */}
       {showStream && activeStream ? (
-        <StreamingBubble stream={activeStream} />
+        <StreamingBubble stream={activeStream} activeTurn={activeTurn} />
       ) : null}
       <div ref={bottomRef} />
     </div>

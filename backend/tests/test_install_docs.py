@@ -149,7 +149,10 @@ def test_step_five_asks_owner_for_init_config() -> None:
     assert "`playbook`（主打法" in text
     assert "`additional_playbooks`（附加参考清单" in text
     assert f"{BASE}/me/agents/<agent_id>?tab=manage" in text
-    assert f"{BASE}/admin/accounts" in text
+    # 账户是用户自助：第 5 步收尾指向 /me/accounts，不再让 owner 找管理员进 /admin/accounts
+    assert f"{BASE}/me/accounts" in text
+    assert f"{BASE}/admin/accounts" not in text
+    assert "只有管理员能开" not in text
     assert f"{BASE}/me/accounts/<account_id>" in text
     assert f"{BASE}/mcp/account" in text and "account_rules_update" in text
     assert "subscribe_list" in text and "account_query" in text

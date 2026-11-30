@@ -15,7 +15,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.identity.api.deps import UserDep
+from app.identity.api.deps import AgentIdentityDep, UserDep
 from app.identity.application.users import ListMyAgents
 from app.identity.domain.models import Agent
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
@@ -27,11 +27,12 @@ from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.trading.application.binding import (
     BindAccount,
+    BindAccountPlaybook,
     ListAgentAccounts,
     SetDefaultAccount,
     UnbindAccount,
 )
-from app.trading.application.portfolio import _quote_map
+from app.trading.application.portfolio import _quote_map, effective_playbook_fields
 from app.trading.domain.account_rules import MANDATE_FIELDS, update_account_rules
 
 router = APIRouter(
@@ -136,6 +137,9 @@ def _account_payload(
         "available_cash": float(account.available_cash),
         "archived_at": account.archived_at,
         "archived": account.archived,
+        # 账户主打法 id（NULL = 跟随 agent 主打法）；生效 key/来源由
+        # `effective_playbook_fields` 统一解析（/my/accounts、account_query、绑定入口共用）
+        "playbook_id": account.playbook_id,
         "rules": account.rules.to_payload(),
     }
     if bound_agent_ids is not None:
@@ -255,10 +259,18 @@ async def my_accounts(
                 principal_id, include_archived=include_archived
             ):
                 bindings = await repo.list_bindings_by_account(account.id)
+                fields = await effective_playbook_fields(
+                    repo,
+                    account,
+                    agent_id=bindings[0].agent_id if bindings else None,
+                )
                 items.append(
-                    _account_payload(
-                        account, bound_agent_ids=[b.agent_id for b in bindings]
-                    )
+                    {
+                        **_account_payload(
+                            account, bound_agent_ids=[b.agent_id for b in bindings]
+                        ),
+                        **fields,
+                    }
                 )
     # 在用账户排前面，归档的沉底
     items.sort(key=lambda item: (bool(item["archived"]), item["account_id"]))
@@ -287,6 +299,9 @@ async def my_account_detail(user: UserDep, request: Request, account_id: UUID):
             price = quote.price if quote is not None else position.last_price
             market_value += (position.qty_total * price).quantize(_CENT)
         bindings = await repo.list_bindings_by_account(account.id)
+        playbook = await effective_playbook_fields(
+            repo, account, agent_id=bindings[0].agent_id if bindings else None
+        )
         activity = await repo.count_account_activity(account.id)
     return api_ok(
         {
@@ -295,6 +310,7 @@ async def my_account_detail(user: UserDep, request: Request, account_id: UUID):
                 bound_agent_ids=[b.agent_id for b in bindings],
                 market_value=market_value,
             ),
+            **playbook,
             "activity": activity,
             "position_count": len(positions),
             "gaps": [f"{code}:quote.missing" for code in missing],
@@ -346,6 +362,103 @@ async def update_my_account_rules(
         await repo.commit()
         bindings = await repo.list_bindings_by_account(account_id)
     return api_ok(_account_payload(account, bound_agent_ids=[b.agent_id for b in bindings]))
+
+
+class AccountPlaybookBody(BaseModel):
+    """账户主打法入参：`playbook_id` 与 `clear` 二选一。"""
+
+    model_config = ConfigDict(extra="forbid")
+    playbook_id: int | None = Field(None, ge=1, description="打法 id；与 clear 二选一")
+    clear: bool = Field(False, description="清除账户主打法，回退 agent 主打法")
+
+
+def _playbook_target(body: AccountPlaybookBody) -> int | None:
+    if body.clear and body.playbook_id is not None:
+        raise InvalidArgument(
+            "playbook_id 与 clear 只能给一个", code="playbook.invalid"
+        )
+    if not body.clear and body.playbook_id is None:
+        raise InvalidArgument(
+            "playbook_id 与 clear 必须给一个", code="playbook.invalid"
+        )
+    return None if body.clear else body.playbook_id
+
+
+@router.put("/my/accounts/{account_id}/playbook")
+async def bind_my_account_playbook(
+    user: UserDep, request: Request, account_id: UUID, body: AccountPlaybookBody
+):
+    """owner 给账户绑定/清除主打法。
+
+    owner 不受绑定关系限制（可为未绑定 agent 的账户设置）；账号打法仍必须落在该账户
+    自己的 `allowed_playbooks` 白名单内（空 = 不限），由领域校验兜底。
+    """
+    target = _playbook_target(body)
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        owned = await _owned_account(repo, repo.session, user, account_id)
+        before = owned.playbook_id
+        bindings = await repo.list_bindings_by_account(account_id)
+        account = await BindAccountPlaybook(repo).execute(
+            account_id=account_id, playbook_id=target
+        )
+        fields = await effective_playbook_fields(
+            repo, account, agent_id=bindings[0].agent_id if bindings else None
+        )
+        await audit_record(
+            repo.session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=str(user.user.id),
+                action="account.playbook.bind",
+                subject_type="account",
+                subject_id=str(account_id),
+                result="success",
+                detail={"before": before, "after": account.playbook_id, **fields},
+            ),
+        )
+        await repo.commit()
+    return api_ok({**_account_payload(account), **fields, "changed": before != account.playbook_id})
+
+
+@router.put("/agent/accounts/{account_id}/playbook")
+async def bind_agent_account_playbook(
+    identity: AgentIdentityDep,
+    request: Request,
+    account_id: UUID,
+    body: AccountPlaybookBody,
+):
+    """agent 给自己的**已绑定账户**绑定/清除主打法（未绑定按 404，防枚举）。
+
+    白名单收紧后的存量打法不自动清空：设置时校验，下单时再校验（`risk.mandate.playbook`）。
+    """
+    target = _playbook_target(body)
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        existing = await repo.get_account(account_id)
+        before = existing.playbook_id if existing is not None else None
+        account = await BindAccountPlaybook(repo).execute(
+            account_id=account_id,
+            playbook_id=target,
+            agent_id=identity.agent.id,
+        )
+        fields = await effective_playbook_fields(
+            repo, account, agent_id=identity.agent.id
+        )
+        await audit_record(
+            repo.session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="account.playbook.bind",
+                subject_type="account",
+                subject_id=str(account_id),
+                result="success",
+                detail={"before": before, "after": account.playbook_id, **fields},
+            ),
+        )
+        await repo.commit()
+    return api_ok({**_account_payload(account), **fields, "changed": before != account.playbook_id})
 
 
 # 账户的开通 / 改名 / 归档 / 删除统一在管理后台（`admin_account_routes.py`）。

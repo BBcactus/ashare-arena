@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { AgentBindingList } from "@/lib/account-types";
+import { formatAccountPlaybook } from "@/components/portfolio/account-playbook";
 import {
   outputCounts,
   outputSummary,
@@ -41,6 +42,7 @@ import {
 import { beijingToday } from "@/lib/time";
 import type { MyAgentDetail } from "@/lib/user-auth";
 import { cn } from "@/lib/utils";
+import { useStrategyPlaybooks } from "@/lib/strategy-queries";
 
 /** 概览只需要最近几条；别为了 5 行把 200 轮的 payload 拉回来。 */
 const RECENT_FETCH_SIZE = 20;
@@ -193,6 +195,7 @@ function AccountsCard({
   onOpenSettings: () => void;
 }) {
   const accounts = bindings?.items ?? [];
+  const playbooksQuery = useStrategyPlaybooks();
 
   return (
     <Card>
@@ -218,7 +221,14 @@ function AccountsCard({
           </p>
         ) : (
           <div className="space-y-1">
-            {accounts.map((row) => (
+            {accounts.map((row) => {
+                const playbook = formatAccountPlaybook(
+                  row.playbook_key,
+                  row.playbook_source,
+                  playbooksQuery.data?.fact?.items ?? [],
+                );
+                const playbookText = `${playbook.name}${playbook.sourceLabel ? `（${playbook.sourceLabel}）` : ""}`;
+                return (
               <Link
                 key={row.account_id}
                 to={`/me/accounts/${row.account_id}`}
@@ -234,11 +244,18 @@ function AccountsCard({
                     默认
                   </Badge>
                 ) : null}
+                <span
+                  className="max-w-32 truncate text-[10px] text-muted-foreground"
+                  title={playbook.hint ?? playbookText}
+                >
+                  {playbookText}
+                </span>
                 <span className="shrink-0 tabular-nums text-muted-foreground">
                   ¥{formatAmount(row.equity ?? row.cash)}
                 </span>
               </Link>
-            ))}
+                );
+            })}
           </div>
         )}
 

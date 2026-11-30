@@ -296,6 +296,7 @@ class AgentRepositoryPort(Protocol):
 
         只读投影：`run.id` 用来派生规则唤醒的 batch（`turn-run-{run_id}`），
         唤醒事件载荷里的 `batch_id`（人工指令）优先。没有在跑的轮次就返回 `None`。
+        `turn_index` 是本轮在**同一对话**里的序号（1 起算，失败/超时的轮照样占号）。
         """
         ...
 

@@ -293,9 +293,11 @@ async def place_order(
         # 一个研究角色被 owner 要求下单，正确做法是换角色，而不是让「研究角色」产生成交。
         # 为什么 sell / cancel 放行：本闸门的目标是「不让非交易角色开新仓」，不是
         # 「不让它处理已有持仓」——挡住平仓会造出裸仓，违背风控第一原则。
-        if cmd.agent_id is not None:
+        # 为什么只对 BUY 取闸门（D4）：查不到角色的实现是 fail-closed 抛错，若对卖单
+        # 也取，角色被删的 agent 连平仓都做不到；闸门语义本来就只约束开仓。
+        if cmd.agent_id is not None and side is Side.BUY:
             gate = await repo.agent_role_gate(cmd.agent_id)
-            if gate is not None and side is Side.BUY and not gate.can_open:
+            if gate is not None and not gate.can_open:
                 raise Forbidden(
                     f"角色「{gate.role}」（kind={gate.kind}）未开启交易，不能开仓；"
                     "平仓与撤单不受限",
@@ -433,12 +435,18 @@ async def place_order(
         # 只拦 BUY：卖出永远放行，否则规则收紧会把已有仓位锁成裸仓。
         if side is Side.BUY:
             account_rules = account.rules
-            # 打法只在账户配了白/黑名单时才查（多一次只读查询，普通账户不受影响）
+            # 打法只在账户配了白/黑名单时才查（多一次只读查询，普通账户不受影响）。
+            # 口径（D2）：账户主打法优先，账户没设才回退 agent 主打法——同一 agent
+            # 的不同账户可以各打各的；账户设了但打法行已删时**不**回退（悬空 id
+            # 按取不到 key 处理，白名单非空即 fail-closed）。
             playbook = None
             if cmd.agent_id is not None and (
                 account_rules.allowed_playbooks or account_rules.forbidden
             ):
-                playbook = await repo.agent_playbook_key(cmd.agent_id)
+                if account.playbook_id is not None:
+                    playbook = await repo.playbook_key_by_id(account.playbook_id)
+                else:
+                    playbook = await repo.agent_playbook_key(cmd.agent_id)
             violation = check_account_rules(
                 account_rules, side=side, code=code, playbook=playbook
             )

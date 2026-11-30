@@ -80,7 +80,14 @@ TURN_EVENT_KINDS: frozenset[str] = frozenset(
 TERMINAL_EVENT_KINDS: frozenset[str] = frozenset({"done", "error"})
 
 #: ACP 在 auto 模式下「起不来」的错误码：只降级这一轮，不把对话弄丢。
-ACP_FALLBACK_ERROR_CODES: tuple[str, ...] = ("crash", "auth", "protocol")
+#:
+#: **不含 `auth`**（item 318）：adapter 与它降级到的 CLI 共用同一份凭据/上游，
+#: 认证失败时降级只会把同一个 7 秒错误再演一遍，还让 daemon 多等一轮重试——
+#: 2026-11-30 出口 IP 不在白名单的 50 分钟里，这条降级把 16 个秒败 run 翻了一倍。
+#: 认证/上游故障要按「本轮根本没跑」上报（见 `daemon.unexecuted_upstream_reason`），
+#: 不消耗尝试额度；`crash`（adapter 进程本身起不来）与 `protocol`（协议不兼容）
+#: 是 CLI 可以绕过的实现问题，继续降级。
+ACP_FALLBACK_ERROR_CODES: tuple[str, ...] = ("crash", "protocol")
 #: error_code → 给人看的一句话（进 progress 与日志）。
 ACP_FAILURE_HINTS: dict[str, str] = {
     "crash": "adapter 启动失败",
@@ -138,6 +145,9 @@ class TurnRequest:
     cwd: Path = Path()
     env: Mapping[str, str] | None = None
     timeout: float = 900.0
+    #: 非对话轮的软超时秒数（`None` = 不启用）：到点请求本轮收尾并产出报告，不硬杀。
+    #: 对话轮（origin=human）由 daemon 置 `None`；软失败才回落 `timeout` 的硬超时路径。
+    soft_timeout: float | None = None
     token_limit: int | None = None
     session_id: str = ""
     #: 本轮续用的客户端会话 id：ACP 走 `session/load`，CLI 走 `--resume`。两条传输
@@ -305,6 +315,7 @@ class CliTransport:
             on_block=on_block,
             on_usage=on_usage,
             cancel_check=cancel_check,
+            soft_timeout=request.soft_timeout,
         )
 
 
@@ -384,6 +395,7 @@ class AcpTransport:
             cancel_check=cancel_check,
             local_tools_allowed=request.local_tools_allowed,
             allow_web=request.allow_web,
+            soft_timeout=request.soft_timeout,
         )
 
 

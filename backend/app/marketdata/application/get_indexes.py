@@ -10,13 +10,14 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import date, datetime, timedelta
 
 from app.marketdata.application.get_overseas import _is_stale
 from app.marketdata.domain import index_catalog
-from app.marketdata.domain.trading_days import market_session
+from app.marketdata.domain.models import IndexQuote
+from app.marketdata.domain.trading_days import market_session, next_trading_day
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.result import ToolResult
 from app.shared.kernel.time import now_cn
@@ -24,22 +25,33 @@ from app.shared.kernel.time import now_cn
 logger = logging.getLogger(__name__)
 
 RepoScope = Callable[[], AbstractAsyncContextManager[object]]
+#: `secids -> {secid: IndexQuote}`。容器注入 `EastmoneyAdapter.get_index_quotes`；
+#: 上游不可用时抛异常，由用例降级为「只回日线」。
+LiveQuotes = Callable[[list[str]], Awaitable[dict[str, IndexQuote]]]
 
 GROUPS = index_catalog.GROUPS
 GROUP_LABELS = index_catalog.GROUP_LABELS
 
 _EVIDENCE = (
     "本地库 index_kline / overseas_kline；国内由每日 index 采集写入（15:05 后定格），"
-    "外盘由 overseas 采集写入（每日 06:00 后增量）；涨跌幅 = close/prev_close-1"
+    "外盘由 overseas 采集写入（每日 06:00 后增量）；盘中按各市场自己的交易时段叠加"
+    "东财 ulist.np 实时报价（10s 缓存，报价时间戳须晚于日线才采用）；"
+    "涨跌幅 = close/prev_close-1"
 )
 
 
 class ListIndexes:
     """按分区返回全部指数的最新两根日线（含缺失标记）。"""
 
-    def __init__(self, repo_scope: RepoScope, calendar: object | None = None) -> None:
+    def __init__(
+        self,
+        repo_scope: RepoScope,
+        calendar: object | None = None,
+        live: LiveQuotes | None = None,
+    ) -> None:
         self._repo_scope = repo_scope
         self._calendar = calendar
+        self._live = live
 
     async def execute(self, group: str = "all", *, now: datetime | None = None) -> ToolResult:
         wanted = (group or "all").strip().lower()
@@ -68,8 +80,7 @@ class ListIndexes:
         overseas_index = {row["secid"]: row for row in overseas_bars}
 
         sections: list[dict] = []
-        missing: list[str] = []
-        available = 0
+        built: list[tuple[index_catalog.IndexDef, dict]] = []
         for name in chosen:
             items = []
             for defn in index_catalog.group_defs(name):
@@ -77,17 +88,28 @@ class ListIndexes:
                     item = self._cn_item(defn, cn_index.get(defn.key) or [], moment)
                 else:
                     item = self._overseas_item(defn, overseas_index.get(defn.secid), moment)
-                if item["available"]:
-                    available += 1
-                else:
-                    missing.append(f"{defn.name}({defn.key})")
+                built.append((defn, item))
                 items.append(item)
             sections.append({"group": name, "label": GROUP_LABELS[name], "items": items})
+
+        # 盘中实时只叠加在「此刻应该有、但日线还没落」的行上；want 为空时一次上游都不打。
+        await self._overlay_live(built, moment)
+
+        missing: list[str] = []
+        available = 0
+        for defn, item in built:
+            if item["available"]:
+                available += 1
+            else:
+                missing.append(f"{defn.name}({defn.key})")
 
         gaps: list[str] = []
         if missing:
             gaps.append("本地无日线：" + "、".join(missing) + "（需先跑采集，不是 0）")
-        gaps.append("国内日线盘中为最新一根、15:05 后定格；外盘/期货为上一交易日，06:00 后更新")
+        gaps.append(
+            "国内日线盘中为最新一根、15:05 后定格；港股/外盘/期货在各自交易时段叠加东财实时报价，"
+            "休市时显示最近收盘（日线）；上游无 f124 时退化为按会话判定"
+        )
         session = market_session(moment)
         return ToolResult(
             fact={
@@ -136,6 +158,9 @@ class ListIndexes:
             "source": "db",
             "final": final,
             "stale": self._cn_stale(trade_date, final, now) if trade_date else False,
+            # 交易时段本该有实时价却没拿到时的原因（唤醒 prompt 据此写「实时不可用」）；
+            # 不需要实时（休市/收盘后）与叠加成功都留 None。
+            "live_missing": None,
             "continuous": defn.continuous,
         }
 
@@ -170,8 +195,112 @@ class ListIndexes:
             # 外盘的“收盘”按各市场 CLOSE_AT 判定；数据本身是日线，不存在盘中值。
             "final": bool(trade_date) and index_catalog.is_final(defn, trade_date, now),
             "stale": _is_stale(defn.secid, trade_date, now) if trade_date else False,
+            "live_missing": None,
             "continuous": defn.continuous,
         }
+
+    async def _overlay_live(
+        self, built: list[tuple[index_catalog.IndexDef, dict]], now: datetime
+    ) -> None:
+        """把盘中实时报价叠到「日线还没跟上」的行上；上游失败只 warning，不抛。
+
+        「该打实时却没打成」的原因写在 `item["live_missing"]` 上：唤醒 prompt 要据此
+        明确告诉 agent「这是回落的收盘价，不是此刻的盘中价」，不能让旧值冒充实时。
+        """
+        wanted = [(defn, item) for defn, item in built if self._needs_live(defn, item, now)]
+        if not wanted:
+            return
+        if self._live is None:
+            for _, item in wanted:
+                item["live_missing"] = "实时通道未配置"
+            return
+        secids = list(dict.fromkeys(defn.secid for defn, _ in wanted))
+        try:
+            quotes = await self._live(secids)
+        except Exception as exc:  # noqa: BLE001 - 实时源不可用要回落日线，不能 500
+            logger.warning("指数实时报价获取失败，回落日线：%s", exc)
+            reason = f"实时源不可用（{type(exc).__name__}）"
+            for _, item in wanted:
+                item["live_missing"] = reason
+            return
+        if not isinstance(quotes, dict):
+            quotes = {quote.secid: quote for quote in quotes}
+        for defn, item in wanted:
+            quote = quotes.get(defn.secid)
+            if quote is None:
+                item["live_missing"] = "实时源无该指数报价"
+                continue
+            item["live_missing"] = self._apply_quote(defn, item, quote, now)
+
+    def _needs_live(self, defn: index_catalog.IndexDef, item: dict, now: datetime) -> bool:
+        """这一行此刻是否应该有比本地日线更新的价格。
+
+        两段判断：
+        1. 本地行没定格（当日半截日线 / 自有指数）或压根没数据 → 必打实时；
+        2. 本地行已定格（上一会话收盘）→ 判断该标的**自己的**会话是否正在进行：
+           - A 股用交易日历（本地休市表只排 A 股）：上一个交易日之后的下一个交易日
+             已到来且尚未收盘才打。上周五的行在周一盘中仍 `final=True`，所以
+             「全 final 就整组跳过」会让整张大盘卡停在周五（137 上 v1 的 bug）。
+           - 港股/外盘/期货/汇率用各自的会场（`index_catalog.is_session_open`）：
+             硬套 A 股日历会在周一上午把上周五的美股收盘标成 live，而 A 股日历也
+             判不了美股节假日；节假日由第 3 段的「报价时间戳须晚于日线」兜底。
+        """
+        if not item["available"] or not item["final"]:
+            return True
+        if defn.series != "index_kline":
+            return index_catalog.is_session_open(defn, now)
+        trade_date = _parse_date(item.get("trade_date"))
+        if trade_date is None:
+            return True
+        try:
+            upcoming = next_trading_day(trade_date)
+        except ValueError:  # 休市表异常：宁可不打上游，也不把接口拖挂
+            return False
+        if upcoming > now.date():
+            return False
+        close = index_catalog.close_moment(defn, upcoming)
+        return close is not None and now < close
+
+    def _apply_quote(
+        self, defn: index_catalog.IndexDef, item: dict, quote: IndexQuote, now: datetime
+    ) -> str | None:
+        """叠加一条实时报价；**没叠上时返回原因**（`None` = 已采用）。"""
+        price = _float(quote.price)
+        if price is None:
+            return "实时源无有效价格"  # 停牌/无报价：保留日线值，绝不拿 0 顶上
+        if not _is_newer_than_bar(defn, quote, item, now):
+            # 上游缓存/延迟/节假日：报价不比库里那根日线新，标 live 就是假实时。
+            return "实时报价未更新（仍是上一次收盘）"
+        prev_close = _float(quote.prev_close)
+        if prev_close is None:
+            prev_close = item.get("prev_close")
+        change_pct = _float(quote.change_pct)
+        item["available"] = True
+        item["price"] = price
+        item["close"] = price
+        item["prev_close"] = prev_close
+        if quote.high is not None:
+            item["high"] = _float(quote.high)
+        if quote.low is not None:
+            item["low"] = _float(quote.low)
+        # 开盘价必须跟实时报价一起换：库里那根日线是**上一交易日**的，只叠 price/high/low
+        # 而漏了 open，就会出现「open 是上周五、high/low 是今天」的越界
+        # （2026-11-30 现场：sh open=3482.38 < 今日 low=3592.51，物理不可能）。
+        # quote.open 为 None（上游缺口/校验越界）时置 None —— 宁可缺口，也不拿上一交易日的
+        # open 冒充今日开盘价。
+        item["open"] = _float(quote.open)
+        item["change"] = _round(price - prev_close) if prev_close is not None else None
+        item["change_pct"] = change_pct if change_pct is not None else _pct(price, prev_close)
+        item["as_of"] = _iso(quote.as_of)
+        if quote.as_of is not None:
+            # 交易日必须跟报价时点一致：周一 10:00 的 A 股报价要算周一，不能留在
+            # 库里那根周五的 trade_date；美股按纽约日期取，不能按北京日期推到「次日」。
+            item["trade_date"] = index_catalog.session_trade_date(defn, quote.as_of).isoformat()
+        item["ingested_at"] = _iso(quote.ingested_at)
+        item["source"] = "live"
+        item["final"] = False
+        item["stale"] = False
+        return None
 
     def _cn_stale(self, latest: date | None, final: bool, now: datetime) -> bool:
         """落后「最近一个已收盘交易日」就算过期（交易日历优先，缺日历退回工作日推算）。"""
@@ -201,6 +330,61 @@ def _previous_weekday(day: date) -> date:
     while day.weekday() >= 5:
         day -= timedelta(days=1)
     return day
+
+
+def _is_newer_than_bar(
+    defn: index_catalog.IndexDef, quote: IndexQuote, item: dict, now: datetime
+) -> bool:
+    """报价是否比库里那根日线新，且属于「当前这个交易会话」。
+
+    日线已定格时，它代表的时点就是 `item["as_of"]`（收盘时刻）；报价自带 `f124`
+    时间戳，只有晚于它才算「新的盘中价」。上游缓存、延迟、节假日休市都会让
+    `f124` 停在上一次收盘，这时必须回落日线，不能标 live。
+
+    第二道闸是会话日一致：上游冻结在收盘后几分钟（报价比日线新、但仍是上一
+    会话）时，只比时间戳会把它标成今天的盘中价；要求报价与此刻归属于同一
+    交易日（按标的所在时区折算，见 `session_trade_date`）才能拦住。
+
+    例外：日线未定格（当日半截日线）或不带报价时间（`f124` 缺失，`as_of`
+    退化为采集时刻）——前者本来就该被盘中值覆盖，后者无从证明新鲜度，按会话
+    判定已经打过上游，直接采用（退化行为见 docs/design/market-indexes.md）。
+    """
+    if not item.get("final"):
+        return True
+    bar_moment = _parse_moment(item.get("as_of"))
+    if bar_moment is None or quote.as_of is None:
+        return True
+    if quote.as_of <= bar_moment:
+        return False
+    return index_catalog.session_trade_date(defn, quote.as_of) >= index_catalog.session_trade_date(
+        defn, now
+    )
+
+
+def _parse_moment(value: object) -> datetime | None:
+    """`as_of` 是带时区的 ISO 串（`_moment_iso` 产出），也容忍 datetime。"""
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_date(value: object) -> date | None:
+    """`trade_date` 可能是 date / datetime / ISO 字符串（live 行与库行不同）。"""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value[:10])
+        except ValueError:
+            return None
+    return None
 
 
 def _float(value: object) -> float | None:

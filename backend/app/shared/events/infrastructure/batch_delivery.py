@@ -87,7 +87,8 @@ async def freeze_members(session: AsyncSession, wake_id: int, now: datetime) -> 
                 Event.origin.in_(("scheduler", "rule")),
                 func.split_part(Event.type, ".", 1).in_(("market", "trading", "risk")),
             )
-            .order_by(WakeQueue.priority, WakeQueue.created_at, WakeQueue.id)
+            # 队列刻度越大越急（`domain/priority.py`）：先合并最急的那些候选
+            .order_by(WakeQueue.priority.desc(), WakeQueue.created_at, WakeQueue.id)
             .limit(64)
             .with_for_update(of=WakeQueue)
         )

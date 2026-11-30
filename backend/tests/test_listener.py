@@ -220,6 +220,34 @@ def _collect(sink: list[str]):
     return on_line
 
 
+async def test_cancelled_run_cli_kills_child_process(tmp_path: Path) -> None:
+    """任务被取消（Ctrl+C / 关闭控制台）时子进程必须一起死：否则它继续跑、管道不关。"""
+    import asyncio
+
+    marker = tmp_path / "child-was-still-alive.txt"
+    preset = CliPreset(
+        name="py",
+        command=(
+            sys.executable,
+            "-c",
+            "import sys, time; time.sleep(1.5); open(sys.argv[1], 'w').write('alive')",
+            str(marker),
+        ),
+    )
+
+    task = asyncio.create_task(
+        run_cli_streaming(preset, "hi", cwd=tmp_path, timeout=60)
+    )
+    await asyncio.sleep(0.5)  # 等子进程真的起来
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=20)
+
+    # 子进程本该睡 1.5s 后写标记；被杀掉就不会写（等它原本该写的时间点）
+    await asyncio.sleep(2.0)
+    assert not marker.exists()
+
+
 async def test_run_cli_missing_command_is_not_fatal(tmp_path: Path) -> None:
     preset = CliPreset(name="nope", command=("definitely-not-a-cli-xyz",))
 
@@ -457,7 +485,7 @@ async def test_run_session_uses_turn_events_when_batch_present(
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None, token_limit=None, on_usage=None,
+        cancel_check=None, token_limit=None, on_usage=None, soft_timeout=None,
     ):
         if on_line is not None:
             await on_line("PO")
@@ -661,6 +689,8 @@ async def _run_acp_turn(
     wake_result: str | None = None,
     batch_fact: dict | None = None,
     origin: str = "rule",
+    run_result=None,
+    capture_done: dict | None = None,
 ):
     """跑一轮 ACP：按需先流正文，再调 `wake_done`，返回 (outcome, client)。
 
@@ -698,7 +728,7 @@ async def _run_acp_turn(
             await kwargs["on_tool_result"](
                 {"call_id": "c9", "status": "ok", "content": wake_result}
             )
-        return RunResult(
+        return run_result or RunResult(
             exit_code=0,
             stdout="",
             stderr="",
@@ -723,7 +753,13 @@ async def _run_acp_turn(
         return (_ctx(origin=origin, event_payload=payload, event_receipts=batch_fact is not None),
                 EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
 
-    if batch_fact is not None:
+    if capture_done is not None:
+        async def record(**params):
+            capture_done.update(params)
+            return {"run_closed": True, "untried": True, "requeued": True,
+                    "outcome": "blocked", "reason": params.get("summary", "")}
+        monkeypatch.setattr(client, "done", record)
+    elif batch_fact is not None:
         async def finish(**params):
             assert params["run_id"] == 49
             return batch_fact
@@ -750,6 +786,112 @@ async def test_batch_turn_only_emits_server_receipt(tmp_path, monkeypatch, serve
     assert outcome.outcome == server_outcome
     assert "delta" not in client.kinds()
     assert [e["payload"]["text"] for _, e in client.batches if e["kind"] == "done"] == [summary]
+
+
+@pytest.mark.parametrize(
+    ("result_kwargs", "streamed", "expected"),
+    [
+        # 上游认证失败 + 零输出 + 零 token：模型一次都没调（item 318）
+        ({"exit_code": 127, "stderr": "Authentication required", "error_code": "auth"},
+         [], "认证失败"),
+        ({"exit_code": 1, "stderr": "adapter 崩了", "error_code": "crash"},
+         [], "adapter 启动失败"),
+        # 命令找不到 / 起不来（WinError）
+        ({"exit_code": 127,
+          "stderr": "命令不存在：claude（[WinError 2] 系统找不到指定的文件。）"},
+         [], "WinError 2"),
+        # 真跑过再失败：有输出，仍算 agent 违约
+        ({"exit_code": 1, "stderr": "Authentication required", "error_code": "auth"},
+         ["半句正文"], ""),
+        ({"exit_code": 1, "stderr": "普通失败"}, [], ""),
+    ],
+)
+def test_unexecuted_upstream_reason_marks_never_ran(
+    result_kwargs, streamed, expected
+) -> None:
+    from app.agent.listener.daemon import unexecuted_upstream_reason
+    from app.agent.listener.runner import RunResult
+
+    reason = unexecuted_upstream_reason(
+        RunResult(stdout="", duration_s=0.1, **result_kwargs), streamed
+    )
+    if expected:
+        assert expected in reason
+    else:
+        assert reason == ""
+
+
+def test_unexecuted_upstream_reason_ignores_auth_with_token_usage() -> None:
+    """认证失败但已有 token：真跑过（跑到一半 401），不能当「没跑」。"""
+    from app.agent.listener.daemon import unexecuted_upstream_reason
+    from app.agent.listener.runner import RunResult
+    from app.agent.listener.usage import TokenUsage
+
+    result = RunResult(
+        exit_code=1, stdout="", stderr="Authentication required", duration_s=0.1,
+        error_code="auth", token_usage=TokenUsage(input=12, measured=True),
+    )
+
+    assert unexecuted_upstream_reason(result, []) == ""
+
+
+async def test_auth_failure_without_output_reports_unexecuted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """上游 auth 失败、零 token、无流式输出：不带 run_id 收尾，本轮不算尝试。"""
+    from app.agent.listener.runner import RunResult
+
+    captured: dict = {}
+    outcome, client = await _run_acp_turn(
+        tmp_path, monkeypatch, text="", wake_args=None,
+        batch_fact={},
+        run_result=RunResult(
+            exit_code=127, stdout="", stderr="Authentication required",
+            duration_s=0.2, error_code="auth",
+        ),
+        capture_done=captured,
+    )
+
+    assert outcome.outcome == "blocked"
+    assert "run_id" not in captured
+    assert captured["attempt_executed"] is False
+    assert "Authentication required" in captured["summary"]
+    assert "本轮未执行" in captured["summary"]
+    assert "error" in client.kinds()
+
+
+async def test_missing_command_reports_unexecuted(tmp_path: Path, monkeypatch) -> None:
+    from app.agent.listener.runner import RunResult
+
+    captured: dict = {}
+    outcome, _ = await _run_acp_turn(
+        tmp_path, monkeypatch, text="", wake_args=None,
+        batch_fact={},
+        run_result=RunResult(
+            exit_code=127, stdout="",
+            stderr="命令不存在：claude（[WinError 2] 系统找不到指定的文件。）",
+            duration_s=0.0,
+        ),
+        capture_done=captured,
+    )
+
+    assert outcome.outcome == "blocked"
+    assert "run_id" not in captured and captured["attempt_executed"] is False
+    assert "WinError 2" in captured["summary"]
+
+
+async def test_run_without_receipts_still_finishes_attempt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """回归：跑了但没交回执仍带 run_id 收尾（服务端据此扣尝试额度）。"""
+    outcome, _ = await _run_acp_turn(
+        tmp_path, monkeypatch, text="跑过了",
+        wake_args={"outcome": "noop"},
+        batch_fact={"run_closed": False, "pending_event_ids": ["evt-1"]},
+    )
+
+    # `finish` 里已断言 run_id == 49；这里再确认非「未执行」收尾
+    assert outcome.outcome == "partial"
 
 
 async def test_run_session_silences_declared_noop_without_text(
@@ -991,7 +1133,7 @@ def _patch_cli_run(monkeypatch, *, text: str = "PONG") -> None:
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None, token_limit=None, on_usage=None,
+        cancel_check=None, token_limit=None, on_usage=None, soft_timeout=None,
     ):
         if on_line is not None:
             await on_line(text)
@@ -1162,7 +1304,7 @@ async def test_run_session_rejects_raw_stream_json_instead_of_done(
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None, token_limit=None, on_usage=None,
+        cancel_check=None, token_limit=None, on_usage=None, soft_timeout=None,
     ):
         # parser 一个 delta 都没有（system 行返回 [])，stdout 里全是 stream-json
         return RunResult(
@@ -1222,7 +1364,7 @@ async def test_run_session_reports_token_usage_to_done(
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None, token_limit=None, on_usage=None,
+        cancel_check=None, token_limit=None, on_usage=None, soft_timeout=None,
     ):
         return RunResult(
             exit_code=0,
@@ -1279,7 +1421,7 @@ async def test_run_session_reports_cutoff_usage_as_blocked(
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None, token_limit=None, on_usage=None,
+        cancel_check=None, token_limit=None, on_usage=None, soft_timeout=None,
     ):
         return RunResult(
             exit_code=1,
@@ -1325,7 +1467,7 @@ async def test_run_session_falls_back_to_legacy_without_batch(
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None, token_limit=None, on_usage=None,
+        cancel_check=None, token_limit=None, on_usage=None, soft_timeout=None,
     ):
         return RunResult(exit_code=0, stdout="旧路径", stderr="", duration_s=0.1, timed_out=False)
 
@@ -1364,7 +1506,7 @@ def _patch_failed_cli_run(monkeypatch, *, stdout: str = _AUTH_403_OUTPUT) -> Non
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None, token_limit=None, on_usage=None,
+        cancel_check=None, token_limit=None, on_usage=None, soft_timeout=None,
     ):
         return RunResult(
             exit_code=1, stdout=stdout, stderr="", duration_s=0.3,
@@ -1838,7 +1980,7 @@ async def test_run_session_resumes_cli_session(tmp_path: Path, monkeypatch) -> N
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None, token_limit=None, on_usage=None,
+        cancel_check=None, token_limit=None, on_usage=None, soft_timeout=None,
     ):
         seen["command"] = command
         seen["prompt"] = prompt
@@ -1894,7 +2036,7 @@ async def test_run_session_retries_full_prompt_when_resume_fails(
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None, token_limit=None, on_usage=None,
+        cancel_check=None, token_limit=None, on_usage=None, soft_timeout=None,
     ):
         prompts.append(prompt)
         commands.append(command)
@@ -1954,7 +2096,7 @@ async def test_run_session_cancel_writes_error_without_retry(
     async def fake_run(
         preset, prompt, *, cwd, env=None, timeout=0, command=None, on_line=None,
         on_progress=None, on_session=None, on_thinking=None, on_block=None,
-        cancel_check=None, token_limit=None, on_usage=None,
+        cancel_check=None, token_limit=None, on_usage=None, soft_timeout=None,
     ):
         assert cancel_check is not None  # 有 batch 就必须能中断
         commands.append(command)
@@ -2111,3 +2253,135 @@ async def test_named_listener_checks_credential_before_opening_workspace(tmp_pat
     with pytest.raises(ValueError, match="apikey"):
         await listener.run()
     assert list(tmp_path.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 非对话轮软超时（owner 2026-11-30）：到点先请求收尾，不硬杀；human 轮不受影响；
+# 软收尾失败（CLI 不响应）才回落既有硬超时。三条用例按任务要求各守一个分界。
+# ---------------------------------------------------------------------------
+
+
+async def test_non_chat_soft_timeout_wraps_up_as_partial(tmp_path: Path, monkeypatch) -> None:
+    """非对话轮到软超时：按 partial 收尾落库，摘要点明「软超时」，不续跑。"""
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+
+    async def fake_run(preset, prompt, *, cwd, env=None, timeout=0, command=None,
+                       on_line=None, on_progress=None, on_session=None, on_thinking=None,
+                       on_block=None, cancel_check=None, token_limit=None, on_usage=None,
+                       soft_timeout=None):
+        # 软超时到点：本轮已产出内容，按 soft_timed_out 收尾（不是 timed_out 硬杀）
+        return RunResult(
+            exit_code=0, stdout="已跑完上半段，下半段没跑", stderr="",
+            duration_s=300.5, timed_out=False, soft_timed_out=True,
+            first_output_s=0.2, session_id="sid-soft",
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(agent_id=AGENT_7, cli="echo", workdir=tmp_path)
+    )
+    client = FakeTurnClient()
+    listener.client = client
+
+    async def fake_context(item):
+        # origin 非 human（行情/定时/规则轮）
+        return (_ctx(origin="market:limit_up"), EventDelta(window=3, new=3, since_last_wake=True), _REBUILD_KEY)
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+
+    outcome = await listener._run_session(
+        {"session_id": "wake:soft1", "run_id": 1, "agent_id": AGENT_7, "event_payload": {}}
+    )
+
+    assert outcome is not None
+    assert outcome.outcome == "partial"  # 软超时 = 跑了一部分，不是 acted 也不是 blocked
+    assert client.done_outcome == "partial"
+    assert "软超时" in client.done_summary
+    assert "已跑完上半段" in client.done_summary  # 产出的内容照常带进摘要
+    # 软超时不续跑：resumes_used 仍为 0，不会再唤起 fake_run
+    assert "续跑 0 次" in client.done_summary
+
+
+async def test_human_round_ignores_soft_timeout(tmp_path: Path, monkeypatch) -> None:
+    """对话轮（origin=human）不受软超时影响：不给 fake_run 传 soft_timeout，正常 acted。"""
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+
+    seen: dict[str, object] = {}
+
+    async def fake_run(preset, prompt, *, cwd, env=None, timeout=0, command=None,
+                       on_line=None, on_progress=None, on_session=None, on_thinking=None,
+                       on_block=None, cancel_check=None, token_limit=None, on_usage=None,
+                       soft_timeout=None):
+        seen["soft_timeout"] = soft_timeout
+        return RunResult(
+            exit_code=0, stdout="对话跑完了", stderr="", duration_s=12.0,
+            timed_out=False, first_output_s=0.1, session_id="sid-human",
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(agent_id=AGENT_7, cli="echo", workdir=tmp_path)
+    )
+    client = FakeTurnClient()
+    listener.client = client
+
+    async def fake_context(item):
+        return (_ctx(origin="human:chat"), EventDelta(window=1, new=1, since_last_wake=True), _REBUILD_KEY)
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+
+    outcome = await listener._run_session(
+        {"session_id": "chat:1", "run_id": 2, "agent_id": AGENT_7, "event_payload": {}}
+    )
+
+    assert seen["soft_timeout"] is None  # human 轮根本不带软超时
+    assert outcome is not None and outcome.outcome == "acted"
+    assert client.done_outcome == "acted"
+    assert "软超时" not in client.done_summary
+
+
+async def test_soft_timeout_wrapup_failure_falls_back_to_hard_timeout(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """软收尾失败（CLI 不响应）：回落既有硬超时路径——timed_out 硬杀，仍记 partial。"""
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+
+    async def fake_run(preset, prompt, *, cwd, env=None, timeout=0, command=None,
+                       on_line=None, on_progress=None, on_session=None, on_thinking=None,
+                       on_block=None, cancel_check=None, token_limit=None, on_usage=None,
+                       soft_timeout=None):
+        # 软收尾请求发出后 CLI 10s 内没退出 → 硬杀：soft_timed_out 与 timed_out 同时置位
+        return RunResult(
+            exit_code=-9, stdout="", stderr="", duration_s=310.0,
+            timed_out=True, soft_timed_out=True, soft_wrapup_failed=True,
+            first_output_s=0.1, session_id="",
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(agent_id=AGENT_7, cli="echo", workdir=tmp_path)
+    )
+    client = FakeTurnClient()
+    listener.client = client
+
+    async def fake_context(item):
+        return (_ctx(origin="system:schedule"), EventDelta(window=6, new=6, since_last_wake=True), _REBUILD_KEY)
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+
+    outcome = await listener._run_session(
+        {"session_id": "wake:soft3", "run_id": 3, "agent_id": AGENT_7, "event_payload": {}}
+    )
+
+    assert outcome is not None
+    assert outcome.outcome == "partial"  # 硬超时路径：仍是 partial
+    assert client.done_outcome == "partial"
+    # 走的是既有硬超时文案（「跑到 <run_timeout>s 超时」），不是软收尾文案
+    assert "跑到 900s 超时" in client.done_summary
+    assert "软超时" not in client.done_summary

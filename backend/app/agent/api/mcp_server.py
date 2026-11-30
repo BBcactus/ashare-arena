@@ -202,7 +202,7 @@ CODE_HINT: dict[str, str] = {
     # item 111 / S2：角色没开交易。换角色比改参数有用——重试同一单一定还是这个码。
     "role.trading_disabled": "你的角色不是交易角色，不能开仓；平仓/撤单不受限。"
     "需要交易请让 owner 换一个交易类角色，不要重试。",
-    "account.not_bound": "让 owner 在 /admin/accounts 绑定可用账户；不要重试下单",
+    "account.not_bound": "让 owner 在 /me/accounts 绑定可用账户（用户自助，不需要管理员）；不要重试下单",
     "account.archived": "账户已归档；让 owner 恢复或换一个绑定账户",
     "account.not_found": "账户不存在或不属于你；让 owner 核对绑定",
     "account.busy": "账户正被撮合锁定，等 3–5 秒再查",
@@ -426,6 +426,36 @@ async def account_query(
         if account_id is None:
             return await _request("GET", "/api/v1/portfolio/accounts")
         return await _request("GET", "/api/v1/portfolio/account", params=_account_params(account_id))
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="给**已绑定账户**设置/清除自己的主打法（账户级打法，D2）。"
+    "何时用：同一个 agent 管多个账户、想让不同账户打不同套路时；只想用一个打法就别调，"
+    "不设的账户默认跟随 agent 主打法。"
+    "参数：account_id 必填（先用 account_query 看绑定户）；playbook_id 与 clear 二选一——"
+    "playbook_id 传打法 id（playbook_list 可查），clear=true 清除并回退 agent 主打法。"
+    "权限：只能改自己绑定的账户；打法必须在该账户 allowed_playbooks 白名单内（空=不限）。"
+    "返回：fact 带 playbook_id/playbook_key/playbook_source（account=账户自设 / "
+    "agent_fallback=跟随 agent）与 changed。"
+    "失败：account.not_found=没绑过该户；risk.mandate.playbook=打法不在该账户白名单，"
+    "别换着 id 重试，先看 account_query 的 rules.allowed_playbooks，或让 owner 放宽白名单。"
+)
+async def account_playbook_bind(
+    account_id: Annotated[UUID, Field(description="账户 id；必须是你已绑定的账户")],
+    playbook_id: Annotated[
+        int | None, Field(ge=1, description="打法 id；与 clear 二选一")
+    ] = None,
+    clear: Annotated[
+        bool, Field(description="清除账户主打法，回退 agent 主打法；与 playbook_id 二选一")
+    ] = False,
+) -> dict[str, Any]:
+    try:
+        payload = {"clear": True} if clear else {"playbook_id": playbook_id}
+        return await _request(
+            "PUT", f"/api/v1/agent/accounts/{account_id}/playbook", json=payload
+        )
     except ArenaError as exc:
         return _gap(exc)
 
@@ -2202,7 +2232,7 @@ async def contest_leaderboard(
         return _gap(exc)
 
 
-# --------------------------------------------------------------------- 策略 10
+# --------------------------------------------------------------------- 策略 11
 
 
 @server.tool(
@@ -2443,6 +2473,36 @@ async def role_share(
 ) -> dict[str, Any]:
     try:
         return await _request("PUT", f"/api/v1/strategy/roles/{name}/share", json={"shared": shared})
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="申请更换配置（本期只支持换角色）：提交后由 owner 批准，批准前你的角色不变。"
+    "何时用：你觉得当前角色不适配（例如研究角色想开仓）时——不要自己改角色，agent 改不了授权。"
+    "参数：kind 本期只接受 role；target 是角色名（先 role_list 看可选）；"
+    "reason 必填（至少 4 字，owner 靠它决定批不批）。"
+    "返回：fact.id/status=pending/current/requested/reason/requested_at；"
+    "重复申请同一个 target 返回原单（created=false）。"
+    "失败：agent.config_request.pending 表示已有一条待批（等 owner，别换着名字刷）；"
+    "agent.config_request.role_not_found 角色名不存在；agent.config_request.same_role "
+    "已经是这个角色；agent.config_request.no_owner 没有归属用户，找平台绑定。"
+)
+async def agent_config_request(
+    kind: Annotated[str, Field(description="本期只接受 role", max_length=20)] = "role",
+    target: Annotated[
+        str, Field(min_length=1, max_length=64, description="要换成的角色名")
+    ] = "",
+    reason: Annotated[
+        str, Field(min_length=4, max_length=500, description="为什么需要换（owner 据此审批）")
+    ] = "",
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "POST",
+            "/api/v1/agent/config-requests",
+            json={"kind": kind, "target": target, "reason": reason},
+        )
     except ArenaError as exc:
         return _gap(exc)
 

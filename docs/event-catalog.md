@@ -17,7 +17,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 
 - **登记与产生**。发布接口校验类型。下表有 3 类已登记、在仓库内未找到自动发布调用的行情事件，已逐行标出。通用 `POST /api/v1/events` 可显式发布已登记类型。管理端 `POST /api/v1/admin/events/publish` 也可人工发布，记 `origin=admin:{actor_id}`，只接受 P0/P1，缺省取 P0。
 - **事实与来源**。`type` 命名为 `领域.动作`。`subject_type/subject_id` 标识业务主体，`as_of` 是事实时点，`created_at` 是入库时点，`trace_id` 用于串联日志。订阅页展示的来源分类取自 `EVENT_ORIGINS`，事件行的 `origin` 取自生产调用，例如采集资讯的分类为 `scheduler`，实际行写 `rule`。
-- **去重与级别**。`event.dedupe_key` 全局唯一，首次发布才会匹配订阅。通用发布缺键时生成带 UUID 的键，多次调用会形成多条事实。下表的 P0/P1/P2 是缺省严重度，实际投递取事件行的值。入队优先级取 `min(policy.priority, severity)`，`run_after` 决定何时可认领。P0 可绕过发布时的静默、日预算和冷却，仍须通过订阅与受众匹配。
+- **去重与级别**。`event.dedupe_key` 全局唯一，首次发布才会匹配订阅。通用发布缺键时生成带 UUID 的键，多次调用会形成多条事实。下表的 P0/P1/P2 是缺省严重度，实际投递取事件行的值。入队优先级是**队列刻度** `2 - min(policy.priority, severity)`（越大越急，见 [priority.py](../backend/app/shared/events/domain/priority.py)），`human.directive` 固定最高档 2，`run_after` 决定何时可认领。P0 可绕过发布时的静默、日预算和冷却，仍须通过订阅与受众匹配。
 - **表中受众**。「订阅者」表示候选策略中匹配 `on` 和 `where` 的 Agent。「定向」还要求 `target_agent_id` 匹配或 `agent.*` 的 `payload.agent_id` 匹配。「账户」指 `trading.*`、`risk.*` 经已装配的 `SqlAccountAudience` 只保留仍绑定该账户的 active Agent。缺少可解析的 `account_id` 或未装配该查询时，仍按其余匹配条件投递；查到空集合时无人入队。`origin=agent:{id}` 在事件入库后 60 秒内触发同 Agent 的回灌保护。
 - **显示名**。表中中文名对应 `EVENT_LABELS`。修改时同步[后端目录](../backend/app/shared/events/domain/catalog.py)和[前端目录](../frontend/src/lib/event-catalog.ts)。
 
@@ -71,7 +71,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 
 归档先撤销绑定再发布 `kind=account_archived`；此时账户查询通常返回空集，事实仍保留。金额字符串以分为精度，`amount` 可为 null。[归档顺序](../backend/app/trading/application/binding.py) · [资金事件构造](../backend/app/shared/events/domain/capital_changed.py)
 
-### agent（9 类）
+### agent（10 类）
 
 | type | 中文名 | 级别 | 生产者与触发条件 | payload 主要字段 | 唤醒候选 | dedupe_key |
 |---|---|---|---|---|---|---|
@@ -80,12 +80,13 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | `agent.deleted` | Agent 已删除 | P0 | `DeleteAgent` 依历史情况执行软删或硬删，先发布事件，再清理运行数据 | `agent_id, name, engine, target_agent_id, mode` | 目标 Agent 的队列随删除清理，保留事件供审计 | `agent.deleted:{agent}` |
 | `agent.status_changed` | Agent 启停 | P1 | `SetAgentStatus` 暂停或恢复 | `agent_id, from, to, target_agent_id` | 目标 Agent，暂停会影响后续认领 | `agent.status_changed:{agent}:{as_of}` |
 | `agent.config_changed` | Agent 配置变更 | P2 | 配置白名单字段有差异。Owner 改档案走 `repo.emit`；订阅修改、盯盘数量修改、后台 mandate/能力修改走 `store.append` | `agent_id, target_agent_id, changed, rebuild_required, summary, by, at` | `emit` 路径可唤醒目标 Agent；直接 `append` 的路径只入事件表 | `agentcfg:{agent}:{ts_ms}` |
+| `agent.config_requested` | 配置申请待批 | P1 | `CreateAgentConfigRequest` 收到 agent 换角色申请，落一条 `agent_config_request` 待批行后发布；owner 在「我的 Agent」批准（改角色）或拒绝（带理由） | `request_id, agent_id, agent_name, kind, current, requested, reason, requested_at` | 目标 Agent（带 `agent_id` 收敛；不默认订阅，申请是被 owner 处理的，不是给 agent 自己的信号） | `agent-config-request:{request_id}` |
 | `agent.self_trigger` | 自建触发 | P2 | `CreateSelfTrigger` 收到自建请求，每 Agent 每日最多 3 条 | 调用方的 payload 加 `reason` | 自建时未自动补 `agent_id` 或 `target_agent_id`；按实际 payload 匹配并抑制刚发布的自身回灌 | `agent.self_trigger:{agent}:{uuid}` |
 | `agent.task_assigned` | 收到任务 | P2 | `AssignTask` 成功派单 | `agent_id, target_agent_id, task_id, from_agent_id, title, depth, deadline` | 接单 Agent，默认订阅 | `task-assigned:{task_id}` |
 | `agent.task_status` | 任务回执 | P2 | 接单方接受、拒绝或完成任务时发送状态回执 | `agent_id, target_agent_id, task_id, status, by_agent_id` | 发起方 Agent，默认未订阅 | `task-status:{task_id}:{status}` |
 | `agent.proactive_glance` | 主动看盘 | P2 | `ProactiveGlance` 在交易日 09:50–11:20、13:00–14:50 对 active Agent 抽签（右端不含）。默认每 60 秒一拍、均值 90 分钟，间隔 ≥ 30 分钟，当日最多 3 条，有待处理唤醒即跳过 | `agent_id, target_agent_id, kind, reason, as_of, daily_used, daily_cap, mean_interval_minutes` | 目标 Agent，默认订阅 | `proactive_glance:{agent}:{yyyyMMddTHHmmss}` |
 
-生命周期操作的 `origin` 为 `user:{owner_user_id}`，缺 owner 时为 `owner`。议程和主动看盘写 `scheduler`，自建/派单/回执写 `agent:{发起动作的 Agent}`。`agent.config_changed` 是必订类型，`subscribe_update` 删除全部覆盖它的 pattern 触发必订校验错误。Listener 按 `rebuild_key` 决定会话复用，`rebuild_required` 记录本次变更属性。[生命周期与档案](../backend/app/identity/application/agents.py) · [订阅写入](../backend/app/shared/events/application/subscription.py) · [盯盘写入](../backend/app/agent/application/watchlist.py) · [后台配置](../backend/app/agent/application/admin_agent_ops.py) · [议程与自建](../backend/app/agent/application/wake.py) · [任务](../backend/app/agent/application/tasks.py) · [主动看盘](../backend/app/identity/application/proactive_glance.py)
+生命周期操作的 `origin` 为 `user:{owner_user_id}`，缺 owner 时为 `owner`。议程和主动看盘写 `scheduler`，自建/派单/回执/配置申请写 `agent:{发起动作的 Agent}`。`agent.config_changed` 是必订类型，`subscribe_update` 删除全部覆盖它的 pattern 触发必订校验错误。Listener 按 `rebuild_key` 决定会话复用，`rebuild_required` 记录本次变更属性。[生命周期与档案](../backend/app/identity/application/agents.py) · [订阅写入](../backend/app/shared/events/application/subscription.py) · [盯盘写入](../backend/app/agent/application/watchlist.py) · [后台配置](../backend/app/agent/application/admin_agent_ops.py) · [议程与自建](../backend/app/agent/application/wake.py) · [任务](../backend/app/agent/application/tasks.py) · [主动看盘](../backend/app/identity/application/proactive_glance.py) · [配置申请](../backend/app/identity/application/config_requests.py)
 
 在已声明订阅的任务接收者连续收到多条任务时，队列可合并同类型 P2，`task_id` 对应的任务仍逐条保留。收到回执后可用 `task_list` 查看拒绝原因和交付结果。配置变更与资金变更分别由 listener 的 `config_delta` 和 `capital_delta` 呈现。[提示词构造](../backend/app/agent/listener/prompt.py)
 

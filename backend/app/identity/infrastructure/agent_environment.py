@@ -67,6 +67,7 @@ _ACCOUNTS = table(
     column("allowed_boards", JSONB),
     column("allowed_playbooks", JSONB),
     column("forbidden", JSONB),
+    column("playbook_id"),
 )
 _ACCOUNT_BINDINGS = table(
     "agent_account_binding",
@@ -77,7 +78,10 @@ _ACCOUNT_BINDINGS = table(
     column("id"),
     column("revoked_at"),
 )
-_PLAYBOOKS = table("playbook", column("key"), column("name"), column("template", JSONB))
+_PLAYBOOKS = table(
+    "playbook", column("id"), column("key"), column("name"), column("template", JSONB)
+)
+_AGENTS = table("agent", column("id"), column("playbook_id"))
 _USER_ACCOUNTS = table("user_account", column("id"), column("principal_id"), column("display_name"))
 _POOLS = table(
     "user_capital", column("principal_id"), column("total_capital"), column("available_capital")
@@ -127,6 +131,11 @@ async def _owner(session: AsyncSession, *, owner_user_id: UUID | None, gaps: lis
 
 
 async def _accounts(session: AsyncSession, *, agent_id: UUID) -> list[dict]:
+    agent_playbook_id = (
+        await session.execute(
+            select(_AGENTS.c.playbook_id).where(_AGENTS.c.id == agent_id)
+        )
+    ).scalar_one_or_none()
     rows = (
         await session.execute(
             select(
@@ -140,6 +149,7 @@ async def _accounts(session: AsyncSession, *, agent_id: UUID) -> list[dict]:
                 _ACCOUNTS.c.allowed_boards,
                 _ACCOUNTS.c.allowed_playbooks,
                 _ACCOUNTS.c.forbidden,
+                _ACCOUNTS.c.playbook_id,
                 _ACCOUNT_BINDINGS.c.is_default,
             )
             .select_from(
@@ -161,15 +171,25 @@ async def _accounts(session: AsyncSession, *, agent_id: UUID) -> list[dict]:
     ).all()
     accounts = []
     keys: set[str] = set()
+    playbook_ids: set[int] = set()
     for row in rows:
         allowed = [str(key) for key in (row.allowed_playbooks or []) if str(key).strip()]
         keys.update(allowed)
+        # 账户主打法优先，没设才回退 agent 主打法（D2）；来源一起下发，prompt 标「跟随」。
+        effective_id = row.playbook_id if row.playbook_id is not None else agent_playbook_id
+        if effective_id is not None:
+            playbook_ids.add(int(effective_id))
         accounts.append(
             {
                 "id": row.id,
                 "name": row.name or "",
                 "contest_id": row.contest_id,
                 "is_default": bool(row.is_default),
+                "playbook_id": effective_id,
+                "playbook_source": (
+                    "account" if row.playbook_id is not None else "agent_fallback"
+                ),
+                "playbook": None,
                 "rules": {
                     "max_position_pct": float(row.max_position_pct) if row.max_position_pct is not None else None,
                     "max_gross_pct": float(row.max_gross_pct) if row.max_gross_pct is not None else None,
@@ -204,6 +224,32 @@ async def _accounts(session: AsyncSession, *, agent_id: UUID) -> list[dict]:
                 for key in account["rules"]["allowed_playbooks"]
                 if key in details
             ]
+    detail_by_id: dict[int, dict[str, str]] = {}
+    if playbook_ids:
+        rows_by_id = (
+            await session.execute(
+                select(_PLAYBOOKS.c.id, _PLAYBOOKS.c.key, _PLAYBOOKS.c.name).where(
+                    _PLAYBOOKS.c.id.in_(playbook_ids)
+                )
+            )
+        ).all()
+        detail_by_id = {
+            int(row.id): {"key": str(row.key), "name": str(row.name or row.key)}
+            for row in rows_by_id
+        }
+    for account in accounts:
+        playbook_id = account["playbook_id"]
+        detail = detail_by_id.get(int(playbook_id)) if playbook_id is not None else None
+        account["playbook"] = (
+            {
+                "playbook_id": playbook_id,
+                "key": detail["key"],
+                "name": detail["name"],
+                "source": account["playbook_source"],
+            }
+            if detail is not None
+            else None
+        )
     return accounts
 
 

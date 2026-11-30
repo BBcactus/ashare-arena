@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator
 
 import pytest
 import pytest_asyncio
-from httpx import AsyncClient
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
 from app.shared.infra.db import session_scope
@@ -106,3 +106,49 @@ async def test_agent_me_allow_web_false_when_row_missing(
         )
         await session.commit()
     assert (await _me(api_client, gated_agent))["allow_web"] is False
+
+
+@pytest_asyncio.fixture(loop_scope=LOOP_SCOPE)
+async def owner_client(gated_agent: GateFixture) -> AsyncIterator[AsyncClient]:
+    """以这个临时 agent 的**属主**身份访问用户通道（设置面板读的是 `/my/agents/{id}`）。"""
+    from app.identity.api.deps import require_user
+    from app.identity.application.users import UserContext
+    from app.identity.domain.models import UserAccount as DomainUser
+    from app.main import app
+
+    owner = UserContext(
+        user=DomainUser(
+            id=gated_agent.owner_user_id,
+            principal_id=gated_agent.owner_principal_id,
+            username="webgate-owner",
+            display_name="webgate-owner",
+            status="active",
+        ),
+        principal_id=gated_agent.owner_principal_id,
+    )
+    app.dependency_overrides[require_user] = lambda: owner
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://test",
+        ) as client:
+            yield client
+    finally:
+        app.dependency_overrides.pop(require_user, None)
+
+
+async def test_my_agent_detail_exposes_allow_web(
+    owner_client: AsyncClient, gated_agent: GateFixture
+) -> None:
+    """设置面板要显示「出网开/关」：详情接口带 `allow_web`，跟配置中心同一口径。
+
+    只读：这里是全局开关（`agent/domain/web_gate.py`），用户端没有写入口。
+    """
+    await _write_row("false")
+    detail = await owner_client.get(f"/api/v1/my/agents/{gated_agent.agent_id}")
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["data"]["allow_web"] is False
+
+    await _write_row("true")
+    flipped = await owner_client.get(f"/api/v1/my/agents/{gated_agent.agent_id}")
+    assert flipped.json()["data"]["allow_web"] is True

@@ -30,6 +30,10 @@ from app.identity.application.agents import (
     RevokeApiKey,
 )
 from app.identity.application.bootstrap import build_bootstrap
+from app.identity.application.config_requests import (
+    CreateAgentConfigRequest,
+    ListAgentConfigRequests,
+)
 from app.identity.application.prompt_identity import prompt_identity
 from app.identity.application.skill_package import (
     build_skill_manifest,
@@ -40,6 +44,9 @@ from app.identity.infrastructure.agent_environment import (
     contest_rows,
     environment_snapshot,
     prompt_environment_signature,
+)
+from app.identity.infrastructure.config_request_repository import (
+    SqlAgentConfigRequestRepository,
 )
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
@@ -352,6 +359,65 @@ async def me(identity: AgentIdentityDep):
     """
     async with session_scope() as session:
         return api_ok(await prompt_identity(session, identity))
+
+
+class ConfigRequestBody(BaseModel):
+    """agent 提交配置变更申请（D4）。本期只支持换角色。"""
+
+    kind: str = Field(default="role", max_length=20, description="本期只接受 role")
+    target: str = Field(min_length=1, max_length=64, description="要换成的角色名")
+    reason: str = Field(min_length=1, max_length=500, description="为什么需要换")
+
+
+@router.post("/agent/config-requests")
+async def create_config_request(body: ConfigRequestBody, identity: AgentIdentityDep):
+    """agent 申请更换配置（本期只支持角色）：落待批记录 + 发 `agent.config_requested`。
+
+    **不直接改 `agent.role`**——角色是 owner 的授权边界，改动只能由 owner 批准。
+    重复申请同一个目标返回原单（`created=false`），换一个目标 409 让先等 owner 处理。
+    """
+    async with session_scope() as session:
+        request, created = await CreateAgentConfigRequest(
+            SqlIdentityRepository(session),
+            SqlAgentConfigRequestRepository(session),
+            SqlRoleCatalog(session),
+        ).execute(
+            agent_id=identity.agent.id,
+            kind=body.kind,
+            target=body.target,
+            reason=body.reason,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="agent.config.request",
+                subject_type="agent_config_request",
+                subject_id=str(request.id),
+                result="success",
+                detail={
+                    "agent_id": str(identity.agent.id),
+                    "kind": request.kind,
+                    "current": request.current,
+                    "requested": request.requested,
+                    "reason": request.reason,
+                    "created": created,
+                },
+            ),
+        )
+        await session.commit()
+    return api_ok({**request.to_payload(), "created": created})
+
+
+@router.get("/agent/config-requests")
+async def list_own_config_requests(identity: AgentIdentityDep, limit: int = Query(20, ge=1, le=100)):
+    """agent 看自己提过的申请与审批结果（列表来自 `agent_config_request`）。"""
+    async with session_scope() as session:
+        result = await ListAgentConfigRequests(
+            SqlAgentConfigRequestRepository(session)
+        ).for_agent(identity.agent.id, limit=limit)
+    return api_ok(result.to_dict())
 
 
 @router.get("/agent/environment")

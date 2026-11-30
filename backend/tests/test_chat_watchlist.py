@@ -26,6 +26,7 @@ from app.agent.application.watchlist import (
     ListWatch,
     ListWatchForAgents,
     RemoveWatch,
+    WatchBadRequest,
 )
 from app.agent.domain.models import (
     MAX_CHAT_CHARS,
@@ -514,6 +515,35 @@ async def test_add_watch_normalizes_and_dedupes() -> None:
 
     with pytest.raises(Conflict):
         await AddWatch(repo).execute(agent_id=1, code="600000")
+
+
+async def test_add_watch_rejects_garbage_code_without_writing() -> None:
+    """入口校验只有一处（`normalize_watch_target`）：REST `POST /watchlist` 与 MCP
+    `watch_create` 都走 `AddWatch`，既不是 6 位个股、也不是指数短键/`market` 的代码
+    当场 400，不落库（2026-11-30 脏自选事故的入口侧闸门）。"""
+    repo = FakeAgentRepo()
+    for bad in ("1234567", "not-a-code", "6OOO00", "market-index"):
+        with pytest.raises(WatchBadRequest):
+            await AddWatch(repo).execute(agent_id=1, code=bad)
+    assert repo.watch == []
+
+
+async def test_add_watch_keeps_index_and_breadth_targets_behind_conditions() -> None:
+    """指数/涨跌家数是产品支持的自选目标（item 264），入口不能当脏代码拒掉；
+    它们没有客观涨跌停可退，所以条件必填。下游个股口径由消费侧按类型过滤。"""
+    repo = FakeAgentRepo()
+    with pytest.raises(WatchBadRequest):
+        await AddWatch(repo).execute(agent_id=1, code="market")
+    assert repo.watch == []
+
+    fact = await AddWatch(repo).execute(
+        agent_id=1,
+        code="market",
+        conditions=[{"metric": "advancing_count", "op": ">=", "value": "30"}],
+    )
+    assert fact["code"] == "market"
+    assert fact["target_kind"] == "breadth"
+    assert [item.code for item in repo.watch] == ["market"]
 
 
 async def test_add_watch_caps_total_items() -> None:

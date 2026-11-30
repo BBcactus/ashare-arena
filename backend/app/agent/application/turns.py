@@ -521,6 +521,10 @@ def _interruption_marks(done_payload: dict) -> dict:
         marks["partial"] = True
     if done_payload.get("timed_out"):
         marks["timed_out"] = True
+    if done_payload.get("stopped"):
+        # listener 被要求停止（SIGTERM / Ctrl+C / 控制台关闭）时的 partial：
+        # 和超时同属「部分完成」，但原因不同，排查时不能混成一种
+        marks["stopped"] = True
     return marks
 
 

@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime, timedelta
 
 from sqlalchemy import column, select, table
@@ -43,6 +44,9 @@ from app.marketdata.infrastructure.container import MarketDataContainer
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import now_cn
+from app.shared.kernel.trading_rules import is_stock_code
+
+logger = logging.getLogger(__name__)
 
 ALL_WHAT = (
     "pools",
@@ -80,12 +84,29 @@ async def _holder_codes(session) -> list[str]:
     `watch_item` 归 agent 域、`oms_position` 归 trading 域，跨域刻意不 import 对方的
     ORM 模型，只按表名取列（与 `shared/events/infrastructure/directory.py` 同口径）。
     用户点开个股详情看的往往是这两类票，池子并集覆盖不到它们，历史分时就会缺。
+
+    **只收 6 位个股代码**：`watch_item` 允许指数短键（`sh`/`hs300`…）和涨跌家数
+    `market`（docs/api-reference.md「自选」三类目标），它们没有个股级的资金流 / 题材 /
+    分钟线。把这些目标当代码打给上游会抛 `InvalidArgument` 并中断整批采集
+    （2026-11-30），所以在这里就剥掉——这是正常的目标类型，记 INFO 不记 WARNING。
     """
     watched = (await session.execute(select(_WATCH_ITEM.c.code))).scalars().all()
     held = (
         await session.execute(select(_POSITION.c.code).where(_POSITION.c.qty_total > 0))
     ).scalars().all()
-    return [str(code).strip() for code in (*watched, *held) if code]
+    codes: list[str] = []
+    non_stock: list[str] = []
+    for raw in (*watched, *held):
+        code = str(raw).strip() if raw else ""
+        if not code:
+            continue
+        (codes if is_stock_code(code) else non_stock).append(code)
+    if non_stock:
+        logger.info(
+            "sync: 自选/持仓里的非个股目标按目标类型跳过（指数/涨跌家数不采个股级数据）：%s",
+            non_stock,
+        )
+    return codes
 
 
 async def _universe(

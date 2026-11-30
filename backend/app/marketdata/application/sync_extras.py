@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Sequence
 from datetime import date, datetime
 from datetime import time as dt_time
@@ -27,9 +28,12 @@ from app.marketdata.domain.ports import (
     MinutePort,
     SyncRepository,
 )
-from app.shared.kernel.errors import DataUnavailable
+from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import CN_TZ, combine_cn, now_cn, now_utc, trade_date_of
+from app.shared.kernel.trading_rules import is_stock_code
+
+logger = logging.getLogger(__name__)
 
 # 封单快照的四个时点（10:00 / 11:00 / 14:30 / 15:00）
 SEAL_SLOTS: tuple[tuple[str, dt_time], ...] = (
@@ -75,6 +79,27 @@ def pool_universe(
     return list(seen)[:limit]
 
 
+def stock_only_codes(codes: Sequence[str]) -> tuple[list[str], list[str]]:
+    """拆成 `(6 位个股代码, 被丢弃的非个股目标)`，保序去重。
+
+    自选表允许指数短键（`sh`/`hs300`…）与涨跌家数 `market`（docs/api-reference.md
+    「自选」三类目标），而资金流 / 题材 / 分钟线只认个股代码。非个股目标必须在
+    调用上游前挡住：`normalize_code("market")` 抛 `InvalidArgument`，在
+    `asyncio.gather` 里会打断整批采集（2026-11-30 分钟线整批中断即此）。
+    """
+    kept: dict[str, None] = {}
+    dropped: list[str] = []
+    for raw in codes:
+        code = str(raw).strip()
+        if not code:
+            continue
+        if is_stock_code(code):
+            kept.setdefault(code, None)
+        else:
+            dropped.append(code)
+    return list(kept), dropped
+
+
 class SyncEmotion:
     """把盘面情绪算出来并写入 `emotion_daily`（供次日环比、情绪走势图使用）。"""
 
@@ -114,13 +139,16 @@ class SyncStockFlows:
         self, codes: Sequence[str], *, trade_date: date | None = None
     ) -> ToolResult:
         target = trade_date or trade_date_of(now_cn())
-        wanted = [code for code in dict.fromkeys(str(c).strip() for c in codes) if code]
+        wanted, dropped = stock_only_codes(codes)
+        if dropped:
+            logger.info("sync:flows 跳过非个股目标（自选里的指数/涨跌家数不采个股资金流）：%s", dropped)
         if not wanted:
-            return missing("没有需要采集资金流的股票")
+            return missing("没有需要采集资金流的股票（自选里只有指数/涨跌家数等非个股目标）")
         ingested_at = now_utc()
         try:
             rows = await self._port.get_stock_flows(wanted)
-        except DataUnavailable as exc:
+        except (DataUnavailable, InvalidArgument) as exc:
+            logger.warning("sync:flows 取数失败：%s", exc)
             return missing(f"资金流取数失败：{exc}", as_of=ingested_at)
         if not rows:
             return missing("资金流返回空（非交易日或上游限流）", as_of=ingested_at)
@@ -133,6 +161,10 @@ class SyncStockFlows:
         # 和「整批断连」混成同一件事。
         coverage = written / len(wanted)
         gaps: list[str] = []
+        if dropped:
+            gaps.append(
+                f"跳过 {len(dropped)} 个非个股目标（{'、'.join(dropped[:5])}）：指数/涨跌家数没有个股资金流"
+            )
         if coverage < 0.9:
             gaps.append(
                 f"个股资金流只覆盖 {written}/{len(wanted)}（{coverage:.1%}）：上游 ulist 未返回的代码"
@@ -144,6 +176,7 @@ class SyncStockFlows:
                 "trade_date": target.isoformat(),
                 "requested": len(wanted),
                 "written": written,
+                "skipped": len(dropped),
                 "coverage": round(coverage, 4),
                 "missing": [code for code in wanted if code not in rows][:20],
             },
@@ -168,11 +201,17 @@ class SyncStockThemes:
         concurrency: int = 4,
     ) -> ToolResult:
         target = trade_date or trade_date_of(now_cn())
-        wanted = [code for code in dict.fromkeys(str(c).strip() for c in codes) if code]
+        wanted, dropped = stock_only_codes(codes)
+        if dropped:
+            logger.info("sync:themes 跳过非个股目标：%s", dropped)
         if not wanted:
-            return missing("没有需要采集题材的股票")
+            return missing("没有需要采集题材的股票（自选里只有指数/涨跌家数等非个股目标）")
         ingested_at = now_utc()
-        rows = await self._port.get_stock_themes(wanted, concurrency=concurrency)
+        try:
+            rows = await self._port.get_stock_themes(wanted, concurrency=concurrency)
+        except (DataUnavailable, InvalidArgument) as exc:
+            logger.warning("sync:themes 取数失败：%s", exc)
+            return missing(f"题材标签取数失败：{exc}", as_of=ingested_at)
         if not rows:
             return missing("题材标签全部取数失败", as_of=ingested_at)
         written = await self._repo.upsert_stock_themes(
@@ -188,6 +227,7 @@ class SyncStockThemes:
                 "trade_date": target.isoformat(),
                 "written": written,
                 "themes": themes_written,
+                "skipped": len(dropped),
                 "missing": len(wanted) - len(rows),
             },
             evidence="东财 stock/get（f57/f58/f100/f128/f129）",
@@ -211,13 +251,16 @@ class SyncMinuteBars:
         concurrency: int = 4,
     ) -> ToolResult:
         target = trade_date or trade_date_of(now_cn())
-        wanted = [code for code in dict.fromkeys(str(c).strip() for c in codes) if code]
+        wanted, dropped = stock_only_codes(codes)
+        if dropped:
+            logger.info("sync:minute 跳过非个股目标：%s", dropped)
         if not wanted:
-            return missing("没有需要采集分钟线的股票")
+            return missing("没有需要采集分钟线的股票（自选里只有指数/涨跌家数等非个股目标）")
         ingested_at = now_utc()
         semaphore = asyncio.Semaphore(max(1, concurrency))
         written = 0
         failed: list[str] = []
+        skipped: list[str] = list(dropped)
 
         async def _one(code: str) -> None:
             nonlocal written
@@ -226,6 +269,12 @@ class SyncMinuteBars:
                     bars = await self._port.get_minute_bars(code, klt=5, count=count)
                 except DataUnavailable:
                     failed.append(code)
+                    return
+                except InvalidArgument as exc:
+                    # 内侧兜底：入口校验与 `stock_only_codes` 之外仍可能有脏代码（调用方直接传
+                    # universe）。单条跳过记 WARNING，绝不让异常从 gather 逃出去打断整批采集。
+                    skipped.append(code)
+                    logger.warning("sync:minute 跳过非法代码 %s：%s", code, exc)
                     return
                 bars = [bar for bar in bars if bar.bar_time.astimezone(CN_TZ).date() == target]
                 if not bars:
@@ -239,15 +288,18 @@ class SyncMinuteBars:
         await self._repo.commit()
         if written == 0:
             return missing("分钟线全部取数失败（非交易日或上游限流）", as_of=ingested_at)
-        return ok(
-            {
-                "trade_date": target.isoformat(),
-                "written": written,
-                "failed": len(failed),
-            },
-            evidence="东财 kline/get klt=5",
-            as_of=ingested_at,
+        fact = {
+            "trade_date": target.isoformat(),
+            "written": written,
+            "failed": len(failed),
+            "skipped": len(skipped),
+        }
+        gap = (
+            f"跳过 {len(skipped)} 个非个股/非法代码（{'、'.join(skipped[:5])}）"
+            if skipped
+            else None
         )
+        return ToolResult(fact=fact, gap=gap, evidence="东财 kline/get klt=5", as_of=ingested_at)
 
 
 class SyncSealSnapshot:

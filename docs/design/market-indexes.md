@@ -4,7 +4,7 @@ aliases: [market-indexes, 全部指数, 指数矩阵, 指数分时, 外盘日线
 status: draft
 updated: 2026-11-30
 tags: [doc/design, domain/marketdata, domain/frontend]
-code_anchor: [backend/app/marketdata/api/routes.py, backend/app/marketdata/application/search.py, backend/app/marketdata/application/get_overseas.py, backend/app/marketdata/application/get_minute.py, backend/app/marketdata/application/sync_extras.py, backend/app/marketdata/application/sync_runner.py, backend/app/marketdata/infrastructure/eastmoney.py, backend/app/marketdata/infrastructure/sync_repository.py, frontend/src/pages/MarketPage.tsx, frontend/src/pages/IndexDetailPage.tsx, frontend/src/lib/queries.ts]
+code_anchor: [backend/app/marketdata/api/routes.py, backend/app/marketdata/application/search.py, backend/app/marketdata/application/get_indexes.py, backend/app/marketdata/domain/index_catalog.py, backend/app/marketdata/application/get_overseas.py, backend/app/marketdata/application/get_minute.py, backend/app/marketdata/application/sync_extras.py, backend/app/marketdata/application/sync_runner.py, backend/app/marketdata/infrastructure/eastmoney.py, backend/app/marketdata/infrastructure/sync_repository.py, frontend/src/pages/MarketPage.tsx, frontend/src/pages/IndexDetailPage.tsx, frontend/src/lib/queries.ts]
 ---
 
 # 行情页全量指数与点击看图（第一阶段：盘点与接口方案）
@@ -202,9 +202,9 @@ class IndexDef:
 
 ### 4.2 端口一：全部指数列表（分区）
 
-`GET /api/v1/market/indexes?group=all|cn|hk|global|futures_fx&live=true|false`
+`GET /api/v1/market/indexes?group=all|cn|hk|global|futures_fx`
 
-- `group` 缺省 `all`；`live` 缺省 `false`（只读库，页面 10 秒刷新；`true` 时国内指数用一次 `ulist.np` 批量补当日现价，不要 N 次 kline）。
+- `group` 缺省 `all`；**盘中实时自动叠加**（不加 `live` 查询参数）：want-list = 该行未定格（`final=false`）/ 本地缺数 / 该品种此刻在自己的交易会话里（A 股按交易日历，港股/外盘/期货按各自会话窗口，判定顺序与时段表见 §4.2.1）；命中时用一次 `ulist.np` 批量补现价（不要 N 次 kline），结果缓存 10s。窗口关着（收盘后 / 周末 / 节假日）want 为空，一次上游都不打；上游失败 warning 回落日线，不 500。判定必须基于「该品种自己的会话是否正在进行」，**不能用「全 final 就整组跳过」**——上周五的行在周一盘中仍 `final=true`。
 - 返回：
 
 ```json
@@ -230,7 +230,7 @@ class IndexDef:
       ]
     },
     "gap": null,
-    "evidence": "index_kline / overseas_kline 各取最新 2 根；live=true 时国内指数补东财 ulist",
+    "evidence": "index_kline / overseas_kline 各取最新 2 根；盘中 want-list 命中时国内指数补东财 ulist",
     "as_of": "2026-11-30T09:35:00+08:00"
   }
 }
@@ -239,6 +239,53 @@ class IndexDef:
 - 实现：国内用一条窗口查询（`row_number() over (partition by code order by trade_date desc) <= 2`）取全部 key 的最新两根；外盘同样一条查 `overseas_kline`。**不要按 key 循环查库**，20+ 个 key 会变成 20+ 次往返。
 - 缺数据的 item 仍返回，`price=null / available=false`，原因进 `gap`（沿用「缺数据不当 0」）。
 - 这条接口同时服务「大盘 + 外盘合成一张卡片」：卡片只取 `groups` 里 `cn_broad` + `global` 两组的前 N 项，不需要再调第二个接口。
+
+### 4.2.1 四类市场的会话表与判定顺序（实时层）
+
+一句话：**要不要问上游看「品种自己的会话窗口」，要不要采信看「报价时间戳比库里那根日线新、且属于当前交易会话」**。两者都在 `backend/app/marketdata/domain/index_catalog.py`，不散落在应用层。
+
+#### 判定顺序（每次请求逐指数走一遍）
+
+1. **行未定格 / 本地缺数** → 直接进 want-list。没有可信日线可回落，半截日线本来就该被盘中值覆盖。
+2. **行已定格** → 看会话：
+   - A 股（`market="cn"`）仍走交易日历：`next_trading_day(trade_date) <= now.date()` 且 `now < close_moment(...)` 才打。港股/外盘/期货的休市表跟 A 股不是一套，用 A 股日历判它们会把上周五收盘标成 live（本片上一步就是被这个坑挡住的）。
+   - 其它品种走 `index_catalog.is_session_open(defn, now)` —— 按标的所在时区把 `now` 折成本地时间，落在该会话的时段窗口里才算开。
+3. **want-list 非空** → 一次 `ulist.np` 批量取报价（10s 缓存），逐只过「报价是否比日线新」：
+   - 行未定格 → 采信（同上）；
+   - `quote.as_of` 缺失（上游没给 `f124`，解析器退化成采集时刻）→ 采信，见下方退化行为；
+   - `quote.as_of <= 日线 as_of`（那根日线的收盘时刻）→ **不采信**，回落日线。拦的是上游缓存、延迟、停更、节假日休市——`f124` 停在上一次收盘。
+   - `session_trade_date(quote.as_of) < session_trade_date(now)` → **不采信**。拦的是「上游冻结在收盘后几分钟」：报价比日线新，但仍属于上一交易会话，只看时间戳会把它当成今天的盘中价。
+4. **采信** → 覆盖 `price / high / low / prev_close / change / change_pct`，标 `source="live"`、`final=false`、`stale=false`，`as_of` 用报价时间，`trade_date` 用 `session_trade_date(quote.as_of)`（标的所在时区，不是北京日期）。停牌（无现价）的行跳过，不影响同批其它指数。
+5. **上游异常** → 只 `warning`，整批回落日线，HTTP 仍 200。
+
+#### 会话表（`index_catalog._SESSION_SPECS`）
+
+| session | 标的时区 | 本地交易时段 | `close_at`（北京，`(跨日, 时刻)`；日线定格时刻） | 用到的指数 |
+|---|---|---|---|---|
+| `cn` | `Asia/Shanghai` | 09:30–11:30 / 13:00–15:00 | `(0, 15:00)` | 14 个国内指数 |
+| `hk` | `Asia/Hong_Kong` | 09:30–12:00 / 13:00–16:00 | `(0, 16:00)` | HSI / HSTECH / HSCEI / 中国互联网30 / 恒生医疗保健 / 港股创新药 |
+| `us` | `America/New_York` | 09:30–16:00 | `(1, 05:00)` | DJIA / NDX / SPX |
+| `jp` | `Asia/Tokyo` | 09:00–11:30 / 12:30–15:00 | `(0, 14:00)` | N225 |
+| `kr` | `Asia/Seoul` | 09:00–15:30 | `(0, 14:30)` | KS11 |
+| `tw` | `Asia/Taipei` | 09:00–13:30 | `(0, 13:30)` | TWII |
+| `de` | `Europe/Berlin` | 09:00–17:30 | `(1, 00:30)` | GDAXI |
+| `uk` | `Europe/London` | 08:00–16:30 | `(1, 00:30)` | FTSE |
+| `continuous` | `Asia/Shanghai` | 周一 05:00 – 周六 05:00（`CONTINUOUS_OPEN_BIAS`） | `(1, 05:00)` / `(1, 05:15)` / `(1, 03:30)` / `(0, 16:30)` | 美元指数 / COMEX黄金 / A50期指 / 纳指期货 / 布伦特原油 / 离岸人民币 / **`100.XIN9` 富时中国A50** |
+
+- **美股夏令/冬令不写死**：`us` 的窗口是纽约本地 09:30–16:00，夏令（EDT，与北京差 12h）对应北京 21:30–次日 04:00，冬令（EST，差 13h）对应 22:30–次日 05:00，`ZoneInfo` 自动切，不配两套常量、也不在代码里判月份。
+- **`100.XIN9` 富时中国A50 归 `continuous` 而不是 `cn`**：它是期货合约，A 股午休（11:30–13:00）与 15:00 收盘后上游报价仍在走（2026-11-30 11:35 实测 `f124` 就是 11:30:01）。用 `cn` 窗口会在这两段误判「已收盘」、把盘中价丢掉。
+- **`close_at` 仍是「日线哪一刻算定格」**，与 `is_session_open` 是两件事：前者决定 `final/stale`，后者决定要不要打上游。新增 secid 两处都要看（`CLOSE_AT` 由 `index_catalog` 派生）。
+- **连续品种**用「周一 05:00 – 周六 05:00」实现近 24h：每天有 5 小时结算空档（05:00–06:00 前后），周末只留周五夜盘。比「恒 true」更接近真实，也不会在周日白天把停更报价当盘中。
+
+#### 跨日处理
+
+- **`trade_date` 一律是标的所在时区的交易日**，不是北京日期：北京周二 03:00 的 SPX 报价，`trade_date` 是纽约周一；北京周一 23:00 的 DJIA 报价是纽约周一（不是周二）。
+- **连续品种（期货/汇率）的 `trade_date` 直接取北京日期**：夜盘跨过零点后归到新的一天，与东财日线按交易日标注的口径一致，也与 `overseas_kline.us_date` 现有写法一致（该列是「上市地/合约本地交易日」，命名有历史债，见 §3.4）。
+- `as_of` 永远是报价那一刻的带时区时刻，与 `trade_date` 不混用；前端「截至 HH:MM」读 `as_of`，日线图横轴读 `trade_date`。
+
+#### 退化行为（上游 `f124` 缺失）
+
+`parse_index_quote` 在 `f124` 缺失或 ≤ 0 时把 `as_of` 退化为采集时刻（`ingested_at`）。此时无法证明报价新鲜度，会话窗口又已经打过上游，实时层按会话采信——宁可在盘中显示报价，也不因为缺一个字段把整页打回上一交易日。代价：上游若「只停更 `f124` 但价格还在动（不可能）」或「完全停更但会话开着」，页面会显示一条 `as_of` 为请求时刻的 live 值。这一条由 `test_quote_without_f124_is_taken_as_live_during_session` 锁定，写在这里是为了下次改动时知道它是**有意的**。
 
 ### 4.3 端口二：单个指数日线（国内 + 外盘统一）
 

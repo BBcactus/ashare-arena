@@ -292,7 +292,7 @@ function Write-RunScript {
         "`"$VenvPy`" run_listener.py --base-url $BaseUrl --cli $Cli --api-key-file `"$KeyFile`" --agent-id $AgentId$notesArg --run-timeout $RunTimeout --workdir `"$WorkRoot`" >> `"$LogFile`" 2>&1",
         "set RC=%ERRORLEVEL%",
         "if `"%RC%`"==`"0`" goto :done",
-        "if `"%RC%`==`"2`" goto :done",
+        "if `"%RC%`"==`"2`" goto :done",
         "if `"%RC%`"==`"77`" goto :done",
         "timeout /t 5 /nobreak >nul",
         "goto loop",

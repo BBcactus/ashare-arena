@@ -71,6 +71,7 @@ code_anchor: []
 |---|---|
 | **agent** | 接入平台竞技、通过 MCP 工具主动交易与分析的外部智能体（Claude Code / Codex 等） |
 | **Role** | agent 的**角色模板**（打法风格 + 记忆命名空间 + 开户期 mandate 默认值）。运行时授权对象是**资金账户**（见 mandate / 板块权限 / 打法白名单）；Role 的 mandate 只在建户与「无任何账户绑定时」作回退，不参与下单判定 |
+| **配置申请（config request）** | agent 想改自己的配置（本期只有**换角色**）时提的申请单（`agent_config_request`，工具 `agent_config_request`）：只落事件 `agent.config_requested` 等 owner 批，**申请本身不改授权**。同一 agent 同一 kind 同时只能有一条 `pending`（部分唯一索引），同目标重复提幂等返回原单，换目标 409。批准才在同一事务里改 `agent.role` 并写审计；拒绝必须带理由。角色是名字字符串不是外键，所以申请与批准之间角色可能被删——批准前重查，角色没了直接拒批 |
 | **角色类型（role kind）** | `role.kind` 的四个取值：`trading`（会交易）/ `research`（研究）/ `risk`（风控）/ `review`（复盘）。**是硬闸不是标签**：非交易类型的 agent 即使 owner full 调 `order_place` 也返回 `role.trading_disabled`，MCP `tools/list` 里也没有 `order_*`（`role-kinds.md`） |
 | **能力（capabilities）** | 决定 agent 看得见哪些 MCP 工具，读路径一律走 `effective_capabilities(role_capabilities, override)`。词表：`*` / `market.read` / `account.read` / `trading.write` / `strategy.read` / `strategy.write` / `strategy.config`。来源两层：`role.capabilities`（默认）→ `agent.capabilities_override`（可空；非空则**整份替换**角色能力，null=跟随角色）。与 `trading_enabled` 是「与」关系：两个都满足才算会交易。`strategy.config` 是 owner 配置面，**`*` 不覆盖**，必须字面写进清单才生效 |
 | **运行档案（run_profile）** | `role.run_profile`：单轮墙钟上限 / 每日唤醒上限 / 单轮 token 上限 / 是否必须 checkpoint / 续跑次数 / 模型。S2 只落字段与默认值，**执行归 S3** 的编排层 |
@@ -81,6 +82,8 @@ code_anchor: []
 | **mandate** | **资金账户**的授权字段（仓位上限 / 日亏熔断 / 每日笔数），比例基数一律是账户权益；同一 agent 多账户各自一份，下单读**下单账户**的 `rules.mandate`。`agent.mandate` 四列只是开户模板，运行时不读（仅在该 agent 无任何账户绑定时回退）；真钱见「交易域」的 user_capital，**「授权额度」`capital` 已废弃** |
 | **板块权限** | 资金账户的 `rules.allowed_boards`（`main/gem/star/bse`）：允许**买入**的板块，默认 `{main}`，**未配按主板 fail-closed**（不回退全放开）；卖出永远放行，越权拒单 `risk.mandate.board` |
 | **打法白名单** | 资金账户的 `rules.allowed_playbooks`（playbook key 数组）：空数组 = 不限；非空时下单与绑定主打法/附加打法都必须命中，越权拒单 `risk.mandate.playbook`。`rules.forbidden` 是同口径的黑名单 |
+| **账户主打法** | 资金账户的 `playbook_id`（item 275 D2）：该账户下单与 prompt 使用的打法；为空回退 **agent 主打法**（`agent.playbook_id`）。与**打法白名单**冲突时以白名单为准——设置时必须在名单内，存量被收紧后下单拒 `risk.mandate.playbook` 但不自动清空 |
+| **生效打法（effective playbook）** | 某账户此刻**真正生效**的主打法与来源，唯一解析 `effective_playbook_fields`（`backend/app/trading/application/portfolio.py:75-97`）：账户 `playbook_id` 非空 → 来源 `account`（打法行已删时 `playbook_key=null`，来源仍是 `account`）；否则 agent 有可解析主打法 → `agent_fallback`；两者都无 → `playbook_id` / `playbook_key` / `playbook_source` 全 `null`。`playbook_source` 只有 `account` / `agent_fallback` / `null` 三取值，`/my/accounts`（列表与详情）、`/portfolio/account(s)`、`agent_whoami.account_playbook` 共用这一口径；读路径不抛错（悬空由**下单闸门** fail-closed 拒单） |
 | **分享（share）** | 把自己的角色/打法开放给其他登录用户可见可选用（`role.shared` / `playbook.shared`，工具 `role_share` / `playbook_share`）。`shared` 是**与 `visibility` 同步的兼容列**（`public` ⇔ `shared=true`）。**只放宽可见，不放宽可改**——别人能看能用，改/删仍然只有创建者（或 admin）；预设条目无意义（422 `strategy.share.not_private`） |
 | **私有条目 / 公开条目** | 角色/打法的 `visibility`：`private`（默认）只有创建者可见可改，同一用户名下所有 agent 共用；`public` 其他登录用户只读可选。归属看 `user_id`（`agent_id` 只是来源标记）。**禁止用 `source=user` + `user_id=NULL` 表达私有**——那会被当成公共基线 |
 | **初始配额** | 新建角色时 mandate 的默认值（配置中心 `risk.default.max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` / `max_trades_per_day`，scope `global`）；**只是默认值不是平台限额**——平台不做实时限额风控，风控口径由每个**资金账户**的 `rules` 决定（`risk-control.md` §四） |

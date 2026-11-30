@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import shutil
 import zipfile
 from pathlib import Path
 
@@ -303,4 +305,81 @@ async def test_download_failure_keeps_install_and_backs_off(tmp_path: Path) -> N
     syncer.client = client
     assert await syncer.maybe_sync(force=True) is None
     assert syncer.local_version() == V1
+    assert (syncer.target / "SKILL.md").read_text(encoding="utf-8") == "old\n"
+
+
+# ---------------------------------------------------------------- Windows 占用兜底
+
+
+def test_install_falls_back_to_in_place_copy_when_target_is_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """目标目录被占用（WinError 5/32）时不能整个换装失败：就地覆盖 + 备份旧文件。
+
+    Windows 上目录里任何一个文件被别的进程打开，`target.rename(prev)` 就报
+    拒绝访问；但覆盖没被锁的文件仍然可行。旧文件必须留 `.bak-<时间戳>`，
+    兜底覆盖坏了才有得回退。
+    """
+    syncer = make_syncer(tmp_path, FakeClient(None))
+    syncer.install(
+        make_zip({"SKILL.md": "old\n", "references/a.md": "a\n"}), expected_version=V1
+    )
+
+    real_rename = Path.rename
+
+    def locked_rename(self: Path, target):
+        if self == syncer.target:  # 只锁「旧目录改名 .prev」这一步
+            raise PermissionError(13, "拒绝访问", str(self))
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", locked_rename)
+    with caplog.at_level(logging.INFO, logger="app.agent.listener.skill_sync"):
+        installed = syncer.install(
+            make_zip({"SKILL.md": "new\n"}, version=V2), expected_version=V2
+        )
+    monkeypatch.setattr(Path, "rename", real_rename)
+
+    assert installed == V2
+    assert syncer.local_version() == V2
+    assert (syncer.target / "SKILL.md").read_text(encoding="utf-8") == "new\n"
+    backups = [p for p in syncer.skills_root.iterdir() if ".bak-" in p.name]
+    assert len(backups) == 1
+    assert (backups[0] / "SKILL.md").read_text(encoding="utf-8") == "old\n"
+    # 临时目录不能留在技能目录里（否则下次会被当成安装目录扫到）
+    assert not any(p.name.startswith(TMP_PREFIX) for p in syncer.skills_root.iterdir())
+    assert any("skill_sync.fallback_copy" in r.message for r in caplog.records)
+
+
+def test_install_fallback_error_names_path_and_original_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """兜底也失败时要报清「哪个文件 + 原始异常」，否则 owner 不知道该关哪个进程。"""
+    syncer = make_syncer(tmp_path, FakeClient(None))
+    syncer.install(make_zip({"SKILL.md": "old\n"}), expected_version=V1)
+
+    real_rename = Path.rename
+    real_copy = shutil.copy2
+    blocked = syncer.target / "SKILL.md"
+
+    def locked_rename(self: Path, target):
+        if self == syncer.target:
+            raise PermissionError(13, "拒绝访问", str(self))
+        return real_rename(self, target)
+
+    def blocked_copy(src, dst, **kwargs):
+        if Path(dst) == blocked:
+            raise PermissionError(13, "文件被占用", str(dst))
+        return real_copy(src, dst, **kwargs)
+
+    monkeypatch.setattr(Path, "rename", locked_rename)
+    monkeypatch.setattr(shutil, "copy2", blocked_copy)
+    with pytest.raises(SkillSyncError) as excinfo:
+        syncer.install(make_zip({"SKILL.md": "new\n"}, version=V2), expected_version=V2)
+    monkeypatch.setattr(Path, "rename", real_rename)
+    monkeypatch.setattr(shutil, "copy2", real_copy)
+
+    message = str(excinfo.value)
+    assert str(blocked) in message
+    assert "文件被占用" in message
+    # 覆盖失败不破坏旧安装：目标文件还是老的
     assert (syncer.target / "SKILL.md").read_text(encoding="utf-8") == "old\n"

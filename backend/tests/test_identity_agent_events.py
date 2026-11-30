@@ -194,7 +194,7 @@ async def test_profile_update_dispatches_wake(real_db: None) -> None:
         assert len(wakes) == 1, wakes
         assert wakes[0]["event_id"] == event["id"]
         assert wakes[0]["status"] == "queued"
-        assert int(wakes[0]["priority"]) == 2  # min(policy.priority=2, severity=2)
+        assert int(wakes[0]["priority"]) == 0  # 2 - min(policy.priority=2, severity=2)
     finally:
         await _cleanup(temp)
 
@@ -214,7 +214,7 @@ async def test_status_change_dispatches_wake(real_db: None) -> None:
         assert events[0]["origin"] == f"user:{OWNER_ID}"
         wakes = await _wakes(temp.agent_id)
         assert len(wakes) == 1, wakes
-        assert int(wakes[0]["priority"]) == 1  # min(2, 1)
+        assert int(wakes[0]["priority"]) == 1  # 2 - min(2, 1)
 
         async with session_scope() as session:
             await SetAgentStatus(SqlIdentityRepository(session)).execute(

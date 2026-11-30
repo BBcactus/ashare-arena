@@ -17,6 +17,7 @@ from app.shared.events.domain.models import (
     WakeItem,
     WakePolicyRecord,
 )
+from app.shared.events.domain.quiet_news import QuietNewsDigest
 from app.shared.events.domain.usage import TokenUsage, UsageSummary
 
 
@@ -171,15 +172,32 @@ class EventStorePort(Protocol):
         ...
 
     async def append_to_news_batch(
-        self, agent_id: UUID, event_id: int, due: datetime,
-    ) -> bool:
-        """锁住订阅，将事件并入同窗、尚未认领的批次。没有批次时持锁至新建或放弃。"""
+        self, agent_id: UUID, event_id: int, due: datetime, *, merge_pending: bool = False,
+    ) -> int:
+        """锁住订阅，将事件并入同窗、尚未认领的批次。没有批次时持锁至新建或放弃。
+
+        返回并入后该批次的成员数（`0` = 没有可合并的批次，调用方走新建路径）。
+        静默期累计（item 323）用这个数打「累计了几条」的日志。
+
+        `merge_pending=True`（仅静默累计用）时，`run_after <= due` 的待领批次也算同窗：
+        静默开始前那个窗口的资讯批还没被领走，直接并进去，窗口结束只投一次。
+        """
 
     async def enqueue_news_batch(
         self, *, event_id: int, agent_id: UUID, priority: int, run_after: datetime,
     ) -> bool: ...
 
     async def news_batch_events(self, wake_id: int) -> list[EventRecord]: ...
+
+    async def claim_quiet_news_digest(
+        self, agent_id: UUID, *, now: datetime, limit: int
+    ) -> QuietNewsDigest | None:
+        """取「静默期未成批投递的资讯」摘要，并在同一事务里标记已投递。
+
+        只认 `subscription_skip.reason='quiet_hours'` 且 `digest_delivered_at IS NULL`
+        的 `market.news_flash` 事件；按 `severity` 升序、`as_of` 正序取前 `limit` 条，
+        计数与时间范围是**全部**待补行。没有待补行返回 `None`（调用方一个字都不加）。
+        """
 
     async def sum_tokens_since(self, agent_id: UUID, since: datetime) -> int:
         """`since` 之后这个 agent 计入预算的 token 总数（`run_record.token_billed` 求和）。
@@ -214,7 +232,9 @@ class EventStorePort(Protocol):
         status: str,
         attempts: int | None = None,
         run_after: datetime | None = None,
-    ) -> None: ...
+        priority: int | None = None,
+    ) -> None:
+        """改唤醒项状态；`priority` 只在重放时按新刻度重算（队列刻度，越大越急）。"""
 
     async def list_wakes(
         self,

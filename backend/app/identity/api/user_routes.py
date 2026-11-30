@@ -37,6 +37,7 @@ from app.agent.infrastructure.feed_repository import (
 )
 from app.agent.infrastructure.history_repository import SqlAgentHistoryRepository
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
+from app.agent.infrastructure.web_gate import is_web_allowed
 from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, UserDep, require_owner
 from app.identity.application.agents import (
@@ -52,6 +53,11 @@ from app.identity.application.agents import (
     UpdateAgentProfile,
 )
 from app.identity.application.clients import client_mcp_config, client_meta
+from app.identity.application.config_requests import (
+    ApproveAgentConfigRequest,
+    ListAgentConfigRequests,
+    RejectAgentConfigRequest,
+)
 from app.identity.application.onboarding import (
     EXCHANGE_PATH,
     connect_info,
@@ -70,6 +76,9 @@ from app.identity.application.users import (
 )
 from app.identity.domain.models import Agent, AgentEngine
 from app.identity.infrastructure.account_rules import SqlAgentAccountRules
+from app.identity.infrastructure.config_request_repository import (
+    SqlAgentConfigRequestRepository,
+)
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.agent_purge.sql_store import SqlAgentPurge
@@ -327,9 +336,13 @@ async def get_my_agent(user: UserDep, agent_id: UUID):
             actor_id=str(agent.id),
             since=combine_cn(trade_date_of(now_cn()), time.min),
         )
+        # 出网总闸是全局配置（`agent.allow_web`，见 agent/domain/web_gate.py），
+        # 不是 per-agent 能力：这里只读来给设置面板显示「开/关由管理员决定」。
+        allow_web = await is_web_allowed(session)
     payload = agent_payload(agent)
     payload.update(presence.get(agent.id, {"online": False, "last_seen_at": None}))
     payload["held_orders_today"] = held_orders_today
+    payload["allow_web"] = allow_web
     payload["history_summary"] = {
         "total": summary.total,
         "latest_at": to_beijing_iso(summary.latest_at) if summary.latest_at is not None else None,
@@ -820,6 +833,97 @@ async def update_my_agent(user: UserDep, agent_id: UUID, body: UpdateMyAgentBody
     if preset is not None:
         payload["subscription_preset"] = preset
     return api_ok(payload)
+
+
+class RejectConfigRequestBody(BaseModel):
+    """拒绝理由必填：agent 与后来的会话都要知道为什么没批。"""
+
+    note: str = Field(min_length=1, max_length=500)
+
+
+@router.get("/my/config-requests")
+async def list_my_config_requests(
+    user: UserDep,
+    status: Literal["pending", "approved", "rejected"] | None = None,
+    agent_id: UUID | None = None,
+    limit: int = Query(50, ge=1, le=200),
+):
+    """我的待批 / 历史配置申请（默认全部；`status=pending` 是审批页的入口）。"""
+    async with session_scope() as session:
+        result = await ListAgentConfigRequests(
+            SqlAgentConfigRequestRepository(session)
+        ).for_owner(user.user.id, status=status, agent_id=agent_id, limit=limit)
+    return api_ok(result.to_dict())
+
+
+@router.post("/my/config-requests/{request_id}/approve")
+async def approve_config_request(user: UserDep, request_id: int):
+    """批准 agent 的配置申请：同事务改角色 + 带出预设订阅 + 标 approved + 落审计。
+
+    改完下单闸门就按新角色判（`agent_role_gate` 每次下单实时读角色行）。
+    """
+    async with session_scope() as session:
+        result = await ApproveAgentConfigRequest(
+            SqlIdentityRepository(session),
+            SqlAgentConfigRequestRepository(session),
+            SqlRoleCatalog(session),
+            ApplyRolePresetSubscriptions(SqlEventStore(session), SqlRoleCatalog(session)),
+        ).execute(
+            request_id,
+            owner_user_id=user.user.id,
+            actor=f"user:{user.user.username}",
+            commit=False,  # 审计和改角色同一个提交
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=user.username,
+                action="my.agent.config_request.approve",
+                subject_type="agent_config_request",
+                subject_id=str(request_id),
+                result="success",
+                detail={
+                    "agent_id": result["agent"]["id"],
+                    "role": result["agent"]["role"],
+                    "warnings": result["warnings"],
+                },
+            ),
+        )
+        await session.commit()
+    return api_ok(result)
+
+
+@router.post("/my/config-requests/{request_id}/reject")
+async def reject_config_request(
+    user: UserDep, request_id: int, body: RejectConfigRequestBody
+):
+    """拒绝申请：只标状态 + 理由，不动任何授权。"""
+    async with session_scope() as session:
+        result = await RejectAgentConfigRequest(
+            SqlIdentityRepository(session),
+            SqlAgentConfigRequestRepository(session),
+        ).execute(
+            request_id,
+            owner_user_id=user.user.id,
+            actor=f"user:{user.user.username}",
+            note=body.note,
+            commit=False,  # 审计和标 rejected 同一个提交
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=user.username,
+                action="my.agent.config_request.reject",
+                subject_type="agent_config_request",
+                subject_id=str(request_id),
+                result="success",
+                detail={"note": body.note},
+            ),
+        )
+        await session.commit()
+    return api_ok(result)
 
 
 @router.post("/my/agents/{agent_id}/unbind")

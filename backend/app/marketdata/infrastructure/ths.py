@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 
 from app.marketdata.domain.models import ZtReason
+from app.marketdata.infrastructure.circuit import UpstreamBlocked
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.time import CN_TZ, now_utc
 
@@ -118,6 +119,10 @@ class ThsZtReasonAdapter:
                 )
                 response.raise_for_status()
                 return response.json()
+            except UpstreamBlocked as exc:
+                # 熔断冷却 / 限速等待超时：一个字节都没发，别再退避重试
+                last = exc
+                break
             except (httpx.HTTPError, ValueError) as exc:
                 last = exc
                 if attempt < self._retries - 1:

@@ -8,7 +8,6 @@
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 from datetime import datetime
 from typing import Annotated, Any
@@ -29,6 +28,7 @@ from app.identity.domain.models import AgentStatus
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.events.application.publish import PublishEvent
+from app.shared.events.application.quiet_news_digest import ClaimQuietNewsDigest
 from app.shared.events.application.wake import (
     ClaimWakes,
     CompleteWake,
@@ -37,7 +37,9 @@ from app.shared.events.application.wake import (
     ReapOrphanWakes,
     ReapStaleClaims,
     ReapTimeouts,
+    RequeueUnexecutedWake,
 )
+from app.shared.events.application.wake_signal import wait_wake_queued
 from app.shared.events.domain.budget import (
     CODE_TOKEN_BUDGET,
     LEVEL_ROOM_DAY,
@@ -82,6 +84,19 @@ def _store(request: Request) -> EventStorePort:
     return container.store if container is not None else SqlEventStore  # type: ignore[return-value]
 
 
+def _wake_live_indexes(request: Request) -> Any:
+    """唤醒快照的实时指数来源（`ListIndexes.execute`）。
+
+    交易时段指数的日线永远落后一个交易日（当天那根 15:05 后才落库），prompt 的
+    行情流段必须叠实时，否则会把上一交易日收盘写成「本轮行情」（owner 2026-11-30）。
+    直接复用行情容器的 `ListIndexes`：批量请求 + 10s 缓存 + 两档会话判定都在里面，
+    不在认领热路径上另起一套取数。没装配行情容器时返回 `None`（退化为纯库读）。
+    """
+    marketdata = getattr(request.app.state, "marketdata", None)
+    list_indexes = getattr(marketdata, "list_indexes", None)
+    return getattr(list_indexes, "execute", None)
+
+
 class PublishEventBody(BaseModel):
     type: str = Field(..., description="事件类型，见 docs/event-catalog.md")
     subject_type: str = Field(..., description="stock/agent/plan/order/board...")
@@ -105,6 +120,9 @@ class WakeDoneBody(BaseModel):
     run_id: int | None = Field(None, gt=0)
     event_results: list[EventReceipt] | None = None
     finish_attempt: bool = False
+    #: `False` = 本轮**根本没跑**（上游认证失败 / CLI 不存在）：服务端记真实失败原因、
+    #: 唤醒按租约回队列、`attempts` 回退——上游故障不能算成 agent 违约（item 318）。
+    attempt_executed: bool = True
     session_id: str
     outcome: WakeOutcome | None = None
     summary: str = Field("", max_length=2000)
@@ -297,7 +315,7 @@ async def stream_events(
     identity: AgentIdentityDep,
     agent_id: Annotated[UUID | None, Query(description="订阅唤醒的 agent")] = None,
 ):
-    """SSE 长连接：只是**通知**，不认领（每 2 秒看一眼 queued）。
+    """SSE 长连接：只是**通知**，不认领（有人类消息落队时立刻 peek，否则每 2 秒看一眼）。
 
     认领必须留给 listener 的 `POST /wakes/claim`：SSE 一旦代认领，
     listener 随后轮询就拿不到该项，唤醒会被饿死成 dead（wake 88 事故）。
@@ -340,7 +358,9 @@ async def stream_events(
             if (now_utc() - last_beat).total_seconds() >= SSE_HEARTBEAT_SECONDS:
                 yield ": ping\n\n"
                 last_beat = now_utc()
-            await asyncio.sleep(SSE_TICK_SECONDS)
+            # 入队即唤醒：人类消息落队时发布侧会置进程内信号（`application/wake_signal.py`），
+            # 这里立刻进入下一轮 peek，不用等满一个 tick；没有信号就按 SSE_TICK_SECONDS 轮询。
+            await wait_wake_queued(SSE_TICK_SECONDS)
 
     return StreamingResponse(
         event_source(),
@@ -476,6 +496,11 @@ async def claim_wakes(
         store = SqlEventStore(session, event_receipts=request.headers.get("x-arena-event-receipts") == "1")
         catalog = SqlRoleCatalog(session)
         claimer = ClaimWakes(store, limits=limits)
+        # 静默期资讯摘要（owner 2026-11-30）：静默窗口结束后第一次唤醒才有值，认领即标记
+        # 已补投——同一窗口每个 agent 只附一次；没有待补资讯时不往 item 里加键。
+        digest_claim = ClaimQuietNewsDigest(
+            store, max_items=settings.quiet_news_digest_max_items
+        )
         claimed = await claimer.execute(limit=limit, agent_id=agent_id, commit=False)
         # 每个 agent 只查一次角色档案（一次认领里常见的是同一个 agent 的多条唤醒）
         profiles: dict[int, dict[str, Any] | None] = {}
@@ -542,6 +567,12 @@ async def claim_wakes(
             event = events.get(wake.event_id)
             payload = event.payload if event is not None else {}
             members = news_batches.get(wake.id)
+            if members:
+                # 静默期累计的资讯在这一刻整批投出：日志里能看到 agent、条数与到期时刻（item 323）。
+                logger.info(
+                    "资讯批次投递 wake=%s agent=%s count=%d due=%s",
+                    wake.id, wake.agent_id, len(members), wake.run_after,
+                )
             if wake.item_receipts:
                 payload = {
                     "receipt_run_id": run.id,
@@ -586,8 +617,15 @@ async def claim_wakes(
             }
             if wake.item_receipts:
                 item["event_receipts"] = True
+            # 静默期资讯摘要：只在这条唤醒确实要发出去时才认领（认领即标记已补投），
+            # 没有待补资讯时**不加键**——listener 侧的 prompt 一个字都不会变。
+            digest = await digest_claim.execute(wake.agent_id, now=now_utc())
+            if digest is not None:
+                item["quiet_news_digest"] = digest.to_payload()
             if request.headers.get("x-arena-prompt-snapshot") == "1":
-                await freeze_prompt_claim(session, item)
+                await freeze_prompt_claim(
+                    session, item, live_indexes=_wake_live_indexes(request)
+                )
             items.append(item)
         await store.commit()
     # `rejected` 是加成字段（契约只加不改）：listener 只 log 一行，不当错误
@@ -643,6 +681,16 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
             current = await store.get_run_by_session(body.session_id)
             if current is None or current.id != body.expected_run_id:
                 raise Conflict("唤醒已经重新认领", code="wake.run_replaced")
+        if not body.attempt_executed:
+            # 本轮根本没跑：关账记真实原因，唤醒回队列且不消耗尝试额度。
+            # 这种收尾不能带 run_id——带了就是「跑过并交回执」，与语义冲突。
+            if body.run_id is not None:
+                raise InvalidArgument("未执行的一轮不能提交运行编号 run_id")
+            fact = await RequeueUnexecutedWake(store).execute(
+                session_id=body.session_id,
+                reason=body.summary[:200] or "上游未执行，本轮回队列",
+            )
+            return api_ok(fact)
         if wake and wake.item_receipts:
             if body.run_id is None:
                 raise InvalidArgument("批次回执须带 Prompt 中的运行编号 run_id")
@@ -651,8 +699,11 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
             )
             if missing:
                 if body.finish_attempt:
+                    # 优先用 listener 报上来的原始原因（如 CLI 崩溃的 stderr 尾巴），
+                    # 让人一眼看出这轮为什么没交回执；listener 没给才用兜底文案。
                     await FailWake(store).execute(
-                        wake_id=wake.id, run_id=body.run_id, reason="缺少逐事件回执",
+                        wake_id=wake.id, run_id=body.run_id,
+                        reason=body.summary[:200] or "缺少逐事件回执",
                         usage=body.to_usage(), unmeasured_charge=settings.budget_unmeasured_run_tokens,
                     )
                 return api_ok({"run_closed": False, "pending_event_ids": missing,

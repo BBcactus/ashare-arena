@@ -657,11 +657,13 @@ class FakeEventStore(RecordingSubscriptionSkips):
         self.batches[run_after] = [event_id]
         return True
 
-    async def append_to_news_batch(self, agent_id: int, event_id: int, due: datetime) -> bool:
+    async def append_to_news_batch(
+        self, agent_id: int, event_id: int, due: datetime, *, merge_pending: bool = False,
+    ) -> int:
         if due not in self.batches:
-            return False
+            return 0
         self.batches[due].append(event_id)
-        return True
+        return len(self.batches[due])
 
     async def has_recent_wake(self, agent_id: int, event_type: str, since: datetime) -> bool:
         return any(

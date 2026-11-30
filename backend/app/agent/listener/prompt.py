@@ -516,6 +516,11 @@ class WakeContext:
     #: 开关关闭或取数失败，此时 situation 段一个字都不多，prompt 与改造前逐字节一致。
     #: 结构见 `app/analysis/domain/wake_snapshot.py` 的 `WakeSnapshot.to_payload()`。
     quote_snapshot: dict[str, Any] | None = None
+    #: 静默期资讯摘要（owner 2026-11-30）：服务端在**认领回执**里预置——静默窗口结束后
+    #: 第一次唤醒才有值，同一窗口每个 agent 只附一次。`None` = 没有待补资讯（prompt 一个字
+    #: 都不加，与改造前逐字节一致）。结构见
+    #: `app/shared/events/domain/quiet_news.py` 的 `QuietNewsDigest.to_payload()`。
+    quiet_news_digest: dict[str, Any] | None = None
     #: 环境快照（item 273 S1，`GET /agent/environment`）：owner / 账户数 / 本金池 / 比赛 /
     #: 订阅 / 玩法配置。只在**组装 system** 时取（daemon 按 `rebuild_key` 缓存，配置类
     #: 变更不重建就继续用旧快照，由 S2a 的 `config_delta` 通知纠正）。老服务端不回这些键
@@ -583,6 +588,11 @@ def wake_context(item: dict, me: dict, env: dict, *, now_text: str) -> WakeConte
         allowed_boards=[str(x) for x in (me.get("allowed_boards") or [])],
         prompt_profile=me.get("prompt_profile") or {},
         quote_snapshot=item.get("quote_snapshot"),
+        quiet_news_digest=(
+            item.get("quiet_news_digest")
+            if isinstance(item.get("quiet_news_digest"), dict)
+            else None
+        ),
         owner_user_id=me.get("owner_user_id"),
         owner_name=str(owner.get("display_name") or ""),
         owner_is_platform=owner.get("is_platform") is True,
@@ -845,6 +855,18 @@ def _owner_lines(ctx: WakeContext) -> str:
                     label += f"（account_id={account_id}）"
                 if account.get("is_default") is True:
                     label += "（默认账户）"
+                # 账户级主打法（D2）：账户自设时显示打法名，没设标明「跟随 agent 打法」，
+                # 避免 agent 把 agent 打法和账户打法混为一谈。
+                playbook = account.get("playbook")
+                if isinstance(playbook, Mapping) and playbook.get("source") == "account":
+                    playbook_name = (
+                        playbook.get("name")
+                        or playbook.get("key")
+                        or playbook.get("playbook_id")
+                    )
+                    label += f"（打法 {playbook_name}）"
+                else:
+                    label += "（跟随 agent 打法）"
                 lines.extend(["", f"#### {label}"])
                 rules = account.get("rules")
                 if not isinstance(rules, Mapping):
@@ -1377,11 +1399,73 @@ def _fmt_day(value: Any) -> str:
     return text[5:10] if len(text) >= 10 else text
 
 
-def _daily_label(items: list[dict[str, Any]]) -> str:
-    """日线类数据（指数 / 板块）的时点：**全部同一个交易日**就只标一次。
+#: 静默期资讯摘要段（owner 2026-11-30）。**只在有待补资讯时出现**：没有待补资讯时
+#: `_quiet_news_text` 返回空串，唤醒上下文与改造前逐字节一致，不多花一个 token。
+QUIET_NEWS_DIGEST_TITLE = "## 静默期资讯摘要（历史，非实时）"
 
-    盘中所有指数/板块都是上一交易日的收盘，逐条标 `（11-26 收盘）` 会重复六次，
-    把一段本该几百 token 的块撑成噪声。只有日期不一致（部分缺失/部分旧）时才逐条标。
+#: 单条标题上限：再长就是正文了，截断让 agent 用 `news_get` 按编号拉全文。
+QUIET_NEWS_TITLE_MAX_CHARS = 60
+
+
+def _quiet_range(digest: dict[str, Any]) -> str:
+    """摘要覆盖的时间范围：`（11-30 15:00 – 11-30 16:05）`；拿不到就给空串。"""
+    start = str(digest.get("range_start") or "")
+    end = str(digest.get("range_end") or "")
+    if len(start) < 16 or len(end) < 16:
+        return ""
+    return f"（{_fmt_day(start)} {_fmt_clock(start)} – {_fmt_day(end)} {_fmt_clock(end)}）"
+
+
+def _quiet_news_text(ctx: WakeContext) -> str:
+    """「静默期累计的资讯」摘要：时间范围 + 总条数 + 重要度前 N 条。
+
+    静默期内被跳过、没进任何资讯批的新闻（`subscription_skip.reason=quiet_hours`）只在
+    窗口结束后**第一次**唤醒出现一次——服务端认领时预置 `quiet_news_digest`，之后查不到
+    待补行，这里就没有内容。必须写明「历史、非实时」：这些是昨晚的新闻，拿它追单就是拿
+    旧消息做决策；细节让 agent 用 `news_get` 按编号拉全文，别把正文塞进 prompt。
+    """
+    digest = ctx.quiet_news_digest or {}
+    items = [item for item in (digest.get("items") or []) if isinstance(item, dict)]
+    try:
+        total = int(digest.get("total") or 0)
+    except (TypeError, ValueError):
+        total = 0
+    if total <= 0 and not items:
+        return ""
+    total = max(total, len(items))
+    shown = len(items)
+    span = _quiet_range(digest)
+    if shown:
+        headline = (
+            f"- 静默期{span}累计 **{total}** 条资讯没有实时投递，"
+            f"下面按重要度列前 {shown} 条，其余 {total - shown} 条只计数。"
+            if total > shown
+            else f"- 静默期{span}累计 **{total}** 条资讯没有实时投递，全部列在下面（按重要度）。"
+        )
+    else:
+        headline = f"- 静默期{span}累计 **{total}** 条资讯没有实时投递（只给计数，不列条目）。"
+    lines = [QUIET_NEWS_DIGEST_TITLE, "", headline]
+    for item in items:
+        clock = f"{_fmt_day(item.get('as_of'))} {_fmt_clock(item.get('as_of'))}".strip()
+        title = str(item.get("title") or "").strip() or "（无标题）"
+        title = title[:QUIET_NEWS_TITLE_MAX_CHARS]
+        source = str(item.get("source_label") or item.get("source") or "").strip()
+        news_id = item.get("news_id")
+        ref = f"{source} #{news_id}".strip() if news_id else source
+        lines.append(f"  - [{clock}] {title}" + (f"（{ref}）" if ref else ""))
+    lines.append(
+        "- **这些是静默期间已经发生的资讯（历史），不是刚发生的新闻**：不要据此追涨杀跌；"
+        "要核对细节用 `news_get` 按编号查全文。"
+    )
+    return "\n".join(lines)
+
+
+def _daily_label(items: list[dict[str, Any]]) -> str:
+    """日线类数据（板块）的时点：**全部同一个交易日**就只标一次。
+
+    盘中板块日线都是上一交易日的收盘，逐条标 `（11-26 收盘）` 会重复，把一段本该
+    几百 token 的块撑成噪声。只有日期不一致（部分缺失/部分旧）时才逐条标。
+    指数段不走这里——它有实时口径，见 `_index_label`。
     """
     days = {_fmt_day(item.get("as_of")) for item in items if item.get("stale")}
     if len(days) == 1:
@@ -1394,6 +1478,46 @@ def _item_mark(item: dict[str, Any], *, grouped: bool) -> str:
     if item.get("price") is None and item.get("change_pct") is None:
         return "（缺失）"
     if item.get("stale") and not grouped:
+        return f"（{_fmt_day(item.get('as_of'))} 收盘）"
+    return ""
+
+
+def _index_label(items: list[dict[str, Any]]) -> str:
+    """指数段的时点：**实时 / 回落到收盘 / 收盘**三种口径必须写清楚，不许含糊。
+
+    盘中的日线永远落后一个交易日，所以指数段可能混着两种口径：实时报价
+    （`source="live"`）和回落/收盘的日线。同一口径且同一时点才整组标一次，
+    混着时返回空串，交给 `_index_item_mark` 逐条标（上证实时、深证收盘这种）。
+    """
+    sources = {str(item.get("source") or "db") for item in items}
+    clocks = {
+        _fmt_clock(item.get("observed_at"))
+        for item in items
+        if item.get("source") == "live" and item.get("observed_at")
+    }
+    if sources == {"live"} and clocks:
+        return f"（实时 {next(iter(clocks))}）" if len(clocks) == 1 else "（实时）"
+    if sources == {"db"}:
+        fallback = [item for item in items if item.get("fallback_reason")]
+        days = {_fmt_day(item.get("as_of")) for item in fallback if item.get("as_of")}
+        if fallback and len(fallback) == len(items) and len(days) == 1:
+            return f"（实时不可用，回落到 {next(iter(days))} 收盘）"
+        close_days = {_fmt_day(item.get("as_of")) for item in items if item.get("as_of")}
+        if not fallback and len(close_days) == 1:
+            return f"（{next(iter(close_days))} 收盘）"
+    return ""
+
+
+def _index_item_mark(item: dict[str, Any]) -> str:
+    """单条指数的时点标记（整组已标过时不调用）。"""
+    if item.get("price") is None and item.get("change_pct") is None:
+        return "（缺失）"
+    if item.get("source") == "live":
+        clock = _fmt_clock(item.get("observed_at")) if item.get("observed_at") else "—"
+        return f"（实时 {clock}）"
+    if item.get("fallback_reason"):
+        return f"（实时不可用，{_fmt_day(item.get('as_of'))} 收盘）"
+    if item.get("as_of"):
         return f"（{_fmt_day(item.get('as_of'))} 收盘）"
     return ""
 
@@ -1415,11 +1539,11 @@ def _quote_snapshot_lines(ctx: WakeContext) -> list[str]:
 
     indexes = [item for item in (snapshot.get("indexes") or []) if isinstance(item, dict)]
     if indexes:
-        label = _daily_label(indexes)
+        label = _index_label(indexes)
         parts = [
             f"{item.get('name') or item.get('key')} {_fmt_price(item.get('price'))} "
             f"{_fmt_pct(item.get('change_pct'))}"
-            f"{_item_mark(item, grouped=bool(label))}"
+            f"{'' if label else _index_item_mark(item)}"
             for item in indexes
         ]
         lines.append(f"- 指数{label}：" + " ｜ ".join(parts))
@@ -1801,6 +1925,7 @@ def _registered_tools_text(*, trading_enabled: bool, capabilities: Sequence[str]
     """从轻量能力目录生成工具清单，避免 listener 导入服务端 MCP/FastAPI 栈。"""
     from app.agent.domain.tool_capabilities import (
         ACCOUNT_READ_TOOLS,
+        CATALOG_READ_TOOLS,
         MARKET_READ_TOOLS,
         OWNER_CONFIG_TOOLS,
         STRATEGY_READ_TOOLS,
@@ -1813,7 +1938,9 @@ def _registered_tools_text(*, trading_enabled: bool, capabilities: Sequence[str]
         ("行情与研究", MARKET_READ_TOOLS),
         ("账户与交易", ACCOUNT_READ_TOOLS | TRADING_WRITE_TOOLS),
         ("订阅、唤醒与记忆", STRATEGY_READ_TOOLS | STRATEGY_WRITE_TOOLS),
-        ("角色、打法与账户配置", OWNER_CONFIG_TOOLS),
+        # 目录读（role_list 等）与 owner 配置面放同组：都是「我的配置」入口，
+        # 前者默认可见、后者需 strategy.config（D1）。
+        ("角色、打法与账户配置", CATALOG_READ_TOOLS | OWNER_CONFIG_TOOLS),
     )
     names = sorted(catalog) if catalog is not None else sorted(
         MARKET_READ_TOOLS
@@ -1821,6 +1948,7 @@ def _registered_tools_text(*, trading_enabled: bool, capabilities: Sequence[str]
         | TRADING_WRITE_TOOLS
         | STRATEGY_READ_TOOLS
         | STRATEGY_WRITE_TOOLS
+        | CATALOG_READ_TOOLS
         | OWNER_CONFIG_TOOLS
     )
     visible = set(visible_tool_names(names, capabilities, trading_enabled))
@@ -1942,6 +2070,18 @@ def build_resume_sections(
             ),
         )
     ]
+    # 静默期资讯摘要（owner 2026-11-30）：续用轮同样要补——上一轮会话里没有这段历史，
+    # 而它只在窗口结束后第一次唤醒出现，不能因为走 resume 就丢掉。
+    quiet_news_text = _quiet_news_text(ctx)
+    if quiet_news_text:
+        sections.append(
+            PromptSection(
+                key="quiet_news",
+                title=QUIET_NEWS_DIGEST_TITLE,
+                source="wake.claim",
+                text=quiet_news_text,
+            )
+        )
     # 增量段（item 273-S3）：事件增量与行情流跟在同一处——续用轮只发「自上次唤醒以来
     # 新增的东西」，没有内容时整段省略（不写「无新增」「无行情流」占行）。
     for key, title, text in (
@@ -2131,6 +2271,18 @@ def build_prompt_sections(
                 "## 现在什么情况",
                 "wake.claim",
                 _situation(ctx),
+            )
+        )
+    # 静默期资讯摘要（owner 2026-11-30）：静默窗口结束后第一次唤醒才有内容，没有待补
+    # 资讯时整段不出现（不占一行，也不动前缀）。
+    quiet_news_text = _quiet_news_text(ctx)
+    if quiet_news_text:
+        sections.append(
+            PromptSection(
+                "quiet_news",
+                QUIET_NEWS_DIGEST_TITLE,
+                "wake.claim",
+                quiet_news_text,
             )
         )
     sections.append(_session_memory(ctx, memory_index))

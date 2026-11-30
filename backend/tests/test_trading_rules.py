@@ -11,6 +11,7 @@ from app.shared.kernel.trading_rules import (
     Side,
     board_of,
     calc_fee,
+    is_stock_code,
     limit_prices,
     lot_rule,
     normalize_code,
@@ -28,6 +29,20 @@ def test_normalize_code_strips_prefix_and_suffix():
         normalize_code("abcdef")
     with pytest.raises(InvalidArgument):
         normalize_code("1234567")
+
+
+def test_is_stock_code_rejects_index_and_breadth_targets():
+    """自选表里的指数短键 / 涨跌家数不是个股代码：消费侧按这个谓词过滤。"""
+    assert is_stock_code("600000")
+    assert is_stock_code("sh600000")
+    assert is_stock_code("000001.SZ")
+    assert not is_stock_code("market")
+    assert not is_stock_code("breadth")
+    assert not is_stock_code("hs300")
+    assert not is_stock_code("sh")
+    assert not is_stock_code("1234567")
+    assert not is_stock_code("")
+    assert not is_stock_code(None)
 
 
 def test_board_of():

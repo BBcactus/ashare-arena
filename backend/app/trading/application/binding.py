@@ -13,7 +13,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-from app.shared.kernel.errors import Conflict, NotFound
+from app.shared.kernel.errors import Conflict, Forbidden, NotFound
 from app.shared.kernel.time import now_utc
 from app.trading.application.capital import announce_capital_change, refund_archived_account
 from app.trading.domain.account_rules import build_account_rules
@@ -35,7 +35,56 @@ class ListAgentAccounts:
 
 
 @dataclass(slots=True)
+class BindAccountPlaybook:
+    """给账户设/清主打法（D2）。
+
+    `playbook_id=None` = 清除，回到「跟随 agent 主打法」。校验都在这里，
+    api 层只做身份（owner / agent 绑定）判定与审计：
+
+    - 账户必须存在且未归档；
+    - 带 `agent_id` 时必须是该 agent 的活跃绑定（别人的账户按「不存在」处理，
+      不泄露账户存在性）；
+    - 打法必须存在；账户配了 `allowed_playbooks` 白名单时必须在白名单内
+      （领域 `Account.set_playbook` 兜底，空数组 = 不限）。
+    """
+
+    repo: TradingRepository
+
+    async def execute(
+        self,
+        *,
+        account_id: UUID,
+        playbook_id: int | None,
+        agent_id: UUID | None = None,
+    ) -> Account:
+        account = await self.repo.get_account(account_id, for_update=True)
+        if account is None:
+            raise NotFound("账户不存在", code="account.not_found")
+        if (
+            agent_id is not None
+            and await self.repo.get_binding(agent_id, account_id) is None
+        ):
+            raise NotFound("账户不存在", code="account.not_found")
+        if account.archived:
+            raise Conflict("账户已归档，不能绑定打法", code="account.archived")
+        key = (
+            await self.repo.playbook_key_by_id(playbook_id)
+            if playbook_id is not None
+            else None
+        )
+        account.set_playbook(playbook_id, key=key)
+        await self.repo.save_account(account)
+        return account
+
+
+@dataclass(slots=True)
 class BindAccount:
+    """把账户授权给 agent（首个绑定自动成默认，重复绑定幂等）。
+
+    D3 起绑户前先校验**目标账户**的存量主打法（`_check_stored_playbook`）：
+    账户打法优先、越白名单时不会静默回退，绑完就废户，所以在绑定这一刻拒绝。
+    """
+
     repo: TradingRepository
 
     async def execute(
@@ -54,6 +103,7 @@ class BindAccount:
             raise NotFound("账户不存在", code="account.not_found")
         if account.archived:
             raise Conflict("账户已归档，不能绑定", code="account.archived")
+        await self._check_stored_playbook(account)
 
         # 一个账户同时只能绑一个 agent：被别人占着就明确报出来（并发下还有唯一索引兜底）
         holders = await self.repo.list_bindings_by_account(account_id)
@@ -107,6 +157,44 @@ class BindAccount:
             revived = await self.repo.add_binding(revived)
         await self.repo.commit()
         return revived, True
+
+    async def _check_stored_playbook(self, account: Account) -> None:
+        """绑户时校验**目标账户**的存量主打法（D3）。
+
+        账户主打法优先于 agent 主打法（D2）：存量打法越白名单时不会静默回退成
+        agent 的打法，只会在下单时被 `risk.mandate.playbook` 拒掉——等于绑完就废户。
+        所以绑定这一刻就报错，并说清是哪一户、哪套打法、怎么修（先清空账户打法，
+        或把打法加进账户白名单）。空白名单 = 不限，直接放行。
+        """
+        playbook_id = account.playbook_id
+        if playbook_id is None:
+            return
+        allowed = list(account.rules.allowed_playbooks)
+        key = await self.repo.playbook_key_by_id(playbook_id)
+        if key is not None and (not allowed or key in allowed):
+            return
+        remedy = (
+            f"请先清空账户打法（PUT /api/v1/my/accounts/{account.id}/playbook "
+            '{"clear": true}）'
+        )
+        detail = {
+            "account_id": str(account.id),
+            "playbook_id": playbook_id,
+            "playbook": key,
+            "allowed_playbooks": allowed,
+        }
+        if key is None:
+            raise Conflict(
+                f"账户 {account.id} 的存量主打法 {playbook_id} 已不存在，{remedy}后再绑定",
+                code="playbook.not_found",
+                detail=detail,
+            )
+        raise Forbidden(
+            f"账户 {account.id} 的存量主打法 {key} 不在白名单内"
+            f"（允许：{'、'.join(allowed)}）；{remedy}或把 {key} 加入白名单后再绑定",
+            code="risk.mandate.playbook",
+            detail=detail,
+        )
 
     async def _switch_default(self, agent_id: UUID, binding: AccountBinding) -> None:
         await self.repo.clear_default_binding(agent_id, except_binding_id=binding.id)

@@ -185,6 +185,21 @@ def test_install_ps1_inlines_base_url_and_actions() -> None:
     assert "Assert-PackageImports" in script
 
 
+def test_install_ps1_run_loop_exit_guards_are_syntactically_valid() -> None:
+    """三行 `if "%RC%"==... goto :done` 必须整行精确，少一个反引号就是事故。
+
+    run.cmd 的 `:loop` 是 listener 更新/崩溃后唯一的自愈机制；模板里引号靠 PowerShell 的
+    `` `" `` 转义，多写或少写一个反引号，生成的 run.cmd 就变成 `if "%RC%=="2"`（引号错位），
+    cmd 解析直接语法错误退出 255 —— 退出码 2（需要更新）/ 77（凭据问题）永远走不到
+    `goto :done`，看门狗失效，只能人工重装。只数 `goto :done` 出现次数测不出这类手误
+    （2026-11-30 实测事故），所以这里按整行比对。
+    """
+    script = render_install_ps1("https://arena.example.com")
+    actual = {line.strip() for line in script.splitlines() if "goto :done" in line}
+    expected = {f'"if `"%RC%`"==`"{code}`" goto :done",' for code in ("0", "2", "77")}
+    assert actual == expected
+
+
 def test_install_sh_inlines_base_url_and_systemd() -> None:
     script = render_install_sh("https://arena.example.com")
     assert 'BASE_URL="https://arena.example.com"' in script
@@ -451,6 +466,26 @@ def test_generated_install_ps1_parses(tmp_path: Path) -> None:
 def test_capabilities_cover_listener_features() -> None:
     # 能力清单是前端「你缺什么」的唯一依据，写死在这里防止悄悄少一项
     assert set(CAPABILITIES) >= {"turn_stream", "blocks", "cancel", "room_chat", "attachments"}
+
+
+def test_release_version_has_single_source() -> None:
+    """发布版本只能出现在 `listener/__init__.py`：接口、心跳、安装脚本都从它读。
+
+    踩过的坑：能力更新了但版本没 bump，`/listener/version` 与心跳都显示「已最新」，
+    自动更新通道静默失效，owner 只能手工换包。版本号一旦散落成第二处常量，
+    两处比对就会各说各话。能力下限（如「要求 listener ≥ 1.2.0」）不是发布版本，
+    不受这条约束。
+    """
+    package_init = (
+        Path(__file__).resolve().parents[1] / "app" / "agent" / "listener" / "__init__.py"
+    )
+    app_root = package_init.parents[2]  # backend/app
+    offenders = sorted(
+        path.relative_to(app_root).as_posix()
+        for path in app_root.rglob("*.py")
+        if path != package_init and __version__ in path.read_text(encoding="utf-8")
+    )
+    assert offenders == []
 
 
 def test_run_script_rereads_version_inside_the_loop() -> None:

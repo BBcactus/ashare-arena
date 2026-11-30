@@ -27,6 +27,7 @@ from app.marketdata.domain.models import (
     DragonTiger,
     DtStock,
     FlowTick,
+    IndexQuote,
     Kline,
     LhbDetail,
     LhbSeat,
@@ -48,6 +49,7 @@ from app.marketdata.domain.models import (
     ZbStock,
     ZtStock,
 )
+from app.marketdata.infrastructure.circuit import UpstreamBlocked
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.calendar import TradingCalendar
 from app.shared.infra.raw_store import RawStore
@@ -106,6 +108,13 @@ QUOTE_FIELDS = "f43,f44,f45,f46,f47,f48,f57,f58,f59,f60,f86,f169,f170"
 # ulist.np/get 的字段编号与 stock/get 不同：f2 现价 / f3 涨跌幅% / f12 代码 /
 # f14 名称 / f17 开 / f15 高 / f16 低 / f18 昨收 / f124 快照时间戳。
 ULIST_FIELDS = "f2,f3,f5,f6,f8,f12,f14,f15,f16,f17,f18,f124"
+# 指数实时报价字段：f2 现价 / f3 涨跌幅% / f4 涨跌额 / f6 成交额 / f12 代码 /
+# f13 市场 / f14 名称 / f15 高 / f16 低 / f17 开 / f18 昨收 / f124 行情时间戳。
+# 指数与个股在 `ulist` 里的字段编号一致，但指数不看涨跌停、也不要求有成交量。
+INDEX_QUOTE_FIELDS = "f2,f3,f4,f6,f12,f13,f14,f15,f16,f17,f18,f124"
+# 指数盘中实时缓存 10s：与前端 `/market/indexes` 的轮询同频。刻意不复用全局
+# `quote_ttl`（20s）——顶栏/大盘卡需要更快跟上分时，个股行情不需要。
+INDEX_QUOTE_TTL = 10.0
 # 个股详情附加字段：换手率/市盈率/量比/总市值/流通市值/市净率/主力净流入/行业
 PROFILE_FIELDS = "f8,f9,f10,f12,f20,f21,f23,f62,f100"
 QUOTE_FIELDS1 = "f1,f2,f3,f4,f5,f6"
@@ -410,6 +419,61 @@ class EastmoneyAdapter:
         except DataUnavailable as exc:
             logger.info("ulist 批量行情失败，退化为单只并发：%s", exc)
         return await self._fetch_quotes_each(normalized)
+
+    async def get_index_quotes(self, secids: list[str]) -> dict[str, IndexQuote]:
+        """批量指数实时报价（`/market/indexes` 盘中叠加用），按 secid 索引。
+
+        一次 `ulist.np/get` 拿全部；没有现价（停牌/上游只回壳）的行直接跳过，
+        不当 0——盘中的「拿不到」和「没变化」是两件事。缓存 10s，与前端轮询同频。
+        """
+        wanted = list(dict.fromkeys(s.strip() for s in secids if s and s.strip()))
+        if not wanted:
+            return {}
+        cache_key = "index_quotes:" + ",".join(sorted(wanted))
+        return await self._cache.get_or_set(
+            cache_key,
+            INDEX_QUOTE_TTL,
+            lambda: self._fetch_index_quotes(wanted),
+        )
+
+    async def fetch_index_quotes(self, secids: list[str]) -> dict[str, IndexQuote]:
+        """直取上游、**不读本适配器缓存**。
+
+        给 `infrastructure/index_quotes.py` 的进程级缓存用：10s 的 TTL 只由那一层
+        拥有（它按整张指数目录合并刷新，键是单个 secid）。两层缓存叠起来会让顶栏
+        最坏看到 20s 前的点位，而「实时」不该这样打折。
+        """
+        wanted = list(dict.fromkeys(s.strip() for s in secids if s and s.strip()))
+        if not wanted:
+            return {}
+        return await self._fetch_index_quotes(wanted)
+
+    async def _fetch_index_quotes(self, secids: list[str]) -> dict[str, IndexQuote]:
+        payload = await self._get_json(
+            f"{self._base}/api/qt/ulist.np/get",
+            {
+                "ut": PUSH2_UT,
+                "fltt": "2",
+                "invt": "2",
+                "fields": INDEX_QUOTE_FIELDS,
+                "secids": ",".join(secids),
+            },
+            endpoint="ulist.np/get",
+        )
+        diff = (((payload or {}).get("data") or {}).get("diff")) or []
+        if isinstance(diff, dict):  # 有的接口返回 { "0": {...} }
+            diff = list(diff.values())
+        ingested = now_utc()
+        result: dict[str, IndexQuote] = {}
+        for item in diff:
+            try:
+                quote = self.parse_index_quote(item, ingested_at=ingested)
+            except DataUnavailable:
+                continue
+            result[quote.secid] = quote
+        if not result:
+            raise DataUnavailable(f"指数实时报价无数据: {secids[:5]}…")
+        return result
 
     async def get_stock_extras(self, code: str) -> StockExtras:
         """个股详情页的估值/资金字段（东财 ulist 专有；腾讯/新浪没有这些列）。"""
@@ -1576,6 +1640,9 @@ class EastmoneyAdapter:
         headers = _EM_HEADERS
         last_error: Exception | None = None
         for attempt in range(self._retries):
+            if attempt:
+                # 退避放在「上一次真发过」之后：熔断短路时不该再空转等待
+                await asyncio.sleep(0.3 * (2 ** (attempt - 1)))
             try:
                 resp = await self._client.get(
                     url, params=params, headers=headers, timeout=self._timeout
@@ -1586,9 +1653,17 @@ class EastmoneyAdapter:
                 payload = resp.json()
                 await self._save_raw(endpoint, params, payload, resp.status_code)
                 return payload
+            except UpstreamBlocked as exc:
+                # 上游闸门主动拦截（熔断冷却 / 限速等待超时）：一个字节都没发，
+                # 重试只会加深封禁、把调用方阻塞得更久 → 立刻交还降级链
+                last_error = exc
+                logger.debug(
+                    "eastmoney endpoint=%s 上游拦截，跳过重试 source=upstream_blocked",
+                    endpoint,
+                )
+                break
             except (httpx.HTTPError, ValueError) as exc:
                 last_error = exc
-                await asyncio.sleep(0.3 * (2**attempt))
                 logger.warning(
                     "eastmoney request failed endpoint=%s attempt=%s err=%s",
                     endpoint,
@@ -1655,6 +1730,71 @@ class EastmoneyAdapter:
             low=_dec(data.get("f45")),
             as_of=_epoch_to_cn(data.get("f86")) or ingested_at,
             ingested_at=ingested_at,
+        )
+
+    @staticmethod
+    def parse_index_quote(data: dict[str, Any], *, ingested_at: datetime) -> IndexQuote:
+        """解析 `ulist.np/get` 的一行指数报价（字段见 `INDEX_QUOTE_FIELDS`）。
+
+        `secid` 由响应里的 `f13`（市场）+ `f12`（代码）还原：指数代码跨市场会重名
+        （`000001` 既是上证也是平安），只留 `f12` 会把两个市场混成一个 key。
+        没有现价/昨收的行视为停牌或无报价，抛 `DataUnavailable` 让调用方跳过。
+
+        `f13` 用 `is None` 判空而**不能**用 `or`：深市/北交的 `f13` 是整数 `0`，
+        `0 or ""` 会把它当缺失，15 个 `0.`/`2.` 前缀的指数因此全被跳过
+        （2026-11-30 现场：沪深同批请求只有沪市拿到 live）。
+        """
+        code = "" if data.get("f12") is None else str(data["f12"]).strip()
+        market = "" if data.get("f13") is None else str(data["f13"]).strip()
+        if not code or not market.isdigit():
+            raise DataUnavailable(f"指数报价缺 secid: f12={data.get('f12')!r} f13={data.get('f13')!r}")
+        price = _dec(data.get("f2"))
+        if price is None or price <= 0:
+            raise DataUnavailable(f"{market}.{code} 无现价（停牌或无报价）")
+        prev_close = _dec(data.get("f18"))
+        change_raw = _dec(data.get("f3"))
+        if change_raw is not None:
+            change_pct: Decimal | None = (change_raw / Decimal(100)).quantize(
+                Decimal("0.000001"), rounding=ROUND_HALF_UP
+            )
+        elif prev_close is not None and prev_close > 0:
+            change_pct = (price / prev_close - 1).quantize(
+                Decimal("0.000001"), rounding=ROUND_HALF_UP
+            )
+        else:
+            change_pct = None
+        high = _dec(data.get("f15"))
+        low = _dec(data.get("f16"))
+        # 指数的开盘价是 `f17`（`f46` 对指数为 "-"，别拿个股的字段编号套过来）。
+        # 但上游偶尔会串字段/停牌脏值，开盘价必须落在当日高低区间内；越界就置 None 并
+        # 告警，宁缺也不拿错误数字冒充开盘价（2026-11-30 现场：接口把上一交易日 open
+        # 混进今日 OHLC，sh open=3482.38 < low=3592.51）。
+        open_ = _dec(data.get("f17"))
+        if open_ is not None and low is not None and high is not None and not (
+            low <= open_ <= high
+        ):
+            logger.warning(
+                "指数 %s.%s 开盘价越界，置 None: open=%s high=%s low=%s",
+                market,
+                code,
+                open_,
+                high,
+                low,
+            )
+            open_ = None
+        return IndexQuote(
+            secid=f"{market}.{code}",
+            code=code,
+            name=str(data.get("f14") or "").strip(),
+            price=price,
+            change_pct=change_pct,
+            prev_close=prev_close,
+            high=high,
+            low=low,
+            amount=_dec(data.get("f6")),
+            as_of=_epoch_to_cn(data.get("f124")) or ingested_at,
+            ingested_at=ingested_at,
+            open=open_,
         )
 
     @staticmethod

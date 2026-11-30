@@ -8,10 +8,12 @@
 
 - 每个工具必须在这里登记一个能力（`test_mcp_tool_capabilities` 守完整性，漏登记会挂）；
 - `trading.write` 只有「能开仓的角色」才给（`capabilities.can_trade`）；
-- `strategy.config`（`OWNER_CONFIG_TOOLS`）是 **owner 配置面**：角色 / 打法 / 比赛 / 派活 /
-  本金池这类「给 agent 定规矩」的工具。它**默认不挂**，只有 owner 在角色能力里显式写
-  `strategy.config` 才挂——`*` 不覆盖它（`has_explicit_capability`），否则交易角色的默认
-  能力就是 `*`，分层等于没做。理由见 `docs/role-kinds.md` §二、§三；
+- `strategy.config`（`OWNER_CONFIG_TOOLS`）是 **owner 配置面**：角色 / 打法的写操作、比赛 /
+  派活 / 本金池这类「给 agent 定规矩」的工具。它**默认不挂**，只有 owner 在角色能力里
+  显式写 `strategy.config` 才挂——`*` 不覆盖它（`has_explicit_capability`），否则交易角色的
+  默认能力就是 `*`，分层等于没做。理由见 `docs/role-kinds.md` §二、§三；
+- 角色模板与打法模板的**读**（`CATALOG_READ_TOOLS`）不是配置动作，归 `strategy.read`，
+  默认交易角色就能看见——agent 选型 / 自查需要目录；写操作仍留在配置面；
 - `agent_whoami` / `wake_done` / `room_noop` / `session_rotate` 是会话生命线，**永远可见**——
   否则角色配错能力会让 agent 连「我是谁」都查不到、连收尾和换会话都做不了；
 - 未登记的新工具运行时按**可见**处理（宁可多给一个读工具，也不让漏登记把全量工具
@@ -72,6 +74,13 @@ STRATEGY_WRITE_TOOLS: frozenset[str] = frozenset(
         "event_create",
         "session_rotate",
         "subscribe_update",
+        # 账户级主打法（D2）：写自己已绑定账户的策略选择，不动钱；执行闸门在
+        # trading 用例（绑定归属 + 账户白名单），不是工具可见性。
+        "account_playbook_bind",
+        # 换角色申请（D4）：只是**提申请**，不改任何配置——批准权在 owner 的 REST。
+        # 归 strategy.write 而不是 OWNER_CONFIG_TOOLS：研究角色最需要用它申请开交易，
+        # 挂到 owner 配置面等于「想要权限的角色反而看不到求权限的入口」。
+        "agent_config_request",
     }
 )
 
@@ -91,12 +100,24 @@ STRATEGY_READ_TOOLS: frozenset[str] = frozenset(
     }
 )
 
-#: **owner 配置面**（item 274 §3.3）：给 agent 定规矩的工具——角色模板、打法模板、比赛、
+#: 角色模板 / 打法模板的**目录读**（item 275 D1）：选型与自查的输入，不是配置动作。
+#: 归 `strategy.read`（`*` 默认可读）；创建 / 修改 / 删除 / 分享仍在 `OWNER_CONFIG_TOOLS`，
+#: 需要 owner 显式开通 `strategy.config`。
+CATALOG_READ_TOOLS: frozenset[str] = frozenset(
+    {
+        "role_list",
+        "role_get",
+        "playbook_list",
+        "playbook_get",
+    }
+)
+
+#: **owner 配置面**（item 274 §3.3）：给 agent 定规矩的工具——角色/打法的**写操作**、比赛、
 #: 派活、本金池。默认不挂给普通 agent，只有 owner 在角色能力里显式写 `strategy.config`
 #: 才可见（`*` 不覆盖）。逐条理由：
 #:
 #: - `role_*`：`role_update` 能改自己角色的 capabilities——挂给 agent 等于让它给自己发权限，
-#:   是提权路径；`role_get`/`role_list` 的 mandate/allowed_playbooks 已在首包与 `/agent/me` 里；
+#:   是提权路径；目录读 `role_list`/`role_get` 已移出到 `CATALOG_READ_TOOLS`；
 #: - `playbook_*`：同理（打法模板是 owner 侧基线，agent 生成的私有打法也要 owner 挂上才生效）；
 #: - `contest_*`：报名/退赛/报名费是 owner 决策面（`contest_withdraw` 不可逆，item 236 实测
 #:   agent 自己把报名退掉了）；比赛状态对判断不构成输入；
@@ -104,16 +125,12 @@ STRATEGY_READ_TOOLS: frozenset[str] = frozenset(
 #: - `capital_pool_get`：本金池是 owner 的分配面，agent 看钱走 `account_query`。
 OWNER_CONFIG_TOOLS: frozenset[str] = frozenset(
     {
-        # 角色模板
-        "role_list",
-        "role_get",
+        # 角色模板（写）
         "role_create",
         "role_update",
         "role_delete",
         "role_share",
-        # 打法模板
-        "playbook_list",
-        "playbook_get",
+        # 打法模板（写）
         "playbook_create",
         "playbook_update",
         "playbook_delete",
@@ -146,6 +163,7 @@ TOOL_CAPABILITIES: dict[str, str] = {
     **{name: CAP_ACCOUNT_READ for name in ACCOUNT_READ_TOOLS},
     **{name: CAP_TRADING_WRITE for name in TRADING_WRITE_TOOLS},
     **{name: CAP_STRATEGY_READ for name in STRATEGY_READ_TOOLS},
+    **{name: CAP_STRATEGY_READ for name in CATALOG_READ_TOOLS},
     **{name: CAP_STRATEGY_WRITE for name in STRATEGY_WRITE_TOOLS},
     **{name: CAP_STRATEGY_CONFIG for name in OWNER_CONFIG_TOOLS},
 }
@@ -270,6 +288,7 @@ def split_tools(
 __all__ = [
     "ACCOUNT_READ_TOOLS",
     "ALWAYS_VISIBLE_TOOLS",
+    "CATALOG_READ_TOOLS",
     "MARKET_READ_TOOLS",
     "OWNER_CONFIG_TOOLS",
     "STRATEGY_READ_TOOLS",

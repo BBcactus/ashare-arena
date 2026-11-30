@@ -77,6 +77,8 @@ class FakeRepo:
         self.role_gates: dict[int, object] = {}
         # item 275 / S2：agent_id → 主打法 key（打法白名单闸门用）
         self.playbooks: dict[int, str] = {}
+        # D2：playbook_id → key（账户主打法解析用）
+        self.playbook_keys: dict[int, str] = {}
         self.securities = {"600000": Security("600000", "浦发银行", "SH", "main", False, "listed")}
         self._next_order_id = 1
         self.commits = 0
@@ -120,6 +122,14 @@ class FakeRepo:
 
     async def agent_playbook_key(self, agent_id: UUID):
         return self.playbooks.get(agent_id)
+
+    async def playbook_key_by_id(self, playbook_id: int):
+        return self.playbook_keys.get(playbook_id)
+
+    async def playbook_id_by_key(self, key: str):
+        return next(
+            (pid for pid, value in self.playbook_keys.items() if value == key), None
+        )
 
     async def security(self, code: str):
         return self.securities.get(code)

@@ -244,10 +244,11 @@ class TradingRepository(Protocol):
     async def agent_role_gate(self, agent_id: UUID) -> RoleTradingGate | None:
         """agent 绑定角色的交易闸门（item 111 / S2）。
 
-        `None` 表示 agent 不存在 / 角色行已删 / 角色字段缺——三种都按「历史行为」
-        （无角色闸门）放过，**不是** fail closed：角色表是授权模板，删角色不应
-        让存量 agent 在升级后突然不能交易；真正的禁交易靠 `trading_enabled=false`
-        这条显式配置。
+        `None` 只表示 **agent 不存在**（下单路径随后会因没有账户绑定而拒，不必另造错误）。
+
+        agent 存在但角色行查不到（角色被删 / 改名没回写）**不是** `None`：实现必须
+        fail-closed 抛 `Forbidden(code="role.not_found")`。旧口径「查不到按历史行为放过」
+        会让删掉一个禁交易角色变成「给挂在上面的 agent 提权」——授权查不到就当作没有授权。
         """
         ...
 
@@ -255,10 +256,19 @@ class TradingRepository(Protocol):
         """agent 的主打法 key（item 275 / S2 打法白名单闸门用）。
 
         订单本身不携带打法（`PlaceOrderCommand` 没有 playbook 字段，MCP 面也不透传），
-        所以「这张单按什么打法下」只能取 agent 绑定的主打法（`agent.playbook_id`）。
+        所以「这张单按什么打法下」先取**账户**主打法（`capital_account.playbook_id`），
+        账户没设才回退这里（`agent.playbook_id`）。
         `None` 表示 agent 不存在 / 没绑主打法 / 打法行已删——由调用方按
         `AccountRules.allowed_playbooks` 是否非空决定放过还是 fail-closed 拒。
         """
+        ...
+
+    async def playbook_key_by_id(self, playbook_id: int) -> str | None:
+        """打法 id → key（账户主打法解析 / 下单闸门用）。行不存在返回 `None`。"""
+        ...
+
+    async def playbook_id_by_key(self, key: str) -> int | None:
+        """打法 key → id（绑定入口用；白名单存的是 key，`capital_account` 存 id）。"""
         ...
 
     # 熔断（事故态，账户 × 交易日 × 种类唯一）

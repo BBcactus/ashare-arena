@@ -553,6 +553,26 @@ export function useUpdateDailyWakeLimit(agentId: AgentId) {
   });
 }
 
+/**
+ * 运行预算的部分更新：只传改过的键，`null` = 删掉该项、回落平台默认。
+ * 与整条 PUT 的区别是**不动 `on`/`where`**——详情页齿轮与订阅 tab 各改各的不会互相覆盖。
+ */
+export interface SubscriptionBudgetInput {
+  max_wakes_per_day?: number | null;
+  max_tokens_per_day?: number | null;
+  quiet_hours?: [number, number] | null;
+  coalesce_ms?: number | null;
+}
+
+export function useUpdateSubscriptionBudget(agentId: AgentId) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: SubscriptionBudgetInput) =>
+      apiPatch<AgentSubscription>(`/my/agents/${agentId}/subscription/budget`, input),
+    onSuccess: (data) => qc.setQueryData(["user", "agent", agentId, "subscription"], data),
+  });
+}
+
 export interface SubscriptionDelivery {
   event_id: number;
   title: string;

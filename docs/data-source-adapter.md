@@ -2,9 +2,9 @@
 title: 数据源接入指南
 aliases: [Data Source Adapter Guide, 接入自己的数据源, 换数据源]
 status: living
-updated: 2026-11-23
+updated: 2026-11-30
 tags: [doc/guide, domain/marketdata]
-code_anchor: [backend/app/marketdata/infrastructure/registry.py, backend/app/marketdata/infrastructure/template.py]
+code_anchor: [backend/app/marketdata/infrastructure/registry.py, backend/app/marketdata/infrastructure/template.py, backend/app/marketdata/infrastructure/circuit.py, backend/app/marketdata/infrastructure/ratelimit.py, backend/app/marketdata/infrastructure/index_quotes.py, backend/app/marketdata/infrastructure/transport.py]
 ---
 
 # 数据源接入指南（外部开发者版）
@@ -179,12 +179,133 @@ MARKETDATA_FALLBACK_SOURCES=tencent,sina
 2. 在 `backend/app/system/infrastructure/datasource_probe.py` 加 `_probe_<key>`（缺了探活会报「端点 X 没有探活实现」）；
 3. 跑注册表测试，确认 source / degradation_options 都能解析。
 
+## 四之一、上游缓存与熔断（2026-11-30 东财封禁事故的整改）
+
+> 事故：指数卡上线后 10:46 起东财对服务器 IP 反爬封禁，`push2his` 的 `kline/get`、
+> `stock/get` 全被 reset。根因不是「请求太多」，而是**失败后还在放大请求**：顶栏快照
+> 按指数逐只拉 `kline/get count=2`，每次失败再 ×3 重试，前端 10s 轮询一拍重来一遍；
+> 腾讯兜底 host 对该出口返回 501，等于每拍白打。单浏览器实测 60 秒打 162 次上游。
+
+四层防线，各自职责不重叠：
+
+| 层 | 文件 | 作用 | 可调项 |
+|---|---|---|---|
+| 数量 | `infrastructure/index_quotes.py` | 指数实时报价**进程级** 10s 缓存；一次刷新按整张指数目录（`index_catalog.all_indexes()`）补齐，键是单个 secid | `DEFAULT_QUOTE_TTL=10`、`DEFAULT_GRACE_SECONDS=120` |
+| 批量 | 用例只调一次 | `GetIndexSnapshot` / `ListIndexes` 都只取一次批量 `ulist`，不逐指数拉 K 线 | — |
+| 速率 | `infrastructure/ratelimit.py` | **事前**限速：按 host 令牌桶，同一 host 所有调用方共用一份配额（见下「上游限速」） | `MARKET_UPSTREAM_RATE_LIMIT=8`、`MARKET_UPSTREAM_RATE_BURST=16`、`MARKET_UPSTREAM_RATE_MAX_WAIT=2` |
+| 止血 | `infrastructure/circuit.py` | 按 **host** 计连续失败，≥N 次冷却 T 秒，冷却期内一个字节都不发（`SourceCoolingDown`），期满只放一个探针 | `MARKETDATA_CIRCUIT_FAILURES=3`、`MARKETDATA_CIRCUIT_COOLDOWN=60` |
+
+要点：
+
+- **缓存是应用层的，不是适配器层的**。适配器的 `get_index_quotes` 自带 10s 缓存，但缓存键
+  是 secids 集合：顶栏要 6 个、行情页要 14 个 → 两个键 → 10 秒内两次上游。`IndexQuoteCache`
+  按单 secid 存，并带 `prefetch` 全集补齐，所以「上游次数只跟时间有关，跟调用方数量无关」。
+  容器因此注入 `EastmoneyAdapter.fetch_index_quotes`（**不读**适配器缓存，10s 策略只有一层主人）。
+- **刷新失败不清空**：`grace_seconds` 内继续返回旧报价（顶栏显示几十秒前的点位，比退回上一
+  交易日收盘更接近事实，`as_of` 会如实带出来），超期才退回日线。
+- **熔断在传输层**（`CircuitBreakerTransport`）：所有适配器共用一个 client，也就共用一份
+  「哪个 host 正在冷却」的计数；`push2`（`ulist` 还活着）与 `push2his`（`kline/get` 被 reset）
+  是两个边缘，**按 host 计数不互相连坐**。日志标记：`event=upstream.cooling_down source=eastmoney
+  host=… failures=N`、`event=upstream.recovered`、debug 的 `event=upstream.suppressed`。
+- **冷却期不再重试**：`EastmoneyAdapter._get_json` 识别 `SourceCoolingDown` 立即 `break`
+  （`SourceCoolingDown` 继承 `httpx.ConnectError`，其余适配器与 fallback 链的
+  `except httpx.HTTPError` 照旧降级，不必逐个改捕获）。
+- **5xx 都算源不可用**（含 501）：只挡 502/503/504 会把腾讯 `web.ifzq.gtimg.cn` 的 501 当成
+  「边缘活着」，白打每一拍。
+- **腾讯日线主备双 host**：`TENCENT_KLINE_HOSTS = (web.ifzq.gtimg.cn, proxy.finance.qq.com/ifzqgtimg)`
+  主失败自动切备并粘住 `TENCENT_HOST_STICKY=600s`，到期再回头探主。
+
+实测（假上游回放，一台浏览器顶栏 + 行情页各 10s 一拍，60 秒）：
+
+| 场景 | 改前 | 改后 |
+|---|---|---|
+| 上游正常 | 24 次/分（`ulist` 6 + `kline/get` 18） | **6 次/分**（`ulist` 6） |
+| 上游全 reset（封禁现场） | **162 次/分**（kline 108 + ulist 18 + 腾讯 36） | **3 次/60 秒**（3 次失败后熔断，其余 11 拍被拦，一个字节未发） |
+
+多进程部署前注意：缓存是进程内的（`TTLCache` / `IndexQuoteCache`），熔断计数也是进程内的；
+多 worker 时上游次数会按 worker 数线性放大，届时要换 Redis 或让单一采集进程供数
+（见 `docs/architecture.md` 的部署前提）。
+
+### 上游限速（事前掐住扇出）
+
+熔断是**事后**止损——要等同一 host 连挂 3 次才冷却；但封禁前那一轮扇出本身就已经在
+「越试越像攻击」了。补的是事前那一段：`infrastructure/ratelimit.py` 按 **host** 维护
+令牌桶，挂在 HTTP 出口的唯一咽喉 `transport.build_client` 上，所以**所有调用方共享一份
+配额**——REST 轮询、定时采集、agent 工具都走同一个 client，不存在绕过限速的路径。
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `MARKET_UPSTREAM_RATE_LIMIT` | `8.0` | 单进程单 host 的稳态速率（req/s）。事故现场 162 次/60 秒 ≈ 2.7 req/s 就被反爬，8 给正常合批留约 3 倍余量；设 `0` 关闭限速（本地调试/压测） |
+| `MARKET_UPSTREAM_RATE_BURST` | `16` | 桶容量：冷启动/并发批次一次放完，之后匀速补 |
+| `MARKET_UPSTREAM_RATE_MAX_WAIT` | `2.0` | 排队上限（秒）。远小于 `HTTP_TIMEOUT=10`，排不上就尽快降级，不把请求叠起来 |
+
+要点：
+
+- **按 host 分桶，不全局串行**：东财（`push2` / `push2his`）的桶满了只拖慢东财，
+  腾讯 / 新浪 / 同花顺各自一个桶，与熔断的 host 口径一致。
+- **预留式排队**：`TokenBucket.reserve()` 预支一个令牌并返回「还要等多久」，并发 N 个
+  请求拿到 now、now+1/rate、now+2/rate… 互不相同的时点，各睡各的那一拍，醒来不重试。
+  重试式（取不到就 `sleep(wait)` 再试）在并发下会惊群：只有一个能拿到令牌，其余重算出
+  更小的等待，而 `monotonic + 1e-10` 在浮点精度下不前进 → 空转活锁。
+- **排队超上限即降级**：抛 `UpstreamRateLimited`（`UpstreamBlocked` →
+  `httpx.ConnectError`），适配器现有的 `except httpx.HTTPError` 转 `DataUnavailable`、
+  fallback 链照旧；带重试的适配器（东财 / 同花顺 / 竞价 / 全市场快照）识别后直接 `break`，
+  不再退避重试。日志 `event=upstream.rate_limited source=… host=… waited=…s queue=…`
+  （被延后但最终发出记 debug，排队超上限记 warning）。
+- **熔断在外、限速在内**（`build_client` 的组合顺序）：冷却期 `before_call` 直接短路，
+  根本不进限速器、**不消耗令牌**；限速超时是「我们主动没发」，`CircuitBreakerTransport`
+  也不记账——否则高负载会自己把熔断器打开，形成「限速 → 失败 → 熔断 → 更久不可用」。
+- **剩余风险**：桶在进程内，多 worker 部署时实际上游速率 = `RATE_LIMIT × worker 数`；
+  横向扩容前要换 Redis 令牌桶或让单一采集进程供数（与缓存/熔断同一条待办）。
+
+## 四之二、指数报价字段映射（f17 vs f46）
+
+东财有两套报价接口，**字段编号不通用**，最容易踩的是「开盘价」：
+
+| 接口 | 用途 | 开盘价 | 说明 |
+|---|---|---|---|
+| `push2/api/qt/stock/get` | 个股快照 | **f46** | `parse_quote` 用 `f46` |
+| `push2/api/qt/ulist.np/get` | 批量指数报价 | **f17** | `parse_index_quote` 用 `f17`（`INDEX_QUOTE_FIELDS` 只取到 `f17`） |
+
+`ulist` 里对**指数**给 `f46` 会返回 `"-"`（`f17` 才是开盘价）。2026-11-30 现场
+实测 14 个中国指数：`f17` 全部落在当日 `[f16, f17]` 区间内（如 sh `open=3600.54`
+∈ `[3592.51, 3671.34]`），`f46` 全为 `"-"`。所以**不要**把个股的 `f46` 套到指数上。
+
+`ulist` 指数报价字段（`INDEX_QUOTE_FIELDS`）：
+
+| 字段 | 含义 |
+|---|---|
+| `f2` | 现价 |
+| `f3` | 涨跌幅（%，原始值，解析时 ÷100 转 ratio） |
+| `f4` | 涨跌额 |
+| `f6` | 成交额 |
+| `f12` / `f13` | 代码 / 市场（`1.` 沪 `0.` 深 `2.` 中证） |
+| `f14` | 名称 |
+| `f15` / `f16` | 当日最高 / 最低 |
+| `f17` | **开盘价** |
+| `f18` | 昨收 |
+| `f124` | 报价时间戳（epoch 秒） |
+
+**开盘价合理性校验**（`parse_index_quote`）：`open` 必须落在当日 `[low, high]` 内，
+越界视为上游串字段/停牌脏值 → 置 `None` 并记 `WARNING`（`指数 … 开盘价越界，置 None`），
+**宁可缺口也不拿错误数字冒充开盘价**。
+
+**容易混用的坑**（2026-11-30 现场）：`/market/indexes` 一度给出 `sh open=3482.38`
+（低于当日 `low=3592.51`），根因不在字段编号——是 `ListIndexes._apply_quote` 叠加实时
+报价时只换了 `price/high/low` 却漏了 `item["open"]`，把**上一交易日**的 open 混进今日
+OHLC。修复后 `_apply_quote` 一并更新 `open`（`quote.open` 为 `None` 时置 `None`），
+`/market/indexes`、`/market/index-snapshot`、`market_feed`、唤醒 prompt 行情流四路
+拿到同一个正确 open。
+
 ## 五、怎么验证
 
 ```bash
 cd backend
 pytest tests/test_datasource_registry.py -q   # 注册表 / 模板 / 默认装配
 pytest tests/test_adapter_conformance.py -q   # 类型、空结果、异常收敛
+pytest tests/test_upstream_guard.py -q        # 合批缓存 / 源级熔断 / 腾讯主备 host
+pytest tests/test_upstream_ratelimit.py -q    # 按 host 令牌桶 / 排队超上限 / 并发速率 / 与熔断组合
+pytest tests/test_index_open_price.py -q       # 指数开盘价 f17 映射 / 越界置 None / 两接口一致
 ruff check app tests
 ```
 
@@ -217,6 +338,8 @@ curl -s http://127.0.0.1:8700/api/v1/market/kline/600000
 | 资讯重复入库 | `NewsItem.id` 不稳定；必须是 `<源>-<源 id>`，按 id 幂等 |
 | 盘口数量大 100 倍 | 腾讯是「手」、新浪是「股」；统一换算成**股** |
 | 适配器把 `httpx.ConnectError` 直接抛给上层 | 在适配器内捕获并转 `DataUnavailable`，同时保留原始错误文本 |
+| 日志刷 `event=upstream.cooling_down source=…` | 该 host 被判死（连续失败 ≥ `MARKETDATA_CIRCUIT_FAILURES`），冷却期内不发请求、直接降级；先看是不是被封 IP，别急着调阈值 |
+| 某个源「突然没有报错也没有数据」 | 多半在冷却期里走缓存/日线；`event=upstream.recovered` 出现即恢复，接口照常返回 `gap` |
 
 ## 七、相关文档
 

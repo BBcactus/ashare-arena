@@ -328,3 +328,30 @@ async def test_run_under_single_run_limit_finishes_normally(tmp_path: Path) -> N
     assert result.token_cutoff is False
     assert result.exit_code == 0
     assert result.token_usage.total == 520
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_soft_timeout_terminates_real_process_without_hard_kill(
+    tmp_path: Path,
+) -> None:
+    """真进程 + 真软超时：到点 `terminate()` 收尾，`soft_timed_out=True` 且不是硬杀。
+
+    子进程睡 60s、软超时 1s、硬超时 30s —— 必须在 1s 附近被收尾（远早于硬超时），
+    且 `timed_out` 保持 False（软收尾成功不走硬超时路径）。
+    """
+    script = "import time\ntime.sleep(60)\n"
+    preset = CliPreset(
+        name="fake-codex",
+        command=(sys.executable, "-c", script),
+        parser=PARSER_CODEX,
+    )
+
+    result = await run_cli_streaming(
+        preset, "hi", cwd=str(tmp_path), timeout=30, soft_timeout=1.0
+    )
+
+    assert result.soft_timed_out is True
+    assert result.soft_wrapup_failed is False
+    assert result.timed_out is False  # 软收尾成功：没走硬杀
+    assert result.ok is False  # 没正常跑完
+    assert result.duration_s < 20  # 1s 软超时，绝不能等满 30s 硬超时

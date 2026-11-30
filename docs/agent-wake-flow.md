@@ -2,7 +2,7 @@
 title: 唤醒流转与会话管理
 aliases: [Agent Wake Flow, 唤醒链路, 唤醒会话]
 status: implemented
-updated: 2026-11-28
+updated: 2026-11-30
 tags: [domain/agent, domain/events, doc/design]
 code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app/agent/application/wake.py]
 ---
@@ -53,9 +53,10 @@ sequenceDiagram
     end
 ```
 
-- **通知**。SSE 建连时检查 Agent 状态，此后每 2 秒查询该 Agent 已到期的排队项，最多取 5 条。非空 ID 列表有变化才推送，空闲时约每 15 秒发 ping。收到提示后 listener 尝试认领。断线按 1、5、30、60 秒退避重连，主循环仍按默认 120 秒轮询。
+- **通知**。SSE 建连时检查 Agent 状态，此后每 2 秒查询该 Agent 已到期的排队项，最多取 5 条。非空 ID 列表有变化才推送，空闲时约每 15 秒发 ping。收到提示后 listener 尝试认领。**人类消息落队即推**：`human.directive` 入队成功后进程内广播（`application/wake_signal.py`）打断 SSE 的 2 秒等待立刻推送；信号仅限本进程，多进程退化为轮询。断线按 1、5、30、60 秒退避重连，主循环仍按默认 120 秒轮询。
 - **认领**。使用凭证时，服务端按解析出的 Agent 身份限定 claim/SSE 的队列。非 active 的身份在 claim 收到 `paused=true` 与空列表；已排队项可在恢复后领取。本机 listener 每次请求 `limit=1`，运行结束后再取下一项，一次 drain 最多处理 20 条。
-- **并发**。SQL 按 `priority, created_at, id` 升序选择已到期的 queued 行，行锁使用 `FOR UPDATE SKIP LOCKED`。指定 Agent 的认领事务使用该 Agent 的 advisory 事务锁。资讯批次还要求本 Agent 没有 claimed/running 项，而且同批认领不会把资讯批次和本 Agent 的其他项一起取走。普通唤醒依赖本机 listener 串行执行；多个 listener 仍能分别领到同一 Agent 的不同普通项。
+- **并发**。SQL 按 `urgent DESC, priority DESC, created_at, id` 选择已到期的 queued 行（`urgent` = 该行事件 severity 0），行锁使用 `FOR UPDATE SKIP LOCKED`。`priority` 是队列刻度、**越大越急**（0 低 / 1 中 / 2 高），入队时由 P 级换算 `2 - min(policy.priority, severity)`，`human.directive` 固定 2，永远排在行情/定时批前面；合并（`attach_ready_market_event`、资讯批候选）取 `max`，不会被后来的低档事件降回来。指定 Agent 的认领事务使用该 Agent 的 advisory 事务锁。资讯批次还要求本 Agent 没有 claimed/running 项，而且同批认领不会把资讯批次和本 Agent 的其他项一起取走。普通唤醒依赖本机 listener 串行执行；多个 listener 仍能分别领到同一 Agent 的不同普通项。
+- **忙碌时**。`busy`（本 Agent 有 claimed/running 项）只挡资讯批次，所以当前 run 结束后下一个认领的一定是人类消息，但不插进正在跑的那一轮（真并发见 `docs/design/agent-concurrency.md` 阶段 2）。
 - **认领预算**。有 `room_id` 时先查房间日 token，其次查 Agent 日 token，使用平台配置、上海自然日。`human.directive`、`risk.*`、`system.kill_switch`、`contest.eliminated` 豁免 Agent 日档，房间日档仍生效。超限的 wake 落 `skipped`，HTTP 回执 `rejected[]` 带级别与用量，并尝试按 Agent、级别、日期发布一次 `budget.exceeded`。
 - **实际载荷**。普通项带触发事件的 payload。规则产生的资讯汇总批次带 `{count, events: [...]}`，成员按事实时点和事件 ID 排序；认领冻结成员，重试沿用它们。listener 一次处理全批。成功收尾已完成的批次时，接口额外返回属于该 Agent 的 `acknowledged_event_ids`。
 
@@ -63,7 +64,7 @@ sequenceDiagram
 
 ### 1.3 时间与权限口径
 
-普通项的 `run_after` 是发布时间加 `budget.coalesce_ms`。采集资讯按窗口末端再加该延迟（§1.7）。优先级取 `min(policy.priority, event.severity)`，值越小越先被选中。SSE、listener 忙闲和认领预算都会影响实际开跑时间。
+普通项的 `run_after` 是发布时间加 `budget.coalesce_ms`。采集资讯按窗口末端再加该延迟（§1.7）。入队优先级按**队列刻度**取 `2 - min(policy.priority, event.severity)`，**值越大越先被选中**；`human.directive` 用最高档 2。SSE、listener 忙闲和认领预算都会影响实际开跑时间。
 
 认领用触发事件的 `origin` 决定 `run_record.access`。以 `human:`、`owner` 或 `chat:` 开头的是 `full`，其余为 `held`，两者还受账户与角色授权限制。回执另带单 run token 上限、角色允许的墙钟时间、续跑次数与断点要求，配置允许时还附行情快照。[access_for_origin](../backend/app/shared/events/domain/models.py) · [认领与执行档位](../backend/app/shared/events/api/routes.py)
 
@@ -99,6 +100,26 @@ stateDiagram-v2
 
 同一 wake 可能运行多次。服务端按 `session_id` 查最新的 running run，找不到再取最新历史 run，所以跨尝试的回调按会话归账。listener 遇到已有终态的对话 batch 会跳过重复执行；这个保护以对话 batch 为单位。实现见[唤醒用例](../backend/app/shared/events/application/wake.py)、[回收任务装配](../backend/app/main.py)和[管理端死信操作](../backend/app/shared/events/application/admin.py)。
 
+### 1.4.1 进程被停止 / 崩溃时，这一轮留下什么（重启窗口的语义）
+
+一轮对话的正文先以 turn 事件（`reset/delta/done`）写服务端，`done` 才物化 `chat_message`。所以「进程在跑的过程中没了」的关键不是 CLI 死没死，而是**有没有一条 `done` 带着已经产出的正文落库**。`backend/app/agent/listener/daemon.py` 的三条收尾路径与它们的结果：
+
+| 结束方式 | listener 侧做了什么 | 消息侧结果 | 服务端 run / wake |
+|---|---|---|---|
+| 正常跑完 | `done`（带全文） | 气泡 + `streaming:false` | `acted/noop`，wake `done` |
+| 跑到档位上限（超时） | 有正文：`done` + `partial`/`timed_out`/`checkpoint`；无正文：`error` | 有正文 → 气泡带 `meta.partial`；无正文 → 无气泡 | `partial` / `blocked` |
+| listener 被要求停止：Linux/macOS `SIGTERM`、`SIGINT`，Windows `Ctrl+C`（控制台关闭事件同路径） | 认领时 `stop()` 先置位 → runner 每 1s 的 `cancel_check` 返回 true → 杀进程树 → `done` + `partial`/`stopped`（没有正文时落 `error`，**不写空 partial**） | 已产出的部分物化为气泡，`meta.partial`；空轮无气泡 | `partial`（空轮 `partial` + 无正文） |
+| 进程被直接杀掉：`kill -9`、Windows `Stop-Process`/`taskkill /F`、断电、崩溃 | 没有收尾（信号不可捕获），已写的 `delta` 只留在服务端事件流里，不物化 | 什么都不写 | run 超 90s 无心跳被 `wake-reap` 判 `timeout`；wake 按 5/30/120s 重投，第 4 次 `dead` |
+
+停止路径的两个实现细节：
+
+- **为什么不能沿用「用户取消」的 error**：`ERROR` 是终态但不物化消息，正文只剩没人看的事件流。`SIGTERM`/`Ctrl+C` 不是用户放弃这一轮，所以走 `done(partial=True, stopped=True)`——和超时同一套（`_interruption_marks` 里 `meta.partial` / `meta.stopped`）。
+- **没有正文就不写终态**：写一条空 `done` 会让 `turn_state.finished=true`，重投直接被挡掉，比没有回复更糟。空轮在 listener 还活着时落 `error`（前端有可重试原因）；listener 已经不在了就什么都不写，交给服务端重投。
+
+**kill -9 之后的重启窗口**：这一轮在服务端会被判 `timeout` 并重投；listener 重启后按 at-least-once 重新认领。人工轮（`turn-{cmid}`）重跑时先发 `reset` 清掉上次的半截增量、再完整生成回复，所以**用户最终看到的是一条完整回复**；规则轮每次新 run 新 batch，上一条死轮没有消息侧痕迹。重投前 3 次都失败（`dead`）时消息侧仍为空，只能在管理端死信里重投——这是「进程被硬杀」唯一无法自动恢复的窗口。
+
+**未回执的终态不会重跑**：listener 的 `done` 先经 `TurnWriter` 直写；服务端不可达时落本地 `outbox.db`（`(batch_id, source_event_id)` 唯一），重启后 2s 巡检补发。认领时除了问服务端 `turn_state.finished`，还会查本地 outbox 有没有这个 batch 的 `done`/`error`（`Outbox.has_terminal`）：有就先补发、再按「已有终态」收尾，不重跑 CLI。幂等有两层：`conversation_event` 的 `(batch_id, source_event_id)` 唯一让重复投递变 no-op；`chat_message` 的 `(agent_id, batch_id)` 唯一让重复 `done` 只留第一条气泡（且**不更新内容**），所以同一个 batch 绝不能靠「再跑一遍」改正文。
+
 ### 1.5 超时按任务类型分档（item 114）
 
 owner 2026-11-23 的决定：**长任务不是一刀切放宽，而是按类型分档**。上限只有一个来源：
@@ -121,6 +142,39 @@ owner 2026-11-23 的决定：**长任务不是一刀切放宽，而是按类型�
   （`timeouts.py` 的 `describe_stale`）。调档时先看这一行，不要凭印象改配置。
 - 上限改这里就够了，别在 `main.py` / 路由 / 采集器里再写一遍数字（`tests/test_task_timeouts.py`
   的 `test_settings_are_the_single_source_of_tiers` 守着这条）。
+
+### 1.5.1 非对话轮软超时（300s，先礼后兵）
+
+owner 2026-11-30 的决定：**非对话轮（行情批 / 定时批 / 规则轮）到点先请求收尾，不硬杀**。
+硬上限（§1.5 的 6h 档）是「防丢收尾」的兜底，不是「防饿死」的——一个卡住的长轮会让单轮串行的
+队列一直等，人类消息只能干等。所以给它加一层**软超时**：
+
+| 项 | 值 | 怎么配 |
+|---|---|---|
+| 默认软超时 | **300s** | `backend/app/agent/listener/runner.py` 的 `DEFAULT_SOFT_TIMEOUT_SECONDS` |
+| 收尾宽限 | **10s** | `SOFT_WRAPUP_GRACE_SECONDS`（请求退出后等它自己走） |
+| 可配 | 参数 / env | `--non-chat-soft-timeout`（`__main__.py`）> `ARENA_NON_CHAT_SOFT_TIMEOUT`，`0` = 关闭 |
+
+- **软 vs 硬的分界**（`run_cli_streaming` / `run_acp_streaming` 的 `watch_soft_timeout`）：
+  到点先「请求收尾」——CLI 走 `process.terminate()`，ACP 走 `notify("session/cancel")`；
+  再给 `SOFT_WRAPUP_GRACE_SECONDS` 让它自己退。**软成功** → `RunResult(soft_timed_out=True, timed_out=False)`，
+  本轮按 `outcome=partial` 落库、摘要写「本轮软超时（300s）…已完成的部分已落库，未完成的可续跑」，
+  **不续跑**（软超时就是「到点收工」，不是「断点续跑」）。**软收尾失败**（CLI 10s 内不响应）→
+  `soft_wrapup_failed=True` 且 `timed_out=True`，**回落既有硬超时路径**（硬杀 + 断点续跑 + §1.5 的 `partial`），
+  不叠第二套逻辑。
+- **已产出的正文不能丢**：软收尾成功的轮次在 `daemon._run_session` 的 writer 分支里与硬超时同一套语义——
+  有正文就 `writer.done(text, partial=True, timed_out=True, checkpoint=…)` 物化气泡，一条都没有才落
+  `error`「本轮软超时（300s 无产出）」。注意 `RunResult.ok` 含 `not soft_timed_out`，只改 `timed_out`
+  判断会让软收尾掉进兜底 `error` 分支、把半截正文整段丢掉（这正是这条用例守的回归）。
+- **对话轮不受影响**：`origin` 以 `human` 开头的轮次 `soft_timeout=None`，走原来的硬超时。
+- **软超时必须严格小于硬超时**：`_run_session` 里若 `soft_timeout >= run_timeout` 就关掉软超时并 warning
+  （否则两边同时到点，软收尾没有意义）。
+- **可观测**：软超时打一行 `turn.soft_timeout 收尾 session=… run=… origin=… elapsed=…s soft=…s wrapup=成功|失败→硬杀`；
+  硬超时仍是 `CLI 超时（…）：…终止，不再续跑`。`run_record.outcome=partial` + 摘要里的「软超时」文案是
+  两者在账上的分界。投递审计（`/wakes/delivery`）的 `outcome` 只有 `completed/failed/timeout/cancelled/token_cutoff`
+  这几档，软/硬都记 `timeout`，细分靠上面的日志与摘要。
+- 用例：`tests/test_listener.py` 三条（非 chat 轮软超时 → 收尾 + `partial`；human 轮不带软超时；
+  软收尾失败回落硬超时）+ `tests/test_listener_usage.py` 一条真进程（1s 软超时、30s 硬超时，1s 附近收尾）。
 
 ### 1.6 节律事件（`schedule.*`）由 agent 自己声明
 
@@ -242,6 +296,32 @@ conformance 与单测直接调 `FailWake` 钉住，接上时实现不用再动�
 把防刷放进被限流方可写的字段等于没有防刷。agent 唯一能做的是**减少**自己被叫（退订 /
 `quiet_hours`），这是设计意图。设计取舍与概率推导见 `docs/design/random-proactive-wake.md`。
 
+### 1.10 上游故障 ≠ agent 违约（item 318）
+
+「本轮跑没跑」决定这次失败该记在谁头上。2026-11-30 的故障链：本机出口 IP 不在上游
+API Key 白名单 → 403 → claude CLI 报 `Authentication required`；listener 仍按「跑了但
+没交回执」收尾，4 个新闻批各重试 4 次进 `dead`，79 条新闻事件无回执。上游挂 50 分钟
+烧掉的是**唤醒的重试额度**，而 agent 一次都没执行。
+
+两条语义现在是分开的：
+
+| 情形 | listener 上报 | 服务端 |
+|---|---|---|
+| 本轮根本没跑：`exit_code == 127`（命令不存在/起不来），或 `auth`/`crash` 且零输出、零 token | `outcome=blocked`、`attempt_executed=false`、summary 以「上游拒绝：…；本轮未执行」开头，**不带 `run_id`** | 关账 `failed` + `failure_reason` 记真实原因、`token_billed=0`（不按未计量估 5 万）；wake 回 `queued`，`attempts` 回退一次，`run_after=now+120s`（与 `CLAIM_LEASE_SECONDS` 同节奏） |
+| 真跑了但没交回执 | 带 `run_id` + `finish_attempt`，summary 是这一轮的收尾原因 | `FailWake` 消耗尝试额度，`failure_reason` 优先用 summary 前 200 字，空才回落「缺少逐事件回执」 |
+
+状态图上这条路径是 `running → queued`（attempts 回退），与超时回收的重投分开画：
+未执行的轮没有产出可重放，只是把队列项放回去。判据只认「零输出 + 零 token」的
+`auth`/`crash`：跑到一半才 401 是有产出的中途失败，仍按 agent 违约重试。`attempts` 的口径始终是「真正执行过几次」，与 `ReapStaleClaims`
+回减租约内那次认领是同一个语义。代码：`backend/app/agent/listener/daemon.py` 的
+`unexecuted_upstream_reason`、`backend/app/shared/events/application/wake.py` 的
+`RequeueUnexecutedWake`、`backend/app/shared/events/api/routes.py` 的 `wake_done`。
+
+认证失败也不再触发 ACP → CLI 降级（`backend/app/agent/listener/transport.py` 的
+`ACP_FALLBACK_ERROR_CODES` 只留 `crash`/`protocol`）：两者共用同一份凭据与上游，
+降级只是把同一个 7 秒错误再演一遍。剩余风险是判据可能把「claude 二进制损坏
+但报 auth」误判成未执行——代价只是多等 120 秒，不会丢事件。
+
 ## 2. 议程归属与池数据日期
 
 议程用 Agent ID 决定投给谁；行情巡检用数据的日期说明消费的事实属于哪一天。
@@ -274,6 +354,35 @@ flowchart LR
   如果数据日 ≠ 巡检日，要么不投，要么在 payload 里明确标 `stale=true`。
   **当前分支代码仍是 `day` 打标**（`backend/app/system/domain/pulse_rules.py:120`），
   合入 item 85 后请按新代码复核本节。
+
+### 2.3 行情流的时间口径：盘中实时 / 收盘 / 回落
+
+唤醒 prompt 的 `## 本轮行情流（增量）` 里，指数段和池子的数据来源不同，时间口径必须逐段标清楚。
+
+- **池子（涨停/炸板/跌停、自选异动）**本来就取当日快照：`market_intraday` 最新一拍，
+  `captured_at` 是采集时点，渲染成 `（13:26 拍）`；超过 10 分钟标 `**陈旧**`。
+- **指数**在库里的最新日线永远落后一个交易日（当天那根 15:05 后才落库）。所以认领回执
+  冻结快照时（`backend/app/agent/application/prompt_claim.py` 的 `freeze_prompt_claim`）
+  会把行情容器的 `ListIndexes.execute` 传进 `GetWakeQuoteSnapshot`，交易时段把实时报价叠到
+  指数行上——**复用 REST 层同一套链路**（`backend/app/marketdata/application/get_indexes.py`
+  的 `_needs_live` 两档会话判定 + 东财 `ulist.np` 批量请求 + 10s 缓存），不在 prompt 里另打上游。
+
+三种渲染口径（`backend/app/agent/listener/prompt.py` 的 `_index_label` / `_index_item_mark`）：
+
+| 情况 | 渲染 | 数据 |
+|---|---|---|
+| 全部是实时报价 | `- 指数（实时 13:34）：上证指数 …` | `source="live"`，`as_of` = 报价时间戳 |
+| 全部是收盘日线、非回落 | `- 指数（11-30 收盘）：…` | `source="db"`，`as_of` = 日线交易日 |
+| 实时拿不到，回落收盘 | `- 指数（实时不可用，回落到 11-27 收盘）：…` | `fallback_reason` 非空，同时写进 `gaps` |
+| 各条口径不一致（部分实时） | `- 指数：上证指数 …（实时 13:34） ｜ 深证成指 …（11-27 收盘）` | 整组不标，逐条标 |
+
+不允许出现「写着某天收盘、其实是另一天」：`IndexQuote` 带 `source / observed_at /
+fallback_reason` 三个字段（`backend/app/analysis/domain/wake_snapshot.py`），渲染器只按这三个
+字段出文案，不猜日期。实时源抛异常或没返回该指数时**回落而不是丢段**，回落原因进 `gaps`。
+
+- **验证**：`backend/tests/test_wake_snapshot_intraday.py`（实时/收盘/失败回落/部分实时四态 +
+  真实 `ListIndexes` 链路 + 真库「库里只有上一交易日日线、`now` 在下一交易日盘中」场景）；
+  `backend/tests/test_wake_quote_snapshot.py` 锁死关掉开关时 prompt 逐字节不变。
 
 ## 3. 会话管理
 

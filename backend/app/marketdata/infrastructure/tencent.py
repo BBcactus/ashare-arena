@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import logging
+import time as _time
+from collections.abc import Callable
 from datetime import date, datetime, time
 from decimal import Decimal
 
@@ -22,7 +24,15 @@ from app.shared.kernel.trading_rules import normalize_code
 logger = logging.getLogger(__name__)
 
 TENCENT_BASE = "https://qt.gtimg.cn/q="
-TENCENT_KLINE = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+#: 日线主备双 host：`web.ifzq.gtimg.cn` 对部分出口直接 501（2026-11-30 实测），
+#: `proxy.finance.qq.com/ifzqgtimg/...` 是同一套接口的另一个入口，对该出口 200。
+#: 主失败自动切备，切过后粘住 `TENCENT_HOST_STICKY` 秒再回头探主（避免每次请求都先撞 501）。
+TENCENT_KLINE_HOSTS: tuple[str, ...] = (
+    "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+    "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get",
+)
+TENCENT_HOST_STICKY = 600.0
+TENCENT_KLINE = TENCENT_KLINE_HOSTS[0]  # 兼容旧引用
 
 # 指数内码 → 腾讯符号（上证/深成/创业板/科创50/北证50/沪深300）
 INDEX_SYMBOLS = {
@@ -65,11 +75,16 @@ class TencentAdapter:
         raw_store: RawStore | None = None,
         cache: TTLCache | None = None,
         timeout: float = 6.0,
+        clock: Callable[[], float] = _time.monotonic,
     ) -> None:
         self._client = client
         self._raw = raw_store
         self._cache = cache if cache is not None else TTLCache()
         self._timeout = timeout
+        self._clock = clock
+        # 日线主备 host 的粘滞状态（0 = 主）
+        self._kline_host = 0
+        self._kline_switched_at = 0.0
 
     async def get_depth(self, code: str) -> Depth:
         c = normalize_code(code)
@@ -187,9 +202,38 @@ class TencentAdapter:
         self, symbol: str, *, end: str | None, count: int, fq: str = ""
     ) -> list[list]:
         param = f"{symbol},day,,{end or ''},{count},{fq}"
+        errors: list[str] = []
+        for host in self._host_order():
+            try:
+                rows = await self._fetch_rows_from(host, symbol, param)
+            except DataUnavailable as exc:
+                errors.append(f"{host.split('/')[2]}: {exc}")
+                logger.warning(
+                    "event=upstream.host_failed source=tencent host=%s err=%s", host, exc
+                )
+                continue
+            if TENCENT_KLINE_HOSTS[self._kline_host] != host:
+                self._kline_host = TENCENT_KLINE_HOSTS.index(host)
+                self._kline_switched_at = self._clock()
+                logger.warning(
+                    "event=upstream.host_switched source=tencent host=%s sticky=%.0fs",
+                    host,
+                    TENCENT_HOST_STICKY,
+                )
+            return rows
+        raise DataUnavailable(f"腾讯 K 线主备均不可用: {symbol}（{'；'.join(errors)}）")
+
+    def _host_order(self) -> list[str]:
+        """当前 host 打头，其余作备；粘滞期过了就回头先探主。"""
+        if self._kline_host and self._clock() - self._kline_switched_at > TENCENT_HOST_STICKY:
+            self._kline_host = 0
+        current = TENCENT_KLINE_HOSTS[self._kline_host]
+        return [current, *(h for h in TENCENT_KLINE_HOSTS if h != current)]
+
+    async def _fetch_rows_from(self, host: str, symbol: str, param: str) -> list[list]:
         try:
             resp = await self._client.get(
-                TENCENT_KLINE,
+                host,
                 params={"param": param},
                 headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"},
                 timeout=self._timeout,

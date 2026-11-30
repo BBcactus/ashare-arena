@@ -29,7 +29,7 @@ from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import get_session, session_scope
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import InvalidArgument, NotFound
+from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.trace import get_trace_id
 from app.strategy.application.playbooks import (
     CreatePlaybook,
@@ -49,6 +49,7 @@ from app.strategy.application.roles import (
 )
 from app.strategy.infrastructure.mandate_defaults import SqlMandateDefaults
 from app.strategy.infrastructure.repository import SqlPlaybookRepository, SqlRoleRepository
+from app.strategy.infrastructure.role_references import SqlRoleReferenceRepository
 
 router = APIRouter(prefix="/api/v1/strategy", tags=["strategy"])
 
@@ -256,6 +257,32 @@ class ShareBody(BaseModel):
 def _provided(body: BaseModel, field: str) -> bool:
     """Pydantic v2：只有显式出现在请求体里的字段才算「要改」（区别于缺省）。"""
     return field in body.model_fields_set
+
+
+#: agent 凭证不能自己写的权限档案：决定「能看见什么工具、能不能开仓」。
+#: owner（登录用户）与管理员不受限——这是「谁能给我发权限」的分界。
+_AGENT_FORBIDDEN_PROFILE_FIELDS = ("capabilities", "kind", "trading_enabled")
+
+
+def _reject_agent_profile_fields(actor: Actor, body: BaseModel) -> None:
+    """agent actor 禁止改角色的 capabilities / kind / trading_enabled（D1 安全加固）。
+
+    这三项是提权路径：`capabilities` 决定工具可见面，`trading_enabled` 决定能否开仓，
+    `kind` 会把前两者重置成新类型默认值。即使角色当前没绑到调用者身上，agent 也不能
+    通过写同用户其它角色绕开（`_owns` 允许它改同名下的角色）。默认值（不显式传）不受
+    影响；owner 在控制台、管理员走后台仍可正常设置。
+    """
+    if actor.agent_id is None:
+        return
+    provided = [
+        field for field in _AGENT_FORBIDDEN_PROFILE_FIELDS if _provided(body, field)
+    ]
+    if provided:
+        raise Forbidden(
+            "agent 不能修改角色的 capabilities / kind / trading_enabled，请 owner 在控制台调整",
+            code="strategy.role.agent_profile_forbidden",
+            detail={"fields": provided},
+        )
 
 
 # ------------------------------------------------------------------ 审计
@@ -483,6 +510,7 @@ async def create_role(
     `mandate` 可整体省略——用配置中心的「初始配额」（`risk.default.*`），只给部分
     字段时缺的用默认补齐；更新角色（PATCH/PUT）不套默认。
     """
+    _reject_agent_profile_fields(actor, body)
     source = body.source if actor.is_admin and body.source else ("agent" if actor.agent_id else "user")
     role_agent_id = body.agent_id if actor.is_admin else actor.agent_id
     if source == "agent" and role_agent_id is None:
@@ -540,7 +568,10 @@ async def update_role(
     name: _NamePath,
 ):
     """更新角色；只有创建者本人或管理员能改（他人的公开角色只读）。"""
-    result = await UpdateRole(SqlRoleRepository(session)).execute(
+    _reject_agent_profile_fields(actor, body)
+    result = await UpdateRole(
+        SqlRoleRepository(session), SqlRoleReferenceRepository(session)
+    ).execute(
         name,
         mandate=body.mandate,
         allowed_playbooks=body.allowed_playbooks,
@@ -580,7 +611,9 @@ async def update_role(
 @router.delete("/roles/{name}")
 async def delete_role(session: _SessionDep, actor: _ActorDep, name: _NamePath):
     """删除角色：只允许删自己创建的（管理员可删任意）；预设/他人角色 404/403。"""
-    result = await DeleteRole(SqlRoleRepository(session)).execute(
+    result = await DeleteRole(
+        SqlRoleRepository(session), SqlRoleReferenceRepository(session)
+    ).execute(
         name, actor_user_id=actor.user_id, actor_is_admin=actor.is_admin
     )
     await _audit(

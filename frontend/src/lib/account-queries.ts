@@ -5,7 +5,7 @@ import type { AccountId, AgentId } from "@/lib/identity-ids";
  */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api";
+import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from "@/lib/api";
 import type {
   AccountDetail,
   AccountList,
@@ -63,6 +63,22 @@ export function useUpdateAccountRules(accountId: AccountId) {
       queryClient.setQueryData<AccountDetail>([...ACCOUNT_KEY, "detail", accountId],
         (detail) => detail && { ...detail, rules: account.rules });
       void queryClient.invalidateQueries({ queryKey: ACCOUNT_KEY });
+    },
+  });
+}
+
+/** 设置账户主打法；`null` 清空并恢复跟随绑定 agent 的主打法。 */
+export function useUpdateAccountPlaybook(accountId: AccountId) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (playbookId: number | null) =>
+      apiPut<MyAccount>(`/my/accounts/${accountId}/playbook`,
+        playbookId == null ? { clear: true } : { playbook_id: playbookId }),
+    onSuccess: (account) => {
+      queryClient.setQueryData<AccountDetail>([...ACCOUNT_KEY, "detail", accountId],
+        (detail) => detail ? { ...detail, ...account } : detail);
+      void queryClient.invalidateQueries({ queryKey: ACCOUNT_KEY });
+      void queryClient.invalidateQueries({ queryKey: ["strategy"] });
     },
   });
 }

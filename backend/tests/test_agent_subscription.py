@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from app.shared.events.application.subscription import (
+    REQUIRED_SUBSCRIPTIONS,
     GetAgentSubscription,
     UpdateAgentSubscription,
     available_event_types,
@@ -290,6 +291,64 @@ async def test_partial_without_policy_cannot_leave_on_empty() -> None:
             partial=True,
         )
     assert info.value.code == "agent.subscription_invalid"
+
+
+# ------------------------------------------------------- 运行预算（部分更新）
+
+
+async def test_update_budget_merges_only_given_keys() -> None:
+    """详情页齿轮改运行预算：不动 `on`/`where`，其余预算键（含不认识的）原样保留。"""
+    store = FakeStore([_policy(budget={"max_wakes_per_day": 50, "unknown_key": 1})])
+    data = await UpdateAgentSubscription(store).update_budget(
+        7, {"max_tokens_per_day": 1_000, "quiet_hours": [22, 7]}, by="user:owner"
+    )
+
+    assert data["budget"] == {
+        "max_wakes_per_day": 50,
+        "max_tokens_per_day": 1_000,
+        "quiet_hours": [22, 7],
+        "unknown_key": 1,
+    }
+    assert store.upserts[-1].subscribe_on == ["market.limit_up", "agent.config_changed"]
+
+
+async def test_update_budget_none_clears_the_key() -> None:
+    """显式 `null` = 删掉这一项、回落平台默认，不是「改成 0」。"""
+    store = FakeStore([_policy()])
+    data = await UpdateAgentSubscription(store).update_budget(
+        7, {"quiet_hours": None, "coalesce_ms": 500}, by="user:owner"
+    )
+
+    assert data["budget"] == {"max_wakes_per_day": 50, "coalesce_ms": 500}
+
+
+async def test_update_budget_without_policy_creates_required_subscriptions() -> None:
+    """没有策略行时按安全底线建行（与 `update_daily_limit` 同口径）。"""
+    store = FakeStore()
+    data = await UpdateAgentSubscription(store).update_budget(
+        7, {"max_wakes_per_day": 3}, by="user:owner"
+    )
+
+    assert data["has_policy"] is True
+    assert set(REQUIRED_SUBSCRIPTIONS) <= set(data["on"])
+    assert data["budget"] == {"max_wakes_per_day": 3}
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"quiet_hours": [24, 8]},
+        {"quiet_hours": [23]},
+        {"max_tokens_per_day": 0},
+        {"coalesce_ms": -1},
+    ],
+)
+async def test_update_budget_rejects_invalid_values(changes: dict[str, Any]) -> None:
+    store = FakeStore([_policy()])
+    with pytest.raises(InvalidArgument) as info:
+        await UpdateAgentSubscription(store).update_budget(7, changes, by="user:owner")
+    assert info.value.code == "agent.subscription_invalid"
+    assert not store.upserts
 
 
 # ------------------------------------------------------------- 路由注册

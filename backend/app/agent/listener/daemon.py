@@ -75,8 +75,10 @@ from app.agent.listener.prompt import (
     wake_context,
 )
 from app.agent.listener.runner import (
+    DEFAULT_SOFT_TIMEOUT_SECONDS,
     PRESETS,
     CliPreset,
+    RunResult,
     claude_session_args,
     codex_command,
     resume_command,
@@ -84,6 +86,7 @@ from app.agent.listener.runner import (
 )
 from app.agent.listener.skill_sync import SkillSyncer
 from app.agent.listener.transport import (
+    ACP_FAILURE_HINTS,
     EVENT_BLOCK,
     EVENT_PROGRESS,
     EVENT_TEXT,
@@ -180,6 +183,32 @@ def wake_outcome_of_result(payload: Mapping[str, Any]) -> str:
     return str(fact.get("outcome") or "").strip()
 
 
+def unexecuted_upstream_reason(result: RunResult, streamed: list[str]) -> str:
+    """本轮是否「根本没跑」：返回可读原因；跑过（哪怕失败）返回空串。
+
+    两条判据（item 318）：
+    - `exit_code == 127`：命令没找到 / 启动失败（`runner` 的 FileNotFoundError、WinError）；
+    - `auth`/`crash` 且零输出、零 token：ACP 在拉起阶段就失败，模型一次都没调用。
+
+    只认「零输出 + 零 token」的 auth/crash——真跑过再认证失败（比如跑到一半上游 401）
+    是有产出的中途失败，仍按 agent 违约走正常重试。命中时本轮要按
+    `attempt_executed=False` 收尾：关账记真实原因、wake 回队列、不消耗尝试额度。
+    """
+    if (
+        not result.ok
+        and result.error_code in ("auth", "crash")
+        and not streamed
+        and result.token_usage.total == 0
+    ):
+        hint = ACP_FAILURE_HINTS.get(result.error_code, result.error_code)
+        detail = (result.stderr or result.stdout).strip().splitlines()
+        tail = detail[-1][:160] if detail else ""
+        return f"{hint}：{tail}" if tail else hint
+    if result.exit_code == 127:
+        return result.stderr.strip()[:200] or "命令不存在"
+    return ""
+
+
 def claim_timeout_of(item: Mapping[str, Any], fallback: float) -> tuple[float, str]:
     """本轮单 run 超时 → `(秒数, 来源)`。**对话轮与唤醒轮共用这一个口子。**
 
@@ -270,6 +299,11 @@ class ListenerConfig:
     notes_path: Path | None = None
     poll_interval: float = POLL_INTERVAL_SECONDS
     run_timeout: float = 900.0
+    #: 非对话轮的软超时秒数（owner 2026-11-30）：到点不是硬杀，而是**请求本轮收尾
+    #: 并产出报告**（"本轮超时，已完成 X，未完成 Y"），正常写 `wake_done`。对话轮
+    #: （`origin=human`）不受影响。`0` = 关闭。软收尾失败（CLI 不响应）才回落
+    #: `run_timeout` 的既有硬超时路径。环境变量 `ARENA_NON_CHAT_SOFT_TIMEOUT`。
+    non_chat_soft_timeout: float = DEFAULT_SOFT_TIMEOUT_SECONDS
     use_sse: bool = True
     once: bool = False
     #: 自动更新开关：环境变量 `ARENA_NO_AUTO_UPDATE=1` 或 `--no-auto-update` 关掉。
@@ -603,6 +637,13 @@ class Listener:
                 await self._main_loop()
             finally:
                 heartbeat_task.cancel()
+                # 退出前再补发一次：优雅停止时刚写的 `done(partial)` 可能还在本地
+                # outbox 里（服务端那一刻不可达），不 flush 就要等下次启动——这一轮
+                # 在消息侧就一直是空的。失败/超时都不影响退出。
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(
+                        OutboxFlusher(self.outbox, self.client).flush_once(), timeout=5
+                    )
                 outbox_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await outbox_task
@@ -1165,6 +1206,64 @@ class Listener:
                     "prompt 上报失败 run=%s variant=%s err=%s", run_id, variant, exc
                 )
 
+    async def _finalize_stopped_turn(
+        self,
+        *,
+        writer: TurnWriter | None,
+        streamed: list[str],
+        receipt_run: int | None,
+        session_id: str,
+        run_id: int | None,
+    ) -> None:
+        """进程被取消时的兜底收尾：已经产出的正文按 partial 落库。
+
+        `stop()` / Ctrl+C / 关闭控制台走的是 asyncio 的取消，等不到 `RunResult`，
+        也就到不了 `_run_session` 的常规收尾。这里只做一件事：把 `streamed`（传输层
+        已经解析出来的正文）作为 `done(partial=True)` 发出去，服务端照常物化气泡并打
+        `meta.partial`。**没有正文就什么都不写**——写了终态会把重投挡掉
+        （`turn_state.finished`），用户反而拿到一条空回复；不写则服务端回收后按
+        at-least-once 重投这一轮。
+
+        失败只记日志：正在退出，收尾不能盖掉取消本身（事件写不出去时
+        `TurnWriter` 会落到本地 outbox，下次启动补发）。
+        """
+        if writer is None:
+            return
+        try:
+            if receipt_run is not None:
+                # 服务端 prompt 链路（ACP 事件回执）：正文以服务端确认的摘要为准，
+                # 本地不拼。拿不到回执就留空，重投会重跑这一轮。
+                fact = await self.client.done(
+                    session_id=session_id,
+                    run_id=receipt_run,
+                    outcome="partial",
+                    summary="listener 停止，本轮未完整确认",
+                )
+                if fact.get("run_closed"):
+                    await writer.done(
+                        str(fact.get("public_summary") or ""),
+                        partial=True,
+                        stopped=True,
+                    )
+                return
+            text = "".join(streamed).strip()
+            if not text:
+                logger.info(
+                    "turn.stopped session=%s run=%s 无产出，不写终态（等服务端重投）",
+                    session_id,
+                    run_id,
+                )
+                return
+            logger.info(
+                "turn.partial session=%s run=%s chars=%d listener 停止，已产出部分按 partial 落库",
+                session_id,
+                run_id,
+                len(text),
+            )
+            await writer.done(text, partial=True, stopped=True)
+        except Exception:
+            logger.exception("停止收尾失败（不影响退出）：session=%s", session_id)
+
     async def _run_session(self, item: dict[str, Any]) -> SessionOutcome | None:
         if item.get("agent_id") is not None and item["agent_id"] != self.config.agent_id:
             raise ValueError("唤醒项的 agent_id 与当前 listener 不一致")
@@ -1241,6 +1340,31 @@ class Listener:
                     except Exception:
                         logger.exception("wake.done 失败（服务端会代关）：%s", session_id)
                     return None
+
+        # 本地 outbox 里已经压着这个 batch 的终态：进程崩在「终态入队」和「补发」
+        # 之间时，服务端还没看到，`turn_state` 会说不 finished——直接重跑就是白烧一轮，
+        # 而且同一 batch 只物化第一条回复，用户看到的还是旧的那条。先尽力补发，再按
+        # 「已有终态」收尾。幂等键是 batch（人工轮 `turn-{cmid}`，规则轮同一个 run）。
+        if batch_id and self.outbox.has_terminal(batch_id):
+            logger.info(
+                "batch %s 的终态在本地 outbox，补发后跳过重跑：session=%s",
+                batch_id,
+                session_id,
+            )
+            try:
+                await OutboxFlusher(self.outbox, self.client).flush_once()
+            except Exception:
+                logger.exception("outbox 立即补发失败：%s", session_id)
+            try:
+                await self.client.done(
+                    session_id=session_id,
+                    outcome="blocked",
+                    summary="本轮终态在本地 outbox，已补发",
+                    **expected_run,
+                )
+            except Exception:
+                logger.exception("wake.done 失败（服务端会代关）：%s", session_id)
+            return None
 
         # CLI 的工作目录必须稳定（claude/codex 的会话按 cwd 归档，换目录就 resume 不上）；
         # 每轮的 prompt/日志另放 runs/<session> 下，方便排查。
@@ -1481,7 +1605,17 @@ class Listener:
             if writer is not None:
                 await writer.usage(payload)
 
+        # 进程被要求停止（SIGTERM / SIGINT / 控制台关闭）：`stop()` 只置 `_stop`，
+        # 不会碰正在跑的 CLI——不在这里翻成「掐断本轮」的话，退出会一直等到这一轮
+        # 跑满档位上限，系统等不及就整棵树 kill 掉，已经流出的正文只剩事件流里的
+        # 半截、落不成消息（2026-11-30 10:13 两条对话轮的事故）。
+        stop_requested = False
+
         async def cancel_requested() -> bool:
+            nonlocal stop_requested
+            if self._stop.is_set():
+                stop_requested = True
+                return True
             # 用户点「中断」→ 平台写 cancel 事件 → 这里轮询到就杀进程树
             return bool(batch_id) and await self.client.turn_cancel_requested(batch_id)
 
@@ -1765,14 +1899,30 @@ class Listener:
             # `run_timeout_seconds`，缺省回落 `--run-timeout`。这里不再按 origin 分叉——
             # 之前的 240s 一刀切会让「平台给 900s/3600s」对对话轮失效。
             run_timeout = claim_timeout
+            # 软超时（owner 2026-11-30）：非对话轮（行情批 / 定时批 / 规则轮）到点先请求
+            # 收尾并产出报告，不是硬杀——一个卡住的长轮会把单轮串行的队列饿死，人类消息
+            # 只能干等。对话轮（origin=human）不受影响。软超时必须严格小于硬超时才先触发，
+            # 配反了就关掉并说明（别让它静默失效）。
+            soft_timeout: float | None = None
+            if not ctx.origin.startswith("human"):
+                soft_timeout = self.config.non_chat_soft_timeout or None
+                if soft_timeout is not None and soft_timeout >= run_timeout:
+                    logger.warning(
+                        "非对话轮软超时 %.0fs >= 硬超时 %.0fs，已关掉软超时：session=%s",
+                        soft_timeout,
+                        run_timeout,
+                        session_id,
+                    )
+                    soft_timeout = None
             logger.info(
                 "turn.timeout session=%s origin=%s run_timeout=%.0fs source=%s "
-                "resume_budget=%d",
+                "resume_budget=%d soft_timeout=%s",
                 session_id,
                 ctx.origin,
                 run_timeout,
                 claim_source,
                 resume_budget,
+                f"{soft_timeout:.0f}s" if soft_timeout is not None else "off",
             )
             # 一轮任务交给传输边界：CLI / ACP / 以后的长连接机器人同一个入口。
             # daemon 只准备输入（prompt/命令/预算/会话号）并接收事件，不判断走哪个实现。
@@ -1792,6 +1942,7 @@ class Listener:
                 cwd=agent_dir,
                 env=env,
                 timeout=run_timeout,
+                soft_timeout=soft_timeout,
                 token_limit=run_token_limit,
                 session_id=acp_session_id or session_id,
                 # 本轮续用的客户端会话号：ACP 交给 `session/load`，CLI 交给 `--resume`。
@@ -1818,16 +1969,34 @@ class Listener:
                 # WebFetch，CLI 路径拼进 `--disallowedTools` / codex 的 `-c`。
                 allow_web=ctx.allow_web,
             )
-            result = await active.run(
-                request,
-                on_transport_event,
-                cancel_check=cancel_requested if writer is not None else None,
-            )
+            try:
+                result = await active.run(
+                    request,
+                    on_transport_event,
+                    # 旧链路（没有 turn 事件、直接 append message）也要能被 stop 掐断：
+                    # `cancel_requested` 没有 batch 时只认 `_stop`，不会误伤用户取消。
+                    cancel_check=cancel_requested,
+                )
+            except asyncio.CancelledError:
+                # 任务被取消（Windows 没有信号处理器：Ctrl+C 走 KeyboardInterrupt，
+                # `asyncio.run` 取消主任务；关闭控制台同理）。等不到 RunResult，但
+                # 已经流出的正文在 `streamed` 里——按 partial 收尾后再把取消抛出去，
+                # 否则这一轮在消息侧什么都没有。
+                await self._finalize_stopped_turn(
+                    writer=writer,
+                    streamed=streamed,
+                    receipt_run=receipt_run,
+                    session_id=session_id,
+                    run_id=run_id,
+                )
+                raise
             if delivery is not None:
                 outcome = "completed" if result.ok else "failed"
                 if result.cancelled:
                     outcome = "cancelled"
-                elif result.timed_out:
+                elif result.timed_out or result.soft_timed_out:
+                    # 软收尾成功也记 timeout：投递层的 outcome 只有这几档，
+                    # 软/硬的分界由 run_record 的 summary（"软超时 …"）和日志承载。
                     outcome = "timeout"
                 elif result.token_cutoff:
                     outcome = "token_cutoff"
@@ -1953,6 +2122,20 @@ class Listener:
                 continue
             break
 
+        # 软超时（非对话轮）：到点请求收尾而不是硬杀。日志一条带 run_id / 已跑秒数 /
+        # 收尾是否成功，排障时一眼区分「软收尾」与上面的「硬超时」。
+        if result.soft_timed_out:
+            logger.warning(
+                "turn.soft_timeout 收尾 session=%s run=%s origin=%s elapsed=%.1fs "
+                "soft=%.0fs wrapup=%s",
+                session_id,
+                run_id,
+                ctx.origin,
+                result.duration_s,
+                soft_timeout or 0.0,
+                "失败→硬杀" if result.soft_wrapup_failed else "成功",
+            )
+
         # 超时且这一轮不会再续：和上面的「续跑」成对，日志能直接看出是续跑还是终止，
         # 以及本轮用的超时值/来源（排障不用再翻认领回执）
         if result.timed_out and not result.cancelled:
@@ -2039,9 +2222,13 @@ class Listener:
             await self.client.set_cli_session(session_reuse.session_key(cli), "")
         # 「跑到档位上限被中止」= partial：对话轮同样适用（owner 2026-11-30）——
         # 已产出的内容要按 partial 落库，不能整段丢弃，也不能笼统记成 failed。
-        partial = result.timed_out and not result.cancelled
+        # 非对话轮软收尾（到点主动请求退出）也是 partial：产出了多少算多少。
+        timed_out_partial = (result.timed_out or result.soft_timed_out) and not result.cancelled
+        # 进程被要求停止也一样：已产出的内容按 partial 落库、回执记 partial
+        # （断点不写——这一轮已经收尾，不会再续跑）。
+        partial = timed_out_partial or stop_requested
         # 断点收尾：超时未收工就留断点（重投/续跑从这接着跑）；正常、取消、超预算都清掉
-        if partial:
+        if timed_out_partial:
             write_checkpoint(
                 run_dir,
                 session_id=result.session_id or str(checkpoint.get("session_id") or ""),
@@ -2078,17 +2265,36 @@ class Listener:
         timing.update(result.usage)
 
         batch_fact = {}
+        # 本轮根本没跑（上游 403/认证失败、CLI 不存在）与「跑了但没交回执」必须分开：
+        # 前者按未执行收尾（wake 回队列、不消耗尝试额度），后者才走 FailWake。
+        # 2026-11-30 的 16 个秒败 run 就是把前者当成后者烧完了重试额度（item 318）。
+        unexecuted_reason = unexecuted_upstream_reason(result, streamed)
         if receipt_run:
             try:
-                batch_fact = await self.client.done(
-                    session_id=session_id, run_id=receipt_run, outcome="partial",
-                    token_used=result.token_usage.total, usage=result.token_usage.wire(),
-                )
+                if unexecuted_reason:
+                    # 不传 run_id = 不 finish_attempt：服务端知道这轮没执行
+                    batch_fact = await self.client.done(
+                        session_id=session_id, outcome="blocked",
+                        summary=f"上游拒绝：{unexecuted_reason}；本轮未执行",
+                        token_used=0, usage=result.token_usage.wire(),
+                        attempt_executed=False,
+                    )
+                else:
+                    batch_fact = await self.client.done(
+                        session_id=session_id, run_id=receipt_run, outcome="partial",
+                        # 真的跑了却没交回执：把这一轮的收尾原因原样报上去，服务端把它
+                        # 落成 failure_reason，别只留一句「缺少逐事件回执」。
+                        summary="" if result.ok else result.summary(),
+                        token_used=result.token_usage.total, usage=result.token_usage.wire(),
+                    )
             except Exception:
                 logger.exception("未取得批次最终回执：%s", session_id)
         failed_output = False
         if receipt_run and writer is not None:
-            if batch_fact.get("run_closed"):
+            if batch_fact.get("untried"):
+                await writer.error(f"本轮未执行：{unexecuted_reason}")
+                failed_output = True
+            elif batch_fact.get("run_closed"):
                 await writer.done(batch_fact.get("public_summary") or "", timing=timing)
             else:
                 await writer.error("本轮未完整确认。可在投递记录查看逐项结果。")
@@ -2104,7 +2310,30 @@ class Listener:
                 text = text.strip()
                 for notice in banner_notices:
                     await writer.progress(notice)
-            if result.cancelled:
+            if result.cancelled and stop_requested:
+                # 进程被要求停止（SIGTERM / Ctrl+C / 控制台关闭）：和超时同一套语义——
+                # 已产出的正文按 `done(partial=True)` 落库，服务端物化气泡并打
+                # `meta.partial`。不能沿用下面「用户取消」的 error：error 是终态但不物化
+                # 消息，这一轮的正文就只剩事件流里没人看得到的一段。
+                extra = {
+                    "exit_code": result.exit_code,
+                    "stopped": True,
+                    "duration_s": round(result.duration_s, 1),
+                    "timing": timing,
+                }
+                if text:
+                    logger.info(
+                        "turn.partial session=%s origin=%s chars=%d listener 停止，已产出部分按 partial 落库",
+                        session_id,
+                        ctx.origin,
+                        len(text),
+                    )
+                    await writer.done(text, partial=True, **extra)
+                else:
+                    # 一句正文都没有：不写空 partial（写了会把重投挡掉，用户拿到一条
+                    # 空回复更糟）。落 error 说明是进程停止，而不是编个超时。
+                    await writer.error("listener 停止（本轮还没有产出）", **extra)
+            elif result.cancelled:
                 # 用户主动中断：已流出的半截内容保留（前端标「已中断」可重试）
                 await writer.error(
                     "已中断（用户取消）",
@@ -2113,16 +2342,18 @@ class Listener:
                     duration_s=round(result.duration_s, 1),
                     timing=timing,
                 )
-            elif result.timed_out:
+            elif result.timed_out or (result.soft_timed_out and not result.soft_wrapup_failed):
                 # 超时不能再用 error 把已产出的内容整段丢掉（owner 2026-11-30）：只要这一轮
                 # 吐过正文，就按 `done` + partial 落库——服务端照常物化气泡（meta 带
                 # `partial`/`timed_out` 标记），刷新/换端还能看到已经跑出来的部分。
                 # 一条正文都没有（真挂住）才落 error 报超时，前端给重试。
+                # 非对话轮软收尾（到点主动请求退出、进程正常退出）走同一套：对用户而言
+                # 仍是「超时被收尾」，已产出正文同样要按 partial 落库。
                 extra = {
                     "exit_code": result.exit_code,
                     "timed_out": True,
                     "partial": True,
-                    "checkpoint": partial,
+                    "checkpoint": timed_out_partial,
                     "duration_s": round(result.duration_s, 1),
                     "timing": timing,
                 }
@@ -2136,8 +2367,13 @@ class Listener:
                     await writer.done(text, **extra)
                 else:
                     # 续过跑就说明是「跑不完」而不是「卡死」，如实写出来
+                    label = (
+                        f"本轮软超时（{soft_timeout or 0:.0f}s 无产出）"
+                        if result.soft_timed_out
+                        else f"CLI 超时（{run_timeout:.0f}s 无输出）"
+                    )
                     await writer.error(
-                        f"CLI 超时（{run_timeout:.0f}s 无输出），已中止本轮"
+                        f"{label}，已中止本轮"
                         + (f"（已续跑 {resumes_used} 次）" if resumes_used else ""),
                         **extra,
                     )
@@ -2288,10 +2524,20 @@ class Listener:
         else:
             outcome = DEFAULT_OUTCOME if (result.ok and not failed_output) else "blocked"
         summary = result.summary()
-        if partial:
+        if result.soft_timed_out and not result.soft_wrapup_failed:
+            # 软收尾成功（非对话轮到点主动请求退出）：按 partial 落库，说清「完成到哪、
+            # 还能接着跑」——不是整轮失败，也不假装跑完了。
+            summary = (
+                f"本轮软超时（{soft_timeout or 0:.0f}s），已按 partial 收尾："
+                f"已完成的部分已落库，未完成的可续跑（本轮续跑 {resumes_used} 次）：{summary}"
+            )
+        elif timed_out_partial:
             summary = (
                 f"跑到 {run_timeout:.0f}s 超时，已停止（断点已存，续跑 {resumes_used} 次）：{summary}"
             )
+        elif stop_requested:
+            # 进程停止不是超时也不是失败：回执记 partial，摘要说清是被要求停的
+            summary = f"listener 停止，已产出部分按 partial 落库：{summary}"
         elif resumes_used:
             # 续跑把活干完了：结局是 acted，但「中途断过一次」要留在摘要里，
             # 否则看不出这轮为什么比平时慢、账单为什么翻倍
@@ -2315,11 +2561,18 @@ class Listener:
         if receipt_run:
             outcome = str(batch_fact.get("outcome") or "partial")
         else:
+            if unexecuted_reason:
+                # 非回执轮同样有「根本没跑」：不能记成一整轮 agent 违约
+                outcome = "blocked"
+                summary = f"上游拒绝：{unexecuted_reason}；本轮未执行"
             try:
-                await self.client.done(
-                    session_id=session_id, outcome=outcome, summary=summary,
-                    token_used=usage.total, usage=usage.wire(), **expected_run,
-                )
+                done_kwargs: dict[str, Any] = {
+                    "session_id": session_id, "outcome": outcome, "summary": summary,
+                    "token_used": usage.total, "usage": usage.wire(), **expected_run,
+                }
+                if unexecuted_reason:
+                    done_kwargs["attempt_executed"] = False
+                await self.client.done(**done_kwargs)
             except Exception:
                 logger.exception("wake.done 失败（服务端会代关）：%s", session_id)
 

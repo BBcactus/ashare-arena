@@ -327,6 +327,68 @@ class FailWake:
 
 
 @dataclass(slots=True)
+class RequeueUnexecutedWake:
+    """本轮**根本没跑**（上游拒绝 / CLI 不存在）：关 run、唤醒按租约回队列，不消耗尝试额度。
+
+    判据在 listener 侧（`daemon.unexecuted_upstream_reason`：`exit_code == 127`，或
+    `auth`/`crash` 且零 token、零输出）。这类故障不是 agent 违约——2026-11-30 出口 IP
+    不在腾讯 tokenhub 白名单的 50 分钟里，它把 4 个新闻批各 4 次尝试全部烧完进死信，
+    79 条事件留在队列外（item 318）。所以这里刻意**不走** `FailWake`：
+
+    - `attempts` 认领时已 +1，这里回退 1（与 `ReapStaleClaims` 同一语义：attempts
+      记「真的执行过几次」，上游没让跑就不算一次）；
+    - `run_after` 推迟 `CLAIM_LEASE_SECONDS`，与认领租约同节奏——上游持续故障时
+      按 2 分钟试探恢复，而不是每 7 秒空转重试；
+    - run 记 `failed` + 真实原因，但它从未执行，用量记「实测零」而不是按未计量估算
+      5 万 token（`billed` 对未计量会估算入账，这里必须显式给 measured 的 0）。
+    """
+
+    store: EventStorePort
+    lease_seconds: int = CLAIM_LEASE_SECONDS
+
+    async def execute(
+        self,
+        *,
+        session_id: str,
+        reason: str = "",
+        now: datetime | None = None,
+    ) -> dict:
+        now = now or now_utc()
+        run = await self.store.get_run_by_session(session_id)
+        wake_id = _wake_id(session_id)
+        wake = await self.store.lock_wake(wake_id) if wake_id is not None else None
+        run_closed = run is not None and run.state == RunState.RUNNING.value
+        if run_closed:
+            await self.store.close_run(
+                run.id,
+                state=RunState.FAILED.value,
+                outcome=WakeOutcome.BLOCKED.value,
+                failure_reason=reason or None,
+                ended_at=now,
+                usage=TokenUsage(measured=True, source="unexecuted"),
+            )
+        requeued = False
+        if run_closed and wake is not None and wake.status in ("claimed", "running"):
+            await self.store.update_wake(
+                wake.id,
+                status="queued",
+                attempts=max(wake.attempts - 1, 0),
+                run_after=now + timedelta(seconds=self.lease_seconds),
+            )
+            requeued = True
+        await self.store.commit()
+        # `run_closed` 语义与 wake_done 其他分支一致：这次调用真的关掉了一条账；
+        # 重复回调（run 已关）不二次回退 attempts，返回 run_closed=False 即可幂等。
+        return {
+            "run_closed": run_closed,
+            "untried": True,
+            "requeued": requeued,
+            "outcome": WakeOutcome.BLOCKED.value,
+            "reason": reason,
+        }
+
+
+@dataclass(slots=True)
 class ReapTimeouts:
     """存活判定代关：run 最近没有被 listener 报活 / 过了自己那一档上限 → 代关记 timeout。
 

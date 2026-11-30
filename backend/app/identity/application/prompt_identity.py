@@ -29,6 +29,18 @@ async def prompt_identity(session: AsyncSession, identity: AgentIdentity) -> dic
     profile = await role_catalog.role_profile(agent.role)
     # 账户级规则（item 275-S4）：默认账户优先，无绑定返回 None 走三级兜底。
     account = await SqlAgentAccountRules(session).default_account_rules(agent.id)
+    # 账户级主打法（D2）可能不在 agent 自己的可见打法集合里（owner 给该账户单独设的），
+    # 单独按查看者可见性解析 key/name——不可见就留空，不编名字。
+    if (
+        account is not None
+        and account.playbook_id is not None
+        and account.playbook_id not in catalog
+    ):
+        catalog.update(
+            await role_catalog.visible_playbooks(
+                [account.playbook_id], viewer_user_id=viewer_user_id
+            )
+        )
     # 真实在线判据：`status` 是身份状态（启用/暂停/停用），不是「执行端活着」——
     # listener 进程死了 status 仍是 active。online 取 bridge_channel 心跳（TTL 90s，
     # 与 `/my/agents` 同一份 presence.py），前端据此显示在线/离线。
@@ -75,6 +87,14 @@ async def prompt_identity(session: AsyncSession, identity: AgentIdentity) -> dic
             return {"id": playbook_id, "key": None, "name": None}
         return {"id": ref.playbook_id, "key": ref.key, "name": ref.name}
 
+    # 账户级生效打法（D2）：账户设了用自己的，没设回退 agent 主打法。
+    account_playbook_id = (
+        account.playbook_id
+        if account is not None and account.playbook_id is not None
+        else agent.playbook_id
+    )
+    account_playbook_ref = _ref(account_playbook_id)
+
     return {
         "agent_id": agent.id,
         "principal_id": identity.principal.id,
@@ -96,6 +116,19 @@ async def prompt_identity(session: AsyncSession, identity: AgentIdentity) -> dic
         "additional_playbooks": [
             ref for ref in (_ref(i) for i in agent.additional_playbook_ids) if ref
         ],
+        # 账户级生效打法（D2）：账户设了用自己的，没设回退 agent 主打法。
+        # 老 listener 不读这个键；prompt 的多账户段读 `/agent/environment.accounts`。
+        "account_playbook": {
+            "account_id": account.account_id if account is not None else None,
+            "playbook_id": account_playbook_id,
+            "key": account_playbook_ref.get("key") if account_playbook_ref else None,
+            "name": account_playbook_ref.get("name") if account_playbook_ref else None,
+            "source": (
+                "account"
+                if account is not None and account.playbook_id is not None
+                else "agent_fallback"
+            ),
+        },
         "memory_namespace": agent.memory_namespace,
         "max_held_orders_per_day": agent.max_held_orders_per_day,
         "mandate": mandate_payload,

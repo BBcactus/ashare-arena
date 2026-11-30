@@ -87,10 +87,20 @@ class SubscriptionTypeBody(BaseModel):
     cooldown_seconds: StrictInt | None = Field(..., ge=0, le=2_147_483_647)
 
 
-class DailyWakeLimitBody(BaseModel):
+class SubscriptionBudgetBody(BaseModel):
+    """运行预算的部分更新：只改传了的键；显式 `null` = 删掉该项、回落平台默认。
+
+    `extra="forbid"`：预算里还有 `cooldown_seconds_by_type` / `market_feed` 这类结构化键，
+    它们各有专用入口（`PUT .../subscription`、`PUT .../types/{type}`），从这条窄接口传进来
+    只会让「只想改上限」的调用悄悄改坏别的键。
+    """
+
     model_config = ConfigDict(extra="forbid")
 
-    max_wakes_per_day: StrictInt = Field(gt=0)
+    max_wakes_per_day: StrictInt | None = Field(None, gt=0)
+    max_tokens_per_day: StrictInt | None = Field(None, gt=0)
+    quiet_hours: list[StrictInt] | None = None
+    coalesce_ms: StrictInt | None = Field(None, ge=0)
 
 
 async def _owned_agent_id(session, user, agent_id: UUID) -> UUID:
@@ -162,18 +172,28 @@ async def put_my_agent_subscription(
 
 
 @router.patch("/my/agents/{agent_id}/subscription/budget")
-async def patch_my_subscription_budget(user: UserDep, agent_id: UUID, body: DailyWakeLimitBody):
+async def patch_my_subscription_budget(
+    user: UserDep, agent_id: UUID, body: SubscriptionBudgetBody
+):
+    """Owner 改该 agent 的运行预算（唤醒上限 / token 上限 / 静默时段 / 合并窗口）。
+
+    与 `PUT /subscription` 的区别：不动 `on` / `where` / `priority`，所以详情页齿轮和
+    订阅 tab 可以各改各的，不会互相覆盖（整条 PUT 用的是前端缓存里的旧 `on`）。
+    """
+    changes = body.model_dump(exclude_unset=True)
+    if not changes:
+        raise InvalidArgument("至少给一个预算项", code="agent.subscription_invalid")
     async with session_scope() as session:
         await _owned_agent_id(session, user, agent_id)
         store = SqlEventStore(session)
         await store.lock_subscription_edit(agent_id)
-        data = await UpdateAgentSubscription(store).update_daily_limit(
-            agent_id, body.max_wakes_per_day, by=f"user:{user.username}",
+        data = await UpdateAgentSubscription(store).update_budget(
+            agent_id, changes, by=f"user:{user.username}",
         )
         await audit_record(session, AuditRecord(
             actor_type="owner", actor_id=user.username, action="agent.subscription.update",
             subject_type="agent", subject_id=str(agent_id), result="success",
-            detail={"source": "user", **body.model_dump()},
+            detail={"source": "user", "budget": changes},
         ))
         data = await _with_preset_context(
             session, await SqlIdentityRepository(session).get_agent(agent_id), data

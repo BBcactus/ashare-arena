@@ -72,6 +72,31 @@ def _account_payload(account: Account, market_value: Decimal) -> dict:
     return payload
 
 
+async def effective_playbook_fields(
+    repo: TradingRepository, account: Account, *, agent_id: UUID | None = None
+) -> dict[str, object]:
+    """账户生效打法与来源：`account` = 账户自设；`agent_fallback` = 跟随 agent 主打法。
+
+    账户和 agent 都没有可解析的主打法时三者均为 None（用户端据此显示「未设置打法」）。
+    账户自己设的打法被删时仍报 `account`，key 为 None：来源是「账户的配置」，
+    与下单闸门 fail-closed（悬空不回落 agent）同一事实，只是不在读路径抛错。
+    """
+    if account.playbook_id is not None:
+        return {
+            "playbook_id": account.playbook_id,
+            "playbook_key": await repo.playbook_key_by_id(account.playbook_id),
+            "playbook_source": "account",
+        }
+    agent_key = await repo.agent_playbook_key(agent_id) if agent_id is not None else None
+    if agent_key is None:
+        return {"playbook_id": None, "playbook_key": None, "playbook_source": None}
+    return {
+        "playbook_id": None,
+        "playbook_key": agent_key,
+        "playbook_source": "agent_fallback",
+    }
+
+
 def _account_echo(account: Account) -> dict:
     """账户维度的最小回显：账户 id / 名称 / 来源（personal|contest）/ 比赛 id / 交易规则。"""
     return {
@@ -127,6 +152,7 @@ async def list_accounts(
                 "position_count": len(rows),
                 "is_default": account.id == default.id,
                 "rules": account.rules.to_payload(),
+                **(await effective_playbook_fields(repo, account, agent_id=agent_id)),
             }
         )
     return ok(
@@ -155,6 +181,7 @@ async def get_account(
     )
     rows, gaps, market_value = await _positions_with_price(repo, market, account)
     fact = _account_payload(account, market_value)
+    fact.update(await effective_playbook_fields(repo, account, agent_id=agent_id))
     fact["positions"] = rows
     return ok(fact, evidence="资金/持仓为记账值；市值按实时行情重估", gaps=gaps, as_of=now_cn())
 

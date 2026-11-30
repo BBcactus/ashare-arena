@@ -44,6 +44,7 @@ from app.agent.listener.runner import (
     CANCEL_POLL_SECONDS,
     CHAT_DISALLOWED_TOOLS,
     DEFAULT_RUN_TIMEOUT_SECONDS,
+    SOFT_WRAPUP_GRACE_SECONDS,
     STREAM_LIMIT_BYTES,
     RunResult,
     _kill_tree,
@@ -882,6 +883,7 @@ async def run_acp_streaming(
     cancel_check: Callable[[], Awaitable[bool]] | None = None,
     local_tools_allowed: bool = True,
     allow_web: bool = False,
+    soft_timeout: float | None = None,
 ) -> RunResult:
     """起一个 ACP adapter 跑完一轮，回调形状与 `run_cli_streaming` 对齐。
 
@@ -945,6 +947,9 @@ async def run_acp_streaming(
         "timed_out": False,
         "cancelled": False,
         "cutoff": False,
+        # 非对话轮软超时（先礼后兵）：到点请求收尾，成功产出按 partial，失败回落硬杀
+        "soft_timed_out": False,
+        "soft_wrapup_failed": False,
         "first_output_s": None,
         "session_reused": False,
         # `session/load` 的历史回放期：这段时间的 session/update 一律丢弃
@@ -1175,9 +1180,47 @@ async def run_acp_streaming(
             await _kill_tree(process)
             return
 
+    async def watch_soft_timeout() -> None:
+        """非对话轮软超时：用协议的 `session/cancel` 先礼后兵，而不是直接杀。
+
+        到点时 `session/prompt` 若已收尾，这不是软超时，直接返回。软收尾成功时
+        adapter 会正常回包（`stopReason=cancelled`），宽限给完就结束、不 kill；
+        超过宽限还不回包才回落硬杀（与硬超时同一套记账：`timed_out=True`）。
+        """
+        assert soft_timeout is not None
+        await asyncio.sleep(soft_timeout)
+        if prompt_future is None or prompt_future.done():
+            return
+        status["soft_timed_out"] = True
+        logger.warning(
+            "turn.soft_timeout ACP session=%s soft=%.0fs elapsed=%.1fs hard=%.0fs："
+            "到点请求收尾（非对话轮）",
+            status["session_id"] or "-",
+            soft_timeout,
+            time.monotonic() - started,
+            timeout,
+        )
+        with contextlib.suppress(Exception):
+            await notify("session/cancel", {"sessionId": status["session_id"]})
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(prompt_future), SOFT_WRAPUP_GRACE_SECONDS
+            )
+        except TimeoutError:
+            # 软收尾失败：adapter 不响应，回落既有硬超时路径（杀进程树）
+            status["soft_wrapup_failed"] = True
+            status["timed_out"] = True
+            logger.warning(
+                "turn.soft_timeout ACP 收尾失败（%.0fs 内未回包），回落硬杀 session=%s",
+                SOFT_WRAPUP_GRACE_SECONDS,
+                status["session_id"] or "-",
+            )
+            await _kill_tree(process)
+
     reader = asyncio.create_task(read_loop())
     stderr_task = asyncio.create_task(pump_stderr())
     watcher: asyncio.Task[None] | None = None
+    soft_watcher: asyncio.Task[None] | None = None
     try:
         init = await asyncio.wait_for(
             request(
@@ -1375,6 +1418,11 @@ async def run_acp_streaming(
             )
         )
         watcher = asyncio.create_task(watch_cancel())
+        soft_watcher = (
+            asyncio.create_task(watch_soft_timeout())
+            if soft_timeout is not None
+            else None
+        )
         try:
             response = await asyncio.wait_for(
                 asyncio.shield(prompt_future), timeout=timeout
@@ -1423,6 +1471,9 @@ async def run_acp_streaming(
         if watcher is not None:
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
+        if soft_watcher is not None:
+            soft_watcher.cancel()
+            await asyncio.gather(soft_watcher, return_exceptions=True)
         await _shutdown(process, reader, stderr_task)
 
     # 收尾：把还压在公告过滤器里的候选段落倒出来（真公告丢掉、正文放行）
@@ -1434,7 +1485,18 @@ async def run_acp_streaming(
 
     duration = time.monotonic() - started
     stderr_text = redact_secrets("\n".join(stderr_chunks))[-MAX_STDERR_CHARS:]
-    cancelled = bool(status["cancelled"] or status["stop_reason"] == "cancelled")
+    if status["soft_wrapup_failed"]:
+        # 软收尾失败已回落硬杀：adapter 是被我们杀掉的，不是它自己崩的，
+        # 别让 daemon 当 crash 降级重跑——按既有硬超时路径（partial + 续跑）记账。
+        status["timed_out"] = True
+        status["error"] = ""
+        status["error_code"] = ""
+    # 软收尾成功时 stop_reason 也是 cancelled（我们发的 session/cancel），
+    # 但那是预期内的收尾而非用户中断，别把它记成 cancelled。
+    cancelled = bool(
+        (status["cancelled"] or status["stop_reason"] == "cancelled")
+        and not status["soft_timed_out"]
+    )
     error = str(status["error"])
     exit_code = 0
     if error:
@@ -1450,6 +1512,8 @@ async def run_acp_streaming(
         duration_s=duration,
         timed_out=bool(status["timed_out"]),
         cancelled=cancelled,
+        soft_timed_out=bool(status["soft_timed_out"]),
+        soft_wrapup_failed=bool(status["soft_wrapup_failed"]),
         first_output_s=status["first_output_s"],
         session_id=str(status["session_id"]) if not error else "",
         usage={"total_cost_usd": mapper.cost_usd} if mapper.cost_usd else {},

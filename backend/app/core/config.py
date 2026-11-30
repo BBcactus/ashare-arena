@@ -39,6 +39,19 @@ class Settings(BaseSettings):
     marketdata_fallback_sources: str = "tencent,sina"  # 行情/K 线降级链
     # 追加或覆盖内置源：`name=module:Class` 用 `;` 分隔，或一个 JSON 对象
     marketdata_source_plugins: str = ""
+    # 源级熔断（按 host 计数，见 app/marketdata/infrastructure/circuit.py）：同一 host
+    # 连续失败 N 次后冷却 T 秒，冷却期内一个字节都不发——东财封禁时靠它把重试风暴掐在传输层
+    marketdata_circuit_failures: int = 3
+    marketdata_circuit_cooldown: float = 60.0
+    # 上游限速（按 host 令牌桶，见 app/marketdata/infrastructure/ratelimit.py）。
+    # 熔断是事后止损，限速是**事前**掐住扇出：同一 host 所有调用方共用一份配额。
+    # 默认值依据：事故现场实测 162 次/60 秒 ≈ 2.7 req/s 就被反爬，8 req/s 给正常合批
+    # 留约 3 倍余量；burst 16 让冷启动的并发批次一次放完（之后按 rate 匀速补）；
+    # 等待上限 2s 远小于 http_timeout，拿不到令牌就按「上游暂不可用」尽快降级。
+    # rate 设为 0 即关闭限速（本地调试/压测用），不同 host 各自独立桶。
+    market_upstream_rate_limit: float = 8.0
+    market_upstream_rate_burst: int = 16
+    market_upstream_rate_max_wait: float = 2.0
 
     # 采集 / 缓存
     raw_store_dir: str = "data/raw"
@@ -135,6 +148,10 @@ class Settings(BaseSettings):
     news_page_size: int = 50  # 上游单页上限 50
     # 资讯汇总周期。每个 Agent 的一批只占一次唤醒额度，0 表示逐采集轮次投递。
     news_wake_cooldown_seconds: float = 900.0
+    # 静默期资讯摘要（owner 2026-11-30）：静默窗口结束后第一次唤醒附前 N 条（按重要度），
+    # 其余只给计数——正文让 agent 用 `news_get` 按编号拉，别把 100+ 条塞进 prompt。
+    # 0 = 只给「静默期累计 N 条」的计数，不列具体条目。
+    quiet_news_digest_max_items: int = 10
     # 集合竞价每日快照（auction_daily）：09:25 定开盘价后抓一次
     auction_enabled: bool = True
     # 盘中情绪快照（market_intraday）保留期：每 3 分钟一行，超过这个天数的每天 16:35 清掉

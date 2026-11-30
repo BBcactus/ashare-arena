@@ -196,7 +196,7 @@ def _snapshot(trade_date: date, *, with_ohlc: bool = True) -> dict:
     async def scope():
         yield _SnapshotRepo(trade_date, with_ohlc=with_ohlc)
 
-    result = asyncio.run(GetIndexSnapshot(None, scope).execute())
+    result = asyncio.run(GetIndexSnapshot(scope).execute())
     assert result.fact is not None
     return result.fact
 

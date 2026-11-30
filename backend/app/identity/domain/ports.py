@@ -346,14 +346,29 @@ class AccountRulesSnapshot:
     allowed_boards: tuple[str, ...]
     allowed_playbooks: tuple[str, ...]
     forbidden: tuple[str, ...]
+    #: 账户主打法（D2）；`None` = 该账户跟随 agent 主打法。
+    playbook_id: int | None = None
 
 
 class AgentAccountRulesPort(Protocol):
-    """按 agent 取「默认账户」的账户规则（identity → trading 只读跨域通道）。
+    """按 agent 取账户规则（identity → trading 只读跨域通道）。
 
-    默认账户 = 绑定里 `is_default=true` 的那条；没有默认则按绑定创建时间取第一条
-    活跃绑定。**没有任何绑定返回 `None`**，调用方回退 `agent.mandate` /
-    role profile / settings 默认（设计 §7.1 的二级兜底）。
+    两个口径，别混用：
+
+    - `default_account_rules`：「默认账户」的规则，给 `/agent/me` 这类**单账户**
+      展示用。默认账户 = 绑定里 `is_default=true` 的那条；没有默认则按绑定创建
+      时间取第一条活跃绑定。**没有任何绑定返回 `None`**，调用方回退
+      `agent.mandate` / role profile / settings 默认（设计 §7.1 的二级兜底）。
+    - `bound_account_rules`：该 agent 的**全部**活跃绑定账户规则。改 agent 主打法
+      时按它逐户校验——多户白名单各不相同，只校验默认户会误放 / 误拒（D3）。
     """
 
     async def default_account_rules(self, agent_id: UUID) -> AccountRulesSnapshot | None: ...
+
+    async def bound_account_rules(self, agent_id: UUID) -> list[AccountRulesSnapshot]:
+        """该 agent 全部活跃绑定账户的规则，默认户排第一（与默认户口径同序）。
+
+        没有任何活跃绑定返回 `[]`。调用方按 `playbook_id is None` 区分「跟随 agent
+        主打法」的账户——只有这些账户的规则才该拿去校验 agent 主打法。
+        """
+        ...

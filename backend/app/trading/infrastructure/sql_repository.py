@@ -28,7 +28,7 @@ from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import ConfigEntry
 from app.shared.kernel.capabilities import effective_capabilities
-from app.shared.kernel.errors import NotFound
+from app.shared.kernel.errors import Forbidden, NotFound
 from app.shared.kernel.time import CN_TZ, MARKET_CLOSE, combine_cn, now_utc, to_utc
 from app.shared.kernel.trading_rules import Side
 from app.trading.domain.account_rules import AccountRules, normalize_allowed_boards
@@ -157,6 +157,7 @@ def _account(row: CapitalAccount) -> Account:
         archived_at=row.archived_at,
         contest_id=row.contest_id,
         owner_agent_id=row.owner_agent_id,
+        playbook_id=row.playbook_id,
         rules=_account_rules(row),
     )
 
@@ -486,6 +487,8 @@ class SqlTradingRepository:
             row.name = account.name
         # 归档时间以对象为准（None = 未归档，用于恢复）；误传未读库的对象会清空，调用方保证读全
         row.archived_at = account.archived_at
+        # 账户主打法以对象为准：None = 清除（回退 agent 主打法）
+        row.playbook_id = account.playbook_id
         # 基准权益「非 None 才写」：没从库里读过这两个字段的 Account 被保存时不得把基准清空
         if account.day_start_equity is not None:
             row.day_start_equity = account.day_start_equity
@@ -516,6 +519,7 @@ class SqlTradingRepository:
             day_start_date=account.day_start_date,
             contest_id=account.contest_id,
             owner_agent_id=account.owner_agent_id,
+            playbook_id=account.playbook_id,
             max_position_pct=rules.mandate.max_position_pct,
             max_gross_pct=rules.mandate.max_gross_pct,
             max_daily_loss_pct=rules.mandate.max_daily_loss_pct,
@@ -950,8 +954,22 @@ class SqlTradingRepository:
         ).scalar_one_or_none()
 
     async def agent_role_gate(self, agent_id: UUID) -> RoleTradingGate | None:
-        # 角色闸门（item 111 / S2）：identity.agent.role 存的是角色名，JOIN 到 role 表。
-        # 只读、只取四列；agent 不存在或 role 名对不上（角色被删）→ None（无闸门）。
+        # 角色闸门（item 111 / S2）：identity.agent.role 存的是角色名，再按名查 role 表。
+        # 只读、只取需要的列。
+        #   - agent 不存在 → None（下单路径随后会因没有账户绑定而拒，不必另造错误）；
+        #   - **agent 在、角色名对不上 → fail-closed 拒单**（D4）：角色被删/改名没回写
+        #     时，旧实现返回 None 等于「无闸门直接放行」，一个禁交易角色被删掉后
+        #     agent 反而能开仓——权限只能越收越紧，查不到授权就当作没有授权。
+        agent = (
+            await self.session.execute(
+                select(AgentRow.role, AgentRow.capabilities_override).where(
+                    AgentRow.id == agent_id
+                )
+            )
+        ).mappings().first()
+        if agent is None:
+            return None
+        role_name = str(agent["role"])
         row = (
             await self.session.execute(
                 select(
@@ -959,18 +977,18 @@ class SqlTradingRepository:
                     _ROLE_TABLE.c.kind,
                     _ROLE_TABLE.c.trading_enabled,
                     _ROLE_TABLE.c.capabilities,
-                    AgentRow.capabilities_override,
-                )
-                .select_from(AgentRow.__table__.join(
-                    _ROLE_TABLE, _ROLE_TABLE.c.name == AgentRow.role
-                ))
-                .where(AgentRow.id == agent_id)
+                ).where(_ROLE_TABLE.c.name == role_name)
             )
         ).mappings().first()
         if row is None:
-            return None
+            raise Forbidden(
+                f"agent 引用的角色「{role_name}」不存在，不能开仓；请联系 owner 在"
+                "「我的 Agent」里重新指定角色（平仓与撤单不受限）",
+                code="role.not_found",
+                detail={"agent_id": str(agent_id), "role": role_name},
+            )
         caps = row["capabilities"] if isinstance(row["capabilities"], list) else ["*"]
-        override = row["capabilities_override"]
+        override = agent["capabilities_override"]
         enabled = row["trading_enabled"]
         return RoleTradingGate(
             role=str(row["name"]),
@@ -1000,6 +1018,28 @@ class SqlTradingRepository:
             return None
         key = row[0]
         return str(key) if key else None
+
+    async def playbook_key_by_id(self, playbook_id: int) -> str | None:
+        # 账户主打法（D2）：capital_account.playbook_id → strategy.playbook.key。
+        # 打法行已删 → None，调用方按「取不到 key」处理（白名单非空时 fail-closed）。
+        row = (
+            await self.session.execute(
+                select(_PLAYBOOK_TABLE.c.key).where(_PLAYBOOK_TABLE.c.id == playbook_id)
+            )
+        ).first()
+        if row is None:
+            return None
+        key = row[0]
+        return str(key) if key else None
+
+    async def playbook_id_by_key(self, key: str) -> int | None:
+        # 绑定入口用：白名单存 key，账户列存 id；调用方先解析再交给领域校验。
+        row = (
+            await self.session.execute(
+                select(_PLAYBOOK_TABLE.c.id).where(_PLAYBOOK_TABLE.c.key == key)
+            )
+        ).first()
+        return int(row[0]) if row is not None else None
 
     # ------------------------------------------------------------------ 熔断
 

@@ -81,6 +81,35 @@ export function formatBeijingTime(
   return options.date ? `${parts.year}-${parts.month}-${parts.day} ${clock}` : clock;
 }
 
+/**
+ * 已运行时长：`90` → 「1 分 30 秒」。`null` = 没上报，给 `—` 不当 0 秒。
+ * 超过 1 小时给「2 小时 5 分」——长任务里秒已经不重要。
+ */
+export function formatDurationSeconds(
+  seconds: number | null | undefined
+): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return "—";
+  const total = Math.round(seconds);
+  if (total < 60) return `${total} 秒`;
+  if (total < 3600) {
+    const minutes = Math.floor(total / 60);
+    return `${minutes} 分 ${total % 60} 秒`;
+  }
+  const hours = Math.floor(total / 3600);
+  return `${hours} 小时 ${Math.floor((total % 3600) / 60)} 分`;
+}
+
+/** ISO 起点到当前时刻的整秒数；解析与缺省口径集中在时间工具里。 */
+export function elapsedSecondsSince(
+  startedAt: string | null | undefined,
+  nowMs: number = Date.now()
+): number | null {
+  if (!startedAt) return null;
+  const startedMs = Date.parse(startedAt);
+  if (!Number.isFinite(startedMs)) return null;
+  return Math.max(0, Math.floor((nowMs - startedMs) / 1000));
+}
+
 /** ISO 时间 → 北京时间日期 `YYYY-MM-DD`。 */
 export function formatBeijingDate(
   iso: string | null | undefined,

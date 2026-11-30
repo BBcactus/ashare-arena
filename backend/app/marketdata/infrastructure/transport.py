@@ -7,10 +7,22 @@
   需要 client 级默认头的源，用 `headers=` 显式传入。
 
 注意：`httpx` 的 transport 重试只覆盖连接错误，业务重试仍由适配器自己做。
+
+上游封禁（2026-11-30）之后这里多了一层：传 `breaker` 就套上 `CircuitBreakerTransport`，
+按 host 熔断——某台边缘连续失败后冷却期内不再发请求，见 `infrastructure/circuit.py`。
+传 `limiter` 再套 `RateLimitTransport`：按 host 令牌桶**事前**限速，所有调用方共享
+一份配额（见 `infrastructure/ratelimit.py`）。组合顺序是熔断在外、限速在内——
+冷却期短路时根本不进限速器，一个令牌都不消耗。
 """
 from __future__ import annotations
 
 import httpx
+
+from app.marketdata.infrastructure.circuit import (
+    CircuitBreakerTransport,
+    SourceCircuitBreaker,
+)
+from app.marketdata.infrastructure.ratelimit import HostRateLimiter, RateLimitTransport
 
 DEFAULT_MAX_CONNECTIONS = 20
 DEFAULT_MAX_KEEPALIVE_CONNECTIONS = 10
@@ -24,18 +36,29 @@ def build_client(
     max_connections: int = DEFAULT_MAX_CONNECTIONS,
     max_keepalive_connections: int = DEFAULT_MAX_KEEPALIVE_CONNECTIONS,
     keepalive_expiry: float = DEFAULT_KEEPALIVE_EXPIRY,
+    breaker: SourceCircuitBreaker | None = None,
+    limiter: HostRateLimiter | None = None,
 ) -> httpx.AsyncClient:
     """建一个共享 `httpx.AsyncClient`。
 
     - `headers`：client 级默认头；不传就是空（适配器应在请求里带自己的头）。
     - `timeout`：请求未显式指定 timeout 时的兜底值（现有适配器都会显式传）。
+    - `breaker`：源级熔断器；所有走这个 client 的适配器共用一份计数。
+    - `limiter`：源级限速器；按目标 host 取令牌，所有调用方共用一份桶。
     """
     limits = httpx.Limits(
         max_connections=max_connections,
         max_keepalive_connections=max_keepalive_connections,
         keepalive_expiry=keepalive_expiry,
     )
-    transport = httpx.AsyncHTTPTransport(retries=1, limits=limits)
+    transport: httpx.AsyncBaseTransport = httpx.AsyncHTTPTransport(
+        retries=1, limits=limits
+    )
+    if limiter is not None:
+        transport = RateLimitTransport(transport, limiter)
+    if breaker is not None:
+        # 熔断必须在外层：冷却期直接短路，不进入限速器、不消耗令牌
+        transport = CircuitBreakerTransport(transport, breaker)
     return httpx.AsyncClient(
         transport=transport,
         headers=headers or {},

@@ -696,13 +696,15 @@ created_at      timestamptz
 agent_id        uuid PK
 on              jsonb       -- 具体类型或域通配，如 market.*
 where           jsonb       -- 过滤条件
-priority        smallint
+priority        smallint    -- P 级（0 最急 / 2 最不急），只决定入队时的队列刻度，见 domain/priority.py
 budget          jsonb       -- {max_wakes_per_day:100, max_tokens_per_day:100000000, coalesce_ms:0, quiet_hours:[23,8]}（新建默认，见 identity/application/agents.py）
 ```
 
 ### subscription_skip（订阅跳过记录）
 
 以 `(agent_id, event_id)` 为主键，`reason` 保存发布时已匹配该 Agent 却未单独唤醒的原因。只记录属于该 Agent 投递范围的事件，与事件同事务写入。队列状态继续从 `wake_queue` 读取。历史跳过原因不回填。
+
+`digest_delivered_at`（`timestamptz`，可空）是静默期资讯摘要的「已补投」标记：`reason='quiet_hours'` 且该列为 NULL 的行，会在静默窗口结束后的第一次唤醒里被收进摘要，认领时整批置为认领时刻（同一窗口每个 agent 只附一次）。非 `quiet_hours` 行永远为 NULL，不参与摘要。查询走部分索引 `ix_subscription_skip_quiet_pending`（`WHERE reason = 'quiet_hours' AND digest_delivered_at IS NULL`），见 `docs/event-subscription-flow.md` §静默期资讯摘要。
 
 ### news_batch_event（资讯批次成员）
 
@@ -713,7 +715,7 @@ budget          jsonb       -- {max_wakes_per_day:100, max_tokens_per_day:100000
 id              bigint PK
 agent_id        uuid
 event_id        bigint
-priority        smallint
+priority        smallint    -- 队列刻度：越大越急（0 低 / 1 中 / 2 高）；P 级 0 最急，入队时换算成 2-min(policy.priority, severity)，human.directive 固定 2
 status          text        -- queued 排队 / claimed 已认领 / running 执行中 / done 已收尾 / dead 死信 / discarded 人工丢弃 / coalesced 已合并 / skipped 认领时预算拦下
 attempts        int
 run_after       timestamptz -- 最早认领时刻，含首次延迟、资讯窗口、静默顺延与重试退避
@@ -862,6 +864,12 @@ capabilities_override jsonb NULL -- 能力覆盖（item 274 片5）：NULL=跟�
 deleted_at      timestamptz NULL -- 软删水位：NULL=活着（含管理员手动停用）
 ```
 
+> **`role` 是名字字符串，不是外键**（D4）：改角色名时同一事务回写所有引用它的 agent
+> （`strategy.application.roles.UpdateRole` + `SqlRoleReferenceRepository.rename`），
+> 删角色前先查引用，有 agent 在用时 409 并列出占用者。运行时仍有存量脏数据的可能，
+> 所以下单闸门 `agent_role_gate` 查不到角色时 **fail-closed**：拒绝开仓（`role.not_found`），
+> 平仓 / 撤单不受这条限制。
+
 > **打法多选**（item 122）：`playbook_id` 仍是**唯一的主用打法**，附加打法存在关联表
 > `agent_playbook_link`（见下）。
 > 附加清单不参与 prompt 拼装与风控，只是给 agent/owner 看的参考；写主时后端会删掉同 id 的附加行，
@@ -882,6 +890,32 @@ PRIMARY KEY (agent_id, playbook_id)   -- 同时挡住重复绑定
 > 两条路都不碰 `audit_log` / `event`（append-only 是审计底线）。
 > 唯一约束从 `uq_agent_name` 换成部分唯一索引 `uq_agent_name_active (name) WHERE deleted_at IS NULL`：
 > 活着的名字仍唯一，软删后可以再用同一个名字。
+
+### agent_config_request（agent 申请更换配置，D4）
+```
+id              bigint PK
+agent_id        uuid        -- 不建外键：agent 硬删后申请要留审计，删行靠 agent_purge/手清
+owner_user_id   uuid NULL   -- 提交时快照的归属用户；NULL=平台公共 agent（这种 agent 不开放申请）
+kind            text        -- 本期只有 role（换角色）；留扩展位
+current         text        -- 申请时 agent 的角色名（快照）
+requested       text        -- 想要的角色名
+reason          text        -- 理由，至少 4 字（owner 审批要看）
+status          text        -- pending 待批 / approved 已批 / rejected 已拒
+requested_by    text        -- agent:<id>（谁提的）
+requested_at    timestamptz
+decided_by      text NULL   -- user:<username>
+decided_at      timestamptz NULL
+decision_note   text NULL   -- 拒绝必填理由
+event_id        bigint NULL -- 落下的 agent.config_requested 事件
+```
+
+**部分唯一索引 `(agent_id, kind) WHERE status = 'pending'`（`uq_agent_config_request_pending`，
+迁移 `20261256_agent_config_request`）——同一 agent 同一种申请同时只能有一条待批**：
+同目标重复申请幂等返回原单（`created=false`），换目标则 409 `agent.config_request.pending`
+（不排队：owner 按顺序批两条相冲突的角色申请只会更乱）。
+
+> 审批只改 `agent.role`（批准时复用 `UpdateAgentProfile(commit=False)` + 预设订阅带出），
+> 拒绝不动任何授权。两种决定都在同一事务里写审计（`my.agent.config_request.approve|reject`）。
 
 ### principal_session（每次唤醒/对话一个 session，token 只存 hash）
 ```
@@ -1057,6 +1091,11 @@ UNIQUE(agent_id, code, source)
 索引 ix_watch_item_agent_source(agent_id, source)
 ```
 > 两种来源分列存：agent 的 desk 自选是它自己的观察池、用户不能改；用户加的不影响 agent 判断。
+>
+> **`code` 三类目标**：个股 6 位码 / 指数短键（`sh`/`sz`/`cyb`/`kc50`/`bj50`/`hs300`）/ 全市场
+> 涨跌家数 `market`。写入由 `normalize_watch_target` 统一校验（非法格式 400，不落库）；
+> 读消费时按类型区分——个股口径的采集（`sync_extras` 的资金流/题材/分钟线、`sync_runner._holder_codes`）
+> 只接 `is_stock_code` 为真的 6 位码，非个股目标跳过而不是当代码下发。
 >
 > `add_*` 三列是**创建时刻的行情快照**：`POST /watchlist` / MCP `watch_create` 时后端自动取
 > （`quote_port`），调用方不用传。创建时拿不到行情（源不可用 / 停牌 / 代码写错 / **价格 <= 0**）就三列全 NULL，
@@ -1309,8 +1348,16 @@ max_daily_loss_pct numeric(6,4)      -- 账户级单日亏损熔断线（默认 
 max_trades_per_day integer           -- 账户级单日笔数上限（默认 5）
 allowed_boards     text[]            -- 允许买入的板块，默认 {main}（fail-closed）
 allowed_playbooks  jsonb             -- 允许的打法 slug 数组，[] = 不限
+playbook_id        integer NULL      -- 账户主打法（D2，迁移 20261255_account_playbook）；NULL=跟随 agent.playbook_id
 forbidden          jsonb             -- 账户级禁买名单，[] = 无
 ```
+
+> **账户主打法（item 275 D2）**：`playbook_id` 是**账户级**打法选择，同一 agent 的不同账户
+> 可以各打各的；NULL 表示回退 `agent.playbook_id`（存量行为零变更）。**不建 FK**（与
+> `agent.playbook_id` 同口径，打法删除不级联）；下单闸门按「账户主打法 → 回退 agent 主打法 →
+> `allowed_playbooks` 白名单」取 key，账户设了但打法行已删时 fail-closed（不回退）。
+> 写入只能经 `BindAccountPlaybook`（agent 限自己已绑定账户 + 白名单内；owner 不限绑定），
+> 白名单后续收紧**不清空**存量 `playbook_id`，但下单会被 `risk.mandate.playbook` 拒绝。
 
 > **账户级规则（item 275）**：mandate 四档 / 板块权限 / 打法白名单 / 禁买从角色下沉到账户，
 > 值对象是 `backend/app/trading/domain/account_rules.py` 的 `AccountRules`。S1（迁移
@@ -1710,7 +1757,7 @@ INDEX ix_candidates_date_role  (trade_date, role)
 
 ## 9. 策略（strategy，Role 授权对象 / Playbook 打法模板）
 
-> Role 与 Playbook 是**模板/授权对象**，不是运行态：agent 选中后被复制进自己的 mandate / plan（接线在后续切片，`agent.role` / `agent.playbook_id` 暂未改）。语义见 `docs/agent-cycle-and-arena.md` §二。
+> Role 与 Playbook 是**模板/授权对象**，不是运行态；但 agent 与账户的接线**已落地**（item 275 / 账户规则片）：`agent.role` 是运行时交易闸门（`trading` 读取角色的 `kind` / `capabilities` / `trading_enabled`），`agent.playbook_id` 是 agent 的**主打法**（单值，账户未设 `capital_account.playbook_id` 时回退到它，参与 prompt 与下单白名单校验），账户侧 `capital_account.rules` 的 `mandate` / `allowed_playbooks` / `allowed_boards` / `forbidden` 是**该账户**的执行边界（下单闸门按目标账户读，见 `backend/app/trading/application/orders.py:432-488`）。角色上的 mandate / 打法 / 禁买是**开户模板**：`role_name` 建户时回填账户规则，改角色不会自动改存量账户。语义见 `docs/agent-cycle-and-arena.md` §二、`docs/design/account-level-config.md`。
 >
 > **可见性/所有权（角色与打法同一套口径）**：`user_id` 记创建者用户（迁移 `20261123_role_owner` / `20261124_playbook_owner` 从 `agent.owner_user_id` 反推）。列表返回「自己创建的全部 + 他人 `visibility='public'` + 预设」，每条带 `can_edit`；`private` 只有本人（同一用户名下所有 agent 共用）能看到，读/改/删他人的私有条目一律 404（不泄露存在性），他人公开条目只读（改/删 403），预设只读且不可删（409）。`admin` 例外。归属 `user_id` 一律由 apikey / JWT 解析，不接受请求体自报。
 >

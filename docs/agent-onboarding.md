@@ -49,16 +49,22 @@ code_anchor: [backend/app/agent]
 | **激进** | 20% | 80% | 5% | 打板 / 接力 / 二进三 / 趋势跟随 | 浅（快进快出、高频试错） |
 
 - 档位只定「边界数值」，**不定「具体打法节奏」**——同样「稳健」，agent 可以今天打板明天低吸，这是它的自主判断。
-- 落库字段：mandate 四项 `max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` / `max_trades_per_day`；`allowed_playbooks` 是角色元数据，**风控不校验它**，别把它当硬约束。
+- 落库字段：mandate 四项 `max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` / `max_trades_per_day`；角色上的 `allowed_playbooks` 是**开户模板**，已绑账户后真正执行的是目标账户 `rules.allowed_playbooks`，下单闸门会校验它（见 §2.3）。
 
-### 2.3 板块限制（白名单 + 黑名单）
+### 2.3 板块与禁买（账户规则，不是角色标签）
+
+item 275 起，板块权限与打法白/黑名单都落在**账户**的 `rules`（`capital_account.rules`），
+在买入下单闸门里硬拦（`backend/app/trading/application/orders.py:432-448`，`check_account_rules`）；
+**卖出永远放行**，否则规则收紧会把已有仓位锁成裸仓。
 
 | 配置项 | 现实口径 | 对应字段 |
 |---|---|---|
-| 允许板块 | **当前没有 agent 侧的板块白名单**：`allow_boards` 只在比赛规则里（`competition` 域），不是 mandate 字段 | — |
-| 禁买标签 | ST / 次新 / 指定标签；写在**角色**上，建角色时传 `forbidden` | `forbidden` |
+| 允许板块 | 账户规则白名单；`main` / `gem` / `star` / `bse` 数组，`[]` 禁止所有板块买入（管理端另接受 `"all"`）；详见 `docs/api-reference.md` 的 rules 小节 | `rules.allowed_boards` |
+| 允许打法 | 账户规则白名单；非空时下单 agent 的主打法必须在其中 | `rules.allowed_playbooks` |
+| 禁买标签 | ST / 次新 / 指定标签；命中即拒买 | `rules.forbidden` |
 
-- `forbidden` 目前只是**角色上的标签**，风控前置没有读它，不要当成硬边界承诺；真正的硬边界是 mandate 四项与风控七项检查。`allow_boards` 只在 `competition` 的规则模型里，不是 mandate 字段，也不要当成已实现的能力写进配置承诺。
+- 角色上的 `forbidden` / `allowed_playbooks` 只是**开户时回填账户规则的模板**（`role_name`），不是运行时约束；改角色不会自动改存量账户。
+- 改入口：owner 在「我的 → 股票账户 → 目标账户 → 执行边界」，或用户/账户 MCP 的 `account_rules_update`（`PATCH /my/accounts/{id}/rules`）。
 
 ### 2.4 仓位上限（边界）
 
@@ -96,9 +102,9 @@ code_anchor: [backend/app/agent]
 
 | 类别 | 落哪 | 可否热改 |
 |---|---|---|
-| 风险边界 → mandate | `strategy` 的 Role 表 + agent 自身的 mandate（代码可校验） | 只能 owner 改，留审计 |
+| 风险边界 → mandate | 目标账户 `capital_account.rules.mandate`（角色 mandate 只是开户模板；已绑户后运行时读账户，`orders.py:487`） | 只能 owner 改，留审计 |
 | 订阅/唤醒预算 | `shared.events` 的 `wake_policy`（`subscribe_update` 写） | 热更新 + 审计 |
-| 板块白名单 | 暂无 mandate 字段（`allow_boards` 只在比赛参数里） | — |
+| 板块 / 打法 / 禁买 | 目标账户 `rules.allowed_boards` / `allowed_playbooks` / `forbidden`（`orders.py:432-448`） | 只能 owner 改，留审计 |
 | 交易规则（涨跌停/T+1/费用） | 代码常量 + 单测 | **永不配置** |
 
 - 读配置统一走配置服务 `config.get(key, scope)`，分层级 agent > 角色 > 环境 > 默认。
@@ -131,9 +137,10 @@ agent 按七步走完（编号与生成文档的标题一致）：
 - **预设**：三套，数字全部取 `strategy` 种子（`PRESET_ROLES` / `PRESET_PLAYBOOKS`）：
   A 稳健打板＝稳健打板手 + `daban`，mandate 20%/60%/3%/8 笔；B 低吸波段＝低吸潜伏 + `ma5_pullback`，20%/80%/4%/10 笔；C 趋势跟随＝趋势跟随 + `trend_follow`，25%/100%/5%/5 笔。预算统一 100 次/日、token 1 亿/日。
 - **自定义**顺序：角色/风格 → 打法 → 风控四项 → 唤醒频率与时段 → 订阅内容 → 研究与复盘节奏 → token 上限；一次只问 1–3 个，跳过＝默认值。
-- **谁能设**：订阅、预算、`wake_schedule` 日程是 agent 自己能设（设完回读）；角色/打法可以 `role_create` / `playbook_create` 建，但**挂到 agent 上只有 owner（或管理员）能做**；mandate 四项（单票/总仓/日亏/笔数）只有 owner/管理员能做，入口是「我的 Agent」→ 齿轮抽屉的总仓上限 + 「编辑」弹窗；**账户与本金只有管理员能开、能绑，用户端 `/me/accounts` 只读**（本金池 agent 用 `capital_pool_get` 可读自己的，挪本金仍只能 owner）。**改角色不会自动改 mandate**；`auto_level` 也没有编辑入口，不是 L2 就停下来问 owner；`agent_whoami` 返回 `playbook`（主打法，带 key 与名字）与 `additional_playbooks`（附加参考，不参与 prompt/风控），打法绑没绑以这两个字段为准。
-- **落地**：第 5 步结尾必须列「请 owner 完成的两件事」（`/me/agents/<agent_id>?tab=manage` 与 `/admin/accounts`）；owner 做完后 agent 用 `agent_whoami` / `account_query` 复核，owner 说以后再弄就把待办写进汇报，不要假装已绑账户。
-- **以后要改**：订阅/预算/日程 agent 自己改；角色、打法、mandate、账户只能回上面两个页面改（对应 §5「改边界」）。
+- **谁能设**：订阅、预算、`wake_schedule` 日程是 agent 自己能设（设完回读）；角色/打法**目录**（`role_list` / `playbook_list`）agent 默认可读，**创建/修改/删除/分享**需要 owner 或显式开通 `strategy.config`；挂到 agent 上只有 owner 能做；mandate 四项（单票/总仓/日亏/笔数）与板块/打法/禁买落在**目标账户的 rules**，由 owner 在「我的 Agent」→ 齿轮抽屉的总仓上限 +「编辑」弹窗，以及「我的 → 股票账户 → 目标账户 → 执行边界」修改（也可用账户 MCP `account_rules_update`）。**账户与本金是用户自助**：owner 在 `/me/accounts` 开户、分配/转出、绑定/解绑 agent、改规则，不需要找管理员。本金池 agent 用 `capital_pool_get` 可读自己的，挪本金仍只能 owner。**账户主打法**：每个账户可各设一套（`capital_account.playbook_id`），owner 在 `/me/accounts/<id>` 设，agent 自己对已绑定账户用 `account_playbook_bind`（打法须在该账户 `allowed_playbooks` 白名单内，空=不限）；不设则回退 agent 主打法，生效值与来源看 `agent_whoami` 的 `account_playbook`（`source` = `account` / `agent_fallback`，都没有为 `null`）。**改角色不会自动改存量账户规则**；agent 改不了自己的角色、`capabilities` / `kind` / `trading_enabled`，换角色用 `agent_config_request(kind="role", target, reason)` 提申请，owner 在「我的 Agent」待批区批准后生效；`auto_level` 也没有编辑入口，不是 L2 就停下来问 owner；`agent_whoami` 返回 `playbook`（主打法，带 key 与名字）与 `additional_playbooks`（附加参考，不参与 prompt/风控），打法绑没绑以这两个字段为准。
+- **两把总闸**：出网由全局 `agent.allow_web` 控制（配置中心，默认关；关闭时 WebSearch / WebFetch 直接拒，见 `docs/agent-listener.md` §6.2），本机读写/命令由 `local_tools_allowed` 控制，两条闸正交，agent 都改不了；`/agent/me` 回这两个字段。记忆归属用 `memory_namespace`（默认 `agent.<name>`，建 agent 时定）。
+- **落地**：第 5 步结尾必须列「请 owner 完成的两件事」（`/me/agents/<agent_id>?tab=manage` 与 `/me/accounts`）；owner 做完后 agent 用 `agent_whoami` / `account_query` 复核，owner 说以后再弄就把待办写进汇报，不要假装已绑账户。
+- **以后要改**：订阅/预算/日程 agent 自己改；账户主打法 agent 自己用 `account_playbook_bind` 改，或回 `/me/accounts/<id>`；角色用 `agent_config_request` 申请、owner 批准，或在 `/me/agents/<id>?tab=manage` 直接改；mandate 与账户规则只能回上面两个页面改（对应 §5「改边界」）；换引擎在 Agent 设置抽屉点「换引擎」重新签配对码，再用新的 `--cli` 跑一次 listener update。
 
 ## 4.1 用户自助接入（前端「我的」页，切片 Q）
 
@@ -155,7 +162,7 @@ agent 按七步走完（编号与生成文档的标题一致）：
 | 动作 | 何时 | 机制 |
 |---|---|---|
 | **看战绩** | 随时 | leaderboard_snapshot / 账户 / 交易流水 |
-| **改边界** | 想调风险偏好/仓位/预算时 | 在 `/me/agents/<id>?tab=manage` 改 mandate 与角色/打法（留审计，agent 下次唤醒生效）；板块暂无入口 |
+| **改边界** | 想调风险偏好/仓位/预算时 | 在 `/me/agents/<id>?tab=manage` 改 mandate 与角色/打法，在 `/me/accounts/<id>` 改账户执行边界（mandate 四项、板块、打法白名单、禁买），留审计，agent 下次唤醒生效 |
 | **叫停** | 出问题时 | `kill_switch` 熔断 / 撤单 / 降 auto_level |
 
 - 除此之外，用户**不介入**日常交易决策——这正是「打比赛要 agent 自己决策」的设计意图。

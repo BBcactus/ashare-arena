@@ -18,15 +18,21 @@ import { useCapitalPool } from "@/lib/capital-queries";
 import { formatAmount } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useMyAgents } from "@/lib/user-queries";
+import { useStrategyPlaybooks } from "@/lib/strategy-queries";
+import type { AccountPlaybookPresentation } from "@/components/portfolio/account-playbook";
+import { formatAccountPlaybook } from "@/components/portfolio/account-playbook";
 
 function AccountRow({
   account,
   agentName,
+  playbook,
 }: {
   account: NonNullable<ReturnType<typeof useMyAccounts>["data"]>["items"][number];
   agentName: string;
+  playbook: AccountPlaybookPresentation;
 }) {
   const [bindingOpen, setBindingOpen] = useState(false);
+  const playbookName = `${playbook.name}${playbook.sourceLabel ? `（${playbook.sourceLabel}）` : ""}${playbook.hint ? `：${playbook.hint}` : ""}`;
   return (
     <Card className={cn("transition-colors hover:bg-accent/40", account.archived && "opacity-70")}>
       <CardContent className="flex items-center gap-3">
@@ -42,6 +48,7 @@ function AccountRow({
           <div className="mt-1 flex flex-wrap gap-x-3 text-[11px] text-muted-foreground">
             <span className="tabular-nums">可用 ¥{formatAmount(account.cash)}</span>
             {account.equity != null ? <span className="tabular-nums">权益 ¥{formatAmount(account.equity)}</span> : null}
+            <span className="max-w-40 truncate" title={playbookName}>主打法：{playbookName}</span>
           </div>
         </Link>
         <Button
@@ -65,11 +72,13 @@ export function AccountsPage() {
   const [includeArchived, setIncludeArchived] = useState(false);
   const accountsQuery = useMyAccounts(includeArchived);
   const agentsQuery = useMyAgents();
+  const playbooksQuery = useStrategyPlaybooks();
   const poolQuery = useCapitalPool();
   const items = accountsQuery.data?.items ?? [];
   const agentName = (agentId: AgentId | null) =>
     (agentsQuery.data?.items ?? []).find((a) => a.agent_id === agentId)?.name ??
     `agent #${agentId}`;
+  const playbookOptions = playbooksQuery.data?.fact?.items ?? [];
   // 池子读不到时显示「—」而不是 ¥0.00：缺数据不是零余额。
   const poolText = (value?: number) =>
     poolQuery.isError || value == null ? "—" : `¥${formatAmount(value)}`;
@@ -136,7 +145,12 @@ export function AccountsPage() {
       ) : (
         <div className="space-y-2">
           {items.map((account) => (
-            <AccountRow key={account.account_id} account={account} agentName={agentName(account.bound_agent_id)} />
+            <AccountRow
+              key={account.account_id}
+              account={account}
+              agentName={agentName(account.bound_agent_id)}
+              playbook={formatAccountPlaybook(account.playbook_key, account.playbook_source, playbookOptions)}
+            />
           ))}
         </div>
       )}

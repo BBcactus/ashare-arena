@@ -7,6 +7,7 @@ import { Link, useParams } from "react-router-dom";
 import { OrderPanel } from "@/components/portfolio/order-panel";
 import { AccountAgentBindingDialog } from "@/components/agents/account-agent-binding-dialog";
 import { AccountRulesCard } from "@/components/portfolio/account-rules-card";
+import { AccountPlaybookCard } from "@/components/portfolio/account-playbook-card";
 import { OrdersTable } from "@/components/portfolio/orders-table";
 import { PositionsTable } from "@/components/portfolio/positions-table";
 import { TradesTable } from "@/components/portfolio/trades-table";
@@ -258,6 +259,8 @@ export function AccountDetailPage() {
         </CardContent>
       </Card>
       <AccountAgentBindingDialog account={account} open={bindingOpen} onOpenChange={setBindingOpen} />
+
+      <AccountPlaybookCard account={account} />
 
       <AccountRulesCard account={account} />
 

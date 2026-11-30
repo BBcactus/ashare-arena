@@ -75,6 +75,8 @@ code_anchor: [backend/app]
 | POST | `/agents/{id}/apikeys` | 签发 apikey（明文只返回一次，库里存 sha256） |
 | POST | `/apikeys/{id}/revoke` | 吊销 apikey |
 | GET | `/agent/me` | agent 自述：身份 + mandate + 可写性（agent 无权改）。带 `skill_version`（本机技能包版本）/`latest_skill_version`/`skill_outdated`，前端据此提示「skill 落后」；带 `local_tools_allowed`（布尔，服务端本地工具总闸，缺行=放行，见 `docs/agent-listener.md` §6.1）；带角色描述 `brief`（JSONB，5 区块 persona/buy_logic/sell_logic/risk_discipline/notes，缺省 `{}`）/`style`/`horizon`，listener 拼 prompt「角色设定」块（软指导身份，不参与权限判定）。**交易边界读默认账户的规则（item 275-S4，账户 > `agent.mandate` > settings）**：`mandate` 四档 / `allowed_playbooks`（空=不限）/ `forbidden` 取默认账户 `rules`，账户未配打法/禁买才回退 role profile；新增 `allowed_boards`（Board 枚举值数组，账户未配/无绑定 → `["main"]`，fail-closed 不回退全放开） |
+| POST | `/agent/config-requests` | agent 申请更换配置（本期只有 `kind=role`）。body: `kind`（默认 `role`）/ `target`（想要的角色名）/ `reason`（**≥4 字，必填**）。落 `agent.config_requested` 事件等 owner 审批；**不动授权**。同目标重复申请幂等返回原单（`created=false`），已有别的目标待批 → 409 `agent.config_request.pending`；目标是当前角色 409 `agent.config_request.same_role`；角色不存在 400 `agent.config_request.role_not_found`；平台公共 agent（无 owner）403 `agent.config_request.no_owner` |
+| GET | `/agent/config-requests?limit=20` | 我的配置申请历史（agent 视角，时间倒序，含状态与审批备注） |
 | GET | `/agent/bootstrap` | agent 接入自描述（agent key）：`listener_version`、`skill_version`、技能包 `skill_zip_url`/`skill_manifest_url`/`skill_zip_sha256`/`skill_size`、`mcp_servers[{name,url,headers_hint}]`、`mcp_rename_rule`、`transport_hint`、`docs{install,acp}`、`credential_hint`。名字与 ACP 传输层同源（`mcp_names.BASE_MCP_NAME`）；**不含明文 key**，只说「怎么带」 |
 | GET | `/install.md` | 接入指引（纯文本，给 agent 读） |
 | GET | `/skill.md` | 工具清单与调用约定（纯文本，给 agent 读） |
@@ -89,10 +91,13 @@ code_anchor: [backend/app]
 | GET | `/auth/me` | 当前用户 + `agent_count`（需 Bearer JWT） |
 | GET | `/my/agents?page=&page_size=&include_deleted=` | 我的 agent 列表（**后端分页**：`fact.pagination` 的 `total` 来自 `count(*)`；严格 `owner_user_id` 过滤，他人的 agent 不在任何一页）。默认只列没删的（`deleted_at IS NULL`）；`include_deleted=true` 连软删的一起列，每项带 `deleted_at` |
 | POST | `/my/agents` | 在我的号下建 agent（归属当前用户）。body: `name` / `role`（**必填，必须是 `role` 表里存在的角色**，否则 409 `agent.role_not_found`）/ `playbook_id`（可选，不存在 409 `agent.playbook_not_found`）/ 四个比例（可选）。比例解析顺序：**显式值 → 角色的 `mandate` → `settings.default_*`**（角色 mandate 里写 0 视同没写） |
-| GET | `/my/agents/{agent_id}` | 我的 agent 详情（含 `history_summary{total, latest_at}`）；不是自己的返回 **404**（防枚举） |
+| GET | `/my/agents/{agent_id}` | 我的 agent 详情（含 `history_summary{total, latest_at}`、`held_orders_today`、`allow_web`）；不是自己的返回 **404**（防枚举）。`allow_web` 是**出网总闸的当前值**（全局配置 `agent.allow_web`，只读；用户端没有写入口，改它走管理端配置中心，口径见 `agent/domain/web_gate.py`） |
 | GET | `/my/agents/{agent_id}/history?page=&page_size=` | 历史时间线：`run_record` ∪ 相关 `event`（`UNION ALL` 在 SQL 里排序分页，时间倒序）；别人的 agent **404**。口径见 `my-agent.md` §3 |
 | GET | `/my/agents/{agent_id}/tools` | 我的 agent 的 MCP 工具清单（**只读**，item 286b）：全部已注册工具每项 `{name, description(首行), capability, visible}`，`visible` 与 MCP `tools/list` 同口径（能力 + `trading_enabled`）；`strategy_config_granted` 表示 owner 配置面（`strategy.config`）是否显式开通（`*` 不覆盖）；`counts{registered,visible,hidden}`。写入口仍在 admin 的 `PATCH /agents/{id}/capabilities`。别人的 agent **404** `agent.not_owned` |
-| PATCH | `/my/agents/{agent_id}` | 改名字 / 角色 / 打法 / mandate 五项 / `autoexec_enabled` / `max_held_orders_per_day`（局部更新，只改传了的字段）；别人的 agent **404**。`autoexec_enabled=false`（默认）时平台唤醒（held）下单拒 `risk.autoexec_disabled`，owner 直接指令与撤单放行。`max_held_orders_per_day` 是 **1..50 的整数**（越界 422，错误信息里带 1/50 两个边界；要禁止自主下单请关 `autoexec_enabled`），口径 = 当天 held 成功受理（含未成交）的委托笔数，撤单不计；改它写审计 `my.agent.update` 且 `detail.max_held_orders_per_day={before, after}`。带了 `role` 或 `playbook_id` 时按预设带出事件订阅：**订阅为空**就写入「角色 ∪ 打法 ∪ P0 安全底线」并在响应里回`subscription_preset.applied`（已按角色订阅 N 条）；**已有订阅不覆盖**，只在 `subscription_preset.suggested` 里给建议（见 [event-catalog](event-catalog.md) 预设订阅）。**打法白名单硬拦（item 275-S4）**：改主打法 / 附加打法时 `playbook.key` 必须在默认账户 `allowed_playbooks` 里（空=不限），否则 403 `risk.mandate.playbook`（detail 带 `playbook` / `allowed_playbooks`）；无账户绑定时跳过 |
+| PATCH | `/my/agents/{agent_id}` | 改名字 / 角色 / 打法 / mandate 五项 / `autoexec_enabled` / `max_held_orders_per_day`（局部更新，只改传了的字段）；别人的 agent **404**。`autoexec_enabled=false`（默认）时平台唤醒（held）下单拒 `risk.autoexec_disabled`，owner 直接指令与撤单放行。`max_held_orders_per_day` 是 **1..50 的整数**（越界 422，错误信息里带 1/50 两个边界；要禁止自主下单请关 `autoexec_enabled`），口径 = 当天 held 成功受理（含未成交）的委托笔数，撤单不计；改它写审计 `my.agent.update` 且 `detail.max_held_orders_per_day={before, after}`。带了 `role` 或 `playbook_id` 时按预设带出事件订阅：**订阅为空**就写入「角色 ∪ 打法 ∪ P0 安全底线」并在响应里回`subscription_preset.applied`（已按角色订阅 N 条）；**已有订阅不覆盖**，只在 `subscription_preset.suggested` 里给建议（见 [event-catalog](event-catalog.md) 预设订阅）。**打法白名单硬拦（item 275-S4 / D3）**：改主打法 / 附加打法时 `playbook.key` 必须在该 agent **每一个「跟随账户」**（`playbook_id IS NULL`，即没有自设打法、会回退到 agent 主打法的账户）的 `allowed_playbooks` 里（空=不限），任一账户不放行就 403 `risk.mandate.playbook`（detail 带 `account_id` / `playbook` / `playbook_id` / `allowed_playbooks`，错误信息说明是哪个账户、哪套打法、怎么修）。已自设账户打法的账户不受影响（它按自己的打法跑）；无账户绑定时跳过 |
+| GET | `/my/config-requests?status=&agent_id=&limit=` | 待批 / 历史配置申请（owner 视角，`status` ∈ `pending/approved/rejected`，严格按 `owner_user_id` 过滤）。审批页入口就是 `status=pending` |
+| POST | `/my/config-requests/{request_id}/approve` | 批准：**同一事务**改 `agent.role` + 按新角色带出预设订阅 + 标 `approved` + 写审计 `my.agent.config_request.approve`。批准后下单闸门立即按新角色判（`agent_role_gate` 实时读角色行）。目标角色在申请后被删 → 409 `agent.config_request.role_not_found`；不是 pending → 409 `agent.config_request.not_pending`；别人的申请 → 404 |
+| POST | `/my/config-requests/{request_id}/reject` | 拒绝：`{note}`（必填，≥1 字），只标 `rejected` + 理由，**不动任何授权**，审计 `my.agent.config_request.reject` |
 | GET | `/my/agents/{agent_id}/delete-preview` | 删除前预检：`{has_history, counts, exposure}`（`counts` 只列非 0 的历史表；`exposure` = `{blocked, account_count, position_count, open_order_count}`，在途盘点见 [agent-lifecycle](agent-lifecycle.md) §2.1）。`has_history=true` → 软删（行留 `deleted_at`、历史可查）；`false` → 硬删（行消失、私有 role/playbook 一起清、名字可再用）。`exposure.blocked=true` 时前端应直接提示「先平仓撤单」 |
 | DELETE | `/my/agents/{agent_id}` | 删除：按预检结果分流，返回 `{...agent, mode: "hard"\|"soft"}`。两条路都吊销 apikey、解绑引擎、清运行时行（配对码/通道/唤醒队列/会话）、发 `agent.deleted`；**不动 `audit_log` / `event`**。**有非零持仓或未完成委托 → 409 `agent.delete_blocked`**（detail 给 `account_count/position_count/open_order_count`），拦在任何写之前、整笔事务；已软删的再删幂等返回 200 `mode=soft`，已硬删的再删 404 `agent.not_owned`（不再有行可查），两次都不 500 |
 | POST | `/my/agents/{agent_id}/status` | 启停用 `{status: active\|paused}`：**paused = 不再被唤醒**（唤醒事件留在队列，恢复后补送），不动持仓与凭据；传 `disabled` → 400（删除走 `DELETE`）。见 `my-agent.md` §7 |
@@ -105,7 +110,7 @@ code_anchor: [backend/app]
 | POST | `/my/agents/{agent_id}/apikeys` | 直接签发 apikey（跳过配对码）；**明文只返回这一次**，库里存 sha256 |
 | GET | `/my/agents/{agent_id}/apikeys` | 我的 apikey 列表（脱敏：id/名称/状态/时间） |
 | POST | `/my/apikeys/{key_id}/revoke` | 吊销自己的 apikey；不属于自己名下的 agent 一律 404 `apikey.not_found` |
-| PATCH | `/my/agents/{agent_id}/subscription/budget` | Owner 修改该 Agent 的每日唤醒上限。传 `{"max_wakes_per_day": 60}`，次数为正整数。所有订阅共用，按北京时间自然日计数，P0 事件可越过此上限。 |
+| PATCH | `/my/agents/{agent_id}/subscription/budget` | Owner 改该 Agent 的运行预算（**部分更新**，不动 `on`/`where`/`priority`，所以详情页齿轮与订阅 tab 可以各改各的）：可传 `max_wakes_per_day` / `max_tokens_per_day`（正整数）、`quiet_hours`（`[0-23, 0-23]`）、`coalesce_ms`（`>= 0`）。**显式 `null` = 删掉该项、回落平台默认**（不是改成 0）；至少给一项，否则 422 `agent.subscription_invalid`。没有策略行时按「P0 安全底线」建行（与 `update_daily_limit` 同口径）。所有订阅共用上限，按北京时间自然日计数，P0 事件可越过唤醒上限；写审计 `agent.subscription.update` |
 | PUT | `/my/agents/{agent_id}/subscription/types/{event_type}` | Owner 单独配置一种事件。传 `subscribed` 及 `cooldown_seconds`，null 恢复来源默认，0 关闭冷却。P0 跳过冷却。退订通配中的一个类型时保留其余当前已覆盖类型。 |
 | GET | `/my/agents/{agent_id}/subscription/types/{event_type}/events` | 按事件 ID 倒序返回 `items` 和 `next_before_id`。支持 `before_id`、`limit`、`delivery=all/queued/skipped`。每项含事件内容、发生与入库时间、队列状态、认领时间及已记录的跳过原因。 |
 | GET | `/my/agents/{agent_id}/subscription` | 该 agent 的事件订阅：`{agent_id, has_policy, on[], where, priority, budget, available_types[], role, role_preset[], playbook_preset[], preset[], sources{role,playbook,manual}, suggested_subscriptions[]}`——后六项是「这条订阅哪来的 / 角色还建议订什么」，只加不改，老客户端忽略即可。`available_types` 是 `domain/catalog.py` 全量事件（`type`/`label`/`description`/`severity`/`group`）；没有策略行为 `has_policy=false` 且 `on=[]`、`priority=2`。别人的 agent **404** `agent.not_owned` |
@@ -170,15 +175,16 @@ code_anchor: [backend/app]
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/my/overview` | 「我的」页汇总：`agents{total,bound,unbound}`、`accounts{total,active,archived,unbound}`、`cash`、`market_value`、`equity`、`initial_capital`、`total_pnl`、`total_pnl_pct`（**百分数值**，5.0 = 5%）、`today_pnl`（基准权益不齐时 null）、`evidence`、`gaps` |
-| GET | `/my/accounts?include_archived=` | 我的账户（含名下 agent 的账户），带 `bound_agent_ids` / `bound_agent_id`；**只读**，开户/改户走管理后台 |
-| GET | `/my/accounts/{account_id}` | 账户详情：`market_value`/`equity`/`total_pnl` + `activity{orders,trades,ledger,positions,total}` + `position_count` + `gaps`（持仓无行情时 `{code}:quote.missing`）；已归档账户照常返回；不属于本人或不存在一律 404 `account.not_found` |
+| GET | `/my/accounts?include_archived=` | 我的账户（含名下 agent 的账户），每项带 `bound_agent_ids` / `bound_agent_id`，以及生效打法 `playbook_id` / `playbook_key` / `playbook_source`（`account`=账户自设、`agent_fallback`=跟随 agent 主打法、账户与 agent 都没有时 `null`；账户打法被删时 `playbook_key=null` 且 `playbook_source` 仍为 `account`）；列表本身只读，**开户/分配/转出/改规则走同前缀的 POST 与 `PATCH .../rules`，绑定走 `/my/agents/{id}/accounts`**——全是用户自助，不需要管理员 |
+| GET | `/my/accounts/{account_id}` | 账户详情：`market_value`/`equity`/`total_pnl` + `activity{orders,trades,ledger,positions,total}` + `position_count` + `gaps`（持仓无行情时 `{code}:quote.missing`）+ 生效打法 `playbook_id`/`playbook_key`/`playbook_source`（口径同列表）；已归档账户照常返回；不属于本人或不存在一律 404 `account.not_found` |
 | PATCH | `/my/accounts/{account_id}/rules` | 账户所有者局部修改执行边界：`max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day/allowed_playbooks/allowed_boards`；未传字段保持现状。`allowed_boards` 为 `main/gem/star/bse` 数组，`[]` 禁止所有板块买入，卖出不受影响；未知板块拒绝。保存返回账户与 `rules`，记录 before/after 审计；归档账户与比赛账户在用户通道只读 |
+| PUT | `/my/accounts/{account_id}/playbook` | 账户所有者设置/清除账户主打法（D2）：body `{playbook_id}` 或 `{clear:true}` 二选一。打法必须在该账户 `allowed_playbooks` 白名单内（空=不限）→ 否则 403 `risk.mandate.playbook`；未知打法 422 `playbook.not_found`；归档 409 `account.archived`。**owner 可为未绑定账户设置**。返回账户 + `playbook_id/playbook_key/playbook_source`（`account`/`agent_fallback`；清空后连 agent 也没主打法时为 `null`）+ `changed`，记 `account.playbook.bind` 审计 |
 | GET | `/my/agents/{id}/accounts` | 该 agent 已授权的账户，每项带 `is_default` + `market_value`/`equity`（一次批量取行情） |
-| POST | `/my/agents/{id}/accounts` | 授权账户 `{account_id, is_default}`；重复绑定幂等，第一个自动成默认；账户已被别的 agent 绑 → 409 `binding.account_taken`；账户已归档 → 409 `account.archived` |
+| POST | `/my/agents/{id}/accounts` | 授权账户 `{account_id, is_default}`；重复绑定幂等，第一个自动成默认；账户已被别的 agent 绑 → 409 `binding.account_taken`；账户已归档 → 409 `account.archived`。**绑户前先校验目标账户的存量主打法（D3）**：账户自设的 `playbook_id` 必须存在且在该账户 `allowed_playbooks` 白名单内（空=不限），否则 403 `risk.mandate.playbook`（detail 带 `account_id`/`playbook_id`/`playbook`/`allowed_playbooks`）/ 409 `playbook.not_found`（悬空 id），错误信息要求先清空账户打法 |
 | DELETE | `/my/agents/{id}/accounts/{account_id}` | 撤销授权（软删）；撤默认时把剩下最新的提升为默认 |
 | POST | `/my/agents/{id}/accounts/{account_id}/default` | 切换默认账户（同事务清旧默认） |
 
-账户的写操作全部在管理后台（`account:account:read` / `account:account:write`）：
+管理后台账户通道（管理员用；与上面的用户通道并行，**不是唯一入口**）：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -189,7 +195,7 @@ code_anchor: [backend/app]
 | PATCH | `/admin/accounts/{id}` | 改名 |
 | PATCH | `/admin/accounts/{id}/rules` | 改账户交易规则 `{max_position_pct?, max_gross_pct?, max_daily_loss_pct?, max_trades_per_day?, allowed_boards?, allowed_playbooks?, forbidden?}`；传了才改、没传不动，`allowed_boards` 接受 `"all"` 或板块数组，审计 `admin.account.rules`（before/after） |
 | POST | `/admin/accounts/{id}/archive` · `/unarchive` | 归档 / 恢复 |
-| POST | `/admin/accounts/{id}/bind` | 绑定 agent `{agent_id, is_default?}`；一账户一 agent |
+| POST | `/admin/accounts/{id}/bind` | 绑定 agent `{agent_id, is_default?}`；一账户一 agent；同样先校验目标账户存量主打法（D3，与 `/my/agents/{id}/accounts` 同一口径） |
 | DELETE | `/admin/accounts/{id}/bind?agent_id=` | 解绑 |
 | DELETE | `/admin/accounts/{id}` | 删除零记录账户 |
 
@@ -235,7 +241,7 @@ code_anchor: [backend/app]
 | GET | `/market/quote/{code}` | 现价/涨跌/昨收/涨跌停价（盘后读库，`source=db`） |
 | GET | `/market/kline/{code}?period=1d&count=100` | K 线（period: 1d/1w/1m；盘后读库） |
 | GET | `/market/minute/{code}?date=` | 个股分时（`date` 省略=当日走实时 1 分钟线；历史日读 `kline_minute`，库空实时补取；返回 `bars[]` + `prev_close` 昨收基准） |
-| GET | `/market/indexes?group=` | **全量指数分区列表**（`docs/design/market-indexes.md` A3，行情页「大盘 + 外盘」一张卡片与全部行情页的数据源）：`group` ∈ `all` / `cn` / `hk` / `global` / `futures_fx`（默认 `all`）。一次窗口查询取每个 key 最新两根（国内读 `index_kline`、外盘读 `overseas_kline`），按分区返回 `fact.groups[]{group,label,items[]}`；item 字段 `key/name/secid/market/groups/currency/chart/series/available/price/open/high/low/close/prev_close/change/change_pct(ratio)/trade_date/as_of/ingested_at/source/final/stale/continuous`。库里没有的标的 `available=false` + `price=null` + `gap=本地无日线…`（HTTP 200，**不填 0**）；`final` 按目录收盘判定（国内 15:00 / 港股 16:00 / 美股 05:00 / 期货 24h）；目录是唯一来源 `app/marketdata/domain/index_catalog.py`（国内 14 + 外盘 21） |
+| GET | `/market/indexes?group=` | **全量指数分区列表**（`docs/design/market-indexes.md` A3，行情页「大盘 + 外盘」一张卡片与全部行情页的数据源）：`group` ∈ `all` / `cn` / `hk` / `global` / `futures_fx`（默认 `all`）。一次窗口查询取每个 key 最新两根（国内读 `index_kline`、外盘读 `overseas_kline`），按分区返回 `fact.groups[]{group,label,items[]}`；item 字段 `key/name/secid/market/groups/currency/chart/series/available/price/open/high/low/close/prev_close/change/change_pct(ratio)/trade_date/as_of/ingested_at/source/final/stale/continuous`。库里没有的标的 `available=false` + `price=null` + `gap=本地无日线…`（HTTP 200，**不填 0**）；`final` 按目录收盘判定（国内 15:00 / 港股 16:00 / 美股 05:00 / 期货 24h）；目录是唯一来源 `app/marketdata/domain/index_catalog.py`（国内 14 + 外盘 21）。**盘中实时叠加**：want-list 判定为「该行未定格 / 本地缺数 / **该品种自己的交易会话正在跑**」（国内按交易日历，港股/外盘/期货按 `index_catalog` 的会话窗口，见 `docs/design/market-indexes.md` §4.2.1）时，走东财 `ulist.np` 一次批量补 `price/change/change_pct/prev_close`（10s 进程内缓存）；采信条件是**报价 `as_of`（上游 `f124`）晚于库里那根日线的收盘时刻、且与此刻同属一个交易会话**（拦过期/停更报价），命中行 `source="live"`、`final=false`、`as_of=报价时间`、`trade_date` 按标的所在时区（美股为纽约日期，跨北京零点不跳日）；窗口关着（收盘后 / 周末 / 节假日）want 为空，一次上游都不打；上游失败只 warning 回落日线值，HTTP 仍 200 |
 | GET | `/market/index/{key}/kline?period=1d&count=250` | 指数日线：国内走 `index_kline`、外盘走 `overseas_kline`（`key` 认 `sh`/`sh50`/`zz500`/… 与 `100.HSI`/`104.CN00Y`，也认中文名「中证A50」；完整清单见 `/market/indexes`）。`count` 国内 1–2000、外盘 1–520（默认 100）；外盘只支持 `period=1d`，其它周期返回 200 + `gap=…只有日线`。**`change_pct` 是 ratio**（close/prev_close 现算） |
 | GET | `/market/index/{key}/minute?trade_date=&granularity=1\|5&count=` | 指数分时（**只读上游、不落库**；历史分时另议）：`granularity=1` 取最近交易日 1 分钟（东财 klt=1，实测上证 240 根、港股 330 根、A50 期指 750 根含夜盘），`granularity=5` 取约 21 个交易日 5 分钟（klt=5，实测 1000 根）；`count` 1–1000（默认 240 / 1000）。外盘/港股/期货返回 200 + `bars=[]` + `gap=…只提供日线`；`prev_close` 取上一交易日日线收盘（缺则 `null` + gap） |
 | GET | `/market/stock/{code}/profile` | 个股详情聚合：行情 + 换手/量比/PE/PB/市值/主力净流入/行业（东财 ulist）+ 涨停身份 + 龙虎榜身份 |
@@ -324,6 +330,13 @@ agent 身份（MCP `watchlist_get` 在用）与用户身份（网页在用）。
 > `market` 为 `advancing_count|declining_count|limit_up_count|limit_down_count|broken_board_count`（值 = 家数）。
 > 指数/广度 `conditions` 必填（没有客观涨跌停可退，漏传报 400）。非个股目标没有创建时行情快照，
 > `add_price`/`add_change_pct`/`add_quote_at` 为 `null`。
+>
+> **代码格式要求**：写入前统一过 `app/agent/domain/watch.py::normalize_watch_target`（REST 与
+> MCP `watch_create` 共用这一处，见 `AddWatch._target`）——个股先过
+> `app/shared/kernel/trading_rules.py::normalize_code`（去 `sh/sz/bj` 前缀与 `.SH` 后缀、补足 6 位），
+> 再匹配指数短键/`market`；三类都不匹配（如 `1234567`、`not-a-code`）当场 **400**，不落库。
+> **非个股目标合法但不是个股代码**：个股口径的采集（资金流/题材/分钟线）必须先过
+> `is_stock_code` 过滤，不能把 `market`/指数短键当代码打给上游（2026-11-30 分钟线整批中断事故）。
 
 ### 对话（chat，前端「对话」栏）
 
@@ -334,7 +347,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/chat/messages?after_id=&before_id=&limit=` | 历史消息（id 升序）；无游标=最新一页，`after_id` 增量（3s 轮询），`before_id` 向上翻历史（item 223）；信封 `{items,count,has_more}`，`has_more`＝这个方向还有更早的（对齐 `/rooms/{id}/messages`）；`limit` 默认 30、上限 50（200 是读侧全量拉的场景，别混用），`after_id` 与 `before_id` 同传 422 `invalid_argument`。每条含 `attachments[]`（`url=/api/v1/chat/attachments/{id}`，需带凭证取） |
-| GET | `/chat/active-turn` | **当前正在跑的一轮**（agent 通道，item 219）：`{batch_id, session_id, origin, started_at}`，来自 `run_record.state=running`；没有在跑的轮次时 `batch_id=null`。规则唤醒没有用户消息、`/chat/messages` 派生不出 batch，前端据此订阅 `GET /turns/{batch_id}/events`；跑完立即回 null，**不重放**已结束的历史轮次，也不按消息时间猜「是不是还在跑」 |
+| GET | `/chat/active-turn` | **当前正在跑的一轮**（agent 通道，item 219）：`{batch_id, session_id, origin, started_at, turn_index}`，来自 `run_record.state=running`；没有在跑的轮次时全部为 `null`。规则唤醒没有用户消息、`/chat/messages` 派生不出 batch，前端据此订阅 `GET /turns/{batch_id}/events`；跑完立即回 null，**不重放**已结束的历史轮次，也不按消息时间猜「是不是还在跑」。`turn_index` 是本轮在**当前对话**里的序号（1 起算，见 `docs/chat-ui.md` §7）：同一 `agent_id`、同一对话内「本轮 run 之前的 run 行数 + 1」，失败/超时（含被用户中断）的轮也占号；**DM 与群聊分开计数**——DM/自主轮数 `room_id IS NULL`，群聊轮数同一 `room_id`（所以群聊轮在 DM 页显示的是该群的轮次号）。一次 `count(*)`（`ix_run_record_agent_started` / `ix_run_record_room_started` 收窄到一个 agent/房间）拿到，前端高频轮询不扫全表 |
 | POST | `/messages` | 发消息（幂等）`{content(≤4000, 只发附件时可为空), client_message_id?, trace_id?, attachments?}` → 落库 + 投 `human.directive`（payload 带附件摘要）；同 id 重试返回 `deduped:true`、不再唤醒、附件仍返回。**以 `/` 开头的正文不走这里** → 422 `chat.command_not_message`（斜杠指令走 `/chat/commands`，不透传给 CLI） |
 | POST | `/chat/commands` | **chat 原生指令**（item 202）`{text(≤200)}`：`/new` 归档当前 ACP 记录并清 `acp:<cli>` 与裸 `<cli>`（不唤醒）；`/resume [序号\|id]` 无参返回列表、带参切回（原样写回记录，下一轮走 `session/load`）。未知指令 422 `chat.unknown_command`；进行中的轮次返回 `applied:false` + `reason`；指令**不落 chat_message**，落库成功才写审计 `chat.command.new` / `chat.command.resume` |
 | GET | `/chat/acp-sessions` | `/resume` 的列表数据：`{command:"resume", list:true, supported, enabled, cli, limit:10, items:[{index, session_id, ended_at, turns, total_tokens, context_tokens, summary, current}], message}`；`supported=false` 表示当前执行端没有 ACP 适配器（仅 claude / codex） |
@@ -457,8 +470,9 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/portfolio/accounts` | **账户维度列表**（item 159）：只列自己绑的未撤销账户，每项 `account_id/name/source/contest_id/cash/equity/position_count/is_default`；没绑过返回 404 `account.not_bound` |
-| GET | `/portfolio/account?account_id=` | 资金三态（cash/frozen/available/withdrawable/equity），回显 `account_id/account_name/source` |
+| GET | `/portfolio/accounts` | **账户维度列表**（item 159）：只列自己绑的未撤销账户，每项 `account_id/name/source/contest_id/cash/equity/position_count/is_default/rules/playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null）；没绑过返回 404 `account.not_bound` |
+| GET | `/portfolio/account?account_id=` | 资金三态（cash/frozen/available/withdrawable/equity），回显 `account_id/account_name/source` + 账户生效打法 `playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null） |
+| PUT | `/agent/accounts/{account_id}/playbook` | **agent 通道**设/清账户主打法（MCP `account_playbook_bind`）：body 同 owner 口；只能改**自己 active 绑定的账户**（否则 404 `account.not_found`），且打法必须在该账户白名单内；返回与 owner 口一致 |
 | GET | `/portfolio/position?account_id=` | 持仓列表，fact 带 `account_id/account_name/source/contest_id` |
 | GET | `/portfolio/order?status=&date=&account_id=` | 当日委托，同上回显 |
 | GET | `/portfolio/trade?date=&account_id=` | 当日成交，同上回显 |

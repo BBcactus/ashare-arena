@@ -175,28 +175,35 @@ def _tools(*names: str) -> list[dict[str, str]]:
 
 
 def test_split_tools_three_buckets():
+    """D1 后目录读（role_list）归 strategy.read：没这能力是「其它不可见」，不是 locked。
+
+    locked 只留给 owner 配置面（写操作/比赛/派活/本金池），因为它可以靠 owner 开通。
+    """
     groups = split_tools(
-        _tools("agent_whoami", "quote_get", "role_list", "order_place"),
+        _tools("agent_whoami", "quote_get", "role_list", "role_create", "order_place"),
         ["market.read", "account.read"],
         False,
     )
 
     assert [tool["name"] for tool in groups["visible"]] == ["agent_whoami", "quote_get"]
-    assert [tool["name"] for tool in groups["locked"]] == ["role_list"]
-    assert [tool["name"] for tool in groups["hidden"]] == ["order_place"]
+    assert [tool["name"] for tool in groups["locked"]] == ["role_create"]
+    assert [tool["name"] for tool in groups["hidden"]] == ["role_list", "order_place"]
 
 
 def test_split_tools_strategy_config_moves_locked_to_visible():
-    tools = _tools("agent_whoami", "role_list", "contest_join")
+    tools = _tools("agent_whoami", "role_list", "role_create", "contest_join")
 
     groups = split_tools(tools, ["market.read", CAP_STRATEGY_CONFIG], True)
 
+    # strategy.config 只解锁 owner 配置面；目录读要 strategy.read（D1 前后一致的口径：
+    # 写权限不隐含读权限，读靠默认面/显式 strategy.read）
     assert {tool["name"] for tool in groups["visible"]} == {
         "agent_whoami",
-        "role_list",
+        "role_create",
         "contest_join",
     }
     assert groups["locked"] == []
+    assert [tool["name"] for tool in groups["hidden"]] == ["role_list"]
 
 
 # ---------------- 权限 ----------------

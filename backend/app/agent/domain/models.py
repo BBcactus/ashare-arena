@@ -221,6 +221,10 @@ class ActiveTurn:
     session_id: str
     origin: str
     started_at: datetime
+    #: 该 agent 在**当前对话**里的第几轮（1 起算）：「当前 run 之前已有的 run 数 + 1」。
+    #: 对话口径：DM/自主轮按 `run_record.room_id IS NULL` 计数，群聊轮按同一 `room_id`
+    #: 计数；失败/超时的轮也占一行（用户看得到那一轮），照算。
+    turn_index: int
 
 
 class ConversationEventKind(StrEnum):

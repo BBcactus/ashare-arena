@@ -2,7 +2,7 @@
 title: 对话页结构
 aliases: [Chat UI, 对话页]
 status: stable
-updated: 2026-11-29
+updated: 2026-11-30
 tags: [doc/spec, domain/frontend]
 code_anchor: [frontend]
 ---
@@ -452,6 +452,7 @@ agent 调 `room_noop` 时落一条 `meta.kind=room.noop` 的活动行（`content
 | 切会话隔离 | 乐观回合带**发起时的 agentId**（`OptimisticTurn.agentId`），派生 `pending` / `activeBatchId` 只认当前 agent（`lib/chat-turns.ts` 的 `deriveChatTurns`）；`ChatPage` 给 `DmView` 也带 `key={dm-${agentId}}`（与 `RoomView` 一致）。两重保险：状态随 `agentId` 清空 + 派生再过滤。2026-11-24 之前没有这两层，切到另一个 agent 会把上一轮的乐观气泡重复渲染、拿上一个 agent 的 batch 配当前身份订阅事件流（「思考中」常驻），点中断还会把别人的 batch 取消掉（后端现在以 409 `turn.batch_mismatch` 兜底） |
 | 流式 | 单聊走 turn 事件流（`GET /turns/{batch}/events`）；群聊里每个被 @ 的 agent 各一轮，回灌后按普通消息渲染 |
 | 自动唤醒轮 | 平台规则唤醒（origin=rule）没有用户消息，`deriveChatTurns` 派生不出 batch → 用 `GET /chat/active-turn` 的 `batch_id`（`run_record.state=running` 的只读投影）补上，思考 / 工具调用与用户轮次走**同一条** `AgentChat` + `message-block` 渲染路径，不另做一套。跑完服务端回 null、事件流终态再主动 invalidate 一次，前端立刻退订：历史轮次不重放，进页面也不会重拉旧流（item 219） |
+| 轮次序号 | `active-turn` 的 `turn_index` 让气泡能显示「第 N 轮」：**同一 agent、同一对话**里本轮 run 之前已有的 `run_record` 行数 + 1（1 起算）。口径三条：① **失败/超时（含被用户中断）的轮也占号**——用户看得到那一轮，序号不能倒退或跳号；② DM 与群聊**分开计数**，DM/自主唤醒按 `room_id IS NULL` 数，群聊轮按同一 `room_id` 数；③ `/chat/active-turn` 是 agent 通道、不区分房间，所以正在跑群聊轮时 DM 页拿到的是**该群**的轮次号。轮次号只在前端展示，不落消息表。前端文案（`lib/chat-turn-status.ts`）：已认领后状态行显示「agent 正在处理（第 N 轮，已跑 X）」，静默满 60 秒的「无新输出，可能卡住」与「正在中断…」同样带轮次；`turn_index` 缺失或非正整数时**整段退化为不带轮次**（不会出现「第 undefined 轮」） |
 | 请求合并 | 同一房间同时只有一个消息请求（`enabled` + 轮询天然串行） |
 
 ## 8. 分阶段与验收
