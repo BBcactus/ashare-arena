@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：指数盘中实时扩到港股 / 外盘 / 期货外汇（四类市场各按自己的会话判定，2026-11-30）
+
+- 问题：上一片 `1aa9f23` 的实时叠加只覆盖 A 股——`ListIndexes._needs_live` 里 `if defn.series != "index_kline": return False` 把港股、外盘、期货外汇整类挡在门外（注释理由「A 股休市表判不了它们会话」），于是 HSI/DJIA/N225/GDAXI/GC00Y/CN00Y/美元指数在盘中仍显示上一交易日收盘。
+- 判定顺序（每次请求逐指数）：① 行未定格（`final=false`）或本地缺数 → 直接进 want-list（没有可信日线可回落）；② 行已定格 → A 股仍走交易日历（`next_trading_day` + `close_moment`），其余品种走**自己的会话窗口**（`index_catalog.is_session_open`）；③ want-list 非空 → 一次 `ulist.np` 批量取报价，逐只过两道采信闸：`quote.as_of > 日线 as_of`（日线那根收盘时刻；拦缓存/延迟/停更/节假日休市）**且** `session_trade_date(quote.as_of) >= session_trade_date(now)`（拦「上游冻结在上一会话收盘后几分钟」——它比日线新，但仍属于上一会话）；④ 采信 → `source="live"`、`final=false`、`stale=false`、`as_of=报价时间`、`trade_date` 按标的所在时区；⑤ 上游异常只 warning 整批回落日线，HTTP 仍 200。
+- 会话表（`backend/app/marketdata/domain/index_catalog.py` 的 `MarketSession` + `_SESSION_SPECS`，`IndexDef.session` 按 `market` 缺省、N225/KS11/GDAXI/FTSE/TWII/XIN9 显式覆盖）：cn 上海 09:30–11:30 / 13:00–15:00；hk 香港 09:30–12:00 / 13:00–16:00；us 纽约 09:30–16:00（夏令北京 21:30–04:00、冬令 22:30–05:00，由 `ZoneInfo` 自动切，不写两套常量、不判月份）；jp 东京 09:00–11:30 / 12:30–15:00；kr 首尔 09:00–15:30；tw 台北 09:00–13:30；de 柏林 09:00–17:30；uk 伦敦 08:00–16:30；continuous 用「周一 05:00 – 周六 05:00」（`CONTINUOUS_OPEN_BIAS`）近似 24h。`close_at`（日线定格）与 `is_session_open`（要不要打上游）是两件事，新增 secid 两处都从目录派生。
+- 跨日：`trade_date` 一律按标的时区取（`session_trade_date`）——北京周二 03:00 的 SPX 记纽约周一，北京 23:00 的 DJIA 记纽约周一，不再出现「今天 04:00 收的算昨天」；连续品种（期货/汇率）取北京日期，夜盘跨零点归新一天，与东财日线按交易日标注、`overseas_kline.us_date` 现有写法一致。
+- 代码落点：`index_catalog.py` 新增 `MarketSession` / `_SESSION_SPECS` / `_DEFAULT_SESSION` / `CONTINUOUS_OPEN_BIAS` / `session_spec()` / `is_session_open()` / `session_trade_date()` 与 `IndexDef.session`（未知会话名抛 `InvalidArgument`）；`get_indexes.py` 的 `_needs_live` 按会话分叉、`_apply_quote(defn, item, quote, now)` 加两道采信闸、新增 `_is_newer_than_bar()` / `_parse_moment()`，gap/evidence 文案改成「按各市场自己的交易时段叠加东财实时报价」。
+- 用例：新增 `backend/tests/test_index_live_overseas.py`（15 passed）——港股盘中 live / 收盘后日线、美股北京 23:00 live（`trade_date` 为纽约 11-30）、北京 08:00 回落上一交易日、北京周二 03:00 仍是纽约周一、夏令北京 22:00 live、`f124` 比日线旧 / 正好等于日线收盘 / 周末停更报价都不标 live（但仍会问一次上游）、期货周六凌晨 live 且周日晚上不打上游、日股午休不打上游、上游失败回落日线、`f124` 缺失的退化行为、路由对 `hk` 也返回 `source`/`as_of`；`test_index_live.py` 的 `_quote` 补 `as_of` / `change_pct` 参数以便复用。
+- 文档：`docs/design/market-indexes.md` 新增 §4.2.1（判定顺序 / 会话表 / 跨日 / `f124` 缺失的退化行为）并改写 §4.2 的 want-list 口径；`docs/api-reference.md` 的 `/market/indexes` 行同步。
 ### ✅ 已落地：人类消息高优旁路（`human.directive` 不再被行情批饿住，2026-11-30）
 
 - 问题：人在前端发消息后常「等待 agent 认领」好几分钟，排在后面的行情/定时批先跑完。人发消息的时延直接等于当前 run 的剩余墙钟时间。

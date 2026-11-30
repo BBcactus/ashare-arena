@@ -75,19 +75,26 @@ def _scope(repo):
     return scope
 
 
-def _quote(secid: str, *, price: str = "3550", prev_close: str = "3500") -> IndexQuote:
+def _quote(
+    secid: str,
+    *,
+    price: str = "3550",
+    prev_close: str = "3500",
+    as_of: datetime = MONDAY_OPEN,
+    change_pct: str | None = "0.014286",
+) -> IndexQuote:
     return IndexQuote(
         secid=secid,
         code=secid.split(".", 1)[-1],
         name="上证指数",
         price=Decimal(price),
-        change_pct=Decimal("0.014286"),
+        change_pct=None if change_pct is None else Decimal(change_pct),
         prev_close=Decimal(prev_close),
         high=Decimal(3560),
         low=Decimal(3480),
         amount=Decimal(1000000),
-        as_of=MONDAY_OPEN,
-        ingested_at=MONDAY_OPEN,
+        as_of=as_of,
+        ingested_at=as_of,
     )
 
 
@@ -246,3 +253,66 @@ async def test_route_still_returns_200_when_upstream_fails():
     assert response.status_code == 200
     payload = response.json()["data"]["fact"]
     assert payload["groups"][0]["items"][0]["source"] == "db"
+
+
+def test_index_quote_parses_shenzhen_zero_market_id():
+    """深市/北交/中证指数的 f13 是整数 0：`0 or ""` 曾把它当缺失，整行被跳过。
+
+    2026-11-30 现场回归：沪深同批请求只有沪市拿到 live，深市 6 个指数停在上一交易日。
+    """
+    quote = EastmoneyAdapter.parse_index_quote(
+        {"f2": "11067.0", "f3": 2.34, "f12": "399001", "f13": 0,
+         "f14": "深证成指", "f18": 10814.02, "f124": 1796009622},
+        ingested_at=INGESTED,
+    )
+    assert quote.secid == "0.399001"
+    assert quote.price == Decimal("11067.0")
+    # 字符串形式的市场号同样可用
+    assert EastmoneyAdapter.parse_index_quote(
+        {"f2": "1", "f12": "399001", "f13": "0"}, ingested_at=INGESTED
+    ).secid == "0.399001"
+    # 脏市场号（停牌行常见 "-"）仍按缺 secid 跳过，不当 0 也不拼出怪 secid
+    with pytest.raises(DataUnavailable):
+        EastmoneyAdapter.parse_index_quote(
+            {"f2": "1", "f12": "399001", "f13": "-"}, ingested_at=INGESTED
+        )
+
+
+async def test_all_fourteen_cn_indices_overlay_live():
+    """cn 组 14 个指数盘中缺一不可：任何一只回落日线都算回归。"""
+    defs = index_catalog.index_defs()
+    live = _Live([_quote(d.secid) for d in defs])
+    usecase = ListIndexes(_scope(_Repo(_all_cn_bars(FRIDAY))), live=live)
+
+    result = await usecase.execute("cn", now=MONDAY_OPEN)
+
+    items = result.fact["groups"][0]["items"]
+    assert len(items) == 14
+    assert [item["key"] for item in items if item["source"] != "live"] == []
+    assert {item["trade_date"] for item in items} == {"2026-11-30"}
+    assert all(item["final"] is False for item in items)
+    assert live.calls == [[d.secid for d in defs]]
+
+
+async def test_shenzhen_index_gets_live_through_the_real_batch_parser():
+    """深市走完整链路：`ulist.np` 响应（f13=0）→ 解析 → 叠加，必须拿到 live。"""
+    adapter = object.__new__(EastmoneyAdapter)
+    adapter._base = "https://push2.eastmoney.com"
+    adapter._cache = TTLCache()
+    adapter._get_json = AsyncMock(
+        return_value={"data": {"diff": [
+            {"f2": "3655.31", "f12": "000001", "f13": 1, "f18": 3606.49, "f3": 1.35,
+             "f124": 1796009649},
+            {"f2": "11067.0", "f12": "399001", "f13": 0, "f18": 10814.02, "f3": 2.34,
+             "f124": 1796009622},
+        ]}}
+    )
+    usecase = ListIndexes(_scope(_Repo(_all_cn_bars(FRIDAY))), live=adapter.get_index_quotes)
+
+    result = await usecase.execute("cn", now=MONDAY_OPEN)
+
+    assert _by_key(result, "sh")["source"] == "live"
+    sz = _by_key(result, "sz")
+    assert sz["source"] == "live"
+    assert sz["price"] == 11067.0
+    assert sz["trade_date"] == "2026-11-30"

@@ -1715,10 +1715,14 @@ class EastmoneyAdapter:
         `secid` 由响应里的 `f13`（市场）+ `f12`（代码）还原：指数代码跨市场会重名
         （`000001` 既是上证也是平安），只留 `f12` 会把两个市场混成一个 key。
         没有现价/昨收的行视为停牌或无报价，抛 `DataUnavailable` 让调用方跳过。
+
+        `f13` 用 `is None` 判空而**不能**用 `or`：深市/北交的 `f13` 是整数 `0`，
+        `0 or ""` 会把它当缺失，15 个 `0.`/`2.` 前缀的指数因此全被跳过
+        （2026-11-30 现场：沪深同批请求只有沪市拿到 live）。
         """
-        code = str(data.get("f12") or "").strip()
-        market = str(data.get("f13") or "").strip()
-        if not code or not market:
+        code = "" if data.get("f12") is None else str(data["f12"]).strip()
+        market = "" if data.get("f13") is None else str(data["f13"]).strip()
+        if not code or not market.isdigit():
             raise DataUnavailable(f"指数报价缺 secid: f12={data.get('f12')!r} f13={data.get('f13')!r}")
         price = _dec(data.get("f2"))
         if price is None or price <= 0:
