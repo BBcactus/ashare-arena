@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：唤醒行情流的指数段盘中用实时（owner 2026-11-30 13:34 报）
+
+- 问题：周一 13:34 盘中实盘唤醒 prompt 的指数段写「指数（11-27 收盘）：上证指数 3606.49 …」（上周五收盘），而同一段的三池是当日 13:26 拍——只有指数是旧的。
+- 根因：唤醒快照只读库。`backend/app/analysis/infrastructure/wake_snapshot_repository.py:195` 的 `_indexes` 取 `index_kline` 每 code 最新一根；当天那根 15:05 后才落库，交易时段最新永远是上一交易日。REST 层 item 321 的实时覆盖（`ListIndexes._overlay_live`）没接进认领链路。
+- 取数（application 层）：`backend/app/analysis/application/wake_snapshot.py` 的 `GetWakeQuoteSnapshot` 新增 `live_indexes` 注入，`_overlay_indexes` 复用 `ListIndexes.execute("cn")` —— 批量 secids 一次请求 + 东财 10s 缓存 + `_needs_live` 两档会话判定全在行情领域，prompt 侧不取数。只认 `fact`（`ListIndexes` 带外盘 gap 时不能把境内实时一起丢掉）。
+- 注入：`backend/app/shared/events/api/routes.py` 的 `_wake_live_indexes(request)` 从 `app.state.marketdata.list_indexes.execute` 取；`backend/app/agent/application/prompt_claim.py` 的 `freeze_prompt_claim(..., live_indexes=...)` 透传。没装配行情容器时退化为纯库读（测试/裁剪部署）。
+- 口径：`IndexQuote` 加 `source`（db/live）、`observed_at`（报价时间戳）、`fallback_reason`（回落原因），`to_payload` 一并下发。渲染器 `backend/app/agent/listener/prompt.py` 的 `_index_label` / `_index_item_mark` 输出 `（实时 13:34）` / `（11-30 收盘）` / `（实时不可用，回落到 11-27 收盘）`；口径混着时整组不标、逐条标。回落原因同时写进 `gaps`，不静默冒充当日。
+- 测试：`backend/tests/test_wake_snapshot_intraday.py` 7 个用例——盘中实时、收盘后当日收盘、实时失败回落并标注、部分实时逐条标、未装配容器纯库读、真实 `ListIndexes` 链路（断言只打一次批量请求）、真库场景（库里最新日线早于 `now` 所在交易日时 prompt 出现实时值且不出现旧收盘标注）。
+- 文档：`docs/agent-wake-flow.md` §2.3 补「行情流的时间口径」三种渲染口径表与实现位置。
+- 验证（真实退出码）：`ruff check app tests` EXIT=0、`ruff check scripts` EXIT=0；一次性 PG16 全量 `pytest -q` → **3981 passed, 6 skipped**，EXIT=0；`python scripts/check_docs.py` 见下；`python -m scripts.check_changelog_monotonic` 见下。
+- 剩余风险：① 实时叠加只在 `app.state.marketdata` 已装配时生效，裸 `freeze_prompt_claim` 调用方要自己注入；② `_live_quote` 只按 key 对位（`sh/sz/cyb/kc50/bj50/hs300`），指数目录改名/新增要同步 `snapshot_labels`；③ 东财缓存 10s，同一批唤醒在一拍内拿到同一份报价（预期行为，但 prompt 上的时间戳可能比唤醒时刻早几秒）。
+
 ### ✅ 已落地：listener 1.2.1 + skill_sync 的 Windows 占用兜底（2026-11-30）
 
 - 背景：`backend/app/agent/listener/__init__.py:19` 停在 `1.2.0`，服务端 `/listener/version` 与心跳 `latest_version` 都读它，版本没动 → 自动更新通道判定「已最新」不触发，owner 每次手工换包。另有 `skill_sync` 在 Windows 遇到 `WinError 5/32` 直接失败。

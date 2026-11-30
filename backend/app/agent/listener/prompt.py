@@ -1449,10 +1449,11 @@ def _quiet_news_text(ctx: WakeContext) -> str:
 
 
 def _daily_label(items: list[dict[str, Any]]) -> str:
-    """日线类数据（指数 / 板块）的时点：**全部同一个交易日**就只标一次。
+    """日线类数据（板块）的时点：**全部同一个交易日**就只标一次。
 
-    盘中所有指数/板块都是上一交易日的收盘，逐条标 `（11-26 收盘）` 会重复六次，
-    把一段本该几百 token 的块撑成噪声。只有日期不一致（部分缺失/部分旧）时才逐条标。
+    盘中板块日线都是上一交易日的收盘，逐条标 `（11-26 收盘）` 会重复，把一段本该
+    几百 token 的块撑成噪声。只有日期不一致（部分缺失/部分旧）时才逐条标。
+    指数段不走这里——它有实时口径，见 `_index_label`。
     """
     days = {_fmt_day(item.get("as_of")) for item in items if item.get("stale")}
     if len(days) == 1:
@@ -1465,6 +1466,46 @@ def _item_mark(item: dict[str, Any], *, grouped: bool) -> str:
     if item.get("price") is None and item.get("change_pct") is None:
         return "（缺失）"
     if item.get("stale") and not grouped:
+        return f"（{_fmt_day(item.get('as_of'))} 收盘）"
+    return ""
+
+
+def _index_label(items: list[dict[str, Any]]) -> str:
+    """指数段的时点：**实时 / 回落到收盘 / 收盘**三种口径必须写清楚，不许含糊。
+
+    盘中的日线永远落后一个交易日，所以指数段可能混着两种口径：实时报价
+    （`source="live"`）和回落/收盘的日线。同一口径且同一时点才整组标一次，
+    混着时返回空串，交给 `_index_item_mark` 逐条标（上证实时、深证收盘这种）。
+    """
+    sources = {str(item.get("source") or "db") for item in items}
+    clocks = {
+        _fmt_clock(item.get("observed_at"))
+        for item in items
+        if item.get("source") == "live" and item.get("observed_at")
+    }
+    if sources == {"live"} and clocks:
+        return f"（实时 {next(iter(clocks))}）" if len(clocks) == 1 else "（实时）"
+    if sources == {"db"}:
+        fallback = [item for item in items if item.get("fallback_reason")]
+        days = {_fmt_day(item.get("as_of")) for item in fallback if item.get("as_of")}
+        if fallback and len(fallback) == len(items) and len(days) == 1:
+            return f"（实时不可用，回落到 {next(iter(days))} 收盘）"
+        close_days = {_fmt_day(item.get("as_of")) for item in items if item.get("as_of")}
+        if not fallback and len(close_days) == 1:
+            return f"（{next(iter(close_days))} 收盘）"
+    return ""
+
+
+def _index_item_mark(item: dict[str, Any]) -> str:
+    """单条指数的时点标记（整组已标过时不调用）。"""
+    if item.get("price") is None and item.get("change_pct") is None:
+        return "（缺失）"
+    if item.get("source") == "live":
+        clock = _fmt_clock(item.get("observed_at")) if item.get("observed_at") else "—"
+        return f"（实时 {clock}）"
+    if item.get("fallback_reason"):
+        return f"（实时不可用，{_fmt_day(item.get('as_of'))} 收盘）"
+    if item.get("as_of"):
         return f"（{_fmt_day(item.get('as_of'))} 收盘）"
     return ""
 
@@ -1486,11 +1527,11 @@ def _quote_snapshot_lines(ctx: WakeContext) -> list[str]:
 
     indexes = [item for item in (snapshot.get("indexes") or []) if isinstance(item, dict)]
     if indexes:
-        label = _daily_label(indexes)
+        label = _index_label(indexes)
         parts = [
             f"{item.get('name') or item.get('key')} {_fmt_price(item.get('price'))} "
             f"{_fmt_pct(item.get('change_pct'))}"
-            f"{_item_mark(item, grouped=bool(label))}"
+            f"{'' if label else _index_item_mark(item)}"
             for item in indexes
         ]
         lines.append(f"- 指数{label}：" + " ｜ ".join(parts))

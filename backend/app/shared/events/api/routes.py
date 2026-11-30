@@ -84,6 +84,19 @@ def _store(request: Request) -> EventStorePort:
     return container.store if container is not None else SqlEventStore  # type: ignore[return-value]
 
 
+def _wake_live_indexes(request: Request) -> Any:
+    """唤醒快照的实时指数来源（`ListIndexes.execute`）。
+
+    交易时段指数的日线永远落后一个交易日（当天那根 15:05 后才落库），prompt 的
+    行情流段必须叠实时，否则会把上一交易日收盘写成「本轮行情」（owner 2026-11-30）。
+    直接复用行情容器的 `ListIndexes`：批量请求 + 10s 缓存 + 两档会话判定都在里面，
+    不在认领热路径上另起一套取数。没装配行情容器时返回 `None`（退化为纯库读）。
+    """
+    marketdata = getattr(request.app.state, "marketdata", None)
+    list_indexes = getattr(marketdata, "list_indexes", None)
+    return getattr(list_indexes, "execute", None)
+
+
 class PublishEventBody(BaseModel):
     type: str = Field(..., description="事件类型，见 docs/event-catalog.md")
     subject_type: str = Field(..., description="stock/agent/plan/order/board...")
@@ -610,7 +623,9 @@ async def claim_wakes(
             if digest is not None:
                 item["quiet_news_digest"] = digest.to_payload()
             if request.headers.get("x-arena-prompt-snapshot") == "1":
-                await freeze_prompt_claim(session, item)
+                await freeze_prompt_claim(
+                    session, item, live_indexes=_wake_live_indexes(request)
+                )
             items.append(item)
         await store.commit()
     # `rejected` 是加成字段（契约只加不改）：listener 只 log 一行，不当错误

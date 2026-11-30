@@ -7,7 +7,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.application.chat import ListPendingDirectives
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
-from app.analysis.application.wake_snapshot import GetWakeQuoteSnapshot, payload_or_none
+from app.analysis.application.wake_snapshot import (
+    GetWakeQuoteSnapshot,
+    LiveIndexes,
+    payload_or_none,
+)
 from app.analysis.infrastructure.wake_snapshot_repository import SqlWakeSnapshotRepository
 from app.shared.events.infrastructure.models import RunRecord
 from app.shared.kernel.result import jsonable
@@ -37,7 +41,18 @@ def merged_payload(payload: dict, pending: list[dict]) -> dict:
     return merged
 
 
-async def freeze_prompt_claim(session: AsyncSession, item: dict[str, Any]) -> None:
+async def freeze_prompt_claim(
+    session: AsyncSession,
+    item: dict[str, Any],
+    *,
+    live_indexes: LiveIndexes | None = None,
+) -> None:
+    """把这一轮要下发的 prompt 信封冻进 `RunRecord`（含行情快照）。
+
+    `live_indexes` 是 `ListIndexes.execute`：交易时段指数段要用实时报价，否则 prompt
+    会把上一交易日收盘渲染成「本轮行情流」（owner 2026-11-30 报的 bug）。由 api 层
+    从 `app.state.marketdata` 注入；没有容器（单测/裁剪部署）时退化为纯库读。
+    """
     payload = item["event_payload"]
     if item["event_type"] == "human.directive" and not payload.get("room_id"):
         pending = await ListPendingDirectives(SqlAgentRepository(session)).execute(
@@ -47,9 +62,9 @@ async def freeze_prompt_claim(session: AsyncSession, item: dict[str, Any]) -> No
         )
         item["event_payload"] = merged_payload(payload, pending)
         item["batch_id"] = item["event_payload"].get("batch_id") or item["batch_id"]
-    quote = await GetWakeQuoteSnapshot(SqlWakeSnapshotRepository(session)).execute(
-        agent_id=item["agent_id"]
-    )
+    quote = await GetWakeQuoteSnapshot(
+        SqlWakeSnapshotRepository(session), live_indexes=live_indexes
+    ).execute(agent_id=item["agent_id"])
     snapshot = payload_or_none(quote)
     if snapshot:
         item["quote_snapshot"] = snapshot
