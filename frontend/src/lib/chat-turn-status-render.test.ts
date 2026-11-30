@@ -87,6 +87,7 @@ const ACTIVE_TURN = {
   session_id: "wake:88",
   origin: "human",
   started_at: "2026-11-30T10:00:00+08:00",
+  turn_index: 1,
 };
 
 function renderStatus(

@@ -155,6 +155,8 @@ export interface ActiveTurnFact {
   session_id: string | null;
   origin: string | null;
   started_at: string | null;
+  /** 本轮在该 agent 当前对话里的序号（1 起算；失败/超时的轮也占号）。没有在跑的轮为 null。 */
+  turn_index: number | null;
 }
 
 export type ActiveTurnResult = ToolResult<ActiveTurnFact>;
