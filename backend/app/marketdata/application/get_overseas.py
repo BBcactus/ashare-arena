@@ -19,15 +19,17 @@ from contextlib import AbstractAsyncContextManager
 from datetime import date, datetime, time, timedelta
 
 from app.marketdata.application.board_history import OVERSEAS_LABELS
-from app.marketdata.application.sync_extras import OVERSEAS_SECIDS
+from app.marketdata.domain import index_catalog
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.result import ToolResult
 from app.shared.kernel.time import combine_cn, now_cn
 
 RepoScope = Callable[[], AbstractAsyncContextManager[object]]
 
-#: 库里配置的全部外盘标的（REST 缺省集合），顺序即返回顺序。
-ALL_SECIDS: tuple[str, ...] = tuple(secid for secid, _ in OVERSEAS_SECIDS)
+_OVERSEAS_DEFS = index_catalog.overseas_defs()
+
+#: 库里配置的全部外盘/港股/期货/汇率标的（REST 缺省集合），顺序即返回顺序。
+ALL_SECIDS: tuple[str, ...] = tuple(item.key for item in _OVERSEAS_DEFS)
 
 #: 核心外盘（MCP `overseas_get` 默认一组）：道指 / 纳指100 / 标普500 / 恒生 /
 #: 日经225 / 德国DAX / 英国富时100。VIX 在库里没有配置（东财 kline 不返回），跳过。
@@ -41,67 +43,34 @@ CORE_SECIDS: tuple[str, ...] = (
     "100.FTSE",
 )
 
-#: 短名/中文名 → 东财 secid。agent 按常见叫法传（`IXIC` / `HSI` / `DAX`…）也能落到
-#: 库里的标的；`IXIC` 是纳指综合，库里存的是纳指100（`100.NDX`），返回的 `name`
-#: 会写清是哪一只，不要拿它当综合指数点位。
+#: 短名/中文名 → 东财 secid。名称级别名只有一个来源：`domain/index_catalog.py`；
+#: 这里展开成旧接口用的 dict，避免再手抄一份。
 OVERSEAS_ALIASES: dict[str, str] = {
-    "DJIA": "100.DJIA",
-    "DJI": "100.DJIA",
-    "道指": "100.DJIA",
-    "道琼斯": "100.DJIA",
-    "NDX": "100.NDX",
-    "IXIC": "100.NDX",
-    "纳指": "100.NDX",
-    "纳斯达克": "100.NDX",
-    "纳指100": "100.NDX",
-    "SPX": "100.SPX",
-    "标普": "100.SPX",
-    "标普500": "100.SPX",
-    "HSI": "100.HSI",
-    "恒生": "100.HSI",
-    "恒生指数": "100.HSI",
-    "N225": "100.N225",
-    "日经": "100.N225",
-    "日经225": "100.N225",
-    "KS11": "100.KS11",
-    "韩国综合": "100.KS11",
-    "韩国KOSPI": "100.KS11",
-    "GDAXI": "100.GDAXI",
-    "DAX": "100.GDAXI",
-    "德国DAX": "100.GDAXI",
-    "FTSE": "100.FTSE",
-    "富时": "100.FTSE",
-    "富时100": "100.FTSE",
-    "英国富时100": "100.FTSE",
-    "UDI": "100.UDI",
-    "DXY": "100.UDI",
-    "美元指数": "100.UDI",
-    "GC00Y": "101.GC00Y",
-    "COMEX黄金": "101.GC00Y",
+    alias: item.secid
+    for item in _OVERSEAS_DEFS
+    for alias in (item.key, *item.aliases)
 }
 
-_SECID_RE = re.compile(r"^\d{3}\.[A-Z0-9]+$")
+_SECID_RE = re.compile(r"^\d{1,3}\.[A-Z0-9]+$")
 
-#: 各市场收盘在北京时间的位置：(交易日偏移天数, 收盘时刻)。
+#: 各市场收盘在北京时间的位置：(交易日偏移天数, 收盘时刻)，同样来自指数目录。
 #: 换算基准是**当地冬令时**收盘——它是全年较晚的那个，宁可晚判 final，
-#: 也不把盘中值当收盘（夏令时期间会晚判 1 小时，不影响 `is_final` 的诚实性）：
-#: 恒指 16:00 HKT=16:00；日经 15:00 JST=14:00；KOSPI 15:30 KST=14:30；
-#: 德/英 17:30 CET、16:30 GMT=北京次日 00:30；美股 16:00 EST=北京次日 05:00。
-#: 未列出的（美元指数、COMEX 黄金）按美盘算。
+#: 也不把盘中值当收盘（夏令时期间会晚判 1 小时，不影响 `is_final` 的诚实性）。
 CLOSE_AT: dict[str, tuple[int, time]] = {
-    "100.HSI": (0, time(16, 0)),
-    "100.N225": (0, time(14, 0)),
-    "100.KS11": (0, time(14, 30)),
-    "100.GDAXI": (1, time(0, 30)),
-    "100.FTSE": (1, time(0, 30)),
+    item.secid: item.close_at for item in _OVERSEAS_DEFS if item.close_at is not None
 }
 US_CLOSE: tuple[int, time] = (1, time(5, 0))
 
-MAX_COUNT = 60
+MAX_COUNT = 520
 
 
 def close_moment(secid: str, trade_date: date) -> datetime:
     """某交易日在该市场的收盘时刻（北京时间）。"""
+    defn = index_catalog.find_index(secid)
+    if defn is not None:
+        moment = index_catalog.close_moment(defn, trade_date)
+        if moment is not None:
+            return moment
     offset, close_at = CLOSE_AT.get(secid, US_CLOSE)
     return combine_cn(trade_date + timedelta(days=offset), close_at)
 
@@ -119,6 +88,9 @@ def expected_trade_date(secid: str, now: datetime) -> date:
     各市场的节假日不在本地日历里，所以调用方对 `stale` 留 1 个工作日的容差
     （见 `_is_stale`），避免感恩节/黄金周把正常标的标成过期。
     """
+    defn = index_catalog.find_index(secid)
+    if defn is not None:
+        return index_catalog.expected_trade_date(defn, now)
     offset, close_at = CLOSE_AT.get(secid, US_CLOSE)
     candidate = now.date() - timedelta(days=offset)
     if now < combine_cn(candidate + timedelta(days=offset), close_at):

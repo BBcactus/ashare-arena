@@ -2,7 +2,7 @@
 title: 测试规范
 aliases: [Testing, 测试]
 status: stable
-updated: 2026-11-29
+updated: 2026-11-30
 tags: [doc/reference, domain/shared, domain/testing]
 code_anchor: [backend/tests]
 ---
@@ -92,6 +92,22 @@ backend/tests/
   有真库数据时不许靠 skip 变绿。
 - 数据可回补的用例不要写死条数（`1239` → 1240 就会误报），断「total 覆盖全量 /
   本页只截 N 条」这类契约。
+
+### 列类型迁移后：命中该表的读路径要补真库用例（item 304）
+
+迁移把某一列换成 uuid / 更大整数 / 更精确小数时，**假表用例守不住**：替身用的是 Python 的
+`int` 主键（`_FakeCalendar.agent_ids == [1, 2]`、`_entry(agent_id: int = 1)`），只验语句拼接与
+算法，碰不到 PG 列类型；而 `int(uuid)` 在 Python 3.12 不报错（`uuid.UUID` 有 `__int__`，返回
+128 位整数），绑参时才炸成 `operator does not exist: uuid = bigint`。
+`20261250_identity_uuid` 之后就漏了这条（日历 `agent_name` 恒空串、`daily_equity` 500）。
+
+- 每个改了列类型的迁移，挑**命中该表的读路径**各补一条真库集成用例（一次性库
+  `alembic upgrade head` 后跑，`pytest.skip` 兜住连不上库的情形），断言值真的读出来，
+  而不是「没抛错」。
+- 迁移往返门禁（§六点六）只证明 DDL 能来回，`tests/test_migrations.py` 只做静态契约——
+  两者都不验应用侧的类型转换，别拿它们当这条的替代。
+- 参考实现：`backend/tests/test_calendar_uuid_db.py`（造 agent + 账户绑定 + 两日权益快照，
+  断言 `account_ids_of_agents` 返回 `UUID`、`agent_name` 非空、pnl 金额正确）。
 
 ## 六点五、静态检查
 

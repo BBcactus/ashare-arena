@@ -2812,14 +2812,14 @@ class SqlSyncRepository:
         return [dict(row) for row in rows]
 
     async def latest_index_bars(self, codes: Sequence[str]) -> dict[str, list[dict]]:
-        """每个指数最近两根日线（算涨跌额与涨跌幅，给 index_snapshot_get 的开高低）。"""
+        """每个指数最近两根日线（算涨跌额与涨跌幅，给快照/全量指数列表的开高低）。"""
         if not codes:
             return {}
         sql = text(
             """
-            select code, trade_date, open, high, low, close, change_pct
+            select code, trade_date, open, high, low, close, change_pct, ingested_at
               from (
-                select code, trade_date, open, high, low, close, change_pct,
+                select code, trade_date, open, high, low, close, change_pct, ingested_at,
                        row_number() over (partition by code order by trade_date desc) as rn
                   from index_kline
                  where code = any(:codes)
@@ -2835,16 +2835,16 @@ class SqlSyncRepository:
         return grouped
 
     async def latest_overseas(self) -> list[dict]:
-        """每个外盘指数最近一根，涨跌幅用最近两根收盘价现算（不信任库里的口径）。
+        """每个外盘指数最近一根（含前收），涨跌幅用最近两根收盘价现算。
 
         历史导入的数据 `change_pct` 是百分数、实时采集写的是比例，
         直接读会差 100 倍；这里统一用 close/prev_close-1 得到比例。
         """
         sql = text(
             """
-            select secid, us_date, close, change_pct, rn
+            select secid, us_date, open, high, low, close, volume, amount, ingested_at, rn
               from (
-                select secid, us_date, close, change_pct,
+                select secid, us_date, open, high, low, close, volume, amount, ingested_at,
                        row_number() over (partition by secid order by us_date desc) as rn
                   from overseas_kline
               ) t
@@ -2856,12 +2856,27 @@ class SqlSyncRepository:
         latest: dict[str, dict] = {}
         for row in rows:
             item = latest.setdefault(
-                row["secid"], {"secid": row["secid"], "us_date": row["us_date"], "close": row["close"], "change_pct": None}
+                row["secid"],
+                {
+                    "secid": row["secid"],
+                    "us_date": row["us_date"],
+                    "open": row["open"],
+                    "high": row["high"],
+                    "low": row["low"],
+                    "close": row["close"],
+                    "volume": row["volume"],
+                    "amount": row["amount"],
+                    "ingested_at": row["ingested_at"],
+                    "prev_close": None,
+                    "change_pct": None,
+                },
             )
-            if row["rn"] == 2 and item.get("close") and row["close"]:
+            if row["rn"] == 2 and item.get("close") is not None and row["close"]:
                 try:
+                    item["prev_close"] = float(row["close"])
                     item["change_pct"] = float(item["close"]) / float(row["close"]) - 1
                 except (ArithmeticError, TypeError, ValueError):
+                    item["prev_close"] = None
                     item["change_pct"] = None
         return list(latest.values())
 
@@ -2877,9 +2892,11 @@ class SqlSyncRepository:
             return {}
         sql = text(
             """
-            select secid, us_date, close, change_pct, ingested_at, rn
+            select secid, us_date, open, high, low, close, volume, amount,
+                   change_pct, ingested_at, rn
               from (
-                select secid, us_date, close, change_pct, ingested_at,
+                select secid, us_date, open, high, low, close, volume, amount,
+                       change_pct, ingested_at,
                        row_number() over (partition by secid order by us_date desc) as rn
                   from overseas_kline
                  where secid = any(:secids)

@@ -182,8 +182,8 @@ class GetCalendar:
         missing_history = False
         for day in trading_days:
             prev = previous_trading_day(day)
-            closes: dict[int, EquityPoint] = {}
-            prev_closes: dict[int, EquityPoint] = {}
+            closes: dict[UUID, EquityPoint] = {}
+            prev_closes: dict[UUID, EquityPoint] = {}
             for account_id in account_ids:
                 current = index.get((account_id, day))
                 before = index.get((account_id, prev))

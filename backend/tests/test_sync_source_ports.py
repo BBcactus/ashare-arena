@@ -64,7 +64,12 @@ class _IndexRepo:
 
     def __init__(self, rows: list[dict] | None = None) -> None:
         self.rows = list(rows or [])
+        self.meta: list = []
         self.commits = 0
+
+    async def upsert_index_meta(self, rows, *, ingested_at: datetime) -> int:
+        self.meta.extend(rows)
+        return len(rows)
 
     async def upsert_index_kline(self, index: str, bars: list[Kline], *, ingested_at: datetime) -> int:
         for bar in bars:

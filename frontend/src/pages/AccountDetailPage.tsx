@@ -5,6 +5,7 @@ import { Bot } from "lucide-react";
 import { Link, useParams } from "react-router-dom";
 
 import { OrderPanel } from "@/components/portfolio/order-panel";
+import { AccountAgentBindingDialog } from "@/components/agents/account-agent-binding-dialog";
 import { AccountRulesCard } from "@/components/portfolio/account-rules-card";
 import { OrdersTable } from "@/components/portfolio/orders-table";
 import { PositionsTable } from "@/components/portfolio/positions-table";
@@ -82,6 +83,7 @@ export function AccountDetailPage() {
     price: string;
     qty: number;
   } | null>(null);
+  const [bindingOpen, setBindingOpen] = useState(false);
 
   const account = detail.data;
   const agents = agentsQuery.data?.items ?? [];
@@ -250,8 +252,12 @@ export function AccountDetailPage() {
           ) : (
             <span className="text-sm text-muted-foreground">未绑定</span>
           )}
+          <Button type="button" size="sm" variant="outline" disabled={account.archived} onClick={() => setBindingOpen(true)}>
+            {account.bound_agent_id == null ? "绑定 agent" : "改绑 agent"}
+          </Button>
         </CardContent>
       </Card>
+      <AccountAgentBindingDialog account={account} open={bindingOpen} onOpenChange={setBindingOpen} />
 
       <AccountRulesCard account={account} />
 

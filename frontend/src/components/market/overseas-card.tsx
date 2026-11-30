@@ -5,7 +5,7 @@ import { changeClass, formatRatioPct } from "@/lib/format";
 import { useIndexSnapshot } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 
-/** 外盘 9 个指数：紧贴指数条下方的紧凑横条（缺数据「—」，绝不换标的）。 */
+/** 外盘 10 个指数：紧贴指数条下方的紧凑横条（缺数据「—」，绝不换标的）。 */
 export function OverseasCard() {
   const query = useIndexSnapshot();
   if (query.isError) return <ErrorState message={query.error?.message} onRetry={() => void query.refetch()} />;

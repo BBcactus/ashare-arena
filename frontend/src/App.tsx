@@ -29,6 +29,8 @@ import { DragonTigerPage } from "@/pages/DragonTigerPage";
 import { LimitUpPage } from "@/pages/LimitUpPage";
 import { LoginPage } from "@/pages/LoginPage";
 import { MarketPage } from "@/pages/MarketPage";
+import { MarketIndexesPage } from "@/pages/MarketIndexesPage";
+import { MarketIndexDetailPage } from "@/pages/MarketIndexDetailPage";
 import { NewsPage } from "@/pages/NewsPage";
 import { NotificationsPage } from "@/pages/NotificationsPage";
 import { RecordsPage } from "@/pages/RecordsPage";
@@ -82,6 +84,8 @@ export default function App() {
       <Route element={<AppLayout />}>
         <Route path="/" element={<Navigate to="/chat" replace />} />
         <Route path="/market" element={<MarketPage />} />
+        <Route path="/market/indexes" element={<MarketIndexesPage />} />
+        <Route path="/market/indexes/:key" element={<MarketIndexDetailPage />} />
         <Route path="/market/stocks" element={<StocksPage />} />
         <Route path="/market/stock/:code" element={<StockDetailPage />} />
         <Route path="/market/index/:key" element={<IndexDetailPage />} />

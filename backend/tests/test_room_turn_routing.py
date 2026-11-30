@@ -77,6 +77,60 @@ async def test_dm_turn_still_materializes_into_dm() -> None:
     assert "room_id" not in fact["message"]
 
 
+async def test_group_turn_timeout_marks_partial_on_room_message() -> None:
+    """群聊轮与单聊同一条落库路径：超时中断也写 `meta.partial` / `meta.timed_out`。
+
+    旧实现只在单聊物化里加标记，群聊回灌把已产出的半截回复写成一条「正常收尾」。
+    """
+    rooms = FakeRoomRepo()
+    conversations = FakeConversationRepo()
+    chat = FakeChatRepo()
+    room = await rooms.create_room(owner_user_id=7, name="早盘", agent_ids=[agent_uuid(1)])
+    batch = room_batch_id(room.id, agent_uuid(1), "c9")
+
+    fact = await AppendTurnEvents(conversations, chat, rooms).execute(  # type: ignore[arg-type]
+        agent_id=agent_uuid(1),
+        batch_id=batch,
+        events=[
+            (
+                DONE,
+                {"text": "先看银行，再等量能", "partial": True, "timed_out": True},
+                "e1",
+            )
+        ],
+    )
+
+    mine = [m for m in rooms.messages if m.room_id == room.id]
+    assert len(mine) == 1
+    assert mine[0].content == "先看银行，再等量能"  # 已产出的正文不能丢
+    assert mine[0].meta["partial"] is True
+    assert mine[0].meta["timed_out"] is True
+    assert mine[0].meta["batch_id"] == batch
+    assert fact["message"]["room_id"] == room.id
+    assert fact["message"]["partial"] is True
+    assert fact["message"]["timed_out"] is True
+    assert chat.chat == []
+
+
+async def test_group_turn_normal_reply_has_no_partial_marker() -> None:
+    """正常收尾的群聊回复不写 partial：别让每条回复都被当成「部分完成」。"""
+    rooms = FakeRoomRepo()
+    conversations = FakeConversationRepo()
+    chat = FakeChatRepo()
+    room = await rooms.create_room(owner_user_id=7, name="早盘", agent_ids=[agent_uuid(1)])
+
+    fact = await AppendTurnEvents(conversations, chat, rooms).execute(  # type: ignore[arg-type]
+        agent_id=agent_uuid(1),
+        batch_id=room_batch_id(room.id, agent_uuid(1), "c10"),
+        events=[(DONE, {"text": "说完了"}, "e1")],
+    )
+
+    mine = [m for m in rooms.messages if m.room_id == room.id]
+    assert "partial" not in mine[0].meta
+    assert "timed_out" not in mine[0].meta
+    assert "partial" not in fact["message"]
+
+
 async def test_group_turn_reply_is_idempotent_with_listener_repush() -> None:
     rooms = FakeRoomRepo()
     conversations = FakeConversationRepo()

@@ -47,7 +47,7 @@ SESSION_PREFIX_KINDS: Mapping[str, TaskKind] = {
 DEFAULT_TIER_SECONDS: Mapping[TaskKind, int] = {
     # 长任务：放宽到 6 小时，跟原来的「硬上限」一致（30 分钟统一阈值才是病根）
     TaskKind.AGENT_WAKE: 6 * 3600,
-    # 单次模型调用：1 小时（listener 本机 CLI 中止在 240s/900s，这里是平台侧兜底）
+    # 单次模型调用：1 小时（listener 本机 CLI 按平台下发的 run_timeout_seconds 中止，这里是平台侧兜底）
     TaskKind.MODEL_CALL: 3600,
     # 采集 / 定时任务：应当短，从 2 小时收紧到 30 分钟（正常采集是秒级）
     TaskKind.TASK_RUN: 1800,

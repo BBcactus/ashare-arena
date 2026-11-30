@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -287,11 +288,17 @@ async def test_drain_claims_one_at_a_time(tmp_path) -> None:
     listener.client = client  # type: ignore[assignment]
 
     async def fake_session(item):
+        # 默认上限 1：同一时刻容器里只有当前这一轮，且自更新闸保持忙
+        assert list(listener._active_runs) == [item["run_id"]]
+        assert listener._busy is True
+        await asyncio.sleep(0)  # 让出事件循环：若有并发，这里就会露出第二轮
         client.queue.remove(item)
 
     listener._run_session = fake_session  # type: ignore[method-assign]
 
+    assert listener.config.max_concurrent_runs == 1
     assert await listener._drain() == 3
     assert client.limits == [1, 1, 1, 1]  # 三条 + 最后探空
     assert client.queue == []
     assert listener._active_runs == {}
+    assert listener._busy is False

@@ -11,6 +11,76 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：并发阶段 1 —— 记忆读写加锁 + 多 run 状态底座（`docs/design/agent-concurrency.md` 阶段 1，item 309，2026-11-30）
+
+- 目标：只换地基、不改并发行为——默认上限 1，跑起来与改造前严格等价；阶段 2 的 TaskGroup 才有地方落。
+- 记忆锁：`Listener._memory_lock`（`asyncio.Lock`，`daemon.py:534`）整段包住 `_memory_index`（`daemon.py:872-891`）与 `_flush_memory`（`daemon.py:893-910`）。锁范围覆盖「读 `.arena-meta.json` → 网络下发/逐文件上传 → 写回 meta」整条读-改-写链，不只是写一次；`_memory_index` 里的 `build_memory_index` 也留在锁内，避免读到另一轮上传的中间态。根因：`upload_to_server` 在 `load_meta` 与 `save_meta` 之间 `await client.upload_memory_file`（`memory_files.py:369/394/425`），两轮各读到同一版本再各写回，后写覆盖先写；`_write_atomic` 的 `os.replace` 只防写半截，不防丢版本。
+- 多 run 状态底座：`_active_runs: dict[int, float]` / `_active_tokens: dict[int, int]` 保持按 `run_id` 键控，登记/摘除收口到 `Listener._begin_run`（`daemon.py:837`）/ `_end_run`（`daemon.py:854`）；`_busy` 从单 bool 改成只读 property `bool(self._active_runs)`（`daemon.py:734`），自更新闸语义不变。并发上限配置项 `ListenerConfig.max_concurrent_runs: int = 1`（`daemon.py:295`，env `ARENA_MAX_CONCURRENT_RUNS`，CLI `--max-concurrent-runs`，`__main__.py:201` 收敛下限 1）；阶段 1 的 `_drain` 仍固定 `claim(limit=1)` 逐条 await，超限只 warning 不拦（已认领的 run 没心跳会被判死重投，比多跑一轮更糟）。
+- 不改：`claim(limit=1)` 批大小、ACP session 键、回复路由、`wake_done` 语义；无迁移、无新表。
+- 用例（`backend/tests/test_listener_concurrency.py`，7 passed）：①`test_memory_lock_keeps_updates_from_both_turns`——上传卡在网络等待时并发下发，两轮的 `memory/a.md` 与 `SOUL.md` 版本记录都保留；对照 `test_memory_race_reproduces_without_lock` 把锁换成空壳，同一时序下 `SOUL.md` 被旧 meta 覆盖（旧代码丢更新的实证）。②`test_default_limit_one_keeps_drain_serial`——默认上限 1 时 `peak == 1`、`_active_runs` 永远只有当前 run、claim 序列 `[1,1,1,1]`；`test_limit_is_clamped_to_at_least_one` 覆盖 0/负数收敛。③`test_limit_above_one_holds_multiple_runs`——上限 2 时容器同时持有 run 11/22，`_heartbeat_args()` 报 `([11, 22], {11: 120, 22: 340})`，逐个摘除互不影响；`test_max_concurrent_runs_from_env_and_cli` / `test_max_concurrent_runs_rejects_non_integer` 覆盖配置接线。
+- 验证（真实退出码）：`ruff check app tests` → 0；`ruff check scripts` → 0；一次性 WSL PG16（`/tmp/arena_phase1_pg`，`initdb --locale=C -E UTF8`，端口 **55441**）`alembic upgrade head` 后 `pytest tests -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1`）→ **3798 passed, 39 skipped**，EXIT=0；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → EXIT=0。
+- 文档：`docs/design/agent-concurrency.md` 阶段 1 补「已落地」状态；阶段 2 的 `max_concurrent_runs` 说明改为「阶段 1 已接入配置与状态底座」。
+
+### ✅ 已落地：行情页全量指数后端（目录收敛 + 读接口，item 310，2026-11-30）
+
+- A0 目录收敛：新增 `backend/app/marketdata/domain/index_catalog.py`（35 个标的：国内 14 + 外盘 21；`IndexDef` 带 key/显示名/分组/secid/币种/收盘判定/是否连续合约/是否进旧快照），替换 `INDEX_SECIDS`、`DEFAULT_INDEXES`（`sync_runner.py` 与 `scheduler.py` 两处）、`INDEX_LABELS`、`OVERSEAS_SECIDS`、`OVERSEAS_LABELS` 六处硬编码；`index_meta` 补迁移 `20261253_index_catalog_seed`（静态 14 行，`ON CONFLICT` 幂等），并让 `SyncIndexKline` 同步时顺带 upsert 元数据（`index_meta` 是 `index_kline` 的父表，数据健康按它算覆盖）。
+- A1/A2 扩容：国内新增上证50 `1.000016`、中证500 `1.000905`、中证1000 `1.000852`、中证A500 `1.000510`、创业板50 `0.399673`、深证100 `0.399330`、中小100 `0.399005`、中证A50 `2.930050`（`secid_for_index` 新支持 `2.` 前缀）；外盘/港股/期货新增恒生科技 `124.HSTECH`、国企指数 `100.HSCEI`、中国互联网30 `2.930604`、恒生医疗保健 `124.HSHCI`、港股创新药 `2.931787`、离岸人民币 `133.USDCNH`、A50期指 `104.CN00Y`、富时A50 `100.XIN9`、纳指期货 `103.NQ00Y`、布伦特原油 `112.B00Y`、台湾加权 `100.TWII`。每个标的都补了 `CLOSE_AT`（国内 15:00 / 港股 16:00 / 美股次日 05:00 / 期货汇率 24h），否则 `is_final` 会晚到次日 05:00。
+- A3 读接口：`GET /market/indexes?group=`（一次窗口查询取每个 key 最新两根，分区返回，缺数据 `available=false` + gap 不填 0）、`GET /market/index/{key}/kline`（国内 `index_kline`、外盘 `overseas_kline`；`/market/overseas` 的 count 上限 60→520）、`GET /market/index/{key}/minute?granularity=1|5`（新增 `EastmoneyAdapter.get_index_minute_bars` 走 `secid_for_index`，现有 `get_minute_bars` 会把指数当个股；分时只读上游不落库，外盘返回 200 + 「只提供日线」）。
+- 验证：`ruff check app tests scripts` 全绿；一次性 PG16（`initdb --locale=C -E UTF8`，端口 55440）上 `alembic upgrade head` 通过并确认 14 行种子；`pytest tests -q` → **3804 passed, 39 skipped**（skipped 是需要真库数据/外网的环境用例）；`python scripts/check_docs.py`、`python -m scripts.check_changelog_monotonic` 通过；`python -m scripts.smoke_index_apis --upstream` 三个接口全 200，实测 sh 1 分钟 240 根（09:31–15:00）、5 分钟 1000 根（约 21 个交易日），港股 1 分钟 330 根、A50 期指 1 分钟 750 根（含夜盘）。
+- 遗留（需 owner 批准，本次**未执行**）：新标的的历史日线补采（国内 8 个 × 约 2 万根、外盘 11 个 × 520 根，命令见交付报告）；分时历史另议（东财 1 分钟只回最近交易日）。
+
+### ✅ 已落地：行情页全量指数盘点与接口方案（`docs/design/market-indexes.md`，item 310，2026-11-30）
+
+- 只读盘点（不改代码、不写库、不补采）：库里只有 6 个 A 股指数日线（`index_kline` 29,610 行）和 10 个外盘/商品/汇率日线（`overseas_kline` 5,422 行）；`kline_minute` 仅覆盖 1,178 只个股的 5 分钟线，没有指数分钟数据；`index_meta` 的 6 行是建表种子，`upsert_index_meta` 无调用者。
+- 差距与可行性：参考图里的上证50/中证500/中证1000/中证A500/创业板50/深证100/中小100、恒生科技/国企/中国互联网30/恒生医疗/港股创新药、台湾加权、离岸人民币、A50期指/纳指期货/布伦特原油在东财 `push2his` 都有日线（逐条实测 secid），现有 `get_overseas_kline` / `get_index_kline_all` 无需新增外部数据源；国内指数 1 分钟分时上游只回最近一个交易日，历史分时要新建 `index_minute`。
+- 文档：`docs/design/market-indexes.md` 新建，`docs/README.md` 领域索引登记一行；给出「目录常量收敛 6 处硬编码 + `/market/indexes`、扩展日线、指数分时」三个接口与 A0–A4 切片估时。
+- 验证：`python scripts/check_docs.py` → 0 error 0 warning；`(cd backend && python -m scripts.check_changelog_monotonic)` → 通过（纯新增段落）。
+
+### ✅ 已落地：外盘日线不再被 A 股交易日历拦掉（item 308，2026-11-30）
+
+- 现象：owner 2026-11-30 00:39 在 `/market` 的「外盘」卡片看到日期停在 **2026-11-25**，问「最近外盘行情挂了？」。
+- 诊断（只读，未写任何数据）：`overseas_kline` 里美股三只（`100.DJIA` / `100.NDX` / `100.SPX`）最新 `us_date = 2026-11-25`，亚欧七个标的（`100.HSI` / `100.N225` / `100.KS11` / `100.GDAXI` / `100.FTSE` / `100.UDI` / `101.GC00Y`）已到 **2026-11-27**；按日期分布 11-27 有 7 个 secid、11-26 有 7 个（美股缺席 = 感恩节休市）、11-25 有 10 个。`task_run` 里 `overseas` 11-23～11-27 每天 16:20:0x 全 `ok`（1.7–2.0s），**11-28/29 无记录**（周末）。上游实测（东财 `push2his` kline，10 个 secid 全 HTTP 200）**现在就有 11-27**：DJIA 50774.94 / NDX 24129.50 / SPX 7297.49 —— 不是上游变更、不是封禁、也不是解析/写入失败。
+- 根因：`overseas`（10 个标的）跟的是美/亚/欧的市场日历，却被挂在 A 股交易日历下面——`DataScheduler.tick()` 一进 `if not await self._is_trading_day(day): return started` 就整轮返回。11-27 16:20 那次运行时美股当日还没开盘（北京 16:20 = 美东 03:20），11-26 感恩节休市，所以美股「最近一根已收盘日线」确实是 11-25；而 11-27 是**半日市**（收盘在北京 11-28 02:00），周末不跑就得到 11-30 16:20 才入库。卡片块尾日期又取的是 `rows[0]`（道琼斯），于是整条横条看起来停在 11-25，实际 7/10 已是 11-27。
+- 修法：`Job` 新增 `trading_day_only: bool = True`；`tick()` 改成非交易日只放行 `trading_day_only=False` 的任务（`_ensure_history` 照旧要跑，否则周末重启会把同一时点再跑一遍）；`overseas` 置 `False`。副作用是长假期间外盘也不再整段冻结（A 股休市、美股照常收盘）。其余日任务（三池/日线/龙虎榜/两融/新鲜度守卫）仍只在 A 股交易日跑。
+- 回归：`backend/tests/test_scheduler.py` 新增 `test_non_trading_day_still_runs_overseas`（非交易日只跑 overseas、且当天仍只跑一次）与 `test_job_is_trading_day_only_by_default`（默认仍按 A 股日历）。
+- 文档：`docs/collection-schedule.md` 两处标注 `overseas` 含非交易日，并说明为什么（顺带把「9 条」订正为「10 条」）。
+- 遗留（需 owner 批准，本次**未执行**）：11-27 的美股三根日线要等 11-30 16:20 的自动任务才入库；想立刻补齐跑 `cd backend && python -m scripts.sync_marketdata --what overseas`（10 个 secid × 520 根 upsert，实际新增 3 行：`100.DJIA` / `100.NDX` / `100.SPX` 的 2026-11-27）。另：卡片块尾日期是 `rows[0]`（道琼斯）的日期，语义是「最旧一行」的保守口径，是否改成逐行标注由 owner 定。
+
+### ✅ 已落地：对话与唤醒并发架构设计文档（`docs/design/agent-concurrency.md`，item 306，2026-11-30）
+
+- 调研（不改代码）：listener 现为单进程串行 `claim(limit=1)` → 跑完 → 再 claim（`backend/app/agent/listener/daemon.py:765-810`），对话轮与后台唤醒轮互相排队；ACP 会话按 CLI 名单键复用（`session_reuse.py:75-77`），一条线重建/轮换会断另一条线；记忆每轮同步本地文件（`daemon.py:823`/`:838`），并发会丢更新；回复落库服务端已按 batch_id 原子分配序号（`backend/app/agent/infrastructure/sql_repository.py:1397-1409`），但 daemon 侧另有 `room_id` 兜底（`daemon.py:2085-2089`）形成两套路由。
+- 结论：进程内 `asyncio.TaskGroup` 多轮并发（`max_concurrent_runs` 默认 1 = 现状，一键退回）+ ACP session 按 `dm` / `room:{id}` / `bg` 分键 + 记忆 `asyncio.Lock` 串行化 + 回复统一按 batch_id 路由；分四阶段，阶段 1（记忆锁 + 多 run 状态底座）小到一个 PR 可评；明确不做多进程/多机调度、不碰 item 305 的 240s 超时与产出丢弃、不改服务端序号分配。
+- 文档：`docs/design/agent-concurrency.md` 新建，`docs/README.md` 领域索引登记一行。
+- 验证：`python scripts/check_docs.py` → 0 error 0 warning；`(cd backend && python -m scripts.check_changelog_monotonic)` → 通过（纯新增段落，原有段落一段不少）。
+
+### ✅ 已落地：对话轮与唤醒轮统一超时、超时产出按 partial 落库（2026-11-30）
+
+- 现象（owner 实测）：`wake:3` 对话轮（`origin=human`）first_delta 16s 就有输出，跑满 **247s** 被杀，`outcome=blocked`，产出没落库 → 前端「输出一半断了 / 没有输出」；同期 `wake:5` 70s 正常收尾。
+- 根因两处：① `backend/app/agent/listener/runner.py:50` 的 `CHAT_RUN_TIMEOUT_SECONDS`（env `ARENA_CHAT_RUN_TIMEOUT`，默认 **240**）只在 `human:*` 轮生效（`daemon.py:1704-1708`），把平台按角色下发的 900s/3600s 压回 240s，两个超时源不一致；② 超时分支走 `writer.error`，服务端只物化 `done`（`agent/application/turns.py`），已产出正文整段丢弃。
+- 修法：删掉 `CHAT_RUN_TIMEOUT_SECONDS` 与其 env，对话轮与唤醒轮同用 `claim_tier` 的 `run_timeout_seconds`（缺省回落 `--run-timeout`）。新增 `daemon.claim_timeout_of(item, fallback)` 返回 `(秒, 来源)`，`claim_tier` 复用它，来源字符串 `platform:run_timeout_seconds` / `config:--run-timeout`（脏值 / <=0 带括号原因）。续跑条件去掉 `not ctx.origin.startswith("human")`——对话轮超时同样带断点续跑（额度仍受角色 `resume_limit` 与 `MAX_TIMEOUT_RESUMES` 约束）。`partial` 改为 `result.timed_out and not result.cancelled`。
+- 超时终止时若这一轮吐过正文：改发 `done` + `partial=True/timed_out=True`（不再 `error`），服务端照常物化气泡，`meta` 记 `partial` / `timed_out`；一条正文都没有才仍发 `error`（前端可重试）。群聊轮与单聊**同一条落库路径**：`_interruption_marks()` 生成的标记同时写进单聊 `ensure_chat_message(meta=…)` 与 `_append_room_reply(…, marks=…)` → `AppendRoomAgentReply(meta=…)` → `chat_room_message.meta`，返回的 `message` 也带 `partial` / `timed_out`（`tests/test_room_turn_routing.py` 两条：群聊超时写标记、正常收尾不写）。
+- 可观测：每轮 `turn.timeout session=… origin=… run_timeout=…s source=… resume_budget=…`；续跑 `CLI 超时（…s，来源=…），对话轮/唤醒轮：带断点续跑第 N 次`；终止 `CLI 超时（…s，来源=…）：…终止，不再续跑（已续 a/b 次…）`；部分落库 `turn.partial session=… chars=…`。
+- 测试：`backend/tests/test_listener_run_profile.py`——替换旧的「对话轮 240s 必 blocked」用例，新增 `test_no_separate_chat_timeout_default`、`test_claim_timeout_source_is_reported`、`test_chat_timeout_uses_the_same_timeout_and_resumes`（对话轮 `run_timeout_seconds=1200` → 两段都是 1200s、第二次带 `--resume cli-s1`、`acted` + 摘要「续跑 1 次」）、`test_chat_timeout_falls_back_to_config_timeout`（无平台字段 → `--run-timeout` 777）、`test_chat_timeout_persists_partial_output`（最后一事件是 `done`、payload `partial/timed_out`、正文完整、`wake.done` outcome=`partial`、断点 `resumes=0` 且有 `tail`）、`test_chat_timeout_without_output_still_reports_error`。`backend/tests/test_turn_stream.py` 新增 partial / 非 partial 两条 meta 断言。
+- 验证（真实退出码）：`ruff check app tests` → EXIT=0；`ruff check scripts` → EXIT=0；一次性 WSL PG16（`/tmp/arena_verify_pg`，`initdb --locale=C -E UTF8`，端口 **55433**——55432 被另一会话的 `/tmp/pg_cal` 占用）`alembic upgrade head` 后 `pytest tests -q` → **3785 passed, 39 skipped**（不带 `ARENA_TEST_ALLOW_EMPTY_DB=1` 时 27 failed，全部是空库缺行情种子的 `env_data` 用例，与本次改动无关）；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → EXIT=0。
+- 前端未改：`done.partial` 目前没有展示（`frontend/src/lib/turn-events.ts` 只读 `payload.text`），气泡刷新后是正常回复；要标「部分完成」读消息 `meta.partial` 即可，另开一片。
+
+### ✅ 已落地：agent 详情页管理账户绑定（item 302，2026-11-30）
+
+- 在齿轮抽屉的引擎绑定按钮下新增「管理账户绑定」。弹窗展示账户名称、可用资金和默认标记，支持绑定、设为默认以及二次确认解绑。
+- 首次绑定显式提交 `is_default: true`。其他 agent 占用的账户显示「已绑其他 agent」并禁用绑定按钮。
+
+### ✅ 已落地：agent 详情页日历 500（`uuid = bigint`，2026-11-30）
+
+- 现象：`/me/agents/{id}` 的「今天」卡（`TodayCard`）与「月历」都显示「服务内部错误：ProgrammingError」。两处同源：都是 `GET /api/v1/calendar`（`backend/app/agent/api/calendar_routes.py:32`）。
+- 根因：`identity_uuid` 迁移（`20261250_identity_uuid`）把 `agent.id` / `capital_account.id` / `account_equity_daily.account_id` 换成 uuid 后，`SqlCalendarRepository` 里两处 `int(row)` 没跟着改：`account_ids_of_agents` 的 `return [int(row) for row in rows]`（`calendar_repository.py:409`）和 `_agent_names` 的 `{int(row.id): name}`（`:164`）。Python 3.12 的 `uuid.UUID` 有 `__int__`，`int(uuid)` **不报错**，只静默变成 128 位整数；绑参时 SQLAlchemy 按整数编成 `$n::BIGINT`，PostgreSQL 抛 `operator does not exist: uuid = bigint` → 接口 500。
+- 两个后果：① `daily_equity` 的 `account_id IN (...)` 直接报错（owner 看到的那个 500）；② `_agent_names` 的键是 int、查询用 UUID，`names.get()` 恒 miss，日历条目里的 `agent_name` 一直是空串——**不报错，所以之前没人发现**。
+- 修法：`account_ids_of_agents` 原样 `return list(rows)`（UUID 出、UUID 进）；`_agent_names` 改成 `{row.id: name}`；`names` 形参与 `application/calendar.py:185-186` 的 `closes/prev_closes` 类型注解从 `dict[int, …]` 纠正为 `dict[UUID, …]`。这是**代码 bug，不是本地库没升级**（开发库 `alembic_version = 20261252_identity_uuid_uq`，即 head；列本来就是 uuid）。
+- 回归：新增 `backend/tests/test_calendar_uuid_db.py`——真库造 agent/账户/绑定/两日权益快照/议程，断言 ① `account_ids_of_agents` 返回的是 `UUID`；② 完整 `GetCalendar` 不抛错、`agent_name` 非空、pnl 真的算出来（100000 → 103000，无出入金 = `3000.00`）。假表用例（`test_calendar_view.py` / `test_equity_daily.py` 用 int 主键替身）碰不到列类型，这是它漏过的原因。已把两行 `int()` 还原验证过：旧代码下该用例报同样的 `uuid = bigint`。
+- 验证：一次性 PG16（55432 / `ashare_verify`，`alembic upgrade head` 后）跑 `pytest tests/test_calendar_uuid_db.py -q` → 2 passed；`pytest tests -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1 ARENA_DISPOSABLE_TEST_DB=1`）见下方门禁记录；`ruff check app tests` / `check_docs.py` / `check_changelog_monotonic` 全绿。只读复现用的是开发库同一条查询（`SET TRANSACTION READ ONLY`），未改任何数据。
+- 同类写法全仓扫过：`int(row)` / `int(row.id)` / `int(x_id)` 其余命中全是 bigint 列（`role_catalog.py:191/245-246` playbook id、`context_repository.py:321` RunRecord.id、`room_repository.py:192` room id、`admin_context_routes.py:211` / `heartbeat.py:45` run_id、`output_store.py:32/43` 只转 output_id、`sql_repository`/`task_repository` 的 priority/version/size/depth）；`calendar_repository.py:353 int(row.session_id[5:])` 是 `wake:<id>` 的 text 切片 + bigint 主键，合法。`f"agent:{uuid}"` / `f"owner:{uuid}"` 全仓统一 UUID 字面量，无 int↔uuid 混用。
+- 策略沉淀：`docs/testing.md` 新增「列类型迁移后：命中该表的读路径要补真库用例（item 304）」——假表用例用 int 主键替身，只验语句/算法，碰不到列类型，迁移改列类型时必须补一条真库用例（本次是 `backend/tests/test_calendar_uuid_db.py`）。
+- 遗留：owner 本机 8700 跑的是 `D:/projects/ashare-arena`（develop），**该修复要合入 develop 并重启后端才生效**；本次按约束没有动那个进程。
+
 ### ✅ 已落地：远程 MCP 的 Host 白名单可配置（`/mcp` 421，2026-11-30）
 
 - 背景：owner 另一处部署（nginx → FastAPI）REST 正常，`POST/GET /mcp` 带正确 Bearer 一律 `421 Invalid Host header`；换 `172.16.84.137` / `localhost` / `127.0.0.1:8000` 等 Host 全部 421。

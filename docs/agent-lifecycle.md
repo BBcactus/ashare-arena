@@ -80,7 +80,9 @@ reset → (delta|progress)* → done | error | cancelled
 ```
 
 - 前端看到 `reset` = `running`，`done/error/cancelled` = 结束；
-- 超过 `CHAT_RUN_TIMEOUT_SECONDS` 无事件 = `stalled`（前端显示「可能卡住，可中断」）。
+- 超过本轮超时（平台下发 `run_timeout_seconds`，缺省 `--run-timeout`；对话轮与唤醒轮同源）
+  无事件 = `stalled`（前端显示「可能卡住，可中断」）。超时后先按断点续跑（额度由角色档
+  `resume_limit` 给），续不上则把已产出正文按 `partial` 落库，而不是丢弃。
 
 ## 4. API 契约（`identity` 领域）
 
@@ -150,7 +152,7 @@ reset → (delta|progress)* → done | error | cancelled
 | 成员 | `chat_room_member(room_id, agent_id, role, joined_at)`，主键 `(room_id, agent_id)`；用户恒为房主，不入表 |
 | 消息 | 独立表 `chat_room_message(id, room_id, sender_type, sender_id, content, meta jsonb, created_at)`；`meta.dedupe_key` 做幂等（不回写 `agent_conversation`，避免和私聊轮次混流） |
 | 唤醒 | `@名字` / `@all` → 每个命中 agent 一条 `human.directive`（payload 带 `room_id / room_name / members / message_id / content / room_context / batch_id`，`origin="human:room"` → full 权限），`dedupe_key=room-directive:{message_id}:{agent_id}` |
-| 回灌 | 服务端在 `done` 时按 `batch_id` 前缀决定落点：`room{room_id}-{cmid}-{agent_id}`（`parse_room_batch_id`）→ 写 `chat_room_message` 且**不写**单聊 `chat_message`；`turn-{cmid}` → 写单聊。房间已解散或 agent 已被移出时退回单聊，回复不丢。`dedupe_key=room-agent:{batch_id}`（同轮重试只留一条）；listener 的 `client.room_reply(room_id, text, batch_id)` → `POST /agent/rooms/{id}/messages` 退为兜底（服务端旧版本 / 回灌失败时仍能进群） |
+| 回灌 | 服务端在 `done` 时按 `batch_id` 前缀决定落点：`room{room_id}-{cmid}-{agent_id}`（`parse_room_batch_id`）→ 写 `chat_room_message` 且**不写**单聊 `chat_message`；`turn-{cmid}` → 写单聊。房间已解散或 agent 已被移出时退回单聊，回复不丢。`dedupe_key=room-agent:{batch_id}`（同轮重试只留一条）；**超时中断标记两条路径同源**：`_interruption_marks(done_payload)` 生成的 `meta.partial` / `meta.timed_out` 既写单聊 `chat_message.meta`，也经 `_append_room_reply(marks=…)` → `AppendRoomAgentReply(meta=…)` 写进 `chat_room_message.meta`（群聊轮不再把半截回复当正常收尾）；listener 的 `client.room_reply(room_id, text, batch_id)` → `POST /agent/rooms/{id}/messages` 退为兜底（服务端旧版本 / 回灌失败时仍能进群） |
 | 上下文 | 每个 agent 只拿最近 `ROOM_CONTEXT_MESSAGES=10` 条公共消息，`{who, you, content}` 三元组；listener 从 `event_payload` 直接读到，无需额外工具 |
 | 安装文档 | `GET /install.md?cli=claude\|codex\|qwen\|dsh\|opencode`（未知值退化为 claude），按引擎给不同的 MCP 配置形态与 `--cli` 启动命令 |
 
@@ -175,7 +177,7 @@ reset → (delta|progress)* → done | error | cancelled
 - 迁移 `20261121_engine01`：`agent.engine` / `agent.engine_bound_at` / `pairing_code.engine`。
 - 应用层：`UpdateAgentProfile`（mandate 局部合并）/ `UnbindEngine` / `DeleteAgent`；`ExchangePairingCode` 换引擎先吊销旧 key。
 - 事件：`agent.unbound`(P1) / `agent.deleted`(P0)，listener 收到后清目录 + 停轮询。
-- 前端：`MyAgentsCard` 管理菜单（编辑 / 换引擎 / 解绑 / 删除）+ 引擎徽章 + `EditAgentDialog` / `BindEngineDialog` / `ConfirmAgentDialog`。
+- 前端：agent 详情页的齿轮抽屉提供编辑（`EditAgentDialog`）、绑定或更换引擎（`BindEngineDialog`）、解绑引擎与删除 agent（`ConfirmAgentDialog`）。「管理账户绑定」（`AccountBindDialog`）可绑定股票账户、切换默认账户或确认解绑。
 
 ### S2 已完成
 

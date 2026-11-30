@@ -132,6 +132,15 @@ export function useBindAccount(agentId: AgentId) {
   });
 }
 
+export function useBindAccountToAgent() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ agentId, accountId }: { agentId: AgentId; accountId: AccountId }) =>
+      apiPost<BindAccountResult>(`/my/agents/${agentId}/accounts`, { account_id: accountId }),
+    onSuccess: () => invalidateAll(queryClient),
+  });
+}
+
 export function useUnbindAccount(agentId: AgentId) {
   const queryClient = useQueryClient();
   return useMutation({

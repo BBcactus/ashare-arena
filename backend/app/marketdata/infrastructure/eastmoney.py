@@ -20,6 +20,7 @@ from typing import Any
 
 import httpx
 
+from app.marketdata.domain import index_catalog
 from app.marketdata.domain.models import (
     DailyBar,
     Depth,
@@ -121,13 +122,10 @@ MINUTE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57"
 # 进程内同时打给东财的分钟线请求上限（见 get_minute_bars 里的闸）
 MINUTE_MAX_CONCURRENCY = 4
 
+#: 国内指数 key → secid。来源是 `domain/index_catalog.py`（唯一目录），这里只做别名导出，
+#: 别在这再手写一份——新增指数时两处会漂移。
 INDEX_SECIDS: dict[str, str] = {
-    "sh": "1.000001",      # 上证指数
-    "sz": "0.399001",      # 深证成指
-    "cyb": "0.399006",     # 创业板指
-    "kc50": "1.000688",    # 科创 50
-    "bj50": "0.899050",    # 北证 50
-    "hs300": "1.000300",   # 沪深 300
+    item.key: item.secid for item in index_catalog.index_defs()
 }
 
 _ADJUST_TO_FQT = {"none": "0", "qfq": "1", "hfq": "2"}
@@ -318,11 +316,17 @@ def secid_for_code(code: str) -> str:
 
 
 def secid_for_index(index: str) -> str:
-    """指数键（sh/sz/cyb/kc50/bj50/hs300）→ secid；也接受 6 位指数代码。"""
+    """指数 key（sh/sh50/zz500/100.HSI…）→ secid；也接受裸 secid 与 6 位指数代码。
+
+    目录（`domain/index_catalog.py`）优先；目录外的走历史兜底：`1.`/`0.`/`2.` 前缀直通、
+    `000001` 特指上证、`399xxx` 归深市、其余 `000xxx` 归沪市。`2.` 是深市指数在中证
+    系列的第三种前缀（`2.930050` = 中证A50），少这一条会把它 normalize 成 `930050` 后报错。
+    """
     key = index.strip().lower()
-    if key in INDEX_SECIDS:
-        return INDEX_SECIDS[key]
-    if key.startswith(("1.", "0.")):
+    defn = index_catalog.find_index(key)
+    if defn is not None:
+        return defn.secid
+    if key.startswith(("1.", "0.", "2.")):
         return key
     c = normalize_code(key)
     if c == "000001":
@@ -615,6 +619,48 @@ class EastmoneyAdapter:
             raise DataUnavailable(f"{c} 无 {klt} 分钟 K 线")
         ingested = now_utc()
         return [parse_minute_bar(row, ingested_at=ingested, klt=klt) for row in rows]
+
+    async def get_index_minute_bars(
+        self, index: str, *, klt: int = 1, count: int = 240
+    ) -> list[MinuteBar]:
+        """指数分钟 K 线（`klt=1` 分时 / `klt=5` 近 21 个交易日）。
+
+        为什么不能用 `get_minute_bars`：它走 `secid_for_code`，会把 `sh` 当成个股
+        `000001`（平安银行）。指数必须走 `secid_for_index`，否则拿到的点位与指数无关。
+
+        上游能力边界（实测）：`klt=1` 只返回**最近一个交易日**（沪指 240 根、港股 330 根）；
+        更早的 1 分钟没有，要历史分时得自己落表。`klt=5&lmt=1000` 约 21 个交易日。
+        """
+        if klt not in (1, 5):
+            raise InvalidArgument("klt 仅支持 1 / 5")
+        if count < 1 or count > 1000:
+            raise InvalidArgument("count 必须在 1..1000")
+        secid = secid_for_index(index)
+
+        async def _load() -> list[MinuteBar]:
+            async with self._minute_gate:
+                payload = await self._get_json(
+                    f"{self._his}/api/qt/stock/kline/get",
+                    {
+                        "secid": secid,
+                        "klt": str(klt),
+                        "fqt": "0",  # 指数不复权
+                        "lmt": str(count),
+                        "end": "20500101",
+                        "fields1": QUOTE_FIELDS1,
+                        "fields2": MINUTE_FIELDS2,
+                    },
+                    endpoint="kline/get(index-minute)",
+                )
+            rows = (((payload or {}).get("data") or {}).get("klines")) or []
+            if not rows:
+                raise DataUnavailable(f"{index} 无 {klt} 分钟 K 线（指数分时上游不提供）")
+            ingested = now_utc()
+            return [parse_minute_bar(row, ingested_at=ingested, klt=klt) for row in rows]
+
+        return await self._cache.get_or_set(
+            f"index_minute:{secid}:{klt}:{count}", self._kline_ttl, _load
+        )
 
     async def _fetch_quotes_ulist(self, codes: list[str]) -> dict[str, Quote]:
         secids = ",".join(secid_for_code(c) for c in codes)

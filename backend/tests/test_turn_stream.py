@@ -304,6 +304,51 @@ async def test_done_with_empty_text_does_not_materialize_message() -> None:
     assert result["count"] == 1  # 事件本身照常落库
 
 
+async def test_done_with_partial_flag_marks_message_meta() -> None:
+    """超时中断的 done：正文照常物化（不能丢），meta 带 `partial`/`timed_out` 让前端
+
+    刷新后仍能标出「已完成的部分 + 被中断」（owner 2026-11-30）。
+    """
+    chat = FakeChatRepo()
+    conversations = FakeConversationRepo()
+    use_case = AppendTurnEvents(conversations, chat)  # type: ignore[arg-type]
+    batch = "turn-partial-1"
+
+    await use_case.execute(
+        agent_id=1,
+        batch_id=batch,
+        events=[
+            (
+                ConversationEventKind.DONE,
+                {"text": "已产出的部分", "partial": True, "timed_out": True},
+                "e-1",
+            ),
+        ],
+    )
+
+    assert len(chat.chat) == 1
+    assert chat.chat[0].content == "已产出的部分"
+    assert chat.chat[0].meta["partial"] is True
+    assert chat.chat[0].meta["timed_out"] is True
+    assert chat.chat[0].meta["done"] is True
+
+
+async def test_done_without_partial_flag_has_no_partial_marker() -> None:
+    """正常收尾不写 partial 标记：别让每条回复都被当成「部分完成」。"""
+    chat = FakeChatRepo()
+    conversations = FakeConversationRepo()
+    use_case = AppendTurnEvents(conversations, chat)  # type: ignore[arg-type]
+
+    await use_case.execute(
+        agent_id=1,
+        batch_id="turn-full-1",
+        events=[(ConversationEventKind.DONE, {"text": "完整回答"}, "e-1")],
+    )
+
+    assert "partial" not in chat.chat[0].meta
+    assert "timed_out" not in chat.chat[0].meta
+
+
 async def test_done_materializes_blocks_into_message_meta() -> None:
     """S4：block 事件汇总成 `meta.blocks`——思考取最后一份快照，卡片去重保序。"""
     chat = FakeChatRepo()

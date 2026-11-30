@@ -125,6 +125,8 @@ export interface TurnStreamState {
   cancelled: boolean;
   /** listener 报的「CLI 无输出超时」：与中断分开，文案别混 */
   timedOut: boolean;
+  /** done 事件标记：本轮被中断但已保留部分正文 */
+  partial: boolean;
   /** 已消费的幂等键：thinking delta / 未知 kind 重复到达只算一次 */
   seen: ReadonlySet<string>;
 }
@@ -146,6 +148,7 @@ export const IDLE_TURN: TurnStreamState = {
   lastEventAt: null,
   cancelled: false,
   timedOut: false,
+  partial: false,
   seen: new Set<string>(),
 };
 
@@ -681,6 +684,7 @@ export function applyTurnEvent(
         usage: usage ? parseTurnUsage(usage) : prev.usage,
         progress: null,
         status: "done",
+        partial: payload.partial === true,
         tools: closeOpenToolCards(prev.tools),
         lastEventAt: at,
       };

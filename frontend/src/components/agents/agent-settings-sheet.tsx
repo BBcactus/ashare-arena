@@ -46,6 +46,7 @@ export function AgentSettingsSheet({
   onOpenChange,
   onEdit,
   onBind,
+  onBindAccounts,
   onUnbind,
   onDelete,
 }: {
@@ -54,6 +55,7 @@ export function AgentSettingsSheet({
   onOpenChange: (open: boolean) => void;
   onEdit: () => void;
   onBind: () => void;
+  onBindAccounts: () => void;
   onUnbind: () => void;
   onDelete: () => void;
 }) {
@@ -111,6 +113,9 @@ export function AgentSettingsSheet({
             <span className="ml-1 text-[11px] text-muted-foreground">
               {engineLabel(agent.engine)}
             </span>
+          </Button>
+          <Button size="sm" variant="outline" onClick={onBindAccounts}>
+            管理账户绑定
           </Button>
 
           <Card>

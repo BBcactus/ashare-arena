@@ -146,7 +146,12 @@ token 降幅在纯问答轮为 23.4k→16.1k（−31%，未到 −50%），差�
 2. `/api/v1/cli-session` 返回 `{data:{fact:{...}}}`，读会话号必须取 `fact` 内层，否则永远续不上（症状：`resumed=false` + 每轮 33s）。
 3. claude 的全局配置里没有竞技场 MCP，listener 必须每轮注入 `--mcp-config`（含 `PYTHONPATH=<backend>`），否则 agent 查不了账户/行情。
 4. **asyncio 子进程流的默认行上限是 64 KiB**：claude 把整段工具结果（涨停池 28 只、事件列表）塞进一行 JSON 后，`process.stdout.readline()` 抛 `ValueError: Separator is found, but chunk is longer than limit`，而 `wait_for(gather(...))` 里没人去 kill 进程 → 这一轮**永久挂住**，前端一直「正在输出」，直到 900s 超时（wake 113/123/124/134/135/136 全是这个）。修法：`create_subprocess_exec(..., limit=STREAM_LIMIT_BYTES)`（32 MiB）+ 超时用 `taskkill /PID <pid> /T /F` 杀进程树（Windows 上 `claude.exe` 只是垫片，`process.kill()` 会留下 MCP 子进程）。
-5. **human 对话轮单独设超时**（`CHAT_RUN_TIMEOUT_SECONDS`，默认 240s，`ARENA_CHAT_RUN_TIMEOUT` 可调）：平台事件轮可以等 15 分钟，人对着对话框等不起；超时落 `error` 事件让前端显示可重试，而不是半截 `done`。
+5. **对话轮不再单独设超时**（owner 2026-11-30 起）：`CHAT_RUN_TIMEOUT_SECONDS` /
+   `ARENA_CHAT_RUN_TIMEOUT`（默认 240s）已删除。240s 一刀切让「平台按角色下发
+   900s / 3600s」对对话轮失效，长任务跑到 247s 被杀且已产出内容被 `error` 丢掉。
+   现在对话轮与唤醒轮同源（`run_timeout_seconds`，缺省 `--run-timeout`），超时先走
+   断点续跑，续不上则按 `done` + `partial` 落库（消息 `meta.partial`），
+   前端仍可对 `error` 显示重试。
 
 ## 6. 度量怎么做（P0 必须先落地，否则后面全靠感觉）
 
