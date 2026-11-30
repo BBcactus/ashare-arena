@@ -67,6 +67,28 @@ class Quote:
 
 
 @dataclass(frozen=True, slots=True)
+class IndexQuote:
+    """指数盘中实时报价（东财 `ulist`，与个股 `get_quotes` 不是同一套字段）。
+
+    `change_pct` 是比例（0.0123 = +1.23%）。停牌/无现价的标的由适配器直接跳过，
+    不会以 0 或昨收冒充——「拿不到」不能变成「没变化」。
+    """
+
+    secid: str
+    code: str
+    name: str
+    price: PRICE
+    change_pct: RATIO | None
+    prev_close: PRICE | None
+    high: PRICE | None
+    low: PRICE | None
+    amount: AMOUNT | None
+    as_of: datetime
+    ingested_at: datetime
+    source: str = "eastmoney_ulist"
+
+
+@dataclass(frozen=True, slots=True)
 class RankingPage:
     """排行分页结果。`total` 来自上游 `data.total`；None 表示上游未返回，绝不伪造。"""
 

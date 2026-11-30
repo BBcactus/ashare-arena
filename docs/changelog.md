@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：行情页指数盘中实时叠加（`/market/indexes` 实时层，2026-11-30）
+
+- 问题：`/market/indexes` 只读 `index_kline` 快照，国内大盘指数在盘中停在上一交易日（周一停在 11-27）；顶栏走 `get_quotes` 另一条通道所以是实时，同一页面两套时点。
+- 实时层：`EastmoneyAdapter.get_index_quotes(secids)` 一次 `ulist.np/get` 批量取 `f2,f3,f4,f6,f12,f13,f14,f15,f16,f17,f18,f124`，`secid` 由 `f13.f12` 还原，`f3/100` 还原涨跌幅，无现价（停牌）跳过该行、不当 0；解析结果按请求集合进进程内 `TTLCache`，**独立 10s TTL**（`INDEX_QUOTE_TTL`，与前端 10s 轮询同频，不动全局 `quote_ttl=20s`）。新增 `IndexQuote` 领域模型（secid/code/name/price/change_pct/prev_close/high/low/amount/as_of/ingested_at）。`ListIndexes` 注入 `live`，`_overlay_live` 只覆盖 `price/change/change_pct/prev_close`（及净价 high/low）并标 `source="live"`、`final=false`、`as_of=报价时间`；上游异常只 `warning` 回落日线，HTTP 仍 200。
+- want-list（本次踩坑点）：① 行未定格（`final=false`，含当日半截日线/自有指数）或本地缺数 → 必打；② 行已定格 → 仅当「下一交易会话存在、日期 ≤ 今天且该会话尚未收盘」才打，交易日历用 `is_trading_day()` + `holidays.json` 的 `next_trading_day()`。**不能用「全 final 就整组跳过」**：上周五的行在周一盘中仍 `final=true`，137 上 v1 因此周一全天定格 11-27；周五收盘后/周末/节假日 want 为空，一次上游都不打。外盘/港股/期货不走第 ② 段（本地休市表只排 A 股，硬套会把上周五收盘标成 live），半截日线仍走 ① 段。
+- MCP/agent feed 同源：`market_feed.py` 的 `indexes` 模块改读同一个 `ListIndexes` 快照（本地日线 + 东财盘中实时），不再单独走腾讯 `index_quotes`；模块只保留 `key/name/price/change_pct/as_of/source/final`，覆盖不足 6 个写 `gap=指数报价覆盖 N/6`，`source="本地日线 + 东财盘中实时"`。
+- 用例：新增 `backend/tests/test_index_live.py`（11 passed）覆盖周一盘中「上周五已 final」回归、周末/收盘后/节假日上游 0 调用、未定格必打、上游抛错回落、停牌行跳过、字段与 `f3/100` 解析、10s 缓存、路由失败仍 200；`test_market_feed.py` 新增同源用例（腾讯路径断言不被调用）。
+- 验证（真实退出码）：`ruff check app tests` → 0；`ruff check scripts` → 0；一次性 WSL PG16 库 `ashare_arena_test_live`（owner `ashare_arena_app`）`alembic upgrade head` 后 `pytest -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1 ARENA_DISPOSABLE_TEST_DB=1`）→ **3826 passed, 36 skipped，EXIT=0**；`alembic check` → EXIT=0（无新迁移）；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → EXIT=0。
+- 文档：`docs/api-reference.md` 的 `/market/indexes` 行补实时叠加与 want-list 口径；`docs/design/market-indexes.md` §4.2 把原设想的 `live=true` 查询参数改为「自动 want-list」（实际实现不新增参数）。
+- 剩余风险：实时报价依赖东财 `ulist.np` 可用性（失败即回落日线，页面会看到 `source=db`）；`source="live"` 时 `open` 仍是日线值，前端若展示开盘价需另取；全量 pytest 的 skipped 是需要外网/环境数据的用例，未覆盖。
+
 ### ✅ 已落地：并发阶段 1 —— 记忆读写加锁 + 多 run 状态底座（`docs/design/agent-concurrency.md` 阶段 1，item 309，2026-11-30）
 
 - 目标：只换地基、不改并发行为——默认上限 1，跑起来与改造前严格等价；阶段 2 的 TaskGroup 才有地方落。

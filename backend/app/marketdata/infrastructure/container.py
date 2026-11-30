@@ -432,8 +432,13 @@ class MarketDataContainer:
         self.search_market = SearchMarket(market_repo_scope, self.quote_port)
         self.resolve_code = ResolveCode(market_repo_scope, self.quote_port)
         self.get_index_snapshot = GetIndexSnapshot(self.kline_port, market_repo_scope)
-        # 全量指数分区列表：一次窗口查询取每个 key 最新两根（国内 + 外盘）。
-        self.list_indexes = ListIndexes(market_repo_scope, self.calendar)
+        # 全量指数分区列表：一次窗口查询取每个 key 最新两根（国内 + 外盘），
+        # 盘中缺口叠加东财实时报价（10s 缓存，见 EastmoneyAdapter.get_index_quotes）。
+        self.list_indexes = ListIndexes(
+            market_repo_scope,
+            self.calendar,
+            self.eastmoney.get_index_quotes if self.eastmoney is not None else None,
+        )
         # 指数分时：只读上游、不落库；外盘走同一入口返回 gap。
         self.get_index_minute = GetIndexMinuteBars(
             self.primary, self.kline_port, market_repo_scope, self.calendar
