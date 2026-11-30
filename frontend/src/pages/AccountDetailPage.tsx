@@ -260,7 +260,7 @@ export function AccountDetailPage() {
       </Card>
       <AccountAgentBindingDialog account={account} open={bindingOpen} onOpenChange={setBindingOpen} />
 
-      <AccountPlaybookCard account={account} boundAgent={boundAgent} />
+      <AccountPlaybookCard account={account} />
 
       <AccountRulesCard account={account} />
 

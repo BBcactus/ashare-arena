@@ -9,16 +9,15 @@ import { useUpdateAccountPlaybook } from "@/lib/account-queries";
 import type { AccountDetail } from "@/lib/account-types";
 import { useStrategyPlaybooks } from "@/lib/strategy-queries";
 import { cn } from "@/lib/utils";
-import { effectiveAccountPlaybookId, filterAccountPlaybooks } from "@/components/portfolio/account-playbook";
-
-type AgentLike = { playbook_id?: number | null } | null | undefined;
+import {
+  filterAccountPlaybooks,
+  formatAccountPlaybook,
+} from "@/components/portfolio/account-playbook";
 
 export function AccountPlaybookCard({
   account,
-  boundAgent,
 }: {
   account: AccountDetail;
-  boundAgent: AgentLike;
 }) {
   const playbooksQuery = useStrategyPlaybooks();
   const update = useUpdateAccountPlaybook(account.account_id);
@@ -28,10 +27,12 @@ export function AccountPlaybookCard({
     () => filterAccountPlaybooks(allPlaybooks, allowed),
     [allowed, allPlaybooks],
   );
-  const effectiveId = effectiveAccountPlaybookId(account.playbook_id, boundAgent?.playbook_id);
-  const effective = allPlaybooks.find((item) => item.id === effectiveId);
-  const source = account.playbook_id != null ? "account" : "agent_fallback";
-  const hasSelection = account.playbook_id != null;
+  const playbook = formatAccountPlaybook(
+    account.playbook_key,
+    account.playbook_source,
+    allPlaybooks,
+  );
+  const hasSelection = account.playbook_source === "account";
 
   const save = async (value: string) => {
     if (!value) return;
@@ -60,12 +61,15 @@ export function AccountPlaybookCard({
       <CardContent className="space-y-3">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-sm font-medium">
-            {effective?.name ?? account.playbook_key ?? "未设置打法"}
+            {playbook.name}
           </span>
-          <Badge variant={source === "account" ? "default" : "outline"} className="text-[10px] font-normal">
-            {source === "account" ? "本账户设定" : "跟随 agent 主打法"}
-          </Badge>
+          {playbook.sourceLabel ? (
+            <Badge variant={account.playbook_source === "account" ? "default" : "outline"} className="text-[10px] font-normal">
+              {playbook.sourceLabel}
+            </Badge>
+          ) : null}
         </div>
+        {playbook.hint ? <p className="text-xs text-muted-foreground">{playbook.hint}</p> : null}
         {playbooksQuery.isLoading ? <TableSkeleton rows={1} /> : null}
         {playbooksQuery.isError ? (
           <ErrorState message={`读取可用打法失败：${(playbooksQuery.error as Error).message}`} onRetry={() => void playbooksQuery.refetch()} />
@@ -90,6 +94,9 @@ export function AccountPlaybookCard({
                   onChange={(event) => void save(event.target.value)}
                 >
                   <option value="">选择账户主打法</option>
+                  {hasSelection && account.playbook_key == null && account.playbook_id != null ? (
+                    <option value={String(account.playbook_id)} disabled>原打法已不可用</option>
+                  ) : null}
                   {playbooks.map((item) => (
                     <option key={item.id ?? item.key} value={item.id ?? ""} disabled={item.id == null}>
                       {item.name}（{item.key}）

@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { AgentBindingList } from "@/lib/account-types";
+import { formatAccountPlaybook } from "@/components/portfolio/account-playbook";
 import {
   outputCounts,
   outputSummary,
@@ -68,7 +69,6 @@ export function AgentOverview({
       <AccountsCard
         bindings={bindings}
         loading={bindingsLoading}
-        agentPlaybookId={agent.playbook_id}
         onOpenSettings={onOpenSettings}
       />
       <RecentCard agentId={agent.agent_id} onOpenAll={onOpenDynamic} />
@@ -188,12 +188,10 @@ function TodayCard({
 function AccountsCard({
   bindings,
   loading,
-  agentPlaybookId,
   onOpenSettings,
 }: {
   bindings: AgentBindingList | undefined;
   loading: boolean;
-  agentPlaybookId?: number | null;
   onOpenSettings: () => void;
 }) {
   const accounts = bindings?.items ?? [];
@@ -223,7 +221,14 @@ function AccountsCard({
           </p>
         ) : (
           <div className="space-y-1">
-            {accounts.map((row) => (
+            {accounts.map((row) => {
+                const playbook = formatAccountPlaybook(
+                  row.playbook_key,
+                  row.playbook_source,
+                  playbooksQuery.data?.fact?.items ?? [],
+                );
+                const playbookText = `${playbook.name}${playbook.sourceLabel ? `（${playbook.sourceLabel}）` : ""}`;
+                return (
               <Link
                 key={row.account_id}
                 to={`/me/accounts/${row.account_id}`}
@@ -241,16 +246,16 @@ function AccountsCard({
                 ) : null}
                 <span
                   className="max-w-32 truncate text-[10px] text-muted-foreground"
-                  title={playbooksQuery.data?.fact?.items.find((item) => item.id === (row.playbook_id ?? agentPlaybookId))?.name ?? "未设置打法"}
+                  title={playbook.hint ?? playbookText}
                 >
-                  {row.playbook_id != null ? "账户：" : "跟随："}
-                  {playbooksQuery.data?.fact?.items.find((item) => item.id === (row.playbook_id ?? agentPlaybookId))?.name ?? "未设置打法"}
+                  {playbookText}
                 </span>
                 <span className="shrink-0 tabular-nums text-muted-foreground">
                   ¥{formatAmount(row.equity ?? row.cash)}
                 </span>
               </Link>
-            ))}
+                );
+            })}
           </div>
         )}
 
