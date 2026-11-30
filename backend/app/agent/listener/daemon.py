@@ -75,6 +75,7 @@ from app.agent.listener.prompt import (
     wake_context,
 )
 from app.agent.listener.runner import (
+    DEFAULT_SOFT_TIMEOUT_SECONDS,
     PRESETS,
     CliPreset,
     claude_session_args,
@@ -270,6 +271,11 @@ class ListenerConfig:
     notes_path: Path | None = None
     poll_interval: float = POLL_INTERVAL_SECONDS
     run_timeout: float = 900.0
+    #: 非对话轮的软超时秒数（owner 2026-11-30）：到点不是硬杀，而是**请求本轮收尾
+    #: 并产出报告**（"本轮超时，已完成 X，未完成 Y"），正常写 `wake_done`。对话轮
+    #: （`origin=human`）不受影响。`0` = 关闭。软收尾失败（CLI 不响应）才回落
+    #: `run_timeout` 的既有硬超时路径。环境变量 `ARENA_NON_CHAT_SOFT_TIMEOUT`。
+    non_chat_soft_timeout: float = DEFAULT_SOFT_TIMEOUT_SECONDS
     use_sse: bool = True
     once: bool = False
     #: 自动更新开关：环境变量 `ARENA_NO_AUTO_UPDATE=1` 或 `--no-auto-update` 关掉。
@@ -1865,14 +1871,30 @@ class Listener:
             # `run_timeout_seconds`，缺省回落 `--run-timeout`。这里不再按 origin 分叉——
             # 之前的 240s 一刀切会让「平台给 900s/3600s」对对话轮失效。
             run_timeout = claim_timeout
+            # 软超时（owner 2026-11-30）：非对话轮（行情批 / 定时批 / 规则轮）到点先请求
+            # 收尾并产出报告，不是硬杀——一个卡住的长轮会把单轮串行的队列饿死，人类消息
+            # 只能干等。对话轮（origin=human）不受影响。软超时必须严格小于硬超时才先触发，
+            # 配反了就关掉并说明（别让它静默失效）。
+            soft_timeout: float | None = None
+            if not ctx.origin.startswith("human"):
+                soft_timeout = self.config.non_chat_soft_timeout or None
+                if soft_timeout is not None and soft_timeout >= run_timeout:
+                    logger.warning(
+                        "非对话轮软超时 %.0fs >= 硬超时 %.0fs，已关掉软超时：session=%s",
+                        soft_timeout,
+                        run_timeout,
+                        session_id,
+                    )
+                    soft_timeout = None
             logger.info(
                 "turn.timeout session=%s origin=%s run_timeout=%.0fs source=%s "
-                "resume_budget=%d",
+                "resume_budget=%d soft_timeout=%s",
                 session_id,
                 ctx.origin,
                 run_timeout,
                 claim_source,
                 resume_budget,
+                f"{soft_timeout:.0f}s" if soft_timeout is not None else "off",
             )
             # 一轮任务交给传输边界：CLI / ACP / 以后的长连接机器人同一个入口。
             # daemon 只准备输入（prompt/命令/预算/会话号）并接收事件，不判断走哪个实现。
@@ -1892,6 +1914,7 @@ class Listener:
                 cwd=agent_dir,
                 env=env,
                 timeout=run_timeout,
+                soft_timeout=soft_timeout,
                 token_limit=run_token_limit,
                 session_id=acp_session_id or session_id,
                 # 本轮续用的客户端会话号：ACP 交给 `session/load`，CLI 交给 `--resume`。
@@ -1943,7 +1966,9 @@ class Listener:
                 outcome = "completed" if result.ok else "failed"
                 if result.cancelled:
                     outcome = "cancelled"
-                elif result.timed_out:
+                elif result.timed_out or result.soft_timed_out:
+                    # 软收尾成功也记 timeout：投递层的 outcome 只有这几档，
+                    # 软/硬的分界由 run_record 的 summary（"软超时 …"）和日志承载。
                     outcome = "timeout"
                 elif result.token_cutoff:
                     outcome = "token_cutoff"
@@ -2069,6 +2094,20 @@ class Listener:
                 continue
             break
 
+        # 软超时（非对话轮）：到点请求收尾而不是硬杀。日志一条带 run_id / 已跑秒数 /
+        # 收尾是否成功，排障时一眼区分「软收尾」与上面的「硬超时」。
+        if result.soft_timed_out:
+            logger.warning(
+                "turn.soft_timeout 收尾 session=%s run=%s origin=%s elapsed=%.1fs "
+                "soft=%.0fs wrapup=%s",
+                session_id,
+                run_id,
+                ctx.origin,
+                result.duration_s,
+                soft_timeout or 0.0,
+                "失败→硬杀" if result.soft_wrapup_failed else "成功",
+            )
+
         # 超时且这一轮不会再续：和上面的「续跑」成对，日志能直接看出是续跑还是终止，
         # 以及本轮用的超时值/来源（排障不用再翻认领回执）
         if result.timed_out and not result.cancelled:
@@ -2155,7 +2194,8 @@ class Listener:
             await self.client.set_cli_session(session_reuse.session_key(cli), "")
         # 「跑到档位上限被中止」= partial：对话轮同样适用（owner 2026-11-30）——
         # 已产出的内容要按 partial 落库，不能整段丢弃，也不能笼统记成 failed。
-        timed_out_partial = result.timed_out and not result.cancelled
+        # 非对话轮软收尾（到点主动请求退出）也是 partial：产出了多少算多少。
+        timed_out_partial = (result.timed_out or result.soft_timed_out) and not result.cancelled
         # 进程被要求停止也一样：已产出的内容按 partial 落库、回执记 partial
         # （断点不写——这一轮已经收尾，不会再续跑）。
         partial = timed_out_partial or stop_requested
@@ -2255,11 +2295,13 @@ class Listener:
                     duration_s=round(result.duration_s, 1),
                     timing=timing,
                 )
-            elif result.timed_out:
+            elif result.timed_out or (result.soft_timed_out and not result.soft_wrapup_failed):
                 # 超时不能再用 error 把已产出的内容整段丢掉（owner 2026-11-30）：只要这一轮
                 # 吐过正文，就按 `done` + partial 落库——服务端照常物化气泡（meta 带
                 # `partial`/`timed_out` 标记），刷新/换端还能看到已经跑出来的部分。
                 # 一条正文都没有（真挂住）才落 error 报超时，前端给重试。
+                # 非对话轮软收尾（到点主动请求退出、进程正常退出）走同一套：对用户而言
+                # 仍是「超时被收尾」，已产出正文同样要按 partial 落库。
                 extra = {
                     "exit_code": result.exit_code,
                     "timed_out": True,
@@ -2278,8 +2320,13 @@ class Listener:
                     await writer.done(text, **extra)
                 else:
                     # 续过跑就说明是「跑不完」而不是「卡死」，如实写出来
+                    label = (
+                        f"本轮软超时（{soft_timeout or 0:.0f}s 无产出）"
+                        if result.soft_timed_out
+                        else f"CLI 超时（{run_timeout:.0f}s 无输出）"
+                    )
                     await writer.error(
-                        f"CLI 超时（{run_timeout:.0f}s 无输出），已中止本轮"
+                        f"{label}，已中止本轮"
                         + (f"（已续跑 {resumes_used} 次）" if resumes_used else ""),
                         **extra,
                     )
@@ -2430,7 +2477,14 @@ class Listener:
         else:
             outcome = DEFAULT_OUTCOME if (result.ok and not failed_output) else "blocked"
         summary = result.summary()
-        if timed_out_partial:
+        if result.soft_timed_out and not result.soft_wrapup_failed:
+            # 软收尾成功（非对话轮到点主动请求退出）：按 partial 落库，说清「完成到哪、
+            # 还能接着跑」——不是整轮失败，也不假装跑完了。
+            summary = (
+                f"本轮软超时（{soft_timeout or 0:.0f}s），已按 partial 收尾："
+                f"已完成的部分已落库，未完成的可续跑（本轮续跑 {resumes_used} 次）：{summary}"
+            )
+        elif timed_out_partial:
             summary = (
                 f"跑到 {run_timeout:.0f}s 超时，已停止（断点已存，续跑 {resumes_used} 次）：{summary}"
             )

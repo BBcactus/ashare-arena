@@ -20,7 +20,7 @@ import signal
 from pathlib import Path
 
 from app.agent.listener.daemon import Listener, ListenerConfig
-from app.agent.listener.runner import PRESETS
+from app.agent.listener.runner import DEFAULT_SOFT_TIMEOUT_SECONDS, PRESETS
 from app.agent.listener.skill_sync import DEFAULT_INTERVAL_HOURS
 from app.shared.kernel.agent_naming import canonical_agent_id
 
@@ -113,6 +113,17 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig | list[ListenerC
         ),
     )
     parser.add_argument(
+        "--non-chat-soft-timeout",
+        type=float,
+        default=None,
+        help=(
+            "非对话轮（行情批 / 定时批 / 规则轮）软超时秒数：到点先请求本轮收尾并产出"
+            "报告，不硬杀；CLI 不响应才回落 --run-timeout 的硬超时。对话轮不受影响。"
+            f"默认 {DEFAULT_SOFT_TIMEOUT_SECONDS:.0f}s，0 = 关闭；"
+            "不填读 ARENA_NON_CHAT_SOFT_TIMEOUT"
+        ),
+    )
+    parser.add_argument(
         "--max-concurrent-runs",
         type=int,
         default=None,
@@ -186,6 +197,7 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig | list[ListenerC
         notes_path=Path(args.notes).expanduser() if args.notes else None,
         poll_interval=args.poll_interval,
         run_timeout=args.run_timeout,
+        non_chat_soft_timeout=_non_chat_soft_timeout(args),
         use_sse=not args.no_sse,
         once=args.once,
         auto_update=_auto_update_enabled(args),
@@ -196,6 +208,23 @@ def parse_args(argv: list[str] | None = None) -> ListenerConfig | list[ListenerC
         skills_dir=skills_dir,
         max_concurrent_runs=max_concurrent_runs,
     )
+
+
+def _non_chat_soft_timeout(args: argparse.Namespace) -> float:
+    """参数 > `ARENA_NON_CHAT_SOFT_TIMEOUT` > 默认 300s。负数按 0（关闭）处理。
+
+    软超时只作用于非对话轮（`origin != human`），到点请求本轮收尾并产出报告，不硬杀；
+    CLI 不响应才回落 `--run-timeout` 的硬超时。0 = 关闭。
+    """
+    raw = args.non_chat_soft_timeout
+    if raw is None:
+        raw = os.environ.get(
+            "ARENA_NON_CHAT_SOFT_TIMEOUT", str(DEFAULT_SOFT_TIMEOUT_SECONDS)
+        )
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError) as exc:
+        raise SystemExit(f"non_chat_soft_timeout 不是数字：{raw!r}") from exc
 
 
 def _max_concurrent_runs(args: argparse.Namespace) -> int:
@@ -255,6 +284,7 @@ def _multi_configs(
             notes_path=Path(args.notes).expanduser() if args.notes else None,
             poll_interval=args.poll_interval,
             run_timeout=args.run_timeout,
+            non_chat_soft_timeout=_non_chat_soft_timeout(args),
             use_sse=not args.no_sse,
             once=args.once,
             auto_update=_auto_update_enabled(args),

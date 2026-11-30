@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, func, or_, select, text, update
+from sqlalchemy import Select, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -92,6 +92,32 @@ def _wake_id_of(session_id: str) -> int | None:
         return int(session_id[len(_WAKE_SESSION_PREFIX) :])
     except ValueError:
         return None
+
+
+def _turn_count_stmt(
+    *, agent_id: UUID, room_id: int | None, before_run_id: int
+) -> Select:
+    """当前对话里、本轮 run 之前已经开了几轮（`run_record` 一行 = 一轮）。
+
+    计数域跟着 run 的 `room_id` 走：群聊轮只数同一房间，DM / 自主轮数
+    `room_id IS NULL`（人工指令与平台主动唤醒都落在 DM 这一条对话里）。
+    失败 / 超时的轮同样有一行——用户在对话里看得到那一轮，所以照算。
+
+    索引用法：`ix_run_record_agent_started (agent_id, started_at)`（群聊也走
+    `ix_run_record_room_started (room_id, started_at)`）先把范围收窄到一个 agent /
+    房间；`id < :before_run_id` 与 `room_id` 在已收窄的行内过滤，不做全表聚合。
+    """
+    stmt = (
+        select(func.count())
+        .select_from(RunRecord)
+        .where(
+            RunRecord.agent_id == agent_id,
+            RunRecord.id < before_run_id,
+        )
+    )
+    if room_id is None:
+        return stmt.where(RunRecord.room_id.is_(None))
+    return stmt.where(RunRecord.room_id == room_id)
 
 
 def _desk(row: DeskRow) -> Desk:
@@ -1065,6 +1091,15 @@ class SqlAgentRepository:
         ).scalar_one_or_none()
         if run is None:
             return None
+        # 轮次序号：同一对话里、本轮 run 之前已有的 run 行数 + 1。用 `count(*)` 而不是
+        # 把历史 run 拉回 Python 再数——前端高频轮询，只带回一个整数。
+        previous_turns = (
+            await self.session.execute(
+                _turn_count_stmt(
+                    agent_id=agent_id, room_id=run.room_id, before_run_id=run.id
+                )
+            )
+        ).scalar_one()
         # 人工指令的 batch 写在唤醒事件载荷里（发布时生成的 turn-{cmid}），优先用它；
         # 规则唤醒载荷没有 batch，按 run 主键派生，与 `/wakes/claim` 回执同一口径。
         payload: dict | None = None
@@ -1082,6 +1117,7 @@ class SqlAgentRepository:
             session_id=run.session_id,
             origin=run.origin,
             started_at=run.started_at,
+            turn_index=int(previous_turns) + 1,
         )
 
     async def latest_chat_messages(

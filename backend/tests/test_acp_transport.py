@@ -756,3 +756,61 @@ async def test_run_acp_streaming_protocol_error_when_session_new_fails(tmp_path:
 
 async def _append(bucket: list, value) -> None:
     bucket.append(value)
+
+
+_SOFT_TIMEOUT_ADAPTER = r'''
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+session = {}
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {"mcpCapabilities": {"http": True, "sse": True}},
+        }})
+    elif method == "session/new":
+        session["id"] = "sess-soft"
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "sess-soft"}})
+    elif method == "session/prompt":
+        # 故意不回包：等软超时发来的 session/cancel
+        session["prompt_id"] = msg["id"]
+    elif method == "session/cancel":
+        # 软收尾成功：正常回一个 stopReason=cancelled 的响应，然后退出
+        send({"jsonrpc": "2.0", "id": session["prompt_id"], "result": {
+            "stopReason": "cancelled",
+            "usage": {"inputTokens": 5, "outputTokens": 5, "totalTokens": 10},
+        }})
+        break
+'''
+
+
+async def test_acp_soft_timeout_wraps_up_via_session_cancel(tmp_path: Path) -> None:
+    """非对话轮软超时：走 `session/cancel` 先礼后兵，软收尾成功不硬杀、不记 cancelled。"""
+    script = tmp_path / "fake_acp_soft.py"
+    script.write_text(_SOFT_TIMEOUT_ADAPTER, encoding="utf-8")
+
+    result = await run_acp_streaming(
+        cli="claude",
+        command=(sys.executable, str(script)),
+        prompt="跑一个长行情批",
+        cwd=tmp_path,
+        session_id="wake:soft",
+        timeout=30,
+        soft_timeout=0.5,
+    )
+
+    assert result.soft_timed_out is True
+    assert result.soft_wrapup_failed is False
+    assert result.timed_out is False  # 软收尾成功：没走硬杀
+    assert result.cancelled is False  # 软收尾发出的 cancel 不算用户中断
+    assert result.ok is False
+    assert result.duration_s < 20  # 0.5s 软超时，不能等满 30s 硬超时

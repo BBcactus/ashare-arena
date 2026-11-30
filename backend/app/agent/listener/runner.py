@@ -49,6 +49,14 @@ CANCEL_POLL_SECONDS = 1.0
 # 对话轮不另设超时：与唤醒轮同源（平台按角色下发 `run_timeout_seconds`，缺省回落
 # `--run-timeout`）。此前这里有一条 `ARENA_CHAT_RUN_TIMEOUT` 的 240s 一刀切，导致
 # 平台给 900s/3600s 的档位对对话轮无效，长任务跑到 240s 被掐。（owner 2026-11-30）
+#: 非对话轮（行情批 / 定时批 / 规则轮）的软超时默认秒数（owner 2026-11-30）：到点不是
+#: 硬杀，而是**请求本轮收尾并产出报告**（"本轮超时，已完成 X，未完成 Y"），正常写
+#: `wake_done`。对话轮（`origin=human`）不受影响——人发起的轮次该跑多久跑多久。
+#: 配置入口 `ListenerConfig.non_chat_soft_timeout`（env `ARENA_NON_CHAT_SOFT_TIMEOUT`）。
+DEFAULT_SOFT_TIMEOUT_SECONDS = 300.0
+#: 软超时请求收尾后，给 CLI 自行退出的宽限；超过仍不退出才回落既有硬杀路径
+#: （`_kill_tree`）。10s 够 claude flush 完已产出的正文。
+SOFT_WRAPUP_GRACE_SECONDS = 10.0
 
 #: 解析器类型：raw = 原样透传（逐行文本），claude = stream-json（含 partial messages），
 #: codex = `codex exec --json` 的 JSONL 事件流
@@ -250,10 +258,21 @@ class RunResult:
     session_reused: bool = False
     #: 传输层内部的错误分类（auth / rate_limit / timeout / crash / protocol），供事件 code
     error_code: str = ""
+    #: 本轮被**软超时**请求收尾（非对话轮到点主动请求退出，产出按 partial 落库）。
+    #: 与 `timed_out`（硬超时，直接杀）区分：软收尾成功时进程是正常退出的。
+    soft_timed_out: bool = False
+    #: 软收尾请求后 CLI 未在宽限内退出，已回落硬杀（既有硬超时路径）；此时
+    #: `timed_out=True`，本字段只用于日志/排障区分「先礼后兵」失败。
+    soft_wrapup_failed: bool = False
 
     @property
     def ok(self) -> bool:
-        return self.exit_code == 0 and not self.timed_out and not self.cancelled
+        return (
+            self.exit_code == 0
+            and not self.timed_out
+            and not self.cancelled
+            and not self.soft_timed_out
+        )
 
     def summary(self, limit: int = 400) -> str:
         """给 wake.done 的一句话产出摘要（stdout 尾巴优先）。"""
@@ -365,6 +384,7 @@ async def run_cli_streaming(
     cancel_check: Callable[[], Awaitable[bool]] | None = None,
     token_limit: int | None = None,
     on_usage: Callable[[TokenUsage], Awaitable[None]] | None = None,
+    soft_timeout: float | None = None,
 ) -> RunResult:
     """同 `run_cli`，但逐行把 stdout 解析成增量/进度交给回调。
 
@@ -379,6 +399,10 @@ async def run_cli_streaming(
       （只认 CLI 自报的 usage，拿不到 usage 的 CLI 这里不会误杀）；
     - `on_usage`：累计用量每次变大时回调一次（item 111 / S3 心跳进度用）：
       一轮跑 20 分钟的研究在收尾前也要能被看见烧了多少，不能只在 `wake.done` 报；
+    - `soft_timeout`：非对话轮的软超时秒数（`None` = 不启用）。到点先请求 CLI 收尾
+      （`terminate`）并给 `SOFT_WRAPUP_GRACE_SECONDS` 宽限；CLI 不响应才回落硬杀
+      （`_kill_tree`），此时 `soft_wrapup_failed=True` 且 `timed_out=True`。软收尾成功
+      时进程正常退出，`soft_timed_out=True`、`timed_out=False`——两者别混；
     - stderr 边跑边排空（否则 verbose 输出会把管道写满卡死进程），逐行转进度。
     """
     started = time.monotonic()
@@ -388,6 +412,8 @@ async def run_cli_streaming(
     stderr_chunks: list[str] = []
     first_output_s: float | None = None
     cancelled = False
+    soft_timed_out = False
+    soft_wrapup_failed = False
     token_cutoff = False
     reported_tokens = 0
     parser = StreamParser(preset.parser)
@@ -488,6 +514,53 @@ async def run_cli_streaming(
             return
 
     watcher = asyncio.create_task(watch_cancel()) if cancel_check is not None else None
+
+    async def watch_soft_timeout() -> None:
+        """非对话轮到点先礼后兵：请求收尾 → 宽限 → 不响应才硬杀。
+
+        只有 `soft_timeout` 非空时才建任务。到点时进程若已自己退出，这不是软超时，
+        直接返回（避免把正常收尾误标成超时）。
+        """
+        nonlocal soft_timed_out, soft_wrapup_failed
+        assert soft_timeout is not None
+        await asyncio.sleep(soft_timeout)
+        if process.returncode is not None:
+            return
+        # 先礼：请求 CLI 自行退出，给已产出的内容 flush 的机会（POSIX=SIGTERM，
+        # Windows=TerminateProcess）。不 kill 进程树——子进程若还握着管道，
+        # 宽限到点再回落硬杀。
+        try:
+            process.terminate()
+        except (ProcessLookupError, OSError):
+            # 到点这一刻进程已自己退出：这是正常收尾，不是软超时。
+            return
+        soft_timed_out = True
+        logger.warning(
+            "turn.soft_timeout session=%s soft=%.0fs elapsed=%.1fs hard=%.0fs："
+            "到点请求收尾（非对话轮，先礼后兵）",
+            parser.session_id or "-",
+            soft_timeout,
+            time.monotonic() - started,
+            timeout,
+        )
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(process.wait()), timeout=SOFT_WRAPUP_GRACE_SECONDS
+            )
+        except TimeoutError:
+            # 软收尾失败：CLI 不响应，回落既有硬超时路径（kill 整棵进程树）。
+            # 这条路径与 `except TimeoutError` 汇合到同一套记账：timed_out=True。
+            soft_wrapup_failed = True
+            logger.warning(
+                "turn.soft_timeout 收尾失败（CLI %.0fs 内未退出），回落硬杀 session=%s",
+                SOFT_WRAPUP_GRACE_SECONDS,
+                parser.session_id or "-",
+            )
+            await _kill_tree(process)
+
+    soft_watcher = (
+        asyncio.create_task(watch_soft_timeout()) if soft_timeout is not None else None
+    )
     try:
         assert process.stdin is not None
         process.stdin.write(prompt.encode("utf-8"))
@@ -496,7 +569,9 @@ async def run_cli_streaming(
         await asyncio.wait_for(
             asyncio.gather(pump_stdout(), pump_stderr(), process.wait()), timeout=timeout
         )
-        timed_out = False
+        # 软收尾成功时进程是被 terminate 掉的（returncode 非 0），但这不是硬超时；
+        # 只有宽限内没退出（已回落 _kill_tree）才记成硬超时。
+        timed_out = soft_wrapup_failed
     except asyncio.CancelledError:
         # 上层任务被取消（Ctrl+C / 关闭控制台 / listener 退出）：子进程必须一起收掉。
         # 只取消协程的话 CLI 还活着，它继承的管道不会关，pump 读不到 EOF——这一轮会
@@ -515,6 +590,10 @@ async def run_cli_streaming(
     finally:
         if watcher is not None:
             watcher.cancel()
+        if soft_watcher is not None:
+            soft_watcher.cancel()
+            # 等它把 soft_timed_out / soft_wrapup_failed 写稳再读；进程此时已退出
+            await asyncio.gather(soft_watcher, return_exceptions=True)
     # 收尾：把还压在公告过滤器里的候选段落倒出来（真公告丢掉、普通文本放行）
     await emit(parser.flush())
     return RunResult(
@@ -524,6 +603,8 @@ async def run_cli_streaming(
         stderr="".join(stderr_chunks),
         duration_s=time.monotonic() - started,
         timed_out=timed_out,
+        soft_timed_out=soft_timed_out,
+        soft_wrapup_failed=soft_wrapup_failed,
         first_output_s=first_output_s,
         session_id=parser.session_id,
         usage=dict(parser.usage),

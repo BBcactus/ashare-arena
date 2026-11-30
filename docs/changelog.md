@@ -20,6 +20,25 @@ code_anchor: []
 - 代码落点：`index_catalog.py` 新增 `MarketSession` / `_SESSION_SPECS` / `_DEFAULT_SESSION` / `CONTINUOUS_OPEN_BIAS` / `session_spec()` / `is_session_open()` / `session_trade_date()` 与 `IndexDef.session`（未知会话名抛 `InvalidArgument`）；`get_indexes.py` 的 `_needs_live` 按会话分叉、`_apply_quote(defn, item, quote, now)` 加两道采信闸、新增 `_is_newer_than_bar()` / `_parse_moment()`，gap/evidence 文案改成「按各市场自己的交易时段叠加东财实时报价」。
 - 用例：新增 `backend/tests/test_index_live_overseas.py`（15 passed）——港股盘中 live / 收盘后日线、美股北京 23:00 live（`trade_date` 为纽约 11-30）、北京 08:00 回落上一交易日、北京周二 03:00 仍是纽约周一、夏令北京 22:00 live、`f124` 比日线旧 / 正好等于日线收盘 / 周末停更报价都不标 live（但仍会问一次上游）、期货周六凌晨 live 且周日晚上不打上游、日股午休不打上游、上游失败回落日线、`f124` 缺失的退化行为、路由对 `hk` 也返回 `source`/`as_of`；`test_index_live.py` 的 `_quote` 补 `as_of` / `change_pct` 参数以便复用。
 - 文档：`docs/design/market-indexes.md` 新增 §4.2.1（判定顺序 / 会话表 / 跨日 / `f124` 缺失的退化行为）并改写 §4.2 的 want-list 口径；`docs/api-reference.md` 的 `/market/indexes` 行同步。
+### ✅ 已落地：对话流式气泡补「第 N 轮」（2026-11-30）
+
+- 背景：`eee51c9` 已给 `/chat/active-turn` 的 fact 补上 `turn_index`（1 起算，失败/超时轮也占号），但前端上一片只能显示「agent 正在处理（已跑 X）」，用户看不出这是本对话的第几轮。
+- 改法：`frontend/src/lib/chat-turn-status.ts` 新增 `turnOrdinal`——`turn_index` 为正整数时把「第 N 轮」拼进已认领状态行，轮次与耗时按「，」拼在全角括号内（「agent 正在处理（第 3 轮，已跑 12 秒）」）；静默满 60 秒的「无新输出，可能卡住」与「正在中断…」共用同一 label，同样带轮次。`turn_index` 缺失、`null`、0 / 负数 / 小数时整段退化为不带轮次，不会出现「第 undefined 轮」；时长仍走 `lib/time.ts` 的 `formatDurationSeconds`。
+- 用例：`frontend/src/lib/chat-turn-status.test.ts` 覆盖 `turn_index=1`、`7`、缺字段、非正整数四档，以及静默 60 秒与用户中断两支；`frontend/src/lib/chat-turn-status-render.test.ts` 用真实 `StreamingBubble` SSR 断言渲染出「第 7 轮」，缺字段时整段不含「第」。
+- 验证（真实退出码）：`npm ci` EXIT=0；`npm run typecheck`、`npm run lint`、`npm run lint:ui`、`npm run build`、`npm test` 均 EXIT=0（255 passed / 0 failed）；`python scripts/check_docs.py` 0 error 0 warning，EXIT=0。
+- 文档：`docs/chat-ui.md` §7「轮次序号」行补前端文案格式与「缺失/非法值退化」口径。
+
+### ✅ 已落地：`/chat/active-turn` 补轮次序号（item 316，2026-11-30）
+
+- 背景：上一片前端改造让流式气泡按「是否命中 `/chat/active-turn` 同 batch」显示未认领 / 处理中（已跑 Xs）/ 静默 60s 可能卡住，但接口没有轮次序号，只能显示耗时，无法显示「第 N 轮」。
+- 字段：`ActiveTurn.turn_index`（`backend/app/agent/domain/models.py`），语义是「该 agent 在**当前对话**里的第几轮」，1 起算；`GET /api/v1/chat/active-turn` 的 `data.fact` 原样透出，没有在跑的轮时为 `null`（`batch_id` 等其余字段口径不变）。
+- 口径：同一 `agent_id`、同一对话内**本轮 run 之前已有的 `run_record` 行数 + 1**（`id < 当前 run.id`）。对话按 run 的 `room_id` 分域：DM / 自主唤醒数 `room_id IS NULL`，群聊轮数同一 `room_id`。失败 / 超时（含被用户中断）的轮同样有一行 run，**照算一轮**——用户看得到那一轮，序号不倒退、不跳号。
+- SQL：`_turn_count_stmt` 一条 `select count(*)`（`backend/app/agent/infrastructure/sql_repository.py`），`agent_id =` 走 `ix_run_record_agent_started`、群聊走 `ix_run_record_room_started` 先把范围收窄到一个 agent / 房间，`id <` 与 `room_id` 在行内过滤；不拉历史 run 回 Python、不扫全表（前端高频轮询）。
+- 用例：`backend/tests/test_active_turn.py` 锁用例透出与 SQL 形状（DM 有 `room_id IS NULL`、群聊只有 `room_id =`）；`backend/tests/test_active_turn_index_db.py` 真库覆盖第一轮=1、完成+失败+超时后=5、群聊按房间计数、无在跑轮时 `turn_index=null`。
+- 验证（真实退出码）：`ruff check app tests` / `ruff check scripts` 0；一次性 WSL PG16 库 `ashare_arena_test_turnidx`（owner `ashare_arena_app`）`alembic upgrade head` 后全量 `pytest -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1 ARENA_DISPOSABLE_TEST_DB=1`）→ **3861 passed, 36 skipped**，EXIT=0；`python scripts/check_docs.py` 0 error 0 warning；`python -m scripts.check_changelog_monotonic` EXIT=0；前端 `npm run typecheck` EXIT=0（只加类型字段，未改 UI）。
+- 文档：`docs/api-reference.md` 的 `/chat/active-turn` 行、`docs/chat-ui.md` §7「轮次序号」行。
+- 缺口：前端气泡还没把 `turn_index` 画进「第 N 轮」文案（本片只补后端与类型），留给前端下一片。
+
 ### ✅ 已落地：人类消息高优旁路（`human.directive` 不再被行情批饿住，2026-11-30）
 
 - 问题：人在前端发消息后常「等待 agent 认领」好几分钟，排在后面的行情/定时批先跑完。人发消息的时延直接等于当前 run 的剩余墙钟时间。
@@ -32,6 +51,18 @@ code_anchor: []
 - 验证（真实退出码）：`ruff check app tests` → 0；`ruff check scripts` → 0；一次性 WSL PG16 库 `ashare_arena_test`（`initdb -A trust`，端口 55441）`alembic upgrade head` 后 `pytest -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1 ARENA_DISPOSABLE_TEST_DB=1`）→ 见下方门禁记录；`alembic check` → EXIT=0（无新迁移）；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → EXIT=0。
 - 文档：`docs/agent-wake-flow.md` §1.2/§1.3（通知/并发/忙碌时/入队优先级）、`docs/event-catalog.md`（去重与级别）、`docs/event-subscription-flow.md`（`priority` 行）、`docs/data-model.md`（`wake_queue.priority` / `wake_policy.priority` 两列语义分开写）、`docs/design/agent-concurrency.md`（方向 B 已落地与遗留风险）。
 - 剩余风险：① 后台唤醒可能被连续的人类消息饿死（没有防饿死配额）；② 单轮 run 的最坏等待仍等于一轮 run 的墙钟时长（`run_timeout_seconds`）；③ 「入队即唤醒」是进程内信号，多进程部署退化为 2 秒轮询（与改造前等价）；④ 人类消息仍串行在同一个 listener 上，真并发需阶段 2。
+
+### ✅ 已落地：非对话轮软超时 300s（先礼后兵，2026-11-30）
+
+- 问题：PR #144 把「对话轮 240s 硬超时」拆掉、统一成平台 `run_timeout_seconds` 后，**非对话轮（行情批 / 定时批 / 规则轮）没有任何上限**——一个卡住的长轮会把单轮串行的队列饿死，人类消息只能干等。硬超时（6h 档）是「防丢收尾」的兜底，不是「防饿死」。
+- 软超时（`runner.py`）：新增 `DEFAULT_SOFT_TIMEOUT_SECONDS=300.0` 与 `SOFT_WRAPUP_GRACE_SECONDS=10.0`；`run_cli_streaming` / `run_acp_streaming` 各加一个 `soft_timeout` 参数和一个 `watch_soft_timeout` 协程。到点**先礼**（CLI `terminate()` / ACP `notify("session/cancel")`）、给 10s 宽限；**软成功** → `RunResult(soft_timed_out=True, timed_out=False)`（进程正常退出，`ok=False`）；**软收尾失败**（10s 内不响应）→ `soft_wrapup_failed=True` 且 `timed_out=True`，**回落既有硬超时路径**（`_kill_tree` 整棵进程树 + 断点续跑 + partial），不叠第二套逻辑。
+- 软/硬分界（`daemon.py`）：`_run_session` 里 `origin` 以 `human` 开头的轮次 `soft_timeout=None`（对话轮不受影响）；非对话轮取 `ListenerConfig.non_chat_soft_timeout`，且**必须严格小于硬超时**，配反了就关掉并 warning（别静默失效）。`TurnRequest` / `CliTransport` / `AcpTransport` 透传 `soft_timeout`。软收尾成功 → `outcome=partial`、摘要「本轮软超时（300s）…已完成的部分已落库，未完成的可续跑」、**不续跑**；软收尾失败 → 走原来的「跑到 <run_timeout>s 超时」硬超时文案 + 续跑。
+- 可观测：软超时打一行 `turn.soft_timeout 收尾 session=… run=… origin=… elapsed=…s soft=…s wrapup=成功|失败→硬杀`；硬超时仍是 `CLI 超时（…）：…终止，不再续跑`。投递审计（`/wakes/delivery`）的 `outcome` 只有 `completed/failed/timeout/cancelled/token_cutoff` 几档，软/硬都记 `timeout`（避免改服务端 `Literal`），细分靠上面的日志与 `run_record.summary`。
+- 配置：`--non-chat-soft-timeout`（`__main__.py`）> `ARENA_NON_CHAT_SOFT_TIMEOUT` > 默认 300；`0` = 关闭；负数按 0；非数字 `SystemExit`。
+- 用例：`tests/test_listener.py` 三条（非 chat 轮软超时 → 收尾 + `partial`；human 轮不带软超时、正常 `acted`；软收尾失败回落硬超时 → `partial` + 硬超时文案）+ `tests/test_listener_run_profile.py` 一条（writer 路径：软收尾成功的正文按 `done(partial=True, timed_out=True, checkpoint=True)` 落库，**不能**掉进 `error` 分支被整段丢弃）+ `tests/test_listener_usage.py` 一条真进程（1s 软超时、30s 硬超时，1.16s 收尾，`soft_timed_out=True` / `timed_out=False`）+ `tests/test_acp_transport.py` 一条真 ACP fake adapter（`session/cancel` 收尾，`cancelled=False`）。`test_listener.py` / `test_prompt_rebuild_key.py` 的 12 个显式 fake 签名补 `soft_timeout=None`。
+- 验证（真实退出码）：`ruff check app tests` → EXIT=0；`ruff check scripts` → EXIT=0；一次性 WSL PG16（`ashare_arena_uuid_v1`，`alembic current` 已在 head `20261253_index_catalog_seed`）全量 `pytest tests -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1 ARENA_DISPOSABLE_TEST_DB=1`）→ **3895 passed, 3 skipped，EXIT=0**；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → EXIT=0。
+- 剩余风险：软超时依赖 CLI 响应 `terminate`（POSIX=SIGTERM / Windows=TerminateProcess）；若 CLI 忽略 SIGTERM 且 10s 内不退，会多等 10s 再硬杀（可接受的「先礼后兵」代价）。ACP 软收尾走 `session/cancel`，adapter 不回包时同样 10s 后硬杀。首轮全量 pytest 曾出现 `test_agent_delete_db.py::test_delete_blocked_by_position[bound]` 一次 FK residue 失败（共享库残留，单跑与次轮全量均通过），与本改动无关。
+
 ### ✅ 已落地：listener 被停止/超时时不丢回复（partial 落库 + 重启窗口语义，2026-11-30）
 
 - 现象：11-30 10:13 两条人类对话轮开跑后 listener 被重启，消息侧既没有回复也没有 partial 徽标；PR #149 的前端 partial marker 是好的，缺的是后端「被停止」路径根本不落终态。
@@ -62,6 +93,8 @@ code_anchor: []
 - 验证（真实退出码）：`ruff check app tests` → 0；`pytest tests/test_agent_subscription.py tests/test_web_gate_db.py tests/test_subscription_delivery_history.py -q` → **54 passed, EXIT=0**（复用 `backend/.env` 指向的库，未另起一次性库）；前端 `npm ci` / `npm run typecheck` / `npm run lint` / `npm run lint:ui` / `npm run build` / `npm test` → **全部 EXIT=0**，`npm test` **249 passed / 0 failed**（新增 18 条）；`python scripts/check_docs.py` → 0 error 0 warning，EXIT=0；`python -m scripts.check_changelog_monotonic` → EXIT=0。
 - 文档：`docs/api-reference.md` 的 `PATCH .../subscription/budget` 行改写为部分更新口径、`GET /my/agents/{id}` 行补 `allow_web`。
 - 剩余风险：`npm test` 里「保存」断言的是 mutation 层发出的请求（仓库没有 DOM 测试基建，SSR 里点不动输入框），未做浏览器里逐字段点选验证；`quiet_hours` 两个整点相等时后端按「不静默」处理，前端没有额外提示，用户填 `[8, 8]` 会以为静默了其实没有；`allow_web` 只验到接口层（真库用例覆盖 false/true 两种取值），未在跑起来的前端页面里肉眼确认过徽章。
+
+### ✅ 已落地：对话流式气泡按认领事实显示三态（2026-11-30）
 
 ### ✅ 已落地：行情页指数盘中实时叠加（`/market/indexes` 实时层，2026-11-30）
 
