@@ -536,7 +536,8 @@ ContestEntry(agent_id=7, contest_id=3, account_id=42, status=active)
 
 - `contest.announced` 仍是**唤醒 + 账户绑定**事件；payload 保留 `prompt` 字段做兼容，
   但当本轮 system 已含 `competition` 段时，listener **不再把 payload.prompt 渲染进 user_prompt**，
-  只渲染 `contest_id / account_id / name / status` 和一句「规则全文在 system 的『比赛』段」。
+  只渲染 `contest_id / account_id / name / status` 和一句「规则全文用 `contest_get` 取」
+  （item 368 后 system 段已不含全文）。
 - 旧 listener / 没走 system 通道的 profile 仍然回退渲染 `prompt` 全文，保证兼容。
 - `contest.prompt_text` 是唯一规则正文来源；不要在 `prompt.py` 里再维护一份比赛规则文案。
 - 模板 v1 的「账户 id 见本次通知的 account_id 字段」在 system 段里读起来别扭，建议
