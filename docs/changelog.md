@@ -11,6 +11,24 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：比赛提示词可编辑 + 按赛期时长的预设模板（item 358-A，2026-11-30 报）
+
+- 背景：`render_contest_prompt()` 只在**建赛时**渲染一次，把结果快照进 `contest.prompt_text/prompt_version`，之后没有任何编辑入口。于是「单日赛要今天就是全部赛程、季度赛要三个月比体系」这种**按时长分档的托管口吻**只能靠改模板代码实现，一改就同时影响所有新场次。
+- 做了什么：
+  - `backend/app/competition/domain/contest_prompt.py`：`CONTEST_PROMPT_PRESETS`（key `1d/1w/1m/1q`，value `{name,text}`，正文由 owner 定稿原样落代码，讲的是「你是参赛交易员、websearch/脚本/订阅都是你的能力」而不是流水线作业表）+ `preset_list()`；`PROMPT_EDITABLE_STATUSES`（draft/published/applying）与 `prompt_editable(contest, today)`——「能不能改」的判断留在 domain，api 与用例共用一份。
+  - 后台三接口（`backend/app/competition/api/admin_routes.py`，都排在 `/contests/{contest_id}` 之前，动态段是 int 不会误吃）：`GET /api/v1/admin/contests/prompt-presets`、`GET /api/v1/admin/contests/{id}/prompt`（`{prompt_text,prompt_version,status,editable}`）、`PUT …/prompt`（仅未开赛；运行中/结算中 409「已开赛不可改」、已结束/已取消 409；空/纯空白 422 `contest.prompt_empty`；保存即 `prompt_version + 1`，审计 `admin.contest.prompt_update`，detail 带 `previous_version/chars`）。
+  - 建赛 `POST /admin/contests` 与 `PATCH` 接受可选 `prompt_text`：传了就落原文、**跳过模板渲染**；不传逐字保持旧的渲染结果（用例 `CreateContest` 里 `custom_prompt if ... else render_contest_prompt(...)`，校验在落库前，不留半建行）。
+  - `AnnounceContest` 的「空则补渲染」判据从 `prompt_text is None` 收紧成 `prompt_text is None and prompt_version is None`：该字段上线前建的老场次首次开赛仍能补绑，管理员写过的文本不会被模板盖掉。
+- 为什么这么定：
+  - **版本只在显式编辑时 +1，模板升级不动历史场次**：`competition_signature` 取 `(contest_id, account_id, account_name, prompt_version)`，模板一改全平台 agent 的会话重建指纹会同时失效；规则改版必须是有人按下保存的动作。
+  - **开赛即锁**：提示词在开赛时随事件下发进 agent 会话，赛后改只会让「平台写的」与「agent 记着的」分叉；要换规则就开新赛事。
+  - **判据用 `prompt_version IS NULL` 而不是新加 `prompt_custom` 标记**：这一列本来就是「本功能上线前建的场次」的准确判据，加标记还得回填存量、两处判据并存。
+  - **审计 action 用 `admin.contest.prompt_update` 而非任务里示例的 `contest.prompt.update`**：后台动作统一 `admin.contest.*` 前缀（`admin.contest.create/update/entry_approve…`），审计列表按前缀分组，另起一个前缀会让这场改动在后台筛选里单独掉出去；`AUDIT_ACTION_LABELS` 同步补「修改比赛提示词」。
+- 验证（真跑）：
+  - `backend/tests/test_contest_prompt_admin.py` 19 例：预设顺序/键名/正文结构（`pytest.mark.asyncio(loop_scope="session")` + 前半段假仓储、后半段真库 HTTP）；建赛传/不传/空白；`SetContestPrompt` 版本 1→2、legacy 从 1 起；RUNNING 409「已开赛不可改」；空白 422；审计落 1 条；`AnnounceContest` 不覆盖自定义、legacy 仍补绑。
+  - 全量 `pytest tests/ -q`：4181 passed, 6 skipped（含本片 19 例）；`ruff check app tests scripts` 0；`scripts/check_docs.py` 0 error 0 warning；`alembic check` 无新操作（本片不改表）；`scripts.check_changelog_monotonic` OK。
+- 未做 / 留给下游：建赛页与详情页的编辑 UI（item 358-B，前端）；`transition → running` 时没有「提示词为空禁开赛」的硬校验（现在靠渲染兜底，只有允许建空提示词的路径才会踩到）。
+
 ### ✅ 已落地：技能包 references 再拆一份，tools-agent.md 回到 10KB 预算内（item 359，2026-11-30 报）
 
 - 背景：`backend/tests/test_skill_package.py::test_every_reference_stays_within_the_size_budget` 在 develop 上红——`references/tools-agent.md` 11166 B > `REFERENCE_SIZE_BUDGET`（10240 B）。该文件是构建期从 `docs/mcp-tools.md` §四/§五/§六/§六之二/§9.2 现切的产物，item 356 往这几节加内容后撑破；它本身不是源文件，不能直接改。

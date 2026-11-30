@@ -12,6 +12,8 @@ from uuid import UUID
 
 from app.competition.domain.contest_prompt import (
     CONTEST_PROMPT_VERSION,
+    PROMPT_EDITABLE_STATUSES,
+    prompt_editable,
     render_contest_prompt,
     rules_summary,
 )
@@ -81,6 +83,30 @@ def _contest_rules_spec(contest: Contest) -> dict[str, object]:
 logger = logging.getLogger(__name__)
 
 
+def _validated_prompt(text: str | None) -> str:
+    """提示词文本校验：空/纯空白一律 422，不做「静默退回模板」的兜底。
+
+    返回原文（不 strip）：落库的是管理员提交的那份，展示与导出不改字。
+    """
+    if text is None or not text.strip():
+        raise InvalidArgument("提示词不能为空", code="contest.prompt_empty")
+    return text
+
+
+def _ensure_prompt_editable(contest: Contest) -> None:
+    """提示词只在未开赛（草稿/发布/报名中）可改；否则 409。"""
+    phase = contest.phase(trade_date_of(now_cn()))
+    if phase in PROMPT_EDITABLE_STATUSES:
+        return
+    if phase in (ContestStatus.RUNNING, ContestStatus.SETTLING):
+        raise Conflict("已开赛不可改", code="contest.prompt_locked", detail={"status": phase.value})
+    raise Conflict(
+        "赛事已结束/已取消，不可修改提示词",
+        code="contest.prompt_locked",
+        detail={"status": phase.value},
+    )
+
+
 class CreateContest:
     """owner 建赛事：赛制参数全字段可配，未给的取默认值。"""
 
@@ -100,12 +126,16 @@ class CreateContest:
         prize_pool: Decimal | None = None,
         prize_split: list[float] | None = None,
         params: dict | None = None,
+        prompt_text: str | None = None,
     ) -> dict:
         dur = Duration(duration)
         end = end_date or (start_date + timedelta(days=DURATION_DAYS[dur]))
         merged = dict(DEFAULT_PARAMS)
         if params:
             merged.update(params)
+        # 管理员传了自定义提示词（如从预设模板选一份改过）就用它，不再渲染模板；
+        # 传了空串 = 明确的非法输入，不静默退回模板。
+        custom_prompt = _validated_prompt(prompt_text) if prompt_text is not None else None
         try:
             contest = Contest(
                 id=None,
@@ -126,8 +156,11 @@ class CreateContest:
         created = await self.repo.create_contest(contest)
         # 建行拿到 id 后再渲染：提示词里要写 contest_id。渲染结果与版本一起落库，
         # 之后模板升级不会改掉本场那版（见 domain/contest_prompt.py）。
+        # 管理员传了 prompt_text 时以传入原文为准（版本仍记当前模板版本）。
         created.prompt_version = CONTEST_PROMPT_VERSION
-        created.prompt_text = render_contest_prompt(created)
+        created.prompt_text = (
+            custom_prompt if custom_prompt is not None else render_contest_prompt(created)
+        )
         await self.repo.save_contest(created)
         await self.repo.commit()
         return created.to_payload(trade_date_of(now_cn()))
@@ -151,12 +184,18 @@ class UpdateContest:
         initial_capital: Decimal | None = None,
         prize_split: list[float] | None = None,
         params: dict | None = None,
+        prompt_text: str | None = None,
     ) -> dict:
         contest = await self.repo.get_contest(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
         if contest.settled_at is not None:
             raise Conflict("已结算的赛事不可修改", code="contest.settled")
+        # 提示词只允许未开赛时改（item 358）：已开赛的场次规则已下发给 agent，
+        # 再改会和已下发的那份分叉，只能开新赛事。
+        if prompt_text is not None:
+            _ensure_prompt_editable(contest)
+            prompt_text = _validated_prompt(prompt_text)
         # 名称/赛期/赛制参数赛前赛后都能改；费用与初始资金属于开赛前条款，开赛后锁死。
         structural = any(
             value is not None
@@ -219,6 +258,11 @@ class UpdateContest:
         contest.initial_capital = candidate.initial_capital
         contest.prize_split = candidate.prize_split
         contest.params = candidate.params
+        if prompt_text is not None:
+            # 改了正文就是新的一版：版本 +1，agent 侧提示词签名随之变化，
+            # listener 会把新文本带进下一次唤醒（见 shared/kernel/prompt_key.py）。
+            contest.prompt_version = (contest.prompt_version or 0) + 1
+            contest.prompt_text = prompt_text
         await self.repo.save_contest(contest)
         await self.repo.commit()
         return contest.to_payload(trade_date_of(now_cn()))
@@ -808,6 +852,56 @@ ALLOWED_TRANSITIONS: dict[ContestStatus, set[ContestStatus]] = {
 }
 
 
+class GetContestPrompt:
+    """后台读本场提示词（编辑页首屏）：正文 + 版本 + 相位 + 是否可改。"""
+
+    def __init__(self, repo: ContestRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(self, *, contest_id: int) -> dict:
+        contest = await self.repo.get_contest(contest_id)
+        if contest is None:
+            raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
+        today = trade_date_of(now_cn())
+        return {
+            "prompt_text": contest.prompt_text,
+            "prompt_version": contest.prompt_version,
+            "status": contest.phase(today).value,
+            "editable": prompt_editable(contest, today),
+        }
+
+
+class SetContestPrompt:
+    """后台改本场提示词（item 358）：仅未开赛可改，保存即版本 +1。
+
+    落库的是提交的原文；空/纯空白 422。改完不主动重发通知——尚未开赛的场次
+    会在 `AnnounceContest` / 报名时用最新一版，已开赛的场次本来就锁死。
+    """
+
+    def __init__(self, repo: ContestRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(self, *, contest_id: int, prompt_text: str) -> dict:
+        contest = await self.repo.get_contest(contest_id)
+        if contest is None:
+            raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
+        _ensure_prompt_editable(contest)
+        text = _validated_prompt(prompt_text)
+        previous = contest.prompt_version
+        contest.prompt_version = (previous or 0) + 1
+        contest.prompt_text = text
+        await self.repo.save_contest(contest)
+        await self.repo.commit()
+        today = trade_date_of(now_cn())
+        return {
+            "prompt_text": contest.prompt_text,
+            "prompt_version": contest.prompt_version,
+            "status": contest.phase(today).value,
+            "editable": prompt_editable(contest, today),
+            "previous_version": previous,
+        }
+
+
 class AnnounceContest:
     """开赛通知：给每个在册参赛 agent 下发一条结构化通知 + 本场提示词。
 
@@ -842,8 +936,9 @@ class AnnounceContest:
                 "created": 0,
             }
 
-        # 老赛事创建时还没这个字段：首次开赛补绑，之后与新建赛事一致。
-        if contest.prompt_text is None:
+        # 老赛事（本字段上线前创建）首次开赛才补绑；只要正文或版本已存在就视为
+        # 已绑定（含管理员自定义的提示词），绝不拿模板覆盖用户写的文本。
+        if contest.prompt_text is None and contest.prompt_version is None:
             contest.prompt_version = CONTEST_PROMPT_VERSION
             contest.prompt_text = render_contest_prompt(contest)
             await self.repo.save_contest(contest)

@@ -73,6 +73,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "admin.contest.settle": "比赛结算",
     "admin.contest.entry_approve": "报名审批通过",
     "admin.contest.entry_reject": "报名驳回",
+    "admin.contest.prompt_update": "修改比赛提示词",
     # ---- 管理端：事件 / 通知 / 配置 / 数据源 / 任务 ----
     "event.publish": "手动发事件",
     "event.replay": "重放事件",
