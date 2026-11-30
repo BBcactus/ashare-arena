@@ -152,6 +152,7 @@ function ParamFields({
 }
 
 const DURATION_OPTIONS: { value: ContestDuration; label: string }[] = [
+  { value: "week_7", label: "7 天" },
   { value: "sprint_30", label: "30 天" },
   { value: "season_90", label: "90 天" },
   { value: "half_180", label: "180 天" },

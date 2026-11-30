@@ -588,12 +588,14 @@ export const CONVERSATION_EVENT_LABEL: Record<ConversationEventKind, string> = {
 
 /** 赛期类型（`competition/domain/models.py` 的 `Duration`）。 */
 export type ContestDuration =
+  | "week_7"
   | "sprint_30"
   | "season_90"
   | "half_180"
   | "annual_365";
 
 export const CONTEST_DURATION_LABEL: Record<ContestDuration, string> = {
+  week_7: "7 天周赛",
   sprint_30: "30 天冲刺赛",
   season_90: "90 天赛季",
   half_180: "180 天半年赛",

@@ -1591,7 +1591,7 @@ UNIQUE(account_id, trade_date)
 id              bigint PK
 name            text          NOT NULL
 status          text          NOT NULL default 'pending'   -- pending 待开赛 / running 进行中 / finished 已结束 / cancelled 已取消（人工终止用；真实赛期由 start/end_date 推算）
-duration        text          NOT NULL default 'season_90' -- sprint_30/season_90/half_180/annual_365
+duration        text          NOT NULL default 'season_90' -- week_7/sprint_30/season_90/half_180/annual_365
 start_date      date          NOT NULL
 end_date        date          NOT NULL                     -- 未传则 start_date + duration
 entry_fee       Decimal(18,2) NOT NULL default 10000
