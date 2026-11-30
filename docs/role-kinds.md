@@ -45,7 +45,7 @@ code_anchor: [backend/app/strategy/domain/role_profile.py, backend/app/shared/ke
 | `trading.write` | `order_place` / `order_cancel` |
 | `strategy.read` | 计划 / 笔记 / 议程 / 订阅 / 赛事查询 |
 | `strategy.write` | 桌台 / 计划 / 笔记 / 自选 / 事件 / 订阅 / 报名 / 任务回执 |
-| `strategy.config` | **owner 配置面**（21 个工具，默认谁都不挂）：角色模板 6 / 打法模板 6 / 比赛 7 / 派活 `task_assign` / 本金池 `capital_pool_get` |
+| `strategy.config` | **owner 配置面**（17 个工具，默认谁都不挂）：角色写 4 / 打法写 4 / 比赛 7 / 派活 `task_assign` / 本金池 `capital_pool_get`。角色/打法的**目录读**（`role_list`/`role_get`/`playbook_list`/`playbook_get`）归 `strategy.read`，默认可见（D1） |
 
 - 词表定义在 **`backend/app/shared/kernel/capabilities.py`**，不是 strategy 域。理由：strategy 写角色、
   identity 透传给 agent、trading 在用例层判定，三方共用一份常量；任何一方自建一份词表，
@@ -70,14 +70,14 @@ code_anchor: [backend/app/strategy/domain/role_profile.py, backend/app/shared/ke
   读路径（MCP `tools/list`、`/agent/me`、`place_order`）统一走
   `effective_capabilities(role_capabilities, override)`：**覆盖优先，null 回落角色**。
   单个 agent 覆盖只影响工具可见面，不参与下单门禁（下单看 `trading.write` + `trading_enabled`）。
-- **默认可见面**：`*` 交易角色 55 个工具（注册 76 − 配置面 21）。设计稿预估的「约 45」多算了
+- **默认可见面**：`*` 交易角色 59 个工具（注册 76 − 配置面 17）。目录读 4 个（`role_list`/`role_get`/`playbook_list`/`playbook_get`）在默认面里，选型不需要 owner 开通。设计稿预估的「约 45」多算了
   `session_rotate`——它在 `ALWAYS_VISIBLE_TOOLS` 里（会话生命线，任何角色都该能轮换自己的上下文），本片不动它。
 
 ## 三、三道闸（从外到内，同一份判据）
 
 1. **工具清单（看得见）**：MCP `tools/list` 按 agent 的 `capabilities + trading_enabled` 过滤。
    非交易角色看不到 `order_place` / `order_cancel`（`order_query` 是只读查单，保留）；
-   owner 配置面 21 个工具（`role_*` / `playbook_*` / `contest_*` / `task_assign` / `capital_pool_get`）
+   owner 配置面 17 个工具（`role_create/update/delete/share` / `playbook_create/update/delete/share` / `contest_*` / `task_assign` / `capital_pool_get`）
    **任何角色默认都看不到**，要 `strategy.config` 显式开通（§二）。
    映射表在 `backend/app/agent/domain/tool_capabilities.py`，**全量工具每个都必须登记**，
    有单测盯住「注册的工具集合 == 映射表集合」——新加工具忘了登记会直接红。

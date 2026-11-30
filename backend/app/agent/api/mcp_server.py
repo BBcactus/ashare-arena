@@ -202,7 +202,7 @@ CODE_HINT: dict[str, str] = {
     # item 111 / S2：角色没开交易。换角色比改参数有用——重试同一单一定还是这个码。
     "role.trading_disabled": "你的角色不是交易角色，不能开仓；平仓/撤单不受限。"
     "需要交易请让 owner 换一个交易类角色，不要重试。",
-    "account.not_bound": "让 owner 在 /admin/accounts 绑定可用账户；不要重试下单",
+    "account.not_bound": "让 owner 在 /me/accounts 绑定可用账户（用户自助，不需要管理员）；不要重试下单",
     "account.archived": "账户已归档；让 owner 恢复或换一个绑定账户",
     "account.not_found": "账户不存在或不属于你；让 owner 核对绑定",
     "account.busy": "账户正被撮合锁定，等 3–5 秒再查",

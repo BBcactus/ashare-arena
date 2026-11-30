@@ -20,7 +20,13 @@ from typing import Any
 import pytest
 
 from app.agent.api import mcp_server
+from app.agent.domain.tool_capabilities import (
+    CATALOG_READ_TOOLS,
+    OWNER_CONFIG_TOOLS,
+    TOOL_CAPABILITIES,
+)
 from app.identity.application.skill_package import build_skill_zip
+from app.shared.kernel.capabilities import CAP_STRATEGY_READ
 from tests.identity_fixtures import agent_uuid
 
 BACKEND = Path(__file__).resolve().parents[1]
@@ -153,6 +159,24 @@ async def test_tool_count_matches_source() -> None:
     assert len(set(names)) == len(names), "工具名重复"
     source = (BACKEND / "app/agent/api/mcp_server.py").read_text(encoding="utf-8")
     assert source.count("@server.tool(") == EXPECTED_TOOL_COUNT
+
+
+async def test_catalog_read_tools_registered_and_default_visible() -> None:
+    """D1：角色/打法目录读 4 个在注册表里、归 `strategy.read`、不属于 owner 配置面。
+
+    只改可见性不改工具数：注册仍是 76，`*` 默认面从 55 变 59。
+    """
+    names = set(await _tool_names())
+    assert CATALOG_READ_TOOLS == {
+        "role_list",
+        "role_get",
+        "playbook_list",
+        "playbook_get",
+    }
+    assert CATALOG_READ_TOOLS <= names
+    assert all(TOOL_CAPABILITIES[name] == CAP_STRATEGY_READ for name in CATALOG_READ_TOOLS)
+    assert CATALOG_READ_TOOLS & OWNER_CONFIG_TOOLS == set()
+    assert EXPECTED_TOOL_COUNT == 76
 
 
 async def test_all_new_tools_registered() -> None:

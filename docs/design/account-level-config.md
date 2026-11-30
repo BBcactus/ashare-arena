@@ -1,8 +1,8 @@
 ---
 title: 账户级配置（mandate / 板块权限 / 打法从角色移到账户）
 aliases: [account-level-config, 账户级配置, 账户 mandate, 板块权限, 账户打法白名单, item 275]
-status: draft
-updated: 2026-11-27
+status: implemented
+updated: 2026-11-30
 tags: [domain/trading, domain/strategy, domain/competition, domain/agent, doc/design]
 code_anchor: [backend/app/trading/domain/models.py, backend/app/trading/infrastructure/models.py, backend/app/identity/infrastructure/models.py, backend/app/strategy/infrastructure/models.py, backend/app/trading/domain/mandate.py, backend/app/trading/application/orders.py, backend/app/trading/api/routes.py, backend/app/trading/application/capital.py, backend/app/competition/application/contests.py, backend/app/competition/domain/models.py, backend/app/agent/listener/prompt.py, backend/app/identity/api/routes.py, backend/app/shared/kernel/trading_rules.py, backend/app/agent/api/mcp_server.py]
 ---
@@ -382,11 +382,14 @@ account.rules.mandate 有值（迁移回填后恒有）→ 用它
 5. **比赛账户与 5 个上限**：若 owner 要求比赛户也计入 5 个，`_assert_account_quota` 要改口径（§10）。
 6. **`forbidden` 硬闸门**：ST / 次新判定依赖名称与上市日，数据缺失时要 fail-closed 还是放行需明确（建议：ST 按名称前缀，缺名称按代码风险提示，不误杀）。
 
-### 9.3 未做 / 后续
+### 9.3 剩余项（S1–S5 已落地，以下仍缺）
 
-- 订单携带 `playbook` 字段并做单笔打法校验（本期只在绑定处硬拒）。
-- 账户规则变更的完整审计与事件回放。
-- 前端账户规则编辑器（本期先只读展示 + 管理端接口）。
+> 现状：S1 迁移 `20261243_rules01`、S2 下单闸门（`orders.py:432-488`）、S3 建户/改规则、S4 prompt+绑定校验均已合入；
+> 本文件状态改为 `implemented`。以下三项是设计时列出、目前仍未做的部分：
+
+- 订单携带 `playbook` 字段并做单笔打法校验（本期只在绑定处硬拒 + 下单白名单校验）。
+- 账户规则变更的完整审计与事件回放（目前有 `admin.account.rules` / 用户 rules 的 before-after 审计，未发事件、未做回放）。
+- 前端账户规则编辑器（本期先只读展示 + 管理端/用户接口）。
 
 ---
 

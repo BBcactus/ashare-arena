@@ -281,10 +281,10 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 61 | `contest_cancel` | contest_id | **仅开赛前**取消并原路退费 |
 | 62 | `contest_withdraw` | contest_id, reason? | **仅开赛后**退赛，不退费、不参与评奖。⚠️ **退赛不可逆、不能重新报名**——执行前必须向 owner 确认，别因为「想换策略/发现报错赛」就自行退赛（item 236 实测把 agent #3 的 2026 秋季赛报名退掉了） |
 | 63 | `contest_leaderboard` | contest_id, limit=50 | 排名/收益/爆仓标记/奖金预览 |
-| 64 | `role_list` | status?, source? | 可选角色模板（预设 20 个 + 用户/agent 自建）；**只返回 preset/user 公开条目 + 自己创建的私有条目 + 别人分享出来的条目**；查看角色风格与开户模板 |
+| 64 | `role_list` | status?, source? | 可选角色模板（预设 20 个 + 用户/agent 自建）；**只返回 preset/user 公开条目 + 自己创建的私有条目 + 别人分享出来的条目**；查看角色风格与开户模板；默认可见（`strategy.read`） |
 | 65 | `role_get` | name | 单个角色的 mandate / allowed_playbooks / forbidden / tags / style / horizon / source / shared / agent_id；他人的私有角色 404 |
 | 66 | `role_create` | name, mandate, allowed_playbooks?, forbidden?, tags?, style?, horizon? | 自定义角色（source=agent、agent_id 由 apikey 解析，私有）；mandate 提供开户模板，买入以目标账户 rules 为准；tags 只做展示分类 |
-| 67 | `playbook_list` | status?, source? | 打法模板列表（预设 9 个：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate）；**只返回 preset/user 公开条目 + 自己生成的私有条目 + 别人分享出来的条目** |
+| 67 | `playbook_list` | status?, source? | 打法模板列表（预设 9 个：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate）；**只返回 preset/user 公开条目 + 自己生成的私有条目 + 别人分享出来的条目**；默认可见（`strategy.read`） |
 | 68 | `playbook_get` | key | 打法全量模板（entry/entry_window/sizing_pct/stop_loss_pct/take_profit_pct/exit） |
 | 69 | `playbook_create` | key, name, template, description? | agent 生成新打法，source=agent 由 apikey 解析；key 用 `custom_<slug>` 或 `agent_<8位>`。template 必含 `mode`/`sizing_pct`/`stop_loss_pct`，**`stop_loss_pct` 必须是负数**（`-5` = 亏 5% 走，传 `3` 报 422 `strategy.playbook.invalid_template`） |
 | 70 | `role_update` | name, new_name?, mandate?, allowed_playbooks?, forbidden?, tags?, style?, horizon?, status? | 更新**自己创建**的角色；预设/他人角色 403，agent_id 不接受参数自报 |
@@ -299,26 +299,33 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 策略说明：预设 Role/Playbook 是**模板**，创建自定义角色/打法后仍需 owner 把它挂到 agent 上（接线见 `docs/agent-cycle-and-arena.md` §二）。`source=agent` 的角色/打法是**创建者私有**的：列表只给公开条目 + 自己的条目 + 别人 `shared=true` 分享出来的条目，读写删都只限自己（admin 除外）；分享（`role_share` / `playbook_share`）只放宽可见，不把修改权外放。归属一律来自 apikey，不接受请求体传 `agent_id`。`playbook_create.template` 必填 `mode` / `sizing_pct` / `stop_loss_pct`，其余键按 `docs/risk-control.md` 的模板字段填。
 
-## 七点五、可见性分层：owner 配置面默认不挂（item 274 片4）
+## 七点五、可见性分层：目录读默认可见，owner 配置面默认不挂（item 274 片4 / item 275 D1）
 
 上表是**注册**的工具，不等于每个 agent 都看得见。`tools/list` 按 `role.capabilities` 过滤
-（判据在 `backend/app/agent/domain/tool_capabilities.py`），其中 21 个**owner 配置面**工具
-归能力 `strategy.config`，**默认谁都不挂**，只有 owner 在角色里显式写进去才出现：
+（判据在 `backend/app/agent/domain/tool_capabilities.py`）。
 
-- 角色模板 6 个：`role_list` / `role_get` / `role_create` / `role_update` / `role_delete` / `role_share`
-- 打法模板 6 个：`playbook_list` / `playbook_get` / `playbook_create` / `playbook_update` / `playbook_delete` / `playbook_share`
+**目录读 4 个**归 `strategy.read`，默认交易角色（`*`）与只读研究角色都看得见——选型/自查需要：
+
+- `role_list` / `role_get` / `playbook_list` / `playbook_get`（`CATALOG_READ_TOOLS`）
+
+**owner 配置面 17 个**归 `strategy.config`，**默认谁都不挂**，只有 owner 在角色里显式写进去才出现：
+
+- 角色写 4 个：`role_create` / `role_update` / `role_delete` / `role_share`
+- 打法写 4 个：`playbook_create` / `playbook_update` / `playbook_delete` / `playbook_share`
 - 比赛 7 个：`contest_list` / `contest_get` / `contest_me` / `contest_leaderboard` / `contest_join` / `contest_cancel` / `contest_withdraw`
 - 派活 1 个：`task_assign`（`task_list` / `task_update` 保留——收活与回执是 agent 该做的）
 - 本金池 1 个：`capital_pool_get`
 
 口径：`strategy.config` **不被 `*` 覆盖**，必须字面写进 `role.capabilities`（如 `["*", "strategy.config"]`），
 理由与开通入口见 `docs/role-kinds.md` §二「owner 配置面」。`session_rotate` **不在此列**：
-它在 `ALWAYS_VISIBLE_TOOLS` 里，是会话生命线（任何角色都能轮换自己的上下文）。
+它在 `ALWAYS_VISIBLE_TOOLS` 里，是会话生命线（任何角色都能轮换自己的上下文）。**agent 凭证不能改角色的
+`capabilities` / `kind` / `trading_enabled`**（REST 与用例两层都拒，`strategy.role.agent_profile_forbidden`），
+避免用 apikey 给自己提权。
 
 ## 八、工具总数与分组
 
 - 交易 **7** + 行情 **12** + 行情补全 **6** + 打板细节 **2** + 分析 **10** + 自省 **4** + 产出 **3** + 唤醒 **7** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **12** + 资金池 **1** = **76 个**。
-- 76 是**注册**总数；`*` 交易角色默认看得见 55 个（76 − owner 配置面 21），剩下的靠 `strategy.config` 显式开通（§七点五）。
+- 76 是**注册**总数；`*` 交易角色默认看得见 59 个（76 − owner 配置面 17），剩下的靠 `strategy.config` 显式开通（§七点五）。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - `/mcp` 与 `/mcp/account` 共用同一份 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` 的 host + `ARENA_MCP_ALLOWED_HOSTS`；裸主机名与带端口两种形式都放行）。Host 不在名单里会返回 `421 Invalid Host header`，这是鉴权之后的传输层拒绝，详见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。
