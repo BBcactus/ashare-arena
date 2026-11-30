@@ -728,3 +728,55 @@ async def test_pending_outbox_terminal_blocks_rerun(tmp_path: Path, monkeypatch)
     assert "done" in kinds  # 补发把终态送出去了（附带一条「补发完成」progress）
     dones = [e for _, e in listener.client.batches if e["kind"] == "done"]
     assert [e["payload"]["text"] for e in dones] == ["上次已经答过"]
+
+
+async def test_non_chat_soft_timeout_persists_partial_output(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """非对话轮软收尾：到点请求退出（进程正常退出），已产出正文按 done + partial 落库。
+
+    软超时不是硬杀：进程自己退出、`timed_out=False`，但对用户而言仍是「超时被收尾」，
+    所以终态要带 `timed_out` 标记，正文不能整段丢。
+    """
+    produced = "半截复盘：已跑完 12 只票，还剩 8 只"
+
+    async def fake_run(preset, prompt, *, timeout=0, soft_timeout=None, on_line=None, **kwargs):
+        # 非对话轮（origin=market:limit_up）带默认 300s 软超时
+        assert soft_timeout == 300.0
+        if on_line is not None:
+            await on_line(produced)
+        return RunResult(
+            exit_code=0,
+            stdout=produced,
+            stderr="",
+            duration_s=300.5,
+            timed_out=False,
+            soft_timed_out=True,
+            session_id="sid-soft",
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+    listener = _listener(tmp_path)
+    await _patch_context(monkeypatch, listener)  # origin=market:limit_up（非对话轮）
+
+    outcome = await listener._run_session(
+        {
+            "session_id": "wake:145",
+            "agent_id": AGENT_7,
+            "batch_id": "turn-soft1",
+            "event_payload": {},
+        }
+    )
+
+    assert outcome is not None and outcome.outcome == "partial"
+    kinds = listener.client.kinds()
+    assert "error" not in kinds  # 软收尾不是失败
+    assert kinds[-1] == "done"
+    payload = listener.client.batches[-1][1]["payload"]
+    assert payload["text"] == produced
+    assert payload["partial"] is True
+    assert payload["timed_out"] is True  # 对用户而言仍是「超时被收尾」
+    assert payload["checkpoint"] is True  # 断点已存，下一轮可续跑
+    assert listener.client.done_outcome == "partial"
+    assert "软超时" in listener.client.done_summary
+    assert produced in listener.client.done_summary

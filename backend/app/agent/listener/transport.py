@@ -138,6 +138,9 @@ class TurnRequest:
     cwd: Path = Path()
     env: Mapping[str, str] | None = None
     timeout: float = 900.0
+    #: 非对话轮的软超时秒数（`None` = 不启用）：到点请求本轮收尾并产出报告，不硬杀。
+    #: 对话轮（origin=human）由 daemon 置 `None`；软失败才回落 `timeout` 的硬超时路径。
+    soft_timeout: float | None = None
     token_limit: int | None = None
     session_id: str = ""
     #: 本轮续用的客户端会话 id：ACP 走 `session/load`，CLI 走 `--resume`。两条传输
@@ -305,6 +308,7 @@ class CliTransport:
             on_block=on_block,
             on_usage=on_usage,
             cancel_check=cancel_check,
+            soft_timeout=request.soft_timeout,
         )
 
 
@@ -384,6 +388,7 @@ class AcpTransport:
             cancel_check=cancel_check,
             local_tools_allowed=request.local_tools_allowed,
             allow_web=request.allow_web,
+            soft_timeout=request.soft_timeout,
         )
 
 
