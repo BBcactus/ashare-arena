@@ -120,7 +120,7 @@ def to_beijing_iso(dt: datetime | None) -> str | None:
 
 ### 4.1 唯一入口
 
-`frontend/src/lib/time.ts`（128 行）导出（**全部基于 `Intl.DateTimeFormat` + `timeZone: "Asia/Shanghai"`，`hourCycle: "h23"`**）：
+`frontend/src/lib/time.ts` 导出（**时间点格式全部基于 `Intl.DateTimeFormat` + `timeZone: "Asia/Shanghai"`，`hourCycle: "h23"`**）：
 
 | 函数 | 输出 | 用在 |
 |---|---|---|
@@ -131,6 +131,8 @@ def to_beijing_iso(dt: datetime | None) -> str | None:
 | `formatBeijingMonthDay(iso)` | `11-22` | 顶栏、通知（紧凑位） |
 | `formatBeijingHour(iso)` | `18` | 按小时分组 |
 | `formatBeijingClockMs(iso)` | `18:19:05.123` | trace 时间线（同秒内分先后） |
+| `formatDurationSeconds(seconds)` | `1 分 30 秒` | 已运行时长、会话时长 |
+| `elapsedSecondsSince(iso, nowMs?)` | `90` | ISO 起点到当前时刻的整秒数 |
 
 所有函数第二个参数（或唯一参数）是 `fallback`，默认 `"-"`。**空值/非法值返回 fallback，不抛异常，不返回 `NaN`**。
 

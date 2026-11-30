@@ -23,6 +23,25 @@ code_anchor: []
 - 验证（真实退出码）：`ruff check app tests` → 0；`ruff check scripts` → 0；一次性 WSL PG16 库 `ashare_arena_test`（`initdb -A trust`，端口 55441）`alembic upgrade head` 后 `pytest -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1 ARENA_DISPOSABLE_TEST_DB=1`）→ 见下方门禁记录；`alembic check` → EXIT=0（无新迁移）；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → EXIT=0。
 - 文档：`docs/agent-wake-flow.md` §1.2/§1.3（通知/并发/忙碌时/入队优先级）、`docs/event-catalog.md`（去重与级别）、`docs/event-subscription-flow.md`（`priority` 行）、`docs/data-model.md`（`wake_queue.priority` / `wake_policy.priority` 两列语义分开写）、`docs/design/agent-concurrency.md`（方向 B 已落地与遗留风险）。
 - 剩余风险：① 后台唤醒可能被连续的人类消息饿死（没有防饿死配额）；② 单轮 run 的最坏等待仍等于一轮 run 的墙钟时长（`run_timeout_seconds`）；③ 「入队即唤醒」是进程内信号，多进程部署退化为 2 秒轮询（与改造前等价）；④ 人类消息仍串行在同一个 listener 上，真并发需阶段 2。
+### ✅ 已落地：listener 被停止/超时时不丢回复（partial 落库 + 重启窗口语义，2026-11-30）
+
+- 现象：11-30 10:13 两条人类对话轮开跑后 listener 被重启，消息侧既没有回复也没有 partial 徽标；PR #149 的前端 partial marker 是好的，缺的是后端「被停止」路径根本不落终态。
+- 根因：`Listener.stop()` 只置 `_stop`/`_wake_signal`，不碰正在跑的 CLI；`_main_loop` 要等当前 `_run_session` 返回才退出，而 CLI 可能要跑满档位上限。系统等不及就整棵树 `kill`，`streamed` 里已产出的正文随进程消失——它只到过事件流，没有 `done` 就物化不成消息。窗口期（`SIGTERM`/`SIGINT`/`Ctrl+C`/关闭控制台）与硬杀（`kill -9`/`Stop-Process`）要分开处理。
+- 优雅停止：`cancel_requested`（`daemon.py`）改成 stop-aware（`_stop` 置位即返回 true，否则才问平台 cancel），runner 1s 内杀 CLI 进程树；`run_cli_streaming` 补 `except asyncio.CancelledError` 先 `_kill_tree` 再 `raise`（否则任务被取消时子进程留孤儿）；`_run_session` 在取消路径上调 `_finalize_stopped_turn`，把 `streamed` 按 `done(partial=True, stopped=True)` 落库；正常返回但 `result.cancelled and stop_requested` 走同一语义（`writer.done(text, partial=True, stopped=True)`）。**没有正文时不写空 partial**（空 `done` 会让 `turn_state.finished=true`、把重投挡掉），落 `error`「listener 停止（本轮还没有产出）」；用户主动取消仍走原 `error(cancelled=True)`，两者靠 `stop_requested` 区分。断点只在超时时写，停止不写（这一轮已收尾、不再续跑）。
+- 未回执终态不重跑：`Outbox.has_terminal(batch_id)` 在认领时先查本地 `outbox.db` 有没有该 batch 的 `done`/`error`——有就先 `flush_once()` 补发再按「已有终态」ack `blocked` 返回，避免进程崩在「终态入队」与「补发」之间时白烧一轮（且同 batch 只物化第一条回复，重跑改不了正文）。`run()` 的 finally 在退出前再 flush 一次（5s 上限，失败不影响退出）。幂等两层不变：`conversation_event (batch_id, source_event_id)` 唯一、`chat_message (agent_id, batch_id)` 唯一且不更新内容。
+- 消息标 partial：`_interruption_marks` 补 `stopped`，`meta` 里 `partial`/`timed_out`/`stopped` 一并可由 `/chat/messages` 带出（`GetActiveTurn` 只看 `run_record.state=running`，无需改）；前端 `partial-message-marker` 已按 `meta.partial` 渲染。
+- 用例（新增 6 条，`backend/tests/`）：`test_listener_stop_persists_partial_output`（stop 置位 → `done` 带正文/`partial`/`stopped`，ack `partial`）、`test_listener_stop_without_output_reports_error_not_empty_partial`（空轮无 `done`、只有 `error(stopped)`）、`test_user_cancel_still_reports_cancelled_error`（用户取消仍是 `cancelled` error）、`test_cancelled_task_finalises_produced_text_as_partial`（`task.cancel()` 路径仍落 partial）、`test_pending_outbox_terminal_blocks_rerun`（outbox 预置终态 → 不跑 CLI、补发后 ack `blocked`、outbox 清空）、`test_cancelled_run_cli_kills_child_process`（取消后子进程被 `_kill_tree` 干掉，marker 文件不出现）；`test_turn_stream.py` 补 `stopped` → `meta.stopped`。
+- 验证（真实退出码）：`ruff check app tests` → 0；`ruff check scripts` → 0；一次性 WSL PG16 库 `arena_pt_110831`（owner `ashare_arena_app`）`alembic upgrade head` 到 `20261253_index_catalog_seed` 后 `pytest tests -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1 ARENA_DISPOSABLE_TEST_DB=1`）→ **3833 passed, 36 skipped, 20 warnings，EXIT=0**；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → EXIT=0。
+- 文档：`docs/agent-wake-flow.md` 新增 §1.4.1「进程被停止 / 崩溃时，这一轮留下什么（重启窗口的语义）」——正常/超时/优雅停止/`kill -9` 四种结局的语义矩阵、为什么不能用 error 收尾、空轮为什么不写空 partial、`kill -9` 后 90s 心跳过期重投（5/30/120s，第 4 次 `dead`）与人工轮同 batch 重跑规则；`docs/agent-listener.md` §8 加一条指向该节。
+- 剩余风险：`kill -9`/断电没有收尾，重投 4 次全进死信时消息侧仍为空（只能在管理端死信重投）；旧链路（无 turn 事件、`writer is None`）只在 `_finalize_stopped_turn` 里早退，停止时不补 `finish_message`（现网人工轮都走 batch 链路）；ACP 事件回执链路的停收回执以服务端 `public_summary` 为准，本地不拼正文。
+
+### ✅ 已落地：对话流式气泡按认领事实显示三态（2026-11-30）
+
+- 根因：`StreamingBubble` 只读取 turn 事件里的 `progress`，旧的「已投递，等待 agent 认领」回执可能在 agent 已运行后继续显示；「可能卡住」又只按本地事件静默计时，没有先确认 `/chat/active-turn` 的同 batch 运行事实。
+- 修法：`useAgentChat` 把 `/chat/active-turn` fact 传入原有 `StreamingBubble`；同 batch 未命中保持「等待 agent 认领」，命中且 60 秒内仍有事件显示「agent 正在处理（已跑 X）」并以 active-turn 的 `started_at` 计时，命中且事件静默满 60 秒才追加「无新输出，可能卡住」。时长解析与中文格式化统一收口到 `lib/time.ts`，秒级刷新沿用流式气泡现有定时器。
+- 用例：`frontend/src/lib/chat-turn-status.test.ts` 覆盖未认领、已认领且事件流在动、已认领且静默满 60 秒三态，并锁住旧 ack 不得覆盖已认领事实。
+- 接口缺口：`/chat/active-turn` 目前没有轮次序号字段，所以前端只能显示耗时，不能可靠显示「第 N 轮」；没有从 `session_id` 或 batch 名猜序号。
+- 验证（真实退出码）：`npm run typecheck`、`npm run lint`、`npm run lint:ui`、`npm run build`、`npm test` 均 EXIT=0（231 passed / 0 failed）；`check-wire-names.py` 0 新增，`check_docs.py` 0 error / 0 warning，`arena-verify verify.sh` EXIT=0。Vite 浏览器冒烟正常跳转登录页且控制台 0 错误；无本地登录态，三态可视内容由真实 `StreamingBubble` SSR 用例覆盖。
 
 ### ✅ 已落地：行情页指数盘中实时叠加（`/market/indexes` 实时层，2026-11-30）
 

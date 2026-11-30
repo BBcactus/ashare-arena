@@ -313,6 +313,7 @@ export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: AgentId | null)
 
   return {
     messages,
+    activeTurn: activeTurn.data?.fact ?? null,
     items,
     pending,
     activeBatchId,

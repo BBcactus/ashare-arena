@@ -35,9 +35,14 @@ class FakeClient:
         self.session_writes: list[str] = []
         #: turn 事件流（batch_id, event）：断言 partial / done / error 用
         self.batches: list[tuple[str, dict]] = []
+        #: 平台上用户点了「中断」（`turn_cancel_requested` 的返回值）
+        self.cancel_requested = False
 
     async def turn_state(self, batch_id: str) -> dict[str, bool]:
         return {"cancelled": False, "finished": False}
+
+    async def turn_cancel_requested(self, batch_id: str) -> bool:
+        return self.cancel_requested
 
     async def turn_events(self, batch_id: str, events: list[dict]) -> dict:
         for event in events:
@@ -523,3 +528,203 @@ async def test_chat_timeout_without_output_still_reports_error(
     assert payload["timed_out"] is True
     assert "1200s" in payload["message"]
     assert listener.client.done_outcome == "partial"
+
+
+# -- 进程停止：SIGTERM / Ctrl+C / 控制台关闭（listener 侧） -------------------
+
+
+async def test_listener_stop_persists_partial_output(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """被要求停止时不再整段丢：已产出的正文按 `done` + partial 落库。"""
+    produced = "半截复盘：涨停池 28 只，主线在算力"
+
+    async def fake_run(
+        preset, prompt, *, timeout=0, on_line=None, cancel_check=None, **kwargs
+    ):
+        if on_line is not None:
+            await on_line(produced)
+        # stop 已经置位：runner 每秒问一次，拿到 True 就杀进程树
+        assert cancel_check is not None
+        assert await cancel_check() is True
+        return RunResult(
+            exit_code=-15, stdout="", stderr="", duration_s=3.0, cancelled=True
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+    listener = _listener(tmp_path)
+    await _patch_chat_context(monkeypatch, listener)
+    listener._stop.set()
+
+    outcome = await listener._run_session(
+        {
+            "session_id": "wake:140",
+            "agent_id": AGENT_7,
+            "batch_id": "turn-s1",
+            "event_payload": {},
+        }
+    )
+
+    assert outcome is not None and outcome.outcome == "partial"
+    kinds = listener.client.kinds()
+    assert "error" not in kinds  # 不是「已中断（用户取消）」那条 error
+    assert kinds[-1] == "done"
+    payload = listener.client.batches[-1][1]["payload"]
+    assert payload["text"] == produced
+    assert payload["partial"] is True
+    assert payload["stopped"] is True
+    assert "timed_out" not in payload  # 停止不是超时，前端文案不能混
+    assert listener.client.done_outcome == "partial"
+    assert "listener 停止" in listener.client.done_summary
+    # 这一轮已经收尾，不留断点（下次是新的一轮，不是接着跑）
+    assert daemon_mod.read_checkpoint(_run_dir(tmp_path, "wake:140")) == {}
+
+
+async def test_listener_stop_without_output_reports_error_not_empty_partial(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """一句正文都没有：不写空 partial（会挡掉重投），落 error 说清是被停的。"""
+
+    async def fake_run(preset, prompt, *, cancel_check=None, **kwargs):
+        assert cancel_check is not None
+        assert await cancel_check() is True
+        return RunResult(
+            exit_code=-15, stdout="", stderr="", duration_s=1.0, cancelled=True
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+    listener = _listener(tmp_path)
+    await _patch_chat_context(monkeypatch, listener)
+    listener._stop.set()
+
+    await listener._run_session(
+        {
+            "session_id": "wake:141",
+            "agent_id": AGENT_7,
+            "batch_id": "turn-s2",
+            "event_payload": {},
+        }
+    )
+
+    kinds = listener.client.kinds()
+    assert "done" not in kinds  # 没有空 partial
+    assert kinds[-1] == "error"
+    payload = listener.client.batches[-1][1]["payload"]
+    assert payload["stopped"] is True
+    assert "listener 停止" in payload["message"]
+    assert listener.client.done_outcome == "partial"
+
+
+async def test_user_cancel_still_reports_cancelled_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """平台上的用户取消不受影响：仍是「已中断（用户取消）」，不标 partial。"""
+
+    async def fake_run(preset, prompt, *, cancel_check=None, **kwargs):
+        assert cancel_check is not None
+        assert await cancel_check() is True
+        return RunResult(
+            exit_code=-9, stdout="", stderr="", duration_s=2.0, cancelled=True
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+    listener = _listener(tmp_path)
+    listener.client.cancel_requested = True
+    await _patch_chat_context(monkeypatch, listener)
+
+    await listener._run_session(
+        {
+            "session_id": "wake:142",
+            "agent_id": AGENT_7,
+            "batch_id": "turn-s3",
+            "event_payload": {},
+        }
+    )
+
+    kinds = listener.client.kinds()
+    assert kinds[-1] == "error"
+    payload = listener.client.batches[-1][1]["payload"]
+    assert payload["cancelled"] is True
+    assert "stopped" not in payload
+    assert listener.client.done_outcome == "blocked"
+
+
+async def test_cancelled_task_finalises_produced_text_as_partial(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """任务直接被取消（Ctrl+C / asyncio.run 收尾）：`_finalize_stopped_turn` 兜底落 partial。"""
+    import asyncio
+
+    import pytest
+
+    produced = "半截：主线在算力"
+    started = asyncio.Event()
+
+    async def fake_run(preset, prompt, *, on_line=None, **kwargs):
+        if on_line is not None:
+            await on_line(produced)
+        started.set()
+        await asyncio.sleep(3600)  # 挂住，等外面 cancel
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+    listener = _listener(tmp_path)
+    await _patch_chat_context(monkeypatch, listener)
+
+    task = asyncio.create_task(
+        listener._run_session(
+            {
+                "session_id": "wake:143",
+                "agent_id": AGENT_7,
+                "batch_id": "turn-s4",
+                "event_payload": {},
+            }
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=10)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    kinds = listener.client.kinds()
+    assert kinds[-1] == "done"
+    payload = listener.client.batches[-1][1]["payload"]
+    assert payload["text"] == produced
+    assert payload["partial"] is True
+    assert payload["stopped"] is True
+
+
+async def test_pending_outbox_terminal_blocks_rerun(tmp_path: Path, monkeypatch) -> None:
+    """终态还压在本地 outbox（服务端没收到）：先补发，不重跑，不产生第二条回复。"""
+    calls: list[int] = []
+
+    async def fake_run(preset, prompt, **kwargs):
+        calls.append(1)
+        return RunResult(exit_code=0, stdout="重跑出来的第二份回答", stderr="", duration_s=1.0)
+
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
+    listener = _listener(tmp_path)
+    await _patch_chat_context(monkeypatch, listener)
+    assert listener.outbox.enqueue(
+        "turn-s5",
+        kind="done",
+        payload={"text": "上次已经答过"},
+        source_event_id="run-1:done",
+    )
+
+    outcome = await listener._run_session(
+        {
+            "session_id": "wake:144",
+            "agent_id": AGENT_7,
+            "batch_id": "turn-s5",
+            "event_payload": {},
+        }
+    )
+
+    assert outcome is None  # 跳过本轮（和「已有终态」同一条路径）
+    assert calls == []  # 没重跑 CLI
+    assert listener.client.done_outcome == "blocked"
+    assert listener.outbox.count() == 0  # 补发成功，本地队列清空
+    kinds = listener.client.kinds()
+    assert "done" in kinds  # 补发把终态送出去了（附带一条「补发完成」progress）
+    dones = [e for _, e in listener.client.batches if e["kind"] == "done"]
+    assert [e["payload"]["text"] for e in dones] == ["上次已经答过"]

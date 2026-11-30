@@ -497,6 +497,16 @@ async def run_cli_streaming(
             asyncio.gather(pump_stdout(), pump_stderr(), process.wait()), timeout=timeout
         )
         timed_out = False
+    except asyncio.CancelledError:
+        # 上层任务被取消（Ctrl+C / 关闭控制台 / listener 退出）：子进程必须一起收掉。
+        # 只取消协程的话 CLI 还活着，它继承的管道不会关，pump 读不到 EOF——这一轮会
+        # 挂到系统把整棵树杀掉（Windows 关闭控制台只给几秒），期间已产出的正文也就
+        # 来不及按 partial 落库。
+        try:
+            await asyncio.wait_for(_kill_tree(process), timeout=5)
+        except (TimeoutError, asyncio.CancelledError):
+            logger.warning("取消后杀进程树超时（pid=%s）", process.pid)
+        raise
     except TimeoutError:
         await _kill_tree(process)
         timed_out = True
