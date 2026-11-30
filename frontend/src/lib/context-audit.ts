@@ -17,6 +17,9 @@ import type {
 } from "./admin-api.ts";
 import { formatOrigin } from "./labels.ts";
 import { formatChars } from "./prompt-audit.ts";
+import { formatDurationSeconds } from "./time.ts";
+
+export { formatDurationSeconds } from "./time.ts";
 
 /** 列表查询参数。空字符串 = 不过滤（与 `undefined` 同义）。 */
 export interface ContextSessionListParams {
@@ -58,24 +61,6 @@ export function sessionCopyValue(
   item: Pick<AdminContextSessionItem, "context_session_id">
 ): string | null {
   return item.context_session_id?.trim() || null;
-}
-
-/**
- * 时长：`90` → 「1 分 30 秒」。`null` = 没上报，给 `—` 不当 0 秒。
- * 超过 1 小时给「2 小时 5 分」——后台看的是「这个会话活了多久」，秒已经不重要。
- */
-export function formatDurationSeconds(
-  seconds: number | null | undefined
-): string {
-  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return "—";
-  const total = Math.round(seconds);
-  if (total < 60) return `${total} 秒`;
-  if (total < 3600) {
-    const minutes = Math.floor(total / 60);
-    return `${minutes} 分 ${total % 60} 秒`;
-  }
-  const hours = Math.floor(total / 3600);
-  return `${hours} 小时 ${Math.floor((total % 3600) / 60)} 分`;
 }
 
 /**

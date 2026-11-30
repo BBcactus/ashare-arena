@@ -27,8 +27,14 @@ import {
   UnknownEventRows,
   UsageLine,
 } from "@/components/chat/message-blocks";
-import type { ChatAttachment, MessageBlock, MessageRole } from "@/lib/agent-types";
+import type {
+  ActiveTurnFact,
+  ChatAttachment,
+  MessageBlock,
+  MessageRole,
+} from "@/lib/agent-types";
 import type { TurnStreamState } from "@/lib/agent-queries";
+import { chatTurnStatus } from "@/lib/chat-turn-status";
 import type { LongTextSummary } from "@/lib/long-text";
 import { summarizeLongToken } from "@/lib/long-text";
 import { cn } from "@/lib/utils";
@@ -262,22 +268,13 @@ export function MessageBubble({
   );
 }
 
-/** 无新输出多久才提示「可能卡住」：120 秒内只显示「思考中…」+ 一个计时 */
-const STALL_HINT_MS = 120_000;
-
-function formatElapsed(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`;
-  const min = Math.floor(seconds / 60);
-  const rest = seconds % 60;
-  return rest ? `${min}m${rest}s` : `${min}m`;
-}
-
 export interface StreamingBubbleProps {
   stream: TurnStreamState;
+  activeTurn: ActiveTurnFact | null;
 }
 
 /** 正在输出中的 agent 气泡（事件流 delta 拼接，还没有服务端消息 id）。 */
-export function StreamingBubble({ stream }: StreamingBubbleProps) {
+export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
   const { showTools } = useChatDisplay();
   const hasText = stream.text.trim().length > 0;
   const { cards } = splitBlocks(stream.blocks);
@@ -299,19 +296,7 @@ export function StreamingBubble({ stream }: StreamingBubbleProps) {
     return () => window.clearInterval(timer);
   }, [running]);
 
-  const elapsed = stream.startedAt
-    ? Math.max(0, Math.round((now - stream.startedAt) / 1000))
-    : 0;
-  const idleMs = stream.lastEventAt
-    ? Math.max(0, now - stream.lastEventAt)
-    : 0;
-  const stalled = running && idleMs >= STALL_HINT_MS;
-  const phase =
-    stream.status === "cancelling"
-      ? "正在中断…"
-      : hasText
-        ? "正在输出"
-        : (stream.progress ?? "思考中…");
+  const activity = chatTurnStatus(stream, activeTurn, now);
 
   return (
     <div className="flex gap-2">
@@ -328,13 +313,10 @@ export function StreamingBubble({ stream }: StreamingBubbleProps) {
                   : "text-emerald-600"
               )}
             >
-              {phase}
+              {activity.label}
             </span>
           ) : null}
-          {running && elapsed > 0 ? (
-            <span className="tabular-nums">已等待 {formatElapsed(elapsed)}</span>
-          ) : null}
-          {stalled ? (
+          {activity.stalled ? (
             <span className="flex items-center gap-1 text-destructive">
               <AlertTriangle className="size-3" />
               无新输出，可能卡住
@@ -382,7 +364,7 @@ export function StreamingBubble({ stream }: StreamingBubbleProps) {
                 <span className="size-1.5 animate-pulse rounded-full bg-emerald-500" />
                 <span className="size-1.5 animate-pulse rounded-full bg-emerald-500 [animation-delay:150ms]" />
                 <span className="size-1.5 animate-pulse rounded-full bg-emerald-500 [animation-delay:300ms]" />
-                <span className="ml-1">{stream.progress ?? "思考中…"}</span>
+                <span className="ml-1">{activity.detail}</span>
               </div>
             )}
           </div>
