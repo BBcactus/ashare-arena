@@ -477,7 +477,7 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | GET | `/portfolio/order?status=&date=&account_id=` | 当日委托，同上回显 |
 | GET | `/portfolio/trade?date=&account_id=` | 当日成交，同上回显 |
 | GET | `/portfolio/order/{id}?account_id=` | 单笔委托（`account_id` 与委托账户不一致 → 404 `order.not_found`） |
-| POST | `/order` | 下单（body 可选 `account_id`；走风控前置：角色闸门 → 比赛账户闸门 → kill_switch → 时段/auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → mandate，返回已入队） |
+| POST | `/order` | 下单（body 可选 `account_id`；走风控前置：角色闸门 → 比赛账户闸门 → kill_switch → 时段/auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → 账户规则（板块/打法，只拦 BUY）→ mandate，返回已入队） |
 | POST | `/order/{id}/cancel` | 撤单（异步受理；body 可选 `account_id`，与委托账户不一致 → 404 `order.not_found`） |
 | GET | `/risk/breakers?status=active\|cleared\|all&limit=` | 熔断列表（默认只看生效中的） |
 | GET | `/risk/kill-switch` | 全局紧急停止状态（`enabled/by/reason/since`，前端横幅用） |
@@ -491,6 +491,8 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | `risk.bad_qty` / `risk.price_out_of_cage` | market | 申报单位/价格笼子不对，市场根本不接 |
 | `risk.insufficient_cash` / `risk.insufficient_position` | broker | 券商层资金/持仓不足 |
 | `risk.mandate.position` / `.gross` / `.daily_loss` / `.trades` | platform | 超出 agent 的 mandate |
+| `risk.mandate.board` | platform | 买入的板块（`board_of(code)`）不在账户 `rules.allowed_boards` 内；`detail` 给 `board`（key）、`board_label`（中文）、`allowed_boards`。只拦 BUY，卖出/平仓/撤单永远放行 |
+| `risk.mandate.playbook` / `.forbidden` | platform | 账户打法白名单不放行该单打法，或打法在账户禁买名单里；`detail` 给 `playbook` / 允许或禁用列表 |
 | `risk.breaker.daily_loss` | platform | 当日已熔断，只许平仓（`POST /risk/breakers/{id}/clear` 人工解除） |
 | `risk.breaker.anomaly_pause` | platform | 当日已异常暂停（单笔 > 20 万 / 每小时 ≥ 20 笔 / 当日 ≥ 100 笔），只许平仓，人工解除同一入口 |
 | `risk.held_session_forbidden` | platform | 平台自动唤醒（`X-Arena-Session` 的 access=held）在非交易时段下单（`detail.phase` 给当时时段） |

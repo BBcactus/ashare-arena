@@ -177,8 +177,8 @@ def check_account_rules(
         return AccountRuleViolation(
             code=CODE_BOARD,
             message=(
-                f"账户未开通{MARKET_LABELS[board]}权限，不能买入 {code}；"
-                f"本账户允许买入的板块：{boards_label(rules.allowed_boards)}"
+                f"本账户未开通{MARKET_LABELS[board]}（{board.value}）买入权限，"
+                f"不能买入 {code}；本账户可买板块：{boards_label(rules.allowed_boards)}"
             ),
             detail={
                 "board": board.value,

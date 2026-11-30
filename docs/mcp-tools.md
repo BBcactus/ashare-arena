@@ -84,7 +84,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 |---|---|
 | `max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` | 单票、总仓、日亏上限，比例范围 (0,1] |
 | `max_trades_per_day` | 每日笔数上限，0–1000 的整数 |
-| `allowed_boards` | 完整替换可买板块列表。主板 main、创业板 gem、科创板 star、北交所 bse。空数组禁止所有板块买入，已有持仓仍可卖出 |
+| `allowed_boards` | 完整替换可买板块列表。主板 main、创业板 gem、科创板 star、北交所 bse。空数组禁止所有板块买入，已有持仓仍可卖出。**服务端强制**：下单链按 `board_of(code)` 校验，越界买入返回 `risk.mandate.board`（`detail` 带 `board` / `allowed_boards`），不是提示词约束 |
 | `allowed_playbooks` | 完整替换允许买入的打法 key 列表。空数组取消白名单，账户已有的禁用打法仍然优先 |
 
 可编辑本人在用的个人账户，比赛账户展示赛制规则。只传本次要改的字段。角色的 mandate 和建议打法用于开户模板，`role_update` 修改角色，`playbook_update` 修改打法模板。账户的**主打法**由 `account.playbook_id` 决定（agent 用 `account_playbook_bind` 设，owner 用 `PUT /my/accounts/{id}/playbook`）；未设置时跟随 Agent 主打法，下单闸门按「账户主打法 → Agent 主打法 → 白名单」校验，存量白名单收紧后不会自动清空账户打法但会拒单（`risk.mandate.playbook`）。白名单本身不自动绑定主打法。自动执行与每日自主额度仍由 Agent 设置管理。
