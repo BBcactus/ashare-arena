@@ -158,6 +158,9 @@ class ListIndexes:
             "source": "db",
             "final": final,
             "stale": self._cn_stale(trade_date, final, now) if trade_date else False,
+            # 交易时段本该有实时价却没拿到时的原因（唤醒 prompt 据此写「实时不可用」）；
+            # 不需要实时（休市/收盘后）与叠加成功都留 None。
+            "live_missing": None,
             "continuous": defn.continuous,
         }
 
@@ -192,30 +195,42 @@ class ListIndexes:
             # 外盘的“收盘”按各市场 CLOSE_AT 判定；数据本身是日线，不存在盘中值。
             "final": bool(trade_date) and index_catalog.is_final(defn, trade_date, now),
             "stale": _is_stale(defn.secid, trade_date, now) if trade_date else False,
+            "live_missing": None,
             "continuous": defn.continuous,
         }
 
     async def _overlay_live(
         self, built: list[tuple[index_catalog.IndexDef, dict]], now: datetime
     ) -> None:
-        """把盘中实时报价叠到「日线还没跟上」的行上；上游失败只 warning，不抛。"""
-        if self._live is None:
-            return
+        """把盘中实时报价叠到「日线还没跟上」的行上；上游失败只 warning，不抛。
+
+        「该打实时却没打成」的原因写在 `item["live_missing"]` 上：唤醒 prompt 要据此
+        明确告诉 agent「这是回落的收盘价，不是此刻的盘中价」，不能让旧值冒充实时。
+        """
         wanted = [(defn, item) for defn, item in built if self._needs_live(defn, item, now)]
         if not wanted:
+            return
+        if self._live is None:
+            for _, item in wanted:
+                item["live_missing"] = "实时通道未配置"
             return
         secids = list(dict.fromkeys(defn.secid for defn, _ in wanted))
         try:
             quotes = await self._live(secids)
         except Exception as exc:  # noqa: BLE001 - 实时源不可用要回落日线，不能 500
             logger.warning("指数实时报价获取失败，回落日线：%s", exc)
+            reason = f"实时源不可用（{type(exc).__name__}）"
+            for _, item in wanted:
+                item["live_missing"] = reason
             return
         if not isinstance(quotes, dict):
             quotes = {quote.secid: quote for quote in quotes}
         for defn, item in wanted:
             quote = quotes.get(defn.secid)
-            if quote is not None:
-                self._apply_quote(defn, item, quote, now)
+            if quote is None:
+                item["live_missing"] = "实时源无该指数报价"
+                continue
+            item["live_missing"] = self._apply_quote(defn, item, quote, now)
 
     def _needs_live(self, defn: index_catalog.IndexDef, item: dict, now: datetime) -> bool:
         """这一行此刻是否应该有比本地日线更新的价格。
@@ -248,13 +263,14 @@ class ListIndexes:
 
     def _apply_quote(
         self, defn: index_catalog.IndexDef, item: dict, quote: IndexQuote, now: datetime
-    ) -> None:
+    ) -> str | None:
+        """叠加一条实时报价；**没叠上时返回原因**（`None` = 已采用）。"""
         price = _float(quote.price)
         if price is None:
-            return  # 停牌/无报价：保留日线值，绝不拿 0 顶上
+            return "实时源无有效价格"  # 停牌/无报价：保留日线值，绝不拿 0 顶上
         if not _is_newer_than_bar(defn, quote, item, now):
             # 上游缓存/延迟/节假日：报价不比库里那根日线新，标 live 就是假实时。
-            return
+            return "实时报价未更新（仍是上一次收盘）"
         prev_close = _float(quote.prev_close)
         if prev_close is None:
             prev_close = item.get("prev_close")
@@ -278,6 +294,7 @@ class ListIndexes:
         item["source"] = "live"
         item["final"] = False
         item["stale"] = False
+        return None
 
     def _cn_stale(self, latest: date | None, final: bool, now: datetime) -> bool:
         """落后「最近一个已收盘交易日」就算过期（交易日历优先，缺日历退回工作日推算）。"""

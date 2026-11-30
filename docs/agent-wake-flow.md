@@ -355,6 +355,35 @@ flowchart LR
   **当前分支代码仍是 `day` 打标**（`backend/app/system/domain/pulse_rules.py:120`），
   合入 item 85 后请按新代码复核本节。
 
+### 2.3 行情流的时间口径：盘中实时 / 收盘 / 回落
+
+唤醒 prompt 的 `## 本轮行情流（增量）` 里，指数段和池子的数据来源不同，时间口径必须逐段标清楚。
+
+- **池子（涨停/炸板/跌停、自选异动）**本来就取当日快照：`market_intraday` 最新一拍，
+  `captured_at` 是采集时点，渲染成 `（13:26 拍）`；超过 10 分钟标 `**陈旧**`。
+- **指数**在库里的最新日线永远落后一个交易日（当天那根 15:05 后才落库）。所以认领回执
+  冻结快照时（`backend/app/agent/application/prompt_claim.py` 的 `freeze_prompt_claim`）
+  会把行情容器的 `ListIndexes.execute` 传进 `GetWakeQuoteSnapshot`，交易时段把实时报价叠到
+  指数行上——**复用 REST 层同一套链路**（`backend/app/marketdata/application/get_indexes.py`
+  的 `_needs_live` 两档会话判定 + 东财 `ulist.np` 批量请求 + 10s 缓存），不在 prompt 里另打上游。
+
+三种渲染口径（`backend/app/agent/listener/prompt.py` 的 `_index_label` / `_index_item_mark`）：
+
+| 情况 | 渲染 | 数据 |
+|---|---|---|
+| 全部是实时报价 | `- 指数（实时 13:34）：上证指数 …` | `source="live"`，`as_of` = 报价时间戳 |
+| 全部是收盘日线、非回落 | `- 指数（11-30 收盘）：…` | `source="db"`，`as_of` = 日线交易日 |
+| 实时拿不到，回落收盘 | `- 指数（实时不可用，回落到 11-27 收盘）：…` | `fallback_reason` 非空，同时写进 `gaps` |
+| 各条口径不一致（部分实时） | `- 指数：上证指数 …（实时 13:34） ｜ 深证成指 …（11-27 收盘）` | 整组不标，逐条标 |
+
+不允许出现「写着某天收盘、其实是另一天」：`IndexQuote` 带 `source / observed_at /
+fallback_reason` 三个字段（`backend/app/analysis/domain/wake_snapshot.py`），渲染器只按这三个
+字段出文案，不猜日期。实时源抛异常或没返回该指数时**回落而不是丢段**，回落原因进 `gaps`。
+
+- **验证**：`backend/tests/test_wake_snapshot_intraday.py`（实时/收盘/失败回落/部分实时四态 +
+  真实 `ListIndexes` 链路 + 真库「库里只有上一交易日日线、`now` 在下一交易日盘中」场景）；
+  `backend/tests/test_wake_quote_snapshot.py` 锁死关掉开关时 prompt 逐字节不变。
+
 ## 3. 会话管理
 
 ### 3.1 四种「会话」不是一回事

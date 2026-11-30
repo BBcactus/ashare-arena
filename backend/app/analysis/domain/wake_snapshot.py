@@ -4,10 +4,15 @@
 三池家数、持仓浮盈亏、自选异动、关注板块。这些事实分散在 marketdata / trading /
 agent 三张库表里，直接塞进 prompt 会让 prompt.py 变成第二个数据层。
 
-**纯库读**（owner 2026-11-27 e2053）：所有字段都来自**已落库的采集结果**
-（`index_kline` / `market_intraday` / `oms_position` / `market.watch_hit` /
-`sector_flow_daily`），唤醒时绝不现场打上游。多 agent 接入时，每唤醒一次各打一次
-实时接口会按 agent 数量放大上游压力，所以这里宁可接受「库里最新」而不是「当下最新」。
+**库读 + 交易时段指数叠加实时**（owner 2026-11-27 e2053；2026-11-30 修指数段）：
+五组事实默认全部来自**已落库的采集结果**（`index_kline` / `market_intraday` /
+`oms_position` / `market.watch_hit` / `sector_flow_daily`）。唯一例外是指数：交易时段
+日线永远落后一个交易日，若只读库，prompt 会把上周五的收盘写成「本轮行情」——所以
+指数段在会话进行中叠一层实时报价（复用 `ListIndexes` 的批量 + 10s 缓存，不是每个
+指数打一次上游）；拿不到就回落收盘并**显式标注**「实时不可用，回落到 X 收盘」。
+
+多 agent 接入时，每唤醒一次各打一次实时接口会按 agent 数量放大上游压力，所以叠加
+只走共享缓存，且休市/收盘后一次上游都不打（`_needs_live` 判定）。
 
 **缺数据不当 0**（backend/CLAUDE.md §3 铁律）：某一组取不到就进 `gaps`、该组留
 `None`，prompt 渲染成「缺失/陈旧于 HH:MM」，绝不拿旧值冒充最新。
@@ -35,7 +40,12 @@ POSITION_STALE_AFTER_SECONDS = 900
 
 @dataclass(frozen=True, slots=True)
 class IndexQuote:
-    """一个指数的最新点位（`index_kline` 最新一根日线）。"""
+    """一个指数的最新点位：默认是 `index_kline` 最新一根日线，交易时段可被实时报价覆盖。
+
+    `source` 区分口径——`db` 是**收盘价**（`as_of` 为交易日），`live` 是**盘中报价**
+    （`observed_at` 为报价时间戳）。两者渲染出来必须一眼可辨：调用方不能拿一根
+    上一交易日的收盘价冒充此刻的盘中点位（owner 2026-11-30 报的那个 bug）。
+    """
 
     key: str
     name: str
@@ -43,6 +53,12 @@ class IndexQuote:
     change_pct: Decimal | None
     as_of: date | None
     stale: bool
+    #: `db` = 日线收盘；`live` = 交易时段实时报价（东财 ulist.np，10s 缓存）。
+    source: str = "db"
+    #: 实时报价自带的时间戳（只有 `source="live"` 时有值）；日线的时点看 `as_of`。
+    observed_at: datetime | None = None
+    #: 交易时段本该有实时价却没拿到时的原因（回落日线的证据，prompt 会写明回落）。
+    fallback_reason: str = ""
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -52,6 +68,9 @@ class IndexQuote:
             "change_pct": _number(self.change_pct),
             "as_of": self.as_of.isoformat() if self.as_of else None,
             "stale": self.stale,
+            "source": self.source,
+            "observed_at": to_cn(self.observed_at).isoformat() if self.observed_at else None,
+            "fallback_reason": self.fallback_reason,
         }
 
 
