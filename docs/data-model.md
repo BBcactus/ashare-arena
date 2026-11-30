@@ -704,6 +704,8 @@ budget          jsonb       -- {max_wakes_per_day:100, max_tokens_per_day:100000
 
 以 `(agent_id, event_id)` 为主键，`reason` 保存发布时已匹配该 Agent 却未单独唤醒的原因。只记录属于该 Agent 投递范围的事件，与事件同事务写入。队列状态继续从 `wake_queue` 读取。历史跳过原因不回填。
 
+`digest_delivered_at`（`timestamptz`，可空）是静默期资讯摘要的「已补投」标记：`reason='quiet_hours'` 且该列为 NULL 的行，会在静默窗口结束后的第一次唤醒里被收进摘要，认领时整批置为认领时刻（同一窗口每个 agent 只附一次）。非 `quiet_hours` 行永远为 NULL，不参与摘要。查询走部分索引 `ix_subscription_skip_quiet_pending`（`WHERE reason = 'quiet_hours' AND digest_delivered_at IS NULL`），见 `docs/event-subscription-flow.md` §静默期资讯摘要。
+
 ### news_batch_event（资讯批次成员）
 
 以 `(agent_id, event_id)` 为主键，`wake_id` 指向领取整批资讯的队列项。成员包含首条新闻。`event_id` 与 `wake_id` 分别外键关联 `event.id` 与 `wake_queue.id`，删除对应记录时级联清理成员。认领后集合固定，各成员共享 `wake_queue.status`，队列重试和收尾以整批为单位。

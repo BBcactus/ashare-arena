@@ -44,6 +44,11 @@ from app.shared.events.domain.models import (
     WakeItem,
     WakePolicyRecord,
 )
+from app.shared.events.domain.quiet_news import (
+    QUIET_HOURS_SKIP_REASON,
+    QuietNewsDigest,
+    QuietNewsItem,
+)
 from app.shared.events.domain.usage import TokenUsage, UsageSummary
 from app.shared.events.domain.visibility import visible_to_agent
 from app.shared.events.infrastructure.batch_delivery import expire_quotes, freeze_members
@@ -75,6 +80,29 @@ def _event(row: Event) -> EventRecord:
         trace_id=row.trace_id or "",
         as_of=row.as_of,
         created_at=row.created_at,
+    )
+
+
+def _quiet_news_item(row: Event) -> QuietNewsItem:
+    """新闻事件行 → 摘要条目（标题缺失时退回摘要首句，`news_id` 认不出就留空）。"""
+    payload = row.payload or {}
+    title = str(payload.get("title") or "").strip()
+    if not title:
+        title = str(payload.get("summary") or "").strip()
+    news_id: int | None = None
+    raw_id = payload.get("news_id")
+    try:
+        if raw_id is not None:
+            news_id = int(raw_id)
+    except (TypeError, ValueError):
+        news_id = None
+    return QuietNewsItem(
+        event_id=row.id,
+        news_id=news_id,
+        as_of=row.as_of,
+        title=title,
+        source=str(payload.get("source") or ""),
+        severity=int(row.severity),
     )
 
 
@@ -566,6 +594,58 @@ class SqlEventStore:
             .where(NewsBatchEvent.wake_id == wake_id, NewsBatchEvent.outcome.is_(None)).order_by(Event.as_of, Event.id)
         )
         return [_event(row) for row in rows]
+
+    async def claim_quiet_news_digest(
+        self, agent_id: UUID, *, now: datetime, limit: int,
+    ) -> QuietNewsDigest | None:
+        # 「静默期没成批投递」的判据就两条：发布时记了 reason='quiet_hours' 的跳过行、
+        # 还没补过摘要。走部分索引 `ix_subscription_skip_quiet_pending`，不扫普通跳过行。
+        pending = and_(
+            SubscriptionSkip.agent_id == agent_id,
+            SubscriptionSkip.reason == QUIET_HOURS_SKIP_REASON,
+            SubscriptionSkip.digest_delivered_at.is_(None),
+            Event.type == "market.news_flash",
+        )
+        total, range_start, range_end = (
+            await self.session.execute(
+                select(func.count(), func.min(Event.as_of), func.max(Event.as_of))
+                .select_from(SubscriptionSkip)
+                .join(Event, Event.id == SubscriptionSkip.event_id)
+                .where(pending)
+            )
+        ).one()
+        if not total:
+            return None
+        rows = (
+            await self.session.scalars(
+                select(Event)
+                .join(SubscriptionSkip, SubscriptionSkip.event_id == Event.id)
+                .where(pending)
+                # 重要度从高到低（0=P0 先），同档按发生时间正序
+                .order_by(Event.severity, Event.as_of, Event.id)
+                .limit(max(0, limit))
+            )
+        ).all()
+        # 标记已补投：**全部**待补行（含没展示出来的），否则下次唤醒会把同一窗口再弹一遍。
+        # 认领侧已按 agent 加 advisory lock，同一 agent 的并发认领串行，不会重复摘。
+        await self.session.execute(
+            update(SubscriptionSkip)
+            .where(
+                SubscriptionSkip.agent_id == agent_id,
+                SubscriptionSkip.reason == QUIET_HOURS_SKIP_REASON,
+                SubscriptionSkip.digest_delivered_at.is_(None),
+                SubscriptionSkip.event_id.in_(
+                    select(Event.id).where(Event.type == "market.news_flash")
+                ),
+            )
+            .values(digest_delivered_at=now)
+        )
+        return QuietNewsDigest(
+            range_start=range_start,
+            range_end=range_end,
+            total=int(total),
+            items=tuple(_quiet_news_item(row) for row in rows),
+        )
 
     async def event_receipts_for(self, agent_id: UUID, events: Sequence[int]) -> dict[int, dict]:
         rows = await self.session.execute(select(NewsBatchEvent.event_id, NewsBatchEvent.outcome,

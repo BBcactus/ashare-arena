@@ -293,8 +293,13 @@ _NEWS_SOURCE_LABELS = {
 }
 
 
+def news_source_label(source: Any) -> str:
+    """资讯来源代码 → 中文名（静默期资讯摘要等读侧复用同一张表，别各写一份）。"""
+    return _NEWS_SOURCE_LABELS.get(str(source or ""), "资讯快讯")
+
+
 def _render_news_flash(payload: dict[str, Any]) -> tuple[str, str]:
-    label = _NEWS_SOURCE_LABELS.get(_text(payload, "source"), "资讯快讯")
+    label = news_source_label(_text(payload, "source"))
     headline = first_sentence(_text(payload, "title", "summary", "content"), TITLE_MAX - 7)
     title = clip(f"{label} · {headline}" if headline else label, TITLE_MAX)
     published = _text(payload, "published_at")
