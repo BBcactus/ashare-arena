@@ -25,6 +25,7 @@ from app.competition.domain.contest_prompt import (
 )
 from app.competition.domain.models import (
     CONTEST_ANNOUNCED_EVENT,
+    CONTEST_AUTONOMY_EVENTS,
     DEFAULT_PARAMS,
     DURATION_DAYS,
     ZERO,
@@ -525,9 +526,15 @@ CONTEST_LIFECYCLE_EVENTS: tuple[str, ...] = (
 )
 
 
-async def _ensure_lifecycle_subscriptions(repo: ContestRepositoryPort, agent_id: UUID) -> None:
-    """把参赛生命周期事件并入该 agent 的订阅（只加不删，幂等）。"""
-    for event_type in CONTEST_LIFECYCLE_EVENTS:
+async def _ensure_lifecycle_subscriptions(
+    repo: ContestRepositoryPort, agent_id: UUID
+) -> None:
+    """把参赛即需订阅的赛事事件并入该 agent 的订阅（只加不删，幂等）。
+
+    生命周期（报名/退赛/淘汰/结算）+ 赛事事件源（名次/赛程/对手调仓，item 377）。
+    两类都走定向投递（payload.target_agent_id），不订排行榜。
+    """
+    for event_type in (*CONTEST_LIFECYCLE_EVENTS, *CONTEST_AUTONOMY_EVENTS):
         await repo.ensure_wake_subscription(agent_id, event_type)
 
 

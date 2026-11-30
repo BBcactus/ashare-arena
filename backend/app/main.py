@@ -59,6 +59,10 @@ from app.analysis.infrastructure.repository import (
 )
 from app.competition.api.admin_routes import router as admin_contest_router
 from app.competition.api.routes import router as competition_router
+from app.competition.application.contest_autonomy import (
+    ContestSessionClose,
+    ContestSessionOpen,
+)
 from app.competition.application.contests import ScanContestBusts
 from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAccountAdapter
 from app.competition.infrastructure.sql_repository import SqlContestRepository
@@ -657,6 +661,28 @@ async def lifespan(app: FastAPI):
             ).execute()
 
     scheduler.add_daily_job("contest-bust-scan", time(15, 35), _scan_contest_busts)
+
+    # 赛事事件源（item 377）：比赛不靠背规则、靠「给输入 + 逼自驱」。
+    # 盘前给参赛 agent 昨日名次 + 今日日程，收盘后给今日名次 + 名次变化 + 对手调仓。
+    def _contest_autonomy_repos(session):
+        return (
+            SqlContestRepository(session),
+            SqlAgentDirectory(),
+            TradingAccountAdapter(settings, trading.market),
+        )
+
+    async def _contest_session_open() -> dict:
+        async with session_scope() as session:
+            repo, directory, accounts = _contest_autonomy_repos(session)
+            return await ContestSessionOpen(repo, directory, accounts).execute()
+
+    async def _contest_session_close() -> dict:
+        async with session_scope() as session:
+            repo, directory, accounts = _contest_autonomy_repos(session)
+            return await ContestSessionClose(repo, directory, accounts).execute()
+
+    scheduler.add_daily_job("contest-session-open", time(9, 15), _contest_session_open)
+    scheduler.add_daily_job("contest-session-close", time(15, 10), _contest_session_close)
 
     # 龙头候选池：涨停池 15:05、情绪 15:07、资金流 15:20、题材 15:21 就绪后打分（覆盖式，可重算）
     async def _refresh_candidates() -> dict:

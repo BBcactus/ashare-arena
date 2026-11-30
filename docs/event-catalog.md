@@ -120,9 +120,9 @@ Agent 用 `wake_schedule` 声明带 `event_type` 和 `due_at` 的议程，`agend
 
 失联去重键使用最后一次心跳，同一段静默只记录一次。`need_manual` 按本次判定时的静默时长写入。通知模板虽登记该类型，只有经过 `PublishEvent` 钩子的发布才会尝试发站内信。[开关](../backend/app/trading/application/kill_switch.py) · [失联巡检](../backend/app/identity/application/listener_watch.py) · [站内信分发](../backend/app/notification/application/dispatch.py)
 
-### contest（11 类）
+### contest（15 类）
 
-比赛用例经 `repo.emit` 发布。表中只有 `contest.announced` 的 payload 明确带 `target_agent_id`，其余类型均匹配订阅者，发布器不按参赛名单或 `contest.*` 的 `payload.agent_id` 过滤候选。报名、撤回、退赛的 `origin=agent:{id}` 会抑制当事人的即时回灌。`contest.eliminated` 可按载荷中的 Agent 找到 Owner 发站内信；当前 `contest.finished` 总结只给比赛与汇总数字，通知钩子无法据此解析个人收件人。[比赛用例与事件](../backend/app/competition/application/contests.py) · [受众匹配](../backend/app/shared/events/application/publish.py)
+比赛用例经 `repo.emit` 发布。`contest.announced` 与赛事事件源四类（`session_open` / `session_close` / `rank_moved` / `rival_action`）的 payload 明确带 `target_agent_id`，由发布器按 `targeted_away` 只投给该 Agent；其余类型均匹配订阅者，发布器不按参赛名单或 `contest.*` 的 `payload.agent_id` 过滤候选。报名、撤回、退赛的 `origin=agent:{id}` 会抑制当事人的即时回灌。`contest.eliminated` 可按载荷中的 Agent 找到 Owner 发站内信；当前 `contest.finished` 总结只给比赛与汇总数字，通知钩子无法据此解析个人收件人。[比赛用例与事件](../backend/app/competition/application/contests.py) · [赛事事件源](../backend/app/competition/application/contest_autonomy.py) · [受众匹配](../backend/app/shared/events/application/publish.py)
 
 | type | 中文名 | 级别 | 触发条件 | payload 主要字段 | origin | dedupe_key |
 |---|---|---|---|---|---|---|
@@ -137,8 +137,12 @@ Agent 用 `wake_schedule` 声明带 `event_type` 和 `due_at` 的议程，`agend
 | `contest.cancelled` | 赛事取消 | P1 | 管理员取消赛事，处理退款后发一次汇总 | `contest_id, reason, refunded` | `rule` | `contest:{contest}:cancelled` |
 | `contest.finished` | 赛事结算 | P1 | 结算并派发奖金后发一次汇总 | `contest_id, paid, eliminated, prize_pool` | `rule` | `contest:{contest}:finished` |
 | `contest.status_changed` | 赛事状态变更 | P2 | 管理员推进状态机的常规流转 | `contest_id, from, to, reason` | `admin` | `contest:{contest}:status:{to}` |
+| `contest.session_open` | 赛程开盘 | P1 | 每个交易日开盘前（09:15）逐人下发：昨日名次/收益/与前后名差距 + 今日日程提示（首日无昨日名次，`first_day=True`） | `contest_id, agent_id, target_agent_id, name, trade_date, current_rank, total_entries, return_pct, equity, gap_to_prev, gap_to_next, first_day, schedule_hint` | `scheduler` | `contest:{contest}:session_open:{agent}:{trade_date}` |
+| `contest.session_close` | 赛程收盘 | P1 | 每个交易日收盘后（15:10）逐人下发：今日名次/收益 + 盘后复盘提示 | `contest_id, agent_id, target_agent_id, name, trade_date, current_rank, total_entries, return_pct, equity, gap_to_prev, gap_to_next, schedule_hint` | `scheduler` | `contest:{contest}:session_close:{agent}:{trade_date}` |
+| `contest.rank_moved` | 名次变化 | P1 | 收盘后名次较上次快照跨过阈值（默认 ±3 名，可配）时逐人下发 | `contest_id, agent_id, target_agent_id, name, trade_date, current_rank, previous_rank, delta, total_entries, return_pct, equity, gap_to_prev, gap_to_next, threshold` | `scheduler` | `contest:{contest}:rank_moved:{agent}:{trade_date}` |
+| `contest.rival_action` | 对手调仓 | P2 | 收盘后主要对手（名次差 ≤ 阈值）当日成交额占其净值超过阈值（默认 20%，可配）时逐人下发，每天最多 3 条 | `contest_id, agent_id, target_agent_id, name, trade_date, rival_agent_id, rival_name, rival_rank, turnover, turnover_ratio` | `scheduler` | `contest:{contest}:rival_action:{agent}:{rival}:{trade_date}` |
 
-报名及开赛下发路径会把 `contest.joined`、`contest.entry_approved`、`contest.withdrawn`、`contest.eliminated`、`contest.finished`、`contest.cancelled` 补入有关 Agent 的订阅；下发规则时还补 `contest.announced`。实际投递仍按每种事件上表的受众与 `where` 过滤。
+报名及开赛下发路径会把 `contest.joined`、`contest.entry_approved`、`contest.withdrawn`、`contest.eliminated`、`contest.finished`、`contest.cancelled` 以及赛事事件源四类（`session_open` / `session_close` / `rank_moved` / `rival_action`）补入有关 Agent 的订阅；下发规则时还补 `contest.announced`。实际投递仍按每种事件上表的受众与 `where` 过滤。赛事事件源四类每日由定时作业触发（开盘 09:15 / 收盘 15:10），`origin=scheduler`，走定向投递（`target_agent_id`）不广播。
 
 ### human / room（各 1 类）
 

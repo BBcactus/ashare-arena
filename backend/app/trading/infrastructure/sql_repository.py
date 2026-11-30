@@ -964,6 +964,23 @@ class SqlTradingRepository:
             stmt = stmt.where(OmsTrade.side == str(side))
         return int((await self.session.execute(stmt)).scalar() or 0)
 
+    async def sum_turnover(self, account_id: UUID, trade_date: date) -> Decimal:
+        """当日成交额合计（item 377：`contest.rival_action` 的大额调仓信号）。
+
+        口径 = 该账户在 `trade_date` 当日所有 `oms_trade` 的 `amount` 之和。
+        成交额是买卖双方都记，但一个账户单边的日成交额本身就是「今天动得大不大」
+        的直观量；无成交返回 0。
+        """
+        start = to_utc(combine_cn(trade_date, time.min))
+        end = to_utc(combine_cn(trade_date + timedelta(days=1), time.min))
+        stmt = select(func.coalesce(func.sum(OmsTrade.amount), 0)).where(
+            OmsTrade.account_id == account_id,
+            OmsTrade.traded_at >= start,
+            OmsTrade.traded_at < end,
+        )
+        value = await self.session.scalar(stmt)
+        return Decimal(str(value or 0))
+
     async def count_orders_since(
         self, account_id: UUID, since: datetime, *, until: datetime | None = None
     ) -> int:

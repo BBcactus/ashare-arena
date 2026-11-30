@@ -309,8 +309,8 @@ def test_signature_changes_when_entry_disappears() -> None:
 def test_rebuild_fingerprint_includes_competition_signature() -> None:
     me = _me()
     assert rebuild_fingerprint(me, "sig-a") != rebuild_fingerprint(me, "sig-b")
-    # v3（item 368）：tools 段只留工具名 + competition 段改清单表格，必须让存量会话重建
-    assert PROMPT_BUILD_VERSION == 3
+    # v4（item 377）：competition 段加「处境 / 要求 / 赢才有意义」三行，必须让存量会话重建
+    assert PROMPT_BUILD_VERSION == 4
 
 
 def test_rebuild_fingerprint_tracks_role_and_playbook_prompt_content() -> None:

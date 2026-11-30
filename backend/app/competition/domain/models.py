@@ -20,6 +20,23 @@ ZERO = Decimal("0.00")
 #: 放 domain 是因为 infrastructure 读事件记录时不能反过来 import application。
 CONTEST_ANNOUNCED_EVENT = "contest.announced"
 
+#: 赛事事件源（item 377）：比赛不靠背规则、靠「给输入 + 逼自驱」。
+#: 这四类按参赛名单定向投递（payload 带 `target_agent_id`），由日终/定时作业产出，
+#: 走既有事件中枢，不新建与 `contest.joined` / `contest.announced` 等生命周期事件同义的类型。
+CONTEST_RANK_MOVED_EVENT = "contest.rank_moved"
+CONTEST_SESSION_OPEN_EVENT = "contest.session_open"
+CONTEST_SESSION_CLOSE_EVENT = "contest.session_close"
+CONTEST_RIVAL_ACTION_EVENT = "contest.rival_action"
+
+#: 参赛即需订阅的赛事事件源（item 377）：与生命周期订阅同一策略——只补这几条定向事件，
+#: 不订排行榜（排名天天变，订阅了就是给自己刷唤醒）。
+CONTEST_AUTONOMY_EVENTS: tuple[str, ...] = (
+    CONTEST_RANK_MOVED_EVENT,
+    CONTEST_SESSION_OPEN_EVENT,
+    CONTEST_SESSION_CLOSE_EVENT,
+    CONTEST_RIVAL_ACTION_EVENT,
+)
+
 
 class ContestStatus(StrEnum):
     """七态 + 取消（contest-config §4）。只允许顺向流转。"""
@@ -93,6 +110,9 @@ def _validate_params(params: dict) -> None:
             raise ValueError(f"赛制参数 {key} 必须是数字")  # noqa: TRY004 — 统一由用例转 400
         if not low <= value <= high:
             raise ValueError(f"赛制参数 {key} 必须在 {low} ~ {high}")
+    rank_move = params.get("rank_move_threshold")
+    if rank_move is not None and isinstance(rank_move, float):
+        raise ValueError("赛制参数 rank_move_threshold 必须是整数（名次没有半个）")
     forbidden = params.get("forbidden")
     if forbidden is not None and (
         not isinstance(forbidden, list)
@@ -278,3 +298,19 @@ class AgentRecordSummary:
             "bust_rate": str(self.bust_rate.quantize(step)),
             "best_rank": self.best_rank,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class ContestRankRecord:
+    """每日名次快照（item 377）：`contest.rank_moved` 的对比基线。
+
+    只存三个 derived 值（名次/收益率/净值），不存持仓与成交明细；明细由排行榜接口
+    实时算。首日无基线，所以首日不发名次变化事件。
+    """
+
+    contest_id: int
+    agent_id: UUID
+    trade_date: date
+    rank: int
+    return_pct: Decimal
+    equity: Decimal

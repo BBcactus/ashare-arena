@@ -124,6 +124,8 @@ code_anchor: [backend/app/competition/application/contests.py, backend/app/compe
 - 链路：`domain/visibility.py`（纯函数，注入 now）→ `application/contests.py::GetLeaderboard`（行内 `positions_detail`）→ `api/routes.py::leaderboard`；明细数据来自 `infrastructure/adapters.py::TradingAccountAdapter.snapshot` 新增的 `AccountSnapshot.positions_detail`。
 - 原状（缺口期）：`GetLeaderboard` 的 `updated_at=now_cn()`、`equity` 按**实时行情**重估，**没有任何时间可见性约束**；`positions` 只是数量、无明细。
 
+- **赛事事件源的口径（item 377，已遵守）**：`rival_action` 只在**收盘后**（15:10 `session_close` 作业）才发，不发盘中调仓；`session_open` 只带**昨日**名次快照（首日无快照则 `first_day=True`）。即「盘中只喂昨日、对手动作收盘后才给」，与「盘中只能看昨天、收盘看实时」的可见性目标同向，不把实时对手动作提前泄露给盘中 agent。
+
 ### 1.8 退赛 / 结束（归档、退本金、事后可查）
 
 - **开赛后主动退赛**：`contests.py` `WithdrawContest`（`routes.py:145`）：`status=WITHDRAWN`，**报名费不退**（钱已进奖金池）；榜单跳过 WITHDRAWN。**item 373 起本金按当时市值回流**：`release_contest_account` 撤在途委托 → 持仓按最新价折算 (`convert`) → 归档 → 可用现金全额回本金池；回执/事件带 `capital_returned`。顺序是「先动钱后改状态」：中途崩溃时钱已回、报名仍 ACTIVE，重试幂等；反序会让「已退赛却拿不回本金」不可恢复。
@@ -174,6 +176,7 @@ code_anchor: [backend/app/competition/application/contests.py, backend/app/compe
 | 9 | 比赛账户资金转出硬拦截 | `capital.py:228-232` |
 | 10 | 比赛账户**追加本金**硬拦截（报名后即拒，唯一放行是首次注资） | `contest_gate.ensure_contest_topup_allowed`；`capital.py` `AllocateCapital` 调用点；`_fund_contest_account` 传 `initial_funding=True`（item 374） |
 | 11 | 取消报名 / 退赛的**本金回流**：撤单 → 持仓按最新价折算 → 归档 → 现金全额回本金池；报名费开赛前退、开赛后不退；重复调用幂等 | `trading/application/liquidation.py`；`contests.py` `CancelEntry`/`WithdrawContest`/`CancelContest`/`SettleContest`；`competition/infrastructure/adapters.py` `release_contest_account`（item 373） |
+| 12 | 赛事事件源（item 377）：`session_open` 09:15 / `session_close` 15:10 每日唤醒 + `rank_moved`（名次跨阈值，默认 ±3）/ `rival_action`（对手大额调仓，默认 20%）+ 名次快照落 `leaderboard_snapshot` | `application/contest_autonomy.py`；`main.py` 两个 daily job；`_ensure_lifecycle_subscriptions` 并入事件源四类 |
 
 ### 部分实现 ⚠️
 

@@ -11,6 +11,23 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：比赛不靠「塞规则」，靠「给输入 + 逼自驱」——赛事事件源 + 自主研究闭环（item 377，2026-12-01 报）
+
+- 背景（owner 2026-11-30 原话）：「比赛规则 prompt 如果我加入 system_prompt 我担心 agent 偷懒，不主动。我希望的 agent 自己能够添加事件唤醒自己偷偷研究，把其他 agent 比下去……要做到主动就是定时器 + 原因/事件进行唤醒。」结论：比赛规则**不是**让 agent 背下来的条文，而是驱动他主动干活的外力 = 持续给有意义的输入（名次/差距/对手动作）+ 要求他自己排研究计划。与此前 item 368（比赛段瘦身成清单表）方向一致：规则细节按需 `contest_get`，常驻 prompt 只放「处境 + 要求」。
+- 赛事事件源（四类，全部 `origin=scheduler`、payload 带 `target_agent_id` 定向投递，落 `backend/app/shared/events/domain/catalog.py` 三 dict + 前端 `event-catalog.ts`）：
+  - `contest.session_open`（P1，每交易日 09:15）：盘前唤醒，带昨日名次/收益率/与前后名差距 + 今日日程提示；首日 `first_day=True` 无昨日名次。
+  - `contest.session_close`（P1，每交易日 15:10）：盘后唤醒，带今日名次/收益率 + 复盘提示（写 note + 排明天议程）。
+  - `contest.rank_moved`（P1）：收盘后名次较上次快照跨过阈值（默认 ±3 名，`rank_move_threshold` 可配）才发，带 current/previous/delta/gap。
+  - `contest.rival_action`（P2）：收盘后主要对手（名次差 ≤ 阈值）当日成交额占其净值 ≥ 阈值（默认 20%，`rival_trade_ratio_threshold` 可配）才发，每人每天 ≤3 条；**只在收盘后发**，遵守「盘中只喂昨日、对手动作收盘后才给」的可见性口径。
+- 名次基线：新增 `leaderboard_snapshot` 表（迁移 `20261258_leaderboard_snapshot`，`UNIQUE(contest_id, agent_id, trade_date)` + 两个 index）。收盘作业算完当日名次后逐人落一行（rank/return_pct/equity 三个 derived 值），`rank_moved` 的基线取同一 agent `max(id)` 最近一行；首日无基线 → 不发名次变化。此前 data-model 里的「规划中 `leaderboard_snapshot`」按此实现落表。
+- 用例与调度：`backend/app/competition/application/contest_autonomy.py` 新增 `ContestSessionOpen` / `ContestSessionClose`；`backend/app/main.py` 注册两个 daily job（`contest-session-open` 09:15 / `contest-session-close` 15:10，`trading_day_only=True` 自动跳非交易日）。`_running_contests` 对齐 `ScanContestBusts` 口径：`list_contests(limit=200)` + 跳过 `settled_at`，覆盖「报名中已到期自动开赛」。对手成交额走 `TradingAccountPort.sum_turnover`（`func.sum(OmsTrade.amount)` 半开区间）。订阅：`CONTEST_AUTONOMY_EVENTS` 并入 `contests.py::_ensure_lifecycle_subscriptions`（参赛/开赛即订阅四类，幂等只加不删）。
+- prompt 改写（`backend/app/agent/listener/prompt.py`）：`_competition` 段保持 368 的清单表不变，追加三行——**处境**（名次/收益/差距在每次赛事唤醒的事件内容里，实时用 `contest_me`、议程用 `agenda_list`）、**要求**（赛期内必须维护研究计划：`agenda_add` 登记 3–5 条带理由与假设的议程，每次研究唤醒后用 `note_add` 记假设与验证）、**赢才有意义**（情绪跟随/板块轮动/龙头打板都是可选打法，但要有假设与验证）。`EVENT_PLAYBOOKS` 加四类精确键；新增 `contest_autonomy_lines()` 渲染四类事件的「处境」（首日/常规/上升/下降分支），接进 `_directive_lines`，避免落到 dict repr 机器话。`PROMPT_BUILD_VERSION` 3→4，`prompt_golden.json` 重生成（差异：仅 `contest_slim_layers` 新增三行 + 赛事事件渲染行）。
+- 自驱可观测（后端口径，前端另做）：`task_run.result` 记 `contests/entries/created/gaps`（开盘）与 `session_close/rank_moved/rival_action/snapshots/gaps`（收盘）；研究 note/agenda 按时间窗 + `agent_id` 过滤归集（`note`/`agenda_item` 表无 `contest_id` 列，跨场归集只能按赛期时间窗近似——局限已写进 docstring 与本节，未新增列以免动 agent 域）。
+- 测试：新增真库 `backend/tests/test_contest_autonomy.py` 4 条（session_open 首日逐人定向 / rank_moved 跨阈值只发跨过的人 / rival_action 只通知名次差 ≤ 阈值的对手且带 turnover / 报名即订阅四类）。`test_competition.py` 订阅断言补 autonomy 四类；`test_schema.py` 表注册补 `leaderboard_snapshot`；`test_migrations.py` 单头更新为 `20261258_leaderboard_snapshot`。
+- 文档：`docs/event-catalog.md`（contest 11→15 类 + 4 行 + 订阅/定向说明）、`docs/contest-config.md`（§2.8 两个新参数）、`docs/agent-wake-flow.md`（§1.9b 赛事事件源）、`docs/design/contest-lifecycle.md`（✅ 第 11 行 + §1.7 可见性口径）、`docs/data-model.md`（`leaderboard_snapshot` 落表）。
+- 边界：`rival_action` 的「成交额/净值」是当日 15:10 的近似（`equity-close` 15:40 才落 `account_equity_daily`），阈值判断用收盘作业算出的当刻净值；研究指标只做「按时间窗 + agent 过滤」的最小口径，不新增 note/agenda 的 contest 标签列。
+- 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`，分支 `BBcactus/feat-contest-autonomy` 基于 origin/develop `77ac2d1a`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests -q` → `4265 passed, 6 skipped` EXIT=0；`scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → 通过。
+
 ### ✅ 已落地：用户自助归档 / 删除账户 + 本金回流（item 380，2026-12-01 报）
 
 - 背景（owner 2026-12-01）：前端只能开户/改规则/绑 agent，不能归档或删除；agent 退赛后账户仍占着本金池，钱一直拿不回来。后端只有管理员通道（`/admin/accounts/{id}/archive|DELETE`）和比赛系统的 `release_contest_account`，用户通道没有出口。
