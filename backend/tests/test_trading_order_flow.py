@@ -1087,19 +1087,42 @@ async def test_default_account_prefers_personal_over_contest():
 
 
 @pytest.mark.asyncio
-async def test_default_account_falls_back_to_contest_when_only_contest_bound():
-    """只绑比赛户 → 默认户退到比赛户，且能正常下单（比赛账户可交易）。"""
+async def test_only_contest_bound_requires_explicit_account_id():
+    """只绑比赛户 → 不传 account_id 报 `account.required`；显式传则正常下单（item 376）。"""
     repo = FakeRepo()
     _add_contest_account(repo)
     market = FakeMarket(_quote())
     _bind(repo, TRADING_AGENT_ID, CONTEST_ACCOUNT_ID)
+
+    with pytest.raises(InvalidArgument) as exc:
+        await place_order(
+            repo,
+            market,
+            _settings(),
+            PlaceOrderCommand(
+                code="600000",
+                side="buy",
+                price=Decimal("10.00"),
+                qty=100,
+                agent_id=TRADING_AGENT_ID,
+            ),
+            principal_id=OWNER_PRINCIPAL_ID,
+            now=NOW,
+        )
+    assert exc.value.code == "account.required"
+    assert exc.value.detail["account_ids"] == [str(CONTEST_ACCOUNT_ID)]
 
     result = await place_order(
         repo,
         market,
         _settings(),
         PlaceOrderCommand(
-            code="600000", side="buy", price=Decimal("10.00"), qty=100, agent_id=TRADING_AGENT_ID
+            code="600000",
+            side="buy",
+            price=Decimal("10.00"),
+            qty=100,
+            agent_id=TRADING_AGENT_ID,
+            account_id=CONTEST_ACCOUNT_ID,
         ),
         principal_id=OWNER_PRINCIPAL_ID,
         now=NOW,

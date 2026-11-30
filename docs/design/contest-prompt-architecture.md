@@ -33,11 +33,12 @@ owner 的 5 条诉求里有 **2 条的前提与代码实际不符**，先纠正�
 ### 1.1 现状（文件:行号）
 
 - **权威关系来源**：`ContestEntry.account_id`（`backend/app/competition/domain/models.py:208-233`）——一条 entry = 一场赛事 + 一个比赛账户。`Account.contest_id` 是**冗余校验字段，不是第二事实来源**（`docs/design/system-prompt-composition.md` §3.7 明写：entry 指向账户的 `contest_id` 不一致按数据异常处理，不猜）。
-- **建户与绑定**：报名/审批通过时 `ensure_account`（`backend/app/competition/infrastructure/adapters.py:86-152`）建 `source="contest"` 账户（带 `contest_id` + `owner_agent_id` + `withdrawable_cash=0` + `rules=build_account_rules(rules_spec)`），随后 `_ensure_binding(make_default=True)`（`:198-226`）**清掉旧默认、把新比赛账户设成该 agent 的默认绑定**。
-- **下单解析**：`resolve_account`（`backend/app/trading/application/orders.py:142-184`）——带 agent 身份只认绑定；**显式 `account_id` 必须绑过否则 404 `account.not_found`**；不传 `account_id` 走默认户（`_default_binding_account` `:121-139`：个人户优先，无个人户才退到第一条绑定）。
+- **建户与绑定**：报名/审批通过时 `ensure_account`（`backend/app/competition/infrastructure/adapters.py:86-152`）建 `source="contest"` 账户（带 `contest_id` + `owner_agent_id` + `withdrawable_cash=0` + `rules=build_account_rules(rules_spec)`），随后 `_ensure_binding(make_default=True)`（`:198-226`）**清掉旧默认、把新比赛账户设成该 agent 的默认绑定**。〔item 376 已改：报名绑定 `is_default=false`，比赛账户设默认直接 409 `account.contest_not_default`〕
+- **下单解析**：`resolve_account`（`backend/app/trading/application/orders.py:142-184`）——带 agent 身份只认绑定；**显式 `account_id` 必须绑过否则 404 `account.not_found`**；不传 `account_id` 走默认户（`_default_binding_account` `:121-139`：个人户优先，无个人户才退到第一条绑定）。〔item 376 已改：只认个人默认账户，无个人户 → 422 `account.required`，比赛户永不兜底〕
 - **prompt 是否告知对应账户**：是。`_competition`（`backend/app/agent/listener/prompt.py:953-1028`）为每场渲染 `account_id`/`account_name`/本金，映射坏时记 `gap` 不静默丢；超过 8 场只展开最近开赛 8 场并加一行「另有 n 场用 `contest_list` 查」（token 保护闸）。
 
 **关键风险点**：因为 `make_default=True`，**「不传 `account_id` 下单」在多赛事时会命中最新加入的那场比赛账户**，而不是个人户（个人户优先只在存在个人户绑定时才成立）。这正是 owner 担心的「如何精确执行对应账户」。
+〔item 376 已修根因：报名不再设默认 + 默认解析只认个人户 + 比赛户显式传 id + prompt 两处写明「比赛账户永不自动兜底」〕。
 
 ### 1.2 方案
 

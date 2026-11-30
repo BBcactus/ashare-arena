@@ -1,7 +1,8 @@
 """`GET /api/v1/portfolio/account` 的账户解析口径（默认 / 显式 / 他人）。
 
 路由把 `account_id` 透传给 `portfolio.get_account` → `orders.resolve_account`：
-- 不传 → 走该 agent 的默认户（**个人户优先**，item 159；只有比赛户时才退到比赛户）；
+- 不传 → 走该 agent 的**个人**默认户（item 159/376；比赛户永不兜底，没有个人户就 422
+  `account.required`）；
 - 传了绑定过的账户 → 返回该账户（下单面板的可用资金必须与账户详情一致）；
 - 传了未绑定的账户 → 404 `account.not_found`，与 `/portfolio/ledger` 等同目录路由同口径。
 
@@ -194,20 +195,44 @@ def test_default_account_prefers_personal_even_when_contest_is_default():
     assert fact["source"] == "personal"
 
 
-def test_default_account_falls_back_to_contest_when_no_personal():
-    """只绑了比赛户 → 默认户退到比赛户（比赛账户可交易，owner 2026-11-24 定）。"""
+def test_no_personal_account_requires_explicit_account_id():
+    """只绑了比赛户 → 不传 account_id 报 422 `account.required`，不再落到比赛户（item 376）。
+
+    比赛账户仍可交易，但必须显式传 account_id；隐式兜底会把没打算换户的下单/查询
+    送进比赛账户，甚至送进刚报名的另一场。
+    """
     repo = FakeRepo(
         accounts=[_account(account_uuid(2), principal_uuid(1), "100000.00", "比赛户", source="contest", contest_id=1)],
-        bindings=[AccountBinding(agent_id=agent_uuid(7), account_id=account_uuid(2), id=1, is_default=True)],
+        bindings=[AccountBinding(agent_id=agent_uuid(7), account_id=account_uuid(2), id=1)],
     )
     with _client(repo) as client:
-        response = client.get(URL)
+        default_response = client.get(URL)
+        explicit_response = client.get(URL, params={"account_id": str(account_uuid(2))})
 
-    assert response.status_code == 200
-    fact = response.json()["data"]["fact"]
+    assert default_response.status_code == 422
+    body = default_response.json()["data"]
+    assert body["code"] == "account.required"
+    assert body["detail"]["account_ids"] == [str(account_uuid(2))]
+    # 显式传就能用，比赛账户本身没有被禁用
+    assert explicit_response.status_code == 200
+    fact = explicit_response.json()["data"]["fact"]
     assert fact["id"] == str(account_uuid(2))
     assert fact["source"] == "contest"
-    assert fact["contest_id"] == 1
+
+
+def test_accounts_list_marks_no_default_when_only_contest_accounts():
+    """列表接口不能因为「没有个人户」而 500：全部 is_default=False，让 agent 自己选。"""
+    repo = FakeRepo(
+        accounts=[_account(account_uuid(2), principal_uuid(1), "100000.00", "比赛户", source="contest", contest_id=1)],
+        bindings=[AccountBinding(agent_id=agent_uuid(7), account_id=account_uuid(2), id=1)],
+    )
+    with _client(repo) as client:
+        response = client.get(LIST_URL)
+
+    assert response.status_code == 200
+    items = response.json()["data"]["fact"]["items"]
+    assert [item["account_id"] for item in items] == [str(account_uuid(2))]
+    assert items[0]["is_default"] is False
 
 
 # ---------------------------------------------------------------- 账户维度列表

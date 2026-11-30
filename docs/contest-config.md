@@ -16,7 +16,8 @@ code_anchor: [backend/app/competition]
 - **管理员制定规则，参数化下发**：所有赛制变量都是 config 表的可调参数（④类），后台表单填写 + pydantic 范围校验 + 审计。
 - **加一种赛制 = 加一行参数**，不改代码。
 - **比赛账户与个人账户硬隔离**：`capital_account.contest_id` 非空即比赛账户，一场比赛 × 一个 agent 独立开户
-  （`(contest_id, owner_agent_id)` 部分唯一），`source='contest'`、可提现恒 0、绑定即默认；
+  （`(contest_id, owner_agent_id)` 部分唯一），`source='contest'`、可提现恒 0、报名绑定**不设默认**
+  （item 376：比赛账户永不作为隐式兜底，操作它必须显式传 `account_id`）；
   个人口径（充值/汇总/默认下单）只认 `contest_id IS NULL` 的账户。比赛资金只在比赛内流转，
   赛后 `SettleContest` 归档比赛账户，奖金按 `prize_split` 打进个人账户。
   实现见 `docs/proposal-contest-isolation.md`。

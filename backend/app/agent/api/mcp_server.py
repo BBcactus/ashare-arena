@@ -205,6 +205,9 @@ CODE_HINT: dict[str, str] = {
     "role.trading_disabled": "你的角色不是交易角色，不能开仓；平仓/撤单不受限。"
     "需要交易请让 owner 换一个交易类角色，不要重试。",
     "account.not_bound": "让 owner 在 /me/accounts 绑定可用账户（用户自助，不需要管理员）；不要重试下单",
+    "account.required": "你没有个人默认账户，比赛账户不会被自动兜底："
+    "account_query 不带 id 列出绑定账户，选一个显式传 account_id 再重试",
+    "account.contest_not_default": "比赛账户不能设为默认账户；下单/查询时显式传 account_id",
     "account.archived": "账户已归档；让 owner 恢复或换一个绑定账户",
     "account.not_found": "账户不存在或不属于你；让 owner 核对绑定",
     "account.busy": "账户正被撮合锁定，等 3–5 秒再查",
@@ -346,7 +349,7 @@ async def _my_agent_id() -> UUID:
 
 
 def _account_params(account_id: UUID | None) -> dict[str, UUID] | None:
-    """多账户维度（item 159）：不传就**不塞这个参数**，让后端走默认户。
+    """多账户维度（item 159）：不传就**不塞这个参数**，让后端走个人默认账户。
 
     FastAPI 会把 `?account_id=None` 当字符串校验失败（422），所以 None 必须省掉，
     不能写成 `{"account_id": None}`。
@@ -357,7 +360,10 @@ def _account_params(account_id: UUID | None) -> dict[str, UUID] | None:
 #: 账户类工具共用的 account_id 参数说明（口径统一，别每个工具各写一套）。
 AccountId = Annotated[
     UUID | None,
-    Field(description="账户 id；不传列全部户（个人户优先）。先用 account_query 看有哪些户"),
+    Field(
+        description="账户 id；不传只兜底到**个人默认账户**（比赛账户永远不会被自动兜底，"
+        "操作比赛户必须显式传）。先用不带 id 的 account_query 看有哪些户"
+    ),
 ]
 
 
@@ -410,14 +416,16 @@ async def agent_whoami() -> dict[str, Any]:
 @server.tool(
     description="账户资金与总资产；不传 account_id 时列出你绑定的全部账户（多账户维度）。"
     "何时用：**下单前先确认自己在哪个户上**——账户可能不止一个（个人户 + 比赛户），"
-    "下单/查持仓/查委托都默认落在同一个「默认户」上；不传 id 列全部户看 is_default 找默认户。"
-    "参数：account_id 可选（整数）；省略=列出全部账户。"
+    "不传 account_id 时只兜底到**个人默认账户**；比赛账户永远不会被自动兜底，"
+    "要操作比赛户必须显式传它的 account_id。不传 id 列全部户看 is_default 找个人默认户。"
+    "参数：account_id 可选（UUID）；省略=列出全部账户。"
     "返回：带 id 时 fact.cash/frozen_cash/available_cash/withdrawable_cash/market_value/equity/"
     "total_pnl/positions + rules（账户交易规则：mandate 四档 / allowed_boards 可买板块 / "
     "allowed_playbooks 打法白名单 / forbidden 禁买），并回显 account_id/account_name/source"
     "（比赛账户 withdrawable_cash 恒 0）；"
     "不传 id 时 fact.items[]（account_id/name/source=personal|contest/contest_id/cash/equity/"
-    "position_count/is_default/rules），is_default=true 就是不传 account_id 时命中的户。"
+    "position_count/is_default/rules），is_default=true 就是不传 account_id 时命中的户；"
+    "只有个人账户能是默认，全是比赛户时所有项都是 false，每个操作都要显式给 account_id。"
     "失败：account.not_bound 表示还没绑户（或该 account_id 没绑过），找 owner 授权，不要重试下单；"
     "account.not_found 是 id 不对，去掉 account_id 看全部可选值。"
 )
@@ -464,7 +472,7 @@ async def account_playbook_bind(
 
 @server.tool(
     description="当前持仓。何时用：卖出前先看 sellable_qty；下单前看已占多少仓位。"
-    "多账户时用 account_id 指定户，不传走默认户（个人户优先）。"
+    "多账户时用 account_id 指定户，不传走个人默认账户（比赛账户必须显式传）。"
     "返回：fact.items[]，每行 code/qty_total/qty_available/frozen_qty/sellable_qty/cost_price/"
     "last_price/market_value/pnl；另回显 account_id/account_name/source。T+1 买入当天 "
     "qty_available=0。"
@@ -483,8 +491,10 @@ async def position_query(
     description="下单（入队，不是成交）。买入须 reason（≤200字，进审计）；L1 买入要 "
     "confirmed=true，L0 一律拒。held（平台唤醒）会话在连续竞价可下，受 mandate 与每日"
     "自主笔数上限约束；集合竞价与非交易时段拒。qty 整手（主板/创业/北交 100 倍数，"
-    "科创 200 起），price 在涨跌停内。多账户时用 account_id 指定户，不传走默认户"
-    "（个人户优先，先用 account_query 确认）。返回 order_id/status=submitted/est_fee。"
+    "科创 200 起），price 在涨跌停内。**多账户必须显式传 account_id**：不传只在你有"
+    "个人默认账户时兜底到它，比赛账户永远不会被自动兜底（没有个人户会返回 "
+    "account.required）；先用不带 id 的 account_query 看账户清单再下单。"
+    "返回 order_id/status=submitted/est_fee。"
     "成交查 order_query(kind=trades)，撤单用 order_cancel；风控码看 gap，别原样重试。"
 )
 async def order_place(
@@ -518,7 +528,8 @@ async def order_place(
 
 @server.tool(
     description="撤单。只对未成交/部分成交的单有效；受理是异步的，终态用 order_query 确认。"
-    "参数：order_id 来自 order_query 或下单返回；多账户时用 account_id 指定户，不传走默认户。"
+    "参数：order_id 来自 order_query 或下单返回；多账户时用 account_id 指定户，"
+    "不传走个人默认账户（比赛账户要显式传）。"
     "返回：fact.status=cancelled 与释放的冻结资金/数量，并回显 account_id/account_name/source。"
     "失败：order.already_filled 撤不了，改查 order_query(kind=trades)；order.state_changed 重新查单。"
 )
@@ -538,7 +549,7 @@ async def order_cancel(
     "kind=trades 查当日逐笔成交（确认是否真的成交、算实际费用）。"
     "何时用：下单/撤单后用 orders 确认状态，成交明细用 trades；别用 trades 查未成交单。"
     "参数：kind 默认 orders；order_id 仅 kind=orders 时用于查单笔（省略返回当日全部委托）；"
-    "多账户时用 account_id 指定户，不传走默认户（个人户优先）。"
+    "多账户时用 account_id 指定户，不传走个人默认账户（比赛账户必须显式传）。"
     "返回：kind=orders 时单笔字段或 fact.items[]，每行 id（委托主键）/code/side/price/qty/"
     "filled_qty/status/reason，注意 items[] 里没有 order_id——那是 trades 的字段（成交指向的委托），"
     "委托本身用 id；kind=trades 时 fact.items[]，每行 id（成交主键）/code/side/price/qty/fee/"

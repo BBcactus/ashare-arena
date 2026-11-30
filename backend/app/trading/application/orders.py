@@ -122,23 +122,35 @@ def _binding_order(binding: AccountBinding) -> tuple[bool, float, int]:
 async def _default_binding_account(
     repo: TradingRepository, bindings: list[AccountBinding]
 ) -> Account | None:
-    """默认户：**个人户优先**（`source='personal'` 里最早绑定的），没有个人户才退到第一条绑定。
+    """隐式默认户：只认**个人账户**；没有个人账户返回 `None`（item 376）。
 
-    为什么不直接取 `bindings[0]`：仓库按 `is_default` 倒序给第一条，现在这条恰好是个人户，
-    但那是数据巧合——agent 只绑了比赛户（`source='contest'`）时，默认户就该是比赛户。
-    比赛账户**在赛期内可交易**（owner 2026-11-24 定；报名期/赛后的开仓锁定见
-    `trading.application.contest_gate`，item 361），这里只决定「不传 account_id 时落到哪个户」。
+    规则（owner 2026-11-30 定）：显式把个人账户设为默认的优先，否则取最早绑定的个人账户。
+    **比赛账户（`source='contest'`）永不作为隐式兜底目标**——报名会自动把比赛账户绑给
+    agent，若它当默认，没打算换户的下单/查询就会落到比赛账户，甚至落到刚报名的另一场。
+    需要操作比赛账户时必须显式传 `account_id`；比赛账户在赛期内仍可正常交易（owner
+    2026-11-24 定；报名期/赛后的开仓锁定见 `trading.application.contest_gate`，item 361）。
     """
-    fallback: Account | None = None
-    for binding in bindings:
-        fallback = await repo.get_account(binding.account_id)
-        if fallback is not None:
-            break
+    # 「比赛账户」以 `Account.is_contest`（contest_id 非空）为准：老路径里 source='contest'
+    # 但没有 contest_id 的账户是 principal 的资金池户，仍可当默认。
+    personal: list[tuple[AccountBinding, Account]] = []
     for binding in sorted(bindings, key=_binding_order):
         account = await repo.get_account(binding.account_id)
-        if account is not None and account.source == "personal":
+        if account is not None and not account.is_contest:
+            personal.append((binding, account))
+    for binding, account in personal:
+        if binding.is_default:
             return account
-    return fallback
+    return personal[0][1] if personal else None
+
+
+async def default_account_for_agent(
+    repo: TradingRepository, agent_id: UUID
+) -> Account | None:
+    """该 agent 的隐式默认户；没有个人账户时返回 `None`（列表接口据此标 `is_default`）。"""
+    bindings = await repo.list_bindings_by_agent(agent_id)
+    if not bindings:
+        return None
+    return await _default_binding_account(repo, bindings)
 
 
 async def resolve_account(
@@ -151,10 +163,11 @@ async def resolve_account(
 ) -> Account:
     """按请求身份取账户；未带身份（如命令行脚本）退化到 `settings.dev_principal_id`。
 
-    带 agent 身份时只认绑定（没绑定就不许下单）；未指定 `account_id` 走**默认户**——
-    **个人户优先**（最早绑定的个人账户），没有个人户才退到第一条绑定（见
-    `_default_binding_account`）。所以不传参数的 agent 看到的一律是同一个户，
-    要操作别的户必须显式传 `account_id`，并且必须绑过（否则 404 `account.not_found`）。
+    带 agent 身份时只认绑定（没绑定就不许下单）；未指定 `account_id` 走**个人默认户**
+    （显式 `is_default` 的个人账户，否则最早绑定的个人账户，见 `_default_binding_account`）。
+    **比赛账户永不作为隐式兜底目标**（item 376）：只绑了比赛账户的 agent 不传
+    `account_id` 会报 422 `account.required`，必须显式指明要操作哪个比赛账户。
+    显式传的 `account_id` 必须绑过，否则 404 `account.not_found`。
     """
     if agent_id is not None:
         # 带 agent 身份：只认绑定（用户口径：没绑定就不许下单）；显式 account_id 必须绑过
@@ -174,7 +187,12 @@ async def resolve_account(
             )
         hit = await _default_binding_account(repo, bindings)
         if hit is None:
-            raise NotFound("账户不存在", code="account.not_found")
+            raise InvalidArgument(
+                "你没有个人默认账户，比赛账户不会被自动兜底：请显式传 account_id"
+                "（account_query 不带 id 可列出全部绑定账户）",
+                code="account.required",
+                detail={"account_ids": [str(b.account_id) for b in bindings]},
+            )
         return hit
     target = principal_id if principal_id is not None else settings.dev_principal_id
     account = await repo.get_account_by_principal(target) if target is not None else None

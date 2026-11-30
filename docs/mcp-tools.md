@@ -62,7 +62,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 ### 交易类硬约束（防跑偏）
 
 - `order_place` 的 `reason` 必填（≤200 字），落 audit_log；没有理由的委托拒单。
-- **多账户（item 159）**：六个账户类工具都收可选 `account_id`；不传走**默认户**（个人户优先——最早绑定的 `source='personal'`，没有个人户才退到比赛户），传了没绑过的户 404 `account.not_found`。响应回显 `account_id` / `account_name` / `source`，所以**动钱之前先 `account_query`（不带 id）看清自己在哪个户上**。比赛账户可正常交易（owner 2026-11-24 定），但 `withdrawable_cash` 恒 0（资金锁定到赛后结算）。
+- **多账户（item 159 / item 376）**：六个账户类工具都收可选 `account_id`；不传只兜底到**个人默认账户**（显式默认的个人户，否则最早绑定的个人户）——**比赛账户永不被自动兜底**，只绑比赛户时不传会 422 `account.required`，操作比赛户必须显式传 id；传了没绑过的户 404 `account.not_found`。响应回显 `account_id` / `account_name` / `source`，所以**动钱之前先 `account_query`（不带 id）看清自己在哪个户上**。比赛账户可正常交易（owner 2026-11-24 定），但 `withdrawable_cash` 恒 0（资金锁定到赛后结算）。
 - `order_place` 是**入队**（status=submitted），不是成交；成交必须查 `order_query(kind=trades)`。
 - `order_place` 的 `confirmed=true` 只对 L1 半自动档买入强制；卖出不需要（保证能止损离场）；L0 档一律拒。
 - **委托与成交的主键别混用**（item 236 D2）：`order_query(kind=orders)` 的 `items[]` 里委托主键是 **`id`**（没有 `order_id`）；`order_query(kind=trades)` 的 item 才有 `order_id`，指向这笔成交对应的委托，可以拿去查委托终态。`order_place` 单笔返回的 `order_id` 就是委托主键。
@@ -340,7 +340,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 ### 9.1 交易
 
 ```json
-// order_place 请求（account_id 可选：不传走默认户=个人户优先）
+// order_place 请求（多账户显式传 account_id：不传只兜底个人默认账户，比赛户必须显式）
 { "code": "600000", "side": "buy", "price": 10.87, "qty": 100,
   "reason": "≤200字必填", "confirmed": false, "account_id": null }
 // 返回 fact（顶层回显账户维度，agent 每笔都知道自己在哪个户上）
