@@ -280,6 +280,25 @@ class Outbox:
             ).fetchall()
         return [_to_row(item) for item in rows]
 
+    def has_terminal(self, batch_id: str) -> bool:
+        """这个 batch 是否已有 `done`/`error` 排在本地区列里（还没补发出去）。
+
+        服务端只看得到已经落库的事件：进程崩在「终态入队」和「终态补发」之间时，
+        `GET /turns/{batch}/cancel` 仍会回 `finished=false`，重投于是会把这一轮**再跑
+        一遍**——白烧一轮，而且同一个 batch 唯一索引只留第一条回复，用户看到的还是
+        旧的那条。认领时先用它挡一下（见 `listener/daemon.py` 的重投幂等段）。
+        """
+        with self._lock:
+            conn = self._open(create=False)
+            if conn is None:
+                return False
+            row = conn.execute(
+                "SELECT 1 FROM outbox WHERE batch_id = ? AND kind IN ('done', 'error')"
+                " LIMIT 1",
+                (batch_id,),
+            ).fetchone()
+        return row is not None
+
     def count(self) -> int:
         with self._lock:
             conn = self._open(create=False)

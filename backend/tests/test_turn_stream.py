@@ -333,6 +333,30 @@ async def test_done_with_partial_flag_marks_message_meta() -> None:
     assert chat.chat[0].meta["done"] is True
 
 
+async def test_done_with_stopped_flag_marks_process_stop() -> None:
+    """listener 被要求停止（SIGTERM / Ctrl+C）时落的 partial：`meta.stopped` 记原因。"""
+    chat = FakeChatRepo()
+    conversations = FakeConversationRepo()
+    use_case = AppendTurnEvents(conversations, chat)  # type: ignore[arg-type]
+
+    await use_case.execute(
+        agent_id=1,
+        batch_id="turn-stopped-1",
+        events=[
+            (
+                ConversationEventKind.DONE,
+                {"text": "半截复盘", "partial": True, "stopped": True},
+                "e-1",
+            ),
+        ],
+    )
+
+    assert chat.chat[0].content == "半截复盘"
+    assert chat.chat[0].meta["partial"] is True
+    assert chat.chat[0].meta["stopped"] is True
+    assert "timed_out" not in chat.chat[0].meta  # 停止不是超时
+
+
 async def test_done_without_partial_flag_has_no_partial_marker() -> None:
     """正常收尾不写 partial 标记：别让每条回复都被当成「部分完成」。"""
     chat = FakeChatRepo()

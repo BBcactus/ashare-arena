@@ -220,6 +220,34 @@ def _collect(sink: list[str]):
     return on_line
 
 
+async def test_cancelled_run_cli_kills_child_process(tmp_path: Path) -> None:
+    """任务被取消（Ctrl+C / 关闭控制台）时子进程必须一起死：否则它继续跑、管道不关。"""
+    import asyncio
+
+    marker = tmp_path / "child-was-still-alive.txt"
+    preset = CliPreset(
+        name="py",
+        command=(
+            sys.executable,
+            "-c",
+            "import sys, time; time.sleep(1.5); open(sys.argv[1], 'w').write('alive')",
+            str(marker),
+        ),
+    )
+
+    task = asyncio.create_task(
+        run_cli_streaming(preset, "hi", cwd=tmp_path, timeout=60)
+    )
+    await asyncio.sleep(0.5)  # 等子进程真的起来
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=20)
+
+    # 子进程本该睡 1.5s 后写标记；被杀掉就不会写（等它原本该写的时间点）
+    await asyncio.sleep(2.0)
+    assert not marker.exists()
+
+
 async def test_run_cli_missing_command_is_not_fatal(tmp_path: Path) -> None:
     preset = CliPreset(name="nope", command=("definitely-not-a-cli-xyz",))
 
