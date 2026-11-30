@@ -503,7 +503,12 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 
 ### 大赛（competition，前端「大赛」栏）
 
-赛制参数全部落库（`contest.params` jsonb，键名同 `contest-config.md`）。真实赛期按
+赛制参数全部落库（`contest.params` jsonb，键名同 `contest-config.md`）。账户规则收在
+`params.account_rules` 里，结构复用交易的 `AccountRules`：`{mandate:{max_position_pct,
+max_gross_pct, max_daily_loss_pct, max_trades_per_day}, allowed_boards:[main|gem|star|bse],
+allowed_playbooks:[], forbidden:[]}`（四档是字符串小数/整数；`allowed_boards` 是标签多选）。
+旧平铺键（`allow_boards` / `forbidden` / 四档）读写都兼容：读时自动升级成 `account_rules`，
+写时统一落新结构，平铺键作为镜像同时回写，老消费者照旧。真实赛期按
 `start_date/end_date` 推算（`phase()`），库里 `status` 只用于人工提前终止；排行榜净值按
 实时行情重估，缺账户/缺行情进 `gaps`，不当 0。
 
@@ -525,9 +530,10 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/admin/contests?status=&limit=` | 赛事列表（同用户侧，供 `/admin/contests` 页） |
-| POST | `/admin/contests` | 建赛 `{name,start_date,duration,end_date?,entry_fee?,eligibility?,initial_capital?,prize_split?,params?,prompt_text?}`（审计 `admin.contest.create`）。传 `prompt_text` 就落原文、**不再用模板渲染**；不传则按模板生成第 1 版；空白 422 `contest.prompt_empty` |
+| GET | `/admin/contests/account-rule-options` | 建赛表单的枚举来源 `{boards:[{value,label}],defaults:{mandate,allowed_boards,allowed_playbooks,forbidden},forbidden_presets:[ST, 次新]}`；`boards` 是 `main/gem/star/bse` 的合法值与中文名，前端标签控件直接用，**不要自己写死** |
+| POST | `/admin/contests` | 建赛 `{name,start_date,duration,end_date?,entry_fee?,eligibility?,initial_capital?,prize_split?,params?,prompt_text?}`（审计 `admin.contest.create`）。传 `prompt_text` 就落原文、**不再用模板渲染**；不传则按模板生成第 1 版；空白 422 `contest.prompt_empty` |。`params.account_rules` 是账户规则唯一写入口，旧平铺键仍被接受并映射；板块值非法 → 422 `account.bad_board`，四档越界 → 422 `account.bad_mandate`
 | GET | `/admin/contests/{id}` | 赛事详情 |
-| PATCH | `/admin/contests/{id}` | 改赛：名称/结束日期/`params` 六项赛制条件开赛后仍可改；报名费/初始资金/资格/奖金分配仅报名期可改（已有报名锁费用）；`prompt_text` 仅未开赛可改（改则版本 +1，已开赛 409 `contest.prompt_locked`）；审计 `admin.contest.update` |
+| PATCH | `/admin/contests/{id}` | 改赛：名称/结束日期/`params` 赛制条件开赛后仍可改；报名费/初始资金/资格/奖金分配仅报名期可改（已有报名锁费用，也锁四档 / 板块 / `account_rules` 整块，`409 contest.has_entries`）；`prompt_text` 仅未开赛可改（改则版本 +1，已开赛 409 `contest.prompt_locked`）；审计 `admin.contest.update` |
 | GET | `/admin/contests/prompt-presets` | 按赛期时长的预设提示词模板 `[{key,name,text}]`，顺序固定 `1w,1m,1q`（一周周赛/月度赛/季度赛，无单日赛），供建赛页一键填入 |
 | GET | `/admin/contests/{id}/prompt` | 本场提示词编辑页首屏 `{prompt_text,prompt_version,status,editable}`；`editable` 只看是否未开赛（草稿/发布/报名中） |
 | PUT | `/admin/contests/{id}/prompt` | 改本场提示词 `{prompt_text}`：仅未开赛可改（运行中/结算中 409 `contest.prompt_locked`「已开赛不可改」，已结束/已取消 409）；空或纯空白 422 `contest.prompt_empty`；保存即 `prompt_version = 旧版本 + 1`（老场次从 1 起），落原文；审计 `admin.contest.prompt_update`（detail 带 `prompt_version/previous_version/chars`）。不改已下发事件，只影响下一次下发/唤醒装配 |

@@ -37,6 +37,16 @@ code_anchor: []
   - `pytest tests/ -q -k contest` → 70 passed, 14 skipped（本机 `DATABASE_URL` 密码认证失败，真库用例按既有约定 skip），EXIT=0；新增单测 `test_create_week_contest_spans_seven_days`（`Duration.WEEK_7` → `end_date = start + 7`）与真库 HTTP 用例 `test_create_week_7_contest_is_accepted`（POST `duration=week_7` 200 且跨度 7 天，本机被 skip）。
   - `ruff check app tests scripts` → All checks passed，EXIT=0；`python scripts/check_docs.py` → 0 error 0 warning，EXIT=0。
 - 契约同步：`docs/api-reference.md`（presets 改为 `1w,1m,1q`）、`docs/glossary.md` / `docs/contest-config.md` / `docs/data-model.md` / `docs/agent-cycle-and-arena.md` 的赛期枚举补 `week_7`。
+### ✅ 已落地：比赛配置对齐账户配置——`contest.params.account_rules`（item 360，2026-11-30 报）
+
+- 背景（owner 原话）：「将允许板块改为标签选择，就像前端账户一样……将账户的配置功能同步到比赛配置，这样就能统一预分配账户的参数能跟账户的参数配置一样」。原来 `contest.params` 是平铺自由字段（`allow_boards: "all"` 字符串、`forbidden: ["ST","次新"]` 自由标签、四档 mandate 平铺数字），与资金账户的 `AccountRules` 不同构：预分配的比赛账户和用户自配的账户两套写法、两套校验。
+- 做法（后端）：新增 `backend/app/competition/domain/contest_params.py` 作为唯一映射层——`contest_account_rules(params) -> AccountRules`（`account_rules` 块 > 旧平铺键 > 赛制缺省四档；旧 `allow_boards: []` 按「没配」落到 fail-closed `{main}`；板块归一/四档区间/名单全部走 `build_account_rules`，**competition 不再写第二份校验**）、`normalize_contest_params`（幂等：升级旧行 + 把平铺键重算成只读镜像，`identity._rules_summary_text` 等老消费者照旧）、`apply_contest_params`（PATCH 语义：在 `AccountRules` 上 `update_account_rules`，只改传了的字段；避免旧的 `account_rules` 块把平铺 PATCH 盖回去）、`board_options()`（`main/gem/star/bse` → 中文名）。`Contest.__post_init__` 先归一化再校验，读写全链路同构。
+- 预分配：`contests.py:_contest_rules_spec` 改成 `contest_account_rules(...).to_payload()`，报名 / 审批通过建比赛账户时整块写成账户 `rules`（同一条 `build_account_rules` 路径，`TradingAccountAdapter.ensure_account` 无需改）。已有报名后 `UpdateContest` 锁定的键扩成 `四档平铺键 + allow_boards + account_rules`（`_LOCKED_RULE_KEYS`）。
+- admin 接口：`POST/PATCH /api/v1/admin/contests` 的 `params` 接受 `account_rules` 块（旧平铺键仍兼容）；新增 `GET /api/v1/admin/contests/account-rule-options` 返回 `{boards:[{value,label}], defaults, forbidden_presets}` 作为前端标签控件的枚举来源（此前无任何 boards 端点可复用）。
+- 提示词：`CONTEST_PROMPT_VERSION` 1 → 2；`rules_summary` / `render_contest_prompt` 改读新结构，板块渲染中文名（主板/创业板/科创板/北交所），另加「限定打法」行；announce payload 的 `rules` 8 键契约不变。`identity._rules_summary_text` 的板块也改成中文名（兼容 `"all"` / 单值 / 数组）。
+- 口径收紧（会拒掉旧数据里极端的值）：`max_gross_pct` 上限 1.5 → 1.0（与 `MandateLimits` 一致，赛制不得比账户更松）；日亏上限仍按赛运营口径 0.5。开发库里 2 场既有赛事（`max_position_pct` 0.2 / 0.3）归一后读数正常。
+- 验证（真实退出码，开发库 `ashare_arena_uuid_v1`，本片用例自清理；已 rebase 到 `origin/develop`@182663d5，含 item 358-A/365 的提示词编辑与 item 367 的 `week_7` / 三份预设）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests/ -q` → `4217 passed, 6 skipped` EXIT=0（`pytest -k contest` → `112 passed, 4111 deselected` EXIT=0）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK]` EXIT=0（新增 `tests/test_contest_account_rules.py` 16 条：旧平铺映射 / 空板块 fail-closed / 归一幂等 / 块优先 / 非法板块 422 `account.bad_board` / 裸字符串 / 总仓 1.5 拒 / 建赛 422 / 中文板块渲染 / 规则摘要键集合 / 预分配 `rules` 与赛制一致 / 创建路径升级 / 真库旧行读回 / 真库新结构回读 / 板块枚举）。
+- 未做（留给后续 worker）：前端 admin 建赛页把「允许板块」改成标签多选，枚举直接取 `account-rule-options`，不写死。接口返回结构已按前端可直接渲染的形状落地（`params.account_rules` + 平铺镜像并存）。
 
 ### ✅ 已落地：开赛时提示词为空必须拒绝（item 365，2026-11-30 报）
 

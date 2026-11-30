@@ -1393,12 +1393,13 @@ forbidden          jsonb             -- 账户级禁买名单，[] = 无
 > |---|---|---|---|
 > | 个人户（`POST /my/accounts` → `OpenPersonalAccount`） | 请求 `role_name` 的 `role.mandate` > `Settings` 默认 | 默认 `{main}`（个人户不开放显式板块） | `role.allowed_playbooks` / `role.forbidden`，无则空 |
 > | 管理端建户（`POST /admin/accounts` → `CreateAccount`） | 同上（可选 `role_name`） | 默认 `{main}` | 同上 |
-> | 比赛报名建户（`JoinContest` → `_fund_contest_account`） | `contest.params` 同名键 | `normalize_allowed_boards(params["allow_boards"])`（`"all"` → 四板块；缺省 → `{main}`） | `params["forbidden"]`；`allowed_playbooks` 固定空（赛制暂未定义） |
+> | 比赛报名建户（`JoinContest` → `_fund_contest_account`） | `contest.params.account_rules.mandate`（块内四档，未填回落赛制缺省四档） | `contest.params.account_rules.allowed_boards`（归一后即 `board_values()`；旧平铺 `allow_boards` 仍兼容，`"all"` → 四板块、缺省/空数组 → `{main}`） | `account_rules.forbidden`（旧平铺 `forbidden` 兼容）；`allowed_playbooks` 默认空，赛制可配 |
 > | 分配资金（`AllocateCapital`） | 不传 `rules` 时保留账户现有规则 | 同左 | 同左——分配不会把管理员放开过的板块重置回建户快照 |
 > | 管理端改规则（`PATCH /api/v1/admin/accounts/{id}/rules`） | 传了才改 | 传了才改（`"all"` / 数组 / `[]`） | 传了才改，`[]` = 显式清空 |
 >
-> 比赛账户的规则是**报名时的快照**：已有报名后 `UpdateContest` 禁止再改四档与 `allow_boards`
-> （与「已有报名不能改报名费/初始资金」同口径），赛制 `contest.params` 仍是唯一事实源。
+> 比赛账户的规则是**报名时的快照**：已有报名后 `UpdateContest` 禁止再改四档 / 板块
+> （`_LOCKED_RULE_KEYS` = 四档平铺键 + `allow_boards` + `account_rules` 整块，
+> 与「已有报名不能改报名费/初始资金」同口径），赛制 `contest.params` 仍是唯一事实源。
 
 > 比赛账户：一场比赛 × 一个 agent 一个账户（`UNIQUE(contest_id, owner_agent_id) WHERE contest_id IS NOT NULL`），
 > `source='contest'`、`withdrawable_cash` 恒 0、绑定即默认；个人账户查询只取 `contest_id IS NULL`。
@@ -1599,9 +1600,11 @@ eligibility     text          NOT NULL default 'open'      -- open/approval/invi
 initial_capital Decimal(18,2) NOT NULL default 100000
 prize_pool      Decimal(18,2) NOT NULL default 0           -- Σ报名费 + 平台赞助
 prize_split     jsonb         NOT NULL default [0.5,0.3,0.2]
-params          jsonb         NOT NULL default {}          -- 其余赛制参数：allow_boards/forbidden/max_position_pct/max_gross_pct/
-                                                           --   max_daily_loss_pct/max_trades_per_day/bust_threshold/bust_exit/
-                                                           --   allow_transfer/token_per_wake/token_per_day/freeze_memory/merge_after
+params          jsonb         NOT NULL default {}          -- 赛制参数。账户规则收在 account_rules 块里（字段同 trading 的
+                                                           --   AccountRules：mandate 四档 / allowed_boards / allowed_playbooks /
+                                                           --   forbidden），平铺的同名键是兼容镜像（归一化时自动重算）；
+                                                           -- 其余：bust_threshold/bust_exit/allow_transfer/token_per_wake/
+                                                           --   token_per_day/freeze_memory/merge_after
 created_at      timestamptz   NOT NULL default now()
 prompt_version  int           NULL       -- 本场绑定的提示词版本（创建时快照，见 contest-config「参赛通知」）
 prompt_text     text          NULL       -- 该版本的渲染全文；NULL = 老赛事未绑定，首次开赛补绑

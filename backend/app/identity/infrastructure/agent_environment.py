@@ -24,6 +24,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.shared.kernel.time import now_cn, to_beijing_iso
+from app.shared.kernel.trading_rules import MARKET_LABELS, Board
 from app.trading.domain.capital import MAX_ACTIVE_ACCOUNTS
 
 #: 还能继续比赛的赛事状态：报名中 / 已发布 / 进行中 / 结算中。
@@ -276,6 +277,14 @@ async def _pool(session: AsyncSession, *, principal_id: UUID | None) -> dict:
     }
 
 
+def _board_label(value: Any) -> str:
+    """板块 key → 中文名；认不出的原样给，不猜（摘要不是事实源）。"""
+    try:
+        return MARKET_LABELS[Board(str(value).strip().lower())]
+    except (KeyError, ValueError):
+        return str(value)
+
+
 def _rules_summary_text(params: Any) -> str:
     """`contest.params` → 一行规则摘要（仅在 `prompt_text` 为空时兜底用）。
 
@@ -292,7 +301,12 @@ def _rules_summary_text(params: Any) -> str:
             return "?"
 
     boards = data.get("allow_boards")
-    board_text = "不限" if boards in ("all", None) else "、".join(str(item) for item in boards)
+    if boards is None or (isinstance(boards, str) and boards.strip().lower() == "all"):
+        board_text = "不限"
+    elif isinstance(boards, str):
+        board_text = _board_label(boards)
+    else:
+        board_text = "、".join(_board_label(item) for item in boards)
     forbidden = "、".join(str(item) for item in (data.get("forbidden") or [])) or "无"
     return (
         f"- 规则摘要：单票 ≤ {pct('max_position_pct')}、总仓 ≤ {pct('max_gross_pct')}、"

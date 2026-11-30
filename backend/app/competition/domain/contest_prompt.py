@@ -14,9 +14,11 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
+from app.competition.domain.contest_params import contest_account_rules
 from app.competition.domain.models import Contest, ContestStatus
+from app.trading.domain.account_rules import boards_label
 
-CONTEST_PROMPT_VERSION = 1
+CONTEST_PROMPT_VERSION = 2
 
 #: 未开赛（可编辑提示词）的人工态：草稿 / 已发布 / 报名中。
 #: 用 `Contest.phase(today)` 判，报名中但已过开赛日会自动算 running，同样锁死。
@@ -136,16 +138,23 @@ def _yes_no(value: Any) -> str:
 
 
 def rules_summary(contest: Contest) -> dict[str, Any]:
-    """规则摘要：通知 payload 用，字段与 ``Contest.params`` 保持同名。"""
+    """规则摘要：通知 payload 用，**键名**与 `Contest.params` 保持同名（消费者契约）。
+
+    值取账户规则口径（item 360）：四档来自 `account_rules.mandate`，板块渲染成
+    中文名（主板/创业板/科创板/北交所），禁买是标签列表。params 里的平铺键只是
+    镜像，这里以 `account_rules` 为准。
+    """
     params = contest.params or {}
+    rules = contest_account_rules(params)
+    mandate = rules.mandate
     return {
-        "max_position_pct": params.get("max_position_pct"),
-        "max_gross_pct": params.get("max_gross_pct"),
-        "max_daily_loss_pct": params.get("max_daily_loss_pct"),
-        "max_trades_per_day": params.get("max_trades_per_day"),
+        "max_position_pct": str(mandate.max_position_pct),
+        "max_gross_pct": str(mandate.max_gross_pct),
+        "max_daily_loss_pct": str(mandate.max_daily_loss_pct),
+        "max_trades_per_day": int(mandate.max_trades_per_day),
         "bust_threshold": params.get("bust_threshold"),
-        "allow_boards": params.get("allow_boards"),
-        "forbidden": list(params.get("forbidden") or []),
+        "allow_boards": boards_label(rules.allowed_boards),
+        "forbidden": list(rules.forbidden),
         "allow_transfer": params.get("allow_transfer"),
     }
 
@@ -153,7 +162,9 @@ def rules_summary(contest: Contest) -> dict[str, Any]:
 def render_contest_prompt(contest: Contest) -> str:
     """渲染本场提示词：参赛标准 + 操作说明 + 风控要求。"""
     rules = rules_summary(contest)
+    account_rules = contest_account_rules(contest.params)
     forbidden = "、".join(str(item) for item in rules["forbidden"]) or "无"
+    playbooks = "、".join(str(item) for item in account_rules.allowed_playbooks)
     lines = [
         f"# 比赛提示词 · {contest.name}（v{CONTEST_PROMPT_VERSION}）",
         "",
@@ -173,6 +184,7 @@ def render_contest_prompt(contest: Contest) -> str:
         f"- 单票上限：{_pct(rules['max_position_pct'])}；总仓位上限：{_pct(rules['max_gross_pct'])}。",
         (f"- 每日最多交易 {rules['max_trades_per_day']} 笔；不得交易 {forbidden}；"
         f"板块限制：{rules['allow_boards']}。"),
+        *([f"- 限定打法：{playbooks}（不在名单内的打法会被前置风控拒绝）。"] if playbooks else []),
         f"- 资金划转：{_yes_no(rules['allow_transfer'])}。",
         "",
         "## 操作说明",

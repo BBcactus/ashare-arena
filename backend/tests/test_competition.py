@@ -447,7 +447,8 @@ async def test_join_writes_contest_params_as_account_rules() -> None:
 
     spec = trading.rules_specs[-1]
     assert spec is not None
-    assert spec["mandate"]["max_position_pct"] == 0.30
+    # 账户规则统一用 `AccountRules.to_payload()` 的序列化（mandate 是字符串小数）
+    assert spec["mandate"]["max_position_pct"] == "0.3"
     assert spec["allowed_boards"] == ["main", "gem"]
     assert spec["forbidden"] == ["ST"]
     # 赛制暂未定义打法白名单 → 空数组（不限）
@@ -464,7 +465,7 @@ async def test_join_defaults_board_from_contest_params() -> None:
         contest_id=created["id"], agent_id=1
     )
 
-    assert trading.rules_specs[-1]["allowed_boards"] == "all"
+    assert trading.rules_specs[-1]["allowed_boards"] == ["main", "gem", "star", "bse"]
 
 
 async def test_update_contest_locks_rules_after_entries_exist() -> None:
@@ -483,6 +484,12 @@ async def test_update_contest_locks_rules_after_entries_exist() -> None:
         )
     with pytest.raises(Conflict, match="四档或板块"):
         await update.execute(contest_id=created["id"], params={"allow_boards": ["main"]})
+    # 新结构整块同样锁定（item 360：account_rules 是四档 / 板块的唯一写入口）
+    with pytest.raises(Conflict, match="四档或板块"):
+        await update.execute(
+            contest_id=created["id"],
+            params={"account_rules": {"allowed_boards": ["main"]}},
+        )
 
     # 与账户规则无关的赛制参数仍可调（如爆仓线）
     changed = await update.execute(
