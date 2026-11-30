@@ -34,7 +34,7 @@ python .claude/skills/arena-verify/scripts/smoke.py
 python .claude/skills/arena-verify/scripts/smoke.py --start
 ```
 
-- 全部门禁**在 `backend/` 目录跑**（`ruff check app tests`、`pytest tests -q`、`alembic ...` 都相对
+- 全部门禁**在 `backend/` 目录跑**（`ruff check app tests` / `ruff check scripts`、`pytest tests -q`、`alembic ...` 都相对
   `backend/`）；`check_docs.py` / `check_holidays.py` 在仓库根的 `scripts/` 下，命令是
   `python ../scripts/check_docs.py`。
 - Python 用**主 checkout 的** `backend/.venv`（worktree 里没有）。脚本自动回退，也可
