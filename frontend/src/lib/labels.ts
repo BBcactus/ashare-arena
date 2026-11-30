@@ -127,10 +127,13 @@ export type EntryState =
  *
  * **跟审计的 `AuditSubjectType` 不是一套**：事件侧是「行情/盘面对象」（个股、板块、大盘…），
  * 审计侧是「被改动的业务记录」。两边值域各自演化，合成一个 Record 会让一边加值把另一边
- * 编译搞红，所以分开维护。真库 9 个值 + 代码里还会写的 `plan` / `probe`
+ * 编译搞红，所以分开维护。真库 10 个值 + 代码里还会写的 `plan` / `probe`
  * （`system/domain/matching.py`）；`subject_type` 也允许 MCP 工具自由传，`labelOf` 回落原值。
+ * `account` 来自 `trading.capital_changed`（`shared/events/domain/capital_changed.py`），
+ * 是资金账户而不是「行情/盘面对象」，但事件侧只有这一张表，别顺手挪去审计侧。
  */
 export type EventSubjectType =
+  | "account"
   | "agent"
   | "agenda"
   | "contest"
@@ -295,6 +298,7 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
  * 事件的作用对象类型中文名。**不要跟 `AUDIT_SUBJECT_LABEL` 合并**（域不同，见类型注释）。
  */
 export const EVENT_SUBJECT_LABEL: Record<EventSubjectType, string> = {
+  account: "账户",
   agent: "Agent",
   agenda: "日程",
   contest: "大赛",
