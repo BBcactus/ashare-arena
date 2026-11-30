@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import { LhbSeatProfileInline } from "@/components/market/lhb-seat-profile";
 import {
   Table,
   TableBody,
@@ -132,7 +133,15 @@ function StocksTable({
             { label: "北向", value: <SignedAmount value={row.north_net} /> },
             { label: "普通", value: <SignedAmount value={row.normal_net} /> },
             { label: "净占比", value: row.net_ratio ? formatRatioPct(row.net_ratio, 2) : "—" },
-            { label: "买一 / 卖一", value: <>买 {row.top_buy?.alias ?? row.top_buy?.name ?? "—"}<br />卖 {row.top_sell?.alias ?? row.top_sell?.name ?? "—"}</> },
+            {
+              label: "买一 / 卖一",
+              value: (
+                <span className="flex min-w-0 flex-col items-end gap-0.5">
+                  <span className="flex min-w-0 max-w-full items-center gap-1"><span className="shrink-0">买</span><LhbSeatProfileInline seat={row.top_buy} className="justify-end" /></span>
+                  <span className="flex min-w-0 max-w-full items-center gap-1"><span className="shrink-0">卖</span><LhbSeatProfileInline seat={row.top_sell} className="justify-end" /></span>
+                </span>
+              ),
+            },
             { label: "上榜原因", value: row.reason || "—" },
           ],
         }))}
@@ -192,12 +201,10 @@ function StocksTable({
                 {row.net_ratio ? formatRatioPct(row.net_ratio, 2) : "—"}
               </TableCell>
               <TableCell className="text-[11px]">
-                <p className="truncate text-muted-foreground">
-                  买 {row.top_buy?.alias ?? row.top_buy?.name ?? "—"}
-                </p>
-                <p className="truncate text-muted-foreground">
-                  卖 {row.top_sell?.alias ?? row.top_sell?.name ?? "—"}
-                </p>
+                <div className="flex min-w-0 max-w-[300px] flex-col gap-0.5 text-muted-foreground">
+                  <div className="flex min-w-0 items-center gap-1"><span className="shrink-0">买</span><LhbSeatProfileInline seat={row.top_buy} /></div>
+                  <div className="flex min-w-0 items-center gap-1"><span className="shrink-0">卖</span><LhbSeatProfileInline seat={row.top_sell} /></div>
+                </div>
               </TableCell>
               <TableCell className="max-w-[220px] truncate text-[11px] text-muted-foreground">
                 {row.reason || "—"}

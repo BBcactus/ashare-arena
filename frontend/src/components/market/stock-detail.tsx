@@ -6,6 +6,7 @@ import { ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
 import { DepthChart } from "@/components/charts/DepthChart";
 import { KlineChart } from "@/components/charts/KlineChart";
 import { MinuteChart } from "@/components/charts/MinuteChart";
+import { LhbSeatProfileInline } from "@/components/market/lhb-seat-profile";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
@@ -269,7 +270,7 @@ function SeatList({
               <span className="w-3 shrink-0 text-muted-foreground">
                 {index + 1}
               </span>
-              <span className="truncate">{seat.name}</span>
+              <LhbSeatProfileInline seat={seat} className="min-w-0" />
               {seat.seat_type !== "normal" ? (
                 <Badge variant="outline" className="shrink-0">
                   {seat.seat_type === "inst" ? "机构" : "北向"}
