@@ -99,6 +99,26 @@ stateDiagram-v2
 
 同一 wake 可能运行多次。服务端按 `session_id` 查最新的 running run，找不到再取最新历史 run，所以跨尝试的回调按会话归账。listener 遇到已有终态的对话 batch 会跳过重复执行；这个保护以对话 batch 为单位。实现见[唤醒用例](../backend/app/shared/events/application/wake.py)、[回收任务装配](../backend/app/main.py)和[管理端死信操作](../backend/app/shared/events/application/admin.py)。
 
+### 1.4.1 进程被停止 / 崩溃时，这一轮留下什么（重启窗口的语义）
+
+一轮对话的正文先以 turn 事件（`reset/delta/done`）写服务端，`done` 才物化 `chat_message`。所以「进程在跑的过程中没了」的关键不是 CLI 死没死，而是**有没有一条 `done` 带着已经产出的正文落库**。`backend/app/agent/listener/daemon.py` 的三条收尾路径与它们的结果：
+
+| 结束方式 | listener 侧做了什么 | 消息侧结果 | 服务端 run / wake |
+|---|---|---|---|
+| 正常跑完 | `done`（带全文） | 气泡 + `streaming:false` | `acted/noop`，wake `done` |
+| 跑到档位上限（超时） | 有正文：`done` + `partial`/`timed_out`/`checkpoint`；无正文：`error` | 有正文 → 气泡带 `meta.partial`；无正文 → 无气泡 | `partial` / `blocked` |
+| listener 被要求停止：Linux/macOS `SIGTERM`、`SIGINT`，Windows `Ctrl+C`（控制台关闭事件同路径） | 认领时 `stop()` 先置位 → runner 每 1s 的 `cancel_check` 返回 true → 杀进程树 → `done` + `partial`/`stopped`（没有正文时落 `error`，**不写空 partial**） | 已产出的部分物化为气泡，`meta.partial`；空轮无气泡 | `partial`（空轮 `partial` + 无正文） |
+| 进程被直接杀掉：`kill -9`、Windows `Stop-Process`/`taskkill /F`、断电、崩溃 | 没有收尾（信号不可捕获），已写的 `delta` 只留在服务端事件流里，不物化 | 什么都不写 | run 超 90s 无心跳被 `wake-reap` 判 `timeout`；wake 按 5/30/120s 重投，第 4 次 `dead` |
+
+停止路径的两个实现细节：
+
+- **为什么不能沿用「用户取消」的 error**：`ERROR` 是终态但不物化消息，正文只剩没人看的事件流。`SIGTERM`/`Ctrl+C` 不是用户放弃这一轮，所以走 `done(partial=True, stopped=True)`——和超时同一套（`_interruption_marks` 里 `meta.partial` / `meta.stopped`）。
+- **没有正文就不写终态**：写一条空 `done` 会让 `turn_state.finished=true`，重投直接被挡掉，比没有回复更糟。空轮在 listener 还活着时落 `error`（前端有可重试原因）；listener 已经不在了就什么都不写，交给服务端重投。
+
+**kill -9 之后的重启窗口**：这一轮在服务端会被判 `timeout` 并重投；listener 重启后按 at-least-once 重新认领。人工轮（`turn-{cmid}`）重跑时先发 `reset` 清掉上次的半截增量、再完整生成回复，所以**用户最终看到的是一条完整回复**；规则轮每次新 run 新 batch，上一条死轮没有消息侧痕迹。重投前 3 次都失败（`dead`）时消息侧仍为空，只能在管理端死信里重投——这是「进程被硬杀」唯一无法自动恢复的窗口。
+
+**未回执的终态不会重跑**：listener 的 `done` 先经 `TurnWriter` 直写；服务端不可达时落本地 `outbox.db`（`(batch_id, source_event_id)` 唯一），重启后 2s 巡检补发。认领时除了问服务端 `turn_state.finished`，还会查本地 outbox 有没有这个 batch 的 `done`/`error`（`Outbox.has_terminal`）：有就先补发、再按「已有终态」收尾，不重跑 CLI。幂等有两层：`conversation_event` 的 `(batch_id, source_event_id)` 唯一让重复投递变 no-op；`chat_message` 的 `(agent_id, batch_id)` 唯一让重复 `done` 只留第一条气泡（且**不更新内容**），所以同一个 batch 绝不能靠「再跑一遍」改正文。
+
 ### 1.5 超时按任务类型分档（item 114）
 
 owner 2026-11-23 的决定：**长任务不是一刀切放宽，而是按类型分档**。上限只有一个来源：

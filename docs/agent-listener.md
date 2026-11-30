@@ -293,6 +293,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 
 - **存活判定代关**：listener 每 30s 心跳时带上本机在跑的 `run_id`（`active_runs`），平台给这些 run 打 `last_heartbeat_at`。**90 秒**（30s × 3 次）没被报活 → 系统代关 `timeout`（对齐 `agent-bridge.md` §5）。上限按任务类型分档（agent 会话 6 小时 / 模型调用 1 小时 / 采集 30 分钟，认不出的落默认档），只防「listener 活着但一直不报这个 run」。
 - **断连恢复**：Listener 崩溃/重启后，从事件流断点续传，未完成 session 标记 `crashed` 或由平台代关。
+- **被停止时不丢回复**：`SIGTERM`/`SIGINT`/`Ctrl+C`/控制台关闭走优雅退出——`stop()` 置位后 runner 1s 内杀掉 CLI 进程树，已产出的正文按 `done(partial=True, stopped=True)` 落库（没正文则落 `error`，不写空 partial）；`kill -9` 这一类不可捕获，由服务端 90s 心跳过期重投。语义矩阵与重启窗口见 `agent-wake-flow.md` §1.4.1。
 - **事件不丢**：服务端不可达时 turn 事件先落本地 outbox（`<workdir>/outbox.db`），连上后按序
   幂等补发；「已经认领的回合」不会因为断连而丢结果。见 §17。
 - **产出回收**：run 结束必须有 outcome（`acted/noop/blocked/partial`；`partial` = 跑到档位上限被中止、断点已存），没产出物记 `idle`，连续 3 次 idle 降频。
