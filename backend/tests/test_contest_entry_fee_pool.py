@@ -21,7 +21,13 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import text
 
-from app.competition.application.contests import CancelEntry, JoinContest, WithdrawContest
+from app.competition.application.contests import (
+    CancelContest,
+    CancelEntry,
+    JoinContest,
+    SettleContest,
+    WithdrawContest,
+)
 from app.competition.domain.models import (
     DURATION_DAYS,
     Contest,
@@ -700,5 +706,90 @@ async def test_withdraw_refuses_when_no_price_available(seeded: Seeded) -> None:
         assert await _pool_state(seeded.owner_principal_id) == before
         assert await _account_archived(contest_id) is None
         assert (await _entry(contest_id))[0] == EntryStatus.ACTIVE.value
+    finally:
+        await _drop([contest_id], None)
+
+
+# --------------- 5. item 379：旧代码遗留的「已退出但账户未归档」兜底收口
+
+
+async def _force_entry_status(contest_id: int, status: EntryStatus) -> None:
+    """模拟历史代码留下的状态：报名已退出，但比赛账户没归档、本金没回池。"""
+    async with session_scope() as session:
+        await session.execute(
+            text("UPDATE contest_entry SET status = :status WHERE contest_id = :cid"),
+            {"status": status.value, "cid": contest_id},
+        )
+        await session.commit()
+
+
+async def test_cancel_contest_releases_account_of_withdrawn_entry(seeded: Seeded) -> None:
+    """item 379：整场取消时，已退赛但账户没归档的报名也要收口（不只 ACTIVE）。"""
+    contest_id = await _create_contest(started=True)
+    try:
+        await _join(contest_id, seeded.agent_id)
+        account_id = (await _entry(contest_id))[1]
+        # 旧代码退赛只改状态：账户与本金原样留在比赛户里
+        await _force_entry_status(contest_id, EntryStatus.WITHDRAWN)
+        assert await _account_archived(contest_id) is None
+        assert await _pool_state(seeded.owner_principal_id) == (POOL - FEE, Decimal("0.00"))
+
+        async with session_scope() as session:
+            result = await CancelContest(SqlContestRepository(session), _trading()).execute(
+                contest_id=contest_id, reason="owner 取消"
+            )
+
+        # 报名费不退（已退赛），但账户收口：余额清零、解绑、本金回池
+        assert result["refunded"] == 0
+        assert await _contest_account(contest_id) == (
+            Decimal("0.00"),
+            Decimal("0.00"),
+            Decimal("0.00"),
+        )
+        assert await _account_archived(contest_id) is not None
+        assert await _bindings(account_id) == 0
+        assert await _pool_state(seeded.owner_principal_id) == (POOL - FEE, INITIAL)
+        assert [row[0] for row in await _transfers(seeded.owner_principal_id)] == [
+            "allocate",
+            "fee",
+            "refund",
+        ]
+        # 报名状态保持 withdrawn，不被整场取消覆盖成 cancelled
+        assert (await _entry(contest_id))[0] == EntryStatus.WITHDRAWN.value
+    finally:
+        await _drop([contest_id], None)
+
+
+async def test_settle_releases_account_of_withdrawn_entry(seeded: Seeded) -> None:
+    """item 379：结算收口取全部报名，而不是榜单（榜单跳过 WITHDRAWN）。"""
+    contest_id = await _create_contest(started=True)
+    try:
+        await _join(contest_id, seeded.agent_id)
+        account_id = (await _entry(contest_id))[1]
+        await _force_entry_status(contest_id, EntryStatus.WITHDRAWN)
+        # 赛期已过 → phase=SETTLING，允许结算；报名已退赛，榜单里没有它
+        async with session_scope() as session:
+            await session.execute(
+                text("UPDATE contest SET end_date = :end WHERE id = :cid"),
+                {"end": date.today() - timedelta(days=1), "cid": contest_id},
+            )
+            await session.commit()
+
+        async with session_scope() as session:
+            result = await SettleContest(
+                SqlContestRepository(session), SqlAgentDirectory(), _trading()
+            ).execute(contest_id=contest_id)
+
+        assert result["paid"] == []
+        assert len(result["released"]) == 1
+        assert result["released"][0]["refunded"] == str(INITIAL)
+        assert await _account_archived(contest_id) is not None
+        assert await _bindings(account_id) == 0
+        assert await _contest_account(contest_id) == (
+            Decimal("0.00"),
+            Decimal("0.00"),
+            Decimal("0.00"),
+        )
+        assert await _pool_state(seeded.owner_principal_id) == (POOL - FEE, INITIAL)
     finally:
         await _drop([contest_id], None)

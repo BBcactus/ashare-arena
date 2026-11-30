@@ -221,11 +221,17 @@ draft → published → applying → running → settling → finished → archi
 - 取消报名 / 退赛的本金回流（item 373，`docs/account-ledger.md` §五）：
   - 开赛前取消报名：报名费退回本金池 + 比赛本金**全额**回流（账户开赛前正常是纯现金）；
   - 开赛后主动退赛：报名费不退，本金**按当时市值**回流（撤在途委托 → 持仓按最新价折算 → 归档）；
-  - 管理员取消赛事：所有 active 报名同前两条处理，奖金池清零；
+  - 管理员取消赛事：所有带账户的报名都收口（item 379 起不再只看 `ACTIVE`——已退赛/淘汰
+    但账户没归档的历史报名也一并 release；报名费仍只退 `ACTIVE`），奖金池清零；
   - 都走 `release_contest_account`（幂等前缀 `contest:{id}:cancel|withdraw|cancelled|settle:{agent}`），
     重复调用不会二次回流。
-- 赛后：`SettleContest` 发奖后逐个比赛账户走同一条收口（撤单 → 折算 → 归档），返回 `released` 明细；
+- 赛后：`SettleContest` 发奖后对**全部报名**的比赛账户走同一条收口（item 379：不再只取
+  榜单，榜单会跳过 `WITHDRAWN`；`eliminated` 也要归档），返回 `released` 明细；
   持仓不再「随归档蒸发」，流水/持仓/榜单仍可读。
+- 对账兜底：`backend/scripts/diagnose_contest_accounts.py` 只读列出「赛事已结束/已取消/
+  赛期已过/赛事行已删，但比赛账户仍 active」的账户及其池账占用本金，`--apply` 才调用
+  `release_contest_account` 收口（需 owner 授权）；`ended_unsettled`（赛期已过但未结算）
+  只报告、不动账户，避免影响发奖资格。
 - 仍未做：`max_entries` 限制、`invite` 邀请码流程、违规处置（`violation_policy`）。
 
 ## 爆仓巡检（已落地）
