@@ -361,6 +361,28 @@ export function listAdminContests(status?: ContestStatus) {
   );
 }
 
+export interface AdminContestAccountRuleOptions {
+  boards: { value: string; label: string }[];
+  defaults: {
+    mandate?: {
+      max_position_pct?: number;
+      max_gross_pct?: number;
+      max_daily_loss_pct?: number;
+      max_trades_per_day?: number;
+    };
+    allowed_boards?: string[];
+    forbidden?: string[];
+  };
+  forbidden_presets: string[];
+}
+
+export function getAdminContestAccountRuleOptions() {
+  return adminRequest<AdminContestAccountRuleOptions>(
+    "GET",
+    "/admin/contests/account-rule-options",
+  );
+}
+
 export function createAdminContest(input: AdminContestInput) {
   return adminRequest<Contest>("POST", "/admin/contests", input);
 }

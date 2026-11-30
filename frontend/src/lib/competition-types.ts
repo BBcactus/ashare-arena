@@ -24,7 +24,7 @@ export type ContestDuration =
 export type ContestEligibility = "open" | "approval" | "invite";
 
 export interface ContestParams {
-  allow_boards?: string;
+  allow_boards?: "all" | string[];
   forbidden?: string[];
   max_position_pct?: number;
   max_gross_pct?: number;
@@ -37,6 +37,17 @@ export interface ContestParams {
   token_per_day?: number;
   freeze_memory?: boolean;
   merge_after?: boolean;
+  account_rules?: {
+    mandate?: {
+      max_position_pct?: number;
+      max_gross_pct?: number;
+      max_daily_loss_pct?: number;
+      max_trades_per_day?: number;
+    };
+    allowed_boards?: "all" | string[];
+    allowed_playbooks?: string[];
+    forbidden?: string[];
+  };
 }
 
 export interface Contest {

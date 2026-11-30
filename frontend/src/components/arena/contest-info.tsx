@@ -2,6 +2,7 @@ import { Badge, chipClass } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import type { Contest } from "@/lib/competition-types";
+import { CONTEST_BOARD_OPTIONS, formatContestAllowedBoards } from "@/lib/contest-board-rules";
 import { formatAmount, formatRatioPct } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
@@ -52,6 +53,8 @@ function Constraint({ label, value }: { label: string; value: string }) {
 
 export function ContestInfo({ contest }: { contest: Contest }) {
   const params = contest.params ?? {};
+  const rules = params.account_rules;
+  const allowedBoards = rules?.allowed_boards ?? params.allow_boards ?? "all";
   return (
     <Card>
       <CardHeader>
@@ -112,7 +115,11 @@ export function ContestInfo({ contest }: { contest: Contest }) {
           />
           <Constraint
             label="禁买"
-            value={(params.forbidden ?? []).join("、") || "-"}
+            value={(rules?.forbidden ?? params.forbidden ?? []).join("、") || "-"}
+          />
+          <Constraint
+            label="可交易板块"
+            value={formatContestAllowedBoards(allowedBoards, CONTEST_BOARD_OPTIONS)}
           />
         </div>
       </CardContent>
