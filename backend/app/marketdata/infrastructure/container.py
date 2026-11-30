@@ -96,7 +96,7 @@ from app.marketdata.infrastructure.index_quotes import IndexQuoteCache
 from app.marketdata.infrastructure.listing import ListingAwareQuotePort, ListingIndexResolver
 from app.marketdata.infrastructure.ratelimit import HostRateLimiter
 from app.marketdata.infrastructure.sector_flow_local import LocalSectorFlowAdapter
-from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
+from app.marketdata.infrastructure.sync_repository import ACTIVE_SEAT_GRADES, SqlSyncRepository
 from app.marketdata.infrastructure.transport import build_client
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.db import session_scope
@@ -510,7 +510,7 @@ class MarketDataContainer:
         )
 
     async def _decorate_lhb(self, rows: list[dict]) -> list[dict]:
-        """补龙虎榜派生列：机构/北向/活跃/普通净额 + 买一卖一别名。"""
+        """补龙虎榜派生列：机构/北向/活跃/普通净额 + 席位 alias/grade/tags。"""
         codes = {
             seat.get("seat_code")
             for row in rows
@@ -519,8 +519,14 @@ class MarketDataContainer:
         }
         async with market_repo_scope() as repo:
             aliases = await repo.seat_alias_map(sorted(codes))
-            active = await repo.active_seat_codes()
-        return enrich_lhb_rows(rows, aliases=aliases, active=active)
+            # 一次按席位批量取最新画像（分块 IN），活跃席位也从这份结果推导，
+            # 不再单独查一次统计表（item 350 / 方案 S4）。
+            profiles = await repo.seat_grade_tags(sorted(codes))
+        active = {
+            code for code, profile in profiles.items()
+            if profile.get("grade") in ACTIVE_SEAT_GRADES
+        }
+        return enrich_lhb_rows(rows, aliases=aliases, active=active, profiles=profiles)
 
     async def stop(self) -> None:
         if self._client is not None:

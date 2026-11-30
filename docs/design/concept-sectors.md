@@ -327,6 +327,8 @@ sector_hits = max(industry_hits, max(concept_hits for concept in row.themes if n
 
 **验证**：`/api/v1/market/lhb/detail` 返回的 `seats_buy[0].grade/tags` 非空（对 11-30 的 429 个可匹配席位）；前端个股详情可见「章盟主 · A · 打板」这类组合；`pytest backend/tests -k lhb`。
 
+**落地（2026-11-30，后端已合）**：`enrich_lhb_rows` 加 `profiles` 入参，`SqlSyncRepository.seat_grade_tags` 按 `max(as_of_date)` + 分块 `IN` 一次取全；`_decorate_lhb` 用同一份画像推活跃席位，一次请求对 `lhb_seat_stats` 只发一条 SELECT；`dragon_tiger_get` 描述与 `docs/api-reference.md` 已同步；用例 `backend/tests/test_lhb_seat_tags.py`（含 SQL 计数）。前端 `types.ts` / `stock-detail.tsx` / `DragonTigerPage.tsx` 的标签渲染另派，未在此片。
+
 ---
 
 ### S5（P1，S4 的可信度前提）席位统计与别名画像的刷新链路

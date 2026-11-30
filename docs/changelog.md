@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：龙虎榜席位 payload 带 `grade`/`tags`（item 350 / 方案 S4，2026-11-30 报）
+
+- 背景（依据 `docs/design/concept-sectors.md` §4 S4）：`/market/lhb/detail` 与 MCP `dragon_tiger_get` 的每个席位此前只有 `alias`（游资名号），前端/agent 拿不到 `lhb_seat_stats` 的评级与打法标签，只能自己去 `/market/lhb/seats` 拼。S4 要求席位直接带 `grade`（S/A/B/观察池）与 `tags`（如 `["打板","高胜率"]`）。
+- 实现（**批量一次查，不在 domain 逐席位查库**）：`backend/app/marketdata/application/lhb_view.py` 的 `enrich_lhb_rows` 新增 `profiles` 入参（`{seat_code: {grade,tags}}`），每个 `seats_buy[]`/`seats_sell[]` 席位与 `top_buy`/`top_sell` 都补 `grade`/`tags`；没有画像的给 `grade=null, tags=[]`（语义「未知」，不是「非游资」）。画像来源 `SqlSyncRepository.seat_grade_tags(seat_codes, chunk_size=1000)`（`backend/app/marketdata/infrastructure/sync_repository.py`）：先取 `max(as_of_date)` 子查询，再按 `IN (seat_codes)` 分块查（单日约 938 席位 → 1 条 SQL）。`_decorate_lhb`（`backend/app/marketdata/infrastructure/container.py:512`）顺手用同一份画像推导「活跃席位」，删掉原先那次独立 `active_seat_codes` 查询，一次请求对 `lhb_seat_stats` 只发一条 SELECT；阈值抽成模块常量 `ACTIVE_SEAT_GRADES = ("S","A","B")` 供两处共用。
+- 契约：MCP `dragon_tiger_get` 描述补 `seats[].grade/tags` 与无画像口径（`backend/app/agent/api/mcp_server.py`）；`docs/api-reference.md` 的 `/market/lhb/detail` 行同步。
+- 测试：`backend/tests/test_lhb_seat_tags.py`。两个纯单测覆盖合并与「未知席位 null/[]」；两个真库只读用例按最新画像对账（有画像席位 `grade/tags` 与库内一致且非空、其余必须 null/[]），并用 SQLAlchemy `before_cursor_execute` 监听断言一次 `/lhb/detail` 恰好 1 条含 `lhb_seat_stats` 的 SQL。
+- 验证（真实退出码）：`ruff check app tests` → `All checks passed!` EXIT=0；`pytest tests/test_lhb_seat_tags.py -q` → `4 passed` EXIT=0；相邻 `pytest tests -k "lhb or dragon_tiger" -q` → `35 passed` EXIT=0；`python scripts/check_docs.py`（仓库根）→ `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic`（backend）EXIT=0。
+- 风险：`grade/tags` 的 `as_of_date` 仍是 2026-11-19（`lhb_seat_stats` 每日重算归 S5，未落地），所以旧榜单也能匹配到画像，但新鲜度会随时间下降；payload 只增字段不改既有字段，前端不改不受影响（标签渲染另派）。
+
 ### ✅ 已落地：修 `test_index_live_overseas` 路由用例的真实时钟 flaky（2026-11-30 报）
 
 - 问题：`backend/tests/test_index_live_overseas.py` 的路由用例直接请求 `/api/v1/market/indexes`，路由 `list_indexes`（`backend/app/marketdata/api/routes.py:119-127`）不传 `now`，`ListIndexes.execute`（`backend/app/marketdata/application/get_indexes.py:56`）回落到真实 `now_cn()`，`_needs_live` 再按「此刻是否在港股/美股/期货各自会话内」判定：白天港股盘中跑是绿的，港股收盘后（16:00 后）再跑就红（`assert source == 'live'` 实得 `'db'`）。上一片 D6 交付时全量 pytest 的「唯一基线失败」就是它。
