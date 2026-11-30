@@ -48,7 +48,7 @@ code_anchor: []
   - `backend/tests/test_contest_account_isolation.py`：`archive_account` 委托用例改为 `release_contest_account`，断言「先折算再归档」的调用顺序；不存在账户返回 `None`。
   - `backend/tests/test_capital_pool.py`：归档用例断言 `total` 同步变化；新增盈利归档用例（108000 归档 → `total == available == 1008000`，不变式差额 0）。
 - 契约同步：`docs/design/contest-lifecycle.md`（缺口②标 ✅、§1.4/§1.8/§3 补口径）、`docs/account-ledger.md`（`oms_ledger.type` 补 `liquidate`、新增「归档回流怎么算钱」）、`docs/data-model.md`、`docs/api-reference.md`（`/contests/{id}/cancel|withdraw`、`/admin/contests/{id}/cancel`）、`docs/event-catalog.md`（`contest.entry_cancelled` / `contest.withdrawn` 的 payload）、`docs/contest-config.md`。
-- 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`，已 rebase 到 origin/develop `12185eab`，含 item 371/374）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest -q -p no:randomly` → `4238 passed, 6 skipped` EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
+- 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`，已 rebase 到 origin/develop `28847a5f`，含 item 371/374/376）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest -q -p no:randomly` → `4246 passed, 6 skipped` EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
 - 未做：`WITHDRAWN` 之后账户已归档，若 agent 再下单会被「账户已归档」拒（口径正确，但前端未做提示文案）；退赛不结算已产生的交易盈亏明细（只体现在回流金额里）；`settle` 的 `released` 明细未进管理后台列表。
 
 ### ✅ 已落地：报名费改从用户本金池扣，比赛账户不再一开局就 -1%（item 371，2026-11-30 报）
