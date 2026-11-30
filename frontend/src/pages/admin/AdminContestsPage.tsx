@@ -43,6 +43,7 @@ import {
   approveAdminEntry,
   cancelAdminContest,
   createAdminContest,
+  getAdminContestAccountRuleOptions,
   listAdminContestEntries,
   listAdminContests,
   rejectAdminEntry,
@@ -59,6 +60,13 @@ import type {
   ContestStatus,
 } from "@/lib/competition-types";
 import type { ContestParams } from "@/lib/competition-types";
+import {
+  boardSelectionIncludes,
+  CONTEST_BOARD_OPTIONS,
+  toggleAllContestBoards,
+  toggleContestBoard,
+  type ContestAllowedBoards,
+} from "@/lib/contest-board-rules";
 import { formatAmount } from "@/lib/format";
 import { CONTEST_STATUS_LABEL, ENTRY_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { formatBeijingTime } from "@/lib/time";
@@ -74,6 +82,7 @@ interface ParamDraft {
   trades: string;
   bust: string;
   forbidden: string;
+  allowedBoards: ContestAllowedBoards;
 }
 
 const DEFAULT_PARAMS_DRAFT: ParamDraft = {
@@ -83,30 +92,47 @@ const DEFAULT_PARAMS_DRAFT: ParamDraft = {
   trades: "5",
   bust: "-90",
   forbidden: "ST, 次新",
+  allowedBoards: "all",
 };
 
 function draftFromParams(params: ContestParams): ParamDraft {
+  const rules = params.account_rules;
+  const mandate = rules?.mandate;
+  const rawAllowedBoards = rules?.allowed_boards ?? params.allow_boards ?? "all";
+  const allowedBoards =
+    rawAllowedBoards === "all" ||
+    (Array.isArray(rawAllowedBoards) &&
+      CONTEST_BOARD_OPTIONS.every(({ value }) => rawAllowedBoards.includes(value)))
+      ? "all"
+      : rawAllowedBoards;
   return {
-    position: String((params.max_position_pct ?? 0.2) * 100),
-    gross: String((params.max_gross_pct ?? 1) * 100),
-    loss: String((params.max_daily_loss_pct ?? 0.05) * 100),
-    trades: String(params.max_trades_per_day ?? 5),
+    position: String((mandate?.max_position_pct ?? params.max_position_pct ?? 0.2) * 100),
+    gross: String((mandate?.max_gross_pct ?? params.max_gross_pct ?? 1) * 100),
+    loss: String((mandate?.max_daily_loss_pct ?? params.max_daily_loss_pct ?? 0.05) * 100),
+    trades: String(mandate?.max_trades_per_day ?? params.max_trades_per_day ?? 5),
     bust: String((params.bust_threshold ?? -0.9) * 100),
-    forbidden: (params.forbidden ?? []).join(", "),
+    forbidden: (rules?.forbidden ?? params.forbidden ?? []).join(", "),
+    allowedBoards,
   };
 }
 
 function payloadFromDraft(draft: ParamDraft): ContestParams {
   return {
-    max_position_pct: Number(draft.position) / 100,
-    max_gross_pct: Number(draft.gross) / 100,
-    max_daily_loss_pct: Number(draft.loss) / 100,
-    max_trades_per_day: Number(draft.trades),
     bust_threshold: Number(draft.bust) / 100,
-    forbidden: draft.forbidden
-      .split(/[,，\s]+/)
-      .map((item) => item.trim())
-      .filter(Boolean),
+    account_rules: {
+      mandate: {
+        max_position_pct: Number(draft.position) / 100,
+        max_gross_pct: Number(draft.gross) / 100,
+        max_daily_loss_pct: Number(draft.loss) / 100,
+        max_trades_per_day: Number(draft.trades),
+      },
+      allowed_boards: draft.allowedBoards,
+      allowed_playbooks: [],
+      forbidden: draft.forbidden
+        .split(/[,，\s]+/)
+        .map((item) => item.trim())
+        .filter(Boolean),
+    },
   };
 }
 
@@ -117,6 +143,14 @@ function ParamFields({
   value: ParamDraft;
   onChange: (next: ParamDraft) => void;
 }) {
+  const optionsQuery = useQuery({
+    queryKey: ["admin", "contest-account-rule-options"],
+    queryFn: getAdminContestAccountRuleOptions,
+    staleTime: 5 * 60_000,
+  });
+  const boardOptions = optionsQuery.data?.boards?.length
+    ? optionsQuery.data.boards
+    : CONTEST_BOARD_OPTIONS;
   const set = (key: keyof ParamDraft) => (event: React.ChangeEvent<HTMLInputElement>) =>
     onChange({ ...value, [key]: event.target.value });
   return (
@@ -147,6 +181,45 @@ function ParamFields({
           <Input id="param-forbidden" value={value.forbidden} onChange={set("forbidden")} />
         </div>
       </div>
+      <section className="space-y-2" aria-labelledby="param-allowed-boards-label">
+        <Label id="param-allowed-boards-label">可交易板块</Label>
+        {optionsQuery.isPending ? (
+          <Skeleton className="h-8 w-full" />
+        ) : optionsQuery.isError ? (
+          <p className="text-xs text-destructive">板块选项加载失败，可先使用默认全部板块</p>
+        ) : boardOptions.length === 0 ? (
+          <EmptyState message="暂无可交易板块选项" />
+        ) : (
+          <div className="flex flex-wrap gap-1.5" role="group" aria-label="可交易板块">
+            <Button
+              type="button"
+              size="sm"
+              variant={value.allowedBoards === "all" ? "default" : "outline"}
+              aria-pressed={value.allowedBoards === "all"}
+              onClick={() => onChange({ ...value, allowedBoards: toggleAllContestBoards(value.allowedBoards) })}
+            >
+              {value.allowedBoards === "all" ? "✓ " : ""}全部
+            </Button>
+            {boardOptions.map(({ value: board, label }) => {
+              const active = boardSelectionIncludes(value.allowedBoards, board);
+              return (
+                <Button
+                  key={board}
+                  type="button"
+                  size="sm"
+                  variant={active ? "default" : "outline"}
+                  aria-pressed={active}
+                  aria-label={`可交易板块：${label}`}
+                  onClick={() => onChange({ ...value, allowedBoards: toggleContestBoard(value.allowedBoards, board, boardOptions) })}
+                >
+                  {active ? "✓ " : ""}{label}
+                </Button>
+              );
+            })}
+          </div>
+        )}
+        <p className="text-xs text-muted-foreground">全部表示不限制；取消全部后可单独选择允许买入的板块。</p>
+      </section>
     </div>
   );
 }
@@ -205,6 +278,7 @@ function CreateContestDialog({ onCreated }: { onCreated: () => void }) {
   const [eligibility, setEligibility] = useState<ContestEligibility>("open");
   const [params, setParams] = useState<ParamDraft>(DEFAULT_PARAMS_DRAFT);
   const [promptText, setPromptText] = useState("");
+  const [selectedPromptPresetKey, setSelectedPromptPresetKey] = useState<string | null>(null);
   const presets = useQuery({
     queryKey: ["admin", "contest-prompt-presets"],
     queryFn: listAdminContestPromptPresets,
@@ -227,6 +301,7 @@ function CreateContestDialog({ onCreated }: { onCreated: () => void }) {
       onSuccess: () => {
         setName("");
         setPromptText("");
+        setSelectedPromptPresetKey(null);
         setOpen(false);
         onCreated();
       },
@@ -297,9 +372,10 @@ function CreateContestDialog({ onCreated }: { onCreated: () => void }) {
             <PromptPresetButtons
               presets={presets.data ?? []}
               loading={presets.isLoading}
-              activeKey={recommendedPromptPresetKey(duration)}
+              activeKey={selectedPromptPresetKey ?? recommendedPromptPresetKey(duration)}
               onApply={(preset) => {
                 setPromptText(preset.text);
+                setSelectedPromptPresetKey(preset.key);
                 toast.success(`已套用 ${preset.name} 模板，可继续修改`);
               }}
             />
@@ -369,6 +445,7 @@ function PromptPresetButtons({
           size="sm"
           variant={preset.key === activeKey ? "secondary" : "outline"}
           className="h-8"
+          aria-pressed={preset.key === activeKey}
           onClick={() => onApply(preset)}
         >
           {preset.name}
@@ -390,6 +467,7 @@ function ContestPromptCard({ contestId }: { contestId: number }) {
     staleTime: 5 * 60_000,
   });
   const [text, setText] = useState<string | null>(null);
+  const [selectedPresetKey, setSelectedPresetKey] = useState<string | null>(null);
   const currentText = text ?? prompt.data?.prompt_text ?? "";
   const save = useMutation({
     mutationFn: () => updateAdminContestPrompt(contestId, currentText),
@@ -425,8 +503,10 @@ function ContestPromptCard({ contestId }: { contestId: number }) {
               <PromptPresetButtons
                 presets={presets.data ?? []}
                 loading={presets.isLoading}
+                activeKey={selectedPresetKey ?? undefined}
                 onApply={(preset) => {
                   setText(preset.text);
+                  setSelectedPresetKey(preset.key);
                   toast.success(`已套用 ${preset.name} 模板，可继续修改`);
                 }}
               />
@@ -484,6 +564,7 @@ function EditContestDialog({ contest }: { contest: Contest }) {
       void qc.invalidateQueries({ queryKey: ["admin", "contests"] });
       setOpen(false);
     },
+    onError: (error) => toast.error(error.message),
   });
 
   return (
