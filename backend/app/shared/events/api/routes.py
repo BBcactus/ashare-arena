@@ -28,6 +28,7 @@ from app.identity.domain.models import AgentStatus
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.events.application.publish import PublishEvent
+from app.shared.events.application.quiet_news_digest import ClaimQuietNewsDigest
 from app.shared.events.application.wake import (
     ClaimWakes,
     CompleteWake,
@@ -482,6 +483,11 @@ async def claim_wakes(
         store = SqlEventStore(session, event_receipts=request.headers.get("x-arena-event-receipts") == "1")
         catalog = SqlRoleCatalog(session)
         claimer = ClaimWakes(store, limits=limits)
+        # 静默期资讯摘要（owner 2026-11-30）：静默窗口结束后第一次唤醒才有值，认领即标记
+        # 已补投——同一窗口每个 agent 只附一次；没有待补资讯时不往 item 里加键。
+        digest_claim = ClaimQuietNewsDigest(
+            store, max_items=settings.quiet_news_digest_max_items
+        )
         claimed = await claimer.execute(limit=limit, agent_id=agent_id, commit=False)
         # 每个 agent 只查一次角色档案（一次认领里常见的是同一个 agent 的多条唤醒）
         profiles: dict[int, dict[str, Any] | None] = {}
@@ -598,6 +604,11 @@ async def claim_wakes(
             }
             if wake.item_receipts:
                 item["event_receipts"] = True
+            # 静默期资讯摘要：只在这条唤醒确实要发出去时才认领（认领即标记已补投），
+            # 没有待补资讯时**不加键**——listener 侧的 prompt 一个字都不会变。
+            digest = await digest_claim.execute(wake.agent_id, now=now_utc())
+            if digest is not None:
+                item["quiet_news_digest"] = digest.to_payload()
             if request.headers.get("x-arena-prompt-snapshot") == "1":
                 await freeze_prompt_claim(session, item)
             items.append(item)

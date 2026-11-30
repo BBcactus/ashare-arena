@@ -516,6 +516,11 @@ class WakeContext:
     #: 开关关闭或取数失败，此时 situation 段一个字都不多，prompt 与改造前逐字节一致。
     #: 结构见 `app/analysis/domain/wake_snapshot.py` 的 `WakeSnapshot.to_payload()`。
     quote_snapshot: dict[str, Any] | None = None
+    #: 静默期资讯摘要（owner 2026-11-30）：服务端在**认领回执**里预置——静默窗口结束后
+    #: 第一次唤醒才有值，同一窗口每个 agent 只附一次。`None` = 没有待补资讯（prompt 一个字
+    #: 都不加，与改造前逐字节一致）。结构见
+    #: `app/shared/events/domain/quiet_news.py` 的 `QuietNewsDigest.to_payload()`。
+    quiet_news_digest: dict[str, Any] | None = None
     #: 环境快照（item 273 S1，`GET /agent/environment`）：owner / 账户数 / 本金池 / 比赛 /
     #: 订阅 / 玩法配置。只在**组装 system** 时取（daemon 按 `rebuild_key` 缓存，配置类
     #: 变更不重建就继续用旧快照，由 S2a 的 `config_delta` 通知纠正）。老服务端不回这些键
@@ -583,6 +588,11 @@ def wake_context(item: dict, me: dict, env: dict, *, now_text: str) -> WakeConte
         allowed_boards=[str(x) for x in (me.get("allowed_boards") or [])],
         prompt_profile=me.get("prompt_profile") or {},
         quote_snapshot=item.get("quote_snapshot"),
+        quiet_news_digest=(
+            item.get("quiet_news_digest")
+            if isinstance(item.get("quiet_news_digest"), dict)
+            else None
+        ),
         owner_user_id=me.get("owner_user_id"),
         owner_name=str(owner.get("display_name") or ""),
         owner_is_platform=owner.get("is_platform") is True,
@@ -1377,6 +1387,67 @@ def _fmt_day(value: Any) -> str:
     return text[5:10] if len(text) >= 10 else text
 
 
+#: 静默期资讯摘要段（owner 2026-11-30）。**只在有待补资讯时出现**：没有待补资讯时
+#: `_quiet_news_text` 返回空串，唤醒上下文与改造前逐字节一致，不多花一个 token。
+QUIET_NEWS_DIGEST_TITLE = "## 静默期资讯摘要（历史，非实时）"
+
+#: 单条标题上限：再长就是正文了，截断让 agent 用 `news_get` 按编号拉全文。
+QUIET_NEWS_TITLE_MAX_CHARS = 60
+
+
+def _quiet_range(digest: dict[str, Any]) -> str:
+    """摘要覆盖的时间范围：`（11-30 15:00 – 11-30 16:05）`；拿不到就给空串。"""
+    start = str(digest.get("range_start") or "")
+    end = str(digest.get("range_end") or "")
+    if len(start) < 16 or len(end) < 16:
+        return ""
+    return f"（{_fmt_day(start)} {_fmt_clock(start)} – {_fmt_day(end)} {_fmt_clock(end)}）"
+
+
+def _quiet_news_text(ctx: WakeContext) -> str:
+    """「静默期累计的资讯」摘要：时间范围 + 总条数 + 重要度前 N 条。
+
+    静默期内被跳过、没进任何资讯批的新闻（`subscription_skip.reason=quiet_hours`）只在
+    窗口结束后**第一次**唤醒出现一次——服务端认领时预置 `quiet_news_digest`，之后查不到
+    待补行，这里就没有内容。必须写明「历史、非实时」：这些是昨晚的新闻，拿它追单就是拿
+    旧消息做决策；细节让 agent 用 `news_get` 按编号拉全文，别把正文塞进 prompt。
+    """
+    digest = ctx.quiet_news_digest or {}
+    items = [item for item in (digest.get("items") or []) if isinstance(item, dict)]
+    try:
+        total = int(digest.get("total") or 0)
+    except (TypeError, ValueError):
+        total = 0
+    if total <= 0 and not items:
+        return ""
+    total = max(total, len(items))
+    shown = len(items)
+    span = _quiet_range(digest)
+    if shown:
+        headline = (
+            f"- 静默期{span}累计 **{total}** 条资讯没有实时投递，"
+            f"下面按重要度列前 {shown} 条，其余 {total - shown} 条只计数。"
+            if total > shown
+            else f"- 静默期{span}累计 **{total}** 条资讯没有实时投递，全部列在下面（按重要度）。"
+        )
+    else:
+        headline = f"- 静默期{span}累计 **{total}** 条资讯没有实时投递（只给计数，不列条目）。"
+    lines = [QUIET_NEWS_DIGEST_TITLE, "", headline]
+    for item in items:
+        clock = f"{_fmt_day(item.get('as_of'))} {_fmt_clock(item.get('as_of'))}".strip()
+        title = str(item.get("title") or "").strip() or "（无标题）"
+        title = title[:QUIET_NEWS_TITLE_MAX_CHARS]
+        source = str(item.get("source_label") or item.get("source") or "").strip()
+        news_id = item.get("news_id")
+        ref = f"{source} #{news_id}".strip() if news_id else source
+        lines.append(f"  - [{clock}] {title}" + (f"（{ref}）" if ref else ""))
+    lines.append(
+        "- **这些是静默期间已经发生的资讯（历史），不是刚发生的新闻**：不要据此追涨杀跌；"
+        "要核对细节用 `news_get` 按编号查全文。"
+    )
+    return "\n".join(lines)
+
+
 def _daily_label(items: list[dict[str, Any]]) -> str:
     """日线类数据（指数 / 板块）的时点：**全部同一个交易日**就只标一次。
 
@@ -1942,6 +2013,18 @@ def build_resume_sections(
             ),
         )
     ]
+    # 静默期资讯摘要（owner 2026-11-30）：续用轮同样要补——上一轮会话里没有这段历史，
+    # 而它只在窗口结束后第一次唤醒出现，不能因为走 resume 就丢掉。
+    quiet_news_text = _quiet_news_text(ctx)
+    if quiet_news_text:
+        sections.append(
+            PromptSection(
+                key="quiet_news",
+                title=QUIET_NEWS_DIGEST_TITLE,
+                source="wake.claim",
+                text=quiet_news_text,
+            )
+        )
     # 增量段（item 273-S3）：事件增量与行情流跟在同一处——续用轮只发「自上次唤醒以来
     # 新增的东西」，没有内容时整段省略（不写「无新增」「无行情流」占行）。
     for key, title, text in (
@@ -2131,6 +2214,18 @@ def build_prompt_sections(
                 "## 现在什么情况",
                 "wake.claim",
                 _situation(ctx),
+            )
+        )
+    # 静默期资讯摘要（owner 2026-11-30）：静默窗口结束后第一次唤醒才有内容，没有待补
+    # 资讯时整段不出现（不占一行，也不动前缀）。
+    quiet_news_text = _quiet_news_text(ctx)
+    if quiet_news_text:
+        sections.append(
+            PromptSection(
+                "quiet_news",
+                QUIET_NEWS_DIGEST_TITLE,
+                "wake.claim",
+                quiet_news_text,
             )
         )
     sections.append(_session_memory(ctx, memory_index))

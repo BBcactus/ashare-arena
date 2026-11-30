@@ -175,6 +175,25 @@ flowchart LR
 
 非资讯事件（行情、风控、交易等）静默期行为不变：只落库、不叫醒、不累计。静默结束时刻已在交易时段内时，到期的行情 tick 会并入这条资讯批（见下节），不会另开一条唤醒把资讯顶掉。
 
+### 静默期资讯摘要
+
+**为什么要有这一段**：上面的累计只覆盖「静默期之后新来」的资讯。改造前（item 323 之前）被 `quiet_hours` 直接跳过的那些新闻只在 `subscription_skip` 里留了一行 `reason='quiet_hours'`，从没进过任何资讯批——agent 永远看不到昨晚发生了什么。摘要把这些行补进静默窗口结束后的**第一次**唤醒。
+
+| 项 | 口径 |
+|---|---|
+| 数据源 | `subscription_skip.reason='quiet_hours'` 且 `digest_delivered_at IS NULL`，join `event` 且 `event.type='market.news_flash'` |
+| 触发时机 | 认领（`POST /wakes/claim`）时，且**当前不在静默窗口内**（`quiet_until(now)` 为空）；静默期内被唤醒不认领——窗口没结束不给半份摘要 |
+| 只附一次 | 认领即把**全部**待补行的 `digest_delivered_at` 置为认领时刻；同一窗口每个 agent 只附一次 |
+| 内容 | 时间范围（`min/max as_of`）+ 总条数 + 按 `severity` 升序（0=P0 先）、同档 `as_of` 正序的前 N 条「时间 + 标题（来源 #news_id）」，其余只给计数 |
+| 条数上限 | `quiet_news_digest_max_items`（默认 10，0 = 只给计数）。正文让 agent 用 `news_get` 按编号拉，不塞 prompt |
+| 落地位置 | 回执 **item 顶层字段** `quiet_news_digest`（照 `quote_snapshot`，**不进** `event_payload`——载荷会原样进 prompt）；listener 侧 `WakeContext.quiet_news_digest` → prompt 的「## 静默期资讯摘要（历史，非实时）」段 |
+| 没有待补资讯 | 不写这个键，prompt 一个字不加（与改造前逐字节一致） |
+
+摘要段必须写明「静默期累计、历史非实时」：这些是昨晚的新闻，拿它追涨杀跌就是拿旧消息做决策。
+
+查询走部分索引 `ix_subscription_skip_quiet_pending`（`WHERE reason='quiet_hours' AND digest_delivered_at IS NULL`），不随 `subscription_skip` 表增长变慢；认领侧同一 agent 的并发由 advisory lock 串行化，不会重复摘。
+
+
 ### 实时行情开着时，资讯与行情同批
 
 `market.minute`（实时行情）与 `market.news_flash` 是同一批资讯的两种投递通道，同一事件只能有一份状态、一条回执。发布器按「行情优先」互斥：

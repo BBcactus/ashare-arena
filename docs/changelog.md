@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：下一次唤醒附「静默期资讯摘要」（owner 2026-11-30）
+
+- 问题：静默期资讯按 item 323 累计到窗口结束再投，但**修复前**被 `quiet_hours` 跳过的事件只在 `subscription_skip` 里留了一行 `reason='quiet_hours'`，从没进过任何资讯批——agent 永远不知道昨晚发生了什么。
+- 行为：静默窗口结束后**第一次**唤醒附一份摘要——时间范围（`min/max as_of`）+ 总条数 + 按 `severity` 升序（0=P0 先）、同档 `as_of` 正序的前 N 条「时间 + 标题（来源 #news_id）」，其余只给计数；段标题写明「历史，非实时」并提醒用 `news_get` 拉全文。N 由 `quiet_news_digest_max_items` 配（默认 10，0 = 只给计数）。
+- 只附一次：认领时把**全部**待补行的 `digest_delivered_at` 置为认领时刻，第二次唤醒查不到待补行；静默窗口内（`quiet_until(now)` 非空）不认领——窗口没结束不给半份摘要。没有待补资讯时不写回执键，prompt 一个字不加（与改造前逐字节一致）。
+- 分层：能力在 application（`ClaimQuietNewsDigest`），端口在 domain（`EventStorePort.claim_quiet_news_digest`），实现在 infrastructure（`SqlEventStore`，走部分索引 `ix_subscription_skip_quiet_pending`）；回执里是 **item 顶层字段** `quiet_news_digest`（照 `quote_snapshot`，**不进** `event_payload`——载荷会原样进 prompt）。listener 侧只新增 `WakeContext.quiet_news_digest` 与全量/续用两条渲染路径，协议之外没动。
+- 迁移：`20261254_quiet_news_digest`（`subscription_skip.digest_delivered_at TIMESTAMPTZ NULL` + 部分索引 `WHERE reason='quiet_hours' AND digest_delivered_at IS NULL`），挂在 `20261253_index_catalog_seed` 之后。
+- 用例：新增 `backend/tests/test_quiet_news_digest.py`（5 个）——无摘要时上下文逐字节一致；113 条 → 计数/前 10 条/时间范围/「历史非实时」标注；续用轮同样渲染；`max_items=0` 只给计数；一次性 PG16 真库：静默期（23:30）不认领且待补 115 条不变、窗口后（次日 10:00）摘要 113 条且 `severity` 升序取前 10、非资讯类型跳过行不进摘要、第二次唤醒返回 `None`。`tests/test_migrations.py` 的 head 断言同步到 `20261254_quiet_news_digest`。
+- 验证（真实退出码）：`ruff check app tests` EXIT=0、`ruff check scripts` EXIT=0；`alembic heads` 单头 `20261254_quiet_news_digest`、`alembic upgrade head` EXIT=0、`alembic check`「No new upgrade operations detected」EXIT=0；本机 PG16 全量 `pytest -q` → **3969 passed, 6 skipped**（首轮唯一失败是 head 断言，已同步）；`python scripts/check_docs.py` 0 error 0 warning、`python -m scripts.check_changelog_monotonic` EXIT=0。
+- 文档：`docs/event-subscription-flow.md` 新增「静默期资讯摘要」小节（数据源 / 触发时机 / 只附一次 / 内容 / 上限 / 落地位置），`docs/data-model.md` 的 `subscription_skip` 补 `digest_delivered_at`。
+- 剩余风险：① 路由层「把摘要挂到回执 item 上」这 3 行没有独立的路由级用例（需要一次性库 + 建 agent 的集成夹具），靠 application 层用例 + prompt 层用例覆盖两端；② 摘要只覆盖 `market.news_flash`，其它类型静默跳过的事件仍靠 `event_list`；③ 历史待补行一次性消化，若 agent 长期不唤醒，窗口时间范围会跨多个静默窗口（如实展示，不编造窗口边界）。
+
 ### ✅ 已落地：静默时段资讯累计到窗口结束 + 盘中与行情批互斥（item 323/325，2026-11-30）
 
 - 背景：`quiet_hours` 命中的事件在 `publish.py` 里直接 `skip(SKIP_QUIET_HOURS) + continue`——事件落库但既不叫醒也不累计，窗口结束后没人补投；同时开启实时行情的 agent 在盘中会被资讯批和 `market.minute` 批各叫一次。

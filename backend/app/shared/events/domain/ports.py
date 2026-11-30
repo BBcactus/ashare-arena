@@ -17,6 +17,7 @@ from app.shared.events.domain.models import (
     WakeItem,
     WakePolicyRecord,
 )
+from app.shared.events.domain.quiet_news import QuietNewsDigest
 from app.shared.events.domain.usage import TokenUsage, UsageSummary
 
 
@@ -187,6 +188,16 @@ class EventStorePort(Protocol):
     ) -> bool: ...
 
     async def news_batch_events(self, wake_id: int) -> list[EventRecord]: ...
+
+    async def claim_quiet_news_digest(
+        self, agent_id: UUID, *, now: datetime, limit: int
+    ) -> QuietNewsDigest | None:
+        """取「静默期未成批投递的资讯」摘要，并在同一事务里标记已投递。
+
+        只认 `subscription_skip.reason='quiet_hours'` 且 `digest_delivered_at IS NULL`
+        的 `market.news_flash` 事件；按 `severity` 升序、`as_of` 正序取前 `limit` 条，
+        计数与时间范围是**全部**待补行。没有待补行返回 `None`（调用方一个字都不加）。
+        """
 
     async def sum_tokens_since(self, agent_id: UUID, since: datetime) -> int:
         """`since` 之后这个 agent 计入预算的 token 总数（`run_record.token_billed` 求和）。

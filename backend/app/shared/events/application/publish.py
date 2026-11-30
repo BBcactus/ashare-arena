@@ -49,6 +49,7 @@ from app.shared.events.domain.priority import (
     MAX_WAKE_PRIORITY,
     wake_priority,
 )
+from app.shared.events.domain.quiet_news import QUIET_HOURS_SKIP_REASON
 from app.shared.kernel.errors import Forbidden, InvalidArgument
 from app.shared.kernel.time import now_utc
 from app.shared.kernel.uuid_values import optional_uuid
@@ -81,7 +82,9 @@ DEFAULT_MAX_WAKES_PER_DAY = 100
 # 投递类（reflow / scoped_out / coalesced / enqueue_conflict）说明「这条没投给它」。
 SKIP_REFLOW = "reflow"
 SKIP_SCOPED_OUT = "scoped_out"
-SKIP_QUIET_HOURS = "quiet_hours"
+#: 静默丢弃（item 323 之前的老口径）：只落库、没进任何资讯批。静默期资讯摘要
+#: （owner 2026-11-30）就是把这些行补进窗口结束后第一次唤醒。
+SKIP_QUIET_HOURS = QUIET_HOURS_SKIP_REASON
 #: 静默期资讯不丢唤醒：累计到窗口结束一起投（item 323）。只用于日志区分「静默丢弃」，
 #: 不进 `subscription_skip`——这些事件确实进了队列，写进跳过表会和 `wake_id` 自相矛盾。
 SKIP_QUIET_QUEUED = "quiet_queued"

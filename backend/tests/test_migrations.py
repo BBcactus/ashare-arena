@@ -118,7 +118,8 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261253_index_catalog_seed"], heads
+    assert heads == ["20261254_quiet_news_digest"], heads
+    assert revisions["20261254_quiet_news_digest"] == "20261253_index_catalog_seed"
     assert revisions["20261253_index_catalog_seed"] == "20261252_identity_uuid_uq"
     assert revisions["20261252_identity_uuid_uq"] == "20261251_run_prompt_snapshot"
     assert revisions["20261251_run_prompt_snapshot"] == "20261250_identity_uuid"

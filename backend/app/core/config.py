@@ -135,6 +135,10 @@ class Settings(BaseSettings):
     news_page_size: int = 50  # 上游单页上限 50
     # 资讯汇总周期。每个 Agent 的一批只占一次唤醒额度，0 表示逐采集轮次投递。
     news_wake_cooldown_seconds: float = 900.0
+    # 静默期资讯摘要（owner 2026-11-30）：静默窗口结束后第一次唤醒附前 N 条（按重要度），
+    # 其余只给计数——正文让 agent 用 `news_get` 按编号拉，别把 100+ 条塞进 prompt。
+    # 0 = 只给「静默期累计 N 条」的计数，不列具体条目。
+    quiet_news_digest_max_items: int = 10
     # 集合竞价每日快照（auction_daily）：09:25 定开盘价后抓一次
     auction_enabled: bool = True
     # 盘中情绪快照（market_intraday）保留期：每 3 分钟一行，超过这个天数的每天 16:35 清掉

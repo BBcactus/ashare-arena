@@ -74,12 +74,27 @@ class SubscriptionSkip(Base):
     """有投递资格、但发布时未单独唤醒该 agent 的事件。实际投递由 wake_queue 记录。"""
 
     __tablename__ = "subscription_skip"
+    __table_args__ = (
+        # 静默期资讯摘要（owner 2026-11-30）：认领侧只扫「静默跳过且还没补过摘要」的行。
+        # 部分索引把绝大多数普通跳过行挡在索引外，摘要查询不随表增长变慢。
+        Index(
+            "ix_subscription_skip_quiet_pending",
+            "agent_id",
+            postgresql_where=text(
+                "reason = 'quiet_hours' AND digest_delivered_at IS NULL"
+            ),
+        ),
+    )
 
     agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
     event_id: Mapped[int] = mapped_column(
         ID, ForeignKey("event.id", ondelete="CASCADE"), primary_key=True, index=True
     )
     reason: Mapped[str] = mapped_column(TEXT, nullable=False)
+    #: 静默期资讯摘要的「已补投」标记（owner 2026-11-30）：NULL = 还没进过任何一次唤醒
+    #: 上下文。摘要认领时置为认领时刻，同一窗口每个 agent 只附一次；非 `quiet_hours`
+    #: 行永远为 NULL（不参与摘要）。
+    digest_delivered_at: Mapped[datetime | None] = mapped_column(TZ)
 
 
 class WakeQueue(Base):
