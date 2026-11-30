@@ -11,6 +11,24 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：脏自选代码杀整批分钟同步（入口校验 + 消费侧按类型过滤 + 逐条容错，2026-11-30 15:28 报）
+
+- 问题：重启后 journal 两条 traceback 指向 `sync_extras.py:238` 的 `asyncio.gather`，`run_sync` 整批中断，那一分钟的涨停封单/板块等全部没跑。
+- 根因有两层，缺一不可：① **消费侧把自选全当个股代码**——`sync_runner._holder_codes` 从 `watch_item` 全量取 `code` 塞进池子 union，`market`/`sh`/`hs300` 这些**合法目标**（docs/api-reference.md「`code` 三类目标」，item 264）被当代码打给东财，`normalize_code('market')` 抛 `非法证券代码: 'market'`；② **逐条循环只 catch `DataUnavailable`**，`InvalidArgument` 从 `_one` 逃出 gather → 整个 `run_sync` 停下。入口本身没错（`watch_add code='market'` 是产品能力，脏数据来自当时还没有目标类型概念的旧代码路径）。
+- 修复：
+  - 入口校验（已存在且唯一，本次补测试钉死）：REST `POST /watchlist` 与 MCP `watch_create` 共用 `AddWatch._target → normalize_watch_target`（`backend/app/agent/domain/watch.py`），个股走 `normalize_code`，指数短键/`market` 单列；非法格式 400 且不落库，`watch_item` 唯一写入点仍是 `AddWatch.execute`（`backend/app/agent/application/watchlist.py:255`）。
+  - 新增共享谓词 `is_stock_code`（`backend/app/shared/kernel/trading_rules.py:88`）：只有能 `normalize_code` 成功的才是个股代码，指数/market 返回 False。
+  - `backend/app/marketdata/application/sync_extras.py:82` `stock_only_codes(codes)` 保序去重返回 (个股, 被丢弃非个股)；`SyncStockFlows`（:142）、`SyncStockThemes`（:204）、`SyncMinuteBars`（:254）先过滤再打上游，dropped 记 INFO，`fact.skipped` 报数量/清单。
+  - `SyncMinuteBars._one` 增加 `except InvalidArgument`（:276）：记 WARNING（代码 + 原因）后跳过，其余条目照常完成；`SyncStockFlows/SyncStockThemes` 的 `except DataUnavailable` 扩成 `(DataUnavailable, InvalidArgument)`——eastmoney 端口在**批量入口**就 `normalize_code` 整批，脏代码不挡会整批失败。
+  - `backend/app/marketdata/application/sync_runner.py:81` `_holder_codes` 只收 `is_stock_code` 为真的代码，指数/广度记 INFO 跳过（是正常目标，不是脏数据）。
+  - 同类循环已核：`sync.py::SyncSectorFlowHistory.one` / `SyncSectorMembers.one` 早已 catch `(DataUnavailable, InvalidArgument)`，无需改；`SyncOverseasKline` 的循环输入是 `index_catalog` 常量，非用户数据。
+- 测试：新增 `backend/tests/test_sync_extras_dirty_codes.py` 8 例（分钟线含非法代码只 WARNING 跳过、其余照常写入且 `commits==1`；只有非个股目标 → gap 不抛；资金流/题材先过滤再打上游、`InvalidArgument` 变 gap；`_holder_codes` 丢指数/market）；`test_trading_rules.py` 增 `is_stock_code` 用例；`test_chat_watchlist.py` 增「非法 code 400 且不落库」「market 必须带 conditions，带了能正常写入」。
+- 读者可见的坑：往 `docs/mcp-tools.md` 加长句会撑爆技能包 `references/tools-agent.md` 的 10KB 预算（`test_skill_package.py`），改动要压成一行。
+- 只读诊断：连本机 PG16 只读事务查 `watch_item`，当前 5 行全部是 6 位个股，`dirty=0`、`index_or_breadth=0`（owner 通报的那行已被手工删掉）。
+- 文档：`docs/api-reference.md` 自选小节补「代码格式要求」；`docs/data-model.md` `watch_item.code` 补三类目标与消费侧过滤；`docs/mcp-tools.md` 订阅段补 `watch_create.code` 边界。
+- 验证（真实退出码）：`ruff check app tests` EXIT=0、`ruff check scripts` EXIT=0；一次性 PG16 全量 `pytest -q` → `4032 passed, 5 skipped` EXIT=0；`python scripts/check_docs.py` `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` EXIT=0。
+- 剩余风险：① 过滤按「能否 6 位归一化」判断，若真出现一个 6 位但不是证券的代码（如测试号 `000000`）仍会打上游，只是不再中断整批；② 已入库的历史脏行不会被自动清理（本次只做只读诊断，删除要 owner 批）；③ 其它消费 `watch_item` 的地方（`/my/watchlist` 行情补全、唤醒 evaluator）本来就按 `target_kind` 分支，不在此次回归范围。
+
 ### ✅ 已落地：`/market/indexes` 的开盘价混进上一交易日（open 不在高低区间内，2026-11-30 14:20 报）
 
 - 问题：2026-11-30 盘中实测 `/market/indexes` 给出 `sh open=3482.38`，低于当日 `low=3592.51`（物理不可能）；`sz open=10121.14`、`sz100 open=5811.15` 同类。同一时刻 `/market/index-snapshot` 的 `open=3600.54` 正确，`high/low/prev_close/price` 两接口一致——**只有 open 错**。

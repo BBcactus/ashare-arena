@@ -324,6 +324,13 @@ agent 身份（MCP `watchlist_get` 在用）与用户身份（网页在用）。
 > `market` 为 `advancing_count|declining_count|limit_up_count|limit_down_count|broken_board_count`（值 = 家数）。
 > 指数/广度 `conditions` 必填（没有客观涨跌停可退，漏传报 400）。非个股目标没有创建时行情快照，
 > `add_price`/`add_change_pct`/`add_quote_at` 为 `null`。
+>
+> **代码格式要求**：写入前统一过 `app/agent/domain/watch.py::normalize_watch_target`（REST 与
+> MCP `watch_create` 共用这一处，见 `AddWatch._target`）——个股先过
+> `app/shared/kernel/trading_rules.py::normalize_code`（去 `sh/sz/bj` 前缀与 `.SH` 后缀、补足 6 位），
+> 再匹配指数短键/`market`；三类都不匹配（如 `1234567`、`not-a-code`）当场 **400**，不落库。
+> **非个股目标合法但不是个股代码**：个股口径的采集（资金流/题材/分钟线）必须先过
+> `is_stock_code` 过滤，不能把 `market`/指数短键当代码打给上游（2026-11-30 分钟线整批中断事故）。
 
 ### 对话（chat，前端「对话」栏）
 

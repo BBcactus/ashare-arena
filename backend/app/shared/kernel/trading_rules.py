@@ -85,6 +85,23 @@ def normalize_code(code: str) -> str:
     return text.zfill(6)
 
 
+def is_stock_code(code: object) -> bool:
+    """能否归一化成 6 位 A 股个股代码；指数短键 / `market` 等非个股标的返回 False。
+
+    `watch_item.code` 允许指数短键（`sh`/`hs300`…）和涨跌家数 `market`（见
+    docs/api-reference.md「自选」），这些不是个股代码。任何按个股口径打上游的消费方
+    都必须先过这道判断——`normalize_code("market")` 抛 `InvalidArgument`，在
+    `asyncio.gather` 里会打断整批采集（2026-11-30 分钟线整批中断即此）。
+    """
+    if not isinstance(code, str):
+        return False
+    try:
+        normalize_code(code)
+    except InvalidArgument:
+        return False
+    return True
+
+
 def board_of(code: str) -> Board:
     """按代码判断板块（ST 状态由名称单独判断）。"""
     c = normalize_code(code)
