@@ -29,7 +29,7 @@ code_anchor: []
   - 反向（行业扎堆但概念弱）：中南文化 74.00→60.00（行业 22 家、影视概念仅 7 家），川润股份 71.00→62.00、大位科技 75.00→66.00。
 - 前端：`frontend/src/pages/CandidatesPage.tsx` 把「题材」列换成「概念」（显示概念名 + 当日涨停家数）并新增「行业」列；`DIM_MAX`/`DIM_ORDER`/`DIM_LABEL` 换 concept/industry；详情副标题同时显示概念与行业。`frontend/src/lib/types.ts` 增加 `CandidateConcept` 与 `concept`/`concept_zt`/`concepts` 字段。
 - 文档：`docs/data-model.md` §8（字段 + v5 口径段）、`docs/standards/api-contract.md` §3.11、`docs/glossary.md`（新增「概念板块」「行业板块」，禁止再用「题材」混指）、`docs/mcp-tools.md`（`candidate_get` 七维→8 维）、`docs/design/concept-sectors.md` S2 补落地记录与多日实测表。
-- 验证（真实退出码）：`ruff check app tests` EXIT=0；`pytest tests/test_analysis_scoring.py tests/test_analysis_candidates.py -q` → 149 passed EXIT=0；一次性库（`ashare_arena_item352`，全量数据克隆 + `alembic upgrade head`）`pytest tests/ -q` → 4138 passed / 5 skipped EXIT=0；`python scripts/check_docs.py` → 0 error 0 warning EXIT=0；前端 `typecheck` / `lint` / `lint:ui`（新增 0）/ `test`（266 passed）/ `build` 全 EXIT=0。
+- 验证（真实退出码）：`ruff check app tests` EXIT=0；`pytest tests/test_analysis_scoring.py tests/test_analysis_candidates.py -q` → 149 passed EXIT=0；一次性库（`ashare_arena_item352`，全量数据克隆 + `alembic upgrade head`）`pytest tests/ -q` → 4149 passed / 5 skipped EXIT=0（rebase 到 develop 后的全量；rebase 前为 4138）；`python scripts/check_docs.py` → 0 error 0 warning EXIT=0；前端 `typecheck` / `lint` / `lint:ui`（新增 0）/ `test`（266 passed）/ `build` 全 EXIT=0。
 - 风险：① 口径切换是一次断点，历史 `candidates` 行仍是 v3（`engine_version` 可区分），跨日排名对比要按版本分组；② 概念归属用静态 `sector_member` 快照，新概念入池当天可能还没成员；③ 「行业扎堆但概念弱」的票分数会明显下降（如中南文化 −14），这是有意的口径取舍。
 
 ### ✅ 已落地：龙虎榜席位 payload 带 `grade`/`tags`（item 350 / 方案 S4，2026-11-30 报）
