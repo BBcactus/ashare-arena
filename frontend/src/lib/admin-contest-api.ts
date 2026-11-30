@@ -1,7 +1,7 @@
 import { API_PREFIX } from "@/lib/api";
 
 export interface AdminContestPromptPreset {
-  key: "1d" | "1w" | "1m" | "1q" | string;
+  key: "1w" | "1m" | "1q" | string;
   name: string;
   text: string;
 }

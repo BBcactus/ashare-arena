@@ -1,9 +1,10 @@
 import type { ContestDuration } from "@/lib/competition-types";
 import type { AdminContestInput } from "@/lib/admin-api";
 
-// These are recommendations only: 30 days ≈ 1m; the longer 90/180/365-day
-// choices use the quarter (1q) template. 1d and 1w remain available explicitly.
+// These are recommendations only: 7 days → 1w; 30 days ≈ 1m; the longer
+// 90/180/365-day choices use the quarter (1q) template.
 export const DURATION_PROMPT_PRESET: Record<ContestDuration, string> = {
+  week_7: "1w",
   sprint_30: "1m",
   season_90: "1q",
   half_180: "1q",

@@ -29,7 +29,7 @@ code_anchor: []
 - 做了什么：
   - `backend/app/competition/domain/contest_prompt.py`：`CONTEST_PROMPT_PRESETS` 删掉 `1d`（单日闪电赛），保留 `1w/1m/1q` 且顺序仍为展示顺序；`1w` 正文开头改成「一周五个交易日」，全文复查无「单日赛 / 今天 / 过夜」等单日文案残留。
   - `backend/app/competition/domain/models.py`：`Duration` 新增 `WEEK_7 = "week_7"`，`DURATION_DAYS` 映射 7 天。后端对日期跨度本来无额外校验（只有 `end_date >= start_date`），因此 7 天天然合法，`end_date = start_date + 7 天` 由用例推导。
-  - 前端：`competition-types.ts` / `labels.ts` 的 `ContestDuration` 补 `week_7`（标签「7 天周赛」），`contest-info.tsx` 展示文案「周赛 7 天」，`AdminContestsPage.tsx` 建赛弹窗赛期选项在 30/90/180/365 前加「7 天」。
+  - 前端：`competition-types.ts` / `labels.ts` 的 `ContestDuration` 补 `week_7`（标签「7 天周赛」），`contest-info.tsx` 展示文案「周赛 7 天」，`AdminContestsPage.tsx` 建赛弹窗赛期选项在 30/90/180/365 前加「7 天」，`admin-contest-prompts.ts` 的推荐预设补 `week_7 → 1w`（否则 `Record<ContestDuration, string>` 漏键）。
 - 为什么这么定：
   - **加枚举档而不是放开任意天数**：`duration` 是 DB 文本枚举（`week_7/sprint_30/season_90/half_180/annual_365`），管理页按档选，`end_date` 继续由后端从档位推导，避免前端自填结束日出现「7 天档配 30 天跨度」的错配。
   - **预设 key 保留 `1w/1m/1q`**：它只是前端选择标识，已建赛事的 `prompt_text` 是建赛时快照，删 `1d` 不影响历史场次。
