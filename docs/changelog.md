@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：`/market/indexes` 的开盘价混进上一交易日（open 不在高低区间内，2026-11-30 14:20 报）
+
+- 问题：2026-11-30 盘中实测 `/market/indexes` 给出 `sh open=3482.38`，低于当日 `low=3592.51`（物理不可能）；`sz open=10121.14`、`sz100 open=5811.15` 同类。同一时刻 `/market/index-snapshot` 的 `open=3600.54` 正确，`high/low/prev_close/price` 两接口一致——**只有 open 错**。
+- 定位（实测确认，上游只打 1 次批量 `ulist`）：指数开盘价就是 `ulist` 的 **`f17`**（14 个中国指数 f17 全部落在 `[f16, f15]` 内），`f46` 对指数返回 `"-"`（`f46` 是个股 `stock/get` 的开盘价，不能套过来）。所以任务最初「f17 错、f46 对」的假设不成立，真正的根因不在字段编号。
+- 根因：`backend/app/marketdata/application/get_indexes.py` 的 `ListIndexes._apply_quote` 叠加实时报价时只换了 `price/high/low`，**漏更新 `item["open"]`**。库里那根日线是上一交易日（11-27）的，于是今日 OHLC 里混进了 11-27 的 open → 越界。
+- 修复（高内聚，改在解析/叠加层，不在各调用点打补丁）：
+  - `get_indexes.py::_apply_quote` 一并更新 `item["open"] = _float(quote.open)`（`quote.open` 为 `None` 时置 `None`，宁可缺口也不拿上一交易日 open 冒充今日）。`/market/indexes`、`market_feed`、唤醒 prompt 行情流（`ListIndexes` 单一来源）四路同时修好；`/market/index-snapshot` 的 `_live_row` 本就取 `quote.open`，无需改。
+  - `eastmoney.py::parse_index_quote` 加合理性校验：`open` 不在 `[low, high]` 内视为上游串字段/停牌脏值 → 置 `None` 并记 `WARNING`（`指数 … 开盘价越界，置 None`）。`INDEX_QUOTE_FIELDS` 保持 `f17` 不变（不加 `f46`）。
+- 测试：`backend/tests/test_index_open_price.py` 18 个用例——`INDEX_QUOTE_FIELDS` 取 f17 不取 f46、真实 ulist 样本解析出正确 open、越界置 None 并告警、14 个今日实测中国指数不变式 `open is None or low <= open <= high`、`/market/indexes` 与 `/market/index-snapshot` 对同一报价给出同一个 open 且都在区间内。
+- 文档：`docs/data-source-adapter.md` 新增「四之二、指数报价字段映射（f17 vs f46）」小节（字段表 + 越界校验 + 混用坑），验证命令补 `test_index_open_price.py`。
+- 验证（真实退出码）：`ruff check app tests` EXIT=0、`ruff check scripts` EXIT=0；一次性 PG16 全量 `pytest -q` 见下；`python scripts/check_docs.py` 见下；`python -m scripts.check_changelog_monotonic` 见下。
+- 剩余风险：① 校验只挡「越界」这一种脏值，若上游给一个恰好落在 `[low, high]` 内但错误的 open 仍会漏过（无更强交叉源可核）；② 唤醒 prompt 的指数段若 `quote.open` 为 `None` 会显示缺口而非旧值，依赖渲染器对 `None` 的兜底（已有 `（实时不可用…）` 口径）。
+
 ### ✅ 已落地：adapter 层按 host 令牌桶限速（item 327，2026-11-30 东财封禁事故的第二道整改）
 
 - 问题：11-30 封禁（162 次/60 秒）只堵了「事后」——`circuit.py` 要等同一 host 连挂 3 次才冷却；封禁前那一轮扇出本身已经在「越试越像攻击」。而扇出不是某个接口的 bug：**任何调用方**（REST 轮询 / 定时采集 / agent 工具）都能无限打上游，没有任何事前上限。

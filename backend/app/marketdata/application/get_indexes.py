@@ -283,6 +283,12 @@ class ListIndexes:
             item["high"] = _float(quote.high)
         if quote.low is not None:
             item["low"] = _float(quote.low)
+        # 开盘价必须跟实时报价一起换：库里那根日线是**上一交易日**的，只叠 price/high/low
+        # 而漏了 open，就会出现「open 是上周五、high/low 是今天」的越界
+        # （2026-11-30 现场：sh open=3482.38 < 今日 low=3592.51，物理不可能）。
+        # quote.open 为 None（上游缺口/校验越界）时置 None —— 宁可缺口，也不拿上一交易日的
+        # open 冒充今日开盘价。
+        item["open"] = _float(quote.open)
         item["change"] = _round(price - prev_close) if prev_close is not None else None
         item["change_pct"] = change_pct if change_pct is not None else _pct(price, prev_close)
         item["as_of"] = _iso(quote.as_of)
