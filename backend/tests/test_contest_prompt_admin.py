@@ -21,6 +21,7 @@ from app.competition.application.contests import (
     CreateContest,
     GetContestPrompt,
     SetContestPrompt,
+    TransitionContest,
     UpdateContest,
 )
 from app.competition.domain.contest_prompt import (
@@ -302,6 +303,37 @@ async def test_announce_binds_legacy_contest_without_prompt() -> None:
     assert repo.contest.prompt_text == render_contest_prompt(repo.contest)
 
 
+# ---------------------------------------------------------------- 开赛闸门（item 365）
+
+
+async def test_transition_to_running_rejects_blank_prompt() -> None:
+    """空白提示词开赛被拒：422 且不写状态、不发事件（用例层）。"""
+    repo = FakeRepo(_contest(start_date=TODAY, prompt_text="   \n"))
+    with pytest.raises(InvalidArgument) as exc:
+        await TransitionContest(repo).execute(contest_id=1, target=ContestStatus.RUNNING)
+    assert exc.value.code == "contest.prompt_empty"
+    assert exc.value.http_status == 422
+    assert exc.value.message == "开赛前必须填写比赛提示词"
+    assert repo.contest is not None
+    assert repo.contest.status is ContestStatus.APPLYING  # 状态未迁移
+    assert repo.emitted == []  # 没有 status_changed / announced
+    assert repo.commits == 0
+
+
+async def test_transition_to_running_allows_legacy_unbound_prompt() -> None:
+    """本功能上线前建的老场次：开赛下发时由 AnnounceContest 按模板补绑，放行。"""
+    repo = FakeRepo(_contest(start_date=TODAY, prompt_text=None, prompt_version=None))
+    out = await TransitionContest(repo).execute(contest_id=1, target=ContestStatus.RUNNING)
+    assert out["status"] == ContestStatus.RUNNING.value
+
+
+async def test_transition_to_running_with_prompt_succeeds() -> None:
+    repo = FakeRepo(_contest(start_date=TODAY, prompt_text="# 本场规则\n"))
+    out = await TransitionContest(repo).execute(contest_id=1, target=ContestStatus.RUNNING)
+    assert out["status"] == ContestStatus.RUNNING.value
+    assert out["previous_status"] == ContestStatus.APPLYING.value
+
+
 # ---------------------------------------------------------------- 真库 + 后台 HTTP 链路
 
 def _headers() -> dict[str, str]:
@@ -356,7 +388,11 @@ def admin_auth(monkeypatch):
 
 
 async def _seed_contest(
-    *, status: ContestStatus, start_offset: int, name: str = "提示词用例赛"
+    *,
+    status: ContestStatus,
+    start_offset: int,
+    name: str = "提示词用例赛",
+    prompt_text: str | None = None,
 ) -> int:
     from app.competition.infrastructure.sql_repository import SqlContestRepository
     from app.shared.infra.db import session_scope
@@ -372,6 +408,7 @@ async def _seed_contest(
                 duration=Duration.SPRINT_30,
                 status=status,
                 eligibility=Eligibility.OPEN,
+                prompt_text=prompt_text,
             )
         )
     assert created.id is not None
@@ -506,5 +543,51 @@ async def test_create_with_prompt_text_is_not_overwritten(api_client, admin_auth
         )
         assert prompt.json()["data"]["prompt_text"] == custom
         assert prompt.json()["data"]["prompt_version"] == CONTEST_PROMPT_VERSION
+    finally:
+        await _cleanup(contest_id)
+
+
+@pytest.mark.parametrize("blank", ["", "   \n\t"])
+async def test_transition_blank_prompt_blocked_and_status_unchanged(
+    api_client, admin_auth, blank: str
+) -> None:
+    """真库 + 后台链路：空白提示词开赛 422，状态仍落在 applying（item 365）。"""
+    from app.competition.infrastructure.sql_repository import SqlContestRepository
+    from app.shared.infra.db import session_scope
+
+    contest_id = await _seed_contest(
+        status=ContestStatus.APPLYING, start_offset=0, prompt_text=blank
+    )
+    try:
+        resp = await api_client.post(
+            f"/api/v1/admin/contests/{contest_id}/transition",
+            json={"status": "running", "reason": "开赛"},
+            headers=_headers(),
+        )
+        assert resp.status_code == 422, resp.text
+        assert resp.json()["data"]["code"] == "contest.prompt_empty"
+        assert resp.json()["data"]["message"] == "开赛前必须填写比赛提示词"
+
+        async with session_scope() as session:
+            stored = await SqlContestRepository(session).get_contest(contest_id)
+        assert stored is not None
+        assert stored.status is ContestStatus.APPLYING
+    finally:
+        await _cleanup(contest_id)
+
+
+async def test_transition_with_prompt_starts_contest(api_client, admin_auth) -> None:
+    contest_id = await _seed_contest(
+        status=ContestStatus.APPLYING, start_offset=0, prompt_text="# 本场规则\n"
+    )
+    try:
+        resp = await api_client.post(
+            f"/api/v1/admin/contests/{contest_id}/transition",
+            json={"status": "running"},
+            headers=_headers(),
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["data"]["status"] == ContestStatus.RUNNING.value
+        assert resp.json()["data"]["previous_status"] == ContestStatus.APPLYING.value
     finally:
         await _cleanup(contest_id)

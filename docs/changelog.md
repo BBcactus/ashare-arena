@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：开赛时提示词为空必须拒绝（item 365，2026-11-30 报）
+
+- 背景：item 358-A 让比赛提示词可编辑（PR #199），但 `applying→running` 没有「空提示词禁开赛」的硬校验——一旦有路径落进空白正文，开赛下发出去的 `prompt` 就是空串，agent 拿不到比赛规则，等于没有赛制。
+- 做了什么：
+  - `backend/app/competition/application/contests.py` 新增 `_ensure_prompt_ready_to_start(contest)`：`TransitionContest` 在写 `status` / 发 `contest.status_changed` / 调 `AnnounceContest` **之前**调用；`prompt_text` 为 `""` 或纯空白 → 422 `contest.prompt_empty`「开赛前必须填写比赛提示词」（与 `SetContestPrompt` / `CreateContest` 同一错误码与文案），状态不落库、无事件。
+  - 老场次（`prompt_text` / `prompt_version` 均为 `None`，本功能上线前创建）放行：开赛下发时 `AnnounceContest` 会按模板补绑，等价于「有规则」；只有显式存了空白正文才拒绝。这也与 358-A 的补绑判据（两列同为空）保持同一个口径。
+  - 开赛路径只有 `TransitionContest` 一处（`phase()` 的「到期自动 running」只是展示推导，不写库；`JoinContest` 的补发不迁移状态），所以闸门落在这一处即覆盖 admin 接口与任何后续自动开赛。
+- 验证（真跑）：`backend/tests/test_contest_prompt_admin.py` 新增 5 例——假仓储 3 例（空白 422 且状态仍 `applying`、无事件无提交；legacy 空提示词放行；有提示词 `applying→running` 成功）+ 真库 HTTP 2 例（`""` / `"   \n\t"` 参数化 422 且库里状态未变；有提示词 200 `running`）。全量 `pytest tests/ -q -k contest` → 82 passed, EXIT=0；`ruff check app tests scripts` → All checks passed, EXIT=0；`scripts/check_docs.py` → 0 error 0 warning, EXIT=0；`scripts.check_changelog_monotonic` → OK, EXIT=0。
+- 契约同步：`docs/api-reference.md` 的 `POST /admin/contests/{id}/transition` 行补了 422 口径。
+
+
 ### ✅ 已落地：比赛提示词可编辑 + 按赛期时长的预设模板（item 358-A，2026-11-30 报）
 
 - 背景：`render_contest_prompt()` 只在**建赛时**渲染一次，把结果快照进 `contest.prompt_text/prompt_version`，之后没有任何编辑入口。于是「单日赛要今天就是全部赛程、季度赛要三个月比体系」这种**按时长分档的托管口吻**只能靠改模板代码实现，一改就同时影响所有新场次。

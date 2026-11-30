@@ -529,7 +529,7 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | GET | `/admin/contests/{id}/prompt` | 本场提示词编辑页首屏 `{prompt_text,prompt_version,status,editable}`；`editable` 只看是否未开赛（草稿/发布/报名中） |
 | PUT | `/admin/contests/{id}/prompt` | 改本场提示词 `{prompt_text}`：仅未开赛可改（运行中/结算中 409 `contest.prompt_locked`「已开赛不可改」，已结束/已取消 409）；空或纯空白 422 `contest.prompt_empty`；保存即 `prompt_version = 旧版本 + 1`（老场次从 1 起），落原文；审计 `admin.contest.prompt_update`（detail 带 `prompt_version/previous_version/chars`）。不改已下发事件，只影响下一次下发/唤醒装配 |
 | GET | `/admin/contests/{id}/entries` | 报名名单（含 `pending/active/rejected/...`） |
-| POST | `/admin/contests/{id}/transition` | 七态顺向流转 `{status,reason?}`（`draft→published→applying→running→settling→finished→archived`，取消可随时进；非法回退 409 `contest.invalid_transition`；发 `contest.status_changed`） |
+| POST | `/admin/contests/{id}/transition` | 七态顺向流转 `{status,reason?}`（`draft→published→applying→running→settling→finished→archived`，取消可随时进；非法回退 409 `contest.invalid_transition`；发 `contest.status_changed`）；`applying→running` 前校验本场提示词非空（空白 422 `contest.prompt_empty`「开赛前必须填写比赛提示词」；本功能上线前建的老场次由开赛下发按模板补绑，放行） |
 | POST | `/admin/contests/{id}/entries/{entry_id}/approve` | 审批通过：建账户、扣报名费、`pending→active`、发 `contest.joined`+`contest.entry_approved` |
 | POST | `/admin/contests/{id}/entries/{entry_id}/reject` | 审批拒绝 `{reason}`：`pending→rejected`，不扣费，发 `contest.entry_rejected` |
 | POST | `/admin/contests/{id}/cancel` | 取消赛事：所有 active 报名退费、奖金池清零、状态 `cancelled`、发 `contest.cancelled` |
