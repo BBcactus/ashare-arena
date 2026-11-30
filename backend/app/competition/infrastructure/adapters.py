@@ -14,6 +14,7 @@ from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
 
+from app.competition.domain.account_name import with_period
 from app.competition.domain.ports import (
     AccountSnapshot,
     AgentBrief,
@@ -100,12 +101,15 @@ class TradingAccountAdapter:
         agent_id: UUID | None = None,
         contest_id: int | None = None,
         rules_spec: Mapping[str, Any] | None = None,
+        name: str = "",
     ) -> UUID:
         """比赛账户硬隔离：一场比赛一个 agent 一个账户，绝不复用个人账户。
 
         只有带 `contest_id + agent_id` 的调用才建比赛账户；缺归属信息时退化为
         「取 principal 现有账户」，仅为兼容旧调用，JoinContest 必须带全。
         `rules_spec` 是赛制派生规则，只在**新建**时落快照；复用已有账户不覆盖。
+        `name`（item 378）同理只在新建时生效，并在这里补「第N期」后缀——只有 adapter
+        数得到「这个 agent 在这场赛事下建过几个账户」（含已归档），用例层拿不到。
         """
         async with trading_repo_scope() as repo:
             if agent_id is not None and contest_id is not None:
@@ -125,6 +129,7 @@ class TradingAccountAdapter:
                         source="contest",
                         contest_id=contest_id,
                         owner_agent_id=agent_id,
+                        name=await self._contest_account_name(repo, contest_id, agent_id, name),
                         rules=build_account_rules(explicit=rules_spec),
                     )
                 )
@@ -313,6 +318,23 @@ class TradingAccountAdapter:
                 await repo.rollback()
                 return True
         return True
+
+    @staticmethod
+    async def _contest_account_name(
+        repo,
+        contest_id: int,
+        agent_id: UUID,
+        name: str,
+    ) -> str:
+        """比赛账户名（item 378）：第 1 次报名用最干净的名字，重报才追加「第N期」。
+
+        数的是**含已归档**的账户条数：退赛后重新报名会第二次建户，这时名字必须能区分
+        「同一场比赛的第几笔」，否则控制台出现两个同名账户，用户分不清哪个还在跑。
+        """
+        if not name:
+            return ""
+        period = await repo.count_contest_accounts(contest_id, agent_id) + 1
+        return with_period(name, period)
 
     @staticmethod
     async def _ensure_binding(

@@ -1,8 +1,9 @@
-"""比赛账户闸门：交易（item 361）+ 本金（item 374）。
+"""比赛账户闸门：交易（item 361）+ 本金（item 374）+ 绑定（item 378）。
 
 **只有这一处判据**：`place_order` 在角色闸门之后调用 `ensure_contest_trading_open`，
-`AllocateCapital` 在归属校验之后调用 `ensure_contest_topup_allowed`；其它入口（撤单、
-查询、持仓、资金/流水读取）都不经过这里——锁的是「开新仓」与「加本金」，不是「看账户」。
+`AllocateCapital` 在归属校验之后调用 `ensure_contest_topup_allowed`，`UnbindAccount`
+在撤销绑定之前调用 `ensure_contest_binding_unlockable`；其它入口（撤单、查询、持仓、
+资金/流水读取）都不经过这里——锁的是「开新仓」「加本金」「换操作者」，不是「看账户」。
 
 为什么只拦 BUY：
 - 未开赛的账户不可能有持仓（建户即锁定），买不了就等于「无法交易」；
@@ -16,7 +17,7 @@ from datetime import date
 from app.shared.kernel.errors import Conflict, Forbidden
 from app.shared.kernel.trading_rules import Side
 from app.trading.domain.models import Account
-from app.trading.domain.ports import TradingRepository
+from app.trading.domain.ports import ContestTradeGate, TradingRepository
 
 #: 报名期（applying / published / draft）：账户已建但比赛没开，锁定开仓。
 CODE_CONTEST_NOT_STARTED = "contest.not_started"
@@ -28,6 +29,13 @@ CODE_CONTEST_FINISHED = "contest.finished"
 CODE_CONTEST_MISSING = "contest.not_found"
 #: 比赛账户追加本金（item 374）：入金只有「报名首次注资」一条通道。
 CODE_CONTEST_TOPUP_FORBIDDEN = "contest.topup_forbidden"
+#: 赛期内解绑比赛账户（item 378）：用户不可解，系统动作（赛后归档 / 管理员 / agent 删除）照常。
+CODE_CONTEST_BINDING_LOCKED = "account.contest_locked"
+CONTEST_BINDING_LOCK_MESSAGE = "比赛账户在赛期内与参赛 agent 强绑定，不可解绑"
+
+#: 绑定锁定的相位：口径同 `competition.domain.models.CONTEST_LOCKED_PHASES`。
+#: 跨域只认字符串契约（`ContestTradeGate.phase` 的返回值），不 import 对方领域模型。
+BINDING_LOCKED_PHASES: tuple[str, ...] = ("applying", "running", "settling")
 
 
 async def ensure_contest_trading_open(
@@ -130,5 +138,81 @@ async def ensure_contest_topup_allowed(
             "end_date": gate.end_date.isoformat(),
             "hint": "比赛账户的资金在报名时按 initial_capital 一次性划入；"
             "赛内盈亏都留在账户里，赛后按名次结算归档回流",
+        },
+    )
+
+
+def contest_binding_lock(
+    gate: ContestTradeGate | None,
+    *,
+    today: date,
+    account_id: object | None = None,
+    contest_id: int | None = None,
+) -> dict[str, object]:
+    """比赛账户在控制台要显示的锁定信息（item 378）。
+
+    只读投影，不抛异常：前端要不要禁用「解绑」按钮、禁用理由是什么，都从这几个字段读，
+    不必自己再算相位。`gate is None`（账户挂着 `contest_id` 但比赛行读不到）按**锁定**
+    处理，与交易闸门同一条 fail-closed 口径——数据不一致时宁可拦住，也不要放一个
+    没人管得住的账户跑出去。
+    """
+    if gate is None:
+        return {
+            "contest_id": contest_id,
+            "contest": None,
+            "contest_phase": None,
+            "binding_locked": True,
+            "binding_lock_reason": "账户所属比赛不存在，暂不可解绑（数据待修）",
+            "account_id": str(account_id) if account_id is not None else None,
+        }
+    phase = gate.phase(today)
+    locked = phase in BINDING_LOCKED_PHASES
+    return {
+        "contest_id": gate.contest_id,
+        "contest": gate.name,
+        "contest_phase": phase,
+        "binding_locked": locked,
+        "binding_lock_reason": CONTEST_BINDING_LOCK_MESSAGE if locked else None,
+        "account_id": str(account_id) if account_id is not None else None,
+    }
+
+
+async def ensure_contest_binding_unlockable(
+    repo: TradingRepository,
+    account: Account,
+    *,
+    today: date,
+) -> None:
+    """赛期内禁止解绑比赛账户（item 378）；非比赛账户与赛外相位直接放行。
+
+    为什么锁「解绑」而不是「改绑」：绑定行是账户与操作者之间唯一的授权，撤掉它之后
+    比赛账户会变成没人能下单的孤岛（成绩还算它的名次），而比赛要的是「同一笔本金、
+    同一个 agent 从头跑到尾」。所以赛期内只允许系统动作改绑：
+    赛后归档（`ReleaseContestAccount` → `ArchiveAccount`）、管理员处置、agent 删除。
+
+    判据只看相位，不看谁在调用——系统动作由调用方传 `by_system=True` 跳过本闸
+    （`UnbindAccount` 的入参），避免在这里维护一张「允许的角色」白名单。
+    """
+    if not account.is_contest or account.contest_id is None:
+        return
+
+    gate = await repo.contest_trade_gate(account.contest_id)
+    lock = contest_binding_lock(
+        gate, today=today, account_id=account.id, contest_id=account.contest_id
+    )
+    if not lock["binding_locked"]:
+        return
+    raise Conflict(
+        CONTEST_BINDING_LOCK_MESSAGE,
+        code=CODE_CONTEST_BINDING_LOCKED,
+        detail={
+            **{k: v for k, v in lock.items() if k != "account_id"},
+            "account_id": str(account.id),
+            "status": gate.status if gate is not None else None,
+            "start_date": gate.start_date.isoformat() if gate is not None else None,
+            "end_date": gate.end_date.isoformat() if gate is not None else None,
+            "agent_id": str(account.owner_agent_id) if account.owner_agent_id else None,
+            "hint": "赛期内账户与参赛 agent 强绑定；赛事结算归档后自动解除，"
+            "如需强制处置请联系管理员",
         },
     )

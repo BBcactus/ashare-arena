@@ -395,6 +395,18 @@ class SqlTradingRepository:
             settled_at=row["settled_at"],
         )
 
+    async def count_contest_accounts(self, contest_id: int, agent_id: UUID) -> int:
+        """含已归档：退赛/赛后归档后又重新报名过几届，决定名字里的「第N期」。"""
+        count = await self.session.scalar(
+            select(func.count())
+            .select_from(CapitalAccount)
+            .where(
+                CapitalAccount.contest_id == contest_id,
+                CapitalAccount.owner_agent_id == agent_id,
+            )
+        )
+        return int(count or 0)
+
     async def list_accounts(self) -> list[Account]:
         rows = (await self.session.execute(select(CapitalAccount))).scalars().all()
         return [_account(row) for row in rows]

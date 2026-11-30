@@ -224,6 +224,16 @@ class SqlContestRepository:
         )
         return int((await self.session.execute(stmt)).scalar_one())
 
+    async def list_entries_by_agent(self, agent_id: UUID) -> list[ContestEntry]:
+        """该 agent 的全部报名（含历史状态），退赛 / 删除时按它清点比赛账户。"""
+        stmt = (
+            select(EntryRow)
+            .where(EntryRow.agent_id == agent_id)
+            .order_by(EntryRow.contest_id.asc())
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return [_entry(row) for row in rows]
+
     async def list_announcements(self, contest_id: int) -> list[ContestAnnouncement]:
         """读回 `contest.announced` 事件：每人一条，事件 id 升序即下发先后。
 

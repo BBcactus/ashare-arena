@@ -146,6 +146,14 @@ class TradingRepository(Protocol):
         """比赛交易闸门的只读投影（item 361）。比赛行不存在返回 `None`。"""
         ...
 
+    async def count_contest_accounts(self, contest_id: int, agent_id: UUID) -> int:
+        """该 agent 在该场比赛下建过几个账户（**含已归档**）。
+
+        item 378：退赛后重新报名会第二次建户，账户名要带「第N期」区分，
+        所以数的是历史条数而不是未归档条数。
+        """
+        ...
+
     async def list_accounts(self) -> list[Account]: ...
 
     async def save_account(self, account: Account) -> None: ...

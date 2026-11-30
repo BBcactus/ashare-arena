@@ -15,6 +15,11 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
+from app.competition.domain.subscription import (
+    CONTEST_SUBSCRIPTION_LOCKED_CODE,
+    CONTEST_SUBSCRIPTION_LOCKED_MESSAGE,
+)
+from app.competition.infrastructure.subscription_lock import live_contest_subscription_locks
 from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, UserDep
 from app.identity.application.preset_subscriptions import DescribeAgentPresets
@@ -25,6 +30,7 @@ from app.shared.audit.store import record as audit_record
 from app.shared.events.application.publish import daily_wake_limit
 from app.shared.events.application.subscription import (
     GetAgentSubscription,
+    LockedSubscription,
     UpdateAgentSubscription,
 )
 from app.shared.events.domain.catalog import is_registered
@@ -110,6 +116,43 @@ async def _owned_agent_id(session, user, agent_id: UUID) -> UUID:
     return agent_id
 
 
+async def _contest_subscription_locks(
+    session, agent_id: UUID
+) -> tuple[list[LockedSubscription], list[dict[str, Any]]]:
+    """赛期内必须保留的比赛事件订阅（item 378）。
+
+    判据（active 报名 + 比赛相位）在竞技领域算，事件中枢只收「这些类型不许拿掉」；
+    这里把同一份事实翻译成两种形态：写给用例的 `LockedSubscription`，和给前端
+    禁用开关用的 `locked_event_types` 字段。赛后自动解除——订阅行保留但不再上锁。
+    """
+    locks = await live_contest_subscription_locks(session, agent_id)
+    locked: list[LockedSubscription] = []
+    payload: list[dict[str, Any]] = []
+    for lock in locks:
+        for event_type in lock.event_types:
+            detail = {**lock.to_detail(), "event_type": event_type}
+            # 给前端的禁用原因随字段一起下发，避免前端再抄一份文案（漂移源）
+            payload.append(
+                {
+                    **detail,
+                    "code": CONTEST_SUBSCRIPTION_LOCKED_CODE,
+                    "message": CONTEST_SUBSCRIPTION_LOCKED_MESSAGE,
+                }
+            )
+            locked.append(
+                LockedSubscription(
+                    event_type=event_type,
+                    code=CONTEST_SUBSCRIPTION_LOCKED_CODE,
+                    message=CONTEST_SUBSCRIPTION_LOCKED_MESSAGE,
+                    detail=detail,
+                    # 所有 contest.* 的 payload 都带 contest_id（docs/event-catalog.md），
+                    # 用它验 `where` 有没有把这个赛事顺手筛掉
+                    probe={"contest_id": lock.contest_id},
+                )
+            )
+    return locked, payload
+
+
 @router.get("/my/agents/{agent_id}/subscription")
 async def get_my_agent_subscription(user: UserDep, agent_id: UUID):
     """当前订阅 + 可订阅事件类型全量（用户端「订阅」页的一次性读）。
@@ -122,6 +165,7 @@ async def get_my_agent_subscription(user: UserDep, agent_id: UUID):
         data = await GetAgentSubscription(SqlEventStore(session)).execute(agent_id)
         agent = await SqlIdentityRepository(session).get_agent(agent_id)
         data = await _with_preset_context(session, agent, data)
+        _, data["locked_event_types"] = await _contest_subscription_locks(session, agent_id)
     return api_ok(data)
 
 
@@ -134,6 +178,7 @@ async def put_my_agent_subscription(
         await _owned_agent_id(session, user, agent_id)
         store = SqlEventStore(session)
         await store.lock_subscription_edit(agent_id)
+        locked, _ = await _contest_subscription_locks(session, agent_id)
         data = await UpdateAgentSubscription(store).execute(
             agent_id=agent_id,
             on=body.on,
@@ -142,6 +187,7 @@ async def put_my_agent_subscription(
             budget=body.budget,
             partial=False,
             by=f"user:{user.username}",
+            locked=locked,
         )
         await audit_record(
             session,
@@ -210,8 +256,10 @@ async def put_my_subscription_type(
         await _owned_agent_id(session, user, agent_id)
         store = SqlEventStore(session)
         await store.lock_subscription_edit(agent_id)
+        locked, _ = await _contest_subscription_locks(session, agent_id)
         data = await UpdateAgentSubscription(store).update_type(
             agent_id, event_type, **body.model_dump(), by=f"user:{user.username}",
+            locked=locked,
         )
         await audit_record(session, AuditRecord(
             actor_type="owner", actor_id=user.username, action="agent.subscription.update",
@@ -262,6 +310,9 @@ async def get_agent_subscription(identity: AgentIdentityDep):
             identity.agent.id
         )
         data = await _with_preset_context(session, identity.agent, data)
+        _, data["locked_event_types"] = await _contest_subscription_locks(
+            session, identity.agent.id
+        )
     return api_ok(data)
 
 
@@ -274,6 +325,7 @@ async def patch_agent_subscription(
     async with session_scope() as session:
         store = SqlEventStore(session)
         await store.lock_subscription_edit(identity.agent.id)
+        locked, _ = await _contest_subscription_locks(session, identity.agent.id)
         data = await UpdateAgentSubscription(store).execute(
             agent_id=identity.agent.id,
             on=body.on,
@@ -282,6 +334,7 @@ async def patch_agent_subscription(
             budget=body.budget,
             partial=True,
             by=f"agent:{identity.agent.id}",
+            locked=locked,
         )
         await audit_record(
             session,

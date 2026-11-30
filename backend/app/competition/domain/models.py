@@ -121,6 +121,44 @@ def _validate_params(params: dict) -> None:
         raise ValueError("禁买标签必须是非空字符串列表")
 
 
+#: 赛期内（item 378：账户与 agent 强绑定、比赛事件订阅不可取消）的相位。
+#: applying 也算赛期内——报名即建户，账户那时已经存在。
+CONTEST_LOCKED_PHASES: frozenset[ContestStatus] = frozenset(
+    {ContestStatus.APPLYING, ContestStatus.RUNNING, ContestStatus.SETTLING}
+)
+
+
+def contest_phase(
+    status: ContestStatus,
+    start_date: date,
+    end_date: date,
+    settled_at: datetime | None,
+    today: date,
+) -> ContestStatus:
+    """赛期相位：人工态优先，日期只推导 applying/running/settling。
+
+    draft/published/cancelled/archived/finished 是管理员显式状态，不随日期变化；
+    applying 到期自动 running，running 过 end_date 自动 settling（未结算时）。
+
+    抽成自由函数（而不是只留 `Contest.phase`）是因为订阅锁按 `contest` 表投影读相位
+    （`competition/infrastructure/subscription_lock.py`），不该为了算一次相位去拼一个
+    完整的 `Contest` 实体。
+    """
+    if status in (
+        ContestStatus.CANCELLED,
+        ContestStatus.ARCHIVED,
+        ContestStatus.DRAFT,
+        ContestStatus.PUBLISHED,
+        ContestStatus.FINISHED,
+    ):
+        return status
+    if today < start_date:
+        return ContestStatus.APPLYING
+    if today > end_date:
+        return ContestStatus.SETTLING if settled_at is None else ContestStatus.FINISHED
+    return ContestStatus.RUNNING
+
+
 @dataclass(slots=True)
 class Contest:
     """一场比赛（赛制参数 + 赛期）。"""
@@ -164,24 +202,10 @@ class Contest:
         _validate_params(self.params)
 
     def phase(self, today: date) -> ContestStatus:
-        """真实赛期状态：人工态优先，日期只推导 applying/running/settling。
-
-        draft/published/cancelled/archived/finished 是管理员显式状态，不随日期变化；
-        applying 到期自动 running，running 过 end_date 自动 settling（未结算时）。
-        """
-        if self.status in (
-            ContestStatus.CANCELLED,
-            ContestStatus.ARCHIVED,
-            ContestStatus.DRAFT,
-            ContestStatus.PUBLISHED,
-            ContestStatus.FINISHED,
-        ):
-            return self.status
-        if today < self.start_date:
-            return ContestStatus.APPLYING
-        if today > self.end_date:
-            return ContestStatus.SETTLING if self.settled_at is None else ContestStatus.FINISHED
-        return ContestStatus.RUNNING
+        """真实赛期状态：人工态优先，日期只推导 applying/running/settling。"""
+        return contest_phase(
+            self.status, self.start_date, self.end_date, self.settled_at, today
+        )
 
     def prize_for(self, rank: int, pool: Decimal) -> Decimal:
         """第 rank 名的奖金（按 prize_split，四名及之后为 0）。"""

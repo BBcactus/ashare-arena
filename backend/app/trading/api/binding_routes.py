@@ -27,6 +27,7 @@ from app.shared.audit.store import record as audit_record
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
+from app.shared.kernel.time import now_cn, trade_date_of
 from app.trading.application.binding import (
     ArchivePersonalAccount,
     BindAccount,
@@ -36,6 +37,7 @@ from app.trading.application.binding import (
     SetDefaultAccount,
     UnbindAccount,
 )
+from app.trading.application.contest_gate import contest_binding_lock
 from app.trading.application.portfolio import _quote_map, effective_playbook_fields
 from app.trading.domain.account_rules import MANDATE_FIELDS, update_account_rules
 
@@ -129,12 +131,16 @@ def _account_payload(
     *,
     bound_agent_ids: list[UUID] | None = None,
     market_value: Decimal | None = None,
+    contest_lock: dict[str, object] | None = None,
 ) -> dict[str, object]:
     payload: dict[str, object] = {
         "account_id": account.id,
         "name": account.name,
         "principal_id": account.principal_id,
         "source": account.source,
+        # item 378：控制台要区分「比赛专用账户」并禁用解绑，判据给全，别让前端自己拼
+        "contest_id": account.contest_id,
+        "is_contest": account.is_contest,
         "currency": account.currency,
         "initial_capital": float(account.initial_capital),
         "cash": float(account.cash),
@@ -146,6 +152,7 @@ def _account_payload(
         "playbook_id": account.playbook_id,
         "rules": account.rules.to_payload(),
     }
+    payload.update(contest_lock or {})
     if bound_agent_ids is not None:
         payload["bound_agent_ids"] = bound_agent_ids
         # 「一账户一 agent」后这是 0 或 1 个，前端按单值用更方便
@@ -156,6 +163,23 @@ def _account_payload(
         payload["equity"] = float(equity)
         payload["total_pnl"] = float((equity - account.initial_capital).quantize(_CENT))
     return payload
+
+
+async def _contest_lock_fields(repo, account) -> dict[str, object] | None:
+    """比赛账户的锁定投影（`contest`/`contest_phase`/`binding_locked`/理由）。
+
+    非比赛账户返回 `None`——`_account_payload` 里已有 `contest_id` / `is_contest`，
+    个人账户不需要多这几个字段。
+    """
+    if not account.is_contest or account.contest_id is None:
+        return None
+    gate = await repo.contest_trade_gate(account.contest_id)
+    return contest_binding_lock(
+        gate,
+        today=trade_date_of(now_cn()),
+        account_id=account.id,
+        contest_id=account.contest_id,
+    )
 
 
 # --------------------------------------------------------------------- 汇总
@@ -271,7 +295,9 @@ async def my_accounts(
                 items.append(
                     {
                         **_account_payload(
-                            account, bound_agent_ids=[b.agent_id for b in bindings]
+                            account,
+                            bound_agent_ids=[b.agent_id for b in bindings],
+                            contest_lock=await _contest_lock_fields(repo, account),
                         ),
                         **fields,
                     }
@@ -307,12 +333,14 @@ async def my_account_detail(user: UserDep, request: Request, account_id: UUID):
             repo, account, agent_id=bindings[0].agent_id if bindings else None
         )
         activity = await repo.count_account_activity(account.id)
+        contest_lock = await _contest_lock_fields(repo, account)
     return api_ok(
         {
             **_account_payload(
                 account,
                 bound_agent_ids=[b.agent_id for b in bindings],
                 market_value=market_value,
+                contest_lock=contest_lock,
             ),
             **playbook,
             "activity": activity,
@@ -543,6 +571,8 @@ async def my_agent_accounts(user: UserDep, request: Request, agent_id: UUID):
             holdings[account.id] = positions
             codes.update(p.code for p in positions)
         quotes, _missing = await _quote_map(container.market, sorted(codes))
+        # 锁定信息在事务内取（repo_scope 出去之后没有可用的 repo）
+        locks = {account.id: await _contest_lock_fields(repo, account) for _, account in pairs}
     items = []
     for binding, account in pairs:
         market_value = Decimal("0.00")
@@ -553,7 +583,11 @@ async def my_agent_accounts(user: UserDep, request: Request, agent_id: UUID):
         items.append(
             {
                 **binding.to_payload(),
-                **_account_payload(account, market_value=market_value),
+                **_account_payload(
+                    account,
+                    market_value=market_value,
+                    contest_lock=locks.get(account.id),
+                ),
             }
         )
     return api_ok({"items": items, "count": len(items)})
