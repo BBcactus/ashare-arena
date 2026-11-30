@@ -31,7 +31,7 @@ from app.shared.events.domain.catalog import (
     is_registered,
     severity_of,
 )
-from app.shared.events.domain.market_feed import MARKET_FEED, feed_settings
+from app.shared.events.domain.market_feed import MARKET_FEED, feed_settings, session_window
 from app.shared.events.domain.matching import (
     REFLOW_GUARD_SECONDS,
     MatchOutcome,
@@ -63,6 +63,7 @@ __all__ = [
     "SKIP_COALESCED",
     "SKIP_ENQUEUE_CONFLICT",
     "SKIP_QUIET_HOURS",
+    "SKIP_QUIET_QUEUED",
     "SKIP_REFLOW",
     "SKIP_SCOPED_OUT",
     "SKIP_TOKEN_BUDGET",
@@ -81,6 +82,9 @@ DEFAULT_MAX_WAKES_PER_DAY = 100
 SKIP_REFLOW = "reflow"
 SKIP_SCOPED_OUT = "scoped_out"
 SKIP_QUIET_HOURS = "quiet_hours"
+#: 静默期资讯不丢唤醒：累计到窗口结束一起投（item 323）。只用于日志区分「静默丢弃」，
+#: 不进 `subscription_skip`——这些事件确实进了队列，写进跳过表会和 `wake_id` 自相矛盾。
+SKIP_QUIET_QUEUED = "quiet_queued"
 SKIP_WAKE_BUDGET = "wake_budget"
 SKIP_TOKEN_BUDGET = "token_budget"
 SKIP_COALESCED = "coalesced"
@@ -299,36 +303,64 @@ class PublishEvent:
             )
             delay_ms = int(policy.budget.get("coalesce_ms", 0))
             due = _news_due(now, cooldown, delay_ms) if news_batch else now + timedelta(milliseconds=delay_ms)
+            # 静默时段（item 323）：资讯不丢唤醒，累计到静默结束一起投；其余类型仍只落库不叫醒。
+            # 静默结束晚于普通合批窗口时以静默结束为准（取较晚者），同一静默窗口内所有资讯
+            # 共用同一个 due，`append_to_news_batch` 据此把它们并进同一个批次。
+            quiet_end = quiet_until(now, policy.budget) if record.severity != 0 else None
+            quiet_queued = news_batch and quiet_end is not None
+            if quiet_queued and due < quiet_end:
+                due = quiet_end
+            # 实时行情与资讯互斥投递（item 325）：交易时段内、agent 订了实时行情时，资讯不再
+            # 单独开批，优先并入待领的行情唤醒（`attach_ready_market_event`，同一事件只认一份
+            # 状态）。没有可用行情批时退回独立资讯批，行情 tick 到期仍可并进来。
+            feed_ride = (
+                news_batch and not quiet_queued
+                and MARKET_FEED in policy.subscribe_on
+                and session_window(now) is not None
+            )
             accepts_receipts = False
             if record.severity != 0:
-                if quiet_until(now, policy.budget) is not None:
+                if quiet_end is not None and not quiet_queued:
                     # 静默时段内不唤醒：事件照旧落库（agent 醒来能读到），只是不把它叫起来
                     skip(policy.agent_id, SKIP_QUIET_HOURS)
                     continue
-                # token 闸：默认上限对所有 agent 生效，`wake_policy.budget.max_tokens_per_day`
-                # 只用来逐 agent 调档（以前没写这个键 = 完全不拦，agent 3 就是这样裸奔的）
-                token_limit = self.limits.with_policy(policy.budget).max_agent_tokens_per_day
-                if token_limit > 0:
-                    tokens = await self.store.sum_tokens_since(
-                        policy.agent_id, day_start(now)
-                    )
-                    if tokens >= token_limit:
-                        skip(policy.agent_id, SKIP_TOKEN_BUDGET)
-                        continue
-                if news_batch and await self.store.append_to_news_batch(policy.agent_id, record.id, due):
+                # 静默期资讯累计跳过「当日」token 闸与唤醒笔数闸：这两道闸按今天算，
+                # 今天耗尽的额度不能把明早才投的资讯吞掉；认领侧的 token 硬闸仍然生效。
+                if not quiet_queued:
+                    # token 闸：默认上限对所有 agent 生效，`wake_policy.budget.max_tokens_per_day`
+                    # 只用来逐 agent 调档（以前没写这个键 = 完全不拦，agent 3 就是这样裸奔的）
+                    token_limit = self.limits.with_policy(policy.budget).max_agent_tokens_per_day
+                    if token_limit > 0:
+                        tokens = await self.store.sum_tokens_since(
+                            policy.agent_id, day_start(now)
+                        )
+                        if tokens >= token_limit:
+                            skip(policy.agent_id, SKIP_TOKEN_BUDGET)
+                            continue
+                if news_batch and not feed_ride and (size := await self.store.append_to_news_batch(
+                    policy.agent_id, record.id, due, merge_pending=quiet_queued
+                )):
                     # 已经预留过一次唤醒额度。最后一个可用批次仍能接收整个窗口的新闻。
                     batched.append(policy.agent_id)
+                    if quiet_queued:
+                        logger.info(
+                            "静默累计资讯 event=%s agent=%s reason=%s count=%d due=%s",
+                            record.id, policy.agent_id, SKIP_QUIET_QUEUED, size, due,
+                        )
                     continue
-                if (not news_batch and not cooldown and MARKET_FEED in policy.subscribe_on
-                        and record.origin in {"rule", "scheduler"} and not record.payload.get("room_id")
-                        and record.type.startswith(("market.", "trading.", "risk."))):
+                want_attach = feed_ride or (
+                    not news_batch and not cooldown and MARKET_FEED in policy.subscribe_on
+                    and record.origin in {"rule", "scheduler"} and not record.payload.get("room_id")
+                    and record.type.startswith(("market.", "trading.", "risk."))
+                )
+                if want_attach:
                     accepts_receipts, attached = await self.store.attach_ready_market_event(
                         policy.agent_id, record, due, wake_priority(policy.priority, record.severity),
                     )
                     if attached:
                         batched.append(policy.agent_id)
                         continue
-                if await self._wake_limit_reached(policy, now):
+                if not quiet_queued and await self._wake_limit_reached(policy, now):
                     skip(policy.agent_id, SKIP_WAKE_BUDGET)
                     continue
             # 唤醒冷却：窗口内已经叫醒过这个 agent 就不再叫（事件已落库）。
@@ -368,10 +400,19 @@ class PublishEvent:
                 run_after=due,
             )
             if enqueued:
-                woken.append(policy.agent_id)
-                if record.type == HUMAN_DIRECTIVE:
-                    # 入队即唤醒：SSE 心跳立刻去看队列，不等下一个 tick（`application/wake_signal.py`）
-                    notify_wake_queued()
+                if quiet_queued:
+                    # 静默期资讯新建批次：唤醒已排到静默结束，现在还不到认领时刻，
+                    # 记成「已合批」而不是「已唤醒」。
+                    batched.append(policy.agent_id)
+                    logger.info(
+                        "静默累计资讯 event=%s agent=%s reason=%s count=1 due=%s",
+                        record.id, policy.agent_id, SKIP_QUIET_QUEUED, due,
+                    )
+                else:
+                    woken.append(policy.agent_id)
+                    if record.type == HUMAN_DIRECTIVE:
+                        # 入队即唤醒：SSE 心跳立刻去看队列，不等下一个 tick（`application/wake_signal.py`）
+                        notify_wake_queued()
             else:
                 skip(policy.agent_id, SKIP_ENQUEUE_CONFLICT)
         # 被定向/账户范围排除的事件不能出现在其他 owner 的订阅明细中。

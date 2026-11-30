@@ -171,9 +171,16 @@ class EventStorePort(Protocol):
         ...
 
     async def append_to_news_batch(
-        self, agent_id: UUID, event_id: int, due: datetime,
-    ) -> bool:
-        """锁住订阅，将事件并入同窗、尚未认领的批次。没有批次时持锁至新建或放弃。"""
+        self, agent_id: UUID, event_id: int, due: datetime, *, merge_pending: bool = False,
+    ) -> int:
+        """锁住订阅，将事件并入同窗、尚未认领的批次。没有批次时持锁至新建或放弃。
+
+        返回并入后该批次的成员数（`0` = 没有可合并的批次，调用方走新建路径）。
+        静默期累计（item 323）用这个数打「累计了几条」的日志。
+
+        `merge_pending=True`（仅静默累计用）时，`run_after <= due` 的待领批次也算同窗：
+        静默开始前那个窗口的资讯批还没被领走，直接并进去，窗口结束只投一次。
+        """
 
     async def enqueue_news_batch(
         self, *, event_id: int, agent_id: UUID, priority: int, run_after: datetime,

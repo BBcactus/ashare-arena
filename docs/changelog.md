@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：静默时段资讯累计到窗口结束 + 盘中与行情批互斥（item 323/325，2026-11-30）
+
+- 背景：`quiet_hours` 命中的事件在 `publish.py` 里直接 `skip(SKIP_QUIET_HOURS) + continue`——事件落库但既不叫醒也不累计，窗口结束后没人补投；同时开启实时行情的 agent 在盘中会被资讯批和 `market.minute` 批各叫一次。
+- 累计规则：静默期资讯批的 `run_after` 取 `max(常规窗口到期, quiet_until(now))`，同一静默窗口共用一个 `due`，窗口结束一个 wake 带走全部成员（`append_to_news_batch` 复用滑动批）。`merge_pending=True` 时为静默路径额外接受 `run_after <= due` 的待领批——静默开始前那个窗口的资讯批还没被领走时直接并入，避免窗口结束投两次。非资讯事件静默行为不变（只落库、不叫醒），P0 不受静默与预算限制。
+- 额度：静默累计跳过发布侧的当日唤醒笔数与 token 闸（日界线按自然日，今天耗尽的额度不能吞掉明早才投的资讯）；认领侧 token 硬闸照旧生效。
+- 互斥投递（item 325）：`market.news_flash` 与 `market.minute` 是同一条资讯的两条通道，同一事件只有一条批次成员、一条回执。盘中且订阅了 `MARKET_FEED` 时资讯优先并入待领的行情唤醒（`attach_ready_market_event`），没有行情批时先建资讯批由行情 tick 并入；收盘后 / 行情时段外（`session_window` 为空）恢复独立资讯批，静默累计照旧。只订资讯的 agent 不受影响。
+- 可观测：静默累计打 `reason=quiet_queued`（不进 `subscription_skip`，否则订阅历史会同时出现 `wake_id` 与 `skip_reason`），窗口结束与认领投递各打一条批次条数日志；`quiet_hours` 只表示静默丢弃。
+- 用例：新增 `backend/tests/test_quiet_news_accumulation.py`（8 个，一次性 PG16 事务）覆盖——静默 3 条→一个 08:00 wake 带 3 条且静默期不可认领；`[0,0]` 恢复即时；静默×`coalesce_ms` 取较晚者且跨静默窗口并入；行情 agent 静默期资讯累计而行情只落库；静默结束同刻行情并入资讯批；盘中资讯并入行情唤醒（一个 wake 两类成员）；收盘后回到独立批；只订资讯保持独立批。
+- 验证（真实退出码）：`ruff check app tests` EXIT=0、`ruff check scripts` EXIT=0；一次性 WSL PG16（`/tmp/vody_pg`，端口 55461，`alembic upgrade head` EXIT=0）全量 `pytest -q` → **3920 passed, 36 skipped**，EXIT=0；`python scripts/check_docs.py` 0 error 0 warning，EXIT=0；`python -m scripts.check_changelog_monotonic` EXIT=0。
+- 文档：`docs/event-subscription-flow.md` 新增「静默时段的资讯累计」（due 表 + 额度/跳过表规则 + 跨窗口合并）与「实时行情开着时，资讯与行情同批」（四条切换规则），§4 表第 4 行补资讯例外，行情段落补互斥指针。
+- 缺口：静默累计期间 `ClaimWakes` 在窗口结束前被触发仍按原逻辑顺延（已有覆盖）；79 条历史事件回补不在本片重放，由 owner 另定。
+
 ### ✅ 已落地：指数盘中实时扩到港股 / 外盘 / 期货外汇（四类市场各按自己的会话判定，2026-11-30）
 
 - 问题：上一片 `1aa9f23` 的实时叠加只覆盖 A 股——`ListIndexes._needs_live` 里 `if defn.series != "index_kline": return False` 把港股、外盘、期货外汇整类挡在门外（注释理由「A 股休市表判不了它们会话」），于是 HSI/DJIA/N225/GDAXI/GC00Y/CN00Y/美元指数在盘中仍显示上一交易日收盘。
