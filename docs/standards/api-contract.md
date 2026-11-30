@@ -411,6 +411,8 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 | `eligibility` | `eligibility` | `string` | 自由文本 |
 | `params` | `params` | `Record<string, unknown>` | 全字段可配，见 `docs/contest-config.md` |
 | `settled_at` | `settled_at` | `string \| null` | 结算时刻 |
+| `prompt_version` | `prompt_version` | `number \| null` | 提示词版本：建赛 = 模板版本；后台每存一次编辑 **+1**；`null` = 该字段上线前建的老场次（首次开赛补绑） |
+| `prompt_text` | `prompt`（用户侧 `GET /contests/{id}`）／`prompt_text`（后台 `GET\|PUT /admin/contests/{id}/prompt`） | `string \| null` | 规则全文。**两侧字段名不同**，前端不要混用；后台编辑仅在未开赛时允许（`editable`） |
 
 ### 3.14 notification
 
