@@ -130,6 +130,8 @@ code_anchor: [backend/app/marketdata]
 
 20. **华尔街见闻换了 API 域**：2026-11-27 实测旧域 `api-one.wallstcn.com` 已从公共 DNS 摘除（阿里 DNS 返回 NXDOMAIN、TLS 握手直接断、HTTP 明文返回空），官方站点现用 `*-wscn.awtmt.com` 一族（`api-ddc-wscn` 行情 / `wpimg-wscn` 图片 / `api-one-wscn` 快讯）。现用 `api-one-wscn.awtmt.com/apiv1/content/lives` 实测 HTTP 200，`data.items` 字段与旧解析器逐一对应（`id/title/content_text/display_time/highlight_title/score/related_themes/tags/symbols`）。`WscnNewsAdapter` 按 `WSCN_NEWS_URLS` 顺序各试一次（多域时不重试，换域不是瞬时抖动），全失败才记 `news:fetch_failed:wscn`。
 
+21. **`ulist.np` 的市场号 `f13` 会返回整数 `0`**：深市/北交/中证系列指数（`0.399001`、`0.899050`、`2.930050`）的 `f13` 是整数 `0`，沪市是 `1`、中证A50 是 `2`。解析时用 `data.get("f13") or ""` 判空会把 `0` 当缺失（整数 `0` 是 falsy），整行被跳过——2026-11-30 现场表现是「同一批请求只有沪市指数拿到盘中价，深市 6 个停在上一交易日」。判空要用 `is None`，并校验市场号是数字（停牌行会给 `"-"`）。`parse_index_quote` 已按此修，`tests/test_index_live.py` 锁住。
+
 ### 采集入库（Sync）
 
 - CLI：`cd backend && .venv/Scripts/python -m scripts.sync_marketdata --what pools,lhb,sector,sector-flow,members,index [--date YYYY-MM-DD] [--board BK0475] [--index sh,sz,cyb,kc50,bj50,hs300]`
