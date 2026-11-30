@@ -1,0 +1,222 @@
+---
+title: 比赛生命周期调研（item 357）
+aliases: [contest-lifecycle, 比赛生命周期, 比赛状态机, 比赛账户, 比赛提示词]
+status: draft
+updated: 2026-11-30
+tags: [doc/design, domain/competition, domain/trading, domain/agent]
+code_anchor: [backend/app/competition/application/contests.py, backend/app/competition/domain/contest_prompt.py, backend/app/competition/domain/models.py, backend/app/competition/infrastructure/models.py, backend/app/competition/infrastructure/adapters.py, backend/app/competition/api/routes.py, backend/app/competition/api/admin_routes.py, backend/app/trading/domain/models.py, backend/app/trading/domain/account_rules.py, backend/app/trading/application/capital.py, backend/app/trading/application/orders.py, backend/app/trading/application/binding.py, backend/app/agent/listener/prompt.py, backend/app/agent/domain/tool_capabilities.py, frontend/src/pages/admin/AdminContestsPage.tsx]
+---
+
+# 比赛生命周期调研（item 357）
+
+> 只读调研。结论按「文件:行号 + 现状 + 差距 + 最小改动建议」组织，可直接当工单用。
+> 术语对齐：本场「比赛提示词」= `contest.prompt_text`（创建时渲染并快照，见 `backend/app/competition/domain/contest_prompt.py`）。
+
+## 0. 一句话结论
+
+比赛主链路（建赛 → 报名 → 建户 → 开赛 → 结算 → 归档）**已通**，但 owner 目标流程里有 **5 个关键口径没落地**：
+
+1. **「报名后账户边界锁定、无法交易，开赛才解锁」没实现**——账户在报名/审批通过时即建，且**立即可交易**，下单链路没有任何 contest 状态闸门（`backend/app/trading/application/orders.py:121-138` 注释明写「比赛账户可交易」）。
+2. **「取消报名 = 删账户、退本金」只退报名费**——`CancelEntry` 只把报名费原路退回，**不归档/不删账户、不退回本金**（`contests.py:596-651`）。
+3. **「赛中不支持增加本金」未强制**——`AllocateCapital` 无 `is_contest` 检查，管理员仍可给比赛账户追加本金（`capital.py:106-190`）。
+4. **「盘中只能看昨天、收盘看实时」的可见性约束没实现**——排行榜永远按实时行情重估，且 `positions` 只是持仓**数量**、无他人持仓明细、无他人交割单（`contests.py:967-1061`、`adapters.py:343-375`）。
+5. **「agent 全自动托管、system_prompt 明确拒绝 owner 任何要求」没注入**——比赛提示词是交易规则模板，没有「拒绝 owner 指令/全自动托管」条款（`contest_prompt.py:48-89`、`agent/listener/prompt.py:953-1028`）。
+
+另外：**比赛提示词当前是模板自动渲染、不可编辑**（`contests.py:129-130` 创建时快照、`:846-848` 仅当为空才补；admin API 与前端均无提示词字段）。
+
+---
+
+## 1. owner 目标流程逐段对照
+
+### 1.1 创建比赛（赛制编辑 + 比赛提示词）
+
+| 落点 | 现状 | 是否符合 owner 口径 |
+|---|---|---|
+| `backend/app/competition/application/contests.py:84-133` `CreateContest` | 赛制全字段可配：`name/start_date/duration/end_date/entry_fee/eligibility/initial_capital/prize_pool/prize_split/params`；未给的取 `DEFAULT_PARAMS`（`domain/models.py:81-95`）。status **硬编码 APPLYING**（`:116`），不接受 draft/published 入参。 | **赛制编辑 ✅**（前端有对应表单，见 §3）；但建赛即 `applying`，`draft/published` 两态在创建路径用不上。 |
+| `contests.py:129-130` | 拿到 `contest.id` 后 `prompt_version = CONTEST_PROMPT_VERSION`、`prompt_text = render_contest_prompt(created)`，**创建时一次性快照**。 | **提示词诱导 ✅ 半**：模板里会渲染「更高收益」的比赛目标（见下），但**不可编辑**（见 §4）。 |
+| `backend/app/competition/domain/contest_prompt.py:18` | `CONTEST_PROMPT_VERSION = 1`。 | — |
+| `contest_prompt.py:33-45` `rules_summary` | 把 `allow_boards/forbidden/max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day/bust_threshold/bust_exit/allow_transfer` 转成规则要点（含「资金划转：不允许」）。 | — |
+| `contest_prompt.py:48-89` `render_contest_prompt` | 模板四段：比赛信息 / 参赛标准 / 操作说明 / 风控要求；有「比赛目标」与「排名与奖励」口径，**诱导往更高收益发展**。 | **诱导 agent 往更高收益 ✅**（有目标/奖励段）；但**不含「拒绝 owner 指令、全自动托管」**。 |
+
+### 1.2 状态机（contest status / 迁移 / 谁能触发）
+
+- 枚举：`backend/app/competition/domain/models.py:23-33` `ContestStatus` 七态 + `cancelled`：
+  `draft → published → applying → running → settling → finished → archived`；`cancelled` 是终止态。
+- 迁移表：`contests.py:798-808` `ALLOWED_TRANSITIONS` 只允许顺向 + 取消。
+- 触发权限：
+  - **admin**（`backend/app/competition/api/admin_routes.py`）：创建、改、取消、推进状态（`TransitionContest`）、审批通过/拒绝、结算。
+  - **agent**（`backend/app/competition/api/routes.py`）：报名 `join`（`:98`）、取消报名 `cancel`（`:121`）、退赛 `withdraw`（`:145`）。
+  - **owner** 不直接触发状态迁移——owner 的管理动作走 admin API（`admin-console` RBAC）。
+- 日期推导：`domain/models.py:155-173` `Contest.phase(today)`——人工态（draft/published/cancelled/archived/finished）不随日期变；`applying` 到 `start_date` 自动 `running`，`running` 过 `end_date` 自动 `settling`（未结算时）。
+- 日期闸门：`contests.py:922-926` `TransitionContest`——`RUNNING` 要求 `today >= start_date`，`SETTLING` 要求 `today > end_date`。
+
+**差距**：无「谁能触发」的 owner 侧特殊通道（owner 若要手动干预，与 admin 同一条 admin API）；状态机本身符合口径。
+
+### 1.3 报名（agent 主动报名接口与校验）
+
+- 接口：`backend/app/competition/api/routes.py:98-119` `POST /api/v1/contests/{contest_id}/join` → `contests.py:443-580` `JoinContest.execute`。
+- 校验链（`JoinContest`）：
+  1. 赛事存在 / 未取消 / 未结束 / 未 draft（`:457-467`）
+  2. `eligibility=INVITE` 直接拒（`:468-469`，**无邀请发放机制，邀请制赛事实际等于无人能报**）
+  3. 不重复报名（`:471-473`）
+  4. agent 存在且 `status == active`（`:475-479`）
+  5. 审批制（`eligibility=APPROVAL`）→ 先落 `PENDING_APPROVAL`，**不建户不扣费**（`:482-506`），等 admin `ApproveEntry`（`contests.py:694-765`）才建户扣费
+  6. 开放制（`eligibility=OPEN`）→ 直接 `_fund_contest_account` 建户 + 扣报名费 + 建 entry（`:508-537`）
+- 报名费：从比赛账户实扣，`ledger_type="contest_entry"`（`:512-523`）；entry 落库失败回滚退款（`:539-558`）。
+- 账户来源：**比赛账户的钱只能来自用户本金池**（`_fund_contest_account`，见 §1.4）。
+- `registration` 相关表：`backend/app/competition/infrastructure/models.py` `contest_entry`（`UniqueConstraint(contest_id, agent_id)`）+ `agent_record`；字段见 `domain/models.py:208-233` `ContestEntry`、`EntryStatus`（`:59-65`）。
+
+**差距**：
+- **「agent 主动报名」被能力闸门挡住**：`backend/app/agent/domain/tool_capabilities.py:126-151` 把**全部 `contest_*` 工具**（含 `contest_join`）列进 `OWNER_CONFIG_TOOLS`，要求 `strategy.config` 能力且 `tool_visible`（`:205-225`）走 `has_explicit_capability`（`*` 不覆盖）。即 **owner 不给角色开 `strategy.config`，agent 根本看不到报名工具**。符合 owner 想要的「agent 主动」，但「主动」的前提是要 owner 先授权能力，需在文档/onboarding 里讲清。
+- 邀请制没有发放/准入实现。
+
+### 1.4 比赛账户（何时建、source=contest、锁定、取消报名回收）
+
+- **何时建**：报名时（open）或审批通过时（approval），不是独立的「预划分」步骤。
+  - `contests.py:386-417` `_fund_contest_account`：`user_principal` → `ensure_pool_funds(initial_capital + fee)` → `ensure_account(..., contest_id=...)` → `allocate_capital(initial_capital)`。
+  - `backend/app/competition/infrastructure/adapters.py:86-152` `ensure_account`：建户 `source="contest"`、`contest_id=contest_id`、`owner_agent_id=agent_id`、`rules=build_account_rules(rules_spec)`（赛制四档转账户规则快照）、`withdrawable_cash=0`；并 `_ensure_binding(..., make_default=True)` 把比赛账户设为该 agent 默认绑定。
+- **锁定手段（能否交易的真实闸门）**：**没有**。
+  - 下单链路 `backend/app/trading/application/orders.py:121-138` `_default_binding_account` 注释明写「**比赛账户可交易（owner 2026-11-24 定）**」；下单校验链（`:410` 可用资金、`:450` `check_account_rules`、`:466` 锁账户、`:495` mandate、`:498` 异常、`:549` 熔断、`:625` 冻结）**没有 contest 状态/锁定检查**。
+  - 单票/总仓/日亏约束经 `account.rules.mandate`（`backend/app/trading/domain/account_rules.py` `build_account_rules` / `check_account_rules:158-211`，只拦 BUY 的板块/打法/禁买）落实，这是「边界锁定」的**真实形态**——但锁的是**交易边界**，不是「能否交易」。
+  - 真正「锁死」的只有**资金转出**：`backend/app/trading/application/capital.py:194-283` `WithdrawCapital` 里 `:228-232` `if account.is_contest: raise Conflict("比赛账户资金锁定到赛后结算，不能转出", code="capital.contest_locked")`。
+- **取消报名回收**：`contests.py:596-651` `CancelEntry` **只退报名费**（`:617-626` `credit` fee 到比赛账户，`ledger_type="contest_refund"`），**不归档/删账户、不退回初始本金**。
+
+**差距（owner 口径 vs 现状）**：
+- owner 说「预划分创建账户（边界锁定、无法交易）→ 开赛仅解锁交易」。现状是「报名即建户且**立即能交易**，无锁定/解锁闸门」。若要落地，最小改动点是：在 `orders.py` 下单校验链里对 `account.is_contest` 且对应 `contest.phase != RUNNING` 时拒单（需要下单侧拿到 entry/contest 相位，或给账户加一个 `contest_phase` 派生态）。
+- owner 说「取消报名 = 删账户、退回本金」。现状 `CancelEntry` 不退本金、账户留存。最小改动：`CancelEntry` 对 `entry.account_id` 走 `refund_archived_account`/归档并撤绑定（或复用 `archive_account`），把可用现金退回本金池——注意账户可能已有持仓，需先平仓或明确「取消前不可交易」。
+
+### 1.5 开赛（解锁交易的确切代码点）
+
+- 没有「解锁交易」代码——交易从未被锁。
+- 开赛真正发生的动作：`contests.py:899-952` `TransitionContest` 把状态迁到 `RUNNING`（`:928`），随后 `:946-950` 调用 `AnnounceContest`（`commit=False`）给每个 ACTIVE 参赛者下发 `contest.announced` 事件 + 本场提示词。
+- `contests.py:811-896` `AnnounceContest`：`prompt_text` 为空才补渲染（`:846-848`）；payload 含 `rules` + `prompt_version` + `prompt`（`:863-877`）；幂等 `dedupe_key=contest:{id}:announce:{agent_id}`。
+- 开赛后补报名（`JoinContest` `:575-578`）也会补发 `AnnounceContest`。
+
+### 1.6 赛中规则（单票/总仓/日亏/爆仓出局、allow_transfer、禁追加本金）
+
+| 规则 | 落点 | 现状 | 差距 |
+|---|---|---|---|
+| 单票上限 / 总仓位 / 日亏上限 / 日交易次数 | `contests.py:46-51` `_MANDATE_PARAM_KEYS` + `:54-78` `_contest_rules_spec` → 建户时转 `account.rules.mandate`；下单在 `orders.py:495` mandate 闸门 | **已实现**（账户规则快照） | — |
+| 爆仓出局判定 | `contests.py:955-964` `_bust_metrics`：`return_pct = (equity - base)/base`，`bust = return_pct <= bust_threshold`（默认 -0.90） | **已实现**（榜单与巡检同口径） | — |
+| 爆仓后的处置 | `contests.py:1322-1398` `ScanContestBusts`：**只标 `ELIMINATED` + 发 `contest.eliminated`（P0）**，注释明写「不强平、不禁单、不冻结」（`:1323-1324`）；结算时 `SettleContest` 再统一标淘汰（`:1219-1223`） | **部分实现** | owner 说「爆仓/出局」。现状出局**不禁单**——爆仓后账户仍可交易，直到赛后归档才被锁。若「出局即停手」，最小改动是在 `ScanContestBusts` 标淘汰时同时归档/冻结账户，或下单侧按 `entry.status=ELIMINATED` 拒单。 |
+| `source=contest` | `trading/domain/models.py:96` `contest_id`、`:113-114` `is_contest`；`capital.py` 用 `is_contest` 拦转出 | **已实现** | — |
+| `allow_transfer`（是否禁追加本金/转出） | `domain/models.py:90` `DEFAULT_PARAMS["allow_transfer"]=False`；`contest_prompt.py:33-45` 渲染「资金划转：不允许」 | **只渲染、不执行**。真实拦截只有 `capital.py:228-232` 的 `is_contest` 硬编码「不能转出」；`allow_transfer` 参数**没有对应执行点** | **禁追加本金未实现**：`capital.py:106-190` `AllocateCapital` 只有 `account.archived` 检查（`:147-148`）、**无 `is_contest` 检查**，管理员仍可给比赛账户追加本金。最小改动：`AllocateCapital` 对 `account.is_contest` 且 `allow_transfer=False` 拒单；或把 `capital.py:228-232` 的硬编码换成读 `account.rules`/赛制 `allow_transfer`。 |
+
+### 1.7 信息可见性（排名 / 他人持仓 / 交割单、盘中 vs 收盘）
+
+- 排行榜：`contests.py:967-1061` `GetLeaderboard` → `routes.py:175` `GET /api/v1/contests/{id}/leaderboard`。
+- 每行字段：`agent_id/agent_name/role/status/equity/initial_capital/cash/market_value/return_pct/positions/trades_today/bust/rank/prize`（`:1020-1049`）。
+- `positions` = `snapshot.positions`，而 `adapters.py:343-375` `snapshot` 里 `positions=len(positions)`（**持仓数量 count**）、`trades=trades`（今日成交**数量**）。
+- 可见性：`GetLeaderboard` 的 `updated_at=now_cn()`、`equity` 按**实时行情**重估（`adapters.py:352-364` 实时 `market.quotes`，失败降级快照价），**没有任何「盘中只看昨天快照、收盘看实时」的时间可见性约束**。
+
+**差距（全部未实现）**：
+- 「他人收益率」→ 有（`return_pct`），但**始终实时**，无盘中/收盘区分。
+- 「他人持仓」→ 只有**数量**，无持仓明细（代码/数量/成本/市值）。无「他人持仓明细」API。
+- 「交割单（委托/成交/撤单历史）」→ 排行榜**没有**；他人交易明细无对应公开 API。
+- 最小改动方向：① 排行榜加 `as_of` 口径（盘中返回上一交易日快照/`ingested_at` 截止值，收盘后返回当日实时）；② 新增「他人持仓明细」「他人交割单」两个受控接口，或复用 trading 账户查询接口并加权限/可见性闸门。
+
+### 1.8 退赛 / 结束（归档、退本金、事后可查）
+
+- **开赛后主动退赛**：`contests.py:654-691` `WithdrawContest`（`routes.py:145`）：status=`WITHDRAWN`，**报名费不退**（钱已进奖金池）；榜单跳过 WITHDRAWN（`contests.py:993-994`）。**不退本金、不即时归档账户**。
+- **结算**：`contests.py:1162-1319` `SettleContest`（幂等锚点 `settled_at`）：
+  1. 榜单取最终名次 → 爆仓标 `ELIMINATED`（`:1219-1223`）
+  2. 奖金进**个人账户**（`ensure_personal_account` + `credit ledger_type="contest_prize"`，`:1234-1245`），因为「比赛账户赛后归档，钱留在里面等于拿不到」
+  3. `status=FINISHED` + `settled_at`（`:1247-1249`）
+  4. 写单场战绩 `agent_record`（`:1252-1270`）
+  5. **赛后归档比赛账户**（`:1272-1274` `archive_account`）——撤绑定、退出下单解析，注释「流水/持仓/榜单仍可读」
+  6. 发 `contest.eliminated`（P0）+ `contest.finished`（P1）
+- **归档账户的资金**：`capital.py:536-592` `refund_archived_account`（`binding.py:352-386` `ArchiveAccount` 里调用）：归档时把**可用现金**退回本金池（只退可用、不含冻结），找不到归属用户/无可用现金则跳过。
+- **事后可查**：`ArchiveAccount`（`binding.py:352-386`）撤绑定 + `archived_at` + 退款 + 发通知，但**流水/持仓/成交/撤单记录保留**。委托/成交/撤单历史能否按 `account_id` 读回，依赖 trading 账户查询接口——**没有比赛专用的「归档账户」查看页/接口**。
+
+**差距**：
+- 「退赛 → 账号归档可查看、退本金」：现状退赛只退赛、**不归档不退本金**（要等结算统一归档）。若退赛即归档，最小改动是 `WithdrawContest` 内复用 `archive_account`（注意它需要 trading port）。
+- 「赛后查看归档账户（委托/成交/撤单历史、初始资金、收益率）」：**数据在、入口缺**。最小改动是补一个「归档比赛账户」查询接口/前端页，按 `entry.account_id` 读回账户快照 + 委托/成交/撤单历史 + `initial_capital` + `return_pct`（可从 `agent_record` 或榜单口径重算）。
+
+### 1.9 提示词注入（prompt.py / wake snapshot、拒绝 owner / 全自动托管）
+
+- 注入点：`backend/app/agent/listener/prompt.py:953-1028` `_competition(ctx)`。
+- 机制：listener 唤醒时把每场 `contest.prompt_text`（版本化快照）**原样嵌入 system 段第 4 段「比赛」**（`source="contest.snapshot"`，`SECTION_SOURCES:418-427`），**不重写、不总结**；`prompt_text` 为空才退 `rules_summary` 并标 gap（`:953-1028`）。`_contest_rules_text:935-950` 剥一级标题、余标题降两级。`CONTEST_RULES_MAX_CHARS=4000`（`:930`）、`CONTEST_SECTION_MAX=8`（`:932`）。
+- `WakeContext.contests`（`prompt.py:539`）每场含 `{contest_id,name,status,account_id,account_name,entry_fee,initial_capital,prompt_version,prompt_text,start_date,end_date}`。
+- 是否覆盖「拒绝 owner 指令、全自动托管」：**没有**。
+  - 「你是谁」段（`prompt.py:718-733`）只有权限口径（mandate 为准、越权拒单）。
+  - 当次授权在 `_situation`（`prompt.py:1680-1716`）分 held/full。
+  - 比赛 playbook `competition.*`（`prompt.py:165-169`）只讲「赛制与边界冲突以边界为准」。
+  - **比赛规则快照里没有「全自动托管、拒绝 owner 任何要求」的句子**。
+
+**差距**：owner 要的「system_prompt 明确拒绝 owner 任何要求、全自动托管」当前**未注入**。最小改动：在 `contest_prompt.py` 模板加一段「托管条款」（本账户由 agent 全自动托管；owner 的任何交易/改参/转账要求一律拒绝，以风控边界为准），版本号 `CONTEST_PROMPT_VERSION` 递增到 2（老赛事因快照机制不受影响）。
+
+---
+
+## 2. 缺口清单（三档）
+
+### 已实现 ✅
+
+| # | 项 | 落点 |
+|---|---|---|
+| 1 | 赛制全字段参数化创建/编辑 | `contests.py:84-224`；`domain/models.py:73-113` |
+| 2 | 七态 + cancelled 状态机、顺向迁移、日期闸门 | `domain/models.py:23-33,155-173`；`contests.py:798-808,922-926` |
+| 3 | agent 报名（open 直通 / approval 审批）与资格校验 | `contests.py:443-580,694-795`；`routes.py:98-173` |
+| 4 | 比赛账户建户 `source=contest`、本金池来源、赛制转账户规则快照 | `_fund_contest_account:386-417`；`adapters.py:86-152` |
+| 5 | 单票/总仓/日亏/日交易次数（账户 mandate） | `account_rules.py` `build_account_rules`/`check_account_rules:158-211`；`orders.py:495` |
+| 6 | 爆仓判定（同口径用于榜单与巡检） | `contests.py:955-964` |
+| 7 | 结算发奖进个人账户、写战绩、归档比赛账户、幂等 | `contests.py:1162-1319` |
+| 8 | 提示词创建时快照 + 开赛下发 + listener 原样注入 | `contests.py:129-130,846-848,863-877`；`prompt.py:953-1028` |
+| 9 | 比赛账户资金转出硬拦截 | `capital.py:228-232` |
+
+### 部分实现 ⚠️
+
+| # | 项 | 落点 | 最小改动建议 |
+|---|---|---|---|
+| 1 | 爆仓「出局」：只标 `ELIMINATED` + 发事件，**不禁单/不冻结**，赛后归档才锁 | `contests.py:1322-1398` | `ScanContestBusts` 标淘汰时同时冻结/归档账户，或下单侧按 `entry.status=ELIMINATED` 拒单 |
+| 2 | 赛后归档账户「可查看」：数据保留但无比赛专用查看入口 | `binding.py:352-386`；`contests.py:1272-1274` | 补「归档比赛账户」查询接口 + 前端页，按 `entry.account_id` 读委托/成交/撤单/初始资金/收益率 |
+| 3 | 「agent 主动报名」：工具被 `strategy.config` 能力闸门挡住 | `tool_capabilities.py:126-151,205-225` | onboarding 讲清授权路径；若想默认可见需把 `contest_join` 从 `OWNER_CONFIG_TOOLS` 移到默认可读集合（但会放宽 owner 控制，需产品确认） |
+
+### 未实现 ❌
+
+| # | 项 | 落点 | 最小改动建议 |
+|---|---|---|---|
+| 1 | 报名后「账户锁定、无法交易」，开赛「仅解锁交易」 | `orders.py:121-138`（注释明写可交易）；无闸门 | 下单校验链对 `account.is_contest` 且 `contest.phase != RUNNING` 拒单；开赛的解锁动作跟随 `TransitionContest → RUNNING` |
+| 2 | 取消报名 = 删账户 + 退本金（现状只退报名费） | `contests.py:596-651` | `CancelEntry` 对 `entry.account_id` 归档并 `refund_archived_account`（先处理持仓/明确取消前不可交易） |
+| 3 | 赛中「不支持增加本金」 | `capital.py:106-190` 无 `is_contest` 检查 | `AllocateCapital` 对 `account.is_contest` 且 `allow_transfer=False` 拒单 |
+| 4 | 盘中只能看昨天、收盘看实时（排行榜可见性） | `contests.py:967-1061`；`adapters.py:343-375` | 排行榜加 `as_of` 口径：盘中返回上一交易日快照，收盘后实时 |
+| 5 | 他人持仓明细 / 他人交割单 | `contests.py:1020-1049` 只有 `positions` count、`trades_today` count | 新增「他人持仓明细」「他人交割单」受控接口（或复用 trading 查询并加可见性闸门） |
+| 6 | 邀请制赛事的邀请发放/准入 | `contests.py:468-469` 只拒 INVITE | 补邀请发放 + `JoinContest` 准入校验 |
+| 7 | 「拒绝 owner 指令 / 全自动托管」提示词条款 | `contest_prompt.py:48-89`；`prompt.py:953-1028` | 模板加托管条款 + `CONTEST_PROMPT_VERSION` 递增 |
+| 8 | `allow_transfer` 参数执行（现只渲染不执行） | `domain/models.py:90`；`capital.py:228-232` 硬编码 | 让 `capital.py` 读 `allow_transfer`（或账户规则），把硬编码 `is_contest` 拦转出改成参数驱动 |
+
+---
+
+## 3. 前端现状（admin 比赛管理页）
+
+- 页面：`frontend/src/pages/admin/AdminContestsPage.tsx`（752 行）。
+- `CreateContestDialog`（`:186-308`）可填：`name / start_date / duration(30/90/180/365) / initial_capital / entry_fee / eligibility(open/approval/invite) / params`（单票上限% / 总仓位% / 日亏上限% / 日交易次数 / 爆仓线% / 禁买）。**无提示词编辑**。
+- `EditContestDialog`（`:310-397`）可改：`name / end_date / params / entry_fee`（仅 applying 可改费）。**无提示词编辑**。
+- `EntriesCard`（`:399-515`）：审批制通过/拒绝。
+- `NEXT_STATUS`（`:517-524`）：`draft→published→applying→running→settling→finished→archived`。
+- `AdminContestsPage`（`:526-751`）：列表 + 推进状态/取消/结算按钮。
+
+**结论**：admin 比赛管理页**能编辑赛制字段、能推进状态、能审批**，但**完全没有提示词编辑入口**。
+
+---
+
+## 4. 比赛提示词当前不可编辑 + 可编辑的最小改动点
+
+现状（可编辑 = 假）：
+
+1. `contests.py:129-130`：`CreateContest` 创建后 `prompt_text = render_contest_prompt(created)`，**创建时一次性渲染快照**，之后模板升级不影响本场（`domain/models.py:135-138` 注释）。
+2. `contests.py:846-848`：`AnnounceContest` **仅当 `prompt_text is None` 才补渲染**——即老赛事首次开赛才补，**已有快照的赛事不会被重写**。
+3. `contests.py:136-224` `UpdateContest` 的入参**没有 `prompt_text`/`prompt_version`**，改不了。
+4. `backend/app/competition/api/admin_routes.py:49-70` `ContestBody`/`ContestPatch` **没有提示词字段**；前端 `AdminContestsPage.tsx` 两个 dialog 也没有。
+
+因此：**提示词 = 模板自动渲染，不可编辑**。
+
+要支持可编辑，最小改动点（按依赖顺序）：
+
+1. **领域**：`domain/models.py` `Contest` 已是 `prompt_text: str | None`，无需改结构；若要把「编辑过的提示词」与「模板自动渲染」区分，可加 `prompt_is_custom: bool`（否则每次编辑后无法判断该不该再自动重渲染）。
+2. **用例**：`contests.py` `UpdateContest` 增加 `prompt_text` 可选入参——传了就覆盖 `contest.prompt_text`（并置 `prompt_is_custom=True`），不传保持现状。
+3. **admin API**：`admin_routes.py` `ContestPatch`（`:62-70`）加 `prompt_text: str | None`，透传给 `UpdateContest`。
+4. **前端**：`AdminContestsPage.tsx` `EditContestDialog`（`:310-397`）加一个 textarea（提示词），提交时随 `ContestPatch` 带上。
+5. **监听注入侧无需改**：`prompt.py` `_competition` 已按 `prompt_text` 原样注入，编辑后的全文会自动生效。
+6. **版本号**：建议每次手动编辑 `prompt_version` 递增（或置 custom），`contest.announced`/wake snapshot 才能体现版本变化。
+
+> 注意：owner 流程里的「比赛提示词诱导 agent 往更高收益」目前靠模板默认段实现；一旦开放编辑，**诱导与托管条款都会变成管理员可改的自由文本**，需在 §2 的「拒绝 owner / 全自动托管」条款上做一次性模板兜底，否则编辑后可能丢掉风控口径。
