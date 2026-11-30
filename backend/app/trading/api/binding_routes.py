@@ -4,6 +4,8 @@
 1. agent 与账户各自独立管理：agent 可绑 0..n 个账户，**一个账户最多绑 1 个 agent**，也可不绑；
 2. 账户所有权 = `capital_account.principal_id` 属于当前用户或其名下 agent；
 3. 有交易记录的账户只能归档、不能删除（`DeleteAccount` 会数记录后拒删）；
+   本人自助归档/删除见 `POST /my/accounts/{id}/archive`、`DELETE /my/accounts/{id}`，
+   前置闸门在 `ArchivePersonalAccount` / `DeletePersonalAccount`；
 4. 归档账户退出下单解析（`orders.resolve_account` 只看未归档）与汇总，历史全保留。
 """
 
@@ -26,8 +28,10 @@ from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.trading.application.binding import (
+    ArchivePersonalAccount,
     BindAccount,
     BindAccountPlaybook,
+    DeletePersonalAccount,
     ListAgentAccounts,
     SetDefaultAccount,
     UnbindAccount,
@@ -362,6 +366,64 @@ async def update_my_account_rules(
         await repo.commit()
         bindings = await repo.list_bindings_by_account(account_id)
     return api_ok(_account_payload(account, bound_agent_ids=[b.agent_id for b in bindings]))
+
+
+@router.post("/my/accounts/{account_id}/archive")
+async def archive_my_account(user: UserDep, request: Request, account_id: UUID):
+    """归档自己的股票账户：可用现金全额退回本金池、解绑 agent、退出下单解析。
+
+    比赛账户与「有持仓 / 在途委托」的账户直接 409（见 `ArchivePersonalAccount`）。
+    `capital_returned` 是本次退回本金池的金额，重复归档为 0。
+    """
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        await _owned_account(repo, repo.session, user, account_id)
+        outcome = await ArchivePersonalAccount(repo).execute(account_id=account_id)
+        await audit_record(
+            repo.session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=str(user.user.id),
+                action="account.archive",
+                subject_type="account",
+                subject_id=str(account_id),
+                result="success",
+                detail={"capital_returned": str(outcome.refunded)},
+            ),
+        )
+        await repo.commit()
+    return api_ok(
+        {
+            **_account_payload(outcome.account, bound_agent_ids=[]),
+            "capital_returned": str(outcome.refunded),
+        }
+    )
+
+
+@router.delete("/my/accounts/{account_id}")
+async def delete_my_account(user: UserDep, request: Request, account_id: UUID):
+    """删除自己的空账户：只允许「已归档 + 无流水 + 无持仓」的账户。
+
+    有交易/资金流水的账户删掉就丢了审计与对账依据，一律 409 提示改用归档。
+    """
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        await _owned_account(repo, repo.session, user, account_id)
+        counts = await DeletePersonalAccount(repo).execute(account_id=account_id)
+        await audit_record(
+            repo.session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=str(user.user.id),
+                action="account.delete",
+                subject_type="account",
+                subject_id=str(account_id),
+                result="success",
+                detail=counts,
+            ),
+        )
+        await repo.commit()
+    return api_ok({"account_id": str(account_id), "deleted": True})
 
 
 class AccountPlaybookBody(BaseModel):

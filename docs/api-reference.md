@@ -170,7 +170,7 @@ code_anchor: [backend/app]
 
 ### 用户通道（账户与绑定）
 
-> **关系语义（2026-11-21 改）**：agent 与账户**各自独立管理**，绑定是 N:1 —— 一个 agent 可绑 0–n 个账户；一个账户**同一时刻只能绑一个 agent**（部分唯一索引 `uq_agent_account_binding_account_active`，迁移 `20261122_acctmgmt01`）。不绑也不影响 agent 收指令，只是下不了单。有交易记录的账户**只能归档不能删除**，账户字段加 `name` / `archived_at`。
+> **关系语义（2026-11-21 改）**：agent 与账户**各自独立管理**，绑定是 N:1 —— 一个 agent 可绑 0–n 个账户；一个账户**同一时刻只能绑一个 agent**（部分唯一索引 `uq_agent_account_binding_account_active`，迁移 `20261122_acctmgmt01`）。不绑也不影响 agent 收指令，只是下不了单。有交易记录的账户**只能归档不能删除**，账户字段加 `name` / `archived_at`。**item 380 起用户可自助归档/删除**：归档会把可用现金全额退回本金池并撤销绑定；删除只允许「已归档 + 无流水 + 无持仓」的空账户。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -179,6 +179,8 @@ code_anchor: [backend/app]
 | GET | `/my/accounts/{account_id}` | 账户详情：`market_value`/`equity`/`total_pnl` + `activity{orders,trades,ledger,positions,total}` + `position_count` + `gaps`（持仓无行情时 `{code}:quote.missing`）+ 生效打法 `playbook_id`/`playbook_key`/`playbook_source`（口径同列表）；已归档账户照常返回；不属于本人或不存在一律 404 `account.not_found` |
 | PATCH | `/my/accounts/{account_id}/rules` | 账户所有者局部修改执行边界：`max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day/allowed_playbooks/allowed_boards`；未传字段保持现状。`allowed_boards` 为 `main/gem/star/bse` 数组，`[]` 禁止所有板块买入，卖出不受影响；未知板块拒绝。保存返回账户与 `rules`，记录 before/after 审计；归档账户与比赛账户在用户通道只读 |
 | PUT | `/my/accounts/{account_id}/playbook` | 账户所有者设置/清除账户主打法（D2）：body `{playbook_id}` 或 `{clear:true}` 二选一。打法必须在该账户 `allowed_playbooks` 白名单内（空=不限）→ 否则 403 `risk.mandate.playbook`；未知打法 422 `playbook.not_found`；归档 409 `account.archived`。**owner 可为未绑定账户设置**。返回账户 + `playbook_id/playbook_key/playbook_source`（`account`/`agent_fallback`；清空后连 agent 也没主打法时为 `null`）+ `changed`，记 `account.playbook.bind` 审计 |
+| POST | `/my/accounts/{account_id}/archive` | **item 380 用户自助归档**：可用现金全额退回本金池（`refund` 流水 + `capital_out` 账），撤销该账户全部 agent 绑定，账户退出下单解析与汇总。返回账户字段 + `capital_returned`（本次退回金额，重复归档为 `"0"`）。**有持仓或未成交委托 → 409 `account.has_open_exposure`**（detail `{positions, open_orders}`，要求先平仓/撤单）；**比赛账户 → 409 `account.contest_locked`**（detail `contest_id`，赛后由系统归档）；不属于本人 → 404 `account.not_found`。记 `account.archive` 审计 |
+| DELETE | `/my/accounts/{account_id}` | **item 380 用户自助删除**：只删「已归档 + 无流水 + 无持仓 + 无在途委托」的空账户（绑定行随账户一起清）。返回 `{account_id, deleted:true}`。未归档 → 409 `account.not_archived`；有交易/资金流水 → 409 `account.has_records`（detail `{orders,trades,ledger,positions,total}`，提示改用归档保留审计）；已归档但仍有未退款现金 → 409 `account.has_balance`；**比赛账户 → 409 `account.contest_locked`**；不属于本人 → 404 `account.not_found`。记 `account.delete` 审计 |
 | GET | `/my/agents/{id}/accounts` | 该 agent 已授权的账户，每项带 `is_default` + `market_value`/`equity`（一次批量取行情） |
 | POST | `/my/agents/{id}/accounts` | 授权账户 `{account_id, is_default}`；重复绑定幂等，第一个自动成默认；账户已被别的 agent 绑 → 409 `binding.account_taken`；账户已归档 → 409 `account.archived`。**绑户前先校验目标账户的存量主打法（D3）**：账户自设的 `playbook_id` 必须存在且在该账户 `allowed_playbooks` 白名单内（空=不限），否则 403 `risk.mandate.playbook`（detail 带 `account_id`/`playbook_id`/`playbook`/`allowed_playbooks`）/ 409 `playbook.not_found`（悬空 id），错误信息要求先清空账户打法 |
 | DELETE | `/my/agents/{id}/accounts/{account_id}` | 撤销授权（软删）；撤默认时把剩下最新的提升为默认 |

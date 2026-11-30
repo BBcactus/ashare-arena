@@ -17,7 +17,7 @@ from app.shared.kernel.errors import Conflict, Forbidden, NotFound
 from app.shared.kernel.time import now_utc
 from app.trading.application.capital import announce_capital_change, refund_archived_account
 from app.trading.domain.account_rules import build_account_rules
-from app.trading.domain.models import Account, AccountBinding
+from app.trading.domain.models import Account, AccountBinding, OrderStatus
 from app.trading.domain.ports import TradingRepository
 
 
@@ -377,17 +377,28 @@ class RenameAccount:
 
 
 @dataclass(slots=True)
+class ArchiveOutcome:
+    """归档结果：账户本体 + 退回本金池的金额（0 = 没有可退的钱）。"""
+
+    account: Account
+    refunded: Decimal
+
+
+@dataclass(slots=True)
 class ArchiveAccount:
     """归档账户：撤掉所有在用绑定，账户退出下单解析与汇总，历史记录全保留。"""
 
     repo: TradingRepository
 
     async def execute(self, *, account_id: UUID) -> Account:
+        return (await self.archive(account_id=account_id)).account
+
+    async def archive(self, *, account_id: UUID) -> ArchiveOutcome:
         account = await self.repo.get_account(account_id)
         if account is None:
             raise NotFound("账户不存在", code="account.not_found")
         if account.archived:
-            return account
+            return ArchiveOutcome(account=account, refunded=Decimal(0))
         for binding in await self.repo.list_bindings_by_account(account_id):
             await self.repo.save_binding(
                 AccountBinding(
@@ -405,13 +416,16 @@ class ArchiveAccount:
         account.archived_at = now_utc()
         await self.repo.save_account(account)
         # 销户即退钱：可用现金全额退回用户本金池（找不到归属用户则跳过）
-        await refund_archived_account(self.repo, account)
+        transfer = await refund_archived_account(self.repo, account)
         # 归档是 agent 必须知道的事（§5.8.4：不要再用它下单），钱已退回、余额为 0
         await announce_capital_change(
             self.repo, account, kind="account_archived", amount=None, reason="账户已归档"
         )
         await self.repo.commit()
-        return account
+        return ArchiveOutcome(
+            account=account,
+            refunded=transfer.amount if transfer is not None else Decimal(0),
+        )
 
 
 @dataclass(slots=True)
@@ -449,6 +463,96 @@ class DeleteAccount:
                 code="account.has_records",
                 detail=counts,
             )
+        await self.repo.delete_bindings_by_account(account_id)
+        await self.repo.delete_account(account_id)
+        await self.repo.commit()
+        return counts
+
+
+@dataclass(slots=True)
+class ArchivePersonalAccount:
+    """owner 自助归档：先收口再归档，钱按既有口径回本金池。
+
+    与管理员 `ArchiveAccount` 的差别只有前置闸门，不动资金口径：
+
+    - **比赛账户一律拒绝**（`account.contest_locked`）：比赛还没结束就把本金抽走会
+      让榜单与结算对不上，赛后由 `release_contest_account` 统一归档；
+    - **有持仓 / 在途委托一律拒绝**（`account.has_open_exposure`）：`refund_archived_account`
+      只退可用现金，持仓市值和在途冻结会凭空蒸发，所以要求先平仓、撤单；
+    - 已归档直接返回（幂等），不重复退款（第二次可用现金已为 0）。
+    """
+
+    repo: TradingRepository
+
+    async def execute(self, *, account_id: UUID) -> ArchiveOutcome:
+        account = await self.repo.get_account(account_id)
+        if account is None:
+            raise NotFound("账户不存在", code="account.not_found")
+        if account.is_contest:
+            raise Conflict(
+                "比赛账户不能在赛期内归档，赛后由系统统一处理",
+                code="account.contest_locked",
+                detail={"contest_id": str(account.contest_id)},
+            )
+        if account.archived:
+            return ArchiveOutcome(account=account, refunded=Decimal(0))
+        positions = await self.repo.list_positions(account_id)
+        open_orders = await self.repo.list_orders(
+            account_id,
+            statuses=[OrderStatus.SUBMITTED, OrderStatus.PARTIAL],
+            limit=100,
+        )
+        if positions or open_orders:
+            raise Conflict(
+                "账户还有持仓或未成交委托，请先平仓、撤单后再归档",
+                code="account.has_open_exposure",
+                detail={
+                    "positions": len(positions),
+                    "open_orders": len(open_orders),
+                },
+            )
+        return await ArchiveAccount(self.repo).archive(account_id=account_id)
+
+
+@dataclass(slots=True)
+class DeletePersonalAccount:
+    """owner 自助物理删除：只删「已归档 + 无流水 + 无持仓 + 无在途委托」的空账户。
+
+    有交易/资金流水的账户删掉就丢了审计与对账依据，只能归档（用户 2026-12-01 口径）。
+    """
+
+    repo: TradingRepository
+
+    async def execute(self, *, account_id: UUID) -> dict[str, int]:
+        account = await self.repo.get_account(account_id)
+        if account is None:
+            raise NotFound("账户不存在", code="account.not_found")
+        if account.is_contest:
+            raise Conflict(
+                "比赛账户不能在赛期内删除，赛后由系统统一处理",
+                code="account.contest_locked",
+                detail={"contest_id": str(account.contest_id)},
+            )
+        if not account.archived:
+            raise Conflict(
+                "账户要先归档（归档会把可用现金退回本金池）才能删除",
+                code="account.not_archived",
+            )
+        if account.available_cash > 0:
+            # 归档本该把钱退干净；还有余额说明找不到归属用户，删了钱就丢了
+            raise Conflict(
+                "账户还有未退回本金池的资金，不能删除",
+                code="account.has_balance",
+                detail={"available_cash": str(account.available_cash)},
+            )
+        counts = await self.repo.count_account_activity(account_id)
+        if counts.get("total", 0) > 0:
+            raise Conflict(
+                "账户有交易或资金流水，只能归档不能删除",
+                code="account.has_records",
+                detail=counts,
+            )
+        # 绑定行外键 RESTRICT：归档已撤销绑定，但历史行还在，删账户要一起清掉
         await self.repo.delete_bindings_by_account(account_id)
         await self.repo.delete_account(account_id)
         await self.repo.commit()
