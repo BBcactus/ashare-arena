@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
+from app.competition.domain.account_name import contest_account_name
 from app.competition.domain.contest_params import (
     ACCOUNT_RULES_KEY,
     apply_contest_params,
@@ -44,6 +45,7 @@ from app.competition.domain.ports import (
     ContestRepositoryPort,
     TradingAccountPort,
 )
+from app.competition.domain.subscription import CONTEST_SUBSCRIPTION_EVENTS
 from app.competition.domain.visibility import contest_visibility
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
@@ -488,6 +490,8 @@ async def _fund_contest_account(
         agent_id=agent.agent_id,
         contest_id=contest.id,
         rules_spec=_contest_rules_spec(contest),
+        # item 378：`{赛事名}·{起}-{止}`，重报由 adapter 补「第N期」
+        name=contest_account_name(contest.name, contest.start_date, contest.end_date),
     )
     await trading.allocate_capital(
         principal_id,
@@ -511,19 +515,14 @@ async def _fund_contest_account(
     return account_id, principal_id
 
 
-#: 参赛即需订阅的生命周期事件（item 273-S2b）。
+#: 参赛即需订阅的比赛事件（item 273-S2b，item 378 扩到参赛者视角的全集）。
 #:
 #: agent 默认订阅不含 `contest.*`；报名/退赛/淘汰/结算这些关系变化如果不进订阅，
 #: 事件只会落库、不会进唤醒队列，agent 会一直以为「我还在比赛里」。
-#: 只补参赛生命周期这几条，不订排行榜（排名天天变，订阅了就是给自己刷唤醒）。
-CONTEST_LIFECYCLE_EVENTS: tuple[str, ...] = (
-    "contest.joined",
-    "contest.entry_approved",
-    "contest.withdrawn",
-    "contest.eliminated",
-    "contest.finished",
-    "contest.cancelled",
-)
+#: 集合本体在 `competition.domain.subscription`（infrastructure 的订阅锁也要用），
+#: 这里只保留旧名字，避免既有 import 断掉。仍不订排行榜（排名天天变，订阅了就是
+#: 给自己刷唤醒）；也不订 `contest.status_changed`，理由见那个模块的 docstring。
+CONTEST_LIFECYCLE_EVENTS: tuple[str, ...] = CONTEST_SUBSCRIPTION_EVENTS
 
 
 async def _ensure_lifecycle_subscriptions(

@@ -53,6 +53,7 @@ from app.competition.domain.ports import (
     ContestAnnouncement,
     PositionSnapshot,
 )
+from app.competition.domain.subscription import CONTEST_SUBSCRIPTION_EVENTS
 from app.competition.domain.visibility import contest_visibility
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
@@ -197,6 +198,7 @@ class FakeTrading:
         self.pool_refunds: list[tuple[int, Decimal, str]] = []
         # item 275 S3：报名建户时传入的赛制规则快照
         self.rules_specs: list[dict | None] = []
+        self.names: list[str] = []
         # item 375：榜单把注入的 now 传给快照（今日成交笔数按同一时点算）
         self.snapshot_calls: list[tuple[int, Any]] = []
 
@@ -334,12 +336,14 @@ class FakeTrading:
         agent_id: int | None = None,
         contest_id: int | None = None,
         rules_spec: dict | None = None,
+        name: str = "",
     ) -> int:
         if principal_id in self._account_by_principal:
             return self._account_by_principal[principal_id]
         account_id = 100 + principal_id
         self.created.append((principal_id, initial_capital))
         self.rules_specs.append(rules_spec)
+        self.names.append(name)
         self._account_by_principal[principal_id] = account_id
         self.snapshots.setdefault(
             account_id,
@@ -1372,28 +1376,17 @@ async def test_starting_contest_announces_once_per_participant() -> None:
         "forbidden",
         "allow_transfer",
     }
-    # 参赛即订阅：不补这一条，比赛通知不会进唤醒队列；
-    # 外加参赛生命周期（item 273-S2b：报名/退赛/淘汰/结算/取消要能叫醒 agent）
-    # 与赛事事件源四类（item 377：开盘/收盘/名次变化/对手调仓）
-    lifecycle = {
-        "contest.joined",
-        "contest.entry_approved",
-        "contest.withdrawn",
-        "contest.eliminated",
-        "contest.finished",
-        "contest.cancelled",
-    }
-    autonomy = {
-        "contest.session_open",
-        "contest.session_close",
-        "contest.rank_moved",
-        "contest.rival_action",
-    }
+    # 参赛即订阅：不补这一条，比赛通知不会进唤醒队列——比赛通知 + 生命周期（item 273-S2b）+ 赛事事件源四类（item 377）。
+    # item 378 把「报名自动订阅」与「赛期锁定」统一到一份清单 CONTEST_SUBSCRIPTION_EVENTS，
+    # 避免两处各写一份、后来者只改一边。
     assert set(repo.subscriptions) == {
         (agent_id, event_type)
         for agent_id in (1, 2)
-        for event_type in {"contest.announced", *lifecycle, *autonomy}
+        for event_type in {"contest.announced", *CONTEST_SUBSCRIPTION_EVENTS}
     }
+    assert {(1, "contest.status_changed"), (2, "contest.status_changed")}.isdisjoint(
+        set(repo.subscriptions)
+    )
     # 状态事件照旧发出，不被通知挤掉
     assert any(event.type == "contest.status_changed" for event in repo.emitted)
 

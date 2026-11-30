@@ -9,13 +9,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
 from app.shared.kernel.errors import Conflict, Forbidden, NotFound
-from app.shared.kernel.time import now_utc
+from app.shared.kernel.time import now_cn, now_utc, trade_date_of
 from app.trading.application.capital import announce_capital_change, refund_archived_account
+from app.trading.application.contest_gate import ensure_contest_binding_unlockable
 from app.trading.domain.account_rules import build_account_rules
 from app.trading.domain.models import Account, AccountBinding, OrderStatus
 from app.trading.domain.ports import TradingRepository
@@ -227,11 +229,29 @@ class BindAccount:
 class UnbindAccount:
     repo: TradingRepository
 
-    async def execute(self, *, agent_id: UUID, account_id: UUID) -> tuple[AccountBinding, int | None]:
-        """撤销绑定；若撤的是默认，把剩下最新的**个人**账户提升为默认（返回它的 account_id）。"""
+    async def execute(
+        self,
+        *,
+        agent_id: UUID,
+        account_id: UUID,
+        by_system: bool = False,
+        today: date | None = None,
+    ) -> tuple[AccountBinding, int | None]:
+        """撤销绑定；若撤的是默认，把剩下最新的**个人**账户提升为默认（返回它的 account_id）。
+
+        item 378：比赛账户在赛期内与参赛 agent **强绑定**，用户/agent 通道不许解，
+        `by_system=True` 才是系统动作（赛后归档、管理员处置、agent 删除），后者不做相位判断。
+        `today` 由调用方传交易日，便于测试；缺省取北京时间的交易日。
+        """
         binding = await self.repo.get_binding(agent_id, account_id)
         if binding is None:
             raise NotFound("绑定不存在", code="binding.not_found")
+        if not by_system:
+            account = await self.repo.get_account(binding.account_id)
+            if account is not None:
+                await ensure_contest_binding_unlockable(
+                    self.repo, account, today=today or trade_date_of(now_cn())
+                )
         revoked = AccountBinding(
             id=binding.id,
             agent_id=binding.agent_id,

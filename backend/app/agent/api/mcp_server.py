@@ -208,6 +208,8 @@ CODE_HINT: dict[str, str] = {
     "account.required": "你没有个人默认账户，比赛账户不会被自动兜底："
     "account_query 不带 id 列出绑定账户，选一个显式传 account_id 再重试",
     "account.contest_not_default": "比赛账户不能设为默认账户；下单/查询时显式传 account_id",
+    "account.contest_locked": "比赛账户在赛期内与参赛 agent 强绑定，解绑只能等赛后归档"
+    "或让 owner 找管理员；不要重试，也不要换绑另一个账户来绕过",
     "account.archived": "账户已归档；让 owner 恢复或换一个绑定账户",
     "account.not_found": "账户不存在或不属于你；让 owner 核对绑定",
     "account.busy": "账户正被撮合锁定，等 3–5 秒再查",
@@ -215,6 +217,8 @@ CODE_HINT: dict[str, str] = {
     "agent.subscription_empty": "on 至少留 1 个事件类型；先 subscribe_list 看 available_types",
     "agent.subscription_invalid": "按 subscribe_list 的 available_types 改类型；通配写成 `域.*`；"
     "priority 只能 0/1/2；预算字段按工具描述的类型给",
+    "subscription.contest_locked": "你在赛期内的比赛事件是必订的（platform 替你订的），"
+    "赛后才可取消；不要重试取消，其余类型照常可改",
     "risk.bad_side": "side 只能是 buy 或 sell",
     "risk.bad_qty": "qty 必须是整手：主板/创业/北交 100 的倍数，科创 200 起",
     "risk.bad_price": "price 必须是正数，按 0.01 递增",

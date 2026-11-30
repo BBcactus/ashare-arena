@@ -122,6 +122,9 @@ class ContestRepositoryPort(Protocol):
     async def get_entry_by_id(self, entry_id: int) -> ContestEntry | None: ...
     async def list_entries(self, contest_id: int) -> list[ContestEntry]: ...
     async def count_entries(self, contest_id: int) -> int: ...
+    async def list_entries_by_agent(self, agent_id: UUID) -> list[ContestEntry]:
+        """该 agent 的全部报名（含历史状态）：退赛 / 删除时按它清点比赛账户。"""
+        ...
     async def save_entry(self, entry: ContestEntry) -> None: ...
 
     async def list_announcements(self, contest_id: int) -> list[ContestAnnouncement]:
@@ -190,10 +193,13 @@ class TradingAccountPort(Protocol):
         agent_id: UUID | None = None,
         contest_id: int | None = None,
         rules_spec: Mapping[str, Any] | None = None,
+        name: str = "",
     ) -> UUID:
         """确保该 agent 在这场比赛的专用账户存在，返回 account_id（硬隔离，不复用个人账户）。
 
         `rules_spec` 是赛制派生的账户规则（四档 / 板块 / 禁买），建户时落成快照。
+        `name` 是建议的显示名（item 378 的 `{赛事名}·{起}-{止}`）；adapter 在同 agent
+        同赛事重复建户时自行补「第N期」后缀，实现方不得覆盖已有账户的名字。
         """
         ...
 
