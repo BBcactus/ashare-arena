@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：龙虎榜席位统计每日刷新 + 回填脚本（item 354 / 方案 S5，2026-11-30 报）
+
+- 背景（依据 `docs/design/concept-sectors.md` §4 S5）：`lhb_seat_stats` 停在 2026-11-19（184 行），`upsert_seat_stats` 已实现但无调用方，调度器没有 job；`seat_grade_tags` / `active_seat_codes` 取 `max(as_of_date)`，画像会随时间变旧。
+- 聚合：`backend/app/marketdata/application/lhb_stats.py` 新增纯函数 `seat_events_with_returns` / `seat_stats` / `alias_profiles` / `alias_profile_tags`。窗口 90 个日历日，按 `(trade_date, code)` 去重、同侧取最大金额（避免同股多榜单重复计钱）；收益用 `kline_daily.adj_close` 的 D→D+1 / D→D+3；`lianban_hit` 口径是「次日涨停且 T+2 继续涨停」的连板占比（用旧 184 行反推确认，单日涨停会把 131 个席位推过阈值，而旧版只有 48 个）；只写 `n_buy>=8` 的活跃席位。复合 score 按分位加权，grade 切 S≥98.4% / A≥90% / B≥69%，tags 阈值：高溢价 `ret1_mean≥0.016`、高连板 `lianban_hit≥0.08`、出货型 `n_sell≥n_buy`、单票型 `hhi≥0.5`（四条规则在旧 184 行上完全分离）。
+- 刷新链路：`RefreshLhbSeatStats`（`backend/app/marketdata/application/refresh_seat_stats.py`）默认取 `latest_lhb_trade_date()`，聚合后调 `upsert_seat_stats`（`ON CONFLICT (seat_code, as_of_date)` 幂等）与 `upsert_alias_profiles`（**只更新已有别名的 `tags`**，不新增/删除别名、不覆盖人工统计列）；容器注册 `market.refresh_lhb_seat_stats`。仓储新增 `latest_lhb_trade_date` / `lhb_seat_events` / `kline_closes` / `lhb_alias_members` / `lhb_alias_profile_seeds` / `upsert_alias_profiles`（`backend/app/marketdata/infrastructure/sync_repository.py`）。
+- 调度：`backend/app/system/application/scheduler.py` 新增 `Job("seat-stats", time(20, 5), _seat_stats)`（仅交易日），排在 `lhb` 17:00–20:00 窗口轮询收尾之后；`backend/app/system/domain/datasource.py` 登记 `seat-stats` 派生端点，后台采集表不再漏管。
+- 回填：`backend/scripts/backfill_lhb_seat_stats.py`，默认 dry-run（只算不写、打印日期范围与行数），`--apply` 才写；支持 `--since/--until/--window-days`，逐交易日 upsert，可重跑。开发库回填由 owner 在主 checkout 执行。
+- 验证（真实退出码，一次性库 `ashare_arena_s5_test`，未写 `ashare_arena_uuid_v1`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests/test_lhb_stats.py -q` → `14 passed` EXIT=0；回填 dry-run 后 `lhb_seat_stats` 0 行，`--apply` 写 70 行、再跑一次仍 70 行（幂等），as_of 2026-11-27/11-30 各 33/37 席位；一次性库全量 `pytest tests/ -q` 见下方门禁记录。
+- 风险：旧 184 行的 grade/score 来自外部流水线，无法用现存字段精确复现（新口径改为按分位切分，数量级对齐：90 天窗口下 S3/A16/B39/观察池130）；别名画像只补行为标签，`n_days/n_codes/max_net*` 等人工统计列不会被 job 重算。
 ### ✅ 已落地：候选池打分加入概念维度，板块 22 分拆成概念 14 + 行业 8（v5，item 352）
 
 - 背景（`docs/design/concept-sectors.md` §4 S2）：候选池的板块分只数**行业**同伙涨停家数（`backend/app/analysis/domain/scoring.py` 旧的 `score_sector`，≥11/≥8/≥5/≥3/≥2 家 → 22/18/14/9/4 分），一只票在行业里没同伙、但在主线概念里（人形机器人横跨机械/电子/汽车）最多只拿 2 分。设计文档原推荐 `max(行业, 概念)` 不动权重，owner 否掉：「炒股炒的是信息」，概念必须**独立计分且权重高于行业**。

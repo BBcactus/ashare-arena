@@ -18,7 +18,10 @@ from app.marketdata.domain.models import (
     DragonTiger,
     DtStock,
     Kline,
+    LhbAliasProfileRow,
     LhbDetail,
+    LhbSeatEvent,
+    LhbSeatStatsRow,
     MinuteBar,
     News,
     NewsItem,
@@ -266,6 +269,29 @@ class SyncRepository(Protocol):
     async def sync_security_master(
         self, rows: Sequence[SecurityMaster], *, as_of_date: date, ingested_at: datetime
     ) -> SecuritySyncResult: ...  # 新代码拿到上市日才插；已有行只补 NULL 上市日 + 刷股本
+
+    # -- 龙虎榜席位画像（每日刷新 / 回填） ---------------------------------
+    async def latest_lhb_trade_date(self) -> date | None: ...
+
+    async def lhb_seat_events(
+        self, *, as_of: date, window_days: int = 90
+    ) -> list[LhbSeatEvent]: ...
+
+    async def kline_closes(
+        self, *, codes: Sequence[str], start: date, end: date
+    ) -> dict[str, list[tuple[date, Decimal | None, Decimal | None]]]: ...
+
+    async def upsert_seat_stats(
+        self, rows: Sequence[LhbSeatStatsRow], *, ingested_at: datetime
+    ) -> int: ...
+
+    async def lhb_alias_members(self, *, as_of: date) -> list[dict]: ...
+
+    async def lhb_alias_profile_seeds(self) -> dict[str, dict]: ...
+
+    async def upsert_alias_profiles(
+        self, rows: Sequence[LhbAliasProfileRow], *, ingested_at: datetime
+    ) -> int: ...
 
     async def commit(self) -> None: ...
 

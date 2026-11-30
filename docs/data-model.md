@@ -676,6 +676,23 @@ updated_at / ingested_at        timestamptz
 ```
 > 派生表都能从原始三表重算：**原始表不可改，派生表可重建**。派生逻辑改了就重跑，不改原始记录。
 
+`lhb_seat_stats` / `lhb_alias_profile` 的刷新口径（jobs `seat-stats`，每日 20:05；回填
+`backend/scripts/backfill_lhb_seat_stats.py`）：
+
+- 窗口默认 90 个日历日（`as_of_date - window_days`），只统计 `lhb_seat.seat_type='normal'` 的席位；
+  inst/north 行只在 `inst_cooccur` 里参与「同股同日有机构席位」判断。
+- 同一 `(trade_date, code)` 的多条榜单记录按事件去重，同侧金额取最大值再累加——`lhb_seat`
+  一只票可能同时出现在多个榜单，直接求和会重复计钱。
+- `ret1_mean`/`ret3_mean`/`win1` 用 `kline_daily.adj_close`（缺失回退 `close`）做 D→D+1 / D→D+3；
+  `lianban_hit` 是「次日涨停且 T+2 继续涨停」的连板占比（不是单日涨停），涨跌幅按板块 10/20/30%。
+- 只写 `n_buy >= 8` 的活跃席位（旧版 184 行的下限），低于 8 次上榜不参与分位；分位按
+  net_sum .30 / n_buy .20 / ret1 .20 / ret3 .10 / win1 .10 / lianban .10 加权，grade 切分
+  S ≥ 98.4%、A ≥ 90%、B ≥ 69%，其余「观察池」；tags 阈值：高溢价 `ret1_mean≥0.016`、
+  高连板 `lianban_hit≥0.08`、出货型 `n_sell≥n_buy`、单票型 `hhi≥0.5`。
+- 别名画像只刷新已有 `lhb_alias_profile` 的 `tags`（不新增别名、不覆盖人工统计列）；
+  成员来自 `lhb_seat_alias` ∪ `lhb_alias_seat`，行为标签阈值：高胜率 `win1≥0.53`、
+  大资金买卖总额 `≥20e9`、净卖出 `net_sum<0`、无成员统计记「无近期交易」。
+
 ## 2. 事件中枢（shared/events）
 
 这些表在发布、匹配、认领与回执各环节的读写顺序见[事件订阅、投递与消费](event-subscription-flow.md)。

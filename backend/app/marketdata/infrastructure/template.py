@@ -33,7 +33,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from decimal import Decimal
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from app.marketdata.domain.models import (
     AuctionTick,
@@ -470,6 +470,42 @@ class TemplateAdapter:
     ) -> tuple[int, int]:
         """整体替换某日龙虎榜。返回 (明细数, 席位数)。"""
         raise _todo("replace_lhb")
+
+    async def latest_lhb_trade_date(self) -> date | None:
+        """最近一个有龙虎榜的交易日；没有数据返回 None。"""
+        raise _todo("latest_lhb_trade_date")
+
+    async def lhb_seat_events(
+        self, *, as_of: date, window_days: int = 90
+    ) -> list[Any]:
+        """窗口内席位买卖事件（带 seat_type），供画像聚合。"""
+        raise _todo("lhb_seat_events")
+
+    async def kline_closes(
+        self, *, codes: Sequence[str], start: date, end: date
+    ) -> dict[str, list[tuple[date, Any, Any]]]:
+        """按股票取 (trade_date, close, adj_close)，供席位收益口径。"""
+        raise _todo("kline_closes")
+
+    async def upsert_seat_stats(
+        self, rows: Sequence, *, ingested_at: datetime
+    ) -> int:
+        """写席位统计。返回写入行数；按 (seat_code, as_of_date) 幂等。"""
+        raise _todo("upsert_seat_stats")
+
+    async def lhb_alias_members(self, *, as_of: date) -> list[dict]:
+        """别名 -> 席位映射（两张人工表并集），`as_of` 用于过滤有效期。"""
+        raise _todo("lhb_alias_members")
+
+    async def lhb_alias_profile_seeds(self) -> dict[str, dict]:
+        """已有别名画像的最小种子（alias_type / style / tags）。"""
+        raise _todo("lhb_alias_profile_seeds")
+
+    async def upsert_alias_profiles(
+        self, rows: Sequence, *, ingested_at: datetime
+    ) -> int:
+        """刷新已有别名画像的 tags。返回更新行数；不插入新别名。"""
+        raise _todo("upsert_alias_profiles")
 
     async def upsert_zt_reasons(
         self, rows: Sequence, *, ingested_at: datetime
