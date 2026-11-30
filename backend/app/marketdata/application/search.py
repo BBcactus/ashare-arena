@@ -2,20 +2,21 @@
 
 口径：
 - 搜索只查本地 `securities` / `sector_meta`（含拼音列），不走上游排行；
-- 指数快照以**库里最新一根**为准；盘中若最新一根不是今天，才对单个指数补一次实时（不全量打上游）；
+- 指数快照以**库里最新一根**为准；盘中若最新一根不是今天，用**一次批量** `ulist`
+  补实时（进程内 10s 缓存，见 `infrastructure/index_quotes.py`），不逐指数拉 K 线；
 - 外盘按名字严格对齐 9 个，缺数据写 `unavailable`，绝不拿别的指数顶替。
 """
 from __future__ import annotations
 
-import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import date, datetime
 
 from app.marketdata.application.board_history import OVERSEAS_LABELS
 from app.marketdata.domain import index_catalog
-from app.marketdata.domain.ports import KlinePort, QuotePort
+from app.marketdata.domain.models import IndexQuote
+from app.marketdata.domain.ports import QuotePort
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.result import ToolResult, jsonable
 from app.shared.kernel.time import now_cn
@@ -24,6 +25,8 @@ from app.shared.kernel.trading_rules import exchange_of
 logger = logging.getLogger(__name__)
 
 RepoScope = Callable[[], AbstractAsyncContextManager[object]]
+#: `secids -> {secid: IndexQuote}`；容器注入 `IndexQuoteCache.get`（进程级 10s 缓存）。
+LiveIndexQuotes = Callable[[list[str]], Awaitable[dict[str, IndexQuote]]]
 
 #: 旧快照的国内集合（key→名，声明顺序）。这是「快照 6 个」而不是全部 14 个国内指数：
 #: `/market/index-snapshot` 与 agent watch 目标共用它，扩容会改顶栏与唤醒内容；
@@ -185,14 +188,19 @@ class ResolveCode:
 
 
 class GetIndexSnapshot:
-    """6 个 A 股指数的最新点位与开高低 + 10 个外盘指数（供顶栏指数带与首页卡片）。"""
+    """6 个 A 股指数的最新点位与开高低 + 10 个外盘指数（供顶栏指数带与首页卡片）。
 
-    def __init__(self, kline: KlinePort | None, repo_scope: RepoScope) -> None:
-        self._kline = kline
+    盘中补实时只打**一次**批量 `ulist`（`infrastructure/index_quotes.py` 的 10s 进程级
+    缓存），不再逐指数拉 `kline/get count=2`：2026-11-30 东财封禁时，那条路径单浏览器
+    一分钟能打 100+ 次上游 k 线（6 指数 × 3 重试 × 6 拍），是请求风暴的主源。
+    """
+
+    def __init__(self, repo_scope: RepoScope, live: LiveIndexQuotes | None = None) -> None:
         self._repo_scope = repo_scope
+        self._live = live
 
-    async def execute(self) -> ToolResult:
-        moment = now_cn()
+    async def execute(self, *, now: datetime | None = None) -> ToolResult:
+        moment = now or now_cn()
         today = moment.date()
         async with self._repo_scope() as repo:
             bars = await repo.latest_index_bars(list(INDEX_LABELS))  # type: ignore[attr-defined]
@@ -204,14 +212,19 @@ class GetIndexSnapshot:
             for key in INDEX_LABELS
             if not bars.get(key) or bars[key][-1]["trade_date"] < today
         ]
-        if live_needed and self._kline is not None and _in_session_window(moment):
-            fetched = await asyncio.gather(
-                *(self._live_index(key) for key in live_needed), return_exceptions=True
-            )
-            for key, result in zip(live_needed, fetched, strict=False):
-                if isinstance(result, Exception) or not result:
+        if live_needed and self._live is not None and _in_session_window(moment):
+            quotes = await self._live_quotes(live_needed)
+            replaced = 0
+            for key, quote in quotes.items():
+                if key not in INDEX_LABELS:
                     continue
-                bars[key] = result
+                row = _live_row(key, quote)
+                if row is None:
+                    continue
+                bars[key] = [*bars.get(key, []), row]
+                replaced += 1
+            if replaced:
+                notes.append(f"盘中实时价：{'、'.join(sorted(quotes))}（东财 ulist，10s 缓存）")
 
         indexes = []
         for key, name in INDEX_LABELS.items():
@@ -312,28 +325,49 @@ class GetIndexSnapshot:
         return ToolResult.ok_result(
             fact,
             as_of=now_cn(),
-            evidence="index_kline 最新一根 + overseas_kline（盘中缺当日时按指数补实时；"
-            "stale=true 表示展示的不是当日数据）",
+            evidence="index_kline 最新一根 + overseas_kline（盘中缺当日时一次批量 ulist 补实时，"
+            "10s 进程内缓存；stale=true 表示展示的不是当日数据）",
             notes=notes,
         )
 
-    async def _live_index(self, key: str) -> list[dict]:
-        assert self._kline is not None
-        bars = await self._kline.get_index_kline(key, count=2)
-        rows: list[dict] = []
-        for index, bar in enumerate(bars):
-            previous = bars[index - 1].close if index > 0 else None
-            close = bar.close
-            change_pct = None
-            if previous is not None and previous:
-                change_pct = float((close - previous) / previous)
-            trade_date = bar.as_of.date() if hasattr(bar.as_of, "date") else bar.as_of
-            rows.append(
-                {"code": key, "trade_date": trade_date, "open": bar.open,
-                 "high": bar.high, "low": bar.low, "close": close,
-                 "change_pct": change_pct, "source": "live"}
-            )
-        return rows
+    async def _live_quotes(self, keys: list[str]) -> dict[str, IndexQuote]:
+        """一次批量取实时报价；上游不可用只 warning（顶栏回落日线，不能 500）。"""
+        if self._live is None:
+            return {}
+        defs = [d for d in (index_catalog.find_index(key) for key in keys) if d is not None]
+        if not defs:
+            return {}
+        try:
+            quotes = await self._live([d.secid for d in defs])
+        except Exception as exc:  # noqa: BLE001 - 实时源不可用要回落日线，不能 500
+            logger.warning("指数快照实时报价获取失败，回落日线：%s", exc)
+            return {}
+        # 缓存返回 `secid -> IndexQuote`；别的实现回 list 也照收
+        if not isinstance(quotes, dict):
+            quotes = {quote.secid: quote for quote in quotes}
+        return {d.key: quotes[d.secid] for d in defs if d.secid in quotes}
+
+
+def _live_row(key: str, quote: IndexQuote) -> dict | None:
+    """把一条实时报价折成「跟库里那根日线同构的一行」，供下面统一渲染。
+
+    `as_of` 仍是**交易日**（快照接口历来给日期串）；`change_pct` 保持 ratio。
+    """
+    if quote.price is None:
+        return None
+    defn = index_catalog.find_index(key)
+    if defn is None:
+        return None
+    return {
+        "code": key,
+        "trade_date": index_catalog.session_trade_date(defn, quote.as_of),
+        "open": quote.open,
+        "high": quote.high,
+        "low": quote.low,
+        "close": quote.price,
+        "change_pct": float(quote.change_pct) if quote.change_pct is not None else None,
+        "source": "live",
+    }
 
 
 def _round_price(value) -> float | None:

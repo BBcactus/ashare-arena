@@ -49,6 +49,7 @@ from app.marketdata.domain.models import (
     ZbStock,
     ZtStock,
 )
+from app.marketdata.infrastructure.circuit import SourceCoolingDown
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.calendar import TradingCalendar
 from app.shared.infra.raw_store import RawStore
@@ -434,6 +435,18 @@ class EastmoneyAdapter:
             INDEX_QUOTE_TTL,
             lambda: self._fetch_index_quotes(wanted),
         )
+
+    async def fetch_index_quotes(self, secids: list[str]) -> dict[str, IndexQuote]:
+        """直取上游、**不读本适配器缓存**。
+
+        给 `infrastructure/index_quotes.py` 的进程级缓存用：10s 的 TTL 只由那一层
+        拥有（它按整张指数目录合并刷新，键是单个 secid）。两层缓存叠起来会让顶栏
+        最坏看到 20s 前的点位，而「实时」不该这样打折。
+        """
+        wanted = list(dict.fromkeys(s.strip() for s in secids if s and s.strip()))
+        if not wanted:
+            return {}
+        return await self._fetch_index_quotes(wanted)
 
     async def _fetch_index_quotes(self, secids: list[str]) -> dict[str, IndexQuote]:
         payload = await self._get_json(
@@ -1627,6 +1640,9 @@ class EastmoneyAdapter:
         headers = _EM_HEADERS
         last_error: Exception | None = None
         for attempt in range(self._retries):
+            if attempt:
+                # 退避放在「上一次真发过」之后：熔断短路时不该再空转等待
+                await asyncio.sleep(0.3 * (2 ** (attempt - 1)))
             try:
                 resp = await self._client.get(
                     url, params=params, headers=headers, timeout=self._timeout
@@ -1637,9 +1653,15 @@ class EastmoneyAdapter:
                 payload = resp.json()
                 await self._save_raw(endpoint, params, payload, resp.status_code)
                 return payload
+            except SourceCoolingDown as exc:
+                # 源级熔断：这个 host 正在冷却，重试只会加深封禁 → 立刻交还降级链
+                last_error = exc
+                logger.debug(
+                    "eastmoney endpoint=%s 冷却中，跳过重试 source=cooling_down", endpoint
+                )
+                break
             except (httpx.HTTPError, ValueError) as exc:
                 last_error = exc
-                await asyncio.sleep(0.3 * (2**attempt))
                 logger.warning(
                     "eastmoney request failed endpoint=%s attempt=%s err=%s",
                     endpoint,
@@ -1751,6 +1773,7 @@ class EastmoneyAdapter:
             amount=_dec(data.get("f6")),
             as_of=_epoch_to_cn(data.get("f124")) or ingested_at,
             ingested_at=ingested_at,
+            open=_dec(data.get("f17")),
         )
 
     @staticmethod
