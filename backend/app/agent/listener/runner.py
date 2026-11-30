@@ -407,7 +407,10 @@ async def run_cli_streaming(
     """
     started = time.monotonic()
     merged_env = {**os.environ, **(env or {})}
-    argv = resolve_command(command or preset.command)
+    requested = command or preset.command
+    logger.debug("CLI 命令解析前：%r（cli=%s cwd=%s）", requested, preset.name, cwd)
+    argv = resolve_command(requested)
+    logger.debug("CLI 命令解析后：%r（cli=%s）", argv, preset.name)
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
     first_output_s: float | None = None
@@ -429,8 +432,25 @@ async def run_cli_streaming(
             limit=STREAM_LIMIT_BYTES,
             **no_window_kwargs(),
         )
-    except FileNotFoundError:
-        return RunResult(exit_code=127, stdout="", stderr=f"命令不存在：{argv[0]}", duration_s=0.0)
+    except FileNotFoundError as exc:
+        # 命令没解析到（PATH 变了 / 装在了别的用户下）：把原始异常一起带出来，
+        # 否则日志里只剩「命令不存在：claude」，看不出是 PATH 还是 PATHEXT 的问题。
+        logger.warning("CLI 启动失败（FileNotFoundError）：%r（%s）", argv, exc)
+        return RunResult(
+            exit_code=127, stdout="",
+            stderr=f"命令不存在：{argv[0]}（{exc}）", duration_s=0.0,
+        )
+    except OSError as exc:
+        # Windows 的 WinError 不是 FileNotFoundError 的子类（193 = 不是有效的 Win32 程序，
+        # 5 = 拒绝访问…）。以前这些会被直接抛出去，轮次连错误码都没有；这里按「没跑起来」
+        # 收成 127，并保留命令 + 异常原文，daemon 据此判「上游未执行」而不是 agent 违约。
+        if getattr(exc, "winerror", None) is None:
+            raise
+        logger.warning("CLI 启动失败（WinError %s）：%r（%s）", exc.winerror, argv, exc)
+        return RunResult(
+            exit_code=127, stdout="",
+            stderr=f"命令无法启动：{argv[0]}（WinError {exc.winerror}：{exc}）", duration_s=0.0,
+        )
 
     async def emit(events: list[tuple[str, object]]) -> None:
         nonlocal first_output_s

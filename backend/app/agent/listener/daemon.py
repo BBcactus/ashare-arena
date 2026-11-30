@@ -78,6 +78,7 @@ from app.agent.listener.runner import (
     DEFAULT_SOFT_TIMEOUT_SECONDS,
     PRESETS,
     CliPreset,
+    RunResult,
     claude_session_args,
     codex_command,
     resume_command,
@@ -85,6 +86,7 @@ from app.agent.listener.runner import (
 )
 from app.agent.listener.skill_sync import SkillSyncer
 from app.agent.listener.transport import (
+    ACP_FAILURE_HINTS,
     EVENT_BLOCK,
     EVENT_PROGRESS,
     EVENT_TEXT,
@@ -179,6 +181,32 @@ def wake_outcome_of_result(payload: Mapping[str, Any]) -> str:
     if not isinstance(fact, Mapping) or fact.get("run_closed") is not True:
         return ""
     return str(fact.get("outcome") or "").strip()
+
+
+def unexecuted_upstream_reason(result: RunResult, streamed: list[str]) -> str:
+    """本轮是否「根本没跑」：返回可读原因；跑过（哪怕失败）返回空串。
+
+    两条判据（item 318）：
+    - `exit_code == 127`：命令没找到 / 启动失败（`runner` 的 FileNotFoundError、WinError）；
+    - `auth`/`crash` 且零输出、零 token：ACP 在拉起阶段就失败，模型一次都没调用。
+
+    只认「零输出 + 零 token」的 auth/crash——真跑过再认证失败（比如跑到一半上游 401）
+    是有产出的中途失败，仍按 agent 违约走正常重试。命中时本轮要按
+    `attempt_executed=False` 收尾：关账记真实原因、wake 回队列、不消耗尝试额度。
+    """
+    if (
+        not result.ok
+        and result.error_code in ("auth", "crash")
+        and not streamed
+        and result.token_usage.total == 0
+    ):
+        hint = ACP_FAILURE_HINTS.get(result.error_code, result.error_code)
+        detail = (result.stderr or result.stdout).strip().splitlines()
+        tail = detail[-1][:160] if detail else ""
+        return f"{hint}：{tail}" if tail else hint
+    if result.exit_code == 127:
+        return result.stderr.strip()[:200] or "命令不存在"
+    return ""
 
 
 def claim_timeout_of(item: Mapping[str, Any], fallback: float) -> tuple[float, str]:
@@ -2237,17 +2265,36 @@ class Listener:
         timing.update(result.usage)
 
         batch_fact = {}
+        # 本轮根本没跑（上游 403/认证失败、CLI 不存在）与「跑了但没交回执」必须分开：
+        # 前者按未执行收尾（wake 回队列、不消耗尝试额度），后者才走 FailWake。
+        # 2026-11-30 的 16 个秒败 run 就是把前者当成后者烧完了重试额度（item 318）。
+        unexecuted_reason = unexecuted_upstream_reason(result, streamed)
         if receipt_run:
             try:
-                batch_fact = await self.client.done(
-                    session_id=session_id, run_id=receipt_run, outcome="partial",
-                    token_used=result.token_usage.total, usage=result.token_usage.wire(),
-                )
+                if unexecuted_reason:
+                    # 不传 run_id = 不 finish_attempt：服务端知道这轮没执行
+                    batch_fact = await self.client.done(
+                        session_id=session_id, outcome="blocked",
+                        summary=f"上游拒绝：{unexecuted_reason}；本轮未执行",
+                        token_used=0, usage=result.token_usage.wire(),
+                        attempt_executed=False,
+                    )
+                else:
+                    batch_fact = await self.client.done(
+                        session_id=session_id, run_id=receipt_run, outcome="partial",
+                        # 真的跑了却没交回执：把这一轮的收尾原因原样报上去，服务端把它
+                        # 落成 failure_reason，别只留一句「缺少逐事件回执」。
+                        summary="" if result.ok else result.summary(),
+                        token_used=result.token_usage.total, usage=result.token_usage.wire(),
+                    )
             except Exception:
                 logger.exception("未取得批次最终回执：%s", session_id)
         failed_output = False
         if receipt_run and writer is not None:
-            if batch_fact.get("run_closed"):
+            if batch_fact.get("untried"):
+                await writer.error(f"本轮未执行：{unexecuted_reason}")
+                failed_output = True
+            elif batch_fact.get("run_closed"):
                 await writer.done(batch_fact.get("public_summary") or "", timing=timing)
             else:
                 await writer.error("本轮未完整确认。可在投递记录查看逐项结果。")
@@ -2514,11 +2561,18 @@ class Listener:
         if receipt_run:
             outcome = str(batch_fact.get("outcome") or "partial")
         else:
+            if unexecuted_reason:
+                # 非回执轮同样有「根本没跑」：不能记成一整轮 agent 违约
+                outcome = "blocked"
+                summary = f"上游拒绝：{unexecuted_reason}；本轮未执行"
             try:
-                await self.client.done(
-                    session_id=session_id, outcome=outcome, summary=summary,
-                    token_used=usage.total, usage=usage.wire(), **expected_run,
-                )
+                done_kwargs: dict[str, Any] = {
+                    "session_id": session_id, "outcome": outcome, "summary": summary,
+                    "token_used": usage.total, "usage": usage.wire(), **expected_run,
+                }
+                if unexecuted_reason:
+                    done_kwargs["attempt_executed"] = False
+                await self.client.done(**done_kwargs)
             except Exception:
                 logger.exception("wake.done 失败（服务端会代关）：%s", session_id)
 

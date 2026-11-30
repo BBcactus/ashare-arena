@@ -689,6 +689,8 @@ async def _run_acp_turn(
     wake_result: str | None = None,
     batch_fact: dict | None = None,
     origin: str = "rule",
+    run_result=None,
+    capture_done: dict | None = None,
 ):
     """跑一轮 ACP：按需先流正文，再调 `wake_done`，返回 (outcome, client)。
 
@@ -726,7 +728,7 @@ async def _run_acp_turn(
             await kwargs["on_tool_result"](
                 {"call_id": "c9", "status": "ok", "content": wake_result}
             )
-        return RunResult(
+        return run_result or RunResult(
             exit_code=0,
             stdout="",
             stderr="",
@@ -751,7 +753,13 @@ async def _run_acp_turn(
         return (_ctx(origin=origin, event_payload=payload, event_receipts=batch_fact is not None),
                 EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
 
-    if batch_fact is not None:
+    if capture_done is not None:
+        async def record(**params):
+            capture_done.update(params)
+            return {"run_closed": True, "untried": True, "requeued": True,
+                    "outcome": "blocked", "reason": params.get("summary", "")}
+        monkeypatch.setattr(client, "done", record)
+    elif batch_fact is not None:
         async def finish(**params):
             assert params["run_id"] == 49
             return batch_fact
@@ -778,6 +786,112 @@ async def test_batch_turn_only_emits_server_receipt(tmp_path, monkeypatch, serve
     assert outcome.outcome == server_outcome
     assert "delta" not in client.kinds()
     assert [e["payload"]["text"] for _, e in client.batches if e["kind"] == "done"] == [summary]
+
+
+@pytest.mark.parametrize(
+    ("result_kwargs", "streamed", "expected"),
+    [
+        # 上游认证失败 + 零输出 + 零 token：模型一次都没调（item 318）
+        ({"exit_code": 127, "stderr": "Authentication required", "error_code": "auth"},
+         [], "认证失败"),
+        ({"exit_code": 1, "stderr": "adapter 崩了", "error_code": "crash"},
+         [], "adapter 启动失败"),
+        # 命令找不到 / 起不来（WinError）
+        ({"exit_code": 127,
+          "stderr": "命令不存在：claude（[WinError 2] 系统找不到指定的文件。）"},
+         [], "WinError 2"),
+        # 真跑过再失败：有输出，仍算 agent 违约
+        ({"exit_code": 1, "stderr": "Authentication required", "error_code": "auth"},
+         ["半句正文"], ""),
+        ({"exit_code": 1, "stderr": "普通失败"}, [], ""),
+    ],
+)
+def test_unexecuted_upstream_reason_marks_never_ran(
+    result_kwargs, streamed, expected
+) -> None:
+    from app.agent.listener.daemon import unexecuted_upstream_reason
+    from app.agent.listener.runner import RunResult
+
+    reason = unexecuted_upstream_reason(
+        RunResult(stdout="", duration_s=0.1, **result_kwargs), streamed
+    )
+    if expected:
+        assert expected in reason
+    else:
+        assert reason == ""
+
+
+def test_unexecuted_upstream_reason_ignores_auth_with_token_usage() -> None:
+    """认证失败但已有 token：真跑过（跑到一半 401），不能当「没跑」。"""
+    from app.agent.listener.daemon import unexecuted_upstream_reason
+    from app.agent.listener.runner import RunResult
+    from app.agent.listener.usage import TokenUsage
+
+    result = RunResult(
+        exit_code=1, stdout="", stderr="Authentication required", duration_s=0.1,
+        error_code="auth", token_usage=TokenUsage(input=12, measured=True),
+    )
+
+    assert unexecuted_upstream_reason(result, []) == ""
+
+
+async def test_auth_failure_without_output_reports_unexecuted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """上游 auth 失败、零 token、无流式输出：不带 run_id 收尾，本轮不算尝试。"""
+    from app.agent.listener.runner import RunResult
+
+    captured: dict = {}
+    outcome, client = await _run_acp_turn(
+        tmp_path, monkeypatch, text="", wake_args=None,
+        batch_fact={},
+        run_result=RunResult(
+            exit_code=127, stdout="", stderr="Authentication required",
+            duration_s=0.2, error_code="auth",
+        ),
+        capture_done=captured,
+    )
+
+    assert outcome.outcome == "blocked"
+    assert "run_id" not in captured
+    assert captured["attempt_executed"] is False
+    assert "Authentication required" in captured["summary"]
+    assert "本轮未执行" in captured["summary"]
+    assert "error" in client.kinds()
+
+
+async def test_missing_command_reports_unexecuted(tmp_path: Path, monkeypatch) -> None:
+    from app.agent.listener.runner import RunResult
+
+    captured: dict = {}
+    outcome, _ = await _run_acp_turn(
+        tmp_path, monkeypatch, text="", wake_args=None,
+        batch_fact={},
+        run_result=RunResult(
+            exit_code=127, stdout="",
+            stderr="命令不存在：claude（[WinError 2] 系统找不到指定的文件。）",
+            duration_s=0.0,
+        ),
+        capture_done=captured,
+    )
+
+    assert outcome.outcome == "blocked"
+    assert "run_id" not in captured and captured["attempt_executed"] is False
+    assert "WinError 2" in captured["summary"]
+
+
+async def test_run_without_receipts_still_finishes_attempt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """回归：跑了但没交回执仍带 run_id 收尾（服务端据此扣尝试额度）。"""
+    outcome, _ = await _run_acp_turn(
+        tmp_path, monkeypatch, text="跑过了",
+        wake_args={"outcome": "noop"},
+        batch_fact={"run_closed": False, "pending_event_ids": ["evt-1"]},
+    )
+
+    # `finish` 里已断言 run_id == 49；这里再确认非「未执行」收尾
+    assert outcome.outcome == "partial"
 
 
 async def test_run_session_silences_declared_noop_without_text(

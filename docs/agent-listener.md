@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-11-26
+updated: 2026-11-30
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -649,6 +649,11 @@ claude-agent-acp --version   # 能打印版本号就算装好
 `传输：走 ACP（…）` 或 `传输：降级 cli（未安装 ACP adapter：…）`。
 `--with-acp` 是唯一的例外——显式要 ACP 就该失败，否则用户以为 ACP 生效了。
 adapter 的版本与升级由接入方自负，平台不代管也不自动升级。
+
+**认证失败不降级 cli**（item 318）：`ACP_FALLBACK_ERROR_CODES` 只留 `crash`/`protocol`。
+adapter 与 CLI 共用同一份凭据与上游，认证被拒时降级只是把同一个 7 秒错误再演一遍；这类
+故障按「本轮根本没跑」上报（`attempt_executed=false`），wake 回队列且不消耗尝试额度。
+两条语义的完整口径见 [唤醒流转 §1.10](./agent-wake-flow.md#110-上游故障--agent-违约item-318)。
 
 **谁是谁**：ACP 把宿主叫 client。这里 client＝listener 进程（起 adapter 子进程、发
 `session/prompt`、收 `session/update`、答权限请求）；agent＝接入方装的 adapter；

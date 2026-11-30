@@ -36,6 +36,7 @@ from app.shared.events.application.wake import (
     ReapOrphanWakes,
     ReapStaleClaims,
     ReapTimeouts,
+    RequeueUnexecutedWake,
 )
 from app.shared.events.application.wake_signal import wait_wake_queued
 from app.shared.events.domain.budget import (
@@ -105,6 +106,9 @@ class WakeDoneBody(BaseModel):
     run_id: int | None = Field(None, gt=0)
     event_results: list[EventReceipt] | None = None
     finish_attempt: bool = False
+    #: `False` = 本轮**根本没跑**（上游认证失败 / CLI 不存在）：服务端记真实失败原因、
+    #: 唤醒按租约回队列、`attempts` 回退——上游故障不能算成 agent 违约（item 318）。
+    attempt_executed: bool = True
     session_id: str
     outcome: WakeOutcome | None = None
     summary: str = Field("", max_length=2000)
@@ -651,6 +655,16 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
             current = await store.get_run_by_session(body.session_id)
             if current is None or current.id != body.expected_run_id:
                 raise Conflict("唤醒已经重新认领", code="wake.run_replaced")
+        if not body.attempt_executed:
+            # 本轮根本没跑：关账记真实原因，唤醒回队列且不消耗尝试额度。
+            # 这种收尾不能带 run_id——带了就是「跑过并交回执」，与语义冲突。
+            if body.run_id is not None:
+                raise InvalidArgument("未执行的一轮不能提交运行编号 run_id")
+            fact = await RequeueUnexecutedWake(store).execute(
+                session_id=body.session_id,
+                reason=body.summary[:200] or "上游未执行，本轮回队列",
+            )
+            return api_ok(fact)
         if wake and wake.item_receipts:
             if body.run_id is None:
                 raise InvalidArgument("批次回执须带 Prompt 中的运行编号 run_id")
@@ -659,8 +673,11 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
             )
             if missing:
                 if body.finish_attempt:
+                    # 优先用 listener 报上来的原始原因（如 CLI 崩溃的 stderr 尾巴），
+                    # 让人一眼看出这轮为什么没交回执；listener 没给才用兜底文案。
                     await FailWake(store).execute(
-                        wake_id=wake.id, run_id=body.run_id, reason="缺少逐事件回执",
+                        wake_id=wake.id, run_id=body.run_id,
+                        reason=body.summary[:200] or "缺少逐事件回执",
                         usage=body.to_usage(), unmeasured_charge=settings.budget_unmeasured_run_tokens,
                     )
                 return api_ok({"run_closed": False, "pending_event_ids": missing,
