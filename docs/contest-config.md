@@ -27,7 +27,7 @@ code_anchor: [backend/app/competition]
 
 | 参数 | 字段 | 默认 | 取值范围 / 说明 |
 |---|---|---|---|
-| 赛期类型 | `duration` | `season_90` | sprint_30(1月) / season_90(3月) / half_180(6月) / annual_365(1年) |
+| 赛期类型 | `duration` | `season_90` | week_7(7天) / sprint_30(1月) / season_90(3月) / half_180(6月) / annual_365(1年)，无单日赛 |
 | 开赛日期 | `start_date` | 管理员填 | 同一天开赛才可比 |
 | 结束日期 | `end_date` | start + duration | 自动算，可提前截止 |
 | 报名费 | `entry_fee` | 10000 | 从个人资金扣，进奖金池 |

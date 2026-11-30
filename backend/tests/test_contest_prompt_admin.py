@@ -1,7 +1,7 @@
 """比赛提示词可编辑 + 按赛期时长的预设模板（item 358-A）。
 
 盯三条不可退让的规则：
-1. 预设模板按固定顺序（1d→1w→1m→1q）原样下发，key 是前端的选择标识；
+1. 预设模板按固定顺序（1w→1m→1q）原样下发，key 是前端的选择标识；
 2. 提示词只在**未开赛**可改；保存即版本 +1，空文本 422；
 3. 建赛传了 `prompt_text` 就落原文、不被模板覆盖；不传时与旧渲染结果逐字一致。
 
@@ -114,11 +114,10 @@ class FakeRepo:
 # ---------------------------------------------------------------- 预设模板
 
 
-async def test_presets_are_ordered_1d_1w_1m_1q() -> None:
-    assert list(CONTEST_PROMPT_PRESETS) == ["1d", "1w", "1m", "1q"]
-    assert [item["key"] for item in preset_list()] == ["1d", "1w", "1m", "1q"]
+async def test_presets_are_ordered_1w_1m_1q() -> None:
+    assert list(CONTEST_PROMPT_PRESETS) == ["1w", "1m", "1q"]
+    assert [item["key"] for item in preset_list()] == ["1w", "1m", "1q"]
     assert [item["name"] for item in preset_list()] == [
-        "单日赛",
         "一周周赛",
         "月度赛",
         "季度赛",
@@ -432,13 +431,13 @@ async def _cleanup(contest_id: int) -> None:
         )
 
 
-async def test_presets_endpoint_returns_four_in_order(api_client, admin_auth) -> None:
+async def test_presets_endpoint_returns_three_in_order(api_client, admin_auth) -> None:
     resp = await api_client.get(
         "/api/v1/admin/contests/prompt-presets", headers=_headers()
     )
     assert resp.status_code == 200, resp.text
     data = resp.json()["data"]
-    assert [item["key"] for item in data] == ["1d", "1w", "1m", "1q"]
+    assert [item["key"] for item in data] == ["1w", "1m", "1q"]
     assert all(item["name"] and item["text"] for item in data)
 
 
@@ -545,6 +544,27 @@ async def test_create_with_prompt_text_is_not_overwritten(api_client, admin_auth
         assert prompt.json()["data"]["prompt_version"] == CONTEST_PROMPT_VERSION
     finally:
         await _cleanup(contest_id)
+
+
+async def test_create_week_7_contest_is_accepted(api_client, admin_auth) -> None:
+    """item 367：后台可选 7 天周赛，后端按 duration 推导 end_date = start + 7 天。"""
+    start = TODAY + timedelta(days=2)
+    resp = await api_client.post(
+        "/api/v1/admin/contests",
+        json={
+            "name": "7 天周赛",
+            "start_date": start.isoformat(),
+            "duration": "week_7",
+        },
+        headers=_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    try:
+        assert data["duration"] == "week_7"
+        assert data["end_date"] == (start + timedelta(days=7)).isoformat()
+    finally:
+        await _cleanup(data["id"])
 
 
 @pytest.mark.parametrize("blank", ["", "   \n\t"])

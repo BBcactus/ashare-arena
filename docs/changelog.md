@@ -23,6 +23,21 @@ code_anchor: []
 - 验证（真实退出码，一次性库 `ashare_arena_item361_test`，未写 `ashare_arena_uuid_v1`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests/ -q` → `4134 passed, 46 skipped` EXIT=0。
 - 未做：闸门只拦开仓，不拦卖单/撤单（按现有风控惯例：平仓与撤单永远放行）。若缺口 1 后续要求「报名期连撤单也禁」，需要另加判据并单独回归。
 
+### ✅ 已落地：去掉单日赛预设，增加 7 天周赛（item 367，2026-11-30 报）
+
+- 背景：owner 明确不要单日赛；周赛（7 天）要在管理页能选。原预设只有 `1d/1w/1m/1q`，且 `1w` 正文开头还沿用「五个交易日」的旧口吻，赛期类型也没有 7 天档。
+- 做了什么：
+  - `backend/app/competition/domain/contest_prompt.py`：`CONTEST_PROMPT_PRESETS` 删掉 `1d`（单日闪电赛），保留 `1w/1m/1q` 且顺序仍为展示顺序；`1w` 正文开头改成「一周五个交易日」，全文复查无「单日赛 / 今天 / 过夜」等单日文案残留。
+  - `backend/app/competition/domain/models.py`：`Duration` 新增 `WEEK_7 = "week_7"`，`DURATION_DAYS` 映射 7 天。后端对日期跨度本来无额外校验（只有 `end_date >= start_date`），因此 7 天天然合法，`end_date = start_date + 7 天` 由用例推导。
+  - 前端：`competition-types.ts` / `labels.ts` 的 `ContestDuration` 补 `week_7`（标签「7 天周赛」），`contest-info.tsx` 展示文案「周赛 7 天」，`AdminContestsPage.tsx` 建赛弹窗赛期选项在 30/90/180/365 前加「7 天」，`admin-contest-prompts.ts` 的推荐预设补 `week_7 → 1w`（否则 `Record<ContestDuration, string>` 漏键）。
+- 为什么这么定：
+  - **加枚举档而不是放开任意天数**：`duration` 是 DB 文本枚举（`week_7/sprint_30/season_90/half_180/annual_365`），管理页按档选，`end_date` 继续由后端从档位推导，避免前端自填结束日出现「7 天档配 30 天跨度」的错配。
+  - **预设 key 保留 `1w/1m/1q`**：它只是前端选择标识，已建赛事的 `prompt_text` 是建赛时快照，删 `1d` 不影响历史场次。
+- 验证（真跑）：
+  - `pytest tests/ -q -k contest` → 70 passed, 14 skipped（本机 `DATABASE_URL` 密码认证失败，真库用例按既有约定 skip），EXIT=0；新增单测 `test_create_week_contest_spans_seven_days`（`Duration.WEEK_7` → `end_date = start + 7`）与真库 HTTP 用例 `test_create_week_7_contest_is_accepted`（POST `duration=week_7` 200 且跨度 7 天，本机被 skip）。
+  - `ruff check app tests scripts` → All checks passed，EXIT=0；`python scripts/check_docs.py` → 0 error 0 warning，EXIT=0。
+- 契约同步：`docs/api-reference.md`（presets 改为 `1w,1m,1q`）、`docs/glossary.md` / `docs/contest-config.md` / `docs/data-model.md` / `docs/agent-cycle-and-arena.md` 的赛期枚举补 `week_7`。
+
 ### ✅ 已落地：开赛时提示词为空必须拒绝（item 365，2026-11-30 报）
 
 - 背景：item 358-A 让比赛提示词可编辑（PR #199），但 `applying→running` 没有「空提示词禁开赛」的硬校验——一旦有路径落进空白正文，开赛下发出去的 `prompt` 就是空串，agent 拿不到比赛规则，等于没有赛制。

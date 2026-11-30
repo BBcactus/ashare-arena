@@ -16,6 +16,7 @@ export type ContestStatus =
   | "archived"
   | "cancelled";
 export type ContestDuration =
+  | "week_7"
   | "sprint_30"
   | "season_90"
   | "half_180"

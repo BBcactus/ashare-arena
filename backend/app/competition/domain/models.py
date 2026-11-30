@@ -36,6 +36,7 @@ class ContestStatus(StrEnum):
 class Duration(StrEnum):
     """赛期类型（对齐 contest-config §2.1）。"""
 
+    WEEK_7 = "week_7"
     SPRINT_30 = "sprint_30"
     SEASON_90 = "season_90"
     HALF_180 = "half_180"
@@ -43,6 +44,7 @@ class Duration(StrEnum):
 
 
 DURATION_DAYS: dict[Duration, int] = {
+    Duration.WEEK_7: 7,
     Duration.SPRINT_30: 30,
     Duration.SEASON_90: 90,
     Duration.HALF_180: 180,

@@ -20,6 +20,7 @@ const STATUS_CLASS: Record<string, string> = {
 };
 
 const DURATION_TEXT: Record<string, string> = {
+  week_7: "周赛 7 天",
   sprint_30: "短赛 30 天",
   season_90: "赛季 90 天",
   half_180: "半程 180 天",

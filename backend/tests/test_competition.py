@@ -36,6 +36,7 @@ from app.competition.domain.contest_prompt import CONTEST_PROMPT_VERSION
 from app.competition.domain.models import (
     CONTEST_ANNOUNCED_EVENT,
     DEFAULT_PARAMS,
+    DURATION_DAYS,
     AgentRecord,
     Contest,
     ContestEntry,
@@ -320,6 +321,16 @@ async def test_create_contest_derives_end_date_and_merges_params() -> None:
     assert payload["params"]["max_position_pct"] == 0.35
     assert payload["params"]["bust_threshold"] == DEFAULT_PARAMS["bust_threshold"]
     assert repo.commits == 1
+
+
+async def test_create_week_contest_spans_seven_days() -> None:
+    """item 367：7 天周赛是合法赛期，end_date 由 duration 推导。"""
+    repo = FakeContestRepo()
+    payload = await _make_contest(repo, duration=Duration.WEEK_7)
+
+    assert payload["duration"] == "week_7"
+    assert payload["end_date"] == (_today_cn() + timedelta(days=7)).isoformat()
+    assert DURATION_DAYS[Duration.WEEK_7] == 7
 
 
 async def test_create_contest_rejects_bad_prize_split() -> None:

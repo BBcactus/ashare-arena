@@ -142,7 +142,7 @@ async def admin_create_contest(body: ContestBody, request: Request, admin: Admin
 
 @router.get("/contests/prompt-presets")
 async def admin_list_prompt_presets(admin: AdminDep):
-    """按赛期时长的预设模板（1d/1w/1m/1q，顺序固定）。
+    """按赛期时长的预设模板（1w/1m/1q，顺序固定，无单日赛）。
 
     必须声明在 `/contests/{contest_id}` 之前：动态段是 int，先匹配到它会 422。
     """

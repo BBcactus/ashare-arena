@@ -528,7 +528,7 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | POST | `/admin/contests` | 建赛 `{name,start_date,duration,end_date?,entry_fee?,eligibility?,initial_capital?,prize_split?,params?,prompt_text?}`（审计 `admin.contest.create`）。传 `prompt_text` 就落原文、**不再用模板渲染**；不传则按模板生成第 1 版；空白 422 `contest.prompt_empty` |
 | GET | `/admin/contests/{id}` | 赛事详情 |
 | PATCH | `/admin/contests/{id}` | 改赛：名称/结束日期/`params` 六项赛制条件开赛后仍可改；报名费/初始资金/资格/奖金分配仅报名期可改（已有报名锁费用）；`prompt_text` 仅未开赛可改（改则版本 +1，已开赛 409 `contest.prompt_locked`）；审计 `admin.contest.update` |
-| GET | `/admin/contests/prompt-presets` | 按赛期时长的预设提示词模板 `[{key,name,text}]`，顺序固定 `1d,1w,1m,1q`（单日闪电赛/一周周赛/月度赛/季度赛），供建赛页一键填入 |
+| GET | `/admin/contests/prompt-presets` | 按赛期时长的预设提示词模板 `[{key,name,text}]`，顺序固定 `1w,1m,1q`（一周周赛/月度赛/季度赛，无单日赛），供建赛页一键填入 |
 | GET | `/admin/contests/{id}/prompt` | 本场提示词编辑页首屏 `{prompt_text,prompt_version,status,editable}`；`editable` 只看是否未开赛（草稿/发布/报名中） |
 | PUT | `/admin/contests/{id}/prompt` | 改本场提示词 `{prompt_text}`：仅未开赛可改（运行中/结算中 409 `contest.prompt_locked`「已开赛不可改」，已结束/已取消 409）；空或纯空白 422 `contest.prompt_empty`；保存即 `prompt_version = 旧版本 + 1`（老场次从 1 起），落原文；审计 `admin.contest.prompt_update`（detail 带 `prompt_version/previous_version/chars`）。不改已下发事件，只影响下一次下发/唤醒装配 |
 | GET | `/admin/contests/{id}/entries` | 报名名单（含 `pending/active/rejected/...`） |
