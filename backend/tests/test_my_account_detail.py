@@ -36,6 +36,9 @@ class FakeRepo:
         self.positions: dict[int, list[Position]] = {}
         self.bindings: dict[int, list[AccountBinding]] = {}
         self.activity: dict[int, dict[str, int]] = {}
+        # D2：playbook_id → key；agent_id → 主打法 key（缺省 = 没配 / 已删）
+        self.playbook_keys: dict[int, str] = {}
+        self.agent_playbooks: dict[int, str] = {}
 
     async def get_account(self, account_id: int, *, for_update: bool = False):
         return self.accounts.get(account_id)
@@ -69,6 +72,12 @@ class FakeRepo:
             account_id,
             {"orders": 0, "trades": 0, "ledger": 0, "positions": 0, "total": 0},
         )
+
+    async def playbook_key_by_id(self, playbook_id: int) -> str | None:
+        return self.playbook_keys.get(playbook_id)
+
+    async def agent_playbook_key(self, agent_id: int) -> str | None:
+        return self.agent_playbooks.get(agent_id)
 
 
 class FakeMarket:
@@ -138,6 +147,7 @@ def _account(
     principal_id: int = 1,
     archived_at: datetime | None = None,
     cash: str = "90000.00",
+    playbook_id: int | None = None,
 ) -> Account:
     return Account(
         id=account_id,
@@ -147,6 +157,7 @@ def _account(
         cash=Decimal(cash),
         withdrawable_cash=Decimal(cash),
         archived_at=archived_at,
+        playbook_id=playbook_id,
     )
 
 
@@ -345,6 +356,103 @@ async def test_agent_accounts_market_value_uses_position_qty_total(monkeypatch) 
     )
 
     assert payload["data"]["items"][0]["market_value"] == 1000.0
+
+
+# ------------------------------------------------------------------ 生效打法字段
+
+
+def _playbook_repo(
+    *,
+    playbook_id: int | None = None,
+    account_key: str | None = None,
+    agent_key: str | None = None,
+) -> FakeRepo:
+    """绑定 agent 7 的账户：可分别配「账户自设」与「agent 主打法」。"""
+    repo = FakeRepo()
+    repo.accounts[1] = _account(playbook_id=playbook_id)
+    repo.bindings[1] = [
+        AccountBinding(id=3, agent_id=7, account_id=1, is_default=True)
+    ]
+    if playbook_id is not None and account_key is not None:
+        repo.playbook_keys[playbook_id] = account_key
+    if agent_key is not None:
+        repo.agent_playbooks[7] = agent_key
+    return repo
+
+
+async def _detail(repo: FakeRepo, monkeypatch: pytest.MonkeyPatch) -> dict:
+    _allow(monkeypatch, {1})
+    payload = await my_account_detail(
+        _user(1), _request(FakeContainer(repo, FakeMarket())), 1
+    )
+    return payload["data"]
+
+
+@pytest.mark.asyncio
+async def test_detail_exposes_account_playbook(monkeypatch) -> None:
+    """账户自设打法 → key 为该打法，source=account（agent 打法不参与）。"""
+    repo = _playbook_repo(playbook_id=8, account_key="jieli", agent_key="daban")
+
+    data = await _detail(repo, monkeypatch)
+
+    assert data["playbook_id"] == 8
+    assert data["playbook_key"] == "jieli"
+    assert data["playbook_source"] == "account"
+
+
+@pytest.mark.asyncio
+async def test_detail_falls_back_to_agent_playbook(monkeypatch) -> None:
+    """账户没设、agent 有主打法 → key 为 agent 打法，source=agent_fallback。"""
+    repo = _playbook_repo(agent_key="daban")
+
+    data = await _detail(repo, monkeypatch)
+
+    assert data["playbook_id"] is None
+    assert data["playbook_key"] == "daban"
+    assert data["playbook_source"] == "agent_fallback"
+
+
+@pytest.mark.asyncio
+async def test_detail_has_no_playbook_when_neither_set(monkeypatch) -> None:
+    """账户与 agent 都没有主打法 → 三者均为 null（不是「跟随 agent」）。"""
+    repo = _playbook_repo()
+
+    data = await _detail(repo, monkeypatch)
+
+    assert data["playbook_id"] is None
+    assert data["playbook_key"] is None
+    assert data["playbook_source"] is None
+
+
+@pytest.mark.asyncio
+async def test_detail_keeps_dangling_playbook_clean(monkeypatch) -> None:
+    """账户打法被删（悬空 id）→ key=null、source 仍是 account，读路径不抛错。"""
+    repo = _playbook_repo(playbook_id=999, agent_key="daban")
+
+    data = await _detail(repo, monkeypatch)
+
+    assert data["playbook_id"] == 999
+    assert data["playbook_key"] is None
+    assert data["playbook_source"] == "account"
+
+
+@pytest.mark.asyncio
+async def test_accounts_list_exposes_effective_playbook(monkeypatch) -> None:
+    """列表逐户给出生效打法：账户自设的报 account，未设的回退 agent 主打法。"""
+    repo = _playbook_repo(agent_key="daban")
+    repo.accounts[2] = _account(account_id=2, playbook_id=9)
+    repo.playbook_keys[9] = "jieli"
+    _allow(monkeypatch, {1})
+
+    payload = await binding_routes.my_accounts(
+        _user(1), _request(FakeContainer(repo, FakeMarket())), include_archived=False
+    )
+
+    items = {item["account_id"]: item for item in payload["data"]["items"]}
+    assert items[1]["playbook_key"] == "daban"
+    assert items[1]["playbook_source"] == "agent_fallback"
+    assert items[2]["playbook_key"] == "jieli"
+    assert items[2]["playbook_source"] == "account"
 
 
 # --------------------------------------------------------------------------- 真库计数
