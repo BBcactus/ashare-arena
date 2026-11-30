@@ -22,6 +22,7 @@ from app.shared.events.domain.capital_changed import (
 )
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.time import now_cn, now_utc, trade_date_of
+from app.trading.application.contest_gate import ensure_contest_topup_allowed
 from app.trading.domain.account_rules import AccountRules, build_account_rules
 from app.trading.domain.capital import (
     DEFAULT_USER_CAPITAL,
@@ -118,11 +119,16 @@ class AllocateCapital:
         check_account_limit: bool = False,
         rules: AccountRules | None = None,
         capital_kind: str = "allocate",
+        initial_funding: bool = False,
     ) -> tuple[CapitalTransferRecord, Account]:
         """池 → 账户。`principal_id` 是用户本金 principal。
 
         `rules` 只在显式传时写入（item 275 S3）：分配不覆盖账户已有规则——
         否则管理员 PATCH 放开板块后，下一次追加本金会把它重置回建户快照。
+
+        `initial_funding` 只给比赛报名建户的首次注资用（`_fund_contest_account`）：
+        比赛账户在赛期内禁止追加本金（item 374），其余调用方不得传 True——API 层
+        不暴露这个参数，传错的入口等于自己绕开同一起跑线规则。
         """
         value = _amount(amount)
 
@@ -146,6 +152,11 @@ class AllocateCapital:
             raise NotFound("账户不存在", code="account.not_found")
         if account.archived:
             raise Conflict("账户已归档，不能分配本金", code="account.archived")
+        if not initial_funding:
+            # 比赛账户的钱只有报名那一次（owner 口径：赛中不能加钱翻本）
+            await ensure_contest_topup_allowed(
+                self.repo, account, today=trade_date_of(now_cn())
+            )
         if check_account_limit:
             await _assert_account_quota(self.repo, principal_id)
         if pool.available_capital < value:

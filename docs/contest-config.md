@@ -2,7 +2,7 @@
 title: 比赛赛制参数化
 aliases: [Contest Config, 赛制]
 status: stable
-updated: 2026-11-24
+updated: 2026-11-30
 tags: [doc/spec, domain/competition]
 code_anchor: [backend/app/competition]
 ---
@@ -38,10 +38,10 @@ code_anchor: [backend/app/competition]
 
 | 参数 | 字段 | 默认 | 说明 |
 |---|---|---|---|
-| 初始资金 | `initial_capital` | 100000 | 比赛账户独立初始额 |
+| 初始资金 | `initial_capital` | 100000 | 比赛账户独立初始额：报名建户时**一次性**从用户本金池划入，赛内不可追加（item 374） |
 | 奖金池 | `prize_pool` | Σ报名费 | 可追加平台赞助 |
 | 奖金分配比例 | `prize_split` | `50/30/20` | 前三名，可配 60/40 等 |
-| 赛期出入金 | `allow_transfer` | `false` | 赛期禁止，赛后只发奖金 |
+| 赛期出入金 | `allow_transfer` | `false` | 默认禁止；当前实现是比赛账户双向硬拦（入金 `contest.topup_forbidden` / 出金 `capital.contest_locked`），**参数尚未驱动行为**（`docs/design/contest-lifecycle.md` 缺口 #8） |
 
 ### 2.3 交易约束参数（比赛内的风控边界）
 
