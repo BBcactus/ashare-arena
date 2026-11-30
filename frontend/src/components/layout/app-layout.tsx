@@ -7,7 +7,6 @@ import {
   Star,
   Trophy,
   User,
-  ClipboardCheck,
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -20,8 +19,6 @@ import { MobileTabBar } from "@/components/layout/mobile-tab-bar";
 import { NotificationBell } from "@/components/layout/notification-bell";
 import { UserMenu } from "@/components/layout/user-menu";
 import { cn } from "@/lib/utils";
-import { useConfigRequests } from "@/lib/config-request-queries";
-import { pendingRequestCount } from "@/lib/config-request-utils";
 
 export const NAV_ITEMS = [
   { to: "/market", label: "行情", icon: LineChart },
@@ -59,8 +56,6 @@ interface NavLinksProps {
 }
 
 function NavLinks({ pathname, collapsed = false, onNavigate }: NavLinksProps) {
-  const pendingRequests = useConfigRequests("pending");
-  const pendingCount = pendingRequestCount(pendingRequests.data?.items ?? []);
   const isActive = (to: string) =>
     pathname === to || pathname.startsWith(`${to}/`);
 
@@ -86,24 +81,6 @@ function NavLinks({ pathname, collapsed = false, onNavigate }: NavLinksProps) {
           </Button>
         );
       })}
-      <Button
-        asChild
-        variant={isActive("/me/config-requests") ? "secondary" : "ghost"}
-        className={cn(
-          "h-10 justify-start gap-3 px-3",
-          collapsed && "w-10 justify-center px-0"
-        )}
-        title={collapsed ? "审批" : undefined}
-      >
-        <Link to="/me/config-requests" onClick={onNavigate}>
-          <span className="relative">
-            <ClipboardCheck />
-            {!collapsed && pendingCount > 0 ? <span className="absolute -right-3 -top-2 min-w-4 rounded-full bg-destructive px-1 text-center text-[10px] leading-4 text-destructive-foreground">{pendingCount}</span> : null}
-          </span>
-          {!collapsed && <span className="truncate">审批</span>}
-          {collapsed && pendingCount > 0 ? <span className="sr-only">{pendingCount} 条待审批</span> : null}
-        </Link>
-      </Button>
     </nav>
   );
 }
