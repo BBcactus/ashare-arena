@@ -169,13 +169,30 @@ class UpdateAgentSubscription:
         return await self._save(current, policy, by)
 
     async def update_daily_limit(self, agent_id: UUID, limit: int, *, by: str) -> dict[str, Any]:
-        change = _validate_budget({"max_wakes_per_day": limit})
+        return await self.update_budget(agent_id, {"max_wakes_per_day": limit}, by=by)
+
+    async def update_budget(
+        self, agent_id: UUID, changes: dict[str, Any], *, by: str
+    ) -> dict[str, Any]:
+        """只动传进来的预算键，其余（含不认识的键）原样保留。
+
+        `None` 表示**删掉这一项**、回落到平台默认，而不是「改成 0」——0 不是合法值
+        （`max_wakes_per_day=0` 与「不唤醒」混起来就分不清是禁用还是没配）。
+        没有策略行时按 `REQUIRED_SUBSCRIPTIONS` 建行，与 `update_daily_limit` 同口径。
+        """
+        validated = _validate_budget(
+            {key: value for key, value in changes.items() if value is not None}
+        )
+        cleared = [key for key, value in changes.items() if value is None]
         current = await self._load(agent_id)
         if current is None:
             return await self.execute(
-                agent_id=agent_id, on=REQUIRED_SUBSCRIPTIONS, budget=change, partial=True, by=by,
+                agent_id=agent_id, on=REQUIRED_SUBSCRIPTIONS, budget=validated, partial=True, by=by,
             )
-        return await self._save(current, replace(current, budget={**current.budget, **change}), by)
+        budget = {**current.budget, **validated}
+        for key in cleared:
+            budget.pop(key, None)
+        return await self._save(current, replace(current, budget=budget), by)
 
     async def _save(
         self, current: WakePolicyRecord | None, policy: WakePolicyRecord, by: str,

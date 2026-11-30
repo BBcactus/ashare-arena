@@ -11,6 +11,8 @@ import {
 import { useEffect, useState } from "react";
 
 import { AgentConnectCard } from "@/components/agents/agent-connect-card";
+import { AgentWakeBudget } from "@/components/agents/agent-wake-budget";
+import { AgentWebAccess } from "@/components/agents/agent-web-access";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -70,7 +72,7 @@ export function AgentSettingsSheet({
             {agent.name} · 设置
           </SheetTitle>
           <SheetDescription className="sr-only">
-            启停用、自动执行、每日自主额度、改名字与角色、接入与危险操作
+            启停用、自动执行、每日自主额度、运行预算、web 访问、改名字与角色、接入与危险操作
           </SheetDescription>
         </SheetHeader>
 
@@ -94,9 +96,12 @@ export function AgentSettingsSheet({
               <AutoexecToggle agent={agent} />
               <HeldQuotaField agent={agent} />
               <AcpReuseToggle agent={agent} />
+              <AgentWebAccess allowWeb={agent.allow_web} />
               <p className="text-xs text-muted-foreground">仓位、止损和允许使用的打法，按股票账户分别配置。</p>
             </CardContent>
           </Card>
+
+          <AgentWakeBudget agentId={agent.agent_id} />
 
           <AgentConnectCard
             agentId={agent.agent_id}

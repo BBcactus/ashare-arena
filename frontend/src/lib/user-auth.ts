@@ -170,7 +170,14 @@ export function fetchAgentDeletePreview(agentId: AgentId) {
 }
 
 /** 详情：基础信息 + 在线状态 + 历史摘要（完整时间线走 `fetchAgentHistory`）。 */
-export type MyAgentDetail = MyAgent & { history_summary: AgentHistorySummary };
+export type MyAgentDetail = MyAgent & {
+  history_summary: AgentHistorySummary;
+  /**
+   * 出网总闸（`agent.allow_web`）当前值。**全局配置**，不是 per-agent 能力：
+   * 设置面板只读显示，改它要去管理端配置中心。
+   */
+  allow_web?: boolean;
+};
 
 export function fetchMyAgent(agentId: AgentId) {
   return apiGet<MyAgentDetail>(`/my/agents/${agentId}`);

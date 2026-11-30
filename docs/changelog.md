@@ -42,6 +42,17 @@ code_anchor: []
 - 用例：`frontend/src/lib/chat-turn-status.test.ts` 覆盖未认领、已认领且事件流在动、已认领且静默满 60 秒三态，并锁住旧 ack 不得覆盖已认领事实。
 - 接口缺口：`/chat/active-turn` 目前没有轮次序号字段，所以前端只能显示耗时，不能可靠显示「第 N 轮」；没有从 `session_id` 或 batch 名猜序号。
 - 验证（真实退出码）：`npm run typecheck`、`npm run lint`、`npm run lint:ui`、`npm run build`、`npm test` 均 EXIT=0（231 passed / 0 failed）；`check-wire-names.py` 0 新增，`check_docs.py` 0 error / 0 warning，`arena-verify verify.sh` EXIT=0。Vite 浏览器冒烟正常跳转登录页且控制台 0 错误；无本地登录态，三态可视内容由真实 `StreamingBubble` SSR 用例覆盖。
+### ✅ 已落地：agent 设置抽屉补回「运行预算」+ 新增「主动 web 访问」只读行（2026-11-30）
+
+- 问题（owner 报缺项）：agent 详情页齿轮抽屉里看不到运行预算（每日唤醒上限 / 每日 token 上限 / 静默时段 / 合并窗口），也没有 web 访问状态。**预算是回归**：`48ed504`（#123「agent 详情页只读工具 tab + 设置抽屉精简」，2026-11-28）把 `<AgentSubscriptionPanel>` 整块从抽屉里摘掉（面板组件至今零引用成了孤儿），订阅页只剩 `DailyWakeLimit` 一个「次/天」输入，token 上限与静默时段在详情页任何地方都改不了。**web 访问是从未落地**：全仓 `git log -S` 查不到用户端任何 web 开关，出网闸一直是全局配置。
+- 前端（设置抽屉现有区块，顺序即渲染顺序）：启停用 / 执行设置（改名字与角色、自动执行、每日自主下单、会话复用、**主动 web 访问**、账户级配置移交通知）/ 接入 / 换引擎 / 管理账户绑定 / **运行预算** / 危险操作↓
+- 运行预算（可显示可编辑可保存）：`components/agents/agent-wake-budget.tsx` 四字段与 `wake_policy.budget` 一一对应——`max_wakes_per_day`（次/天，没配时回显服务端 `effective_max_wakes_per_day` 实际生效值）、`max_tokens_per_day`（token/天，留空即回落平台默认）、`quiet_hours`（两个 0–23 整点，清空 = 不限）、`coalesce_ms`（毫秒）。改动 diff 走新纯函数 `lib/agent-budget.ts` 的 `diffBudget`：只提交改过的键，清空发显式 `null` 表示「删键回落默认」而不是改成 0；非法值就地报错并禁用保存。`budget` 里其它键（`cooldown_seconds_by_type` / `market_feed`）由后端原样保留，不动。
+- web 访问（只读，故意不做开关）：`components/agents/agent-web-access.tsx` 显示开/关/未知 + 一句「由管理员在配置中心统一调整」。出网是 `agent.allow_web`（`app/agent/domain/web_gate.py`，全局、默认关）——全局的部署/安全边界而不是角色能力，用户端没有写接口，给个点了不生效的开关比没有更糟。`GET /my/agents/{id}` 新增 `allow_web` 字段（复用 `is_web_allowed`，与 `/agent/me` 同一判定）。
+- 后端：`UpdateAgentSubscription.update_budget(agent_id, changes, by)`（`app/shared/events/application/subscription.py`）做部分更新——只并传了的键、`None` 删除该键、无策略行时按 P0 安全底线建行；`PATCH /my/agents/{id}/subscription/budget` 从只认 `max_wakes_per_day` 放开到四个键（`extra="forbid"`，空体 422 `agent.subscription_invalid`），`update_daily_limit` 改为它的一行委托，旧调用方语义不变。
+- 用例：`backend/tests/test_agent_subscription.py` +4（合并只改传的键且保留未知键 / `None` 删键 / 无策略行建行 / 四组非法值不落库）；`backend/tests/test_web_gate_db.py` +1（`GET /my/agents/{id}` 的 `allow_web` 随全局配置 false/true 变化，配 owner 作用域的 `AsyncClient` 夹具）；前端 `lib/agent-budget.test.ts`（6）、`lib/agent-wake-budget-render.test.ts`（4：回显、没改不发请求、空态不画 0、PATCH 只带 diff 出的键）、`lib/agent-wake-budget-states.test.ts`（2：骨架、ErrorState）、`lib/agent-web-access-render.test.ts`（4：开/关/未知、整行无 `<button|<input|role="switch"`）、`lib/agent-settings-sheet-wiring.test.ts`（2：SSR 整个抽屉断言两块真的挂上了、状态跟 `agent.allow_web` 走——这次回归就是组件没坏但被从抽屉摘掉，单测组件挡不住）。
+- 验证（真实退出码）：`ruff check app tests` → 0；`pytest tests/test_agent_subscription.py tests/test_web_gate_db.py tests/test_subscription_delivery_history.py -q` → **54 passed, EXIT=0**（复用 `backend/.env` 指向的库，未另起一次性库）；前端 `npm ci` / `npm run typecheck` / `npm run lint` / `npm run lint:ui` / `npm run build` / `npm test` → **全部 EXIT=0**，`npm test` **249 passed / 0 failed**（新增 18 条）；`python scripts/check_docs.py` → 0 error 0 warning，EXIT=0；`python -m scripts.check_changelog_monotonic` → EXIT=0。
+- 文档：`docs/api-reference.md` 的 `PATCH .../subscription/budget` 行改写为部分更新口径、`GET /my/agents/{id}` 行补 `allow_web`。
+- 剩余风险：`npm test` 里「保存」断言的是 mutation 层发出的请求（仓库没有 DOM 测试基建，SSR 里点不动输入框），未做浏览器里逐字段点选验证；`quiet_hours` 两个整点相等时后端按「不静默」处理，前端没有额外提示，用户填 `[8, 8]` 会以为静默了其实没有；`allow_web` 只验到接口层（真库用例覆盖 false/true 两种取值），未在跑起来的前端页面里肉眼确认过徽章。
 
 ### ✅ 已落地：行情页指数盘中实时叠加（`/market/indexes` 实时层，2026-11-30）
 

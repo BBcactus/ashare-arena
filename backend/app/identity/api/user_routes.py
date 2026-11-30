@@ -37,6 +37,7 @@ from app.agent.infrastructure.feed_repository import (
 )
 from app.agent.infrastructure.history_repository import SqlAgentHistoryRepository
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
+from app.agent.infrastructure.web_gate import is_web_allowed
 from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, UserDep, require_owner
 from app.identity.application.agents import (
@@ -327,9 +328,13 @@ async def get_my_agent(user: UserDep, agent_id: UUID):
             actor_id=str(agent.id),
             since=combine_cn(trade_date_of(now_cn()), time.min),
         )
+        # 出网总闸是全局配置（`agent.allow_web`，见 agent/domain/web_gate.py），
+        # 不是 per-agent 能力：这里只读来给设置面板显示「开/关由管理员决定」。
+        allow_web = await is_web_allowed(session)
     payload = agent_payload(agent)
     payload.update(presence.get(agent.id, {"online": False, "last_seen_at": None}))
     payload["held_orders_today"] = held_orders_today
+    payload["allow_web"] = allow_web
     payload["history_summary"] = {
         "total": summary.total,
         "latest_at": to_beijing_iso(summary.latest_at) if summary.latest_at is not None else None,
