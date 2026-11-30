@@ -93,6 +93,20 @@ def _validated_prompt(text: str | None) -> str:
     return text
 
 
+def _ensure_prompt_ready_to_start(contest: Contest) -> None:
+    """开赛闸门（item 365）：没有提示词就没有赛制，agent 拿不到规则不能开赛。
+
+    - 本功能上线前建的老场次（`prompt_text` / `prompt_version` 均为 None）会在
+      开赛下发时由 `AnnounceContest` 按模板补绑，等价于「有规则」，放行；
+    - 显式存了空白正文（`""` / 纯空白）的场次拒绝，422 `contest.prompt_empty`，
+      与编辑入口同一错误码与文案。
+    """
+    if contest.prompt_text is None and contest.prompt_version is None:
+        return
+    if contest.prompt_text is None or not contest.prompt_text.strip():
+        raise InvalidArgument("开赛前必须填写比赛提示词", code="contest.prompt_empty")
+
+
 def _ensure_prompt_editable(contest: Contest) -> None:
     """提示词只在未开赛（草稿/发布/报名中）可改；否则 409。"""
     phase = contest.phase(trade_date_of(now_cn()))
@@ -1019,6 +1033,10 @@ class TransitionContest:
             raise Conflict("未到开赛日，不能置为进行中", code="contest.not_started")
         if to is ContestStatus.SETTLING and today <= contest.end_date:
             raise Conflict("未到赛末，不能置为结算中", code="contest.not_ended")
+        if to is ContestStatus.RUNNING:
+            # 开赛即把提示词下发给 agent（AnnounceContest）；空白正文等于没有赛制，
+            # 必须在写状态前拒绝，否则会留下「已开赛但无规则」的中间态。
+            _ensure_prompt_ready_to_start(contest)
 
         contest.status = to
         await self.repo.save_contest(contest)
