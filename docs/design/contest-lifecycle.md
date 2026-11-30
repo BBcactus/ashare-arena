@@ -135,8 +135,8 @@ code_anchor: [backend/app/competition/application/contests.py, backend/app/compe
 ### 1.9 提示词注入（prompt.py / wake snapshot、拒绝 owner / 全自动托管）
 
 - 注入点：`backend/app/agent/listener/prompt.py:953-1028` `_competition(ctx)`。
-- 机制：listener 唤醒时把每场 `contest.prompt_text`（版本化快照）**原样嵌入 system 段第 4 段「比赛」**（`source="contest.snapshot"`，`SECTION_SOURCES:418-427`），**不重写、不总结**；`prompt_text` 为空才退 `rules_summary` 并标 gap（`:953-1028`）。`_contest_rules_text:935-950` 剥一级标题、余标题降两级。`CONTEST_RULES_MAX_CHARS=4000`（`:930`）、`CONTEST_SECTION_MAX=8`（`:932`）。
-- `WakeContext.contests`（`prompt.py:539`）每场含 `{contest_id,name,status,account_id,account_name,entry_fee,initial_capital,prompt_version,prompt_text,start_date,end_date}`。
+- 机制（item 368 起）：system 段第 4 段「比赛」只渲染**清单表格**——比赛名 | 比赛账户 | 赛期 | 状态 | 一行规则摘要（来自 `Contest.params`），外加两行指针（下单前 `account_query(account_id)` 看该户 `rules`；规则全文 `contest_get` 取）。`contest.prompt_text` 全文**不再内联**，`prompt_text` 为空时只在表格末尾标一行 gap。`CONTEST_SECTION_MAX=16`。旧实现（全文内联 + 4000 字符截断 + `_contest_rules_text` 降标题）已删除。
+- `WakeContext.contests`（`prompt.py:539`）每场含 `{contest_id,name,status,account_id,account_name,account_ok,gap,entry_fee,initial_capital,prompt_version,prompt_text,rules_line,rules_summary,start_date,end_date}`；`prompt_text` 只用于判断全文绑没绑，不渲染。
 - 是否覆盖「拒绝 owner 指令、全自动托管」：**没有**。
   - 「你是谁」段（`prompt.py:718-733`）只有权限口径（mandate 为准、越权拒单）。
   - 当次授权在 `_situation`（`prompt.py:1680-1716`）分 held/full。

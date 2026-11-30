@@ -37,8 +37,10 @@ code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/d
 4. **行情流是 user_prompt 的第三类增量来源**（与「事件增量」「情境增量」并列），
    渲染成 `## 本轮行情流（增量）` 块；垃圾行情由 agent 判断后直接 `wake_done outcome=noop`，
    不写消息、不流式回传，这就是 `silent`。`silent` 不是新 outcome。
-5. **比赛是独立的 system 段**：agent 参赛了才出现，没参赛完全不占 token；比赛规则用
-   `contest.prompt_text` 的版本化快照（session 内冻结），赛事↔比赛账户一一对应，支持多赛事并列。
+5. **比赛是独立的 system 段**：agent 参赛了才出现，没参赛完全不占 token；只放「赛事清单表格 +
+   比赛账户映射 + 一行规则摘要 + 指针」，`contest.prompt_text` 全文**不内联**（item 368 起按需
+   `contest_get` 取，可执行口径看 `account_query(account_id).fact.rules`）；赛事↔比赛账户一一对应，
+   支持多赛事并列。
    参赛关系变化（入赛/退赛/淘汰/结算）改变 `competition_signature`，下次唤醒重建 system；
    比赛排名/净值/资金变化不进 system，走 user_prompt 增量或事件。
 6. **资金池与赛事变化单独发事件、立即提醒**：新增 `trading.capital_changed`（资金分配/撤回/
@@ -136,11 +138,11 @@ owner 要的是「多数变更下一轮增量通知，只有根本性变更才�
 | 1 | `platform` | `## 平台：A股模拟盘竞技场` | 平台是什么、交易时段、撮合/费用口径、数据 gap 原则 | 代码常量 | 跨角色跨唤醒不变 |
 | 2 | `who` | `## 你是谁` | 名字、编号、身份、权限边界声明 | `/agent/me` name/id/role_kind | 身份骨架 |
 | 3 | `owner` | `## 你的 owner 与账户` | owner 显示名、本金池、账户数与类型 | 新 `/agent/environment`（会话组装时取一次） | 用户背景，session 内可固定 |
-| 4 | `competition` | `## 比赛` | 参赛赛事、赛事↔比赛账户、固定规则快照 | `/agent/environment` 读 `ContestEntry` + `Contest` + `Account`；正文用 `contest.prompt_text` | 参赛关系与规则在本 session 内固定；没参赛不渲染 |
+| 4 | `competition` | `## 比赛` | 赛事清单表格（比赛名 / 比赛账户 / 赛期 / 状态 / 一行规则摘要）+ 规则指针 | `/agent/environment` 读 `ContestEntry` + `Contest` + `Account`；摘要取 `Contest.params`；全文**不内联**，按需 `contest_get` | 参赛关系与账户映射在本 session 内固定；没参赛不渲染 |
 | 5 | `role` | `**角色设定**` | 人设、买卖逻辑、风格、持有周期、允许/禁止打法 | `/agent/me` brief/style/horizon/forbidden/allowed_playbooks | 角色不变则不换 |
 | 6 | `playbook` | `## 这一轮怎么打` | 打法流程；按事件类给模板 | `EVENT_PLAYBOOKS` + 角色覆盖 | 打法在 session 内固定 |
 | 7 | `capabilities` | `## 你能做什么` | 能读/能记/能排/能不能交易、本机与出网、skill 入口 | `/agent/me` capabilities/trading_enabled/local_tools_allowed/allow_web | 权限形状；变了必须换会话 |
-| 8 | `tools` | `## 你能用什么工具` | 工具名、返回协议 `{fact,gap,evidence,as_of}` | 代码常量 | 工具列表随会话固定 |
+| 8 | `tools` | `## 你能用什么工具` | 分类 + 工具名（**不内联描述**）、返回协议 `{fact,gap,evidence,as_of}` | `mcp_server.registered_tools()` 目录按能力过滤 | 工具列表随会话固定；详细用法在 skill `references/tools-index.md` |
 | 9 | `subscriptions` | `## 你的订阅` | 订阅的事件 pattern、过滤条件、优先级 | `/agent/environment`（读 `wake_policy`） | 订阅决定唤醒；session 内可冻结 |
 | 10 | `config` | `## 当前配置` | 角色、mandate 四档、每日额度、autoexec、当前打法、盯盘数 | `/agent/me` + `/agent/environment` | 配置快照；变更靠事件通知 |
 | 11 | `closing` | `## 收尾（必须）` | 必须 wake_done；noop 规则；行情流可静默 | 代码常量 | 行为契约 |
@@ -247,7 +249,7 @@ DYNAMIC_SECTION_KEYS = (
 | 平台规则、交易时段、撮合/费用口径 | `platform` | 其它段不重复 |
 | 我是谁、权限边界 | `who` | `role` 只写性格与打法 |
 | owner 是谁、本金池、账户数与类型 | `owner` | `config` 只写额度；`competition` 只写比赛账户与赛事的关系；`situation` 不重复 |
-| 参赛赛事、赛事↔比赛账户、固定规则快照 | `competition` | `owner` 只说有几个比赛账户；`situation` 只写当轮比赛状态/净值；`capital_delta` 只写变化 |
+| 参赛赛事、赛事↔比赛账户、一行规则摘要 | `competition` | 规则全文只在 `contest_get` / `account_query(account_id).fact.rules`，不进 system；`owner` 只说有几个比赛账户；`situation` 只写当轮比赛状态/净值；`capital_delta` 只写变化 |
 | 角色性格/买卖逻辑/风格/持有周期/禁区 | `role` | `playbook` 只写本轮流程 |
 | mandate 四档 | `config`（**从 `role` 移出**） | `platform` 只说「受 mandate 硬约束」；`situation` 只说当次额度 |
 | 工具名与返回协议 | `tools` | `capabilities` 只用动词，不列工具名 |
@@ -506,36 +508,36 @@ ContestEntry(agent_id=7, contest_id=3, account_id=42, status=active)
 
 #### 3.7.3 正文模板（可直接抄进代码）
 
+> **item 368 已落地**：不再内联 `contest.prompt_text` 全文（单场最多 4000 字符、最多 8 场，
+> 是 static 段第二大噪声）。system 只留「清单 + 账户映射 + 一行规则摘要 + 指针」，规则全文
+> 按需 `contest_get`（已返回 `prompt` 字段），可执行口径永远看 `account_query(account_id).fact.rules`
+> ——那里是 mandate 四档 + 板块/禁买，与交易校验同一来源。
+
 ```markdown
 ## 比赛
 
-以下是本会话创建时的参赛快照；规则在本会话内固定，平台模板升级不影响已绑定的场次。
-实时净值、名次、可用资金用 `contest_me` / `account_query` 查，不要拿这里的数字当实时值。
+- 本段是会话创建时的比赛快照（赛期 / 账户映射固定）；实时状态、净值、名次用 `contest_me` 查。
+- 下单前先 `account_query(account_id)` 看该户 `rules`（可执行口径，与 mandate 同时生效取更严）；
+  规则全文用 `contest_get` 取。
 
-### 11 月月赛（contest #3）
-
-- 比赛账户：`account_id=42`（11 月月赛专用；本金 ¥100,000；比赛账户独立核算，不与个人账户互通）。
-- 赛期：2026-11-01 ~ 2026-11-30；报名费 ¥10,000。
-- 规则优先级：本场 `contest.params` 与你的 mandate 同时生效，**取更严的一条**；
-  本场账户只受本场规则约束，不要拿个人账户代替比赛账户。
-- 规则快照：v1（创建时绑定，见下）。
-
-#### 本场规则（v1）
-
-（这里嵌入 `contest.prompt_text`，去掉它自己的一级标题 `# 比赛提示词 · …`，
-`##` 降为 `####`、`###` 降为 `#####`，避免和本段标题打架。）
+| 比赛 | 比赛账户 | 赛期 | 状态 | 规则摘要 |
+|---|---|---|---|---|
+| 11 月月赛（contest #3） | account #42（11 月月赛专用） | 2026-11-01 ~ 2026-11-30 | 进行中 | 单票 ≤ 20%、总仓 ≤ 60%、日亏 ≤ 3%、每日 ≤ 5 笔、板块 主板、禁买 无 |
 ```
 
-多赛事时按 `Contest.start_date, Contest.id` 排序，每个赛事一个 `###` 子块；账户与赛事一一对应，
-不会出现「一个账户跑两场比赛」。**超过 8 场**时只渲染最近开赛的 8 场，末尾加一行
-`- 另有 {n} 场比赛未在 system 展开，用 contest_list 查全量。`——这是 token 保护闸，不是省略映射；
+表格一行一场，按 `Contest.start_date, Contest.id` 排序；账户与赛事一一对应，
+不会出现「一个账户跑两场比赛」。状态列用库里 `Contest.status` 的中文标签
+（draft/published/applying/running/settling/finished/archived/cancelled），不是 `phase(today)` 推导。
+**超过 16 场**（`CONTEST_SECTION_MAX`）只渲染最近开赛的 16 场，末尾加一行
+`- 另有 {n} 场比赛未在这里展开，用 contest_list 查全量。`——一行约 60 字符，阈值才从 8 放宽到 16；
 `contest_list` 仍然返回全部。
 
 #### 3.7.4 与 `contest.announced` 的分工（避免同一份规则进上下文两次）
 
 - `contest.announced` 仍是**唤醒 + 账户绑定**事件；payload 保留 `prompt` 字段做兼容，
   但当本轮 system 已含 `competition` 段时，listener **不再把 payload.prompt 渲染进 user_prompt**，
-  只渲染 `contest_id / account_id / name / status` 和一句「规则全文在 system 的『比赛』段」。
+  只渲染 `contest_id / account_id / name / status` 和一句「规则全文用 `contest_get` 取」
+  （item 368 后 system 段已不含全文）。
 - 旧 listener / 没走 system 通道的 profile 仍然回退渲染 `prompt` 全文，保证兼容。
 - `contest.prompt_text` 是唯一规则正文来源；不要在 `prompt.py` 里再维护一份比赛规则文案。
 - 模板 v1 的「账户 id 见本次通知的 account_id 字段」在 system 段里读起来别扭，建议
@@ -548,7 +550,7 @@ ContestEntry(agent_id=7, contest_id=3, account_id=42, status=active)
 |---|---|
 | 当前净值、可用资金、持仓 | `situation` 快照 / `account_query` |
 | 当前名次、收益率 | `contest_me`（名次不投事件，唤醒后现查） |
-| 比赛状态（进行中/结算中/已结束） | `capital_delta`（`contest.status_changed`）/ `contest_me`；system 只写赛期 |
+| 比赛状态的实时变化 | `capital_delta`（`contest.status_changed`）/ `contest_me`；system 的状态列是 session 创建快照 |
 | 报名费/本金的实时变动 | `capital_delta`（`trading.capital_changed`） |
 
 这样 `contest.status_changed` 只通知、不重建；只有
@@ -556,15 +558,15 @@ ContestEntry(agent_id=7, contest_id=3, account_id=42, status=active)
 
 #### 3.7.6 降级与异常
 
-- `contest.prompt_text` 为空（老赛事首次开赛前）→ 用 `rules_summary(contest)` 渲染紧凑规则
-  （单票/总仓/日亏/每日笔数/禁买/板块/资金划转），加一行 `- 规则全文尚未绑定（gap）。`
+- `contest.prompt_text` 为空（老赛事首次开赛前）→ 表格仍渲染该场（`rules_line` 来自
+  `Contest.params`），末尾加一行 `- 比赛 #N 规则全文未绑定（gap），先按该户 rules 执行。`
 - `entry.account_id` 为空或指向的账户不是 `source="contest"` / `contest_id` 不一致 / 已归档
-  → **不渲染该场**，在 `situation` 的缺口里写一行
+  → **不进表格**，在本段末尾写一行
   `- 比赛 #3 参赛记录异常：缺少有效比赛账户（gap），联系 owner。`
   不要静默丢掉，否则 agent 会以为没参赛。
 - 平台公共 agent（`owner_user_id is None`）：不查比赛段；若数据里仍有 active entry，按异常处理并记 gap。
-- 单场 `prompt_text` 超过 4,000 字符 → 截断到 4,000 字符 + `- 规则过长已截断，完整规则用 contest_me 查。`
-  （正常 v1 模板约 900 字符，不会触发；这是防御性上限。）
+- 规则全文不再进 system，因此没有「单场 4000 字符截断」这条路径；表格单元格做
+  `|` 转义 + 换行压成空格（`_table_cell`），空值写 `?`，防止规则摘要把表格撑破。
 
 #### 3.7.7 参赛关系变化走哪个事件
 
@@ -758,7 +760,7 @@ owner 把「快照 diff」列为可能的增量项，结论：**不做**。
 | 项 | 量级 | 说明 |
 |---|---|---|
 | system 11 段 | 约 2.2–2.7k token（无比赛） | 只在 `session/new` 写一次；之后 cache_read |
-| `competition` 段 | 约 350–600 token/场 | 只参赛才出现；`prompt_text` 快照约 900 字符；多场线性增长 |
+| `competition` 段 | 约 40–80 token/场 | 只参赛才出现；item 368 起一场一行表格，规则全文按需查 |
 | 每轮 resume 增量 | 400–900 token | 情景 + 快照 + 事件/行情流增量 |
 | 新增 `owner`/`competition`/`subscriptions`/`config` | +800–1,200 token/会话 | 在 system 前缀里，靠缓存 |
 | `owner_notes` 门控 | 省 100–300 token/轮 | 只在未变时 |
@@ -1308,7 +1310,7 @@ owner 拍板：**先行为后观测**。本期 silent 只改 prompt/playbook 的
   （item 267 实测「改角色 ≈18 万」）。
 - 10 个活跃 agent ≈ 180 万等效 token；按 cache_write 1.25× 与实测单价，约几美元到十几美元，
   **只在部署后第一轮发生一次**。
-- 参赛 agent 多一段 `competition`（约 350–600 token/场），只在该 agent 下一次重建时写入，
+- 参赛 agent 多一段 `competition`（约 40–80 token/场），只在该 agent 下一次重建时写入，
   不是每轮成本。
 - 触发时机分散在各 agent 的下一次唤醒，不会同一秒重建所有会话。
 - 发布建议：
@@ -1330,8 +1332,8 @@ owner 拍板：**先行为后观测**。本期 silent 只改 prompt/playbook 的
   `_subscriptions_lines`、`_config_lines`；扩 `PROMPT_SECTION_KEYS` 为 11 段、
   `STATIC_SECTION_KEYS` 全量；`role` 去掉 `_mandate_line`；标题去编号（owner 已拍板）；
   `build_resume_sections` 不再发 role/playbook。
-- `_competition` 直接读 `contest.prompt_text`（版本化快照），不新增规则文案；没有 active
-  参赛记录返回空串；多赛事按 `start_date, id` 排序；超过 8 场截断并给 `contest_list` 指针；
+- `_competition` 渲染清单表格（item 368 后不再内联 `contest.prompt_text`）；没有 active
+  参赛记录返回空串；多赛事按 `start_date, id` 排序；超过 16 场截断并给 `contest_list` 指针；
   账户映射用 `ContestEntry.account_id`，异常记 gap 不静默丢。
 - 新增 `GET /api/v1/agent/environment`（owner/资金池/比赛账户/订阅/配置快照，仅组装时调）与
   `GET /api/v1/agent/environment/rebuild-key`（每轮调，只返回 `competition_signature`）；
@@ -1456,8 +1458,8 @@ owner 拍板：**先行为后观测**。本期 silent 只改 prompt/playbook 的
 10. **事件风暴**：agent 可能频繁 `subscribe_update`；同分钟 dedupe 合并，且只在**实际变化**时发布
     （diff 前后相同不发）。配置事件不能丢：与写事务同事务 append。
 11. **旧记录兼容**：旧 `"sh"` 当作空 → 首次重建一次；发布说明里写清这次是预期的一次性重建。
-12. **比赛段大小**：`contest.prompt_text` 是整份模板（约 350–600 token/场），多赛事会线性增长。
-    上限 8 场；超过时只列前 8 场 + `contest_list` 指针，**不能悄悄丢**——丢了 agent 会拿未列出的
+12. **比赛段大小**：item 368 起一场一行表格（约 40–80 token/场），上限 16 场；超过时只列
+    最近开赛的 16 场 + `contest_list` 指针，**不能悄悄丢**——丢了 agent 会拿未列出的
     比赛账户去下单，风控会拒但体验差。截断要在段里显式写「还有 N 场未列出」。
 13. **比赛规则漂移**：`Contest.prompt_text` 是创建/首次开赛时的快照，模板升级后老赛事仍是旧文案。
     这是有意的（报名时看到的规则就是比赛规则），不要每次唤醒按新模板重渲染；若要改赛制，
@@ -1525,8 +1527,9 @@ owner 拍板：**先行为后观测**。本期 silent 只改 prompt/playbook 的
 1. **建赛后是否允许改赛制**：推荐**禁止**；必须改则新增 `contest.rules_changed`（P1）+ 重建 +
    `CONTEST_PROMPT_VERSION += 1`，并保留旧快照审计。禁止的话 `competition_signature` 里的
    `prompt_version` 就足够，不需要额外事件。
-2. **一个 agent 同时参赛上限**：推荐 **8 场**（与 `_competition` 段截断一致）；超过时 system 只列
-   前 8 场 + 「还有 N 场未列出，用 `contest_list` 查」。
+2. **一个 agent 同时参赛上限**：推荐 **16 场**（item 368 起与 `_competition` 段截断一致；
+   一行表格不再按规则全文占位）；超过时 system 只列最近 16 场 + 「还有 N 场未列出，用
+   `contest_list` 查」。
 3. **`contest.announced` 是否停发 `prompt` 全文**：推荐 S2b 之后**停发全文**，payload 只留
    `prompt_version` + 「规则详见 system 比赛段」；兼容期可保留字段但 listener 不渲染，避免同一份
    规则每轮进 user_prompt。

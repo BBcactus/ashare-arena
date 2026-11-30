@@ -170,6 +170,8 @@ server = ArenaMCPServer(
         "开通后：contest_list 看赛 → contest_me 看报名 → contest_join，role_list/playbook_get 读，"
         "create/update 只动自己建的。需要就先请 owner 在这个角色的 capabilities 里加 strategy.config。\n"
         "拿不到数据看 gap（含错误码与下一步），不要当成 0，也不要原样重试。\n"
+        "工具详细用法见 skill 的 `references/tools-index.md`（或对应 `tools-*.md`），"
+        "不要凭印象猜参数。\n"
         "参数名以工具 schema 为准：写错会立刻返回 [invalid_argument.unknown_argument]，"
         "detail.expected 是可用参数名、detail.suggest 是建议改法——改用 expected 里的名字，"
         "不要用同一个错名重试。没指定交易日时看 meta.effective.trade_date，"
