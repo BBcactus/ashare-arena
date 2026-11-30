@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：`/chat/active-turn` 补轮次序号（item 316，2026-11-30）
+
+- 背景：上一片前端改造让流式气泡按「是否命中 `/chat/active-turn` 同 batch」显示未认领 / 处理中（已跑 Xs）/ 静默 60s 可能卡住，但接口没有轮次序号，只能显示耗时，无法显示「第 N 轮」。
+- 字段：`ActiveTurn.turn_index`（`backend/app/agent/domain/models.py`），语义是「该 agent 在**当前对话**里的第几轮」，1 起算；`GET /api/v1/chat/active-turn` 的 `data.fact` 原样透出，没有在跑的轮时为 `null`（`batch_id` 等其余字段口径不变）。
+- 口径：同一 `agent_id`、同一对话内**本轮 run 之前已有的 `run_record` 行数 + 1**（`id < 当前 run.id`）。对话按 run 的 `room_id` 分域：DM / 自主唤醒数 `room_id IS NULL`，群聊轮数同一 `room_id`。失败 / 超时（含被用户中断）的轮同样有一行 run，**照算一轮**——用户看得到那一轮，序号不倒退、不跳号。
+- SQL：`_turn_count_stmt` 一条 `select count(*)`（`backend/app/agent/infrastructure/sql_repository.py`），`agent_id =` 走 `ix_run_record_agent_started`、群聊走 `ix_run_record_room_started` 先把范围收窄到一个 agent / 房间，`id <` 与 `room_id` 在行内过滤；不拉历史 run 回 Python、不扫全表（前端高频轮询）。
+- 用例：`backend/tests/test_active_turn.py` 锁用例透出与 SQL 形状（DM 有 `room_id IS NULL`、群聊只有 `room_id =`）；`backend/tests/test_active_turn_index_db.py` 真库覆盖第一轮=1、完成+失败+超时后=5、群聊按房间计数、无在跑轮时 `turn_index=null`。
+- 验证（真实退出码）：`ruff check app tests` / `ruff check scripts` 0；一次性 WSL PG16 库 `ashare_arena_test_turnidx`（owner `ashare_arena_app`）`alembic upgrade head` 后全量 `pytest -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1 ARENA_DISPOSABLE_TEST_DB=1`）→ **3861 passed, 36 skipped**，EXIT=0；`python scripts/check_docs.py` 0 error 0 warning；`python -m scripts.check_changelog_monotonic` EXIT=0；前端 `npm run typecheck` EXIT=0（只加类型字段，未改 UI）。
+- 文档：`docs/api-reference.md` 的 `/chat/active-turn` 行、`docs/chat-ui.md` §7「轮次序号」行。
+- 缺口：前端气泡还没把 `turn_index` 画进「第 N 轮」文案（本片只补后端与类型），留给前端下一片。
+
 ### ✅ 已落地：人类消息高优旁路（`human.directive` 不再被行情批饿住，2026-11-30）
 
 - 问题：人在前端发消息后常「等待 agent 认领」好几分钟，排在后面的行情/定时批先跑完。人发消息的时延直接等于当前 run 的剩余墙钟时间。

@@ -11,9 +11,13 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy.dialects import postgresql
 
 from app.agent.application.chat import GetActiveTurn
 from app.agent.domain.models import ActiveTurn
+from app.agent.infrastructure.sql_repository import _turn_count_stmt
 from app.agent.listener.daemon import turn_batch_of
 from app.shared.events.domain.turn_batch import turn_batch_for_wake, wake_turn_batch
 from app.shared.kernel.time import CN_TZ
@@ -58,7 +62,11 @@ def test_claim_item_batch_prefers_payload_then_top_level() -> None:
 
 def test_active_turn_returns_running_batch() -> None:
     turn = ActiveTurn(
-        batch_id="turn-run-42", session_id="wake:88", origin="rule", started_at=NOW
+        batch_id="turn-run-42",
+        session_id="wake:88",
+        origin="rule",
+        started_at=NOW,
+        turn_index=7,
     )
     repo = FakeRepo(turn)
 
@@ -68,6 +76,8 @@ def test_active_turn_returns_running_batch() -> None:
     assert fact["batch_id"] == "turn-run-42"
     assert fact["session_id"] == "wake:88"
     assert fact["origin"] == "rule"
+    # 轮次序号原样透出：前端拿它显示「第 N 轮」，不在用例层再算
+    assert fact["turn_index"] == 7
 
 
 def test_active_turn_is_null_when_nothing_is_running() -> None:
@@ -79,4 +89,29 @@ def test_active_turn_is_null_when_nothing_is_running() -> None:
         "session_id": None,
         "origin": None,
         "started_at": None,
+        "turn_index": None,
     }
+
+
+def _turn_count_sql(*, room_id: int | None) -> str:
+    return str(
+        _turn_count_stmt(agent_id=UUID(int=7), room_id=room_id, before_run_id=42)
+        .compile(dialect=postgresql.dialect())
+    )
+
+
+def test_turn_count_sql_is_scoped_per_conversation() -> None:
+    """计数必须收窄到「同一个 agent + 当前对话」，且只数本轮之前的 run。
+
+    不连库锁形状：删掉 `agent_id` / `room_id` 条件就会把别人的轮次也算进来，
+    DB 不可用时这条也能拦住。
+    """
+    dm = _turn_count_sql(room_id=None)
+    assert "count(*)" in dm
+    assert "run_record.agent_id" in dm
+    assert "run_record.id <" in dm
+    assert "run_record.room_id IS NULL" in dm
+
+    room = _turn_count_sql(room_id=901)
+    assert "run_record.room_id = " in room
+    assert "run_record.room_id IS NULL" not in room

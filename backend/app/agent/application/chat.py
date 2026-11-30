@@ -132,12 +132,14 @@ class GetActiveTurn:
                 "session_id": None,
                 "origin": None,
                 "started_at": None,
+                "turn_index": None,
             }
         return {
             "batch_id": turn.batch_id,
             "session_id": turn.session_id,
             "origin": turn.origin,
             "started_at": to_beijing_iso(turn.started_at),
+            "turn_index": turn.turn_index,
         }
 
 
