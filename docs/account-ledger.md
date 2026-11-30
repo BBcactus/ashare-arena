@@ -143,6 +143,13 @@ available_cash = cash − frozen_cash
 
 盈亏记账：`amount − initial_capital` 记进 `user_capital.total_capital`（`amount` 与 `available` 同增），账户 `initial_capital` 清零。**只加 available 不加 total 会打破上面的本金池不变量**（盈利时 `total − available` 变负），这也是退赛按市值回流必须先修的前提。
 
+**item 380 用户自助归档 / 删除**：用户通道的 `POST /my/accounts/{id}/archive` 直接复用 `ArchiveAccount`（同一套 `refund` 口径，不新造资金规则），只在前面加两道闸：
+
+1. **有持仓或未成交委托 → 409 `account.has_open_exposure`**，提示先平仓/撤单。理由是上面的「先收口」：自助归档不替用户折算持仓（折算要行情、要写 `liquidate` 流水，属于赛后 `LiquidateAccountAtMarket` 的语义），冻结资金也不会自动解冻；让用户自己平仓/撤单，退回金额才等于他能看懂的可用现金。
+2. **比赛账户 → 409 `account.contest_locked`**。比赛账户的归档/回流由 `release_contest_account`（先折算再归档）在退赛/赛后结算时统一做，个人自助入口不能绕过赛制。
+
+删除（`DELETE /my/accounts/{id}`）只接受「已归档 + 无流水 + 无持仓」的账户，其余 409：有流水用 `account.has_records`（提示改用归档保留审计），未归档用 `account.not_archived`，归档后仍有未退现金用 `account.has_balance`（找不到归属用户导致退款被跳过时会出现）。归档撤销的绑定行随账户一起物理删除（外键 RESTRICT）。
+
 **历史回填**：本金池 2026-11-22 才上线，之前建的账户没有走过扣池。一次性脚本 `backend/scripts/reconcile_capital_pool.py` 默认 dry-run，`--apply` 才写库：- 只补 `diff > 0`（池少扣）：`available_capital -= diff` + 每个账户一条 `capital_transfer(kind='allocate')`，`note` 标注「历史回填」，`dedupe_key` 为 `reconcile:capital-pool:account:<id>`，重复执行第二次报 0 差异。
 - `diff < 0`（池多扣）只报告，不自动加回；差口与「初始资金 − 账户净入金」不一致、或池可用不够补时同样只报告，转人工。
 - 无 `user_capital` 行的 principal（agent 自有 principal）只列在「无归属账户」里，**不代为建池**——池是用户级概念，agent principal 的资金来源要 owner 定。

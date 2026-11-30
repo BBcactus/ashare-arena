@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-11-30
+updated: 2026-12-01
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,22 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：用户自助归档 / 删除账户 + 本金回流（item 380，2026-12-01 报）
+
+- 背景（owner 2026-12-01）：前端只能开户/改规则/绑 agent，不能归档或删除；agent 退赛后账户仍占着本金池，钱一直拿不回来。后端只有管理员通道（`/admin/accounts/{id}/archive|DELETE`）和比赛系统的 `release_contest_account`，用户通道没有出口。
+- 新增接口（用户通道，`backend/app/trading/api/binding_routes.py`）：
+  - `POST /api/v1/my/accounts/{id}/archive` → 用 `ArchivePersonalAccount`（`backend/app/trading/application/binding.py`）：先校验**比赛账户 409 `account.contest_locked`**、**有持仓/未成交委托 409 `account.has_open_exposure`**（detail `{positions, open_orders}`），再复用 `ArchiveAccount`——撤全部 active 绑定、写 `archived_at`、`refund_archived_account` 把可用现金全额退回本金池（`refund` 流水 + `capital_out` 账，盈亏记 `pool.total_capital`）、发 `account_archived` 事件。返回账户字段 + `capital_returned`（重复归档为 `"0"`），记 `account.archive` 审计。
+  - `DELETE /api/v1/my/accounts/{id}` → 用 `DeletePersonalAccount`：比赛账户 409 `account.contest_locked`；未归档 409 `account.not_archived`；归档后仍有未退现金 409 `account.has_balance`；`count_account_activity` 任一非 0 → 409 `account.has_records`（detail 四类条数）。只有「已归档 + 零流水 + 零持仓」才物理删除，绑定行（归档后已撤销、外键 RESTRICT）随账户一起清。返回 `{account_id, deleted:true}`，记 `account.delete` 审计。
+- 为什么加闸在用例层而不是路由：`_owned_account` 只管归属（别人的账户一律 404 `account.not_found`，不暴露存在性），业务判据（比赛户、持仓/在途、已归档、流水）属于用例，MCP 或后台将来复用同一份口径。**资金口径零新增**：归档复用 item 373 的 `refund_archived_account`，没有新的 ledger/transfer 类型。
+- 为什么不给自助归档自动折算持仓：折算要取行情、写 `liquidate` 流水、撤在途单（`LiquidateAccountAtMarket`），那是退赛/赛后结算的语义；个人自助让用户先平仓/撤单，退回金额就等于他看到的可用现金，不会出现「钱退了但撮合又成交」。
+- 为什么删除要求先归档：归档是唯一的资金回流路径；先归档再删保证「账户占用的本金已经退回池子」，否则删行会把 `initial_capital` 一起删掉、池子对不上。
+- MCP：`/mcp/account` 只暴露 `account_rules_get` / `account_rules_update`（`backend/app/agent/api/account_mcp.py`），**未新增归档/删除工具**——破坏性资金操作留在 owner 的页面（用户通道 JWT），与「MCP 只做配置」的边界一致；agent 侧退赛仍走 `contest_withdraw`。
+- 测试：新增 `backend/tests/test_my_account_archive_db.py`（真库 + 真 app，6 条）：归档→池恢复 100 万、账户现金 0、`refund` 流水 + `capital_out` 账、active 绑定 0、`account.archive` 审计、再 allocate → 409 `account.archived`、重复归档幂等不退钱；有持仓 / 有 `submitted` 委托 → 409 `account.has_open_exposure` 且账户/池子都不动；删除未归档 → `account.not_archived`，归档后有流水 → `account.has_records` 且行还在；纯空归档账户删除成功 + `account.delete` 审计；比赛账户（`contest_id` 非空）两条路径都 409 `account.contest_locked` 且现金/归档位不变；别人的账户两条路径都 404 `account.not_found`。
+- 文档：`docs/api-reference.md`（用户账户表两行 + 关系语义 + 全部错误码）；`docs/account-ledger.md`（自助归档的两道闸与删除口径）；`docs/data-model.md`（归档/删除语义补 item 380）；`docs/shared/audit/actions.py` 登记 `account.archive` / `account.delete` 中文名。
+- 前端需要的字段（下一步接）：归档响应里 `archived` / `archived_at` / `capital_returned`（字符串金额），错误 body 的 `data.code` 按上面五个码分支提示（先平仓/撤单、比赛户不可操作、先归档、改用归档、账户有未退资金）；列表继续用 `GET /my/accounts?include_archived=true` 的 `archived` 过滤。
+- 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests -q` → `4261 passed, 6 skipped` EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
+- 未做：前端归档/删除入口（本片只到接口）；MCP 未加工具；自助归档不自动折算持仓（按上面的理由要求先平仓/撤单）。
 
 ### ✅ 已落地：赛中/收盘后的持仓与榜单可见性（item 375，2026-11-30 报）
 

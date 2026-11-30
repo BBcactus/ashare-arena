@@ -1413,6 +1413,8 @@ forbidden          jsonb             -- 账户级禁买名单，[] = 无
 >
 > **归档语义**：`archived_at` 非空的账户不进 `/my/overview` 汇总、不能被绑定、不能下单，但数据与交易记录全留。
 > 删除只允许**零记录账户**（无委托/成交/账务/持仓），否则 API 返回 `account.has_records` —— 有交易记录的账户只能归档。
+> **item 380 起用户可自助归档/删除**（`POST /my/accounts/{id}/archive`、`DELETE /my/accounts/{id}`）：归档要求无持仓、无在途委托，
+> 并把可用现金全额退回本金池；删除只接受已归档且无流水的空账户；比赛账户两条路径都拒绝（`account.contest_locked`），赛后由系统归档。
 
 ### agent_account_binding（agent ↔ 证券账户授权）
 
