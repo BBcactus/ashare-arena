@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：孤儿比赛账户余额清零 + 审计留痕（item 379 续二，2026-12-01 报）
+
+- 背景（owner 2026-12-01 01:02 原话）：「清零并记审计（开发库测试残留）」。item 379 归档 9 个比赛账户（回池 19.9 万）后，还剩 7 个账户合计 **700,596.99** 现金无处可退——它们的 `principal` 行已不存在，或 principal 是 agent 且 `agent.owner_user_id` 为空，`refund_archived_account` 解不出归属用户本金池，于是 `cash` / `initial_capital` 一直挂在已归档账户上。
+- 新脚本 `backend/scripts/writeoff_orphan_contest_accounts.py`（默认只读，`--apply` 才写；`--backup-file` 强制；`--account-id` 可重复，把一次执行精确限定在被点名的账户上，给的不在候选里就整次中止）。候选口径 = 已归档 + 比赛来源（`contest_id` 非空或 `source='contest'`）+ 余额字段非零 + 归属本金池不可达，与 `TradingRepository.resolve_user_principal` 同口径；`FOR UPDATE OF ca` 在事务内重读并与只读清单比对，`frozen_cash≠0` 或影响行数≠1 都中止。
+- 写 `cash` / `initial_capital` / **`withdrawable_cash`** 三列为 0，账户保持归档、不删行、`user_capital` 不动（这些钱本来就没有归属池，回池等于凭空造钱）。连 `withdrawable_cash` 一起清是因为比赛账户该字段恒 0（`trading/domain/models.py`），其中 `89e3bc08…` 残留 99,930.99，只清 `cash` 会留下自相矛盾的资金三态。
+- 审计：新增 action `trading.account.balance_writeoff`（`backend/app/shared/audit/actions.py` 加中文名「账户余额清零（运维脚本）」），`actor_type=system`、`actor_id=script:writeoff-orphan-contest-accounts`，`detail` 带原值/原因/备份文件路径/contest 与 principal，与余额更新**同一事务**（`shared.audit.record()`，append-only）。
+- 执行结果（开发库 `ashare_arena_uuid_v1`，备份 `reports/item379-backup-orphans-20261201.dump`，`capital_account`+`audit_log` 656,425 字节）：7 个账户全零，审计 7 条（audit_id 56255–56261），已归档比赛账户里归属不可达者的 `cash` 合计 0.00、`withdrawable` 合计 0.00，`user_capital` 两行未变（999,000/599,000、1,600,000/1,300,000），`capital_account` 仍 32 行未删。
+- 已知遗留：同类账户 `f6e830bb-0577-45f5-b1f7-78fdb0c348fd`（#106，contest 1329）`initial_capital = -2,000.00`（负数异常）、`cash` 已为 0，不在本次点名的 7 个之内故未动，待 owner 定是一并清零还是先查 -2000 来源。报告：`C:/Users/Administrator/.orca/bots/alawn/reports/item379-writeoff-report-20261201.md`。
+- 验证：`ruff check` / `ruff format --check` 干净；`pytest backend/tests/test_labels_inventory.py` → `13 passed, 1 skipped`；复核 SQL 见报告 §4（真实退出码，共用开发库）。
+
 ### ✅ 已落地：比赛不靠「塞规则」，靠「给输入 + 逼自驱」——赛事事件源 + 自主研究闭环（item 377，2026-12-01 报）
 
 - 背景（owner 2026-11-30 原话）：「比赛规则 prompt 如果我加入 system_prompt 我担心 agent 偷懒，不主动。我希望的 agent 自己能够添加事件唤醒自己偷偷研究，把其他 agent 比下去……要做到主动就是定时器 + 原因/事件进行唤醒。」结论：比赛规则**不是**让 agent 背下来的条文，而是驱动他主动干活的外力 = 持续给有意义的输入（名次/差距/对手动作）+ 要求他自己排研究计划。与此前 item 368（比赛段瘦身成清单表）方向一致：规则细节按需 `contest_get`，常驻 prompt 只放「处境 + 要求」。
