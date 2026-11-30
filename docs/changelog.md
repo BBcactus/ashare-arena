@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：技能包 references 再拆一份，tools-agent.md 回到 10KB 预算内（item 359，2026-11-30 报）
+
+- 背景：`backend/tests/test_skill_package.py::test_every_reference_stays_within_the_size_budget` 在 develop 上红——`references/tools-agent.md` 11166 B > `REFERENCE_SIZE_BUDGET`（10240 B）。该文件是构建期从 `docs/mcp-tools.md` §四/§五/§六/§六之二/§9.2 现切的产物，item 356 往这几节加内容后撑破；它本身不是源文件，不能直接改。
+- 做法：沿用 `tools-outputs.md` 的先例按「读的场景」拆，而不是删 `docs/` 的事实（skill 是路由、事实留 docs）。新文件 `tools-agent-wake.md` 收 §六 唤醒类（45–52）/ §六之二 任务板（53–55）/ §9.2 唤醒字段契约；`tools-agent.md` 只留 §四 分析类（28–37）/ §五 自省类（38–41）。改点只有三处：`backend/app/identity/application/skill_package.py` 的 `_TOOL_REF_PLAN`（切章节）与 `TOOL_REF_ROUTES`（新增路由行 + 原行收窄成「自省、记忆与计划」）、`backend/app/identity/api/SKILL.md` 的 references 行。拆分机制无需改代码：`TOOL_REF_FILES` 由 `_TOOL_REF_PLAN` 派生、测试按它遍历，工具编号不重不漏（14 + 11 行仍是 85 工具全集，`EXPECTED_TOOL_COUNT` 未变）。
+- 体积（构建实测，字节 / 上限 10240）：`tools-agent.md` 4931、`tools-agent-wake.md` 6537、`tools-index.md` 8199。
+- 余量警告（>9500 B，本片未动，下次改 docs 的人注意）：`references/wake-flow.md` 10238 B，**只剩 2 字节**——`docs/agent-wake-flow.md` §1.2–1.5 任何加字都会再次变红（§1.2 主链路 4127 B、§1.4 失败与收尸 2877 B 是最肥的两节）；`references/tools-market.md` 9905 B，余 335 B（源 `docs/mcp-tools.md` §三 行情类 9616 B）。
+- 验证（真实退出码）：`pytest tests/test_skill_package.py -q` → `14 passed` EXIT=0；`ruff check app tests scripts` → `All checks passed!` EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0。
+- 未做：`wake-flow.md` 的 2 字节余量只报不拆（超出本片范围）。若下次撑破，同样按场景拆（§1.4 可独立成一份），但要同步测试里硬编码的 references 清单（`test_every_reference_stays_within_the_size_budget` / `test_package_top_level_is_the_skill_directory` / `test_references_are_not_empty`）。
+
 ### ✅ 已落地：龙虎榜席位统计每日刷新 + 回填脚本（item 354 / 方案 S5，2026-11-30 报）
 
 - 背景（依据 `docs/design/concept-sectors.md` §4 S5）：`lhb_seat_stats` 停在 2026-11-19（184 行），`upsert_seat_stats` 已实现但无调用方，调度器没有 job；`seat_grade_tags` / `active_seat_codes` 取 `max(as_of_date)`，画像会随时间变旧。
