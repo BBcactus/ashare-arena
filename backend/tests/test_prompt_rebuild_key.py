@@ -302,6 +302,7 @@ async def test_cli_system_prompt_text_is_byte_identical_across_wakes(
         cancel_check=None,
         token_limit=None,
         on_usage=None,
+        soft_timeout=None,
     ):
         commands.append(tuple(command or ()))
         return RunResult(
@@ -470,6 +471,7 @@ def _fake_cli_run(commands: list[tuple[str, ...]]):
         cancel_check=None,
         token_limit=None,
         on_usage=None,
+        soft_timeout=None,
     ):
         commands.append(tuple(command or ()))
         return RunResult(

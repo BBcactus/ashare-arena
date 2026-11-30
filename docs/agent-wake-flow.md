@@ -143,6 +143,39 @@ owner 2026-11-23 的决定：**长任务不是一刀切放宽，而是按类型�
 - 上限改这里就够了，别在 `main.py` / 路由 / 采集器里再写一遍数字（`tests/test_task_timeouts.py`
   的 `test_settings_are_the_single_source_of_tiers` 守着这条）。
 
+### 1.5.1 非对话轮软超时（300s，先礼后兵）
+
+owner 2026-11-30 的决定：**非对话轮（行情批 / 定时批 / 规则轮）到点先请求收尾，不硬杀**。
+硬上限（§1.5 的 6h 档）是「防丢收尾」的兜底，不是「防饿死」的——一个卡住的长轮会让单轮串行的
+队列一直等，人类消息只能干等。所以给它加一层**软超时**：
+
+| 项 | 值 | 怎么配 |
+|---|---|---|
+| 默认软超时 | **300s** | `backend/app/agent/listener/runner.py` 的 `DEFAULT_SOFT_TIMEOUT_SECONDS` |
+| 收尾宽限 | **10s** | `SOFT_WRAPUP_GRACE_SECONDS`（请求退出后等它自己走） |
+| 可配 | 参数 / env | `--non-chat-soft-timeout`（`__main__.py`）> `ARENA_NON_CHAT_SOFT_TIMEOUT`，`0` = 关闭 |
+
+- **软 vs 硬的分界**（`run_cli_streaming` / `run_acp_streaming` 的 `watch_soft_timeout`）：
+  到点先「请求收尾」——CLI 走 `process.terminate()`，ACP 走 `notify("session/cancel")`；
+  再给 `SOFT_WRAPUP_GRACE_SECONDS` 让它自己退。**软成功** → `RunResult(soft_timed_out=True, timed_out=False)`，
+  本轮按 `outcome=partial` 落库、摘要写「本轮软超时（300s）…已完成的部分已落库，未完成的可续跑」，
+  **不续跑**（软超时就是「到点收工」，不是「断点续跑」）。**软收尾失败**（CLI 10s 内不响应）→
+  `soft_wrapup_failed=True` 且 `timed_out=True`，**回落既有硬超时路径**（硬杀 + 断点续跑 + §1.5 的 `partial`），
+  不叠第二套逻辑。
+- **已产出的正文不能丢**：软收尾成功的轮次在 `daemon._run_session` 的 writer 分支里与硬超时同一套语义——
+  有正文就 `writer.done(text, partial=True, timed_out=True, checkpoint=…)` 物化气泡，一条都没有才落
+  `error`「本轮软超时（300s 无产出）」。注意 `RunResult.ok` 含 `not soft_timed_out`，只改 `timed_out`
+  判断会让软收尾掉进兜底 `error` 分支、把半截正文整段丢掉（这正是这条用例守的回归）。
+- **对话轮不受影响**：`origin` 以 `human` 开头的轮次 `soft_timeout=None`，走原来的硬超时。
+- **软超时必须严格小于硬超时**：`_run_session` 里若 `soft_timeout >= run_timeout` 就关掉软超时并 warning
+  （否则两边同时到点，软收尾没有意义）。
+- **可观测**：软超时打一行 `turn.soft_timeout 收尾 session=… run=… origin=… elapsed=…s soft=…s wrapup=成功|失败→硬杀`；
+  硬超时仍是 `CLI 超时（…）：…终止，不再续跑`。`run_record.outcome=partial` + 摘要里的「软超时」文案是
+  两者在账上的分界。投递审计（`/wakes/delivery`）的 `outcome` 只有 `completed/failed/timeout/cancelled/token_cutoff`
+  这几档，软/硬都记 `timeout`，细分靠上面的日志与摘要。
+- 用例：`tests/test_listener.py` 三条（非 chat 轮软超时 → 收尾 + `partial`；human 轮不带软超时；
+  软收尾失败回落硬超时）+ `tests/test_listener_usage.py` 一条真进程（1s 软超时、30s 硬超时，1s 附近收尾）。
+
 ### 1.6 节律事件（`schedule.*`）由 agent 自己声明
 
 owner 2026-11-23 的第二个决定：**系统不固定给所有 agent 安排盘后任务**——需不需要盘后调度由 agent 自己决定，
