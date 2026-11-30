@@ -16,7 +16,8 @@ from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import ZT_POOL_READY, snapshot_as_of
 
 EVIDENCE = (
-    "候选池=涨停池 7 维打分（板块/封单/时间/高度/封板/换手/市值）+ 资金流附加分；"
+    "候选池=涨停池 8 维打分（概念/行业/封单/时间/高度/封板/换手/市值）+ 资金流附加分；"
+    "概念取该票当日最强概念、按占当日最强概念的比例计分；"
     "主板(60/00)且非 ST 才纳入；引擎版本 "
     + ENGINE_VERSION
 )
@@ -29,6 +30,8 @@ class CandidateSource:
     max_board: int
     sector_counts: dict[str, int]
     rows: list[dict[str, Any]] = field(default_factory=list)
+    #: 概念 board_code → 当日该概念内涨停家数（只含参与打分的概念）。
+    concept_counts: dict[str, int] = field(default_factory=dict)
 
 
 class CandidateSourcePort(Protocol):
@@ -69,7 +72,9 @@ class RefreshCandidates:
                 "gap": "当日 emotion_daily 未就绪（涨停池/情绪需 15:05 后计算），候选池未生成",
             }
 
-        items = score_rows(source.rows, source.max_board, source.sector_counts)
+        items = score_rows(
+            source.rows, source.max_board, source.sector_counts, source.concept_counts
+        )
         saved = await self._repository.replace(trade_date, items)
         await self._repository.commit()
         return {

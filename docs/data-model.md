@@ -1736,10 +1736,13 @@ trade_date      date PK          -- 交易日
 code            text PK          -- 6 位代码（只收主板 60/00、非 ST）
 name            text
 role            text NOT NULL    -- 真龙/空间板/卡位/跟风/补涨/伪龙头/观察（CHECK ck_candidates_role）
-score           numeric(6,2)     -- 7 维总分 0~100 + 资金流附加分，伪龙头已 ×0.8
+score           numeric(6,2)     -- 8 维总分 0~100 + 资金流附加分，伪龙头已 ×0.8
 board_count     int              -- 连板数（取自 zt_pool.limit_days）
 sector          text             -- 行业（zt_pool.sector，缺失时用 stock_theme.industry 兜底）
-sector_zt       int              -- 同板块当日涨停家数（全市场口径，含非主板/ST）
+sector_zt       int              -- 同行业当日涨停家数（全市场口径，含非主板/ST）
+concept         text             -- 当日最强概念（概念内涨停家数最多者，v5 起）
+concept_zt      int NOT NULL DEFAULT 0   -- 该概念的当日涨停家数
+concepts        jsonb NOT NULL DEFAULT '[]'  -- 命中概念 [{board_code,board_name,hits}]，按 hits 降序最多 3 个
 seal_pct        numeric(7,4)     -- 封单比 RATIO（0.0500 = 5%），直接取 zt_pool.seal_ratio 不换算
 seal_amount     numeric(18,2)    -- 封单额（元）
 break_count     int              -- 炸板次数
@@ -1747,7 +1750,7 @@ turnover        numeric(7,4)     -- 换手率 RATIO（0.0500 = 5%），直接取
 float_cap       numeric(18,2)    -- 流通市值（元）
 first_seal      time             -- 首封时间（北京时间，仅时分秒）
 uniboard        bool             -- 一字板：09:25:45 前首封且未炸板（只标注不剔除）
-dims            jsonb            -- 各维度分 {sector,seal,time,height,break,turnover,cap,flow,lhb}
+dims            jsonb            -- 各维度分 {concept,industry,seal,time,height,break,turnover,cap,flow,lhb}
 reasons         jsonb            -- 每个维度的可读打分理由 list[str]
 engine_version  text             -- 打分引擎版本（算法口径单点，改口径必须升版）
 ingested_at     timestamptz NOT NULL DEFAULT now()
@@ -1756,6 +1759,8 @@ INDEX ix_candidates_date_role  (trade_date, role)
 ```
 
 > **派生 + 覆盖式**：每个交易日由 `zt_pool` + `emotion_daily` + `stock_flow` + `stock_theme` + `lhb_stock_stat` 计算一次，写入前先 `delete where trade_date`，可反复重算、不累积脏数据。**计算时点**：`zt_pool` 15:05 后才完整（`ZT_POOL_READY`），盘中重算得到的是半日榜；`emotion_daily` 未就绪时用例返回 gap，不写库。
+>
+> **板块分（v5，2026-11-30 起）**：原来的 `sector` 22 分拆成**概念 14 + 行业 8**（概念 > 行业，因为「炒的是信息」）。行业沿用绝对阶梯（同行业涨停 ≥11/≥8/≥5/≥3/≥2 → 8/6/4/2/1）；概念按**占当日最强概念的比例**阶梯（≥0.90/≥0.70/≥0.50/≥0.30/≥0.12 → 14/11/8/5/2），因为涨停池总量在天与天之间差 20 倍，绝对家数会让清淡日全线低分。概念归属取 `sector_member`（`sector_meta.kind='concept'`），并过滤动态板块、宽基/资金/事件类板块与成分 > `CONCEPT_MAX_MEMBERS`(900) 的「选股标签」概念（专精特新、央国企改革）。`judge_role` 仍按「同伙涨停家数」判身份，概念档位折算成行业等效家数后与行业家数取 max（14→11、11→8、8→5、5→3、2→2），阈值不变。
 >
 > **单位（2026-12-11 起）**：`seal_pct` / `turnover` 与 marketdata 的 `seal_ratio` / `turnover_pct` **同口径（ratio）**，直接透传、不换算。迁移 `20261211_candidates_ratio` 把历史行的百分数 ÷100 拉到 ratio，回填脚本 `backend/scripts/backfill_candidates_ratio.py` 可重算；`engine_version` 同步升到 `v3`。**旧库（`numeric(9,2)` 百分数）不要直接读**——先用迁移或回填脚本拉平。
 

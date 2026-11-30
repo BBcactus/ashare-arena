@@ -10,23 +10,28 @@ from datetime import time
 import pytest
 
 from app.analysis.domain.scoring import (
+    CONCEPT_EXCLUDE_KEYWORDS,
     ENGINE_VERSION,
     ROLES,
     is_main_board,
+    is_scoring_concept,
     is_st,
     is_uniboard,
     judge_role,
+    resonance_board_hits,
     score_break,
     score_cap,
+    score_concept,
     score_flow,
     score_height,
+    score_industry,
     score_row,
     score_rows,
     score_seal,
-    score_sector,
     score_time,
     score_turnover,
 )
+from app.marketdata.application.sector_flow_local import DYNAMIC_BOARD_KEYWORDS
 
 
 def _row(**overrides):
@@ -41,21 +46,97 @@ def _row(**overrides):
         "break_count": 0,
         "turnover_pct": 0.10,  # 10%
         "sector": "AI",
+        "concepts": [{"board_code": "BK1090", "board_name": "机器人概念", "hits": 60}],
         "main_pct": 0.10,  # 10%
     }
     base.update(overrides)
     return base
 
 
-# ---------------------------------------------------------------- 板块强度
+# ---------------------------------------------------------------- 板块强度（概念 + 行业）
+
+
+@pytest.mark.parametrize(
+    ("hits", "day_max", "expected"),
+    [
+        (69, 69, 14),
+        (63, 70, 14),  # 0.90 边界
+        (62, 69, 11),
+        (49, 70, 11),  # 0.70 边界
+        (48, 70, 8),
+        (35, 70, 8),  # 0.50 边界
+        (34, 70, 5),
+        (21, 70, 5),  # 0.30 边界
+        (20, 70, 2),
+        (9, 70, 2),  # 0.12 边界
+        (8, 70, 0),
+        (0, 70, 0),
+        (5, 0, 0),
+    ],
+)
+def test_score_concept_thresholds(hits, day_max, expected):
+    assert score_concept("机器人概念", hits, day_max)[0] == expected
+
+
+def test_score_concept_without_board():
+    assert score_concept(None, 30, 60)[0] == 0
+    assert score_concept("机器人概念", 0, 60)[0] == 0
 
 
 @pytest.mark.parametrize(
     ("n", "expected"),
-    [(11, 22), (10, 18), (8, 18), (7, 14), (5, 14), (4, 9), (3, 9), (2, 4), (1, 2), (0, 2)],
+    [(11, 8), (10, 6), (8, 6), (7, 4), (5, 4), (4, 2), (3, 2), (2, 1), (1, 0), (0, 0)],
 )
-def test_score_sector_thresholds(n, expected):
-    assert score_sector(n)[0] == expected
+def test_score_industry_thresholds(n, expected):
+    assert score_industry("半导体", n)[0] == expected
+
+
+def test_score_industry_missing_name():
+    assert score_industry(None, 0)[0] == 0
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("机器人概念", True),
+        ("华为概念", True),
+        ("昨日涨停", False),
+        ("昨日连板", False),
+        ("融资融券", False),
+        ("基金重仓", False),
+        ("沪深300成份股", False),
+        ("MSCI中国", False),
+        ("标准普尔", False),
+        ("风险提示", False),
+        ("减持计划", False),
+        ("", False),
+        (None, False),
+    ],
+)
+def test_is_scoring_concept(name, expected):
+    assert is_scoring_concept(name) is expected
+
+
+def test_concept_exclude_covers_marketdata_dynamic_boards():
+    """概念打分的排除表必须盖住 marketdata 的动态板块关键词，否则成分每天重算的
+    「昨日涨停」类板块会混进主线共振，所有票一起满分。"""
+    missing = set(DYNAMIC_BOARD_KEYWORDS) - set(CONCEPT_EXCLUDE_KEYWORDS)
+    assert not missing, f"CONCEPT_EXCLUDE_KEYWORDS 缺动态板块关键词: {sorted(missing)}"
+
+
+@pytest.mark.parametrize(
+    ("concept_points", "industry_hits", "expected"),
+    [
+        (14, 1, 11),
+        (11, 12, 12),  # 行业更大时取行业
+        (8, 2, 5),
+        (5, 1, 3),
+        (2, 0, 2),
+        (0, 0, 0),
+    ],
+)
+def test_resonance_board_hits(concept_points, industry_hits, expected):
+    assert resonance_board_hits(concept_points, industry_hits) == expected
 
 
 # ---------------------------------------------------------------- 封单强度
@@ -239,16 +320,20 @@ def test_uniboard_marking():
 
 
 def test_score_row_full_calculation():
-    row = score_row(_row(), max_board=3, sector_n={"AI": 5})
-    # sector14 + seal18 + time13 + height15 + break12 + turnover8 + cap8 + flow6
-    assert row["score"] == pytest.approx(94.0)
+    row = score_row(_row(), max_board=3, sector_n={"AI": 5}, concept_max=60)
+    # concept14 + industry4 + seal18 + time13 + height15 + break12 + turnover8 + cap8 + flow6
+    assert row["score"] == pytest.approx(98.0)
     assert row["role"] == "真龙"
     assert row["seal_pct"] == pytest.approx(0.06)  # 内部按百分数打分 6.0，落库 ratio 0.06
     assert row["turnover"] == pytest.approx(0.10)
     assert row["sector_zt"] == 5
+    assert row["concept"] == "机器人概念"
+    assert row["concept_zt"] == 60
+    assert row["concepts"] == [{"board_code": "BK1090", "board_name": "机器人概念", "hits": 60}]
     assert row["engine_version"] == ENGINE_VERSION
     assert set(row["dims"]) == {
-        "sector",
+        "concept",
+        "industry",
         "seal",
         "time",
         "height",
@@ -258,10 +343,28 @@ def test_score_row_full_calculation():
         "flow",
         "lhb",
     }
+    assert row["dims"]["concept"] == pytest.approx(14.0)
+    assert row["dims"]["industry"] == pytest.approx(4.0)
     assert row["dims"]["seal"] == pytest.approx(18.0)
     assert row["dims"]["flow"] == pytest.approx(6.0)
+    assert sum(row["dims"].values()) == pytest.approx(98.0)
     assert len(row["reasons"]) >= 8
+    assert any(reason.startswith("概念·机器人概念") for reason in row["reasons"])
+    assert any(reason.startswith("行业·AI") for reason in row["reasons"])
     assert row["uniboard"] is False
+
+
+def test_score_row_concept_resonance_drives_role():
+    """行业分散（1 家）但落在当日最强概念里，身份按概念共振判，不再掉进「观察」。"""
+    row = score_row(
+        _row(board_count=1, concepts=[{"board_code": "BK1", "board_name": "机器人概念", "hits": 60}]),
+        max_board=5,
+        sector_n={"AI": 1},
+        concept_max=60,
+    )
+    assert row["dims"]["concept"] == pytest.approx(14.0)
+    assert row["dims"]["industry"] == 0
+    assert row["role"] == "补涨"
 
 
 def test_score_row_pseudo_dragon_discount():
@@ -269,10 +372,11 @@ def test_score_row_pseudo_dragon_discount():
         _row(board_count=4, break_count=2),
         max_board=4,
         sector_n={"AI": 5},
+        concept_max=60,
     )
     assert row["role"] == "伪龙头"
-    # 原始 14+18+13+15+4+8+8+6 = 86 → ×0.8 = 68.8
-    assert row["score"] == pytest.approx(68.8)
+    # 原始 14+4+18+13+15+4+8+8+6 = 90 → ×0.8 = 72.0
+    assert row["score"] == pytest.approx(72.0)
     assert any("伪龙头" in reason for reason in row["reasons"])
 
 
@@ -281,6 +385,7 @@ def test_score_row_missing_values_not_zero():
         _row(seal_ratio=None, seal_amount=None, float_cap=None, turnover_pct=None, main_pct=None),
         max_board=3,
         sector_n={"AI": 5},
+        concept_max=60,
     )
     assert row["dims"]["seal"] == 0
     assert row["dims"]["cap"] == 0
@@ -291,8 +396,22 @@ def test_score_row_missing_values_not_zero():
     assert any("缺失" in reason for reason in row["reasons"])
 
 
+def test_score_row_without_concepts():
+    row = score_row(_row(concepts=[]), max_board=3, sector_n={"AI": 5}, concept_max=60)
+    assert row["concept"] is None
+    assert row["concept_zt"] == 0
+    assert row["concepts"] == []
+    assert row["dims"]["concept"] == 0
+    assert any("无概念归属" in reason for reason in row["reasons"])
+
+
 def test_score_row_uniboard_annotated():
-    row = score_row(_row(first_seal=time(9, 25, 0), break_count=0), max_board=3, sector_n={"AI": 5})
+    row = score_row(
+        _row(first_seal=time(9, 25, 0), break_count=0),
+        max_board=3,
+        sector_n={"AI": 5},
+        concept_max=60,
+    )
     assert row["uniboard"] is True
     assert any("一字板" in reason for reason in row["reasons"])
 
@@ -304,12 +423,12 @@ def test_score_rows_filters_and_sorts():
         _row(code="300001", name="创业板"),  # 过滤
         _row(code="600003", name="ST测试"),  # 过滤
     ]
-    scored = score_rows(rows, max_board=3, sector_n={"AI": 5})
+    scored = score_rows(rows, max_board=3, sector_n={"AI": 5}, concept_n={"BK1090": 60})
     assert [item["code"] for item in scored] == ["600001", "000002"]
     assert scored[0]["score"] > scored[1]["score"]
 
 
-def test_score_rows_derives_sector_counts_when_not_given():
+def test_score_rows_derives_counts_when_not_given():
     rows = [
         _row(code="600001", sector="AI"),
         _row(code="000002", sector="AI"),
@@ -319,4 +438,7 @@ def test_score_rows_derives_sector_counts_when_not_given():
     by_code = {item["code"]: item for item in scored}
     assert by_code["600001"]["sector_zt"] == 2
     assert by_code["600003"]["sector_zt"] == 1
-    assert by_code["600001"]["dims"]["sector"] == 4
+    assert by_code["600001"]["dims"]["industry"] == 1
+    # 概念在没传 concept_n 时按行内 concepts 的 hits 推当日最强
+    assert by_code["600001"]["concept_zt"] == 60
+    assert by_code["600001"]["dims"]["concept"] == 14

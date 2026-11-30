@@ -45,7 +45,8 @@ const ROLE_VARIANT: Record<CandidateRole, "default" | "secondary" | "outline"> =
 
 /** 各维度满分，与 `backend/app/analysis/domain/scoring.py` 的 DIM_MAX 对齐（只用于画条）。 */
 const DIM_MAX: Record<keyof CandidateDims, number> = {
-  sector: 22,
+  concept: 14,
+  industry: 8,
   seal: 22,
   time: 15,
   height: 15,
@@ -57,7 +58,8 @@ const DIM_MAX: Record<keyof CandidateDims, number> = {
 };
 
 const DIM_ORDER: (keyof CandidateDims)[] = [
-  "sector",
+  "concept",
+  "industry",
   "seal",
   "time",
   "height",
@@ -68,7 +70,8 @@ const DIM_ORDER: (keyof CandidateDims)[] = [
 ];
 
 const DIM_LABEL: Record<keyof CandidateDims, string> = {
-  sector: "题材",
+  concept: "概念",
+  industry: "行业",
   seal: "封单",
   time: "封板时间",
   height: "连板高度",
@@ -140,6 +143,7 @@ function CandidateDetail({ item }: { item: Candidate | null }) {
             </CardTitle>
             <CardDescription>
               {item.trade_date}
+              {item.concept ? ` · ${item.concept}` : ""}
               {item.sector ? ` · ${item.sector}` : ""}
             </CardDescription>
           </div>
@@ -327,7 +331,7 @@ export function CandidatesPage() {
               />
             ) : (
               <div className="max-h-[calc(100vh-260px)] overflow-auto">
-                <Table className="min-w-[640px]">
+                <Table className="min-w-[760px]">
                   <TableHeader className="sticky top-0 z-10 bg-card">
                     <TableRow>
                       <TableHead className="w-16">代码</TableHead>
@@ -335,7 +339,8 @@ export function CandidatesPage() {
                       <TableHead className="text-right tabular-nums">总分</TableHead>
                       <TableHead>角色</TableHead>
                       <TableHead className="text-right tabular-nums">连板</TableHead>
-                      <TableHead>题材</TableHead>
+                      <TableHead>概念</TableHead>
+                      <TableHead>行业</TableHead>
                       <TableHead className="text-right tabular-nums">封单比</TableHead>
                     </TableRow>
                   </TableHeader>
@@ -363,6 +368,18 @@ export function CandidatesPage() {
                         </TableCell>
                         <TableCell className="text-right text-xs tabular-nums">
                           {item.board_count ?? "—"}
+                        </TableCell>
+                        <TableCell className="max-w-[120px] truncate text-xs">
+                          {item.concept ? (
+                            <span>
+                              {item.concept}
+                              <span className="ml-1 text-muted-foreground tabular-nums">
+                                {item.concept_zt}
+                              </span>
+                            </span>
+                          ) : (
+                            <span className="text-muted-foreground">—</span>
+                          )}
                         </TableCell>
                         <TableCell className="max-w-[140px] truncate text-xs text-muted-foreground">
                           {item.sector ?? "—"}

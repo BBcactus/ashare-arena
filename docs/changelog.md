@@ -11,6 +11,27 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：候选池打分加入概念维度，板块 22 分拆成概念 14 + 行业 8（v5，item 352）
+
+- 背景（`docs/design/concept-sectors.md` §4 S2）：候选池的板块分只数**行业**同伙涨停家数（`backend/app/analysis/domain/scoring.py` 旧的 `score_sector`，≥11/≥8/≥5/≥3/≥2 家 → 22/18/14/9/4 分），一只票在行业里没同伙、但在主线概念里（人形机器人横跨机械/电子/汽车）最多只拿 2 分。设计文档原推荐 `max(行业, 概念)` 不动权重，owner 否掉：「炒股炒的是信息」，概念必须**独立计分且权重高于行业**。
+- 口径（v5）：`DIM_MAX` 里 `sector:22` 拆成 `concept:14` + `industry:8`（总分仍 100）。
+  - **行业**保持绝对阶梯：同行业涨停 ≥11/≥8/≥5/≥3/≥2 家 → 8/6/4/2/1 分。
+  - **概念**用「占当日最强概念的比例」阶梯：≥0.90/≥0.70/≥0.50/≥0.30/≥0.12 → 14/11/8/5/2 分。理由：涨停池总量天差 20 倍（实测 2026-11-20 最强概念 7 家、11-27 130 家），绝对阈值会让清淡日全场低分。
+  - **归属**用 `sector_member`（join `sector_meta.kind='concept'`），过滤动态板块（复用 marketdata `DYNAMIC_BOARD_KEYWORDS`）、宽基/资金/事件类黑名单（`CONCEPT_EXCLUDE_KEYWORDS`），再加「成分 > `CONCEPT_MAX_MEMBERS`(900) 只即选股标签」过滤——否则「专精特新」(1253 只)、「央国企改革」(1451 只) 会长期霸占「当日最强概念」。不用 `stock_theme.themes`：它只覆盖热股。
+  - **角色**（`judge_role`）阈值不变，但入参换成 `resonance_board_hits` = max(行业家数, 概念档位折算的行业等效家数)（14→11、11→8、8→5、5→3、2→2）。直接喂概念家数会因概念同伙天然多而几乎全员「补涨」。
+- 输出：`candidates` 新增 `concept`（最强概念名）、`concept_zt`（该概念涨停家数）、`concepts`（`[{board_code,board_name,hits}]`，按 hits 降序 ≤3 个，迁移 `20261257_candidate_concepts`）；`dims` 键从 `sector` 变为 `concept`/`industry`；`reasons` 区分「概念·华为概念 涨停69家（当日最强69家），当日主线」与「行业·通信服务 涨停3家，弱联动」；`ENGINE_VERSION` 升 `v5`。
+- 性能：候选池一次查 `sector_member`（85,927 行）+ 一次涨停池，在仓储里内存聚合，无 N+1；单日重算实测 1.1s（含查库与写入）。
+- 2026-11-30 真库对照（一次性库，同一批 187 只候选）：
+  - 板块分均值 13.65 → 14.44、中位数 14 → 16；总分均值 57.56 → 58.32、中位数 57.2 → 58.2。
+  - 角色：观察 58 → 22、跟风 90 → 114、补涨 29 → 41，伪龙头 8 / 卡位 1 / 空间板 1 / 真龙 0 不变。
+  - top5：证通电子 92.00→94.00（卡位）、常山北明 88.00→88.00、荣联科技 84.00→84.00、拓维信息 81.00→83.00、中嘉博创 75.00→82.00（排名 12→5）。
+  - 行业分散但概念集中（升分样例）：深圳华强 59.00→70.00（其他电子 2 家 / 华为概念 69 家，排名 83→19，观察→跟风）；新疆火炬 57.00→69.00（燃气Ⅱ 1 家 / 机器人概念 66 家，99→24）；征和工业 56.00→68.00（摩托车 1 家 / 机器人 66 家，106→29）；爱仕达 57.00→68.00（小家电 2 家 / 机器人 66 家，97→28）。
+  - 反向（行业扎堆但概念弱）：中南文化 74.00→60.00（行业 22 家、影视概念仅 7 家），川润股份 71.00→62.00、大位科技 75.00→66.00。
+- 前端：`frontend/src/pages/CandidatesPage.tsx` 把「题材」列换成「概念」（显示概念名 + 当日涨停家数）并新增「行业」列；`DIM_MAX`/`DIM_ORDER`/`DIM_LABEL` 换 concept/industry；详情副标题同时显示概念与行业。`frontend/src/lib/types.ts` 增加 `CandidateConcept` 与 `concept`/`concept_zt`/`concepts` 字段。
+- 文档：`docs/data-model.md` §8（字段 + v5 口径段）、`docs/standards/api-contract.md` §3.11、`docs/glossary.md`（新增「概念板块」「行业板块」，禁止再用「题材」混指）、`docs/mcp-tools.md`（`candidate_get` 七维→8 维）、`docs/design/concept-sectors.md` S2 补落地记录与多日实测表。
+- 验证（真实退出码）：`ruff check app tests` EXIT=0；`pytest tests/test_analysis_scoring.py tests/test_analysis_candidates.py -q` → 149 passed EXIT=0；一次性库（`ashare_arena_item352`，全量数据克隆 + `alembic upgrade head`）`pytest tests/ -q` → 4149 passed / 5 skipped EXIT=0（rebase 到 develop 后的全量；rebase 前为 4138）；`python scripts/check_docs.py` → 0 error 0 warning EXIT=0；前端 `typecheck` / `lint` / `lint:ui`（新增 0）/ `test`（266 passed）/ `build` 全 EXIT=0。
+- 风险：① 口径切换是一次断点，历史 `candidates` 行仍是 v3（`engine_version` 可区分），跨日排名对比要按版本分组；② 概念归属用静态 `sector_member` 快照，新概念入池当天可能还没成员；③ 「行业扎堆但概念弱」的票分数会明显下降（如中南文化 −14），这是有意的口径取舍。
+
 ### ✅ 已落地：龙虎榜席位 payload 带 `grade`/`tags`（item 350 / 方案 S4，2026-11-30 报）
 
 - 背景（依据 `docs/design/concept-sectors.md` §4 S4）：`/market/lhb/detail` 与 MCP `dragon_tiger_get` 的每个席位此前只有 `alias`（游资名号），前端/agent 拿不到 `lhb_seat_stats` 的评级与打法标签，只能自己去 `/market/lhb/seats` 拼。S4 要求席位直接带 `grade`（S/A/B/观察池）与 `tags`（如 `["打板","高胜率"]`）。

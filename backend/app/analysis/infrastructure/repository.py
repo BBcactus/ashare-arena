@@ -8,15 +8,22 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analysis.application.scoring import CandidateSource
+from app.analysis.domain.scoring import is_scoring_concept
 from app.analysis.infrastructure.models import CandidateRow
 from app.marketdata.infrastructure.models import (
     EmotionDaily,
     LhbStockStat,
+    SectorMember,
+    SectorMeta,
     StockFlow,
     StockTheme,
     ZtPool,
 )
 from app.shared.kernel.time import to_cn
+
+#: 概念成员上限：超过它的概念是「选股标签」而不是题材（专精特新 1253 只、
+#: 央国企改革 1451 只、新能源车 726 只仍算题材），不参与主线共振计分。
+CONCEPT_MAX_MEMBERS = 900
 
 
 def _time_of(value: Any):
@@ -70,6 +77,7 @@ class SqlCandidateSource:
 
         rows: list[dict[str, Any]] = []
         sector_counts: dict[str, int] = {}
+        concepts, concept_counts = await self._load_concepts({stock.code for stock in pool})
         for stock in pool:
             theme = themes.get(stock.code)
             # zt_pool.sector 缺失时用个股题材里的行业兜底（题材表按代码+交易日一一对应）。
@@ -91,6 +99,7 @@ class SqlCandidateSource:
                     "break_count": stock.break_count,
                     "turnover_pct": stock.turnover_pct,
                     "sector": sector,
+                    "concepts": concepts.get(stock.code, []),
                     "themes": list(theme.themes or []) if theme else [],
                     "main_pct": flow.main_pct if flow else None,
                     "main_net": flow.main_net if flow else None,
@@ -110,7 +119,58 @@ class SqlCandidateSource:
             max_board=int(max_board),
             sector_counts=sector_counts,
             rows=rows,
+            concept_counts=concept_counts,
         )
+
+    async def _load_concepts(
+        self, pool_codes: set[str]
+    ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:
+        """当日涨停票的概念归属（每票最强前 3）与各概念涨停家数。
+
+        一次查 ``sector_member``（kind=concept）在内存里聚合，不做 N+1：候选池约 190 只、
+        每票 20–45 个概念，单独查是 190 次往返。归属用静态成员快照，与当日涨停池求交，
+        得到「该概念今天有几家涨停」。
+
+        两条过滤：``is_scoring_concept`` 过滤动态/宽基/资金风格；成分超过
+        ``CONCEPT_MAX_MEMBERS`` 的板块当「选股标签」处理（专精特新 1253 只、
+        央国企改革 1451 只），不然它们会长期占据「当日最强概念」，把真实题材压下去。
+        """
+        members = (
+            await self._session.execute(
+                select(SectorMember.board_code, SectorMember.code, SectorMeta.board_name)
+                .join(SectorMeta, SectorMeta.board_code == SectorMember.board_code)
+                .where(SectorMeta.kind == "concept")
+            )
+        ).all()
+
+        names: dict[str, str] = {}
+        board_members: dict[str, list[str]] = {}
+        board_sizes: dict[str, int] = {}
+        for board_code, code, board_name in members:
+            if not is_scoring_concept(board_name):
+                continue
+            names[board_code] = board_name or ""
+            board_sizes[board_code] = board_sizes.get(board_code, 0) + 1
+            if code in pool_codes:
+                board_members.setdefault(board_code, []).append(code)
+
+        board_members = {
+            board_code: codes
+            for board_code, codes in board_members.items()
+            if board_sizes[board_code] <= CONCEPT_MAX_MEMBERS
+        }
+        concept_counts = {board_code: len(codes) for board_code, codes in board_members.items()}
+        by_code: dict[str, list[dict[str, Any]]] = {}
+        for board_code, codes in board_members.items():
+            hit = concept_counts[board_code]
+            for code in codes:
+                by_code.setdefault(code, []).append(
+                    {"board_code": board_code, "board_name": names[board_code], "hits": hit}
+                )
+        for items in by_code.values():
+            items.sort(key=lambda item: (-item["hits"], item["board_code"]))
+            del items[3:]
+        return by_code, concept_counts
 
 
 class SqlCandidateRepository:
@@ -161,6 +221,9 @@ class SqlCandidateRepository:
             "board_count": row.board_count,
             "sector": row.sector,
             "sector_zt": row.sector_zt,
+            "concept": row.concept,
+            "concept_zt": row.concept_zt,
+            "concepts": row.concepts,
             "seal_pct": row.seal_pct,
             "seal_amount": row.seal_amount,
             "break_count": row.break_count,
