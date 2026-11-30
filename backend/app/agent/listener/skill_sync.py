@@ -12,7 +12,8 @@
 - 下载后先校验 `zip_sha256`，解压时再逐文件比对清单里的 sha256——只校验版本号等于
   信任一个可能被代理截断的包；
 - 解压到带 pid/uuid 的临时目录，整包校验通过才换；换法是「旧目录改名 `.prev` →
-  临时目录改名正式名」，rename 失败把 `.prev` 换回来；
+  临时目录改名正式名」，rename 失败把 `.prev` 换回来；Windows 上目录改名被占用
+  （WinError 5/32）时退回「逐个文件就地覆盖」，旧文件备份成 `.bak-<时间戳>`；
 - 目标目录是符号链接、或里面是 git 工作区（`<target>/.git`）时**拒绝替换**：仓库手跑
   布局下误删的是别人的源码，不是安装产物；
 - 失败只 warning + 退避（5 分钟起翻倍，封顶一个同步周期），不抛到唤醒循环——技能包旧
@@ -40,6 +41,20 @@ SKILL_NAME = "ashare-arena"
 MANIFEST_NAME = "manifest.json"
 PREV_SUFFIX = ".prev"
 TMP_PREFIX = ".ashare-arena.tmp-"
+
+#: Windows 上「目标被占用 / 没权限」的错误码：5 拒绝访问，32 文件被另一进程占用
+_BUSY_WINERRORS = frozenset({5, 32})
+
+
+def _replace_blocked(exc: OSError) -> bool:
+    """rename/删除目标目录失败是不是「被占用或没权限」——只有这类才就地覆盖。
+
+    Windows 对应 WinError 5 / 32（`PermissionError` 已覆盖 5）；POSIX 只认
+    `PermissionError`（EACCES/EPERM），其它 IO 错误仍按失败上报。
+    """
+    if isinstance(exc, PermissionError):
+        return True
+    return getattr(exc, "winerror", None) in _BUSY_WINERRORS
 
 #: 默认同步周期（小时）：服务端文档不是分钟级变化，6 小时足够且几乎无成本
 DEFAULT_INTERVAL_HOURS = 6.0
@@ -257,7 +272,12 @@ class SkillSyncer:
             raise SkillSyncError(f"{target} 里是 git 工作区，拒绝自动替换")
 
     def _swap(self, tmp: Path) -> None:
-        """旧目录改名 `.prev` → 新目录改名正式名；失败把 `.prev` 换回来。"""
+        """旧目录改名 `.prev` → 新目录改名正式名；被占用时退回就地覆盖。
+
+        Windows 上目标目录里只要有一个文件被别的进程打开（杀软扫描、编辑器、
+        正在跑的子进程），rename 就报 WinError 5/32。这时换不了目录，但覆盖
+        没被锁的文件仍然可以——改走 `_copy_in_place`，旧文件先备份。
+        """
         target = self.target
         prev = target.with_name(target.name + PREV_SUFFIX)
         if prev.is_symlink() or prev.is_file():
@@ -269,6 +289,9 @@ class SkillSyncer:
             try:
                 target.rename(prev)
             except OSError as exc:
+                if _replace_blocked(exc) and target.is_dir() and not target.is_symlink():
+                    self._copy_in_place(tmp)
+                    return
                 raise SkillSyncError(f"旧技能目录改名失败：{exc}") from exc
         try:
             tmp.rename(target)
@@ -278,7 +301,61 @@ class SkillSyncer:
                     prev.rename(target)
                 except OSError:  # pragma: no cover - 回滚再失败只能把现场留在 .prev
                     logger.error("回滚失败：旧技能目录还在 %s，请手工改名回 %s", prev, target)
+            if _replace_blocked(exc) and target.is_dir() and not target.is_symlink():
+                self._copy_in_place(tmp)
+                return
             raise SkillSyncError(f"新技能目录启用失败：{exc}") from exc
+
+    def _copy_in_place(self, tmp: Path) -> None:
+        """就地覆盖安装：被覆盖的旧文件逐个备份到 `.bak-<时间戳>`，清单最后写。
+
+        `tmp` 里除 `manifest.json` 外都是清单声明的文件；清单最后落盘，保持与
+        正常换装同一个不变量：目标目录里出现新清单才算整包完整。
+        旧包里多出来、新包不再声明的文件不删——它们此刻多半正被占用，删不掉；
+        留给下一次正常换装清理。
+        """
+        target = self.target
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        backup_root = target.with_name(f"{target.name}.bak-{stamp}-{uuid.uuid4().hex[:4]}")
+        copied = 0
+        try:
+            for source in sorted(tmp.rglob("*")):
+                if not source.is_file():
+                    continue
+                relative = source.relative_to(tmp)
+                if relative.as_posix() == MANIFEST_NAME:
+                    continue
+                destination = target / relative
+                try:
+                    if destination.exists():
+                        kept = backup_root / relative
+                        kept.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(destination, kept)
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, destination)
+                except OSError as exc:
+                    raise SkillSyncError(
+                        f"就地覆盖 {destination} 失败（旧文件备份在 {backup_root}）：{exc}"
+                    ) from exc
+                copied += 1
+            old_manifest = target / MANIFEST_NAME
+            if old_manifest.exists():
+                kept = backup_root / MANIFEST_NAME
+                kept.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(old_manifest, kept)
+            shutil.copy2(tmp / MANIFEST_NAME, target / MANIFEST_NAME)
+        except OSError as exc:
+            raise SkillSyncError(
+                f"就地覆盖 {target} 失败（旧文件备份在 {backup_root}）：{exc}"
+            ) from exc
+        shutil.rmtree(tmp, ignore_errors=True)
+        # 事件名固定，方便从日志统计 Windows 兜底发生了多少次（docs/agent-listener.md）
+        logger.info(
+            "skill_sync.fallback_copy target=%s files=%d backup=%s",
+            target,
+            copied,
+            backup_root,
+        )
 
     # -- 退避 -----------------------------------------------------------
 

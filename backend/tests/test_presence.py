@@ -85,6 +85,20 @@ async def test_heartbeat_without_version_is_not_outdated() -> None:
     assert payload["outdated"] is False
 
 
+async def test_previous_release_is_outdated_after_bump() -> None:
+    """1.2.0 的机器接到 1.2.1 服务端心跳应答时，必须被判为可更新。
+
+    更新通道就靠心跳里的 `outdated` 与 `latest_version`：版本 bump 后若不触发，
+    自动更新等于没接上，owner 只能手工换包。
+    """
+    repo = FakeRepo()
+    payload = await heartbeat(
+        repo, agent_id=3, version="1.2.0", capabilities=list(CAPABILITIES)
+    )
+    assert payload["latest_version"] == __version__
+    assert payload["outdated"] is True
+
+
 async def test_online_expires_after_ttl() -> None:
     at = now_utc()
     assert is_online(at, now=at)

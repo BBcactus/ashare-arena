@@ -11,6 +11,20 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：listener 1.2.1 + skill_sync 的 Windows 占用兜底（2026-11-30）
+
+- 背景：`backend/app/agent/listener/__init__.py:19` 停在 `1.2.0`，服务端 `/listener/version` 与心跳 `latest_version` 都读它，版本没动 → 自动更新通道判定「已最新」不触发，owner 每次手工换包。另有 `skill_sync` 在 Windows 遇到 `WinError 5/32` 直接失败。
+- 版本来源核查（改前）：发布版本只有一处——`backend/app/agent/listener/__init__.py:19`；`/listener/version`、`/package` 响应头、`/status`、心跳与 `presence_map`、`daemon._maybe_auto_update`、PS1/sh 安装脚本全部从 `__version__` 或接口读取，无第二处发布常量。其余 `1.2.0` 是**能力下限或历史记录**，语义不同、不 bump：`backend/app/agent/listener/bundle.py:56`（README「要求 listener ≥ 1.2.0」）、`backend/app/identity/api/install_docs.py:150-151`、`backend/app/identity/application/onboarding.py:138`、`docs/agent-listener.md`、`docs/prompt-management.md`、`docs/changelog.md` 历史条目；测试 `backend/tests/test_install_docs.py:241`、`backend/tests/test_user_auth.py:378` 断言的下限文案、`backend/tests/test_server_prompt_snapshot.py:123` 的 fixture 均保持 1.2.0。
+- 版本 bump：`__version__ = "1.2.1"`。更新判定是相等比较（`version != __version__` 即 `outdated`），旧机必被判可更新；不改协议、不加兼容分支。
+- skill_sync 兜底（`backend/app/agent/listener/skill_sync.py`）：
+  - `:46` `_BUSY_WINERRORS = frozenset({5, 32})`、`:49` `_replace_blocked(exc)`：`PermissionError` 或 `winerror ∈ {5,32}` 才兜底；POSIX 与其它 `OSError` 行为不变。
+  - `:274` `_swap()`：`target.rename(prev)` 或 `tmp.rename(target)` 因占用失败时，改走 `_copy_in_place(tmp)`；其它错误仍按原逻辑抛 `SkillSyncError` 并回滚 `.prev`。
+  - `:309` `_copy_in_place()`：按临时目录逐个 `copy2` 覆盖，被覆盖的旧文件先备份到 `<target>.bak-<YYYYmmdd-HHMMSS>-<4位>`，新 `manifest.json` 最后写（与正常换装同一不变量）；成功后删临时目录并记 `skill_sync.fallback_copy target=… files=… backup=…`；失败抛 `SkillSyncError`，信息带目标文件路径、备份目录与原始异常。兜底不删「新包已移除的旧文件」（多半正被占用），留给下一次正常换装。
+- 用例：`backend/tests/test_skill_sync.py:314` 模拟 `PermissionError` 走就地覆盖并断言 `.bak-*` 保留旧内容、日志事件、无 tmp 残留；`:353` 兜底 copy 再失败时断言错误含文件路径与原始异常、旧安装未被破坏；`backend/tests/test_listener_distribution.py:456` 扫描 `backend/app/**/*.py` 断言发布版本串只出现在 `listener/__init__.py`；`backend/tests/test_presence.py:88` 断言 1.2.0 机器在 1.2.1 心跳下 `outdated=True`。
+- 文档：`docs/agent-listener.md` §15 写明发布版本与能力下限的区别、单一来源测试、skill_sync 兜底路径与日志/备份语义；§15.1 坑表补一行。
+- 验证（真实退出码）：`ruff check app tests` EXIT=0、`ruff check scripts` EXIT=0；一次性 WSL PG16（`/tmp/arena_pg_1121`，端口 55471，`alembic upgrade head` EXIT=0）全量 `pytest -q` → **3944 passed, 36 skipped**，EXIT=0；`python scripts/check_docs.py` 0 error 0 warning，EXIT=0；`python -m scripts.check_changelog_monotonic` EXIT=0。
+- 剩余风险：① 兜底只按清单覆盖，不删除新包已移除的旧文件，极端情况下技能目录会多留旧文件；② `.bak-*` 不自动清理，长期多次兜底会累积；③ 兜底只在目标目录可读且未锁文件可写时有效，整目录（含每个文件）都被锁时仍会失败并报错，需要用户关掉占用进程；④ 版本 bump 是否真正触发自动更新仍取决于 owner 机器的心跳与空闲窗口，本片未动 owner 本机已装包。
+
 ### ✅ 已落地：下一次唤醒附「静默期资讯摘要」（owner 2026-11-30）
 
 - 问题：静默期资讯按 item 323 累计到窗口结束再投，但**修复前**被 `quiet_hours` 跳过的事件只在 `subscription_skip` 里留了一行 `reason='quiet_hours'`，从没进过任何资讯批——agent 永远不知道昨晚发生了什么。
