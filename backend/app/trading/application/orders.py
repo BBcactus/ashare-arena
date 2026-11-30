@@ -41,6 +41,7 @@ from app.trading.application.anomaly import (
 )
 from app.trading.application.autoexec_gate import ensure_autoexec_allowed
 from app.trading.application.breaker import active_breaker, trip_daily_loss
+from app.trading.application.contest_gate import ensure_contest_trading_open
 from app.trading.application.events import order_event, rejected_event
 from app.trading.application.kill_switch import ensure_not_killed
 from app.trading.application.mandate import ensure_day_start_equity
@@ -125,7 +126,8 @@ async def _default_binding_account(
 
     为什么不直接取 `bindings[0]`：仓库按 `is_default` 倒序给第一条，现在这条恰好是个人户，
     但那是数据巧合——agent 只绑了比赛户（`source='contest'`）时，默认户就该是比赛户。
-    比赛账户**可交易**（owner 2026-11-24 定），这里只决定「不传 account_id 时落到哪个户」。
+    比赛账户**在赛期内可交易**（owner 2026-11-24 定；报名期/赛后的开仓锁定见
+    `trading.application.contest_gate`，item 361），这里只决定「不传 account_id 时落到哪个户」。
     """
     fallback: Account | None = None
     for binding in bindings:
@@ -311,6 +313,13 @@ async def place_order(
                         "hint": "换一个交易类角色，或让管理员在角色里开启交易",
                     },
                 )
+        # ---- 比赛账户闸门（item 361）：报名期/赛后锁定开仓，赛期内放行 ----
+        # 与角色闸门同一定位：这是**账户所属比赛的赛期状态**，不是行情/资金问题，
+        # 所以在任何行情判定之前拒，理由才不会被误报成 quote.stale。
+        # 判据只有 `ensure_contest_trading_open` 一处；只拦 BUY（平仓永远放行），
+        # 非比赛账户与卖单在该函数里直接返回。开赛解锁不需要额外动作：phase 按
+        # start_date 推导，到日子自动 running。
+        await ensure_contest_trading_open(repo, account, side=side, today=today)
         # 全局紧急停止：事故态下不看行情、不算额度，直接拒（撤单不经过这里）
         await ensure_not_killed(repo)
         # 自动执行总开关（item 136）：平台唤醒（held）且 agent 没开 autoexec 时，

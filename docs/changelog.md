@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：比赛账户锁——报名期锁定开仓、开赛日自动解锁（item 361，2026-11-30 报）
+
+- 背景（`docs/design/contest-lifecycle.md` 缺口 1）：报名通过即建比赛账户且立即可交易，下单链上没有赛期状态判据，报名期就能预跑成绩。owner 目标：报名时预划账户、边界锁定无法交易；开赛只解锁交易。
+- 判据：新增 `backend/app/trading/application/contest_gate.py::ensure_contest_trading_open(repo, account, *, side, today)`，**只有这一处**。仅对 `account.is_contest` 且 `side is BUY` 生效；用 `ContestTradeGate.phase(today)` 判定：`running` 放行，`applying/published/draft` → `contest.not_started`（detail 带 `contest_id/contest/status/phase/start_date/end_date`，消息写「比赛 X 未开赛」并预告开赛日），`settling/finished/archived` → `contest.finished`，`cancelled` → `contest.cancelled`，比赛行缺失 → `contest.not_found`（fail-closed）。
+- 接入点：`backend/app/trading/application/orders.py::place_order` 在角色闸门之后、`ensure_not_killed` 之前调用。REST `/order`、MCP `order.place`、策略引擎都汇到同一个 `place_order`，因此不再有第二个入口需要改。
+- 跨域读：`TradingRepository` 新增只读 `contest_trade_gate(contest_id) -> ContestTradeGate | None`；`backend/app/trading/infrastructure/sql_repository.py` 用 `table("contest", ...)` 投影 `id/name/status/start_date/end_date/settled_at`，不 import 比赛域 ORM。`ContestTradeGate.phase()` 复制 `Contest.phase` 口径（phase 都是「推导值」，不落库），两边改规则要一起改。
+- 边界：只拦开仓——平仓与撤单永远放行（与角色闸门同一口径），避免赛后账户被锁出裸仓；查询/持仓/资金/流水不经过闸门，报名期照常可看；非比赛账户直接返回、不查比赛表。开赛解锁不需要额外动作：phase 由 `start_date` 推导，到日子自然 `running`，人工推 `running` 也即时生效。已有归档只读逻辑（`SettleContest` → `archive_account`）未重复实现。
+- 测试：`backend/tests/test_contest_account_lock.py`（未开赛拒 + 错误码/detail 断言、赛期内放行、按日期自动解锁、settling/finished/archived/cancelled 仍拒、个人账户不受影响、比赛行缺失 fail-closed、卖单放行）；`backend/tests/test_contest_trade_gate_db.py`（真库投影列映射与 phase 边界）；`test_trading_order_flow.py` 的 FakeRepo 增加 `contest_gates`/`contest_trade_gate`，`_add_contest_account` 默认挂 running 比赛，既有账户维度用例语义不变。
+- 文档：`docs/risk-control.md` 新增 §五·补四；`docs/api-reference.md` 的 `/order` 前置链与拒单码表补 `contest.*`。
+- 验证（真实退出码，一次性库 `ashare_arena_item361_test`，未写 `ashare_arena_uuid_v1`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests/ -q` → `4134 passed, 46 skipped` EXIT=0。
+- 未做：闸门只拦开仓，不拦卖单/撤单（按现有风控惯例：平仓与撤单永远放行）。若缺口 1 后续要求「报名期连撤单也禁」，需要另加判据并单独回归。
+
 ### ✅ 已落地：开赛时提示词为空必须拒绝（item 365，2026-11-30 报）
 
 - 背景：item 358-A 让比赛提示词可编辑（PR #199），但 `applying→running` 没有「空提示词禁开赛」的硬校验——一旦有路径落进空白正文，开赛下发出去的 `prompt` 就是空串，agent 拿不到比赛规则，等于没有赛制。

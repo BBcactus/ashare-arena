@@ -79,6 +79,8 @@ class FakeRepo:
         self.playbooks: dict[int, str] = {}
         # D2：playbook_id → key（账户主打法解析用）
         self.playbook_keys: dict[int, str] = {}
+        # item 361：contest_id → 赛期闸门投影；缺省 = 比赛行不存在（fail-closed）
+        self.contest_gates: dict[int, object] = {}
         self.securities = {"600000": Security("600000", "浦发银行", "SH", "main", False, "listed")}
         self._next_order_id = 1
         self.commits = 0
@@ -122,6 +124,9 @@ class FakeRepo:
 
     async def agent_playbook_key(self, agent_id: UUID):
         return self.playbooks.get(agent_id)
+
+    async def contest_trade_gate(self, contest_id: int):
+        return self.contest_gates.get(contest_id)
 
     async def playbook_key_by_id(self, playbook_id: int):
         return self.playbook_keys.get(playbook_id)
@@ -1051,6 +1056,18 @@ def _add_contest_account(
             source="contest",
             contest_id=1,
         )
+    )
+    # item 361：比赛账户默认给一个「赛期内」的比赛行，账户维度用例才不用关心闸门；
+    # 锁定/未开赛/已结束的用例在 test_contest_account_lock.py 里显式覆盖。
+    from app.trading.domain.ports import ContestTradeGate
+
+    repo.contest_gates[1] = ContestTradeGate(
+        contest_id=1,
+        name="测试赛",
+        status="running",
+        start_date=date(2026, 11, 1),
+        end_date=date(2026, 12, 31),
+        settled_at=None,
     )
 
 
