@@ -94,6 +94,7 @@ from app.marketdata.infrastructure.eastmoney import EastmoneyCalendarAdapter
 from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
 from app.marketdata.infrastructure.index_quotes import IndexQuoteCache
 from app.marketdata.infrastructure.listing import ListingAwareQuotePort, ListingIndexResolver
+from app.marketdata.infrastructure.ratelimit import HostRateLimiter
 from app.marketdata.infrastructure.sector_flow_local import LocalSectorFlowAdapter
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.marketdata.infrastructure.transport import build_client
@@ -142,6 +143,8 @@ class MarketDataContainer:
         self._sources: dict[tuple[str, str | None], Any] = {}
         # 源级熔断器：start() 里按 settings 建，套在共享 client 上（见 circuit.py）
         self.breaker: SourceCircuitBreaker | None = None
+        # 源级限速：按 host 令牌桶，所有适配器共用同一个 client 也就共用一份配额
+        self.rate_limiter: HostRateLimiter | None = None
 
         self.cache = TTLCache()
         self.raw_store = RawStore(
@@ -238,10 +241,18 @@ class MarketDataContainer:
             failure_threshold=s.marketdata_circuit_failures,
             cooldown_seconds=s.marketdata_circuit_cooldown,
         )
+        # 源级限速：按 host 令牌桶，事前掐住任何调用方的扇出（item 327）。与熔断
+        # 共用同一个 client，组合顺序见 transport.build_client（熔断在外、限速在内）。
+        self.rate_limiter = HostRateLimiter(
+            rate=s.market_upstream_rate_limit,
+            burst=s.market_upstream_rate_burst,
+            max_wait=s.market_upstream_rate_max_wait,
+        )
         self._client = build_client(
             headers=registry.default_headers(primary_cls),
             timeout=s.http_timeout,
             breaker=self.breaker,
+            limiter=self.rate_limiter,
         )
         self._ctx = registry.SourceContext(
             client=self._client,

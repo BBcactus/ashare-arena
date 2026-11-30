@@ -34,6 +34,7 @@ from app.marketdata.infrastructure.auction_source import (
     MAX_PAGES,
     PAGE_SIZE,
 )
+from app.marketdata.infrastructure.circuit import UpstreamBlocked
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.time import MARKET_CLOSE, combine_cn, now_cn, to_cn
 
@@ -207,6 +208,10 @@ class EastmoneyDailySnapshotAdapter:
                 if isinstance(diff, dict):  # 上游偶发返回 dict 形态
                     diff = list(diff.values())
                 return int(data.get("total") or 0), list(diff)
+            except UpstreamBlocked as exc:
+                # 熔断冷却 / 限速等待超时：一个字节都没发，别再退避重试
+                last = exc
+                break
             except (httpx.HTTPError, ValueError) as exc:
                 last = exc
                 if attempt < self._retries - 1:
