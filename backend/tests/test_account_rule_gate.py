@@ -9,7 +9,7 @@
 
 为什么用假仓储：闸门是用例层的纯判断（读 `account.rules` + 一次主打法只读查询），
 假仓储能精确断言「没入队、没冻结、拒单原因码对不对」；真库的列映射由
-`tests/test_account_rules.py` 与迁移用例覆盖。
+`tests/test_account_board_gate_db.py` 覆盖（建临时账户、用真仓储读回规则再跑判据）。
 """
 from __future__ import annotations
 
@@ -84,8 +84,8 @@ async def test_board_gate_rejects_buy_on_unopened_board():
         await place_order(repo, market, _settings(), _buy("300750"), now=NOW)
 
     assert excinfo.value.code == CODE_BOARD
-    # agent 读得懂就能自己改：说清哪个板块、本账户允许什么
-    assert "创业板" in excinfo.value.message
+    # agent 读得懂就能自己改：说清哪个板块（中文 + key）、本账户允许什么
+    assert "创业板（gem）" in excinfo.value.message
     assert "主板" in excinfo.value.message
     assert excinfo.value.detail["board"] == "gem"
     assert excinfo.value.detail["allowed_boards"] == ["main"]

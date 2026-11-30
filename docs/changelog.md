@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：可交易板块闸门收口——真库映射覆盖 + 拒单文案带板块 key（item 370，2026-11-30 报）
+
+- 背景与核查：owner 要求「可交易板块做到代码里，不要只靠提示词」。核查结论是**闸门早在 item 275 S2 就落地了**：`backend/app/trading/application/orders.py:445-467` 调 `backend/app/trading/domain/account_rules.py::check_account_rules`，拒单码 `risk.mandate.board`，只拦 BUY，规则缺失/空按 `{main}` fail-closed，判据只此一处。本片不重复造第二道闸门，只补缺口（任务前提「orders.py 完全不校验板块」已过时）。
+- 拒单文案：`check_account_rules` 的板块 message 从「账户未开通创业板权限，不能买入 300750；本账户允许买入的板块：主板」改成「本账户未开通创业板（gem）买入权限，不能买入 300750；本账户可买板块：主板」——带上机器可读的板块 key，agent 不用翻 `detail` 才知道该开哪个板块。
+- 错误码不改名：任务建议的 `risk.mandate.board_forbidden` **没有采用**，继续用 `risk.mandate.board`。理由：`docs/glossary.md`、`docs/risk-control.md`、`docs/trading-engine.md`、`docs/design/account-level-config.md` 与已接入的 agent 都按现码对接，改名会造出两套口径；且 rejection 码只在 `docs/api-reference.md` 一张表里维护。
+- 真库覆盖（本片唯一的实质缺口）：新增 `backend/tests/test_account_board_gate_db.py`——建临时 `capital_account`，用真 `SqlTradingRepository` 把 `allowed_boards`（`text[]` + 迁移 `server_default '{main}'`）读回成 `AccountRules`，再跑 `check_account_rules`：没写列的账户只放行主板、创业板买入被拒（码/message/detail 全断言）、`{main,gem}` 放行、显式 `{}` 一个板块都不许买、卖出永不拦；用例自清，不碰种子数据。此前该列映射只有纯单测与假仓储，列名/类型/默认值漂移会静默失效（要么全放行，要么连主板都拒）。
+- 其它测试：`backend/tests/test_account_rule_gate.py` 拒单断言加「创业板（gem）」；`backend/tests/test_trading_rules.py::test_board_of` 样本补齐 001/002/301/689/430/900（原先只有 600000/000001/300750/688981/830799/920001）。
+- 文档：`docs/mcp-tools.md` 的 `allowed_boards` 行点明「服务端强制，越界买入返回 `risk.mandate.board`」；`docs/api-reference.md` 的 `/order` 前置链补「账户规则（板块/打法，只拦 BUY）」，拒单码表补 `risk.mandate.board` 与 `risk.mandate.playbook/.forbidden`（该表此前只有 mandate 四档，item 275 的两类码漏了）。
+- 边界：ST 仍走 `forbidden` 打法黑名单 + 提示词，没有进板块枚举（ST 是名称帽子，不是板块）；比赛 params 不动；前端无错误码映射，未改。
+- 验证（真实退出码见提交说明）：`ruff check app tests` / `ruff check scripts` → 0；`pytest tests -q` 见下条；`scripts/check_docs.py` → 0 error 0 warning。
+
 ### ✅ 已落地：比赛账户锁——报名期锁定开仓、开赛日自动解锁（item 361，2026-11-30 报）
 
 - 背景（`docs/design/contest-lifecycle.md` 缺口 1）：报名通过即建比赛账户且立即可交易，下单链上没有赛期状态判据，报名期就能预跑成绩。owner 目标：报名时预划账户、边界锁定无法交易；开赛只解锁交易。
