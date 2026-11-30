@@ -193,6 +193,7 @@ AUDIT_SUBJECT_TYPE_LABELS: dict[str, str] = {
     "admin_user": "管理员账号",
     "agenda": "议程",
     "agent": "Agent",
+    "agent_config_request": "配置申请",
     "agent_conversation": "Agent 对话",
     "agent_task": "Agent 任务",
     "apikey": "API Key",
