@@ -1763,6 +1763,25 @@ class EastmoneyAdapter:
             )
         else:
             change_pct = None
+        high = _dec(data.get("f15"))
+        low = _dec(data.get("f16"))
+        # 指数的开盘价是 `f17`（`f46` 对指数为 "-"，别拿个股的字段编号套过来）。
+        # 但上游偶尔会串字段/停牌脏值，开盘价必须落在当日高低区间内；越界就置 None 并
+        # 告警，宁缺也不拿错误数字冒充开盘价（2026-11-30 现场：接口把上一交易日 open
+        # 混进今日 OHLC，sh open=3482.38 < low=3592.51）。
+        open_ = _dec(data.get("f17"))
+        if open_ is not None and low is not None and high is not None and not (
+            low <= open_ <= high
+        ):
+            logger.warning(
+                "指数 %s.%s 开盘价越界，置 None: open=%s high=%s low=%s",
+                market,
+                code,
+                open_,
+                high,
+                low,
+            )
+            open_ = None
         return IndexQuote(
             secid=f"{market}.{code}",
             code=code,
@@ -1770,12 +1789,12 @@ class EastmoneyAdapter:
             price=price,
             change_pct=change_pct,
             prev_close=prev_close,
-            high=_dec(data.get("f15")),
-            low=_dec(data.get("f16")),
+            high=high,
+            low=low,
             amount=_dec(data.get("f6")),
             as_of=_epoch_to_cn(data.get("f124")) or ingested_at,
             ingested_at=ingested_at,
-            open=_dec(data.get("f17")),
+            open=open_,
         )
 
     @staticmethod

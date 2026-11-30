@@ -258,6 +258,45 @@ MARKETDATA_FALLBACK_SOURCES=tencent,sina
 - **剩余风险**：桶在进程内，多 worker 部署时实际上游速率 = `RATE_LIMIT × worker 数`；
   横向扩容前要换 Redis 令牌桶或让单一采集进程供数（与缓存/熔断同一条待办）。
 
+## 四之二、指数报价字段映射（f17 vs f46）
+
+东财有两套报价接口，**字段编号不通用**，最容易踩的是「开盘价」：
+
+| 接口 | 用途 | 开盘价 | 说明 |
+|---|---|---|---|
+| `push2/api/qt/stock/get` | 个股快照 | **f46** | `parse_quote` 用 `f46` |
+| `push2/api/qt/ulist.np/get` | 批量指数报价 | **f17** | `parse_index_quote` 用 `f17`（`INDEX_QUOTE_FIELDS` 只取到 `f17`） |
+
+`ulist` 里对**指数**给 `f46` 会返回 `"-"`（`f17` 才是开盘价）。2026-11-30 现场
+实测 14 个中国指数：`f17` 全部落在当日 `[f16, f17]` 区间内（如 sh `open=3600.54`
+∈ `[3592.51, 3671.34]`），`f46` 全为 `"-"`。所以**不要**把个股的 `f46` 套到指数上。
+
+`ulist` 指数报价字段（`INDEX_QUOTE_FIELDS`）：
+
+| 字段 | 含义 |
+|---|---|
+| `f2` | 现价 |
+| `f3` | 涨跌幅（%，原始值，解析时 ÷100 转 ratio） |
+| `f4` | 涨跌额 |
+| `f6` | 成交额 |
+| `f12` / `f13` | 代码 / 市场（`1.` 沪 `0.` 深 `2.` 中证） |
+| `f14` | 名称 |
+| `f15` / `f16` | 当日最高 / 最低 |
+| `f17` | **开盘价** |
+| `f18` | 昨收 |
+| `f124` | 报价时间戳（epoch 秒） |
+
+**开盘价合理性校验**（`parse_index_quote`）：`open` 必须落在当日 `[low, high]` 内，
+越界视为上游串字段/停牌脏值 → 置 `None` 并记 `WARNING`（`指数 … 开盘价越界，置 None`），
+**宁可缺口也不拿错误数字冒充开盘价**。
+
+**容易混用的坑**（2026-11-30 现场）：`/market/indexes` 一度给出 `sh open=3482.38`
+（低于当日 `low=3592.51`），根因不在字段编号——是 `ListIndexes._apply_quote` 叠加实时
+报价时只换了 `price/high/low` 却漏了 `item["open"]`，把**上一交易日**的 open 混进今日
+OHLC。修复后 `_apply_quote` 一并更新 `open`（`quote.open` 为 `None` 时置 `None`），
+`/market/indexes`、`/market/index-snapshot`、`market_feed`、唤醒 prompt 行情流四路
+拿到同一个正确 open。
+
 ## 五、怎么验证
 
 ```bash
@@ -266,6 +305,7 @@ pytest tests/test_datasource_registry.py -q   # 注册表 / 模板 / 默认装�
 pytest tests/test_adapter_conformance.py -q   # 类型、空结果、异常收敛
 pytest tests/test_upstream_guard.py -q        # 合批缓存 / 源级熔断 / 腾讯主备 host
 pytest tests/test_upstream_ratelimit.py -q    # 按 host 令牌桶 / 排队超上限 / 并发速率 / 与熔断组合
+pytest tests/test_index_open_price.py -q       # 指数开盘价 f17 映射 / 越界置 None / 两接口一致
 ruff check app tests
 ```
 
