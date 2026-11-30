@@ -203,9 +203,15 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "tools-agent.md",
-        "自省、记忆、计划与唤醒",
-        "写笔记/计划/议程、自省与候选、排唤醒、建事件、改订阅",
-        "`note_add` `plan_create` `agenda_add` `desk_get` `wake_schedule` `event_create` `subscribe_update`",
+        "自省、记忆与计划",
+        "自省工作台、候选池打分、写笔记/计划/议程、自选盯盘",
+        "`desk_get` `candidate_get` `note_add` `plan_create` `agenda_add` `watch_create`",
+    ),
+    (
+        "tools-agent-wake.md",
+        "唤醒、事件、订阅与任务板",
+        "排唤醒与收尾、建事件/读事件流、改订阅、跳过群聊摘要、换会话、给别的 agent 派活",
+        "`wake_schedule` `wake_done` `event_create` `event_list` `subscribe_update` `task_assign` `task_update`",
     ),
     (
         "tools-outputs.md",
@@ -257,9 +263,15 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ),
     (
         "tools-agent.md",
-        "自省、记忆、计划与唤醒工具",
-        "自省与候选、笔记/计划/议程、唤醒/事件/订阅。字段级契约见文末。",
-        ("四、分析类", "五、自省类", "六、唤醒类", "六之二、任务板", "9.2 唤醒"),
+        "自省、记忆与计划工具",
+        "自省工作台与候选池、笔记/计划/议程、自选盯盘。",
+        ("四、分析类", "五、自省类"),
+    ),
+    (
+        "tools-agent-wake.md",
+        "唤醒、事件、订阅与任务板工具",
+        "排唤醒/收尾、自建事件与事件流、订阅、会话轮换、任务板派活。字段级契约见文末。",
+        ("六、唤醒类", "六之二、任务板", "9.2 唤醒"),
     ),
     (
         "tools-outputs.md",
