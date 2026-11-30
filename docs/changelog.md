@@ -49,6 +49,7 @@ code_anchor: []
 - 实测（同一假上游、同一轮询节奏）：上游正常 **24 → 6 次/分**（只剩一次 `ulist`）；上游全 reset（封禁现场）**162 次/分 → 3 次/60 秒**（3 次失败即熔断，其余 11 拍被拦，日志 `upstream.cooling_down source=eastmoney host=push2.eastmoney.com failures=3`）。
 - 用例：新增 `backend/tests/test_upstream_guard.py`（10 passed）——顶栏+行情页同拍只打一次上游且按 prefetch 取全集、TTL 到期只重取一次、刷新失败宽限期内用旧值/超期丢弃、熔断按 host 隔离且冷却期拦截、期满单探针+探针失败重开、transport 对 501 记失败并短路、`_get_json` 冷却期不再发请求、腾讯主 host 501 切备并粘住、主备全挂抛「主备均不可用」、快照一次批量 6 个 secid 且 `open` 来自 `f17`；`tests/test_sync_source_ports.py` 的快照构造改新签名。
 - 文档：`docs/data-source-adapter.md` 新增「§四之一 上游缓存与熔断」（三层防线表 / 事故根因 / 实测量 / 多进程注意）与两条排障行；本条目。
+- 验证（真实退出码）：`ruff check app tests` / `ruff check scripts` → All checks passed，EXIT=0；一次性 PG16（WSL `initdb -A trust /tmp/dg_eelpout`，端口 55461，`alembic upgrade head` EXIT=0，`alembic heads` 单头 `20261253_index_catalog_seed`，`alembic check` No new upgrade operations）全量 `pytest tests -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1 ARENA_DISPOSABLE_TEST_DB=1`）→ **3945 passed, 36 skipped**，EXIT=0；`python scripts/check_docs.py` 0 error 0 warning，EXIT=0；`python -m scripts.check_changelog_monotonic` EXIT=0。
 - 剩余风险：① 缓存与熔断计数都是进程内的，多 worker 部署时上游次数按 worker 数线性放大，需换 Redis 或单一采集进程供数；② `ulist` 只有东财一个源，它整段不可用时顶栏回落日线（无备用实时源）；③ 熔断阈值 3/60s 是经验值，封禁判据变化时要重估；④ 前端 10s 轮询未动，服务端缓存生效后如需再压仍需另评估。
 
 

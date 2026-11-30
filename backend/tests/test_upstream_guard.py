@@ -12,11 +12,14 @@
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import datetime
+from decimal import Decimal
 
 import httpx
 import pytest
 
+from app.marketdata.application.search import INDEX_LABELS, GetIndexSnapshot
 from app.marketdata.domain.models import IndexQuote
 from app.marketdata.infrastructure.circuit import (
     CircuitBreakerTransport,
@@ -38,8 +41,6 @@ MOMENT = datetime(2026, 11, 30, 10, 0, tzinfo=CN_TZ)
 
 
 def _quote(secid: str, price: str = "3550") -> IndexQuote:
-    from decimal import Decimal
-
     return IndexQuote(
         secid=secid,
         code=secid.split(".", 1)[-1],
@@ -229,10 +230,6 @@ async def test_eastmoney_get_json_stops_retrying_while_cooling_down():
 
 async def test_index_snapshot_asks_live_once_for_all_six_indexes():
     """顶栏快照：6 个指数**一次**批量 ulist，不再逐只拉 kline/count=2（事故主源）。"""
-    from contextlib import asynccontextmanager
-    from decimal import Decimal
-
-    from app.marketdata.application.search import INDEX_LABELS, GetIndexSnapshot
 
     class _Repo:
         async def latest_index_bars(self, codes):
