@@ -28,6 +28,9 @@ export interface MyAccount {
   equity?: number;
   total_pnl?: number;
   rules: AccountRules;
+  /** 比赛账户的归属信息由后端按实际可用字段返回。 */
+  contest_name?: string | null;
+  contest?: { name?: string | null } | null;
 }
 
 export interface AccountRules {

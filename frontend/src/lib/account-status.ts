@@ -1,0 +1,47 @@
+import type { MyAccount } from "@/lib/account-types";
+
+export type AccountStatusKind = "personal" | "contest" | "archived";
+
+export interface AccountStatus {
+  kind: AccountStatusKind;
+  label: string;
+  description: string;
+  contestName: string | null;
+}
+
+/** Derive the display state from server-owned account fields only. */
+export function getAccountStatus(account: Pick<MyAccount, "archived" | "source"> & {
+  contest_name?: string | null;
+  contest?: { name?: string | null } | null;
+}): AccountStatus {
+  const contestName = account.contest_name ?? account.contest?.name ?? null;
+  if (account.archived) {
+    return { kind: "archived", label: "已归档", description: "已归档账户不可交易", contestName };
+  }
+  if (account.source === "contest") {
+    return {
+      kind: "contest",
+      label: contestName ? `比赛（${contestName}，赛期内锁定）` : "比赛（赛期内锁定）",
+      description: "比赛账户不可自助归档或删除",
+      contestName,
+    };
+  }
+  return { kind: "personal", label: "个人", description: "个人账户", contestName };
+}
+
+export function accountErrorMessage(code: string | undefined, fallback?: string): string {
+  switch (code) {
+    case "account.has_open_exposure":
+      return "账户有持仓或未成交委托，请先平仓并撤单后再归档。";
+    case "account.contest_locked":
+      return "比赛账户在赛期内锁定，不能自助归档或删除。";
+    case "account.not_archived":
+      return "账户尚未归档，只能删除已归档账户。";
+    case "account.has_records":
+      return "账户存在流水记录，只能归档，不能删除。";
+    case "account.has_balance":
+      return "账户仍有余额，请先归档并退回本金池后再删除。";
+    default:
+      return fallback || "操作失败，请稍后重试。";
+  }
+}
