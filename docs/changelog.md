@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：D3 绑定校验修口（多户场景下按目标账户判定，2026-11-30 报）
+
+- 问题（依据 `docs/design/strategy-role-account-alignment.md` §B 现状硬伤 #2 / §D D3）：`_check_account_playbooks` 只读**默认账户**的规则（`identity/infrastructure/account_rules.py` 的 `default_account_rules` 按 `is_default DESC ... LIMIT 1`），一个 agent 绑多个账户、各户白名单不同时，改主打法按默认户判定——**误放**（默认户放行、跟随户不放行）与**误拒**（默认户不放行、跟随户放行）都会发生；另一头，绑户时完全不看目标账户的**存量主打法**，账户已设越白名单的打法也能绑成功，绑完第一单就 `risk.mandate.playbook` 拒，等于绑了个废户。
+- 改口前后（校验对象）：
+  - 改前 `backend/app/identity/application/agents.py:576-619` `_check_account_playbooks` → `default_account_rules(agent_id)`，只校验默认户。
+  - 改后 `agents.py:600-640` → `bound_account_rules(agent_id)` 取**全部** active 绑定账户，只对 `playbook_id is None` 的「跟随账户」逐户校验（账户自设打法的按 D2 走账户打法，agent 主打法对它不生效）；错误信息与 detail 带 `account_id`/`playbook`/`playbook_id`/`allowed_playbooks`，说清是哪一户、哪套打法、怎么修。
+  - 改前 `backend/app/trading/application/binding.py:84-120` `BindAccount.execute` 无打法校验；改后 `execute` 在 archived 检查后调 `_check_stored_playbook(account)`（`binding.py:120-160`）：账户存量 `playbook_id` 为空放行，非空则必须存在且在该账户 `allowed_playbooks` 白名单内（空=不限），否则 409 `playbook.not_found`（悬空 id）/ 403 `risk.mandate.playbook`，错误信息要求先清空账户打法。`/my/agents/{id}/accounts` 与 `/admin/accounts/{id}/bind` 两个入口共用这一处。
+- 端口/适配器：`backend/app/identity/domain/ports.py:353-370` `AgentAccountRulesPort` 新增 `bound_account_rules(agent_id) -> list[AccountRulesSnapshot]`（默认户排第一，无绑定返回 `[]`）；`default_account_rules` 保留给 `/agent/me` 这类单账户场景（`identity/application/prompt_identity.py:31` 未动）。`identity/infrastructure/account_rules.py` 抽出 `_snapshot_from_row` / `_bound_rows`，两个方法共用一份投影与排序。
+- 测试：`backend/tests/test_agent_account_binding.py` 新增 8 例——①目标账户存量打法越白名单 → 拒绑，detail 四字段 + 信息含账户/打法/「清空账户打法」②悬空打法 id → 409 `playbook.not_found` ③默认户放行、目标户不放行 → 按目标户拒 ④默认户不放行、目标户放行 → 绑成功（证明不回落默认户）⑤账户没设打法 → 照常绑 ⑥agent 改未绑定账户 → 404（D2 回归）⑦多户下单：A 户自设 jieli、B 户回退 agent 主打法 daban，两单都 `submitted` 且落在各自账户 ⑧只收紧 B 户白名单 → A 户照常放行、B 户 `risk.mandate.playbook`。`backend/tests/test_account_rules_read_path.py` 新增 2 例——跟随户逐户校验（默认户放行也拦）、账户自设打法时跳过（不误拒）。
+- 文档：`docs/api-reference.md` 的 `PATCH /my/agents/{agent_id}` 打法白名单硬拦改为「每一个跟随账户逐户校验」，`POST /my/agents/{id}/accounts` 与 `POST /admin/accounts/{id}/bind` 补「绑户会校验目标账户存量打法」。
+- 验证（真实退出码）：`ruff check app tests` EXIT=0、`ruff check scripts` EXIT=0；全量 `pytest -q -p no:randomly`（真库 PG16，`DATABASE_URL` 取主 checkout）→ `4067 passed, 5 skipped, 1 failed` EXIT=1，唯一失败仍是基线就红的 `tests/test_index_live_overseas.py::test_route_returns_source_and_as_of_for_overseas_groups`（`assert 'db' == 'live'`，与本片无关）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`python -m scripts.check_changelog_monotonic` EXIT=0。
+- 风险：①「跟随账户」口径依赖 `playbook_id IS NULL`——账户设了打法就完全不受 agent 主打法约束，改 agent 主打法不会校验该户，属 D2 既定语义（账户优先），本片只把这一点写进错误信息；②绑户校验只覆盖**绑定那一刻**，之后 owner 再收紧账户白名单仍会让存量打法越界（下单时 `risk.mandate.playbook` 拒），与 D2 风险 ① 同源；③`BindAccount` 多查一次 `playbook_key_by_id`，只在账户有存量打法时发生，普通绑户零额外查询。
+
 ### ✅ 已落地：D2 账户打法绑定（每户一个 `playbook_id`，未设回退 agent 主打法）（item 275 D2，2026-11-30 报）
 
 - 问题（依据 `docs/design/strategy-role-account-alignment.md` §C/§D D2）：账户只有 `allowed_playbooks` 白名单，真正决定 prompt 与下单校验的是 agent 级单值 `agent.playbook_id`——一个 agent 绑多个账户时全共用一套打法，agent 无法给单个账户换套路。
