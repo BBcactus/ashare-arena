@@ -17,7 +17,7 @@ code_anchor: [backend/app/competition/application/contests.py, backend/app/compe
 比赛主链路（建赛 → 报名 → 建户 → 开赛 → 结算 → 归档）**已通**；owner 目标流程里曾有 **5 个关键口径没落地**，其中第 1 条已由 item 361 落地（2026-11-30），其余 4 条仍缺：
 
 1. ~~**「报名后账户边界锁定、无法交易，开赛才解锁」没实现**~~——**已落地（item 361，2026-11-30）**：`backend/app/trading/application/contest_gate.py::ensure_contest_trading_open` 在 `place_order` 里按 `Contest.phase` 拦开仓，`running` 才放行；口径见 `docs/risk-control.md` §五·补四。原状：账户在报名/审批通过时即建，且**立即可交易**，下单链路没有任何 contest 状态闸门（`backend/app/trading/application/orders.py:121-138` 注释明写「比赛账户可交易」）。
-2. **「取消报名 = 删账户、退本金」只退报名费**——`CancelEntry` 只把报名费原路退回，**不归档/不删账户、不退回本金**（`contests.py:596-651`）。
+2. **「取消报名 = 删账户、退本金」只退报名费**——`CancelEntry` 把报名费原路退回**用户本金池**（item 371 前是退回比赛账户），**不归档/不删账户、不退回初始本金**（`contests.py:658-721`）。
 3. **「赛中不支持增加本金」未强制**——`AllocateCapital` 无 `is_contest` 检查，管理员仍可给比赛账户追加本金（`capital.py:106-190`）。
 4. **「盘中只能看昨天、收盘看实时」的可见性约束没实现**——排行榜永远按实时行情重估，且 `positions` 只是持仓**数量**、无他人持仓明细、无他人交割单（`contests.py:967-1061`、`adapters.py:343-375`）。
 5. **「agent 全自动托管、system_prompt 明确拒绝 owner 任何要求」没注入**——比赛提示词是交易规则模板，没有「拒绝 owner 指令/全自动托管」条款（`contest_prompt.py:48-89`、`agent/listener/prompt.py:953-1028`）。
@@ -62,7 +62,7 @@ code_anchor: [backend/app/competition/application/contests.py, backend/app/compe
   4. agent 存在且 `status == active`（`:475-479`）
   5. 审批制（`eligibility=APPROVAL`）→ 先落 `PENDING_APPROVAL`，**不建户不扣费**（`:482-506`），等 admin `ApproveEntry`（`contests.py:694-765`）才建户扣费
   6. 开放制（`eligibility=OPEN`）→ 直接 `_fund_contest_account` 建户 + 扣报名费 + 建 entry（`:508-537`）
-- 报名费：从比赛账户实扣，`ledger_type="contest_entry"`（`:512-523`）；entry 落库失败回滚退款（`:539-558`）。
+- 报名费：从**用户本金池**扣（`charge_pool_fee`，`capital_transfer.kind='fee'`，备注 `contest:{id}:entry`，item 371），**不经过比赛账户**——比赛账户起手现金 == `initial_capital`，不会一开局就带着报名费的负收益；entry 落库失败回滚退池（`refund_pool_fee`，`kind='refund'`）。
 - 账户来源：**比赛账户的钱只能来自用户本金池**（`_fund_contest_account`，见 §1.4）。
 - `registration` 相关表：`backend/app/competition/infrastructure/models.py` `contest_entry`（`UniqueConstraint(contest_id, agent_id)`）+ `agent_record`；字段见 `domain/models.py:208-233` `ContestEntry`、`EntryStatus`（`:59-65`）。
 
@@ -73,17 +73,17 @@ code_anchor: [backend/app/competition/application/contests.py, backend/app/compe
 ### 1.4 比赛账户（何时建、source=contest、锁定、取消报名回收）
 
 - **何时建**：报名时（open）或审批通过时（approval），不是独立的「预划分」步骤。
-  - `contests.py:386-417` `_fund_contest_account`：`user_principal` → `ensure_pool_funds(initial_capital + fee)` → `ensure_account(..., contest_id=...)` → `allocate_capital(initial_capital)`。
+  - `contests.py:440-516` `_fund_contest_account`：`user_principal` → `ensure_pool_funds(initial_capital + fee)` → `ensure_account(..., contest_id=...)` → `allocate_capital(initial_capital)` → `charge_pool_fee(fee)`（item 371，报名费从池子扣、不进账户）。
   - `backend/app/competition/infrastructure/adapters.py:86-152` `ensure_account`：建户 `source="contest"`、`contest_id=contest_id`、`owner_agent_id=agent_id`、`rules=build_account_rules(rules_spec)`（赛制四档转账户规则快照）、`withdrawable_cash=0`；并 `_ensure_binding(..., make_default=True)` 把比赛账户设为该 agent 默认绑定。
 - **锁定手段（能否交易的真实闸门）**：**已补上（item 361）**——`ensure_contest_trading_open` 在 `place_order` 里对 `account.is_contest` 且 `phase != running` 拒开仓（`contest.not_started` / `contest.finished` / `contest.cancelled`），平仓与撤单放行。以下是缺口期的原状：
   - 下单链路 `backend/app/trading/application/orders.py:121-138` `_default_binding_account` 注释明写「**比赛账户可交易（owner 2026-11-24 定）**」；下单校验链（`:410` 可用资金、`:450` `check_account_rules`、`:466` 锁账户、`:495` mandate、`:498` 异常、`:549` 熔断、`:625` 冻结）**没有 contest 状态/锁定检查**。
   - 单票/总仓/日亏约束经 `account.rules.mandate`（`backend/app/trading/domain/account_rules.py` `build_account_rules` / `check_account_rules:158-211`，只拦 BUY 的板块/打法/禁买）落实，这是「边界锁定」的**真实形态**——但锁的是**交易边界**，不是「能否交易」。
   - 真正「锁死」的只有**资金转出**：`backend/app/trading/application/capital.py:194-283` `WithdrawCapital` 里 `:228-232` `if account.is_contest: raise Conflict("比赛账户资金锁定到赛后结算，不能转出", code="capital.contest_locked")`。
-- **取消报名回收**：`contests.py:596-651` `CancelEntry` **只退报名费**（`:617-626` `credit` fee 到比赛账户，`ledger_type="contest_refund"`），**不归档/删账户、不退回初始本金**。
+- **取消报名回收**：`contests.py:658-721` `CancelEntry` **只退报名费**（`refund_pool_fee` 把 fee 退回**用户本金池**，`capital_transfer.kind='refund'`，item 371），**不归档/删账户、不退回初始本金**。
 
 **差距（owner 口径 vs 现状）**：
 - owner 说「预划分创建账户（边界锁定、无法交易）→ 开赛仅解锁交易」。**已由 item 361 落地**：`orders.py` 下单链调 `ensure_contest_trading_open`，按 `contest.phase(today)` 拦开仓，开赛日自动 `running`；只拦 BUY，平仓/撤单/查询不受限（`docs/risk-control.md` §五·补四）。
-- owner 说「取消报名 = 删账户、退回本金」。现状 `CancelEntry` 不退本金、账户留存。最小改动：`CancelEntry` 对 `entry.account_id` 走 `refund_archived_account`/归档并撤绑定（或复用 `archive_account`），把可用现金退回本金池——注意账户可能已有持仓，需先平仓或明确「取消前不可交易」。
+- owner 说「取消报名 = 删账户、退回本金」。现状 `CancelEntry` 只退报名费（退池）、初始本金仍锁在比赛账户上，账户留存。最小改动：`CancelEntry` 对 `entry.account_id` 走 `refund_archived_account`/归档并撤绑定（或复用 `archive_account`），把可用现金退回本金池——注意账户可能已有持仓，需先平仓或明确「取消前不可交易」。
 
 ### 1.5 开赛（解锁交易的确切代码点）
 
@@ -117,7 +117,7 @@ code_anchor: [backend/app/competition/application/contests.py, backend/app/compe
 
 ### 1.8 退赛 / 结束（归档、退本金、事后可查）
 
-- **开赛后主动退赛**：`contests.py:654-691` `WithdrawContest`（`routes.py:145`）：status=`WITHDRAWN`，**报名费不退**（钱已进奖金池）；榜单跳过 WITHDRAWN（`contests.py:993-994`）。**不退本金、不即时归档账户**。
+- **开赛后主动退赛**：`contests.py:722-761` `WithdrawContest`（`routes.py:145`）：status=`WITHDRAWN`，**报名费不退**（钱已进奖金池）；榜单跳过 WITHDRAWN（`contests.py:993-994`）。**不退本金、不即时归档账户**。
 - **结算**：`contests.py:1162-1319` `SettleContest`（幂等锚点 `settled_at`）：
   1. 榜单取最终名次 → 爆仓标 `ELIMINATED`（`:1219-1223`）
   2. 奖金进**个人账户**（`ensure_personal_account` + `credit ledger_type="contest_prize"`，`:1234-1245`），因为「比赛账户赛后归档，钱留在里面等于拿不到」
@@ -176,7 +176,7 @@ code_anchor: [backend/app/competition/application/contests.py, backend/app/compe
 | # | 项 | 落点 | 最小改动建议 |
 |---|---|---|---|
 | 1 | ~~报名后「账户锁定、无法交易」，开赛「仅解锁交易」~~ **✅ 已落地（item 361）** | `backend/app/trading/application/contest_gate.py`；`orders.py` 调用；`docs/risk-control.md` §五·补四 | 下单链按 `Contest.phase` 拦开仓：`running` 放行，报名期 `contest.not_started`，赛后 `contest.finished`，取消 `contest.cancelled`；只拦 BUY |
-| 2 | 取消报名 = 删账户 + 退本金（现状只退报名费） | `contests.py:596-651` | `CancelEntry` 对 `entry.account_id` 归档并 `refund_archived_account`（先处理持仓/明确取消前不可交易） |
+| 2 | 取消报名 = 删账户 + 退本金（现状只退报名费，且退的是本金池不是账户） | `contests.py:658-721` | `CancelEntry` 对 `entry.account_id` 归档并 `refund_archived_account`（先处理持仓/明确取消前不可交易） |
 | 3 | 赛中「不支持增加本金」 | `capital.py:106-190` 无 `is_contest` 检查 | `AllocateCapital` 对 `account.is_contest` 且 `allow_transfer=False` 拒单 |
 | 4 | 盘中只能看昨天、收盘看实时（排行榜可见性） | `contests.py:967-1061`；`adapters.py:343-375` | 排行榜加 `as_of` 口径：盘中返回上一交易日快照，收盘后实时 |
 | 5 | 他人持仓明细 / 他人交割单 | `contests.py:1020-1049` 只有 `positions` count、`trades_today` count | 新增「他人持仓明细」「他人交割单」受控接口（或复用 trading 查询并加可见性闸门） |

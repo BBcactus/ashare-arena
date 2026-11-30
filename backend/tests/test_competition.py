@@ -180,17 +180,29 @@ class FakeTrading:
         # 用户本金池：默认 100 万，按用户 principal 记
         self.pools: dict[int, Decimal] = {}
         self.allocated: list[tuple[int, int, Decimal]] = []
+        # item 371：报名费从本金池扣 / 退回池（不经过比赛账户）
+        self.pool_fees: list[tuple[int, Decimal, str]] = []
+        self.pool_refunds: list[tuple[int, Decimal, str]] = []
         # item 275 S3：报名建户时传入的赛制规则快照
         self.rules_specs: list[dict | None] = []
 
     async def user_principal(self, agent_id: int) -> int | None:
         return 10 + agent_id
 
-    async def ensure_pool_funds(self, principal_id: int, required) -> None:
+    async def ensure_pool_funds(
+        self,
+        principal_id: int,
+        required,
+        *,
+        breakdown: str = "",
+        initial_capital=None,
+        entry_fee=None,
+    ) -> None:
         available = self.pools.setdefault(principal_id, Decimal("1000000.00"))
         if available < required:
+            parts = breakdown or "初始资金 + 报名费"
             raise Conflict(
-                f"本金池可用 {available}，不足以覆盖报名所需 {required}（初始资金 + 报名费）",
+                f"本金池可用 {available}，不足以覆盖报名所需 {required}（{parts}）",
                 code="contest.insufficient_funds",
             )
 
@@ -213,6 +225,52 @@ class FakeTrading:
         self.allocated.append((principal_id, account_id, amount))
         if dedupe_key:
             self._seen.add(dedupe_key)
+
+    async def charge_pool_fee(
+        self,
+        principal_id: int,
+        amount,
+        *,
+        note: str = "",
+        dedupe_key: str | None = None,
+    ) -> bool:
+        if amount <= 0:
+            return True
+        if dedupe_key and dedupe_key in self._seen:
+            return True
+        available = self.pools.setdefault(principal_id, Decimal("1000000.00"))
+        if available < amount:
+            return False
+        self.pools[principal_id] = available - amount
+        self.pool_fees.append((principal_id, amount, note))
+        self.moved.append(
+            {"kind": "charge_pool_fee", "dedupe_key": dedupe_key, "type": "fee"}
+        )
+        if dedupe_key:
+            self._seen.add(dedupe_key)
+        return True
+
+    async def refund_pool_fee(
+        self,
+        principal_id: int,
+        amount,
+        *,
+        note: str = "",
+        dedupe_key: str | None = None,
+    ) -> bool:
+        if amount <= 0:
+            return True
+        if dedupe_key and dedupe_key in self._seen:
+            return True
+        available = self.pools.setdefault(principal_id, Decimal("1000000.00"))
+        self.pools[principal_id] = available + amount
+        self.pool_refunds.append((principal_id, amount, note))
+        self.moved.append(
+            {"kind": "refund_pool_fee", "dedupe_key": dedupe_key, "type": "refund"}
+        )
+        if dedupe_key:
+            self._seen.add(dedupe_key)
+        return True
 
     async def charge(
         self,
@@ -389,7 +447,15 @@ async def test_join_opens_account_and_bumps_prize_pool() -> None:
     assert trading.created == [(11, Decimal("0.00"))]
     # 初始资金从用户本金池分配进来
     assert trading.allocated == [(11, 111, Decimal("100000.00"))]
-    assert trading.pools[11] == Decimal("1000000.00") - Decimal("100000.00")
+    # item 371：报名费从**本金池**扣，比赛账户起手现金仍是完整的初始资金
+    assert trading.pool_fees == [
+        (11, Decimal("2000.00"), f"contest:{created['id']}:entry")
+    ]
+    assert trading.charged == []
+    assert trading.cash[111] == Decimal("100000.00")
+    assert trading.pools[11] == (
+        Decimal("1000000.00") - Decimal("100000.00") - Decimal("2000.00")
+    )
     assert repo.contests[created["id"]].prize_pool == Decimal("2000.00")
 
     with pytest.raises(Conflict, match="已报名"):
@@ -407,6 +473,7 @@ async def test_join_rejects_when_eligibility_or_status_blocks() -> None:
     pending = await join.execute(contest_id=approval["id"], agent_id=1)
     assert pending["status"] == EntryStatus.PENDING_APPROVAL.value
     assert trading.charged == []
+    assert trading.pool_fees == []  # 审批制不扣费
     with pytest.raises(Forbidden, match="邀请制"):
         await join.execute(contest_id=invite["id"], agent_id=1)
     with pytest.raises(Forbidden, match="paused"):
@@ -562,14 +629,20 @@ async def test_leaderboard_reports_missing_account_as_gap() -> None:
         await GetLeaderboard(repo, FakeDirectory(), FakeTrading()).execute(contest_id=999)
 
 
-async def test_join_charges_entry_fee_and_rejects_when_short() -> None:
+async def test_join_charges_entry_fee_from_pool_and_rejects_when_short() -> None:
+    """item 371：报名费从本金池扣，比赛账户起手现金 == initial_capital。"""
     repo = FakeContestRepo()
     trading = FakeTrading()
     created = await _make_contest(repo, entry_fee=Decimal("2000.00"))
     join = JoinContest(repo, FakeDirectory(), trading)
 
     await join.execute(contest_id=created["id"], agent_id=1)
-    assert trading.charged == [(111, Decimal("2000.00"), f"contest:{created['id']}:entry")]
+    # 报名费走池子，不碰比赛账户
+    assert trading.pool_fees == [
+        (11, Decimal("2000.00"), f"contest:{created['id']}:entry")
+    ]
+    assert trading.charged == []
+    assert trading.cash[111] == Decimal("100000.00")
 
     broke = FakeTrading()
     # 池子钱不够覆盖「初始资金 + 报名费」→ 在开账户之前拒绝
@@ -579,6 +652,7 @@ async def test_join_charges_entry_fee_and_rejects_when_short() -> None:
             contest_id=created["id"], agent_id=2
         )
     assert broke.created == []
+    assert broke.pool_fees == []  # 验资失败不落任何池流水
     assert repo.contests[created["id"]].prize_pool == Decimal("2000.00")  # 失败不动奖金池
 
 
@@ -798,7 +872,7 @@ async def test_settle_rejects_running_contest() -> None:
 
 
 async def test_join_refunds_entry_fee_when_entry_write_fails() -> None:
-    """charge 与 entry 不同事务：entry 落库失败必须退回报名费，且奖金池不涨。"""
+    """扣池与 entry 不同事务：entry 落库失败必须把报名费退回池子，且奖金池不涨。"""
 
     class BrokenEntryRepo(FakeContestRepo):
         async def create_entry(self, entry: ContestEntry) -> ContestEntry:
@@ -815,11 +889,14 @@ async def test_join_refunds_entry_fee_when_entry_write_fails() -> None:
             contest_id=cid, agent_id=1
         )
 
-    assert trading.charged == [(111, Decimal("2000.00"), f"contest:{cid}:entry")]
-    assert trading.credited == [
-        (111, Decimal("2000.00"), f"contest:{cid}:entry:refund")
+    assert trading.pool_fees == [(11, Decimal("2000.00"), f"contest:{cid}:entry")]
+    assert trading.pool_refunds == [
+        (11, Decimal("2000.00"), f"contest:{cid}:entry:refund")
     ]
-    assert trading.cash[111] == Decimal("100000.00")  # 钱回到报名前（池分配的初始资金）
+    assert trading.charged == []  # 比赛账户从没被扣过报名费
+    # 池子回到「只分配了初始资金」的状态（初始资金仍留在比赛账户里）
+    assert trading.pools[11] == Decimal("1000000.00") - Decimal("100000.00")
+    assert trading.cash[111] == Decimal("100000.00")
     assert repo.contests[cid].prize_pool == before
     assert repo.entries == {}
 
@@ -828,7 +905,7 @@ async def test_join_refunds_entry_fee_when_entry_write_fails() -> None:
 
 
 async def test_cancel_entry_before_start_refunds_fee() -> None:
-    """开赛前取消：报名费原路退回、奖金池回零、状态置 cancelled、发事件。"""
+    """开赛前取消：报名费原路退回本金池、奖金池回零、状态置 cancelled、发事件。"""
     repo = FakeContestRepo()
     trading = FakeTrading()
     created = await _make_contest(
@@ -841,7 +918,12 @@ async def test_cancel_entry_before_start_refunds_fee() -> None:
 
     assert out["status"] == EntryStatus.CANCELLED.value
     assert repo.contests[cid].prize_pool == Decimal(0)
-    assert trading.credited == [(111, Decimal("1000.00"), f"contest:{cid}:entry:refund")]
+    assert trading.pool_refunds == [
+        (11, Decimal("1000.00"), f"contest:{cid}:entry:refund")
+    ]
+    assert trading.credited == []  # 退的是池子，不是比赛账户
+    # 池子回到报名前：只少掉分配进比赛账户的初始资金
+    assert trading.pools[11] == Decimal("1000000.00") - Decimal("100000.00")
     assert [e.type for e in repo.emitted if e.type == "contest.entry_cancelled"] == [
         "contest.entry_cancelled"
     ]
@@ -928,6 +1010,11 @@ async def test_cancel_contest_refunds_all_active_entries() -> None:
     assert out["status"] == ContestStatus.CANCELLED.value
     assert out["refunded"] == 2
     assert repo.contests[cid].prize_pool == Decimal(0)
+    # 报名费原路退回本金池（每人的池子各收一笔）
+    assert trading.pool_refunds == [
+        (11, Decimal("1000.00"), f"contest:{cid}:entry:refund"),
+        (12, Decimal("1000.00"), f"contest:{cid}:entry:refund"),
+    ]
     assert {e.status for e in repo.entries.values()} == {EntryStatus.CANCELLED}
     assert [e.type for e in repo.emitted].count("contest.cancelled") == 1
 
@@ -947,6 +1034,7 @@ async def test_approval_contest_join_is_pending_then_approve_charges() -> None:
     assert joined["status"] == EntryStatus.PENDING_APPROVAL.value
     assert joined["account_id"] is None
     assert trading.charged == []
+    assert trading.pool_fees == []
     assert repo.contests[created["id"]].prize_pool == Decimal(0)
 
     approved = await ApproveEntry(repo, FakeDirectory(), trading).execute(
@@ -954,9 +1042,12 @@ async def test_approval_contest_join_is_pending_then_approve_charges() -> None:
     )
     assert approved["status"] == EntryStatus.ACTIVE.value
     assert approved["account_id"] == 111
-    assert trading.charged == [
-        (111, Decimal("1000.00"), f"contest:{created['id']}:entry")
+    # item 371：审批通过时报名费从池子扣，比赛账户起手现金仍是初始资金
+    assert trading.pool_fees == [
+        (11, Decimal("1000.00"), f"contest:{created['id']}:entry")
     ]
+    assert trading.charged == []
+    assert trading.cash[111] == Decimal("100000.00")
     assert repo.contests[created["id"]].prize_pool == Decimal("1000.00")
     # 审批通过只投一条 entry_approved；`contest.joined` 只属于免审批直接报名路径。
     assert [e.type for e in repo.emitted].count("contest.entry_approved") == 1

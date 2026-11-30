@@ -59,7 +59,7 @@ code_anchor: [backend/app/trading]
 | 列 | 说明 |
 |---|---|
 | account_id | |
-| type | `init` / `buy` / `sell` / `fee` / `deposit` / `withdraw` / `contest_entry`（报名费）/ `contest_prize`（奖金）/ `contest_refund`（报名费退款） |
+| type | `init` / `buy` / `sell` / `fee` / `deposit` / `withdraw` / `contest_entry`（历史：报名费曾从比赛账户扣，item 371 起不再写）/ `contest_prize`（奖金）/ `contest_refund`（报名费退款，item 371 起也不再写） |
 | delta_cash | 现金变动（正负） |
 | delta_qty | 数量变动（仅 buy/sell） |
 | ref | 关联 trade_id / order_id |
@@ -67,8 +67,10 @@ code_anchor: [backend/app/trading]
 | dedupe_key | 业务幂等键，非空时同键只允许一条流水（比赛报名/发奖重放不会二次入账） |
 | trade_date | 交易日 |
 
-> 比赛域的资金进出（报名费、奖金、退款）必须落流水：账户加减钱与流水写入在**同一事务**，
+> 比赛域的资金进出必须落流水：账户加减钱与流水写入在**同一事务**，
 > 且带 `dedupe_key`（如 `contest:1:prize:2`）。重放时先按键查流水，存在即视为已处理。
+> **报名费不自 2026-11-30（item 371）起不再经过账户**——它从用户本金池直接进平台奖金池，
+> 落的是 `capital_transfer(kind='fee')`，`oms_ledger` 里没有对应行（历史行仍可读）。
 
 ### 4. oms_trade（成交回报）
 
@@ -120,6 +122,18 @@ available_cash = cash − frozen_cash
 ```
 
 三者必须同时成立，任何一条不符 → 自检 `capital_pool` 探针报 `warn`（`detail` 给出 principal_id 与差额），不自动扣款。
+
+**`capital_transfer.kind` 六种**（`CapitalTransferKind`）：
+
+| kind | 方向 | 说明 |
+|---|---|---|
+| `allocate` | 池 → 账户 | 给账户分配本金（`available −=`，账户 `cash/initial_capital +=`） |
+| `withdraw` | 账户 → 池 | 个人户撤回本金（比赛户 `capital.contest_locked` 拒） |
+| `refund` | 账户/平台 → 池 | 销户归档回流；item 371 起也用于**取消报名退报名费** |
+| `admin_grant` | 平台 → 池 | 管理员充值（`total` 与 `available` 同增） |
+| `deposit` | 平台 → 池 | owner 自助入账 |
+| `fee` | 池 → 平台 | **item 371**：报名费从本金池直接进平台奖金池，`total` 与 `available` **同减**（钱真的离开用户），因此上面的不变式仍成立 |
+
 
 **历史回填**：本金池 2026-11-22 才上线，之前建的账户没有走过扣池。一次性脚本 `backend/scripts/reconcile_capital_pool.py` 默认 dry-run，`--apply` 才写库：
 - 只补 `diff > 0`（池少扣）：`available_capital -= diff` + 每个账户一条 `capital_transfer(kind='allocate')`，`note` 标注「历史回填」，`dedupe_key` 为 `reconcile:capital-pool:account:<id>`，重复执行第二次报 0 差异。

@@ -11,6 +11,28 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：报名费改从用户本金池扣，比赛账户不再一开局就 -1%（item 371，2026-11-30 报）
+
+- 背景（owner 2026-11-30）：「报名先验资，是否能交的起报名费+分配账户的金额……不过好像报名时是从账户中扣除，就是上来先亏损 1%……但是我更希望是，报名或开赛当天账户是完整的没有亏损的，除非产生了交易。」验资已经有了（`ensure_pool_funds` 校验 `initial_capital + entry_fee`），但报名费当时是**从比赛账户可用现金扣**（`charge(account_id, fee, ledger_type="contest_entry")`），于是 10000 报 100 的比赛，账户起手 `cash = 9900`，开局就 -1% 计入收益榜。
+- 资金流向变化：
+  - **改前**：本金池 →（allocate `initial_capital`）→ 比赛账户 →（charge `entry_fee`）→ 平台奖金池。比赛账户 `cash = initial_capital - entry_fee`。
+  - **改后**：本金池 →（allocate `initial_capital`）→ 比赛账户；本金池 →（`charge_pool_fee` `entry_fee`）→ 平台奖金池。**报名费不经过比赛账户**，比赛账户 `cash == initial_capital`。取消报名/取消赛事原路退回**用户本金池**（`refund_pool_fee`），开赛后主动退赛仍不退。
+- 做了什么：
+  - `backend/app/trading/domain/capital.py`：`CapitalTransferKind` 新增 `FEE = "fee"`（报名费从池直接进平台奖金池）。
+  - `backend/app/competition/domain/ports.py`：`TradingAccountPort` 新增 `charge_pool_fee` / `refund_pool_fee`；`ensure_pool_funds` 扩参 `breakdown` / `initial_capital` / `entry_fee`，错误提示与 `detail` 写清「初始资金 X + 报名费 Y」。
+  - `backend/app/competition/infrastructure/adapters.py`：两个新方法共用 `_move_pool_fee(principal_id, amount, *, kind, note, dedupe_key)`；`charge_pool_fee` 池子不够返回 `False`（由用例转 `contest.insufficient_funds`），`refund_pool_fee` 回冲。走 `capital_transfer.dedupe_key` 幂等（`contest:{id}:entry:{agent}` / `contest:{id}:entry:refund:{agent}`），并发撞唯一约束按「已处理」返回 `True`。
+  - `backend/app/competition/application/contests.py`：`_fund_contest_account` 返回 `(account_id, principal_id)`，在 `allocate_capital` 之后调 `charge_pool_fee`；`JoinContest` / `ApproveEntry` 删掉原来的 `trading.charge(...)` 分支，失败补偿改 `refund_pool_fee`；`CancelEntry` / `CancelContest` 退款改退池。
+  - 前端 `frontend/src/lib/labels.ts`：`EventSubjectType` 与 `EVENT_SUBJECT_LABEL` 补 `account: "账户"`（`trading.capital_changed` 一直是 `subject_type="account"`，但标签表漏了这一项，`test_labels_inventory` 的真库口径一遇到分配/退费事件就红）。
+- 为什么这么定：
+  - **扣 `total_capital` 而不是只扣 `available_capital`**：`app/trading/infrastructure/selfcheck/capital_pool.py` 的不变式是 `total - available == Σ 未归档账户 initial_capital`。报名费是真的离开用户本金池，只减 `available` 会让自检报 `warn`。
+  - **老账户不补钱**：已经报名的账户（`cash = initial - fee`）不动，避免拿迁移去改写真实资金数据。本改动只影响新报名；要清洗另开任务。
+  - **退款走池不走账户**：报名费从没进过比赛账户，退到账户会凭空多钱。
+- 测试：
+  - 新增真库用例 `backend/tests/test_contest_entry_fee_pool.py`（4 条）：池够 → 报名成功、账户 `(initial, initial, 0)`、池 `(initial, 0)`、流水 `[allocate, fee]`；池差 1 分 → `contest.insufficient_funds` 且池/账户/entry/流水全无写入；开赛前取消 → 池 `(initial, fee)`、流水追加 `refund`、entry `cancelled`；开赛后退赛 → `withdrawn` 且池仍是 `(initial, 0)`。
+  - `backend/tests/test_competition.py` 的 `FakeTrading` 补 `charge_pool_fee` / `refund_pool_fee`，断言从「账户被扣费」改成「池被扣费 + 账户完整」。
+- 契约同步：`docs/design/contest-lifecycle.md`、`docs/contest-config.md`、`docs/design/account-level-config.md`、`docs/account-ledger.md`（`capital_transfer.kind` 六种表格）、`docs/data-model.md`、`docs/api-reference.md`、`docs/agent-cycle-and-arena.md`、`docs/agent-onboarding.md`、`docs/admin-console.md`。
+- 验证（真实退出码，真库 `ashare_arena_uuid_v1`，`127.0.0.1:5432`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests/test_contest_entry_fee_pool.py tests/test_competition.py -q` → `44 passed` EXIT=0；`pytest tests/ -q -p no:randomly` → `4225 passed, 6 skipped` EXIT=0（已 rebase 到 origin/develop `b58a8d29`）；`python scripts/check_docs.py` → 0 error 0 warning EXIT=0；`python -m scripts.check_changelog_monotonic` → 通过 EXIT=0。
+- 未做：已报名老账户不补钱（见上）；`oms_ledger` 的 `contest_entry` / `contest_refund` 枚举值保留（历史行仍引用），新流程不再写入。
 ### ✅ 已落地：可交易板块闸门收口——真库映射覆盖 + 拒单文案带板块 key（item 370，2026-11-30 报）
 
 - 背景与核查：owner 要求「可交易板块做到代码里，不要只靠提示词」。核查结论是**闸门早在 item 275 S2 就落地了**：`backend/app/trading/application/orders.py:445-467` 调 `backend/app/trading/domain/account_rules.py::check_account_rules`，拒单码 `risk.mandate.board`，只拦 BUY，规则缺失/空按 `{main}` fail-closed，判据只此一处。本片不重复造第二道闸门，只补缺口（任务前提「orders.py 完全不校验板块」已过时）。

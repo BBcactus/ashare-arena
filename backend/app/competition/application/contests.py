@@ -291,15 +291,21 @@ class CancelContest:
         entries = await self.repo.list_entries(contest_id)
         refunded = 0
         for entry in entries:
-            if entry.status is not EntryStatus.ACTIVE or entry.account_id is None:
+            if entry.status is not EntryStatus.ACTIVE:
                 continue
             if contest.entry_fee > 0:
-                paid = await self.trading.credit(
-                    entry.account_id,
+                # 报名费原路退回本金池（item 371）：比赛账户从没扣过这笔钱
+                principal_id = await self.trading.user_principal(entry.agent_id)
+                if principal_id is None:
+                    raise Conflict(
+                        f"agent {entry.agent_id} 没有归属用户本金池，报名费退款失败",
+                        code="contest.refund_failed",
+                    )
+                paid = await self.trading.refund_pool_fee(
+                    principal_id,
                     contest.entry_fee,
                     note=f"contest:{contest_id}:entry:refund",
                     dedupe_key=f"contest:{contest_id}:entry:refund:{entry.agent_id}",
-                    ledger_type="contest_refund",
                 )
                 if not paid:
                     raise Conflict(
@@ -433,11 +439,14 @@ class GetAnnouncementStatus:
 
 async def _fund_contest_account(
     trading: TradingAccountPort, *, agent: AgentBrief, contest: Contest
-) -> UUID:
+) -> tuple[UUID, UUID]:
     """比赛账户的钱只能来自用户本金池：先校验池够（初始资金 + 报名费），再建账户并分配。
 
     账户先以 0 资金创建，随后 `AllocateCapital` 分配；dedupe_key 保证重试不双扣。
     建户时把赛制派生的规则落成快照（`_contest_rules_spec`）。
+
+    报名费从**本金池**扣、不进比赛账户（item 371）：账户起手现金 == `initial_capital`，
+    不会一开局就带着报名费的负收益。返回 `(account_id, principal_id)`，后者供失败补偿退费。
     """
     principal_id = await trading.user_principal(agent.agent_id)
     fee = contest.entry_fee
@@ -447,7 +456,14 @@ async def _fund_contest_account(
             "该 agent 没有归属用户本金池，无法报名",
             code="contest.insufficient_funds",
         )
-    await trading.ensure_pool_funds(principal_id, required)
+    # 验资口径：本金池要同时覆盖「分配进比赛账户的初始资金」与「报名费」
+    await trading.ensure_pool_funds(
+        principal_id,
+        required,
+        breakdown=f"初始资金 {contest.initial_capital} + 报名费 {fee}",
+        initial_capital=contest.initial_capital,
+        entry_fee=fee,
+    )
     account_id = await trading.ensure_account(
         agent.principal_id,
         Decimal("0.00"),
@@ -462,7 +478,17 @@ async def _fund_contest_account(
         note=f"contest:{contest.id}:capital",
         dedupe_key=f"contest:{contest.id}:capital:{agent.agent_id}",
     )
-    return account_id
+    if fee > 0 and not await trading.charge_pool_fee(
+        principal_id,
+        fee,
+        note=f"contest:{contest.id}:entry",
+        dedupe_key=f"contest:{contest.id}:entry:{agent.agent_id}",
+    ):
+        raise Conflict(
+            f"本金池可用资金不足 {fee}，无法支付报名费",
+            code="contest.insufficient_funds",
+        )
+    return account_id, principal_id
 
 
 #: 参赛即需订阅的生命周期事件（item 273-S2b）。
@@ -553,22 +579,11 @@ class JoinContest:
             await self.repo.commit()
             return entry.to_payload()
 
-        account_id = await _fund_contest_account(
+        account_id, principal_id = await _fund_contest_account(
             self.trading, agent=agent, contest=contest
         )
-        # 报名费实扣（contest-config §2.1）：钱不够就不报名，避免「进了场但没付钱」
+        # 报名费从本金池扣（item 371）：比赛账户起手现金仍是完整的 initial_capital
         fee = contest.entry_fee
-        if fee > 0 and not await self.trading.charge(
-            account_id,
-            fee,
-            note=f"contest:{contest_id}:entry",
-            dedupe_key=f"contest:{contest_id}:entry:{agent_id}",
-            ledger_type="contest_entry",
-        ):
-            raise Conflict(
-                f"账户可用资金不足 {fee}，无法支付报名费",
-                code="contest.insufficient_funds",
-            )
         try:
             entry = await self.repo.create_entry(
                 ContestEntry(
@@ -585,23 +600,22 @@ class JoinContest:
             await self.repo.save_contest(contest)
             await self.repo.commit()
         except Exception:
-            # charge 与 entry 不在同一事务：entry 落库失败（并发撞唯一约束等）必须退钱，
+            # 扣池与 entry 不在同一事务：entry 落库失败（并发撞唯一约束等）必须退钱，
             # 否则「没报上名却扣了报名费」。退款失败也不能盖住原始异常。
             if fee > 0:
                 try:
-                    await self.trading.credit(
-                        account_id,
+                    await self.trading.refund_pool_fee(
+                        principal_id,
                         fee,
                         note=f"contest:{contest_id}:entry:refund",
                         dedupe_key=f"contest:{contest_id}:entry:refund:{agent_id}",
-                        ledger_type="contest_refund",
                     )
                 except Exception:  # pragma: no cover - 退款是尽力而为，原异常优先
                     logger.exception(
-                        "报名失败后报名费退款失败 contest=%s agent=%s account=%s",
+                        "报名失败后报名费退款失败 contest=%s agent=%s principal=%s",
                         contest_id,
                         agent_id,
-                        account_id,
+                        principal_id,
                     )
             raise
         await self.repo.emit(
@@ -662,13 +676,19 @@ class CancelEntry:
 
         fee = contest.entry_fee
         # pending 审批尚未扣费，取消不产生退款（contest-config §2.1）
-        if entry.status is EntryStatus.ACTIVE and fee > 0 and entry.account_id is not None:
-            refunded = await self.trading.credit(
-                entry.account_id,
+        # 报名费原路退回**本金池**（item 371）：它当初就是从池里扣的，比赛账户没碰过。
+        if entry.status is EntryStatus.ACTIVE and fee > 0:
+            principal_id = await self.trading.user_principal(agent_id)
+            if principal_id is None:
+                raise Conflict(
+                    "该 agent 没有归属用户本金池，报名费无法退回",
+                    code="contest.refund_failed",
+                )
+            refunded = await self.trading.refund_pool_fee(
+                principal_id,
                 fee,
                 note=f"contest:{contest_id}:entry:refund",
                 dedupe_key=f"contest:{contest_id}:entry:refund:{agent_id}",
-                ledger_type="contest_refund",
             )
             if not refunded:
                 raise Conflict("报名费退款失败，取消未生效", code="contest.refund_failed")
@@ -767,21 +787,12 @@ class ApproveEntry:
         agent = await self.directory.agent(entry.agent_id)
         if agent is None:
             raise NotFound(f"agent {entry.agent_id} 不存在", code="agent.not_found")
-        account_id = await _fund_contest_account(
+        account_id, _principal_id = await _fund_contest_account(
             self.trading, agent=agent, contest=contest
         )
+        # 报名费已在 `_fund_contest_account` 里从本金池扣掉（item 371），
+        # 比赛账户起手现金仍是完整的 initial_capital。
         fee = contest.entry_fee
-        if fee > 0 and not await self.trading.charge(
-            account_id,
-            fee,
-            note=f"contest:{contest_id}:entry",
-            dedupe_key=f"contest:{contest_id}:entry:{entry.agent_id}",
-            ledger_type="contest_entry",
-        ):
-            raise Conflict(
-                f"账户可用资金不足 {fee}，不能通过审批",
-                code="contest.insufficient_funds",
-            )
 
         entry.status = EntryStatus.ACTIVE
         entry.account_id = account_id

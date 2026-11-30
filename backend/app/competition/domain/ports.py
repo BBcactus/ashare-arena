@@ -138,8 +138,22 @@ class TradingAccountPort(Protocol):
     async def user_principal(self, agent_id: UUID) -> UUID | None:
         """agent 的归属用户 principal（agent → owner user → principal）；无归属返回 None。"""
 
-    async def ensure_pool_funds(self, principal_id: UUID, required: Decimal) -> None:
-        """校验用户本金池可用 ≥ required，不足抛 `contest.insufficient_funds`。"""
+    async def ensure_pool_funds(
+        self,
+        principal_id: UUID,
+        required: Decimal,
+        *,
+        breakdown: str = "",
+        initial_capital: Decimal | None = None,
+        entry_fee: Decimal | None = None,
+    ) -> None:
+        """校验用户本金池可用 ≥ required，不足抛 `contest.insufficient_funds`。
+
+        `required` 的口径是「初始资金 + 报名费」——报名一次性把钱从池子扣走：
+        `initial_capital` 分配进比赛账户、`entry_fee` 直接进奖金池。
+        `breakdown` / `initial_capital` / `entry_fee` 只用于把两者金额写进错误提示
+        与 `detail`（用户要知道差的是哪一项）。
+        """
 
     async def allocate_capital(
         self,
@@ -151,6 +165,35 @@ class TradingAccountPort(Protocol):
         dedupe_key: str | None = None,
     ) -> None:
         """从用户本金池分配本金进账户（比赛账户初始资金走这条路）。"""
+
+    async def charge_pool_fee(
+        self,
+        principal_id: UUID,
+        amount: Decimal,
+        *,
+        note: str = "",
+        dedupe_key: str | None = None,
+    ) -> bool:
+        """从**用户本金池**扣报名费（item 371）：钱离开本金池、不经过比赛账户。
+
+        比赛账户因此起手现金 == `initial_capital`，不会一开局就带着 -1% 的
+        报名费计入收益榜。本金池可用不足返回 False，不做任何写入。
+        """
+        ...
+
+    async def refund_pool_fee(
+        self,
+        principal_id: UUID,
+        amount: Decimal,
+        *,
+        note: str = "",
+        dedupe_key: str | None = None,
+    ) -> bool:
+        """开赛前取消报名：把报名费原路退回**用户本金池**（item 371）。
+
+        本金池取不到返回 False。
+        """
+        ...
 
     async def snapshot(self, account_id: UUID) -> AccountSnapshot | None: ...
 
