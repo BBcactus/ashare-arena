@@ -270,7 +270,12 @@ class UpdateContest:
 
 
 class CancelContest:
-    """管理员取消赛事：未结算才能取消；已报名的一律退报名费、本金全额回流并清空奖金池。"""
+    """管理员取消赛事：未结算才能取消；已报名的退报名费、本金全额回流并清空奖金池。
+
+    收口对象是「所有带账户的报名」，不只 ACTIVE（item 379）：旧代码退赛/淘汰只改
+    状态不归档账户，整场取消时若只处理 ACTIVE，这些账户会永远 active、本金永远
+    占着池子。报名费仍只退 ACTIVE（已退赛的不退报名费），非 ACTIVE 只补账户收口。
+    """
 
     def __init__(self, repo: ContestRepositoryPort, trading: TradingAccountPort) -> None:
         self.repo = repo
@@ -288,9 +293,11 @@ class CancelContest:
         entries = await self.repo.list_entries(contest_id)
         refunded = 0
         for entry in entries:
-            if entry.status is not EntryStatus.ACTIVE:
+            # 已取消/已拒绝的报名没有账户也没有可退的钱，重放没有意义。
+            if entry.status in (EntryStatus.CANCELLED, EntryStatus.REJECTED):
                 continue
-            if contest.entry_fee > 0:
+            was_active = entry.status is EntryStatus.ACTIVE
+            if was_active and contest.entry_fee > 0:
                 # 报名费原路退回本金池（item 371）：比赛账户从没扣过这笔钱
                 principal_id = await self.trading.user_principal(entry.agent_id)
                 if principal_id is None:
@@ -311,12 +318,16 @@ class CancelContest:
                     )
             # 比赛本金回流（item 373）：整场取消和本人取消报名是同一件事，
             # 账户不收口的话这笔钱会留在归档前的账户里再也取不出来。
+            # item 379：不看报名状态——旧代码退赛/淘汰留下的未归档账户也在这里收口。
             if entry.account_id is not None:
                 await self.trading.release_contest_account(
                     entry.account_id,
                     note=f"contest:{contest_id}:cancelled",
                     dedupe_prefix=f"contest:{contest_id}:cancelled:{entry.agent_id}",
                 )
+            if not was_active:
+                # 已退赛/淘汰/待审批：保留原状态，只补账户收口，不算「退款成功」
+                continue
             entry.status = EntryStatus.CANCELLED
             entry.reason = reason or "赛事取消"
             await self.repo.save_entry(entry)
@@ -1391,16 +1402,19 @@ class SettleContest:
         items = fact["items"]
         paid: list[dict] = []
         eliminated: list[dict] = []
-        #: account_id → agent_id：归档时要按 agent 生成逐票折算的幂等键
+        #: account_id → agent_id：归档时要按 agent 生成逐票折算的幂等键。
+        # item 379：取「全部报名」而不是榜单——榜单跳过 WITHDRAWN，旧代码退赛
+        # 没归档的账户只能在这里兜住，否则结算后它仍 active、本金一直占着池子。
         released_accounts: dict[UUID, UUID] = {}
+        for settlement_entry in await self.repo.list_entries(contest_id):
+            if settlement_entry.account_id is not None:
+                released_accounts[settlement_entry.account_id] = settlement_entry.agent_id
         gaps = list(fact.get("gaps") or [])
 
         for row in items:
             entry = await self.repo.get_entry(contest_id, row["agent_id"])
             if entry is None:
                 continue
-            if entry.account_id is not None:
-                released_accounts[entry.account_id] = entry.agent_id
             if row.get("bust") and entry.status is EntryStatus.ACTIVE:
                 entry.status = EntryStatus.ELIMINATED
                 entry.eliminated_at = at

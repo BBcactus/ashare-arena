@@ -132,13 +132,14 @@ code_anchor: [backend/app/competition/application/contests.py, backend/app/compe
   2. 奖金进**个人账户**（`ensure_personal_account` + `credit ledger_type="contest_prize"`，`:1234-1245`），因为「比赛账户赛后归档，钱留在里面等于拿不到」
   3. `status=FINISHED` + `settled_at`（`:1247-1249`）
   4. 写单场战绩 `agent_record`（`:1252-1270`）
-  5. **赛后归档比赛账户**（item 373 起走 `release_contest_account`：撤在途委托 → 持仓按最新价折算 → 归档退绑定 → 现金回本金池）——撤绑定、退出下单解析，注释「流水/持仓/榜单仍可读」；回执 `released` 逐 agent 列出退回金额
+  5. **赛后归档比赛账户**（item 373 起走 `release_contest_account`：撤在途委托 → 持仓按最新价折算 → 归档退绑定 → 现金回本金池；item 379 起归档对象是**全部报名**，不只榜单——榜单会跳过 `WITHDRAWN`）——撤绑定、退出下单解析，注释「流水/持仓/榜单仍可读」；回执 `released` 逐 agent 列出退回金额
   6. 发 `contest.eliminated`（P0）+ `contest.finished`（P1）
 - **归档账户的资金**：`capital.py` `refund_archived_account`（`binding.py` `ArchiveAccount` 里调用）：归档时把**可用现金**退回本金池（只退可用、不含冻结；所以归档前必须先把冻结撤掉、持仓折成现金，这就是 `LiquidateAccountAtMarket` 的职责），找不到归属用户/无可用现金则跳过。退回金额与本账户 `initial_capital` 的差额（盈亏）**记进池子 `total_capital`**，否则 `total - available == Σ 未归档账户 initial_capital` 这条自检不变式会被盈利打破。
 - **事后可查**：`ArchiveAccount`（`binding.py:352-386`）撤绑定 + `archived_at` + 退款 + 发通知，但**流水/持仓/成交/撤单记录保留**。委托/成交/撤单历史能否按 `account_id` 读回，依赖 trading 账户查询接口——**没有比赛专用的「归档账户」查看页/接口**。
 
 **差距**：
 - ~~「退赛 → 账号归档可查看、退本金」~~ **已落地（item 373）**：退赛即收口归档（`WITHDRAWN` 后账户 `archived_at` 非空、绑定撤销），本金按当时市值回流，持仓/委托/流水记录保留可查。
+- ~~「历史遗留的已退出报名账户不归档、本金一直占池」~~ **已落地（item 379）**：`CancelContest` 对**所有带账户的报名**收口（不再只 `ACTIVE`），`SettleContest` 取**全部报名**而不是榜单（榜单跳过 `WITHDRAWN`）；`backend/scripts/diagnose_contest_accounts.py` 只读对账、`--apply` 补收口。`ended_unsettled`（赛期已过未结算）仍只报告，等管理员结算。
 - 「赛后查看归档账户（委托/成交/撤单历史、初始资金、收益率）」：**数据在、入口缺**。最小改动是补一个「归档比赛账户」查询接口/前端页，按 `entry.account_id` 读回账户快照 + 委托/成交/撤单历史 + `initial_capital` + `return_pct`（可从 `agent_record` 或榜单口径重算）。
 
 ### 1.9 提示词注入（prompt.py / wake snapshot、拒绝 owner / 全自动托管）

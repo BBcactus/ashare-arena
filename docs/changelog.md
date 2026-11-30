@@ -26,6 +26,20 @@ code_anchor: []
 - 前端需要的字段（下一步接）：归档响应里 `archived` / `archived_at` / `capital_returned`（字符串金额），错误 body 的 `data.code` 按上面五个码分支提示（先平仓/撤单、比赛户不可操作、先归档、改用归档、账户有未退资金）；列表继续用 `GET /my/accounts?include_archived=true` 的 `archived` 过滤。
 - 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests -q` → `4261 passed, 6 skipped` EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
 - 未做：前端归档/删除入口（本片只到接口）；MCP 未加工具；自助归档不自动折算持仓（按上面的理由要求先平仓/撤单）。
+### ✅ 已落地：退赛后比赛账户归档与本金回池的遗留缺口（item 379，2026-12-01 报）
+
+- 背景（owner 2026-12-01 实测「agent 退赛没有归档账户也没删除，本金一直占用着」）：item 373（584b3342，PR #211）已把 `WithdrawContest`/`CancelEntry`/`CancelContest`/`SettleContest` 接到 `release_contest_account`，但旧代码退赛只改报名状态、不动账户；且 develop 的收口范围仍有两个洞：①`CancelContest` 只处理 `EntryStatus.ACTIVE`，已退赛/已淘汰的报名账户永远不归档；②`SettleContest` 的 `released_accounts` 从榜单 items 收集，而 `GetLeaderboard` 跳过 `WITHDRAWN`，退赛账户结算时也不会被收口。开发库实证：contest 2（cancelled）下 `contest_entry=withdrawn`、账户 `1bb5e0c1-bb55-4368-bfb9-3751480437bd` 未归档、`initial_capital=100000`、现金 100000 一直占池；另有 8 个比赛账户的 contest 行已不存在、entry 也无、账户仍 active（共 80 万）。
+- owner 现象与版本：**按 develop 代码走同一条链路无法复现**（新增真库用例证明新建的退赛账户会归档、解绑、回池）；开发库里的僵尸账户是 584b3342 之前的旧代码（退赛不调 release + 整场取消只看 ACTIVE）留下的存量，不是当前代码的新行为。新代码的两处遗留路径（整场取消、结算时取榜单）已在本片一并修掉。
+- 实现：
+  1. `backend/app/competition/application/contests.py::CancelContest`：跳过 `CANCELLED`/`REJECTED`，其余**所有带 `account_id` 的报名**都走 `release_contest_account`（含 `WITHDRAWN`/`ELIMINATED`）；报名费仍只退 `ACTIVE`（`refunded` 只统计 ACTIVE），非 ACTIVE 保留原状态，不被整场取消覆盖成 `cancelled`。
+  2. `contests.py::SettleContest`：`released_accounts` 改为遍历 `repo.list_entries(contest_id)`，不再从榜单 items 收集——榜单跳过 `WITHDRAWN`，但结算收口必须覆盖全部报名；发奖/淘汰口径不变。
+  3. 新增 `backend/scripts/diagnose_contest_accounts.py`：只读列出未归档比赛账户（`archived_at IS NULL AND (contest_id IS NOT NULL OR source='contest')`），按 `orphan_contest`（赛事行已删）/`terminal_contest`（赛事结束·取消·已结算）/`inactive_entry`（报名 withdrawn·eliminated·cancelled·rejected）/`orphan_entry`（报名行没了）/`ended_unsettled`（赛期已过未结算）/`ok` 分类，给出账户、agent、owner、占用本金、现金/持仓/快照市值、在用绑定数；`--apply` 才对可修三类调 `release_contest_account`（幂等前缀 `reconcile:contest:{id}:{agent}`），`ended_unsettled` 只报告、不动账户。修复入口需 owner 授权，本次只跑只读。
+- 为什么对非 ACTIVE 报名也收口而不改状态：状态机已经记录「这个报名退出了」，整场取消再改写成 `cancelled` 会让审计/榜单口径失真；账户收口与报名状态是两件事，前者是资金正确性、后者是历史事实。
+- 测试：`backend/tests/test_contest_entry_fee_pool.py` 新增两条真库用例——①`test_cancel_contest_releases_account_of_withdrawn_entry`（旧代码遗留的 withdrawn+未归档账户，整场取消后 `refunded=0`、账户清零、`archived_at` 非空、绑定 0、本金回池 `INITIAL`、报名仍 withdrawn）；②`test_settle_releases_account_of_withdrawn_entry`（赛期已过、报名 withdrawn，结算后 `released` 1 条、账户归档解绑、本金回池、无奖金）。原有退赛用例补齐了归档/回池断言。
+- 文档：`docs/contest-config.md`（取消赛事改为「所有带账户的报名收口」、赛后改为「全部报名」、补对账脚本口径）；`docs/design/contest-lifecycle.md` §1.8 第 5 步与差距列表（新增 item 379 条目）。
+- 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests/test_contest_entry_fee_pool.py -q` → `10 passed` EXIT=0；相关 11 个比赛/数据健康测试文件 → `127 passed` EXIT=0；`pytest tests -q`（rebase 到 origin/develop `77ac2d1a` 后）→ `4263 passed, 6 skipped`（96.63s）EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
+- 只读诊断输出（开发库，未 `--apply`）：未归档比赛账户 11 个、池账占用 1,100,000.00；`orphan_contest` 8 个占 800,000.00（contest 1325/1332/1333/1340/1347/1354 及两个无 contest_id 账户，均 agent 已删/无 owner、绑定仍 active）；`terminal_contest` 1 个占 100,000.00（contest 2，owner awu / agent awu-alpha）；`ok` 2 个（contest 1、1518 报名中）。这些存量需 owner 确认后跑 `--apply` 清理，本片不代为修复。
+- 未做：旧存量账户的 `--apply` 收口（等 owner 授权）；`ended_unsettled` 赛事仍需管理员手动结算。
 
 ### ✅ 已落地：赛中/收盘后的持仓与榜单可见性（item 375，2026-11-30 报）
 
