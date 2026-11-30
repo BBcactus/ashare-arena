@@ -225,6 +225,31 @@ def test_static_prompt_stays_small() -> None:
         assert len(split.static) < 100_000, name
 
 
+# ---------------------------------------------------------------- 7. 段瘦身（item 368）
+
+
+def test_tools_and_competition_sections_are_slim() -> None:
+    """常驻层只放「工具名」与「比赛清单」：描述与规则全文留在按需查询里。
+
+    tools 段的内联描述合计约 3 万字符、competition 段每场规则可达 4000 字符——这两笔
+    是 static 段最大的噪声。这里锁住「即使目录/快照里有全文，系统提示词里也不出现」。
+    """
+    context, full_kwargs, _ = CASES["contest_slim_layers"]
+    prompt = build_prompt(context, **full_kwargs)
+    # tools：分类标题 + 工具名，没有 ` — 描述`
+    assert "### 行情与研究" in prompt
+    assert "- `quote_get`" in prompt
+    assert " — " not in prompt.split("### 行情与研究", 1)[1].split("### ", 1)[0]
+    assert "取某只股票实时行情与五档盘口" not in prompt
+    # competition：一行表格，含账户映射与裸规则摘要
+    assert "| 比赛 | 比赛账户 | 赛期 | 状态 | 规则摘要 |" in prompt
+    assert "| 十一月赛（contest #3） | account #41（A3） | 2026-11-01 ~ 2026-11-30 | 进行中 |" in prompt
+    assert "单票 ≤ 20%、总仓 ≤ 60%" in prompt
+    # 规则全文（prompt_text）与旧版小标题都不进 system
+    assert "单票不超过 20%" not in prompt
+    assert "#### 本场规则" not in prompt
+
+
 def test_split_sections_partitions_without_render() -> None:
     """`split_sections` 是纯函数：给一份手搓段列表也能分区（测试/审计复用）。"""
     sections = [

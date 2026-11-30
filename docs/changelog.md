@@ -21,6 +21,20 @@ code_anchor: []
 - 文档：`docs/mcp-tools.md` 的 `allowed_boards` 行点明「服务端强制，越界买入返回 `risk.mandate.board`」；`docs/api-reference.md` 的 `/order` 前置链补「账户规则（板块/打法，只拦 BUY）」，拒单码表补 `risk.mandate.board` 与 `risk.mandate.playbook/.forbidden`（该表此前只有 mandate 四档，item 275 的两类码漏了）。
 - 边界：ST 仍走 `forbidden` 打法黑名单 + 提示词，没有进板块枚举（ST 是名称帽子，不是板块）；比赛 params 不动；前端无错误码映射，未改。
 - 验证（真实退出码，共用开发库——本机无 CREATEDB 权限，未建一次性库；已 rebase 到 origin/develop `c765a018`）：`ruff check app tests` → `All checks passed!` EXIT=0；`ruff check scripts` → `All checks passed!` EXIT=0；`pytest tests -q` → `4220 passed, 6 skipped` EXIT=0；`scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
+### ✅ 已落地：system prompt 瘦身——tools 只留工具名、competition 只留清单表格（item 368，2026-11-30 报）
+
+- 背景（`docs/design/contest-prompt-architecture.md` §5.2(1)、§2.2/§2.4）：static 段两笔最大噪声——`tools` 段内联 78 个工具的全描述（首行合计 30,069 字符），`competition` 段内联每场 `contest.prompt_text` 全文（单场上限 4000 字符 × 最多 8 场）。两片同改一个文件，合一交付。
+- 片 1（tools）：`backend/app/agent/listener/prompt.py::_registered_tools_text` 新增 `with_descriptions: bool = False`，`_tools(ctx)` 显式传 False——每类标题 + `- \`工具名\``，不再输出 ` — 描述`。`backend/app/agent/application/prompt_snapshot.py` 的 `registry_key` 仍用完整 descriptions（描述变更照样触发重建），**只在渲染时省**。`backend/app/agent/api/mcp_server.py` 的 `server.instructions` 补一句「工具详细用法见 skill 的 `references/tools-index.md`（或对应 `tools-*.md`），不要凭印象猜参数」。
+- 片 2（competition）：`_competition` 重写为表格——`| 比赛 | 比赛账户 | 赛期 | 状态 | 规则摘要 |`，一行一场；摘要取 `Contest.params`（`agent_environment._rules_line` 新函数，`_rules_summary_text` 保留旧格式兼容），状态用 DB `Contest.status` 中文标签；段首两行指针：下单前 `account_query(account_id)` 看该户 `rules`（可执行口径，与 mandate 取更严）、规则全文 `contest_get` 取。删除 `_contest_rules_text` / `CONTEST_RULES_MAX_CHARS`（全文内联 + 4000 截断路径不复存在），`CONTEST_SECTION_MAX` 8→16（一行约 60 字符，阈值可放宽）。`contest_get` 已返回 `prompt` 全文（`Contest.to_payload(include_prompt=True)`），核对无缺口、未改接口。超过 16 场仍保留「另有 n 场用 `contest_list` 查」；账户映射坏（空 / 已归档 / 不属于这场）仍逐场记 gap 不静默丢。
+- 为什么这么定：赛制噪声的根源是同一份规则有三个来源（`prompt_text` / `account.rules` / 认知）。常驻层收敛成「清单 + 指针」，把**可执行规则唯一化到 `account.rules`**（交易校验同源），`prompt_text` 只作开赛前阅读材料按需拉。工具描述同理：skill reference 已按场景拆好（`references/tools-*.md`，单份 ≤10KB），system 再抄一遍是纯重复；参数猜错仍有 `invalid_argument` + `expected/suggest` 兜底（`CheckedMCPServer.call_tool` 未动）。
+- 实测（`capabilities=["*"]`，78 工具、5 场×4000 字规则）：
+  - tools 段 26,681 → 1,204 字符（省 25,477，95.5%）；估算 token：0.366 口径 9,765 → 441，0.6 口径 16,009 → 722。
+  - competition 段 12,335 → 802 字符（省 93.5%）；token：0.366 口径 4,515 → 294，0.6 口径 7,401 → 481。
+  - 合计 full prompt（真目录 + 5 场）4,868 字符，旧等价 17,826 字符。
+- golden / 测试：`PROMPT_BUILD_VERSION` 2→3（旧会话继续用旧 system，不强制重建）；`backend/tests/prompt_golden.json` 重生成（新增 CASE `contest_slim_layers`，full/resume sha256 更新）；`backend/tests/test_prompt_system_channel.py::test_tools_and_competition_sections_are_slim` 断言「tools 分类体内无 ` — ` 描述、description 正文不出现；competition 表格在、`contest.prompt_text` 首行 `单票不超过 20%` 与 `#### 本场规则` 不在」；`backend/tests/test_prompt_environment_sections.py` 比赛段用例改表格断言、截断改 18 场、`PROMPT_BUILD_VERSION == 3`。
+- 验证（真跑）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`pytest tests/test_prompt_environment_sections.py tests/test_prompt_system_channel.py tests/test_agent_prompt_audit.py tests/test_listener.py -q` → 168 passed；全量 `pytest tests/ -q` → 见下方结果。
+- 文档：`docs/design/system-prompt-composition.md`（§0/§2.1/§2.4/§3.7.3/§3.7.5/§3.7.6/§4.10/§7/§9/§11.2 段说明与成本同步）、`docs/design/contest-lifecycle.md` §1.9 注入机制改为表格口径。
+- 未做：工具改名别名层（item 368 片 6，收益最小）；比赛段状态列只反映 session 创建时快照，实时状态仍靠 `contest_me` / `capital_delta`。
 
 ### ✅ 已落地：比赛账户锁——报名期锁定开仓、开赛日自动解锁（item 361，2026-11-30 报）
 

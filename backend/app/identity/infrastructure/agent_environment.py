@@ -285,11 +285,14 @@ def _board_label(value: Any) -> str:
         return str(value)
 
 
-def _rules_summary_text(params: Any) -> str:
-    """`contest.params` → 一行规则摘要（仅在 `prompt_text` 为空时兜底用）。
+def _rules_line(params: Any) -> str:
+    """`contest.params` → 一行裸规则摘要（比赛清单表格的单元格）。
 
     口径与 `app/competition/domain/contest_prompt.py::rules_summary` 同名同义，
-    但这里只输出一行文本：全文没绑定时让 agent 至少知道硬边界，并知道自己看到的是摘要。
+    但这里只输出一行文本：常驻 system 只放这行，规则全文让 agent 用 `contest_get`
+    按需取（item 368 片 2）。不带列表前缀，方便直接拼进 Markdown 表格。
+    平铺键由 `contest_params.normalize_contest_params` 从 `account_rules` 重算，
+    这里只读镜像、不反推规则。
     """
     data = params if isinstance(params, dict) else {}
 
@@ -309,14 +312,19 @@ def _rules_summary_text(params: Any) -> str:
         board_text = "、".join(_board_label(item) for item in boards)
     forbidden = "、".join(str(item) for item in (data.get("forbidden") or [])) or "无"
     return (
-        f"- 规则摘要：单票 ≤ {pct('max_position_pct')}、总仓 ≤ {pct('max_gross_pct')}、"
+        f"单票 ≤ {pct('max_position_pct')}、总仓 ≤ {pct('max_gross_pct')}、"
         f"日亏 ≤ {pct('max_daily_loss_pct')}、每日 ≤ {data.get('max_trades_per_day', '?')} 笔、"
         f"板块 {board_text}、禁买 {forbidden}"
     )
 
 
+def _rules_summary_text(params: Any) -> str:
+    """带 `- 规则摘要：` 前缀的一行（旧版 prompt 渲染口径，保留给跨版本兼容）。"""
+    return f"- 规则摘要：{_rules_line(params)}"
+
+
 async def _contests(session: AsyncSession, *, agent_id: UUID, gaps: list[str]) -> list[dict]:
-    """active 参赛 + 赛事规则快照（版本化 `contest.prompt_text`）。
+    """active 参赛 + 赛事规则摘要（`prompt_text` 只用来判断全文绑没绑，不内联）。
 
     比赛账户的校验（存在 / 未归档 / contest_id 对得上）在这里做，结果以
     `account_ok` + `gap` 下发给 listener——渲染是 listener 的事，判真伪是服务端的事，
@@ -382,9 +390,12 @@ async def _contests(session: AsyncSession, *, agent_id: UUID, gaps: list[str]) -
                 "start_date": row.start_date.isoformat() if row.start_date else "",
                 "end_date": row.end_date.isoformat() if row.end_date else "",
                 "prompt_version": row.prompt_version,
-                # 版本化快照：listener 只渲染，不改写（规则文案的唯一来源是赛事配置）
+                # 版本化快照：listener 不内联全文，只用它判断「全文绑没绑」，
+                # 阅读材料由 agent 用 `contest_get` 按需取（item 368 片 2）
                 "prompt_text": row.prompt_text or "",
-                # 全文没绑定时才用的摘要（listener 会同时标 gap）；有全文时 listener 忽略它
+                # 常驻 system 只放这一行裸摘要（表格单元格）；`rules_summary` 留给老版
+                # listener 兼容（带 `- 规则摘要：` 前缀）
+                "rules_line": _rules_line(row.params),
                 "rules_summary": _rules_summary_text(row.params),
             }
         )

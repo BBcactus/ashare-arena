@@ -277,7 +277,9 @@ def static_fingerprint(static_text: str) -> str:
 
 
 #: rebuild_key 的算法版本：改了 payload 结构或段的语义就 +1，让存量会话重建一次。
-PROMPT_BUILD_VERSION = 2
+#: v3（item 368）：tools 段只留工具名、competition 段改成清单表格 —— 文本格式变了，
+#: 不 +1 的话旧会话会继续用旧 system，agent 看到的与代码不一致。
+PROMPT_BUILD_VERSION = 3
 
 
 def rebuild_fingerprint(me: Mapping[str, Any], competition_sig: str) -> str:
@@ -535,7 +537,9 @@ class WakeContext:
     #: `{has_pool, total, allocated, available}`；`has_pool=False` = owner 还没建本金池
     capital: dict[str, Any] = field(default_factory=dict)
     #: 每个元素是一场比赛：`{contest_id, name, status, account_id, account_name,
-    #: entry_fee, initial_capital, prompt_version, prompt_text, start_date, end_date}`
+    #: account_ok, gap, entry_fee, initial_capital, prompt_version, prompt_text,
+    #: rules_line, rules_summary, start_date, end_date}`；`prompt_text` 只用于
+    #: 判断「全文绑没绑」，不内联进 system（规则全文用 `contest_get` 取）
     contests: list[dict[str, Any]] = field(default_factory=list)
     #: `{on: [...], where: {...}, priority: 2}`（`wake_policy` 的只读快照）
     subscriptions: dict[str, Any] = field(default_factory=dict)
@@ -926,37 +930,54 @@ def _percent(value: Any) -> str:
     return "?"
 
 
-#: 比赛规则快照的截断阈值（字符）：单场规则太长会把 system 撑爆，截断并给查询入口。
-CONTEST_RULES_MAX_CHARS = 4000
 #: system 里最多展开几场比赛：超过就只列最近的几场 + `contest_list` 指针。
-CONTEST_SECTION_MAX = 8
+#: item 368 起本段每场只占表格一行（不再内联规则全文），所以阈值从 8 放宽到 16。
+CONTEST_SECTION_MAX = 16
+
+#: `contest.status` → 表格里的中文状态；未知值原样回显（不猜）。
+_CONTEST_STATUS_LABELS = {
+    "draft": "草稿",
+    "published": "已发布",
+    "applying": "报名中",
+    "running": "进行中",
+    "settling": "结算中",
+    "finished": "已结束",
+    "archived": "已归档",
+    "cancelled": "已取消",
+}
 
 
-def _contest_rules_text(raw: str) -> str:
-    """把 `contest.prompt_text` 嵌进本段：去掉它自己的一级标题，标题降两级。
+def _table_cell(value: Any) -> str:
+    """Markdown 表格单元格：换行压成空格、`|` 转义，避免一场比赛把表撑歪。"""
+    text = " ".join(str(value or "").split())
+    return text.replace("|", "\\|") or "?"
 
-    规则全文是版本化快照（`contest.prompt_text`），listener **不重写、不总结**——
-    规则口径只有一个来源。降级是为了让「本场规则（vN）」成为它的父标题。
-    """
-    lines: list[str] = []
-    for line in raw.strip().splitlines():
-        stripped = line.lstrip("#")
-        level = len(line) - len(stripped)
-        if level == 1:
-            continue
-        if level >= 2:
-            line = "#" * (level + 2) + (" " + stripped.strip() if stripped.strip() else "")
-        lines.append(line)
-    return "\n".join(lines).strip()
+
+def _contest_rules_cell(item: Mapping[str, Any]) -> str:
+    """规则摘要单元格：优先服务端的裸文本；老服务端只有带标签的 `rules_summary`。"""
+    line = item.get("rules_line")
+    if not isinstance(line, str) or not line.strip():
+        raw = item.get("rules_summary")
+        line = raw if isinstance(raw, str) else ""
+        for prefix in ("- 规则摘要：", "- "):
+            if line.startswith(prefix):
+                line = line[len(prefix) :]
+                break
+    return _table_cell(line)
 
 
 def _competition(ctx: WakeContext) -> str:
-    """比赛段（system，条件段）：每场规则快照 + 比赛账户映射。
+    """比赛段（system，条件段）：赛事清单 + 比赛账户映射 + 规则指针。
+
+    **规则全文不内联**（item 368 片 2）：`contest.prompt_text` 每场可能几千字，塞进
+    system 随场次线性膨胀，且和 `account.rules`（执行口径）重复。常驻层只留一行清单，
+    可执行边界让 agent 下单前用 `account_query(account_id)` 现查，阅读材料用
+    `contest_get` 取全文——规则只有一个执行来源，常驻层不抄第二份。
 
     - 没有 active 参赛记录 → 空串，整段不出现；
     - 赛事按 `(start_date, contest_id)` 排序，超过 `CONTEST_SECTION_MAX` 只列最近的；
-    - 规则直接读 `contest.prompt_text`（版本化快照），为空才退 `rules_summary` 并标 gap；
-    - 账户映射用 `ContestEntry.account_id`；映射坏了**记 gap 不静默丢**，让 agent 去问 owner。
+    - 账户映射用 `ContestEntry.account_id`；映射坏了**记 gap 不静默丢**；
+    - 规则全文未绑定也记 gap（摘要仍在表里，agent 不会把摘要误当全文）。
     """
     contests = [
         item
@@ -973,55 +994,54 @@ def _competition(ctx: WakeContext) -> str:
     lines = [
         "## 比赛",
         "",
-        "- 下面是本会话创建时的比赛快照：规则在本会话内固定，不会中途变。",
-        "- 实时净值、名次、可用资金用 `contest_me` / `account_query` 查。",
+        "- 本段是会话创建时的比赛快照（赛期 / 账户映射固定）；实时状态、净值、名次用 `contest_me` 查。",
+        "- 下单前先 `account_query(account_id)` 看该户 `rules`（可执行口径，与 mandate 同时生效取更严）；规则全文用 `contest_get` 取。",
     ]
     if hidden:
         lines.append(f"- 另有 {hidden} 场比赛未在这里展开，用 `contest_list` 查全量。")
+    lines.extend(
+        [
+            "",
+            "| 比赛 | 比赛账户 | 赛期 | 状态 | 规则摘要 |",
+            "|---|---|---|---|---|",
+        ]
+    )
     gaps: list[str] = []
     for item in shown:
         contest_id = int(item.get("contest_id") or 0)
         account_id = item.get("account_id")
-        account_name = str(item.get("account_name") or "").strip()
+        name = _table_cell(item.get("name") or f"比赛 #{contest_id}")
         # 服务端已校验过映射（存在 / 未归档 / contest_id 对得上），这里只渲染它给的缺口；
         # 老服务端没有 `account_ok` 键 → 按「只有 account_id 空才算异常」处理。
         if not account_id or item.get("account_ok") is False:
             reason = str(item.get("gap") or "缺少有效比赛账户").strip()
             gaps.append(f"- 比赛 #{contest_id} 参赛记录异常：{reason}（gap），联系 owner。")
             continue
-        lines.append("")
-        lines.append(f"### {item.get('name') or f'比赛 #{contest_id}'}（contest #{contest_id}）")
-        account = f"account #{account_id}" + (f"（{account_name}）" if account_name else "")
-        lines.append(f"- 比赛账户：{account}｜本金 {_money(item.get('initial_capital'))}")
+        account_name = str(item.get("account_name") or "").strip()
+        account = f"account #{account_id}" + (
+            f"（{_table_cell(account_name)}）" if account_name else ""
+        )
         start = str(item.get("start_date") or "")
         end = str(item.get("end_date") or "")
-        if start or end:
-            lines.append(f"- 赛期：{start} ~ {end}")
-        lines.append(f"- 报名费：{_money(item.get('entry_fee'))}（比赛账户独立核算）")
-        lines.append("- 规则优先级：与 mandate 同时生效，取更严的一条")
-        version = item.get("prompt_version")
-        version_text = f"v{version}" if version is not None else "未绑定"
-        lines.append(f"- 规则快照：{version_text}")
-        rules = str(item.get("prompt_text") or "").strip()
-        if not rules:
-            raw_summary = item.get("rules_summary")
-            summary = raw_summary.strip() if isinstance(raw_summary, str) else ""
-            if summary:
-                lines.append("")
-                lines.append(summary)
-            lines.append("- 规则全文尚未绑定（gap）。")
-            continue
-        lines.append("")
-        lines.append(f"#### 本场规则（{version_text}）")
-        lines.append("")
-        body = _contest_rules_text(rules)
-        if len(body) > CONTEST_RULES_MAX_CHARS:
-            body = body[:CONTEST_RULES_MAX_CHARS].rstrip()
-            lines.append(body)
-            lines.append("")
-            lines.append("- 规则过长已截断，完整规则用 `contest_me` 查。")
-        else:
-            lines.append(body)
+        period = f"{start} ~ {end}" if (start or end) else "?"
+        status = str(item.get("status") or "")
+        lines.append(
+            "| "
+            + " | ".join(
+                (
+                    f"{name}（contest #{contest_id}）",
+                    account,
+                    _table_cell(period),
+                    _table_cell(_CONTEST_STATUS_LABELS.get(status, status)),
+                    _contest_rules_cell(item),
+                )
+            )
+            + " |"
+        )
+        if not str(item.get("prompt_text") or "").strip():
+            gaps.append(
+                f"- 比赛 #{contest_id} 规则全文未绑定（gap），先按该户 `rules` 执行。"
+            )
     if gaps:
         lines.append("")
         lines.extend(gaps)
@@ -1918,11 +1938,25 @@ def _tools(ctx: WakeContext) -> str:
         trading_enabled=ctx.trading_enabled,
         capabilities=list(ctx.capabilities),
         catalog=ctx.registered_tools,
+        with_descriptions=False,
     )
 
 
-def _registered_tools_text(*, trading_enabled: bool, capabilities: Sequence[str], catalog: dict[str, str] | None = None) -> str:
-    """从轻量能力目录生成工具清单，避免 listener 导入服务端 MCP/FastAPI 栈。"""
+def _registered_tools_text(
+    *,
+    trading_enabled: bool,
+    capabilities: Sequence[str],
+    catalog: dict[str, str] | None = None,
+    with_descriptions: bool = False,
+) -> str:
+    """从轻量能力目录生成工具清单，避免 listener 导入服务端 MCP/FastAPI 栈。
+
+    默认只渲染「分类 + 工具名」（item 368 片 1）：78 个工具的完整描述合计约 3 万字符，
+    放常驻 system 是 static 段最大的一笔噪声；详细用法在 skill 的
+    `references/tools-index.md`（按场景路由到 `tools-*.md`）。`catalog` 仍按
+    `name → description` 传入，因为重建签名要用它区分「描述改过」；
+    `with_descriptions=True` 只留给诊断/比对，不进生产提示词。
+    """
     from app.agent.domain.tool_capabilities import (
         ACCOUNT_READ_TOOLS,
         CATALOG_READ_TOOLS,
@@ -1974,12 +2008,12 @@ def _registered_tools_text(*, trading_enabled: bool, capabilities: Sequence[str]
         if categories[label]:
             lines.extend(["", f"### {label}"])
             for name, description in categories[label]:
-                summary = f" — {description}" if description else ""
+                summary = f" — {description}" if with_descriptions and description else ""
                 lines.append(f"- `{name}`{summary}")
     if categories["其它"]:
         lines.extend(["", "### 其它"])
         for name, description in categories["其它"]:
-            summary = f" — {description}" if description else ""
+            summary = f" — {description}" if with_descriptions and description else ""
             lines.append(f"- `{name}`{summary}")
     return "\n".join(lines)
 
