@@ -1316,8 +1316,16 @@ max_daily_loss_pct numeric(6,4)      -- 账户级单日亏损熔断线（默认 
 max_trades_per_day integer           -- 账户级单日笔数上限（默认 5）
 allowed_boards     text[]            -- 允许买入的板块，默认 {main}（fail-closed）
 allowed_playbooks  jsonb             -- 允许的打法 slug 数组，[] = 不限
+playbook_id        integer NULL      -- 账户主打法（D2，迁移 20261255_account_playbook）；NULL=跟随 agent.playbook_id
 forbidden          jsonb             -- 账户级禁买名单，[] = 无
 ```
+
+> **账户主打法（item 275 D2）**：`playbook_id` 是**账户级**打法选择，同一 agent 的不同账户
+> 可以各打各的；NULL 表示回退 `agent.playbook_id`（存量行为零变更）。**不建 FK**（与
+> `agent.playbook_id` 同口径，打法删除不级联）；下单闸门按「账户主打法 → 回退 agent 主打法 →
+> `allowed_playbooks` 白名单」取 key，账户设了但打法行已删时 fail-closed（不回退）。
+> 写入只能经 `BindAccountPlaybook`（agent 限自己已绑定账户 + 白名单内；owner 不限绑定），
+> 白名单后续收紧**不清空**存量 `playbook_id`，但下单会被 `risk.mandate.playbook` 拒绝。
 
 > **账户级规则（item 275）**：mandate 四档 / 板块权限 / 打法白名单 / 禁买从角色下沉到账户，
 > 值对象是 `backend/app/trading/domain/account_rules.py` 的 `AccountRules`。S1（迁移
@@ -1717,7 +1725,7 @@ INDEX ix_candidates_date_role  (trade_date, role)
 
 ## 9. 策略（strategy，Role 授权对象 / Playbook 打法模板）
 
-> Role 与 Playbook 是**模板/授权对象**，不是运行态；但 agent 与账户的接线**已落地**（item 275 / 账户规则片）：`agent.role` 是运行时交易闸门（`trading` 读取角色的 `kind` / `capabilities` / `trading_enabled`），`agent.playbook_id` 是 agent 的**主打法**（单值，参与 prompt 与下单白名单校验），账户侧 `capital_account.rules` 的 `mandate` / `allowed_playbooks` / `allowed_boards` / `forbidden` 是**该账户**的执行边界（下单闸门按目标账户读，见 `backend/app/trading/application/orders.py:432-488`）。角色上的 mandate / 打法 / 禁买是**开户模板**：`role_name` 建户时回填账户规则，改角色不会自动改存量账户。语义见 `docs/agent-cycle-and-arena.md` §二、`docs/design/account-level-config.md`。
+> Role 与 Playbook 是**模板/授权对象**，不是运行态；但 agent 与账户的接线**已落地**（item 275 / 账户规则片）：`agent.role` 是运行时交易闸门（`trading` 读取角色的 `kind` / `capabilities` / `trading_enabled`），`agent.playbook_id` 是 agent 的**主打法**（单值，账户未设 `capital_account.playbook_id` 时回退到它，参与 prompt 与下单白名单校验），账户侧 `capital_account.rules` 的 `mandate` / `allowed_playbooks` / `allowed_boards` / `forbidden` 是**该账户**的执行边界（下单闸门按目标账户读，见 `backend/app/trading/application/orders.py:432-488`）。角色上的 mandate / 打法 / 禁买是**开户模板**：`role_name` 建户时回填账户规则，改角色不会自动改存量账户。语义见 `docs/agent-cycle-and-arena.md` §二、`docs/design/account-level-config.md`。
 >
 > **可见性/所有权（角色与打法同一套口径）**：`user_id` 记创建者用户（迁移 `20261123_role_owner` / `20261124_playbook_owner` 从 `agent.owner_user_id` 反推）。列表返回「自己创建的全部 + 他人 `visibility='public'` + 预设」，每条带 `can_edit`；`private` 只有本人（同一用户名下所有 agent 共用）能看到，读/改/删他人的私有条目一律 404（不泄露存在性），他人公开条目只读（改/删 403），预设只读且不可删（409）。`admin` 例外。归属 `user_id` 一律由 apikey / JWT 解析，不接受请求体自报。
 >

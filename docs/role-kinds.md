@@ -70,7 +70,7 @@ code_anchor: [backend/app/strategy/domain/role_profile.py, backend/app/shared/ke
   读路径（MCP `tools/list`、`/agent/me`、`place_order`）统一走
   `effective_capabilities(role_capabilities, override)`：**覆盖优先，null 回落角色**。
   单个 agent 覆盖只影响工具可见面，不参与下单门禁（下单看 `trading.write` + `trading_enabled`）。
-- **默认可见面**：`*` 交易角色 59 个工具（注册 76 − 配置面 17）。目录读 4 个（`role_list`/`role_get`/`playbook_list`/`playbook_get`）在默认面里，选型不需要 owner 开通。设计稿预估的「约 45」多算了
+- **默认可见面**：`*` 交易角色 60 个工具（注册 77 − 配置面 17）。目录读 4 个（`role_list`/`role_get`/`playbook_list`/`playbook_get`）在默认面里，选型不需要 owner 开通。设计稿预估的「约 45」多算了
   `session_rotate`——它在 `ALWAYS_VISIBLE_TOOLS` 里（会话生命线，任何角色都该能轮换自己的上下文），本片不动它。
 
 ## 三、三道闸（从外到内，同一份判据）

@@ -80,6 +80,9 @@ class CapitalAccount(Base):
     # 比赛账户归属：contest_id 非空 = 比赛专用账户（与个人账户硬隔离）
     contest_id: Mapped[int | None] = mapped_column(ID, nullable=True)
     owner_agent_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    # 账户级主打法（D2）：NULL = 回退 agent 主打法。只存 id 不建 FK
+    # （与 `agent.playbook_id` 同口径）；索引见迁移 `20261255_account_playbook`。
+    playbook_id: Mapped[int | None] = mapped_column(ID, nullable=True)
     # 账户级交易规则（item 275，`docs/design/account-level-config.md` §2.2）。
     # 设计稿写明 numeric(6,4)（不是 shared 的 PCT=Numeric(5,4)）：留两位整数位，
     # 栏杆"总仓 1.5 倍"之类的显式杠杆配置不用改类型。

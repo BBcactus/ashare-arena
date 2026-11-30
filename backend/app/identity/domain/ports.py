@@ -346,6 +346,8 @@ class AccountRulesSnapshot:
     allowed_boards: tuple[str, ...]
     allowed_playbooks: tuple[str, ...]
     forbidden: tuple[str, ...]
+    #: 账户主打法（D2）；`None` = 该账户跟随 agent 主打法。
+    playbook_id: int | None = None
 
 
 class AgentAccountRulesPort(Protocol):

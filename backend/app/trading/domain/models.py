@@ -17,6 +17,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument
 from app.shared.kernel.time import to_beijing_iso
 from app.shared.kernel.trading_rules import Fee, Side
 
@@ -94,6 +95,9 @@ class Account:
     # 比赛账户归属：contest_id 非空即比赛账户（与个人账户硬隔离，不复用）
     contest_id: int | None = None
     owner_agent_id: UUID | None = None
+    # 账户级主打法（D2）：非空 = 该账户自己的主打法；None = 回退 agent 主打法。
+    # 只存 id 不建 FK（与 `agent.playbook_id` 同口径），key 由应用层按 id 解析。
+    playbook_id: int | None = None
     # 账户级交易规则（item 275）：缺省按 fail-closed 兜底，历史账户也能直接读
     rules: AccountRules = field(default_factory=_default_account_rules)
 
@@ -115,6 +119,31 @@ class Account:
             ZERO if self.is_contest else money(self.cash - self.frozen_cash)
         )
 
+    def set_playbook(self, playbook_id: int | None, *, key: str | None = None) -> None:
+        """绑定/清除账户主打法（`None` = 回退 agent 主打法）。
+
+        校验放在领域：主打法必须落在该账户自己的 `allowed_playbooks` 白名单内
+        （空数组 = 不限，与 `check_account_rules` 同口径）。`key` 由用例按 id 解析后
+        传入——领域不查库；解析不到 key 视为打法不存在，不能把悬空 id 写进账户。
+        """
+        if playbook_id is None:
+            self.playbook_id = None
+            return
+        if playbook_id <= 0:
+            raise InvalidArgument("playbook_id 必须是正整数", code="playbook.invalid")
+        if self.archived:
+            raise Conflict("账户已归档，不能绑定打法", code="account.archived")
+        if key is None:
+            raise InvalidArgument(f"打法 {playbook_id} 不存在", code="playbook.not_found")
+        allowed = self.rules.allowed_playbooks
+        if allowed and key not in allowed:
+            raise Forbidden(
+                f"打法 {key} 不在该账户的允许打法内（允许：{' / '.join(allowed)}）",
+                code="risk.mandate.playbook",
+                detail={"playbook": key, "allowed": list(allowed)},
+            )
+        self.playbook_id = playbook_id
+
     def to_payload(self) -> dict:
         return {
             "id": self.id,
@@ -133,6 +162,7 @@ class Account:
             "archived_at": self.archived_at,
             "contest_id": self.contest_id,
             "owner_agent_id": self.owner_agent_id,
+            "playbook_id": self.playbook_id,
             "rules": self.rules.to_payload(),
         }
 

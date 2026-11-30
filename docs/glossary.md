@@ -81,6 +81,7 @@ code_anchor: []
 | **mandate** | **资金账户**的授权字段（仓位上限 / 日亏熔断 / 每日笔数），比例基数一律是账户权益；同一 agent 多账户各自一份，下单读**下单账户**的 `rules.mandate`。`agent.mandate` 四列只是开户模板，运行时不读（仅在该 agent 无任何账户绑定时回退）；真钱见「交易域」的 user_capital，**「授权额度」`capital` 已废弃** |
 | **板块权限** | 资金账户的 `rules.allowed_boards`（`main/gem/star/bse`）：允许**买入**的板块，默认 `{main}`，**未配按主板 fail-closed**（不回退全放开）；卖出永远放行，越权拒单 `risk.mandate.board` |
 | **打法白名单** | 资金账户的 `rules.allowed_playbooks`（playbook key 数组）：空数组 = 不限；非空时下单与绑定主打法/附加打法都必须命中，越权拒单 `risk.mandate.playbook`。`rules.forbidden` 是同口径的黑名单 |
+| **账户主打法** | 资金账户的 `playbook_id`（item 275 D2）：该账户下单与 prompt 使用的打法；为空回退 **agent 主打法**（`agent.playbook_id`）。与**打法白名单**冲突时以白名单为准——设置时必须在名单内，存量被收紧后下单拒 `risk.mandate.playbook` 但不自动清空 |
 | **分享（share）** | 把自己的角色/打法开放给其他登录用户可见可选用（`role.shared` / `playbook.shared`，工具 `role_share` / `playbook_share`）。`shared` 是**与 `visibility` 同步的兼容列**（`public` ⇔ `shared=true`）。**只放宽可见，不放宽可改**——别人能看能用，改/删仍然只有创建者（或 admin）；预设条目无意义（422 `strategy.share.not_private`） |
 | **私有条目 / 公开条目** | 角色/打法的 `visibility`：`private`（默认）只有创建者可见可改，同一用户名下所有 agent 共用；`public` 其他登录用户只读可选。归属看 `user_id`（`agent_id` 只是来源标记）。**禁止用 `source=user` + `user_id=NULL` 表达私有**——那会被当成公共基线 |
 | **初始配额** | 新建角色时 mandate 的默认值（配置中心 `risk.default.max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` / `max_trades_per_day`，scope `global`）；**只是默认值不是平台限额**——平台不做实时限额风控，风控口径由每个**资金账户**的 `rules` 决定（`risk-control.md` §四） |

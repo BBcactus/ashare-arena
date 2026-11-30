@@ -74,6 +74,9 @@ STRATEGY_WRITE_TOOLS: frozenset[str] = frozenset(
         "event_create",
         "session_rotate",
         "subscribe_update",
+        # 账户级主打法（D2）：写自己已绑定账户的策略选择，不动钱；执行闸门在
+        # trading 用例（绑定归属 + 账户白名单），不是工具可见性。
+        "account_playbook_bind",
     }
 )
 

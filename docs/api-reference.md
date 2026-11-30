@@ -173,6 +173,7 @@ code_anchor: [backend/app]
 | GET | `/my/accounts?include_archived=` | 我的账户（含名下 agent 的账户），带 `bound_agent_ids` / `bound_agent_id`；列表本身只读，**开户/分配/转出/改规则走同前缀的 POST 与 `PATCH .../rules`，绑定走 `/my/agents/{id}/accounts`**——全是用户自助，不需要管理员 |
 | GET | `/my/accounts/{account_id}` | 账户详情：`market_value`/`equity`/`total_pnl` + `activity{orders,trades,ledger,positions,total}` + `position_count` + `gaps`（持仓无行情时 `{code}:quote.missing`）；已归档账户照常返回；不属于本人或不存在一律 404 `account.not_found` |
 | PATCH | `/my/accounts/{account_id}/rules` | 账户所有者局部修改执行边界：`max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day/allowed_playbooks/allowed_boards`；未传字段保持现状。`allowed_boards` 为 `main/gem/star/bse` 数组，`[]` 禁止所有板块买入，卖出不受影响；未知板块拒绝。保存返回账户与 `rules`，记录 before/after 审计；归档账户与比赛账户在用户通道只读 |
+| PUT | `/my/accounts/{account_id}/playbook` | 账户所有者设置/清除账户主打法（D2）：body `{playbook_id}` 或 `{clear:true}` 二选一。打法必须在该账户 `allowed_playbooks` 白名单内（空=不限）→ 否则 403 `risk.mandate.playbook`；未知打法 422 `playbook.not_found`；归档 409 `account.archived`。**owner 可为未绑定账户设置**。返回账户 + `playbook_id/playbook_key/playbook_source`（`account`/`agent_fallback`）+ `changed`，记 `account.playbook.bind` 审计 |
 | GET | `/my/agents/{id}/accounts` | 该 agent 已授权的账户，每项带 `is_default` + `market_value`/`equity`（一次批量取行情） |
 | POST | `/my/agents/{id}/accounts` | 授权账户 `{account_id, is_default}`；重复绑定幂等，第一个自动成默认；账户已被别的 agent 绑 → 409 `binding.account_taken`；账户已归档 → 409 `account.archived` |
 | DELETE | `/my/agents/{id}/accounts/{account_id}` | 撤销授权（软删）；撤默认时把剩下最新的提升为默认 |
@@ -464,8 +465,9 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/portfolio/accounts` | **账户维度列表**（item 159）：只列自己绑的未撤销账户，每项 `account_id/name/source/contest_id/cash/equity/position_count/is_default`；没绑过返回 404 `account.not_bound` |
-| GET | `/portfolio/account?account_id=` | 资金三态（cash/frozen/available/withdrawable/equity），回显 `account_id/account_name/source` |
+| GET | `/portfolio/accounts` | **账户维度列表**（item 159）：只列自己绑的未撤销账户，每项 `account_id/name/source/contest_id/cash/equity/position_count/is_default/rules/playbook_id/playbook_key/playbook_source`；没绑过返回 404 `account.not_bound` |
+| GET | `/portfolio/account?account_id=` | 资金三态（cash/frozen/available/withdrawable/equity），回显 `account_id/account_name/source` + 账户生效打法 `playbook_id/playbook_key/playbook_source` |
+| PUT | `/agent/accounts/{account_id}/playbook` | **agent 通道**设/清账户主打法（MCP `account_playbook_bind`）：body 同 owner 口；只能改**自己 active 绑定的账户**（否则 404 `account.not_found`），且打法必须在该账户白名单内；返回与 owner 口一致 |
 | GET | `/portfolio/position?account_id=` | 持仓列表，fact 带 `account_id/account_name/source/contest_id` |
 | GET | `/portfolio/order?status=&date=&account_id=` | 当日委托，同上回显 |
 | GET | `/portfolio/trade?date=&account_id=` | 当日成交，同上回显 |

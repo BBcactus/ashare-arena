@@ -431,6 +431,36 @@ async def account_query(
 
 
 @server.tool(
+    description="给**已绑定账户**设置/清除自己的主打法（账户级打法，D2）。"
+    "何时用：同一个 agent 管多个账户、想让不同账户打不同套路时；只想用一个打法就别调，"
+    "不设的账户默认跟随 agent 主打法。"
+    "参数：account_id 必填（先用 account_query 看绑定户）；playbook_id 与 clear 二选一——"
+    "playbook_id 传打法 id（playbook_list 可查），clear=true 清除并回退 agent 主打法。"
+    "权限：只能改自己绑定的账户；打法必须在该账户 allowed_playbooks 白名单内（空=不限）。"
+    "返回：fact 带 playbook_id/playbook_key/playbook_source（account=账户自设 / "
+    "agent_fallback=跟随 agent）与 changed。"
+    "失败：account.not_found=没绑过该户；risk.mandate.playbook=打法不在该账户白名单，"
+    "别换着 id 重试，先看 account_query 的 rules.allowed_playbooks，或让 owner 放宽白名单。"
+)
+async def account_playbook_bind(
+    account_id: Annotated[UUID, Field(description="账户 id；必须是你已绑定的账户")],
+    playbook_id: Annotated[
+        int | None, Field(ge=1, description="打法 id；与 clear 二选一")
+    ] = None,
+    clear: Annotated[
+        bool, Field(description="清除账户主打法，回退 agent 主打法；与 playbook_id 二选一")
+    ] = False,
+) -> dict[str, Any]:
+    try:
+        payload = {"clear": True} if clear else {"playbook_id": playbook_id}
+        return await _request(
+            "PUT", f"/api/v1/agent/accounts/{account_id}/playbook", json=payload
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
     description="当前持仓。何时用：卖出前先看 sellable_qty；下单前看已占多少仓位。"
     "多账户时用 account_id 指定户，不传走默认户（个人户优先）。"
     "返回：fact.items[]，每行 code/qty_total/qty_available/frozen_qty/sellable_qty/cost_price/"

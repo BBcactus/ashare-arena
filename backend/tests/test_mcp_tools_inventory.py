@@ -35,8 +35,8 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 全量工具数。2026-11-27 item 274 片 3 合并同形族 8 组：87 → 76
 #: （池四工具 / 账户两工具 / 委托成交 / 风控两视角 / 龙虎榜两切面 / 候选两粒度 /
 #: 标的入口 / 任务三动作）。P0 已移除 capital_allocate / capital_withdraw，资金池只留
-#: 只读 capital_pool_get。
-EXPECTED_TOOL_COUNT = 76
+#: 只读 capital_pool_get。2026-11-30 item 275 D2 新增账户级主打法绑定：76 → 77。
+EXPECTED_TOOL_COUNT = 77
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -83,6 +83,8 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "output_write": ("POST", "/api/v1/agents/{agent_id}/outputs"),
     "output_list": ("GET", "/api/v1/agents/{agent_id}/outputs"),
     "output_read": ("GET", "/api/v1/agents/{agent_id}/outputs/{slug}"),
+    # item 275 D2：账户级主打法（agent 只能改自己已绑定账户，白名单内）
+    "account_playbook_bind": ("PUT", "/api/v1/agent/accounts/{account_id}/playbook"),
 }
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
@@ -109,6 +111,7 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
         "content": "# 盘后复盘\n\n空仓过夜。",
     },
     "output_read": {"slug": "2026-11-26-盘后复盘"},
+    "account_playbook_bind": {"account_id": agent_uuid(1), "playbook_id": 1},
 }
 
 
@@ -164,7 +167,7 @@ async def test_tool_count_matches_source() -> None:
 async def test_catalog_read_tools_registered_and_default_visible() -> None:
     """D1：角色/打法目录读 4 个在注册表里、归 `strategy.read`、不属于 owner 配置面。
 
-    只改可见性不改工具数：注册仍是 76，`*` 默认面从 55 变 59。
+    只改可见性不改工具数（D2 后注册为 77），`*` 默认面随之 +4。
     """
     names = set(await _tool_names())
     assert CATALOG_READ_TOOLS == {
@@ -176,7 +179,7 @@ async def test_catalog_read_tools_registered_and_default_visible() -> None:
     assert CATALOG_READ_TOOLS <= names
     assert all(TOOL_CAPABILITIES[name] == CAP_STRATEGY_READ for name in CATALOG_READ_TOOLS)
     assert CATALOG_READ_TOOLS & OWNER_CONFIG_TOOLS == set()
-    assert EXPECTED_TOOL_COUNT == 76
+    assert EXPECTED_TOOL_COUNT == 77
 
 
 async def test_all_new_tools_registered() -> None:
@@ -213,6 +216,7 @@ async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder
         task_id=required.get("task_id"),
         agent_id=agent_uuid(1),
         slug=required.get("slug"),
+        account_id=required.get("account_id"),
     )
     assert calls.calls[-1]["method"] == method
     assert calls.calls[-1]["path"] == path
