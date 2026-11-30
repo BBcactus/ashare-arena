@@ -423,6 +423,11 @@ effective_playbook_id = account.playbook_id or agent.playbook_id
 | **D4 角色申请-批准** | `agent_config_request` 工具；`agent.config_requested` 事件 + catalog；owner 审批 UI/接口；角色改名同步、删除引用检查、闸门 fail-closed | `agent/api/mcp_server.py`、`identity/application/agents.py`、`identity/api/user_routes.py`、`strategy/application/roles.py`、`trading/infrastructure/sql_repository.py`、`docs/event-catalog.md`、前端详情页 | `pytest -k "role or config_request"`；事件目录测试 | D1 |
 | **D6 文档与 changelog 收尾** | 新字段/新工具/新事件写 data-model、mcp-tools、api-reference、event-catalog、glossary（如新增术语）、changelog | 上述 docs | `check_docs.py` 0/0；changelog 单调门禁 | 各片 |
 
+**进度（2026-11-30）**：D0/D1/D2/D3/D4 已落地。D4 的落点与本表略有扩展：
+`UpdateAgentProfile` 补了「改角色必须存在」校验；闸门 fail-closed **只挡开仓**（卖出/撤单不受限，
+否则角色被删会把持仓锁死）；重复申请策略选**幂等不排队**（同目标回原单，换目标 409）。
+未做：owner 审批的前端入口（本期只有 REST，前端另开片）、`role_id` FK（§E 决策 4 坐下期）。
+
 **建议顺序：** D0 → D1 → D2 → D3 → D4 → D5 → D6。
 D2 是 owner 核心诉求，单独可合；D4 涉及权限，必须在 D1 的安全加固之后。
 

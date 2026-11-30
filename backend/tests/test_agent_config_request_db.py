@@ -104,6 +104,16 @@ async def _drop_role(name: str) -> None:
 
 
 @pytest_asyncio.fixture(loop_scope=LOOP_SCOPE)
+async def trading_agent(api_client: AsyncClient) -> AsyncIterator[GateFixture]:
+    """交易角色 agent（本模块自带：别的模块的 fixture 不会跨文件可见）。"""
+    created = await _create("d4-trading", kind="trading")
+    try:
+        yield created
+    finally:
+        await _drop(created)
+
+
+@pytest_asyncio.fixture(loop_scope=LOOP_SCOPE)
 async def approval(api_client: AsyncClient) -> AsyncIterator[ApprovalFixture]:
     agent = await _create("d4", kind="research")
     target_role = f"{agent.role_name}-trading"
