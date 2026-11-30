@@ -25,6 +25,10 @@ export function AccountLifecycleActions({
   onDeleted,
 }: {
   account: Pick<MyAccount, "account_id" | "name" | "cash" | "archived" | "source"> & {
+    is_contest?: boolean;
+    contest_phase?: string | null;
+    binding_locked?: boolean;
+    binding_lock_reason?: string | null;
     contest_name?: string | null;
     contest?: { name?: string | null } | null;
   };
@@ -32,7 +36,7 @@ export function AccountLifecycleActions({
   onDeleted?: () => void;
 }) {
   const status = getAccountStatus(account);
-  const contestLocked = account.source === "contest";
+  const contestLocked = account.is_contest || account.source === "contest";
   const [action, setAction] = useState<AccountAction | null>(null);
   const archive = useArchiveAccount();
   const remove = useDeleteAccount();
@@ -74,7 +78,7 @@ export function AccountLifecycleActions({
       <div className={compact ? "flex shrink-0 gap-1" : "flex flex-wrap items-center gap-2"}>
         {contestLocked ? (
           <>
-            <Button type="button" size="sm" variant="outline" disabled>
+            <Button type="button" size="sm" variant="outline" disabled title={account.binding_lock_reason ?? status.description}>
               比赛账户不可归档
             </Button>
             {!compact ? <span className="text-xs text-muted-foreground">{status.description}</span> : null}
