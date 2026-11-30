@@ -25,6 +25,7 @@ from app.trading.application.capital import (
     announce_capital_change,
 )
 from app.trading.domain.account_rules import build_account_rules
+from app.trading.domain.capital import CapitalTransferKind, CapitalTransferRecord
 from app.trading.domain.models import (
     ZERO,
     Account,
@@ -159,18 +160,38 @@ class TradingAccountAdapter:
                 return None
             return await repo.resolve_user_principal(agent.principal_id)
 
-    async def ensure_pool_funds(self, principal_id: UUID, required: Decimal) -> None:
+    async def ensure_pool_funds(
+        self,
+        principal_id: UUID,
+        required: Decimal,
+        *,
+        breakdown: str = "",
+        initial_capital: Decimal | None = None,
+        entry_fee: Decimal | None = None,
+    ) -> None:
+        """报名验资：本金池要同时覆盖「初始资金 + 报名费」。
+
+        `breakdown` 只影响给人看的提示（例如「初始资金 100000.00 + 报名费
+        2000.00」）；`initial_capital` / `entry_fee` 同时进 `detail`，前端和
+        agent 不用自己拆 `required`。
+        """
         async with trading_repo_scope() as repo:
             pool = await EnsureUserCapital(repo).execute(principal_id)
             if pool.available_capital < required:
+                parts = breakdown or "初始资金 + 报名费"
+                detail: dict[str, Any] = {
+                    "available_capital": str(pool.available_capital),
+                    "required": str(required),
+                }
+                if initial_capital is not None:
+                    detail["initial_capital"] = str(initial_capital)
+                if entry_fee is not None:
+                    detail["entry_fee"] = str(entry_fee)
                 raise Conflict(
                     f"本金池可用 {pool.available_capital}，不足以覆盖报名所需 "
-                    f"{required}（初始资金 + 报名费）",
+                    f"{required}（{parts}）",
                     code="contest.insufficient_funds",
-                    detail={
-                        "available_capital": str(pool.available_capital),
-                        "required": str(required),
-                    },
+                    detail=detail,
                 )
             await repo.commit()
 
@@ -193,6 +214,99 @@ class TradingAccountAdapter:
                 # 比赛入金与手工分配在 agent 眼里不是一件事（§5.8.2 kind 枚举）
                 capital_kind="contest_fund",
             )
+
+    async def charge_pool_fee(
+        self,
+        principal_id: UUID,
+        amount: Decimal,
+        *,
+        note: str = "",
+        dedupe_key: str | None = None,
+    ) -> bool:
+        """从**用户本金池**扣报名费（item 371），不进比赛账户。
+
+        比赛账户因此起手现金 == `initial_capital`，不会一开局就带着报名费的负收益。
+        池可用不足返回 False 且不写任何行——调用方据此抛 `contest.insufficient_funds`。
+        """
+        return await self._move_pool_fee(
+            principal_id,
+            amount,
+            kind=CapitalTransferKind.FEE,
+            note=note,
+            dedupe_key=dedupe_key,
+        )
+
+    async def refund_pool_fee(
+        self,
+        principal_id: UUID,
+        amount: Decimal,
+        *,
+        note: str = "",
+        dedupe_key: str | None = None,
+    ) -> bool:
+        """开赛前取消报名：把报名费原路退回**用户本金池**（item 371）。"""
+        return await self._move_pool_fee(
+            principal_id,
+            amount,
+            kind=CapitalTransferKind.REFUND,
+            note=note,
+            dedupe_key=dedupe_key,
+        )
+
+    @staticmethod
+    async def _move_pool_fee(
+        principal_id: UUID,
+        amount: Decimal,
+        *,
+        kind: CapitalTransferKind,
+        note: str,
+        dedupe_key: str | None,
+    ) -> bool:
+        """报名费在本金池与平台奖金池之间的进出（item 371）。
+
+        两个方向都同动 `total_capital` 与 `available_capital`：报名费是真的离开
+        用户本金池（进平台奖金池），不挂在任何账户上，所以自检不变式
+        `total_capital - available_capital == Σ 未归档账户 initial_capital` 仍成立
+        （见 `app/trading/infrastructure/selfcheck/capital_pool.py`）。
+        dedupe 命中或并发撞唯一索引都返回 True——钱只动一次。
+        """
+        if amount <= 0:
+            return True
+        delta = -amount if kind is CapitalTransferKind.FEE else amount
+        async with trading_repo_scope() as repo:
+            pool = await EnsureUserCapital(repo).execute(principal_id, for_update=True)
+            if (
+                dedupe_key is not None
+                and await repo.get_capital_transfer_by_dedupe(dedupe_key) is not None
+            ):
+                await repo.commit()
+                return True
+            if delta < 0 and pool.available_capital < amount:
+                await repo.rollback()
+                return False
+            pool.total_capital = money(pool.total_capital + delta)
+            pool.available_capital = money(pool.available_capital + delta)
+            await repo.save_user_capital(pool)
+            await repo.add_capital_transfer(
+                CapitalTransferRecord(
+                    principal_id=principal_id,
+                    kind=kind,
+                    amount=amount,
+                    pool_balance_after=pool.available_capital,
+                    account_id=None,
+                    account_balance_after=None,
+                    note=note,
+                    operator=f"user:{principal_id}",
+                    dedupe_key=dedupe_key,
+                )
+            )
+            try:
+                await repo.commit()
+            except IntegrityError:
+                # 并发重复调用：dedupe 唯一索引兜底，钱只动一次
+                await repo.rollback()
+                return True
+        return True
 
     @staticmethod
     async def _ensure_binding(

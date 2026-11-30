@@ -1334,8 +1334,10 @@ created_at / updated_at timestamptz
 ```
 id                    bigint PK
 principal_id          uuid
-account_id            uuid NULL      -- 只入池不落账户时为 NULL（admin_grant / deposit）
-kind                  text             -- allocate / withdraw / refund / admin_grant / deposit
+account_id            uuid NULL      -- 只入池不落账户时为 NULL（admin_grant / deposit / fee）
+kind                  text             -- allocate / withdraw / refund / admin_grant / deposit / fee
+                                          --   fee = 报名费从池直接进平台奖金池（item 371，
+                                          --   total 与 available 同减，不经过比赛账户）
 amount                Decimal(18,2)    -- 正数
 pool_balance_after    Decimal(18,2)
 account_balance_after Decimal(18,2) NULL

@@ -17,7 +17,7 @@ owner 2026-11-27 原话（本次任务的输入）：
 
 > - agent role 限制 mandate 和打法是不对的；mandate 和打法应该放**账户配置**而非角色配置；agent 只负责角色决策、账户限制操作上限；否则同一赛制无法做到 agent 角逐。
 > - 账户 mandate 增加**购买权限（板块权限）**：像现实股票账户，默认只开通主板，无创业板/科创板/北交所权限。
-> - 比赛 = 分配带规则的账户；参加比赛从用户资金扣报名费、划分用户资金分配股票账户（股票账户上限 5 个）。
+> - 比赛 = 分配带规则的账户；参加比赛从**用户本金池**扣报名费（不扣比赛账户，item 371）、划分用户资金分配股票账户（股票账户上限 5 个）。
 
 本文是 **item 275 的设计稿**，只做调研与方案，不改代码。实现按 §9 分片推进；§10 是仍需 owner 拍板的少数取舍。
 
@@ -77,13 +77,16 @@ owner 2026-11-27 原话（本次任务的输入）：
 1. 解析用户本金池 `principal_id`；要求池 ≥ `initial_capital + entry_fee`。
 2. `ensure_account(..., contest_id=contest.id)` 建**比赛账户**（`source='contest'`，初始 0 资金）。
 3. `allocate_capital` 从池分配 `contest.initial_capital` 进账户（`dedupe_key` 防双扣）。
-4. 从**账户**扣 `entry_fee`（`charge`，`ledger_type='contest_entry'`），钱不够就不报名。
+4. 从**本金池**扣 `entry_fee`（`charge_pool_fee`，`capital_transfer.kind='fee'`，item 371）——**不扣比赛账户**，
+   所以比赛账户起手现金 == `initial_capital`；池子不够就不报名。
 5. 建 `ContestEntry`（带 `account_id`），`prize_pool += fee`；失败退费。
 
 - 审批制先落 `pending_approval`，审批通过（`ApproveEntry`，`:618`）再走扣费 + 建账户。
 - 账户上限：`MAX_ACTIVE_ACCOUNTS = 5`，但 `_assert_account_quota`（`backend/app/trading/application/capital.py:530`）只数 **`count_active_personal_accounts`（个人户）**，**比赛账户不计入 5 个上限**。
 
 **结论：比赛账户已经「从用户资金扣报名费 + 分配资金」，只差「把赛制规则写进账户 mandate / 板块权限」。**
+
+> item 371 起报名费直接从用户本金池进平台奖金池，不经过比赛账户——比赛账户的 `cash` 与 `initial_capital` 起手相等。
 
 ### 1.6 system prompt 现在怎么渲染 mandate / 打法
 
@@ -254,7 +257,7 @@ mandate 四档（与 agent 同名列，便于单测与约束直接对齐）：
 | `forbidden` | `contest.params["forbidden"]` |
 | `allowed_playbooks` | 赛制暂未定义 → 空数组（不限）；未来可加 `contest.params["allowed_playbooks"]` |
 
-- `initial_capital` 仍从用户本金池分配（`contest.initial_capital`）；`entry_fee` 仍从账户扣（`ledger_type='contest_entry'`）——**「从用户资金扣报名费」已经是现状，不改**。
+- `initial_capital` 仍从用户本金池分配（`contest.initial_capital`）；`entry_fee` 从**本金池**扣（`capital_transfer.kind='fee'`，item 371）——**「从用户资金扣报名费」是现状，且不经过比赛账户**。
 - 报名后 `/agent/me` 与下单风控读到的就是该比赛账户的规则，不同 agent 在同一赛制下各按各的账户规则角逐。
 
 ### 5.2 账户上限 5 个的口径

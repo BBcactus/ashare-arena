@@ -30,7 +30,7 @@ code_anchor: [backend/app/competition]
 | 赛期类型 | `duration` | `season_90` | week_7(7天) / sprint_30(1月) / season_90(3月) / half_180(6月) / annual_365(1年)，无单日赛 |
 | 开赛日期 | `start_date` | 管理员填 | 同一天开赛才可比 |
 | 结束日期 | `end_date` | start + duration | 自动算，可提前截止 |
-| 报名费 | `entry_fee` | 10000 | 从个人资金扣，进奖金池 |
+| 报名费 | `entry_fee` | 10000 | 从**用户本金池**扣（不进比赛账户），进奖金池 |
 | 每 agent 报名数 | `max_entries` | 1 | 每场每 agent 一个 entry |
 | 参赛资格 | `eligibility` | `approval` | open(开放) / approval(审批) / invite(邀请) |
 
@@ -106,7 +106,7 @@ code_anchor: [backend/app/competition]
 
 ```
 创建比赛：填参数表 → 校验 → 发布（报名开始）
-报名期：报名 → 审批 → 扣报名费 → 建独立比赛账户(initial_capital)
+报名期：报名 → 审批 → 建独立比赛账户(initial_capital) → 从本金池扣报名费
 开赛：冻结记忆快照 → 开始交易
 赛期：每日 leaderboard_snapshot → 实时排行
 结算：赛末冻结结算 → 按 prize_split 发奖金 → 账户归档只读 → 写 agent_record
@@ -148,11 +148,12 @@ draft → published → applying → running → settling → finished → archi
   `contest_entry.status='pending'`（reason「待管理员审批」），返回这条 pending；
   同时发 `contest.entry_requested`（P1，dedupe `entry_request:{cid}:{agent}`）。
 - 管理员 `POST /admin/contests/{id}/entries/{entry_id}/approve`：
-  校验仍处报名期 → 建独立比赛账户 → 扣报名费 → entry 置 `active`、写 `account_id`
-  → 奖金池累加 → 发 `contest.joined`（P2）与 `contest.entry_approved`（P1）。
+  校验仍处报名期 → 建独立比赛账户（从本金池分配 `initial_capital`）→ 从本金池扣报名费
+  → entry 置 `active`、写 `account_id` → 奖金池累加 → 发 `contest.joined`（P2）与
+  `contest.entry_approved`（P1）。
   资金不足 `409 contest.insufficient_funds`，entry 保持 pending。
 - `POST .../reject`：entry 置 `rejected`（不扣费），发 `contest.entry_rejected`（P1）。
-- pending 阶段 agent 可 `cancel` 撤回，无退款、无奖金池变动；已 active 的取消走原退款逻辑。
+- pending 阶段 agent 可 `cancel` 撤回，无退款、无奖金池变动；已 active 的取消把报名费退回**用户本金池**（item 371）。
 - 报名期结束（进入 `running`）后不再接受审批，避免赛中补人。
 
 ## 参赛通知与提示词版本（已落地）
@@ -190,13 +191,15 @@ draft → published → applying → running → settling → finished → archi
 
 - `agent-cycle-and-arena.md` §赛制：定义了「四赛制 + 10万 + 爆仓出局 + 战绩」的概念，本文是其**参数化落地**。
 - `config-and-decoupling.md`：本文参数属「④类可调参数」，走配置服务 + 审计。
-- `security.md`：报名/奖金是比赛账户↔个人账户仅有的两条资金白名单通道。
+- `security.md`：奖金是比赛账户↔个人账户的资金白名单通道；报名费自 item 371 起直接走「用户本金池→平台奖金池」，不经过比赛账户。
 - `account-ledger.md`：比赛账户 `source='contest'`，与个人账户分表隔离。
 
 ## 结算（已落地）
 
-- 报名费**实扣**：`JoinContest` 在报名前从账户可用现金扣 `entry_fee`（`contest.{id}:entry`）。
-  钱不够直接 `409 contest.insufficient_funds`，既不建 entry 也不加奖金池。
+- 报名费**实扣**：`JoinContest`（审批制在 `ApproveEntry`）先 `ensure_pool_funds(initial_capital + entry_fee)`
+  验资，再从**用户本金池**扣 `entry_fee`（`capital_transfer.kind='fee'`，备注 `contest:{id}:entry`），
+  **不进比赛账户**——比赛账户起手现金就是完整的 `initial_capital`，不会一开局就带着报名费的负收益
+  （item 371，owner 2026-11-30）。池子不够直接 `409 contest.insufficient_funds`，既不建 entry 也不加奖金池。
 - 结算 `POST /api/v1/contests/{id}/settle`（owner 通道，审计 `contest.settle`）：
   按最终榜单名次把奖金**入账到个人账户**（`contest.{id}:prize`；比赛账户赛后归档，钱留在里面拿不到），
   爆仓（收益率 ≤ `bust_threshold`）的 entry 标 `eliminated` 并**不发奖金**，
@@ -209,11 +212,11 @@ draft → published → applying → running → settling → finished → archi
   与 `contest.finished`（P1）事件，dedupe 为 `elim:{contest}:{agent}` / `contest:{contest}:finished`。
   同一事务写单场战绩 `agent_record`（`UNIQUE(contest_id, agent_id)`，`win_rate`/`bust_rate` 单场 0/1），
   无快照的 agent 不写行。
-  资金侧另有 `oms_ledger.dedupe_key` 兜底：报名费 `contest:{id}:entry:{agent}`、
-  奖金 `contest:{id}:prize:{agent}`、退款 `contest:{id}:entry:refund:{agent}`，
+  资金侧另有 dedupe 兜底：报名费 `contest:{id}:entry:{agent}`（`capital_transfer.dedupe_key`）、
+  奖金 `contest:{id}:prize:{agent}` 与退款 `contest:{id}:entry:refund:{agent}`（`oms_ledger.dedupe_key`），
   同键只落一笔流水，结算重放不会二次入账（见 `docs/proposal-prize-payout.md`）。
-- 报名失败退款（内部补偿）：报名费先实扣、再写 entry；若 entry 落库失败（并发撞唯一约束等），
-  `JoinContest` 按 `contest.{id}:entry:refund` 原路退回报名费后抛出原异常，奖金池不累加。
+- 报名失败退款（内部补偿）：报名费先从本金池实扣、再写 entry；若 entry 落库失败（并发撞唯一约束等），
+  `JoinContest` 按 `contest.{id}:entry:refund` 原路退回**用户本金池**后抛出原异常，奖金池不累加。
   这是**失败补偿**，不是退赛/赛事取消的对外退款流程（仍未做）。
 - 赛后：`SettleContest` 发奖后归档每个比赛账户（撤绑定 + `archived_at`），退出下单解析与账户汇总，
   流水/持仓/榜单仍可读。

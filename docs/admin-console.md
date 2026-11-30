@@ -112,7 +112,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | 比赛列表 | 状态 / 赛期类型（1/3/6/12 月）/ 报名人数 / 资金池 / 起止日期，支持筛选与分页 |
 | 创建/编辑 | 7 组参数表单（赛期 / 资金 / 约束 / 淘汰 / 奖励 / token 预算 / 记忆），pydantic 范围校验，`prize_split` 之和必须 = 100 |
 | 发布报名 | 发布后进入 `applying`，开始接受报名 |
-| 报名审批 | 列表 / 单人通过 / 拒绝 / 批量；通过时扣报名费、建独立比赛账户（`account-ledger.md`） |
+| 报名审批 | 列表 / 单人通过 / 拒绝 / 批量；通过时建独立比赛账户、从本金池扣报名费（`account-ledger.md`） |
 | 开赛 | 冻结记忆快照；校验报名人数 ≥ 下限 |
 | 赛期 | 每日 `leaderboard_snapshot`；人工重算排行榜（幂等，写审计） |
 | 结算 | 按 `prize_split` 发奖 → 账户归档只读 → 写 `agent_record`；结算不可逆 |
