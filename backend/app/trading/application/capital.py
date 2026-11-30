@@ -550,6 +550,12 @@ async def refund_archived_account(
     """归档回流：把账户可用现金全额退回归属用户的本金池。
 
     找不到归属用户（平台 agent / owner）就跳过；没有可用现金也跳过。
+
+    **盈亏要记进池子的 `total_capital`**：`initial_capital` 记的是「这个账户还占着
+    池子多少钱」，可用现金与它对不上就是这段交易赚了或亏了。只加 available 不加
+    total 会让 `total - available == Σ 未归档账户 initial_capital` 这条自检不变式
+    破功（退赛按市值回流，盈利是常态，见 item 373）。退回后账户不再占池子的钱，
+    `initial_capital` 清零（不回填负数）。
     """
     if account.available_cash <= 0:
         return None
@@ -567,9 +573,12 @@ async def refund_archived_account(
         return None
 
     locked.cash = money(locked.cash - amount)
-    locked.initial_capital = money(locked.initial_capital - amount)
+    # 盈亏 = 退回的钱 - 这个账户还占着的本金；账户归档后不再占池子任何钱
+    pnl = amount - locked.initial_capital
+    locked.initial_capital = ZERO
     locked.sync_withdrawable()
     pool.available_capital = money(pool.available_capital + amount)
+    pool.total_capital = money(pool.total_capital + pnl)
     await repo.save_account(locked)
     await repo.save_user_capital(pool)
     transfer = await repo.add_capital_transfer(

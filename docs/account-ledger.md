@@ -59,7 +59,7 @@ code_anchor: [backend/app/trading]
 | 列 | 说明 |
 |---|---|
 | account_id | |
-| type | `init` / `buy` / `sell` / `fee` / `deposit` / `withdraw` / `contest_entry`（历史：报名费曾从比赛账户扣，item 371 起不再写）/ `contest_prize`（奖金）/ `contest_refund`（报名费退款，item 371 起也不再写） |
+| type | `init` / `buy` / `sell` / `fee` / `deposit` / `withdraw` / `contest_entry`（历史：报名费曾从比赛账户扣，item 371 起不再写）/ `contest_prize`（奖金）/ `contest_refund`（报名费退款，item 371 起也不再写）/ `capital_in`·`capital_out`（本金池分配 / 归档回流）/ `liquidate`（退赛或结算前按最新价折算持仓，item 373） |
 | delta_cash | 现金变动（正负） |
 | delta_qty | 数量变动（仅 buy/sell） |
 | ref | 关联 trade_id / order_id |
@@ -129,14 +129,21 @@ available_cash = cash − frozen_cash
 |---|---|---|
 | `allocate` | 池 → 账户 | 给账户分配本金（`available −=`，账户 `cash/initial_capital +=`） |
 | `withdraw` | 账户 → 池 | 个人户撤回本金（比赛户 `capital.contest_locked` 拒） |
-| `refund` | 账户/平台 → 池 | 销户归档回流；item 371 起也用于**取消报名退报名费** |
+| `refund` | 账户/平台 → 池 | 销户归档回流（金额 = 账户可用现金，见下）；item 371 起也用于**取消报名退报名费** |
 | `admin_grant` | 平台 → 池 | 管理员充值（`total` 与 `available` 同增） |
 | `deposit` | 平台 → 池 | owner 自助入账 |
 | `fee` | 池 → 平台 | **item 371**：报名费从本金池直接进平台奖金池，`total` 与 `available` **同减**（钱真的离开用户），因此上面的不变式仍成立 |
 
 
-**历史回填**：本金池 2026-11-22 才上线，之前建的账户没有走过扣池。一次性脚本 `backend/scripts/reconcile_capital_pool.py` 默认 dry-run，`--apply` 才写库：
-- 只补 `diff > 0`（池少扣）：`available_capital -= diff` + 每个账户一条 `capital_transfer(kind='allocate')`，`note` 标注「历史回填」，`dedupe_key` 为 `reconcile:capital-pool:account:<id>`，重复执行第二次报 0 差异。
+**归档回流怎么算钱（item 373）**：归档（`ArchiveAccount` → `refund_archived_account`）只退**可用现金**，所以「账户里还有什么」必须先收口：
+
+1. **撤在途委托**：买解冻 `frozen_cash`、卖解冻 `frozen_qty`（与 `orders.cancel_order` 同一套账）。不撤单钱退回去后 matcher 仍可能成交，会把 cash 打成负数。
+2. **持仓按最新价折算**：`LiquidateAccountAtMarket` 逐票取行情价（拿不到就退回 `position.last_price`，两者都没有直接拒），把 `qty × price` 写进 `cash`，流水类型 `liquidate`（`delta_cash>0 / delta_qty<0`，dedupe `{prefix}:{code}`）。**不计佣金/印花税/过户费**——没有真实成交对手方；也**不是 `sell`**，`sell` 必须对应真实成交回报，否则 agent 读流水会被误导。`liquidate` 不进 `FLOW_LEDGER_TYPES`（`trading/domain/equity_daily.py`），买卖本来就不算出金。
+3. **退回池**：`refund` 金额 = 折算后的可用现金（比赛账户 `withdrawable_cash` 恒 0，所以是全部现金）。
+
+盈亏记账：`amount − initial_capital` 记进 `user_capital.total_capital`（`amount` 与 `available` 同增），账户 `initial_capital` 清零。**只加 available 不加 total 会打破上面的本金池不变量**（盈利时 `total − available` 变负），这也是退赛按市值回流必须先修的前提。
+
+**历史回填**：本金池 2026-11-22 才上线，之前建的账户没有走过扣池。一次性脚本 `backend/scripts/reconcile_capital_pool.py` 默认 dry-run，`--apply` 才写库：- 只补 `diff > 0`（池少扣）：`available_capital -= diff` + 每个账户一条 `capital_transfer(kind='allocate')`，`note` 标注「历史回填」，`dedupe_key` 为 `reconcile:capital-pool:account:<id>`，重复执行第二次报 0 差异。
 - `diff < 0`（池多扣）只报告，不自动加回；差口与「初始资金 − 账户净入金」不一致、或池可用不够补时同样只报告，转人工。
 - 无 `user_capital` 行的 principal（agent 自有 principal）只列在「无归属账户」里，**不代为建池**——池是用户级概念，agent principal 的资金来源要 owner 定。
 

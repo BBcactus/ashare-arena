@@ -3,6 +3,7 @@
 竞技不碰交易内部表结构，只经 `TradingAccountPort` / `AgentDirectoryPort` 取快照，
 依赖方向仍是 `competition.api → competition.application → competition.domain ← infrastructure`。
 """
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -12,7 +13,11 @@ from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
 
-from app.competition.domain.ports import AccountSnapshot, AgentBrief
+from app.competition.domain.ports import (
+    AccountSnapshot,
+    AgentBrief,
+    ContestAccountRelease,
+)
 from app.core.config import Settings
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import session_scope
@@ -24,6 +29,7 @@ from app.trading.application.capital import (
     EnsureUserCapital,
     announce_capital_change,
 )
+from app.trading.application.liquidation import LiquidateAccountAtMarket
 from app.trading.domain.account_rules import build_account_rules
 from app.trading.domain.capital import CapitalTransferKind, CapitalTransferRecord
 from app.trading.domain.models import (
@@ -443,9 +449,36 @@ class TradingAccountAdapter:
             await repo.commit()
             return created.id
 
-    async def archive_account(self, account_id: UUID) -> None:
+    async def release_contest_account(
+        self,
+        account_id: UUID,
+        *,
+        note: str = "",
+        dedupe_prefix: str | None = None,
+    ) -> ContestAccountRelease | None:
+        """账户收口：撤在途委托 + 持仓按最新价折现（一段事务），再归档回流本金池（另一段）。
+
+        分两段而不合成一段，是因为折算要读行情（网络请求不能压在账户行锁里），
+        而归档 `ArchiveAccount` 已经带了「解绑 + 退回本金池 + `account_archived` 事件」
+        这一整套账务，不重复实现。两段都可重入：折算按 `dedupe_prefix` 逐票幂等、
+        账户已归档时归档直接早退，所以中途失败重试不会二次回流。
+        """
+        prefix = dedupe_prefix or f"contest_release:{account_id}"
+        async with trading_repo_scope() as repo:
+            outcome = await LiquidateAccountAtMarket(
+                repo, self.market, note=note, dedupe_prefix=prefix
+            ).execute(account_id=account_id)
+        if outcome is None:
+            return None
         async with trading_repo_scope() as repo:
             await ArchiveAccount(repo).execute(account_id=account_id)
+        return ContestAccountRelease(
+            refunded=outcome.cash_after,
+            converted=outcome.converted,
+            cancelled_orders=outcome.cancelled_orders,
+            positions=tuple(item.to_payload() for item in outcome.positions),
+            gaps=outcome.gaps,
+        )
 
     async def snapshot(self, account_id: UUID) -> AccountSnapshot | None:
         async with trading_repo_scope() as repo:

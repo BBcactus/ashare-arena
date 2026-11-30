@@ -33,7 +33,7 @@ from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAc
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
 from app.shared.infra.db import session_scope
-from app.shared.kernel.errors import Conflict
+from app.shared.kernel.errors import Conflict, DataUnavailable
 
 LOOP_SCOPE = "session"
 pytestmark = pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
@@ -51,9 +51,40 @@ class Seeded(NamedTuple):
     owner_principal_id: uuid.UUID
 
 
-def _trading() -> TradingAccountAdapter:
-    """JoinContest 路径不摸行情源，market 传 None 即可。"""
-    return TradingAccountAdapter(settings, None)  # type: ignore[arg-type]
+def _trading(market: object | None = None) -> TradingAccountAdapter:
+    """报名链路不摸行情源；只有「退赛折算持仓」的用例才需要传行情。"""
+    return TradingAccountAdapter(settings, market)  # type: ignore[arg-type]
+
+
+class _QuoteBook:
+    """只回答价格的最小行情源：缺的票不返回（等于行情没有这一只）。"""
+
+    def __init__(self, prices: dict[str, str]) -> None:
+        self._prices = {code: Decimal(price) for code, price in prices.items()}
+
+    async def quotes(self, codes: list[str]):
+        from datetime import datetime
+
+        from app.marketdata.domain.models import Quote
+
+        now = datetime.now()
+        return {
+            code: Quote(
+                code=code,
+                name=code,
+                price=price,
+                change_pct=Decimal(0),
+                prev_close=price,
+                limit_up=None,
+                limit_down=None,
+                volume=0,
+                amount=Decimal(0),
+                as_of=now,
+                ingested_at=now,
+            )
+            for code in codes
+            if (price := self._prices.get(code)) is not None
+        }
 
 
 async def _seed_agent(*, pool_available: Decimal) -> Seeded:
@@ -63,8 +94,7 @@ async def _seed_agent(*, pool_available: Decimal) -> Seeded:
         owner_principal_id = (
             await session.execute(
                 text(
-                    "INSERT INTO principal (kind, display_name) "
-                    "VALUES ('user', :tag) RETURNING id"
+                    "INSERT INTO principal (kind, display_name) VALUES ('user', :tag) RETURNING id"
                 ),
                 {"tag": tag},
             )
@@ -82,8 +112,7 @@ async def _seed_agent(*, pool_available: Decimal) -> Seeded:
         agent_principal_id = (
             await session.execute(
                 text(
-                    "INSERT INTO principal (kind, display_name) "
-                    "VALUES ('agent', :tag) RETURNING id"
+                    "INSERT INTO principal (kind, display_name) VALUES ('agent', :tag) RETURNING id"
                 ),
                 {"tag": tag},
             )
@@ -168,30 +197,40 @@ async def _drop(contest_ids: list[int], seeded: Seeded | None) -> None:
                             ]
                         },
                     )
-                ).scalars().all()
+                )
+                .scalars()
+                .all()
             )
 
         event_ids: list[int] = []
         if contest_ids:
             event_ids += (
-                await session.execute(
-                    text(
-                        "SELECT id FROM event WHERE subject_type = 'contest' "
-                        "AND subject_id = ANY(:ids)"
-                    ),
-                    {"ids": [str(cid) for cid in contest_ids]},
+                (
+                    await session.execute(
+                        text(
+                            "SELECT id FROM event WHERE subject_type = 'contest' "
+                            "AND subject_id = ANY(:ids)"
+                        ),
+                        {"ids": [str(cid) for cid in contest_ids]},
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
         if account_ids:
             event_ids += (
-                await session.execute(
-                    text(
-                        "SELECT id FROM event WHERE subject_type = 'account' "
-                        "AND subject_id = ANY(:ids)"
-                    ),
-                    {"ids": [str(aid) for aid in account_ids]},
+                (
+                    await session.execute(
+                        text(
+                            "SELECT id FROM event WHERE subject_type = 'account' "
+                            "AND subject_id = ANY(:ids)"
+                        ),
+                        {"ids": [str(aid) for aid in account_ids]},
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
         if event_ids:
             await session.execute(
                 text("DELETE FROM wake_queue WHERE event_id = ANY(:ids)"),
@@ -211,7 +250,13 @@ async def _drop(contest_ids: list[int], seeded: Seeded | None) -> None:
             )
         if seeded is not None:
             if account_ids:
-                for table in ("account_equity_daily", "oms_ledger", "agent_account_binding"):
+                for table in (
+                    "account_equity_daily",
+                    "oms_ledger",
+                    "oms_position",
+                    "oms_order",
+                    "agent_account_binding",
+                ):
                     await session.execute(
                         text(f"DELETE FROM {table} WHERE account_id = ANY(:ids)"),
                         {"ids": list(account_ids)},
@@ -316,6 +361,102 @@ async def _entry(contest_id: int) -> tuple[str, uuid.UUID | None] | None:
     return None if row is None else (row[0], row[1])
 
 
+async def _account_archived(contest_id: int):
+    """比赛账户的归档时间（未归档为 None）。"""
+    async with session_scope() as session:
+        return (
+            await session.execute(
+                text("SELECT archived_at FROM capital_account WHERE contest_id = :cid"),
+                {"cid": contest_id},
+            )
+        ).scalar_one_or_none()
+
+
+async def _bindings(account_id: uuid.UUID) -> int:
+    """该账户未解绑的 agent 绑定条数（归档应清零）。"""
+    async with session_scope() as session:
+        return (
+            await session.execute(
+                text(
+                    "SELECT count(*) FROM agent_account_binding "
+                    "WHERE account_id = :aid AND revoked_at IS NULL"
+                ),
+                {"aid": account_id},
+            )
+        ).scalar_one()
+
+
+async def _order_status(order_id: int) -> tuple[str, Decimal]:
+    """(状态, 账户剩余冻结资金)——撤单应同时置 cancelled 并解冻。"""
+    async with session_scope() as session:
+        status = (
+            await session.execute(
+                text("SELECT status FROM oms_order WHERE id = :oid"), {"oid": order_id}
+            )
+        ).scalar_one()
+        frozen = (
+            await session.execute(
+                text(
+                    "SELECT frozen_cash FROM capital_account WHERE id = "
+                    "(SELECT account_id FROM oms_order WHERE id = :oid)"
+                ),
+                {"oid": order_id},
+            )
+        ).scalar_one()
+    return status, frozen
+
+
+async def _seed_open_order(account_id: uuid.UUID, *, code: str, qty: int, price: Decimal) -> int:
+    """造一笔在途买单，并按限价冻结账户资金（与下单链路同口径）。"""
+    async with session_scope() as session:
+        await session.execute(
+            text("UPDATE capital_account SET frozen_cash = frozen_cash + :amt WHERE id = :aid"),
+            {"amt": price * qty, "aid": account_id},
+        )
+        order_id = (
+            await session.execute(
+                text(
+                    "INSERT INTO oms_order (account_id, code, side, price, qty) "
+                    "VALUES (:aid, :code, 'buy', :price, :qty) RETURNING id"
+                ),
+                {"aid": account_id, "code": code, "price": price, "qty": qty},
+            )
+        ).scalar_one()
+        await session.commit()
+    return order_id
+
+
+async def _seed_position(
+    account_id: uuid.UUID,
+    *,
+    code: str,
+    qty: int,
+    cost: Decimal,
+    last_price: Decimal | None = None,
+) -> None:
+    """造一只持仓并同步扣掉账户现金（等价于「已经买过一次」的账实状态）。"""
+    async with session_scope() as session:
+        await session.execute(
+            text("UPDATE capital_account SET cash = cash - :amount WHERE id = :aid"),
+            {"amount": cost * qty, "aid": account_id},
+        )
+        await session.execute(
+            text(
+                "INSERT INTO oms_position "
+                "(account_id, code, qty_total, qty_available, frozen_qty, cost_price, last_price) "
+                "VALUES (:aid, :code, :qty, :qty, 0, :cost, :last)"
+            ),
+            {
+                "aid": account_id,
+                "code": code,
+                "qty": qty,
+                "cost": cost,
+                "last": cost if last_price is None else last_price,
+            },
+        )
+        await session.commit()
+
+
 # ------------------------------------------------- 1. 池够：fee 从池走，账户完整
 
 
@@ -364,55 +505,200 @@ async def test_join_rejects_when_pool_short_of_initial_plus_fee() -> None:
         await _drop([], seeded)
 
 
-# ------------------------------------------------ 3. 开赛前取消：fee 原路回池
+# --------------------------------------- 3. 开赛前取消：fee + 本金全额回池、账户归档
 
 
-async def test_cancel_entry_before_start_refunds_fee_to_pool(seeded: Seeded) -> None:
+async def test_cancel_entry_before_start_returns_fee_and_capital_to_pool(
+    seeded: Seeded,
+) -> None:
+    """item 373：报名 → 取消 → 池子回到报名前原值，比赛账户归档且余额清零。"""
     contest_id = await _create_contest(started=False)
     try:
-        joined = await _join(contest_id, seeded.agent_id)
+        await _join(contest_id, seeded.agent_id)
+        # 分配不动 total；报名费从池里付给奖金池，total 同减
+        assert await _pool_state(seeded.owner_principal_id) == (POOL - FEE, Decimal("0.00"))
 
         async with session_scope() as session:
-            cancelled = await CancelEntry(
-                SqlContestRepository(session), _trading()
-            ).execute(contest_id=contest_id, agent_id=seeded.agent_id)
+            cancelled = await CancelEntry(SqlContestRepository(session), _trading()).execute(
+                contest_id=contest_id, agent_id=seeded.agent_id
+            )
 
         assert cancelled["status"] == EntryStatus.CANCELLED.value
-        # 报名费退回**本金池**（不是比赛账户）：池里回来 fee，initial 仍冻结在账户上
-        assert await _pool_state(seeded.owner_principal_id) == (POOL, FEE)
-        # 比赛账户这期间一分钱都没被动过
-        assert await _contest_account(contest_id) == (INITIAL, INITIAL, Decimal("0.00"))
+        assert cancelled["capital_returned"]["refunded"] == str(INITIAL)
+        # 池子原值回来了：报名费回池 + 本金从比赛账户回流，total 不动
+        assert await _pool_state(seeded.owner_principal_id) == (POOL, POOL)
+        # 比赛账户已归档：余额清零、解绑、不可再交易
+        assert await _contest_account(contest_id) == (
+            Decimal("0.00"),
+            Decimal("0.00"),
+            Decimal("0.00"),
+        )
+        assert await _account_archived(contest_id) is not None
+        assert await _bindings((await _entry(contest_id))[1]) == 0
         assert await _transfers(seeded.owner_principal_id) == [
             ("allocate", INITIAL, f"contest:{contest_id}:capital"),
             ("fee", FEE, f"contest:{contest_id}:entry"),
             ("refund", FEE, f"contest:{contest_id}:entry:refund"),
+            ("refund", INITIAL, "归档退回本金池"),
         ]
         assert (await _entry(contest_id))[0] == EntryStatus.CANCELLED.value
-        assert joined["status"] == EntryStatus.ACTIVE.value
     finally:
         await _drop([contest_id], None)
 
 
-# --------------------------------------------- 4. 开赛后主动退赛：报名费不退
+async def test_cancel_entry_twice_does_not_double_refund(seeded: Seeded) -> None:
+    """重复取消被状态机挡住，且账户收口本身幂等（本金不二次回流）。"""
+    contest_id = await _create_contest(started=False)
+    try:
+        await _join(contest_id, seeded.agent_id)
+        async with session_scope() as session:
+            await CancelEntry(SqlContestRepository(session), _trading()).execute(
+                contest_id=contest_id, agent_id=seeded.agent_id
+            )
+        with pytest.raises(Conflict) as caught:
+            async with session_scope() as session:
+                await CancelEntry(SqlContestRepository(session), _trading()).execute(
+                    contest_id=contest_id, agent_id=seeded.agent_id
+                )
+        assert caught.value.code == "contest.entry_not_active"
+        # 再直调一次收口（模拟重试绕过状态机）：已归档账户空操作
+        released = await _trading().release_contest_account(
+            (await _entry(contest_id))[1],
+            note="重试",
+            dedupe_prefix=f"contest:{contest_id}:cancel:{seeded.agent_id}",
+        )
+        assert released is not None
+        assert released.refunded == Decimal("0.00")
+        assert [row[0] for row in await _transfers(seeded.owner_principal_id)] == [
+            "allocate",
+            "fee",
+            "refund",
+            "refund",
+        ]
+        assert await _pool_state(seeded.owner_principal_id) == (POOL, POOL)
+    finally:
+        await _drop([contest_id], None)
 
 
-async def test_withdraw_after_start_keeps_fee_in_pool(seeded: Seeded) -> None:
+# ------------------------ 4. 开赛后主动退赛：本金按当时市值回流、报名费不退
+
+
+async def test_withdraw_after_start_returns_market_value_and_keeps_fee(
+    seeded: Seeded,
+) -> None:
+    """item 373：持仓按最新价折现回池（不是按 initial_capital），报名费留在奖金池。"""
     contest_id = await _create_contest(started=True)
     try:
         await _join(contest_id, seeded.agent_id)
-        assert await _pool_state(seeded.owner_principal_id) == (INITIAL, Decimal("0.00"))
+        account_id = (await _entry(contest_id))[1]
+        # 用掉 1 万现金买 1000 股 @10（只改账户与持仓两处，账务口径按真实现算）
+        await _seed_position(account_id, code="600519", qty=1000, cost=Decimal("10.00"))
+        assert await _pool_state(seeded.owner_principal_id) == (POOL - FEE, Decimal("0.00"))
 
         async with session_scope() as session:
-            withdrawn = await WithdrawContest(SqlContestRepository(session)).execute(
+            withdrawn = await WithdrawContest(
+                SqlContestRepository(session), _trading(market=_QuoteBook({"600519": "12.00"}))
+            ).execute(contest_id=contest_id, agent_id=seeded.agent_id, reason="策略失效")
+
+        assert withdrawn["status"] == EntryStatus.WITHDRAWN.value
+        # 折算：90000 现金 + 1000 股 @12 = 102000 回流，报名费 2000 不退
+        assert withdrawn["capital_returned"]["refunded"] == "102000.00"
+        assert withdrawn["capital_returned"]["converted"] == "12000.00"
+        assert withdrawn["capital_returned"]["positions"][0]["price_source"] == "quote"
+        # 本金按市值回来：总额 = 池子 - 报名费 + 浮盈 2000，可用同额（账户已归档不占本金）
+        assert await _pool_state(seeded.owner_principal_id) == (
+            POOL - FEE + Decimal("2000.00"),
+            POOL - FEE + Decimal("2000.00"),
+        )
+        assert await _contest_account(contest_id) == (
+            Decimal("0.00"),
+            Decimal("0.00"),
+            Decimal("0.00"),
+        )
+        assert await _account_archived(contest_id) is not None
+        assert [row[0] for row in await _transfers(seeded.owner_principal_id)] == [
+            "allocate",
+            "fee",
+            "refund",
+        ]
+        assert (await _entry(contest_id))[0] == EntryStatus.WITHDRAWN.value
+    finally:
+        await _drop([contest_id], None)
+
+
+async def test_withdraw_twice_does_not_double_refund(seeded: Seeded) -> None:
+    """重复退赛被状态机挡住；账户收口再跑一遍是空操作，池子不再变。"""
+    contest_id = await _create_contest(started=True)
+    try:
+        await _join(contest_id, seeded.agent_id)
+        async with session_scope() as session:
+            await WithdrawContest(SqlContestRepository(session), _trading()).execute(
+                contest_id=contest_id, agent_id=seeded.agent_id
+            )
+        after_first = await _pool_state(seeded.owner_principal_id)
+
+        with pytest.raises(Conflict) as caught:
+            async with session_scope() as session:
+                await WithdrawContest(SqlContestRepository(session), _trading()).execute(
+                    contest_id=contest_id, agent_id=seeded.agent_id
+                )
+        assert caught.value.code == "contest.entry_not_active"
+
+        released = await _trading().release_contest_account(
+            (await _entry(contest_id))[1],
+            note="重试",
+            dedupe_prefix=f"contest:{contest_id}:withdraw:{seeded.agent_id}",
+        )
+        assert released is not None and released.refunded == Decimal("0.00")
+        assert await _pool_state(seeded.owner_principal_id) == after_first
+        assert [row[0] for row in await _transfers(seeded.owner_principal_id)].count("refund") == 1
+    finally:
+        await _drop([contest_id], None)
+
+
+async def test_withdraw_cancels_open_orders_before_refunding(seeded: Seeded) -> None:
+    """在途委托必须先撤：否则钱退回池子后 matcher 还能成交，把 cash 打负。"""
+    contest_id = await _create_contest(started=True)
+    try:
+        await _join(contest_id, seeded.agent_id)
+        account_id = (await _entry(contest_id))[1]
+        order_id = await _seed_open_order(
+            account_id, code="600519", qty=200, price=Decimal("50.00")
+        )
+
+        async with session_scope() as session:
+            withdrawn = await WithdrawContest(SqlContestRepository(session), _trading()).execute(
                 contest_id=contest_id, agent_id=seeded.agent_id
             )
 
-        assert withdrawn["status"] == EntryStatus.WITHDRAWN.value
-        # 开赛后退赛不退报名费：池子仍是 0，没有 refund 流水
-        assert await _pool_state(seeded.owner_principal_id) == (INITIAL, Decimal("0.00"))
-        assert [kind for kind, _amount, _note in await _transfers(seeded.owner_principal_id)] == [
-            "allocate",
-            "fee",
-        ]
+        # 冻结的 1 万解冻后全额回流（不撤单的话只能退回 9 万）
+        assert withdrawn["capital_returned"]["refunded"] == str(INITIAL)
+        assert withdrawn["capital_returned"]["cancelled_orders"] == 1
+        assert await _order_status(order_id) == ("cancelled", Decimal("0.00"))
+    finally:
+        await _drop([contest_id], None)
+
+
+async def test_withdraw_refuses_when_no_price_available(seeded: Seeded) -> None:
+    """持仓既无行情也无快照价：拒绝折算（不当 0），账户与池子都不动。"""
+    contest_id = await _create_contest(started=True)
+    try:
+        await _join(contest_id, seeded.agent_id)
+        account_id = (await _entry(contest_id))[1]
+        await _seed_position(
+            account_id, code="000001", qty=100, cost=Decimal("10.00"), last_price=Decimal("0.00")
+        )
+        before = await _pool_state(seeded.owner_principal_id)
+
+        with pytest.raises(DataUnavailable) as caught:
+            async with session_scope() as session:
+                await WithdrawContest(
+                    SqlContestRepository(session), _trading(market=_QuoteBook({}))
+                ).execute(contest_id=contest_id, agent_id=seeded.agent_id)
+
+        assert caught.value.code == "contest.price_unavailable"
+        assert await _pool_state(seeded.owner_principal_id) == before
+        assert await _account_archived(contest_id) is None
+        assert (await _entry(contest_id))[0] == EntryStatus.ACTIVE.value
     finally:
         await _drop([contest_id], None)

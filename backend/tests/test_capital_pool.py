@@ -440,9 +440,31 @@ async def test_archive_refunds_available_cash_to_pool() -> None:
 
     assert archived.archived
     assert archived.cash == ZERO
+    assert archived.initial_capital == ZERO
+    # 亏的 1 万记在池子总额上：total 与 available 一起减，自检不变式才不会被亏损打破
+    assert repo.pools[1].total_capital == Decimal("990000.00")
     assert repo.pools[1].available_capital == Decimal("990000.00")
     assert repo.transfers[-1].kind is CapitalTransferKind.REFUND
     assert repo.transfers[-1].amount == Decimal("90000.00")
+
+
+async def test_archive_books_profit_into_pool_total() -> None:
+    """盈利归档：多出来的钱进池子总额，而不是只加可用（退赛按市值回流就会遇到）。"""
+    repo = FakeRepo()
+    account = _account(repo)
+    await AllocateCapital(repo).execute(
+        principal_id=1, account_id=account.id, amount=Decimal(100000)
+    )
+    account.cash = Decimal("108000.00")  # 赚了 8 千
+    account.sync_withdrawable()
+    await repo.save_account(account)
+
+    await ArchiveAccount(repo).execute(account_id=account.id)
+
+    assert repo.pools[1].total_capital == Decimal("1008000.00")
+    assert repo.pools[1].available_capital == Decimal("1008000.00")
+    # 不变式：total - available == Σ 未归档账户 initial_capital（此时账户已归档 = 0）
+    assert repo.pools[1].total_capital - repo.pools[1].available_capital == ZERO
 
 
 async def test_refund_skips_unknown_owner() -> None:

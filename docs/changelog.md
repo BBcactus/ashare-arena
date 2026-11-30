@@ -23,6 +23,33 @@ code_anchor: []
 - 文档：`docs/design/contest-lifecycle.md`（§0 结论、§1.6 `allow_transfer` 行、§2 缺口 3 标已落地 + 新增已实现 10）；`docs/account-ledger.md`（`contest_id` 字段口径 + 防跑偏铁律 2 改为「双向锁死」）；`docs/contest-config.md`（`initial_capital` / `allow_transfer` 两行）；`docs/api-reference.md`（`/my/accounts/{id}/allocate` 错误码）。
 - 边界：`allow_transfer` 仍未参数化（`docs/design/contest-lifecycle.md` 缺口 #8），当前口径是比赛账户一律禁双向划转；`CreateAccount` 虽带 `source` 形参，但唯一调用方（管理端建户）不暴露该参数，且不写 `contest_id`，不构成绕过路径。
 - 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`，已 rebase 到 origin/develop `e9336643`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests -q` → `4232 passed, 6 skipped`（含本片新增 7 条）EXIT=0；`scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
+### ✅ 已落地：取消报名 / 退赛的本金回流（item 373，2026-11-30 报）
+
+- 背景（owner 2026-11-30「取消报名退本金」+ `docs/design/contest-lifecycle.md` 缺口②）：报名后本金已从用户本金池分配进比赛账户，但取消报名只把报名费退池、本金仍锁在账户上；开赛后主动退赛更是只改状态——钱和持仓一起搁在那里，直到赛末结算才归档。结算归档也只退**可用现金**，持仓市值直接蒸发（同一处缺口）。
+- 资金流向（改前 → 改后）：
+  - 开赛前取消报名：改前 `refund_pool_fee(fee)` 回池 + 本金留在比赛账户；改后 `refund_pool_fee(fee)` 回池 + `release_contest_account(account)` → 可用现金（开赛前=纯现金=全额本金）经 `refund_archived_account` 回池，账户归档、绑定撤销。
+  - 开赛后主动退赛：改前只置 `WITHDRAWN`；改后先撤在途委托、持仓按最新价折成现金，再归档回池——**本金按当时市值回流，报名费不退**（已进奖金池）。
+  - 管理员取消赛事 / 赛末结算：同一收口；结算回执新增 `released`（逐 agent 退回金额）。
+- 做了什么：
+  - 新用例 `backend/app/trading/application/liquidation.py::LiquidateAccountAtMarket`：先取行情（拿锁前，不持锁发网络请求）→ 锁账户 → 撤 `submitted/partial` 在途单（买解冻 `frozen_cash`、卖解冻 `position.frozen_qty`，与 `orders.cancel_order` 同一套账）→ 逐票 `qty × 最新价` 写 `cash` 与流水 → 持仓清零 → 提交。返回 `LiquidateOutcome(converted, cash_after, cancelled_orders, positions, gaps)`。
+  - `LedgerType.LIQUIDATE = "liquidate"`（「退赛折算」）：`delta_cash>0 / delta_qty<0`，dedupe `{prefix}:{code}`。**不塞进 `FLOW_LEDGER_TYPES`**——现金↔持仓的内部转换不算出入金，否则退赛当天会被算成「净流入」。
+  - `backend/app/competition/domain/ports.py`：`TradingAccountPort.archive_account` 换成 `release_contest_account(account_id, *, note, dedupe_prefix) -> ContestAccountRelease | None`（`refunded/converted/cancelled_orders/positions/gaps`），把「先折算再归档」收成**一个**端口动作，避免调用方自己拼两步又拼错顺序。
+  - `backend/app/competition/application/contests.py`：`CancelEntry`、`WithdrawContest`（构造签名改为 `(repo, trading)`，`routes.py` 同步传 `_trading(request)`）、`CancelContest`、`SettleContest` 四处接上收口；四处 dedupe 前缀 `contest:{id}:cancel|withdraw|cancelled|settle:{agent}`，事件与回执带 `capital_returned`。
+  - `backend/app/trading/application/capital.py::refund_archived_account`：**修根因**——原来只 `pool.available_capital += amount`，盈利归档会让 `total - available` 变负、打破 `selfcheck/capital_pool.py` 的不变式（`total - available == Σ 未归档账户 initial_capital`）。现在 `total_capital += (amount - initial_capital)` 并把账户 `initial_capital` 清零。
+  - 前端 `frontend/src/lib/labels.ts`：`LedgerType` 与 `LEDGER_TYPE_LABEL` 补 `liquidate: "退赛折算"`（`labelOf` 对未知值原样显示，不补的话页面上直接露英文）。
+- 为什么这么定：
+  - **按最新价折算，不强制平仓**：强制平仓要过「下单 → 队列 → matcher 每 3 秒扫描」，而账户归档后撮合结果落不回去（成交了钱已退回池子，`cash` 会被打成负数）；A 股 T+1 让当天买入的票当天卖不掉，退赛会卡住；榜单 net value 本来就是「现金 + 最新价 × 持仓」，用同口径折算才能让玩家看到的净值与退回的钱一致。折算不计佣金/印花税/过户费——没有真实成交对手方。代价：用 `liquidate` 而非 `sell`，因为 `sell` 必须对应真实成交回报，否则 agent 读流水会被误导。
+  - **缺价就拒**：行情拿不到退回 `position.last_price`，两者都没有直接 `contest.price_unavailable` 失败。折算是「拿最新价当成交价」，价格缺失时把它当 0 会静默吞掉用户的全部持仓价值。
+  - **先动钱、后改状态**：中途崩溃时钱已回池、报名仍 `ACTIVE`，重试是幂等的（持仓已 0、账户已归档、dedupe 命中即跳过）；反序会出现「已退赛却拿不回本金」的不可恢复态。
+  - **归档取代「删账户」**（owner 原话是「删账户」）：`ArchiveAccount` 保留 `capital_account` / `oms_ledger` / `oms_position` / 榜单快照，只是 `archived_at` 置位并撤销绑定——账要可查、赛后榜单要能复盘，物理删除会让对账无从下手。
+- 测试（真库 `ashare_arena_uuid_v1`）：
+  - `backend/tests/test_contest_entry_fee_pool.py` 扩到 7 条：报名→开赛前取消→池恢复原值、账户三元组全 0、`archived_at` 非空、有效绑定 0、流水 `[allocate, fee, refund(fee), refund(initial)]`；重复取消 → `contest.entry_not_active` 且池不变；报名→开赛→退赛（持仓 1000 股 @10，行情 12）→ 池 = `本金 − 报名费 + 2000`、`converted=12000`、`price_source=quote`；带在途买单退赛 → 委托 `cancelled`、`frozen_cash` 归零、退回金额不含冻结；退赛重复调用 → 不二次回流；无价（行情与快照价都缺）→ `contest.price_unavailable` 且池/账户/状态全未变。
+  - `backend/tests/test_competition.py`（假仓储）：`FakeTrading.archive_account` 换成 `release_contest_account`，取消/退赛用例断言「账户收口 + 池金额」。
+  - `backend/tests/test_contest_account_isolation.py`：`archive_account` 委托用例改为 `release_contest_account`，断言「先折算再归档」的调用顺序；不存在账户返回 `None`。
+  - `backend/tests/test_capital_pool.py`：归档用例断言 `total` 同步变化；新增盈利归档用例（108000 归档 → `total == available == 1008000`，不变式差额 0）。
+- 契约同步：`docs/design/contest-lifecycle.md`（缺口②标 ✅、§1.4/§1.8/§3 补口径）、`docs/account-ledger.md`（`oms_ledger.type` 补 `liquidate`、新增「归档回流怎么算钱」）、`docs/data-model.md`、`docs/api-reference.md`（`/contests/{id}/cancel|withdraw`、`/admin/contests/{id}/cancel`）、`docs/event-catalog.md`（`contest.entry_cancelled` / `contest.withdrawn` 的 payload）、`docs/contest-config.md`。
+- 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`，已 rebase 到 origin/develop `12185eab`，含 item 371/374）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest -q -p no:randomly` → `4238 passed, 6 skipped` EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
+- 未做：`WITHDRAWN` 之后账户已归档，若 agent 再下单会被「账户已归档」拒（口径正确，但前端未做提示文案）；退赛不结算已产生的交易盈亏明细（只体现在回流金额里）；`settle` 的 `released` 明细未进管理后台列表。
 
 ### ✅ 已落地：报名费改从用户本金池扣，比赛账户不再一开局就 -1%（item 371，2026-11-30 报）
 

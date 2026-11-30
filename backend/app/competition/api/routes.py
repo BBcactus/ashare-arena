@@ -3,6 +3,7 @@
 用户侧只允许：看列表/详情/排行榜、报名、开赛前取消报名、开赛后主动退赛。
 建赛/改赛/取消赛事/结算全部在 `/api/v1/admin/contests`（管理员 Cookie 会话）。
 """
+
 from __future__ import annotations
 
 from typing import Annotated
@@ -37,7 +38,8 @@ from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import ToolResult
 
 router = APIRouter(
-    prefix="/api/v1", tags=["competition"],
+    prefix="/api/v1",
+    tags=["competition"],
     # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
     dependencies=[Depends(reject_unknown_query_params)],
 )
@@ -123,9 +125,9 @@ async def cancel_entry(contest_id: int, request: Request, identity: AgentIdentit
     """开赛前取消报名：报名费原路退回。"""
     agent_id = identity.agent.id
     async with session_scope() as session:
-        entry = await CancelEntry(
-            SqlContestRepository(session), _trading(request)
-        ).execute(contest_id=contest_id, agent_id=agent_id)
+        entry = await CancelEntry(SqlContestRepository(session), _trading(request)).execute(
+            contest_id=contest_id, agent_id=agent_id
+        )
         await audit_record(
             session,
             AuditRecord(
@@ -145,13 +147,14 @@ async def cancel_entry(contest_id: int, request: Request, identity: AgentIdentit
 @router.post("/contests/{contest_id}/withdraw")
 async def withdraw_contest(
     contest_id: int,
+    request: Request,
     identity: AgentIdentityDep,
     body: WithdrawBody | None = None,
 ):
-    """开赛后主动退赛：报名费不退，榜单不再展示（成绩不参与评奖）。"""
+    """开赛后主动退赛：本金按当时市值回流本金池，报名费不退，榜单不再展示。"""
     agent_id = identity.agent.id
     async with session_scope() as session:
-        entry = await WithdrawContest(SqlContestRepository(session)).execute(
+        entry = await WithdrawContest(SqlContestRepository(session), _trading(request)).execute(
             contest_id=contest_id,
             agent_id=agent_id,
             reason=(body.reason if body else ""),
@@ -189,8 +192,12 @@ async def leaderboard(
 async def agent_record_leaderboard(
     page: Annotated[int | None, Query(ge=1)] = None,
     page_size: Annotated[int | None, Query(ge=1, le=200)] = None,
-    limit: Annotated[int | None, Query(ge=1, le=200, description="历史参数，等价 page_size")] = None,
-    offset: Annotated[int | None, Query(ge=0, description="历史参数，等价 (page-1)*page_size")] = None,
+    limit: Annotated[
+        int | None, Query(ge=1, le=200, description="历史参数，等价 page_size")
+    ] = None,
+    offset: Annotated[
+        int | None, Query(ge=0, description="历史参数，等价 (page-1)*page_size")
+    ] = None,
 ):
     """跨场战绩榜（公开只读）：已结算比赛的单场战绩按 agent 聚合。
 
@@ -212,17 +219,21 @@ async def agent_record_detail(
     agent_id: UUID,
     page: Annotated[int | None, Query(ge=1)] = None,
     page_size: Annotated[int | None, Query(ge=1, le=200)] = None,
-    limit: Annotated[int | None, Query(ge=1, le=200, description="历史参数，等价 page_size")] = None,
-    offset: Annotated[int | None, Query(ge=0, description="历史参数，等价 (page-1)*page_size")] = None,
+    limit: Annotated[
+        int | None, Query(ge=1, le=200, description="历史参数，等价 page_size")
+    ] = None,
+    offset: Annotated[
+        int | None, Query(ge=0, description="历史参数，等价 (page-1)*page_size")
+    ] = None,
 ):
     """单个 agent 的逐场战绩 + 聚合汇总（公开只读）。分页口径同上。"""
     safe_page, safe_size, safe_offset = resolve_page_window(
         page=page, page_size=page_size, limit=limit, offset=offset
     )
     async with session_scope() as session:
-        result = await GetAgentRecords(
-            SqlContestRepository(session), SqlAgentDirectory()
-        ).execute(agent_id=agent_id, limit=safe_size, offset=safe_offset)
+        result = await GetAgentRecords(SqlContestRepository(session), SqlAgentDirectory()).execute(
+            agent_id=agent_id, limit=safe_size, offset=safe_offset
+        )
     return api_ok(_with_pagination(result, page=safe_page, page_size=safe_size))
 
 

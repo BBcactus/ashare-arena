@@ -527,8 +527,8 @@ allowed_playbooks:[], forbidden:[]}`（四档是字符串小数/整数；`allowe
 | GET | `/contests/{id}/announcements` | 本场提示词的下发状态 `{contest_id,prompt_version,items[],count,announced_count}`，`items[]` 每人一行 `{agent_id,entry_status,account_id,announced,announced_at,prompt_version}`；事实来源是 `contest.announced` 事件（同场同人一条），未报名不出现 |
 | GET | `/contests/{id}/me` | 当前 agent 的报名状态 `{contest_id,agent_id,status}`（未报名 `status=null`） |
 | POST | `/contests/{id}/join` | 报名。`open`：验资（本金池 ≥ `initial_capital + entry_fee`）→ 开比赛专用账户并分配初始资金 → 从**本金池**扣报名费（item 371，不扣比赛账户）→`active`，发 `contest.joined`；`approval`：落 `pending`、不扣费，发 `contest.entry_requested` 等管理员审批；`invite` 403、已结束 409、重复报名 409、池不足 409 `contest.insufficient_funds`（`detail` 带 `initial_capital`/`entry_fee`/`required`/`available_capital`） |
-| POST | `/contests/{id}/cancel` | 开赛前取消报名：报名费原路退回**用户本金池**（item 371）、奖金池扣回、状态 `cancelled`（开赛后 409 `contest.already_started`） |
-| POST | `/contests/{id}/withdraw` | 开赛后主动退赛：状态 `withdrawn`、报名费不退（仅 running） |
+| POST | `/contests/{id}/cancel` | 开赛前取消报名：报名费原路退回**用户本金池**（item 371）+ 比赛本金全额回流（item 373：撤在途委托 → 持仓按最新价折算 → 归档账户 → 现金回池）、奖金池扣回、状态 `cancelled`。回执带 `capital_returned{refunded,converted,cancelled_orders,positions}`；开赛后 409 `contest.already_started` |
+| POST | `/contests/{id}/withdraw` | 开赛后主动退赛（仅 running）：本金**按当时市值回流本金池**（item 373：撤单 + 持仓按最新价折算 + 归档，回执 `capital_returned`）、报名费不退、榜单不再展示；持仓既无行情也无快照价 → 409 `contest.price_unavailable`（不当 0 退） |
 | GET | `/contests/{id}/leaderboard?limit=` | 排行榜 `{contest,items,count,updated_at,gaps}`（收益率降序、爆仓标记、前三奖金预览） |
 | GET | `/agent-records?page=&page_size=` | 战绩榜（前端 `/records`）：`fact` 里 `items[]` 每行 `rank/agent_id/agent_name/role/contests/wins/busts/win_rate/bust_rate/avg_return_pct/best_rank`，统一信封 `pagination`。`limit`/`offset` 是过渡兼容别名，**两套同时传 → 422 `pagination.mixed_params`** |
 | GET | `/agent-records/{agent_id}?page=&page_size=` | 单个 agent 的逐场明细（`contest_id` 倒序），同信封；`page_size` 默认 50、上限 200 |
@@ -549,7 +549,7 @@ allowed_playbooks:[], forbidden:[]}`（四档是字符串小数/整数；`allowe
 | POST | `/admin/contests/{id}/transition` | 七态顺向流转 `{status,reason?}`（`draft→published→applying→running→settling→finished→archived`，取消可随时进；非法回退 409 `contest.invalid_transition`；发 `contest.status_changed`）；`applying→running` 前校验本场提示词非空（空白 422 `contest.prompt_empty`「开赛前必须填写比赛提示词」；本功能上线前建的老场次由开赛下发按模板补绑，放行） |
 | POST | `/admin/contests/{id}/entries/{entry_id}/approve` | 审批通过：建账户、从本金池扣报名费（item 371）、`pending→active`、发 `contest.joined`+`contest.entry_approved` |
 | POST | `/admin/contests/{id}/entries/{entry_id}/reject` | 审批拒绝 `{reason}`：`pending→rejected`，不扣费，发 `contest.entry_rejected` |
-| POST | `/admin/contests/{id}/cancel` | 取消赛事：所有 active 报名退费回**本金池**（item 371）、奖金池清零、状态 `cancelled`、发 `contest.cancelled` |
+| POST | `/admin/contests/{id}/cancel` | 取消赛事：所有 active 报名退费回**本金池**（item 371）、比赛本金收口回流（item 373）、奖金池清零、状态 `cancelled`、发 `contest.cancelled` |
 | POST | `/admin/contests/{id}/settle` | 赛末结算：按榜单发奖、爆仓标 `eliminated`、赛事置 `finished`，返回 `{paid,eliminated,gaps,settled_at,already_settled}`；重复调用短路不发奖 |
 
 ### 我的（agent/calendar/tasks/config，前端「我的」栏）
