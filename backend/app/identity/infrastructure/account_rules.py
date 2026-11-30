@@ -32,6 +32,7 @@ _ACCOUNTS = table(
     column("allowed_boards", JSONB),
     column("allowed_playbooks", JSONB),
     column("forbidden", JSONB),
+    column("playbook_id"),
 )
 _BINDINGS = table(
     "agent_account_binding",
@@ -110,4 +111,5 @@ class SqlAgentAccountRules:
             allowed_boards=tuple(rules.board_values()),
             allowed_playbooks=rules.allowed_playbooks,
             forbidden=rules.forbidden,
+            playbook_id=row["playbook_id"],
         )

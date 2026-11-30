@@ -87,9 +87,12 @@ item 275 把这几档从 `role` / `agent` 下沉到 `capital_account`（`docs/de
 - **板块 + 打法**：`account_rules.check_account_rules(rules, side=, code=, playbook=)` 纯函数，
   **只拦 BUY**（卖出永远放行，避免规则收紧把已有仓位锁成裸仓）。板块用
   `shared/kernel/trading_rules.board_of(code)`，不看 `securities.board`（那是细分行业）。
-  打法取 **agent 绑定的主打法**（`agent.playbook_id → playbook.key`，`TradingRepository.agent_playbook_key`）：
-  订单与 MCP 面都不携带 playbook，能表达「这张单按什么打法下」的只有 agent 的主打法；
-  账户配了白名单但拿不到打法时 **fail-closed 拒**（否则白名单对「没绑主打法的 agent」形同虚设）。
+  打法取**账户主打法优先、agent 主打法兜底**（item 275 D2）：
+  `capital_account.playbook_id → playbook.key`（`TradingRepository.playbook_key_by_id`），
+  为空才回退 `agent.playbook_id → playbook.key`（`agent_playbook_key`）。订单与 MCP 面都不携带
+  playbook，能表达「这张单按什么打法下」的只有账户/agent 的主打法；账户配了白名单但拿不到打法时
+  **fail-closed 拒**（否则白名单对「没绑主打法的 agent」形同虚设）。**账户设了但打法行已删时不回退**
+  agent 打法，同样按「没有关联打法」拒——否则删打法会悄悄换成另一套策略。
   只想配黑名单时，脚本单（无 agent / 无打法）照常放行——没有打法就没有越权。
 - **行为变更（发布须知）**：迁移把存量账户 `allowed_boards` 回填为 `{main}`，上线后
   **创业板 / 科创板 / 北交所买入会被 `risk.mandate.board` 拒**，需按账户批量放开。
@@ -123,6 +126,9 @@ item 275 把这几档从 `role` / `agent` 下沉到 `capital_account`（`docs/de
   打法白名单空 → 「不限」。板块/打法行只落 system 的 `role` 段（agent 会话内一次组装）；
   `who` 段只写身份与权限口径（板块数字不进 `who`），改板块/打法只发 `agent.config_changed`（S2a），
   不触发会话重建——重建判据是 `rebuild_key`，它不含这些文案。
+- **账户主打法绑定**（item 275 D2）：`BindAccountPlaybook` 校验 agent 的 active 绑定 + 目标账户
+  `allowed_playbooks` 白名单；owner 通道（`PUT /my/accounts/{id}/playbook`）不限绑定。白名单后续
+  收紧**不清空**存量 `playbook_id`，下单时按上面的闸门拒单。
 - **绑定硬校验**：`UpdateAgentProfile` 改主打法 / 附加打法时，`playbook.key` 必须在默认账户
   `allowed_playbooks` 白名单内（空数组 = 不限）；不在 → 403 `risk.mandate.playbook`，detail 带
   `playbook` / `playbook_id` / `allowed_playbooks`。**无账户绑定 / 未注入端口时跳过**（老 agent 不阻断）；

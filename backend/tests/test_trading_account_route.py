@@ -59,6 +59,9 @@ class FakeRepo:
     async def list_positions(self, account_id: UUID):
         return []
 
+    async def agent_playbook_key(self, agent_id: UUID):
+        """D2：账户没设主打法时 portfolio 会回退查 agent 主打法；这里没有打法。"""
+
 
 class FakeContainer:
     """只带 `get_account` 用到的依赖：无持仓时不会碰行情。"""

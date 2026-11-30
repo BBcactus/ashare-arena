@@ -103,7 +103,7 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 | `docs/account-ledger.md` | 账户资金模型（资金三态 / 四表 / T+1） |
 | `docs/collection-schedule.md` | 采集调度表（进程 / 时间轴 / 锁与租约） |
 | `docs/data-bootstrap.md` | 历史数据回补（自采口径 / bootstrap 脚本 / 日常增量 / 单位约定） |
-| `docs/mcp-tools.md` | MCP 工具清单（交易6对齐券商柜台 / 78 工具 = agent server 76 + 账户 server 2） |
+| `docs/mcp-tools.md` | MCP 工具清单（交易6对齐券商柜台 / 79 工具 = agent server 77 + 账户 server 2） |
 | `docs/tool-descriptions.md` | 工具描述规范（描述=prompt / 七段模板 / 逐条诊断 / 文档从代码生成） |
 | `docs/changelog.md` | 落地日志（append-only：每次交付一段，写清了什么、为什么、验证方式） |
 | `docs/prompt-protocol.md` | 提问协议（10 句防 AI prompt 的分层落地：常驻 5 条 / 8 个斜杠命令 / hooks 自动带出 / 与现有规则的冲突裁决） |

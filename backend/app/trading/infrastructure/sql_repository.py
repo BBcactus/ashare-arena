@@ -157,6 +157,7 @@ def _account(row: CapitalAccount) -> Account:
         archived_at=row.archived_at,
         contest_id=row.contest_id,
         owner_agent_id=row.owner_agent_id,
+        playbook_id=row.playbook_id,
         rules=_account_rules(row),
     )
 
@@ -486,6 +487,8 @@ class SqlTradingRepository:
             row.name = account.name
         # 归档时间以对象为准（None = 未归档，用于恢复）；误传未读库的对象会清空，调用方保证读全
         row.archived_at = account.archived_at
+        # 账户主打法以对象为准：None = 清除（回退 agent 主打法）
+        row.playbook_id = account.playbook_id
         # 基准权益「非 None 才写」：没从库里读过这两个字段的 Account 被保存时不得把基准清空
         if account.day_start_equity is not None:
             row.day_start_equity = account.day_start_equity
@@ -516,6 +519,7 @@ class SqlTradingRepository:
             day_start_date=account.day_start_date,
             contest_id=account.contest_id,
             owner_agent_id=account.owner_agent_id,
+            playbook_id=account.playbook_id,
             max_position_pct=rules.mandate.max_position_pct,
             max_gross_pct=rules.mandate.max_gross_pct,
             max_daily_loss_pct=rules.mandate.max_daily_loss_pct,
@@ -1000,6 +1004,28 @@ class SqlTradingRepository:
             return None
         key = row[0]
         return str(key) if key else None
+
+    async def playbook_key_by_id(self, playbook_id: int) -> str | None:
+        # 账户主打法（D2）：capital_account.playbook_id → strategy.playbook.key。
+        # 打法行已删 → None，调用方按「取不到 key」处理（白名单非空时 fail-closed）。
+        row = (
+            await self.session.execute(
+                select(_PLAYBOOK_TABLE.c.key).where(_PLAYBOOK_TABLE.c.id == playbook_id)
+            )
+        ).first()
+        if row is None:
+            return None
+        key = row[0]
+        return str(key) if key else None
+
+    async def playbook_id_by_key(self, key: str) -> int | None:
+        # 绑定入口用：白名单存 key，账户列存 id；调用方先解析再交给领域校验。
+        row = (
+            await self.session.execute(
+                select(_PLAYBOOK_TABLE.c.id).where(_PLAYBOOK_TABLE.c.key == key)
+            )
+        ).first()
+        return int(row[0]) if row is not None else None
 
     # ------------------------------------------------------------------ 熔断
 

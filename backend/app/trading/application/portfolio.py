@@ -72,6 +72,25 @@ def _account_payload(account: Account, market_value: Decimal) -> dict:
     return payload
 
 
+async def _playbook_of(
+    repo: TradingRepository, account: Account, agent_id: UUID | None
+) -> dict[str, object]:
+    """账户生效打法与来源：`account` = 账户自设；`agent_fallback` = 跟随 agent。"""
+    if account.playbook_id is not None:
+        return {
+            "playbook_id": account.playbook_id,
+            "playbook_key": await repo.playbook_key_by_id(account.playbook_id),
+            "playbook_source": "account",
+        }
+    return {
+        "playbook_id": None,
+        "playbook_key": (
+            await repo.agent_playbook_key(agent_id) if agent_id is not None else None
+        ),
+        "playbook_source": "agent_fallback",
+    }
+
+
 def _account_echo(account: Account) -> dict:
     """账户维度的最小回显：账户 id / 名称 / 来源（personal|contest）/ 比赛 id / 交易规则。"""
     return {
@@ -127,6 +146,7 @@ async def list_accounts(
                 "position_count": len(rows),
                 "is_default": account.id == default.id,
                 "rules": account.rules.to_payload(),
+                **(await _playbook_of(repo, account, agent_id)),
             }
         )
     return ok(
@@ -155,6 +175,7 @@ async def get_account(
     )
     rows, gaps, market_value = await _positions_with_price(repo, market, account)
     fact = _account_payload(account, market_value)
+    fact.update(await _playbook_of(repo, account, agent_id))
     fact["positions"] = rows
     return ok(fact, evidence="资金/持仓为记账值；市值按实时行情重估", gaps=gaps, as_of=now_cn())
 

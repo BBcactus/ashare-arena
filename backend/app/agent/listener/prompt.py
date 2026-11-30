@@ -855,6 +855,18 @@ def _owner_lines(ctx: WakeContext) -> str:
                     label += f"（account_id={account_id}）"
                 if account.get("is_default") is True:
                     label += "（默认账户）"
+                # 账户级主打法（D2）：账户自设时显示打法名，没设标明「跟随 agent 打法」，
+                # 避免 agent 把 agent 打法和账户打法混为一谈。
+                playbook = account.get("playbook")
+                if isinstance(playbook, Mapping) and playbook.get("source") == "account":
+                    playbook_name = (
+                        playbook.get("name")
+                        or playbook.get("key")
+                        or playbook.get("playbook_id")
+                    )
+                    label += f"（打法 {playbook_name}）"
+                else:
+                    label += "（跟随 agent 打法）"
                 lines.extend(["", f"#### {label}"])
                 rules = account.get("rules")
                 if not isinstance(rules, Mapping):

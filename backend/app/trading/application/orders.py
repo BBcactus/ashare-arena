@@ -433,12 +433,18 @@ async def place_order(
         # 只拦 BUY：卖出永远放行，否则规则收紧会把已有仓位锁成裸仓。
         if side is Side.BUY:
             account_rules = account.rules
-            # 打法只在账户配了白/黑名单时才查（多一次只读查询，普通账户不受影响）
+            # 打法只在账户配了白/黑名单时才查（多一次只读查询，普通账户不受影响）。
+            # 口径（D2）：账户主打法优先，账户没设才回退 agent 主打法——同一 agent
+            # 的不同账户可以各打各的；账户设了但打法行已删时**不**回退（悬空 id
+            # 按取不到 key 处理，白名单非空即 fail-closed）。
             playbook = None
             if cmd.agent_id is not None and (
                 account_rules.allowed_playbooks or account_rules.forbidden
             ):
-                playbook = await repo.agent_playbook_key(cmd.agent_id)
+                if account.playbook_id is not None:
+                    playbook = await repo.playbook_key_by_id(account.playbook_id)
+                else:
+                    playbook = await repo.agent_playbook_key(cmd.agent_id)
             violation = check_account_rules(
                 account_rules, side=side, code=code, playbook=playbook
             )

@@ -130,6 +130,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "my.agent.unbind": "用户解绑引擎",
     "my.agent.account.bind": "绑定股票账户",
     "account.rules.update": "更新股票账户交易规则",
+    "account.playbook.bind": "绑定账户主打法",
     "my.agent.account.unbind": "解绑股票账户",
     "my.agent.account.default": "设为默认账户",
     "my.apikey.issue": "用户签发 API Key",
