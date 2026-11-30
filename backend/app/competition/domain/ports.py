@@ -31,6 +31,28 @@ class AgentBrief:
 
 
 @dataclass(frozen=True, slots=True)
+class PositionSnapshot:
+    """一条持仓的只读快照（他人持仓明细，item 375 的可见性闸门后出口）。"""
+
+    code: str
+    name: str | None
+    qty: int
+    cost_price: Decimal
+    last_price: Decimal
+    market_value: Decimal
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "name": self.name,
+            "qty": self.qty,
+            "cost_price": str(self.cost_price),
+            "last_price": str(self.last_price),
+            "market_value": str(self.market_value),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class AccountSnapshot:
     """一个账户的净值快照（跨领域只读，交易领域算好再给）。"""
 
@@ -39,8 +61,12 @@ class AccountSnapshot:
     cash: Decimal
     market_value: Decimal
     equity: Decimal
+    #: 持仓**数量**（盘中就给）：只暴露仓位轻重，不暴露标的。
     positions: int
     trades: int
+    #: 持仓明细（代码/数量/成本/市值）：**只在可见性允许时下发给调用方**，
+    #: 判定在 application 层（`competition.domain.visibility`），adapter 负责填。
+    positions_detail: tuple[PositionSnapshot, ...] = ()
     gaps: tuple[str, ...] = ()
 
 
@@ -226,7 +252,11 @@ class TradingAccountPort(Protocol):
         """
         ...
 
-    async def snapshot(self, account_id: UUID) -> AccountSnapshot | None: ...
+    async def snapshot(
+        self, account_id: UUID, *, now: datetime | None = None
+    ) -> AccountSnapshot | None:
+        """账户净值快照；`now` 可注入（今日成交笔数按它的交易日算，测试用固定时刻）。"""
+        ...
 
     async def release_contest_account(
         self,

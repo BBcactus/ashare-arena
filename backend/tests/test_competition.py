@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -51,10 +51,12 @@ from app.competition.domain.ports import (
     AgentBrief,
     ContestAccountRelease,
     ContestAnnouncement,
+    PositionSnapshot,
 )
+from app.competition.domain.visibility import contest_visibility
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
-from app.shared.kernel.time import now_cn
+from app.shared.kernel.time import CN_TZ, now_cn
 
 
 def _today_cn() -> date:
@@ -195,6 +197,8 @@ class FakeTrading:
         self.pool_refunds: list[tuple[int, Decimal, str]] = []
         # item 275 S3：报名建户时传入的赛制规则快照
         self.rules_specs: list[dict | None] = []
+        # item 375：榜单把注入的 now 传给快照（今日成交笔数按同一时点算）
+        self.snapshot_calls: list[tuple[int, Any]] = []
 
     async def user_principal(self, agent_id: int) -> int | None:
         return 10 + agent_id
@@ -374,9 +378,9 @@ class FakeTrading:
             refunded=refunded, converted=Decimal("0.00"), cancelled_orders=0
         )
 
-    async def snapshot(self, account_id: int) -> AccountSnapshot | None:
+    async def snapshot(self, account_id: int, *, now=None) -> AccountSnapshot | None:
+        self.snapshot_calls.append((account_id, now))
         return self.snapshots.get(account_id)
-
 
 async def _make_contest(repo: FakeContestRepo, **kwargs: Any) -> dict:
     body: dict[str, Any] = {
@@ -633,6 +637,183 @@ async def test_leaderboard_reports_missing_account_as_gap() -> None:
 
     with pytest.raises(NotFound):
         await GetLeaderboard(repo, FakeDirectory(), FakeTrading()).execute(contest_id=999)
+
+
+# ---------------------------------------------------------------- 可见性（item 375）
+#
+# 口径（docs/design/contest-lifecycle.md §1.7）：
+# - 自己的持仓/成交：实时可见（账户解析只认本人，见 trading 领域）；
+# - 别人的持仓：盘中只给数量，收盘后（或赛事已定格）才给明细——否则能照着别人买；
+# - 排行榜：盘中照常按实时收益排名（收益是标量，不泄露买了什么）。
+# 所有时刻都走注入的 now，测试不依赖跑测当天是不是交易日。
+
+
+def _visibility_contest(
+    *, status: ContestStatus = ContestStatus.APPLYING
+) -> Contest:
+    """固定赛程（2026-11-30 周一开赛、12-30 收），配固定 now 才有确定相位。"""
+    return Contest(
+        id=None,
+        name="可见性赛",
+        start_date=date(2026, 11, 30),
+        end_date=date(2026, 12, 30),
+        status=status,
+    )
+
+
+def test_visibility_hides_others_positions_intraday() -> None:
+    """盘中（09:15–15:00）：别人的持仓只给数量，不给明细。"""
+    visibility = contest_visibility(
+        _visibility_contest(), datetime(2026, 11, 30, 10, 0, tzinfo=CN_TZ)
+    )
+
+    assert visibility.others_positions_visible is False
+    assert visibility.to_payload() == {
+        "others_positions_visible": False,
+        "reason": "market.intraday",
+    }
+
+
+def test_visibility_exposes_others_positions_after_close() -> None:
+    """收盘后（15:00 之后）：当天持仓已定格，给明细不构成抄作业。"""
+    visibility = contest_visibility(
+        _visibility_contest(), datetime(2026, 11, 30, 15, 30, tzinfo=CN_TZ)
+    )
+
+    assert (visibility.others_positions_visible, visibility.reason) == (
+        True,
+        "market.closed",
+    )
+
+
+def test_visibility_exposes_others_positions_outside_trading_window() -> None:
+    """非交易日 / 盘前：市场不能成交，没有抄作业窗口。"""
+    weekend = contest_visibility(
+        _visibility_contest(), datetime(2026, 12, 5, 10, 0, tzinfo=CN_TZ)
+    )
+    assert (weekend.others_positions_visible, weekend.reason) == (
+        True,
+        "market.non_trading_day",
+    )
+
+    pre_open = contest_visibility(
+        _visibility_contest(), datetime(2026, 11, 30, 9, 0, tzinfo=CN_TZ)
+    )
+    assert (pre_open.others_positions_visible, pre_open.reason) == (
+        True,
+        "market.pre_market",
+    )
+
+
+@pytest.mark.parametrize(
+    "status",
+    [ContestStatus.FINISHED, ContestStatus.ARCHIVED, ContestStatus.CANCELLED],
+)
+def test_visibility_exposes_others_positions_when_contest_settled(
+    status: ContestStatus,
+) -> None:
+    """赛事已结束/归档/取消：盘中也算定格，不受交易时段约束。"""
+    visibility = contest_visibility(
+        _visibility_contest(status=status),
+        datetime(2026, 11, 30, 10, 0, tzinfo=CN_TZ),
+    )
+
+    assert (visibility.others_positions_visible, visibility.reason) == (
+        True,
+        f"contest.{status.value}",
+    )
+
+
+def _board_repo_with_position() -> tuple[FakeContestRepo, Contest, FakeTrading]:
+    """一场比赛 + 一个带持仓的账户快照（不跑报名，避开真实时钟的相位判断）。"""
+    repo = FakeContestRepo()
+    contest = _visibility_contest()
+    contest.id = 1
+    repo.contests[contest.id] = contest
+    repo.entries[1] = ContestEntry(
+        id=1, contest_id=contest.id, agent_id=1, account_id=111
+    )
+    trading = FakeTrading()
+    trading.snapshots[111] = AccountSnapshot(
+        account_id=111,
+        initial_capital=Decimal("100000.00"),
+        cash=Decimal("88000.00"),
+        market_value=Decimal("12000.00"),
+        equity=Decimal("100000.00"),
+        positions=1,
+        trades=1,
+        positions_detail=(
+            PositionSnapshot(
+                code="600000",
+                name="浦发银行",
+                qty=1000,
+                cost_price=Decimal("10.00"),
+                last_price=Decimal("12.00"),
+                market_value=Decimal("12000.00"),
+            ),
+        ),
+    )
+    return repo, contest, trading
+
+
+async def test_leaderboard_hides_positions_detail_intraday() -> None:
+    """盘中榜单：收益照常排名，持仓只给数量，明细为 None。"""
+    repo, contest, trading = _board_repo_with_position()
+    moment = datetime(2026, 11, 30, 10, 0, tzinfo=CN_TZ)
+
+    result = await GetLeaderboard(repo, FakeDirectory(), trading).execute(
+        contest_id=contest.id, now=moment
+    )
+
+    row = result.fact["items"][0]
+    assert row["positions"] == 1
+    assert row["positions_detail"] is None
+    assert row["return_pct"] == "0.000000"
+    assert result.fact["visibility"] == {
+        "others_positions_visible": False,
+        "reason": "market.intraday",
+    }
+    assert result.fact["updated_at"] == moment.isoformat()
+    # 注入的 now 一路传到快照（今日成交笔数按同一时点算），不是各算各的
+    assert trading.snapshot_calls[-1][1] is moment
+
+
+async def test_leaderboard_exposes_positions_detail_after_close() -> None:
+    """收盘后榜单：同一份数据补上持仓明细（代码/数量/成本/市值）。"""
+    repo, contest, trading = _board_repo_with_position()
+
+    result = await GetLeaderboard(repo, FakeDirectory(), trading).execute(
+        contest_id=contest.id, now=datetime(2026, 11, 30, 15, 30, tzinfo=CN_TZ)
+    )
+
+    assert result.fact["visibility"]["reason"] == "market.closed"
+    assert result.fact["items"][0]["positions_detail"] == [
+        {
+            "code": "600000",
+            "name": "浦发银行",
+            "qty": 1000,
+            "cost_price": "10.00",
+            "last_price": "12.00",
+            "market_value": "12000.00",
+        }
+    ]
+
+
+async def test_contest_detail_carries_visibility_window() -> None:
+    """详情与榜单同源：agent 开赛前就知道此刻别人的持仓可不可见。"""
+    repo = FakeContestRepo()
+    created = await _make_contest(
+        repo, start_date=date(2026, 11, 30), duration=Duration.WEEK_7
+    )
+
+    detail = await GetContest(repo).execute(
+        created["id"], now=datetime(2026, 11, 30, 10, 0, tzinfo=CN_TZ)
+    )
+
+    assert detail["visibility"] == {
+        "others_positions_visible": False,
+        "reason": "market.intraday",
+    }
 
 
 async def test_join_charges_entry_fee_from_pool_and_rejects_when_short() -> None:

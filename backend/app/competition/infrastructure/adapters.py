@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -17,6 +18,7 @@ from app.competition.domain.ports import (
     AccountSnapshot,
     AgentBrief,
     ContestAccountRelease,
+    PositionSnapshot,
 )
 from app.core.config import Settings
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
@@ -480,15 +482,19 @@ class TradingAccountAdapter:
             gaps=outcome.gaps,
         )
 
-    async def snapshot(self, account_id: UUID) -> AccountSnapshot | None:
+    async def snapshot(
+        self, account_id: UUID, *, now: datetime | None = None
+    ) -> AccountSnapshot | None:
+        moment = now or now_cn()
         async with trading_repo_scope() as repo:
             account = await repo.get_account(account_id)
             if account is None:
                 return None
             positions = await repo.list_positions(account_id)
-            trades = await repo.count_trades(account_id, trade_date_of(now_cn()))
+            trades = await repo.count_trades(account_id, trade_date_of(moment))
         gaps: list[str] = []
         market_value = Decimal("0.00")
+        detail: list[PositionSnapshot] = []
         codes = [p.code for p in positions]
         quotes = {}
         if codes:
@@ -501,7 +507,18 @@ class TradingAccountAdapter:
             price = quote.price if quote is not None else position.last_price
             if quote is None:
                 gaps.append(f"{position.code}:quote.missing")
-            market_value += (price * position.qty_total).quantize(Decimal("0.01"))
+            value = (price * position.qty_total).quantize(Decimal("0.01"))
+            market_value += value
+            detail.append(
+                PositionSnapshot(
+                    code=position.code,
+                    name=quote.name if quote is not None else None,
+                    qty=position.qty_total,
+                    cost_price=position.cost_price,
+                    last_price=price,
+                    market_value=value,
+                )
+            )
         cash = account.cash
         return AccountSnapshot(
             account_id=account_id,
@@ -511,6 +528,7 @@ class TradingAccountAdapter:
             equity=(cash + market_value).quantize(Decimal("0.01")),
             positions=len(positions),
             trades=trades,
+            positions_detail=tuple(detail),
             gaps=tuple(gaps),
         )
 

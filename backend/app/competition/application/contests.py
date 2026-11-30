@@ -43,6 +43,7 @@ from app.competition.domain.ports import (
     ContestRepositoryPort,
     TradingAccountPort,
 )
+from app.competition.domain.visibility import contest_visibility
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.result import ok
@@ -382,14 +383,17 @@ class GetContest:
     def __init__(self, repo: ContestRepositoryPort) -> None:
         self.repo = repo
 
-    async def execute(self, contest_id: int) -> dict:
+    async def execute(self, contest_id: int, *, now: datetime | None = None) -> dict:
         contest = await self.repo.get_contest(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
-        today = trade_date_of(now_cn())
+        moment = now or now_cn()
+        today = trade_date_of(moment)
         # 详情带本场绑定的提示词（列表不带全文，避免一页几十份模板）。
         payload = contest.to_payload(today, include_prompt=True)
         payload["entries"] = await self.repo.count_entries(contest_id)
+        # 可见性口径随详情下发：agent 不用自己推「现在能不能看别人的持仓」。
+        payload["visibility"] = contest_visibility(contest, moment).to_payload()
         return payload
 
 
@@ -1127,7 +1131,12 @@ def _bust_metrics(contest: Contest, snapshot) -> tuple[Decimal, bool]:
 
 
 class GetLeaderboard:
-    """排行榜：按收益率降序，带爆仓线判定与奖金预览。"""
+    """排行榜：按收益率降序，带爆仓线判定与奖金预览。
+
+    可见性（item 375）：盘中按实时收益排名，别人持仓只给**数量**；收盘后
+    （或赛事已定格）同一行补 `positions_detail`。判定在 `visibility.contest_visibility`，
+    这里只按结果裁剪，REST 与 MCP 走同一条路径。
+    """
 
     def __init__(
         self,
@@ -1139,15 +1148,19 @@ class GetLeaderboard:
         self.directory = directory
         self.trading = trading
 
-    async def execute(self, *, contest_id: int, limit: int = 50) -> dict:
+    async def execute(
+        self, *, contest_id: int, limit: int = 50, now: datetime | None = None
+    ) -> dict:
         contest = await self.repo.get_contest(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
         if limit < 1 or limit > MAX_LEADERBOARD_ROWS:
             raise InvalidArgument("limit 必须在 1..200")
 
+        moment = now or now_cn()
         entries = await self.repo.list_entries(contest_id)
-        today = trade_date_of(now_cn())
+        today = trade_date_of(moment)
+        visibility = contest_visibility(contest, moment)
         gaps: list[str] = []
         rows: list[dict] = []
 
@@ -1159,7 +1172,7 @@ class GetLeaderboard:
                 gaps.append(f"agent:{entry.agent_id}.missing")
                 continue
             snapshot = (
-                await self.trading.snapshot(entry.account_id)
+                await self.trading.snapshot(entry.account_id, now=moment)
                 if entry.account_id is not None
                 else None
             )
@@ -1173,6 +1186,8 @@ class GetLeaderboard:
                         "status": entry.status.value,
                         "equity": None,
                         "return_pct": None,
+                        "positions": None,
+                        "positions_detail": None,
                         "bust": False,
                     }
                 )
@@ -1191,6 +1206,12 @@ class GetLeaderboard:
                     "market_value": str(snapshot.market_value),
                     "return_pct": str(return_pct),
                     "positions": snapshot.positions,
+                    # 盘中为 None：数量能看，标的不能看（抄作业）。
+                    "positions_detail": (
+                        [item.to_payload() for item in snapshot.positions_detail]
+                        if visibility.others_positions_visible
+                        else None
+                    ),
                     "trades_today": snapshot.trades,
                     "bust": bust,
                 }
@@ -1213,11 +1234,15 @@ class GetLeaderboard:
                 "contest": contest.to_payload(today),
                 "items": ranked,
                 "count": len(ranked),
-                "updated_at": now_cn().isoformat(),
+                "visibility": visibility.to_payload(),
+                "updated_at": moment.isoformat(),
                 "gaps": gaps,
             },
-            evidence="净值按实时行情重估；初始资金取账户建户值",
-            as_of=now_cn(),
+            evidence=(
+                "净值按实时行情重估；初始资金取账户建户值；"
+                "盘中他人持仓只给数量，收盘后给明细"
+            ),
+            as_of=moment,
         )
 
 

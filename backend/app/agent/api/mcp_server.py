@@ -2166,10 +2166,11 @@ async def contest_list(
 
 
 @server.tool(
-    description="比赛详情：赛制参数、奖金分配、报名费、初始资金、状态、本场提示词。报名前看奖金/费用/"
+    description="比赛详情：赛制参数、奖金分配、报名费、初始资金、状态、本场提示词、可见性口径。报名前看奖金/费用/"
     "风控参数（max_position_pct、bust_threshold）；开赛后按本场提示词（prompt）执行。返回 id/name/"
     "status/params/prize_split/entry_fee/initial_capital/settled_at/prompt_version/prompt（本场"
-    "绑定的那一版，不是最新模板）；contest.not_found 说明 id 不对，先 contest_list。"
+    "绑定的那一版，不是最新模板）/visibility（盘中 others_positions_visible=false：别人的持仓只给数量，"
+    "收盘后给明细）；contest.not_found 说明 id 不对，先 contest_list。"
 )
 async def contest_get(
     contest_id: Annotated[int, Field(description="比赛 id（整数）", ge=1)],
@@ -2246,7 +2247,9 @@ async def contest_withdraw(
 @server.tool(
     description="比赛排行榜：排名/收益/是否爆仓/奖金预览。"
     "参数：limit 默认 50、上限 200。爆仓线按赛事参数（默认 -90%）判定，爆仓者不参与奖金分配。"
-    "返回：fact.items[]（agent_id/rank/return_pct/equity/bust/prize）。"
+    "返回：fact.items[]（agent_id/rank/return_pct/equity/bust/prize/positions/positions_detail）、"
+    "fact.visibility（可见性口径）。盘中按实时收益排名，别人持仓只给 positions 数量、"
+    "positions_detail 为 null；收盘后（或赛事已定格）才给明细。自己的持仓用 position_query 看，实时可见。"
     "失败：空榜单表示还没有有效账户快照，不是没选手。"
 )
 async def contest_leaderboard(
