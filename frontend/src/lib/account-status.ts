@@ -11,6 +11,10 @@ export interface AccountStatus {
 
 /** Derive the display state from server-owned account fields only. */
 export function getAccountStatus(account: Pick<MyAccount, "archived" | "source"> & {
+  is_contest?: boolean;
+  contest_phase?: string | null;
+  binding_locked?: boolean;
+  binding_lock_reason?: string | null;
   contest_name?: string | null;
   contest?: { name?: string | null } | null;
 }): AccountStatus {
@@ -18,11 +22,18 @@ export function getAccountStatus(account: Pick<MyAccount, "archived" | "source">
   if (account.archived) {
     return { kind: "archived", label: "已归档", description: "已归档账户不可交易", contestName };
   }
-  if (account.source === "contest") {
+  if (account.is_contest || account.source === "contest") {
+    const phaseLabel = account.contest_phase == null
+      ? (contestName ? `比赛（${contestName}，赛期内锁定）` : "比赛（赛期内锁定）")
+      : account.contest_phase === "applying" || account.contest_phase === "published"
+      ? "报名中"
+      : account.contest_phase === "finished" || account.contest_phase === "archived"
+        ? "已结束·待归档"
+        : "比赛中";
     return {
       kind: "contest",
-      label: contestName ? `比赛（${contestName}，赛期内锁定）` : "比赛（赛期内锁定）",
-      description: "比赛账户不可自助归档或删除",
+      label: account.contest_phase == null ? phaseLabel : contestName ? `${phaseLabel}（${contestName}）` : phaseLabel,
+      description: account.binding_lock_reason ?? (account.binding_locked ? "比赛中·不可解绑" : "比赛账户不能自行归档或删除"),
       contestName,
     };
   }

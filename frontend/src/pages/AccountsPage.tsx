@@ -59,7 +59,8 @@ function AccountRow({
           size="sm"
           variant="outline"
           aria-label={`${account.bound_agent_id == null ? "绑定" : "改绑"} ${account.name} 的 agent`}
-          disabled={account.archived}
+          disabled={account.archived || account.binding_locked}
+          title={account.binding_lock_reason ?? undefined}
           onClick={() => setBindingOpen(true)}
         >
           {account.bound_agent_id == null ? "绑定 agent" : "改绑 agent"}

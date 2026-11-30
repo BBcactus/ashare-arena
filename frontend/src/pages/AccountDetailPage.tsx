@@ -240,7 +240,7 @@ export function AccountDetailPage() {
           ) : (
             <span className="text-sm text-muted-foreground">未绑定</span>
           )}
-          <Button type="button" size="sm" variant="outline" disabled={account.archived} onClick={() => setBindingOpen(true)}>
+      <Button type="button" size="sm" variant="outline" disabled={account.archived || account.binding_locked} title={account.binding_lock_reason ?? undefined} onClick={() => setBindingOpen(true)}>
             {account.bound_agent_id == null ? "绑定 agent" : "改绑 agent"}
           </Button>
         </CardContent>
