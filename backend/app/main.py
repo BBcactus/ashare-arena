@@ -730,7 +730,7 @@ async def unhandled_error_handler(request: Request, exc: Exception) -> JSONRespo
 
 
 app.include_router(market_router)
-# 龙头候选池（涨停池 7 维打分结果，只读），见 docs/data-model.md §8
+# 龙头候选池（涨停池 8 维打分结果，只读），见 docs/data-model.md §8
 app.include_router(analysis_router)
 # 策略：Role（授权对象模板）/ Playbook（打法模板），见 docs/agent-cycle-and-arena.md §二
 app.include_router(strategy_router)

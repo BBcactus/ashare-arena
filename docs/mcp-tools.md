@@ -171,7 +171,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 28 | `candidate_get` | **code?（省略=列表）**, trade_date?, role? | 龙头候选池，一个入口两种粒度：省略 `code` 返回列表（按 score 降序，`role` 七档：真龙/空间板/卡位/跟风/补涨/伪龙头/观察）；给 `code` 返回单只完整打分（七维明细 + 理由）。`trade_date` 缺省=最近一个已打分的交易日。404 表示**该日没进候选池**（不是股票不存在） |
+| 28 | `candidate_get` | **code?（省略=列表）**, trade_date?, role? | 龙头候选池，一个入口两种粒度：省略 `code` 返回列表（按 score 降序，`role` 七档：真龙/空间板/卡位/跟风/补涨/伪龙头/观察）；给 `code` 返回单只完整打分（8 维明细 + 理由）。`trade_date` 缺省=最近一个已打分的交易日。404 表示**该日没进候选池**（不是股票不存在） |
 | 29 | `desk_get` | — | 工作台：thesis/watchlist/open_questions/constraints |
 | 30 | `desk_set` | thesis?, watchlist?, open_questions?, constraints? | 部分更新，只传要改的字段 |
 | 31 | `agenda_add` | question, due_at, kind=plan, priority=2 | 到点生成 `agent.agenda_due` 唤醒自己 |

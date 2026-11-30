@@ -365,7 +365,11 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 | `float_cap` | `float_cap` | **`string \| number \| null`** | 元 |
 | `turnover` | `turnover` | **`string \| number \| null`** | 换手率，**ratio**，与 `zt_pool.turnover_pct` 同口径同单位（见 §5.1.1）。同样由 `20261211_candidates_ratio` 回填 |
 | `board_count` | `board_count` | `number` | 连板数（`int`，不是 Decimal） |
-| `sector_zt` | `sector_zt` | `number` | 板块内涨停数 |
+| `sector` | `sector` | `string \| null` | 行业（东财 hybk 口径） |
+| `sector_zt` | `sector_zt` | `number` | **同行业**当日涨停家数 |
+| `concept` | `concept` | `string \| null` | 当日最强概念（v5 起） |
+| `concept_zt` | `concept_zt` | `number` | 该概念的当日涨停家数 |
+| `concepts` | `concepts` | `{board_code;board_name;hits}[] \| null` | 命中概念，按 hits 降序最多 3 个 |
 | `break_count` | `break_count` | `number` | 炸板次数 |
 | `first_seal` | `first_seal` | `string \| null` | **`"HH:mm:ss"`**，不是完整时间戳（`backend/app/analysis/infrastructure/repository.py:169` `row.first_seal.strftime("%H:%M:%S")`） |
 | `uniboard` | `uniboard` | `boolean` | 是否一字板 |

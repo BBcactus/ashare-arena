@@ -26,6 +26,9 @@ def _item(code: str, score: float, role: str = "跟风", board: int = 2) -> dict
         "board_count": board,
         "sector": "AI",
         "sector_zt": 5,
+        "concept": "机器人概念",
+        "concept_zt": 60,
+        "concepts": [{"board_code": "BK1090", "board_name": "机器人概念", "hits": 60}],
         "seal_pct": 0.04,
         "seal_amount": 1.5e8,
         "break_count": 0,
@@ -33,9 +36,9 @@ def _item(code: str, score: float, role: str = "跟风", board: int = 2) -> dict
         "float_cap": 40e8,
         "first_seal": time(9, 35),
         "uniboard": False,
-        "dims": {"sector": 14.0},
+        "dims": {"concept": 14.0, "industry": 4.0},
         "reasons": ["测试"],
-        "engine_version": "v3",
+        "engine_version": "v5",
     }
 
 
@@ -78,6 +81,7 @@ def _source(max_board: int = 3) -> CandidateSource:
     return CandidateSource(
         max_board=max_board,
         sector_counts={"AI": 5},
+        concept_counts={"BK1090": 60},
         rows=[
             {
                 "code": "600001",
@@ -90,6 +94,9 @@ def _source(max_board: int = 3) -> CandidateSource:
                 "break_count": 0,
                 "turnover_pct": 0.10,
                 "sector": "AI",
+                "concepts": [
+                    {"board_code": "BK1090", "board_name": "机器人概念", "hits": 60}
+                ],
                 "main_pct": 0.10,
             },
             {
@@ -103,6 +110,9 @@ def _source(max_board: int = 3) -> CandidateSource:
                 "break_count": 0,
                 "turnover_pct": 0.10,
                 "sector": "AI",
+                "concepts": [
+                    {"board_code": "BK1090", "board_name": "机器人概念", "hits": 60}
+                ],
                 "main_pct": 0.10,
             },
         ],
@@ -124,7 +134,7 @@ async def test_refresh_scores_and_replaces_day():
     assert day == DAY
     assert items[0]["code"] == "600001"
     assert items[0]["role"] == "真龙"
-    assert items[0]["engine_version"] == "v3"
+    assert items[0]["engine_version"] == "v5"
 
 
 @pytest.mark.asyncio
@@ -180,7 +190,7 @@ async def test_get_candidate_detail_and_not_found():
     result = await GetCandidateDetail(repo).execute("600001")
     assert result.ok
     assert result.fact["code"] == "600001"
-    assert result.fact["dims"] == {"sector": 14.0}
+    assert result.fact["dims"] == {"concept": 14.0, "industry": 4.0}
 
     with pytest.raises(NotFound):
         await GetCandidateDetail(repo).execute("600999")
