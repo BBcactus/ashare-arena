@@ -65,6 +65,22 @@ class StockProfilePort(Protocol):
 
 
 @runtime_checkable
+class StockSectorPort(Protocol):
+    """个股所属板块（item 349）：概念/行业归属读本地库，名字只能取 `sector_meta`。
+
+    `sector_member.board_name` 全表为空（采集只落 board_code），按它拼名字会得到空串。
+    """
+
+    async def stock_boards(self, code: str, *, kind: str | None = None) -> list[dict]:
+        """`[{board_code, board_name, kind, amount}]`。
+
+        `amount` 是该板块最新一根 `sector_daily` 的成交额（概念热度排序用），没有则为 None。
+        `kind=None` 取全部口径（concept/industry/sw1/sw2）；无归属返回空列表。
+        """
+        ...
+
+
+@runtime_checkable
 class RankingPort(Protocol):
     """全市场（沪深京 A 股）行情排行。`sort` 为白名单字段，`direction` 为 asc/desc。"""
 

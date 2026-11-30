@@ -90,6 +90,7 @@ from app.marketdata.infrastructure.db_snapshot import (
     LockedFirstSnapshot,
     LockedFirstZtReasons,
 )
+from app.marketdata.infrastructure.db_stock_sectors import DbStockSectorAdapter
 from app.marketdata.infrastructure.eastmoney import EastmoneyCalendarAdapter
 from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
 from app.marketdata.infrastructure.index_quotes import IndexQuoteCache
@@ -487,6 +488,8 @@ class MarketDataContainer:
             self.get_zt_pool,
             self.get_lhb_detail,
             self.get_zt_reasons,
+            # 概念归属只读本地库（sector_member join sector_meta），不打上游
+            DbStockSectorAdapter(session_scope),
         )
         # 分时图：当日走实时（klt=1），历史读 kline_minute（klt=5）
         self.get_minute = GetMinuteBars(

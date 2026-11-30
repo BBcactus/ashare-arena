@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-11-27
+updated: 2026-11-30
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
@@ -244,7 +244,7 @@ code_anchor: [backend/app]
 | GET | `/market/indexes?group=` | **全量指数分区列表**（`docs/design/market-indexes.md` A3，行情页「大盘 + 外盘」一张卡片与全部行情页的数据源）：`group` ∈ `all` / `cn` / `hk` / `global` / `futures_fx`（默认 `all`）。一次窗口查询取每个 key 最新两根（国内读 `index_kline`、外盘读 `overseas_kline`），按分区返回 `fact.groups[]{group,label,items[]}`；item 字段 `key/name/secid/market/groups/currency/chart/series/available/price/open/high/low/close/prev_close/change/change_pct(ratio)/trade_date/as_of/ingested_at/source/final/stale/continuous`。库里没有的标的 `available=false` + `price=null` + `gap=本地无日线…`（HTTP 200，**不填 0**）；`final` 按目录收盘判定（国内 15:00 / 港股 16:00 / 美股 05:00 / 期货 24h）；目录是唯一来源 `app/marketdata/domain/index_catalog.py`（国内 14 + 外盘 21）。**盘中实时叠加**：want-list 判定为「该行未定格 / 本地缺数 / **该品种自己的交易会话正在跑**」（国内按交易日历，港股/外盘/期货按 `index_catalog` 的会话窗口，见 `docs/design/market-indexes.md` §4.2.1）时，走东财 `ulist.np` 一次批量补 `price/change/change_pct/prev_close`（10s 进程内缓存）；采信条件是**报价 `as_of`（上游 `f124`）晚于库里那根日线的收盘时刻、且与此刻同属一个交易会话**（拦过期/停更报价），命中行 `source="live"`、`final=false`、`as_of=报价时间`、`trade_date` 按标的所在时区（美股为纽约日期，跨北京零点不跳日）；窗口关着（收盘后 / 周末 / 节假日）want 为空，一次上游都不打；上游失败只 warning 回落日线值，HTTP 仍 200 |
 | GET | `/market/index/{key}/kline?period=1d&count=250` | 指数日线：国内走 `index_kline`、外盘走 `overseas_kline`（`key` 认 `sh`/`sh50`/`zz500`/… 与 `100.HSI`/`104.CN00Y`，也认中文名「中证A50」；完整清单见 `/market/indexes`）。`count` 国内 1–2000、外盘 1–520（默认 100）；外盘只支持 `period=1d`，其它周期返回 200 + `gap=…只有日线`。**`change_pct` 是 ratio**（close/prev_close 现算） |
 | GET | `/market/index/{key}/minute?trade_date=&granularity=1\|5&count=` | 指数分时（**只读上游、不落库**；历史分时另议）：`granularity=1` 取最近交易日 1 分钟（东财 klt=1，实测上证 240 根、港股 330 根、A50 期指 750 根含夜盘），`granularity=5` 取约 21 个交易日 5 分钟（klt=5，实测 1000 根）；`count` 1–1000（默认 240 / 1000）。外盘/港股/期货返回 200 + `bars=[]` + `gap=…只提供日线`；`prev_close` 取上一交易日日线收盘（缺则 `null` + gap） |
-| GET | `/market/stock/{code}/profile` | 个股详情聚合：行情 + 换手/量比/PE/PB/市值/主力净流入/行业（东财 ulist）+ 涨停身份 + 龙虎榜身份 |
+| GET | `/market/stock/{code}/profile` | 个股详情聚合：行情 + 换手/量比/PE/PB/市值/主力净流入/行业（东财 ulist）+ **概念板块** + 涨停身份 + 龙虎榜身份。**item 349**：`fact.concepts[]` 每项 `{board_code, board_name, kind:"concept", dynamic}`，`fact.concept_count` 是条数（无归属为 `0` + 空列表，不是 `null`）；顺序为非动态在前 → `sector_daily` 最新 `amount` 降序 → 名称，不截断（002197 实测 45 个）；`dynamic=true` 是「昨日涨停/连板」这类每天重算的动态板块。行业仍看 `fact.traits.industry`（`extras.industry`，缺失回退 `zt_pool.sector`），概念不混进行业 |
 | GET | `/market/limit-up-pool?date=&page=&page_size=` | 涨停池（盘前=昨日最终，盘后=当日），含板数/封单比/流通市值。分页信封：`fact.stocks` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是当日涨停总家数；`page_size` 默认 200（=上限，覆盖单日常态全量），`truncated=true` 表示本页不是全部，`page_note` 给「本页 N 条 / 共 M 条」；`page_size>200` 报 422 |
 | GET | `/market/limit-up-ladder?date=` | 连板天梯（按 board_count 聚合，含 max_days） |
 | GET | `/market/limit-up/dates?limit=90` | 可用交易日（倒序，最新在前；取 `emotion_daily.trade_date` ∩ `zt_pool.trade_date`，给涨停页日期切换器）。**全量列表**：`limit` 是日期条长度（1–365，默认 90），`total` 是全部交易日数（2026-11-23 实测 27），`complete=true` 表示这条日期条没有截断；`truncated=true` 时按更大的 `limit` 取 |

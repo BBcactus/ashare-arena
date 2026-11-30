@@ -239,6 +239,11 @@ code_anchor: [backend/app/marketdata/application/get_profile.py, backend/app/mar
 - 排序建议：非动态优先，再按 `sector_daily` 最新 `amount` 降序（概念热度），最后按名字；45 条对 payload 可接受，必要时前端折叠。
 - `industry` 继续走现有 `extras.industry`，但把 `ZtStock.sector` 作为兜底（`stock_theme.industry` 经常为 NULL，不要依赖它做行业）。
 
+> **已落地（item 349，2026-11-30）**：端口 `StockSectorPort.stock_boards`（`backend/app/marketdata/domain/ports.py`）→
+> `SqlSyncRepository.stock_boards`（join `sector_meta` + `sector_daily` 最新 `amount`）→
+> `GetStockProfile` 组装 `concepts`/`concept_count`；`industry` 增加 `zt_pool.sector` 兜底。
+> 实现细节与验证见 `docs/changelog.md`；前端 chips 另派。
+
 **改动文件**：
 
 | 文件 | 改动 |
