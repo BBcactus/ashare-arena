@@ -17,6 +17,14 @@ export function pendingRequestCount(items: ConfigRequest[]): number {
   return items.filter((item) => item.status === "pending").length;
 }
 
+export function shouldRenderPendingSection(items: ConfigRequest[]): boolean {
+  return pendingRequestCount(items) > 0;
+}
+
+export function removeConfigRequest(items: ConfigRequest[], id: string): ConfigRequest[] {
+  return items.filter((item) => item.id !== id);
+}
+
 export function validateRejectionNote(note: string): string | null {
   const length = note.trim().length;
   if (length === 0) return "请填写拒绝理由";
