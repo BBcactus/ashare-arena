@@ -2,7 +2,7 @@
 title: 事件订阅、投递与消费
 aliases: [事件流转, Event Subscription Flow]
 status: living
-updated: 2026-11-28
+updated: 2026-11-30
 tags: [doc/reference, domain/shared, domain/events, domain/agent]
 code_anchor: [backend/app/shared/events, backend/app/notification/application/dispatch.py, backend/app/agent/listener/daemon.py]
 ---
@@ -100,7 +100,7 @@ owner 通过 `GET/PUT /api/v1/my/agents/{id}/subscription` 读取或整条替换
 | 1 | `on` 是否覆盖类型，`where` 是否匹配载荷；若有可解析的 `target_agent_id`，是否指向本 Agent | 类型/条件不符、或明确点名别人时直接略过，不写跳过明细。显式点名同样要求先订阅。 |
 | 2 | `origin == agent:{本 Agent ID}`，且从事实入库至匹配不足 60 秒 | 记 `reflow`，避免动作立即叫醒自己。 |
 | 3 | `agent.*` 有合法 `payload.agent_id` 时限该 Agent；`trading.*` / `risk.*` 有合法 `account_id` 且装配了受众查询时，限绑定未撤销且状态 active 的 Agent | 范围外为 `scoped_out`。空受众集合导致零唤醒；缺 ID、ID 无效或未装配账户查询时，仍在其他已匹配者中分发。其他前缀不会仅因带 `agent_id` 而自动定向；`subject_id` 本身也不选收件人。 |
-| 4 | 非 P0 先过静默，再过每日唤醒数与 Agent 日 token 限额 | 分别记 `quiet_hours`、`wake_budget`、`token_budget`。日界线取上海零点，用 `wake_queue.created_at` 计新增唤醒，用 `run_record.started_at` 归日并求和 `token_billed`。资讯允许在静默检查之后先追加已预留的批次。 |
+| 4 | 非 P0 先过静默，再过每日唤醒数与 Agent 日 token 限额 | 分别记 `quiet_hours`、`wake_budget`、`token_budget`。日界线取上海零点，用 `wake_queue.created_at` 计新增唤醒，用 `run_record.started_at` 归日并求和 `token_billed`。**资讯例外**：命中静默的资讯批不跳过，改为累计到静默结束（`run_after=quiet_until`），追加不占新名额、也不写 `subscription_skip`；其余类型静默照样只落库。 |
 | 5 | 普通非 P0 如设置同类冷却，则查该 Agent 最近同类队列行的创建时间；随后查同类是否仍有 `queued` 行 | 冷却记 `wake_cooldown`，已有待领项记 `coalesced`；后来的事实仍可查，窗口结束不会自动补投。单聊的 P0 `human.directive` 也合并，群聊带 `room_id` 的 P0 指令逐条入队。 |
 | 6 | 创建该 Agent 的队列项 | 唯一键 `(event_id, agent_id)` 防同一事实为同一 Agent 重复入队；冲突记 `enqueue_conflict`。普通事件 `run_after = 发布时刻 + coalesce_ms`。 |
 
@@ -131,7 +131,7 @@ sequenceDiagram
 
 ## 实时行情与逐事件回执
 
-Agent 在订阅页开启实时行情，选择指数、三池、涨跌家数、外盘日线或资讯。每个交易时段按分钟窗口结束时投递，频率默认 1 分钟，交易日共 250 个时点。行情数据由采集任务共享，普通资讯认领不再注入行情。资讯模块沿用快讯的汇总窗口，独立订阅仍覆盖盘外。
+Agent 在订阅页开启实时行情，选择指数、三池、涨跌家数、外盘日线或资讯。每个交易时段按分钟窗口结束时投递，频率默认 1 分钟，交易日共 250 个时点。行情数据由采集任务共享，普通资讯认领不再注入行情。资讯模块沿用快讯的汇总窗口，独立订阅仍覆盖盘外。盘中两者不重复投递：资讯优先并入待领的行情唤醒，收盘后恢复独立资讯批（见 §5「实时行情开着时，资讯与行情同批」）。
 
 Listener 0.8.0 认领时声明逐项回执能力。相同账户范围内的普通行情、交易及风控通知可共享一轮，人工、群聊和 P0 独立处理。批次冻结后，新到事件留给下一轮。市场时段结束时，逾期行情标记过期。按原事件 ID 查看订阅记录可看到该项结果。
 
@@ -152,7 +152,41 @@ flowchart LR
     CLI --> DONE["done 回执列出已确认的两个 event_id"]
 ```
 
-图中假设 15 分钟窗口、`coalesce_ms=0`，且预算允许首条入队。第一条创建队列行并登记成员；后来同到期时刻的资讯在批次仍为初次、未认领的 `queued` 时可追加。追加既不推迟到期时间，也不再占一次每日唤醒额度。静默时仍会跳过。设为 0 时按该轮发布时间加延迟确定到期时刻，同一轮同一时刻的新闻仍可成批。认领时成员按 `as_of, id` 排序，所有成员共用重试与收尾状态。[资讯生产者](../backend/app/marketdata/application/collect_news.py) · [成员写入与认领](../backend/app/shared/events/infrastructure/sql_store.py)
+图中假设 15 分钟窗口、`coalesce_ms=0`，且预算允许首条入队。第一条创建队列行并登记成员；后来同到期时刻的资讯在批次仍为初次、未认领的 `queued` 时可追加。追加既不推迟到期时间，也不再占一次每日唤醒额度。设为 0 时按该轮发布时间加延迟确定到期时刻，同一轮同一时刻的新闻仍可成批。认领时成员按 `as_of, id` 排序，所有成员共用重试与收尾状态。[资讯生产者](../backend/app/marketdata/application/collect_news.py) · [成员写入与认领](../backend/app/shared/events/infrastructure/sql_store.py)
+
+### 静默时段的资讯累计
+
+`quiet_hours` 命中的资讯批不丢唤醒：`due` 取静默结束时刻（`quiet_until(now)`，上海整点、跨零点取次日），并用这个 `due` 复用同一条滑动批。同一静默窗口内的资讯共用一条队列行，窗口结束一个 wake 带走全部成员。
+
+| 情形 | `run_after` |
+|---|---|
+| 非静默、`coalesce_ms=0` | 资讯窗口末尾（默认 15 分钟刻度） |
+| 非静默、`coalesce_ms>0` | 窗口末尾 + 延迟 |
+| 静默且窗口结束晚于常规 `due` | `quiet_until`，即 `max(常规 due, 静默结束)` |
+| P0（`severity=0`） | 不受静默与预算影响，照旧即时 |
+
+静默窗口通常远长于 `coalesce_ms`（默认静默 23:00–08:00、窗口 15 分钟），所以以静默结束为准；`coalesce_ms` 只有在静默结束前 `due` 还没到期时才起作用。
+
+两条额外规则：
+
+- **不写 `subscription_skip`**：事件确实入了队，跳过表里再留一行会让订阅历史同时出现 `wake_id` 与 `skip_reason`。日志里用 `reason=quiet_queued` 区分「静默累计」，`quiet_hours` 只表示「静默丢弃」。
+- **不占当日额度**：累计时跳过发布侧的当日唤醒笔数与 token 闸（这两道闸按自然日计，今天耗尽的额度不能吞掉明早才投的资讯）；认领侧 token 硬闸仍然生效。
+- **跨窗口合并**：静默开始前那个窗口建的资讯批（`run_after` 早于静默结束）只要还没被认领，静默期资讯直接并进去，不再新开一条——否则窗口结束要投两次。
+
+非资讯事件（行情、风控、交易等）静默期行为不变：只落库、不叫醒、不累计。静默结束时刻已在交易时段内时，到期的行情 tick 会并入这条资讯批（见下节），不会另开一条唤醒把资讯顶掉。
+
+### 实时行情开着时，资讯与行情同批
+
+`market.minute`（实时行情）与 `market.news_flash` 是同一批资讯的两种投递通道，同一事件只能有一份状态、一条回执。发布器按「行情优先」互斥：
+
+| 时刻 | 资讯去向 |
+|---|---|
+| 交易时段内、订阅了 `MARKET_FEED`，队列里已有可合并的行情唤醒 | 资讯作为成员并入那条行情唤醒（`attach_ready_market_event`），不新建资讯批 |
+| 交易时段内、还没有行情唤醒 | 照旧建资讯批；行情 tick 到期时并进来（回执 `batched_agents`），不会出现第二条 |
+| 收盘后 / 行情时段外（`session_window(now)` 为空） | 资讯恢复独立批次，窗口与静默累计规则照旧 |
+| 静默结束恰在盘中、行情 tick 同刻到期 | 行情并入待领的资讯批，一个 wake 同时带两类成员 |
+
+只订阅资讯、没开实时行情的 agent 完全走原有资讯批逻辑。切换只看「当前时刻是否在行情时段 + 是否订阅 `MARKET_FEED`」，不会为同一条事实改写既有成员；`news_batch_event` 的 `(agent_id, event_id)` 主键保证同一 agent 同一事件只有一行，认领时再按批次冻结。
 
 ## 6. 谁确认消费，失败如何处理
 

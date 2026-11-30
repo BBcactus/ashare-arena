@@ -527,25 +527,33 @@ class SqlEventStore:
         await self.session.flush()
         return True, True
 
-    async def append_to_news_batch(self, agent_id: UUID, event_id: int, due: datetime) -> bool:
+    async def append_to_news_batch(
+        self, agent_id: UUID, event_id: int, due: datetime, *, merge_pending: bool = False,
+    ) -> int:
         # 两个发布者不能各自创建同一窗口的首条唤醒；认领与追加则通过队列行锁互斥。
         await self.session.execute(
             select(WakePolicy.agent_id).where(WakePolicy.agent_id == agent_id).with_for_update()
         )
+        # 静默累计跨窗口合并：静默开始前那个窗口的批（due 早于本次静默结束）还没被领走时，
+        # 把静默期资讯并进去，否则窗口结束时要投两次。非静默仍只认同一个 due。
+        due_match = WakeQueue.run_after <= due if merge_pending else WakeQueue.run_after == due
         wake_id = await self.session.scalar(
             select(WakeQueue.id)
             .join(NewsBatchEvent, and_(
                 NewsBatchEvent.wake_id == WakeQueue.id, NewsBatchEvent.event_id == WakeQueue.event_id,
             ))
             .join(Event, Event.id == WakeQueue.event_id)
-            .where(Event.type == "market.news_flash", WakeQueue.agent_id == agent_id, WakeQueue.run_after == due,
+            .where(Event.type == "market.news_flash", WakeQueue.agent_id == agent_id, due_match,
                    WakeQueue.status == "queued", WakeQueue.claimed_at.is_(None), WakeQueue.attempts == 0)
-            .order_by(WakeQueue.id).limit(1).with_for_update(of=WakeQueue)
+            .order_by(WakeQueue.run_after, WakeQueue.id).limit(1).with_for_update(of=WakeQueue)
         )
         if wake_id is None:
-            return False
+            return 0
         await self._add_news_member(wake_id, agent_id, event_id)
-        return True
+        # 返回并入后的成员数：静默期累计用它记「这一批攒了几条」。
+        return int(await self.session.scalar(
+            select(func.count()).select_from(NewsBatchEvent).where(NewsBatchEvent.wake_id == wake_id)
+        ) or 0)
 
     async def _add_news_member(self, wake_id: int, agent_id: UUID, event_id: int) -> None:
         await self.session.execute(pg_insert(NewsBatchEvent).values(

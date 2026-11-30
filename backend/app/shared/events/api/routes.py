@@ -544,6 +544,12 @@ async def claim_wakes(
             event = events.get(wake.event_id)
             payload = event.payload if event is not None else {}
             members = news_batches.get(wake.id)
+            if members:
+                # 静默期累计的资讯在这一刻整批投出：日志里能看到 agent、条数与到期时刻（item 323）。
+                logger.info(
+                    "资讯批次投递 wake=%s agent=%s count=%d due=%s",
+                    wake.id, wake.agent_id, len(members), wake.run_after,
+                )
             if wake.item_receipts:
                 payload = {
                     "receipt_run_id": run.id,
