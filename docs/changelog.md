@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：修 `test_index_live_overseas` 路由用例的真实时钟 flaky（2026-11-30 报）
+
+- 问题：`backend/tests/test_index_live_overseas.py` 的路由用例直接请求 `/api/v1/market/indexes`，路由 `list_indexes`（`backend/app/marketdata/api/routes.py:119-127`）不传 `now`，`ListIndexes.execute`（`backend/app/marketdata/application/get_indexes.py:56`）回落到真实 `now_cn()`，`_needs_live` 再按「此刻是否在港股/美股/期货各自会话内」判定：白天港股盘中跑是绿的，港股收盘后（16:00 后）再跑就红（`assert source == 'live'` 实得 `'db'`）。上一片 D6 交付时全量 pytest 的「唯一基线失败」就是它。
+- 注入点：沿用仓库既有约定（`GetMarketSession` / `GetSnapshot` / `BoardHistory` 等的 `clock: Callable[[], datetime] = now_cn`），`ListIndexes.__init__` 新增关键字参数 `clock`，`execute` 在未传 `now` 时用 `self._clock()`；默认仍是 `now_cn`，生产行为零变更，容器无需改动。
+- 测试：`test_route_returns_source_and_as_of_for_overseas_groups` 改为显式 `clock=lambda: MONDAY_1030`（港股早盘）断言 `source="live"` + `as_of`；新增 `test_route_keeps_daily_bar_after_hk_close`（`MONDAY_1800` 港股收盘后）断言不碰上游、`source="db"`、`trade_date=FRIDAY`、`final=True`。同文件其余用例原本已显式传 `now`，无需改。
+- 验证（真实退出码）：`pytest tests/test_index_live_overseas.py tests/test_index_live.py tests/test_market_feed.py -q` → `41 passed` EXIT=0；相邻 `test_index_catalog_and_apis.py test_index_open_price.py test_index_sessions.py test_wake_snapshot_intraday.py` → `64 passed, 1 skipped` EXIT=0；`ruff check app tests` → `All checks passed!` EXIT=0。
+- 风险：无。未改任何 live/db 判定逻辑；`clock` 只是测试注入缝。
+
 ### ✅ 已落地：D6 角色/打法/账户对齐的文档收尾（接入文案 + 术语 + 工具数口径，2026-11-30 报）
 
 - 背景（依据 `docs/design/strategy-role-account-alignment.md` §D6）：D0–D4 改了代码口径（账户级主打法、`agent_config_request` 申请-批准、角色引用完整性、目录读下放），`docs/data-model.md` / `docs/mcp-tools.md` / `docs/event-catalog.md` / `docs/api-reference.md` 已随各片同步；剩余漂移集中在三处：**运行时接入文档**还停在「账户和本金只有管理员能配」，没有账户主打法 / 出网总闸 / 记忆命名空间 / 引擎绑定 / 换角色申请；术语表缺「生效打法 / `playbook_source` 三取值」；根 `CLAUDE.md` 的工具数还是 79（77+2），实际 78+2=80。
