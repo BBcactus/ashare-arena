@@ -1717,7 +1717,7 @@ INDEX ix_candidates_date_role  (trade_date, role)
 
 ## 9. 策略（strategy，Role 授权对象 / Playbook 打法模板）
 
-> Role 与 Playbook 是**模板/授权对象**，不是运行态：agent 选中后被复制进自己的 mandate / plan（接线在后续切片，`agent.role` / `agent.playbook_id` 暂未改）。语义见 `docs/agent-cycle-and-arena.md` §二。
+> Role 与 Playbook 是**模板/授权对象**，不是运行态；但 agent 与账户的接线**已落地**（item 275 / 账户规则片）：`agent.role` 是运行时交易闸门（`trading` 读取角色的 `kind` / `capabilities` / `trading_enabled`），`agent.playbook_id` 是 agent 的**主打法**（单值，参与 prompt 与下单白名单校验），账户侧 `capital_account.rules` 的 `mandate` / `allowed_playbooks` / `allowed_boards` / `forbidden` 是**该账户**的执行边界（下单闸门按目标账户读，见 `backend/app/trading/application/orders.py:432-488`）。角色上的 mandate / 打法 / 禁买是**开户模板**：`role_name` 建户时回填账户规则，改角色不会自动改存量账户。语义见 `docs/agent-cycle-and-arena.md` §二、`docs/design/account-level-config.md`。
 >
 > **可见性/所有权（角色与打法同一套口径）**：`user_id` 记创建者用户（迁移 `20261123_role_owner` / `20261124_playbook_owner` 从 `agent.owner_user_id` 反推）。列表返回「自己创建的全部 + 他人 `visibility='public'` + 预设」，每条带 `can_edit`；`private` 只有本人（同一用户名下所有 agent 共用）能看到，读/改/删他人的私有条目一律 404（不泄露存在性），他人公开条目只读（改/删 403），预设只读且不可删（409）。`admin` 例外。归属 `user_id` 一律由 apikey / JWT 解析，不接受请求体自报。
 >

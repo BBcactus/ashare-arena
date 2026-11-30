@@ -5,9 +5,9 @@
 1. **用例层最外层拒开仓**：非交易角色即使 owner full（auto_level=L2 + access=full）
    下单，也返回 `role.trading_disabled`；平仓与撤单不受限（不留裸仓）。
 2. **工具清单过滤**：非交易角色的 `tools/list` 里没有 `order_*`；交易角色看到全量减
-   `OWNER_CONFIG_TOOLS`（`strategy.config` 不在 `*` 里）。
-3. **owner 配置面**：角色/打法/比赛/派活/本金池工具默认不可见，owner 显式写
-   `strategy.config` 后才可见。
+   `OWNER_CONFIG_TOOLS`（`strategy.config` 不在 `*` 里），但角色/打法目录读默认可见。
+3. **owner 配置面**：角色/打法的写操作、比赛/派活/本金池工具默认不可见，owner 显式写
+   `strategy.config` 后才可见；agent 凭证不能自己改 `capabilities/kind/trading_enabled`。
 4. **档案默认值**：非交易角色不允许 `trading_enabled=true`（配置自相矛盾直接 400）。
 5. **迁移/映射完整性**：全量 MCP 工具每个都有能力归属。
 
@@ -27,6 +27,7 @@ import pytest
 from app.agent.api import mcp_server
 from app.agent.domain.tool_capabilities import (
     ALWAYS_VISIBLE_TOOLS,
+    CATALOG_READ_TOOLS,
     MARKET_READ_TOOLS,
     OWNER_CONFIG_TOOLS,
     TOOL_CAPABILITIES,
@@ -37,11 +38,21 @@ from app.agent.listener.prompt import WakeContext, build_prompt
 from app.shared.kernel.capabilities import (
     CAP_ALL,
     CAP_STRATEGY_CONFIG,
+    CAP_STRATEGY_READ,
     has_capability,
     has_explicit_capability,
 )
 from app.shared.kernel.errors import Forbidden, InvalidArgument
 from app.shared.kernel.time import CN_TZ
+from app.strategy.api.routes import (
+    Actor,
+    RoleCreateBody,
+    RoleUpdateBody,
+    create_role,
+    update_role,
+)
+from app.strategy.application.roles import UpdateRole
+from app.strategy.domain.models import build_role
 from app.strategy.domain.role_profile import (
     default_capabilities,
     default_profile,
@@ -214,8 +225,40 @@ def test_owner_config_tools_map_to_strategy_config():
     """配置面工具统一归 `strategy.config`，且不能同时是会话生命线（否则藏不掉）。"""
     assert all(TOOL_CAPABILITIES[name] == CAP_STRATEGY_CONFIG for name in OWNER_CONFIG_TOOLS)
     assert OWNER_CONFIG_TOOLS & ALWAYS_VISIBLE_TOOLS == set()
-    # 目录口径：角色/打法 12 + 比赛 7 + 派活 1 + 本金池 1
-    assert len(OWNER_CONFIG_TOOLS) == 21
+    # 目录口径：角色/打法写 8 + 比赛 7 + 派活 1 + 本金池 1（读 4 个已归 strategy.read）
+    assert len(OWNER_CONFIG_TOOLS) == 17
+
+
+def test_catalog_read_tools_are_strategy_read():
+    """角色/打法目录读归 `strategy.read`：默认交易角色与只读研究角色都看得见。
+
+    D1 前 role_list/playbook_list 在 owner 配置面，`*` 不覆盖 `strategy.config`，
+    默认 agent 调它们会「工具不存在」；目录是选型/自查输入，不是配置动作。
+    """
+    assert all(TOOL_CAPABILITIES[name] == CAP_STRATEGY_READ for name in CATALOG_READ_TOOLS)
+    assert CATALOG_READ_TOOLS & OWNER_CONFIG_TOOLS == set()
+    names = sorted(CATALOG_READ_TOOLS)
+    assert visible_tool_names(names, (CAP_ALL,), True) == names
+    assert visible_tool_names(names, RESEARCH_CAPS, False) == names
+    # 没有任何策略读能力的角色仍然看不到
+    assert visible_tool_names(names, (), False) == []
+
+
+def test_catalog_read_does_not_unlock_role_writes():
+    """目录可见 ≠ 能改：创建/修改/删除/分享仍留 owner 配置面，`*` 也不可见。"""
+    writes = {
+        "role_create",
+        "role_update",
+        "role_delete",
+        "role_share",
+        "playbook_create",
+        "playbook_update",
+        "playbook_delete",
+        "playbook_share",
+    }
+    assert writes <= OWNER_CONFIG_TOOLS
+    assert all(TOOL_CAPABILITIES[name] == CAP_STRATEGY_CONFIG for name in writes)
+    assert visible_tool_names(sorted(writes), (CAP_ALL,), True) == []
 
 
 def test_owner_config_hidden_for_default_capabilities():
@@ -286,6 +329,8 @@ async def test_mcp_tools_list_for_trading_role_hides_owner_config(monkeypatch):
     names = {t.name for t in tools}
     assert len(tools) == EXPECTED_TOOL_COUNT - len(OWNER_CONFIG_TOOLS)
     assert {t.name for t in tools} >= {"order_place", "order_cancel"}
+    # 目录读默认可见（D1）；写操作仍被 `strategy.config` 拦住
+    assert names >= CATALOG_READ_TOOLS
     assert names & OWNER_CONFIG_TOOLS == set()
 
 
@@ -315,6 +360,106 @@ async def test_mcp_tools_list_falls_back_to_full_when_me_unavailable(monkeypatch
     monkeypatch.setattr(mcp_server, "_request", _fake_request)
     tools = await mcp_server.server.list_tools()
     assert len(tools) == EXPECTED_TOOL_COUNT
+
+
+# ---------------------------------------------------------------- agent 自提权（D1）
+
+
+OWNER_USER_ID = UUID(int=9001)
+
+AGENT_ACTOR = Actor(
+    actor_type="agent",
+    actor_id=f"agent:{AGENT_ID}",
+    agent_id=AGENT_ID,
+    user_id=OWNER_USER_ID,
+)
+
+
+def _agent_role():
+    role, _ = build_role(
+        name="agent自建角色",
+        mandate={
+            "max_position_pct": 0.1,
+            "max_gross_pct": 0.4,
+            "max_daily_loss_pct": 0.02,
+            "max_trades_per_day": 5,
+        },
+        source="agent",
+        agent_id=AGENT_ID,
+        user_id=OWNER_USER_ID,
+    )
+    return role
+
+
+class _FakeRoleRepo:
+    """只够 UpdateRole 走到闸门；写操作一旦发生就说明闸门没拦住。"""
+
+    def __init__(self, role):
+        self.role = role
+
+    async def get(self, name):
+        return self.role if name == self.role.name else None
+
+    async def update(self, current_name, **fields):
+        raise AssertionError("agent 改档案应在写库前被拒")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field,value",
+    [("capabilities", [CAP_ALL]), ("kind", "research"), ("trading_enabled", False)],
+)
+async def test_agent_actor_cannot_create_role_with_profile_fields(field, value):
+    """agent 用 apikey 建角色时不能自带 capabilities/kind/trading_enabled（提权路径）。"""
+    body = RoleCreateBody.model_validate({"name": "自提权角色", field: value})
+    with pytest.raises(Forbidden) as exc:
+        await create_role(session=None, actor=AGENT_ACTOR, body=body)
+    assert exc.value.code == "strategy.role.agent_profile_forbidden"
+    assert exc.value.detail["fields"] == [field]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field,value",
+    [("capabilities", [CAP_ALL]), ("kind", "research"), ("trading_enabled", False)],
+)
+async def test_agent_actor_cannot_update_role_profile_via_route(field, value):
+    body = RoleUpdateBody.model_validate({field: value})
+    with pytest.raises(Forbidden) as exc:
+        await update_role(session=None, actor=AGENT_ACTOR, body=body, name="agent自建角色")
+    assert exc.value.code == "strategy.role.agent_profile_forbidden"
+
+
+@pytest.mark.asyncio
+async def test_agent_actor_profile_guard_also_holds_in_use_case():
+    """用例层再兜一道：绕过路由直接调 UpdateRole 也改不了档案。"""
+    role = _agent_role()
+    with pytest.raises(Forbidden) as exc:
+        await UpdateRole(_FakeRoleRepo(role)).execute(
+            role.name,
+            kind="research",
+            actor_user_id=OWNER_USER_ID,
+            actor_agent_id=AGENT_ID,
+        )
+    assert exc.value.code == "strategy.role.agent_profile_forbidden"
+
+
+@pytest.mark.asyncio
+async def test_agent_actor_can_still_update_non_profile_fields():
+    """只禁三项档案字段；改 style 等普通字段不拦（否则 agent 连自己的展示都改不了）。"""
+    role = _agent_role()
+
+    class _Repo(_FakeRoleRepo):
+        async def update(self, current_name, **fields):
+            return role
+
+    result = await UpdateRole(_Repo(role)).execute(
+        role.name,
+        style="只做主线",
+        actor_user_id=OWNER_USER_ID,
+        actor_agent_id=AGENT_ID,
+    )
+    assert result.fact["role"]["name"] == role.name
 
 
 # ---------------------------------------------------------------- prompt 分支

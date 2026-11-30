@@ -170,7 +170,7 @@ code_anchor: [backend/app]
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/my/overview` | 「我的」页汇总：`agents{total,bound,unbound}`、`accounts{total,active,archived,unbound}`、`cash`、`market_value`、`equity`、`initial_capital`、`total_pnl`、`total_pnl_pct`（**百分数值**，5.0 = 5%）、`today_pnl`（基准权益不齐时 null）、`evidence`、`gaps` |
-| GET | `/my/accounts?include_archived=` | 我的账户（含名下 agent 的账户），带 `bound_agent_ids` / `bound_agent_id`；**只读**，开户/改户走管理后台 |
+| GET | `/my/accounts?include_archived=` | 我的账户（含名下 agent 的账户），带 `bound_agent_ids` / `bound_agent_id`；列表本身只读，**开户/分配/转出/改规则走同前缀的 POST 与 `PATCH .../rules`，绑定走 `/my/agents/{id}/accounts`**——全是用户自助，不需要管理员 |
 | GET | `/my/accounts/{account_id}` | 账户详情：`market_value`/`equity`/`total_pnl` + `activity{orders,trades,ledger,positions,total}` + `position_count` + `gaps`（持仓无行情时 `{code}:quote.missing`）；已归档账户照常返回；不属于本人或不存在一律 404 `account.not_found` |
 | PATCH | `/my/accounts/{account_id}/rules` | 账户所有者局部修改执行边界：`max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day/allowed_playbooks/allowed_boards`；未传字段保持现状。`allowed_boards` 为 `main/gem/star/bse` 数组，`[]` 禁止所有板块买入，卖出不受影响；未知板块拒绝。保存返回账户与 `rules`，记录 before/after 审计；归档账户与比赛账户在用户通道只读 |
 | GET | `/my/agents/{id}/accounts` | 该 agent 已授权的账户，每项带 `is_default` + `market_value`/`equity`（一次批量取行情） |
@@ -178,7 +178,7 @@ code_anchor: [backend/app]
 | DELETE | `/my/agents/{id}/accounts/{account_id}` | 撤销授权（软删）；撤默认时把剩下最新的提升为默认 |
 | POST | `/my/agents/{id}/accounts/{account_id}/default` | 切换默认账户（同事务清旧默认） |
 
-账户的写操作全部在管理后台（`account:account:read` / `account:account:write`）：
+管理后台账户通道（管理员用；与上面的用户通道并行，**不是唯一入口**）：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|

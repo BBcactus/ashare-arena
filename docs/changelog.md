@@ -11,6 +11,20 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：D0 文档纠偏 + D1 角色/打法目录默认可见 + agent 自提权封堵（item 275 D0/D1，2026-11-30 报）
+
+- 问题（依据 `docs/design/strategy-role-account-alignment.md` §B1/§D）：①`CLAUDE.md` 写「85 工具」，实际 agent server 76 + 账户 server 2；②`docs/api-reference.md` 把 `/my/accounts` 写成只读，实际用户可开户/分配/转出/绑定/改规则；③`docs/agent-onboarding.md` 仍写打法白名单/板块/forbidden「风控不校验」，实际 item 275 后都在账户 `rules` 里硬拦；④`docs/data-model.md` 写角色/打法接线「暂未改」；⑤`docs/mcp-tools.md` 把 `role_list`/`playbook_list` 归 owner 配置面（默认不可见），而 install 第 5 步让 agent 直接调，两处矛盾；⑥`docs/design/account-level-config.md` 已实现却仍标 `draft`。另有一个提权洞：agent 凭证可经 REST 创建/更新带 `capabilities` / `kind` / `trading_enabled` 的角色，等于给自己发权限。
+- D1 代码：
+  - `backend/app/agent/domain/tool_capabilities.py:96-129`：新增 `CATALOG_READ_TOOLS`（`role_list`/`role_get`/`playbook_list`/`playbook_get`）归 `CAP_STRATEGY_READ`；从 `OWNER_CONFIG_TOOLS` 移除这 4 个（21 → 17，只留角色/打法写 8 + 比赛 7 + 派活 1 + 本金池 1）。`*` 交易角色默认可见面 55 → 59，写操作仍默认不可见。
+  - `backend/app/strategy/api/routes.py:261-287,512,570`：`_reject_agent_profile_fields` 在 `create_role`/`update_role` 入口拒掉 agent 凭证对 `capabilities`/`kind`/`trading_enabled` 的显式写入（`Forbidden`，`strategy.role.agent_profile_forbidden`，`detail.fields`）。
+  - `backend/app/strategy/application/roles.py:287-297`：`UpdateRole` 用例层再兜一层（防未来调用方绕过路由）；owner/admin（`actor_agent_id=None`）与「不传该字段沿用原值」不受影响。
+  - `backend/app/agent/listener/prompt.py:1917-1940`：工具清单分类补 `CATALOG_READ_TOOLS`，4 个目录读工具落在「角色、打法与账户配置」而不是「其它」。
+  - `backend/app/identity/api/install_docs.py`：5.2 账户段改成用户自助 `/me/accounts`（开户/分配/绑定/改规则），5.3 说明目录读默认可见、创建需 `strategy.config`，5.4 收尾指向 `/me/accounts`；`backend/app/agent/api/mcp_server.py` 的 `account.not_bound` 提示同步。
+- D0 文档：`CLAUDE.md:106`（78 = 76 + 2）；`docs/api-reference.md`（`/my/accounts` 用户自助口径）；`docs/admin-console.md`（管理端是兜底，不是唯一入口）；`docs/agent-onboarding.md` §2.2/§2.3/§3/§3.5/§5（板块/打法/禁买全部改账户 rules，闸门 `orders.py:432-448`，mandate 读账户 `:487`）；`docs/data-model.md`（角色/打法已接线现状）；`docs/mcp-tools.md` §七点五/§八 + role_list/playbook_list 行（目录读 4 默认可见、配置面 17、`*` 59）；`docs/role-kinds.md`（21/55 → 17/59）；`docs/design/account-level-config.md`（`status: implemented`，§9.3 记录剩余三项）。
+- 测试：`backend/tests/test_role_gate.py` 21→17、新增目录读可见性/写操作不放行/agent 三字段被拒（路由层参数化 + 用例层 + 正向 style 可改）；`test_mcp_tools_inventory.py` 新增目录读注册与能力断言（工具数仍 76）；`test_admin_agent_capabilities.py` 的 locked 桶改用写工具（目录读没能力时归 hidden）；`test_install_docs.py` 收尾链接改 `/me/accounts`；`test_agent_prompt_audit.py` 的 `prompt_golden.json` 重生成（默认工具清单多 4 行，其余字节不变）。
+- 验证（真实退出码）：`ruff check app tests` EXIT=0、`ruff check scripts` EXIT=0；`pytest -k "role_gate or mcp_tools or tool_capabilities"` → `135 passed, 4 skipped` EXIT=0；全量 `pytest -q`（真库 PG16，`DATABASE_URL` 取主 checkout）→ `4043 passed, 5 skipped, 1 failed` EXIT=1，唯一失败 `tests/test_index_live_overseas.py::test_route_returns_source_and_as_of_for_overseas_groups` 在干净基线 `49caf3e` 上同样失败（临时 worktree 复现，与本片无关）；`python scripts/check_docs.py` `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` EXIT=0。
+- 剩余：账户级打法绑定/申请-批准/文档收尾仍按报告 D2/D3/D4/D6 未做；本片只把目录读打开，`role_update` 等写操作仍只在 owner 配置面。默认工具清单变化会让存量会话在下次唤醒时重建一次（static 段指纹变了），属预期。
+
 ### ✅ 已落地：run.cmd 退出码 2 的 `goto :done` 引号手误（看门狗对「需要更新」失效，2026-11-30 报）
 
 - 问题：`backend/app/agent/listener/install_scripts.py:295` 生成 run.cmd 的那行少了 `%RC%` 后的一个反引号——模板里引号靠 PowerShell 的 `` `" `` 转义，写成 `` if `"%RC%`==`"2`" goto :done `` 后实际落到 run.cmd 的是 `if "%RC%=="2" goto :done`（引号错位），cmd 解析语法错误退出 255。同文件 294（0）与 296（77）是对的。

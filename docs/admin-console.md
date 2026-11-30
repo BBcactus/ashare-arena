@@ -123,7 +123,7 @@ POST /api/v1/admin/auth/login  {username, password}
 
 ### 3.1a 账户管理（trading）
 
-> **已落地（2026-11-21）**：`/admin/accounts` 页面 + `/api/v1/admin/accounts`。资本账户的开通、改名、归档/恢复、删除统一走这里；用户前端只读（`/me/accounts` 不再提供新建与写操作）。读用 `account:account:read`，写用 `account:account:write`（`operator` 角色默认拥有，见迁移 `20261124_acctperm01`）。
+> **已落地（2026-11-21）**：`/admin/accounts` 页面 + `/api/v1/admin/accounts`。资本账户的开通、改名、归档/恢复、删除统一走这里（管理员跨用户管理与兜底）；**用户自助入口在 `/me/accounts` 与 `POST /my/accounts`、`allocate`/`withdraw`、`PATCH .../rules`，与管理员通道并行，不再需要找管理员**。读用 `account:account:read`，写用 `account:account:write`（`operator` 角色默认拥有，见迁移 `20261124_acctperm01`）。
 
 | 功能 | 说明 |
 |---|---|

@@ -284,6 +284,18 @@ class UpdateRole:
                 detail={"name": existing.name, "source": existing.source},
             )
 
+        # 第二层闸门（D1）：agent 凭证不能改权限档案。REST 入口已拦（routes.py），
+        # 这里再兜一次，防止未来新增调用方绕过路由直接调用例。owner/admin 的
+        # actor_agent_id 为 None，不受影响；不传这三个字段（沿用原值）也放行。
+        if actor_agent_id is not None and any(
+            value is not None for value in (capabilities, kind, trading_enabled)
+        ):
+            raise Forbidden(
+                "agent 不能修改角色的 capabilities / kind / trading_enabled",
+                code="strategy.role.agent_profile_forbidden",
+                detail={"name": existing.name},
+            )
+
         # 只校验「这次真要改的字段」：没传的字段沿用原值，不做二次校验。
         # 例外：换 kind 时，没显式传的档案字段**重置成新类型的默认值**——否则
         # trading → research 会把 capabilities=["*"] / trading_enabled=true 带过去，

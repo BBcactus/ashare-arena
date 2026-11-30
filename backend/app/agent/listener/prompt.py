@@ -1913,6 +1913,7 @@ def _registered_tools_text(*, trading_enabled: bool, capabilities: Sequence[str]
     """从轻量能力目录生成工具清单，避免 listener 导入服务端 MCP/FastAPI 栈。"""
     from app.agent.domain.tool_capabilities import (
         ACCOUNT_READ_TOOLS,
+        CATALOG_READ_TOOLS,
         MARKET_READ_TOOLS,
         OWNER_CONFIG_TOOLS,
         STRATEGY_READ_TOOLS,
@@ -1925,7 +1926,9 @@ def _registered_tools_text(*, trading_enabled: bool, capabilities: Sequence[str]
         ("行情与研究", MARKET_READ_TOOLS),
         ("账户与交易", ACCOUNT_READ_TOOLS | TRADING_WRITE_TOOLS),
         ("订阅、唤醒与记忆", STRATEGY_READ_TOOLS | STRATEGY_WRITE_TOOLS),
-        ("角色、打法与账户配置", OWNER_CONFIG_TOOLS),
+        # 目录读（role_list 等）与 owner 配置面放同组：都是「我的配置」入口，
+        # 前者默认可见、后者需 strategy.config（D1）。
+        ("角色、打法与账户配置", CATALOG_READ_TOOLS | OWNER_CONFIG_TOOLS),
     )
     names = sorted(catalog) if catalog is not None else sorted(
         MARKET_READ_TOOLS
@@ -1933,6 +1936,7 @@ def _registered_tools_text(*, trading_enabled: bool, capabilities: Sequence[str]
         | TRADING_WRITE_TOOLS
         | STRATEGY_READ_TOOLS
         | STRATEGY_WRITE_TOOLS
+        | CATALOG_READ_TOOLS
         | OWNER_CONFIG_TOOLS
     )
     visible = set(visible_tool_names(names, capabilities, trading_enabled))
