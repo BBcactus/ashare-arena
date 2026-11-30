@@ -20,7 +20,7 @@ code_anchor: []
 - 其它测试：`backend/tests/test_account_rule_gate.py` 拒单断言加「创业板（gem）」；`backend/tests/test_trading_rules.py::test_board_of` 样本补齐 001/002/301/689/430/900（原先只有 600000/000001/300750/688981/830799/920001）。
 - 文档：`docs/mcp-tools.md` 的 `allowed_boards` 行点明「服务端强制，越界买入返回 `risk.mandate.board`」；`docs/api-reference.md` 的 `/order` 前置链补「账户规则（板块/打法，只拦 BUY）」，拒单码表补 `risk.mandate.board` 与 `risk.mandate.playbook/.forbidden`（该表此前只有 mandate 四档，item 275 的两类码漏了）。
 - 边界：ST 仍走 `forbidden` 打法黑名单 + 提示词，没有进板块枚举（ST 是名称帽子，不是板块）；比赛 params 不动；前端无错误码映射，未改。
-- 验证（真实退出码见提交说明）：`ruff check app tests` / `ruff check scripts` → 0；`pytest tests -q` 见下条；`scripts/check_docs.py` → 0 error 0 warning。
+- 验证（真实退出码，共用开发库——本机无 CREATEDB 权限，未建一次性库；已 rebase 到 origin/develop `c765a018`）：`ruff check app tests` → `All checks passed!` EXIT=0；`ruff check scripts` → `All checks passed!` EXIT=0；`pytest tests -q` → `4220 passed, 6 skipped` EXIT=0；`scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
 
 ### ✅ 已落地：比赛账户锁——报名期锁定开仓、开赛日自动解锁（item 361，2026-11-30 报）
 
