@@ -48,10 +48,14 @@ class ListIndexes:
         repo_scope: RepoScope,
         calendar: object | None = None,
         live: LiveQuotes | None = None,
+        *,
+        clock: Callable[[], datetime] = now_cn,
     ) -> None:
         self._repo_scope = repo_scope
         self._calendar = calendar
         self._live = live
+        # `clock` 只为测试注入固定时刻（路由不传 `now`）；生产默认 `now_cn`。
+        self._clock = clock
 
     async def execute(self, group: str = "all", *, now: datetime | None = None) -> ToolResult:
         wanted = (group or "all").strip().lower()
@@ -59,7 +63,7 @@ class ListIndexes:
             raise InvalidArgument(
                 f"group 仅支持 all / {' / '.join(GROUPS)}"
             )
-        moment = now or now_cn()
+        moment = now or self._clock()
         chosen = [wanted] if wanted != "all" else list(GROUPS)
 
         cn_keys = [d.key for d in index_catalog.index_defs()]

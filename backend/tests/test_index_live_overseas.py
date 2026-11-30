@@ -25,13 +25,15 @@ from app.marketdata.api import routes
 from app.marketdata.application.get_indexes import ListIndexes
 from app.marketdata.domain import index_catalog
 from app.marketdata.domain.models import IndexQuote
-from app.shared.kernel.time import CN_TZ
+from app.shared.kernel.time import CN_TZ, now_cn
 
 FRIDAY = "2026-11-27"
 INGESTED = datetime(2026, 11, 27, 8, 0, tzinfo=CN_TZ)
 
 MONDAY_1100 = datetime(2026, 11, 30, 11, 0, tzinfo=CN_TZ)   # 港股/日股盘中，美股未开
+MONDAY_1030 = datetime(2026, 11, 30, 10, 30, tzinfo=CN_TZ)  # 港股早盘
 MONDAY_1700 = datetime(2026, 11, 30, 17, 0, tzinfo=CN_TZ)   # 港股收盘后
+MONDAY_1800 = datetime(2026, 11, 30, 18, 0, tzinfo=CN_TZ)   # 港股收盘后
 MONDAY_2300 = datetime(2026, 11, 30, 23, 0, tzinfo=CN_TZ)   # 冬令美东 10:00，美股盘中
 MONDAY_0800 = datetime(2026, 11, 30, 8, 0, tzinfo=CN_TZ)    # 冬令美东前一天 19:00，美股未开
 TUESDAY_0300 = datetime(2026, 12, 1, 3, 0, tzinfo=CN_TZ)    # 冬令美东周一 14:00
@@ -129,8 +131,26 @@ def _by_key(result, key: str) -> dict:
     )
 
 
-def _usecase(overseas, live):
-    return ListIndexes(_scope(_Repo(overseas)), live=live)
+def _usecase(overseas, live, clock=now_cn):
+    return ListIndexes(_scope(_Repo(overseas)), live=live, clock=clock)
+
+
+def _route_app(usecase) -> FastAPI:
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.state.marketdata = SimpleNamespace(get_quote=object(), list_indexes=usecase)
+    return app
+
+
+async def _route_item(app: FastAPI, key: str = "100.HSI") -> dict:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/api/v1/market/indexes", params={"group": "hk"})
+    assert response.status_code == 200
+    return next(
+        row
+        for row in response.json()["data"]["fact"]["groups"][0]["items"]
+        if row["key"] == key
+    )
 
 
 async def test_hk_overlays_live_during_its_own_session():
@@ -304,22 +324,25 @@ async def test_quote_without_f124_is_taken_as_live_during_session():
 
 
 async def test_route_returns_source_and_as_of_for_overseas_groups():
-    live = _Live([_quote("100.HSI")])
-    app = FastAPI()
-    app.include_router(routes.router)
-    app.state.marketdata = SimpleNamespace(
-        get_quote=object(),
-        list_indexes=_usecase(_overseas_rows("hk", FRIDAY), live),
-    )
+    """路由不传 `now`：港股盘中走用例的 clock，标 live 并回报价 as_of。"""
+    live = _Live([_quote("100.HSI", as_of=MONDAY_1030)])
+    app = _route_app(_usecase(_overseas_rows("hk", FRIDAY), live, clock=lambda: MONDAY_1030))
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/api/v1/market/indexes", params={"group": "hk"})
+    item = await _route_item(app)
 
-    assert response.status_code == 200
-    item = next(
-        row
-        for row in response.json()["data"]["fact"]["groups"][0]["items"]
-        if row["key"] == "100.HSI"
-    )
     assert item["source"] == "live"
-    assert item["as_of"] == MONDAY_1100.isoformat()
+    assert item["as_of"] == MONDAY_1030.isoformat()
+    assert "100.HSI" in live.called
+
+
+async def test_route_keeps_daily_bar_after_hk_close():
+    """港股收盘后同一条路由：会话关着，不碰上游，source 必须是 db。"""
+    live = _Live([_quote("100.HSI", as_of=MONDAY_1800)])
+    app = _route_app(_usecase(_overseas_rows("hk", FRIDAY), live, clock=lambda: MONDAY_1800))
+
+    item = await _route_item(app)
+
+    assert live.calls == []
+    assert item["source"] == "db"
+    assert item["trade_date"] == FRIDAY
+    assert item["final"] is True
