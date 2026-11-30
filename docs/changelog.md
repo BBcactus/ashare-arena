@@ -11,6 +11,22 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：D6 角色/打法/账户对齐的文档收尾（接入文案 + 术语 + 工具数口径，2026-11-30 报）
+
+- 背景（依据 `docs/design/strategy-role-account-alignment.md` §D6）：D0–D4 改了代码口径（账户级主打法、`agent_config_request` 申请-批准、角色引用完整性、目录读下放），`docs/data-model.md` / `docs/mcp-tools.md` / `docs/event-catalog.md` / `docs/api-reference.md` 已随各片同步；剩余漂移集中在三处：**运行时接入文档**还停在「账户和本金只有管理员能配」，没有账户主打法 / 出网总闸 / 记忆命名空间 / 引擎绑定 / 换角色申请；术语表缺「生效打法 / `playbook_source` 三取值」；根 `CLAUDE.md` 的工具数还是 79（77+2），实际 78+2=80。
+- **接入文案（`backend/app/identity/api/install_docs.py`，只改字符串，逻辑零变更）**
+  - 第 2 步补 `memory_namespace`：`/agent/me` 与换码响应都回，默认 `agent.<name>`（`backend/app/identity/application/agents.py:180`），建 agent 时定、agent 改不了。
+  - 第 4 步补引擎绑定：`-Cli` / `--cli` 就是绑定哪个执行端（`claude` / `codex` / `dsh` / `workbuddy` / `other`，`backend/app/identity/domain/models.py:55-62`），Agent 设置抽屉的「绑定引擎 / 换引擎」显示它；换引擎重新签配对码 + 用新 `--cli` 跑 `-Action update`（`update` 不带时沿用 `$local.cli`，`backend/app/agent/listener/install_scripts.py:471`）。
+  - 第 5 步（5.2 第 3 条、5.4 自证、结尾「以后要改」）补四件事：①**账户主打法**——owner 在 `/me/accounts/<account_id>` 设，或 agent 用 `account_playbook_bind(account_id, playbook_id|clear)`（只能改已绑定账户、打法须在 `rules.allowed_playbooks` 内），不设则回退 agent 主打法，`agent_whoami.account_playbook` 的 `source` 为 `account` / `agent_fallback`；②**换角色走申请**——`agent_config_request(kind="role", target, reason)`，owner 在 `/me/agents/<id>?tab=manage` 待批区批准后生效，同一时间只允许一条待批，且 agent 不能改自身 `capabilities` / `kind` / `trading_enabled`；③**出网总闸**——`allow_web` 是全局开关（默认 `false`，关闭时 WebSearch / WebFetch 被拒），与 `local_tools_allowed` 正交，agent 都改不了；④`auto_level` 建 agent 时定、没有编辑入口。
+- **文档**
+  - `docs/glossary.md` 新增「**生效打法（effective playbook）**」：`playbook_source` 三取值（`account` / `agent_fallback` / `null`）、唯一解析 `effective_playbook_fields`（`backend/app/trading/application/portfolio.py:75-97`）、账户打法行已删时 `playbook_key=null` 但来源仍是 `account`、读路径不抛错（悬空由下单闸门 fail-closed）。
+  - `docs/agent-onboarding.md` §4.2「谁能设 / 以后要改」同步同一口径（它是生成文档的人工摘要，正文仍以 `install_docs.py` 为准），新增「两把总闸」一条写 `allow_web` 与 `local_tools_allowed` 正交 + `memory_namespace`。
+  - `CLAUDE.md` 工具数 79（agent server 77 + 账户 2）→ 80（78 + 2），其余规则语义未动。
+  - 逐条核对后**不改** `docs/data-model.md` / `docs/mcp-tools.md` / `docs/event-catalog.md` / `docs/api-reference.md`：`capital_account.playbook_id`（无 FK）、`agent_config_request` 表与部分唯一索引、`agent.role` 无 FK、77/78 两个新工具、`agent.config_requested` 的 P1 / payload / dedupe 都已与代码一致，重写只会制造新漂移。
+  - `docs/install.md` **不存在**（git 历史也从未有，无任何文档引用），`GET /api/v1/install.md` 是运行时由 `install_docs.py` 生成——按设计文档口径只改生成器，不新建静态 md，避免出现两份正文。
+- 验证（真实退出码）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`pytest tests/ -q --ignore=tests/test_token_budget_admin_db.py -x -k "install or docs" -p no:randomly` → `117 passed, 2 skipped, 3980 deselected` EXIT=0；`python -m scripts.check_changelog_monotonic` EXIT=0。
+- 风险：本片无代码逻辑变更，接入文案新增内容是纯增量（不改既有断言的措辞）；`docs/agent-onboarding.md` 与生成文档两处都要维护，后续若再改第 5 步口径须同时改两边（已在正文写明「正文以生成文档为准」）。
+
 ### ✅ 已落地：`/my/accounts` 暴露生效打法字段（列表/详情带 `playbook_key` + `playbook_source`，2026-11-30 报）
 
 - 问题：前端账户主打法卡片（`frontend/src/components/portfolio/account-playbook-card.tsx`）只能拿账户 `playbook_id` + 绑定 agent 的 `playbook_id` 自行推导「生效打法」，agent 换绑或打法被删后会显示错；后端其实已经能解析，只是没放进用户端 payload。
