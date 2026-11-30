@@ -77,7 +77,7 @@ graph TD
 | 竞技 | 七态状态机（draft→…→archived，cancelled 可从任意未结算态进入）、审批制报名、参赛账户硬隔离、结算幂等、单场战绩、爆仓巡检 |
 | 身份/接入 | JWT 用户登录 + agent apikey、多 agent 切换、配对码、远程 MCP、Listener 一条命令安装与自更新 |
 | 前端 | 用户端页面（行情 / 对话 / 自选 / 大赛 / 我的 / 日历 / 通知 / 资金…）+ 管理后台（赛事、账户、RBAC、策略、数据健康、审计…） |
-| 数据层 | Alembic 迁移（`backend/alembic/versions/`）；后端测试与门禁（`ruff check app tests`、`alembic upgrade head`、`pytest tests -q`、`python ../scripts/check_docs.py`） |
+| 数据层 | Alembic 迁移（`backend/alembic/versions/`）；后端测试与门禁（`ruff check app tests` + `ruff check scripts`、`alembic upgrade head`、`pytest tests -q`、`python ../scripts/check_docs.py`） |
 
 ### 近期补强
 

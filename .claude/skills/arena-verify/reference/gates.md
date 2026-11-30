@@ -51,6 +51,7 @@ npm run build     # tsc -b && vite build
 ```bash
 cd backend
 D:/projects/ashare-arena/backend/.venv/Scripts/python.exe -m ruff check app tests
+D:/projects/ashare-arena/backend/.venv/Scripts/python.exe -m ruff check scripts   # CI 不覆盖，本地验收也要 0
 D:/projects/ashare-arena/backend/.venv/Scripts/python.exe -m pytest tests -q -rs
 D:/projects/ashare-arena/backend/.venv/Scripts/python.exe -m alembic heads
 D:/projects/ashare-arena/backend/.venv/Scripts/python.exe ../scripts/check_docs.py

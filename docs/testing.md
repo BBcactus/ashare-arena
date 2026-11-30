@@ -112,12 +112,16 @@ backend/tests/
 ## 六点五、静态检查
 
 ```bash
-cd backend && .venv/Scripts/python.exe -m ruff check app tests   # CI 跑的（风格/未用导入）
-cd backend && .venv/Scripts/python.exe -m ruff check scripts     # 本地建议再跑一遍（CI 不覆盖）
+cd backend && .venv/Scripts/python.exe -m ruff check app tests   # 必须 0（CI 跑这条，见 ci.yml）
+cd backend && .venv/Scripts/python.exe -m ruff check scripts     # 也必须 0（CI 不覆盖，本地验收补跑）
 cd backend && .venv/Scripts/python.exe -m mypy app/trading/application   # 类型（存量债见下，按改过的文件跑）
 cd frontend && npm run typecheck                                  # 前端类型
 cd frontend && npm test                                           # 前端纯逻辑单测（node:test）
 ```
+
+- **ruff 是两条命令，不是一条**：`ruff check app tests` 是 CI 门禁（必须 0）；`ruff check scripts`
+  是本地验收补跑的一条（CI 不覆盖），存量 3 条已于 2026-11-29 修完，现在同样必须 0。
+  不要把两条合并成 `ruff check app scripts tests` 当成 CI 口径——`ci.yml` 里只有 `ruff check app tests`。
 
 - **前端单测**用 Node 内置 `node:test`（不引 vitest/jest）：Node 24 能直接跑 `.ts`（类型擦除），
   所以测试文件里只能写纯逻辑——不碰 JSX、不碰 React 组件。放 `src/lib/*.test.ts`，`npm test`
@@ -128,6 +132,16 @@ cd frontend && npm test                                           # 前端纯逻
 
 - `mypy` 配置在 `backend/pyproject.toml`（`explicit_package_bases = true`，否则 `app.x` 和 `x` 会被
   当成两个模块报 "Source file found twice"）。
+- **复现前提：mypy 必须能解析项目依赖**。下面的数字只有在指向项目 `backend/.venv` 时才成立
+  （直接用它跑，或让 `--python-executable` 指向它）。裸 venv 解析不到 `app` 的第三方依赖，
+  缺失 import 退化成 `Any`，会少报一截——同一提交 `499571b` 实测裸 venv **379 errors / 88 files**，
+  指向项目 venv **459 errors / 102 files**。可复制示例：
+  ```bash
+  # 直接用主 checkout 的项目 venv（推荐，worktree 里没有自己的 .venv）
+  cd backend && D:/projects/ashare-arena/backend/.venv/Scripts/python.exe -m mypy app
+  # 已经用别的解释器跑 mypy：把解析依赖的解释器指回项目 venv
+  cd backend && <你的python> -m mypy --python-executable D:/projects/ashare-arena/backend/.venv/Scripts/python.exe app
+  ```
 - **存量代码还有一批历史类型告警，属于非阻塞债**（CI 当前不跑 mypy）。引用这些数字必须带命令和版本：
   2026-11-29 在 `origin/develop@499571b`（`origin/main@0fabdd1` 同结果）用 **mypy 2.4.1 / Python 3.12.10** 实测：
 
