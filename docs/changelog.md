@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：对话流式气泡补「第 N 轮」（2026-11-30）
+
+- 背景：`eee51c9` 已给 `/chat/active-turn` 的 fact 补上 `turn_index`（1 起算，失败/超时轮也占号），但前端上一片只能显示「agent 正在处理（已跑 X）」，用户看不出这是本对话的第几轮。
+- 改法：`frontend/src/lib/chat-turn-status.ts` 新增 `turnOrdinal`——`turn_index` 为正整数时把「第 N 轮」拼进已认领状态行，轮次与耗时按「，」拼在全角括号内（「agent 正在处理（第 3 轮，已跑 12 秒）」）；静默满 60 秒的「无新输出，可能卡住」与「正在中断…」共用同一 label，同样带轮次。`turn_index` 缺失、`null`、0 / 负数 / 小数时整段退化为不带轮次，不会出现「第 undefined 轮」；时长仍走 `lib/time.ts` 的 `formatDurationSeconds`。
+- 用例：`frontend/src/lib/chat-turn-status.test.ts` 覆盖 `turn_index=1`、`7`、缺字段、非正整数四档，以及静默 60 秒与用户中断两支；`frontend/src/lib/chat-turn-status-render.test.ts` 用真实 `StreamingBubble` SSR 断言渲染出「第 7 轮」，缺字段时整段不含「第」。
+- 验证（真实退出码）：`npm ci` EXIT=0；`npm run typecheck`、`npm run lint`、`npm run lint:ui`、`npm run build`、`npm test` 均 EXIT=0（255 passed / 0 failed）；`python scripts/check_docs.py` 0 error 0 warning，EXIT=0。
+- 文档：`docs/chat-ui.md` §7「轮次序号」行补前端文案格式与「缺失/非法值退化」口径。
+
 ### ✅ 已落地：`/chat/active-turn` 补轮次序号（item 316，2026-11-30）
 
 - 背景：上一片前端改造让流式气泡按「是否命中 `/chat/active-turn` 同 batch」显示未认领 / 处理中（已跑 Xs）/ 静默 60s 可能卡住，但接口没有轮次序号，只能显示耗时，无法显示「第 N 轮」。

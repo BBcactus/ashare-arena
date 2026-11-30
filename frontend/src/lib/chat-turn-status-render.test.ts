@@ -90,6 +90,13 @@ const ACTIVE_TURN = {
   turn_index: 1,
 };
 
+/** 老后端整个字段都不返回：真删键，不是置 undefined。 */
+function withoutTurnIndex(turn: typeof ACTIVE_TURN) {
+  const copy: Record<string, unknown> = { ...turn };
+  Reflect.deleteProperty(copy, "turn_index");
+  return copy as typeof ACTIVE_TURN;
+}
+
 function renderStatus(
   activeTurn: typeof ACTIVE_TURN | null,
   lastEventAt: number,
@@ -117,14 +124,25 @@ test("StreamingBubble 组件：未认领只显示等待认领", () => {
   assert.doesNotMatch(html, /可能卡住/);
 });
 
-test("StreamingBubble 组件：已认领且事件流在动显示处理与耗时", () => {
+test("StreamingBubble 组件：已认领且事件流在动显示轮次、处理与耗时", () => {
   const html = renderStatus(ACTIVE_TURN, NOW - 1_000, "已投递，等待 agent 认领");
-  assert.match(html, /agent 正在处理（已跑 30 秒）/);
+  assert.match(html, /agent 正在处理（第 1 轮，已跑 30 秒）/);
   assert.doesNotMatch(html, /等待 agent 认领|可能卡住/);
 });
 
-test("StreamingBubble 组件：已认领且静默满 60 秒才显示可能卡住", () => {
-  const html = renderStatus(ACTIVE_TURN, NOW - 60_000);
+test("StreamingBubble 组件：轮次随服务端 turn_index 变化（第 7 轮）", () => {
+  const html = renderStatus({ ...ACTIVE_TURN, turn_index: 7 }, NOW - 1_000);
+  assert.match(html, /第 7 轮/);
+});
+
+test("StreamingBubble 组件：缺 turn_index 时不渲染任何轮次文案", () => {
+  const html = renderStatus(withoutTurnIndex(ACTIVE_TURN), NOW - 1_000);
   assert.match(html, /agent 正在处理（已跑 30 秒）/);
+  assert.doesNotMatch(html, /第/);
+});
+
+test("StreamingBubble 组件：已认领且静默满 60 秒才显示可能卡住（同样带轮次）", () => {
+  const html = renderStatus(ACTIVE_TURN, NOW - 60_000);
+  assert.match(html, /agent 正在处理（第 1 轮，已跑 30 秒）/);
   assert.match(html, /无新输出，可能卡住/);
 });
