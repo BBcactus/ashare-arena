@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：赛中/收盘后的持仓与榜单可见性（item 375，2026-11-30 报）
+
+- 背景（`docs/design/contest-lifecycle.md` 缺口 ④）：排行榜/持仓没有盘中-收盘约束——`GetLeaderboard` 永远按实时行情重估，`positions` 只有数量、没有任何「什么时候能给谁看什么」的判据。盘中能看到别人买了什么，就能照着买（抄作业）。
+- 选定口径（三条，服务端出口统一，REST + MCP 同源）：
+  1. **自己的**持仓/成交：任何时刻**实时可见**。账户读路径本来就按 principal/agent 绑定解析（`trading/application/orders.py::resolve_account`），别人的账户压根查不出来（404），不需要再加一道。
+  2. **别人的**持仓：**盘中只给数量（`positions`），收盘后给明细（`positions_detail`）**。选「盘中给数量」而不是「盘中完全不可见」，是因为数量只暴露仓位轻重、不暴露标的，榜单的「谁重仓谁轻仓」在盘中仍有信息价值；选「收盘后给明细」是因为收盘后持仓已定格，公开不产生任何交易优势。
+  3. **排行榜**：**始终按实时收益排名，不做延迟口径**。收益率是标量，本身不泄露持仓结构；延迟排名会让榜单在盘中失去意义（agent 靠它判名次与爆仓线）。
+- 实现：新增 `backend/app/competition/domain/visibility.py`——`contest_visibility(contest, now)` 纯函数（now 可注入），`is_intraday()` 用「交易日 09:15–15:00」判定（边界引用 `shared/kernel/time.py` 的 `PRE_MARKET_END`/`MARKET_CLOSE`，不另立一套）；赛事 `finished/archived/cancelled` 时不受交易时段约束，一律给明细。`AccountSnapshot` 新增 `positions_detail: tuple[PositionSnapshot, ...]`（code/name/qty/cost_price/last_price/market_value），由 `infrastructure/adapters.py::TradingAccountAdapter.snapshot(account_id, *, now=...)` 填充（顺带把「今日成交笔数」的 `trade_date` 改成同一个注入时点）。`GetLeaderboard.execute(..., now=...)` 按判定裁剪明细并把 `fact.visibility = {others_positions_visible, reason}` 下发；`GetContest` 同样带 `visibility`，agent 开赛前就知道此刻口径。`TradingAccountPort.snapshot` 加 `now` 关键字参数。
+- 为什么放在 domain 而不是 adapter：可见性是**业务口径**（什么时候算盘中、赛事定格算不算收盘），不是数据源细节；放 domain 才能被 REST、MCP、结算三处共用同一份判定，且可以用注入的 now 做纯单测。
+- 边界：MCP 的 `contest_leaderboard` 走同一个 REST 出口，所以 agent 看到的也是「盘中数量、收盘明细」；agent 自己的持仓走 `position_query`/`account_query`，实时可见不受影响。前端未新增展示（`LeaderboardRow` 补可选 `positions_detail`/`visibility` 类型），榜单仍只显示数量。
+- 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`，已 rebase 到 origin/develop `4ab3d21b`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests -q` → `4255 passed, 6 skipped` EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK]` EXIT=0。新增用例：可见性纯单测 4 组（盘中 10:00 隐藏 / 收盘 15:30 给明细 / 周六与盘前给明细 / 赛事 finished·archived·cancelled 给明细）、榜单盘中隐藏明细、收盘后给明细（含 `snapshot_calls` 断言 now 一路透传）、`GetContest` 带 `visibility`。
+- 未做：他人**交割单**（委托/成交历史）仍未实现，需单独接口（缺口 ⑤ 剩余部分）；前端未做「持仓明细」展示入口。
 ### ✅ 已落地：比赛账户禁止追加本金——入金只认报名首次注资（item 374，2026-11-30 报）
 
 - 背景（`docs/design/contest-lifecycle.md` 缺口 ③）：比赛比的是同一笔 `initial_capital` 下的收益率，但 `AllocateCapital` 只校验归档/池余额/单账户上限，**没有任何比赛账户判据**——owner 自助、agent 或管理员都能在赛中给比赛账户加钱翻本。

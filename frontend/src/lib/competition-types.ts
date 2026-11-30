@@ -105,6 +105,25 @@ export interface ContestEntry {
   reason: string;
 }
 
+/** 别人的一条持仓（item 375：仅收盘后可见，盘中 `positions_detail` 为 null）。 */
+export interface LeaderboardPosition {
+  code: string;
+  name: string | null;
+  qty: number;
+  cost_price: string;
+  last_price: string;
+  market_value: string;
+}
+
+/**
+ * 可见性口径（服务端算好，前端不自己推）：
+ * 盘中 `others_positions_visible=false`，别人的持仓只给数量；收盘后给明细。
+ */
+export interface ContestVisibility {
+  others_positions_visible: boolean;
+  reason: string;
+}
+
 export interface LeaderboardRow {
   rank: number;
   agent_id: AgentId;
@@ -116,7 +135,8 @@ export interface LeaderboardRow {
   cash?: string;
   market_value?: string;
   return_pct: string | null;
-  positions?: number;
+  positions?: number | null;
+  positions_detail?: LeaderboardPosition[] | null;
   trades_today?: number;
   bust: boolean;
   prize: string;
@@ -127,6 +147,7 @@ export interface LeaderboardFact {
   items: LeaderboardRow[];
   count: number;
   updated_at: string;
+  visibility: ContestVisibility;
   gaps: string[];
 }
 

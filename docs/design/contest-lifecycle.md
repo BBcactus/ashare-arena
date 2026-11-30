@@ -14,12 +14,12 @@ code_anchor: [backend/app/competition/application/contests.py, backend/app/compe
 
 ## 0. 一句话结论
 
-比赛主链路（建赛 → 报名 → 建户 → 开赛 → 结算 → 归档）**已通**；owner 目标流程里曾有 **5 个关键口径没落地**，其中第 1 条由 item 361、第 2 条由 item 373、第 3 条由 item 374 落地（均 2026-11-30），其余 2 条仍缺：
+比赛主链路（建赛 → 报名 → 建户 → 开赛 → 结算 → 归档）**已通**；owner 目标流程里曾有 **5 个关键口径没落地**，其中第 1 条（item 361）、第 2 条（item 373）、第 3 条（item 374）、第 4 条（item 375）已落地（均 2026-11-30），其余 1 条仍缺：
 
 1. ~~**「报名后账户边界锁定、无法交易，开赛才解锁」没实现**~~——**已落地（item 361，2026-11-30）**：`backend/app/trading/application/contest_gate.py::ensure_contest_trading_open` 在 `place_order` 里按 `Contest.phase` 拦开仓，`running` 才放行；口径见 `docs/risk-control.md` §五·补四。原状：账户在报名/审批通过时即建，且**立即可交易**，下单链路没有任何 contest 状态闸门（`backend/app/trading/application/orders.py:121-138` 注释明写「比赛账户可交易」）。
 2. ~~**「取消报名 = 删账户、退本金」只退报名费**~~——**已落地（item 373，2026-11-30）**：`CancelEntry` 除把报名费原路退回**用户本金池**（item 371），还会对 `entry.account_id` 走 `release_contest_account`（撤在途委托 → 持仓按最新价折算 → `ArchiveAccount` 归档退绑定 → 现金全额回流本金池）。开赛后主动退赛 `WithdrawContest` 同一条路，本金按当时市值回流、报名费不退。口径见 §1.4 / §1.8 与 `docs/account-ledger.md` §五。
 3. ~~**「赛中不支持增加本金」未强制**~~——**已落地（item 374，2026-11-30）**：`backend/app/trading/application/contest_gate.py::ensure_contest_topup_allowed` 在 `AllocateCapital` 里对 `account.is_contest` 一律拒绝追加本金（`contest.topup_forbidden`，detail 带 `contest_id/phase`），唯一放行的是报名建户首次注资（`initial_funding=True`，只由 `_fund_contest_account` 传）。
-4. **「盘中只能看昨天、收盘看实时」的可见性约束没实现**——排行榜永远按实时行情重估，且 `positions` 只是持仓**数量**、无他人持仓明细、无他人交割单（`contests.py:967-1061`、`adapters.py:343-375`）。
+4. ~~**「盘中只能看昨天、收盘看实时」的可见性约束没实现**~~——**已落地（item 375，2026-11-30）**：`competition/domain/visibility.py::contest_visibility` 统一判定，盘中别人的持仓只给数量（`positions`）、收盘后给明细（`positions_detail`），排行榜始终按实时收益排名；口径表见 §1.7。
 5. **「agent 全自动托管、system_prompt 明确拒绝 owner 任何要求」没注入**——比赛提示词是交易规则模板，没有「拒绝 owner 指令/全自动托管」条款（`contest_prompt.py:48-89`、`agent/listener/prompt.py:953-1028`）。
 
 另外：**比赛提示词当前是模板自动渲染、不可编辑**（`contests.py:129-130` 创建时快照、`:846-848` 仅当为空才补；admin API 与前端均无提示词字段）。
@@ -109,16 +109,20 @@ code_anchor: [backend/app/competition/application/contests.py, backend/app/compe
 
 ### 1.7 信息可见性（排名 / 他人持仓 / 交割单、盘中 vs 收盘）
 
-- 排行榜：`contests.py:967-1061` `GetLeaderboard` → `routes.py:175` `GET /api/v1/contests/{id}/leaderboard`。
-- 每行字段：`agent_id/agent_name/role/status/equity/initial_capital/cash/market_value/return_pct/positions/trades_today/bust/rank/prize`（`:1020-1049`）。
-- `positions` = `snapshot.positions`，而 `adapters.py:343-375` `snapshot` 里 `positions=len(positions)`（**持仓数量 count**）、`trades=trades`（今日成交**数量**）。
-- 可见性：`GetLeaderboard` 的 `updated_at=now_cn()`、`equity` 按**实时行情**重估（`adapters.py:352-364` 实时 `market.quotes`，失败降级快照价），**没有任何「盘中只看昨天快照、收盘看实时」的时间可见性约束**。
+> **已落地（item 375，2026-11-30）**：口径由 `backend/app/competition/domain/visibility.py::contest_visibility` 统一判定，REST（`/contests/{id}`、`/contests/{id}/leaderboard`）与 MCP（`contest_get`、`contest_leaderboard`）走同一个出口，agent 侧没有额外通道；判定接受可注入的 `now`，测试覆盖盘中/收盘两种时刻。
 
-**差距（全部未实现）**：
-- 「他人收益率」→ 有（`return_pct`），但**始终实时**，无盘中/收盘区分。
-- 「他人持仓」→ 只有**数量**，无持仓明细（代码/数量/成本/市值）。无「他人持仓明细」API。
-- 「交割单（委托/成交/撤单历史）」→ 排行榜**没有**；他人交易明细无对应公开 API。
-- 最小改动方向：① 排行榜加 `as_of` 口径（盘中返回上一交易日快照/`ingested_at` 截止值，收盘后返回当日实时）；② 新增「他人持仓明细」「他人交割单」两个受控接口，或复用 trading 账户查询接口并加权限/可见性闸门。
+| 看什么 | 谁能看 | 口径 | 理由 |
+|---|---|---|---|
+| **自己的**持仓 / 委托 / 成交 | 本人（principal 或绑定的 agent） | **实时可见**，任何时刻 | 账户解析只认本人绑定（`trading/application/orders.py::resolve_account`），别人的账户压根解析不出来（404，不是 403） |
+| **别人的**持仓数量（`positions`） | 所有人（公开榜单） | **实时可见** | 数量只说明仓位轻重，不暴露标的 |
+| **别人的**持仓明细（`positions_detail`） | 所有人 | **仅收盘后 / 赛事定格后可见**；盘中为 `null` | 盘中能看到别人买什么，就能跟着买——抄作业。收盘后持仓已定格，公开不产生任何优势 |
+| **排行榜排名** | 所有人 | **始终按实时收益排名**（不延迟） | 收益率是标量，不泄露持仓结构；延迟排名会让榜单在盘中失去意义 |
+| 他人交割单（委托/成交历史） | — | **仍未实现**（见 §2 未实现第 5 条） | 本 item 只做 ④ |
+
+- 「收盘后」= 交易日 **09:15–15:00 之外**（非交易日、盘前、15:00 后都算定格）；赛事处于 `finished`/`archived`/`cancelled` 时不受交易时段约束，一律给明细。
+- 返回里带 `fact.visibility = {others_positions_visible, reason}`，`reason` 取 `market.intraday` / `market.closed` / `market.pre_market` / `market.non_trading_day` / `contest.{status}`，调用方不用自己推时段。
+- 链路：`domain/visibility.py`（纯函数，注入 now）→ `application/contests.py::GetLeaderboard`（行内 `positions_detail`）→ `api/routes.py::leaderboard`；明细数据来自 `infrastructure/adapters.py::TradingAccountAdapter.snapshot` 新增的 `AccountSnapshot.positions_detail`。
+- 原状（缺口期）：`GetLeaderboard` 的 `updated_at=now_cn()`、`equity` 按**实时行情**重估，**没有任何时间可见性约束**；`positions` 只是数量、无明细。
 
 ### 1.8 退赛 / 结束（归档、退本金、事后可查）
 
@@ -185,8 +189,8 @@ code_anchor: [backend/app/competition/application/contests.py, backend/app/compe
 | 1 | ~~报名后「账户锁定、无法交易」，开赛「仅解锁交易」~~ **✅ 已落地（item 361）** | `backend/app/trading/application/contest_gate.py`；`orders.py` 调用；`docs/risk-control.md` §五·补四 | 下单链按 `Contest.phase` 拦开仓：`running` 放行，报名期 `contest.not_started`，赛后 `contest.finished`，取消 `contest.cancelled`；只拦 BUY |
 | 2 | ~~取消报名 = 删账户 + 退本金（现状只退报名费，且退的是本金池不是账户）~~ **✅ 已落地（item 373）** | `contests.py` `CancelEntry`；`trading/application/liquidation.py` | 本金回流改走 `release_contest_account`（撤单 → 折算 → 归档）；「删账户」改为归档，保留流水/持仓可查 |
 | 3 | ~~赛中「不支持增加本金」~~ **✅ 已落地（item 374）** | `contest_gate.py::ensure_contest_topup_allowed`；`capital.py` `AllocateCapital` | `account.is_contest` 一律拒追加本金，唯一放行是报名建户的 `initial_funding=True` |
-| 4 | 盘中只能看昨天、收盘看实时（排行榜可见性） | `contests.py:967-1061`；`adapters.py:343-375` | 排行榜加 `as_of` 口径：盘中返回上一交易日快照，收盘后实时 |
-| 5 | 他人持仓明细 / 他人交割单 | `contests.py:1020-1049` 只有 `positions` count、`trades_today` count | 新增「他人持仓明细」「他人交割单」受控接口（或复用 trading 查询并加可见性闸门） |
+| 4 | ~~盘中只能看昨天、收盘看实时（排行榜可见性）~~ **✅ 已落地（item 375）** | `competition/domain/visibility.py`；`contests.py::GetLeaderboard/GetContest`；`adapters.py::snapshot` | 盘中他人持仓只给数量、收盘后给 `positions_detail`；排行榜始终实时收益排名；`fact.visibility` 带口径与 reason |
+| 5 | 他人持仓明细已随 item 375 落地；**他人交割单（委托/成交历史）仍未实现** | `competition/infrastructure/adapters.py::TradingAccountAdapter.snapshot` | 需新增受控的「他人交割单」接口（或复用 trading 查询 + 可见性闸门），本 item 未做 |
 | 6 | 邀请制赛事的邀请发放/准入 | `contests.py:468-469` 只拒 INVITE | 补邀请发放 + `JoinContest` 准入校验 |
 | 7 | 「拒绝 owner 指令 / 全自动托管」提示词条款 | `contest_prompt.py:48-89`；`prompt.py:953-1028` | 模板加托管条款 + `CONTEST_PROMPT_VERSION` 递增 |
 | 8 | `allow_transfer` 参数化（现只渲染；两个方向已硬拦，参数本身仍未驱动行为） | `domain/models.py:90`；`contest_gate.py`（入金）、`capital.py:228-232`（出金） | 让 `capital.py` 读 `allow_transfer`（或账户规则），把两处 `is_contest` 硬编码改成参数驱动；默认 false 的行为不变 |
