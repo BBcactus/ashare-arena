@@ -233,7 +233,7 @@ code_anchor: [backend/app]
 - 返回 `{principal_id, transfer_id, kind:"deposit", amount, duplicate, note, created_at, total_capital,
   available_capital, allocated_capital, pool_balance_after, limits{...}}`。
 
-> 下单/持仓接口（`/portfolio/{account,position,order,trade,ledger}`）都加可选 `account_id`：不传走默认绑定（agent 上下文）或 principal 最新账户；传了就必须是本人可访问的账户。
+> 下单/持仓接口（`/portfolio/{account,position,order,trade,ledger}`）都加可选 `account_id`：不传走**个人**默认账户（agent 上下文，item 376 起比赛账户不再兜底）或 principal 最新账户；传了就必须是本人可访问的账户。
 
 ### 行情（marketdata，前端「行情」栏）
 
@@ -458,9 +458,11 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 ### 持仓/交易（trading，前端「我的→持仓」）
 
 账户按**请求身份**解析：带 agent 身份时只认绑定（`agent_account_binding`，未撤销）；
-不传 `account_id` 命中**默认户**——**个人户优先**（最早绑定的 `source='personal'`），
-没有个人户才退到第一条绑定（比赛户），见 `backend/app/trading/application/orders.py`
-的 `_default_binding_account`。传了没绑过的账户 → 404 `account.not_found`。
+不传 `account_id` 命中**个人默认账户**——显式 `is_default` 的个人账户，否则最早绑定的
+个人账户（`contest_id IS NULL`），见 `backend/app/trading/application/orders.py`
+的 `_default_binding_account`。**比赛账户永不作为隐式兜底**（item 376）：只绑了比赛账户时
+不传 `account_id` 返回 422 `account.required`（`detail.account_ids` 给出可选账户），
+必须显式指定。传了没绑过的账户 → 404 `account.not_found`。
 命令行脚本不带身份仍用 `dev_principal_id`。
 
 > **`account_id` 只能查「该 agent 绑定着的」账户**：这四个接口是 agent 通道，后端用
@@ -472,14 +474,14 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/portfolio/accounts` | **账户维度列表**（item 159）：只列自己绑的未撤销账户，每项 `account_id/name/source/contest_id/cash/equity/position_count/is_default/rules/playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null）；没绑过返回 404 `account.not_bound` |
+| GET | `/portfolio/accounts` | **账户维度列表**（item 159）：只列自己绑的未撤销账户，每项 `account_id/name/source/contest_id/cash/equity/position_count/is_default/rules/playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null）；`is_default` 只可能标在个人账户上，只有比赛户时全为 `false`（item 376）；没绑过返回 404 `account.not_bound` |
 | GET | `/portfolio/account?account_id=` | 资金三态（cash/frozen/available/withdrawable/equity），回显 `account_id/account_name/source` + 账户生效打法 `playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null） |
 | PUT | `/agent/accounts/{account_id}/playbook` | **agent 通道**设/清账户主打法（MCP `account_playbook_bind`）：body 同 owner 口；只能改**自己 active 绑定的账户**（否则 404 `account.not_found`），且打法必须在该账户白名单内；返回与 owner 口一致 |
 | GET | `/portfolio/position?account_id=` | 持仓列表，fact 带 `account_id/account_name/source/contest_id` |
 | GET | `/portfolio/order?status=&date=&account_id=` | 当日委托，同上回显 |
 | GET | `/portfolio/trade?date=&account_id=` | 当日成交，同上回显 |
 | GET | `/portfolio/order/{id}?account_id=` | 单笔委托（`account_id` 与委托账户不一致 → 404 `order.not_found`） |
-| POST | `/order` | 下单（body 可选 `account_id`；走风控前置：角色闸门 → 比赛账户闸门 → kill_switch → 时段/auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → 账户规则（板块/打法，只拦 BUY）→ mandate，返回已入队） |
+| POST | `/order` | 下单（body 可选 `account_id`：不传只兜底到个人默认账户，比赛账户必须显式传，否则 422 `account.required`；走风控前置：角色闸门 → 比赛账户闸门 → kill_switch → 时段/auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → 账户规则（板块/打法，只拦 BUY）→ mandate，返回已入队） |
 | POST | `/order/{id}/cancel` | 撤单（异步受理；body 可选 `account_id`，与委托账户不一致 → 404 `order.not_found`） |
 | GET | `/risk/breakers?status=active\|cleared\|all&limit=` | 熔断列表（默认只看生效中的） |
 | GET | `/risk/kill-switch` | 全局紧急停止状态（`enabled/by/reason/since`，前端横幅用） |
@@ -503,6 +505,8 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | `contest.not_started` | platform | 比赛账户所属比赛未开赛（`applying`/`published`/`draft`），报名期锁定开仓；`detail` 给 `contest_id/contest/status/phase/start_date` |
 | `contest.finished` / `contest.cancelled` | platform | 比赛已进入 `settling`/`finished`/`archived` 或已取消，账户不再放行开仓；平仓与撤单不受限 |
 | `contest.not_found` | platform | 账户挂着 `contest_id` 但比赛行不存在（数据不一致），fail-closed 拒单 |
+| `account.required` | platform | 不传 `account_id` 且该 agent 没有个人默认账户（只绑了比赛户）。比赛账户永不自动兜底；`detail.account_ids` 给出绑定账户，显式传 id 重试（item 376） |
+| `account.contest_not_default` | platform | 试图把比赛账户设成默认（绑定时 `is_default=true` 或 `PUT /agent/accounts/{id}/default`），账户绑定层就拒，不等下单（item 376） |
 | `risk.breaker.kill_switch` | platform | 全局紧急停止中，一切新委托暂停（503，撤单不受影响） |
 
 ### 大赛（competition，前端「大赛」栏）

@@ -74,9 +74,9 @@ code_anchor: [backend/app/competition/application/contests.py, backend/app/compe
 
 - **何时建**：报名时（open）或审批通过时（approval），不是独立的「预划分」步骤。
   - `contests.py:440-516` `_fund_contest_account`：`user_principal` → `ensure_pool_funds(initial_capital + fee)` → `ensure_account(..., contest_id=...)` → `allocate_capital(initial_capital)` → `charge_pool_fee(fee)`（item 371，报名费从池子扣、不进账户）。
-  - `backend/app/competition/infrastructure/adapters.py:86-152` `ensure_account`：建户 `source="contest"`、`contest_id=contest_id`、`owner_agent_id=agent_id`、`rules=build_account_rules(rules_spec)`（赛制四档转账户规则快照）、`withdrawable_cash=0`；并 `_ensure_binding(..., make_default=True)` 把比赛账户设为该 agent 默认绑定。
+  - `backend/app/competition/infrastructure/adapters.py:86-152` `ensure_account`：建户 `source="contest"`、`contest_id=contest_id`、`owner_agent_id=agent_id`、`rules=build_account_rules(rules_spec)`（赛制四档转账户规则快照）、`withdrawable_cash=0`；`_ensure_binding(...)` **不设默认**（item 376 前是 `make_default=True`）——报名绑定 `is_default=false`，比赛账户永不成为隐式兜底；下单/查持仓操作比赛户必须显式传 `account_id`，把比赛户设默认会被账户绑定层直接拒（`account.contest_not_default`）。
 - **锁定手段（能否交易的真实闸门）**：**已补上（item 361）**——`ensure_contest_trading_open` 在 `place_order` 里对 `account.is_contest` 且 `phase != running` 拒开仓（`contest.not_started` / `contest.finished` / `contest.cancelled`），平仓与撤单放行。以下是缺口期的原状：
-  - 下单链路 `backend/app/trading/application/orders.py:121-138` `_default_binding_account` 注释明写「**比赛账户可交易（owner 2026-11-24 定）**」；下单校验链（`:410` 可用资金、`:450` `check_account_rules`、`:466` 锁账户、`:495` mandate、`:498` 异常、`:549` 熔断、`:625` 冻结）**没有 contest 状态/锁定检查**。
+  - 缺口期（item 361 前）下单链路没有 contest 状态检查，`_default_binding_account` 还可能把比赛户当默认；**item 376 起**默认解析只认个人账户（比赛户不传 `account_id` 就 422 `account.required`），比赛户的「能否开仓」统一由 `ensure_contest_trading_open` 按 `Contest.phase(today)` 判定。
   - 单票/总仓/日亏约束经 `account.rules.mandate`（`backend/app/trading/domain/account_rules.py` `build_account_rules` / `check_account_rules:158-211`，只拦 BUY 的板块/打法/禁买）落实，这是「边界锁定」的**真实形态**——但锁的是**交易边界**，不是「能否交易」。
   - 真正「锁死」的只有**资金转出**：`backend/app/trading/application/capital.py:194-283` `WithdrawCapital` 里 `:228-232` `if account.is_contest: raise Conflict("比赛账户资金锁定到赛后结算，不能转出", code="capital.contest_locked")`。
 - **取消报名回收**：`contests.py:658-721` `CancelEntry` **只退报名费**（`refund_pool_fee` 把 fee 退回**用户本金池**，`capital_transfer.kind='refund'`，item 371），**不归档/删账户、不退回初始本金**。

@@ -103,9 +103,7 @@ class TradingAccountAdapter:
             if agent_id is not None and contest_id is not None:
                 existing = await repo.get_contest_account(contest_id, agent_id)
                 if existing is not None and existing.id is not None:
-                    await self._ensure_binding(
-                        repo, existing.id, agent_id, make_default=True
-                    )
+                    await self._ensure_binding(repo, existing.id, agent_id)
                     await repo.commit()
                     return existing.id
                 account = await repo.add_account(
@@ -122,9 +120,7 @@ class TradingAccountAdapter:
                         rules=build_account_rules(explicit=rules_spec),
                     )
                 )
-                await self._ensure_binding(
-                    repo, account.id, agent_id, make_default=True
-                )
+                await self._ensure_binding(repo, account.id, agent_id)
                 await repo.commit()
                 if account.id is None:  # pragma: no cover - add_account 必回填主键
                     raise RuntimeError("账户创建失败")
@@ -315,27 +311,22 @@ class TradingAccountAdapter:
         repo,
         account_id: UUID | None,
         agent_id: UUID | None,
-        *,
-        make_default: bool = False,
     ) -> None:
         """比赛账户建/取后自动授权给该 agent（没绑定就不能下单）。
 
-        `make_default=True` 时把比赛账户设为该 agent 的默认账户——否则 agent 已有
-        个人账户时，下单会解析到个人账户，比赛账户永远空仓。
+        **不设默认**（item 376）：报名是自动行为，若把比赛账户设为默认，agent 没打算
+        换户的下单/查询就会落到比赛户，甚至落到刚报名的另一场。默认位只留给个人账户；
+        要操作比赛账户必须显式传 `account_id`（赛期内的开仓闸门见 `contest_gate`）。
         """
         if agent_id is None or account_id is None:
             return
         if await repo.get_binding(agent_id, account_id) is not None:
             return
-        first = not await repo.list_bindings_by_agent(agent_id)
-        is_default = first or make_default
-        if make_default and not first:
-            await repo.clear_default_binding(agent_id)
         await repo.add_binding(
             AccountBinding(
                 agent_id=agent_id,
                 account_id=account_id,
-                is_default=is_default,
+                is_default=False,
                 source="contest",
                 created_by="system:contest",
             )

@@ -212,6 +212,73 @@ async def test_unbind_default_promotes_remaining() -> None:
     assert active[0].is_default is True
 
 
+def _contest_account(repo: FakeRepo, account_id: int) -> None:
+    repo.accounts[account_id] = Account(
+        id=account_id,
+        principal_id=7,
+        initial_capital=Decimal("100000.00"),
+        cash=Decimal("100000.00"),
+        # 比赛资金只在赛内流转
+        withdrawable_cash=Decimal("0.00"),
+        source="contest",
+        contest_id=5,
+    )
+
+
+@pytest.mark.asyncio
+async def test_first_binding_of_contest_account_is_not_default() -> None:
+    """item 376：首个绑定自动成默认只对个人账户生效，比赛账户永不占默认位。"""
+    repo = FakeRepo()
+    _contest_account(repo, 1)
+
+    binding, _ = await BindAccount(repo).execute(agent_id=3, account_id=1)
+
+    assert binding.is_default is False
+
+
+@pytest.mark.asyncio
+async def test_bind_rejects_explicit_default_for_contest_account() -> None:
+    repo = FakeRepo()
+    _account(repo, 1)
+    _contest_account(repo, 2)
+    await BindAccount(repo).execute(agent_id=3, account_id=1)
+
+    with pytest.raises(Conflict) as exc:
+        await BindAccount(repo).execute(agent_id=3, account_id=2, is_default=True)
+
+    assert exc.value.code == "account.contest_not_default"
+
+
+@pytest.mark.asyncio
+async def test_set_default_rejects_contest_account() -> None:
+    repo = FakeRepo()
+    _account(repo, 1)
+    _contest_account(repo, 2)
+    await BindAccount(repo).execute(agent_id=3, account_id=1)
+    await BindAccount(repo).execute(agent_id=3, account_id=2)
+
+    with pytest.raises(Conflict) as exc:
+        await SetDefaultAccount(repo).execute(agent_id=3, account_id=2)
+
+    assert exc.value.code == "account.contest_not_default"
+
+
+@pytest.mark.asyncio
+async def test_unbind_default_never_promotes_contest_account() -> None:
+    """撤掉个人默认户后，剩的比赛户不会被提升成默认（没有继任者就留空）。"""
+    repo = FakeRepo()
+    _account(repo, 1)
+    _contest_account(repo, 2)
+    await BindAccount(repo).execute(agent_id=3, account_id=1)
+    await BindAccount(repo).execute(agent_id=3, account_id=2)
+
+    _, promoted = await UnbindAccount(repo).execute(agent_id=3, account_id=1)
+
+    assert promoted is None
+    contest = repo.bindings[next(k for k, b in repo.bindings.items() if b.account_id == 2)]
+    assert contest.is_default is False
+
+
 @pytest.mark.asyncio
 async def test_unbind_unknown_binding_is_not_found() -> None:
     with pytest.raises(NotFound) as exc:

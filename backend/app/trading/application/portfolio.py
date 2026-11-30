@@ -10,10 +10,14 @@ from decimal import Decimal
 from uuid import UUID
 
 from app.core.config import Settings
-from app.shared.kernel.errors import DataUnavailable
+from app.shared.kernel.errors import DataUnavailable, NotFound
 from app.shared.kernel.result import ToolResult, ok
 from app.shared.kernel.time import now_cn
-from app.trading.application.orders import can_access_account, resolve_account
+from app.trading.application.orders import (
+    can_access_account,
+    default_account_for_agent,
+    resolve_account,
+)
 from app.trading.domain.models import Account, Order, Position, QuoteView
 from app.trading.domain.ports import MarketReadPort, TradingRepository
 
@@ -124,15 +128,23 @@ async def list_accounts(
 
     别人的账户**压根不出现**（不是 403，是查不到）；`source` 区分 personal / contest，
     比赛户带 `contest_id`。`is_default` 标出「不传 `account_id` 时命中的那个户」
-    （个人户优先，见 `orders.resolve_account`），agent 每笔委托前先看它。
+    （只可能是个人户，见 `orders.resolve_account`）；没有个人户时所有项都是
+    `is_default=false`，agent 每笔委托前先看它、并显式传 `account_id`。
     """
-    default = await resolve_account(repo, settings, principal_id, agent_id=agent_id)
     if agent_id is None:
         # 无 agent 身份（命令行/ dev 兜底）：只有一个 principal 账户，口径同 resolve_account。
+        default = await resolve_account(repo, settings, principal_id)
         accounts = [default]
     else:
+        bindings = await repo.list_bindings_by_agent(agent_id)
+        if not bindings:
+            # 空列表会被 agent 当成「没有资金」，这里明确说「没绑户」（口径同 resolve_account）。
+            raise NotFound("agent 尚未绑定任何证券账户，请先在「我的」页授权账户", code="account.not_bound")
+        # 不能用 resolve_account 求默认户：没有个人户时它会按设计报 account.required，
+        # 而列表接口恰恰要列出全部比赛户让 agent 自己选。
+        default = await default_account_for_agent(repo, agent_id)
         accounts = []
-        for binding in await repo.list_bindings_by_agent(agent_id):
+        for binding in bindings:
             account = await repo.get_account(binding.account_id)
             if account is not None:
                 accounts.append(account)
@@ -150,7 +162,7 @@ async def list_accounts(
                 "cash": str(account.cash),
                 "equity": str((account.cash + market_value).quantize(Decimal("0.01"))),
                 "position_count": len(rows),
-                "is_default": account.id == default.id,
+                "is_default": default is not None and account.id == default.id,
                 "rules": account.rules.to_payload(),
                 **(await effective_playbook_fields(repo, account, agent_id=agent_id)),
             }
@@ -159,7 +171,8 @@ async def list_accounts(
         {"items": items, "count": len(items)},
         evidence=(
             "账户为该 agent 全部未撤销绑定；equity=现金+市值（实时行情重估）；"
-            "is_default=不传 account_id 时命中的账户（个人户优先，没有个人户才退到第一条绑定）；"
+            "is_default=不传 account_id 时命中的账户（只可能是个人户；比赛户永不自动兜底，"
+            "没有个人户时全部为 false，操作哪个户都要显式传 account_id）；"
             "rules=该账户的交易规则（mandate 四档 / 可买板块 / 打法白名单 / 禁买）"
         ),
         gaps=gaps,
@@ -268,8 +281,6 @@ async def get_order(
     agent_id: UUID | None = None,
     account_id: UUID | None = None,
 ) -> ToolResult:
-    from app.shared.kernel.errors import NotFound
-
     order = await repo.get_order(order_id)
     # 别人的单一律「不存在」：不暴露「单号存在但你没权限」（防枚举）
     if order is None or not await can_access_account(

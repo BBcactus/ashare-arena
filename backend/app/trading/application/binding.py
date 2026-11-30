@@ -79,7 +79,11 @@ class BindAccountPlaybook:
 
 @dataclass(slots=True)
 class BindAccount:
-    """把账户授权给 agent（首个绑定自动成默认，重复绑定幂等）。
+    """把账户授权给 agent（首个**个人**账户自动成默认，重复绑定幂等）。
+
+    比赛账户（`source='contest'`）永不设为默认：报名会自动绑比赛户，若它占默认位，
+    不传 `account_id` 的下单/查询就会落到比赛户（item 376）。
+
 
     D3 起绑户前先校验**目标账户**的存量主打法（`_check_stored_playbook`）：
     账户打法优先、越白名单时不会静默回退，绑完就废户，所以在绑定这一刻拒绝。
@@ -103,6 +107,12 @@ class BindAccount:
             raise NotFound("账户不存在", code="account.not_found")
         if account.archived:
             raise Conflict("账户已归档，不能绑定", code="account.archived")
+        if account.is_contest and is_default:
+            raise Conflict(
+                "比赛账户不能设为默认账户；下单/查询时显式传 account_id",
+                code="account.contest_not_default",
+                detail={"account_id": str(account.id), "contest_id": account.contest_id},
+            )
         await self._check_stored_playbook(account)
 
         # 一个账户同时只能绑一个 agent：被别人占着就明确报出来（并发下还有唯一索引兜底）
@@ -124,8 +134,9 @@ class BindAccount:
             return active, False
 
         existing = await self.repo.get_binding(agent_id, account_id, active_only=False)
+        # item 376：首个绑定自动成默认只对个人账户生效；比赛账户永远不做隐式默认户。
         first = not await self.repo.list_bindings_by_agent(agent_id)
-        if first:
+        if first and not account.is_contest:
             is_default = True
 
         if existing is not None:  # 复活软撤销的绑定
@@ -217,7 +228,7 @@ class UnbindAccount:
     repo: TradingRepository
 
     async def execute(self, *, agent_id: UUID, account_id: UUID) -> tuple[AccountBinding, int | None]:
-        """撤销绑定；若撤的是默认，把剩下最新的一个提升为默认（返回它的 account_id）。"""
+        """撤销绑定；若撤的是默认，把剩下最新的**个人**账户提升为默认（返回它的 account_id）。"""
         binding = await self.repo.get_binding(agent_id, account_id)
         if binding is None:
             raise NotFound("绑定不存在", code="binding.not_found")
@@ -241,8 +252,8 @@ class UnbindAccount:
                 for b in await self.repo.list_bindings_by_agent(agent_id)
                 if b.id != binding.id
             ]
-            if rest:
-                heir = rest[0]  # 仓储按 is_default、created_at desc、id desc 排序
+            heir = await self._personal_heir(rest)
+            if heir is not None:
                 await self.repo.save_binding(
                     AccountBinding(
                         id=heir.id,
@@ -259,6 +270,16 @@ class UnbindAccount:
         await self.repo.commit()
         return revoked, promoted
 
+    async def _personal_heir(
+        self, bindings: list[AccountBinding]
+    ) -> AccountBinding | None:
+        """撤默认后的继任者只从**个人账户**里选（item 376：比赛账户不当默认户）。"""
+        for binding in bindings:
+            account = await self.repo.get_account(binding.account_id)
+            if account is not None and not account.is_contest:
+                return binding
+        return None
+
 
 @dataclass(slots=True)
 class SetDefaultAccount:
@@ -268,6 +289,13 @@ class SetDefaultAccount:
         binding = await self.repo.get_binding(agent_id, account_id)
         if binding is None:
             raise NotFound("绑定不存在", code="binding.not_found")
+        account = await self.repo.get_account(account_id)
+        if account is not None and account.is_contest:
+            raise Conflict(
+                "比赛账户不能设为默认账户；下单/查询时显式传 account_id",
+                code="account.contest_not_default",
+                detail={"account_id": str(account.id), "contest_id": account.contest_id},
+            )
         if binding.is_default:
             return binding
         switcher = BindAccount(self.repo)

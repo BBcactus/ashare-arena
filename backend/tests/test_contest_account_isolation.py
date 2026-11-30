@@ -127,9 +127,10 @@ async def test_contest_account_is_new_and_not_personal(monkeypatch) -> None:
     assert (account.contest_id, account.owner_agent_id) == (5, 2)
     assert account.withdrawable_cash == Decimal("0.00")
     assert account.cash == Decimal("100000.00")
-    # 比赛账户自动绑定并设为默认，否则下单解析会落到个人账户
+    # 比赛账户自动绑定但**不设默认**（item 376）：默认位只留给个人账户，
+    # 操作比赛户必须显式传 account_id，否则下单会悄悄落到刚报名的比赛户。
     binding = repo.bindings[-1]
-    assert (binding.account_id, binding.is_default, binding.source) == (account_id, True, "contest")
+    assert (binding.account_id, binding.is_default, binding.source) == (account_id, False, "contest")
 
 
 async def test_same_agent_and_contest_reuses_one_account(monkeypatch) -> None:
@@ -165,7 +166,8 @@ async def test_each_agent_gets_its_own_account_in_same_contest(monkeypatch) -> N
     assert first != second
 
 
-async def test_contest_binding_demotes_personal_default(monkeypatch) -> None:
+async def test_contest_binding_keeps_personal_default(monkeypatch) -> None:
+    """报名不会抢走默认位：个人户仍是默认，比赛户 is_default=False（item 376）。"""
     repo = FakeRepo()
     repo.add_personal(principal_id=1, account_id=99)
     repo.bind(agent_id=2, account_id=99, is_default=True)
@@ -177,8 +179,8 @@ async def test_contest_binding_demotes_personal_default(monkeypatch) -> None:
 
     personal = next(b for b in repo.bindings if b.account_id == 99)
     contest = next(b for b in repo.bindings if b.account_id == contest_id)
-    assert personal.is_default is False
-    assert contest.is_default is True
+    assert personal.is_default is True
+    assert contest.is_default is False
 
 
 async def test_without_contest_context_keeps_legacy_behavior(monkeypatch) -> None:

@@ -86,14 +86,18 @@ class PlaceOrderBody(BaseModel):
     qty: int = Field(..., gt=0, description="申报数量（股）")
     reason: str = Field("", max_length=500, description="下单理由（审计用）")
     idempotency_key: str | None = Field(None, max_length=80)
-    account_id: UUID | None = Field(None, description="绑定的账户 id（不传走默认绑定）")
+    account_id: UUID | None = Field(
+        None,
+        description="绑定的账户 id（多账户必须显式；不传只在有个人默认账户时兜底到它，"
+        "比赛账户永远不会被自动兜底）",
+    )
     confirmed: bool = Field(False, description="L1 半自动档的显式确认")
 
 
 class CancelOrderBody(BaseModel):
     reason: str = Field("", max_length=200)
     account_id: UUID | None = Field(
-        None, description="账户 id（多账户时显式指定；不传走默认户）"
+        None, description="账户 id（多账户时显式指定；不传走个人默认账户）"
     )
 
 
@@ -101,7 +105,7 @@ class CancelOrderBody(BaseModel):
 async def get_account(
     request: Request,
     identity: AgentIdentityDep,
-    account_id: Annotated[UUID | None, Query(description="指定账户；不传走默认绑定")] = None,
+    account_id: Annotated[UUID | None, Query(description="指定账户；不传走个人默认账户（比赛账户必须显式传）")] = None,
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -142,7 +146,7 @@ async def list_accounts(
 async def list_positions(
     request: Request,
     identity: AgentIdentityDep,
-    account_id: Annotated[UUID | None, Query(description="指定账户；不传走默认绑定")] = None,
+    account_id: Annotated[UUID | None, Query(description="指定账户；不传走个人默认账户（比赛账户必须显式传）")] = None,
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -165,7 +169,7 @@ async def list_orders(
         list[str] | None, Query(description="submitted/partial/filled/cancelled/expired")
     ] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
-    account_id: Annotated[UUID | None, Query(description="指定账户；不传走默认绑定")] = None,
+    account_id: Annotated[UUID | None, Query(description="指定账户；不传走个人默认账户（比赛账户必须显式传）")] = None,
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -186,7 +190,7 @@ async def list_trades(
     request: Request,
     identity: AgentIdentityDep,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
-    account_id: Annotated[UUID | None, Query(description="指定账户；不传走默认绑定")] = None,
+    account_id: Annotated[UUID | None, Query(description="指定账户；不传走个人默认账户（比赛账户必须显式传）")] = None,
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -206,7 +210,7 @@ async def list_ledger(
     request: Request,
     identity: AgentIdentityDep,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
-    account_id: Annotated[UUID | None, Query(description="指定账户；不传走默认绑定")] = None,
+    account_id: Annotated[UUID | None, Query(description="指定账户；不传走个人默认账户（比赛账户必须显式传）")] = None,
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
