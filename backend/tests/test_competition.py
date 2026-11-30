@@ -1374,6 +1374,7 @@ async def test_starting_contest_announces_once_per_participant() -> None:
     }
     # 参赛即订阅：不补这一条，比赛通知不会进唤醒队列；
     # 外加参赛生命周期（item 273-S2b：报名/退赛/淘汰/结算/取消要能叫醒 agent）
+    # 与赛事事件源四类（item 377：开盘/收盘/名次变化/对手调仓）
     lifecycle = {
         "contest.joined",
         "contest.entry_approved",
@@ -1382,10 +1383,16 @@ async def test_starting_contest_announces_once_per_participant() -> None:
         "contest.finished",
         "contest.cancelled",
     }
+    autonomy = {
+        "contest.session_open",
+        "contest.session_close",
+        "contest.rank_moved",
+        "contest.rival_action",
+    }
     assert set(repo.subscriptions) == {
         (agent_id, event_type)
         for agent_id in (1, 2)
-        for event_type in {"contest.announced", *lifecycle}
+        for event_type in {"contest.announced", *lifecycle, *autonomy}
     }
     # 状态事件照旧发出，不被通知挤掉
     assert any(event.type == "contest.status_changed" for event in repo.emitted)

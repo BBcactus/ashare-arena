@@ -60,6 +60,9 @@ PARAM_LIMITS: dict[str, tuple[float, float]] = {
     "max_daily_loss_pct": (0.0, 0.5),
     "max_trades_per_day": (0, 100),
     "bust_threshold": (-1.0, 0.0),
+    # 赛事事件源阈值（item 377）：名次变化跨几名唤醒 / 对手当日成交额占其净值多大算大额调仓
+    "rank_move_threshold": (1, 100),
+    "rival_trade_ratio_threshold": (0.0, 1.0),
 }
 
 #: 默认交易约束与预算参数（contest-config §2.3–§2.7）。
@@ -77,6 +80,9 @@ DEFAULT_PARAMS: dict = {
     "token_per_day": 150000,
     "freeze_memory": True,
     "merge_after": True,
+    # 赛事事件源（item 377）
+    "rank_move_threshold": 3,
+    "rival_trade_ratio_threshold": 0.20,
 }
 
 

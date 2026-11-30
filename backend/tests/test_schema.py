@@ -125,6 +125,7 @@ EXPECTED_TABLES = {
     "contest",
     "contest_entry",
     "agent_record",
+    "leaderboard_snapshot",
     # notification（人侧站内信）
     "notification",
 }
@@ -193,6 +194,7 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "contest",
     "contest_entry",
     "agent_record",
+    "leaderboard_snapshot",
     # strategy 模板表用 created_at/updated_at（配置类数据，不是行情）
     "playbook",
     "role",

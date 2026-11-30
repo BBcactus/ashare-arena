@@ -169,6 +169,26 @@ EVENT_PLAYBOOKS: dict[str, str] = {
         "- 看名次、规则与截止时间，再看自己的持仓是否还符合赛制。\n"
         "- 赛制与既有边界冲突时以边界为准；不确定就写结论，不硬凑交易。"
     ),
+    "contest.session_open": (
+        "比赛盘前唤醒：这是每天开盘前的处境输入，不是交易指令。\n"
+        "- 先看昨日名次、收益、与前后名的差距，判断今天要不要动手。\n"
+        "- 用 `agenda_add` 把今天的研究议题排进去（带假设与理由），没结论就不动仓。"
+    ),
+    "contest.session_close": (
+        "比赛收盘唤醒：盘后复盘，别急着追行情。\n"
+        "- 先写一条 note：今天做了什么、假设验没验证、哪里判断错了。\n"
+        "- 再用 `agenda_add` 排明天的研究议程；有对手线索就去查，没线索就收尾。"
+    ),
+    "contest.rank_moved": (
+        "你的名次跨过了阈值：先查为什么，再决定改不改计划。\n"
+        "- 是自己回撤还是对手上来了？用 `contest_leaderboard` / 对手持仓交割单核对。\n"
+        "- 把结论写进 note，假设被证伪就改 plan；名次波动本身不是买卖理由。"
+    ),
+    "contest.rival_action": (
+        "主要对手今天有大额调仓（收盘后才可见）：这是线索，不是命令。\n"
+        "- 先查他的持仓与交割单，推断他可能是什么逻辑，写一条 note 记下假设。\n"
+        "- 验证过再决定跟不跟；没有把握就不跟，别为了「别人动了我也动」硬凑交易。"
+    ),
     "schedule.*": (
         "定时节律唤醒：这是你自己排的检查点，没有外部事件。\n"
         "- 按这个时间点该做的事走（盘前定调 / 盘中巡检 / 盘后复盘），做完排下一次唤醒。\n"
@@ -281,7 +301,8 @@ def static_fingerprint(static_text: str) -> str:
 #: rebuild_key 的算法版本：改了 payload 结构或段的语义就 +1，让存量会话重建一次。
 #: v3（item 368）：tools 段只留工具名、competition 段改成清单表格 —— 文本格式变了，
 #: 不 +1 的话旧会话会继续用旧 system，agent 看到的与代码不一致。
-PROMPT_BUILD_VERSION = 3
+#: v4（item 377）：competition 段加「处境 + 要求」、新增 4 个赛事事件源的玩法与处境渲染。
+PROMPT_BUILD_VERSION = 4
 
 
 def rebuild_fingerprint(me: Mapping[str, Any], competition_sig: str) -> str:
@@ -1002,6 +1023,18 @@ def _competition(ctx: WakeContext) -> str:
             "- 比赛账户不会被自动兜底：下单/查持仓/查委托/撤单操作比赛户时，"
             "必须显式传上表的账户 id（不传只会落到个人默认账户）。"
         ),
+        (
+            "- **处境**：名次 / 收益 / 与前后名的差距在每次赛事唤醒的「事件内容」里；"
+            "实时状态用 `contest_me`，今天已登记的研究议程用 `agenda_list` 查。"
+        ),
+        (
+            "- **要求**：赛期内必须维护一份研究计划——用 `agenda_add` 登记 3–5 条带理由与假设"
+            "的议程（每条想清楚「我赌什么、错了怎么办」），每次研究唤醒后用 `note_add` 记假设与验证。"
+        ),
+        (
+            "- **赢才有意义**：主动找逻辑（情绪跟随 / 板块轮动 / 龙头打板都是可选打法），"
+            "但要有你的假设与验证，别被动跟着行情走。"
+        ),
     ]
     if hidden:
         lines.append(f"- 另有 {hidden} 场比赛未在这里展开，用 `contest_list` 查全量。")
@@ -1244,6 +1277,90 @@ def _cap_half_stable(role_text: str, playbook_text: str, limit: int) -> tuple[st
     )
 
 
+#: item 377 赛事事件源的四个事件类型：走定向投递，唤醒时把「处境」写成人话，
+#: 而不是贴 `_directive_lines` 的 dict repr 兜底。类型名与 `competition/domain/models.py`
+#: 的 `CONTEST_AUTONOMY_EVENTS` 保持一致（prompt 层不 import 对方常量，避免跨域依赖）。
+CONTEST_AUTONOMY_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "contest.session_open",
+        "contest.session_close",
+        "contest.rank_moved",
+        "contest.rival_action",
+    }
+)
+
+
+def contest_autonomy_lines(event_type: str, payload: Mapping[str, Any]) -> list[str]:
+    """赛事事件源的处境渲染（item 377）：名次 / 收益 / 差距 / 对手调仓。
+
+    payload 可能缺字段（老事件 / 部分失败），缺了给 `—` 不编数字。
+    """
+    name = str(payload.get("name") or "本场比赛")
+    trade_date = str(payload.get("trade_date") or "")
+    rank = payload.get("current_rank")
+    total = payload.get("total_entries")
+    placement = (
+        f"第 {rank} 名 / 共 {total} 名" if rank is not None and total is not None else f"第 {rank} 名"
+    )
+    ret = _fmt_pct(payload.get("return_pct"))
+    gap_prev = _fmt_pct(payload.get("gap_to_prev"))
+    gap_next = _fmt_pct(payload.get("gap_to_next"))
+    hint = payload.get("schedule_hint")
+
+    if event_type == "contest.session_open":
+        lines = [f"- 比赛「{name}」盘前唤醒（交易日 {trade_date}）："]
+        if payload.get("first_day"):
+            lines.append("  - 今天是首个交易日，尚无昨日名次。")
+        else:
+            lines.append(
+                f"  - 昨日名次：{placement}；收益率 {ret}；"
+                f"前一名领先 {gap_prev}，领先后一名 {gap_next}。"
+            )
+        if hint:
+            lines.append(f"  - 今日日程：{hint}")
+        return lines
+
+    if event_type == "contest.session_close":
+        lines = [f"- 比赛「{name}」收盘复盘（交易日 {trade_date}）："]
+        lines.append(
+            f"  - 今日名次：{placement}；收益率 {ret}；"
+            f"前一名领先 {gap_prev}，领先后一名 {gap_next}。"
+        )
+        if hint:
+            lines.append(f"  - 今日日程：{hint}")
+        return lines
+
+    if event_type == "contest.rank_moved":
+        previous = payload.get("previous_rank")
+        delta = payload.get("delta")
+        if isinstance(delta, int) and delta != 0:
+            movement = f"{'上升' if delta < 0 else '下降'} {abs(delta)} 名"
+        else:
+            movement = f"名次差 {delta}"
+        threshold = payload.get("threshold")
+        lines = [
+            (
+                f"- 比赛「{name}」名次变化（交易日 {trade_date}）："
+                f"第 {previous} 名 → 第 {rank} 名（{movement}，跨过阈值 ±{threshold}）。"
+            ),
+            f"  - 当前收益率 {ret}；前一名领先 {gap_prev}，领先后一名 {gap_next}。",
+        ]
+        return lines
+
+    # contest.rival_action
+    rival_name = str(payload.get("rival_name") or "一名对手")
+    rival_rank = payload.get("rival_rank")
+    rival_place = f"第 {rival_rank} 名" if rival_rank is not None else "名次未知"
+    turnover = _fmt_amount(payload.get("turnover"))
+    turnover_ratio = _fmt_pct(payload.get("turnover_ratio"), signed=False)
+    return [
+        (
+            f"- 比赛「{name}」主要对手调仓（交易日 {trade_date}）：{rival_name}"
+            f"（{rival_place}）今天成交 {turnover}，约占其净值 {turnover_ratio}。"
+        )
+    ]
+
+
 def _directive_lines(ctx: WakeContext) -> list[str]:
     """把「这一轮要处理的指令」写成 prompt 片段。
 
@@ -1268,6 +1385,8 @@ def _directive_lines(ctx: WakeContext) -> list[str]:
             if item.get("summary"):
                 lines.append(f"    {item['summary']}")
         return lines
+    if ctx.event_type in CONTEST_AUTONOMY_EVENT_TYPES:
+        return contest_autonomy_lines(ctx.event_type, payload)
     directives = payload.get("directives")
     if isinstance(directives, list) and len(directives) > 1:
         lines = [

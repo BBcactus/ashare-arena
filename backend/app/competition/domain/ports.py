@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Protocol
 from uuid import UUID
@@ -14,6 +14,7 @@ from app.competition.domain.models import (
     AgentRecordSummary,
     Contest,
     ContestEntry,
+    ContestRankRecord,
     ContestStatus,
 )
 from app.shared.events.domain.models import NewEvent
@@ -155,6 +156,18 @@ class ContestRepositoryPort(Protocol):
         """
         ...
 
+    async def save_rank_snapshots(self, records: list[ContestRankRecord]) -> None:
+        """写当日名次快照（`leaderboard_snapshot`）；同 (contest, agent, trade_date)
+        已存在则跳过，用于幂等重跑（item 377）。
+        """
+        ...
+
+    async def get_latest_rank_snapshots(
+        self, contest_id: int, agent_ids: list[UUID]
+    ) -> dict[UUID, ContestRankRecord]:
+        """每个 agent 最近一次名次快照（跨所有交易日），首日或从未落过快照的 agent 不在结果里。"""
+        ...
+
 
 class AgentDirectoryPort(Protocol):
     """按 agent_id 取身份信息（identity 领域提供）。"""
@@ -274,6 +287,18 @@ class TradingAccountPort(Protocol):
         账户不存在返回 `None`；已归档是幂等空操作（`refunded=0`）。
         持仓没有可用价格时抛 `contest.price_unavailable`（缺数据不当 0，调用方失败）。
         """
+        ...
+
+    async def sum_turnover(self, account_id: UUID, trade_date: date) -> Decimal:
+        """当日成交额合计（item 377：`contest.rival_action` 的大额调仓信号）。
+
+        口径 = 该账户在 `trade_date` 当日所有 `filled` 成交的 `amount` 之和；
+        无成交返回 0，取不到数据由 adapter 返回 0 并在调用方记 gap。
+        """
+        ...
+
+    async def archive_account(self, account_id: UUID) -> None:
+        """赛后归档比赛账户：撤绑定、退出下单解析，历史保留。"""
 
     async def charge(
         self,

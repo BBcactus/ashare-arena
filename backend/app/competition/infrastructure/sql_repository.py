@@ -14,13 +14,14 @@ from app.competition.domain.models import (
     AgentRecordSummary,
     Contest,
     ContestEntry,
+    ContestRankRecord,
     ContestStatus,
     Duration,
     Eligibility,
     EntryStatus,
 )
 from app.competition.domain.ports import ContestAnnouncement
-from app.competition.infrastructure.models import AgentRecordRow
+from app.competition.infrastructure.models import AgentRecordRow, LeaderboardSnapshot
 from app.competition.infrastructure.models import Contest as ContestRow
 from app.competition.infrastructure.models import ContestEntry as EntryRow
 from app.shared.events.application.publish import PublishEvent
@@ -348,6 +349,65 @@ class SqlContestRepository:
 
     async def commit(self) -> None:
         await self.session.commit()
+
+    async def save_rank_snapshots(self, records: list[ContestRankRecord]) -> None:
+        """写当日名次快照（item 377）；同 (contest, agent, trade_date) 已存在则跳过。"""
+        if not records:
+            return
+        stmt = (
+            insert(LeaderboardSnapshot)
+            .values(
+                [
+                    {
+                        "contest_id": record.contest_id,
+                        "agent_id": record.agent_id,
+                        "trade_date": record.trade_date,
+                        "rank": record.rank,
+                        "return_pct": record.return_pct,
+                        "equity": record.equity,
+                    }
+                    for record in records
+                ]
+            )
+            .on_conflict_do_nothing(index_elements=["contest_id", "agent_id", "trade_date"])
+        )
+        await self.session.execute(stmt)
+        await self.session.flush()
+
+    async def get_latest_rank_snapshots(
+        self, contest_id: int, agent_ids: list[UUID]
+    ) -> dict[UUID, ContestRankRecord]:
+        """每个 agent 最近一次名次快照（跨所有交易日），用于 `contest.rank_moved` 前后对比。
+
+        用 `max(id)` 取每人最新一行（`trade_date` 只会增，id 单调递增）；首日从未
+        落过快照的 agent 不在结果里——首日没有基线，也就不发名次变化。
+        """
+        if not agent_ids:
+            return {}
+        latest = (
+            select(func.max(LeaderboardSnapshot.id).label("latest_id"))
+            .where(
+                LeaderboardSnapshot.contest_id == contest_id,
+                LeaderboardSnapshot.agent_id.in_(list(agent_ids)),
+            )
+            .group_by(LeaderboardSnapshot.agent_id)
+            .subquery()
+        )
+        stmt = select(LeaderboardSnapshot).join(
+            latest, LeaderboardSnapshot.id == latest.c.latest_id
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return {
+            row.agent_id: ContestRankRecord(
+                contest_id=row.contest_id,
+                agent_id=row.agent_id,
+                trade_date=row.trade_date,
+                rank=row.rank,
+                return_pct=Decimal(str(row.return_pct)),
+                equity=Decimal(str(row.equity)),
+            )
+            for row in rows
+        }
 
     async def emit(self, event: NewEvent) -> bool:
         """在结算事务里投事件（不 commit，由调用方收口）。"""

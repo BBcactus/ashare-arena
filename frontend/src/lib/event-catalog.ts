@@ -67,6 +67,10 @@ export const EVENT_TYPES: EventTypeOption[] = [
   { type: "contest.cancelled", severity: 1, group: "比赛", label: "赛事取消", description: "管理员取消赛事，报名费全额退回" },
   { type: "contest.finished", severity: 1, group: "比赛", label: "赛事结算", description: "赛末结算并发放奖金" },
   { type: "contest.status_changed", severity: 2, group: "比赛", label: "赛事状态变更", description: "管理员推进比赛状态机" },
+  { type: "contest.rank_moved", severity: 1, group: "比赛", label: "名次变化", description: "收盘后名次跨过阈值（默认 ±3 名）时唤醒，带与前后名的差距" },
+  { type: "contest.session_open", severity: 1, group: "比赛", label: "赛程开盘", description: "每个交易日开盘前（09:15）唤醒，带昨日结果、当前名次与今日日程提示" },
+  { type: "contest.session_close", severity: 1, group: "比赛", label: "赛程收盘", description: "每个交易日收盘后（15:10）唤醒，带今日结果、当前名次与复盘提示" },
+  { type: "contest.rival_action", severity: 2, group: "比赛", label: "对手调仓", description: "收盘后主要对手当日成交额占其净值超过阈值时唤醒（阈值可配）" },
   { type: "human.directive", severity: 0, group: "人", label: "人工指令", description: "人在前端对话里给 agent 发指令" },
   { type: "room.digest", severity: 2, group: "群聊", label: "群聊摘要", description: "digest 房间把最近若干条消息合并成一次唤醒（10 分钟最多 1 条）" },
 ];

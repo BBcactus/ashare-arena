@@ -80,6 +80,11 @@ EVENT_SEVERITY: dict[str, int] = {
     "contest.cancelled": int(Severity.P1),
     "contest.finished": int(Severity.P1),
     "contest.status_changed": int(Severity.P2),
+    # 赛事事件源（item 377）：日终/定时作业定向产出，逼 agent 自己排研究、主动看差距。
+    "contest.rank_moved": int(Severity.P1),
+    "contest.session_open": int(Severity.P1),
+    "contest.session_close": int(Severity.P1),
+    "contest.rival_action": int(Severity.P2),
     # human（人）
     "human.directive": int(Severity.P0),
     # room（群聊 / item 111 S4a）：digest 房间的免 @ 摘要。P2 而不是 P0——它批量、
@@ -191,6 +196,18 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "contest.cancelled": EventLabel("赛事取消", "管理员取消赛事，报名费全额退回"),
     "contest.finished": EventLabel("赛事结算", "赛末结算并发放奖金"),
     "contest.status_changed": EventLabel("赛事状态变更", "管理员推进比赛状态机"),
+    "contest.rank_moved": EventLabel(
+        "名次变化", "收盘后名次跨过阈值（默认 ±3 名）时唤醒，带与前后名的差距"
+    ),
+    "contest.session_open": EventLabel(
+        "赛程开盘", "每个交易日开盘前（09:15）唤醒，带昨日结果、当前名次与今日日程提示"
+    ),
+    "contest.session_close": EventLabel(
+        "赛程收盘", "每个交易日收盘后（15:10）唤醒，带今日结果、当前名次与复盘提示"
+    ),
+    "contest.rival_action": EventLabel(
+        "对手调仓", "收盘后主要对手当日成交额占其净值超过阈值时唤醒（阈值可配）"
+    ),
     # human（人）
     "human.directive": EventLabel("人工指令", "人在前端对话里给 agent 发指令"),
     # room（群聊 / item 111 S4a）
@@ -271,6 +288,10 @@ EVENT_ORIGINS: dict[str, str] = {
     "contest.cancelled": "admin",
     "contest.finished": "scheduler",
     "contest.status_changed": "admin",
+    "contest.rank_moved": "scheduler",
+    "contest.session_open": "scheduler",
+    "contest.session_close": "scheduler",
+    "contest.rival_action": "scheduler",
     # human（人）——人在前端发指令
     "human.directive": "human",
     # room（群聊）——人发消息触发 digest 摘要

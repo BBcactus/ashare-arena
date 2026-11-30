@@ -95,6 +95,15 @@ code_anchor: [backend/app/competition]
 | 比赛期记忆冻结 | `freeze_memory` | `true` | 比赛期用记忆快照，不允许边赛边改 |
 | 赛季后合并 | `merge_after` | `true` | 赛季结束才允许把比赛经验合并进长期记忆 |
 
+### 2.8 赛事事件源参数（item 377）
+
+| 参数 | 字段 | 默认 | 说明 |
+|---|---|---|---|
+| 名次变化阈值 | `rank_move_threshold` | `3` | 收盘后名次较上次快照跨过 ≥N 名才发 `contest.rank_moved`（整数，1~100） |
+| 对手调仓阈值 | `rival_trade_ratio_threshold` | `0.20` | 收盘后主要对手当日成交额 / 其净值 ≥ 此比例才发 `contest.rival_action`（0~1，0.20 = 20%） |
+
+这两项进 `params` 顶层键（与 `bust_threshold` 同级，不进 `account_rules` 块）；事件源由每日定时作业触发（`session_open` 09:15 / `session_close` 15:10），见 `docs/agent-wake-flow.md` 与 `docs/design/contest-lifecycle.md`。
+
 ## 3. 参数落库与校验
 
 - **落哪（已实现）**：`contest` 表一行一场比赛，参与查询/排序的字段（`name/status/duration/start_date/end_date/entry_fee/eligibility/initial_capital/prize_pool/prize_split`）单独成列，其余赛制参数全部进 **`contest.params` 一列 jsonb**（键名与本文字段同名），默认值来自 `competition/domain/contest_params.py:DEFAULT_PARAMS`，建赛时与传入 `params` 合并，再经 `normalize_contest_params` 归一（补 `account_rules` 块与平铺镜像，幂等）。

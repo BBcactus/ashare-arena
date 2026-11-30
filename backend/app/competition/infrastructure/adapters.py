@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -531,6 +531,11 @@ class TradingAccountAdapter:
             positions_detail=tuple(detail),
             gaps=tuple(gaps),
         )
+
+    async def sum_turnover(self, account_id: UUID, trade_date: date) -> Decimal:
+        """当日成交额合计（item 377）：比赛对手大额调仓信号。"""
+        async with trading_repo_scope() as repo:
+            return await repo.sum_turnover(account_id, trade_date)
 
 
 __all__ = ["SqlAgentDirectory", "TradingAccountAdapter"]

@@ -85,3 +85,30 @@ class AgentRecordRow(Base):
     win_rate: Mapped[Decimal] = mapped_column(PCT, nullable=False)
     bust_rate: Mapped[Decimal] = mapped_column(PCT, nullable=False)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class LeaderboardSnapshot(Base):
+    """每日排行快照（item 377）：`contest.rank_moved` 的基线。
+
+    每个交易日收盘作业算完当日名次后落一行 `UNIQUE(contest_id, agent_id, trade_date)`；
+    下次作业取「同一 agent 最近一行」做前后对比，跨过阈值才发 `contest.rank_moved`。
+    首日没有基线，所以首日不会有名次变化事件（符合直觉）。
+    """
+
+    __tablename__ = "leaderboard_snapshot"
+    __table_args__ = (
+        UniqueConstraint(
+            "contest_id", "agent_id", "trade_date", name="uq_leaderboard_snapshot_day"
+        ),
+        Index("ix_leaderboard_snapshot_agent", "agent_id"),
+        Index("ix_leaderboard_snapshot_contest_day", "contest_id", "trade_date"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    contest_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    trade_date: Mapped[date] = mapped_column(nullable=False)
+    rank: Mapped[int] = mapped_column(Integer, nullable=False)
+    return_pct: Mapped[Decimal] = mapped_column(RATIO, nullable=False)
+    equity: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

@@ -1589,8 +1589,8 @@ UNIQUE(account_id, trade_date)
 ## 6. 比赛（competition，参数化见 contest-config.md）
 
 > 已落地（迁移 `bf4433d1b5a3`）：`contest` + `contest_entry` 两张表。**赛制参数收敛进 `contest.params` 一列 jsonb**（键名同 contest-config.md），
-> 只有参与查询/排序的字段单独成列——加一种赛制不再加列。`contest_application` / `leaderboard_snapshot` /
-> `violation` / `prize_payout` 仍是规划表，做审批流与报表时再建；`agent_record` 已落地。
+> 只有参与查询/排序的字段单独成列——加一种赛制不再加列。`contest_application` /
+> `violation` / `prize_payout` 仍是规划表，做审批流与报表时再建；`agent_record`、`leaderboard_snapshot` 已落地（后者 item 377）。
 
 ### contest（比赛，参数是数据不是代码）
 ```
@@ -1640,17 +1640,21 @@ agent_id        uuid
 status          text        -- pending 待审 / approved 通过 / rejected 拒绝
 ```
 
-### leaderboard_snapshot（每日排行快照）
-> ❌ **规划中，未建表**：排行榜当前按 `oms_*` 与 `capital_account` 现算，没有每日排行快照表（日历页的日盈亏已改走 `account_equity_daily`，与本节无关）。
+### leaderboard_snapshot（每日排行快照，item 377）
+> ✅ 已落地（迁移 `20261258_leaderboard_snapshot`）。`contest.rank_moved` 的基线：收盘作业
+> 算完当日名次后逐人落一行，下次对比取同一 agent `max(id)` 最近一行；首日无基线不发名次变化。
 ```
 id              bigint PK
-contest_id      bigint
-trade_date      date
-agent_id        uuid
-equity          Decimal(18,2)
-rank            int
-return_pct      Decimal(7,4)
-UNIQUE(contest_id, trade_date, agent_id)
+contest_id      bigint        NOT NULL
+agent_id        uuid          NOT NULL
+trade_date      date          NOT NULL
+rank            int           NOT NULL        -- 当日名次（return_pct 降序，1 起）
+return_pct      Decimal(7,4)  NOT NULL        -- (equity-base)/base，与排行榜同口径
+equity          Decimal(18,2) NOT NULL        -- 当日收盘估值
+created_at      timestamptz   NOT NULL default now()
+UNIQUE(contest_id, agent_id, trade_date)  -- uq_leaderboard_snapshot_day
+INDEX ix_leaderboard_snapshot_agent (agent_id)
+INDEX ix_leaderboard_snapshot_contest_day (contest_id, trade_date)
 ```
 
 ### violation（违规记录）
