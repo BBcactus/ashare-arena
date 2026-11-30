@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-11-28
+updated: 2026-11-30
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -273,6 +273,10 @@ PK(board_code, code)
 ```
 
 > 概念板块是重叠标签，一只股票可属多个板块；成分股整板「先删后插」，避免退出的股票残留。
+> **`board_name` 全表为空**（采集只落 `board_code`），板块名唯一来源是 `sector_meta`——按
+> `sector_member.board_name` 拼名字只会得到空串。`GET /market/stock/{code}/profile` 与 MCP
+> `stock_get` 的 `fact.concepts[]` 就是 `sector_member join sector_meta`（`kind='concept'`），
+> 再用相关子查询取 `sector_daily` 最新 `amount` 做热度排序（item 349）。
 >
 > **本表不存行情列**（item 174）：成分页的价格/涨跌幅/成交额是读出时 join `kline_daily` 取每股自己最后一根日线算出来的，不是这张表的列，也没有回填历史的必要——成分是「当前状态」，历史行情本来就在 `kline_daily`。`turnover_pct` 用 `domain/turnover.py::turnover_rate`（该股最后一根日线的 `volume ÷ securities.float_shares`，item 172），缺股本或当日无成交为 `null` 并计入 `turnover_missing_count`（roadmap #11），不填 0。口径见 `docs/api-reference.md` 的 `/market/sector/{code}/members`。
 

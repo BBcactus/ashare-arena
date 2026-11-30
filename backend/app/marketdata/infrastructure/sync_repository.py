@@ -2315,6 +2315,47 @@ class SqlSyncRepository:
             select(func.max(SectorDaily.trade_date)).where(SectorDaily.kind == kind)
         )
 
+    async def stock_boards(self, code: str, *, kind: str | None = None) -> list[dict]:
+        """单只股票所属板块（item 349）：名字取 `sector_meta`，热度取 `sector_daily` 成交额。
+
+        `sector_member.board_name` 全表为空（采集只落 board_code），名字必须 join
+        `sector_meta`。`kind=None` 取全部口径（concept/industry/sw1/sw2）。
+
+        amount 是相关子查询按 `trade_date` 倒序取该板块最新一行：一只票最多几十个板块，
+        每个都走 `(board_code, kind, trade_date)` 主键倒序索引，比整表聚合便宜。
+        """
+        latest_amount = (
+            select(SectorDaily.amount)
+            .where(SectorDaily.board_code == SectorMeta.board_code)
+            .order_by(SectorDaily.trade_date.desc())
+            .limit(1)
+            .correlate(SectorMeta)
+            .scalar_subquery()
+        )
+        stmt = (
+            select(
+                SectorMember.board_code,
+                SectorMeta.board_name,
+                SectorMeta.kind,
+                latest_amount.label("amount"),
+            )
+            .join(SectorMeta, SectorMeta.board_code == SectorMember.board_code)
+            .where(SectorMember.code == code)
+            .order_by(SectorMember.board_code)
+        )
+        if kind is not None:
+            stmt = stmt.where(SectorMeta.kind == kind)
+        rows = (await self._session.execute(stmt)).all()
+        return [
+            {
+                "board_code": str(row.board_code),
+                "board_name": str(row.board_name),
+                "kind": str(row.kind or ""),
+                "amount": row.amount,
+            }
+            for row in rows
+        ]
+
     async def latest_sector_flow_capture(self, *, trade_date: date) -> datetime | None:
         """该交易日最新一拍快照的时点；没有就 None（读路径据此回退收盘定格）。"""
         return await self._session.scalar(

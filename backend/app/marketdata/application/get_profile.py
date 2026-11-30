@@ -1,14 +1,17 @@
-"""个股详情聚合用例：行情 + 估值/资金 + 涨停身份 + 龙虎榜身份。
+"""个股详情聚合用例：行情 + 估值/资金 + 概念板块 + 涨停身份 + 龙虎榜身份。
 
-对应同花顺/东财个股页首屏：价格区、关键指标、涨停原因、龙虎榜。
-行情走 quote 端口（盘后自动读库），附加字段走东财 ulist；涨停/龙虎榜复用已有用例。
+对应同花顺/东财个股页首屏：价格区、关键指标、概念标签、涨停原因、龙虎榜。
+行情走 quote 端口（盘后自动读库），附加字段走东财 ulist；涨停/龙虎榜复用已有用例；
+概念归属读本地 `sector_member`（名字取 `sector_meta`，热度取 `sector_daily`）。
 """
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal
 
 from app.marketdata.application.get_snapshot import GetLhbDetail, GetZtPool, GetZtReasons
-from app.marketdata.domain.ports import QuotePort, StockProfilePort
+from app.marketdata.application.sector_flow_local import is_dynamic_board
+from app.marketdata.domain.ports import QuotePort, StockProfilePort, StockSectorPort
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import now_cn
@@ -23,12 +26,14 @@ class GetStockProfile:
         zt_pool: GetZtPool | None = None,
         lhb_detail: GetLhbDetail | None = None,
         reasons: GetZtReasons | None = None,
+        sectors: StockSectorPort | None = None,
     ) -> None:
         self._quotes = quotes
         self._extras = extras
         self._zt_pool = zt_pool
         self._lhb_detail = lhb_detail
         self._reasons = reasons
+        self._sectors = sectors
 
     async def execute(self, code: str, *, now: datetime | None = None) -> ToolResult:
         normalized = normalize_code(code)
@@ -48,6 +53,12 @@ class GetStockProfile:
         zt_info = await self._find(self._zt_pool, normalized, now=now, notes=notes)
         lhb_info = await self._find(self._lhb_detail, normalized, now=now, notes=notes)
         reason_info = await self._find(self._reasons, normalized, now=now, notes=notes)
+        concepts = await self._concepts(normalized, notes)
+
+        # 行业口径不变：东财 ulist 为主，缺了才用涨停池的板块名兜底（概念不混进行业）
+        industry = extras.industry if extras is not None else None
+        if not industry and zt_info:
+            industry = zt_info.get("sector")
 
         fact = {
             "quote": quote.to_payload(),
@@ -55,14 +66,50 @@ class GetStockProfile:
             "traits": {
                 "board": str(board_of(normalized)),
                 "is_st": is_st(quote.name),
-                "industry": extras.industry if extras is not None else None,
+                "industry": industry,
             },
+            "concepts": concepts,
+            "concept_count": len(concepts),
             "limit_up": zt_info,
             "lhb": lhb_info,
             "zt_reason": reason_info,
             "notes": notes,
         }
-        return ok(fact, evidence="东财行情 + ulist + 涨停池 + 龙虎榜", as_of=quote.as_of)
+        return ok(
+            fact,
+            evidence="东财行情 + ulist + 涨停池 + 龙虎榜 + 本地概念板块(sector_member/sector_meta/sector_daily)",
+            as_of=quote.as_of,
+        )
+
+    async def _concepts(self, code: str, notes: list[str]) -> list[dict]:
+        """概念归属：非动态板块在前 → 最新成交额降序（热度）→ 名称；缺数据显示空列表。"""
+        if self._sectors is None:
+            return []
+        try:
+            boards = await self._sectors.stock_boards(code, kind="concept")
+        except Exception as exc:  # noqa: BLE001 - 概念缺失不影响主行情
+            notes.append(f"概念板块缺失：{exc}")
+            return []
+
+        def _order(row: dict) -> tuple:
+            amount = row.get("amount")
+            return (
+                is_dynamic_board(row["board_name"]),
+                amount is None,
+                -(amount if amount is not None else Decimal(0)),
+                row["board_name"],
+            )
+
+        return [
+            {
+                "board_code": row["board_code"],
+                "board_name": row["board_name"],
+                "kind": "concept",
+                "dynamic": is_dynamic_board(row["board_name"]),
+            }
+            for row in sorted(boards, key=_order)
+        ]
+
 
     @staticmethod
     async def _find(usecase, code: str, *, now: datetime | None, notes: list[str]):

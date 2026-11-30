@@ -19,6 +19,14 @@ code_anchor: []
 - 测试：`backend/tests/test_lhb_seat_tags.py`。两个纯单测覆盖合并与「未知席位 null/[]」；两个真库只读用例按最新画像对账（有画像席位 `grade/tags` 与库内一致且非空、其余必须 null/[]），并用 SQLAlchemy `before_cursor_execute` 监听断言一次 `/lhb/detail` 恰好 1 条含 `lhb_seat_stats` 的 SQL。
 - 验证（真实退出码）：`ruff check app tests` → `All checks passed!` EXIT=0；`pytest tests/test_lhb_seat_tags.py -q` → `4 passed` EXIT=0；相邻 `pytest tests -k "lhb or dragon_tiger" -q` → `35 passed` EXIT=0；`python scripts/check_docs.py`（仓库根）→ `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic`（backend）EXIT=0。
 - 风险：`grade/tags` 的 `as_of_date` 仍是 2026-11-19（`lhb_seat_stats` 每日重算归 S5，未落地），所以旧榜单也能匹配到画像，但新鲜度会随时间下降；payload 只增字段不改既有字段，前端不改不受影响（标签渲染另派）。
+### ✅ 已落地：个股详情返回概念板块（item 349，方案 S1，2026-11-30 报）
+
+- 背景（依据 `docs/design/concept-sectors.md` §4 S1）：概念数据齐全（`sector_member` 概念 85,927 行、覆盖 5,661 只），但 `GET /api/v1/market/stock/{code}/profile` 与 MCP `stock_get` 只带行业，agent 分析任何一只非涨停票都看不到它挂的概念。
+- 契约：`fact.concepts[]` 每项 `{board_code, board_name, kind:"concept", dynamic}`，`fact.concept_count` 为条数；无归属返回 `[]` + `0`（不是 `null`）。顺序：非动态在前 → `sector_daily` 最新 `amount` 降序（概念热度）→ 名称，不截断（002197 实测 45 个，payload 可接受）。行业口径不变：仍取 `extras.industry`，缺失回退 `zt_pool.sector`，概念不混进行业。
+- 实现：`StockSectorPort.stock_boards(code, *, kind=None)`（`backend/app/marketdata/domain/ports.py`）→ `SqlSyncRepository.stock_boards`（`backend/app/marketdata/infrastructure/sync_repository.py`，`sector_member join sector_meta` + 相关子查询取每板块最新 `sector_daily.amount`；`sector_member.board_name` 全表为空，名字只能来自 `sector_meta`）→ `DbStockSectorAdapter`（`backend/app/marketdata/infrastructure/db_stock_sectors.py`，每次调用开短 session）→ `GetStockProfile`（`backend/app/marketdata/application/get_profile.py`）组装并排序，`dynamic` 复用 `is_dynamic_board`；`container.py` 装配。`stock_get` 描述同步写明「非涨停股也有概念归属」「dynamic 是动态板块」「行业看 traits.industry」。
+- 文档：`docs/api-reference.md` profile 行、`docs/data-model.md` 的 `sector_member` 段补字段与口径；`docs/design/concept-sectors.md` S1 标注已落地。前端 chips 另派，本片不动。
+- 验证（真实退出码，一次性 WSL PG16 16.15 @55432→55455，只读复制 dev 的 `sector_meta`/`sector_member`/`sector_daily` 三表，不写 `ashare_arena_uuid_v1`）：`ruff check app tests` → `All checks passed!` EXIT=0；`DATABASE_URL=…arena_349 pytest tests/test_stock_concepts.py -q` → `7 passed` EXIT=0（含真库 002197=45、600519 含「白酒」、dynamic 标记一致、无数据票空列表）；`python -m scripts.check_docs` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` EXIT=0。
+- 风险：每个个股详情多一次板块只读查询（一只票几十个板块，相关子查询走 `(board_code,kind,trade_date)` 主键索引）；`sector_daily` 未落当日时 `amount=None` 的行排在非动态组末尾，不影响 dynamic 标记。
 
 ### ✅ 已落地：修 `test_index_live_overseas` 路由用例的真实时钟 flaky（2026-11-30 报）
 
