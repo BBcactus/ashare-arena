@@ -1,32 +1,53 @@
-"""账户绑定用例（切片 R 批次 1）：授权、默认切换、撤销与默认晋升。"""
+"""账户绑定用例（切片 R 批次 1）：授权、默认切换、撤销与默认晋升。
+
+D3 追加：绑户时校验**目标账户**的存量主打法（多户各按各的，不回落默认户）。
+"""
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal
 
 import pytest
 
-from app.shared.kernel.errors import NotFound
+from app.shared.kernel.errors import Conflict, Forbidden, NotFound
+from app.shared.kernel.time import CN_TZ
 from app.trading.application.binding import (
     BindAccount,
+    BindAccountPlaybook,
     CreateAccount,
     ListAgentAccounts,
     SetDefaultAccount,
     UnbindAccount,
 )
+from app.trading.application.orders import PlaceOrderCommand, place_order
+from app.trading.domain.account_rules import CODE_PLAYBOOK, AccountRules
 from app.trading.domain.models import Account, AccountBinding
+from tests.identity_fixtures import account_uuid, agent_uuid
+from tests.test_trading_order_flow import (
+    OWNER_PRINCIPAL_ID,
+    FakeMarket,
+    _bind,
+    _settings,
+    _setup,
+)
+from tests.test_trading_order_flow import FakeRepo as OrderFakeRepo
 
 
 class FakeRepo:
     def __init__(self) -> None:
         self.accounts: dict[int, Account] = {}
         self.bindings: dict[int, AccountBinding] = {}
+        self.playbook_keys: dict[int, str] = {}
         self.commits = 0
         self._seq = 0
 
     def _next(self) -> int:
         self._seq += 1
         return self._seq
+
+    async def playbook_key_by_id(self, playbook_id: int) -> str | None:
+        return self.playbook_keys.get(playbook_id)
 
     async def get_account(self, account_id: int, *, for_update: bool = False):
         return self.accounts.get(account_id)
@@ -220,3 +241,206 @@ async def test_create_account_seeds_cash_and_withdrawable() -> None:
     assert account.cash == Decimal("50000.00")
     assert account.withdrawable_cash == Decimal("50000.00")
     assert repo.commits == 1
+
+
+# ------------------------------------------- D3：绑户校验目标账户的存量打法
+#
+# 口径：账户主打法优先（D2），存量打法越白名单时不会静默回退成 agent 打法，
+# 只会在下单时被 `risk.mandate.playbook` 拒掉——等于绑完就废户。所以绑定这一刻
+# 就拒绝，并说清是哪一户、哪套打法、怎么修。
+
+
+def _account_with_playbook(
+    repo: FakeRepo,
+    account_id: int,
+    *,
+    playbook_id: int | None,
+    allowed: tuple[str, ...],
+) -> None:
+    repo.accounts[account_id] = Account(
+        id=account_id,
+        principal_id=7,
+        initial_capital=Decimal("100000.00"),
+        cash=Decimal("100000.00"),
+        withdrawable_cash=Decimal("100000.00"),
+        playbook_id=playbook_id,
+        rules=AccountRules(allowed_playbooks=allowed),
+    )
+
+
+@pytest.mark.asyncio
+async def test_bind_rejects_stored_playbook_outside_whitelist() -> None:
+    """目标账户存量打法不在自己的白名单内 → 绑定被拒，错误信息含账户与打法。"""
+    repo = FakeRepo()
+    repo.playbook_keys = {7: "daban", 8: "jieli"}
+    _account_with_playbook(repo, 1, playbook_id=8, allowed=("daban",))
+
+    with pytest.raises(Forbidden) as exc:
+        await BindAccount(repo).execute(agent_id=3, account_id=1)
+
+    assert exc.value.code == CODE_PLAYBOOK
+    assert exc.value.detail == {
+        "account_id": "1",
+        "playbook_id": 8,
+        "playbook": "jieli",
+        "allowed_playbooks": ["daban"],
+    }
+    message = str(exc.value)
+    assert "1" in message and "jieli" in message and "清空账户打法" in message
+    assert repo.bindings == {}
+    assert repo.commits == 0
+
+
+@pytest.mark.asyncio
+async def test_bind_rejects_dangling_stored_playbook() -> None:
+    """存量打法行已删（悬空 id）同样拒绑——否则绑完第一单就 fail-closed。"""
+    repo = FakeRepo()
+    repo.playbook_keys = {}
+    _account_with_playbook(repo, 1, playbook_id=8, allowed=())
+
+    with pytest.raises(Conflict) as exc:
+        await BindAccount(repo).execute(agent_id=3, account_id=1)
+
+    assert exc.value.code == "playbook.not_found"
+    assert exc.value.detail["playbook_id"] == 8
+    assert repo.bindings == {}
+
+
+@pytest.mark.asyncio
+async def test_bind_validates_target_account_not_default_account() -> None:
+    """默认户放行、目标户不放行 → 按**目标户**拒（旧实现只看默认户会误放）。"""
+    repo = FakeRepo()
+    repo.playbook_keys = {7: "daban", 8: "jieli"}
+    _account_with_playbook(repo, 1, playbook_id=7, allowed=("daban",))
+    _account_with_playbook(repo, 2, playbook_id=8, allowed=("daban",))
+    await BindAccount(repo).execute(agent_id=3, account_id=1)  # 1 成为默认户
+
+    with pytest.raises(Forbidden) as exc:
+        await BindAccount(repo).execute(agent_id=3, account_id=2)
+
+    assert exc.value.detail["account_id"] == "2"
+    assert exc.value.detail["playbook"] == "jieli"
+
+
+@pytest.mark.asyncio
+async def test_bind_passes_when_target_account_whitelists_its_playbook() -> None:
+    """默认户不放行、目标户放行 → 绑成功（证明判定对象是目标户，不是默认户）。"""
+    repo = FakeRepo()
+    repo.playbook_keys = {7: "daban", 8: "jieli"}
+    _account(repo, 1)
+    _account(repo, 2)
+    await BindAccount(repo).execute(agent_id=3, account_id=1)  # 1 成为默认户，此时还没设打法
+    # 默认户后来设了 daban，且白名单只放行 jieli（若误用默认户判定会拒）
+    repo.accounts[1].playbook_id = 7
+    repo.accounts[1].rules = AccountRules(allowed_playbooks=("jieli",))
+    # 目标户设 jieli，白名单放行 jieli
+    repo.accounts[2].playbook_id = 8
+    repo.accounts[2].rules = AccountRules(allowed_playbooks=("jieli",))
+
+    binding, created = await BindAccount(repo).execute(agent_id=3, account_id=2)
+
+    assert created is True
+    assert binding.account_id == 2
+
+
+@pytest.mark.asyncio
+async def test_bind_skips_account_without_stored_playbook() -> None:
+    """账户没设打法（跟着 agent 走）→ 存量校验无事可做，照常绑。"""
+    repo = FakeRepo()
+    _account_with_playbook(repo, 1, playbook_id=None, allowed=("daban",))
+
+    _, created = await BindAccount(repo).execute(agent_id=3, account_id=1)
+
+    assert created is True
+
+
+@pytest.mark.asyncio
+async def test_agent_cannot_rebind_account_it_is_not_bound_to() -> None:
+    """D2 回归：agent 只能改自己已绑定的账户，别人家的账户一律 404。"""
+    repo = FakeRepo()
+    _account(repo, 1)
+    repo.playbook_keys = {7: "daban"}
+
+    with pytest.raises(NotFound) as exc:
+        await BindAccountPlaybook(repo).execute(account_id=1, playbook_id=7, agent_id=99)
+
+    assert exc.value.code == "account.not_found"
+
+
+# ------------------------------------ D3：多户下单各按各的（账户 A / B 互不串）
+#
+# 同一 agent 绑两个账户：A 自设打法 jieli、B 不设（回退 agent 主打法 daban）。
+# 下单闸门必须按「这一单落在哪个户」判定，不能拿另一个户（更不是默认户）的规则。
+
+
+MULTI_NOW = datetime(2026, 11, 19, 10, 0, tzinfo=CN_TZ)
+MULTI_AGENT = agent_uuid(2)
+ACCOUNT_A = account_uuid(1)
+ACCOUNT_B = account_uuid(2)
+
+
+def _multi_account_repo() -> tuple[OrderFakeRepo, FakeMarket]:
+    repo, market = _setup()
+    repo.accounts[ACCOUNT_B] = Account(
+        id=ACCOUNT_B,
+        principal_id=OWNER_PRINCIPAL_ID,
+        initial_capital=Decimal("100000.00"),
+        cash=Decimal("100000.00"),
+        withdrawable_cash=Decimal("100000.00"),
+    )
+    _bind(repo, MULTI_AGENT, ACCOUNT_A)
+    _bind(repo, MULTI_AGENT, ACCOUNT_B, default=False)
+    repo.playbook_keys = {7: "daban", 8: "jieli"}
+    repo.playbooks[MULTI_AGENT] = "daban"  # agent 主打法
+    # A 户：自设 jieli，白名单只放行 jieli
+    repo.accounts[ACCOUNT_A].playbook_id = 8
+    repo.accounts[ACCOUNT_A].rules = AccountRules(allowed_playbooks=("jieli",))
+    # B 户：不设打法 → 回退 agent 主打法 daban；白名单只放行 daban
+    repo.accounts[ACCOUNT_B].rules = AccountRules(allowed_playbooks=("daban",))
+    return repo, market
+
+
+async def _buy_on(repo: OrderFakeRepo, market: FakeMarket, account_id):
+    return await place_order(
+        repo,
+        market,
+        _settings(),
+        PlaceOrderCommand(
+            code="600000",
+            side="buy",
+            price=Decimal("10.00"),
+            qty=100,
+            agent_id=MULTI_AGENT,
+            account_id=account_id,
+            reason="test",
+        ),
+        principal_id=OWNER_PRINCIPAL_ID,
+        now=MULTI_NOW,
+    )
+
+
+@pytest.mark.asyncio
+async def test_multi_account_orders_use_each_accounts_own_playbook() -> None:
+    """A 户按账户打法（jieli）、B 户回退 agent 打法（daban），两单都放行。"""
+    repo, market = _multi_account_repo()
+
+    result_a = await _buy_on(repo, market, ACCOUNT_A)
+    result_b = await _buy_on(repo, market, ACCOUNT_B)
+
+    assert result_a.fact["status"] == "submitted"
+    assert result_b.fact["status"] == "submitted"
+    assert {order.account_id for order in repo.orders.values()} == {ACCOUNT_A, ACCOUNT_B}
+
+
+@pytest.mark.asyncio
+async def test_multi_account_gate_rejects_only_the_offending_account() -> None:
+    """只收紧 B 户白名单 → A 户照常放行，B 户被拒，detail 里是 B 户的打法。"""
+    repo, market = _multi_account_repo()
+    repo.accounts[ACCOUNT_B].rules = AccountRules(allowed_playbooks=("jieli",))
+
+    assert (await _buy_on(repo, market, ACCOUNT_A)).fact["status"] == "submitted"
+    with pytest.raises(Forbidden) as exc:
+        await _buy_on(repo, market, ACCOUNT_B)
+
+    assert exc.value.code == CODE_PLAYBOOK
+    assert exc.value.detail["playbook"] == "daban"

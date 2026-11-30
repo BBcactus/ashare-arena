@@ -383,8 +383,11 @@ class UpdateAgentProfile:
       本来就是软校验（`strategy.domain.models.check_allowed_playbooks`），硬拦会把
       已有 agent 卡死，也与「真正越权在交易风控做」的口径一致。
     - **账户级打法白名单（item 275-S4）是硬拦**：改主打法 / 附加打法时 key 必须在
-      「该 agent 默认账户」的 `allowed_playbooks` 里（空数组 = 不限），否则 403
-      `risk.mandate.playbook`。没有账户绑定 / 没注入账户端口时跳过，保持老数据可改。
+      每一个**跟随 agent 主打法**的绑定账户（`playbook_id is None`）的
+      `allowed_playbooks` 里（空数组 = 不限），否则 403 `risk.mandate.playbook`。
+      只校验默认户会在多户下误放/误拒（D3）；账户自设了主打法的按账户打法走、
+      不受 agent 主打法影响，故不拿它的白名单拒。没有账户绑定 / 没注入账户端口时
+      跳过，保持老数据可改。
     """
 
     repo: IdentityRepositoryPort
@@ -580,11 +583,16 @@ class UpdateAgentProfile:
         main: int | None,
         additional: list[int] | None,
     ) -> None:
-        """账户打法白名单硬校验（item 275-S4）。
+        """逐户校验本次写入的打法落在**目标账户**的白名单内（item 275-S4 / D3）。
 
         只校验**这次请求实际写入**的 id：没改主打法时不去复核存量主打法，免得账户
-        白名单一收紧就把「只想加一条附加」的旧 agent 全部卡死。默认账户没有规则 /
-        没有绑定 / 用例没注入账户端口 → 跳过（老数据与旧调用口径不变）。
+        白名单一收紧就把「只想加一条附加」的旧 agent 全部卡死。
+
+        「目标账户」= 该 agent 全部活跃绑定里**跟随 agent 主打法**的那些
+        （`playbook_id is None`）：账户自己设了主打法的，账户打法优先（D2），
+        agent 主打法对它不生效，不该拿它的白名单去拒。只取默认户会在多户下
+        误放/误拒——这正是 D3 修的洞。一条活跃绑定都没有 / 没注入账户端口 → 跳过
+        （老数据与旧调用口径不变）。
         """
         if self.account_rules is None or self.catalog is None:
             return
@@ -596,27 +604,35 @@ class UpdateAgentProfile:
         requested = list(dict.fromkeys(requested))
         if not requested:
             return
-        snapshot = await self.account_rules.default_account_rules(agent_id)
-        if snapshot is None:
+        targets = [
+            snapshot
+            for snapshot in await self.account_rules.bound_account_rules(agent_id)
+            if snapshot.playbook_id is None
+        ]
+        if not targets:
             return
-        allowed = list(snapshot.allowed_playbooks)
-        if not allowed:
-            return  # 空数组 = 不限
         keys = await self.catalog.playbook_keys(requested)
-        for playbook_id in requested:
-            key = keys.get(playbook_id)
-            if key is None:
-                continue
-            if key not in allowed:
-                raise Forbidden(
-                    f"打法 {key} 不在该 agent 默认账户的允许打法内（允许：{'、'.join(allowed)}）",
-                    code="risk.mandate.playbook",
-                    detail={
-                        "playbook": key,
-                        "playbook_id": playbook_id,
-                        "allowed_playbooks": allowed,
-                    },
-                )
+        for snapshot in targets:
+            allowed = list(snapshot.allowed_playbooks)
+            if not allowed:
+                continue  # 空数组 = 不限
+            for playbook_id in requested:
+                key = keys.get(playbook_id)
+                if key is None:
+                    continue
+                if key not in allowed:
+                    raise Forbidden(
+                        f"打法 {key} 不在账户 {snapshot.account_id} 的白名单内"
+                        f"（允许：{'、'.join(allowed)}）；该账户跟随 agent 主打法，"
+                        f"请把 {key} 加入该账户白名单，或给该账户单独设一个白名单内的打法",
+                        code="risk.mandate.playbook",
+                        detail={
+                            "account_id": str(snapshot.account_id),
+                            "playbook": key,
+                            "playbook_id": playbook_id,
+                            "allowed_playbooks": allowed,
+                        },
+                    )
 
     async def _normalize_additional(
         self,

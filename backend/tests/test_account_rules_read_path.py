@@ -101,13 +101,27 @@ class FakeCatalog:
 
 
 class FakeAccountRules:
-    def __init__(self, snapshot: AccountRulesSnapshot | None) -> None:
-        self.snapshot = snapshot
+    def __init__(
+        self,
+        snapshot: AccountRulesSnapshot | None = None,
+        *,
+        snapshots: list[AccountRulesSnapshot] | None = None,
+    ) -> None:
+        """`snapshot` = 默认户单户；`snapshots` = 多户（默认户排第一）。"""
+        self.snapshots = (
+            list(snapshots)
+            if snapshots is not None
+            else ([snapshot] if snapshot is not None else [])
+        )
         self.calls: list[int] = []
 
     async def default_account_rules(self, agent_id: int):
         self.calls.append(agent_id)
-        return self.snapshot
+        return self.snapshots[0] if self.snapshots else None
+
+    async def bound_account_rules(self, agent_id: int):
+        self.calls.append(agent_id)
+        return list(self.snapshots)
 
 
 def _snapshot(**overrides) -> AccountRulesSnapshot:
@@ -249,12 +263,17 @@ class RecordingRepo:
 
 
 async def _update_playbook(
-    *, snapshot: AccountRulesSnapshot | None, playbook_id: int | None = None,
+    *,
+    snapshot: AccountRulesSnapshot | None = None,
+    snapshots: list[AccountRulesSnapshot] | None = None,
+    playbook_id: int | None = None,
     additional: list[int] | None = None,
 ):
     repo = RecordingRepo(_agent())
     use = UpdateAgentProfile(
-        repo, FakeCatalog(), FakeAccountRules(snapshot)  # type: ignore[arg-type]
+        repo,
+        FakeCatalog(),
+        FakeAccountRules(snapshot, snapshots=snapshots),  # type: ignore[arg-type]
     )
     return await use.execute(
         agent_id=AGENT_ID,
@@ -290,3 +309,36 @@ async def test_binding_skips_check_without_account_or_empty_whitelist() -> None:
     assert (await _update_playbook(snapshot=None, playbook_id=2)).agent.id == AGENT_ID
     empty = _snapshot(allowed_playbooks=())
     assert (await _update_playbook(snapshot=empty, playbook_id=2)).agent.id == AGENT_ID
+
+
+# ---------------------------------------------------------------- 多户（D3）
+
+
+async def test_binding_checks_every_fallback_account_not_just_default() -> None:
+    """多户：默认户放行、另一个跟随账户不放行 → 按跟随账户拒。
+
+    旧实现只读默认户，这里会误放；改口后逐户校验，detail 里带出是哪一户。
+    """
+    default = _snapshot(account_id=9, allowed_playbooks=("low_absorb",))
+    fallback = _snapshot(account_id=10, allowed_playbooks=("dragon_head",))
+
+    with pytest.raises(Forbidden) as exc:
+        await _update_playbook(snapshots=[default, fallback], playbook_id=2)
+
+    assert exc.value.code == "risk.mandate.playbook"
+    assert exc.value.detail["account_id"] == "10"
+    assert exc.value.detail["playbook"] == "low_absorb"
+    assert exc.value.detail["allowed_playbooks"] == ["dragon_head"]
+
+
+async def test_binding_skips_accounts_with_their_own_playbook() -> None:
+    """账户自设了主打法的按账户打法走（D2），agent 主打法对它不生效。
+
+    旧实现拿默认户（这里自设了打法）的白名单会误拒；改口后跳过该户。
+    """
+    own = _snapshot(account_id=9, allowed_playbooks=("dragon_head",), playbook_id=1)
+    fallback = _snapshot(account_id=10, allowed_playbooks=("low_absorb",))
+
+    outcome = await _update_playbook(snapshots=[own, fallback], playbook_id=2)
+
+    assert outcome.agent.id == AGENT_ID
