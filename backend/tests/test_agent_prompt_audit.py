@@ -80,6 +80,8 @@ def _ctx(**overrides) -> WakeContext:
 #: 怎么打」打法模板，`resume` 一个字节没变（半稳段不进 resume）。
 #: item 275 D1 又重生成一次：role_list / role_get / playbook_list / playbook_get 从
 #: owner 配置面移到 `strategy.read`，默认交易角色的工具清单多这 4 行（其余字节不变）。
+#: item 275 D4 又重生成一次：新增 `agent_config_request`（`strategy.write`），默认交易角色
+#: 工具清单多这 1 行；`resume` 与非交易角色一个字节没变（半稳段不进 resume）。
 CASES = {
     "trading_held_full_context": (
         _ctx(),

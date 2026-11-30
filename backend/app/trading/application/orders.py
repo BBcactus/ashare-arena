@@ -293,9 +293,11 @@ async def place_order(
         # 一个研究角色被 owner 要求下单，正确做法是换角色，而不是让「研究角色」产生成交。
         # 为什么 sell / cancel 放行：本闸门的目标是「不让非交易角色开新仓」，不是
         # 「不让它处理已有持仓」——挡住平仓会造出裸仓，违背风控第一原则。
-        if cmd.agent_id is not None:
+        # 为什么只对 BUY 取闸门（D4）：查不到角色的实现是 fail-closed 抛错，若对卖单
+        # 也取，角色被删的 agent 连平仓都做不到；闸门语义本来就只约束开仓。
+        if cmd.agent_id is not None and side is Side.BUY:
             gate = await repo.agent_role_gate(cmd.agent_id)
-            if gate is not None and side is Side.BUY and not gate.can_open:
+            if gate is not None and not gate.can_open:
                 raise Forbidden(
                     f"角色「{gate.role}」（kind={gate.kind}）未开启交易，不能开仓；"
                     "平仓与撤单不受限",

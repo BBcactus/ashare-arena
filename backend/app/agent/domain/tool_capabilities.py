@@ -77,6 +77,10 @@ STRATEGY_WRITE_TOOLS: frozenset[str] = frozenset(
         # 账户级主打法（D2）：写自己已绑定账户的策略选择，不动钱；执行闸门在
         # trading 用例（绑定归属 + 账户白名单），不是工具可见性。
         "account_playbook_bind",
+        # 换角色申请（D4）：只是**提申请**，不改任何配置——批准权在 owner 的 REST。
+        # 归 strategy.write 而不是 OWNER_CONFIG_TOOLS：研究角色最需要用它申请开交易，
+        # 挂到 owner 配置面等于「想要权限的角色反而看不到求权限的入口」。
+        "agent_config_request",
     }
 )
 

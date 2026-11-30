@@ -36,7 +36,8 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: （池四工具 / 账户两工具 / 委托成交 / 风控两视角 / 龙虎榜两切面 / 候选两粒度 /
 #: 标的入口 / 任务三动作）。P0 已移除 capital_allocate / capital_withdraw，资金池只留
 #: 只读 capital_pool_get。2026-11-30 item 275 D2 新增账户级主打法绑定：76 → 77。
-EXPECTED_TOOL_COUNT = 77
+#: 2026-11-30 item 275 D4 新增换角色申请 agent_config_request：77 → 78。
+EXPECTED_TOOL_COUNT = 78
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -85,6 +86,8 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "output_read": ("GET", "/api/v1/agents/{agent_id}/outputs/{slug}"),
     # item 275 D2：账户级主打法（agent 只能改自己已绑定账户，白名单内）
     "account_playbook_bind": ("PUT", "/api/v1/agent/accounts/{account_id}/playbook"),
+    # item 275 D4：申请换角色（只提申请，批准权在 owner）
+    "agent_config_request": ("POST", "/api/v1/agent/config-requests"),
 }
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
@@ -112,6 +115,11 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     },
     "output_read": {"slug": "2026-11-26-盘后复盘"},
     "account_playbook_bind": {"account_id": agent_uuid(1), "playbook_id": 1},
+    "agent_config_request": {
+        "kind": "role",
+        "target": "稳健打板手",
+        "reason": "研究角色需要开仓权限",
+    },
 }
 
 
@@ -179,7 +187,7 @@ async def test_catalog_read_tools_registered_and_default_visible() -> None:
     assert CATALOG_READ_TOOLS <= names
     assert all(TOOL_CAPABILITIES[name] == CAP_STRATEGY_READ for name in CATALOG_READ_TOOLS)
     assert CATALOG_READ_TOOLS & OWNER_CONFIG_TOOLS == set()
-    assert EXPECTED_TOOL_COUNT == 77
+    assert EXPECTED_TOOL_COUNT == 78
 
 
 async def test_all_new_tools_registered() -> None:

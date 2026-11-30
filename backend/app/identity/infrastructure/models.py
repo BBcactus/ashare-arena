@@ -303,3 +303,50 @@ class AdminSession(Base):
     idle_expires_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(TZ)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class AgentConfigRequestRow(Base):
+    """agent 的配置变更申请（D4：申请-批准；本期只支持 `kind=role`）。
+
+    与 `agent` 故意**不建 FK**：agent 被硬删时申请要留档（谁在什么时候申请过什么），
+    外键会连带删掉这段历史。`owner_user_id` 也是快照——审批只由申请当时的 owner 做，
+    agent 过户后旧申请不给新 owner 批（避免「新人替旧人改授权的台账」）。
+
+    `event_id` 指向 `event.id`（不加 FK，事件表是共享内核，跨域只存 id）。
+    同一 agent + kind 同时只能有一条 pending（部分唯一索引），重复申请由用例拦成幂等返回。
+    """
+
+    __tablename__ = "agent_config_request"
+    __table_args__ = (
+        # owner 的待批列表：按归属人 + 状态过滤，id 倒序翻页
+        Index("ix_agent_config_request_owner", "owner_user_id", "status", "id"),
+        # agent 自查「我提的申请到哪了」
+        Index("ix_agent_config_request_agent", "agent_id", "id"),
+        # 防重复排队：同一 agent 的同一个 kind 只能有一条 pending
+        Index(
+            "uq_agent_config_request_pending",
+            "agent_id",
+            "kind",
+            unique=True,
+            postgresql_where=text("status = 'pending'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)  # 本期只有 role
+    current: Mapped[str] = mapped_column(TEXT, nullable=False)
+    requested: Mapped[str] = mapped_column(TEXT, nullable=False)
+    reason: Mapped[str] = mapped_column(TEXT, nullable=False)
+    status: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'pending'")
+    )
+    requested_by: Mapped[str] = mapped_column(TEXT, nullable=False)
+    requested_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+    decided_at: Mapped[datetime | None] = mapped_column(TZ)
+    decided_by: Mapped[str | None] = mapped_column(TEXT)
+    decision_note: Mapped[str | None] = mapped_column(TEXT)
+    event_id: Mapped[int | None] = mapped_column(ID)

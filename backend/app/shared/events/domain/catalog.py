@@ -52,6 +52,9 @@ EVENT_SEVERITY: dict[str, int] = {
     # 事件，也不该抢 P0/P1 的通道；已排队的同类唤醒直接合并，真正需要重建会话的下一次
     # 唤醒用 `rebuild_key` 判定。**不可退订**（配置事实变更的唯一通知渠道）。
     "agent.config_changed": int(Severity.P2),
+    # 配置变更申请（D4）：agent 想换角色，等 owner 批。P1 而不是 P2——它的读者是 owner，
+    # 不批就一直是 pending（agent 自己不会重试），跟「配置已改」那种知会不是一类。
+    "agent.config_requested": int(Severity.P1),
     # schedule（节律）
     "schedule.open": int(Severity.P1),
     "schedule.pre_plan": int(Severity.P1),
@@ -148,6 +151,10 @@ EVENT_LABELS: dict[str, EventLabel] = {
         "Agent 配置变更",
         "agent 的角色/打法/订阅/额度/mandate 等配置被修改",
     ),
+    "agent.config_requested": EventLabel(
+        "配置申请待批",
+        "agent 申请更换角色（本期只支持角色），等 owner 在「我的 Agent」批准或拒绝",
+    ),
     "agent.self_trigger": EventLabel(
         "自建触发", "agent 自己投一条事件提醒自己（每天上限 3 条，与主动看盘各自独立计数）"
     ),
@@ -237,6 +244,7 @@ EVENT_ORIGINS: dict[str, str] = {
     "agent.deleted": "human",
     "agent.status_changed": "human",
     "agent.config_changed": "human",
+    "agent.config_requested": "agent",
     "agent.self_trigger": "agent",
     "agent.task_assigned": "agent",
     "agent.task_status": "agent",

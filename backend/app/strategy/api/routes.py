@@ -49,6 +49,7 @@ from app.strategy.application.roles import (
 )
 from app.strategy.infrastructure.mandate_defaults import SqlMandateDefaults
 from app.strategy.infrastructure.repository import SqlPlaybookRepository, SqlRoleRepository
+from app.strategy.infrastructure.role_references import SqlRoleReferenceRepository
 
 router = APIRouter(prefix="/api/v1/strategy", tags=["strategy"])
 
@@ -568,7 +569,9 @@ async def update_role(
 ):
     """更新角色；只有创建者本人或管理员能改（他人的公开角色只读）。"""
     _reject_agent_profile_fields(actor, body)
-    result = await UpdateRole(SqlRoleRepository(session)).execute(
+    result = await UpdateRole(
+        SqlRoleRepository(session), SqlRoleReferenceRepository(session)
+    ).execute(
         name,
         mandate=body.mandate,
         allowed_playbooks=body.allowed_playbooks,
@@ -608,7 +611,9 @@ async def update_role(
 @router.delete("/roles/{name}")
 async def delete_role(session: _SessionDep, actor: _ActorDep, name: _NamePath):
     """删除角色：只允许删自己创建的（管理员可删任意）；预设/他人角色 404/403。"""
-    result = await DeleteRole(SqlRoleRepository(session)).execute(
+    result = await DeleteRole(
+        SqlRoleRepository(session), SqlRoleReferenceRepository(session)
+    ).execute(
         name, actor_user_id=actor.user_id, actor_is_admin=actor.is_admin
     )
     await _audit(

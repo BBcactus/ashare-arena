@@ -87,6 +87,8 @@ EXPECTED_TABLES = {
     "principal",
     "agent",
     "agent_playbook_link",
+    # agent 申请换配置的审批台账（D4）
+    "agent_config_request",
     "apikey",
     "pairing_code",
     "principal_session",
@@ -129,6 +131,7 @@ EXPECTED_TABLES = {
 
 # 每一张行情表都必须带 ingested_at（双时间戳铁律，docs/time-semantics.md）
 MARKETDATA_TABLES = EXPECTED_TABLES - {
+    "agent_config_request",
     "news_batch_event",
     "subscription_skip",
     "audit_log",
