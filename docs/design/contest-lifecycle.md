@@ -14,7 +14,7 @@ code_anchor: [backend/app/competition/application/contests.py, backend/app/compe
 
 ## 0. 一句话结论
 
-比赛主链路（建赛 → 报名 → 建户 → 开赛 → 结算 → 归档）**已通**，但 owner 目标流程里有 **5 个关键口径没落地**：
+比赛主链路（建赛 → 报名 → 建户 → 开赛 → 结算 → 归档）**已通**；owner 目标流程里曾有 **5 个关键口径没落地**，其中第 1 条已由 item 361 落地（2026-11-30），其余 4 条仍缺：
 
 1. ~~**「报名后账户边界锁定、无法交易，开赛才解锁」没实现**~~——**已落地（item 361，2026-11-30）**：`backend/app/trading/application/contest_gate.py::ensure_contest_trading_open` 在 `place_order` 里按 `Contest.phase` 拦开仓，`running` 才放行；口径见 `docs/risk-control.md` §五·补四。原状：账户在报名/审批通过时即建，且**立即可交易**，下单链路没有任何 contest 状态闸门（`backend/app/trading/application/orders.py:121-138` 注释明写「比赛账户可交易」）。
 2. **「取消报名 = 删账户、退本金」只退报名费**——`CancelEntry` 只把报名费原路退回，**不归档/不删账户、不退回本金**（`contests.py:596-651`）。
