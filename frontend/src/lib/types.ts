@@ -488,6 +488,8 @@ export interface LhbSeatRow {
   seat_type: string;
   seat_code?: string | null;
   alias?: string | null;
+  grade?: string | null;
+  tags?: string[];
   total_buy_rio?: string | null;
   rise_prob_3d?: string | null;
 }
@@ -498,6 +500,8 @@ export interface LhbTopSeat {
   seat_code: string | null;
   seat_type: string;
   alias: string | null;
+  grade?: string | null;
+  tags?: string[];
   amount: string;
 }
 
