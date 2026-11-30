@@ -453,6 +453,26 @@ def test_capabilities_cover_listener_features() -> None:
     assert set(CAPABILITIES) >= {"turn_stream", "blocks", "cancel", "room_chat", "attachments"}
 
 
+def test_release_version_has_single_source() -> None:
+    """发布版本只能出现在 `listener/__init__.py`：接口、心跳、安装脚本都从它读。
+
+    踩过的坑：能力更新了但版本没 bump，`/listener/version` 与心跳都显示「已最新」，
+    自动更新通道静默失效，owner 只能手工换包。版本号一旦散落成第二处常量，
+    两处比对就会各说各话。能力下限（如「要求 listener ≥ 1.2.0」）不是发布版本，
+    不受这条约束。
+    """
+    package_init = (
+        Path(__file__).resolve().parents[1] / "app" / "agent" / "listener" / "__init__.py"
+    )
+    app_root = package_init.parents[2]  # backend/app
+    offenders = sorted(
+        path.relative_to(app_root).as_posix()
+        for path in app_root.rglob("*.py")
+        if path != package_init and __version__ in path.read_text(encoding="utf-8")
+    )
+    assert offenders == []
+
+
 def test_run_script_rereads_version_inside_the_loop() -> None:
     # 自更新只改 current.txt；如果 cd 写在循环外，同一个 cmd 进程会一直跑安装时那一版
     # （实测踩过：更新写成功、进程始终是旧版本）。顺序断言比字符串存在更贴近这个约束。

@@ -1176,6 +1176,10 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 
 - 版本只有一个真相：`backend/app/agent/listener/__init__.py` 的 `__version__`；能力清单是同一文件的
   `CAPABILITIES`。运行包、`/listener/version`、心跳上报全部从这里取，不重复写。
+  当前发布版本 **1.2.1**。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
+  **能力下限**，不是发布版本，不要把下限常量跟着一起 bump。`tests/test_listener_distribution.py::
+  test_release_version_has_single_source` 会扫描 `backend/app/**/*.py`，发布版本串只允许出现在
+  `listener/__init__.py`，防止哪天又在接口或脚本里写死第二处。
   **改了「收尾回传什么字段」一定要动版本号**：0.4.0 之后仓库里加了 token 上报（item 132/111），
   但版本号没变，于是本机 0.4.0 的包在 `/listener/version` 里看起来「已是最新」，实际缺能力——
   用户侧永远不会被提示升级，`token_used` 就一直 0。现在 `token_usage` / `codex_json` 两项能力
@@ -1198,6 +1202,15 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
   不生效）；macOS/Linux 用 systemd `Restart=always`。循环**每一轮都重读 `current.txt`**，这是自更新能
   真正生效的关键（`cd` 写在循环外，同一个 cmd 进程会一直跑安装时那一版——实测踩过）。
 - 老 listener 兼容：心跳 body 可选，没带 version 的按「未知版本」处理，不会因此被判为可更新而误催。
+- **技能包同步（skill_sync）**：`skill_sync.py` 正常换装是「旧目录改名 `.prev` → 临时目录改名正式名」。
+  Windows 上目标目录里任一文件被别的进程打开（杀软扫描 / 编辑器 / 正在跑的子进程）时改名会报
+  `WinError 5`（拒绝访问）或 `WinError 32`（文件被占用）；此时退回**就地覆盖**：按清单逐个
+  `copy2` 覆盖未被锁的文件，被覆盖的旧文件先备份到 `<技能目录>.bak-<时间戳>-<4位>`，新
+  `manifest.json` 最后写（保持「目录里出现新清单才算整包完整」）。成功记日志
+  `skill_sync.fallback_copy`；仍失败才抛 `SkillSyncError`，错误信息带具体文件路径、备份目录与
+  原始异常。POSIX 与普通 `OSError` 不走这条路（行为不变）。兜底不删「新包已移除的旧文件」——
+  它们此刻多半正被占用，删不掉，留给下一次正常换装清理；备份目录也不会自动清理，确认新版
+  稳定后由用户/维护者删除。
 
 ### 15.1 分发链路踩过的坑
 
@@ -1213,6 +1226,7 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 | `status` 显示 `listener 进程: 0` 但确实在跑 | 命令行特征写成 `$Root\run_listener.py`，实际入口在 pkg 子目录 | 匹配 `run_listener.py` + 含 `$Root`；计数用 `@($procs).Count` |
 | 前端一直「离线」，`last_seen_at` 停在很久以前 | `list_channels` 返回的是 datetime 而非行快照，`presence` 取 `getattr(row,"listener_version")` 恒空；并发首次心跳插出重复行，读到了旧那行 | 返回 `SimpleNamespace(last_seen_at, listener_version, capabilities)`；查询 `order_by(id)`；`touch_channel` 收敛同 (agent_id,kind) 的重复行 |
 | 自更新写成功，但进程版本一直没变 | `run.cmd` 的 `cd pkg/<ver>` 在守护循环**外面**，同一 cmd 进程反复拉起 python 时 cwd 早已固定 | 版本读取与 `cd` 都挪进循环，每轮重读 `current.txt` |
+| 技能包同步失败 `WinError 5/32` | 目标目录里有文件被占用，`rename` 换不了目录 | `skill_sync` 退回逐文件就地覆盖，旧文件备份 `.bak-<时间戳>`，日志 `skill_sync.fallback_copy` |
 | 重装后新旧两个 listener 同时跑、互相抢锁 | `Stop-Listener` 只按 `python.exe` 匹配，守护循环的 `cmd.exe` 没被杀，继续在旧目录里拉进程 | 先按 `cmd.exe` + `run.cmd` 特征杀循环，再杀 python |
 | 安装脚本说「已连上 vX」，但那个版本号是上一次的 | 在线状态有 90 秒 TTL，`Wait-Online` 只看 `online` 就读到了旧实例的心跳 | `Wait-Online` 增加 `$Expect`，要求 `listener_version` 与服务端发布版本一致 |
 | 重装报「已连上」，实际一个新实例都没起 | 同版本重装时旧心跳同时满足 `online` 与 `$Expect`；旧进程占锁让新进程以退出码 2 静默退出 | 装完另看本机进程与日志启动时间；根治要 `last_seen_at >= 安装开始` 或 `boot_id`（见 `docs/audit-2026-11-24-rebind.md` §A1） |
