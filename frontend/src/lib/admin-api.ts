@@ -333,6 +333,7 @@ export function deletePlatformUser(userId: UserId, confirm: string) {
 
 export interface AdminContestInput {
   name: string;
+  prompt_text?: string;
   params?: import("@/lib/competition-types").ContestParams;
   start_date: string;
   end_date?: string;

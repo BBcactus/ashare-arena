@@ -3,6 +3,7 @@ import { EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
+import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,6 +28,16 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  getAdminContestPrompt,
+  listAdminContestPromptPresets,
+  updateAdminContestPrompt,
+  type AdminContestPromptPreset,
+} from "@/lib/admin-contest-api";
+import {
+  recommendedPromptPresetKey,
+  withOptionalPromptText,
+} from "@/lib/admin-contest-prompts";
 import { beijingToday } from "@/lib/time";
 import {
   approveAdminEntry,
@@ -192,10 +203,16 @@ function CreateContestDialog({ onCreated }: { onCreated: () => void }) {
   const [fee, setFee] = useState("0");
   const [eligibility, setEligibility] = useState<ContestEligibility>("open");
   const [params, setParams] = useState<ParamDraft>(DEFAULT_PARAMS_DRAFT);
+  const [promptText, setPromptText] = useState("");
+  const presets = useQuery({
+    queryKey: ["admin", "contest-prompt-presets"],
+    queryFn: listAdminContestPromptPresets,
+    staleTime: 5 * 60_000,
+  });
   const mutation = useMutation({ mutationFn: createAdminContest });
 
   const submit = () => {
-    const input: AdminContestInput = {
+    const baseInput: AdminContestInput = {
       name: name.trim(),
       start_date: startDate,
       duration,
@@ -204,12 +221,15 @@ function CreateContestDialog({ onCreated }: { onCreated: () => void }) {
       eligibility,
       params: payloadFromDraft(params),
     };
+    const input = withOptionalPromptText(baseInput, promptText);
     mutation.mutate(input, {
       onSuccess: () => {
         setName("");
+        setPromptText("");
         setOpen(false);
         onCreated();
       },
+      onError: (error) => toast.error(error.message),
     });
   };
 
@@ -221,7 +241,7 @@ function CreateContestDialog({ onCreated }: { onCreated: () => void }) {
           新建赛事
         </Button>
       </DialogTrigger>
-      <DialogContent>
+      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>新建赛事</DialogTitle>
         </DialogHeader>
@@ -272,6 +292,26 @@ function CreateContestDialog({ onCreated }: { onCreated: () => void }) {
             <ParamFields value={params} onChange={setParams} />
           </div>
           <div className="space-y-1.5">
+            <Label htmlFor="contest-prompt">比赛提示词</Label>
+            <PromptPresetButtons
+              presets={presets.data ?? []}
+              loading={presets.isLoading}
+              activeKey={recommendedPromptPresetKey(duration)}
+              onApply={(preset) => {
+                setPromptText(preset.text);
+                toast.success(`已套用 ${preset.name} 模板，可继续修改`);
+              }}
+            />
+            <Textarea
+              id="contest-prompt"
+              rows={10}
+              value={promptText}
+              onChange={(event) => setPromptText(event.target.value)}
+              placeholder="留空时由系统根据赛制条件生成提示词"
+              className="max-h-64 resize-y overflow-y-auto font-mono text-xs"
+            />
+          </div>
+          <div className="space-y-1.5">
             <Label htmlFor="contest-fee">报名费</Label>
             <Input
               id="contest-fee"
@@ -304,6 +344,122 @@ function CreateContestDialog({ onCreated }: { onCreated: () => void }) {
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+function PromptPresetButtons({
+  presets,
+  loading,
+  activeKey,
+  onApply,
+}: {
+  presets: AdminContestPromptPreset[];
+  loading: boolean;
+  activeKey?: string;
+  onApply: (preset: AdminContestPromptPreset) => void;
+}) {
+  if (loading) return <Skeleton className="h-8 w-full" />;
+  return (
+    <div className="flex flex-wrap gap-1.5" aria-label="提示词模板">
+      {presets.map((preset) => (
+        <Button
+          key={preset.key}
+          type="button"
+          size="sm"
+          variant={preset.key === activeKey ? "secondary" : "outline"}
+          className="h-8"
+          onClick={() => onApply(preset)}
+        >
+          {preset.name}
+        </Button>
+      ))}
+    </div>
+  );
+}
+
+function ContestPromptCard({ contestId }: { contestId: number }) {
+  const queryClient = useQueryClient();
+  const prompt = useQuery({
+    queryKey: ["admin", "contest-prompt", contestId],
+    queryFn: () => getAdminContestPrompt(contestId),
+  });
+  const presets = useQuery({
+    queryKey: ["admin", "contest-prompt-presets"],
+    queryFn: listAdminContestPromptPresets,
+    staleTime: 5 * 60_000,
+  });
+  const [text, setText] = useState<string | null>(null);
+  const currentText = text ?? prompt.data?.prompt_text ?? "";
+  const save = useMutation({
+    mutationFn: () => updateAdminContestPrompt(contestId, currentText),
+    onSuccess: () => {
+      setText(null);
+      void queryClient.invalidateQueries({ queryKey: ["admin", "contest-prompt", contestId] });
+      toast.success("比赛提示词已保存");
+    },
+    onError: (error) => toast.error(error.message),
+  });
+
+  return (
+    <Card>
+      <CardHeaderRow>
+        <CardTitle className="text-base">比赛提示词</CardTitle>
+        {prompt.data?.prompt_version != null ? (
+          <Badge variant="outline">v{prompt.data.prompt_version}</Badge>
+        ) : null}
+      </CardHeaderRow>
+      <CardContent className="space-y-3">
+        {prompt.isLoading ? (
+          <div className="space-y-2">
+            <Skeleton className="h-8 w-full" />
+            <Skeleton className="h-40 w-full" />
+          </div>
+        ) : prompt.isError ? (
+          <p className="text-sm text-destructive">{prompt.error.message}</p>
+        ) : (
+          <>
+            {!prompt.data?.editable ? (
+              <p className="text-xs text-muted-foreground">已开赛不可修改</p>
+            ) : (
+              <PromptPresetButtons
+                presets={presets.data ?? []}
+                loading={presets.isLoading}
+                onApply={(preset) => {
+                  setText(preset.text);
+                  toast.success(`已套用 ${preset.name} 模板，可继续修改`);
+                }}
+              />
+            )}
+            {currentText.trim() ? (
+              <Textarea
+                value={currentText}
+                onChange={(event) => setText(event.target.value)}
+                readOnly={!prompt.data?.editable}
+                rows={10}
+                className="max-h-96 resize-y overflow-y-auto font-mono text-xs"
+                aria-label="比赛提示词内容"
+              />
+            ) : (
+              <p className="rounded-md border border-dashed p-4 text-sm text-muted-foreground">尚未生成</p>
+            )}
+            {prompt.data?.editable ? (
+              <div className="flex justify-end">
+                <Button
+                  disabled={
+                    save.isPending ||
+                    !currentText.trim() ||
+                    currentText === (prompt.data.prompt_text ?? "")
+                  }
+                  onClick={() => save.mutate()}
+                >
+                  {save.isPending ? "保存中…" : "保存提示词"}
+                </Button>
+              </div>
+            ) : null}
+          </>
+        )}
+      </CardContent>
+    </Card>
   );
 }
 
@@ -689,6 +845,7 @@ export function AdminContestsPage() {
                 </CardContent>
               </Card>
 
+              <ContestPromptCard contestId={selected.id} />
               <EntriesCard contestId={selected.id} />
             </div>
           ) : null}
