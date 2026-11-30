@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：比赛账户禁止追加本金——入金只认报名首次注资（item 374，2026-11-30 报）
+
+- 背景（`docs/design/contest-lifecycle.md` 缺口 ③）：比赛比的是同一笔 `initial_capital` 下的收益率，但 `AllocateCapital` 只校验归档/池余额/单账户上限，**没有任何比赛账户判据**——owner 自助、agent 或管理员都能在赛中给比赛账户加钱翻本。
+- 判据：新增 `backend/app/trading/application/contest_gate.py::ensure_contest_topup_allowed(repo, account, *, today)`，与 `ensure_contest_trading_open` 同模块（比赛账户闸门只此一处）。对 `account.is_contest` 一律抛 409 `contest.topup_forbidden`，message 固定「比赛账户在赛期内不可追加本金」，detail 带 `contest_id / contest / status / phase / account_id / start_date / end_date / hint`；比赛行读不到时 fail-closed 抛 `contest.not_found`（detail 带 contest_id/account_id）。
+- 接入点：`backend/app/trading/application/capital.py::AllocateCapital.execute` 在 `account.archived` 之后、额度校验之前调用；`initial_funding: bool = False` 是本片新增的唯一放行开关，`True` 只由 `backend/app/competition/application/contests.py::_fund_contest_account` 传（报名/审批通过建户的首次注资），并经 `TradingAccountPort.allocate_capital`（competition domain）与 `TradingAccountAdapter.allocate_capital`（infrastructure）透传。API 层不暴露该参数。
+- 为什么按 `is_contest` 全阶段拦、不看 `allow_transfer` / phase：比赛期间随时能加钱等于允许翻本，破坏同一起跑线；`allow_transfer` 目前没有执行点（缺口 #8），若按它放行等于给「配置了 true 的赛事」开后门。因此从报名（applying）到结算/归档一律拒，phase 只进 detail 供调用方定位，不参与放行。
+- 入口核查（owner 要求的三条）：①**owner 自助分配**存在（`POST /api/v1/my/accounts/{id}/allocate` → `AllocateCapital`），已拦；②**agent 分配**没有入口——MCP 挪本金工具已移除（`backend/app/identity/api/install_docs.py:393-395`），agent 只有只读 `capital_pool_get`（`backend/app/agent/domain/tool_capabilities.py:125,149`），无代码可拦；③**管理员充值**只有池级 `AdminGrantCapital`（`POST /api/v1/admin/capital/{principal_id}/grant`，`account_id` 恒空，不进账户），管理端没有账户级充值/改现金的接口（`PATCH /admin/accounts/{id}` 只改名）。池里的钱要进比赛账户仍只能走 `AllocateCapital`，因此三条入口在同一个判据收口。
+- 不受影响：出金方向不动——`WithdrawCapital` 原有 `capital.contest_locked` 保留；赛后归档 `refund_archived_account` 全额回流本金池；成交卖出回款（`matching.py`）是赛内资金流转，不是追加本金。与 item 371 的衔接：报名费改从**本金池**扣（`charge_pool_fee`）后，`_fund_contest_account` 里的 `allocate_capital(initial_capital, initial_funding=True)` 仍是比赛账户唯一入金，池级扣费不经过本闸。
+- 测试：`backend/tests/test_capital_pool.py` 新增 5 条（running / applying / finished 三阶段拒 + detail 断言、比赛行缺失 fail-closed、`initial_funding=True` 放行），并给假仓储补 `contest_gates` / `contest_trade_gate`；`test_withdraw_rejects_contest_account` 的注资改为走 `initial_funding=True`（原先直接分配，加闸后会被拒）。新增真库用例 `backend/tests/test_contest_no_topup_db.py`：临时 `contest` + `capital_account` 行，用真 `SqlTradingRepository` 跑 `AllocateCapital`，断言 `contest.topup_forbidden` / phase=running、账户现金与本金池一分未动、无流水残留；另一条断言首次注资在真库链路照常扣池（100000 → 池 900000）。`test_competition.py` 的假 `TradingAccountPort` 补 `initial_funding` 形参。
+- 文档：`docs/design/contest-lifecycle.md`（§0 结论、§1.6 `allow_transfer` 行、§2 缺口 3 标已落地 + 新增已实现 10）；`docs/account-ledger.md`（`contest_id` 字段口径 + 防跑偏铁律 2 改为「双向锁死」）；`docs/contest-config.md`（`initial_capital` / `allow_transfer` 两行）；`docs/api-reference.md`（`/my/accounts/{id}/allocate` 错误码）。
+- 边界：`allow_transfer` 仍未参数化（`docs/design/contest-lifecycle.md` 缺口 #8），当前口径是比赛账户一律禁双向划转；`CreateAccount` 虽带 `source` 形参，但唯一调用方（管理端建户）不暴露该参数，且不写 `contest_id`，不构成绕过路径。
+- 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`，已 rebase 到 origin/develop `e9336643`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests -q` → `4232 passed, 6 skipped`（含本片新增 7 条）EXIT=0；`scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
+
 ### ✅ 已落地：报名费改从用户本金池扣，比赛账户不再一开局就 -1%（item 371，2026-11-30 报）
 
 - 背景（owner 2026-11-30）：「报名先验资，是否能交的起报名费+分配账户的金额……不过好像报名时是从账户中扣除，就是上来先亏损 1%……但是我更希望是，报名或开赛当天账户是完整的没有亏损的，除非产生了交易。」验资已经有了（`ensure_pool_funds` 校验 `initial_capital + entry_fee`），但报名费当时是**从比赛账户可用现金扣**（`charge(account_id, fee, ledger_type="contest_entry")`），于是 10000 报 100 的比赛，账户起手 `cash = 9900`，开局就 -1% 计入收益榜。

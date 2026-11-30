@@ -477,6 +477,8 @@ async def _fund_contest_account(
         contest.initial_capital,
         note=f"contest:{contest.id}:capital",
         dedupe_key=f"contest:{contest.id}:capital:{agent.agent_id}",
+        # 这是比赛账户唯一允许的入金（item 374）：赛期内再分配会被 AllocateCapital 拒
+        initial_funding=True,
     )
     if fee > 0 and not await trading.charge_pool_fee(
         principal_id,

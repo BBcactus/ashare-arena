@@ -2,7 +2,7 @@
 title: 账户资金模型
 aliases: [Account Ledger, 资金账务]
 status: stable
-updated: 2026-11-23
+updated: 2026-11-30
 tags: [doc/reference, domain/trading, domain/account]
 code_anchor: [backend/app/trading]
 ---
@@ -37,7 +37,7 @@ code_anchor: [backend/app/trading]
 | cash | numeric | 现金余额 |
 | frozen_cash | numeric | 冻结资金（挂单买入）★ 新增 |
 | withdrawable_cash | numeric | 可取资金 ★ 新增（比赛账户恒 0） |
-| contest_id | bigint NULL | 非空 = 比赛账户（一场比赛一个 agent 一个账户，部分唯一 `(contest_id, owner_agent_id)`） |
+| contest_id | bigint NULL | 非空 = 比赛账户（一场比赛一个 agent 一个账户，部分唯一 `(contest_id, owner_agent_id)`）。本金只能来自报名建户的首次注资，赛内不可追加；赛后归档全额回流 |
 | owner_agent_id | bigint NULL | 比赛账户归属 agent |
 
 > **个人账户口径**：`get_account_by_principal` 只取 `contest_id IS NULL` 的未归档账户，
@@ -143,7 +143,7 @@ available_cash = cash − frozen_cash
 ## 六、防跑偏铁律
 
 1. **资金三态必须拆**：下单检查用 `available_cash`（= cash − frozen），不是 `cash`。
-2. **比赛账户禁提现**：`withdrawable_cash` 恒 0，出入金只在开赛前/结算后。
+2. **比赛账户资金双向锁死**：`withdrawable_cash` 恒 0（不能转出）；`AllocateCapital` 对 `is_contest` 账户一律拒绝追加本金（`contest.topup_forbidden`，detail 带 `contest_id/phase`，item 374）——只有报名建户的首次注资（`initial_funding=True`，仅 `_fund_contest_account` 传）能入金。赛后归档 `refund_archived_account` 全额回流是出金，不受此限。
 3. **T+1 是证券约束不是资金约束**：卖出资金 T+0 可用（可再买）、T+1 才可取；别把「当天买当天不能卖」理解成「资金也要 T+1」。
 4. **ledger 是 append-only**：只 insert 不改删，改错靠冲正行（负数对冲），不物理删。
 5. **四表同事务**：trade + position + ledger + capital_account 缺一即账实不符。

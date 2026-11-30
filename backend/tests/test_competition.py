@@ -214,7 +214,10 @@ class FakeTrading:
         *,
         note: str = "",
         dedupe_key: str | None = None,
+        initial_funding: bool = False,
     ) -> None:
+        # item 374：比赛账户只有首次注资（initial_funding=True）能进来；这个假实现
+        # 不做闸门判定（真闸门在 AllocateCapital，见 test_capital_pool.py）。
         if dedupe_key and dedupe_key in self._seen:
             return
         available = self.pools.setdefault(principal_id, Decimal("1000000.00"))

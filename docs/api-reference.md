@@ -204,13 +204,15 @@ code_anchor: [backend/app]
 钱只有一份：**先在本金池，再从池里分配到账户**。池是 `user_capital`（一人一行，首访自动建，默认 100 万），
 流水是 `capital_transfer`（append-only）。账户的钱只能从池里拿，销户/归档退回池；
 单账户现金上限 100 万（`MAX_ACCOUNT_CASH`）、最多 5 个活跃个人账户（`MAX_ACTIVE_ACCOUNTS`）。
+比赛账户（`contest_id` 非空）本金双向锁死：入金只认报名建户的首次注资，`/allocate` 返回 409
+`contest.topup_forbidden`（detail 带 `contest_id` / `phase`，item 374）；`/withdraw` 返回 409 `capital.contest_locked`。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/my/capital` | 我的池：`total_capital` / `available_capital` / `allocated_capital` / `accounts{active,limit}` / `max_account_cash` / `deposit_limits{max_per_request, daily_limit, daily_used, daily_remaining}` |
 | GET | `/my/capital/transfers?limit=` | 池流水（倒序）：`kind` ∈ `allocate` / `withdraw` / `refund` / `admin_grant` / `deposit` |
 | POST | `/my/accounts` | 开户并从池分配 `{name?, amount, role_name?}`；`role_name` 回填角色 mandate / 打法 / 禁买，板块默认 `{main}` |
-| POST | `/my/accounts/{id}/allocate` | 从池追加到账户 `{amount}` |
+| POST | `/my/accounts/{id}/allocate` | 从池追加到账户 `{amount}`；比赛账户 409 `contest.topup_forbidden`（item 374） |
 | POST | `/my/accounts/{id}/withdraw` | 从账户转回池 `{amount}` |
 | POST | `/my/capital/deposit` | ~~owner 自助模拟入账~~ **item 281 起停用**：默认 403 `capital.deposit_disabled`（路由保留，`CAPITAL_DEPOSIT_ENABLED` 可重开） |
 

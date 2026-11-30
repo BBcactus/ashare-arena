@@ -203,6 +203,7 @@ class TradingAccountAdapter:
         *,
         note: str = "",
         dedupe_key: str | None = None,
+        initial_funding: bool = False,
     ) -> None:
         async with trading_repo_scope() as repo:
             await AllocateCapital(repo).execute(
@@ -211,6 +212,7 @@ class TradingAccountAdapter:
                 amount=amount,
                 note=note,
                 dedupe_key=dedupe_key,
+                initial_funding=initial_funding,
                 # 比赛入金与手工分配在 agent 眼里不是一件事（§5.8.2 kind 枚举）
                 capital_kind="contest_fund",
             )

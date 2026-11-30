@@ -163,8 +163,13 @@ class TradingAccountPort(Protocol):
         *,
         note: str = "",
         dedupe_key: str | None = None,
+        initial_funding: bool = False,
     ) -> None:
-        """从用户本金池分配本金进账户（比赛账户初始资金走这条路）。"""
+        """从用户本金池分配本金进账户（比赛账户初始资金走这条路）。
+
+        `initial_funding=True` 只由报名建户的首次注资传（item 374）：交易域的
+        `AllocateCapital` 会拒绝比赛账户的任何其它分配，默认 False 是安全的一侧。
+        """
 
     async def charge_pool_fee(
         self,
