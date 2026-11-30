@@ -17,7 +17,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 
 - **登记与产生**。发布接口校验类型。下表有 3 类已登记、在仓库内未找到自动发布调用的行情事件，已逐行标出。通用 `POST /api/v1/events` 可显式发布已登记类型。管理端 `POST /api/v1/admin/events/publish` 也可人工发布，记 `origin=admin:{actor_id}`，只接受 P0/P1，缺省取 P0。
 - **事实与来源**。`type` 命名为 `领域.动作`。`subject_type/subject_id` 标识业务主体，`as_of` 是事实时点，`created_at` 是入库时点，`trace_id` 用于串联日志。订阅页展示的来源分类取自 `EVENT_ORIGINS`，事件行的 `origin` 取自生产调用，例如采集资讯的分类为 `scheduler`，实际行写 `rule`。
-- **去重与级别**。`event.dedupe_key` 全局唯一，首次发布才会匹配订阅。通用发布缺键时生成带 UUID 的键，多次调用会形成多条事实。下表的 P0/P1/P2 是缺省严重度，实际投递取事件行的值。入队优先级取 `min(policy.priority, severity)`，`run_after` 决定何时可认领。P0 可绕过发布时的静默、日预算和冷却，仍须通过订阅与受众匹配。
+- **去重与级别**。`event.dedupe_key` 全局唯一，首次发布才会匹配订阅。通用发布缺键时生成带 UUID 的键，多次调用会形成多条事实。下表的 P0/P1/P2 是缺省严重度，实际投递取事件行的值。入队优先级是**队列刻度** `2 - min(policy.priority, severity)`（越大越急，见 [priority.py](../backend/app/shared/events/domain/priority.py)），`human.directive` 固定最高档 2，`run_after` 决定何时可认领。P0 可绕过发布时的静默、日预算和冷却，仍须通过订阅与受众匹配。
 - **表中受众**。「订阅者」表示候选策略中匹配 `on` 和 `where` 的 Agent。「定向」还要求 `target_agent_id` 匹配或 `agent.*` 的 `payload.agent_id` 匹配。「账户」指 `trading.*`、`risk.*` 经已装配的 `SqlAccountAudience` 只保留仍绑定该账户的 active Agent。缺少可解析的 `account_id` 或未装配该查询时，仍按其余匹配条件投递；查到空集合时无人入队。`origin=agent:{id}` 在事件入库后 60 秒内触发同 Agent 的回灌保护。
 - **显示名**。表中中文名对应 `EVENT_LABELS`。修改时同步[后端目录](../backend/app/shared/events/domain/catalog.py)和[前端目录](../frontend/src/lib/event-catalog.ts)。
 

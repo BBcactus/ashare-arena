@@ -86,7 +86,7 @@ flowchart TD
 |---|---|
 | `on` | 至少一个注册类型或能覆盖已注册类型的 `域.*`，任一命中即可。7 个 P0 类型在建 Agent 时默认订阅；订阅写接口强制保留的是 `agent.config_changed`，也可用 `agent.*` 覆盖。 |
 | `where` | 对整个策略共用，逐项读取 `payload` 顶层字段，所有条件都要成立。支持等值、`in`、`gt/gte/lt/lte`。例如 `{"code":{"in":["600000","000001"]}}` 也会过滤同策略下不带 `code` 的指令或配置事件。 |
-| `priority` | 队列排序取 `min(policy.priority, event.severity)`，0 最靠前。是否绕过发布预算取决于事件自身 severity。把订阅设为 0 只会提前排序。 |
+| `priority` | P 级（0 最急 / 2 最不急）。入队时换算成队列刻度 `2 - min(policy.priority, event.severity)`，认领按该刻度**降序**取，所以 P0 最靠前；`human.directive` 固定最高档 2。是否绕过发布预算取决于事件自身 severity。把订阅设为 0 只会提前排序。 |
 | `budget` | `quiet_hours` 取上海整点的左闭右开区间，支持跨午夜；同起止表示空区间。`max_wakes_per_day`、`max_tokens_per_day`、`cooldown_seconds_by_type` 与 `coalesce_ms` 分别控制当日新队列行数、token 上限、逐类型间隔和最早可领时间。 |
 
 owner 通过 `GET/PUT /api/v1/my/agents/{id}/subscription` 读取或整条替换，也可用子路径 `PATCH …/budget` 只改每日唤醒数、`PUT …/types/{type}` 改一类的订阅和间隔。从 `market.*` 取消一项，会保留当前注册表中原先被覆盖的其他具体类型。Agent 通过 MCP `subscribe_list` / `subscribe_update` 对应 `GET/PATCH /api/v1/agent/subscription`。PATCH 保留省略的字段，显式传入 `budget` 会替换整个预算对象。修改只影响随后发生的匹配，旧队列另有状态。[订阅路由](../backend/app/shared/events/api/subscription_routes.py)

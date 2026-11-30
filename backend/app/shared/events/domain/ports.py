@@ -214,7 +214,9 @@ class EventStorePort(Protocol):
         status: str,
         attempts: int | None = None,
         run_after: datetime | None = None,
-    ) -> None: ...
+        priority: int | None = None,
+    ) -> None:
+        """改唤醒项状态；`priority` 只在重放时按新刻度重算（队列刻度，越大越急）。"""
 
     async def list_wakes(
         self,

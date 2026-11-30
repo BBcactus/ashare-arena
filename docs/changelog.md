@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：人类消息高优旁路（`human.directive` 不再被行情批饿住，2026-11-30）
+
+- 问题：人在前端发消息后常「等待 agent 认领」好几分钟，排在后面的行情/定时批先跑完。人发消息的时延直接等于当前 run 的剩余墙钟时间。
+- 根因：`wake_queue.priority` 有两套相反的刻度被混用——`wake_policy.priority` 是 P 级（0 最急），入队写 `min(policy.priority, event.severity)`（P0→0 最小），而 `claim_wakes` 按 `priority` **升序**取，于是 P0 反而排最后；`human.directive` 也没有任何抬权，与 P2 行情批同档靠 `created_at` 排队。
+- 队列刻度收口：新增 `backend/app/shared/events/domain/priority.py` 的 `wake_priority(policy_priority, severity) = clamp(2 - min(policy.priority, severity), 0, 2)` 与 `MAX_WAKE_PRIORITY = 2`、`HUMAN_DIRECTIVE`。`wake_policy.priority` 的 P 级语义**不动**（订阅页/`prompt.py` 仍按 P0/P1/P2 展示），只改入队时的换算；`human.directive` 入队固定 `priority=2`，不经 policy/severity。
+- 认领排序：`SqlEventStore.claim_wakes` 改 `order_by(urgent.desc(), WakeQueue.priority.desc(), WakeQueue.created_at, WakeQueue.id)`，`ix_wake_queue_status_run_after (status, priority, run_after)` 仍能被命中（无新迁移）。`attach_ready_market_event` 与 `batch_delivery` 的资讯批候选合并从 `min` 改 `max`（抬上去的档位不会被后来的低档事件降回来），候选排序同步改降序；`list_wakes_for_events` 展示也改降序，与认领顺序一致。
+- 入队即唤醒：新增 `backend/app/shared/events/application/wake_signal.py`（进程内广播，每次 `wait` 现建 future，规避 `asyncio.Event` 在 3.12 上绑死首个 loop）；`human.directive` 入队成功后 `notify_wake_queued()`，`stream_events` 的 `await asyncio.sleep(SSE_TICK_SECONDS)` 换成 `await wait_wake_queued(SSE_TICK_SECONDS)`——有人类消息落队立刻 peek 推送，不等 2 秒轮询。
+- 忙碌场景的实际行为：`busy`（本 Agent 有 claimed/running 项）只挡资讯批次（`or_(~news, ~busy)`），所以**当前 run 结束后下一个认领的一定是人类消息**；人类消息仍不会插进正在跑的那一轮——「对话与后台真并发」留给 `docs/design/agent-concurrency.md` 阶段 2（TaskGroup + `max_concurrent_runs`），本片是它的止血片。
+- 用例：新增 `backend/tests/test_wake_priority.py`（15 passed）——`wake_priority` 换算边界（含负数/越界夹取）、`human.directive` 入队最高档、抬权不依赖目录 severity、合并保档；真库认领排序（2→1→0 逐条认领）、severity 0 快车道仍最前、同档 FIFO、**有 running 行情批时人类消息仍被先认领**（`RETURNING` 无序，故按 `limit=1` 一条条断言）。既有用例同步换算口径：`test_event_hub.py`（P0→2）、`test_admin_events.py`（重放/手动发布→1/2，假 `update_wake` 加 `priority` 形参）、`test_identity_agent_events.py`（config_changed→0）、`test_prompt_subscriptions.py`（2-min）。
+- 验证（真实退出码）：`ruff check app tests` → 0；`ruff check scripts` → 0；一次性 WSL PG16 库 `ashare_arena_test`（`initdb -A trust`，端口 55441）`alembic upgrade head` 后 `pytest -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1 ARENA_DISPOSABLE_TEST_DB=1`）→ 见下方门禁记录；`alembic check` → EXIT=0（无新迁移）；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → EXIT=0。
+- 文档：`docs/agent-wake-flow.md` §1.2/§1.3（通知/并发/忙碌时/入队优先级）、`docs/event-catalog.md`（去重与级别）、`docs/event-subscription-flow.md`（`priority` 行）、`docs/data-model.md`（`wake_queue.priority` / `wake_policy.priority` 两列语义分开写）、`docs/design/agent-concurrency.md`（方向 B 已落地与遗留风险）。
+- 剩余风险：① 后台唤醒可能被连续的人类消息饿死（没有防饿死配额）；② 单轮 run 的最坏等待仍等于一轮 run 的墙钟时长（`run_timeout_seconds`）；③ 「入队即唤醒」是进程内信号，多进程部署退化为 2 秒轮询（与改造前等价）；④ 人类消息仍串行在同一个 listener 上，真并发需阶段 2。
+
 ### ✅ 已落地：行情页指数盘中实时叠加（`/market/indexes` 实时层，2026-11-30）
 
 - 问题：`/market/indexes` 只读 `index_kline` 快照，国内大盘指数在盘中停在上一交易日（周一停在 11-27）；顶栏走 `get_quotes` 另一条通道所以是实时，同一页面两套时点。

@@ -8,7 +8,6 @@
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 from datetime import datetime
 from typing import Annotated, Any
@@ -38,6 +37,7 @@ from app.shared.events.application.wake import (
     ReapStaleClaims,
     ReapTimeouts,
 )
+from app.shared.events.application.wake_signal import wait_wake_queued
 from app.shared.events.domain.budget import (
     CODE_TOKEN_BUDGET,
     LEVEL_ROOM_DAY,
@@ -297,7 +297,7 @@ async def stream_events(
     identity: AgentIdentityDep,
     agent_id: Annotated[UUID | None, Query(description="订阅唤醒的 agent")] = None,
 ):
-    """SSE 长连接：只是**通知**，不认领（每 2 秒看一眼 queued）。
+    """SSE 长连接：只是**通知**，不认领（有人类消息落队时立刻 peek，否则每 2 秒看一眼）。
 
     认领必须留给 listener 的 `POST /wakes/claim`：SSE 一旦代认领，
     listener 随后轮询就拿不到该项，唤醒会被饿死成 dead（wake 88 事故）。
@@ -340,7 +340,9 @@ async def stream_events(
             if (now_utc() - last_beat).total_seconds() >= SSE_HEARTBEAT_SECONDS:
                 yield ": ping\n\n"
                 last_beat = now_utc()
-            await asyncio.sleep(SSE_TICK_SECONDS)
+            # 入队即唤醒：人类消息落队时发布侧会置进程内信号（`application/wake_signal.py`），
+            # 这里立刻进入下一轮 peek，不用等满一个 tick；没有信号就按 SSE_TICK_SECONDS 轮询。
+            await wait_wake_queued(SSE_TICK_SECONDS)
 
     return StreamingResponse(
         event_source(),

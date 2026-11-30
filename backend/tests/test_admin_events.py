@@ -231,6 +231,7 @@ class FakeAdminStore:
         attempts: int | None = None,
         run_after: datetime | None = None,
         claimed_at: datetime | None = None,
+        priority: int | None = None,
     ) -> None:
         for index, wake in enumerate(self.wakes):
             if wake.id != wake_id:
@@ -239,7 +240,7 @@ class FakeAdminStore:
                 id=wake.id,
                 agent_id=wake.agent_id,
                 event_id=wake.event_id,
-                priority=wake.priority,
+                priority=wake.priority if priority is None else priority,
                 status=status or wake.status,
                 attempts=wake.attempts if attempts is None else attempts,
                 run_after=run_after or wake.run_after,
@@ -432,7 +433,7 @@ async def test_replay_resets_existing_wake_and_enqueues_missing_agent():
     assert by_agent[5].status == WakeStatus.QUEUED.value
     assert by_agent[5].attempts == 0
     assert by_agent[6].status == WakeStatus.QUEUED.value
-    # priority = min(policy.priority, event.severity)
+    # 队列优先级 = 2 - min(policy.priority, event.severity)（越大越急）
     assert by_agent[5].priority == 1
     audit = store.audits[-1]
     assert audit.action == "event.replay"
@@ -597,7 +598,7 @@ async def test_publish_admin_event_forces_admin_origin_and_audits():
     assert result["event"]["origin"] == "admin:42"
     assert result["event"]["severity"] == 0
     assert result["woken_agents"] == [5]
-    assert store.wakes[0].priority == 0
+    assert store.wakes[0].priority == 2  # P0 → 队列最高档（越大越急）
     audit = store.audits[-1]
     assert audit.action == "event.publish"
     assert audit.actor_id == "42" and audit.subject_id == str(result["event"]["id"])
