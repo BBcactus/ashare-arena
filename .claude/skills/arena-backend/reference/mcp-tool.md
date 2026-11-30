@@ -31,6 +31,18 @@
 下单类工具与券商柜台对齐（`docs/mcp-tools.md`）。**下单 = 入队非成交**，撮合由 matcher 每 3 秒扫。
 不要在下单工具里直接改账户余额。
 
+## 板块类工具：概念 vs 行业
+
+`sector_flow_get` / `sector_water_get` / `sector_board_get` / `sector_pool_get` / `sector_members_get`
+的 `kind` 默认是 `industry`（行业），**要概念必须显式传 `concept`**。
+
+- **选股 / 找主线优先 `concept`**：行业是归类（一只票只属一个），概念是资金真正在炒的信息（一只票可属 20–45 个）；
+  同一条消息常让多个行业同时净流入，只看行业会漏主线。
+- **默认值不改**：不传仍是 `industry`，别为了「更准」把默认改成 concept——会破已有调用方。
+- 板块名必须 join `sector_meta`：`sector_member.board_name` 全空，靠 `board_code` 关联取名字。
+- 个股所属概念看 `stock_get(code).fact.concepts`（`dynamic=false` 才是稳定概念，`true` 是昨日涨停/连板这类每天重算的板块）；
+  候选池板块分看 `candidate_get` 的 `concept`（概念档位，14 分）/ `industry`（行业家数，8 分）两维。
+
 ## 判据
 
 - 工具名 `动词_名词`，全局唯一。
