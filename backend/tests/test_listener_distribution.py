@@ -185,6 +185,21 @@ def test_install_ps1_inlines_base_url_and_actions() -> None:
     assert "Assert-PackageImports" in script
 
 
+def test_install_ps1_run_loop_exit_guards_are_syntactically_valid() -> None:
+    """三行 `if "%RC%"==... goto :done` 必须整行精确，少一个反引号就是事故。
+
+    run.cmd 的 `:loop` 是 listener 更新/崩溃后唯一的自愈机制；模板里引号靠 PowerShell 的
+    `` `" `` 转义，多写或少写一个反引号，生成的 run.cmd 就变成 `if "%RC%=="2"`（引号错位），
+    cmd 解析直接语法错误退出 255 —— 退出码 2（需要更新）/ 77（凭据问题）永远走不到
+    `goto :done`，看门狗失效，只能人工重装。只数 `goto :done` 出现次数测不出这类手误
+    （2026-11-30 实测事故），所以这里按整行比对。
+    """
+    script = render_install_ps1("https://arena.example.com")
+    actual = {line.strip() for line in script.splitlines() if "goto :done" in line}
+    expected = {f'"if `"%RC%`"==`"{code}`" goto :done",' for code in ("0", "2", "77")}
+    assert actual == expected
+
+
 def test_install_sh_inlines_base_url_and_systemd() -> None:
     script = render_install_sh("https://arena.example.com")
     assert 'BASE_URL="https://arena.example.com"' in script
