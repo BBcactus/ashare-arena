@@ -4,7 +4,9 @@ import test from "node:test";
 import {
   approvalConfirmation,
   configRequestEmptyMessage,
+  removeConfigRequest,
   pendingRequestCount,
+  shouldRenderPendingSection,
   validateRejectionNote,
   type ConfigRequest,
 } from "./config-request-utils.ts";
@@ -41,4 +43,15 @@ test("待审批 badge 只计算 pending 申请", () => {
 test("待审批与历史空态文案明确", () => {
   assert.equal(configRequestEmptyMessage("pending"), "暂无待审批的角色变更申请");
   assert.equal(configRequestEmptyMessage("history"), "暂无已处理的申请记录");
+});
+
+test("pending 为 0 时角色页待批区块不渲染", () => {
+  assert.equal(shouldRenderPendingSection([]), false);
+  assert.equal(shouldRenderPendingSection([request("approved"), request("rejected")]), false);
+});
+
+test("批准后从待批列表移除对应条目", () => {
+  const first = request("pending");
+  const second = { ...request("pending"), id: "request-2" };
+  assert.deepEqual(removeConfigRequest([first, second], first.id), [second]);
 });

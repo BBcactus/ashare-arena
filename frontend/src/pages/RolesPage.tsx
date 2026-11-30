@@ -1,4 +1,5 @@
 import { PageHeader } from "@/components/layout/page-header";
+import { PendingConfigRequestsSection } from "@/components/config-requests/pending-config-requests-section";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 /**
  * 我的角色（/me/roles）：用户看 / 建 / 改 / 删角色模板。
@@ -205,6 +206,8 @@ export function RolesPage() {
           </>
         }
       />
+
+      <PendingConfigRequestsSection hideWhenEmpty />
 
       {warnings.length > 0 ? (
         <p className="text-xs text-muted-foreground">
