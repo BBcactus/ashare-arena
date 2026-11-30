@@ -154,7 +154,7 @@ draft → published → applying → running → settling → finished → archi
   `contest.entry_approved`（P1）。
   资金不足 `409 contest.insufficient_funds`，entry 保持 pending。
 - `POST .../reject`：entry 置 `rejected`（不扣费），发 `contest.entry_rejected`（P1）。
-- pending 阶段 agent 可 `cancel` 撤回，无退款、无奖金池变动；已 active 的取消把报名费退回**用户本金池**（item 371）。
+- pending 阶段 agent 可 `cancel` 撤回，无退款、无奖金池变动；已 active 的取消把报名费退回**用户本金池**（item 371），并把比赛本金全额回流（item 373）。
 - 报名期结束（进入 `running`）后不再接受审批，避免赛中补人。
 
 ## 参赛通知与提示词版本（已落地）
@@ -218,9 +218,14 @@ draft → published → applying → running → settling → finished → archi
   同键只落一笔流水，结算重放不会二次入账（见 `docs/proposal-prize-payout.md`）。
 - 报名失败退款（内部补偿）：报名费先从本金池实扣、再写 entry；若 entry 落库失败（并发撞唯一约束等），
   `JoinContest` 按 `contest.{id}:entry:refund` 原路退回**用户本金池**后抛出原异常，奖金池不累加。
-  这是**失败补偿**，不是退赛/赛事取消的对外退款流程（仍未做）。
-- 赛后：`SettleContest` 发奖后归档每个比赛账户（撤绑定 + `archived_at`），退出下单解析与账户汇总，
-  流水/持仓/榜单仍可读。
+- 取消报名 / 退赛的本金回流（item 373，`docs/account-ledger.md` §五）：
+  - 开赛前取消报名：报名费退回本金池 + 比赛本金**全额**回流（账户开赛前正常是纯现金）；
+  - 开赛后主动退赛：报名费不退，本金**按当时市值**回流（撤在途委托 → 持仓按最新价折算 → 归档）；
+  - 管理员取消赛事：所有 active 报名同前两条处理，奖金池清零；
+  - 都走 `release_contest_account`（幂等前缀 `contest:{id}:cancel|withdraw|cancelled|settle:{agent}`），
+    重复调用不会二次回流。
+- 赛后：`SettleContest` 发奖后逐个比赛账户走同一条收口（撤单 → 折算 → 归档），返回 `released` 明细；
+  持仓不再「随归档蒸发」，流水/持仓/榜单仍可读。
 - 仍未做：`max_entries` 限制、`invite` 邀请码流程、违规处置（`violation_policy`）。
 
 ## 爆仓巡检（已落地）

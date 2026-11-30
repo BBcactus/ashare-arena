@@ -1,4 +1,5 @@
 """竞技领域端口（domain 定义，infrastructure 实现）。"""
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -41,6 +42,31 @@ class AccountSnapshot:
     positions: int
     trades: int
     gaps: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ContestAccountRelease:
+    """一个比赛账户收口（撤单 + 折算 + 归档）后的结果，供事件与回执引用。
+
+    `refunded` 是归档时退回本金池的现金（= 原可用现金 + 持仓折算 − 退不掉的冻结，
+    收口时冻结已全部解掉）；`converted` 是其中来自持仓按最新价折算的部分。
+    归档与折算在同一笔业务的两段事务里，若两段之间又有成交，金额以资金流水为准。
+    """
+
+    refunded: Decimal
+    converted: Decimal
+    cancelled_orders: int
+    positions: tuple[dict[str, Any], ...] = ()
+    gaps: tuple[str, ...] = ()
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "refunded": str(self.refunded),
+            "converted": str(self.converted),
+            "cancelled_orders": self.cancelled_orders,
+            "positions": [dict(item) for item in self.positions],
+            "gaps": list(self.gaps),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,8 +228,22 @@ class TradingAccountPort(Protocol):
 
     async def snapshot(self, account_id: UUID) -> AccountSnapshot | None: ...
 
-    async def archive_account(self, account_id: UUID) -> None:
-        """赛后归档比赛账户：撤绑定、退出下单解析，历史保留。"""
+    async def release_contest_account(
+        self,
+        account_id: UUID,
+        *,
+        note: str = "",
+        dedupe_prefix: str | None = None,
+    ) -> ContestAccountRelease | None:
+        """比赛账户收口：撤在途委托 → 持仓按最新价折现 → 归档 → 现金全额回流本金池。
+
+        取消报名（开赛前）、主动退赛（开赛后）、管理员取消赛事、赛后结算都走这条：
+        归档只会退**可用现金**，所以钱要先进现金（撤单解冻 + 持仓折算）再归档，
+        否则挂单冻结与持仓市值就永远留在归档账户里。
+
+        账户不存在返回 `None`；已归档是幂等空操作（`refunded=0`）。
+        持仓没有可用价格时抛 `contest.price_unavailable`（缺数据不当 0，调用方失败）。
+        """
 
     async def charge(
         self,

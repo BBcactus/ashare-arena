@@ -674,7 +674,7 @@ export const NOTIFICATION_CHANNEL_LABEL: Record<NotificationChannel, string> = {
   sms: "短信",
 };
 
-/** 资金流水类型（`LedgerType`）：交易三类 + 比赛三条通道 + 本金池进出两条。 */
+/** 资金流水类型（`LedgerType`）：交易三类 + 比赛三条通道 + 本金池进出两条 + 退赛折算。 */
 export type LedgerType =
   | "buy"
   | "sell"
@@ -683,7 +683,8 @@ export type LedgerType =
   | "contest_prize"
   | "contest_refund"
   | "capital_in"
-  | "capital_out";
+  | "capital_out"
+  | "liquidate";
 
 export const LEDGER_TYPE_LABEL: Record<LedgerType, string> = {
   buy: "买入",
@@ -694,6 +695,7 @@ export const LEDGER_TYPE_LABEL: Record<LedgerType, string> = {
   contest_refund: "报名费退还",
   capital_in: "资金转入",
   capital_out: "资金转出",
+  liquidate: "退赛折算",
 };
 
 /**

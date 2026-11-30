@@ -1,0 +1,233 @@
+"""账户收口：撤在途委托 → 持仓按最新价折算成现金（item 373）。
+
+**谁用它**：比赛里「开赛前取消报名」和「开赛后主动退赛」都要把账户里的钱还回
+用户本金池，而账户里可能还有挂单冻结和持仓。归档（`ArchiveAccount`）只会退
+**可用现金**，所以归当前必须先把在途委托撤掉、把持仓折成现金，否则那部分钱
+就留在归档账户里再也出不来。
+
+**为什么按最新价折算，而不是下卖单强制平仓**：
+
+1. 强制平仓要走「下单 → 队列 → matcher 每 3 秒扫一遍」；退赛后账户已归档、
+   不再解析下单，成交结果落不回去。下单本身还要过涨跌停 / 价格笼子 / 申报单位，
+   停牌或一字跌停时永远成交不了——用户的钱就被困在一个已经退赛的账户里。
+2. A 股 T+1：当天买入的票当天卖不掉，强制平仓会让资金卡在退不掉的仓位上。
+3. 平台对「账户值多少钱」本来就有统一口径：榜单 equity 与账户快照都是
+   `现金 + 最新价 × 持仓`（见 `trading/infrastructure` 的 `snapshot` 与
+   `competition` 的排行榜）。回流用同一口径，玩家看到的净值与退回的钱一致。
+4. 折算不计佣金 / 印花税 / 过户费：这里没有真实成交对手方，按成交收费等于
+   凭空多扣一笔钱。
+
+**缺价格就不退**：行情拿不到时退回持仓快照价 `last_price`；两者都没有（<=0）
+直接抛 `contest.price_unavailable` 让调用方失败——「拿不到价格」不能当「值 0」，
+否则等于把用户的持仓清零。委托与持仓都在同一个事务里处理，重试按
+`dedupe_prefix` 逐票幂等。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from uuid import UUID
+
+from app.shared.kernel.errors import DataUnavailable
+from app.shared.kernel.time import now_cn, trade_date_of
+from app.shared.kernel.trading_rules import Side
+from app.trading.application.events import order_event
+from app.trading.domain.models import (
+    ZERO,
+    Account,
+    LedgerEntry,
+    LedgerType,
+    OrderStatus,
+    money,
+)
+from app.trading.domain.ports import MarketReadPort, TradingRepository
+
+
+@dataclass(frozen=True, slots=True)
+class LiquidatedPosition:
+    """一只票的折算明细（写事件 / 回执用）。"""
+
+    code: str
+    qty: int
+    price: Decimal
+    value: Decimal
+    #: 价格来源：`quote` 实时行情 / `snapshot` 持仓快照价
+    price_source: str
+
+    def to_payload(self) -> dict:
+        return {
+            "code": self.code,
+            "qty": self.qty,
+            "price": str(self.price),
+            "value": str(self.value),
+            "price_source": self.price_source,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class LiquidateOutcome:
+    """收口结果。`cash_after` = 折算完这一账户的可用现金，也就是归档会退回去的钱。"""
+
+    converted: Decimal
+    cash_after: Decimal
+    cancelled_orders: int
+    positions: tuple[LiquidatedPosition, ...] = ()
+    gaps: tuple[str, ...] = ()
+
+
+@dataclass(slots=True)
+class LiquidateAccountAtMarket:
+    """把一个账户的持仓按最新价折成现金，并撤掉全部在途委托（同事务）。"""
+
+    repo: TradingRepository
+    market: MarketReadPort
+    #: 撤单事件 / 折算流水的说明前缀，由调用方给出业务语义（如「退赛」「结算」）
+    note: str = ""
+    dedupe_prefix: str = ""
+
+    async def execute(
+        self, *, account_id: UUID, now: datetime | None = None
+    ) -> LiquidateOutcome | None:
+        at = now or now_cn()
+        account = await self.repo.get_account(account_id)
+        if account is None:
+            return None
+        if account.archived:
+            # 归档即收口完成：再跑一遍不产生任何写入（重复退赛/结算走这里）
+            return LiquidateOutcome(
+                converted=ZERO,
+                cash_after=ZERO,
+                cancelled_orders=0,
+                gaps=("account.already_archived",),
+            )
+
+        # 行情在拿锁之前取：网络请求不能压在账户行锁里等
+        prices, gaps = await self._prices(account_id)
+
+        locked = await self.repo.get_account(account_id, for_update=True)
+        if locked is None:
+            return None
+
+        cancelled = await self._cancel_open_orders(locked, at=at)
+
+        converted = ZERO
+        rows: list[LiquidatedPosition] = []
+        for position in await self.repo.list_positions(account_id):
+            price, source = self._price_of(position.code, prices, position.last_price)
+            qty = position.qty_total
+            value = money(price * qty)
+            key = f"{self.dedupe_prefix}:{position.code}"
+            if await self.repo.get_ledger_by_dedupe(key) is None:
+                locked.cash = money(locked.cash + value)
+                await self.repo.add_ledger(
+                    LedgerEntry(
+                        account_id=account_id,
+                        trade_date=trade_date_of(at),
+                        type=LedgerType.LIQUIDATE,
+                        delta_cash=value,
+                        delta_qty=-qty,
+                        balance_after=locked.cash,
+                        note=f"{self.note or '账户收口'}：{position.code} {qty} 股 @ {price}",
+                        dedupe_key=key,
+                    )
+                )
+                converted = money(converted + value)
+            # 仓位清零（qty=0 的持仓行保留，历史可查）
+            position.qty_total = 0
+            position.qty_available = 0
+            position.frozen_qty = 0
+            position.last_price = price
+            await self.repo.save_position(position)
+            rows.append(
+                LiquidatedPosition(
+                    code=position.code,
+                    qty=qty,
+                    price=price,
+                    value=value,
+                    price_source=source,
+                )
+            )
+
+        locked.sync_withdrawable()
+        await self.repo.save_account(locked)
+        await self.repo.commit()
+        return LiquidateOutcome(
+            converted=converted,
+            cash_after=locked.available_cash,
+            cancelled_orders=cancelled,
+            positions=tuple(rows),
+            gaps=gaps,
+        )
+
+    # ------------------------------------------------------------------ 行情
+
+    async def _prices(self, account_id: UUID) -> tuple[dict[str, Decimal], tuple[str, ...]]:
+        """按持仓取最新价；行情整体不可用时返回空表（逐票退回快照价）。"""
+        codes = [position.code for position in await self.repo.list_positions(account_id)]
+        if not codes:
+            return {}, ()
+        try:
+            quotes = await self.market.quotes(codes)
+        except Exception:  # noqa: BLE001 - 行情失败不是致命错：逐票退回快照价
+            return {}, ("quote.unavailable",)
+        prices = {code: quote.price for code, quote in quotes.items() if quote.price > 0}
+        gaps = tuple(f"{code}:quote.missing" for code in codes if code not in prices)
+        return prices, gaps
+
+    def _price_of(
+        self, code: str, prices: dict[str, Decimal], snapshot_price: Decimal
+    ) -> tuple[Decimal, str]:
+        price = prices.get(code)
+        if price is not None:
+            return price, "quote"
+        if snapshot_price > 0:
+            return snapshot_price, "snapshot"
+        raise DataUnavailable(
+            f"持仓 {code} 没有可用价格（行情与持仓快照价都取不到），折算会把它当 0，已拒绝",
+            code="contest.price_unavailable",
+            detail={"code": code},
+        )
+
+    # -------------------------------------------------------------- 在途委托
+
+    async def _cancel_open_orders(self, account: Account, *, at: datetime) -> int:
+        """撤掉账户全部在途委托并解冻（冻结直接扣在传进来的账户对象上，不另读一行）。
+
+        不撤的话账户归档后委托仍在队列里，matcher 照样能成交——钱已经退回本金池，
+        成交会把 cash 打成负数。账务与 `orders.cancel_order` 同一套：买解冻资金、
+        卖解冻数量。
+        """
+        cancelled = 0
+        for order in await self.repo.list_orders(
+            account.id, statuses=[OrderStatus.SUBMITTED, OrderStatus.PARTIAL]
+        ):
+            current = await self.repo.get_order_for_update(order.id)
+            if current is None or current.status not in (
+                OrderStatus.SUBMITTED,
+                OrderStatus.PARTIAL,
+            ):
+                continue
+            if current.side is Side.BUY:
+                account.frozen_cash = money(
+                    max(ZERO, account.frozen_cash - current.frozen_remaining())
+                )
+            else:
+                position = await self.repo.get_position(account.id, current.code, for_update=True)
+                if position is not None:
+                    position.frozen_qty = max(0, position.frozen_qty - current.remaining_qty)
+                    await self.repo.save_position(position)
+            reason = f"{self.note or '账户收口'}：撤在途委托"
+            current.status = OrderStatus.CANCELLED
+            current.cancelled_at = at
+            current.reason = f"{current.reason} | {reason}" if current.reason else reason
+            await self.repo.save_order(current)
+            event = order_event(current, as_of=at, reason=reason)
+            if event is not None:
+                await self.repo.emit(event)
+            cancelled += 1
+        return cancelled
+
+
+__all__ = ["LiquidateAccountAtMarket", "LiquidateOutcome", "LiquidatedPosition"]

@@ -3,6 +3,7 @@
 依赖方向：`application → domain ← infrastructure`。应用层只认这里的接口，
 测试可以注入内存假实现；`trading/infrastructure` 提供 SQLAlchemy / marketdata 适配器。
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -237,6 +238,10 @@ class TradingRepository(Protocol):
 
     async def list_ledger(self, account_id: UUID, limit: int = 100) -> list[LedgerEntry]: ...
 
+    async def get_ledger_by_dedupe(self, dedupe_key: str) -> LedgerEntry | None:
+        """按幂等键取流水（重放判定：命中说明这笔业务已经记过账）。"""
+        ...
+
     # 并发控制：账户级事务咨询锁（拿不到就跳过，不阻塞撮合循环）
     async def try_lock_account(self, account_id: UUID) -> bool: ...
 
@@ -318,7 +323,9 @@ class TradingRepository(Protocol):
         self, *, status: BreakerStatus | None = BreakerStatus.ACTIVE, limit: int = 100
     ) -> list[Breaker]: ...
 
-    async def clear_breaker(self, breaker_id: int, *, by: str, now: datetime, note: str = "") -> Breaker:
+    async def clear_breaker(
+        self, breaker_id: int, *, by: str, now: datetime, note: str = ""
+    ) -> Breaker:
         """人工解除；不存在抛 `NotFound`，已解除返回原记录（幂等）。"""
         ...
 
@@ -350,9 +357,7 @@ class TradingRepository(Protocol):
 
     async def save_user_capital(self, pool: UserCapitalPool) -> None: ...
 
-    async def add_capital_transfer(
-        self, record: CapitalTransferRecord
-    ) -> CapitalTransferRecord:
+    async def add_capital_transfer(self, record: CapitalTransferRecord) -> CapitalTransferRecord:
         """落一条流水并回填 id / created_at（flush 后由库生成）。"""
         ...
 
