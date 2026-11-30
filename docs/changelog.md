@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：`/my/accounts` 暴露生效打法字段（列表/详情带 `playbook_key` + `playbook_source`，2026-11-30 报）
+
+- 问题：前端账户主打法卡片（`frontend/src/components/portfolio/account-playbook-card.tsx`）只能拿账户 `playbook_id` + 绑定 agent 的 `playbook_id` 自行推导「生效打法」，agent 换绑或打法被删后会显示错；后端其实已经能解析，只是没放进用户端 payload。
+- 解析收敛：`backend/app/trading/application/portfolio.py:75-97` 新增 `effective_playbook_fields(repo, account, *, agent_id=None)`，成为唯一实现——原来 `portfolio._playbook_of` 与 `binding_routes._playbook_fields` 两份重复逻辑删除，绑户入口（`binding_routes.py:405`、`:445`）、`account_query`（`portfolio.py:155`、`:184`）都改调这一处。语义：账户自设 → `playbook_source="account"`（打法被删时 `playbook_key=null`，来源仍是 account，与下单闸门 fail-closed 同事实、不在读路径抛错）；账户未设且 agent 有可解析主打法 → `agent_fallback`；两者都没有 → `playbook_id/playbook_key/playbook_source` 全 `null`。旧实现在「agent 也没主打法」时仍报 `agent_fallback`，本片一并纠正。
+- 接口：`GET /my/accounts`（`binding_routes.py:262-270`）与 `GET /my/accounts/{account_id}`（`binding_routes.py:302-311`）逐户/单户返回上述三字段；未改绑定规则、下单闸门与前端。
+- 测试：`backend/tests/test_my_account_detail.py` 新增 5 例——①账户设了 8/jieli、agent 为 daban → `playbook_id=8, playbook_key=jieli, source=account`；②账户未设、agent=daban → `playbook_id=None, playbook_key=daban, source=agent_fallback`；③两者都无 → 三者全 `None`；④账户悬空 id=999 → `playbook_id=999, playbook_key=None, source=account` 且不抛错；⑤列表逐户：未设户回退 `daban`、另户自设 `jieli` 各自正确。原有用例的 FakeRepo 补 `playbook_key_by_id` / `agent_playbook_key`。
+- 文档：`docs/api-reference.md` 的 `/my/accounts` 列表与详情补字段与取值，`PUT .../playbook` 与 `/portfolio/accounts`、`/portfolio/account` 的 `playbook_source` 补 `null` 口径。
+- 验证（真实退出码）：`ruff check app tests` EXIT=0、`ruff check scripts` EXIT=0；全量 `pytest -q -p no:randomly`（真库 PG16，`DATABASE_URL` 取主 checkout）→ `4072 passed, 5 skipped, 1 failed` EXIT=1，唯一失败仍是基线 `tests/test_index_live_overseas.py::test_route_returns_source_and_as_of_for_overseas_groups`（`assert 'db' == 'live'`，与本片无关）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` EXIT=0。
+- 风险：①`/portfolio/accounts`、`/portfolio/account` 与两个绑户 PUT 在「账户无自设且 agent 无主打法」时由原来的 `agent_fallback` 变为 `null`（老调用方若把 `agent_fallback` 当恒定值会看到 null）；②解析逐户各查一次 `playbook_key_by_id`（回退时查 `agent_playbook_key`），账户列表未做批量预取，账户数很多时仍是 N 次查询，后续有需要再合批。
+
 ### ✅ 已落地：D3 绑定校验修口（多户场景下按目标账户判定，2026-11-30 报）
 
 - 问题（依据 `docs/design/strategy-role-account-alignment.md` §B 现状硬伤 #2 / §D D3）：`_check_account_playbooks` 只读**默认账户**的规则（`identity/infrastructure/account_rules.py` 的 `default_account_rules` 按 `is_default DESC ... LIMIT 1`），一个 agent 绑多个账户、各户白名单不同时，改主打法按默认户判定——**误放**（默认户放行、跟随户不放行）与**误拒**（默认户不放行、跟随户放行）都会发生；另一头，绑户时完全不看目标账户的**存量主打法**，账户已设越白名单的打法也能绑成功，绑完第一单就 `risk.mandate.playbook` 拒，等于绑了个废户。

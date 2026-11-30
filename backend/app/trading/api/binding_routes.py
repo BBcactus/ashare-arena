@@ -32,7 +32,7 @@ from app.trading.application.binding import (
     SetDefaultAccount,
     UnbindAccount,
 )
-from app.trading.application.portfolio import _quote_map
+from app.trading.application.portfolio import _quote_map, effective_playbook_fields
 from app.trading.domain.account_rules import MANDATE_FIELDS, update_account_rules
 
 router = APIRouter(
@@ -137,7 +137,8 @@ def _account_payload(
         "available_cash": float(account.available_cash),
         "archived_at": account.archived_at,
         "archived": account.archived,
-        # 账户主打法 id（NULL = 跟随 agent 主打法）；生效 key/来源见绑定入口与 account_query
+        # 账户主打法 id（NULL = 跟随 agent 主打法）；生效 key/来源由
+        # `effective_playbook_fields` 统一解析（/my/accounts、account_query、绑定入口共用）
         "playbook_id": account.playbook_id,
         "rules": account.rules.to_payload(),
     }
@@ -258,10 +259,18 @@ async def my_accounts(
                 principal_id, include_archived=include_archived
             ):
                 bindings = await repo.list_bindings_by_account(account.id)
+                fields = await effective_playbook_fields(
+                    repo,
+                    account,
+                    agent_id=bindings[0].agent_id if bindings else None,
+                )
                 items.append(
-                    _account_payload(
-                        account, bound_agent_ids=[b.agent_id for b in bindings]
-                    )
+                    {
+                        **_account_payload(
+                            account, bound_agent_ids=[b.agent_id for b in bindings]
+                        ),
+                        **fields,
+                    }
                 )
     # 在用账户排前面，归档的沉底
     items.sort(key=lambda item: (bool(item["archived"]), item["account_id"]))
@@ -290,6 +299,9 @@ async def my_account_detail(user: UserDep, request: Request, account_id: UUID):
             price = quote.price if quote is not None else position.last_price
             market_value += (position.qty_total * price).quantize(_CENT)
         bindings = await repo.list_bindings_by_account(account.id)
+        playbook = await effective_playbook_fields(
+            repo, account, agent_id=bindings[0].agent_id if bindings else None
+        )
         activity = await repo.count_account_activity(account.id)
     return api_ok(
         {
@@ -298,6 +310,7 @@ async def my_account_detail(user: UserDep, request: Request, account_id: UUID):
                 bound_agent_ids=[b.agent_id for b in bindings],
                 market_value=market_value,
             ),
+            **playbook,
             "activity": activity,
             "position_count": len(positions),
             "gaps": [f"{code}:quote.missing" for code in missing],
@@ -371,23 +384,6 @@ def _playbook_target(body: AccountPlaybookBody) -> int | None:
     return None if body.clear else body.playbook_id
 
 
-async def _playbook_fields(repo, account, *, agent_id: UUID | None) -> dict[str, object]:
-    """账户的生效打法与来源：`account` = 账户自设；`agent_fallback` = 跟随 agent。"""
-    if account.playbook_id is not None:
-        return {
-            "playbook_id": account.playbook_id,
-            "playbook_key": await repo.playbook_key_by_id(account.playbook_id),
-            "playbook_source": "account",
-        }
-    return {
-        "playbook_id": None,
-        "playbook_key": (
-            await repo.agent_playbook_key(agent_id) if agent_id is not None else None
-        ),
-        "playbook_source": "agent_fallback",
-    }
-
-
 @router.put("/my/accounts/{account_id}/playbook")
 async def bind_my_account_playbook(
     user: UserDep, request: Request, account_id: UUID, body: AccountPlaybookBody
@@ -406,7 +402,7 @@ async def bind_my_account_playbook(
         account = await BindAccountPlaybook(repo).execute(
             account_id=account_id, playbook_id=target
         )
-        fields = await _playbook_fields(
+        fields = await effective_playbook_fields(
             repo, account, agent_id=bindings[0].agent_id if bindings else None
         )
         await audit_record(
@@ -446,7 +442,9 @@ async def bind_agent_account_playbook(
             playbook_id=target,
             agent_id=identity.agent.id,
         )
-        fields = await _playbook_fields(repo, account, agent_id=identity.agent.id)
+        fields = await effective_playbook_fields(
+            repo, account, agent_id=identity.agent.id
+        )
         await audit_record(
             repo.session,
             AuditRecord(
