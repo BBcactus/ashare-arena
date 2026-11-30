@@ -254,7 +254,7 @@ code_anchor: [backend/app]
 | GET | `/market/zt-reasons?date=` | 涨停原因（同花顺涨停揭秘，reason 整串 + tags 拆分 + 首封/几天几板） |
 | GET | `/market/dragon-tiger?date=&page=&page_size=` | 龙虎榜榜单（盘后落库后才算定格：先读本地 `lhb_record` + `lhb_seat`，库内没有该日数据再回落东财 datacenter）。分页信封：`fact.rows`（前端读）与 `fact.items`（agent 读）同为当页，`fact.count`/`pagination.total` 是当日上榜总家数，默认 `page_size=200`（MCP 无分页参数，一次取全）。同一只票多个上榜原因按 code 去重保留 \|净买入\| 最大的一条；`buy_inst`/`sell_inst` 是该条榜单**买/卖五席中机构专用（`seat_type=inst`）的席位名称**（按名去重、保持名次顺序），空数组表示该侧五席没有机构专用席位（游资/营业部不算），不是席位没采集——完整五席看 `/market/dragon-tiger/detail`；实时源（当日尚未落库）列表接口不带席位，此时两字段为空数组，`fact.gap_fields` 会说明 |
 | GET | `/market/dragon-tiger/detail?date=` | 龙虎榜买入/卖出各五席位 + 机构/北向分类 |
-| GET | `/market/lhb/detail?date=` | 同上（龙虎榜页别名），每条记录带派生列：机构/北向/游资/普通净额、净占比、买一卖一（含游资别名）、`trade_id`/`is_primary` |
+| GET | `/market/lhb/detail?date=` | 同上（龙虎榜页别名），每条记录带派生列：机构/北向/游资/普通净额、净占比、买一卖一（含游资别名与 `grade`/`tags`）、`trade_id`/`is_primary`。`seats_buy[]`/`seats_sell[]` 每个席位带 `alias`（游资名号）、`grade`（`S`/`A`/`B`/`观察池`，无画像为 `null`）、`tags`（打法标签数组，无画像为 `[]`）；来自 `lhb_seat_stats` 最新一版，一次请求批量查（分块 `IN`） |
 | GET | `/market/lhb/dates?limit=&page=&page_size=` | 日期条：最近 N 个榜单日的净买额/机构净额/上榜家数/资金状态。**全量小表**：`limit`（旧前端）= 首页页大小，翻页用 `page`/`page_size`；`fact.count`/`pagination.total` 是全部榜单日数（2026-11-24 实测 1239），默认页大小 200，因此默认请求 `truncated=true`，要看全按 `total_pages` 翻页 |
 | GET | `/market/lhb/seats?limit=&page=&page_size=` | 活跃席位画像（`lhb_seat_stats`：评级/评分/次日与 3 日收益/胜率/连板命中）。默认一次取全（实测 184 条，`page_size` 默认 200）：`fact.count`/`pagination.total` 是席位总数，`complete=true` 表示本页就是全部；`limit`（旧前端）= 首页页大小 |
 | GET | `/market/lhb/profiles?limit=&alias_type=&page=&page_size=` | 资金画像（`lhb_alias_profile`：游资别名/风格/净买入/收益）。默认一次取全（实测 93 条）：分页信封同上；`last_active` 是日期字符串（`YYYY-MM-DD`，不是带时区的时间戳） |

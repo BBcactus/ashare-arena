@@ -183,6 +183,11 @@ def _pool_row(stock: ZtStock | ZbStock | DtStock, trade_date, ingested_at: datet
     return row
 
 
+#: 活跃席位评级：席位画像里 grade 属于这三档才算「游资/活跃」（口径见
+#: `docs/glossary.md`「活跃席位」）。`active_seat_codes` 与 `_decorate_lhb` 共用。
+ACTIVE_SEAT_GRADES = ("S", "A", "B")
+
+
 class SqlSyncRepository:
     """`SyncRepository` 的 SQLAlchemy 实现（由用例在事务内使用）。"""
 
@@ -1620,11 +1625,38 @@ class SqlSyncRepository:
             await self._session.execute(
                 select(LhbSeatStats.seat_code).where(
                     LhbSeatStats.as_of_date == latest,
-                    LhbSeatStats.grade.in_(("S", "A", "B")),
+                    LhbSeatStats.grade.in_(ACTIVE_SEAT_GRADES),
                 )
             )
         ).scalars().all()
         return set(rows)
+
+    async def seat_grade_tags(
+        self, seat_codes: Sequence[str], *, chunk_size: int = 1000
+    ) -> dict[str, dict]:
+        """席位代码 → 最新一版画像的 `grade`/`tags`（未知席位不出现在返回里）。
+
+        单日席位约 938 个，按 `chunk_size` 分块 `IN`，一次请求只发
+        `ceil(n/chunk_size)` 条 SELECT，不做逐席位查询（item 350 / 方案 S4）。
+        """
+        codes = sorted({code for code in seat_codes if code})
+        if not codes:
+            return {}
+        latest = select(func.max(LhbSeatStats.as_of_date)).scalar_subquery()
+        result: dict[str, dict] = {}
+        for start in range(0, len(codes), chunk_size):
+            chunk = codes[start : start + chunk_size]
+            rows = (
+                await self._session.execute(
+                    select(LhbSeatStats.seat_code, LhbSeatStats.grade, LhbSeatStats.tags).where(
+                        LhbSeatStats.as_of_date == latest,
+                        LhbSeatStats.seat_code.in_(chunk),
+                    )
+                )
+            ).all()
+            for seat_code, grade, tags in rows:
+                result[seat_code] = {"grade": grade, "tags": list(tags or [])}
+        return result
 
     async def seat_alias_map(self, seat_codes: Sequence[str]) -> dict[str, str]:
         """席位代码 → 展示别名（游资名号）。"""
