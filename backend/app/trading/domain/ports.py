@@ -94,6 +94,36 @@ class RoleTradingGate:
         return can_trade(self.capabilities, self.trading_enabled)
 
 
+@dataclass(frozen=True, slots=True)
+class ContestTradeGate:
+    """比赛账户交易闸门的只读投影（来自 competition `contest` 表，经仓储 adapter）。
+
+    item 361：报名即建比赛账户，但**只有赛期内（`phase == running`）允许开仓**，
+    报名期锁定、赛后结算/归档后不再放行。
+
+    跨域不 import `competition.domain.models`（依赖方向只允许跨域只读投影），
+    所以 `phase` 在这里按同一口径复制一份；两边改规则时必须一起改。原始 `status`
+    一并保留，报错里能区分「applying 未开赛」「settling 结算中」「cancelled 取消」。
+    """
+
+    contest_id: int
+    name: str
+    status: str
+    start_date: date
+    end_date: date
+    settled_at: datetime | None
+
+    def phase(self, today: date) -> str:
+        """真实赛期状态；口径同 `competition.domain.models.Contest.phase`。"""
+        if self.status in ("cancelled", "archived", "draft", "published", "finished"):
+            return self.status
+        if today < self.start_date:
+            return "applying"
+        if today > self.end_date:
+            return "settling" if self.settled_at is None else "finished"
+        return "running"
+
+
 class TradingRepository(Protocol):
     """交易仓储。写操作由应用层在同一个事务里调用，最后显式 `commit()`。"""
 
@@ -110,6 +140,10 @@ class TradingRepository(Protocol):
     async def get_contest_account(
         self, contest_id: int, agent_id: UUID, *, for_update: bool = False
     ) -> Account | None: ...
+
+    async def contest_trade_gate(self, contest_id: int) -> ContestTradeGate | None:
+        """比赛交易闸门的只读投影（item 361）。比赛行不存在返回 `None`。"""
+        ...
 
     async def list_accounts(self) -> list[Account]: ...
 

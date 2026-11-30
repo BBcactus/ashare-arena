@@ -477,7 +477,7 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | GET | `/portfolio/order?status=&date=&account_id=` | 当日委托，同上回显 |
 | GET | `/portfolio/trade?date=&account_id=` | 当日成交，同上回显 |
 | GET | `/portfolio/order/{id}?account_id=` | 单笔委托（`account_id` 与委托账户不一致 → 404 `order.not_found`） |
-| POST | `/order` | 下单（body 可选 `account_id`；走风控前置：kill_switch → held 时段闸 → auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → mandate，返回已入队） |
+| POST | `/order` | 下单（body 可选 `account_id`；走风控前置：角色闸门 → 比赛账户闸门 → kill_switch → 时段/auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → mandate，返回已入队） |
 | POST | `/order/{id}/cancel` | 撤单（异步受理；body 可选 `account_id`，与委托账户不一致 → 404 `order.not_found`） |
 | GET | `/risk/breakers?status=active\|cleared\|all&limit=` | 熔断列表（默认只看生效中的） |
 | GET | `/risk/kill-switch` | 全局紧急停止状态（`enabled/by/reason/since`，前端横幅用） |
@@ -496,6 +496,9 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | `risk.held_session_forbidden` | platform | 平台自动唤醒（`X-Arena-Session` 的 access=held）在非交易时段下单（`detail.phase` 给当时时段） |
 | `risk.held_auction_forbidden` | platform | held 会话在集合竞价（09:15–09:25 / 14:57–15:00）下单——价格未定，不自主 |
 | `risk.held_order_quota_exceeded` | platform | held 会话今日自主下单已达 `agent.max_held_orders_per_day`（消息带「今日已用 N/M」，`detail` 给 `used/quota/day`） |
+| `contest.not_started` | platform | 比赛账户所属比赛未开赛（`applying`/`published`/`draft`），报名期锁定开仓；`detail` 给 `contest_id/contest/status/phase/start_date` |
+| `contest.finished` / `contest.cancelled` | platform | 比赛已进入 `settling`/`finished`/`archived` 或已取消，账户不再放行开仓；平仓与撤单不受限 |
+| `contest.not_found` | platform | 账户挂着 `contest_id` 但比赛行不存在（数据不一致），fail-closed 拒单 |
 | `risk.breaker.kill_switch` | platform | 全局紧急停止中，一切新委托暂停（503，撤单不受影响） |
 
 ### 大赛（competition，前端「大赛」栏）
