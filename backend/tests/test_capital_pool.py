@@ -1,10 +1,11 @@
-"""用户本金池用例测试：分配 / 上限 / 转出 / 归档回流 / 管理员充值 / 幂等。
+"""用户本金池用例测试：分配 / 上限 / 转出 / 归档回流 / 管理员充值 / 幂等 / 比赛账户禁追加。
 
 用 FakeRepo 直接测应用层，不依赖数据库；账户与池都是同进程对象，锁语义由真实仓储负责。
 """
 
 from __future__ import annotations
 
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -28,6 +29,7 @@ from app.trading.domain.capital import (
     CapitalTransferKind,
 )
 from app.trading.domain.models import ZERO, Account, money
+from app.trading.domain.ports import ContestTradeGate
 from tests.identity_fixtures import account_uuid
 
 
@@ -40,6 +42,7 @@ class FakeRepo:
         self.transfers: list = []
         self.ledger: list = []
         self.bindings: dict[int, list] = {}
+        self.contest_gates: dict[int, ContestTradeGate] = {}
         self.commits = 0
         self._account_seq = 0
 
@@ -130,6 +133,9 @@ class FakeRepo:
     async def list_bindings_by_account(self, account_id):
         return self.bindings.get(account_id, [])
 
+    async def contest_trade_gate(self, contest_id):
+        return self.contest_gates.get(contest_id)
+
     async def save_binding(self, binding):  # pragma: no cover - 本测试无绑定
         return None
 
@@ -140,7 +146,14 @@ class FakeRepo:
         return None
 
 
-def _account(repo: FakeRepo, *, cash="0.00", principal_id=1, source="personal") -> Account:
+def _account(
+    repo: FakeRepo,
+    *,
+    cash="0.00",
+    principal_id=1,
+    source="personal",
+    contest_id: int | None = None,
+) -> Account:
     account = Account(
         id=account_uuid(len(repo.accounts) + 1),
         principal_id=principal_id,
@@ -148,9 +161,31 @@ def _account(repo: FakeRepo, *, cash="0.00", principal_id=1, source="personal") 
         cash=money(cash),
         withdrawable_cash=money(cash),
         source=source,
+        contest_id=contest_id,
     )
     repo.accounts[account.id] = account
     return account
+
+
+def _set_contest(
+    repo: FakeRepo,
+    *,
+    contest_id: int = 7,
+    status: str = "running",
+    start_offset: int = 0,
+    days: int = 30,
+    settled_at: datetime | None = None,
+) -> None:
+    """给假仓储塞一条比赛投影；phase 由 `ContestTradeGate.phase` 按日期算。"""
+    start = date.today() + timedelta(days=start_offset)
+    repo.contest_gates[contest_id] = ContestTradeGate(
+        contest_id=contest_id,
+        name="本金闸门用例赛",
+        status=status,
+        start_date=start,
+        end_date=start + timedelta(days=days),
+        settled_at=settled_at,
+    )
 
 
 async def test_ensure_creates_default_pool_once() -> None:
@@ -213,6 +248,93 @@ async def test_allocate_rejects_foreign_account() -> None:
         await AllocateCapital(repo).execute(
             principal_id=1, account_id=account.id, amount=Decimal(1)
         )
+
+
+async def test_allocate_rejects_contest_topup_while_running() -> None:
+    """赛中追加本金：直接拒，且钱只能在原账户里（item 374）。"""
+    repo = FakeRepo()
+    account = _account(repo, cash="100000.00", source="contest", contest_id=7)
+    _set_contest(repo, status="running")
+
+    with pytest.raises(Conflict) as exc:
+        await AllocateCapital(repo).execute(
+            principal_id=1, account_id=account.id, amount=Decimal(50000)
+        )
+
+    assert exc.value.code == "contest.topup_forbidden"
+    assert exc.value.message == "比赛账户在赛期内不可追加本金"
+    assert exc.value.detail["contest_id"] == 7
+    assert exc.value.detail["phase"] == "running"
+    assert account.cash == Decimal("100000.00")
+    assert repo.transfers == []
+    assert repo.ledger == []
+    assert repo.pools[1].available_capital == DEFAULT_USER_CAPITAL
+
+
+async def test_allocate_rejects_contest_topup_before_start() -> None:
+    """报名后未开赛也拒——从建户那一刻起就只有初始注资这一笔。"""
+    repo = FakeRepo()
+    account = _account(repo, cash="100000.00", source="contest", contest_id=7)
+    _set_contest(repo, status="applying", start_offset=3)
+
+    with pytest.raises(Conflict) as exc:
+        await AllocateCapital(repo).execute(
+            principal_id=1, account_id=account.id, amount=Decimal(1)
+        )
+
+    assert exc.value.code == "contest.topup_forbidden"
+    assert exc.value.detail["phase"] == "applying"
+    assert exc.value.detail["status"] == "applying"
+    assert account.cash == Decimal("100000.00")
+
+
+async def test_allocate_rejects_contest_topup_after_finish() -> None:
+    """结算/归档后也不放行追加：出金走归档回流，入金没有口子。"""
+    repo = FakeRepo()
+    account = _account(repo, cash="100000.00", source="contest", contest_id=7)
+    _set_contest(repo, status="finished", start_offset=-40, days=30)
+
+    with pytest.raises(Conflict) as exc:
+        await AllocateCapital(repo).execute(
+            principal_id=1, account_id=account.id, amount=Decimal(1)
+        )
+
+    assert exc.value.code == "contest.topup_forbidden"
+    assert exc.value.detail["phase"] == "finished"
+
+
+async def test_allocate_contest_topup_fails_closed_when_contest_missing() -> None:
+    repo = FakeRepo()
+    account = _account(repo, cash="100000.00", source="contest", contest_id=7)
+
+    with pytest.raises(Conflict) as exc:
+        await AllocateCapital(repo).execute(
+            principal_id=1, account_id=account.id, amount=Decimal(1)
+        )
+
+    assert exc.value.code == "contest.not_found"
+    assert exc.value.detail["contest_id"] == 7
+    assert account.cash == Decimal("100000.00")
+
+
+async def test_allocate_allows_contest_initial_funding() -> None:
+    """报名建户的首次注资是唯一放行的比赛账户入金。"""
+    repo = FakeRepo()
+    account = _account(repo, source="contest", contest_id=7)
+    _set_contest(repo, status="applying", start_offset=3)
+
+    _, updated = await AllocateCapital(repo).execute(
+        principal_id=1,
+        account_id=account.id,
+        amount=Decimal(100000),
+        note="contest:7:capital",
+        dedupe_key="contest:7:capital:agent-1",
+        initial_funding=True,
+    )
+
+    assert updated.cash == Decimal("100000.00")
+    assert updated.initial_capital == Decimal("100000.00")
+    assert repo.pools[1].available_capital == Decimal("900000.00")
 
 
 async def test_open_personal_account_enforces_five_account_limit() -> None:
@@ -289,8 +411,12 @@ async def test_withdraw_rejects_contest_account() -> None:
         contest_id=7,
     )
     repo.accounts[account.id] = account
+    # 报名建户的首次注资（唯一合法的比赛账户入金，item 374）
     await AllocateCapital(repo).execute(
-        principal_id=1, account_id=account.id, amount=Decimal(100000)
+        principal_id=1,
+        account_id=account.id,
+        amount=Decimal(100000),
+        initial_funding=True,
     )
 
     with pytest.raises(Conflict) as exc:
@@ -314,9 +440,31 @@ async def test_archive_refunds_available_cash_to_pool() -> None:
 
     assert archived.archived
     assert archived.cash == ZERO
+    assert archived.initial_capital == ZERO
+    # 亏的 1 万记在池子总额上：total 与 available 一起减，自检不变式才不会被亏损打破
+    assert repo.pools[1].total_capital == Decimal("990000.00")
     assert repo.pools[1].available_capital == Decimal("990000.00")
     assert repo.transfers[-1].kind is CapitalTransferKind.REFUND
     assert repo.transfers[-1].amount == Decimal("90000.00")
+
+
+async def test_archive_books_profit_into_pool_total() -> None:
+    """盈利归档：多出来的钱进池子总额，而不是只加可用（退赛按市值回流就会遇到）。"""
+    repo = FakeRepo()
+    account = _account(repo)
+    await AllocateCapital(repo).execute(
+        principal_id=1, account_id=account.id, amount=Decimal(100000)
+    )
+    account.cash = Decimal("108000.00")  # 赚了 8 千
+    account.sync_withdrawable()
+    await repo.save_account(account)
+
+    await ArchiveAccount(repo).execute(account_id=account.id)
+
+    assert repo.pools[1].total_capital == Decimal("1008000.00")
+    assert repo.pools[1].available_capital == Decimal("1008000.00")
+    # 不变式：total - available == Σ 未归档账户 initial_capital（此时账户已归档 = 0）
+    assert repo.pools[1].total_capital - repo.pools[1].available_capital == ZERO
 
 
 async def test_refund_skips_unknown_owner() -> None:

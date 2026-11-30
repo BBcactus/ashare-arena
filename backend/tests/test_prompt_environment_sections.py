@@ -175,21 +175,33 @@ def test_owner_without_pool_says_so() -> None:
     assert "本金池：未建" in prompt
 
 
-# -- 比赛段的渲染 -------------------------------------------------------------
+# -- 比赛段的渲染（item 368 片 2：清单 + 账户映射 + 规则指针）-------------------
 
 
-def test_competition_renders_account_and_rules_snapshot() -> None:
-    prompt = build_prompt(_ctx(contests=[_contest()]))
+def test_competition_renders_slim_table_without_rule_text() -> None:
+    """只留一行清单：账户映射 + 裸规则摘要 + 两个指针；规则全文不进常驻层。"""
+    prompt = build_prompt(
+        _ctx(
+            contests=[
+                _contest(
+                    rules_line="单票 ≤ 20%、总仓 ≤ 60%、日亏 ≤ 3%、每日 ≤ 5 笔、板块 主板、禁买 无"
+                )
+            ]
+        )
+    )
     assert "## 比赛" in prompt
-    assert "### 十一月赛（contest #3）" in prompt
-    assert "比赛账户：account #41（A3）｜本金 ¥1,000,000" in prompt
-    assert "赛期：2026-11-01 ~ 2026-11-30" in prompt
-    assert "规则快照：v2" in prompt
-    assert "#### 本场规则（v2）" in prompt
-    # 规则全文是版本化快照：一级标题被去掉，二级标题降两级嵌进本段
-    assert "# 十一月赛规则" not in prompt
-    assert "#### 交易限制" in prompt
-    assert "单票不超过 20%" in prompt
+    assert "| 比赛 | 比赛账户 | 赛期 | 状态 | 规则摘要 |" in prompt
+    assert (
+        "| 十一月赛（contest #3） | account #41（A3） | 2026-11-01 ~ 2026-11-30 "
+        "| 进行中 | 单票 ≤ 20%、总仓 ≤ 60%、日亏 ≤ 3%、每日 ≤ 5 笔、板块 主板、禁买 无 |"
+    ) in prompt
+    # 规则全文（prompt_text）不内联：正文和旧版小标题都不出现
+    assert "单票不超过 20%" not in prompt
+    assert "#### 本场规则" not in prompt
+    assert "### 十一月赛" not in prompt
+    # 指针：下单前查该户 rules（执行口径），全文用 contest_get 取
+    assert "`account_query(account_id)`" in prompt
+    assert "`contest_get`" in prompt
 
 
 def test_competition_orders_by_start_date_then_id() -> None:
@@ -200,24 +212,24 @@ def test_competition_orders_by_start_date_then_id() -> None:
     ]
     prompt = build_prompt(_ctx(contests=contests))
     order = [
-        prompt.index("### 早场A"),
-        prompt.index("### 早场B"),
-        prompt.index("### 晚场"),
+        prompt.index("早场A（contest #4）"),
+        prompt.index("早场B（contest #5）"),
+        prompt.index("晚场（contest #9）"),
     ]
     assert order == sorted(order)
 
 
-def test_competition_truncates_beyond_eight_with_pointer() -> None:
+def test_competition_truncates_beyond_sixteen_with_pointer() -> None:
     contests = [
         _contest(contest_id=i, name=f"第{i}场", start_date=f"2026-11-{i:02d}")
-        for i in range(1, 11)
+        for i in range(1, 19)
     ]
     prompt = build_prompt(_ctx(contests=contests))
     assert "另有 2 场比赛未在这里展开" in prompt
     assert "`contest_list`" in prompt
-    # 只展开最近 8 场（按日期）
-    assert "### 第8场" in prompt
-    assert "### 第1场" not in prompt
+    # 只展开最近 16 场（按日期）：16 起清单每场一行，阈值从 8 放宽到 16
+    assert "第17场（contest #17）" in prompt
+    assert "第1场（contest #1）" not in prompt
 
 
 def test_broken_account_mapping_is_reported_not_dropped() -> None:
@@ -244,20 +256,23 @@ def test_missing_account_id_is_reported() -> None:
         _ctx(contests=[_contest(account_id=None, account_ok=False, name="空户")])
     )
     assert "比赛 #3 参赛记录异常" in prompt
-    assert "### 空户" not in prompt  # 没有账户就不展开这场
+    assert "空户（contest #3）" not in prompt  # 没有账户就不进清单
 
 
 def test_missing_rules_text_marks_gap() -> None:
     prompt = build_prompt(_ctx(contests=[_contest(prompt_text="", prompt_version=None)]))
-    assert "规则全文尚未绑定（gap）" in prompt
-    assert "规则快照：未绑定" in prompt
+    assert "规则全文未绑定（gap）" in prompt
+    # 摘要仍在表里，agent 不会把一行摘要误当全文
+    assert "| 十一月赛（contest #3） |" in prompt
 
 
-def test_overlong_rules_are_truncated_with_pointer() -> None:
+def test_long_rules_text_never_reaches_system_prompt() -> None:
+    """几千字的 prompt_text 以前会截断后内联，现在一行都不进 system。"""
     prompt = build_prompt(
         _ctx(contests=[_contest(prompt_text="## 规则\n" + "很长的规则。" * 2000)])
     )
-    assert "规则过长已截断，完整规则用 `contest_me` 查。" in prompt
+    assert "很长的规则" not in prompt
+    assert "规则全文未绑定（gap）" not in prompt  # 全文是绑定的，只是不内联
 
 
 # -- 签名 / 重建键 ------------------------------------------------------------
@@ -294,7 +309,8 @@ def test_signature_changes_when_entry_disappears() -> None:
 def test_rebuild_fingerprint_includes_competition_signature() -> None:
     me = _me()
     assert rebuild_fingerprint(me, "sig-a") != rebuild_fingerprint(me, "sig-b")
-    assert PROMPT_BUILD_VERSION == 2
+    # v4（item 377）：competition 段加「处境 / 要求 / 赢才有意义」三行，必须让存量会话重建
+    assert PROMPT_BUILD_VERSION == 4
 
 
 def test_rebuild_fingerprint_tracks_role_and_playbook_prompt_content() -> None:
@@ -330,8 +346,8 @@ def test_system_section_keys_are_the_eleven() -> None:
     )
 
 
-def test_rules_summary_fallback_renders_summary_and_gap() -> None:
-    """全文没绑定时给摘要 + gap：agent 至少知道硬边界，也知道自己看的是摘要。"""
+def test_rules_summary_fallback_strips_prefix_into_table_cell() -> None:
+    """老服务端只给带前缀的 `rules_summary`：剥前缀进表格，同时标「全文未绑定」。"""
     prompt = build_prompt(
         _ctx(
             contests=[
@@ -343,8 +359,9 @@ def test_rules_summary_fallback_renders_summary_and_gap() -> None:
             ]
         )
     )
-    assert "- 规则摘要：单票 ≤ 20%、总仓 ≤ 60%" in prompt
-    assert "规则全文尚未绑定（gap）" in prompt
+    assert "| 单票 ≤ 20%、总仓 ≤ 60% |" in prompt
+    assert "- 规则摘要：" not in prompt  # 列表前缀不能混进表格单元格
+    assert "规则全文未绑定（gap）" in prompt
 
 
 def test_rules_summary_dict_is_ignored() -> None:
@@ -353,7 +370,7 @@ def test_rules_summary_dict_is_ignored() -> None:
         _ctx(contests=[_contest(prompt_text="", rules_summary={"max_position_pct": 0.2})])
     )
     assert "max_position_pct" not in prompt
-    assert "规则全文尚未绑定（gap）" in prompt
+    assert "规则全文未绑定（gap）" in prompt
 
 
 def test_rules_summary_from_params() -> None:

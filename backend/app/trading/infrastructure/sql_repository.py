@@ -62,7 +62,7 @@ from app.trading.domain.models import (
     Trade,
     money,
 )
-from app.trading.domain.ports import RoleTradingGate
+from app.trading.domain.ports import ContestTradeGate, RoleTradingGate
 from app.trading.infrastructure.models import (
     AccountEquityDaily,
     AgentAccountBinding,
@@ -283,6 +283,19 @@ _PLAYBOOK_TABLE = table(
 )
 
 
+#: competition `contest` 表的只读投影（item 361 比赛账户交易闸门）：只取判 phase 的列。
+#: 不 import 对方 ORM、不建 FK；`Contest.phase` 的口径在 `ContestTradeGate.phase` 里复制。
+_CONTEST_TABLE = table(
+    "contest",
+    column("id"),
+    column("name"),
+    column("status"),
+    column("start_date"),
+    column("end_date"),
+    column("settled_at"),
+)
+
+
 #: 贴板成交概率用到的三张 marketdata 表的只读投影（不 import 对方 ORM、不建 FK）。
 _SEAL_FEATURE_TABLE = table(
     "seal_snapshot",
@@ -356,6 +369,43 @@ class SqlTradingRepository:
             stmt = stmt.with_for_update()
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return _account(row) if row else None
+
+    async def contest_trade_gate(self, contest_id: int) -> ContestTradeGate | None:
+        # item 361：比赛账户能不能开仓，取决于所属比赛的赛期相位（不是账户自身）。
+        row = (
+            await self.session.execute(
+                select(
+                    _CONTEST_TABLE.c.id,
+                    _CONTEST_TABLE.c.name,
+                    _CONTEST_TABLE.c.status,
+                    _CONTEST_TABLE.c.start_date,
+                    _CONTEST_TABLE.c.end_date,
+                    _CONTEST_TABLE.c.settled_at,
+                ).where(_CONTEST_TABLE.c.id == contest_id)
+            )
+        ).mappings().first()
+        if row is None:
+            return None
+        return ContestTradeGate(
+            contest_id=int(row["id"]),
+            name=str(row["name"]),
+            status=str(row["status"]),
+            start_date=row["start_date"],
+            end_date=row["end_date"],
+            settled_at=row["settled_at"],
+        )
+
+    async def count_contest_accounts(self, contest_id: int, agent_id: UUID) -> int:
+        """含已归档：退赛/赛后归档后又重新报名过几届，决定名字里的「第N期」。"""
+        count = await self.session.scalar(
+            select(func.count())
+            .select_from(CapitalAccount)
+            .where(
+                CapitalAccount.contest_id == contest_id,
+                CapitalAccount.owner_agent_id == agent_id,
+            )
+        )
+        return int(count or 0)
 
     async def list_accounts(self) -> list[Account]:
         rows = (await self.session.execute(select(CapitalAccount))).scalars().all()
@@ -925,6 +975,23 @@ class SqlTradingRepository:
         if side is not None:
             stmt = stmt.where(OmsTrade.side == str(side))
         return int((await self.session.execute(stmt)).scalar() or 0)
+
+    async def sum_turnover(self, account_id: UUID, trade_date: date) -> Decimal:
+        """当日成交额合计（item 377：`contest.rival_action` 的大额调仓信号）。
+
+        口径 = 该账户在 `trade_date` 当日所有 `oms_trade` 的 `amount` 之和。
+        成交额是买卖双方都记，但一个账户单边的日成交额本身就是「今天动得大不大」
+        的直观量；无成交返回 0。
+        """
+        start = to_utc(combine_cn(trade_date, time.min))
+        end = to_utc(combine_cn(trade_date + timedelta(days=1), time.min))
+        stmt = select(func.coalesce(func.sum(OmsTrade.amount), 0)).where(
+            OmsTrade.account_id == account_id,
+            OmsTrade.traded_at >= start,
+            OmsTrade.traded_at < end,
+        )
+        value = await self.session.scalar(stmt)
+        return Decimal(str(value or 0))
 
     async def count_orders_since(
         self, account_id: UUID, since: datetime, *, until: datetime | None = None

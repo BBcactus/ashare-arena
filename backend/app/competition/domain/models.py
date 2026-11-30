@@ -11,6 +11,7 @@ from decimal import Decimal
 from enum import StrEnum
 from uuid import UUID
 
+from app.competition.domain import contest_params
 from app.shared.kernel.time import to_beijing_iso
 
 ZERO = Decimal("0.00")
@@ -18,6 +19,23 @@ ZERO = Decimal("0.00")
 #: 开赛通知事件类型（item 160 下发、下发状态查询读回，同一口径只此一处）。
 #: 放 domain 是因为 infrastructure 读事件记录时不能反过来 import application。
 CONTEST_ANNOUNCED_EVENT = "contest.announced"
+
+#: 赛事事件源（item 377）：比赛不靠背规则、靠「给输入 + 逼自驱」。
+#: 这四类按参赛名单定向投递（payload 带 `target_agent_id`），由日终/定时作业产出，
+#: 走既有事件中枢，不新建与 `contest.joined` / `contest.announced` 等生命周期事件同义的类型。
+CONTEST_RANK_MOVED_EVENT = "contest.rank_moved"
+CONTEST_SESSION_OPEN_EVENT = "contest.session_open"
+CONTEST_SESSION_CLOSE_EVENT = "contest.session_close"
+CONTEST_RIVAL_ACTION_EVENT = "contest.rival_action"
+
+#: 参赛即需订阅的赛事事件源（item 377）：与生命周期订阅同一策略——只补这几条定向事件，
+#: 不订排行榜（排名天天变，订阅了就是给自己刷唤醒）。
+CONTEST_AUTONOMY_EVENTS: tuple[str, ...] = (
+    CONTEST_RANK_MOVED_EVENT,
+    CONTEST_SESSION_OPEN_EVENT,
+    CONTEST_SESSION_CLOSE_EVENT,
+    CONTEST_RIVAL_ACTION_EVENT,
+)
 
 
 class ContestStatus(StrEnum):
@@ -36,6 +54,7 @@ class ContestStatus(StrEnum):
 class Duration(StrEnum):
     """赛期类型（对齐 contest-config §2.1）。"""
 
+    WEEK_7 = "week_7"
     SPRINT_30 = "sprint_30"
     SEASON_90 = "season_90"
     HALF_180 = "half_180"
@@ -43,6 +62,7 @@ class Duration(StrEnum):
 
 
 DURATION_DAYS: dict[Duration, int] = {
+    Duration.WEEK_7: 7,
     Duration.SPRINT_30: 30,
     Duration.SEASON_90: 90,
     Duration.HALF_180: 180,
@@ -68,35 +88,20 @@ class EntryStatus(StrEnum):
 #: 默认奖金分配（前三名 50/30/20），创建时可改。
 DEFAULT_PRIZE_SPLIT: tuple[float, ...] = (0.5, 0.3, 0.2)
 
-#: 默认交易约束与预算参数（contest-config §2.3–§2.7）。
-#: 赛制参数的范围校验（管理员可改，但不能改成越界值）
-PARAM_LIMITS: dict[str, tuple[float, float]] = {
-    "max_position_pct": (0.0, 1.0),
-    "max_gross_pct": (0.0, 1.5),
-    "max_daily_loss_pct": (0.0, 0.5),
-    "max_trades_per_day": (0, 100),
-    "bust_threshold": (-1.0, 0.0),
-}
-
-DEFAULT_PARAMS: dict = {
-    "allow_boards": "all",
-    "forbidden": ["ST", "次新"],
-    "max_position_pct": 0.20,
-    "max_gross_pct": 1.0,
-    "max_daily_loss_pct": 0.05,
-    "max_trades_per_day": 5,
-    "bust_threshold": -0.90,
-    "bust_exit": True,
-    "allow_transfer": False,
-    "token_per_wake": 30000,
-    "token_per_day": 150000,
-    "freeze_memory": True,
-    "merge_after": True,
-}
+#: 默认参数、范围校验与「赛制参数 ↔ 账户规则」映射统一在 `contest_params`（item 360）；
+#: 这里再导出一次，保持 `from ...models import DEFAULT_PARAMS` 的旧引用不断。
+#: 四档 / 板块 / 禁买已归一到 `account_rules`（账户规则同构），平铺键只是只读镜像。
+PARAM_LIMITS: dict[str, tuple[float, float]] = contest_params.PARAM_LIMITS
+DEFAULT_PARAMS: dict = contest_params.DEFAULT_PARAMS
+ACCOUNT_RULES_KEY: str = contest_params.ACCOUNT_RULES_KEY
 
 
 def _validate_params(params: dict) -> None:
-    """赛制参数边界：越界直接 ValueError，由用例转 400。"""
+    """非规则赛制参数边界：越界直接 ValueError，由用例转 422。
+
+    四档与板块的合法性由 `build_account_rules` 把关（`normalize_contest_params`
+    在实体构造时已跑过一遍），这里只剩爆仓线这类纯赛制字段与镜像的形状检查。
+    """
     for key, (low, high) in PARAM_LIMITS.items():
         if key not in params:
             continue
@@ -105,12 +110,53 @@ def _validate_params(params: dict) -> None:
             raise ValueError(f"赛制参数 {key} 必须是数字")  # noqa: TRY004 — 统一由用例转 400
         if not low <= value <= high:
             raise ValueError(f"赛制参数 {key} 必须在 {low} ~ {high}")
+    rank_move = params.get("rank_move_threshold")
+    if rank_move is not None and isinstance(rank_move, float):
+        raise ValueError("赛制参数 rank_move_threshold 必须是整数（名次没有半个）")
     forbidden = params.get("forbidden")
     if forbidden is not None and (
         not isinstance(forbidden, list)
         or any(not isinstance(item, str) or not item.strip() for item in forbidden)
     ):
         raise ValueError("禁买标签必须是非空字符串列表")
+
+
+#: 赛期内（item 378：账户与 agent 强绑定、比赛事件订阅不可取消）的相位。
+#: applying 也算赛期内——报名即建户，账户那时已经存在。
+CONTEST_LOCKED_PHASES: frozenset[ContestStatus] = frozenset(
+    {ContestStatus.APPLYING, ContestStatus.RUNNING, ContestStatus.SETTLING}
+)
+
+
+def contest_phase(
+    status: ContestStatus,
+    start_date: date,
+    end_date: date,
+    settled_at: datetime | None,
+    today: date,
+) -> ContestStatus:
+    """赛期相位：人工态优先，日期只推导 applying/running/settling。
+
+    draft/published/cancelled/archived/finished 是管理员显式状态，不随日期变化；
+    applying 到期自动 running，running 过 end_date 自动 settling（未结算时）。
+
+    抽成自由函数（而不是只留 `Contest.phase`）是因为订阅锁按 `contest` 表投影读相位
+    （`competition/infrastructure/subscription_lock.py`），不该为了算一次相位去拼一个
+    完整的 `Contest` 实体。
+    """
+    if status in (
+        ContestStatus.CANCELLED,
+        ContestStatus.ARCHIVED,
+        ContestStatus.DRAFT,
+        ContestStatus.PUBLISHED,
+        ContestStatus.FINISHED,
+    ):
+        return status
+    if today < start_date:
+        return ContestStatus.APPLYING
+    if today > end_date:
+        return ContestStatus.SETTLING if settled_at is None else ContestStatus.FINISHED
+    return ContestStatus.RUNNING
 
 
 @dataclass(slots=True)
@@ -150,27 +196,16 @@ class Contest:
             raise ValueError("奖金分配比例必须在 0..1")
         if sum(self.prize_split) > 1.0001:
             raise ValueError("奖金分配比例合计不能超过 1")
+        # 参数归一：旧平铺 → `account_rules` 新结构（幂等），非法板块 / 越界四档在这里
+        # 抛 InvalidArgument（422），不等到报名建户才炸。
+        self.params = contest_params.normalize_contest_params(self.params)
         _validate_params(self.params)
 
     def phase(self, today: date) -> ContestStatus:
-        """真实赛期状态：人工态优先，日期只推导 applying/running/settling。
-
-        draft/published/cancelled/archived/finished 是管理员显式状态，不随日期变化；
-        applying 到期自动 running，running 过 end_date 自动 settling（未结算时）。
-        """
-        if self.status in (
-            ContestStatus.CANCELLED,
-            ContestStatus.ARCHIVED,
-            ContestStatus.DRAFT,
-            ContestStatus.PUBLISHED,
-            ContestStatus.FINISHED,
-        ):
-            return self.status
-        if today < self.start_date:
-            return ContestStatus.APPLYING
-        if today > self.end_date:
-            return ContestStatus.SETTLING if self.settled_at is None else ContestStatus.FINISHED
-        return ContestStatus.RUNNING
+        """真实赛期状态：人工态优先，日期只推导 applying/running/settling。"""
+        return contest_phase(
+            self.status, self.start_date, self.end_date, self.settled_at, today
+        )
 
     def prize_for(self, rank: int, pool: Decimal) -> Decimal:
         """第 rank 名的奖金（按 prize_split，四名及之后为 0）。"""
@@ -287,3 +322,19 @@ class AgentRecordSummary:
             "bust_rate": str(self.bust_rate.quantize(step)),
             "best_rank": self.best_rank,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class ContestRankRecord:
+    """每日名次快照（item 377）：`contest.rank_moved` 的对比基线。
+
+    只存三个 derived 值（名次/收益率/净值），不存持仓与成交明细；明细由排行榜接口
+    实时算。首日无基线，所以首日不发名次变化事件。
+    """
+
+    contest_id: int
+    agent_id: UUID
+    trade_date: date
+    rank: int
+    return_pct: Decimal
+    equity: Decimal

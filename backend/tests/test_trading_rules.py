@@ -46,10 +46,20 @@ def test_is_stock_code_rejects_index_and_breadth_targets():
 
 
 def test_board_of():
+    # 主板：600/601/603/605 沪、000/001/002/003 深、900 沪 B 股
     assert board_of("600000") is Board.MAIN
     assert board_of("000001") is Board.MAIN
+    assert board_of("001979") is Board.MAIN
+    assert board_of("002594") is Board.MAIN
+    assert board_of("900901") is Board.MAIN
+    # 创业板：300 / 301（注册制新号段）
     assert board_of("300750") is Board.GEM
+    assert board_of("301269") is Board.GEM
+    # 科创板：688 / 689（CDR）
     assert board_of("688981") is Board.STAR
+    assert board_of("689009") is Board.STAR
+    # 北交所：4/8 开头与 920 新号段
+    assert board_of("430047") is Board.BSE
     assert board_of("830799") is Board.BSE
     assert board_of("920001") is Board.BSE
 

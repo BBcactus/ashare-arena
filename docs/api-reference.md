@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-11-27
+updated: 2026-11-30
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
@@ -113,8 +113,8 @@ code_anchor: [backend/app]
 | PATCH | `/my/agents/{agent_id}/subscription/budget` | Owner 改该 Agent 的运行预算（**部分更新**，不动 `on`/`where`/`priority`，所以详情页齿轮与订阅 tab 可以各改各的）：可传 `max_wakes_per_day` / `max_tokens_per_day`（正整数）、`quiet_hours`（`[0-23, 0-23]`）、`coalesce_ms`（`>= 0`）。**显式 `null` = 删掉该项、回落平台默认**（不是改成 0）；至少给一项，否则 422 `agent.subscription_invalid`。没有策略行时按「P0 安全底线」建行（与 `update_daily_limit` 同口径）。所有订阅共用上限，按北京时间自然日计数，P0 事件可越过唤醒上限；写审计 `agent.subscription.update` |
 | PUT | `/my/agents/{agent_id}/subscription/types/{event_type}` | Owner 单独配置一种事件。传 `subscribed` 及 `cooldown_seconds`，null 恢复来源默认，0 关闭冷却。P0 跳过冷却。退订通配中的一个类型时保留其余当前已覆盖类型。 |
 | GET | `/my/agents/{agent_id}/subscription/types/{event_type}/events` | 按事件 ID 倒序返回 `items` 和 `next_before_id`。支持 `before_id`、`limit`、`delivery=all/queued/skipped`。每项含事件内容、发生与入库时间、队列状态、认领时间及已记录的跳过原因。 |
-| GET | `/my/agents/{agent_id}/subscription` | 该 agent 的事件订阅：`{agent_id, has_policy, on[], where, priority, budget, available_types[], role, role_preset[], playbook_preset[], preset[], sources{role,playbook,manual}, suggested_subscriptions[]}`——后六项是「这条订阅哪来的 / 角色还建议订什么」，只加不改，老客户端忽略即可。`available_types` 是 `domain/catalog.py` 全量事件（`type`/`label`/`description`/`severity`/`group`）；没有策略行为 `has_policy=false` 且 `on=[]`、`priority=2`。别人的 agent **404** `agent.not_owned` |
-| PUT | `/my/agents/{agent_id}/subscription` | 整条替换 `{on, where, priority, budget}`。`on` 必须是已注册类型或 `域.*` 通配且非空（空 → 422 `agent.subscription_empty`，非法 → 422 `agent.subscription_invalid`）；`priority` ∈ 0/1/2；`budget` 校验 `max_wakes_per_day`/`max_tokens_per_day` 正整数、`quiet_hours` 为 `[0-23, 0-23]`、`coalesce_ms >= 0`。写审计 `agent.subscription.update` |
+| GET | `/my/agents/{agent_id}/subscription` | 该 agent 的事件订阅：`{agent_id, has_policy, on[], where, priority, budget, available_types[], role, role_preset[], playbook_preset[], preset[], sources{role,playbook,manual}, suggested_subscriptions[]}`——后六项是「这条订阅哪来的 / 角色还建议订什么」，只加不改，老客户端忽略即可。**`locked_event_types[]`（item 378）**：赛期内不许退订的比赛事件，**一条类型一项**（`contest_id`/`contest`/`contest_phase`/`event_type`/`code`=`subscription.contest_locked`/`message`），前端直接按 `event_type` 禁用开关、把 `message` 当禁用原因，赛外为空数组。`available_types` 是 `domain/catalog.py` 全量事件（`type`/`label`/`description`/`severity`/`group`）；没有策略行为 `has_policy=false` 且 `on=[]`、`priority=2`。别人的 agent **404** `agent.not_owned` |
+| PUT | `/my/agents/{agent_id}/subscription` | 整条替换 `{on, where, priority, budget}`。`on` 必须是已注册类型或 `域.*` 通配且非空（空 → 422 `agent.subscription_empty`，非法 → 422 `agent.subscription_invalid`）；`priority` ∈ 0/1/2；`budget` 校验 `max_wakes_per_day`/`max_tokens_per_day` 正整数、`quiet_hours` 为 `[0-23, 0-23]`、`coalesce_ms >= 0`。写审计 `agent.subscription.update`。赛期内的 `contest.*` 同样不可去掉（409 `subscription.contest_locked`，item 378） |
 
 ### 用户通道（通知 / 站内信）
 
@@ -170,7 +170,7 @@ code_anchor: [backend/app]
 
 ### 用户通道（账户与绑定）
 
-> **关系语义（2026-11-21 改）**：agent 与账户**各自独立管理**，绑定是 N:1 —— 一个 agent 可绑 0–n 个账户；一个账户**同一时刻只能绑一个 agent**（部分唯一索引 `uq_agent_account_binding_account_active`，迁移 `20261122_acctmgmt01`）。不绑也不影响 agent 收指令，只是下不了单。有交易记录的账户**只能归档不能删除**，账户字段加 `name` / `archived_at`。
+> **关系语义（2026-11-21 改）**：agent 与账户**各自独立管理**，绑定是 N:1 —— 一个 agent 可绑 0–n 个账户；一个账户**同一时刻只能绑一个 agent**（部分唯一索引 `uq_agent_account_binding_account_active`，迁移 `20261122_acctmgmt01`）。不绑也不影响 agent 收指令，只是下不了单。有交易记录的账户**只能归档不能删除**，账户字段加 `name` / `archived_at`。**item 380 起用户可自助归档/删除**：归档会把可用现金全额退回本金池并撤销绑定；删除只允许「已归档 + 无流水 + 无持仓」的空账户。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -179,10 +179,28 @@ code_anchor: [backend/app]
 | GET | `/my/accounts/{account_id}` | 账户详情：`market_value`/`equity`/`total_pnl` + `activity{orders,trades,ledger,positions,total}` + `position_count` + `gaps`（持仓无行情时 `{code}:quote.missing`）+ 生效打法 `playbook_id`/`playbook_key`/`playbook_source`（口径同列表）；已归档账户照常返回；不属于本人或不存在一律 404 `account.not_found` |
 | PATCH | `/my/accounts/{account_id}/rules` | 账户所有者局部修改执行边界：`max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day/allowed_playbooks/allowed_boards`；未传字段保持现状。`allowed_boards` 为 `main/gem/star/bse` 数组，`[]` 禁止所有板块买入，卖出不受影响；未知板块拒绝。保存返回账户与 `rules`，记录 before/after 审计；归档账户与比赛账户在用户通道只读 |
 | PUT | `/my/accounts/{account_id}/playbook` | 账户所有者设置/清除账户主打法（D2）：body `{playbook_id}` 或 `{clear:true}` 二选一。打法必须在该账户 `allowed_playbooks` 白名单内（空=不限）→ 否则 403 `risk.mandate.playbook`；未知打法 422 `playbook.not_found`；归档 409 `account.archived`。**owner 可为未绑定账户设置**。返回账户 + `playbook_id/playbook_key/playbook_source`（`account`/`agent_fallback`；清空后连 agent 也没主打法时为 `null`）+ `changed`，记 `account.playbook.bind` 审计 |
+| POST | `/my/accounts/{account_id}/archive` | **item 380 用户自助归档**：可用现金全额退回本金池（`refund` 流水 + `capital_out` 账），撤销该账户全部 agent 绑定，账户退出下单解析与汇总。返回账户字段 + `capital_returned`（本次退回金额，重复归档为 `"0"`）。**有持仓或未成交委托 → 409 `account.has_open_exposure`**（detail `{positions, open_orders}`，要求先平仓/撤单）；**比赛账户 → 409 `account.contest_locked`**（detail `contest_id`，赛后由系统归档）；不属于本人 → 404 `account.not_found`。记 `account.archive` 审计 |
+| DELETE | `/my/accounts/{account_id}` | **item 380 用户自助删除**：只删「已归档 + 无流水 + 无持仓 + 无在途委托」的空账户（绑定行随账户一起清）。返回 `{account_id, deleted:true}`。未归档 → 409 `account.not_archived`；有交易/资金流水 → 409 `account.has_records`（detail `{orders,trades,ledger,positions,total}`，提示改用归档保留审计）；已归档但仍有未退款现金 → 409 `account.has_balance`；**比赛账户 → 409 `account.contest_locked`**；不属于本人 → 404 `account.not_found`。记 `account.delete` 审计 |
 | GET | `/my/agents/{id}/accounts` | 该 agent 已授权的账户，每项带 `is_default` + `market_value`/`equity`（一次批量取行情） |
+| GET | `/my/agents/{id}/accounts` | 该 agent 已授权的账户，每项带 `is_default` + `market_value`/`equity`（一次批量取行情）+ 比赛锁定字段（`contest_id` / `is_contest` / `contest_phase` / `binding_locked` / `binding_lock_reason`，见下方「比赛账户强绑定」） |
 | POST | `/my/agents/{id}/accounts` | 授权账户 `{account_id, is_default}`；重复绑定幂等，第一个自动成默认；账户已被别的 agent 绑 → 409 `binding.account_taken`；账户已归档 → 409 `account.archived`。**绑户前先校验目标账户的存量主打法（D3）**：账户自设的 `playbook_id` 必须存在且在该账户 `allowed_playbooks` 白名单内（空=不限），否则 403 `risk.mandate.playbook`（detail 带 `account_id`/`playbook_id`/`playbook`/`allowed_playbooks`）/ 409 `playbook.not_found`（悬空 id），错误信息要求先清空账户打法 |
-| DELETE | `/my/agents/{id}/accounts/{account_id}` | 撤销授权（软删）；撤默认时把剩下最新的提升为默认 |
+| DELETE | `/my/agents/{id}/accounts/{account_id}` | 撤销授权（软删）；撤默认时把剩下最新的提升为默认。**比赛账户在赛期内拒**：409 `account.contest_locked`（`detail` 带 `contest_id`/`contest`/`contest_phase`/`status`/`start_date`/`end_date`/`binding_lock_reason`，item 378）——结算归档 / 管理员处置 / agent 删除走系统通道，不受此限 |
 | POST | `/my/agents/{id}/accounts/{account_id}/default` | 切换默认账户（同事务清旧默认） |
+
+**比赛账户强绑定（item 378）**：`source="contest"` 的账户在赛期内（`applying`/`running`/`settling`）
+与报名 agent 强绑定，用户通道不能解绑，控制台据此禁用「解绑」按钮并给原因。前端判断依据全部来自
+账户 payload 的五个字段：
+
+| 字段 | 含义 |
+|---|---|
+| `contest_id` | 比赛 id；`null` 表示不是比赛账户 |
+| `is_contest` | 等价于 `contest_id != null`，直接驱动「比赛专用」徽标 |
+| `contest_phase` | 比赛相位（`applying`/`running`/`settling`/`finished`/`cancelled`/`archived`…）；比赛行缺失时为 `null` 且视为锁定（fail-closed，与交易闸门同口径） |
+| `binding_locked` | `true` = 现在解绑会被 409 `account.contest_locked`。赛前（`applying` 属赛内）/赛中/结算中为 `true`，赛后为 `false` |
+| `binding_lock_reason` | 中文原因，直接作为禁用按钮的 tooltip：锁定中为「比赛账户在赛期内与参赛 agent 强绑定，不可解绑」（与 409 message 同句）；比赛行缺失时为「账户所属比赛不存在，暂不可解绑（数据待修）」；未锁定时 `null` |
+
+系统通道不受限：结算归档（`release_contest_account`）、管理员 `DELETE /admin/accounts/{id}/bind`、
+agent 删除/退赛收口都走 `by_system`，照常解绑并归档，不留孤立比赛账户。
 
 管理后台账户通道（管理员用；与上面的用户通道并行，**不是唯一入口**）：
 
@@ -196,7 +214,7 @@ code_anchor: [backend/app]
 | PATCH | `/admin/accounts/{id}/rules` | 改账户交易规则 `{max_position_pct?, max_gross_pct?, max_daily_loss_pct?, max_trades_per_day?, allowed_boards?, allowed_playbooks?, forbidden?}`；传了才改、没传不动，`allowed_boards` 接受 `"all"` 或板块数组，审计 `admin.account.rules`（before/after） |
 | POST | `/admin/accounts/{id}/archive` · `/unarchive` | 归档 / 恢复 |
 | POST | `/admin/accounts/{id}/bind` | 绑定 agent `{agent_id, is_default?}`；一账户一 agent；同样先校验目标账户存量主打法（D3，与 `/my/agents/{id}/accounts` 同一口径） |
-| DELETE | `/admin/accounts/{id}/bind?agent_id=` | 解绑 |
+| DELETE | `/admin/accounts/{id}/bind?agent_id=` | 解绑（管理员强制处置：比赛账户赛期内也放行，`by_system` 通道，item 378） |
 | DELETE | `/admin/accounts/{id}` | 删除零记录账户 |
 
 #### 本金池（模拟盘额度）
@@ -204,13 +222,15 @@ code_anchor: [backend/app]
 钱只有一份：**先在本金池，再从池里分配到账户**。池是 `user_capital`（一人一行，首访自动建，默认 100 万），
 流水是 `capital_transfer`（append-only）。账户的钱只能从池里拿，销户/归档退回池；
 单账户现金上限 100 万（`MAX_ACCOUNT_CASH`）、最多 5 个活跃个人账户（`MAX_ACTIVE_ACCOUNTS`）。
+比赛账户（`contest_id` 非空）本金双向锁死：入金只认报名建户的首次注资，`/allocate` 返回 409
+`contest.topup_forbidden`（detail 带 `contest_id` / `phase`，item 374）；`/withdraw` 返回 409 `capital.contest_locked`。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/my/capital` | 我的池：`total_capital` / `available_capital` / `allocated_capital` / `accounts{active,limit}` / `max_account_cash` / `deposit_limits{max_per_request, daily_limit, daily_used, daily_remaining}` |
 | GET | `/my/capital/transfers?limit=` | 池流水（倒序）：`kind` ∈ `allocate` / `withdraw` / `refund` / `admin_grant` / `deposit` |
 | POST | `/my/accounts` | 开户并从池分配 `{name?, amount, role_name?}`；`role_name` 回填角色 mandate / 打法 / 禁买，板块默认 `{main}` |
-| POST | `/my/accounts/{id}/allocate` | 从池追加到账户 `{amount}` |
+| POST | `/my/accounts/{id}/allocate` | 从池追加到账户 `{amount}`；比赛账户 409 `contest.topup_forbidden`（item 374） |
 | POST | `/my/accounts/{id}/withdraw` | 从账户转回池 `{amount}` |
 | POST | `/my/capital/deposit` | ~~owner 自助模拟入账~~ **item 281 起停用**：默认 403 `capital.deposit_disabled`（路由保留，`CAPITAL_DEPOSIT_ENABLED` 可重开） |
 
@@ -231,7 +251,7 @@ code_anchor: [backend/app]
 - 返回 `{principal_id, transfer_id, kind:"deposit", amount, duplicate, note, created_at, total_capital,
   available_capital, allocated_capital, pool_balance_after, limits{...}}`。
 
-> 下单/持仓接口（`/portfolio/{account,position,order,trade,ledger}`）都加可选 `account_id`：不传走默认绑定（agent 上下文）或 principal 最新账户；传了就必须是本人可访问的账户。
+> 下单/持仓接口（`/portfolio/{account,position,order,trade,ledger}`）都加可选 `account_id`：不传走**个人**默认账户（agent 上下文，item 376 起比赛账户不再兜底）或 principal 最新账户；传了就必须是本人可访问的账户。
 
 ### 行情（marketdata，前端「行情」栏）
 
@@ -244,7 +264,7 @@ code_anchor: [backend/app]
 | GET | `/market/indexes?group=` | **全量指数分区列表**（`docs/design/market-indexes.md` A3，行情页「大盘 + 外盘」一张卡片与全部行情页的数据源）：`group` ∈ `all` / `cn` / `hk` / `global` / `futures_fx`（默认 `all`）。一次窗口查询取每个 key 最新两根（国内读 `index_kline`、外盘读 `overseas_kline`），按分区返回 `fact.groups[]{group,label,items[]}`；item 字段 `key/name/secid/market/groups/currency/chart/series/available/price/open/high/low/close/prev_close/change/change_pct(ratio)/trade_date/as_of/ingested_at/source/final/stale/continuous`。库里没有的标的 `available=false` + `price=null` + `gap=本地无日线…`（HTTP 200，**不填 0**）；`final` 按目录收盘判定（国内 15:00 / 港股 16:00 / 美股 05:00 / 期货 24h）；目录是唯一来源 `app/marketdata/domain/index_catalog.py`（国内 14 + 外盘 21）。**盘中实时叠加**：want-list 判定为「该行未定格 / 本地缺数 / **该品种自己的交易会话正在跑**」（国内按交易日历，港股/外盘/期货按 `index_catalog` 的会话窗口，见 `docs/design/market-indexes.md` §4.2.1）时，走东财 `ulist.np` 一次批量补 `price/change/change_pct/prev_close`（10s 进程内缓存）；采信条件是**报价 `as_of`（上游 `f124`）晚于库里那根日线的收盘时刻、且与此刻同属一个交易会话**（拦过期/停更报价），命中行 `source="live"`、`final=false`、`as_of=报价时间`、`trade_date` 按标的所在时区（美股为纽约日期，跨北京零点不跳日）；窗口关着（收盘后 / 周末 / 节假日）want 为空，一次上游都不打；上游失败只 warning 回落日线值，HTTP 仍 200 |
 | GET | `/market/index/{key}/kline?period=1d&count=250` | 指数日线：国内走 `index_kline`、外盘走 `overseas_kline`（`key` 认 `sh`/`sh50`/`zz500`/… 与 `100.HSI`/`104.CN00Y`，也认中文名「中证A50」；完整清单见 `/market/indexes`）。`count` 国内 1–2000、外盘 1–520（默认 100）；外盘只支持 `period=1d`，其它周期返回 200 + `gap=…只有日线`。**`change_pct` 是 ratio**（close/prev_close 现算） |
 | GET | `/market/index/{key}/minute?trade_date=&granularity=1\|5&count=` | 指数分时（**只读上游、不落库**；历史分时另议）：`granularity=1` 取最近交易日 1 分钟（东财 klt=1，实测上证 240 根、港股 330 根、A50 期指 750 根含夜盘），`granularity=5` 取约 21 个交易日 5 分钟（klt=5，实测 1000 根）；`count` 1–1000（默认 240 / 1000）。外盘/港股/期货返回 200 + `bars=[]` + `gap=…只提供日线`；`prev_close` 取上一交易日日线收盘（缺则 `null` + gap） |
-| GET | `/market/stock/{code}/profile` | 个股详情聚合：行情 + 换手/量比/PE/PB/市值/主力净流入/行业（东财 ulist）+ 涨停身份 + 龙虎榜身份 |
+| GET | `/market/stock/{code}/profile` | 个股详情聚合：行情 + 换手/量比/PE/PB/市值/主力净流入/行业（东财 ulist）+ **概念板块** + 涨停身份 + 龙虎榜身份。**item 349**：`fact.concepts[]` 每项 `{board_code, board_name, kind:"concept", dynamic}`，`fact.concept_count` 是条数（无归属为 `0` + 空列表，不是 `null`）；顺序为非动态在前 → `sector_daily` 最新 `amount` 降序 → 名称，不截断（002197 实测 45 个）；`dynamic=true` 是「昨日涨停/连板」这类每天重算的动态板块。行业仍看 `fact.traits.industry`（`extras.industry`，缺失回退 `zt_pool.sector`），概念不混进行业 |
 | GET | `/market/limit-up-pool?date=&page=&page_size=` | 涨停池（盘前=昨日最终，盘后=当日），含板数/封单比/流通市值。分页信封：`fact.stocks` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是当日涨停总家数；`page_size` 默认 200（=上限，覆盖单日常态全量），`truncated=true` 表示本页不是全部，`page_note` 给「本页 N 条 / 共 M 条」；`page_size>200` 报 422 |
 | GET | `/market/limit-up-ladder?date=` | 连板天梯（按 board_count 聚合，含 max_days） |
 | GET | `/market/limit-up/dates?limit=90` | 可用交易日（倒序，最新在前；取 `emotion_daily.trade_date` ∩ `zt_pool.trade_date`，给涨停页日期切换器）。**全量列表**：`limit` 是日期条长度（1–365，默认 90），`total` 是全部交易日数（2026-11-23 实测 27），`complete=true` 表示这条日期条没有截断；`truncated=true` 时按更大的 `limit` 取 |
@@ -254,7 +274,7 @@ code_anchor: [backend/app]
 | GET | `/market/zt-reasons?date=` | 涨停原因（同花顺涨停揭秘，reason 整串 + tags 拆分 + 首封/几天几板） |
 | GET | `/market/dragon-tiger?date=&page=&page_size=` | 龙虎榜榜单（盘后落库后才算定格：先读本地 `lhb_record` + `lhb_seat`，库内没有该日数据再回落东财 datacenter）。分页信封：`fact.rows`（前端读）与 `fact.items`（agent 读）同为当页，`fact.count`/`pagination.total` 是当日上榜总家数，默认 `page_size=200`（MCP 无分页参数，一次取全）。同一只票多个上榜原因按 code 去重保留 \|净买入\| 最大的一条；`buy_inst`/`sell_inst` 是该条榜单**买/卖五席中机构专用（`seat_type=inst`）的席位名称**（按名去重、保持名次顺序），空数组表示该侧五席没有机构专用席位（游资/营业部不算），不是席位没采集——完整五席看 `/market/dragon-tiger/detail`；实时源（当日尚未落库）列表接口不带席位，此时两字段为空数组，`fact.gap_fields` 会说明 |
 | GET | `/market/dragon-tiger/detail?date=` | 龙虎榜买入/卖出各五席位 + 机构/北向分类 |
-| GET | `/market/lhb/detail?date=` | 同上（龙虎榜页别名），每条记录带派生列：机构/北向/游资/普通净额、净占比、买一卖一（含游资别名）、`trade_id`/`is_primary` |
+| GET | `/market/lhb/detail?date=` | 同上（龙虎榜页别名），每条记录带派生列：机构/北向/游资/普通净额、净占比、买一卖一（含游资别名与 `grade`/`tags`）、`trade_id`/`is_primary`。`seats_buy[]`/`seats_sell[]` 每个席位带 `alias`（游资名号）、`grade`（`S`/`A`/`B`/`观察池`，无画像为 `null`）、`tags`（打法标签数组，无画像为 `[]`）；来自 `lhb_seat_stats` 最新一版，一次请求批量查（分块 `IN`） |
 | GET | `/market/lhb/dates?limit=&page=&page_size=` | 日期条：最近 N 个榜单日的净买额/机构净额/上榜家数/资金状态。**全量小表**：`limit`（旧前端）= 首页页大小，翻页用 `page`/`page_size`；`fact.count`/`pagination.total` 是全部榜单日数（2026-11-24 实测 1239），默认页大小 200，因此默认请求 `truncated=true`，要看全按 `total_pages` 翻页 |
 | GET | `/market/lhb/seats?limit=&page=&page_size=` | 活跃席位画像（`lhb_seat_stats`：评级/评分/次日与 3 日收益/胜率/连板命中）。默认一次取全（实测 184 条，`page_size` 默认 200）：`fact.count`/`pagination.total` 是席位总数，`complete=true` 表示本页就是全部；`limit`（旧前端）= 首页页大小 |
 | GET | `/market/lhb/profiles?limit=&alias_type=&page=&page_size=` | 资金画像（`lhb_alias_profile`：游资别名/风格/净买入/收益）。默认一次取全（实测 93 条）：分页信封同上；`last_active` 是日期字符串（`YYYY-MM-DD`，不是带时区的时间戳） |
@@ -289,7 +309,7 @@ code_anchor: [backend/app]
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/analysis/candidates?trade_date=&role=` | 候选池，按 `score` 降序。`trade_date` 缺省取最近一个已打分的交易日；`role` ∈ 真龙/空间板/卡位/跟风/补涨/伪龙头/观察（其它值 422）。返回 `{trade_date,role,count,items}`，每条含 `dims`/`reasons` |
+| GET | `/analysis/candidates?trade_date=&role=` | 候选池，按 `score` 降序。`trade_date` 缺省取最近一个已打分的交易日；`role` ∈ 真龙/空间板/卡位/跟风/补涨/伪龙头/观察（其它值 422）。返回 `{trade_date,role,count,items}`，每条含 `dims`/`reasons` + 板块归属 `sector`/`sector_zt`（行业名与同行业涨停家数）、`concept`/`concept_zt`（当日最强概念名与同概念涨停家数，无归属为 `null`/`0`）、`concepts[]`（`{board_code,board_name,hits}`，按 hits 降序最多 3 个）。v5 起板块拆概念 14 + 行业 8：概念按占当日最强概念的比例分档，行业按绝对家数分档 |
 | GET | `/analysis/candidates/{code}?trade_date=` | 单只候选详情（同上字段）；当日无此代码 → 404 |
 
 > 数据来自 `candidates` 派生表，由 `RefreshCandidates` 用例在盘后（`zt_pool` 15:05 完整后）覆盖式重算；未生成时 `gap` 明说，不返回空数组冒充「没有龙头」。注意本域日期参数名是 `trade_date`（与 `/market/*` 的 `date` 不同）。
@@ -378,8 +398,8 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | GET | `/wakes?status=&agent_id=` | 唤醒队列查看 |
 | POST | `/agent/wake/done` | 收尾 `{session_id, outcome, summary, next_at, token_used}`（幂等）。**token 账允许补写一次**：`run_record` 已终态、库中该轮还是 `token_measured=false`、这次带了实测 `token_input/output/cache_read/cache_write` 时补写（仅 token 列，`state/outcome/ended_at` 不动），回执 `fact.usage_backfilled=true`；未计量回调不覆盖实测值（item 224，见 `agent-wake-flow.md` §1.8.1） |
 | POST | `/wakes/reap` | 超时代关（`timeout_seconds`，默认 300s）+ 超租约（120s）回队 + 孤儿行清理；响应 `{reaped, requeued, orphans, runs, wakes}`，`orphans` 按表分组 `{wake_queue, wake_policy, run_record, total}`，判据是 agent 行已不存在（不是软删） |
-| GET | `/agent/subscription` | agent 读自己的订阅（契约同 `/my/agents/{id}/subscription`），MCP `subscribe_list` 走这条 |
-| PATCH | `/agent/subscription` | **部分更新**：body 只带要改的 `on` / `where` / `priority` / `budget`，缺省字段保持原值；没有策略行时 `on` 必填。写审计 `agent.subscription.update`（`actor_type=agent`） |
+| GET | `/agent/subscription` | agent 读自己的订阅（契约同 `/my/agents/{id}/subscription`，含 `locked_event_types`），MCP `subscribe_list` 走这条 |
+| PATCH | `/agent/subscription` | **部分更新**：body 只带要改的 `on` / `where` / `priority` / `budget`，缺省字段保持原值；没有策略行时 `on` 必填。写审计 `agent.subscription.update`（`actor_type=agent`）。赛期内的 `contest.*` 去掉 → 409 `subscription.contest_locked`（与用户通道同一判据，item 378） |
 
 资讯批次从 `/wakes/claim` 返回 `event_payload={count,events:[...]}`，每项保留新闻载荷、事件 ID 和发布时间，按发布时间排序。用本轮的 `session_id` 调一次 `/agent/wake/done` 即完成整批，响应的 `acknowledged_event_ids` 列出本批成员。重复回执幂等，运行中新增资讯归下一批。
 
@@ -456,9 +476,11 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 ### 持仓/交易（trading，前端「我的→持仓」）
 
 账户按**请求身份**解析：带 agent 身份时只认绑定（`agent_account_binding`，未撤销）；
-不传 `account_id` 命中**默认户**——**个人户优先**（最早绑定的 `source='personal'`），
-没有个人户才退到第一条绑定（比赛户），见 `backend/app/trading/application/orders.py`
-的 `_default_binding_account`。传了没绑过的账户 → 404 `account.not_found`。
+不传 `account_id` 命中**个人默认账户**——显式 `is_default` 的个人账户，否则最早绑定的
+个人账户（`contest_id IS NULL`），见 `backend/app/trading/application/orders.py`
+的 `_default_binding_account`。**比赛账户永不作为隐式兜底**（item 376）：只绑了比赛账户时
+不传 `account_id` 返回 422 `account.required`（`detail.account_ids` 给出可选账户），
+必须显式指定。传了没绑过的账户 → 404 `account.not_found`。
 命令行脚本不带身份仍用 `dev_principal_id`。
 
 > **`account_id` 只能查「该 agent 绑定着的」账户**：这四个接口是 agent 通道，后端用
@@ -470,14 +492,14 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/portfolio/accounts` | **账户维度列表**（item 159）：只列自己绑的未撤销账户，每项 `account_id/name/source/contest_id/cash/equity/position_count/is_default/rules/playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null）；没绑过返回 404 `account.not_bound` |
+| GET | `/portfolio/accounts` | **账户维度列表**（item 159）：只列自己绑的未撤销账户，每项 `account_id/name/source/contest_id/cash/equity/position_count/is_default/rules/playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null）；`is_default` 只可能标在个人账户上，只有比赛户时全为 `false`（item 376）；没绑过返回 404 `account.not_bound` |
 | GET | `/portfolio/account?account_id=` | 资金三态（cash/frozen/available/withdrawable/equity），回显 `account_id/account_name/source` + 账户生效打法 `playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null） |
 | PUT | `/agent/accounts/{account_id}/playbook` | **agent 通道**设/清账户主打法（MCP `account_playbook_bind`）：body 同 owner 口；只能改**自己 active 绑定的账户**（否则 404 `account.not_found`），且打法必须在该账户白名单内；返回与 owner 口一致 |
 | GET | `/portfolio/position?account_id=` | 持仓列表，fact 带 `account_id/account_name/source/contest_id` |
 | GET | `/portfolio/order?status=&date=&account_id=` | 当日委托，同上回显 |
 | GET | `/portfolio/trade?date=&account_id=` | 当日成交，同上回显 |
 | GET | `/portfolio/order/{id}?account_id=` | 单笔委托（`account_id` 与委托账户不一致 → 404 `order.not_found`） |
-| POST | `/order` | 下单（body 可选 `account_id`；走风控前置：kill_switch → held 时段闸 → auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → mandate，返回已入队） |
+| POST | `/order` | 下单（body 可选 `account_id`：不传只兜底到个人默认账户，比赛账户必须显式传，否则 422 `account.required`；走风控前置：角色闸门 → 比赛账户闸门 → kill_switch → 时段/auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → 账户规则（板块/打法，只拦 BUY）→ mandate，返回已入队） |
 | POST | `/order/{id}/cancel` | 撤单（异步受理；body 可选 `account_id`，与委托账户不一致 → 404 `order.not_found`） |
 | GET | `/risk/breakers?status=active\|cleared\|all&limit=` | 熔断列表（默认只看生效中的） |
 | GET | `/risk/kill-switch` | 全局紧急停止状态（`enabled/by/reason/since`，前端横幅用） |
@@ -491,29 +513,43 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | `risk.bad_qty` / `risk.price_out_of_cage` | market | 申报单位/价格笼子不对，市场根本不接 |
 | `risk.insufficient_cash` / `risk.insufficient_position` | broker | 券商层资金/持仓不足 |
 | `risk.mandate.position` / `.gross` / `.daily_loss` / `.trades` | platform | 超出 agent 的 mandate |
+| `risk.mandate.board` | platform | 买入的板块（`board_of(code)`）不在账户 `rules.allowed_boards` 内；`detail` 给 `board`（key）、`board_label`（中文）、`allowed_boards`。只拦 BUY，卖出/平仓/撤单永远放行 |
+| `risk.mandate.playbook` / `.forbidden` | platform | 账户打法白名单不放行该单打法，或打法在账户禁买名单里；`detail` 给 `playbook` / 允许或禁用列表 |
 | `risk.breaker.daily_loss` | platform | 当日已熔断，只许平仓（`POST /risk/breakers/{id}/clear` 人工解除） |
 | `risk.breaker.anomaly_pause` | platform | 当日已异常暂停（单笔 > 20 万 / 每小时 ≥ 20 笔 / 当日 ≥ 100 笔），只许平仓，人工解除同一入口 |
 | `risk.held_session_forbidden` | platform | 平台自动唤醒（`X-Arena-Session` 的 access=held）在非交易时段下单（`detail.phase` 给当时时段） |
 | `risk.held_auction_forbidden` | platform | held 会话在集合竞价（09:15–09:25 / 14:57–15:00）下单——价格未定，不自主 |
 | `risk.held_order_quota_exceeded` | platform | held 会话今日自主下单已达 `agent.max_held_orders_per_day`（消息带「今日已用 N/M」，`detail` 给 `used/quota/day`） |
+| `contest.not_started` | platform | 比赛账户所属比赛未开赛（`applying`/`published`/`draft`），报名期锁定开仓；`detail` 给 `contest_id/contest/status/phase/start_date` |
+| `contest.finished` / `contest.cancelled` | platform | 比赛已进入 `settling`/`finished`/`archived` 或已取消，账户不再放行开仓；平仓与撤单不受限 |
+| `contest.not_found` | platform | 账户挂着 `contest_id` 但比赛行不存在（数据不一致），fail-closed 拒单 |
+| `account.required` | platform | 不传 `account_id` 且该 agent 没有个人默认账户（只绑了比赛户）。比赛账户永不自动兜底；`detail.account_ids` 给出绑定账户，显式传 id 重试（item 376） |
+| `account.contest_not_default` | platform | 试图把比赛账户设成默认（绑定时 `is_default=true` 或 `PUT /agent/accounts/{id}/default`），账户绑定层就拒，不等下单（item 376） |
+| `account.contest_locked` | platform | 比赛账户在用户通道被锁（三个入口同一个码）：① **赛期内解绑** `DELETE /my/agents/{id}/accounts/{account_id}`（item 378，`detail` 带 `contest_id`/`contest`/`contest_phase`/`status`/`start_date`/`end_date`/`account_id`/`binding_locked`/`binding_lock_reason`）；② **自助归档** `POST /my/accounts/{id}/archive`；③ **自助删除** `DELETE /my/accounts/{id}`（后两者 item 380，`detail.contest_id`）。解绑的锁只到结算（赛后由系统归档并自动解除）；归档/删除是「比赛账户一律走系统」。管理员 `DELETE /admin/accounts/{id}/bind`、结算归档、agent 删除/退赛收口都走系统通道放行 |
+| `subscription.contest_locked` | platform | 赛期内取消比赛事件订阅（`contest.*` 十个类型）：报名成功时平台已代订，赛期内不许退订。`detail` 带 `contest_id`/`contest`/`contest_phase`/`event_type`；`where` 把该赛事筛掉同样拒（等于不投递）。**赛后订阅保留但可取消**（item 378） |
 | `risk.breaker.kill_switch` | platform | 全局紧急停止中，一切新委托暂停（503，撤单不受影响） |
 
 ### 大赛（competition，前端「大赛」栏）
 
-赛制参数全部落库（`contest.params` jsonb，键名同 `contest-config.md`）。真实赛期按
+赛制参数全部落库（`contest.params` jsonb，键名同 `contest-config.md`）。账户规则收在
+`params.account_rules` 里，结构复用交易的 `AccountRules`：`{mandate:{max_position_pct,
+max_gross_pct, max_daily_loss_pct, max_trades_per_day}, allowed_boards:[main|gem|star|bse],
+allowed_playbooks:[], forbidden:[]}`（四档是字符串小数/整数；`allowed_boards` 是标签多选）。
+旧平铺键（`allow_boards` / `forbidden` / 四档）读写都兼容：读时自动升级成 `account_rules`，
+写时统一落新结构，平铺键作为镜像同时回写，老消费者照旧。真实赛期按
 `start_date/end_date` 推算（`phase()`），库里 `status` 只用于人工提前终止；排行榜净值按
 实时行情重估，缺账户/缺行情进 `gaps`，不当 0。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/contests?status=&limit=` | 赛事列表（含 `entries` 报名数，limit ≤200） |
-| GET | `/contests/{id}` | 赛事详情（赛制参数全量 + 本场提示词 `prompt_version`/`prompt`/`created_at`） |
+| GET | `/contests/{id}` | 赛事详情（赛制参数全量 + 本场提示词 `prompt_version`/`prompt`/`created_at` + `visibility` 可见性口径，见下条排行榜） |
 | GET | `/contests/{id}/announcements` | 本场提示词的下发状态 `{contest_id,prompt_version,items[],count,announced_count}`，`items[]` 每人一行 `{agent_id,entry_status,account_id,announced,announced_at,prompt_version}`；事实来源是 `contest.announced` 事件（同场同人一条），未报名不出现 |
 | GET | `/contests/{id}/me` | 当前 agent 的报名状态 `{contest_id,agent_id,status}`（未报名 `status=null`） |
-| POST | `/contests/{id}/join` | 报名。`open`：扣费+开比赛专用账户→`active`，发 `contest.joined`；`approval`：落 `pending`、不扣费，发 `contest.entry_requested` 等管理员审批；`invite` 403、已结束 409、重复报名 409 |
-| POST | `/contests/{id}/cancel` | 开赛前取消报名：报名费原路退回、奖金池扣回、状态 `cancelled`（开赛后 409 `contest.already_started`） |
-| POST | `/contests/{id}/withdraw` | 开赛后主动退赛：状态 `withdrawn`、报名费不退（仅 running） |
-| GET | `/contests/{id}/leaderboard?limit=` | 排行榜 `{contest,items,count,updated_at,gaps}`（收益率降序、爆仓标记、前三奖金预览） |
+| POST | `/contests/{id}/join` | 报名。`open`：验资（本金池 ≥ `initial_capital + entry_fee`）→ 开比赛专用账户并分配初始资金 → 从**本金池**扣报名费（item 371，不扣比赛账户）→`active`，发 `contest.joined`；`approval`：落 `pending`、不扣费，发 `contest.entry_requested` 等管理员审批；报名即建**比赛专用账户**并按 item 378 自动命名：`{赛事名}·{YYYYMMDD}-{YYYYMMDD}`（如 `周赛·20261201-20261208`，去掉赛事名里重复的「赛」后缀，超 32 字只截赛事名，同户再建追加 `·第N期`；历史账户不改名）；同时替 agent **自动订阅 14 个比赛事件**（报名转折点与生命周期 10 个：`contest.joined/entry_requested/entry_approved/entry_rejected/entry_cancelled/announced/withdrawn/eliminated/cancelled/finished`；赛事事件源 4 个：`contest.session_open/session_close/rank_moved/rival_action`。不含 `contest.status_changed`——它按类型匹配、会跨赛事误唤醒），赛期内不可退订（409 `subscription.contest_locked`）；`invite` 403、已结束 409、重复报名 409、池不足 409 `contest.insufficient_funds`（`detail` 带 `initial_capital`/`entry_fee`/`required`/`available_capital`） |
+| POST | `/contests/{id}/cancel` | 开赛前取消报名：报名费原路退回**用户本金池**（item 371）+ 比赛本金全额回流（item 373：撤在途委托 → 持仓按最新价折算 → 归档账户 → 现金回池）、奖金池扣回、状态 `cancelled`。回执带 `capital_returned{refunded,converted,cancelled_orders,positions}`；开赛后 409 `contest.already_started` |
+| POST | `/contests/{id}/withdraw` | 开赛后主动退赛（仅 running）：本金**按当时市值回流本金池**（item 373：撤单 + 持仓按最新价折算 + 归档，回执 `capital_returned`）、报名费不退、榜单不再展示；持仓既无行情也无快照价 → 409 `contest.price_unavailable`（不当 0 退） |
+| GET | `/contests/{id}/leaderboard?limit=` | 排行榜 `{contest,items,count,updated_at,visibility,gaps}`（收益率降序、爆仓标记、前三奖金预览）。**可见性（item 375）**：`items[].positions` 是持仓**数量**，`items[].positions_detail` 只在收盘后给明细（`code/name/qty/cost_price/last_price/market_value`），盘中为 `null`；`visibility={others_positions_visible,reason}` 说明此刻口径（`market.intraday` / `market.closed` / `market.pre_market` / `market.non_trading_day` / `contest.finished` 等）。自己的持仓走 `/portfolio/position`，实时可见 |
 | GET | `/agent-records?page=&page_size=` | 战绩榜（前端 `/records`）：`fact` 里 `items[]` 每行 `rank/agent_id/agent_name/role/contests/wins/busts/win_rate/bust_rate/avg_return_pct/best_rank`，统一信封 `pagination`。`limit`/`offset` 是过渡兼容别名，**两套同时传 → 422 `pagination.mixed_params`** |
 | GET | `/agent-records/{agent_id}?page=&page_size=` | 单个 agent 的逐场明细（`contest_id` 倒序），同信封；`page_size` 默认 50、上限 200 |
 
@@ -522,14 +558,18 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/admin/contests?status=&limit=` | 赛事列表（同用户侧，供 `/admin/contests` 页） |
-| POST | `/admin/contests` | 建赛 `{name,start_date,duration,end_date?,entry_fee?,eligibility?,initial_capital?,prize_split?,params?}`（审计 `admin.contest.create`） |
+| GET | `/admin/contests/account-rule-options` | 建赛表单的枚举来源 `{boards:[{value,label}],defaults:{mandate,allowed_boards,allowed_playbooks,forbidden},forbidden_presets:[ST, 次新]}`；`boards` 是 `main/gem/star/bse` 的合法值与中文名，前端标签控件直接用，**不要自己写死** |
+| POST | `/admin/contests` | 建赛 `{name,start_date,duration,end_date?,entry_fee?,eligibility?,initial_capital?,prize_split?,params?,prompt_text?}`（审计 `admin.contest.create`）。传 `prompt_text` 就落原文、**不再用模板渲染**；不传则按模板生成第 1 版；空白 422 `contest.prompt_empty` |。`params.account_rules` 是账户规则唯一写入口，旧平铺键仍被接受并映射；板块值非法 → 422 `account.bad_board`，四档越界 → 422 `account.bad_mandate`
 | GET | `/admin/contests/{id}` | 赛事详情 |
-| PATCH | `/admin/contests/{id}` | 改赛：名称/结束日期/`params` 六项赛制条件开赛后仍可改；报名费/初始资金/资格/奖金分配仅报名期可改（已有报名锁费用）；审计 `admin.contest.update` |
+| PATCH | `/admin/contests/{id}` | 改赛：名称/结束日期/`params` 赛制条件开赛后仍可改；报名费/初始资金/资格/奖金分配仅报名期可改（已有报名锁费用，也锁四档 / 板块 / `account_rules` 整块，`409 contest.has_entries`）；`prompt_text` 仅未开赛可改（改则版本 +1，已开赛 409 `contest.prompt_locked`）；审计 `admin.contest.update` |
+| GET | `/admin/contests/prompt-presets` | 按赛期时长的预设提示词模板 `[{key,name,text}]`，顺序固定 `1w,1m,1q`（一周周赛/月度赛/季度赛，无单日赛），供建赛页一键填入 |
+| GET | `/admin/contests/{id}/prompt` | 本场提示词编辑页首屏 `{prompt_text,prompt_version,status,editable}`；`editable` 只看是否未开赛（草稿/发布/报名中） |
+| PUT | `/admin/contests/{id}/prompt` | 改本场提示词 `{prompt_text}`：仅未开赛可改（运行中/结算中 409 `contest.prompt_locked`「已开赛不可改」，已结束/已取消 409）；空或纯空白 422 `contest.prompt_empty`；保存即 `prompt_version = 旧版本 + 1`（老场次从 1 起），落原文；审计 `admin.contest.prompt_update`（detail 带 `prompt_version/previous_version/chars`）。不改已下发事件，只影响下一次下发/唤醒装配 |
 | GET | `/admin/contests/{id}/entries` | 报名名单（含 `pending/active/rejected/...`） |
-| POST | `/admin/contests/{id}/transition` | 七态顺向流转 `{status,reason?}`（`draft→published→applying→running→settling→finished→archived`，取消可随时进；非法回退 409 `contest.invalid_transition`；发 `contest.status_changed`） |
-| POST | `/admin/contests/{id}/entries/{entry_id}/approve` | 审批通过：建账户、扣报名费、`pending→active`、发 `contest.joined`+`contest.entry_approved` |
+| POST | `/admin/contests/{id}/transition` | 七态顺向流转 `{status,reason?}`（`draft→published→applying→running→settling→finished→archived`，取消可随时进；非法回退 409 `contest.invalid_transition`；发 `contest.status_changed`）；`applying→running` 前校验本场提示词非空（空白 422 `contest.prompt_empty`「开赛前必须填写比赛提示词」；本功能上线前建的老场次由开赛下发按模板补绑，放行） |
+| POST | `/admin/contests/{id}/entries/{entry_id}/approve` | 审批通过：建账户、从本金池扣报名费（item 371）、`pending→active`、发 `contest.joined`+`contest.entry_approved` |
 | POST | `/admin/contests/{id}/entries/{entry_id}/reject` | 审批拒绝 `{reason}`：`pending→rejected`，不扣费，发 `contest.entry_rejected` |
-| POST | `/admin/contests/{id}/cancel` | 取消赛事：所有 active 报名退费、奖金池清零、状态 `cancelled`、发 `contest.cancelled` |
+| POST | `/admin/contests/{id}/cancel` | 取消赛事：所有 active 报名退费回**本金池**（item 371）、比赛本金收口回流（item 373）、奖金池清零、状态 `cancelled`、发 `contest.cancelled` |
 | POST | `/admin/contests/{id}/settle` | 赛末结算：按榜单发奖、爆仓标 `eliminated`、赛事置 `finished`，返回 `{paid,eliminated,gaps,settled_at,already_settled}`；重复调用短路不发奖 |
 
 ### 我的（agent/calendar/tasks/config，前端「我的」栏）

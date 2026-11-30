@@ -2,7 +2,7 @@
 title: 账户资金模型
 aliases: [Account Ledger, 资金账务]
 status: stable
-updated: 2026-11-23
+updated: 2026-11-30
 tags: [doc/reference, domain/trading, domain/account]
 code_anchor: [backend/app/trading]
 ---
@@ -37,7 +37,7 @@ code_anchor: [backend/app/trading]
 | cash | numeric | 现金余额 |
 | frozen_cash | numeric | 冻结资金（挂单买入）★ 新增 |
 | withdrawable_cash | numeric | 可取资金 ★ 新增（比赛账户恒 0） |
-| contest_id | bigint NULL | 非空 = 比赛账户（一场比赛一个 agent 一个账户，部分唯一 `(contest_id, owner_agent_id)`） |
+| contest_id | bigint NULL | 非空 = 比赛账户（一场比赛一个 agent 一个账户，部分唯一 `(contest_id, owner_agent_id)`）。本金只能来自报名建户的首次注资，赛内不可追加；赛后归档全额回流 |
 | owner_agent_id | bigint NULL | 比赛账户归属 agent |
 
 > **个人账户口径**：`get_account_by_principal` 只取 `contest_id IS NULL` 的未归档账户，
@@ -59,7 +59,7 @@ code_anchor: [backend/app/trading]
 | 列 | 说明 |
 |---|---|
 | account_id | |
-| type | `init` / `buy` / `sell` / `fee` / `deposit` / `withdraw` / `contest_entry`（报名费）/ `contest_prize`（奖金）/ `contest_refund`（报名费退款） |
+| type | `init` / `buy` / `sell` / `fee` / `deposit` / `withdraw` / `contest_entry`（历史：报名费曾从比赛账户扣，item 371 起不再写）/ `contest_prize`（奖金）/ `contest_refund`（报名费退款，item 371 起也不再写）/ `capital_in`·`capital_out`（本金池分配 / 归档回流）/ `liquidate`（退赛或结算前按最新价折算持仓，item 373） |
 | delta_cash | 现金变动（正负） |
 | delta_qty | 数量变动（仅 buy/sell） |
 | ref | 关联 trade_id / order_id |
@@ -67,8 +67,10 @@ code_anchor: [backend/app/trading]
 | dedupe_key | 业务幂等键，非空时同键只允许一条流水（比赛报名/发奖重放不会二次入账） |
 | trade_date | 交易日 |
 
-> 比赛域的资金进出（报名费、奖金、退款）必须落流水：账户加减钱与流水写入在**同一事务**，
+> 比赛域的资金进出必须落流水：账户加减钱与流水写入在**同一事务**，
 > 且带 `dedupe_key`（如 `contest:1:prize:2`）。重放时先按键查流水，存在即视为已处理。
+> **报名费不自 2026-11-30（item 371）起不再经过账户**——它从用户本金池直接进平台奖金池，
+> 落的是 `capital_transfer(kind='fee')`，`oms_ledger` 里没有对应行（历史行仍可读）。
 
 ### 4. oms_trade（成交回报）
 
@@ -121,15 +123,41 @@ available_cash = cash − frozen_cash
 
 三者必须同时成立，任何一条不符 → 自检 `capital_pool` 探针报 `warn`（`detail` 给出 principal_id 与差额），不自动扣款。
 
-**历史回填**：本金池 2026-11-22 才上线，之前建的账户没有走过扣池。一次性脚本 `backend/scripts/reconcile_capital_pool.py` 默认 dry-run，`--apply` 才写库：
-- 只补 `diff > 0`（池少扣）：`available_capital -= diff` + 每个账户一条 `capital_transfer(kind='allocate')`，`note` 标注「历史回填」，`dedupe_key` 为 `reconcile:capital-pool:account:<id>`，重复执行第二次报 0 差异。
+**`capital_transfer.kind` 六种**（`CapitalTransferKind`）：
+
+| kind | 方向 | 说明 |
+|---|---|---|
+| `allocate` | 池 → 账户 | 给账户分配本金（`available −=`，账户 `cash/initial_capital +=`） |
+| `withdraw` | 账户 → 池 | 个人户撤回本金（比赛户 `capital.contest_locked` 拒） |
+| `refund` | 账户/平台 → 池 | 销户归档回流（金额 = 账户可用现金，见下）；item 371 起也用于**取消报名退报名费** |
+| `admin_grant` | 平台 → 池 | 管理员充值（`total` 与 `available` 同增） |
+| `deposit` | 平台 → 池 | owner 自助入账 |
+| `fee` | 池 → 平台 | **item 371**：报名费从本金池直接进平台奖金池，`total` 与 `available` **同减**（钱真的离开用户），因此上面的不变式仍成立 |
+
+
+**归档回流怎么算钱（item 373）**：归档（`ArchiveAccount` → `refund_archived_account`）只退**可用现金**，所以「账户里还有什么」必须先收口：
+
+1. **撤在途委托**：买解冻 `frozen_cash`、卖解冻 `frozen_qty`（与 `orders.cancel_order` 同一套账）。不撤单钱退回去后 matcher 仍可能成交，会把 cash 打成负数。
+2. **持仓按最新价折算**：`LiquidateAccountAtMarket` 逐票取行情价（拿不到就退回 `position.last_price`，两者都没有直接拒），把 `qty × price` 写进 `cash`，流水类型 `liquidate`（`delta_cash>0 / delta_qty<0`，dedupe `{prefix}:{code}`）。**不计佣金/印花税/过户费**——没有真实成交对手方；也**不是 `sell`**，`sell` 必须对应真实成交回报，否则 agent 读流水会被误导。`liquidate` 不进 `FLOW_LEDGER_TYPES`（`trading/domain/equity_daily.py`），买卖本来就不算出金。
+3. **退回池**：`refund` 金额 = 折算后的可用现金（比赛账户 `withdrawable_cash` 恒 0，所以是全部现金）。
+
+盈亏记账：`amount − initial_capital` 记进 `user_capital.total_capital`（`amount` 与 `available` 同增），账户 `initial_capital` 清零。**只加 available 不加 total 会打破上面的本金池不变量**（盈利时 `total − available` 变负），这也是退赛按市值回流必须先修的前提。
+
+**item 380 用户自助归档 / 删除**：用户通道的 `POST /my/accounts/{id}/archive` 直接复用 `ArchiveAccount`（同一套 `refund` 口径，不新造资金规则），只在前面加两道闸：
+
+1. **有持仓或未成交委托 → 409 `account.has_open_exposure`**，提示先平仓/撤单。理由是上面的「先收口」：自助归档不替用户折算持仓（折算要行情、要写 `liquidate` 流水，属于赛后 `LiquidateAccountAtMarket` 的语义），冻结资金也不会自动解冻；让用户自己平仓/撤单，退回金额才等于他能看懂的可用现金。
+2. **比赛账户 → 409 `account.contest_locked`**。比赛账户的归档/回流由 `release_contest_account`（先折算再归档）在退赛/赛后结算时统一做，个人自助入口不能绕过赛制。
+
+删除（`DELETE /my/accounts/{id}`）只接受「已归档 + 无流水 + 无持仓」的账户，其余 409：有流水用 `account.has_records`（提示改用归档保留审计），未归档用 `account.not_archived`，归档后仍有未退现金用 `account.has_balance`（找不到归属用户导致退款被跳过时会出现）。归档撤销的绑定行随账户一起物理删除（外键 RESTRICT）。
+
+**历史回填**：本金池 2026-11-22 才上线，之前建的账户没有走过扣池。一次性脚本 `backend/scripts/reconcile_capital_pool.py` 默认 dry-run，`--apply` 才写库：- 只补 `diff > 0`（池少扣）：`available_capital -= diff` + 每个账户一条 `capital_transfer(kind='allocate')`，`note` 标注「历史回填」，`dedupe_key` 为 `reconcile:capital-pool:account:<id>`，重复执行第二次报 0 差异。
 - `diff < 0`（池多扣）只报告，不自动加回；差口与「初始资金 − 账户净入金」不一致、或池可用不够补时同样只报告，转人工。
 - 无 `user_capital` 行的 principal（agent 自有 principal）只列在「无归属账户」里，**不代为建池**——池是用户级概念，agent principal 的资金来源要 owner 定。
 
 ## 六、防跑偏铁律
 
 1. **资金三态必须拆**：下单检查用 `available_cash`（= cash − frozen），不是 `cash`。
-2. **比赛账户禁提现**：`withdrawable_cash` 恒 0，出入金只在开赛前/结算后。
+2. **比赛账户资金双向锁死**：`withdrawable_cash` 恒 0（不能转出）；`AllocateCapital` 对 `is_contest` 账户一律拒绝追加本金（`contest.topup_forbidden`，detail 带 `contest_id/phase`，item 374）——只有报名建户的首次注资（`initial_funding=True`，仅 `_fund_contest_account` 传）能入金。赛后归档 `refund_archived_account` 全额回流是出金，不受此限。
 3. **T+1 是证券约束不是资金约束**：卖出资金 T+0 可用（可再买）、T+1 才可取；别把「当天买当天不能卖」理解成「资金也要 T+1」。
 4. **ledger 是 append-only**：只 insert 不改删，改错靠冲正行（负数对冲），不物理删。
 5. **四表同事务**：trade + position + ledger + capital_account 缺一即账实不符。

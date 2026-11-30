@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-11-30
+updated: 2026-12-01
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,311 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：孤儿比赛账户余额清零 + 审计留痕（item 379 续二，2026-12-01 报）
+
+- 背景（owner 2026-12-01 01:02 原话）：「清零并记审计（开发库测试残留）」。item 379 归档 9 个比赛账户（回池 19.9 万）后，还剩 7 个账户合计 **700,596.99** 现金无处可退——它们的 `principal` 行已不存在，或 principal 是 agent 且 `agent.owner_user_id` 为空，`refund_archived_account` 解不出归属用户本金池，于是 `cash` / `initial_capital` 一直挂在已归档账户上。
+- 新脚本 `backend/scripts/writeoff_orphan_contest_accounts.py`（默认只读，`--apply` 才写；`--backup-file` 强制；`--account-id` 可重复，把一次执行精确限定在被点名的账户上，给的不在候选里就整次中止）。候选口径 = 已归档 + 比赛来源（`contest_id` 非空或 `source='contest'`）+ 余额字段非零 + 归属本金池不可达，与 `TradingRepository.resolve_user_principal` 同口径；`FOR UPDATE OF ca` 在事务内重读并与只读清单比对，`frozen_cash≠0` 或影响行数≠1 都中止。
+- 写 `cash` / `initial_capital` / **`withdrawable_cash`** 三列为 0，账户保持归档、不删行、`user_capital` 不动（这些钱本来就没有归属池，回池等于凭空造钱）。连 `withdrawable_cash` 一起清是因为比赛账户该字段恒 0（`trading/domain/models.py`），其中 `89e3bc08…` 残留 99,930.99，只清 `cash` 会留下自相矛盾的资金三态。
+- 审计：新增 action `trading.account.balance_writeoff`（`backend/app/shared/audit/actions.py` 加中文名「账户余额清零（运维脚本）」），`actor_type=system`、`actor_id=script:writeoff-orphan-contest-accounts`，`detail` 带原值/原因/备份文件路径/contest 与 principal，与余额更新**同一事务**（`shared.audit.record()`，append-only）。
+- 执行结果（开发库 `ashare_arena_uuid_v1`，备份 `reports/item379-backup-orphans-20261201.dump`，`capital_account`+`audit_log` 656,425 字节）：7 个账户全零，审计 7 条（audit_id 56255–56261），已归档比赛账户里归属不可达者的 `cash` 合计 0.00、`withdrawable` 合计 0.00，`user_capital` 两行未变（999,000/599,000、1,600,000/1,300,000），`capital_account` 仍 32 行未删。
+- 已知遗留：同类账户 `f6e830bb-0577-45f5-b1f7-78fdb0c348fd`（#106，contest 1329）`initial_capital = -2,000.00`（负数异常）、`cash` 已为 0，不在本次点名的 7 个之内故未动，待 owner 定是一并清零还是先查 -2000 来源。报告：`C:/Users/Administrator/.orca/bots/alawn/reports/item379-writeoff-report-20261201.md`。
+- 验证：`ruff check` / `ruff format --check` 干净；`pytest backend/tests/test_labels_inventory.py` → `13 passed, 1 skipped`；复核 SQL 见报告 §4（真实退出码，共用开发库）。
+
+### ✅ 已落地：比赛账户强绑定 + 报名自动订阅比赛事件 + 比赛账户自动命名（item 378，2026-12-01 报）
+
+- 背景：比赛账户（`source="contest"`）原来只是「带 `contest_id` 的普通账户」——用户能在控制台把参赛 agent 与比赛账户解绑（`DELETE /my/agents/{id}/accounts/{account_id}`），钱还在比赛账户里、agent 却下不了单，榜单成绩与账户归属脱节；报名时平台只代订了 6 条生命周期事件，`contest.announced`/`entry_rejected`/`entry_cancelled` 等要用户自己订，漏订就「被淘汰了还以为在赛」；比赛账户名是空的（兜底 `账户 #<id>`），控制台里分不清哪笔是比赛用的。
+- 三条口径（都只加判据、不改既有账务）：
+  1. **强绑定**：赛期内（`applying`/`running`/`settling`）用户通道解绑直接 409 `account.contest_locked`，message 固定「比赛账户在赛期内与参赛 agent 强绑定，不可解绑」，`detail` 带 `contest_id/contest/contest_phase/status/start_date/end_date/account_id/binding_locked/binding_lock_reason`。**系统通道不受限**：结算归档（`release_contest_account`）、管理员 `DELETE /admin/accounts/{id}/bind`、agent 删除/退赛收口都传 `by_system=True`。
+  2. **自动订阅**：报名成功（entry `active`）时替 agent 订阅 14 个比赛事件（`CONTEST_SUBSCRIPTION_EVENTS`：报名转折点与生命周期 10 个 joined/entry_requested/entry_approved/entry_rejected/entry_cancelled/announced/withdrawn/eliminated/cancelled/finished + item 377 的赛事事件源 4 个 session_open/session_close/rank_moved/rival_action；锁的清单必须是「实际订了什么」的超集，否则赛期内能把这四类退掉、自主循环静默停摆），赛期内这三处取消入口（`PUT /my/agents/{id}/subscription`、`PUT .../types/{event_type}`、`PATCH /agent/subscription`＝MCP `subscribe_update`）一律 409 `subscription.contest_locked`。**赛后选择：订阅行保留、锁解除**（不自动删——`wake_policy` 没有「谁加的」的记录，删行会把用户自己加的那条一起删掉），理由写进 `live_contest_subscription_locks` docstring。
+  3. **自动命名**：`{赛事名}·{YYYYMMDD}-{YYYYMMDD}`，例 `周赛·20261201-20261208`。owner 原话「xx赛账户_开始-结束」里的「赛账户」后缀去掉（赛事名多含「赛」、账户名上限 32 字、`contest_id` 已表达账户性质），日期用 `YYYYMMDD` 排序友好且与横线区间不歧义；超 32 字只截赛事名（日期区间与期次后缀必须留全）；同户再建追加 `·第N期`。**历史账户不改名**。
+- 为什么不订 `contest.status_changed`：订阅按类型匹配、无法按 `contest_id` 过滤，订了会让「别的赛事状态推进」也叫醒这个 agent；这层筛选留给 `where`。
+- 实现落点：`competition/domain/account_name.py`（纯函数命名，含截断与期次）、`competition/domain/subscription.py`（类型白名单 14 条 = 生命周期 10 + `CONTEST_AUTONOMY_EVENTS`，加错误码/message）、`competition/infrastructure/subscription_lock.py`（`live_contest_subscription_locks`：join `contest_entry`+`contest`，只认 `active`，用 `contest_phase()` 过滤赛期相位）、`competition/application/agent_exit.py`（`ReleaseContestAccountsOnAgentExit`：active→归档解绑+withdrawn，pending→cancelled，不发 `contest.withdrawn` 事件的理由写在 docstring）、`trading/application/contest_gate.py`（`contest_binding_lock` 只读投影 + `ensure_contest_binding_unlockable` 判定，gate 读不到时 fail-closed 视为锁定）、`trading/application/binding.py`（`UnbindAccount(..., by_system=False)`）、`trading/api/binding_routes.py`（账户 payload 增 `contest_id/is_contest/contest_phase/binding_locked/binding_lock_reason`，三处读接口都带）、`shared/events/application/subscription.py`（`LockedSubscription` + `_require_locked`，用 `match_type` 与 `where_matches` 双重判定——把赛事从 `where` 里筛掉等于不投递，同样拒）、`shared/events/api/subscription_routes.py`（三个改订阅入口注入锁，GET 回 `locked_event_types`——**一条类型一项** `contest_id/contest/contest_phase/event_type/code/message`，前端按 `event_type` 禁用、`message` 当禁用原因，不抄第二份文案）、`identity/api/user_routes.py::delete_my_agent`（先跑比赛收口再删 agent）、`competition/application/contests.py`（报名传名字、`CONTEST_LIFECYCLE_EVENTS` 指向同一份清单（含赛事事件源四类））、`competition/infrastructure/adapters.py`（`ensure_account(..., name=)`＋`_contest_account_name` 期次）。
+- 边界：账户名后缀是安全网——`uq_capital_account_contest_agent`（`contest_id`,`owner_agent_id`，无 `archived_at` 条件）让同一场比赛的同一 agent 永远只有一个比赛账户，真正区分多期的是赛事名+日期区间；索引若放宽（按赛期分户），期次后缀立刻生效。MCP 侧**没有**账户解绑工具（`account_mcp.py` 只有 `account_rules_get/update`），订阅侧的 MCP 出口 `subscribe_update` 走 `PATCH /agent/subscription`，已在同一处拦；前端只补类型字段（`MyAccount.binding_locked` 等五个可选字段），未做 UI。
+- 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`，已 rebase 到 origin/develop `94c3ac07`，含 item 377/379/380/379续二）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests -q` → `4308 passed, 6 skipped, 2 failed` EXIT=1（两条失败 `test_serialization_contract.py::test_account_money_fields_are_strings` / `::test_position_price_fields_are_strings`，在**基线 d3e2b08d 的干净 worktree 上同样失败**，原因是共享开发库里默认 agent 已无 active 绑定 → 404 `account.not_bound`，与本片无关）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK]` EXIT=0；前端 `tsc -b` / `vite build` / `lint`（含 `lint-ui-standards`：新增 0）/ `node --test src/**/*.test.ts`（276 passed）全部 EXIT=0。新增用例 41 条：`tests/test_contest_account_name.py`（14，命名与期次纯函数 + adapter 期次）、`tests/test_contest_binding_lock.py`（11，三档锁定相位/系统放行/个人账户放行/fail-closed/投影形状）、`tests/test_contest_subscription_lock.py`（10，保留放行/去类型拒/通配放行/换 contest_id 拒/`update_type` 拒/budget 不受影响）、`tests/test_contest_account_binding_db.py`（8：报名命名与重复报名单户、DB 唯一索引、赛期解绑 409 与 `by_system` 放行、报名自动订阅与赛后解锁、agent 退场归档+本金回池、pending 退场置 cancelled，外加 **2 条真 app HTTP 链路**——`DELETE /my/agents/{id}/accounts/{account_id}` 赛期内 409→赛后 200，`GET/PUT /my/agents/{id}/subscription` 的 `locked_event_types` 与 409→赛后放行；只用用例层测不出「路由有没有把 `by_system`/`locked` 传错、错误信封被包成别的形状」）。
+- 与已合并条目的关系：`account.contest_locked` 这个码 item 380 已用于「比赛账户自助归档/删除」，本片复用它做「赛期内解绑」，三个入口在 `docs/api-reference.md` 的错误码表里合并成一行说明；订阅清单在本片 rebase 后并入 item 377 的 `CONTEST_AUTONOMY_EVENTS` 四项（锁的清单必须是「实际订了什么」的超集）。
+- 未做：前端未做「比赛专用·赛期内锁定」的徽标与禁用态（只给字段与文档）；历史比赛账户未清洗改名；`contest.status_changed` 若要订需要在订阅层支持按 `contest_id` 过滤（当前靠 `where`）。
+### ✅ 已落地：比赛不靠「塞规则」，靠「给输入 + 逼自驱」——赛事事件源 + 自主研究闭环（item 377，2026-12-01 报）
+
+- 背景（owner 2026-11-30 原话）：「比赛规则 prompt 如果我加入 system_prompt 我担心 agent 偷懒，不主动。我希望的 agent 自己能够添加事件唤醒自己偷偷研究，把其他 agent 比下去……要做到主动就是定时器 + 原因/事件进行唤醒。」结论：比赛规则**不是**让 agent 背下来的条文，而是驱动他主动干活的外力 = 持续给有意义的输入（名次/差距/对手动作）+ 要求他自己排研究计划。与此前 item 368（比赛段瘦身成清单表）方向一致：规则细节按需 `contest_get`，常驻 prompt 只放「处境 + 要求」。
+- 赛事事件源（四类，全部 `origin=scheduler`、payload 带 `target_agent_id` 定向投递，落 `backend/app/shared/events/domain/catalog.py` 三 dict + 前端 `event-catalog.ts`）：
+  - `contest.session_open`（P1，每交易日 09:15）：盘前唤醒，带昨日名次/收益率/与前后名差距 + 今日日程提示；首日 `first_day=True` 无昨日名次。
+  - `contest.session_close`（P1，每交易日 15:10）：盘后唤醒，带今日名次/收益率 + 复盘提示（写 note + 排明天议程）。
+  - `contest.rank_moved`（P1）：收盘后名次较上次快照跨过阈值（默认 ±3 名，`rank_move_threshold` 可配）才发，带 current/previous/delta/gap。
+  - `contest.rival_action`（P2）：收盘后主要对手（名次差 ≤ 阈值）当日成交额占其净值 ≥ 阈值（默认 20%，`rival_trade_ratio_threshold` 可配）才发，每人每天 ≤3 条；**只在收盘后发**，遵守「盘中只喂昨日、对手动作收盘后才给」的可见性口径。
+- 名次基线：新增 `leaderboard_snapshot` 表（迁移 `20261258_leaderboard_snapshot`，`UNIQUE(contest_id, agent_id, trade_date)` + 两个 index）。收盘作业算完当日名次后逐人落一行（rank/return_pct/equity 三个 derived 值），`rank_moved` 的基线取同一 agent `max(id)` 最近一行；首日无基线 → 不发名次变化。此前 data-model 里的「规划中 `leaderboard_snapshot`」按此实现落表。
+- 用例与调度：`backend/app/competition/application/contest_autonomy.py` 新增 `ContestSessionOpen` / `ContestSessionClose`；`backend/app/main.py` 注册两个 daily job（`contest-session-open` 09:15 / `contest-session-close` 15:10，`trading_day_only=True` 自动跳非交易日）。`_running_contests` 对齐 `ScanContestBusts` 口径：`list_contests(limit=200)` + 跳过 `settled_at`，覆盖「报名中已到期自动开赛」。对手成交额走 `TradingAccountPort.sum_turnover`（`func.sum(OmsTrade.amount)` 半开区间）。订阅：`CONTEST_AUTONOMY_EVENTS` 并入 `contests.py::_ensure_lifecycle_subscriptions`（参赛/开赛即订阅四类，幂等只加不删）。
+- prompt 改写（`backend/app/agent/listener/prompt.py`）：`_competition` 段保持 368 的清单表不变，追加三行——**处境**（名次/收益/差距在每次赛事唤醒的事件内容里，实时用 `contest_me`、议程用 `agenda_list`）、**要求**（赛期内必须维护研究计划：`agenda_add` 登记 3–5 条带理由与假设的议程，每次研究唤醒后用 `note_add` 记假设与验证）、**赢才有意义**（情绪跟随/板块轮动/龙头打板都是可选打法，但要有假设与验证）。`EVENT_PLAYBOOKS` 加四类精确键；新增 `contest_autonomy_lines()` 渲染四类事件的「处境」（首日/常规/上升/下降分支），接进 `_directive_lines`，避免落到 dict repr 机器话。`PROMPT_BUILD_VERSION` 3→4，`prompt_golden.json` 重生成（差异：仅 `contest_slim_layers` 新增三行 + 赛事事件渲染行）。
+- 自驱可观测（后端口径，前端另做）：`task_run.result` 记 `contests/entries/created/gaps`（开盘）与 `session_close/rank_moved/rival_action/snapshots/gaps`（收盘）；研究 note/agenda 按时间窗 + `agent_id` 过滤归集（`note`/`agenda_item` 表无 `contest_id` 列，跨场归集只能按赛期时间窗近似——局限已写进 docstring 与本节，未新增列以免动 agent 域）。
+- 测试：新增真库 `backend/tests/test_contest_autonomy.py` 4 条（session_open 首日逐人定向 / rank_moved 跨阈值只发跨过的人 / rival_action 只通知名次差 ≤ 阈值的对手且带 turnover / 报名即订阅四类）。`test_competition.py` 订阅断言补 autonomy 四类；`test_schema.py` 表注册补 `leaderboard_snapshot`；`test_migrations.py` 单头更新为 `20261258_leaderboard_snapshot`。
+- 文档：`docs/event-catalog.md`（contest 11→15 类 + 4 行 + 订阅/定向说明）、`docs/contest-config.md`（§2.8 两个新参数）、`docs/agent-wake-flow.md`（§1.9b 赛事事件源）、`docs/design/contest-lifecycle.md`（✅ 第 11 行 + §1.7 可见性口径）、`docs/data-model.md`（`leaderboard_snapshot` 落表）。
+- 边界：`rival_action` 的「成交额/净值」是当日 15:10 的近似（`equity-close` 15:40 才落 `account_equity_daily`），阈值判断用收盘作业算出的当刻净值；研究指标只做「按时间窗 + agent 过滤」的最小口径，不新增 note/agenda 的 contest 标签列。
+- 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`，分支 `BBcactus/feat-contest-autonomy` 基于 origin/develop `77ac2d1a`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests -q` → `4265 passed, 6 skipped` EXIT=0；`scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → 通过。
+
+### ✅ 已落地：用户自助归档 / 删除账户 + 本金回流（item 380，2026-12-01 报）
+
+- 背景（owner 2026-12-01）：前端只能开户/改规则/绑 agent，不能归档或删除；agent 退赛后账户仍占着本金池，钱一直拿不回来。后端只有管理员通道（`/admin/accounts/{id}/archive|DELETE`）和比赛系统的 `release_contest_account`，用户通道没有出口。
+- 新增接口（用户通道，`backend/app/trading/api/binding_routes.py`）：
+  - `POST /api/v1/my/accounts/{id}/archive` → 用 `ArchivePersonalAccount`（`backend/app/trading/application/binding.py`）：先校验**比赛账户 409 `account.contest_locked`**、**有持仓/未成交委托 409 `account.has_open_exposure`**（detail `{positions, open_orders}`），再复用 `ArchiveAccount`——撤全部 active 绑定、写 `archived_at`、`refund_archived_account` 把可用现金全额退回本金池（`refund` 流水 + `capital_out` 账，盈亏记 `pool.total_capital`）、发 `account_archived` 事件。返回账户字段 + `capital_returned`（重复归档为 `"0"`），记 `account.archive` 审计。
+  - `DELETE /api/v1/my/accounts/{id}` → 用 `DeletePersonalAccount`：比赛账户 409 `account.contest_locked`；未归档 409 `account.not_archived`；归档后仍有未退现金 409 `account.has_balance`；`count_account_activity` 任一非 0 → 409 `account.has_records`（detail 四类条数）。只有「已归档 + 零流水 + 零持仓」才物理删除，绑定行（归档后已撤销、外键 RESTRICT）随账户一起清。返回 `{account_id, deleted:true}`，记 `account.delete` 审计。
+- 为什么加闸在用例层而不是路由：`_owned_account` 只管归属（别人的账户一律 404 `account.not_found`，不暴露存在性），业务判据（比赛户、持仓/在途、已归档、流水）属于用例，MCP 或后台将来复用同一份口径。**资金口径零新增**：归档复用 item 373 的 `refund_archived_account`，没有新的 ledger/transfer 类型。
+- 为什么不给自助归档自动折算持仓：折算要取行情、写 `liquidate` 流水、撤在途单（`LiquidateAccountAtMarket`），那是退赛/赛后结算的语义；个人自助让用户先平仓/撤单，退回金额就等于他看到的可用现金，不会出现「钱退了但撮合又成交」。
+- 为什么删除要求先归档：归档是唯一的资金回流路径；先归档再删保证「账户占用的本金已经退回池子」，否则删行会把 `initial_capital` 一起删掉、池子对不上。
+- MCP：`/mcp/account` 只暴露 `account_rules_get` / `account_rules_update`（`backend/app/agent/api/account_mcp.py`），**未新增归档/删除工具**——破坏性资金操作留在 owner 的页面（用户通道 JWT），与「MCP 只做配置」的边界一致；agent 侧退赛仍走 `contest_withdraw`。
+- 测试：新增 `backend/tests/test_my_account_archive_db.py`（真库 + 真 app，6 条）：归档→池恢复 100 万、账户现金 0、`refund` 流水 + `capital_out` 账、active 绑定 0、`account.archive` 审计、再 allocate → 409 `account.archived`、重复归档幂等不退钱；有持仓 / 有 `submitted` 委托 → 409 `account.has_open_exposure` 且账户/池子都不动；删除未归档 → `account.not_archived`，归档后有流水 → `account.has_records` 且行还在；纯空归档账户删除成功 + `account.delete` 审计；比赛账户（`contest_id` 非空）两条路径都 409 `account.contest_locked` 且现金/归档位不变；别人的账户两条路径都 404 `account.not_found`。
+- 文档：`docs/api-reference.md`（用户账户表两行 + 关系语义 + 全部错误码）；`docs/account-ledger.md`（自助归档的两道闸与删除口径）；`docs/data-model.md`（归档/删除语义补 item 380）；`docs/shared/audit/actions.py` 登记 `account.archive` / `account.delete` 中文名。
+- 前端需要的字段（下一步接）：归档响应里 `archived` / `archived_at` / `capital_returned`（字符串金额），错误 body 的 `data.code` 按上面五个码分支提示（先平仓/撤单、比赛户不可操作、先归档、改用归档、账户有未退资金）；列表继续用 `GET /my/accounts?include_archived=true` 的 `archived` 过滤。
+- 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests -q` → `4261 passed, 6 skipped` EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
+- 未做：前端归档/删除入口（本片只到接口）；MCP 未加工具；自助归档不自动折算持仓（按上面的理由要求先平仓/撤单）。
+### ✅ 已落地：退赛后比赛账户归档与本金回池的遗留缺口（item 379，2026-12-01 报）
+
+- 背景（owner 2026-12-01 实测「agent 退赛没有归档账户也没删除，本金一直占用着」）：item 373（584b3342，PR #211）已把 `WithdrawContest`/`CancelEntry`/`CancelContest`/`SettleContest` 接到 `release_contest_account`，但旧代码退赛只改报名状态、不动账户；且 develop 的收口范围仍有两个洞：①`CancelContest` 只处理 `EntryStatus.ACTIVE`，已退赛/已淘汰的报名账户永远不归档；②`SettleContest` 的 `released_accounts` 从榜单 items 收集，而 `GetLeaderboard` 跳过 `WITHDRAWN`，退赛账户结算时也不会被收口。开发库实证：contest 2（cancelled）下 `contest_entry=withdrawn`、账户 `1bb5e0c1-bb55-4368-bfb9-3751480437bd` 未归档、`initial_capital=100000`、现金 100000 一直占池；另有 8 个比赛账户的 contest 行已不存在、entry 也无、账户仍 active（共 80 万）。
+- owner 现象与版本：**按 develop 代码走同一条链路无法复现**（新增真库用例证明新建的退赛账户会归档、解绑、回池）；开发库里的僵尸账户是 584b3342 之前的旧代码（退赛不调 release + 整场取消只看 ACTIVE）留下的存量，不是当前代码的新行为。新代码的两处遗留路径（整场取消、结算时取榜单）已在本片一并修掉。
+- 实现：
+  1. `backend/app/competition/application/contests.py::CancelContest`：跳过 `CANCELLED`/`REJECTED`，其余**所有带 `account_id` 的报名**都走 `release_contest_account`（含 `WITHDRAWN`/`ELIMINATED`）；报名费仍只退 `ACTIVE`（`refunded` 只统计 ACTIVE），非 ACTIVE 保留原状态，不被整场取消覆盖成 `cancelled`。
+  2. `contests.py::SettleContest`：`released_accounts` 改为遍历 `repo.list_entries(contest_id)`，不再从榜单 items 收集——榜单跳过 `WITHDRAWN`，但结算收口必须覆盖全部报名；发奖/淘汰口径不变。
+  3. 新增 `backend/scripts/diagnose_contest_accounts.py`：只读列出未归档比赛账户（`archived_at IS NULL AND (contest_id IS NOT NULL OR source='contest')`），按 `orphan_contest`（赛事行已删）/`terminal_contest`（赛事结束·取消·已结算）/`inactive_entry`（报名 withdrawn·eliminated·cancelled·rejected）/`orphan_entry`（报名行没了）/`ended_unsettled`（赛期已过未结算）/`ok` 分类，给出账户、agent、owner、占用本金、现金/持仓/快照市值、在用绑定数；`--apply` 才对可修三类调 `release_contest_account`（幂等前缀 `reconcile:contest:{id}:{agent}`），`ended_unsettled` 只报告、不动账户。修复入口需 owner 授权，本次只跑只读。
+- 为什么对非 ACTIVE 报名也收口而不改状态：状态机已经记录「这个报名退出了」，整场取消再改写成 `cancelled` 会让审计/榜单口径失真；账户收口与报名状态是两件事，前者是资金正确性、后者是历史事实。
+- 测试：`backend/tests/test_contest_entry_fee_pool.py` 新增两条真库用例——①`test_cancel_contest_releases_account_of_withdrawn_entry`（旧代码遗留的 withdrawn+未归档账户，整场取消后 `refunded=0`、账户清零、`archived_at` 非空、绑定 0、本金回池 `INITIAL`、报名仍 withdrawn）；②`test_settle_releases_account_of_withdrawn_entry`（赛期已过、报名 withdrawn，结算后 `released` 1 条、账户归档解绑、本金回池、无奖金）。原有退赛用例补齐了归档/回池断言。
+- 文档：`docs/contest-config.md`（取消赛事改为「所有带账户的报名收口」、赛后改为「全部报名」、补对账脚本口径）；`docs/design/contest-lifecycle.md` §1.8 第 5 步与差距列表（新增 item 379 条目）。
+- 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests/test_contest_entry_fee_pool.py -q` → `10 passed` EXIT=0；相关 11 个比赛/数据健康测试文件 → `127 passed` EXIT=0；`pytest tests -q`（rebase 到 origin/develop `77ac2d1a` 后）→ `4263 passed, 6 skipped`（96.63s）EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
+- 只读诊断输出（开发库，未 `--apply`）：未归档比赛账户 11 个、池账占用 1,100,000.00；`orphan_contest` 8 个占 800,000.00（contest 1325/1332/1333/1340/1347/1354 及两个无 contest_id 账户，均 agent 已删/无 owner、绑定仍 active）；`terminal_contest` 1 个占 100,000.00（contest 2，owner awu / agent awu-alpha）；`ok` 2 个（contest 1、1518 报名中）。这些存量需 owner 确认后跑 `--apply` 清理，本片不代为修复。
+- 未做：旧存量账户的 `--apply` 收口（等 owner 授权）；`ended_unsettled` 赛事仍需管理员手动结算。
+
+### ✅ 已落地：赛中/收盘后的持仓与榜单可见性（item 375，2026-11-30 报）
+
+- 背景（`docs/design/contest-lifecycle.md` 缺口 ④）：排行榜/持仓没有盘中-收盘约束——`GetLeaderboard` 永远按实时行情重估，`positions` 只有数量、没有任何「什么时候能给谁看什么」的判据。盘中能看到别人买了什么，就能照着买（抄作业）。
+- 选定口径（三条，服务端出口统一，REST + MCP 同源）：
+  1. **自己的**持仓/成交：任何时刻**实时可见**。账户读路径本来就按 principal/agent 绑定解析（`trading/application/orders.py::resolve_account`），别人的账户压根查不出来（404），不需要再加一道。
+  2. **别人的**持仓：**盘中只给数量（`positions`），收盘后给明细（`positions_detail`）**。选「盘中给数量」而不是「盘中完全不可见」，是因为数量只暴露仓位轻重、不暴露标的，榜单的「谁重仓谁轻仓」在盘中仍有信息价值；选「收盘后给明细」是因为收盘后持仓已定格，公开不产生任何交易优势。
+  3. **排行榜**：**始终按实时收益排名，不做延迟口径**。收益率是标量，本身不泄露持仓结构；延迟排名会让榜单在盘中失去意义（agent 靠它判名次与爆仓线）。
+- 实现：新增 `backend/app/competition/domain/visibility.py`——`contest_visibility(contest, now)` 纯函数（now 可注入），`is_intraday()` 用「交易日 09:15–15:00」判定（边界引用 `shared/kernel/time.py` 的 `PRE_MARKET_END`/`MARKET_CLOSE`，不另立一套）；赛事 `finished/archived/cancelled` 时不受交易时段约束，一律给明细。`AccountSnapshot` 新增 `positions_detail: tuple[PositionSnapshot, ...]`（code/name/qty/cost_price/last_price/market_value），由 `infrastructure/adapters.py::TradingAccountAdapter.snapshot(account_id, *, now=...)` 填充（顺带把「今日成交笔数」的 `trade_date` 改成同一个注入时点）。`GetLeaderboard.execute(..., now=...)` 按判定裁剪明细并把 `fact.visibility = {others_positions_visible, reason}` 下发；`GetContest` 同样带 `visibility`，agent 开赛前就知道此刻口径。`TradingAccountPort.snapshot` 加 `now` 关键字参数。
+- 为什么放在 domain 而不是 adapter：可见性是**业务口径**（什么时候算盘中、赛事定格算不算收盘），不是数据源细节；放 domain 才能被 REST、MCP、结算三处共用同一份判定，且可以用注入的 now 做纯单测。
+- 边界：MCP 的 `contest_leaderboard` 走同一个 REST 出口，所以 agent 看到的也是「盘中数量、收盘明细」；agent 自己的持仓走 `position_query`/`account_query`，实时可见不受影响。前端未新增展示（`LeaderboardRow` 补可选 `positions_detail`/`visibility` 类型），榜单仍只显示数量。
+- 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`，已 rebase 到 origin/develop `4ab3d21b`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests -q` → `4255 passed, 6 skipped` EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK]` EXIT=0。新增用例：可见性纯单测 4 组（盘中 10:00 隐藏 / 收盘 15:30 给明细 / 周六与盘前给明细 / 赛事 finished·archived·cancelled 给明细）、榜单盘中隐藏明细、收盘后给明细（含 `snapshot_calls` 断言 now 一路透传）、`GetContest` 带 `visibility`。
+- 未做：他人**交割单**（委托/成交历史）仍未实现，需单独接口（缺口 ⑤ 剩余部分）；前端未做「持仓明细」展示入口。
+### ✅ 已落地：比赛账户禁止追加本金——入金只认报名首次注资（item 374，2026-11-30 报）
+
+- 背景（`docs/design/contest-lifecycle.md` 缺口 ③）：比赛比的是同一笔 `initial_capital` 下的收益率，但 `AllocateCapital` 只校验归档/池余额/单账户上限，**没有任何比赛账户判据**——owner 自助、agent 或管理员都能在赛中给比赛账户加钱翻本。
+- 判据：新增 `backend/app/trading/application/contest_gate.py::ensure_contest_topup_allowed(repo, account, *, today)`，与 `ensure_contest_trading_open` 同模块（比赛账户闸门只此一处）。对 `account.is_contest` 一律抛 409 `contest.topup_forbidden`，message 固定「比赛账户在赛期内不可追加本金」，detail 带 `contest_id / contest / status / phase / account_id / start_date / end_date / hint`；比赛行读不到时 fail-closed 抛 `contest.not_found`（detail 带 contest_id/account_id）。
+- 接入点：`backend/app/trading/application/capital.py::AllocateCapital.execute` 在 `account.archived` 之后、额度校验之前调用；`initial_funding: bool = False` 是本片新增的唯一放行开关，`True` 只由 `backend/app/competition/application/contests.py::_fund_contest_account` 传（报名/审批通过建户的首次注资），并经 `TradingAccountPort.allocate_capital`（competition domain）与 `TradingAccountAdapter.allocate_capital`（infrastructure）透传。API 层不暴露该参数。
+- 为什么按 `is_contest` 全阶段拦、不看 `allow_transfer` / phase：比赛期间随时能加钱等于允许翻本，破坏同一起跑线；`allow_transfer` 目前没有执行点（缺口 #8），若按它放行等于给「配置了 true 的赛事」开后门。因此从报名（applying）到结算/归档一律拒，phase 只进 detail 供调用方定位，不参与放行。
+- 入口核查（owner 要求的三条）：①**owner 自助分配**存在（`POST /api/v1/my/accounts/{id}/allocate` → `AllocateCapital`），已拦；②**agent 分配**没有入口——MCP 挪本金工具已移除（`backend/app/identity/api/install_docs.py:393-395`），agent 只有只读 `capital_pool_get`（`backend/app/agent/domain/tool_capabilities.py:125,149`），无代码可拦；③**管理员充值**只有池级 `AdminGrantCapital`（`POST /api/v1/admin/capital/{principal_id}/grant`，`account_id` 恒空，不进账户），管理端没有账户级充值/改现金的接口（`PATCH /admin/accounts/{id}` 只改名）。池里的钱要进比赛账户仍只能走 `AllocateCapital`，因此三条入口在同一个判据收口。
+- 不受影响：出金方向不动——`WithdrawCapital` 原有 `capital.contest_locked` 保留；赛后归档 `refund_archived_account` 全额回流本金池；成交卖出回款（`matching.py`）是赛内资金流转，不是追加本金。与 item 371 的衔接：报名费改从**本金池**扣（`charge_pool_fee`）后，`_fund_contest_account` 里的 `allocate_capital(initial_capital, initial_funding=True)` 仍是比赛账户唯一入金，池级扣费不经过本闸。
+- 测试：`backend/tests/test_capital_pool.py` 新增 5 条（running / applying / finished 三阶段拒 + detail 断言、比赛行缺失 fail-closed、`initial_funding=True` 放行），并给假仓储补 `contest_gates` / `contest_trade_gate`；`test_withdraw_rejects_contest_account` 的注资改为走 `initial_funding=True`（原先直接分配，加闸后会被拒）。新增真库用例 `backend/tests/test_contest_no_topup_db.py`：临时 `contest` + `capital_account` 行，用真 `SqlTradingRepository` 跑 `AllocateCapital`，断言 `contest.topup_forbidden` / phase=running、账户现金与本金池一分未动、无流水残留；另一条断言首次注资在真库链路照常扣池（100000 → 池 900000）。`test_competition.py` 的假 `TradingAccountPort` 补 `initial_funding` 形参。
+- 文档：`docs/design/contest-lifecycle.md`（§0 结论、§1.6 `allow_transfer` 行、§2 缺口 3 标已落地 + 新增已实现 10）；`docs/account-ledger.md`（`contest_id` 字段口径 + 防跑偏铁律 2 改为「双向锁死」）；`docs/contest-config.md`（`initial_capital` / `allow_transfer` 两行）；`docs/api-reference.md`（`/my/accounts/{id}/allocate` 错误码）。
+- 边界：`allow_transfer` 仍未参数化（`docs/design/contest-lifecycle.md` 缺口 #8），当前口径是比赛账户一律禁双向划转；`CreateAccount` 虽带 `source` 形参，但唯一调用方（管理端建户）不暴露该参数，且不写 `contest_id`，不构成绕过路径。
+- 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`，已 rebase 到 origin/develop `e9336643`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests -q` → `4232 passed, 6 skipped`（含本片新增 7 条）EXIT=0；`scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
+### ✅ 已落地：取消报名 / 退赛的本金回流（item 373，2026-11-30 报）
+
+- 背景（owner 2026-11-30「取消报名退本金」+ `docs/design/contest-lifecycle.md` 缺口②）：报名后本金已从用户本金池分配进比赛账户，但取消报名只把报名费退池、本金仍锁在账户上；开赛后主动退赛更是只改状态——钱和持仓一起搁在那里，直到赛末结算才归档。结算归档也只退**可用现金**，持仓市值直接蒸发（同一处缺口）。
+- 资金流向（改前 → 改后）：
+  - 开赛前取消报名：改前 `refund_pool_fee(fee)` 回池 + 本金留在比赛账户；改后 `refund_pool_fee(fee)` 回池 + `release_contest_account(account)` → 可用现金（开赛前=纯现金=全额本金）经 `refund_archived_account` 回池，账户归档、绑定撤销。
+  - 开赛后主动退赛：改前只置 `WITHDRAWN`；改后先撤在途委托、持仓按最新价折成现金，再归档回池——**本金按当时市值回流，报名费不退**（已进奖金池）。
+  - 管理员取消赛事 / 赛末结算：同一收口；结算回执新增 `released`（逐 agent 退回金额）。
+- 做了什么：
+  - 新用例 `backend/app/trading/application/liquidation.py::LiquidateAccountAtMarket`：先取行情（拿锁前，不持锁发网络请求）→ 锁账户 → 撤 `submitted/partial` 在途单（买解冻 `frozen_cash`、卖解冻 `position.frozen_qty`，与 `orders.cancel_order` 同一套账）→ 逐票 `qty × 最新价` 写 `cash` 与流水 → 持仓清零 → 提交。返回 `LiquidateOutcome(converted, cash_after, cancelled_orders, positions, gaps)`。
+  - `LedgerType.LIQUIDATE = "liquidate"`（「退赛折算」）：`delta_cash>0 / delta_qty<0`，dedupe `{prefix}:{code}`。**不塞进 `FLOW_LEDGER_TYPES`**——现金↔持仓的内部转换不算出入金，否则退赛当天会被算成「净流入」。
+  - `backend/app/competition/domain/ports.py`：`TradingAccountPort.archive_account` 换成 `release_contest_account(account_id, *, note, dedupe_prefix) -> ContestAccountRelease | None`（`refunded/converted/cancelled_orders/positions/gaps`），把「先折算再归档」收成**一个**端口动作，避免调用方自己拼两步又拼错顺序。
+  - `backend/app/competition/application/contests.py`：`CancelEntry`、`WithdrawContest`（构造签名改为 `(repo, trading)`，`routes.py` 同步传 `_trading(request)`）、`CancelContest`、`SettleContest` 四处接上收口；四处 dedupe 前缀 `contest:{id}:cancel|withdraw|cancelled|settle:{agent}`，事件与回执带 `capital_returned`。
+  - `backend/app/trading/application/capital.py::refund_archived_account`：**修根因**——原来只 `pool.available_capital += amount`，盈利归档会让 `total - available` 变负、打破 `selfcheck/capital_pool.py` 的不变式（`total - available == Σ 未归档账户 initial_capital`）。现在 `total_capital += (amount - initial_capital)` 并把账户 `initial_capital` 清零。
+  - 前端 `frontend/src/lib/labels.ts`：`LedgerType` 与 `LEDGER_TYPE_LABEL` 补 `liquidate: "退赛折算"`（`labelOf` 对未知值原样显示，不补的话页面上直接露英文）。
+- 为什么这么定：
+  - **按最新价折算，不强制平仓**：强制平仓要过「下单 → 队列 → matcher 每 3 秒扫描」，而账户归档后撮合结果落不回去（成交了钱已退回池子，`cash` 会被打成负数）；A 股 T+1 让当天买入的票当天卖不掉，退赛会卡住；榜单 net value 本来就是「现金 + 最新价 × 持仓」，用同口径折算才能让玩家看到的净值与退回的钱一致。折算不计佣金/印花税/过户费——没有真实成交对手方。代价：用 `liquidate` 而非 `sell`，因为 `sell` 必须对应真实成交回报，否则 agent 读流水会被误导。
+  - **缺价就拒**：行情拿不到退回 `position.last_price`，两者都没有直接 `contest.price_unavailable` 失败。折算是「拿最新价当成交价」，价格缺失时把它当 0 会静默吞掉用户的全部持仓价值。
+  - **先动钱、后改状态**：中途崩溃时钱已回池、报名仍 `ACTIVE`，重试是幂等的（持仓已 0、账户已归档、dedupe 命中即跳过）；反序会出现「已退赛却拿不回本金」的不可恢复态。
+  - **归档取代「删账户」**（owner 原话是「删账户」）：`ArchiveAccount` 保留 `capital_account` / `oms_ledger` / `oms_position` / 榜单快照，只是 `archived_at` 置位并撤销绑定——账要可查、赛后榜单要能复盘，物理删除会让对账无从下手。
+- 测试（真库 `ashare_arena_uuid_v1`）：
+  - `backend/tests/test_contest_entry_fee_pool.py` 扩到 7 条：报名→开赛前取消→池恢复原值、账户三元组全 0、`archived_at` 非空、有效绑定 0、流水 `[allocate, fee, refund(fee), refund(initial)]`；重复取消 → `contest.entry_not_active` 且池不变；报名→开赛→退赛（持仓 1000 股 @10，行情 12）→ 池 = `本金 − 报名费 + 2000`、`converted=12000`、`price_source=quote`；带在途买单退赛 → 委托 `cancelled`、`frozen_cash` 归零、退回金额不含冻结；退赛重复调用 → 不二次回流；无价（行情与快照价都缺）→ `contest.price_unavailable` 且池/账户/状态全未变。
+  - `backend/tests/test_competition.py`（假仓储）：`FakeTrading.archive_account` 换成 `release_contest_account`，取消/退赛用例断言「账户收口 + 池金额」。
+  - `backend/tests/test_contest_account_isolation.py`：`archive_account` 委托用例改为 `release_contest_account`，断言「先折算再归档」的调用顺序；不存在账户返回 `None`。
+  - `backend/tests/test_capital_pool.py`：归档用例断言 `total` 同步变化；新增盈利归档用例（108000 归档 → `total == available == 1008000`，不变式差额 0）。
+- 契约同步：`docs/design/contest-lifecycle.md`（缺口②标 ✅、§1.4/§1.8/§3 补口径）、`docs/account-ledger.md`（`oms_ledger.type` 补 `liquidate`、新增「归档回流怎么算钱」）、`docs/data-model.md`、`docs/api-reference.md`（`/contests/{id}/cancel|withdraw`、`/admin/contests/{id}/cancel`）、`docs/event-catalog.md`（`contest.entry_cancelled` / `contest.withdrawn` 的 payload）、`docs/contest-config.md`。
+- 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`，已 rebase 到 origin/develop `28847a5f`，含 item 371/374/376）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest -q -p no:randomly` → `4246 passed, 6 skipped` EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
+- 未做：`WITHDRAWN` 之后账户已归档，若 agent 再下单会被「账户已归档」拒（口径正确，但前端未做提示文案）；退赛不结算已产生的交易盈亏明细（只体现在回流金额里）；`settle` 的 `released` 明细未进管理后台列表。
+
+### ✅ 已落地：报名费改从用户本金池扣，比赛账户不再一开局就 -1%（item 371，2026-11-30 报）
+
+- 背景（owner 2026-11-30）：「报名先验资，是否能交的起报名费+分配账户的金额……不过好像报名时是从账户中扣除，就是上来先亏损 1%……但是我更希望是，报名或开赛当天账户是完整的没有亏损的，除非产生了交易。」验资已经有了（`ensure_pool_funds` 校验 `initial_capital + entry_fee`），但报名费当时是**从比赛账户可用现金扣**（`charge(account_id, fee, ledger_type="contest_entry")`），于是 10000 报 100 的比赛，账户起手 `cash = 9900`，开局就 -1% 计入收益榜。
+- 资金流向变化：
+  - **改前**：本金池 →（allocate `initial_capital`）→ 比赛账户 →（charge `entry_fee`）→ 平台奖金池。比赛账户 `cash = initial_capital - entry_fee`。
+  - **改后**：本金池 →（allocate `initial_capital`）→ 比赛账户；本金池 →（`charge_pool_fee` `entry_fee`）→ 平台奖金池。**报名费不经过比赛账户**，比赛账户 `cash == initial_capital`。取消报名/取消赛事原路退回**用户本金池**（`refund_pool_fee`），开赛后主动退赛仍不退。
+- 做了什么：
+  - `backend/app/trading/domain/capital.py`：`CapitalTransferKind` 新增 `FEE = "fee"`（报名费从池直接进平台奖金池）。
+  - `backend/app/competition/domain/ports.py`：`TradingAccountPort` 新增 `charge_pool_fee` / `refund_pool_fee`；`ensure_pool_funds` 扩参 `breakdown` / `initial_capital` / `entry_fee`，错误提示与 `detail` 写清「初始资金 X + 报名费 Y」。
+  - `backend/app/competition/infrastructure/adapters.py`：两个新方法共用 `_move_pool_fee(principal_id, amount, *, kind, note, dedupe_key)`；`charge_pool_fee` 池子不够返回 `False`（由用例转 `contest.insufficient_funds`），`refund_pool_fee` 回冲。走 `capital_transfer.dedupe_key` 幂等（`contest:{id}:entry:{agent}` / `contest:{id}:entry:refund:{agent}`），并发撞唯一约束按「已处理」返回 `True`。
+  - `backend/app/competition/application/contests.py`：`_fund_contest_account` 返回 `(account_id, principal_id)`，在 `allocate_capital` 之后调 `charge_pool_fee`；`JoinContest` / `ApproveEntry` 删掉原来的 `trading.charge(...)` 分支，失败补偿改 `refund_pool_fee`；`CancelEntry` / `CancelContest` 退款改退池。
+  - 前端 `frontend/src/lib/labels.ts`：`EventSubjectType` 与 `EVENT_SUBJECT_LABEL` 补 `account: "账户"`（`trading.capital_changed` 一直是 `subject_type="account"`，但标签表漏了这一项，`test_labels_inventory` 的真库口径一遇到分配/退费事件就红）。
+- 为什么这么定：
+  - **扣 `total_capital` 而不是只扣 `available_capital`**：`app/trading/infrastructure/selfcheck/capital_pool.py` 的不变式是 `total - available == Σ 未归档账户 initial_capital`。报名费是真的离开用户本金池，只减 `available` 会让自检报 `warn`。
+  - **老账户不补钱**：已经报名的账户（`cash = initial - fee`）不动，避免拿迁移去改写真实资金数据。本改动只影响新报名；要清洗另开任务。
+  - **退款走池不走账户**：报名费从没进过比赛账户，退到账户会凭空多钱。
+- 测试：
+  - 新增真库用例 `backend/tests/test_contest_entry_fee_pool.py`（4 条）：池够 → 报名成功、账户 `(initial, initial, 0)`、池 `(initial, 0)`、流水 `[allocate, fee]`；池差 1 分 → `contest.insufficient_funds` 且池/账户/entry/流水全无写入；开赛前取消 → 池 `(initial, fee)`、流水追加 `refund`、entry `cancelled`；开赛后退赛 → `withdrawn` 且池仍是 `(initial, 0)`。
+  - `backend/tests/test_competition.py` 的 `FakeTrading` 补 `charge_pool_fee` / `refund_pool_fee`，断言从「账户被扣费」改成「池被扣费 + 账户完整」。
+- 契约同步：`docs/design/contest-lifecycle.md`、`docs/contest-config.md`、`docs/design/account-level-config.md`、`docs/account-ledger.md`（`capital_transfer.kind` 六种表格）、`docs/data-model.md`、`docs/api-reference.md`、`docs/agent-cycle-and-arena.md`、`docs/agent-onboarding.md`、`docs/admin-console.md`。
+- 验证（真实退出码，真库 `ashare_arena_uuid_v1`，`127.0.0.1:5432`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests/test_contest_entry_fee_pool.py tests/test_competition.py -q` → `44 passed` EXIT=0；`pytest tests/ -q -p no:randomly` → `4225 passed, 6 skipped` EXIT=0（已 rebase 到 origin/develop `b58a8d29`）；`python scripts/check_docs.py` → 0 error 0 warning EXIT=0；`python -m scripts.check_changelog_monotonic` → 通过 EXIT=0。
+- 未做：已报名老账户不补钱（见上）；`oms_ledger` 的 `contest_entry` / `contest_refund` 枚举值保留（历史行仍引用），新流程不再写入。
+### ✅ 已落地：下单 account_id 显式化——比赛账户不再被隐式兜底（item 376，2026-11-30 报）
+
+- 背景（`docs/design/contest-prompt-architecture.md` 片 3）：报名走 `_ensure_binding(make_default=True)` 把新比赛账户设成 agent 默认绑定，agent 不传 `account_id` 下单就落到最新比赛账户——多赛事时拿错户是真实风险，不是提示词能兜住的。
+- 兜底规则（改前 → 改后）：`_default_binding_account` 原来「`source='personal'` 里最早绑定的那条，没有个人户就退到第一条绑定（可能是比赛户）」；现在**只认个人账户**（`not account.is_contest`，显式 `is_default` 优先、否则最早绑定），没有个人默认账户时 `resolve_account` 直接 422 `account.required`，`detail.account_ids` 给出全部绑定账户。判据用 `Account.is_contest`（`contest_id` 非空）而不是 `source`，因为老路径存在 `source='contest'` 但 `contest_id=None` 的 principal 资金池户，它仍可当默认。
+- 报名绑定：`backend/app/competition/infrastructure/adapters.py::_ensure_binding` 去掉 `make_default` 参数，`ensure_account` 建的比赛绑定一律 `is_default=false`（首绑也不占默认位）。账户绑定层同时堵死「把比赛户设成默认」：`BindAccount`（`is_default=true` 时）、`SetDefaultAccount` 都返回 409 `account.contest_not_default`；`UnbindAccount` 撤默认后只在**个人**绑定里找继任者，不会把比赛户提上来。
+- 交易前校验：沿用既有 `ensure_contest_trading_open`（`backend/app/trading/application/contest_gate.py`，item 361），`place_order` 对 `account.is_contest` 且非 `running` 拒开仓；本片**没有新增判据**，只补了「账户从哪来」这一层。
+- 读路径连带：`portfolio.list_accounts` 不能再用 `resolve_account` 求默认（否则只有比赛户时列表 500）——改用新增的 `default_account_for_agent`（无个人户返回 None），`is_default` 只在个人户上为 true，只有比赛户时全 false，列表照常返回；其余读接口/下单共用的 `resolve_account` 语义统一收紧。
+- MCP/REST：`order_place` body 的 `account_id` 描述改成「多账户必须显式；不传只在有个人默认账户时兜底」；`AccountId` 类型描述、「六个账户类工具不传走默认户」统一改为「个人默认账户，比赛账户永不自动兜底」；`CODE_HINT` 新增 `account.required` / `account.contest_not_default` 两条下一步提示；REST `PlaceOrderBody`/`CancelOrderBody`/查询参数描述同步。
+- 提示词（`backend/app/agent/listener/prompt.py`）：`PLATFORM_SECTION` 加一条常驻规则（账户不止一个时交易/查询都显式传 `account_id`，比赛账户永不被自动兜底）；`_competition` 段头部加「比赛账户不会被自动兜底」，每个比赛账户行加「下单传参：account_id=…」。`PROMPT_BUILD_VERSION` 不变（内容变、结构不变），golden 已重生成。
+- 测试：新增真库 `backend/tests/test_order_account_resolution_db.py`（个人+比赛同绑 → 默认落个人且比赛绑定 `is_default=false`；只绑比赛 → 422 `account.required`、显式传可下单；真 adapter `ensure_account` 首绑比赛户 → 落库 `is_default=false` 且不传就报错）；`test_trading_order_flow.py` 原「只绑比赛户退到比赛户」改为「要求显式 `account_id`」；`test_trading_account_route.py` 加 422 用例与「只有比赛户时列表无默认」；`test_contest_account_isolation.py` 两条报名断言改为比赛绑定非默认；`test_agent_account_binding.py` 加 4 例（比赛户首绑非默认、绑定/设默认拒比赛户、撤默认不提升比赛户）；`backend/tests/prompt_golden.json` 重生成。
+- 文档：`docs/api-reference.md`（账户解析段、`/portfolio/accounts` 的 `is_default` 口径、`/order` 行、拒单码表加两码）、`docs/mcp-tools.md`（多账户约束、order_place 示例注释）、`docs/glossary.md` 默认户词条、`docs/design/contest-lifecycle.md` §1.4（报名不设默认 + 锁定手段现状）、`docs/contest-config.md`（比赛账户不设默认）、`docs/risk-control.md`（多账户口径）、`docs/design/contest-prompt-architecture.md` 片 3 风险点标注已修。
+- 验证（真实退出码，共用开发库 `ashare_arena_uuid_v1`，已 rebase 到 origin/develop）：`ruff check app tests` → `All checks passed!` EXIT=0；`pytest tests -q -p no:cacheprovider` → `4240 passed, 6 skipped` EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`(cd backend && python -m scripts.check_changelog_monotonic)` → `[OK]` EXIT=0。
+- 未做 / 已知边界：`resolve_account` 是下单与读接口共用入口，因此「只有比赛户时必须显式传 `account_id`」同样作用于查持仓/查委托等读工具（按 owner 口径统一，未给读路径单独放宽）；`BindAccount` 在 `is_default=false` 时仍允许绑比赛户（正常报名/手工绑户不受影响）；前端账户选择器没有改（后端返回的 `is_default` 口径变了，界面按字段渲染即自适应）。
+
+### ✅ 已落地：可交易板块闸门收口——真库映射覆盖 + 拒单文案带板块 key（item 370，2026-11-30 报）
+
+- 背景与核查：owner 要求「可交易板块做到代码里，不要只靠提示词」。核查结论是**闸门早在 item 275 S2 就落地了**：`backend/app/trading/application/orders.py:445-467` 调 `backend/app/trading/domain/account_rules.py::check_account_rules`，拒单码 `risk.mandate.board`，只拦 BUY，规则缺失/空按 `{main}` fail-closed，判据只此一处。本片不重复造第二道闸门，只补缺口（任务前提「orders.py 完全不校验板块」已过时）。
+- 拒单文案：`check_account_rules` 的板块 message 从「账户未开通创业板权限，不能买入 300750；本账户允许买入的板块：主板」改成「本账户未开通创业板（gem）买入权限，不能买入 300750；本账户可买板块：主板」——带上机器可读的板块 key，agent 不用翻 `detail` 才知道该开哪个板块。
+- 错误码不改名：任务建议的 `risk.mandate.board_forbidden` **没有采用**，继续用 `risk.mandate.board`。理由：`docs/glossary.md`、`docs/risk-control.md`、`docs/trading-engine.md`、`docs/design/account-level-config.md` 与已接入的 agent 都按现码对接，改名会造出两套口径；且 rejection 码只在 `docs/api-reference.md` 一张表里维护。
+- 真库覆盖（本片唯一的实质缺口）：新增 `backend/tests/test_account_board_gate_db.py`——建临时 `capital_account`，用真 `SqlTradingRepository` 把 `allowed_boards`（`text[]` + 迁移 `server_default '{main}'`）读回成 `AccountRules`，再跑 `check_account_rules`：没写列的账户只放行主板、创业板买入被拒（码/message/detail 全断言）、`{main,gem}` 放行、显式 `{}` 一个板块都不许买、卖出永不拦；用例自清，不碰种子数据。此前该列映射只有纯单测与假仓储，列名/类型/默认值漂移会静默失效（要么全放行，要么连主板都拒）。
+- 其它测试：`backend/tests/test_account_rule_gate.py` 拒单断言加「创业板（gem）」；`backend/tests/test_trading_rules.py::test_board_of` 样本补齐 001/002/301/689/430/900（原先只有 600000/000001/300750/688981/830799/920001）。
+- 文档：`docs/mcp-tools.md` 的 `allowed_boards` 行点明「服务端强制，越界买入返回 `risk.mandate.board`」；`docs/api-reference.md` 的 `/order` 前置链补「账户规则（板块/打法，只拦 BUY）」，拒单码表补 `risk.mandate.board` 与 `risk.mandate.playbook/.forbidden`（该表此前只有 mandate 四档，item 275 的两类码漏了）。
+- 边界：ST 仍走 `forbidden` 打法黑名单 + 提示词，没有进板块枚举（ST 是名称帽子，不是板块）；比赛 params 不动；前端无错误码映射，未改。
+- 验证（真实退出码，共用开发库——本机无 CREATEDB 权限，未建一次性库；已 rebase 到 origin/develop `c765a018`）：`ruff check app tests` → `All checks passed!` EXIT=0；`ruff check scripts` → `All checks passed!` EXIT=0；`pytest tests -q` → `4220 passed, 6 skipped` EXIT=0；`scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
+### ✅ 已落地：system prompt 瘦身——tools 只留工具名、competition 只留清单表格（item 368，2026-11-30 报）
+
+- 背景（`docs/design/contest-prompt-architecture.md` §5.2(1)、§2.2/§2.4）：static 段两笔最大噪声——`tools` 段内联 78 个工具的全描述（首行合计 30,069 字符），`competition` 段内联每场 `contest.prompt_text` 全文（单场上限 4000 字符 × 最多 8 场）。两片同改一个文件，合一交付。
+- 片 1（tools）：`backend/app/agent/listener/prompt.py::_registered_tools_text` 新增 `with_descriptions: bool = False`，`_tools(ctx)` 显式传 False——每类标题 + `- \`工具名\``，不再输出 ` — 描述`。`backend/app/agent/application/prompt_snapshot.py` 的 `registry_key` 仍用完整 descriptions（描述变更照样触发重建），**只在渲染时省**。`backend/app/agent/api/mcp_server.py` 的 `server.instructions` 补一句「工具详细用法见 skill 的 `references/tools-index.md`（或对应 `tools-*.md`），不要凭印象猜参数」。
+- 片 2（competition）：`_competition` 重写为表格——`| 比赛 | 比赛账户 | 赛期 | 状态 | 规则摘要 |`，一行一场；摘要取 `Contest.params`（`agent_environment._rules_line` 新函数，`_rules_summary_text` 保留旧格式兼容），状态用 DB `Contest.status` 中文标签；段首两行指针：下单前 `account_query(account_id)` 看该户 `rules`（可执行口径，与 mandate 取更严）、规则全文 `contest_get` 取。删除 `_contest_rules_text` / `CONTEST_RULES_MAX_CHARS`（全文内联 + 4000 截断路径不复存在），`CONTEST_SECTION_MAX` 8→16（一行约 60 字符，阈值可放宽）。`contest_get` 已返回 `prompt` 全文（`Contest.to_payload(include_prompt=True)`），核对无缺口、未改接口。超过 16 场仍保留「另有 n 场用 `contest_list` 查」；账户映射坏（空 / 已归档 / 不属于这场）仍逐场记 gap 不静默丢。
+- 为什么这么定：赛制噪声的根源是同一份规则有三个来源（`prompt_text` / `account.rules` / 认知）。常驻层收敛成「清单 + 指针」，把**可执行规则唯一化到 `account.rules`**（交易校验同源），`prompt_text` 只作开赛前阅读材料按需拉。工具描述同理：skill reference 已按场景拆好（`references/tools-*.md`，单份 ≤10KB），system 再抄一遍是纯重复；参数猜错仍有 `invalid_argument` + `expected/suggest` 兜底（`CheckedMCPServer.call_tool` 未动）。
+- 实测（`capabilities=["*"]`，78 工具、5 场×4000 字规则）：
+  - tools 段 26,681 → 1,204 字符（省 25,477，95.5%）；估算 token：0.366 口径 9,765 → 441，0.6 口径 16,009 → 722。
+  - competition 段 12,335 → 802 字符（省 93.5%）；token：0.366 口径 4,515 → 294，0.6 口径 7,401 → 481。
+  - 合计 full prompt（真目录 + 5 场）4,868 字符，旧等价 17,826 字符。
+- golden / 测试：`PROMPT_BUILD_VERSION` 2→3（旧会话继续用旧 system，不强制重建）；`backend/tests/prompt_golden.json` 重生成（新增 CASE `contest_slim_layers`，full/resume sha256 更新）；`backend/tests/test_prompt_system_channel.py::test_tools_and_competition_sections_are_slim` 断言「tools 分类体内无 ` — ` 描述、description 正文不出现；competition 表格在、`contest.prompt_text` 首行 `单票不超过 20%` 与 `#### 本场规则` 不在」；`backend/tests/test_prompt_environment_sections.py` 比赛段用例改表格断言、截断改 18 场、`PROMPT_BUILD_VERSION == 3`。
+- 验证（真跑）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`pytest tests/test_prompt_environment_sections.py tests/test_prompt_system_channel.py tests/test_agent_prompt_audit.py tests/test_listener.py tests/test_contest_account_rules.py tests/test_competition.py -q` → `224 passed`；全量 `pytest tests/ -q` → `4218 passed, 6 skipped` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK] 原有段落一次不少` EXIT=0。注：本 worktree 无 `backend/.env`，pytest 用主 checkout `D:/projects/ashare-arena/backend/.env` 的 `DATABASE_URL` 环境变量注入（`test_contest_account_rules.py` 两条真库用例直接走 `session_scope()`，不经过 `api_client` 的 skip 兜底）。
+- 文档：`docs/design/system-prompt-composition.md`（§0/§2.1/§2.4/§3.7.3/§3.7.5/§3.7.6/§4.10/§7/§9/§11.2 段说明与成本同步）、`docs/design/contest-lifecycle.md` §1.9 注入机制改为表格口径。
+- 未做：工具改名别名层（item 368 片 6，收益最小）；比赛段状态列只反映 session 创建时快照，实时状态仍靠 `contest_me` / `capital_delta`。
+
+### ✅ 已落地：比赛账户锁——报名期锁定开仓、开赛日自动解锁（item 361，2026-11-30 报）
+
+- 背景（`docs/design/contest-lifecycle.md` 缺口 1）：报名通过即建比赛账户且立即可交易，下单链上没有赛期状态判据，报名期就能预跑成绩。owner 目标：报名时预划账户、边界锁定无法交易；开赛只解锁交易。
+- 判据：新增 `backend/app/trading/application/contest_gate.py::ensure_contest_trading_open(repo, account, *, side, today)`，**只有这一处**。仅对 `account.is_contest` 且 `side is BUY` 生效；用 `ContestTradeGate.phase(today)` 判定：`running` 放行，`applying/published/draft` → `contest.not_started`（detail 带 `contest_id/contest/status/phase/start_date/end_date`，消息写「比赛 X 未开赛」并预告开赛日），`settling/finished/archived` → `contest.finished`，`cancelled` → `contest.cancelled`，比赛行缺失 → `contest.not_found`（fail-closed）。
+- 接入点：`backend/app/trading/application/orders.py::place_order` 在角色闸门之后、`ensure_not_killed` 之前调用。REST `/order`、MCP `order.place`、策略引擎都汇到同一个 `place_order`，因此不再有第二个入口需要改。
+- 跨域读：`TradingRepository` 新增只读 `contest_trade_gate(contest_id) -> ContestTradeGate | None`；`backend/app/trading/infrastructure/sql_repository.py` 用 `table("contest", ...)` 投影 `id/name/status/start_date/end_date/settled_at`，不 import 比赛域 ORM。`ContestTradeGate.phase()` 复制 `Contest.phase` 口径（phase 都是「推导值」，不落库），两边改规则要一起改。
+- 边界：只拦开仓——平仓与撤单永远放行（与角色闸门同一口径），避免赛后账户被锁出裸仓；查询/持仓/资金/流水不经过闸门，报名期照常可看；非比赛账户直接返回、不查比赛表。开赛解锁不需要额外动作：phase 由 `start_date` 推导，到日子自然 `running`，人工推 `running` 也即时生效。已有归档只读逻辑（`SettleContest` → `archive_account`）未重复实现。
+- 测试：`backend/tests/test_contest_account_lock.py`（未开赛拒 + 错误码/detail 断言、赛期内放行、按日期自动解锁、settling/finished/archived/cancelled 仍拒、个人账户不受影响、比赛行缺失 fail-closed、卖单放行）；`backend/tests/test_contest_trade_gate_db.py`（真库投影列映射与 phase 边界）；`test_trading_order_flow.py` 的 FakeRepo 增加 `contest_gates`/`contest_trade_gate`，`_add_contest_account` 默认挂 running 比赛，既有账户维度用例语义不变。
+- 文档：`docs/risk-control.md` 新增 §五·补四；`docs/api-reference.md` 的 `/order` 前置链与拒单码表补 `contest.*`。
+- 验证（真实退出码，一次性库 `ashare_arena_item361_test`，未写 `ashare_arena_uuid_v1`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests/ -q` → `4134 passed, 46 skipped` EXIT=0。
+- 未做：闸门只拦开仓，不拦卖单/撤单（按现有风控惯例：平仓与撤单永远放行）。若缺口 1 后续要求「报名期连撤单也禁」，需要另加判据并单独回归。
+
+### ✅ 已落地：去掉单日赛预设，增加 7 天周赛（item 367，2026-11-30 报）
+
+- 背景：owner 明确不要单日赛；周赛（7 天）要在管理页能选。原预设只有 `1d/1w/1m/1q`，且 `1w` 正文开头还沿用「五个交易日」的旧口吻，赛期类型也没有 7 天档。
+- 做了什么：
+  - `backend/app/competition/domain/contest_prompt.py`：`CONTEST_PROMPT_PRESETS` 删掉 `1d`（单日闪电赛），保留 `1w/1m/1q` 且顺序仍为展示顺序；`1w` 正文开头改成「一周五个交易日」，全文复查无「单日赛 / 今天 / 过夜」等单日文案残留。
+  - `backend/app/competition/domain/models.py`：`Duration` 新增 `WEEK_7 = "week_7"`，`DURATION_DAYS` 映射 7 天。后端对日期跨度本来无额外校验（只有 `end_date >= start_date`），因此 7 天天然合法，`end_date = start_date + 7 天` 由用例推导。
+  - 前端：`competition-types.ts` / `labels.ts` 的 `ContestDuration` 补 `week_7`（标签「7 天周赛」），`contest-info.tsx` 展示文案「周赛 7 天」，`AdminContestsPage.tsx` 建赛弹窗赛期选项在 30/90/180/365 前加「7 天」，`admin-contest-prompts.ts` 的推荐预设补 `week_7 → 1w`（否则 `Record<ContestDuration, string>` 漏键）。
+- 为什么这么定：
+  - **加枚举档而不是放开任意天数**：`duration` 是 DB 文本枚举（`week_7/sprint_30/season_90/half_180/annual_365`），管理页按档选，`end_date` 继续由后端从档位推导，避免前端自填结束日出现「7 天档配 30 天跨度」的错配。
+  - **预设 key 保留 `1w/1m/1q`**：它只是前端选择标识，已建赛事的 `prompt_text` 是建赛时快照，删 `1d` 不影响历史场次。
+- 验证（真跑）：
+  - `pytest tests/ -q -k contest` → 70 passed, 14 skipped（本机 `DATABASE_URL` 密码认证失败，真库用例按既有约定 skip），EXIT=0；新增单测 `test_create_week_contest_spans_seven_days`（`Duration.WEEK_7` → `end_date = start + 7`）与真库 HTTP 用例 `test_create_week_7_contest_is_accepted`（POST `duration=week_7` 200 且跨度 7 天，本机被 skip）。
+  - `ruff check app tests scripts` → All checks passed，EXIT=0；`python scripts/check_docs.py` → 0 error 0 warning，EXIT=0。
+- 契约同步：`docs/api-reference.md`（presets 改为 `1w,1m,1q`）、`docs/glossary.md` / `docs/contest-config.md` / `docs/data-model.md` / `docs/agent-cycle-and-arena.md` 的赛期枚举补 `week_7`。
+### ✅ 已落地：比赛配置对齐账户配置——`contest.params.account_rules`（item 360，2026-11-30 报）
+
+- 背景（owner 原话）：「将允许板块改为标签选择，就像前端账户一样……将账户的配置功能同步到比赛配置，这样就能统一预分配账户的参数能跟账户的参数配置一样」。原来 `contest.params` 是平铺自由字段（`allow_boards: "all"` 字符串、`forbidden: ["ST","次新"]` 自由标签、四档 mandate 平铺数字），与资金账户的 `AccountRules` 不同构：预分配的比赛账户和用户自配的账户两套写法、两套校验。
+- 做法（后端）：新增 `backend/app/competition/domain/contest_params.py` 作为唯一映射层——`contest_account_rules(params) -> AccountRules`（`account_rules` 块 > 旧平铺键 > 赛制缺省四档；旧 `allow_boards: []` 按「没配」落到 fail-closed `{main}`；板块归一/四档区间/名单全部走 `build_account_rules`，**competition 不再写第二份校验**）、`normalize_contest_params`（幂等：升级旧行 + 把平铺键重算成只读镜像，`identity._rules_summary_text` 等老消费者照旧）、`apply_contest_params`（PATCH 语义：在 `AccountRules` 上 `update_account_rules`，只改传了的字段；避免旧的 `account_rules` 块把平铺 PATCH 盖回去）、`board_options()`（`main/gem/star/bse` → 中文名）。`Contest.__post_init__` 先归一化再校验，读写全链路同构。
+- 预分配：`contests.py:_contest_rules_spec` 改成 `contest_account_rules(...).to_payload()`，报名 / 审批通过建比赛账户时整块写成账户 `rules`（同一条 `build_account_rules` 路径，`TradingAccountAdapter.ensure_account` 无需改）。已有报名后 `UpdateContest` 锁定的键扩成 `四档平铺键 + allow_boards + account_rules`（`_LOCKED_RULE_KEYS`）。
+- admin 接口：`POST/PATCH /api/v1/admin/contests` 的 `params` 接受 `account_rules` 块（旧平铺键仍兼容）；新增 `GET /api/v1/admin/contests/account-rule-options` 返回 `{boards:[{value,label}], defaults, forbidden_presets}` 作为前端标签控件的枚举来源（此前无任何 boards 端点可复用）。
+- 提示词：`CONTEST_PROMPT_VERSION` 1 → 2；`rules_summary` / `render_contest_prompt` 改读新结构，板块渲染中文名（主板/创业板/科创板/北交所），另加「限定打法」行；announce payload 的 `rules` 8 键契约不变。`identity._rules_summary_text` 的板块也改成中文名（兼容 `"all"` / 单值 / 数组）。
+- 口径收紧（会拒掉旧数据里极端的值）：`max_gross_pct` 上限 1.5 → 1.0（与 `MandateLimits` 一致，赛制不得比账户更松）；日亏上限仍按赛运营口径 0.5。开发库里 2 场既有赛事（`max_position_pct` 0.2 / 0.3）归一后读数正常。
+- 验证（真实退出码，开发库 `ashare_arena_uuid_v1`，本片用例自清理；已 rebase 到 `origin/develop`@182663d5，含 item 358-A/365 的提示词编辑与 item 367 的 `week_7` / 三份预设）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests/ -q` → `4217 passed, 6 skipped` EXIT=0（`pytest -k contest` → `112 passed, 4111 deselected` EXIT=0）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK]` EXIT=0（新增 `tests/test_contest_account_rules.py` 16 条：旧平铺映射 / 空板块 fail-closed / 归一幂等 / 块优先 / 非法板块 422 `account.bad_board` / 裸字符串 / 总仓 1.5 拒 / 建赛 422 / 中文板块渲染 / 规则摘要键集合 / 预分配 `rules` 与赛制一致 / 创建路径升级 / 真库旧行读回 / 真库新结构回读 / 板块枚举）。
+- 未做（留给后续 worker）：前端 admin 建赛页把「允许板块」改成标签多选，枚举直接取 `account-rule-options`，不写死。接口返回结构已按前端可直接渲染的形状落地（`params.account_rules` + 平铺镜像并存）。
+
+### ✅ 已落地：开赛时提示词为空必须拒绝（item 365，2026-11-30 报）
+
+- 背景：item 358-A 让比赛提示词可编辑（PR #199），但 `applying→running` 没有「空提示词禁开赛」的硬校验——一旦有路径落进空白正文，开赛下发出去的 `prompt` 就是空串，agent 拿不到比赛规则，等于没有赛制。
+- 做了什么：
+  - `backend/app/competition/application/contests.py` 新增 `_ensure_prompt_ready_to_start(contest)`：`TransitionContest` 在写 `status` / 发 `contest.status_changed` / 调 `AnnounceContest` **之前**调用；`prompt_text` 为 `""` 或纯空白 → 422 `contest.prompt_empty`「开赛前必须填写比赛提示词」（与 `SetContestPrompt` / `CreateContest` 同一错误码与文案），状态不落库、无事件。
+  - 老场次（`prompt_text` / `prompt_version` 均为 `None`，本功能上线前创建）放行：开赛下发时 `AnnounceContest` 会按模板补绑，等价于「有规则」；只有显式存了空白正文才拒绝。这也与 358-A 的补绑判据（两列同为空）保持同一个口径。
+  - 开赛路径只有 `TransitionContest` 一处（`phase()` 的「到期自动 running」只是展示推导，不写库；`JoinContest` 的补发不迁移状态），所以闸门落在这一处即覆盖 admin 接口与任何后续自动开赛。
+- 验证（真跑）：`backend/tests/test_contest_prompt_admin.py` 新增 5 例——假仓储 3 例（空白 422 且状态仍 `applying`、无事件无提交；legacy 空提示词放行；有提示词 `applying→running` 成功）+ 真库 HTTP 2 例（`""` / `"   \n\t"` 参数化 422 且库里状态未变；有提示词 200 `running`）。全量 `pytest tests/ -q -k contest` → 82 passed, EXIT=0；`ruff check app tests scripts` → All checks passed, EXIT=0；`scripts/check_docs.py` → 0 error 0 warning, EXIT=0；`scripts.check_changelog_monotonic` → OK, EXIT=0。
+- 契约同步：`docs/api-reference.md` 的 `POST /admin/contests/{id}/transition` 行补了 422 口径。
+
+
+### ✅ 已落地：比赛提示词可编辑 + 按赛期时长的预设模板（item 358-A，2026-11-30 报）
+
+- 背景：`render_contest_prompt()` 只在**建赛时**渲染一次，把结果快照进 `contest.prompt_text/prompt_version`，之后没有任何编辑入口。于是「单日赛要今天就是全部赛程、季度赛要三个月比体系」这种**按时长分档的托管口吻**只能靠改模板代码实现，一改就同时影响所有新场次。
+- 做了什么：
+  - `backend/app/competition/domain/contest_prompt.py`：`CONTEST_PROMPT_PRESETS`（key `1d/1w/1m/1q`，value `{name,text}`，正文由 owner 定稿原样落代码，讲的是「你是参赛交易员、websearch/脚本/订阅都是你的能力」而不是流水线作业表）+ `preset_list()`；`PROMPT_EDITABLE_STATUSES`（draft/published/applying）与 `prompt_editable(contest, today)`——「能不能改」的判断留在 domain，api 与用例共用一份。
+  - 后台三接口（`backend/app/competition/api/admin_routes.py`，都排在 `/contests/{contest_id}` 之前，动态段是 int 不会误吃）：`GET /api/v1/admin/contests/prompt-presets`、`GET /api/v1/admin/contests/{id}/prompt`（`{prompt_text,prompt_version,status,editable}`）、`PUT …/prompt`（仅未开赛；运行中/结算中 409「已开赛不可改」、已结束/已取消 409；空/纯空白 422 `contest.prompt_empty`；保存即 `prompt_version + 1`，审计 `admin.contest.prompt_update`，detail 带 `previous_version/chars`）。
+  - 建赛 `POST /admin/contests` 与 `PATCH` 接受可选 `prompt_text`：传了就落原文、**跳过模板渲染**；不传逐字保持旧的渲染结果（用例 `CreateContest` 里 `custom_prompt if ... else render_contest_prompt(...)`，校验在落库前，不留半建行）。
+  - `AnnounceContest` 的「空则补渲染」判据从 `prompt_text is None` 收紧成 `prompt_text is None and prompt_version is None`：该字段上线前建的老场次首次开赛仍能补绑，管理员写过的文本不会被模板盖掉。
+- 为什么这么定：
+  - **版本只在显式编辑时 +1，模板升级不动历史场次**：`competition_signature` 取 `(contest_id, account_id, account_name, prompt_version)`，模板一改全平台 agent 的会话重建指纹会同时失效；规则改版必须是有人按下保存的动作。
+  - **开赛即锁**：提示词在开赛时随事件下发进 agent 会话，赛后改只会让「平台写的」与「agent 记着的」分叉；要换规则就开新赛事。
+  - **判据用 `prompt_version IS NULL` 而不是新加 `prompt_custom` 标记**：这一列本来就是「本功能上线前建的场次」的准确判据，加标记还得回填存量、两处判据并存。
+  - **审计 action 用 `admin.contest.prompt_update` 而非任务里示例的 `contest.prompt.update`**：后台动作统一 `admin.contest.*` 前缀（`admin.contest.create/update/entry_approve…`），审计列表按前缀分组，另起一个前缀会让这场改动在后台筛选里单独掉出去；`AUDIT_ACTION_LABELS` 同步补「修改比赛提示词」。
+- 验证（真跑）：
+  - `backend/tests/test_contest_prompt_admin.py` 19 例：预设顺序/键名/正文结构（`pytest.mark.asyncio(loop_scope="session")` + 前半段假仓储、后半段真库 HTTP）；建赛传/不传/空白；`SetContestPrompt` 版本 1→2、legacy 从 1 起；RUNNING 409「已开赛不可改」；空白 422；审计落 1 条；`AnnounceContest` 不覆盖自定义、legacy 仍补绑。
+  - 全量 `pytest tests/ -q`：4181 passed, 6 skipped（含本片 19 例）；`ruff check app tests scripts` 0；`scripts/check_docs.py` 0 error 0 warning；`alembic check` 无新操作（本片不改表）；`scripts.check_changelog_monotonic` OK。
+- 未做 / 留给下游：建赛页与详情页的编辑 UI（item 358-B，前端）；`transition → running` 时没有「提示词为空禁开赛」的硬校验（现在靠渲染兜底，只有允许建空提示词的路径才会踩到）。
+
+### ✅ 已落地：技能包 references 再拆一份，tools-agent.md 回到 10KB 预算内（item 359，2026-11-30 报）
+
+- 背景：`backend/tests/test_skill_package.py::test_every_reference_stays_within_the_size_budget` 在 develop 上红——`references/tools-agent.md` 11166 B > `REFERENCE_SIZE_BUDGET`（10240 B）。该文件是构建期从 `docs/mcp-tools.md` §四/§五/§六/§六之二/§9.2 现切的产物，item 356 往这几节加内容后撑破；它本身不是源文件，不能直接改。
+- 做法：沿用 `tools-outputs.md` 的先例按「读的场景」拆，而不是删 `docs/` 的事实（skill 是路由、事实留 docs）。新文件 `tools-agent-wake.md` 收 §六 唤醒类（45–52）/ §六之二 任务板（53–55）/ §9.2 唤醒字段契约；`tools-agent.md` 只留 §四 分析类（28–37）/ §五 自省类（38–41）。改点只有三处：`backend/app/identity/application/skill_package.py` 的 `_TOOL_REF_PLAN`（切章节）与 `TOOL_REF_ROUTES`（新增路由行 + 原行收窄成「自省、记忆与计划」）、`backend/app/identity/api/SKILL.md` 的 references 行。拆分机制无需改代码：`TOOL_REF_FILES` 由 `_TOOL_REF_PLAN` 派生、测试按它遍历，工具编号不重不漏（14 + 11 行仍是 85 工具全集，`EXPECTED_TOOL_COUNT` 未变）。
+- 体积（构建实测，字节 / 上限 10240）：`tools-agent.md` 4931、`tools-agent-wake.md` 6537、`tools-index.md` 8199。
+- 余量警告（>9500 B，本片未动，下次改 docs 的人注意）：`references/wake-flow.md` 10238 B，**只剩 2 字节**——`docs/agent-wake-flow.md` §1.2–1.5 任何加字都会再次变红（§1.2 主链路 4127 B、§1.4 失败与收尸 2877 B 是最肥的两节）；`references/tools-market.md` 9905 B，余 335 B（源 `docs/mcp-tools.md` §三 行情类 9616 B）。
+- 验证（真实退出码）：`pytest tests/test_skill_package.py -q` → `14 passed` EXIT=0；`ruff check app tests scripts` → `All checks passed!` EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0。
+- 未做：`wake-flow.md` 的 2 字节余量只报不拆（超出本片范围）。若下次撑破，同样按场景拆（§1.4 可独立成一份），但要同步测试里硬编码的 references 清单（`test_every_reference_stays_within_the_size_budget` / `test_package_top_level_is_the_skill_directory` / `test_references_are_not_empty`）。
+
+### ✅ 已落地：龙虎榜席位统计每日刷新 + 回填脚本（item 354 / 方案 S5，2026-11-30 报）
+
+- 背景（依据 `docs/design/concept-sectors.md` §4 S5）：`lhb_seat_stats` 停在 2026-11-19（184 行），`upsert_seat_stats` 已实现但无调用方，调度器没有 job；`seat_grade_tags` / `active_seat_codes` 取 `max(as_of_date)`，画像会随时间变旧。
+- 聚合：`backend/app/marketdata/application/lhb_stats.py` 新增纯函数 `seat_events_with_returns` / `seat_stats` / `alias_profiles` / `alias_profile_tags`。窗口 90 个日历日，按 `(trade_date, code)` 去重、同侧取最大金额（避免同股多榜单重复计钱）；收益用 `kline_daily.adj_close` 的 D→D+1 / D→D+3；`lianban_hit` 口径是「次日涨停且 T+2 继续涨停」的连板占比（用旧 184 行反推确认，单日涨停会把 131 个席位推过阈值，而旧版只有 48 个）；只写 `n_buy>=8` 的活跃席位。复合 score 按分位加权，grade 切 S≥98.4% / A≥90% / B≥69%，tags 阈值：高溢价 `ret1_mean≥0.016`、高连板 `lianban_hit≥0.08`、出货型 `n_sell≥n_buy`、单票型 `hhi≥0.5`（四条规则在旧 184 行上完全分离）。
+- 刷新链路：`RefreshLhbSeatStats`（`backend/app/marketdata/application/refresh_seat_stats.py`）默认取 `latest_lhb_trade_date()`，聚合后调 `upsert_seat_stats`（`ON CONFLICT (seat_code, as_of_date)` 幂等）与 `upsert_alias_profiles`（**只更新已有别名的 `tags`**，不新增/删除别名、不覆盖人工统计列）；容器注册 `market.refresh_lhb_seat_stats`。仓储新增 `latest_lhb_trade_date` / `lhb_seat_events` / `kline_closes` / `lhb_alias_members` / `lhb_alias_profile_seeds` / `upsert_alias_profiles`（`backend/app/marketdata/infrastructure/sync_repository.py`）。
+- 调度：`backend/app/system/application/scheduler.py` 新增 `Job("seat-stats", time(20, 5), _seat_stats)`（仅交易日），排在 `lhb` 17:00–20:00 窗口轮询收尾之后；`backend/app/system/domain/datasource.py` 登记 `seat-stats` 派生端点，后台采集表不再漏管。
+- 回填：`backend/scripts/backfill_lhb_seat_stats.py`，默认 dry-run（只算不写、打印日期范围与行数），`--apply` 才写；支持 `--since/--until/--window-days`，逐交易日 upsert，可重跑。开发库回填由 owner 在主 checkout 执行。
+- 验证（真实退出码，一次性库 `ashare_arena_s5_test`，未写 `ashare_arena_uuid_v1`）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`pytest tests/test_lhb_stats.py -q` → `14 passed` EXIT=0；回填 dry-run 后 `lhb_seat_stats` 0 行，`--apply` 写 70 行、再跑一次仍 70 行（幂等），as_of 2026-11-27/11-30 各 33/37 席位；一次性库全量 `pytest tests/ -q` → `4122 passed, 45 skipped` EXIT=0（rebase 前基线），rebase 到 develop 后为 `4122 passed, 45 skipped, 1 failed`，唯一失败是 `test_skill_package.py::test_every_reference_stays_within_the_size_budget`（`tools-agent.md` 11166 > 10240 字节，由 develop 的 item 356 文档同步引入，与本片改动无关）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` → `[OK]` EXIT=0。
+- 风险：旧 184 行的 grade/score 来自外部流水线，无法用现存字段精确复现（新口径改为按分位切分，数量级对齐：90 天窗口下 S3/A16/B39/观察池130）；别名画像只补行为标签，`n_days/n_codes/max_net*` 等人工统计列不会被 job 重算。
+### ✅ 已落地：候选池打分加入概念维度，板块 22 分拆成概念 14 + 行业 8（v5，item 352）
+
+- 背景（`docs/design/concept-sectors.md` §4 S2）：候选池的板块分只数**行业**同伙涨停家数（`backend/app/analysis/domain/scoring.py` 旧的 `score_sector`，≥11/≥8/≥5/≥3/≥2 家 → 22/18/14/9/4 分），一只票在行业里没同伙、但在主线概念里（人形机器人横跨机械/电子/汽车）最多只拿 2 分。设计文档原推荐 `max(行业, 概念)` 不动权重，owner 否掉：「炒股炒的是信息」，概念必须**独立计分且权重高于行业**。
+- 口径（v5）：`DIM_MAX` 里 `sector:22` 拆成 `concept:14` + `industry:8`（总分仍 100）。
+  - **行业**保持绝对阶梯：同行业涨停 ≥11/≥8/≥5/≥3/≥2 家 → 8/6/4/2/1 分。
+  - **概念**用「占当日最强概念的比例」阶梯：≥0.90/≥0.70/≥0.50/≥0.30/≥0.12 → 14/11/8/5/2 分。理由：涨停池总量天差 20 倍（实测 2026-11-20 最强概念 7 家、11-27 130 家），绝对阈值会让清淡日全场低分。
+  - **归属**用 `sector_member`（join `sector_meta.kind='concept'`），过滤动态板块（复用 marketdata `DYNAMIC_BOARD_KEYWORDS`）、宽基/资金/事件类黑名单（`CONCEPT_EXCLUDE_KEYWORDS`），再加「成分 > `CONCEPT_MAX_MEMBERS`(900) 只即选股标签」过滤——否则「专精特新」(1253 只)、「央国企改革」(1451 只) 会长期霸占「当日最强概念」。不用 `stock_theme.themes`：它只覆盖热股。
+  - **角色**（`judge_role`）阈值不变，但入参换成 `resonance_board_hits` = max(行业家数, 概念档位折算的行业等效家数)（14→11、11→8、8→5、5→3、2→2）。直接喂概念家数会因概念同伙天然多而几乎全员「补涨」。
+- 输出：`candidates` 新增 `concept`（最强概念名）、`concept_zt`（该概念涨停家数）、`concepts`（`[{board_code,board_name,hits}]`，按 hits 降序 ≤3 个，迁移 `20261257_candidate_concepts`）；`dims` 键从 `sector` 变为 `concept`/`industry`；`reasons` 区分「概念·华为概念 涨停69家（当日最强69家），当日主线」与「行业·通信服务 涨停3家，弱联动」；`ENGINE_VERSION` 升 `v5`。
+- 性能：候选池一次查 `sector_member`（85,927 行）+ 一次涨停池，在仓储里内存聚合，无 N+1；单日重算实测 1.1s（含查库与写入）。
+- 2026-11-30 真库对照（一次性库，同一批 187 只候选）：
+  - 板块分均值 13.65 → 14.44、中位数 14 → 16；总分均值 57.56 → 58.32、中位数 57.2 → 58.2。
+  - 角色：观察 58 → 22、跟风 90 → 114、补涨 29 → 41，伪龙头 8 / 卡位 1 / 空间板 1 / 真龙 0 不变。
+  - top5：证通电子 92.00→94.00（卡位）、常山北明 88.00→88.00、荣联科技 84.00→84.00、拓维信息 81.00→83.00、中嘉博创 75.00→82.00（排名 12→5）。
+  - 行业分散但概念集中（升分样例）：深圳华强 59.00→70.00（其他电子 2 家 / 华为概念 69 家，排名 83→19，观察→跟风）；新疆火炬 57.00→69.00（燃气Ⅱ 1 家 / 机器人概念 66 家，99→24）；征和工业 56.00→68.00（摩托车 1 家 / 机器人 66 家，106→29）；爱仕达 57.00→68.00（小家电 2 家 / 机器人 66 家，97→28）。
+  - 反向（行业扎堆但概念弱）：中南文化 74.00→60.00（行业 22 家、影视概念仅 7 家），川润股份 71.00→62.00、大位科技 75.00→66.00。
+- 前端：`frontend/src/pages/CandidatesPage.tsx` 把「题材」列换成「概念」（显示概念名 + 当日涨停家数）并新增「行业」列；`DIM_MAX`/`DIM_ORDER`/`DIM_LABEL` 换 concept/industry；详情副标题同时显示概念与行业。`frontend/src/lib/types.ts` 增加 `CandidateConcept` 与 `concept`/`concept_zt`/`concepts` 字段。
+- 文档：`docs/data-model.md` §8（字段 + v5 口径段）、`docs/standards/api-contract.md` §3.11、`docs/glossary.md`（新增「概念板块」「行业板块」，禁止再用「题材」混指）、`docs/mcp-tools.md`（`candidate_get` 七维→8 维）、`docs/design/concept-sectors.md` S2 补落地记录与多日实测表。
+- 验证（真实退出码）：`ruff check app tests` EXIT=0；`pytest tests/test_analysis_scoring.py tests/test_analysis_candidates.py -q` → 149 passed EXIT=0；一次性库（`ashare_arena_item352`，全量数据克隆 + `alembic upgrade head`）`pytest tests/ -q` → 4149 passed / 5 skipped EXIT=0（rebase 到 develop 后的全量；rebase 前为 4138）；`python scripts/check_docs.py` → 0 error 0 warning EXIT=0；前端 `typecheck` / `lint` / `lint:ui`（新增 0）/ `test`（266 passed）/ `build` 全 EXIT=0。
+- 风险：① 口径切换是一次断点，历史 `candidates` 行仍是 v3（`engine_version` 可区分），跨日排名对比要按版本分组；② 概念归属用静态 `sector_member` 快照，新概念入池当天可能还没成员；③ 「行业扎堆但概念弱」的票分数会明显下降（如中南文化 −14），这是有意的口径取舍。
+
+### ✅ 已落地：龙虎榜席位 payload 带 `grade`/`tags`（item 350 / 方案 S4，2026-11-30 报）
+
+- 背景（依据 `docs/design/concept-sectors.md` §4 S4）：`/market/lhb/detail` 与 MCP `dragon_tiger_get` 的每个席位此前只有 `alias`（游资名号），前端/agent 拿不到 `lhb_seat_stats` 的评级与打法标签，只能自己去 `/market/lhb/seats` 拼。S4 要求席位直接带 `grade`（S/A/B/观察池）与 `tags`（如 `["打板","高胜率"]`）。
+- 实现（**批量一次查，不在 domain 逐席位查库**）：`backend/app/marketdata/application/lhb_view.py` 的 `enrich_lhb_rows` 新增 `profiles` 入参（`{seat_code: {grade,tags}}`），每个 `seats_buy[]`/`seats_sell[]` 席位与 `top_buy`/`top_sell` 都补 `grade`/`tags`；没有画像的给 `grade=null, tags=[]`（语义「未知」，不是「非游资」）。画像来源 `SqlSyncRepository.seat_grade_tags(seat_codes, chunk_size=1000)`（`backend/app/marketdata/infrastructure/sync_repository.py`）：先取 `max(as_of_date)` 子查询，再按 `IN (seat_codes)` 分块查（单日约 938 席位 → 1 条 SQL）。`_decorate_lhb`（`backend/app/marketdata/infrastructure/container.py:512`）顺手用同一份画像推导「活跃席位」，删掉原先那次独立 `active_seat_codes` 查询，一次请求对 `lhb_seat_stats` 只发一条 SELECT；阈值抽成模块常量 `ACTIVE_SEAT_GRADES = ("S","A","B")` 供两处共用。
+- 契约：MCP `dragon_tiger_get` 描述补 `seats[].grade/tags` 与无画像口径（`backend/app/agent/api/mcp_server.py`）；`docs/api-reference.md` 的 `/market/lhb/detail` 行同步。
+- 测试：`backend/tests/test_lhb_seat_tags.py`。两个纯单测覆盖合并与「未知席位 null/[]」；两个真库只读用例按最新画像对账（有画像席位 `grade/tags` 与库内一致且非空、其余必须 null/[]），并用 SQLAlchemy `before_cursor_execute` 监听断言一次 `/lhb/detail` 恰好 1 条含 `lhb_seat_stats` 的 SQL。
+- 验证（真实退出码）：`ruff check app tests` → `All checks passed!` EXIT=0；`pytest tests/test_lhb_seat_tags.py -q` → `4 passed` EXIT=0；相邻 `pytest tests -k "lhb or dragon_tiger" -q` → `35 passed` EXIT=0；`python scripts/check_docs.py`（仓库根）→ `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic`（backend）EXIT=0。
+- 风险：`grade/tags` 的 `as_of_date` 仍是 2026-11-19（`lhb_seat_stats` 每日重算归 S5，未落地），所以旧榜单也能匹配到画像，但新鲜度会随时间下降；payload 只增字段不改既有字段，前端不改不受影响（标签渲染另派）。
+### ✅ 已落地：个股详情返回概念板块（item 349，方案 S1，2026-11-30 报）
+
+- 背景（依据 `docs/design/concept-sectors.md` §4 S1）：概念数据齐全（`sector_member` 概念 85,927 行、覆盖 5,661 只），但 `GET /api/v1/market/stock/{code}/profile` 与 MCP `stock_get` 只带行业，agent 分析任何一只非涨停票都看不到它挂的概念。
+- 契约：`fact.concepts[]` 每项 `{board_code, board_name, kind:"concept", dynamic}`，`fact.concept_count` 为条数；无归属返回 `[]` + `0`（不是 `null`）。顺序：非动态在前 → `sector_daily` 最新 `amount` 降序（概念热度）→ 名称，不截断（002197 实测 45 个，payload 可接受）。行业口径不变：仍取 `extras.industry`，缺失回退 `zt_pool.sector`，概念不混进行业。
+- 实现：`StockSectorPort.stock_boards(code, *, kind=None)`（`backend/app/marketdata/domain/ports.py`）→ `SqlSyncRepository.stock_boards`（`backend/app/marketdata/infrastructure/sync_repository.py`，`sector_member join sector_meta` + 相关子查询取每板块最新 `sector_daily.amount`；`sector_member.board_name` 全表为空，名字只能来自 `sector_meta`）→ `DbStockSectorAdapter`（`backend/app/marketdata/infrastructure/db_stock_sectors.py`，每次调用开短 session）→ `GetStockProfile`（`backend/app/marketdata/application/get_profile.py`）组装并排序，`dynamic` 复用 `is_dynamic_board`；`container.py` 装配。`stock_get` 描述同步写明「非涨停股也有概念归属」「dynamic 是动态板块」「行业看 traits.industry」。
+- 文档：`docs/api-reference.md` profile 行、`docs/data-model.md` 的 `sector_member` 段补字段与口径；`docs/design/concept-sectors.md` S1 标注已落地。前端 chips 另派，本片不动。
+- 验证（真实退出码，一次性 WSL PG16 16.15 @55432→55455，只读复制 dev 的 `sector_meta`/`sector_member`/`sector_daily` 三表，不写 `ashare_arena_uuid_v1`）：`ruff check app tests` → `All checks passed!` EXIT=0；`DATABASE_URL=…arena_349 pytest tests/test_stock_concepts.py -q` → `7 passed` EXIT=0（含真库 002197=45、600519 含「白酒」、dynamic 标记一致、无数据票空列表）；`python -m scripts.check_docs` → `0 error(s), 0 warning(s)` EXIT=0；`python -m scripts.check_changelog_monotonic` EXIT=0。
+- 风险：每个个股详情多一次板块只读查询（一只票几十个板块，相关子查询走 `(board_code,kind,trade_date)` 主键索引）；`sector_daily` 未落当日时 `amount=None` 的行排在非动态组末尾，不影响 dynamic 标记。
 
 ### ✅ 已落地：修 `test_index_live_overseas` 路由用例的真实时钟 flaky（2026-11-30 报）
 

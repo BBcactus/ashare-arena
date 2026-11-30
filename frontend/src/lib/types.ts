@@ -488,6 +488,8 @@ export interface LhbSeatRow {
   seat_type: string;
   seat_code?: string | null;
   alias?: string | null;
+  grade?: string | null;
+  tags?: string[];
   total_buy_rio?: string | null;
   rise_prob_3d?: string | null;
 }
@@ -498,6 +500,8 @@ export interface LhbTopSeat {
   seat_code: string | null;
   seat_type: string;
   alias: string | null;
+  grade?: string | null;
+  tags?: string[];
   amount: string;
 }
 
@@ -618,10 +622,19 @@ export interface StockProfileFact {
   quote: Quote;
   extras: StockExtras | null;
   traits: { board: string; is_st: boolean; industry: string | null };
+  concepts?: StockProfileConcept[];
+  concept_count?: number | null;
   limit_up: (ZtStock & { trade_date?: string }) | null;
   lhb: (LhbDetail & { trade_date?: string }) | null;
   zt_reason: (ZtReasonRow & { trade_date?: string }) | null;
   notes: string[];
+}
+
+export interface StockProfileConcept {
+  board_code: string;
+  board_name: string;
+  kind: string;
+  dynamic: boolean;
 }
 
 /** 盘面情绪（GET /market/emotion）。比例字段是 ratio，0.05 = 5%。 */
@@ -979,9 +992,11 @@ export type CandidateRole =
   | "伪龙头"
   | "观察";
 
-/** 各维度得分；`flow` 是资金流附加分，`lhb` 为龙虎榜附加（当前关闭恒为 0）。 */
+/** 各维度得分；`concept` 概念共振 14 分、`industry` 行业共振 8 分（v5 起拆开）；
+ * `flow` 是资金流附加分，`lhb` 为龙虎榜附加（当前关闭恒为 0）。 */
 export interface CandidateDims {
-  sector?: number;
+  concept?: number;
+  industry?: number;
   seal?: number;
   time?: number;
   height?: number;
@@ -990,6 +1005,13 @@ export interface CandidateDims {
   cap?: number;
   flow?: number;
   lhb?: number;
+}
+
+/** 候选股命中的一个概念板块（v5 起落库）。 */
+export interface CandidateConcept {
+  board_code: string;
+  board_name: string;
+  hits: number;
 }
 
 /**
@@ -1006,8 +1028,14 @@ export interface Candidate {
   role: CandidateRole;
   score: string | number;
   board_count: number | null;
+  /** 行业（东财 hybk 口径），`sector_zt` 是行业内当日涨停家数。 */
   sector: string | null;
   sector_zt: number | null;
+  /** 当日最强概念（按概念内涨停家数取最大），`concept_zt` 是它的涨停家数。 */
+  concept: string | null;
+  concept_zt: number | null;
+  /** 命中的概念，按涨停家数降序，最多 3 个。 */
+  concepts: CandidateConcept[] | null;
   /** 封单比，ratio（0.05 = 5%），展示走 `formatRatioPct(v, 2, false)`。 */
   seal_pct: string | number | null;
   seal_amount: string | number | null;

@@ -1,4 +1,5 @@
 """比赛账户硬隔离：一场比赛一个 agent 一个账户，不复用个人账户。"""
+
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
@@ -8,6 +9,7 @@ from decimal import Decimal
 
 from app.competition.infrastructure import adapters
 from app.competition.infrastructure.adapters import TradingAccountAdapter
+from app.trading.application.liquidation import LiquidatedPosition, LiquidateOutcome
 from app.trading.domain.models import Account, AccountBinding
 
 
@@ -60,9 +62,7 @@ class FakeRepo:
             (
                 a
                 for a in sorted(self.accounts.values(), key=lambda x: x.id or 0, reverse=True)
-                if a.principal_id == principal_id
-                and not a.archived
-                and a.contest_id is None
+                if a.principal_id == principal_id and not a.archived and a.contest_id is None
             ),
             None,
         )
@@ -75,11 +75,7 @@ class FakeRepo:
 
     async def get_binding(self, agent_id: int, account_id: int) -> AccountBinding | None:
         return next(
-            (
-                b
-                for b in self.bindings
-                if b.agent_id == agent_id and b.account_id == account_id
-            ),
+            (b for b in self.bindings if b.agent_id == agent_id and b.account_id == account_id),
             None,
         )
 
@@ -117,9 +113,7 @@ async def test_contest_account_is_new_and_not_personal(monkeypatch) -> None:
     repo.add_personal(principal_id=1, account_id=99)
     adapter = _adapter(repo, monkeypatch)
 
-    account_id = await adapter.ensure_account(
-        1, Decimal("100000.00"), agent_id=2, contest_id=5
-    )
+    account_id = await adapter.ensure_account(1, Decimal("100000.00"), agent_id=2, contest_id=5)
 
     assert account_id != 99
     account = repo.accounts[account_id]
@@ -127,9 +121,10 @@ async def test_contest_account_is_new_and_not_personal(monkeypatch) -> None:
     assert (account.contest_id, account.owner_agent_id) == (5, 2)
     assert account.withdrawable_cash == Decimal("0.00")
     assert account.cash == Decimal("100000.00")
-    # 比赛账户自动绑定并设为默认，否则下单解析会落到个人账户
+    # 比赛账户自动绑定但**不设默认**（item 376）：默认位只留给个人账户，
+    # 操作比赛户必须显式传 account_id，否则下单会悄悄落到刚报名的比赛户。
     binding = repo.bindings[-1]
-    assert (binding.account_id, binding.is_default, binding.source) == (account_id, True, "contest")
+    assert (binding.account_id, binding.is_default, binding.source) == (account_id, False, "contest")
 
 
 async def test_same_agent_and_contest_reuses_one_account(monkeypatch) -> None:
@@ -137,12 +132,8 @@ async def test_same_agent_and_contest_reuses_one_account(monkeypatch) -> None:
     repo.add_personal(principal_id=1, account_id=99)
     adapter = _adapter(repo, monkeypatch)
 
-    first = await adapter.ensure_account(
-        1, Decimal("100000.00"), agent_id=2, contest_id=5
-    )
-    second = await adapter.ensure_account(
-        1, Decimal("100000.00"), agent_id=2, contest_id=5
-    )
+    first = await adapter.ensure_account(1, Decimal("100000.00"), agent_id=2, contest_id=5)
+    second = await adapter.ensure_account(1, Decimal("100000.00"), agent_id=2, contest_id=5)
 
     assert first == second
     contest_accounts = [a for a in repo.accounts.values() if a.contest_id == 5]
@@ -155,30 +146,25 @@ async def test_each_agent_gets_its_own_account_in_same_contest(monkeypatch) -> N
     repo.add_personal(principal_id=1, account_id=99)
     adapter = _adapter(repo, monkeypatch)
 
-    first = await adapter.ensure_account(
-        1, Decimal("100000.00"), agent_id=2, contest_id=5
-    )
-    second = await adapter.ensure_account(
-        1, Decimal("100000.00"), agent_id=3, contest_id=5
-    )
+    first = await adapter.ensure_account(1, Decimal("100000.00"), agent_id=2, contest_id=5)
+    second = await adapter.ensure_account(1, Decimal("100000.00"), agent_id=3, contest_id=5)
 
     assert first != second
 
 
-async def test_contest_binding_demotes_personal_default(monkeypatch) -> None:
+async def test_contest_binding_keeps_personal_default(monkeypatch) -> None:
+    """报名不会抢走默认位：个人户仍是默认，比赛户 is_default=False（item 376）。"""
     repo = FakeRepo()
     repo.add_personal(principal_id=1, account_id=99)
     repo.bind(agent_id=2, account_id=99, is_default=True)
     adapter = _adapter(repo, monkeypatch)
 
-    contest_id = await adapter.ensure_account(
-        1, Decimal("100000.00"), agent_id=2, contest_id=5
-    )
+    contest_id = await adapter.ensure_account(1, Decimal("100000.00"), agent_id=2, contest_id=5)
 
     personal = next(b for b in repo.bindings if b.account_id == 99)
     contest = next(b for b in repo.bindings if b.account_id == contest_id)
-    assert personal.is_default is False
-    assert contest.is_default is True
+    assert personal.is_default is True
+    assert contest.is_default is False
 
 
 async def test_without_contest_context_keeps_legacy_behavior(monkeypatch) -> None:
@@ -236,20 +222,76 @@ async def test_ensure_personal_account_opens_zero_balance(monkeypatch) -> None:
     assert account.contest_id is None
 
 
-async def test_archive_account_delegates_to_use_case(monkeypatch) -> None:
+async def test_release_contest_account_liquidates_then_archives(monkeypatch) -> None:
+    """收口 = 先按最新价折算（撤单 + 持仓折现），再归档（解绑 + 现金回本金池）。"""
     repo = FakeRepo()
     adapter = _adapter(repo, monkeypatch)
-    calls: list[int] = []
+    calls: list[tuple[str, object]] = []
+
+    class FakeLiquidate:
+        def __init__(self, repo: FakeRepo, market: object, **kwargs: object) -> None:
+            self.repo = repo
+            self.kwargs = kwargs
+
+        async def execute(self, *, account_id: int):
+            calls.append(("liquidate", account_id))
+            return LiquidateOutcome(
+                converted=Decimal("1200.00"),
+                cash_after=Decimal("5000.00"),
+                cancelled_orders=2,
+                positions=(
+                    LiquidatedPosition(
+                        code="600519",
+                        qty=100,
+                        price=Decimal("12.00"),
+                        value=Decimal("1200.00"),
+                        price_source="quote",
+                    ),
+                ),
+            )
 
     class FakeArchive:
         def __init__(self, repo: FakeRepo) -> None:
             self.repo = repo
 
         async def execute(self, *, account_id: int) -> None:
-            calls.append(account_id)
+            calls.append(("archive", account_id))
 
+    monkeypatch.setattr(adapters, "LiquidateAccountAtMarket", FakeLiquidate)
     monkeypatch.setattr(adapters, "ArchiveAccount", FakeArchive)
 
-    await adapter.archive_account(7)
+    released = await adapter.release_contest_account(
+        7, note="退赛", dedupe_prefix="contest:1:withdraw:2"
+    )
 
-    assert calls == [7]
+    assert calls == [("liquidate", 7), ("archive", 7)]
+    assert released is not None
+    assert released.refunded == Decimal("5000.00")
+    assert released.converted == Decimal("1200.00")
+    assert released.cancelled_orders == 2
+    assert released.positions[0]["code"] == "600519"
+
+
+async def test_release_contest_account_returns_none_when_missing(monkeypatch) -> None:
+    """账户不存在：返回 None，不归档（调用方按缺口记）。"""
+    repo = FakeRepo()
+    adapter = _adapter(repo, monkeypatch)
+    archived: list[int] = []
+
+    class FakeLiquidate:
+        def __init__(self, repo: FakeRepo, market: object, **kwargs: object) -> None: ...
+
+        async def execute(self, *, account_id: int):
+            return None
+
+    class FakeArchive:
+        def __init__(self, repo: FakeRepo) -> None: ...
+
+        async def execute(self, *, account_id: int) -> None:
+            archived.append(account_id)
+
+    monkeypatch.setattr(adapters, "LiquidateAccountAtMarket", FakeLiquidate)
+    monkeypatch.setattr(adapters, "ArchiveAccount", FakeArchive)
+
+    assert await adapter.release_contest_account(7) is None
+    assert archived == []

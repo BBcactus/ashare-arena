@@ -170,6 +170,8 @@ server = ArenaMCPServer(
         "开通后：contest_list 看赛 → contest_me 看报名 → contest_join，role_list/playbook_get 读，"
         "create/update 只动自己建的。需要就先请 owner 在这个角色的 capabilities 里加 strategy.config。\n"
         "拿不到数据看 gap（含错误码与下一步），不要当成 0，也不要原样重试。\n"
+        "工具详细用法见 skill 的 `references/tools-index.md`（或对应 `tools-*.md`），"
+        "不要凭印象猜参数。\n"
         "参数名以工具 schema 为准：写错会立刻返回 [invalid_argument.unknown_argument]，"
         "detail.expected 是可用参数名、detail.suggest 是建议改法——改用 expected 里的名字，"
         "不要用同一个错名重试。没指定交易日时看 meta.effective.trade_date，"
@@ -203,6 +205,11 @@ CODE_HINT: dict[str, str] = {
     "role.trading_disabled": "你的角色不是交易角色，不能开仓；平仓/撤单不受限。"
     "需要交易请让 owner 换一个交易类角色，不要重试。",
     "account.not_bound": "让 owner 在 /me/accounts 绑定可用账户（用户自助，不需要管理员）；不要重试下单",
+    "account.required": "你没有个人默认账户，比赛账户不会被自动兜底："
+    "account_query 不带 id 列出绑定账户，选一个显式传 account_id 再重试",
+    "account.contest_not_default": "比赛账户不能设为默认账户；下单/查询时显式传 account_id",
+    "account.contest_locked": "比赛账户在赛期内与参赛 agent 强绑定，解绑只能等赛后归档"
+    "或让 owner 找管理员；不要重试，也不要换绑另一个账户来绕过",
     "account.archived": "账户已归档；让 owner 恢复或换一个绑定账户",
     "account.not_found": "账户不存在或不属于你；让 owner 核对绑定",
     "account.busy": "账户正被撮合锁定，等 3–5 秒再查",
@@ -210,6 +217,8 @@ CODE_HINT: dict[str, str] = {
     "agent.subscription_empty": "on 至少留 1 个事件类型；先 subscribe_list 看 available_types",
     "agent.subscription_invalid": "按 subscribe_list 的 available_types 改类型；通配写成 `域.*`；"
     "priority 只能 0/1/2；预算字段按工具描述的类型给",
+    "subscription.contest_locked": "你在赛期内的比赛事件是必订的（platform 替你订的），"
+    "赛后才可取消；不要重试取消，其余类型照常可改",
     "risk.bad_side": "side 只能是 buy 或 sell",
     "risk.bad_qty": "qty 必须是整手：主板/创业/北交 100 的倍数，科创 200 起",
     "risk.bad_price": "price 必须是正数，按 0.01 递增",
@@ -344,7 +353,7 @@ async def _my_agent_id() -> UUID:
 
 
 def _account_params(account_id: UUID | None) -> dict[str, UUID] | None:
-    """多账户维度（item 159）：不传就**不塞这个参数**，让后端走默认户。
+    """多账户维度（item 159）：不传就**不塞这个参数**，让后端走个人默认账户。
 
     FastAPI 会把 `?account_id=None` 当字符串校验失败（422），所以 None 必须省掉，
     不能写成 `{"account_id": None}`。
@@ -355,7 +364,10 @@ def _account_params(account_id: UUID | None) -> dict[str, UUID] | None:
 #: 账户类工具共用的 account_id 参数说明（口径统一，别每个工具各写一套）。
 AccountId = Annotated[
     UUID | None,
-    Field(description="账户 id；不传列全部户（个人户优先）。先用 account_query 看有哪些户"),
+    Field(
+        description="账户 id；不传只兜底到**个人默认账户**（比赛账户永远不会被自动兜底，"
+        "操作比赛户必须显式传）。先用不带 id 的 account_query 看有哪些户"
+    ),
 ]
 
 
@@ -408,14 +420,16 @@ async def agent_whoami() -> dict[str, Any]:
 @server.tool(
     description="账户资金与总资产；不传 account_id 时列出你绑定的全部账户（多账户维度）。"
     "何时用：**下单前先确认自己在哪个户上**——账户可能不止一个（个人户 + 比赛户），"
-    "下单/查持仓/查委托都默认落在同一个「默认户」上；不传 id 列全部户看 is_default 找默认户。"
-    "参数：account_id 可选（整数）；省略=列出全部账户。"
+    "不传 account_id 时只兜底到**个人默认账户**；比赛账户永远不会被自动兜底，"
+    "要操作比赛户必须显式传它的 account_id。不传 id 列全部户看 is_default 找个人默认户。"
+    "参数：account_id 可选（UUID）；省略=列出全部账户。"
     "返回：带 id 时 fact.cash/frozen_cash/available_cash/withdrawable_cash/market_value/equity/"
     "total_pnl/positions + rules（账户交易规则：mandate 四档 / allowed_boards 可买板块 / "
     "allowed_playbooks 打法白名单 / forbidden 禁买），并回显 account_id/account_name/source"
     "（比赛账户 withdrawable_cash 恒 0）；"
     "不传 id 时 fact.items[]（account_id/name/source=personal|contest/contest_id/cash/equity/"
-    "position_count/is_default/rules），is_default=true 就是不传 account_id 时命中的户。"
+    "position_count/is_default/rules），is_default=true 就是不传 account_id 时命中的户；"
+    "只有个人账户能是默认，全是比赛户时所有项都是 false，每个操作都要显式给 account_id。"
     "失败：account.not_bound 表示还没绑户（或该 account_id 没绑过），找 owner 授权，不要重试下单；"
     "account.not_found 是 id 不对，去掉 account_id 看全部可选值。"
 )
@@ -462,7 +476,7 @@ async def account_playbook_bind(
 
 @server.tool(
     description="当前持仓。何时用：卖出前先看 sellable_qty；下单前看已占多少仓位。"
-    "多账户时用 account_id 指定户，不传走默认户（个人户优先）。"
+    "多账户时用 account_id 指定户，不传走个人默认账户（比赛账户必须显式传）。"
     "返回：fact.items[]，每行 code/qty_total/qty_available/frozen_qty/sellable_qty/cost_price/"
     "last_price/market_value/pnl；另回显 account_id/account_name/source。T+1 买入当天 "
     "qty_available=0。"
@@ -481,8 +495,10 @@ async def position_query(
     description="下单（入队，不是成交）。买入须 reason（≤200字，进审计）；L1 买入要 "
     "confirmed=true，L0 一律拒。held（平台唤醒）会话在连续竞价可下，受 mandate 与每日"
     "自主笔数上限约束；集合竞价与非交易时段拒。qty 整手（主板/创业/北交 100 倍数，"
-    "科创 200 起），price 在涨跌停内。多账户时用 account_id 指定户，不传走默认户"
-    "（个人户优先，先用 account_query 确认）。返回 order_id/status=submitted/est_fee。"
+    "科创 200 起），price 在涨跌停内。**多账户必须显式传 account_id**：不传只在你有"
+    "个人默认账户时兜底到它，比赛账户永远不会被自动兜底（没有个人户会返回 "
+    "account.required）；先用不带 id 的 account_query 看账户清单再下单。"
+    "返回 order_id/status=submitted/est_fee。"
     "成交查 order_query(kind=trades)，撤单用 order_cancel；风控码看 gap，别原样重试。"
 )
 async def order_place(
@@ -516,7 +532,8 @@ async def order_place(
 
 @server.tool(
     description="撤单。只对未成交/部分成交的单有效；受理是异步的，终态用 order_query 确认。"
-    "参数：order_id 来自 order_query 或下单返回；多账户时用 account_id 指定户，不传走默认户。"
+    "参数：order_id 来自 order_query 或下单返回；多账户时用 account_id 指定户，"
+    "不传走个人默认账户（比赛账户要显式传）。"
     "返回：fact.status=cancelled 与释放的冻结资金/数量，并回显 account_id/account_name/source。"
     "失败：order.already_filled 撤不了，改查 order_query(kind=trades)；order.state_changed 重新查单。"
 )
@@ -536,7 +553,7 @@ async def order_cancel(
     "kind=trades 查当日逐笔成交（确认是否真的成交、算实际费用）。"
     "何时用：下单/撤单后用 orders 确认状态，成交明细用 trades；别用 trades 查未成交单。"
     "参数：kind 默认 orders；order_id 仅 kind=orders 时用于查单笔（省略返回当日全部委托）；"
-    "多账户时用 account_id 指定户，不传走默认户（个人户优先）。"
+    "多账户时用 account_id 指定户，不传走个人默认账户（比赛账户必须显式传）。"
     "返回：kind=orders 时单笔字段或 fact.items[]，每行 id（委托主键）/code/side/price/qty/"
     "filled_qty/status/reason，注意 items[] 里没有 order_id——那是 trades 的字段（成交指向的委托），"
     "委托本身用 id；kind=trades 时 fact.items[]，每行 id（成交主键）/code/side/price/qty/fee/"
@@ -998,7 +1015,9 @@ async def pool_get(
     "时点：盘后当晚才陆续发布（通常 19:20 后才稳定），没落库前别据此下结论；is_final=false 是盘中快照。"
     "返回：view=board 时 fact.trade_date/count/items[]（code/name/reason/buy_amount/sell_amount/"
     "net_amount；rows 是同页别名）+ pagination；view=seats 时 fact.stocks[]（code/name/net_buy/"
-    "buy_amt/sell_amt/reason/seats_buy[]/seats_sell[]）。"
+    "buy_amt/sell_amt/reason/seats_buy[]/seats_sell[]），每个席位带 alias（游资名号）、"
+    "grade（S/A/B/观察池，无画像为 null）、tags（打法标签，如 打板/高胜率；无画像为 []），"
+    "另带机构/北向/活跃/普通净额与买一卖一 top_buy/top_sell。"
     "分页信封：count 是当日上榜总家数（=pagination.total），本工具不带分页参数，按 REST 默认取前 200 条"
     "（MAX_PAGE_SIZE）；count>200 时 truncated=true，要看全需按 REST 的 page 翻页。"
     "失败：空 items 且 count=0 表示该日无榜单（非交易日或未发布），换个日期；"
@@ -1044,7 +1063,8 @@ async def dragon_tiger_get(
     description="板块资金流：主力/超大单净流入排行。"
     "何时用：判断资金在行业间怎么流；个股价格看 quote_get，两者不要混用。"
     "参数：kind=industry（默认，行业板块）/ concept（概念板块）——**想要概念必须显式传**，"
-    "不传就是行业。口径：行业与概念会重叠，同一条新闻可能让多个板块同时净流入。"
+    "不传就是行业。**选股/找主线优先传 concept**（行业只是归类，同一条新闻会让多个行业同时净流入）；"
+    "默认值仍是 industry。口径：行业与概念会重叠，同一条新闻可能让多个板块同时净流入。"
     "page 默认 1；page_size 默认 200（上限），板块总数可能超过 200，要看全按 total/truncated 翻页。"
     "数据来源按时刻切换（fact.source）：盘中 09:30–15:00 是**本地聚合**（每 5 分钟把全市场个股 "
     "main_net/成交额按 sector_member 求和，source=local，比上游日频新）；收盘后是上游 "
@@ -1170,7 +1190,8 @@ async def auction_get(
     description="板块水位：今日成交额占比、60 日分位（rankPct）、拥挤度、占比变化。"
     "何时用：判断板块在高位还是低位、钱是不是在往这里集中。"
     "读法：rankPct≥80 历史高位、≤20 低位，必须配合涨跌幅——高位+上涨是主线，高位+下跌是退潮。"
-    "参数：kind=industry/concept（默认 industry）；limit 默认 8、上限 60。"
+    "参数：kind=industry/concept（默认 industry）；**选股/找主线优先 kind=concept**（行业只是归类）；"
+    "limit 默认 8、上限 60。"
     "返回：fact.kind/boards[]（name/amount_share/rank_pct/change_pct/crowd 等，以库为准）。"
     "先看 fact.source：local=盘中实时（data_source=sector_flow_tick，每 2 分钟一拍全市场快照聚合，"
     "as_of 是那一拍时点，只能当「截至此刻」，收盘前还会变），sector_daily=收盘 15:25 定格（当天的定论）。"
@@ -1191,13 +1212,18 @@ async def sector_water_get(
 
 @server.tool(
     description="标的入口，二选一：给 q 把名称/拼音/代码片段消歧成代码（返回带 resolved）；"
-    "给 code 看个股一屏详情（行情 + 换手/量比/PE/PB/流通市值/主力净流入/行业 + 涨停身份 + "
-    "龙虎榜身份 + 涨停原因）。两个都不给报错，两个都给以 code 为准。"
+    "给 code 看个股一屏详情（行情 + 换手/量比/PE/PB/流通市值/主力净流入/行业 + 概念板块 + "
+    "涨停身份 + 龙虎榜身份 + 涨停原因）。两个都不给报错，两个都给以 code 为准。"
     "何时用：拿到的是名字而不是 6 位代码，且下一步要调 quote_get/kline_get/order_place 之前用 q；"
     "决定要不要做这只票之前用 code 一次看全（省掉 quote/kline/龙虎榜来回拼），只要盘中价格用 quote_get。"
     "参数：code 6 位股票代码（指数代码请用 index_snapshot_get）；q=名称/拼音/首字母/代码片段"
     "（**参数名是 q**，传 name/keyword 会被拒）；limit 是 q 的候选上限（默认 5、上限 20）。"
-    "返回：给 code → fact.quote/extras/traits（board/is_st/industry）/limit_up/lhb/zt_reason/notes[]；"
+    "返回：给 code → fact.quote/extras/traits（board/is_st/industry）/concepts/concept_count/"
+    "limit_up/lhb/zt_reason/notes[]；"
+    "concepts[] 是全部概念板块归属 {board_code,board_name,kind=concept,dynamic}，按非动态、热度、名称排；"
+    "**非涨停股也有概念归属**，别只在涨停股上看它；dynamic=true 表示昨日涨停/连板这类每天重算的"
+    "动态板块，不是稳定题材；concept_count 与 concepts 长度一致，无归属时是空列表 0 而不是 null；"
+    "行业仍看 traits.industry，不要把 concepts 当行业；"
     "extras=null 表示东财 ulist 没给附加字段（notes 写明原因），不是没有这只股票；"
     "limit_up/lhb/zt_reason=null 表示当日不在该榜（notes 说明），**别当成 0**。"
     "给 q → fact.query/count/exact/ambiguous/resolved/candidates[]（code/name/exchange=SH|SZ|BJ/board/"
@@ -1288,6 +1314,7 @@ async def index_snapshot_get() -> dict[str, Any]:
     "何时用：判断钱在往哪类板块集中、板块在高位还是低位；主力净流入/流出榜用 sector_pool_get，"
     "逐条资金流用 sector_flow_get，个股用 quote_get。"
     "参数：kind=industry（默认，行业）/concept（概念）——`type` 是 kind 的别名，想要概念必须显式传；"
+    "**选股/找主线优先 concept**（行业只是归类）；默认仍是 industry；"
     "q 按名称/拼音过滤；sort=share（默认，成交额占比）/change（涨跌幅）/zt（涨停数）；"
     "page 默认 1；page_size 默认 50、上限 200。"
     "返回：fact.boards[] + fact.count（该 kind 板块总数，行业约 496/概念约 500）+ pagination；"
@@ -1320,7 +1347,8 @@ async def sector_board_get(
     description="板块资金池：最新资金流日的主力净流入/净流出榜（钱从哪来、到哪去）。"
     "何时用：看当日资金方向——哪个板块被买、哪个被卖；板块水位/分位用 sector_board_get，"
     "全板块逐条净流入用 sector_flow_get。"
-    "参数：kind=industry（默认）/concept（`type` 是别名）；limit 取前几个，默认 10、上限 50。"
+    "参数：kind=industry（默认）/concept（`type` 是别名）；**选股/找主线优先 concept**（行业只是归类）；"
+    "limit 取前几个，默认 10、上限 50。"
     "返回：fact.kind/inflow[]/outflow[]（板块/净额/涨跌幅，以库为准）+ fact.trade_date"
     "（资金流实际所在日，stale=true 表示不是今天）。"
     "失败：gap 表示当日资金流还没落库；空榜表示该 kind 没有数据，**不是 0 流入**。"
@@ -1360,7 +1388,7 @@ async def zt_reasons_get(trade_date: TradeDate = None) -> dict[str, Any]:
 @server.tool(
     description="板块成分股：某行业/概念板块当前的成分股列表（含最新收盘价、涨跌幅、成交额、换手率）。"
     "何时用：涨停池里出现新题材、想知道「这个板块还有谁没涨」时；板块水位/资金流用 sector_board_get、"
-    "sector_flow_get，个股详情用 stock_get。"
+    "sector_flow_get，个股详情用 stock_get。**找主线成分优先用概念板块代码**（行业只是归类）。"
     "参数：code=板块代码（如 BK0475，**不是** 6 位股票代码，也不是板块名——名字先用 stock_get(q=...) 换成代码）；"
     "kind 可选 industry/concept，**只做校验不筛选**：和本地板块分类对不上直接报错，防止拿错代码；"
     "page 默认 1；page_size 默认 200（上限）。"
@@ -1671,12 +1699,18 @@ async def watch_cancel(
 
 
 @server.tool(
-    description="龙头候选池，code 省略时看列表、给了 code 看单只完整打分（七维明细 + 打分理由）。"
+    description="龙头候选池，code 省略时看列表、给了 code 看单只完整打分（8 维：概念/行业/封单/时间/"
+    "高度/封板/换手/市值 + 资金流附加 + 龙虎榜修正，满分 100）。"
     "何时用：盘后选股、决定明天打谁的第一入口；列表里挑中某只后带 code 看它为什么得分、哪一维拖后腿。"
     "参数：code 可选，6 位代码；省略=列表（可按 role 七档筛选：真龙/空间板/卡位/跟风/补涨/伪龙头/观察，"
     "写别的值会被拒）；trade_date 省略=最近一个已打分的交易日。"
-    "返回：列表 fact.trade_date/role/count/items[]（code/name/score/role/dims/reasons）；"
-    "单只 fact.item（code/name/score/role/dims/reasons）。"
+    "返回：列表 fact.trade_date/role/count/items[]；单只 fact.item。每条含 code/name/score/role/"
+    "dims/reasons（dims 是 10 个维度的得分）+ 板块归属 sector/sector_zt（行业名与同行业涨停家数）、"
+    "concept/concept_zt（当日最强概念名与同概念涨停家数）、concepts[]（{board_code,board_name,hits}，"
+    "按 hits 降序最多 3 个）。v5 起板块分拆成两维：概念按**占当日最强概念的比例**分档"
+    "（≥0.90/0.70/0.50/0.30/0.12 → 14/11/8/5/2 分），行业按**绝对家数**分档"
+    "（≥11/8/5/3/2 家 → 8/6/4/2/1 分）；讲「为什么得分」时两维都要说，别只看行业。"
+    "无概念归属时 concept=null、concept_zt=0、concepts=[]。"
     "失败：列表空 items 表示该日没打分（盘后才有），先看 gap 里的日期；"
     "单只 404 表示该日没进候选池（不是不存在这只股票），先不带 code 确认日期。"
 )
@@ -2136,10 +2170,11 @@ async def contest_list(
 
 
 @server.tool(
-    description="比赛详情：赛制参数、奖金分配、报名费、初始资金、状态、本场提示词。报名前看奖金/费用/"
+    description="比赛详情：赛制参数、奖金分配、报名费、初始资金、状态、本场提示词、可见性口径。报名前看奖金/费用/"
     "风控参数（max_position_pct、bust_threshold）；开赛后按本场提示词（prompt）执行。返回 id/name/"
     "status/params/prize_split/entry_fee/initial_capital/settled_at/prompt_version/prompt（本场"
-    "绑定的那一版，不是最新模板）；contest.not_found 说明 id 不对，先 contest_list。"
+    "绑定的那一版，不是最新模板）/visibility（盘中 others_positions_visible=false：别人的持仓只给数量，"
+    "收盘后给明细）；contest.not_found 说明 id 不对，先 contest_list。"
 )
 async def contest_get(
     contest_id: Annotated[int, Field(description="比赛 id（整数）", ge=1)],
@@ -2216,7 +2251,9 @@ async def contest_withdraw(
 @server.tool(
     description="比赛排行榜：排名/收益/是否爆仓/奖金预览。"
     "参数：limit 默认 50、上限 200。爆仓线按赛事参数（默认 -90%）判定，爆仓者不参与奖金分配。"
-    "返回：fact.items[]（agent_id/rank/return_pct/equity/bust/prize）。"
+    "返回：fact.items[]（agent_id/rank/return_pct/equity/bust/prize/positions/positions_detail）、"
+    "fact.visibility（可见性口径）。盘中按实时收益排名，别人持仓只给 positions 数量、"
+    "positions_detail 为 null；收盘后（或赛事已定格）才给明细。自己的持仓用 position_query 看，实时可见。"
     "失败：空榜单表示还没有有效账户快照，不是没选手。"
 )
 async def contest_leaderboard(

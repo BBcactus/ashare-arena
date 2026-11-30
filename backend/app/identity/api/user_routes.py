@@ -38,6 +38,9 @@ from app.agent.infrastructure.feed_repository import (
 from app.agent.infrastructure.history_repository import SqlAgentHistoryRepository
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.agent.infrastructure.web_gate import is_web_allowed
+from app.competition.application.agent_exit import ReleaseContestAccountsOnAgentExit
+from app.competition.infrastructure.adapters import TradingAccountAdapter
+from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, UserDep, require_owner
 from app.identity.application.agents import (
@@ -966,14 +969,21 @@ async def my_agent_delete_preview(user: UserDep, agent_id: UUID):
 
 
 @router.delete("/my/agents/{agent_id}")
-async def delete_my_agent(user: UserDep, agent_id: UUID):
+async def delete_my_agent(user: UserDep, request: Request, agent_id: UUID):
     """删除：**没有历史就硬删**（名字可再用），**有历史就软删**（`deleted_at` + 停用）。
 
     两条路都吊销凭据、清运行时行、发 `agent.deleted`（本地 listener 收到后清目录）；
     软删保留行为记录与审计，硬删不碰 `audit_log` / `event`。
+
+    先收口比赛账户（item 378）：delete 不可逆，先按既有归档路径把该 agent 还活着的
+    报名退掉、账户归档、本金回池，再删——反过来的话中途失败会留下没人能操作的比赛账户。
     """
     async with session_scope() as session:
         await _owned_agent(session, user, agent_id)
+        contest_exit = await ReleaseContestAccountsOnAgentExit(
+            SqlContestRepository(session),
+            TradingAccountAdapter(settings, request.app.state.trading.market),
+        ).execute(agent_id=agent_id)
         result = await DeleteAgent(
             SqlIdentityRepository(session), SqlAgentPurge(session)
         ).execute(agent_id=agent_id)
@@ -986,7 +996,11 @@ async def delete_my_agent(user: UserDep, agent_id: UUID):
                 subject_type="agent",
                 subject_id=str(agent_id),
                 result="success",
-                detail={"name": result.agent.name, "mode": result.mode},
+                detail={
+                    "name": result.agent.name,
+                    "mode": result.mode,
+                    "contest_exit": contest_exit,
+                },
             ),
         )
         await session.commit()

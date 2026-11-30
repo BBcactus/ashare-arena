@@ -3,6 +3,7 @@ import { EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
+import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,11 +28,22 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  getAdminContestPrompt,
+  listAdminContestPromptPresets,
+  updateAdminContestPrompt,
+  type AdminContestPromptPreset,
+} from "@/lib/admin-contest-api";
+import {
+  recommendedPromptPresetKey,
+  withOptionalPromptText,
+} from "@/lib/admin-contest-prompts";
 import { beijingToday } from "@/lib/time";
 import {
   approveAdminEntry,
   cancelAdminContest,
   createAdminContest,
+  getAdminContestAccountRuleOptions,
   listAdminContestEntries,
   listAdminContests,
   rejectAdminEntry,
@@ -48,6 +60,13 @@ import type {
   ContestStatus,
 } from "@/lib/competition-types";
 import type { ContestParams } from "@/lib/competition-types";
+import {
+  boardSelectionIncludes,
+  CONTEST_BOARD_OPTIONS,
+  toggleAllContestBoards,
+  toggleContestBoard,
+  type ContestAllowedBoards,
+} from "@/lib/contest-board-rules";
 import { formatAmount } from "@/lib/format";
 import { CONTEST_STATUS_LABEL, ENTRY_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { formatBeijingTime } from "@/lib/time";
@@ -63,6 +82,7 @@ interface ParamDraft {
   trades: string;
   bust: string;
   forbidden: string;
+  allowedBoards: ContestAllowedBoards;
 }
 
 const DEFAULT_PARAMS_DRAFT: ParamDraft = {
@@ -72,30 +92,47 @@ const DEFAULT_PARAMS_DRAFT: ParamDraft = {
   trades: "5",
   bust: "-90",
   forbidden: "ST, 次新",
+  allowedBoards: "all",
 };
 
 function draftFromParams(params: ContestParams): ParamDraft {
+  const rules = params.account_rules;
+  const mandate = rules?.mandate;
+  const rawAllowedBoards = rules?.allowed_boards ?? params.allow_boards ?? "all";
+  const allowedBoards =
+    rawAllowedBoards === "all" ||
+    (Array.isArray(rawAllowedBoards) &&
+      CONTEST_BOARD_OPTIONS.every(({ value }) => rawAllowedBoards.includes(value)))
+      ? "all"
+      : rawAllowedBoards;
   return {
-    position: String((params.max_position_pct ?? 0.2) * 100),
-    gross: String((params.max_gross_pct ?? 1) * 100),
-    loss: String((params.max_daily_loss_pct ?? 0.05) * 100),
-    trades: String(params.max_trades_per_day ?? 5),
+    position: String((mandate?.max_position_pct ?? params.max_position_pct ?? 0.2) * 100),
+    gross: String((mandate?.max_gross_pct ?? params.max_gross_pct ?? 1) * 100),
+    loss: String((mandate?.max_daily_loss_pct ?? params.max_daily_loss_pct ?? 0.05) * 100),
+    trades: String(mandate?.max_trades_per_day ?? params.max_trades_per_day ?? 5),
     bust: String((params.bust_threshold ?? -0.9) * 100),
-    forbidden: (params.forbidden ?? []).join(", "),
+    forbidden: (rules?.forbidden ?? params.forbidden ?? []).join(", "),
+    allowedBoards,
   };
 }
 
 function payloadFromDraft(draft: ParamDraft): ContestParams {
   return {
-    max_position_pct: Number(draft.position) / 100,
-    max_gross_pct: Number(draft.gross) / 100,
-    max_daily_loss_pct: Number(draft.loss) / 100,
-    max_trades_per_day: Number(draft.trades),
     bust_threshold: Number(draft.bust) / 100,
-    forbidden: draft.forbidden
-      .split(/[,，\s]+/)
-      .map((item) => item.trim())
-      .filter(Boolean),
+    account_rules: {
+      mandate: {
+        max_position_pct: Number(draft.position) / 100,
+        max_gross_pct: Number(draft.gross) / 100,
+        max_daily_loss_pct: Number(draft.loss) / 100,
+        max_trades_per_day: Number(draft.trades),
+      },
+      allowed_boards: draft.allowedBoards,
+      allowed_playbooks: [],
+      forbidden: draft.forbidden
+        .split(/[,，\s]+/)
+        .map((item) => item.trim())
+        .filter(Boolean),
+    },
   };
 }
 
@@ -106,6 +143,14 @@ function ParamFields({
   value: ParamDraft;
   onChange: (next: ParamDraft) => void;
 }) {
+  const optionsQuery = useQuery({
+    queryKey: ["admin", "contest-account-rule-options"],
+    queryFn: getAdminContestAccountRuleOptions,
+    staleTime: 5 * 60_000,
+  });
+  const boardOptions = optionsQuery.data?.boards?.length
+    ? optionsQuery.data.boards
+    : CONTEST_BOARD_OPTIONS;
   const set = (key: keyof ParamDraft) => (event: React.ChangeEvent<HTMLInputElement>) =>
     onChange({ ...value, [key]: event.target.value });
   return (
@@ -136,11 +181,51 @@ function ParamFields({
           <Input id="param-forbidden" value={value.forbidden} onChange={set("forbidden")} />
         </div>
       </div>
+      <section className="space-y-2" aria-labelledby="param-allowed-boards-label">
+        <Label id="param-allowed-boards-label">可交易板块</Label>
+        {optionsQuery.isPending ? (
+          <Skeleton className="h-8 w-full" />
+        ) : optionsQuery.isError ? (
+          <p className="text-xs text-destructive">板块选项加载失败，可先使用默认全部板块</p>
+        ) : boardOptions.length === 0 ? (
+          <EmptyState message="暂无可交易板块选项" />
+        ) : (
+          <div className="flex flex-wrap gap-1.5" role="group" aria-label="可交易板块">
+            <Button
+              type="button"
+              size="sm"
+              variant={value.allowedBoards === "all" ? "default" : "outline"}
+              aria-pressed={value.allowedBoards === "all"}
+              onClick={() => onChange({ ...value, allowedBoards: toggleAllContestBoards(value.allowedBoards) })}
+            >
+              {value.allowedBoards === "all" ? "✓ " : ""}全部
+            </Button>
+            {boardOptions.map(({ value: board, label }) => {
+              const active = boardSelectionIncludes(value.allowedBoards, board);
+              return (
+                <Button
+                  key={board}
+                  type="button"
+                  size="sm"
+                  variant={active ? "default" : "outline"}
+                  aria-pressed={active}
+                  aria-label={`可交易板块：${label}`}
+                  onClick={() => onChange({ ...value, allowedBoards: toggleContestBoard(value.allowedBoards, board, boardOptions) })}
+                >
+                  {active ? "✓ " : ""}{label}
+                </Button>
+              );
+            })}
+          </div>
+        )}
+        <p className="text-xs text-muted-foreground">全部表示不限制；取消全部后可单独选择允许买入的板块。</p>
+      </section>
     </div>
   );
 }
 
 const DURATION_OPTIONS: { value: ContestDuration; label: string }[] = [
+  { value: "week_7", label: "7 天" },
   { value: "sprint_30", label: "30 天" },
   { value: "season_90", label: "90 天" },
   { value: "half_180", label: "180 天" },
@@ -192,10 +277,17 @@ function CreateContestDialog({ onCreated }: { onCreated: () => void }) {
   const [fee, setFee] = useState("0");
   const [eligibility, setEligibility] = useState<ContestEligibility>("open");
   const [params, setParams] = useState<ParamDraft>(DEFAULT_PARAMS_DRAFT);
+  const [promptText, setPromptText] = useState("");
+  const [selectedPromptPresetKey, setSelectedPromptPresetKey] = useState<string | null>(null);
+  const presets = useQuery({
+    queryKey: ["admin", "contest-prompt-presets"],
+    queryFn: listAdminContestPromptPresets,
+    staleTime: 5 * 60_000,
+  });
   const mutation = useMutation({ mutationFn: createAdminContest });
 
   const submit = () => {
-    const input: AdminContestInput = {
+    const baseInput: AdminContestInput = {
       name: name.trim(),
       start_date: startDate,
       duration,
@@ -204,12 +296,16 @@ function CreateContestDialog({ onCreated }: { onCreated: () => void }) {
       eligibility,
       params: payloadFromDraft(params),
     };
+    const input = withOptionalPromptText(baseInput, promptText);
     mutation.mutate(input, {
       onSuccess: () => {
         setName("");
+        setPromptText("");
+        setSelectedPromptPresetKey(null);
         setOpen(false);
         onCreated();
       },
+      onError: (error) => toast.error(error.message),
     });
   };
 
@@ -221,7 +317,7 @@ function CreateContestDialog({ onCreated }: { onCreated: () => void }) {
           新建赛事
         </Button>
       </DialogTrigger>
-      <DialogContent>
+      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>新建赛事</DialogTitle>
         </DialogHeader>
@@ -272,6 +368,27 @@ function CreateContestDialog({ onCreated }: { onCreated: () => void }) {
             <ParamFields value={params} onChange={setParams} />
           </div>
           <div className="space-y-1.5">
+            <Label htmlFor="contest-prompt">比赛提示词</Label>
+            <PromptPresetButtons
+              presets={presets.data ?? []}
+              loading={presets.isLoading}
+              activeKey={selectedPromptPresetKey ?? recommendedPromptPresetKey(duration)}
+              onApply={(preset) => {
+                setPromptText(preset.text);
+                setSelectedPromptPresetKey(preset.key);
+                toast.success(`已套用 ${preset.name} 模板，可继续修改`);
+              }}
+            />
+            <Textarea
+              id="contest-prompt"
+              rows={10}
+              value={promptText}
+              onChange={(event) => setPromptText(event.target.value)}
+              placeholder="留空时由系统根据赛制条件生成提示词"
+              className="max-h-64 resize-y overflow-y-auto font-mono text-xs"
+            />
+          </div>
+          <div className="space-y-1.5">
             <Label htmlFor="contest-fee">报名费</Label>
             <Input
               id="contest-fee"
@@ -307,6 +424,126 @@ function CreateContestDialog({ onCreated }: { onCreated: () => void }) {
   );
 }
 
+function PromptPresetButtons({
+  presets,
+  loading,
+  activeKey,
+  onApply,
+}: {
+  presets: AdminContestPromptPreset[];
+  loading: boolean;
+  activeKey?: string;
+  onApply: (preset: AdminContestPromptPreset) => void;
+}) {
+  if (loading) return <Skeleton className="h-8 w-full" />;
+  return (
+    <div className="flex flex-wrap gap-1.5" aria-label="提示词模板">
+      {presets.map((preset) => (
+        <Button
+          key={preset.key}
+          type="button"
+          size="sm"
+          variant={preset.key === activeKey ? "secondary" : "outline"}
+          className="h-8"
+          aria-pressed={preset.key === activeKey}
+          onClick={() => onApply(preset)}
+        >
+          {preset.name}
+        </Button>
+      ))}
+    </div>
+  );
+}
+
+function ContestPromptCard({ contestId }: { contestId: number }) {
+  const queryClient = useQueryClient();
+  const prompt = useQuery({
+    queryKey: ["admin", "contest-prompt", contestId],
+    queryFn: () => getAdminContestPrompt(contestId),
+  });
+  const presets = useQuery({
+    queryKey: ["admin", "contest-prompt-presets"],
+    queryFn: listAdminContestPromptPresets,
+    staleTime: 5 * 60_000,
+  });
+  const [text, setText] = useState<string | null>(null);
+  const [selectedPresetKey, setSelectedPresetKey] = useState<string | null>(null);
+  const currentText = text ?? prompt.data?.prompt_text ?? "";
+  const save = useMutation({
+    mutationFn: () => updateAdminContestPrompt(contestId, currentText),
+    onSuccess: () => {
+      setText(null);
+      void queryClient.invalidateQueries({ queryKey: ["admin", "contest-prompt", contestId] });
+      toast.success("比赛提示词已保存");
+    },
+    onError: (error) => toast.error(error.message),
+  });
+
+  return (
+    <Card>
+      <CardHeaderRow>
+        <CardTitle className="text-base">比赛提示词</CardTitle>
+        {prompt.data?.prompt_version != null ? (
+          <Badge variant="outline">v{prompt.data.prompt_version}</Badge>
+        ) : null}
+      </CardHeaderRow>
+      <CardContent className="space-y-3">
+        {prompt.isLoading ? (
+          <div className="space-y-2">
+            <Skeleton className="h-8 w-full" />
+            <Skeleton className="h-40 w-full" />
+          </div>
+        ) : prompt.isError ? (
+          <p className="text-sm text-destructive">{prompt.error.message}</p>
+        ) : (
+          <>
+            {!prompt.data?.editable ? (
+              <p className="text-xs text-muted-foreground">已开赛不可修改</p>
+            ) : (
+              <PromptPresetButtons
+                presets={presets.data ?? []}
+                loading={presets.isLoading}
+                activeKey={selectedPresetKey ?? undefined}
+                onApply={(preset) => {
+                  setText(preset.text);
+                  setSelectedPresetKey(preset.key);
+                  toast.success(`已套用 ${preset.name} 模板，可继续修改`);
+                }}
+              />
+            )}
+            {currentText.trim() ? (
+              <Textarea
+                value={currentText}
+                onChange={(event) => setText(event.target.value)}
+                readOnly={!prompt.data?.editable}
+                rows={10}
+                className="max-h-96 resize-y overflow-y-auto font-mono text-xs"
+                aria-label="比赛提示词内容"
+              />
+            ) : (
+              <p className="rounded-md border border-dashed p-4 text-sm text-muted-foreground">尚未生成</p>
+            )}
+            {prompt.data?.editable ? (
+              <div className="flex justify-end">
+                <Button
+                  disabled={
+                    save.isPending ||
+                    !currentText.trim() ||
+                    currentText === (prompt.data.prompt_text ?? "")
+                  }
+                  onClick={() => save.mutate()}
+                >
+                  {save.isPending ? "保存中…" : "保存提示词"}
+                </Button>
+              </div>
+            ) : null}
+          </>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 function EditContestDialog({ contest }: { contest: Contest }) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState(contest.name);
@@ -327,6 +564,7 @@ function EditContestDialog({ contest }: { contest: Contest }) {
       void qc.invalidateQueries({ queryKey: ["admin", "contests"] });
       setOpen(false);
     },
+    onError: (error) => toast.error(error.message),
   });
 
   return (
@@ -689,6 +927,7 @@ export function AdminContestsPage() {
                 </CardContent>
               </Card>
 
+              <ContestPromptCard contestId={selected.id} />
               <EntriesCard contestId={selected.id} />
             </div>
           ) : null}

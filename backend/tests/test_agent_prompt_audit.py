@@ -151,6 +151,37 @@ CASES = {
         {"event_delta": EventDelta(2, 2, True)},
         {},
     ),
+    #: item 368：workspace 里确实有工具描述目录与比赛清单时的形状 —— tools 段只留
+    #: 工具名、competition 段只留一行表格。描述正文与 prompt_text 出现在 golden 里
+    #: 就算回归（它们只该出现在 skill reference / `contest_get` 的按需查询里）。
+    "contest_slim_layers": (
+        _ctx(
+            registered_tools={
+                "quote_get": "取某只股票实时行情与五档盘口。",
+                "order_place": "按限价下单（下单=入队，非成交）。",
+            },
+            contests=[
+                {
+                    "contest_id": 3,
+                    "name": "十一月赛",
+                    "status": "running",
+                    "account_id": 41,
+                    "account_name": "A3",
+                    "account_ok": True,
+                    "gap": "",
+                    "entry_fee": 0.0,
+                    "initial_capital": 1_000_000.0,
+                    "start_date": "2026-11-01",
+                    "end_date": "2026-11-30",
+                    "prompt_version": 2,
+                    "prompt_text": "# 十一月赛规则\n\n## 交易限制\n- 单票不超过 20%\n",
+                    "rules_line": "单票 ≤ 20%、总仓 ≤ 60%、日亏 ≤ 3%、每日 ≤ 5 笔、板块 主板、禁买 无",
+                }
+            ],
+        ),
+        {"event_delta": EventDelta(0, 0, False)},
+        {},
+    ),
 }
 
 

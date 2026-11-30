@@ -365,7 +365,11 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 | `float_cap` | `float_cap` | **`string \| number \| null`** | 元 |
 | `turnover` | `turnover` | **`string \| number \| null`** | 换手率，**ratio**，与 `zt_pool.turnover_pct` 同口径同单位（见 §5.1.1）。同样由 `20261211_candidates_ratio` 回填 |
 | `board_count` | `board_count` | `number` | 连板数（`int`，不是 Decimal） |
-| `sector_zt` | `sector_zt` | `number` | 板块内涨停数 |
+| `sector` | `sector` | `string \| null` | 行业（东财 hybk 口径） |
+| `sector_zt` | `sector_zt` | `number` | **同行业**当日涨停家数 |
+| `concept` | `concept` | `string \| null` | 当日最强概念（v5 起） |
+| `concept_zt` | `concept_zt` | `number` | 该概念的当日涨停家数 |
+| `concepts` | `concepts` | `{board_code;board_name;hits}[] \| null` | 命中概念，按 hits 降序最多 3 个 |
 | `break_count` | `break_count` | `number` | 炸板次数 |
 | `first_seal` | `first_seal` | `string \| null` | **`"HH:mm:ss"`**，不是完整时间戳（`backend/app/analysis/infrastructure/repository.py:169` `row.first_seal.strftime("%H:%M:%S")`） |
 | `uniboard` | `uniboard` | `boolean` | 是否一字板 |
@@ -407,6 +411,8 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 | `eligibility` | `eligibility` | `string` | 自由文本 |
 | `params` | `params` | `Record<string, unknown>` | 全字段可配，见 `docs/contest-config.md` |
 | `settled_at` | `settled_at` | `string \| null` | 结算时刻 |
+| `prompt_version` | `prompt_version` | `number \| null` | 提示词版本：建赛 = 模板版本；后台每存一次编辑 **+1**；`null` = 该字段上线前建的老场次（首次开赛补绑） |
+| `prompt_text` | `prompt`（用户侧 `GET /contests/{id}`）／`prompt_text`（后台 `GET\|PUT /admin/contests/{id}/prompt`） | `string \| null` | 规则全文。**两侧字段名不同**，前端不要混用；后台编辑仅在未开赛时允许（`editable`） |
 
 ### 3.14 notification
 

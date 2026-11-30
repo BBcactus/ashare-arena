@@ -16,13 +16,21 @@ from app.competition.application.contests import (
     CancelContest,
     CreateContest,
     GetContest,
+    GetContestPrompt,
     ListContests,
     ListEntries,
     RejectEntry,
+    SetContestPrompt,
     SettleContest,
     TransitionContest,
     UpdateContest,
 )
+from app.competition.domain.contest_params import (
+    DEFAULT_PARAMS,
+    board_options,
+    contest_account_rules,
+)
+from app.competition.domain.contest_prompt import preset_list
 from app.competition.domain.models import ContestStatus, Duration, Eligibility
 from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAccountAdapter
 from app.competition.infrastructure.sql_repository import SqlContestRepository
@@ -57,6 +65,8 @@ class ContestBody(BaseModel):
     prize_pool: Decimal | None = Field(None, ge=0)
     prize_split: list[float] | None = None
     params: dict | None = None
+    # 自定义提示词（item 358）：传了就落原文、跳过模板渲染；不传维持模板。
+    prompt_text: str | None = None
 
 
 class ContestPatch(BaseModel):
@@ -68,6 +78,13 @@ class ContestPatch(BaseModel):
     initial_capital: Decimal | None = Field(None, gt=0)
     prize_split: list[float] | None = None
     params: dict | None = None
+    prompt_text: str | None = None
+
+
+class PromptBody(BaseModel):
+    """提示词正文。空白的判定在用例层（返回统一 `contest.prompt_empty` 信封）。"""
+
+    prompt_text: str
 
 
 class ReasonBody(BaseModel):
@@ -110,6 +127,7 @@ async def admin_create_contest(body: ContestBody, request: Request, admin: Admin
             prize_pool=body.prize_pool,
             prize_split=body.prize_split,
             params=body.params,
+            prompt_text=body.prompt_text,
         )
         await audit_record(
             session,
@@ -125,6 +143,69 @@ async def admin_create_contest(body: ContestBody, request: Request, admin: Admin
         )
         await session.commit()
     return api_ok(contest)
+
+
+@router.get("/contests/account-rule-options")
+async def admin_contest_account_rule_options(admin: AdminDep):
+    """赛制账户规则的可选值（item 360）：板块枚举 + 默认规则 + 常见禁买标签。
+
+    **注册在 `/contests/{contest_id}` 之前**，否则 "account-rule-options" 会被当成
+    contest_id 解析成 422。板块清单与账户配置同源（`Board` + `MARKET_LABELS`），
+    前端不写死。
+    """
+    return api_ok(
+        {
+            "boards": board_options(),
+            "defaults": contest_account_rules(DEFAULT_PARAMS).to_payload(),
+            "forbidden_presets": list(DEFAULT_PARAMS.get("forbidden") or []),
+        }
+    )
+
+
+@router.get("/contests/prompt-presets")
+async def admin_list_prompt_presets(admin: AdminDep):
+    """按赛期时长的预设模板（1w/1m/1q，顺序固定，无单日赛）。
+
+    必须声明在 `/contests/{contest_id}` 之前：动态段是 int，先匹配到它会 422。
+    """
+    return api_ok(preset_list())
+
+
+@router.get("/contests/{contest_id}/prompt")
+async def admin_get_contest_prompt(contest_id: int, admin: AdminDep):
+    async with session_scope() as session:
+        prompt = await GetContestPrompt(SqlContestRepository(session)).execute(
+            contest_id=contest_id
+        )
+    return api_ok(prompt)
+
+
+@router.put("/contests/{contest_id}/prompt")
+async def admin_set_contest_prompt(
+    contest_id: int, body: PromptBody, admin: AdminWriteDep
+):
+    async with session_scope() as session:
+        prompt = await SetContestPrompt(SqlContestRepository(session)).execute(
+            contest_id=contest_id, prompt_text=body.prompt_text
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.contest.prompt_update",
+                subject_type="contest",
+                subject_id=str(contest_id),
+                result="success",
+                detail={
+                    "prompt_version": prompt["prompt_version"],
+                    "previous_version": prompt["previous_version"],
+                    "chars": len(prompt["prompt_text"]),
+                },
+            ),
+        )
+        await session.commit()
+    return api_ok(prompt)
 
 
 @router.get("/contests/{contest_id}")
@@ -149,6 +230,7 @@ async def admin_update_contest(
             initial_capital=body.initial_capital,
             prize_split=body.prize_split,
             params=body.params,
+            prompt_text=body.prompt_text,
         )
         await audit_record(
             session,

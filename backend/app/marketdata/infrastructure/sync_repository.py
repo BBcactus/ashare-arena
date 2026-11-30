@@ -9,11 +9,23 @@
 from __future__ import annotations
 
 import logging
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
-from sqlalchemy import bindparam, case, delete, exists, func, or_, select, text, true
+from sqlalchemy import (
+    bindparam,
+    case,
+    delete,
+    exists,
+    func,
+    or_,
+    select,
+    text,
+    true,
+    update,
+)
 from sqlalchemy.dialects.postgresql import distinct_on, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,7 +35,9 @@ from app.marketdata.domain.models import (
     DtStock,
     FlowTick,
     Kline,
+    LhbAliasProfileRow,
     LhbDetail,
+    LhbSeatEvent,
     NewsItem,
     SectorFlow,
     SectorFlowPoint,
@@ -45,6 +59,7 @@ from app.marketdata.infrastructure.models import (
     KlineDaily,
     KlineMinute,
     LhbAliasProfile,
+    LhbAliasSeat,
     LhbMarketStat,
     LhbOrg,
     LhbRecord,
@@ -181,6 +196,11 @@ def _pool_row(stock: ZtStock | ZbStock | DtStock, trade_date, ingested_at: datet
     else:
         row.update(limit_days=1, seal_amount=Decimal(0), amount=stock.amount)
     return row
+
+
+#: 活跃席位评级：席位画像里 grade 属于这三档才算「游资/活跃」（口径见
+#: `docs/glossary.md`「活跃席位」）。`active_seat_codes` 与 `_decorate_lhb` 共用。
+ACTIVE_SEAT_GRADES = ("S", "A", "B")
 
 
 class SqlSyncRepository:
@@ -1620,11 +1640,38 @@ class SqlSyncRepository:
             await self._session.execute(
                 select(LhbSeatStats.seat_code).where(
                     LhbSeatStats.as_of_date == latest,
-                    LhbSeatStats.grade.in_(("S", "A", "B")),
+                    LhbSeatStats.grade.in_(ACTIVE_SEAT_GRADES),
                 )
             )
         ).scalars().all()
         return set(rows)
+
+    async def seat_grade_tags(
+        self, seat_codes: Sequence[str], *, chunk_size: int = 1000
+    ) -> dict[str, dict]:
+        """席位代码 → 最新一版画像的 `grade`/`tags`（未知席位不出现在返回里）。
+
+        单日席位约 938 个，按 `chunk_size` 分块 `IN`，一次请求只发
+        `ceil(n/chunk_size)` 条 SELECT，不做逐席位查询（item 350 / 方案 S4）。
+        """
+        codes = sorted({code for code in seat_codes if code})
+        if not codes:
+            return {}
+        latest = select(func.max(LhbSeatStats.as_of_date)).scalar_subquery()
+        result: dict[str, dict] = {}
+        for start in range(0, len(codes), chunk_size):
+            chunk = codes[start : start + chunk_size]
+            rows = (
+                await self._session.execute(
+                    select(LhbSeatStats.seat_code, LhbSeatStats.grade, LhbSeatStats.tags).where(
+                        LhbSeatStats.as_of_date == latest,
+                        LhbSeatStats.seat_code.in_(chunk),
+                    )
+                )
+            ).all()
+            for seat_code, grade, tags in rows:
+                result[seat_code] = {"grade": grade, "tags": list(tags or [])}
+        return result
 
     async def seat_alias_map(self, seat_codes: Sequence[str]) -> dict[str, str]:
         """席位代码 → 展示别名（游资名号）。"""
@@ -1685,6 +1732,158 @@ class SqlSyncRepository:
             }
             for row in rows
         ]
+
+    async def latest_lhb_trade_date(self) -> date | None:
+        """本地龙虎榜席位数据的最新交易日（没有数据返回 None）。"""
+        return (
+            await self._session.execute(select(func.max(LhbSeatRow.trade_date)))
+        ).scalar()
+
+    async def lhb_seat_events(
+        self, *, as_of: date, window_days: int = 90
+    ) -> list[LhbSeatEvent]:
+        """窗口内全部席位出现记录（含 inst/north，供聚合时判断机构同榜）。"""
+        start = as_of - timedelta(days=window_days)
+        rows = (
+            await self._session.execute(
+                select(
+                    LhbSeatRow.trade_date,
+                    LhbSeatRow.code,
+                    LhbSeatRow.seat_code,
+                    LhbSeatRow.seat_name,
+                    LhbSeatRow.side,
+                    LhbSeatRow.buy,
+                    LhbSeatRow.sell,
+                    LhbSeatRow.net,
+                    LhbSeatRow.seat_type,
+                )
+                .where(
+                    LhbSeatRow.trade_date >= start,
+                    LhbSeatRow.trade_date <= as_of,
+                    LhbSeatRow.seat_code.is_not(None),
+                    LhbSeatRow.seat_code != "",
+                )
+                .order_by(LhbSeatRow.trade_date, LhbSeatRow.code)
+            )
+        ).all()
+        return [
+            LhbSeatEvent(
+                trade_date=row[0],
+                code=row[1],
+                seat_code=row[2],
+                seat_name=row[3] or "",
+                side=row[4],
+                buy=row[5],
+                sell=row[6],
+                net=row[7],
+                seat_type=row[8],
+            )
+            for row in rows
+        ]
+
+    async def kline_closes(
+        self, *, codes: Sequence[str], start: date, end: date
+    ) -> dict[str, list[tuple[date, Decimal | None, Decimal | None]]]:
+        """按代码取日线收盘（`close` 与 `adj_close`），用于算席位后续收益。"""
+        result: dict[str, list[tuple[date, Decimal | None, Decimal | None]]] = defaultdict(list)
+        for chunk in _chunks(sorted({code for code in codes if code})):
+            rows = (
+                await self._session.execute(
+                    select(
+                        KlineDaily.code,
+                        KlineDaily.trade_date,
+                        KlineDaily.close,
+                        KlineDaily.adj_close,
+                    )
+                    .where(
+                        KlineDaily.code.in_(chunk),
+                        KlineDaily.trade_date >= start,
+                        KlineDaily.trade_date <= end,
+                    )
+                    .order_by(KlineDaily.code, KlineDaily.trade_date)
+                )
+            ).all()
+            for code, trade_date, close, adj_close in rows:
+                result[code].append((trade_date, close, adj_close))
+        return dict(result)
+
+    async def lhb_alias_members(self, *, as_of: date) -> list[dict]:
+        """别名 → 成员席位（两张人工表并集，按 valid_from/valid_to 过滤）。"""
+        members: list[dict] = []
+        rows = (
+            await self._session.execute(
+                select(LhbSeatAlias.alias, LhbSeatAlias.seat_code, LhbSeatAlias.style).where(
+                    or_(
+                        LhbSeatAlias.valid_to.is_(None),
+                        LhbSeatAlias.valid_to >= as_of,
+                    )
+                )
+            )
+        ).all()
+        members.extend(
+            {"alias": alias, "seat_code": seat_code, "style": style}
+            for alias, seat_code, style in rows
+            if seat_code
+        )
+        rows = (
+            await self._session.execute(
+                select(LhbAliasSeat.alias, LhbAliasSeat.seat_code)
+            )
+        ).all()
+        members.extend(
+            {"alias": alias, "seat_code": seat_code, "style": None}
+            for alias, seat_code in rows
+            if seat_code
+        )
+        return members
+
+    async def lhb_alias_profile_seeds(self) -> dict[str, dict]:
+        """已有别名画像（只读 alias_type/style/tags），刷新时不新增别名。"""
+        rows = (
+            await self._session.execute(
+                select(
+                    LhbAliasProfile.alias,
+                    LhbAliasProfile.alias_type,
+                    LhbAliasProfile.style,
+                    LhbAliasProfile.tags,
+                )
+            )
+        ).all()
+        return {
+            alias: {"alias_type": alias_type, "style": style, "tags": list(tags or [])}
+            for alias, alias_type, style, tags in rows
+        }
+
+    async def upsert_alias_profiles(
+        self, rows: Sequence[LhbAliasProfileRow], *, ingested_at: datetime
+    ) -> int:
+        """只刷新已存在别名画像的 `tags`，不插入、不改其它统计列。
+
+        别名是人工维护的知识资产：`n_buy`/`net_sum` 等列由人工画像流水线维护，
+        每日 job 只根据别名成员近 90 天的行为补/改行为标签，避免覆盖历史统计。
+        """
+        if not rows:
+            return 0
+        table = LhbAliasProfile.__table__
+        stmt = (
+            update(table)
+            .where(table.c.alias == bindparam("b_alias"))
+            .values(
+                tags=bindparam("b_tags"),
+                updated_at=bindparam("b_updated_at"),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        params = [
+            {
+                "b_alias": row.alias,
+                "b_tags": list(row.tags),
+                "b_updated_at": ingested_at,
+            }
+            for row in rows
+        ]
+        await self._session.execute(stmt, params)
+        return len(rows)
 
     async def seal_day(self, *, trade_date=None) -> dict:
         """封单快照：按时点聚合（家数/封单总额/平均封单比），并给最新时点前 5 名。"""
@@ -2282,6 +2481,47 @@ class SqlSyncRepository:
         return await self._session.scalar(
             select(func.max(SectorDaily.trade_date)).where(SectorDaily.kind == kind)
         )
+
+    async def stock_boards(self, code: str, *, kind: str | None = None) -> list[dict]:
+        """单只股票所属板块（item 349）：名字取 `sector_meta`，热度取 `sector_daily` 成交额。
+
+        `sector_member.board_name` 全表为空（采集只落 board_code），名字必须 join
+        `sector_meta`。`kind=None` 取全部口径（concept/industry/sw1/sw2）。
+
+        amount 是相关子查询按 `trade_date` 倒序取该板块最新一行：一只票最多几十个板块，
+        每个都走 `(board_code, kind, trade_date)` 主键倒序索引，比整表聚合便宜。
+        """
+        latest_amount = (
+            select(SectorDaily.amount)
+            .where(SectorDaily.board_code == SectorMeta.board_code)
+            .order_by(SectorDaily.trade_date.desc())
+            .limit(1)
+            .correlate(SectorMeta)
+            .scalar_subquery()
+        )
+        stmt = (
+            select(
+                SectorMember.board_code,
+                SectorMeta.board_name,
+                SectorMeta.kind,
+                latest_amount.label("amount"),
+            )
+            .join(SectorMeta, SectorMeta.board_code == SectorMember.board_code)
+            .where(SectorMember.code == code)
+            .order_by(SectorMember.board_code)
+        )
+        if kind is not None:
+            stmt = stmt.where(SectorMeta.kind == kind)
+        rows = (await self._session.execute(stmt)).all()
+        return [
+            {
+                "board_code": str(row.board_code),
+                "board_name": str(row.board_name),
+                "kind": str(row.kind or ""),
+                "amount": row.amount,
+            }
+            for row in rows
+        ]
 
     async def latest_sector_flow_capture(self, *, trade_date: date) -> datetime | None:
         """该交易日最新一拍快照的时点；没有就 None（读路径据此回退收盘定格）。"""

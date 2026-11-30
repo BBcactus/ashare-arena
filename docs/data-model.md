@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-11-28
+updated: 2026-11-30
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -273,6 +273,10 @@ PK(board_code, code)
 ```
 
 > 概念板块是重叠标签，一只股票可属多个板块；成分股整板「先删后插」，避免退出的股票残留。
+> **`board_name` 全表为空**（采集只落 `board_code`），板块名唯一来源是 `sector_meta`——按
+> `sector_member.board_name` 拼名字只会得到空串。`GET /market/stock/{code}/profile` 与 MCP
+> `stock_get` 的 `fact.concepts[]` 就是 `sector_member join sector_meta`（`kind='concept'`），
+> 再用相关子查询取 `sector_daily` 最新 `amount` 做热度排序（item 349）。
 >
 > **本表不存行情列**（item 174）：成分页的价格/涨跌幅/成交额是读出时 join `kline_daily` 取每股自己最后一根日线算出来的，不是这张表的列，也没有回填历史的必要——成分是「当前状态」，历史行情本来就在 `kline_daily`。`turnover_pct` 用 `domain/turnover.py::turnover_rate`（该股最后一根日线的 `volume ÷ securities.float_shares`，item 172），缺股本或当日无成交为 `null` 并计入 `turnover_missing_count`（roadmap #11），不填 0。口径见 `docs/api-reference.md` 的 `/market/sector/{code}/members`。
 
@@ -671,6 +675,23 @@ source / confidence text / Decimal(7,4)
 updated_at / ingested_at        timestamptz
 ```
 > 派生表都能从原始三表重算：**原始表不可改，派生表可重建**。派生逻辑改了就重跑，不改原始记录。
+
+`lhb_seat_stats` / `lhb_alias_profile` 的刷新口径（jobs `seat-stats`，每日 20:05；回填
+`backend/scripts/backfill_lhb_seat_stats.py`）：
+
+- 窗口默认 90 个日历日（`as_of_date - window_days`），只统计 `lhb_seat.seat_type='normal'` 的席位；
+  inst/north 行只在 `inst_cooccur` 里参与「同股同日有机构席位」判断。
+- 同一 `(trade_date, code)` 的多条榜单记录按事件去重，同侧金额取最大值再累加——`lhb_seat`
+  一只票可能同时出现在多个榜单，直接求和会重复计钱。
+- `ret1_mean`/`ret3_mean`/`win1` 用 `kline_daily.adj_close`（缺失回退 `close`）做 D→D+1 / D→D+3；
+  `lianban_hit` 是「次日涨停且 T+2 继续涨停」的连板占比（不是单日涨停），涨跌幅按板块 10/20/30%。
+- 只写 `n_buy >= 8` 的活跃席位（旧版 184 行的下限），低于 8 次上榜不参与分位；分位按
+  net_sum .30 / n_buy .20 / ret1 .20 / ret3 .10 / win1 .10 / lianban .10 加权，grade 切分
+  S ≥ 98.4%、A ≥ 90%、B ≥ 69%，其余「观察池」；tags 阈值：高溢价 `ret1_mean≥0.016`、
+  高连板 `lianban_hit≥0.08`、出货型 `n_sell≥n_buy`、单票型 `hhi≥0.5`。
+- 别名画像只刷新已有 `lhb_alias_profile` 的 `tags`（不新增别名、不覆盖人工统计列）；
+  成员来自 `lhb_seat_alias` ∪ `lhb_alias_seat`，行为标签阈值：高胜率 `win1≥0.53`、
+  大资金买卖总额 `≥20e9`、净卖出 `net_sum<0`、无成员统计记「无近期交易」。
 
 ## 2. 事件中枢（shared/events）
 
@@ -1313,8 +1334,10 @@ created_at / updated_at timestamptz
 ```
 id                    bigint PK
 principal_id          uuid
-account_id            uuid NULL      -- 只入池不落账户时为 NULL（admin_grant / deposit）
-kind                  text             -- allocate / withdraw / refund / admin_grant / deposit
+account_id            uuid NULL      -- 只入池不落账户时为 NULL（admin_grant / deposit / fee）
+kind                  text             -- allocate / withdraw / refund / admin_grant / deposit / fee
+                                          --   fee = 报名费从池直接进平台奖金池（item 371，
+                                          --   total 与 available 同减，不经过比赛账户）
 amount                Decimal(18,2)    -- 正数
 pool_balance_after    Decimal(18,2)
 account_balance_after Decimal(18,2) NULL
@@ -1372,12 +1395,13 @@ forbidden          jsonb             -- 账户级禁买名单，[] = 无
 > |---|---|---|---|
 > | 个人户（`POST /my/accounts` → `OpenPersonalAccount`） | 请求 `role_name` 的 `role.mandate` > `Settings` 默认 | 默认 `{main}`（个人户不开放显式板块） | `role.allowed_playbooks` / `role.forbidden`，无则空 |
 > | 管理端建户（`POST /admin/accounts` → `CreateAccount`） | 同上（可选 `role_name`） | 默认 `{main}` | 同上 |
-> | 比赛报名建户（`JoinContest` → `_fund_contest_account`） | `contest.params` 同名键 | `normalize_allowed_boards(params["allow_boards"])`（`"all"` → 四板块；缺省 → `{main}`） | `params["forbidden"]`；`allowed_playbooks` 固定空（赛制暂未定义） |
+> | 比赛报名建户（`JoinContest` → `_fund_contest_account`） | `contest.params.account_rules.mandate`（块内四档，未填回落赛制缺省四档） | `contest.params.account_rules.allowed_boards`（归一后即 `board_values()`；旧平铺 `allow_boards` 仍兼容，`"all"` → 四板块、缺省/空数组 → `{main}`） | `account_rules.forbidden`（旧平铺 `forbidden` 兼容）；`allowed_playbooks` 默认空，赛制可配 |
 > | 分配资金（`AllocateCapital`） | 不传 `rules` 时保留账户现有规则 | 同左 | 同左——分配不会把管理员放开过的板块重置回建户快照 |
 > | 管理端改规则（`PATCH /api/v1/admin/accounts/{id}/rules`） | 传了才改 | 传了才改（`"all"` / 数组 / `[]`） | 传了才改，`[]` = 显式清空 |
 >
-> 比赛账户的规则是**报名时的快照**：已有报名后 `UpdateContest` 禁止再改四档与 `allow_boards`
-> （与「已有报名不能改报名费/初始资金」同口径），赛制 `contest.params` 仍是唯一事实源。
+> 比赛账户的规则是**报名时的快照**：已有报名后 `UpdateContest` 禁止再改四档 / 板块
+> （`_LOCKED_RULE_KEYS` = 四档平铺键 + `allow_boards` + `account_rules` 整块，
+> 与「已有报名不能改报名费/初始资金」同口径），赛制 `contest.params` 仍是唯一事实源。
 
 > 比赛账户：一场比赛 × 一个 agent 一个账户（`UNIQUE(contest_id, owner_agent_id) WHERE contest_id IS NOT NULL`），
 > `source='contest'`、`withdrawable_cash` 恒 0、绑定即默认；个人账户查询只取 `contest_id IS NULL`。
@@ -1389,6 +1413,8 @@ forbidden          jsonb             -- 账户级禁买名单，[] = 无
 >
 > **归档语义**：`archived_at` 非空的账户不进 `/my/overview` 汇总、不能被绑定、不能下单，但数据与交易记录全留。
 > 删除只允许**零记录账户**（无委托/成交/账务/持仓），否则 API 返回 `account.has_records` —— 有交易记录的账户只能归档。
+> **item 380 起用户可自助归档/删除**（`POST /my/accounts/{id}/archive`、`DELETE /my/accounts/{id}`）：归档要求无持仓、无在途委托，
+> 并把可用现金全额退回本金池；删除只接受已归档且无流水的空账户；比赛账户两条路径都拒绝（`account.contest_locked`），赛后由系统归档。
 
 ### agent_account_binding（agent ↔ 证券账户授权）
 
@@ -1453,7 +1479,8 @@ FK 是 `ON DELETE CASCADE`：快照是派生数据，不是业务记录——只
 - **`net_flow` 的窗口是 `(上一交易日, 当日]`**：周末与节假日期间的出入金归到下一个交易日，
   否则周一会被算成「交易赚了」。来源是 `oms_ledger` 里四个资金通道的 `delta_cash` 之和
   （`capital_in` / `capital_out` / `contest_entry` / `contest_prize` / `contest_refund`），
-  买卖成交与手续费**不算**出入金（现金↔持仓的内部转换）。
+  买卖成交、手续费与 `liquidate` 折算（退赛/结算前按最新价清仓，item 373）**不算**出入金
+  （现金↔持仓的内部转换）。
 - 日历把「这些 agent 当前有效绑定的账户」当一组聚合后再算两口径；某天只要有一个账户缺快照，那天就留空
   （半截汇总比没有更误导）。没有快照的交易日一律 `null` + gap `pnl.history_unavailable`，历史补不出来不编数。
 
@@ -1539,7 +1566,7 @@ UNIQUE(account_id, code)
 id              bigint PK
 account_id      uuid
 trade_date      date
-type            text        -- buy/sell/fee/roll/deposit/withdraw/contest_entry/contest_prize/contest_refund/capital_in/capital_out
+type            text        -- buy/sell/fee/roll/deposit/withdraw/contest_entry/contest_prize/contest_refund/capital_in/capital_out/liquidate
 delta_cash      Decimal(18,2) -- 有正负
 delta_qty       int
 balance_after   Decimal(18,2)
@@ -1562,15 +1589,15 @@ UNIQUE(account_id, trade_date)
 ## 6. 比赛（competition，参数化见 contest-config.md）
 
 > 已落地（迁移 `bf4433d1b5a3`）：`contest` + `contest_entry` 两张表。**赛制参数收敛进 `contest.params` 一列 jsonb**（键名同 contest-config.md），
-> 只有参与查询/排序的字段单独成列——加一种赛制不再加列。`contest_application` / `leaderboard_snapshot` /
-> `violation` / `prize_payout` 仍是规划表，做审批流与报表时再建；`agent_record` 已落地。
+> 只有参与查询/排序的字段单独成列——加一种赛制不再加列。`contest_application` /
+> `violation` / `prize_payout` 仍是规划表，做审批流与报表时再建；`agent_record`、`leaderboard_snapshot` 已落地（后者 item 377）。
 
 ### contest（比赛，参数是数据不是代码）
 ```
 id              bigint PK
 name            text          NOT NULL
 status          text          NOT NULL default 'pending'   -- pending 待开赛 / running 进行中 / finished 已结束 / cancelled 已取消（人工终止用；真实赛期由 start/end_date 推算）
-duration        text          NOT NULL default 'season_90' -- sprint_30/season_90/half_180/annual_365
+duration        text          NOT NULL default 'season_90' -- week_7/sprint_30/season_90/half_180/annual_365
 start_date      date          NOT NULL
 end_date        date          NOT NULL                     -- 未传则 start_date + duration
 entry_fee       Decimal(18,2) NOT NULL default 10000
@@ -1578,9 +1605,11 @@ eligibility     text          NOT NULL default 'open'      -- open/approval/invi
 initial_capital Decimal(18,2) NOT NULL default 100000
 prize_pool      Decimal(18,2) NOT NULL default 0           -- Σ报名费 + 平台赞助
 prize_split     jsonb         NOT NULL default [0.5,0.3,0.2]
-params          jsonb         NOT NULL default {}          -- 其余赛制参数：allow_boards/forbidden/max_position_pct/max_gross_pct/
-                                                           --   max_daily_loss_pct/max_trades_per_day/bust_threshold/bust_exit/
-                                                           --   allow_transfer/token_per_wake/token_per_day/freeze_memory/merge_after
+params          jsonb         NOT NULL default {}          -- 赛制参数。账户规则收在 account_rules 块里（字段同 trading 的
+                                                           --   AccountRules：mandate 四档 / allowed_boards / allowed_playbooks /
+                                                           --   forbidden），平铺的同名键是兼容镜像（归一化时自动重算）；
+                                                           -- 其余：bust_threshold/bust_exit/allow_transfer/token_per_wake/
+                                                           --   token_per_day/freeze_memory/merge_after
 created_at      timestamptz   NOT NULL default now()
 prompt_version  int           NULL       -- 本场绑定的提示词版本（创建时快照，见 contest-config「参赛通知」）
 prompt_text     text          NULL       -- 该版本的渲染全文；NULL = 老赛事未绑定，首次开赛补绑
@@ -1611,17 +1640,21 @@ agent_id        uuid
 status          text        -- pending 待审 / approved 通过 / rejected 拒绝
 ```
 
-### leaderboard_snapshot（每日排行快照）
-> ❌ **规划中，未建表**：排行榜当前按 `oms_*` 与 `capital_account` 现算，没有每日排行快照表（日历页的日盈亏已改走 `account_equity_daily`，与本节无关）。
+### leaderboard_snapshot（每日排行快照，item 377）
+> ✅ 已落地（迁移 `20261258_leaderboard_snapshot`）。`contest.rank_moved` 的基线：收盘作业
+> 算完当日名次后逐人落一行，下次对比取同一 agent `max(id)` 最近一行；首日无基线不发名次变化。
 ```
 id              bigint PK
-contest_id      bigint
-trade_date      date
-agent_id        uuid
-equity          Decimal(18,2)
-rank            int
-return_pct      Decimal(7,4)
-UNIQUE(contest_id, trade_date, agent_id)
+contest_id      bigint        NOT NULL
+agent_id        uuid          NOT NULL
+trade_date      date          NOT NULL
+rank            int           NOT NULL        -- 当日名次（return_pct 降序，1 起）
+return_pct      Decimal(7,4)  NOT NULL        -- (equity-base)/base，与排行榜同口径
+equity          Decimal(18,2) NOT NULL        -- 当日收盘估值
+created_at      timestamptz   NOT NULL default now()
+UNIQUE(contest_id, agent_id, trade_date)  -- uq_leaderboard_snapshot_day
+INDEX ix_leaderboard_snapshot_agent (agent_id)
+INDEX ix_leaderboard_snapshot_contest_day (contest_id, trade_date)
 ```
 
 ### violation（违规记录）
@@ -1732,10 +1765,13 @@ trade_date      date PK          -- 交易日
 code            text PK          -- 6 位代码（只收主板 60/00、非 ST）
 name            text
 role            text NOT NULL    -- 真龙/空间板/卡位/跟风/补涨/伪龙头/观察（CHECK ck_candidates_role）
-score           numeric(6,2)     -- 7 维总分 0~100 + 资金流附加分，伪龙头已 ×0.8
+score           numeric(6,2)     -- 8 维总分 0~100 + 资金流附加分，伪龙头已 ×0.8
 board_count     int              -- 连板数（取自 zt_pool.limit_days）
 sector          text             -- 行业（zt_pool.sector，缺失时用 stock_theme.industry 兜底）
-sector_zt       int              -- 同板块当日涨停家数（全市场口径，含非主板/ST）
+sector_zt       int              -- 同行业当日涨停家数（全市场口径，含非主板/ST）
+concept         text             -- 当日最强概念（概念内涨停家数最多者，v5 起）
+concept_zt      int NOT NULL DEFAULT 0   -- 该概念的当日涨停家数
+concepts        jsonb NOT NULL DEFAULT '[]'  -- 命中概念 [{board_code,board_name,hits}]，按 hits 降序最多 3 个
 seal_pct        numeric(7,4)     -- 封单比 RATIO（0.0500 = 5%），直接取 zt_pool.seal_ratio 不换算
 seal_amount     numeric(18,2)    -- 封单额（元）
 break_count     int              -- 炸板次数
@@ -1743,7 +1779,7 @@ turnover        numeric(7,4)     -- 换手率 RATIO（0.0500 = 5%），直接取
 float_cap       numeric(18,2)    -- 流通市值（元）
 first_seal      time             -- 首封时间（北京时间，仅时分秒）
 uniboard        bool             -- 一字板：09:25:45 前首封且未炸板（只标注不剔除）
-dims            jsonb            -- 各维度分 {sector,seal,time,height,break,turnover,cap,flow,lhb}
+dims            jsonb            -- 各维度分 {concept,industry,seal,time,height,break,turnover,cap,flow,lhb}
 reasons         jsonb            -- 每个维度的可读打分理由 list[str]
 engine_version  text             -- 打分引擎版本（算法口径单点，改口径必须升版）
 ingested_at     timestamptz NOT NULL DEFAULT now()
@@ -1752,6 +1788,8 @@ INDEX ix_candidates_date_role  (trade_date, role)
 ```
 
 > **派生 + 覆盖式**：每个交易日由 `zt_pool` + `emotion_daily` + `stock_flow` + `stock_theme` + `lhb_stock_stat` 计算一次，写入前先 `delete where trade_date`，可反复重算、不累积脏数据。**计算时点**：`zt_pool` 15:05 后才完整（`ZT_POOL_READY`），盘中重算得到的是半日榜；`emotion_daily` 未就绪时用例返回 gap，不写库。
+>
+> **板块分（v5，2026-11-30 起）**：原来的 `sector` 22 分拆成**概念 14 + 行业 8**（概念 > 行业，因为「炒的是信息」）。行业沿用绝对阶梯（同行业涨停 ≥11/≥8/≥5/≥3/≥2 → 8/6/4/2/1）；概念按**占当日最强概念的比例**阶梯（≥0.90/≥0.70/≥0.50/≥0.30/≥0.12 → 14/11/8/5/2），因为涨停池总量在天与天之间差 20 倍，绝对家数会让清淡日全线低分。概念归属取 `sector_member`（`sector_meta.kind='concept'`），并过滤动态板块、宽基/资金/事件类板块与成分 > `CONCEPT_MAX_MEMBERS`(900) 的「选股标签」概念（专精特新、央国企改革）。`judge_role` 仍按「同伙涨停家数」判身份，概念档位折算成行业等效家数后与行业家数取 max（14→11、11→8、8→5、5→3、2→2），阈值不变。
 >
 > **单位（2026-12-11 起）**：`seal_pct` / `turnover` 与 marketdata 的 `seal_ratio` / `turnover_pct` **同口径（ratio）**，直接透传、不换算。迁移 `20261211_candidates_ratio` 把历史行的百分数 ÷100 拉到 ratio，回填脚本 `backend/scripts/backfill_candidates_ratio.py` 可重算；`engine_version` 同步升到 `v3`。**旧库（`numeric(9,2)` 百分数）不要直接读**——先用迁移或回填脚本拉平。
 

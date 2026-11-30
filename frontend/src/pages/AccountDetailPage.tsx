@@ -2,12 +2,13 @@ import { isIdentityId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { useState, type ReactNode } from "react";
 import { Bot } from "lucide-react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { OrderPanel } from "@/components/portfolio/order-panel";
 import { AccountAgentBindingDialog } from "@/components/agents/account-agent-binding-dialog";
 import { AccountRulesCard } from "@/components/portfolio/account-rules-card";
 import { AccountPlaybookCard } from "@/components/portfolio/account-playbook-card";
+import { AccountLifecycleActions } from "@/components/portfolio/account-lifecycle-actions";
 import { OrdersTable } from "@/components/portfolio/orders-table";
 import { PositionsTable } from "@/components/portfolio/positions-table";
 import { TradesTable } from "@/components/portfolio/trades-table";
@@ -23,10 +24,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
-  Tooltip,
-  TooltipContent,
   TooltipProvider,
-  TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { useAccountDetail } from "@/lib/account-queries";
 import { accountTradeScope } from "@/lib/account-scope";
@@ -40,6 +38,7 @@ import {
 import type { PositionItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useMyAgents } from "@/lib/user-queries";
+import { getAccountStatus } from "@/lib/account-status";
 
 /**
  * 三个交易列表的加载/错误分支。
@@ -70,6 +69,7 @@ function DataBranch({
 
 export function AccountDetailPage() {
   const { accountId } = useParams();
+  const navigate = useNavigate();
   const id = accountId;
   const validId = isIdentityId(id) ? id : null;
   const detail = useAccountDetail(validId);
@@ -89,6 +89,7 @@ export function AccountDetailPage() {
   const account = detail.data;
   const agents = agentsQuery.data?.items ?? [];
   const boundAgent = agents.find((a) => a.agent_id === account?.bound_agent_id);
+  const status = account ? getAccountStatus(account) : null;
 
   const handleSell = (position: PositionItem) => {
     setPreset({
@@ -142,25 +143,11 @@ export function AccountDetailPage() {
         title={<>{account.name}</>}
         back={{ to: "/me/accounts", label: "返回账户列表" }}
         badges={
-          <>
-            {account.archived ? (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <span className="inline-flex" tabIndex={0}>
-                    <Badge variant="outline" className="text-[10px] font-normal">
-                      已归档
-                    </Badge>
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent>不参与汇总，也不能下单</TooltipContent>
-              </Tooltip>
-            ) : (
-              <Badge variant="secondary" className="text-[10px] font-normal">
-                可用
-              </Badge>
-            )}
-          </>
+          <Badge variant={status?.kind === "contest" ? "secondary" : "outline"} className="text-[10px] font-normal">
+            {status?.label}
+          </Badge>
         }
+        actions={<AccountLifecycleActions account={account} onDeleted={() => navigate("/me/accounts")} />}
         description={
           <>
             <p className="text-xs text-muted-foreground">#{account.account_id}</p>
@@ -253,7 +240,7 @@ export function AccountDetailPage() {
           ) : (
             <span className="text-sm text-muted-foreground">未绑定</span>
           )}
-          <Button type="button" size="sm" variant="outline" disabled={account.archived} onClick={() => setBindingOpen(true)}>
+      <Button type="button" size="sm" variant="outline" disabled={account.archived || account.binding_locked} title={account.binding_lock_reason ?? undefined} onClick={() => setBindingOpen(true)}>
             {account.bound_agent_id == null ? "绑定 agent" : "改绑 agent"}
           </Button>
         </CardContent>

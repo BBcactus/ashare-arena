@@ -238,7 +238,8 @@ agent 上做）。其中 `autoexec_enabled` 是例外：它是 `agent` 表的一
 > **多账户口径（item 159）**：一个 agent 可以同时绑个人户与比赛户。仓位、日亏损、净值、
 > 可用资金一律**按账户各自算，不合并**——下单只受「本单所在账户」的额度与熔断约束，
 > 个人户的钱不会给比赛户兜底，反之亦然。默认户见
-> `docs/api-reference.md` §持仓/交易（个人户优先）；要操作非默认户必须显式传 `account_id`。
+> `docs/api-reference.md` §持仓/交易（只认个人默认账户，比赛账户永不自动兜底，item 376）；
+> 要操作比赛户或非默认户必须显式传 `account_id`，否则 422 `account.required`。
 （事故态，人工可解）
 
 两层熔断，都是「置位后全局冻结，需人工解除」：
@@ -386,6 +387,32 @@ owner 拍板接通成**真总开关**：关着时**平台触发的下单全部�
   detail 里带 old/new；前端 agent 详情「边界」卡片有「自动执行」Switch。
 - **前端文案把后果写死**：开 =「平台可在唤醒中按其打法下单（仍受 L1/L2 档位与风控额度约束）」；
   关 =「平台只提醒不下单；你手动让它动手仍可执行」。
+
+## 五·补四、比赛账户交易闸门（2026-11-30 落地，item 361）
+
+报名成功即预划比赛账户，但**报名期不能交易**：账户只用于「看」，开赛日自动解锁开仓。
+判据从账户所属比赛的赛期相位推导，不额外存「锁定」字段，也不需要开赛时跑批解锁。
+
+| 比赛 phase（`Contest.phase(today)`） | 比赛账户开仓 | 拒码 |
+|---|---|---|
+| `applying` / `published` / `draft` | 拒 | `contest.not_started` |
+| `running` | 放行 | — |
+| `settling` / `finished` / `archived` | 拒 | `contest.finished` |
+| `cancelled` | 拒 | `contest.cancelled` |
+| 比赛行不存在（账户挂着 contest_id） | 拒（fail-closed） | `contest.not_found` |
+
+- **只拦开仓（BUY）**：与角色闸门同一条口径——平仓与撤单永远放行，避免赛后账户被锁出裸仓。
+  查询 / 持仓 / 资金流水 / 交割单都不经过闸门，报名期照样能看账户。
+- **非比赛账户零影响**：`account.contest_id IS NULL` 直接从函数返回，连比赛表都不查。
+- **一处判据**：`backend/app/trading/application/contest_gate.py::ensure_contest_trading_open`，
+  由 `place_order` 在角色闸门之后调用；REST / MCP / 策略引擎下单都汇到同一个 `place_order`。
+- **账户→比赛解析**：`TradingRepository.contest_trade_gate(contest_id)` 只读投影（`table("contest")`，
+  不 import 比赛域 ORM），返回 `ContestTradeGate`；`phase()` 口径与 `Contest.phase` 一致，
+  改赛期规则时两处必须一起改。
+- **为什么不做独立「开赛解锁」动作**：phase 由 `start_date/end_date/settled_at` 推导，到日子自然
+  `running`；人工把 status 推到 `running`（`TransitionContest`）同样即时生效。
+- **测试**：`backend/tests/test_contest_account_lock.py`（下单链 + 放行边界）、
+  `backend/tests/test_contest_trade_gate_db.py`（真库投影）。
 
 ## 六、四闸门（**不建设**，2026-11-22 决策）
 

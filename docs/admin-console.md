@@ -103,7 +103,7 @@ POST /api/v1/admin/auth/login  {username, password}
 
 ### 3.1 比赛管理（competition）
 
-> **已落地（2026-11-25）**：`/admin/contests` 页面 + `/api/v1/admin/contests` 已提供列表、创建、编辑（仅报名期）、**七态顺向流转**（`draft→published→applying→running→settling→finished→archived`，取消随时可进）、**报名审批**（通过=建账户+扣费、拒绝=不扣费）、报名名单、取消赛事（全员退费）、结算。读用 `contest:contest:read`，写用 `contest:contest:write`，结算用 `contest:settle:write`。未做：`invite` 邀请码、`max_entries` 上限、违规处置。
+> **已落地（2026-11-25）**：`/admin/contests` 页面 + `/api/v1/admin/contests` 已提供列表、创建、编辑（仅报名期）、**七态顺向流转**（`draft→published→applying→running→settling→finished→archived`，取消随时可进）、**报名审批**（通过=建账户+扣费、拒绝=不扣费）、报名名单、取消赛事（全员退费）、结算。读用 `contest:contest:read`，写用 `contest:contest:write`，结算用 `contest:settle:write`。未做：`invite` 邀请码、`max_entries` 上限、违规处置。**提示词可编辑（2026-11-30，item 358）**：`GET /admin/contests/prompt-presets`（按赛期时长的 4 份预设 1d/1w/1m/1q）、`GET|PUT /admin/contests/{id}/prompt`（仅未开赛可改，改则 `prompt_version + 1`，审计 `admin.contest.prompt_update`）；建赛 `POST /admin/contests` 与 `PATCH` 也接受可选 `prompt_text`，传了就跳过模板渲染。
 
 状态机：`draft → published → applying → running → settling → finished → archived`，**只允许顺向流转**，回退需 `super_admin` + reason。
 
@@ -112,7 +112,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | 比赛列表 | 状态 / 赛期类型（1/3/6/12 月）/ 报名人数 / 资金池 / 起止日期，支持筛选与分页 |
 | 创建/编辑 | 7 组参数表单（赛期 / 资金 / 约束 / 淘汰 / 奖励 / token 预算 / 记忆），pydantic 范围校验，`prize_split` 之和必须 = 100 |
 | 发布报名 | 发布后进入 `applying`，开始接受报名 |
-| 报名审批 | 列表 / 单人通过 / 拒绝 / 批量；通过时扣报名费、建独立比赛账户（`account-ledger.md`） |
+| 报名审批 | 列表 / 单人通过 / 拒绝 / 批量；通过时建独立比赛账户、从本金池扣报名费（`account-ledger.md`） |
 | 开赛 | 冻结记忆快照；校验报名人数 ≥ 下限 |
 | 赛期 | 每日 `leaderboard_snapshot`；人工重算排行榜（幂等，写审计） |
 | 结算 | 按 `prize_split` 发奖 → 账户归档只读 → 写 `agent_record`；结算不可逆 |

@@ -3,6 +3,7 @@
 依赖方向：`application → domain ← infrastructure`。应用层只认这里的接口，
 测试可以注入内存假实现；`trading/infrastructure` 提供 SQLAlchemy / marketdata 适配器。
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -94,6 +95,36 @@ class RoleTradingGate:
         return can_trade(self.capabilities, self.trading_enabled)
 
 
+@dataclass(frozen=True, slots=True)
+class ContestTradeGate:
+    """比赛账户交易闸门的只读投影（来自 competition `contest` 表，经仓储 adapter）。
+
+    item 361：报名即建比赛账户，但**只有赛期内（`phase == running`）允许开仓**，
+    报名期锁定、赛后结算/归档后不再放行。
+
+    跨域不 import `competition.domain.models`（依赖方向只允许跨域只读投影），
+    所以 `phase` 在这里按同一口径复制一份；两边改规则时必须一起改。原始 `status`
+    一并保留，报错里能区分「applying 未开赛」「settling 结算中」「cancelled 取消」。
+    """
+
+    contest_id: int
+    name: str
+    status: str
+    start_date: date
+    end_date: date
+    settled_at: datetime | None
+
+    def phase(self, today: date) -> str:
+        """真实赛期状态；口径同 `competition.domain.models.Contest.phase`。"""
+        if self.status in ("cancelled", "archived", "draft", "published", "finished"):
+            return self.status
+        if today < self.start_date:
+            return "applying"
+        if today > self.end_date:
+            return "settling" if self.settled_at is None else "finished"
+        return "running"
+
+
 class TradingRepository(Protocol):
     """交易仓储。写操作由应用层在同一个事务里调用，最后显式 `commit()`。"""
 
@@ -110,6 +141,18 @@ class TradingRepository(Protocol):
     async def get_contest_account(
         self, contest_id: int, agent_id: UUID, *, for_update: bool = False
     ) -> Account | None: ...
+
+    async def contest_trade_gate(self, contest_id: int) -> ContestTradeGate | None:
+        """比赛交易闸门的只读投影（item 361）。比赛行不存在返回 `None`。"""
+        ...
+
+    async def count_contest_accounts(self, contest_id: int, agent_id: UUID) -> int:
+        """该 agent 在该场比赛下建过几个账户（**含已归档**）。
+
+        item 378：退赛后重新报名会第二次建户，账户名要带「第N期」区分，
+        所以数的是历史条数而不是未归档条数。
+        """
+        ...
 
     async def list_accounts(self) -> list[Account]: ...
 
@@ -203,6 +246,10 @@ class TradingRepository(Protocol):
 
     async def list_ledger(self, account_id: UUID, limit: int = 100) -> list[LedgerEntry]: ...
 
+    async def get_ledger_by_dedupe(self, dedupe_key: str) -> LedgerEntry | None:
+        """按幂等键取流水（重放判定：命中说明这笔业务已经记过账）。"""
+        ...
+
     # 并发控制：账户级事务咨询锁（拿不到就跳过，不阻塞撮合循环）
     async def try_lock_account(self, account_id: UUID) -> bool: ...
 
@@ -284,7 +331,9 @@ class TradingRepository(Protocol):
         self, *, status: BreakerStatus | None = BreakerStatus.ACTIVE, limit: int = 100
     ) -> list[Breaker]: ...
 
-    async def clear_breaker(self, breaker_id: int, *, by: str, now: datetime, note: str = "") -> Breaker:
+    async def clear_breaker(
+        self, breaker_id: int, *, by: str, now: datetime, note: str = ""
+    ) -> Breaker:
         """人工解除；不存在抛 `NotFound`，已解除返回原记录（幂等）。"""
         ...
 
@@ -316,9 +365,7 @@ class TradingRepository(Protocol):
 
     async def save_user_capital(self, pool: UserCapitalPool) -> None: ...
 
-    async def add_capital_transfer(
-        self, record: CapitalTransferRecord
-    ) -> CapitalTransferRecord:
+    async def add_capital_transfer(self, record: CapitalTransferRecord) -> CapitalTransferRecord:
         """落一条流水并回填 id / created_at（flush 后由库生成）。"""
         ...
 

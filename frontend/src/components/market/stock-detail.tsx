@@ -6,6 +6,8 @@ import { ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
 import { DepthChart } from "@/components/charts/DepthChart";
 import { KlineChart } from "@/components/charts/KlineChart";
 import { MinuteChart } from "@/components/charts/MinuteChart";
+import { LhbSeatProfileInline } from "@/components/market/lhb-seat-profile";
+import { StockConcepts } from "@/components/market/stock-concepts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
@@ -35,6 +37,7 @@ import type {
   LhbDetail,
   Quote,
   StockExtras,
+  StockProfileConcept,
   ZtReasonRow,
   ZtStock,
 } from "@/lib/types";
@@ -269,7 +272,7 @@ function SeatList({
               <span className="w-3 shrink-0 text-muted-foreground">
                 {index + 1}
               </span>
-              <span className="truncate">{seat.name}</span>
+              <LhbSeatProfileInline seat={seat} className="min-w-0" />
               {seat.seat_type !== "normal" ? (
                 <Badge variant="outline" className="shrink-0">
                   {seat.seat_type === "inst" ? "机构" : "北向"}
@@ -346,9 +349,13 @@ function ReasonCard({ row }: { row: ZtReasonRow & { trade_date?: string } }) {
 function MoneyCard({
   extras,
   sector,
+  concepts,
+  conceptCount,
 }: {
   extras: StockExtras | null;
   sector: string | null;
+  concepts?: StockProfileConcept[] | null;
+  conceptCount?: number | null;
 }) {
   return (
     <Card>
@@ -362,6 +369,7 @@ function MoneyCard({
           className={changeClass(extras?.main_net)}
         />
         <Field label="所属行业" value={sector ?? "-"} />
+        <StockConcepts concepts={concepts} conceptCount={conceptCount} />
         <Button variant="outline" size="sm" className="w-full" asChild>
           <Link to="/market/sectors">查看板块资金流</Link>
         </Button>
@@ -389,6 +397,8 @@ export function StockDetailContent({ code }: { code: string }) {
   const fact = profileQuery.data?.fact ?? null;
   const quote = fact?.quote ?? null;
   const extras = fact?.extras ?? null;
+  const concepts = fact?.concepts;
+  const conceptCount = fact?.concept_count;
   const depth = depthQuery.data?.fact ?? null;
   const bars = klineQuery.data?.fact?.bars ?? [];
   const minuteBars = minuteQuery.data?.fact?.bars ?? [];
@@ -565,7 +575,12 @@ export function StockDetailContent({ code }: { code: string }) {
       </div>
 
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-        <MoneyCard extras={extras} sector={extras?.industry ?? null} />
+        <MoneyCard
+          extras={extras}
+          sector={extras?.industry ?? null}
+          concepts={concepts}
+          conceptCount={conceptCount}
+        />
         {fact?.limit_up ? <LimitUpCard stock={fact.limit_up} /> : null}
         {fact?.zt_reason ? <ReasonCard row={fact.zt_reason} /> : null}
         {fact?.lhb ? <LhbCard lhb={fact.lhb} /> : null}

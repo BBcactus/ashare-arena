@@ -653,6 +653,17 @@ class DataScheduler:
                 "gap": payload.get("gap") if isinstance(payload, dict) else None,
             }
 
+        async def _seat_stats() -> dict:
+            """席位画像：龙虎榜窗口收尾后聚合最近 90 天，刷新评级/标签与别名画像。
+
+            排在 20:05 而不是 19:40：`lhb` 轮询到 20:00 才收尾，早跑会拿不到当天榜单，
+            把画像停在昨天；这里只跑一次，跑在窗口之后拿到的就是当天数据。
+            """
+            result = await market.refresh_lhb_seat_stats.execute()
+            payload = result.to_dict()
+            logger.info("席位画像刷新 %s", payload.get("fact") or payload.get("gap"))
+            return payload
+
         async def _pool_flow() -> dict:
             return await self._sync("pool-flow", market, "pool-flow")
 
@@ -689,6 +700,8 @@ class DataScheduler:
             # 东财龙虎榜盘后陆续发布（19:20 左右才稳定）：17:00 起每 5 分钟轮询到 20:00，
             # 当天一旦落库就停。20:00 仍没有 → 数据健康页亮异常。
             Job("lhb", time(17, 0), _lhb, every=LHB_POLL_SECONDS, until=LHB_WINDOW_END),
+            # 席位画像：LHB 轮询 20:00 收尾后聚合 90 天，写 lhb_seat_stats + 别名画像标签
+            Job("seat-stats", time(20, 5), _seat_stats),
             # 池内资金流：吃当天已落库的池子(15:05)/个股资金流(15:20)/板块资金流(15:40)/成分(16:00)
             Job("pool-flow", time(16, 15), _pool_flow),
             # 外盘日线：美股收盘后任意时点都能拿到最近一根已收盘的日线，排在 A 股采集之后。

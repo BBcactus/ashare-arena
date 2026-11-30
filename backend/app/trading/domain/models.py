@@ -8,6 +8,7 @@
 - `sellable_qty = qty_available - frozen_qty`（T+1 决定 `qty_available`，挂单卖出冻结 `frozen_qty`）
 - 订单状态只有 `submitted → partial → filled / cancelled`，拒单在前置检查，不入队
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -60,6 +61,9 @@ class LedgerType(StrEnum):
     # 用户本金池 ↔ 账户的资金通道（分配 / 转出 / 归档回流）
     CAPITAL_IN = "capital_in"
     CAPITAL_OUT = "capital_out"
+    # 按最新价折算清仓（退赛/取消报名收口，item 373）：现金 ↔ 持仓的内部转换，
+    # 不是真实成交（无对手方、不计佣金印花），所以不叫 sell，也不算出入金。
+    LIQUIDATE = "liquidate"
 
 
 # --------------------------------------------------------------------------- 账户
@@ -115,9 +119,7 @@ class Account:
 
     def sync_withdrawable(self) -> None:
         """比赛账户可提现恒为 0（资金只在赛内流转）；个人账户随可用现金走。"""
-        self.withdrawable_cash = (
-            ZERO if self.is_contest else money(self.cash - self.frozen_cash)
-        )
+        self.withdrawable_cash = ZERO if self.is_contest else money(self.cash - self.frozen_cash)
 
     def set_playbook(self, playbook_id: int | None, *, key: str | None = None) -> None:
         """绑定/清除账户主打法（`None` = 回退 agent 主打法）。
@@ -212,11 +214,11 @@ class AccountBinding:
 class Position:
     account_id: UUID
     code: str
-    qty_total: int = 0                # 总持仓
-    qty_available: int = 0            # 可卖（T+1 之前买入的不计入）
-    frozen_qty: int = 0               # 挂单卖出冻结
-    cost_price: Decimal = ZERO        # 含费摊薄成本
-    last_price: Decimal = ZERO        # 最近成交/快照价（估值用）
+    qty_total: int = 0  # 总持仓
+    qty_available: int = 0  # 可卖（T+1 之前买入的不计入）
+    frozen_qty: int = 0  # 挂单卖出冻结
+    cost_price: Decimal = ZERO  # 含费摊薄成本
+    last_price: Decimal = ZERO  # 最近成交/快照价（估值用）
 
     @property
     def sellable_qty(self) -> int:
@@ -252,12 +254,12 @@ class Order:
     account_id: UUID
     code: str
     side: Side
-    price: Decimal                   # 限价（拦截线）
+    price: Decimal  # 限价（拦截线）
     qty: int
     id: int | None = None
     filled_qty: int = 0
-    filled_amount: Decimal = ZERO    # 累计成交额（算均价 / 累计费用）
-    est_fee: Decimal = ZERO          # 下单时按限价预估的费用（解冻用）
+    filled_amount: Decimal = ZERO  # 累计成交额（算均价 / 累计费用）
+    est_fee: Decimal = ZERO  # 下单时按限价预估的费用（解冻用）
     status: OrderStatus = OrderStatus.SUBMITTED
     reason: str = ""
     idempotency_key: str | None = None
@@ -265,13 +267,13 @@ class Order:
     filled_at: datetime | None = None
     cancelled_at: datetime | None = None
     expired_at: datetime | None = None  # 收盘废单时间（日终作业写入）
-    agent_id: UUID | None = None      # 哪个 agent 下的单（归因；脚本路径为 None）
+    agent_id: UUID | None = None  # 哪个 agent 下的单（归因；脚本路径为 None）
     # 贴板排队状态（item 209）：涨停/跌停贴板时按队列推进，而不是一律不成交。
     # `queue_ahead is None` = 不在队列；四个字段同事务随成交/推进落库。
-    queue_ahead: int | None = None       # 本单前面还有多少股（含让位后的剩余）
-    queued_at: datetime | None = None    # 首次入队时刻
+    queue_ahead: int | None = None  # 本单前面还有多少股（含让位后的剩余）
+    queued_at: datetime | None = None  # 首次入队时刻
     queue_ref_volume: int | None = None  # 上一轮的累计成交量基准（差分出区间成交）
-    queue_ref_seal: int | None = None    # 上一轮的封单量基准（差分出撤单让位）
+    queue_ref_seal: int | None = None  # 上一轮的封单量基准（差分出撤单让位）
 
     @property
     def remaining_qty(self) -> int:
@@ -400,7 +402,7 @@ class T1Roll:
 
     account_id: UUID
     trade_date: date
-    status: str = "done"          # done / skipped
+    status: str = "done"  # done / skipped
     skip_reason: str | None = None
     id: int | None = None
 

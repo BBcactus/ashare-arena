@@ -9,8 +9,8 @@
 """
 from __future__ import annotations
 
-from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any
 from uuid import UUID
 
@@ -25,9 +25,10 @@ from app.shared.events.domain.catalog import (
 from app.shared.events.domain.config_diff import config_changed_event
 from app.shared.events.domain.defaults import DEFAULT_SUBSCRIPTIONS
 from app.shared.events.domain.market_feed import MARKET_FEED, feed_settings
+from app.shared.events.domain.matching import where_matches
 from app.shared.events.domain.models import WakePolicyRecord
 from app.shared.events.domain.ports import EventStorePort
-from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import now_utc
 
 #: 没有策略行时对外呈现的优先级（P2 = 最低，与建 agent 的默认档位一致）。
@@ -120,12 +121,48 @@ class GetAgentSubscription:
         return policies[0] if policies else None
 
 
+@dataclass(frozen=True, slots=True)
+class LockedSubscription:
+    """「赛期内必须保留」的订阅项，由调用方（api 层）按领域事实算好再传进来。
+
+    事件中枢不认识比赛账户、报名状态这些东西；它只回答一个问题：这条写订阅的请求
+    会不会把 `event_type` 从有效订阅里拿掉。`probe` 是这类事件的代表性 payload，
+    用来验 `where` 过滤有没有顺手把它筛掉（`where` 条件落在 payload 上，见
+    `app.shared.events.domain.matching.where_matches`）。
+    """
+
+    event_type: str
+    code: str
+    message: str
+    detail: Mapping[str, Any] = field(default_factory=dict)
+    probe: Mapping[str, Any] = field(default_factory=dict)
+
+
+def _require_locked(
+    on: Sequence[str],
+    where: Mapping[str, Any],
+    locked: Sequence[LockedSubscription] = (),
+) -> None:
+    """`locked` 里的类型必须仍然能被这条订阅投递，否则拒（item 378）。
+
+    「仍然能投递」= 类型被 on 覆盖（精确或 `域.*` 通配）**且** `where` 不筛掉它。
+    两条都要查：只查类型的话，owner 留着 `contest.*`、把 `where` 改成 `contest_id`
+    不匹配，效果与退订一样。
+    """
+    for item in locked:
+        if not any(match_type(pattern, item.event_type) for pattern in on):
+            raise Conflict(item.message, code=item.code, detail=dict(item.detail))
+        if where and item.probe and not where_matches(dict(item.probe), dict(where)):
+            raise Conflict(item.message, code=item.code, detail=dict(item.detail))
+
+
 @dataclass(slots=True)
 class UpdateAgentSubscription:
     """写订阅。
 
     `partial=True` 是 agent 自己的 MCP 入口（只改传了的字段）；`partial=False` 是
     owner 前端的整条替换。调用方负责提交事务（与审计同一事务）。
+    `locked` 是「赛期内不许取消」的类型（item 378），由 api 层按领域事实传入。
     """
 
     store: EventStorePort
@@ -140,6 +177,7 @@ class UpdateAgentSubscription:
         budget: dict[str, Any] | None = None,
         partial: bool,
         by: str = "owner",
+        locked: Sequence[LockedSubscription] = (),
     ) -> dict[str, Any]:
         current = await self._load(agent_id)
         if partial:
@@ -159,10 +197,14 @@ class UpdateAgentSubscription:
                 priority = current.priority if priority is None else priority
                 budget = current.budget if budget is None else budget
 
+        validated_on = _require_always_on(_validate_on(on))
+        validated_where = _validate_where(where)
+        # 必订清单之后再看比赛锁：前者是平台级规则，后者是赛期内的领域约束
+        _require_locked(validated_on, validated_where, locked)
         policy = WakePolicyRecord(
             agent_id=agent_id,
-            subscribe_on=_require_always_on(_validate_on(on)),
-            subscribe_where=_validate_where(where),
+            subscribe_on=validated_on,
+            subscribe_where=validated_where,
             priority=_validate_priority(priority),
             budget=_validate_budget(budget),
         )
@@ -218,6 +260,7 @@ class UpdateAgentSubscription:
     async def update_type(
         self, agent_id: UUID, event_type: str, *, subscribed: bool,
         cooldown_seconds: int | None, by: str, market_feed: dict | None = None,
+        locked: Sequence[LockedSubscription] = (),
     ) -> dict[str, Any]:
         if not is_registered(event_type):
             raise InvalidArgument("未知事件类型", code=INVALID_CODE)
@@ -258,7 +301,8 @@ class UpdateAgentSubscription:
         else:
             budget.pop("cooldown_seconds_by_type", None)
         return await self.execute(
-            agent_id=agent_id, on=on, budget=budget, priority=None, where=None, partial=True, by=by,
+            agent_id=agent_id, on=on, budget=budget, priority=None, where=None,
+            partial=True, by=by, locked=locked,
         )
 
     async def _load(self, agent_id: UUID) -> WakePolicyRecord | None:

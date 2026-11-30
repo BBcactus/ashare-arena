@@ -39,6 +39,10 @@ class CandidateRow(Base):
     board_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
     sector: Mapped[str | None] = mapped_column(TEXT)
     sector_zt: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    concept: Mapped[str | None] = mapped_column(TEXT)
+    concept_zt: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    #: 该票当日命中的概念（按涨停家数降序，最多 3 个）：``[{board_code, board_name, hits}]``。
+    concepts: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
     seal_pct: Mapped[float | None] = mapped_column(RATIO)
     seal_amount: Mapped[float | None] = mapped_column(AMOUNT)
     break_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))

@@ -333,6 +333,7 @@ export function deletePlatformUser(userId: UserId, confirm: string) {
 
 export interface AdminContestInput {
   name: string;
+  prompt_text?: string;
   params?: import("@/lib/competition-types").ContestParams;
   start_date: string;
   end_date?: string;
@@ -357,6 +358,28 @@ export function listAdminContests(status?: ContestStatus) {
   return adminRequest<{ items: Contest[]; count: number }>(
     "GET",
     `/admin/contests?limit=100${status ? `&status=${status}` : ""}`
+  );
+}
+
+export interface AdminContestAccountRuleOptions {
+  boards: { value: string; label: string }[];
+  defaults: {
+    mandate?: {
+      max_position_pct?: number;
+      max_gross_pct?: number;
+      max_daily_loss_pct?: number;
+      max_trades_per_day?: number;
+    };
+    allowed_boards?: string[];
+    forbidden?: string[];
+  };
+  forbidden_presets: string[];
+}
+
+export function getAdminContestAccountRuleOptions() {
+  return adminRequest<AdminContestAccountRuleOptions>(
+    "GET",
+    "/admin/contests/account-rule-options",
   );
 }
 

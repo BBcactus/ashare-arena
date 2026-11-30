@@ -16,6 +16,7 @@
 
 - [ ] `pytest tests -q` 全绿（贴数量）
 - [ ] `ruff check app tests` 干净
+- [ ] `ruff check scripts` 干净（CI 不覆盖，本地验收）
 - [ ] `alembic heads` 单头
 - [ ] `python scripts/check_docs.py` 0 error 0 warning
 - [ ] `python scripts/check_holidays.py` 0 error（休市表年份覆盖 / 格式 / 预估年份）

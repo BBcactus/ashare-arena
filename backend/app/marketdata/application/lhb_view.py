@@ -5,7 +5,10 @@
 - 北向净额 = 前五席位里 `seat_type="north"` 的净额合计，**只是前五席位口径**；
 - 活跃席位（游资）净额 = 前五席位里属于活跃席位（`lhb_seat_stats` 评级 S/A/B）的净额合计；
 - 普通 = 记录净额 − 机构 − 北向 − 活跃；残差可能包含未进前五的席位；
-- 净占比 = 净额 / 当日成交额，成交额缺失或 ≤0 时留空（不当 0）。
+- 净占比 = 净额 / 当日成交额，成交额缺失或 ≤0 时留空（不当 0）；
+- 每个席位除 `alias` 外带 `grade`（S/A/B/观察池）与 `tags`（打法标签），来自
+  `lhb_seat_stats` 最新一版；没有画像的席位是「未知」，给 `grade=null, tags=[]`，
+  不推断成「非游资」。
 """
 from __future__ import annotations
 
@@ -33,16 +36,36 @@ def _seat_sum(seats: list[dict], *, seat_type: str | None = None, active: set[st
     return total
 
 
-def _top_seat(seats: list[dict], *, field: str, aliases: dict[str, str]) -> dict | None:
+def _seat_profile(profiles: dict[str, dict], code: str | None) -> tuple[str | None, list]:
+    """席位画像：未知席位返回 `(None, [])`，语义是「没有画像」，不是「非游资」。"""
+    profile = profiles.get(code or "") or {}
+    return profile.get("grade"), list(profile.get("tags") or [])
+
+
+def _profile_fields(profiles: dict[str, dict], seat: dict) -> dict:
+    grade, tags = _seat_profile(profiles, seat.get("seat_code"))
+    return {"grade": grade, "tags": tags}
+
+
+def _top_seat(
+    seats: list[dict],
+    *,
+    field: str,
+    aliases: dict[str, str],
+    profiles: dict[str, dict],
+) -> dict | None:
     if not seats:
         return None
     best = max(seats, key=lambda seat: _dec(seat.get(field)))
     code = best.get("seat_code") or ""
+    grade, tags = _seat_profile(profiles, code)
     return {
         "name": best.get("name") or "",
         "seat_code": code or None,
         "seat_type": best.get("seat_type") or "normal",
         "alias": aliases.get(code) or None,
+        "grade": grade,
+        "tags": tags,
         "amount": str(_dec(best.get(field))),
     }
 
@@ -52,10 +75,15 @@ def enrich_lhb_rows(
     *,
     aliases: dict[str, str] | None = None,
     active: set[str] | None = None,
+    profiles: dict[str, dict] | None = None,
 ) -> list[dict]:
-    """给 `/market/lhb/detail` 的每条记录补页面列；`rows` 是 `LhbDetail.to_payload()` 输出。"""
+    """给 `/market/lhb/detail` 的每条记录补页面列；`rows` 是 `LhbDetail.to_payload()` 输出。
+
+    `profiles`：席位代码 → `{grade, tags}`（`lhb_seat_stats` 最新一版，调用方批量查）。
+    """
     aliases = aliases or {}
     active = active or set()
+    profiles = profiles or {}
     result: list[dict] = []
     for row in rows:
         buy_seats = list(row.get("seats_buy") or [])
@@ -68,11 +96,11 @@ def enrich_lhb_rows(
         accum = _dec(row.get("accum_amount"))
         ratio = (net / accum).quantize(Decimal("0.0001")) if accum > 0 else None
         seats_buy = [
-            {**seat, "alias": aliases.get(seat.get("seat_code") or "")}
+            {**seat, "alias": aliases.get(seat.get("seat_code") or ""), **_profile_fields(profiles, seat)}
             for seat in buy_seats
         ]
         seats_sell = [
-            {**seat, "alias": aliases.get(seat.get("seat_code") or "")}
+            {**seat, "alias": aliases.get(seat.get("seat_code") or ""), **_profile_fields(profiles, seat)}
             for seat in sell_seats
         ]
         result.append(
@@ -85,8 +113,12 @@ def enrich_lhb_rows(
                 "active_net": str(active_net),
                 "normal_net": str(normal),
                 "net_ratio": str(ratio) if ratio is not None else None,
-                "top_buy": _top_seat(buy_seats, field="buy", aliases=aliases),
-                "top_sell": _top_seat(sell_seats, field="sell", aliases=aliases),
+                "top_buy": _top_seat(
+                    buy_seats, field="buy", aliases=aliases, profiles=profiles
+                ),
+                "top_sell": _top_seat(
+                    sell_seats, field="sell", aliases=aliases, profiles=profiles
+                ),
             }
         )
     return result

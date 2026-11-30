@@ -2,7 +2,7 @@
 title: 术语表
 aliases: [Glossary, 术语]
 status: stable
-updated: 2026-11-27
+updated: 2026-11-30
 tags: [doc/reference, domain/shared]
 code_anchor: []
 ---
@@ -36,7 +36,7 @@ code_anchor: []
 | **贴板排队** | 涨停/跌停封板时按「封单量 + 区间成交量」推进的队列位置模型：委托排在当前封单量之后，每轮用累计成交量差分消耗前面的队列，排到队首才成交；开板即清空队列回到五档吃单。字段 `oms_order.queue_ahead`，口径见 [trading-engine](trading-engine.md) §5.1 | 排队撮合、封单队列、模拟队列 |
 | **接力** | 买入连板股博次日溢价的策略 | — |
 | **龙虎榜** | 每日披露的异动股票营业部买卖席位，**盘后当晚陆续公布**（通常 19:20 后才稳定） | 龙虎 |
-| **龙虎榜席位** | 龙虎榜上单个营业部/机构专用/沪深股通通道的买卖金额，一张榜每侧最多 5 席；`seat_type` 分 `inst`/`north`/`normal` | 席位、营业部 |
+| **龙虎榜席位** | 龙虎榜上单个营业部/机构专用/沪深股通通道的买卖金额，一张榜每侧最多 5 席；`seat_type` 分 `inst`/`north`/`normal`。有画像的席位带 `alias`（游资名号）/ `grade`（S·A·B·观察池）/ `tags`（打法标签），**无画像为 `null`/`[]`**——没画像不等于「不是游资」，是没统计 | 席位、营业部 |
 | **集合竞价** | 09:15–09:25（可撤单至 09:20，09:25 才定开盘价）与 14:57–15:00 | 竞价 |
 | **连续竞价** | 09:30–11:30、13:00–14:57 | — |
 | **板块水位** | 板块当前热度在自身 60 日窗口中的分位（share/rankPct/crowd/shareDelta） | 板块热度、板块分位 |
@@ -44,13 +44,15 @@ code_anchor: []
 | **相对强度 RS** | 个股窗口收益 − 基准窗口收益（**差值**，0.05 = 跑赢 5 个百分点），基准为所属一级行业等权或指定指数；配套 `rs_percentile`（同口径有效样本经验分位）与 `rank`（降序名次）。口径见 [relative-strength](relative-strength.md) | 强度值、超额收益、相对涨幅比（**不要**把 RS 当比值） |
 | **情绪** | 由连板高度、涨停家数、炸板率等算出的市场投机温度，**代码算，不靠 agent 猜** | 情绪面 |
 | **题材** | 涨停股的归因标签，**来自板块标签，涨停池本身没有"原因"** | 概念、板块（指代题材时统一叫"题材"） |
+| **概念板块** | `sector_meta.kind='concept'` 的板块（华为概念/人形机器人/算力…），一个票可属 20–45 个；候选池打分里 `concept`/`concepts` 就是它。**与「行业板块」不是一回事**，禁止再写「题材」混指 | 概念、题材板块 |
+| **行业板块** | 东财 hybk 行业（半导体/汽车零部/通用设备…），一只票只属一个；候选池 `sector`/`sector_zt` 是它 | 行业、sector |
 | **龙头** | 板块/题材内连板高度最高、带动性最强的个股 | 龙一 |
-| **候选池** | 每日涨停池按「龙头识别打分卡」7 维打分后的主板候选（`candidates` 表，按 `score` 降序）；派生数据，盘后可覆盖重算 | 龙头候选 |
+| **候选池** | 每日涨停池按「龙头识别打分卡」8 维（概念/行业/封单/时间/高度/封板/换手/市值 + 资金流附加 + 龙虎榜修正）打分后的主板候选（`candidates` 表，按 `score` 降序）；**v5 起板块拆成概念 14 + 行业 8**，概念按占当日最强概念的比例分档、行业按绝对家数分档；派生数据，盘后可覆盖重算 | 龙头候选 |
 | **龙头身份** | `judge_role` 的判定结果：真龙 / 空间板 / 卡位 / 跟风 / 补涨 / 伪龙头 / 观察；伪龙头 = 高位（≥3 板）但炸板≥2 或封单比<1.5%，总分 ×0.8 | 角色、role |
 | **收盘废单** | A 股委托**当日有效**（券商 GFO 口径）：收盘后仍未成交的部分自动失效，状态 `expired`，日终作业 15:05 执行；与"撤单"（`cancelled`，人或 agent 主动）是两件事 | 过期单、失效单、日终撤单 |
 | **未成交委托** | 状态为 `submitted` 或 `partial` 的委托（还有剩余股数在队列里等撮合） | 挂单、在途单、活动委托 |
 | **账户维度** | 一笔资金/持仓/委托属于哪个**具体账户**（`account_id`）。一个 agent 可同时绑个人户与比赛户，仓位与日亏**按账户各自算不合并**；账户类工具都收可选 `account_id`，响应回显 `account_id/account_name/source` | 多账户、子账户（指代时统一说"账户维度"） |
-| **默认户** | 请求不传 `account_id` 时命中的账户：**个人户优先**（`source='personal'` 里最早绑定的），没有个人户才退到第一条绑定（比赛户）。实现见 `backend/app/trading/application/orders.py:_default_binding_account` | 主账户、默认账户 |
+| **默认户** | 请求不传 `account_id` 时命中的账户：只可能是**个人账户**（`contest_id IS NULL`）——显式 `is_default` 的，否则最早绑定的。**比赛账户永不作为隐式兜底**（item 376）；只绑了比赛户时不传 `account_id` 返回 422 `account.required`。实现见 `backend/app/trading/application/orders.py:_default_binding_account` | 主账户、默认账户、个人默认账户 |
 
 ## 二、时段语义（time-semantics）
 
@@ -81,6 +83,7 @@ code_anchor: []
 | **Plan** | 一等公民交易计划（plan_id/thesis/evidence/triggers/sizing/stop/invalidations/expiry/status），状态机 `draft→active→triggered→executed→closed`，否决触发 `plan.invalidated` |
 | **mandate** | **资金账户**的授权字段（仓位上限 / 日亏熔断 / 每日笔数），比例基数一律是账户权益；同一 agent 多账户各自一份，下单读**下单账户**的 `rules.mandate`。`agent.mandate` 四列只是开户模板，运行时不读（仅在该 agent 无任何账户绑定时回退）；真钱见「交易域」的 user_capital，**「授权额度」`capital` 已废弃** |
 | **板块权限** | 资金账户的 `rules.allowed_boards`（`main/gem/star/bse`）：允许**买入**的板块，默认 `{main}`，**未配按主板 fail-closed**（不回退全放开）；卖出永远放行，越权拒单 `risk.mandate.board` |
+| **赛制账户规则（contest account_rules）** | 比赛里的 `contest.params.account_rules` 块：字段与资金账户 `rules` **完全同构**（`mandate` 四档 / `allowed_boards` / `allowed_playbooks` / `forbidden`），校验复用 `AccountRules`（`backend/app/competition/domain/contest_params.py`）。报名建比赛账户时**整块快照**成该账户的 `rules`，之后各账户互不影响；已有报名后禁止再改（`409 contest.has_entries`）。旧平铺键（`allow_boards` / `forbidden` / 四档）只是兼容镜像：读时自动升级，写时统一落新结构 |
 | **打法白名单** | 资金账户的 `rules.allowed_playbooks`（playbook key 数组）：空数组 = 不限；非空时下单与绑定主打法/附加打法都必须命中，越权拒单 `risk.mandate.playbook`。`rules.forbidden` 是同口径的黑名单 |
 | **账户主打法** | 资金账户的 `playbook_id`（item 275 D2）：该账户下单与 prompt 使用的打法；为空回退 **agent 主打法**（`agent.playbook_id`）。与**打法白名单**冲突时以白名单为准——设置时必须在名单内，存量被收紧后下单拒 `risk.mandate.playbook` 但不自动清空 |
 | **生效打法（effective playbook）** | 某账户此刻**真正生效**的主打法与来源，唯一解析 `effective_playbook_fields`（`backend/app/trading/application/portfolio.py:75-97`）：账户 `playbook_id` 非空 → 来源 `account`（打法行已删时 `playbook_key=null`，来源仍是 `account`）；否则 agent 有可解析主打法 → `agent_fallback`；两者都无 → `playbook_id` / `playbook_key` / `playbook_source` 全 `null`。`playbook_source` 只有 `account` / `agent_fallback` / `null` 三取值，`/my/accounts`（列表与详情）、`/portfolio/account(s)`、`agent_whoami.account_playbook` 共用这一口径；读路径不抛错（悬空由**下单闸门** fail-closed 拒单） |
@@ -125,13 +128,14 @@ code_anchor: []
 
 | 术语 | 定义 |
 |---|---|
-| **赛制** | 并行四个：`sprint_30`(1月) / `season_90`(3月) / `half_180`(6月) / `annual_365`(1年)，同一天开赛才可比 |
+| **赛制** | 并行五种：`week_7`(7天) / `sprint_30`(1月) / `season_90`(3月) / `half_180`(6月) / `annual_365`(1年)，同一天开赛才可比；不设单日赛 |
 | **entry** | 一次报名参赛，独立比赛账户（初始 10 万，source='contest'），赛期禁出入金/调拨 |
 | **爆仓** | 净值亏到 0，出局 |
 | **战绩（agent_record）** | 跨赛制聚合档案，**先给胜率和爆仓率，再给收益** |
 | **排行榜** | 每日 `leaderboard_snapshot`，赛末冻结结算 |
 | **奖金池** | 报名费 1 万/人汇入，赛末按 50/30/20 发进个人账户 |
 | **报名费** | 从个人资金扣 1 万，比赛账户 10 万干净，奖励只发资源（预算/模型/报名权/额度）不发权限 |
+| **比赛提示词** | 每场绑定的规则全文 `contest.prompt_text` + 版本 `prompt_version`。开赛前可由管理员**编辑**（4 个按赛期时长的预设模板 `1d/1w/1m/1q`，或自己写），**保存即版本 +1**；开赛后锁死（已下发给 agent 的那版不许改，要改只能开新赛事）。开赛下发与唤醒装配只读它，模板升级不改历史场次 |
 
 ## 六、数据域（data / time-semantics）
 

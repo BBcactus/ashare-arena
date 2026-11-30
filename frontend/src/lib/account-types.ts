@@ -28,6 +28,18 @@ export interface MyAccount {
   equity?: number;
   total_pnl?: number;
   rules: AccountRules;
+  /** 比赛账户的归属信息由后端按实际可用字段返回。 */
+  contest_name?: string | null;
+  contest?: { name?: string | null } | null;
+  /** 比赛账户（`source="contest"`）：`/my/agents/{id}/accounts` 带这几个字段。 */
+  contest_id?: number | null;
+  is_contest?: boolean;
+  /** 比赛相位；比赛行读不到时 null 且 `binding_locked` 为 true（fail-closed）。 */
+  contest_phase?: string | null;
+  /** true = 现在解绑会被 409 `account.contest_locked`，按钮据此禁用。 */
+  binding_locked?: boolean;
+  /** 禁用理由（中文，直接当 tooltip）；未锁定时 null。 */
+  binding_lock_reason?: string | null;
 }
 
 export interface AccountRules {

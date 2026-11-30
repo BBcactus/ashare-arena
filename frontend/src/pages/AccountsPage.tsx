@@ -4,15 +4,15 @@ import { useState } from "react";
 import { Bot, ChevronRight, Wallet } from "lucide-react";
 import { Link } from "react-router-dom";
 
-import { EmptyState, ErrorState } from "@/components/market/data-state";
+import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { AccountAgentBindingDialog } from "@/components/agents/account-agent-binding-dialog";
+import { AccountLifecycleActions } from "@/components/portfolio/account-lifecycle-actions";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
 } from "@/components/ui/card";
-import { Skeleton } from "@/components/ui/skeleton";
 import { useMyAccounts } from "@/lib/account-queries";
 import { useCapitalPool } from "@/lib/capital-queries";
 import { formatAmount } from "@/lib/format";
@@ -21,6 +21,7 @@ import { useMyAgents } from "@/lib/user-queries";
 import { useStrategyPlaybooks } from "@/lib/strategy-queries";
 import type { AccountPlaybookPresentation } from "@/components/portfolio/account-playbook";
 import { formatAccountPlaybook } from "@/components/portfolio/account-playbook";
+import { getAccountStatus } from "@/lib/account-status";
 
 function AccountRow({
   account,
@@ -32,6 +33,7 @@ function AccountRow({
   playbook: AccountPlaybookPresentation;
 }) {
   const [bindingOpen, setBindingOpen] = useState(false);
+  const status = getAccountStatus(account);
   const playbookName = `${playbook.name}${playbook.sourceLabel ? `（${playbook.sourceLabel}）` : ""}${playbook.hint ? `：${playbook.hint}` : ""}`;
   return (
     <Card className={cn("transition-colors hover:bg-accent/40", account.archived && "opacity-70")}>
@@ -40,7 +42,7 @@ function AccountRow({
         <Link to={`/me/accounts/${account.account_id}`} className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="truncate text-sm font-medium">{account.name}</span>
-            {account.archived ? <Badge variant="outline" className="text-[10px] font-normal">已归档</Badge> : null}
+            <Badge variant={status.kind === "contest" ? "secondary" : "outline"} className="text-[10px] font-normal">{status.label}</Badge>
             {account.bound_agent_id != null ? (
               <Badge variant="secondary" className="text-[10px] font-normal"><Bot className="mr-1 size-3" />{agentName}</Badge>
             ) : <Badge variant="outline" className="text-[10px] font-normal">未绑定</Badge>}
@@ -51,12 +53,14 @@ function AccountRow({
             <span className="max-w-40 truncate" title={playbookName}>主打法：{playbookName}</span>
           </div>
         </Link>
+        <AccountLifecycleActions account={account} compact />
         <Button
           type="button"
           size="sm"
           variant="outline"
           aria-label={`${account.bound_agent_id == null ? "绑定" : "改绑"} ${account.name} 的 agent`}
-          disabled={account.archived}
+          disabled={account.archived || account.binding_locked}
+          title={account.binding_lock_reason ?? undefined}
           onClick={() => setBindingOpen(true)}
         >
           {account.bound_agent_id == null ? "绑定 agent" : "改绑 agent"}
@@ -119,10 +123,7 @@ export function AccountsPage() {
       </div>
 
       {accountsQuery.isLoading ? (
-        <div className="space-y-2">
-          <Skeleton className="h-16 w-full" />
-          <Skeleton className="h-16 w-full" />
-        </div>
+        <TableSkeleton rows={2} />
       ) : accountsQuery.isError ? (
         <Card>
           <CardContent>

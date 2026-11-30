@@ -9,15 +9,17 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
 from app.shared.kernel.errors import Conflict, Forbidden, NotFound
-from app.shared.kernel.time import now_utc
+from app.shared.kernel.time import now_cn, now_utc, trade_date_of
 from app.trading.application.capital import announce_capital_change, refund_archived_account
+from app.trading.application.contest_gate import ensure_contest_binding_unlockable
 from app.trading.domain.account_rules import build_account_rules
-from app.trading.domain.models import Account, AccountBinding
+from app.trading.domain.models import Account, AccountBinding, OrderStatus
 from app.trading.domain.ports import TradingRepository
 
 
@@ -79,7 +81,11 @@ class BindAccountPlaybook:
 
 @dataclass(slots=True)
 class BindAccount:
-    """把账户授权给 agent（首个绑定自动成默认，重复绑定幂等）。
+    """把账户授权给 agent（首个**个人**账户自动成默认，重复绑定幂等）。
+
+    比赛账户（`source='contest'`）永不设为默认：报名会自动绑比赛户，若它占默认位，
+    不传 `account_id` 的下单/查询就会落到比赛户（item 376）。
+
 
     D3 起绑户前先校验**目标账户**的存量主打法（`_check_stored_playbook`）：
     账户打法优先、越白名单时不会静默回退，绑完就废户，所以在绑定这一刻拒绝。
@@ -103,6 +109,12 @@ class BindAccount:
             raise NotFound("账户不存在", code="account.not_found")
         if account.archived:
             raise Conflict("账户已归档，不能绑定", code="account.archived")
+        if account.is_contest and is_default:
+            raise Conflict(
+                "比赛账户不能设为默认账户；下单/查询时显式传 account_id",
+                code="account.contest_not_default",
+                detail={"account_id": str(account.id), "contest_id": account.contest_id},
+            )
         await self._check_stored_playbook(account)
 
         # 一个账户同时只能绑一个 agent：被别人占着就明确报出来（并发下还有唯一索引兜底）
@@ -124,8 +136,9 @@ class BindAccount:
             return active, False
 
         existing = await self.repo.get_binding(agent_id, account_id, active_only=False)
+        # item 376：首个绑定自动成默认只对个人账户生效；比赛账户永远不做隐式默认户。
         first = not await self.repo.list_bindings_by_agent(agent_id)
-        if first:
+        if first and not account.is_contest:
             is_default = True
 
         if existing is not None:  # 复活软撤销的绑定
@@ -216,11 +229,29 @@ class BindAccount:
 class UnbindAccount:
     repo: TradingRepository
 
-    async def execute(self, *, agent_id: UUID, account_id: UUID) -> tuple[AccountBinding, int | None]:
-        """撤销绑定；若撤的是默认，把剩下最新的一个提升为默认（返回它的 account_id）。"""
+    async def execute(
+        self,
+        *,
+        agent_id: UUID,
+        account_id: UUID,
+        by_system: bool = False,
+        today: date | None = None,
+    ) -> tuple[AccountBinding, int | None]:
+        """撤销绑定；若撤的是默认，把剩下最新的**个人**账户提升为默认（返回它的 account_id）。
+
+        item 378：比赛账户在赛期内与参赛 agent **强绑定**，用户/agent 通道不许解，
+        `by_system=True` 才是系统动作（赛后归档、管理员处置、agent 删除），后者不做相位判断。
+        `today` 由调用方传交易日，便于测试；缺省取北京时间的交易日。
+        """
         binding = await self.repo.get_binding(agent_id, account_id)
         if binding is None:
             raise NotFound("绑定不存在", code="binding.not_found")
+        if not by_system:
+            account = await self.repo.get_account(binding.account_id)
+            if account is not None:
+                await ensure_contest_binding_unlockable(
+                    self.repo, account, today=today or trade_date_of(now_cn())
+                )
         revoked = AccountBinding(
             id=binding.id,
             agent_id=binding.agent_id,
@@ -241,8 +272,8 @@ class UnbindAccount:
                 for b in await self.repo.list_bindings_by_agent(agent_id)
                 if b.id != binding.id
             ]
-            if rest:
-                heir = rest[0]  # 仓储按 is_default、created_at desc、id desc 排序
+            heir = await self._personal_heir(rest)
+            if heir is not None:
                 await self.repo.save_binding(
                     AccountBinding(
                         id=heir.id,
@@ -259,6 +290,16 @@ class UnbindAccount:
         await self.repo.commit()
         return revoked, promoted
 
+    async def _personal_heir(
+        self, bindings: list[AccountBinding]
+    ) -> AccountBinding | None:
+        """撤默认后的继任者只从**个人账户**里选（item 376：比赛账户不当默认户）。"""
+        for binding in bindings:
+            account = await self.repo.get_account(binding.account_id)
+            if account is not None and not account.is_contest:
+                return binding
+        return None
+
 
 @dataclass(slots=True)
 class SetDefaultAccount:
@@ -268,6 +309,13 @@ class SetDefaultAccount:
         binding = await self.repo.get_binding(agent_id, account_id)
         if binding is None:
             raise NotFound("绑定不存在", code="binding.not_found")
+        account = await self.repo.get_account(account_id)
+        if account is not None and account.is_contest:
+            raise Conflict(
+                "比赛账户不能设为默认账户；下单/查询时显式传 account_id",
+                code="account.contest_not_default",
+                detail={"account_id": str(account.id), "contest_id": account.contest_id},
+            )
         if binding.is_default:
             return binding
         switcher = BindAccount(self.repo)
@@ -349,17 +397,28 @@ class RenameAccount:
 
 
 @dataclass(slots=True)
+class ArchiveOutcome:
+    """归档结果：账户本体 + 退回本金池的金额（0 = 没有可退的钱）。"""
+
+    account: Account
+    refunded: Decimal
+
+
+@dataclass(slots=True)
 class ArchiveAccount:
     """归档账户：撤掉所有在用绑定，账户退出下单解析与汇总，历史记录全保留。"""
 
     repo: TradingRepository
 
     async def execute(self, *, account_id: UUID) -> Account:
+        return (await self.archive(account_id=account_id)).account
+
+    async def archive(self, *, account_id: UUID) -> ArchiveOutcome:
         account = await self.repo.get_account(account_id)
         if account is None:
             raise NotFound("账户不存在", code="account.not_found")
         if account.archived:
-            return account
+            return ArchiveOutcome(account=account, refunded=Decimal(0))
         for binding in await self.repo.list_bindings_by_account(account_id):
             await self.repo.save_binding(
                 AccountBinding(
@@ -377,13 +436,16 @@ class ArchiveAccount:
         account.archived_at = now_utc()
         await self.repo.save_account(account)
         # 销户即退钱：可用现金全额退回用户本金池（找不到归属用户则跳过）
-        await refund_archived_account(self.repo, account)
+        transfer = await refund_archived_account(self.repo, account)
         # 归档是 agent 必须知道的事（§5.8.4：不要再用它下单），钱已退回、余额为 0
         await announce_capital_change(
             self.repo, account, kind="account_archived", amount=None, reason="账户已归档"
         )
         await self.repo.commit()
-        return account
+        return ArchiveOutcome(
+            account=account,
+            refunded=transfer.amount if transfer is not None else Decimal(0),
+        )
 
 
 @dataclass(slots=True)
@@ -421,6 +483,96 @@ class DeleteAccount:
                 code="account.has_records",
                 detail=counts,
             )
+        await self.repo.delete_bindings_by_account(account_id)
+        await self.repo.delete_account(account_id)
+        await self.repo.commit()
+        return counts
+
+
+@dataclass(slots=True)
+class ArchivePersonalAccount:
+    """owner 自助归档：先收口再归档，钱按既有口径回本金池。
+
+    与管理员 `ArchiveAccount` 的差别只有前置闸门，不动资金口径：
+
+    - **比赛账户一律拒绝**（`account.contest_locked`）：比赛还没结束就把本金抽走会
+      让榜单与结算对不上，赛后由 `release_contest_account` 统一归档；
+    - **有持仓 / 在途委托一律拒绝**（`account.has_open_exposure`）：`refund_archived_account`
+      只退可用现金，持仓市值和在途冻结会凭空蒸发，所以要求先平仓、撤单；
+    - 已归档直接返回（幂等），不重复退款（第二次可用现金已为 0）。
+    """
+
+    repo: TradingRepository
+
+    async def execute(self, *, account_id: UUID) -> ArchiveOutcome:
+        account = await self.repo.get_account(account_id)
+        if account is None:
+            raise NotFound("账户不存在", code="account.not_found")
+        if account.is_contest:
+            raise Conflict(
+                "比赛账户不能在赛期内归档，赛后由系统统一处理",
+                code="account.contest_locked",
+                detail={"contest_id": str(account.contest_id)},
+            )
+        if account.archived:
+            return ArchiveOutcome(account=account, refunded=Decimal(0))
+        positions = await self.repo.list_positions(account_id)
+        open_orders = await self.repo.list_orders(
+            account_id,
+            statuses=[OrderStatus.SUBMITTED, OrderStatus.PARTIAL],
+            limit=100,
+        )
+        if positions or open_orders:
+            raise Conflict(
+                "账户还有持仓或未成交委托，请先平仓、撤单后再归档",
+                code="account.has_open_exposure",
+                detail={
+                    "positions": len(positions),
+                    "open_orders": len(open_orders),
+                },
+            )
+        return await ArchiveAccount(self.repo).archive(account_id=account_id)
+
+
+@dataclass(slots=True)
+class DeletePersonalAccount:
+    """owner 自助物理删除：只删「已归档 + 无流水 + 无持仓 + 无在途委托」的空账户。
+
+    有交易/资金流水的账户删掉就丢了审计与对账依据，只能归档（用户 2026-12-01 口径）。
+    """
+
+    repo: TradingRepository
+
+    async def execute(self, *, account_id: UUID) -> dict[str, int]:
+        account = await self.repo.get_account(account_id)
+        if account is None:
+            raise NotFound("账户不存在", code="account.not_found")
+        if account.is_contest:
+            raise Conflict(
+                "比赛账户不能在赛期内删除，赛后由系统统一处理",
+                code="account.contest_locked",
+                detail={"contest_id": str(account.contest_id)},
+            )
+        if not account.archived:
+            raise Conflict(
+                "账户要先归档（归档会把可用现金退回本金池）才能删除",
+                code="account.not_archived",
+            )
+        if account.available_cash > 0:
+            # 归档本该把钱退干净；还有余额说明找不到归属用户，删了钱就丢了
+            raise Conflict(
+                "账户还有未退回本金池的资金，不能删除",
+                code="account.has_balance",
+                detail={"available_cash": str(account.available_cash)},
+            )
+        counts = await self.repo.count_account_activity(account_id)
+        if counts.get("total", 0) > 0:
+            raise Conflict(
+                "账户有交易或资金流水，只能归档不能删除",
+                code="account.has_records",
+                detail=counts,
+            )
+        # 绑定行外键 RESTRICT：归档已撤销绑定，但历史行还在，删账户要一起清掉
         await self.repo.delete_bindings_by_account(account_id)
         await self.repo.delete_account(account_id)
         await self.repo.commit()

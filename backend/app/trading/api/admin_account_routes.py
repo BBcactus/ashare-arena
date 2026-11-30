@@ -330,9 +330,16 @@ async def admin_bind_account(
 async def admin_unbind_account(
     request: Request, account_id: UUID, agent_id: UUID, admin: _AdminWriteDep
 ):
+    """管理员强制解绑：比赛账户同样放行（item 378「系统动作不受限」）。
+
+    用户通道（`DELETE /my/agents/{agent_id}/accounts/{account_id}`）会被
+    `account.contest_locked` 拒掉，这条是唯一的人工处置出口，所以必须 `by_system=True`。
+    """
     container = _container(request)
     async with container.repo_scope() as repo:
-        await UnbindAccount(repo).execute(agent_id=agent_id, account_id=account_id)
+        await UnbindAccount(repo).execute(
+            agent_id=agent_id, account_id=account_id, by_system=True
+        )
         await audit_record(
             repo.session,
             AuditRecord(

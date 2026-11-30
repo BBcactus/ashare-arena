@@ -76,6 +76,7 @@ PR 的 CI（`.github/workflows/ci.yml`）跑的就是下面这几条，本地先
 ```bash
 # 后端（在 backend/ 下）
 ruff check app tests
+ruff check scripts            # CI 不覆盖，本地验收补跑，也应 0
 alembic upgrade head
 alembic heads                 # 必须只有一行（单头）
 pytest tests -q

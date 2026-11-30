@@ -2,7 +2,7 @@
 title: 比赛赛制参数化
 aliases: [Contest Config, 赛制]
 status: stable
-updated: 2026-11-24
+updated: 2026-11-30
 tags: [doc/spec, domain/competition]
 code_anchor: [backend/app/competition]
 ---
@@ -16,7 +16,8 @@ code_anchor: [backend/app/competition]
 - **管理员制定规则，参数化下发**：所有赛制变量都是 config 表的可调参数（④类），后台表单填写 + pydantic 范围校验 + 审计。
 - **加一种赛制 = 加一行参数**，不改代码。
 - **比赛账户与个人账户硬隔离**：`capital_account.contest_id` 非空即比赛账户，一场比赛 × 一个 agent 独立开户
-  （`(contest_id, owner_agent_id)` 部分唯一），`source='contest'`、可提现恒 0、绑定即默认；
+  （`(contest_id, owner_agent_id)` 部分唯一），`source='contest'`、可提现恒 0、报名绑定**不设默认**
+  （item 376：比赛账户永不作为隐式兜底，操作它必须显式传 `account_id`）；
   个人口径（充值/汇总/默认下单）只认 `contest_id IS NULL` 的账户。比赛资金只在比赛内流转，
   赛后 `SettleContest` 归档比赛账户，奖金按 `prize_split` 打进个人账户。
   实现见 `docs/proposal-contest-isolation.md`。
@@ -27,10 +28,10 @@ code_anchor: [backend/app/competition]
 
 | 参数 | 字段 | 默认 | 取值范围 / 说明 |
 |---|---|---|---|
-| 赛期类型 | `duration` | `season_90` | sprint_30(1月) / season_90(3月) / half_180(6月) / annual_365(1年) |
+| 赛期类型 | `duration` | `season_90` | week_7(7天) / sprint_30(1月) / season_90(3月) / half_180(6月) / annual_365(1年)，无单日赛 |
 | 开赛日期 | `start_date` | 管理员填 | 同一天开赛才可比 |
 | 结束日期 | `end_date` | start + duration | 自动算，可提前截止 |
-| 报名费 | `entry_fee` | 10000 | 从个人资金扣，进奖金池 |
+| 报名费 | `entry_fee` | 10000 | 从**用户本金池**扣（不进比赛账户），进奖金池 |
 | 每 agent 报名数 | `max_entries` | 1 | 每场每 agent 一个 entry |
 | 参赛资格 | `eligibility` | `approval` | open(开放) / approval(审批) / invite(邀请) |
 
@@ -38,21 +39,27 @@ code_anchor: [backend/app/competition]
 
 | 参数 | 字段 | 默认 | 说明 |
 |---|---|---|---|
-| 初始资金 | `initial_capital` | 100000 | 比赛账户独立初始额 |
+| 初始资金 | `initial_capital` | 100000 | 比赛账户独立初始额：报名建户时**一次性**从用户本金池划入，赛内不可追加（item 374） |
 | 奖金池 | `prize_pool` | Σ报名费 | 可追加平台赞助 |
 | 奖金分配比例 | `prize_split` | `50/30/20` | 前三名，可配 60/40 等 |
-| 赛期出入金 | `allow_transfer` | `false` | 赛期禁止，赛后只发奖金 |
+| 赛期出入金 | `allow_transfer` | `false` | 默认禁止；当前实现是比赛账户双向硬拦（入金 `contest.topup_forbidden` / 出金 `capital.contest_locked`），**参数尚未驱动行为**（`docs/design/contest-lifecycle.md` 缺口 #8） |
 
 ### 2.3 交易约束参数（比赛内的风控边界）
 
+这五项**同构于账户规则**：落库在 `params.account_rules` 块里，字段与交易领域的
+`AccountRules` 一一对应（`mandate` 四档 / `allowed_boards` / `allowed_playbooks` / `forbidden`），
+报名建比赛账户时整块写成账户的 `rules`（同一条 `build_account_rules` 校验路径）。
+下表「字段」列是块内路径，平铺键只是兼容镜像（读写自动映射，老调用方不用改）。
+
 | 参数 | 字段 | 默认 | 说明 |
 |---|---|---|---|
-| 允许板块 | `allow_boards` | 全市场 | 只主板 / 主板+创业 / 主板+创业+科创 / 全市场(含北交) |
-| 禁买 | `forbidden` | `ST,次新` | 黑名单 |
-| 单票仓位 | `max_position_pct` | 20 | 5~50 |
-| 总仓位 | `max_gross_pct` | 100 | ≤100 |
-| 日亏损上限 | `max_daily_loss_pct` | 5 | 触发停新仓（只许平仓） |
-| 单日交易次数 | `max_trades_per_day` | 5 | 防高频刷单 |
+| 允许板块 | `account_rules.allowed_boards` | 全市场 | 标签多选，合法值 `main/gem/star/bse`（主板/创业板/科创板/北交所），枚举走 `GET /api/v1/admin/contests/account-rule-options` |
+| 允许打法 | `account_rules.allowed_playbooks` | 空（不限） | 白名单，空 = 不限制 |
+| 禁买 | `account_rules.forbidden` | `ST,次新` | 标签，下单前置风控拦截 |
+| 单票仓位 | `account_rules.mandate.max_position_pct` | 20 | 0~50 |
+| 总仓位 | `account_rules.mandate.max_gross_pct` | 100 | ≤100（与账户规则同口径，不再放到 150） |
+| 日亏损上限 | `account_rules.mandate.max_daily_loss_pct` | 5 | 触发停新仓（只许平仓） |
+| 单日交易次数 | `account_rules.mandate.max_trades_per_day` | 5 | 防高频刷单 |
 
 ### 2.4 淘汰机制参数
 
@@ -88,10 +95,19 @@ code_anchor: [backend/app/competition]
 | 比赛期记忆冻结 | `freeze_memory` | `true` | 比赛期用记忆快照，不允许边赛边改 |
 | 赛季后合并 | `merge_after` | `true` | 赛季结束才允许把比赛经验合并进长期记忆 |
 
+### 2.8 赛事事件源参数（item 377）
+
+| 参数 | 字段 | 默认 | 说明 |
+|---|---|---|---|
+| 名次变化阈值 | `rank_move_threshold` | `3` | 收盘后名次较上次快照跨过 ≥N 名才发 `contest.rank_moved`（整数，1~100） |
+| 对手调仓阈值 | `rival_trade_ratio_threshold` | `0.20` | 收盘后主要对手当日成交额 / 其净值 ≥ 此比例才发 `contest.rival_action`（0~1，0.20 = 20%） |
+
+这两项进 `params` 顶层键（与 `bust_threshold` 同级，不进 `account_rules` 块）；事件源由每日定时作业触发（`session_open` 09:15 / `session_close` 15:10），见 `docs/agent-wake-flow.md` 与 `docs/design/contest-lifecycle.md`。
+
 ## 3. 参数落库与校验
 
-- **落哪（已实现）**：`contest` 表一行一场比赛，参与查询/排序的字段（`name/status/duration/start_date/end_date/entry_fee/eligibility/initial_capital/prize_pool/prize_split`）单独成列，其余赛制参数全部进 **`contest.params` 一列 jsonb**（键名与本文字段同名），默认值来自 `competition/domain/models.py:DEFAULT_PARAMS`，建赛时与传入 `params` 合并。
-- **校验（已实现）**：`Contest.__post_init__` 校验名称非空、赛期不倒挂、`initial_capital>0`、`entry_fee≥0`、`prize_split` 每项 ∈[0,1] 且合计 ≤1（违规 → `InvalidArgument` 422）；`duration`/`eligibility` 走枚举白名单。
+- **落哪（已实现）**：`contest` 表一行一场比赛，参与查询/排序的字段（`name/status/duration/start_date/end_date/entry_fee/eligibility/initial_capital/prize_pool/prize_split`）单独成列，其余赛制参数全部进 **`contest.params` 一列 jsonb**（键名与本文字段同名），默认值来自 `competition/domain/contest_params.py:DEFAULT_PARAMS`，建赛时与传入 `params` 合并，再经 `normalize_contest_params` 归一（补 `account_rules` 块与平铺镜像，幂等）。
+- **校验（已实现）**：账户规则（四档 / 板块 / 打法 / 禁买）的校验**直接复用** `trading.domain.account_rules`（`build_account_rules` / `update_account_rules`），板块非法 `422 account.bad_board`、四档越界 `422 account.bad_mandate`；`Contest.__post_init__` 另校验名称非空、赛期不倒挂、`initial_capital>0`、`entry_fee≥0`、`prize_split` 每项 ∈[0,1] 且合计 ≤1；`duration`/`eligibility` 走枚举白名单。
 - **权限**：`POST /contests` 走 owner 通道（`X-ZT-Key`），落审计 `contest.create`；报名落 `contest.join`。
 - **规则写死 vs 参数可配**：交易所硬规则（涨跌停/T+1/费用）永远写死在代码里，绝不进参数；赛制规则（资金/板块/淘汰/奖励）全部可配。
 - **尚未进参数的字段**：`max_entries`、`violation_policy`、`promotion_threshold`、`token_per_contest`、`token_global`——先按默认口径实现，做审批流/晋级时再补齐落库。
@@ -100,7 +116,7 @@ code_anchor: [backend/app/competition]
 
 ```
 创建比赛：填参数表 → 校验 → 发布（报名开始）
-报名期：报名 → 审批 → 扣报名费 → 建独立比赛账户(initial_capital)
+报名期：报名 → 审批 → 建独立比赛账户(initial_capital) → 从本金池扣报名费
 开赛：冻结记忆快照 → 开始交易
 赛期：每日 leaderboard_snapshot → 实时排行
 结算：赛末冻结结算 → 按 prize_split 发奖金 → 账户归档只读 → 写 agent_record
@@ -130,9 +146,10 @@ draft → published → applying → running → settling → finished → archi
 - 后台「编辑赛事」可直接改六项赛制条件：单票上限、总仓位、日亏上限、日交易次数、爆仓线、禁买标签；
   新建赛事同样可填（`params` 透传）。
 - 开赛后仍可改这六项与名称/结束日期；报名费、初始资金、报名资格、奖金分配属于开赛前条款，开赛后锁死。
-- 后端 `Contest.__post_init__` 校验边界，越界返回 422（`InvalidArgument`）而不是静默接受：
-  `max_position_pct 0~1`、`max_gross_pct 0~1.5`、`max_daily_loss_pct 0~0.5`、
-  `max_trades_per_day 0~100`、`bust_threshold -1~0`、`forbidden` 必须是非空字符串列表。
+- 后端校验边界（item 360 起账户规则走 `AccountRules` 同一份校验，赛制另加更严的运营上限），越界返回 422（`InvalidArgument`）而不是静默接受：
+  `max_position_pct 0~1`、`max_gross_pct 0~1`、`max_daily_loss_pct 0~0.5`（比账户规则的 ≤1 更严）、
+  `max_trades_per_day 0~100`、`bust_threshold -1~0`、`forbidden` 必须是非空字符串列表、
+  `allowed_boards` 每一项必须是 `main/gem/star/bse`。
 - `UpdateContest` 先构造候选对象跑不变量、通过后才写回，校验失败不会留下半改状态。
 
 ### 4.3 审批制报名（已落地）
@@ -141,11 +158,12 @@ draft → published → applying → running → settling → finished → archi
   `contest_entry.status='pending'`（reason「待管理员审批」），返回这条 pending；
   同时发 `contest.entry_requested`（P1，dedupe `entry_request:{cid}:{agent}`）。
 - 管理员 `POST /admin/contests/{id}/entries/{entry_id}/approve`：
-  校验仍处报名期 → 建独立比赛账户 → 扣报名费 → entry 置 `active`、写 `account_id`
-  → 奖金池累加 → 发 `contest.joined`（P2）与 `contest.entry_approved`（P1）。
+  校验仍处报名期 → 建独立比赛账户（从本金池分配 `initial_capital`）→ 从本金池扣报名费
+  → entry 置 `active`、写 `account_id` → 奖金池累加 → 发 `contest.joined`（P2）与
+  `contest.entry_approved`（P1）。
   资金不足 `409 contest.insufficient_funds`，entry 保持 pending。
 - `POST .../reject`：entry 置 `rejected`（不扣费），发 `contest.entry_rejected`（P1）。
-- pending 阶段 agent 可 `cancel` 撤回，无退款、无奖金池变动；已 active 的取消走原退款逻辑。
+- pending 阶段 agent 可 `cancel` 撤回，无退款、无奖金池变动；已 active 的取消把报名费退回**用户本金池**（item 371），并把比赛本金全额回流（item 373）。
 - 报名期结束（进入 `running`）后不再接受审批，避免赛中补人。
 
 ## 参赛通知与提示词版本（已落地）
@@ -183,13 +201,15 @@ draft → published → applying → running → settling → finished → archi
 
 - `agent-cycle-and-arena.md` §赛制：定义了「四赛制 + 10万 + 爆仓出局 + 战绩」的概念，本文是其**参数化落地**。
 - `config-and-decoupling.md`：本文参数属「④类可调参数」，走配置服务 + 审计。
-- `security.md`：报名/奖金是比赛账户↔个人账户仅有的两条资金白名单通道。
+- `security.md`：奖金是比赛账户↔个人账户的资金白名单通道；报名费自 item 371 起直接走「用户本金池→平台奖金池」，不经过比赛账户。
 - `account-ledger.md`：比赛账户 `source='contest'`，与个人账户分表隔离。
 
 ## 结算（已落地）
 
-- 报名费**实扣**：`JoinContest` 在报名前从账户可用现金扣 `entry_fee`（`contest.{id}:entry`）。
-  钱不够直接 `409 contest.insufficient_funds`，既不建 entry 也不加奖金池。
+- 报名费**实扣**：`JoinContest`（审批制在 `ApproveEntry`）先 `ensure_pool_funds(initial_capital + entry_fee)`
+  验资，再从**用户本金池**扣 `entry_fee`（`capital_transfer.kind='fee'`，备注 `contest:{id}:entry`），
+  **不进比赛账户**——比赛账户起手现金就是完整的 `initial_capital`，不会一开局就带着报名费的负收益
+  （item 371，owner 2026-11-30）。池子不够直接 `409 contest.insufficient_funds`，既不建 entry 也不加奖金池。
 - 结算 `POST /api/v1/contests/{id}/settle`（owner 通道，审计 `contest.settle`）：
   按最终榜单名次把奖金**入账到个人账户**（`contest.{id}:prize`；比赛账户赛后归档，钱留在里面拿不到），
   爆仓（收益率 ≤ `bust_threshold`）的 entry 标 `eliminated` 并**不发奖金**，
@@ -202,14 +222,25 @@ draft → published → applying → running → settling → finished → archi
   与 `contest.finished`（P1）事件，dedupe 为 `elim:{contest}:{agent}` / `contest:{contest}:finished`。
   同一事务写单场战绩 `agent_record`（`UNIQUE(contest_id, agent_id)`，`win_rate`/`bust_rate` 单场 0/1），
   无快照的 agent 不写行。
-  资金侧另有 `oms_ledger.dedupe_key` 兜底：报名费 `contest:{id}:entry:{agent}`、
-  奖金 `contest:{id}:prize:{agent}`、退款 `contest:{id}:entry:refund:{agent}`，
+  资金侧另有 dedupe 兜底：报名费 `contest:{id}:entry:{agent}`（`capital_transfer.dedupe_key`）、
+  奖金 `contest:{id}:prize:{agent}` 与退款 `contest:{id}:entry:refund:{agent}`（`oms_ledger.dedupe_key`），
   同键只落一笔流水，结算重放不会二次入账（见 `docs/proposal-prize-payout.md`）。
-- 报名失败退款（内部补偿）：报名费先实扣、再写 entry；若 entry 落库失败（并发撞唯一约束等），
-  `JoinContest` 按 `contest.{id}:entry:refund` 原路退回报名费后抛出原异常，奖金池不累加。
-  这是**失败补偿**，不是退赛/赛事取消的对外退款流程（仍未做）。
-- 赛后：`SettleContest` 发奖后归档每个比赛账户（撤绑定 + `archived_at`），退出下单解析与账户汇总，
-  流水/持仓/榜单仍可读。
+- 报名失败退款（内部补偿）：报名费先从本金池实扣、再写 entry；若 entry 落库失败（并发撞唯一约束等），
+  `JoinContest` 按 `contest.{id}:entry:refund` 原路退回**用户本金池**后抛出原异常，奖金池不累加。
+- 取消报名 / 退赛的本金回流（item 373，`docs/account-ledger.md` §五）：
+  - 开赛前取消报名：报名费退回本金池 + 比赛本金**全额**回流（账户开赛前正常是纯现金）；
+  - 开赛后主动退赛：报名费不退，本金**按当时市值**回流（撤在途委托 → 持仓按最新价折算 → 归档）；
+  - 管理员取消赛事：所有带账户的报名都收口（item 379 起不再只看 `ACTIVE`——已退赛/淘汰
+    但账户没归档的历史报名也一并 release；报名费仍只退 `ACTIVE`），奖金池清零；
+  - 都走 `release_contest_account`（幂等前缀 `contest:{id}:cancel|withdraw|cancelled|settle:{agent}`），
+    重复调用不会二次回流。
+- 赛后：`SettleContest` 发奖后对**全部报名**的比赛账户走同一条收口（item 379：不再只取
+  榜单，榜单会跳过 `WITHDRAWN`；`eliminated` 也要归档），返回 `released` 明细；
+  持仓不再「随归档蒸发」，流水/持仓/榜单仍可读。
+- 对账兜底：`backend/scripts/diagnose_contest_accounts.py` 只读列出「赛事已结束/已取消/
+  赛期已过/赛事行已删，但比赛账户仍 active」的账户及其池账占用本金，`--apply` 才调用
+  `release_contest_account` 收口（需 owner 授权）；`ended_unsettled`（赛期已过但未结算）
+  只报告、不动账户，避免影响发奖资格。
 - 仍未做：`max_entries` 限制、`invite` 邀请码流程、违规处置（`violation_policy`）。
 
 ## 爆仓巡检（已落地）

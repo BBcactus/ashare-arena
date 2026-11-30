@@ -3,6 +3,7 @@
 数字归工具：净值、收益率、奖金都由这里算好再给前端；agent 只负责交易。
 缺数据写 `gap`（账户还没建、行情拿不到），不当 0。
 """
+
 from __future__ import annotations
 
 import logging
@@ -10,13 +11,22 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
+from app.competition.domain.account_name import contest_account_name
+from app.competition.domain.contest_params import (
+    ACCOUNT_RULES_KEY,
+    apply_contest_params,
+    contest_account_rules,
+)
 from app.competition.domain.contest_prompt import (
     CONTEST_PROMPT_VERSION,
+    PROMPT_EDITABLE_STATUSES,
+    prompt_editable,
     render_contest_prompt,
     rules_summary,
 )
 from app.competition.domain.models import (
     CONTEST_ANNOUNCED_EVENT,
+    CONTEST_AUTONOMY_EVENTS,
     DEFAULT_PARAMS,
     DURATION_DAYS,
     ZERO,
@@ -31,54 +41,74 @@ from app.competition.domain.models import (
 from app.competition.domain.ports import (
     AgentBrief,
     AgentDirectoryPort,
+    ContestAccountRelease,
     ContestRepositoryPort,
     TradingAccountPort,
 )
+from app.competition.domain.subscription import CONTEST_SUBSCRIPTION_EVENTS
+from app.competition.domain.visibility import contest_visibility
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.result import ok
 from app.shared.kernel.time import now_cn, to_beijing_iso, trade_date_of
+from app.trading.domain.account_rules import MANDATE_FIELDS
 
 MAX_CONTESTS_PER_LIST = 200
 MAX_LEADERBOARD_ROWS = 200
 
-#: 赛制 params 里映射到账户 mandate 的四档键（与 trading.domain.account_rules 同名）
-_MANDATE_PARAM_KEYS: tuple[str, ...] = (
-    "max_position_pct",
-    "max_gross_pct",
-    "max_daily_loss_pct",
-    "max_trades_per_day",
-)
+#: 已建户后锁定的 params 键：账户规则的快照面（旧平铺键 + 新结构整块）
+_LOCKED_RULE_KEYS: frozenset[str] = frozenset({*MANDATE_FIELDS, "allow_boards", ACCOUNT_RULES_KEY})
 
 
 def _contest_rules_spec(contest: Contest) -> dict[str, object]:
-    """把赛制参数转成账户规则入参（item 275 S3，设计 §5.3 / §7.2）。
+    """把赛制参数转成账户规则入参（item 275 S3 / 360）。
 
-    `contest.params` 是唯一事实源，账户规则只是报名时的快照：
-    - 四档取 params 同名键，缺失由 `build_account_rules` 回落 settings 默认；
-    - `allow_boards`：`"all"` → 全板块，数组 → 子集，缺失 / 空数组 → `{main}`；
-    - `forbidden`：缺省空（空 = 不禁）；
-    - 打法白名单赛制暂未定义 → 空（不限），未来接 `params["allowed_playbooks"]`。
+    `contest.params` 是唯一事实源，账户规则只是报名时的快照。映射本身在
+    `competition.domain.contest_params`（与账户配置同构、同一份校验），这里只负责
+    取 `AccountRules.to_payload()`——比赛账户预分配与账户自助配置落到同一结构上。
     """
-    params = contest.params or {}
-    boards = params.get("allow_boards")
-    if isinstance(boards, (list, tuple)) and not boards:
-        # 空 = 没配，按 fail-closed 落 {main}；「一个板块都不许」不属于赛制语义。
-        boards = None
-    return {
-        "mandate": {
-            key: params[key]
-            for key in _MANDATE_PARAM_KEYS
-            if params.get(key) is not None
-        },
-        "allowed_boards": boards,
-        # 赛制暂未定义打法白名单；将来加 `contest.params["allowed_playbooks"]` 即可。
-        "allowed_playbooks": [],
-        "forbidden": params.get("forbidden") or [],
-    }
+    return contest_account_rules(contest.params).to_payload()
 
 
 logger = logging.getLogger(__name__)
+
+
+def _validated_prompt(text: str | None) -> str:
+    """提示词文本校验：空/纯空白一律 422，不做「静默退回模板」的兜底。
+
+    返回原文（不 strip）：落库的是管理员提交的那份，展示与导出不改字。
+    """
+    if text is None or not text.strip():
+        raise InvalidArgument("提示词不能为空", code="contest.prompt_empty")
+    return text
+
+
+def _ensure_prompt_ready_to_start(contest: Contest) -> None:
+    """开赛闸门（item 365）：没有提示词就没有赛制，agent 拿不到规则不能开赛。
+
+    - 本功能上线前建的老场次（`prompt_text` / `prompt_version` 均为 None）会在
+      开赛下发时由 `AnnounceContest` 按模板补绑，等价于「有规则」，放行；
+    - 显式存了空白正文（`""` / 纯空白）的场次拒绝，422 `contest.prompt_empty`，
+      与编辑入口同一错误码与文案。
+    """
+    if contest.prompt_text is None and contest.prompt_version is None:
+        return
+    if contest.prompt_text is None or not contest.prompt_text.strip():
+        raise InvalidArgument("开赛前必须填写比赛提示词", code="contest.prompt_empty")
+
+
+def _ensure_prompt_editable(contest: Contest) -> None:
+    """提示词只在未开赛（草稿/发布/报名中）可改；否则 409。"""
+    phase = contest.phase(trade_date_of(now_cn()))
+    if phase in PROMPT_EDITABLE_STATUSES:
+        return
+    if phase in (ContestStatus.RUNNING, ContestStatus.SETTLING):
+        raise Conflict("已开赛不可改", code="contest.prompt_locked", detail={"status": phase.value})
+    raise Conflict(
+        "赛事已结束/已取消，不可修改提示词",
+        code="contest.prompt_locked",
+        detail={"status": phase.value},
+    )
 
 
 class CreateContest:
@@ -100,12 +130,16 @@ class CreateContest:
         prize_pool: Decimal | None = None,
         prize_split: list[float] | None = None,
         params: dict | None = None,
+        prompt_text: str | None = None,
     ) -> dict:
         dur = Duration(duration)
         end = end_date or (start_date + timedelta(days=DURATION_DAYS[dur]))
         merged = dict(DEFAULT_PARAMS)
         if params:
             merged.update(params)
+        # 管理员传了自定义提示词（如从预设模板选一份改过）就用它，不再渲染模板；
+        # 传了空串 = 明确的非法输入，不静默退回模板。
+        custom_prompt = _validated_prompt(prompt_text) if prompt_text is not None else None
         try:
             contest = Contest(
                 id=None,
@@ -126,8 +160,11 @@ class CreateContest:
         created = await self.repo.create_contest(contest)
         # 建行拿到 id 后再渲染：提示词里要写 contest_id。渲染结果与版本一起落库，
         # 之后模板升级不会改掉本场那版（见 domain/contest_prompt.py）。
+        # 管理员传了 prompt_text 时以传入原文为准（版本仍记当前模板版本）。
         created.prompt_version = CONTEST_PROMPT_VERSION
-        created.prompt_text = render_contest_prompt(created)
+        created.prompt_text = (
+            custom_prompt if custom_prompt is not None else render_contest_prompt(created)
+        )
         await self.repo.save_contest(created)
         await self.repo.commit()
         return created.to_payload(trade_date_of(now_cn()))
@@ -151,12 +188,18 @@ class UpdateContest:
         initial_capital: Decimal | None = None,
         prize_split: list[float] | None = None,
         params: dict | None = None,
+        prompt_text: str | None = None,
     ) -> dict:
         contest = await self.repo.get_contest(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
         if contest.settled_at is not None:
             raise Conflict("已结算的赛事不可修改", code="contest.settled")
+        # 提示词只允许未开赛时改（item 358）：已开赛的场次规则已下发给 agent，
+        # 再改会和已下发的那份分叉，只能开新赛事。
+        if prompt_text is not None:
+            _ensure_prompt_editable(contest)
+            prompt_text = _validated_prompt(prompt_text)
         # 名称/赛期/赛制参数赛前赛后都能改；费用与初始资金属于开赛前条款，开赛后锁死。
         structural = any(
             value is not None
@@ -174,7 +217,7 @@ class UpdateContest:
         if entries and params:
             # 账户规则是报名时的快照（设计 §5.3）：已建户后改四档 / 板块会让同赛
             # 不同 agent 的规则分叉，一律拒绝；要调就取消报名重新报。
-            locked = sorted({*_MANDATE_PARAM_KEYS, "allow_boards"} & params.keys())
+            locked = sorted(_LOCKED_RULE_KEYS & params.keys())
             if locked:
                 raise Conflict(
                     "已有报名，不能再改赛制四档或板块授权（账户规则是报名时的快照）",
@@ -182,9 +225,9 @@ class UpdateContest:
                     detail={"locked": locked},
                 )
 
-        merged = dict(contest.params)
-        if params:
-            merged.update(params)
+        # 账户规则走 `AccountRules` 上的局部更新：直接 `dict.update` 会被旧的
+        # `account_rules` 块盖回去（块优先于平铺键），PATCH 静默无效。
+        merged = apply_contest_params(contest.params, params) if params else dict(contest.params)
         try:
             # 先构造候选对象跑领域不变量，校验通过才写回，避免校验失败留下半改状态
             candidate = Contest(
@@ -219,13 +262,23 @@ class UpdateContest:
         contest.initial_capital = candidate.initial_capital
         contest.prize_split = candidate.prize_split
         contest.params = candidate.params
+        if prompt_text is not None:
+            # 改了正文就是新的一版：版本 +1，agent 侧提示词签名随之变化，
+            # listener 会把新文本带进下一次唤醒（见 shared/kernel/prompt_key.py）。
+            contest.prompt_version = (contest.prompt_version or 0) + 1
+            contest.prompt_text = prompt_text
         await self.repo.save_contest(contest)
         await self.repo.commit()
         return contest.to_payload(trade_date_of(now_cn()))
 
 
 class CancelContest:
-    """管理员取消赛事：未结算才能取消；已报名的一律退报名费并清空奖金池。"""
+    """管理员取消赛事：未结算才能取消；已报名的退报名费、本金全额回流并清空奖金池。
+
+    收口对象是「所有带账户的报名」，不只 ACTIVE（item 379）：旧代码退赛/淘汰只改
+    状态不归档账户，整场取消时若只处理 ACTIVE，这些账户会永远 active、本金永远
+    占着池子。报名费仍只退 ACTIVE（已退赛的不退报名费），非 ACTIVE 只补账户收口。
+    """
 
     def __init__(self, repo: ContestRepositoryPort, trading: TradingAccountPort) -> None:
         self.repo = repo
@@ -243,21 +296,41 @@ class CancelContest:
         entries = await self.repo.list_entries(contest_id)
         refunded = 0
         for entry in entries:
-            if entry.status is not EntryStatus.ACTIVE or entry.account_id is None:
+            # 已取消/已拒绝的报名没有账户也没有可退的钱，重放没有意义。
+            if entry.status in (EntryStatus.CANCELLED, EntryStatus.REJECTED):
                 continue
-            if contest.entry_fee > 0:
-                paid = await self.trading.credit(
-                    entry.account_id,
+            was_active = entry.status is EntryStatus.ACTIVE
+            if was_active and contest.entry_fee > 0:
+                # 报名费原路退回本金池（item 371）：比赛账户从没扣过这笔钱
+                principal_id = await self.trading.user_principal(entry.agent_id)
+                if principal_id is None:
+                    raise Conflict(
+                        f"agent {entry.agent_id} 没有归属用户本金池，报名费退款失败",
+                        code="contest.refund_failed",
+                    )
+                paid = await self.trading.refund_pool_fee(
+                    principal_id,
                     contest.entry_fee,
                     note=f"contest:{contest_id}:entry:refund",
                     dedupe_key=f"contest:{contest_id}:entry:refund:{entry.agent_id}",
-                    ledger_type="contest_refund",
                 )
                 if not paid:
                     raise Conflict(
                         f"agent {entry.agent_id} 的报名费退款失败，取消未生效",
                         code="contest.refund_failed",
                     )
+            # 比赛本金回流（item 373）：整场取消和本人取消报名是同一件事，
+            # 账户不收口的话这笔钱会留在归档前的账户里再也取不出来。
+            # item 379：不看报名状态——旧代码退赛/淘汰留下的未归档账户也在这里收口。
+            if entry.account_id is not None:
+                await self.trading.release_contest_account(
+                    entry.account_id,
+                    note=f"contest:{contest_id}:cancelled",
+                    dedupe_prefix=f"contest:{contest_id}:cancelled:{entry.agent_id}",
+                )
+            if not was_active:
+                # 已退赛/淘汰/待审批：保留原状态，只补账户收口，不算「退款成功」
+                continue
             entry.status = EntryStatus.CANCELLED
             entry.reason = reason or "赛事取消"
             await self.repo.save_entry(entry)
@@ -324,14 +397,17 @@ class GetContest:
     def __init__(self, repo: ContestRepositoryPort) -> None:
         self.repo = repo
 
-    async def execute(self, contest_id: int) -> dict:
+    async def execute(self, contest_id: int, *, now: datetime | None = None) -> dict:
         contest = await self.repo.get_contest(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
-        today = trade_date_of(now_cn())
+        moment = now or now_cn()
+        today = trade_date_of(moment)
         # 详情带本场绑定的提示词（列表不带全文，避免一页几十份模板）。
         payload = contest.to_payload(today, include_prompt=True)
         payload["entries"] = await self.repo.count_entries(contest_id)
+        # 可见性口径随详情下发：agent 不用自己推「现在能不能看别人的持仓」。
+        payload["visibility"] = contest_visibility(contest, moment).to_payload()
         return payload
 
 
@@ -352,9 +428,7 @@ class GetAnnouncementStatus:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
         entries = await self.repo.list_entries(contest_id)
         # 同场同人只该有一条事件（dedupe_key），真出现重复时取最后一条，不重复出行。
-        by_agent = {
-            item.agent_id: item for item in await self.repo.list_announcements(contest_id)
-        }
+        by_agent = {item.agent_id: item for item in await self.repo.list_announcements(contest_id)}
         items = []
         for entry in entries:
             announcement = by_agent.get(entry.agent_id)
@@ -385,11 +459,14 @@ class GetAnnouncementStatus:
 
 async def _fund_contest_account(
     trading: TradingAccountPort, *, agent: AgentBrief, contest: Contest
-) -> UUID:
+) -> tuple[UUID, UUID]:
     """比赛账户的钱只能来自用户本金池：先校验池够（初始资金 + 报名费），再建账户并分配。
 
     账户先以 0 资金创建，随后 `AllocateCapital` 分配；dedupe_key 保证重试不双扣。
     建户时把赛制派生的规则落成快照（`_contest_rules_spec`）。
+
+    报名费从**本金池**扣、不进比赛账户（item 371）：账户起手现金 == `initial_capital`，
+    不会一开局就带着报名费的负收益。返回 `(account_id, principal_id)`，后者供失败补偿退费。
     """
     principal_id = await trading.user_principal(agent.agent_id)
     fee = contest.entry_fee
@@ -399,13 +476,22 @@ async def _fund_contest_account(
             "该 agent 没有归属用户本金池，无法报名",
             code="contest.insufficient_funds",
         )
-    await trading.ensure_pool_funds(principal_id, required)
+    # 验资口径：本金池要同时覆盖「分配进比赛账户的初始资金」与「报名费」
+    await trading.ensure_pool_funds(
+        principal_id,
+        required,
+        breakdown=f"初始资金 {contest.initial_capital} + 报名费 {fee}",
+        initial_capital=contest.initial_capital,
+        entry_fee=fee,
+    )
     account_id = await trading.ensure_account(
         agent.principal_id,
         Decimal("0.00"),
         agent_id=agent.agent_id,
         contest_id=contest.id,
         rules_spec=_contest_rules_spec(contest),
+        # item 378：`{赛事名}·{起}-{止}`，重报由 adapter 补「第N期」
+        name=contest_account_name(contest.name, contest.start_date, contest.end_date),
     )
     await trading.allocate_capital(
         principal_id,
@@ -413,30 +499,41 @@ async def _fund_contest_account(
         contest.initial_capital,
         note=f"contest:{contest.id}:capital",
         dedupe_key=f"contest:{contest.id}:capital:{agent.agent_id}",
+        # 这是比赛账户唯一允许的入金（item 374）：赛期内再分配会被 AllocateCapital 拒
+        initial_funding=True,
     )
-    return account_id
+    if fee > 0 and not await trading.charge_pool_fee(
+        principal_id,
+        fee,
+        note=f"contest:{contest.id}:entry",
+        dedupe_key=f"contest:{contest.id}:entry:{agent.agent_id}",
+    ):
+        raise Conflict(
+            f"本金池可用资金不足 {fee}，无法支付报名费",
+            code="contest.insufficient_funds",
+        )
+    return account_id, principal_id
 
 
-#: 参赛即需订阅的生命周期事件（item 273-S2b）。
+#: 参赛即需订阅的比赛事件（item 273-S2b，item 378 扩到参赛者视角的全集）。
 #:
 #: agent 默认订阅不含 `contest.*`；报名/退赛/淘汰/结算这些关系变化如果不进订阅，
 #: 事件只会落库、不会进唤醒队列，agent 会一直以为「我还在比赛里」。
-#: 只补参赛生命周期这几条，不订排行榜（排名天天变，订阅了就是给自己刷唤醒）。
-CONTEST_LIFECYCLE_EVENTS: tuple[str, ...] = (
-    "contest.joined",
-    "contest.entry_approved",
-    "contest.withdrawn",
-    "contest.eliminated",
-    "contest.finished",
-    "contest.cancelled",
-)
+#: 集合本体在 `competition.domain.subscription`（infrastructure 的订阅锁也要用），
+#: 这里只保留旧名字，避免既有 import 断掉。仍不订排行榜（排名天天变，订阅了就是
+#: 给自己刷唤醒）；也不订 `contest.status_changed`，理由见那个模块的 docstring。
+CONTEST_LIFECYCLE_EVENTS: tuple[str, ...] = CONTEST_SUBSCRIPTION_EVENTS
 
 
 async def _ensure_lifecycle_subscriptions(
     repo: ContestRepositoryPort, agent_id: UUID
 ) -> None:
-    """把参赛生命周期事件并入该 agent 的订阅（只加不删，幂等）。"""
-    for event_type in CONTEST_LIFECYCLE_EVENTS:
+    """把参赛即需订阅的赛事事件并入该 agent 的订阅（只加不删，幂等）。
+
+    生命周期（报名/退赛/淘汰/结算）+ 赛事事件源（名次/赛程/对手调仓，item 377）。
+    两类都走定向投递（payload.target_agent_id），不订排行榜。
+    """
+    for event_type in (*CONTEST_LIFECYCLE_EVENTS, *CONTEST_AUTONOMY_EVENTS):
         await repo.ensure_wake_subscription(agent_id, event_type)
 
 
@@ -505,22 +602,11 @@ class JoinContest:
             await self.repo.commit()
             return entry.to_payload()
 
-        account_id = await _fund_contest_account(
+        account_id, principal_id = await _fund_contest_account(
             self.trading, agent=agent, contest=contest
         )
-        # 报名费实扣（contest-config §2.1）：钱不够就不报名，避免「进了场但没付钱」
+        # 报名费从本金池扣（item 371）：比赛账户起手现金仍是完整的 initial_capital
         fee = contest.entry_fee
-        if fee > 0 and not await self.trading.charge(
-            account_id,
-            fee,
-            note=f"contest:{contest_id}:entry",
-            dedupe_key=f"contest:{contest_id}:entry:{agent_id}",
-            ledger_type="contest_entry",
-        ):
-            raise Conflict(
-                f"账户可用资金不足 {fee}，无法支付报名费",
-                code="contest.insufficient_funds",
-            )
         try:
             entry = await self.repo.create_entry(
                 ContestEntry(
@@ -537,23 +623,22 @@ class JoinContest:
             await self.repo.save_contest(contest)
             await self.repo.commit()
         except Exception:
-            # charge 与 entry 不在同一事务：entry 落库失败（并发撞唯一约束等）必须退钱，
+            # 扣池与 entry 不在同一事务：entry 落库失败（并发撞唯一约束等）必须退钱，
             # 否则「没报上名却扣了报名费」。退款失败也不能盖住原始异常。
             if fee > 0:
                 try:
-                    await self.trading.credit(
-                        account_id,
+                    await self.trading.refund_pool_fee(
+                        principal_id,
                         fee,
                         note=f"contest:{contest_id}:entry:refund",
                         dedupe_key=f"contest:{contest_id}:entry:refund:{agent_id}",
-                        ledger_type="contest_refund",
                     )
                 except Exception:  # pragma: no cover - 退款是尽力而为，原异常优先
                     logger.exception(
-                        "报名失败后报名费退款失败 contest=%s agent=%s account=%s",
+                        "报名失败后报名费退款失败 contest=%s agent=%s principal=%s",
                         contest_id,
                         agent_id,
-                        account_id,
+                        principal_id,
                     )
             raise
         await self.repo.emit(
@@ -594,7 +679,13 @@ class GetMyEntry:
 
 
 class CancelEntry:
-    """开赛前取消报名：报名费原路退回，奖金池同步扣回（contest-config §2.1）。"""
+    """开赛前取消报名：报名费原路退回本金池 + 比赛本金全额回流（item 371 / 373）。
+
+    两笔钱走两条路：报名费是「从本金池扣的」（371，回池即可，比赛账户没碰过），
+    本金是「从本金池分配到比赛账户的」，所以要把账户收口——撤在途委托、持仓折算、
+    归档退绑定——钱才会回到池子里。开赛前正常情况下账户里既无委托也无持仓，
+    收口等价于「把现金原样退回」，但仍走同一条路：赛道外的脏状态也能被清掉。
+    """
 
     def __init__(self, repo: ContestRepositoryPort, trading: TradingAccountPort) -> None:
         self.repo = repo
@@ -613,19 +704,34 @@ class CancelEntry:
             raise Conflict("当前报名状态不可取消", code="contest.entry_not_active")
 
         fee = contest.entry_fee
-        # pending 审批尚未扣费，取消不产生退款（contest-config §2.1）
-        if entry.status is EntryStatus.ACTIVE and fee > 0 and entry.account_id is not None:
-            refunded = await self.trading.credit(
-                entry.account_id,
-                fee,
-                note=f"contest:{contest_id}:entry:refund",
-                dedupe_key=f"contest:{contest_id}:entry:refund:{agent_id}",
-                ledger_type="contest_refund",
-            )
-            if not refunded:
-                raise Conflict("报名费退款失败，取消未生效", code="contest.refund_failed")
-
         was_active = entry.status is EntryStatus.ACTIVE
+        released: ContestAccountRelease | None = None
+        # pending 审批尚未扣费也没有账户，取消不产生退款（contest-config §2.1）
+        if was_active:
+            # 1) 报名费原路退回**本金池**（item 371）
+            if fee > 0:
+                principal_id = await self.trading.user_principal(agent_id)
+                if principal_id is None:
+                    raise Conflict(
+                        "该 agent 没有归属用户本金池，报名费无法退回",
+                        code="contest.refund_failed",
+                    )
+                refunded = await self.trading.refund_pool_fee(
+                    principal_id,
+                    fee,
+                    note=f"contest:{contest_id}:entry:refund",
+                    dedupe_key=f"contest:{contest_id}:entry:refund:{agent_id}",
+                )
+                if not refunded:
+                    raise Conflict("报名费退款失败，取消未生效", code="contest.refund_failed")
+            # 2) 比赛本金回流本金池（item 373）：撤单 → 折算 → 归档
+            if entry.account_id is not None:
+                released = await self.trading.release_contest_account(
+                    entry.account_id,
+                    note=f"contest:{contest_id}:cancel",
+                    dedupe_prefix=f"contest:{contest_id}:cancel:{agent_id}",
+                )
+
         entry.status = EntryStatus.CANCELLED
         entry.reason = "开赛前取消报名" if was_active else "审批前撤回报名"
         await self.repo.save_entry(entry)
@@ -641,6 +747,9 @@ class CancelEntry:
                     "contest_id": contest_id,
                     "agent_id": agent_id,
                     "refunded": str(fee),
+                    "capital_returned": (
+                        str(released.refunded) if released is not None else str(ZERO)
+                    ),
                 },
                 dedupe_key=f"entry_cancel:{contest_id}:{agent_id}",
                 origin=f"agent:{agent_id}",
@@ -648,14 +757,24 @@ class CancelEntry:
             )
         )
         await self.repo.commit()
-        return entry.to_payload()
+        payload = entry.to_payload()
+        if released is not None:
+            # 钱怎么回来的要写在回执里：报名费回池 + 账户收口退了多少、折算了几只票
+            payload["capital_returned"] = released.to_payload()
+        return payload
 
 
 class WithdrawContest:
-    """开赛后主动退赛：成绩保留在榜单外，报名费不退（钱已进奖金池）。"""
+    """开赛后主动退赛：本金按当时市值回流本金池，报名费不退（钱已进奖金池）。
 
-    def __init__(self, repo: ContestRepositoryPort) -> None:
+    「按当时市值」= 持仓按最新价折现 + 原有现金（见 `trading/application/liquidation.py`
+    为什么折算而不强制平仓）。先动钱再改状态：中途失败时钱已回、报名仍 ACTIVE，
+    重试是幂等的；反过来会让「已退赛却拿不回本金」变成不可恢复。
+    """
+
+    def __init__(self, repo: ContestRepositoryPort, trading: TradingAccountPort) -> None:
         self.repo = repo
+        self.trading = trading
 
     async def execute(self, *, contest_id: int, agent_id: UUID, reason: str = "") -> dict:
         contest = await self.repo.get_contest(contest_id)
@@ -669,6 +788,14 @@ class WithdrawContest:
         if entry.status is not EntryStatus.ACTIVE:
             raise Conflict("当前报名状态不可退赛", code="contest.entry_not_active")
 
+        released: ContestAccountRelease | None = None
+        if entry.account_id is not None:
+            released = await self.trading.release_contest_account(
+                entry.account_id,
+                note=f"contest:{contest_id}:withdraw",
+                dedupe_prefix=f"contest:{contest_id}:withdraw:{agent_id}",
+            )
+
         entry.status = EntryStatus.WITHDRAWN
         entry.reason = reason or "主动退赛"
         await self.repo.save_entry(entry)
@@ -681,6 +808,9 @@ class WithdrawContest:
                     "contest_id": contest_id,
                     "agent_id": agent_id,
                     "reason": entry.reason,
+                    "capital_returned": (
+                        str(released.refunded) if released is not None else str(ZERO)
+                    ),
                 },
                 dedupe_key=f"withdraw:{contest_id}:{agent_id}",
                 origin=f"agent:{agent_id}",
@@ -688,7 +818,10 @@ class WithdrawContest:
             )
         )
         await self.repo.commit()
-        return entry.to_payload()
+        payload = entry.to_payload()
+        if released is not None:
+            payload["capital_returned"] = released.to_payload()
+        return payload
 
 
 class ApproveEntry:
@@ -719,21 +852,12 @@ class ApproveEntry:
         agent = await self.directory.agent(entry.agent_id)
         if agent is None:
             raise NotFound(f"agent {entry.agent_id} 不存在", code="agent.not_found")
-        account_id = await _fund_contest_account(
+        account_id, _principal_id = await _fund_contest_account(
             self.trading, agent=agent, contest=contest
         )
+        # 报名费已在 `_fund_contest_account` 里从本金池扣掉（item 371），
+        # 比赛账户起手现金仍是完整的 initial_capital。
         fee = contest.entry_fee
-        if fee > 0 and not await self.trading.charge(
-            account_id,
-            fee,
-            note=f"contest:{contest_id}:entry",
-            dedupe_key=f"contest:{contest_id}:entry:{entry.agent_id}",
-            ledger_type="contest_entry",
-        ):
-            raise Conflict(
-                f"账户可用资金不足 {fee}，不能通过审批",
-                code="contest.insufficient_funds",
-            )
 
         entry.status = EntryStatus.ACTIVE
         entry.account_id = account_id
@@ -785,7 +909,11 @@ class RejectEntry:
                 type="contest.entry_rejected",
                 subject_type="contest",
                 subject_id=str(contest_id),
-                payload={"contest_id": contest_id, "agent_id": entry.agent_id, "reason": entry.reason},
+                payload={
+                    "contest_id": contest_id,
+                    "agent_id": entry.agent_id,
+                    "reason": entry.reason,
+                },
                 dedupe_key=f"entry_reject:{contest_id}:{entry.agent_id}",
                 origin="rule",
                 as_of=now_cn(),
@@ -806,6 +934,56 @@ ALLOWED_TRANSITIONS: dict[ContestStatus, set[ContestStatus]] = {
     ContestStatus.ARCHIVED: set(),
     ContestStatus.CANCELLED: set(),
 }
+
+
+class GetContestPrompt:
+    """后台读本场提示词（编辑页首屏）：正文 + 版本 + 相位 + 是否可改。"""
+
+    def __init__(self, repo: ContestRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(self, *, contest_id: int) -> dict:
+        contest = await self.repo.get_contest(contest_id)
+        if contest is None:
+            raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
+        today = trade_date_of(now_cn())
+        return {
+            "prompt_text": contest.prompt_text,
+            "prompt_version": contest.prompt_version,
+            "status": contest.phase(today).value,
+            "editable": prompt_editable(contest, today),
+        }
+
+
+class SetContestPrompt:
+    """后台改本场提示词（item 358）：仅未开赛可改，保存即版本 +1。
+
+    落库的是提交的原文；空/纯空白 422。改完不主动重发通知——尚未开赛的场次
+    会在 `AnnounceContest` / 报名时用最新一版，已开赛的场次本来就锁死。
+    """
+
+    def __init__(self, repo: ContestRepositoryPort) -> None:
+        self.repo = repo
+
+    async def execute(self, *, contest_id: int, prompt_text: str) -> dict:
+        contest = await self.repo.get_contest(contest_id)
+        if contest is None:
+            raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
+        _ensure_prompt_editable(contest)
+        text = _validated_prompt(prompt_text)
+        previous = contest.prompt_version
+        contest.prompt_version = (previous or 0) + 1
+        contest.prompt_text = text
+        await self.repo.save_contest(contest)
+        await self.repo.commit()
+        today = trade_date_of(now_cn())
+        return {
+            "prompt_text": contest.prompt_text,
+            "prompt_version": contest.prompt_version,
+            "status": contest.phase(today).value,
+            "editable": prompt_editable(contest, today),
+            "previous_version": previous,
+        }
 
 
 class AnnounceContest:
@@ -842,8 +1020,9 @@ class AnnounceContest:
                 "created": 0,
             }
 
-        # 老赛事创建时还没这个字段：首次开赛补绑，之后与新建赛事一致。
-        if contest.prompt_text is None:
+        # 老赛事（本字段上线前创建）首次开赛才补绑；只要正文或版本已存在就视为
+        # 已绑定（含管理员自定义的提示词），绝不拿模板覆盖用户写的文本。
+        if contest.prompt_text is None and contest.prompt_version is None:
             contest.prompt_version = CONTEST_PROMPT_VERSION
             contest.prompt_text = render_contest_prompt(contest)
             await self.repo.save_contest(contest)
@@ -912,7 +1091,9 @@ class TransitionContest:
         current = contest.status
         if to is ContestStatus.CANCELLED:
             if current in (ContestStatus.FINISHED, ContestStatus.ARCHIVED, ContestStatus.CANCELLED):
-                raise Conflict("已结束/已归档/已取消的赛事不能取消", code="contest.invalid_transition")
+                raise Conflict(
+                    "已结束/已归档/已取消的赛事不能取消", code="contest.invalid_transition"
+                )
         elif to not in ALLOWED_TRANSITIONS.get(current, set()):
             raise Conflict(
                 f"不允许从 {current.value} 流转到 {to.value}",
@@ -924,6 +1105,10 @@ class TransitionContest:
             raise Conflict("未到开赛日，不能置为进行中", code="contest.not_started")
         if to is ContestStatus.SETTLING and today <= contest.end_date:
             raise Conflict("未到赛末，不能置为结算中", code="contest.not_ended")
+        if to is ContestStatus.RUNNING:
+            # 开赛即把提示词下发给 agent（AnnounceContest）；空白正文等于没有赛制，
+            # 必须在写状态前拒绝，否则会留下「已开赛但无规则」的中间态。
+            _ensure_prompt_ready_to_start(contest)
 
         contest.status = to
         await self.repo.save_contest(contest)
@@ -956,16 +1141,19 @@ def _bust_metrics(contest: Contest, snapshot) -> tuple[Decimal, bool]:
     """收益率与爆仓判定（榜单与巡检共用同一口径）。"""
     base = snapshot.initial_capital or contest.initial_capital
     return_pct = (
-        ((snapshot.equity - base) / base).quantize(Decimal("0.000001"))
-        if base > 0
-        else Decimal(0)
+        ((snapshot.equity - base) / base).quantize(Decimal("0.000001")) if base > 0 else Decimal(0)
     )
     threshold = Decimal(str(contest.params.get("bust_threshold", -0.90)))
     return return_pct, return_pct <= threshold
 
 
 class GetLeaderboard:
-    """排行榜：按收益率降序，带爆仓线判定与奖金预览。"""
+    """排行榜：按收益率降序，带爆仓线判定与奖金预览。
+
+    可见性（item 375）：盘中按实时收益排名，别人持仓只给**数量**；收盘后
+    （或赛事已定格）同一行补 `positions_detail`。判定在 `visibility.contest_visibility`，
+    这里只按结果裁剪，REST 与 MCP 走同一条路径。
+    """
 
     def __init__(
         self,
@@ -977,15 +1165,19 @@ class GetLeaderboard:
         self.directory = directory
         self.trading = trading
 
-    async def execute(self, *, contest_id: int, limit: int = 50) -> dict:
+    async def execute(
+        self, *, contest_id: int, limit: int = 50, now: datetime | None = None
+    ) -> dict:
         contest = await self.repo.get_contest(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
         if limit < 1 or limit > MAX_LEADERBOARD_ROWS:
             raise InvalidArgument("limit 必须在 1..200")
 
+        moment = now or now_cn()
         entries = await self.repo.list_entries(contest_id)
-        today = trade_date_of(now_cn())
+        today = trade_date_of(moment)
+        visibility = contest_visibility(contest, moment)
         gaps: list[str] = []
         rows: list[dict] = []
 
@@ -997,7 +1189,7 @@ class GetLeaderboard:
                 gaps.append(f"agent:{entry.agent_id}.missing")
                 continue
             snapshot = (
-                await self.trading.snapshot(entry.account_id)
+                await self.trading.snapshot(entry.account_id, now=moment)
                 if entry.account_id is not None
                 else None
             )
@@ -1011,6 +1203,8 @@ class GetLeaderboard:
                         "status": entry.status.value,
                         "equity": None,
                         "return_pct": None,
+                        "positions": None,
+                        "positions_detail": None,
                         "bust": False,
                     }
                 )
@@ -1022,15 +1216,19 @@ class GetLeaderboard:
                     "agent_id": entry.agent_id,
                     "agent_name": agent.name,
                     "role": agent.role,
-                    "status": (
-                        EntryStatus.ELIMINATED.value if bust else entry.status.value
-                    ),
+                    "status": (EntryStatus.ELIMINATED.value if bust else entry.status.value),
                     "equity": str(snapshot.equity),
                     "initial_capital": str(base),
                     "cash": str(snapshot.cash),
                     "market_value": str(snapshot.market_value),
                     "return_pct": str(return_pct),
                     "positions": snapshot.positions,
+                    # 盘中为 None：数量能看，标的不能看（抄作业）。
+                    "positions_detail": (
+                        [item.to_payload() for item in snapshot.positions_detail]
+                        if visibility.others_positions_visible
+                        else None
+                    ),
                     "trades_today": snapshot.trades,
                     "bust": bust,
                 }
@@ -1053,11 +1251,15 @@ class GetLeaderboard:
                 "contest": contest.to_payload(today),
                 "items": ranked,
                 "count": len(ranked),
-                "updated_at": now_cn().isoformat(),
+                "visibility": visibility.to_payload(),
+                "updated_at": moment.isoformat(),
                 "gaps": gaps,
             },
-            evidence="净值按实时行情重估；初始资金取账户建户值",
-            as_of=now_cn(),
+            evidence=(
+                "净值按实时行情重估；初始资金取账户建户值；"
+                "盘中他人持仓只给数量，收盘后给明细"
+            ),
+            as_of=moment,
         )
 
 
@@ -1088,9 +1290,7 @@ class ListAgentRecordLeaderboard:
         if offset < 0:
             raise InvalidArgument("offset 不能为负")
 
-        summaries, total = await self.repo.aggregate_agent_records(
-            limit=limit, offset=offset
-        )
+        summaries, total = await self.repo.aggregate_agent_records(limit=limit, offset=offset)
         briefs = await self.directory.get_many([item.agent_id for item in summaries])
         gaps: list[str] = []
         items: list[dict] = []
@@ -1184,6 +1384,7 @@ class SettleContest:
                 "status": ContestStatus.FINISHED.value,
                 "paid": [],
                 "eliminated": [],
+                "released": [],
                 "gaps": [],
                 "settled_at": to_beijing_iso(stored.settled_at),
                 "already_settled": True,
@@ -1207,15 +1408,19 @@ class SettleContest:
         items = fact["items"]
         paid: list[dict] = []
         eliminated: list[dict] = []
-        account_ids: set[UUID] = set()
+        #: account_id → agent_id：归档时要按 agent 生成逐票折算的幂等键。
+        # item 379：取「全部报名」而不是榜单——榜单跳过 WITHDRAWN，旧代码退赛
+        # 没归档的账户只能在这里兜住，否则结算后它仍 active、本金一直占着池子。
+        released_accounts: dict[UUID, UUID] = {}
+        for settlement_entry in await self.repo.list_entries(contest_id):
+            if settlement_entry.account_id is not None:
+                released_accounts[settlement_entry.account_id] = settlement_entry.agent_id
         gaps = list(fact.get("gaps") or [])
 
         for row in items:
             entry = await self.repo.get_entry(contest_id, row["agent_id"])
             if entry is None:
                 continue
-            if entry.account_id is not None:
-                account_ids.add(entry.account_id)
             if row.get("bust") and entry.status is EntryStatus.ACTIVE:
                 entry.status = EntryStatus.ELIMINATED
                 entry.eliminated_at = at
@@ -1257,21 +1462,28 @@ class SettleContest:
                 return_pct=Decimal(str(row["return_pct"])),
                 rank=index,
                 win_rate=(
-                    Decimal("1.0000")
-                    if Decimal(str(row["return_pct"])) > 0
-                    else Decimal("0.0000")
+                    Decimal("1.0000") if Decimal(str(row["return_pct"])) > 0 else Decimal("0.0000")
                 ),
-                bust_rate=(
-                    Decimal("1.0000") if row.get("bust") else Decimal("0.0000")
-                ),
+                bust_rate=(Decimal("1.0000") if row.get("bust") else Decimal("0.0000")),
             )
             for index, row in enumerate(scored, start=1)
         ]
         await self.repo.save_agent_records(records)
 
-        # 赛后归档比赛账户（硬隔离收口）：撤绑定、退出下单解析；流水/持仓/榜单仍可读。
-        for account_id in sorted(account_ids):
-            await self.trading.archive_account(account_id)
+        # 赛后归档比赛账户（硬隔离收口）：撤在途委托、持仓按最新价折现、撤绑定、
+        # 现金全额回流本金池。只 archive 不折算的话，持仓市值就永远留在一个不再交易的
+        # 账户里——榜单算得出这份净值，用户却拿不回去（item 373 一并收口）。
+        released: list[dict] = []
+        for account_id, agent_id in sorted(released_accounts.items()):
+            result = await self.trading.release_contest_account(
+                account_id,
+                note=f"contest:{contest_id}:settle",
+                dedupe_prefix=f"contest:{contest_id}:settle:{agent_id}",
+            )
+            if result is None:
+                gaps.append(f"agent:{agent_id}.account.missing")
+                continue
+            released.append({"agent_id": agent_id, "refunded": str(result.refunded)})
 
         # 结算事件落事件中枢：淘汰是 P0（要立刻叫醒 owner），结束是 P1。
         for item in eliminated:
@@ -1312,6 +1524,7 @@ class SettleContest:
             "status": ContestStatus.FINISHED.value,
             "paid": paid,
             "eliminated": eliminated,
+            "released": released,
             "gaps": gaps,
             "settled_at": to_beijing_iso(at),
             "already_settled": False,

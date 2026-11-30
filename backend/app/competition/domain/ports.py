@@ -1,9 +1,10 @@
 """竞技领域端口（domain 定义，infrastructure 实现）。"""
+
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Protocol
 from uuid import UUID
@@ -13,6 +14,7 @@ from app.competition.domain.models import (
     AgentRecordSummary,
     Contest,
     ContestEntry,
+    ContestRankRecord,
     ContestStatus,
 )
 from app.shared.events.domain.models import NewEvent
@@ -30,6 +32,28 @@ class AgentBrief:
 
 
 @dataclass(frozen=True, slots=True)
+class PositionSnapshot:
+    """一条持仓的只读快照（他人持仓明细，item 375 的可见性闸门后出口）。"""
+
+    code: str
+    name: str | None
+    qty: int
+    cost_price: Decimal
+    last_price: Decimal
+    market_value: Decimal
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "name": self.name,
+            "qty": self.qty,
+            "cost_price": str(self.cost_price),
+            "last_price": str(self.last_price),
+            "market_value": str(self.market_value),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class AccountSnapshot:
     """一个账户的净值快照（跨领域只读，交易领域算好再给）。"""
 
@@ -38,9 +62,38 @@ class AccountSnapshot:
     cash: Decimal
     market_value: Decimal
     equity: Decimal
+    #: 持仓**数量**（盘中就给）：只暴露仓位轻重，不暴露标的。
     positions: int
     trades: int
+    #: 持仓明细（代码/数量/成本/市值）：**只在可见性允许时下发给调用方**，
+    #: 判定在 application 层（`competition.domain.visibility`），adapter 负责填。
+    positions_detail: tuple[PositionSnapshot, ...] = ()
     gaps: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ContestAccountRelease:
+    """一个比赛账户收口（撤单 + 折算 + 归档）后的结果，供事件与回执引用。
+
+    `refunded` 是归档时退回本金池的现金（= 原可用现金 + 持仓折算 − 退不掉的冻结，
+    收口时冻结已全部解掉）；`converted` 是其中来自持仓按最新价折算的部分。
+    归档与折算在同一笔业务的两段事务里，若两段之间又有成交，金额以资金流水为准。
+    """
+
+    refunded: Decimal
+    converted: Decimal
+    cancelled_orders: int
+    positions: tuple[dict[str, Any], ...] = ()
+    gaps: tuple[str, ...] = ()
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "refunded": str(self.refunded),
+            "converted": str(self.converted),
+            "cancelled_orders": self.cancelled_orders,
+            "positions": [dict(item) for item in self.positions],
+            "gaps": list(self.gaps),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +122,9 @@ class ContestRepositoryPort(Protocol):
     async def get_entry_by_id(self, entry_id: int) -> ContestEntry | None: ...
     async def list_entries(self, contest_id: int) -> list[ContestEntry]: ...
     async def count_entries(self, contest_id: int) -> int: ...
+    async def list_entries_by_agent(self, agent_id: UUID) -> list[ContestEntry]:
+        """该 agent 的全部报名（含历史状态）：退赛 / 删除时按它清点比赛账户。"""
+        ...
     async def save_entry(self, entry: ContestEntry) -> None: ...
 
     async def list_announcements(self, contest_id: int) -> list[ContestAnnouncement]:
@@ -103,6 +159,18 @@ class ContestRepositoryPort(Protocol):
         """
         ...
 
+    async def save_rank_snapshots(self, records: list[ContestRankRecord]) -> None:
+        """写当日名次快照（`leaderboard_snapshot`）；同 (contest, agent, trade_date)
+        已存在则跳过，用于幂等重跑（item 377）。
+        """
+        ...
+
+    async def get_latest_rank_snapshots(
+        self, contest_id: int, agent_ids: list[UUID]
+    ) -> dict[UUID, ContestRankRecord]:
+        """每个 agent 最近一次名次快照（跨所有交易日），首日或从未落过快照的 agent 不在结果里。"""
+        ...
+
 
 class AgentDirectoryPort(Protocol):
     """按 agent_id 取身份信息（identity 领域提供）。"""
@@ -125,10 +193,13 @@ class TradingAccountPort(Protocol):
         agent_id: UUID | None = None,
         contest_id: int | None = None,
         rules_spec: Mapping[str, Any] | None = None,
+        name: str = "",
     ) -> UUID:
         """确保该 agent 在这场比赛的专用账户存在，返回 account_id（硬隔离，不复用个人账户）。
 
         `rules_spec` 是赛制派生的账户规则（四档 / 板块 / 禁买），建户时落成快照。
+        `name` 是建议的显示名（item 378 的 `{赛事名}·{起}-{止}`）；adapter 在同 agent
+        同赛事重复建户时自行补「第N期」后缀，实现方不得覆盖已有账户的名字。
         """
         ...
 
@@ -138,8 +209,22 @@ class TradingAccountPort(Protocol):
     async def user_principal(self, agent_id: UUID) -> UUID | None:
         """agent 的归属用户 principal（agent → owner user → principal）；无归属返回 None。"""
 
-    async def ensure_pool_funds(self, principal_id: UUID, required: Decimal) -> None:
-        """校验用户本金池可用 ≥ required，不足抛 `contest.insufficient_funds`。"""
+    async def ensure_pool_funds(
+        self,
+        principal_id: UUID,
+        required: Decimal,
+        *,
+        breakdown: str = "",
+        initial_capital: Decimal | None = None,
+        entry_fee: Decimal | None = None,
+    ) -> None:
+        """校验用户本金池可用 ≥ required，不足抛 `contest.insufficient_funds`。
+
+        `required` 的口径是「初始资金 + 报名费」——报名一次性把钱从池子扣走：
+        `initial_capital` 分配进比赛账户、`entry_fee` 直接进奖金池。
+        `breakdown` / `initial_capital` / `entry_fee` 只用于把两者金额写进错误提示
+        与 `detail`（用户要知道差的是哪一项）。
+        """
 
     async def allocate_capital(
         self,
@@ -149,10 +234,74 @@ class TradingAccountPort(Protocol):
         *,
         note: str = "",
         dedupe_key: str | None = None,
+        initial_funding: bool = False,
     ) -> None:
-        """从用户本金池分配本金进账户（比赛账户初始资金走这条路）。"""
+        """从用户本金池分配本金进账户（比赛账户初始资金走这条路）。
 
-    async def snapshot(self, account_id: UUID) -> AccountSnapshot | None: ...
+        `initial_funding=True` 只由报名建户的首次注资传（item 374）：交易域的
+        `AllocateCapital` 会拒绝比赛账户的任何其它分配，默认 False 是安全的一侧。
+        """
+
+    async def charge_pool_fee(
+        self,
+        principal_id: UUID,
+        amount: Decimal,
+        *,
+        note: str = "",
+        dedupe_key: str | None = None,
+    ) -> bool:
+        """从**用户本金池**扣报名费（item 371）：钱离开本金池、不经过比赛账户。
+
+        比赛账户因此起手现金 == `initial_capital`，不会一开局就带着 -1% 的
+        报名费计入收益榜。本金池可用不足返回 False，不做任何写入。
+        """
+        ...
+
+    async def refund_pool_fee(
+        self,
+        principal_id: UUID,
+        amount: Decimal,
+        *,
+        note: str = "",
+        dedupe_key: str | None = None,
+    ) -> bool:
+        """开赛前取消报名：把报名费原路退回**用户本金池**（item 371）。
+
+        本金池取不到返回 False。
+        """
+        ...
+
+    async def snapshot(
+        self, account_id: UUID, *, now: datetime | None = None
+    ) -> AccountSnapshot | None:
+        """账户净值快照；`now` 可注入（今日成交笔数按它的交易日算，测试用固定时刻）。"""
+        ...
+
+    async def release_contest_account(
+        self,
+        account_id: UUID,
+        *,
+        note: str = "",
+        dedupe_prefix: str | None = None,
+    ) -> ContestAccountRelease | None:
+        """比赛账户收口：撤在途委托 → 持仓按最新价折现 → 归档 → 现金全额回流本金池。
+
+        取消报名（开赛前）、主动退赛（开赛后）、管理员取消赛事、赛后结算都走这条：
+        归档只会退**可用现金**，所以钱要先进现金（撤单解冻 + 持仓折算）再归档，
+        否则挂单冻结与持仓市值就永远留在归档账户里。
+
+        账户不存在返回 `None`；已归档是幂等空操作（`refunded=0`）。
+        持仓没有可用价格时抛 `contest.price_unavailable`（缺数据不当 0，调用方失败）。
+        """
+        ...
+
+    async def sum_turnover(self, account_id: UUID, trade_date: date) -> Decimal:
+        """当日成交额合计（item 377：`contest.rival_action` 的大额调仓信号）。
+
+        口径 = 该账户在 `trade_date` 当日所有 `filled` 成交的 `amount` 之和；
+        无成交返回 0，取不到数据由 adapter 返回 0 并在调用方记 gap。
+        """
+        ...
 
     async def archive_account(self, account_id: UUID) -> None:
         """赛后归档比赛账户：撤绑定、退出下单解析，历史保留。"""

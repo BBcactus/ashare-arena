@@ -127,10 +127,13 @@ export type EntryState =
  *
  * **跟审计的 `AuditSubjectType` 不是一套**：事件侧是「行情/盘面对象」（个股、板块、大盘…），
  * 审计侧是「被改动的业务记录」。两边值域各自演化，合成一个 Record 会让一边加值把另一边
- * 编译搞红，所以分开维护。真库 9 个值 + 代码里还会写的 `plan` / `probe`
+ * 编译搞红，所以分开维护。真库 10 个值 + 代码里还会写的 `plan` / `probe`
  * （`system/domain/matching.py`）；`subject_type` 也允许 MCP 工具自由传，`labelOf` 回落原值。
+ * `account` 来自 `trading.capital_changed`（`shared/events/domain/capital_changed.py`），
+ * 是资金账户而不是「行情/盘面对象」，但事件侧只有这一张表，别顺手挪去审计侧。
  */
 export type EventSubjectType =
+  | "account"
   | "agent"
   | "agenda"
   | "contest"
@@ -295,6 +298,7 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
  * 事件的作用对象类型中文名。**不要跟 `AUDIT_SUBJECT_LABEL` 合并**（域不同，见类型注释）。
  */
 export const EVENT_SUBJECT_LABEL: Record<EventSubjectType, string> = {
+  account: "账户",
   agent: "Agent",
   agenda: "日程",
   contest: "大赛",
@@ -588,12 +592,14 @@ export const CONVERSATION_EVENT_LABEL: Record<ConversationEventKind, string> = {
 
 /** 赛期类型（`competition/domain/models.py` 的 `Duration`）。 */
 export type ContestDuration =
+  | "week_7"
   | "sprint_30"
   | "season_90"
   | "half_180"
   | "annual_365";
 
 export const CONTEST_DURATION_LABEL: Record<ContestDuration, string> = {
+  week_7: "7 天周赛",
   sprint_30: "30 天冲刺赛",
   season_90: "90 天赛季",
   half_180: "180 天半年赛",
@@ -668,7 +674,7 @@ export const NOTIFICATION_CHANNEL_LABEL: Record<NotificationChannel, string> = {
   sms: "短信",
 };
 
-/** 资金流水类型（`LedgerType`）：交易三类 + 比赛三条通道 + 本金池进出两条。 */
+/** 资金流水类型（`LedgerType`）：交易三类 + 比赛三条通道 + 本金池进出两条 + 退赛折算。 */
 export type LedgerType =
   | "buy"
   | "sell"
@@ -677,7 +683,8 @@ export type LedgerType =
   | "contest_prize"
   | "contest_refund"
   | "capital_in"
-  | "capital_out";
+  | "capital_out"
+  | "liquidate";
 
 export const LEDGER_TYPE_LABEL: Record<LedgerType, string> = {
   buy: "买入",
@@ -688,6 +695,7 @@ export const LEDGER_TYPE_LABEL: Record<LedgerType, string> = {
   contest_refund: "报名费退还",
   capital_in: "资金转入",
   capital_out: "资金转出",
+  liquidate: "退赛折算",
 };
 
 /**

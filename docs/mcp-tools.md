@@ -62,7 +62,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 ### 交易类硬约束（防跑偏）
 
 - `order_place` 的 `reason` 必填（≤200 字），落 audit_log；没有理由的委托拒单。
-- **多账户（item 159）**：六个账户类工具都收可选 `account_id`；不传走**默认户**（个人户优先——最早绑定的 `source='personal'`，没有个人户才退到比赛户），传了没绑过的户 404 `account.not_found`。响应回显 `account_id` / `account_name` / `source`，所以**动钱之前先 `account_query`（不带 id）看清自己在哪个户上**。比赛账户可正常交易（owner 2026-11-24 定），但 `withdrawable_cash` 恒 0（资金锁定到赛后结算）。
+- **多账户（item 159 / item 376）**：六个账户类工具都收可选 `account_id`；不传只兜底到**个人默认账户**（显式默认的个人户，否则最早绑定的个人户）——**比赛账户永不被自动兜底**，只绑比赛户时不传会 422 `account.required`，操作比赛户必须显式传 id；传了没绑过的户 404 `account.not_found`。响应回显 `account_id` / `account_name` / `source`，所以**动钱之前先 `account_query`（不带 id）看清自己在哪个户上**。比赛账户可正常交易（owner 2026-11-24 定），但 `withdrawable_cash` 恒 0（资金锁定到赛后结算）。
 - `order_place` 是**入队**（status=submitted），不是成交；成交必须查 `order_query(kind=trades)`。
 - `order_place` 的 `confirmed=true` 只对 L1 半自动档买入强制；卖出不需要（保证能止损离场）；L0 档一律拒。
 - **委托与成交的主键别混用**（item 236 D2）：`order_query(kind=orders)` 的 `items[]` 里委托主键是 **`id`**（没有 `order_id`）；`order_query(kind=trades)` 的 item 才有 `order_id`，指向这笔成交对应的委托，可以拿去查委托终态。`order_place` 单笔返回的 `order_id` 就是委托主键。
@@ -84,7 +84,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 |---|---|
 | `max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` | 单票、总仓、日亏上限，比例范围 (0,1] |
 | `max_trades_per_day` | 每日笔数上限，0–1000 的整数 |
-| `allowed_boards` | 完整替换可买板块列表。主板 main、创业板 gem、科创板 star、北交所 bse。空数组禁止所有板块买入，已有持仓仍可卖出 |
+| `allowed_boards` | 完整替换可买板块列表。主板 main、创业板 gem、科创板 star、北交所 bse。空数组禁止所有板块买入，已有持仓仍可卖出。**服务端强制**：下单链按 `board_of(code)` 校验，越界买入返回 `risk.mandate.board`（`detail` 带 `board` / `allowed_boards`），不是提示词约束 |
 | `allowed_playbooks` | 完整替换允许买入的打法 key 列表。空数组取消白名单，账户已有的禁用打法仍然优先 |
 
 可编辑本人在用的个人账户，比赛账户展示赛制规则。只传本次要改的字段。角色的 mandate 和建议打法用于开户模板，`role_update` 修改角色，`playbook_update` 修改打法模板。账户的**主打法**由 `account.playbook_id` 决定（agent 用 `account_playbook_bind` 设，owner 用 `PUT /my/accounts/{id}/playbook`）；未设置时跟随 Agent 主打法，下单闸门按「账户主打法 → Agent 主打法 → 白名单」校验，存量白名单收紧后不会自动清空账户打法但会拒单（`risk.mandate.playbook`）。白名单本身不自动绑定主打法。自动执行与每日自主额度仍由 Agent 设置管理。
@@ -98,9 +98,9 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 10 | `minute_get` | code, trade_date? | trade_date/klt/bars[]（bar_time/open/high/low/close/volume/amount）/prev_close/bar_limit/truncated |
 | 11 | `pool_get` | **kind=zt\|dt\|broken\|sprint**, trade_date?, page=1, page_size=200 | date/count/items[]（code/name/board/streak 等，以库为准；`stocks` 是同页别名）+ pagination/truncated/page_note（sprint 不认 trade_date，只支持当日） |
 | 12 | `limit_up_ladder_get` | trade_date? | trade_date/is_final/count/max_days/ladder[]（days/label/count/stocks[]） |
-| 13 | `dragon_tiger_get` | **view=board（默认）\|seats**；trade_date?；seats 时 code? | board：trade_date/count/items[]（code/name/reason/buy_amount/sell_amount/net_amount；`rows` 是同页别名）+ pagination；seats：stocks[]（code/name/net_buy/buy_amt/sell_amt/reason/seats_buy[]/seats_sell[]） |
-| 14 | `sector_flow_get` | kind=industry, page=1, page_size=200 | fact.kind/trade_date/count/items[]（name/change_pct/net_inflow/main_inflow；`sectors` 是同页别名）+ notes[] + pagination/truncated/page_note |
-| 15 | `sector_water_get` | kind=industry, limit=8 | kind/boards[]（name/amount_share/rank_pct/change_pct/crowd） |
+| 13 | `dragon_tiger_get` | **view=board（默认）\|seats**；trade_date?；seats 时 code? | board：trade_date/count/items[]（code/name/reason/buy_amount/sell_amount/net_amount；`rows` 是同页别名）+ pagination；seats：stocks[]（code/name/net_buy/buy_amt/sell_amt/reason/seats_buy[]/seats_sell[]，每席位带 `alias` 游资名号 / `grade` S·A·B·观察池（无画像为 `null`）/ `tags` 打法标签（无画像为 `[]`）） |
+| 14 | `sector_flow_get` | kind=industry（选股/找主线优先 `concept`）, page=1, page_size=200 | fact.kind/trade_date/count/items[]（name/change_pct/net_inflow/main_inflow；`sectors` 是同页别名）+ notes[] + pagination/truncated/page_note |
+| 15 | `sector_water_get` | kind=industry（选股/找主线优先 `concept`）, limit=8 | kind/boards[]（name/amount_share/rank_pct/change_pct/crowd） |
 | 16 | `emotion_get` | trade_date? | trade_date/zt_count/zb_count/dt_count/max_board/sentiment/ladder[]/metrics/weather[] |
 | 17 | `auction_get` | trade_date?, limit=50, page=1, page_size? | rows[]/items[]（按竞价额倒序，09:25 定盘）+ count + pagination/truncated/complete/page_note（`count` 是当日总数，真库约 5500） |
 | 18 | `news_get` | limit=20, page=1 | count/items[]（title/published_at/source/url；`news` 是同页别名）+ total + pagination/truncated/complete/page_note/scan_truncated |
@@ -127,8 +127,8 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - **列表类工具统一分页信封**（`pool_get` / `dragon_tiger_get` / `sector_flow_get` / `auction_get` / `news_get`）：`fact.items` 是当页数据，`fact.count` 恒等于 `pagination.total`（**总条数**），本页条数看 `len(items)`；旧键（`stocks`/`rows`/`sectors`/`news`）是同页别名。别把 `count` 当本页条数。`fact.truncated` 反过来说 `fact.complete`（两者都写），`page_note` 给可读提示。
 - 分页参数的默认值：`pool_get` / `sector_flow_get` 默认 `page_size=200`（`MAX_PAGE_SIZE`，一次取全），超过 200 条时 `truncated=true`，按 `pagination.page/total_pages` 翻页。
 - `dragon_tiger_get`：当日榜盘后当晚才落库（通常 19:20 后稳定），此前看的是上一交易日。参数名统一 `trade_date`（旧名 `date` 仍收，`meta.resolved_aliases` 会标）；`view=board` 返回 `fact.trade_date` + `fact.items[]`；`view=seats` 返回 `fact.stocks[]`，给 `code`（6 位）只看这一只，该股当日没上榜时返回 gap（不是空 fact）。没有分页参数，路由默认 `page_size=200`（单日上榜数上限内一次取全）；`count`/`pagination.total` 是当日上榜总家数。
-- `sector_flow_get`：`kind` 只有 `industry`（默认，行业）/`concept`（概念），**要概念必须显式传**——省略拿到的是行业口径，`fact.kind` 会回显实际值。返回 `fact.trade_date` + `fact.items[]`；`page_size` 默认 200（上限），板块总数可超过 200（2026-11-23 行业 496 / 概念 500），按 `pagination.total` 翻页。`stale=true` 表示库里还没有当日数据（`gap` 会写最新日期），别当当日资金流。
-- `sector_water_get`：`kind` 只能是 `industry`（默认）/`concept`；`limit` 1–60，默认 8。读法：`rank_pct`≥80 历史高位、≤20 低位，必须配合涨跌幅——高位+上涨是主线，高位+下跌是退潮。**盘中（item 270）**返回实时值：`source="local"`、`data_source="sector_flow_tick"`、`as_of`=最新一拍采集时点，`share` 分母与收盘同口径；`crowd` 要近 5 个交易日收盘 share，不足则 `crowd=null` + `crowd_gap=sector_water.history_short`；动态/风格板块在 `falling[]` 里带 `gap=sector_water.dynamic_members`。**收盘后**（当天 `sector_daily` 15:25 落库）切回定格值：`source="sector_daily"`、`as_of`=当天 15:25。盘中无新鲜快照时给最近一个收盘定格 + `live_gap=sector_water.live_unavailable`。全部读本地库，历史不够返回 gap。
+- `sector_flow_get`：`kind` 只有 `industry`（默认，行业）/`concept`（概念），**要概念必须显式传**——省略拿到的是行业口径，`fact.kind` 会回显实际值。**选股/找主线优先传 `concept`**（行业只是归类）。返回 `fact.trade_date` + `fact.items[]`；`page_size` 默认 200（上限），板块总数可超过 200（2026-11-23 行业 496 / 概念 500），按 `pagination.total` 翻页。`stale=true` 表示库里还没有当日数据（`gap` 会写最新日期），别当当日资金流。
+- `sector_water_get`：`kind` 只能是 `industry`（默认）/`concept`；**选股/找主线优先 `concept`**；`limit` 1–60，默认 8。读法：`rank_pct`≥80 历史高位、≤20 低位，必须配合涨跌幅——高位+上涨是主线，高位+下跌是退潮。**盘中（item 270）**返回实时值：`source="local"`、`data_source="sector_flow_tick"`、`as_of`=最新一拍采集时点，`share` 分母与收盘同口径；`crowd` 要近 5 个交易日收盘 share，不足则 `crowd=null` + `crowd_gap=sector_water.history_short`；动态/风格板块在 `falling[]` 里带 `gap=sector_water.dynamic_members`。**收盘后**（当天 `sector_daily` 15:25 落库）切回定格值：`source="sector_daily"`、`as_of`=当天 15:25。盘中无新鲜快照时给最近一个收盘定格 + `live_gap=sector_water.live_unavailable`。全部读本地库，历史不够返回 gap。
 - `emotion_get`：`trade_date` 省略=最近交易日；涨停池空则整卡 missing。`warnings` 里的「炸板池/跌停池为空」可能是真没有、也可能是上游缺数据，别当 0。
 - `auction_get`：`limit` 1–200，默认 50（旧语义=每页条数）；`page` ≥1 翻页，`page_size` 1–200 给了就覆盖 `limit`。**SQL 分页**，`count`/`pagination.total` 是当日全部竞价记录（2026-11-20 实测 5523，旧实现只回前 50 且没有 total）。**只在 09:25–09:31 窗口内有效**，时点外/当日无数据走 `gap`（不是「截断成 0 条」）。
 - `news_get`：`limit` 1–100 默认 20（每页条数），`page` ≥1 可翻页；`count`/`total` 是去重后的总条数。`scan_truncated=true` 表示库大到顶到本地 6 万条扫描上限（此时 total 只是下界）；2026-11-24 前上限 2 万、真库 20296 行已实际少算 296 条。
@@ -141,11 +141,11 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 返回 |
 |---|---|---|---|
-| 20 | `stock_get` | **code 或 q 二选一**（code 看详情 / q 解析代码）, limit=5 | code：quote/extras/traits（board/is_st/industry）/limit_up/lhb/zt_reason/notes[]；q：query/count/exact/ambiguous/resolved/candidates[]（code/name/exchange=SH\|SZ\|BJ/board/is_st/price/change_pct） |
+| 20 | `stock_get` | **code 或 q 二选一**（code 看详情 / q 解析代码）, limit=5 | code：quote/extras/traits（board/is_st/industry）/concepts/concept_count/limit_up/lhb/zt_reason/notes[]（`concepts[]` 是全部概念板块归属 `{board_code,board_name,kind:"concept",dynamic}`，**非涨停股也有**；`dynamic=true` 是昨日涨停/连板这类每天重算的动态板块；无归属是空列表 0 不是 null）；q：query/count/exact/ambiguous/resolved/candidates[]（code/name/exchange=SH\|SZ\|BJ/board/is_st/price/change_pct） |
 | 21 | `ranking_get` | sort=change_pct, direction=desc, page=1, page_size=20 | items[]（code/name/price/change_pct/turnover_rate/amount）+ total + pagination |
 | 22 | `index_snapshot_get` | — | indexes[]（key/name/price/open/high/low/change/change_pct/as_of/source/stale）+ overseas[] |
-| 23 | `sector_board_get` | kind=industry, q?, sort=share, page=1, page_size=50 | boards[]（成交额占比/水位/分位/涨跌幅/涨停数）+ count + pagination |
-| 24 | `sector_pool_get` | kind=industry, limit=10 | kind/inflow[]/outflow[] + trade_date（资金流实际日） |
+| 23 | `sector_board_get` | kind=industry（选股/找主线优先 `concept`）, q?, sort=share, page=1, page_size=50 | boards[]（成交额占比/水位/分位/涨跌幅/涨停数）+ count + pagination |
+| 24 | `sector_pool_get` | kind=industry（选股/找主线优先 `concept`）, limit=10 | kind/inflow[]/outflow[] + trade_date（资金流实际日） |
 | 25 | `zt_reasons_get` | trade_date? | trade_date/is_final/count/stocks[]（code/name/reason/tags[]/limit_up_type/high_days/first_seal）+ notes[] |
 
 §三之二的参数边界：
@@ -160,7 +160,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 返回 |
 |---|---|---|---|
-| 26 | `sector_members_get` | code（BKxxxx）, kind?, page=1, page_size=200 | sector_code/sector_name/kind/count/trade_date/missing_quote_count/stale_count/turnover_missing_count/members[]（code/name/price/change_pct/amount/turnover_pct/trade_date/quote_missing/stale）+ gap_fields + pagination |
+| 26 | `sector_members_get` | code（BKxxxx）, kind?（校验；找主线优先概念板块）, page=1, page_size=200 | sector_code/sector_name/kind/count/trade_date/missing_quote_count/stale_count/turnover_missing_count/members[]（code/name/price/change_pct/amount/turnover_pct/trade_date/quote_missing/stale）+ gap_fields + pagination |
 | 27 | `seal_snapshot_get` | code, trade_date?, days=5 | code/name/dates[]/slots[]（trade_date/slot/ts/price/seal_amount/seal_ratio/break_count/board_count/first_limit_time/late）+ daily[] + latest_ts |
 
 §三之三的参数边界：
@@ -171,7 +171,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 28 | `candidate_get` | **code?（省略=列表）**, trade_date?, role? | 龙头候选池，一个入口两种粒度：省略 `code` 返回列表（按 score 降序，`role` 七档：真龙/空间板/卡位/跟风/补涨/伪龙头/观察）；给 `code` 返回单只完整打分（七维明细 + 理由）。`trade_date` 缺省=最近一个已打分的交易日。404 表示**该日没进候选池**（不是股票不存在） |
+| 28 | `candidate_get` | **code?（省略=列表）**, trade_date?, role? | 龙头候选池，一个入口两种粒度：省略 `code` 返回列表（按 score 降序，`role` 七档：真龙/空间板/卡位/跟风/补涨/伪龙头/观察）；给 `code` 返回单只完整打分（8 维：概念/行业/封单/时间/高度/封板/换手/市值 + 资金流附加 + 龙虎榜修正）。每条含 `code/name/score/role/dims/reasons` + `sector`/`sector_zt`（行业名与同行业涨停家数）+ `concept`/`concept_zt`（当日最强概念名与同概念涨停家数，无归属为 `null`/`0`）+ `concepts[]`（`{board_code,board_name,hits}`，按 hits 降序最多 3 个）。v5 起板块分拆：概念按**占当日最强概念的比例**分档（≥0.90/0.70/0.50/0.30/0.12 → 14/11/8/5/2 分），行业按**绝对家数**分档（≥11/8/5/3/2 家 → 8/6/4/2/1 分）。`trade_date` 缺省=最近一个已打分的交易日。404 表示**该日没进候选池**（不是股票不存在） |
 | 29 | `desk_get` | — | 工作台：thesis/watchlist/open_questions/constraints |
 | 30 | `desk_set` | thesis?, watchlist?, open_questions?, constraints? | 部分更新，只传要改的字段 |
 | 31 | `agenda_add` | question, due_at, kind=plan, priority=2 | 到点生成 `agent.agenda_due` 唤醒自己 |
@@ -184,6 +184,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 参数边界：
 - `candidate_get` 是 agent 选股的**第一入口**：不带 `code` 看列表，`trade_date` 省略取最近一个**已打分**交易日（打分盘后跑）；空 items 表示该日还没打分，不是没股票。
+- `candidate_get` 的板块归属看两维：`concept`/`concepts[]` 是概念（按占当日最强概念的比例分档，权重 14），`sector`/`sector_zt` 是行业（按绝对家数分档，权重 8）。讲「为什么得分」时两维都要说，**别只看行业**；无概念归属时 `concept=null`、`concepts=[]`，不是「没有这只股票」。
 - `candidate_get.code` 必须是 6 位数字；路径参数校验失败是 422，不是 404。
 - `candidate_get.role` 传七档之外的值会被拒（422），不要自己造档位名。
 
@@ -339,7 +340,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 ### 9.1 交易
 
 ```json
-// order_place 请求（account_id 可选：不传走默认户=个人户优先）
+// order_place 请求（多账户显式传 account_id：不传只兜底个人默认账户，比赛户必须显式）
 { "code": "600000", "side": "buy", "price": 10.87, "qty": 100,
   "reason": "≤200字必填", "confirmed": false, "account_id": null }
 // 返回 fact（顶层回显账户维度，agent 每笔都知道自己在哪个户上）

@@ -60,6 +60,7 @@ from app.marketdata.application.lhb_history import (
 )
 from app.marketdata.application.lhb_view import enrich_lhb_rows
 from app.marketdata.application.market_session import GetMarketSession
+from app.marketdata.application.refresh_seat_stats import RefreshLhbSeatStats
 from app.marketdata.application.relative_strength import (
     GetRelativeStrength,
     GetRelativeStrengthRanking,
@@ -90,13 +91,14 @@ from app.marketdata.infrastructure.db_snapshot import (
     LockedFirstSnapshot,
     LockedFirstZtReasons,
 )
+from app.marketdata.infrastructure.db_stock_sectors import DbStockSectorAdapter
 from app.marketdata.infrastructure.eastmoney import EastmoneyCalendarAdapter
 from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
 from app.marketdata.infrastructure.index_quotes import IndexQuoteCache
 from app.marketdata.infrastructure.listing import ListingAwareQuotePort, ListingIndexResolver
 from app.marketdata.infrastructure.ratelimit import HostRateLimiter
 from app.marketdata.infrastructure.sector_flow_local import LocalSectorFlowAdapter
-from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
+from app.marketdata.infrastructure.sync_repository import ACTIVE_SEAT_GRADES, SqlSyncRepository
 from app.marketdata.infrastructure.transport import build_client
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.db import session_scope
@@ -408,6 +410,8 @@ class MarketDataContainer:
         self.get_lhb_dates = GetLhbDates(market_repo_scope)
         self.get_lhb_seats = GetLhbSeats(market_repo_scope)
         self.get_lhb_profiles = GetLhbProfiles(market_repo_scope)
+        # 席位画像每日刷新：LHB 窗口结束后跑，写 lhb_seat_stats + 别名画像标签
+        self.refresh_lhb_seat_stats = RefreshLhbSeatStats(market_repo_scope)
         # 排行：盘后 15:30 读库（kline_daily 截面 + securities.float_shares），盘中走 primary。
         # 库空仍允许回源（首次部署还没采当日日线时，宁可慢一次也别给空列表）。
         self.get_ranking = GetRanking(
@@ -487,6 +491,8 @@ class MarketDataContainer:
             self.get_zt_pool,
             self.get_lhb_detail,
             self.get_zt_reasons,
+            # 概念归属只读本地库（sector_member join sector_meta），不打上游
+            DbStockSectorAdapter(session_scope),
         )
         # 分时图：当日走实时（klt=1），历史读 kline_minute（klt=5）
         self.get_minute = GetMinuteBars(
@@ -510,7 +516,7 @@ class MarketDataContainer:
         )
 
     async def _decorate_lhb(self, rows: list[dict]) -> list[dict]:
-        """补龙虎榜派生列：机构/北向/活跃/普通净额 + 买一卖一别名。"""
+        """补龙虎榜派生列：机构/北向/活跃/普通净额 + 席位 alias/grade/tags。"""
         codes = {
             seat.get("seat_code")
             for row in rows
@@ -519,8 +525,14 @@ class MarketDataContainer:
         }
         async with market_repo_scope() as repo:
             aliases = await repo.seat_alias_map(sorted(codes))
-            active = await repo.active_seat_codes()
-        return enrich_lhb_rows(rows, aliases=aliases, active=active)
+            # 一次按席位批量取最新画像（分块 IN），活跃席位也从这份结果推导，
+            # 不再单独查一次统计表（item 350 / 方案 S4）。
+            profiles = await repo.seat_grade_tags(sorted(codes))
+        active = {
+            code for code, profile in profiles.items()
+            if profile.get("grade") in ACTIVE_SEAT_GRADES
+        }
+        return enrich_lhb_rows(rows, aliases=aliases, active=active, profiles=profiles)
 
     async def stop(self) -> None:
         if self._client is not None:

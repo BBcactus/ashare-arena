@@ -16,6 +16,7 @@ export type ContestStatus =
   | "archived"
   | "cancelled";
 export type ContestDuration =
+  | "week_7"
   | "sprint_30"
   | "season_90"
   | "half_180"
@@ -23,7 +24,7 @@ export type ContestDuration =
 export type ContestEligibility = "open" | "approval" | "invite";
 
 export interface ContestParams {
-  allow_boards?: string;
+  allow_boards?: "all" | string[];
   forbidden?: string[];
   max_position_pct?: number;
   max_gross_pct?: number;
@@ -36,6 +37,17 @@ export interface ContestParams {
   token_per_day?: number;
   freeze_memory?: boolean;
   merge_after?: boolean;
+  account_rules?: {
+    mandate?: {
+      max_position_pct?: number;
+      max_gross_pct?: number;
+      max_daily_loss_pct?: number;
+      max_trades_per_day?: number;
+    };
+    allowed_boards?: "all" | string[];
+    allowed_playbooks?: string[];
+    forbidden?: string[];
+  };
 }
 
 export interface Contest {
@@ -93,6 +105,25 @@ export interface ContestEntry {
   reason: string;
 }
 
+/** 别人的一条持仓（item 375：仅收盘后可见，盘中 `positions_detail` 为 null）。 */
+export interface LeaderboardPosition {
+  code: string;
+  name: string | null;
+  qty: number;
+  cost_price: string;
+  last_price: string;
+  market_value: string;
+}
+
+/**
+ * 可见性口径（服务端算好，前端不自己推）：
+ * 盘中 `others_positions_visible=false`，别人的持仓只给数量；收盘后给明细。
+ */
+export interface ContestVisibility {
+  others_positions_visible: boolean;
+  reason: string;
+}
+
 export interface LeaderboardRow {
   rank: number;
   agent_id: AgentId;
@@ -104,7 +135,8 @@ export interface LeaderboardRow {
   cash?: string;
   market_value?: string;
   return_pct: string | null;
-  positions?: number;
+  positions?: number | null;
+  positions_detail?: LeaderboardPosition[] | null;
   trades_today?: number;
   bust: boolean;
   prize: string;
@@ -115,6 +147,7 @@ export interface LeaderboardFact {
   items: LeaderboardRow[];
   count: number;
   updated_at: string;
+  visibility: ContestVisibility;
   gaps: string[];
 }
 

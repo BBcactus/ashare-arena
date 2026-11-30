@@ -141,9 +141,13 @@ async def test_candidates_numeric_fields_are_strings(api_client) -> None:
     item = _first((data["fact"] or {}).get("items"))
     for field in ("score", "seal_pct", "seal_amount", "turnover", "float_cap"):
         _assert_str(item, field)
-    # 计数类保持 number（board_count / sector_zt / break_count 不是 Numeric 列）
-    for field in ("board_count", "sector_zt", "break_count"):
+    # 计数类保持 number（board_count / sector_zt / concept_zt / break_count 不是 Numeric 列）
+    for field in ("board_count", "sector_zt", "concept_zt", "break_count"):
         _assert_int(item, field)
+    # 概念列表是 JSONB 数组，元素字段名与 domain 的 concepts 契约一致
+    assert isinstance(item["concepts"], list), item["concepts"]
+    if item["concepts"]:
+        assert set(item["concepts"][0]) == {"board_code", "board_name", "hits"}, item["concepts"][0]
     # first_seal 是 time 列：只到秒，没有日期与时区（前端唯一允许切片的场景）
     assert re.match(r"^\d{2}:\d{2}:\d{2}$", _assert_str(item, "first_seal")), item["first_seal"]
     # 审计 B3/B4：seal_pct / turnover 与 zt_pool 的 seal_ratio / turnover_pct 同口径（ratio），

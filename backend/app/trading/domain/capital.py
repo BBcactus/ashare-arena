@@ -22,10 +22,13 @@ MAX_ACTIVE_ACCOUNTS = 5
 class CapitalTransferKind(StrEnum):
     ALLOCATE = "allocate"  # 池 → 账户
     WITHDRAW = "withdraw"  # 账户 → 池（用户主动转出）
-    REFUND = "refund"  # 销户/归档回流
+    REFUND = "refund"  # 销户/归档回流 / 报名费原路退回
     ADMIN_GRANT = "admin_grant"  # 管理员充值入池（无账户）
     # owner 自助模拟入账（item 153）：模拟盘额度，不涉及真实资金；只进池，不自动分配到账户
     DEPOSIT = "deposit"
+    # 报名费（item 371）：从本金池直接付给平台奖金池，不经过比赛账户——
+    # 否则比赛账户起手就是 initial_capital - entry_fee，开局即 -1% 计入收益榜。
+    FEE = "fee"
 
 
 @dataclass(slots=True)

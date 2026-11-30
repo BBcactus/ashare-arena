@@ -79,6 +79,8 @@ class FakeRepo:
         self.playbooks: dict[int, str] = {}
         # D2：playbook_id → key（账户主打法解析用）
         self.playbook_keys: dict[int, str] = {}
+        # item 361：contest_id → 赛期闸门投影；缺省 = 比赛行不存在（fail-closed）
+        self.contest_gates: dict[int, object] = {}
         self.securities = {"600000": Security("600000", "浦发银行", "SH", "main", False, "listed")}
         self._next_order_id = 1
         self.commits = 0
@@ -122,6 +124,9 @@ class FakeRepo:
 
     async def agent_playbook_key(self, agent_id: UUID):
         return self.playbooks.get(agent_id)
+
+    async def contest_trade_gate(self, contest_id: int):
+        return self.contest_gates.get(contest_id)
 
     async def playbook_key_by_id(self, playbook_id: int):
         return self.playbook_keys.get(playbook_id)
@@ -1052,6 +1057,18 @@ def _add_contest_account(
             contest_id=1,
         )
     )
+    # item 361：比赛账户默认给一个「赛期内」的比赛行，账户维度用例才不用关心闸门；
+    # 锁定/未开赛/已结束的用例在 test_contest_account_lock.py 里显式覆盖。
+    from app.trading.domain.ports import ContestTradeGate
+
+    repo.contest_gates[1] = ContestTradeGate(
+        contest_id=1,
+        name="测试赛",
+        status="running",
+        start_date=date(2026, 11, 1),
+        end_date=date(2026, 12, 31),
+        settled_at=None,
+    )
 
 
 @pytest.mark.asyncio
@@ -1070,19 +1087,42 @@ async def test_default_account_prefers_personal_over_contest():
 
 
 @pytest.mark.asyncio
-async def test_default_account_falls_back_to_contest_when_only_contest_bound():
-    """只绑比赛户 → 默认户退到比赛户，且能正常下单（比赛账户可交易）。"""
+async def test_only_contest_bound_requires_explicit_account_id():
+    """只绑比赛户 → 不传 account_id 报 `account.required`；显式传则正常下单（item 376）。"""
     repo = FakeRepo()
     _add_contest_account(repo)
     market = FakeMarket(_quote())
     _bind(repo, TRADING_AGENT_ID, CONTEST_ACCOUNT_ID)
+
+    with pytest.raises(InvalidArgument) as exc:
+        await place_order(
+            repo,
+            market,
+            _settings(),
+            PlaceOrderCommand(
+                code="600000",
+                side="buy",
+                price=Decimal("10.00"),
+                qty=100,
+                agent_id=TRADING_AGENT_ID,
+            ),
+            principal_id=OWNER_PRINCIPAL_ID,
+            now=NOW,
+        )
+    assert exc.value.code == "account.required"
+    assert exc.value.detail["account_ids"] == [str(CONTEST_ACCOUNT_ID)]
 
     result = await place_order(
         repo,
         market,
         _settings(),
         PlaceOrderCommand(
-            code="600000", side="buy", price=Decimal("10.00"), qty=100, agent_id=TRADING_AGENT_ID
+            code="600000",
+            side="buy",
+            price=Decimal("10.00"),
+            qty=100,
+            agent_id=TRADING_AGENT_ID,
+            account_id=CONTEST_ACCOUNT_ID,
         ),
         principal_id=OWNER_PRINCIPAL_ID,
         now=NOW,

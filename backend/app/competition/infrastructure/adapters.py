@@ -3,16 +3,24 @@
 竞技不碰交易内部表结构，只经 `TradingAccountPort` / `AgentDirectoryPort` 取快照，
 依赖方向仍是 `competition.api → competition.application → competition.domain ← infrastructure`。
 """
+
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
 
-from app.competition.domain.ports import AccountSnapshot, AgentBrief
+from app.competition.domain.account_name import with_period
+from app.competition.domain.ports import (
+    AccountSnapshot,
+    AgentBrief,
+    ContestAccountRelease,
+    PositionSnapshot,
+)
 from app.core.config import Settings
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import session_scope
@@ -24,7 +32,9 @@ from app.trading.application.capital import (
     EnsureUserCapital,
     announce_capital_change,
 )
+from app.trading.application.liquidation import LiquidateAccountAtMarket
 from app.trading.domain.account_rules import build_account_rules
+from app.trading.domain.capital import CapitalTransferKind, CapitalTransferRecord
 from app.trading.domain.models import (
     ZERO,
     Account,
@@ -91,20 +101,21 @@ class TradingAccountAdapter:
         agent_id: UUID | None = None,
         contest_id: int | None = None,
         rules_spec: Mapping[str, Any] | None = None,
+        name: str = "",
     ) -> UUID:
         """比赛账户硬隔离：一场比赛一个 agent 一个账户，绝不复用个人账户。
 
         只有带 `contest_id + agent_id` 的调用才建比赛账户；缺归属信息时退化为
         「取 principal 现有账户」，仅为兼容旧调用，JoinContest 必须带全。
         `rules_spec` 是赛制派生规则，只在**新建**时落快照；复用已有账户不覆盖。
+        `name`（item 378）同理只在新建时生效，并在这里补「第N期」后缀——只有 adapter
+        数得到「这个 agent 在这场赛事下建过几个账户」（含已归档），用例层拿不到。
         """
         async with trading_repo_scope() as repo:
             if agent_id is not None and contest_id is not None:
                 existing = await repo.get_contest_account(contest_id, agent_id)
                 if existing is not None and existing.id is not None:
-                    await self._ensure_binding(
-                        repo, existing.id, agent_id, make_default=True
-                    )
+                    await self._ensure_binding(repo, existing.id, agent_id)
                     await repo.commit()
                     return existing.id
                 account = await repo.add_account(
@@ -118,12 +129,11 @@ class TradingAccountAdapter:
                         source="contest",
                         contest_id=contest_id,
                         owner_agent_id=agent_id,
+                        name=await self._contest_account_name(repo, contest_id, agent_id, name),
                         rules=build_account_rules(explicit=rules_spec),
                     )
                 )
-                await self._ensure_binding(
-                    repo, account.id, agent_id, make_default=True
-                )
+                await self._ensure_binding(repo, account.id, agent_id)
                 await repo.commit()
                 if account.id is None:  # pragma: no cover - add_account 必回填主键
                     raise RuntimeError("账户创建失败")
@@ -159,18 +169,38 @@ class TradingAccountAdapter:
                 return None
             return await repo.resolve_user_principal(agent.principal_id)
 
-    async def ensure_pool_funds(self, principal_id: UUID, required: Decimal) -> None:
+    async def ensure_pool_funds(
+        self,
+        principal_id: UUID,
+        required: Decimal,
+        *,
+        breakdown: str = "",
+        initial_capital: Decimal | None = None,
+        entry_fee: Decimal | None = None,
+    ) -> None:
+        """报名验资：本金池要同时覆盖「初始资金 + 报名费」。
+
+        `breakdown` 只影响给人看的提示（例如「初始资金 100000.00 + 报名费
+        2000.00」）；`initial_capital` / `entry_fee` 同时进 `detail`，前端和
+        agent 不用自己拆 `required`。
+        """
         async with trading_repo_scope() as repo:
             pool = await EnsureUserCapital(repo).execute(principal_id)
             if pool.available_capital < required:
+                parts = breakdown or "初始资金 + 报名费"
+                detail: dict[str, Any] = {
+                    "available_capital": str(pool.available_capital),
+                    "required": str(required),
+                }
+                if initial_capital is not None:
+                    detail["initial_capital"] = str(initial_capital)
+                if entry_fee is not None:
+                    detail["entry_fee"] = str(entry_fee)
                 raise Conflict(
                     f"本金池可用 {pool.available_capital}，不足以覆盖报名所需 "
-                    f"{required}（初始资金 + 报名费）",
+                    f"{required}（{parts}）",
                     code="contest.insufficient_funds",
-                    detail={
-                        "available_capital": str(pool.available_capital),
-                        "required": str(required),
-                    },
+                    detail=detail,
                 )
             await repo.commit()
 
@@ -182,6 +212,7 @@ class TradingAccountAdapter:
         *,
         note: str = "",
         dedupe_key: str | None = None,
+        initial_funding: bool = False,
     ) -> None:
         async with trading_repo_scope() as repo:
             await AllocateCapital(repo).execute(
@@ -190,36 +221,142 @@ class TradingAccountAdapter:
                 amount=amount,
                 note=note,
                 dedupe_key=dedupe_key,
+                initial_funding=initial_funding,
                 # 比赛入金与手工分配在 agent 眼里不是一件事（§5.8.2 kind 枚举）
                 capital_kind="contest_fund",
             )
+
+    async def charge_pool_fee(
+        self,
+        principal_id: UUID,
+        amount: Decimal,
+        *,
+        note: str = "",
+        dedupe_key: str | None = None,
+    ) -> bool:
+        """从**用户本金池**扣报名费（item 371），不进比赛账户。
+
+        比赛账户因此起手现金 == `initial_capital`，不会一开局就带着报名费的负收益。
+        池可用不足返回 False 且不写任何行——调用方据此抛 `contest.insufficient_funds`。
+        """
+        return await self._move_pool_fee(
+            principal_id,
+            amount,
+            kind=CapitalTransferKind.FEE,
+            note=note,
+            dedupe_key=dedupe_key,
+        )
+
+    async def refund_pool_fee(
+        self,
+        principal_id: UUID,
+        amount: Decimal,
+        *,
+        note: str = "",
+        dedupe_key: str | None = None,
+    ) -> bool:
+        """开赛前取消报名：把报名费原路退回**用户本金池**（item 371）。"""
+        return await self._move_pool_fee(
+            principal_id,
+            amount,
+            kind=CapitalTransferKind.REFUND,
+            note=note,
+            dedupe_key=dedupe_key,
+        )
+
+    @staticmethod
+    async def _move_pool_fee(
+        principal_id: UUID,
+        amount: Decimal,
+        *,
+        kind: CapitalTransferKind,
+        note: str,
+        dedupe_key: str | None,
+    ) -> bool:
+        """报名费在本金池与平台奖金池之间的进出（item 371）。
+
+        两个方向都同动 `total_capital` 与 `available_capital`：报名费是真的离开
+        用户本金池（进平台奖金池），不挂在任何账户上，所以自检不变式
+        `total_capital - available_capital == Σ 未归档账户 initial_capital` 仍成立
+        （见 `app/trading/infrastructure/selfcheck/capital_pool.py`）。
+        dedupe 命中或并发撞唯一索引都返回 True——钱只动一次。
+        """
+        if amount <= 0:
+            return True
+        delta = -amount if kind is CapitalTransferKind.FEE else amount
+        async with trading_repo_scope() as repo:
+            pool = await EnsureUserCapital(repo).execute(principal_id, for_update=True)
+            if (
+                dedupe_key is not None
+                and await repo.get_capital_transfer_by_dedupe(dedupe_key) is not None
+            ):
+                await repo.commit()
+                return True
+            if delta < 0 and pool.available_capital < amount:
+                await repo.rollback()
+                return False
+            pool.total_capital = money(pool.total_capital + delta)
+            pool.available_capital = money(pool.available_capital + delta)
+            await repo.save_user_capital(pool)
+            await repo.add_capital_transfer(
+                CapitalTransferRecord(
+                    principal_id=principal_id,
+                    kind=kind,
+                    amount=amount,
+                    pool_balance_after=pool.available_capital,
+                    account_id=None,
+                    account_balance_after=None,
+                    note=note,
+                    operator=f"user:{principal_id}",
+                    dedupe_key=dedupe_key,
+                )
+            )
+            try:
+                await repo.commit()
+            except IntegrityError:
+                # 并发重复调用：dedupe 唯一索引兜底，钱只动一次
+                await repo.rollback()
+                return True
+        return True
+
+    @staticmethod
+    async def _contest_account_name(
+        repo,
+        contest_id: int,
+        agent_id: UUID,
+        name: str,
+    ) -> str:
+        """比赛账户名（item 378）：第 1 次报名用最干净的名字，重报才追加「第N期」。
+
+        数的是**含已归档**的账户条数：退赛后重新报名会第二次建户，这时名字必须能区分
+        「同一场比赛的第几笔」，否则控制台出现两个同名账户，用户分不清哪个还在跑。
+        """
+        if not name:
+            return ""
+        period = await repo.count_contest_accounts(contest_id, agent_id) + 1
+        return with_period(name, period)
 
     @staticmethod
     async def _ensure_binding(
         repo,
         account_id: UUID | None,
         agent_id: UUID | None,
-        *,
-        make_default: bool = False,
     ) -> None:
         """比赛账户建/取后自动授权给该 agent（没绑定就不能下单）。
 
-        `make_default=True` 时把比赛账户设为该 agent 的默认账户——否则 agent 已有
-        个人账户时，下单会解析到个人账户，比赛账户永远空仓。
+        **不设默认**（item 376）：报名是自动行为，若把比赛账户设为默认，agent 没打算
+        换户的下单/查询就会落到比赛户，甚至落到刚报名的另一场。默认位只留给个人账户；
+        要操作比赛账户必须显式传 `account_id`（赛期内的开仓闸门见 `contest_gate`）。
         """
         if agent_id is None or account_id is None:
             return
         if await repo.get_binding(agent_id, account_id) is not None:
             return
-        first = not await repo.list_bindings_by_agent(agent_id)
-        is_default = first or make_default
-        if make_default and not first:
-            await repo.clear_default_binding(agent_id)
         await repo.add_binding(
             AccountBinding(
                 agent_id=agent_id,
                 account_id=account_id,
-                is_default=is_default,
+                is_default=False,
                 source="contest",
                 created_by="system:contest",
             )
@@ -336,19 +473,50 @@ class TradingAccountAdapter:
             await repo.commit()
             return created.id
 
-    async def archive_account(self, account_id: UUID) -> None:
+    async def release_contest_account(
+        self,
+        account_id: UUID,
+        *,
+        note: str = "",
+        dedupe_prefix: str | None = None,
+    ) -> ContestAccountRelease | None:
+        """账户收口：撤在途委托 + 持仓按最新价折现（一段事务），再归档回流本金池（另一段）。
+
+        分两段而不合成一段，是因为折算要读行情（网络请求不能压在账户行锁里），
+        而归档 `ArchiveAccount` 已经带了「解绑 + 退回本金池 + `account_archived` 事件」
+        这一整套账务，不重复实现。两段都可重入：折算按 `dedupe_prefix` 逐票幂等、
+        账户已归档时归档直接早退，所以中途失败重试不会二次回流。
+        """
+        prefix = dedupe_prefix or f"contest_release:{account_id}"
+        async with trading_repo_scope() as repo:
+            outcome = await LiquidateAccountAtMarket(
+                repo, self.market, note=note, dedupe_prefix=prefix
+            ).execute(account_id=account_id)
+        if outcome is None:
+            return None
         async with trading_repo_scope() as repo:
             await ArchiveAccount(repo).execute(account_id=account_id)
+        return ContestAccountRelease(
+            refunded=outcome.cash_after,
+            converted=outcome.converted,
+            cancelled_orders=outcome.cancelled_orders,
+            positions=tuple(item.to_payload() for item in outcome.positions),
+            gaps=outcome.gaps,
+        )
 
-    async def snapshot(self, account_id: UUID) -> AccountSnapshot | None:
+    async def snapshot(
+        self, account_id: UUID, *, now: datetime | None = None
+    ) -> AccountSnapshot | None:
+        moment = now or now_cn()
         async with trading_repo_scope() as repo:
             account = await repo.get_account(account_id)
             if account is None:
                 return None
             positions = await repo.list_positions(account_id)
-            trades = await repo.count_trades(account_id, trade_date_of(now_cn()))
+            trades = await repo.count_trades(account_id, trade_date_of(moment))
         gaps: list[str] = []
         market_value = Decimal("0.00")
+        detail: list[PositionSnapshot] = []
         codes = [p.code for p in positions]
         quotes = {}
         if codes:
@@ -361,7 +529,18 @@ class TradingAccountAdapter:
             price = quote.price if quote is not None else position.last_price
             if quote is None:
                 gaps.append(f"{position.code}:quote.missing")
-            market_value += (price * position.qty_total).quantize(Decimal("0.01"))
+            value = (price * position.qty_total).quantize(Decimal("0.01"))
+            market_value += value
+            detail.append(
+                PositionSnapshot(
+                    code=position.code,
+                    name=quote.name if quote is not None else None,
+                    qty=position.qty_total,
+                    cost_price=position.cost_price,
+                    last_price=price,
+                    market_value=value,
+                )
+            )
         cash = account.cash
         return AccountSnapshot(
             account_id=account_id,
@@ -371,8 +550,14 @@ class TradingAccountAdapter:
             equity=(cash + market_value).quantize(Decimal("0.01")),
             positions=len(positions),
             trades=trades,
+            positions_detail=tuple(detail),
             gaps=tuple(gaps),
         )
+
+    async def sum_turnover(self, account_id: UUID, trade_date: date) -> Decimal:
+        """当日成交额合计（item 377）：比赛对手大额调仓信号。"""
+        async with trading_repo_scope() as repo:
+            return await repo.sum_turnover(account_id, trade_date)
 
 
 __all__ = ["SqlAgentDirectory", "TradingAccountAdapter"]

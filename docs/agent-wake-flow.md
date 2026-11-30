@@ -296,6 +296,24 @@ conformance 与单测直接调 `FailWake` 钉住，接上时实现不用再动�
 把防刷放进被限流方可写的字段等于没有防刷。agent 唯一能做的是**减少**自己被叫（退订 /
 `quiet_hours`），这是设计意图。设计取舍与概率推导见 `docs/design/random-proactive-wake.md`。
 
+### 1.9b 赛事事件源（item 377）
+
+比赛不靠「背规则」、靠「给输入 + 逼自驱」：平台每个交易日定时把参赛 agent 的**处境**
+（名次/收益/与前后名差距、主要对手大额调仓、今日日程提示）作为事件喂给 agent，逼他自己
+排研究计划、赛后写复盘 note。事件仍走「命中订阅 → 入队 → 唤醒」同一条链路，只是产出者
+是 `DataScheduler` 的 daily job，不是市场规则、不是 agent 自己排的议程。
+
+| 维度 | 事实 |
+|---|---|
+| 谁产出 | 服务端 `DataScheduler` 两个 daily job：`contest-session-open`（09:15）、`contest-session-close`（15:10），用例是 `backend/app/competition/application/contest_autonomy.py` 的 `ContestSessionOpen` / `ContestSessionClose` |
+| 触发 | 每个交易日（`trading_day_only=True`）扫所有 `phase(today) is RUNNING` 的赛事（含「报名中已到期自动开赛」），逐 active 参赛者发事件 |
+| 事件 | `contest.session_open`（盘前：昨日名次/收益 + 日程提示，首日 `first_day=True`）、`contest.session_close`（盘后：今日名次/收益 + 复盘提示）、`contest.rank_moved`（名次跨阈值，默认 ±3 名）、`contest.rival_action`（主要对手当日成交额/净值超阈值，默认 20%，每人每天 ≤3 条） |
+| 定向 | 四类事件 payload 都带 `target_agent_id`，`match_subscription` 的 `targeted_away` 只投给本人；`origin=scheduler` |
+| 权限 | `origin=scheduler` → 会话 `held`（只读/记/排 + held 下单配额），**不是 full** |
+| 订阅 | 参赛即订阅（`JoinContest` / 开赛下发路径把 lifecycle 六类 + 事件源四类并进 `wake_policy`，只加不删、幂等）；老赛事首次跑作业时也会补订阅 |
+| 名次基线 | 收盘作业把当日名次落 `leaderboard_snapshot`（`contest_id + agent_id + trade_date` 唯一），下次对比取每人 `max(id)` 最近一行；首日无基线 → 不发 `rank_moved` |
+| 可观测 | 返回值进 `task_run.result`：`contests/entries/created/gaps`（开盘）、`session_close/rank_moved/rival_action/snapshots/gaps`（收盘）；名次快照表本身可审计 |
+
 ### 1.10 上游故障 ≠ agent 违约（item 318）
 
 「本轮跑没跑」决定这次失败该记在谁头上。2026-11-30 的故障链：本机出口 IP 不在上游

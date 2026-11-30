@@ -25,6 +25,9 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "place_order": "下单",
     "cancel_order": "撤单",
     "expire_order": "日终废单",
+    # ---- 运维脚本：账户余额 ----
+    # 孤儿比赛账户（归属本金池解不出）的余额清零，只由 backend/scripts 触发。
+    "trading.account.balance_writeoff": "账户余额清零（运维脚本）",
     # ---- 管理端：股票账户 ----
     "admin.account.create": "新建股票账户",
     "admin.account.rename": "重命名股票账户",
@@ -73,6 +76,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "admin.contest.settle": "比赛结算",
     "admin.contest.entry_approve": "报名审批通过",
     "admin.contest.entry_reject": "报名驳回",
+    "admin.contest.prompt_update": "修改比赛提示词",
     # ---- 管理端：事件 / 通知 / 配置 / 数据源 / 任务 ----
     "event.publish": "手动发事件",
     "event.replay": "重放事件",
@@ -134,6 +138,8 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "my.agent.account.bind": "绑定股票账户",
     "account.rules.update": "更新股票账户交易规则",
     "account.playbook.bind": "绑定账户主打法",
+    "account.archive": "归档自己的股票账户",
+    "account.delete": "删除自己的空账户",
     "my.agent.account.unbind": "解绑股票账户",
     "my.agent.account.default": "设为默认账户",
     "my.apikey.issue": "用户签发 API Key",

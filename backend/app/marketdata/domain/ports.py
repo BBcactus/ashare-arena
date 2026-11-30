@@ -18,7 +18,10 @@ from app.marketdata.domain.models import (
     DragonTiger,
     DtStock,
     Kline,
+    LhbAliasProfileRow,
     LhbDetail,
+    LhbSeatEvent,
+    LhbSeatStatsRow,
     MinuteBar,
     News,
     NewsItem,
@@ -62,6 +65,22 @@ class StockProfilePort(Protocol):
     """个股详情附加字段（换手/量比/估值/市值/主力净流入/行业）。"""
 
     async def get_stock_extras(self, code: str) -> StockExtras: ...
+
+
+@runtime_checkable
+class StockSectorPort(Protocol):
+    """个股所属板块（item 349）：概念/行业归属读本地库，名字只能取 `sector_meta`。
+
+    `sector_member.board_name` 全表为空（采集只落 board_code），按它拼名字会得到空串。
+    """
+
+    async def stock_boards(self, code: str, *, kind: str | None = None) -> list[dict]:
+        """`[{board_code, board_name, kind, amount}]`。
+
+        `amount` 是该板块最新一根 `sector_daily` 的成交额（概念热度排序用），没有则为 None。
+        `kind=None` 取全部口径（concept/industry/sw1/sw2）；无归属返回空列表。
+        """
+        ...
 
 
 @runtime_checkable
@@ -250,6 +269,29 @@ class SyncRepository(Protocol):
     async def sync_security_master(
         self, rows: Sequence[SecurityMaster], *, as_of_date: date, ingested_at: datetime
     ) -> SecuritySyncResult: ...  # 新代码拿到上市日才插；已有行只补 NULL 上市日 + 刷股本
+
+    # -- 龙虎榜席位画像（每日刷新 / 回填） ---------------------------------
+    async def latest_lhb_trade_date(self) -> date | None: ...
+
+    async def lhb_seat_events(
+        self, *, as_of: date, window_days: int = 90
+    ) -> list[LhbSeatEvent]: ...
+
+    async def kline_closes(
+        self, *, codes: Sequence[str], start: date, end: date
+    ) -> dict[str, list[tuple[date, Decimal | None, Decimal | None]]]: ...
+
+    async def upsert_seat_stats(
+        self, rows: Sequence[LhbSeatStatsRow], *, ingested_at: datetime
+    ) -> int: ...
+
+    async def lhb_alias_members(self, *, as_of: date) -> list[dict]: ...
+
+    async def lhb_alias_profile_seeds(self) -> dict[str, dict]: ...
+
+    async def upsert_alias_profiles(
+        self, rows: Sequence[LhbAliasProfileRow], *, ingested_at: datetime
+    ) -> int: ...
 
     async def commit(self) -> None: ...
 

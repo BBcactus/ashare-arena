@@ -13,16 +13,22 @@
    ``candidates.seal_pct`` / ``candidates.turnover``（这两列自 2026-12 迁移起也是 ratio，
    列名带 ``_pct`` 是历史包袱，语义按 §5.1 统一）。
 
-打分=7 维、满分 100，外加资金流附加分（最多 +6）；龙虎榜修正默认关闭
+打分=8 维、满分 100，外加资金流附加分（最多 +6）；龙虎榜修正默认关闭
 （ashare-arena 的 ``lhb_stock_stat`` 缺 ``net_amt``/``amount``，无法完整复现）。
 改口径只改常量 + ``ENGINE_VERSION``，下游表里每行都带版本号，可追溯。
+
+**v5 板块分拆**（2026-11-30，设计见 ``docs/design/concept-sectors.md`` §4 S2）：
+「炒股炒的是信息」，板块 22 分拆成**概念 14 + 行业 8**，概念权重更高。
+概念阶梯不用绝对家数——当日涨停总数 20～420 波动，绝对阈值会让清淡日全体低分
+（11-20 最强概念 7 家 / 11-27 130 家）——改用**占当日最强概念的比例**，阶梯形状不变。
+行业沿用绝对家数阶梯（行业只有 ~90 个、家数稳定）。
 """
 from __future__ import annotations
 
 from datetime import time
 from typing import Any
 
-ENGINE_VERSION = "v3"
+ENGINE_VERSION = "v5"
 
 # 只给主板打分（60=沪主板，00=深主板）；创业板/科创板/北交所不参与龙头排序。
 MAIN_BOARD_PREFIXES: tuple[str, ...] = ("60", "00")
@@ -38,7 +44,8 @@ ROLES: tuple[str, ...] = ("真龙", "空间板", "卡位", "跟风", "补涨", "
 
 # 各维度满分（供 API/前端展示与测试对齐）
 DIM_MAX = {
-    "sector": 22.0,
+    "concept": 14.0,
+    "industry": 8.0,
     "seal": 22.0,  # 20 + 封单额 1 亿以上 +2
     "time": 15.0,
     "height": 15.0,
@@ -48,6 +55,123 @@ DIM_MAX = {
     "flow": FLOW_BONUS_MAX,
     "lhb": LHB_BONUS_MAX if LHB_BONUS_ENABLED else 0.0,
 }
+
+#: 概念阶梯：``(占当日最强概念涨停家数的比例下限, 分数)``，从高到低匹配。
+CONCEPT_TIER_RATIO: tuple[tuple[float, float], ...] = (
+    (0.90, 14.0),
+    (0.70, 11.0),
+    (0.50, 8.0),
+    (0.30, 5.0),
+    (0.12, 2.0),
+)
+
+#: 概念分数 → 行业「等效同伙家数」，只给 ``judge_role`` 用。
+#: 两套阶梯档位语义一一对应（当日最强 ≈ ≥11 家、次强 ≈ ≥8 家、梯队完整 ≈ ≥5 家），
+#: 这样身份判定的阈值（≥5 补涨/真龙/卡位、≥3 跟风）不需要为概念另起一套。
+CONCEPT_EQUIV_INDUSTRY: dict[float, int] = {14.0: 11, 11.0: 8, 8.0: 5, 5.0: 3, 2.0: 2, 0.0: 0}
+
+#: 概念板块排除词：动态板块（成分每天重算）+ 宽基/资金风格/非题材标签。
+#: 参与共振的只能是「信息」，不能是「成分标签」——否则当日最强概念往往是
+#: 「昨日涨停」或「融资融券」，所有票一起满分。
+#: **必须覆盖** ``app.marketdata.application.sector_flow_local.DYNAMIC_BOARD_KEYWORDS``
+#: （tests/test_analysis_scoring.py 有漂移守卫）。
+CONCEPT_EXCLUDE_KEYWORDS: tuple[str, ...] = (
+    # —— 动态板块（与 marketdata 的 DYNAMIC_BOARD_KEYWORDS 同步）
+    "昨日",
+    "连板",
+    "涨停",
+    "跌停",
+    "热股",
+    "最近多板",
+    "题材股",
+    "高换手",
+    "炸板",
+    "新高",
+    "新低",
+    "微盘",
+    "小盘",
+    "中盘",
+    "大盘",
+    "百元股",
+    "低价股",
+    "高价股",
+    "次新股",
+    "ST股",
+    "风格",
+    "市净率",
+    "市盈率",
+    "预增",
+    "预亏",
+    "预盈",
+    "扭亏",
+    "高送转",
+    "股权激励",
+    "举牌",
+    "回购",
+    "解禁",
+    "融资融券",
+    "转债标的",
+    "重仓",
+    "抱团",
+    "同花顺",
+    "风口",
+    "破净",
+    "增持",
+    "指数成份",
+    "成份股",
+    "反转",
+    "趋势",
+    "超跌",
+    "破发",
+    "摘帽",
+    "权重",
+    "增发价",
+    "调研",
+    # —— 宽基指数与资金/事件风格（概念板块池里混进来的非题材标签）
+    "沪深300",
+    "HS300",
+    "MSCI",
+    "富时",
+    "标准普尔",
+    "标普",
+    "深成500",
+    "中证500",
+    "中证1000",
+    "上证50",
+    "上证180",
+    "创业板指",
+    "科创50",
+    "北证50",
+    "深证100",
+    "深证成指",
+    "深股通",
+    "沪股通",
+    "证金持股",
+    "汇金持股",
+    "社保重仓",
+    "QFII",
+    "基金重仓",
+    "基金增仓",
+    "基金减仓",
+    "基金增持",
+    "基金减持",
+    "风险提示",
+    "减持计划",
+    "增发预案",
+    "定增",
+    "员工持股",
+    "连续亏损",
+    "填权",
+)
+
+
+def is_scoring_concept(board_name: str | None) -> bool:
+    """概念板块是否参与主线共振打分：动态板块、宽基/风格标签一律不参与。"""
+    name = (board_name or "").strip()
+    if not name:
+        return False
+    return not any(keyword in name for keyword in CONCEPT_EXCLUDE_KEYWORDS)
+
 
 
 def _num(value: Any) -> float | None:
@@ -90,22 +214,52 @@ def _minutes(first_seal: time) -> int:
     return first_seal.hour * 60 + first_seal.minute
 
 
-# ---------------------------------------------------------------- 7 维打分
+# ---------------------------------------------------------------- 8 维打分（概念 + 行业 + 6 个个股维度）
 
 
-def score_sector(sector_n: int) -> tuple[float, str]:
-    """板块强度 22 分：同板块当日涨停家数越多，板块效应越强。"""
-    if sector_n >= 11:
-        return 22.0, f"板块涨停{sector_n}家，主线共振"
-    if sector_n >= 8:
-        return 18.0, f"板块涨停{sector_n}家，梯队完整"
-    if sector_n >= 5:
-        return 14.0, f"板块涨停{sector_n}家，有板块效应"
-    if sector_n >= 3:
-        return 9.0, f"板块涨停{sector_n}家，弱联动"
-    if sector_n >= 2:
-        return 4.0, f"板块涨停{sector_n}家，孤木"
-    return 2.0, "无板块效应"
+def score_concept(name: str | None, hits: int, day_max: int) -> tuple[float, str]:
+    """概念强度 14 分：该票最强概念当日涨停家数占当日最强概念的比重。
+
+    ``day_max`` 是当日**所有参与打分概念**里最高的涨停家数。用相对比重而不是绝对
+    家数，是因为涨停总数随行情大幅波动（11-20 最强概念 7 家、11-27 130 家），
+    绝对阈值会让清淡日所有票都掉到 2 分档。
+    """
+    if not name:
+        return 0.0, "无概念归属，不计概念分"
+    if day_max <= 0 or hits <= 0:
+        return 0.0, f"概念·{name} 当日无涨停同伙"
+    ratio = hits / day_max
+    for edge, points in CONCEPT_TIER_RATIO:
+        if ratio >= edge:
+            if points == 14.0:
+                label = "当日主线"
+            elif points == 11.0:
+                label = "主线次强"
+            elif points == 8.0:
+                label = "梯队完整"
+            elif points == 5.0:
+                label = "有概念效应"
+            else:
+                label = "弱联动"
+            return points, f"概念·{name} 涨停{hits}家（当日最强{day_max}家），{label}"
+    return 0.0, f"概念·{name} 涨停{hits}家（当日最强{day_max}家），无主线共振"
+
+
+def score_industry(industry: str | None, hits: int) -> tuple[float, str]:
+    """行业强度 8 分：同行业当日涨停家数（绝对口径，行业家数稳定）。"""
+    if not industry:
+        return 0.0, "行业缺失，不计行业分"
+    if hits >= 11:
+        return 8.0, f"行业·{industry} 涨停{hits}家，主线共振"
+    if hits >= 8:
+        return 6.0, f"行业·{industry} 涨停{hits}家，梯队完整"
+    if hits >= 5:
+        return 4.0, f"行业·{industry} 涨停{hits}家，有板块效应"
+    if hits >= 3:
+        return 2.0, f"行业·{industry} 涨停{hits}家，弱联动"
+    if hits >= 2:
+        return 1.0, f"行业·{industry} 涨停{hits}家，孤木"
+    return 0.0, f"行业·{industry} 只有{hits}家涨停，无板块效应"
 
 
 def score_seal(seal_pct: float | None, amount: float | None) -> tuple[float, str]:
@@ -240,25 +394,38 @@ def score_lhb(lhb: dict[str, Any] | None) -> tuple[float, list[str]]:
 # ---------------------------------------------------------------- 身份判定
 
 
+def resonance_board_hits(concept_points: float, industry_hits: int) -> int:
+    """板块共振家数：行业家数与「概念档位折算的等效家数」取大。
+
+    概念每日家数天然比行业大一个量级（华为概念 69 家 vs 通用设备 22 家），直接把概念
+    家数喂给身份判定会让几乎所有票都满足「≥5 家」。折算表把两套阶梯对齐（见
+    ``CONCEPT_EQUIV_INDUSTRY``），身份阈值保持不变。
+    """
+    return max(industry_hits, CONCEPT_EQUIV_INDUSTRY.get(concept_points, 0))
+
+
 def judge_role(
     board_count: int,
     max_board: int,
-    sector_n: int,
+    resonance_n: int,
     seal_pct: float | None,
     breaks: int,
 ) -> str:
-    """龙头身份；伪龙头优先级最高（高位但封板不稳，先打折再谈身份）。"""
+    """龙头身份；伪龙头优先级最高（高位但封板不稳，先打折再谈身份）。
+
+    ``resonance_n`` = 板块共振家数（``resonance_board_hits``），概念主线与行业共振都算。
+    """
     if board_count >= 3 and (breaks >= 2 or (seal_pct is not None and seal_pct < 1.5)):
         return "伪龙头"
-    if board_count == max_board and sector_n >= 5 and (seal_pct or 0) >= 3:
+    if board_count == max_board and resonance_n >= 5 and (seal_pct or 0) >= 3:
         return "真龙"
     if board_count == max_board:
         return "空间板"
-    if board_count == max_board - 1 and sector_n >= 5:
+    if board_count == max_board - 1 and resonance_n >= 5:
         return "卡位"
-    if board_count >= 2 and sector_n >= 3:
+    if board_count >= 2 and resonance_n >= 3:
         return "跟风"
-    if board_count == 1 and sector_n >= 5:
+    if board_count == 1 and resonance_n >= 5:
         return "补涨"
     return "观察"
 
@@ -266,8 +433,17 @@ def judge_role(
 # ---------------------------------------------------------------- 行级打分
 
 
-def score_row(row: dict[str, Any], max_board: int, sector_n: dict[str, int]) -> dict[str, Any] | None:
-    """给单只股票打分；非主板 / ST 返回 None（调用方过滤）。"""
+def score_row(
+    row: dict[str, Any],
+    max_board: int,
+    sector_n: dict[str, int],
+    concept_max: int = 0,
+) -> dict[str, Any] | None:
+    """给单只股票打分；非主板 / ST 返回 None（调用方过滤）。
+
+    ``row["concepts"]`` 是该票命中的概念（``[{board_code, board_name, hits}]``，按 hits 降序，
+    仓储只放前几名），取第一个作为「最强概念」；缺省视为无概念归属。
+    """
     code = str(row.get("code") or "").strip()
     if not is_main_board(code):
         return None
@@ -279,6 +455,10 @@ def score_row(row: dict[str, Any], max_board: int, sector_n: dict[str, int]) -> 
     breaks = int(row.get("break_count") or 0)
     sector = row.get("sector")
     sector_hits = int(sector_n.get(sector, 0)) if sector else 0
+    concepts = row.get("concepts") or []
+    top_concept = concepts[0] if concepts else None
+    concept_hits = int(top_concept.get("hits") or 0) if top_concept else 0
+    concept_name = top_concept.get("board_name") if top_concept else None
     seal_pct = _ratio_to_pct(row.get("seal_ratio"))
     turnover = _ratio_to_pct(row.get("turnover_pct"))
     main_pct = _ratio_to_pct(row.get("main_pct"))
@@ -290,7 +470,9 @@ def score_row(row: dict[str, Any], max_board: int, sector_n: dict[str, int]) -> 
     dims: dict[str, float] = {}
     reasons: list[str] = []
 
-    dims["sector"], reason = score_sector(sector_hits)
+    dims["concept"], reason = score_concept(concept_name, concept_hits, concept_max)
+    reasons.append(reason)
+    dims["industry"], reason = score_industry(sector, sector_hits)
     reasons.append(reason)
     dims["seal"], reason = score_seal(seal_pct, _num(row.get("seal_amount")))
     reasons.append(reason)
@@ -310,7 +492,13 @@ def score_row(row: dict[str, Any], max_board: int, sector_n: dict[str, int]) -> 
     dims["lhb"], lhb_reasons = score_lhb(row.get("lhb"))
     reasons.extend(lhb_reasons)
 
-    role = judge_role(board_count, max_board, sector_hits, seal_pct, breaks)
+    role = judge_role(
+        board_count,
+        max_board,
+        resonance_board_hits(dims["concept"], sector_hits),
+        seal_pct,
+        breaks,
+    )
     total = sum(dims.values())
     if role == "伪龙头":
         total *= 0.8
@@ -328,6 +516,9 @@ def score_row(row: dict[str, Any], max_board: int, sector_n: dict[str, int]) -> 
         "board_count": board_count,
         "sector": sector,
         "sector_zt": sector_hits,
+        "concept": concept_name,
+        "concept_zt": concept_hits,
+        "concepts": concepts[:3],
         "seal_pct": _pct_to_ratio(seal_pct),
         "seal_amount": _num(row.get("seal_amount")),
         "break_count": breaks,
@@ -345,13 +536,15 @@ def score_rows(
     rows: list[dict[str, Any]],
     max_board: int,
     sector_n: dict[str, int] | None = None,
+    concept_n: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """批量打分并按 score 降序返回。
 
     ``rows`` 每行的键：code/name/board_count/first_seal/seal_amount/seal_ratio/
-    float_cap/break_count/turnover_pct/sector/main_pct/（可选 lhb）。
-    ``sector_n`` 是**全市场**当日涨停家数（含非主板/ST），口径与参考实现一致；
-    不传则按 rows 自行统计（只统计主板会低估板块效应，生产调用必须显式传入）。
+    float_cap/break_count/turnover_pct/sector/main_pct/concepts/（可选 lhb）。
+    ``sector_n`` 是**全市场**当日各行业涨停家数（含非主板/ST），口径与参考实现一致；
+    ``concept_n`` 是**全市场**当日各概念涨停家数（board_code → 家数），用来算当日
+    最强概念。两者不传则按 rows 自行统计（会低估，生产调用必须显式传入）。
     """
     if sector_n is None:
         counts: dict[str, int] = {}
@@ -361,6 +554,20 @@ def score_rows(
                 counts[sector] = counts.get(sector, 0) + 1
         sector_n = counts
 
-    scored = [item for row in rows if (item := score_row(row, max_board, sector_n)) is not None]
+    if concept_n is None:
+        counts = {}
+        for row in rows:
+            for concept in row.get("concepts") or []:
+                board_code = concept.get("board_code")
+                if board_code:
+                    counts[board_code] = int(concept.get("hits") or 0)
+        concept_n = counts
+    concept_max = max(concept_n.values(), default=0)
+
+    scored = [
+        item
+        for row in rows
+        if (item := score_row(row, max_board, sector_n, concept_max)) is not None
+    ]
     scored.sort(key=lambda item: (-item["score"], -item["board_count"], item["code"]))
     return scored
