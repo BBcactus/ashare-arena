@@ -23,7 +23,7 @@ code_anchor: []
   - `docs/agent-onboarding.md` §4.2「谁能设 / 以后要改」同步同一口径（它是生成文档的人工摘要，正文仍以 `install_docs.py` 为准），新增「两把总闸」一条写 `allow_web` 与 `local_tools_allowed` 正交 + `memory_namespace`。
   - `CLAUDE.md` 工具数 79（agent server 77 + 账户 2）→ 80（78 + 2），其余规则语义未动。
   - 逐条核对后**不改** `docs/data-model.md` / `docs/mcp-tools.md` / `docs/event-catalog.md` / `docs/api-reference.md`：`capital_account.playbook_id`（无 FK）、`agent_config_request` 表与部分唯一索引、`agent.role` 无 FK、77/78 两个新工具、`agent.config_requested` 的 P1 / payload / dedupe 都已与代码一致，重写只会制造新漂移。
-  - `docs/install.md` **不存在**（git 历史也从未有，无任何文档引用），`GET /api/v1/install.md` 是运行时由 `install_docs.py` 生成——按设计文档口径只改生成器，不新建静态 md，避免出现两份正文。
+  - 仓库里没有静态 install 文档（git 历史从未有过，也无任何文档引用它），`GET /api/v1/install.md` 是运行时由 `install_docs.py` 生成——按设计文档口径只改生成器，不新建静态 md，避免出现两份正文。
 - 验证（真实退出码）：`ruff check app tests scripts` → `All checks passed!` EXIT=0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)` EXIT=0；`pytest tests/ -q --ignore=tests/test_token_budget_admin_db.py -x -k "install or docs" -p no:randomly` → `117 passed, 2 skipped, 3980 deselected` EXIT=0；`python -m scripts.check_changelog_monotonic` EXIT=0。
 - 风险：本片无代码逻辑变更，接入文案新增内容是纯增量（不改既有断言的措辞）；`docs/agent-onboarding.md` 与生成文档两处都要维护，后续若再改第 5 步口径须同时改两边（已在正文写明「正文以生成文档为准」）。
 
