@@ -1060,6 +1060,11 @@ UNIQUE(agent_id, code, source)
 ```
 > 两种来源分列存：agent 的 desk 自选是它自己的观察池、用户不能改；用户加的不影响 agent 判断。
 >
+> **`code` 三类目标**：个股 6 位码 / 指数短键（`sh`/`sz`/`cyb`/`kc50`/`bj50`/`hs300`）/ 全市场
+> 涨跌家数 `market`。写入由 `normalize_watch_target` 统一校验（非法格式 400，不落库）；
+> 读消费时按类型区分——个股口径的采集（`sync_extras` 的资金流/题材/分钟线、`sync_runner._holder_codes`）
+> 只接 `is_stock_code` 为真的 6 位码，非个股目标跳过而不是当代码下发。
+>
 > `add_*` 三列是**创建时刻的行情快照**：`POST /watchlist` / MCP `watch_create` 时后端自动取
 > （`quote_port`），调用方不用传。创建时拿不到行情（源不可用 / 停牌 / 代码写错 / **价格 <= 0**）就三列全 NULL，
 > 不拿 0 冒充（零价快照会让前端派生收益拿到 0 分母）。**「加入后涨跌幅」不落库**：前端用现价与 `add_price` 现算
