@@ -41,6 +41,7 @@ import {
 import { beijingToday } from "@/lib/time";
 import type { MyAgentDetail } from "@/lib/user-auth";
 import { cn } from "@/lib/utils";
+import { useStrategyPlaybooks } from "@/lib/strategy-queries";
 
 /** 概览只需要最近几条；别为了 5 行把 200 轮的 payload 拉回来。 */
 const RECENT_FETCH_SIZE = 20;
@@ -67,6 +68,7 @@ export function AgentOverview({
       <AccountsCard
         bindings={bindings}
         loading={bindingsLoading}
+        agentPlaybookId={agent.playbook_id}
         onOpenSettings={onOpenSettings}
       />
       <RecentCard agentId={agent.agent_id} onOpenAll={onOpenDynamic} />
@@ -186,13 +188,16 @@ function TodayCard({
 function AccountsCard({
   bindings,
   loading,
+  agentPlaybookId,
   onOpenSettings,
 }: {
   bindings: AgentBindingList | undefined;
   loading: boolean;
+  agentPlaybookId?: number | null;
   onOpenSettings: () => void;
 }) {
   const accounts = bindings?.items ?? [];
+  const playbooksQuery = useStrategyPlaybooks();
 
   return (
     <Card>
@@ -234,6 +239,13 @@ function AccountsCard({
                     默认
                   </Badge>
                 ) : null}
+                <span
+                  className="max-w-32 truncate text-[10px] text-muted-foreground"
+                  title={playbooksQuery.data?.fact?.items.find((item) => item.id === (row.playbook_id ?? agentPlaybookId))?.name ?? "未设置打法"}
+                >
+                  {row.playbook_id != null ? "账户：" : "跟随："}
+                  {playbooksQuery.data?.fact?.items.find((item) => item.id === (row.playbook_id ?? agentPlaybookId))?.name ?? "未设置打法"}
+                </span>
                 <span className="shrink-0 tabular-nums text-muted-foreground">
                   ¥{formatAmount(row.equity ?? row.cash)}
                 </span>
