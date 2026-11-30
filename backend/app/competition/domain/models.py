@@ -11,6 +11,7 @@ from decimal import Decimal
 from enum import StrEnum
 from uuid import UUID
 
+from app.competition.domain import contest_params
 from app.shared.kernel.time import to_beijing_iso
 
 ZERO = Decimal("0.00")
@@ -70,35 +71,20 @@ class EntryStatus(StrEnum):
 #: 默认奖金分配（前三名 50/30/20），创建时可改。
 DEFAULT_PRIZE_SPLIT: tuple[float, ...] = (0.5, 0.3, 0.2)
 
-#: 默认交易约束与预算参数（contest-config §2.3–§2.7）。
-#: 赛制参数的范围校验（管理员可改，但不能改成越界值）
-PARAM_LIMITS: dict[str, tuple[float, float]] = {
-    "max_position_pct": (0.0, 1.0),
-    "max_gross_pct": (0.0, 1.5),
-    "max_daily_loss_pct": (0.0, 0.5),
-    "max_trades_per_day": (0, 100),
-    "bust_threshold": (-1.0, 0.0),
-}
-
-DEFAULT_PARAMS: dict = {
-    "allow_boards": "all",
-    "forbidden": ["ST", "次新"],
-    "max_position_pct": 0.20,
-    "max_gross_pct": 1.0,
-    "max_daily_loss_pct": 0.05,
-    "max_trades_per_day": 5,
-    "bust_threshold": -0.90,
-    "bust_exit": True,
-    "allow_transfer": False,
-    "token_per_wake": 30000,
-    "token_per_day": 150000,
-    "freeze_memory": True,
-    "merge_after": True,
-}
+#: 默认参数、范围校验与「赛制参数 ↔ 账户规则」映射统一在 `contest_params`（item 360）；
+#: 这里再导出一次，保持 `from ...models import DEFAULT_PARAMS` 的旧引用不断。
+#: 四档 / 板块 / 禁买已归一到 `account_rules`（账户规则同构），平铺键只是只读镜像。
+PARAM_LIMITS: dict[str, tuple[float, float]] = contest_params.PARAM_LIMITS
+DEFAULT_PARAMS: dict = contest_params.DEFAULT_PARAMS
+ACCOUNT_RULES_KEY: str = contest_params.ACCOUNT_RULES_KEY
 
 
 def _validate_params(params: dict) -> None:
-    """赛制参数边界：越界直接 ValueError，由用例转 400。"""
+    """非规则赛制参数边界：越界直接 ValueError，由用例转 422。
+
+    四档与板块的合法性由 `build_account_rules` 把关（`normalize_contest_params`
+    在实体构造时已跑过一遍），这里只剩爆仓线这类纯赛制字段与镜像的形状检查。
+    """
     for key, (low, high) in PARAM_LIMITS.items():
         if key not in params:
             continue
@@ -152,6 +138,9 @@ class Contest:
             raise ValueError("奖金分配比例必须在 0..1")
         if sum(self.prize_split) > 1.0001:
             raise ValueError("奖金分配比例合计不能超过 1")
+        # 参数归一：旧平铺 → `account_rules` 新结构（幂等），非法板块 / 越界四档在这里
+        # 抛 InvalidArgument（422），不等到报名建户才炸。
+        self.params = contest_params.normalize_contest_params(self.params)
         _validate_params(self.params)
 
     def phase(self, today: date) -> ContestStatus:

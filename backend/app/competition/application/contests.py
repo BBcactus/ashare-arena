@@ -10,6 +10,11 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
+from app.competition.domain.contest_params import (
+    ACCOUNT_RULES_KEY,
+    apply_contest_params,
+    contest_account_rules,
+)
 from app.competition.domain.contest_prompt import (
     CONTEST_PROMPT_VERSION,
     PROMPT_EDITABLE_STATUSES,
@@ -40,44 +45,25 @@ from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.result import ok
 from app.shared.kernel.time import now_cn, to_beijing_iso, trade_date_of
+from app.trading.domain.account_rules import MANDATE_FIELDS
 
 MAX_CONTESTS_PER_LIST = 200
 MAX_LEADERBOARD_ROWS = 200
 
-#: 赛制 params 里映射到账户 mandate 的四档键（与 trading.domain.account_rules 同名）
-_MANDATE_PARAM_KEYS: tuple[str, ...] = (
-    "max_position_pct",
-    "max_gross_pct",
-    "max_daily_loss_pct",
-    "max_trades_per_day",
+#: 已建户后锁定的 params 键：账户规则的快照面（旧平铺键 + 新结构整块）
+_LOCKED_RULE_KEYS: frozenset[str] = frozenset(
+    {*MANDATE_FIELDS, "allow_boards", ACCOUNT_RULES_KEY}
 )
 
 
 def _contest_rules_spec(contest: Contest) -> dict[str, object]:
-    """把赛制参数转成账户规则入参（item 275 S3，设计 §5.3 / §7.2）。
+    """把赛制参数转成账户规则入参（item 275 S3 / 360）。
 
-    `contest.params` 是唯一事实源，账户规则只是报名时的快照：
-    - 四档取 params 同名键，缺失由 `build_account_rules` 回落 settings 默认；
-    - `allow_boards`：`"all"` → 全板块，数组 → 子集，缺失 / 空数组 → `{main}`；
-    - `forbidden`：缺省空（空 = 不禁）；
-    - 打法白名单赛制暂未定义 → 空（不限），未来接 `params["allowed_playbooks"]`。
+    `contest.params` 是唯一事实源，账户规则只是报名时的快照。映射本身在
+    `competition.domain.contest_params`（与账户配置同构、同一份校验），这里只负责
+    取 `AccountRules.to_payload()`——比赛账户预分配与账户自助配置落到同一结构上。
     """
-    params = contest.params or {}
-    boards = params.get("allow_boards")
-    if isinstance(boards, (list, tuple)) and not boards:
-        # 空 = 没配，按 fail-closed 落 {main}；「一个板块都不许」不属于赛制语义。
-        boards = None
-    return {
-        "mandate": {
-            key: params[key]
-            for key in _MANDATE_PARAM_KEYS
-            if params.get(key) is not None
-        },
-        "allowed_boards": boards,
-        # 赛制暂未定义打法白名单；将来加 `contest.params["allowed_playbooks"]` 即可。
-        "allowed_playbooks": [],
-        "forbidden": params.get("forbidden") or [],
-    }
+    return contest_account_rules(contest.params).to_payload()
 
 
 logger = logging.getLogger(__name__)
@@ -227,7 +213,7 @@ class UpdateContest:
         if entries and params:
             # 账户规则是报名时的快照（设计 §5.3）：已建户后改四档 / 板块会让同赛
             # 不同 agent 的规则分叉，一律拒绝；要调就取消报名重新报。
-            locked = sorted({*_MANDATE_PARAM_KEYS, "allow_boards"} & params.keys())
+            locked = sorted(_LOCKED_RULE_KEYS & params.keys())
             if locked:
                 raise Conflict(
                     "已有报名，不能再改赛制四档或板块授权（账户规则是报名时的快照）",
@@ -235,9 +221,13 @@ class UpdateContest:
                     detail={"locked": locked},
                 )
 
-        merged = dict(contest.params)
-        if params:
-            merged.update(params)
+        # 账户规则走 `AccountRules` 上的局部更新：直接 `dict.update` 会被旧的
+        # `account_rules` 块盖回去（块优先于平铺键），PATCH 静默无效。
+        merged = (
+            apply_contest_params(contest.params, params)
+            if params
+            else dict(contest.params)
+        )
         try:
             # 先构造候选对象跑领域不变量，校验通过才写回，避免校验失败留下半改状态
             candidate = Contest(

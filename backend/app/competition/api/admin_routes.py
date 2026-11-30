@@ -25,6 +25,11 @@ from app.competition.application.contests import (
     TransitionContest,
     UpdateContest,
 )
+from app.competition.domain.contest_params import (
+    DEFAULT_PARAMS,
+    board_options,
+    contest_account_rules,
+)
 from app.competition.domain.contest_prompt import preset_list
 from app.competition.domain.models import ContestStatus, Duration, Eligibility
 from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAccountAdapter
@@ -138,6 +143,23 @@ async def admin_create_contest(body: ContestBody, request: Request, admin: Admin
         )
         await session.commit()
     return api_ok(contest)
+
+
+@router.get("/contests/account-rule-options")
+async def admin_contest_account_rule_options(admin: AdminDep):
+    """赛制账户规则的可选值（item 360）：板块枚举 + 默认规则 + 常见禁买标签。
+
+    **注册在 `/contests/{contest_id}` 之前**，否则 "account-rule-options" 会被当成
+    contest_id 解析成 422。板块清单与账户配置同源（`Board` + `MARKET_LABELS`），
+    前端不写死。
+    """
+    return api_ok(
+        {
+            "boards": board_options(),
+            "defaults": contest_account_rules(DEFAULT_PARAMS).to_payload(),
+            "forbidden_presets": list(DEFAULT_PARAMS.get("forbidden") or []),
+        }
+    )
 
 
 @router.get("/contests/prompt-presets")

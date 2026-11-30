@@ -45,14 +45,20 @@ code_anchor: [backend/app/competition]
 
 ### 2.3 交易约束参数（比赛内的风控边界）
 
+这五项**同构于账户规则**：落库在 `params.account_rules` 块里，字段与交易领域的
+`AccountRules` 一一对应（`mandate` 四档 / `allowed_boards` / `allowed_playbooks` / `forbidden`），
+报名建比赛账户时整块写成账户的 `rules`（同一条 `build_account_rules` 校验路径）。
+下表「字段」列是块内路径，平铺键只是兼容镜像（读写自动映射，老调用方不用改）。
+
 | 参数 | 字段 | 默认 | 说明 |
 |---|---|---|---|
-| 允许板块 | `allow_boards` | 全市场 | 只主板 / 主板+创业 / 主板+创业+科创 / 全市场(含北交) |
-| 禁买 | `forbidden` | `ST,次新` | 黑名单 |
-| 单票仓位 | `max_position_pct` | 20 | 5~50 |
-| 总仓位 | `max_gross_pct` | 100 | ≤100 |
-| 日亏损上限 | `max_daily_loss_pct` | 5 | 触发停新仓（只许平仓） |
-| 单日交易次数 | `max_trades_per_day` | 5 | 防高频刷单 |
+| 允许板块 | `account_rules.allowed_boards` | 全市场 | 标签多选，合法值 `main/gem/star/bse`（主板/创业板/科创板/北交所），枚举走 `GET /api/v1/admin/contests/account-rule-options` |
+| 允许打法 | `account_rules.allowed_playbooks` | 空（不限） | 白名单，空 = 不限制 |
+| 禁买 | `account_rules.forbidden` | `ST,次新` | 标签，下单前置风控拦截 |
+| 单票仓位 | `account_rules.mandate.max_position_pct` | 20 | 0~50 |
+| 总仓位 | `account_rules.mandate.max_gross_pct` | 100 | ≤100（与账户规则同口径，不再放到 150） |
+| 日亏损上限 | `account_rules.mandate.max_daily_loss_pct` | 5 | 触发停新仓（只许平仓） |
+| 单日交易次数 | `account_rules.mandate.max_trades_per_day` | 5 | 防高频刷单 |
 
 ### 2.4 淘汰机制参数
 
@@ -90,8 +96,8 @@ code_anchor: [backend/app/competition]
 
 ## 3. 参数落库与校验
 
-- **落哪（已实现）**：`contest` 表一行一场比赛，参与查询/排序的字段（`name/status/duration/start_date/end_date/entry_fee/eligibility/initial_capital/prize_pool/prize_split`）单独成列，其余赛制参数全部进 **`contest.params` 一列 jsonb**（键名与本文字段同名），默认值来自 `competition/domain/models.py:DEFAULT_PARAMS`，建赛时与传入 `params` 合并。
-- **校验（已实现）**：`Contest.__post_init__` 校验名称非空、赛期不倒挂、`initial_capital>0`、`entry_fee≥0`、`prize_split` 每项 ∈[0,1] 且合计 ≤1（违规 → `InvalidArgument` 422）；`duration`/`eligibility` 走枚举白名单。
+- **落哪（已实现）**：`contest` 表一行一场比赛，参与查询/排序的字段（`name/status/duration/start_date/end_date/entry_fee/eligibility/initial_capital/prize_pool/prize_split`）单独成列，其余赛制参数全部进 **`contest.params` 一列 jsonb**（键名与本文字段同名），默认值来自 `competition/domain/contest_params.py:DEFAULT_PARAMS`，建赛时与传入 `params` 合并，再经 `normalize_contest_params` 归一（补 `account_rules` 块与平铺镜像，幂等）。
+- **校验（已实现）**：账户规则（四档 / 板块 / 打法 / 禁买）的校验**直接复用** `trading.domain.account_rules`（`build_account_rules` / `update_account_rules`），板块非法 `422 account.bad_board`、四档越界 `422 account.bad_mandate`；`Contest.__post_init__` 另校验名称非空、赛期不倒挂、`initial_capital>0`、`entry_fee≥0`、`prize_split` 每项 ∈[0,1] 且合计 ≤1；`duration`/`eligibility` 走枚举白名单。
 - **权限**：`POST /contests` 走 owner 通道（`X-ZT-Key`），落审计 `contest.create`；报名落 `contest.join`。
 - **规则写死 vs 参数可配**：交易所硬规则（涨跌停/T+1/费用）永远写死在代码里，绝不进参数；赛制规则（资金/板块/淘汰/奖励）全部可配。
 - **尚未进参数的字段**：`max_entries`、`violation_policy`、`promotion_threshold`、`token_per_contest`、`token_global`——先按默认口径实现，做审批流/晋级时再补齐落库。
@@ -130,9 +136,10 @@ draft → published → applying → running → settling → finished → archi
 - 后台「编辑赛事」可直接改六项赛制条件：单票上限、总仓位、日亏上限、日交易次数、爆仓线、禁买标签；
   新建赛事同样可填（`params` 透传）。
 - 开赛后仍可改这六项与名称/结束日期；报名费、初始资金、报名资格、奖金分配属于开赛前条款，开赛后锁死。
-- 后端 `Contest.__post_init__` 校验边界，越界返回 422（`InvalidArgument`）而不是静默接受：
-  `max_position_pct 0~1`、`max_gross_pct 0~1.5`、`max_daily_loss_pct 0~0.5`、
-  `max_trades_per_day 0~100`、`bust_threshold -1~0`、`forbidden` 必须是非空字符串列表。
+- 后端校验边界（item 360 起账户规则走 `AccountRules` 同一份校验，赛制另加更严的运营上限），越界返回 422（`InvalidArgument`）而不是静默接受：
+  `max_position_pct 0~1`、`max_gross_pct 0~1`、`max_daily_loss_pct 0~0.5`（比账户规则的 ≤1 更严）、
+  `max_trades_per_day 0~100`、`bust_threshold -1~0`、`forbidden` 必须是非空字符串列表、
+  `allowed_boards` 每一项必须是 `main/gem/star/bse`。
 - `UpdateContest` 先构造候选对象跑不变量、通过后才写回，校验失败不会留下半改状态。
 
 ### 4.3 审批制报名（已落地）
