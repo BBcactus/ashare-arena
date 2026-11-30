@@ -289,7 +289,7 @@ code_anchor: [backend/app]
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/analysis/candidates?trade_date=&role=` | 候选池，按 `score` 降序。`trade_date` 缺省取最近一个已打分的交易日；`role` ∈ 真龙/空间板/卡位/跟风/补涨/伪龙头/观察（其它值 422）。返回 `{trade_date,role,count,items}`，每条含 `dims`/`reasons` |
+| GET | `/analysis/candidates?trade_date=&role=` | 候选池，按 `score` 降序。`trade_date` 缺省取最近一个已打分的交易日；`role` ∈ 真龙/空间板/卡位/跟风/补涨/伪龙头/观察（其它值 422）。返回 `{trade_date,role,count,items}`，每条含 `dims`/`reasons` + 板块归属 `sector`/`sector_zt`（行业名与同行业涨停家数）、`concept`/`concept_zt`（当日最强概念名与同概念涨停家数，无归属为 `null`/`0`）、`concepts[]`（`{board_code,board_name,hits}`，按 hits 降序最多 3 个）。v5 起板块拆概念 14 + 行业 8：概念按占当日最强概念的比例分档，行业按绝对家数分档 |
 | GET | `/analysis/candidates/{code}?trade_date=` | 单只候选详情（同上字段）；当日无此代码 → 404 |
 
 > 数据来自 `candidates` 派生表，由 `RefreshCandidates` 用例在盘后（`zt_pool` 15:05 完整后）覆盖式重算；未生成时 `gap` 明说，不返回空数组冒充「没有龙头」。注意本域日期参数名是 `trade_date`（与 `/market/*` 的 `date` 不同）。
