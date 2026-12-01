@@ -146,7 +146,6 @@ def contest_binding_lock(
     gate: ContestTradeGate | None,
     *,
     today: date,
-    account_id: object | None = None,
     contest_id: int | None = None,
 ) -> dict[str, object]:
     """比赛账户在控制台要显示的锁定信息（item 378）。
@@ -155,6 +154,10 @@ def contest_binding_lock(
     不必自己再算相位。`gate is None`（账户挂着 `contest_id` 但比赛行读不到）按**锁定**
     处理，与交易闸门同一条 fail-closed 口径——数据不一致时宁可拦住，也不要放一个
     没人管得住的账户跑出去。
+
+    **不返回 `account_id`**：那是账户主键，归调用方（`_account_payload`）所有。这里再带
+    一份 `str` 副本，`payload.update(lock)` 会把 UUID 主键覆盖成字符串，`/my/accounts`
+    列表按 `account_id` 排序时 str 与 UUID 混型直接 TypeError（item 385）。
     """
     if gate is None:
         return {
@@ -163,7 +166,6 @@ def contest_binding_lock(
             "contest_phase": None,
             "binding_locked": True,
             "binding_lock_reason": "账户所属比赛不存在，暂不可解绑（数据待修）",
-            "account_id": str(account_id) if account_id is not None else None,
         }
     phase = gate.phase(today)
     locked = phase in BINDING_LOCKED_PHASES
@@ -173,7 +175,6 @@ def contest_binding_lock(
         "contest_phase": phase,
         "binding_locked": locked,
         "binding_lock_reason": CONTEST_BINDING_LOCK_MESSAGE if locked else None,
-        "account_id": str(account_id) if account_id is not None else None,
     }
 
 
@@ -197,16 +198,14 @@ async def ensure_contest_binding_unlockable(
         return
 
     gate = await repo.contest_trade_gate(account.contest_id)
-    lock = contest_binding_lock(
-        gate, today=today, account_id=account.id, contest_id=account.contest_id
-    )
+    lock = contest_binding_lock(gate, today=today, contest_id=account.contest_id)
     if not lock["binding_locked"]:
         return
     raise Conflict(
         CONTEST_BINDING_LOCK_MESSAGE,
         code=CODE_CONTEST_BINDING_LOCKED,
         detail={
-            **{k: v for k, v in lock.items() if k != "account_id"},
+            **lock,
             "account_id": str(account.id),
             "status": gate.status if gate is not None else None,
             "start_date": gate.start_date.isoformat() if gate is not None else None,
