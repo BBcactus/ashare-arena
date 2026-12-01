@@ -15,19 +15,29 @@ TypeScript 抓不到，运行时才炸——2026-11-23 `/market/candidates` 白�
 
 本文件对核心端点逐字段断言。字段表变化时先改这里，再改前端类型声明。
 """
+
 from __future__ import annotations
 
 import re
+import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import UUID
 
 import pytest
+import pytest_asyncio
 from pydantic import BaseModel
+from sqlalchemy import text
 
+from app.identity.application.agents import IssueApiKey
+from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+from app.shared.infra.db import session_scope
 from app.shared.kernel.schemas import BeijingDateTime
+from app.shared.kernel.time import now_cn
 
-module_loop = pytest.mark.asyncio(loop_scope="session")
+LOOP_SCOPE = "session"
+module_loop = pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
 #: 依赖真库行情数据；CI 空库时由 tests/conftest.py 统一 skip。
 env_data = pytest.mark.env_data
 
@@ -45,6 +55,10 @@ TIME_RULE = (
 
 DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+#: 金额列 `Numeric(18,2)` 的序列化形态：两位小数，可负（`total_pnl`）。
+MONEY_RE = re.compile(r"^-?\d+\.\d{2}$")
+#: 价格列 `Numeric(10,3)` / 成本 `Numeric(10,4)`：标度随列走，但必须是十进制字符串。
+DECIMAL_RE = re.compile(r"^-?\d+\.\d+$")
 
 
 def _get(payload: dict[str, Any], path: str) -> Any:
@@ -69,6 +83,20 @@ def _assert_int(payload: dict[str, Any], path: str) -> int:
     assert isinstance(value, int) and not isinstance(value, bool), (
         f"{path} = {value!r} 应为整数（计数/序号类不是 Numeric 列，保持 number）"
     )
+    return value
+
+
+def _assert_money_str(payload: dict[str, Any], path: str) -> str:
+    """金额必须是**两位小数**的字符串（`Numeric(18,2)` 的标度不能被出口抹掉）。"""
+    value = _assert_str(payload, path)
+    assert MONEY_RE.match(value), f"{path} = {value!r} 不是两位小数的金额字符串。{STRING_RULE}"
+    return value
+
+
+def _assert_decimal_str(payload: dict[str, Any], path: str) -> str:
+    """价格/成本类：标度随列（价格 3 位、成本 4 位），但必须是十进制字符串。"""
+    value = _assert_str(payload, path)
+    assert DECIMAL_RE.match(value), f"{path} = {value!r} 不是十进制字符串。{STRING_RULE}"
     return value
 
 
@@ -295,10 +323,157 @@ async def test_limit_up_pool_price_fields_are_strings(api_client) -> None:
 
 # ---------------------------------------------------------------- trading
 
+
+class BoundAccount(NamedTuple):
+    """一次用例自造的完整链路：用户 principal → agent → 个人账户 → 绑定 + apikey。"""
+
+    account_id: UUID
+    agent_id: UUID
+    agent_principal_id: UUID
+    owner_user_id: UUID
+    owner_principal_id: UUID
+    headers: dict[str, str]
+
+
+async def _spawn_bound_account() -> BoundAccount:
+    """造一条真实的身份/账户链路，用完即删（不写共享开发库的既有数据）。
+
+    这两条契约以前直接读「库里现成的那个 agent/账户」：CI 空库恒 skip、开发库有数据时
+    报 `account.not_bound`（那台机器上的第一个 agent 没绑户），等于**没有任何门禁在跑**。
+    现在自己造：用户 principal + user_account（账户归属人）→ agent principal + agent →
+    `capital_account`（落在用户 principal 上，与用户端 `/my/*` 开户同口径）→
+    `agent_account_binding` 授权给 agent → `oms_position` 一笔持仓 → `IssueApiKey` 签凭证。
+    金额取两位小数、价格取三位、持仓量取整，正好覆盖三类标度的序列化。
+    """
+    tag = f"serialization-contract-{uuid.uuid4().hex[:10]}"
+    async with session_scope() as session:
+        owner_principal_id = (
+            await session.execute(
+                text(
+                    "INSERT INTO principal (kind, display_name) VALUES ('user', :tag) RETURNING id"
+                ),
+                {"tag": tag},
+            )
+        ).scalar_one()
+        owner_user_id = (
+            await session.execute(
+                text(
+                    "INSERT INTO user_account "
+                    "(principal_id, username, password_hash, display_name, status) "
+                    "VALUES (:pid, :username, 'x', :tag, 'active') RETURNING id"
+                ),
+                {"pid": owner_principal_id, "username": tag, "tag": tag},
+            )
+        ).scalar_one()
+        agent_principal_id = (
+            await session.execute(
+                text(
+                    "INSERT INTO principal (kind, display_name) VALUES ('agent', :tag) RETURNING id"
+                ),
+                {"tag": tag},
+            )
+        ).scalar_one()
+        agent_id = (
+            await session.execute(
+                text(
+                    "INSERT INTO agent (principal_id, name, role, memory_namespace, "
+                    "owner_user_id, status) "
+                    "VALUES (:pid, :name, '稳健打板手', :ns, :owner, 'active') RETURNING id"
+                ),
+                {
+                    "pid": agent_principal_id,
+                    "name": tag,
+                    "ns": f"agent.{tag}",
+                    "owner": owner_user_id,
+                },
+            )
+        ).scalar_one()
+        await session.execute(
+            text("INSERT INTO wake_policy (agent_id) VALUES (:aid)"), {"aid": agent_id}
+        )
+        account_id = (
+            await session.execute(
+                text(
+                    "INSERT INTO capital_account "
+                    "(principal_id, name, currency, initial_capital, cash, frozen_cash, "
+                    "withdrawable_cash, source, day_start_equity, day_start_date) "
+                    "VALUES (:pid, :name, 'CNY', 200000.00, 180000.50, 1500.25, "
+                    "178500.25, 'personal', 181000.00, :day) RETURNING id"
+                ),
+                {"pid": owner_principal_id, "name": tag, "day": now_cn().date()},
+            )
+        ).scalar_one()
+        await session.execute(
+            text(
+                "INSERT INTO oms_position "
+                "(account_id, code, qty_total, qty_available, frozen_qty, cost_price, last_price) "
+                "VALUES (:acc, '600519', 100, 100, 0, 12.3456, 13.500)"
+            ),
+            {"acc": account_id},
+        )
+        await session.execute(
+            text(
+                "INSERT INTO agent_account_binding (agent_id, account_id, is_default) "
+                "VALUES (:aid, :acc, true)"
+            ),
+            {"aid": agent_id, "acc": account_id},
+        )
+        plain, _api_key = await IssueApiKey(SqlIdentityRepository(session)).execute(
+            agent_id=agent_id, name=tag
+        )
+    return BoundAccount(
+        account_id=account_id,
+        agent_id=agent_id,
+        agent_principal_id=agent_principal_id,
+        owner_user_id=owner_user_id,
+        owner_principal_id=owner_principal_id,
+        headers={"X-API-Key": plain},
+    )
+
+
+async def _drop_bound_account(temp: BoundAccount) -> None:
+    """按外键反向清干净：持仓 → 绑定 → 账户 → apikey → wake_policy → agent → 用户 → principal。"""
+    async with session_scope() as session:
+        for sql, params in (
+            ("DELETE FROM oms_position WHERE account_id = :acc", {"acc": temp.account_id}),
+            ("DELETE FROM agent_account_binding WHERE agent_id = :aid", {"aid": temp.agent_id}),
+            ("DELETE FROM capital_account WHERE id = :acc", {"acc": temp.account_id}),
+            ("DELETE FROM apikey WHERE principal_id = :pid", {"pid": temp.agent_principal_id}),
+            ("DELETE FROM wake_policy WHERE agent_id = :aid", {"aid": temp.agent_id}),
+            ("DELETE FROM agent WHERE id = :aid", {"aid": temp.agent_id}),
+            ("DELETE FROM user_account WHERE id = :uid", {"uid": temp.owner_user_id}),
+            (
+                "DELETE FROM principal WHERE id IN (:apid, :opid)",
+                {"apid": temp.agent_principal_id, "opid": temp.owner_principal_id},
+            ),
+        ):
+            await session.execute(text(sql), params)
+
+
+class _NoQuoteMarket:
+    """持仓估值只读 `quotes`；这里回空表，让用例不摸上游行情源（价格用落库快照）。"""
+
+    async def quotes(self, codes: list[str]) -> dict[str, Any]:
+        return {}
+
+
+@pytest_asyncio.fixture(loop_scope=LOOP_SCOPE)
+async def bound_account(api_client, monkeypatch) -> AsyncIterator[BoundAccount]:
+    from app.main import app
+
+    # 契约测的是「Decimal/UUID/时间怎么出口」，不是行情源：换掉 `quotes` 免得用例跟着
+    # 网络（CI 无外网、盘后停更）飘。
+    monkeypatch.setattr(app.state.trading, "market", _NoQuoteMarket())
+    temp = await _spawn_bound_account()
+    try:
+        yield temp
+    finally:
+        await _drop_bound_account(temp)
+
+
 @module_loop
-@env_data
-async def test_account_money_fields_are_strings(api_client) -> None:
-    response = await api_client.get("/api/v1/portfolio/account")
+async def test_account_money_fields_are_strings(api_client, bound_account) -> None:
+    response = await api_client.get("/api/v1/portfolio/account", headers=bound_account.headers)
     assert response.status_code == 200, response.text
     data = response.json()["data"]
     fact = data["fact"]
@@ -313,28 +488,39 @@ async def test_account_money_fields_are_strings(api_client) -> None:
         "equity",
         "total_pnl",
     ):
-        _assert_str(fact, field)
+        _assert_money_str(fact, field)
+    assert fact["available_cash"] == "178500.25", fact["available_cash"]
     for field in ("id", "account_id", "principal_id"):
         value = _assert_str(fact, field)
         assert str(UUID(value)) == value
-    assert fact["id"] == fact["account_id"]
+    assert fact["id"] == fact["account_id"] == str(bound_account.account_id)
+    assert fact["principal_id"] == str(bound_account.owner_principal_id)
     day = _assert_str(fact, "day_start_date")
     assert DATE_RE.match(day), f"day_start_date 必须是 YYYY-MM-DD，实际 {day!r}"
     _assert_all_times_beijing(data)
+    assert _assert_str(data, "as_of").endswith("+08:00")
 
 
 @module_loop
-@env_data
-async def test_position_price_fields_are_strings(api_client) -> None:
-    response = await api_client.get("/api/v1/portfolio/position")
+async def test_position_price_fields_are_strings(api_client, bound_account) -> None:
+    response = await api_client.get("/api/v1/portfolio/position", headers=bound_account.headers)
     assert response.status_code == 200, response.text
     data = response.json()["data"]
-    item = _first((data["fact"] or {}).get("items"))
-    for field in ("cost_price", "last_price", "market_value", "pnl"):
-        _assert_str(item, field)
+    fact = data["fact"]
+    assert fact["account_id"] == str(bound_account.account_id)
+    item = _first(fact.get("items"))
+    assert item["code"] == "600519"
+    for field in ("cost_price", "last_price"):
+        _assert_decimal_str(item, field)
+    for field in ("market_value", "pnl"):
+        _assert_money_str(item, field)
     for field in ("qty_total", "qty_available", "frozen_qty", "sellable_qty"):
         _assert_int(item, field)
+    # 价格快照 13.500 × 100 股 = 1350.00；(13.500 − 12.3456) × 100 = 115.44
+    assert item["market_value"] == "1350.00", item["market_value"]
+    assert item["pnl"] == "115.44", item["pnl"]
     _assert_all_times_beijing(data)
+    assert _assert_str(data, "as_of").endswith("+08:00")
 
 
 # ---------------------------------------------------------------- strategy

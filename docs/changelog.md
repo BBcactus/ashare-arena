@@ -11,6 +11,33 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：金额/持仓序列化契约用例自造数据、空库真跑（item 384，2026-12-01 报）
+
+- 问题：`tests/test_serialization_contract.py` 的 `test_account_money_fields_are_strings` / `test_position_price_fields_are_strings` 读的是「库里现成的那个 agent/账户」——CI 空库报 401 `尚未创建 agent` 被 `@env_data` skip 掉，开发库上报 404 `account.not_bound`（默认 agent 已无 active 绑定），两条契约长期没有任何门禁在实跑（main@`e2966490` / 基线 d3e2b08d 均如此）。
+- 修法：两条用例改吃 `bound_account` 夹具（`pytest_asyncio`，`loop_scope="session"`，与 `api_client` 同环）。夹具自造完整链路：用户 principal + `user_account` → agent principal + `agent` + `wake_policy` → `capital_account`（落在用户 principal 上，与用户端开户同口径，金额 `200000.00 / 180000.50 / 1500.25 / 178500.25`、`day_start_equity=181000.00`、`day_start_date=今天`）→ `agent_account_binding(is_default=true)` → `oms_position(600519, 100 股, cost_price=12.3456, last_price=13.500)` → `IssueApiKey` 签 `zt_` 凭证；用例结束按外键反向删除，不写任何既有数据。`market` 在夹具里换成只回空表的 `_NoQuoteMarket`：契约验的是出口类型，不该跟着上游行情源飘。
+- 断言加强（原来只断言「是 str」）：金额列一律匹配 `^-?\d+\.\d{2}$`（`Numeric(18,2)` 的标度不能被出口抹掉）、价格/成本匹配十进制字符串、`id/account_id/principal_id` 解析回 UUID 且**等于夹具造的那几个 id**、`available_cash=178500.25`、持仓 `market_value=1350.00` 与 `pnl=115.44`（价差 × 数量手算值）、`as_of` 显式以 `+08:00` 结尾。`@env_data` 从这两条上摘掉（它们不需要任何采集数据）。
+- 注入验证（还原后 `git diff -- backend/app` 为空）：
+  - `portfolio._account_payload` 的 `equity` 改 `str(...)` → `float(...)`：`test_account_money_fields_are_strings` 红（`AssertionError: equity = 181350.5（float）`），持仓用例仍绿。
+  - `Position.to_payload` 的 `last_price` 改 `float(self.last_price)`：`test_position_price_fields_are_strings` 红（`AssertionError: last_price = 13.5（float）`），账户用例仍绿。
+- 验证（WSL `Ubuntu-24.04` 上自建一次性 PG16 集群 `127.0.0.1:55433`，`arena_item384` 库只跑 `alembic upgrade head`，`ARENA_TEST_ALLOW_EMPTY_DB=1`）：
+  - `pytest -q tests/test_serialization_contract.py -k "account_money or position_price" -rs` → `2 passed, 8 deselected`，**0 skipped / 0 failed**。
+  - `pytest -q tests/test_serialization_contract.py -rs` → `3 passed, 7 skipped`；7 条 skip 全是同文件里依赖真行情数据的 `env_data` 用例（candidates / sector-flow / 涨停池 / 龙虎榜 / 角色 / 订阅），不属本片范围。
+  - `ruff check app tests` → `All checks passed!`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`python -m scripts.check_changelog_monotonic` → `[OK]`。
+- 口径沉淀：`docs/testing.md` §六 新增「CI 空库口径：哪些用例自造数据、哪些仍需 seed」——记账数据（身份/账户/绑定/持仓/流水）用例自己 INSERT，不打 `env_data`；采集来的市场事实（日线/涨停池/龙虎榜/竞价）才打。并写明「不要读库里现成的第一个 agent/账户」，就是这次踩的坑。
+
+### ✅ 已落地：`/my/accounts` 500 修复（账户锁投影覆盖主键，item 385，2026-12-01 报）
+
+- 现象：owner 在 `/capital` 看到「读不到账户：服务内部错误：TypeError」，`GET /api/v1/my/accounts` 返回 500。真实栈（开发库 `ashare_arena_uuid_v1`，默认 secret 本地签 JWT 复现）：
+  ```
+  File ".../app/trading/api/binding_routes.py", line 306, in my_accounts
+    items.sort(key=lambda item: (bool(item["archived"]), item["account_id"]))
+  TypeError: '<' not supported between instances of 'str' and 'asyncpg.pgproto.pgproto.UUID'
+  ```
+- 根因：`contest_binding_lock` 的只读投影多带了一份 `"account_id": str(account_id)`；`_account_payload` 用 `payload.update(contest_lock)` 合并时把账户主键 UUID 覆盖成 str。个人户仍是 UUID、比赛户是 str，列表按 `account_id` 排序时混型直接 TypeError（不是 Decimal，也不是打法字段）。
+- 修法：锁投影只描述比赛状态，不再返回/接收 `account_id`（账户身份归 `_account_payload`）；`ensure_contest_binding_unlockable` 的 409 `detail` 原本就先剔除再自己补 `account_id`，去掉参数后等价简化。前端契约不变（响应里仍只有一个 `account_id`，类型统一为字符串）。
+- 回归：`tests/test_contest_account_binding_db.py::test_my_accounts_lists_personal_and_contest_accounts`（真库 + 真 app：owner 个人户 + 报名比赛户并存，`GET /my/accounts` 200、两户齐全、比赛户带 `contest_phase/binding_locked`）。已在修复前代码上确认该用例以同一条 TypeError 变红。`tests/test_contest_binding_lock.py::test_contest_binding_lock_projection_shape` 增断言「锁投影不含 account_id」。
+- 验证：`ruff check app tests` → `All checks passed!`；`pytest -q tests/test_contest_binding_lock.py tests/test_contest_account_binding_db.py` → `20 passed`（真实退出码 0，共用开发库，临时行由 `_drop` 清干净）。
+
 ### ✅ 已落地：孤儿比赛账户余额清零 + 审计留痕（item 379 续二，2026-12-01 报）
 
 - 背景（owner 2026-12-01 01:02 原话）：「清零并记审计（开发库测试残留）」。item 379 归档 9 个比赛账户（回池 19.9 万）后，还剩 7 个账户合计 **700,596.99** 现金无处可退——它们的 `principal` 行已不存在，或 principal 是 agent 且 `agent.owner_user_id` 为空，`refund_archived_account` 解不出归属用户本金池，于是 `cash` / `initial_capital` 一直挂在已归档账户上。

@@ -101,6 +101,22 @@ async def _contest_accounts(contest_id: int) -> list[tuple[uuid.UUID, str, objec
     return [(row[0], row[1], row[2]) for row in rows]
 
 
+async def _personal_account(principal_id: uuid.UUID) -> uuid.UUID:
+    """给 owner 塞一个个人账户：`/my/accounts` 要同时列出个人户与比赛户才复现混型排序。"""
+    async with session_scope() as session:
+        account_id = (
+            await session.execute(
+                text(
+                    "INSERT INTO capital_account (principal_id, name) "
+                    "VALUES (:pid, '个人账户') RETURNING id"
+                ),
+                {"pid": principal_id},
+            )
+        ).scalar_one()
+        await session.commit()
+    return account_id
+
+
 async def _entry(contest_id: int) -> tuple[str, uuid.UUID | None]:
     async with session_scope() as session:
         row = (
@@ -464,5 +480,60 @@ async def test_rest_subscription_lock_follows_contest_phase(api_client) -> None:
         )
         assert dropped.status_code == 200, dropped.text
         assert "contest.finished" not in dropped.json()["data"]["on"]
+    finally:
+        await _drop([contest_id], seeded)
+
+
+async def test_my_accounts_lists_personal_and_contest_accounts(api_client) -> None:
+    """item 385 真库回归：`/my/accounts` 同时有个人户与比赛户时不能 500。
+
+    根因形态：比赛账户的锁投影曾把 `account_id` 以 `str` 副本并进 payload，
+    覆盖掉 `_account_payload` 里的 UUID 主键；列表 `sort(key=(archived, account_id))`
+    拿 str 和 UUID 比大小 → `TypeError: '<' not supported ...`。只有真库里
+    「两种账户并存」才走到比较，假仓储/单账户数据都发现不了。
+    """
+    from httpx import AsyncClient
+
+    from app.shared.kernel.jwt import encode_token
+
+    seeded = await _seed_agent(pool_available=POOL)
+    contest_id, _, _ = await _create_contest(name="周赛列表")
+    try:
+        personal_id = await _personal_account(seeded.owner_principal_id)
+        await _join(contest_id, seeded.agent_id)
+        _, contest_account_id = await _entry(contest_id)
+        assert contest_account_id is not None
+        token, _ = encode_token(
+            subject=seeded.owner_principal_id,
+            claims={"uid": str(seeded.owner_user_id), "name": "item385"},
+            secret=settings.user_jwt_secret,
+            ttl_hours=1,
+        )
+        client: AsyncClient = api_client
+        response = await client.get(
+            "/api/v1/my/accounts", headers={"Authorization": f"Bearer {token}"}
+        )
+        assert response.status_code == 200, response.text
+        items = response.json()["data"]["items"]
+        assert {item["account_id"] for item in items} == {
+            str(personal_id),
+            str(contest_account_id),
+        }
+        # 前端本金页依赖的字段：通用字段每行都有，比赛锁字段只在比赛户上（个人户没有锁）
+        for item in items:
+            for key in (
+                "account_id",
+                "archived",
+                "playbook_key",
+                "playbook_source",
+                "contest_id",
+            ):
+                assert key in item, key
+        contest_row = next(
+            item for item in items if item["account_id"] == str(contest_account_id)
+        )
+        assert contest_row["contest_id"] == contest_id
+        assert contest_row["contest_phase"] == "running"
+        assert contest_row["binding_locked"] is True
     finally:
         await _drop([contest_id], seeded)
