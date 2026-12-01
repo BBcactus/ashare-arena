@@ -93,6 +93,25 @@ backend/tests/
 - 数据可回补的用例不要写死条数（`1239` → 1240 就会误报），断「total 覆盖全量 /
   本页只截 N 条」这类契约。
 
+### CI 空库口径：哪些用例自造数据、哪些仍需 seed
+
+同一次空库门禁里，用例该不该 skip 有一条可判定的界线：**数据能不能由用例自己 INSERT 造出来**。
+
+- **自造数据（不打 `env_data`，空库必须真跑）**：身份/账户/绑定/持仓/流水这类**记账数据**
+  是测试自己写进去的，没有任何外部前提。代表：`test_serialization_contract.py` 的
+  `test_account_money_fields_are_strings` / `test_position_price_fields_are_strings`——
+  `bound_account` 夹具造「用户 principal + user_account → agent principal + agent →
+  `capital_account` → `agent_account_binding` → `oms_position`」并签 apikey，用例结束按外键
+  反向删除（不碰既有数据）。守卫的是「Decimal/UUID/时间怎么出口」，与库里有没有行情无关。
+- **仍需 seed（打 `env_data`，空库 skip）**：**采集来的市场事实**——日线、涨停池、龙虎榜、
+  竞价、候选池、板块资金流。用例造不出来（要真实交易日与数据源），空库 skip 是对的；
+  想让它真跑就先跑 `bootstrap_history` 回补。
+- 判断口径：写 `INSERT` 能造 = 自造；要「昨天东财真的返回了什么」= `env_data`。
+  前者被 skip 是门禁漏了，后者被 skip 是环境缺数据——两者不能混为一谈。
+  这类记账链路的用例**不要**偷懒去读「库里现成的第一个 agent/账户」：CI 空库恒 skip、
+  开发库一旦那个 agent 没了绑定就报 `account.not_bound`，等于长期没有门禁在跑
+  （item 384 修的就是这个）。
+
 ### 列类型迁移后：命中该表的读路径要补真库用例（item 304）
 
 迁移把某一列换成 uuid / 更大整数 / 更精确小数时，**假表用例守不住**：替身用的是 Python 的
