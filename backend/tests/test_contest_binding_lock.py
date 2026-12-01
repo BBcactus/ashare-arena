@@ -224,13 +224,15 @@ def test_contest_binding_lock_projection_shape():
         end_date=date(2026, 12, 31),
         settled_at=None,
     )
-    payload = contest_binding_lock(gate, today=TODAY, account_id=CONTEST_ID, contest_id=7)
+    payload = contest_binding_lock(gate, today=TODAY, contest_id=7)
     assert payload["contest_id"] == 7
     assert payload["contest"] == "月赛"
     assert payload["contest_phase"] == "running"
     assert payload["binding_locked"] is True
     assert payload["binding_lock_reason"] == CONTEST_BINDING_LOCK_MESSAGE
-    assert payload["account_id"] == str(CONTEST_ID)
+    # 账户主键归 `_account_payload`：投影再带一份 str 副本会在 /my/accounts 排序时
+    # 与 UUID 混型（item 385），这里钉住「锁投影不含账户身份」。
+    assert "account_id" not in payload
 
     after = contest_binding_lock(
         ContestTradeGate(
@@ -242,7 +244,6 @@ def test_contest_binding_lock_projection_shape():
             settled_at=None,
         ),
         today=date(2027, 1, 5),
-        account_id=CONTEST_ID,
         contest_id=7,
     )
     assert after["binding_locked"] is False

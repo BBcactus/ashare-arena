@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：`/my/accounts` 500 修复（账户锁投影覆盖主键，item 385，2026-12-01 报）
+
+- 现象：owner 在 `/capital` 看到「读不到账户：服务内部错误：TypeError」，`GET /api/v1/my/accounts` 返回 500。真实栈（开发库 `ashare_arena_uuid_v1`，默认 secret 本地签 JWT 复现）：
+  ```
+  File ".../app/trading/api/binding_routes.py", line 306, in my_accounts
+    items.sort(key=lambda item: (bool(item["archived"]), item["account_id"]))
+  TypeError: '<' not supported between instances of 'str' and 'asyncpg.pgproto.pgproto.UUID'
+  ```
+- 根因：`contest_binding_lock` 的只读投影多带了一份 `"account_id": str(account_id)`；`_account_payload` 用 `payload.update(contest_lock)` 合并时把账户主键 UUID 覆盖成 str。个人户仍是 UUID、比赛户是 str，列表按 `account_id` 排序时混型直接 TypeError（不是 Decimal，也不是打法字段）。
+- 修法：锁投影只描述比赛状态，不再返回/接收 `account_id`（账户身份归 `_account_payload`）；`ensure_contest_binding_unlockable` 的 409 `detail` 原本就先剔除再自己补 `account_id`，去掉参数后等价简化。前端契约不变（响应里仍只有一个 `account_id`，类型统一为字符串）。
+- 回归：`tests/test_contest_account_binding_db.py::test_my_accounts_lists_personal_and_contest_accounts`（真库 + 真 app：owner 个人户 + 报名比赛户并存，`GET /my/accounts` 200、两户齐全、比赛户带 `contest_phase/binding_locked`）。已在修复前代码上确认该用例以同一条 TypeError 变红。`tests/test_contest_binding_lock.py::test_contest_binding_lock_projection_shape` 增断言「锁投影不含 account_id」。
+- 验证：`ruff check app tests` → `All checks passed!`；`pytest -q tests/test_contest_binding_lock.py tests/test_contest_account_binding_db.py` → `20 passed`（真实退出码 0，共用开发库，临时行由 `_drop` 清干净）。
+
 ### ✅ 已落地：孤儿比赛账户余额清零 + 审计留痕（item 379 续二，2026-12-01 报）
 
 - 背景（owner 2026-12-01 01:02 原话）：「清零并记审计（开发库测试残留）」。item 379 归档 9 个比赛账户（回池 19.9 万）后，还剩 7 个账户合计 **700,596.99** 现金无处可退——它们的 `principal` 行已不存在，或 principal 是 agent 且 `agent.owner_user_id` 为空，`refund_archived_account` 解不出归属用户本金池，于是 `cash` / `initial_capital` 一直挂在已归档账户上。

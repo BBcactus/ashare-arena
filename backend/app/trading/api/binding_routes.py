@@ -177,7 +177,6 @@ async def _contest_lock_fields(repo, account) -> dict[str, object] | None:
     return contest_binding_lock(
         gate,
         today=trade_date_of(now_cn()),
-        account_id=account.id,
         contest_id=account.contest_id,
     )
 
