@@ -21,8 +21,12 @@ import httpx
 import pytest
 from sqlalchemy.dialects import postgresql
 
-from app.marketdata.application.collect_daily_kline import CollectDailyKline
+from app.marketdata.application.collect_daily_kline import (
+    CollectDailyKline,
+    _zero_placeholder,
+)
 from app.marketdata.domain.models import DailyBar, DailySnapshot
+from app.marketdata.domain.source_health import note_source
 from app.marketdata.infrastructure.daily_snapshot_source import (
     EastmoneyDailySnapshotAdapter,
     parse_daily_snapshot_row,
@@ -125,13 +129,16 @@ class FakeRepo:
         self,
         *,
         universe: list[str] | None = None,
-        presence: dict[str, tuple[int, Decimal | None, Decimal]] | None = None,
+        presence: dict[str, tuple[int, Decimal | None, Decimal, str | None]]
+        | None = None,
         latest: dict[str, date] | None = None,
     ) -> None:
         self.universe = universe or []
         self.presence = dict(presence or {})
         self.latest = dict(latest or {})
         self.upserts: list[tuple[list[DailyBar], bool]] = []
+        #: 与 `upserts` 一一对应：每批写入时用例传的 `source`（provenance 断言用）
+        self.upsert_sources: list[str | None] = []
         self.commits = 0
         self.durable_rows = 0
         self.rolled_back_rows = 0
@@ -165,9 +172,15 @@ class FakeRepo:
     ) -> int:
         rows = list(bars)
         self.upserts.append((rows, repair_zero))
+        self.upsert_sources.append(source)
         self.pending_rows += len(rows)
         for bar in rows:
-            self.presence[bar.code] = (bar.volume, bar.amount, bar.close)
+            self.presence[bar.code] = (
+                bar.volume,
+                bar.amount,
+                bar.close,
+                source,
+            )
             if self.latest.get(bar.code, date.min) < bar.trade_date:
                 self.latest[bar.code] = bar.trade_date
         return len(rows)
@@ -186,8 +199,13 @@ def test_snapshot_only_writes_missing_and_zero_rows():
     repo = FakeRepo(
         universe=["600000", "000001", "600999"],
         presence={
-            "600000": (10000, Decimal(100000), Decimal("10.00")),  # 已有正常行
-            "000001": (0, Decimal(0), Decimal("9.90")),  # 0 值占位
+            "600000": (
+                10000,
+                Decimal(100000),
+                Decimal("10.00"),
+                "eastmoney",
+            ),  # 已有正常行
+            "000001": (0, Decimal(0), Decimal("9.90"), "eastmoney"),  # 0 值占位
         },
     )
     snapshot = FakeSnapshot([_bar("600000"), _bar("000001"), _bar("600999")])
@@ -208,6 +226,46 @@ def test_snapshot_only_writes_missing_and_zero_rows():
     assert source.calls == []  # 快照覆盖当日，不再逐只
     assert result.pending == 0
     assert result.stopped is None
+
+
+def test_snapshot_does_not_repair_tencent_null_amount_rows():
+    repo = FakeRepo(
+        universe=["600000", "600002"],
+        presence={
+            # 腾讯日线不返回成交额：amount=NULL 是正常形态，不是坏占位
+            "600000": (10000, None, Decimal("10.00"), "tencent"),
+            # 东财行 amount=NULL 才是「本应有却没有」，要修
+            "600002": (10000, None, Decimal("10.00"), "eastmoney"),
+        },
+    )
+    snapshot = FakeSnapshot([_bar("600000"), _bar("600002")])
+    use_case = CollectDailyKline(
+        FakeSource(), repo.scope, throttle=0, snapshot=snapshot,
+        calendar=FakeCalendar(True),
+    )
+
+    result = _run(use_case)
+
+    assert [bar.code for bar in repo.upserts[0][0]] == ["600002"]
+    assert repo.upserts[0][1] is True  # 只有东财坏占位走 repair_zero
+    assert result.snapshot == 1
+
+
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [
+        (None, True),  # 没有行，要补
+        ((0, Decimal(100000), Decimal("10.00"), "eastmoney"), True),  # volume=0
+        ((10000, Decimal(0), Decimal("10.00"), "eastmoney"), True),  # amount=0
+        ((10000, None, Decimal("10.00"), "tencent"), False),  # 腾讯正常形态
+        ((10000, None, Decimal("10.00"), "eastmoney"), True),  # 东财缺 amount
+        ((10000, None, Decimal("10.00"), None), True),  # 未标源的历史行按东财口径
+        ((10000, Decimal(100000), Decimal("10.00"), "tencent"), False),
+        ((10000, None, Decimal(0), "tencent"), True),  # 腾讯行 close=0 仍是坏行
+    ],
+)
+def test_zero_placeholder_is_source_aware(state, expected):
+    assert _zero_placeholder(state) is expected
 
 
 def test_snapshot_write_respects_explicit_codes_scope():
@@ -354,7 +412,9 @@ def test_per_stock_only_fetches_codes_behind_end():
     repo = FakeRepo(
         universe=["600000", "000001", "600999"],
         latest={"600000": DAY},  # 已齐
-        presence={"600000": (10000, Decimal(100000), Decimal("10.00"))},
+        presence={
+            "600000": (10000, Decimal(100000), Decimal("10.00"), "eastmoney")
+        },
     )
     source = FakeSource()
     use_case = CollectDailyKline(source, repo.scope, throttle=0)
@@ -405,6 +465,63 @@ def test_default_commit_every_commits_every_batch():
     assert use_case._commit_every == 1
     assert result.inserted == 4
     assert repo.commits == 4
+
+
+class _SourceTaggingSource(FakeSource):
+    """按代码切成不同源：模拟 routed 模式下逐只切源。"""
+
+    def __init__(self, sources: dict[str, str]) -> None:
+        super().__init__()
+        self.sources = sources
+
+    async def get_daily_kline(self, code: str, beg: date, end: date):
+        note_source(self.sources[code])
+        return await super().get_daily_kline(code, beg, end)
+
+
+def test_mixed_sources_write_each_row_with_its_own_source():
+    repo = FakeRepo(universe=["600000", "000001", "600002"])
+    source = _SourceTaggingSource(
+        {"600000": "tencent", "000001": "eastmoney", "600002": "tencent"}
+    )
+    # 批次阈值调大：三行本会落进同一批，旧实现会把整批标成最后一颗票（600002）的源
+    use_case = CollectDailyKline(source, repo.scope, throttle=0, batch_rows=10)
+
+    result = _run(use_case)
+
+    assert result.inserted == 3
+    # 按源分组写，每批只含一个源的行
+    assert repo.upsert_sources == ["tencent", "eastmoney"]
+    rows_by_source = {
+        src: sorted(bar.code for bar in rows)
+        for (rows, _repair_zero), src in zip(repo.upserts, repo.upsert_sources)
+    }
+    assert rows_by_source == {
+        "tencent": ["600000", "600002"],
+        "eastmoney": ["000001"],
+    }
+
+
+def test_source_switch_flushes_before_accumulating_more_rows():
+    # 每源各 1 行、批阈值 2：切源即分组，不会把 A 源的行攒到 B 源名下
+    repo = FakeRepo(universe=["600000", "000001", "600002", "600003"])
+    source = _SourceTaggingSource(
+        {
+            "600000": "tencent",
+            "000001": "eastmoney",
+            "600002": "tencent",
+            "600003": "eastmoney",
+        }
+    )
+    use_case = CollectDailyKline(source, repo.scope, throttle=0, batch_rows=2)
+
+    _run(use_case)
+
+    for (rows, _repair_zero), src in zip(repo.upserts, repo.upsert_sources):
+        assert {bar.code for bar in rows} == {bar.code for bar in rows}
+        assert all(
+            (bar.code in ("600000", "600002")) == (src == "tencent") for bar in rows
+        )
 
 
 class _KilledSource(FakeSource):
