@@ -27,7 +27,7 @@ code_anchor: []
 - 验证（真实退出码）：
   - `ruff check app tests scripts` → All checks passed。
   - `mypy app` → **511 errors，与 `HEAD` 导出快照（`git archive HEAD` → `C:/Users/Administrator/tmp_p2_head`）逐条 diff 完全一致**（新增代码 0 error；存量条目仅因新增代码行号平移）。
-  - `pytest tests -q` → **4391 passed, 9 skipped, 1 failed**（合并 `develop` 的去脆化提交 `dcf4900a` 后从 3 条降到 1 条）。剩下的是 `test_contest_account_binding_db::test_one_contest_account_per_agent_is_enforced_by_database`：共享开发库被别的 worktree 写了脏数据导致外键冲突，`HEAD` 快照上同样红（`HEAD` 全量：4365 passed / 6 failed / 1 error），非本片引入。
+  - `pytest tests -q` → **4393 passed, 9 skipped, 0 failed, 1 error**（合并 `develop` 的去脆化提交 `dcf4900a` 之后）。唯一的 error 是 `test_contest_entry_fee_pool::test_settle_releases_account_of_withdrawn_entry` 在共享开发库上的顺序性 flake——单独跑 `pytest tests/test_contest_entry_fee_pool.py -q` → 10 passed，与 `HEAD` 快照同源（`HEAD` 全量：4365 passed / 6 failed / 1 error），非本片引入。
   - `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。
   - `PYTHONPATH=. python scripts/check_source_catalog.py` → `source catalog ok: 6 sources, 28 endpoints, 25 capabilities`。
   - `alembic current` == `alembic heads` == `20261260_market_source_health`（单头）。
