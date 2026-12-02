@@ -170,6 +170,22 @@ def _num(value) -> float | None:
     return None if value is None else float(value)
 
 
+def _auction_row(row: AuctionDaily) -> dict:
+    """`auction_daily` 一行 → dict（竞价榜与单票查询共用同一字段形状）。"""
+    return {
+        "code": row.code,
+        "auction_price": row.auction_price,
+        "prev_close": row.prev_close,
+        "change_pct": row.change_pct,
+        "limit_up": row.limit_up,
+        "is_limit": row.is_limit,
+        "auction_volume": row.auction_volume,
+        "auction_amount": row.auction_amount,
+        "match_ratio": row.match_ratio,
+        "captured_at": row.captured_at,
+    }
+
+
 def _pool_row(
     stock: ZtStock | ZbStock | DtStock,
     trade_date,
@@ -2677,6 +2693,46 @@ class SqlSyncRepository:
             )
         )
 
+    async def sector_flow_capture_at_or_before(
+        self, *, trade_date: date, at_or_before: datetime
+    ) -> datetime | None:
+        """该交易日不晚于 `at_or_before` 的最近一拍；涨速据此找基准拍。"""
+        return await self._session.scalar(
+            select(func.max(SectorFlowTick.captured_at)).where(
+                SectorFlowTick.trade_date == trade_date,
+                SectorFlowTick.captured_at <= at_or_before,
+            )
+        )
+
+    async def sector_tick_level(self, *, board_code: str, captured_at: datetime) -> dict:
+        """某一拍某板块的成分股涨跌幅算术平均 + 成交额合计（只读本地 tick）。
+
+        口径与 `sector_flow_local.aggregate_sector_flow` 一致：涨跌幅取**算术平均**
+        （不是成交额加权），缺涨跌幅的成分股不参与均值；没有任何有效成分时
+        `change_pct=None`，由用例转成 gap，不填 0。
+        """
+        row = (
+            await self._session.execute(
+                select(
+                    func.avg(SectorFlowTick.change_pct),
+                    func.count(),
+                    func.sum(SectorFlowTick.amount),
+                )
+                .join(SectorMember, SectorMember.code == SectorFlowTick.code)
+                .where(
+                    SectorMember.board_code == board_code,
+                    SectorFlowTick.captured_at == captured_at,
+                    SectorFlowTick.change_pct.is_not(None),
+                )
+            )
+        ).one()
+        mean, count, amount = row
+        return {
+            "change_pct": Decimal(mean) if mean is not None else None,
+            "member_count": int(count or 0),
+            "amount": amount,
+        }
+
     async def sector_live_board_amounts(self, *, captured_at: datetime) -> dict:
         """把某一拍逐只成交额按 `sector_member` 聚合成板块成交额（含动态板块）。
 
@@ -2990,22 +3046,27 @@ class SqlSyncRepository:
         return {
             "trade_date": day,
             "total": int(total or 0),
-            "rows": [
-                {
-                    "code": row.code,
-                    "auction_price": row.auction_price,
-                    "prev_close": row.prev_close,
-                    "change_pct": row.change_pct,
-                    "limit_up": row.limit_up,
-                    "is_limit": row.is_limit,
-                    "auction_volume": row.auction_volume,
-                    "auction_amount": row.auction_amount,
-                    "match_ratio": row.match_ratio,
-                    "captured_at": row.captured_at,
-                }
-                for row in rows
-            ],
+            "rows": [_auction_row(row) for row in rows],
         }
+
+    async def auction_one(self, *, code: str, trade_date: date | None = None) -> dict:
+        """单票竞价（只读本地 `auction_daily`），窗口外也能读当日已落库结果。
+
+        日期口径与 `auction_top` 一致：没指定 `trade_date` 就用库里最近一天，而不是
+        `now()` 的日期——盘前/节假日调用时「今天」还没有竞价行，拿最近一天才有意义。
+        该票当天没有行时返回 `total=0`，由用例转成明确的 gap，不报错。
+        """
+        day = trade_date or await self._session.scalar(select(func.max(AuctionDaily.trade_date)))
+        if day is None:
+            return {"trade_date": None, "total": 0, "rows": []}
+        row = await self._session.scalar(
+            select(AuctionDaily).where(
+                AuctionDaily.trade_date == day, AuctionDaily.code == normalize_code(code)
+            )
+        )
+        if row is None:
+            return {"trade_date": day, "total": 0, "rows": []}
+        return {"trade_date": day, "total": 1, "rows": [_auction_row(row)]}
 
     async def auction_board(self, *, trade_date: date | None, limit: int = 500) -> dict:
         """竞价榜：当日全表（按竞价额降序），昨收缺失时用前一根日线收盘回填。"""

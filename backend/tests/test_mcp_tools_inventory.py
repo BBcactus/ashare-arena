@@ -37,7 +37,8 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 标的入口 / 任务三动作）。P0 已移除 capital_allocate / capital_withdraw，资金池只留
 #: 只读 capital_pool_get。2026-11-30 item 275 D2 新增账户级主打法绑定：76 → 77。
 #: 2026-11-30 item 275 D4 新增换角色申请 agent_config_request：77 → 78。
-EXPECTED_TOOL_COUNT = 78
+#: 2026-12-02 行情观测补齐 depth_get / speed_get / sector_speed_get：78 → 81。
+EXPECTED_TOOL_COUNT = 81
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -71,6 +72,10 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "role_share": ("PUT", "/api/v1/strategy/roles/{name}/share"),
     "playbook_share": ("PUT", "/api/v1/strategy/playbooks/{key}/share"),
     "minute_get": ("GET", "/api/v1/market/minute/{code}"),
+    # 2026-12-02 行情观测补齐：五档盘口 + 个股/板块涨速
+    "depth_get": ("GET", "/api/v1/market/depth/{code}"),
+    "speed_get": ("GET", "/api/v1/market/speed/{code}"),
+    "sector_speed_get": ("GET", "/api/v1/market/sector-speed/{code}"),
     "overseas_get": ("GET", "/api/v1/market/overseas"),
     "subscribe_list": ("GET", "/api/v1/agent/subscription"),
     "subscribe_update": ("PATCH", "/api/v1/agent/subscription"),
@@ -95,6 +100,9 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "pool_get": {"kind": "zt"},
     "candidate_get": {"code": "600519"},
     "minute_get": {"code": "600519"},
+    "depth_get": {"code": "600519"},
+    "speed_get": {"code": "600519"},
+    "sector_speed_get": {"code": "BK0475"},
     "stock_get": {"code": "600519"},
     "sector_members_get": {"code": "BK0475"},
     "seal_snapshot_get": {"code": "002199"},
@@ -187,7 +195,7 @@ async def test_catalog_read_tools_registered_and_default_visible() -> None:
     assert CATALOG_READ_TOOLS <= names
     assert all(TOOL_CAPABILITIES[name] == CAP_STRATEGY_READ for name in CATALOG_READ_TOOLS)
     assert CATALOG_READ_TOOLS & OWNER_CONFIG_TOOLS == set()
-    assert EXPECTED_TOOL_COUNT == 78
+    assert EXPECTED_TOOL_COUNT == 81
 
 
 async def test_all_new_tools_registered() -> None:

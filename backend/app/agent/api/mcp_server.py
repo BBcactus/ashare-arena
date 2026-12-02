@@ -793,7 +793,8 @@ async def _quote_batch(codes: str) -> dict[str, Any]:
 
 @server.tool(
     description="个股快照；单只 `code`，多只 `codes`（逗号分隔）。"
-    "返回 price/name/limit_up/limit_down/bids/asks；盘前昨收、盘中约 3 秒刷新、盘后收盘。"
+    "返回 price/name/limit_up/limit_down；盘前昨收、盘中约 3 秒刷新、盘后收盘。"
+    "**没有五档盘口**：买卖五档用 depth_get。"
     "多只时 fact.items[] + fact.count；取不到的代码在 gap 里列出，"
     "不要当成停牌。"
     "**这是个股行情，不是指数**：指数点位/开高低用 index_snapshot_get（撞码表也在那边）；"
@@ -871,6 +872,24 @@ async def quote_get(
             "evidence": "东财批量行情",
             "as_of": (data.get("fact") or {}).get("as_of"),
         }
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="个股五档盘口（买五/卖五价量）。何时用：看盘口厚度、封单/抛压、判断限价单"
+    "能不能在当前买一/卖一成交；**quote_get 不返回盘口**，要五档就用这个。"
+    "参数：code 必填（6 位个股代码）。"
+    "返回：fact.code/bids[]/asks[]（各 5 档，每档 price 价格、qty 股数；"
+    "bids 是买一→买五，asks 是卖一→卖五），ts 是盘口时点，source=tencent。"
+    "空档返回空数组或 null（集合竞价前、停牌），**不是 0 元 0 手**。"
+    "失败：gap=五档为空 表示停牌/集合竞价前或源暂时拿不到，不要当成没有卖盘。"
+)
+async def depth_get(
+    code: Annotated[str, Field(description="6 位股票代码，如 600000")],
+) -> dict[str, Any]:
+    try:
+        return await _request("GET", f"/api/v1/market/depth/{code}")
     except ArenaError as exc:
         return _gap(exc)
 
@@ -960,6 +979,63 @@ async def minute_get(
     try:
         params = {"trade_date": trade_date.isoformat()} if trade_date else {}
         return await _request("GET", f"/api/v1/market/minute/{code}", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="个股涨速（分钟级斜率）：近 window_seconds 的价格变化率，本地用 1 分钟线算、不落库。"
+    "何时用：判断某只票此刻是不是在加速拉升/跳水；看趋势形态用 minute_get，别拿涨速代替分时。"
+    "参数：code 必填（6 位个股代码）；window_seconds 默认 60，范围 30–600。"
+    "返回：fact.speed_pct（比例，0.0123 = +1.23%）、fact.speed_per_min_pct（归一到每分钟）、"
+    "price/base_price、bar_time/base_bar_time；fact.window_seconds 是**实际跨度**，"
+    "停牌/午休有缺口时大于请求值，按它读，不要假设刚好等于 window_seconds。"
+    "失败：gap=speed.no_data 表示分钟线不够/取不到；gap=speed.window_short 表示窗口内没有更早的线；"
+    "gap=speed.stale 表示最新线不是今天，fact 仍返回但只能当历史最后一段，别当现价。"
+)
+async def speed_get(
+    code: Annotated[str, Field(description="6 位股票代码，如 600000")],
+    window_seconds: Annotated[
+        int, Field(description="回看窗口（秒），默认 60，范围 30–600", ge=30, le=600)
+    ] = 60,
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "GET",
+            f"/api/v1/market/speed/{code}",
+            params={"window_seconds": window_seconds},
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="板块涨速：板块成分股涨跌幅均值（算术平均）在窗口内的变化，实时算、不落库。"
+    "何时用：看板块是不是在加速走强/退潮，配合 sector_flow_get 看资金方向；"
+    "个股涨速用 speed_get，别拿板块斜率代替个股。"
+    "参数：code 必填，**板块代码 BKxxxx**（不是个股代码；只有名字时先用 "
+    "sector_board_get(q=板块名) 查 board_code）；"
+    "window_seconds 默认 120，范围 30–600。"
+    "返回：fact.code/name/speed_pct（比例差，0.005 = +0.5 个百分点）、speed_per_min_pct、"
+    "change_pct/base_change_pct、captured_at/base_captured_at、member_count；"
+    "fact.window_seconds 是实际采样跨度（盘中每 2 分钟一拍，通常 120–240s）。"
+    "失败：gap=sector_speed.empty 表示本地没有当日盘中快照；"
+    "gap=sector_speed.stale 表示最近一拍已过期（非交易时段/采集停了）；"
+    "gap=sector_speed.dynamic_members 表示动态板块（昨日连板/热股等）成分每日重算，本地算不了；"
+    "gap=sector.not_found 表示板块代码不在本地 sector_meta。都不要当成涨速为 0。"
+)
+async def sector_speed_get(
+    code: Annotated[str, Field(description="板块代码 BKxxxx，如 BK0475")],
+    window_seconds: Annotated[
+        int, Field(description="回看窗口（秒），默认 120，范围 30–600", ge=30, le=600)
+    ] = 120,
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "GET",
+            f"/api/v1/market/sector-speed/{code}",
+            params={"window_seconds": window_seconds},
+        )
     except ArenaError as exc:
         return _gap(exc)
 
@@ -1157,15 +1233,18 @@ async def limit_up_ladder_get(trade_date: TradeDate = None) -> dict[str, Any]:
 
 
 @server.tool(
-    description="集合竞价榜：按竞价额倒序（09:25 定盘）。何时用：9:25 后看谁被抢跑、谁低开。"
-    "参数：trade_date 省略=最近交易日；limit 是每页条数（默认 50、上限 200，旧语义）；"
-    "page 从 1 开始翻页，page_size 与 limit 二选一（给了 page_size 就以它为准）。"
-    "时点：**只在 09:25–09:31 窗口内有效**，时点外返回空/薄是上游设计，不要当成没有竞价、更不要伪造。"
+    description="集合竞价：按竞价额倒序（09:25 定盘）看全市场，或给 code 查单票。"
+    "何时用：9:25 后看谁被抢跑、谁低开；看某只票自己的竞价（竞价价/量/额、竞价涨跌幅、是否竞价涨停）。"
+    "参数：trade_date 省略=最近交易日；**code 给了就只返回该票一条**（命中 fact.rows 一条，"
+    "没数据 gap=auction.empty:<code>，不是报错）；不给 code 时 limit 是每页条数（默认 50、上限 200，"
+    "旧语义）、page 从 1 开始翻页、page_size 与 limit 二选一。"
+    "时点：**09:25–09:31 是采集窗口**；窗口外读的是当日已落库的 auction_daily（09:25 那一次竞价结果），"
+    "不会去抓 09:30 之后的连续竞价价，所以数不会随盘中变化，也不要当实时价。"
     "返回：fact.rows[]（code/name/竞价额/竞价涨跌幅等；items 是同页别名）+ pagination。"
     "分页信封：count 是当日有竞价数据的股票总数（=pagination.total，真库约 5500），"
     "本页条数看 len(items)；truncated=true 表示还有没展示的（按 total_pages 翻页），"
     "complete=true 表示当日全量都在本页。当日没有数据时走 gap（不是截断）。"
-    "失败：gap 说明竞价还没定盘或已过窗口。"
+    "失败：gap 说明该日竞价还没采集/该票当日无竞价记录。"
 )
 async def auction_get(
     trade_date: TradeDate = None,
@@ -1174,12 +1253,17 @@ async def auction_get(
     page_size: Annotated[
         int | None, Field(description="每页几条（给了就覆盖 limit）", ge=1, le=200)
     ] = None,
+    code: Annotated[
+        str | None, Field(description="单票 6 位代码；给了就只查该票，忽略分页")
+    ] = None,
 ) -> dict[str, Any]:
     params: dict[str, Any] = {"limit": limit, "page": page}
     if page_size:
         params["page_size"] = page_size
     if trade_date:
         params["trade_date"] = trade_date.isoformat()
+    if code:
+        params["code"] = code
     try:
         return await _request("GET", "/api/v1/market/auction", params=params)
     except ArenaError as exc:

@@ -497,8 +497,10 @@ class GetAuction:
         self._repo_scope = repo_scope
 
     async def execute(
-        self, *, trade_date=None, page: int = 1, page_size: int = 50
+        self, *, trade_date=None, page: int = 1, page_size: int = 50, code: str | None = None
     ) -> ToolResult:
+        if code:
+            return await self._execute_one(code=code, trade_date=trade_date)
         safe_page, safe_size = clamp(page, page_size)
         async with self._repo_scope() as repo:
             fact = await repo.auction_top(  # type: ignore[attr-defined]
@@ -530,6 +532,37 @@ class GetAuction:
             fact, key="rows", page=meta["page"], page_size=safe_size, total=total
         )
         return ToolResult.ok_result(fact, as_of=now_utc())
+
+    async def _execute_one(self, *, code: str, trade_date=None) -> ToolResult:
+        """单票竞价：只读本地 `auction_daily`，09:31 之后（窗口外）照样能读。"""
+        c = normalize_code(code)
+        async with self._repo_scope() as repo:
+            fact = await repo.auction_one(  # type: ignore[attr-defined]
+                code=c, trade_date=trade_date
+            )
+        rows = fact.get("rows") or []
+        evidence = (
+            "本地 auction_daily（交易日 09:25 采集；窗口外读的是当日已落库结果，"
+            "不再抓上游的连续竞价价）"
+        )
+        if not rows:
+            day = fact.get("trade_date")
+            return ToolResult.missing(
+                f"auction.empty:{c}",
+                evidence=f"{evidence}；trade_date={day} 没有 {c} 的竞价记录",
+                as_of=now_utc(),
+            )
+        day = fact.get("trade_date")
+        payload = {
+            "trade_date": day,
+            "code": c,
+            "rows": rows,
+        }
+        payload = attach_pagination(payload, key="rows", page=1, page_size=1, total=1)
+        captured_at = rows[0].get("captured_at")
+        return ToolResult.ok_result(
+            payload, evidence=evidence, as_of=captured_at or now_utc()
+        )
 
 
 def _bucket(pct: float | None) -> str:

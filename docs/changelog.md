@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：行情观测 MCP 补齐（depth 五档 / auction 单票 / 个股与板块涨速）（2026-12-02）
+
+- 现场（agent 实测）：`quote_get` 只有 14 个报价字段、**没有买卖五档**，而五档数据其实早就在（REST `/market/depth/{code}` 走腾讯 `GetDepth`），只是没包成 MCP；`auction_get` 只有全市场竞价榜且描述写「仅 09:25–09:31 有效」，agent 既查不了单票、窗口外也不知道当日已落库结果可读；「涨速」完全无源。
+- `depth_get(code)`：MCP 转发 `GET /api/v1/market/depth/{code}`，复用 `TencentQuoteAdapter.get_depth`（1s 防抖缓存），不改 adapter、不新增源。返回 `bids[]`/`asks[]` 各 5 档（买一→五 / 卖一→五，`price` 价、`qty` **股数**）、`ts`/`source`；停牌或集合竞价前空档返回空数组或 `gap`，不填 0。顺手把 `quote_get` 描述里「返回 bids/asks」的谎报改成指向 `depth_get`。
+- `auction_get` 加 `code`：`GetAuction.execute(*, trade_date, page, page_size, code=None)`（`backend/app/marketdata/application/board_history.py:488`）有 code 时走新 `_execute_one` → `SqlSyncRepository.auction_one(*, code, trade_date)`（`backend/app/marketdata/infrastructure/sync_repository.py`，单行 select，行映射复用新抽的 `_auction_row`）；命中返回 `fact.code/rows[0]`，无记录 `gap=auction.empty:<code>`，不报错。REST `/market/auction` 加可选 `code`。**窗口外只读 `auction_daily`，09:30 后不再抓源**（那是连续竞价价，会污染竞价语义）。
+- 个股涨速 `speed_get(code, window_seconds=60)`：新用例 `GetStockSpeed`（`backend/app/marketdata/application/get_speed.py`）读 `MinutePort.get_minute_bars(klt=1)`，`speed = P_t / P_{t-window} - 1`，同时给 `speed_per_min_pct`、`price/base_price`、`bar_time/base_bar_time`；`window_seconds` 回显**实际跨度**（停牌/午休缺口会更长），只留最新 bar 所属交易日，最后一根不是今天 → `gap=speed.stale`（仍回 fact）。窗口不足/无数据 → `speed.window_short` / `speed.no_data`。**实时算、不落库、不建表**。
+- 板块涨速 `sector_speed_get(code=BKxxxx, window_seconds=120)`：新用例 `GetSectorSpeed` 读 `sector_flow_tick` 最近一拍与 `window` 之前那一拍（新 `sector_flow_capture_at_or_before` + `sector_tick_level`：`avg(change_pct)/count()/sum(amount)` join `sector_member`），成分股涨跌幅**算术平均**（与 `sector_flow_local` 本地板块同口径）求差；动态板块（每日重算成分）不给值 `sector_speed.dynamic_members`，无快照/过期 `sector_speed.empty`/`sector_speed.stale`。板块没有分钟 K 线源，2 分钟采样是现状上限，`window_seconds` 如实回显实际跨度。
+- 新增 REST：`GET /market/speed/{code}?window_seconds=`、`GET /market/sector-speed/{code}?window_seconds=`（30–600，`backend/app/marketdata/api/routes.py`，容器装配 `GetStockSpeed(self.primary)` / `GetSectorSpeed(market_repo_scope)`）。三个新工具都进 `MARKET_READ_TOOLS`；`mcp_arguments` 给 `sector_speed_get` 加 `board_code/sector_code → code` 别名；工具数 78 → 81。
+- 文档：`docs/mcp-tools.md` 行情类新增 20–22 并把原 20–78 整体 +3 重编号、§八计数改「行情 15 / 合计 81 / 默认可见 64」、`auction_get` 与 `quote_get` 行与参数边界同步；`docs/api-reference.md` 补三个 REST 与 auction `code`；根 `CLAUDE.md` 工具总数 80 → 83。skill 包 `tools-market.md` 因新增内容顶到 10KB 预算，压缩了 dragon_tiger/sector_flow/sector_water/auction/分页几条既有参数边界文案（事实未删，只压表述），`tools-market.md` 回到预算内。
+- 验证（真实退出码，worktree 用主 checkout venv + `.env`）：全量 `pytest -q` → **4631 passed / 8 skipped / 0 failed**（基线 4622 passed / 8 skipped，+9 为本片新增用例）；`ruff check app tests` → All checks passed；`mypy` 改过的 8 个文件 → 147 errors 全是既有 union-attr 存量，**新增行 0 error**（新容器属性用非 Optional 注解，没有引入同款告警）；`python scripts/check_docs.py` → 0 error 0 warning。单测覆盖：五档结构、auction 单票命中（断言 `auction_top` 未被调用）/未命中/窗口外语义、个股斜率与实际窗口/缺口/跨日 stale、板块均值差/not_found/dynamic/stale。
+- `prompt_golden.json` 按 `test_agent_prompt_audit.CASES` 重生成：三个 trading case 的 `full` 多出 `depth_get/speed_get/sector_speed_get` 三行，**`resume` 与两个非交易 case 逐字节未变**（工具段只进 full）。
+- 剩余风险：① `depth_get` 是实时上游，腾讯不可达时只有 `gap`，没有库内盘口兜底（`quote_book` 仅部分落库，未接）；② 个股涨速依赖东财 1 分钟实时线，**历史日不能算**，且重启/断连后没有历史窗口；③ 板块涨速受 `sector_flow_tick` 120s 采样限制，请求 30–119s 会落到同一拍（`window_seconds` 如实回显，但分辨率骗不了）；④ 三者都不落库，不产生审计与事件，回看只能靠 agent 自己记笔记；⑤ auction 仍依赖 09:25 那一次采集，错过就整天无数据（失败可见性由同日上一条 changelog 覆盖）。
+
 ### ✅ 已落地：竞价采集失败可见性（task_run error + gap 落表 + 事件）（2026-12-02）
 
 - 现场：137 上 09:25 竞价采集因东财被封失败，`task_run` 仍记 `ok`、`market_data_gap` 无行、无事件，agent 直到人肉核对才发现当天缺竞价。
