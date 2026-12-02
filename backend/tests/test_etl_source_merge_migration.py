@@ -11,8 +11,10 @@ import pathlib
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import NullPool
 
-from app.shared.infra.db import get_engine
+from app.core.config import settings
 
 MIGRATION = (
     pathlib.Path(__file__).resolve().parents[1]
@@ -67,7 +69,13 @@ async def test_merge_moves_values_then_drops_column_and_is_idempotent():
         # 列已不存在：重复执行是 no-op
         assert module.merge_etl_source(conn, tables=tables) == []
 
-    engine = get_engine()
-    async with engine.connect() as conn:
-        await conn.run_sync(_run)
-        await conn.rollback()
+    # 专用 NullPool engine：全局 `get_engine()` 的连接池里可能留着别的用例
+    # `asyncio.run()` 建在已关闭事件循环上的连接，本用例在 session loop 里 checkout
+    # 时 pre_ping 会撞上「Event loop is closed」（全量跑才偶发）。临时表只活在这条连接上。
+    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(_run)
+            await conn.rollback()
+    finally:
+        await engine.dispose()
