@@ -11,6 +11,12 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：两个共享真库数据断言去脆化（2026-12-02 报）
+
+- 问题：`test_pagination_envelope.py::test_lhb_seats_and_profiles_return_all` 写死 `lhb_seat_stats` 184 行，item 390 重新导出后是 183（seed `lhb_seat_stats: 183`），真库一换快照就红；`test_query_param_contract.py::test_ratio_fields_stay_within_unit_range` 用 `abs(ratio) <= 1` 当单位判据，盘中走东财实时源时撞上 `688845 N…`（科创板上市首日无涨跌幅限制，+285.04% → ratio 2.8504）——这不是库里的脏数据（`kline_daily` 最新日越界行 0），是合法行情。
+- 修法：席位/画像总数从响应里取，只断「>50（测得出旧 limit=50 截断）/ ≤200（默认页一次取全）/ 信封与翻页自洽」；比例校验对 `N`（上市首日）/`C`（创业·科创板第 2–5 日）行的 `change_pct` 只守下界 `≥ -1`（跌不可能超过 -100%），其余行仍守 `[-1,1]`。
+- 验证（真实退出码）：`pytest tests/test_pagination_envelope.py tests/test_query_param_contract.py -q` → 22 passed；`ruff check` 两文件 → All checks passed；mypy 两个改动文件 0 error（全项目存量 459 条未变）；`python scripts/check_docs.py` → 0 error(s) 0 warning(s)。
+
 ### ✅ 已落地：P1 合一源注册表（item 393，2026-12-02 报）
 
 - 问题：行情源定义散在三处——`registry.py` 的 `SOURCE_FACTORIES` / `CAPABILITY_FACTORIES` / `PRIMARY_METHODS` 字典、`system/domain/datasource.py` 里每个端点的 `degradation_options`、以及调度器/探活里对各 adapter 方法的直接约定。加一个源或改一条降级链要同步改多处，漏一处就静默少一条备份。

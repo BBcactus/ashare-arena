@@ -172,21 +172,32 @@ async def test_sector_board_clamps_out_of_range_page(api_client) -> None:
 @module_loop
 @env_data
 async def test_lhb_seats_and_profiles_return_all(api_client) -> None:
-    """活跃席位 184 / 画像 93 都是小表：默认一次取全，不再被 limit=50 切掉。"""
+    """活跃席位 / 画像都是小表：默认一次取全，不再被 limit=50 切掉。
+
+    席位总数随 LHB 快照漂移（item 390 重新导出后是 183，旧断言写死 184），所以总数从
+    响应里取，不写死；断的是「默认页把整表一次给全、信封与翻页自洽」这个契约。
+    """
     seats = _fact(await api_client.get("/api/v1/market/lhb/seats"))
     profiles = _fact(await api_client.get("/api/v1/market/lhb/profiles"))
-    assert seats["pagination"]["total"] == 184
-    assert profiles["pagination"]["total"] == 93
-    _assert_envelope(seats, alias="seats", page=1, page_size=200, total=184)
-    _assert_envelope(profiles, alias="profiles", page=1, page_size=200, total=93)
+    seat_total = seats["pagination"]["total"]
+    profile_total = profiles["pagination"]["total"]
+    # 场景前置：两张表都要超过旧的 limit=50（否则测不出截断），且装得进默认页（一次取全）。
+    assert profile_total > 50, f"画像表只有 {profile_total} 条，测不出旧的 limit=50 截断"
+    assert 100 < seat_total <= 200, (
+        f"席位表 {seat_total} 条：需 >100 才能测第二页，需 ≤200 才能被默认页一次取全"
+    )
+    _assert_envelope(seats, alias="seats", page=1, page_size=200, total=seat_total)
+    _assert_envelope(
+        profiles, alias="profiles", page=1, page_size=200, total=profile_total
+    )
 
     page2 = _fact(
         await api_client.get(
             "/api/v1/market/lhb/seats", params={"page": 2, "page_size": 100}
         )
     )
-    assert len(page2["items"]) == 84
-    _assert_envelope(page2, alias="seats", page=2, page_size=100, total=184)
+    assert len(page2["items"]) == seat_total - 100
+    _assert_envelope(page2, alias="seats", page=2, page_size=100, total=seat_total)
 
 
 @module_loop
