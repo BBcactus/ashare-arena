@@ -2,14 +2,14 @@
 title: 事件类型目录
 aliases: [Event Catalog, 事件目录]
 status: stable
-updated: 2026-12-02
+updated: 2026-12-03
 tags: [doc/spec, domain/shared, domain/events]
 code_anchor: [backend/app/shared/events/domain/catalog.py]
 ---
 
 # 事件类型目录（Event Catalog）
 
-> 当前工作树在 `EVENT_SEVERITY` 登记了 **50 类**事件。各表列出默认级别、内置生产路径、可用于过滤的主要 payload 字段和事实去重键。订阅匹配、预算、认领和消费时序见[事件订阅与消费全流程](event-subscription-flow.md)。
+> 当前工作树在 `EVENT_SEVERITY` 登记了 **51 类**事件。各表列出默认级别、内置生产路径、可用于过滤的主要 payload 字段和事实去重键。订阅匹配、预算、认领和消费时序见[事件订阅与消费全流程](event-subscription-flow.md)。
 
 此前审计按当时的 58 类统计，随后迁移清除了 9 个旧类型的显式订阅；历史审计与现行注册表应按对应版本查阅。[目录清理迁移](../backend/alembic/versions/20261246_catclean01_event_catalog_cleanup.py)
 
@@ -56,9 +56,9 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 
 同一天两个账户对同一股票触发相同持仓提醒时，两个候选事实生成的键相同。首次入库行的 `account_id` 决定这一条事件的投递范围；后一次命中去重，没有独立唤醒。
 
-### trading（6 类）
+### trading（7 类）
 
-撮合、撤单、日终废单把订单状态交给 `order_event`，经交易仓储 `emit` 与业务数据在同一事务发布。`submitted` 只表示排队。下表「订单快照」含 `order_id, account_id, code, side, status, qty, filled_qty, filled_amount, avg_price, limit_price, reason`，有单笔成交时附 `last_trade{price, qty, amount, fee}`，有补充说明时附 `note`。这些行（含废单）的实际 `origin` 为 `trading`。[订单事件构造](../backend/app/trading/application/events.py) · [账户资金](../backend/app/trading/application/capital.py) · [比赛资金适配](../backend/app/competition/infrastructure/adapters.py)
+撮合、撤单、日终废单把订单状态交给 `order_event`，经交易仓储 `emit` 与业务数据在同一事务发布。`submitted` 只表示排队。下表「订单快照」含 `order_id, account_id, code, side, status, qty, filled_qty, filled_amount, avg_price, limit_price, reason`，有单笔成交时附 `last_trade{price, qty, amount, fee}`，有补充说明时附 `note`。执行链 S4 起订单快照另带 `origin`（`agent` / `risk_trigger` / `conditional` / `replace` / `admin` / `liquidation`）与 `parent_trigger_id`（保护子单回指触发单）；撤单事件在改单场景另带 `replaced_by_order_id`。被拒事件另带 `origin, trigger_id, reject_id, rejection`——`reject_id` 等 S5 落 `oms_order_reject` 后才有值，`rejection` 当前是 `{code, scope, message, ...detail}` 的简化结构。这些行（含废单）的实际 `origin` 为 `trading`。[订单事件构造](../backend/app/trading/application/events.py) · [账户资金](../backend/app/trading/application/capital.py) · [比赛资金适配](../backend/app/competition/infrastructure/adapters.py)
 
 | type | 中文名 | 级别 | 触发条件 | payload 主要字段 | 唤醒候选 | dedupe_key |
 |---|---|---|---|---|---|---|
@@ -67,6 +67,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | `trading.order_rejected` | 委托被拒 | P1 | 下单前置风控拒单，无订单 ID | `account_id, agent_id, target_agent_id?, code, side, price, qty, reason_code, scope, message, detail?` | 账户，有 Agent ID 时再定向至下单者 | `reject:{account}:{as_of}:{code}` |
 | `trading.order_cancelled` | 撤单成功 | P2 | 在途委托撤销成功 | 订单快照 | 账户 | `order:{id}:cancelled:{filled_qty}` |
 | `trading.order_expired` | 收盘废单 | P2 | 日终作业将未完成委托置为 expired | 订单快照 | 账户 | `order:{id}:expired:{filled_qty}` |
+| `trading.order_triggered` | 条件触发 | P0/P1 | 触发引擎认领触发单（`fire_seq` 递增）后，**子单结果确定时**发布：`child_status=submitted` 或 `rejected`。`oco_stop`/`stop_loss` 按 P0，其余按 P1；崩溃恢复用同一 `fire_seq` 补发，由 dedupe 保证只投一次 | `trigger_id, account_id, agent_id, target_agent_id?, code, side, kind, oco_group, oco_role, trigger_spec, trigger_snapshot{price, prev_close, change_pct, seal_volume, sealed, as_of}, action{type, price, requested_price, clamped}, qty, child_order_id, child_status, rejection, sibling_trigger_id, position_qty, sellable_qty, gaps` | 账户，有 Agent ID 时再定向至该 Agent；默认订阅 | `trigger:{trigger_id}:{fire_seq}` |
 | `trading.capital_changed` | 资金变化 | P1 | 本金分配/撤回、账户归档、比赛入金/报名费/奖金/退款。`announce_capital_change` 在账户有 `owner_agent_id` 时发布 | `agent_id, target_agent_id, account_id, account_kind, contest_id, kind, amount, total, available, as_of, reason, by` | 定向至所属 Agent，仍须满足账户绑定 | `capital:{agent}:{account}:{kind}:{as_of}` |
 
 归档先撤销绑定再发布 `kind=account_archived`；此时账户查询通常返回空集，事实仍保留。金额字符串以分为精度，`amount` 可为 null。[归档顺序](../backend/app/trading/application/binding.py) · [资金事件构造](../backend/app/shared/events/domain/capital_changed.py)

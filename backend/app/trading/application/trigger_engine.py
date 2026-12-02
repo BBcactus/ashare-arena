@@ -28,10 +28,12 @@ from app.shared.kernel.time import is_continuous_trading, trade_date_of
 from app.shared.kernel.trading_rules import Side
 from app.trading.application import orders as order_uc
 from app.trading.application import protection
+from app.trading.application.events import rejection_payload, triggered_event
 from app.trading.application.orders import PlaceOrderCommand
 from app.trading.domain.models import BookView, OrderStatus, Position, QuoteView
 from app.trading.domain.ports import MarketReadPort, TradingRepository
 from app.trading.domain.trigger import (
+    ActionPrice,
     Decision,
     OrderTrigger,
     TriggerContext,
@@ -246,7 +248,17 @@ class TriggerEngine:
         if claimed is None:
             return  # 被别的 worker 抢先 / 状态已变
         summary.fired += 1
-        await self._fire(claimed, action.price, now, summary)
+        await self._fire(
+            claimed,
+            action.price,
+            now,
+            summary,
+            action=action,
+            quote=quote,
+            book=book,
+            position_qty=ctx.position_qty,
+            sellable_qty=ctx.sellable_qty,
+        )
 
     async def _touch_observation(
         self,
@@ -307,6 +319,12 @@ class TriggerEngine:
         price: Decimal,
         now: datetime,
         summary: TriggerRunSummary,
+        *,
+        action: ActionPrice | None = None,
+        quote: QuoteView | None = None,
+        book: BookView | None = None,
+        position_qty: int = 0,
+        sellable_qty: int = 0,
     ) -> None:
         qty = trigger.reserved_qty or trigger.qty
         cmd = PlaceOrderCommand(
@@ -333,10 +351,35 @@ class TriggerEngine:
                     now=now,
                 )
             except DomainError as exc:
+                reason_code = exc.code or "trigger.rejected"
                 await protection.on_child_rejected(
-                    repo, trigger, now=now, reason=exc.code or "trigger.rejected"
+                    repo, trigger, now=now, reason=reason_code
                 )
                 await protection.resume_siblings(repo, trigger, now=now)
+                # 执行链 §8.2 / I8：子单被拒的结果与触发状态同一事务落事件；
+                # 同一 fire_seq 的崩溃重放由 dedupe 兜住。
+                await repo.emit(
+                    triggered_event(
+                        trigger=trigger,
+                        as_of=now,
+                        child_order_id=None,
+                        child_status="rejected",
+                        action=action,
+                        quote=quote,
+                        book=book,
+                        position_qty=position_qty,
+                        sellable_qty=sellable_qty,
+                        sibling_trigger_id=await self._sibling_trigger_id(
+                            repo, trigger
+                        ),
+                        rejection=rejection_payload(
+                            reason_code=reason_code,
+                            message=exc.message,
+                            detail=exc.detail,
+                        ),
+                        gaps=None if quote is not None else ["quote.unavailable"],
+                    )
+                )
                 await repo.commit()
                 summary.gaps.append(f"trigger:{trigger.id}:{exc.code}")
                 return
@@ -348,7 +391,33 @@ class TriggerEngine:
                 fresh.firing_since = None
                 fresh.updated_at = now
                 await repo.save_trigger(fresh)
+            await repo.emit(
+                triggered_event(
+                    trigger=trigger,
+                    as_of=now,
+                    child_order_id=order_id,
+                    child_status="submitted",
+                    action=action,
+                    quote=quote,
+                    book=book,
+                    position_qty=position_qty,
+                    sellable_qty=sellable_qty,
+                    sibling_trigger_id=await self._sibling_trigger_id(repo, trigger),
+                    gaps=None if quote is not None else ["quote.unavailable"],
+                )
+            )
             await repo.commit()
+
+    async def _sibling_trigger_id(
+        self, repo: TradingRepository, trigger: OrderTrigger
+    ) -> int | None:
+        """OCO 同组另一条腿的 id（没有组就 None），供 agent 关联兄弟单状态。"""
+        if trigger.oco_group is None:
+            return None
+        for sibling in await repo.list_triggers_by_oco_group(trigger.oco_group):
+            if sibling.id != trigger.id:
+                return sibling.id
+        return None
 
     # ---------------------------------------------------------------- 恢复
     async def _recover(
@@ -382,6 +451,24 @@ class TriggerEngine:
             await repo.save_trigger(fresh)
             logger.warning("trigger %s firing 超时且无子单，退回 armed", fresh.id)
             return
+        # 崩溃补发（§8.8 风险 1）：子单已确定但 `_fire` 没来得及提交事件。
+        # 同一 `fire_seq` 的 dedupe_key 让「其实已经发过」的补发被事件中枢丢掉。
+        position = await _maybe_position(repo, fresh)
+        await repo.emit(
+            triggered_event(
+                trigger=fresh,
+                as_of=now,
+                child_order_id=child.id,
+                child_status="submitted",
+                action=ActionPrice(
+                    price=child.price, requested=child.price, clamped=False
+                ),
+                position_qty=position.qty_total if position else 0,
+                sellable_qty=position.sellable_qty if position else 0,
+                sibling_trigger_id=await self._sibling_trigger_id(repo, fresh),
+                gaps=["trigger:recovered"],
+            )
+        )
         if child.status is OrderStatus.FILLED:
             fresh.status = TriggerStatus.FILLED
             fresh.reserved_qty = 0
