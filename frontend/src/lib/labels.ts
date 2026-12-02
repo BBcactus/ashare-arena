@@ -137,6 +137,7 @@ export type EventSubjectType =
   | "agent"
   | "agenda"
   | "contest"
+  | "datasource"
   | "market"
   | "news"
   | "order"
@@ -302,6 +303,7 @@ export const EVENT_SUBJECT_LABEL: Record<EventSubjectType, string> = {
   agent: "Agent",
   agenda: "日程",
   contest: "大赛",
+  datasource: "数据源",
   market: "大盘",
   news: "资讯",
   order: "委托",
