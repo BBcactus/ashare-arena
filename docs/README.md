@@ -98,6 +98,8 @@ code_anchor: [docs, scripts/check_docs.py]
 | [event-catalog-audit](design/event-catalog-audit.md) | 事件目录审计（draft 调研）：58 事件查死事件（9 个无 producer）/ 4 个 append 无派发 / 合并候选 / P0 收紧到 7 个 / 11 处契约面 / 6 片落地 |
 | [market-indexes](design/market-indexes.md) | 行情页全量指数（draft 盘点）：现有 6+10 日线 / 参考图品类缺口与东财 secid / 分时可行性 / `/indexes`·日线·分时三接口 / 不新增数据源边界 |
 | [concept-sectors](design/concept-sectors.md) | 概念板块与游资标签（draft 调研）：个股详情/候选池只吃行业 / `sector_member` 概念全覆盖 / 唤醒板块被动态板块占满 / 龙虎榜席位无 grade·tags / S1–S5 分片 |
+| [marketdata-source-topology-survey](design/marketdata-source-topology-survey.md) | 行情源拓扑调研（draft）：28 端点中 22 个东财 / 只有 4 条链路有备源 / 三处源定义漂移 / 自动漂移不能全覆盖的 9 个数据点 |
+| [marketdata-multisource-architecture](design/marketdata-multisource-architecture.md) | 行情多源架构改造方案（draft）：能力注册表 / 源健康持久化 + 能力级路由 / provenance 与 gap / P1–P3 切片与验收 |
 | [agent-memory](agent-memory.md) | 记忆三层 / 四张记忆表 / 换机器·换 CLI·换 agent 的丢失边界 |
 | [agent-listener](agent-listener.md) | 常驻 daemon / SSE / 本机唤起 / 权限分级 / 安装器五项体检 / ACP adapter 与传输降级（§13.8） |
 | [cost-budget](cost-budget.md) | token 计量口径 / 三级硬闸（单 run·单 agent 日·单 room 日）/ 成本视图 |
