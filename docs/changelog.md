@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：agent 工具参考文档 4 处口径修复（2026-12-02）
+
+- 背景：agent 读技能包 `references/tools-*.md` 与 `trading-discipline.md` 形成下单/风控判断，原文与代码、线上不一致会直接误导。这一片只改文档源头（`docs/risk-control.md`、`docs/mcp-tools.md`、`docs/architecture.md`），技能包在构建期重新切片即生效。
+- ① **mandate 统一 ratio**：`docs/risk-control.md` §三 表默认值由百分数 20/100/3 改为 `0.20（20%）`/`1.00（100%）`/`0.03（3%）`，并加注三档 `*_pct` 传小数比例、`max_trades_per_day` 是整数笔数；`docs/mcp-tools.md` 的 `account_query` 行回显 `rules.mandate` ratio + 百分数双口径，§二之一 配置表同步。依据：`backend/app/core/config.py:262-265` 默认 `0.20/1.00/0.03/5`，`/agent/me` 与账户 rules 均原样回显 ratio，`backend/app/identity/api/install_docs.py:401-407` 早有正确口径。playbook `sizing_pct` 是百分数（`backend/app/strategy/domain/models.py:187-192`，20 = 两成仓），未动。
+- ② **删过时段落**：`docs/mcp-tools.md` 交易类硬约束里「幂等键属于 REST 层（Idempotency-Key 请求头），MCP 不暴露该参数」删除——`order_place` 实际已收 `idempotency_key`（`backend/app/agent/api/mcp_server.py:514`，有值即塞 body）。
+- ③ **委托状态枚举**：`docs/mcp-tools.md` 补「`status` 只有 5 种」及与 `trading.order_*` 事件的对应；据代码明确 `rejected` 是前置拒单**事件**不是委托状态（无 order_id），`accepted` 不存在（`submitted` 即已受理）。依据：`backend/app/trading/domain/models.py:36-50`、`backend/app/shared/events/domain/catalog.py:36-40`、`docs/event-catalog.md` 订单事件表。`docs/architecture.md` 原「订单只有 4 种状态」同步为 5 种（补 `expired`）。
+- ④ **`auction_get` 描述**：标清当日数据只在交易日 09:25–09:31 竞价窗口采集一次、历史交易日可查、当日未采到（窗口开始前或采集失败）返回 gap `auction.empty`。依据：`backend/app/marketdata/application/collect_auction.py` 窗口常量与 `backend/app/main.py:685` 的 09:25:05 调度；`GetAuction` 在 `total==0` 时返回 `auction.empty`。注意 09:31 之后当天数据已落库可查，不能写成「窗口外取当日一律 gap」。
+- 验证：`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**。纯文档改动，无代码、迁移、数据变更。
+- 与任务单的偏差：任务单要求补 7 态（含 `accepted`/`rejected`），代码与事件目录只有 5 态且无 `accepted`；按「事实以代码为准」写成 5 态 + 拒单事件，未虚构状态。`quote_get` / `pool_get` 两处按计划留待盘中复验后另做。
+
 ### ✅ 已落地：LHB 席位收益在 adj_close 缺失时回退 close（2026-12-02）
 
 - 现场（#251 后续）：`seat_events_with_returns` 算出的 `ret1/ret3` 恒 NULL，导致 `lhb_seat_stats` 的 `ret1_mean/ret3_mean/win1` 全是 NULL，收益补齐无从生效。
