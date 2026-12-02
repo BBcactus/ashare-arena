@@ -11,6 +11,23 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：事件主体 `datasource` 补中文标签（2026-12-02）
+
+- 现场：`test_labels_inventory::test_event_subject_labels_cover_real_database` 红——真库 `event.subject_type` 出现 `datasource`（`system.data_gap` / `system.source_recovered`），`frontend/src/lib/labels.ts` 只有 `datasource_endpoint`。
+- 判断：不是脏数据。`subject_type="datasource"` 由 P2 起在 `backend/app/marketdata/infrastructure/container.py` / `gap_recorder.py` 写入，属代码级契约缺口（后端先加值、前端标签没跟上），测试只是在数据出现后变红。
+- 改法：`EventSubjectType` 加 `datasource`，`EVENT_SUBJECT_LABEL` 加「数据源」。
+- 验证：前端 `npm run typecheck` 通过；全量 `pytest -q` 中该测试转绿。
+
+### ✅ 已落地：develop 8 条既存 pytest 失败分诊，测试侧修 7 条（2026-12-02）
+
+- 现场：`origin/develop`（74a2ffa8）全量 `pytest -q` = **4604 passed / 8 failed / 7 skipped**。逐条复现后确认没有交易/采集逻辑回归，7 条是测试自身假设问题：
+  - `test_datasource_registry` 3 条 + `test_sync_source_ports` 1 条：`Settings()` 会读 `backend/.env`，本机把 `SOURCE_ROUTING_MODE` 设成 `routed`，而这几条守的是「代码默认装配与 P1 一致」。测试显式钉 `source_routing_mode="legacy"`，不再受运行环境影响。
+  - `test_etl_source_merge_migration`：单独跑绿、全量跑偶发 `Event loop is closed`。全局 `get_engine()` 池里留着别的用例 `asyncio.run()` 建在已关闭 loop 上的连接。测试改用专用 `NullPool` engine + `dispose()`。
+  - `test_query_param_contract::test_ratio_fields_stay_within_unit_range`：688845 于 2026-12-02 上市，`change_pct=3.0413`（+304%）是无涨跌幅限制期的合法 ratio；`securities` 主数据不带交易所 `N`/`C` 前缀，原判据只看名称会误报。改为按「最新交易日前 7 个自然日内上市」的代码集合豁免上界，名称前缀仍保留兼容。
+  - `test_skill_package::test_every_reference_stays_within_the_size_budget`：`wake-flow.md` 10421 字节超 10KB。`_section` 按同级标题截断，子节本来就没进包；包内状态流转的 mermaid 图对 agent 无动作价值，渲染时剔除（8714 字节），原文仍留在 `docs/agent-wake-flow.md`。
+- 验证：全量 `pytest -q` → **4611 passed / 8 skipped / 0 failed**；改动文件 `ruff check` 通过；`mypy` 无新增错误；前端 `npm run typecheck` 通过；`check_docs.py` 0 error 0 warning。
+- 剩余：`datasource` 事件主体缺中文标签是代码级契约缺口，单独 PR 修（见同日前一条记录）。
+
 ### ✅ 已落地：修「发布版本只出现一次」被示例 IP 误报（2026-12-02）
 
 - 现场：listener 版本 bump 门禁之后，后端全量 `1 failed / 544 passed`，唯一红的是 `tests/test_listener_distribution.py::test_release_version_has_single_source`——它拿 `__version__`（`1.2.3`）在 `backend/app/**/*.py` 里做裸子串扫描，命中了 `core/config.py` 与 `shared/net/edge.py` 注释里的示例 IP `1.2.3.4`。测试写得窄，不是代码 bug。

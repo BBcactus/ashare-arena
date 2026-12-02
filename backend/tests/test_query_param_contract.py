@@ -15,14 +15,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from datetime import date
 from pathlib import Path
 from typing import Any
 
+import asyncpg
 import pytest
 from fastapi.routing import APIRoute
 
+from app.core.config import settings
 from app.main import app
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.query import resolve_trade_date
@@ -370,18 +373,43 @@ def _as_number(value: Any) -> float | None:
     return None
 
 
-def _is_new_listing(row: dict[str, Any]) -> bool:
+def _is_new_listing(row: dict[str, Any], codes: frozenset[str] = frozenset()) -> bool:
     """上市首日 `N` / 创业·科创板第 2–5 日 `C`：当日无涨跌幅限制，涨幅可以远超 100%。
 
     这类行的 `change_pct` 是 ratio 也可能 >1（如 +285.04% → 2.8504），不能用 [-1,1]
     当单位判据；跌幅仍受「价格不为负」约束，所以下界仍然成立。
+
+    名称前缀只在交易所原始行情里可靠；`securities` 主数据存的是基础名（「泰禾科技」，
+    没有 N/C），所以还要用 `codes`（最近上市日窗口内的代码）兜住。
     """
+    if str(row.get("code") or "") in codes:
+        return True
     name = row.get("name")
     return isinstance(name, str) and name.strip()[:1] in {"N", "C"}
 
 
+async def _new_listing_codes() -> frozenset[str]:
+    """最新交易日往前 7 个自然日内上市的代码（最多跨 5 个交易日，正好覆盖无涨跌幅期）。"""
+    url = settings.database_url.replace("postgresql+asyncpg://", "postgresql://")
+    try:
+        conn = await asyncio.wait_for(asyncpg.connect(url), timeout=5)
+    except (TimeoutError, OSError):
+        return frozenset()
+    try:
+        rows = await conn.fetch(
+            "select code from securities where listed_date is not null "
+            "and listed_date >= (select max(trade_date) from kline_daily) - interval '6 days'"
+        )
+    finally:
+        await conn.close()
+    return frozenset(row["code"] for row in rows)
+
+
 def _ratio_violations(
-    value: Any, path: str, exempt: dict[str, str]
+    value: Any,
+    path: str,
+    exempt: dict[str, str],
+    new_listing_codes: frozenset[str] = frozenset(),
 ) -> tuple[list[str], int]:
     """递归找 `*_pct` / `*_rate` 字段，值必须是 ratio；返回（越界清单, 实际校验值个数）。
 
@@ -392,7 +420,7 @@ def _ratio_violations(
     hits: list[str] = []
     checked = 0
     if isinstance(value, dict):
-        unbounded_upper = _is_new_listing(value)
+        unbounded_upper = _is_new_listing(value, new_listing_codes)
         for key, item in value.items():
             field = f"{path}.{key}" if path else key
             if key.endswith(("_pct", "_rate")) and (
@@ -418,12 +446,16 @@ def _ratio_violations(
                         "（docs/standards/api-contract.md §5.1）"
                     )
             else:
-                sub_hits, sub_checked = _ratio_violations(item, field, exempt)
+                sub_hits, sub_checked = _ratio_violations(
+                    item, field, exempt, new_listing_codes
+                )
                 hits.extend(sub_hits)
                 checked += sub_checked
     elif isinstance(value, list):
         for index, item in enumerate(value):
-            sub_hits, sub_checked = _ratio_violations(item, f"{path}[{index}]", exempt)
+            sub_hits, sub_checked = _ratio_violations(
+                item, f"{path}[{index}]", exempt, new_listing_codes
+            )
             hits.extend(sub_hits)
             checked += sub_checked
     return hits, checked
@@ -434,6 +466,7 @@ def _ratio_violations(
 async def test_ratio_fields_stay_within_unit_range(api_client: Any) -> None:
     problems: list[str] = []
     checked = 0
+    new_listing_codes = await _new_listing_codes()
     for path, list_keys, exempt, params in RATIO_ENDPOINTS:
         response = await api_client.get(path, params=params)
         assert response.status_code == 200, f"{path} → {response.status_code}: {response.text}"
@@ -444,7 +477,9 @@ async def test_ratio_fields_stay_within_unit_range(api_client: Any) -> None:
                 rows.extend(fact[key])
         if not rows:
             continue  # 真库这天没数据：不是契约错，跳过
-        endpoint_problems, endpoint_checked = _ratio_violations(rows, path, exempt)
+        endpoint_problems, endpoint_checked = _ratio_violations(
+            rows, path, exempt, new_listing_codes
+        )
         problems.extend(endpoint_problems)
         checked += endpoint_checked
     if checked == 0 and not problems:

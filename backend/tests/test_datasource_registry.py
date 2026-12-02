@@ -200,7 +200,9 @@ async def test_depth_source_is_configurable_via_plugin() -> None:
 
 @pytest.mark.asyncio
 async def test_default_wiring_matches_previous_types() -> None:
-    settings = Settings(em_edge_enabled=False)  # 测试进程不装全局 DNS 补丁
+    # 钉死 legacy：本机 `.env` 可能把 SOURCE_ROUTING_MODE 设成 routed（开发用），
+    # 但这条断言守的是「代码默认装配与 P1 一致」，不能被运行环境改写。
+    settings = Settings(source_routing_mode="legacy", em_edge_enabled=False)  # 测试进程不装全局 DNS 补丁
     container = MarketDataContainer(settings)
     await container.start()
     try:
@@ -265,6 +267,7 @@ async def test_primary_source_is_configurable_via_plugin() -> None:
         marketdata_source="em_alt",
         marketdata_fallback_sources="sina",
         marketdata_source_plugins=f"em_alt={spec}",
+        source_routing_mode="legacy",
         em_edge_enabled=False,
     )
     container = MarketDataContainer(settings)
@@ -294,7 +297,9 @@ async def test_legacy_mode_keeps_p1_fallback_chain() -> None:
     行情走 LegacyQuoteFailover、K 线走 LegacyKlineFailover、快照仍是主源本身、
     板块兜底仍是新浪、资讯源是裸 adapter（没有健康代理）。
     """
-    container = MarketDataContainer(Settings(em_edge_enabled=False))
+    container = MarketDataContainer(
+        Settings(source_routing_mode="legacy", em_edge_enabled=False)
+    )
     await container.start()
     try:
         assert container.routed is False
