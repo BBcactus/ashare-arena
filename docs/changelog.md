@@ -24,7 +24,7 @@ code_anchor: []
 - 测试：新增 `backend/tests/test_prompt_workspace_guide.py` 5 条（文件清单/必读按需/触发、记忆落点全覆盖、本机工具关闭降级、`watchlist_get` 且无 `watch_list`、静态段含 `agent_whoami`）；`test_prompt_section_keys_sync.py`、`test_prompt_environment_sections.py`、`test_prompt_layering.py`、`test_memory_files.py`、`test_prompt_memory_cap.py`、`test_prompt_system_channel.py` 同步 12 段；`prompt_golden.json` 按 `test_agent_prompt_audit.CASES` 重新生成。
 - 验证（真实退出码）：
   - `ruff check app tests` → All checks passed。
-  - `pytest tests/test_prompt_workspace_guide.py tests/test_prompt_section_keys_sync.py tests/test_prompt_layering.py tests/test_memory_files.py tests/test_prompt_environment_sections.py tests/test_prompt_system_channel.py tests/test_agent_prompt_audit.py -q` → **171 passed**，exit 0。
+  - `pytest tests/test_prompt_workspace_guide.py tests/test_prompt_memory_cap.py tests/test_prompt_section_keys_sync.py tests/test_prompt_layering.py tests/test_memory_files.py tests/test_prompt_environment_sections.py tests/test_prompt_system_channel.py tests/test_agent_prompt_audit.py tests/test_install_docs.py tests/test_skill_package.py -q` → **238 passed**，exit 0。
   - `mypy`（改动 4 个源文件）→ 3 errors，与 `HEAD` 副本逐行一致（`prompt.py:1893 _CONTEST_STATUS_LABELS no-redef`、`agent_environment.py:302`、`context_audit.py:204`），本次未新增类型错误；全项目存量 459 errors 债务不变。
   - `python scripts/check_docs.py` → 0 error(s), 0 warning(s)。
   - `python -m scripts.check_changelog_monotonic` → [OK]。
