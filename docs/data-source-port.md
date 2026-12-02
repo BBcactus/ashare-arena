@@ -171,10 +171,15 @@ published_at  datetime      源站发布时间（不是采集时刻）
 | `WscnNewsAdapter` | 华尔街见闻全球 `content/lives` | 资讯补充（海外/宏观） | 已接入 |
 | `ThsNewsAdapter` | 同花顺 7×24 `tapp/news/push/stock` | 资讯补充（国内公司） | 已接入 |
 | `EastmoneyAuctionAdapter` | 东财集合竞价 | 竞价快照 | 已接入 |
+| `ThsPoolAdapter` | 同花顺 `dataapi/limit_up/*`（JSON） | 三池（涨停/炸板/跌停）备源；成交额/行业/连跌天数本地补 | 已接入（P4b，目录声明，默认不路由） |
+| `SinaSectorMemberAdapter` | 新浪 `Market_Center.getHQNodeData`（JSON） | 行业板块成分备源（只有行业，无概念） | 已接入（P4b，同上） |
+| `ThsSectorMemberAdapter` | 同花顺 `q.10jqka.com.cn/thshy\|gn/detail/code/{code}/`（**GBK HTML**） | 概念板块成分备源（行业亦可） | 已接入（P4b，同上） |
 | `FallbackQuotePort` / `FallbackKlinePort` | 组合器 | 整调用级降级（不拼字段） | 已接入 |
 | `TemplateAdapter` | — | 接入模板（全 Port 桩） | 已提供 |
 | `AkshareAdapter` | akshare | 备用（交叉验证） | 待接入 |
 | `Level2Adapter` | level2 行情 | 未来（高频/逐笔） | 规划 |
+
+**板块代码映射表**（`infrastructure/sector_code_map.py` + `sector_code_map.json`，P4b）：东财 `BKxxxx` 与同花顺 `881xxx`/`885xxx`、雪球 `BKxxxx`、新浪 `new_*` 是四套**互不兼容**的命名空间，且雪球与东财**同码不同义**（东财 `BK0475=银行Ⅱ`，雪球 `BK0475=白酒概念`）。映射表按**名称**对齐、只读、离线可断言；`conflicts` 里的代码只留档**不进 candidates**（禁止按代码直连）。数据由 `scripts/export_sector_code_map.py` 生成，`--check` 检测名称漂移。
 
 - **切换 = 改 settings 里的源名**（`MARKETDATA_SOURCE` / `MARKETDATA_FALLBACK_SOURCES` / `MARKETDATA_NEWS_SOURCES`），业务层零改动；源名 → 类由 `infrastructure/registry.py` 解析，外部源用 `MARKETDATA_SOURCE_PLUGINS=name=module:Class` 登记。
 - 同一 Port 可同时跑主源 + 备用做**对拍**（数据一致性校验，见 `testing.md`）。
@@ -192,6 +197,8 @@ published_at  datetime      源站发布时间（不是采集时刻）
 8. **软限流需缓存**：个股 20s、板块 60s 缓存，429 指数退避。
 9. **交易日历以 index_kline 最大日期为准**：法定节假日/调休靠指数日线倒推，不靠自然日。
 10. **原始响应先落盘再入库**：raw jsonl 是重放/审计的唯一来源，丢了不可重建。
+11. **同花顺是原始价、量是股**：`latest` 不 ×1000（东财三池才 ×1000），`order_volume` 是股（东财是手）；逐源归一，别 100/1000 倍误差。
+12. **板块代码禁止直连**：东财 `BKxxxx` 必须经 `sector_code_map` 映射到新浪 `new_*` / 同花顺 `881xxx`·`30xxxx`，同码在不同源是不同板块。
 
 ## 六、与其它文档的关系
 
