@@ -15,6 +15,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import (
+    and_,
     bindparam,
     case,
     delete,
@@ -865,7 +866,14 @@ class SqlSyncRepository:
         repair_zero: bool = False,
         source: str | None = None,
     ) -> int:
-        """日线回补：默认 `ON CONFLICT DO NOTHING`，**只补缺不覆盖**。
+        """日线回补：默认「只补 amount 的空洞」，其余已有列一律不覆盖。
+
+        默认 `ON CONFLICT (code, trade_date) DO UPDATE SET amount=excluded.amount
+        WHERE kline_daily.amount IS NULL AND excluded.amount IS NOT NULL`：
+        混源后腾讯行 `amount` 恒为 NULL，东财恢复再回补同一段时把成交额补上，
+        但**不碰 OHLC/volume/change_pct/source**（OHLC 口径一致，差异只在 amount；
+        东财 amount 是官方口径，补 NULL 不是 D5 说的「派生」）。重复回补幂等：
+        已有 amount 的行不会被重写。
 
         已有行可能是更权威的整段历史（含复权派生列、别处校对过的值），
         回补只负责把空洞填上；要改已有值请走专门的数据修复，不在这里顺手覆盖。
@@ -937,8 +945,14 @@ class SqlSyncRepository:
                     ),
                 )
             else:
-                stmt = stmt.on_conflict_do_nothing(
-                    index_elements=[table.code, table.trade_date]
+                excluded = stmt.excluded
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=[table.code, table.trade_date],
+                    set_={"amount": excluded.amount},
+                    where=and_(
+                        table.amount.is_(None),
+                        excluded.amount.is_not(None),
+                    ),
                 )
             result = await self._session.execute(stmt)
             inserted += result.rowcount or 0

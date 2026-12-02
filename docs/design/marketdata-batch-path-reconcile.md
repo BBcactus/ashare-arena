@@ -229,7 +229,7 @@ P5.6（独立，可与 P5.4 并行）
 ## 7. 剩余风险
 
 1. **混源 provenance 错标（P0）**：`buffer_source` 整批一个值。P5.1 修完前不要打开 `daily_kline` 路由。
-2. **`kline_daily` 的 `DO NOTHING` 会把「先到的差源」永久锁定**：腾讯先写、东财后到不会更新，`amount` 永久 NULL；`index_kline` 却是 `DO UPDATE`。两条链路策略不一致，需要在 P5.4 明确选择「接受」或「有条件的 upgrade」，并写进 `docs/data-model.md` 的字段说明。
+2. **`kline_daily` 的 `DO NOTHING` 会把「先到的差源」永久锁定**：腾讯先写、东财后到不会更新，`amount` 永久 NULL；`index_kline` 却是 `DO UPDATE`。两条链路策略不一致，需要在 P5.4 明确选择「接受」或「有条件的 upgrade」，并写进 `docs/data-model.md` 的字段说明。**P5.4 已决**：选择「有条件的 upgrade」——`DO UPDATE SET amount=excluded.amount WHERE kline_daily.amount IS NULL AND excluded.amount IS NOT NULL`，只补成交额、不碰其它列；口径见 `docs/data-model.md` 的 `kline_daily.amount`。
 3. **复权口径**：腾讯 `get_kline_daily` 默认 `adjust="qfq"`；混源必须显式 `none`，否则主列（不复权原价）被污染，后续 `adj_*`/`hfq_*` 派生全部错。建议在 adapter 方法与单测里把「DailyKlinePort 必须不复权」写成断言。
 4. **部分等价的 visible 降级**：切到腾讯指数报价后只有 6 个指数；ths 三池无 sprint；sina 板块成分只有行业。产品需要接受「少而真」而不是「多而假」；否则会退化成 137 那种跨源拼装。
 5. **批量健康记账的写放大**：如果每个批量请求都写健康表，会把 3 秒轮询放大成写热点。必须复用 `InMemorySourceHealthStore` + 15s flush（`source_health_flush_seconds`），不要在 adapter 里逐请求落库。

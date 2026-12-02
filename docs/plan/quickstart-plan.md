@@ -60,7 +60,7 @@ code_anchor: [backend/run.py, start-dev.ps1, docker/docker-compose.yml, backend/
 | PG 无扩展依赖（无 `CREATE EXTENSION`） | `grep -rn "CREATE EXTENSION" backend` 无命中 |
 | `/health` 不查库，返回 `{ok, app, env}`；`/` 返回 `{name, docs, health}` | `backend/app/main.py:640-647` |
 | PG 不可达时后端仍能启动（lifespan 对 seed/admin 失败只记录），但多数 `/api` 会 500 | `backend/app/main.py:163-235` |
-| `bootstrap_history`：`--years`（默认 3）/`--codes`/`--dry-run`/`--throttle`（默认 0.9s），`ON CONFLICT DO NOTHING` 只补缺、可中断重跑；5900 只约 1–2 小时 | `backend/scripts/bootstrap_history.py:4-11,44-50,86-94` |
+| `bootstrap_history`：`--years`（默认 3）/`--codes`/`--dry-run`/`--throttle`（默认 0.9s），只补 `amount` 空洞、不覆盖已有 OHLC、可中断重跑；5900 只约 1–2 小时 | `backend/scripts/bootstrap_history.py:4-11,44-50,86-94` |
 | **前置缺失**：`collect_daily_kline` 在 `securities` empty 时返回 gap 不采集 | `backend/app/marketdata/application/collect_daily_kline.py:141-151` |
 | 证券主数据命令：`python -m scripts.sync_marketdata --what float-shares`（`securities` 同义）；item 193 起新股 INSERT、已有行补 NULL 上市日并刷流通股本 | `backend/app/marketdata/application/sync_runner.py:60-62,229-236`；`backend/scripts/sync_marketdata.py:8-9` |
 | 历史交易日来自 `index_kline`，日历为空会 `NoTradingDayError`；没有独立节假日建表脚本 | `backend/app/shared/infra/calendar.py`；`backend/app/marketdata/domain/trading_days.py` |

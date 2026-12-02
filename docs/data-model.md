@@ -64,10 +64,19 @@ trade_date      date
 open/high/low/close  Decimal(10,3)   -- 不复权原价：真实成交价，唯一事实，可审计可重放
 adj_open/adj_high/adj_low/adj_close  Decimal(10,3) NULL  -- 前复权派生，源侧算成 0/负数时 NULL
 volume          bigint      -- 股（数据源多给「手」，入库前 ×100）
-amount          Decimal(18,2) NULL   -- 90 年代早期个别行源侧就没有成交额 → NULL，不填 0
+amount          Decimal(18,2) NULL   -- NULL = 源侧没有（腾讯日线恒 NULL / 早期行缺失），不填 0；见下方升级策略
 change_pct      Decimal(7,4) NULL    -- 小数口径，0.0999 = +9.99%；源侧缺值且疑似除权跳空时 NULL
 PK(code, trade_date)                 -- 时序大表用自然复合主键，见 §约定
 ```
+
+> **写入策略（P5.4，混源后）**：默认 `ON CONFLICT (code, trade_date) DO UPDATE
+> SET amount = excluded.amount WHERE kline_daily.amount IS NULL AND excluded.amount
+> IS NOT NULL`。腾讯备源不返回成交额，回补时 `amount` 落 NULL；东财恢复后再回补
+> 同一段日期时，只把 NULL 补成东财的官方值，**不覆盖 OHLC / volume / change_pct /
+> source**（混源 OHLC 口径一致，差异只在 amount；补 NULL 不是派生，符合 D5）。
+> 已有 `amount` 的行不会被重写，重复回补幂等。`repair_zero=True` 仍只用于当日
+> 快照修复 0 值占位行，是另一条独立路径。设计依据见
+> `docs/design/marketdata-batch-path-reconcile.md` §7 风险 2、§8 D5。
 
 > **为什么主存原价**：前复权价每次分红送转都会整体重算，历史数据会「变」，不可审计不可重放；
 > 而且累计分红多的老票前复权会被算成 0 或负数（600000 2000-01-04：原价 25.57 → 前复权 -2.08）。
