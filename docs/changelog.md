@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：聊天正文在「思考/工具调用结束」后消失（流式→落库交接）（2026-12-02）
+
+- 现场（owner）：「思考，和工具调用结束后，本来显示正文的，突然消失看不到正文，刷新一下才出现正文」，怀疑是之前做的 outcome 参数。
+- 先排除 owner 的怀疑：**不是 outcome**。聊天正文显隐链路（`frontend/src/lib/turn-events.ts` / `components/chat/agent-chat.tsx` / `message-bubble.tsx`）根本没有 `outcome` 字段；`outcome` 只用于 `wake_done` 的 noop 判定（`backend/app/agent/listener/daemon.py:2428-2442`），且 `ctx.origin.startswith("human:")` 明确排除人工对话轮。实库核对（`agent_conversation_events` 最近批次）：reset 只在轮次开头 / 复用失败降级 / noop 收尾出现，人工轮没有中途 reset——唯一会「清空已渲染正文」的事件也没有落在人工轮上。
+- 真实根因：**交棒时机错在「状态」而不是「数据」**。正文在绝大多数轮次里只存在于 `done.payload.text`（服务端没有 `text`/`delta` 事件；实库 turn-run-6246 是少数有 delta 的长轮，done 与 delta 拼出的正文都是 771 字），而旧 `showStream` 在 `done`（且非 partial）那一刻就把整块流式气泡摘掉，落库消息又要等 `/chat/messages` 下一跳才进 `items`——中间那段页面上既没有流式气泡也没有落库气泡，正文连同思考块、工具卡整块消失；刷新时首屏直接读 `/chat/messages`，所以「刷新一下就有了」。下面是让这段空白从「一闪」变成「不刷新看不到」的三个同源缺口：① `useTurnStream` 在 `batchId` 变 null（规则唤醒轮 `/chat/active-turn` 结束即回 null）时 `setState(IDLE_TURN)`，交接前把 `stream.text` 抹掉；② `activeBatchId` 变空后 `activeStream` 为 null，状态还在也渲染不出来；③ 全局 `refetchOnWindowFocus: false` + TanStack 默认失焦即停 `refetchInterval`：正常情况 `done` 会主动 invalidate `/chat/messages` 拉回落库消息，但只要 SSE 断流没收到 `done`（`turn-stream.ts` 收到 `end` 就收尾、没有续传），失焦页面上就再没有下一次轮询，正文要等回焦或刷新才回来。
+- 改法（只动前端，不动任何接口契约）：
+  1. 新增 `frontend/src/lib/chat-stream-handover.ts` 的 `streamTail()`：交接看数据不看状态——本轮 agent 气泡没落库前，流式气泡一直顶着（`done` 也算，`error` 让位给 `TurnFailureRow`），落库那一刻才退场；`activeBatchId` 为空且 `done` 时允许沿用 stream 自己的 batchId 收尾。
+  2. `frontend/src/components/chat/agent-chat.tsx`：`showStream` 改由 `streamTail(...)` 决定（旧的 `status === "done" && partial` 特例被自然覆盖），`hasContent` 覆盖正文/思考/工具卡/blocks/未知事件。
+  3. `frontend/src/lib/agent-queries.ts`：`useTurnStream` 在 `batchId` 变 null 时**不再清屏**（终态留着等交接），换成换 `agentId` 时清；`useChatMessages` 加 `refetchIntervalInBackground: true`。
+- 验证（真实输出）：
+  - `frontend/src/lib/chat-stream-handover.test.ts`：13 条纯函数用例（done 未落库仍可见 / 落库后交棒 / 规则唤醒轮 active-turn 先回 null / error 让位 / 换 batch 不串味 …）全绿。
+  - `frontend/src/lib/chat-stream-handover-render.test.ts`：SSR 直接渲染 `AgentChat`（气泡组件换空壳），5 条接线用例全绿；**把 `showStream` 临时改回旧表达式后其中 2 条立刻红**（done 未落库、规则唤醒轮），确认是真回归测试。
+  - `npm test` → **299 passed / 0 failed**；`npm run lint` → 存量 14、**新增 0**；`npm run typecheck` 绿；`npm run build` → `✓ built in 9.37s`。
+- 剩余风险：① 正文落库前若 `/chat/messages` 连续失败，流式气泡会一直挂着（比一块空白好，但会挡住输入框上方的提示）；② 流式正文与落库正文仍有 ≤1 个轮询周期的「同一段话先流式、后落库」的两次渲染，视觉上只是替换不是重复；③ `done.payload.text` 被截到 4000 字时，超长回复的落库正文比流式短，属后端既有口径，本次未动。
+
 ### ✅ 已落地：龙虎榜别名覆盖扩充 + 收益字段补齐 + 标签阈值校准（2026-12-02）
 
 - 背景（真实库，2026-12-02）：近 90 天 `seat_type=normal` 活跃席位 3,224 个，`lhb_seat_alias` 只覆盖 182 个（5.6%）；头部 top50 覆盖 22、top100 覆盖 40。别名断链导致席位归一/资金画像在头部活跃席位上大面积缺失。
