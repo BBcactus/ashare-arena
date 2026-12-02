@@ -11,6 +11,37 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：P4a 等价源接入第一批（分时 / 外盘美港 / 竞价，2026-12-02 报）
+
+- 问题：P1–P3 把「哪个源能做哪条能力」「源现在健不健康」「这次是谁采的」都做成了事实，但**能力表里三条最痛的链路仍只有东财一个源**：①竞价 `push2` 持续 TLS 断连，09:25 一到就整段采空；②分时（`get_minute_bars`）没有备源，东财一挂当日分时全缺；③外盘美/港指数只有东财 `push2his`。这三条恰好是等价源调研里**上游直接给 JSON/文本、口径干净**的点（见 `design/marketdata-alt-source-feasibility.md` §0 结论），先接这一批。
+- 修法（严格按 `design/marketdata-multisource-architecture.md` §7 六件套，**只新增 adapter + 目录条目 + 测试**）：
+  1. **分时 → 新浪**（`infrastructure/sina_minute.py`，`SinaMinuteAdapter.get_minute_bars(code, *, klt=5, count=240)`）：`CN_MarketDataService.getKLineData` JSONP，`scale=1|5` 两档、`datalen` 硬上限 1023 根（约 21 个交易日）。`day` 是区间**结束**时刻（13:50 那根覆盖 13:45–13:50），与东财 `klt=5` 的 11:30 对齐，**不减 5 分钟**；`klt` 不在 `(1, 5)` 抛 `SourceNotApplicable`（不是空列表），`count` 越界抛 `InvalidArgument`。
+  2. **外盘美/港 → 腾讯**（`infrastructure/tencent_overseas.py`，`TencentOverseasAdapter.get_overseas_kline(secid, *, count=520)`）：`usfqkline/get`（港股 `hkfqkline/get`），单请求最多 1000 根，覆盖 `100.DJIA/usDJI`、`100.NDX/usNDX`、`100.SPX/usINX`、`100.HSI/hkHSI`、`100.HSCEI/hkHSCEI` 五个目录 secid；日经/韩国/德国/英国腾讯无此能力 → `SourceNotApplicable` 回落东财。主备 host 粘滞（成功的 host 记 600s 内优先），避免每个请求先撞一次 501。
+  3. **竞价 → 新浪**（`infrastructure/sina_auction.py`，`SinaAuctionAdapter.fetch_auction()`）：`hq.sinajs.cn/list=` 批量快照，**单次 120 只**（实测传 150 只只回 120 行）、全市场约 5400 只 → 约 45 个请求，`Semaphore(6)` 压进 09:25–09:30；`parse_auction_line` 取现价/昨收/量/额，用 `limit_prices(prev_close, code, name)[0]` 本地补 `limit_up`、`is_limit=price>=limit_up-0.005`，与东财 `parse_auction_row` 口径逐字一致；停牌（现价 ≤ 0 / 状态 `-3`）与脏行**跳过**，全跳或全批失败抛 `DataUnavailable`。
+  4. **目录声明**（`domain/source_catalog.py`，唯一改动既有文件，纯新增 38 行）：`TENCENT_OVERSEAS` / `SINA_MINUTE` / `SINA_AUCTION` 三个 adapter 常量；tencent 增 `OVERSEAS_KLINE`（`equivalence="partial"`，`probe_tier="slow"`），sina 增 `MINUTE`（`exact`）与 `AUCTION`（`exact`，`probe_tier="critical"`）。能力名全部复用 `DataCapability` 已有枚举（`minute` / `overseas_kline` / `auction`），**没有改枚举**。
+  5. **探活不改代码**：`infrastructure/probe.py` 已经是「按能力查表 → 调同名方法」的通用实现（`_probe_minute` / `_probe_auction` / `_probe_overseas_kline` 早于本片就位），新 adapter 方法名对齐即自动被 `probe-only` 的影子采集覆盖。
+  6. **默认关闭上线**：`BUILTIN_SOURCES` 的 priority 决定 seed 出来的 `market_source_capability.priority`（tencent 20 / sina 30），但 `seed_source_catalog` 对**新插入**能力行写 `enabled=true`——这是 P1 定下的「目录声明即启用」语义。P4a 的「probe-only 影子」是**上线动作**不是代码默认，放量 SQL 见下。
+- **单位口径（硬性，来自 `design/marketdata-alt-source-feasibility.md` §0.1.5）**：
+  - 新浪分时 `volume` = **股**、`amount` = **元** → 直接入库，**不 ×100**（东财 `parse_minute_bar` 的 `*100` 是因为上游给「手」，两处不能互相抄）。
+  - 新浪竞价 `8` = 成交量（**股**）、`9` = 成交额（**元**） → 同样不 ×100。
+  - 腾讯外盘：美股指数行 `index5` = 成交量（**股**，如 DJI `307790890`）→ `volume=int(index5)`、`amount=None`；港股指数行 `index5` = **成交额（元）**（如 HSI `204099907482.00`）且**没有成交量字段** → `volume=None`、`amount=index5`。上游 `index8` 在美股是 `volume×点位×1000` 的合成量（不是货币额），在港股是 `index5/10000`（万元），两处都不当成交额用。
+- 为什么港股指数 `volume` 写 `None` 而不是 `0`：`0` 是「当天零成交」这个事实，而上游根本不给这个字段，写 0 就是把「不知道」说成「没有」（违反铁律「缺数据不当 0」）。`overseas_kline.volume` 列可空（`infrastructure/models.py:709`），REST `GetOverseas` 也不返回 volume，影响面可控；代价是 `domain.models.Kline.volume` 类型是必填 `int`，此处用一处 `# type: ignore[arg-type]` 标注，并在目录 `limitations` 里写明。
+- 为什么这几条不改 `container.py` / `registry.py` / `source_router.py` / `routed_ports.py`：P4 只做「等价源落地」，不改变线上取数路径——`SOURCE_ROUTING_MODE` 仍默认 `legacy`，新 adapter 只有被 seed 进能力表、且在 `routed` 模式下被 `SOURCE_ROUTED_CAPABILITIES` 放行时才会被选中。装配逻辑零改动 = 合并后线上行为逐字节等价，这是本片能安全先合的前提。
+- **放量动作（运维，不进代码）**：`seed_source_catalog` 跑完后执行
+  `UPDATE market_source_capability SET enabled = false WHERE (source, capability) IN (('sina','minute'), ('sina','auction'), ('tencent','overseas_kline'));`
+  再开 `SOURCE_ROUTING_MODE=routed` + `SOURCE_ROUTED_CAPABILITIES` 追加这三条能力，用 `probe` 影子观察 24h（连续 ok 再开 `enabled`）。
+- 验证（真实退出码，本机）：
+  - `ruff check app tests` → `All checks passed!`
+  - `ruff format --check` 六个新增文件 → `6 files already formatted`
+  - `mypy app/marketdata/infrastructure/sina_minute.py app/marketdata/infrastructure/tencent_overseas.py app/marketdata/infrastructure/sina_auction.py app/marketdata/domain/source_catalog.py` → `Success: no issues found in 4 source files`
+  - `pytest tests/test_sina_minute_contract.py tests/test_tencent_overseas_contract.py tests/test_sina_auction_contract.py -q` → **36 passed**
+  - `pytest tests/test_adapter_conformance.py tests/test_source_router.py tests/test_source_catalog.py tests/test_source_catalog_seed.py -q` → **79 passed**（P1–P3 既有契约未回归）
+  - `pytest tests -q`（全量）→ **4446 passed, 9 skipped, 1 error**；唯一的 error 是 `test_contest_entry_fee_pool.py::test_cancel_entry_before_start_returns_fee_and_capital_to_pool` 在共享开发库上的 teardown 顺序性 flake（P3 条目已记为存量），单跑该文件 → 10 passed，与本片无关。
+  - `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`
+  - `python -m scripts.check_source_catalog` → `source catalog ok: 6 sources, 28 endpoints, 25 capabilities`
+  - `alembic current` == `alembic heads` == `20261262_market_data_gap`（本片无迁移）
+- 剩余风险：①**竞价 09:25 语义未实盘验证**——非交易时段只能覆盖解析/单位/分批/并发/契约形状，「09:25 之后 `现价` 就是竞价成交价、`量/额` 就是撮合量额」这条假设由调研文档给出，需在真实交易日 09:25–09:30 跑一轮 `collect_auction` 对拍东财（东财 TLS 断连时正好用它兜底）；②`usIXIC`（纳斯达克综合）没有对应目录 secid，本批未接，`100.NDX` 走的是 `usNDX`；③港股指数上游只给成交额，`volume` 为 `None`，若将来有下游需要港指成交量，得另找源；④北交所竞价返回 **39 字段**（多 4 个尾部字段，含涨跌幅/换手），本批只按前 34 位解析，尾部字段未用；⑤`routed` 未开、`enabled` 未关，本片只保证「适配器 + 目录 + 契约」正确，**换源收益要等放量动作执行后才生效**；⑥新浪分时 `datalen` 上限 1023 意味着 5 分钟线最多 21 个交易日，更长历史仍只能靠东财。
+
 ### ✅ 已落地：P3 失败可见性（来源标记 + 采集缺口 + 四链路收尾，2026-12-02 报）
 
 - 问题：P1/P2 让「哪个源能做哪条能力」「源现在健不健康」变成可查的事实，但**采集结果本身没有来源**——库里一行涨停池到底是东财采的还是腾讯兜底采的，事后无法回答；更关键的是「所有源都失败了」只表现为日志里一句 warning 和一条空结果，表停在旧日期，没人把它当成一件事记下来。降级逻辑还有第二套（`Fallback*`）绕过了能力路由，`index_quote` 更是直连东财的旁路，P2 的健康/优先级管不到它。

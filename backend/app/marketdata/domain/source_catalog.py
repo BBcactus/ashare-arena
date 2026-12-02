@@ -38,8 +38,11 @@ EASTMONEY_DAILY = (
 )
 EASTMONEY_CALENDAR = "app.marketdata.infrastructure.eastmoney:EastmoneyCalendarAdapter"
 TENCENT = "app.marketdata.infrastructure.tencent:TencentAdapter"
+TENCENT_OVERSEAS = "app.marketdata.infrastructure.tencent_overseas:TencentOverseasAdapter"
 SINA_SECTOR = "app.marketdata.infrastructure.sina:SinaSectorAdapter"
 SINA_KLINE = "app.marketdata.infrastructure.sina:SinaKlineAdapter"
+SINA_MINUTE = "app.marketdata.infrastructure.sina_minute:SinaMinuteAdapter"
+SINA_AUCTION = "app.marketdata.infrastructure.sina_auction:SinaAuctionAdapter"
 THS_REASON = "app.marketdata.infrastructure.ths:ThsZtReasonAdapter"
 THS_NEWS = "app.marketdata.infrastructure.news_source:ThsNewsAdapter"
 CLS_NEWS = "app.marketdata.infrastructure.news_source:ClsNewsAdapter"
@@ -250,6 +253,21 @@ BUILTIN_SOURCES: tuple[SourceSpec, ...] = (
                 min_rows=100,
                 probe_method="index_kline",
             ),
+            # 只等价美/港 5 个指数（道指/纳指100/标普500/恒生/国企）；
+            # 日经/韩国/德国/英国腾讯不提供，adapter 直接 SourceNotApplicable 回落东财。
+            SourceCapabilitySpec(
+                DataCapability.OVERSEAS_KLINE,
+                ("get_overseas_kline",),
+                adapter=TENCENT_OVERSEAS,
+                equivalence="partial",
+                limitations=(
+                    "仅美/港 5 个指数（DJIA/NDX/SPX/HSI/HSCEI）",
+                    "港股指数上游无成交量（只有成交额），volume 为 None",
+                    "美股指数无成交额，amount 为 None",
+                ),
+                probe_tier="slow",
+                probe_method="overseas",
+            ),
         ),
     ),
     SourceSpec(
@@ -287,6 +305,26 @@ BUILTIN_SOURCES: tuple[SourceSpec, ...] = (
                 equivalence="partial",
                 limitations=("仅 6 个指数", "无成交额"),
                 probe_method="sina_kline",
+            ),
+            # 分时：只有 1/5 分钟两档、最多 1023 根（约 21 个交易日），
+            # 但量=股、额=元，与仓库口径完全一致，是本批最干净的点。
+            SourceCapabilitySpec(
+                DataCapability.MINUTE,
+                ("get_minute_bars",),
+                adapter=SINA_MINUTE,
+                equivalence="exact",
+                limitations=("只支持 1/5 分钟周期", "最多 1023 根（约 21 个交易日）"),
+                probe_method="minute",
+            ),
+            # 竞价：批量快照自算，单次 120 只上限、并发 4–6 压 09:25–09:30 窗口。
+            SourceCapabilitySpec(
+                DataCapability.AUCTION,
+                ("fetch_auction",),
+                adapter=SINA_AUCTION,
+                equivalence="exact",
+                limitations=("单次 120 只（上游上限，全市场约 45 个请求）",),
+                probe_tier="critical",
+                probe_method="auction",
             ),
         ),
     ),
