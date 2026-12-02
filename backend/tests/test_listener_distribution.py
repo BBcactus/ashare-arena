@@ -518,6 +518,18 @@ def test_capabilities_cover_listener_features() -> None:
     assert set(CAPABILITIES) >= {"turn_stream", "blocks", "cancel", "room_chat", "attachments"}
 
 
+def _release_version_hits(text: str) -> int:
+    """数一段文本里出现了几次「发布版本号」，按 token 匹配而不是裸子串。
+
+    裸子串 `1.2.3` 会命中合法示例 IP `1.2.3.4`（`core/config.py` 与 `shared/net/edge.py`
+    的注释里各有一处），旧写法因此把注释误报成第二处版本源。版本号两侧不允许再是
+    数字或点（前面 `(?<![\\d.])`），后面也不允许接 `.数字`，于是 `1.2.3.4` 与 `1.2.30`
+    都不算，而 `__version__ = "1.2.3"` 这种真正的字面量仍会被抓到。
+    """
+    token = re.compile(rf"(?<![\d.]){re.escape(__version__)}(?!\d|\.\d)")
+    return len(token.findall(text))
+
+
 def test_release_version_has_single_source() -> None:
     """发布版本只能出现在 `listener/__init__.py`：接口、心跳、安装脚本都从它读。
 
@@ -533,9 +545,17 @@ def test_release_version_has_single_source() -> None:
     offenders = sorted(
         path.relative_to(app_root).as_posix()
         for path in app_root.rglob("*.py")
-        if path != package_init and __version__ in path.read_text(encoding="utf-8")
+        if path != package_init and _release_version_hits(path.read_text(encoding="utf-8"))
     )
     assert offenders == []
+
+
+def test_release_version_scan_ignores_dotted_quad_examples() -> None:
+    # 回归：示例 IP 1.2.3.4 曾让「版本只出现一次」在全量里误红，注释不是第二处版本源
+    assert _release_version_hits(f'__version__ = "{__version__}"') == 1
+    assert _release_version_hits('"1.2.3.4"') == 0
+    assert _release_version_hits(f'"{__version__}.4"') == 0
+    assert _release_version_hits(f'"{__version__}0"') == 0
 
 
 def test_run_script_rereads_version_inside_the_loop() -> None:

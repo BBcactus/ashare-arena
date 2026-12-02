@@ -1192,7 +1192,8 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
   当前发布版本 **1.2.3**。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
   **能力下限**，不是发布版本，不要把下限常量跟着一起 bump。`tests/test_listener_distribution.py::
   test_release_version_has_single_source` 会扫描 `backend/app/**/*.py`，发布版本串只允许出现在
-  `listener/__init__.py`，防止哪天又在接口或脚本里写死第二处。
+  `listener/__init__.py`，防止哪天又在接口或脚本里写死第二处。扫描按版本号 token 匹配
+  （前后不允许接数字/点），注释里的示例 IP `1.2.3.4` 不算命中。
   **改了「收尾回传什么字段」一定要动版本号**：0.4.0 之后仓库里加了 token 上报（item 132/111），
   但版本号没变，于是本机 0.4.0 的包在 `/listener/version` 里看起来「已是最新」，实际缺能力——
   用户侧永远不会被提示升级，`token_used` 就一直 0。现在 `token_usage` / `codex_json` 两项能力
