@@ -128,6 +128,7 @@ class FakeRepo:
                 principal_id=1,
                 day_start_equity=None,
                 day_start_date=None,
+                archived=False,
                 cash=Decimal(100000),
             )
         ]

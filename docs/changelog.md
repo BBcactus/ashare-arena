@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-01
+updated: 2026-12-02
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,22 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：日亏损熔断误触发（item 385，2026-12-02 报）
+
+- 现象：owner 在 `/me/accounts` 收到横幅「[风控] awu-alpha 触发 日亏损熔断；当日亏损 +100.00%，阈值 +20.00%；权益 0.00（日初 99000.00）」，但该 agent 已空仓多日；横幅不写账户，读起来像整个 agent 被熔断；「需人工解除」却没有用户可用的入口。
+- 根因（只读诊断，开发库 `ashare_arena_uuid_v1`）：`scan_daily_loss` 遍历 `repo.list_accounts()` 时**不排除已归档账户**，且只检查 `day_start_equity` 非空非正、**不校验 `day_start_date == today`**。2026-12-01 00:55 归档清零的两个比赛账户（`ea2fe31b` 账户 #17、`89e3bc08` 账户 #8）还挂着 11-30 的基准 99000 / 99965.99；09:20 的 `record_day_start_equity` 对 `equity<=0` 只记 gap、**保留旧基准**，于是 09:31 巡检每天算出「0 权益 vs 99000 = 亏 100%」并置位一次。置位后事件 `subject_type=agent`、通知模板只印 agent 名 → 看起来是 agent 级熔断；事件 dedupe 也用 `agent_key`，同 agent 第二个账户的事件会被吞。
+- 修法（三片）：
+  1. **巡检守卫**：`scan_daily_loss` 跳过 `account.archived`（报告里计数 + gap）；`day_start_date != today` → gap `account:{id}.baseline.stale`；`snapshot.equity <= 0` → gap `account:{id}.equity.not_positive`，都不判亏损。`trip_daily_loss` 同步加「基准必须是当日」「权益必须为正」两道短路。`record_day_start_equity` 跳过归档账户；权益非正时**清空旧基准**（`day_start_equity/day_start_date = NULL`）而不是留着。日终 `SnapshotDailyEquity` 也不再给归档账户续写快照。
+  2. **账户级事件与通知**：`risk.daily_loss_limit` 的 dedupe 改 `dailyloss:{account_id}:{day}`，payload 增 `account_name`；通知标题改为 `[风控] <agent> · <账户名>（<id 前 8 位>…） 触发 …`，亏损用负号（`-100.00%`），阈值不带符号（`20.00%`）；「处置」行默认给自助解除入口，不再依赖 payload 是否带 `hint`。`/my/accounts` 与详情新增 `breaker` 字段（当日生效熔断的 `to_payload()`，无则 `null`）。拒单 detail 增 `account_id/account_name/resume`。
+  3. **用户自助解除**：`POST /api/v1/my/accounts/{account_id}/breaker/clear`（JWT，`UserDep`）——只解自己账户（他人 404 `account.not_found`）、只解当日生效熔断（无 → 409 `risk.breaker.not_active`）、审计 `risk.breaker.clear`（`cleared_by=user:<name>`，不删行）。解除只解熔断闸门：当日亏损 mandate 独立判定，权益仍在阈值下方时开新仓仍被 `risk.mandate.daily_loss` 拒；owner 通道与管理员通道保持原样。
+  4. **前端标签**：`frontend/src/lib/labels.ts` 的 `LedgerType` 加 `writeoff: "运维清零"`（`test_query_param_contract` 会校验每个后端枚举都有前端标签）。
+  5. **账本口径**：`writeoff_orphan_contest_accounts.py` 清零时同事务补一条 `oms_ledger(type='writeoff', delta_cash=-cash, balance_after=0)`（dedupe `writeoff:{account_id}`），`FLOW_LEDGER_TYPES` 纳入 `writeoff`，日终 `net_flow` 才算得平——否则 `89e3bc08` 12-01 清零 99,930.99 会永久留在日历上冒充当日亏损。历史数据未回填（待 owner 批）。
+- 文档：`docs/risk-control.md` §五 M、`docs/event-catalog.md` risk 段、`docs/api-reference.md`（新路由 + `breaker` 字段 + 拒单 detail）、`docs/notification.md` §五、`docs/data-model.md`（`oms_ledger.type` 与 `net_flow` 通道）。
+- 测试：`tests/test_breaker.py`（归档 / 日初过期 / 零权益 / 日初缺失 / 按账户 dedupe）、新增 `tests/test_mandate_baseline.py`（09:20 四边界）、`tests/test_my_breaker_clear.py`（自助解除：成功 / 无生效熔断 409 / 他人账户 404）、`tests/test_notifications.py`（账户标题 + 负号 + 无 hint 兜底）、`tests/test_equity_daily.py`（归档账户不写快照、`writeoff` 计入净出入金）。
+- 数据修正（解除今天两条误熔断、修 `89e3bc08` 的日历假亏）**未动**，等 owner 批准后单独执行。
+- 验证（真实退出码）：一次性空库 `arena_item385`（WSL PG16，`alembic upgrade head` + `ARENA_TEST_ALLOW_EMPTY_DB=1`）跑 `pytest -q` → **4286 passed, 44 skipped, 0 failed**；`ruff check app scripts tests` → All checks passed；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → [OK]；前端 `npx tsc -b` / `npm run lint` → exit 0。（共享开发库 `ashare_arena_uuid_v1` 未写入；临时库跑完即弃。）
+
 
 ### ✅ 已落地：金额/持仓序列化契约用例自造数据、空库真跑（item 384，2026-12-01 报）
 

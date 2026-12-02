@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-11-30
+updated: 2026-12-02
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -1477,10 +1477,11 @@ FK 是 `ON DELETE CASCADE`：快照是派生数据，不是业务记录——只
 - 分母 `<= 0`（账户曾清零）时 `pct_*` 给 `null`，不拿 0 当分母、也不编一个 100%。
 - 「上一交易日」走交易日历倒推（`marketdata/domain/trading_days.previous_trading_day`），不用 `-1 day`。
 - **`net_flow` 的窗口是 `(上一交易日, 当日]`**：周末与节假日期间的出入金归到下一个交易日，
-  否则周一会被算成「交易赚了」。来源是 `oms_ledger` 里四个资金通道的 `delta_cash` 之和
-  （`capital_in` / `capital_out` / `contest_entry` / `contest_prize` / `contest_refund`），
+  否则周一会被算成「交易赚了」。来源是 `oms_ledger` 里资金通道的 `delta_cash` 之和
+  （`capital_in` / `capital_out` / `contest_entry` / `contest_prize` / `contest_refund` / `writeoff`），
   买卖成交、手续费与 `liquidate` 折算（退赛/结算前按最新价清仓，item 373）**不算**出入金
-  （现金↔持仓的内部转换）。
+  （现金↔持仓的内部转换）。`writeoff` 是运维清零已归档账户（item 385）：钱不是亏掉的，
+  必须记成资金流出，否则清零当天会被日历算成 100% 交易亏损。
 - 日历把「这些 agent 当前有效绑定的账户」当一组聚合后再算两口径；某天只要有一个账户缺快照，那天就留空
   （半截汇总比没有更误导）。没有快照的交易日一律 `null` + gap `pnl.history_unavailable`，历史补不出来不编数。
 
@@ -1566,7 +1567,7 @@ UNIQUE(account_id, code)
 id              bigint PK
 account_id      uuid
 trade_date      date
-type            text        -- buy/sell/fee/roll/deposit/withdraw/contest_entry/contest_prize/contest_refund/capital_in/capital_out/liquidate
+type            text        -- buy/sell/fee/roll/deposit/withdraw/contest_entry/contest_prize/contest_refund/capital_in/capital_out/liquidate/writeoff（运维清零，item 385）
 delta_cash      Decimal(18,2) -- 有正负
 delta_qty       int
 balance_after   Decimal(18,2)

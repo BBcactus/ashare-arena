@@ -88,15 +88,22 @@ class FakeProfiles:
 
 
 def _account(
-    *, cash: str = "96000.00", start: str | None = "100000.00", account_id: int = 1
+    *,
+    cash: str = "96000.00",
+    start: str | None = "100000.00",
+    account_id: int = 1,
+    baseline_day: date | None = None,
+    archived: bool = False,
 ) -> Account:
     return Account(
         id=account_id,
         principal_id=1,
+        name=f"账户{account_id}",
         initial_capital=Decimal("100000.00"),
         cash=Decimal(cash),
         day_start_equity=Decimal(start) if start else None,
-        day_start_date=TODAY if start else None,
+        day_start_date=(baseline_day or TODAY) if start else None,
+        archived_at=datetime(2026, 11, 19, 9, 0, tzinfo=CN_TZ) if archived else None,
     )
 
 
@@ -131,10 +138,13 @@ async def test_trip_sets_breaker_and_emits_p0_event():
     assert len(repo.events) == 1
     event = repo.events[0]
     assert event.type == EVENT_DAILY_LOSS
-    assert event.dedupe_key == f"dailyloss:7:{TODAY.isoformat()}"
+    # item 385：按账户去重，一个 agent 的第二个账户不会被吞掉事件
+    assert event.dedupe_key == f"dailyloss:1:{TODAY.isoformat()}"
     assert event.origin == "rule"
     assert event.payload["loss_pct"] == "0.040000"
     assert event.payload["agent_id"] == 7
+    assert event.payload["account_id"] == 1
+    assert event.payload["account_name"] == "账户1"
 
 
 @pytest.mark.asyncio
@@ -192,6 +202,32 @@ async def test_trip_skips_when_below_limit_or_no_baseline_or_unpriced():
             repo,
             account=unpriced,
             snapshot=snapshot,
+            limits=MandateLimits(),
+            today=TODAY,
+            now=NOW,
+        )
+        is None
+    )
+    # 日初不是今天：昨天/更早的基准不能拿来算今天的亏损（item 385）
+    stale = _account(baseline_day=date(2026, 11, 19))
+    assert (
+        await trip_daily_loss(
+            repo,
+            account=stale,
+            snapshot=equity_snapshot(stale.cash, []),
+            limits=MandateLimits(),
+            today=TODAY,
+            now=NOW,
+        )
+        is None
+    )
+    # 权益 <= 0：账户被清零/刚建户，不是「亏 100%」，不置位
+    zero = _account(cash="0.00")
+    assert (
+        await trip_daily_loss(
+            repo,
+            account=zero,
+            snapshot=equity_snapshot(zero.cash, []),
             limits=MandateLimits(),
             today=TODAY,
             now=NOW,
@@ -266,3 +302,44 @@ async def test_scan_reports_gaps_instead_of_guessing():
     assert any("无基准权益" in g for g in gaps)
     # 无基准 / 无价的账户在取档案之前就退出了，不该再报 agent 缺失（少一条噪音）
     assert not any("agent.missing" in g for g in gaps)
+
+
+@pytest.mark.asyncio
+async def test_scan_skips_archived_account_even_with_stale_baseline():
+    """item 385 复现：12-01 归档清零的账户还挂着 11-30 的日初 99000。
+
+    归属 agent 的 active binding 已随归档解除，巡检会按 principal 回退算出
+    「0 权益 vs 99000 = 亏 100%」并每天 09:31 置位一次。归档账户不该再被评估。
+    """
+    repo = FakeRepo()
+    repo.accounts = [
+        _account(
+            cash="0.00",
+            start="99000.00",
+            account_id=17,
+            baseline_day=date(2026, 11, 19),
+            archived=True,
+        )
+    ]
+    report = await scan_daily_loss(repo, None, default_limits=MandateLimits(), now=NOW)
+
+    assert report["tripped"] == 0
+    assert report["archived"] == 1
+    assert repo.breakers == {} and repo.events == []
+    assert any("已归档账户" in g for g in report["gaps"])
+
+
+@pytest.mark.asyncio
+async def test_scan_skips_stale_baseline_and_zero_equity():
+    """未归档账户的两条边界：日初过期 → 无基准；日初是今天但权益 0 → 无法计算。"""
+    repo = FakeRepo()
+    repo.accounts = [
+        _account(cash="0.00", start="99000.00", account_id=2, baseline_day=date(2026, 11, 19)),
+        _account(cash="0.00", start="99000.00", account_id=3),
+    ]
+    report = await scan_daily_loss(repo, None, default_limits=MandateLimits(), now=NOW)
+
+    assert report["tripped"] == 0
+    assert repo.breakers == {}
+    assert "account:2.baseline.stale" in report["gaps"]
+    assert "account:3.equity.not_positive" in report["gaps"]

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -22,6 +22,7 @@ from app.shared.kernel.errors import DataUnavailable, NotFound
 from app.shared.kernel.time import CN_TZ
 from app.trading.api import binding_routes
 from app.trading.api.binding_routes import my_account_detail
+from app.trading.domain.breaker import Breaker
 from app.trading.domain.models import Account, AccountBinding, Position, QuoteView
 
 # --------------------------------------------------------------------------- 假件
@@ -39,9 +40,14 @@ class FakeRepo:
         # D2：playbook_id → key；agent_id → 主打法 key（缺省 = 没配 / 已删）
         self.playbook_keys: dict[int, str] = {}
         self.agent_playbooks: dict[int, str] = {}
+        # item 385：详情/列表会带当日生效的日亏损熔断（缺省 = 没有熔断）
+        self.breakers: dict[tuple[int, date], Breaker] = {}
 
     async def get_account(self, account_id: int, *, for_update: bool = False):
         return self.accounts.get(account_id)
+
+    async def get_breaker(self, account_id: int, day, *, kind=None):
+        return self.breakers.get((account_id, day))
 
     async def list_positions(self, account_id: int) -> list[Position]:
         return self.positions.get(account_id, [])

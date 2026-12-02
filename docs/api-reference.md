@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-11-30
+updated: 2026-12-02
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
@@ -175,8 +175,9 @@ code_anchor: [backend/app]
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/my/overview` | 「我的」页汇总：`agents{total,bound,unbound}`、`accounts{total,active,archived,unbound}`、`cash`、`market_value`、`equity`、`initial_capital`、`total_pnl`、`total_pnl_pct`（**百分数值**，5.0 = 5%）、`today_pnl`（基准权益不齐时 null）、`evidence`、`gaps` |
-| GET | `/my/accounts?include_archived=` | 我的账户（含名下 agent 的账户），每项带 `bound_agent_ids` / `bound_agent_id`，以及生效打法 `playbook_id` / `playbook_key` / `playbook_source`（`account`=账户自设、`agent_fallback`=跟随 agent 主打法、账户与 agent 都没有时 `null`；账户打法被删时 `playbook_key=null` 且 `playbook_source` 仍为 `account`）；列表本身只读，**开户/分配/转出/改规则走同前缀的 POST 与 `PATCH .../rules`，绑定走 `/my/agents/{id}/accounts`**——全是用户自助，不需要管理员 |
-| GET | `/my/accounts/{account_id}` | 账户详情：`market_value`/`equity`/`total_pnl` + `activity{orders,trades,ledger,positions,total}` + `position_count` + `gaps`（持仓无行情时 `{code}:quote.missing`）+ 生效打法 `playbook_id`/`playbook_key`/`playbook_source`（口径同列表）；已归档账户照常返回；不属于本人或不存在一律 404 `account.not_found` |
+| GET | `/my/accounts?include_archived=` | 我的账户（含名下 agent 的账户），每项带 `bound_agent_ids` / `bound_agent_id`、当日**账户级**熔断 `breaker`（无生效熔断为 `null`，有则含 `id/kind/loss_pct/limit_pct/equity/day_start_equity/triggered_at`），以及生效打法 `playbook_id` / `playbook_key` / `playbook_source`（`account`=账户自设、`agent_fallback`=跟随 agent 主打法、账户与 agent 都没有时 `null`；账户打法被删时 `playbook_key=null` 且 `playbook_source` 仍为 `account`）；列表本身只读，**开户/分配/转出/改规则走同前缀的 POST 与 `PATCH .../rules`，绑定走 `/my/agents/{id}/accounts`**——全是用户自助，不需要管理员 |
+| GET | `/my/accounts/{account_id}` | 账户详情：`market_value`/`equity`/`total_pnl` + 当日账户级熔断 `breaker`（口径同列表） + `activity{orders,trades,ledger,positions,total}` + `position_count` + `gaps`（持仓无行情时 `{code}:quote.missing`）+ 生效打法 `playbook_id`/`playbook_key`/`playbook_source`（口径同列表）；已归档账户照常返回；不属于本人或不存在一律 404 `account.not_found` |
+| POST | `/my/accounts/{account_id}/breaker/clear` | **item 385 用户自助解除日亏损熔断**：body `{note?}`（≤200 字）。只解**自己账户**（他人或不存在 → 404 `account.not_found`），只解**当日生效**的熔断（无生效熔断 → 409 `risk.breaker.not_active`）。返回 `breaker` 字段 + `account_id/account_name/gate_open:true`，审计 `risk.breaker.clear`（`cleared_by=user:<name>`，不删行）。解除只解熔断闸门：当日亏损 mandate 独立判定，权益仍在阈值下方时开新仓仍被 `risk.mandate.daily_loss` 拒 |
 | PATCH | `/my/accounts/{account_id}/rules` | 账户所有者局部修改执行边界：`max_position_pct/max_gross_pct/max_daily_loss_pct/max_trades_per_day/allowed_playbooks/allowed_boards`；未传字段保持现状。`allowed_boards` 为 `main/gem/star/bse` 数组，`[]` 禁止所有板块买入，卖出不受影响；未知板块拒绝。保存返回账户与 `rules`，记录 before/after 审计；归档账户与比赛账户在用户通道只读 |
 | PUT | `/my/accounts/{account_id}/playbook` | 账户所有者设置/清除账户主打法（D2）：body `{playbook_id}` 或 `{clear:true}` 二选一。打法必须在该账户 `allowed_playbooks` 白名单内（空=不限）→ 否则 403 `risk.mandate.playbook`；未知打法 422 `playbook.not_found`；归档 409 `account.archived`。**owner 可为未绑定账户设置**。返回账户 + `playbook_id/playbook_key/playbook_source`（`account`/`agent_fallback`；清空后连 agent 也没主打法时为 `null`）+ `changed`，记 `account.playbook.bind` 审计 |
 | POST | `/my/accounts/{account_id}/archive` | **item 380 用户自助归档**：可用现金全额退回本金池（`refund` 流水 + `capital_out` 账），撤销该账户全部 agent 绑定，账户退出下单解析与汇总。返回账户字段 + `capital_returned`（本次退回金额，重复归档为 `"0"`）。**有持仓或未成交委托 → 409 `account.has_open_exposure`**（detail `{positions, open_orders}`，要求先平仓/撤单）；**比赛账户 → 409 `account.contest_locked`**（detail `contest_id`，赛后由系统归档）；不属于本人 → 404 `account.not_found`。记 `account.archive` 审计 |
@@ -515,7 +516,7 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | `risk.mandate.position` / `.gross` / `.daily_loss` / `.trades` | platform | 超出 agent 的 mandate |
 | `risk.mandate.board` | platform | 买入的板块（`board_of(code)`）不在账户 `rules.allowed_boards` 内；`detail` 给 `board`（key）、`board_label`（中文）、`allowed_boards`。只拦 BUY，卖出/平仓/撤单永远放行 |
 | `risk.mandate.playbook` / `.forbidden` | platform | 账户打法白名单不放行该单打法，或打法在账户禁买名单里；`detail` 给 `playbook` / 允许或禁用列表 |
-| `risk.breaker.daily_loss` | platform | 当日已熔断，只许平仓（`POST /risk/breakers/{id}/clear` 人工解除） |
+| `risk.breaker.daily_loss` | platform | **该账户**当日已熔断，只许平仓；`detail` 带 `account_id/account_name/resume`。账户所有者自助解除 `POST /my/accounts/{account_id}/breaker/clear`（item 385），owner 也可走 `POST /risk/breakers/{id}/clear` |
 | `risk.breaker.anomaly_pause` | platform | 当日已异常暂停（单笔 > 20 万 / 每小时 ≥ 20 笔 / 当日 ≥ 100 笔），只许平仓，人工解除同一入口 |
 | `risk.held_session_forbidden` | platform | 平台自动唤醒（`X-Arena-Session` 的 access=held）在非交易时段下单（`detail.phase` 给当时时段） |
 | `risk.held_auction_forbidden` | platform | held 会话在集合竞价（09:15–09:25 / 14:57–15:00）下单——价格未定，不自主 |

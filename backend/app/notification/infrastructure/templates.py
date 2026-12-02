@@ -43,6 +43,15 @@ _RISK_RULES: dict[str, str] = {
     "risk.anomaly_pause": "异常下单暂停",
 }
 
+# 模板兜底处置文案：事件 payload 没带 `hint` 时也要让 owner 知道下一步做什么。
+# 日亏损熔断必须给自助解除入口（item 385），否则横幅只说「需人工解除」却没有去处。
+_RISK_HINTS: dict[str, str] = {
+    "risk.daily_loss_limit": (
+        "该账户当日只能平仓；在「我的 · 账户」页可自助解除熔断"
+        "（权益仍低于阈值时，开仓仍会被当日亏损 mandate 拦下）"
+    ),
+}
+
 _MISSING = "暂无"
 
 
@@ -67,6 +76,40 @@ def _pct(value: Any) -> str:
     return f"{sign}{pct:.2f}%"
 
 
+def _loss_pct(value: Any) -> str:
+    """亏损比例一律带负号：`0.2` → `-20.00%`。
+
+    不能复用 `_pct`：它给正数补 `+`，而 `loss_pct` 的语义是「亏了多少」，正数
+    乘出来就是 `+100.00%`，读起来像赚了一倍（item 385 的文案误报）。
+    """
+    try:
+        pct = Decimal(str(value)) * 100
+    except (ArithmeticError, TypeError, ValueError):
+        return _text(value)
+    return f"-{abs(pct):.2f}%"
+
+
+def _limit_pct(value: Any) -> str:
+    """阈值是中性的线，不带符号：`0.2` → `20.00%`。"""
+    try:
+        pct = Decimal(str(value)) * 100
+    except (ArithmeticError, TypeError, ValueError):
+        return _text(value)
+    return f"{pct:.2f}%"
+
+
+def _account_label(payload: dict[str, Any]) -> str:
+    """账户标签：名称 + id 前 8 位。熔断/风控按账户说清楚，别让 owner 以为是整只 agent。"""
+    name = payload.get("account_name")
+    account_id = payload.get("account_id")
+    short = f"{str(account_id)[:8]}…" if account_id else ""
+    if name and short:
+        return f"{name}（{short}）"
+    if name:
+        return str(name)
+    return f"账户 {short}" if short else ""
+
+
 def _agent_name(payload: dict[str, Any]) -> str:
     name = payload.get("agent_name")
     if name:
@@ -86,12 +129,16 @@ def _event_code(payload: dict[str, Any]) -> str:
 def _risk_alert(payload: dict[str, Any]) -> tuple[str, str]:
     event_type = str(payload.get("event_type") or "")
     rule = str(payload.get("rule") or _RISK_RULES.get(event_type, "风控规则"))
-    title = f"[风控] {_agent_name(payload)} 触发 {rule}（{_event_code(payload)}）"
+    account = _account_label(payload)
+    # 主体是账户的事件（日亏损熔断）把账户写进标题：只印 agent 名会读成「整个 agent 被熔断」
+    subject = f"{_agent_name(payload)} · {account}" if account else _agent_name(payload)
+    title = f"[风控] {subject} 触发 {rule}（{_event_code(payload)}）"
 
     lines: list[str] = []
     if payload.get("loss_pct") is not None:
         lines.append(
-            f"触发值：当日亏损 {_pct(payload['loss_pct'])}，阈值 {_pct(payload.get('limit_pct'))}"
+            f"触发值：当日亏损 {_loss_pct(payload['loss_pct'])}，"
+            f"阈值 {_limit_pct(payload.get('limit_pct'))}"
         )
     elif payload.get("count") is not None:
         lines.append(
@@ -107,7 +154,9 @@ def _risk_alert(payload: dict[str, Any]) -> tuple[str, str]:
             f"影响：账户权益 {_text(payload.get('equity'))}"
             f"（日初 {_text(payload.get('day_start_equity'))}）"
         )
-    lines.append(f"处置：{payload.get('hint') or '按 mandate 处理；止损止盈是提醒，不会自动砍仓'}")
+    # 日亏损熔断是账户级的可自助处置：解除入口写进正文，不依赖 payload 是否带 hint
+    default_hint = _RISK_HINTS.get(event_type, "按 mandate 处理；止损止盈是提醒，不会自动砍仓")
+    lines.append(f"处置：{payload.get('hint') or default_hint}")
     return title, "\n".join(lines)
 
 

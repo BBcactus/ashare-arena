@@ -7,8 +7,15 @@
 2. **盘中巡检**（`PulseEngine` 每轮调用 `scan_daily_loss`）：账户没下单也会按行情重估权益，
    亏到线就置位并 P0 唤醒 agent（否则 agent 只能靠自己察觉）。
 
-置位是幂等的（账户 × 交易日 × 种类唯一），事件 dedupe `dailyloss:{agent}:{day}`——
-一天只吵一次。解除只能人工（`clear_breaker`），跨日自动失效（`Breaker.is_active`）。
+置位是幂等的（账户 × 交易日 × 种类唯一），事件 dedupe `dailyloss:{account}:{day}`——
+同一账户一天只吵一次。**熔断从判定到通知都是账户级**：一个账户出事不连坐 agent 的
+其它账户（item 385 前的 dedupe 用 agent 键，第二个账户会被静默吞掉，且通知只印 agent 名）。
+解除只能人工（`clear_breaker`），跨日自动失效（`Breaker.is_active`）。
+
+巡检/下单都会先确认「基准是今天的」「权益为正」，否则不判亏损：
+- 已归档账户不再参与巡检（归档时余额可能已被清零，旧基准会把 0 权益算成 -100%）；
+- `day_start_date != today` 视为没有当日基准（09:20 未跑 / 写基准失败）；
+- `equity <= 0` 不是「亏了 100%」，是「无法计算」——记 gap，不置位。
 """
 from __future__ import annotations
 
@@ -31,7 +38,15 @@ from app.trading.domain.ports import AgentProfilePort, TradingRepository
 EVENT_DAILY_LOSS = "risk.daily_loss_limit"
 
 
-def daily_loss_event(breaker: Breaker, *, as_of: datetime) -> NewEvent:
+def daily_loss_event(
+    breaker: Breaker, *, as_of: datetime, account_name: str | None = None
+) -> NewEvent:
+    """P0 事件：主体仍是 agent（可见性/唤醒按 agent 投递，`events/domain/visibility.py`
+    会把 `subject_type="agent"` 的他人事件隐藏掉），但载荷与文案按**账户**说清楚。
+
+    `account_id` 一直是载荷字段；item 385 起补 `account_name`，并把 dedupe 从 agent
+    改为账户——否则同一 agent 的第二个账户熔断会被当成重复事件吞掉。
+    """
     return NewEvent(
         type=EVENT_DAILY_LOSS,
         subject_type="agent",
@@ -40,14 +55,18 @@ def daily_loss_event(breaker: Breaker, *, as_of: datetime) -> NewEvent:
             "agent_id": breaker.agent_id,
             "principal_id": breaker.principal_id,
             "account_id": breaker.account_id,
+            "account_name": account_name,
             "day": breaker.day.isoformat(),
             "loss_pct": str(breaker.loss_pct),
             "limit_pct": str(breaker.limit_pct),
             "equity": str(breaker.equity),
             "day_start_equity": str(breaker.day_start_equity),
-            "hint": "当日已熔断：只能平仓，不能开新仓；需人工解除",
+            "hint": (
+                "该账户当日已熔断：只能平仓，不能开新仓；在「我的·账户」页可自助解除"
+                "（权益仍低于阈值时，开仓仍会被当日亏损 mandate 拦下）"
+            ),
         },
-        dedupe_key=f"dailyloss:{breaker.agent_key}:{breaker.day.isoformat()}",
+        dedupe_key=f"dailyloss:{breaker.account_id}:{breaker.day.isoformat()}",
         origin="rule",
         as_of=as_of,
     )
@@ -64,9 +83,15 @@ async def trip_daily_loss(
     agent_id: UUID | None = None,
     note: str = "",
 ) -> Breaker | None:
-    """亏到线就置位并投 P0 事件；没到线返回 `None`，已置位返回既有记录（不重复投）。"""
+    """亏到线就置位并投 P0 事件；没到线返回 `None`，已置位返回既有记录（不重复投）。
+
+    三道「无法计算」短路，任何一条都不置位：没有**当日**基准（含基准过期）、估值不可信、
+    权益非正（零权益被当成 -100% 亏损是 item 385 的另一条误判成因）。
+    """
     start = account.day_start_equity
-    if start is None or start <= 0 or not snapshot.priced:
+    if start is None or start <= 0 or account.day_start_date != today:
+        return None
+    if not snapshot.priced or snapshot.equity <= 0:
         return None
     if (start - snapshot.equity) / start < limits.max_daily_loss_pct:
         return None
@@ -89,7 +114,7 @@ async def trip_daily_loss(
         note=note,
     )
     saved = await repo.add_breaker(breaker)
-    await repo.emit(daily_loss_event(saved, as_of=now))
+    await repo.emit(daily_loss_event(saved, as_of=now, account_name=account.name))
     return saved
 
 
@@ -113,6 +138,10 @@ async def scan_daily_loss(
     """巡检所有账户：重估权益 → 亏到线就置位（P0 事件一天只投一次）。
 
     阈值取该 agent 的 mandate；查不到 agent（孤儿账户）用平台默认阈值并记 gap。
+
+    巡检的账户范围（item 385）：**已归档账户不参与**。归档时余额可能已被清零，而旧基准
+    还停在归档前（09:20 对 `equity<=0` 只记 gap 不写新基准），照旧计算就是「0 权益 vs
+    99000 基准 = 亏 100%」，每天开盘都被误熔断一次。基准不是今天的账户同样跳过。
     """
     at = now or now_cn()
     today = trade_date_of(at)
@@ -120,15 +149,27 @@ async def scan_daily_loss(
     already = 0
     gaps: list[str] = []
     skipped: list[int] = []
+    archived = 0
 
     for account in await repo.list_accounts():
+        if account.archived:
+            archived += 1
+            continue
         if account.day_start_equity is None or account.day_start_equity <= 0:
             skipped.append(account.id)
+            continue
+        if account.day_start_date != today:
+            # 基准过期 ≠ 当日亏损：09:20 没跑成 / 账户当天才有钱，先记 gap 等基准刷新
+            gaps.append(f"account:{account.id}.baseline.stale")
             continue
         positions = await repo.list_positions(account.id)
         snapshot = equity_snapshot(account.cash, positions)
         if not snapshot.priced:
             gaps.append(f"account:{account.id}.quote.missing")
+            continue
+        if snapshot.equity <= 0:
+            # 零权益是「无法计算」，不是亏 100%（清零/刚建户/资金刚划走）
+            gaps.append(f"account:{account.id}.equity.not_positive")
             continue
 
         # 阈值按 agent：账户上有绑定就逐个用各自 mandate；孤儿账户退回 principal 口径
@@ -197,6 +238,8 @@ async def scan_daily_loss(
                 }
             )
 
+    if archived:
+        gaps.append(f"{archived} 个已归档账户未参与巡检")
     if skipped:
         gaps.append(f"{len(skipped)} 个账户当日无基准权益（未到 09:20 或从未买入）")
 
@@ -204,6 +247,7 @@ async def scan_daily_loss(
         "date": today.isoformat(),
         "tripped": len(tripped),
         "already": already,
+        "archived": archived,
         "items": tripped,
         "gaps": gaps,
     }
