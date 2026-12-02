@@ -312,7 +312,7 @@ class SyncMinuteBars:
         return ToolResult(
             fact=fact,
             gap=gap,
-            evidence=f"东财 kline/get klt=5；source={current_source() or 'eastmoney'}",
+            evidence=f"分时 5 分钟线；source={current_source() or 'unknown'}",
             as_of=ingested_at,
         )
 
@@ -463,8 +463,8 @@ class SyncOverseasKline:
         return ok(
             {"written": written, "gaps": gaps},
             evidence=(
-                "东财 push2his kline/get（外盘 secid），涨跌幅按 close 自算；"
-                f"source={current_source() or 'eastmoney'}"
+                "外盘指数日线（涨跌幅按 close 自算）；"
+                f"source={current_source() or 'unknown'}"
             ),
             as_of=ingested_at,
         )

@@ -11,6 +11,41 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：P5.5 批量按能力换 Routed 端口 + 无备源健康记账（2026-12-02）
+
+- 问题：`run_sync` 除 seal/index/kline 外仍把 `container.eastmoney` 直接塞给各同步用例，P2 的健康路由与 P4a/P4b 的等价源只服务交互读路径——批量 EOD 一断东财就整段失败，失败也不进健康表，路由器下次还会先挑东财（`design/marketdata-batch-path-reconcile.md` §5 P5.5）。
+- 修法（不新增能力类型/布尔开关，开关仍是 `SOURCE_ROUTING_MODE` + `SOURCE_ROUTED_CAPABILITIES`）：
+  1. `infrastructure/routed_ports.py` 新增 `RoutedMinutePort.get_minute_bars(code, *, klt=5, count=240)`→`MINUTE`、`RoutedOverseasPort.get_overseas_kline(secid, *, count=520)`→`OVERSEAS_KLINE`，补上批量路径缺的两个能力端口。
+  2. `infrastructure/container.py` 装配 `source_minute_port` / `source_overseas_port`：routed 用上面两个 Routed 端口，legacy 用 `self.primary`（与 `source_snapshot_port` 同口径）；`__init__` 先声明为 `None`，保持 `_FakeContainer` 类测试可用。
+  3. `application/sync_runner.py` 逐条换端口：pools/sprint/sector/sector-flow/members/seal → `source_snapshot_port`（分别落 `POOL_SNAPSHOT` / `SECTOR_LIST` / `SECTOR_FLOW` / `SECTOR_MEMBERS`），minute → `source_minute_port`（`MINUTE`），overseas → `source_overseas_port`（`OVERSEAS_KLINE`）。新增 `_batch_port(container, attr)`：routed 原样返回（路由器自己 `note_source` + 记健康），legacy 套 `SourceTaggedPort(primary_name)` 保持 P3 provenance，且不改 container 的公开端口身份（`test_container_exposes_unwrapped_source_ports` 仍绿）。
+  4. 无等价源的 lhb/margin/flows/themes/float-shares 继续直连东财，但包 `HealthTaggedPort("eastmoney", primary, capability, health)`（`infrastructure/provenance.py` 新增）：成功/`DataUnavailable` 写 `InMemorySourceHealthStore`，其它异常（参数错误等）不记；**不做 flush**，落库仍由 `main.py` 的 `source-health-flush` 每 `source_health_flush_seconds`（15s）批量完成，避免 3 秒轮询放大成写热点（§7 风险 5）。能力映射：flows→`STOCK_FLOW`、themes→`SECTOR_MEMBERS`、lhb→`LHB`、margin→`MARGIN`、float-shares→`SECURITY_MASTER`。
+  5. `core/config.py` 的 `SOURCE_ROUTED_CAPABILITIES` 默认串追加 `pool_snapshot,sector_list,sector_members,minute,overseas_kline`（7 → 12 条）。只在 `SOURCE_ROUTING_MODE=routed` 时生效；legacy 行为逐字节不变。
+  6. 顺手修 provenance 文案：`SyncPools` / `SyncSprintPool` / `SyncSectorDaily` / `SyncMinuteBars` / `SyncOverseasKline` 的 `evidence` 不再写死「东财 push2…」——换端口后备源出数时 `source=` 与文案会自相矛盾；缺省源也从 `eastmoney` 改为 `unknown`（不把没记到的源当成东财）。
+- 为什么 themes 记在 `SECTOR_MEMBERS` 而不是新造能力：`get_stock_themes` 在目录里本来就被东财声明为 `SECTOR_MEMBERS` 的方法，记同一能力才能让「东财题材接口刚被封」被交互读的路由器看到；新增能力会违反 D3。
+- 逐能力行数比对（真实上游，2026-12-01，脚本直连 adapter 各打一次；东财 vs 备源）：
+
+  | 能力 / 方法 | 东财 | 备源 | 差异说明 |
+  |---|---|---|---|
+  | `POOL_SNAPSHOT.get_zt_pool` | 65 | ths 64 | 同花顺少 1 只（口径/时点差） |
+  | `POOL_SNAPSHOT.get_zb_pool` | 38 | ths 37 | 同上 |
+  | `POOL_SNAPSHOT.get_dt_pool` | 16 | ths 16 | 一致 |
+  | `POOL_SNAPSHOT.get_sprint_pool` | 226 | ths 无（`SourceNotApplicable`） | 强势股池无等价源，断东财时该任务单独失败，不拼装 |
+  | `SECTOR_LIST.get_sector_flow` | 496 | sina 49 | 新浪只有行业板块、无概念/涨停家数/主力净流入，整组降级（少而真） |
+  | `SECTOR_FLOW.get_sector_flow_history` | 5 | 无 | 新浪只声明 `get_sector_flow`，没有历史方法；该能力实际仍单源 |
+  | `SECTOR_MEMBERS.get_sector_members(BK0475)` | 42 | ths 42 / sina `SourceNotApplicable` | 新浪用自家板块代码，东财 `BK*` 映射未覆盖；路由跳过新浪后由 ths 出数 |
+  | `MINUTE.get_minute_bars(600000,5,48)` | 48 | sina 48 | 精确等价 |
+  | `OVERSEAS_KLINE.get_overseas_kline(100.NDX,5)` | 5 | tencent 5 | 腾讯仅美/港 5 指数 |
+
+  结论：换端口前后的行数差**只来自目录里已声明的 partial 覆盖**（sina 板块 49 vs 496、ths 三池 ±1、sprint 无备源），不是新代码丢数；单源仍是一次调用只认一个源（D1）。
+- 验证（真实退出码）：
+  - `ruff check app/marketdata/application/sync_runner.py app/marketdata/infrastructure/{provenance,routed_ports,container}.py app/core/config.py tests/test_batch_routed_ports.py` → `All checks passed!`
+  - `mypy` 同 5 个源文件 → 137 errors；在 `HEAD` 的临时 worktree 跑同一命令同样 137 errors，**0 新错**（存量错误全部落在未改动的 `container.py:614-649` 等行）。
+  - `pytest tests/test_batch_routed_ports.py -q` → **9 passed**（新增：routed/legacy 端口选择、五点健康记账、不 flush、3 次失败冷却、断东财 minute→sina / overseas→腾讯 / 三池→ths 且 provenance 正确、lhb 失败落 gap）。
+  - `pytest tests/test_batch_routed_ports.py tests/test_sync_source_ports.py tests/test_seal_snapshot_slot.py tests/test_source_router.py tests/test_source_health.py tests/test_source_catalog.py tests/test_sync_usecases.py tests/test_daily_tables_sync.py tests/test_sync_stock_flows.py tests/test_sync_extras_dirty_codes.py tests/test_source_catalog_admin.py tests/test_provenance.py tests/test_marketdata_fallbacks.py tests/test_adapter_conformance.py -q` → **140 passed, 3 skipped**
+  - `python -m scripts.check_source_catalog` → `source catalog ok: 6 sources, 28 endpoints, 25 capabilities`，exit 0
+- 剩余风险：①`SECTOR_FLOW` 仍无历史备源（新浪只有当日 `get_sector_flow`），断东财时板块资金流历史照旧失败；②新浪板块成员用自编码，东财 `BK*` 需映射才能用（当前靠 ths 兜底）；③`SECTOR_LIST` 降级后只有 49 行、无概念板块，页面会明显变窄（接受「少而真」）；④`sprint` 无等价源，断东财时 `sprint` 任务单独失败并落 `market_data_gap`；⑤健康记账只覆盖批量路径的**直连**能力，`flows` 的 `kline_codes_on` 等仓储读不记源健康（它们不是上游请求）。
+
+
 ### ✅ 已落地：P5.6 日终新鲜度 fail 发汇总事件并定向通知 owner/管理员（2026-12-02）
 
 - 问题：16:30 的 `CheckDataFreshness` 只在 `alert_count>0` 时打 `logger.warning`，事件中枢和站内信都没接上——采集整段失败时页面停在旧日期，只有翻后台任务日志才看得见（`design/marketdata-batch-path-reconcile.md` §4 S6）。

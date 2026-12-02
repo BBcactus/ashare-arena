@@ -143,6 +143,9 @@ def test_container_exposes_unwrapped_source_ports() -> None:
             assert isinstance(container.kline_port, LockedFirstKline)
             assert not isinstance(container.source_kline_port, LockedFirstKline)
             assert container.source_snapshot_port is container.primary
+            # P5.5 批量专用端口：legacy 下同样是裸主源，由 sync_runner 交用例前补记源代理
+            assert container.source_minute_port is container.primary
+            assert container.source_overseas_port is container.primary
             assert container.source_emotion is not container.get_emotion
         finally:
             await container.stop()

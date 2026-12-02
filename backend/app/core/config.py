@@ -62,8 +62,12 @@ class Settings(BaseSettings):
     # 默认只放已验证的链路，避免一次全量切流量。`index_quote` 的备源腾讯是
     # partial（仅 6 个指数），换源后覆盖变小但不再是单点；`daily_kline` 的备源
     # 腾讯同样 partial（无成交额），东财不可用时才有意义（P5.4）。
+    # P5.5 批量路径：pool_snapshot(ths 三池无 sprint) / sector_list + sector_members
+    # (新浪板块仅行业、同花顺仅概念) / minute(新浪精确等价) / overseas_kline(腾讯
+    # 仅美港 5 指数) 都是 partial 备源——只在东财失败时整次调用降级，不跨源拼装。
     source_routed_capabilities: str = (
-        "quote,index_quote,kline_stock,kline_index,kline_index_all,daily_kline,sector_flow"
+        "quote,index_quote,kline_stock,kline_index,kline_index_all,daily_kline,"
+        "sector_flow,pool_snapshot,sector_list,sector_members,minute,overseas_kline"
     )
     # 探活（P2.2）：只探「目录声明 + DB 启用」的 (源, 能力) 组合
     source_probe_enabled: bool = True
