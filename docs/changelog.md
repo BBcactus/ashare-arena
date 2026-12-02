@@ -11,6 +11,28 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：P2 源级健康持久化 + 能力级路由（item 394，2026-12-02 报）
+
+- 问题：P1 把「哪个源能做哪条能力」搬进了目录，但**源是死是活没人记**。`marketdata_fallback_sources` 是一条写死的降级链：东财挂了切腾讯，东财恢复了也不会切回来（要么一直用备源，要么重启）；健康态只活在一次探活的返回值里，进程重启就清零；管理后台看不到「这条能力现在实际会打到哪个源」。路由器要做的判断（谁健康、谁冷却、该不该回切）没有任何持久化的事实可依赖。
+- 修法（按 `design/marketdata-multisource-architecture.md` §5 的 P2.1–P2.5）：
+  1. **健康表**：迁移 `20261260_market_source_health` 建 `market_source_health`（`(source, capability)` 复合主键，外键 → `market_source_capability` CASCADE；`status` 五态 CHECK `ok/degraded/cooling/unknown/disabled`；连续失败/连续成功/EWMA 延迟/冷却截止/`switches_24h`/`detail`；部分索引 `ix_msh_status(status, cooldown_until)`）。只建表、不写数据、不导入 app 代码。
+  2. **状态机（domain 纯内存）**：`marketdata/domain/source_health.py` 的 `InMemorySourceHealthStore` 是唯一写入口。`record_failure` 按连续失败计数 → `degraded` → 达 `SOURCE_FAILURE_THRESHOLD` 进 `cooling` 并置 `cooldown_until`；`record_success` 要连续 `SOURCE_RECOVER_SUCCESSES` 次才回 `ok`（单次成功不翻状态，防抖动）；`rate_limited` 只降 `degraded` 不直接冷却；`effective_status` 把「冷却到期」「TTL 过期」折算成路由可见状态（到期转 `unknown` 半开）。只有**状态迁移**和定期 flush 才落库，正常请求不写 DB。
+  3. **探活按能力**：`marketdata/infrastructure/probe.py` 的 `MarketSourceProber` 把 P1 探活里按端点写的方法体拆成 25 个 `_probe_<capability>`，`marketdata/application/source_health.py` 的 `ProbeSourceHealth` 只探「DB 启用且目录声明」的 `(source, capability)`，按 `probe_tier` 分频（critical 每 tick / standard 每 5 tick / slow 每 15 tick），并发受 `SOURCE_PROBE_CONCURRENCY` 限制；调度任务 `source-health`（`SOURCE_PROBE_INTERVAL_SECONDS`）+ `source-health-flush`（`SOURCE_HEALTH_FLUSH_SECONDS`）在 `main.py` 接线。冷却中的源仍被探活（half-open），这是它唯一能恢复的路径。
+  4. **路由器**：`marketdata/application/source_router.py` 的 `RouteSelector` 按 `(status_rank, priority, latency_ewma, -last_ok_at)` 排候选（`ok` < `unknown` < `degraded`，冷却/禁用直接排除），5 秒缓存；`SourceRouter.call(capability, method, ...)` 逐源 `source_scope` 调用，**只对 `DataUnavailable` 换源**，`SourceNotApplicable`（源不覆盖该标的）跳过且不记失败，全失败抛 `AllSourcesUnavailable`（带每个源的失败原因）。回切滞回：`SOURCE_MIN_DWELL_SECONDS` 内不切回，且要求候选源 priority 优于当前粘滞源。`Routed*Port`（quote/kline/snapshot/sector_flow/auction/daily_snapshot）把能力名钉死到方法上。
+  5. **资讯是 fanout 不是 failover**：`CollectNews` 并发拉所有源再合并，一个源冷却不能让它少一条主源。`RoutedNewsSource` 给每个源套一层健康代理——冷却中抛 `SourceNotApplicable`（`CollectNews._fetch` 记 gap 不崩），成功/失败回写健康。
+  6. **开关与默认值**：`SOURCE_ROUTING_MODE` 默认 **`legacy`**——合并后线上路由与 P1 逐字节一致（`FallbackQuotePort` / `FallbackKlinePort` 装配不变），要显式设 `routed` 才启用能力路由；`SOURCE_ROUTED_CAPABILITIES` 默认只放行 `quote,kline_stock,kline_index,kline_index_all,sector_flow` 五条已充分验证的链路。这样 P2 可以先合、先看健康数据、再逐步放量，而不是一合并就改变线上行为。
+  7. **事件与管理端**：健康迁移发 `system.source_degraded` / `system.source_recovered`（`origin=scheduler`、`subject_type=datasource`、按 `source:capability:trade_date` 去重）；`GET /admin/datasources` 每项新增 `source_health`，`GET /admin/datasources/sources` 每能力带健康快照。
+- 为什么健康是「内存权威 + 定期落库」而不是每次请求写库：一次 `get_quote` 写一行健康，行情高峰就是几百 QPS 的 upsert 打在同一行上，锁竞争比数据源本身还慢。内存里算，15 秒 flush 一次，进程崩了最多丢 15 秒健康数据——源的真实状态下一轮探活就回来了，不需要精确到毫秒。
+- 为什么 `deep`/`index_quote` 不在默认放行列表：腾讯没有 `get_index_quotes`（P3 补），五档只有腾讯一家有备源，放行等于「路由到唯一源」，没有收益只有风险。
+- 验证（真实退出码）：
+  - `ruff check app tests scripts` → All checks passed。
+  - `mypy app` → **511 errors，与 `HEAD` 导出快照（`git archive HEAD` → `C:/Users/Administrator/tmp_p2_head`）逐条 diff 完全一致**（新增代码 0 error；存量条目仅因新增代码行号平移）。
+  - `pytest tests -q` → **4393 passed, 9 skipped, 0 failed, 1 error**（合并 `develop` 的去脆化提交 `dcf4900a` 之后）。唯一的 error 是 `test_contest_entry_fee_pool::test_settle_releases_account_of_withdrawn_entry` 在共享开发库上的顺序性 flake——单独跑 `pytest tests/test_contest_entry_fee_pool.py -q` → 10 passed，与 `HEAD` 快照同源（`HEAD` 全量：4365 passed / 6 failed / 1 error），非本片引入。
+  - `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。
+  - `PYTHONPATH=. python scripts/check_source_catalog.py` → `source catalog ok: 6 sources, 28 endpoints, 25 capabilities`。
+  - `alembic current` == `alembic heads` == `20261260_market_source_health`（单头）。
+- 剩余风险：①`SOURCE_ROUTING_MODE` 默认 `legacy`，能力路由的收益要等显式切 `routed` 才生效——P3 放量前需要在演练环境跑一轮「关东财 QUOTE → 60s 内 cooling → 走腾讯」的验收；②`index_quote` 仍是旁路（`IndexQuoteCache` 直连东财），P3 补腾讯 `get_index_quotes` 后一并接入；③健康表在请求路径上的写放大只做了「迁移才写 + 15s flush」，1000 次 `get_quote` 的写次数属估算（≤2 次迁移写 + 1 次 flush），未做压测；④P1 遗留的两条契约门禁（`test_migrations::test_single_head`、`test_schema::test_all_tables_registered`）在本片一并补上 `market_source*` 三张表与 20261259/20261260 两个 revision。
+
 ### ✅ 已落地：两个共享真库数据断言去脆化（2026-12-02 报）
 
 - 问题：`test_pagination_envelope.py::test_lhb_seats_and_profiles_return_all` 写死 `lhb_seat_stats` 184 行，item 390 重新导出后是 183（seed `lhb_seat_stats: 183`），真库一换快照就红；`test_query_param_contract.py::test_ratio_fields_stay_within_unit_range` 用 `abs(ratio) <= 1` 当单位判据，盘中走东财实时源时撞上 `688845 N…`（科创板上市首日无涨跌幅限制，+285.04% → ratio 2.8504）——这不是库里的脏数据（`kline_daily` 最新日越界行 0），是合法行情。

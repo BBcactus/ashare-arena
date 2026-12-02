@@ -20,10 +20,11 @@ from app.marketdata.domain.source_catalog import (
     BuiltinSourceCatalog,
     SourceCatalogPort,
 )
+from app.marketdata.domain.source_health import SourceHealth, SourceHealthStorePort
 from app.shared.audit.records import AuditRecord
 from app.shared.kernel.data_capability import DataCapability
 from app.shared.kernel.errors import Conflict, InvalidArgument
-from app.shared.kernel.time import now_cn
+from app.shared.kernel.time import now_cn, to_beijing_iso
 from app.system.application.config import ConfigRepositoryPort, SetConfig
 from app.system.domain.config import SCOPE_GLOBAL, infer_value_type, values_equal
 from app.system.domain.datasource import (
@@ -229,6 +230,31 @@ def validate_degradation(
     return chain
 
 
+def _source_health_item(
+    spec: EndpointSpec, source_health: dict[tuple[str, DataCapability], SourceHealth] | None
+) -> dict[str, Any] | None:
+    """端点主源的源级健康（P2.5）；能力级路由看 `source_health`，进冷却期就是漂移中。"""
+    if source_health is None or spec.capability is None:
+        return None
+    row = source_health.get((spec.source, spec.capability))
+    if row is None:
+        return None
+    return {
+        "source": row.source,
+        "capability": row.capability.value,
+        "status": row.status,
+        "consecutive_failures": row.consecutive_failures,
+        "consecutive_successes": row.consecutive_successes,
+        "latency_ms_ewma": row.latency_ms_ewma,
+        "last_ok_at": to_beijing_iso(row.last_ok_at) if row.last_ok_at else None,
+        "last_error_kind": row.last_error_kind,
+        "cooldown_until": (
+            to_beijing_iso(row.cooldown_until) if row.cooldown_until else None
+        ),
+        "switches_24h": row.switches_24h,
+    }
+
+
 def build_item(
     spec: EndpointSpec,
     *,
@@ -236,6 +262,7 @@ def build_item(
     health: dict[str, dict[str, Any]],
     scheduler_up: bool,
     options: list[str] | None = None,
+    source_health: dict[tuple[str, DataCapability], SourceHealth] | None = None,
 ) -> dict[str, Any]:
     effective = merge_params(spec, overrides)
     defaults = spec.defaults()
@@ -267,6 +294,7 @@ def build_item(
         "extra_capabilities": [cap.value for cap in spec.extra_capabilities],
         "routing": list(options or ()),
         "health": _latest_health(spec, health, scheduler_up=scheduler_up),
+        "source_health": _source_health_item(spec, source_health),
     }
 
 
@@ -277,15 +305,22 @@ class ListDatasources:
         *,
         scheduler: SchedulerPort | None = None,
         catalog: SourceCatalogPort | None = None,
+        source_health: SourceHealthStorePort | None = None,
     ) -> None:
         self._repo = repo
         self._scheduler = scheduler
         self._catalog = catalog or BuiltinSourceCatalog()
+        self._source_health = source_health
 
     async def execute(self) -> dict[str, Any]:
         entries = await self._repo.list_entries(CONFIG_GROUP)
         overrides = overrides_from_entries(entries)
         health = self._scheduler.health() if self._scheduler is not None else {}
+        snapshot = (
+            {(row.source, row.capability): row for row in self._source_health.snapshot()}
+            if self._source_health is not None
+            else None
+        )
         options = {
             spec.id: await degradation_options(spec, self._catalog) for spec in ENDPOINTS
         }
@@ -296,6 +331,7 @@ class ListDatasources:
                 health=health,
                 scheduler_up=self._scheduler is not None,
                 options=options[spec.id],
+                source_health=snapshot,
             )
             for spec in ENDPOINTS
         ]

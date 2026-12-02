@@ -111,14 +111,18 @@ Agent 用 `wake_schedule` 声明带 `event_type` 和 `due_at` 的议程，`agend
 | `schedule.reflect` | 复盘 | P1 | 盘后复盘，15:10 | `schedule.reflect:{agent}:{minute}` |
 | `schedule.research` | 研究 | P2 | 研判，20:00 | `schedule.research:{agent}:{minute}` |
 
-### system（2 类）
+### system（4 类）
 
 | type | 中文名 | 级别 | 生产者与触发条件 | payload 主要字段 | 唤醒候选 | dedupe_key |
 |---|---|---|---|---|---|---|
 | `system.kill_switch` | 熔断开关 | P0 | 人工实际翻转开关，启用和解除都发布，`origin=human:{actor}` | `enabled, by, reason, hint` | 订阅者 | `kill:{as_of}` |
 | `system.listener_lost` | 执行端失联 | P1 | `listener-watch` 默认每分钟巡检，心跳超过失联阈值（默认 5 分钟）直接调用 `store.append`，`origin=scheduler` | `agent_id, last_seen_at, silent_seconds, lost_after_seconds, need_manual` | 常规巡检只写事件表和日志，没有唤醒或站内信分发 | `system.listener_lost:{agent}:{last_seen_at}` |
+| `system.source_degraded` | 数据源降级 | P2 | 源级健康存储 `(源, 能力)` 从 `ok`/`degraded` 迁到 `cooling`（或 `disabled`）时由 `SourceRouter` 的 `on_transition` 钩子发布，`origin=scheduler` | `source, capability, from_status, to_status, consecutive_failures, last_error_kind, last_ok_at, cooldown_until` | 运营看板；不唤醒 agent | `src-degraded:{source}:{capability}:{to_status}:{trade_date}` |
+| `system.source_recovered` | 数据源恢复 | P2 | 冷却中的源连续探活成功、迁回 `ok` 时发布，`origin=scheduler` | 同上 | 运营看板；不唤醒 agent | `src-recovered:{source}:{capability}:{trade_date}` |
 
 失联去重键使用最后一次心跳，同一段静默只记录一次。`need_manual` 按本次判定时的静默时长写入。通知模板虽登记该类型，只有经过 `PublishEvent` 钩子的发布才会尝试发站内信。[开关](../backend/app/trading/application/kill_switch.py) · [失联巡检](../backend/app/identity/application/listener_watch.py) · [站内信分发](../backend/app/notification/application/dispatch.py)
+
+源健康两条按「源 × 能力 × 天」去重：同一天里同一对 `(源, 能力)` 反复冷却/恢复只各留一条，避免抖动把事件表刷爆。`affected_endpoints` 故意不写进 payload——端点属于 system 领域，marketdata 不能反向 import，管理页按 `capability` 自己 join。[健康存储](../backend/app/marketdata/domain/source_health.py) · [路由器](../backend/app/marketdata/application/source_router.py)
 
 ### contest（15 类）
 

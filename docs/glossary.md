@@ -56,7 +56,8 @@ code_anchor: []
 | **数据源** | 提供行情/资讯的**上游服务**（东财 / 腾讯 / 新浪 / 同花顺 / 财联社 / 华尔街见闻）。代码里叫 `source`，目录见 `backend/app/marketdata/domain/source_catalog.py` 的 `BUILTIN_SOURCES`；管理端可改的只有 `enabled` / `priority` | 数据接口、数据提供方、provider |
 | **数据能力** | 一个源「能提供哪一类数据」的声明（`DataCapability`：`quote` / `kline_stock` / `kline_index` / `depth` / `pool_snapshot` / `news`…共 25 个）。路由键是能力不是端点：同一能力下多个源可互为备份 | 接口能力、数据类型 |
 | **源目录** | 「哪些源、每个源提供哪些能力、用哪些 adapter 方法实现」的**代码事实源**（`source_catalog.py`）；DB 表 `market_source` / `market_source_capability` 只是它的物化（运行期开关与优先级） | 源注册表、数据源清单 |
-| **能力级路由** | 按「能力」而不是「端点」选源：同一能力下按 `priority` 排序、失败的源按健康状态降权（P2 接线）。端点只声明自己需要哪些能力 | 端点级降级、源降级 |
+| **能力级路由** | 按「能力」而不是「端点」选源：同一能力下按 `priority` 排序、失败的源按健康状态降权。端点只声明自己需要哪些能力；`SOURCE_ROUTING_MODE=routed` 时生效，`legacy` 退回单主源+固定兜底 | 端点级降级、源降级 |
+| **源级健康** | 某源的某条能力「最近跑得怎么样」的运行期状态（`ok` / `degraded` / `cooling` / `unknown` / `disabled`），**内存是权威副本**、按状态迁移落 `market_source_health`。冷却期该源被选路跳过，探活成功 `SOURCE_RECOVER_SUCCESSES` 次后自动回切 | 探活状态、源健康快照 |
 
 ## 二、时段语义（time-semantics）
 

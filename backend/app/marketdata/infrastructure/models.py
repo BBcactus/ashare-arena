@@ -21,6 +21,7 @@ from sqlalchemy import (
     CheckConstraint,
     Date,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     func,
@@ -925,6 +926,61 @@ class MarketSourceCapability(Base):
     limitations: Mapped[list[str]] = mapped_column(
         ARRAY(TEXT), nullable=False, server_default=text("'{}'::text[]")
     )
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class MarketSourceHealth(Base):
+    """源级健康快照（P2）：一个 (源, 能力) 一行，路由与探活共用。
+
+    **写入口只有** `marketdata/infrastructure/source_health.py` 的
+    `SqlSourceHealthRepository.flush()`：进程内 `SourceHealthStore` 是权威，按
+    `SOURCE_HEALTH_FLUSH_SECONDS` 批量 upsert，状态迁移时立即写一行（写放大护栏 R4）。
+    因此本表允许「短暂落后于内存」，读取方（管理后台）要接受这一点。
+
+    `status` 的状态机见 `marketdata/domain/source_health.py`；`cooling` 到期后由探活
+    转 `unknown`（半开），`disabled` 只在目录禁用时出现。
+    """
+
+    __tablename__ = "market_source_health"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["source", "capability"],
+            [
+                "market_source_capability.source",
+                "market_source_capability.capability",
+            ],
+            name="fk_market_source_health_source_market_source_capability",
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "status IN ('ok', 'degraded', 'cooling', 'unknown', 'disabled')",
+            name="status",
+        ),
+        Index("ix_msh_status", "status", "cooldown_until"),
+    )
+
+    source: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    capability: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    status: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'unknown'")
+    )
+    consecutive_failures: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    consecutive_successes: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    latency_ms_ewma: Mapped[int | None] = mapped_column(Integer)
+    last_ok_at: Mapped[datetime | None] = mapped_column(TZ)
+    last_error_at: Mapped[datetime | None] = mapped_column(TZ)
+    last_error_kind: Mapped[str | None] = mapped_column(TEXT)
+    cooldown_until: Mapped[datetime | None] = mapped_column(TZ)
+    last_probe_at: Mapped[datetime | None] = mapped_column(TZ)
+    last_switch_at: Mapped[datetime | None] = mapped_column(TZ)
+    switches_24h: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    detail: Mapped[dict | None] = mapped_column(JSONB)
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
     )

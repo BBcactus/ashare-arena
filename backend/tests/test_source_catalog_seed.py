@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, AsyncTransaction
 
@@ -31,10 +31,23 @@ async def _session() -> tuple[AsyncSession, AsyncTransaction]:
     return AsyncSession(bind=conn, join_transaction_mode="create_savepoint"), trans
 
 
+async def _reset_catalog(session: AsyncSession) -> None:
+    """把源目录清回空表再验「插入 → 再跑 0 行」。
+
+    共享开发库里 app 启动（lifespan）已经跑过 seed，表里本来就有 6 源 35 能力；
+    不清空的话 `sources_inserted >= 1` 只在从没启动过应用的库上才成立。删除在本用例
+    的外层事务里，`trans.rollback()` 会整体撤销，不真删共享数据。
+    """
+    await session.execute(delete(MarketSourceCapability))
+    await session.execute(delete(MarketSource))
+    await session.flush()
+
+
 async def test_seed_is_idempotent() -> None:
     session, trans = await _session()
     try:
         try:
+            await _reset_catalog(session)
             first = await seed_source_catalog(session)
         except ProgrammingError:  # 迁移还没跑（干净 worktree / 新环境）
             pytest.skip("market_source 表不存在，先跑 alembic upgrade head")
@@ -75,6 +88,7 @@ async def test_seed_does_not_overwrite_manual_priority() -> None:
     session, trans = await _session()
     try:
         try:
+            await _reset_catalog(session)
             await seed_source_catalog(session)
         except ProgrammingError:
             pytest.skip("market_source 表不存在，先跑 alembic upgrade head")
@@ -101,6 +115,7 @@ async def test_seed_disables_source_removed_from_catalog() -> None:
     session, trans = await _session()
     try:
         try:
+            await _reset_catalog(session)
             await seed_source_catalog(session)
         except ProgrammingError:
             pytest.skip("market_source 表不存在，先跑 alembic upgrade head")

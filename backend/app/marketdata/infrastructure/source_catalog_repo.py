@@ -17,6 +17,7 @@ from app.marketdata.domain.source_catalog import (
 from app.marketdata.infrastructure.models import MarketSource, MarketSourceCapability
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
+from app.shared.infra.db import session_scope
 from app.shared.kernel.data_capability import DataCapability
 from app.shared.kernel.errors import NotFound
 
@@ -193,3 +194,24 @@ class SqlSourceCatalog:
         view = _capability_view(row)
         assert view is not None
         return view
+
+
+class SessionSourceCatalog:
+    """每次调用开一个短事务的源目录（路由器常驻持有，不能绑死单个 session）。
+
+    `RouteSelector` 的 5 秒顺序缓存把 DB 往返压到「每个能力每 5 秒最多一次」，
+    所以这里不做进程内缓存——管理端改完优先级/启用开关能立刻生效。
+    """
+
+    async def sources(self) -> list[SourceView]:
+        async with session_scope() as session:
+            return await SqlSourceCatalog(session).sources()
+
+    async def source_order(self, capability: DataCapability) -> list[str]:
+        async with session_scope() as session:
+            return await SqlSourceCatalog(session).source_order(capability)
+
+    async def endpoint_options(self, capability: DataCapability) -> list[str]:
+        async with session_scope() as session:
+            return await SqlSourceCatalog(session).endpoint_options(capability)
+

@@ -25,6 +25,15 @@ from app.marketdata.infrastructure.news_source import (
     ThsNewsAdapter,
     WscnNewsAdapter,
 )
+from app.marketdata.infrastructure.routed_ports import (
+    RoutedAuctionPort,
+    RoutedDailySnapshotPort,
+    RoutedKlinePort,
+    RoutedNewsSource,
+    RoutedQuotePort,
+    RoutedSectorFlowPort,
+    RoutedSnapshotPort,
+)
 from app.marketdata.infrastructure.sina import SinaKlineAdapter
 from app.marketdata.infrastructure.template import PROTOCOLS, TemplateAdapter
 from app.marketdata.infrastructure.tencent import TencentAdapter
@@ -267,5 +276,53 @@ async def test_primary_source_is_configurable_via_plugin() -> None:
             EastmoneyAdapter,
             SinaKlineAdapter,
         ]
+    finally:
+        await container.stop()
+
+
+@pytest.mark.asyncio
+async def test_legacy_mode_keeps_p1_fallback_chain() -> None:
+    """默认 legacy：容器装配与 P1 逐项一致——合并 P2 不能顺手改变线上路由。
+
+    这是 §5.7「SOURCE_ROUTING_MODE=legacy 时四条链路与改造前一致」的对拍断言：
+    行情走 FallbackQuotePort、K 线走 FallbackKlinePort、快照仍是主源本身、
+    板块兜底仍是新浪、资讯源是裸 adapter（没有健康代理）。
+    """
+    container = MarketDataContainer(Settings(em_edge_enabled=False))
+    await container.start()
+    try:
+        assert container.routed is False
+        assert isinstance(container.source_quote_port, FallbackQuotePort)
+        assert isinstance(container.source_kline_port, FallbackKlinePort)
+        assert container.source_snapshot_port is container.primary
+        assert container.source_sector_flow_port is container.sina
+        assert not any(
+            isinstance(source, RoutedNewsSource) for source in container.news_sources
+        )
+    finally:
+        await container.stop()
+
+
+@pytest.mark.asyncio
+async def test_routed_mode_swaps_in_capability_routers() -> None:
+    """`SOURCE_ROUTING_MODE=routed` 时，各条链路换成按能力选路的端口。"""
+    container = MarketDataContainer(
+        Settings(source_routing_mode="routed", em_edge_enabled=False)
+    )
+    await container.start()
+    try:
+        assert container.routed is True
+        assert container.source_router is not None
+        assert isinstance(container.source_quote_port, RoutedQuotePort)
+        assert isinstance(container.source_kline_port, RoutedKlinePort)
+        assert isinstance(container.source_snapshot_port, RoutedSnapshotPort)
+        assert isinstance(container.source_sector_flow_port, RoutedSectorFlowPort)
+        assert isinstance(container.auction_source, RoutedAuctionPort)
+        assert isinstance(container.daily_snapshot_source, RoutedDailySnapshotPort)
+        # 资讯是 fanout 能力：每个源各套一层健康代理，而不是合成一个路由器
+        assert container.news_sources
+        assert all(
+            isinstance(source, RoutedNewsSource) for source in container.news_sources
+        )
     finally:
         await container.stop()

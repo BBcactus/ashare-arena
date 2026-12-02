@@ -52,6 +52,10 @@ EXPECTED_TABLES = {
     "lhb_alias_seat",
     "lhb_alias_profile",
     "auction_daily",
+    # marketdata · 合一源注册表 + 源级健康快照（P1 / P2，配置态与运行态，不带 ingested_at）
+    "market_source",
+    "market_source_capability",
+    "market_source_health",
     # marketdata · 历史口径补齐
     "emotion_daily",
     "seal_snapshot",
@@ -143,6 +147,10 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "wake_queue",
     "run_record",
     "run_prompt",
+    # 源目录与源级健康是配置态/运行态（updated_at 即采集时点），不是行情时序
+    "market_source",
+    "market_source_capability",
+    "market_source_health",
     # trading 表有自己的时间列（submitted_at/traded_at/created_at），无 ingested_at
     "capital_account",
     "oms_order",
