@@ -102,13 +102,19 @@ from app.marketdata.infrastructure.db_snapshot import (
 )
 from app.marketdata.infrastructure.db_stock_sectors import DbStockSectorAdapter
 from app.marketdata.infrastructure.eastmoney import EastmoneyCalendarAdapter
-from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
+from app.marketdata.infrastructure.gap_recorder import SqlGapRecorder
 from app.marketdata.infrastructure.index_quotes import IndexQuoteCache
+from app.marketdata.infrastructure.legacy_failover import (
+    LegacyKlineFailover,
+    LegacyQuoteFailover,
+)
 from app.marketdata.infrastructure.listing import ListingAwareQuotePort, ListingIndexResolver
+from app.marketdata.infrastructure.provenance import SourceTaggedPort
 from app.marketdata.infrastructure.ratelimit import HostRateLimiter
 from app.marketdata.infrastructure.routed_ports import (
     RoutedAuctionPort,
     RoutedDailySnapshotPort,
+    RoutedIndexQuotePort,
     RoutedKlinePort,
     RoutedNewsSource,
     RoutedQuotePort,
@@ -153,12 +159,12 @@ def _source_names(raw: str) -> list[str]:
 
 
 def _fold_quote(ports: list[Any]) -> Any:
-    """行情降级链：1 个源直接返回，多个源按顺序套 FallbackQuotePort。"""
+    """行情降级链：1 个源直接返回，多个源按顺序套 LegacyQuoteFailover。"""
     if len(ports) == 1:
         return ports[0]
     node = ports[-1]
     for port in reversed(ports[:-1]):
-        node = FallbackQuotePort(port, node)
+        node = LegacyQuoteFailover(port, node)
     return node
 
 
@@ -443,7 +449,10 @@ class MarketDataContainer:
         # 健康存储/路由器先建：后面的 auction/daily 端口在 routed 模式下要换成路由端口
         self._build_health_routing()
         await self._load_health()
+        # P3.3：缺口记录与选路模式正交，两种模式都要有（调度链路失败可见性）
+        self.gap_recorder = SqlGapRecorder()
 
+        self.primary_name = primary_name
         self.primary = registry.build(primary_name, self._ctx, plugins=plugins)
         # 方法清单来自源目录的能力声明（P1 起不再有手工 PRIMARY_METHODS 清单）。
         registry.validate_adapter(primary_name, self.primary, plugins=plugins)
@@ -463,6 +472,8 @@ class MarketDataContainer:
         registry.validate_adapter(
             depth_name, self.depth_port, capability=DataCapability.DEPTH, plugins=plugins
         )
+        # P3 provenance：五档走的不是 routed 链路，直连适配器成功即记源。
+        self.depth_port = SourceTaggedPort(depth_name, self.depth_port)
         # 批量五档是可选能力：源没有实现 get_depths 时快照降级为只落 tick
         self.depth_batch_port = (
             self.depth_port
@@ -473,7 +484,6 @@ class MarketDataContainer:
         self.calendar = EastmoneyCalendarAdapter(self.primary, cache=self.cache)
 
         # 板块资金流备源 / 指数 K 线备源
-        self.index_quote_source = self._source("tencent", plugins)
         self.sina = self._source("sina", plugins)
         self.sina_kline = self._source(
             "sina", plugins, capability=DataCapability.KLINE_INDEX
@@ -509,7 +519,10 @@ class MarketDataContainer:
         self.auction_source = (
             RoutedAuctionPort(self.source_router)
             if self.routed and self.source_router is not None
-            else EastmoneyAuctionAdapter(self._client, timeout=s.http_timeout)
+            else SourceTaggedPort(
+                "eastmoney",
+                EastmoneyAuctionAdapter(self._client, timeout=s.http_timeout),
+            )
         )
 
         # 降级链：源名与主源相同就跳过；不支持该能力的源（例如新浪没有 get_quote）
@@ -539,10 +552,11 @@ class MarketDataContainer:
             self.source_kline_port = RoutedKlinePort(self.source_router)
             self.source_sector_flow_port = RoutedSectorFlowPort(self.source_router)
         else:
+            # legacy 固定顺序降级（P3 provenance 在仓储写入口统一 resolve）。
             self.source_snapshot_port = self.primary
             self.source_quote_port = _fold_quote(quote_ports)
-            self.source_kline_port = FallbackKlinePort(*kline_ports)
-            self.source_sector_flow_port = self.sina
+            self.source_kline_port = LegacyKlineFailover(*kline_ports)
+            self.source_sector_flow_port = SourceTaggedPort("sina", self.sina)
 
         # 盘后读库：池子/龙虎榜/板块在数据定格后直接读 PG，减少上游调用；K 线同理。
         # 只给「读接口」用，不要交给 Sync*（见上）。
@@ -669,12 +683,19 @@ class MarketDataContainer:
         self.resolve_code = ResolveCode(market_repo_scope, self.quote_port)
         # 指数实时报价：顶栏（6 个）与行情页（14 个）共用一份 10s 进程级缓存，
         # 任何一次刷新都按整张指数目录补齐 → 上游次数只跟时间有关，跟调用方数量无关。
+        # routed 走 INDEX_QUOTE 能力路由（东财失败切腾讯）；legacy 保持东财直连，
+        # 与 P3.4 之前的行为逐字节一致。缓存只由 IndexQuoteCache 这一层拥有。
+        self.index_quote_port: Any | None
+        if self.routed and self.source_router is not None:
+            self.index_quote_port = RoutedIndexQuotePort(self.source_router)
+        else:
+            self.index_quote_port = self.eastmoney
         self.index_quotes = (
             IndexQuoteCache(
-                self.eastmoney.fetch_index_quotes,
+                self.index_quote_port.fetch_index_quotes,
                 prefetch=[defn.secid for defn in index_catalog.all_indexes()],
             )
-            if self.eastmoney is not None
+            if self.index_quote_port is not None
             else None
         )
         self.get_index_snapshot = GetIndexSnapshot(
@@ -714,7 +735,7 @@ class MarketDataContainer:
             RoutedKlinePort(self.source_router)
             if self.routed and self.source_router is not None
             else (
-                self.primary
+                SourceTaggedPort(primary_name, self.primary)
                 if registry.supports(self.primary, "get_daily_kline")
                 else None
             )
@@ -722,8 +743,9 @@ class MarketDataContainer:
         if self.routed and self.source_router is not None:
             self.daily_snapshot_source = RoutedDailySnapshotPort(self.source_router)
         elif s.marketdata_source.strip() == "eastmoney":
-            self.daily_snapshot_source = EastmoneyDailySnapshotAdapter(
-                self._client, timeout=s.http_timeout
+            self.daily_snapshot_source = SourceTaggedPort(
+                "eastmoney",
+                EastmoneyDailySnapshotAdapter(self._client, timeout=s.http_timeout),
             )
         self.collect_daily_kline = CollectDailyKline(
             self.daily_kline_port,

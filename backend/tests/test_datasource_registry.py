@@ -18,7 +18,10 @@ from app.marketdata.infrastructure import registry
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.marketdata.infrastructure.db_snapshot import LockedFirstKline, LockedFirstQuote
 from app.marketdata.infrastructure.eastmoney import EastmoneyAdapter
-from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
+from app.marketdata.infrastructure.legacy_failover import (
+    LegacyKlineFailover,
+    LegacyQuoteFailover,
+)
 from app.marketdata.infrastructure.listing import ListingAwareQuotePort
 from app.marketdata.infrastructure.news_source import (
     ClsNewsAdapter,
@@ -188,7 +191,7 @@ async def test_depth_source_is_configurable_via_plugin() -> None:
     container = MarketDataContainer(settings)
     await container.start()
     try:
-        assert isinstance(container.depth_port, TencentAdapter)
+        assert isinstance(container.depth_port._port, TencentAdapter)
         # 该源实现了 get_depths，快照可以复用同一个对象
         assert container.depth_batch_port is container.depth_port
     finally:
@@ -203,22 +206,22 @@ async def test_default_wiring_matches_previous_types() -> None:
     try:
         # 主源 / 五档源（默认仍是腾讯，行为不变）
         assert isinstance(container.eastmoney, EastmoneyAdapter)
-        assert isinstance(container.depth_port, TencentAdapter)
+        assert isinstance(container.depth_port._port, TencentAdapter)
         assert container.depth_batch_port is container.depth_port
-        # 行情链：ListingAwareQuotePort(LockedFirstQuote(db, FallbackQuotePort(东财, 腾讯)))
+        # 行情链：ListingAwareQuotePort(LockedFirstQuote(db, LegacyQuoteFailover(东财, 腾讯)))
         # item 190：最外层按上市位置重算涨跌停价（拿不到上市日时结果与原来一致）
         assert isinstance(container.quote_port, ListingAwareQuotePort)
         assert container.quote_port._listing is container.listing
         locked = container.quote_port._inner
         assert isinstance(locked, LockedFirstQuote)
         quote_chain = locked._live
-        assert isinstance(quote_chain, FallbackQuotePort)
+        assert isinstance(quote_chain, LegacyQuoteFailover)
         assert isinstance(quote_chain._primary, EastmoneyAdapter)
         assert isinstance(quote_chain._secondary, TencentAdapter)
-        # K 线链：LockedFirstKline(db, FallbackKlinePort(东财, 腾讯, 新浪))
+        # K 线链：LockedFirstKline(db, LegacyKlineFailover(东财, 腾讯, 新浪))
         assert isinstance(container.kline_port, LockedFirstKline)
         kline_chain = container.kline_port._live
-        assert isinstance(kline_chain, FallbackKlinePort)
+        assert isinstance(kline_chain, LegacyKlineFailover)
         assert [type(port) for port in kline_chain._ports] == [
             EastmoneyAdapter,
             TencentAdapter,
@@ -285,17 +288,17 @@ async def test_legacy_mode_keeps_p1_fallback_chain() -> None:
     """默认 legacy：容器装配与 P1 逐项一致——合并 P2 不能顺手改变线上路由。
 
     这是 §5.7「SOURCE_ROUTING_MODE=legacy 时四条链路与改造前一致」的对拍断言：
-    行情走 FallbackQuotePort、K 线走 FallbackKlinePort、快照仍是主源本身、
+    行情走 LegacyQuoteFailover、K 线走 LegacyKlineFailover、快照仍是主源本身、
     板块兜底仍是新浪、资讯源是裸 adapter（没有健康代理）。
     """
     container = MarketDataContainer(Settings(em_edge_enabled=False))
     await container.start()
     try:
         assert container.routed is False
-        assert isinstance(container.source_quote_port, FallbackQuotePort)
-        assert isinstance(container.source_kline_port, FallbackKlinePort)
+        assert isinstance(container.source_quote_port, LegacyQuoteFailover)
+        assert isinstance(container.source_kline_port, LegacyKlineFailover)
         assert container.source_snapshot_port is container.primary
-        assert container.source_sector_flow_port is container.sina
+        assert container.source_sector_flow_port._port is container.sina
         assert not any(
             isinstance(source, RoutedNewsSource) for source in container.news_sources
         )

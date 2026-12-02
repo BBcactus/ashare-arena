@@ -43,6 +43,7 @@ class SqlQuoteSnapshotRepository:
                 "volume": row.volume,
                 "amount": row.amount,
                 "etl_error": row.etl_error,
+                "source": row.source,
             }
             for row in rows
         ]
@@ -73,7 +74,7 @@ class SqlQuoteSnapshotRepository:
 
 def _book_values(row: BookRow) -> dict:
     """五档列全量展开：缺档写 NULL，不写 0 冒充「该档价格为零」。"""
-    values: dict = {"code": row.code, "ts": row.ts}
+    values: dict = {"code": row.code, "ts": row.ts, "source": row.source}
     for side, levels in (("ask", row.asks), ("bid", row.bids)):
         for index in range(5):
             level = levels[index] if index < len(levels) else None

@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import TYPE_CHECKING
 
+from app.marketdata.domain.source_health import current_source
 from app.marketdata.domain.volume_unit import is_volume_unit_suspect, volume_unit_gap
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.time import MARKET_CLOSE, now_cn, to_beijing_iso, to_cn
@@ -214,7 +215,10 @@ class CollectDailyKline:
                         )
                         if need:
                             snapshot_written = await repo.upsert_kline_daily(  # type: ignore[attr-defined]
-                                need, ingested_at=as_of, repair_zero=True
+                                need,
+                                ingested_at=as_of,
+                                repair_zero=True,
+                                source=current_source(),
                             )
                         # 快照里的票（含已有正常行的）都视为已到 end，后面的逐只只补真正缺口
                         for bar in snapshot.bars:
@@ -265,6 +269,8 @@ class CollectDailyKline:
             skipped = 0
             stopped: str | None = None
             buffer = []
+            #: 当前 buffer 里 bar 实际来自哪个源（逐只回补期间可能切源）
+            buffer_source: str | None = None
             #: 已落库的批次数 / 已随 commit 落盘的批次数（快照那一次不算：它和后续批次
             #: 共用一个 session，随下一批 commit 一起提交）
             batches = 0
@@ -290,6 +296,7 @@ class CollectDailyKline:
                     gaps.append(f"{code}: {exc}")
                     bars = []
 
+                bar_source = current_source()
                 for bar in bars:
                     if bar.trade_date > as_of.date():
                         skipped += 1
@@ -303,11 +310,12 @@ class CollectDailyKline:
                         suspect.append(bar)
                         continue
                     buffer.append(bar)
+                    buffer_source = bar_source
 
                 fetched += len(bars)
                 if len(buffer) >= self._batch_rows:
                     inserted += await repo.upsert_kline_daily(  # type: ignore[attr-defined]
-                        buffer, ingested_at=as_of
+                        buffer, ingested_at=as_of, source=buffer_source
                     )
                     buffer = []
                     batches += 1
@@ -327,7 +335,7 @@ class CollectDailyKline:
 
             if buffer:
                 inserted += await repo.upsert_kline_daily(  # type: ignore[attr-defined]
-                    buffer, ingested_at=as_of
+                    buffer, ingested_at=as_of, source=buffer_source
                 )
                 batches += 1
             if batches > committed:

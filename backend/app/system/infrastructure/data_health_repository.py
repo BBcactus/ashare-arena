@@ -39,6 +39,7 @@ from app.system.domain.data_health import (
     AccountArchiveFacts,
     OrphanAccountRef,
     SectorFlowReconSnapshot,
+    SourceGap,
     TableSpec,
     TableStat,
     TaskRunSnapshot,
@@ -51,6 +52,21 @@ _DATE_COLUMNS = {
     for spec in TABLE_SPECS
     if spec.date_column in ("trade_date", "us_date")
 }
+
+
+#: 采集缺口行（P3，storage 在 marketdata 域）；只读未解决行，按最后出现时间排序。
+_GAP_TABLE = table(
+    "market_data_gap",
+    column("trade_date", Date()),
+    column("data_point"),
+    column("code"),
+    column("source"),
+    column("error_type"),
+    column("attempts"),
+    column("first_seen_at", DateTime(timezone=True)),
+    column("last_seen_at", DateTime(timezone=True)),
+    column("resolved_at", DateTime(timezone=True)),
+)
 
 
 def health_table(name: str, *columns: str) -> TableClause:
@@ -479,6 +495,38 @@ class SqlDataHealthRepository:
             )
             for row in rows
             if row.trade_date is not None
+        )
+
+    async def open_source_gaps(self, day: date) -> tuple[SourceGap, ...]:
+        gap = _GAP_TABLE
+        statement = (
+            select(
+                gap.c.trade_date,
+                gap.c.data_point,
+                gap.c.code,
+                gap.c.source,
+                gap.c.error_type,
+                gap.c.attempts,
+                gap.c.first_seen_at,
+                gap.c.last_seen_at,
+            )
+            .where(gap.c.trade_date == day, gap.c.resolved_at.is_(None))
+            .order_by(gap.c.last_seen_at.desc())
+            .limit(500)
+        )
+        rows = (await self.session.execute(statement)).all()
+        return tuple(
+            SourceGap(
+                trade_date=_as_date(row.trade_date) or day,
+                data_point=str(row.data_point),
+                code=str(row.code or ""),
+                source=str(row.source or ""),
+                error_type=str(row.error_type),
+                attempts=int(row.attempts or 1),
+                first_seen_at=row.first_seen_at,
+                last_seen_at=row.last_seen_at,
+            )
+            for row in rows
         )
 
 

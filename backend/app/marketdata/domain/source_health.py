@@ -139,6 +139,15 @@ def source_scope(name: str | None):
         _SOURCE.reset(token)
 
 
+def note_source(name: str | None) -> None:
+    """记下「刚才这次成功调用用的是哪个源」。
+
+    与 `source_scope` 的区别：作用域退出会 reset，而采集用例是在 fetch **之后**
+    才写库，所以成功返回前要留下痕迹供 `current_source()` 读取（P3 provenance）。
+    """
+    _SOURCE.set(name)
+
+
 # --------------------------------------------------------------------------- ports
 @dataclass(frozen=True, slots=True)
 class SourceProbeResult:

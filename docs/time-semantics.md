@@ -45,6 +45,10 @@ code_anchor: [backend/app/shared/kernel, backend/app/marketdata/domain/trading_d
 
 **禁止只用一个时间戳**。`as_of` 回答"数据说的是什么时候"，`ingested_at` 回答"我们什么时候知道的"，两者分离才能重放、审计、对齐。
 
+采集缺口（`market_data_gap`）另有两个观测时刻：`first_seen_at` / `last_seen_at`，按采集**发现失败**的时刻记
+（不是交易时刻），用于回答「这个数据点从什么时候开始缺、最近一次还在缺」；`resolved_at` 是成功回填的时刻。
+缺口的 `trade_date` 是**数据所属交易日**，由调度任务显式传入，不能用 `last_seen_at.date()` 反推。
+
 ## 3. 三对齐原则
 
 ### ① 交易日对齐

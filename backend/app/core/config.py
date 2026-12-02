@@ -78,6 +78,12 @@ class Settings(BaseSettings):
     source_health_flush_seconds: float = 15.0
     source_health_ttl_seconds: float = 900.0
 
+    # 失败可见性（P3，见设计稿 §6 / §11）。
+    # 关闭时仓储忽略 source 参数（迁移列仍在），用于出问题时快速回退写入行为。
+    marketdata_provenance_enabled: bool = True
+    # market_data_gap 已解决行的保留天数；每日 04:20 清理，未解决行不删。
+    marketdata_gap_retention_days: int = 30
+
     # 采集 / 缓存
     raw_store_dir: str = "data/raw"
     raw_store_enabled: bool = True

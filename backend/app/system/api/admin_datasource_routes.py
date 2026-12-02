@@ -20,6 +20,7 @@ from app.shared.infra.db import get_session
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import Conflict, DataUnavailable
 from app.shared.kernel.query import reject_unknown_query_params
+from app.shared.kernel.time import now_cn, to_beijing_iso
 from app.system.application.datasources import (
     CollectionSwitch,
     GetDatasourceHealth,
@@ -41,6 +42,7 @@ from app.system.domain.datasource import (
     WRITE_PERMISSION,
 )
 from app.system.infrastructure.config_repository import SqlConfigRepository
+from app.system.infrastructure.data_health_repository import SqlDataHealthRepository
 from app.system.infrastructure.datasource_probe import MarketDatasourceProber
 
 router = APIRouter(
@@ -99,6 +101,27 @@ def _health_store(request: Request):
     return getattr(marketdata, "health_store", None) if marketdata is not None else None
 
 
+def _source_health_rows(store) -> list[dict[str, Any]]:
+    """把内存健康快照摊平成管理端可直接渲染的数组。"""
+    if store is None:
+        return []
+    return [
+        {
+            "source": row.source,
+            "capability": str(row.capability),
+            "status": row.status,
+            "last_ok_at": to_beijing_iso(row.last_ok_at) if row.last_ok_at else None,
+            "cooldown_until": (
+                to_beijing_iso(row.cooldown_until) if row.cooldown_until else None
+            ),
+            "switches_24h": row.switches_24h,
+            "consecutive_failures": row.consecutive_failures,
+            "last_error_kind": row.last_error_kind,
+        }
+        for row in store.snapshot()
+    ]
+
+
 @router.get("")
 async def admin_list_datasources(_admin: _ReadDep, session: _SessionDep, request: Request):
     """端点清单 + 生效参数（config 覆盖默认）+ 健康快照。"""
@@ -112,9 +135,32 @@ async def admin_list_datasources(_admin: _ReadDep, session: _SessionDep, request
 
 @router.get("/health")
 async def admin_datasource_health(_admin: _ReadDep, request: Request):
-    """健康看板（基础版）：最近结果 / 错误 / 耗时 / 最近成功 + 调度器 running/done。"""
+    """健康看板：端点最近结果 + 调度器 running/done + 源级健康（P2/P3）。"""
     data = await GetDatasourceHealth(_scheduler(request)).execute()
+    data["source_health"] = _source_health_rows(_health_store(request))
     return api_ok(data)
+
+
+@router.get("/gaps")
+async def admin_source_gaps(
+    _admin: _ReadDep,
+    session: _SessionDep,
+    data_point: str | None = None,
+):
+    """当日未解决的采集缺口（`market_data_gap`，P3）；可按数据点过滤。"""
+    day = now_cn().date()
+    gaps = await SqlDataHealthRepository(session).open_source_gaps(day)
+    rows = [gap.to_payload() for gap in gaps]
+    if data_point:
+        rows = [row for row in rows if row["data_point"] == data_point]
+    return api_ok(
+        {
+            "trade_date": day.isoformat(),
+            "count": len(rows),
+            "as_of": now_cn().isoformat(),
+            "gaps": rows,
+        }
+    )
 
 
 # 静态路径必须排在 `/{endpoint_id}` 之前，否则 FastAPI 会把 "sources" 当成端点 id。

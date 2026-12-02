@@ -500,6 +500,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | POST | `/admin/datasources/{id}/probe` | `datasource:task:run` |
 | POST | `/admin/datasources/{id}/run` | `datasource:task:run` |
 | GET | `/admin/datasources/health` | `datasource:endpoint:read` |
+| GET | `/admin/datasources/gaps` | `datasource:endpoint:read` |
 
 ### 数据健康
 

@@ -58,6 +58,10 @@ code_anchor: []
 | **源目录** | 「哪些源、每个源提供哪些能力、用哪些 adapter 方法实现」的**代码事实源**（`source_catalog.py`）；DB 表 `market_source` / `market_source_capability` 只是它的物化（运行期开关与优先级） | 源注册表、数据源清单 |
 | **能力级路由** | 按「能力」而不是「端点」选源：同一能力下按 `priority` 排序、失败的源按健康状态降权。端点只声明自己需要哪些能力；`SOURCE_ROUTING_MODE=routed` 时生效，`legacy` 退回单主源+固定兜底 | 端点级降级、源降级 |
 | **源级健康** | 某源的某条能力「最近跑得怎么样」的运行期状态（`ok` / `degraded` / `cooling` / `unknown` / `disabled`），**内存是权威副本**、按状态迁移落 `market_source_health`。冷却期该源被选路跳过，探活成功 `SOURCE_RECOVER_SUCCESSES` 次后自动回切 | 探活状态、源健康快照 |
+| **来源标记** | 采集结果行上的 `source` 列（P3）：这一行**实际**由哪个源提供。实时行情由路由/降级链路记源，调度采集由用例显式传源，本地派生行写 `derived`；拿不到就是 NULL，不回填、不猜。工具 `evidence` 里追加 `source=<name>` | provenance、数据来源 |
+| **采集缺口** | `market_data_gap` 一行（P3）：某个**调度数据点**在某交易日失败或返回空结果，且没有可用源补上。带 `data_point` / `code` / `source` / `error_type` / `attempts`，成功回填后置 `resolved_at`。只记调度采集，不记 agent 的单次读失败 | 缺口行、gap |
+| **全源不可用** | `AllSourcesUnavailable`（P3）：一个能力下所有候选源都失败（或都被冷却/禁用）时抛出，文案带能力、已尝试源与最后成功时间；上层转成可读 `gap`，不把「拿不到」当 0 | all_sources_failed、全部源失败 |
+| **无等价源** | `SourceNotApplicable`（P3）：该源**本来就不提供**这个数据点（如新浪只有 6 个指数、腾讯不支持冷门指数）。这是「不适用」不是「失败」，不记源健康失败、不参与冷却 | 不适用、源限制 |
 
 ## 二、时段语义（time-semantics）
 

@@ -638,7 +638,8 @@ allowed_playbooks:[], forbidden:[]}`（四档是字符串小数/整数；`allowe
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/admin/datasources` | 28 个采集端点清单 + 生效参数（config 覆盖默认）。每项含 `capability`（主能力，本地派生端点为 `null`）、`extra_capabilities`（附加能力，如 `quote_snapshot` 的 `depth`）、`routing`（该能力下可用源的有序列表）与 `health`。参数 `degradation` 的可选项由能力反查源目录得出，不再写死在端点定义里。 |
-| GET | `/admin/datasources/health` | 调度健康看板：最近结果 / 错误 / 耗时 / 最近成功 + 调度器 running/done。 |
+| GET | `/admin/datasources/health` | 调度健康看板：最近结果 / 错误 / 耗时 / 最近成功 + 调度器 running/done；另带 `source_health[]={source,capability,status,last_ok_at,cooldown_until,switches_24h,consecutive_failures,last_error_kind}`（P2/P3）。 |
+| GET | `/admin/datasources/gaps` | 当日未解决的采集缺口（`market_data_gap`，P3）。参数 `data_point?`（日期固定为今天）；返回 `{trade_date,count,as_of,gaps[]}`，每行含 `data_point/code/source/error_type/attempts/first_seen_at/last_seen_at`。 |
 | GET | `/admin/datasources/sources` | 源 × 能力矩阵：`items[]={name,label,enabled,priority,capabilities:[{capability,enabled,priority,equivalence,limitations,min_rows,allow_empty}],health}`，`routes[]={capability,sources[],enabled_sources[]}`，附 `as_of`。表不存在（未迁移）→ 503 `datasource.catalog_unavailable`，**不返回空列表**。 |
 | PATCH | `/admin/datasources/sources/{source}` | 改源级开关/备注。body `{enabled?, notes?}`（至少一个，`notes` ≤500 字）。审计 `datasource.source_update`。未知源 404 `datasource.source_not_found`。 |
 | PATCH | `/admin/datasources/sources/{source}/capabilities/{capability}` | 改「源 × 能力」开关/优先级。body `{enabled?, priority?}`（至少一个，`priority` 1–1000）。审计 `datasource.route_update`。未知能力/源未声明该能力 → 404 `datasource.capability_not_found`。 |

@@ -73,6 +73,9 @@ EVENT_SEVERITY: dict[str, int] = {
     # 「哪个源的哪条链路在漂移」，否则选路结果只能靠翻日志。
     "system.source_degraded": int(Severity.P2),
     "system.source_recovered": int(Severity.P2),
+    # 调度采集缺口（P3.3）：某个数据点当天首次出现「全源失败 / 单源无等价源」。
+    # P2 而不是 P1——它不影响交易，但运营要能看到「哪一天哪个数据点缺了」。
+    "system.data_gap": int(Severity.P2),
     # contest（比赛）
     "contest.eliminated": int(Severity.P0),
     "contest.joined": int(Severity.P2),
@@ -195,6 +198,9 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "system.source_recovered": EventLabel(
         "数据源恢复", "冷却中的源连续探活成功，已恢复为候选主源"
     ),
+    "system.data_gap": EventLabel(
+        "数据缺口", "调度采集某个数据点当天首次全源失败或返回空，已记入缺口表"
+    ),
     # contest（比赛）
     "contest.entry_requested": EventLabel("报名待审", "agent 提交审批制报名（尚未扣费）"),
     "contest.entry_approved": EventLabel("报名通过", "管理员审批通过，扣费并建比赛账户"),
@@ -289,6 +295,7 @@ EVENT_ORIGINS: dict[str, str] = {
     "system.listener_lost": "rule",
     "system.source_degraded": "scheduler",
     "system.source_recovered": "scheduler",
+    "system.data_gap": "scheduler",
     # contest（比赛）——报名/退赛由 agent 动作触发，审批与赛事操作由管理员触发
     "contest.eliminated": "rule",
     "contest.joined": "agent",

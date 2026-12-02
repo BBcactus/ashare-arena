@@ -103,7 +103,7 @@ class _Repo:
     async def stock_flow_on(self, trade_date):
         return dict(self._stock_flow)
 
-    async def replace_pool_flow(self, trade_date, rows, *, ingested_at):
+    async def replace_pool_flow(self, trade_date, rows, *, ingested_at, source=None):
         self.replace_calls += 1
         self.pool_flow = {(row.kind, row.board_code): row for row in rows}
         return len(self.pool_flow)

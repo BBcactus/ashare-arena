@@ -731,14 +731,28 @@ class DataScheduler:
         """
         from scripts.sync_marketdata import run_sync  # 延迟导入，避免运行期循环依赖
 
-        results = await run_sync(
-            market,
-            [what],
-            session_scope=session_scope,
-            trade_date=now_cn().date(),
-            indexes=DEFAULT_INDEXES,
-            seal_slot=slot,
-            skip_if_landed=(what,) if skip_if_landed else (),
-        )
+        try:
+            results = await run_sync(
+                market,
+                [what],
+                session_scope=session_scope,
+                trade_date=now_cn().date(),
+                indexes=DEFAULT_INDEXES,
+                seal_slot=slot,
+                skip_if_landed=(what,) if skip_if_landed else (),
+            )
+        except Exception as exc:
+            # P3.3：抛到调度器的异常同样要落缺口，否则「全源失败」只剩 task_run 里一行。
+            recorder = getattr(market, "gap_recorder", None)
+            if recorder is not None:
+                from app.marketdata.domain.gap import classify_error
+
+                await recorder.record(
+                    trade_date=now_cn().date(),
+                    data_point=what,
+                    error_type=classify_error(str(exc)),
+                    detail={"error": str(exc), "served_from": "scheduled_sync"},
+                )
+            raise
         logger.debug("采集 %s @ %s", label, now_utc())
         return results

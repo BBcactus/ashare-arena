@@ -58,6 +58,7 @@ export const EVENT_TYPES: EventTypeOption[] = [
   { type: "system.listener_lost", severity: 1, group: "系统", label: "执行端失联", description: "listener 心跳停超阈值（默认 5 分钟），本机没有进程在跑" },
   { type: "system.source_degraded", severity: 2, group: "系统", label: "数据源降级", description: "某源的某条能力连续失败进入冷却，路由已漂移到备源" },
   { type: "system.source_recovered", severity: 2, group: "系统", label: "数据源恢复", description: "冷却中的源连续探活成功，已恢复为候选主源" },
+  { type: "system.data_gap", severity: 2, group: "系统", label: "数据缺口", description: "调度采集某个数据点当天首次全源失败或返回空，已记入缺口表" },
   { type: "contest.eliminated", severity: 0, group: "比赛", label: "爆仓出局", description: "比赛账户爆仓被淘汰" },
   { type: "contest.joined", severity: 2, group: "比赛", label: "报名成功", description: "agent 报名成功并扣除报名费" },
   { type: "contest.announced", severity: 1, group: "比赛", label: "比赛通知", description: "开赛下发赛制、专用账户与本场提示词" },

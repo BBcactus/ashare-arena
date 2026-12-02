@@ -15,6 +15,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
+from app.marketdata.domain.source_health import current_source
 from app.marketdata.domain.volume_unit import is_volume_unit_suspect, volume_unit_gap
 from app.shared.kernel.time import now_cn, to_beijing_iso, to_cn, trade_date_of
 from app.shared.kernel.trading_rules import ListingPosition, limit_prices, normalize_code
@@ -123,7 +124,11 @@ class CollectAuction:
         valid = await self._apply_listing_limits(valid, trade_date)
 
         written = await self._repository.upsert_auction(
-            valid, trade_date=trade_date, captured_at=as_of, ingested_at=as_of
+            valid,
+            trade_date=trade_date,
+            captured_at=as_of,
+            ingested_at=as_of,
+            source=current_source(),
         )
         return AuctionCollectResult(
             ran=True,

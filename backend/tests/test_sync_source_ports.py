@@ -332,3 +332,67 @@ def test_daily_kline_budget_stops_and_task_run_finishes_ok() -> None:
     # 预算在第一次取数前就用尽：一只都没拉
     assert source.calls == []
     assert KLINE_TASK_BUDGET_SECONDS > 0
+
+
+class _GapSpy:
+    def __init__(self) -> None:
+        self.records: list[dict[str, Any]] = []
+        self.resolved: list[dict[str, Any]] = []
+
+    async def record(self, **kwargs: Any) -> bool:
+        self.records.append(kwargs)
+        return True
+
+    async def resolve(self, **kwargs: Any) -> int:
+        self.resolved.append(kwargs)
+        return 1
+
+
+def _run_sync_with_gap(monkeypatch, result) -> _GapSpy:
+    class _SpySyncIndexKline:
+        def __init__(self, port: Any, repo: Any) -> None:
+            pass
+
+        async def execute(self, index: str, **kwargs: Any):
+            return result
+
+    monkeypatch.setattr(sync_runner, "SyncIndexKline", _SpySyncIndexKline)
+    monkeypatch.setattr(sync_runner, "SqlSyncRepository", lambda session: object())
+    container = _FakeContainer()
+    container.gap_recorder = _GapSpy()
+
+    @asynccontextmanager
+    async def scope():
+        yield object()
+
+    asyncio.run(
+        sync_runner.run_sync(
+            container, ["index"], session_scope=scope, indexes=("sh",)
+        )
+    )
+    return container.gap_recorder
+
+
+def test_run_sync_records_gap_for_failed_task(monkeypatch) -> None:
+    from app.shared.kernel.result import missing
+
+    spy = _run_sync_with_gap(
+        monkeypatch,
+        missing("请求超时：所有源均失败", evidence="spy", as_of=now_cn()),
+    )
+
+    assert len(spy.records) == 1
+    record = spy.records[0]
+    assert record["data_point"] == "index:sh"
+    assert record["error_type"] == "timeout"
+    assert spy.resolved == []
+
+
+def test_run_sync_resolves_gap_for_successful_task(monkeypatch) -> None:
+    spy = _run_sync_with_gap(
+        monkeypatch,
+        ok({"index": "sh"}, evidence="spy", as_of=now_cn()),
+    )
+
+    assert spy.records == []
+    assert spy.resolved[0]["data_point"] == "index:sh"

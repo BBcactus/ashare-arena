@@ -56,6 +56,7 @@ EXPECTED_TABLES = {
     "market_source",
     "market_source_capability",
     "market_source_health",
+    "market_data_gap",
     # marketdata · 历史口径补齐
     "emotion_daily",
     "seal_snapshot",
@@ -151,6 +152,7 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "market_source",
     "market_source_capability",
     "market_source_health",
+    "market_data_gap",
     # trading 表有自己的时间列（submitted_at/traded_at/created_at），无 ingested_at
     "capital_account",
     "oms_order",

@@ -29,6 +29,7 @@ from app.marketdata.domain.source_health import (
     SourceHandle,
     SourceHealthStorePort,
     failure_kind,
+    note_source,
     source_scope,
 )
 from app.shared.kernel.data_capability import DataCapability
@@ -226,7 +227,7 @@ class SourceRouter:
     ) -> Any:
         handles = await self._selector.order(capability, method)
         if not handles:
-            raise AllSourcesUnavailable(capability, attempts=[])
+            raise AllSourcesUnavailable(capability, attempts=[], last_ok_at=None)
         preferred = await self._selector.preferred(capability, method)
         errors: list[dict[str, Any]] = []
         for handle in handles:
@@ -276,8 +277,18 @@ class SourceRouter:
                 self._selector.invalidate(capability)
             if transition is not None:
                 await self._emit(transition)
+            # P3 provenance：作用域已退出，但采集用例在返回后还要写库，
+            # 把命中的源留在 contextvar 里供 `last_source()` 读取。
+            note_source(handle.name)
             return result
-        raise AllSourcesUnavailable(capability, attempts=errors)
+        raise AllSourcesUnavailable(
+            capability,
+            attempts=errors,
+            last_ok_at=max(
+                (h.last_ok_at for h in handles if h.last_ok_at is not None),
+                default=None,
+            ),
+        )
 
     def _validate(self, handle: SourceHandle, result: Any) -> None:
         spec = capability_spec(handle.name, handle.capability)

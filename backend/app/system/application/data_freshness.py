@@ -111,6 +111,29 @@ class CheckDataFreshness:
                     message=check.message,
                 )
             )
+        # 采集缺口（P3 `market_data_gap`）：全源失败/单源无等价源不是「表停在旧日期」
+        # 能表达的，单独一条 kind=source_gap，带上数据点与错误类型。
+        for gap in report.source_gaps:
+            severity: HealthSeverity = (
+                "fail" if gap.error_type == "all_sources_failed" else "warn"
+            )
+            where = gap.data_point if not gap.code else f"{gap.data_point}:{gap.code}"
+            alerts.append(
+                FreshnessAlert(
+                    kind="source_gap",
+                    table=gap.data_point,
+                    status=gap.error_type,
+                    severity=severity,
+                    latest=None,
+                    expected=report.latest_trade_date.isoformat(),
+                    lag_days=None,
+                    message=(
+                        f"{where} 采集缺口：{gap.error_type}"
+                        f"（尝试 {gap.attempts} 次，最近 "
+                        f"{to_beijing_iso(gap.last_seen_at)}）"
+                    ),
+                )
+            )
         for alert in alerts:
             logger.warning("盘后数据新鲜度告警：%s", alert.message)
         if not alerts:
@@ -127,6 +150,7 @@ class CheckDataFreshness:
             "ok": not alerts,
             "alert_count": len(alerts),
             "summary": report.summary,
+            "source_gaps": [gap.to_payload() for gap in report.source_gaps],
             "alerts": [alert.to_payload() for alert in alerts],
         }
 

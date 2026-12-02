@@ -107,14 +107,27 @@ class AllSourcesUnavailable(DataUnavailable):
         capability: Any,
         *,
         attempts: list[dict[str, Any]] | None = None,
+        last_ok_at: Any | None = None,
         message: str | None = None,
     ) -> None:
         self.capability = capability
         self.attempts = list(attempts or [])
+        self.last_ok_at = last_ok_at
         if message is None:
-            tried = ", ".join(str(a.get("source", "?")) for a in self.attempts) or "（无）"
-            message = f"能力 {capability} 下所有候选源均不可用；已尝试：{tried}"
+            tried = (
+                "；".join(
+                    f"{a.get('source', '?')}（{a.get('error', '失败')}）"
+                    for a in self.attempts
+                )
+                or "无候选源"
+            )
+            tail = f"；最后成功 {last_ok_at.isoformat()}" if last_ok_at is not None else ""
+            message = f"{capability} 所有源均不可用：{tried}{tail}"
         super().__init__(
             message,
-            detail={"capability": str(capability), "attempts": self.attempts},
+            detail={
+                "capability": str(capability),
+                "attempts": self.attempts,
+                "last_ok_at": last_ok_at.isoformat() if last_ok_at is not None else None,
+            },
         )

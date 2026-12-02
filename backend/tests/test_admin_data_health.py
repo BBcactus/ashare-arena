@@ -137,6 +137,20 @@ def _schema() -> MetaData:
         Column("started_at", DateTime(timezone=True)),
         Column("error", Text),
     )
+    # 采集缺口（P3）：GetDataHealth 只读未解决行
+    Table(
+        "market_data_gap",
+        metadata,
+        Column("trade_date", Date),
+        Column("data_point", Text),
+        Column("code", Text),
+        Column("source", Text),
+        Column("error_type", Text),
+        Column("attempts", Integer),
+        Column("first_seen_at", DateTime(timezone=True)),
+        Column("last_seen_at", DateTime(timezone=True)),
+        Column("resolved_at", DateTime(timezone=True)),
+    )
     # 板块资金影子对拍留档：GetDataHealth 会读它（有偏差才进 anomalies）
     Table(
         "sector_flow_recon",
@@ -857,3 +871,27 @@ async def test_orphan_archive_refuses_a_live_account(db):
     assert outcome.allowed is False
     assert "不是孤儿账户" in (outcome.refusal or "")
     assert _account_row(session, metadata)["archived_at"] is None
+
+
+async def test_open_source_gaps_only_returns_unresolved_rows_for_the_day(db):
+    metadata, session = db
+    gap = metadata.tables["market_data_gap"]
+    at = datetime(2026, 11, 23, 15, 10, tzinfo=CN_TZ)
+    session.execute(
+        gap.insert(),
+        [
+            {"trade_date": EXPECTED_TRADE_DATE, "data_point": "index", "code": "sh",
+             "source": "", "error_type": "all_sources_failed", "attempts": 2,
+             "first_seen_at": at, "last_seen_at": at, "resolved_at": None},
+            {"trade_date": EXPECTED_TRADE_DATE, "data_point": "pools", "code": "",
+             "source": "eastmoney", "error_type": "timeout", "attempts": 1,
+             "first_seen_at": at, "last_seen_at": at, "resolved_at": at},
+        ],
+    )
+    session.commit()
+
+    report = await _run(session)
+
+    assert [g.data_point for g in report.source_gaps] == ["index"]
+    assert any("采集缺口" in item.message for item in report.anomalies)
+    assert report.source_gaps[0].attempts == 2

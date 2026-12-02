@@ -39,9 +39,11 @@ def test_batch_outcomes(members, result):
 async def test_one_shared_read_with_projected_modules_and_no_out_of_session_reads(monkeypatch):
     moment = datetime(2026, 11, 27, 10, 15, tzinfo=CN_TZ)
     calendar = SimpleNamespace(is_trading_day=lambda d, today: is_trading_day(d))
+    index_snapshot = ok({"groups": [{"group": "cn", "label": "国内", "items": [
+        {"key": "sh", "name": "上证", "price": 3600.0, "change_pct": 0.01,
+         "as_of": moment.isoformat(), "source": "live", "final": False}]}]}, as_of=moment)
     market = SimpleNamespace(calendar=SimpleNamespace(get_calendar=AsyncMock(return_value=calendar)),
-        index_quote_source=SimpleNamespace(index_quotes=AsyncMock(return_value=[
-            {"name": "上证", "price": 3600, "as_of": moment.isoformat(), "change_pct": 0.01}])),
+        list_indexes=SimpleNamespace(execute=AsyncMock(return_value=index_snapshot)),
         get_market_breadth=SimpleNamespace(execute=AsyncMock(return_value=ok(
             {"limit_up_count": 420, "limit_down_count": None, "broken_board_count": 31, "advancing_count": 3000},
             as_of=moment))),
@@ -60,7 +62,7 @@ async def test_one_shared_read_with_projected_modules_and_no_out_of_session_read
     assert set(items[0].payload["modules"]) == {"indexes", "pools", "breadth"}
     assert items[0].payload["modules"]["pools"]["limit_up_count"] == 420
     assert items[1].payload["modules"]["overseas"]["gap"]
-    assert market.index_quote_source.index_quotes.await_count == market.get_market_breadth.execute.await_count == 1
+    assert market.list_indexes.execute.await_count == market.get_market_breadth.execute.await_count == 1
     for closed in (moment.replace(hour=23), moment.replace(hour=12), moment + timedelta(days=1)):
         assert await publish_market_slot(market, store, closed) == 0
     assert publish.await_count == 2 and store.list_policies.await_count == 1
@@ -95,8 +97,6 @@ async def test_indexes_module_reads_the_same_live_snapshot_as_market_indexes(mon
         calendar=SimpleNamespace(get_calendar=AsyncMock(return_value=SimpleNamespace(
             is_trading_day=lambda d, today: True))),
         list_indexes=SimpleNamespace(execute=AsyncMock(return_value=snapshot)),
-        index_quote_source=SimpleNamespace(
-            index_quotes=AsyncMock(side_effect=AssertionError("不要再用腾讯口径"))),
     )
     store = SimpleNamespace(list_policies=AsyncMock(return_value=[
         WakePolicyRecord(1, [MARKET_FEED], {}, 2, {"market_feed": {"modules": ["indexes"]}}),
@@ -111,7 +111,6 @@ async def test_indexes_module_reads_the_same_live_snapshot_as_market_indexes(mon
     assert [item["key"] for item in module["items"]] == ["sh"]
     assert module["items"][0]["source"] == "live"
     assert module["gap"] == "指数报价覆盖 1/6"
-    market.index_quote_source.index_quotes.assert_not_awaited()
 
 
 def test_render_backlog_keeps_ids_and_range_and_each_news():
