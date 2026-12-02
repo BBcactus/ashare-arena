@@ -277,6 +277,11 @@ class Order:
     queued_at: datetime | None = None  # 首次入队时刻
     queue_ref_volume: int | None = None  # 上一轮的累计成交量基准（差分出区间成交）
     queue_ref_seal: int | None = None  # 上一轮的封单量基准（差分出撤单让位）
+    # 执行链增量（docs/design/execution-chain.md §4.2）：只做归因/排序，不参与账务。
+    origin: str = "agent"  # agent|risk_trigger|conditional|replace|admin|liquidation
+    parent_trigger_id: int | None = None  # 子单指回 oms_order_trigger.id
+    replaces_order_id: int | None = None  # 改单：旧订单 id
+    priority: int = 100  # 撮合排序：保护子单 10、条件子单 50、普通单 100
 
     @property
     def remaining_qty(self) -> int:
