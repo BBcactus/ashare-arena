@@ -2,7 +2,7 @@
 title: 事件类型目录
 aliases: [Event Catalog, 事件目录]
 status: stable
-updated: 2026-11-28
+updated: 2026-12-02
 tags: [doc/spec, domain/shared, domain/events]
 code_anchor: [backend/app/shared/events/domain/catalog.py]
 ---
@@ -45,14 +45,14 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 
 ### risk（4 类）
 
-前两类来自持仓巡检。日亏损熔断由下单风控或巡检重估触发，异常下单熔断由下单路径触发。四类均写 `origin=rule`，且进入 Owner 站内信白名单。表中 `agent_key` 优先 Agent ID，再退回 `p{principal_id}` 或 `a{account_id}`。[持仓规则](../backend/app/system/domain/pulse_rules.py) · [日亏损熔断](../backend/app/trading/application/breaker.py) · [异常下单熔断](../backend/app/trading/application/anomaly.py)
+前两类来自持仓巡检。日亏损熔断由下单风控或巡检重估触发，异常下单熔断由下单路径触发。四类均写 `origin=rule`，且进入 Owner 站内信白名单。表中 `agent_key` 优先 Agent ID，再退回 `p{principal_id}` 或 `a{account_id}`；`risk.daily_loss_limit` 的 dedupe 自 item 385 起按**账户**（`account_id`）而不是 `agent_key`，否则同一 agent 的第二个账户触发时事件会被去重吞掉。[持仓规则](../backend/app/system/domain/pulse_rules.py) · [日亏损熔断](../backend/app/trading/application/breaker.py) · [异常下单熔断](../backend/app/trading/application/anomaly.py)
 
 | type | 中文名 | 级别 | 触发条件 | payload 主要字段 | 唤醒候选 | dedupe_key |
 |---|---|---|---|---|---|---|
 | `risk.stop_loss` | 止损提醒 | P0 | `(现价−成本)/成本 ≤ −7%`，只发提醒 | `account_id, principal_id, code, cost_price, price, return_pct, qty_total` | 账户 | `pulse:risk.stop_loss:{day}:{code}` |
 | `risk.take_profit` | 止盈提醒 | P1 | `(现价−成本)/成本 ≥ 10%`，只发提醒 | 同上 | 账户 | `pulse:risk.take_profit:{day}:{code}` |
 | `risk.anomaly_pause` | 异常熔断 | P0 | 异常开单触发置位。默认单笔金额 > 20 万，或本单之前一小时已 20 笔、当日已 100 笔 | `agent_id, principal_id, account_id, day, rule, count, threshold, hint` | 账户 | `anomaly:{agent_key}:{rule}:{day}` |
-| `risk.daily_loss_limit` | 日亏损熔断 | P0 | 相对期初权益的日亏损达到 mandate 上限并置位 | `agent_id, principal_id, account_id, day, loss_pct, limit_pct, equity, day_start_equity, hint` | 账户 | `dailyloss:{agent_key}:{day}` |
+| `risk.daily_loss_limit` | 日亏损熔断 | P0 | 相对期初权益的日亏损达到 mandate 上限并置位（**账户级**：只冻结该账户，不连带同 agent 的其他账户） | `agent_id, principal_id, account_id, account_name, day, loss_pct, limit_pct, equity, day_start_equity, hint` | 账户 | `dailyloss:{account_id}:{day}` |
 
 同一天两个账户对同一股票触发相同持仓提醒时，两个候选事实生成的键相同。首次入库行的 `account_id` 决定这一条事件的投递范围；后一次命中去重，没有独立唤醒。
 

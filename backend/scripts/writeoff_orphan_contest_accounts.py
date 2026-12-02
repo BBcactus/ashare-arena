@@ -21,6 +21,10 @@
   `withdrawable_cash` 会让资金三态自相矛盾，所以一并清零；`frozen_cash` 必须已是 0，
   否则整次中止（有冻结说明还有在途委托，不该清零）。
 - 账户保持 `archived_at`，不删除任何行；`user_capital` 不动（这些钱本来就没有归属池）。
+- 现金非零时**同一事务补一条 `oms_ledger` 流水**（`type='writeoff'`，`delta_cash=-cash`，
+  `balance_after=0`，dedupe `writeoff:{account_id}`）：清零不是交易亏损，账本必须记这笔
+  流出，否则日终 `net_flow` 为 0，日历会把 -99,930.99 当成当日交易亏损（item 385）。
+  这条规则只对**以后**的清零生效，历史数据不回填（由 owner 另行批准）。
 - 每个账户写一条审计 `trading.account.balance_writeoff`（`shared.audit.record`，
   与余额更新同一事务），`detail` 记原值、原因、备份文件路径。
 
@@ -54,6 +58,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record
 from app.shared.infra.db import dispose_engine, session_scope
+from app.shared.kernel.time import now_cn, trade_date_of
 
 ZERO = Decimal("0.00")
 
@@ -113,6 +118,21 @@ _UPDATE_SQL = text(
     """
 )
 
+# 清零 = 资金流出账户，补一条账本流水让日终 net_flow 对得上（item 385）。
+# dedupe_key 固定到账户，重复执行不会二次记账（部分唯一索引 uq_oms_ledger_dedupe）。
+_LEDGER_SQL = text(
+    """
+    INSERT INTO oms_ledger
+           (account_id, trade_date, type, delta_cash, delta_qty, balance_after,
+            ref_id, note, dedupe_key)
+    SELECT :account_id, :trade_date, 'writeoff', :delta_cash, 0, 0,
+           NULL, :note, :dedupe_key
+     WHERE NOT EXISTS (
+           SELECT 1 FROM oms_ledger WHERE dedupe_key = :dedupe_key
+     )
+    """
+)
+
 
 @dataclass(frozen=True, slots=True)
 class Candidate:
@@ -151,6 +171,7 @@ class WriteoffResult:
     cash_before: Decimal
     initial_capital_before: Decimal
     withdrawable_cash_before: Decimal
+    ledger_written: bool
 
 
 def _to_decimal(value: object) -> Decimal:
@@ -221,6 +242,7 @@ def render(rows: list[Candidate], *, apply: bool) -> str:
 async def apply_writeoff(targets: list[Candidate], *, backup_file: Path) -> list[WriteoffResult]:
     results: list[WriteoffResult] = []
     wanted = {row.account_id for row in targets}
+    writeoff_day = trade_date_of(now_cn())
     async with session_scope() as session:
         # 在事务里重新取并加行锁：值与归属以锁住后读到的为准，防止只读清单之后被改过。
         locked = {row.account_id: row for row in await load_candidates(session, lock=True)}
@@ -241,6 +263,20 @@ async def apply_writeoff(targets: list[Candidate], *, backup_file: Path) -> list
             if updated.rowcount != 1:
                 raise RuntimeError(f"account={row.account_id} 更新影响 {updated.rowcount} 行，中止")
             trace_id = f"writeoff-orphan-contest:{uuid4().hex}"
+            ledger_written = False
+            if row.cash != ZERO:
+                dedupe_key = f"writeoff:{row.account_id}"
+                ledger = await session.execute(
+                    _LEDGER_SQL,
+                    {
+                        "account_id": row.account_id,
+                        "trade_date": writeoff_day,
+                        "delta_cash": -row.cash,
+                        "note": f"{WRITEOFF_REASON}; balance writeoff {_money(row.cash)}",
+                        "dedupe_key": dedupe_key,
+                    },
+                )
+                ledger_written = ledger.rowcount == 1
             audit = await record(
                 session,
                 AuditRecord(
@@ -266,6 +302,7 @@ async def apply_writeoff(targets: list[Candidate], *, backup_file: Path) -> list
                         "withdrawable_cash_before": str(row.withdrawable_cash),
                         "withdrawable_cash_after": "0.00",
                         "frozen_cash": str(row.frozen_cash),
+                        "ledger_type": "writeoff" if ledger_written else None,
                     },
                 ),
             )
@@ -277,6 +314,7 @@ async def apply_writeoff(targets: list[Candidate], *, backup_file: Path) -> list
                     cash_before=row.cash,
                     initial_capital_before=row.initial_capital,
                     withdrawable_cash_before=row.withdrawable_cash,
+                    ledger_written=ledger_written,
                 )
             )
     return results
@@ -289,6 +327,7 @@ def render_results(results: list[WriteoffResult]) -> str:
             f"  ✓ account={item.account_id} cash {_money(item.cash_before)} → 0.00"
             f" | initial {_money(item.initial_capital_before)} → 0.00"
             f" | withdrawable {_money(item.withdrawable_cash_before)} → 0.00"
+            f" | ledger={'writeoff' if item.ledger_written else '未写（现金本就是 0）'}"
             f" | audit_id={item.audit_id} trace={item.trace_id}"
         )
     return "\n".join(lines)

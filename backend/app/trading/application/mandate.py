@@ -65,12 +65,21 @@ async def record_day_start_equity(
 
     已有基准的账户跳过；持仓缺估值（`last_price <= 0`）的账户记 `gap` 不写，
     等数据修好后由首次买入惰性补齐或人工重跑——缺数据不填 0，是铁律。
+
+    item 385 两条修订：
+    - **已归档账户跳过**：归档时余额可能已被清零，再记基准没有意义，也会让旧基准
+      看起来「今天有效」；
+    - **权益非正时清掉旧基准**：此前只记 gap、保留上一次的 `day_start_equity`，巡检
+      随后拿它算出「亏 100%」。现在写 `NULL`，下游一律按「无法计算」处理。
     """
     as_of = now or now_cn()
     today = trade_date_of(as_of)
     accounts = await repo.list_accounts()
     rows: list[dict] = []
     for account in accounts:
+        if account.archived:
+            rows.append({"account_id": account.id, "status": "skipped", "reason": "archived"})
+            continue
         if _has_baseline(account, today):
             rows.append({"account_id": account.id, "status": "skipped"})
             continue
@@ -86,7 +95,18 @@ async def record_day_start_equity(
             )
             continue
         if snapshot.equity <= 0:
-            rows.append({"account_id": account.id, "status": "gap", "gap": "equity_not_positive"})
+            # 保留旧基准 = 明天巡检拿 0 权益对昨天的基准，必然「亏 100%」
+            account.day_start_equity = None
+            account.day_start_date = None
+            await repo.save_account(account)
+            rows.append(
+                {
+                    "account_id": account.id,
+                    "status": "gap",
+                    "gap": "equity_not_positive",
+                    "baseline_cleared": True,
+                }
+            )
             continue
         account.day_start_equity = snapshot.equity
         account.day_start_date = today

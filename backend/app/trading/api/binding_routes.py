@@ -25,9 +25,10 @@ from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import InvalidArgument, NotFound
+from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import now_cn, trade_date_of
+from app.trading.application import breaker as breaker_uc
 from app.trading.application.binding import (
     ArchivePersonalAccount,
     BindAccount,
@@ -90,6 +91,14 @@ class MyAccountRulesBody(BaseModel):
     allowed_playbooks: list[str] | None = None
 
 
+class MyBreakerClearBody(BaseModel):
+    """用户自助解除日亏损熔断。`note` 写进审计与熔断备注（可空）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    note: str = Field("", max_length=200, description="解除原因，留空也行")
+
+
 class BindBody(BaseModel):
     account_id: UUID = Field(...)
     is_default: bool = False
@@ -126,12 +135,28 @@ async def _owned_account(repo, session, user, account_id: UUID, *, for_update: b
     return account
 
 
+async def _active_daily_loss_breaker(repo, account) -> dict[str, object] | None:
+    """该账户当日生效中的日亏损熔断（账户级，跨日/已解除返回 None）。
+
+    `get_breaker` 只按 kind 取当天那行；`is_active` 再挡掉已解除的。归档账户也照常
+    返回——owner 需要在归档账户里看见并解除误触发的熔断。
+    """
+    if account.id is None:
+        return None
+    today = trade_date_of(now_cn())
+    breaker = await repo.get_breaker(account.id, today)
+    if breaker is None or not breaker.is_active(today):
+        return None
+    return breaker.to_payload()
+
+
 def _account_payload(
     account,
     *,
     bound_agent_ids: list[UUID] | None = None,
     market_value: Decimal | None = None,
     contest_lock: dict[str, object] | None = None,
+    breaker: dict[str, object] | None = None,
 ) -> dict[str, object]:
     payload: dict[str, object] = {
         "account_id": account.id,
@@ -147,6 +172,9 @@ def _account_payload(
         "available_cash": float(account.available_cash),
         "archived_at": account.archived_at,
         "archived": account.archived,
+        # item 385：熔断按账户展示（null = 当日无生效熔断），前端横幅直接用这个字段，
+        # 不要再去 `/risk/breakers` 全量列表里按 agent 猜。
+        "breaker": breaker,
         # 账户主打法 id（NULL = 跟随 agent 主打法）；生效 key/来源由
         # `effective_playbook_fields` 统一解析（/my/accounts、account_query、绑定入口共用）
         "playbook_id": account.playbook_id,
@@ -297,6 +325,7 @@ async def my_accounts(
                             account,
                             bound_agent_ids=[b.agent_id for b in bindings],
                             contest_lock=await _contest_lock_fields(repo, account),
+                            breaker=await _active_daily_loss_breaker(repo, account),
                         ),
                         **fields,
                     }
@@ -333,6 +362,7 @@ async def my_account_detail(user: UserDep, request: Request, account_id: UUID):
         )
         activity = await repo.count_account_activity(account.id)
         contest_lock = await _contest_lock_fields(repo, account)
+        breaker = await _active_daily_loss_breaker(repo, account)
     return api_ok(
         {
             **_account_payload(
@@ -340,11 +370,69 @@ async def my_account_detail(user: UserDep, request: Request, account_id: UUID):
                 bound_agent_ids=[b.agent_id for b in bindings],
                 market_value=market_value,
                 contest_lock=contest_lock,
+                breaker=breaker,
             ),
             **playbook,
             "activity": activity,
             "position_count": len(positions),
             "gaps": [f"{code}:quote.missing" for code in missing],
+        }
+    )
+
+
+@router.post("/my/accounts/{account_id}/breaker/clear")
+async def clear_my_account_breaker(
+    user: UserDep,
+    request: Request,
+    account_id: UUID,
+    body: MyBreakerClearBody | None = None,
+):
+    """用户自助解除**自己账户**当日的日亏损熔断（item 385）。
+
+    口径：
+    - 只认账户：不传 breaker_id，按 `(account_id, today, daily_loss)` 找，天然不会
+      越权到别人的账户（归属校验同 `/my/accounts`，他人账户一律 404 `account.not_found`）；
+    - 只解熔断闸门：当日亏损 mandate 仍独立判定，权益仍在阈值下方时开新仓还会被
+      `risk.mandate.daily_loss` 拒——「解除即恢复」只在权益回到线上之后成立；
+    - 留痕：审计 `risk.breaker.clear`（与 owner/admin 同一 action），`cleared_by=user:<name>`，
+      `cleared_at` 由 repo 写，不删行；重复调用返回 409 `risk.breaker.not_active`。
+    """
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        account = await _owned_account(repo, repo.session, user, account_id)
+        today = trade_date_of(now_cn())
+        breaker = await repo.get_breaker(account.id, today)
+        if breaker is None or not breaker.is_active(today):
+            raise Conflict("该账户当日没有生效中的日亏损熔断", code="risk.breaker.not_active")
+        cleared = await breaker_uc.clear_breaker(
+            repo, breaker.id or 0, by=f"user:{user.username}", note=body.note if body else ""
+        )
+        await audit_record(
+            repo.session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=str(user.user.id),
+                action="risk.breaker.clear",
+                subject_type="breaker",
+                subject_id=str(breaker.id),
+                result="success",
+                detail={
+                    "account_id": breaker.account_id,
+                    "kind": str(breaker.kind),
+                    "via": "my_accounts",
+                    "note": body.note if body else "",
+                    "loss_pct": str(breaker.loss_pct),
+                    "limit_pct": str(breaker.limit_pct),
+                },
+            ),
+        )
+        await repo.commit()
+    return api_ok(
+        {
+            **cleared.to_payload(),
+            "account_id": account.id,
+            "account_name": account.name,
+            "gate_open": True,
         }
     )
 

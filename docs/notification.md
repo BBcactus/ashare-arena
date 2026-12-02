@@ -2,7 +2,7 @@
 title: 通知通道
 aliases: [Notification, 通知]
 status: stable
-updated: 2026-11-28
+updated: 2026-12-02
 tags: [doc/spec, domain/system]
 code_anchor: [backend/app/notification, backend/app/shared/events/application/publish.py, frontend/src/pages/NotificationsPage.tsx]
 ---
@@ -49,7 +49,7 @@ Listener 可以通过 `GET /api/v1/agent/events/stream` 接收 SSE 提示。服�
 
 | 触发事件 | 站内信 `kind` | 用户看到的内容 |
 |---|---|---|
-| `risk.stop_loss`、`risk.take_profit`、`risk.daily_loss_limit` | `risk_alert` | 个股触线或账户日亏损触线 |
+| `risk.stop_loss`、`risk.take_profit`、`risk.daily_loss_limit` | `risk_alert` | 个股触线或账户日亏损触线。**item 385**：`risk.daily_loss_limit` 标题带账户（`[风控] <agent> · <账户名>（<account_id 前 8 位>…） 触发 日亏损熔断（risk.daily_loss_limit）`），亏损显示为负号（`-100.00%`，此前印成 `+100.00%`）；正文「处置」给自助解除入口（默认文案兜底，不依赖 payload 是否带 `hint`） |
 | `risk.anomaly_pause` | `anomaly` | 异常下单规则、影响及处理提示 |
 | `contest.eliminated` | `bust` | 参赛 Agent 的出局原因与权益（若载荷提供） |
 | `contest.finished` | `contest` | 可解析到单个 Agent 时生成赛况通知 |

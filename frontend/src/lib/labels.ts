@@ -684,7 +684,8 @@ export type LedgerType =
   | "contest_refund"
   | "capital_in"
   | "capital_out"
-  | "liquidate";
+  | "liquidate"
+  | "writeoff";
 
 export const LEDGER_TYPE_LABEL: Record<LedgerType, string> = {
   buy: "买入",
@@ -696,6 +697,7 @@ export const LEDGER_TYPE_LABEL: Record<LedgerType, string> = {
   capital_in: "资金转入",
   capital_out: "资金转出",
   liquidate: "退赛折算",
+  writeoff: "运维清零",
 };
 
 /**

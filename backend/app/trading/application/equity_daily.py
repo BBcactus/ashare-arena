@@ -58,7 +58,9 @@ class SnapshotDailyEquity:
             }
 
         prev = previous_trading_day(day)
-        accounts = await self.repo.list_accounts()
+        # 已归档账户不再续写日终快照（item 385）：归档后余额可能被清零，继续写只会
+        # 产出一串 0/0 的「亏损日」，日历与权益曲线都会失真。历史行保留。
+        accounts = [a for a in await self.repo.list_accounts() if not a.archived]
         # 持仓一次批量取（行情也要一次批量问），但单个账户查询失败只记它自己失败：
         # 失败隔离不能因为「批量预取」就把整个收盘任务拖挂。
         held, failed = await self._positions_by_account(accounts)

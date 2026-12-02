@@ -222,6 +222,42 @@ def test_risk_alert_template_has_prefix_and_agent_name() -> None:
     assert "（600519）" not in title
 
 
+def test_risk_alert_template_names_account_and_shows_loss_as_negative() -> None:
+    """item 385：账户级熔断横幅要写清是哪个账户，亏损用负号（此前印成 +100.00%）。"""
+    account_id = "ea2fe31b-1111-2222-3333-444455556666"
+    title, body = render(
+        "risk_alert",
+        {
+            "agent_name": "awu-alpha",
+            "account_id": account_id,
+            "account_name": "比赛账户 #17",
+            "event_type": "risk.daily_loss_limit",
+            "loss_pct": "1.000000",
+            "limit_pct": "0.200000",
+            "equity": "0.00",
+            "day_start_equity": "99000.00",
+        },
+    )
+    assert title == "[风控] awu-alpha · 比赛账户 #17（ea2fe31b…） 触发 日亏损熔断（risk.daily_loss_limit）"
+    assert "当日亏损 -100.00%，阈值 20.00%" in body
+    assert "+100.00%" not in body
+    assert "账户" in body and "解除" in body
+
+
+def test_risk_alert_template_falls_back_to_account_id_without_name() -> None:
+    title, _ = render(
+        "risk_alert",
+        {
+            "agent_name": "awu-alpha",
+            "account_id": "89e3bc08-aaaa-bbbb-cccc-ddddeeeeffff",
+            "event_type": "risk.daily_loss_limit",
+            "loss_pct": "1.0",
+            "limit_pct": "0.03",
+        },
+    )
+    assert title == "[风控] awu-alpha · 账户 89e3bc08… 触发 日亏损熔断（risk.daily_loss_limit）"
+
+
 def test_bust_template_has_prefix_and_agent_name() -> None:
     title, body = render(
         "bust",

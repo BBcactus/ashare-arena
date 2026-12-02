@@ -43,8 +43,13 @@ class FakeRepo:
         self.ledger: list = []
         self.bindings: dict[int, list] = {}
         self.contest_gates: dict[int, ContestTradeGate] = {}
+        self.breakers: dict[tuple[int, object], object] = {}
         self.commits = 0
         self._account_seq = 0
+
+    async def get_breaker(self, account_id: int, day, *, kind=None):
+        """item 385：`/my/accounts` 会带当日生效的日亏损熔断，缺省没有。"""
+        return self.breakers.get((account_id, day))
 
     # ---- 本金池
     async def ensure_user_capital(self, principal_id, *, total, available):

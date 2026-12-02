@@ -2,7 +2,7 @@
 title: 风控引擎
 aliases: [Risk Control, 风控]
 status: stable
-updated: 2026-11-27
+updated: 2026-12-02
 tags: [doc/reference, domain/trading]
 code_anchor: [backend/app/trading]
 ---
@@ -274,12 +274,14 @@ agent 上做）。其中 `autoexec_enabled` 是例外：它是 `agent` 表的一
 |---|---|
 | 种类 | 只有 `daily_loss`（`BreakerKind.DAILY_LOSS`），表 `risk_breaker`，唯一键「账户 × 交易日 × 种类」 |
 | 触发 | ①下单链路：本单触发 `risk.mandate.daily_loss` 时同事务置位；②盘中巡检：`PulseEngine` 每轮 `scan_daily_loss()` 重估所有账户权益，亏到该 agent mandate 的线就置位（账户不下单也会被盯住） |
+| 巡检范围（item 385） | **只巡检未归档账户**；`day_start_date != 当日` 视为「无基准」（gap `account:{id}.baseline.stale`）；`equity <= 0` 记 gap `account:{id}.equity.not_positive`，**不判亏损、不置位**。09:20 记基准时，已归档账户跳过、权益非正的账户**清空旧基准**（`day_start_equity/date = NULL`），否则清零后的账户会拿归档前的旧基准算出「亏 100%」 |
 | 阈值 | 取该账户所属 agent 的 `max_daily_loss_pct`（经 `AgentProfilePort` 适配 identity）；查不到 agent 用平台默认 3% 并记 gap |
-| 效果 | **只拦买入**，拒单码 `risk.breaker.daily_loss`（`platform` 层）；卖出/撤单照常放行 |
-| 事件 | `risk.daily_loss_limit`（P0，origin=`rule`），dedupe `dailyloss:{agent}:{day}`，一天只投一次；载荷带 `agent_id/account_id/loss_pct/limit_pct/equity/day_start_equity` |
+| 效果 | **只拦买入**，拒单码 `risk.breaker.daily_loss`（`platform` 层）；卖出/撤单照常放行；拒单 detail 带 `account_id/account_name/resume`（自助解除路径） |
+| 事件 | `risk.daily_loss_limit`（P0，origin=`rule`），**按账户**去重：dedupe `dailyloss:{account_id}:{day}`（item 385 前是 `{agent}`，同 agent 第二个账户的事件会被吞）；载荷带 `agent_id/principal_id/account_id/account_name/loss_pct/limit_pct/equity/day_start_equity/hint` |
 | 生效期 | 当日有效（`Breaker.is_active(day)`），跨日自动失效，不写库 |
-| 解除 | 只能人工：`POST /api/v1/risk/breakers/{id}/clear`（owner 通道 + 审计 `risk.breaker.clear`），置 `status=cleared` 留痕不删行 |
-| 缺口 | 解除后**当日不再重新置位**（人工签字即当日放行，次日重新记基准）；熔断不影响 matcher 已有挂单（挂单仍可成交） |
+| 解除 | 三条路，全部留痕 `risk_breaker.status=cleared`（不删行）：①**账户所有者自助** `POST /api/v1/my/accounts/{account_id}/breaker/clear`（JWT，审计 `risk.breaker.clear`，`cleared_by=user:<name>`）；②owner 通道 `POST /api/v1/risk/breakers/{id}/clear`；③管理员 `POST /api/v1/admin/risk/breakers/{id}/clear`（审计 `admin.risk.breaker.clear`） |
+| 解除语义 | 解除只解**熔断闸门**。当日亏损 mandate 独立判定：权益仍在阈值下方时，开新仓仍被 `risk.mandate.daily_loss` 拒——「解除即恢复」只在权益回到线上后成立。解除后当日不再重新置位（人工签字即当日放行，次日重新记基准） |
+| 缺口 | 熔断不影响 matcher 已有挂单（挂单仍可成交）；前端 owner 账户页的自助解除按钮由后续切片接，本次先出后端字段 `breaker` / 解除接口 |
 
 #### O. `anomaly_pause` 异常熔断
 

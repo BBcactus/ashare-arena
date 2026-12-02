@@ -581,9 +581,13 @@ async def place_order(
                     code=CODE_DAILY_LOSS_BREAKER,
                     detail={
                         "breaker_id": breaker.id,
+                        "account_id": account.id,
+                        "account_name": account.name,
                         "loss_pct": str(breaker.loss_pct),
                         "limit_pct": str(breaker.limit_pct),
                         "day": today.isoformat(),
+                        # item 385：账户级自助解除入口（owner 也可请管理员按账户解除）
+                        "resume": f"POST /api/v1/my/accounts/{account.id}/breaker/clear",
                         "triggered_at": (
                             to_beijing_iso(breaker.triggered_at)
                             if breaker.triggered_at
