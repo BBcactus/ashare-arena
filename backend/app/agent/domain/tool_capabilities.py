@@ -172,6 +172,9 @@ TOOL_CAPABILITIES: dict[str, str] = {
 MARKET_READ_TOOLS: frozenset[str] = frozenset(
     {
         "quote_get",
+        "depth_get",
+        "speed_get",
+        "sector_speed_get",
         "overseas_get",
         "kline_get",
         "minute_get",
