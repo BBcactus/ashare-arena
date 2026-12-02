@@ -179,3 +179,21 @@ code_anchor: []
 | **audit_log** | 审计表，只 insert 不 update/delete，字段 actor_type/actor_id/action/subject/trace_id/result/detail |
 | **append-only** | 只追加不改不删，保证留痕不可篡改 |
 | **指标（metrics）** | prometheus-client 采集的技术指标（QPS/延迟/错误率）+ 业务指标（下单数/唤醒数/风控拒绝数） |
+
+## 九、执行链（设计拟引入，status: draft）
+
+> 来源：[`design/execution-chain.md`](design/execution-chain.md)。这些词在实现落地前只用于设计讨论；落地时本节转为稳定术语，其他文档不得再造同义词。
+
+| 术语 | 定义 | 禁止同义词 |
+|---|---|---|
+| **执行链** | 下单 → 前置风控 → 入队 → 撮合 → 成交/账务 → 撤单/改单 → 事件回灌的完整链路 | 交易链路、下单链路（口语可用，正式用「执行链」） |
+| **触发单** | 尚未成为订单的条件意图，存 `oms_order_trigger`；含保护单与条件单两类 | 条件委托、预埋单、智能单 |
+| **保护单（OCO）** | 买入时绑定的服务端止损/止盈二选一触发单；一腿触发后另一腿按剩余持仓重算 | 自动止损单（口语可用） |
+| **条件单** | 当日有效、由 trigger DSL 触发的独立委托意图；触发后只调用 `place_order` 下子单 | 算法单、智能单 |
+| **子单** | 触发单触发后用 `place_order` 下出的真实 `oms_order`；`parent_trigger_id` 指回触发单 | 触发单、保护单 |
+| **改单（replace）** | 同一经济委托的原子替换：撤旧建新、继承累计成交、只结算冻结差额 | 改价、重下、撤单重下 |
+| **批量撤单（cancel_all）** | 按账户/代码/方向撤销多笔在途委托；可选含触发单 | 一键撤单、全部撤单 |
+| **保护预留** | `oms_order_trigger.reserved_qty` 的逻辑预留，不写 `position.frozen_qty`；用于防超卖与查询展示 | 冻结保护量、影子冻结 |
+| **有效价格区间** | 涨跌停 ∩ 价格笼子的可申报区间，由 `effective_band()` 唯一计算 | 笼子（笼子只是其中一部分） |
+| **自成交** | 同一 principal 下不同账户在时间窗口内反向下单/成交；本平台不是撮合内对敲 | 洗售、wash trade（合规语境可用） |
+| **拒因（rejection）** | 前置拒单的结构化回执：`code/scope/message/price_band/counters/facts/resume/reject_id` | 拒单原因、错误信息（口语可用） |
