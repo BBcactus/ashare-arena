@@ -27,11 +27,17 @@ code_anchor: []
 - 验证（真实退出码）：
   - `ruff check app tests scripts` → All checks passed。
   - `mypy app` → **511 errors，与 `HEAD` 导出快照（`git archive HEAD` → `C:/Users/Administrator/tmp_p2_head`）逐条 diff 完全一致**（新增代码 0 error；存量条目仅因新增代码行号平移）。
-  - `pytest tests -q` → **4390 passed, 9 skipped, 3 failed**。三条失败全是共享开发库的数据残留（`test_contest_account_binding_db` 外键冲突、`test_pagination_envelope` 行数 183≠184、`test_query_param_contract` 库里 `change_pct=3.0044` 超出 ratio 值域），在 `HEAD` 导出快照上同样红（`HEAD` 全量：4365 passed / 6 failed / 1 error，其中 `test_migrations` / `test_schema` 两条是本片修掉的存量门禁）。
+  - `pytest tests -q` → **4391 passed, 9 skipped, 1 failed**（合并 `develop` 的去脆化提交 `dcf4900a` 后从 3 条降到 1 条）。剩下的是 `test_contest_account_binding_db::test_one_contest_account_per_agent_is_enforced_by_database`：共享开发库被别的 worktree 写了脏数据导致外键冲突，`HEAD` 快照上同样红（`HEAD` 全量：4365 passed / 6 failed / 1 error），非本片引入。
   - `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。
   - `PYTHONPATH=. python scripts/check_source_catalog.py` → `source catalog ok: 6 sources, 28 endpoints, 25 capabilities`。
   - `alembic current` == `alembic heads` == `20261260_market_source_health`（单头）。
 - 剩余风险：①`SOURCE_ROUTING_MODE` 默认 `legacy`，能力路由的收益要等显式切 `routed` 才生效——P3 放量前需要在演练环境跑一轮「关东财 QUOTE → 60s 内 cooling → 走腾讯」的验收；②`index_quote` 仍是旁路（`IndexQuoteCache` 直连东财），P3 补腾讯 `get_index_quotes` 后一并接入；③健康表在请求路径上的写放大只做了「迁移才写 + 15s flush」，1000 次 `get_quote` 的写次数属估算（≤2 次迁移写 + 1 次 flush），未做压测；④P1 遗留的两条契约门禁（`test_migrations::test_single_head`、`test_schema::test_all_tables_registered`）在本片一并补上 `market_source*` 三张表与 20261259/20261260 两个 revision。
+
+### ✅ 已落地：两个共享真库数据断言去脆化（2026-12-02 报）
+
+- 问题：`test_pagination_envelope.py::test_lhb_seats_and_profiles_return_all` 写死 `lhb_seat_stats` 184 行，item 390 重新导出后是 183（seed `lhb_seat_stats: 183`），真库一换快照就红；`test_query_param_contract.py::test_ratio_fields_stay_within_unit_range` 用 `abs(ratio) <= 1` 当单位判据，盘中走东财实时源时撞上 `688845 N…`（科创板上市首日无涨跌幅限制，+285.04% → ratio 2.8504）——这不是库里的脏数据（`kline_daily` 最新日越界行 0），是合法行情。
+- 修法：席位/画像总数从响应里取，只断「>50（测得出旧 limit=50 截断）/ ≤200（默认页一次取全）/ 信封与翻页自洽」；比例校验对 `N`（上市首日）/`C`（创业·科创板第 2–5 日）行的 `change_pct` 只守下界 `≥ -1`（跌不可能超过 -100%），其余行仍守 `[-1,1]`。
+- 验证（真实退出码）：`pytest tests/test_pagination_envelope.py tests/test_query_param_contract.py -q` → 22 passed；`ruff check` 两文件 → All checks passed；mypy 两个改动文件 0 error（全项目存量 459 条未变）；`python scripts/check_docs.py` → 0 error(s) 0 warning(s)。
 
 ### ✅ 已落地：P1 合一源注册表（item 393，2026-12-02 报）
 

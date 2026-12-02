@@ -370,6 +370,16 @@ def _as_number(value: Any) -> float | None:
     return None
 
 
+def _is_new_listing(row: dict[str, Any]) -> bool:
+    """上市首日 `N` / 创业·科创板第 2–5 日 `C`：当日无涨跌幅限制，涨幅可以远超 100%。
+
+    这类行的 `change_pct` 是 ratio 也可能 >1（如 +285.04% → 2.8504），不能用 [-1,1]
+    当单位判据；跌幅仍受「价格不为负」约束，所以下界仍然成立。
+    """
+    name = row.get("name")
+    return isinstance(name, str) and name.strip()[:1] in {"N", "C"}
+
+
 def _ratio_violations(
     value: Any, path: str, exempt: dict[str, str]
 ) -> tuple[list[str], int]:
@@ -382,6 +392,7 @@ def _ratio_violations(
     hits: list[str] = []
     checked = 0
     if isinstance(value, dict):
+        unbounded_upper = _is_new_listing(value)
         for key, item in value.items():
             field = f"{path}.{key}" if path else key
             if key.endswith(("_pct", "_rate")) and (
@@ -396,7 +407,12 @@ def _ratio_violations(
                     )
                     continue
                 checked += 1
-                if abs(number) > 1:
+                # 新股首日/前五日的 change_pct 上界不适用（无涨跌幅限制），只守下界。
+                if unbounded_upper and key == "change_pct":
+                    out_of_range = number < -1
+                else:
+                    out_of_range = abs(number) > 1
+                if out_of_range:
                     hits.append(
                         f"{field} = {item!r} 超出 [-1,1]：ratio 字段存 0.2 不是 20"
                         "（docs/standards/api-contract.md §5.1）"
@@ -455,6 +471,15 @@ def test_ratio_checker_ignores_missing_values_but_still_catches_percent() -> Non
     hits, checked = _ratio_violations(percent, "/api/v1/market/ranking", {})
     assert checked == 1
     assert hits and "超出 [-1,1]" in hits[0]
+
+    # 上市首日（N）/ 第 2–5 日（C）无涨跌幅限制：+285.04% → ratio 2.8504 是合法值，
+    # 不能当单位错；但跌不可能低于 -100%，-2 仍要报。
+    new_listing = [{"code": "688845", "name": "N某某", "change_pct": 2.8504}]
+    hits, checked = _ratio_violations(new_listing, "/api/v1/market/ranking", {})
+    assert hits == [] and checked == 1
+    broken = [{"code": "688845", "name": "C某某", "change_pct": -2.0}]
+    hits, checked = _ratio_violations(broken, "/api/v1/market/ranking", {})
+    assert hits and checked == 1
 
 
 # -- 枚举标签覆盖：后端每个 StrEnum 成员，前端都要有中文名 -------------------------
