@@ -25,6 +25,7 @@ code_anchor: []
   - `mypy` 改动 8 个文件 → 改动行 0 新错；扫出的存量错误均落在未改动行（`publish.py:328/329/486`、`notification/domain/models.py:114`、`repository.py:373` 等）。
   - `pytest tests/test_data_freshness.py tests/test_notifications.py tests/test_admin_notifications.py tests/test_labels_inventory.py tests/test_event_catalog.py -q` → **76 passed, 1 skipped**
   - `pytest tests/test_publish_wake_budgets.py tests/test_event_hub.py tests/test_event_audience.py tests/test_agent_events_scope.py tests/test_schedule_events.py tests/test_event_catalog.py tests/test_event_render.py tests/test_notifications.py -q` → **114 passed**
+  - `pytest tests/test_query_param_contract.py tests/test_labels_inventory.py -q` → **19 passed, 2 skipped**（前端 `labels.ts` 补 `system_alert: "数据告警"`，否则枚举-标签契约红）；`cd frontend && npm run typecheck` → 通过
   - `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`
 - 剩余风险：①收件人是**全部 active `user_account`**——多 owner 部署时每条日终告警会发给所有人，管理员走后台通知页看全站，暂不做按角色细分；②通知仍是同事务旁路，没有重试队列，写信失败只记 warning（事件与看板仍在）；③汇总按天去重，同日第二次体检发现**新的** fail 表不会补发第二条，取舍是「每天最多打扰一次」；④warn 级别只进看板，运营需要主动打开数据健康页才能看到。
 

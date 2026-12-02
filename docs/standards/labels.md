@@ -94,7 +94,7 @@ NOTIFICATION_KIND_LABELS: dict[NotificationKind, str] = {
 | `AUDIT_RESULT_LABELS` | `backend/app/shared/audit/actions.py:150` | 3 | ⬜ |
 | `AUDIT_SUBJECT_TYPE_LABELS` | `backend/app/shared/audit/actions.py:156` | 28 | ⬜ |
 | `SEVERITY_LABELS` | `backend/app/notification/domain/models.py:27` | 3（P0/P1/P2） | ⬜ |
-| `NOTIFICATION_KIND_LABELS` | `backend/app/notification/domain/models.py:59` | 5 | ✅ #4 |
+| `NOTIFICATION_KIND_LABELS` | `backend/app/notification/domain/models.py:59` | 7 | ✅ #4 |
 | `PERMISSION_LABELS` | `backend/app/identity/domain/permissions.py:13` | 30 | ✅ #3 |
 | `SOURCE_LABELS` | `backend/app/agent/listener/prompt.py:18` | 10 | ⬜ |
 | `SCHEDULE_LABELS` | `backend/app/system/domain/datasource.py:66` | 3 | ⬜ |
