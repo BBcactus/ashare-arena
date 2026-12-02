@@ -7,7 +7,9 @@
   「行是 volume/amount/close=0 的坏占位」的票，已有正常行不重写；
 - **历史缺口逐只补**：只对「最新日线落在 [beg, end) 之间」的票逐只拉；更早的（停牌 /
   退市 / 上游缺失）不无限重试，按 `stale_kline` 写进 gap，不伪造 0 值；
-- **只补缺**：默认 `ON CONFLICT (code, trade_date) DO NOTHING`；仅当日快照允许修复
+- **只补缺**：默认 `ON CONFLICT (code, trade_date) DO UPDATE SET amount=excluded.amount
+  WHERE kline_daily.amount IS NULL`（P5.4）——混源时腾讯行的 `amount` 恒为 NULL，
+  东财恢复后再回补同一段只补成交额，不覆盖 OHLC 等已有列；仅当日快照允许修复
   已知的 0 值占位行（`repair_zero=True`）；腾讯行 `amount IS NULL` 是正常形态，
   不算坏占位（P5.1）；
 - **provenance 按行**：写入缓冲按 `source` 分组，一批只含同一个源的行。逐只回补在
@@ -19,7 +21,7 @@
 - **分批提交**：每批落库后按 `commit_every`（默认 1 = 每批）提交，不在一个事务里跑完全场。
   全量回补动辄几十分钟，只在收尾 commit 会让中途被杀前的几百万行全丢，还会长期挂
   `idle in transaction`。中途提交不改变本轮逻辑（`latest` 是循环前的快照，
-  `upsert_kline_daily` 是 `ON CONFLICT DO NOTHING` 幂等），只让重跑更便宜。
+  `upsert_kline_daily` 是幂等的「补 amount 空洞 / 不覆盖其它列」），只让重跑更便宜。
 - **限速**：逐只回补仍按 `throttle` 串行；批量快照只在收盘后跑，不占盘中带宽。
 - **单位守卫**（item 181）：`volume` 与 `amount/close` 量级差 20 倍以上（典型是上游按「手」
   给、我们按「股」存）的 bar **不写**，按 `volume_unit_suspect` 写进 gap；不猜、不自动 ×100，
@@ -142,7 +144,8 @@ class CollectDailyKline:
         # 中途挂掉/被杀就前功尽弃（实测 38 分钟、415 万行全丢，库内一直是 0 行），
         # 而且 `idle in transaction` 会挂很久，autovacuum 收不回死元组、结束时一次性
         # 刷巨量 WAL。中途提交只影响「重跑」不影响本轮逻辑：`latest` 是循环前一次
-        # 读的快照，`upsert_kline_daily` 是 ON CONFLICT DO NOTHING，重复提交安全。
+        # 读的快照，`upsert_kline_daily` 幂等（只补 amount 空洞、不覆盖其它列），
+        # 重复提交安全。
         self._commit_every = max(1, commit_every)
         self._snapshot = snapshot
         self._calendar = calendar

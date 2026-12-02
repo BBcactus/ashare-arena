@@ -28,6 +28,24 @@ code_anchor: []
   - `pytest tests/test_query_param_contract.py tests/test_labels_inventory.py -q` → **19 passed, 2 skipped**（前端 `labels.ts` 补 `system_alert: "数据告警"`，否则枚举-标签契约红）；`cd frontend && npm run typecheck` → 通过
   - `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`
 - 剩余风险：①收件人是**全部 active `user_account`**——多 owner 部署时每条日终告警会发给所有人，管理员走后台通知页看全站，暂不做按角色细分；②通知仍是同事务旁路，没有重试队列，写信失败只记 warning（事件与看板仍在）；③汇总按天去重，同日第二次体检发现**新的** fail 表不会补发第二条，取舍是「每天最多打扰一次」；④warn 级别只进看板，运营需要主动打开数据健康页才能看到。
+### ✅ 已落地：P5.4 日线混源（腾讯声明 DAILY_KLINE + 条件升级 amount，2026-12-02 报）
+
+- 问题：`DAILY_KLINE` 目录只有东财一个候选——腾讯有个股日线但没实现区间语义、没声明能力，`daily_kline` 也没在路由放行清单里；同时 `kline_daily` 的 `ON CONFLICT DO NOTHING` 会让「腾讯先写、东财后到」的 `amount` 永久 NULL（`design/marketdata-batch-path-reconcile.md` §3 S2、§7 风险 2）。
+- 修法：
+  1. `infrastructure/tencent.py`：新增 `get_daily_kline(code, beg, end)` + `parse_daily_bar`。复用 `_fetch_kline_rows` 以 `end+1` 为游标向前翻页（单页 640、封顶 40 页），`fq=""` 显式不复权；返回 `DailyBar`，`amount=None`（D5：缺失不派生）、`change_pct=None`（不从相邻收盘价反推）。
+  2. `domain/source_catalog.py`：腾讯声明 `DAILY_KLINE`，`equivalence="partial"`，limitations 写明「无成交额 / 单页 640 / 不复权」。
+  3. `core/config.py`：`SOURCE_ROUTED_CAPABILITIES` 默认串加入 `daily_kline`（6 条 → 7 条）。
+  4. `infrastructure/sync_repository.py`：默认写入从 `DO NOTHING` 改为 `ON CONFLICT (code, trade_date) DO UPDATE SET amount=excluded.amount WHERE kline_daily.amount IS NULL AND excluded.amount IS NOT NULL`——只补 NULL→有值，不覆盖 OHLC/volume/change_pct/source；`repair_zero=True` 路径不变。
+  5. `docs/data-model.md`：`kline_daily.amount` 字段说明补升级策略与幂等口径。
+- 为什么选「有条件 upgrade」：`index_kline` 已是 DO UPDATE，两条链路对齐；东财 `amount` 是官方口径，补腾讯行的 NULL 不属于 D5 禁止的「派生」；混源 OHLC 口径一致，差异只在成交额。
+- 验证（真实退出码，本机）：
+  - `ruff check`（5 个源文件 + 3 个测试文件）→ `All checks passed!`
+  - `mypy`（主 checkout venv，5 个改动源文件）→ 28 个存量错误，`tencent.py` 0 错；新增代码无错误。
+  - `pytest tests/test_tencent_daily_kline.py tests/test_source_catalog.py tests/test_collect_daily_kline.py -q` → **58 passed**
+  - `pytest tests/test_adapter_conformance.py tests/test_source_router.py tests/test_provenance.py tests/test_marketdata_fallbacks.py tests/test_volume_unit_guard.py tests/test_sync_source_ports.py tests/test_source_catalog.py -q` → **84 passed**
+  - `python -m scripts.check_source_catalog` → `source catalog ok: 6 sources, 28 endpoints, 25 capabilities`
+- 新增单测：腾讯区间/翻页/`amount is None`/不复权参数/非法区间，目录 partial 声明，路由「东财挂 → 腾讯」回落，仓储 SQL 只补 `amount` 且不碰其它列。
+- 剩余风险：①腾讯单页约 640 根，长区间靠翻页（40 页上限 ≈ 100 年，足够）；②腾讯只给不复权价，`adj_*` 派生列仍不由本链路写；③升级只发生在「同一段日期被再次回补」时——日常增量窗口之外的旧 NULL 行不会被主动重扫。
 
 ### ✅ 已落地：P5.2 日历回退（日历从单源 primary 改挂 source_kline_port，2026-12-02 报）
 

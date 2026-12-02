@@ -705,11 +705,23 @@ def test_repository_repair_zero_only_updates_placeholder_rows():
     assert "kline_daily.close = " in statement
 
 
-def test_repository_default_upsert_keeps_do_nothing():
+def test_repository_default_upsert_only_fills_missing_amount():
+    """P5.4：默认不再 DO NOTHING——只把 NULL amount 补成有值，不覆盖其它列。"""
     session = _RecordingSession()
     repo = SqlSyncRepository(session)  # type: ignore[arg-type]
 
     asyncio.run(repo.upsert_kline_daily([_bar("600000")], ingested_at=AFTER_CLOSE))
 
     statement = session.statements[0]
-    assert "ON CONFLICT (code, trade_date) DO NOTHING" in statement
+    assert "ON CONFLICT (code, trade_date) DO UPDATE" in statement
+    assert "SET amount = excluded.amount" in statement
+    assert "kline_daily.amount IS NULL" in statement
+    assert "excluded.amount IS NOT NULL" in statement
+    # 混源 OHLC 口径一致，差异只在 amount：其它列一根都不许动
+    assert "kline_daily.open = " not in statement
+    assert "kline_daily.high = " not in statement
+    assert "kline_daily.low = " not in statement
+    assert "kline_daily.close = " not in statement
+    assert "kline_daily.volume = " not in statement
+    assert "kline_daily.change_pct = " not in statement
+    assert "kline_daily.source = " not in statement

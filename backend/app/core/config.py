@@ -60,9 +60,10 @@ class Settings(BaseSettings):
     source_routing_mode: Literal["routed", "legacy"] = "legacy"
     # 切到 `routed` 时真正走路由的能力（逗号分隔）；其余能力仍按单源直连。
     # 默认只放已验证的链路，避免一次全量切流量。`index_quote` 的备源腾讯是
-    # partial（仅 6 个指数），换源后覆盖变小但不再是单点。
+    # partial（仅 6 个指数），换源后覆盖变小但不再是单点；`daily_kline` 的备源
+    # 腾讯同样 partial（无成交额），东财不可用时才有意义（P5.4）。
     source_routed_capabilities: str = (
-        "quote,index_quote,kline_stock,kline_index,kline_index_all,sector_flow"
+        "quote,index_quote,kline_stock,kline_index,kline_index_all,daily_kline,sector_flow"
     )
     # 探活（P2.2）：只探「目录声明 + DB 启用」的 (源, 能力) 组合
     source_probe_enabled: bool = True

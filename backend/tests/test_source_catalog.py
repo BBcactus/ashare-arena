@@ -91,6 +91,16 @@ def test_tencent_declares_partial_index_quote() -> None:
     assert sources_for(DataCapability.INDEX_QUOTE) == ["eastmoney", "tencent"]
 
 
+def test_tencent_declares_partial_daily_kline() -> None:
+    """P5.4：腾讯是个股日线备源，但不给成交额、单页 640、不复权，必须 partial。"""
+    declared = capability_spec("tencent", DataCapability.DAILY_KLINE)
+    assert declared.methods == ("get_daily_kline",)
+    assert declared.equivalence == "partial"
+    assert any("amount" in item for item in declared.limitations)
+    assert any("640" in item for item in declared.limitations)
+    assert sources_for(DataCapability.DAILY_KLINE) == ["eastmoney", "tencent"]
+
+
 def test_same_source_uses_capability_level_adapters() -> None:
     """同花顺资讯 ≠ 涨停原因、新浪指数 K 线 ≠ 板块、东财竞价/日历各自一层。"""
     assert capability_spec("ths", DataCapability.NEWS).adapter is not None
