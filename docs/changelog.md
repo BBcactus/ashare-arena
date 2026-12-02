@@ -11,6 +11,31 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：龙虎榜别名覆盖扩充 + 收益字段补齐 + 标签阈值校准（2026-12-02）
+
+- 背景（真实库，2026-12-02）：近 90 天 `seat_type=normal` 活跃席位 3,224 个，`lhb_seat_alias` 只覆盖 182 个（5.6%）；头部 top50 覆盖 22、top100 覆盖 40。别名断链导致席位归一/资金画像在头部活跃席位上大面积缺失。
+- 别名覆盖：
+  1. 新增 `backend/app/marketdata/application/lhb_alias.py`：`derive_seat_alias()` 从营业部全名剥「券商简称 + 营业部地名」（去「(中国)」、营业部/营业厅后缀、`分公司`→`分`），`alias_candidates()` 按 `(事件数 desc, 买入额 desc, seat_code)` 取头部未映射席位——**先截 top100 再过滤已映射**，保证「top100 全覆盖」可核对。
+  2. 新增只读巡检 `backend/scripts/lhb_alias_coverage.py`：打印活跃席位覆盖、top50/100/200 缺口与候选；`--write-seed` 把候选追加进 `lhb_seed.json`（不写数据库）。
+  3. `lhb_seed.json` 升 version 2，新增 60 条 `lhb_seat_alias` + 60 条 `lhb_alias_seat`（286→346 / 287→347），top100 缺口在种子里清零。新增行统一 `source=auto:seat_name`、`confidence=0.3`、`style=null`、note 写明「非游资身份，待人工确认」；**不生成** `lhb_alias_profile`，curated 画像仍是 93 个，避免营业部名稀释游资画像。
+  4. 为什么不自动补 profile：`alias_profiles()` 只更新 `existing` 里已有的别名，自动生成的画像没有行为统计与人工描述，进 `/lhb/profiles` 会被误读成「游资」。
+- `ret1/ret3/win1`：查库确认三列自迁移 `20261119_e4764879e186` 起已存在，`seat_stats()` 按 `adj_close` 算 T+1/T+3、`win1=ret1>0` 占比，`upsert_seat_stats`/`latest_seat_stats`/`alias_profiles` 均已写入与输出（别名级按成员 `n_buy` 加权）。真实缺口只有 `LhbSeatStatsRow.to_payload()` 漏了 `win1`，已补；新增 `alias_profiles()` 加权聚合单测（ret1 0.025 / ret3 0.05 / win1 0.55 的 10:30 加权案例）。**无迁移**。
+- 标签阈值（184 行实测）：
+  - 席位「高连板」`_TAG_LIANBAN` 0.08→0.12：旧阈值命中 69 家（37.5%），而 `lianban_hit` p75 才 10.7%，8% 已不构成「高」；12% 命中 42 家（22.8%），接近旧版 48/184（26%），p90=16.7% 才落在头部。
+  - 别名 grade 切分 70/60/50→65/55/45：旧切分下 92 个有分画像最高 69.8，**A 级不可达**；新切分 A6/B12/C25/D50，与席位 S3/A16/B38 的头部比例同量级。`_alias_grade` 提为公开 `alias_grade()` 以便直接测边界。
+  - 未改：高溢价 1.6%（40 家，22%，p75 1.4%/p90 3.1%）、单票型 hhi 0.5（5 家）、出货型 `n_sell>=n_buy`（37 家）、别名高胜率 0.53（15 家）、大资金 200 亿（9 家），命中率都在合理区间。
+- 验证（真实退出码）：
+  - `python -m scripts.lhb_alias_coverage --head 100` → `截至 2026-12-02 … 活跃席位 3224，已映射 182；top50 缺 28 / top100 缺 60 / top200 缺 148；可派生别名缺口 60`；`--write-seed` → `lhb_seat_alias=60 / lhb_alias_seat=60`，二次执行 → `0 / 0`。把种子里的 auto code 并进已映射集合后再算 top100 → **仍缺 0**。
+  - `pytest tests/test_lhb_alias.py tests/test_lhb_stats.py -q` → **39 passed, 1 skipped**；再加 `tests/test_lhb_seed.py`（需 `DATABASE_URL`）→ **41 passed, 1 skipped**（跳过的是需要 `ARENA_TEST_WRITE_DB=1` 的写库用例）。
+  - `ruff check` 改动 8 个文件 → `All checks passed!`。
+  - `mypy` 改动文件无新增错误：`lhb_stats.py` 9 处、`test_lhb_stats.py` 1 处存量错误与 `HEAD` 临时 worktree 基线逐行一致（`rows` 重定义、`_avg_weighted` 的 int 权重等未改动行）。
+  - `python -m scripts.check_source_catalog` → 未改数据源目录，仍绿（6 sources / 28 endpoints / 25 capabilities）。
+- 剩余风险（需 owner 拍板）：
+  1. 60 个新别名是**展示别名**，不是游资身份；哪些营业部值得升级成「章盟主」这类真名号、需要人工补 `lhb_alias_profile`，得 owner 定。
+  2. 新别名在 `lhb_seed.json` 里，共享库要等下次启动 `seed_lhb_reference()` 才插入（ON CONFLICT DO NOTHING）；本片未直接写共享 DB，所以线上覆盖率在重启前仍是 182。
+  3. top200 仍有 147 个未映射（本次只补 top100）；继续扩会稀释人工复核价值。
+  4. 阈值调整是口径决策：高连板 12%、别名 grade 65/55/45 若 owner 认为偏松/偏紧，改常量即可，测试会盯边界。
+
 ### ✅ 已落地：20261263 etl_source→source 搬值迁移 + amount 存量补空扩范围（2026-12-02）
 
 - 问题：①137 侧手工列 `etl_source` 换到 develop 的 `source` 列时只做了 DDL 改名，值丢了——11-30 / 12-01 两天共 11147 行的 `source` 落 NULL；②P5.4 的「只补成交额」upgrade 是 `ON CONFLICT ... DO UPDATE SET amount=excluded.amount WHERE amount IS NULL`，只在「同一行被重新回补」时生效，混源回补先写进来的存量腾讯行（amount 恒 NULL）永远补不到。

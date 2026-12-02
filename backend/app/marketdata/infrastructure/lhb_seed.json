@@ -1,16 +1,36 @@
 {
-  "version": 1,
-  "generated_at": "2026-12-02T11:27:57+08:00",
+  "version": 2,
+  "generated_at": "2026-12-02T20:52:34+08:00",
   "source_database": "ashare_arena_uuid_v1",
   "seat_stats_as_of_date": "2026-12-01",
   "counts": {
-    "lhb_seat_alias": 286,
-    "lhb_alias_seat": 287,
+    "lhb_seat_alias": 346,
+    "lhb_alias_seat": 347,
     "lhb_alias_profile": 93,
     "lhb_seat_stats": 183
   },
   "tables": {
     "lhb_seat_alias": [
+      {
+        "seat_code": "10000001610",
+        "alias": "平安绍兴解放大道",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 38 名）"
+      },
+      {
+        "seat_code": "10000039707",
+        "alias": "平安济南解放路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 49 名）"
+      },
       {
         "seat_code": "10000055313",
         "alias": "南京帮",
@@ -42,6 +62,16 @@
         "note": null
       },
       {
+        "seat_code": "10000104821",
+        "alias": "国金深圳分",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 27 名）"
+      },
+      {
         "seat_code": "10000104881",
         "alias": "北京炒家",
         "style": "短线打板/首板",
@@ -50,6 +80,16 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10000125644",
+        "alias": "平安嘉兴中环南路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 47 名）"
       },
       {
         "seat_code": "10000147202",
@@ -82,6 +122,16 @@
         "note": null
       },
       {
+        "seat_code": "10000170384",
+        "alias": "华鑫绍兴胜利东路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 45 名）"
+      },
+      {
         "seat_code": "10000170388",
         "alias": "余哥",
         "style": "活跃游资",
@@ -90,6 +140,36 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10000186653",
+        "alias": "国泰海通广州珠江新城",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 61 名）"
+      },
+      {
+        "seat_code": "10000213448",
+        "alias": "国信浙江互联网分",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 3 名）"
+      },
+      {
+        "seat_code": "10000254713",
+        "alias": "华龙湖南分",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 98 名）"
       },
       {
         "seat_code": "10000302189",
@@ -132,6 +212,16 @@
         "note": null
       },
       {
+        "seat_code": "10000526027",
+        "alias": "东亚前海苏州分",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 31 名）"
+      },
+      {
         "seat_code": "10000526029",
         "alias": "章盟主",
         "style": "趋势/大资金",
@@ -150,6 +240,36 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10000667965",
+        "alias": "东莞常熟东南大道",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 62 名）"
+      },
+      {
+        "seat_code": "10000883374",
+        "alias": "国泰海通南京胜利路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 57 名）"
+      },
+      {
+        "seat_code": "10001661723",
+        "alias": "华泰长沙湘江中路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 84 名）"
       },
       {
         "seat_code": "10004865",
@@ -232,6 +352,16 @@
         "note": null
       },
       {
+        "seat_code": "10022039",
+        "alias": "中泰北京中关村大街",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 87 名）"
+      },
+      {
         "seat_code": "10023543",
         "alias": "赵老哥",
         "style": "短线打板/龙头",
@@ -240,6 +370,16 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10023559",
+        "alias": "中国银河北京学院南路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 52 名）"
       },
       {
         "seat_code": "10023578",
@@ -312,6 +452,16 @@
         "note": null
       },
       {
+        "seat_code": "10025200",
+        "alias": "国泰海通昆明人民中路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 86 名）"
+      },
+      {
         "seat_code": "10025301",
         "alias": "瑞鹤仙",
         "style": "活跃游资",
@@ -330,6 +480,16 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10025390",
+        "alias": "国泰海通北京知春路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 23 名）"
       },
       {
         "seat_code": "10025412",
@@ -390,6 +550,16 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10026736",
+        "alias": "国泰海通广州临江大道",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 77 名）"
       },
       {
         "seat_code": "10026748",
@@ -592,6 +762,16 @@
         "note": null
       },
       {
+        "seat_code": "10028716",
+        "alias": "中信建投上海营口路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 26 名）"
+      },
+      {
         "seat_code": "10028729",
         "alias": "广东帮",
         "style": "多席位/短线",
@@ -630,6 +810,26 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10030183",
+        "alias": "国泰海通重庆民生路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 63 名）"
+      },
+      {
+        "seat_code": "10030186",
+        "alias": "国泰海通广州琶洲",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 60 名）"
       },
       {
         "seat_code": "10030188",
@@ -682,6 +882,16 @@
         "note": null
       },
       {
+        "seat_code": "10031937",
+        "alias": "广发郑州农业路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 95 名）"
+      },
+      {
         "seat_code": "10033779",
         "alias": "杭州帮",
         "style": "多席位/趋势",
@@ -690,6 +900,16 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10038679",
+        "alias": "平安浙江分",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 16 名）"
       },
       {
         "seat_code": "10040786",
@@ -760,6 +980,16 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10045166",
+        "alias": "国信深圳红岭中路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 29 名）"
       },
       {
         "seat_code": "10045167",
@@ -1042,6 +1272,16 @@
         "note": null
       },
       {
+        "seat_code": "10079640",
+        "alias": "华泰北京东三环北路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 96 名）"
+      },
+      {
         "seat_code": "10079785",
         "alias": "炒新一族",
         "style": "次新",
@@ -1080,6 +1320,26 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10081709",
+        "alias": "招商深圳益田路免税商务大厦",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 28 名）"
+      },
+      {
+        "seat_code": "10086482",
+        "alias": "东方杭州龙井路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 59 名）"
       },
       {
         "seat_code": "10086806",
@@ -1152,6 +1412,16 @@
         "note": null
       },
       {
+        "seat_code": "10099191",
+        "alias": "国泰海通长沙五一大道第二",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 75 名）"
+      },
+      {
         "seat_code": "10099834",
         "alias": "呼家楼",
         "style": "短线打板",
@@ -1160,6 +1430,16 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10101897",
+        "alias": "国泰海通常州健身路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 42 名）"
       },
       {
         "seat_code": "10102873",
@@ -1352,6 +1632,16 @@
         "note": null
       },
       {
+        "seat_code": "10122926",
+        "alias": "国信北京分",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 73 名）"
+      },
+      {
         "seat_code": "10122927",
         "alias": "招商深南东",
         "style": "趋势",
@@ -1392,6 +1682,16 @@
         "note": null
       },
       {
+        "seat_code": "10124373",
+        "alias": "中信东阳吴宁西路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 81 名）"
+      },
+      {
         "seat_code": "10124807",
         "alias": "牛散唐汉若",
         "style": "活跃游资",
@@ -1400,6 +1700,16 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10125886",
+        "alias": "国泰海通深圳海岸城海德三道",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 94 名）"
       },
       {
         "seat_code": "10127382",
@@ -1432,6 +1742,16 @@
         "note": null
       },
       {
+        "seat_code": "10134015",
+        "alias": "中信深圳深南中路中信大厦",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 21 名）"
+      },
+      {
         "seat_code": "10134445",
         "alias": "中山东路",
         "style": "短线打板",
@@ -1450,6 +1770,36 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10135340",
+        "alias": "中信北京分",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 76 名）"
+      },
+      {
+        "seat_code": "10135341",
+        "alias": "中信上海分",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 5 名）"
+      },
+      {
+        "seat_code": "10136477",
+        "alias": "国信深圳互联网分",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 20 名）"
       },
       {
         "seat_code": "10137032",
@@ -1812,6 +2162,16 @@
         "note": null
       },
       {
+        "seat_code": "10201214",
+        "alias": "国泰海通上海分",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 39 名）"
+      },
+      {
         "seat_code": "10206041",
         "alias": "山东帮",
         "style": "多席位/次新",
@@ -1830,6 +2190,16 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10274545",
+        "alias": "华鑫上海分",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 72 名）"
       },
       {
         "seat_code": "10281327",
@@ -1890,6 +2260,16 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10342919",
+        "alias": "东方财富昌都两江大道",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 14 名）"
       },
       {
         "seat_code": "10355003",
@@ -2042,6 +2422,16 @@
         "note": null
       },
       {
+        "seat_code": "10430845",
+        "alias": "国泰海通上海静安区新闸路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 53 名）"
+      },
+      {
         "seat_code": "10436248",
         "alias": "古北路",
         "style": "短线打板",
@@ -2152,6 +2542,26 @@
         "note": null
       },
       {
+        "seat_code": "10456750",
+        "alias": "国泰海通上海浦东新区锦康路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 78 名）"
+      },
+      {
+        "seat_code": "10456753",
+        "alias": "国泰海通湛江万豪世家",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 40 名）"
+      },
+      {
         "seat_code": "10456795",
         "alias": "量化打板",
         "style": "量化打板",
@@ -2182,6 +2592,16 @@
         "note": null
       },
       {
+        "seat_code": "10467464",
+        "alias": "广发广州寺右新马路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 44 名）"
+      },
+      {
         "seat_code": "10467512",
         "alias": "低位挖掘",
         "style": "低位挖掘",
@@ -2202,6 +2622,26 @@
         "note": null
       },
       {
+        "seat_code": "10467673",
+        "alias": "国泰海通连云港巨龙南路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 22 名）"
+      },
+      {
+        "seat_code": "10467900",
+        "alias": "国泰海通上海自贸试验区第二分",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 37 名）"
+      },
+      {
         "seat_code": "10470757",
         "alias": "成泉系",
         "style": "短线打板",
@@ -2210,6 +2650,16 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10472052",
+        "alias": "长江江阴虹桥南路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 92 名）"
       },
       {
         "seat_code": "10472062",
@@ -2230,6 +2680,16 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10477736",
+        "alias": "东莞四川分",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 65 名）"
       },
       {
         "seat_code": "10477768",
@@ -2292,6 +2752,16 @@
         "note": null
       },
       {
+        "seat_code": "10484864",
+        "alias": "华源江苏分",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 41 名）"
+      },
+      {
         "seat_code": "10484895",
         "alias": "欢乐海岸",
         "style": "短线打板",
@@ -2342,6 +2812,16 @@
         "note": null
       },
       {
+        "seat_code": "10485107",
+        "alias": "国新北京分",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 13 名）"
+      },
+      {
         "seat_code": "10488732",
         "alias": "正经哥",
         "style": "活跃游资",
@@ -2352,6 +2832,16 @@
         "note": null
       },
       {
+        "seat_code": "10492163",
+        "alias": "东方厦门仙岳路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 69 名）"
+      },
+      {
         "seat_code": "10492220",
         "alias": "孙哥",
         "style": "活跃游资",
@@ -2360,6 +2850,16 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10492423",
+        "alias": "中信深圳分",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 82 名）"
       },
       {
         "seat_code": "10495041",
@@ -2452,6 +2952,26 @@
         "note": null
       },
       {
+        "seat_code": "10512175",
+        "alias": "平安深圳香蜜湖",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 35 名）"
+      },
+      {
+        "seat_code": "10517841",
+        "alias": "东方无锡梁清路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 80 名）"
+      },
+      {
         "seat_code": "10519383",
         "alias": "欢乐海岸",
         "style": "短线打板",
@@ -2470,6 +2990,16 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10520724",
+        "alias": "中信浙江分",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 36 名）"
       },
       {
         "seat_code": "10526803",
@@ -2540,6 +3070,16 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10564259",
+        "alias": "国泰海通成都龙腾东路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 33 名）"
       },
       {
         "seat_code": "10570378",
@@ -2632,6 +3172,16 @@
         "note": null
       },
       {
+        "seat_code": "10657381",
+        "alias": "开源西安高新成章路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 85 名）"
+      },
+      {
         "seat_code": "10664100",
         "alias": "天童南路",
         "style": "活跃游资",
@@ -2692,6 +3242,16 @@
         "note": null
       },
       {
+        "seat_code": "10709087",
+        "alias": "国泰海通北京安贞门",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 54 名）"
+      },
+      {
         "seat_code": "10713850",
         "alias": "秋千",
         "style": "短线打板",
@@ -2700,6 +3260,16 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10741097",
+        "alias": "中泰常州惠国路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 55 名）"
       },
       {
         "seat_code": "10747429",
@@ -2720,6 +3290,16 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10775327",
+        "alias": "国泰海通上海普陀区大渡河路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 67 名）"
       },
       {
         "seat_code": "10912750",
@@ -2822,6 +3402,16 @@
         "note": null
       },
       {
+        "seat_code": "10949092",
+        "alias": "浙商杭州五星路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 68 名）"
+      },
+      {
         "seat_code": "10949120",
         "alias": "毛老板",
         "style": "趋势",
@@ -2860,6 +3450,16 @@
         "valid_from": null,
         "valid_to": null,
         "note": null
+      },
+      {
+        "seat_code": "10993987",
+        "alias": "华鑫上海徐汇区瑞平路",
+        "style": null,
+        "confidence": "0.3000",
+        "source": "auto:seat_name",
+        "valid_from": null,
+        "valid_to": null,
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 18 名）"
       },
       {
         "seat_code": "10999159",
@@ -3098,6 +3698,94 @@
         "note": null
       },
       {
+        "alias": "东亚前海苏州分",
+        "seat_code": "10000526027",
+        "seat_name": "东亚前海证券有限责任公司苏州分公司",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 31 名）"
+      },
+      {
+        "alias": "东方厦门仙岳路",
+        "seat_code": "10492163",
+        "seat_name": "东方证券股份有限公司厦门仙岳路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 69 名）"
+      },
+      {
+        "alias": "东方无锡梁清路",
+        "seat_code": "10517841",
+        "seat_name": "东方证券股份有限公司无锡梁清路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 80 名）"
+      },
+      {
+        "alias": "东方杭州龙井路",
+        "seat_code": "10086482",
+        "seat_name": "东方证券股份有限公司杭州龙井路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 59 名）"
+      },
+      {
+        "alias": "东方财富昌都两江大道",
+        "seat_code": "10342919",
+        "seat_name": "东方财富证券股份有限公司昌都两江大道证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 14 名）"
+      },
+      {
+        "alias": "东莞四川分",
+        "seat_code": "10477736",
+        "seat_name": "东莞证券股份有限公司四川分公司",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 65 名）"
+      },
+      {
+        "alias": "东莞常熟东南大道",
+        "seat_code": "10000667965",
+        "seat_name": "东莞证券股份有限公司常熟东南大道证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 62 名）"
+      },
+      {
+        "alias": "中信上海分",
+        "seat_code": "10135341",
+        "seat_name": "中信证券股份有限公司上海分公司",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 5 名）"
+      },
+      {
+        "alias": "中信东阳吴宁西路",
+        "seat_code": "10124373",
+        "seat_name": "中信证券股份有限公司东阳吴宁西路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 81 名）"
+      },
+      {
+        "alias": "中信北京分",
+        "seat_code": "10135340",
+        "seat_name": "中信证券股份有限公司北京分公司",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 76 名）"
+      },
+      {
+        "alias": "中信建投上海营口路",
+        "seat_code": "10028716",
+        "seat_name": "中信建投证券股份有限公司上海营口路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 26 名）"
+      },
+      {
         "alias": "中信总部",
         "seat_code": "10045029",
         "seat_name": "中信证券股份有限公司总部(非营业场所)",
@@ -3106,12 +3794,60 @@
         "note": null
       },
       {
+        "alias": "中信浙江分",
+        "seat_code": "10520724",
+        "seat_name": "中信证券股份有限公司浙江分公司",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 36 名）"
+      },
+      {
+        "alias": "中信深圳分",
+        "seat_code": "10492423",
+        "seat_name": "中信证券股份有限公司深圳分公司",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 82 名）"
+      },
+      {
+        "alias": "中信深圳深南中路中信大厦",
+        "seat_code": "10134015",
+        "seat_name": "中信证券股份有限公司深圳深南中路中信大厦证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 21 名）"
+      },
+      {
+        "alias": "中国银河北京学院南路",
+        "seat_code": "10023559",
+        "seat_name": "中国银河证券股份有限公司北京学院南路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 52 名）"
+      },
+      {
         "alias": "中山东路",
         "seat_code": "10134445",
         "seat_name": "国泰海通证券股份有限公司上海松江中山东路证券营业部",
         "source": "aijingu/youzi/11.html",
         "confidence": "0.7000",
         "note": null
+      },
+      {
+        "alias": "中泰北京中关村大街",
+        "seat_code": "10022039",
+        "seat_name": "中泰证券股份有限公司北京中关村大街证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 87 名）"
+      },
+      {
+        "alias": "中泰常州惠国路",
+        "seat_code": "10741097",
+        "seat_name": "中泰证券股份有限公司常州惠国路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 55 名）"
       },
       {
         "alias": "乔帮主",
@@ -3410,12 +4146,68 @@
         "note": null
       },
       {
+        "alias": "华泰北京东三环北路",
+        "seat_code": "10079640",
+        "seat_name": "华泰证券股份有限公司北京东三环北路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 96 名）"
+      },
+      {
+        "alias": "华泰长沙湘江中路",
+        "seat_code": "10001661723",
+        "seat_name": "华泰证券股份有限公司长沙湘江中路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 84 名）"
+      },
+      {
+        "alias": "华源江苏分",
+        "seat_code": "10484864",
+        "seat_name": "华源证券股份有限公司江苏分公司",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 41 名）"
+      },
+      {
+        "alias": "华鑫上海分",
+        "seat_code": "10274545",
+        "seat_name": "华鑫证券有限责任公司上海分公司",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 72 名）"
+      },
+      {
+        "alias": "华鑫上海徐汇区瑞平路",
+        "seat_code": "10993987",
+        "seat_name": "华鑫证券有限责任公司上海徐汇区瑞平路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 18 名）"
+      },
+      {
         "alias": "华鑫宁波分",
         "seat_code": "10499310",
         "seat_name": "华鑫证券有限责任公司宁波分公司",
         "source": "aijingu/youzi/21.html",
         "confidence": "0.7000",
         "note": null
+      },
+      {
+        "alias": "华鑫绍兴胜利东路",
+        "seat_code": "10000170384",
+        "seat_name": "华鑫证券有限责任公司绍兴胜利东路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 45 名）"
+      },
+      {
+        "alias": "华龙湖南分",
+        "seat_code": "10000254713",
+        "seat_name": "华龙证券股份有限公司湖南分公司",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 98 名）"
       },
       {
         "alias": "南京帮",
@@ -3584,6 +4376,206 @@
         "source": "aijingu/youzi/25.html",
         "confidence": "0.7000",
         "note": null
+      },
+      {
+        "alias": "国信北京分",
+        "seat_code": "10122926",
+        "seat_name": "国信证券股份有限公司北京分公司",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 73 名）"
+      },
+      {
+        "alias": "国信浙江互联网分",
+        "seat_code": "10000213448",
+        "seat_name": "国信证券股份有限公司浙江互联网分公司",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 3 名）"
+      },
+      {
+        "alias": "国信深圳互联网分",
+        "seat_code": "10136477",
+        "seat_name": "国信证券股份有限公司深圳互联网分公司",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 20 名）"
+      },
+      {
+        "alias": "国信深圳红岭中路",
+        "seat_code": "10045166",
+        "seat_name": "国信证券股份有限公司深圳红岭中路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 29 名）"
+      },
+      {
+        "alias": "国新北京分",
+        "seat_code": "10485107",
+        "seat_name": "国新证券股份有限公司北京分公司",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 13 名）"
+      },
+      {
+        "alias": "国泰海通上海分",
+        "seat_code": "10201214",
+        "seat_name": "国泰海通证券股份有限公司上海分公司",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 39 名）"
+      },
+      {
+        "alias": "国泰海通上海普陀区大渡河路",
+        "seat_code": "10775327",
+        "seat_name": "国泰海通证券股份有限公司上海普陀区大渡河路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 67 名）"
+      },
+      {
+        "alias": "国泰海通上海浦东新区锦康路",
+        "seat_code": "10456750",
+        "seat_name": "国泰海通证券股份有限公司上海浦东新区锦康路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 78 名）"
+      },
+      {
+        "alias": "国泰海通上海自贸试验区第二分",
+        "seat_code": "10467900",
+        "seat_name": "国泰海通证券股份有限公司上海自贸试验区第二分公司",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 37 名）"
+      },
+      {
+        "alias": "国泰海通上海静安区新闸路",
+        "seat_code": "10430845",
+        "seat_name": "国泰海通证券股份有限公司上海静安区新闸路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 53 名）"
+      },
+      {
+        "alias": "国泰海通北京安贞门",
+        "seat_code": "10709087",
+        "seat_name": "国泰海通证券股份有限公司北京安贞门证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 54 名）"
+      },
+      {
+        "alias": "国泰海通北京知春路",
+        "seat_code": "10025390",
+        "seat_name": "国泰海通证券股份有限公司北京知春路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 23 名）"
+      },
+      {
+        "alias": "国泰海通南京胜利路",
+        "seat_code": "10000883374",
+        "seat_name": "国泰海通证券股份有限公司南京胜利路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 57 名）"
+      },
+      {
+        "alias": "国泰海通常州健身路",
+        "seat_code": "10101897",
+        "seat_name": "国泰海通证券股份有限公司常州健身路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 42 名）"
+      },
+      {
+        "alias": "国泰海通广州临江大道",
+        "seat_code": "10026736",
+        "seat_name": "国泰海通证券股份有限公司广州临江大道证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 77 名）"
+      },
+      {
+        "alias": "国泰海通广州珠江新城",
+        "seat_code": "10000186653",
+        "seat_name": "国泰海通证券股份有限公司广州珠江新城证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 61 名）"
+      },
+      {
+        "alias": "国泰海通广州琶洲",
+        "seat_code": "10030186",
+        "seat_name": "国泰海通证券股份有限公司广州琶洲证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 60 名）"
+      },
+      {
+        "alias": "国泰海通成都龙腾东路",
+        "seat_code": "10564259",
+        "seat_name": "国泰海通证券股份有限公司成都龙腾东路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 33 名）"
+      },
+      {
+        "alias": "国泰海通昆明人民中路",
+        "seat_code": "10025200",
+        "seat_name": "国泰海通证券股份有限公司昆明人民中路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 86 名）"
+      },
+      {
+        "alias": "国泰海通深圳海岸城海德三道",
+        "seat_code": "10125886",
+        "seat_name": "国泰海通证券股份有限公司深圳海岸城海德三道证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 94 名）"
+      },
+      {
+        "alias": "国泰海通湛江万豪世家",
+        "seat_code": "10456753",
+        "seat_name": "国泰海通证券股份有限公司湛江万豪世家证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 40 名）"
+      },
+      {
+        "alias": "国泰海通连云港巨龙南路",
+        "seat_code": "10467673",
+        "seat_name": "国泰海通证券股份有限公司连云港巨龙南路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 22 名）"
+      },
+      {
+        "alias": "国泰海通重庆民生路",
+        "seat_code": "10030183",
+        "seat_name": "国泰海通证券股份有限公司重庆民生路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 63 名）"
+      },
+      {
+        "alias": "国泰海通长沙五一大道第二",
+        "seat_code": "10099191",
+        "seat_name": "国泰海通证券股份有限公司长沙五一大道第二证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 75 名）"
+      },
+      {
+        "alias": "国金深圳分",
+        "seat_code": "10000104821",
+        "seat_name": "国金证券股份有限公司深圳分公司",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 27 名）"
       },
       {
         "alias": "大小说家",
@@ -3762,6 +4754,46 @@
         "note": null
       },
       {
+        "alias": "平安嘉兴中环南路",
+        "seat_code": "10000125644",
+        "seat_name": "平安证券股份有限公司嘉兴中环南路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 47 名）"
+      },
+      {
+        "alias": "平安济南解放路",
+        "seat_code": "10000039707",
+        "seat_name": "平安证券股份有限公司济南解放路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 49 名）"
+      },
+      {
+        "alias": "平安浙江分",
+        "seat_code": "10038679",
+        "seat_name": "平安证券股份有限公司浙江分公司",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 16 名）"
+      },
+      {
+        "alias": "平安深圳香蜜湖",
+        "seat_code": "10512175",
+        "seat_name": "平安证券股份有限公司深圳香蜜湖证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 35 名）"
+      },
+      {
+        "alias": "平安绍兴解放大道",
+        "seat_code": "10000001610",
+        "seat_name": "平安证券股份有限公司绍兴解放大道证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 38 名）"
+      },
+      {
         "alias": "广东帮",
         "seat_code": "10022026",
         "seat_name": "财通证券股份有限公司温岭中华路证券营业部",
@@ -3816,6 +4848,30 @@
         "source": "aijingu/youzi/37.html",
         "confidence": "0.7000",
         "note": null
+      },
+      {
+        "alias": "广发广州寺右新马路",
+        "seat_code": "10467464",
+        "seat_name": "广发证券股份有限公司广州寺右新马路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 44 名）"
+      },
+      {
+        "alias": "广发郑州农业路",
+        "seat_code": "10031937",
+        "seat_name": "广发证券股份有限公司郑州农业路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 95 名）"
+      },
+      {
+        "alias": "开源西安高新成章路",
+        "seat_code": "10657381",
+        "seat_name": "开源证券股份有限公司西安高新成章路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 85 名）"
       },
       {
         "alias": "徐晓",
@@ -3936,6 +4992,14 @@
         "source": "aijingu/youzi/43.html",
         "confidence": "0.7000",
         "note": null
+      },
+      {
+        "alias": "招商深圳益田路免税商务大厦",
+        "seat_code": "10081709",
+        "seat_name": "招商证券股份有限公司深圳益田路免税商务大厦证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 28 名）"
       },
       {
         "alias": "敢死队",
@@ -4256,6 +5320,14 @@
         "source": "aijingu/youzi/53.html",
         "confidence": "0.7000",
         "note": null
+      },
+      {
+        "alias": "浙商杭州五星路",
+        "seat_code": "10949092",
+        "seat_name": "浙商证券股份有限公司杭州五星路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 68 名）"
       },
       {
         "alias": "浙江帮",
@@ -5136,6 +6208,14 @@
         "source": "aijingu/youzi/88.html",
         "confidence": "0.7000",
         "note": null
+      },
+      {
+        "alias": "长江江阴虹桥南路",
+        "seat_code": "10472052",
+        "seat_name": "长江证券股份有限公司江阴虹桥南路证券营业部",
+        "source": "auto:seat_name",
+        "confidence": "0.3000",
+        "note": "由营业部全名自动派生，非游资身份；待人工确认后补 style/画像（90 日活跃榜第 92 名）"
       },
       {
         "alias": "陈小群",
