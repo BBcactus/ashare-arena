@@ -95,6 +95,7 @@ from app.marketdata.domain.snapshot import (
 )
 from app.marketdata.domain.trading_days import is_trading_day
 from app.marketdata.infrastructure.container import MarketDataContainer
+from app.marketdata.infrastructure.lhb_seed import seed_lhb_reference
 from app.marketdata.infrastructure.quote_snapshot_repository import (
     SqlQuoteSnapshotRepository,
 )
@@ -226,6 +227,13 @@ async def lifespan(app: FastAPI):
             await seed_presets(session)
     except Exception:  # 迁移还没跑时表不存在，不能让整个后台起不来
         logger.exception("strategy 预设种子写入失败（检查是否已跑 alembic upgrade head）")
+    # 龙虎榜别名/画像参考数据（item 390）：人工维护、无法从东财重建，靠仓库内
+    # lhb_seed.json 带到新环境。ON CONFLICT DO NOTHING 幂等，且不覆盖控制台人工改动。
+    try:
+        async with session_scope() as session:
+            await seed_lhb_reference(session)
+    except Exception:  # 同上：表不存在 / 数据库未起时不能让后台起不来
+        logger.exception("龙虎榜参考数据种子写入失败（检查是否已跑 alembic upgrade head）")
     # 本地工具总闸（item 242）：补一行默认值（放行），让配置中心页面能看到并一键关闭。
     # 已有行（管理员改过）不动；ON CONFLICT DO NOTHING 幂等，多 worker 同起也安全。
     try:

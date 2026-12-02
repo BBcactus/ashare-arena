@@ -2,7 +2,7 @@
 title: 历史数据回补
 aliases: [Data Bootstrap, 历史数据初始化, 回补]
 status: stable
-updated: 2026-11-25
+updated: 2026-12-02
 tags: [doc/spec, domain/marketdata, domain/system]
 code_anchor: [backend/scripts/bootstrap_history.py, backend/scripts/sync_marketdata.py, backend/app/marketdata/application/sync_runner.py, backend/app/marketdata/application/collect_daily_kline.py, backend/app/shared/infra/calendar.py, backend/app/main.py]
 ---
@@ -104,7 +104,9 @@ python -m scripts.bootstrap_history --years 3 --throttle 1.2
 | 表 | 能否自动回补 |
 |---|---|
 | `kline_daily` | ✅ 本项目自己采（本文） |
-| `zt_pool` / `zb_pool` / `dt_pool` / `lhb_*` / `sector_daily` / `index_kline` … | ✅ `sync_marketdata.py` 对应 `--what` |
+| `zt_pool` / `zb_pool` / `dt_pool` / `lhb_record` / `lhb_seat` / `sector_daily` / `index_kline` … | ✅ `sync_marketdata.py` 对应 `--what` |
+| `lhb_seat_alias` / `lhb_alias_seat` / `lhb_alias_profile` | ❌ 人工维护的游资别名/画像，上游不提供、无代码路径重建。随仓库 `backend/app/marketdata/infrastructure/lhb_seed.json` 在启动时幂等灌入（`main.py` → `seed_lhb_reference()`，`ON CONFLICT DO NOTHING`，不覆盖控制台人工改动）；别名有新增后重跑 `python -m scripts.export_lhb_seed` 再提交文件 |
+| `lhb_seat_stats` / `lhb_stock_stat` / `lhb_market_stat` / `lhb_org` | ⚠️ 由 `lhb_record` + `lhb_seat` 重算（`backfill_lhb_seat_stats.py`）；新环境另有导出时最新一批 `lhb_seat_stats` 随上面的 seed 一起灌入，供采集/重算跑起来之前先有 `grade` 可读 |
 | `auction_daily` / `margin_trade_daily` / `market_intraday` / `news` | ❌ 时点快照，上游不提供历史，缺就写 gap |
 | `pool_flow` / `overseas_kline` | ⚠️ 有日更生产者（`pool-flow` / `overseas`，见 `docs/collection-schedule.md`），但**不做历史回补**：`overseas` 每次带近 520 根可自愈近期缺口，`pool-flow` 只能按「已落库的池子×成分×资金流」重算当日 |
 | `securities` | ✅ `python -m scripts.sync_marketdata --what float-shares`（同一任务的规范别名）；全市场证券主数据 + 流通股本，新股拿到真实上市日才 INSERT |
