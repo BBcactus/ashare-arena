@@ -44,6 +44,9 @@ SINA_KLINE = "app.marketdata.infrastructure.sina:SinaKlineAdapter"
 SINA_MINUTE = "app.marketdata.infrastructure.sina_minute:SinaMinuteAdapter"
 SINA_AUCTION = "app.marketdata.infrastructure.sina_auction:SinaAuctionAdapter"
 THS_REASON = "app.marketdata.infrastructure.ths:ThsZtReasonAdapter"
+THS_POOL = "app.marketdata.infrastructure.ths_pool:ThsPoolAdapter"
+SINA_SECTOR_MEMBERS = "app.marketdata.infrastructure.sina_sector_members:SinaSectorMemberAdapter"
+THS_SECTOR_MEMBERS = "app.marketdata.infrastructure.ths_sector_members:ThsSectorMemberAdapter"
 THS_NEWS = "app.marketdata.infrastructure.news_source:ThsNewsAdapter"
 CLS_NEWS = "app.marketdata.infrastructure.news_source:ClsNewsAdapter"
 WSCN_NEWS = "app.marketdata.infrastructure.news_source:WscnNewsAdapter"
@@ -326,6 +329,22 @@ BUILTIN_SOURCES: tuple[SourceSpec, ...] = (
                 probe_tier="critical",
                 probe_method="auction",
             ),
+            # 板块成分（P4b，行业部分）：东财 push2 clist 持续 TLS 断连，新浪
+            # `Market_Center.getHQNodeData` 是 JSON、每页 100 只。**只做行业，没有概念**；
+            # 东财 BKxxxx 入参靠 sector_code_map.json 按名称映射到 new_*，映射不到的抛
+            # `SourceNotApplicable`（让路由换源，不返回空）。
+            SourceCapabilitySpec(
+                DataCapability.SECTOR_MEMBERS,
+                ("get_sector_flow", "get_sector_members"),
+                adapter=SINA_SECTOR_MEMBERS,
+                equivalence="partial",
+                limitations=(
+                    "只有行业板块，没有概念板块",
+                    "停牌股价格缺值时按 0 落（端口契约非空字段）",
+                    "东财 BKxxxx 需经板块映射表按名称对齐",
+                ),
+                probe_method="members",
+            ),
         ),
     ),
     SourceSpec(
@@ -346,6 +365,41 @@ BUILTIN_SOURCES: tuple[SourceSpec, ...] = (
                 allow_empty=True,
                 adapter=THS_NEWS,
                 probe_method="news",
+            ),
+            # 三池（P4b）：同花顺 `dataapi/limit_up/*` 是 JSON，价格原始价（**不 ×1000**）、
+            # 量是股（**不是手**）。缺成交额 / 行业 / 跌停连跌天数，由适配器的补字段钩子
+            # （腾讯行情 / securities / 本地 dt_pool）填，故 `partial`。没有强势股池
+            # `get_sprint_pool`，不声明该方法（路由会跳过）。
+            SourceCapabilitySpec(
+                DataCapability.POOL_SNAPSHOT,
+                ("get_zt_pool", "get_zb_pool", "get_dt_pool"),
+                adapter=THS_POOL,
+                equivalence="partial",
+                limitations=(
+                    "无成交额（amount）→ 腾讯批量行情补",
+                    "无行业（hybk 恒 null）→ securities.board 补",
+                    "跌停池无连跌天数 → 本地 dt_pool 历史累计",
+                    "无强势股池 get_sprint_pool",
+                ),
+                allow_empty=True,
+                probe_tier="critical",
+                probe_method="pool",
+            ),
+            # 板块成分（P4b，概念部分）：新浪只有行业，概念只能同花顺 HTML 详情页。
+            # 页面 GBK、每页 20 行、成交额带「亿/万」后缀，解析脆弱点见
+            # `infrastructure/ths_sector_members.py` 模块 docstring。
+            SourceCapabilitySpec(
+                DataCapability.SECTOR_MEMBERS,
+                ("get_sector_flow", "get_sector_members"),
+                adapter=THS_SECTOR_MEMBERS,
+                equivalence="partial",
+                limitations=(
+                    "HTML 表格页（GBK、每页 20 行），表头/分页改版即失配",
+                    "成交额带「亿/万」后缀，需换算成元",
+                    "缺失值 `--` 按 0 落（端口契约非空字段）",
+                    "东财 BKxxxx 需经板块映射表按名称对齐",
+                ),
+                probe_method="members",
             ),
         ),
     ),

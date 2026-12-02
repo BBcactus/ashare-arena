@@ -11,6 +11,34 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：P4b 等价源接入第二批（三池 / 板块成分 + 板块代码映射表，2026-12-02 报）
+
+- 问题：P4a 把「上游直接给 JSON/文本」的三条能力接了备源，剩下的两个点都是**部分等价、换源可做但要本地补字段**（`design/marketdata-alt-source-feasibility.md` §0 结论）：①三池（涨停/炸板/跌停）只有东财 `push2ex` 一条链路，东财 push2 持续 TLS 断连时当日池子整段采空；②板块成分（`push2 clist fs=b:BKxxxx`）同样不可达，而它是自选/板块页的基础数据。换源的第一笔成本不是解析，是**板块代码体系**：东财 `BKxxxx`、同花顺 `881xxx`/`885xxx`、雪球 `BKxxxx`（同名不同义：东财 `BK0475=银行Ⅱ`、雪球 `BK0475=白酒概念`）、新浪 `new_*` 是四套互不兼容的命名空间。
+- 修法（严格按 `design/marketdata-multisource-architecture.md` §7 六件套，**只新增 adapter + 目录条目 + 映射数据 + 测试**）：
+  1. **三池 → 同花顺**（`infrastructure/ths_pool.py`，`ThsPoolAdapter`）：`dataapi/limit_up/{limit_up_pool|open_limit_pool|lower_limit_pool}` 是 JSON，按 `data.page.count` 翻页（`limit=200` 是上游上限）。`high_days_value` 是**位编码**不是连板数：低 16 位=统计天数、高 16 位=连板数（`196612=0x30004` → 4 日 3 板），`high_days_value` 为 `null`（炸板/跌停）时回退 `high_days` 文本。上游缺三个字段，由**可注入的补字段钩子**填：成交额→腾讯 `get_quotes` 批量（50 只/批，`amount` 已是元）、行业→`securities.board`、跌停连跌天数→本地 `dt_pool` 历史沿交易日历回溯累计。补字段失败只丢该字段（`None`）并记 warning，不让整池失败。
+  2. **行业成分 → 新浪**（`infrastructure/sina_sector_members.py`，`SinaSectorMemberAdapter`）：`Market_Center.getHQNodeData` 是 JSON、每页 100 只，`trade`/`changepercent`/`turnoverratio`/`amount` 全部原始单位（元、百分数），无「亿/万」后缀。**只有行业没有概念**；`get_sector_flow("industry")` 委托 `SinaSectorAdapter`（探活要一份行业清单），`kind="concept"` 抛 `DataUnavailable`。
+  3. **概念成分 → 同花顺**（`infrastructure/ths_sector_members.py`，`ThsSectorMemberAdapter`）：`q.10jqka.com.cn/thshy|gn/detail/code/{code}/[page/{n}/]` 是 **GBK HTML 表格**，每页 20 行、14 列，成交额带「亿/万」后缀（`amount_yuan` 换算成元）、缺失值是 `--`。**这是本批唯一的 HTML 点，解析脆弱性写在模块 docstring 与目录 `limitations` 里**：表头列位、分页 `page_info`、反爬任一改版就失配 → 解析不出单元格时抛 `DataUnavailable`（不返回空列表冒充「板块没有成分」）。
+  4. **板块代码映射表**（`infrastructure/sector_code_map.py` + `sector_code_map.json` + `scripts/export_sector_code_map.py`）：东财 `BKxxxx` → 候选源 `(source, code, name)` 的只读映射，**按名称对齐、禁止按代码直连**。生成器从 `sector_meta` 拉东财板块、从新浪行业列表与同花顺行业/概念列表拉候选，做 NFKC + 去「行业/板块/概念/Ⅱ/Ⅲ」后缀后逐字匹配。当前覆盖 `eastmoney_sectors=1058 / sina_industries=49 / ths_industries=140 / ths_concepts=361 → mapped_entries=322`（industry 82、concept 240）。**同码不同义显式留档**：`conflicts` 里的代码（`BK0475` 雪球=白酒概念、`BK0428` 雪球=食品安全）**只出现在冲突记录里、不进 `candidates`**，调用方无法「按代码直连」误用；`same_name_eastmoney_codes` 记录归一化后同名的兄弟代码（`银行Ⅱ`/`银行` 都指向同花顺 `881155`）。`--check` 模式做名称漂移检测（东财改名后重跑生成器）。
+  5. **目录声明**（`domain/source_catalog.py`，纯新增）：`THS_POOL` / `SINA_SECTOR_MEMBERS` / `THS_SECTOR_MEMBERS` 三个 adapter 常量；ths 增 `POOL_SNAPSHOT`（`("get_zt_pool","get_zb_pool","get_dt_pool")`，`equivalence="partial"`，`allow_empty=True`，`probe_tier="critical"`）与 `SECTOR_MEMBERS`，sina 增 `SECTOR_MEMBERS`。能力名全部复用 `DataCapability` 已有枚举（`pool_snapshot` / `sector_members`），**没有改枚举**。同花顺没有强势股池，`get_sprint_pool` 显式抛 `SourceNotApplicable`（本批不覆盖，不是上游故障），且**不写进 `methods`**。
+  6. **默认关闭上线**：与 P4a 一致——`seed_source_catalog` 对新插入能力行写 `enabled=true`（P1「目录声明即启用」语义），放量 SQL 见下；`SOURCE_ROUTING_MODE` 仍默认 `legacy`，装配逻辑零改动，合并后线上行为逐字节等价。
+- **单位口径（硬性，来自 `design/marketdata-alt-source-feasibility.md` §0.1.5）**：
+  - 同花顺 `latest` = **原始价**（东财三池才是 `×1000`）、`order_volume` = **股**（东财才是手）→ 两处**不能互相抄**；`turnover_rate`/`change_rate` 是百分数，统一 ÷100 落 `RATIO`。
+  - 同花顺板块成分页成交额带「亿」「万」→ `amount_yuan` 换算成元；新浪成分 `amount` 已是元、`changepercent`/`turnoverratio` 是百分数。
+  - 炸板池 `open_num` = 炸板次数（不是开盘次数）、`order_amount` 恒 `0`；跌停池 `high_days` 为 `null` → 连跌天数必须由本地历史补，不能写 0。
+- 为什么三池的补字段做成**可注入钩子**而不是硬编码：本地补字段的口径依赖 DB（`securities` / `dt_pool`）与另一个源（腾讯），把它们写在 `__init__` 默认值里、测试传假实现，既保证线上默认行为完整，又让契约测试不碰网络与库。
+- **放量动作（运维，不进代码）**：`seed_source_catalog` 跑完后执行
+  `UPDATE market_source_capability SET enabled = false WHERE (source, capability) IN (('ths','pool_snapshot'), ('sina','sector_members'), ('ths','sector_members'));`
+  再开 `SOURCE_ROUTING_MODE=routed` + `SOURCE_ROUTED_CAPABILITIES` 追加这两条能力，用 `probe` 影子观察 24h（连续 ok 再开 `enabled`）。
+- 验证（真实退出码，本机）：
+  - `ruff check app tests scripts` → `All checks passed!`
+  - `mypy app/marketdata/infrastructure/ths_pool.py app/marketdata/infrastructure/sina_sector_members.py app/marketdata/infrastructure/ths_sector_members.py app/marketdata/infrastructure/sector_code_map.py app/marketdata/domain/source_catalog.py scripts/export_sector_code_map.py` → 改动文件 0 新错；唯一报错是**存量** `app/marketdata/infrastructure/ths.py:116` 的 `params: dict[str, object]`（P4a 已存在，本片未改该文件）。
+  - `pytest tests/test_ths_pool_contract.py tests/test_sector_members_contract.py tests/test_sector_code_map.py -q` → **56 passed**
+  - `pytest tests -q` → **4503 passed, 9 skipped, 1 error**；该 error 是 `tests/test_contest_autonomy.py` / `test_contest_account_binding_db.py` 一类**比赛域**用例在共享真库上的残留数据冲突（`capital_account` / `oms_roll` 外键），**与 marketdata 无关**：同一批用例单独跑必过，且 HEAD 基线 worktree 跑全量同样报 1 error（`4447 passed, 9 skipped`），逐次报错的用例还不固定。清库后应归零。
+  - `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`
+  - `python -m scripts.check_source_catalog` → `source catalog ok: 6 sources, 28 endpoints, 25 capabilities`
+  - `alembic current` == `alembic heads` == `20261262_market_data_gap`（本片无迁移）
+- 剩余风险：①**同花顺 HTML 是最脆弱的一环**——详情页表头列位（14 列）、分页 `page_info`、GBK 编码任一改版即失配，失配时抛 `DataUnavailable` 让路由回落东财（东财 push2 若同时不可达，该能力当日仍是缺口，只是缺口可见）；②映射表是**名称匹配**的一次性快照（`generated_at=2026-12-02`），东财/同花顺任一方改名都会静默失配，需按 `drift_warnings` 定期重跑生成器；③概念板块只映射到 240/361 个同花顺概念（其余名称对不上东财），行业 82 条（东财 1058 个板块里大量细分/主题板块无对应源）；④三池的**成交额靠腾讯补**，腾讯限流时字段为 `None`，而东财是原生 `amount`——`equivalence="partial"` 说的就是这件事；⑤跌停连跌天数依赖本地 `dt_pool` 历史，若历史上没采过跌停，天数会从 1 起算，**不能当真实连跌天数**；⑥`routed` 未开、`enabled` 未关，本片只保证「适配器 + 目录 + 映射 + 契约」正确，换源收益要等放量动作执行后才生效。
+
 ### ✅ 已落地：P4a 等价源接入第一批（分时 / 外盘美港 / 竞价，2026-12-02 报）
 
 - 问题：P1–P3 把「哪个源能做哪条能力」「源现在健不健康」「这次是谁采的」都做成了事实，但**能力表里三条最痛的链路仍只有东财一个源**：①竞价 `push2` 持续 TLS 断连，09:25 一到就整段采空；②分时（`get_minute_bars`）没有备源，东财一挂当日分时全缺；③外盘美/港指数只有东财 `push2his`。这三条恰好是等价源调研里**上游直接给 JSON/文本、口径干净**的点（见 `design/marketdata-alt-source-feasibility.md` §0 结论），先接这一批。

@@ -1,0 +1,4016 @@
+{
+  "version": 1,
+  "generated_at": "2026-12-02",
+  "normalization": "NFKC + 去空白 + 剥「行业/板块/概念/Ⅱ/Ⅲ」后缀后逐字相等",
+  "sources": {
+    "eastmoney": "sector_meta(kind=industry|concept)",
+    "sina": "https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php?param=block",
+    "ths_industry": "https://q.10jqka.com.cn/thshy/",
+    "ths_concept": "https://q.10jqka.com.cn/gn/"
+  },
+  "coverage": {
+    "eastmoney_sectors": 1058,
+    "sina_industries": 49,
+    "ths_industries": 140,
+    "ths_concepts": 361,
+    "mapped_entries": 322
+  },
+  "entries": [
+    {
+      "eastmoney_code": "BK0422",
+      "eastmoney_name": "物流",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881152",
+          "name": "物流"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0424",
+      "eastmoney_name": "水泥",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "sina",
+          "code": "new_snhy",
+          "name": "水泥行业"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0428",
+      "eastmoney_name": "电力",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "sina",
+          "code": "new_dlhy",
+          "name": "电力行业"
+        },
+        {
+          "source": "ths",
+          "code": "881145",
+          "name": "电力"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0433",
+      "eastmoney_name": "农林牧渔",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "sina",
+          "code": "new_nlmy",
+          "name": "农林牧渔"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0437",
+      "eastmoney_name": "煤炭",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "sina",
+          "code": "new_mthy",
+          "name": "煤炭行业"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0440",
+      "eastmoney_name": "家居用品",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881139",
+          "name": "家居用品"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0448",
+      "eastmoney_name": "通信设备",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881129",
+          "name": "通信设备"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0457",
+      "eastmoney_name": "电网设备",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881278",
+          "name": "电网设备"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0458",
+      "eastmoney_name": "仪器仪表",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "sina",
+          "code": "new_yqyb",
+          "name": "仪器仪表"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0459",
+      "eastmoney_name": "元件",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881270",
+          "name": "元件"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0465",
+      "eastmoney_name": "化学制药",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881140",
+          "name": "化学制药"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0471",
+      "eastmoney_name": "化学纤维",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881264",
+          "name": "化学纤维"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0473",
+      "eastmoney_name": "证券Ⅱ",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881157",
+          "name": "证券"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0474",
+      "eastmoney_name": "保险Ⅱ",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881156",
+          "name": "保险"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0475",
+      "eastmoney_name": "银行Ⅱ",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881155",
+          "name": "银行"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK1283"
+      ]
+    },
+    {
+      "eastmoney_code": "BK0478",
+      "eastmoney_name": "有色金属",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "sina",
+          "code": "new_ysjs",
+          "name": "有色金属"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0479",
+      "eastmoney_name": "钢铁",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "sina",
+          "code": "new_gthy",
+          "name": "钢铁行业"
+        },
+        {
+          "source": "ths",
+          "code": "881112",
+          "name": "钢铁"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0481",
+      "eastmoney_name": "汽车零部件",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881126",
+          "name": "汽车零部件"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0484",
+      "eastmoney_name": "贸易Ⅱ",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881159",
+          "name": "贸易"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0490",
+      "eastmoney_name": "军工",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300082",
+          "name": "军工"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0492",
+      "eastmoney_name": "煤化工概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300084",
+          "name": "煤化工概念"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK1419"
+      ]
+    },
+    {
+      "eastmoney_code": "BK0506",
+      "eastmoney_name": "创投",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300168",
+          "name": "创投"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0514",
+      "eastmoney_name": "参股券商",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300100",
+          "name": "参股券商"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0524",
+      "eastmoney_name": "期货概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300220",
+          "name": "期货概念"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK1361"
+      ]
+    },
+    {
+      "eastmoney_code": "BK0525",
+      "eastmoney_name": "参股银行",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301270",
+          "name": "参股银行"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0538",
+      "eastmoney_name": "化学制品",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881109",
+          "name": "化学制品"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0539",
+      "eastmoney_name": "综合Ⅱ",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "sina",
+          "code": "new_zhhy",
+          "name": "综合行业"
+        },
+        {
+          "source": "ths",
+          "code": "881165",
+          "name": "综合"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK1217"
+      ]
+    },
+    {
+      "eastmoney_code": "BK0545",
+      "eastmoney_name": "通用设备",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881117",
+          "name": "通用设备"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0547",
+      "eastmoney_name": "黄金概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300248",
+          "name": "黄金概念"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK1617"
+      ]
+    },
+    {
+      "eastmoney_code": "BK0548",
+      "eastmoney_name": "生物疫苗",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300106",
+          "name": "生物疫苗"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0554",
+      "eastmoney_name": "物联网",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300378",
+          "name": "物联网"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0556",
+      "eastmoney_name": "移动支付",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300188",
+          "name": "移动支付"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0574",
+      "eastmoney_name": "锂电池概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300733",
+          "name": "锂电池概念"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK1303"
+      ]
+    },
+    {
+      "eastmoney_code": "BK0578",
+      "eastmoney_name": "稀土永磁",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300382",
+          "name": "稀土永磁"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0579",
+      "eastmoney_name": "云计算",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300419",
+          "name": "云计算"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0581",
+      "eastmoney_name": "智能电网",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300037",
+          "name": "智能电网"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0588",
+      "eastmoney_name": "光伏概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301079",
+          "name": "光伏概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0596",
+      "eastmoney_name": "融资融券",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300900",
+          "name": "融资融券"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0601",
+      "eastmoney_name": "海工装备",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300105",
+          "name": "海工装备"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0603",
+      "eastmoney_name": "页岩气",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300402",
+          "name": "页岩气"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0604",
+      "eastmoney_name": "参股保险",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300018",
+          "name": "参股保险"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0614",
+      "eastmoney_name": "食品安全",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300023",
+          "name": "食品安全"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0617",
+      "eastmoney_name": "石墨烯",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300337",
+          "name": "石墨烯"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0619",
+      "eastmoney_name": "3D打印",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300127",
+          "name": "3D打印"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0628",
+      "eastmoney_name": "智慧城市",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300642",
+          "name": "智慧城市"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0629",
+      "eastmoney_name": "卫星导航",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300722",
+          "name": "卫星导航"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0632",
+      "eastmoney_name": "土地流转",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300858",
+          "name": "土地流转"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0637",
+      "eastmoney_name": "互联网金融",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301209",
+          "name": "互联网金融"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0641",
+      "eastmoney_name": "智能穿戴",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301175",
+          "name": "智能穿戴"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0644",
+      "eastmoney_name": "特斯拉概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301121",
+          "name": "特斯拉概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0653",
+      "eastmoney_name": "养老概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301494",
+          "name": "养老概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0655",
+      "eastmoney_name": "网络安全",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300756",
+          "name": "网络安全"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0662",
+      "eastmoney_name": "在线教育",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301227",
+          "name": "在线教育"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0666",
+      "eastmoney_name": "苹果概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300309",
+          "name": "苹果概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0667",
+      "eastmoney_name": "安防概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300800",
+          "name": "安防"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0668",
+      "eastmoney_name": "医疗器械概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301505",
+          "name": "医疗器械概念"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK1041"
+      ]
+    },
+    {
+      "eastmoney_code": "BK0669",
+      "eastmoney_name": "生态农业",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300923",
+          "name": "生态农业"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0679",
+      "eastmoney_name": "超导概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309056",
+          "name": "超导概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0680",
+      "eastmoney_name": "智能家居",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300920",
+          "name": "智能家居"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0682",
+      "eastmoney_name": "燃料电池概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300316",
+          "name": "燃料电池"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK1305"
+      ]
+    },
+    {
+      "eastmoney_code": "BK0685",
+      "eastmoney_name": "举牌",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300269",
+          "name": "举牌"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0690",
+      "eastmoney_name": "氟化工概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300085",
+          "name": "氟化工概念"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK1424"
+      ]
+    },
+    {
+      "eastmoney_code": "BK0692",
+      "eastmoney_name": "旅游概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301223",
+          "name": "旅游概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0693",
+      "eastmoney_name": "基因测序",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301146",
+          "name": "基因测序"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0695",
+      "eastmoney_name": "小金属概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300809",
+          "name": "小金属概念"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK1027"
+      ]
+    },
+    {
+      "eastmoney_code": "BK0700",
+      "eastmoney_name": "充电桩",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300786",
+          "name": "充电桩"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0703",
+      "eastmoney_name": "超级电容",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300926",
+          "name": "超级电容"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0704",
+      "eastmoney_name": "无人机",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300889",
+          "name": "无人机"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0706",
+      "eastmoney_name": "脑机接口",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308535",
+          "name": "脑机接口"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0707",
+      "eastmoney_name": "沪股通",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301490",
+          "name": "沪股通"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0708",
+      "eastmoney_name": "体育产业",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301605",
+          "name": "体育产业"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0710",
+      "eastmoney_name": "量子科技",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300830",
+          "name": "量子科技"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0712",
+      "eastmoney_name": "一带一路",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301365",
+          "name": "一带一路"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0714",
+      "eastmoney_name": "5G概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300843",
+          "name": "5G"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0718",
+      "eastmoney_name": "证金持股",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301715",
+          "name": "证金持股"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0722",
+      "eastmoney_name": "虚拟现实",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301699",
+          "name": "虚拟现实"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0727",
+      "eastmoney_name": "医疗服务",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881175",
+          "name": "医疗服务"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0728",
+      "eastmoney_name": "环保",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "sina",
+          "code": "new_hbhy",
+          "name": "环保行业"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0731",
+      "eastmoney_name": "农化制品",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881263",
+          "name": "农化制品"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0732",
+      "eastmoney_name": "贵金属",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881169",
+          "name": "贵金属"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0735",
+      "eastmoney_name": "计算机设备",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881130",
+          "name": "计算机设备"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0736",
+      "eastmoney_name": "通信服务",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881162",
+          "name": "通信服务"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0737",
+      "eastmoney_name": "软件开发",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881272",
+          "name": "软件开发"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0738",
+      "eastmoney_name": "多元金融",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881283",
+          "name": "多元金融"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0739",
+      "eastmoney_name": "工程机械",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881268",
+          "name": "工程机械"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK0991"
+      ]
+    },
+    {
+      "eastmoney_code": "BK0740",
+      "eastmoney_name": "教育",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881178",
+          "name": "教育"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0800",
+      "eastmoney_name": "人工智能",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "302035",
+          "name": "人工智能"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0804",
+      "eastmoney_name": "深股通",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301636",
+          "name": "深股通"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0805",
+      "eastmoney_name": "钛白粉概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300351",
+          "name": "钛白粉概念"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK1421"
+      ]
+    },
+    {
+      "eastmoney_code": "BK0808",
+      "eastmoney_name": "军民融合",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301786",
+          "name": "军民融合"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0809",
+      "eastmoney_name": "AI智能体",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309183",
+          "name": "AI智能体"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0811",
+      "eastmoney_name": "超级品牌",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "306750",
+          "name": "超级品牌"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0813",
+      "eastmoney_name": "雄安新区",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "302182",
+          "name": "雄安新区"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0814",
+      "eastmoney_name": "大飞机",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300013",
+          "name": "大飞机"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0818",
+      "eastmoney_name": "可燃冰",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300277",
+          "name": "可燃冰"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0822",
+      "eastmoney_name": "租售同权",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "302034",
+          "name": "租售同权"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0830",
+      "eastmoney_name": "区块链",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "302045",
+          "name": "区块链"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0832",
+      "eastmoney_name": "工业互联网",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301780",
+          "name": "工业互联网"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0833",
+      "eastmoney_name": "小米概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301278",
+          "name": "小米概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0834",
+      "eastmoney_name": "乡村振兴",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300836",
+          "name": "乡村振兴"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0835",
+      "eastmoney_name": "独角兽",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308002",
+          "name": "独角兽概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0840",
+      "eastmoney_name": "OLED",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301154",
+          "name": "OLED"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0843",
+      "eastmoney_name": "天然气",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300358",
+          "name": "天然气"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0845",
+      "eastmoney_name": "百度概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301259",
+          "name": "百度概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0852",
+      "eastmoney_name": "冷链物流",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301179",
+          "name": "冷链物流"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0853",
+      "eastmoney_name": "电子竞技",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "302027",
+          "name": "电子竞技"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0854",
+      "eastmoney_name": "华为概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301459",
+          "name": "华为概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0856",
+      "eastmoney_name": "工业大麻",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301477",
+          "name": "工业大麻"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0861",
+      "eastmoney_name": "数字孪生",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308479",
+          "name": "数字孪生"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0864",
+      "eastmoney_name": "氢能源",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308491",
+          "name": "氢能源"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0866",
+      "eastmoney_name": "人造肉",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308517",
+          "name": "人造肉"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0872",
+      "eastmoney_name": "青蒿素",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301794",
+          "name": "青蒿素"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0873",
+      "eastmoney_name": "垃圾分类",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308566",
+          "name": "垃圾分类"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0875",
+      "eastmoney_name": "ETC",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308555",
+          "name": "ETC"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0877",
+      "eastmoney_name": "PCB",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308832",
+          "name": "PCB概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0882",
+      "eastmoney_name": "猪肉概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300451",
+          "name": "猪肉"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0883",
+      "eastmoney_name": "数字货币",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301997",
+          "name": "数字货币"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0884",
+      "eastmoney_name": "光刻机",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309085",
+          "name": "光刻机"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0886",
+      "eastmoney_name": "智慧政务",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308606",
+          "name": "智慧政务"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0888",
+      "eastmoney_name": "农业种植",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308016",
+          "name": "农业种植"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0889",
+      "eastmoney_name": "医美概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308712",
+          "name": "医美概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0890",
+      "eastmoney_name": "MLCC",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309269",
+          "name": "MLCC概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0891",
+      "eastmoney_name": "芯片概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301085",
+          "name": "芯片概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0892",
+      "eastmoney_name": "乳业",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300983",
+          "name": "乳业"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0893",
+      "eastmoney_name": "无线耳机",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308612",
+          "name": "无线耳机"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0896",
+      "eastmoney_name": "白酒",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301496",
+          "name": "白酒概念"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK1277"
+      ]
+    },
+    {
+      "eastmoney_code": "BK0902",
+      "eastmoney_name": "MiniLED",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308628",
+          "name": "MiniLED"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0905",
+      "eastmoney_name": "传感器",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301016",
+          "name": "传感器"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0906",
+      "eastmoney_name": "流感",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300038",
+          "name": "流感"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0907",
+      "eastmoney_name": "转基因",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300435",
+          "name": "转基因"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0910",
+      "eastmoney_name": "专用设备",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881118",
+          "name": "专用设备"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0918",
+      "eastmoney_name": "特高压",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300353",
+          "name": "特高压"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0923",
+      "eastmoney_name": "抖音概念(字节概念)",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308366",
+          "name": "抖音概念(字节概念)"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0938",
+      "eastmoney_name": "代糖概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308696",
+          "name": "代糖概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0939",
+      "eastmoney_name": "辅助生殖",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308708",
+          "name": "辅助生殖"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0940",
+      "eastmoney_name": "网红经济",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308630",
+          "name": "网红经济"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0943",
+      "eastmoney_name": "汽车拆解",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308694",
+          "name": "汽车拆解概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0950",
+      "eastmoney_name": "草甘膦",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300157",
+          "name": "草甘膦"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0952",
+      "eastmoney_name": "第三代半导体",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308700",
+          "name": "第三代半导体"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0953",
+      "eastmoney_name": "鸿蒙概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308731",
+          "name": "鸿蒙概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0957",
+      "eastmoney_name": "拼多多概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308709",
+          "name": "拼多多概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0958",
+      "eastmoney_name": "虚拟电厂",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308761",
+          "name": "虚拟电厂"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0960",
+      "eastmoney_name": "无线充电",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300723",
+          "name": "无线充电"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0961",
+      "eastmoney_name": "有机硅概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301279",
+          "name": "有机硅概念"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK1431"
+      ]
+    },
+    {
+      "eastmoney_code": "BK0963",
+      "eastmoney_name": "商业航天",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309130",
+          "name": "商业航天"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0964",
+      "eastmoney_name": "6G概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309055",
+          "name": "6G概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0966",
+      "eastmoney_name": "碳交易",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300931",
+          "name": "碳交易"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0968",
+      "eastmoney_name": "固态电池",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308294",
+          "name": "固态电池"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0969",
+      "eastmoney_name": "汽车芯片",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308725",
+          "name": "汽车芯片"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0972",
+      "eastmoney_name": "快手概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308659",
+          "name": "快手概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0983",
+      "eastmoney_name": "核污染防治",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301424",
+          "name": "核污染防治"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0984",
+      "eastmoney_name": "华为汽车",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308507",
+          "name": "华为汽车"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0985",
+      "eastmoney_name": "换电概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308775",
+          "name": "换电概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0988",
+      "eastmoney_name": "钠离子电池",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301096",
+          "name": "钠离子电池"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0989",
+      "eastmoney_name": "储能概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "306380",
+          "name": "储能"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0993",
+      "eastmoney_name": "宠物经济",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308588",
+          "name": "宠物经济"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0995",
+      "eastmoney_name": "华为昇腾",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309090",
+          "name": "华为昇腾"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0996",
+      "eastmoney_name": "毛发医疗",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308893",
+          "name": "毛发医疗"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK0998",
+      "eastmoney_name": "机器视觉",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301258",
+          "name": "机器视觉"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1003",
+      "eastmoney_name": "抽水蓄能",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308753",
+          "name": "抽水蓄能"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1004",
+      "eastmoney_name": "工业母机",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300941",
+          "name": "工业母机"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1005",
+      "eastmoney_name": "专精特新",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308740",
+          "name": "专精特新"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1008",
+      "eastmoney_name": "国资云概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308874",
+          "name": "国资云"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1009",
+      "eastmoney_name": "元宇宙概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308752",
+          "name": "元宇宙"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1010",
+      "eastmoney_name": "磷化工",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300098",
+          "name": "磷化工"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1011",
+      "eastmoney_name": "环氧丙烷",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308202",
+          "name": "环氧丙烷"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1013",
+      "eastmoney_name": "华为欧拉",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308887",
+          "name": "华为欧拉"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1015",
+      "eastmoney_name": "能源金属",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881267",
+          "name": "能源金属"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1019",
+      "eastmoney_name": "化学原料",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881108",
+          "name": "化学原料"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1020",
+      "eastmoney_name": "非金属材料Ⅱ",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881167",
+          "name": "非金属材料"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1022",
+      "eastmoney_name": "职业教育",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301539",
+          "name": "职业教育"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1023",
+      "eastmoney_name": "培育钻石",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308774",
+          "name": "培育钻石"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1024",
+      "eastmoney_name": "绿色电力",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308760",
+          "name": "绿色电力"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1025",
+      "eastmoney_name": "预制菜概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308814",
+          "name": "预制菜"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1027",
+      "eastmoney_name": "小金属",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881170",
+          "name": "小金属"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK0695"
+      ]
+    },
+    {
+      "eastmoney_code": "BK1028",
+      "eastmoney_name": "燃气Ⅱ",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881146",
+          "name": "燃气"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1030",
+      "eastmoney_name": "电机Ⅱ",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881277",
+          "name": "电机"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1031",
+      "eastmoney_name": "光伏设备",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881279",
+          "name": "光伏设备"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1032",
+      "eastmoney_name": "风电设备",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881280",
+          "name": "风电设备"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1033",
+      "eastmoney_name": "电池",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881281",
+          "name": "电池"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1034",
+      "eastmoney_name": "其他电源设备Ⅱ",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881282",
+          "name": "其他电源设备"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1035",
+      "eastmoney_name": "美容护理",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881182",
+          "name": "美容护理"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1036",
+      "eastmoney_name": "半导体",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881121",
+          "name": "半导体"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK0917"
+      ]
+    },
+    {
+      "eastmoney_code": "BK1037",
+      "eastmoney_name": "消费电子",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881124",
+          "name": "消费电子"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK1646"
+      ]
+    },
+    {
+      "eastmoney_code": "BK1038",
+      "eastmoney_name": "光学光电子",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881122",
+          "name": "光学光电子"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1039",
+      "eastmoney_name": "电子化学品Ⅱ",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881172",
+          "name": "电子化学品"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1040",
+      "eastmoney_name": "中药Ⅱ",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881141",
+          "name": "中药"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK0615"
+      ]
+    },
+    {
+      "eastmoney_code": "BK1041",
+      "eastmoney_name": "医疗器械",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "sina",
+          "code": "new_ylqx",
+          "name": "医疗器械"
+        },
+        {
+          "source": "ths",
+          "code": "881144",
+          "name": "医疗器械"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK0668"
+      ]
+    },
+    {
+      "eastmoney_code": "BK1042",
+      "eastmoney_name": "医药商业",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881143",
+          "name": "医药商业"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1044",
+      "eastmoney_name": "生物制品",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881142",
+          "name": "生物制品"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1046",
+      "eastmoney_name": "游戏Ⅱ",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881275",
+          "name": "游戏"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK0509"
+      ]
+    },
+    {
+      "eastmoney_code": "BK1047",
+      "eastmoney_name": "数据安全",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308801",
+          "name": "数据安全"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1049",
+      "eastmoney_name": "EDR概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308803",
+          "name": "EDR概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1052",
+      "eastmoney_name": "动力电池回收",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "307822",
+          "name": "动力电池回收"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1055",
+      "eastmoney_name": "虚拟数字人",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308794",
+          "name": "虚拟数字人"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1056",
+      "eastmoney_name": "幽门螺杆菌概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308818",
+          "name": "幽门螺杆菌概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1057",
+      "eastmoney_name": "电子纸概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301135",
+          "name": "电子纸"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1058",
+      "eastmoney_name": "地下管网",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301623",
+          "name": "地下管网"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1061",
+      "eastmoney_name": "数字经济",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308870",
+          "name": "数字经济"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1063",
+      "eastmoney_name": "重组蛋白",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308822",
+          "name": "重组蛋白"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1066",
+      "eastmoney_name": "民爆概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308834",
+          "name": "民爆概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1068",
+      "eastmoney_name": "净水概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301032",
+          "name": "净水概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1069",
+      "eastmoney_name": "智慧灯杆",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308841",
+          "name": "智慧灯杆"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1070",
+      "eastmoney_name": "土壤修复",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300925",
+          "name": "土壤修复"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1072",
+      "eastmoney_name": "中俄贸易概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308854",
+          "name": "中俄贸易概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1073",
+      "eastmoney_name": "啤酒概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301497",
+          "name": "啤酒概念"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK1577"
+      ]
+    },
+    {
+      "eastmoney_code": "BK1074",
+      "eastmoney_name": "托育服务",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308862",
+          "name": "托育服务"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1075",
+      "eastmoney_name": "电子身份证",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308869",
+          "name": "电子身份证"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1076",
+      "eastmoney_name": "建筑节能",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300261",
+          "name": "建筑节能"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1077",
+      "eastmoney_name": "统一大市场",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308901",
+          "name": "统一大市场"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1078",
+      "eastmoney_name": "肝炎概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308915",
+          "name": "肝炎概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1080",
+      "eastmoney_name": "新型城镇化",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300841",
+          "name": "新型城镇化"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1086",
+      "eastmoney_name": "粮食概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308956",
+          "name": "粮食概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1087",
+      "eastmoney_name": "超超临界发电",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308969",
+          "name": "超超临界发电"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1088",
+      "eastmoney_name": "F5G概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308977",
+          "name": "F5G概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1089",
+      "eastmoney_name": "汽车热管理",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308805",
+          "name": "汽车热管理"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1090",
+      "eastmoney_name": "机器人概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300816",
+          "name": "机器人概念"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK1408"
+      ]
+    },
+    {
+      "eastmoney_code": "BK1094",
+      "eastmoney_name": "钙钛矿电池",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308991",
+          "name": "钙钛矿电池"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1095",
+      "eastmoney_name": "钒电池",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301174",
+          "name": "钒电池"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1098",
+      "eastmoney_name": "生物质能发电",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308989",
+          "name": "生物质能发电"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1100",
+      "eastmoney_name": "减速器",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309000",
+          "name": "减速器"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1101",
+      "eastmoney_name": "先进封装",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309004",
+          "name": "先进封装"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1102",
+      "eastmoney_name": "空气能热泵",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309007",
+          "name": "空气能热泵"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1104",
+      "eastmoney_name": "信创",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309020",
+          "name": "信创"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1106",
+      "eastmoney_name": "创新药",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308014",
+          "name": "创新药"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1109",
+      "eastmoney_name": "供销社概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301669",
+          "name": "供销社"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1115",
+      "eastmoney_name": "跨境电商",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301564",
+          "name": "跨境电商"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK1547"
+      ]
+    },
+    {
+      "eastmoney_code": "BK1118",
+      "eastmoney_name": "数据确权",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309037",
+          "name": "数据确权"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1129",
+      "eastmoney_name": "数字水印",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309050",
+          "name": "数字水印"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1130",
+      "eastmoney_name": "时空大数据",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300180",
+          "name": "时空大数据"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1133",
+      "eastmoney_name": "ERP概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309058",
+          "name": "ERP概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1135",
+      "eastmoney_name": "数据要素",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309060",
+          "name": "数据要素"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1137",
+      "eastmoney_name": "存储芯片",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "307940",
+          "name": "存储芯片"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1138",
+      "eastmoney_name": "液冷服务器",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309061",
+          "name": "液冷服务器"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1143",
+      "eastmoney_name": "空间计算",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309066",
+          "name": "空间计算"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1144",
+      "eastmoney_name": "高压快充",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308806",
+          "name": "高压快充"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1146",
+      "eastmoney_name": "减肥药",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309081",
+          "name": "减肥药"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1148",
+      "eastmoney_name": "BC电池",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309084",
+          "name": "BC电池"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1150",
+      "eastmoney_name": "新型工业化",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309089",
+          "name": "新型工业化"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1153",
+      "eastmoney_name": "多模态AI",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309104",
+          "name": "多模态AI"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1155",
+      "eastmoney_name": "小米汽车",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309106",
+          "name": "小米汽车"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1156",
+      "eastmoney_name": "PEEK材料概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309105",
+          "name": "PEEK材料"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1157",
+      "eastmoney_name": "飞行汽车(eVTOL)",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309113",
+          "name": "飞行汽车(eVTOL)"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1160",
+      "eastmoney_name": "柔性屏(折叠屏)",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308467",
+          "name": "柔性屏(折叠屏)"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1161",
+      "eastmoney_name": "英伟达概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309065",
+          "name": "英伟达概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1162",
+      "eastmoney_name": "AI手机",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309120",
+          "name": "AI手机"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1163",
+      "eastmoney_name": "可控核聚变",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309108",
+          "name": "可控核聚变"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1166",
+      "eastmoney_name": "低空经济",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309115",
+          "name": "低空经济"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1168",
+      "eastmoney_name": "铜缆高速连接",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309125",
+          "name": "铜缆高速连接"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1171",
+      "eastmoney_name": "碳纤维",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300352",
+          "name": "碳纤维"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1172",
+      "eastmoney_name": "AI语料",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309126",
+          "name": "AI语料"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1174",
+      "eastmoney_name": "合成生物",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309129",
+          "name": "合成生物"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1175",
+      "eastmoney_name": "玻璃基板",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309268",
+          "name": "玻璃基板"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1184",
+      "eastmoney_name": "人形机器人",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309119",
+          "name": "人形机器人"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1188",
+      "eastmoney_name": "DeepSeek概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309184",
+          "name": "DeepSeek概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1189",
+      "eastmoney_name": "腾讯概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "302010",
+          "name": "腾讯概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1192",
+      "eastmoney_name": "雅下水电概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309261",
+          "name": "雅下水电概念"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1202",
+      "eastmoney_name": "房地产",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "sina",
+          "code": "new_fdc",
+          "name": "房地产"
+        },
+        {
+          "source": "ths",
+          "code": "881153",
+          "name": "房地产"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1208",
+      "eastmoney_name": "建筑材料",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881115",
+          "name": "建筑材料"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1209",
+      "eastmoney_name": "建筑装饰",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881116",
+          "name": "建筑装饰"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1210",
+      "eastmoney_name": "交通运输",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "sina",
+          "code": "new_jtys",
+          "name": "交通运输"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1217",
+      "eastmoney_name": "综合",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "sina",
+          "code": "new_zhhy",
+          "name": "综合行业"
+        },
+        {
+          "source": "ths",
+          "code": "881165",
+          "name": "综合"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK0539"
+      ]
+    },
+    {
+      "eastmoney_code": "BK1222",
+      "eastmoney_name": "影视院线",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881274",
+          "name": "影视院线"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1223",
+      "eastmoney_name": "其他电子Ⅱ",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881123",
+          "name": "其他电子"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1224",
+      "eastmoney_name": "纺织制造",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881135",
+          "name": "纺织制造"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1225",
+      "eastmoney_name": "服装家纺",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881136",
+          "name": "服装家纺"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1233",
+      "eastmoney_name": "军工电子Ⅱ",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881276",
+          "name": "军工电子"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1234",
+      "eastmoney_name": "环保设备Ⅱ",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881284",
+          "name": "环保设备"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1235",
+      "eastmoney_name": "环境治理",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881181",
+          "name": "环境治理"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1236",
+      "eastmoney_name": "轨交设备Ⅱ",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881269",
+          "name": "轨交设备"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1237",
+      "eastmoney_name": "自动化设备",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881171",
+          "name": "自动化设备"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1238",
+      "eastmoney_name": "IT服务Ⅱ",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881271",
+          "name": "IT服务"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1239",
+      "eastmoney_name": "白色家电",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881131",
+          "name": "白色家电"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1240",
+      "eastmoney_name": "厨卫电器",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881174",
+          "name": "厨卫电器"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1241",
+      "eastmoney_name": "黑色家电",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881132",
+          "name": "黑色家电"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1244",
+      "eastmoney_name": "小家电",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881173",
+          "name": "小家电"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1256",
+      "eastmoney_name": "农产品加工",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881103",
+          "name": "农产品加工"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1259",
+      "eastmoney_name": "养殖业",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881102",
+          "name": "养殖业"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1265",
+      "eastmoney_name": "包装印刷",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881138",
+          "name": "包装印刷"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1267",
+      "eastmoney_name": "造纸",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "sina",
+          "code": "new_zzhy",
+          "name": "造纸行业"
+        },
+        {
+          "source": "ths",
+          "code": "881137",
+          "name": "造纸"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1268",
+      "eastmoney_name": "互联网电商",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881177",
+          "name": "互联网电商"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1277",
+      "eastmoney_name": "白酒Ⅱ",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881273",
+          "name": "白酒"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK0896"
+      ]
+    },
+    {
+      "eastmoney_code": "BK1283",
+      "eastmoney_name": "银行",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881155",
+          "name": "银行"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK0475"
+      ]
+    },
+    {
+      "eastmoney_code": "BK1287",
+      "eastmoney_name": "工业金属",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881168",
+          "name": "工业金属"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1288",
+      "eastmoney_name": "金属新材料",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "881114",
+          "name": "金属新材料"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1521",
+      "eastmoney_name": "摩托车",
+      "kind": "industry",
+      "candidates": [
+        {
+          "source": "sina",
+          "code": "new_mtc",
+          "name": "摩托车"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1629",
+      "eastmoney_name": "AI应用",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309264",
+          "name": "AI应用"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1646",
+      "eastmoney_name": "消费电子概念",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308384",
+          "name": "消费电子概念"
+        }
+      ],
+      "same_name_eastmoney_codes": [
+        "BK1037"
+      ]
+    },
+    {
+      "eastmoney_code": "BK1749",
+      "eastmoney_name": "2026中报预增",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309267",
+          "name": "2026中报预增"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1753",
+      "eastmoney_name": "光刻胶",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308582",
+          "name": "光刻胶"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1755",
+      "eastmoney_name": "2026三季报预增",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309274",
+          "name": "2026三季报预增"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1758",
+      "eastmoney_name": "高铁",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301518",
+          "name": "高铁"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1759",
+      "eastmoney_name": "染料",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301292",
+          "name": "染料"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1760",
+      "eastmoney_name": "农机",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301306",
+          "name": "农机"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1761",
+      "eastmoney_name": "AI视频",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309118",
+          "name": "AI视频"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1762",
+      "eastmoney_name": "高端装备",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300890",
+          "name": "高端装备"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1763",
+      "eastmoney_name": "医药电商",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301565",
+          "name": "医药电商"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1764",
+      "eastmoney_name": "网约车",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "302142",
+          "name": "网约车"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1765",
+      "eastmoney_name": "自由贸易港",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "306398",
+          "name": "自由贸易港"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1766",
+      "eastmoney_name": "智能音箱",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "302131",
+          "name": "智能音箱"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1767",
+      "eastmoney_name": "农村电商",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301632",
+          "name": "农村电商"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1772",
+      "eastmoney_name": "金属镍",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301511",
+          "name": "金属镍"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1773",
+      "eastmoney_name": "智能医疗",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300682",
+          "name": "智能医疗"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1774",
+      "eastmoney_name": "天津自贸区",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301229",
+          "name": "天津自贸区"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1775",
+      "eastmoney_name": "民营医院",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301346",
+          "name": "民营医院"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1776",
+      "eastmoney_name": "黑龙江自贸区",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308547",
+          "name": "黑龙江自贸区"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1777",
+      "eastmoney_name": "MCU芯片",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308300",
+          "name": "MCU芯片"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1778",
+      "eastmoney_name": "硅能源",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308829",
+          "name": "硅能源"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1779",
+      "eastmoney_name": "柔性直流输电",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308810",
+          "name": "柔性直流输电"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1780",
+      "eastmoney_name": "两轮车",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301248",
+          "name": "两轮车"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1781",
+      "eastmoney_name": "华为鲲鹏",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308883",
+          "name": "华为鲲鹏"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1782",
+      "eastmoney_name": "禽流感",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "300075",
+          "name": "禽流感"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1783",
+      "eastmoney_name": "汽车电子",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301471",
+          "name": "汽车电子"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1784",
+      "eastmoney_name": "中韩自贸区",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301541",
+          "name": "中韩自贸区"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1785",
+      "eastmoney_name": "福建自贸区",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301236",
+          "name": "福建自贸区"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1786",
+      "eastmoney_name": "广东自贸区",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301630",
+          "name": "广东自贸区"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1787",
+      "eastmoney_name": "金属钴",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "302174",
+          "name": "金属钴"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1788",
+      "eastmoney_name": "金属锌",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301582",
+          "name": "金属锌"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1789",
+      "eastmoney_name": "金属铅",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "308864",
+          "name": "金属铅"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1790",
+      "eastmoney_name": "金属回收",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301107",
+          "name": "金属回收"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1791",
+      "eastmoney_name": "金属铜",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "301577",
+          "name": "金属铜"
+        }
+      ]
+    },
+    {
+      "eastmoney_code": "BK1792",
+      "eastmoney_name": "算力租赁",
+      "kind": "concept",
+      "candidates": [
+        {
+          "source": "ths",
+          "code": "309068",
+          "name": "算力租赁"
+        }
+      ]
+    }
+  ],
+  "conflicts": [
+    {
+      "code": "BK0475",
+      "eastmoney_name": "银行Ⅱ",
+      "source": "xueqiu",
+      "source_name": "白酒概念",
+      "resolution": "同名不同板块：按名称映射，禁止按代码直连"
+    },
+    {
+      "code": "BK0428",
+      "eastmoney_name": "电力",
+      "source": "xueqiu",
+      "source_name": "食品安全",
+      "resolution": "同名不同板块：按名称映射，禁止按代码直连"
+    }
+  ]
+}
