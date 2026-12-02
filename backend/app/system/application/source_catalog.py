@@ -14,13 +14,38 @@ from app.marketdata.domain.source_catalog import (
     SourceCatalogAdminPort,
     SourceView,
 )
+from app.marketdata.domain.source_health import SourceHealth, SourceHealthStorePort
 from app.shared.kernel.data_capability import DataCapability
 from app.shared.kernel.errors import InvalidArgument, NotFound
-from app.shared.kernel.time import now_cn
+from app.shared.kernel.time import now_cn, to_beijing_iso
 
 PRIORITY_MIN = 1
 PRIORITY_MAX = 1000
 NOTES_MAX_LENGTH = 500
+
+HEALTH_NOTE = "健康快照来自内存权威副本（P2 起接线）；探活任务每轮落内存，15 秒批量入库"
+
+
+def _health_item(row: SourceHealth) -> dict[str, Any]:
+    return {
+        "capability": row.capability.value,
+        "status": row.status,
+        "consecutive_failures": row.consecutive_failures,
+        "consecutive_successes": row.consecutive_successes,
+        "latency_ms_ewma": row.latency_ms_ewma,
+        "last_ok_at": to_beijing_iso(row.last_ok_at) if row.last_ok_at else None,
+        "last_error_at": to_beijing_iso(row.last_error_at) if row.last_error_at else None,
+        "last_error_kind": row.last_error_kind,
+        "cooldown_until": (
+            to_beijing_iso(row.cooldown_until) if row.cooldown_until else None
+        ),
+        "last_probe_at": (
+            to_beijing_iso(row.last_probe_at) if row.last_probe_at else None
+        ),
+        "switches_24h": row.switches_24h,
+        "updated_at": to_beijing_iso(row.updated_at) if row.updated_at else None,
+        "detail": dict(row.detail or {}),
+    }
 
 
 def _capability_item(item: CapabilityView) -> dict[str, Any]:
@@ -35,15 +60,22 @@ def _capability_item(item: CapabilityView) -> dict[str, Any]:
     }
 
 
-def _source_item(item: SourceView) -> dict[str, Any]:
+def _source_item(
+    item: SourceView, health: dict[tuple[str, DataCapability], SourceHealth] | None
+) -> dict[str, Any]:
+    rows = [
+        _health_item(health[(item.name, cap.capability)])
+        for cap in item.capabilities
+        if health is not None and (item.name, cap.capability) in health
+    ]
     return {
         "name": item.name,
         "label": item.label,
         "enabled": item.enabled,
         "priority": item.priority,
         "capabilities": [_capability_item(cap) for cap in item.capabilities],
-        "health": None,
-        "health_note": "健康快照表在 P2 接线；当前只看目录与运行期开关",
+        "health": rows or None,
+        "health_note": HEALTH_NOTE,
     }
 
 
@@ -70,19 +102,28 @@ def _route_item(capability: DataCapability, sources: list[SourceView]) -> dict[s
 class ListSources:
     """源 × 能力矩阵 + 每个能力的生效路由顺序（enabled 过滤前的完整链路也给出）。"""
 
-    def __init__(self, catalog: SourceCatalogAdminPort) -> None:
+    def __init__(
+        self, catalog: SourceCatalogAdminPort, *, health: SourceHealthStorePort | None = None
+    ) -> None:
         self._catalog = catalog
+        self._health = health
 
     async def execute(self) -> dict[str, Any]:
         sources = await self._catalog.sources()
+        snapshot = (
+            {(row.source, row.capability): row for row in self._health.snapshot()}
+            if self._health is not None
+            else None
+        )
         capabilities = sorted(
             {cap.capability for source in sources for cap in source.capabilities},
             key=lambda item: item.value,
         )
         return {
-            "items": [_source_item(source) for source in sources],
+            "items": [_source_item(source, snapshot) for source in sources],
             "routes": [_route_item(cap, sources) for cap in capabilities],
             "as_of": now_cn().isoformat(),
+            "health_baseline": HEALTH_NOTE,
         }
 
 
@@ -156,7 +197,7 @@ class UpdateSource:
             actor_id=actor_id,
             actor_name=actor_name,
         )
-        return _source_item(view)
+        return _source_item(view, None)
 
 
 class UpdateSourceCapability:

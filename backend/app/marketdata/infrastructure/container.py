@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import logging
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -72,8 +73,16 @@ from app.marketdata.application.sector_view import (
     GetSectorPool,
     GetSectorProfile,
 )
+from app.marketdata.application.source_router import (
+    RouteSelector,
+    SourceRouter,
+)
 from app.marketdata.domain import index_catalog
-from app.marketdata.domain.ports import NewsSourcePort
+from app.marketdata.domain.ports import AuctionSourcePort, DailySnapshotPort, NewsSourcePort
+from app.marketdata.domain.source_health import (
+    HealthTransition,
+    InMemorySourceHealthStore,
+)
 from app.marketdata.infrastructure import registry
 from app.marketdata.infrastructure.auction_source import EastmoneyAuctionAdapter
 from app.marketdata.infrastructure.circuit import SourceCircuitBreaker
@@ -97,13 +106,28 @@ from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQu
 from app.marketdata.infrastructure.index_quotes import IndexQuoteCache
 from app.marketdata.infrastructure.listing import ListingAwareQuotePort, ListingIndexResolver
 from app.marketdata.infrastructure.ratelimit import HostRateLimiter
+from app.marketdata.infrastructure.routed_ports import (
+    RoutedAuctionPort,
+    RoutedDailySnapshotPort,
+    RoutedKlinePort,
+    RoutedNewsSource,
+    RoutedQuotePort,
+    RoutedSectorFlowPort,
+    RoutedSnapshotPort,
+)
 from app.marketdata.infrastructure.sector_flow_local import LocalSectorFlowAdapter
+from app.marketdata.infrastructure.source_catalog_repo import (
+    SessionSourceCatalog,
+)
+from app.marketdata.infrastructure.source_health import SqlSourceHealthRepository
 from app.marketdata.infrastructure.sync_repository import ACTIVE_SEAT_GRADES, SqlSyncRepository
 from app.marketdata.infrastructure.transport import build_client
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.db import session_scope
 from app.shared.infra.raw_store import RawStore
 from app.shared.kernel.data_capability import DataCapability
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -174,9 +198,9 @@ class MarketDataContainer:
         self.news_source: Any | None = None
         self.news_sources: list[NewsSourcePort] = []
         self._news_by_name: dict[str, Any] = {}
-        self.auction_source: EastmoneyAuctionAdapter | None = None
+        self.auction_source: AuctionSourcePort | None = None
         # 当日全市场日线快照（收盘后一次 clist）；主源不是东财时为 None
-        self.daily_snapshot_source: EastmoneyDailySnapshotAdapter | None = None
+        self.daily_snapshot_source: DailySnapshotPort | None = None
         self.get_quote: GetQuote | None = None
         self.get_market_session: GetMarketSession | None = None
         self.get_quotes: GetQuotes | None = None
@@ -204,6 +228,21 @@ class MarketDataContainer:
         self.poll_sector_flow: PollSectorFlow | None = None
         self.reconcile_sector_flow: ReconcileSectorFlow | None = None
 
+        # 能力级路由（P2）：健康存储始终存在（legacy 也照常写），路由器只在
+        # `SOURCE_ROUTING_MODE=routed` 时装配。
+        self.routed = False
+        self.health_repository: SqlSourceHealthRepository | None = None
+        self.health_store: InMemorySourceHealthStore | None = None
+        self.catalog: SessionSourceCatalog | None = None
+        self.route_selector: RouteSelector | None = None
+        self.source_router: SourceRouter | None = None
+        # 源端口（同步落库专用，见 start() 注释）：legacy 是 Fallback* 链，
+        # routed 是 Routed* 端口。
+        self.source_quote_port: Any = None
+        self.source_kline_port: Any = None
+        self.source_snapshot_port: Any = None
+        self.source_sector_flow_port: Any = None
+
     def _source(
         self, name: str, plugins: str, *, capability: DataCapability | None = None
     ) -> Any:
@@ -214,14 +253,150 @@ class MarketDataContainer:
                 name, self._require_ctx(), capability=capability, plugins=plugins
             )
             self._sources[key] = obj
-            if name == "eastmoney":
+            # 只有源级（capability=None）的东财适配器才是 `self.eastmoney`：
+            # 路由按能力懒建时可能建出 EastmoneyAuctionAdapter 等，不能覆盖它。
+            if name == "eastmoney" and capability is None:
                 self.eastmoney = obj
         return self._sources[key]
+
+    def _port_for(self, name: str, capability: DataCapability) -> Any | None:
+        """路由器的源端口工厂：按 (源, 能力) 懒建适配器，装配失败就当该源不可用。"""
+        try:
+            return self._source(
+                name, self._settings.marketdata_source_plugins, capability=capability
+            )
+        except Exception:
+            logger.warning(
+                "源 %s 装配 %s 适配器失败，选路时跳过", name, capability.value, exc_info=True
+            )
+            return None
+
+    def source_port(self, name: str, capability: DataCapability) -> Any | None:
+        """探活任务用的公开端口工厂（与路由器共用同一份适配器记忆化）。"""
+        return self._port_for(name, capability)
 
     def _require_ctx(self) -> registry.SourceContext:
         if self._ctx is None:
             raise RuntimeError("MarketDataContainer.start() 尚未执行")
         return self._ctx
+
+    def _build_health_routing(self) -> None:
+        """装配健康存储与（routed 模式下的）路由器。"""
+        s = self._settings
+        self.health_repository = SqlSourceHealthRepository()
+        self.health_store = InMemorySourceHealthStore(
+            failure_threshold=s.source_failure_threshold,
+            cooldown_seconds=s.source_cooldown_seconds,
+            recover_successes=s.source_recover_successes,
+            ttl_seconds=s.source_health_ttl_seconds,
+            repository=self.health_repository,
+        )
+        self.routed = s.source_routing_mode.strip().lower() == "routed"
+        # 探活任务在两种模式下都要跑（legacy 只写健康、不参与选路），所以目录端口
+        # 与健康存储始终装配；只有路由器是 routed 模式专属。
+        self.catalog = SessionSourceCatalog()
+        if not self.routed:
+            return
+        enabled: set[DataCapability] = set()
+        for value in _source_names(s.source_routed_capabilities):
+            try:
+                enabled.add(DataCapability(value))
+            except ValueError:
+                logger.warning("SOURCE_ROUTED_CAPABILITIES 里的 %r 不是合法能力，已忽略", value)
+        self.route_selector = RouteSelector(
+            self.catalog,
+            self.health_store,
+            self._port_for,
+            min_dwell_seconds=s.source_min_dwell_seconds,
+            enabled_capabilities=enabled,
+        )
+        self.source_router = SourceRouter(
+            self.route_selector, self.health_store, on_transition=self._emit_source_event
+        )
+
+    async def _emit_source_event(self, transition: HealthTransition) -> None:
+        """健康状态迁移落事件中枢（P2.5）：降级一条、恢复一条，dedupe 按天去重。
+
+        `affected_endpoints` 故意留空：端点属于 system 领域，marketdata 不能反向 import，
+        管理页要用时按 `capability` join 自己的端点表。
+        """
+        from app.shared.events.domain.models import NewEvent
+        from app.shared.events.infrastructure.sql_store import SqlEventStore
+        from app.shared.kernel.time import now_cn, to_beijing_iso
+
+        trade_date = transition.trade_date or now_cn().date()
+        capability = transition.capability.value
+        payload = {
+            "source": transition.source,
+            "capability": capability,
+            "from_status": transition.from_status,
+            "to_status": transition.to_status,
+            "consecutive_failures": transition.consecutive_failures,
+            "last_error_kind": transition.last_error_kind,
+            "last_ok_at": (
+                to_beijing_iso(transition.last_ok_at)
+                if transition.last_ok_at is not None
+                else None
+            ),
+            "cooldown_until": (
+                to_beijing_iso(transition.cooldown_until)
+                if transition.cooldown_until is not None
+                else None
+            ),
+        }
+        # 两条分支各写一个字面量 type：事件目录测试按 AST 扫 `NewEvent(type=...)`，
+        # 变量 type 会被判成「未登记的动态构造点」。
+        if transition.to_status == "ok":
+            event = NewEvent(
+                type="system.source_recovered",
+                subject_type="datasource",
+                subject_id=transition.source,
+                payload=payload,
+                dedupe_key=f"src-recovered:{transition.source}:{capability}:{trade_date}",
+                origin="scheduler",
+                as_of=transition.at,
+            )
+        else:
+            event = NewEvent(
+                type="system.source_degraded",
+                subject_type="datasource",
+                subject_id=transition.source,
+                payload=payload,
+                dedupe_key=(
+                    f"src-degraded:{transition.source}:{capability}:"
+                    f"{transition.to_status}:{trade_date}"
+                ),
+                origin="scheduler",
+                as_of=transition.at,
+            )
+        try:
+            async with session_scope() as session:
+                await SqlEventStore(session).append(event)
+                await session.commit()
+        except Exception:
+            # 健康事件是观测，不是业务前置；写不进去不能把请求带崩
+            logger.warning(
+                "源健康事件写入失败：%s %s", event.type, event.dedupe_key, exc_info=True
+            )
+
+    async def _load_health(self) -> None:
+        """启动时把健康快照与目录启用状态灌进内存（DB 不可用就按空状态启动）。"""
+        if self.health_store is None or self.catalog is None:
+            if self.health_store is not None and self.health_repository is not None:
+                try:
+                    await self.health_store.load()
+                except Exception:
+                    logger.warning("源健康快照载入失败，按空状态启动", exc_info=True)
+            return
+        try:
+            await self.health_store.load()
+            entries: list[tuple[str, DataCapability, bool]] = []
+            for view in await self.catalog.sources():
+                for cap in view.capabilities:
+                    entries.append((view.name, cap.capability, view.enabled and cap.enabled))
+            self.health_store.sync_catalog(entries)
+        except Exception:
+            logger.warning("源健康快照载入失败，按空状态启动", exc_info=True)
 
     async def start(self) -> None:
         if self._client is not None:
@@ -265,6 +440,9 @@ class MarketDataContainer:
             raw_store=self.raw_store,
             cache=self.cache,
         )
+        # 健康存储/路由器先建：后面的 auction/daily 端口在 routed 模式下要换成路由端口
+        self._build_health_routing()
+        await self._load_health()
 
         self.primary = registry.build(primary_name, self._ctx, plugins=plugins)
         # 方法清单来自源目录的能力声明（P1 起不再有手工 PRIMARY_METHODS 清单）。
@@ -315,13 +493,24 @@ class MarketDataContainer:
                 name, news, capability=DataCapability.NEWS, plugins=plugins
             )
             self._news_by_name[name] = news
-            self.news_sources.append(news)
+            # 资讯是 fanout 能力：并发拉所有源，不能走 SourceRouter.call（那只会取第一个
+            # 健康源）。routed 模式下给每个源套一层健康代理——冷却中的源直接被跳过，
+            # 成功/失败都回写健康，让真实流量也喂状态机。
+            self.news_sources.append(
+                RoutedNewsSource(name, news, self.health_store)
+                if self.routed and self.health_store is not None
+                else news
+            )
         self.cls_news = self._news_by_name.get("cls")
         self.wscn_news = self._news_by_name.get("wscn")
         # 老属性名沿用：未配置 ths 资讯源时为 None
         self.news_source = self._news_by_name.get("ths")
 
-        self.auction_source = EastmoneyAuctionAdapter(self._client, timeout=s.http_timeout)
+        self.auction_source = (
+            RoutedAuctionPort(self.source_router)
+            if self.routed and self.source_router is not None
+            else EastmoneyAuctionAdapter(self._client, timeout=s.http_timeout)
+        )
 
         # 降级链：源名与主源相同就跳过；不支持该能力的源（例如新浪没有 get_quote）
         # 自动不参与，而不是启动失败。
@@ -343,9 +532,17 @@ class MarketDataContainer:
         # 源端口：只连上游、不读本库。**凡是「同步落库」用例都必须用它**——
         # 把下面三个读优先端口交给 Sync* 会自举：同步时先读本库旧行再写回本库，
         # 库永远学不到新的一天（2026-11-23 指数盘后停在 11-20 的根因）。
-        self.source_snapshot_port = self.primary
-        self.source_quote_port = _fold_quote(quote_ports)
-        self.source_kline_port = FallbackKlinePort(*kline_ports)
+        if self.routed and self.source_router is not None:
+            # 能力级路由：健康 + 优先级选源，主源失败自动漂移、恢复自动切回。
+            self.source_snapshot_port = RoutedSnapshotPort(self.source_router)
+            self.source_quote_port = RoutedQuotePort(self.source_router)
+            self.source_kline_port = RoutedKlinePort(self.source_router)
+            self.source_sector_flow_port = RoutedSectorFlowPort(self.source_router)
+        else:
+            self.source_snapshot_port = self.primary
+            self.source_quote_port = _fold_quote(quote_ports)
+            self.source_kline_port = FallbackKlinePort(*kline_ports)
+            self.source_sector_flow_port = self.sina
 
         # 盘后读库：池子/龙虎榜/板块在数据定格后直接读 PG，减少上游调用；K 线同理。
         # 只给「读接口」用，不要交给 Sync*（见上）。
@@ -406,7 +603,7 @@ class MarketDataContainer:
             self.get_dt_pool,
         )
         self.get_sector_flow = GetSectorFlow(
-            self.snapshot_port, fallback=self.sina, local=self.sector_live
+            self.snapshot_port, fallback=self.source_sector_flow_port, local=self.sector_live
         )
         # 成分关系读 sector_member、行情读 kline_daily：一次查询取全板块，不打上游
         self.get_sector_members = GetSectorMembers(market_repo_scope)
@@ -514,9 +711,17 @@ class MarketDataContainer:
         # 当日截面走东财批量 clist（60 个请求 vs 逐只 5900 个），所以只在主源是
         # 东财时启用——混源会把东财价写进别家口径的 kline_daily。
         self.daily_kline_port = (
-            self.primary if registry.supports(self.primary, "get_daily_kline") else None
+            RoutedKlinePort(self.source_router)
+            if self.routed and self.source_router is not None
+            else (
+                self.primary
+                if registry.supports(self.primary, "get_daily_kline")
+                else None
+            )
         )
-        if s.marketdata_source.strip() == "eastmoney":
+        if self.routed and self.source_router is not None:
+            self.daily_snapshot_source = RoutedDailySnapshotPort(self.source_router)
+        elif s.marketdata_source.strip() == "eastmoney":
             self.daily_snapshot_source = EastmoneyDailySnapshotAdapter(
                 self._client, timeout=s.http_timeout
             )

@@ -719,6 +719,32 @@ updated_at / ingested_at        timestamptz
 索引：`ix_msc_cap_priority (capability, priority) WHERE enabled`——P2 能力路由按能力取有序源时走它。
 不存 `methods` / `mode` / `min_rows` / `adapter`：这些是代码事实，改了要发版，不进 DB。
 
+### market_source_health（源级健康快照，P2.1）
+
+**内存是权威副本**（`InMemorySourceHealthStore`），每次请求只改内存；只有「状态迁移」这一件事
+立即落库，其余按 `SOURCE_HEALTH_FLUSH_SECONDS`（默认 15 秒）批量 flush（设计稿 R4 的写放大护栏）。
+主键是 `(source, capability)`——健康是**能力级**的，「东财挂了」和「东财的板块资金挂了」是两回事。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `source` TEXT + `capability` TEXT | 复合 PK | 外键 → `market_source_capability (source, capability)` ON DELETE CASCADE |
+| `status` TEXT NOT NULL DEFAULT `'unknown'` | | `ok` / `degraded` / `cooling` / `unknown` / `disabled`，CHECK 约束；写入口只有健康存储与 `SqlSourceHealthRepository.flush()` |
+| `consecutive_failures` INTEGER NOT NULL DEFAULT 0 | | 连续失败次数，达 `SOURCE_FAILURE_THRESHOLD` 进 cooling；成功清零 |
+| `consecutive_successes` INTEGER NOT NULL DEFAULT 0 | | 连续成功次数，冷却中的源达 `SOURCE_RECOVER_SUCCESSES` 才回 ok（防抖） |
+| `latency_ms_ewma` INTEGER | | 延迟 EWMA（α=0.3），同一 `status_rank` 下用它选最快的源 |
+| `last_ok_at` / `last_error_at` TIMESTAMPTZ | | 最近一次成功 / 失败时刻 |
+| `last_error_kind` TEXT | | 失败分类：`timeout` / `blocked` / `circuit_open` / `rate_limited` / 源侧错误码 |
+| `cooldown_until` TIMESTAMPTZ | | 冷却到期时刻；到期后探活转 half-open，成功一次才真正恢复 |
+| `last_probe_at` TIMESTAMPTZ | | 最近一次探活时刻（按 `probe_tier` 分频：critical 每 tick / standard 每 5 tick / slow 每 15 tick） |
+| `last_switch_at` TIMESTAMPTZ | | 最近一次被路由器切走（漂移）的时刻 |
+| `switches_24h` INTEGER NOT NULL DEFAULT 0 | | 24 小时窗口内的漂移次数；超过 10 次告警并暂停回切，防抖 |
+| `detail` JSONB | | 扩展信息（最近样本、错误摘要等） |
+| `updated_at` TIMESTAMPTZ | | 最近一次写入时刻；早于 `SOURCE_HEALTH_TTL_SECONDS` 视为 `unknown` |
+
+索引：`ix_msh_status (status, cooldown_until)`——调度器与路由器按「冷却中 / 待复探」扫表。
+`status` 是**派生**列：`disabled` 由目录 `enabled` 决定，`cooling` 到期自动是 `unknown`，
+所以不要把它当成人工可写字段。
+
 ## 2. 事件中枢（shared/events）
 
 这些表在发布、匹配、认领与回执各环节的读写顺序见[事件订阅、投递与消费](event-subscription-flow.md)。

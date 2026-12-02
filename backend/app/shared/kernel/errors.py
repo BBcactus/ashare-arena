@@ -85,3 +85,36 @@ class LocalDataMissing(DataUnavailable):
     """
 
     code = "local_data_missing"
+
+
+class SourceNotApplicable(DataUnavailable):
+    """该源本来就不覆盖这个标的/周期（如新浪只支持 6 个指数、腾讯只给 1d 日线）。
+
+    继承 `DataUnavailable` 是为了让调用方仍把「没有数据」转成 `gap`；但路由器要先捕获它，
+    跳过该源而**不计入失败、不触发冷却**——这不是源故障，换成别的源也没用。
+    """
+
+    code = "source_not_applicable"
+
+
+class AllSourcesUnavailable(DataUnavailable):
+    """该能力下的所有候选源都失败：用例层转成可读的 `gap`，管理后台亮红。"""
+
+    code = "all_sources_unavailable"
+
+    def __init__(
+        self,
+        capability: Any,
+        *,
+        attempts: list[dict[str, Any]] | None = None,
+        message: str | None = None,
+    ) -> None:
+        self.capability = capability
+        self.attempts = list(attempts or [])
+        if message is None:
+            tried = ", ".join(str(a.get("source", "?")) for a in self.attempts) or "（无）"
+            message = f"能力 {capability} 下所有候选源均不可用；已尝试：{tried}"
+        super().__init__(
+            message,
+            detail={"capability": str(capability), "attempts": self.attempts},
+        )

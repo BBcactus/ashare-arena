@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal
 from uuid import UUID
 
 from pydantic import Field
@@ -52,6 +53,30 @@ class Settings(BaseSettings):
     market_upstream_rate_limit: float = 8.0
     market_upstream_rate_burst: int = 16
     market_upstream_rate_max_wait: float = 2.0
+
+    # 能力级路由（P2，见 docs/design/marketdata-multisource-architecture.md §11）。
+    # `legacy` 保留 P1 的「主源 + Fallback* 兜底链」装配，健康表照常写但不参与选路——
+    # 合并后的默认行为必须与 P1 逐字节一致，切 `routed` 才启用能力级选源。
+    source_routing_mode: Literal["routed", "legacy"] = "legacy"
+    # 切到 `routed` 时真正走路由的能力（逗号分隔）；其余能力仍按单源直连。
+    # 默认只放 4 条已充分验证的链路，避免一次全量切流量。
+    source_routed_capabilities: str = (
+        "quote,kline_stock,kline_index,kline_index_all,sector_flow"
+    )
+    # 探活（P2.2）：只探「目录声明 + DB 启用」的 (源, 能力) 组合
+    source_probe_enabled: bool = True
+    source_probe_interval_seconds: float = 60.0
+    source_probe_timeout_ms: int = 5000
+    source_probe_concurrency: int = 3
+    # 健康状态机（P2.1）：连续失败 N 次冷却 T 秒；恢复需连续成功 M 次
+    source_failure_threshold: int = 3
+    source_cooldown_seconds: float = 60.0
+    source_recover_successes: int = 2
+    # 回切滞回：切到备源后 T 秒内不切回主源，避免抖动
+    source_min_dwell_seconds: float = 300.0
+    # 写放大护栏（R4）：内存权威、按间隔批量 upsert；健康行 TTL 到期视为 unknown
+    source_health_flush_seconds: float = 15.0
+    source_health_ttl_seconds: float = 900.0
 
     # 采集 / 缓存
     raw_store_dir: str = "data/raw"

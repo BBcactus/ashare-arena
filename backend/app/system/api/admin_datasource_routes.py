@@ -93,10 +93,20 @@ def _switch(request: Request) -> CollectionSwitch | None:
     return getattr(request.app.state, "datasource_switch", None)
 
 
+def _health_store(request: Request):
+    """容器里的源级健康内存副本（P2 起接线）；单测/裁剪部署没有容器时返回 None。"""
+    marketdata = getattr(request.app.state, "marketdata", None)
+    return getattr(marketdata, "health_store", None) if marketdata is not None else None
+
+
 @router.get("")
 async def admin_list_datasources(_admin: _ReadDep, session: _SessionDep, request: Request):
     """端点清单 + 生效参数（config 覆盖默认）+ 健康快照。"""
-    data = await ListDatasources(_repo(session), scheduler=_scheduler(request)).execute()
+    data = await ListDatasources(
+        _repo(session),
+        scheduler=_scheduler(request),
+        source_health=_health_store(request),
+    ).execute()
     return api_ok(data)
 
 
@@ -109,9 +119,11 @@ async def admin_datasource_health(_admin: _ReadDep, request: Request):
 
 # 静态路径必须排在 `/{endpoint_id}` 之前，否则 FastAPI 会把 "sources" 当成端点 id。
 @router.get("/sources")
-async def admin_list_sources(_admin: _ReadDep, session: _SessionDep):
+async def admin_list_sources(_admin: _ReadDep, session: _SessionDep, request: Request):
     """源 × 能力矩阵 + 每个能力的路由顺序（代码目录与 DB 物化合并后的视图）。"""
-    data = await ListSources(SqlSourceCatalog(session)).execute()
+    data = await ListSources(
+        SqlSourceCatalog(session), health=_health_store(request)
+    ).execute()
     return api_ok(data)
 
 

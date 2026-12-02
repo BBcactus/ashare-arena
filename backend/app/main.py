@@ -86,6 +86,7 @@ from app.marketdata.application.collect_snapshot import CollectQuoteSnapshot
 from app.marketdata.application.market_feed import publish_market_slot
 from app.marketdata.application.purge_market_intraday import PurgeMarketIntraday
 from app.marketdata.application.purge_sector_flow_ticks import PurgeSectorFlowTicks
+from app.marketdata.application.source_health import ProbeSourceHealth
 from app.marketdata.application.sync_daily_tables import SyncMarketIntraday
 from app.marketdata.domain.snapshot import (
     SCOPE_ACTIVE,
@@ -96,6 +97,7 @@ from app.marketdata.domain.snapshot import (
 from app.marketdata.domain.trading_days import is_trading_day
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.marketdata.infrastructure.lhb_seed import seed_lhb_reference
+from app.marketdata.infrastructure.probe import MarketSourceProber
 from app.marketdata.infrastructure.quote_snapshot_repository import (
     SqlQuoteSnapshotRepository,
 )
@@ -387,6 +389,35 @@ async def lifespan(app: FastAPI):
             ).execute()
 
     scheduler.add_daily_job("data-freshness", time(16, 30), _check_data_freshness)
+
+    # 源级健康探活（P2.2）：只探「目录声明 + DB 启用」的 (源, 能力)，按 probe_tier
+    # 分频；结果写内存健康存储，由下面的 flush 任务批量落库（写放大护栏，设计稿 R4）。
+    async def _probe_source_health() -> dict:
+        health_store = marketdata.health_store
+        catalog = marketdata.catalog
+        if not settings.source_probe_enabled or health_store is None or catalog is None:
+            return {"skipped": "source_probe_disabled"}
+        report = await ProbeSourceHealth(
+            catalog,
+            MarketSourceProber(marketdata.source_port),
+            health_store,
+            timeout_ms=settings.source_probe_timeout_ms,
+            concurrency=settings.source_probe_concurrency,
+        ).execute()
+        return report.as_dict()
+
+    scheduler.add_interval_job(
+        "source-health", settings.source_probe_interval_seconds, _probe_source_health
+    )
+
+    async def _flush_source_health() -> int:
+        if marketdata.health_store is None:
+            return 0
+        return await marketdata.health_store.flush()
+
+    scheduler.add_interval_job(
+        "source-health-flush", settings.source_health_flush_seconds, _flush_source_health
+    )
 
     # 盘中情绪快照保留期：每 3 分钟一行，只保留最近 `market_intraday_retention_days` 天。
     # 排在 16:30 新鲜度守卫之后，避开收盘采集；按 trade_date 删，重跑删 0 行。

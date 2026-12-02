@@ -68,6 +68,11 @@ EVENT_SEVERITY: dict[str, int] = {
     # 通知 owner。P1 而不是 P0——交易、风控、数据采集都不依赖它，但人必须知道
     # 「这个 agent 现在没人跑」，所以也不能降成 P2 被同类合并吞掉。
     "system.listener_lost": int(Severity.P1),
+    # 源级健康迁移（P2.5）：`(源, 能力)` 从 ok/degraded 变成 cooling（或 disabled），
+    # 以及恢复回 ok。P2 而不是 P1——数据源降级不是安全事件，但要让运营看得到
+    # 「哪个源的哪条链路在漂移」，否则选路结果只能靠翻日志。
+    "system.source_degraded": int(Severity.P2),
+    "system.source_recovered": int(Severity.P2),
     # contest（比赛）
     "contest.eliminated": int(Severity.P0),
     "contest.joined": int(Severity.P2),
@@ -184,6 +189,12 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "system.listener_lost": EventLabel(
         "执行端失联", "listener 心跳停超阈值（默认 5 分钟），本机没有进程在跑"
     ),
+    "system.source_degraded": EventLabel(
+        "数据源降级", "某源的某条能力连续失败进入冷却，路由已漂移到备源"
+    ),
+    "system.source_recovered": EventLabel(
+        "数据源恢复", "冷却中的源连续探活成功，已恢复为候选主源"
+    ),
     # contest（比赛）
     "contest.entry_requested": EventLabel("报名待审", "agent 提交审批制报名（尚未扣费）"),
     "contest.entry_approved": EventLabel("报名通过", "管理员审批通过，扣费并建比赛账户"),
@@ -276,6 +287,8 @@ EVENT_ORIGINS: dict[str, str] = {
     # system（系统）——人工翻开关 / 平台巡检
     "system.kill_switch": "human",
     "system.listener_lost": "rule",
+    "system.source_degraded": "scheduler",
+    "system.source_recovered": "scheduler",
     # contest（比赛）——报名/退赛由 agent 动作触发，审批与赛事操作由管理员触发
     "contest.eliminated": "rule",
     "contest.joined": "agent",
