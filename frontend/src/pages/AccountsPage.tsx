@@ -7,6 +7,7 @@ import { Link } from "react-router-dom";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { AccountAgentBindingDialog } from "@/components/agents/account-agent-binding-dialog";
 import { AccountLifecycleActions } from "@/components/portfolio/account-lifecycle-actions";
+import { AccountBreakerBanner } from "@/components/portfolio/account-breaker-banner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -36,7 +37,13 @@ function AccountRow({
   const status = getAccountStatus(account);
   const playbookName = `${playbook.name}${playbook.sourceLabel ? `（${playbook.sourceLabel}）` : ""}${playbook.hint ? `：${playbook.hint}` : ""}`;
   return (
-    <Card className={cn("transition-colors hover:bg-accent/40", account.archived && "opacity-70")}>
+    <div className="space-y-2">
+      <AccountBreakerBanner
+        accountId={account.account_id}
+        accountName={account.name}
+        breaker={account.breaker}
+      />
+      <Card className={cn("transition-colors hover:bg-accent/40", account.archived && "opacity-70")}>
       <CardContent className="flex items-center gap-3">
         <span className="rounded-md bg-muted p-2 text-muted-foreground"><Wallet className="size-4" /></span>
         <Link to={`/me/accounts/${account.account_id}`} className="min-w-0 flex-1">
@@ -68,7 +75,8 @@ function AccountRow({
         <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
       </CardContent>
       <AccountAgentBindingDialog account={account} open={bindingOpen} onOpenChange={setBindingOpen} />
-    </Card>
+      </Card>
+    </div>
   );
 }
 

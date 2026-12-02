@@ -9,6 +9,7 @@ import { AccountAgentBindingDialog } from "@/components/agents/account-agent-bin
 import { AccountRulesCard } from "@/components/portfolio/account-rules-card";
 import { AccountPlaybookCard } from "@/components/portfolio/account-playbook-card";
 import { AccountLifecycleActions } from "@/components/portfolio/account-lifecycle-actions";
+import { AccountBreakerBanner } from "@/components/portfolio/account-breaker-banner";
 import { OrdersTable } from "@/components/portfolio/orders-table";
 import { PositionsTable } from "@/components/portfolio/positions-table";
 import { TradesTable } from "@/components/portfolio/trades-table";
@@ -153,6 +154,11 @@ export function AccountDetailPage() {
             <p className="text-xs text-muted-foreground">#{account.account_id}</p>
           </>
         }
+      />
+      <AccountBreakerBanner
+        accountId={account.account_id}
+        accountName={account.name}
+        breaker={account.breaker}
       />
       <Card>
         <CardHeader>

@@ -40,6 +40,32 @@ export interface MyAccount {
   binding_locked?: boolean;
   /** 禁用理由（中文，直接当 tooltip）；未锁定时 null。 */
   binding_lock_reason?: string | null;
+  /** 当日仍生效的账户级熔断；旧后端或未触发时可能缺失/为 null。 */
+  breaker?: AccountBreaker | null;
+}
+
+/** `/my/accounts` 与详情共用的当日账户级熔断投影。 */
+export interface AccountBreaker {
+  id: number | null;
+  kind: "daily_loss" | "anomaly_pause";
+  status: "active" | "cleared";
+  day: string;
+  account_id: AccountId;
+  principal_id: PrincipalId | null;
+  agent_id: AgentId | null;
+  loss_pct: string;
+  limit_pct: string;
+  equity: string;
+  day_start_equity: string;
+  triggered_at: string | null;
+  cleared_at: string | null;
+  cleared_by: string | null;
+  note: string;
+}
+
+export interface ClearAccountBreakerResult extends AccountBreaker {
+  account_name: string;
+  gate_open: true;
 }
 
 export interface AccountRules {
