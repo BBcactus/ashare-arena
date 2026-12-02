@@ -28,6 +28,7 @@ from app.marketdata.domain.ports import (
     MinutePort,
     SyncRepository,
 )
+from app.marketdata.domain.source_health import current_source
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import CN_TZ, combine_cn, now_cn, now_utc, trade_date_of
@@ -115,7 +116,10 @@ class SyncEmotion:
         board = self._emotion.last_board
         if board is None:  # 防御：正常路径一定已赋值
             return missing("情绪计算未产出中间对象", as_of=ingested_at)
-        written = await self._repo.upsert_emotion(board, ingested_at=ingested_at)
+        # 派生表：情绪由三池 + 前一日库内数据算出，不直接来自任何上游源。
+        written = await self._repo.upsert_emotion(
+            board, ingested_at=ingested_at, source="derived"
+        )
         await self._repo.commit()
         return ok(
             {
@@ -123,7 +127,7 @@ class SyncEmotion:
                 "sentiment": board.sentiment,
                 "written": written,
             },
-            evidence="三池全量 + 前一日 emotion_daily 环比",
+            evidence="三池全量 + 前一日 emotion_daily 环比；source=derived",
             as_of=ingested_at,
         )
 
@@ -181,7 +185,10 @@ class SyncStockFlows:
                 "missing": [code for code in wanted if code not in rows][:20],
             },
             gap="；".join(gaps) or None,
-            evidence="东财 ulist.np/get（f62/f184/f66/f69/f72/f75/f84/f87）",
+            evidence=(
+                "东财 ulist.np/get（f62/f184/f66/f69/f72/f75/f84/f87）；"
+                f"source={current_source() or 'eastmoney'}"
+            ),
             as_of=ingested_at,
         )
 
@@ -230,7 +237,10 @@ class SyncStockThemes:
                 "skipped": len(dropped),
                 "missing": len(wanted) - len(rows),
             },
-            evidence="东财 stock/get（f57/f58/f100/f128/f129）",
+            evidence=(
+                "东财 stock/get（f57/f58/f100/f128/f129）；"
+                f"source={current_source() or 'eastmoney'}"
+            ),
             as_of=ingested_at,
         )
 
@@ -299,7 +309,12 @@ class SyncMinuteBars:
             if skipped
             else None
         )
-        return ToolResult(fact=fact, gap=gap, evidence="东财 kline/get klt=5", as_of=ingested_at)
+        return ToolResult(
+            fact=fact,
+            gap=gap,
+            evidence=f"东财 kline/get klt=5；source={current_source() or 'eastmoney'}",
+            as_of=ingested_at,
+        )
 
 
 class SyncSealSnapshot:
@@ -447,6 +462,9 @@ class SyncOverseasKline:
             return missing("；".join(gaps) or "外盘全部缺失", as_of=ingested_at)
         return ok(
             {"written": written, "gaps": gaps},
-            evidence="东财 push2his kline/get（外盘 secid），涨跌幅按 close 自算",
+            evidence=(
+                "东财 push2his kline/get（外盘 secid），涨跌幅按 close 自算；"
+                f"source={current_source() or 'eastmoney'}"
+            ),
             as_of=ingested_at,
         )

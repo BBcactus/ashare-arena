@@ -79,6 +79,7 @@ class TickRow:
     volume: int | None
     amount: Decimal | None
     etl_error: str | None = None
+    source: str | None = None  # P3 来源标记
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +90,7 @@ class BookRow:
     ts: datetime
     bids: tuple[DepthLevel, ...] = ()
     asks: tuple[DepthLevel, ...] = ()
+    source: str | None = None  # P3 来源标记
 
 
 @runtime_checkable

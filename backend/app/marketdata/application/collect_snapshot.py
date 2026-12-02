@@ -30,6 +30,7 @@ from app.marketdata.domain.snapshot import (
     TickRow,
     plan_symbols,
 )
+from app.marketdata.domain.source_health import current_source
 from app.marketdata.domain.trading_days import is_trading_day
 from app.shared.kernel.time import is_continuous_trading, now_cn, to_beijing_iso, trade_date_of
 
@@ -195,6 +196,8 @@ class CollectQuoteSnapshot:
                 logger.warning("行情快照报价批次失败 codes=%s: %s", chunk[:3], exc)
                 gaps.append(f"snapshot:quote_batch_failed:{type(exc).__name__}")
                 continue
+            # 每批取一次实际命中源：批量里可能整批切到备源，不能只记最后一次。
+            batch_source = current_source()
             for code in chunk:
                 quote = quotes.get(code)
                 if quote is None:
@@ -210,6 +213,7 @@ class CollectQuoteSnapshot:
                     change_pct=quote.change_pct,
                     volume=quote.volume,
                     amount=quote.amount,
+                    source=batch_source,
                 )
                 by_key[(row.code, row.ts)] = row
         return list(by_key.values())
@@ -231,6 +235,7 @@ class CollectQuoteSnapshot:
             gaps.append(f"snapshot:depth_batch_failed:{type(exc).__name__}")
             return []
 
+        depth_source = current_source()
         rows: list[BookRow] = []
         missing = 0
         for code in plan.book_codes:
@@ -243,7 +248,9 @@ class CollectQuoteSnapshot:
             if not bids and not asks:
                 missing += 1
                 continue
-            rows.append(BookRow(code=code, ts=depth.ts, bids=bids, asks=asks))
+            rows.append(
+                BookRow(code=code, ts=depth.ts, bids=bids, asks=asks, source=depth_source)
+            )
         if missing:
             gaps.append(f"snapshot:book_missing:{missing}")
         return rows

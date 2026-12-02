@@ -1,7 +1,7 @@
 """能力级路由端口（P2.3）：把 `SourceRouter` 包成 domain 里的端口形状。
 
-容器在 `SOURCE_ROUTING_MODE=routed` 时用这些端口替换 P1 的 `Fallback*` 装配；
-`legacy` 模式继续用旧的 `FallbackQuotePort` / `FallbackKlinePort`（行为不变）。
+容器在 `SOURCE_ROUTING_MODE=routed` 时用这些端口替换 P1 的固定顺序降级；
+`legacy` 模式继续用 `LegacyQuoteFailover` / `LegacyKlineFailover`（行为不变）。
 """
 from __future__ import annotations
 
@@ -127,6 +127,23 @@ class RoutedSnapshotPort:
     ) -> list[Any]:
         return await self._router.call(
             DataCapability.SECTOR_FLOW, "get_sector_flow_history", sector_code, days
+        )
+
+
+class RoutedIndexQuotePort:
+    """指数实时报价：`INDEX_QUOTE` 能力，东财失败切腾讯（腾讯只覆盖 6 个指数）。"""
+
+    def __init__(self, router: SourceRouter) -> None:
+        self._router = router
+
+    async def get_index_quotes(self, secids: list[str]) -> dict[str, Any]:
+        return await self._router.call(
+            DataCapability.INDEX_QUOTE, "get_index_quotes", secids
+        )
+
+    async def fetch_index_quotes(self, secids: list[str]) -> dict[str, Any]:
+        return await self._router.call(
+            DataCapability.INDEX_QUOTE, "fetch_index_quotes", secids
         )
 
 

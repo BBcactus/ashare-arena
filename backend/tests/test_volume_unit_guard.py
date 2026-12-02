@@ -115,7 +115,7 @@ class _FakeRepo:
     async def kline_presence_on(self, _trade_date):
         return {}
 
-    async def upsert_kline_daily(self, bars, *, ingested_at, repair_zero=False) -> int:
+    async def upsert_kline_daily(self, bars, *, ingested_at, repair_zero=False, source=None) -> int:
         rows = list(bars)
         self.upserts.append(rows)
         for bar in rows:
@@ -205,7 +205,7 @@ class _AuctionRepo:
     def __init__(self) -> None:
         self.rows: list[AuctionTick] = []
 
-    async def upsert_auction(self, rows, *, trade_date, captured_at, ingested_at) -> int:
+    async def upsert_auction(self, rows, *, trade_date, captured_at, ingested_at, source=None) -> int:
         self.rows.extend(rows)
         return len(rows)
 

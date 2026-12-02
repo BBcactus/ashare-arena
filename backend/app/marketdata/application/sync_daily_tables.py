@@ -28,6 +28,7 @@ from app.marketdata.domain.models import (
     margin_amounts_look_yuan,
 )
 from app.marketdata.domain.ports import SyncRepository, TradingCalendarPort
+from app.marketdata.domain.source_health import current_source
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import CN_TZ, now_cn, now_utc, trade_date_of
@@ -64,7 +65,12 @@ class PoolFlowRepositoryPort(Protocol):
     async def stock_flow_on(self, trade_date: date) -> Mapping[str, Decimal]: ...
 
     async def replace_pool_flow(
-        self, trade_date: date, rows: Sequence[PoolFlowRow], *, ingested_at: datetime
+        self,
+        trade_date: date,
+        rows: Sequence[PoolFlowRow],
+        *,
+        ingested_at: datetime,
+        source: str | None = None,
     ) -> int: ...
 
     async def commit(self) -> None: ...
@@ -249,7 +255,10 @@ class SyncMarginTrade:
                     "（北向净买入 2024-08 起停发、额度余额不再披露、标的数不在该报表内）"
                 ),
             },
-            evidence="东财 datacenter RPTA_RZRQ_LSHJ（金额单位元，T+1 发布）",
+            evidence=(
+                "东财 datacenter RPTA_RZRQ_LSHJ（金额单位元，T+1 发布）；"
+                f"source={current_source() or 'eastmoney'}"
+            ),
             as_of=ingested_at,
         )
 
@@ -341,7 +350,10 @@ class SyncPoolFlow:
             )
         rows.sort(key=lambda row: (row.kind, row.board_code))
         ingested_at = now_utc()
-        written = await self._repo.replace_pool_flow(target, rows, ingested_at=ingested_at)
+        # 派生表：池内资金流是本地三张表聚合，不直接来自上游源。
+        written = await self._repo.replace_pool_flow(
+            target, rows, ingested_at=ingested_at, source="derived"
+        )
         await self._repo.commit()
         by_kind: dict[str, int] = {}
         for row in rows:
@@ -358,6 +370,9 @@ class SyncPoolFlow:
                     "不截断成假值"
                 ),
             },
-            evidence="sector_flow_daily.main_net × sector_member × stock_flow × 三池（同交易日）",
+            evidence=(
+                "sector_flow_daily.main_net × sector_member × stock_flow × 三池"
+                "（同交易日）；source=derived"
+            ),
             as_of=ingested_at,
         )

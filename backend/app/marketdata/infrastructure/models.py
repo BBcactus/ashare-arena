@@ -24,6 +24,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    UniqueConstraint,
     func,
     text,
 )
@@ -73,6 +74,7 @@ class KlineDaily(Base):
     """
 
     __tablename__ = "kline_daily"
+    source: Mapped[str | None] = mapped_column(TEXT)  # P3 来源标记：旧行为 NULL
     __table_args__ = (
         # 截面统计（涨跌家数、成交额分布）走 index-only scan：把要算的列挂进 INCLUDE，
         # 避免 1800 万行回表。
@@ -109,6 +111,7 @@ class IndexKline(Base):
     """指数日线，与个股分表（000001 是上证指数，同时是平安银行，全靠分表消歧）。"""
 
     __tablename__ = "index_kline"
+    source: Mapped[str | None] = mapped_column(TEXT)  # P3 来源标记：旧行为 NULL
     __table_args__ = (
         Index("ix_index_kline_trade_date", "trade_date"),
     )
@@ -133,6 +136,7 @@ class QuoteTick(Base):
     """
 
     __tablename__ = "quote_tick"
+    source: Mapped[str | None] = mapped_column(TEXT)  # P3 来源标记：旧行为 NULL
     __table_args__ = (Index("ix_quote_tick_ts", "ts"),)
 
     code: Mapped[str] = mapped_column(TEXT, primary_key=True)
@@ -149,6 +153,7 @@ class QuoteBook(Base):
     """五档盘口快照。`ts` 是盘口时点——撮合算盘口年龄（>10s 不撮）就靠它。"""
 
     __tablename__ = "quote_book"
+    source: Mapped[str | None] = mapped_column(TEXT)  # P3 来源标记：旧行为 NULL
     __table_args__ = (Index("ix_quote_book_ts", "ts"),)
 
     code: Mapped[str] = mapped_column(TEXT, primary_key=True)
@@ -178,6 +183,7 @@ class QuoteBook(Base):
 
 class _PoolColumns:
     """三个涨跌停池的公共列（zt/zb/dt 只差 `open_times`）。"""
+    source: Mapped[str | None] = mapped_column(TEXT)  # P3 来源标记：旧行为 NULL
 
     code: Mapped[str] = mapped_column(TEXT, primary_key=True)
     trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
@@ -275,6 +281,7 @@ class SectorDaily(Base):
     """板块水位（行业/概念/申万四口径）。crowd = share / 5日均值。"""
 
     __tablename__ = "sector_daily"
+    source: Mapped[str | None] = mapped_column(TEXT)  # P3 来源标记：旧行为 NULL
     __table_args__ = (
         Index("ix_sector_daily_trade_date", "trade_date"),
         # 板块榜（同 kind 内按成交额占比排序）走 index-only scan
@@ -331,6 +338,7 @@ class SectorMember(Base):
     """板块成分股（概念板块是重叠标签，一只股票可属多个板块）。"""
 
     __tablename__ = "sector_member"
+    source: Mapped[str | None] = mapped_column(TEXT)  # P3 来源标记：旧行为 NULL
 
     board_code: Mapped[str] = mapped_column(TEXT, primary_key=True)
     code: Mapped[str] = mapped_column(TEXT, primary_key=True)
@@ -437,6 +445,7 @@ class AuctionDaily(Base):
     """集合竞价（09:25 定开盘价）。match_ratio = 竞价额 / 昨日成交额。"""
 
     __tablename__ = "auction_daily"
+    source: Mapped[str | None] = mapped_column(TEXT)  # P3 来源标记：旧行为 NULL
     __table_args__ = (
         # 竞价榜：同日按竞价额排序，一个索引兼顾「某日全量」和「某日头几名」
         Index(
@@ -470,6 +479,7 @@ class LhbRecord(Base):
     """
 
     __tablename__ = "lhb_record"
+    source: Mapped[str | None] = mapped_column(TEXT)  # P3 来源标记：旧行为 NULL
     __table_args__ = (
         Index("ix_lhb_record_trade_date", "trade_date"),
         Index("ix_lhb_record_code_date", "code", "trade_date"),
@@ -502,6 +512,7 @@ class LhbSeat(Base):
     """
 
     __tablename__ = "lhb_seat"
+    source: Mapped[str | None] = mapped_column(TEXT)  # P3 来源标记：旧行为 NULL
     __table_args__ = (Index("ix_lhb_seat_code_date", "code", "trade_date"),)
 
     trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
@@ -528,6 +539,7 @@ class EmotionDaily(Base):
     """
 
     __tablename__ = "emotion_daily"
+    source: Mapped[str | None] = mapped_column(TEXT)  # P3 来源标记：旧行为 NULL
 
     trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
     zt_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
@@ -621,6 +633,7 @@ class StockFlow(Base):
     """个股资金流（东财 ulist f62/f66/f72/f84 口径，比例字段已转 ratio）。"""
 
     __tablename__ = "stock_flow"
+    source: Mapped[str | None] = mapped_column(TEXT)  # P3 来源标记：旧行为 NULL
 
     code: Mapped[str] = mapped_column(TEXT, primary_key=True)
     trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
@@ -644,6 +657,7 @@ class MarginTradeDaily(Base):
     """
 
     __tablename__ = "margin_trade_daily"
+    source: Mapped[str | None] = mapped_column(TEXT)  # P3 来源标记：旧行为 NULL
 
     trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
     margin_balance: Mapped[Decimal | None] = mapped_column(AMOUNT)
@@ -656,6 +670,7 @@ class PoolFlow(Base):
     """板块资金池日频（板块主力净流入与涨停股主力净流入）。"""
 
     __tablename__ = "pool_flow"
+    source: Mapped[str | None] = mapped_column(TEXT)  # P3 来源标记：旧行为 NULL
 
     trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
     kind: Mapped[str] = mapped_column(TEXT, primary_key=True)  # industry/concept/zt
@@ -682,6 +697,7 @@ class OverseasKline(Base):
     """外盘指数日线（纳指/道指/恒生等），`us_date` 是美股当地交易日。"""
 
     __tablename__ = "overseas_kline"
+    source: Mapped[str | None] = mapped_column(TEXT)  # P3 来源标记：旧行为 NULL
 
     secid: Mapped[str] = mapped_column(TEXT, primary_key=True)
     us_date: Mapped[date] = mapped_column(Date, primary_key=True)
@@ -983,4 +999,51 @@ class MarketSourceHealth(Base):
     detail: Mapped[dict | None] = mapped_column(JSONB)
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class MarketDataGap(Base):
+    """采集缺口行（P3.3）：一次调度数据点失败/空结果的显式记录。
+
+    只记调度链路（sync_runner 的采集任务），实时读请求失败只更新源健康。
+    行按 `(trade_date, data_point, code, source)` 幂等累加 attempts，恢复后
+    置 `resolved_at` 而不删除；保留任务只清已解决且超过保留天数的旧行。
+    """
+
+    __tablename__ = "market_data_gap"
+    __table_args__ = (
+        UniqueConstraint(
+            "trade_date",
+            "data_point",
+            "code",
+            "source",
+            name="uq_market_data_gap",
+        ),
+        Index(
+            "ix_market_data_gap_open",
+            "trade_date",
+            "data_point",
+            postgresql_where=text("resolved_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    data_point: Mapped[str] = mapped_column(TEXT, nullable=False)
+    code: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("''")
+    )
+    source: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("''")
+    )
+    error_type: Mapped[str] = mapped_column(TEXT, nullable=False)
+    attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="1"
+    )
+    first_seen_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    resolved_at: Mapped[datetime | None] = mapped_column(TZ)
+    detail: Mapped[dict | None] = mapped_column(JSONB)
+    trace_id: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("''")
     )

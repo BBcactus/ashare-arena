@@ -767,6 +767,57 @@ def sector_flow_recon_anomalies(
 
 
 @dataclass(frozen=True, slots=True)
+class SourceGap:
+    """一条未解决的采集缺口（`market_data_gap` 一行，storage 在 marketdata 域）。"""
+
+    trade_date: date
+    data_point: str
+    code: str
+    source: str
+    error_type: str
+    attempts: int
+    first_seen_at: datetime
+    last_seen_at: datetime
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "trade_date": self.trade_date.isoformat(),
+            "data_point": self.data_point,
+            "code": self.code,
+            "source": self.source,
+            "error_type": self.error_type,
+            "attempts": self.attempts,
+            "first_seen_at": to_beijing_iso(self.first_seen_at),
+            "last_seen_at": to_beijing_iso(self.last_seen_at),
+        }
+
+
+def source_gap_anomalies(gaps: Sequence[SourceGap]) -> tuple[Anomaly, ...]:
+    """把未解决缺口翻成异常条目：全源失败 → fail，其余 → warn。
+
+    只读 `market_data_gap`，不写任何东西；成功采集后由 `SqlGapRecorder.resolve`
+    把行置为已解决，这里自然消失。
+    """
+    anomalies: list[Anomaly] = []
+    for gap in gaps:
+        where = gap.data_point if not gap.code else f"{gap.data_point}:{gap.code}"
+        severity: HealthSeverity = (
+            "fail" if gap.error_type == "all_sources_failed" else "warn"
+        )
+        anomalies.append(
+            Anomaly(
+                severity=severity,
+                message=(
+                    f"采集缺口 {gap.trade_date} {where}：{gap.error_type}"
+                    f"（尝试 {gap.attempts} 次，最近 {to_beijing_iso(gap.last_seen_at)}；"
+                    f"来源 {gap.source or '全部候选源'}）"
+                ),
+            )
+        )
+    return tuple(anomalies)
+
+
+@dataclass(frozen=True, slots=True)
 class DataHealthReport:
     as_of: datetime
     latest_trade_date: date
@@ -774,6 +825,7 @@ class DataHealthReport:
     orphans: dict[str, int]
     anomalies: tuple[Anomaly, ...]
     schedule: tuple[ScheduleCheck, ...] = ()
+    source_gaps: tuple[SourceGap, ...] = ()
 
     @property
     def summary(self) -> dict[str, int]:
@@ -792,6 +844,7 @@ class DataHealthReport:
             "orphans": dict(self.orphans),
             "anomalies": [anomaly.to_payload() for anomaly in self.anomalies],
             "schedule": [check.to_payload() for check in self.schedule],
+            "source_gaps": [gap.to_payload() for gap in self.source_gaps],
         }
 
 

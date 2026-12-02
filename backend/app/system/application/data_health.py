@@ -24,6 +24,7 @@ from app.system.domain.data_health import (
     OrphanAccountRef,
     ScheduleCheck,
     SectorFlowReconSnapshot,
+    SourceGap,
     TableFreshness,
     TableSpec,
     TableStat,
@@ -35,6 +36,7 @@ from app.system.domain.data_health import (
     recent_trading_days,
     schedule_anomalies,
     sector_flow_recon_anomalies,
+    source_gap_anomalies,
     trading_lag,
     waits_for_publish,
 )
@@ -64,6 +66,8 @@ class DataHealthStorePort(Protocol):
     async def sector_flow_recon(
         self, days: int
     ) -> Sequence[SectorFlowReconSnapshot]: ...
+
+    async def open_source_gaps(self, day: date) -> Sequence[SourceGap]: ...
 
 
 class CalendarPort(Protocol):
@@ -194,6 +198,8 @@ class GetDataHealth:
         schedule = await self._schedule_checks(as_of, trading_calendar)
         # 板块资金影子对拍：有偏差就进同一条 anomalies 流（读 `sector_flow_recon` 留档，不写）
         recon = await self._store.sector_flow_recon(RECON_HEALTH_DAYS)
+        # 未解决的采集缺口（P3 `market_data_gap`）：全源失败/单源无等价源在这里显式可见。
+        gaps = await self._store.open_source_gaps(expected)
         # 时点任务的问题也进同一条 anomalies 流（看板/告警只认这一处），fail 排前面。
         anomalies = tuple(
             sorted(
@@ -201,6 +207,7 @@ class GetDataHealth:
                     *anomalies,
                     *schedule_anomalies(schedule),
                     *sector_flow_recon_anomalies(recon),
+                    *source_gap_anomalies(gaps),
                 ),
                 key=lambda item: 0 if item.severity == "fail" else 1,
             )
@@ -212,6 +219,7 @@ class GetDataHealth:
             orphans=orphans,
             anomalies=anomalies,
             schedule=schedule,
+            source_gaps=tuple(gaps),
         )
 
     async def _schedule_checks(

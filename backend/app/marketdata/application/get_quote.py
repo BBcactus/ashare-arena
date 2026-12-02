@@ -8,6 +8,7 @@ from contextlib import AbstractAsyncContextManager
 
 from app.marketdata.domain import index_catalog
 from app.marketdata.domain.ports import DepthPort, KlinePort, QuotePort
+from app.marketdata.domain.source_health import current_source
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import to_beijing_iso
@@ -32,16 +33,21 @@ class GetQuote:
         try:
             quote = await self._port.get_quote(c)
         except DataUnavailable as exc:
-            return missing(str(exc), evidence="东财 push2 实时行情")
+            return missing(
+                str(exc), evidence=f"实时行情；source={current_source() or 'unknown'}"
+            )
         if quote.price <= 0:
             return missing(
                 f"{c} 最新价为 0（停牌 / 未开盘 / 数据源异常）",
-                evidence="东财 push2 实时行情",
+                evidence=f"实时行情；source={quote.source}",
                 as_of=quote.as_of,
             )
         return ok(
             quote.to_payload(),
-            evidence=f"东财 push2 stock/get；涨跌停按 {c} 所属板块规则计算",
+            evidence=(
+                f"实时行情 stock/get；source={quote.source}；"
+                f"涨跌停按 {c} 所属板块规则计算"
+            ),
             as_of=quote.as_of,
         )
 
@@ -84,10 +90,12 @@ class GetQuotes:
         gap = None
         if missing_codes:
             gap = f"{len(missing_codes)} 只没有实时价（停牌/未开盘/数据源异常）：{','.join(missing_codes)}"
+        sources = sorted({str(item.get("source") or "") for item in items})
+        source_text = ",".join(sources) if len(sources) > 1 else (sources[0] if sources else "unknown")
         return ToolResult(
             fact={"items": items, "count": len(items), "missing": missing_codes},
             gap=gap,
-            evidence="东财 push2 stock/get（批量并发）",
+            evidence=f"实时行情 stock/get（批量并发）；source={source_text}",
             as_of=as_of,
         )
 
@@ -101,12 +109,14 @@ class GetDepth:
         try:
             depth = await self._port.get_depth(c)
         except DataUnavailable as exc:
-            return missing(str(exc), evidence="腾讯 qt.gtimg.cn 五档")
+            return missing(
+                str(exc), evidence=f"五档盘口；source={current_source() or 'unknown'}"
+            )
         if not depth.bids and not depth.asks:
             return missing(f"{c} 五档为空（停牌 / 集合竞价前）", as_of=depth.ts)
         return ok(
             depth.to_payload(),
-            evidence="腾讯 qt.gtimg.cn 五档（手×100 转股）",
+            evidence=f"五档盘口（手×100 转股）；source={depth.source}",
             as_of=depth.ts,
         )
 
@@ -125,7 +135,9 @@ class GetKline:
                 c, count=count, adjust=adjust, period=period
             )
         except DataUnavailable as exc:
-            return missing(str(exc), evidence="东财 push2his kline/get")
+            return missing(
+                str(exc), evidence=f"日线；source={current_source() or 'unknown'}"
+            )
         if not bars:
             return missing(f"{c} 无 {period} K 线数据（停牌 / 代码错误）")
         return ok(
@@ -137,8 +149,8 @@ class GetKline:
                 "bars": [bar.to_payload() for bar in bars],
             },
             evidence=(
-                f"东财 push2his kline/get klt={period} fqt={adjust}"
-                + ("（不复权原价）" if adjust == "none" else "（价格已复权）")
+                f"日线 klt={period} fqt={adjust}；source={bars[-1].source}"
+                + ("；不复权原价" if adjust == "none" else "；价格已复权")
             ),
             as_of=bars[-1].as_of,
         )
@@ -169,7 +181,9 @@ class GetIndexKline:
                 key, count=count, adjust=adjust, period=period
             )
         except DataUnavailable as exc:
-            return missing(str(exc), evidence="东财 push2his kline/get（指数）")
+            return missing(
+                str(exc), evidence=f"指数日线；source={current_source() or 'unknown'}"
+            )
         if not bars:
             return missing(f"{key} 无 {period} K 线数据")
         return ok(
@@ -181,7 +195,7 @@ class GetIndexKline:
                 "count": len(bars),
                 "bars": [bar.to_payload() for bar in bars],
             },
-            evidence=f"东财 push2his kline/get（指数 {key}）",
+            evidence=f"指数日线（{key}）；source={bars[-1].source}",
             as_of=bars[-1].as_of,
         )
 

@@ -462,6 +462,18 @@ async def lifespan(app: FastAPI):
 
     scheduler.add_daily_job("agent-context-cleanup", time(4, 10), _purge_agent_context)
 
+    async def _purge_market_gaps() -> dict:
+        """P3.3：只清「已解决且超过保留天数」的缺口行，未解决行永不自动删。"""
+        recorder = getattr(app.state.marketdata, "gap_recorder", None)
+        if recorder is None:
+            return {"deleted": 0}
+        deleted = await recorder.purge(
+            retention_days=settings.marketdata_gap_retention_days
+        )
+        return {"deleted": deleted}
+
+    scheduler.add_daily_job("gap-purge", time(4, 20), _purge_market_gaps)
+
     await scheduler.start()
     app.state.scheduler = scheduler
     logger.info("marketdata container started")

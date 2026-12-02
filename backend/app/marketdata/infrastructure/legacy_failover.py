@@ -1,19 +1,35 @@
-"""源级兜底：主源（东财）不可用时自动切备源（腾讯/新浪）。
+"""legacy 模式的固定顺序降级（P3.4）。
 
-只做「整调用级」降级，不做字段级拼接：一旦备用源接手，结果的 `source`
-字段会标明真实来源，上层据此判断口径可信度。
+`SOURCE_ROUTING_MODE=legacy` 时保留 P2 之前的装配：先主源、失败按配置顺序切备源。
+它与 `routed` 的 `SourceRouter` 不是同一套实现——能力级路由要读健康、冷却、回切
+滞回；legacy 只做「整调用级」顺序重试，行为与 P3.4 之前的 `Fallback*` 逐字节一致，
+只是类名与文件换了位置（旧 `fallback.py` 已删，避免两套降级继续并存）。
+
+成功时 `note_source` 记下真实来源，仓储据此写 `source` 列。
 """
 from __future__ import annotations
 
 import logging
 
 from app.marketdata.domain.models import Kline, Quote
+from app.marketdata.domain.source_health import note_source
 from app.shared.kernel.errors import DataUnavailable
 
 logger = logging.getLogger(__name__)
 
+_SOURCE_NAMES = {
+    "EastmoneyAdapter": "eastmoney",
+    "TencentAdapter": "tencent",
+    "SinaKlineAdapter": "sina",
+    "SinaSectorAdapter": "sina",
+}
 
-class FallbackQuotePort:
+
+def _source_name(port: object) -> str:
+    return _SOURCE_NAMES.get(type(port).__name__, type(port).__name__)
+
+
+class LegacyQuoteFailover:
     """`QuotePort` 组合：先东财，失败切腾讯（腾讯单请求可带 50 只）。"""
 
     def __init__(self, primary, secondary) -> None:
@@ -22,23 +38,31 @@ class FallbackQuotePort:
 
     async def get_quote(self, code: str) -> Quote:
         try:
-            return await self._primary.get_quote(code)
+            quote = await self._primary.get_quote(code)
         except DataUnavailable as exc:
             logger.info("主源行情失败，切备用源 %s：%s", code, exc)
-        return await self._secondary.get_quote(code)
+        else:
+            note_source(_source_name(self._primary))
+            return quote
+        quote = await self._secondary.get_quote(code)
+        note_source(_source_name(self._secondary))
+        return quote
 
     async def get_quotes(self, codes: list[str]) -> dict[str, Quote]:
         try:
             quotes = await self._primary.get_quotes(codes)
         except DataUnavailable as exc:
             logger.info("主源批量行情失败，切备用源（%d 只）：%s", len(codes), exc)
-            return await self._secondary.get_quotes(codes)
-        if not quotes:
-            return await self._secondary.get_quotes(codes)
+        else:
+            if quotes:
+                note_source(_source_name(self._primary))
+                return quotes
+        quotes = await self._secondary.get_quotes(codes)
+        note_source(_source_name(self._secondary))
         return quotes
 
 
-class FallbackKlinePort:
+class LegacyKlineFailover:
     """`KlinePort` 组合：按顺序试多个源，首个成功的接手。
 
     常见链路：东财（全字段）→ 腾讯（日线无成交额）→ 新浪（补北证 50 这类腾讯缺的指数）。
@@ -46,7 +70,7 @@ class FallbackKlinePort:
 
     def __init__(self, *ports) -> None:
         if not ports:
-            raise ValueError("FallbackKlinePort 至少需要一个源")
+            raise ValueError("LegacyKlineFailover 至少需要一个源")
         self._ports = ports
 
     async def _try(self, method: str, *args, **kwargs):
@@ -56,10 +80,13 @@ class FallbackKlinePort:
             if fn is None:
                 continue
             try:
-                return await fn(*args, **kwargs)
+                result = await fn(*args, **kwargs)
             except DataUnavailable as exc:
                 errors.append(f"{type(port).__name__}: {exc}")
                 logger.info("K 线源 %s.%s 失败：%s", type(port).__name__, method, exc)
+                continue
+            note_source(_source_name(port))
+            return result
         raise DataUnavailable("所有 K 线源均失败：" + "；".join(errors))
 
     async def get_kline_daily(
@@ -85,6 +112,7 @@ class FallbackKlinePort:
                 errors.append(f"{type(port).__name__}: {exc}")
                 continue
             if len(bars) >= 100:
+                note_source(_source_name(port))
                 return bars
             errors.append(f"{type(port).__name__}: 仅 {len(bars)} 根，不足以覆盖历史")
         raise DataUnavailable("所有 K 线源均失败：" + "；".join(errors))

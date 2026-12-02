@@ -90,6 +90,7 @@ from app.marketdata.infrastructure.models import (
 from app.marketdata.infrastructure.models import (
     LhbSeat as LhbSeatRow,
 )
+from app.marketdata.infrastructure.provenance import resolve_source
 from app.shared.kernel.pagination import page_meta
 from app.shared.kernel.trading_rules import normalize_code
 
@@ -168,8 +169,15 @@ def _num(value) -> float | None:
     return None if value is None else float(value)
 
 
-def _pool_row(stock: ZtStock | ZbStock | DtStock, trade_date, ingested_at: datetime) -> dict:
+def _pool_row(
+    stock: ZtStock | ZbStock | DtStock,
+    trade_date,
+    ingested_at: datetime,
+    *,
+    source: str | None = None,
+) -> dict:
     row = {
+        "source": source,
         "code": stock.code,
         "trade_date": trade_date,
         "name": stock.name,
@@ -216,12 +224,21 @@ class SqlSyncRepository:
         stocks: Sequence[ZtStock | ZbStock | DtStock],
         *,
         ingested_at: datetime,
+        source: str | None = None,
     ) -> int:
         table = _POOL_TABLES[kind]
         if not stocks:
             return 0
-        rows = [_pool_row(stock, trade_date, ingested_at) for stock in stocks]
-        update_cols = [col for col in rows[0] if col not in ("code", "trade_date")]
+        src = resolve_source(source)
+        rows = [
+            _pool_row(stock, trade_date, ingested_at, source=src) for stock in stocks
+        ]
+        update_cols = [
+            col
+            for col in rows[0]
+            if col not in ("code", "trade_date")
+            and not (col == "source" and src is None)
+        ]
         for chunk in _chunks(rows):
             stmt = insert(table).values(chunk)
             stmt = stmt.on_conflict_do_update(
@@ -238,10 +255,12 @@ class SqlSyncRepository:
         stocks: Sequence,
         *,
         ingested_at: datetime,
+        source: str | None = None,
     ) -> int:
         """强势股池定格：按 `(code, trade_date)` 幂等 upsert（同日重跑只刷新，不重复）。"""
         if not stocks:
             return 0
+        src = resolve_source(source)
         rows = [
             {
                 "code": stock.code,
@@ -251,7 +270,7 @@ class SqlSyncRepository:
                 "change_pct": stock.change_pct,
                 "turnover_pct": stock.turnover_pct,
                 "sector": stock.sector,
-                "source": stock.source,
+                "source": src or stock.source,
                 "as_of": stock.as_of,
                 "ingested_at": ingested_at,
             }
@@ -277,9 +296,11 @@ class SqlSyncRepository:
         sectors: Sequence[SectorFlow],
         *,
         ingested_at: datetime,
+        source: str | None = None,
     ) -> int:
         if not sectors:
             return 0
+        src = resolve_source(source)
         total = sum((s.amount for s in sectors if s.amount is not None), Decimal(0))
         rows = [
             {
@@ -296,6 +317,7 @@ class SqlSyncRepository:
                 # sector-board/sector-profile 只能显示「—」）；None 原样保留，不写 0。
                 "up_count": sector.up_count,
                 "down_count": sector.down_count,
+                "source": src,
                 "ingested_at": ingested_at,
             }
             for sector in sectors
@@ -311,6 +333,7 @@ class SqlSyncRepository:
                     "up_count": stmt.excluded.up_count,
                     "down_count": stmt.excluded.down_count,
                     "ingested_at": stmt.excluded.ingested_at,
+                    **({"source": stmt.excluded.source} if src is not None else {}),
                 },
             )
             await self._session.execute(stmt)
@@ -351,10 +374,16 @@ class SqlSyncRepository:
             await self._session.execute(stmt)
 
     async def upsert_index_kline(
-        self, index: str, bars: Sequence[Kline], *, ingested_at: datetime
+        self,
+        index: str,
+        bars: Sequence[Kline],
+        *,
+        ingested_at: datetime,
+        source: str | None = None,
     ) -> int:
         if not bars:
             return 0
+        src = resolve_source(source)
         ordered = sorted(bars, key=lambda bar: bar.trade_date)
         rows = []
         prev_close: Decimal | None = None
@@ -375,6 +404,7 @@ class SqlSyncRepository:
                     "change_pct": change_pct,
                     "volume": bar.volume,
                     "amount": bar.amount,
+                    "source": src,
                     "ingested_at": ingested_at,
                 }
             )
@@ -392,6 +422,7 @@ class SqlSyncRepository:
                     "volume": stmt.excluded.volume,
                     "amount": stmt.excluded.amount,
                     "ingested_at": stmt.excluded.ingested_at,
+                    **({"source": stmt.excluded.source} if src is not None else {}),
                 },
             )
             await self._session.execute(stmt)
@@ -403,7 +434,9 @@ class SqlSyncRepository:
         points: Sequence[SectorFlowPoint],
         *,
         ingested_at: datetime,
+        source: str | None = None,
     ) -> int:
+        src = resolve_source(source) or "eastmoney"
         rows = [
             {
                 "board_code": board_code,
@@ -416,7 +449,7 @@ class SqlSyncRepository:
                 "super_net": point.super_net,
                 "close": point.close,
                 "change_pct": point.change_pct,
-                "source": "eastmoney",
+                "source": src,
                 "ingested_at": ingested_at,
             }
             for point in points
@@ -443,7 +476,9 @@ class SqlSyncRepository:
         codes: Sequence[str],
         *,
         ingested_at: datetime,
+        source: str | None = None,
     ) -> int:
+        src = resolve_source(source)
         await self._session.execute(
             delete(SectorMember).where(SectorMember.board_code == board_code)
         )
@@ -453,6 +488,7 @@ class SqlSyncRepository:
                 "code": normalize_code(code),
                 "board_name": board_name,
                 "weight": None,
+                "source": src,
                 "ingested_at": ingested_at,
             }
             for code in codes
@@ -665,7 +701,9 @@ class SqlSyncRepository:
         details: Sequence[LhbDetail],
         *,
         ingested_at: datetime,
+        source: str | None = None,
     ) -> tuple[int, int]:
+        src = resolve_source(source)
         await self._session.execute(delete(LhbRecord).where(LhbRecord.trade_date == trade_date))
         await self._session.execute(delete(LhbSeatRow).where(LhbSeatRow.trade_date == trade_date))
         if not details:
@@ -688,6 +726,7 @@ class SqlSyncRepository:
                 "buy_inst": detail.buy_inst,
                 "sell_inst": detail.sell_inst,
                 "reason": detail.reason,
+                "source": src,
                 "ingested_at": ingested_at,
             }
             for detail in details
@@ -711,6 +750,7 @@ class SqlSyncRepository:
                             "net": seat.net,
                             "total_buy_rio": seat.total_buy_rio,
                             "rise_prob_3d": seat.rise_prob_3d,
+                            "source": src,
                             "ingested_at": ingested_at,
                         }
                     )
@@ -719,10 +759,13 @@ class SqlSyncRepository:
             await self._session.execute(insert(LhbSeatRow).values(seats))
         return len(records), len(seats)
 
-    async def upsert_zt_reasons(self, rows, *, ingested_at: datetime) -> int:
+    async def upsert_zt_reasons(
+        self, rows, *, ingested_at: datetime, source: str | None = None
+    ) -> int:
         """涨停原因：reason 原样整串，tags 存 jsonb；按 (trade_date, code) 幂等。"""
         if not rows:
             return 0
+        src = resolve_source(source)
         table = ZtReason
         values = [
             {
@@ -734,7 +777,7 @@ class SqlSyncRepository:
                 "limit_up_type": row.limit_up_type,
                 "high_days": row.high_days,
                 "first_seal": row.first_seal,
-                "source": row.source,
+                "source": src or row.source,
                 "ingested_at": ingested_at,
                 "updated_at": ingested_at,
             }
@@ -754,9 +797,12 @@ class SqlSyncRepository:
         return len(values)
 
     # ------------------------------------------------------------------ 情绪
-    async def upsert_emotion(self, board, *, ingested_at: datetime) -> int:
+    async def upsert_emotion(
+        self, board, *, ingested_at: datetime, source: str | None = None
+    ) -> int:
         """一天的盘面情绪（含连板天梯分布），按 trade_date 幂等。"""
         table = EmotionDaily
+        src = resolve_source(source) or "derived"
         values = {
             "trade_date": board.trade_date,
             "zt_count": board.zt_count,
@@ -770,6 +816,7 @@ class SqlSyncRepository:
             "sentiment": board.sentiment,
             "metrics": board.metrics,
             "computed_at": ingested_at,
+            "source": src,
             "ingested_at": ingested_at,
         }
         stmt = insert(table).values(values)
@@ -816,6 +863,7 @@ class SqlSyncRepository:
         *,
         ingested_at: datetime,
         repair_zero: bool = False,
+        source: str | None = None,
     ) -> int:
         """日线回补：默认 `ON CONFLICT DO NOTHING`，**只补缺不覆盖**。
 
@@ -845,6 +893,7 @@ class SqlSyncRepository:
             bars = [bar for bar in bars if not is_volume_unit_suspect(bar.volume, bar.close, bar.amount)]
         if not bars:
             return 0
+        src = resolve_source(source)
         rows = [
             {
                 "code": normalize_code(bar.code),
@@ -856,6 +905,7 @@ class SqlSyncRepository:
                 "volume": bar.volume,
                 "amount": bar.amount,
                 "change_pct": bar.change_pct,
+                "source": src,
                 "ingested_at": ingested_at,
             }
             for bar in bars
@@ -877,6 +927,7 @@ class SqlSyncRepository:
                         "amount": excluded.amount,
                         "change_pct": excluded.change_pct,
                         "ingested_at": excluded.ingested_at,
+                        **({"source": excluded.source} if src is not None else {}),
                     },
                     where=or_(
                         table.volume == 0,
@@ -989,8 +1040,17 @@ class SqlSyncRepository:
         return earliest
 
     # -------------------------------------------------------------- 分钟线
-    async def replace_kline_minute(self, code: str, trade_date, bars, *, ingested_at: datetime) -> int:
+    async def replace_kline_minute(
+        self,
+        code: str,
+        trade_date,
+        bars,
+        *,
+        ingested_at: datetime,
+        source: str | None = None,
+    ) -> int:
         code = normalize_code(code)
+        src = resolve_source(source)
         await self._session.execute(
             delete(KlineMinute).where(KlineMinute.code == code, KlineMinute.trade_date == trade_date)
         )
@@ -1008,7 +1068,7 @@ class SqlSyncRepository:
                 "close": bar.close,
                 "volume": bar.volume,
                 "amount": bar.amount,
-                "source": bar.source,
+                "source": src or bar.source,
                 "ingested_at": ingested_at,
             }
             for bar in bars
@@ -1043,9 +1103,12 @@ class SqlSyncRepository:
         ]
 
     # -------------------------------------------------------------- 资金流
-    async def upsert_stock_flows(self, trade_date, rows, *, ingested_at: datetime) -> int:
+    async def upsert_stock_flows(
+        self, trade_date, rows, *, ingested_at: datetime, source: str | None = None
+    ) -> int:
         if not rows:
             return 0
+        src = resolve_source(source)
         table = StockFlow
         values = [
             {
@@ -1059,6 +1122,7 @@ class SqlSyncRepository:
                 "big_pct": row.big_pct,
                 "small_net": row.small_net,
                 "small_pct": row.small_pct,
+                "source": src,
                 "ingested_at": ingested_at,
             }
             for row in rows
@@ -1076,7 +1140,10 @@ class SqlSyncRepository:
             await self._session.execute(stmt)
         return len(values)
 
-    async def replace_pool_flow(self, trade_date, rows, *, ingested_at: datetime) -> int:
+    async def replace_pool_flow(
+        self, trade_date, rows, *, ingested_at: datetime, source: str | None = None
+    ) -> int:
+        src = resolve_source(source) or "derived"
         await self._session.execute(delete(PoolFlow).where(PoolFlow.trade_date == trade_date))
         if not rows:
             return 0
@@ -1088,6 +1155,7 @@ class SqlSyncRepository:
                 "main_net": row.main_net,
                 "zt_main_net": row.zt_main_net,
                 "share_pct": row.share_pct,
+                "source": src,
                 "ingested_at": ingested_at,
             }
             for row in rows
@@ -1097,7 +1165,10 @@ class SqlSyncRepository:
         return len(values)
 
     # -------------------------------------------------------------- 两融交易
-    async def upsert_margin_trade(self, row, *, ingested_at: datetime) -> int:
+    async def upsert_margin_trade(
+        self, row, *, ingested_at: datetime, source: str | None = None
+    ) -> int:
+        src = resolve_source(source)
         # 单位收口（item 155）：所有两融写入都经这里，亿元量级直接拒写。
         # 读侧只有最新一行，脏行要等历史对比/回测才暴露，所以拦在写入口最便宜。
         if not margin_amounts_look_yuan(
@@ -1114,6 +1185,7 @@ class SqlSyncRepository:
             "margin_balance": row.margin_balance,
             "margin_finance": row.margin_finance,
             "margin_securities": row.margin_securities,
+            "source": src,
             "ingested_at": ingested_at,
         }
         stmt = insert(table).values(values)
@@ -1125,9 +1197,12 @@ class SqlSyncRepository:
         return 1
 
     # -------------------------------------------------------------- 题材
-    async def upsert_stock_themes(self, trade_date, rows, *, ingested_at: datetime) -> int:
+    async def upsert_stock_themes(
+        self, trade_date, rows, *, ingested_at: datetime, source: str | None = None
+    ) -> int:
         if not rows:
             return 0
+        src = resolve_source(source)
         table = StockTheme
         values = [
             {
@@ -1137,6 +1212,7 @@ class SqlSyncRepository:
                 "industry": row.industry,
                 "region": row.region,
                 "themes": list(row.themes),
+                "source": src,
                 "ingested_at": ingested_at,
             }
             for row in rows
@@ -1194,7 +1270,9 @@ class SqlSyncRepository:
         )
         return result.rowcount or 0
 
-    async def replace_theme_daily(self, trade_date, rows, *, ingested_at: datetime) -> int:
+    async def replace_theme_daily(
+        self, trade_date, rows, *, ingested_at: datetime
+    ) -> int:
         await self._session.execute(delete(ThemeDaily).where(ThemeDaily.trade_date == trade_date))
         if not rows:
             return 0
@@ -1215,7 +1293,16 @@ class SqlSyncRepository:
         return len(values)
 
     # -------------------------------------------------------------- 封单快照
-    async def replace_seal_snapshot(self, trade_date, slot: str, rows, *, ingested_at: datetime) -> int:
+    async def replace_seal_snapshot(
+        self,
+        trade_date,
+        slot: str,
+        rows,
+        *,
+        ingested_at: datetime,
+        source: str | None = None,
+    ) -> int:
+        src = resolve_source(source)
         """幂等写入一槽封单快照：主键冲突即更新，本轮没采到的代码删掉。
 
         旧写法是「先删后插」，在并发下会炸：15:05 补跑时三个槽同时解析成 15:00，
@@ -1238,7 +1325,7 @@ class SqlSyncRepository:
                 "board_count": row.board_count,
                 "ts": row.ts,
                 "late": row.late,
-                "source": row.source,
+                "source": src or row.source,
                 "ingested_at": ingested_at,
             }
             for row in rows
@@ -1267,7 +1354,9 @@ class SqlSyncRepository:
         return len(values)
 
     # -------------------------------------------------------------- 盘中快照
-    async def upsert_market_intraday(self, row, *, ingested_at: datetime) -> int:
+    async def upsert_market_intraday(
+        self, row, *, ingested_at: datetime
+    ) -> int:
         table = MarketIntraday
         values = {
             "trade_date": row.trade_date,
@@ -1320,9 +1409,12 @@ class SqlSyncRepository:
         await self._session.execute(stmt)
         return len(values)
 
-    async def upsert_overseas_kline(self, secid: str, bars, *, ingested_at: datetime) -> int:
+    async def upsert_overseas_kline(
+        self, secid: str, bars, *, ingested_at: datetime, source: str | None = None
+    ) -> int:
         if not bars:
             return 0
+        src = resolve_source(source)
         table = OverseasKline
         values = [
             {
@@ -1335,6 +1427,7 @@ class SqlSyncRepository:
                 "change_pct": bar.change_pct,
                 "volume": bar.volume,
                 "amount": bar.amount,
+                "source": src,
                 "ingested_at": ingested_at,
             }
             for bar in bars
@@ -2932,6 +3025,7 @@ class SqlSyncRepository:
         trade_date: date,
         captured_at: datetime,
         ingested_at: datetime,
+        source: str | None = None,
     ) -> int:
         """竞价幂等落库：按 `(code, trade_date)` 去重，只在价格/量额变化时更新。
 
@@ -2939,6 +3033,7 @@ class SqlSyncRepository:
         """
         if not rows:
             return 0
+        src = resolve_source(source)
         values = [
             {
                 "code": row.code,
@@ -2952,6 +3047,7 @@ class SqlSyncRepository:
                 "auction_amount": row.auction_amount,
                 "match_ratio": row.match_ratio,
                 "captured_at": captured_at,
+                "source": src,
                 "ingested_at": ingested_at,
             }
             for row in rows

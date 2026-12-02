@@ -745,6 +745,43 @@ updated_at / ingested_at        timestamptz
 `status` 是**派生**列：`disabled` 由目录 `enabled` 决定，`cooling` 到期自动是 `unknown`，
 所以不要把它当成人工可写字段。
 
+### market_data_gap（采集缺口，P3.1）
+
+采集链路的「失败可见性」账本：调度采集失败、返回空结果或全源失败时写一行，成功回填后把
+未解决行置 `resolved_at`。只记**调度数据点**（`sync_runner` 的每个任务），实时读请求失败只更新
+源健康与事件，不写本表，避免把 agent 的一次读请求放大成缺口语义。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `id` BIGSERIAL PK | | 自增；按 `trade_date` 清理，不做业务外键 |
+| `trade_date` DATE NOT NULL | | 缺口所属交易日（调度任务传入，缺失时取采集时刻的北京日期） |
+| `data_point` TEXT NOT NULL | | 数据点 = 采任务名（如 `pools` / `index:sh` / `sector-flow` / `kline`） |
+| `code` TEXT NOT NULL DEFAULT `''` | | 个股/指数代码；整批失败留空 |
+| `source` TEXT NOT NULL DEFAULT `''` | | 失败源；全源失败留空（表示「没有可用源」） |
+| `error_type` TEXT NOT NULL | | `timeout` / `http_5xx` / `rate_limited` / `blocked` / `empty` / `insufficient_rows` / `parse_error` / `all_sources_failed` |
+| `attempts` INTEGER NOT NULL DEFAULT 1 | | 同一 `(交易日, 数据点, 代码, 源)` 重复失败累加，不新增行 |
+| `first_seen_at` / `last_seen_at` TIMESTAMPTZ | | 首次 / 最近一次出现缺口 |
+| `resolved_at` TIMESTAMPTZ | | 成功回填后置值；NULL = 未解决 |
+| `detail` JSONB | | `{sources_tried:[{source,error_kind,latency_ms}], last_ok_at, served_from, gap}` 等 |
+| `trace_id` TEXT | | 采集链路 trace |
+
+约束与索引：`UNIQUE (trade_date, data_point, code, source)`（`uq_market_data_gap`，upsert 幂等键）；
+`ix_market_data_gap_open (trade_date, data_point) WHERE resolved_at IS NULL`——管理端 `GET /admin/datasources/gaps`
+与日终新鲜度守卫只扫未解决行。保留期 `MARKETDATA_GAP_RETENTION_DAYS`（默认 30 天），每天 04:20
+`gap-purge` 只删已解决且超期的行；写入/解决由 `SqlGapRecorder` 独立 session 完成，失败只 warning，
+不影响采集主链路。
+
+### 来源标记列（source，P3.1）
+
+17 张采集结果表各加一列可空 `source TEXT`，标明这一行**实际**来自哪个源：
+`kline_daily` / `index_kline` / `quote_tick` / `quote_book` / `zt_pool` / `zb_pool` / `dt_pool` /
+`auction_daily` / `sector_daily` / `sector_member` / `stock_flow` / `lhb_record` / `lhb_seat` /
+`margin_trade_daily` / `pool_flow` / `overseas_kline` / `emotion_daily`。派生表写 `derived`
+（`pool_flow` / `emotion_daily` / 主题 / 席位统计），由本地数据算出来的行不冒充上游源。
+历史行保持 NULL（迁移不回填）；需要补齐时跑 `backend/scripts/backfill_source_provenance.py`，
+按 `--table --source --from --to` 只更新 `source IS NULL` 的行。`MARKETDATA_PROVENANCE_ENABLED=false`
+时仓储忽略 source（保留旧行为）。
+
 ## 2. 事件中枢（shared/events）
 
 这些表在发布、匹配、认领与回执各环节的读写顺序见[事件订阅、投递与消费](event-subscription-flow.md)。

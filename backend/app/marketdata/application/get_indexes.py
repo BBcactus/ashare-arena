@@ -35,7 +35,8 @@ GROUP_LABELS = index_catalog.GROUP_LABELS
 _EVIDENCE = (
     "本地库 index_kline / overseas_kline；国内由每日 index 采集写入（15:05 后定格），"
     "外盘由 overseas 采集写入（每日 06:00 后增量）；盘中按各市场自己的交易时段叠加"
-    "东财 ulist.np 实时报价（10s 缓存，报价时间戳须晚于日线才采用）；"
+    "INDEX_QUOTE 能力路由选出的实时报价（eastmoney/tencent，10s 缓存，"
+    "报价时间戳须晚于日线才采用）；"
     "涨跌幅 = close/prev_close-1"
 )
 

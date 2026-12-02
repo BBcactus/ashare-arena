@@ -8,7 +8,12 @@ import pytest
 
 from app.shared.kernel.time import CN_TZ
 from app.system.application.data_freshness import CheckDataFreshness
-from app.system.domain.data_health import DataHealthReport, ScheduleCheck, TableFreshness
+from app.system.domain.data_health import (
+    DataHealthReport,
+    ScheduleCheck,
+    SourceGap,
+    TableFreshness,
+)
 
 _EXPECTED = date(2026, 11, 23)
 
@@ -134,3 +139,32 @@ async def test_time_point_schedule_failure_is_reported_alongside_tables():
     assert alert["status"] == "empty"
     assert alert["severity"] == "fail"
     assert "auction_daily 当天 0 行" in alert["message"]
+
+
+@pytest.mark.asyncio
+async def test_source_gap_all_sources_failed_is_a_fail_alert():
+    gap = SourceGap(
+        trade_date=_EXPECTED,
+        data_point="index",
+        code="sh",
+        source="",
+        error_type="all_sources_failed",
+        attempts=3,
+        first_seen_at=datetime(2026, 11, 23, 15, 5, tzinfo=CN_TZ),
+        last_seen_at=datetime(2026, 11, 23, 15, 10, tzinfo=CN_TZ),
+    )
+    report = DataHealthReport(
+        as_of=datetime(2026, 11, 23, 16, 30, tzinfo=CN_TZ),
+        latest_trade_date=_EXPECTED,
+        tables=(_table("kline_daily"),),
+        orphans={},
+        anomalies=(),
+        source_gaps=(gap,),
+    )
+    result = await CheckDataFreshness(_Health(report)).execute()
+    assert result["ok"] is False
+    alert = result["alerts"][0]
+    assert alert["kind"] == "source_gap"
+    assert alert["severity"] == "fail"
+    assert "index:sh" in alert["message"] and "all_sources_failed" in alert["message"]
+    assert result["source_gaps"][0]["error_type"] == "all_sources_failed"

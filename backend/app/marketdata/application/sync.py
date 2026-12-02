@@ -26,6 +26,7 @@ from app.marketdata.domain.ports import (
     SyncRepository,
     ZtReasonPort,
 )
+from app.marketdata.domain.source_health import current_source
 from app.marketdata.domain.trading_days import is_trading_day
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.result import ToolResult, missing, ok
@@ -82,7 +83,7 @@ class SyncPools:
         await self._repo.commit()
         return ok(
             {"trade_date": target.isoformat(), "written": written, "gaps": gaps},
-            evidence="东财 push2ex getTopic{ZT,ZB,DT}Pool",
+            evidence=f"东财 push2ex getTopic{{ZT,ZB,DT}}Pool；source={current_source() or 'eastmoney'}",
             as_of=ingested_at,
         )
 
@@ -121,7 +122,7 @@ class SyncSprintPool:
         await self._repo.commit()
         return ok(
             {"trade_date": target.isoformat(), "written": written},
-            evidence="东财 push2ex getTopicQSPool",
+            evidence=f"东财 push2ex getTopicQSPool；source={current_source() or 'eastmoney'}",
             as_of=ingested_at,
         )
 
@@ -153,7 +154,7 @@ class SyncSectorDaily:
         await self._repo.commit()
         return ok(
             {"trade_date": target.isoformat(), "written": written, "gaps": gaps},
-            evidence="东财 push2 clist/get 板块资金流",
+            evidence=f"东财 push2 clist/get 板块资金流；source={current_source() or 'eastmoney'}",
             as_of=ingested_at,
         )
 
@@ -194,7 +195,10 @@ class SyncIndexKline:
                 "start": bars[0].trade_date.isoformat(),
                 "end": bars[-1].trade_date.isoformat(),
             },
-            evidence=f"东财 push2his kline/get（指数 {key}）",
+            evidence=(
+                f"东财 push2his kline/get（指数 {key}）；"
+                f"source={current_source() or 'unknown'}"
+            ),
             as_of=ingested_at,
         )
 
@@ -254,7 +258,7 @@ class SyncLhb:
                 "market": market_count,
                 "orgs": len(orgs),
             },
-            evidence="东财 datacenter 龙虎榜 3 报表",
+            evidence=f"东财 datacenter 龙虎榜 3 报表；source={current_source() or 'eastmoney'}",
             as_of=ingested_at,
         )
 
@@ -440,6 +444,6 @@ class SyncZtReasons:
                 "rows": written,
                 "with_reason": sum(1 for row in rows if row.reason),
             },
-            evidence="同花顺 limit_up_pool reason_type",
+            evidence=f"同花顺 limit_up_pool reason_type；source={current_source() or 'ths'}",
             as_of=ingested,
         )

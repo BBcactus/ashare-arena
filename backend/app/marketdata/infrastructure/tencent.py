@@ -14,10 +14,11 @@ from decimal import Decimal
 
 import httpx
 
-from app.marketdata.domain.models import Depth, DepthLevel, Kline, Quote
+from app.marketdata.domain import index_catalog
+from app.marketdata.domain.models import Depth, DepthLevel, IndexQuote, Kline, Quote
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.raw_store import RawStore
-from app.shared.kernel.errors import DataUnavailable, InvalidArgument
+from app.shared.kernel.errors import DataUnavailable, InvalidArgument, SourceNotApplicable
 from app.shared.kernel.time import CN_TZ, combine_cn, now_utc
 from app.shared.kernel.trading_rules import normalize_code
 
@@ -151,7 +152,7 @@ class TencentAdapter:
         key = index.strip().lower()
         symbol = INDEX_SYMBOLS.get(key)
         if symbol is None:
-            raise DataUnavailable(f"腾讯不支持的指数 {index}，仅支持 {sorted(INDEX_SYMBOLS)}")
+            raise SourceNotApplicable(f"腾讯不支持的指数 {index}，仅支持 {sorted(INDEX_SYMBOLS)}")
         if period != "1d":
             raise DataUnavailable(f"腾讯兜底只提供日线，收到 period={period}")
         rows = await self._fetch_kline_rows(symbol, end=None, count=min(count, 640))
@@ -162,7 +163,7 @@ class TencentAdapter:
         key = index.strip().lower()
         symbol = INDEX_SYMBOLS.get(key)
         if symbol is None:
-            raise DataUnavailable(f"腾讯不支持的指数 {index}，仅支持 {sorted(INDEX_SYMBOLS)}")
+            raise SourceNotApplicable(f"腾讯不支持的指数 {index}，仅支持 {sorted(INDEX_SYMBOLS)}")
         seen: dict[str, list] = {}
         end: str | None = None
         for _ in range(40):
@@ -289,6 +290,54 @@ class TencentAdapter:
                              "change_pct": float(pct / 100) if pct is not None else None,
                              "as_of": ts.isoformat(), "source": "tencent"})
         return rows
+
+    async def get_index_quotes(self, secids: list[str]) -> dict[str, IndexQuote]:
+        """按东财 secid 取指数实时报价（`INDEX_QUOTE` 能力，routed 模式用）。
+
+        腾讯只覆盖 `INDEX_SYMBOLS` 里的 6 个指数；其余 secid 抛
+        `SourceNotApplicable` 而不是失败，路由会跳过且不冷却这个源。
+        成交额/昨收等字段腾讯快照不提供，按「拿不到」返回 None，不填 0。
+        """
+        wanted = [s.strip() for s in secids if s and s.strip()]
+        if not wanted:
+            return {}
+        supported: dict[str, str] = {}
+        for secid in dict.fromkeys(wanted):
+            defn = index_catalog.find_index(secid)
+            if defn is not None and defn.key in INDEX_SYMBOLS:
+                supported[defn.key] = secid
+        if not supported:
+            raise SourceNotApplicable(
+                f"腾讯不支持这些指数：{wanted}，仅支持 {sorted(INDEX_SYMBOLS)}"
+            )
+        rows = {row["key"]: row for row in await self.index_quotes()}
+        ingested = now_utc()
+        result: dict[str, IndexQuote] = {}
+        for key, secid in supported.items():
+            row = rows.get(key)
+            if row is None:
+                continue
+            result[secid] = IndexQuote(
+                secid=secid,
+                code=key,
+                name=row["name"],
+                price=Decimal(str(row["price"])),
+                change_pct=(
+                    Decimal(str(row["change_pct"]))
+                    if row.get("change_pct") is not None
+                    else None
+                ),
+                prev_close=None,
+                high=None,
+                low=None,
+                amount=None,
+                as_of=datetime.fromisoformat(row["as_of"]),
+                ingested_at=ingested,
+                source="tencent",
+            )
+        if not result:
+            raise DataUnavailable("腾讯指数快照返回空")
+        return result
 
     async def get_quote(self, code: str) -> Quote:
         """单只实时行情（东财不可用时的兜底源）。"""

@@ -4,7 +4,7 @@ aliases: [marketdata-multisource-architecture, 行情多源架构, 源注册表,
 status: draft
 updated: 2026-12-02
 tags: [domain/marketdata, doc/design]
-code_anchor: [backend/app/marketdata/infrastructure/registry.py, backend/app/marketdata/infrastructure/container.py, backend/app/marketdata/infrastructure/fallback.py, backend/app/marketdata/application/sync_runner.py, backend/app/system/domain/datasource.py, backend/app/system/infrastructure/datasource_probe.py]
+code_anchor: [backend/app/marketdata/infrastructure/registry.py, backend/app/marketdata/infrastructure/container.py, backend/app/marketdata/infrastructure/legacy_failover.py, backend/app/marketdata/application/sync_runner.py, backend/app/system/domain/datasource.py, backend/app/system/infrastructure/datasource_probe.py]
 ---
 
 # 行情多源架构改造方案（设计稿，2026-12-02）
@@ -467,7 +467,7 @@ class SourceRouter:
 | `get_news` 三源并发 | `FanoutNewsPort` 从 `source_order(NEWS)` 取健康源，失败的源记 health，不阻断其它源 |
 | `sector_live` / `get_sector_flow(snapshot_port, fallback=self.sina, local=...)` | `source_sector_flow_port = RoutedSectorFlowPort(router)`；`fallback=self.sina` 删除 |
 
-`FallbackQuotePort` / `FallbackKlinePort`（`backend/app/marketdata/infrastructure/fallback.py`）：
+`FallbackQuotePort` / `FallbackKlinePort`（`backend/app/marketdata/infrastructure/legacy_failover.py`）：
 - P2 保留类与单测，容器不再使用；
 - P3.4 把 `get_index_kline_all >= 100` 的规则搬进 `SourceCapabilitySpec.min_rows` 后删除文件；
 - 删除前在 `docs/roadmap.md` 缺口表记一行，避免下个会话以为还有第二套降级逻辑。

@@ -11,6 +11,27 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：P3 失败可见性（来源标记 + 采集缺口 + 四链路收尾，2026-12-02 报）
+
+- 问题：P1/P2 让「哪个源能做哪条能力」「源现在健不健康」变成可查的事实，但**采集结果本身没有来源**——库里一行涨停池到底是东财采的还是腾讯兜底采的，事后无法回答；更关键的是「所有源都失败了」只表现为日志里一句 warning 和一条空结果，表停在旧日期，没人把它当成一件事记下来。降级逻辑还有第二套（`Fallback*`）绕过了能力路由，`index_quote` 更是直连东财的旁路，P2 的健康/优先级管不到它。
+- 修法（按 `design/marketdata-multisource-architecture.md` §6 的 P3.1–P3.5）：
+  1. **来源标记（P3.1）**：迁移 `20261261_market_data_provenance` 给 17 张采集结果表各加可空 `source TEXT`，只加列、不回填、不改自然键。`infrastructure/provenance.py` 复用 `domain/source_health.py` 已有的 `source_scope` / `current_source`，新增 `note_source` / `resolve_source` / `SourceTaggedPort`；仓储写方法统一收 `source: str | None = None`，显式传值优先、否则读 contextvar、再否则写 NULL；upsert 只在新 source 非空时覆盖旧值（`repair_zero` 也一样），避免「补数据把已知来源抹成 NULL」。历史行补数走 `backend/scripts/backfill_source_provenance.py`（白名单 + 只更新 `source IS NULL` + 分批 + `--dry-run`），不在迁移里跑。
+  2. **采集/实时写库传源（P3.2）**：`SourceRouter.call` 成功即 `note_source(handle.name)`，`LegacyQuoteFailover` / `LegacyKlineFailover` 成功也记源；实时行情/五档/日线快照按批次把 `current_source()` 写进 `TickRow` / `BookRow`，调度采集传给仓储；派生表（`pool_flow` / `emotion_daily` / 主题 / 席位统计）显式写 `derived`；`get_quote` / `get_kline_daily` 等工具的 `evidence` 追加 `source=<name>`，routed 下不再固定写「东财」。
+  3. **采集缺口表（P3.3）**：迁移 `20261262_market_data_gap` 建 `market_data_gap`（`UNIQUE(trade_date,data_point,code,source)` + `WHERE resolved_at IS NULL` 部分索引）。`GapRecorderPort` / `SqlGapRecorder` 用独立 session 写：同一缺口重复失败只累加 `attempts`、刷新 `last_seen_at`；首次写入发 `system.data_gap`（`origin=scheduler`，按「交易日×数据点×代码」去重）；成功回填按 `(trade_date,data_point,code)` 置 `resolved_at`。`run_sync` 每个任务成功/失败都记账，调度器捕获的异常也记；04:20 `gap-purge` 只删已解决且超过 `MARKETDATA_GAP_RETENTION_DAYS`（默认 30）的行。
+  4. **四链路收尾（P3.4）**：删除 `fallback.py`，`legacy` 模式改用行为等价的 `legacy_failover.py`（主源+固定顺序降级，成功记源），不再是另一套隐藏路由；新增 `RoutedIndexQuotePort`，`IndexQuoteCache` 改吃能力路由，`market_feed` 删除腾讯直连分支；腾讯补 `get_index_quotes(secids)`（映射 secid、缺字段留 NULL 不填 0），腾讯/新浪不支持的指数统一抛 `SourceNotApplicable`——「不适用」不记源失败、不进冷却，`AllSourcesUnavailable` 文案带能力、已尝试源与最后成功时间。
+  5. **管理端与守卫（P3.5）**：`GET /api/v1/admin/datasources/gaps` 查当日未解决缺口（可按 `data_point` / `trade_date` 过滤）；`GET /api/v1/admin/datasources/health` 增加 `source_health[]`；`GetDataHealth` 只读投影 `market_data_gap`，报告加 `source_gaps`，`CheckDataFreshness` 把缺口折进 16:30 告警清单（全源失败 fail、其余 warn）。
+- **合并后默认行为（安全红线）**：`SOURCE_ROUTING_MODE` 仍默认 **`legacy`**。合并后线上采集走「主源（默认东财）+ 固定顺序降级（腾讯→新浪）」，与 P3 前逐字节等价，只是降级成功时会记录真实来源；能力路由、健康排序、回切仍只在显式设置 `SOURCE_ROUTING_MODE=routed` 后生效（可用 `SOURCE_ROUTED_CAPABILITIES` 控制放行能力）。切换到 routed 是**一次配置变更**（环境变量/部署配置），不需要迁移或重启外的额外步骤；切换前建议按 P2 的演练清单在演练环境验证 `quote/kline_* /index_quote/sector_flow` 的降级与回切。
+- 为什么缺口只记调度数据点、不记实时读失败：agent 一次读请求失败会立刻重试或换标的，把它写成「缺口行」会让表被读流量刷屏，且 `trade_date` 语义不成立；实时失败已经由源健康（冷却/回切）与降级链覆盖，缺口表只回答「今天这份数据到底采到了没有」。
+- 为什么 `source` 用可空列 + 不回填：17 张表里 `kline_daily`/`quote_tick` 是千万行级，迁移里做全表 UPDATE 会长时间锁表；历史行 NULL 是诚实的「不知道」，需要时可离线分批回填，不把猜测写成事实。
+- 验证（真实退出码）：
+  - `ruff check app tests scripts/backfill_source_provenance.py` → All checks passed。
+  - `mypy app` → 499 errors；与 `HEAD` 导出快照（`git archive HEAD` → `C:/Users/Administrator/tmp_p3_head`）的 511 errors 做 `(文件, 错误文本)` 集合差：**新增 0 条、减少 12 条**（sync_runner 的 `Any | None` 参数错误因显式类型标注消失）。改动文件内无新增错误。
+  - `pytest tests -q` → **4411 passed, 9 skipped**；另有 1 个 teardown error（`test_contest_entry_fee_pool.py` 清 `capital_account` 时外键冲突），单跑该用例通过，属共享开发库残留、与 P3 无关。P3 涉及的 15 个测试文件（provenance/gap/fallback/collect_*/sync_*/market_feed/admin_datasources/data_freshness/migrations/schema/labels/query-contract/volume-unit）单独跑全绿。
+  - `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。
+  - `python -m scripts.check_source_catalog` → `source catalog ok: 6 sources, 28 endpoints, 25 capabilities`。
+  - `alembic current` == `alembic heads` == `20261262_market_data_gap`（单头）。
+- 剩余风险：①「4 条链路逐条关源演练」需要真实停源环境，本片只做了单测级覆盖（quote/kline 降级、新浪/腾讯不支持指数、routed INDEX_QUOTE 走能力路由），**需演练环境实跑**；②`legacy` 仍是默认，来源标记在 legacy 下只能覆盖「主源成功 / 固定降级成功」两种，能力路由的完整收益要切 `routed` 才体现；③缺口 `detail.sources_tried` 目前由 `AllSourcesUnavailable.attempts` 与工具 gap 文本拼装，未逐源记录延迟（P4 等价源接入时再补）；④历史行 `source` 仍为 NULL，需要按表离线回填；⑤`market_data_gap` 无外键、按日保留，跨月复盘依赖 `task_run` 与事件表，不在本表长期留档。
+
 ### ✅ 已落地：P2 源级健康持久化 + 能力级路由（item 394，2026-12-02 报）
 
 - 问题：P1 把「哪个源能做哪条能力」搬进了目录，但**源是死是活没人记**。`marketdata_fallback_sources` 是一条写死的降级链：东财挂了切腾讯，东财恢复了也不会切回来（要么一直用备源，要么重启）；健康态只活在一次探活的返回值里，进程重启就清零；管理后台看不到「这条能力现在实际会打到哪个源」。路由器要做的判断（谁健康、谁冷却、该不该回切）没有任何持久化的事实可依赖。

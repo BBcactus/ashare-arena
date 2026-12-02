@@ -160,7 +160,9 @@ class FakeRepo:
     async def kline_presence_on(self, trade_date: date):
         return dict(self.presence)
 
-    async def upsert_kline_daily(self, bars, *, ingested_at, repair_zero=False) -> int:
+    async def upsert_kline_daily(
+        self, bars, *, ingested_at, repair_zero=False, source=None
+    ) -> int:
         rows = list(bars)
         self.upserts.append((rows, repair_zero))
         self.pending_rows += len(rows)

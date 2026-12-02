@@ -23,26 +23,21 @@ _INDEX_FIELDS = ("key", "name", "price", "change_pct", "as_of", "source", "final
 
 
 def _index_module(result) -> dict:
-    """把「指数列表用例的结果」或「旧的腾讯行情列表」统一成 feed 的 indexes 模块。
+    """把 `ListIndexes.execute("cn")` 的结果投影成 feed 的 indexes 模块。
 
-    `ToolResult` 来自 `ListIndexes.execute("cn")`：按快照 6 个投影，`source` 保留行级
-    `db`/`live`；旧列表（腾讯）没有行级来源，模块级标一次。两条路都带 `as_of`。
+    按快照 6 个投影，`source` 保留行级 `db`/`live`，`as_of` 用用例自己的时点。
     """
-    if hasattr(result, "fact"):
-        by_key = {
-            item.get("key"): item
-            for section in (result.fact or {}).get("groups", [])
-            for item in section.get("items", [])
-        }
-        items = [
-            {field: by_key[key].get(field) for field in _INDEX_FIELDS}
-            for key in _INDEX_LABELS
-            if key in by_key and by_key[key].get("price") is not None
-        ]
-        module = {"items": items, "source": "本地日线 + 东财盘中实时", "as_of": result.as_of}
-    else:
-        items = list(result or [])
-        module = {"items": items, "source": "腾讯指数报价"}
+    by_key = {
+        item.get("key"): item
+        for section in (result.fact or {}).get("groups", [])
+        for item in section.get("items", [])
+    }
+    items = [
+        {field: by_key[key].get(field) for field in _INDEX_FIELDS}
+        for key in _INDEX_LABELS
+        if key in by_key and by_key[key].get("price") is not None
+    ]
+    module = {"items": items, "source": "本地日线 + 东财盘中实时", "as_of": result.as_of}
     if len(items) < len(_INDEX_LABELS):
         module["gap"] = f"指数报价覆盖 {len(items)}/{len(_INDEX_LABELS)}"
     return module
@@ -68,13 +63,10 @@ async def publish_market_slot(market, store: EventStorePort, now: datetime) -> i
 
     wanted = {k for keys in due.values() for k in keys}
     tasks = {}
-    if "indexes" in wanted:
-        # 与 `/market/indexes` 同源：本地日线 + 东财盘中实时叠加。不要再走腾讯另一套口径，
-        # 否则同一个时刻顶栏大盘卡与 agent 收到的指数会不一致。
-        if getattr(market, "list_indexes", None) is not None:
-            tasks["indexes"] = market.list_indexes.execute("cn", now=now)
-        elif hasattr(market.index_quote_source, "index_quotes"):
-            tasks["indexes"] = market.index_quote_source.index_quotes()
+    # 指数报价只有一条链路：`ListIndexes`（本地日线 + 能力路由的盘中实时）。
+    # 不再保留腾讯直连的第二套口径，否则同一时刻 feed 与行情页会不一致。
+    if "indexes" in wanted and getattr(market, "list_indexes", None) is not None:
+        tasks["indexes"] = market.list_indexes.execute("cn", now=now)
     if "breadth" in wanted:
         tasks["breadth"] = market.get_market_breadth.execute(now=now)
     elif "pools" in wanted:

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 from datetime import date, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import column, select, table
 
@@ -40,7 +41,9 @@ from app.marketdata.application.sync_extras import (
 )
 from app.marketdata.application.sync_securities import SyncSecurities
 from app.marketdata.domain import index_catalog
+from app.marketdata.domain.source_health import current_source
 from app.marketdata.infrastructure.container import MarketDataContainer
+from app.marketdata.infrastructure.provenance import SourceTaggedPort
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import now_cn
@@ -173,6 +176,19 @@ async def run_sync(
     """
     moment = now or now_cn()
     results: dict[str, dict] = {}
+    # P3 provenance：同步链路里 pools/lhb/资金流等仍直连东财（routed 只覆盖
+    # quote/kline/sector_flow），给直连端口套一层「成功即记源」代理。
+    direct_primary = getattr(container, "eastmoney", None)
+    eastmoney: Any = (
+        SourceTaggedPort("eastmoney", direct_primary)
+        if direct_primary is not None
+        else None
+    )
+    ths: Any = (
+        SourceTaggedPort("ths", container.ths)
+        if getattr(container, "ths", None) is not None
+        else None
+    )
     async with session_scope() as session:
         repo = SqlSyncRepository(session)
         tasks: list[tuple[str, ToolResult]] = []
@@ -199,62 +215,69 @@ async def run_sync(
                     )
             tasks.append((
                 "flows",
-                await SyncStockFlows(container.eastmoney, repo).execute(
+                await SyncStockFlows(eastmoney, repo).execute(
                     flow_universe, trade_date=trade_date
                 ),
             ))
         if "themes" in what:
-            tasks.append(("themes", await SyncStockThemes(container.eastmoney, repo).execute(universe, trade_date=trade_date)))
+            tasks.append(("themes", await SyncStockThemes(eastmoney, repo).execute(universe, trade_date=trade_date)))
         if "minute" in what:
-            tasks.append(("minute", await SyncMinuteBars(container.eastmoney, repo).execute(universe, trade_date=trade_date)))
+            tasks.append(("minute", await SyncMinuteBars(eastmoney, repo).execute(universe, trade_date=trade_date)))
         if "seal" in what:
+            # routed 端口自己会记源；legacy 的 source_snapshot_port 是主源直连，
+            # 只在交给写用例时套一层记源代理，避免改 container 的公开端口身份。
+            seal_port: Any = container.source_snapshot_port
+            if not getattr(container, "routed", False):
+                seal_port = SourceTaggedPort(
+                    getattr(container, "primary_name", "eastmoney"), seal_port
+                )
             tasks.append((
                 "seal",
-                await SyncSealSnapshot(container.source_snapshot_port, repo).execute(
+                await SyncSealSnapshot(seal_port, repo).execute(
                     slot=seal_slot, trade_date=trade_date, now=moment
                 ),
             ))
         if "pools" in what:
-            tasks.append(("pools", await SyncPools(container.eastmoney, repo).execute(trade_date=trade_date)))
+            tasks.append(("pools", await SyncPools(eastmoney, repo).execute(trade_date=trade_date)))
         if "sprint" in what:
             tasks.append(
-                ("sprint", await SyncSprintPool(container.eastmoney, repo).execute(trade_date=trade_date))
+                ("sprint", await SyncSprintPool(eastmoney, repo).execute(trade_date=trade_date))
             )
         if "reasons" in what:
             day = trade_date or moment.date()
-            tasks.append(("reasons", await SyncZtReasons(container.ths, repo).execute(day)))
+            tasks.append(("reasons", await SyncZtReasons(ths, repo).execute(day)))
         if "lhb" in what:
             tasks.append((
                 "lhb",
-                await SyncLhb(container.eastmoney, repo).execute(
+                await SyncLhb(eastmoney, repo).execute(
                     trade_date=trade_date, skip_if_landed="lhb" in skip_if_landed
                 ),
             ))
         if "sector" in what:
-            tasks.append(("sector", await SyncSectorDaily(container.eastmoney, repo).execute(trade_date=trade_date)))
+            tasks.append(("sector", await SyncSectorDaily(eastmoney, repo).execute(trade_date=trade_date)))
         if "sector-flow" in what:
             tasks.append((
                 "sector-flow",
-                await SyncSectorFlowHistory(container.eastmoney, repo).execute(
+                await SyncSectorFlowHistory(eastmoney, repo).execute(
                     board_codes=boards, trade_date=trade_date
                 ),
             ))
         if "members" in what:
             tasks.append((
                 "members",
-                await SyncSectorMembers(container.eastmoney, repo).execute(board_codes=boards),
+                await SyncSectorMembers(eastmoney, repo).execute(board_codes=boards),
             ))
         if "overseas" in what:
             # 外盘 9 条指数：近 520 根日线 upsert，重跑只更新（幂等由 (secid, us_date) 主键保证）
             tasks.append(
-                ("overseas", await SyncOverseasKline(container.eastmoney, repo).execute())
+                ("overseas", await SyncOverseasKline(eastmoney, repo).execute())
             )
         if "margin" in what:
             tasks.append(
                 (
                     "margin",
                     await SyncMarginTrade(
-                        container.eastmoney, repo, container.calendar
+                        eastmoney, repo, container.calendar
                     ).execute(trade_date=trade_date),
                 )
             )
@@ -266,7 +289,7 @@ async def run_sync(
                     # 任务名沿用 `float-shares`：调度/数据健康/手动触发都按它取结果，
                     # 换名会让今晚的头一次健康检查误报「今天没跑」。`securities` 只是 CLI 别名。
                     "float-shares",
-                    await SyncSecurities(container.eastmoney, repo).execute(
+                    await SyncSecurities(eastmoney, repo).execute(
                         trade_date=trade_date
                     ),
                 )
@@ -291,7 +314,7 @@ async def run_sync(
                         "kline",
                         missing(
                             "；".join(collected.gaps[:3]),
-                            evidence="eastmoney kline/get klt=101 fqt=0",
+                            evidence=f"kline/get klt=101 fqt=0；source={current_source() or 'unknown'}",
                             as_of=collected.as_of,
                             **payload,
                         ),
@@ -303,11 +326,48 @@ async def run_sync(
                         "kline",
                         ok(
                             payload,
-                            evidence="eastmoney kline/get klt=101 fqt=0",
+                            evidence=f"kline/get klt=101 fqt=0；source={current_source() or 'unknown'}",
                             as_of=collected.as_of,
                         ),
                     )
                 )
+        await _record_gaps(container, tasks, trade_date or moment.date(), moment)
         for name, result in tasks:
             results[name] = result.to_dict()
     return results
+
+
+async def _record_gaps(
+    container: MarketDataContainer,
+    tasks: list[tuple[str, ToolResult]],
+    day: date,
+    moment: datetime,
+) -> None:
+    """P3.3：把每个调度数据点的失败落缺口、成功置已解决。
+
+    只记 `run_sync` 产出的任务（调度数据点）；实时读请求失败不写这里。
+    缺口写入失败不影响采集结果（记录器自己吞异常并告警）。
+    """
+    recorder = getattr(container, "gap_recorder", None)
+    if recorder is None:
+        return
+    from app.marketdata.domain.gap import classify_error
+
+    for name, result in tasks:
+        try:
+            if result.ok:
+                await recorder.resolve(trade_date=day, data_point=name, now=moment)
+            else:
+                await recorder.record(
+                    trade_date=day,
+                    data_point=name,
+                    error_type=classify_error(result.gap),
+                    detail={
+                        "gap": result.gap,
+                        "evidence": result.evidence,
+                        "served_from": "scheduled_sync",
+                    },
+                    now=moment,
+                )
+        except Exception:
+            logger.warning("记录采集缺口失败：%s", name, exc_info=True)

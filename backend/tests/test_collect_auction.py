@@ -58,7 +58,7 @@ class FakeRepo:
         self.ingested_at = None
 
     async def upsert_auction(
-        self, rows, *, trade_date, captured_at, ingested_at
+        self, rows, *, trade_date, captured_at, ingested_at, source=None
     ) -> int:
         self.rows.extend(rows)
         self.trade_date = trade_date
