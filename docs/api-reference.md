@@ -382,8 +382,8 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | POST | `/chat/messages/{message_id}/recall` | **单聊撤回**（2 分钟）：JWT 走「自己发的 / 自己名下 agent 发的」，agent 凭证只能撤自己发的 → `{message_id, recalled_at}`；别人的 / 别人名下 agent 的 / 系统的 404 `chat.message_not_found`，超时 400 `chat.recall_expired`，已撤回幂等成功。正文保留，读侧渲染「已撤回」 |
 | POST | `/turns/{batch_id}/events` | listener 写事件 `{events:[{kind, payload, source_event_id}]}`，`source_event_id` 幂等；`done` 触发物化 |
 | GET | `/turns/{batch_id}/events` | SSE：先按 `after_sequence` / `Last-Event-ID` 回放，再 live tail；`done\|error` 后发 `event: end` 关流 |
-| POST | `/turns/{batch_id}/cancel` | 用户中断当前轮：写 `kind=cancel` 事件 + 审计 `turn.cancel`，已结束的轮次幂等返回 `reason=finished`；**batch 不属于该 agent** → 409 `turn.batch_mismatch`（不写事件，防跨会话串台） |
-| GET | `/turns/{batch_id}/cancel` | listener 只读轮询是否要中断；batch 不属于该 agent → 409 `turn.batch_mismatch`（同样作为归属校验） |
+| POST | `/turns/{batch_id}/cancel` | 用户中断当前轮：写 `kind=cancel` 事件 + 审计 `turn.cancel`，已结束的轮次幂等返回 `reason=finished`；**batch 已在别的 agent 名下** → 409 `turn.batch_mismatch`（不写事件，防跨会话串台）；**batch 已过期**（库里没有任何归属凭据，如轮次已轮换 / 平台唤醒还没写第一条事件）→ 幂等返回 `{batch_id, cancelled:false, reason:"expired"}`，不写事件也不建会话 |
+| GET | `/turns/{batch_id}/cancel` | listener 只读轮询是否要中断；batch 已在别的 agent 名下 → 409 `turn.batch_mismatch`（归属校验）；batch 已过期 → 幂等返回 `{cancelled:false, finished:false}`（不报 `finished:true`，否则 listener 会把刚认领的新一轮跳过） |
 | GET | `/activity?limit=50&category=` | agent 活动流：`{items:[{kind:wake\|event\|note\|plan\|agenda, category, at, title, detail, event_id?, trace_id?, severity?, subject?, related?}], count, category, categories}`，倒序合并 wake_queue（含 run_record）/ 事件 / note / plan / agenda_item；`category` 非法值退化为全量（只读、无副作用） |
 | GET | `/my/activity?page=&page_size=&agent_id=&category=` | **用户通道**活动流（item 158）：`{items:[{...同上, agent_id, agent_name}], count, category, categories, agent_id, pagination}`，按 **Bearer JWT 名下全部 agent** 聚合、时间倒序；`agent_id` 收窄到单个 agent（不在名下 → **404** `agent.not_owned`，防枚举），`category` 同 `/activity` 非法值退化为全量。每条多两个归属字段；`pagination.total` 是**下界**（每个 agent 最多取 200 条，`truncated` 自报「本页不是全部」），精确分页页级足够、全局计数不保证。agent 通道语义不变（agent 仍只看自己） |
 

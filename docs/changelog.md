@@ -27,6 +27,25 @@ code_anchor: []
   - `alembic heads` → `20261263_etl_source_merge (head)`；`alembic current` → `20261262_market_data_gap`（共享开发库**故意不推进**：develop 还没有 20261263，推进会让其它 worktree 的 `alembic upgrade head` 找不到 revision；合并后由正常流程升级）
 - 剩余风险：①共享开发库当前没有 `etl_source` 列，迁移在本库是 no-op，搬值正确性由临时表单测覆盖，137 回流时要再核一次真实行数（11-30 / 12-01 各 11147 行预期恢复 `source`）；②补 amount 依赖上游返回非空 `amount`，腾讯单源区间补不出来（只能等东财/新浪）；③`kline_amount_gap_dates` 是全表扫描，量大时靠 `(trade_date)` 过滤 + 分批脚本跑，未加专用索引。
 
+### ✅ 已落地：过期 batch 的回执/轮询幂等忽略，越权仍 409（2026-12-02）
+
+- 问题：`POST/GET /turns/{batch_id}/cancel` 的归属校验只有 bool（`batch_belongs_to_agent`）：只要查不到凭据就 409 `turn.batch_mismatch`（「batch 不属于该 agent」）。但「查不到」有两种来源——**batch 在别的 agent 名下**（真越权，2026-11-24 串台事故），和**库里一条凭据都没有**（轮次已轮换后旧 listener 还在拿上一轮的 batch 发回执/轮询；平台规则唤醒的 `turn-run-{run_id}` 在 listener 写出第一条事件前本来就没有归属凭据）。后一类是正常时序，却被记成域错误，旧 listener 包每轮都在刷 409。
+- 修法（只动回执/轮询的边界语义，batch 轮换与事件流不变）：
+  1. 端口 `ConversationRepositoryPort.batch_belongs_to_agent -> bool` 换成 `batch_scope -> Literal["owned","foreign","expired"]`（`BatchScope`）。`SqlConversationRepository` 一次 SQL 查出该 batch 的所有者（事件经 `agent_conversation` 的并集 + `chat_message`），再判三分；一次查询也顺手消掉两次查询之间的 TOCTOU（平台唤醒可能刚写出第一条事件）。
+  2. `turns.py` 的 `_ensure_batch_belongs_to_agent` 换成 `_batch_scope`：只有 `foreign` 抛 409 `turn.batch_mismatch`；`expired` 由用例幂等处理——`RequestTurnCancel` 返回 `{batch_id, cancelled:false, reason:"expired"}`（debug 日志，不写事件、不建会话、不落审计），`GetTurnCancel` 返回 `{batch_id, cancelled:false, finished:false}`。
+  3. GET 这一支**不能**返回 `finished:true`：listener 用 `finished` 做「重投幂等跳过」，报 true 会把刚认领的新一轮直接跳过；也不能 `get_or_create_conversation`（会给过期 batch 留空壳会话）。
+  4. `cancel_turn` 路由的 `evidence` 按 `reason` 分档（requested / already_requested / finished / expired），不再统一写「已写入 cancel」。
+- 怎么拆「过期」与「越权」：判据是**库里该 batch 有没有别的主人**，不是「我不认识它」。有主人且不是我 → 409；没主人 → 幂等忽略。历史脏数据（同一 batch 两边都有事件，如 id 946 那条）判 `owned`，不因别人的脏行挡住本 agent 的轮次。
+- 验证（真实退出码）：
+  - `ruff check`（4 个改动源文件 + 2 个测试文件）→ `All checks passed!`
+  - `mypy` 同 4 个源文件 → 132 errors；逐条核对，改动行（`turns.py:384-483`、`ports.py:43-46/443`、`sql_repository.py:1525-1537`、`routes.py:1706-1712`）**0 新错**，存量错误都在未改动行。
+  - `pytest tests/test_turn_stream.py tests/test_active_turn.py -q` → **31 passed**（新增 `test_cancel_expired_batch_is_noop`、`test_get_turn_cancel_expired_batch_is_not_finished`；跨 agent 的两个 409 用例保留未改）。
+  - `pytest tests/test_room_turn_routing.py tests/test_chat_recall.py tests/test_chat_attachments.py tests/test_chat_watchlist.py -q` → **40 passed**。
+  - `pytest tests/test_turn_batch_scope_db.py -q`（真库）→ **5 passed**：事件 / `chat_message` 两条凭据各自判归、无凭据判 expired、脏数据判 owned、过期 batch 的 cancel+轮询不写事件不建会话。
+  - `pytest tests -q -k "batch or turn_cancel or turns"`（除 `test_turn_stream.py`，避免与上一条重复）→ **171 passed, 1 skipped**，batch 相关既有用例无回归。
+  - `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。
+- 剩余风险：①未知 batch（从未有过凭据的伪造 id）与过期 batch 不可区分，按幂等处理——攻击面是「本来就没东西可写」，不产生事件；②`expired` 的 cancel 请求不会在库里留痕（只有 debug 日志），排查时以 `turn.cancel 忽略过期 batch` 日志为准；③`/agent/wake/done` 的过期回执（`wake.run_replaced` / 「此回执的运行编号已失效」）语义未动：那条路径的 `done` 会关掉正在跑的新一轮事件流，静默成功反而更危险，需要单独设计。
+
 ### ✅ 已落地：P5.5 批量按能力换 Routed 端口 + 无备源健康记账（2026-12-02）
 
 - 问题：`run_sync` 除 seal/index/kline 外仍把 `container.eastmoney` 直接塞给各同步用例，P2 的健康路由与 P4a/P4b 的等价源只服务交互读路径——批量 EOD 一断东财就整段失败，失败也不进健康表，路由器下次还会先挑东财（`design/marketdata-batch-path-reconcile.md` §5 P5.5）。

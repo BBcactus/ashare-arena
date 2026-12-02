@@ -31,6 +31,7 @@ from app.agent.domain.models import (
 )
 from app.agent.domain.ports import (
     AgentRepositoryPort,
+    BatchScope,
     ConversationRepositoryPort,
     RoomRepositoryPort,
 )
@@ -383,9 +384,16 @@ class RequestTurnCancel:
     async def execute(self, *, agent_id: UUID, batch_id: str) -> dict:
         if not batch_id.strip():
             raise InvalidArgument("batch_id 不能为空")
-        await _ensure_batch_belongs_to_agent(
+        scope = await _batch_scope(
             self.conversations, agent_id=agent_id, batch_id=batch_id
         )
+        if scope == "expired":
+            # 过期的 batch（轮次已轮换 / 库里已无凭据 / 平台唤醒还没写第一条事件）：
+            # 中断请求晚到了，没有可中断的东西。幂等成功，不建会话、不写事件。
+            logger.debug(
+                "turn.cancel 忽略过期 batch：batch_id=%s agent_id=%s", batch_id, agent_id
+            )
+            return {"batch_id": batch_id, "cancelled": False, "reason": "expired"}
         conversation = await self.conversations.get_or_create_conversation(agent_id=agent_id)
         if await self.conversations.has_terminal_event(
             conversation_id=conversation.id, batch_id=batch_id
@@ -419,9 +427,18 @@ class GetTurnCancel:
         self.conversations = conversations
 
     async def execute(self, *, agent_id: UUID, batch_id: str) -> dict:
-        await _ensure_batch_belongs_to_agent(
+        scope = await _batch_scope(
             self.conversations, agent_id=agent_id, batch_id=batch_id
         )
+        if scope == "expired":
+            # 过期 batch 是正常时序（旧 listener 还会拿着上一轮的 batch 轮询）：
+            # 幂等返回「本轮没有任何指令」。这里**不能**报 finished=True——listener
+            # 拿 finished 做「重投幂等跳过」，报了就会把刚认领的新一轮直接跳过；
+            # 也不能建会话（会给外来的 / 已轮换的 batch 留空壳）。
+            logger.debug(
+                "turn.cancel 轮询忽略过期 batch：batch_id=%s agent_id=%s", batch_id, agent_id
+            )
+            return {"batch_id": batch_id, "cancelled": False, "finished": False}
         conversation = await self.conversations.get_or_create_conversation(agent_id=agent_id)
         finished = await self.conversations.has_terminal_event(
             conversation_id=conversation.id, batch_id=batch_id
@@ -436,22 +453,31 @@ class GetTurnCancel:
         return {"batch_id": batch_id, "cancelled": cancelled, "finished": finished}
 
 
-async def _ensure_batch_belongs_to_agent(
+async def _batch_scope(
     conversations: ConversationRepositoryPort, *, agent_id: UUID, batch_id: str
-) -> None:
-    """batch 必须属于该 agent，否则 409 且不写事件。
+) -> BatchScope:
+    """batch 归属判定，只对「在别的 agent 名下」抛 409。
 
-    前端切换会话时曾把上一个 agent 的 batch 带过来，以当前 agent 身份取消：
-    事件写进了当前 agent 的会话，把另一个 agent 的回合标成 cancel
-    （2026-11-24 的 `agent_conversation_events` id 946）。归属不明（库里一条
-    事件都没有）同样拒绝——宁可让前端刷新后重试，也不猜着写。
+    三类分开处理（2026-12-02）：
+    - `owned`：本 agent 的 batch，正常继续；
+    - `foreign`：batch 在别的 agent 名下 → 409 `turn.batch_mismatch`，且不写事件。
+      前端切会话时曾把上一个 agent 的 batch 带过来，以当前 agent 身份取消：
+      事件写进了当前 agent 的会话，把另一个 agent 的回合标成 cancel
+      （2026-11-24 的 `agent_conversation_events` id 946）。这条必须留；
+    - `expired`：库里一条凭据都没有。旧 listener 轮换后还会拿着上一轮的 batch
+      发回执/轮询，平台规则唤醒的 `turn-run-{run_id}` 在写出第一条事件前也属于
+      这一类——都是正常时序，不是越权，调用方幂等忽略即可。
+
+    原来的 bool 判定把后两类混成一个 409，于是正常时序也在报域错误。
     """
-    if not await conversations.batch_belongs_to_agent(agent_id=agent_id, batch_id=batch_id):
+    scope = await conversations.batch_scope(agent_id=agent_id, batch_id=batch_id)
+    if scope == "foreign":
         raise Conflict(
             "batch 不属于该 agent",
             code="turn.batch_mismatch",
             detail={"batch_id": batch_id, "agent_id": agent_id},
         )
+    return scope
 
 
 class GetCliSession:

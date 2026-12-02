@@ -1702,7 +1702,13 @@ async def cancel_turn(batch_id: str, identity: AgentIdentityDep):
                 ),
             )
         await session.commit()
-    return ok(fact=fact, evidence="agent_conversation_events 已写入 cancel")
+    evidence = {
+        "requested": "agent_conversation_events 已写入 cancel",
+        "already_requested": "cancel 事件已存在（source_event_id 幂等）",
+        "finished": "batch 已有终态事件，未写 cancel",
+        "expired": "batch 已过期（库里无归属凭据），幂等忽略，未写事件",
+    }.get(str(fact.get("reason")), "agent_conversation_events")
+    return ok(fact=fact, evidence=evidence)
 
 
 @router.get("/turns/{batch_id}/cancel")

@@ -34,6 +34,7 @@ from app.agent.domain.models import (
     WatchSource,
 )
 from app.agent.domain.outputs import AgentOutput
+from app.agent.domain.ports import BatchScope
 from app.agent.infrastructure.models import (
     AgendaItem as AgendaRow,
 )
@@ -1521,22 +1522,20 @@ class SqlConversationRepository:
         )
         return (await self.session.execute(stmt)).first() is not None
 
-    async def batch_belongs_to_agent(self, *, agent_id: UUID, batch_id: str) -> bool:
-        event_stmt = (
-            select(EventRow.id)
-            .join(ConversationRow, ConversationRow.id == EventRow.conversation_id)
-            .where(ConversationRow.agent_id == agent_id, EventRow.batch_id == batch_id)
-            .limit(1)
+    async def batch_scope(self, *, agent_id: UUID, batch_id: str) -> BatchScope:
+        # 一次查出这个 batch 的所有者（两条归属来源的并集），再判是「我的 / 别人的
+        # / 库里没有」。分开两次查会有 TOCTOU：平台唤醒的 `turn-run-{run_id}` 可能在
+        # 两次查询之间刚写出第一条事件，被误判成「不属于该 agent」。
+        owner_stmt = (
+            select(ConversationRow.agent_id)
+            .join(EventRow, EventRow.conversation_id == ConversationRow.id)
+            .where(EventRow.batch_id == batch_id)
+            .union(select(ChatRow.agent_id).where(ChatRow.batch_id == batch_id))
         )
-        if (await self.session.execute(event_stmt)).first() is not None:
-            return True
-        # 刚发出、listener 还没写事件的单聊 batch：`chat_message` 是归属凭据
-        message_stmt = (
-            select(ChatRow.id)
-            .where(ChatRow.agent_id == agent_id, ChatRow.batch_id == batch_id)
-            .limit(1)
-        )
-        return (await self.session.execute(message_stmt)).first() is not None
+        owners = set((await self.session.execute(owner_stmt)).scalars().all())
+        if agent_id in owners:
+            return "owned"
+        return "foreign" if owners else "expired"
 
     async def get_cli_session(self, *, agent_id: UUID, cli: str) -> str:
         conversation = await self.get_or_create_conversation(agent_id=agent_id)
