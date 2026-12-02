@@ -24,6 +24,8 @@ code_anchor: []
 - 文档：`docs/risk-control.md` §五 M、`docs/event-catalog.md` risk 段、`docs/api-reference.md`（新路由 + `breaker` 字段 + 拒单 detail）、`docs/notification.md` §五、`docs/data-model.md`（`oms_ledger.type` 与 `net_flow` 通道）。
 - 测试：`tests/test_breaker.py`（归档 / 日初过期 / 零权益 / 日初缺失 / 按账户 dedupe）、新增 `tests/test_mandate_baseline.py`（09:20 四边界）、`tests/test_my_breaker_clear.py`（自助解除：成功 / 无生效熔断 409 / 他人账户 404）、`tests/test_notifications.py`（账户标题 + 负号 + 无 hint 兜底）、`tests/test_equity_daily.py`（归档账户不写快照、`writeoff` 计入净出入金）。
 - 数据修正（解除今天两条误熔断、修 `89e3bc08` 的日历假亏）**未动**，等 owner 批准后单独执行。
+- 验证（真实退出码）：一次性空库 `arena_item385`（WSL PG16，`alembic upgrade head` + `ARENA_TEST_ALLOW_EMPTY_DB=1`）跑 `pytest -q` → **4286 passed, 44 skipped, 0 failed**；`ruff check app scripts tests` → All checks passed；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → [OK]；前端 `npx tsc -b` / `npm run lint` → exit 0。（共享开发库 `ashare_arena_uuid_v1` 未写入；临时库跑完即弃。）
+
 
 ### ✅ 已落地：金额/持仓序列化契约用例自造数据、空库真跑（item 384，2026-12-01 报）
 
