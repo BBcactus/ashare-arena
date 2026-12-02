@@ -224,8 +224,14 @@ class PublishEvent:
         *,
         now: datetime | None = None,
         commit: bool = True,
+        wake_agents: bool = True,
     ) -> PublishReceipt:
-        """发布一条事件。`commit=False` 用于「调用方自己管事务」的场景（如撮合成交同事务投事件）。"""
+        """发布一条事件。`commit=False` 用于「调用方自己管事务」的场景（如撮合成交同事务投事件）。
+
+        `wake_agents=False` 用于**运营侧事件**（如日终新鲜度汇总）：事件照常落库并跑
+        旁路钩子（站内信），但跳过 `wake_policy` 匹配，杜绝 agent 被 system.* 叫醒。
+        目录里 `system.*` 的口径是「不唤醒 agent」，这里是该口径的代码闸。
+        """
         now = now or now_utc()
         if not event.type:
             raise InvalidArgument("事件 type 必填")
@@ -259,6 +265,14 @@ class PublishEvent:
 
         # 旁路（站内信等）：在提交之前、独立 savepoint 里跑，失败只回滚它自己
         await _run_hooks(self.store, record)
+
+        if not wake_agents:
+            # 运营侧事件：只落库 + 旁路通知，不读 wake_policy、不入 wake_queue。
+            if commit:
+                await self.store.commit()
+            return PublishReceipt(
+                event=record, created=True, woken_agents=[], skipped_agents=[]
+            )
 
         policies = await self.store.list_policies()
         # 主角收敛一次算完（账户受众也不在循环里按 policy 查）：整条事件只有一个受众集合。

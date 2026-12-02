@@ -57,6 +57,13 @@ class NotificationPort(Protocol):
         再看 `agent_account_binding` 里未撤销的绑定。
         """
 
+    async def active_user_ids(self) -> list[UUID]:
+        """平台运营告警的收件人：所有 `status="active"` 的 user_account（owner）。
+
+        这类告警（如日终新鲜度 fail）没有 agent/account 语义，走不了 `notify_owner`
+        的归属解析；收件人是「平台主人」，不是某个 agent 的 owner。
+        """
+
 
 class AdminNotificationPort(NotificationPort, Protocol):
     """管理端只读检索 + 测试消息写入（`docs/admin-console.md` §3.4）。

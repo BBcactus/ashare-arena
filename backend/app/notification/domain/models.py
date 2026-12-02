@@ -46,6 +46,8 @@ class NotificationKind(StrEnum):
     ANOMALY = "anomaly"
     #: 执行端失联（item 204）：本机 listener 没了，agent 不再跑任何节律
     LISTENER = "listener"
+    #: 平台运营告警（P5.6）：日终新鲜度 fail 汇总，收件人是 owner/管理员而非某个 agent
+    SYSTEM_ALERT = "system_alert"
     TEST = "test"
 
 
@@ -65,6 +67,7 @@ NOTIFICATION_KIND_LABELS: dict[NotificationKind, str] = {
     NotificationKind.CONTEST: "赛况",
     NotificationKind.ANOMALY: "异常",
     NotificationKind.LISTENER: "执行端",
+    NotificationKind.SYSTEM_ALERT: "数据告警",
     NotificationKind.TEST: "测试消息",
 }
 
