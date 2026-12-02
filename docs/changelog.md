@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：`sync_runner --what kline` gap 分支重复 as_of 关键字崩溃（2026-12-02）
+
+- 现场：137 上 `--what kline` 在「gaps 非空且 inserted==0」（重复跑 / 周末 / 上游挂）时抛 `TypeError: got multiple values for keyword argument 'as_of'`，gap 分支整段记账中断。137 当时热修（`{**payload, "as_of": ...}`，备份 `.bak-asof-20261202`）但不在 git。
+- 根因：`DailyKlineCollectResult.to_payload()`（`backend/app/marketdata/application/collect_daily_kline.py`）已经带 `"as_of"`（北京时间 ISO 串），`sync_runner.py` 的 `missing(gap, ..., as_of=collected.as_of, **payload)` 又显式传同名关键字，Python 直接拒绝。
+- 改法（与 137 热修语义一致）：`gap_extra = {**payload, "as_of": collected.as_of}`，用 `collected.as_of`（datetime）覆盖 payload 里的字符串；其余 payload 字段照常进 `extra`。`ok` 分支 payload 是位置参数（fact），没有冲突。
+- 验证（真实退出码）：新增 `tests/test_sync_kline_gap_path.py` 两例（gap 路径不抛 + `gap_recorder.record` 记账 + payload 字段完整；ok 路径对照）→ 2 passed；`pytest tests/test_sync_kline_gap_path.py tests/test_batch_routed_ports.py tests/test_sync_source_ports.py tests/test_seal_snapshot_slot.py tests/test_sync_extras_dirty_codes.py -q` → 35 passed / 3 skipped；`tests/test_collect_daily_kline.py tests/test_tencent_daily_kline.py` → 49 passed；`ruff check` 改动文件 → 通过；`mypy` 检查的两个文件无任何报错（存量 137 errors / 25 files 均在未改动文件）。
+- 同类隐患：全仓 `missing()/ok()/ToolResult(... **payload)` 仅此一处；AST 扫「dict 字面量展开 + 显式同名 kw」0 命中；`_request(**kwargs)`、`body.model_dump(...)` 两处人工核对无关键字重叠。
+- 剩余风险：137 生产热修与 develop 修复语义相同但不在 git，需在下次发布/重启时用 git 版本替换。
+
 ### ✅ 已落地：wake.done 过期回执按 run 幂等拒绝（item 398 后续，2026-12-02）
 
 - 背景（item 398 / PR #250）：`/api/v1/agent/wake/done` 的过期回执当时报两种错——普通轮带 `expected_run_id` → 409 `wake.run_replaced`，批次轮带 `run_id` → 422「此回执的运行编号已失效」，listener 只能吞日志刷屏。更糟的是**不带 run 身份**的老回执按 `session_id` 收尾，会把平台已重投后正在跑的新一轮事件流关掉、把 wake 落 `done`。owner 拍板：按 run_id 幂等拒绝 + 旧包丢回执。
