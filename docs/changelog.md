@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：P5.2 日历回退（日历从单源 primary 改挂 source_kline_port，2026-12-02 报）
+
+- 问题：`container.py` 里日历构造为 `EastmoneyCalendarAdapter(self.primary, cache=self.cache)`，`refresh()` 只调东财 `get_index_kline("hs300")`（`eastmoney.py:2136`）。东财指数日线被封 → `DataUnavailable` → 日历整链失败，把「日历不可用」放大成当日快照与多个依赖日历的任务一起退化（`design/marketdata-batch-path-reconcile.md` §3 H2）。
+- 修法：把日历构造挪到 `source_kline_port` 装配之后，注入 `self.source_kline_port`：
+  - routed 模式 → `RoutedKlinePort`，`get_index_kline` 走 `KLINE_INDEX`，东财挂了按健康/优先级切腾讯/新浪；
+  - legacy 模式 → `LegacyKlineFailover(eastmoney, tencent, sina)`，与 P1 的 K 线降级链同一实例。
+  `EastmoneyCalendarAdapter` 仅历史命名，构造参数本就是 `KlinePort`，本片不改类名、不新增能力类型。
+- 验证（真实退出码，本机）：
+  - `ruff check app tests` 对标改动文件 → `All checks passed!`
+  - `mypy`（临时 venv 装 mypy 2.4.1，`--python-executable` 指向主 checkout venv）改动文件 0 新错；存量 `union-attr` 告警未增加（新增断言前先 `assert container.calendar is not None` 收窄）。
+  - `pytest tests/test_trading_days.py tests/test_datasource_registry.py tests/test_sync_source_ports.py tests/test_scheduler.py -q` → **65 passed**
+  - `python -m scripts.check_source_catalog` → `source catalog ok: 6 sources, 28 endpoints, 25 capabilities`（本片未动目录）
+- 新增单测：`test_calendar_survives_primary_index_kline_outage`（主源 `get_index_kline` 抛 `DataUnavailable`，`LegacyKlineFailover` 切备源后 `get_calendar()` 仍返回交易日集合）；`test_default_wiring_matches_previous_types` / `test_routed_mode_swaps_in_capability_routers` 增加 `container.calendar._kline is container.source_kline_port` 装配断言。
+- 剩余风险：①备源指数覆盖不同（新浪/腾讯仅 6 个指数，但日历只取 `hs300`，不受影响）；②routed 模式的实际切换依赖目录中 `KLINE_INDEX` 的健康状态与 `SOURCE_ROUTED_CAPABILITIES` 放行（`kline_index` 已在默认清单内）；③legacy 模式下备源顺序取决于 `marketdata_fallback_sources` 配置，未配置备源时行为与改造前一致（仍单源）。
+
 ### ✅ 已落地：P4b 等价源接入第二批（三池 / 板块成分 + 板块代码映射表，2026-12-02 报）
 
 - 问题：P4a 把「上游直接给 JSON/文本」的三条能力接了备源，剩下的两个点都是**部分等价、换源可做但要本地补字段**（`design/marketdata-alt-source-feasibility.md` §0 结论）：①三池（涨停/炸板/跌停）只有东财 `push2ex` 一条链路，东财 push2 持续 TLS 断连时当日池子整段采空；②板块成分（`push2 clist fs=b:BKxxxx`）同样不可达，而它是自选/板块页的基础数据。换源的第一笔成本不是解析，是**板块代码体系**：东财 `BKxxxx`、同花顺 `881xxx`/`885xxx`、雪球 `BKxxxx`（同名不同义：东财 `BK0475=银行Ⅱ`、雪球 `BK0475=白酒概念`）、新浪 `new_*` 是四套互不兼容的命名空间。
