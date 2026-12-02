@@ -91,6 +91,58 @@ class TestSeatEventsWithReturns:
         [out] = seat_events_with_returns([event], bars)
         assert out.next_lianban is False
 
+    def test_returns_fall_back_to_close_when_adj_close_is_null(self) -> None:
+        """全库 adj_close 为 NULL 时仍要用 close 算出 T+1 / T+3。"""
+        days = [date(2026, 11, 2) + timedelta(days=i) for i in range(4)]
+        bars = _bars(days, ["10.00", "11.00", "12.10", "13.31"], adj=False)
+        [out] = seat_events_with_returns([_event(day=days[0])], bars)
+        assert out.ret1 == D("0.1000")
+        assert out.ret3 == D("0.3310")
+
+    def test_returns_use_adj_close_when_both_ends_have_it(self) -> None:
+        days = [date(2026, 11, 2) + timedelta(days=i) for i in range(4)]
+        bars = {
+            "000001": [
+                (days[0], D("10.00"), D("12.00")),
+                (days[1], D("11.00"), D("12.60")),
+                (days[2], D("12.10"), D("13.86")),
+                (days[3], D("13.31"), D("15.25")),
+            ]
+        }
+        [out] = seat_events_with_returns([_event(day=days[0])], bars)
+        # 复权口径 12.00 → 12.60 / 15.25，不是 close 的 10.00 → 11.00 / 13.31
+        assert out.ret1 == D("0.0500")
+        assert out.ret3 == D("0.2708")
+
+    def test_never_mixes_adj_close_with_raw_close(self) -> None:
+        """回填到一半（基准日有 adj、后续日没有）时两端统一回退 close。"""
+        days = [date(2026, 11, 2) + timedelta(days=i) for i in range(4)]
+        bars = {
+            "000001": [
+                (days[0], D("10.00"), D("9.00")),
+                (days[1], D("11.00"), None),
+                (days[2], D("12.10"), D("12.00")),
+                (days[3], D("13.31"), None),
+            ]
+        }
+        [out] = seat_events_with_returns([_event(day=days[0])], bars)
+        # ret1 用 close（10.00 → 11.00）；ret3 也回退 close（10.00 → 13.31），
+        # 不能出现 9.00 → 11.00 这种跨口径假收益
+        assert out.ret1 == D("0.1000")
+        assert out.ret3 == D("0.3310")
+
+    def test_returns_stay_none_without_usable_prices(self) -> None:
+        days = [date(2026, 11, 2) + timedelta(days=i) for i in range(4)]
+        bars = {"000001": [(day, None, None) for day in days]}
+        [out] = seat_events_with_returns([_event(day=days[0])], bars)
+        assert out.ret1 is None and out.ret3 is None
+
+    def test_zero_base_price_stays_none(self) -> None:
+        days = [date(2026, 11, 2) + timedelta(days=i) for i in range(2)]
+        bars = _bars(days, ["0.00", "11.00"], adj=False)
+        [out] = seat_events_with_returns([_event(day=days[0])], bars)
+        assert out.ret1 is None
+
 
 class TestSeatTags:
     @pytest.mark.parametrize(

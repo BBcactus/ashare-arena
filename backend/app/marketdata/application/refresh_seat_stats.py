@@ -105,6 +105,6 @@ class RefreshLhbSeatStats:
                 "profiles_written": profiles_written,
                 "dry_run": not write,
             },
-            evidence="lhb_seat + kline_daily（adj_close）",
+            evidence="lhb_seat + kline_daily（adj_close，缺失回退 close）",
             as_of=ingested_at,
         )
