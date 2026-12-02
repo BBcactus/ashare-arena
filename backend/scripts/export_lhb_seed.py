@@ -80,7 +80,7 @@ _EXPORT_SPECS: tuple[tuple[str, Any, tuple[str, ...], tuple[str, ...]], ...] = (
     ),
 )
 
-SEED_VERSION = 1
+SEED_VERSION = 2
 
 
 def _json_value(value: Any) -> Any:

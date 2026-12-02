@@ -37,14 +37,19 @@ _GRADE_B = 0.69
 #: 与旧表同量级）。低于 8 次上榜的席位没有统计意义，写进去只会把评级池摊薄。
 _MIN_ACTIVE_BUY = 8
 _TAG_PREMIUM = Decimal("0.016")
-_TAG_LIANBAN = Decimal("0.08")
+#: 高连板：旧版 8% 在 2026-12 的 184 行里命中 69 家（37%），p75 才 10.7%，已经不算「高」。
+#: 提到 12% 命中 42 家（23%，接近旧表 48/184=26%），p90=16.7% 才落在头部。
+_TAG_LIANBAN = Decimal("0.12")
 _TAG_SINGLE_STOCK = Decimal("0.5")
 
 # 别名画像：行为标签与旧画像表一致；其余人工标签刷新时保留。
 _BEHAVIOR_TAGS = frozenset({"大资金", "净卖出", "高胜率", "无近期交易"})
 _ALIAS_WIN1 = Decimal("0.53")
 _ALIAS_BIG_GROSS = Decimal(20000000000)
-_ALIAS_GRADE_CUTS = ((Decimal(70), "A"), (Decimal(60), "B"), (Decimal(50), "C"))
+#: 别名 score 的绝对切分。旧的 70/60/50 在当前 92 个有分画像里 A 段为空
+#: （最高 69.8），等于「A 级」不可达；改成 65/55/45 后 A6/B12/C25/D50，
+#: 与席位分级（S3/A16/B38）的头部比例同量级。
+_ALIAS_GRADE_CUTS = ((Decimal(65), "A"), (Decimal(55), "B"), (Decimal(45), "C"))
 _STYLE_TAGS = {
     "短线打板": ("打板", "短线"),
     "量化打板": ("量化", "打板"),
@@ -613,7 +618,8 @@ def alias_profile_tags(
     return tuple(tags)
 
 
-def _alias_grade(score: Decimal | None) -> str | None:
+def alias_grade(score: Decimal | None) -> str | None:
+    """别名画像的绝对分档（A/B/C/D）；无分（窗口内无成员统计）留 None。"""
     if score is None:
         return None
     for cut, grade in _ALIAS_GRADE_CUTS:
@@ -754,7 +760,7 @@ def alias_profiles(
                 **values,
                 activity_rank=ranks[index],
                 score=score,
-                grade=_alias_grade(score),
+                grade=alias_grade(score),
             )
         )
     return rows
