@@ -57,7 +57,6 @@ from app.trading.domain.mandate import (
     check_mandate,
     equity_snapshot,
 )
-from app.trading.domain.matching import check_price
 from app.trading.domain.models import (
     Account,
     AccountBinding,
@@ -69,6 +68,7 @@ from app.trading.domain.models import (
     money,
 )
 from app.trading.domain.ports import MarketReadPort, TradingRepository
+from app.trading.domain.price_band import check_price
 from app.trading.domain.rejections import scope_of
 
 #: 角色闸门拒单码（item 111 / S2）：角色没开交易，开仓被最外层拒。
@@ -406,11 +406,8 @@ async def place_order(
             code,
             side=side,
             price=price,
-            limit_up=quote.limit_up,
-            limit_down=quote.limit_down,
+            quote=quote,
             book=book,
-            last_price=quote.price,
-            prev_close=quote.prev_close,
         )
         if gaps:
             # 上市初期无涨跌幅：此时唯一的拦截来源是价格笼子，提示里不能说「跌停 None」
