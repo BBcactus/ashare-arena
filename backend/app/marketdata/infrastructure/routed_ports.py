@@ -76,6 +76,32 @@ class RoutedKlinePort:
         )
 
 
+class RoutedMinutePort:
+    """分钟 K 线：`MINUTE` 能力（东财 → 新浪；新浪只支持 1/5 分钟）。"""
+
+    def __init__(self, router: SourceRouter) -> None:
+        self._router = router
+
+    async def get_minute_bars(
+        self, code: str, *, klt: int = 5, count: int = 240
+    ) -> list[Any]:
+        return await self._router.call(
+            DataCapability.MINUTE, "get_minute_bars", code, klt=klt, count=count
+        )
+
+
+class RoutedOverseasPort:
+    """外盘指数日线：`OVERSEAS_KLINE` 能力（东财 → 腾讯，腾讯只覆盖美/港 5 指数）。"""
+
+    def __init__(self, router: SourceRouter) -> None:
+        self._router = router
+
+    async def get_overseas_kline(self, secid: str, *, count: int = 520) -> list[Any]:
+        return await self._router.call(
+            DataCapability.OVERSEAS_KLINE, "get_overseas_kline", secid, count=count
+        )
+
+
 class RoutedSnapshotPort:
     """快照：池子 / 龙虎榜 / 板块资金流 / 成分股按能力路由。"""
 
@@ -227,7 +253,9 @@ __all__ = [
     "RoutedAuctionPort",
     "RoutedDailySnapshotPort",
     "RoutedKlinePort",
+    "RoutedMinutePort",
     "RoutedNewsSource",
+    "RoutedOverseasPort",
     "RoutedQuotePort",
     "RoutedSectorFlowPort",
     "RoutedSnapshotPort",

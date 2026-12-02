@@ -116,7 +116,9 @@ from app.marketdata.infrastructure.routed_ports import (
     RoutedDailySnapshotPort,
     RoutedIndexQuotePort,
     RoutedKlinePort,
+    RoutedMinutePort,
     RoutedNewsSource,
+    RoutedOverseasPort,
     RoutedQuotePort,
     RoutedSectorFlowPort,
     RoutedSnapshotPort,
@@ -248,6 +250,9 @@ class MarketDataContainer:
         self.source_kline_port: Any = None
         self.source_snapshot_port: Any = None
         self.source_sector_flow_port: Any = None
+        # 批量分钟/外盘：批量同步专用，读接口仍走 primary/kline_port（见 start()）。
+        self.source_minute_port: Any = None
+        self.source_overseas_port: Any = None
 
     def _source(
         self, name: str, plugins: str, *, capability: DataCapability | None = None
@@ -549,12 +554,18 @@ class MarketDataContainer:
             self.source_quote_port = RoutedQuotePort(self.source_router)
             self.source_kline_port = RoutedKlinePort(self.source_router)
             self.source_sector_flow_port = RoutedSectorFlowPort(self.source_router)
+            self.source_minute_port = RoutedMinutePort(self.source_router)
+            self.source_overseas_port = RoutedOverseasPort(self.source_router)
         else:
             # legacy 固定顺序降级（P3 provenance 在仓储写入口统一 resolve）。
             self.source_snapshot_port = self.primary
             self.source_quote_port = _fold_quote(quote_ports)
             self.source_kline_port = LegacyKlineFailover(*kline_ports)
             self.source_sector_flow_port = SourceTaggedPort("sina", self.sina)
+            # 批量分钟/外盘在 legacy 仍是主源直连，与 P5.5 之前逐字节一致；
+            # 记源代理由 `run_sync._batch_port` 统一套（同 seal 的处理）。
+            self.source_minute_port = self.primary
+            self.source_overseas_port = self.primary
 
         # 日历从沪深 300 指数日线倒推交易日：必须接 `source_kline_port` 而不是裸
         # `self.primary`。东财指数日线被封时，routed 模式会切 KLINE_INDEX 的备源、

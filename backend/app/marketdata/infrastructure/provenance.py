@@ -15,14 +15,23 @@ from __future__ import annotations
 
 import functools
 import inspect
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
 from app.core.config import settings
-from app.marketdata.domain.source_health import current_source, note_source, source_scope
+from app.marketdata.domain.source_health import (
+    current_source,
+    failure_kind,
+    note_source,
+    source_scope,
+)
+from app.shared.kernel.data_capability import DataCapability
+from app.shared.kernel.errors import DataUnavailable
 
 __all__ = [
+    "HealthTaggedPort",
     "current_source",
     "last_source",
     "note_source",
@@ -82,3 +91,59 @@ class SourceTaggedPort:
 
     def __repr__(self) -> str:
         return f"SourceTaggedPort({self._name!r}, {self._port!r})"
+
+
+class HealthTaggedPort:
+    """直连端口 + 源健康记账（P5.5）：给「无等价备源」的批量任务用。
+
+    这些任务必须继续直连东财，但失败要能被交互路径的路由器看到，否则东财刚被
+    封过、路由器还在往它身上试。与 `SourceTaggedPort` 的区别只有一条：成功/失败
+    都写 `InMemorySourceHealthStore`。
+
+    **不要在这里 flush**：健康存储是内存权威 + 每 `SOURCE_HEALTH_FLUSH_SECONDS`
+    （15s）批量落库；逐请求 flush 会把 3 秒轮询放大成写热点（设计稿 §7 风险 5）。
+    """
+
+    def __init__(
+        self,
+        name: str,
+        port: Any,
+        capability: DataCapability,
+        health: Any,
+        *,
+        clock: Any = None,
+    ) -> None:
+        self._name = name
+        self._port = port
+        self._capability = capability
+        self._health = health
+        self._clock = clock or time.monotonic
+
+    def __getattr__(self, item: str) -> Any:
+        attr = getattr(self._port, item)
+        if not inspect.iscoroutinefunction(attr):
+            return attr
+
+        @functools.wraps(attr)
+        async def _call(*args: Any, **kwargs: Any) -> Any:
+            started = self._clock()
+            try:
+                result = await attr(*args, **kwargs)
+            except DataUnavailable as exc:
+                # 与路由器同口径：只有「源不可用」记失败；参数错误/不适用不算源的问题。
+                self._health.record_failure(
+                    self._name, self._capability, failure_kind(exc)
+                )
+                raise
+            self._health.record_success(
+                self._name,
+                self._capability,
+                int((self._clock() - started) * 1000),
+            )
+            note_source(self._name)
+            return result
+
+        return _call
+
+    def __repr__(self) -> str:
+        return f"HealthTaggedPort({self._name!r}, {self._capability.value!r}, {self._port!r})"

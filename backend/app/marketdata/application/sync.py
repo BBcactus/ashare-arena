@@ -83,7 +83,7 @@ class SyncPools:
         await self._repo.commit()
         return ok(
             {"trade_date": target.isoformat(), "written": written, "gaps": gaps},
-            evidence=f"东财 push2ex getTopic{{ZT,ZB,DT}}Pool；source={current_source() or 'eastmoney'}",
+            evidence=f"三池快照（涨停/炸板/跌停）；source={current_source() or 'unknown'}",
             as_of=ingested_at,
         )
 
@@ -122,7 +122,7 @@ class SyncSprintPool:
         await self._repo.commit()
         return ok(
             {"trade_date": target.isoformat(), "written": written},
-            evidence=f"东财 push2ex getTopicQSPool；source={current_source() or 'eastmoney'}",
+            evidence=f"强势股池快照；source={current_source() or 'unknown'}",
             as_of=ingested_at,
         )
 
@@ -154,7 +154,7 @@ class SyncSectorDaily:
         await self._repo.commit()
         return ok(
             {"trade_date": target.isoformat(), "written": written, "gaps": gaps},
-            evidence=f"东财 push2 clist/get 板块资金流；source={current_source() or 'eastmoney'}",
+            evidence=f"板块资金流；source={current_source() or 'unknown'}",
             as_of=ingested_at,
         )
 
