@@ -946,10 +946,12 @@ class SqlSyncRepository:
 
     async def kline_presence_on(
         self, trade_date: date
-    ) -> dict[str, tuple[int, Decimal | None, Decimal]]:
-        """某交易日已落库的代码 → `(volume, amount, close)`。
+    ) -> dict[str, tuple[int, Decimal | None, Decimal, str | None]]:
+        """某交易日已落库的代码 → `(volume, amount, close, source)`。
 
         当日快照落库前用：只补「没有行」或「行是 0 值占位」的票，已有正常行不重写。
+        `source` 用来区分「腾讯日线本来就不返回 amount」与「东财行缺 amount 的坏占位」
+        ——前者不算坏行，不能被快照反复重写（P5.1）。
         """
         result = await self._session.execute(
             select(
@@ -957,11 +959,12 @@ class SqlSyncRepository:
                 KlineDaily.volume,
                 KlineDaily.amount,
                 KlineDaily.close,
+                KlineDaily.source,
             ).where(KlineDaily.trade_date == trade_date)
         )
         return {
-            code: (volume, amount, close)
-            for code, volume, amount, close in result.all()
+            code: (volume, amount, close, source)
+            for code, volume, amount, close, source in result.all()
         }
 
     async def active_security_codes(self) -> list[str]:
