@@ -91,6 +91,22 @@ code_anchor: []
 | 18 | **没有会话号的 run 在后台上下文页不可见** | 缺口（item 243 后续，PR #73 的 review 指出）：`context_session_id IS NULL` 的行（老 listener、**CLI 新开会话的首轮快照**——快照在 spawn 前上报，那时还没有会话号、按设计不回填、会话无关运行）默认不进会话列表，`__ungrouped__` 详情也已 404。这些行不是历史垃圾，但后台没有入口：只能 `GET /api/v1/admin/runs/{run_id}/context` 按 run 查，Prompt 审计 tab 虽然列着 `run_id` 却没有「看上下文」的链接 | 未排期：候选①Prompt 审计 tab 每轮加「看上下文」入口（接口已有，只缺 UI，最省事）；②会话列表把 NULL 行按 run 逐条展示（聚合桶的替代，要定分页口径）；③CLI 传输在拿到会话号后异步回填（要动「审计先于执行」的时序，风险最大） |
 **其它已识别（未排期）**：后台 `/admin/{datasources,events,tasks,admins}` 仍占位（`config` 配置中心、`agents` 只读、`audit` 只读检索已做）；`analysis` 已落龙头候选池（切片 1，见 `changelog.md`），尚缺盘后定时打分与前端候选池页；`strategy` 已落 Role/Playbook 两张表 + 6 个 MCP 工具（切片 2，见 `changelog.md`），尚缺挂到 agent 的接线、风控按 `allowed_playbooks` 拒单、前端选择页与 Plan 状态机；**角色与打法都已改为用户私有 + private/public 可见性**（`role.user_id`/`role.visibility` 见迁移 `20261123_role_owner`，`playbook.user_id`/`playbook.visibility` 见 `20261124_playbook_owner`）：同一用户名下所有 agent 共用，他人 public 只读，`shared` 保留为与 `visibility` 同步的兼容列。
 
+## 三·五、执行链待实现（设计已出，未排期）
+
+> 设计：[`design/execution-chain.md`](design/execution-chain.md)；现状：[`design/execution-chain-research.md`](design/execution-chain-research.md)。按「保命优先」排序，每片在 design 里有改动点/依赖/验收/风险四要素。
+
+| 序 | 能力 | 现状 | 设计锚点 | 依赖 | 状态 |
+|---|---|---|---|---|---|
+| 1 | **原生止损/止盈 OCO** | 只有 `risk.stop_loss/take_profit` 提醒链；无服务端保护单 | design §5 | 无（PR-3） | 待实现（P0） |
+| 2 | 条件单（价格/涨幅/封单/时刻 → 四种动作） | `order_place` 无 trigger 参数 | design §6 | S1 触发引擎 | 待实现（P1） |
+| 3 | 改单 replace / 批量撤 cancel_all | 只有单笔 `order_cancel` | design §7 | 无；S1 后需处理保护 re-parent | 待实现（P1） |
+| 4 | 委托状态机补全 + `order_triggered` 事件 | 五态已存在；触发无事件 | design §8 | S1 | 待实现（P1） |
+| 5 | 拒因结构化回显 | 拒码只在 message/detail，MCP 丢 detail | design §9 | 无；`price_band` 可先落 | 待实现（P2） |
+| 6 | breakers 完整枚举 + 解除路径 | 只有 kill_switch/daily_loss/anomaly_pause；`freeze_all` 是文档漂移 | design §10 | S1、S7 | 待实现（P2） |
+| 7 | 自成交保护 | 代码零实现 | design §11 | S6 熔断枚举 | 待实现（P2） |
+
+**建议排期**：保命最小集 PR-1/2/3/4 ≈ 7–8 人日；全量 9 片 ≈ 16–20 人日（design §13）。
+
 ## 四、尚未梳理（❌ 文档缺口）
 
 （暂无 —— A~M 已全部梳理完成）

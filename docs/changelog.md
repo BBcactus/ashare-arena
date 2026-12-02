@@ -24,6 +24,15 @@ code_anchor: []
 - `prompt_golden.json` 按 `test_agent_prompt_audit.CASES` 重生成：三个 trading case 的 `full` 多出 `depth_get/speed_get/sector_speed_get` 三行，**`resume` 与两个非交易 case 逐字节未变**（工具段只进 full）。
 - 剩余风险：① `depth_get` 是实时上游，腾讯不可达时只有 `gap`，没有库内盘口兜底（`quote_book` 仅部分落库，未接）；② 个股涨速依赖东财 1 分钟实时线，**历史日不能算**，且重启/断连后没有历史窗口；③ 板块涨速受 `sector_flow_tick` 120s 采样限制，请求 30–119s 会落到同一拍（`window_seconds` 如实回显，但分辨率骗不了）；④ 三者都不落库，不产生审计与事件，回看只能靠 agent 自己记笔记；⑤ auction 仍依赖 09:25 那一次采集，错过就整天无数据（失败可见性由同日上一条 changelog 覆盖）。
 
+### ✅ 已落地：执行链现状调研 + 设计（原生止损 / 条件单 / 改单 / 状态机 / 自成交）（2026-12-02）
+
+- 现场：agent 实测反馈 `order_place` 只有 `(code, side, price, qty, reason, confirmed, account_id, idempotency_key)`，没有条件单；止损止盈只是 `system` 的 `risk.stop_loss/take_profit` 提醒链，agent 不醒就没人砍仓；只有单笔 `order_cancel`；委托无 `rejected` 状态、拒码散在 message；breakers 只有 `daily_loss/anomaly_pause/kill_switch`；自成交零实现。本片只做调研 + 设计，**未改任何业务代码**。
+- 调研：新增 `docs/design/execution-chain-research.md`，按 `orders.py → matching.py → events.py → risk/breaker/pulse → MCP → docs` 逐段取证，给出执行链现状图、逐项代码锚点、7 条断点、7 条不能动的边界（拒单不入队、成交价=盘口价、T+1、缺数据不填 0、事件同事务等），并记录 `backend/CLAUDE.md` 的 `freeze_all/deleverage/flatten` 属文档承诺未实现。
+- 设计：新增 `docs/design/execution-chain.md`，按保命优先排 7 片——S1 原生 OCO、S2 条件单、S3 replace/cancel_all、S4 `order_triggered` 事件、S5 结构化拒因、S6 breakers 枚举/解除、S7 自成交；每片含改动点（文件/模块）、依赖、验收（单元/集成/门禁）、风险。核心决定：触发引擎挂在 `OrderMatcher._run_once` 开头、触发后只调 `place_order`；保护单不写 `position.frozen_qty`，用 `oms_order_trigger.reserved_qty` 逻辑预留；OCO 跨日、按剩余持仓重算；止损默认 `far_limit`，卖价必须用 `effective_band()`（创业板笼子下沿不是跌停价）；只新增 `trading.order_triggered` 一个事件，熔断复用 `risk_breaker` + `risk.anomaly_pause`；kill_switch/撤单/时段/发布窗口的单列。
+- 验证：`python scripts/check_docs.py` → **0 error 0 warning**（含新文档 frontmatter、code_anchor 存在性、README 链接）。本片无迁移、无 pytest 变更；设计文档中的测试命令是给实现片的验收清单，未执行。
+- 文档：`docs/README.md` 任务路由 + 交易段 + Agent 段登记两篇；`docs/roadmap.md` 增「三·五 执行链待实现」表；`docs/glossary.md` 增「设计拟引入（状态 draft）」术语节（保护单/触发单/条件单/改单/批量撤单/自成交/保护预留/有效价格区间）。
+- 剩余风险：①设计中的新表/字段/事件/工具/路由均为拟新增，落地时必须同步 data-model/event-catalog/mcp-tools/api-reference，未同步会被 `check_docs.py` 拦；②创业板笼子、封单量口径、触发时点未做历史回放，需 PR-3 用 `quote_book` 快照验证；③多 worker 下触发认领未压测，当前按单 worker 设计；④`freeze_all` 作用域、条件单能否买、OCO 是否自动扩展保护等 10 个决策待 owner 拍板（design §15）；⑤保护失败/自成交的站内信通道未定，当前走事件订阅。
+
 ### ✅ 已落地：竞价采集失败可见性（task_run error + gap 落表 + 事件）（2026-12-02）
 
 - 现场：137 上 09:25 竞价采集因东财被封失败，`task_run` 仍记 `ok`、`market_data_gap` 无行、无事件，agent 直到人肉核对才发现当天缺竞价。
