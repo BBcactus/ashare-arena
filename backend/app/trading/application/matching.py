@@ -38,6 +38,12 @@ from app.shared.kernel.time import (
 )
 from app.shared.kernel.trading_rules import Side
 from app.trading.application.events import order_event
+from app.trading.application.protection import (
+    on_buy_fill,
+    on_child_fill,
+    reconcile_position,
+)
+from app.trading.application.trigger_engine import TriggerEngine
 from app.trading.domain.fill_probability import estimate_fill_probability
 from app.trading.domain.matching import (
     MatchPlan,
@@ -107,8 +113,10 @@ class OrderMatcher:
         interval_seconds: float | None = None,
         history: TaskRunWriterPort | None = None,
         task_enabled: bool = True,
+        trigger_engine: TriggerEngine | None = None,
     ) -> None:
         self._repo_scope = repo_scope
+        self._trigger_engine = trigger_engine
         self._market = market
         self._settings = settings
         self._calendar = calendar
@@ -140,7 +148,10 @@ class OrderMatcher:
         }
 
     def health(self) -> dict:
-        return dict(self._health)
+        payload = dict(self._health)
+        if self._trigger_engine is not None:
+            payload["triggers"] = self._trigger_engine.health()
+        return payload
 
     async def trigger(self) -> dict:
         """后台「立即执行」：与定时轮走同一条 run_once（同样落 task_run），在跑则 Conflict。"""
@@ -281,6 +292,12 @@ class OrderMatcher:
             return summary
 
         await self._roll_t1(now)
+
+        # 触发引擎先跑：保护卖单在下一轮就能被撮合，不会等到下一个 3 秒周期。
+        if self._trigger_engine is not None:
+            trigger_summary = await self._trigger_engine.run_once(now)
+            summary.triggers = trigger_summary.as_dict()
+            summary.gaps.extend(f"trigger:{gap}" for gap in trigger_summary.gaps)
 
         async with self._repo_scope() as repo:
             orders = await repo.list_open_orders(limit=self._settings.matcher_batch_size)
@@ -615,6 +632,25 @@ class OrderMatcher:
         await repo.save_account(account)
         await repo.save_position(position)
         await repo.save_order(order)
+
+        # ---- 保护联动（§5.7：必须与结算同一事务，只改 oms_order_trigger） ----
+        if order.filled_qty > 0 and self._settings.protection_enabled:
+            if is_buy:
+                # 买单成交/部分成交 → 保护腿 armed，预留 = min(qty, 已成交量)
+                await on_buy_fill(repo, order, position, now=now)
+            else:
+                child = (
+                    await repo.get_trigger_by_child_order(order.id)
+                    if order.id is not None
+                    else None
+                )
+                if child is not None:
+                    await on_child_fill(repo, child, order, now=now)
+                # 无论谁卖的，组预留都不得超过剩余持仓
+                await reconcile_position(
+                    repo, order.account_id, order.code, position, now=now
+                )
+
         # 成交事实回灌事件中枢（与成交同事务：不会出现「有成交没事件」）
         event = order_event(order, as_of=now, trade=last_trade)
         if event is not None:

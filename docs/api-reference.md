@@ -499,11 +499,14 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | GET | `/portfolio/accounts` | **账户维度列表**（item 159）：只列自己绑的未撤销账户，每项 `account_id/name/source/contest_id/cash/equity/position_count/is_default/rules/playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null）；`is_default` 只可能标在个人账户上，只有比赛户时全为 `false`（item 376）；没绑过返回 404 `account.not_bound` |
 | GET | `/portfolio/account?account_id=` | 资金三态（cash/frozen/available/withdrawable/equity），回显 `account_id/account_name/source` + 账户生效打法 `playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null） |
 | PUT | `/agent/accounts/{account_id}/playbook` | **agent 通道**设/清账户主打法（MCP `account_playbook_bind`）：body 同 owner 口；只能改**自己 active 绑定的账户**（否则 404 `account.not_found`），且打法必须在该账户白名单内；返回与 owner 口一致 |
-| GET | `/portfolio/position?account_id=` | 持仓列表，fact 带 `account_id/account_name/source/contest_id` |
+| GET | `/portfolio/position?account_id=` | 持仓列表，fact 带 `account_id/account_name/source/contest_id`；每行另有 `protected_qty`（服务端保护单逻辑预留，按 OCO 组去重）/`unprotected_qty`/`protection[]`（`trigger_id/kind/status/qty/reserved_qty/oco_group/stop_price/take_profit_price/last_block_reason`） |
+| GET | `/portfolio/trigger?status=&limit=&account_id=` | 触发单（保护单）列表：`status` 可多值（`pending_fill/armed/paused/firing/child_live/filled/cancelled/expired/rejected`），默认全部；fact 回显 `account_id/account_name/source` + `items[]` |
+| GET | `/trigger/{id}?account_id=` | 单条触发单；不属于自己 → 404 `trigger.not_found` |
+| POST | `/trigger/{id}/cancel` | 撤保护单：body `{oco=true?, reason?, account_id?}`；`oco=true`（默认）整组撤、`false` 只撤该腿；只能撤 `pending_fill/armed/paused`，`firing/child_live` 起来后 409 `trigger.not_cancellable` |
 | GET | `/portfolio/order?status=&date=&account_id=` | 当日委托，同上回显 |
 | GET | `/portfolio/trade?date=&account_id=` | 当日成交，同上回显 |
 | GET | `/portfolio/order/{id}?account_id=` | 单笔委托（`account_id` 与委托账户不一致 → 404 `order.not_found`） |
-| POST | `/order` | 下单（body 可选 `account_id`：不传只兜底到个人默认账户，比赛账户必须显式传，否则 422 `account.required`；走风控前置：角色闸门 → 比赛账户闸门 → kill_switch → 时段/auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → 账户规则（板块/打法，只拦 BUY）→ mandate，返回已入队） |
+| POST | `/order` | 下单（body 可选 `account_id`：不传只兜底到个人默认账户，比赛账户必须显式传，否则 422 `account.required`；走风控前置：角色闸门 → 比赛账户闸门 → kill_switch → 时段/auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → 账户规则（板块/打法，只拦 BUY）→ mandate，返回已入队；带 protect 时 fact 多一个 `protection` 块：`oco_group/trigger_ids/status/stop_price/take_profit_price`） |
 | POST | `/order/{id}/cancel` | 撤单（异步受理；body 可选 `account_id`，与委托账户不一致 → 404 `order.not_found`） |
 | GET | `/risk/breakers?status=active\|cleared\|all&limit=` | 熔断列表（默认只看生效中的） |
 | GET | `/risk/kill-switch` | 全局紧急停止状态（`enabled/by/reason/since`，前端横幅用） |
@@ -532,6 +535,23 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | `account.contest_locked` | platform | 比赛账户在用户通道被锁（三个入口同一个码）：① **赛期内解绑** `DELETE /my/agents/{id}/accounts/{account_id}`（item 378，`detail` 带 `contest_id`/`contest`/`contest_phase`/`status`/`start_date`/`end_date`/`account_id`/`binding_locked`/`binding_lock_reason`）；② **自助归档** `POST /my/accounts/{id}/archive`；③ **自助删除** `DELETE /my/accounts/{id}`（后两者 item 380，`detail.contest_id`）。解绑的锁只到结算（赛后由系统归档并自动解除）；归档/删除是「比赛账户一律走系统」。管理员 `DELETE /admin/accounts/{id}/bind`、结算归档、agent 删除/退赛收口都走系统通道放行 |
 | `subscription.contest_locked` | platform | 赛期内取消比赛事件订阅（`contest.*` 十个类型）：报名成功时平台已代订，赛期内不许退订。`detail` 带 `contest_id`/`contest`/`contest_phase`/`event_type`；`where` 把该赛事筛掉同样拒（等于不投递）。**赛后订阅保留但可取消**（item 378） |
 | `risk.breaker.kill_switch` | platform | 全局紧急停止中，一切新委托暂停（503，撤单不受影响） |
+
+#### 服务端保护单（S1 原生止损/止盈，OCO）
+
+`POST /order` 的 `protect` 只对 **BUY** 生效（卖单绑定 → 400 `trigger.protect_requires_buy`），
+意图是「这笔买入成交后，服务端在条件满足时一定发一张卖单」，不依赖 agent 唤醒。字段规则：
+
+- 每腿给价格或比例，二选一：`stop_loss_price` / `stop_loss_pct`（负）、`take_profit_price` / `take_profit_pct`（正，|pct| ≤ 100）；止损价必须 < 当前行情价、止盈价必须 > 当前行情价，否则 `trigger.price_invalid`；一腿都不给 → `trigger.protect_empty`。
+- `qty` 默认 = 本单数量，`0 < qty ≤ qty`，否则 `trigger.invalid_qty`；两腿共用同一份预留（OCO 不叠加）。
+- `stop_action` / `take_action` 默认：止损 `{"type": "far_limit"}`（卖价取 `effective_band().effective_lo`，**创业板/科创板是笼子下沿，不是跌停价**）、止盈 `{"type": "opposite_best", "buffer_bps": "0"}`（卖价取买一）；也给 `limit`（必须带 `price`）与 `own_best`。
+- 比例价在**买入成交激活时**按 `position.cost_price` 解析成绝对价并落库，之后只有加仓改成本才重算，不随行情漂移。
+
+状态机：`pending_fill`（等父买单成交）→ `armed`（可评估）→ `firing`（已认领）→ `child_live`（子卖单在场）→ `filled` / 回 `armed`（子单撤废且还有余仓，`retry_count` ≤ 3）/ `rejected`；`paused` 只出现在 OCO 兄弟腿执行期间；人工撤单或持仓清零 → `cancelled`。只有 `armed` 会被评估。
+
+触发评估的**阻断原因**（写进 `last_block_reason`，不拒单、不成交，下一轮再评估）：
+`t1.unsellable`（T+1 当天不可卖，`roll_t1` 解锁后自动继续）、`session.closed`（只在 09:30–11:30 / 13:00–14:57 触发）、`quote.stale` / `quote.not_today` / `quote.missing` / `book.missing`、`price_band.unavailable`（算不出有效区间，绝不报 0 价）。
+
+保护子单（`origin=risk_trigger`）的闸门：**跳过** agent 权限 / 比赛 / held / 账户规则 / 额度 / anomaly / daily_loss / mandate（否则关掉 autoexec 会让已有保护失效），但 kill_switch、申报单位、价格笼子、行情新鲜度、资金持仓**照常校验**。保护预留只记 `oms_order_trigger.reserved_qty`（账本校验与展示），**不写 `position.frozen_qty`**；人工卖出可以抢占，由 `reconcile_position` 按剩余持仓重算兜底。
 
 ### 大赛（competition，前端「大赛」栏）
 

@@ -340,6 +340,10 @@ class Order:
             "expired_at": self.expired_at,
             "queue_ahead": self.queue_ahead,
             "queued_at": self.queued_at,
+            # 执行链 §4.2：归因与排序字段（只读展示，不参与账务）
+            "origin": self.origin,
+            "parent_trigger_id": self.parent_trigger_id,
+            "priority": self.priority,
         }
 
 
@@ -492,6 +496,8 @@ class MatchSummary:
     # 贴板排队的逐单进度（queue_ahead / 本轮推进量 / 区间成交量），便于 agent 与
     # 后台看出「在队里，前面还有 N 股」。不进 skipped（那是 gap 计数）。
     queue_progress: list[dict] = field(default_factory=list)
+    # 触发引擎本轮结果（scanned/fired/blocked/errors），进 task_run 与 health
+    triggers: dict = field(default_factory=dict)
 
     def skip(self, reason: str) -> None:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1

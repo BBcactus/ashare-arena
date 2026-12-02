@@ -130,6 +130,10 @@ class Settings(BaseSettings):
     matcher_batch_size: int = 50
     matcher_book_max_age_seconds: float = 10.0  # 盘口年龄闸门（真实规则）
     matcher_force_session: bool = False  # dev 演示：非交易时段也撮合，盘前盘后跑
+    # 服务端原生止损/止盈（OCO，执行链 S1）。关掉 = 触发引擎与保护联动完全 no-op，
+    # 撮合/下单行为与接入前逐字节一致（§1.3 原则 5）。默认开：protect 是 opt-in，
+    # 空表时引擎只是多一次空扫描。
+    protection_enabled: bool = True
     # 贴板排队（item 209）：涨停/跌停贴板时按队列推进，而不是一律不成交。
     # 关掉 = 旧口径（贴板只记 book.limit_up / book.limit_down，不成交）。
     match_queue_enabled: bool = True
