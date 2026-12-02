@@ -227,6 +227,9 @@ async def test_default_wiring_matches_previous_types() -> None:
             TencentAdapter,
             SinaKlineAdapter,
         ]
+        # P5.2：日历接的是回退链，不是裸主源（东财指数日线被封时日历仍可用）
+        assert container.calendar is not None
+        assert container.calendar._kline is container.source_kline_port
         # 资讯：顺序即归并优先级
         assert [type(source) for source in container.news_sources] == [
             ClsNewsAdapter,
@@ -318,6 +321,9 @@ async def test_routed_mode_swaps_in_capability_routers() -> None:
         assert container.source_router is not None
         assert isinstance(container.source_quote_port, RoutedQuotePort)
         assert isinstance(container.source_kline_port, RoutedKlinePort)
+        # P5.2：routed 模式日历接 RoutedKlinePort，KLINE_INDEX 挂掉自动切备源
+        assert container.calendar is not None
+        assert container.calendar._kline is container.source_kline_port
         assert isinstance(container.source_snapshot_port, RoutedSnapshotPort)
         assert isinstance(container.source_sector_flow_port, RoutedSectorFlowPort)
         assert isinstance(container.auction_source, RoutedAuctionPort)

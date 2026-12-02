@@ -15,8 +15,10 @@ from app.agent.application.watch_evaluator import EvaluateWatches
 from app.marketdata.application.collect_snapshot import CollectQuoteSnapshot
 from app.marketdata.domain.trading_days import HOLIDAYS, is_trading_day
 from app.marketdata.infrastructure.eastmoney import EastmoneyCalendarAdapter
+from app.marketdata.infrastructure.legacy_failover import LegacyKlineFailover
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.calendar import TradingCalendar
+from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.time import CN_TZ
 from app.system.application.pulse import PulseEngine
 
@@ -129,6 +131,28 @@ def _adapter(
         kline, cache=cache, clock=lambda: state["now"]
     )
     return adapter, kline
+
+
+class FailingKlinePort:
+    """模拟主源指数日线被封：任何调用都抛 `DataUnavailable`。"""
+
+    async def get_index_kline(
+        self, symbol: str, **kwargs: object
+    ) -> list[SimpleNamespace]:
+        raise DataUnavailable("主源指数日线不可用")
+
+
+async def test_calendar_survives_primary_index_kline_outage():
+    """P5.2：东财指数日线挂掉时，日历走回退链仍能构建交易日集合。"""
+    days = [date(2026, 11, 19), date(2026, 11, 20)]
+    failover = LegacyKlineFailover(FailingKlinePort(), FakeKlinePort(days))
+    adapter = EastmoneyCalendarAdapter(failover, cache=TTLCache())
+
+    calendar = await adapter.get_calendar()
+
+    assert calendar.days == tuple(days)
+    assert calendar.is_trading_day(date(2026, 11, 20), today=date(2026, 11, 23))
+    assert not calendar.is_trading_day(date(2026, 11, 21), today=date(2026, 11, 23))
 
 
 async def test_calendar_cache_expires_across_open():

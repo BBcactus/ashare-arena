@@ -481,8 +481,6 @@ class MarketDataContainer:
             else None
         )
 
-        self.calendar = EastmoneyCalendarAdapter(self.primary, cache=self.cache)
-
         # 板块资金流备源 / 指数 K 线备源
         self.sina = self._source("sina", plugins)
         self.sina_kline = self._source(
@@ -557,6 +555,15 @@ class MarketDataContainer:
             self.source_quote_port = _fold_quote(quote_ports)
             self.source_kline_port = LegacyKlineFailover(*kline_ports)
             self.source_sector_flow_port = SourceTaggedPort("sina", self.sina)
+
+        # 日历从沪深 300 指数日线倒推交易日：必须接 `source_kline_port` 而不是裸
+        # `self.primary`。东财指数日线被封时，routed 模式会切 KLINE_INDEX 的备源、
+        # legacy 模式按 `marketdata_fallback_sources` 顺序降级；挂 primary 则整链失败，
+        # 把「日历不可用」放大成当日快照与多个依赖日历的任务一起退化。
+        # `EastmoneyCalendarAdapter` 是历史命名，构造参数就是 `KlinePort`（改名另议）。
+        self.calendar = EastmoneyCalendarAdapter(
+            self.source_kline_port, cache=self.cache
+        )
 
         # 盘后读库：池子/龙虎榜/板块在数据定格后直接读 PG，减少上游调用；K 线同理。
         # 只给「读接口」用，不要交给 Sync*（见上）。
