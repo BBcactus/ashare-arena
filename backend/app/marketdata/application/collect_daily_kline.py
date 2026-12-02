@@ -11,7 +11,10 @@
   WHERE kline_daily.amount IS NULL`（P5.4）——混源时腾讯行的 `amount` 恒为 NULL，
   东财恢复后再回补同一段只补成交额，不覆盖 OHLC 等已有列；仅当日快照允许修复
   已知的 0 值占位行（`repair_zero=True`）；腾讯行 `amount IS NULL` 是正常形态，
-  不算坏占位（P5.1）；
+  不算坏占位（P5.1）。**存量 amount 空洞也走同一条默认 upsert**：当日快照里
+  「行正常、只缺 amount」的票单独成批（`_amount_gap`），只补 amount；历史存量
+  用 `scripts/backfill_kline_amount.py` 显式回补，触发条件与幂等见
+  `docs/data-model.md`；
 - **provenance 按行**：写入缓冲按 `source` 分组，一批只含同一个源的行。逐只回补在
   路由切换后会跨源，不能再用「最后一颗票的源」标整批（P5.1）；
 - **不写未收盘的当日 K 线**：盘中断点续跑时当根 bar 只是半截，写进去就永久错了；
@@ -36,6 +39,7 @@ from collections.abc import Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from app.marketdata.domain.source_health import current_source
@@ -54,6 +58,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 RepoScope = Callable[[], AbstractAsyncContextManager[object]]
+
+#: `SyncRepository.kline_presence_on` 的返回值：volume / amount / close / source
+PresenceRow = tuple[int, Decimal | None, Decimal, str | None]
 
 #: 每攒够这么多行落一次库，中断时已落库的部分不会丢
 BATCH_ROWS = 2000
@@ -103,7 +110,7 @@ class DailyKlineCollectResult:
 
 
 def _zero_placeholder(
-    state: tuple[int, object, object, str | None] | None,
+    state: PresenceRow | None,
 ) -> bool:
     """库里这一行是不是「缺数据当 0」的坏占位（没有行也算要补）。
 
@@ -119,6 +126,28 @@ def _zero_placeholder(
     if amount is None:
         return source != "tencent"
     return amount == 0
+
+
+def _amount_gap(
+    state: PresenceRow | None,
+    bar: DailyBar,
+) -> bool:
+    """存量行只缺成交额：行本身 OHLC 正常，只是当时那个源没给 amount。
+
+    与 `_zero_placeholder` 的分工：坏占位（没有行 / volume=0 / close=0 / 东财缺
+    amount）走整行修复；这里只处理「行是正常的、amount 是 NULL」的混源存量，
+    典型是混源回补时先写进来的腾讯行（腾讯日线本来就不返回成交额）。快照条目
+    必须带得到 `amount`，否则没有可补的值。
+    """
+    if state is None or bar.amount is None:
+        return False
+    volume, amount, close, _source = state
+    return (
+        amount is None
+        and volume > 0
+        and close > 0
+        and not _zero_placeholder(state)
+    )
 
 
 class CollectDailyKline:
@@ -213,38 +242,64 @@ class CollectDailyKline:
                         presence = await repo.kline_presence_on(end)  # type: ignore[attr-defined]
                         # 传了 codes 就只写这个范围（脚本/修复用的定向回补不该顺手写全市场）
                         scope = set(universe) if codes is not None else None
-                        candidates = [
+                        in_scope = [
                             bar
                             for bar in snapshot.bars
-                            if (scope is None or bar.code in scope)
-                            and _zero_placeholder(presence.get(bar.code))
+                            if scope is None or bar.code in scope
+                        ]
+                        # ① 坏占位（没有行 / 0 值）：整行修复；
+                        # ② 存量混源行只缺 amount（OHLC 正常，腾讯行 amount 恒 NULL）：
+                        #    走默认 upsert 只补 amount，不碰 OHLC/volume/source。
+                        repair = [
+                            bar
+                            for bar in in_scope
+                            if _zero_placeholder(presence.get(bar.code))
+                        ]
+                        fill_amount = [
+                            bar
+                            for bar in in_scope
+                            if _amount_gap(presence.get(bar.code), bar)
                         ]
                         # 单位守卫：量级不对的 bar 不写（写进去就是 100 倍的错），改报 gap
-                        need = [
-                            bar
-                            for bar in candidates
-                            if not is_volume_unit_suspect(bar.volume, bar.close, bar.amount)
-                        ]
                         suspect.extend(
                             bar
-                            for bar in candidates
+                            for bar in (*repair, *fill_amount)
                             if is_volume_unit_suspect(bar.volume, bar.close, bar.amount)
                         )
-                        if need:
-                            snapshot_written = await repo.upsert_kline_daily(  # type: ignore[attr-defined]
-                                need,
+                        repair = [
+                            bar
+                            for bar in repair
+                            if not is_volume_unit_suspect(bar.volume, bar.close, bar.amount)
+                        ]
+                        fill_amount = [
+                            bar
+                            for bar in fill_amount
+                            if not is_volume_unit_suspect(bar.volume, bar.close, bar.amount)
+                        ]
+                        if repair:
+                            snapshot_written += await repo.upsert_kline_daily(  # type: ignore[attr-defined]
+                                repair,
                                 ingested_at=as_of,
                                 repair_zero=True,
+                                source=current_source(),
+                            )
+                        if fill_amount:
+                            snapshot_written += await repo.upsert_kline_daily(  # type: ignore[attr-defined]
+                                fill_amount,
+                                ingested_at=as_of,
                                 source=current_source(),
                             )
                         # 快照里的票（含已有正常行的）都视为已到 end，后面的逐只只补真正缺口
                         for bar in snapshot.bars:
                             latest[bar.code] = end
                         logger.info(
-                            "日线快照 %s：上游 %d 行，库内需补 %d 行，写入/修复 %d 行",
+                            "日线快照 %s：上游 %d 行，库内需补 %d 行"
+                            "（坏占位 %d / 只缺成交额 %d），写入 %d 行",
                             end,
                             snapshot_fetched,
-                            len(need),
+                            len(repair) + len(fill_amount),
+                            len(repair),
+                            len(fill_amount),
                             snapshot_written,
                         )
                     else:

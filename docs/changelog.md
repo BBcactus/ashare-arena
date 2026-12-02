@@ -11,6 +11,22 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：20261263 etl_source→source 搬值迁移 + amount 存量补空扩范围（2026-12-02）
+
+- 问题：①137 侧手工列 `etl_source` 换到 develop 的 `source` 列时只做了 DDL 改名，值丢了——11-30 / 12-01 两天共 11147 行的 `source` 落 NULL；②P5.4 的「只补成交额」upgrade 是 `ON CONFLICT ... DO UPDATE SET amount=excluded.amount WHERE amount IS NULL`，只在「同一行被重新回补」时生效，混源回补先写进来的存量腾讯行（amount 恒 NULL）永远补不到。
+- 修法：
+  1. 新迁移 `backend/alembic/versions/20261263_etl_source_merge.py`（`down_revision = "20261262_market_data_gap"`，develop 当前单头）：`upgrade` 对 `kline_daily` / `index_kline` **先搬值再删列**——若 `etl_source` 存在，`UPDATE ... SET source = etl_source WHERE source IS NULL AND etl_source IS NOT NULL`，再 `DROP COLUMN etl_source`；没有该列的环境（develop / 新库 / 隔离 smoke schema）no-op。`downgrade` 重建 `etl_source` 并从 `source` 回填。列探测走 `sa.inspect(bind)` 且不传 `schema="public"`，兼容 `scripts/alembic_roundtrip_smoke.py` 的隔离 schema。
+  2. `CollectDailyKline` 快照分支拆成两批：坏占位（`_zero_placeholder`）走 `repair_zero=True` 整行修复；「行正常、只缺 amount」走新增 `_amount_gap`，按默认 upsert 只补 amount。判据 `amount IS NULL AND volume > 0 AND close > 0`，腾讯行不再因为 `amount IS NULL` 被当成坏占位。
+  3. 新增 `backend/scripts/backfill_kline_amount.py` + `SqlSyncRepository.kline_amount_gap_dates(beg, end, codes)`：扫历史存量空洞，按代码取 `[min, max]` 区间只把命中空洞的 bar 交给默认 upsert；`--dry-run` 只统计，单只失败记 `failed` 继续。
+- 触发条件与幂等：补过的行 `amount` 非空，`WHERE amount IS NULL` 不再命中；`OHLC / volume / change_pct / source` 都不动。`source` 语义不变——补 amount 是跨源混合，但 `source` 记整行主列真实来源，`mixed-backfill` 只作历史坏行兜底标记，新数据仍写真实源（eastmoney / tencent / sina）。口径已写进 `docs/data-model.md` kline_daily 段。
+- 验证（真实退出码）：
+  - `ruff check` 7 个改动/新增文件 → `All checks passed!`
+  - `mypy scripts/backfill_kline_amount.py app/marketdata/application/collect_daily_kline.py` → `Success: no issues found in 2 source files`（`sync_repository.py` 的存量错误与本次改动无关，未新增）。
+  - `pytest tests/test_collect_daily_kline.py tests/test_etl_source_merge_migration.py tests/test_migrations.py -q` → **71 passed**
+  - `python -m scripts.alembic_roundtrip_smoke` → `结果: 通过（323 步）`（隔离 schema 内 upgrade 到 `20261263` 再逐级 downgrade 回 `20261262`，`public.alembic_version` 未动）
+  - `alembic heads` → `20261263_etl_source_merge (head)`；`alembic current` → `20261262_market_data_gap`（共享开发库**故意不推进**：develop 还没有 20261263，推进会让其它 worktree 的 `alembic upgrade head` 找不到 revision；合并后由正常流程升级）
+- 剩余风险：①共享开发库当前没有 `etl_source` 列，迁移在本库是 no-op，搬值正确性由临时表单测覆盖，137 回流时要再核一次真实行数（11-30 / 12-01 各 11147 行预期恢复 `source`）；②补 amount 依赖上游返回非空 `amount`，腾讯单源区间补不出来（只能等东财/新浪）；③`kline_amount_gap_dates` 是全表扫描，量大时靠 `(trade_date)` 过滤 + 分批脚本跑，未加专用索引。
+
 ### ✅ 已落地：P5.5 批量按能力换 Routed 端口 + 无备源健康记账（2026-12-02）
 
 - 问题：`run_sync` 除 seal/index/kline 外仍把 `container.eastmoney` 直接塞给各同步用例，P2 的健康路由与 P4a/P4b 的等价源只服务交互读路径——批量 EOD 一断东财就整段失败，失败也不进健康表，路由器下次还会先挑东财（`design/marketdata-batch-path-reconcile.md` §5 P5.5）。

@@ -77,6 +77,23 @@ PK(code, trade_date)                 -- 时序大表用自然复合主键，见 
 > 已有 `amount` 的行不会被重写，重复回补幂等。`repair_zero=True` 仍只用于当日
 > 快照修复 0 值占位行，是另一条独立路径。设计依据见
 > `docs/design/marketdata-batch-path-reconcile.md` §7 风险 2、§8 D5。
+>
+> **存量 amount 空洞的补空路径**（2026-12-02 扩范围）。上面那条 DO UPDATE 只在
+> 「同一行被重新回补」时触发，历史存量（尤其 11-30 / 12-01 混源先写进来的腾讯行）
+> 不会被自动碰到。现在有两条显式路径，判据都是 **`amount IS NULL AND volume > 0
+> AND close > 0`**（OHLC 正常、只是源侧没给成交额；0 值坏占位不在此列，走
+> `repair_zero` 整行修复）：
+>
+> 1. **当日快照**（`CollectDailyKline` 的 `_amount_gap` 批次）：快照里同一票有非空
+>    `amount` 时，当天那条 amount-NULL 的存量行按默认 upsert 只补 amount；
+> 2. **历史存量**（`backend/scripts/backfill_kline_amount.py`）：按代码取
+>    `[min, max]` 缺口区间，只把命中空洞的 bar 交给默认 upsert；`--dry-run` 只统计。
+>
+> 两条路径都**幂等**：补过的行 `amount` 非空，`WHERE amount IS NULL` 不再命中；
+> `source` 保持不变——补 amount 是跨源混合，但 `source` 记的是整行主列的真实来源，
+> 不用 `mixed-backfill` 之类的兜底值冒充。`mixed-backfill` 只作为「历史坏行兜底
+> 标记」存在（历史上手工导入、无法归因的行），新数据仍由各 `upsert_*` 写真实源
+> （eastmoney / tencent / sina）。
 
 > **为什么主存原价**：前复权价每次分红送转都会整体重算，历史数据会「变」，不可审计不可重放；
 > 而且累计分红多的老票前复权会被算成 0 或负数（600000 2000-01-04：原价 25.57 → 前复权 -2.08）。
