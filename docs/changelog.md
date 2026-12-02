@@ -26,7 +26,7 @@ code_anchor: []
   - 未改：高溢价 1.6%（40 家，22%，p75 1.4%/p90 3.1%）、单票型 hhi 0.5（5 家）、出货型 `n_sell>=n_buy`（37 家）、别名高胜率 0.53（15 家）、大资金 200 亿（9 家），命中率都在合理区间。
 - 验证（真实退出码）：
   - `python -m scripts.lhb_alias_coverage --head 100` → `截至 2026-12-02 … 活跃席位 3224，已映射 182；top50 缺 28 / top100 缺 60 / top200 缺 148；可派生别名缺口 60`；`--write-seed` → `lhb_seat_alias=60 / lhb_alias_seat=60`，二次执行 → `0 / 0`。把种子里的 auto code 并进已映射集合后再算 top100 → **仍缺 0**。
-  - `pytest tests/test_lhb_alias.py tests/test_lhb_stats.py -q` → **39 passed, 1 skipped**（跳过的是需要 `ARENA_TEST_WRITE_DB=1` 的写库用例）。
+  - `pytest tests/test_lhb_alias.py tests/test_lhb_stats.py -q` → **39 passed, 1 skipped**；再加 `tests/test_lhb_seed.py`（需 `DATABASE_URL`）→ **41 passed, 1 skipped**（跳过的是需要 `ARENA_TEST_WRITE_DB=1` 的写库用例）。
   - `ruff check` 改动 8 个文件 → `All checks passed!`。
   - `mypy` 改动文件无新增错误：`lhb_stats.py` 9 处、`test_lhb_stats.py` 1 处存量错误与 `HEAD` 临时 worktree 基线逐行一致（`rows` 重定义、`_avg_weighted` 的 int 权重等未改动行）。
   - `python -m scripts.check_source_catalog` → 未改数据源目录，仍绿（6 sources / 28 endpoints / 25 capabilities）。
@@ -35,6 +35,7 @@ code_anchor: []
   2. 新别名在 `lhb_seed.json` 里，共享库要等下次启动 `seed_lhb_reference()` 才插入（ON CONFLICT DO NOTHING）；本片未直接写共享 DB，所以线上覆盖率在重启前仍是 182。
   3. top200 仍有 147 个未映射（本次只补 top100）；继续扩会稀释人工复核价值。
   4. 阈值调整是口径决策：高连板 12%、别名 grade 65/55/45 若 owner 认为偏松/偏紧，改常量即可，测试会盯边界。
+
 ### ✅ 已落地：20261263 etl_source→source 搬值迁移 + amount 存量补空扩范围（2026-12-02）
 
 - 问题：①137 侧手工列 `etl_source` 换到 develop 的 `source` 列时只做了 DDL 改名，值丢了——11-30 / 12-01 两天共 11147 行的 `source` 落 NULL；②P5.4 的「只补成交额」upgrade 是 `ON CONFLICT ... DO UPDATE SET amount=excluded.amount WHERE amount IS NULL`，只在「同一行被重新回补」时生效，混源回补先写进来的存量腾讯行（amount 恒 NULL）永远补不到。
