@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -16,7 +16,7 @@ from app.core.config import settings
 from app.identity.api import admin_deps
 from app.identity.domain.admin import AdminPrincipal, AdminRole, AdminStatus, AdminUser
 from app.shared.kernel.errors import Forbidden
-from app.shared.kernel.time import CN_TZ
+from app.shared.kernel.time import CN_TZ, now_cn
 from app.trading.api import admin_risk_routes
 from app.trading.api.admin_risk_routes import admin_risk_checks
 from app.trading.application.selfcheck import RunSelfCheck
@@ -31,6 +31,7 @@ from app.trading.infrastructure.selfcheck.event_stream import (
     EVENT_DEAD_LETTER_WARN,
     evaluate_event_stream,
 )
+from app.trading.infrastructure.selfcheck.matching import MatchingSelfCheck
 
 
 class Probe:
@@ -234,3 +235,50 @@ async def test_checks_route_returns_report_payload():
     assert payload["data"]["status"] == "ok"
     assert payload["data"]["checks"][0]["name"] == "database"
     assert isinstance(payload["data"]["checked_at"], str)
+
+
+class _MatcherHealth:
+    """只实现 health()，用来驱动 MatchingSelfCheck 的触发引擎分支。"""
+
+    def __init__(self, *, stale: bool) -> None:
+        self._stale = stale
+
+    def health(self) -> dict:
+        now = now_cn()
+        return {
+            "state": "running",
+            "finished_at": now,
+            "triggers": {
+                "state": "error" if self._stale else "ok",
+                "armed": 2,
+                "fired": 1,
+                "blocked": 0,
+                "errors": 3,
+                "last_error": "RuntimeError: db down",
+                "finished_at": now,
+                "stale": self._stale,
+                "last_ok_at": now - timedelta(seconds=10),
+                "last_ok_age_seconds": 10.0,
+                "stale_threshold_seconds": 6.0,
+            },
+        }
+
+
+@pytest.mark.asyncio
+async def test_matching_check_warns_when_trigger_engine_is_stale():
+    result = await MatchingSelfCheck(_MatcherHealth(stale=True)).run()
+
+    assert result.status == "warn"
+    assert "stale" in result.detail
+    assert result.metrics["trigger_engine"]["stale"] is True
+    assert result.metrics["trigger_engine"]["last_ok_age_seconds"] == 10.0
+    assert result.metrics["trigger_engine"]["stale_threshold_seconds"] == 6.0
+    assert result.metrics["trigger_engine"]["armed"] == 2
+
+
+@pytest.mark.asyncio
+async def test_matching_check_ok_when_trigger_engine_healthy():
+    result = await MatchingSelfCheck(_MatcherHealth(stale=False)).run()
+
+    assert result.status == "ok"
+    assert result.metrics["trigger_engine"]["stale"] is False

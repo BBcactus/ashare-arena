@@ -299,6 +299,7 @@ async def place_order(request: Request, body: PlaceOrderBody, identity: AgentIde
             container.settings,
             cmd,
             principal_id=identity.principal.id,
+            protection_health=container.trigger_engine.health,
         )
     return api_ok(result.to_dict())
 
@@ -429,6 +430,17 @@ async def get_kill_switch(request: Request):
     async with container.repo_scope() as repo:
         switch = await kill_switch_uc.read_switch(repo)
     return api_ok(switch.to_payload())
+
+
+@router.get("/risk/protection")
+async def get_protection_health(request: Request):
+    """触发引擎健康（§5.12 风险第 1 行）。
+
+    `stale=true` 表示引擎连续 >2 个撮合周期没成功跑完，armed 保护不再可信：
+    平台会拒「带 protect 的新 BUY」（`risk.protection_unavailable`），平仓不受限。
+    """
+    container = _container(request)
+    return api_ok(container.trigger_engine.health())
 
 
 @router.post("/risk/kill-switch")

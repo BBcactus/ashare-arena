@@ -55,7 +55,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 4 | `position_query` | PositionQuery | account_id? | items[]（qty_total/qty_available/frozen_qty/sellable_qty/cost_price/last_price/pnl/protected_qty/unprotected_qty/protection[]），account_id/account_name/source |
 | 5 | `account_query` | AccountList / CapitalQuery | account_id?（**省略=列出全部户**） | 带 id：account_id/account_name/source/contest_id/cash/frozen_cash/available_cash/withdrawable_cash/equity/market_value/total_pnl；省略 id：items[]（account_id/name/source/contest_id/cash/equity/position_count/is_default/rules），两种查询均返回账户交易规则 rules（`rules.mandate` 三档 `*_pct` 为 **ratio**：0.20=20%、1.00=100%、0.03=3%；`max_trades_per_day` 为整数笔数） |
 | 6 | `ledger_get` | CapitalFlow | limit=100 | entries[]（trade_date/type/delta_cash/delta_qty/balance_after/ref_id/note） |
-| 7 | `risk_get` | — | **view=switch（默认）\|breakers**；breakers 时 status=active, limit=50 | switch：enabled/by/reason/since（全局 kill_switch）；breakers：items[]（kind/status/day/loss_pct/limit_pct/equity/triggered_at） |
+| 7 | `risk_get` | — | **view=switch（默认）\|breakers\|protection**；breakers 时 status=active, limit=50 | switch：enabled/by/reason/since（全局 kill_switch）；breakers：items[]（kind/status/day/loss_pct/limit_pct/equity/triggered_at）；protection：触发引擎健康（state/last_ok_at/last_ok_age_seconds/stale/stale_threshold_seconds/armed/fired/blocked/errors/last_error） |
 
 > 这 6 个（`account_query` / `order_place` / `order_cancel` / `order_query(kind=orders)` / `order_query(kind=trades)` / `position_query`）是 agent 操作的**最小闭环**：认户→下单→撤单→查委托→查成交→查持仓→查资金；`ledger_get` 看钱怎么动，`risk_get` 解释「为什么被拒」。**同形族合并**（item 274 片 3）：委托/成交合成 `order_query(kind=)`，账户列表/详情合成 `account_query(account_id?)`，kill-switch/熔断记录合成 `risk_get(view=)`——后端路由不动，MCP 层按判别参数分发。
 
@@ -73,6 +73,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `ledger_get.limit` 1–500，默认 100；返回按时间倒序（最新在前），`type` 区分买入/卖出/费用/比赛发奖等现金变动。
 - `risk_get(view=switch)` 的 `enabled=true` 表示**一切新委托被拒、只能平仓**；解除是人工动作，不要反复重试下单。
 - `risk_get(view=breakers).status`：`active`（默认，生效中）/ `cleared`（已解除）/ `all`；`limit` 1–200，默认 50。熔断当日只许平仓。
+- `risk_get(view=protection).stale=true` 表示**触发引擎已连续 >2 个撮合周期没成功**，armed 的止损/止盈不再可信；此时带 `protect` 的新 BUY 会被拒 `risk.protection_unavailable`（不带 `protect` 的 BUY 不受影响）。先 `order_cancel(trigger_id=...)` 撤掉存量保护单，或等引擎恢复（`last_ok_at` 刷新后自动解除），不要反复重试。
 
 ## 二之一、股票账户配置（owner MCP）
 

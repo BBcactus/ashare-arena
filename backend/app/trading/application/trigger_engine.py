@@ -23,8 +23,9 @@ from datetime import datetime
 from decimal import Decimal
 
 from app.core.config import Settings
+from app.marketdata.domain.trading_days import is_trading_day
 from app.shared.kernel.errors import DomainError
-from app.shared.kernel.time import is_continuous_trading, trade_date_of
+from app.shared.kernel.time import is_continuous_trading, now_cn, trade_date_of
 from app.shared.kernel.trading_rules import Side
 from app.trading.application import orders as order_uc
 from app.trading.application import protection
@@ -51,6 +52,10 @@ FIRE_CLAIM_TIMEOUT_SECONDS = 30.0
 
 #: 保护子单的排队优先级（§4.2：保护 10 < 条件单 50 < 普通 100）。
 TRIGGER_ORDER_PRIORITY = 10
+
+#: 连续多少轮没有成功跑完算「引擎失效」（§5.12 风险第 1 行）。
+#: 阈值 = 撮合周期 × 该倍数，默认 3s × 2 = 6s；不把 6 写死，改周期时自动跟着变。
+PROTECTION_STALE_CYCLES = 2.0
 
 ERROR_TEXT_LIMIT = 300
 
@@ -100,6 +105,9 @@ class TriggerEngine:
         self._market = market
         self._settings = settings
         self._calendar = calendar
+        #: 最近一次「整轮成功跑完」的时刻；engine 连续抛异常时它不再前进，
+        #: `health()` 据此给出 stale，`place_order` 据此拒带 protect 的新 BUY。
+        self._last_successful_cycle_at: datetime | None = None
         self._health: dict[str, object] = {
             "state": "never",
             "armed": 0,
@@ -111,8 +119,57 @@ class TriggerEngine:
         }
 
     # ---------------------------------------------------------------- health
-    def health(self) -> dict:
-        return dict(self._health)
+    def health(self, now: datetime | None = None) -> dict:
+        """触发引擎健康快照（进 matcher health → selfcheck / risk_get）。
+
+        `stale` 的判定口径（§5.12 风险第 1 行）：
+        - 引擎没开（`protection_enabled=false`）→ 不 stale（no-op 谈不上失效）；
+        - 非连续竞价时段 → 不 stale（本来就不该跑）；
+        - 从未跑过一轮（state=never）→ 不 stale（无法区分「没轮到」和「跑挂了」）；
+        - 跑过但最近一次成功已超过 `matcher_interval_seconds × 2` 个周期 → stale；
+        - 跑过且一次都没成功过（state=error）→ stale。
+        """
+        current = now or now_cn()
+        threshold = max(0.0, self._settings.matcher_interval_seconds * PROTECTION_STALE_CYCLES)
+        last_ok = self._last_successful_cycle_at
+        age = (
+            max(0.0, (current - last_ok).total_seconds())
+            if last_ok is not None
+            else None
+        )
+        attempted = self._health.get("state") != "never"
+        if (
+            not self._settings.protection_enabled
+            or not attempted
+            or not self._protection_session_open(current)
+        ):
+            stale = False
+        elif last_ok is None:
+            stale = True
+        else:
+            stale = bool(age is not None and age > threshold)
+        payload = dict(self._health)
+        payload.update(
+            {
+                "last_ok_at": last_ok,
+                "last_ok_age_seconds": round(age, 1) if age is not None else None,
+                "stale": stale,
+                "stale_threshold_seconds": round(threshold, 1),
+            }
+        )
+        return payload
+
+    def _protection_session_open(self, now: datetime) -> bool:
+        """同步版「当前是否连续竞价」——给 health 用，避免为一个布尔再开一整个异步 scope。
+
+        与 `_session_open` 对「今天」的口径一致：今天的交易日判定走离线休市表
+        （`TradingCalendar.is_trading_day` 对 `d >= today` 也是这么做的）。
+        """
+        if self._settings.matcher_force_session:
+            return True
+        if not is_trading_day(trade_date_of(now)):
+            return False
+        return is_continuous_trading(now)
 
     def _record(
         self,
@@ -122,6 +179,10 @@ class TriggerEngine:
         error: str | None,
         now: datetime,
     ) -> None:
+        # 只有「整轮跑完」才刷新成功时刻：单条 trigger 抛异常只累加 errors，
+        # 引擎整体仍在工作，不应当成 stale 去拦新 BUY。
+        if error is None:
+            self._last_successful_cycle_at = now
         self._health = {
             "state": "error" if error else "ok",
             "armed": summary.armed,

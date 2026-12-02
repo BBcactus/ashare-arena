@@ -634,3 +634,54 @@ async def cancel_group_for_parent(
 ) -> None:
     """撤父单时调用（语义同 `on_parent_terminal`，命名更直白）。"""
     await on_parent_terminal(repo, order, now=now, reason="parent_cancelled")
+
+
+#: 退赛/结算要清掉的全部「还活着」的腿：包括已出子单的 `child_live` 与认领中的 `firing`。
+LIQUIDATION_ACTIVE = (
+    TriggerStatus.PENDING_FILL,
+    TriggerStatus.ARMED,
+    TriggerStatus.PAUSED,
+    TriggerStatus.FIRING,
+    TriggerStatus.CHILD_LIVE,
+)
+
+#: 批量撤销时每批取多少条；账户维度不会太多，分批只为不把 SQL 的 IN 撑爆。
+LIQUIDATION_BATCH = 200
+
+
+async def cancel_account_protections(
+    repo: TradingRepository,
+    account_id: UUID,
+    *,
+    now: datetime,
+    reason: str = "liquidation",
+) -> list[OrderTrigger]:
+    """退赛/结算：先撤销该账户全部 active 保护腿（§5.7 接线表）。
+
+    为什么连 `child_live` / `firing` 一起撤：它们的子单已经下出（或正在下），
+    但账户马上要平仓并归档；留着会让下一轮/回调把卖单再发一遍（被
+    `insufficient_position` 拒，刷 rejection 噪音）。子单本身由调用方随后的
+    「撤在途委托」收掉。
+
+    幂等：只扫描 active 状态，已 cancelled/filled/rejected 的不在结果里，
+    重复调用返回空列表、不抛错（与 `cancel()` 的 not_cancellable 语义刻意不同）。
+    """
+    cancelled: list[OrderTrigger] = []
+    while True:
+        legs = await repo.list_triggers_by_account(
+            account_id, statuses=list(LIQUIDATION_ACTIVE), limit=LIQUIDATION_BATCH
+        )
+        if not legs:
+            return cancelled
+        for leg in legs:
+            fresh = replace(
+                leg,
+                status=TriggerStatus.CANCELLED,
+                expires_reason=reason,
+                reserved_qty=0,
+                updated_at=now,
+            )
+            await repo.save_trigger(fresh)
+            cancelled.append(fresh)
+        # 会话 autoflush=False：不 flush 下一轮 SELECT 仍读到旧状态，会死循环。
+        await repo.flush()

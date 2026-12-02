@@ -63,6 +63,7 @@ class MatchingSelfCheck:
         trigger_state: str | None = None
         if isinstance(triggers, dict):
             trigger_state = str(triggers.get("state") or "never")
+            last_ok = triggers.get("last_ok_at")
             metrics["trigger_engine"] = {
                 "state": trigger_state,
                 "armed": triggers.get("armed", 0),
@@ -73,6 +74,14 @@ class MatchingSelfCheck:
                 "finished_at": to_beijing_iso(triggers["finished_at"])
                 if isinstance(triggers.get("finished_at"), datetime)
                 else triggers.get("finished_at"),
+                # §5.12 风险第 1 行：引擎连续异常时 armed 保护会静默失效，
+                # stale=true 表示「带 protect 的新 BUY 已被拒」。
+                "stale": bool(triggers.get("stale")),
+                "last_ok_at": to_beijing_iso(last_ok)
+                if isinstance(last_ok, datetime)
+                else last_ok,
+                "last_ok_age_seconds": triggers.get("last_ok_age_seconds"),
+                "stale_threshold_seconds": triggers.get("stale_threshold_seconds"),
             }
         if last is not None:
             metrics["last_run_at"] = to_beijing_iso(last)
@@ -101,6 +110,19 @@ class MatchingSelfCheck:
             detail = "最近一轮撮合失败"
             if error:
                 detail += f"：{error[:120]}"
+            return CheckResult(
+                name=self.name,
+                label=self.label,
+                status="warn",
+                detail=detail,
+                metrics=metrics,
+            )
+        if isinstance(triggers, dict) and triggers.get("stale"):
+            # 引擎连续 >2 个周期没成功：保护单不再可信，带 protect 的新 BUY 已被拒。
+            age_seconds = triggers.get("last_ok_age_seconds")
+            detail = "触发引擎已失效（stale），带保护的委托会被拒"
+            if isinstance(age_seconds, (int, float)):
+                detail += f"：距上次成功 {float(age_seconds):.0f}s"
             return CheckResult(
                 name=self.name,
                 label=self.label,

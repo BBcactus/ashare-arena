@@ -665,18 +665,21 @@ async def ledger_get(
 
 @server.tool(
     description="风控状态，view 选看什么：view=switch（默认）看全局熔断开关（kill_switch）；"
-    "view=breakers 看熔断器列表（哪条 mandate 线被触发：当日亏损/仓位/交易次数）。"
+    "view=breakers 看熔断器列表（哪条 mandate 线被触发：当日亏损/仓位/交易次数）；"
+    "view=protection 看触发引擎健康（stale=true 表示保护单已不可信，带 protect 的新 BUY 会被拒）。"
     "何时用：下单被拒时先看这里，别反复重试；enabled=true 表示一切新委托被拒、只能平仓，"
     "置位与解除都是人工动作，等 owner 处理。"
     "参数：view 默认 switch；view=breakers 时 status=active（默认，生效中）/cleared（已解除）/all，"
     "limit 默认 50、上限 200（仅 breakers 用）。"
     "返回：switch → fact.enabled/by/reason/since；breakers → fact.items[]（kind/status/day/account_id/"
-    "agent_id/loss_pct/limit_pct/equity/triggered_at）。"
+    "agent_id/loss_pct/limit_pct/equity/triggered_at）；protection → fact.stale/last_ok_at/"
+    "last_ok_age_seconds/stale_threshold_seconds/state/armed。"
     "失败：gap 说明后端不可达，稍后再查；breakers 空 items 表示该状态下没有熔断器，不是接口错误。"
 )
 async def risk_get(
     view: Annotated[
-        Literal["switch", "breakers"], Field(description="switch 熔断开关（默认）/ breakers 熔断器")
+        Literal["switch", "breakers", "protection"],
+        Field(description="switch 熔断开关（默认）/ breakers 熔断器 / protection 触发引擎"),
     ] = "switch",
     status: Annotated[str, Field(description="active（默认）/cleared/all，仅 breakers 用")] = "active",
     limit: Annotated[
@@ -688,6 +691,8 @@ async def risk_get(
             return await _request(
                 "GET", "/api/v1/risk/breakers", params={"status": status, "limit": limit}
             )
+        if view == "protection":
+            return await _request("GET", "/api/v1/risk/protection")
         return await _request("GET", "/api/v1/risk/kill-switch")
     except ArenaError as exc:
         return _gap(exc)
