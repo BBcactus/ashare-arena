@@ -2,7 +2,7 @@
 title: 唤醒流转与会话管理
 aliases: [Agent Wake Flow, 唤醒链路, 唤醒会话]
 status: implemented
-updated: 2026-11-30
+updated: 2026-12-02
 tags: [domain/agent, domain/events, doc/design]
 code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app/agent/application/wake.py]
 ---
@@ -234,6 +234,7 @@ flowchart LR
 
 新 Agent 默认每个上海自然日 100 次唤醒、1 亿 token、静默窗口 `[23, 8]`、延迟 `coalesce_ms=0`。次数按当天创建的队列行计，同一行重试仍只计一次。token 按当天开始的 run 汇总 `token_billed`，包含实测用量与已入账估算。发布侧按策略配置检查，认领另有 §1.2 的硬限额。[新建 Agent 默认值](../backend/app/identity/application/agents.py) · [预算读数](../backend/app/shared/events/infrastructure/sql_store.py)
 
+- 订阅的 `budget.min_severity`（0/1/2，缺省不过滤）在类型/payload 匹配之后、任何预算检查之前生效：severity 数值低于下限的事件仍落库，但不叫醒该 Agent，也不写 `subscription_skip`（与 `where` 不匹配同口径）。注意数值越小越紧急（0=P0、2=P2），设 `2` 只保留 P2、设 `1` 会丢 P0。
 - 常规 P1/P2 依次检查静默、日唤醒次数、日 token、同类冷却、同类 queued 合并。合并时原事件保留，命中的后续事实可有 `subscription_skip.reason=coalesced`，不会为它单独建一行可认领的队列。P0 跳过发布侧预算与冷却；私聊 `human.directive` 仍可因已有 queued 而合并。listener 会按未处理消息合并私聊上下文。
 - `budget.cooldown_seconds_by_type` 可按 Agent 覆盖来源给定的窗口秒数。规则发布的非 P0 `market.news_flash`（`subject_type=news`）使用批次路径。静默检查后先尝试加入同 Agent、同到期时间、从未认领的批次；已有批次则只增加成员，并返回 `batched_agents`。需要新开一批时才扣唤醒额度。正窗口按 Unix 时间整窗取下一边界，另加 `coalesce_ms`；窗口为 0 时按发布时刻加延迟。到期的 listener 读取所有成员，见 §1.2。
 - 发布回执和存储的区别见[事件订阅消费全流程](event-subscription-flow.md)。按类型或 payload 条件未命中、以及定向给他人的事件不会出现在该 Agent 的订阅明细中。回灌、静默、预算等有可见匹配依据的跳过可按 Agent 和事件查原因。队列重试与批次成员共享同一条唤醒的状态。
@@ -308,15 +309,16 @@ conformance 与单测直接调 `FailWake` 钉住，接上时实现不用再动�
 | 节奏 | 每人每拍独立伯努利抽签，`p = 1 − exp(−Δt/mean)`；Δt=60s、mean=90min → 约 1.1%/人/分钟，期望 ≈2.4 次/交易日 |
 | 窗口 | 交易日 ∧ 连续竞价 ∧（09:50–11:20 或 13:00–14:50）。开盘后 20 分钟（`schedule.open` 刚叫过）与每段收盘前 10 分钟不抽 |
 | 种子 | `sha256(salt|交易日|agent_id|slot)`，按 slot 派生，无状态可复现（重启不会因为换了进程多叫一次）；salt 不进 payload、不进日志、无读口 |
-| 三道闸 | 日硬上限 `MAX_PER_DAY=3`（代码常量，**不进 budget**）→ 最小间隔 30min（比当日最近一条的 `created_at`）→ `has_any_pending_wake`（已经在醒着就跳过） |
+| 三道闸 | 日上限 `PROACTIVE_GLANCE_DAILY_CAP`（默认 3；服务端 Settings，**不进 budget**）→ 最小间隔 30min（比当日最近一条的 `created_at`）→ `has_any_pending_wake`（已经在醒着就跳过） |
 | 权限 | `origin=scheduler` → 会话 `held`（只读/记/排 + held 下单配额），**不是 full** |
 | 静默 | `wake_policy.budget.quiet_hours`（P0 不受影响）；长期静默 = 退订 `agent.proactive_glance`。**不加新字段、不加新工具** |
 | 订阅 | 新 agent 走 `DEFAULT_SUBSCRIPTIONS`；存量由迁移 `20261241_glance01` 回填，**只补 `on` 含 `market.*` 或 `schedule.*` 的活 agent**（已经完全退订市场/节律的不复活） |
 | 可观测 | 返回值进 `task_run.result`：`checked/drawn/sent/capped/gapped/busy/failed/skipped/as_of`；后台健康看板读 `scheduler.health()["proactive-glance"]` |
 
-为什么上限是代码常量而不是 budget key：budget 是 agent 自己能写的（`subscribe_update`），
-把防刷放进被限流方可写的字段等于没有防刷。agent 唯一能做的是**减少**自己被叫（退订 /
-`quiet_hours`），这是设计意图。设计取舍与概率推导见 `docs/design/random-proactive-wake.md`。
+为什么上限不是 budget key：budget 是 agent 自己能写的（`subscribe_update`），
+把防刷放进被限流方可写的字段等于没有防刷。频率只能由 owner 改服务端配置
+（`PROACTIVE_GLANCE_DAILY_CAP` / `PROACTIVE_GLANCE_MEAN_INTERVAL_MINUTES`），
+agent 唯一能做的是**减少**自己被叫（退订 / `quiet_hours` / `min_severity`），这是设计意图。设计取舍与概率推导见 `docs/design/random-proactive-wake.md`。
 
 ### 1.9b 赛事事件源（item 377）
 

@@ -26,6 +26,9 @@ REFLOW_GUARD_SECONDS = 60
 # 回灌防护（`is_reflow`）因此不会误伤任何一条订阅。
 PROBE_ORIGIN = "admin:subscription-probe"
 
+#: 订阅预算里的严重度下限键（`wake_policy.budget.min_severity`，0–2，缺省 = 不过滤）。
+SEVERITY_FLOOR_KEY = "min_severity"
+
 
 class MatchOutcome(StrEnum):
     """一次订阅匹配的结论。拆开「不匹配」的原因，后台重放要能说清为什么没投。"""
@@ -34,6 +37,7 @@ class MatchOutcome(StrEnum):
     UNSUBSCRIBED = "unsubscribed"  # type / where 不匹配
     TARGETED_AWAY = "targeted_away"  # 定向事件投给了别人
     REFLOW = "reflow"  # agent 自己发的事件，60 秒内不回灌给它自己
+    SEVERITY_FILTERED = "severity_filtered"  # 事件级别低于订阅的 min_severity
 
 
 def where_matches(payload: dict[str, Any], where: dict[str, Any]) -> bool:
@@ -71,6 +75,17 @@ def targeted_away(payload: dict[str, Any], agent_id: UUID) -> bool:
     return optional_uuid(target) != agent_id
 
 
+def severity_floor(budget: dict[str, Any]) -> int | None:
+    """读订阅的 `min_severity`；脏值 / 缺省返回 None（= 不过滤，不因坏配置吞事件）。
+
+    只认 `0–2` 的整数：`True`/`False` 虽然 `isinstance(int)` 成立，但不是级别。
+    """
+    value = budget.get(SEVERITY_FLOOR_KEY)
+    if type(value) is not int or not 0 <= value <= 2:
+        return None
+    return value
+
+
 def is_reflow(policy: WakePolicyRecord, event: EventRecord, now: datetime) -> bool:
     """agent 自己发的事件 60 秒内不回灌给同一 agent。"""
     if event.origin != f"agent:{policy.agent_id}":
@@ -86,6 +101,12 @@ def match_subscription(
         return MatchOutcome.UNSUBSCRIBED
     if policy.subscribe_where and not where_matches(event.payload, policy.subscribe_where):
         return MatchOutcome.UNSUBSCRIBED
+    # 级别下限是订阅自己的噪音闸：低于下限的事件照旧落库，只是不叫醒这个 agent。
+    # 注意本仓库的 severity 数值越小越紧急（0=P0 / 1=P1 / 2=P2），所以 `min_severity`
+    # 是「数值下限」而不是「重要度下限」：设 2 只留 P2，设 1 会连 P0 一起丢。
+    floor = severity_floor(policy.budget)
+    if floor is not None and event.severity < floor:
+        return MatchOutcome.SEVERITY_FILTERED
     if targeted_away(event.payload, policy.agent_id):
         return MatchOutcome.TARGETED_AWAY
     if is_reflow(policy, event, now):
@@ -106,6 +127,8 @@ def subscription_covers(
       原样返回给管理员自己判断（否则带 `where` 的订阅会被静默藏起来）。
     - 定向 / 回灌防护同样依赖 payload 与 origin，探针的 `{}` + `PROBE_ORIGIN`
       让它们恒为 False。
+    - `min_severity` 依赖**具体事件**的 severity，而清单页只有类型；探针把下限也
+      抹掉，否则「订了 P1 类型、下限设 2」会被误报成「没订阅」。
     """
     probe = EventRecord(
         id=0,
@@ -120,8 +143,13 @@ def subscription_covers(
         as_of=now,
         created_at=now,
     )
+    probe_budget = {
+        key: value for key, value in policy.budget.items() if key != SEVERITY_FLOOR_KEY
+    }
     return (
-        match_subscription(replace(policy, subscribe_where={}), probe, now=now)
+        match_subscription(
+            replace(policy, subscribe_where={}, budget=probe_budget), probe, now=now
+        )
         is MatchOutcome.MATCH
     )
 

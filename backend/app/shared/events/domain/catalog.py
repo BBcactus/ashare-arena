@@ -105,7 +105,7 @@ EVENT_SEVERITY: dict[str, int] = {
     "agent.task_assigned": int(Severity.P2),
     "agent.task_status": int(Severity.P2),
     # 随机主动唤醒（item 265）：非静默时段平台按指数到达抽签叫醒 agent「主动看盘」。
-    # P2 而不是 P1——它不携带任何业务事实（不是异动信号），跑满一天也只有 3 条。
+    # P2 而不是 P1——它不携带任何业务事实（不是异动信号），跑满一天默认也只有 3 条。
     "agent.proactive_glance": int(Severity.P2),
     # 成本（item 111 / S1）：撞到 token 硬闸时的知会。P2 而不是 P1（item 288 片2）：
     # 读者是人和后台（`shared/events/api/routes.py` 的注释明写「不指望 agent 自己读到」），
@@ -178,7 +178,7 @@ EVENT_LABELS: dict[str, EventLabel] = {
         "任务回执", "任务被接受/拒绝/完成，投回发起方（不默认订阅，下次唤醒读 task_list）"
     ),
     "agent.proactive_glance": EventLabel(
-        "主动看盘", "非静默时段平台随机叫醒，看指数/涨跌家数/自选；每日上限 3 次"
+        "主动看盘", "非静默时段平台随机叫醒，看指数/涨跌家数/自选；每日上限服务端可配（默认 3 次）"
     ),
     # schedule（节律）
     "schedule.open": EventLabel("开盘", "agent 自己声明的开盘时点到了（通常 09:30）"),

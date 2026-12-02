@@ -118,9 +118,16 @@ class FakeStore(RecordingSubscriptionSkips):
         return True
 
 
-async def _publish(store: FakeStore, *, event_type: str, now: datetime):
+async def _publish(
+    store: FakeStore, *, event_type: str, now: datetime, severity: int | None = None
+):
     return await PublishEvent(store).execute(
-        NewEvent(type=event_type, subject_type="market", subject_id="600000"),
+        NewEvent(
+            type=event_type,
+            subject_type="market",
+            subject_id="600000",
+            severity=severity,
+        ),
         now=now,
     )
 
@@ -287,3 +294,48 @@ async def test_wake_cooldown_never_blocks_p0():
     )
 
     assert receipt.woken_agents == [AGENT_ID]
+
+
+# ------------------------------------------------------------------ 订阅级别下限
+
+
+@pytest.mark.asyncio
+async def test_min_severity_filters_lower_level_event():
+    """订阅下限 2、事件是 P1：事件照旧落库，但不叫醒这个 agent，也不算「唤醒被跳过」。"""
+    store = FakeStore({"min_severity": 2})
+
+    receipt = await _publish(store, event_type=P1_TYPE, now=_at(10), severity=1)
+
+    assert receipt.created is True
+    assert receipt.woken_agents == []
+    assert receipt.skipped_reasons == {}
+    assert store.enqueued == []
+
+
+@pytest.mark.asyncio
+async def test_min_severity_allows_event_at_or_above_floor():
+    store = FakeStore({"min_severity": 2})
+
+    receipt = await _publish(store, event_type=P1_TYPE, now=_at(10), severity=2)
+
+    assert receipt.woken_agents == [AGENT_ID]
+    assert store.enqueued == [(1, AGENT_ID)]
+
+
+@pytest.mark.asyncio
+async def test_min_severity_absent_keeps_legacy_behavior():
+    """缺省不过滤：P1 事件照旧叫醒，老订阅不受影响。"""
+    store = FakeStore({})
+
+    receipt = await _publish(store, event_type=P1_TYPE, now=_at(10), severity=1)
+
+    assert receipt.woken_agents == [AGENT_ID]
+
+
+@pytest.mark.asyncio
+async def test_dirty_min_severity_does_not_mute():
+    """脏 JSONB（字符串/越界）按「不过滤」处理：坏配置不能把整条链路静音。"""
+    for dirty in ("2", 3, -1, True):
+        store = FakeStore({"min_severity": dirty})
+        receipt = await _publish(store, event_type=P1_TYPE, now=_at(10), severity=1)
+        assert receipt.woken_agents == [AGENT_ID], dirty
