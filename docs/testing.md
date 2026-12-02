@@ -2,7 +2,7 @@
 title: 测试规范
 aliases: [Testing, 测试]
 status: stable
-updated: 2026-11-30
+updated: 2026-12-02
 tags: [doc/reference, domain/shared, domain/testing]
 code_anchor: [backend/tests]
 ---
@@ -238,6 +238,29 @@ cd backend && .venv/Scripts/python.exe -m scripts.alembic_roundtrip_smoke --to-r
 - **备份表留到 owner 决定删时**：写一条显式迁移 `op.drop_table(...)`，并在同一条 PR 里删掉/收窄
   豁免规则。不要为了让它从 `alembic check` 消失而「补模型声明」，也不要在迁移里删数据。
 - 本地复现：`cd backend && python -m alembic check`（需要 `DATABASE_URL` 指向已 upgrade 到 head 的库）。
+
+### listener 版本 bump 门禁（改了包必须 bump）
+
+`backend/app/agent/listener/` 是会下发到用户机器的运行包；只改代码不提升
+`listener/__init__.py` 的 `__version__`，心跳里的 `latest_version` 就与旧包相同，
+自动更新永远不会触发（0.4.0 token 上报、2026-12-02 的 prompt/installer 三次改动都踩过）。
+
+```bash
+cd backend && python -m scripts.check_listener_version_bump                 # 工作区 vs origin/develop
+cd backend && python -m scripts.check_listener_version_bump --staged        # pre-commit：只看暂存区
+cd backend && python -m scripts.check_listener_version_bump --base HEAD~3   # 指定基线
+```
+
+- **判据**：基线 merge-base 到本次改动之间，`backend/app/agent/listener/**/*.py` 有实质改动
+  （新增/删除/代码或字符串变化）时，`__version__` 必须严格变高；否则非 0 退出（真实退出码，
+  不靠管道 `$?`）。
+- **不误报**：用 `ast.parse` + 去掉 module/class/function 首条 docstring 后比较 AST，注释、
+  空白格式、docstring 变化不触发；prompt 正文在字符串字面量里，改了照样触发。
+- **接入点**：`ci.yml` backend job（PR 用 `origin/<base_ref>`，push 用 `github.event.before`；
+  checkout `fetch-depth: 0`）、`.claude/skills/arena-verify/scripts/verify.sh`、
+  `.claude/skills/arena-git/scripts/pre-commit.sh`（`--staged`）。
+- **自测**：`backend/tests/test_listener_version_bump_gate.py` 用临时 git 仓跑真实进程，覆盖
+  「改代码不 bump 红 / bump 绿 / 纯注释绿 / 新增与删除文件红 / 版本回退红 / 暂存区未 add 版本号红」。
 
 ## 七、防跑偏铁律
 

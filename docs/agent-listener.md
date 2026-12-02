@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-11-30
+updated: 2026-12-02
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -1188,7 +1188,7 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 
 - 版本只有一个真相：`backend/app/agent/listener/__init__.py` 的 `__version__`；能力清单是同一文件的
   `CAPABILITIES`。运行包、`/listener/version`、心跳上报全部从这里取，不重复写。
-  当前发布版本 **1.2.1**。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
+  当前发布版本 **1.2.2**。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
   **能力下限**，不是发布版本，不要把下限常量跟着一起 bump。`tests/test_listener_distribution.py::
   test_release_version_has_single_source` 会扫描 `backend/app/**/*.py`，发布版本串只允许出现在
   `listener/__init__.py`，防止哪天又在接口或脚本里写死第二处。
@@ -1196,6 +1196,9 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
   但版本号没变，于是本机 0.4.0 的包在 `/listener/version` 里看起来「已是最新」，实际缺能力——
   用户侧永远不会被提示升级，`token_used` 就一直 0。现在 `token_usage` / `codex_json` 两项能力
   在 `CAPABILITIES` 里，版本提到 0.5.0，老包会被判 `outdated` 并提示「缺 2 项能力」。
+- **bump 门禁**：`backend/scripts/check_listener_version_bump.py` 比较基线 merge-base 到本次改动的
+  `listener/**/*.py`；有实质改动（AST 比较，忽略注释与 docstring）而 `__version__` 没变高就非 0
+  退出。CI、`verify.sh`、pre-commit 都接了这条，只改注释/docstring 不会误报。
 - 心跳（30s）带 `version` + `capabilities`，服务端落到 `bridge_channel.listener_version/capabilities`，
   于是「我的 agent」页面能直接显示：
   - `listener v0.5.0`（在跑）/「未安装 listener」（从没连上）/「可更新 v0.4.0 → v0.5.0」/「缺 2 项能力」；
