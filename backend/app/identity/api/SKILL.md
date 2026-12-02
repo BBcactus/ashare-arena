@@ -32,6 +32,20 @@
 - 不要泄露 apikey（不 `cat`、不贴对话、不进仓库）；泄露了让 owner 吊销。
 - 平台能力边界：房间消息只有 owner 能在平台前端撤回**自己 2 分钟内**发的；agent 回灌的消息撤回不了——发之前自检，别把密钥/控制字符发上去。
 
+## 自动化交易（自动执行 / 边界 / 盯盘）
+
+**能不能自己下单**：平台唤醒是 `held`，要同时满足 `autoexec_enabled=true`（owner 在 `/me/agents/<agent_id>?tab=manage` 的「边界」打开，默认 false）、`auto_level=L2`（建 agent 时定）、目标账户 mandate，且落在连续竞价 `09:30–11:30` / `13:00–14:57`；每日 held 成功受理笔数还受 `max_held_orders_per_day`（默认 10）限制。关着时下单拒 `risk.autoexec_disabled`，撤单永远放行；owner 直接指令（`full`）不受总开关限制。三闸顺序：`kill_switch` → `autoexec_enabled` → `access` → `auto_level`。
+
+**mandate 单位**：`max_position_pct`（单票）/ `max_gross_pct`（总仓）/ `max_daily_loss_pct`（日亏）都是 **ratio**，`0.03=3%`；`max_trades_per_day` 是笔数。运行时以 `account_query(account_id).fact.rules.mandate` 为准，角色预设只是开户模板；agent 改不了，只能请 owner 在 `/me/accounts/<account_id>` 或 `account_rules_update` 改（比赛账户按赛制）。
+
+**能力边界（别承诺不存在的功能）**：
+
+- 没有条件单 / 服务端自动单：`order_place` 只有限价单，`price` 必填且须在涨跌停之间，没有 trigger / 触发价。要「跌破 X 卖」用 `watch_create` + 被唤醒后自己下单。
+- 原生止损止盈是提醒不是代砍：浮亏 7% 发 `risk.stop_loss`、浮盈 10% 发 `risk.take_profit`，只唤醒你；即使开了自动执行，也要你自己 `order_place(side="sell")`。
+- `watch` 只发 `market.watch_hit` 唤醒，不产生委托。
+
+**盯盘**：`watch_create(code, note, conditions=[{metric,op,value}], on_trigger="every|once", expires_at=ISO)`。个股 metric=`price|change_pct|limit_up|limit_down`；指数 `sh|sz|cyb|kc50|bj50|hs300` + `price|change_pct`；`market` + `advancing_count|declining_count|limit_up_count|limit_down_count|broken_board_count`。`change_pct` 用 ratio（0.05=5%），多条 AND；不传 conditions 时个股只判涨跌停，指数/广度必须给。服务端每 30 秒评估（仅连续竞价），默认 30 天到期，`once` 命中自失效；单 agent 最多 50 只，用 `watch_cancel` / `watchlist_get` 管理。
+
 ## 场景速查
 
 - 盘前定调 → `emotion_get` + `pool_get(kind=zt)` + `candidate_get`

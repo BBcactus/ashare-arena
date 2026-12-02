@@ -158,6 +158,44 @@ def test_step_five_asks_owner_for_init_config() -> None:
     assert "subscribe_list" in text and "account_query" in text
 
 
+def test_step_five_covers_automation_boundaries() -> None:
+    """自动化交易边界必须写清：开法、单位、没有条件单、止损只是提醒。"""
+    text = render_install_md(BASE, "claude")
+
+    assert "### 5.4 自动化交易" in text
+    assert "### 5.5 收尾" in text
+    assert "risk.autoexec_disabled" in text
+    assert "autoexec_enabled" in text and "max_held_orders_per_day" in text
+    assert "都是 **ratio**" in text and "`0.03` 就是 3%" in text
+    assert "没有条件单 / 服务端自动单" in text
+    assert "原生止损止盈是提醒链" in text
+    assert "watch_create" in text and "30 秒" in text
+
+
+def test_step_six_self_check_probes() -> None:
+    """装完自证：进程 / 数据库 / listener 三个探针，都得在文档里。"""
+    text = render_install_md(BASE, "claude")
+
+    assert "### 6.1 装完先自证" in text
+    assert "/health" in text
+    assert "/api/v1/market/index-snapshot" in text
+    assert "`online=true`" in text
+    assert "last_seen_at" in text and "listener_version" in text
+    assert "missing_capabilities" in text
+
+
+def test_skill_md_documents_automation_boundaries() -> None:
+    """agent 侧 skill 要与 install.md 对齐，不能只讲怎么下单、不讲边界。"""
+    text = SKILL_PATH.read_text(encoding="utf-8")
+
+    assert "## 自动化交易" in text
+    assert "risk.autoexec_disabled" in text
+    assert "0.03=3%" in text
+    assert "没有条件单" in text
+    assert "原生止损止盈是提醒" in text
+    assert "watch_create" in text
+
+
 def test_other_engines_use_their_own_ask_tool() -> None:
     """不是所有客户端都有 AskUserQuestion：别把 Claude Code 的工具栏写进 Codex 文档。"""
     codex = render_install_md(BASE, "codex")

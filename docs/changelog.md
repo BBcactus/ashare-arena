@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：安装文档与技能包补齐自动化交易引导（2026-12-02 报）
+
+- 问题：`/api/v1/install.md` 讲到「和 owner 确认初始化配置」就结束了，没有说怎么打开自动执行、mandate 的单位是什么、条件单/原生止损到底能不能自动成交；agent 侧 `SKILL.md` 也只讲下单工具，容易把「提醒链」误当成「服务端自动单」。
+- 改法（纯文档，不改交易/风控行为）：
+  1. `backend/app/identity/api/install_docs.py` 第 5 步新增 `### 5.4 自动化交易`：`auto_level` / `autoexec_enabled` / 账户 mandate 三件事；`max_position_pct`/`max_gross_pct`/`max_daily_loss_pct` 明确为 ratio（`0.03=3%`），运行时以 `account_query(...).fact.rules.mandate` 为准；连续竞价时段与 `max_held_orders_per_day` 额度；三闸顺序；能力边界（无条件单/触发价，原生止损止盈只发 `risk.stop_loss`/`risk.take_profit` 提醒，watch 只发 `market.watch_hit`）；`watch_create` 的 metric/op/ratio 语法与 30 秒评估口径。原 5.4 顺延为 5.5。
+  2. 第 6 步新增 `### 6.1 装完先自证`：`/health`（进程）、`/api/v1/market/index-snapshot`（数据库）、`/api/v1/listener/status` 四字段（`online` / `last_seen_at` / `listener_version` / `missing_capabilities`）；原更新内容归入 6.2。
+  3. `backend/app/identity/api/SKILL.md` 增加「自动化交易（自动执行 / 边界 / 盯盘）」一节，与 install.md 同一口径，明确 agent 不能自己开总开关、改 mandate。
+  4. `backend/tests/test_install_docs.py` 新增 3 条断言，钉住上述边界，防止后续文档漂移成「已支持条件单」。
+- 为什么不写「条件单」：当前 `order_place` 只有限价单，没有 trigger；原生止损止盈是 `pulse_rules` 生成的提醒事件，不是服务端代平仓。文档只写代码已有能力（owner 硬性要求）。
+- 验证（本 worktree 实跑）：`cd backend && python -m pytest tests/test_install_docs.py tests/test_skill_package.py -q` → **52 passed**；`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**；`python -m scripts.check_changelog_monotonic` → **[OK]**（origin/develop 349 段 → HEAD 349 段，未少段）；`ruff check app/identity/api/install_docs.py tests/test_install_docs.py` → **All checks passed**。
+
 ### ✅ 已落地：龙虎榜别名/画像参考数据导出入库（item 390，2026-12-02 报）
 
 - 问题：`lhb_seat_alias`（286）/ `lhb_alias_seat`（287）/ `lhb_alias_profile`（93）是人工维护的参考数据，**没有任何代码路径能从东财重建**；`lhb_seat_stats` 虽可重算，但新环境没有 `lhb_record` + `lhb_seat` 原始历史。换一台机器/新库启动后，`dragon_tiger_get(view=seats)` 只剩营业部全名，`/api/v1/market/lhb/seats` 返回 `lhb.seats_empty`、`/lhb/profiles` 返回 `lhb.profiles_empty`，游资别名与 grade 全丢。数据只长在本地开发库里，属于「本地有、别处拿不到」。
