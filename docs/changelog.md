@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：LHB 席位收益在 adj_close 缺失时回退 close（2026-12-02）
+
+- 现场（#251 后续）：`seat_events_with_returns` 算出的 `ret1/ret3` 恒 NULL，导致 `lhb_seat_stats` 的 `ret1_mean/ret3_mean/win1` 全是 NULL，收益补齐无从生效。
+- 根因：计算侧只对**基准日**做了 `adj_close` 缺失回退 `close`，**后续日**仍写死只读 `adj_close`（`backend/app/marketdata/application/lhb_stats.py` 旧 374-387 行）；而 `kline_daily.adj_close` 全库 0 非空值——采集链 `CollectDailyKline` 只落原价主列，`upsert_kline_daily` 的 rows 与 `DailyBar` 都没有 adj 字段，迁移 `20261119_cffde048cd01` 只加列不写值，东财 `get_daily_kline` 固定 `fqt=0`、腾讯固定 `fq=""`。所以「下一根 bar 的 adj 为 NULL 就放弃」必然命中。
+- 取舍：**选 b（计算侧回退），不落 adj_close**。理由：①源侧确有 fqt=1/qfq 能力，但 qfq 锚定抓取当日，存量行在下次除权后就过期，新旧行混用会算出假收益；②只给未来行写 adj 仍需回填才修历史，而回填要 owner 点头；③原价是唯一事实，docs/data-model.md §kline_daily 已定「raw 主存、adj 派生」；④docstring 与文档本来就承诺「缺失回退 close」，属实现漏了半截。**不做一端 adj 一端 close 的混算**：`_return_basis()` 要求基准日与后续日都有 `adj_close` 才用复权价，否则两端统一 `close`，避免回填到一半时把除权跳空算成涨跌。
+- 改法（`backend/app/marketdata/application/lhb_stats.py`）：新增 `_return_basis` / `_pair_return`，`ret1`/`ret3` 各按同一口径取价；`next_lianban` 不变（本来就只用未复权 close）；`refresh_seat_stats` 的 evidence 改为「adj_close，缺失回退 close」。契约文档 `docs/data-model.md` §席位刷新口径补「单笔两端同口径」判定。**无迁移、无采集改动、未动任何真实数据。**
+- 测试（真实退出码）：`pytest tests/test_lhb_stats.py tests/test_lhb_alias.py tests/test_lhb_payload.py tests/test_lhb_seat_tags.py tests/test_lhb_seed.py tests/test_lhb_sync_window.py -q` → **56 passed, 1 skipped**（skip 是写库用例，需 `ARENA_TEST_WRITE_DB=1` 一次性库）。新增 5 条：全 NULL 用 close 算 T+1/T+3、两端有 adj 用复权价、基准日有 adj/后续无时统一回退 close（防混算）、无可用价保持 None、基准价 0 保持 None。`ruff check` 改动 3 文件 → All checks passed；`mypy` 改动源文件与 HEAD 基线 worktree 逐行 diff → 两侧均 9 errors（存量，行号平移），**0 新增**。
+- 历史回填步骤（**留给 owner 决定，未执行**）：①确认本 PR 已合入并部署；②在目标库上先 `cd backend && python -m scripts.backfill_lhb_seat_stats --dry-run` 核对窗口/席位数与收益非空；③确认后 `--apply` 重算 `lhb_seat_stats`，随后 `seat-stats` 每日 20:05 任务自然接棒。前置：`lhb_seat` 与 `kline_daily` 覆盖同一窗口（90 个日历日），且只写 `n_buy>=8` 的 active 席位。
+- 剩余风险：①回退到 close 后，除权除息日（送转/分红落在 D→D+3 内）的收益会偏，LHB 事件股窗口短、概率低但非零；②真实复权口径要等采集侧落 adj 且历史回填完成，届时同一函数会自动切到 adj（两端齐才切）；③写库用例与 `test_lhb_seed` 依赖可连的 PG，本次 seed 用例在外层事务回滚、未留脏数据。
+
 ### ✅ 已落地：`sync_runner --what kline` gap 分支重复 as_of 关键字崩溃（2026-12-02）
 
 - 现场：137 上 `--what kline` 在「gaps 非空且 inserted==0」（重复跑 / 周末 / 上游挂）时抛 `TypeError: got multiple values for keyword argument 'as_of'`，gap 分支整段记账中断。137 当时热修（`{**payload, "as_of": ...}`，备份 `.bak-asof-20261202`）但不在 git。

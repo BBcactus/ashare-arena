@@ -710,6 +710,9 @@ updated_at / ingested_at        timestamptz
 - 同一 `(trade_date, code)` 的多条榜单记录按事件去重，同侧金额取最大值再累加——`lhb_seat`
   一只票可能同时出现在多个榜单，直接求和会重复计钱。
 - `ret1_mean`/`ret3_mean`/`win1` 用 `kline_daily.adj_close`（缺失回退 `close`）做 D→D+1 / D→D+3；
+  **回退按「单笔两端同口径」判定**：基准日与后续日都有 `adj_close` 才用复权价，否则两端统一用
+  `close`（不复权，除权除息日会偏），不允许一端 adj 一端 close 混算。现状 `adj_close` 全库为
+  NULL（采集侧只落原价），所以实际走 `close` 口径；精度损失只发生在除权日。
   `lianban_hit` 是「次日涨停且 T+2 继续涨停」的连板占比（不是单日涨停），涨跌幅按板块 10/20/30%。
 - 只写 `n_buy >= 8` 的活跃席位（旧版 184 行的下限），低于 8 次上榜不参与分位；分位按
   net_sum .30 / n_buy .20 / ret1 .20 / ret3 .10 / win1 .10 / lianban .10 加权，grade 切分
