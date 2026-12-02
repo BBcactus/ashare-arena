@@ -339,6 +339,14 @@ class TencentAdapter:
             raise DataUnavailable("腾讯指数快照返回空")
         return result
 
+    async def fetch_index_quotes(self, secids: list[str]) -> dict[str, IndexQuote]:
+        """直取上游、不读本适配器缓存：语义同 `get_index_quotes`。
+
+        给 `infrastructure/index_quotes.py` 的进程级缓存用（10s TTL 只由那一层
+        拥有）；腾讯这条链路本来就不做本地缓存，所以直接委托。
+        """
+        return await self.get_index_quotes(secids)
+
     async def get_quote(self, code: str) -> Quote:
         """单只实时行情（东财不可用时的兜底源）。"""
         c = normalize_code(code)
