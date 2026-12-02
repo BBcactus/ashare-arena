@@ -11,6 +11,26 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：wake.done 过期回执按 run 幂等拒绝（item 398 后续，2026-12-02）
+
+- 背景（item 398 / PR #250）：`/api/v1/agent/wake/done` 的过期回执当时报两种错——普通轮带 `expected_run_id` → 409 `wake.run_replaced`，批次轮带 `run_id` → 422「此回执的运行编号已失效」，listener 只能吞日志刷屏。更糟的是**不带 run 身份**的老回执按 `session_id` 收尾，会把平台已重投后正在跑的新一轮事件流关掉、把 wake 落 `done`。owner 拍板：按 run_id 幂等拒绝 + 旧包丢回执。
+- 服务端（`backend/app/shared/events/api/routes.py` + `application/wake.py`）：
+  1. `wake_done` 先做 agent 归属校验（403 `wake.not_owned` 保留，跨 agent 是审计事件，不静默吞）→ 锁 wake 行 → 重读当前 run → 用 `expected_run_id`（普通轮）或 `run_id`（批次）比对。判据 `expired = current is None or current.id != receipt_run_id or (wake is not None and wake.status != "done" and current.state != "running")`，命中即回 200 `{run_closed: false, idempotent: true, run_expired: true, reason: "expired"}` 并提前返回——**不进 `record_results`、不进 `CompleteWake`**，当前 run 与 wake 一个字节都不动。三态与 item 398 的 batch 口径一致：owned 正常收尾 / expired 幂等拒绝 / foreign 403。
+  2. 新增 `expired_receipt_fact()` 作为唯一过期回执形状；`CompleteWake.execute` / `RequeueUnexecutedWake.execute` 增 `expected_run_id` 参数与同款守卫（防御纵深：否则旧 listener 一句「上游拒绝」就能把新一轮重新塞回队列）。
+  3. 重复 done（run 已终态、wake 已 `done`）仍走原幂等分支，保留实测 token 用量的补写（item 224）。
+  4. 不带 run 身份的回执仍按 session 收尾（老包没有这个信号，兼容不能断），风险见下。
+- listener（`backend/app/agent/listener/client.py` + `daemon.py`，版本 1.2.3）：`ArenaClient.done` 把「过期回执」归一成已丢弃——新平台 200 + `run_expired`，旧平台 409 `wake.run_replaced` / 422 那句文案（错误信封的机器码在 `data.code`，文案只在兜底时看 `message`/`detail`），返回 `{"run_closed": false, "run_expired": true, "idempotent": true}` 且不上抛、不重试；`done()` 改用 `_shared()` 复用连接（也便于测试注入）。批次轮拿到 `run_expired` 后不写 `done`/`error`，不替新一轮发言。
+- 契约文档：`docs/agent-wake-flow.md` 新增 §1.4.2（三态表 + 判定顺序 + listener 策略 + 遗留风险），§1.4 末句改为「带 run 身份的回执按 run 判归属」；`docs/api-reference.md` `/agent/wake/done` 补过期语义；`docs/agent-listener.md` §8 补「过期回执不发言」。
+- 验证（真实退出码）：
+  - `pytest tests/test_event_hub.py tests/test_wake_untried.py tests/test_wake_timeout_retry.py tests/test_subscription_delivery_history.py tests/test_argument_guard.py tests/test_listener.py tests/test_listener_version_bump_gate.py -q` → **186 passed**（改前同一组合曾 185 passed + 1 failed：`test_subscription_delivery_history` 断言过期回执 422，已按新口径改为 200 + `run_expired`）。
+  - 新增用例：`test_event_hub.py::test_expired_done_receipt_never_closes_the_current_run`（过期回执返回过期事实、新 run 仍 running、wake 仍 running，再用新 run_id 正常落终态）、`::test_expired_unexecuted_receipt_cannot_requeue_the_new_round`；`test_wake_untried.py::test_expired_batch_receipt_is_idempotent_and_spares_new_round`（真库：批次过期 200 幂等 + retry run/wake 不受影响 + retry 正常收尾）；`test_server_prompt_snapshot.py` 的 409 断言改 200 并查库断言新 run 仍 running；`test_listener.py` 三条（错误分类、409/200/422 三种回执的丢弃、批次轮不写 done/error）。
+  - `ruff check` 改动 10 个文件 → `All checks passed!`；`mypy` 4 个源文件与 HEAD 基线 worktree 逐行 diff → **0 新增**（两侧均 150 errors / 23 files，存量）。
+  - `python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_listener_version_bump` → 通过（1.2.2 → 1.2.3）。
+- 剩余风险：
+  1. 不带 run 身份的回执（老 listener、无 `prompt_protocol`/`requires_snapshot` 的纯文本轮）仍无法与当前轮区分，按 session 收尾的老路径还在；彻底关掉要等老包升级后统一带 `expected_run_id`，再加最小 listener 版本门禁把更老的包判 `outdated`。
+  2. listener 仍会为过期回执发一次请求（旧平台的 200 可能只是幂等空转），只能事后丢弃，事前无法知道平台是否换过 run。
+  3. `get_run_by_session` 语义未改（优先最新 running，否则最新一条），MCP 的 `wake_done` 工具仍不带 `expected_run_id`；若 agent 在过期轮里直接调 MCP `wake_done`，按 `run_id` 判也走同一条过期守卫，但没有普通轮的 `expected_run_id` 通道。
+
 ### ✅ 已落地：聊天正文在「思考/工具调用结束」后消失（流式→落库交接）（2026-12-02）
 
 - 现场（owner）：「思考，和工具调用结束后，本来显示正文的，突然消失看不到正文，刷新一下才出现正文」，怀疑是之前做的 outcome 参数。

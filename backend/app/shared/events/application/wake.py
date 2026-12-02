@@ -57,6 +57,25 @@ def session_of(wake: WakeItem) -> str:
     return f"wake:{wake.id}"
 
 
+def expired_receipt_fact() -> dict:
+    """过期回执的幂等回执：**什么都没动**，尤其是当前 run 与唤醒状态。
+
+    `wake:{id}` 的 session 号是稳定的，同一唤醒被超时代关后会重新认领、开一条新
+    run——同一个 session 下就有多条历史 run。旧 listener 跑完上一轮时回调的
+    `wake.done` 带的是**已过期**的 run_id；如果按 session 收尾，会把正在跑的新一轮
+    关掉并把唤醒落成 done（`agent-wake-flow.md` §过期回执）。
+
+    所以这类回执一律按 run_id 判过期、原样回 `run_closed=False`：调用方（listener）
+    可以安全丢弃，运维在日志里能看出「确实收到过、只是没落地」。
+    """
+    return {
+        "run_closed": False,
+        "idempotent": True,
+        "run_expired": True,
+        "reason": "expired",
+    }
+
+
 def _room_id(payload: dict) -> int | None:
     """群聊轮次的房间号（`human.directive` 载荷里的 `room_id`）。
 
@@ -231,6 +250,11 @@ class CompleteWake:
     `usage` 是 listener 自报的 token 明细（item 111 / S1）。缺省即「未计量」——
     老 listener 不带这个字段，落 `token_measured=False` + 按每次估算记账，
     **不写 0**：写 0 等于宣称「这一轮没花钱」，预算就永远拦不住。
+
+    `expected_run_id` 是调用方认领时拿到的 run（新 listener 的非批轮、批次回执的
+    `run_id`）。**带了就以它为准**：与当前 run 不符即过期回执，回
+    `expired_receipt_fact()` 且不碰任何状态。不带就沿用老语义按 session 收尾——
+    老 listener 的纯文本唤醒没有 run 身份可对，这条兼容路径不能断。
     """
 
     store: EventStorePort
@@ -245,6 +269,7 @@ class CompleteWake:
         token_used: int = 0,
         usage: TokenUsage | None = None,
         unmeasured_charge: int | None = None,
+        expected_run_id: int | None = None,
         now: datetime | None = None,
     ) -> dict:
         now = now or now_utc()
@@ -254,6 +279,16 @@ class CompleteWake:
                 detail={"outcome": str(outcome)},
             )
         run = await self.store.get_run_by_session(session_id)
+        if expected_run_id is not None and (run is None or run.id != expected_run_id):
+            # 红线：过期回执绝不能按 session 关掉当前那一轮、更不能把唤醒落成 done。
+            # run=None 也走这里（历史行被清理 / 会话已不存在），幂等比 NotFound 更稳。
+            logger.info(
+                "wake.done 忽略过期回执：session=%s 回执 run=%s 当前 run=%s",
+                session_id,
+                expected_run_id,
+                run.id if run is not None else None,
+            )
+            return expired_receipt_fact()
         if run is None:
             raise NotFound("会话不存在", detail={"session_id": session_id})
         if run.state != RunState.RUNNING.value:
@@ -351,10 +386,21 @@ class RequeueUnexecutedWake:
         *,
         session_id: str,
         reason: str = "",
+        expected_run_id: int | None = None,
         now: datetime | None = None,
     ) -> dict:
         now = now or now_utc()
         run = await self.store.get_run_by_session(session_id)
+        if expected_run_id is not None and (run is None or run.id != expected_run_id):
+            # 与 CompleteWake 同一条红线：过期回执不关当前 run、不动队列 attempts，
+            # 否则旧 listener 一句「上游拒绝」就能把新一轮放回队列再跑一遍。
+            logger.info(
+                "wake.done（未执行）忽略过期回执：session=%s 回执 run=%s 当前 run=%s",
+                session_id,
+                expected_run_id,
+                run.id if run is not None else None,
+            )
+            return expired_receipt_fact()
         wake_id = _wake_id(session_id)
         wake = await self.store.lock_wake(wake_id) if wake_id is not None else None
         run_closed = run is not None and run.state == RunState.RUNNING.value

@@ -228,7 +228,11 @@ async def test_mixed_feed_receipts_retry_and_expiry(api_client, monkeypatch):
             retry, = await claim()
             assert retry["run_id"] != batch["run_id"] and retry["wake_id"] == batch["wake_id"]
             assert [e["event_id"] for e in retry["event_payload"]["events"]] == [first.event.id]
-            assert (await done(batch, event_results=[tick_ack])).status_code == 422
+            # 旧一轮的迟到回执：按 run_id 幂等拒绝（200 + run_expired），不再 422 刷噪音，
+            # 也不许碰正在跑的 retry（下一段用 retry 正常收尾来证明它没被关掉）。
+            stale = await done(batch, event_results=[tick_ack])
+            assert stale.status_code == 200, stale.text
+            assert stale.json()["data"]["run_expired"] is True
             acted = [{"event_id": first.event.id, "outcome": "acted", "summary": "计划已更新"}]
             for _ in range(2):
                 ack = (await done(retry, event_results=acted)).json()["data"]
