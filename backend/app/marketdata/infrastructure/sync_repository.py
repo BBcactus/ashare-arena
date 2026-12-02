@@ -981,6 +981,42 @@ class SqlSyncRepository:
             for code, volume, amount, close, source in result.all()
         }
 
+    async def kline_amount_gap_dates(
+        self,
+        *,
+        beg: date | None = None,
+        end: date | None = None,
+        codes: Sequence[str] | None = None,
+    ) -> dict[str, list[date]]:
+        """`amount` 为空但 OHLC 正常的存量行，按代码分组。
+
+        判据是 `amount IS NULL AND volume > 0 AND close > 0`：说明行本身不是
+        「缺数据当 0」的坏占位，只是当时那个源没给成交额（混源回补时先写进来的
+        腾讯行是典型）。0 值占位行走当日快照的 `repair_zero` 路径，不在这里处理。
+
+        补库脚本按代码一次拉 `[min, max]` 区间，再用 `upsert_kline_daily` 默认
+        分支只补 amount——重复跑不会命中已补过的行，OHLC/source 不动。
+        """
+        stmt = (
+            select(KlineDaily.code, KlineDaily.trade_date)
+            .where(
+                KlineDaily.amount.is_(None),
+                KlineDaily.volume > 0,
+                KlineDaily.close > 0,
+            )
+            .order_by(KlineDaily.code, KlineDaily.trade_date)
+        )
+        if beg is not None:
+            stmt = stmt.where(KlineDaily.trade_date >= beg)
+        if end is not None:
+            stmt = stmt.where(KlineDaily.trade_date <= end)
+        if codes:
+            stmt = stmt.where(KlineDaily.code.in_([normalize_code(code) for code in codes]))
+        gaps: dict[str, list[date]] = {}
+        for code, trade_date in (await self._session.execute(stmt)).all():
+            gaps.setdefault(code, []).append(trade_date)
+        return gaps
+
     async def active_security_codes(self) -> list[str]:
         """全部在市 A 股代码（`securities.status='active'`），日线回补的默认范围。"""
         result = await self._session.execute(

@@ -23,6 +23,7 @@ from sqlalchemy.dialects import postgresql
 
 from app.marketdata.application.collect_daily_kline import (
     CollectDailyKline,
+    _amount_gap,
     _zero_placeholder,
 )
 from app.marketdata.domain.models import DailyBar, DailySnapshot
@@ -41,7 +42,13 @@ INTRADAY = datetime(2026, 11, 23, 11, 0, tzinfo=CN_TZ)
 BEG = DAY - timedelta(days=9)
 
 
-def _bar(code: str, *, trade_date: date = DAY, close: str = "10.00") -> DailyBar:
+def _bar(
+    code: str,
+    *,
+    trade_date: date = DAY,
+    close: str = "10.00",
+    amount: str | None = "100000",
+) -> DailyBar:
     return DailyBar(
         code=code,
         trade_date=trade_date,
@@ -50,7 +57,7 @@ def _bar(code: str, *, trade_date: date = DAY, close: str = "10.00") -> DailyBar
         low=Decimal("9.80"),
         close=Decimal(close),
         volume=10000,
-        amount=Decimal(100000),
+        amount=Decimal(amount) if amount is not None else None,
         change_pct=Decimal("0.0123"),
         as_of=AFTER_CLOSE,
         ingested_at=AFTER_CLOSE,
@@ -228,13 +235,14 @@ def test_snapshot_only_writes_missing_and_zero_rows():
     assert result.stopped is None
 
 
-def test_snapshot_does_not_repair_tencent_null_amount_rows():
+def test_snapshot_fills_tencent_null_amount_without_repairing_ohlc():
     repo = FakeRepo(
         universe=["600000", "600002"],
         presence={
-            # 腾讯日线不返回成交额：amount=NULL 是正常形态，不是坏占位
+            # 腾讯日线不返回成交额：amount=NULL 是正常形态，不是坏占位；
+            # 但快照（东财）有官方 amount，存量行应「只补 amount」。
             "600000": (10000, None, Decimal("10.00"), "tencent"),
-            # 东财行 amount=NULL 才是「本应有却没有」，要修
+            # 东财行 amount=NULL 才是「本应有却没有」，走整行修复
             "600002": (10000, None, Decimal("10.00"), "eastmoney"),
         },
     )
@@ -246,9 +254,29 @@ def test_snapshot_does_not_repair_tencent_null_amount_rows():
 
     result = _run(use_case)
 
-    assert [bar.code for bar in repo.upserts[0][0]] == ["600002"]
-    assert repo.upserts[0][1] is True  # 只有东财坏占位走 repair_zero
-    assert result.snapshot == 1
+    assert [([bar.code for bar in rows], repair_zero) for rows, repair_zero in repo.upserts] == [
+        (["600002"], True),   # 坏占位：整行修复
+        (["600000"], False),  # 只缺成交额：默认 upsert 只补 amount
+    ]
+    assert result.snapshot == 2
+
+
+def test_snapshot_does_not_fill_amount_when_snapshot_has_none():
+    """快照本身没有 amount 时没有可补的值，腾讯行保持原样。"""
+    repo = FakeRepo(
+        universe=["600000"],
+        presence={"600000": (10000, None, Decimal("10.00"), "tencent")},
+    )
+    snapshot = FakeSnapshot([_bar("600000", amount=None)])
+    use_case = CollectDailyKline(
+        FakeSource(), repo.scope, throttle=0, snapshot=snapshot,
+        calendar=FakeCalendar(True),
+    )
+
+    result = _run(use_case)
+
+    assert repo.upserts == []
+    assert result.snapshot == 0
 
 
 @pytest.mark.parametrize(
@@ -266,6 +294,23 @@ def test_snapshot_does_not_repair_tencent_null_amount_rows():
 )
 def test_zero_placeholder_is_source_aware(state, expected):
     assert _zero_placeholder(state) is expected
+
+
+@pytest.mark.parametrize(
+    ("state", "bar_amount", "expected"),
+    [
+        (None, "100000", False),  # 没有行：走坏占位修复，不是「只缺 amount」
+        ((10000, None, Decimal("10.00"), "tencent"), "100000", True),
+        ((10000, None, Decimal("10.00"), "tencent"), None, False),  # 快照也没有值
+        ((10000, None, Decimal("10.00"), "eastmoney"), "100000", False),  # 走整行修复
+        ((10000, Decimal(0), Decimal("10.00"), "tencent"), "100000", False),  # 0 值占位
+        ((0, None, Decimal("10.00"), "tencent"), "100000", False),  # volume=0
+        ((10000, None, Decimal(0), "tencent"), "100000", False),  # close=0
+        ((10000, Decimal(100000), Decimal("10.00"), "tencent"), "100000", False),
+    ],
+)
+def test_amount_gap_only_for_normal_rows_missing_amount(state, bar_amount, expected):
+    assert _amount_gap(state, _bar("600000", amount=bar_amount)) is expected
 
 
 def test_snapshot_write_respects_explicit_codes_scope():
