@@ -356,6 +356,7 @@ async def lifespan(app: FastAPI):
                 salt=settings.proactive_glance_salt,
                 interval_seconds=settings.proactive_glance_interval_seconds,
                 mean_interval_minutes=settings.proactive_glance_mean_interval_minutes,
+                daily_cap=settings.proactive_glance_daily_cap,
             ).execute()
 
     if settings.proactive_glance_enabled:

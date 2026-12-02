@@ -2,7 +2,7 @@
 title: 事件订阅、投递与消费
 aliases: [事件流转, Event Subscription Flow]
 status: living
-updated: 2026-11-30
+updated: 2026-12-03
 tags: [doc/reference, domain/shared, domain/events, domain/agent]
 code_anchor: [backend/app/shared/events, backend/app/notification/application/dispatch.py, backend/app/agent/listener/daemon.py]
 ---
@@ -87,7 +87,7 @@ flowchart TD
 | `on` | 至少一个注册类型或能覆盖已注册类型的 `域.*`，任一命中即可。7 个 P0 类型在建 Agent 时默认订阅；订阅写接口强制保留的是 `agent.config_changed`，也可用 `agent.*` 覆盖。 |
 | `where` | 对整个策略共用，逐项读取 `payload` 顶层字段，所有条件都要成立。支持等值、`in`、`gt/gte/lt/lte`。例如 `{"code":{"in":["600000","000001"]}}` 也会过滤同策略下不带 `code` 的指令或配置事件。 |
 | `priority` | P 级（0 最急 / 2 最不急）。入队时换算成队列刻度 `2 - min(policy.priority, event.severity)`，认领按该刻度**降序**取，所以 P0 最靠前；`human.directive` 固定最高档 2。是否绕过发布预算取决于事件自身 severity。把订阅设为 0 只会提前排序。 |
-| `budget` | `quiet_hours` 取上海整点的左闭右开区间，支持跨午夜；同起止表示空区间。`max_wakes_per_day`、`max_tokens_per_day`、`cooldown_seconds_by_type` 与 `coalesce_ms` 分别控制当日新队列行数、token 上限、逐类型间隔和最早可领时间。 |
+| `budget` | `quiet_hours` 取上海整点的左闭右开区间，支持跨午夜；同起止表示空区间。`max_wakes_per_day`、`max_tokens_per_day`、`cooldown_seconds_by_type` 与 `coalesce_ms` 分别控制当日新队列行数、token 上限、逐类型间隔和最早可领时间。`max_severity`（0/1/2，缺省不过滤）是事件级别上限：**按 severity 数值**，高于上限（更吵）的事件照旧落库，但不叫醒该 Agent，P0 永远保留。数值越小越紧急（0=P0、2=P2），所以设 `1` 保留 P0+P1、丢 P2，设 `0` 只留 P0；配错时按「不过滤」降级，不会把整条链路静音。 |
 
 owner 通过 `GET/PUT /api/v1/my/agents/{id}/subscription` 读取或整条替换，也可用子路径 `PATCH …/budget` 只改每日唤醒数、`PUT …/types/{type}` 改一类的订阅和间隔。从 `market.*` 取消一项，会保留当前注册表中原先被覆盖的其他具体类型。Agent 通过 MCP `subscribe_list` / `subscribe_update` 对应 `GET/PATCH /api/v1/agent/subscription`。PATCH 保留省略的字段，显式传入 `budget` 会替换整个预算对象。修改只影响随后发生的匹配，旧队列另有状态。[订阅路由](../backend/app/shared/events/api/subscription_routes.py)
 
@@ -97,7 +97,7 @@ owner 通过 `GET/PUT /api/v1/my/agents/{id}/subscription` 读取或整条替换
 
 | 顺序 | 判断 | 结果与证据 |
 |---|---|---|
-| 1 | `on` 是否覆盖类型，`where` 是否匹配载荷；若有可解析的 `target_agent_id`，是否指向本 Agent | 类型/条件不符、或明确点名别人时直接略过，不写跳过明细。显式点名同样要求先订阅。 |
+| 1 | `on` 是否覆盖类型，`where` 是否匹配载荷，`max_severity` 是否放行事件级别；若有可解析的 `target_agent_id`，是否指向本 Agent | 类型/条件/级别不符、或明确点名别人时直接略过，不写跳过明细。显式点名同样要求先订阅。级别上限只影响这次投递，事件本身仍已落库。 |
 | 2 | `origin == agent:{本 Agent ID}`，且从事实入库至匹配不足 60 秒 | 记 `reflow`，避免动作立即叫醒自己。 |
 | 3 | `agent.*` 有合法 `payload.agent_id` 时限该 Agent；`trading.*` / `risk.*` 有合法 `account_id` 且装配了受众查询时，限绑定未撤销且状态 active 的 Agent | 范围外为 `scoped_out`。空受众集合导致零唤醒；缺 ID、ID 无效或未装配账户查询时，仍在其他已匹配者中分发。其他前缀不会仅因带 `agent_id` 而自动定向；`subject_id` 本身也不选收件人。 |
 | 4 | 非 P0 先过静默，再过每日唤醒数与 Agent 日 token 限额 | 分别记 `quiet_hours`、`wake_budget`、`token_budget`。日界线取上海零点，用 `wake_queue.created_at` 计新增唤醒，用 `run_record.started_at` 归日并求和 `token_billed`。**资讯例外**：命中静默的资讯批不跳过，改为累计到静默结束（`run_after=quiet_until`），追加不占新名额、也不写 `subscription_skip`；其余类型静默照样只落库。 |

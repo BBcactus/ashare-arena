@@ -107,6 +107,8 @@ class SubscriptionBudgetBody(BaseModel):
     max_tokens_per_day: StrictInt | None = Field(None, gt=0)
     quiet_hours: list[StrictInt] | None = None
     coalesce_ms: StrictInt | None = Field(None, ge=0)
+    #: 事件级别上限（按 severity 数值：0=P0 最急 / 2=P2 最不急）。缺省不过滤。
+    max_severity: StrictInt | None = Field(None, ge=0, le=2)
 
 
 async def _owned_agent_id(session, user, agent_id: UUID) -> UUID:
