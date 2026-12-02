@@ -83,6 +83,7 @@ def test_prompt_has_no_memory_or_recent_sections() -> None:
         "role",
         "playbook",
         "capabilities",
+        "workspace",
         "tools",
         "subscriptions",
         "config",
