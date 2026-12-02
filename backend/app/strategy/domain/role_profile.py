@@ -146,7 +146,7 @@ _RUN_PROFILE_KEYS = frozenset(_BASE_RUN_PROFILE)
 _BUDGET_KEYS = frozenset({"max_tokens_per_day", "max_runs_per_day", "max_cost_per_day_cny"})
 _OUTPUT_CONTRACT_KEYS = frozenset({"deliverable", "format", "sections", "requires_evidence"})
 
-#: 默认启用的 prompt 段。system 11 段由 listener 强制保留，动态段由本轮数据决定是否渲染。
+#: 默认启用的 prompt 段。system 12 段由 listener 强制保留，动态段由本轮数据决定是否渲染。
 _PROMPT_SECTIONS: tuple[str, ...] = (
     "platform",
     "who",
@@ -155,6 +155,7 @@ _PROMPT_SECTIONS: tuple[str, ...] = (
     "role",
     "playbook",
     "capabilities",
+    "workspace",
     "tools",
     "subscriptions",
     "config",

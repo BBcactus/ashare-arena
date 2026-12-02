@@ -1,9 +1,9 @@
-"""prompt 分层（item 273-S1）：system 11 段一次组装冻结，重建只认 `rebuild_key`。
+"""prompt 分层（item 273-S1）：system 12 段一次组装冻结，重建只认 `rebuild_key`。
 
 这里锁死四件事，任何一条破了都会让在线会话无谓重建（每次约 18 万 token，见
 `docs/design/system-prompt-composition.md` §1）：
 
-1. **system 段** = `PROMPT_SECTION_KEYS` 全部 11 段（role / playbook 也在里面），
+1. **system 段** = `PROMPT_SECTION_KEYS` 全部 12 段（role / playbook 也在里面），
    动态段只剩 `situation` / `owner_notes`——所以 inline 的 static + dynamic == full；
 2. **重建判据换成 `rebuild_fingerprint`**：唤醒来源、事件类型、`access`、brief / 角色文案 /
    打法文案怎么变都不重建（改了只发 `agent.config_changed` 通知）；
@@ -196,7 +196,7 @@ def test_owner_and_competition_change_forces_rebuild() -> None:
 
 
 def _full_ctx(**overrides) -> WakeContext:
-    """11 段全出现的上下文：owner / 比赛 / 订阅都有快照（`owner`、`competition` 是条件段）。"""
+    """12 段全出现的上下文：owner / 比赛 / 订阅都有快照（`owner`、`competition` 是条件段）。"""
     base: dict[str, object] = {
         "owner_user_id": 42,
         "owner_name": "阿草",
@@ -274,7 +274,7 @@ def test_playbook_follows_event_type() -> None:
 
 
 def test_required_sections_survive_minimal_profile() -> None:
-    """角色档位只挑动态段；system 11 段是硬保留（权限口径与收尾契约不能被配掉）。"""
+    """角色档位只挑动态段；system 12 段是硬保留（权限口径与收尾契约不能被配掉）。"""
     split = split_prompt(_full_ctx(prompt_profile={"sections": ["situation"]}))
     keys = [section.key for section in split.sections]
 

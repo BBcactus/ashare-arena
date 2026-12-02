@@ -111,7 +111,7 @@ docs/changelog.md：基线 origin/develop 267 段 → 结果 HEAD 266 段（新�
 1. **与 275 账户字段的衔接**：`role` 段的允许板块/打法来自 `/agent/me`（275 已切到默认账户规则），
    `config` 段的 mandate 也来自 `/agent/me`。若某个账户做了「非默认账户」绑定，`/agent/me` 仍返回
    默认账户口径——S1 没有按「本次用哪个账户」区分，属已知口径（与本片无关，S2b 的资金变化通知会先撞上）。
-2. **`watch_count` 只给计数**：明细靠 `watch_list`；`environment` 现在多一次 `count(*)`，成本可忽略。
+2. **`watch_count` 只给计数**：明细靠 `watchlist_get`；`environment` 现在多一次 `count(*)`，成本可忽略。
 3. **`playbook` 属 system**：复用的会话看到的是首次组装那轮的模板（设计稿 §3.6 既定取舍，S3 由
    `event_delta` 纠正）。
 4. **老服务端**：没有两个新端点时 `owner` / `competition` 缺席、`watch_count=None` 不渲染，其余段照常；

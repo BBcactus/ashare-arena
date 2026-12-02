@@ -211,7 +211,7 @@ ROLE_SECTION_TITLE = "**角色设定**"
 HANDOFF_TITLE = "## 交接摘要（上一会话已轮换，你是接手的新会话）"
 
 #: system 段的键与注入顺序（`docs/design/system-prompt-composition.md` §2.1）。
-#: 这 11 段全部进 system 通道、session 内一次组装后逐字节不变；`competition` 是条件段
+#: 这 12 段全部进 system 通道、session 内一次组装后逐字节不变；`competition` 是条件段
 #: （没参赛时整段不出现，也不留标题）。
 PROMPT_SECTION_KEYS: tuple[str, ...] = (
     "platform",
@@ -221,6 +221,7 @@ PROMPT_SECTION_KEYS: tuple[str, ...] = (
     "role",
     "playbook",
     "capabilities",
+    "workspace",
     "tools",
     "subscriptions",
     "config",
@@ -244,7 +245,7 @@ DYNAMIC_SECTION_KEYS: tuple[str, ...] = (
 ALL_SECTION_KEYS: tuple[str, ...] = PROMPT_SECTION_KEYS + DYNAMIC_SECTION_KEYS
 
 #: 走 system 提示词通道的**静态段**：system 全段一次组装冻结，之后只有 `rebuild_key`
-#: 变化才重建会话。这 11 个键在任何角色档位下都强制保留（权限口径与收尾契约是运行必需）。
+#: 变化才重建会话。这 12 个键在任何角色档位下都强制保留（权限口径与收尾契约是运行必需）。
 STATIC_SECTION_KEYS: frozenset[str] = frozenset(PROMPT_SECTION_KEYS)
 
 #: 角色档位关不掉的段（`prompt_profile.sections` 里给了也会被放回）。
@@ -302,7 +303,9 @@ def static_fingerprint(static_text: str) -> str:
 #: v3（item 368）：tools 段只留工具名、competition 段改成清单表格 —— 文本格式变了，
 #: 不 +1 的话旧会话会继续用旧 system，agent 看到的与代码不一致。
 #: v4（item 377）：competition 段加「处境 + 要求」、新增 4 个赛事事件源的玩法与处境渲染。
-PROMPT_BUILD_VERSION = 4
+#: v5（item 392）：capabilities 段补「主动用机制」、新增 workspace 段（工作区文件 + 记忆规则），
+#: 并把配置段里错误的 `watch_list` 改成 `watchlist_get` —— 文本变了，存量会话要重建一次。
+PROMPT_BUILD_VERSION = 5
 
 
 def rebuild_fingerprint(me: Mapping[str, Any], competition_sig: str) -> str:
@@ -574,7 +577,7 @@ class WakeContext:
     autoexec_enabled: bool | None = None
     auto_level: str = ""
     can_write: bool | None = None
-    #: 当前盯盘条数（`watch_list` 的 count）；`None` = 不知道，不写数量
+    #: 当前盯盘条数（`watchlist_get` 的 count）；`None` = 不知道，不写数量
     watch_count: int | None = None
     #: 唤醒预算（`/agent/me` 的 budget）；空 = 按平台默认
     wake_budget: dict[str, Any] = field(default_factory=dict)
@@ -756,6 +759,10 @@ def _who(ctx: WakeContext) -> str:
             "你的权限边界与委托额度以服务端下发的 mandate 为准：越权下单会被风控直接拒单，"
             "不要自己推算额度。"
         ),
+        (
+            "接入平台后先用 `agent_whoami` 核对 `agent_id` 与名字；和你记录或 owner 说的不一致，"
+            "就停下来问 owner，不要用错身份继续。"
+        ),
     ]
     return "## 你是谁\n\n" + "\n".join(lines)
 
@@ -792,6 +799,10 @@ def _who_non_trader(ctx: WakeContext) -> str:
         "**你没有下单权限**：`order_place` / `order_cancel` 不在你的工具清单里，"
         "平台在用例层也会拒 `role.trading_disabled`——不要尝试绕过，也不要把「建议买入」写成已执行。"
     )
+    lines.append(
+        "接入平台后先用 `agent_whoami` 核对 `agent_id` 与名字；和你记录或 owner 说的不一致，"
+        "就停下来问 owner，不要用错身份继续。"
+    )
     return "## 你是谁\n\n" + "\n".join(lines)
 
 
@@ -808,10 +819,10 @@ def _role_section(ctx: WakeContext) -> str:
 
 
 def _capabilities(ctx: WakeContext) -> str:
-    """能力清单段（system）：能不能交易 / 本机 / 出网 + 技能包入口。
+    """能力清单段（system）：能不能交易 / 本机 / 出网 + 技能包入口 + 主动用机制。
 
-    只写「能做哪一类」，不列工具名（工具在下一段）也不写额度（额度在「当前配置」）。
-    技能包只给入口：`references/` 全量列出来既占 system 又永远不全。
+    只写「能做哪一类、什么时候该主动用」，不列工具名（工具在后面的工具段）也不写额度
+    （额度在「当前配置」）。技能包只给入口：`references/` 全量列出来既占 system 又永远不全。
     """
     lines = [
         "## 你能做什么",
@@ -819,6 +830,14 @@ def _capabilities(ctx: WakeContext) -> str:
         "- 看：行情、涨停池、龙虎榜、情绪、板块、账户与成交，都用工具查。",
         "- 记：笔记、桌面状态、计划、议程、产出文件。",
         "- 排：给自己排下一次唤醒，给 owner 留消息。",
+        (
+            "- 主动：把「等」和「记」交给机制，不要空转。平台没有条件单，也不会替你自动下单"
+            "或砍仓：等明确的行情条件（价位、涨跌幅、涨跌停、板块广度）就设盯盘条件，触发只是"
+            "唤醒你，判断变了就撤掉；止损和失效是你写的判断线，条件到了由你决定执行。等一个"
+            "时点就在议程里写清到时要回答什么，只想到点叫醒就排下一次唤醒；动手前把设想写进"
+            "计划（触发 / 仓位 / 止损 / 失效）。owner 开了「自动执行」时，平台事件唤醒可在连续"
+            "竞价按额度自主下单（总开关在 owner 手上）；被拒就提醒 owner，不要重试。"
+        ),
     ]
     if is_trader(ctx):
         lines.append("- 交易：可下单，受 mandate 与当次授权约束。")
@@ -833,6 +852,72 @@ def _capabilities(ctx: WakeContext) -> str:
     lines.append(
         "- 技能包 `ashare-arena` 已安装（`~/.claude/skills/ashare-arena/`）："
         "先读 SKILL.md 的场景速查，按需再读 `references/`，不要一次全读。"
+    )
+    return "\n".join(lines)
+
+
+def _workspace_section(ctx: WakeContext) -> str:
+    """工作区与长期记忆段（system）：文件用途、必读 / 按需、记忆写在哪里。
+
+    只写不变的工作方式；记忆索引与具体结论分别在动态 `memory` 段和工具返回里，不进 system。
+    """
+    lines = [
+        "## 工作区与长期记忆",
+        "",
+        ("工作区是你跨会话的档案，不是本轮草稿纸：一次性的行情、流水和下单记录留给工具查；"
+        "会反复用到的约定、判断依据和方法才沉淀成文件。"),
+        "",
+        "### 文件与目录",
+        "",
+    ]
+    if ctx.local_tools_allowed:
+        lines.extend(
+            [
+                ("- `AGENTS.md`（必读）：与 owner 的长期协作约定和工作方式。新会话第一轮先读；"
+                "约定变了主动更新。"),
+                ("- `SOUL.md`（必读）：你的长期职责、工作方式、与 owner 的边界。和 AGENTS.md "
+                "一起建立上下文；职责或边界变了更新这里。"),
+                ("- `MEMORY.md`（必读索引）：长期记忆入口，一行一个事实并注明日期。只放跨会话仍"
+                "成立的内容；失效条目改掉或删掉，不堆同义条目。"),
+                ("- `memory/<topic>.md`（按需）：一个主题的详情（个股 / 板块研究、策略假设与验证、"
+                "复盘教训）。写完在 `MEMORY.md` 留一行索引。"),
+                ("- `outputs/<kind>/<日期>-<名字>.md`（按需）：复盘、研究等产出的正本；"
+                "用产出工具上传快照，用列表 / 读取工具回看。消息会过期，档案不会。"),
+                ("- `runs/`、`.arena-meta.json`、`.greeted`、`outbox.db`、`api-key`：平台运行记录"
+                "与凭据，不要修改、不要引用其内容；`api-key` 绝不写进记忆、笔记或产出。"),
+                "- `CLAUDE.md`：本机 CLI 的转发入口（内容只有 `@AGENTS.md`），不用单独维护。",
+                "",
+                ("**什么时候读**：新会话或长期上下文丢失时，读 `AGENTS.md` + `SOUL.md`，再读 "
+                "`MEMORY.md` 索引，只按本轮话题打开相关的 `memory/<topic>.md`；之后每轮先看"
+                "「你记得的事」里的索引，不重读全文，需要细节再 Read。做判断前先用立场 / 笔记 / "
+                "计划 / 议程的读工具看已有内容，别重复创建。文件缺失就跳过，不要报错或自己造一个。"),
+            ]
+        )
+    else:
+        lines.append(
+            "- 本机工具已关闭：工作区文件不可读写；长期记忆仍以「你记得的事」里的索引和记忆工具为准。"
+        )
+    lines.extend(
+        [
+            "",
+            "### 记忆写在哪里",
+            "",
+            ("- 跨会话仍成立的事实与约定 → `MEMORY.md`，一行一条带日期；结论变了改原行，"
+            "不追加同义条目。"),
+            "- 一个主题的证据链、验证过程和教训 → `memory/<topic>.md`，并在 `MEMORY.md` 留索引。",
+            ("- 一次可复核的判断 → `note_add`（claim / evidence / confidence / as_of）；"
+            "笔记只能追加，写错再写一条更正。"),
+            ("- 当前立场与关注点 → `desk_set` 覆盖更新（论点 / 观察清单 / 待解问题 / 约束），"
+            "不要写成流水账。"),
+            ("- 可执行的交易设想 → `plan_create` 写全触发 / 仓位 / 止损 / 失效条件；"
+            "推进状态用 `plan_update`，正文变了建新计划。"),
+            ("- 未来某时点要处理的事 → 到时要回答具体问题用 `agenda_add`，只是到点叫醒用 "
+            "`wake_schedule`；议程处理完用 `agenda_done`，有结论先 `note_add` 再把 "
+            "result_note_id 挂上。"),
+            ("- 值得留档的报告、复盘 → 写进 `outputs/` 并用 `output_write` 上传；"
+            "回看用 `output_list` / `output_read`。不要用聊天消息代替档案。"),
+            "- 不写进记忆：密钥、下单 / 成交流水、会很快过期的盘口数字（平台已有记录，工具能查）。",
+        ]
     )
     return "\n".join(lines)
 
@@ -1182,7 +1267,7 @@ def _config_lines(ctx: WakeContext) -> str:
         writable = "" if ctx.can_write is None else f"；可写：{'是' if ctx.can_write else '否'}"
         lines.append(f"- 自动执行：{autoexec}；操作档位：{level}{writable}")
     if ctx.watch_count is not None:
-        lines.append(f"- 盯盘：{ctx.watch_count} 个（明细用 `watch_list` 查）")
+        lines.append(f"- 盯盘：{ctx.watch_count} 个（明细用 `watchlist_get` 查）")
     lines.append(
         "- 本段是会话创建时的快照；之后配置变更以 `agent.config_changed` 事件为准，"
         "权限与额度以平台实际校验为准。"
@@ -1213,7 +1298,7 @@ def _playbook_section(ctx: WakeContext, profile: Mapping[str, Any]) -> str:
 def resolve_prompt_profile(raw: Mapping[str, Any] | None) -> dict[str, Any]:
     """把服务端下发的 `prompt_profile` 归一成一份可用的角色档位。
 
-    未知键忽略（向前兼容 S4 的字段）；`sections` 里的未知名字丢掉、system 11 段的键即使被
+    未知键忽略（向前兼容 S4 的字段）；`sections` 里的未知名字丢掉、system 12 段的键即使被
     关掉也放回（权限口径与收尾契约不可配置）。`max_chars` 只收非负整数，0 = 不设上限。
     """
     profile: dict[str, Any] = {
@@ -1812,8 +1897,9 @@ def _session_memory(ctx: WakeContext, memory_index: str) -> PromptSection:
         lines.append(memory_index.strip())
     if ctx.local_tools_allowed:
         lines.append(
-            "阅读 `AGENTS.md` 和 `SOUL.md` 恢复长期协作约定。"
-            "已记录的事实见 `MEMORY.md`，主题详情见 `memory/`。"
+            "工作区里有 `AGENTS.md` / `SOUL.md` / `MEMORY.md` / `memory/`："
+            "记忆索引用上面的；要细节或要恢复长期约定时，按「工作区与长期记忆」段按需 Read，"
+            "不要每轮全读。"
         )
     lines.append(
         "按需调用 `desk_get` 查看立场、`note_list` 查日记、"
@@ -2181,7 +2267,7 @@ def build_resume_sections(
 
     `--resume` 已经把上一轮的身份、desk、笔记、owner 指令全部带回来了，
     这里只补「这一轮新发生了什么 + 当次授权」，避免每次重灌 3.6KB 上下文。
-    **静态段一概不发**（item 273 S1）：system 11 段在会话创建时注入过一次，续用轮
+    **静态段一概不发**（item 273 S1）：system 12 段在会话创建时注入过一次，续用轮
     再发会重复且破坏 `rebuild_key` 的语义（要更新 system 就重建会话，不是补发）。
     记忆索引每轮都补：本地文件可能刚被同步/冲突另存，上一轮的索引已经过期。
     `config_delta` / `capital_delta`（item 273-S2）也在这里补：会话创建后发生的配置与
@@ -2353,13 +2439,13 @@ def build_prompt_sections(
     event_delta: EventDelta | None = None,
     memory_index: str = "",
 ) -> list[PromptSection]:
-    """拼出一次唤醒的完整 prompt 分段（system 11 段 + 动态段）。
+    """拼出一次唤醒的完整 prompt 分段（system 12 段 + 动态段）。
 
     段顺序固定（`docs/design/system-prompt-composition.md` §2.1）：system 段按
     `PROMPT_SECTION_KEYS` 一次给全，动态段（`situation` / `owner_notes`）跟在后面——
     所以 inline 模式下 `static + "\\n\\n" + dynamic` 就等于 `full`。
 
-    `ctx.prompt_profile.sections` 决定哪些段出现（system 11 段强制保留）；`max_chars`
+    `ctx.prompt_profile.sections` 决定哪些段出现（system 12 段强制保留）；`max_chars`
     是角色设定 + 打法模板的合计上限，`playbooks` 覆盖同名打法模板。
 
     记忆（desk / 笔记）与最近事件**故意不在段里**：改由 `desk_get` / `note_list` /
@@ -2409,6 +2495,15 @@ def build_prompt_sections(
     if "capabilities" in wanted:
         sections.append(
             PromptSection("capabilities", "## 你能做什么", "static.prompt", _capabilities(ctx))
+        )
+    if "workspace" in wanted:
+        sections.append(
+            PromptSection(
+                "workspace",
+                "## 工作区与长期记忆",
+                "static.prompt",
+                _workspace_section(ctx),
+            )
         )
     if "tools" in wanted:
         source = "mcp.registry" if ctx.registered_tools is not None else "static.prompt"

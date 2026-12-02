@@ -327,7 +327,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 |---|---|
 | `daemon.py` | 主循环：单实例锁（Windows `msvcrt` / POSIX `flock`）→ 认领 → 串行唤起 → `wake.done`；SSE 断线退避 1s/5s/30s/60s 重连，轮询兜底 `--poll-interval`（默认 120s）。**锁固定在 `~/.arena-runs/listener-{agent-<id>}.lock`，与启动目录、apikey 都无关**（跟着 `--workdir` 走会挡不住换目录双跑；跟着 apikey 指纹走会挡不住重装换 key 双跑，见 §13.6 坑 4）。`agent_id` 未知时先解析身份再抢锁 |
 | `client.py` | `ArenaClient`：`claim` / `done` / `me` / `desk` / `notes` / `stream_wakes`（SSE，读超时 60s > 服务端心跳 15s） |
-| `prompt.py` | 分段 prompt（system 11 段：平台 / 你是谁 / owner 与账户 / 比赛 / 角色 / 打法 / 能做什么 / 工具 / 订阅 / 当前配置 / 收尾；动态段：现在什么情况 / owner 持久指令）+ 事件计数提示；**记忆与事件内容不注入**（S4，由 `desk_get` / `note_list` / `event_list` 拉）；`access=held` 时第 2 段写明「连续竞价内限量自主（带 N）+ 竞价与非交易时段不可下」；「你是谁」段含**角色设定**块（`/agent/me` 的 brief 五区块 + style + horizon + 允许板块/允许打法/禁止，只渲染非空字段，位于 mandate 硬边界之前；非交易角色不渲染交易约束）。允许板块来自默认账户 `rules.allowed_boards`（空→主板，fail-closed）；允许打法空 → 「不限」；板块/打法行属半稳段，`who` 静态前缀不含任何板块/数字（item 275-S4） |
+| `prompt.py` | 分段 prompt（system 12 段：平台 / 你是谁 / owner 与账户 / 比赛 / 角色 / 打法 / 能做什么 / 工作区与长期记忆 / 工具 / 订阅 / 当前配置 / 收尾；动态段：现在什么情况 / owner 持久指令）+ 事件计数提示；**记忆与事件内容不注入**（S4，由 `desk_get` / `note_list` / `event_list` 拉）；`access=held` 时第 2 段写明「连续竞价内限量自主（带 N）+ 竞价与非交易时段不可下」；「你是谁」段含**角色设定**块（`/agent/me` 的 brief 五区块 + style + horizon + 允许板块/允许打法/禁止，只渲染非空字段，位于 mandate 硬边界之前；非交易角色不渲染交易约束）。允许板块来自默认账户 `rules.allowed_boards`（空→主板，fail-closed）；允许打法空 → 「不限」；板块/打法行属半稳段，`who` 静态前缀不含任何板块/数字（item 275-S4） |
 | `runner.py` | `CliPreset` + `run_cli`：prompt 走 stdin、stdout/stderr 落会话目录、超时 kill；预设 `claude -p --output-format stream-json --verbose`、`codex exec -`、`echo`（自测） |
 | `__main__.py` | `python -m app.agent.listener --base-url ... --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --api-key-file ~/.arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000003/api-key --workdir ~/.arena-runs` |
 
@@ -1523,9 +1523,9 @@ dynamic 每轮都变。S4 起 `situation` 只保留「自上次唤醒新增 N �
   不 resume、新开会话并注入，progress 写「system 段变更（old→new），已换新会话」；老记录没有 `sh`
   按不一致处理。因此 inline 客户端（codex CLI、`ARENA_PROMPT_SYSTEM=off`、静态段超长）不跨轮 resume——
   续用只发增量（不含静态段），复用等于丢契约。前提取舍见 `docs/prompt-management.md` §15.2。
-- **判据：`rebuild_key`，不是静态文本**（item 273 S1）：system 段从 3 段扩到 11 段（`platform` / `who` /
-  `owner` / `competition` / `role` / `playbook` / `capabilities` / `tools` / `subscriptions` / `config` /
-  `closing`），每轮重生一次静态文本，但**要不要换会话**只看
+- **判据：`rebuild_key`，不是静态文本**（item 273 S1）：system 段从 3 段扩到 12 段（`platform` / `who` /
+  `owner` / `competition` / `role` / `playbook` / `capabilities` / `workspace` / `tools` /
+  `subscriptions` / `config` / `closing`），每轮重生一次静态文本，但**要不要换会话**只看
   `prompt.rebuild_fingerprint(me, competition_signature)`（sha256 前 12 位）：它哈希权限边界（role_kind /
   trading_enabled / capabilities / mandate / local_tools_allowed / allow_web）、账户归属（`owner_user_id`）、
   参赛签名（`contest_id + account_id + account_name + prompt_version`）与 `prompt_profile.sections` /
@@ -1543,7 +1543,7 @@ dynamic 每轮都变。S4 起 `situation` 只保留「自上次唤醒新增 N �
   的 id，没有会话就是 NULL），以及 `session.load_failed`（`session/load` 失败回退新开会话时置真）。
   传输层把这三件事一起放进 `SystemPromptState` 回调给 daemon——它们本来就是「spawn 前那一刻」的同一份
   事实，多一条上报路径只会多一个能漂移的地方。
-- **system 段不许随授权变**（item 243 S1a，S1 后仍然成立）：11 段的文字只由角色、mandate、工具表、
+- **system 段不许随授权变**（item 243 S1a，S1 后仍然成立）：12 段的文字只由角色、mandate、工具表、
   收尾契约、环境快照决定；`access`（`full` / `held`）是「这一轮能干什么」，属于 `situation`（dynamic）。
   混进去的后果是每次换唤醒来源就翻新 system 文本 → 前缀缓存失效（线上实测：15 次全量里 10 次是它）。
   两条钉死：`test_static_section_ignores_wake_access`（文本逐字节相同）、

@@ -337,7 +337,7 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 
 ### 7.2 段的实际清单（与 `docs/agent-wake-flow.md` §4.1 对齐）
 
-> **item 273 S1 起口径变了**：system 段 = 下面 11 段全部（`PROMPT_SECTION_KEYS`，
+> **item 273 S1 起口径变了**：system 段 = 下面 12 段全部（`PROMPT_SECTION_KEYS`，
 > `STATIC_SECTION_KEYS == frozenset(PROMPT_SECTION_KEYS)`），判据从「静态文本哈希」换成
 > `rebuild_key`（见 §15.6）。「必稳 / 半稳」二分只在 S1 之前的历史记录里有效。
 
@@ -349,11 +349,12 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 | 4 | `competition` | `## 比赛` | `contest.snapshot` | 有则 ✓ | — | **条件段**：没 active 参赛整段消失；规则读 `contest.prompt_text`（版本化快照，标题降级嵌入）；>8 场截断给 `contest_list` 指针；账户映射异常记 gap |
 | 5 | `role` | `**角色设定**` | `agent.me` | 有则 ✓ | — | brief / 风格 / 持有周期 / 允许与禁止打法（mandate 已移到 `config`）；超出档位 `max_chars` 先截这一段 |
 | 6 | `playbook` | `## 这一轮怎么打` | `playbook`（listener 内置） | ✓ | — | 按事件类型选 `EVENT_PLAYBOOKS` 模板，角色档位 `playbooks` 可覆盖同名条目 |
-| 7 | `capabilities` | `## 你能做什么` | `agent.me` | ✓ | — | 六条：看 / 记 / 排 / 交易（可下单或只读）/ 本机 / 出网 + 技能包位置；由 `capabilities`、`trading_enabled`、`local_tools_allowed`、`allow_web` 拼 |
-| 8 | `tools` | `## 你能用什么工具` | `static.prompt` | ✓ | — | 静态常量，**必须与 `access` 无关**；非交易角色换 `_non_trader_tools` |
-| 9 | `subscriptions` | `## 你的订阅` | `agent.environment` | ✓ | — | `wake_policy` 快照：`on`（>12 条按域归并）/ `where` 摘要 / 优先级 |
-| 10 | `config` | `## 当前配置` | `agent.environment` + `agent.me` | ✓ | — | 角色 / 打法 / 附加打法 / mandate 四档 / 每日额度 / 自动执行 / 盯盘数 |
-| 11 | `closing` | `## 收尾（必须）` | `static.prompt` | ✓ | — | `CLOSING_RULES`；续用轮不再重发（S1 起它也在 system 里） |
+| 7 | `capabilities` | `## 你能做什么` | `agent.me` | ✓ | — | 看 / 记 / 排 / 主动用机制 / 交易（可下单或只读）/ 本机 / 出网 + 技能包位置；由 `capabilities`、`trading_enabled`、`local_tools_allowed`、`allow_web` 拼 |
+| 8 | `workspace` | `## 工作区与长期记忆` | `static.prompt` | ✓ | — | 文件用途（必读 / 按需 / 不要动）+ 记忆写在哪里；本机工具关闭时只保留「文件不可读写」说明 |
+| 9 | `tools` | `## 你能用什么工具` | `static.prompt` | ✓ | — | 静态常量，**必须与 `access` 无关**；非交易角色换 `_non_trader_tools` |
+| 10 | `subscriptions` | `## 你的订阅` | `agent.environment` | ✓ | — | `wake_policy` 快照：`on`（>12 条按域归并）/ `where` 摘要 / 优先级 |
+| 11 | `config` | `## 当前配置` | `agent.environment` + `agent.me` | ✓ | — | 角色 / 打法 / 附加打法 / mandate 四档 / 每日额度 / 自动执行 / 盯盘数 |
+| 12 | `closing` | `## 收尾（必须）` | `static.prompt` | ✓ | — | `CLOSING_RULES`；续用轮不再重发（S1 起它也在 system 里） |
 | — | `situation` | `## 现在什么情况` | `wake.claim` | ✓ | — | **动态段**：来源 / 事件 / 会话号 / 时间 / 事件增量 / 授权块（held/full） |
 | — | `owner_notes` | `## owner 的持久指令（只读，不许改）` | `owner.notes` | 有则 ✓ | 有则 ✓ | **动态段**：来自本机 `--notes` 文件 |
 | `delta` | `## 新的一轮唤醒…` | `wake.claim` | — | ✓ | 来源/事件/会话号/时间/授权/角色提示 |
@@ -362,7 +363,7 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 
 > 记忆（desk / 笔记）与最近事件**不再是段**（item 243-S4 起改由 `desk_get` / `note_list` / `event_list` 按需拉，
 > `situation` 只留计数与入口）。旧版这里的两行 `memory` / `recent` 已删除。
-> system 段 = `PROMPT_SECTION_KEYS` 的 11 段全部（`STATIC_SECTION_KEYS` 与它相等），session 内一次组装、
+> system 段 = `PROMPT_SECTION_KEYS` 的 12 段全部（`STATIC_SECTION_KEYS` 与它相等），session 内一次组装、
 > 之后逐字节不变；判据是 `rebuild_key`（`rebuild_fingerprint(me, competition_signature)`），不是静态文本哈希。
 
 > 续用只带动态段（`delta` / `owner_notes`，有交接轮再加 `handoff`），这正是「首次发送 vs 续用」在页面上的
@@ -820,15 +821,15 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
   改 brief / 风格 / 打法 / mandate 后指纹不变（动态变）；`who/tools/closing` 里不含 access、角色文本、mandate 数字；
   必留段在最小 profile 下仍出现；半稳截断不碰必稳段；打法模板按事件类型切换。全量门禁与输出见 `docs/changelog.md`。
 
-## 15.6 实现注记（item 273 S1，2026-11-27）：system 组装 11 段 + `rebuild_key`
+## 15.6 实现注记（item 273 S1，2026-11-27）：system 组装 12 段 + `rebuild_key`
 
 设计稿 `docs/design/system-prompt-composition.md` §8 S1。目标：agent 一醒来就知道「我是谁、给谁打工、
 有多少钱、在比什么赛、能干什么、订阅了什么、边界在哪」，这些**全部进 system**，session 内一次组装、
 之后逐字节不变（前缀缓存）；**要不要重建**改由 `rebuild_key` 判，不再看静态文本。
 
-- **11 段**（`backend/app/agent/listener/prompt.py` 的 `PROMPT_SECTION_KEYS`，顺序即渲染顺序）：
-  `platform` → `who` → `owner` → `competition` → `role` → `playbook` → `capabilities` → `tools` →
-  `subscriptions` → `config` → `closing`。`STATIC_SECTION_KEYS = frozenset(PROMPT_SECTION_KEYS)`；
+- **12 段**（`backend/app/agent/listener/prompt.py` 的 `PROMPT_SECTION_KEYS`，顺序即渲染顺序）：
+  `platform` → `who` → `owner` → `competition` → `role` → `playbook` → `capabilities` →
+  `workspace` → `tools` → `subscriptions` → `config` → `closing`。`STATIC_SECTION_KEYS = frozenset(PROMPT_SECTION_KEYS)`；
   `DYNAMIC_SECTION_KEYS` = `situation` / `market_stream` / `event_delta` / `config_delta` /
   `capital_delta` / `owner_notes` / `handoff`（后四个是 S2/S3 的预留键）。标题全部去编号。
 - **`owner` / `competition` 是条件段**：没有快照就整段不出现（连标题都没有），不硬凑。

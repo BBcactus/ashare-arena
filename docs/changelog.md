@@ -11,6 +11,24 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：system prompt 引导工作区/记忆/自动化机制（item 392，2026-12-02 报）
+
+- 问题：owner 的测试 agent 工作区里已经有 `AGENTS.md` / `SOUL.md` / `MEMORY.md` / `memory/` / `outputs/`，但 system prompt 只在动态 `memory` 段写了一句「阅读 AGENTS.md 和 SOUL.md 恢复长期协作约定」——没说其它文件是干什么的、什么时候该读、判断和结论该写到哪个文件。结果是绝大多数文件从不被使用，`MEMORY.md` 长期只有一行标题；`note_add` / `desk_set` / `plan_create` / `agenda_add` / `wake_schedule` / `output_write` 这些机制也没有「什么场景该用哪个」的引导。另外两处具体错误：`config` 段的盯盘明细写成不存在的工具 `watch_list`（实际是 `watchlist_get`）；「你是谁」段没有要求 agent 先核对身份。
+- 修法（只动 prompt 与文档，不动交易/采集链路）：
+  1. **新增第 12 个 system 段 `workspace`**（`## 工作区与长期记忆`，`prompt.py` 的 `_workspace_section`，位于 `capabilities` 与 `tools` 之间）：①文件与目录逐项说明用途，标清必读（`AGENTS.md` / `SOUL.md` / `MEMORY.md` 索引）与按需（`memory/<topic>.md` / `outputs/`），并写明 `runs/`、`.arena-meta.json`、`.greeted`、`outbox.db`、`api-key` 是平台文件不要动、`api-key` 绝不进记忆，`CLAUDE.md` 只是 CLI 转发入口；②「什么时候读」——新会话读 AGENTS+SOUL+MEMORY 索引，之后每轮先看 `memory` 动态段的索引，按需 Read，判断前先用 desk/note/plan/agenda 读工具；文件缺失就跳过；③「记忆写在哪里」——跨会话事实→`MEMORY.md`，主题证据→`memory/<topic>.md`，一次判断→`note_add`（append-only），当前立场→`desk_set`，可执行设想→`plan_create/plan_update`，未来时点→`agenda_add`（只到点叫醒用 `wake_schedule`），留档报告→`output_write`；密钥、流水、易过期盘口数字不写。本机工具关闭时只保留「工作区文件不可读写」的降级说明。
+  2. **`capabilities` 补「主动」一条**：等行情条件就设盯盘、等时点就写议程/排唤醒、动手前把设想写进计划（触发/仓位/止损/失效），并写明「平台没有条件单、不会自动砍仓，止损和失效是判断线」；owner 开自动执行时，平台事件唤醒可在连续竞价按额度自主下单，被拒提醒 owner 不重试。不写比赛/打法规则条文，只写机制与时机。
+  3. **身份核对前移**：`_who` / `_who_non_trader` 都加「先用 `agent_whoami` 核对 `agent_id` 与名字，和记录或 owner 说的不一致就停下来问，不要用错身份继续」。
+  4. **修错误工具名**：`config` 段 `watch_list` → `watchlist_get`；`docs/design/system-prompt-composition.md`、`docs/plan/273-s1-implementation-report.md`、`agent_environment.py` docstring 同步。
+  5. `PROMPT_SECTION_KEYS` 11 → 12（`workspace` 自动进入 `REQUIRED_SECTION_KEYS`），`PROMPT_BUILD_VERSION` 4 → 5：system 文本和段结构都变了，存量会话必须重建一次才能拿到新契约；`strategy/domain/role_profile.py` 的 `_PROMPT_SECTIONS` 同步加 `workspace`（`/agent/me` 下发的角色档位清单不能漏）。
+- 为什么单开一段而不是塞进 `capabilities`：`capabilities` 的契约是「能做什么、不列工具名」，文件用途与记忆落点是另一种契约；混在一起会让能力段重新长出工具名和操作细节。放在静态段而不是动态 `memory` 段，是因为「文件怎么用、记忆写哪里」跨会话不变；记忆内容和索引仍由动态段每轮补。
+- 测试：新增 `backend/tests/test_prompt_workspace_guide.py` 5 条（文件清单/必读按需/触发、记忆落点全覆盖、本机工具关闭降级、`watchlist_get` 且无 `watch_list`、静态段含 `agent_whoami`）；`test_prompt_section_keys_sync.py`、`test_prompt_environment_sections.py`、`test_prompt_layering.py`、`test_memory_files.py`、`test_prompt_memory_cap.py`、`test_prompt_system_channel.py` 同步 12 段；`prompt_golden.json` 按 `test_agent_prompt_audit.CASES` 重新生成。
+- 验证（真实退出码）：
+  - `ruff check app tests` → All checks passed。
+  - `pytest tests/test_prompt_workspace_guide.py tests/test_prompt_section_keys_sync.py tests/test_prompt_layering.py tests/test_memory_files.py tests/test_prompt_environment_sections.py tests/test_prompt_system_channel.py tests/test_agent_prompt_audit.py -q` → **171 passed**，exit 0。
+  - `mypy`（改动 4 个源文件）→ 3 errors，与 `HEAD` 副本逐行一致（`prompt.py:1893 _CONTEST_STATUS_LABELS no-redef`、`agent_environment.py:302`、`context_audit.py:204`），本次未新增类型错误；全项目存量 459 errors 债务不变。
+  - `python scripts/check_docs.py` → 0 error(s), 0 warning(s)。
+  - `python -m scripts.check_changelog_monotonic` → [OK]。
+- 剩余风险：①存量会话在下次唤醒各重建一次（`PROMPT_BUILD_VERSION` 4→5），一次性成本；②system 字数增加约 1k（样例 full prompt 6008 字符），换来的是文件与记忆的长期契约；③`runs/`、`.greeted`、`outbox.db` 仍是 agent 不读的「平台文件」——这是有意为之，prompt 已明确告诉 agent 不要动，不再算「死文件」误导；④`watch_create` / `watch_cancel` 的用法仍只在工具描述里，prompt 只写「设盯盘条件」的时机，未列条件语法（避免把规则条文搬进 system）。
 ### ✅ 已落地：安装文档与技能包补齐自动化交易引导（2026-12-02 报）
 
 - 问题：`/api/v1/install.md` 讲到「和 owner 确认初始化配置」就结束了，没有说怎么打开自动执行、mandate 的单位是什么、条件单/原生止损到底能不能自动成交；agent 侧 `SKILL.md` 也只讲下单工具，容易把「提醒链」误当成「服务端自动单」。

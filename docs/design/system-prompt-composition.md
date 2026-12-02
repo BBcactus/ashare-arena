@@ -17,7 +17,7 @@ code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/d
 
 七条结论：
 
-1. **system 从 3 段扩到 11 段**（10 个固定段 + 1 个参赛才出现的 `competition`），
+1. **system 从 3 段扩到 12 段**（11 个固定段 + 1 个参赛才出现的 `competition`），
    `role` / `playbook` 从用户消息移进 system，新增 `platform` / `owner` / `competition` /
    `subscriptions` / `config` 五段，`capabilities` 从代码 flag 变成 system 文案。
    `situation`、`market_stream`、`event_delta`、`config_delta`、`capital_delta`、`owner_notes`
@@ -131,7 +131,7 @@ owner 要的是「多数变更下一轮增量通知，只有根本性变更才�
 
 ## 2. 目标结构
 
-### 2.1 system：11 段，session 内冻结
+### 2.1 system：12 段，session 内冻结
 
 | # | key | 标题 | 内容 | 来源 | 为什么进 system |
 |---|---|---|---|---|---|
@@ -141,17 +141,18 @@ owner 要的是「多数变更下一轮增量通知，只有根本性变更才�
 | 4 | `competition` | `## 比赛` | 赛事清单表格（比赛名 / 比赛账户 / 赛期 / 状态 / 一行规则摘要）+ 规则指针 | `/agent/environment` 读 `ContestEntry` + `Contest` + `Account`；摘要取 `Contest.params`；全文**不内联**，按需 `contest_get` | 参赛关系与账户映射在本 session 内固定；没参赛不渲染 |
 | 5 | `role` | `**角色设定**` | 人设、买卖逻辑、风格、持有周期、允许/禁止打法 | `/agent/me` brief/style/horizon/forbidden/allowed_playbooks | 角色不变则不换 |
 | 6 | `playbook` | `## 这一轮怎么打` | 打法流程；按事件类给模板 | `EVENT_PLAYBOOKS` + 角色覆盖 | 打法在 session 内固定 |
-| 7 | `capabilities` | `## 你能做什么` | 能读/能记/能排/能不能交易、本机与出网、skill 入口 | `/agent/me` capabilities/trading_enabled/local_tools_allowed/allow_web | 权限形状；变了必须换会话 |
-| 8 | `tools` | `## 你能用什么工具` | 分类 + 工具名（**不内联描述**）、返回协议 `{fact,gap,evidence,as_of}` | `mcp_server.registered_tools()` 目录按能力过滤 | 工具列表随会话固定；详细用法在 skill `references/tools-index.md` |
-| 9 | `subscriptions` | `## 你的订阅` | 订阅的事件 pattern、过滤条件、优先级 | `/agent/environment`（读 `wake_policy`） | 订阅决定唤醒；session 内可冻结 |
-| 10 | `config` | `## 当前配置` | 角色、mandate 四档、每日额度、autoexec、当前打法、盯盘数 | `/agent/me` + `/agent/environment` | 配置快照；变更靠事件通知 |
-| 11 | `closing` | `## 收尾（必须）` | 必须 wake_done；noop 规则；行情流可静默 | 代码常量 | 行为契约 |
+| 7 | `capabilities` | `## 你能做什么` | 能读/能记/能排/能不能交易、本机与出网、skill 入口、什么时候主动用盯盘/计划/议程 | `/agent/me` capabilities/trading_enabled/local_tools_allowed/allow_web | 权限形状；变了必须换会话 |
+| 8 | `workspace` | `## 工作区与长期记忆` | 工作区文件用途、必读 / 按需、什么条件读、记忆写在哪里 | 代码常量 + `local_tools_allowed` | 长期工作方式，session 内不变；变了要换会话 |
+| 9 | `tools` | `## 你能用什么工具` | 分类 + 工具名（**不内联描述**）、返回协议 `{fact,gap,evidence,as_of}` | `mcp_server.registered_tools()` 目录按能力过滤 | 工具列表随会话固定；详细用法在 skill `references/tools-index.md` |
+| 10 | `subscriptions` | `## 你的订阅` | 订阅的事件 pattern、过滤条件、优先级 | `/agent/environment`（读 `wake_policy`） | 订阅决定唤醒；session 内可冻结 |
+| 11 | `config` | `## 当前配置` | 角色、mandate 四档、每日额度、autoexec、当前打法、盯盘数 | `/agent/me` + `/agent/environment` | 配置快照；变更靠事件通知 |
+| 12 | `closing` | `## 收尾（必须）` | 必须 wake_done；noop 规则；行情流可静默 | 代码常量 | 行为契约 |
 
 ```python
 # system 段（顺序即注入顺序）
 PROMPT_SECTION_KEYS = (
     "platform", "who", "owner", "competition", "role", "playbook",
-    "capabilities", "tools", "subscriptions", "config", "closing",
+    "capabilities", "workspace", "tools", "subscriptions", "config", "closing",
 )
 STATIC_SECTION_KEYS = frozenset(PROMPT_SECTION_KEYS)
 
@@ -215,6 +216,8 @@ DYNAMIC_SECTION_KEYS = (
 ...
 ## 你能做什么
 ...
+## 工作区与长期记忆
+...
 ## 你能用什么工具
 ...
 ## 你的订阅
@@ -253,7 +256,8 @@ DYNAMIC_SECTION_KEYS = (
 | 角色性格/买卖逻辑/风格/持有周期/禁区 | `role` | `playbook` 只写本轮流程 |
 | mandate 四档 | `config`（**从 `role` 移出**） | `platform` 只说「受 mandate 硬约束」；`situation` 只说当次额度 |
 | 工具名与返回协议 | `tools` | `capabilities` 只用动词，不列工具名 |
-| 能做什么（读/记/排/交易/本机/出网/技能包） | `capabilities` | `tools` 不解释边界 |
+| 能做什么（读/记/排/交易/本机/出网/技能包）+ 主动用机制 | `capabilities` | `tools` 不解释边界；`workspace` 只说文件与记忆 |
+| 工作区文件用途、必读 / 按需、记忆写在哪里 | `workspace` | `capabilities` 只说「主动用机制」，不展开文件；`memory` 只放当轮索引 |
 | 订阅的 pattern/过滤/优先级 | `subscriptions` | `situation` 只说本轮触发事件 |
 | 每日唤醒/额度/autoexec/当前打法/盯盘数 | `config` | `situation` 只说当次授权 |
 | 当次授权、触发事件、时间、快照 | `situation` | 其它段不写实时值 |
@@ -313,11 +317,20 @@ DYNAMIC_SECTION_KEYS = (
 - **看**：行情、K 线、涨跌停池、龙虎榜、板块资金、资讯；自己的账户、持仓、委托、成交。
 - **记**：笔记、桌面、计划、自选与订阅。笔记要带证据，别写无法复核的结论。
 - **排**：给自己排下一次唤醒，或建一条事件提醒（每天最多 3 条）。
+- **主动**：把「等」和「记」交给机制，不要空转。平台没有条件单，也不会替你自动下单或砍仓：
+  等行情条件就设盯盘条件（触发只是唤醒你），等时点就在议程里写清到时要回答什么，只想到点叫醒
+  就排下一次唤醒；动手前把设想写进计划（触发 / 仓位 / 止损 / 失效）——止损和失效是判断线，
+  条件到了由你决定执行；owner 开了自动执行时，平台事件唤醒可在连续竞价按额度自主下单（总开关
+  在 owner 手上），被拒就提醒 owner，不要重试。
 - **交易**：{可下单，受 mandate 与当次授权约束 | 只读，不能下单}。
 - **本机**：{可读写工作区、执行命令 | 本机工具已关闭}；{可出网 | 不可出网}。
 - **技能包**：`ashare-arena` 已安装（`~/.claude/skills/ashare-arena/`）。先读 `SKILL.md`
   的场景速查，再按需打开 `references/` 里的单篇；不要一次全读进上下文。
 ```
+
+> item 392（2026-12-02）：owner 反馈「agent 不知道工作区文件怎么用、记忆往哪写」，本段补
+> 「主动」一条；`capabilities` 仍然只写动词、不列工具名。文件与记忆的细节拆到新增的
+> `workspace` 段（§3.8），避免把两种契约混在一个段里。
 
 #### 3.2.3 skill：只给入口，不列清单
 
@@ -443,7 +456,7 @@ GET /api/v1/agent/environment/rebuild-key（每轮唤醒调一次；只返回比
   日亏 ≤{max_daily_loss_pct:.0%}、每日 ≤{max_trades_per_day} 笔。
 - 额度：每日最多自主下单 {max_held_orders_per_day} 笔；唤醒预算：{budget 摘要|按平台默认}。
 - 自动执行：{开|关}；操作档位：{auto_level}；可写：{是|否}。
-- 盯盘：{watch_count} 个条件（明细用 `watch_list`）。
+- 盯盘：{watch_count} 个条件（明细用 `watchlist_get`）。
 - 本段是会话创建时的快照；之后配置变更以 `agent.config_changed` 事件为准，
   权限与额度以平台实际校验为准。
 ```
@@ -597,6 +610,28 @@ listener 每轮唤醒时拉 `/agent/environment/rebuild-key`（轻查询）重�
 否则 system 快照与库里的规则会不一致。**本期建议直接禁止建赛后改赛制参数**（只允许改名称/时间等
 非规则字段），这样不需要新事件；若产品要求可改，按上面的三步补，不能只改 `params`。
 
+### 3.8 `workspace`：工作区与长期记忆（item 392）
+
+owner 的真实工作区（`~/.arena-runs/agent-<id>/`）里有 `AGENTS.md` / `SOUL.md` / `MEMORY.md` /
+`memory/` / `outputs/` / `runs/` 等文件，但原 prompt 只在 `memory` 动态段里写一句「阅读
+AGENTS.md 和 SOUL.md」，没有说其它文件是干什么的、什么时候该读、判断和结论该写到哪里。结果是
+大部分文件从不被使用，agent 的记忆只剩 `MEMORY.md` 一行标题。
+
+新增静态段 `workspace`，只写不变的工作方式（不写记忆索引、当日结论、文件数量）：
+
+1. **文件与目录**：`AGENTS.md` / `SOUL.md` 必读（新会话第一轮建立长期上下文），`MEMORY.md`
+   是必读索引，`memory/<topic>.md` / `outputs/` 按需；`runs/`、`.arena-meta.json`、`.greeted`、
+   `outbox.db`、`api-key` 是平台文件，不改不引用，`api-key` 绝不进记忆；`CLAUDE.md` 是 CLI 转发入口。
+2. **什么时候读**：新会话或上下文丢失时读 AGENTS + SOUL + MEMORY 索引，之后每轮先看 `memory`
+   动态段里的索引，按需 Read；做判断前先用 desk / note / plan / agenda 的读工具查已有内容。
+3. **记忆写在哪里**：跨会话事实进 `MEMORY.md`；主题详情进 `memory/<topic>.md`；一次判断用
+   `note_add`；当前立场用 `desk_set`；可执行设想用 `plan_create/plan_update`；未来时点用
+   `agenda_add`（只到点叫醒用 `wake_schedule`）；留档报告用 `output_write`。密钥、流水、易过期
+   盘口数字不写。
+
+本段依赖 `local_tools_allowed`：本机工具关闭时只保留「文件不可读写」的说明。它属于 system 段，
+所以 `PROMPT_BUILD_VERSION` 从 4 → 5，存量会话在下次唤醒各重建一次（一次性成本，换来新契约）。
+
 
 ---
 
@@ -609,7 +644,7 @@ listener 每轮唤醒时拉 `/agent/environment/rebuild-key`（轻查询）重�
 
 ```text
 harness 自带（约 2.6 万 token，含工具 schema）
-  + system prompt（本次新增的 11 段，约 2.4k；比赛段按需）
+  + system prompt（本次新增的 12 段，约 3.5k；比赛段按需）
   + 之前的 user/assistant 消息
   + 本轮 user_prompt 增量
 ```
@@ -627,7 +662,7 @@ harness 自带（约 2.6 万 token，含工具 schema）
 
 | 状态 | 触发 | 发什么 | 现有机制 |
 |---|---|---|---|
-| **全量轮** full | 新会话 / `rebuild_key` 不一致 / 复用关闭 | 11 段 system（`competition` 按需）+ 全量 `situation`（+ 其它有内容的动态块） | `build_prompt_sections`（`prompt.py:1188`） |
+| **全量轮** full | 新会话 / `rebuild_key` 不一致 / 复用关闭 | 12 段 system（`competition` 按需）+ 全量 `situation`（+ 其它有内容的动态块） | `build_prompt_sections`（`prompt.py:1188`） |
 | **续用轮** resume | 同会话、`rebuild_key` 一致、轮换闸未触发 | 只发本轮增量块 | `build_resume_sections`（`:1045`） |
 | **轮换轮** rotation | `turns`/`total_tokens` 到阈值，或 agent 请求轮换 | 交接摘要 + 全部动态块（新会话要能独立读懂） | `build_handoff_summary`（`session_reuse.py`） |
 
@@ -759,7 +794,7 @@ owner 把「快照 diff」列为可能的增量项，结论：**不做**。
 
 | 项 | 量级 | 说明 |
 |---|---|---|
-| system 11 段 | 约 2.2–2.7k token（无比赛） | 只在 `session/new` 写一次；之后 cache_read |
+| system 12 段 | 约 3.5–4k token（无比赛；item 392 新增 workspace 段后 +约 1–1.3k） | 只在 `session/new` 写一次；之后 cache_read |
 | `competition` 段 | 约 40–80 token/场 | 只参赛才出现；item 368 起一场一行表格，规则全文按需查 |
 | 每轮 resume 增量 | 400–900 token | 情景 + 快照 + 事件/行情流增量 |
 | 新增 `owner`/`competition`/`subscriptions`/`config` | +800–1,200 token/会话 | 在 system 前缀里，靠缓存 |
@@ -882,7 +917,7 @@ def rebuild_fingerprint(me: dict, competition_sig: str) -> str:
 | `brief` 五区块 / `style` / `horizon` / `forbidden` / `allowed_playbooks` | `config_delta` 写明改了哪些键 + 新值（新文案截断 300 字），完整值可 `agent_whoami` |
 | `playbook_id` / `additional_playbook_ids` / 打法正文 | 同上；**只通知、不主动重建**，下次自然新建 session 用新文案；`config_delta` 里给「已更新，下次新会话生效」 |
 | `subscribe_on` / `subscribe_where` / `priority` | 同上；新增/移除 pattern |
-| `watch` 列表（盯盘） | 只给数量变化；明细 `watch_list` |
+| `watch` 列表（盯盘） | 只给数量变化；明细 `watchlist_get` |
 | `budget`（每日唤醒/token/静默时段/合并窗口） | 给新值；平台侧强制 |
 | `max_held_orders_per_day` | 给新值；平台侧强制 |
 | `autoexec_enabled` / `auto_level` / `can_write` | 给新值；下单仍由平台校验 |

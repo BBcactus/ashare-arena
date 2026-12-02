@@ -86,7 +86,7 @@ def test_static_and_dynamic_partition_cover_all_sections() -> None:
 
     static_keys = {s.key for s in split.sections if s.key in STATIC_SECTION_KEYS}
     dynamic_keys = {s.key for s in split.sections if s.key not in STATIC_SECTION_KEYS}
-    # item 273 S1：system 段 = 11 段骨架（含 role / playbook），动态段只剩 situation /
+    # item 273 S1：system 段 = 12 段骨架（含 role / playbook），动态段只剩 situation /
     # owner_notes；owner / competition 是条件段，没有环境快照时不出现。
     assert set(PROMPT_SECTION_KEYS) - static_keys <= {"owner", "competition"}
     assert static_keys.isdisjoint(dynamic_keys)
