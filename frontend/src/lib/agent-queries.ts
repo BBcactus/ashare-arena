@@ -7,7 +7,7 @@ import type { AgentId } from "@/lib/identity-ids";
  * 省略 = 不属于任何 agent，查询直接不发（`enabled: agentId != null`）。
  * 没有「全局选中的 agent」兜底——以前那个兜底会让 `awu-alpha` 的账户读到 `awu-beta` 的持仓（item 154）。
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { apiDelete, apiGet, apiPost, apiPut, apiUpload } from "@/lib/api";
@@ -85,6 +85,11 @@ export function useChatMessages(limit = INITIAL_PAGE_SIZE, agentId: AgentId | nu
       apiGet<ChatMessagesResult>("/chat/messages", { limit }, { agentId }),
     enabled: agentId != null,
     refetchInterval: 3000,
+    // 后台标签页照常轮询：这条查询是「流式气泡 → 落库气泡」交接的落地端
+    // （见 `lib/chat-stream-handover.ts`）。正常情况 `done` 会主动 invalidate 一次，
+    // 但 SSE 断流、没收到 `done` 的那一轮不会——TanStack 默认又在窗口失焦时停掉
+    // refetchInterval，人切去终端看 agent，正文就再没人接住，只能刷新页面才回来。
+    refetchIntervalInBackground: true,
   });
 }
 
@@ -339,10 +344,20 @@ export function useTurnStream(
 ): TurnStreamState {
   const qc = useQueryClient();
   const [state, setState] = useState<TurnStreamState>(IDLE_TURN);
+  // 换 agent 必须清屏：下面「batch 变空时保留终态」会把上一轮正文留在状态里，
+  // 不清就会画到另一个 agent 的会话上。
+  const streamAgentRef = useRef<AgentId | null>(agentId);
+  useEffect(() => {
+    if (streamAgentRef.current === agentId) return;
+    streamAgentRef.current = agentId;
+    setState(IDLE_TURN);
+  }, [agentId]);
 
   useEffect(() => {
     if (!batchId) {
-      setState(IDLE_TURN);
+      // 轮次结束（`/chat/active-turn` 回 null，或本地 batch 退场）**不清屏**：
+      // 正文可能还只在 `stream.text` 里，落库消息没到时要靠它顶着，
+      // 交接口径见 `lib/chat-stream-handover.ts`。
       return;
     }
     const controller = new AbortController();

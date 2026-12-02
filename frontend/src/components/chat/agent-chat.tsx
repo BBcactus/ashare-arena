@@ -18,6 +18,7 @@ import {
 import { canRecallMessage } from "@/lib/chat-recall";
 import { placeFailedTurn } from "@/lib/chat-failed-turn";
 import { shouldLoadOlder } from "@/lib/chat-history";
+import { streamTail } from "@/lib/chat-stream-handover";
 
 export interface AgentChatProps {
   items: ChatMessage[];
@@ -77,16 +78,27 @@ export function AgentChat({
   const lastAgent = [...items].reverse().find((item) => item.role === "agent");
   const materialized =
     activeBatchId !== null && lastAgent?.batch_id === activeBatchId;
+  // 流式气泡交棒给落库气泡的时机：**看数据不看状态**（`lib/chat-stream-handover.ts`）。
+  // 旧写法在 `done` 那一刻就把气泡摘掉，而正文只存在于 `stream.text`（服务端多数轮次
+  // 没有 delta），落库消息又要等 `/chat/messages` 下一跳——中间那段正文会整块消失。
+  const tail = streamTail({
+    activeBatchId,
+    streamBatchId: stream.batchId,
+    streamStatus: stream.status,
+    hasContent:
+      stream.text.trim().length > 0 ||
+      stream.thinking.trim().length > 0 ||
+      stream.thinkingRedacted ||
+      stream.tools.length > 0 ||
+      stream.blocks.length > 0 ||
+      stream.unknown.length > 0,
+    items,
+  });
   // 换 batch 的那一帧 effect 还没重跑，stream 里还是上一轮的终态——按 batchId 认领，
   // 否则刚发出新消息会先闪一下旧错误
   const activeStream =
-    activeBatchId !== null && stream.batchId === activeBatchId ? stream : null;
-  const streamLive =
-    activeStream?.status === "streaming" || activeStream?.status === "cancelling";
-  const showStream =
-    activeBatchId !== null &&
-    !materialized &&
-    (streamLive || (stream.status === "done" && stream.partial));
+    tail.batchId !== null && tail.batchId === stream.batchId ? stream : null;
+  const showStream = tail.visible && activeStream !== null;
   // 轮次已经结束（error）：流式气泡让位，折叠成一行历史 + 可展开的原始错误。
   // 位置按 batch_id 认领（挂在失败那一轮最后一条消息之后 = agent 气泡位），
   // 不再钉在列表末尾——否则失败后发新消息，它会掉到新消息下面。
