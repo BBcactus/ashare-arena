@@ -309,8 +309,8 @@ def test_signature_changes_when_entry_disappears() -> None:
 def test_rebuild_fingerprint_includes_competition_signature() -> None:
     me = _me()
     assert rebuild_fingerprint(me, "sig-a") != rebuild_fingerprint(me, "sig-b")
-    # v4（item 377）：competition 段加「处境 / 要求 / 赢才有意义」三行，必须让存量会话重建
-    assert PROMPT_BUILD_VERSION == 4
+    # v5（item 392）：capabilities 段补「主动用机制」、新增 workspace 段，必须让存量会话重建
+    assert PROMPT_BUILD_VERSION == 5
 
 
 def test_rebuild_fingerprint_tracks_role_and_playbook_prompt_content() -> None:
@@ -330,7 +330,7 @@ def test_rebuild_fingerprint_tracks_role_and_playbook_prompt_content() -> None:
     )
 
 
-def test_system_section_keys_are_the_eleven() -> None:
+def test_system_section_keys_are_the_twelve() -> None:
     assert PROMPT_SECTION_KEYS == (
         "platform",
         "who",
@@ -339,6 +339,7 @@ def test_system_section_keys_are_the_eleven() -> None:
         "role",
         "playbook",
         "capabilities",
+        "workspace",
         "tools",
         "subscriptions",
         "config",

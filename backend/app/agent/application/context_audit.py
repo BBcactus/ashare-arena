@@ -29,7 +29,7 @@ UNGROUPED_KEY = "__ungrouped__"
 
 # 静态段判据（`STATIC_SECTION_KEYS`）从 `app.agent.listener.prompt` 导入，单一事实源：
 # 它就是 `PROMPT_SECTION_KEYS` 的 11 个 system 段。不再维护第二份硬编码清单——item 273
-# S1 把静态段从 3 段扩到 11 段时，旧清单会把新段误标成动态段。
+# S1 把静态段从 3 段扩到 11 段（item 392 起 12 段）时，旧清单会把新段误标成动态段。
 
 #: 摘要口径。正文/结果可能几百 KB，默认只给开头，`include=content` 才全给。
 MAX_TEXT_PREVIEW_CHARS = 600

@@ -62,7 +62,7 @@ def test_closing_rules_require_increment_only_messages() -> None:
     assert "没有新东西就不发消息" in CLOSING_RULES
     assert "只写增量" in CLOSING_RULES
     assert "不要重抄" in CLOSING_RULES
-    # item 273 S1：closing 也是 system 段（11 段之一）——全量里有，续用轮不再重发
+    # item 273 S1：closing 也是 system 段（12 段之一）——全量里有，续用轮不再重发
     assert CLOSING_RULES in [section.text for section in build_prompt_sections(_ctx())]
     assert CLOSING_RULES not in [section.text for section in build_resume_sections(_ctx())]
 
@@ -74,7 +74,7 @@ def test_prompt_has_no_memory_or_recent_sections() -> None:
         _ctx(), owner_notes="不追高，单票不超过 15%。", event_delta=_delta(2)
     )
 
-    # item 273 S1：system 11 段（platform → … → closing）在前，动态段 situation →
+    # item 273 S1：system 12 段（platform → … → closing）在前，动态段 situation →
     # event_delta → owner_notes 在后（owner / competition 是条件段，这个 ctx 没有环境
     # 快照；market_stream 没有行情快照也整段省略）。
     assert [section.key for section in sections] == [
@@ -83,6 +83,7 @@ def test_prompt_has_no_memory_or_recent_sections() -> None:
         "role",
         "playbook",
         "capabilities",
+        "workspace",
         "tools",
         "subscriptions",
         "config",

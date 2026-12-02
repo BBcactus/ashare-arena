@@ -2,7 +2,7 @@
 title: 记忆
 aliases: [agent-memory, 记忆分层, 记忆丢失边界, 记忆文件, 记忆快照]
 status: implemented
-updated: 2026-11-27
+updated: 2026-12-02
 tags: [domain/agent, doc/design]
 code_anchor: [backend/app/agent/listener, backend/app/agent/listener/memory_files.py, backend/app/agent/domain/memory_files.py, backend/app/agent/application/memory_files.py, backend/app/agent/infrastructure/models.py, backend/app/agent/api/routes.py, frontend/src/components/agents]
 ---
@@ -22,6 +22,9 @@ agent 改文件（Read/Write/Grep）比调工具顺手，长文本放进文件�
 丢目录，所以服务端留快照做跨机器恢复与审计。**这不是第二套记忆系统**：`desk` / `note` / `plan` /
 `agenda_item` 仍是结构化记忆（该走工具走工具），文件快照只管「长文/清单/草稿」这一类。
 冲突按 owner 定的「**保留两份**」处理（§7），任何一边都不自动覆盖。
+
+prompt 侧从 item 392 起在 system 的 `workspace` 段里写清「哪些文件必读、哪些按需、什么时候读、
+什么记忆写哪里」；`memory` 动态段只放 `MEMORY.md` 的标题索引，全文仍由 agent 按需 Read。
 
 ## 2. 四层
 

@@ -404,7 +404,7 @@ async def _contests(session: AsyncSession, *, agent_id: UUID, gaps: list[str]) -
 
 
 async def _watch_count(session: AsyncSession, *, agent_id: UUID) -> int:
-    """盯盘条数（config 段的「盯盘 N 个」）。明细用 `watch_list` 查，这里只给计数。"""
+    """盯盘条数（config 段的「盯盘 N 个」）。明细用 `watchlist_get` 查，这里只给计数。"""
     total = (
         await session.execute(
             select(func.count()).select_from(_WATCH_ITEMS).where(_WATCH_ITEMS.c.agent_id == agent_id)
