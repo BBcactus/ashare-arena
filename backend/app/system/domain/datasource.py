@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from datetime import time
 from typing import Any
 
+from app.shared.kernel.data_capability import DataCapability
 from app.shared.kernel.errors import InvalidArgument, NotFound
 
 # 权限点：迁移 `20261120_b7c1d2e3f4a5_admin_auth` 已种子，不新增
@@ -92,7 +93,8 @@ class EndpointSpec:
 
     `job_names` 是 `DataScheduler` 里真实注册的任务名（手动触发与健康记录都按它对上）；
     读路径端点没有调度任务，`job_names` 为空。
-    `degradation_options` 是**真实存在**的备用源，顺序可调，不能新增不存在的适配器。
+    `capability` / `extra_capabilities` 是端点用到的数据能力（P1 起路由键）；
+    备用源不再静态列在端点上，由能力反查源目录（见 `SourceCatalogPort`）。
     `probe` 是 infrastructure 侧探活例程的键（见 `datasource_probe.py`）。
     `url` 是该端点**主请求**的上游地址（host+path），只作后台展示；派生端点没有独立
     上游时为 None（不编造）。
@@ -114,12 +116,13 @@ class EndpointSpec:
     interval_seconds: float | None = None
     timeout_ms: int = 15_000
     max_retries: int = 2
-    degradation: tuple[str, ...] = ()
-    degradation_options: tuple[str, ...] = ()
     job_names: tuple[str, ...] = ()
     min_interval_seconds: float | None = None
     max_interval_seconds: float | None = None
     note: str | None = None
+    # None 只给「本地派生、不直接打上游」的端点（pool_flow / seat-stats）。
+    capability: DataCapability | None = None
+    extra_capabilities: tuple[DataCapability, ...] = ()
 
     @property
     def config_prefix(self) -> str:
@@ -140,7 +143,8 @@ class EndpointSpec:
         values: dict[str, Any] = {
             PARAM_TIMEOUT: self.timeout_ms,
             PARAM_RETRIES: self.max_retries,
-            PARAM_DEGRADATION: list(self.degradation),
+            # 降级链默认空：可选源由能力目录反查，应用层 build_item 注入 options。
+            PARAM_DEGRADATION: [],
         }
         if self.schedule != SCHEDULE_ON_DEMAND:
             values[PARAM_ENABLED] = True
@@ -155,7 +159,8 @@ class EndpointSpec:
         limits: dict[str, dict[str, Any]] = {
             PARAM_TIMEOUT: {"min": TIMEOUT_MIN_MS, "max": TIMEOUT_MAX_MS},
             PARAM_RETRIES: {"min": RETRIES_MIN, "max": RETRIES_MAX},
-            PARAM_DEGRADATION: {"options": list(self.degradation_options)},
+            # options 由应用层按能力目录注入（domain 不再持有静态源清单）。
+            PARAM_DEGRADATION: {"options": []},
         }
         if self.schedule != SCHEDULE_ON_DEMAND:
             limits[PARAM_ENABLED] = {}
@@ -185,12 +190,13 @@ def _daily(
     probe: str,
     *,
     description: str,
+    capability: DataCapability | None = None,
     url: str | None = None,
+    extra_capabilities: tuple[DataCapability, ...] = (),
     at_min: time | None = None,
     at_max: time | None = None,
     at_editable: bool = True,
     job_names: tuple[str, ...] = (),
-    degradation_options: tuple[str, ...] = (),
     note: str | None = None,
 ) -> EndpointSpec:
     return EndpointSpec(
@@ -205,10 +211,10 @@ def _daily(
         at_max=at_max,
         at_editable=at_editable,
         url=url,
-        degradation=degradation_options,
-        degradation_options=degradation_options,
         job_names=job_names,
         note=note,
+        capability=capability,
+        extra_capabilities=extra_capabilities,
     )
 
 
@@ -220,6 +226,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "集合竞价快照",
         time(9, 25, 5),
         "auction",
+        capability=DataCapability.AUCTION,
         description="东财 clist 全市场，落 auction_daily",
         url="https://push2.eastmoney.com/api/qt/clist/get",
         at_min=time(9, 25),
@@ -233,6 +240,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "封单快照",
         time(10, 0),
         "quotes",
+        capability=DataCapability.QUOTE,
         description="池子并集封单额，落 seal_snapshot",
         url="https://push2ex.eastmoney.com/getTopicZTPool",
         at_editable=False,
@@ -248,6 +256,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "涨停 / 炸板 / 跌停池",
         time(15, 5),
         "pool",
+        capability=DataCapability.POOL_SNAPSHOT,
         description="落 zt_pool / zb_pool / dt_pool",
         url="https://push2ex.eastmoney.com/getTopicZTPool",
         at_min=time(15, 5),
@@ -260,6 +269,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "强势股池",
         time(15, 6),
         "pool",
+        capability=DataCapability.POOL_SNAPSHOT,
         description="落 sprint_pool（当日定格，供盘后 is_final 读库）",
         url="https://push2ex.eastmoney.com/getTopicQSPool",
         at_min=time(15, 5),
@@ -272,6 +282,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "涨停原因",
         time(15, 6),
         "reasons",
+        capability=DataCapability.ZT_REASON,
         description="同花顺涨停原因，落 zt_reason",
         url="https://data.10jqka.com.cn/dataapi/limit_up/limit_up_pool",
         at_min=time(15, 6),
@@ -283,6 +294,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "盘面情绪日表",
         time(15, 7),
         "pool",
+        capability=DataCapability.POOL_SNAPSHOT,
+        extra_capabilities=(DataCapability.QUOTE,),
         description="池子 + 行情算情绪指标，落 emotion_daily",
         at_min=time(15, 7),
         job_names=("emotion",),
@@ -294,6 +307,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "5 分钟线",
         time(15, 10),
         "minute",
+        capability=DataCapability.MINUTE,
         description="池子并集的 5 分钟线，落 kline_minute",
         url="https://push2his.eastmoney.com/api/qt/stock/kline/get",
         at_min=time(15, 10),
@@ -305,6 +319,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "全市场流通股本",
         time(15, 15),
         "share_capital",
+        capability=DataCapability.SECURITY_MASTER,
         description=(
             "clist 的 f26 上市日 + f21÷f2 流通股本：新股拿到真实上市日才插入，"
             "已有行只补 NULL 上市日、刷股本"
@@ -325,6 +340,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "个股资金流",
         time(15, 20),
         "flows",
+        capability=DataCapability.STOCK_FLOW,
         description="池子并集的主子净额，落 stock_flow",
         url="https://push2.eastmoney.com/api/qt/ulist.np/get",
         at_min=time(15, 20),
@@ -336,6 +352,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "题材标签",
         time(15, 21),
         "themes",
+        capability=DataCapability.SECTOR_MEMBERS,
+        extra_capabilities=(DataCapability.STOCK_FLOW,),
         description="个股题材 + 题材榜，落 stock_theme / theme_daily",
         url="https://push2.eastmoney.com/api/qt/stock/get",
         at_min=time(15, 21),
@@ -347,11 +365,11 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "板块资金流榜",
         time(15, 25),
         "sector_list",
+        capability=DataCapability.SECTOR_LIST,
         description="行业/概念板块当日榜，落 sector_daily",
         url="https://push2.eastmoney.com/api/qt/clist/get",
         at_min=time(15, 25),
         job_names=("sector",),
-        degradation_options=("sina",),
     ),
     _daily(
         "index",
@@ -359,11 +377,12 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "指数日线",
         time(15, 30),
         "index_kline",
+        capability=DataCapability.KLINE_INDEX_ALL,
+        extra_capabilities=(DataCapability.KLINE_INDEX,),
         description="6 条指数增量 upsert，落 index_kline",
         url="https://push2his.eastmoney.com/api/qt/stock/kline/get",
         at_min=time(15, 30),
         job_names=("index",),
-        degradation_options=("tencent", "sina"),
     ),
     _daily(
         "sector_flow",
@@ -371,6 +390,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "板块资金流历史",
         time(15, 40),
         "sector_flow_history",
+        capability=DataCapability.SECTOR_FLOW,
         description="逐板块回填资金流日线，落 sector_flow_daily",
         url="https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get",
         at_min=time(15, 40),
@@ -382,6 +402,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "板块成分股",
         time(16, 0),
         "members",
+        capability=DataCapability.SECTOR_MEMBERS,
         description="逐板块成分，落 sector_member",
         url="https://push2.eastmoney.com/api/qt/clist/get",
         at_min=time(16, 0),
@@ -407,6 +428,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "外盘指数日线",
         time(16, 20),
         "overseas",
+        capability=DataCapability.OVERSEAS_KLINE,
         description="10 条外盘指数日线 upsert，落 overseas_kline",
         url="https://push2his.eastmoney.com/api/qt/stock/kline/get",
         at_min=time(16, 20),
@@ -419,6 +441,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "两融余额",
         time(16, 25),
         "margin",
+        capability=DataCapability.MARGIN,
         description="东财 datacenter RPTA_RZRQ_LSHJ 最新一行，落 margin_trade_daily",
         url="https://datacenter-web.eastmoney.com/api/data/v1/get",
         at_min=time(16, 25),
@@ -435,6 +458,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "龙虎榜 + 席位",
         time(17, 0),
         "lhb",
+        capability=DataCapability.LHB,
         description="龙虎榜 + 席位 + 派生统计，落 lhb_record / lhb_seat / lhb_*_stat",
         url="https://datacenter-web.eastmoney.com/api/data/v1/get",
         at_min=time(17, 0),
@@ -465,12 +489,12 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="≤200 只 tick + ≤50 只五档，落 quote_tick / quote_book",
         schedule=SCHEDULE_INTERVAL,
         probe="snapshot",
+        capability=DataCapability.QUOTE,
+        extra_capabilities=(DataCapability.DEPTH,),
         url="https://push2.eastmoney.com/api/qt/ulist.np/get",
         interval_seconds=30.0,
         min_interval_seconds=10.0,
         max_interval_seconds=3_600.0,
-        degradation=("tencent",),
-        degradation_options=("tencent",),
         job_names=("quote-snapshot",),
         note="五档只有腾讯（东财不返回五档）；只在连续竞价时段落库，其余时段用例自己跳过",
     ),
@@ -481,12 +505,11 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="三源并发拉最新一页，落 news",
         schedule=SCHEDULE_INTERVAL,
         probe="news",
+        capability=DataCapability.NEWS,
         url="https://www.cls.cn/v1/roll/get_roll_list",
         interval_seconds=1_200.0,
         min_interval_seconds=300.0,
         max_interval_seconds=86_400.0,
-        degradation=("wscn", "ths"),
-        degradation_options=("wscn", "ths"),
         job_names=("news-collect",),
         note="财联社不翻页，必须定时落库（铁律 4）；间隔下限 300 秒防限流",
     ),
@@ -497,11 +520,11 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="三池当前家数，每 3 分钟一行落 market_intraday",
         schedule=SCHEDULE_INTERVAL,
         probe="pool",
+        capability=DataCapability.POOL_SNAPSHOT,
         url="https://push2ex.eastmoney.com/getTopicZTPool",
         interval_seconds=180.0,
         min_interval_seconds=60.0,
         max_interval_seconds=3_600.0,
-        degradation=(),
         job_names=("intraday-snapshot",),
         note="只在连续竞价时段落库，其余时段用例自己跳过（表注释「每 3 分钟一行」）",
     ),
@@ -512,9 +535,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="读路径：盘后优先读库，盘中 东财 → 腾讯",
         schedule=SCHEDULE_ON_DEMAND,
         probe="quotes",
+        capability=DataCapability.QUOTE,
         url="https://push2.eastmoney.com/api/qt/ulist.np/get",
-        degradation=("tencent",),
-        degradation_options=("tencent",),
         note="读路径不进调度，enabled 不适用（参数只记录，改超时/重试需重启进程生效）",
     ),
     EndpointSpec(
@@ -524,6 +546,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="读路径：腾讯批量盘口（东财不返回五档）",
         schedule=SCHEDULE_ON_DEMAND,
         probe="depth",
+        capability=DataCapability.DEPTH,
         url="https://qt.gtimg.cn/q=",
         note="暂无备用源：新浪适配器只覆盖指数 K 线，五档降级链只有腾讯（缺口记 roadmap）",
     ),
@@ -534,9 +557,9 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="读路径：盘后读库，盘中 东财 → 腾讯 → 新浪",
         schedule=SCHEDULE_ON_DEMAND,
         probe="kline",
+        capability=DataCapability.KLINE_STOCK,
+        extra_capabilities=(DataCapability.KLINE_INDEX, DataCapability.KLINE_INDEX_ALL),
         url="https://push2his.eastmoney.com/api/qt/stock/kline/get",
-        degradation=("tencent", "sina"),
-        degradation_options=("tencent", "sina"),
         note="读路径不进调度，enabled 不适用",
     ),
     EndpointSpec(
@@ -546,6 +569,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="读路径降级：指数日线，覆盖腾讯缺的北证 50",
         schedule=SCHEDULE_ON_DEMAND,
         probe="sina_kline",
+        capability=DataCapability.KLINE_INDEX,
+        extra_capabilities=(DataCapability.KLINE_INDEX_ALL,),
         url="https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_=/CN_MarketDataService.getKLineData",
         note="只支持 sh/sz/cyb/kc50/bj50/hs300 六个指数；新浪不返回成交额（缺数据不当 0）",
     ),
@@ -556,6 +581,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="读路径降级：东财板块资金流被限流时保底",
         schedule=SCHEDULE_ON_DEMAND,
         probe="sina_sector",
+        capability=DataCapability.SECTOR_LIST,
+        extra_capabilities=(DataCapability.SECTOR_FLOW,),
         url="https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php?param=block",
         note="新浪没有主力净流入/涨停家数/概念板块，这些字段由上层落 gap",
     ),
@@ -566,6 +593,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="资讯降级源：由 news-collect 按主源并发拉取，落 news",
         schedule=SCHEDULE_ON_DEMAND,
         probe="wscn",
+        capability=DataCapability.NEWS,
         url="https://api-one.wallstcn.com/apiv1/content/lives",
         note="不单独调度：news-collect 按 settings.marketdata_news_sources 并发调用；此处只做连通治理与探活",
     ),
@@ -658,8 +686,6 @@ def validate_param(spec: EndpointSpec, param: str, value: Any) -> Any:
         return validate_interval(spec, float(value))
     if param == PARAM_AT:
         return validate_at(spec, value)
-    if param == PARAM_DEGRADATION:
-        return validate_degradation(spec, value)
     raise InvalidArgument(  # 防御：新增参数忘了接分支
         f"未知参数：{param}", code="datasource.invalid_param", detail={"id": spec.id}
     )
@@ -742,35 +768,6 @@ def validate_interval(spec: EndpointSpec, seconds: float) -> float:
             detail={"id": spec.id, "max": ceiling, "value": seconds},
         )
     return seconds
-
-
-def validate_degradation(spec: EndpointSpec, value: Any) -> list[str]:
-    """降级链：只能是真实存在的备用源，不能含主源，不重复。"""
-    if not isinstance(value, (list, tuple)):
-        raise InvalidArgument(
-            "degradation 必须是数据源 id 数组",
-            code="datasource.invalid_param",
-            detail={"id": spec.id, "param": PARAM_DEGRADATION, "value": value},
-        )
-    options = list(spec.degradation_options)
-    chain: list[str] = []
-    for item in value:
-        source = str(item).strip()
-        if source not in options:
-            available = "、".join(SOURCE_LABELS.get(o, o) for o in options) or "无"
-            raise InvalidArgument(
-                f"{spec.kind} 没有可用的降级源 {source!r}（可选：{available}）",
-                code="datasource.degradation_not_supported",
-                detail={"id": spec.id, "source": source, "options": options},
-            )
-        if source in chain:
-            raise InvalidArgument(
-                f"降级链重复：{source}",
-                code="datasource.invalid_param",
-                detail={"id": spec.id, "param": PARAM_DEGRADATION, "value": value},
-            )
-        chain.append(source)
-    return chain
 
 
 def merge_params(

@@ -18,13 +18,15 @@ from decimal import Decimal
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Date,
+    ForeignKey,
     Index,
     Integer,
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.shared.infra.columns import AMOUNT, ID, PRICE, RATIO, TEXT, TZ
@@ -859,3 +861,70 @@ class LhbAliasProfile(Base):
     confidence: Mapped[Decimal | None] = mapped_column(RATIO)
     updated_at: Mapped[datetime] = mapped_column(TZ, server_default=func.now())
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class MarketSource(Base):
+    """行情源物化（P1 合一源注册表）：代码目录是事实源，本表只存运行期可调项。
+
+    `market_source` / `market_source_capability` 由启动 seed 从
+    `app/marketdata/domain/source_catalog.py` 物化；管理员只改这里的
+    `enabled` / `priority`（以及能力的 `enabled` / `priority` / `equivalence` /
+    `limitations`）。seed 不覆盖管理员值，目录里删掉的源只置 `enabled=false` 并留
+    `notes` 痕迹，不物理删除（审计要能回看历史）。
+    """
+
+    __tablename__ = "market_source"
+
+    name: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    label: Mapped[str] = mapped_column(TEXT, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, server_default="100")
+    notes: Mapped[str | None] = mapped_column(TEXT)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class MarketSourceCapability(Base):
+    """「源 × 能力」物化：哪些源能提供哪个能力，以及管理员调过的开关/优先级。
+
+    `methods` / `mode` / `min_rows` 等是代码事实，不落库；这里只有可调项与
+    `equivalence` / `limitations`（文案可被管理员修正）加上 `updated_at`。
+    """
+
+    __tablename__ = "market_source_capability"
+    __table_args__ = (
+        CheckConstraint(
+            "equivalence IN ('exact', 'partial', 'derived')",
+            name="equivalence",
+        ),
+        Index(
+            "ix_msc_cap_priority",
+            "capability",
+            "priority",
+            postgresql_where=text("enabled"),
+        ),
+    )
+
+    source: Mapped[str] = mapped_column(
+        TEXT,
+        ForeignKey(
+            "market_source.name",
+            ondelete="CASCADE",
+            name="fk_market_source_capability_source_market_source",
+        ),
+        primary_key=True,
+    )
+    capability: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, server_default="100")
+    equivalence: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'exact'")
+    )
+    limitations: Mapped[list[str]] = mapped_column(
+        ARRAY(TEXT), nullable=False, server_default=text("'{}'::text[]")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )

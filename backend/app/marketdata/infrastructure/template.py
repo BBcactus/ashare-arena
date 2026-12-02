@@ -8,7 +8,7 @@
    方法体里的 docstring 写明了返回值、单位和口径；照着东财/腾讯适配器对照实现。
 3. **声明请求头**（可选）：如果接口需要特定 UA/Referer，在类上写
    `DEFAULT_HEADERS = {...}`，容器建 httpx client 时会用它。
-4. **注册**：内置源写进 `registry.py` 的 `SOURCE_FACTORIES`；第三方源不用改代码，
+4. **注册**：内置源写进 `app/marketdata/domain/source_catalog.py` 的 `BUILTIN_SOURCES`；第三方源不用改代码，
    在 `.env` 里配
    `MARKETDATA_SOURCE_PLUGINS="my_source=my_pkg.my_source:MySourceAdapter"`，
    再把 `MARKETDATA_SOURCE=my_source`。

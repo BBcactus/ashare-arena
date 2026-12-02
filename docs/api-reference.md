@@ -628,6 +628,26 @@ allowed_playbooks:[], forbidden:[]}`（四档是字符串小数/整数；`allowe
 > `context_session_id`、`run_id` 都可能为 NULL（老 listener / CLI 新开会话首轮 / 人工轮），接口不拿前缀猜会话，缺就照实标 NULL；没有会话号的行不进会话列表（`include_ungrouped=true` 例外），按 run 仍可查单轮上下文。
 
 
+### 管理端数据接口（/admin/datasources，只有管理后台能读）
+
+> 页面 `/admin/datasources`，口径见 `admin-console.md` §3.5 / §四 与
+> `design/marketdata-multisource-architecture.md` §4。读走 `datasource:endpoint:read`，
+> 改参数/源路由走 `datasource:endpoint:write`（需 `X-Admin-Request` 头），探活/触发走
+> `datasource:task:run`。写操作全部落 `audit_log`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/admin/datasources` | 28 个采集端点清单 + 生效参数（config 覆盖默认）。每项含 `capability`（主能力，本地派生端点为 `null`）、`extra_capabilities`（附加能力，如 `quote_snapshot` 的 `depth`）、`routing`（该能力下可用源的有序列表）与 `health`。参数 `degradation` 的可选项由能力反查源目录得出，不再写死在端点定义里。 |
+| GET | `/admin/datasources/health` | 调度健康看板：最近结果 / 错误 / 耗时 / 最近成功 + 调度器 running/done。 |
+| GET | `/admin/datasources/sources` | 源 × 能力矩阵：`items[]={name,label,enabled,priority,capabilities:[{capability,enabled,priority,equivalence,limitations,min_rows,allow_empty}],health}`，`routes[]={capability,sources[],enabled_sources[]}`，附 `as_of`。表不存在（未迁移）→ 503 `datasource.catalog_unavailable`，**不返回空列表**。 |
+| PATCH | `/admin/datasources/sources/{source}` | 改源级开关/备注。body `{enabled?, notes?}`（至少一个，`notes` ≤500 字）。审计 `datasource.source_update`。未知源 404 `datasource.source_not_found`。 |
+| PATCH | `/admin/datasources/sources/{source}/capabilities/{capability}` | 改「源 × 能力」开关/优先级。body `{enabled?, priority?}`（至少一个，`priority` 1–1000）。审计 `datasource.route_update`。未知能力/源未声明该能力 → 404 `datasource.capability_not_found`。 |
+| PUT | `/admin/datasources/{endpoint_id}` | 改端点可调参数（`enabled` / `interval` / `timeout` / `retries` / `degradation` / `at`）。`degradation` 取值必须是该端点能力下的源；`old` 做逐参数乐观锁，冲突 409。 |
+| POST | `/admin/datasources/{endpoint_id}/probe` | 单端点探活：调一次适配器返回延迟与 ok/错误样例，**不落业务表**（只记审计 `datasource.probe`）。 |
+| POST | `/admin/datasources/{endpoint_id}/run` | 手动触发一次该端点采集（复用调度器同名任务）。调度器未起 409；未到时点 409 可读提示。审计 `datasource.run`。 |
+
+静态路径（`/sources`）在路由表里声明在 `/{endpoint_id}` 之前，避免 `sources` 被当成端点 id。
+
 ### 管理端数据健康（/admin/data-health，只有管理后台能读）
 
 > 页面 `/admin/data-health`（`frontend/src/pages/admin/AdminDataHealthPage.tsx`），口径见 `admin-console.md` §3.5a / §四。读 `config:param:read`、写 `config:param:write`；不新增权限点、不新增迁移。

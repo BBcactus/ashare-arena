@@ -11,6 +11,26 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：P1 合一源注册表（item 393，2026-12-02 报）
+
+- 问题：行情源定义散在三处——`registry.py` 的 `SOURCE_FACTORIES` / `CAPABILITY_FACTORIES` / `PRIMARY_METHODS` 字典、`system/domain/datasource.py` 里每个端点的 `degradation_options`、以及调度器/探活里对各 adapter 方法的直接约定。加一个源或改一条降级链要同步改多处，漏一处就静默少一条备份。
+- 修法（按 `design/marketdata-multisource-architecture.md` §4 的 P1.1–P1.6）：
+  1. **能力枚举**：`shared/kernel/data_capability.py` 新增 `DataCapability(StrEnum)` 25 个成员（`quote` / `depth` / `kline_stock` / `kline_index` / `kline_index_all` / `pool_snapshot` / `news` …），值是稳定字符串，路由键从此是能力不是端点。
+  2. **代码目录**：`marketdata/domain/source_catalog.py` 定义 `SourceCapabilitySpec` / `SourceSpec` / `BUILTIN_SOURCES`（6 源 × 能力 × adapter 方法 × mode/equivalence/limitations/min_rows）。补了两处设计稿没写的字段：`SourceSpec.priority`（承载 seed 默认优先级）与 `SourceCapabilitySpec.adapter`（同源不同用途要换适配器：竞价/日快照/日历、新浪 K 线、同花顺资讯）。
+  3. **registry 读目录**：删掉三个字典与 `PRIMARY_METHODS`，改为 `sources_for` / `methods_for` / `validate_adapter` / `primary_surface_methods`；`build` / `adapter_spec` / `resolve` 签名不变。
+  4. **端点带能力**：`EndpointSpec` 加 `capability` + `extra_capabilities`，28 个端点全部映射（`pool_flow` / `seat-stats` 本地派生不声明）；删除静态 `degradation` / `degradation_options`，降级选项改由能力反查源目录（`application/datasources.py` 的 `validate_degradation`），`GET /admin/datasources` 每项新增 `capability` / `extra_capabilities` / `routing`。
+  5. **物化与门禁**：迁移 `20261259_market_source_catalog` 建 `market_source` / `market_source_capability`（只建表、不写数据、不导入 app 代码）；`infrastructure/source_catalog_seed.py` 启动 seed（目录新增→插、目录删除→只置 `enabled=false` 并留「catalog 已移除」、两边都有→只刷 label，管理员改的 `enabled`/`priority` 不覆盖）；`scripts/check_source_catalog.py` 校验「端点→能力→源→adapter 方法」链路与每个能力至少一个源；`main.py` 在 `seed_lhb_reference` 之后接线，表不存在只记日志。
+  6. **管理 API**：`GET /admin/datasources/sources`（源×能力矩阵 + 每能力路由顺序）、`PATCH /admin/datasources/sources/{source}`、`PATCH /admin/datasources/sources/{source}/capabilities/{capability}`；读写权限沿用 `datasource:endpoint:read|write`，写操作落 `audit_log`（`datasource.source_update` / `datasource.route_update`）；表未迁移返回 503 `datasource.catalog_unavailable` 而不是空列表。
+- 为什么 DB 只存开关与优先级：`methods` / `mode` / `adapter` 是代码事实，改了要发版，写进 DB 就会出现「库里说东财能做五档、代码里抛 DataUnavailable」这类谎言；能力声明必须跟着代码走。
+- 验证（真实退出码）：
+  - `ruff check app scripts tests` → All checks passed。
+  - `mypy`（改动 12 个源文件 + 1 个脚本，与 `HEAD^` 导出快照逐条对比）→ 全项目 459 errors 集合前后**完全一致**（新增代码 0 error；改动文件内 17 条存量：`container.py` 9 条 `LockedFirstSnapshot` vs `MarketSnapshotPort`、`main.py` 8 条 `Any | None` / union-attr / `TradingAccountPort`，仅行号因新增代码平移）。
+  - `pytest tests/test_source_catalog.py tests/test_source_catalog_admin.py tests/test_source_catalog_seed.py tests/test_datasource_registry.py tests/test_adapter_conformance.py tests/test_admin_datasources.py -q` → **94 passed, 3 skipped**（skipped 是真库未跑本迁移，按约定不在共享库升到未发布 revision；seed 幂等在临时 schema 单独验证：首次 6 源/35 能力，第二次全 0，改优先级后 seed 不覆盖，目录删源只停用不删行）。
+  - `pytest tests -q -k "datasource or source or collector or container or marketdata or admin_datasources"` → **188 passed, 3 skipped**。
+  - `python -m scripts.check_source_catalog` → `source catalog ok: 6 sources, 28 endpoints, 25 capabilities`，exit 0。
+  - `python -m alembic heads` → 单头 `20261259_market_source_catalog`；`alembic upgrade ... --sql` 可离线渲染。
+- 剩余风险：①迁移 DDL 已在隔离 schema（`p1_verify`，用完即删）真实执行通过：2 表 + 主键/外键/CHECK（`ck_market_source_capability_equivalence`）+ 部分索引 `ix_msc_cap_priority`，重复执行按预期报 `DuplicateTableError`；但共享开发库的 `alembic current` 仍是 `20261258_leaderboard_snapshot`（按约定不把共享库升到未发布 revision），`current == heads` 要等合并后由 CI/发布流程完成；②`market_source_health`、按能力的真实路由（RouteSelector）属 P2，管理页 `health` 目前固定 `null` 并带 `health_note`；③P1 容器仍按 `marketdata_source` 单主源装配，目录能力校验替代了 `PRIMARY_METHODS`，行为与之前一致；④管理端 PATCH 改优先级后，P1 的端点 `routing` 立刻反映，但采集线程仍走固定降级链，要等 P2 才真正按路由执行。
+
 ### ✅ 已落地：listener 配对即落盘（配对码换 apikey 不再二次导入，item 391，2026-12-02 报）
 
 - 问题：首次接入时 `POST /api/v1/pairing/exchange` 只把 apikey 回给调用方，**key 不落盘**。用户得先 `curl` 换码、再把明文粘进安装命令（`-ApiKey <apikey>`），装完 MCP 配置还得再粘一遍——这就是「二次导入」；明文还留在终端历史、`ps` / WMI 的进程参数和模型上下文里。新环境按 install.md 走，配对之后本机没有任何一份 key。
@@ -24,7 +44,6 @@ code_anchor: []
 - 验证（真实退出码，rebase 到 `origin/develop`@`4c2704f9` 之后）：`cd backend && python -m pytest tests -q` → **4334 passed, 7 skipped, 2 failed**（两个失败都在共享开发库的数据断言上、与本次改动无关：`test_pagination_envelope.py::test_lhb_seats_and_profiles_return_all` 硬编码 184 而库里 `lhb_seat_stats` 是 item 390 导出的 183；`test_query_param_contract.py::test_ratio_fields_stay_within_unit_range` 撞到 `market/ranking[0].change_pct = 2.8504` 这条脏数据）；改动面 `pytest tests/test_listener_installer.py tests/test_listener_distribution.py tests/test_install_docs.py tests/test_skill_package.py tests/test_listener.py -q` → **216 passed, 1 skipped**；`ruff check app tests` → All checks passed；`python scripts/check_docs.py` → 0 error(s) 0 warning(s)；`python -m scripts.check_changelog_monotonic` → [OK]（350 → 351 段）。mypy 全项目存量债务未变，本次新增代码 0 error。
 - 环境备注：本 worktree 原本没有 `backend/.env`，DB 依赖用例全报 `password authentication failed for user "postgres"`（17 failed / 18 errors）；从主 checkout 拷一份 `.env`（gitignore 内、不入库）后只剩上面两个数据断言失败。
 - 剩余：不改 `POST /api/v1/pairing/exchange` 的响应形状（仍是 `{code,message,data}`）；不做向后兼容——`-ApiKey` 仍可用但不再出现在 install.md 主链路。
-
 
 ### ✅ 已落地：system prompt 引导工作区/记忆/自动化机制（item 392，2026-12-02 报）
 
