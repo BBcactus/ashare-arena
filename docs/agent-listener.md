@@ -436,9 +436,12 @@ if settings.listener_watch_enabled:
 
 常驻进程不该靠"记一条 uvicorn 命令"来跑。安装器把「装成开机自启 + 证明它活着 + 失败回滚」做成一件事。
 
-### 13.1 四种用法
+### 13.1 五种用法
 
 ```bash
+# 配对：配对码换 apikey 并**当场落盘**（~/.arena-runs/agent-<id>/api-key，0600），打印 agent id
+python -m app.agent.listener.installer pair --pair-code <配对码>
+
 # 体检：平台 / 凭据 / CLI / 后端目录 + ACP adapter（第五项不阻断安装，见 13.2）
 python -m app.agent.listener.installer check --cli claude --api-key-file ~/.arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000003/api-key --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
 
@@ -486,11 +489,21 @@ python -m app.agent.listener.installer uninstall --agent-id d51d9b8e-4a3b-4733-9
 
 - 两个平台的启动脚本都读**同一个相对位置**：`<workdir>/agent-<uuid>/api-key`，命令行只传 `--api-key-file`，
   key 不进命令行、也不进环境变量（`ps`/环境块里看不到，两个 agent 也不会串）。
+- **配对就落盘（首选入口）**：`install.ps1 -Action pair -PairCode <配对码>` /
+  `install.sh --action pair --pair-code <配对码>` 拿配对码调 `POST /api/v1/pairing/exchange`，
+  换回的 apikey **当场写进上面的 key 文件**（Windows `icacls` 收紧、POSIX `chmod 600`），
+  并打印这个 agent 的 id 与「MCP 配置从文件读 key」的写法。**换码与落盘是同一步**：
+  key 不经过调用方的上下文，也不需要再手工粘进安装命令或 MCP 配置（那正是 item 391 的「二次导入」——
+  用户得回控制台取一份、再导入两遍）。`pair` 必须排在解析 agent id 之前：首次接入时本机还没有 key，
+  agent id 正是换码响应带回来的，顺序反过来就成了「必须先有 key 才能换 key」。
+  同样的语义在开发用的 `python -m app.agent.listener.installer pair --pair-code <配对码>` 里也有一份，
+  两条分发脚本与它逐条对拍（`tests/test_listener_distribution.py`）。
 - installer 接受两种来源，优先级从高到低：`--api-key-file`（推荐，指向上面的 key 文件）→
   `--api-key` / `--api-keys`（多 agent 一个进程，明文只在该次命令行里）。**不读环境变量**，
   安装成功后一律写到上面的 key 文件。
-- 轮换：`installer install --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --api-key-file <新key文件>` 或分发脚本 `-Action update -ApiKeyFile .\api-key.txt -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003`；
-  文件被覆盖，旧 key 在服务端吊销即可。**不要**手工 `setx` 任何 key 变量——listener 不读环境变量，
+- 轮换：让 owner 重新生成配对码，再跑一次 `-Action pair` / `--action pair`（新 key 直接覆盖同一个
+  key 文件），然后 `-Action update` / `--action update` 让 listener 重新读；确认
+  `/listener/status` 在线后在服务端吊销旧 key。**不要**手工 `setx` 任何 key 变量——listener 不读环境变量，
   也不会因为环境变量里有 key 就把两个 agent 绑到一起。
 - 版本下限：listener **≥ 1.2.0**。服务端按 run 签发 prompt 快照，1.2.0 起才消费；更老的版本会静默拿不到快照。
   默认 **自动更新**（心跳发现落后就空闲换包重启），不需要人工盯版本；检测到旧布局
@@ -1008,23 +1021,22 @@ bearer_token_env_var = "ARENA_AGENT_KEY"
 
 ```powershell
 irm https://<平台>/api/v1/listener/install.ps1 -OutFile install-listener.ps1
-# 推荐：key 先进临时文件，再让脚本从文件读——key 不会出现在命令行 / 进程列表 / WMI 里
-$key = Read-Host "粘贴 apikey"; Set-Content .\api-key.txt -Value $key -NoNewline -Encoding ascii
-.\install-listener.ps1 -ApiKeyFile .\api-key.txt -Cli claude -AgentId <agent_id>
-Remove-Item .\api-key.txt
+# 配对码换 apikey 并当场落盘：key 不进命令行 / 进程列表 / 模型上下文
+.\install-listener.ps1 -Action pair -PairCode <配对码>
+.\install-listener.ps1 -Cli claude -AgentId <上一步打印的 agent_id>
 ```
 
 macOS / Linux：
 
 ```bash
 curl -fsSL https://<平台>/api/v1/listener/install.sh -o install-listener.sh
-read -r KEY; printf '%s' "$KEY" > api-key.txt   # 交互输入，不进 shell 历史
-sh install-listener.sh --api-key-file ./api-key.txt --cli claude --agent-id <agent_id>
-rm api-key.txt
+sh install-listener.sh --action pair --pair-code <配对码>
+sh install-listener.sh --cli claude --agent-id <上一步打印的 agent_id>
 ```
 
-`-ApiKey <apikey>` / `--api-key <apikey>` 仍可用，但**不推荐**：明文会留在命令行、PowerShell /
-shell 历史以及 `ps` / WMI 的进程参数里。两个参数都给时以 `-ApiKeyFile` / `--api-key-file` 为准。
+已经拿到 key（轮换、从别处迁入、只做 MCP 不装 listener）时仍可直接给文件：
+`-ApiKeyFile .\api-key.txt` / `--api-key-file ./api-key.txt`。`-ApiKey <apikey>` / `--api-key <apikey>`
+仍可用，但**不推荐**：明文会留在命令行、PowerShell / shell 历史以及 `ps` / WMI 的进程参数里。
 key 最终落在 `~/.arena-runs/agent-<id>/api-key`（600），安装后临时文件可以删掉。
 
 单 run 兜底超时可选传（默认 900s = 交易档；**正常以平台按角色下发的 `run_timeout_seconds` 为准**，

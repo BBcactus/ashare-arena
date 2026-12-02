@@ -15,6 +15,7 @@
 
 用法::
 
+    python -m app.agent.listener.installer pair    --pair-code pair_xxx
     python -m app.agent.listener.installer check   --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
     python -m app.agent.listener.installer install --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --api-key zt_xxx
     python -m app.agent.listener.installer status  --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
@@ -287,6 +288,27 @@ class InstallResult:
             "transport": self.transport,
             "transport_note": self.transport_note,
             "codex_snippet": self.codex_snippet,
+        }
+
+
+@dataclass(slots=True)
+class PairResult:
+    """配对结果：`ok` 为真即意味着 key 已经落盘（`workdir/agent-<id>/api-key`，0600）。"""
+
+    ok: bool
+    message: str
+    agent_id: str | None = None
+    agent_name: str = ""
+    key_path: Path | None = None
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "ok": self.ok,
+            "message": self.message,
+            "agent_id": self.agent_id,
+            "agent_name": self.agent_name,
+            "key_path": str(self.key_path) if self.key_path else None,
+            "mcp_server": mcp_server_name(self.agent_id) if self.agent_id else None,
         }
 
 
@@ -1073,6 +1095,60 @@ def legacy_layout_notice(spec: InstallSpec) -> str | None:
     )
 
 
+def exchange_pairing_code(spec: InstallSpec, code: str, *, timeout: float = 20.0) -> PairResult:
+    """配对码换 apikey 并**当场落盘**（`workdir/agent-<id>/api-key`，0600）。
+
+    为什么换码要和落盘绑在一起（item 391）：换码是 agent 首次接入唯一一次拿到明文 key 的机会。
+    旧流程让调用方先 `curl` 换码、再把明文 key 手工粘进安装命令和 MCP 配置——那就是「二次导入」，
+    而且明文一旦打印出来就进了终端历史和模型上下文。这里换码后直接写文件，后续所有步骤
+    （安装、update、MCP 配置）都从文件读，key 不经过任何人手。
+    """
+    code = code.strip()
+    if not code:
+        return PairResult(False, "缺少 --pair-code <配对码>：在平台的 agent 设置里生成")
+    url = f"{spec.base_url.rstrip('/')}/api/v1/pairing/exchange"
+    try:
+        response = httpx.post(url, json={"code": code}, timeout=timeout)
+    except httpx.HTTPError as exc:
+        return PairResult(
+            False,
+            f"配对失败（{url}）：连不上服务端（{exc.__class__.__name__}）。"
+            "配对码 24 小时有效、一条只能用一次，过期或已用过就请 owner 重新生成",
+        )
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    if response.status_code != 200:
+        detail = str(body.get("message") or response.text[:200] or "未知错误")
+        return PairResult(False, f"配对失败（HTTP {response.status_code}）：{detail}")
+    data = body.get("data") or {}
+    if not isinstance(data, dict):
+        data = {}
+    api_key = str(data.get("apikey") or "").strip()
+    raw_agent_id = str(data.get("agent_id") or "").strip()
+    if not api_key or not raw_agent_id:
+        return PairResult(False, "配对失败：服务端没返回 apikey / agent_id")
+    try:
+        # 先定 agent 身份再写盘：key 文件路径带 agent id，猜错就会写到另一个 agent 的目录里。
+        spec.agent_id = canonical_agent_id(raw_agent_id)
+    except ValueError as exc:
+        return PairResult(False, f"配对失败：服务端返回的 agent_id 不合法（{exc}）")
+    spec.api_key = api_key
+    _write_key_file(spec)
+    agent_name = str(data.get("agent_name") or "")
+    return PairResult(
+        True,
+        f"已配对：agent={agent_name or spec.agent_id} id={spec.agent_id}；"
+        f"apikey 已写入 {spec.key_path}（0600），不需要再手工导入",
+        agent_id=spec.agent_id,
+        agent_name=agent_name,
+        key_path=spec.key_path,
+    )
+
+
 def _write_key_file(spec: InstallSpec) -> bool:
     """把 key 落到 workdir 内（0600），返回「是不是这次新建的」用于失败回滚判断。"""
     created = not spec.key_path.exists()
@@ -1486,6 +1562,12 @@ def main(argv: list[str] | None = None) -> int:
 
     add_common(sub.add_parser("install", help="自检 + 安装 + 启动 + 验证"))
 
+    pair_parser = sub.add_parser("pair", help="配对码换 apikey 并落盘（打印 agent id）")
+    add_common(pair_parser)
+    pair_parser.add_argument(
+        "--pair-code", default="", help="一次性配对码（24h 有效，一条只能用一次）"
+    )
+
     add_common(sub.add_parser("check", help="只跑自检，不落地"))
     install_parser = sub.choices["install"]
     install_parser.add_argument("--skip-checks", action="store_true", help="跳过自检（排障用）")
@@ -1496,6 +1578,26 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     spec = _spec_from_args(args)
+
+    if args.command == "pair":
+        paired = exchange_pairing_code(spec, args.pair_code)
+        if args.json:
+            emit(json.dumps(paired.to_payload(), ensure_ascii=False, indent=2))
+        else:
+            emit(style.mark(paired.ok) + " " + paired.message)
+            if paired.ok and paired.agent_id:
+                # key 只从文件读：命令里出现的是路径，不是明文。
+                emit(
+                    "MCP 配置从文件读 key："
+                    f"claude mcp add --transport http {mcp_server_name(paired.agent_id)} "
+                    f'{spec.base_url.rstrip("/")}/mcp --header "Authorization: Bearer '
+                    f'$(cat {paired.key_path})"'
+                )
+                emit(
+                    "下一步：python -m app.agent.listener.installer install "
+                    f"--cli {spec.cli} --agent-id {paired.agent_id}"
+                )
+        return 0 if paired.ok else 1
 
     if args.command == "check":
         checks: list[Check] = []

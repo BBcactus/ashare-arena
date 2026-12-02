@@ -17,13 +17,14 @@ from __future__ import annotations
 
 PS1 = r'''<#
   Arena Listener 一键安装（Windows）
-  install : irm __BASE_URL__/api/v1/listener/install.ps1 -OutFile i.ps1; .\i.ps1 -ApiKeyFile .\api-key.txt -Cli claude -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
+  pair    : irm __BASE_URL__/api/v1/listener/install.ps1 -OutFile i.ps1; .\i.ps1 -Action pair -PairCode pair_xxx   # 配对码换 apikey 并**当场落盘**，打印 agent id
+  install : .\i.ps1 -Cli claude -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
   status  : .\i.ps1 -Action status -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
   update  : .\i.ps1 -Action update -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
   uninstall: .\i.ps1 -Action uninstall -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003
-  timeout : .\i.ps1 -ApiKeyFile .\api-key.txt -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003 -RunTimeout 3600   # 单 run 兜底超时（可选）
+  timeout : .\i.ps1 -AgentId d51d9b8e-4a3b-4733-9f2c-000000000003 -RunTimeout 3600   # 单 run 兜底超时（可选）
 
-  apikey 两种给法（同时给时 -ApiKeyFile 优先）：
+  apikey 来源：`-Action pair` 自动写盘；已经拿到 key 的话也可以手工给（同时给时 -ApiKeyFile 优先）：
     -ApiKeyFile <path>  推荐：key 只存在文件里，不进命令行 / 进程列表 / WMI
     -ApiKey <apikey>    不推荐：明文会留在命令行、PowerShell 历史与 WMI 查询结果里
 
@@ -33,6 +34,8 @@ PS1 = r'''<#
 param(
     [string]$ApiKey = "",
     [string]$ApiKeyFile = "",
+    # 一次性配对码（-Action pair 用）：脚本自己去换 apikey 并写进 workdir，不经过命令行历史。
+    [string]$PairCode = "",
     [string]$Cli = "claude",
     [string]$BaseUrl = "__BASE_URL__",
     [string]$Notes = "",
@@ -41,7 +44,7 @@ param(
     # 这里只是老平台 / 离线排查时的兜底。900 = 交易档位（与 listener 默认一致）；
     # 研究 / 复盘角色由平台下发 3600–7200，改角色档位不用重装本机。
     [int]$RunTimeout = 0,
-    [ValidateSet("install", "update", "status", "uninstall")]
+    [ValidateSet("pair", "install", "update", "status", "uninstall")]
     [string]$Action = "install"
 )
 
@@ -116,21 +119,6 @@ function Resolve-AgentId {
     throw "缺少 -AgentId：同一台机器接多个 agent 时无法安全推断。先在平台查到 agent id，再加 -AgentId <id>"
 }
 
-$AgentId     = Resolve-AgentId
-$Slug        = "agent-$AgentId"
-$Root        = Join-Path $env:USERPROFILE ".arena\listener\$Slug"
-$PkgRoot     = Join-Path $Root "pkg"
-$Venv        = Join-Path $Root "venv"
-$VenvPy      = Join-Path $Venv "Scripts\python.exe"
-$RunScript   = Join-Path $Root "run.cmd"
-$Launcher    = Join-Path $Root "launch.vbs"
-$LogFile     = Join-Path $Root "listener.log"
-$InstallFile = Join-Path $Root "install.json"
-$TaskName    = "ArenaAgentListener-$AgentId"
-$WorkRoot    = Join-Path $env:USERPROFILE ".arena-runs"
-$WorkDir     = Join-Path $WorkRoot $Slug
-$KeyFile     = Join-Path $WorkDir "api-key"
-
 function Resolve-ApiKey {
     # 唯一来源（按优先级）：-ApiKeyFile → -ApiKey → 本项目落盘的 key 文件。不读任何环境变量：
     # 同机多个 agent 时共享变量会把另一个 agent 的 key 带进来。
@@ -166,6 +154,35 @@ function Write-KeyFile {
     } catch {
         Say "提示：key 文件权限收紧失败，仍继承用户目录 ACL：$KeyFile" "Yellow"
     }
+}
+
+function Invoke-Pair([string]$Code) {
+    # 配对码换 apikey 并**当场落盘**：这是 agent 首次接入唯一一次拿到明文 key 的机会。
+    # 拆成「先换、再手工把 key 粘进安装命令」就会逼用户二次导入（MCP 与 listener 各粘一遍），
+    # 而明文一旦打印出来就进了模型上下文和终端历史——落盘和换码必须在同一步完成。
+    if (-not $Code) { throw "缺少 -PairCode <配对码>：在平台的 agent 设置里生成" }
+    Section "配对"
+    try {
+        $body = @{ code = $Code } | ConvertTo-Json -Compress
+        $response = Invoke-RestMethod -Uri "$BaseUrl/api/v1/pairing/exchange" -Method Post `
+            -ContentType "application/json" -Body $body -TimeoutSec 20 -ErrorAction Stop
+    } catch {
+        throw "配对失败（$BaseUrl/api/v1/pairing/exchange）：$($_.Exception.Message)。配对码 24 小时有效、一条只能用一次，过期或已用过就请 owner 重新生成"
+    }
+    $data = $response.data
+    if (-not $data.apikey) { throw "配对失败：服务端没返回 apikey" }
+    # 先定 agent 身份再写盘：key 文件路径带 agent id，猜错就会写到另一个 agent 的目录里。
+    $script:AgentId = Convert-AgentId $data.agent_id
+    $script:Slug    = "agent-$AgentId"
+    $script:WorkDir = Join-Path (Join-Path $env:USERPROFILE ".arena-runs") $Slug
+    $script:KeyFile = Join-Path $WorkDir "api-key"
+    $script:ApiKey  = $data.apikey
+    Write-KeyFile
+    Say "已配对：agent=$($data.agent_name) id=$AgentId" "Green"
+    Say "apikey 已写入 $KeyFile（仅当前用户可读），不需要再手工导入。"
+    Say "MCP 配置从文件读 key（示例，按你的客户端换写法）："
+    Say ('  claude mcp add --transport http arena-agent-{0} {1}/mcp --header "Authorization: Bearer $(Get-Content ''{2}'' -Raw).Trim()"' -f $AgentId, $BaseUrl, $KeyFile)
+    Say "下一步：.\install-listener.ps1 -Cli <cli> -AgentId $AgentId"
 }
 
 function Read-Install {
@@ -463,6 +480,27 @@ function Show-Status {
     }
 }
 
+# 配对必须排在解析 agent id 之前：这时候本机还没有 key，agent id 正是换码响应里带回来的。
+if ($Action -eq "pair") {
+    Invoke-Pair $PairCode
+    exit 0
+}
+
+$AgentId     = Resolve-AgentId
+$Slug        = "agent-$AgentId"
+$Root        = Join-Path $env:USERPROFILE ".arena\listener\$Slug"
+$PkgRoot     = Join-Path $Root "pkg"
+$Venv        = Join-Path $Root "venv"
+$VenvPy      = Join-Path $Venv "Scripts\python.exe"
+$RunScript   = Join-Path $Root "run.cmd"
+$Launcher    = Join-Path $Root "launch.vbs"
+$LogFile     = Join-Path $Root "listener.log"
+$InstallFile = Join-Path $Root "install.json"
+$TaskName    = "ArenaAgentListener-$AgentId"
+$WorkRoot    = Join-Path $env:USERPROFILE ".arena-runs"
+$WorkDir     = Join-Path $WorkRoot $Slug
+$KeyFile     = Join-Path $WorkDir "api-key"
+
 switch ($Action) {
     "install"   { Invoke-Install $false }
     "update" {
@@ -486,12 +524,13 @@ switch ($Action) {
 
 SH = r'''#!/bin/sh
 # Arena Listener 一键安装（macOS / Linux）
-#   install : curl -fsSL __BASE_URL__/api/v1/listener/install.sh | sh -s -- --api-key-file ./api-key.txt --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
+#   pair    : sh install.sh --action pair --pair-code pair_xxx        # 配对码换 apikey 并**当场落盘**，打印 agent id
+#   install : sh install.sh --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
 #   status  : sh install.sh --action status --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
 #   update  : sh install.sh --action update --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003
-#   timeout : sh install.sh --api-key-file ./api-key.txt --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --run-timeout 3600   # 单 run 兜底超时（可选）
+#   timeout : sh install.sh --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --run-timeout 3600   # 单 run 兜底超时（可选）
 #
-# apikey 两种给法（同时给时 --api-key-file 优先）：
+# apikey 来源：--action pair 自动写盘；已经拿到 key 的话也可以手工给（同时给时 --api-key-file 优先）：
 #   --api-key-file <path>  推荐：key 只存在文件里，不进命令行 / 进程列表
 #   --api-key <apikey>     不推荐：明文会留在命令行、shell 历史与 ps 输出里
 #
@@ -501,6 +540,7 @@ set -eu
 
 API_KEY=""
 API_KEY_FILE=""
+PAIR_CODE=""
 AGENT_ID="${ARENA_AGENT_ID:-}"
 CLI="claude"
 BASE_URL="__BASE_URL__"
@@ -514,6 +554,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --api-key) API_KEY="$2"; shift 2 ;;
     --api-key-file) API_KEY_FILE="$2"; shift 2 ;;
+    --pair-code) PAIR_CODE="$2"; shift 2 ;;
     --cli) CLI="$2"; shift 2 ;;
     --base-url) BASE_URL="$2"; shift 2 ;;
     --notes) NOTES="$2"; shift 2 ;;
@@ -596,31 +637,6 @@ resolve_agent_id() {
   fi
   return 2
 }
-
-PYTHON="$(find_python)"
-AGENT_ID="$(resolve_agent_id)"
-AGENT_ID=$("$PYTHON" -c 'import sys, uuid
-value = sys.argv[1].lower()
-try:
-    parsed = str(uuid.UUID(value))
-    if parsed != value:
-        raise ValueError
-except ValueError:
-    sys.exit("agent_id 必须是带连字符的完整 UUID")
-print(parsed)' "$AGENT_ID")
-SLUG="agent-$AGENT_ID"
-ROOT="$HOME/.arena/listener/$SLUG"
-PKG_ROOT="$ROOT/pkg"
-VENV="$ROOT/venv"
-RUN_SCRIPT="$ROOT/run.sh"
-LOG_FILE="$ROOT/listener.log"
-INSTALL_FILE="$ROOT/install.json"
-WORK_ROOT="$HOME/.arena-runs"
-WORK_DIR="$WORK_ROOT/$SLUG"
-KEY_FILE="$WORK_DIR/api-key"
-UNIT_DIR="$HOME/.config/systemd/user"
-UNIT_NAME="arena-listener-$AGENT_ID.service"
-UNIT="$UNIT_DIR/$UNIT_NAME"
 
 read_key_file() {
   [ -f "$KEY_FILE" ] || return 1
@@ -825,6 +841,77 @@ do_uninstall() {
   say "已停止 systemd 单元 $UNIT_NAME；日志保留在 $LOG_FILE"
   say "apikey 文件保留在 $KEY_FILE（确认不再使用后手工删除）"
 }
+
+do_pair() {
+  # 配对码换 apikey 并**当场落盘**：这是 agent 首次接入唯一一次拿到明文 key 的机会。
+  # 拆成「先换、再手工把 key 粘进安装命令」就会逼用户二次导入（MCP 与 listener 各粘一遍），
+  # 而明文一旦打印出来就进了模型上下文和终端历史——落盘和换码必须在同一步完成。
+  if [ -z "$PAIR_CODE" ]; then
+    echo "缺少 --pair-code <配对码>：在平台的 agent 设置里生成" >&2
+    exit 2
+  fi
+  PYTHON="$(find_python)"
+  section "配对"
+  response=$(curl -fsSL -X POST "$BASE_URL/api/v1/pairing/exchange" \
+    -H 'content-type: application/json' \
+    --data-binary "{\"code\":\"$PAIR_CODE\"}" 2>/dev/null) || {
+    echo "配对失败（$BASE_URL/api/v1/pairing/exchange）：连不上服务端。配对码 24 小时有效、一条只能用一次" >&2
+    exit 2
+  }
+  API_KEY=$(printf '%s' "$response" | "$PYTHON" -c 'import json, sys
+try:
+    print((json.load(sys.stdin).get("data") or {}).get("apikey") or "")
+except ValueError:
+    print("")')
+  if [ -z "$API_KEY" ]; then
+    echo "配对失败：服务端没返回 apikey（配对码已用过、已过期或不存在）" >&2
+    exit 2
+  fi
+  AGENT_ID=$(printf '%s' "$response" | json_agent_id) || {
+    echo "配对失败：服务端没返回 agent_id" >&2
+    exit 2
+  }
+  SLUG="agent-$AGENT_ID"
+  WORK_DIR="$HOME/.arena-runs/$SLUG"
+  KEY_FILE="$WORK_DIR/api-key"
+  write_key_file
+  say "已配对：agent id $AGENT_ID"
+  say "apikey 已写入 $KEY_FILE（0600），不需要再手工导入。"
+  say "MCP 配置从文件读 key（示例，按你的客户端换写法）："
+  say "  claude mcp add --transport http arena-agent-$AGENT_ID $BASE_URL/mcp --header \"Authorization: Bearer \$(cat $KEY_FILE)\""
+  say "下一步：sh install.sh --cli <cli> --agent-id $AGENT_ID"
+}
+
+# 配对必须排在解析 agent id 之前：这时候本机还没有 key，agent id 正是换码响应里带回来的。
+if [ "$ACTION" = "pair" ]; then
+  do_pair
+  exit 0
+fi
+
+PYTHON="$(find_python)"
+AGENT_ID="$(resolve_agent_id)"
+AGENT_ID=$("$PYTHON" -c 'import sys, uuid
+value = sys.argv[1].lower()
+try:
+    parsed = str(uuid.UUID(value))
+    if parsed != value:
+        raise ValueError
+except ValueError:
+    sys.exit("agent_id 必须是带连字符的完整 UUID")
+print(parsed)' "$AGENT_ID")
+SLUG="agent-$AGENT_ID"
+ROOT="$HOME/.arena/listener/$SLUG"
+PKG_ROOT="$ROOT/pkg"
+VENV="$ROOT/venv"
+RUN_SCRIPT="$ROOT/run.sh"
+LOG_FILE="$ROOT/listener.log"
+INSTALL_FILE="$ROOT/install.json"
+WORK_ROOT="$HOME/.arena-runs"
+WORK_DIR="$WORK_ROOT/$SLUG"
+KEY_FILE="$WORK_DIR/api-key"
+UNIT_DIR="$HOME/.config/systemd/user"
+UNIT_NAME="arena-listener-$AGENT_ID.service"
+UNIT="$UNIT_DIR/$UNIT_NAME"
 
 case "$ACTION" in
   install) do_install ;;
