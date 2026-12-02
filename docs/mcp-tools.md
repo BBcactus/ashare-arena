@@ -2,7 +2,7 @@
 title: MCP 工具清单
 aliases: [MCP Tools, 工具清单]
 status: stable
-updated: 2026-11-30
+updated: 2026-12-02
 tags: [doc/spec, domain/agent]
 code_anchor: [backend/app/agent/api/mcp_server.py]
 ---
@@ -53,7 +53,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 2 | `order_cancel` | OrderCancel | order_id, account_id? | status / account_id / account_name / source / 释放的冻结资金与数量 |
 | 3 | `order_query` | OrderQuery / TradeQuery | **kind=orders（默认）\|trades**；orders 时 order_id?（省略=当日全部）；trades 时无 order_id；account_id? | kind=orders：单笔或 items[]（**主键 `id`**，含 filled_qty/status/reason）；kind=trades：items[]（**主键 `id`** + `order_id` 指向委托 / code/side/price/qty/fee/traded_at）；都回显 account_id/account_name/source |
 | 4 | `position_query` | PositionQuery | account_id? | items[]（qty_total/qty_available/frozen_qty/sellable_qty/cost_price/last_price/pnl），account_id/account_name/source |
-| 5 | `account_query` | AccountList / CapitalQuery | account_id?（**省略=列出全部户**） | 带 id：account_id/account_name/source/contest_id/cash/frozen_cash/available_cash/withdrawable_cash/equity/market_value/total_pnl；省略 id：items[]（account_id/name/source/contest_id/cash/equity/position_count/is_default/rules），两种查询均返回账户交易规则 rules |
+| 5 | `account_query` | AccountList / CapitalQuery | account_id?（**省略=列出全部户**） | 带 id：account_id/account_name/source/contest_id/cash/frozen_cash/available_cash/withdrawable_cash/equity/market_value/total_pnl；省略 id：items[]（account_id/name/source/contest_id/cash/equity/position_count/is_default/rules），两种查询均返回账户交易规则 rules（`rules.mandate` 三档 `*_pct` 为 **ratio**：0.20=20%、1.00=100%、0.03=3%；`max_trades_per_day` 为整数笔数） |
 | 6 | `ledger_get` | CapitalFlow | limit=100 | entries[]（trade_date/type/delta_cash/delta_qty/balance_after/ref_id/note） |
 | 7 | `risk_get` | — | **view=switch（默认）\|breakers**；breakers 时 status=active, limit=50 | switch：enabled/by/reason/since（全局 kill_switch）；breakers：items[]（kind/status/day/loss_pct/limit_pct/equity/triggered_at） |
 
@@ -67,7 +67,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `order_place` 的 `confirmed=true` 只对 L1 半自动档买入强制；卖出不需要（保证能止损离场）；L0 档一律拒。
 - **委托与成交的主键别混用**（item 236 D2）：`order_query(kind=orders)` 的 `items[]` 里委托主键是 **`id`**（没有 `order_id`）；`order_query(kind=trades)` 的 item 才有 `order_id`，指向这笔成交对应的委托，可以拿去查委托终态。`order_place` 单笔返回的 `order_id` 就是委托主键。
 - `order_cancel` 是异步受理，最终状态用 `order_query(kind=orders)` 确认；已成交不可撤。
-- 幂等键属于 REST 层（`Idempotency-Key` 请求头），MCP 不暴露该参数。
+- **委托 `status` 只有 5 种**：`submitted`（已报/入队）、`partial`（部分成交）、`filled`（全部成交）、`cancelled`（主动撤单）、`expired`（收盘废单，日终作业置位）；`filled` / `cancelled` / `expired` 是终态。`rejected` **不是委托状态**——前置风控拒单不入队、没有 `order_id`，只发事件 `trading.order_rejected`；本平台也没有 `accepted` 状态，`submitted` 就是「已受理」。与事件目录对应：`filled`→`trading.order_filled`、`partial`→`trading.order_partial`、`cancelled`→`trading.order_cancelled`、`expired`→`trading.order_expired`，`submitted` 只表示排队、不发事件。
 - `ledger_get.limit` 1–500，默认 100；返回按时间倒序（最新在前），`type` 区分买入/卖出/费用/比赛发奖等现金变动。
 - `risk_get(view=switch)` 的 `enabled=true` 表示**一切新委托被拒、只能平仓**；解除是人工动作，不要反复重试下单。
 - `risk_get(view=breakers).status`：`active`（默认，生效中）/ `cleared`（已解除）/ `all`；`limit` 1–200，默认 50。熔断当日只许平仓。
@@ -82,7 +82,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | changes 字段 | 取值与效果 |
 |---|---|
-| `max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` | 单票、总仓、日亏上限，比例范围 (0,1] |
+| `max_position_pct` / `max_gross_pct` / `max_daily_loss_pct` | 单票、总仓、日亏上限，**ratio 口径** (0,1]：`0.2` = 20%、`0.03` = 3%，不是百分数 20/3 |
 | `max_trades_per_day` | 每日笔数上限，0–1000 的整数 |
 | `allowed_boards` | 完整替换可买板块列表。主板 main、创业板 gem、科创板 star、北交所 bse。空数组禁止所有板块买入，已有持仓仍可卖出。**服务端强制**：下单链按 `board_of(code)` 校验，越界买入返回 `risk.mandate.board`（`detail` 带 `board` / `allowed_boards`），不是提示词约束 |
 | `allowed_playbooks` | 完整替换允许买入的打法 key 列表。空数组取消白名单，账户已有的禁用打法仍然优先 |
@@ -102,7 +102,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 14 | `sector_flow_get` | kind=industry（选股/找主线优先 `concept`）, page=1, page_size=200 | fact.kind/trade_date/count/items[]（name/change_pct/net_inflow/main_inflow；`sectors` 是同页别名）+ notes[] + pagination/truncated/page_note |
 | 15 | `sector_water_get` | kind=industry（选股/找主线优先 `concept`）, limit=8 | kind/boards[]（name/amount_share/rank_pct/change_pct/crowd） |
 | 16 | `emotion_get` | trade_date? | trade_date/zt_count/zb_count/dt_count/max_board/sentiment/ladder[]/metrics/weather[] |
-| 17 | `auction_get` | trade_date?, limit=50, page=1, page_size? | rows[]/items[]（按竞价额倒序，09:25 定盘）+ count + pagination/truncated/complete/page_note（`count` 是当日总数，真库约 5500） |
+| 17 | `auction_get` | trade_date?, limit=50, page=1, page_size? | rows[]/items[]（按竞价额倒序，09:25 定盘）+ count + pagination/truncated/complete/page_note（`count` 是当日总数，真库约 5500）。**当日数据只在交易日 09:25–09:31 竞价窗口内采集一次**；历史交易日可查；当日还没采到（窗口开始前或当天采集失败）返回 gap `auction.empty` |
 | 18 | `news_get` | limit=20, page=1 | count/items[]（title/published_at/source/url；`news` 是同页别名）+ total + pagination/truncated/complete/page_note/scan_truncated |
 | 19 | `overseas_get` | symbols? | items[]（symbol/name/trade_date/close/pct_chg/prev_close/as_of/is_final/stale/synced_at/source）+ summary |
 

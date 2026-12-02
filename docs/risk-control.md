@@ -64,15 +64,17 @@ item 275 把这几档从 `role` / `agent` 下沉到 `capital_account`（`docs/de
 
 | 字段（`AccountRules`） | 默认 | 含义 | 越权处理 |
 |---|---|---|---|
-| `mandate.max_position_pct` | 20 | 单票仓位上限（占权益 %） | 拒单 `risk.mandate.position` |
-| `mandate.max_gross_pct` | 100 | 总仓位上限（占权益 %） | 拒单 `risk.mandate.gross` |
-| `mandate.max_daily_loss_pct` | 3 | 单日最大亏损（占权益 %），触及即熔断当日禁新仓 | 拒单 + 熔断 |
-| `mandate.max_trades_per_day` | 5 | 单日最大下单笔数 | 拒单 `risk.mandate.trades` |
+| `mandate.max_position_pct` | 0.20（20%） | 单票仓位上限，**ratio**（0.20 = 20%） | 拒单 `risk.mandate.position` |
+| `mandate.max_gross_pct` | 1.00（100%） | 总仓位上限，**ratio**（1.00 = 100%） | 拒单 `risk.mandate.gross` |
+| `mandate.max_daily_loss_pct` | 0.03（3%） | 单日最大亏损，**ratio**（0.03 = 3%），触及即熔断当日禁新仓 | 拒单 + 熔断 |
+| `mandate.max_trades_per_day` | 5 | 单日最大下单笔数（**整数笔数**，不是 ratio） | 拒单 `risk.mandate.trades` |
 | `allowed_boards` | `{main}` | 允许买入的板块（main/gem/star/bse） | 拒单 `risk.mandate.board` |
 | `allowed_playbooks` | `[]` | 允许的打法 key；空 = 不限 | 拒单 `risk.mandate.playbook` |
 | `forbidden` | `[]` | 打法 key 黑名单（与 role/playbook 的 `forbidden` 同口径） | 拒单 `risk.mandate.forbidden` |
 
 > `role.horizon`（持股周期）仍是角色上「提示不硬拒」的字段，不随 mandate 下沉。
+
+> **单位统一为 ratio**：三档 `*_pct` 一律传小数比例（`0.03` = 3%、`0.20` = 20%、`1.00` = 100%），不是百分数 3/20/100；`/agent/me` 的 `mandate` 与 `account_query(...).fact.rules.mandate` 回显同一 ratio 口径。`max_trades_per_day` 是整数笔数，不是比例。
 
 > **越权拒单不是 bug，是特性**。agent 试越权时，返回明确的 `risk.mandate.*` 码 + 它在 mandate 里的现值，让 agent 知道自己超了什么，而不是黑盒拒绝。
 
