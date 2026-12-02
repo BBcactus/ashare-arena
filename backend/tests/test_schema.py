@@ -77,6 +77,8 @@ EXPECTED_TABLES = {
     # trading
     "capital_account",
     "oms_order",
+    "oms_order_trigger",
+    "oms_order_reject",
     "oms_trade",
     "oms_position",
     "oms_ledger",
@@ -156,6 +158,8 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     # trading 表有自己的时间列（submitted_at/traded_at/created_at），无 ingested_at
     "capital_account",
     "oms_order",
+    "oms_order_trigger",
+    "oms_order_reject",
     "oms_trade",
     "oms_position",
     "oms_ledger",

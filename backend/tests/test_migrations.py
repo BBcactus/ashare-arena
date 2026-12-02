@@ -118,7 +118,8 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261263_etl_source_merge"], heads
+    assert heads == ["20261264_execution_chain"], heads
+    assert revisions["20261264_execution_chain"] == "20261263_etl_source_merge"
     assert revisions["20261263_etl_source_merge"] == "20261262_market_data_gap"
     assert revisions["20261262_market_data_gap"] == "20261261_market_data_provenance"
     assert revisions["20261261_market_data_provenance"] == "20261260_market_source_health"

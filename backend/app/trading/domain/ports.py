@@ -39,7 +39,9 @@ from app.trading.domain.models import (
     T1Roll,
     Trade,
 )
+from app.trading.domain.rejections import OrderRejection
 from app.trading.domain.selfcheck import CheckResult
+from app.trading.domain.trigger import OrderTrigger, TriggerStatus
 
 
 class SelfCheckPort(Protocol):
@@ -226,6 +228,55 @@ class TradingRepository(Protocol):
 
     async def list_open_order_codes(self) -> list[str]:
         """有在途委托的代码（去重）。行情快照范围要包含它们，否则贴板后采不到封单量。"""
+
+    # 触发单（执行链 §4.1）：本片只保证落库与按索引取；认领/状态流转/预留重算在 PR-3。
+    async def add_trigger(self, trigger: OrderTrigger) -> OrderTrigger: ...
+
+    async def update_trigger_status(
+        self, trigger_id: int, status: TriggerStatus
+    ) -> None: ...
+
+    async def get_trigger(self, trigger_id: int) -> OrderTrigger | None: ...
+
+    async def list_triggers_by_account(
+        self,
+        account_id: UUID,
+        *,
+        statuses: list[TriggerStatus] | None = None,
+        limit: int = 100,
+    ) -> list[OrderTrigger]: ...
+
+    async def list_triggers_by_code(
+        self,
+        code: str,
+        *,
+        statuses: list[TriggerStatus] | None = None,
+        limit: int = 100,
+    ) -> list[OrderTrigger]: ...
+
+    async def list_triggers_by_oco_group(
+        self, oco_group: UUID
+    ) -> list[OrderTrigger]: ...
+
+    async def get_trigger_by_child_order(
+        self, child_order_id: int
+    ) -> OrderTrigger | None: ...
+
+    async def list_triggers_by_parent_order(
+        self, parent_order_id: int
+    ) -> list[OrderTrigger]: ...
+
+    # 拒单回执（执行链 §4.3，append-only）：只 append 与按账户/时间查。
+    async def add_rejection(self, rejection: OrderRejection) -> OrderRejection: ...
+
+    async def list_rejections(
+        self,
+        account_id: UUID,
+        *,
+        since: datetime | None = None,
+        code: str | None = None,
+        limit: int = 20,
+    ) -> list[OrderRejection]: ...
 
     async def load_fill_features(
         self, code: str, *, trade_date: date, now: datetime

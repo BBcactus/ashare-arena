@@ -123,6 +123,9 @@ class OmsOrder(Base):
         Index("ix_oms_order_account_submitted", "account_id", "submitted_at"),
         Index("ix_oms_order_status_submitted", "status", "submitted_at"),
         Index("ix_oms_order_code", "code"),
+        # 执行链（§4.2）：matcher 排序索引 + 子单回指触发单
+        Index("ix_oms_order_queue_order", "status", "priority", "submitted_at", "id"),
+        Index("ix_oms_order_parent_trigger", "parent_trigger_id"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
@@ -159,6 +162,118 @@ class OmsOrder(Base):
     queued_at: Mapped[datetime | None] = mapped_column(TZ)
     queue_ref_volume: Mapped[int | None] = mapped_column(BigInteger)
     queue_ref_seal: Mapped[int | None] = mapped_column(Integer)
+    # 执行链增量（docs/design/execution-chain.md §4.2）：历史行由迁移回填。
+    origin: Mapped[str | None] = mapped_column(
+        TEXT, server_default=text("'agent'")
+    )  # agent|risk_trigger|conditional|replace|admin|liquidation
+    parent_trigger_id: Mapped[int | None] = mapped_column(BigInteger)
+    replaces_order_id: Mapped[int | None] = mapped_column(BigInteger)
+    priority: Mapped[int | None] = mapped_column(Integer, server_default=text("100"))
+
+
+class OmsOrderTrigger(Base):
+    """触发单（保护 / 条件单的意图，`docs/design/execution-chain.md` §4.1）。
+
+    独立于 `oms_order`：未触发的意图不是委托；真正下出的子单才进订单表，
+    由 `child_order_id` 回指。本片只建表与 CRUD，不实现触发引擎。
+    """
+
+    __tablename__ = "oms_order_trigger"
+    __table_args__ = (
+        UniqueConstraint(
+            "child_idempotency_key", name="uq_oms_order_trigger_child_idem"
+        ),
+        Index("ix_oms_order_trigger_account_status", "account_id", "status"),
+        Index("ix_oms_order_trigger_status_valid_until", "status", "valid_until"),
+        Index("ix_oms_order_trigger_code_status", "code", "status"),
+        Index("ix_oms_order_trigger_oco_group", "oco_group"),
+        Index("ix_oms_order_trigger_child_order", "child_order_id"),
+        Index("ix_oms_order_trigger_parent_order", "parent_order_id"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("capital_account.id"), nullable=False
+    )
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    code: Mapped[str] = mapped_column(TEXT, nullable=False)
+    side: Mapped[str] = mapped_column(TEXT, nullable=False)  # sell / buy|sell
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)
+    status: Mapped[str] = mapped_column(TEXT, nullable=False)
+    qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    reserved_qty: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    trigger_spec: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    action_spec: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    oco_group: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    oco_role: Mapped[str | None] = mapped_column(TEXT)  # stop | profit
+    parent_order_id: Mapped[int | None] = mapped_column(BigInteger)
+    child_order_id: Mapped[int | None] = mapped_column(BigInteger)
+    child_idempotency_key: Mapped[str | None] = mapped_column(TEXT)
+    fire_seq: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    last_observed_price: Mapped[Decimal | None] = mapped_column(PRICE)
+    last_seal_volume: Mapped[int | None] = mapped_column(BigInteger)
+    last_quote_as_of: Mapped[datetime | None] = mapped_column(TZ)
+    armed_at: Mapped[datetime | None] = mapped_column(TZ)
+    triggered_at: Mapped[datetime | None] = mapped_column(TZ)
+    firing_since: Mapped[datetime | None] = mapped_column(TZ)
+    valid_until: Mapped[datetime | None] = mapped_column(TZ)
+    expires_reason: Mapped[str | None] = mapped_column(TEXT)
+    last_block_reason: Mapped[str | None] = mapped_column(TEXT)
+    last_block_at: Mapped[datetime | None] = mapped_column(TZ)
+    retry_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    reason: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    trace_id: Mapped[str | None] = mapped_column(TEXT)
+    created_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class OmsOrderReject(Base):
+    """被拒的下单尝试（append-only，`docs/design/execution-chain.md` §4.3）。
+
+    给 agent 的业务回执；owner 的不可变审计仍在 `audit_log`。只 insert，不 update/delete。
+    """
+
+    __tablename__ = "oms_order_reject"
+    __table_args__ = (
+        Index("ix_oms_order_reject_account_created", "account_id", text("created_at DESC")),
+        Index("ix_oms_order_reject_agent_created", "agent_id", text("created_at DESC")),
+        Index(
+            "ix_oms_order_reject_reason_created", "reason_code", text("created_at DESC")
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    account_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    code: Mapped[str] = mapped_column(TEXT, nullable=False)
+    side: Mapped[str] = mapped_column(TEXT, nullable=False)
+    price: Mapped[Decimal] = mapped_column(PRICE, nullable=False)
+    qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    reason_code: Mapped[str] = mapped_column(TEXT, nullable=False)
+    scope: Mapped[str] = mapped_column(TEXT, nullable=False)  # market|broker|platform
+    message: Mapped[str] = mapped_column(TEXT, nullable=False)
+    price_band: Mapped[dict | None] = mapped_column(JSONB)
+    counters: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    facts: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    resume: Mapped[str | None] = mapped_column(TEXT)
+    session_access: Mapped[str | None] = mapped_column(TEXT)  # full|held
+    session_id: Mapped[str | None] = mapped_column(TEXT)
+    trace_id: Mapped[str | None] = mapped_column(TEXT)
+    created_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
 
 
 class OmsTrade(Base):
@@ -334,6 +449,9 @@ class RiskBreaker(Base):
     triggered_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     cleared_at: Mapped[datetime | None] = mapped_column(TZ)
     cleared_by: Mapped[str | None] = mapped_column(TEXT)
+    # 细分原因（anomaly 的 order_amount/hourly/daily、protection_failed 的 stop_leg_failed…）；
+    # 现有 unique(account_id, kind, day) 不变。
+    rule: Mapped[str | None] = mapped_column(TEXT)
 
 
 class UserCapital(Base):

@@ -8,7 +8,14 @@
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal
 from enum import StrEnum
+from typing import Any
+from uuid import UUID
+
+from app.shared.kernel.trading_rules import Side
 
 
 class RejectionScope(StrEnum):
@@ -45,3 +52,31 @@ def scope_of(code: str | None) -> RejectionScope:
     if code.startswith(_PLATFORM_PREFIXES):
         return RejectionScope.PLATFORM
     return RejectionScope.BROKER
+
+
+@dataclass(slots=True)
+class OrderRejection:
+    """一次被拒的下单尝试（`oms_order_reject` 的领域形态，append-only）。
+
+    这是给 agent 看的**业务回执**；owner 侧的不可变审计仍写 `audit_log`，两边字段用途不同。
+    `price_band` / `counters` / `facts` 是结构化拒因，本片只做落库与查询，不在这里计算。
+    """
+
+    account_id: UUID
+    code: str
+    side: Side
+    price: Decimal
+    qty: int
+    reason_code: str
+    scope: RejectionScope
+    message: str
+    id: int | None = None
+    agent_id: UUID | None = None
+    price_band: dict[str, Any] | None = None
+    counters: list[dict[str, Any]] = field(default_factory=list)
+    facts: dict[str, Any] = field(default_factory=dict)
+    resume: str | None = None
+    session_access: str | None = None
+    session_id: str | None = None
+    trace_id: str | None = None
+    created_at: datetime | None = None
