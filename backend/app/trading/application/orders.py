@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, time
 from decimal import Decimal
@@ -84,6 +85,9 @@ from app.trading.domain.rejections import scope_of
 #: 角色闸门拒单码（item 111 / S2）：角色没开交易，开仓被最外层拒。
 #: **撤单与平仓不走这条**——见 `place_order` 里的判据与 `docs/role-kinds.md` §闸门。
 CODE_ROLE_TRADING_DISABLED = "role.trading_disabled"
+
+#: 触发引擎 stale 拒单码（§5.12 风险第 1 行）：保护会静默失效，带 protect 的新 BUY 暂不允许。
+CODE_PROTECTION_UNAVAILABLE = "risk.protection_unavailable"
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,6 +288,30 @@ def _order_fact(order: Order, account: Account, **extra) -> dict:
     return payload
 
 
+def _ensure_protection_available(health: dict) -> None:
+    """触发引擎 stale 时拒绝「带 protect 的新 BUY」（§5.12 风险第 1 行）。
+
+    为什么只拒带 `protect` 的 BUY：`protect` 是 opt-in，只有它承诺了「成交后自动
+    止损/止盈」；引擎失效时这张单会变成裸仓，必须拦。不带 protect 的买单不依赖
+    引擎，拦它属于误伤；SELL 更不拦（平仓永远放行，否则会造出裸仓）。
+    """
+    if not health.get("stale"):
+        return
+    last_ok = health.get("last_ok_at")
+    raise Forbidden(
+        "触发引擎已失效，带保护的委托无法保证止损/止盈；暂不能开新仓",
+        code=CODE_PROTECTION_UNAVAILABLE,
+        detail={
+            "last_ok_at": last_ok.isoformat() if isinstance(last_ok, datetime) else last_ok,
+            "last_ok_age_seconds": health.get("last_ok_age_seconds"),
+            "stale_threshold_seconds": health.get("stale_threshold_seconds"),
+            "engine_state": health.get("state"),
+            "last_error": health.get("last_error"),
+            "hint": "先平仓或等待引擎恢复；恢复后重试，不要反复重试",
+        },
+    )
+
+
 async def place_order(
     repo: TradingRepository,
     market: MarketReadPort,
@@ -292,6 +320,7 @@ async def place_order(
     *,
     principal_id: UUID | None = None,
     now: datetime | None = None,
+    protection_health: Callable[[], dict] | None = None,
 ) -> ToolResult:
     now = now or now_cn()
     side = parse_side(cmd.side)
@@ -326,6 +355,16 @@ async def place_order(
             )
 
     try:
+        # ---- 保护可用性闸门（§5.12 风险第 1 行）----
+        # 放在身份/比赛/行情判定之前：引擎 stale 是平台自身故障，先拒可以避免
+        # 在行情缺失时给出 quote.stale 这种误导性理由。只拦带 protect 的 BUY。
+        if (
+            protection_health is not None
+            and cmd.protect is not None
+            and side is Side.BUY
+            and not risk_trigger
+        ):
+            _ensure_protection_available(protection_health())
         # ---- 角色闸门（item 111 / S2）：最外层，先于 kill switch/额度/行情判定 ----
         # 为什么在最外层：非交易角色「能不能下单」是**身份问题**，不是行情或资金问题；
         # 放在 any 一道行情检查之后，就会在行情缺失时返回 quote.stale 这种误导性理由。

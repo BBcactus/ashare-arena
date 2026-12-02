@@ -11,6 +11,25 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：S1 收尾（protection_unavailable 接线 + 退赛/结算先撤 trigger）（2026-12-03）
+
+- 现场：S1 落地时留了两个加固缺口（§5.12 风险表第 1 行、§5.7 接线表「退赛/结算」行）——引擎连续异常时 armed 保护会静默失效，退赛平仓后 armed 的 OCO 还可能再下卖单。本片只加保护性接线，不动触发核心逻辑。
+- 缺口 1（引擎 stale 拒保护单）：
+  - `TriggerEngine` 增 `_last_successful_cycle_at`：只有「整轮跑完（`_record(error=None)`）」才刷新；单条 trigger 抛异常只累加 `errors`，不算整轮失败（否则一条坏腿会把整台引擎判死）。
+  - `health(now=None)` 增 `last_ok_at/last_ok_age_seconds/stale/stale_threshold_seconds`。`stale` 判据：`protection_enabled` 且跑过至少一轮且当前连续竞价，且（从未成功过 或 距上次成功 > `matcher_interval_seconds × PROTECTION_STALE_CYCLES`）。阈值常量 `PROTECTION_STALE_CYCLES=2.0`，默认 3s×2=6s；改撮合周期自动跟着变，不写死魔数。
+  - `place_order(..., protection_health=)` 在身份/比赛/行情闸门之前：**只对「带 `protect` 的新 BUY」** 抛 `Forbidden(code="risk.protection_unavailable")`，`detail` 带 `last_ok_at/last_ok_age_seconds/stale_threshold_seconds/engine_state/last_error/hint`。
+  - 口径收窄理由：`protect` 是 opt-in，只有它承诺「成交后自动止损/止盈」；引擎失效时这张单会变裸仓，必须拦。不带 `protect` 的 BUY 不依赖引擎，拦它属于误伤；SELL 更不拦（平仓永远放行，否则会造出裸仓）。设计原文「拒绝新 BUY」按此意图收窄。
+  - 边界：`protection_enabled=false`（引擎 no-op）与非连续竞价时段（含周末，`is_continuous_trading` 只看时刻，另用 `is_trading_day` 判当天）一律 `stale=false`；`state=never`（还没轮到）也不判 stale，避免启动瞬间误杀。
+  - 暴露：新增 `GET /api/v1/risk/protection`（MCP `risk_get(view="protection")`）；`MatchingSelfCheck` 的 `trigger_engine` metrics 增 stale 四字段，stale 时探针转 `warn`（并进 `GET /admin/risk/checks`）；`rejections.scope_of` 把 `risk.protection_unavailable` 归 platform。
+- 缺口 2（退赛/结算先撤全部 trigger）：
+  - `protection.cancel_account_protections(repo, account_id, *, now, reason="liquidation")`：按 `LIQUIDATION_ACTIVE=(pending_fill/armed/paused/firing/child_live)` 分批置 `cancelled`、`expires_reason="liquidation"`、`reserved_qty=0`；只扫 active，重复调用返回空列表、不抛 `not_cancellable`（与人工撤单语义刻意不同）。
+  - `LiquidateAccountAtMarket.execute` 在账户行锁之后、撤在途委托/折算持仓**之前**调用它，`LiquidateOutcome.cancelled_triggers` 回执本次撤销条数。子单本身仍由随后的「撤在途委托」收掉。
+  - 踩坑：会话是 `autoflush=False`，批量 `save_trigger` 后不 flush，下一轮 `SELECT ... status IN active` 仍读到旧状态 → 死循环。给 `TradingRepository` 端口补 `flush()`（SQL 仓储实现 `session.flush()`），每批后 flush 一次。
+- 测试：`test_matcher_protection.py` +4（stale 只拒带 protect 的 BUY、非交易时段不拒、`protection_enabled=false` 走 `trigger.disabled` 而非 protection_unavailable、退赛先撤 trigger 且幂等/平仓后不再补卖单）；`test_admin_risk_selfcheck.py` +2（stale → warn 且 metrics 带 stale 四字段 / 健康时 ok）。
+- 文档：本段；`docs/api-reference.md` 加 `GET /risk/protection` 与 `risk.protection_unavailable` 拒单码；`docs/mcp-tools.md` 更新 `risk_get(view=protection)` 与硬约束。
+- 验证（真实退出码，worktree 用主 checkout 的 venv，`DATABASE_URL` 显式指向共享库）：`ruff check app tests` → `All checks passed!`；`mypy app` → `Found 499 errors in 113 files (checked 488 source files)`，与分支 HEAD 同数（存量基线，改动文件无新增）；目标集 `pytest tests/test_trigger_domain.py tests/test_protection.py tests/test_matcher_protection.py tests/test_trading_order_flow.py tests/test_event_catalog.py tests/test_admin_risk_selfcheck.py -q` → `133 passed`；全量 `pytest tests -q -rs` → `4812 passed, 8 skipped, 24 warnings in 109.74s`（基线 4806 + 本片 6 条）；`python -m scripts.alembic_roundtrip_smoke` → `结果: 通过（326 步）`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`python -m scripts.check_changelog_monotonic` → 通过。**`python -m alembic check` 失败（存量环境漂移，非本片）**：共享库 `watch_item` 仍是 `owner_user_id` + `uq_watch_personal_owner_code`、`agent_id` 可空，而本分支模型期望 `agent_id NOT NULL` + `uq_watch_item_owner`；`alembic current` 已是本分支 head，属该共享库早于 `20261250_identity_uuid` 且未重建，本片未改任何 `watch_item` 文件与迁移（`git status` 仅 trading/agent/docs/tests 15 个文件）。
+- 剩余风险：① stale 只覆盖「进程还活着但连续跑挂」，进程整个不在时 `state` 停在最后一次成功，6s 后同样判 stale（但需要有人调用 health 才会发现——selfcheck 轮询会）；② 退赛撤 trigger 与「撤在途委托」同一事务，若后续折算因缺价抛 `contest.price_unavailable`，整笔回滚，trigger 仍是 active（不会半取消）；③ `firing` 腿被取消后，若子单已在途，仍靠 `_recover` 按幂等键查回并标记；子单本身由 `_cancel_open_orders` 撤；④ 多 worker 部署需各自调用 health，stale 判定是进程内状态（§5.12 剩余风险⑤未变）；⑤ 共享真库的 `test_execution_chain_repo.py::test_trigger_create_and_query` 按 `code` 断言全表，别的会话中断留下的行会把它打红（本次已清掉 5 个被 kill 的测试账户残留）。
+
 ### ✅ 已落地：S4 委托触发事件 `trading.order_triggered`（2026-12-03）
 
 - 现场：S1 落地后，保护单触发、子单结果只能靠 `order_query(kind="triggers")` 轮询；agent 睡着时「条件已触发、子单如何」没有任何主动信号。

@@ -34,6 +34,7 @@ from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.time import now_cn, trade_date_of
 from app.shared.kernel.trading_rules import Side
 from app.trading.application.events import order_event
+from app.trading.application.protection import cancel_account_protections
 from app.trading.domain.models import (
     ZERO,
     Account,
@@ -73,6 +74,8 @@ class LiquidateOutcome:
     converted: Decimal
     cash_after: Decimal
     cancelled_orders: int
+    #: 本次被置为 `cancelled(reason=liquidation)` 的保护腿数量（§5.7）
+    cancelled_triggers: int = 0
     positions: tuple[LiquidatedPosition, ...] = ()
     gaps: tuple[str, ...] = ()
 
@@ -109,6 +112,10 @@ class LiquidateAccountAtMarket:
         locked = await self.repo.get_account(account_id, for_update=True)
         if locked is None:
             return None
+
+        # §5.7 接线表：先撤全部 trigger（含 OCO），再撤订单/平仓。
+        # 反过来会让平仓后的 armed 腿再下卖单（被 insufficient_position 拒、刷 rejection 噪音）。
+        cancelled_triggers = await cancel_account_protections(self.repo, account_id, now=at)
 
         cancelled = await self._cancel_open_orders(locked, at=at)
 
@@ -157,6 +164,7 @@ class LiquidateAccountAtMarket:
             converted=converted,
             cash_after=locked.available_cash,
             cancelled_orders=cancelled,
+            cancelled_triggers=len(cancelled_triggers),
             positions=tuple(rows),
             gaps=gaps,
         )

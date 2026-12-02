@@ -38,6 +38,8 @@ _PLATFORM_PREFIXES = (
     "risk.auto_level.",
     "risk.frozen",
     "risk.held_",
+    # §5.12 风险第 1 行：触发引擎 stale，平台自身保护不可用——不是市场/券商问题
+    "risk.protection_unavailable",
     # item 111 / S2：角色没开交易（非交易角色想开仓）——平台不授权
     "role.",
 )

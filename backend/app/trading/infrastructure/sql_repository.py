@@ -1824,6 +1824,11 @@ class SqlTradingRepository:
     async def rollback(self) -> None:
         await self.session.rollback()
 
+    async def flush(self) -> None:
+        # 会话是 autoflush=False：批量改写状态后需要显式 flush，
+        # 否则同事务里的下一次 SELECT 仍读到旧状态（见 cancel_account_protections）。
+        await self.session.flush()
+
 
 @asynccontextmanager
 async def trading_repo_scope() -> AsyncIterator[SqlTradingRepository]:

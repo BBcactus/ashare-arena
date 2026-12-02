@@ -13,7 +13,8 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import timedelta
 from decimal import Decimal
 
 import pytest
@@ -21,7 +22,9 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import Settings, get_settings
+from app.shared.kernel.errors import DomainError, Forbidden
 from app.shared.kernel.time import now_cn, trade_date_of
+from app.trading.application.liquidation import LiquidateAccountAtMarket
 from app.trading.application.matching import OrderMatcher
 from app.trading.application.orders import (
     PlaceOrderCommand,
@@ -129,7 +132,14 @@ class Ctx:
             await repo.commit()
             return rows
 
-    async def buy(self, *, qty: int = 1000, price: str = "10.00", protect=None):
+    async def buy(
+        self,
+        *,
+        qty: int = 1000,
+        price: str = "10.00",
+        protect=None,
+        protection_health=None,
+    ):
         async with self.scope() as repo:
             result = await place_order(
                 repo,
@@ -145,6 +155,7 @@ class Ctx:
                 ),
                 principal_id=self.principal_id,
                 now=now_cn(),
+                protection_health=protection_health,
             )
             await repo.commit()
             return result
@@ -697,3 +708,126 @@ async def test_rejected_child_emits_triggered_and_rejected_events_correlated():
         assert rejected[0]["payload"]["rejection"]["code"] == "risk.insufficient_position"
         # 两条事件用同一个 trigger_id 关联
         assert triggered[0]["payload"]["trigger_id"] == rejected[0]["payload"]["trigger_id"]
+
+
+# --------------------------------------- 缺口 1：引擎 stale 拒带 protect 的 BUY
+
+
+async def _make_engine_stale(ctx: Ctx) -> None:
+    """让引擎先成功一轮，再把成功时刻拨老并让下一轮真失败（模拟连续抛异常）。"""
+    await ctx.matcher.run_once()
+    ctx.engine._last_successful_cycle_at = now_cn() - timedelta(seconds=10)
+
+    async def boom(*_args, **_kwargs):
+        raise RuntimeError("db down")
+
+    ctx.engine._recover = boom  # type: ignore[method-assign]
+    await ctx.engine.run_once(now_cn())
+
+
+async def test_stale_engine_rejects_protected_buy_only(monkeypatch):
+    async with _ctx() as ctx:
+        ctx.market.set("10.00", bid1="9.99", ask1="10.00")
+        await _make_engine_stale(ctx)
+
+        health = ctx.engine.health()
+        assert health["state"] == "error"
+        assert health["stale"] is True
+        assert health["stale_threshold_seconds"] == 6.0
+        assert health["last_ok_age_seconds"] >= 6
+
+        with pytest.raises(Forbidden) as exc:
+            await ctx.buy(
+                protect={"stop_loss_price": "9.50"},
+                protection_health=ctx.engine.health,
+            )
+        assert exc.value.code == "risk.protection_unavailable"
+        assert exc.value.detail["last_ok_age_seconds"] >= 6
+        assert exc.value.detail["last_ok_at"] is not None
+        assert exc.value.detail["engine_state"] == "error"
+
+        # 不带 protect 的 BUY 与引擎无关，必须正常过
+        plain = await ctx.buy(protection_health=ctx.engine.health)
+        assert plain.ok, plain
+
+
+async def test_stale_engine_does_not_block_outside_continuous_session(monkeypatch):
+    async with _ctx() as ctx:
+        ctx.market.set("10.00", bid1="9.99", ask1="10.00")
+        await _make_engine_stale(ctx)
+        # 非连续竞价（午休/收盘后）：引擎本来就不跑，不能因此拒单
+        monkeypatch.setattr(ctx.engine, "_protection_session_open", lambda _now: False)
+        assert ctx.engine.health()["stale"] is False
+
+        result = await ctx.buy(
+            protect={"stop_loss_price": "9.50"},
+            protection_health=ctx.engine.health,
+        )
+        assert result.ok, result
+
+
+async def test_disabled_protection_never_reports_stale(monkeypatch):
+    async with _ctx() as ctx:
+        ctx.market.set("10.00", bid1="9.99", ask1="10.00")
+        await _make_engine_stale(ctx)
+        ctx.settings.protection_enabled = False
+        assert ctx.engine.health()["stale"] is False
+
+        # 引擎整个 no-op，带 protect 的单走 trigger.disabled，不是 protection_unavailable
+        with pytest.raises(DomainError) as exc:
+            await ctx.buy(
+                protect={"stop_loss_price": "9.50"},
+                protection_health=ctx.engine.health,
+            )
+        assert exc.value.code == "trigger.disabled"
+
+
+# --------------------------------------- 缺口 2：退赛/结算先撤全部 trigger
+
+
+async def test_liquidation_cancels_active_triggers_before_flat():
+    async with _ctx() as ctx:
+        ctx.market.set("10.00", bid1="9.99", ask1="10.00")
+        result = await ctx.buy(
+            protect={"stop_loss_price": "9.50", "take_profit_price": "11.00"}
+        )
+        await _fill_buy(ctx, result=result)
+        await _roll_t1(ctx)
+
+        # 制造一条 child_live 腿（真实链路要下出子单；这里只验证撤销覆盖面）
+        async with ctx.scope() as repo:
+            legs = await repo.list_triggers_by_account(
+                ctx.account_id, statuses=[TriggerStatus.ARMED], limit=100
+            )
+            assert legs
+            await repo.save_trigger(replace(legs[0], status=TriggerStatus.CHILD_LIVE))
+            await repo.commit()
+
+        async with ctx.scope() as repo:
+            orders_before = len(await repo.list_orders(ctx.account_id, limit=100))
+            outcome = await LiquidateAccountAtMarket(
+                repo, ctx.market, note="退赛", dedupe_prefix="test:liquidation"
+            ).execute(account_id=ctx.account_id, now=now_cn())
+            await repo.commit()
+        assert outcome is not None
+        assert outcome.cancelled_triggers == 2
+
+        rows = await ctx.triggers()
+        assert {t.status for t in rows} == {TriggerStatus.CANCELLED}
+        assert {t.expires_reason for t in rows} == {"liquidation"}
+        assert {t.reserved_qty for t in rows} == {0}
+
+        # 平仓后不再有 armed 腿，下一轮撮合不会补卖单
+        await ctx.matcher.run_once()
+        async with ctx.scope() as repo:
+            orders_after = len(await repo.list_orders(ctx.account_id, limit=100))
+        assert orders_after == orders_before
+
+        # 重复收口：已 cancelled 不再算 active，幂等返回 0
+        async with ctx.scope() as repo:
+            again = await LiquidateAccountAtMarket(
+                repo, ctx.market, note="退赛", dedupe_prefix="test:liquidation"
+            ).execute(account_id=ctx.account_id, now=now_cn())
+            await repo.commit()
+        assert again is not None
+        assert again.cancelled_triggers == 0

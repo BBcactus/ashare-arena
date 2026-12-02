@@ -509,6 +509,7 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | POST | `/order` | 下单（body 可选 `account_id`：不传只兜底到个人默认账户，比赛账户必须显式传，否则 422 `account.required`；走风控前置：角色闸门 → 比赛账户闸门 → kill_switch → 时段/auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → 账户规则（板块/打法，只拦 BUY）→ mandate，返回已入队；带 protect 时 fact 多一个 `protection` 块：`oco_group/trigger_ids/status/stop_price/take_profit_price`） |
 | POST | `/order/{id}/cancel` | 撤单（异步受理；body 可选 `account_id`，与委托账户不一致 → 404 `order.not_found`） |
 | GET | `/risk/breakers?status=active\|cleared\|all&limit=` | 熔断列表（默认只看生效中的） |
+| GET | `/risk/protection` | 触发引擎健康（`state/last_ok_at/last_ok_age_seconds/stale/stale_threshold_seconds/armed/fired/blocked/errors/last_error`）；`stale=true` 表示连续 >2 个撮合周期没成功，带 `protect` 的新 BUY 会被拒 `risk.protection_unavailable` |
 | GET | `/risk/kill-switch` | 全局紧急停止状态（`enabled/by/reason/since`，前端横幅用） |
 | POST | `/risk/kill-switch` | 置位 / 解除全局紧急停止（owner 通道，`{enabled, reason}`，审计 `system.kill_switch`，重复置位返回 `changed=false`） |
 | POST | `/risk/breakers/{id}/clear` | 人工解除熔断（owner 通道 `X-ZT-Key`，审计 `risk.breaker.clear`） |
@@ -524,6 +525,7 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | `risk.mandate.playbook` / `.forbidden` | platform | 账户打法白名单不放行该单打法，或打法在账户禁买名单里；`detail` 给 `playbook` / 允许或禁用列表 |
 | `risk.breaker.daily_loss` | platform | **该账户**当日已熔断，只许平仓；`detail` 带 `account_id/account_name/resume`。账户所有者自助解除 `POST /my/accounts/{account_id}/breaker/clear`（item 385），owner 也可走 `POST /risk/breakers/{id}/clear` |
 | `risk.breaker.anomaly_pause` | platform | 当日已异常暂停（单笔 > 20 万 / 每小时 ≥ 20 笔 / 当日 ≥ 100 笔），只许平仓，人工解除同一入口 |
+| `risk.protection_unavailable` | platform | 触发引擎连续 >2 个撮合周期没成功（`GET /risk/protection` 的 `stale=true`），armed 的止损/止盈不再可信，**带 `protect` 的新 BUY** 被拒；不带 `protect` 的 BUY 与所有 SELL 不受影响（`detail` 给 `last_ok_at/last_ok_age_seconds/stale_threshold_seconds/engine_state/last_error`）。非交易时段与 `protection_enabled=false` 不触发 |
 | `risk.held_session_forbidden` | platform | 平台自动唤醒（`X-Arena-Session` 的 access=held）在非交易时段下单（`detail.phase` 给当时时段） |
 | `risk.held_auction_forbidden` | platform | held 会话在集合竞价（09:15–09:25 / 14:57–15:00）下单——价格未定，不自主 |
 | `risk.held_order_quota_exceeded` | platform | held 会话今日自主下单已达 `agent.max_held_orders_per_day`（消息带「今日已用 N/M」，`detail` 给 `used/quota/day`） |
