@@ -654,6 +654,7 @@ export type NotificationKind =
   | "contest"
   | "anomaly"
   | "listener"
+  | "system_alert"
   | "test";
 
 export const NOTIFICATION_KIND_LABEL: Record<NotificationKind, string> = {
@@ -662,6 +663,7 @@ export const NOTIFICATION_KIND_LABEL: Record<NotificationKind, string> = {
   contest: "赛况",
   anomaly: "异常",
   listener: "执行端",
+  system_alert: "数据告警",
   test: "测试消息",
 };
 

@@ -119,13 +119,19 @@ Agent 用 `wake_schedule` 声明带 `event_type` 和 `due_at` 的议程，`agend
 | `system.listener_lost` | 执行端失联 | P1 | `listener-watch` 默认每分钟巡检，心跳超过失联阈值（默认 5 分钟）直接调用 `store.append`，`origin=scheduler` | `agent_id, last_seen_at, silent_seconds, lost_after_seconds, need_manual` | 常规巡检只写事件表和日志，没有唤醒或站内信分发 | `system.listener_lost:{agent}:{last_seen_at}` |
 | `system.source_degraded` | 数据源降级 | P2 | 源级健康存储 `(源, 能力)` 从 `ok`/`degraded` 迁到 `cooling`（或 `disabled`）时由 `SourceRouter` 的 `on_transition` 钩子发布，`origin=scheduler` | `source, capability, from_status, to_status, consecutive_failures, last_error_kind, last_ok_at, cooldown_until` | 运营看板；不唤醒 agent | `src-degraded:{source}:{capability}:{to_status}:{trade_date}` |
 | `system.source_recovered` | 数据源恢复 | P2 | 两种来源：①冷却中的源连续探活成功、迁回 `ok`（`src-recovered:*`）；②`SqlGapRecorder.resolve` 把当日缺口置 `resolved_at`（`gap-recovered:*`，P3）。均 `origin=scheduler` | 源恢复：`source/capability/from_status/to_status`；缺口恢复：`trade_date/data_point/code/resolved_at/served_from` | 运营看板；不唤醒 agent | 见前两列 |
-| `system.data_gap` | 采集缺口 | P2 | 调度采集失败/空结果首次写入 `market_data_gap`（`SqlGapRecorder.record` 的 `attempts==1`），`origin=scheduler`；同一缺口重复失败不重发 | `trade_date, data_point, code, error_type, sources_tried, last_ok_at, served_from` | 运营看板与日终新鲜度守卫；不唤醒 agent | `gap:{trade_date}:{data_point}:{code}` |
+| `system.data_gap` | 采集缺口 / 日终新鲜度汇总 | P2 | 两种来源，均 `origin=scheduler`：①调度采集失败/空结果首次写入 `market_data_gap`（`SqlGapRecorder.record` 的 `attempts==1`，单缺口）；②`CheckDataFreshness` 16:30 体检出现 `severity=fail`，按交易日发一条汇总（P5.6，`wake_agents=false`），warn 不发事件 | 单缺口：`trade_date, data_point, code, error_type, sources_tried, last_ok_at, served_from`；日终汇总（`scope=freshness`）：`scope, trade_date, alert_count, fail_count, tables, first_alert` | 运营看板；日终汇总额外给 owner/管理员投定向站内信（`kind=system_alert`）；**不唤醒 agent** | 单缺口 `gap:{trade_date}:{data_point}:{code}`；汇总 `freshness:{trade_date}` |
 
 失联去重键使用最后一次心跳，同一段静默只记录一次。`need_manual` 按本次判定时的静默时长写入。通知模板虽登记该类型，只有经过 `PublishEvent` 钩子的发布才会尝试发站内信。[开关](../backend/app/trading/application/kill_switch.py) · [失联巡检](../backend/app/identity/application/listener_watch.py) · [站内信分发](../backend/app/notification/application/dispatch.py)
 
 `system.data_gap` 按「交易日 × 数据点 × 代码」去重：缺口行未解决期间反复失败只更新
 `attempts/last_seen_at`，不重复发事件；成功回填置 `resolved_at` 后不补发「恢复」事件
 （恢复由日终守卫读不到未解决行体现）。[缺口记录器](../backend/app/marketdata/infrastructure/gap_recorder.py)
+
+日终新鲜度汇总用同一类型的另一种形态：`payload.scope="freshness"`，dedupe_key 为
+`freshness:{trade_date}`，**每个交易日最多一条**（同日重跑/重启命中幂等，不重复投递）。
+发布时带 `wake_agents=false`，跳过全部 `wake_policy` 匹配，因此 agent 不会被 `system.*`
+叫醒；站内信由 notification 域的旁路钩子按 `scope` 识别后投给全部 active `user_account`
+（owner/管理员），与缺口记录器的单缺口事件互不干扰。[日终体检](../backend/app/system/application/data_freshness.py) · [运营分发](../backend/app/notification/application/dispatch.py)
 
 源健康两条按「源 × 能力 × 天」去重：同一天里同一对 `(源, 能力)` 反复冷却/恢复只各留一条，避免抖动把事件表刷爆。`affected_endpoints` 故意不写进 payload——端点属于 system 领域，marketdata 不能反向 import，管理页按 `capability` 自己 join。[健康存储](../backend/app/marketdata/domain/source_health.py) · [路由器](../backend/app/marketdata/application/source_router.py)
 

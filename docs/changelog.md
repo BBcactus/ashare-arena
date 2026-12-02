@@ -11,6 +11,24 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：P5.6 日终新鲜度 fail 发汇总事件并定向通知 owner/管理员（2026-12-02）
+
+- 问题：16:30 的 `CheckDataFreshness` 只在 `alert_count>0` 时打 `logger.warning`，事件中枢和站内信都没接上——采集整段失败时页面停在旧日期，只有翻后台任务日志才看得见（`design/marketdata-batch-path-reconcile.md` §4 S6）。
+- 修法（复用 `system.data_gap`，不新增事件类型）：
+  1. `CheckDataFreshness` 增加可选 publisher：`alert_count>0` 且存在 `severity=="fail"` 时发一条汇总事件，`payload={scope:"freshness", trade_date, alert_count, fail_count, tables, first_alert}`，`dedupe_key=freshness:{trade_date}`（同日重跑/重启幂等），`origin=scheduler`；warn 不发事件、只留在返回值与看板。
+  2. `PublishEvent.execute` 新增 `wake_agents` 开关：`False` 时事件照常落库并跑旁路钩子，但**不读 `wake_policy`、不入 `wake_queue`**——把「system.* 不唤醒 agent」从目录约定变成代码闸。
+  3. notification 域新增 `notify_operators`：只认 `system.data_gap` + `scope=="freshness"`，收件人 = 全部 active `user_account`（owner/管理员），`kind=system_alert`，`dedupe_key` 复用事件键按收件人幂等；新增 `NotificationKind.SYSTEM_ALERT`（中文名「数据告警」）与模板；`dispatch_on_event` 拆成两个 SAVEPOINT，运营通知写失败不回滚 owner 的风控告警。
+  4. `main.py` 的 16:30 job 装配 `SqlEventStore(session)` + `PublishEvent`，`commit=False` 交给 `session_scope` 与体检结果同事务提交。
+- 为什么不是「新增一条 owner 的 wake 策略」：`wake_policy` / `wake_queue` 只有 `agent_id` 维度，没有角色列；owner 侧唯一通道是站内信。把「只针对 owner/管理员的唤醒」落在通知旁路，既不碰 agent 订阅，也不用为了角色维度改事件中枢的表结构。
+- 验证（真实退出码）：
+  - `ruff check app tests` → `All checks passed!`
+  - `mypy` 改动 8 个文件 → 改动行 0 新错；扫出的存量错误均落在未改动行（`publish.py:328/329/486`、`notification/domain/models.py:114`、`repository.py:373` 等）。
+  - `pytest tests/test_data_freshness.py tests/test_notifications.py tests/test_admin_notifications.py tests/test_labels_inventory.py tests/test_event_catalog.py -q` → **76 passed, 1 skipped**
+  - `pytest tests/test_publish_wake_budgets.py tests/test_event_hub.py tests/test_event_audience.py tests/test_agent_events_scope.py tests/test_schedule_events.py tests/test_event_catalog.py tests/test_event_render.py tests/test_notifications.py -q` → **114 passed**
+  - `pytest tests/test_query_param_contract.py tests/test_labels_inventory.py -q` → **19 passed, 2 skipped**（前端 `labels.ts` 补 `system_alert: "数据告警"`，否则枚举-标签契约红）；`cd frontend && npm run typecheck` → 通过
+  - `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`
+- 剩余风险：①收件人是**全部 active `user_account`**——多 owner 部署时每条日终告警会发给所有人，管理员走后台通知页看全站，暂不做按角色细分；②通知仍是同事务旁路，没有重试队列，写信失败只记 warning（事件与看板仍在）；③汇总按天去重，同日第二次体检发现**新的** fail 表不会补发第二条，取舍是「每天最多打扰一次」；④warn 级别只进看板，运营需要主动打开数据健康页才能看到。
+
 ### ✅ 已落地：P5.2 日历回退（日历从单源 primary 改挂 source_kline_port，2026-12-02 报）
 
 - 问题：`container.py` 里日历构造为 `EastmoneyCalendarAdapter(self.primary, cache=self.cache)`，`refresh()` 只调东财 `get_index_kline("hs300")`（`eastmoney.py:2136`）。东财指数日线被封 → `DataUnavailable` → 日历整链失败，把「日历不可用」放大成当日快照与多个依赖日历的任务一起退化（`design/marketdata-batch-path-reconcile.md` §3 H2）。

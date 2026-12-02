@@ -54,6 +54,7 @@ Listener 可以通过 `GET /api/v1/agent/events/stream` 接收 SSE 提示。服�
 | `contest.eliminated` | `bust` | 参赛 Agent 的出局原因与权益（若载荷提供） |
 | `contest.finished` | `contest` | 可解析到单个 Agent 时生成赛况通知 |
 | `system.listener_lost` | `listener` | 模板含最后心跳、影响与处理提示。当前失联巡检直接写事件表，详见下文 |
+| `system.data_gap`（`payload.scope="freshness"`） | `system_alert` | 日终新鲜度 fail 汇总（P5.6）：交易日、告警数 / fail 数、涉及表与任务、首条失败、处置入口；warn 只进看板不发信，同一交易日只发一条 |
 
 **收件人解析顺序**如下，找到 Agent 后只取其 `owner_user_id`。
 
@@ -61,6 +62,11 @@ Listener 可以通过 `GET /api/v1/agent/events/stream` 接收 SSE 提示。服�
 2. 若主体为 `agent`，再取 `subject_id`。
 3. 若有 `payload.account_id`，先查 `capital_account.owner_agent_id`，再查有效绑定中的一条（默认绑定优先）。
 4. 任一环节最终无法确定 Agent 或其 Owner 时，跳过该站内信。
+
+`system.data_gap` 的 `scope=freshness` 汇总事件**没有** agent/account 语义，因此不走上面的
+解析链：收件人是全部 `status="active"` 的 `user_account`（平台 owner；管理端在后台通知页
+能看全站），由 `notify_operators` 逐个写入，`dedupe_key` 直接复用 `freshness:{trade_date}`
+做按收件人幂等。缺口记录器的单缺口事件（没有 `scope`）仍然只落缺口表与事件表，不发信。
 
 **失联巡检的实际路径。** 定时作业 `listener-watch` 调用 `WatchListeners`，检测到失联时直接调用 `SqlEventStore.append` 并提交，按“Agent + 最后心跳”去重。巡检结果中的 `alerted` 统计本轮新写的事件数。这一路径跳过 `PublishEvent` 的通知钩子及唤醒分发，因此仅有失联事件和日志，Owner 收件箱中不会自动增加对应站内信。[巡检用例](../backend/app/identity/application/listener_watch.py) · [调度装配](../backend/app/main.py)
 

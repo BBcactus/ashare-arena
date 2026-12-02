@@ -223,6 +223,43 @@ def _listener(payload: dict[str, Any]) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
+def _system_alert(payload: dict[str, Any]) -> tuple[str, str]:
+    """平台运营告警（P5.6 日终数据新鲜度汇总）。
+
+    收件人是 owner/平台管理员，不是某个 agent 的主人——正文必须给「哪张表、哪条
+    任务、下一步去哪看」，否则运营侧只知道「数据有问题」却无从下手。同一交易日
+    只发一条（事件 dedupe_key 与通知 dedupe_key 同源）。
+    """
+    trade_date = _text(payload.get("trade_date"))
+    title = f"[数据] {trade_date} 盘后新鲜度检查未通过"
+    tables = [str(item) for item in payload.get("tables") or []]
+    if tables:
+        shown = "、".join(tables[:8]) + (" 等" if len(tables) > 8 else "")
+    else:
+        shown = _MISSING
+    first = payload.get("first_alert")
+    first_line = _MISSING
+    if isinstance(first, dict):
+        first_line = (
+            f"{_text(first.get('kind'))} · {_text(first.get('table'))}："
+            f"{_text(first.get('message'))}"
+        )
+    lines = [
+        f"交易日：{trade_date}",
+        (
+            f"告警：共 {_text(payload.get('alert_count'))} 项"
+            f"，其中失败（fail）{_text(payload.get('fail_count'))} 项"
+        ),
+        f"涉及表 / 任务：{shown}",
+        f"首条失败：{first_line}",
+        (
+            "处置：到「管理后台 · 数据接口 / 后台任务」确认当日采集是否失败或为空；"
+            "本提醒按交易日去重，每天最多一条"
+        ),
+    ]
+    return title, "\n".join(lines)
+
+
 def _test(payload: dict[str, Any]) -> tuple[str, str]:
     """管理端手动的链路自检。
 
@@ -248,6 +285,7 @@ _RENDERERS: dict[str, Callable[[dict[str, Any]], tuple[str, str]]] = {
     NotificationKind.CONTEST.value: _contest,
     NotificationKind.ANOMALY.value: _anomaly,
     NotificationKind.LISTENER.value: _listener,
+    NotificationKind.SYSTEM_ALERT.value: _system_alert,
     NotificationKind.TEST.value: _test,
 }
 

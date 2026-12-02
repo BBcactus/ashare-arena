@@ -381,11 +381,14 @@ async def lifespan(app: FastAPI):
 
     # 盘后数据新鲜度守卫：收盘采集跑完后再体检一遍（龙虎榜窗口轮询到 20:00，20:00 前
     # 缺当日数据是 `waiting` 不是异常）。
-    # 用 task_run 结果 + warning 日志留痕，避免「任务全 ok、页面停在旧日期」再次无声发生。
+    # fail → 发布一条按交易日去重的汇总事件（system.data_gap + scope=freshness），
+    # 事件落库同事务给 owner/管理员写站内信；wake_agents=False 保证不叫醒 agent。
     async def _check_data_freshness() -> dict:
         async with session_scope() as session:
+            event_store = SqlEventStore(session)
             return await CheckDataFreshness(
-                GetDataHealth(SqlDataHealthRepository(session), marketdata.calendar)
+                GetDataHealth(SqlDataHealthRepository(session), marketdata.calendar),
+                PublishEvent(event_store),
             ).execute()
 
     scheduler.add_daily_job("data-freshness", time(16, 30), _check_data_freshness)

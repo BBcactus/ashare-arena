@@ -19,6 +19,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.time import to_beijing_iso
 from app.system.domain.data_health import (
     STATUS_SEVERITY,
@@ -34,6 +35,18 @@ class DataHealthPort(Protocol):
     """只用到 `GetDataHealth.execute()` 这一步，测试可注入假报告。"""
 
     async def execute(self) -> DataHealthReport: ...
+
+
+class FreshnessEventPublisher(Protocol):
+    """只用到发布一条运营事件；测试可注入假发布器。"""
+
+    async def execute(
+        self,
+        event: NewEvent,
+        *,
+        commit: bool = True,
+        wake_agents: bool = True,
+    ) -> Any: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,8 +77,56 @@ class FreshnessAlert:
 class CheckDataFreshness:
     """跑一遍健康报告，把非 ok 的表与时点任务折成告警清单。"""
 
-    def __init__(self, health: DataHealthPort) -> None:
+    def __init__(
+        self,
+        health: DataHealthPort,
+        publisher: FreshnessEventPublisher | None = None,
+    ) -> None:
         self._health = health
+        self._publisher = publisher
+
+    async def _publish_fail_summary(
+        self,
+        publisher: FreshnessEventPublisher,
+        report: DataHealthReport,
+        alerts: list[FreshnessAlert],
+        fails: list[FreshnessAlert],
+    ) -> None:
+        """有 fail 时发一条按交易日去重的汇总事件。
+
+        复用 `system.data_gap`：不新增事件类型，但 payload 以 `scope=freshness` 区分
+        「日终汇总」与缺口记录器的「单缺口」。`wake_agents=False` 保证目录口径
+        「system.* 不唤醒 agent」不被这条运营事件破例；owner/管理员的定向站内信
+        由 notification 域的旁路钩子按 payload 识别后投递。
+        """
+        trade_date = report.latest_trade_date.isoformat()
+        payload = {
+            "scope": "freshness",
+            "trade_date": trade_date,
+            "alert_count": len(alerts),
+            "fail_count": len(fails),
+            "tables": sorted({alert.table for alert in fails}),
+            "first_alert": fails[0].to_payload(),
+        }
+        await publisher.execute(
+            NewEvent(
+                type="system.data_gap",
+                subject_type="system",
+                subject_id="data-freshness",
+                payload=payload,
+                dedupe_key=f"freshness:{trade_date}",
+                origin="scheduler",
+                as_of=report.as_of,
+            ),
+            wake_agents=False,
+            commit=False,
+        )
+        logger.info(
+            "盘后数据新鲜度未通过：已发布汇总事件 freshness:%s（fail=%d, alert=%d）",
+            trade_date,
+            len(fails),
+            len(alerts),
+        )
 
     async def execute(self) -> dict[str, Any]:
         report = await self._health.execute()
@@ -144,6 +205,10 @@ class CheckDataFreshness:
             )
         # 按严重程度排，fail 在前，便于后台任务页直接看第一条
         alerts.sort(key=lambda item: 0 if item.severity == "fail" else 1)
+        # 只有 fail 才触达 owner/管理员；warn 仅留在返回值与日志里（看板可见），不打扰人。
+        fails = [alert for alert in alerts if alert.severity == "fail"]
+        if fails and self._publisher is not None:
+            await self._publish_fail_summary(self._publisher, report, alerts, fails)
         return {
             "as_of": to_beijing_iso(report.as_of),
             "latest_trade_date": report.latest_trade_date.isoformat(),
@@ -155,4 +220,9 @@ class CheckDataFreshness:
         }
 
 
-__all__ = ["CheckDataFreshness", "DataHealthPort", "FreshnessAlert"]
+__all__ = [
+    "CheckDataFreshness",
+    "DataHealthPort",
+    "FreshnessAlert",
+    "FreshnessEventPublisher",
+]
