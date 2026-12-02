@@ -608,8 +608,11 @@ async def order_cancel(
     "失败：order.not_found 表示 id 不对或不属于你（或不在指定户上），去掉参数查当日列表；"
     "trades 空列表表示当日还没有成交，不是数据缺失。"
     "kind=triggers：fact.items[] 每行 trigger_id/code/kind/status/stop_price/take_profit_price/"
-    "qty/reserved_qty/oco_group/last_block_reason（t1.unsellable 表示 T+1 当天还不能卖，"
-    "解锁后自动再评估）；传 trigger_id 查单条。"
+    "trigger_price/action/qty/reserved_qty/oco_group/oco_role/parent_order_id/child_order_id/"
+    "fire_seq/retry_count/last_block_reason（t1.unsellable 表示 T+1 当天还不能卖，"
+    "解锁后自动再评估）；传 trigger_id 查单条。触发结果也会以 trading.order_triggered 事件"
+    "主动推送（child_status=submitted/rejected），默认订阅的 agent 不必轮询；"
+    "没订到或要补看历史时再查本工具。"
 )
 async def order_query(
     kind: Annotated[

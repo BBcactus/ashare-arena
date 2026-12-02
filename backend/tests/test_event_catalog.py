@@ -53,6 +53,10 @@ _DYNAMIC_SITES: dict[str, str] = {
         "交易事件统一出口：type 由调用方给（order_filled / partial / cancelled…），"
         "severity 走目录兜底"
     ),
+    "app/trading/application/events.py:triggered_event": (
+        "触发事件统一出口：类型固定，但 severity 按触发 kind 覆盖（oco_stop/stop_loss=P0，"
+        "其余 P1，执行链 §8.2）"
+    ),
 }
 
 

@@ -38,6 +38,8 @@ EVENT_SEVERITY: dict[str, int] = {
     "trading.order_rejected": int(Severity.P1),
     "trading.order_cancelled": int(Severity.P2),
     "trading.order_expired": int(Severity.P2),
+    # 默认 P1；`oco_stop`/`stop_loss` 发事件时按 kind 覆盖为 P0（执行链 §8.2）
+    "trading.order_triggered": int(Severity.P1),
     # 资金变化（item 273-S2b）：本金池分配/撤回、比赛入金/报名费/奖金/退款。P1 而不是 P2——
     # 钱变了必须立刻让 agent 知道（`capital_delta`），不能等到「下次同类事件合并」才提醒。
     # 必须定向（payload 带 `agent_id`），池级变化按 agent 各发一条。
@@ -150,6 +152,9 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "trading.order_rejected": EventLabel("委托被拒", "前置风控拒单，委托没有进撮合队列"),
     "trading.order_cancelled": EventLabel("撤单成功", "委托被撤销"),
     "trading.order_expired": EventLabel("收盘废单", "日终 15:05 把当日未成交委托置为过期"),
+    "trading.order_triggered": EventLabel(
+        "条件触发", "保护单/条件单满足条件，已生成子单或被拒"
+    ),
     "trading.capital_changed": EventLabel(
         "资金变化", "本金池分配/撤回、比赛入金/报名费/奖金/退款等账户资金变动"
     ),
@@ -271,6 +276,7 @@ EVENT_ORIGINS: dict[str, str] = {
     "trading.order_rejected": "trading",
     "trading.order_cancelled": "trading",
     "trading.order_expired": "scheduler",
+    "trading.order_triggered": "trading",
     "trading.capital_changed": "system",
     # agent（agent 自身）——agent 动作 / 平台判定 / owner 操作
     "agent.agenda_due": "scheduler",

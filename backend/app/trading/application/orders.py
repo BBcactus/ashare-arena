@@ -750,6 +750,10 @@ async def place_order(
                 message=exc.message,
                 as_of=now,
                 detail=exc.detail,
+                # 执行链 §8.3：保护子单被拒时，agent 要能把 order_rejected 与
+                # order_triggered(child_status="rejected") 关联起来。
+                origin=cmd.origin,
+                trigger_id=cmd.parent_trigger_id,
             )
         )
         await _audit(
@@ -799,6 +803,8 @@ async def cancel_order(
     agent_id: UUID | None = None,
     account_id: UUID | None = None,
     now: datetime | None = None,
+    # 执行链 §8.3：改单撤旧时由 S3 replace 传入新单 id，普通撤单为 None
+    replaced_by_order_id: int | None = None,
 ) -> ToolResult:
     now = now or now_cn()
     existing = await repo.get_order(order_id)
@@ -858,7 +864,12 @@ async def cancel_order(
     if reason:
         order.reason = f"{order.reason} | 撤单：{reason}" if order.reason else f"撤单：{reason}"
     await repo.save_order(order)
-    event = order_event(order, as_of=now, reason=reason or None)
+    event = order_event(
+        order,
+        as_of=now,
+        reason=reason or None,
+        replaced_by_order_id=replaced_by_order_id,
+    )
     if event is not None:
         await repo.emit(event)
 

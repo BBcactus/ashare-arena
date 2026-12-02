@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：S4 委托触发事件 `trading.order_triggered`（2026-12-03）
+
+- 现场：S1 落地后，保护单触发、子单结果只能靠 `order_query(kind="triggers")` 轮询；agent 睡着时「条件已触发、子单如何」没有任何主动信号。
+- 新事件：`trading.order_triggered`（payload 全字段按 §8.2）。`events.triggered_event()` 统一出口；`subject_type="stock"`、`subject_id=code`；`dedupe_key="trigger:{id}:{fire_seq}"`（一次触发尝试一条，崩溃重放同 `fire_seq` 只投一次）；severity 按 kind 覆盖目录默认（`oco_stop`/`stop_loss`=0，其余 1）；有 agent 时带 `target_agent_id`。
+- 发送时机：`trigger_engine._fire` 在子单结果确定后、与触发状态同一事务 emit——成功路径先回写 `child_live/child_order_id` 再发（`child_status="submitted"`）；被拒路径先 `on_child_rejected` 再发（`child_status="rejected"` + `rejection.code/message/scope`）。`_recover_one` 崩溃恢复查到子单后按同一 `fire_seq` 补发，已发过的由 dedupe 丢掉；`child_status` 只保留 submitted/rejected（恢复时子单即使已成交也记 submitted，因为事件描述的是「子单受理结果」，成交另有 `order_filled`）。
+- payload 增量：`order_filled`/`order_partial` 增 `origin`/`parent_trigger_id`；`order_cancelled` 再增 `replaced_by_order_id`（`cancel_order(..., replaced_by_order_id=)` 参数化，供 S3 改单传旧单）；`order_expired` 增 `origin`/`parent_trigger_id`；`order_rejected` 增 `origin`/`trigger_id`/`reject_id`/`rejection`。`reject_id` 本片为 `None`（`oms_order_reject` 落库属 S5），`rejection` 用 `rejection_payload(reason_code, message, detail)` 的简化结构。
+- 订阅与渲染：`EVENT_SEVERITY`/`EVENT_LABELS`/`EVENT_ORIGINS` 注册；`DEFAULT_SUBSCRIPTIONS` 与 filled/rejected/cancelled 同级加入；`render._render_triggered` 输出「条件 / 动作 / 子单 id 或被拒原因」。前端 `event-catalog.ts` 增「条件触发」、`labels.ts` 增 `TRIGGER_STATUS_LABEL`；`order_query(kind="triggers")` 描述与返回字段对齐。
+- 口径偏差（以代码为准）：① 触发事件与 `order_rejected` 不在同一事务（`place_order` 拒单路径自带提交），但触发事件与触发状态同事务；② 事件 `as_of` 用触发处理时刻，行情时点保留在 `trigger_snapshot.as_of`；③ 无 quote 时快照退化为 `last_observed_*` 且 `sealed=None`；④ `subject_type` 不用 `trigger`（目录无此 subject），按 §8.2 用 `stock`。
+- 测试：`test_matcher_protection.py` +3（触发事件 payload/severity/dedupe、同 `fire_seq` 重放只投一次、子单被拒双事件可关联）；`test_trading_events.py` +7（订单事件 payload 增量、触发事件形状/severity/去重、默认订阅）；`test_event_render.py` +2；`test_event_catalog.py` 登记 `_DYNAMIC_SITES["app/trading/application/events.py:triggered_event"]`（severity 按 kind 动态）。
+- 验证（真实退出码，worktree 用主 checkout venv + `.env` 符号链接）：`ruff check app tests` → `All checks passed!`；`mypy app` → `Found 499 errors in 113 files (checked 488 source files)`，与分支 HEAD 同数，改动文件无新增；目标集 `pytest tests/test_event_catalog*.py tests/test_mcp*.py tests/test_matcher_protection.py tests/test_trigger_domain.py tests/test_protection.py -q` → `229 passed`；`pytest tests -q -rs` → `4806 passed, 8 skipped, 0 failed`（基线 4794/8，+12 全为本片新增）；`python -m alembic check` → `No new upgrade operations detected.`；`python -m scripts.alembic_roundtrip_smoke` → `结果: 通过（326 步）`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`python -m scripts.check_changelog_monotonic` → 通过；`npm run lint` → 新增 0；`npm run build` → `✓ built in 8.94s`。
+- 剩余风险：① `reject_id` 与结构化 `rejection` 要等 S5 才完整；② `replaced_by_order_id` 要 S3 改单调用时传入，当前普通撤单恒为 `None`；③ 崩溃恢复补发只覆盖「子单已落库」场景，子单被拒后进程在事件提交前崩溃会以新的 `fire_seq` 重试（消费者可能看到两次 `order_rejected`，需按 `trigger_id` 去重）；④ 事件量随触发频率增长，事件中枢保留策略未变。
+
 ### ✅ 已落地：S1 原生止损/止盈（OCO：买卖联动 + 触发引擎 + 闸门矩阵）（2026-12-03）
 
 - 现场：此前 agent 只能自己醒来后手动卖，止损止盈全靠「唤醒 + 记性」。这一片让它变成服务端事实：买入成交后可绑定 `protect`，条件满足时引擎**一定**发一张卖单，agent 睡不醒也不影响。

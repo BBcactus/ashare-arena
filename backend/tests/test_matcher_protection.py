@@ -566,3 +566,134 @@ async def test_cancel_filled_buy_keeps_armed_protection():
                 await repo.rollback()
         rows = await ctx.triggers()
         assert {t.status for t in rows} == {TriggerStatus.ARMED}
+
+
+# ---------------------------------------------------- S4：触发事件（§8.2/§8.7）
+
+
+async def _events(ctx: Ctx, event_type: str) -> list[dict]:
+    """按类型查本账户的事件（事件中枢与交易写在同一库，经 account_id 关联）。"""
+    async with ctx.factory() as session:
+        rows = (
+            await session.execute(
+                text(
+                    "select type, severity, subject_type, subject_id, payload, "
+                    "dedupe_key, origin from event "
+                    "where type = :type and payload->>'account_id' = :aid order by id"
+                ),
+                {"type": event_type, "aid": str(ctx.account_id)},
+            )
+        ).mappings().all()
+        await session.rollback()
+        return [dict(r) for r in rows]
+
+
+async def test_oco_stop_emits_order_triggered_after_child_result():
+    """触发事件在子单结果确定后发：severity 按 kind、payload 带子单 id/状态。"""
+    async with _ctx() as ctx:
+        ctx.market.set("10.00", bid1="9.99", ask1="10.00")
+        result = await ctx.buy(protect={"stop_loss_price": "9.50"})
+        await _fill_buy(ctx, result=result)
+        await _roll_t1(ctx)
+
+        ctx.market.set("9.49", bid1="9.49", ask1="9.50")
+        await ctx.matcher.run_once()
+
+        trigger = (await ctx.triggers())[0]
+        assert trigger.status is TriggerStatus.FILLED
+        events = await _events(ctx, "trading.order_triggered")
+        assert len(events) == 1
+
+        event = events[0]
+        assert event["severity"] == 0  # stop_loss 保命触发 = P0
+        assert event["subject_type"] == "stock"
+        assert event["subject_id"] == CODE
+        assert event["dedupe_key"] == f"trigger:{trigger.id}:1"
+
+        payload = event["payload"]
+        assert payload["trigger_id"] == trigger.id
+        assert payload["kind"] == "stop_loss"  # 只绑止损，不是 OCO 双腿
+        assert payload["child_order_id"] == trigger.child_order_id
+        assert payload["child_status"] == "submitted"  # 子单已受理（随后才成交）
+        assert payload["qty"] == 1000
+        assert payload["trigger_snapshot"]["price"] == "9.49"
+        assert payload["trigger_snapshot"]["change_pct"] == "-5.10"
+        assert payload["trigger_snapshot"]["sealed"] is False
+        assert payload["action"]["type"] == "far_limit"
+        assert payload["position_qty"] == 1000
+        assert payload["sellable_qty"] == 1000
+        assert payload["gaps"] == []
+
+        # 子单成交事件也能回指触发单（§8.3）
+        fills = await _events(ctx, "trading.order_filled")
+        child_fill = next(f for f in fills if f["payload"]["order_id"] == trigger.child_order_id)
+        assert child_fill["payload"]["origin"] == "risk_trigger"
+        assert child_fill["payload"]["parent_trigger_id"] == trigger.id
+
+
+async def test_order_triggered_replay_same_fire_seq_is_delivered_once():
+    """崩溃恢复按 child_idempotency_key 补发；同 trigger+fire_seq 只投一次。"""
+    async with _ctx() as ctx:
+        ctx.market.set("10.00", bid1="9.99", ask1="10.00")
+        result = await ctx.buy(protect={"stop_loss_price": "9.50"})
+        await _fill_buy(ctx, result=result)
+        await _roll_t1(ctx)
+        trigger = (await ctx.triggers())[0]
+
+        from app.trading.application.events import triggered_event
+
+        first = triggered_event(
+            trigger=trigger, as_of=now_cn(), child_order_id=999, child_status="submitted"
+        )
+        replay = triggered_event(
+            trigger=trigger, as_of=now_cn(), child_order_id=999, child_status="submitted"
+        )
+        async with ctx.scope() as repo:
+            assert await repo.emit(first) is True
+            await repo.commit()
+        async with ctx.scope() as repo:
+            assert await repo.emit(replay) is False  # dedupe 命中，不再投递
+            await repo.commit()
+
+        events = await _events(ctx, "trading.order_triggered")
+        assert len(events) == 1
+        assert events[0]["dedupe_key"] == f"trigger:{trigger.id}:0"
+
+
+async def test_rejected_child_emits_triggered_and_rejected_events_correlated():
+    """子单被拒：order_triggered.child_status=rejected 与 order_rejected 都要有，且可关联。"""
+    async with _ctx() as ctx:
+        ctx.market.set("10.00", bid1="9.99", ask1="10.00")
+        result = await ctx.buy(protect={"stop_loss_price": "9.50"})
+        await _fill_buy(ctx, result=result)
+        await _roll_t1(ctx)
+
+        trigger = (await ctx.triggers())[0]
+        claimed = await ctx.engine._claim(trigger, await ctx.market.quote(CODE), now_cn())
+        assert claimed is not None
+        async with ctx.scope() as repo:
+            position = await repo.get_position(ctx.account_id, CODE, for_update=True)
+            assert position is not None
+            position.qty_available = 0
+            position.frozen_qty = position.qty_total
+            await repo.save_position(position)
+            await repo.commit()
+
+        from app.trading.application.trigger_engine import TriggerRunSummary
+
+        await ctx.engine._fire(claimed, Decimal("9.00"), now_cn(), TriggerRunSummary())
+
+        triggered = await _events(ctx, "trading.order_triggered")
+        rejected = await _events(ctx, "trading.order_rejected")
+        assert len(triggered) == 1 and len(rejected) == 1
+
+        assert triggered[0]["payload"]["child_status"] == "rejected"
+        assert triggered[0]["payload"]["child_order_id"] is None
+        assert triggered[0]["payload"]["rejection"]["code"] == "risk.insufficient_position"
+        assert triggered[0]["dedupe_key"] == f"trigger:{trigger.id}:1"
+
+        assert rejected[0]["payload"]["trigger_id"] == trigger.id
+        assert rejected[0]["payload"]["origin"] == "risk_trigger"
+        assert rejected[0]["payload"]["rejection"]["code"] == "risk.insufficient_position"
+        # 两条事件用同一个 trigger_id 关联
+        assert triggered[0]["payload"]["trigger_id"] == rejected[0]["payload"]["trigger_id"]
