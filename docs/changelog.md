@@ -11,6 +11,22 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：龙虎榜别名/画像参考数据导出入库（item 390，2026-12-02 报）
+
+- 问题：`lhb_seat_alias`（286）/ `lhb_alias_seat`（287）/ `lhb_alias_profile`（93）是人工维护的参考数据，**没有任何代码路径能从东财重建**；`lhb_seat_stats` 虽可重算，但新环境没有 `lhb_record` + `lhb_seat` 原始历史。换一台机器/新库启动后，`dragon_tiger_get(view=seats)` 只剩营业部全名，`/api/v1/market/lhb/seats` 返回 `lhb.seats_empty`、`/lhb/profiles` 返回 `lhb.profiles_empty`，游资别名与 grade 全丢。数据只长在本地开发库里，属于「本地有、别处拿不到」。
+- 修法（三件套，不改 schema、不改采集/派生逻辑、不改读路径）：
+  1. **导出脚本** `backend/scripts/export_lhb_seed.py`：只读三张别名表全量 + 最新 `as_of_date` 的 `lhb_seat_stats` 整批，写成 `backend/app/marketdata/infrastructure/lhb_seed.json`（与 `holidays.json` 同目录同范式，437 KB / 849 行，LF 行尾）。**不导出** `lhb_record` / `lhb_seat`（可重采、体量大）；`created_at/updated_at/ingested_at` 也不导出，灌入时由 `server_default now()` 重新生成——归档数据在目标环境的 `ingested_at` 应是「灌进来的时刻」。数值用字符串保精度（`Decimal`→`str`），日期用 ISO。支持 `--out` / `--dry-run`；stats 为空直接报错（避免导出一份没有评级的文件还以为成功）。
+  2. **启动幂等 seed** `backend/app/marketdata/infrastructure/lhb_seed.py` 的 `seed_lhb_reference(session)`：`pg_insert(...).on_conflict_do_nothing(index_elements=<各自 PK>)`，四表 PK 分别是 `seat_code` / `(alias,seat_code)` / `alias` / `(seat_code,as_of_date)`；反序列化按列类型把字符串转回 `Decimal` / `date`，JSONB 的 `tags/top_seats/top_codes` 原样传。`main.py` lifespan 在 strategy 预设之后用 `try/except` 调用（表不存在/库没起只记日志，不拖垮启动）。
+  3. **为什么选启动 seed 而不是 Alembic 数据迁移**：这份数据要能随开发库继续演进后**重导重灌**，迁移只能跑一次且回滚语义重；seed 是「缺了才补」，控制台改过的别名与 `lhb_alias_profile` 的 `tags/style/description` 不会被重启冲回导出时的旧值。仓库已有 `seed_presets()` 这个启动 seed 范式，保持一致。对已有数据的库（含共享开发库）跑是 no-op。
+- 已知口径：`lhb_seat_stats` 只种导出当日那一批快照；新环境在采集 + `backfill_lhb_seat_stats.py` 跑起来之前，`/lhb/seats` 的评级会停在 2026-12-01；一旦有更新的批次，`latest_seat_stats()` 按 `max(as_of_date)` 自然切走，种子不挡路。别名表是人工数据，导出后新增的别名需要重跑脚本才会进文件。
+- 测试：`backend/tests/test_lhb_seed.py` 两条（`pytestmark = pytest.mark.asyncio(loop_scope="session")`，外层事务 + `join_transaction_mode="create_savepoint"`，跑完整体回滚，不往库里留行）——①按种子主键逐表核对行数与文件一致、第二次 seed 四表均插 0 行；②把某条画像的 `style/description/tags` 改成哨兵值后再 seed，断言哨兵值原样保留。
+- 验证（真实退出码）：
+  - 导出：`python -m scripts.export_lhb_seed` → `lhb_seat_alias=286 / lhb_alias_seat=287 / lhb_alias_profile=93 / lhb_seat_stats=183（as_of=2026-12-01）`，与开发库 `select count(*)` 逐表一致（exit 0）。
+  - 共享开发库 `ashare_arena_uuid_v1`：seed 连跑两次四表均 `0` 行（no-op），别名表行数与统计日期行数不变，哨兵行 0。
+  - 空库（WSL PG16 新建 `arena_item390`，`alembic upgrade head` 后）：seed 第一次 `286/287/93/183`、第二次全 `0`；`TRUNCATE` 四表后起后端（uvicorn 8717，`DATABASE_URL` 指向该库），lifespan 日志 `龙虎榜参考数据种子写入：{'lhb_seat_alias': 286, 'lhb_alias_seat': 287, 'lhb_alias_profile': 93, 'lhb_seat_stats': 183}`，随后 `GET /api/v1/market/lhb/profiles` → `count=93`（首条「量化打板」带 `style/grade=B/tags`）、`GET /api/v1/market/lhb/seats` → `count=183`（首条国泰海通总部 `grade=S`），均 HTTP 200。
+  - 门禁：`ruff check app tests scripts/export_lhb_seed.py` → All checks passed；新文件 `mypy --follow-imports=skip` → Success: no issues found in 3 source files（全项目存量 459 errors 债务未变，`app/main.py` 报错行均在本次改动之外）；`pytest tests -q -rs`（一次性空库 `arena_item390` + `ARENA_TEST_ALLOW_EMPTY_DB=1`）→ **4288 passed, 44 skipped, 0 failed**，exit 0（skip 全是需要真实采集数据的 `env_data` 用例）；`scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → [OK]。
+- 剩余风险：①新环境的 `/lhb/seats` 评级停在导出快照（2026-12-01），要等 `sync --what lhb` + `backfill_lhb_seat_stats.py` 跑出更新批次才会往前切；②别名表继续人工增长后必须重跑导出脚本并提交 JSON，否则新别名仍只在本地；③文件 437 KB 随包进入镜像/仓库，若以后画像字段继续变大，可考虑拆成按表分文件（当前 849 行按单文件一次提交可接受）；④本片只在 WSL PG16 一次性空库与共享开发库验证过，共享库未写入任何行。
+
 ### ✅ 已落地：日亏损熔断误触发（item 385，2026-12-02 报）
 
 - 现象：owner 在 `/me/accounts` 收到横幅「[风控] awu-alpha 触发 日亏损熔断；当日亏损 +100.00%，阈值 +20.00%；权益 0.00（日初 99000.00）」，但该 agent 已空仓多日；横幅不写账户，读起来像整个 agent 被熔断；「需人工解除」却没有用户可用的入口。
