@@ -223,10 +223,10 @@ async def test_invalid_priority_rejected(priority: Any) -> None:
         {"quiet_hours": [23, 8, 9]},
         {"quiet_hours": ["23", 8]},
         {"quiet_hours": [True, 8]},
-        {"min_severity": 3},
-        {"min_severity": -1},
-        {"min_severity": "2"},
-        {"min_severity": True},
+        {"max_severity": 3},
+        {"max_severity": -1},
+        {"max_severity": "1"},
+        {"max_severity": True},
     ],
 )
 async def test_invalid_budget_rejected(budget: dict[str, Any]) -> None:
@@ -319,25 +319,25 @@ async def test_update_budget_merges_only_given_keys() -> None:
     assert store.upserts[-1].subscribe_on == ["market.limit_up", "agent.config_changed"]
 
 
-def test_subscription_covers_ignores_min_severity() -> None:
-    """`available_types` 的「已订阅」按类型算：级别下限是投递闸，不该让它显示成未订阅。"""
+def test_subscription_covers_ignores_max_severity() -> None:
+    """`available_types` 的「已订阅」按类型算：级别上限是投递闸，不该让它显示成未订阅。"""
     night = datetime(2026, 11, 24, 23, 30, tzinfo=CN_TZ)
-    policy = _policy(budget={"min_severity": 2})
+    policy = _policy(budget={"max_severity": 0})
 
     assert subscription_covers(policy, "market.limit_up", now=night) is True
 
 
-async def test_update_budget_accepts_min_severity_and_none_clears_it() -> None:
+async def test_update_budget_accepts_max_severity_and_none_clears_it() -> None:
     store = FakeStore([_policy()])
     data = await UpdateAgentSubscription(store).update_budget(
-        7, {"min_severity": 2}, by="user:owner"
+        7, {"max_severity": 1}, by="user:owner"
     )
-    assert data["budget"]["min_severity"] == 2
+    assert data["budget"]["max_severity"] == 1
 
     cleared = await UpdateAgentSubscription(store).update_budget(
-        7, {"min_severity": None}, by="user:owner"
+        7, {"max_severity": None}, by="user:owner"
     )
-    assert "min_severity" not in cleared["budget"]
+    assert "max_severity" not in cleared["budget"]
 
 
 async def test_update_budget_none_clears_the_key() -> None:

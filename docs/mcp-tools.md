@@ -2,7 +2,7 @@
 title: MCP 工具清单
 aliases: [MCP Tools, 工具清单]
 status: stable
-updated: 2026-12-02
+updated: 2026-12-03
 tags: [doc/spec, domain/agent]
 code_anchor: [backend/app/agent/api/mcp_server.py]
 ---
@@ -255,7 +255,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `wake_done.outcome`：`acted`（做了事）/`noop`（没动）/`blocked`（被拒）/`partial`（跑到本角色档位上限被中止，断点已存；listener 自动续跑最多 1 次）。
 - `subscribe_update.on` 至少含一项。优先列具体类型，`market.*` 等通配会订阅整域。
 - `event_list` 拉新增时优先传 `after_id`（仅取更大 ID），缺少 ID 时传上次的 `created_at` 为 `since`（含边界）。同时传取交集。
-- `subscribe_update.priority`：0/1/2；`budget.max_wakes_per_day` / `max_tokens_per_day` 为正整数，`quiet_hours` 是 `[start, end]` 且 0–23，`coalesce_ms >= 0`，`min_severity` ∈ 0/1/2（按 severity 数值下限；0 最急、2 最不急，设 2 只留 P2、设 1 会丢 P0；缺省不过滤）。整条替换请用用户端 `PUT /api/v1/my/agents/{id}/subscription`。
+- `subscribe_update.priority`：0/1/2；`budget.max_wakes_per_day` / `max_tokens_per_day` 为正整数，`quiet_hours` 是 `[start, end]` 且 0–23，`coalesce_ms >= 0`，`max_severity` ∈ 0/1/2（按 severity 数值上限；0 最急、2 最不急，设 1 留 P0+P1、丢 P2，设 0 只留 P0，P0 永远保留；缺省不过滤）。整条替换请用用户端 `PUT /api/v1/my/agents/{id}/subscription`。
 - `market.minute` 须显式开启。`budget.market_feed` 支持 `minutes`（1–120）、`modules`（indexes/pools/breadth/overseas/news）。
 - `budget.cooldown_seconds_by_type` 按 P1/P2 类型设间隔。`{"market.news_flash":900}` 每 15 分钟整批送达资讯，0 按采集轮次送达。删键恢复默认。写 `budget` 前用 `subscribe_list` 读整份再改。
 

@@ -434,12 +434,12 @@ def _validate_budget(budget: dict[str, Any] | None) -> dict[str, Any]:
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise InvalidArgument("budget.coalesce_ms 必须是 >= 0 的整数", code=INVALID_CODE)
 
-    if "min_severity" in cleaned:
-        value = cleaned["min_severity"]
+    if "max_severity" in cleaned:
+        value = cleaned["max_severity"]
         if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 2:
             raise InvalidArgument(
-                "budget.min_severity 必须是 0/1/2（severity 数值越小越紧急：0=P0，2=P2；"
-                "设 2 只保留 P2，设 1 会丢 P0）",
+                "budget.max_severity 必须是 0/1/2（severity 数值越小越紧急：0=P0，2=P2；"
+                "设 1 保留 P0+P1、丢 P2，设 0 只留 P0；缺省不过滤）",
                 code=INVALID_CODE,
             )
 

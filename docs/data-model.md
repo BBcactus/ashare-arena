@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-02
+updated: 2026-12-03
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -840,7 +840,7 @@ agent_id        uuid PK
 on              jsonb       -- 具体类型或域通配，如 market.*
 where           jsonb       -- 过滤条件
 priority        smallint    -- P 级（0 最急 / 2 最不急），只决定入队时的队列刻度，见 domain/priority.py
-budget          jsonb       -- {max_wakes_per_day:100, max_tokens_per_day:100000000, coalesce_ms:0, quiet_hours:[23,8]}（新建默认，见 identity/application/agents.py）；可选 min_severity:0|1|2 为事件级别下限，缺省不过滤
+budget          jsonb       -- {max_wakes_per_day:100, max_tokens_per_day:100000000, coalesce_ms:0, quiet_hours:[23,8]}（新建默认，见 identity/application/agents.py）；可选 max_severity:0|1|2 为事件级别上限（高于上限的更吵事件不唤醒，P0 永远保留），缺省不过滤
 ```
 
 ### subscription_skip（订阅跳过记录）

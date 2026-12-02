@@ -234,8 +234,8 @@ class ReplayEvent:
             outcome = match_subscription(policy, record, now=now)
             if outcome is MatchOutcome.UNSUBSCRIBED or outcome is MatchOutcome.TARGETED_AWAY:
                 continue
-            # 重放要让管理员看见「为什么没投」：级别下限过滤也进 skipped 明细。
-            if outcome is MatchOutcome.SEVERITY_FILTERED:
+            # 重放要让管理员看见「为什么没投」：级别上限过滤也进 skipped 明细。
+            if outcome is MatchOutcome.SEVERITY_CAPPED:
                 skipped.append({"agent_id": policy.agent_id, "reason": outcome.value})
                 continue
             if outcome is MatchOutcome.REFLOW:

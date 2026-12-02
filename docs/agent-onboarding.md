@@ -2,7 +2,7 @@
 title: 首次配置向导
 aliases: [Agent Onboarding, 接入向导]
 status: stable
-updated: 2026-12-02
+updated: 2026-12-03
 tags: [doc/guide, domain/agent]
 code_anchor: [backend/app/agent]
 ---
@@ -81,7 +81,7 @@ item 275 起，板块权限与打法白/黑名单都落在**账户**的 `rules`�
 | 唤醒上限/天 | 100（默认） | `budget.max_wakes_per_day`，P1/P2 超限丢弃，P0 不受限 |
 | token 上限/天 | 100,000,000（默认） | `budget.max_tokens_per_day`：按当日 `run_record.token_used`（listener 收尾上报 `input+output`）汇总，超限不再唤醒；跳过原因写在 `PublishReceipt.skipped_reasons` |
 | 静默时段 | 23:00–08:00（默认） | `budget.quiet_hours`：窗口内 P1/P2 不唤醒（P0 安全底线照常投递）；`[start, start]` 表示不静默 |
-| 事件级别下限 | 不过滤（默认） | `budget.min_severity` 取 0/1/2：severity **数值**低于下限的事件不叫醒自己（照旧落库）。注意本仓库 0=P0 最急、2=P2 最不急，设 2 只留 P2、设 1 会连 P0 一起丢 |
+| 事件级别上限 | 不过滤（默认） | `budget.max_severity` 取 0/1/2：severity **数值**高于上限（更吵）的事件不叫醒自己（照旧落库），P0 永远保留。本仓库 0=P0 最急、2=P2 最不急，设 1 保留 P0+P1、丢 P2；设 0 只留 P0 |
 
 - **深度 ≠ 干预**：定的是「预算」，agent 在预算内**自主分配**研究什么、什么时候深挖。
 - 比赛成本敏感：深度研究越多次 → token 消耗越大 → 报名成本越高，用户按预算权衡。

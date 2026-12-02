@@ -296,15 +296,15 @@ async def test_wake_cooldown_never_blocks_p0():
     assert receipt.woken_agents == [AGENT_ID]
 
 
-# ------------------------------------------------------------------ 订阅级别下限
+# ------------------------------------------------------------------ 订阅级别上限
 
 
 @pytest.mark.asyncio
-async def test_min_severity_filters_lower_level_event():
-    """订阅下限 2、事件是 P1：事件照旧落库，但不叫醒这个 agent，也不算「唤醒被跳过」。"""
-    store = FakeStore({"min_severity": 2})
+async def test_max_severity_drops_noisier_event():
+    """订阅上限 1、事件是 P2：事件照旧落库，但不叫醒这个 agent，也不算「唤醒被跳过」。"""
+    store = FakeStore({"max_severity": 1})
 
-    receipt = await _publish(store, event_type=P1_TYPE, now=_at(10), severity=1)
+    receipt = await _publish(store, event_type=P1_TYPE, now=_at(10), severity=2)
 
     assert receipt.created is True
     assert receipt.woken_agents == []
@@ -313,29 +313,41 @@ async def test_min_severity_filters_lower_level_event():
 
 
 @pytest.mark.asyncio
-async def test_min_severity_allows_event_at_or_above_floor():
-    store = FakeStore({"min_severity": 2})
+async def test_max_severity_keeps_event_within_cap():
+    store = FakeStore({"max_severity": 1})
 
-    receipt = await _publish(store, event_type=P1_TYPE, now=_at(10), severity=2)
+    receipt = await _publish(store, event_type=P1_TYPE, now=_at(10), severity=1)
 
     assert receipt.woken_agents == [AGENT_ID]
     assert store.enqueued == [(1, AGENT_ID)]
 
 
 @pytest.mark.asyncio
-async def test_min_severity_absent_keeps_legacy_behavior():
-    """缺省不过滤：P1 事件照旧叫醒，老订阅不受影响。"""
+async def test_max_severity_zero_keeps_only_p0():
+    """上限 0 只留 P0：P0 对任何合法上限都放行，P1/P2 都被拦下。"""
+    store = FakeStore({"max_severity": 0})
+    p0 = await _publish(store, event_type=P0_TYPE, now=_at(10), severity=0)
+    assert p0.woken_agents == [AGENT_ID]
+
+    store = FakeStore({"max_severity": 0})
+    p1 = await _publish(store, event_type=P1_TYPE, now=_at(10), severity=1)
+    assert p1.woken_agents == []
+
+
+@pytest.mark.asyncio
+async def test_max_severity_absent_keeps_legacy_behavior():
+    """缺省不过滤：P2 事件照旧叫醒，老订阅不受影响。"""
     store = FakeStore({})
 
-    receipt = await _publish(store, event_type=P1_TYPE, now=_at(10), severity=1)
+    receipt = await _publish(store, event_type=P1_TYPE, now=_at(10), severity=2)
 
     assert receipt.woken_agents == [AGENT_ID]
 
 
 @pytest.mark.asyncio
-async def test_dirty_min_severity_does_not_mute():
+async def test_dirty_max_severity_does_not_mute():
     """脏 JSONB（字符串/越界）按「不过滤」处理：坏配置不能把整条链路静音。"""
-    for dirty in ("2", 3, -1, True):
-        store = FakeStore({"min_severity": dirty})
-        receipt = await _publish(store, event_type=P1_TYPE, now=_at(10), severity=1)
+    for dirty in ("1", 3, -1, True):
+        store = FakeStore({"max_severity": dirty})
+        receipt = await _publish(store, event_type=P1_TYPE, now=_at(10), severity=2)
         assert receipt.woken_agents == [AGENT_ID], dirty

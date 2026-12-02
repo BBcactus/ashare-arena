@@ -33,15 +33,16 @@ code_anchor: []
 - 文档：`docs/README.md` 任务路由 + 交易段 + Agent 段登记两篇；`docs/roadmap.md` 增「三·五 执行链待实现」表；`docs/glossary.md` 增「设计拟引入（状态 draft）」术语节（保护单/触发单/条件单/改单/批量撤单/自成交/保护预留/有效价格区间）。
 - 剩余风险：①设计中的新表/字段/事件/工具/路由均为拟新增，落地时必须同步 data-model/event-catalog/mcp-tools/api-reference，未同步会被 `check_docs.py` 拦；②创业板笼子、封单量口径、触发时点未做历史回放，需 PR-3 用 `quote_book` 快照验证；③多 worker 下触发认领未压测，当前按单 worker 设计；④`freeze_all` 作用域、条件单能否买、OCO 是否自动扩展保护等 10 个决策待 owner 拍板（design §15）；⑤保护失败/自成交的站内信通道未定，当前走事件订阅。
 
-### ✅ 已落地：唤醒小项——glance 日上限可配 + 订阅 min_severity 过滤（2026-12-02）
+### ✅ 已落地：唤醒小项——glance 日上限可配 + 订阅 max_severity 过滤（2026-12-02，次日修正语义）
 
 - 现场（agent 实测）：`proactive_glance` 的 `daily_cap=3` 只写在代码常量与事件 payload 里，持仓日想更高频巡检只能改代码发版；订阅只能按类型 / `where` / 静默 / 预算过滤，同一类型里的低级别事件压不住。
 - 改法 1（频率归 owner）：`backend/app/core/config.py` 新增 `proactive_glance_daily_cap: int = Field(default=3, ge=1)`（env `PROACTIVE_GLANCE_DAILY_CAP`），`backend/app/main.py:359` 注入 `ProactiveGlance(daily_cap=...)`；`backend/app/identity/application/proactive_glance.py` 的 `__init__` 增加 `daily_cap`（`<1` 启动即 `ValueError`，避免 0 让节律静默失效），`execute()` 的闸、日志与事件 payload `daily_cap` 都改读实际值。均值 `PROACTIVE_GLANCE_MEAN_INTERVAL_MINUTES` 原就有，本片补齐日上限；两者都**不进 budget**——budget 是 agent 自己能写的，防刷不能交给被限流方，最小间隔 `MIN_GAP_MINUTES=30` 仍是常量。默认 3 次 / 90min 不变。
-- 改法 2（订阅噪音闸）：`wake_policy.budget.min_severity`（0/1/2，缺省不过滤）。`backend/app/shared/events/domain/matching.py` 新增 `severity_floor()` 与 `MatchOutcome.SEVERITY_FILTERED`，在 `on` / `where` 之后、`targeted_away` 之前比较 severity；`publish.py` 与 `where` 不匹配同口径直接跳过、不写 `subscription_skip`（事件照旧落库）；`admin.py` 重放记 `skipped` 原因 `severity_filtered`；`subscription_covers()` 的探针抹掉该键，避免清单页把已订阅类型误报成未订阅。脏值（字符串 / 越界 / bool）按「不过滤」降级。
-- 契约：`SubscriptionBudgetBody` 加 `min_severity: StrictInt | None`（0–2，显式 `null` 删键），`_validate_budget` 同口径校验；MCP `subscribe_update` 描述、`install_docs` 接入文档同步。无迁移、无表结构变更。
-- 测试：新增 glance 配置生效 / 非法上限、severity 命中 / 不命中 / 脏值降级、`min_severity` 校验与探针等用例。相关 7 文件 `pytest` → **144 passed**；全量（带主 checkout `.env` 真库）→ **4628 passed / 8 skipped / 0 failed**；`ruff check` 改动文件通过；`mypy` 改动文件无新增错误（存量错误不变）；`check_docs.py` → 0 error 0 warning；前端 `tsc -b` 通过。
+- 改法 2（订阅噪音闸）：`wake_policy.budget.max_severity`（0/1/2，缺省不过滤）。`backend/app/shared/events/domain/matching.py` 新增 `severity_cap()` 与 `MatchOutcome.SEVERITY_CAPPED`，在 `on` / `where` 之后、`targeted_away` 之前比较 severity：只有 `severity <= max_severity` 才放行，P0（0）对任何合法上限都放行、永远保留；设 1 留 P0+P1、丢 P2，设 0 只留 P0。`publish.py` 与 `where` 不匹配同口径直接跳过、不写 `subscription_skip`（事件照旧落库）；`admin.py` 重放记 `skipped` 原因 `severity_capped`；`subscription_covers()` 的探针抹掉该键，避免清单页把已订阅类型误报成未订阅。脏值（字符串 / 越界 / bool）按「不过滤」降级。
+- 契约：`SubscriptionBudgetBody` 加 `max_severity: StrictInt | None`（0–2，显式 `null` 删键），`_validate_budget` 同口径校验；MCP `subscribe_update` 描述、`install_docs` 接入文档同步。无迁移、无表结构变更。
+- 测试：新增 glance 配置生效 / 非法上限、severity 超上限丢弃 / 上限内放行 / 只留 P0 / 脏值降级、`max_severity` 校验与探针等用例。相关 7 文件 `pytest` → **158 passed**；全量（带主 checkout `.env` 真库）→ **4644 passed / 8 skipped / 0 failed**；`ruff check` 改动文件通过；`mypy` 改动文件无新增错误（存量 38 errors 不变）；`check_docs.py` → 0 error 0 warning；前端 `tsc -b` 通过。
 - 文档：`event-catalog` / `event-subscription-flow` / `api-reference` / `mcp-tools` / `data-model` / `agent-onboarding` / `agent-wake-flow` / `collection-schedule` / `design/random-proactive-wake` 与前端事件目录描述同步。
-- 剩余风险：①本仓库 severity 数值越小越紧急（0=P0 / 2=P2），`min_severity` 按任务字面是**数值下限**：设 `2` 只保留 P2、设 `1` 会把 P0 一起丢，且本片未豁免 P0；若要「压 P2 噪音」应另做 `max_severity` 语义。②owner 前端预算编辑器还没暴露 `min_severity`，目前只能走 REST `PATCH …/subscription/budget` 或 MCP `subscribe_update`。③`daily_cap` 只由服务端 env 调，agent 不能自助改频（与既有防刷口径一致）。
+- 语义修正（2026-12-03）：初版按任务字面实现成 `min_severity` **数值下限**，而本仓库 severity 数值越小越紧急（0=P0 / 2=P2），导致「设 2 只留 P2、设 1 丢 P0」，与「过滤噪音」的直觉相反。已改为 `max_severity` **上限**语义：设 1 留 P0+P1、丢 P2，设 0 只留 P0，P0 永远保留；`MatchOutcome` 原因码同步改为 `severity_capped`，未合并前无兼容负担。
+- 剩余风险：①owner 前端预算编辑器还没暴露 `max_severity`，目前只能走 REST `PATCH …/subscription/budget` 或 MCP `subscribe_update`。②`daily_cap` 只由服务端 env 调，agent 不能自助改频（与既有防刷口径一致）。③`max_severity` 按数值上限实现、不区分「急」与「吵」，若将来 P0/P1 都算「必须叫醒」而 P2 是噪音，本语义已符合；若要更细的分级过滤需另做策略。
 
 ### ✅ 已落地：竞价采集失败可见性（task_run error + gap 落表 + 事件）（2026-12-02）
 
