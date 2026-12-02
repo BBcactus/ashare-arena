@@ -16,6 +16,7 @@ import type {
   MyAccount,
   MyOverview,
   AccountRulesInput,
+  ClearAccountBreakerResult,
 } from "@/lib/account-types";
 
 const ACCOUNT_KEY = ["accounts"] as const;
@@ -51,6 +52,22 @@ export function useAccountDetail(accountId: AccountId | null) {
     queryFn: () => apiGet<AccountDetail>(`/my/accounts/${accountId}`),
     enabled: accountId !== null,
     refetchInterval: 5_000,
+  });
+}
+
+/** 解除本人账户当日生效的日亏损熔断，并刷新列表、详情与组合状态。 */
+export function useClearAccountBreaker(accountId: AccountId) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () =>
+      apiPost<ClearAccountBreakerResult>(
+        `/my/accounts/${accountId}/breaker/clear`,
+        {},
+      ),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ACCOUNT_KEY });
+      void queryClient.invalidateQueries({ queryKey: ["portfolio"] });
+    },
   });
 }
 
