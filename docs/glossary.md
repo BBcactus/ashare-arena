@@ -2,7 +2,7 @@
 title: 术语表
 aliases: [Glossary, 术语]
 status: stable
-updated: 2026-11-30
+updated: 2026-12-02
 tags: [doc/reference, domain/shared]
 code_anchor: []
 ---
@@ -53,6 +53,10 @@ code_anchor: []
 | **未成交委托** | 状态为 `submitted` 或 `partial` 的委托（还有剩余股数在队列里等撮合） | 挂单、在途单、活动委托 |
 | **账户维度** | 一笔资金/持仓/委托属于哪个**具体账户**（`account_id`）。一个 agent 可同时绑个人户与比赛户，仓位与日亏**按账户各自算不合并**；账户类工具都收可选 `account_id`，响应回显 `account_id/account_name/source` | 多账户、子账户（指代时统一说"账户维度"） |
 | **默认户** | 请求不传 `account_id` 时命中的账户：只可能是**个人账户**（`contest_id IS NULL`）——显式 `is_default` 的，否则最早绑定的。**比赛账户永不作为隐式兜底**（item 376）；只绑了比赛户时不传 `account_id` 返回 422 `account.required`。实现见 `backend/app/trading/application/orders.py:_default_binding_account` | 主账户、默认账户、个人默认账户 |
+| **数据源** | 提供行情/资讯的**上游服务**（东财 / 腾讯 / 新浪 / 同花顺 / 财联社 / 华尔街见闻）。代码里叫 `source`，目录见 `backend/app/marketdata/domain/source_catalog.py` 的 `BUILTIN_SOURCES`；管理端可改的只有 `enabled` / `priority` | 数据接口、数据提供方、provider |
+| **数据能力** | 一个源「能提供哪一类数据」的声明（`DataCapability`：`quote` / `kline_stock` / `kline_index` / `depth` / `pool_snapshot` / `news`…共 25 个）。路由键是能力不是端点：同一能力下多个源可互为备份 | 接口能力、数据类型 |
+| **源目录** | 「哪些源、每个源提供哪些能力、用哪些 adapter 方法实现」的**代码事实源**（`source_catalog.py`）；DB 表 `market_source` / `market_source_capability` 只是它的物化（运行期开关与优先级） | 源注册表、数据源清单 |
+| **能力级路由** | 按「能力」而不是「端点」选源：同一能力下按 `priority` 排序、失败的源按健康状态降权（P2 接线）。端点只声明自己需要哪些能力 | 端点级降级、源降级 |
 
 ## 二、时段语义（time-semantics）
 

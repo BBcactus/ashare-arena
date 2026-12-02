@@ -100,6 +100,7 @@ from app.marketdata.infrastructure.quote_snapshot_repository import (
     SqlQuoteSnapshotRepository,
 )
 from app.marketdata.infrastructure.snapshot_scope import CompositeSnapshotScope
+from app.marketdata.infrastructure.source_catalog_seed import seed_source_catalog
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.notification.api.admin_routes import router as admin_notification_router
 from app.notification.api.routes import router as notification_router
@@ -234,6 +235,13 @@ async def lifespan(app: FastAPI):
             await seed_lhb_reference(session)
     except Exception:  # 同上：表不存在 / 数据库未起时不能让后台起不来
         logger.exception("龙虎榜参考数据种子写入失败（检查是否已跑 alembic upgrade head）")
+    # 源目录物化（P1）：代码目录是事实源，DB 只存管理端可调项。幂等，且不覆盖管理员
+    # 改过的 enabled / priority；目录删掉的源只置 enabled=false，不物理删除。
+    try:
+        async with session_scope() as session:
+            await seed_source_catalog(session)
+    except Exception:  # 同上：表不存在 / 数据库未起时不能让后台起不来
+        logger.exception("行情源目录种子写入失败（检查是否已跑 alembic upgrade head）")
     # 本地工具总闸（item 242）：补一行默认值（放行），让配置中心页面能看到并一键关闭。
     # 已有行（管理员改过）不动；ON CONFLICT DO NOTHING 幂等，多 worker 同起也安全。
     try:

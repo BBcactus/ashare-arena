@@ -13,6 +13,7 @@ from datetime import date
 import pytest
 
 from app.core.config import Settings
+from app.marketdata.domain.source_catalog import BUILTIN_SOURCES, SourceCapabilitySpec
 from app.marketdata.infrastructure import registry
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.marketdata.infrastructure.db_snapshot import LockedFirstKline, LockedFirstQuote
@@ -40,20 +41,23 @@ def _protocol_methods(proto: type) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    ("name", "spec"), sorted(registry.SOURCE_FACTORIES.items()), ids=lambda v: str(v)
+    "source", BUILTIN_SOURCES, ids=lambda spec: spec.name
 )
-def test_resolve_builtin_source(name: str, spec: str) -> None:
-    cls = registry.resolve(spec)
-    assert isinstance(cls, type), f"{name} 的 spec 没解析成类：{spec}"
+def test_resolve_builtin_source(source) -> None:
+    cls = registry.resolve(source.adapter)
+    assert isinstance(cls, type), f"{source.name} 的 spec 没解析成类：{source.adapter}"
 
 
 @pytest.mark.parametrize(
-    ("capability", "spec"),
-    sorted(registry.CAPABILITY_FACTORIES.items()),
-    ids=lambda v: str(v),
+    "source", BUILTIN_SOURCES, ids=lambda spec: spec.name
 )
-def test_resolve_capability_source(capability: tuple[str, str], spec: str) -> None:
-    assert isinstance(registry.resolve(spec), type), capability
+def test_resolve_capability_source(source) -> None:
+    """每个能力的 adapter（含能力级覆盖）都能解析成类。"""
+    capabilities: list[SourceCapabilitySpec] = list(source.capabilities)
+    assert capabilities, f"{source.name} 没有任何能力声明"
+    for declared in capabilities:
+        spec = declared.adapter or source.adapter
+        assert isinstance(registry.resolve(spec), type), (source.name, declared.capability)
 
 
 def test_unknown_source_lists_available_sources() -> None:
@@ -87,11 +91,18 @@ def test_every_endpoint_source_is_registered() -> None:
     assert not missing, f"ENDPOINTS 用了未登记的源：{missing}"
 
 
-def test_endpoint_degradation_options_are_registered() -> None:
+def test_endpoint_capabilities_have_registered_sources() -> None:
+    """端点能力都由目录里的源声明，降级选项不再静态写在端点上。"""
     available = set(registry.available_sources())
     for spec in ENDPOINTS:
-        unknown = sorted(set(spec.degradation_options) - available)
-        assert not unknown, f"{spec.id} 的降级源未登记：{unknown}"
+        capabilities = (
+            (() if spec.capability is None else (spec.capability,))
+            + spec.extra_capabilities
+        )
+        for capability in capabilities:
+            sources = registry.sources_for(capability)
+            assert sources, f"{spec.id} 的 {capability.value} 没有任何源"
+            assert set(sources) <= available
 
 
 def test_template_covers_every_port_method() -> None:

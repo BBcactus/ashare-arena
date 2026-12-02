@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.identity.api.admin_deps import require_admin
 from app.identity.domain.admin import AdminPrincipal
+from app.marketdata.infrastructure.source_catalog_repo import SqlSourceCatalog
 from app.shared.infra.db import get_session
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import Conflict, DataUnavailable
@@ -27,6 +28,11 @@ from app.system.application.datasources import (
     RunDatasource,
     SchedulerPort,
     UpdateDatasource,
+)
+from app.system.application.source_catalog import (
+    ListSources,
+    UpdateSource,
+    UpdateSourceCapability,
 )
 from app.system.domain.config import MAX_REASON_LENGTH
 from app.system.domain.datasource import (
@@ -47,6 +53,20 @@ _ReadDep = Annotated[AdminPrincipal, Depends(require_admin(READ_PERMISSION))]
 _WriteDep = Annotated[AdminPrincipal, Depends(require_admin(WRITE_PERMISSION))]
 _RunDep = Annotated[AdminPrincipal, Depends(require_admin(RUN_PERMISSION))]
 _SessionDep = Annotated[AsyncSession, Depends(get_session)]
+
+
+class SourceUpdateBody(BaseModel):
+    """源级开关与备注；两个字段都可空，至少给一个（应用层校验）。"""
+
+    enabled: bool | None = None
+    notes: str | None = None
+
+
+class SourceCapabilityUpdateBody(BaseModel):
+    """「源 × 能力」的开关与优先级；数字越小越先被路由到。"""
+
+    enabled: bool | None = None
+    priority: int | None = None
 
 
 class DatasourceUpdateBody(BaseModel):
@@ -84,6 +104,52 @@ async def admin_list_datasources(_admin: _ReadDep, session: _SessionDep, request
 async def admin_datasource_health(_admin: _ReadDep, request: Request):
     """健康看板（基础版）：最近结果 / 错误 / 耗时 / 最近成功 + 调度器 running/done。"""
     data = await GetDatasourceHealth(_scheduler(request)).execute()
+    return api_ok(data)
+
+
+# 静态路径必须排在 `/{endpoint_id}` 之前，否则 FastAPI 会把 "sources" 当成端点 id。
+@router.get("/sources")
+async def admin_list_sources(_admin: _ReadDep, session: _SessionDep):
+    """源 × 能力矩阵 + 每个能力的路由顺序（代码目录与 DB 物化合并后的视图）。"""
+    data = await ListSources(SqlSourceCatalog(session)).execute()
+    return api_ok(data)
+
+
+@router.patch("/sources/{source}")
+async def admin_update_source(
+    source: str,
+    body: SourceUpdateBody,
+    admin: _WriteDep,
+    session: _SessionDep,
+):
+    """改源级开关/备注；`audit_log` 记 `datasource.source_update`。"""
+    data = await UpdateSource(SqlSourceCatalog(session)).execute(
+        source,
+        enabled=body.enabled,
+        notes=body.notes,
+        actor_id=admin.user.id,
+        actor_name=_actor_name(admin),
+    )
+    return api_ok(data)
+
+
+@router.patch("/sources/{source}/capabilities/{capability}")
+async def admin_update_source_capability(
+    source: str,
+    capability: str,
+    body: SourceCapabilityUpdateBody,
+    admin: _WriteDep,
+    session: _SessionDep,
+):
+    """改「源 × 能力」开关/优先级；`audit_log` 记 `datasource.route_update`。"""
+    data = await UpdateSourceCapability(SqlSourceCatalog(session)).execute(
+        source,
+        capability,
+        enabled=body.enabled,
+        priority=body.priority,
+        actor_id=admin.user.id,
+        actor_name=_actor_name(admin),
+    )
     return api_ok(data)
 
 

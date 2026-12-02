@@ -693,6 +693,32 @@ updated_at / ingested_at        timestamptz
   成员来自 `lhb_seat_alias` ∪ `lhb_alias_seat`，行为标签阈值：高胜率 `win1≥0.53`、
   大资金买卖总额 `≥20e9`、净卖出 `net_sum<0`、无成员统计记「无近期交易」。
 
+### market_source / market_source_capability（行情源目录物化，P1 合一源注册表）
+
+源定义的事实源是**代码目录** `backend/app/marketdata/domain/source_catalog.py`
+（`BUILTIN_SOURCES`：源、能力、adapter 方法、降级模式）。这两张表只物化运行期可调项，
+由启动 seed `seed_source_catalog` 写入：目录新增 → 插行；目录删除 → 只置 `enabled=false`
+并在 `notes` 追加「catalog 已移除」，不物理删除；两边都有 → 只刷 `label`，管理员的
+`enabled` / `priority` / `limitations` 一律保留。
+
+| 表 | 字段 | 说明 |
+|---|---|---|
+| `market_source` | `name` TEXT PK | 源名（`eastmoney` / `tencent` / `sina` / `ths` / `cls` / `wscn`） |
+| | `label` TEXT NOT NULL | 展示名，跟随代码目录刷新 |
+| | `enabled` BOOLEAN NOT NULL DEFAULT true | 源级总开关；关闭后该源不参与任何能力路由 |
+| | `priority` INTEGER NOT NULL DEFAULT 100 | 数字越小越优先；默认从目录来（东财/财联社 10、腾讯 20、新浪 30、同花顺 40） |
+| | `notes` TEXT | 管理员备注；目录删源时追加「catalog 已移除」痕迹 |
+| | `created_at` / `updated_at` TIMESTAMPTZ | 审计用双时间戳 |
+| `market_source_capability` | `source` TEXT → `market_source.name` ON DELETE CASCADE + `capability` TEXT | 复合主键；`capability` 取值见 `DataCapability` 枚举 |
+| | `enabled` BOOLEAN NOT NULL DEFAULT true | 能力级开关（关掉=该源不再被该能力路由到） |
+| | `priority` INTEGER NOT NULL DEFAULT 100 | 能力级优先级，覆盖源级次序 |
+| | `equivalence` TEXT NOT NULL DEFAULT `'exact'` | `exact` / `partial` / `derived`，CHECK 约束；`partial` 表示口径有损，降级使用时必须在返回里标注 |
+| | `limitations` TEXT[] NOT NULL DEFAULT `'{}'` | 口径限制文案（如「仅 6 个指数」「无成交额」） |
+| | `updated_at` TIMESTAMPTZ | 最近一次管理端修改 |
+
+索引：`ix_msc_cap_priority (capability, priority) WHERE enabled`——P2 能力路由按能力取有序源时走它。
+不存 `methods` / `mode` / `min_rows` / `adapter`：这些是代码事实，改了要发版，不进 DB。
+
 ## 2. 事件中枢（shared/events）
 
 这些表在发布、匹配、认领与回执各环节的读写顺序见[事件订阅、投递与消费](event-subscription-flow.md)。

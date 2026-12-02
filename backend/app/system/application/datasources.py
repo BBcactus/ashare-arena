@@ -16,7 +16,12 @@ from __future__ import annotations
 from datetime import time
 from typing import Any, Protocol
 
+from app.marketdata.domain.source_catalog import (
+    BuiltinSourceCatalog,
+    SourceCatalogPort,
+)
 from app.shared.audit.records import AuditRecord
+from app.shared.kernel.data_capability import DataCapability
 from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import now_cn
 from app.system.application.config import ConfigRepositoryPort, SetConfig
@@ -172,14 +177,72 @@ def _latest_health(
     }
 
 
+def endpoint_capabilities(spec: EndpointSpec) -> tuple[DataCapability, ...]:
+    """端点用到的能力（主能力 + 附加能力）；本地派生端点为空的。"""
+    if spec.capability is None:
+        return ()
+    return (spec.capability, *spec.extra_capabilities)
+
+
+async def degradation_options(
+    spec: EndpointSpec, catalog: SourceCatalogPort
+) -> list[str]:
+    """按能力反查可选备用源：去重、排除端点主源、保持目录优先级顺序。"""
+    options: list[str] = []
+    for capability in endpoint_capabilities(spec):
+        for source in await catalog.endpoint_options(capability):
+            if source != spec.source and source not in options:
+                options.append(source)
+    return options
+
+
+def validate_degradation(
+    spec: EndpointSpec, value: Any, *, options: list[str]
+) -> list[str]:
+    """降级链只能选该能力下真实存在的源：不含主源、不重复。
+
+    校验留在应用层（P1 起领域层不再持有静态源清单），`options` 由能力目录反查。
+    """
+    if not isinstance(value, (list, tuple)):
+        raise InvalidArgument(
+            "degradation 必须是数据源 id 数组",
+            code="datasource.invalid_param",
+            detail={"id": spec.id, "param": PARAM_DEGRADATION, "value": value},
+        )
+    chain: list[str] = []
+    for item in value:
+        source = str(item).strip()
+        if source not in options:
+            available = "、".join(SOURCE_LABELS.get(o, o) for o in options) or "无"
+            raise InvalidArgument(
+                f"{spec.kind} 没有可用的降级源 {source!r}（可选：{available}）",
+                code="datasource.degradation_not_supported",
+                detail={"id": spec.id, "source": source, "options": options},
+            )
+        if source in chain:
+            raise InvalidArgument(
+                f"降级链重复：{source}",
+                code="datasource.invalid_param",
+                detail={"id": spec.id, "param": PARAM_DEGRADATION, "value": value},
+            )
+        chain.append(source)
+    return chain
+
+
 def build_item(
     spec: EndpointSpec,
     *,
     overrides: dict[str, Any],
     health: dict[str, dict[str, Any]],
     scheduler_up: bool,
+    options: list[str] | None = None,
 ) -> dict[str, Any]:
     effective = merge_params(spec, overrides)
+    defaults = spec.defaults()
+    limits = spec.limits()
+    if options is not None:
+        defaults[PARAM_DEGRADATION] = []
+        limits[PARAM_DEGRADATION] = {"options": list(options)}
     return {
         "id": spec.id,
         "source": spec.source,
@@ -195,11 +258,14 @@ def build_item(
         # stored=config 表里的覆盖值（None=未覆盖），前端做 old_value 乐观锁与「已改」标记
         "stored": {param: overrides.get(param) for param in spec.editable_params},
         "effective": effective,
-        "defaults": spec.defaults(),
+        "defaults": defaults,
         "editable": list(spec.editable_params),
-        "limits": spec.limits(),
+        "limits": limits,
         "config_keys": {param: spec.config_key(param) for param in spec.editable_params},
         "note": spec.note,
+        "capability": spec.capability.value if spec.capability else None,
+        "extra_capabilities": [cap.value for cap in spec.extra_capabilities],
+        "routing": list(options or ()),
         "health": _latest_health(spec, health, scheduler_up=scheduler_up),
     }
 
@@ -210,20 +276,26 @@ class ListDatasources:
         repo: ConfigRepositoryPort,
         *,
         scheduler: SchedulerPort | None = None,
+        catalog: SourceCatalogPort | None = None,
     ) -> None:
         self._repo = repo
         self._scheduler = scheduler
+        self._catalog = catalog or BuiltinSourceCatalog()
 
     async def execute(self) -> dict[str, Any]:
         entries = await self._repo.list_entries(CONFIG_GROUP)
         overrides = overrides_from_entries(entries)
         health = self._scheduler.health() if self._scheduler is not None else {}
+        options = {
+            spec.id: await degradation_options(spec, self._catalog) for spec in ENDPOINTS
+        }
         items = [
             build_item(
                 spec,
                 overrides=overrides.get(spec.id, {}),
                 health=health,
                 scheduler_up=self._scheduler is not None,
+                options=options[spec.id],
             )
             for spec in ENDPOINTS
         ]
@@ -254,10 +326,12 @@ class UpdateDatasource:
         *,
         switch: CollectionSwitch | None = None,
         scheduler: SchedulerPort | None = None,
+        catalog: SourceCatalogPort | None = None,
     ) -> None:
         self._repo = repo
         self._switch = switch
         self._scheduler = scheduler
+        self._catalog = catalog or BuiltinSourceCatalog()
 
     async def execute(
         self,
@@ -274,8 +348,12 @@ class UpdateDatasource:
             raise InvalidArgument("没有要修改的参数", code="datasource.params_required")
 
         normalized: dict[str, Any] = {}
+        options = await degradation_options(spec, self._catalog)
         for param, value in params.items():
-            normalized[param] = validate_param(spec, param, value)
+            if param == PARAM_DEGRADATION:
+                normalized[param] = validate_degradation(spec, value, options=options)
+            else:
+                normalized[param] = validate_param(spec, param, value)
 
         # 当前值（config 覆盖或 None=未覆盖），用于乐观锁比对
         current: dict[str, Any] = {}
@@ -339,11 +417,13 @@ class UpdateDatasource:
         entries = await self._repo.list_entries(CONFIG_GROUP)
         overrides = overrides_from_entries(entries).get(spec.id, {})
         health = self._scheduler.health() if self._scheduler is not None else {}
+        options = await degradation_options(spec, self._catalog)
         return build_item(
             spec,
             overrides=overrides,
             health=health,
             scheduler_up=self._scheduler is not None,
+            options=options,
         )
 
 

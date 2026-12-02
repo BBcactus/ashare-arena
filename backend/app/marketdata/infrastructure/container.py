@@ -103,6 +103,7 @@ from app.marketdata.infrastructure.transport import build_client
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.db import session_scope
 from app.shared.infra.raw_store import RawStore
+from app.shared.kernel.data_capability import DataCapability
 
 
 @asynccontextmanager
@@ -203,7 +204,9 @@ class MarketDataContainer:
         self.poll_sector_flow: PollSectorFlow | None = None
         self.reconcile_sector_flow: ReconcileSectorFlow | None = None
 
-    def _source(self, name: str, plugins: str, *, capability: str | None = None) -> Any:
+    def _source(
+        self, name: str, plugins: str, *, capability: DataCapability | None = None
+    ) -> Any:
         """按 (源名, 用途) 记忆化实例化：同一个源不会重复建连接池/适配器。"""
         key = (name, capability)
         if key not in self._sources:
@@ -236,7 +239,7 @@ class MarketDataContainer:
 
         # 先解析主源类：源名写错时在建 client / 装 edge 之前就报清楚
         primary_cls = registry.adapter_class(primary_name, plugins=plugins)
-        registry.adapter_class(depth_name, capability="depth", plugins=plugins)
+        registry.adapter_class(depth_name, capability=DataCapability.DEPTH, plugins=plugins)
         # 源级熔断：所有适配器共用这一个 client，也就共用一份「哪个 host 正在冷却」的
         # 计数。东财封禁时它把重试风暴掐在传输层，适配器与 fallback 链路无需改动。
         self.breaker = SourceCircuitBreaker(
@@ -264,20 +267,23 @@ class MarketDataContainer:
         )
 
         self.primary = registry.build(primary_name, self._ctx, plugins=plugins)
+        # 方法清单来自源目录的能力声明（P1 起不再有手工 PRIMARY_METHODS 清单）。
+        registry.validate_adapter(primary_name, self.primary, plugins=plugins)
+        # 主源还要能独立承担读路径（行情/快照/排行/个股详情/板块），能力声明之外的
+        # 方法集合由目录的读路径能力派生，换主源时仍然启动即报错。
         registry.require_methods(
-            self.primary, registry.PRIMARY_METHODS, name=primary_name
+            self.primary, registry.primary_surface_methods(), name=primary_name
         )
         if primary_name == "eastmoney":
             self.eastmoney = self.primary
 
         # 五档盘口：按配置从注册表选源（默认腾讯，东财不返回五档）；管理端探活
         # 与快照采集都按 depth_port / depth_batch_port 取，不再固定指向腾讯。
-        self.depth_port = self._source(depth_name, plugins, capability="depth")
-        registry.require_methods(
-            self.depth_port,
-            registry.DEPTH_METHODS,
-            name=depth_name,
-            capability="depth",
+        self.depth_port = self._source(
+            depth_name, plugins, capability=DataCapability.DEPTH
+        )
+        registry.validate_adapter(
+            depth_name, self.depth_port, capability=DataCapability.DEPTH, plugins=plugins
         )
         # 批量五档是可选能力：源没有实现 get_depths 时快照降级为只落 tick
         self.depth_batch_port = (
@@ -291,18 +297,22 @@ class MarketDataContainer:
         # 板块资金流备源 / 指数 K 线备源
         self.index_quote_source = self._source("tencent", plugins)
         self.sina = self._source("sina", plugins)
-        self.sina_kline = self._source("sina", plugins, capability="kline")
+        self.sina_kline = self._source(
+            "sina", plugins, capability=DataCapability.KLINE_INDEX
+        )
 
         # 涨停原因（同花顺涨停揭秘）：与资讯源 ths 是两个适配器，按 capability 区分
         self.ths = self._source("ths", plugins)
-        registry.require_methods(self.ths, ("get_zt_reasons",), name="ths")
+        registry.validate_adapter(
+            "ths", self.ths, capability=DataCapability.ZT_REASON, plugins=plugins
+        )
 
         self._news_by_name = {}
         self.news_sources = []
         for name in _source_names(s.marketdata_news_sources):
-            news = self._source(name, plugins, capability="news")
-            registry.require_methods(
-                news, registry.NEWS_METHODS, name=name, capability="news"
+            news = self._source(name, plugins, capability=DataCapability.NEWS)
+            registry.validate_adapter(
+                name, news, capability=DataCapability.NEWS, plugins=plugins
             )
             self._news_by_name[name] = news
             self.news_sources.append(news)
@@ -324,7 +334,9 @@ class MarketDataContainer:
             if registry.supports(source, "get_quote"):
                 quote_ports.append(source)
             if not registry.supports(source, "get_index_kline"):
-                source = self._source(name, plugins, capability="kline")
+                source = self._source(
+                    name, plugins, capability=DataCapability.KLINE_INDEX
+                )
             if registry.supports(source, "get_index_kline"):
                 kline_ports.append(source)
 
