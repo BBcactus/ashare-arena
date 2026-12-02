@@ -129,6 +129,37 @@ def test_running_job_is_not_started_twice():
     assert started == [1]
 
 
+def test_terminal_failure_is_recorded_as_error_without_retry():
+    """任务自己声明确定性失败（如竞价窗口已关）：task_run 标 error，且不重试。"""
+    calls: list[int] = []
+
+    async def job() -> dict:
+        calls.append(1)
+        return {
+            "skipped": "window_missed",
+            "failure": "竞价窗口已结束，未采到竞价数据",
+        }
+
+    scheduler = _scheduler()
+    scheduler._jobs = [Job("auction-snapshot", time(9, 25), job)]
+
+    async def scenario() -> list[list[str]]:
+        ticks = [await scheduler.tick(now=_at(9, 31))]
+        await asyncio.sleep(0)
+        ticks.append(await scheduler.tick(now=_at(9, 32)))
+        await asyncio.sleep(0)
+        return ticks
+
+    ticks = asyncio.run(scenario())
+
+    assert ticks == [["auction-snapshot"], []]
+    assert len(calls) == 1  # 确定性失败不重试
+    entry = scheduler._health["auction-snapshot"]
+    assert entry["state"] == "error"
+    assert entry["error"] == "竞价窗口已结束，未采到竞价数据"
+    assert scheduler._done["auction-snapshot"] == date(2026, 11, 20)
+
+
 def test_needs_another_round_ignores_non_string_skipped():
     """有些任务的 `skipped` 是明细 dict（不是原因字符串），不能拿去做集合判断。"""
     assert not _needs_another_round({"skipped": {"codes": ["000001"]}})

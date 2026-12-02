@@ -3071,6 +3071,14 @@ class SqlSyncRepository:
             inserted.extend((await self._session.execute(stmt)).scalars().all())
         return inserted
 
+    async def has_auction(self, *, trade_date: date) -> bool:
+        """当天 `auction_daily` 是否已有行（`EXISTS` 走 `ix_auction_daily_date_amount` 的日期前缀）。"""
+        return bool(
+            await self._session.scalar(
+                select(exists().where(AuctionDaily.trade_date == trade_date))
+            )
+        )
+
     async def upsert_auction(
         self,
         rows: Sequence[AuctionTick],

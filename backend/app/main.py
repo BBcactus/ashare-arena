@@ -678,6 +678,7 @@ async def lifespan(app: FastAPI):
                     SqlSyncRepository(session),
                     calendar=marketdata.calendar,
                     listing=marketdata.listing,
+                    gap_recorder=marketdata.gap_recorder,
                 ).execute()
             ).to_payload()
 
