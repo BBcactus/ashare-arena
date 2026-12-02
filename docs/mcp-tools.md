@@ -49,10 +49,10 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 对齐柜台 | 参数（以代码为准） | 返回 fact |
 |---|---|---|---|---|
-| 1 | `order_place` | OrderInsert | code, side, price, qty, reason, confirmed=False, account_id?, idempotency_key?（批次下单必填，重试复用） | order_id / account_id / account_name / source / status=submitted / est_fee |
-| 2 | `order_cancel` | OrderCancel | order_id, account_id? | status / account_id / account_name / source / 释放的冻结资金与数量 |
-| 3 | `order_query` | OrderQuery / TradeQuery | **kind=orders（默认）\|trades**；orders 时 order_id?（省略=当日全部）；trades 时无 order_id；account_id? | kind=orders：单笔或 items[]（**主键 `id`**，含 filled_qty/status/reason）；kind=trades：items[]（**主键 `id`** + `order_id` 指向委托 / code/side/price/qty/fee/traded_at）；都回显 account_id/account_name/source |
-| 4 | `position_query` | PositionQuery | account_id? | items[]（qty_total/qty_available/frozen_qty/sellable_qty/cost_price/last_price/pnl），account_id/account_name/source |
+| 1 | `order_place` | OrderInsert | code, side, price, qty, reason, confirmed=False, account_id?, idempotency_key?, protect?（仅 BUY：服务端止损/止盈 OCO，见 `docs/api-reference.md`「服务端保护单」） | order_id / account_id / account_name / source / status=submitted / est_fee；带 protect 时另有 protection（oco_group/trigger_ids/status/stop_price/take_profit_price） |
+| 2 | `order_cancel` | OrderCancel | order_id 或 trigger_id（二选一）, oco=True（撤保护单时是否整组）, account_id? | status / account_id / account_name / source / 释放的冻结资金与数量；撤保护单返回 trigger_ids 与 items[] |
+| 3 | `order_query` | OrderQuery / TradeQuery / TriggerQuery | **kind=orders（默认）\|trades\|triggers**；orders/triggers 时 order_id?/trigger_id?（省略=全部）；trades 时无 id；account_id? | kind=orders：单笔或 items[]（**主键 `id`**，含 filled_qty/status/reason）；kind=trades：items[]（**主键 `id`** + `order_id` 指向委托 / code/side/price/qty/fee/traded_at）；kind=triggers：items[]（**主键 `trigger_id`** + kind/status/qty/reserved_qty/oco_group/stop_price/take_profit_price/last_block_reason）；都回显 account_id/account_name/source |
+| 4 | `position_query` | PositionQuery | account_id? | items[]（qty_total/qty_available/frozen_qty/sellable_qty/cost_price/last_price/pnl/protected_qty/unprotected_qty/protection[]），account_id/account_name/source |
 | 5 | `account_query` | AccountList / CapitalQuery | account_id?（**省略=列出全部户**） | 带 id：account_id/account_name/source/contest_id/cash/frozen_cash/available_cash/withdrawable_cash/equity/market_value/total_pnl；省略 id：items[]（account_id/name/source/contest_id/cash/equity/position_count/is_default/rules），两种查询均返回账户交易规则 rules（`rules.mandate` 三档 `*_pct` 为 **ratio**：0.20=20%、1.00=100%、0.03=3%；`max_trades_per_day` 为整数笔数） |
 | 6 | `ledger_get` | CapitalFlow | limit=100 | entries[]（trade_date/type/delta_cash/delta_qty/balance_after/ref_id/note） |
 | 7 | `risk_get` | — | **view=switch（默认）\|breakers**；breakers 时 status=active, limit=50 | switch：enabled/by/reason/since（全局 kill_switch）；breakers：items[]（kind/status/day/loss_pct/limit_pct/equity/triggered_at） |
@@ -67,6 +67,8 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `order_place` 的 `confirmed=true` 只对 L1 半自动档买入强制；卖出不需要（保证能止损离场）；L0 档一律拒。
 - **委托与成交的主键别混用**（item 236 D2）：`order_query(kind=orders)` 的 `items[]` 里委托主键是 **`id`**（没有 `order_id`）；`order_query(kind=trades)` 的 item 才有 `order_id`，指向这笔成交对应的委托，可以拿去查委托终态。`order_place` 单笔返回的 `order_id` 就是委托主键。
 - `order_cancel` 是异步受理，最终状态用 `order_query(kind=orders)` 确认；已成交不可撤。
+- **保护单不靠唤醒**：`order_place(protect=...)` 只是「绑定意图」，成交后由撮合循环里的触发引擎评估并发单。agent 醒来查 `order_query(kind="triggers")` 或 `position_query` 的 `protection[]` 就能看到 `status/last_block_reason`；`t1.unsellable` 是 T+1 当天还不能卖（不是失败），解锁后引擎下一轮会继续。
+- `order_cancel(trigger_id=...)` 撤的是保护单而不是委托：`oco=true`（默认）整组撤两腿，`oco=false` 只撤一腿；`firing/child_live` 之后（子卖单已经发出）返回 `trigger.not_cancellable`，此时撤那张子单要用 `order_cancel(order_id=...)`。
 - **委托 `status` 只有 5 种**：`submitted`（已报/入队）、`partial`（部分成交）、`filled`（全部成交）、`cancelled`（主动撤单）、`expired`（收盘废单，日终作业置位）；`filled` / `cancelled` / `expired` 是终态。`rejected` **不是委托状态**——前置风控拒单不入队、没有 `order_id`，只发事件 `trading.order_rejected`；本平台也没有 `accepted` 状态，`submitted` 就是「已受理」。与事件目录对应：`filled`→`trading.order_filled`、`partial`→`trading.order_partial`、`cancelled`→`trading.order_cancelled`、`expired`→`trading.order_expired`，`submitted` 只表示排队、不发事件。
 - `ledger_get.limit` 1–500，默认 100；返回按时间倒序（最新在前），`type` 区分买入/卖出/费用/比赛发奖等现金变动。
 - `risk_get(view=switch)` 的 `enabled=true` 表示**一切新委托被拒、只能平仓**；解除是人工动作，不要反复重试下单。

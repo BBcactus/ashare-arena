@@ -238,6 +238,19 @@ CODE_HINT: dict[str, str] = {
     "order.state_changed": "状态已变化；重新 order_query 再决定",
     "order.expired": "委托已过期，重新下单",
     "order.idempotency_conflict": "同一 idempotency_key 已被其他账户使用，换一个 key",
+    # 执行链 S1：服务端保护单
+    "trigger.protect_requires_buy": "只有买单能绑定止损/止盈；卖出平仓请直接 order_place(side=sell)",
+    "trigger.protect_empty": "protect 至少要给一腿：stop_loss_price/stop_loss_pct 或 "
+    "take_profit_price/take_profit_pct",
+    "trigger.price_invalid": "每腿价格与比例二选一且 >0（止损比例必须为负、止盈为正，|pct|<=100）；"
+    "止损价必须低于现价、止盈价必须高于现价",
+    "trigger.invalid_qty": "protect.qty 必须 >0 且不超过本单数量；不传默认=本单数量",
+    "trigger.invalid_action": "stop_action/take_action 的 type 只能是 far_limit/opposite_best/"
+    "own_best/limit；type=limit 必须带 price",
+    "trigger.not_found": "trigger_id 不对或不属于你；order_query(kind=triggers) 看当前保护单",
+    "trigger.not_cancellable": "该保护单已经触发或在途，撤不了；看 order_query(kind=orders) 等子单终态",
+    "trigger.disabled": "服务端保护当前被管理员关闭；去掉 protect 重新下单，或让 owner 联系管理员",
+    "risk.protection_unavailable": "服务端保护不可用（触发引擎异常），暂不能开新仓；先平仓/等待，不要重试",
     "quote.missing": "行情源暂时没有该代码；换个代码或稍后再取，不要当成停牌",
     "quote.stale": "盘口超过 10 秒未更新，撮合不会成交；稍后重试",
     "quote.no_prev_close": "缺昨收，无法算涨跌停；当日不要交易该代码",
@@ -478,7 +491,9 @@ async def account_playbook_bind(
     description="当前持仓。何时用：卖出前先看 sellable_qty；下单前看已占多少仓位。"
     "多账户时用 account_id 指定户，不传走个人默认账户（比赛账户必须显式传）。"
     "返回：fact.items[]，每行 code/qty_total/qty_available/frozen_qty/sellable_qty/cost_price/"
-    "last_price/market_value/pnl；另回显 account_id/account_name/source。T+1 买入当天 "
+    "last_price/market_value/pnl，以及 protected_qty/unprotected_qty/protection[]"
+    "（服务端止损止盈单：trigger_id/kind/status/stop_price/take_profit_price/qty/"
+    "reserved_qty/last_block_reason）；另回显 account_id/account_name/source。T+1 买入当天 "
     "qty_available=0。"
     "失败：quote.missing 表示该行估值用最近价，不影响可卖数量。"
 )
@@ -498,8 +513,13 @@ async def position_query(
     "科创 200 起），price 在涨跌停内。**多账户必须显式传 account_id**：不传只在你有"
     "个人默认账户时兜底到它，比赛账户永远不会被自动兜底（没有个人户会返回 "
     "account.required）；先用不带 id 的 account_query 看账户清单再下单。"
-    "返回 order_id/status=submitted/est_fee。"
+    "返回 order_id/status=submitted/est_fee，绑定 protect 时另有 protection 块"
+    "（oco_group/trigger_ids/status/stop_price/take_profit_price）。"
     "成交查 order_query(kind=trades)，撤单用 order_cancel；风控码看 gap，别原样重试。"
+    "买单可带 protect 绑定服务端原生止损/止盈（OCO）：成交后由服务端在条件满足时自动发卖单，"
+    "不依赖唤醒。stop_loss_price/take_profit_price 与 stop_loss_pct/take_profit_pct 每腿二选一；"
+    "只给一个=单腿，两个都给=OCO（任一触发另一腿自动撤）。触发状态看 "
+    "order_query(kind=triggers) 或 position_query 的 protection。"
 )
 async def order_place(
     code: Annotated[str, Field(description="6 位股票代码，如 600000；指数代码请用 index_snapshot_get")],
@@ -512,6 +532,16 @@ async def order_place(
     ] = False,
     account_id: AccountId = None,
     idempotency_key: Annotated[str | None, Field(max_length=80, description="批次下单用会话号-事件ID-操作序号，重试沿用")] = None,
+    protect: Annotated[
+        dict[str, Any] | None,
+        Field(
+            description="买单的服务端止损/止盈（OCO）。字段：stop_loss_price / take_profit_price"
+            "（绝对值，止损<现价、止盈>现价）、stop_loss_pct / take_profit_pct（百分比，"
+            "止损为负）、qty（默认=本单数量）、stop_action / take_action（{type: far_limit|"
+            "opposite_best|own_best|limit, price?, buffer_bps?}，默认止损 far_limit、止盈 "
+            "opposite_best）。至少一腿；卖单不可绑定。"
+        ),
+    ] = None,
 ) -> dict[str, Any]:
     body = {
         "code": code,
@@ -524,6 +554,8 @@ async def order_place(
     }
     if idempotency_key:
         body["idempotency_key"] = idempotency_key
+    if protect is not None:
+        body["protect"] = protect
     try:
         return await _request("POST", "/api/v1/order", json=body)
     except ArenaError as exc:
@@ -531,26 +563,41 @@ async def order_place(
 
 
 @server.tool(
-    description="撤单。只对未成交/部分成交的单有效；受理是异步的，终态用 order_query 确认。"
-    "参数：order_id 来自 order_query 或下单返回；多账户时用 account_id 指定户，"
-    "不传走个人默认账户（比赛账户要显式传）。"
-    "返回：fact.status=cancelled 与释放的冻结资金/数量，并回显 account_id/account_name/source。"
-    "失败：order.already_filled 撤不了，改查 order_query(kind=trades)；order.state_changed 重新查单。"
+    description="撤单。只对未成交/部分成交的单、以及未触发的保护单（trigger_id）有效；"
+    "受理是异步的，终态用 order_query 确认。"
+    "参数：order_id 或 trigger_id 二选一（trigger_id 来自 order_place 的 protection 或 "
+    "order_query(kind=triggers)）；撤保护单时 oco=true（默认）整组撤、false 只撤该腿；"
+    "多账户时用 account_id 指定户，不传走个人默认账户（比赛账户要显式传）。"
+    "返回：fact.status=cancelled 与释放的冻结资金/数量（撤保护单返回 trigger_ids 与 items），"
+    "并回显 account_id/account_name/source。"
+    "失败：order.already_filled 撤不了，改查 order_query(kind=trades)；order.state_changed 重新查单；"
+    "trigger.not_cancellable 表示该腿已经触发或在途，只能等子单终态。"
 )
 async def order_cancel(
-    order_id: Annotated[int, Field(description="委托 id（整数）", ge=1)],
+    order_id: Annotated[int | None, Field(description="委托 id（整数）；与 trigger_id 二选一", ge=1)] = None,
+    trigger_id: Annotated[int | None, Field(description="保护单 id；撤服务端止损/止盈用", ge=1)] = None,
+    oco: Annotated[bool, Field(description="撤保护单时是否整组撤（默认 true）")] = True,
     account_id: AccountId = None,
 ) -> dict[str, Any]:
     try:
         body = {"account_id": account_id} if account_id is not None else None
+        if trigger_id is not None and order_id is None:
+            payload: dict[str, object] = dict(body or {})
+            payload["oco"] = oco
+            return await _request(
+                "POST", f"/api/v1/trigger/{trigger_id}/cancel", json=payload
+            )
+        if order_id is None:
+            raise ArenaError("order_id 与 trigger_id 至少给一个", code="order.not_found")
         return await _request("POST", f"/api/v1/order/{order_id}/cancel", json=body)
     except ArenaError as exc:
         return _gap(exc)
 
 
 @server.tool(
-    description="查委托/成交。kind 选看什么：kind=orders（默认）查委托（含状态与未成交原因）；"
-    "kind=trades 查当日逐笔成交（确认是否真的成交、算实际费用）。"
+    description="查委托/成交/保护单。kind 选看什么：kind=orders（默认）查委托（含状态与未成交原因）；"
+    "kind=trades 查当日逐笔成交（确认是否真的成交、算实际费用）；"
+    "kind=triggers 查服务端止损/止盈单（成交后由服务端自动发卖单，不依赖唤醒）。"
     "何时用：下单/撤单后用 orders 确认状态，成交明细用 trades；别用 trades 查未成交单。"
     "参数：kind 默认 orders；order_id 仅 kind=orders 时用于查单笔（省略返回当日全部委托）；"
     "多账户时用 account_id 指定户，不传走个人默认账户（比赛账户必须显式传）。"
@@ -560,15 +607,28 @@ async def order_cancel(
     "traded_at/order_id（可拿去 order_query 查委托终态）；都回显 account_id/account_name/source。"
     "失败：order.not_found 表示 id 不对或不属于你（或不在指定户上），去掉参数查当日列表；"
     "trades 空列表表示当日还没有成交，不是数据缺失。"
+    "kind=triggers：fact.items[] 每行 trigger_id/code/kind/status/stop_price/take_profit_price/"
+    "qty/reserved_qty/oco_group/last_block_reason（t1.unsellable 表示 T+1 当天还不能卖，"
+    "解锁后自动再评估）；传 trigger_id 查单条。"
 )
 async def order_query(
     kind: Annotated[
-        Literal["orders", "trades"], Field(description="orders 委托（默认）/ trades 成交")
+        Literal["orders", "trades", "triggers"],
+        Field(description="orders 委托（默认）/ trades 成交 / triggers 保护单"),
     ] = "orders",
     order_id: Annotated[int | None, Field(description="委托 id（整数）；省略则查当日全部", ge=1)] = None,
+    trigger_id: Annotated[int | None, Field(description="保护单 id（kind=triggers 时查单条）", ge=1)] = None,
     account_id: AccountId = None,
 ) -> dict[str, Any]:
     try:
+        if kind == "triggers":
+            if trigger_id is not None:
+                return await _request(
+                    "GET", f"/api/v1/trigger/{trigger_id}", params=_account_params(account_id)
+                )
+            return await _request(
+                "GET", "/api/v1/portfolio/trigger", params=_account_params(account_id)
+            )
         if kind == "trades":
             return await _request(
                 "GET", "/api/v1/portfolio/trade", params=_account_params(account_id)

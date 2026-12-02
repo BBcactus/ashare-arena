@@ -236,7 +236,26 @@ class TradingRepository(Protocol):
         self, trigger_id: int, status: TriggerStatus
     ) -> None: ...
 
+    async def save_trigger(self, trigger: OrderTrigger) -> None:
+        """全量回写一条触发单（状态流转 / 预留重算 / 认领都走这里）。"""
+
     async def get_trigger(self, trigger_id: int) -> OrderTrigger | None: ...
+
+    async def get_trigger_for_update(self, trigger_id: int) -> OrderTrigger | None:
+        """认领轨道：`SELECT ... FOR UPDATE`（§3.4 短事务）。"""
+
+    async def find_trigger_by_child_idempotency_key(
+        self, key: str
+    ) -> OrderTrigger | None:
+        """崩溃恢复：按子单幂等键查回已下出的子单，避免重复下单。"""
+
+    async def list_triggers_by_status(
+        self,
+        statuses: list[TriggerStatus],
+        *,
+        limit: int = 100,
+    ) -> list[OrderTrigger]:
+        """引擎扫描：按状态取（armed 评估 + firing 崩溃恢复）。"""
 
     async def list_triggers_by_account(
         self,

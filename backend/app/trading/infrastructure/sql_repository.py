@@ -806,7 +806,12 @@ class SqlTradingRepository:
             await self.session.execute(
                 select(OmsOrder)
                 .where(OmsOrder.status.in_(["submitted", "partial"]))
-                .order_by(OmsOrder.submitted_at.asc(), OmsOrder.id.asc())
+                # §4.2：保护子单优先（priority 10 < 条件单 50 < 普通 100），同优先级 FIFO。
+                .order_by(
+                    OmsOrder.priority.asc(),
+                    OmsOrder.submitted_at.asc(),
+                    OmsOrder.id.asc(),
+                )
                 .limit(limit)
             )
         ).scalars().all()
@@ -874,9 +879,84 @@ class SqlTradingRepository:
             raise LookupError(f"触发单不存在: {trigger_id}")
         row.status = str(status)
 
+    async def save_trigger(self, trigger: OrderTrigger) -> None:
+        if trigger.id is None:
+            raise LookupError("save_trigger 需要已落库的触发单（id 为空）")
+        row = await self.session.get(OmsOrderTrigger, trigger.id)
+        if row is None:
+            raise LookupError(f"触发单不存在: {trigger.id}")
+        row.agent_id = trigger.agent_id
+        row.code = trigger.code
+        row.side = str(trigger.side)
+        row.kind = str(trigger.kind)
+        row.status = str(trigger.status)
+        row.qty = trigger.qty
+        row.reserved_qty = trigger.reserved_qty
+        row.trigger_spec = trigger.trigger_spec
+        row.action_spec = trigger.action_spec
+        row.oco_group = trigger.oco_group
+        row.oco_role = str(trigger.oco_role) if trigger.oco_role else None
+        row.parent_order_id = trigger.parent_order_id
+        row.child_order_id = trigger.child_order_id
+        row.child_idempotency_key = trigger.child_idempotency_key
+        row.fire_seq = trigger.fire_seq
+        row.last_observed_price = trigger.last_observed_price
+        row.last_seal_volume = trigger.last_seal_volume
+        row.last_quote_as_of = trigger.last_quote_as_of
+        row.armed_at = trigger.armed_at
+        row.triggered_at = trigger.triggered_at
+        row.firing_since = trigger.firing_since
+        row.valid_until = trigger.valid_until
+        row.expires_reason = trigger.expires_reason
+        row.last_block_reason = trigger.last_block_reason
+        row.last_block_at = trigger.last_block_at
+        row.retry_count = trigger.retry_count
+        row.reason = trigger.reason
+        row.trace_id = trigger.trace_id
+
     async def get_trigger(self, trigger_id: int) -> OrderTrigger | None:
         row = await self.session.get(OmsOrderTrigger, trigger_id)
         return _trigger(row) if row is not None else None
+
+    async def get_trigger_for_update(self, trigger_id: int) -> OrderTrigger | None:
+        row = (
+            await self.session.execute(
+                select(OmsOrderTrigger)
+                .where(OmsOrderTrigger.id == trigger_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        return _trigger(row) if row is not None else None
+
+    async def find_trigger_by_child_idempotency_key(
+        self, key: str
+    ) -> OrderTrigger | None:
+        row = (
+            await self.session.execute(
+                select(OmsOrderTrigger).where(
+                    OmsOrderTrigger.child_idempotency_key == key
+                )
+            )
+        ).scalar_one_or_none()
+        return _trigger(row) if row is not None else None
+
+    async def list_triggers_by_status(
+        self,
+        statuses: list[TriggerStatus],
+        *,
+        limit: int = 100,
+    ) -> list[OrderTrigger]:
+        rows = (
+            await self.session.execute(
+                select(OmsOrderTrigger)
+                .where(
+                    OmsOrderTrigger.status.in_([str(status) for status in statuses])
+                )
+                .order_by(OmsOrderTrigger.id.asc())
+                .limit(limit)
+            )
+        ).scalars().all()
+        return [_trigger(row) for row in rows]
 
     async def list_triggers_by_account(
         self,

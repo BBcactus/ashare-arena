@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Protocol
 
@@ -42,6 +42,9 @@ class QuoteLike(Protocol):
 
     @property
     def as_of(self) -> datetime | None: ...
+
+    @property
+    def trade_date(self) -> date | None: ...
 
 
 @dataclass(frozen=True, slots=True)

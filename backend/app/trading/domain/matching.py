@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
 from app.shared.kernel.time import trade_date_of
@@ -53,6 +53,7 @@ class _BandQuote:
     limit_up: Decimal | None
     limit_down: Decimal | None
     as_of: datetime | None = None
+    trade_date: date | None = None
 
 
 @dataclass(frozen=True, slots=True)

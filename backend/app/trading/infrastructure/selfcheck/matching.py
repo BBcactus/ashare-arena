@@ -58,6 +58,22 @@ class MatchingSelfCheck:
             health.get("started_at")
         )
         metrics: dict[str, Any] = {"state": state, "running": state == "running"}
+        # 触发引擎心跳（执行链 S1）：armed 数、本轮触发/阻断、最近错误。
+        triggers = health.get("triggers")
+        trigger_state: str | None = None
+        if isinstance(triggers, dict):
+            trigger_state = str(triggers.get("state") or "never")
+            metrics["trigger_engine"] = {
+                "state": trigger_state,
+                "armed": triggers.get("armed", 0),
+                "fired": triggers.get("fired", 0),
+                "blocked": triggers.get("blocked", 0),
+                "errors": triggers.get("errors", 0),
+                "last_error": triggers.get("last_error"),
+                "finished_at": to_beijing_iso(triggers["finished_at"])
+                if isinstance(triggers.get("finished_at"), datetime)
+                else triggers.get("finished_at"),
+            }
         if last is not None:
             metrics["last_run_at"] = to_beijing_iso(last)
             metrics["age_minutes"] = max(0, round((self._now() - last).total_seconds() / 60))
@@ -92,11 +108,27 @@ class MatchingSelfCheck:
                 detail=detail,
                 metrics=metrics,
             )
+        if trigger_state == "error":
+            # 撮合正常但触发引擎本轮失败：保护承诺已不可信，必须黄灯。
+            error = str((triggers or {}).get("last_error") or "").strip()
+            detail = "触发引擎最近一轮失败"
+            if error:
+                detail += f"：{error[:120]}"
+            return CheckResult(
+                name=self.name,
+                label=self.label,
+                status="warn",
+                detail=detail,
+                metrics=metrics,
+            )
+        detail = f"最近一轮撮合在 {age_hours * 60:.0f} 分钟前"
+        if isinstance(triggers, dict):
+            detail += f"；保护单 armed {triggers.get('armed', 0)} 条"
         return CheckResult(
             name=self.name,
             label=self.label,
             status="ok",
-            detail=f"最近一轮撮合在 {age_hours * 60:.0f} 分钟前",
+            detail=detail,
             metrics=metrics,
         )
 
