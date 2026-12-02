@@ -365,6 +365,10 @@ class AuctionRepositoryPort(Protocol):
         source: str | None = None,
     ) -> int: ...
 
+    async def has_auction(self, *, trade_date: date) -> bool:
+        """当天是否已有竞价数据（窗口关后区分「已经采过」与「真缺一天」）。"""
+        ...
+
 
 @runtime_checkable
 class TradingCalendarPort(Protocol):

@@ -780,11 +780,15 @@ updated_at / ingested_at        timestamptz
 未解决行置 `resolved_at`。只记**调度数据点**（`sync_runner` 的每个任务），实时读请求失败只更新
 源健康与事件，不写本表，避免把 agent 的一次读请求放大成缺口语义。
 
+集合竞价按「窗口末次失败」写：09:25–09:31 窗口内的瞬时失败只重试不记缺口，窗口关后当天
+`auction_daily` 仍无行才落一行（`data_point=auction`、`error_type=all_sources_failed`、`source=''`），
+因为 09:30 后抓到的是连续竞价价、无法回填，只能留作缺口（`backend/app/marketdata/application/collect_auction.py`）。
+
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `id` BIGSERIAL PK | | 自增；按 `trade_date` 清理，不做业务外键 |
 | `trade_date` DATE NOT NULL | | 缺口所属交易日（调度任务传入，缺失时取采集时刻的北京日期） |
-| `data_point` TEXT NOT NULL | | 数据点 = 采任务名（如 `pools` / `index:sh` / `sector-flow` / `kline`） |
+| `data_point` TEXT NOT NULL | | 数据点 = 采任务名（如 `pools` / `index:sh` / `sector-flow` / `kline`）；集合竞价例外地写端点 id `auction`（与 `datasource` 目录一致，任务 `auction-snapshot` 与端点一一对应） |
 | `code` TEXT NOT NULL DEFAULT `''` | | 个股/指数代码；整批失败留空 |
 | `source` TEXT NOT NULL DEFAULT `''` | | 失败源；全源失败留空（表示「没有可用源」） |
 | `error_type` TEXT NOT NULL | | `timeout` / `http_5xx` / `rate_limited` / `blocked` / `empty` / `insufficient_rows` / `parse_error` / `all_sources_failed` |

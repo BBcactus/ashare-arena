@@ -127,6 +127,11 @@ Agent 用 `wake_schedule` 声明带 `event_type` 和 `due_at` 的议程，`agend
 `attempts/last_seen_at`，不重复发事件；成功回填置 `resolved_at` 后不补发「恢复」事件
 （恢复由日终守卫读不到未解决行体现）。[缺口记录器](../backend/app/marketdata/infrastructure/gap_recorder.py)
 
+集合竞价也走这条：09:25–09:31 窗口内的瞬时失败只重试，**窗口关后当天仍无 `auction_daily` 行**
+才由 `CollectAuction` 写一行缺口（`data_point=auction`、`error_type=all_sources_failed`、
+`served_from=scheduled_sync`），首次插入发 `system.data_gap`，每天最多一条；同日进程重启复用
+同一条缺口行（`dedupe_key` 命中）。
+
 日终新鲜度汇总用同一类型的另一种形态：`payload.scope="freshness"`，dedupe_key 为
 `freshness:{trade_date}`，**每个交易日最多一条**（同日重跑/重启命中幂等，不重复投递）。
 发布时带 `wake_agents=false`，跳过全部 `wake_policy` 匹配，因此 agent 不会被 `system.*`

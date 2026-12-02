@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：竞价采集失败可见性（task_run error + gap 落表 + 事件）（2026-12-02）
+
+- 现场：137 上 09:25 竞价采集因东财被封失败，`task_run` 仍记 `ok`、`market_data_gap` 无行、无事件，agent 直到人肉核对才发现当天缺竞价。
+- 改法 1（末次失败判定在用例内）：`backend/app/marketdata/application/collect_auction.py` 新增 `AUCTION_DATA_POINT="auction"`、结果字段 `failure`；09:31 之后的新轮次先判交易日，再 `has_auction(trade_date)`：当天已有行 → 仍 `outside_auction_window`（不误报），无行 → `skipped="window_missed"` + `failure` 文案，并**不调用源**（09:30 后重抓是连续竞价价，不能回填）。窗口内瞬时失败（`fetch_failed`/`empty`）保持可重试、不记缺口；`auction_source=None` 视为确定性失败（`reason="source_unavailable"`），因为重试不会恢复配置。
+- 改法 2（调度器认 failure）：`backend/app/system/application/scheduler.py` 新增 `_terminal_failure(fact)`；`_run` 在记录 `_done` 后若 fact 带非空 `failure` 就 `_record_end(ok=False, error=failure)`，确定性失败不重试（与 `_needs_another_round` 的分工：那个管窗口内重试，这个管窗口外的终局）。
+- 改法 3（gap 落表）：`CollectAuction._record_gap` 复用 `GapRecorderPort.record`，写 `data_point="auction"`、`error_type="all_sources_failed"`、`source=''`、`detail={reason, endpoint_id, window, served_from:"scheduled_sync", note:"竞价窗口过期不可回填…"}`。事件类型**复用 `system.data_gap`**（`backend/app/shared/events/domain/catalog.py` 已有，语义正是「调度数据点全源失败首次入缺口表」，`SqlGapRecorder` 在 `attempts==1` 时发），未新建同义类型（铁律）；`error_type` 选 `all_sources_failed` 而非 `empty`：竞价只有东财一源、到窗口关都没拿到等价全源失败，且数据健康对 `all_sources_failed` 判 fail、对 `empty` 只判 warn。
+- 契约改动：`AuctionRepositoryPort` 增加 `has_auction(*, trade_date)`（`backend/app/marketdata/domain/ports.py`），`SqlSyncRepository` 用 `SELECT EXISTS` 走 `ix_auction_daily_date_amount` 日期前缀，`TemplateAdapter` 补 stub；`main.py:673` 注入 `gap_recorder`。无迁移、无表结构变更。
+- 测试（真实退出码）：`pytest tests/test_collect_auction.py tests/test_scheduler.py -q` → **32 passed**。新增用例：窗口关后无数据 → `window_missed` + failure + gap（且 `source.calls==0`）、窗口关后已有数据 → 不误报、09:25 前 → 不记缺口、窗口关后非交易日 → 不算失败、源未配置 → 终局失败 + gap、调度器对带 `failure` 的 fact 记 error 且不重试。`ruff check app tests` → All checks passed；`mypy` 改动文件 → 与基线同为存量错误（`sync_repository.py`/`main.py` 老行），改动处 0 新错。
+- 文档：`docs/collection-schedule.md` 竞价节补「失败可见性 / 为什么不能回填」，`docs/data-model.md` 与 `docs/event-catalog.md` 补竞价缺口口径（`data_point=auction` 的例外与事件去重）。
+- 剩余风险：①进程在 09:31 后重启时，error 的 `task_run` 不会恢复 `_done`，会再跑一次终局（attempts+1、再记一条 error；事件由 `dedupe_key` 去重，agent 不会重复收到）；②竞价缺口行永不放 `resolved_at`（不可回填），管理端/日终守卫只看当日未解决行，不会误报历史，但该行会保留到 30 天 `gap-purge` 之外——`gap-purge` 只删已解决的，这条会一直留着，属预期；③本次未改「空源/空表」以外的失败分类（`fetch_failed` 仍不细分 `blocked`/`timeout`），窗口内瞬时失败依旧只在 `gaps` 明细里可见。
+
 ### ✅ 已落地：事件主体 `datasource` 补中文标签（2026-12-02）
 
 - 现场：`test_labels_inventory::test_event_subject_labels_cover_real_database` 红——真库 `event.subject_type` 出现 `datasource`（`system.data_gap` / `system.source_recovered`），`frontend/src/lib/labels.ts` 只有 `datasource_endpoint`。
