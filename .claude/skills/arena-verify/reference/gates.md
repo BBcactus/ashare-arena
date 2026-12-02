@@ -21,6 +21,7 @@
 ```bash
 pip install -e ".[dev]"
 ruff check app tests            # 先跑 lint，失败最快
+python -m scripts.check_listener_version_bump --base origin/develop  # 改了 listener 包必须 bump（纯注释放过）
 alembic upgrade head
 heads=$(alembic heads | wc -l); test "$heads" -eq 1   # 单头断言
 python -m scripts.alembic_roundtrip_smoke            # 迁移降级冒烟（全链往返）
@@ -28,6 +29,9 @@ pytest tests -q -rs             # -rs 打印 skip 原因，别静默摘掉用例
 python ../scripts/check_docs.py     # 0 error 0 warning 才合并
 python ../scripts/check_holidays.py # 休市表：年份覆盖 / 格式 / 预估年份
 ```
+
+> listener 版本门禁在 CI 里 PR 用 `origin/<base_ref>`、push 用 `github.event.before`，因此
+> checkout 开了 `fetch-depth: 0`；本地 `verify.sh` 用 `$BASE_REF`，pre-commit 用 `--staged`。
 
 ## 前端 job（working-directory: frontend）
 
@@ -52,6 +56,7 @@ npm run build     # tsc -b && vite build
 cd backend
 D:/projects/ashare-arena/backend/.venv/Scripts/python.exe -m ruff check app tests
 D:/projects/ashare-arena/backend/.venv/Scripts/python.exe -m ruff check scripts   # CI 不覆盖，本地验收也要 0
+D:/projects/ashare-arena/backend/.venv/Scripts/python.exe -m scripts.check_listener_version_bump
 D:/projects/ashare-arena/backend/.venv/Scripts/python.exe -m pytest tests -q -rs
 D:/projects/ashare-arena/backend/.venv/Scripts/python.exe -m alembic heads
 D:/projects/ashare-arena/backend/.venv/Scripts/python.exe ../scripts/check_docs.py

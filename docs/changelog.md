@@ -71,6 +71,22 @@ code_anchor: []
   - `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。
 - 剩余风险：①未知 batch（从未有过凭据的伪造 id）与过期 batch 不可区分，按幂等处理——攻击面是「本来就没东西可写」，不产生事件；②`expired` 的 cancel 请求不会在库里留痕（只有 debug 日志），排查时以 `turn.cancel 忽略过期 batch` 日志为准；③`/agent/wake/done` 的过期回执（`wake.run_replaced` / 「此回执的运行编号已失效」）语义未动：那条路径的 `done` 会关掉正在跑的新一轮事件流，静默成功反而更危险，需要单独设计。
 
+### ✅ 已落地：listener 版本 bump 门禁（2026-12-02）
+
+- 问题：`backend/app/agent/listener/` 是下发到用户机器的运行包，但仓库没有机械门禁要求「改包内代码必须 bump `__version__`」。同一坑已漏 4 次（0.4.0 的 token 上报；2026-12-02 的 `ff1313ad` 新增 `installer.py`、`9a0e23d9` / `96a01dc2` 改 `prompt.py`），版本一直是 1.2.1，打板（.73）/ 巴菲特（.89）等已安装 agent 仍在跑旧包：心跳 `latest_version` 与服务端版本相同，自动更新永远不会触发。
+- 修法：
+  1. 新增 `backend/scripts/check_listener_version_bump.py`：取基线（默认 `origin/develop`，不存在时退本地 `develop`/`main`）与 `HEAD` 的 merge-base，列出 `backend/app/agent/listener/**/*.py` 的改动；用 `ast.parse` 去掉 module/class/function 首条 docstring 后比较 `ast.dump`，**只改注释/docstring/空白不算实质改动**；有实质改动（含新增/删除文件、prompt 字符串变化）而 `__version__` 没有严格变高时非 0 退出。支持 `--base`、`--staged`（pre-commit 只看暂存区）、`--root`（测试用），退出码 0/1，错误走 stderr。
+  2. `listener/__init__.py` 的 `__version__` 1.2.1 → **1.2.2**，补上这批未 bump 的 listener 改动；`docs/agent-listener.md` 的「当前发布版本」同步。
+  3. 接入三处：`ci.yml` backend job（checkout `fetch-depth: 0`；PR 用 `origin/<base_ref>`，push 用 `github.event.before`，新分支零 SHA 跳过）、`.claude/skills/arena-verify/scripts/verify.sh`（backend 块，`--all` 无 diff 基线时跳过）、`.claude/skills/arena-git/scripts/pre-commit.sh`（`--staged`，工作区 bump 但没 `git add` 也会红）。同步更新 `CONTRIBUTING.md`、`docs/testing.md`、`docs/agent-listener.md`、`.claude/skills/arena-verify/reference/gates.md`、`.claude/skills/arena-git/reference/pr.md`。
+- 为什么用 AST 而不是 diff 行：行级 diff 分不清「只改注释」与「改常量」，而 prompt 正文存在字符串字面量里（字符串改动必须 bump）；AST 比较同时满足「注释/docstring 不误报」与「prompt 改动必触发」。
+- 验证（真实退出码）：
+  - `ruff check scripts tests/test_listener_version_bump_gate.py app/agent/listener/__init__.py` → `All checks passed!`
+  - `mypy scripts/check_listener_version_bump.py` → `Success: no issues found in 1 source file`
+  - `pytest tests/test_listener_version_bump_gate.py -q` → **13 passed**（临时 git 仓跑真实进程：改代码不 bump 红 / bump 绿 / 纯注释绿 / docstring 绿 / 新增红 / 删除红 / 版本回退红 / 非 listener 绿 / 暂存区版本号未 add 红 / 基线缺失红）
+  - `pytest tests/test_listener_version_bump_gate.py tests/test_listener_distribution.py -q` → **37 passed**
+  - 真实仓自测：`python -m scripts.check_listener_version_bump` → 1.2.1 → 1.2.2，exit 0；临时改 `prompt.py` 不改版本 → exit 1；恢复 1.2.2 → exit 0；仅追加注释 → exit 0（「仅注释/docstring 1」）。
+- 剩余风险：①门禁只盯 `listener/` 包；`_runtime_sources` 还会随包带上 `shared/kernel/`，kernel 改动目前不触发 bump（留待确认是否需要收窄/扩大）；②基线是 merge-base，同一 PR 先 bump 后再改 listener 不再要求第二次 bump（一个 PR 一个发布版本，符合预期）；③非纯数字版本号（如 `1.3.0rc1`）退化为「不同即视为 bump」，不校验语义化顺序。
+
 ### ✅ 已落地：P5.5 批量按能力换 Routed 端口 + 无备源健康记账（2026-12-02）
 
 - 问题：`run_sync` 除 seal/index/kline 外仍把 `container.eastmoney` 直接塞给各同步用例，P2 的健康路由与 P4a/P4b 的等价源只服务交互读路径——批量 EOD 一断东财就整段失败，失败也不进健康表，路由器下次还会先挑东财（`design/marketdata-batch-path-reconcile.md` §5 P5.5）。

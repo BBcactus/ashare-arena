@@ -46,12 +46,34 @@ jobs:
       ARENA_TEST_ALLOW_EMPTY_DB: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          # listener 版本门禁要算 merge-base：浅克隆没有共同祖先，必须拉全历史。
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: backend/pyproject.toml
+
+      # PR 的基线分支默认不在 actions/checkout 的 ref 里，显式取到 origin/<base>。
+      - name: 取 PR 基线分支（listener 版本门禁）
+        if: github.event_name == 'pull_request'
+        run: git fetch --no-tags origin "refs/heads/${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
+
+      # listener 包改了就必须 bump __version__，否则已安装的 agent 一直跑旧包
+      # （0.4.0 的 token 上报、prompt、installer 都漏过，版本号一直没动）。
+      # 纯注释/docstring 改动由脚本的 AST 比较放过；退出码 0/1 直接用。
+      - name: listener 版本 bump 门禁
+        working-directory: backend
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+        run: |
+          if [ -z "$BASE_REF" ] || [ "$BASE_REF" = "0000000000000000000000000000000000000000" ]; then
+            echo "无基线提交可比较（新分支首次推送 / 手动触发），跳过 listener 版本门禁"
+            exit 0
+          fi
+          python -m scripts.check_listener_version_bump --base "$BASE_REF"
 
       - name: 安装后端依赖
         working-directory: backend
