@@ -11,6 +11,20 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：listener 配对即落盘（配对码换 apikey 不再二次导入，item 391，2026-12-02 报）
+
+- 问题：首次接入时 `POST /api/v1/pairing/exchange` 只把 apikey 回给调用方，**key 不落盘**。用户得先 `curl` 换码、再把明文粘进安装命令（`-ApiKey <apikey>`），装完 MCP 配置还得再粘一遍——这就是「二次导入」；明文还留在终端历史、`ps` / WMI 的进程参数和模型上下文里。新环境按 install.md 走，配对之后本机没有任何一份 key。
+- 修法（换码与落盘绑成同一步）：
+  1. **分发脚本**（`backend/app/agent/listener/install_scripts.py`）：新增 `-Action pair -PairCode <码>`（PS1）/ `--action pair --pair-code <码>`（SH）。调 exchange 拿 `data.apikey` + `data.agent_id`，直接 `Write-KeyFile` / `write_key_file` 写进 `~/.arena-runs/agent-<id>/api-key`（Windows `icacls` 去继承，POSIX `umask 077` + `chmod 600`），并打印 agent id 与「MCP 配置从文件读 key」的写法。`pair` 是 `switch` / `case` **之前**的独立分支：首次接入时本机还没有 key，agent id 正是换码响应带回来的，顺序反了就成了「必须先有 key 才能换 key」。
+  2. **开发用安装器**（`backend/app/agent/listener/installer.py`）：`python -m app.agent.listener.installer pair --pair-code <码>`，核心是 `exchange_pairing_code(spec, code)` → `PairResult`（`--json` 出 `{ok,message,agent_id,agent_name,key_path,mcp_server}`）。本机开发与单测走这条，语义与分发脚本逐条对拍。
+  3. **install.md**（`backend/app/identity/api/install_docs.py`）：第 1 步改成「换码和落盘是同一步」；第 2 步标题改「记住 apikey（已经自动落盘）」并删掉「手工复制 key 进安装命令」的要求；第 4 步两条安装命令去掉 `-ApiKey <apikey>` / `--api-key <apikey>`；第 6 步轮换改为「重新生成配对码再 pair」；同机多 agent 段改为各自 pair 再 install。运行包 `bundle.py` 的 README 同步。
+- 为什么不做成「只回 key，让 agent 自己写」：那等于把落盘交给每个接入方各实现一遍，漏一个就回到二次导入；分发脚本是新环境唯一一定会跑的入口。为什么不把 `installer.py` 打进运行包让脚本调用它：运行包刻意不含安装器（`test_zip_is_self_contained` 守着），首次接入的机器上没有本仓库。
+- 测试：`tests/test_listener_installer.py` 5 条（落盘路径与 600、`launch_args` 只传 `--api-key-file`、轮换覆盖旧 key、配对失败不落空文件、缺码报错、CLI 只打印路径不打印明文）；`tests/test_listener_distribution.py` 2 条（两段脚本的 pair 分支必须早于 agent id 解析且换码即写 key；sh 真跑连不上服务端时 exit 2 且不留空 key 文件）；`tests/test_install_docs.py` 1 条（文档不再要求手工传明文，第 1 步在第 2 步之前）。
+- 文档：`docs/agent-listener.md` §13.1（五种用法，加 `pair`）、§13.3（配对即落盘 / 轮换改走配对码）、装 listener 的两平台示例。
+- 验证（真实退出码）：`ruff check app tests` → All checks passed；`pytest tests -q -rs` → 见下条（本次未引入新失败，存量 mypy 债务未变，新增代码 mypy 0 error）。
+- 剩余：不改 `POST /api/v1/pairing/exchange` 的响应形状（仍是 `{code,message,data}`）；不做向后兼容——`-ApiKey` 仍可用但不再出现在 install.md 主链路。
+
+
 ### ✅ 已落地：system prompt 引导工作区/记忆/自动化机制（item 392，2026-12-02 报）
 
 - 问题：owner 的测试 agent 工作区里已经有 `AGENTS.md` / `SOUL.md` / `MEMORY.md` / `memory/` / `outputs/`，但 system prompt 只在动态 `memory` 段写了一句「阅读 AGENTS.md 和 SOUL.md 恢复长期协作约定」——没说其它文件是干什么的、什么时候该读、判断和结论该写到哪个文件。结果是绝大多数文件从不被使用，`MEMORY.md` 长期只有一行标题；`note_add` / `desk_set` / `plan_create` / `agenda_add` / `wake_schedule` / `output_write` 这些机制也没有「什么场景该用哪个」的引导。另外两处具体错误：`config` 段的盯盘明细写成不存在的工具 `watch_list`（实际是 `watchlist_get`）；「你是谁」段没有要求 agent 先核对身份。

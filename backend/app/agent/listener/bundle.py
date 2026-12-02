@@ -47,7 +47,9 @@ README = """# Arena Listener v{version}
 用户机器上不需要本仓库，这个包就是全部。
 
 1. `pip install -r requirements.txt`
-2. 把 apikey 写进 `~/.arena-runs/agent-<id>/api-key`（权限 600），再跑
+2. 用配对码换 apikey 并落盘（`install.ps1 -Action pair -PairCode <配对码>` /
+   `install.sh --action pair --pair-code <配对码>`），key 写进
+   `~/.arena-runs/agent-<id>/api-key`（权限 600），再跑
    `python run_listener.py --base-url {base} --api-key-file ~/.arena-runs/agent-<id>/api-key --cli codex`
 3. 常驻交给系统（Windows 计划任务 / systemd），**别用 python -m app.agent.listener.installer**
    —— 那是给开发者在本仓库里用的。

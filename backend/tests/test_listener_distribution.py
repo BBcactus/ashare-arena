@@ -328,6 +328,56 @@ def test_install_sh_errors_with_expected_key_path(tmp_path: Path) -> None:
     assert "找不到 apikey" in result.stderr
 
 
+def test_pair_action_persists_key_before_anything_else() -> None:
+    """配对必须排在解析 agent id 之前，并且换码即落盘（item 391）。
+
+    首次接入时本机还没有 key，agent id 正是换码响应带回来的；顺序反了就成了
+    「必须先有 key 才能换 key」——用户只能去控制台手工复制一遍再导入。
+    """
+    ps1 = render_install_ps1("https://arena.example.com")
+    assert '"pair", "install", "update", "status", "uninstall"' in ps1
+    assert "[string]$PairCode" in ps1
+    pair_dispatch = ps1.index('if ($Action -eq "pair")')
+    assert pair_dispatch < ps1.index("$AgentId     = Resolve-AgentId")
+    pair_body = ps1[ps1.index("function Invoke-Pair") : pair_dispatch]
+    assert "/api/v1/pairing/exchange" in pair_body
+    # 响应里的 key 直接进 key 文件，不再要求把明文传进安装命令
+    assert "$script:ApiKey  = $data.apikey" in pair_body
+    assert '$script:KeyFile = Join-Path $WorkDir "api-key"' in pair_body
+    assert "Write-KeyFile" in pair_body
+
+    sh = render_install_sh("https://arena.example.com")
+    assert '--pair-code) PAIR_CODE="$2"; shift 2 ;;' in sh
+    pair_dispatch = sh.index('if [ "$ACTION" = "pair" ]')
+    assert pair_dispatch < sh.index('AGENT_ID="$(resolve_agent_id)"')
+    pair_body = sh[sh.index("do_pair() {") : pair_dispatch]
+    assert "/api/v1/pairing/exchange" in pair_body
+    assert 'KEY_FILE="$WORK_DIR/api-key"' in pair_body
+    assert "write_key_file" in pair_body
+
+
+def test_install_sh_pair_fails_before_writing_an_empty_key(tmp_path: Path) -> None:
+    """配对连不上服务端就必须在落盘前退出：不能留一个空 key 文件让 listener 反复重启。"""
+    sh = shutil.which("sh")
+    if sh is None:
+        pytest.skip("本机没有 sh")
+    script = render_install_sh("http://127.0.0.1:1")
+    result = subprocess.run(
+        [sh, "-s", "--", "--action", "pair", "--pair-code", "pair_abc"],
+        input=script,
+        text=True,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path)},
+    )
+    assert result.returncode == 2
+    assert "配对失败" in result.stderr
+    # 没换到 key 就不该建出 agent 目录
+    assert not list(Path(tmp_path).glob(".arena-runs/agent-*/api-key"))
+
+
 def test_install_ps1_isolates_agent_paths_and_names() -> None:
     script = render_install_ps1("https://arena.example.com")
     assert "ArenaAgentListener-$AgentId" in script
