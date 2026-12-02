@@ -11,6 +11,13 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：修「发布版本只出现一次」被示例 IP 误报（2026-12-02）
+
+- 现场：listener 版本 bump 门禁之后，后端全量 `1 failed / 544 passed`，唯一红的是 `tests/test_listener_distribution.py::test_release_version_has_single_source`——它拿 `__version__`（`1.2.3`）在 `backend/app/**/*.py` 里做裸子串扫描，命中了 `core/config.py` 与 `shared/net/edge.py` 注释里的示例 IP `1.2.3.4`。测试写得窄，不是代码 bug。
+- 改法选 (a) 词边界匹配，不改示例 IP：测试应该精确匹配「版本号 token」而不是让合法示例 IP 迁就断言。新增 `_release_version_hits()`：`(?<![\d.]){re.escape(__version__)}(?!\d|\.\d)`——前面不能是数字或点，后面不能紧跟数字或 `.数字`，于是 `1.2.3.4`、`1.2.30` 都不算，`__version__ = "1.2.3"` 仍被抓到。
+- 验证（真实退出码）：`pytest tests/test_listener_distribution.py -k release_version -q` → **2 passed**（新增 `test_release_version_scan_ignores_dotted_quad_examples` 覆盖 `1.2.3.4`/`1.2.30` 不命中）；`ruff check app tests` → All checks passed；`mypy tests/test_listener_distribution.py` → Success；`check_docs.py` → 0 error 0 warning。
+- 后端全量 `pytest -q`（`EXIT:1`）：**4604 passed / 8 failed / 7 skipped**。8 条全在未改动模块且与版本断言无关，属 develop 既存失败：`test_datasource_registry` 3 条（期望 `LegacyQuoteFailover`，实际 `RoutedQuotePort`）、`test_sync_source_ports` 1 条（同上容器装配）、`test_etl_source_merge_migration` 1 条、`test_labels_inventory` 1 条（共享真库里别的会话写入 `datasource` 枚举）、`test_query_param_contract::ratio` 1 条（真库 ranking 数据口径）、`test_skill_package` 1 条（`wake-flow.md` 10421 字节超 10KB 预算）。本改动只动一个测试文件与文档，不可能影响这些断言。
+
 ### ✅ 已落地：agent 工具参考文档 4 处口径修复（2026-12-02）
 
 - 背景：agent 读技能包 `references/tools-*.md` 与 `trading-discipline.md` 形成下单/风控判断，原文与代码、线上不一致会直接误导。这一片只改文档源头（`docs/risk-control.md`、`docs/mcp-tools.md`、`docs/architecture.md`），技能包在构建期重新切片即生效。
