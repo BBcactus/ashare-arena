@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-02
+updated: 2026-12-03
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,17 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：价格区间单一事实源 price_band（PR-1，无行为变化）（2026-12-03）
+
+- 现场：涨跌停与价格笼子的区间计算埋在 `backend/app/trading/domain/matching.py::price_cage/check_price`；S1 原生 OCO 的动作定价（`far_limit` 取有效下沿/上沿）和 S5 结构化拒因都要同一份区间，再长第二处 `×1.02/×0.98` 就会出现「保护单报跌停价被笼子拒掉」。
+- 新增 `backend/app/trading/domain/price_band.py`：`@dataclass(frozen=True) PriceBand`（`limit_up/limit_down/cage_lo/cage_hi/effective_lo/effective_hi/basis/as_of/gaps`）+ `effective_band(code, side, quote, book)` + `check_price(code, side, price, quote, book)`。基准链（买 `ask1→bid1→last→prev_close`、卖 `bid1→ask1→last→prev_close`）、`1.02/0.98`、`round_price`、越界可返回两条同码的口径逐字沿用旧实现；有效区间 = 非空下沿 `max` / 非空上沿 `min`；`basis` 记 `limit` / `none` / `{ask1|bid1|last|prev_close}=价格×系数`。
+- `backend/app/trading/domain/matching.py` 的 `price_cage/check_price` 改成薄适配器：旧签名保留（现有 `test_trading_matching.py` 原样通过），内部只调 `price_band`，区间计算零重复；`backend/app/trading/application/orders.py:405` 改直接调 `price_band.check_price(quote=...)`。无新开关/表/事件/迁移/REST/MCP 契约。
+- 新增 `backend/tests/test_price_band.py`（89 例）：主板 limit-only、涨跌停含等号边界、笼子边界、交集（跌停 8.00 vs 笼子 8.82 / 7.84 两种）、side 对称、基准四级回退、无昨收/半缺涨跌停/全缺→`gaps`、`QuoteView` 结构兼容；并用独立复刻重构前逻辑的 `_legacy_check_price` 在 3 板 × 2 方向 × 3 盘口 × 4 行情组合 × 10 价位上逐点等价对比（新函数与旧签名适配器都必须与旧逻辑一致）。
+- 口径偏差（以代码为准）：① `orders.py` 本就在调 `check_price` 前拒绝 `prev_close<=0`，故 `check_price` 仍只返回 `risk.price_out_of_cage`，未把 `quote.no_prev_close` 塞进返回（否则现有 4 条 `test_star_board_price_cage` 会变）；② 设计 §16.3 的卖出示例把 `cage_hi` 也填了 10.20，但 §5.5/§16.4 与现有实现都是「按 side 只算该侧笼子」，PR-1 保持 side 相关边界（卖出 `cage_hi=None`），否则等于给卖出加旧代码没有的约束；③ 新增内部 gap 码 `quote.no_limit`（涨跌停只给一侧）与 `quote.no_cage_basis`（无盘口/最新价/昨收可作笼子基准），本片尚未对外返回。
+- 文档：本段；`docs/glossary.md` 已有「有效价格区间」条目，无需新增；设计 `docs/design/execution-chain.md` §9.2/§13.2 已合入，未改。
+- 验证（真实退出码，worktree 用主 checkout venv + `.env`）：`ruff check app tests` → `All checks passed!`；`mypy app` → `Found 499 errors in 113 files`，与干净 HEAD 副本同数（全是存量），本次 3 个 app 文件 `price_band.py`/`domain/matching.py` 0 error，`orders.py` 仅存量 `UUID | None` 告警；`pytest tests -q -rs` → `4733 passed, 8 skipped, 24 warnings in 111.75s`（rebase 到最新 develop `583e08d0` 后；其中 +89 全部来自新文件，其余用例与 develop 一致，0 failed）；`python -m alembic check` → `No new upgrade operations detected.`（本机共享库先补了 develop 已合入的 `20261263_etl_source_merge`，无 schema 变更）；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → 通过。
+- 剩余风险：① 本片没有消费 `PriceBand` 的生产调用方，`basis/gaps` 仅单测覆盖，S5 序列化进 `rejection.price_band` 时要定 Decimal→str 与 `as_of` 格式契约；② 两侧都无约束时 `effective_lo/hi` 为 `None`，S1 定价需按设计 `block("price_band.unavailable")`，不能把 `None` 当 0；③ `matching.price_cage/check_price` 现在只是兼容壳，新代码别再从这里长；④ `alembic check` 对本机共享库版本敏感（本次因库落后一版先做了 upgrade），CI 用干净库不受影响。
 
 ### ✅ 已落地：行情观测 MCP 补齐（depth 五档 / auction 单票 / 个股与板块涨速）（2026-12-02）
 

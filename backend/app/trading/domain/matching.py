@@ -22,15 +22,18 @@ from decimal import Decimal
 
 from app.shared.kernel.time import trade_date_of
 from app.shared.kernel.trading_rules import (
-    Board,
     Fee,
     Side,
-    board_of,
     calc_fee,
-    round_price,
 )
 from app.trading.domain.fill_probability import bernoulli_uniform
 from app.trading.domain.models import BookView, money
+from app.trading.domain.price_band import (
+    check_price as check_price_band,
+)
+from app.trading.domain.price_band import (
+    effective_band,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +42,17 @@ class Cage:
 
     lo: Decimal | None = None
     hi: Decimal | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _BandQuote:
+    """旧签名的行情适配器：只填 `PriceBand` 需要的字段。"""
+
+    price: Decimal | None
+    prev_close: Decimal | None
+    limit_up: Decimal | None
+    limit_down: Decimal | None
+    as_of: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,24 +92,24 @@ def price_cage(
     last_price: Decimal | None = None,
     prev_close: Decimal | None = None,
 ) -> Cage | None:
-    """科创/创业价格笼子：买入 ≤ 基准×102%，卖出 ≥ 基准×98%；主板无笼子。
+    """科创/创业价格笼子（薄适配器，区间计算在 `price_band.effective_band`）。
 
-    基准价口径（docs/trading-rules-reference.md §3）：
-    买 → 卖一 / 买一 / 最新价 / 昨收；卖 → 买一 / 卖一 / 最新价 / 昨收。
+    保留旧签名供既有调用点/测试使用；新代码直接用 `price_band.effective_band`。
     """
-    if board_of(code) not in (Board.GEM, Board.STAR):
-        return None
-    base = (
-        book.ask1 or book.bid1
-        if side is Side.BUY
-        else book.bid1 or book.ask1
+    band = effective_band(
+        code,
+        side,
+        _BandQuote(
+            price=last_price,
+            prev_close=prev_close,
+            limit_up=None,
+            limit_down=None,
+        ),
+        book,
     )
-    base = base or last_price or prev_close
-    if not base or base <= 0:
+    if band.cage_lo is None and band.cage_hi is None:
         return None
-    if side is Side.BUY:
-        return Cage(hi=round_price(base * Decimal("1.02")))
-    return Cage(lo=round_price(base * Decimal("0.98")))
+    return Cage(lo=band.cage_lo, hi=band.cage_hi)
 
 
 def check_price(
@@ -109,27 +123,23 @@ def check_price(
     last_price: Decimal | None = None,
     prev_close: Decimal | None = None,
 ) -> list[str]:
-    """涨跌停校验 + 价格笼子，返回违规 gap 列表（空 = 合法）。
+    """涨跌停校验 + 价格笼子（薄适配器，判定在 `price_band.check_price`）。
 
     `limit_up` / `limit_down` 为 `None` 表示当日无涨跌幅（上市初期），
     此时跳过涨跌停校验；价格笼子（科创创业）照旧生效。
     """
-    gaps: list[str] = []
-    if (
-        limit_up is not None
-        and limit_down is not None
-        and (price < limit_down or price > limit_up)
-    ):
-        gaps.append("risk.price_out_of_cage")
-    cage = price_cage(
-        code, side=side, book=book, last_price=last_price, prev_close=prev_close
+    return check_price_band(
+        code,
+        side,
+        price,
+        _BandQuote(
+            price=last_price,
+            prev_close=prev_close,
+            limit_up=limit_up,
+            limit_down=limit_down,
+        ),
+        book,
     )
-    if cage is not None:
-        if cage.hi is not None and price > cage.hi:
-            gaps.append("risk.price_out_of_cage")
-        if cage.lo is not None and price < cage.lo:
-            gaps.append("risk.price_out_of_cage")
-    return gaps
 
 
 def fee_delta(side: Side, prior_amount: Decimal, added_amount: Decimal) -> Fee:
