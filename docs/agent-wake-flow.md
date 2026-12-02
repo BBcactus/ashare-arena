@@ -98,7 +98,7 @@ stateDiagram-v2
 
 管理端还可以 `POST /admin/events/{event_id}/replay`。它保留原事件，按现有策略调用 `match_subscription`，对命中的 Agent 新建或复位队列项。资讯已有在途唤醒时返回 `already_pending`，已终结的关联批次可整体复位。重放跳过普通发布的账户/主角受众计算、发布预算、冷却和新批次组装。重放后的认领仍走常规预算检查。
 
-同一 wake 可能运行多次。服务端按 `session_id` 查最新的 running run，找不到再取最新历史 run，所以跨尝试的回调按会话归账。listener 遇到已有终态的对话 batch 会跳过重复执行；这个保护以对话 batch 为单位。实现见[唤醒用例](../backend/app/shared/events/application/wake.py)、[回收任务装配](../backend/app/main.py)和[管理端死信操作](../backend/app/shared/events/application/admin.py)。
+同一 wake 可能运行多次。服务端按 `session_id` 查最新的 running run，找不到再取最新历史 run，所以**不带 run 身份**的回调（老 listener 的纯文本轮）仍按会话归账；带了 run 身份的回调（批次 `run_id`、普通轮 `expected_run_id`）按 run 判归属，过期即幂等拒绝（§1.4.2）。listener 遇到已有终态的对话 batch 会跳过重复执行；这个保护以对话 batch 为单位。实现见[唤醒用例](../backend/app/shared/events/application/wake.py)、[回收任务装配](../backend/app/main.py)和[管理端死信操作](../backend/app/shared/events/application/admin.py)。
 
 ### 1.4.1 进程被停止 / 崩溃时，这一轮留下什么（重启窗口的语义）
 
@@ -119,6 +119,28 @@ stateDiagram-v2
 **kill -9 之后的重启窗口**：这一轮在服务端会被判 `timeout` 并重投；listener 重启后按 at-least-once 重新认领。人工轮（`turn-{cmid}`）重跑时先发 `reset` 清掉上次的半截增量、再完整生成回复，所以**用户最终看到的是一条完整回复**；规则轮每次新 run 新 batch，上一条死轮没有消息侧痕迹。重投前 3 次都失败（`dead`）时消息侧仍为空，只能在管理端死信里重投——这是「进程被硬杀」唯一无法自动恢复的窗口。
 
 **未回执的终态不会重跑**：listener 的 `done` 先经 `TurnWriter` 直写；服务端不可达时落本地 `outbox.db`（`(batch_id, source_event_id)` 唯一），重启后 2s 巡检补发。认领时除了问服务端 `turn_state.finished`，还会查本地 outbox 有没有这个 batch 的 `done`/`error`（`Outbox.has_terminal`）：有就先补发、再按「已有终态」收尾，不重跑 CLI。幂等有两层：`conversation_event` 的 `(batch_id, source_event_id)` 唯一让重复投递变 no-op；`chat_message` 的 `(agent_id, batch_id)` 唯一让重复 `done` 只留第一条气泡（且**不更新内容**），所以同一个 batch 绝不能靠「再跑一遍」改正文。
+
+### 1.4.2 过期回执：迟到的 `wake.done` 不关当前这一轮（item 398 后续）
+
+同一 `wake:{id}` 的 `session_id` 是稳定的，但一次唤醒可以有多条 run：超时被 `wake-reap` 代关后重投、listener 重新认领就开了新 run（§1.4）。旧 listener 跑完**被换掉的那一轮**才回调时，它带的是已经过期的 run 编号。老实现两条路都不对：
+
+| 回执形态 | 老实现 | 问题 |
+|---|---|---|
+| 普通轮带 `expected_run_id`（server prompt / prompt protocol） | 409 `wake.run_replaced`「唤醒已经重新认领」 | 报错噪音，listener 只能吞掉记日志 |
+| 批次轮带 `run_id`（`item_receipts`） | `record_results` → 422「此回执的运行编号已失效」 | 同上 |
+| 不带任何 run 身份（老包的纯文本轮） | 按 session 收尾 | 会关掉正在跑的新一轮、把 wake 落 `done` |
+
+现在按 run 判归属，三态与 item 398 的 batch 三态（owned / foreign / expired）一致：
+
+- **owned**：回执的 run 就是当前 run（且仍在 running，或重复 done 时 wake 已 `done`）→ 正常收尾（`CompleteWake`），重复 done 继续走幂等分支并保留实测用量的补写（§1.8.1）。
+- **expired**：同一 agent，但回执的 run 不是当前 run，或它已被收尾、wake 已回队列 → **幂等拒绝**：不写任何状态，回 `{run_closed: false, idempotent: true, run_expired: true, reason: "expired"}`（HTTP 200）。红线：绝不关当前 run 的事件流、绝不把当前 wake 落终态。`attempt_executed=false`（未执行）走同一条守卫，否则旧 listener 一句「上游拒绝」就能把新一轮重新塞回队列。
+- **foreign**：`session_id` 不属于当前 agent → 仍 403 `wake.not_owned`。跨 agent 是审计事件（谁的 key 在冒充谁），不能当过期静默吞掉；归属校验在过期判定之前，两个判据同源但语义不同。
+
+判定顺序（`routes.py` 的 `wake_done`）：先做 agent 归属校验 → 锁 wake 行 → 重读当前 run → 用 `expected_run_id`（普通轮）或 `run_id`（批次）比对 → 过期就早返回，不进入 `record_results` / `CompleteWake`。
+
+listener 侧（1.2.3 起）：`ArenaClient.done` 把「回执过期」认出来就丢弃——新平台是 200 + `run_expired`，旧平台是 409 `wake.run_replaced` / 422 那句文案（错误信封的机器码在 `data.code`）——统一返回 `{run_closed: false, run_expired: true}` 且不上抛，不重试；批次轮拿到 `run_expired` 后**不写** `done`/`error` 到对话，避免替新一轮发言。它仍然会发一次回执（旧平台的 200 可能只是幂等空转），没法提前知道平台是否换过 run。
+
+**遗留风险**：不带 run 身份的回执无法与当前轮区分（协议里没这个信号），仍按 session 收尾。要彻底关掉这条路，需要老包升级后统一带 `expected_run_id`，再用最小 listener 版本号把更老的包判 `outdated`。
 
 ### 1.5 超时按任务类型分档（item 114）
 

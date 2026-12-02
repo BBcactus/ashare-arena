@@ -22,6 +22,8 @@ from app.shared.events.application.wake import (
     CompleteWake,
     FailWake,
     ReapTimeouts,
+    RequeueUnexecutedWake,
+    expired_receipt_fact,
     session_of,
 )
 from app.shared.events.domain.budget import billed
@@ -773,3 +775,65 @@ async def test_redelivery_closes_current_run_and_ends_the_loop() -> None:
     )
     assert again["idempotent"] is True
     assert await ClaimWakes(store).execute(now=later + timedelta(hours=1)) == []
+
+
+async def test_expired_done_receipt_never_closes_the_current_run() -> None:
+    """过期回执（旧 listener 跑完上一轮才回调）按 run_id 幂等拒绝（item 398 后续）。
+
+    红线：同一 `wake:{id}` 被超时代关并重新认领后，迟到的 `wake.done` 不能关掉
+    正在跑的新 run，也不能把唤醒落成 done——否则新一轮的事件流被静默掐断。
+    """
+    store = FakeStore()
+    wake = await _queued(store)
+    (_, first) = (await ClaimWakes(store).execute(now=NOW))[0]
+    reaped_at = NOW + timedelta(seconds=RUN_HARD_CAP_SECONDS + 1)
+    await ReapTimeouts(store).execute(now=reaped_at)
+    later = reaped_at + timedelta(seconds=RETRY_BACKOFF_SECONDS[0])
+    (_, second) = (await ClaimWakes(store).execute(now=later))[0]
+
+    fact = await CompleteWake(store).execute(
+        session_id=session_of(wake),
+        outcome="acted",
+        token_used=12_000,
+        expected_run_id=first.id,
+        now=later,
+    )
+    assert fact == expired_receipt_fact()
+    assert store.runs[second.id].state == RunState.RUNNING.value, "当前 run 不许被关"
+    assert store.wakes[0].status == WakeStatus.RUNNING.value, "唤醒不许落 done"
+
+    # 当前这一轮自己收尾仍然正常
+    done = await CompleteWake(store).execute(
+        session_id=session_of(wake),
+        outcome="acted",
+        expected_run_id=second.id,
+        now=later,
+    )
+    assert done["run_closed"] is True and done["idempotent"] is False
+    assert store.runs[second.id].state == RunState.OK.value
+    assert store.runs[first.id].state == RunState.TIMEOUT.value  # 历史行不动
+    assert store.wakes[0].status == WakeStatus.DONE.value
+
+
+async def test_expired_unexecuted_receipt_cannot_requeue_the_new_round() -> None:
+    """同一条红线管 `attempt_executed=False`：旧 listener 一句「上游拒绝」不能把
+    新一轮重新塞回队列（那会让新 run 白烧一次尝试额度）。"""
+    store = FakeStore()
+    wake = await _queued(store)
+    (_, first) = (await ClaimWakes(store).execute(now=NOW))[0]
+    reaped_at = NOW + timedelta(seconds=RUN_HARD_CAP_SECONDS + 1)
+    await ReapTimeouts(store).execute(now=reaped_at)
+    later = reaped_at + timedelta(seconds=RETRY_BACKOFF_SECONDS[0])
+    (_, second) = (await ClaimWakes(store).execute(now=later))[0]
+    attempts = store.wakes[0].attempts
+
+    fact = await RequeueUnexecutedWake(store).execute(
+        session_id=session_of(wake),
+        reason="上游拒绝：认证失败；本轮未执行",
+        expected_run_id=first.id,
+        now=later,
+    )
+    assert fact == expired_receipt_fact()
+    assert store.runs[second.id].state == RunState.RUNNING.value
+    assert store.wakes[0].status == WakeStatus.RUNNING.value
+    assert store.wakes[0].attempts == attempts

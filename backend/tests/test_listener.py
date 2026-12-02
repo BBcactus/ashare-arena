@@ -788,6 +788,20 @@ async def test_batch_turn_only_emits_server_receipt(tmp_path, monkeypatch, serve
     assert [e["payload"]["text"] for _, e in client.batches if e["kind"] == "done"] == [summary]
 
 
+async def test_batch_turn_drops_output_when_receipt_expired(tmp_path, monkeypatch):
+    """回执过期（平台已开了新一轮）：这一轮的产出整段丢弃，不替新一轮发言。"""
+    outcome, client = await _run_acp_turn(
+        tmp_path, monkeypatch,
+        text="这是过期那一轮的正文",
+        wake_args={"outcome": "acted"},
+        batch_fact={"run_closed": False, "run_expired": True, "idempotent": True},
+    )
+    kinds = client.kinds()
+    assert "done" not in kinds and "error" not in kinds
+    assert "delta" not in kinds
+    assert outcome.outcome == "partial"
+
+
 @pytest.mark.parametrize(
     ("result_kwargs", "streamed", "expected"),
     [
@@ -2161,6 +2175,92 @@ async def test_cli_session_reads_fact_envelope() -> None:
 
     client._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     assert await client.cli_session("claude") == "sid-1"
+    await client.aclose()
+
+
+def test_expired_done_response_classification() -> None:
+    """只有「这轮回执过期」算可丢弃；别的错误照旧上抛，别把真问题一起吞了。"""
+    import httpx
+
+    from app.agent.listener.client import _expired_done_response
+
+    assert _expired_done_response(
+        httpx.Response(
+            409,
+            json={
+                "code": 409,
+                "message": "唤醒已经重新认领",
+                "data": {"code": "wake.run_replaced", "message": "唤醒已经重新认领"},
+            },
+        )
+    ), "旧平台的 run_replaced 409"
+    assert _expired_done_response(
+        httpx.Response(
+            422,
+            json={
+                "code": 422,
+                "message": "此回执的运行编号已失效",
+                "data": {"code": "invalid_argument", "message": "此回执的运行编号已失效"},
+            },
+        )
+    ), "旧平台的批次回执 422（只带文案）"
+    assert not _expired_done_response(
+        httpx.Response(
+            422,
+            json={"code": 422, "message": "回执含重复或不属于本批的事件编号", "data": None},
+        )
+    )
+    assert not _expired_done_response(
+        httpx.Response(
+            403, json={"code": 403, "message": "这个唤醒会话不属于当前 agent", "data": None}
+        )
+    ), "跨 agent 是 403 审计事件，不能当过期吞掉"
+    assert not _expired_done_response(httpx.Response(500, text="boom"))
+
+
+async def test_done_treats_replaced_run_as_dropped_receipt() -> None:
+    """旧平台 409 / 新平台 200+run_expired 都归一成「已丢弃」，不抛给 daemon 刷屏。"""
+    import json
+
+    import httpx
+
+    from app.agent.listener.client import ArenaClient
+
+    dropped = {"run_closed": False, "run_expired": True, "idempotent": True}
+    replies = [
+        httpx.Response(
+            409,
+            json={
+                "code": 409,
+                "message": "唤醒已经重新认领",
+                "data": {"code": "wake.run_replaced", "message": "唤醒已经重新认领"},
+            },
+        ),
+        httpx.Response(
+            200,
+            json={"code": 0, "message": "ok", "data": dict(dropped)},
+        ),
+        httpx.Response(
+            422,
+            json={"code": 422, "message": "回执含重复或不属于本批的事件编号", "data": None},
+        ),
+    ]
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return replies[len(bodies) - 1]
+
+    client = ArenaClient("http://arena.test")
+    client._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    assert await client.done(
+        session_id="wake:7", outcome="acted", expected_run_id=5
+    ) == dropped
+    assert await client.done(session_id="wake:7", outcome="partial", run_id=5) == dropped
+    with pytest.raises(httpx.HTTPStatusError):
+        await client.done(session_id="wake:7", outcome="acted", run_id=5)
+    assert bodies[0]["expected_run_id"] == 5
+    assert bodies[1]["run_id"] == 5 and bodies[1]["finish_attempt"] is True
     await client.aclose()
 
 

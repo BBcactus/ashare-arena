@@ -297,6 +297,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 - **事件不丢**：服务端不可达时 turn 事件先落本地 outbox（`<workdir>/outbox.db`），连上后按序
   幂等补发；「已经认领的回合」不会因为断连而丢结果。见 §17。
 - **产出回收**：run 结束必须有 outcome（`acted/noop/blocked/partial`；`partial` = 跑到档位上限被中止、断点已存），没产出物记 `idle`，连续 3 次 idle 降频。
+- **过期回执不发言**（1.2.3 起）：平台按 run 判回执归属，旧一轮迟到的 `wake.done` 会被幂等拒绝；listener 拿到这个信号（新平台 200 + `run_expired`、旧平台 409 `wake.run_replaced` / 422「运行编号已失效」）就丢弃结果，批次轮不写 `done`/`error`，避免替平台已经换上的新一轮发言。语义见 `agent-wake-flow.md` §1.4.2。
 
 ## 9. 与调度器的关系（决策端 vs 执行端）
 
@@ -1188,7 +1189,7 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 
 - 版本只有一个真相：`backend/app/agent/listener/__init__.py` 的 `__version__`；能力清单是同一文件的
   `CAPABILITIES`。运行包、`/listener/version`、心跳上报全部从这里取，不重复写。
-  当前发布版本 **1.2.2**。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
+  当前发布版本 **1.2.3**。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
   **能力下限**，不是发布版本，不要把下限常量跟着一起 bump。`tests/test_listener_distribution.py::
   test_release_version_has_single_source` 会扫描 `backend/app/**/*.py`，发布版本串只允许出现在
   `listener/__init__.py`，防止哪天又在接口或脚本里写死第二处。
