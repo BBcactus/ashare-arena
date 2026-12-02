@@ -59,9 +59,10 @@ class Settings(BaseSettings):
     # 合并后的默认行为必须与 P1 逐字节一致，切 `routed` 才启用能力级选源。
     source_routing_mode: Literal["routed", "legacy"] = "legacy"
     # 切到 `routed` 时真正走路由的能力（逗号分隔）；其余能力仍按单源直连。
-    # 默认只放 4 条已充分验证的链路，避免一次全量切流量。
+    # 默认只放已验证的链路，避免一次全量切流量。`index_quote` 的备源腾讯是
+    # partial（仅 6 个指数），换源后覆盖变小但不再是单点。
     source_routed_capabilities: str = (
-        "quote,kline_stock,kline_index,kline_index_all,sector_flow"
+        "quote,index_quote,kline_stock,kline_index,kline_index_all,sector_flow"
     )
     # 探活（P2.2）：只探「目录声明 + DB 启用」的 (源, 能力) 组合
     source_probe_enabled: bool = True

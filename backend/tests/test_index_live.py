@@ -82,6 +82,7 @@ def _quote(
     prev_close: str = "3500",
     as_of: datetime = MONDAY_OPEN,
     change_pct: str | None = "0.014286",
+    source: str = "eastmoney_ulist",
 ) -> IndexQuote:
     return IndexQuote(
         secid=secid,
@@ -95,6 +96,7 @@ def _quote(
         amount=Decimal(1000000),
         as_of=as_of,
         ingested_at=as_of,
+        source=source,
     )
 
 
@@ -292,6 +294,35 @@ async def test_all_fourteen_cn_indices_overlay_live():
     assert {item["trade_date"] for item in items} == {"2026-11-30"}
     assert all(item["final"] is False for item in items)
     assert live.calls == [[d.secid for d in defs]]
+
+
+async def test_tencent_fallback_reports_coverage_scope_for_unsupported_indices():
+    """整组切到腾讯（备源只覆盖 6 个指数）后，其余指数缺报价要写明覆盖范围。"""
+    covered = {"sh", "sz", "cyb", "kc50", "bj50", "hs300"}
+    quotes = [
+        _quote(defn.secid, source="tencent")
+        for defn in index_catalog.index_defs()
+        if defn.key in covered
+    ]
+    usecase = ListIndexes(_scope(_Repo(_all_cn_bars(FRIDAY))), live=_Live(quotes))
+
+    result = await usecase.execute("cn", now=MONDAY_OPEN)
+
+    assert _by_key(result, "sh")["source"] == "live"
+    assert _by_key(result, "hs300")["live_missing"] is None
+    missing = _by_key(result, "sh50")
+    assert missing["source"] == "db"
+    assert "备源腾讯仅覆盖 6 个指数" in missing["live_missing"]
+
+
+async def test_primary_source_missing_quote_keeps_plain_reason():
+    """主源（东财）个别标的没报价时，不能挂上「备源覆盖」的误导文案。"""
+    live = _Live([_quote(index_catalog.get_index("sh").secid)])
+    usecase = ListIndexes(_scope(_Repo(_all_cn_bars(FRIDAY))), live=live)
+
+    result = await usecase.execute("cn", now=MONDAY_OPEN)
+
+    assert _by_key(result, "sh50")["live_missing"] == "实时源无该指数报价"
 
 
 async def test_shenzhen_index_gets_live_through_the_real_batch_parser():

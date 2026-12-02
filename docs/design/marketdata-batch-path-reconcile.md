@@ -64,7 +64,7 @@ code_anchor: [backend/app/marketdata/infrastructure/container.py, backend/app/ma
 
 **结论：需适配收编，且要拆成两半，不能整条照搬。**
 
-- develop 已有能力：`TencentAdapter.get_index_quotes(secids)`（`tencent.py:295-338`）实现 6 个指数（上证/深成/创业板/沪深300/科创50/中证500），不支持的 secid 抛 `SourceNotApplicable`（路由会跳过且不记失败），字段缺就 `None`，不填 0。
+- develop 已有能力：`TencentAdapter.get_index_quotes(secids)`（`tencent.py:295-338`）实现 6 个指数（上证/深成/创业板/沪深300/科创50/北证50，见 `tencent.py` 的 `INDEX_SYMBOLS`），不支持的 secid 抛 `SourceNotApplicable`（路由会跳过且不记失败），字段缺就 `None`，不填 0。
 - 缺的第一步：腾讯的 `SourceSpec` 没声明 `INDEX_QUOTE`（`source_catalog.py:221-275`），所以 `RoutedIndexQuotePort` 的候选只有东财；即使东财挂了也不会切腾讯。`source_router.RouteSelector.order()` 只从 `catalog.source_order(capability)` 取源，代码能力存在但目录没声明就永远选不到。
 - 缺的第二步：`INDEX_QUOTE` 是否在 `SOURCE_ROUTED_CAPABILITIES` 里。代码默认只放行 5 条（`backend/app/core/config.py:63-65`），不含 `index_quote`；未放行的能力在 routed 模式下退化为「目录最高优先级单源」，等价于没路由。
 - **设计冲突**：137 的做法是「东财结果里缺哪个指数，用腾讯补哪个」，属于跨源逐字段拼装；develop 设计稿明确裁决「一次调用只认一个源，不做跨源逐字段拼装；部分等价只能整次调用降级并写 limitations」（`docs/design/marketdata-multisource-architecture.md:66-67`）。`get_indexes.py` 的读路径也遵守这条：`quotes.get(secid) is None` 时写 `live_missing`，不跨源补（`backend/app/marketdata/application/get_indexes.py`）。

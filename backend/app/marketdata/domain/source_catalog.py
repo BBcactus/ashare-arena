@@ -236,6 +236,16 @@ BUILTIN_SOURCES: tuple[SourceSpec, ...] = (
                 probe_tier="critical",
                 probe_method="depth",
             ),
+            # 只覆盖 `INDEX_SYMBOLS` 的 6 个指数（上证/深成/创业板/科创50/北证50/
+            # 沪深300），其余 secid 由 adapter 抛 SourceNotApplicable（路由跳过、
+            # 不冷却）。不支持成交额/昨收，故是 partial 而非 exact。
+            SourceCapabilitySpec(
+                DataCapability.INDEX_QUOTE,
+                ("get_index_quotes", "fetch_index_quotes"),
+                equivalence="partial",
+                limitations=("仅 6 个指数",),
+                probe_method="index_quotes",
+            ),
             SourceCapabilitySpec(
                 DataCapability.KLINE_STOCK,
                 ("get_kline_daily",),

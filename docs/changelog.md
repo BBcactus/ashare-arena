@@ -26,6 +26,25 @@ code_anchor: []
 - 新增单测：`test_calendar_survives_primary_index_kline_outage`（主源 `get_index_kline` 抛 `DataUnavailable`，`LegacyKlineFailover` 切备源后 `get_calendar()` 仍返回交易日集合）；`test_default_wiring_matches_previous_types` / `test_routed_mode_swaps_in_capability_routers` 增加 `container.calendar._kline is container.source_kline_port` 装配断言。
 - 剩余风险：①备源指数覆盖不同（新浪/腾讯仅 6 个指数，但日历只取 `hs300`，不受影响）；②routed 模式的实际切换依赖目录中 `KLINE_INDEX` 的健康状态与 `SOURCE_ROUTED_CAPABILITIES` 放行（`kline_index` 已在默认清单内）；③legacy 模式下备源顺序取决于 `marketdata_fallback_sources` 配置，未配置备源时行为与改造前一致（仍单源）。
 
+### ✅ 已落地：P5.3 指数备源（腾讯声明 INDEX_QUOTE，2026-12-02 报）
+
+- 问题：`INDEX_QUOTE` 在 routed 模式下只有东财一个候选——腾讯已有 `get_index_quotes`（6 个指数）但 `SourceSpec` 没声明该能力，`SOURCE_ROUTED_CAPABILITIES` 也没放行 `index_quote`。东财 push2 一旦不可达，`/market/indexes` 的盘中叠加整段回落日线（`design/marketdata-batch-path-reconcile.md` §3 H1）。
+- 修法（只做「整组切腾讯」，不做跨源补缺，设计稿 D1）：
+  1. `domain/source_catalog.py`：腾讯增声明 `INDEX_QUOTE`，methods `("get_index_quotes","fetch_index_quotes")`、`equivalence="partial"`、`limitations=("仅 6 个指数",)`、`probe_method="index_quotes"`。
+  2. `infrastructure/tencent.py`：补 `fetch_index_quotes`（委托 `get_index_quotes`）。**目录不能只声明 `get_*`**：`IndexQuoteCache` 走的是 batch 方法，`RouteSelector.order()` 按 `hasattr(port, method)` 过滤，腾讯缺这个方法会在选路时被静默跳过。
+  3. `core/config.py`：`SOURCE_ROUTED_CAPABILITIES` 默认串加入 `index_quote`（5 条 → 6 条）。
+  4. `application/get_indexes.py`：`live_missing` 补覆盖范围——整批报价都来自腾讯时返回「实时源无该指数报价（备源腾讯仅覆盖 6 个指数：上证/深成/创业板/科创50/北证50/沪深300）」；主源个别缺报价仍是原文案，不误导成备源问题。
+- 为什么不做「东财缺哪个腾讯补哪个」：一次调用只认一个源；逐字段拼装会破坏 provenance 与源健康语义。若产品坚持，必须在 `GetIndexes` 用例层显式 merge 并标 `partial`，不能塞进 `SourceRouter`。
+- 生效方式：`seed_source_catalog` 启动时把腾讯缺的 `market_source_capability` 行补插（`enabled=true`），本片无迁移。要真正切到腾讯，还需目标环境 `SOURCE_ROUTING_MODE=routed`（默认仍是 `legacy`）且该环境的 `SOURCE_ROUTED_CAPABILITIES` 没有整体覆盖默认值。
+- 验证（真实退出码，本机）：
+  - `ruff check app tests scripts` → `All checks passed!`
+  - `mypy app/marketdata/domain/source_catalog.py app/marketdata/infrastructure/tencent.py app/core/config.py app/marketdata/application/get_indexes.py` → 9 个**存量**错误；HEAD 基线 worktree 同 9 个（`sector_flow_local.py:1082`×2、`board_history.py:330/581`、`get_overseas.py:145`、`get_indexes.py` 4 处），本片 0 新错。
+  - `pytest tests/test_source_catalog.py tests/test_source_catalog_seed.py tests/test_source_router.py tests/test_index_live.py tests/test_index_open_price.py tests/test_marketdata_fallbacks.py tests/test_datasource_registry.py tests/test_adapter_conformance.py tests/test_source_catalog_admin.py -q` → **127 passed**
+  - 全量 `pytest tests -q` → **4506 passed, 2 failed, 8 skipped**（112s）。2 个失败在未改动的 HEAD worktree 用同一共享库原样复现：`test_labels_inventory::test_event_subject_labels_cover_real_database`（库里 `event.subject_type=datasource` 没登记标签）与 `test_query_param_contract::test_ratio_fields_stay_within_unit_range`（`/market/ranking` 的 `change_pct=3.0413` 越界），均为共享真库脏数据，与本片无关。
+  - `python -m scripts.check_source_catalog` → `source catalog ok: 6 sources, 28 endpoints, 25 capabilities`
+  - `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`python -m scripts.check_changelog_monotonic` → OK（358 段，0 缺失）
+- 剩余风险：①切到腾讯后 `/market/indexes` 的实时覆盖从「东财全目录」降到 6 个国内指数，其余国内指数与外盘全部 `live_missing`（前端仍显示日线，不伪造盘中价）；②腾讯快照不提供成交额/昨收/开高低，`equivalence="partial"` 说的就是这件事；③`index_quote` 放行后，腾讯探活失败会与东财一样进冷却，需在 `market_source_health` 观察两源同时不可用的窗口。
+
 ### ✅ 已落地：P4b 等价源接入第二批（三池 / 板块成分 + 板块代码映射表，2026-12-02 报）
 
 - 问题：P4a 把「上游直接给 JSON/文本」的三条能力接了备源，剩下的两个点都是**部分等价、换源可做但要本地补字段**（`design/marketdata-alt-source-feasibility.md` §0 结论）：①三池（涨停/炸板/跌停）只有东财 `push2ex` 一条链路，东财 push2 持续 TLS 断连时当日池子整段采空；②板块成分（`push2 clist fs=b:BKxxxx`）同样不可达，而它是自选/板块页的基础数据。换源的第一笔成本不是解析，是**板块代码体系**：东财 `BKxxxx`、同花顺 `881xxx`/`885xxx`、雪球 `BKxxxx`（同名不同义：东财 `BK0475=银行Ⅱ`、雪球 `BK0475=白酒概念`）、新浪 `new_*` 是四套互不兼容的命名空间。
