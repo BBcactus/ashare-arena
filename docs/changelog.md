@@ -21,7 +21,8 @@ code_anchor: []
 - 为什么不做成「只回 key，让 agent 自己写」：那等于把落盘交给每个接入方各实现一遍，漏一个就回到二次导入；分发脚本是新环境唯一一定会跑的入口。为什么不把 `installer.py` 打进运行包让脚本调用它：运行包刻意不含安装器（`test_zip_is_self_contained` 守着），首次接入的机器上没有本仓库。
 - 测试：`tests/test_listener_installer.py` 5 条（落盘路径与 600、`launch_args` 只传 `--api-key-file`、轮换覆盖旧 key、配对失败不落空文件、缺码报错、CLI 只打印路径不打印明文）；`tests/test_listener_distribution.py` 2 条（两段脚本的 pair 分支必须早于 agent id 解析且换码即写 key；sh 真跑连不上服务端时 exit 2 且不留空 key 文件）；`tests/test_install_docs.py` 1 条（文档不再要求手工传明文，第 1 步在第 2 步之前）。
 - 文档：`docs/agent-listener.md` §13.1（五种用法，加 `pair`）、§13.3（配对即落盘 / 轮换改走配对码）、装 listener 的两平台示例。
-- 验证（真实退出码）：`ruff check app tests` → All checks passed；`pytest tests -q -rs` → 见下条（本次未引入新失败，存量 mypy 债务未变，新增代码 mypy 0 error）。
+- 验证（真实退出码，rebase 到 `origin/develop`@`4c2704f9` 之后）：`cd backend && python -m pytest tests -q` → **4334 passed, 7 skipped, 2 failed**（两个失败都在共享开发库的数据断言上、与本次改动无关：`test_pagination_envelope.py::test_lhb_seats_and_profiles_return_all` 硬编码 184 而库里 `lhb_seat_stats` 是 item 390 导出的 183；`test_query_param_contract.py::test_ratio_fields_stay_within_unit_range` 撞到 `market/ranking[0].change_pct = 2.8504` 这条脏数据）；改动面 `pytest tests/test_listener_installer.py tests/test_listener_distribution.py tests/test_install_docs.py tests/test_skill_package.py tests/test_listener.py -q` → **216 passed, 1 skipped**；`ruff check app tests` → All checks passed；`python scripts/check_docs.py` → 0 error(s) 0 warning(s)；`python -m scripts.check_changelog_monotonic` → [OK]（350 → 351 段）。mypy 全项目存量债务未变，本次新增代码 0 error。
+- 环境备注：本 worktree 原本没有 `backend/.env`，DB 依赖用例全报 `password authentication failed for user "postgres"`（17 failed / 18 errors）；从主 checkout 拷一份 `.env`（gitignore 内、不入库）后只剩上面两个数据断言失败。
 - 剩余：不改 `POST /api/v1/pairing/exchange` 的响应形状（仍是 `{code,message,data}`）；不做向后兼容——`-ApiKey` 仍可用但不再出现在 install.md 主链路。
 
 
