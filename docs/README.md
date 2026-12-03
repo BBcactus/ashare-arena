@@ -100,6 +100,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [wake-quote-stream](design/wake-quote-stream.md) | 唤醒行情流与轨迹（draft 调研）：复用 events SSE 推 `event: quote` / 3 秒 × 敞口子集 + 30 秒 × 关注面全量 / listener ring buffer 与 `quote/` 目录 / 与 A 快照的「快照 vs 胶片」划界 / 推送≠唤醒 |
 | [event-catalog-audit](design/event-catalog-audit.md) | 事件目录审计（draft 调研）：58 事件查死事件（9 个无 producer）/ 4 个 append 无派发 / 合并候选 / P0 收紧到 7 个 / 11 处契约面 / 6 片落地 |
 | [agent-room-event-hub](design/agent-room-event-hub.md) | 跨用户 agent 群聊 + 统一事件中心（draft 定稿）：Phase 1 单用户多 agent 群聊（noop 两级过滤 / 三层 prompt / origin 工具裁剪 / 五态事件中心 / IM 前端 / 存储分层）/ Phase 2 跨用户 room 演进 / 现状 8 个断点 / S0–S8 与 P1–P4 分片 |
+| [event-hub-layered-closed-loop](design/event-hub-layered-closed-loop.md) | 事件中心分层与联动闭环展示（draft）：存储六表与「谁投给谁」可查性逐段判断 / 五态回执现状缺哪几态 / 两层划分（L1 总事件中心 · L2 agent 事件中心，第三层不做）/ 事件详情投递矩阵 / 不直观六根因 / P0 聚合不改表 → P1 event_delivery |
 | [market-indexes](design/market-indexes.md) | 行情页全量指数（draft 盘点）：现有 6+10 日线 / 参考图品类缺口与东财 secid / 分时可行性 / `/indexes`·日线·分时三接口 / 不新增数据源边界 |
 | [concept-sectors](design/concept-sectors.md) | 概念板块与游资标签（draft 调研）：个股详情/候选池只吃行业 / `sector_member` 概念全覆盖 / 唤醒板块被动态板块占满 / 龙虎榜席位无 grade·tags / S1–S5 分片 |
 | [marketdata-source-topology-survey](design/marketdata-source-topology-survey.md) | 行情源拓扑调研（draft）：28 端点中 22 个东财 / 只有 4 条链路有备源 / 三处源定义漂移 / 自动漂移不能全覆盖的 9 个数据点 |
