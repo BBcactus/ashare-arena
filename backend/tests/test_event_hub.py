@@ -127,12 +127,16 @@ class FakeStore(RecordingSubscriptionSkips):
         types: Sequence[str] | None = None,
         origin: str | None = None,
         since: datetime | None = None,
+        room_id: int | None = None,
     ) -> int:
         rows = self.events
         if types:
             rows = [e for e in rows if e.type in types]
         if origin:
             rows = [e for e in rows if e.origin == origin]
+        # 群聊社交配额按房间计数（`payload.room_id` 在 SQL 里是 text 比较）
+        if room_id is not None:
+            rows = [e for e in rows if e.payload.get("room_id") == room_id]
         if since:
             rows = [e for e in rows if e.created_at >= since]
         return len(rows)

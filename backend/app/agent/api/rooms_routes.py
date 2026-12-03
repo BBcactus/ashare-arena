@@ -41,6 +41,7 @@ from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.application.publish import PublishEvent
+from app.shared.events.infrastructure.directory import SqlAgentDirectory
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
@@ -447,20 +448,33 @@ async def recall_room_message(room_id: int, message_id: int, user: UserDep):
 
 @router.post("/agent/rooms/{room_id}/messages")
 async def append_room_agent_reply(room_id: int, body: RoomReplyBody, identity: AgentIdentityDep):
-    """agent 回灌房间（listener 一轮结束时调用；必须是自己所在的房间）。"""
+    """agent 回灌房间（listener 一轮结束时调用；必须是自己所在的房间）。
+
+    写完消息还要按正文产事件（`docs/design/agent-room-event-hub.md` §3.5）：@ 了房内
+    其他成员 → `room.mention` 定向叫醒他们；没 @ → `room.message` 只落库。
+    """
     async with session_scope() as session:
         repo = SqlRoomRepository(session)
         room = await repo.get_room(room_id=room_id)
         if room is None or identity.agent.id not in room.agent_ids:
             raise NotFound("房间不存在", code="room.not_found")
-        fact = await AppendRoomAgentReply(repo).execute(
+        fact = await AppendRoomAgentReply(
+            repo,
+            PublishEvent(SqlEventStore(session)),
+            SqlAgentDirectory(session),
+        ).execute(
             room_id=room_id,
             agent_id=identity.agent.id,
             content=body.content,
             batch_id=body.batch_id,
         )
         await session.commit()
-    return ok(fact=fact, evidence="chat_room_message(agent) 已落库")
+    evidence = "chat_room_message(agent) 已落库"
+    if fact.get("mentions"):
+        evidence += f"；room.mention 已投 {len(fact.get('mention_delivered') or [])} 人"
+    elif fact.get("deduped") is not True:
+        evidence += "；无 @，room.message 只落库不唤醒"
+    return ok(fact=fact, evidence=evidence)
 
 
 @router.post("/agent/rooms/{room_id}/noop")

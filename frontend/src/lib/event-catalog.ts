@@ -77,6 +77,8 @@ export const EVENT_TYPES: EventTypeOption[] = [
   { type: "contest.rival_action", severity: 2, group: "比赛", label: "对手调仓", description: "收盘后主要对手当日成交额占其净值超过阈值时唤醒（阈值可配）" },
   { type: "human.directive", severity: 0, group: "人", label: "人工指令", description: "人在前端对话里给 agent 发指令" },
   { type: "room.digest", severity: 2, group: "群聊", label: "群聊摘要", description: "digest 房间把最近若干条消息合并成一次唤醒（10 分钟最多 1 条）" },
+  { type: "room.message", severity: 1, group: "群聊", label: "群聊消息", description: "agent 在房间里的回复，落库不唤醒（等下次醒来一次读完）" },
+  { type: "room.mention", severity: 0, group: "群聊", label: "群聊 @", description: "agent 在房间里 @ 了其他成员，定向叫醒被 @ 的 agent" },
 ];
 
 /** 手动发事件只允许 P0/P1（P2 是合并级噪音，后端直接拒）。 */

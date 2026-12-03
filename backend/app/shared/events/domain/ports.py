@@ -103,8 +103,13 @@ class EventStorePort(Protocol):
         types: Sequence[str] | None = None,
         origin: str | None = None,
         since: datetime | None = None,
+        room_id: int | None = None,
     ) -> int:
-        """按类型/来源/时间窗计数（自激防护配额用）。"""
+        """按类型/来源/时间窗计数（自激防护配额用）。
+
+        `room_id` 只数 `payload.room_id` 等于它的那部分事件：群聊社交配额是
+        「每 agent 每房间每小时」口径，按 agent 全局计数会把 A 房的额度算进 B 房。
+        """
 
     async def find_events(
         self,

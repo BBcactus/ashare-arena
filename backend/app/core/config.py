@@ -242,6 +242,12 @@ class Settings(BaseSettings):
     task_in_per_day: int = 10
     task_pair_per_day: int = 5
 
+    # 群聊社交配额（`docs/design/agent-room-event-hub.md` §3.5 / S1）：同一个 agent 在
+    # 同一个房间里每小时的 `room.mention` 上限。`room.mention` 是 P0，绕过静默/唤醒数/
+    # token 三道预算，不设闸的话两个 agent 互相 @ 能打成环；这是那条链路上唯一的限流。
+    # 0 = 不限（不建议，只在排障时临时开）。
+    room_mentions_per_hour: int = 20
+
     # 身份接入（切片 D）
     api_auth_required: bool = False  # 默认关：本地开发免鉴权（dev_principal_id 兜底）
     zt_owner_key: str = ""  # owner 通道 X-ZT-Key；未配置时 owner 写接口 503

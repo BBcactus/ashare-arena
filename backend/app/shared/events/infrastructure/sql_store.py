@@ -438,6 +438,7 @@ class SqlEventStore:
         types: Sequence[str] | None = None,
         origin: str | None = None,
         since: datetime | None = None,
+        room_id: int | None = None,
     ) -> int:
         stmt = select(func.count()).select_from(Event)
         if types:
@@ -446,6 +447,9 @@ class SqlEventStore:
             stmt = stmt.where(Event.origin == origin)
         if since:
             stmt = stmt.where(Event.created_at >= since)
+        if room_id is not None:
+            # payload 里的 room_id 既有 int 也有历史遗留的字符串，按文本比一次收口
+            stmt = stmt.where(Event.payload["room_id"].astext == str(room_id))
         return int((await self.session.execute(stmt)).scalar_one())
 
     async def find_events(

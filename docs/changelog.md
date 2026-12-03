@@ -11,6 +11,40 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：agent 回复产事件 + 群聊 @ 定向投递（room.message / room.mention）（2026-12-03 报）
+
+- **痛点**：owner 实测「alpha 在群里 @beta 只落一条文本，beta 的事件流里什么都没有」——
+  `AppendRoomAgentReply` 写完 `chat_room_message` 就结束，agent 这条生产者链路对事件中枢
+  是断的（`docs/design/agent-room-event-hub.md` §2.8 断点 1/2）。
+- **新增两个事件类型**（`catalog.py` 三张表都登记）：`room.mention`（P0，定向）、
+  `room.message`（P1，只落库）。`origin=agent:{发送者}`，`subject_type=room`。
+- **回复产事件**：`AppendRoomAgentReply` 落消息后解析正文里的 `@房内成员`（`@all` 也走这里，
+  但发送者自己剔除）。
+  - `@` 到了 → 每人一条 `room.mention`，payload 带 `target_agent_id/room_id/message_id/
+    from_agent_id/to_agent_ids/content/batch_id`；`batch_id` 解析回来就是「(房间, 被 @ 者)」，
+    对方回帖直接落同一房间。
+  - 没 `@` → 一条 `room.message`，发布时 `wake_agents=False`：只落库，不广播叫醒全房
+    （全广播的成本论证见设计文档 §6 开放问题 1）。
+  - listener 的兜底重投（同 `batch_id` 第二次回灌）命中 dedupe 后**不重复产事件**。
+- **主动 @ 通道**：`event_create` 增加 `room_id` + `content`，走新的 `CreateRoomMention`
+  （`POST /api/v1/events/self-trigger` 同一个端点分派），在房间里留下那条消息并定向投递；
+  这条通道不占 `agent.self_trigger` 每天 3 条的自激额度，改按社交配额。
+- **自激防护**：`is_reflow`（同 agent 60 秒回灌）不动；新增 `settings.room_mentions_per_hour`
+  （默认 20，0 = 不限）按「每 agent 每房间每小时」计数，为此 `EventStorePort.count_events`
+  增加 `room_id` 过滤（`payload.room_id` 文本比较）。回复路径撞配额**只落库不投递**
+  （回执里 `mention_skipped`），主动 `event_create` 撞配额回 429
+  `room.mention_quota_exceeded`（先查配额再落库，不留半截消息）。
+- **装配**：`rooms_routes.append_room_agent_reply` 与 `turns.AppendTurnEvents` 都注入
+  `PublishEvent(SqlEventStore)` + `SqlAgentDirectory`（`@名字` 解析用 `AgentDirectoryPort`
+  的只读批量投影，不 import identity ORM）；`AppendRoomAgentReply` 的 `events`/`directory`
+  是可选参数，不传时行为与改动前逐字一致（老调用点与单测不用改）。
+- **验证**：`tests/test_room_mention.py` 13 例——含真 `PublishEvent` + 订阅的定向投递
+  （只唤醒被 @ 的 beta，发送者被 `targeted_away` 挡掉）、配额撞满、滑窗过期、按房间隔离、
+  dedupe 不双投；`pytest` 全绿，`ruff` 干净，`check_docs.py` 0 error。
+- **未做（下一片）**：`event_delivery` 五态回执、noop 通道（S2）、`room_system_prompt` /
+  独立 session（S4）、前端改动；存量 agent 的 `wake_policy` 不会自动补订新 P0
+  `room.mention`（本片不带迁移），需 owner 补订阅或后续统一回填。
+
 ### ✅ 已落地：第 4 轮修复（尝试账本取时 / 快照事务守卫 / margin 单位缺口 / next_run 对齐 / edge 配置语义）（2026-12-03 报）
 
 - **周更尝试账本按同一次尝试去重（P2-1）**：`tick` 的内存账本记 `moment`、`_record_start`

@@ -100,6 +100,14 @@ EVENT_SEVERITY: dict[str, int] = {
     # room（群聊 / item 111 S4a）：digest 房间的免 @ 摘要。P2 而不是 P0——它批量、
     # 可丢、可合并，不该抢 P0 的唤醒通道；也不豁免任何预算，撞闸照样被拦。
     "room.digest": int(Severity.P2),
+    # 群聊文本（`docs/design/agent-room-event-hub.md` §3.5.5 / S1）：agent 回复落库后的
+    # 广播事件，**只发不发唤醒**（发布方显式 `wake_agents=False`）。P1 而不是 P0：房间
+    # 每说一句都叫醒全体成员会把成本放大到不可控（设计 §6.1）。
+    "room.message": int(Severity.P1),
+    # 定向 @（同 §3.5.5 / S1）：只投被 @ 的房内 agent。P0 是按设计定的「硬触发」——
+    # 必须立刻叫醒，不吃静默/唤醒数/token 三道预算；这也意味着唯一的闸是社交配额
+    # （`settings.room_mentions_per_hour`），没有它两个 agent 互 @ 就能自激成环。
+    "room.mention": int(Severity.P0),
     # 内部：agent 自建触发事件的兜底 type（按 security.md 限制每天 3 条）
     "agent.self_trigger": int(Severity.P2),
     # 任务板（item 111 / S5）：定向派发只投目标 agent；回执投回发起方但不默认订阅。
@@ -236,6 +244,12 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "room.digest": EventLabel(
         "群聊摘要", "digest 房间把最近若干条消息合并成一次唤醒（10 分钟最多 1 条）"
     ),
+    "room.message": EventLabel(
+        "群聊消息", "agent 在房间里的回复，落库不唤醒（等下次醒来一次读完）"
+    ),
+    "room.mention": EventLabel(
+        "群聊 @", "agent 在房间里 @ 了其他成员，定向叫醒被 @ 的 agent"
+    ),
     # 成本（item 111）
     "budget.exceeded": EventLabel(
         "成本超限", "agent 或群聊当日 token 用量撞上硬闸，后续唤醒被拒"
@@ -322,6 +336,10 @@ EVENT_ORIGINS: dict[str, str] = {
     "human.directive": "human",
     # room（群聊）——人发消息触发 digest 摘要
     "room.digest": "human",
+    # room 的 message / mention 由 agent 的回帖产生（`AppendRoomAgentReply` 与
+    # `event_create(room_id=…)`），所以生产者记 agent；人这边仍是 `human.directive`。
+    "room.message": "agent",
+    "room.mention": "agent",
     # budget（成本闸）——平台成本闸
     "budget.exceeded": "system",
 }

@@ -1992,19 +1992,31 @@ async def wake_done(
     description="自建触发事件（给别的 agent/平台看，不是给自己排程；防自激每天最多 3 条）。"
     "参数：subject_type 见事件目录（如 stock/contest）；subject_id 标的；payload 自定义；"
     "reason 为什么发。给自己排时间用 wake_schedule。"
-    "返回：fact.event_id/type。失败：超配额 429，等明天或改用 note_add。"
+    "**在群里叫别人**：给 room_id + content，正文里 @ 房内成员名（如 '@beta 看下银行'），"
+    "被 @ 的人会被定向叫醒；这条通道不占每天 3 条自激额度，改按每房间每小时社交配额"
+    "（默认 20 条，超了 429）。此时 subject_type/subject_id 忽略。"
+    "返回：fact.event_id/type；社交通道返回 fact.message/targets/delivered/skipped。"
+    "失败：超配额 429；没 @ 到房内成员 422。"
 )
 async def event_create(
     subject_type: Annotated[str, Field(description="事件主体类型，见 event-catalog")],
     subject_id: Annotated[str, Field(description="主体 id，如股票代码")],
     payload: Annotated[dict | None, Field(description="事件内容")] = None,
     reason: Annotated[str, Field(description="为什么发这条")] = "",
+    room_id: Annotated[
+        int | None, Field(description="群聊房间 id：填了就改走 @ 别人的社交通道")
+    ] = None,
+    content: Annotated[
+        str, Field(description="社交通道正文（@ 房内成员名），room_id 为空时忽略")
+    ] = "",
 ) -> dict[str, Any]:
     body = {
         "subject_type": subject_type,
         "subject_id": subject_id,
         "payload": payload or {},
         "reason": reason,
+        "room_id": room_id,
+        "content": content,
     }
     try:
         return await _request("POST", "/api/v1/events/self-trigger", json=body)

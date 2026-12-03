@@ -34,9 +34,11 @@ from app.agent.domain.models import (
     room_message_recallable,
 )
 from app.agent.domain.ports import RoomRepositoryPort
+from app.core.config import settings
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
-from app.shared.kernel.errors import DomainError, InvalidArgument, NotFound
+from app.shared.events.domain.ports import AgentDirectoryPort
+from app.shared.kernel.errors import DomainError, InvalidArgument, NotFound, RateLimited
 from app.shared.kernel.time import to_beijing_iso
 from app.shared.kernel.uuid_values import optional_uuid
 
@@ -70,6 +72,112 @@ DIGEST_SUMMARY_MESSAGES = 5
 DIGEST_SUMMARY_CHARS = 40
 #: 一次投递最多认多少个摘要接收方（每个房间最多 8 个成员，这里只是防御上限）
 MAX_DIGEST_TARGETS = MAX_ROOM_MEMBERS
+
+#: agent 回帖产生的事件（注册在 `catalog.py`）：没 @ 人 → `room.message`（只落库），
+#: @ 了房内其他成员 → 逐人 `room.mention`（P0 定向唤醒）。
+ROOM_MESSAGE_TYPE = "room.message"
+ROOM_MENTION_TYPE = "room.mention"
+#: 社交配额窗口：每 agent 每房间每小时的 `room.mention` 条数（配置见
+#: `settings.room_mentions_per_hour`，这里是文档口径的唯一出处）
+ROOM_MENTION_WINDOW_HOURS = 1
+
+
+async def room_mentions_used(
+    events: PublishEvent, *, room_id: int, agent_id: UUID, now: datetime
+) -> int:
+    """窗口内（最近 1 小时）这个 agent 在这个房间已经发了几条 `room.mention`。
+
+    按代理人和房间双维计数：只按 agent 会串房（A 房的额度吃掉 B 房），只按房间会
+    把同一房间里所有人的额度混成一份。
+    """
+    return await events.store.count_events(
+        types=[ROOM_MENTION_TYPE],
+        origin=f"agent:{agent_id}",
+        since=now - timedelta(hours=ROOM_MENTION_WINDOW_HOURS),
+        room_id=room_id,
+    )
+
+
+def room_mention_limit() -> int:
+    """社交配额上限；`<= 0` 表示不限（排障用，不建议常开）。"""
+    return settings.room_mentions_per_hour
+
+
+async def publish_room_mentions(
+    events: PublishEvent,
+    *,
+    room: ChatRoom,
+    message: RoomMessage,
+    from_agent_id: UUID,
+    targets: list[UUID],
+    content: str,
+    now: datetime,
+    commit: bool = True,
+) -> tuple[list[UUID], list[UUID]]:
+    """逐人投 `room.mention`（P0 定向），返回 `(已投递, 撞配额被跳过)`。
+
+    为什么一人一条而不是一条多目标：`matching.targeted_away` 只认单一
+    `payload.target_agent_id`，多目标事件会被投给整房（等于广播）。`to_agent_ids`
+    仍写全量，读侧一眼能看到这一句 @ 了谁。
+
+    配额是这条链路上**唯一**的限流：`room.mention` 是 P0，静默时段 / 唤醒笔数 /
+    token 三闸都不拦它（见 `publish.py` 的 P0 分支）。撞配额时静默丢弃并回报给调用方，
+    不抛错——回帖本身已经落库，不能因为配额把整轮回复判红。
+    """
+    if not targets:
+        return [], []
+    limit = room_mention_limit()
+    used = await room_mentions_used(
+        events, room_id=room.id, agent_id=from_agent_id, now=now
+    ) if limit > 0 else 0
+    delivered: list[UUID] = []
+    skipped: list[UUID] = []
+    for target in targets:
+        if limit > 0 and used >= limit:
+            skipped.append(target)
+            continue
+        await events.execute(
+            NewEvent(
+                type=ROOM_MENTION_TYPE,
+                subject_type="room",
+                subject_id=str(room.id),
+                payload={
+                    # 定向：只投给被 @ 的这一个 agent
+                    "target_agent_id": target,
+                    "room_id": room.id,
+                    "room_name": room.name,
+                    "message_id": message.id,
+                    "from_agent_id": from_agent_id,
+                    "to_agent_ids": list(targets),
+                    "content": content,
+                    # 被 @ 的人回复时原样带回：turns 据此找回房间，且同一条 @ 的回复
+                    # 只有一个 batch（重投幂等）。解析口径同 `parse_room_batch_id`。
+                    "batch_id": room_batch_id(room.id, target, f"mention{message.id}"),
+                },
+                dedupe_key=f"room-mention:{message.id}:{target}",
+                origin=f"agent:{from_agent_id}",
+            ),
+            now=now,
+            commit=commit,
+        )
+        delivered.append(target)
+        if limit > 0:
+            # 本批里后续每投一条也占额度，不重新查库（同一次调用内刚发的事件
+            # 在部分存储实现里可能还没进计数）
+            used += 1
+    return delivered, skipped
+
+
+async def member_names(
+    directory: AgentDirectoryPort | None, room: ChatRoom
+) -> dict[UUID, str]:
+    """房内成员名（`@名字` 解析用）：拿不到名字就退回 `agent#{id}`，不会误 @ 到人。"""
+    names = {agent_id: f"agent#{agent_id}" for agent_id in room.agent_ids}
+    if directory is None or not room.agent_ids:
+        return names
+    found = await directory.get_many(list(room.agent_ids))
+    names.update({agent_id: info.name for agent_id, info in found.items()})
+    return names
 
 
 def room_batch_id(room_id: int, agent_id: UUID, client_message_id: str) -> str:
@@ -781,10 +889,26 @@ class RecallRoomMessage:
 
 
 class AppendRoomAgentReply:
-    """agent 回灌：listener 跑完一轮后把回复写回房间（同一条流里，用户可见）。"""
+    """agent 回灌：listener 跑完一轮后把回复写回房间（同一条流里，用户可见）。
 
-    def __init__(self, repo: RoomRepositoryPort) -> None:
+    S1（`docs/design/agent-room-event-hub.md` §3.5）：写完消息再产事件——
+    - 正文 **@ 了房内其他成员** → 逐人 `room.mention`（P0 定向），被 @ 的人立刻被唤醒；
+    - 没 @ → 一条 `room.message`（P1），**只落库不唤醒**：房间每说一句都叫醒全体
+      成员的广播成本不可控（设计 §6.1）。
+
+    `events` / `directory` 缺省为 `None`：老调用点（测试、只回灌文本的场景）行为不变，
+    不产事件。幂等命中（同一 batch 重投）不产事件——否则 listener 的重试会双投。
+    """
+
+    def __init__(
+        self,
+        repo: RoomRepositoryPort,
+        events: PublishEvent | None = None,
+        directory: AgentDirectoryPort | None = None,
+    ) -> None:
         self.repo = repo
+        self.events = events
+        self.directory = directory
 
     async def execute(
         self,
@@ -794,6 +918,8 @@ class AppendRoomAgentReply:
         content: str,
         batch_id: str | None = None,
         meta: dict | None = None,
+        now: datetime | None = None,
+        commit: bool = True,
     ) -> dict:
         text = (content or "").strip()
         if not text:
@@ -815,6 +941,13 @@ class AppendRoomAgentReply:
             )
             if existing is not None:
                 return {"message": existing.to_payload(), "deduped": True}
+        # 同一份 @ 目标同时用于落库（消息的 mentions）和投递：解析两次可能不一致，
+        # 而且多查一次目录。不产事件的老路径保持 `mentions=None`（与改动前一致）。
+        targets = (
+            await self._mention_targets(room, text, agent_id=agent_id)
+            if self.events is not None
+            else None
+        )
         message = await self.repo.append_message(
             room_id=room_id,
             sender=RoomSender.AGENT,
@@ -824,11 +957,178 @@ class AppendRoomAgentReply:
             # 超时中断标记（`partial` / `timed_out`）与单聊同源，写进消息 meta 供前端标注
             meta=meta,
             dedupe_key=dedupe_key,
+            mentions=targets,
         )
         await self.repo.touch_room(
             room_id=room_id, message_id=message.id, preview=_preview(text)
         )
-        return {"message": message.to_payload(), "deduped": False}
+        fact: dict = {"message": message.to_payload(), "deduped": False}
+        if self.events is None:
+            return fact
+        fact.update(
+            await self._publish(
+                room=room, message=message, agent_id=agent_id, text=text,
+                targets=targets or [], batch_id=batch_id, now=now or datetime.now(UTC),
+                commit=commit,
+            )
+        )
+        return fact
+
+    async def _mention_targets(
+        self, room: ChatRoom, text: str, *, agent_id: UUID
+    ) -> list[UUID]:
+        """正文里 @ 到的房内**其他**成员（@ 自己不算，避免自己叫醒自己）。"""
+        names = await member_names(self.directory, room)
+        return [
+            target
+            for target in parse_mentions(text, names)
+            if target in room.agent_ids and target != agent_id
+        ]
+
+    async def _publish(
+        self,
+        *,
+        room: ChatRoom,
+        message: RoomMessage,
+        agent_id: UUID,
+        text: str,
+        targets: list[UUID],
+        batch_id: str | None,
+        now: datetime,
+        commit: bool = True,
+    ) -> dict:
+        if targets:
+            delivered, skipped = await publish_room_mentions(
+                self.events,  # type: ignore[arg-type]  # 调用方已判空
+                room=room,
+                message=message,
+                from_agent_id=agent_id,
+                targets=targets,
+                content=text,
+                now=now,
+                commit=commit,
+            )
+            return {
+                "mentions": [str(item) for item in targets],
+                "mention_delivered": [str(item) for item in delivered],
+                "mention_skipped": [str(item) for item in skipped],
+            }
+        # 没 @ 人：只落库。`wake_agents=False` 是硬闸——即使将来有人订了 room.message，
+        # 也不会被这类事件叫醒（房间广播要等设计 §3.5 的 noop / 摘要通道）。
+        await self.events.execute(  # type: ignore[union-attr]  # 调用方已判空
+            NewEvent(
+                type=ROOM_MESSAGE_TYPE,
+                subject_type="room",
+                subject_id=str(room.id),
+                payload={
+                    "room_id": room.id,
+                    "room_name": room.name,
+                    "message_id": message.id,
+                    "from_agent_id": agent_id,
+                    "content": text,
+                    "batch_id": batch_id,
+                },
+                dedupe_key=f"room-message:{message.id}",
+                origin=f"agent:{agent_id}",
+            ),
+            now=now,
+            wake_agents=False,
+            commit=commit,
+        )
+        return {"mentions": [], "mention_delivered": [], "mention_skipped": []}
+
+
+class CreateRoomMention:
+    """agent 主动 @ 房内其他成员（`event_create(room_id=…)` 的社交通道）。
+
+    与人发言同一条链路：先落一条 `chat_room_message(agent)`（被 @ 的人醒来回复时才有
+    可引用的消息、UI 里也看得到这句话），再逐人投 `room.mention`。
+
+    不计 `agent.self_trigger` 的每日 3 条额度——那条额度是「防自激」的通用闸，@ 别人
+    是社交行为，用「每 agent 每房间每小时」的社交配额（`room_mentions_per_hour`）。
+    撞配额抛 429：这是 agent 显式发起的动作，应当立刻看到失败原因，而不是被静默丢弃。
+    """
+
+    def __init__(
+        self,
+        repo: RoomRepositoryPort,
+        events: PublishEvent,
+        directory: AgentDirectoryPort | None = None,
+    ) -> None:
+        self.repo = repo
+        self.events = events
+        self.directory = directory
+
+    async def execute(
+        self,
+        *,
+        room_id: int,
+        agent_id: UUID,
+        content: str,
+        reason: str = "",
+        now: datetime | None = None,
+    ) -> dict:
+        text = (content or "").strip()
+        if not text:
+            raise InvalidArgument("content 不能为空：@ 别人的那句话要带正文")
+        ensure_plain_text(text)
+        if len(text) > MAX_ROOM_CHARS:
+            text = text[:MAX_ROOM_CHARS]
+        moment = now or datetime.now(UTC)
+        room = await self.repo.get_room(room_id=room_id)
+        if room is None or room.archived_at is not None or agent_id not in room.agent_ids:
+            raise NotFound("房间不存在", code="room.not_found")
+        names = await member_names(self.directory, room)
+        targets = [
+            target
+            for target in parse_mentions(text, names)
+            if target in room.agent_ids and target != agent_id
+        ]
+        if not targets:
+            raise InvalidArgument(
+                "@ 的名字要对上房内其他成员（看 room_context 里的 members）",
+                code="room.mention_no_target",
+            )
+        limit = room_mention_limit()
+        used = await room_mentions_used(
+            self.events, room_id=room.id, agent_id=agent_id, now=moment
+        )
+        if limit > 0 and used >= limit:
+            raise RateLimited(
+                f"这个房间每小时最多 @ {limit} 次（社交配额）",
+                code="room.mention_quota_exceeded",
+                detail={"used": used, "limit": limit, "window_hours": ROOM_MENTION_WINDOW_HOURS},
+            )
+        message = await self.repo.append_message(
+            room_id=room.id,
+            sender=RoomSender.AGENT,
+            sender_id=agent_id,
+            content=text,
+            meta={"kind": "room.mention", "reason": reason} if reason else {"kind": "room.mention"},
+            mentions=targets,
+        )
+        await self.repo.touch_room(
+            room_id=room.id, message_id=message.id, preview=_preview(text)
+        )
+        delivered, skipped = await publish_room_mentions(
+            self.events,
+            room=room,
+            message=message,
+            from_agent_id=agent_id,
+            targets=targets,
+            content=text,
+            now=moment,
+        )
+        return {
+            "room_id": room.id,
+            "message": message.to_payload(),
+            "targets": [str(item) for item in targets],
+            "delivered": [str(item) for item in delivered],
+            "skipped": [str(item) for item in skipped],
+            "reason": reason,
+            "used_in_window": used + len(delivered),
+            "limit_per_hour": limit,
+        }
 
 
 class AppendRoomNoop:

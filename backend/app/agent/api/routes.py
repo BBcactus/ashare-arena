@@ -46,6 +46,7 @@ from app.agent.application.outputs import (
 )
 from app.agent.application.prompt_report import ReportPrompt
 from app.agent.application.prompt_snapshot import issue_prompt, record_delivery
+from app.agent.application.rooms import CreateRoomMention
 from app.agent.application.turns import (
     WEB_EGRESS_NOTE,
     AppendTurnEvents,
@@ -102,6 +103,7 @@ from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.infrastructure.access import SESSION_HEADER
+from app.shared.events.infrastructure.directory import SqlAgentDirectory
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
@@ -209,6 +211,11 @@ class SelfTriggerBody(BaseModel):
     subject_id: str = Field(..., min_length=1, max_length=64)
     payload: dict = Field(default_factory=dict)
     reason: str = Field("", max_length=200)
+    #: 填了就改走群聊社交通道（`room.mention`）：正文里 @ 房内其他成员，定向叫醒他们。
+    #: 这条通道不占 self_trigger 的每日 3 条额度（改用每房间每小时的社交配额）。
+    room_id: int | None = Field(None, ge=1)
+    #: 社交通道的正文（要 @ 到人；`room_id` 为空时忽略）
+    content: str = Field("", max_length=4000)
 
 
 class PromptReportBody(BaseModel):
@@ -636,8 +643,47 @@ async def schedule_wake(body: ScheduleWakeBody, identity: AgentIdentityDep):
 
 @router.post("/events/self-trigger")
 async def self_trigger(body: SelfTriggerBody, identity: AgentIdentityDep):
-    """`event.create`：agent 自建触发事件（每天 3 条上限，防自激）。"""
+    """`event.create`：agent 自建触发事件（每天 3 条上限，防自激）。
+
+    带 `room_id` 时改走群聊社交通道：落一条房间消息 + 给正文里 @ 到的房内其他成员逐人
+    投 `room.mention`（P0 定向）。@ 别人是社交而不是自激，所以这条通道**不占**每日 3 条
+    自建额度，改用「每 agent 每房间每小时」的社交配额（`settings.room_mentions_per_hour`）。
+    """
     async with session_scope() as session:
+        if body.room_id is not None:
+            fact = await CreateRoomMention(
+                SqlRoomRepository(session),
+                PublishEvent(SqlEventStore(session)),
+                SqlAgentDirectory(session),
+            ).execute(
+                room_id=body.room_id,
+                agent_id=identity.agent.id,
+                content=body.content,
+                reason=body.reason,
+            )
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="agent",
+                    actor_id=str(identity.agent.id),
+                    action="event.create",
+                    subject_type="room",
+                    subject_id=str(body.room_id),
+                    result="success",
+                    detail={
+                        "event_type": "room.mention",
+                        "message_id": fact["message"]["id"],
+                        "targets": fact["targets"],
+                        "delivered": fact["delivered"],
+                        "skipped": fact["skipped"],
+                    },
+                ),
+            )
+            await session.commit()
+            return ok(
+                fact=fact,
+                evidence="chat_room_message(agent) 已落库 + room.mention 已定向投递（社交配额，不占自激日限）",
+            )
         fact = await CreateSelfTrigger(SqlEventStore(session)).execute(
             agent_id=identity.agent.id,
             subject_type=body.subject_type,
@@ -1631,6 +1677,8 @@ async def append_turn_events(batch_id: str, body: TurnEventsBody, identity: Agen
             SqlConversationRepository(session),
             SqlAgentRepository(session),
             SqlRoomRepository(session),
+            PublishEvent(SqlEventStore(session)),
+            SqlAgentDirectory(session),
         ).execute(
             agent_id=agent_id,
             batch_id=batch_id,

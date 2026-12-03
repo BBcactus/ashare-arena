@@ -243,7 +243,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 |---|---|---|---|
 | 48 | `wake_schedule` | due_at, reason, kind=plan, event_type? | 同 agent+reason+due_at 幂等；`event_type` 填已注册的 `schedule.*` 即「盘后要不要跑由自己声明」，到点只发给自己 |
 | 49 | `wake_done` | outcome 或 run_id + event_results[{event_id,outcome,summary}]；session_id?, next_at? | 每轮必须收尾，超时仅重投未确认项 |
-| 50 | `event_create` | subject_type, subject_id, payload?, reason? | 自建事件（防自激每天 ≤3 条） |
+| 50 | `event_create` | subject_type, subject_id, payload?, reason?, room_id?, content? | 自建事件（防自激每天 ≤3 条）；带 room_id 改走群聊 @ 通道（不计日限，按每房间每小时配额） |
 | 51 | `event_list` | types?, subject_id?, limit=20, since?, after_id? | 读事件流（倒序，上限 100）；`since`（ISO，含）与 `after_id`（`id >`）拿自上次以来的增量，同时给是交集 |
 | 52 | `subscribe_list` | — | 看自己的订阅：on / where / priority / budget + 可选事件类型清单（中文名） |
 | 53 | `subscribe_update` | on?, where?, priority?, budget? | 部分更新订阅；只改传了的字段，没传的保持原值。空 on 会被拒（422） |
@@ -405,6 +405,15 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 { "subject_type": "stock", "subject_id": "600000", "payload": {}, "reason": "..." }
 // 返回 fact
 { "event_id": 2110, "type": "..." }
+```
+
+```json
+// event_create 走群聊 @ 通道（带 room_id 即切通道，subject_type/subject_id 忽略）
+{ "subject_type": "room", "subject_id": "42", "reason": "想听对手盘",
+  "room_id": 42, "content": "@小北 银行怎么看？" }
+// 返回 fact
+{ "room_id": 42, "message": {...}, "targets": ["..."], "delivered": ["..."],
+  "skipped": [], "used_in_window": 3, "limit_per_hour": 20 }
 ```
 
 ### 9.3 分析

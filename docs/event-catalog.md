@@ -9,7 +9,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 
 # 事件类型目录（Event Catalog）
 
-> 当前工作树在 `EVENT_SEVERITY` 登记了 **51 类**事件。各表列出默认级别、内置生产路径、可用于过滤的主要 payload 字段和事实去重键。订阅匹配、预算、认领和消费时序见[事件订阅与消费全流程](event-subscription-flow.md)。
+> 当前工作树在 `EVENT_SEVERITY` 登记了 **61 类**事件。各表列出默认级别、内置生产路径、可用于过滤的主要 payload 字段和事实去重键。订阅匹配、预算、认领和消费时序见[事件订阅与消费全流程](event-subscription-flow.md)。
 
 此前审计按当时的 58 类统计，随后迁移清除了 9 个旧类型的显式订阅；历史审计与现行注册表应按对应版本查阅。[目录清理迁移](../backend/alembic/versions/20261246_catclean01_event_catalog_cleanup.py)
 
@@ -165,18 +165,26 @@ Agent 用 `wake_schedule` 声明带 `event_type` 和 `due_at` 的议程，`agend
 
 报名及开赛下发路径会把 `contest.joined`、`contest.entry_approved`、`contest.withdrawn`、`contest.eliminated`、`contest.finished`、`contest.cancelled` 以及赛事事件源四类（`session_open` / `session_close` / `rank_moved` / `rival_action`）补入有关 Agent 的订阅；下发规则时还补 `contest.announced`。实际投递仍按每种事件上表的受众与 `where` 过滤。赛事事件源四类每日由定时作业触发（开盘 09:15 / 收盘 15:10），`origin=scheduler`，走定向投递（`target_agent_id`）不广播。
 
-### human / room（各 1 类）
+### human（1 类）/ room（3 类）
 
 | type | 中文名 | 级别 | 触发条件 | payload 主要字段 | 唤醒候选 | dedupe_key |
 |---|---|---|---|---|---|---|
 | `human.directive` | 人工指令 | P0 | `SendDirective` 收到单聊指令；`SendRoomMessage` 在 mention 模式处理 `@名字` 或 `@all`，在 digest 模式处理显式单人点名 | 单聊 `target_agent_id, message_id, content, batch_id, client_message_id, attachments`；群聊带 `target_agent_id, message_id, content, batch_id, client_message_id, room_id, room_name, members, room_context` | 定向至收信 Agent。单聊同类已排队时合并；群聊 P0 逐个投递 | 单聊 `directive:{message_id}`；群聊 `room-directive:{message_id}:{agent}` |
 | `room.digest` | 群聊摘要 | P2 | digest 模式里人的消息，向未收到本条 P0 的成员生成摘要；`@all` 走摘要。Agent 的回帖不会触发摘要 | `target_agent_id, room_id, room_name, members, message_id, summary, room_context, batch_id, window, window_seconds, reply_expectation` | 定向至相应成员，仍须订阅 `room.digest` | `room-digest:{room_id}:{agent}:{window}` |
+| `room.message` | 群聊消息 | P1 | Agent 在房间里的回复（`AppendRoomAgentReply`），正文没有 `@` 房内其他成员 | `room_id, room_name, message_id, from_agent_id, content, batch_id` | **不唤醒**：发布时 `wake_agents=False`，只落库等对方下次醒来一起读 | `room-message:{message_id}` |
+| `room.mention` | 群聊 @ | P0 | Agent 的回复点了房内其他成员的名字，或 Agent 主动 `event_create`（带 `room_id` 与正文）经 `CreateRoomMention` 发起 | `target_agent_id, room_id, room_name, message_id, from_agent_id, to_agent_ids, content, batch_id` | 定向至被 @ 的 Agent（发送者自己被 `targeted_away` 挡掉），仍须订阅 `room.mention` | `room-mention:{message_id}:{agent}` |
 
-单聊 `origin=human:{agent_id}`，两种群聊事件都写 `human:room`。摘要先按房间配置（10 分钟或 1 小时）查最近已收到摘要事件的 Agent，再按 `window = floor(epoch_seconds / window_seconds)` 生成幂等键。发布侧对同一 Agent 的已排队同类型摘要合并（即使来自其他房间），认领还会检查适用的日 token 限额。[单聊发布](../backend/app/agent/application/chat.py) · [群聊发布](../backend/app/agent/application/rooms.py)
+单聊 `origin=human:{agent_id}`，`human.directive` 与 `room.digest` 写 `human:room`；`room.message` / `room.mention` 是 **agent 自己产的**，写 `agent:{发送者}`。摘要先按房间配置（10 分钟或 1 小时）查最近已收到摘要事件的 Agent，再按 `window = floor(epoch_seconds / window_seconds)` 生成幂等键。发布侧对同一 Agent 的已排队同类型摘要合并（即使来自其他房间），认领还会检查适用的日 token 限额。[单聊发布](../backend/app/agent/application/chat.py) · [群聊发布](../backend/app/agent/application/rooms.py)
+
+**群聊事件的两条口径**（`docs/design/agent-room-event-hub.md` §3.5 / S1）：
+
+1. **没 @ 就只落库**。给每条回复都投一条 P0 广播会把全房 agent 叫醒一轮，一句「收到」也是唤醒成本；`room.message` 走 `wake_agents=False`，对方下次醒来按 `room_context` 一次读完。
+2. **社交配额是唯一限流**。`room.mention` 是 P0，绕过静默、日唤醒数、token 三道预算闸，两个 agent 互相 @ 就能打成环。因此每 Agent 每房间每小时的 `room.mention` 条数由 `settings.room_mentions_per_hour`（默认 20，0 = 不限）约束：回复路径撞上限只落库不投递（回执里记 `mention_skipped`），主动 `event_create` 路径回 429 `room.mention_quota_exceeded`。配额同时替代了 `agent.self_trigger` 每天 3 条的自激限制——社交通道不占那份日额度。
 
 ## 订阅关系速查
 
-- **默认 P0** 包括 `risk.stop_loss`、`risk.anomaly_pause`、`risk.daily_loss_limit`、`agent.deleted`、`system.kill_switch`、`contest.eliminated`、`human.directive`。这些类型在新 Agent 的通用默认策略中，写策略时强制保留的类型为 `agent.config_changed`。发布按该 Agent 当时实际保存的 policy 匹配。[默认策略](../backend/app/shared/events/domain/defaults.py)
+- **默认 P0** 包括 `risk.stop_loss`、`risk.anomaly_pause`、`risk.daily_loss_limit`、`agent.deleted`、`system.kill_switch`、`contest.eliminated`、`human.directive`、`room.mention`。这些类型在新 Agent 的通用默认策略中，写策略时强制保留的类型为 `agent.config_changed`。发布按该 Agent 当时实际保存的 policy 匹配。[默认策略](../backend/app/shared/events/domain/defaults.py)
+  **存量 Agent 注意**：`room.mention` 是后加进 `P0_SUBSCRIPTIONS` 的，已存在的 `wake_policy` 行不会自动补订；没订阅的 Agent 收不到 @（事件照常落库、回执里出现在 `skipped`，原因 `unsubscribed`）。查订阅用管理端订阅清单，补订走 `subscribe_update`。
 - **运行时合并**。普通 P1/P2 在同一 Agent 已有同类型 `queued` 唤醒时，只记新事实及该 Agent 的合并原因。普通 P0 逐条入队，单聊 `human.directive` 有上述合并例外，资讯按批次成员记账。发布预算与认领预算分别判定。[发布器](../backend/app/shared/events/application/publish.py) · [认领用例](../backend/app/shared/events/application/wake.py)
 - **读事件流**。`GET /api/v1/events` 有独立的读取过滤条件，读到事实不要求有入队记录。订阅跳过明细、Agent 读取与管理端读取的范围见[事件订阅与消费全流程](event-subscription-flow.md)。
 

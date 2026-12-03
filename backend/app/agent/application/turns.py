@@ -36,6 +36,8 @@ from app.agent.domain.ports import (
     RoomRepositoryPort,
 )
 from app.agent.domain.web_gate import is_web_tool_name, normalize_web_tool_name
+from app.shared.events.application.publish import PublishEvent
+from app.shared.events.domain.ports import AgentDirectoryPort
 from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import to_beijing_iso
 from app.shared.security.redact import egress_target
@@ -128,11 +130,16 @@ class AppendTurnEvents:
         conversations: ConversationRepositoryPort,
         chat: AgentRepositoryPort,
         rooms: RoomRepositoryPort | None = None,
+        events: PublishEvent | None = None,
+        directory: AgentDirectoryPort | None = None,
     ) -> None:
         self.conversations = conversations
         self.chat = chat
         # 群聊轮要写回房间；不传时退化为「一律当单聊」（旧调用方 / 单测）
         self.rooms = rooms
+        # 群聊回复要产 `room.mention` / `room.message`（设计 §3.5）；不传时不产事件
+        self.events = events
+        self.directory = directory
 
     async def execute(
         self,
@@ -328,12 +335,17 @@ class AppendTurnEvents:
         room = await self.rooms.get_room(room_id=room_id)
         if room is None or room.archived_at is not None or agent_id not in room.agent_ids:
             return None, None
-        fact = await AppendRoomAgentReply(self.rooms).execute(
+        fact = await AppendRoomAgentReply(
+            self.rooms, self.events, self.directory
+        ).execute(
             room_id=room_id,
             agent_id=agent_id,
             content=text,
             batch_id=batch_id,
             meta=marks,
+            # 本函数跑在「写回一轮事件」的事务里，提交由调用方负责；事件发布跟着
+            # 这份事务走，不能在这里 commit（否则半轮事件提前落库）
+            commit=False,
         )
         return fact["message"], room_id
 
