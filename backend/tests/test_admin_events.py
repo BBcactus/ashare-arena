@@ -16,6 +16,7 @@ from app.shared.events.api.admin_events_routes import admin_list_events
 from app.shared.events.application.admin import (
     DiscardDeadLetter,
     GetAdminEvent,
+    GetAdminEventDelivery,
     ListAdminEvents,
     ListDeadLetters,
     PublishAdminEvent,
@@ -26,10 +27,12 @@ from app.shared.events.domain.admin import delivery_summary
 from app.shared.events.domain.models import (
     EventRecord,
     NewEvent,
+    RunRecord,
     WakeItem,
     WakePolicyRecord,
     WakeStatus,
 )
+from app.shared.events.domain.ports import AgentSummary
 from app.shared.kernel.errors import Conflict, DomainError, InvalidArgument, NotFound
 
 NOW = datetime(2026, 11, 22, 2, 0, tzinfo=UTC)
@@ -106,6 +109,12 @@ class FakeAdminStore:
         self.last_find: dict[str, Any] = {}
         self._event_seq = 0
         self._wake_seq = 0
+        # P0 闭环视图用到的三块边缘数据（真实实现分别来自 subscription_skip /
+        # news_batch_event / run_record / note·plan·agenda）。
+        self.skips: dict[tuple[int, int], str] = {}
+        self.receipts: dict[tuple[int, int], dict[str, Any]] = {}
+        self.runs: list[RunRecord] = []
+        self.outputs: list[dict[str, Any]] = []
 
     # -- 事件
     async def append(self, event: NewEvent) -> tuple[EventRecord, bool]:
@@ -211,6 +220,35 @@ class FakeAdminStore:
 
     async def list_wakes_for_events(self, event_ids: list[int]) -> list[WakeItem]:
         return [wake for wake in self.wakes if wake.event_id in set(event_ids)]
+
+    # -- 闭环视图的边缘数据
+    async def list_skips_for_event(self, event_id: int) -> dict[int, str]:
+        return {
+            agent_id: reason
+            for (agent_id, eid), reason in self.skips.items()
+            if eid == event_id
+        }
+
+    async def receipts_for_event(self, event_id: int) -> dict[int, dict[str, Any]]:
+        return {
+            agent_id: receipt
+            for (agent_id, eid), receipt in self.receipts.items()
+            if eid == event_id
+        }
+
+    async def list_runs_by_session_ids(self, session_ids: list[str]) -> list[RunRecord]:
+        wanted = set(session_ids)
+        return [run for run in self.runs if run.session_id in wanted]
+
+    async def list_agent_outputs(
+        self, agent_ids: list[int], *, since: datetime, until: datetime
+    ) -> list[dict[str, Any]]:
+        wanted = set(agent_ids)
+        return [
+            item
+            for item in self.outputs
+            if item["agent_id"] in wanted and since <= item["at"] <= until
+        ]
 
     async def list_dead_letters(
         self, *, limit: int = 50, offset: int = 0
@@ -340,6 +378,7 @@ async def test_list_events_paginates_and_carries_delivery_summary():
     assert second["items"][0]["delivery"] == {
         "pending": 1,
         "delivered": 1,
+        "skipped": 0,
         "failed": 0,
         "discarded": 0,
         "unknown": 0,
@@ -386,6 +425,7 @@ async def test_get_event_returns_payload_wakes_and_delivery_buckets():
     assert result["delivery"] == {
         "pending": 1,
         "delivered": 1,
+        "skipped": 0,
         "failed": 1,
         "discarded": 0,
         "unknown": 0,
@@ -741,3 +781,155 @@ def _patch_store(monkeypatch: pytest.MonkeyPatch) -> None:
         return store if isinstance(store, FakeAdminStore) else FakeAdminStore()
 
     monkeypatch.setattr(module, "SqlEventStore", fake_store)
+
+
+# ------------------------------------------------------------ P0 闭环视图
+
+class FakeDirectory:
+    """`AgentDirectoryPort` 的内存实现（真实实现查 `agent` + `user_account`）。"""
+
+    def __init__(self, infos: dict[int, AgentSummary] | None = None) -> None:
+        self.infos = infos or {}
+
+    async def get_many(self, agent_ids: list[int]) -> dict[int, AgentSummary]:
+        return {agent_id: self.infos[agent_id] for agent_id in agent_ids if agent_id in self.infos}
+
+
+def _run(
+    run_id: int,
+    *,
+    agent_id: int,
+    wake_id: int,
+    state: str = "ok",
+    outcome: str = "acted",
+    started_at: datetime | None = None,
+    ended_at: datetime | None = None,
+    token_used: int = 0,
+) -> RunRecord:
+    return RunRecord(
+        id=run_id,
+        agent_id=agent_id,
+        session_id=f"wake:{wake_id}",
+        state=state,
+        outcome=outcome,
+        token_used=token_used,
+        started_at=started_at or NOW,
+        ended_at=ended_at,
+    )
+
+
+async def test_delivery_joins_run_window_and_recomputes_match():
+    store = FakeAdminStore()
+    store.events[1] = _event(1, event_type="market.limit_up", severity=1)
+    store.policies = [_policy(5, on=["market.*"]), _policy(6, on=["analysis.*"])]
+    store.wakes = [_wake(1, event_id=1, agent_id=5, status=WakeStatus.DONE.value)]
+    store.runs = [
+        _run(
+            9,
+            agent_id=5,
+            wake_id=1,
+            started_at=NOW,
+            ended_at=NOW + timedelta(seconds=30),
+            token_used=120,
+        )
+    ]
+    store.outputs = [
+        {"agent_id": 5, "kind": "note", "id": 3, "title": "笔记 · 加仓", "at": NOW + timedelta(seconds=10)},
+        # 窗口外的产出不能被算进这一轮（它属于之后某轮）
+        {"agent_id": 5, "kind": "note", "id": 4, "title": "笔记 · 太晚", "at": NOW + timedelta(minutes=5)},
+    ]
+    store.receipts[(5, 1)] = {"outcome": "acted", "summary": "已加仓"}
+    directory = FakeDirectory(
+        {5: AgentSummary(agent_id=5, name="Alpha", status="active", owner_username="boss")}
+    )
+
+    result = await GetAdminEventDelivery(store, directory).execute(1)
+
+    rows = {row["agent"]["id"]: row for row in result["rows"]}
+    assert rows[5]["agent"] == {
+        "id": 5,
+        "name": "Alpha",
+        "status": "active",
+        "owner_username": "boss",
+    }
+    # 重算不是历史：source 必须写清口径
+    assert rows[5]["matched"] == {
+        "covered": True,
+        "pattern": "market.*",
+        "source": "current_policy",
+    }
+    assert rows[5]["delivery"]["status"] == "done"
+    assert rows[5]["delivery"]["via"] == "subscription"
+    assert rows[5]["gate"]["reason"] is None
+    assert rows[5]["run"]["run_id"] == 9
+    assert rows[5]["run"]["duration_ms"] == 30_000
+    assert rows[5]["run"]["token_used"] == 120
+    assert [output["id"] for output in rows[5]["run"]["outputs"]] == [3]
+    assert rows[5]["receipt"] == {"outcome": "acted", "summary": "已加仓"}
+    # 当前没订阅、也没有投递/跳过记录的 agent 不该出现在矩阵里（没有候选资格）
+    assert 6 not in rows
+    assert result["summary"] == {
+        "candidates": 1,
+        "delivered": 1,
+        "skipped": 0,
+        "failed": 0,
+        "no_wake": 0,
+    }
+
+
+async def test_delivery_reads_skip_reasons_and_flags_the_honest_gap():
+    store = FakeAdminStore()
+    store.events[1] = _event(1, event_type="market.limit_up", severity=1)
+    store.policies = [_policy(5), _policy(6), _policy(7)]
+    # 5：命中但发布时被冷却拦下（落表的原因）
+    store.skips[(5, 1)] = "wake_cooldown"
+    # 6：命中了、却既没唤醒项也没闸门记录——这是要摆到台面上的历史缺口
+    # 7：有唤醒项，但认领时被预算拦下（skipped 状态）
+    store.wakes = [_wake(1, event_id=1, agent_id=7, status=WakeStatus.SKIPPED.value)]
+
+    result = await GetAdminEventDelivery(store, FakeDirectory()).execute(1)
+
+    rows = {row["agent"]["id"]: row for row in result["rows"]}
+    assert rows[5]["gate"]["reason"] == "wake_cooldown"
+    assert rows[5]["delivery"] is None
+    assert rows[6]["gate"]["reason"] is None and rows[6]["delivery"] is None
+    assert rows[7]["delivery"]["status"] == "skipped"
+    assert result["summary"] == {
+        "candidates": 3,
+        "delivered": 0,
+        "skipped": 2,
+        "failed": 0,
+        "no_wake": 1,
+    }
+
+
+async def test_delivery_limit_truncates_rows_but_not_summary():
+    store = FakeAdminStore()
+    store.events[1] = _event(1, event_type="market.limit_up", severity=1)
+    store.policies = [_policy(5), _policy(6)]
+
+    result = await GetAdminEventDelivery(store, FakeDirectory()).execute(1, limit=1)
+
+    assert len(result["rows"]) == 1
+    assert result["summary"]["candidates"] == 2
+    assert result["summary"]["no_wake"] == 2
+
+
+async def test_delivery_404():
+    with pytest.raises(NotFound) as excinfo:
+        await GetAdminEventDelivery(FakeAdminStore(), FakeDirectory()).execute(404)
+
+    assert excinfo.value.code == "event.not_found"
+
+
+def test_delivery_summary_separates_skipped_from_delivered():
+    # 「已收尾」不是「投出去了」：认领时被预算挡下的行要单独成档
+    summary = delivery_summary(
+        [
+            _wake(1, status=WakeStatus.DONE.value),
+            _wake(2, status=WakeStatus.SKIPPED.value),
+        ]
+    )
+
+    assert summary["delivered"] == 1
+    assert summary["skipped"] == 1

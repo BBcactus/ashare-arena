@@ -27,7 +27,11 @@ export function useAgentDynamicStream(
 
   const rows = useMemo(
     () =>
-      mergeDynamicRows(actions.data?.items ?? [], notes.data?.items ?? []),
+      mergeDynamicRows(
+        actions.data?.items ?? [],
+        notes.data?.items ?? [],
+        actions.data?.skips ?? []
+      ),
     [actions.data, notes.data]
   );
 

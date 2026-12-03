@@ -273,10 +273,28 @@ export interface AgentActionItem extends AgentHistoryItem {
   output_count: number;
 }
 
+/**
+ * 一条「被跳过、没叫醒」的事件（`subscription_skip`）。
+ *
+ * 只覆盖发布/重放时落了表的七种原因；「未订阅 / 定向排除 / 超出级别上限 /
+ * 赛内收敛」当时不落表，这里不会出现，别把缺行读成没被拦。
+ */
+export interface AgentActionSkip {
+  event_id: number;
+  type: string;
+  title: string;
+  severity: number;
+  subject: { type: string; id: string };
+  as_of: string;
+  reason: string;
+}
+
 export interface AgentActionFact {
   items: AgentActionItem[];
   count: number;
   pagination: PaginationMeta;
+  /** 只在第一页给：最近 20 条被跳过的事件，翻页不重复带，所以是可选的。 */
+  skips?: AgentActionSkip[];
 }
 
 export function fetchAgentActions(agentId: AgentId, page = 1, pageSize = 20) {

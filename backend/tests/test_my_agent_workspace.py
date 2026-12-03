@@ -21,7 +21,7 @@ from app.agent.application.feed import (
     ListAgentEvents,
     ListAgentNotes,
 )
-from app.agent.domain.feed import ActionEntry
+from app.agent.domain.feed import ActionEntry, SkipEntry
 from app.agent.domain.models import (
     AgendaItem,
     AgendaKind,
@@ -270,11 +270,15 @@ def _run(run_id: int, minutes: int, *, ended: bool = True) -> RunRecord:
 
 
 class FakeActionPort:
-    def __init__(self, entries: list[ActionEntry]) -> None:
+    def __init__(self, entries: list[ActionEntry], skips: list[SkipEntry] | None = None) -> None:
         self.entries = entries
+        self.skips = skips or []
 
     async def page_actions(self, agent_id: int, *, offset: int, limit: int):
         return self.entries[offset : offset + limit], len(self.entries)
+
+    async def page_skips(self, agent_id: int, *, limit: int):
+        return self.skips[:limit]
 
 
 async def test_actions_carry_trigger_and_outputs():
@@ -504,3 +508,24 @@ async def test_memory_of_empty_agent_is_empty_not_fake():
     assert result.fact["plans"] == []
     assert result.fact["agenda"] == []
     assert result.fact["notes"] == {"count": 0}
+
+
+async def test_actions_carry_skipped_events_only_on_the_first_page():
+    skip = SkipEntry(event=_event(9, "market.limit_up", 1), reason="wake_cooldown")
+    port = FakeActionPort([ActionEntry(run=_run(1, 0))], [skip])
+
+    first = await ListAgentActions(port).execute(1)
+    assert first.fact["skips"] == [
+        {
+            "event_id": 9,
+            "type": "market.limit_up",
+            "title": first.fact["skips"][0]["title"],
+            "severity": 1,
+            "subject": {"type": "agent", "id": "1"},
+            "as_of": first.fact["skips"][0]["as_of"],
+            "reason": "wake_cooldown",
+        }
+    ]
+
+    second = await ListAgentActions(port).execute(1, page=2, page_size=1)
+    assert second.fact["skips"] == []

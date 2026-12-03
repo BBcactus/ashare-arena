@@ -114,6 +114,18 @@ def match_subscription(
     return MatchOutcome.MATCH
 
 
+def matched_pattern(policy: WakePolicyRecord, event_type: str) -> str | None:
+    """`on` 里命中该事件类型的那个 pattern；没命中返回 None。
+
+    后台闭环视图要显示「命中的是 `market.*` 还是精确类型」，通配规则仍然只有
+    `catalog.match_type` 一份，这里只是把命中的那一条找出来给界面用。
+    """
+    return next(
+        (pattern for pattern in policy.subscribe_on if match_type(pattern, event_type)),
+        None,
+    )
+
+
 def subscription_covers(
     policy: WakePolicyRecord, event_type: str, *, now: datetime
 ) -> bool:

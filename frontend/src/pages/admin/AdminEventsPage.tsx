@@ -58,7 +58,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import {
   discardAdminDeadLetter,
-  getAdminEvent,
+  getAdminEventDelivery,
   getAdminEventSubscription,
   listAdminDeadLetters,
   listAdminEventSubscriptions,
@@ -68,6 +68,7 @@ import {
   requeueAdminDeadLetter,
   type AdminDeadLetterRow,
   type AdminEventDelivery,
+  type AdminEventDeliveryRow,
   type AdminEventQuery,
   type AdminEventSubscriptionQuery,
   type AdminPublishEventInput,
@@ -87,6 +88,13 @@ import {
   formatOrigin,
   labelOf,
 } from "@/lib/labels";
+import {
+  DELIVERY_BUCKET_LABEL,
+  RUN_STATE_LABEL,
+  WAKE_OUTCOME_LABEL,
+  gateReasonLabel,
+  type DeliveryBucket,
+} from "@/lib/wake-labels";
 import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
@@ -401,14 +409,16 @@ function EventDetail({
   const queryClient = useQueryClient();
   const [confirming, setConfirming] = useState(false);
   const detail = useQuery({
-    queryKey: ["admin", "event", eventId],
-    queryFn: () => getAdminEvent(eventId),
+    queryKey: ["admin", "event", eventId, "delivery"],
+    queryFn: () => getAdminEventDelivery(eventId),
   });
   const replay = useMutation({
     mutationFn: () => replayAdminEvent(eventId),
     onSuccess: () => {
       setConfirming(false);
-      void queryClient.invalidateQueries({ queryKey: ["admin", "event", eventId] });
+      void queryClient.invalidateQueries({
+        queryKey: ["admin", "event", eventId, "delivery"],
+      });
       void queryClient.invalidateQueries({ queryKey: ["admin", "events"] });
       void queryClient.invalidateQueries({ queryKey: ["admin", "dead-letters"] });
     },
@@ -424,29 +434,36 @@ function EventDetail({
   }
   if (!detail.data) return null;
 
-  const { event, wakes, delivery } = detail.data;
+  const { event, rows, summary } = detail.data;
+  const handled = rows.filter((row) => row.run || row.receipt);
+  const agentName = (row: AdminEventDeliveryRow) =>
+    row.agent.name ?? `#${row.agent.id}`;
 
   return (
-    <div className="space-y-3 p-3">
+    <div className="space-y-4 p-3">
+      {/* 一、事实：这条事件本身 */}
       <div className="flex flex-wrap items-center gap-2">
-        <DeliveryBadges delivery={delivery} showEmpty />
+        <Badge variant="outline" className="text-[10px] font-normal tabular-nums">
+          #{event.id}
+        </Badge>
+        <SeverityBadge severity={event.severity} />
+        <span className="text-sm">{event.type_label ?? event.type}</span>
         <span className="text-xs text-muted-foreground">
-          dedupe_key {event.dedupe_key}
+          {labelOf(EVENT_SUBJECT_LABEL, event.subject_type)} · {event.subject_id}
+        </span>
+        <span className="text-xs tabular-nums text-muted-foreground">
+          {formatBeijingTime(event.as_of)}
         </span>
         <span className="text-xs text-muted-foreground">
           trace {event.trace_id || "—"}
         </span>
-        <Button
-          size="sm"
-          variant="ghost"
-          className="ml-auto"
-          onClick={() => onInspectSubscribers(event.type)}
-        >
-          查看订阅者
-        </Button>
+        <span className="font-mono text-[11px] text-muted-foreground">
+          {event.dedupe_key}
+        </span>
         <Button
           size="sm"
           variant="outline"
+          className="ml-auto"
           onClick={() => setConfirming(true)}
         >
           <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
@@ -454,42 +471,150 @@ function EventDetail({
         </Button>
       </div>
 
-      {wakes.length === 0 ? (
-        <p className="text-xs text-muted-foreground">没有 agent 订阅这条事件</p>
-      ) : (
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>agent</TableHead>
-              <TableHead>优先级</TableHead>
-              <TableHead>状态</TableHead>
-              <TableHead>重试</TableHead>
-              <TableHead>入队</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {wakes.map((wake) => (
-              <TableRow key={wake.id}>
-                <TableCell className="text-sm">#{wake.agent_id}</TableCell>
-                <TableCell className="text-sm">
-                  {labelOf(SEVERITY_LABEL, String(wake.priority))}
-                </TableCell>
-                <TableCell>
-                  <StatusBadge status={wake.status} />
-                </TableCell>
-                <TableCell className="text-sm tabular-nums">{wake.attempts}</TableCell>
-                <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
-                  {formatBeijingTime(wake.created_at)}
-                </TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      )}
-
-      <pre className="max-h-64 overflow-auto rounded-md bg-background/60 p-2 text-[11px] leading-relaxed">
+      <pre className="max-h-48 overflow-auto rounded-md bg-background/60 p-2 text-[11px] leading-relaxed">
         {JSON.stringify(event.payload ?? {}, null, 2)}
       </pre>
+
+      {/* 二、投递：这条事件对每个候选 agent 的命中与闸门 */}
+      <section className="space-y-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <h4 className="text-xs font-medium text-muted-foreground">投递</h4>
+          <span className="text-[11px] tabular-nums text-muted-foreground">
+            候选 {summary.candidates} · 已收尾 {summary.delivered} · 跳过{" "}
+            {summary.skipped} · 死信 {summary.failed}
+            {summary.no_wake > 0 ? ` · 无记录 ${summary.no_wake}` : ""}
+          </span>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="ml-auto"
+            onClick={() => onInspectSubscribers(event.type)}
+          >
+            查看订阅者
+          </Button>
+        </div>
+
+        {rows.length === 0 ? (
+          <div className="flex flex-wrap items-center gap-2 rounded-md border border-dashed px-3 py-4">
+            <span className="text-xs text-muted-foreground">
+              这条事件没有叫醒任何 agent
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => onInspectSubscribers(event.type)}
+            >
+              看谁订阅了这个类型
+            </Button>
+          </div>
+        ) : (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>agent</TableHead>
+                <TableHead title="按当前订阅重算，不是发布当时的历史真相">
+                  命中（按当前订阅重算）
+                </TableHead>
+                <TableHead>闸门</TableHead>
+                <TableHead>投递</TableHead>
+                <TableHead>处理</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map((row) => (
+                <TableRow key={String(row.agent.id)}>
+                  <TableCell className="text-sm">
+                    <span className="block">{agentName(row)}</span>
+                    {row.agent.owner_username ? (
+                      <span className="block text-[11px] text-muted-foreground">
+                        {row.agent.owner_username}
+                      </span>
+                    ) : null}
+                  </TableCell>
+                  <TableCell>
+                    {row.matched.covered ? (
+                      <Badge
+                        variant="secondary"
+                        className="font-mono text-[10px] font-normal"
+                      >
+                        {row.matched.pattern ?? "订阅"}
+                      </Badge>
+                    ) : (
+                      <span className="text-[11px] text-muted-foreground">
+                        未命中
+                      </span>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-xs">
+                    {row.gate.reason ? (
+                      <GateCell
+                        reason={row.gate.reason}
+                        detail={row.gate.detail}
+                      />
+                    ) : row.matched.covered && !row.delivery ? (
+                      <span className="text-muted-foreground">无投递记录</span>
+                    ) : (
+                      <span className="text-muted-foreground">—</span>
+                    )}
+                  </TableCell>
+                  <TableCell>
+                    {row.delivery ? (
+                      <span className="flex items-center gap-1.5">
+                        <StatusBadge status={row.delivery.status} />
+                        {row.delivery.attempts > 0 ? (
+                          <span className="text-[11px] tabular-nums text-muted-foreground">
+                            重试 {row.delivery.attempts}
+                          </span>
+                        ) : null}
+                      </span>
+                    ) : (
+                      <span className="text-[11px] text-muted-foreground">—</span>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-xs">
+                    <RunCell row={row} />
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+      </section>
+
+      {/* 三、处理：这一轮留下了什么 */}
+      {handled.length > 0 ? (
+        <section className="space-y-2">
+          <h4 className="text-xs font-medium text-muted-foreground">处理</h4>
+          <div className="space-y-1.5">
+            {handled.map((row) => (
+              <div
+                key={String(row.agent.id)}
+                className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[11px]"
+              >
+                <span className="font-medium text-foreground">
+                  {agentName(row)}
+                </span>
+                {row.run ? (
+                  <span className="text-muted-foreground">
+                    该轮时间窗内
+                    {row.run.outputs.length > 0
+                      ? ` ${row.run.outputs
+                          .map((output) => output.title)
+                          .join(" · ")}`
+                      : "没有落库产出"}
+                  </span>
+                ) : null}
+                {row.receipt ? (
+                  <span className="text-muted-foreground">
+                    回执 {labelOf(WAKE_OUTCOME_LABEL, row.receipt.outcome)}
+                    {row.receipt.summary ? ` · ${row.receipt.summary}` : ""}
+                  </span>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
 
       <Dialog open={confirming} onOpenChange={setConfirming}>
         <DialogContent className="max-w-md">
@@ -498,7 +623,8 @@ function EventDetail({
             <DialogDescription>
               按当前订阅重新投递：已有唤醒项复位为排队（含已完成、死信），没有的新建。
               不会新建事件，也不会改 payload。
-              {event.type === "market.news_flash" && "资讯按原批次重放；排队中或执行中的批次继续原投递。"}
+              {event.type === "market.news_flash" &&
+                "资讯按原批次重放；排队中或执行中的批次继续原投递。"}
             </DialogDescription>
           </DialogHeader>
           {replay.error ? (
@@ -515,10 +641,7 @@ function EventDetail({
             <Button variant="ghost" onClick={() => setConfirming(false)}>
               取消
             </Button>
-            <Button
-              disabled={replay.isPending}
-              onClick={() => replay.mutate()}
-            >
+            <Button disabled={replay.isPending} onClick={() => replay.mutate()}>
               重放
             </Button>
           </DialogFooter>
@@ -528,7 +651,57 @@ function EventDetail({
   );
 }
 
-/* ---------------------------------- 死信 ---------------------------------- */
+function GateCell({
+  reason,
+  detail,
+}: {
+  reason: string;
+  detail: Record<string, unknown> | null;
+}) {
+  const seconds = typeof detail?.seconds === "number" ? detail.seconds : null;
+  return (
+    <span className="text-muted-foreground">
+      {gateReasonLabel(reason)}
+      {seconds !== null ? ` · ${seconds}s` : ""}
+    </span>
+  );
+}
+
+function RunCell({ row }: { row: AdminEventDeliveryRow }) {
+  if (row.run) {
+    const outcome = row.run.outcome;
+    const duration =
+      row.run.duration_ms !== null ? formatDuration(row.run.duration_ms) : null;
+    return (
+      <span className="flex flex-wrap items-baseline gap-x-1.5">
+        <span>
+          {outcome
+            ? labelOf(WAKE_OUTCOME_LABEL, outcome)
+            : labelOf(RUN_STATE_LABEL, row.run.state)}
+        </span>
+        {duration ? (
+          <span className="tabular-nums text-muted-foreground">{duration}</span>
+        ) : null}
+        {row.run.token_used > 0 ? (
+          <span className="tabular-nums text-muted-foreground">
+            {row.run.token_used} tk
+          </span>
+        ) : null}
+      </span>
+    );
+  }
+  if (row.receipt) {
+    return <span>{labelOf(WAKE_OUTCOME_LABEL, row.receipt.outcome)}</span>;
+  }
+  return <span className="text-muted-foreground">—</span>;
+}
+
+function formatDuration(ms: number): string {
+  if (ms < 1000) return `${ms}ms`;
+  const seconds = ms / 1000;
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  return `${Math.floor(seconds / 60)}m${Math.round(seconds % 60)}s`;
+}
 
 function DeadLettersTab() {
   const queryClient = useQueryClient();
@@ -1374,36 +1547,34 @@ function DeliveryBadges({
 }) {
   if (delivery.total === 0) {
     return (
-      <span className="text-xs text-muted-foreground">{showEmpty ? "未订阅" : "—"}</span>
+      <span className="text-xs text-muted-foreground">
+        {showEmpty ? "未订阅" : "—"}
+      </span>
     );
   }
+  const buckets = (Object.keys(DELIVERY_BUCKET_LABEL) as DeliveryBucket[])
+    .map((key) => ({ key, count: delivery[key] }))
+    .filter((bucket) => bucket.count > 0);
   return (
     <span className="flex flex-wrap items-center gap-1">
-      {delivery.pending > 0 ? (
-        <Badge variant="secondary" className="text-[10px] font-normal tabular-nums">
-          待 {delivery.pending}
+      {buckets.map(({ key, count }) => (
+        <Badge
+          key={key}
+          variant={
+            key === "failed" || key === "unknown"
+              ? "destructive"
+              : key === "pending"
+                ? "secondary"
+                : "outline"
+          }
+          className={cn(
+            "text-[10px] font-normal tabular-nums",
+            key === "discarded" && "text-muted-foreground"
+          )}
+        >
+          {DELIVERY_BUCKET_LABEL[key]} {count}
         </Badge>
-      ) : null}
-      {delivery.delivered > 0 ? (
-        <Badge variant="outline" className="text-[10px] font-normal tabular-nums">
-          投 {delivery.delivered}
-        </Badge>
-      ) : null}
-      {delivery.failed > 0 ? (
-        <Badge variant="destructive" className="text-[10px] font-normal tabular-nums">
-          死 {delivery.failed}
-        </Badge>
-      ) : null}
-      {delivery.discarded > 0 ? (
-        <Badge variant="outline" className="text-[10px] font-normal tabular-nums text-muted-foreground">
-          弃 {delivery.discarded}
-        </Badge>
-      ) : null}
-      {delivery.unknown > 0 ? (
-        <Badge variant="outline" className="text-[10px] font-normal tabular-nums text-destructive">
-          ? {delivery.unknown}
-        </Badge>
-      ) : null}
+      ))}
     </span>
   );
 }

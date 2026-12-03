@@ -37,6 +37,7 @@ import {
   CALENDAR_ENTRY_KIND_LABEL,
   labelOf,
 } from "@/lib/labels";
+import { gateReasonLabel } from "@/lib/wake-labels";
 import { beijingToday } from "@/lib/time";
 import type { MyAgentDetail } from "@/lib/user-auth";
 import { cn } from "@/lib/utils";
@@ -308,17 +309,25 @@ function RecentCard({
           <div>
             {recent.map((row) => {
               const title =
-                row.kind === "run" ? runTitle(row.run) : row.note.subject;
+                row.kind === "run"
+                  ? runTitle(row.run)
+                  : row.kind === "skip"
+                    ? row.skip.title
+                    : row.note.subject;
               const hint =
                 row.kind === "run"
                   ? outputSummary(outputCounts(row.run))
-                  : "日记";
+                  : row.kind === "skip"
+                    ? `未叫醒 · ${gateReasonLabel(row.skip.reason)}`
+                    : "日记";
               return (
                 <div
                   key={
                     row.kind === "run"
                       ? `run-${String(row.run.detail?.run_id ?? row.at)}`
-                      : `note-${row.note.note_id}`
+                      : row.kind === "skip"
+                        ? `skip-${row.skip.event_id}`
+                        : `note-${row.note.note_id}`
                   }
                   className="flex items-baseline gap-2 border-b py-1.5 text-xs last:border-0"
                 >

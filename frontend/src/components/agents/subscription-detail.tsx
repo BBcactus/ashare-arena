@@ -12,6 +12,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { labelOf, WAKE_STATUS_LABEL } from "@/lib/labels";
+import { gateReasonLabel } from "@/lib/wake-labels";
 import { formatBeijingTime } from "@/lib/time";
 import {
   useSubscriptionDeliveries, useUpdateSubscriptionType,
@@ -23,16 +24,6 @@ const FEED_MODULES = [
   ["overseas", "外盘指数（日线）"], ["news", "资讯快讯"],
 ] as const;
 const OUTCOME: Record<string, string> = { acted: "有动作", noop: "无动作", blocked: "受阻", partial: "部分完成", expired: "行情已过期" };
-
-const SKIP_REASON: Record<string, string> = {
-  wake_cooldown: "唤醒冷却中",
-  coalesced: "同类唤醒已排队",
-  quiet_hours: "静默时段",
-  wake_budget: "已达每日唤醒上限",
-  token_budget: "已达 Token 上限",
-  reflow: "自发事件回流保护",
-  enqueue_conflict: "已存在唤醒记录",
-};
 
 function intervalLabel(seconds: number) {
   if (seconds === 0) return "无冷却";
@@ -46,7 +37,9 @@ function timestamp(value: string) {
 function DeliveryRow({ item }: { item: SubscriptionDelivery }) {
   const status = item.wake_status
     ? labelOf(WAKE_STATUS_LABEL, item.wake_status)
-    : labelOf(SKIP_REASON, item.skip_reason ?? "未单独唤醒");
+    : item.skip_reason
+      ? gateReasonLabel(item.skip_reason)
+      : "未单独唤醒";
   return (
     <details className="group border-b last:border-0">
       <summary className="flex cursor-pointer list-none items-start gap-2 rounded-sm py-3">
@@ -64,7 +57,7 @@ function DeliveryRow({ item }: { item: SubscriptionDelivery }) {
         {item.news_batch_size > 0 && <p>同批事件 {item.news_batch_size} 条{item.wake_status === "queued" && item.run_after && ` · 最早投递 ${timestamp(item.run_after)}`}</p>}
         {item.event_receipt && <p>本条结果 · {labelOf(OUTCOME, item.event_receipt.outcome)} {item.event_receipt.summary}</p>}
         {item.claimed_at && <p>认领 {timestamp(item.claimed_at)}</p>}
-        {item.skip_reason && <p>发布时未单独唤醒 · {labelOf(SKIP_REASON, item.skip_reason)}</p>}
+        {item.skip_reason && <p>发布时未单独唤醒 · {gateReasonLabel(item.skip_reason)}</p>}
         <JsonBlock value={item.payload} />
       </div>
     </details>

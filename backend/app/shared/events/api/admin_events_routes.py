@@ -24,6 +24,7 @@ from app.shared.events.api.routes import PublishEventBody
 from app.shared.events.application.admin import (
     DiscardDeadLetter,
     GetAdminEvent,
+    GetAdminEventDelivery,
     GetSubscription,
     ListAdminEvents,
     ListDeadLetters,
@@ -307,6 +308,24 @@ async def admin_get_event_subscription(
 async def admin_get_event(event_id: int, _admin: _EventReadDep, session: _SessionDep):
     """事件详情：payload（jsonb 原样）+ 订阅命中列表 + 投递三档计数。"""
     result = await GetAdminEvent(_store(session)).execute(event_id)
+    return api_ok(result)
+
+
+@router.get("/{event_id}/delivery")
+async def admin_get_event_delivery(
+    event_id: int,
+    _admin: _EventReadDep,
+    session: _SessionDep,
+    limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = DEFAULT_PAGE_SIZE,
+):
+    """事件闭环：候选（按当前订阅重算）→ 闸门 → 投递 → 运行 → 产出 → 回执。
+
+    `matched.source` 恒为 `current_policy`：这是**今天**的订阅算出来的结果，不是发布
+    时刻的历史；四种没落表的原因（未订阅 / 定向排除 / 级别上限 / 主角收敛）只能这样反推。
+    """
+    result = await GetAdminEventDelivery(
+        _store(session), SqlAgentDirectory(session)
+    ).execute(event_id, limit=limit)
     return api_ok(result)
 
 

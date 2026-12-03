@@ -23,7 +23,7 @@ from app.agent.application.history import EVIDENCE as HISTORY_EVIDENCE
 from app.agent.application.history import run_item
 from app.agent.application.plan_history import load_plan_history
 from app.agent.application.workspace import GetDesk
-from app.agent.domain.feed import ActionEntry, AgentActionPort, AgentEventPort
+from app.agent.domain.feed import ActionEntry, AgentActionPort, AgentEventPort, SkipEntry
 from app.agent.domain.history import HistoryEntry, HistoryKind
 from app.agent.domain.models import AgendaStatus, PlanStatus
 from app.agent.domain.ports import AgentRepositoryPort
@@ -42,6 +42,23 @@ MEMORY_AGENDA_LIMIT = 10
 
 #: 还算「活着」的计划：已执行/已失效/已过期的不算记忆，是历史
 OPEN_PLAN_STATUSES = (PlanStatus.DRAFT, PlanStatus.ACTIVE, PlanStatus.TRIGGERED)
+
+#: 动态流里「未叫醒」段最多带多少条：一屏流水的补片，不是完整订阅历史
+SKIP_LIMIT = 20
+
+
+def skip_item(entry: SkipEntry) -> dict[str, Any]:
+    """一行「未叫醒」：事件事实 + 落表原因。措辞与事件中心同一套（`delivery.gate.reason`）。"""
+    item = event_item(entry.event)
+    return {
+        "event_id": entry.event.id,
+        "type": entry.event.type,
+        "title": item["title"],
+        "severity": entry.event.severity,
+        "subject": {"type": entry.event.subject_type, "id": entry.event.subject_id},
+        "as_of": to_beijing_iso(entry.event.as_of),
+        "reason": entry.reason,
+    }
 
 
 def action_item(entry: ActionEntry) -> dict[str, Any]:
@@ -117,8 +134,18 @@ class ListAgentActions:
         entries, total = await self.actions.page_actions(
             agent_id, offset=(safe_page - 1) * safe_size, limit=safe_size
         )
+        # 未叫醒段只跟着首页走：翻历史时它没有「页」的概念，重挂一遍会重复
+        skips = (
+            await self.actions.page_skips(agent_id, limit=SKIP_LIMIT)
+            if safe_page == 1
+            else []
+        )
         fact = attach_pagination(
-            {"items": [action_item(entry) for entry in entries], "count": total},
+            {
+                "items": [action_item(entry) for entry in entries],
+                "count": total,
+                "skips": [skip_item(entry) for entry in skips],
+            },
             key="items",
             page=safe_page,
             page_size=safe_size,

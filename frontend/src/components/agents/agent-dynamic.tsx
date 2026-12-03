@@ -9,6 +9,8 @@ import { EmptyState } from "@/components/market/data-state";
  */
 import { useMemo, useState } from "react";
 import {
+  ArrowUpRight,
+  BellOff,
   Bot,
   CalendarDays,
   ChevronDown,
@@ -43,6 +45,7 @@ import {
   type DynamicRow,
   type DynamicRunRow,
 } from "@/lib/agent-dynamic";
+import { useEventTrace } from "@/lib/agent-queries";
 import { useAgentDynamicStream } from "@/lib/agent-dynamic-queries";
 import {
   DYNAMIC_FILTERS,
@@ -58,6 +61,7 @@ import {
 } from "@/lib/labels";
 import type { AgentActionItem, AgentNoteItem } from "@/lib/user-auth";
 import { weekdayLabel } from "@/lib/calendar-month";
+import { gateReasonLabel } from "@/lib/wake-labels";
 import { cn } from "@/lib/utils";
 
 /** 一次先渲染多少行，点「加载更多」再放一批；200 条都在内存里。 */
@@ -145,6 +149,9 @@ function AgentDynamicList({
   const [expanded, setExpanded] = useState<string | null>(null);
   const [detailRun, setDetailRun] = useState<DynamicRunRow | null>(null);
   const [detailNote, setDetailNote] = useState<AgentNoteItem | null>(null);
+  const [triggerEvent, setTriggerEvent] = useState<TriggerEventTarget | null>(
+    null
+  );
 
   const filtered = useMemo(
     () => filterDynamicRows(rows, filter),
@@ -217,7 +224,15 @@ function AgentDynamicList({
                         )
                       }
                       onOpenFull={() => setDetailRun(row)}
+                      onOpenTrigger={(eventId) =>
+                        setTriggerEvent({
+                          id: eventId,
+                          title: runTriggerTitle(row.run),
+                        })
+                      }
                     />
+                  ) : row.kind === "skip" ? (
+                    <SkipRow key={rowKey(row)} row={row} />
                   ) : (
                     <NoteRow
                       key={`note-${row.note.note_id}`}
@@ -320,12 +335,19 @@ function AgentDynamicList({
           </>
         ) : null}
       </AgentRecordSheet>
+
+      <TriggerEventSheet
+        target={triggerEvent}
+        agentId={agentId}
+        onClose={() => setTriggerEvent(null)}
+      />
     </div>
   );
 }
 
 function rowKey(row: DynamicRow): string {
   if (row.kind === "note") return `note-${row.note.note_id}`;
+  if (row.kind === "skip") return `skip-${row.skip.event_id}`;
   const runId = row.run.detail?.run_id;
   return `run-${typeof runId === "string" || typeof runId === "number" ? runId : row.at}`;
 }
@@ -336,12 +358,14 @@ function RunRow({
   expanded,
   onToggle,
   onOpenFull,
+  onOpenTrigger,
 }: {
   row: DynamicRunRow;
   notesById: Map<number, AgentNoteItem>;
   expanded: boolean;
   onToggle: () => void;
   onOpenFull: () => void;
+  onOpenTrigger: (eventId: number) => void;
 }) {
   const run = row.run;
   const counts = outputCounts(run);
@@ -399,6 +423,7 @@ function RunRow({
           run={run}
           notesById={notesById}
           onOpenFull={onOpenFull}
+          onOpenTrigger={onOpenTrigger}
         />
       ) : null}
     </li>
@@ -409,10 +434,12 @@ function RunExpanded({
   run,
   notesById,
   onOpenFull,
+  onOpenTrigger,
 }: {
   run: AgentActionItem;
   notesById: Map<number, AgentNoteItem>;
   onOpenFull: () => void;
+  onOpenTrigger: (eventId: number) => void;
 }) {
   const state =
     typeof run.detail?.state === "string" ? run.detail.state : null;
@@ -422,6 +449,7 @@ function RunExpanded({
   const trigger =
     typeof run.detail?.trigger === "string" ? run.detail.trigger : null;
   const triggerTitle = runTriggerTitle(run);
+  const triggerEventId = typeof run.event_id === "number" ? run.event_id : null;
   const facts = [
     state ? labelOf(RUN_STATE_LABEL, state) : null,
     outcome ? labelOf(WAKE_OUTCOME_LABEL, outcome) : null,
@@ -439,9 +467,22 @@ function RunExpanded({
       ) : null}
 
       {trigger ? (
-        <p className="text-[11px] text-muted-foreground">
-          触发 <span className="font-mono">{trigger}</span>
-          {triggerTitle ? ` · ${triggerTitle}` : ""}
+        <p className="flex flex-wrap items-baseline gap-x-1 text-[11px] text-muted-foreground">
+          <span>触发</span>
+          {triggerEventId !== null ? (
+            <Button
+              type="button"
+              variant="link"
+              className="h-auto gap-0.5 p-0 font-mono text-[11px]"
+              onClick={() => onOpenTrigger(triggerEventId)}
+            >
+              {trigger}
+              <ArrowUpRight aria-hidden className="size-3" />
+            </Button>
+          ) : (
+            <span className="font-mono">{trigger}</span>
+          )}
+          {triggerTitle ? <span>· {triggerTitle}</span> : null}
         </p>
       ) : null}
 
@@ -473,6 +514,128 @@ function RunExpanded({
         </Button>
       </div>
     </div>
+  );
+}
+
+/**
+ * 「没叫醒」一行：同一个流水里的另一种状态，不展开、不跳转。
+ *
+ * 只说明这条事件为什么没叫醒它；订阅侧的四类原因不落表，缺行不代表没被拦。
+ */
+function SkipRow({ row }: { row: Extract<DynamicRow, { kind: "skip" }> }) {
+  const skip = row.skip;
+  return (
+    <li className="border-b border-border/60 last:border-0">
+      <div className="flex gap-2 px-1.5 py-2">
+        <span className="w-9 shrink-0 pt-0.5 text-right text-[11px] tabular-nums text-muted-foreground">
+          {formatTime(row.at)}
+        </span>
+        <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
+          <BellOff className="size-3" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+            <span className="min-w-0 break-words text-sm leading-5 text-muted-foreground">
+              {skip.title}
+            </span>
+            <Badge variant="outline" className="text-[10px] font-normal">
+              未叫醒 · {gateReasonLabel(skip.reason)}
+            </Badge>
+          </div>
+          <span className="font-mono text-[11px] text-muted-foreground">
+            {skip.type}
+          </span>
+        </div>
+      </div>
+    </li>
+  );
+}
+
+interface TriggerEventTarget {
+  id: number;
+  title: string | null;
+}
+
+/** 点「触发」打开闭环抽屉：这条事件本身是什么，以及它和同 trace 的上下游。 */
+function TriggerEventSheet({
+  target,
+  agentId,
+  onClose,
+}: {
+  target: TriggerEventTarget | null;
+  agentId: AgentId;
+  onClose: () => void;
+}) {
+  const trace = useEventTrace(target?.id ?? null, agentId);
+  const event = trace.data?.event;
+  const chain = trace.data?.chain ?? [];
+  return (
+    <AgentRecordSheet
+      open={target !== null}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      title={target?.title ?? event?.type ?? "触发事件"}
+      time={event?.as_of}
+      timeLabel="事实时点 "
+      badges={
+        event ? (
+          <Badge variant="outline" className="font-mono text-[10px] font-normal">
+            {event.type}
+          </Badge>
+        ) : null
+      }
+    >
+      {trace.isError ? (
+        <p className="text-sm text-destructive">
+          {(trace.error as Error).message}
+        </p>
+      ) : !event ? (
+        <Skeleton className="h-24 w-full" />
+      ) : (
+        <>
+          <RecordSection title="基本信息">
+            <RecordField label="事件" mono>
+              #{event.id}
+            </RecordField>
+            <RecordField label="主体" mono>
+              {event.subject_type} · {event.subject_id}
+            </RecordField>
+            <RecordField label="来源">{event.origin || "—"}</RecordField>
+            <RecordField label="发生">
+              {formatRecordTime(event.created_at)}
+            </RecordField>
+            <CopyableId label="trace" value={event.trace_id} />
+          </RecordSection>
+          <RecordSection title="payload">
+            <pre className="max-h-72 overflow-auto rounded-md bg-muted/40 p-2 text-[11px] leading-relaxed">
+              {JSON.stringify(event.payload ?? {}, null, 2)}
+            </pre>
+          </RecordSection>
+          {chain.length > 1 ? (
+            <RecordSection title={`同 trace 链路（${chain.length}）`}>
+              {chain.map((node) => (
+                <div
+                  key={node.id}
+                  className={cn(
+                    "flex items-baseline gap-2 text-[11px]",
+                    node.id === event.id && "font-medium"
+                  )}
+                >
+                  <span className="w-14 shrink-0 tabular-nums text-muted-foreground">
+                    {formatTime(node.created_at)}
+                  </span>
+                  <span className="shrink-0 font-mono">{node.type}</span>
+                  <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                    {node.origin}
+                  </span>
+                </div>
+              ))}
+            </RecordSection>
+          ) : null}
+        </>
+      )}
+    </AgentRecordSheet>
   );
 }
 

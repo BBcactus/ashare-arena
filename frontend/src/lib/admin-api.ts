@@ -1385,10 +1385,11 @@ export function runAdminDatasource(id: string) {
 
 /* ---------------- 事件管理（/admin/events，admin-console.md §3.6） ---------------- */
 
-/** 投递三档：pending=queued/claimed/running、delivered=done/coalesced、failed=dead。 */
+/** 投递分布：pending=queued/claimed/running、delivered=done/coalesced（已收尾）、skipped=认领时被预算拦下、failed=dead。 */
 export interface AdminEventDelivery {
   pending: number;
   delivered: number;
+  skipped: number;
   failed: number;
   /** 被人工丢弃的死信（dead → discarded），不计入 failed。 */
   discarded: number;
@@ -1436,6 +1437,62 @@ export interface AdminEventDetail {
   delivery: AdminEventDelivery;
 }
 
+/** 闭环矩阵的一行：这条事件对某个 agent 的「命中 → 闸门 → 投递 → 处理」。 */
+export interface AdminEventDeliveryRow {
+  agent: {
+    id: AgentId;
+    /** 目录里查不到时为空（孤儿 policy 或 agent 已删）。 */
+    name: string | null;
+    status: string | null;
+    owner_username: string | null;
+  };
+  matched: {
+    covered: boolean;
+    /** 命中的订阅 pattern，例如 `market.*`；未命中为 null。 */
+    pattern: string | null;
+    /** P0 只有一种口径：按**当前**订阅重算，不是发布当时的历史真相。 */
+    source: "current_policy";
+  };
+  gate: {
+    reason: string | null;
+    detail: Record<string, unknown> | null;
+  };
+  delivery: {
+    wake_id: number;
+    status: string;
+    queued_at: string;
+    claimed_at: string | null;
+    attempts: number;
+    via: "subscription";
+  } | null;
+  run: {
+    run_id: number;
+    state: string;
+    outcome: string | null;
+    started_at: string;
+    ended_at: string | null;
+    duration_ms: number | null;
+    token_used: number;
+    /** 这一轮时间窗内落库的 note / plan / agenda（近似归属）。 */
+    outputs: { kind: string; id: string; title: string; at: string }[];
+  } | null;
+  /** 事件级回执，仅资讯批成员有（`news_batch_event`）。 */
+  receipt: { outcome: string; summary: string } | null;
+}
+
+export interface AdminEventDeliveryDetail {
+  event: AdminEventRow;
+  rows: AdminEventDeliveryRow[];
+  summary: {
+    candidates: number;
+    delivered: number;
+    skipped: number;
+    failed: number;
+    /** 当前订阅命中、却既没有唤醒项也没有闸门记录的历史缺口。 */
+    no_wake: number;
+  };
+}
+
 export interface AdminEventPage {
   total: number;
   items: AdminEventRow[];
@@ -1476,6 +1533,14 @@ export function listAdminEvents(query: AdminEventQuery = {}) {
 
 export function getAdminEvent(id: number) {
   return adminRequest<AdminEventDetail>("GET", `/admin/events/${id}`);
+}
+
+/** 事件闭环矩阵：这条事件投给了谁、谁被叫醒、醒来干了啥、为什么没投。 */
+export function getAdminEventDelivery(id: number, limit = 50) {
+  return adminRequest<AdminEventDeliveryDetail>(
+    "GET",
+    `/admin/events/${id}/delivery?limit=${limit}`
+  );
 }
 
 export interface AdminReplayResult {

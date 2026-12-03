@@ -34,6 +34,18 @@ class ActionEntry:
     outputs: tuple[dict[str, Any], ...] = field(default_factory=tuple)
 
 
+@dataclass(frozen=True, slots=True)
+class SkipEntry:
+    """一条「看见了但没叫醒」的事件 + 落表的原因（冷却/静默/预算/合并…）。
+
+    只覆盖发布时写进 `subscription_skip` 的七种原因；未订阅、定向排除、级别上限
+    和赛内收敛当时不落表，历史无从补，视图里也不假装知道。
+    """
+
+    event: EventRecord
+    reason: str
+
+
 class AgentEventPort(Protocol):
     """按 agent 分页读事件（时间倒序）。"""
 
@@ -59,3 +71,7 @@ class AgentActionPort(Protocol):
     async def page_actions(
         self, agent_id: UUID, *, offset: int, limit: int
     ) -> tuple[list[ActionEntry], int]: ...
+
+    async def page_skips(self, agent_id: UUID, *, limit: int) -> list[SkipEntry]:
+        """没叫醒这个 agent 的事件（`subscription_skip` 里落表的原因）。"""
+        ...

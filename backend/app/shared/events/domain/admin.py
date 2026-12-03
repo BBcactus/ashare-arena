@@ -3,7 +3,8 @@
 后台对事件中枢只做三件事：**看**（检索/详情/投递聚合）、**重投**（重放 / 死信）、
 **手工发一条**（P0/P1）。因此这里的规则都是「读视图 + 状态迁移」，没有新表、没有新语义：
 
-- 投递三档：pending（还没被吃掉）/ delivered（已投递并收尾，含被合并）/ failed（重试耗尽进死信）；
+- 投递分档：pending（还没被吃掉）/ delivered（**已收尾**，done 或被合并）/ skipped
+  （认领时被预算闸挡下，从未真正跑过）/ failed（重试耗尽进死信）；
 - 死信丢弃是**状态迁移**（dead → discarded）而不是删行——事件流 append-only；
 - 手动发事件只放行 P0/P1：P2 是「合并后再唤醒」的噪音级事件，人工制造它没有意义。
 """
@@ -27,21 +28,25 @@ AUDIT_SUBJECT_WAKE = "wake_queue"
 MANUAL_PUBLISH_SEVERITIES = frozenset({0, 1})
 MAX_DISCARD_REASON_LENGTH = 200
 
-# 投递状态聚合：三档（+ discarded / unknown），一档只属于一个状态
+# 投递状态聚合：一档只属于一个状态（+ discarded / unknown）
 PENDING_STATUSES = frozenset(
     {WakeStatus.QUEUED.value, WakeStatus.CLAIMED.value, WakeStatus.RUNNING.value}
 )
+#: `delivered` 的界面语义是「已收尾」：跑完了或被合并掉了，不是「刚投出去」。
 DELIVERED_STATUSES = frozenset({WakeStatus.DONE.value, WakeStatus.COALESCED.value})
+#: 认领时被预算闸挡下：有唤醒项但从未执行，既不是 pending 也不是 failed。
+SKIPPED_STATUSES = frozenset({WakeStatus.SKIPPED.value})
 FAILED_STATUSES = frozenset({WakeStatus.DEAD.value})
 
 _BUCKETS: dict[str, str] = {
     **{status: "pending" for status in PENDING_STATUSES},
     **{status: "delivered" for status in DELIVERED_STATUSES},
+    **{status: "skipped" for status in SKIPPED_STATUSES},
     **{status: "failed" for status in FAILED_STATUSES},
     WakeStatus.DISCARDED.value: "discarded",
 }
 
-DELIVERY_KEYS = ("pending", "delivered", "failed", "discarded", "unknown")
+DELIVERY_KEYS = ("pending", "delivered", "skipped", "failed", "discarded", "unknown")
 
 
 def delivery_summary(wakes: Iterable[WakeItem]) -> dict[str, int]:

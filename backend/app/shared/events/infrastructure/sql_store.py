@@ -50,6 +50,7 @@ from app.shared.events.domain.quiet_news import (
     QuietNewsDigest,
     QuietNewsItem,
 )
+from app.shared.events.domain.render import first_sentence
 from app.shared.events.domain.usage import TokenUsage, UsageSummary
 from app.shared.events.domain.visibility import visible_to_agent
 from app.shared.events.infrastructure.batch_delivery import expire_quotes, freeze_members
@@ -163,6 +164,41 @@ def _run(row: RunRecordRow) -> RunRecord:
 # `agent` 表归 identity 域：跨域刻意不加 FK，也不 import 对方的 ORM，
 # 只按表名引用 id 列——孤儿判据的 SQL 留在事件中枢这一处。
 _AGENT_IDS = table("agent", column("id"))
+
+# 产出（笔记 / 计划 / 议程）归 agent 域：后台闭环视图要「这一轮时间窗内落了什么」，
+# 同样只按表名只读，不把 agent 的 ORM 拖进 shared。列名与 `agent` 域的写入侧一致。
+_AGENT_NOTES = table(
+    "note",
+    column("id"),
+    column("agent_id"),
+    column("subject"),
+    column("claim"),
+    column("created_at"),
+)
+_AGENT_PLANS = table(
+    "plan",
+    column("plan_id"),
+    column("agent_id"),
+    column("thesis"),
+    column("created_at"),
+)
+_AGENT_AGENDA = table(
+    "agenda_item",
+    column("id"),
+    column("agent_id"),
+    column("question"),
+    column("created_at"),
+)
+
+#: 产出标题里正文的截断长度（与 agent 域动态流同一口径，一行放得下）
+_OUTPUT_TITLE_CHARS = 40
+
+
+def _output_title(kind: str, value: str) -> str:
+    text = " ".join((value or "").split())
+    if len(text) > _OUTPUT_TITLE_CHARS:
+        text = text[:_OUTPUT_TITLE_CHARS] + "…"
+    return f"{kind} · {text}" if text else kind
 
 # `bridge_channel` 同样归 identity 域：不 import 对方 ORM，只按表名引用。
 # `(agent_id, kind)` **没有唯一约束**（`docs/agent-listener.md` §15.1 记过并发首次心跳
@@ -698,6 +734,147 @@ class SqlEventStore:
             total=int(total),
             items=tuple(_quiet_news_item(row) for row in rows),
         )
+
+    async def list_skips_for_event(self, event_id: int) -> dict[UUID, str]:
+        """这条事件发布时「有资格但没单独唤醒」的 agent → 跳过原因。
+
+        `subscription_skip` 只记落表的七种原因；未订阅 / 定向排除 / 级别上限 /
+        主角收敛**从来没有行**，所以这里返回空不代表「没人被跳过」。
+        """
+        rows = await self.session.execute(
+            select(SubscriptionSkip.agent_id, SubscriptionSkip.reason).where(
+                SubscriptionSkip.event_id == event_id
+            )
+        )
+        return {agent_id: reason for agent_id, reason in rows}
+
+    async def list_runs_by_session_ids(
+        self, session_ids: Sequence[str]
+    ) -> list[RunRecord]:
+        """一次取完多个会话的运行账（`wake:{id}` → run），不逐行 `get_run_by_session`。
+
+        同一会话可能攒了多条 run（超时重投），全给出来由调用方按 `ended_at` 组时间窗。
+        """
+        ids = list(dict.fromkeys(session_ids))
+        if not ids:
+            return []
+        rows = (
+            await self.session.execute(
+                select(RunRecordRow)
+                .where(RunRecordRow.session_id.in_(ids))
+                .order_by(RunRecordRow.id)
+            )
+        ).scalars()
+        return [_run(row) for row in rows]
+
+    async def list_agent_outputs(
+        self, agent_ids: Sequence[UUID], *, since: datetime, until: datetime
+    ) -> list[dict[str, Any]]:
+        """窗口内这些 agent 落库的记忆产出（笔记 / 计划 / 议程）。
+
+        产出没有事件外键，只能按时间窗近似归属到某一次运行；`agent_id` 原样带回，
+        由上层按每个 run 自己的窗口再切。
+        """
+        ids = list(dict.fromkeys(agent_ids))
+        if not ids:
+            return []
+        items: list[dict[str, Any]] = []
+
+        notes = (
+            await self.session.execute(
+                select(
+                    _AGENT_NOTES.c.agent_id,
+                    _AGENT_NOTES.c.id,
+                    _AGENT_NOTES.c.subject,
+                    _AGENT_NOTES.c.claim,
+                    _AGENT_NOTES.c.created_at,
+                ).where(
+                    _AGENT_NOTES.c.agent_id.in_(ids),
+                    _AGENT_NOTES.c.created_at >= since,
+                    _AGENT_NOTES.c.created_at <= until,
+                )
+            )
+        ).all()
+        items.extend(
+            {
+                "agent_id": row.agent_id,
+                "kind": "note",
+                "id": row.id,
+                # 判断在 claim 里（subject 只是标题）：一行要能直接读出结论
+                "title": _output_title("笔记", first_sentence(row.claim or row.subject)),
+                "at": row.created_at,
+            }
+            for row in notes
+        )
+
+        plans = (
+            await self.session.execute(
+                select(
+                    _AGENT_PLANS.c.agent_id,
+                    _AGENT_PLANS.c.plan_id,
+                    _AGENT_PLANS.c.thesis,
+                    _AGENT_PLANS.c.created_at,
+                ).where(
+                    _AGENT_PLANS.c.agent_id.in_(ids),
+                    _AGENT_PLANS.c.created_at >= since,
+                    _AGENT_PLANS.c.created_at <= until,
+                )
+            )
+        ).all()
+        items.extend(
+            {
+                "agent_id": row.agent_id,
+                "kind": "plan",
+                "id": row.plan_id,
+                "title": _output_title("计划", row.thesis),
+                "at": row.created_at,
+            }
+            for row in plans
+        )
+
+        agenda = (
+            await self.session.execute(
+                select(
+                    _AGENT_AGENDA.c.agent_id,
+                    _AGENT_AGENDA.c.id,
+                    _AGENT_AGENDA.c.question,
+                    _AGENT_AGENDA.c.created_at,
+                ).where(
+                    _AGENT_AGENDA.c.agent_id.in_(ids),
+                    _AGENT_AGENDA.c.created_at >= since,
+                    _AGENT_AGENDA.c.created_at <= until,
+                )
+            )
+        ).all()
+        items.extend(
+            {
+                "agent_id": row.agent_id,
+                "kind": "agenda",
+                "id": row.id,
+                "title": _output_title("议程", row.question),
+                "at": row.created_at,
+            }
+            for row in agenda
+        )
+        return sorted(items, key=lambda item: item["at"])
+
+    async def receipts_for_event(self, event_id: int) -> dict[UUID, dict]:
+        """这条事件在资讯批里的**事件级结果**（`news_batch_event` 全库唯一的回执）。
+
+        只返回已落 outcome 的行：NULL 代表这一批还没收尾，不是「没做」。
+        """
+        rows = await self.session.execute(
+            select(
+                NewsBatchEvent.agent_id, NewsBatchEvent.outcome, NewsBatchEvent.summary
+            ).where(
+                NewsBatchEvent.event_id == event_id,
+                NewsBatchEvent.outcome.is_not(None),
+            )
+        )
+        return {
+            agent_id: {"outcome": outcome, "summary": summary}
+            for agent_id, outcome, summary in rows
+        }
 
     async def event_receipts_for(self, agent_id: UUID, events: Sequence[int]) -> dict[int, dict]:
         rows = await self.session.execute(select(NewsBatchEvent.event_id, NewsBatchEvent.outcome,

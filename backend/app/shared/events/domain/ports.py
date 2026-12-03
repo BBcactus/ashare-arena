@@ -29,6 +29,9 @@ class AgentSummary:
     agent_id: UUID
     name: str
     status: str
+    #: 归属用户的登录名（`user_account.username`）。后台闭环视图要一眼看出「哪个 owner 的
+    #: agent」；账号已删 / 没归属时留 None，不拿 id 冒充。
+    owner_username: str | None = None
 
 
 class AgentDirectoryPort(Protocol):

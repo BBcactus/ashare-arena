@@ -11,6 +11,44 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：事件中心闭环视图 P0（不改表）（2026-12-03 报）
+
+- **痛点**：事件详情停在队列——只看得到 `#<uuid>` 和 `queued`，看不到「这条事件投给了谁、
+  谁被叫醒、醒来干了啥、为什么没投」；徽章把「预算拦 / 静默 / 冷却 / 死信」揉成「失/待」；
+  空态写「没有 agent 订阅这条事件」把三种完全不同的情况混成一句撒谎。设计见
+  `docs/design/event-hub-layered-closed-loop.md` §4 / §6（P0 五子项）。
+- **P0.1 聚合用例**：`GetAdminEventDelivery`（`shared/events/application/admin.py`）+
+  `GET /api/v1/admin/events/{event_id}/delivery?limit=50`。已投递行来自 `list_wakes_for_event`；
+  闸门来自 `subscription_skip`；`wake → run` 走 `session_id="wake:{id}"` 跳
+  `get_run_by_session`（新增批量 `list_runs_by_session_ids`，避免 N+1）；产出按该轮时间窗
+  近似归属（新增 `list_agent_outputs`，跨域用 `table()` 投影 note/plan/agenda，不 import 对方 ORM）；
+  事件级回执读 `news_batch_event`（新增 `receipts_for_event`）。宿命：`list_policies()` 全量
+  重算候选，`matched.source` 恒为 `current_policy`，UI 列头写明「按当前订阅重算」。
+- **P0.2 详情三段式**：`AdminEventsPage.tsx` 的 EventDetail 改成「事实 / 投递 / 处理」：
+  每个候选 agent 一行（名字 + owner / 命中 pattern / 闸门 code + 秒数 / 投递状态 + 重试 /
+  结果与耗时），底部处理段只列有回执或有产出的 agent，产出措辞「该轮时间窗内」。
+- **P0.3 徽章与空态**：`delivery_summary` 拆出 `skipped` 桶（`DELIVERY_KEYS` 新增），
+  `delivered` 语义收敛为「已收尾（done/coalesced）」；列表徽章改「已收尾 / 跳过 / 死信」；
+  空态改「这条事件没有叫醒任何 agent」+「看谁订阅了这个类型」按钮。
+- **P0.4 从动态回到事件**：agent 动态展开行的「触发 <事件类型>」改成按钮，点开闭环抽屉
+  （事件事实 + payload + 同 trace 链路，走 agent 通道 `/events/{id}`，owner 只读自己 agent）。
+- **P0.5 未叫醒并入动态流**：`AgentActionPort.page_skips` 读 `subscription_skip`（只取最近 20 条，
+  只在前端第一页带），`ListAgentActions` 的 fact 增 `skips`；前端合流成一行两态
+  「未叫醒 · 原因」，已醒过的事件不再出该行，档位过滤对 skip 同样生效。
+- **状态词表单点**：新增 `frontend/src/lib/wake-labels.ts`（闸门原因 + 投递桶，中文只此一份），
+  `subscription-detail.tsx` 删掉自己那套 `SKIP_REASON` 改用 `gateReasonLabel`；后端
+  `matching.py` 增 `matched_pattern()` 供命中列复用同一套通配匹配。
+- **诚实边界（写进 UI）**：未订阅 / 定向排除 / 超出级别上限 / 赛内收敛这四类发布时**不落表**，
+  P0 只能在投递表里标「无投递记录」并计入 `summary.no_wake`，不假装知道原因；
+  产出的时间窗归属是近似（`summary.no_wake` / 回执同样可能缺）。
+- **不做**：不改表、不建表、不加事件类型、不碰 `event_delivery`（P1）；owner 侧仍不披露
+  `scoped_out`（两级接口各自取值，不复用 DTO）。
+- **验证**：`pytest tests/test_admin_events.py tests/test_admin_event_subscriptions.py
+  tests/test_event_hub.py tests/test_my_agent_workspace.py` 107 passed；ruff 改动文件全绿；
+  mypy 新代码零新增告警（存量 `rowcount` / `activity.py` 等不动）；前端 `typecheck` +
+  `node --test`（324 passed，新增 2 条 skip 合流用例）+ `lint`（新增 0）+ `build` 全绿；
+  `check_docs.py` 0 error 0 warning。
+
 ### ✅ 已落地：event_delivery 投递账本 + agent.reply 回复事件（S1）（2026-12-03 报）
 
 - **为什么**：事件驱动通道（控制台/飞书）缺一张「谁收到了、走到哪一态」的事实表；

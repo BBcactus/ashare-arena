@@ -23,7 +23,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.shared.events.domain.ports import AgentSummary
 
-_AGENTS = table("agent", column("id"), column("name"), column("status"))
+_AGENTS = table(
+    "agent",
+    column("id"),
+    column("name"),
+    column("status"),
+    column("owner_user_id"),
+)
+# `user_account` 归 identity 域：同样只按表名引用，用于把 owner_user_id 翻成登录名。
+_ACCOUNTS = table("user_account", column("id"), column("username"))
 _OWNERSHIP = table(
     "agent",
     column("id"),
@@ -50,11 +58,25 @@ class SqlAgentDirectory:
         if not ids:
             return {}
         rows = (
-            await self.session.execute(select(_AGENTS).where(_AGENTS.c.id.in_(ids)))
+            await self.session.execute(
+                select(
+                    _AGENTS.c.id,
+                    _AGENTS.c.name,
+                    _AGENTS.c.status,
+                    _ACCOUNTS.c.username,
+                ).select_from(
+                    _AGENTS.outerjoin(
+                        _ACCOUNTS, _ACCOUNTS.c.id == _AGENTS.c.owner_user_id
+                    )
+                ).where(_AGENTS.c.id.in_(ids))
+            )
         ).all()
         return {
             row.id: AgentSummary(
-                agent_id=row.id, name=row.name, status=row.status
+                agent_id=row.id,
+                name=row.name,
+                status=row.status,
+                owner_username=row.username,
             )
             for row in rows
         }
