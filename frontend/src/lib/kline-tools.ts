@@ -51,6 +51,9 @@ export function aggregateKline(
       previous.low = String(Math.min(Number(previous.low), Number(bar.low)));
       previous.close = bar.close;
       previous.trade_date = day;
+      previous.is_final = bar.is_final;
+      previous.as_of = bar.as_of;
+      previous.ingested_at = bar.ingested_at;
       previous.volume += bar.volume;
       previous.amount =
         previous.amount && bar.amount

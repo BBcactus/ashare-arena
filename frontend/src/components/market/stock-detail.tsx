@@ -584,7 +584,10 @@ export function StockDetailContent({ code }: { code: string }) {
             ) : bars.length === 0 ? (
               <EmptyState message={klineQuery.data?.gap ?? "暂无 K 线数据"} />
             ) : (
-              <KlineChart key={`${code}-${period}`} bars={bars} fullHistory candleLabel={PERIODS.find((item) => item.value === period)?.label} />
+              <div className="space-y-2">
+                {klineQuery.data?.gap ? <p className="text-xs text-muted-foreground">{klineQuery.data.gap}</p> : null}
+                <KlineChart key={`${code}-${period}`} bars={bars} fullHistory candleLabel={PERIODS.find((item) => item.value === period)?.label} />
+              </div>
             )}
           </CardContent>
         </Card>

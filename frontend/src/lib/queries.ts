@@ -413,6 +413,7 @@ export function useStockKline(
   count = 120,
   fullHistory = false,
 ) {
+  const live = useMarketLive();
   return useQuery({
     queryKey: ["market", "kline", code, period, "qfq", count, fullHistory],
     queryFn: () => {
@@ -426,7 +427,8 @@ export function useStockKline(
     },
     placeholderData: (previous, query) => query?.queryKey[2] === code && query?.queryKey[3] === period ? previous : undefined,
     enabled: Boolean(code),
-    refetchInterval: false,
+    refetchInterval: live ? 30_000 : false,
+    staleTime: 30_000,
   });
 }
 

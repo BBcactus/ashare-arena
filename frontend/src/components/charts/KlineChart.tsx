@@ -368,7 +368,10 @@ export function KlineChart({
   }, [bars, indicators, showLevels, candleLabel]);
   return (
     <div className={cn("min-w-0 w-full", className)}>
-      <div className="mb-2 flex justify-end">
+      <div className="mb-2 flex items-center justify-end gap-2">
+        {bars[bars.length - 1]?.is_final === false ? (
+          <span className="text-xs text-muted-foreground">{bars[bars.length - 1].trade_date} · 盘中未收盘</span>
+        ) : null}
         <Popover>
           <PopoverTrigger asChild>
             <Button

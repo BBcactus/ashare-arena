@@ -55,7 +55,7 @@ async def test_full_history_exceeds_upstream_limit_without_truncation(index):
         if index
         else GetKline(Upstream(), history_port=history)
     )
-    kwargs = {"now": datetime(2026, 12, 2, 16, tzinfo=CN_TZ)} if index else {}
+    kwargs = {"now": datetime(2026, 12, 2, 16, tzinfo=CN_TZ)}
     result = await use_case.execute("sh" if index else "002197", count=40, full_history=True, **kwargs)
     assert result.fact["count"] == 3001
     assert result.fact["bars"][0]["trade_date"] == "1990-12-19"

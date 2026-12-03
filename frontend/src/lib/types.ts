@@ -91,6 +91,7 @@ export interface KlineBar {
   as_of: string;
   ingested_at: string;
   source: string;
+  is_final?: boolean;
 }
 
 export interface KlineFact {

@@ -7,16 +7,13 @@ from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 
+from app.marketdata.application.kline_history import history_with_current_day
 from app.marketdata.domain import index_catalog
 from app.marketdata.domain.ports import DepthPort, KlineHistoryPort, KlinePort, QuotePort
 from app.marketdata.domain.source_health import current_source
-from app.marketdata.domain.trading_days import is_trading_day
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import (
-    CONTINUOUS_AM_START,
-    KLINE_READY,
-    MARKET_CLOSE,
     now_cn,
     to_beijing_iso,
     to_cn,
@@ -137,7 +134,7 @@ class GetKline:
 
     async def execute(
         self, code: str, *, period: str = "1d", count: int = 100, adjust: str = "qfq",
-        full_history: bool = False,
+        full_history: bool = False, now: datetime | None = None,
     ) -> ToolResult:
         c = normalize_code(code)
         _validate(period, count, adjust)
@@ -156,19 +153,24 @@ class GetKline:
             )
         if not bars:
             return missing(f"{c} 无 {period} K 线数据（停牌 / 代码错误）")
-        return ok(
-            {
+        payloads, live_gap = await history_with_current_day(
+            bars, full_history=full_history, moment=to_cn(now or now_cn()), adjust=adjust,
+            load_recent=lambda: self._port.get_kline_daily(c, count=2, adjust=adjust, period="1d"),
+        )
+        return ToolResult(
+            fact={
                 "code": c,
                 "period": period,
                 "adjust": adjust,
-                "count": len(bars),
-                "bars": [bar.to_payload() for bar in bars],
+                "count": len(payloads),
+                "bars": payloads,
             },
             evidence=(
-                f"日线 klt={period} fqt={adjust}；source={bars[-1].source}"
+                f"日线 klt={period} fqt={adjust}；source={payloads[-1]['source']}"
                 + ("；不复权原价" if adjust == "none" else "；价格已复权")
             ),
-            as_of=bars[-1].as_of,
+            as_of=datetime.fromisoformat(payloads[-1]["as_of"]),
+            gap=live_gap,
         )
 
 
@@ -209,39 +211,20 @@ class GetIndexKline:
             )
         if not bars:
             return missing(f"{key} 无 {period} K 线数据")
-        moment = to_cn(now or now_cn())
-        live_gap = None
-        # 全历史只从本地读取；盘中仅补当天一根，不重新回源拉历史、不写日终表。
-        if full_history and is_trading_day(moment.date()) and CONTINUOUS_AM_START <= moment.time() < KLINE_READY:
-            try:
-                recent = await self._port.get_index_kline(key, count=2, adjust=adjust, period="1d")
-                current = next((bar for bar in reversed(recent) if bar.trade_date == moment.date()), None)
-                if current is None:
-                    raise DataUnavailable("上游尚未返回当天日线")
-                if not (0 < current.low <= min(current.open, current.close) <= max(current.open, current.close) <= current.high):
-                    raise DataUnavailable("当天日线价格范围无效")
-                by_day = {bar.trade_date: bar for bar in bars}
-                by_day[current.trade_date] = current
-                bars = [by_day[day] for day in sorted(by_day)]
-            except DataUnavailable as exc:
-                logger.warning("指数全历史叠加当日线失败 key=%s: %s", key, exc)
-                live_gap = f"当天日线暂不可用：{exc}"
-        payloads = [bar.to_payload() for bar in bars]
-        for bar, payload in zip(bars, payloads, strict=True):
-            payload["is_final"] = bar.trade_date < moment.date() or (bar.trade_date == moment.date() and moment.time() >= MARKET_CLOSE)
-            # 部分备用源把盘中线的 as_of 固定为 15:00，用采集时点限定，避免未来时间。
-            if not payload["is_final"] and bar.as_of > moment:
-                payload["as_of"] = to_beijing_iso(min(moment, bar.ingested_at))
+        payloads, live_gap = await history_with_current_day(
+            bars, full_history=full_history, moment=to_cn(now or now_cn()), adjust=adjust,
+            load_recent=lambda: self._port.get_index_kline(key, count=2, adjust=adjust, period="1d"),
+        )
         return ToolResult(
             fact={
                 "index": key,
                 "name": defn.name,
                 "series": defn.series,
                 "period": period,
-                "count": len(bars),
+                "count": len(payloads),
                 "bars": payloads,
             },
-            evidence=f"指数日线（{key}）；source={bars[-1].source}",
+            evidence=f"指数日线（{key}）；source={payloads[-1]['source']}",
             as_of=datetime.fromisoformat(payloads[-1]["as_of"]),
             gap=live_gap,
         )

@@ -56,6 +56,18 @@ test("周和年聚合保留真实首开末收、极值与累计成交量", () =>
   assert.equal(yearly[1].close, "15");
   assert.equal(daily[0].close, "11");
 });
+test("周月年聚合跟随当天K线的更新时间与未收盘状态", () => {
+  const previous = { ...bar("2026-12-02", "9", "10", "11", "8"), is_final: true };
+  const current = { ...bar("2026-12-03", "10", "10.14", "10.6", "9.98"), is_final: false,
+    as_of: "2026-12-03T10:30:00+08:00" };
+  for (const period of ["1w", "1m", "1y"] as const) {
+    const result = aggregateKline([previous, current], period);
+    assert.equal(result.length, 1);
+    assert.equal(result[0].is_final, false);
+    assert.equal(result[0].as_of, current.as_of);
+    assert.equal(result[0].trade_date, "2026-12-03");
+  }
+});
 test("K线浮层中文两位小数，且转义外部字符串", () => {
   const html = klineTooltip([
     {
