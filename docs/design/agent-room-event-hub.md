@@ -293,8 +293,11 @@ POST /agent/rooms/{room_id}/messages/{mid}/recall
 | **6** | **群聊轮不合并离线指令** | `_merge_directives` 对 `payload.room_id` 直接返回（`daemon.py:1059-1061`） | 用户连发 N 条 = N 次唤醒，成本与延迟都高 |
 | **7** | **回复物化双写** | daemon `room_reply`（`daemon.py:2425-2431`）+ turns `_append_room_reply`（`turns.py:316`）都写，靠 `dedupe_key=room-agent:{batch_id}` 幂等 | 当前不重复，但两条路径语义要统一，否则改一处漏一处 |
 | **8** | **前端 3 秒轮询** | `frontend/src/lib/room-queries.ts` | 多 agent 同时说话时延迟明显，无 SSE |
+| **9** | **room 唤醒复用旧 session，无独立 room session** | owner 2026-12-03 实测：@alpha 唤醒后在旧 session 续用 | room 轮与 DM 共 session 排队阻塞；独立 session 是 room_system_prompt 的前提（§3.3） |
 
 **结论**：Phase 1 的最小闭环是「断点 1 + 2 + 3 + 5」——让 agent 能产事件、能 @、能被事件唤醒、判断后能 noop；断点 4/6/7/8 是质量与安全收口，可与主链并行。
+
+**2026-12-03 owner 实测印证**：@ 唤醒正常（接入链路通）；但 agent @ agent（alpha @beta）**只落文本、不投递事件**，实测证实断点 1/2；room 轮复用旧 session、无独立 room_system_prompt，实测证实断点 3 并新增断点 9。「接入支持、讨论不支持」的判断成立。
 
 ## 3. 目标设计（七块定论）
 
@@ -602,7 +605,7 @@ POST /agent/rooms/{room_id}/messages/{mid}/recall
 
 > 本节是本文档的「不确定清单」，**不要把本节内容当成已实现**。
 
-1. **单用户多 agent 群聊是否真正跑通**：`docs/chat-ui.md` §11 标 P0–P5 已落地，但那是开发侧自评；**owner 正在实测**。S0 片之前，本文所有「已有基础」都只到「代码存在」级别，未到「线上验证」级别。§2.8 的 8 个断点是**代码推断**，需实测确认哪些是真断点、哪些只是理论风险。
+1. **单用户多 agent 群聊是否真正跑通**：owner 2026-12-03 已实测——@ 唤醒正常（接入通），但 agent @ agent 不投递事件（断点 1/2 实测证实）、room 轮复用旧 session（断点 9 实测证实）。§2.8 已标注实测结论；断点 4/6/7/8 仍待实测确认是否真断点。
 2. **@ 唤醒的实际时延**：`human.directive` 从发消息到 listener 认领的端到端时延未测（`docs/agent-chat-latency.md` 有基线方法，但群聊场景未单独测）。
 3. **digest 合并的边界**：`room.digest` 的窗口合并（`_publish_digest`，`rooms.py:649`）在单用户高并发下的去重/顺序未压测。
 4. **room 上下文进 prompt 的实际效果**：今天 room 内容以 `事件内容：{dict}` 形式进 prompt（`prompt.py:1509`），模型是否真的理解 room 语境未做 A/B。
