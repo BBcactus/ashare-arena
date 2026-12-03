@@ -1,6 +1,6 @@
 ---
 title: 事件驱动底座：通知 / 飞书接入与多通道输出（设计）
-aliases: [event-driven-channels, 飞书接入, 通知事件化, 多通道输出, 通道绑定, event_delivery]
+aliases: [event-driven-channels, 飞书接入, 通知事件化, 多通道输出, 通道绑定, event_delivery, 多IM单选, 折叠卡片]
 status: draft
 updated: 2026-12-03
 tags: [domain/events, domain/notification, domain/agent, doc/design]
@@ -16,7 +16,7 @@ code_anchor: [backend/app/shared/events/application/publish.py, backend/app/shar
 三条落地判断：
 
 1. **输入**：飞书回调适配器只做「验签 / 身份映射 / 去重 / 调现有用例」，最终仍走 `SendDirective`（单聊）或 `SendRoomMessage`（群聊），由它们落 `chat_message` / `chat_room_message` 并发 `human.directive`；`origin=feishu:{open_id}`。不改事件类型、不新建 Feishu 专用队列。
-2. **输出**：`AppendTurnEvents` 在物化回复的同一事务里补发 `agent.reply`（`wake_agents=False`，绝不唤醒别的 agent）；投递规划 hook 为这条事件写 `event_delivery` 行（控制台行直接写终态 `acked`，飞书行 `delivered`）；`DataScheduler` 上的 dispatcher 异步消费飞书 / webhook。
+2. **输出**：`AppendTurnEvents` 在物化回复的同一事务里补发 `agent.reply`（`wake_agents=False`，绝不唤醒别的 agent）；投递规划 hook 为这条事件写 `event_delivery` 行（控制台行直接写终态 `acked`；当前激活 IM 至多一行 `delivered`，多 IM 单选激活见 §2.5 / §4.6）；`DataScheduler` 上的 dispatcher 异步消费飞书 / webhook。
 3. **通知**：现有 `dispatch_on_event` 同事务写站内信的逻辑保留；它额外写一条 `consumer_kind=notification` 的已消费行，并按用户绑定派生 `feishu` 待投递行。站内信同步、外部推送异步，互不拖累。
 
 本片只出设计，不改代码；文中的表结构、接口、行号是下一片实现的落点。
@@ -95,7 +95,7 @@ match_subscription → wake_queue          # :299  唯一的持久化消费队�
 飞书入站适配器 ────────────┤        │
 agent 回复 AppendTurnEvents ┘        ├─→ _run_hooks（同事务、只写 DB）
                                      │     ├─ notification：站内信 + notification 投递行
-                                     │     └─ channel planner：写 event_delivery（delivered）
+                                     │     └─ channel planner：按激活绑定写 event_delivery（至多一条 IM 行）
                                      │
                                      ├─→ match_subscription → wake_queue → agent listener（现有）
                                      │
@@ -139,6 +139,14 @@ agent 回复 AppendTurnEvents ┘        ├─→ _run_hooks（同事务、只�
 4. **不让外部 payload 指定 `agent_id` / `room_id`**：只从绑定表解析，防止越权把消息投给别人的 agent。
 5. **不在事件 hook 里做外部 HTTP**：hook 只写 DB，失败只影响旁路 savepoint。
 6. **不为飞书复制一套「通知」**：飞书只是 `notification` 与 `agent.reply` 的一个 consumer。
+
+### 2.5 三条设计决策（owner 2026-12-03 拍板）
+
+这三条先于实现细节，§4 的投递规划、绑定模型与展示都必须服从：
+
+1. **多 IM 单选激活**：渠道可以配置多个（`feishu`，未来 `wecom` / `dingtalk`），但同一个 agent（或 room）**同一时刻只能开启一个出站 IM**，不允许同时开多个；开新 IM = 自动关闭旧的。选择飞书，就只在飞书对话。这是「单选激活」，不是「全 fan-out」。
+2. **零 session 迁移**：记忆跟 agent 走（agent 工作目录 + 服务端存储），平台自己负责 session 的自动切换；**换 IM 只换收发通道**，人格 / 记忆 / 上下文连续，不存在「导入会话 / 迁移历史」这一步。这一点与其他产品「以 session 为主、多 IM 各自隔离」正相反——我们不需要 session 管理，因为记忆不跟 session 走。
+3. **双推 = 控制台 + 当前开启的 IM**：一条回复同时到控制台和当前激活的 IM；控制台始终有，IM 至多一个。不是「绑了几个通道就推几份」。
 
 ---
 
@@ -235,7 +243,7 @@ def access_for_origin(origin: str) -> AccessLevel:
 
 ---
 
-## 4. 输出侧：回复事件与多通道 fan-out
+## 4. 输出侧：回复事件与投递账本（多 IM 单选激活）
 
 ### 4.1 新事件 `agent.reply`
 
@@ -246,13 +254,14 @@ def access_for_origin(origin: str) -> AccessLevel:
 | `origin` | `agent:{agent_id}` |
 | `dedupe_key` | `reply:{agent_id}:{batch_id}`（一个 turn 只有一条回复事实） |
 | `wake_agents` | `False`（硬闸：回复绝不唤醒别的 agent） |
-| `payload` | `agent_id` / `agent_name?` / `batch_id` / `message_id` / `room_id?` / `room_name?` / `content` / `content_format="markdown"` / `mentions: []` / `reply_to?` / `truncated?` |
+| `payload` | `agent_id` / `agent_name?` / `batch_id` / `message_id` / `room_id?` / `room_name?` / `content` / `content_format="markdown"` / `mentions: []` / `reply_to?` / `truncated?` / `thinking_summary?` / `tool_summary?` |
 
 要点：
 
 - **为什么 P2**：它是「输出事实」，不是风险/告警；不该抢 P0/P1 的注意力，也不该触发任何预算档。
 - **为什么 `wake_agents=False`**：回复是给人/外部通道看的，不是给别的 agent 的社交信号。房间里「谁该被唤醒」已经由 `room.mention` / `room.message` 表达；再让 `agent.reply` 走一遍订阅匹配，会让「A 回复了 owner，B 被叫醒」这种噪音出现。
-- **为什么内容进 payload**：外部 consumer 不应该跨域读 `chat_message`；事件自带渲染后的正文，投递失败重试时也不需要回查业务表。超长正文截断到 16k 字符并标 `truncated=true`；飞书侧按段拆分，见 §7 风险 5。
+- **为什么内容进 payload**：外部 consumer 不应该跨域读 `chat_message`；事件自带渲染后的正文，投递失败重试时也不需要回查业务表。超长正文截断到 16k 字符并标 `truncated=true`；飞书侧组装为折叠卡片，见 §4.9 与 §7 风险 5。
+- **为什么带 `thinking_summary` / `tool_summary`**：飞书卡片要给「思考过程 / 工具调用」两个折叠面板（§4.9），而外部 consumer 不能回查 `conversation_event`。这两个字段是**截断摘要**（不是全文），`AppendTurnEvents` 在本 batch 的 `thinking` / `tool_call` / `tool_result` 事件上就地生成（`turns.py:46-48` 的 `MAX_THINKING_CHARS`、`:569-626` 的 `_collect_blocks` 已有同源数据），完整内容仍只留在控制台。
 - **与 `room.message` / `room.mention` 的关系**：`room.*` 是**社交事实**（房间里谁被 `@`、要不要叫醒），`agent.reply` 是**输出事实**（owner 的哪些通道要收到）。一条群聊回复会同时产生 `room.*` 和 `agent.reply`，这是有意的：两者消费者不同、生命周期不同。外部通道只认 `agent.reply`，所以不会因为 `@` 了三个人就推三次。代价是每条群聊回复多一行事件；事件表是 append-only，这个成本可接受，后续若要合并，再让 `room.*` 从 `agent.reply` 派生。
 - **单聊也必须产**：现在单聊回复完全不产事件（`turns.py:241-247`），这正是「控制台能看、飞书拿不到」的根因。
 
@@ -285,9 +294,12 @@ if self.events is not None:
 |---|---|
 | 单聊，agent 有 owner | `consumer_kind=user`, `consumer_id=owner_user_id`, `mode=targeted`, `status=acked`, `external_ref=chat_message.id`, `payload={message_id}`（内部通道，规划时即终态） |
 | 群聊 | `consumer_kind=room`, `consumer_id=room_id`, `mode=targeted`, `status=acked`, `external_ref=chat_room_message.id` |
-| 绑定 `target_kind=agent` 或 `room` 且 `direction in (outbound, both)` 且 `enabled` | 每个绑定的 `chat_id` 一行 `consumer_kind=feishu`, `consumer_id=chat_id`, `mode=targeted`, `status=delivered`, `payload={receive_id_type:"chat_id", title?, text, format:"text", mention_open_ids?}` |
-| 绑定存在但 `reply_mode=off` 或 `enabled=false` | 可选一行 `status=skipped`, `gate=binding_off` / `binding_disabled`（让「为什么没推」可查） |
+| 当前激活的出站绑定（`target_kind=agent` 或 `room`，`direction in (outbound, both)`，`enabled`；§4.6 单选激活保证同一 target 至多一条） | 该绑定的 `chat_id` **一行** `consumer_kind=feishu`, `consumer_id=chat_id`, `mode=targeted`, `status=delivered`, `payload={receive_id_type:"chat_id", title?, content, thinking_summary?, tool_summary?, format:"card"}` |
+| 绑定存在但休眠（`enabled=false`，已切到别的 IM） | 不写行：休眠是显式状态，不是「漏推」 |
+| 激活绑定但 `reply_mode=off`，或 `mention_only` 且 `payload.mentions` 为空 | 一行 `status=skipped`, `gate=binding_off` / `mention_only`（让「为什么没推」可查） |
 | 没有任何绑定 | 不写 feishu 行；只有控制台行 |
+
+规划时按 target 只取**当前激活**的出站绑定（`enabled=true` 且 direction 含出站），不遍历全部绑定——「开新 IM 自动关闭旧 IM」在应用层完成（§4.6），planner 看到的就是唯一一条；因此一条回复的 feishu 行至多一行。
 
 对通知事件（在 `dispatch_on_event` 内部直接写，不经过 planner，因为它手里才有 `notification.id`）：
 
@@ -310,7 +322,7 @@ CREATE TABLE event_delivery (
     consumer_id     text NOT NULL,       -- 语义见 §5.2
     mode            text NOT NULL,       -- subscription | targeted | broadcast | replay | manual
     pattern         text,                -- 订阅命中的 pattern（agent 路径用）
-    gate            text,                -- 未投递/跳过的闸门：binding_off / binding_disabled / mention_only / duplicate
+    gate            text,                -- 未投递/跳过的闸门：binding_off / mention_only / duplicate
     status          text NOT NULL,       -- delivered | claimed | consumed | acked | skipped | failed
     outcome         text,                -- acted | noop | blocked | partial | expired
     payload         jsonb NOT NULL DEFAULT '{}',  -- 消费侧已渲染内容（标题/正文/格式）
@@ -406,7 +418,7 @@ scheduler.add_interval_job(
 
 复用 `DataScheduler` 已有的冷却、防重入、`task_run` 留痕与异常兜底（`main.py:293` 构造，`:494` 挂到 `app.state`），不新起线程/进程。单进程下 DB 租约已经能防并发重复；未来多进程部署时 `FOR UPDATE SKIP LOCKED` 仍然成立。
 
-### 4.6 绑定模型：agent ↔ 飞书账号/群
+### 4.6 绑定模型：agent ↔ 飞书账号/群（多 IM 单选激活）
 
 两张表，放 `notification` 域（它是现有的「通道」域，且有 `agent_contact` 只读投影，见 `backend/app/notification/domain/ports.py`）。不新建 `channel` 领域，也不放 `identity`（`identity` 管认证/配额，不管聊天路由）。
 
@@ -447,6 +459,21 @@ scheduler.add_interval_job(
 - 通知：`binding(external_type=user, external_id=ou_xxx, target_kind=user, target_id=<user_uuid>, direction=outbound, notify=true)`
 - 身份：`identity(open_id=ou_xxx, user_id=<user_uuid>, trusted=true)`
 
+**单选激活（owner 2026-12-03 拍板，§2.5 决策 1）**
+
+- 多 IM 可以**配置**（`channel` 枚举未来扩 `wecom` / `dingtalk`），但**同一时刻一个 target（agent 或 room）至多一条 `enabled` 的出站绑定**（`direction in (outbound, both)`）。这是「单选激活」，不是「全 fan-out」。
+- **开启新 IM = 自动关闭旧 IM**：应用层在同一事务里按「先关旧 → 再开新」执行，中间不出现两条同时 `enabled`；切换成功后旧通道休眠（不进不出站），不需要迁移 session（§2.5 决策 2）。
+- 唯一/部分索引兜底（并发切换时应用层「先查再写」会漏，必须靠库约束）：
+
+  ```sql
+  CREATE UNIQUE INDEX ux_channel_binding_active_outbound
+      ON channel_binding (target_kind, target_id)
+      WHERE enabled AND direction IN ('outbound', 'both');
+  ```
+
+  并发切换撞唯一键时应用层重试「关旧 → 开新」，不把错误吞掉。`target_kind=user` 的通知绑定（`direction=outbound`）同样受约束：一个用户同一时刻只启用一个通知通道。
+- **入站同样休眠**：绑定 `enabled=false` 后，该通道的消息**不落库、不产 `human.directive`、不唤醒 agent**；旧 IM 里的人再发消息走 403 + `channel.inbound_rejected` 审计，而不是被悄悄转到新通道。切 IM 只换收发通道，人格 / 记忆 / 上下文连续。
+
 约束与边界：
 
 - 绑定只能用**自己拥有的** agent/room（`owner_user_id` 校验）；管理员可以代配，落审计。
@@ -455,14 +482,15 @@ scheduler.add_interval_job(
 - 绑定变更审计：`action=channel.bind/unbind/update`，`actor_type=user|admin`，`detail={channel, external_id, target_kind, target_id, before, after}`。
 - 飞书应用凭据是**平台级**（一个 app），绑定是**用户级**；不给每个用户配独立 app，避免租户 token 管理爆炸。
 
-### 4.7 双推语义
+### 4.7 双推语义：控制台 1 行 + 激活 IM 至多 1 行
 
-- **一条回复 = 一个 `agent.reply` 事件 = N 个 delivery 行**。控制台行在发布事务内直接写终态 `acked`（`consumed_at=acked_at=now`）；飞书行 `delivered`，由 dispatcher 异步发送后 `acked`。
+- **一条回复 = 一个 `agent.reply` 事件 = 控制台 1 行 + 当前激活 IM 至多 1 行**（owner 2026-12-03 拍板，§2.5 决策 3）。控制台行在发布事务内直接写终态 `acked`（`consumed_at=acked_at=now`）；飞书行 `delivered`，由 dispatcher 异步发送后 `acked`。**不是「每个绑定一行」**：一个 target 同时只开一个出站 IM（§4.6 单选激活），绑了几个通道也不会推几份。
+- **切 IM = 激活另一条绑定、旧的自动休眠**：旧绑定 `enabled=false` 后不再出站（planner 不为它写 delivery 行），也不再入站（消息不落库、不产事件、不唤醒）。换的只是收发通道，记忆与上下文不迁移（§2.5 决策 2）。
 - **控制台不因飞书失败而失败**：飞书 5xx / token 过期只影响自己的 delivery 行；控制台消息已经落库。反过来，控制台物化失败会回滚整个事务，飞书行也不会存在（不会出现「飞书收到、控制台没有」）。
 - **不保证跨通道顺序**：控制台同步、飞书异步；飞书内部按 delivery `id` 顺序发送，避免同一会话乱序（handler 可按 `consumer_id` 串行化，Phase 2 再做）。
 - **内容快照**：双推的是同一条回复的同一份文本；Phase 1 不同步后续编辑/撤回。撤回是控制台动作，飞书侧保留原消息（或 Phase 2 发撤回事件）。
 - **`reply_mode`**：`mirror` 推所有回复；`mention_only` 只在 `payload.mentions` 非空时推；`off` 不推。群聊默认 `mirror`（owner 想看 agent 在群里说了什么），如果嫌吵可改 `mention_only`。
-- **无绑定**：只落控制台，不推飞书；事件中心仍能看到 `agent.reply` 与 `user`/`room` 行。
+- **无激活绑定**：只落控制台，不推飞书；事件中心仍能看到 `agent.reply` 与 `user`/`room` 行。
 - **失败兜底**：终态 `failed` 可在事件中心手动重试；Phase 2 可发 `system.channel_delivery_failed`（P1）让 owner 的站内信知道「飞书那条没发出去」，形成「通知本身也是事件」的闭环。
 
 ### 4.8 通知接入路径
@@ -479,13 +507,27 @@ event → dispatch_on_event (dispatch.py:159)
 扩展（同一 hook 内，仍然只写 DB）：
 
 1. 写完站内信后，写 `event_delivery(consumer_kind=notification, consumer_id=recipient_user_id, status=acked, external_ref=notification.id)`。
-2. 查该用户的 `channel_binding(external_type=user, target_kind=user, notify=true, enabled=true)`；命中就为每个 `open_id` 写 `event_delivery(consumer_kind=feishu, status=delivered, payload={title, body})`。
+2. 查该用户的 `channel_binding(external_type=user, target_kind=user, notify=true, enabled=true)`；单选激活保证同一用户至多一个启用的通知绑定（§4.6），命中就为它的 `open_id` 写一行 `event_delivery(consumer_kind=feishu, status=delivered, payload={title, body})`。
 3. dispatcher 的 feishu handler 把 `payload.title/body` 拼成一条文本消息发出；失败重试与回复镜像共用同一套退避。
 4. `notify_operators`（`dispatch.py:110`，`system.data_gap` + `scope=freshness`）对每个 active user 同样写 `notification` 行；飞书只在有绑定时派生，避免给所有运营者群发。
 
 为什么不让通知也走 dispatcher 写站内信：站内信必须与事件同事务（刷新页面立刻能看到），外部推送必须异步（不能占事务）。这个拆分是刻意的；`notification` 行在账本里记为 `acked`，只是把「已经写过」记下来，不是让 dispatcher 再写一遍。
 
 通知的输入面仍然只有 7 类白名单事件（`templates.py:27`）。飞书接入不扩大白名单；「agent 回复」不是通知，走 `agent.reply` 的独立路径。后续若要「比赛结果/风控」也推飞书，加的是白名单或新的通知模板，不是新的飞书链路。
+
+### 4.9 飞书出站展示：interactive card + 折叠面板（档 2）
+
+owner 2026-12-03 拍板：飞书侧用**档 2 折叠卡片**——最终回复始终展开，思考过程与工具调用各收进一个默认收起的折叠面板。
+
+- **卡片结构**（`interactive` card）：
+  - 主体：最终回复正文，`lark_md` 渲染，始终展开；
+  - 折叠面板 1「思考过程」：默认收起，放截断摘要；
+  - 折叠面板 2「工具调用」：默认收起，放截断摘要（工具名 × 次数 + 状态，或按时间线一行一个）。
+- **为什么必须是 card**：飞书 `text` / `post` 消息没有折叠能力——思考与工具调用要么全铺（几千 token、刷屏），要么全丢（丢信息）。只有 `interactive` 的 `fold`（可折叠面板）能同时做到「默认收起 + 需要时可展开」。
+- **摘要从哪来**：`AppendTurnEvents` 在本 batch 的 `thinking` / `tool_call` / `tool_result` 事件上已经有同源数据（`turns.py:46-48` 的 `MAX_THINKING_CHARS`、`:569-626` 的 `_collect_blocks`）；`agent.reply.payload` 带 `thinking_summary`（截断到约 500 字，保留首尾）与 `tool_summary`（`[{name, status, count?}]` 或渲染好的一行摘要）。**完整内容仍只在控制台**（`meta.blocks` 的 thinking 全文与工具卡），卡片上写一句「完整内容见控制台」。
+- **容量**：飞书卡片单个文本元素有大小上限，几千 token 的思考与几 KB 的工具 JSON 装不进卡片。折叠面板只放摘要，不为了塞进卡片而二次调用 LLM 摘要（增加延迟与不确定性）。
+- **delivery payload 口径**：`event_delivery.payload` 用 `format="card"` + `card={title?, content, thinking_summary?, tool_summary?}`；`feishu` handler 负责组装飞书 card JSON，事件中心展示同一份结构化内容。
+- **失败与降级**：卡片发送失败走 §4.5 的退避重试；若卡片结构被飞书拒绝（schema 校验），handler 降级为 `post` / `text` 只发最终回复（省略两个折叠面板），并在 `last_error` 与 `channel.outbound` 审计里留痕，不整条丢弃。
 
 ---
 
@@ -527,8 +569,9 @@ event → dispatch_on_event (dispatch.py:159)
 |---|---|---|---|---|---|---|---|
 | owner（控制台） | user | targeted | acked | — | 0 | chat_message:123 | — |
 | 飞书群「A 股讨论」 | feishu | targeted | acked | — | 1 | om_xxx | — |
-| 飞书单聊 | feishu | targeted | failed | — | 5 | — | 403 tenant token expired |
+| 飞书单聊（另一条事件） | feishu | targeted | failed | — | 5 | — | 403 tenant token expired |
 
+- 前两行是同一条事件的投递（控制台 + 当前激活的群）；第三行是另一条事件在 agent 切换到单聊激活后的失败样例——同一 target 不会同时有群和单聊两条激活行（§4.6 单选激活）。
 - L1 总事件中心（admin）：所有 kind；L2 agent 事件中心（owner）：`agent` + 该 owner 的 `user`/`feishu` 行。分层口径引用 `event-hub-layered-closed-loop.md`，不重复展开。
 - 「为什么没推」= `status=skipped` + `gate`；「推了但没成功」= `status=failed` + `last_error` + `attempts`。
 - 手动重试：`POST /api/v1/admin/events/deliveries/{id}/retry` 把 `failed` 的 `next_attempt_at` 置 `now()`、`attempts` 归零（或新增一条 `mode=replay` 行），落审计。
@@ -557,7 +600,7 @@ event → dispatch_on_event (dispatch.py:159)
 |---|---|---|
 | **S1 账本 + 回复事件** | 迁移 `event_delivery`；`EventStorePort.add_deliveries`；`PlanChannelDeliveries`（只写 `user`/`room` 行）+ `dispatch_on_event` 补 `notification` 行；`agent.reply` 事件；单测 | 单聊/群聊回复各产生 1 条 `agent.reply` + 对应控制台 `acked` 行；控制台行为不变；事件详情能看到投递矩阵 |
 | **S2 飞书入站** | `channel_binding` / `channel_identity` 迁移；验签/解密/challenge；`POST /api/v1/channels/feishu/events`；`origin=feishu:`；`@` 结构化映射；审计 | 飞书单聊文本 → `chat_message` + `human.directive`（origin=feishu）→ agent 被唤醒；重复回调不产生第二条；未绑定 403 |
-| **S3 飞书出站** | `FeishuClient`（tenant token 缓存/重试）；`feishu` handler；`delivery-dispatch` interval job；回复镜像；`external_ref` | 单聊回复在飞书出现一次；飞书挂掉时控制台不受影响；失败行在事件中心可见并可重试 |
+| **S3 飞书出站** | `FeishuClient`（tenant token 缓存/重试）；`feishu` handler（折叠卡片，§4.9）；`delivery-dispatch` interval job；回复镜像；`external_ref` | 单聊回复在飞书以卡片出现一次（思考/工具两个折叠面板默认收起）；飞书挂掉时控制台不受影响；失败行在事件中心可见并可重试 |
 | **S4 通知 → 飞书** | `notify_owner` 补 `notification` 行 + 用户绑定派生 `feishu` 行；通知模板复用 | `risk.stop_loss` → 站内信 + 飞书单聊；标题/正文与模板一致；无绑定只发站内信 |
 | **S5 可观测/运营** | 投递矩阵 API/UI；手动重试；指标；`system.channel_delivery_failed`（可选）；文档同步 `event-catalog` / `data-model` / `api-reference` / `changelog` | 管理端能按 kind/status 过滤；重试成功；指标有数；`check_docs.py` 0 error 0 warning |
 
@@ -571,10 +614,10 @@ event → dispatch_on_event (dispatch.py:159)
 2. **`access_for_origin` 放宽的风险**：把 `feishu:` 纳入 FULL 等于给一条新路径 full 权限。必须保证只有入站适配器能构造该 origin，并加静态检查 + 审计；Phase 2 群里多人时立刻切到 `feishu:owner:` / `feishu:member:`。
 3. **飞书群里的非平台用户**：Phase 1 只接受 `channel_identity` 映射过的发送者；未映射的人说话会被拒绝/忽略，产品上要说明「这个群目前只服务已绑定用户」。跨用户群聊是 Phase 2，和 `agent-room-event-hub.md` 的 Phase 2 一起做。
 4. **群聊回复双事件（`room.*` + `agent.reply`）**：事件量增加、事件中心同一条回复出现两行。这是「社交事实 vs 输出事实」的刻意拆分；若噪音不可接受，后续让 `room.*` 由 `agent.reply` 派生，或把 `room.message` 降为内部事件。
-5. **长回复 / Markdown**：飞书单条消息有长度上限；Phase 1 按段落拆成多条（保持顺序），Markdown 先降级为纯文本，Phase 2 再用 interactive card 的 `lark_md`。拆分会产生多条飞书消息，`external_ref` 存第一条并记 `parts` 数。
+5. **长回复 / 卡片容量**：飞书消息与卡片元素都有长度上限。Phase 1 已用 interactive card（§4.9）：最终回复走 `lark_md`，保留 Markdown 结构，不再降级为纯文本；**思考 / 工具调用装不进卡片**，`fold` 折叠面板只放截断摘要，完整内容留在控制台并在卡片上注明。最终回复超长时按段落拆成多张卡片（保持顺序），`external_ref` 存第一条并记 `parts` 数。
 6. **公网回调与密钥**：飞书 webhook 需要公网 HTTPS；本地开发用隧道。签名密钥只进环境变量；日志脱敏；回调限流（按 chat + 全局）防重放/打爆。
 7. **单进程 dispatcher**：当前部署是单进程，DB 租约足够；多进程时 `FOR UPDATE SKIP LOCKED` 仍正确，但需要监控 `claimed` 超租约的行（复用 `ReapStaleClaims` 的思路）。
-8. **通知 fan-out 量**：`notify_operators` 给所有 active user 写行 + 飞书行，用户多时行数增长。Phase 1 只对 `notify=true` 的绑定派生飞书；站内信行保持现状。
+8. **通知派生量**：`notify_operators` 给所有 active user 写行 + 飞书行，用户多时行数增长。Phase 1 只对 `notify=true` 的绑定派生飞书；站内信行保持现状。
 9. **飞书应用权限/审核**：需要 `im:message`（收）、`im:message:send_as_bot`（发）等权限，企业自建应用审核周期不确定；上线前先用测试企业验证 token 刷新与回调重试。
 10. **绑定 UI 归属**：Phase 1 先做 owner API + 管理端只读列表；用户端「我的 Agent → 连接飞书」页面放 S5，避免一开始就做完整 OAuth。
 11. **编辑/撤回不同步**：控制台撤回后飞书仍保留原消息。Phase 1 明确不支持；Phase 2 用 `channel.message_recalled` 事件 + 飞书撤回 API，不修改历史 `agent.reply`。
