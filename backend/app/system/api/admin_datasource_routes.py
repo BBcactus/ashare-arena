@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Request
@@ -147,9 +148,11 @@ async def admin_source_gaps(
     session: _SessionDep,
     data_point: str | None = None,
 ):
-    """当日未解决的采集缺口（`market_data_gap`，P3）；可按数据点过滤。"""
+    """最近 7 个自然日内未解决的采集缺口（`market_data_gap`，P3）；可按数据点过滤。"""
     day = now_cn().date()
-    gaps = await SqlDataHealthRepository(session).open_source_gaps(day)
+    gaps = await SqlDataHealthRepository(session).open_source_gaps(
+        since=day - timedelta(days=7), until=day
+    )
     rows = [gap.to_payload() for gap in gaps]
     if data_point:
         rows = [row for row in rows if row["data_point"] == data_point]

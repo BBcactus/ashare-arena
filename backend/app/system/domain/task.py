@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import Any, Protocol
@@ -55,6 +55,30 @@ KINDS = (KIND_DAILY, KIND_INTERVAL, KIND_MATCHER)
 
 # 「下一个交易日」最多往后看多少天（春节等长假也够）
 MAX_NEXT_RUN_LOOKAHEAD_DAYS = 30
+
+#: 周更任务本周内重试的退避序列（秒）：30m → 1h → 2h → 4h；用完即当日停止。
+#: 放在 domain 是为了让「调度器真实 gate」与「后台 next_run 展示」共用同一份计算，
+#: 避免展示值与实际重试时点漂移（`DataScheduler._weekly_retry_wait` 与
+#: `next_run_at` 都调 `weekly_retry_backoff`）。
+WEEKLY_BACKOFF_SECONDS = (1800.0, 3600.0, 7200.0, 14400.0)
+#: 周更任务每天最多尝试次数（含首跑）。失败计数持久化在 task_run 里，重启不清零。
+WEEKLY_MAX_ATTEMPTS_PER_DAY = len(WEEKLY_BACKOFF_SECONDS)
+
+
+def weekly_retry_backoff(
+    attempt_count: int,
+    backoff_seconds: Sequence[float] = WEEKLY_BACKOFF_SECONDS,
+) -> float:
+    """今天已尝试 `attempt_count` 次后，距下一次尝试需要的冷却秒数。
+
+    索引口径与调度器 gate 完全一致：第 1 次尝试后用首档（30m），第 4 次用末档（4h）。
+    `attempt_count=0` 也按首档（首次尝试不受退避限制，仅供展示兜底）。
+    """
+    if not backoff_seconds:
+        return 0.0
+    index = min(max(attempt_count, 1), len(backoff_seconds)) - 1
+    return float(backoff_seconds[index])
+
 
 _SLUG_RE = re.compile(r"[^a-z0-9_]+")
 
@@ -100,6 +124,39 @@ def _seconds_label(seconds: float) -> str:
     return str(int(seconds)) if float(seconds).is_integer() else f"{seconds:g}"
 
 
+def _next_daily_slot(
+    start: date,
+    at: time,
+    now: datetime,
+    is_trading_day: Callable[[date], bool] | None,
+) -> datetime | None:
+    """从 `start` 起找第一个「交易日且晚于 now」的 `at` 时点。"""
+    for offset in range(MAX_NEXT_RUN_LOOKAHEAD_DAYS + 1):
+        day = start + timedelta(days=offset)
+        candidate = datetime.combine(day, at, tzinfo=now.tzinfo)
+        if candidate <= now:
+            continue
+        if is_trading_day is not None and not is_trading_day(day):
+            continue
+        return candidate
+    return None
+
+
+def _attempts_on(
+    attempts: Sequence[datetime] | None,
+    day: date,
+    tzinfo: Any,
+) -> list[datetime]:
+    """挑出 `day`（按 `now` 的时区）当天的尝试时刻，naive 值按 `now` 的时区解释。"""
+    same_day: list[datetime] = []
+    for attempt in attempts or ():
+        moment = attempt if attempt.tzinfo is not None else attempt.replace(tzinfo=tzinfo)
+        moment = moment.astimezone(tzinfo)
+        if moment.date() == day:
+            same_day.append(moment)
+    return same_day
+
+
 def next_run_at(
     kind: str,
     *,
@@ -108,25 +165,62 @@ def next_run_at(
     interval_seconds: float | None = None,
     last_started_at: datetime | None = None,
     is_trading_day: Callable[[date], bool] | None = None,
+    weekly: bool = False,
+    week_done: bool = False,
+    weekly_attempts: Sequence[datetime] | None = None,
+    backoff_seconds: Sequence[float] = WEEKLY_BACKOFF_SECONDS,
+    max_attempts_per_day: int = WEEKLY_MAX_ATTEMPTS_PER_DAY,
 ) -> datetime | None:
     """下一次执行时刻（展示用，允许 null）。
 
     - daily：今天 `at` 还没到且今天是交易日 → 今天；否则沿 `is_trading_day` 往后找，
       日历缺失（`is_trading_day is None`）时按每天都是交易日；
+    - weekly：本周**尚无成功记录**时，展示值复用调度器 gate 的同一套计算——
+      今天已尝试 N 次 → `最后一次尝试的 started_at + 第 N 档退避`
+      （`weekly_retry_backoff`，30m→1h→2h→4h）；今天已达上限（N ≥ 4）→
+      下一个交易日的 `at`。本周已成功则跳到下周第一个交易日；
     - interval / matcher：上次开始 + 间隔；从未跑过返回 None（页面显示「待跑」）。
     """
     if kind == KIND_DAILY:
         if at is None:
             return None
-        for offset in range(MAX_NEXT_RUN_LOOKAHEAD_DAYS + 1):
-            day = now.date() + timedelta(days=offset)
-            candidate = datetime.combine(day, at, tzinfo=now.tzinfo)
-            if candidate <= now:
-                continue
-            if is_trading_day is not None and not is_trading_day(day):
-                continue
-            return candidate
-        return None
+        if weekly and not week_done:
+            if is_trading_day is not None and not is_trading_day(now.date()):
+                # 非交易日 gate 根本不放行（`tick` 只跑 trading_day_only=False 的任务），
+                # 展示值必须是下一个交易日的 `at`，不能显示今天一个不会启动的时刻。
+                return _next_daily_slot(now.date(), at, now, is_trading_day)
+            attempts = _attempts_on(weekly_attempts, now.date(), now.tzinfo)
+            if len(attempts) >= max_attempts_per_day:
+                # 今天次数用尽：gate 当天不会再放行，展示下一个交易日的时点。
+                return _next_daily_slot(
+                    now.date() + timedelta(days=1), at, now, is_trading_day
+                )
+            if attempts:
+                # 与 gate 一致：最后一次尝试的**开始时刻** + 当天第 N 档退避。
+                retry_at = max(attempts) + timedelta(
+                    seconds=weekly_retry_backoff(len(attempts), backoff_seconds)
+                )
+                # 退避可能早于今天的 `at`（例如 at 前手动触发过一次）：调度器 tick
+                # 在 `at` 之前不会放行，展示值必须等 `at`，否则显示一个永不启动的时刻。
+                today_slot = datetime.combine(now.date(), at, tzinfo=now.tzinfo)
+                if today_slot > now and (
+                    is_trading_day is None or is_trading_day(now.date())
+                ):
+                    return max(retry_at, today_slot)
+                return retry_at
+            if weekly_attempts is not None:
+                # 今天 0 次尝试：只要今天的 `at` 已过、且今天是交易日，gate 下一 tick
+                # 就会放行。展示值必须与 gate 一致（返回 now），不能显示下一交易日。
+                today_slot = datetime.combine(now.date(), at, tzinfo=now.tzinfo)
+                if today_slot <= now and (
+                    is_trading_day is None or is_trading_day(now.date())
+                ):
+                    return now
+        start = now.date()
+        if weekly and week_done:
+            # 下周一之后第一个交易日（无日历就按周一）
+            start = now.date() + timedelta(days=7 - now.date().weekday())
+        return _next_daily_slot(start, at, now, is_trading_day)
     if kind not in (KIND_INTERVAL, KIND_MATCHER):
         return None
     if interval_seconds is None or last_started_at is None:
@@ -175,6 +269,9 @@ class TaskView:
     enabled: bool
     running: bool
     next_run: datetime | None = None
+    #: 周更任务：`task_run` 的尝试/成功状态是否已恢复。False = next_run 暂不可信（null）；
+    #: None = 非周更任务（字段不适用）。
+    weekly_history_ready: bool | None = None
     last: dict[str, Any] | None = field(default=None)
 
     def to_payload(self) -> dict[str, Any]:
@@ -185,6 +282,7 @@ class TaskView:
             "enabled": self.enabled,
             "running": self.running,
             "next_run": to_beijing_iso(self.next_run) if self.next_run else None,
+            "weekly_history_ready": self.weekly_history_ready,
             "last": dict(self.last) if self.last else None,
         }
 

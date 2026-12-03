@@ -124,7 +124,7 @@ code_anchor: [backend/app/marketdata/infrastructure/registry.py, backend/app/mar
 
 - 板块日线：`SyncSectorDaily`（`sync.py:129`）→ `get_sector_flow`（`eastmoney.py:1429`，`clist/get`）；行业可降级新浪 `SinaSectorAdapter.get_sector_flow`（`sina.py:53`，仅行业、仅当日、无主力净流入），装配在 `container.py:381` 的 `LocalSectorFlowAdapter`。
 - 板块资金流历史：`SyncSectorFlowHistory`（`sync.py:262`）→ `get_sector_flow_history`（`eastmoney.py:1537`），**必须走 `fflow/daykline/get`**（板块 `kline/get` 的 f62 恒 0）；无备源。
-- 板块成分：`SyncSectorMembers`（`sync.py:368`）→ `get_sector_members`（`eastmoney.py:1478`，`clist/get`）；无备源。
+- 板块成分：`SyncSectorMembers`（`sync.py:372`）→ `get_sector_members`（`eastmoney.py:1478`，`clist/get`）；无备源。
 - 池内资金流：`SyncPoolFlow`（`sync_daily_tables.py:270`）是纯派生（读已落库的池子/个股资金流/板块资金流/成分），不打上游。
 - 失败：单板块失败记 gap 继续，全空 missing（`sync.py:144-152`、`:351`、`:375` 附近）。
 - provenance：`SectorFlowDaily` 有 `source`（`models.py:323`）；`SectorDaily` / `SectorMember` / `PoolFlow` 无 `source`。
@@ -153,7 +153,7 @@ code_anchor: [backend/app/marketdata/infrastructure/registry.py, backend/app/mar
 
 ### 3.11 两融 `margin_trade_daily`（附加）
 
-- 采集：`SyncMarginTrade`（`sync_daily_tables.py:184`）→ `get_margin_trades`（`eastmoney.py:1586`），datacenter `RPTA_RZRQ_LSHJ` 最新一行；T+1 发布。
+- 采集：`SyncMarginTrade`（`sync_daily_tables.py:184`）→ `get_margin_trades`（`eastmoney.py:1586`），datacenter `RPTA_RZRQ_LSHJ` 最近 5 个交易日逐行 upsert；T+1 发布。
 - 无备源；失败 missing，北向/额度/标的数记结构性 gaps（`sync_daily_tables.py:211-247`）。
 - provenance：无 `source` 列（`models.py:635-651`）。
 

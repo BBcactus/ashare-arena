@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Any, Protocol
 
@@ -63,5 +64,28 @@ class TaskRunWriterPort(Protocol):
 
         返回 None = 读取失败（无法确认哪些任务跑过）。调用方必须按「未知」处理并
         跳过自动补跑，不能把读取失败当成「今天什么都没跑」——那正好会触发全量采集。
+        """
+        ...
+
+    async def successful_result_variants(
+        self, *, since: datetime, task_names: Sequence[str]
+    ) -> dict[str, list[Any]] | None:
+        """`since` 之后这些任务的**全部**成功结果（按 `started_at` 从新到旧）。
+
+        周更门禁用：判定的是「本周内是否存在一次完整成功」，而不是「最近一次是否成功」——
+        先完整成功、后手动 partial 不能被后者遮住。只取 weekly 任务的名字，量很小。
+        返回 None = 读取失败，调用方按「未知」处理。
+        """
+        ...
+
+    async def attempt_times_since(
+        self, *, since: datetime, task_names: Sequence[str]
+    ) -> dict[str, list[datetime]] | None:
+        """`since` 之后这些任务的**全部**尝试（`ok` + `error`）开始时间（新→旧）。
+
+        周更「今天已尝试几次」用：`error` 行没有 result，但同样占用当天的尝试次数；
+        重启后必须从 `task_run` 恢复，否则每天重启一次就能绕过每日上限。
+        只看 `ok` / `error`：`running` 是本进程或孤儿行，由 `abandon_running` 收尾后再计。
+        返回 None = 读取失败，调用方按「未知」处理。
         """
         ...

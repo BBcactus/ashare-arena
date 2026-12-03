@@ -38,13 +38,14 @@ float_shares        bigint NULL  -- 流通股本（股）；停牌/无价时 NUL
 float_shares_as_of  date   NULL  -- 该股本值的快照日（= 采集时的最新交易日，不是除权日）
 ```
 
-> **上市日写入（2026-11-24，item 193）**：`listed_date` 由每日 15:15 的 `float-shares` 任务（CLI 别名 `securities`）
+> **上市日写入（2026-11-24，item 193）**：`listed_date` 由 15:15 的 `float-shares` **周更**任务（CLI 别名 `securities`；
+> 每个自然周成功一次后不再跑，本周未成功时按 30m→1h→2h→4h 退避重试、每天最多 4 次）
 > 从东财 `clist/get` 的 `f26`（YYYYMMDD）写入：新代码**拿到真实上市日才 INSERT**；已有行只在 `listed_date IS NULL`
 > 时补，已有非空值一律不覆盖（与上游不一致只 warning，不改库）。**上市日由主数据同步写入，兜底顺序不变**：
 > `securities.listed_date` → `kline_daily` 最早日 → 东财 F10 `LISTING_DATE`（`infrastructure/listing.py`）。
 > 上游没给（待上市/申购中，`f26` 为 `-`）就留 NULL，绝不用 kline 首日或「今天」顶替。
 >
-> **流通股本与换手率（2026-11-24，item 172）**：`float_shares` 由每日 15:15 的 `float-shares` 任务刷新，
+> **流通股本与换手率（2026-11-24，item 172）**：`float_shares` 由 15:15 的 `float-shares` **周更**任务刷新，
 > 来源是东财 `clist/get` 的 `f21`（流通市值）÷ `f2`（最新价），逐只与 `stock/get` 的 `f85` 核对一致（平安银行 19,405,684,991）。
 > **换手率不在库里存列，读出时算**：`turnover_rate = 当日 volume(股) / float_shares(股)`，
 > 返回 RATIO（0.0150 = 1.50%），量化到小数点后 4 位；任一侧缺失或 ≤0 → **NULL**（不是 0）。
@@ -590,9 +591,19 @@ ingested_at         timestamptz
 > 额度余额不再披露、两融标的数不在 `RPTA_RZRQ_LSHJ` 返回里。三列已删，表名从 `margin_north_daily` 改成
 > `margin_trade_daily`（ALTER TABLE RENAME，存量行保留），名实一致。北向口径若将来要接，另建表，不要往这里塞。
 >
-> **生产者（2026-11-23 起）**：`margin` 日更任务，16:25（排在 16:30 新鲜度守卫之前）从东财 datacenter `RPTA_RZRQ_LSHJ` 取**最新一行**
-> upsert（按 `trade_date` 幂等，只补最新、不做历史回补）。上游只提供三列：`RZYE` 融资余额、`RQYE` 融券余额、
+> **生产者（2026-11-23 起）**：`margin` 日更任务，16:25（排在 16:30 新鲜度守卫之前）从东财 datacenter `RPTA_RZRQ_LSHJ` 取**默认最近 5 个交易日**
+> 逐行 upsert（按 `trade_date` 幂等）。5 行是**本项目的默认选择**（`SyncMarginTrade(days=5)`），不是上游上限：
+> 上游按 `pageSize` 分页（实测 `pageSize=8` 返回 8 个交易日、`count=4049`、`pages=507`，`pageNumber=2` 能取更早历史），
+> 需要时可加大 `days` 或翻页回补。窗口内多行而不是只写最新一行：某天进程不在/上游晚发，下一轮会把漏的那天补上（自愈）；
+> 上游某天金额返回 NULL 时用 `COALESCE(新值, 旧值)` 保留库内已有金额，不会把历史行清空。
+> 窗口外若要回补需显式加大 `days`/翻页（日常任务不做）。上游只提供三列：`RZYE` 融资余额、`RQYE` 融券余额、
 > `RZRQYE` 两融余额，单位**元**。新鲜度判定容一天滞后（`TableSpec.allowed_lag_days=1`），因为 T+1 发布本身就会比最近交易日慢一天。
+>
+> **16:25 可用性实测（2026-12-02 16:25 CST，`task_run` + 表数据）**：该次任务拿到的最新 `TRADE_DATE=2026-12-01`，
+> 期望交易日 `2026-12-02`，`lag_trading_days=1` —— T+1 发布在 16:25 已可取，时点可用。对照证据：
+> 2026-12-01 16:25 那次因 `Temporary failure in name resolution` 失败；而 11-30 那一行（12-01 发布）因此漏写，
+> 12-02 的旧逻辑只写最新一行（12-01），11-30 就永久缺了。改成窗口内逐行 upsert 后，下一轮会一并补上 11-30。
+> 这也是「只写最新一行」必须改掉的原因。
 >
 > **存量口径已归一（item 155，2026-11-24）**：11-06 ~ 11-18 的 9 行来自 2026-11-19 的旧
 > importer（`backend/scripts/import_from_longtou.py`，已删除），金额列原样存的是源库的「亿元」
@@ -604,7 +615,8 @@ ingested_at         timestamptz
 > **单位判据与守卫**：`margin_amounts_look_yuan()`（`app/marketdata/domain/models.py`）只做量级判断——
 > 非空金额绝对值必须 ≥ `MARGIN_YUAN_FLOOR`（1e9，10 亿元）。单日全市场两融余额是万亿量级
 > （≈2e12），亿元口径只有万量级（≈2e4），中间没有灰色地带。三处生效：
-> ①`SyncMarginTrade.execute` 拿到亿元量级就返回 `gap`、不落库；②`SqlSyncRepository.upsert_margin_trade`
+> ①`SyncMarginTrade.execute` 最新一行是亿元量级就整体返回 `gap`、不落库；窗口内其它行按行跳过并在 `gap` 里点名；
+> ②`SqlSyncRepository.upsert_margin_trade`
 > 是所有写入的收口点，量级不对直接 `ValueError` 拒写；③`backend/tests/test_margin_units.py`
 > 对真库整表断言「不存在亿元行」（连不上库则 skip）。
 >
@@ -807,7 +819,7 @@ updated_at / ingested_at        timestamptz
 | `data_point` TEXT NOT NULL | | 数据点 = 采任务名（如 `pools` / `index:sh` / `sector-flow` / `kline`）；集合竞价例外地写端点 id `auction`（与 `datasource` 目录一致，任务 `auction-snapshot` 与端点一一对应） |
 | `code` TEXT NOT NULL DEFAULT `''` | | 个股/指数代码；整批失败留空 |
 | `source` TEXT NOT NULL DEFAULT `''` | | 失败源；全源失败留空（表示「没有可用源」） |
-| `error_type` TEXT NOT NULL | | `timeout` / `http_5xx` / `rate_limited` / `blocked` / `empty` / `insufficient_rows` / `parse_error` / `all_sources_failed` |
+| `error_type` TEXT NOT NULL | | `timeout` / `http_5xx` / `rate_limited` / `blocked` / `empty` / `insufficient_rows` / `unit_mismatch` / `parse_error` / `all_sources_failed` |
 | `attempts` INTEGER NOT NULL DEFAULT 1 | | 同一 `(交易日, 数据点, 代码, 源)` 重复失败累加，不新增行 |
 | `first_seen_at` / `last_seen_at` TIMESTAMPTZ | | 首次 / 最近一次出现缺口 |
 | `resolved_at` TIMESTAMPTZ | | 成功回填后置值；NULL = 未解决 |

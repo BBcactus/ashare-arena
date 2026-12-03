@@ -220,6 +220,30 @@ def test_chunk_size_is_derived_from_column_count(monkeypatch: pytest.MonkeyPatch
     assert len(result.inserted) == 5
 
 
+def test_new_insert_rows_count_toward_float_updated() -> None:
+    """空库首次全量全是 INSERT：带股本的行走新行也必须计入覆盖率分子。"""
+    rows = [_master(f"{i:06d}", listed=date(2026, 11, 10), shares=100) for i in range(1, 6)]
+    session = _ChunkSession()
+
+    result = _chunk_result(session, rows)
+
+    assert len(result.inserted) == 5
+    assert result.float_updated == 5
+
+
+def test_insert_rows_without_float_shares_do_not_count() -> None:
+    rows = [
+        _master("600001", listed=date(2026, 11, 10), shares=100),
+        _master("600002", listed=date(2026, 11, 10)),  # 停牌/无价 → 股本 NULL
+    ]
+    session = _ChunkSession()
+
+    result = _chunk_result(session, rows)
+
+    assert len(result.inserted) == 2
+    assert result.float_updated == 1
+
+
 # ------------------------------------------------------------------ 落库用例
 class _Port:
     def __init__(self, rows: list[SecurityMaster] | Exception) -> None:
@@ -291,6 +315,35 @@ async def test_sync_securities_reports_insert_fill_and_skip() -> None:
     assert result.gap is not None and "301661" in result.gap and "待上市" in result.gap
 
 
+async def test_pending_listing_is_normal_and_not_partial() -> None:
+    """待上市/申购中的票每周都会有几只：只报 gap，不能算 partial（否则周更天天重拉全市场）。"""
+    rows = [_master(f"6000{i:02d}", listed=date(2026, 11, 10), shares=100) for i in range(10)]
+    repo = _Repo(
+        SecuritySyncResult(
+            upstream=10,
+            float_updated=10,  # 股本覆盖齐
+            skipped_no_date=("301661",),
+            listed_null_before=1,
+        )
+    )
+    result = await SyncSecurities(_Port(rows), repo).execute(trade_date=date(2026, 11, 24))
+
+    assert result.fact["partial"] is False
+    assert result.gap is not None and "待上市" in result.gap
+
+
+async def test_float_coverage_shortfall_is_partial() -> None:
+    """流通股本覆盖不足是真实失败：周更调度应在本周内重试。"""
+    rows = [_master(f"6000{i:02d}", listed=date(2026, 11, 10), shares=100) for i in range(10)]
+    repo = _Repo(
+        SecuritySyncResult(upstream=10, float_updated=2, listed_null_before=0)
+    )
+    result = await SyncSecurities(_Port(rows), repo).execute(trade_date=date(2026, 11, 24))
+
+    assert result.fact["partial"] is True
+    assert result.gap is not None and "流通股本" in result.gap
+
+
 async def test_sync_securities_reports_conflict_without_overwriting() -> None:
     rows = [_master("000001", listed=date(1991, 4, 4))]
     repo = _Repo(
@@ -331,7 +384,6 @@ SCHEMA = "test_securities_master"
 
 class LiveSchema:
     """真库 + 隔离 schema（连不上就 skip，与 `tests/conftest.py` 同口径）。"""
-
     def __init__(self) -> None:
         self.engine: Any = None
         self.session: Any = None
@@ -368,6 +420,23 @@ class LiveSchema:
         async with self.engine.begin() as conn:
             await conn.execute(text(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE"))
         await self.engine.dispose()
+
+
+class _LiveRepo:
+    """把真仓储包成用例注入的 repo（用例只依赖 `sync_security_master` + `commit`）。"""
+
+    def __init__(self, session: Any) -> None:
+        from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
+
+        self._repo = SqlSyncRepository(session)
+
+    async def sync_security_master(self, rows, *, as_of_date, ingested_at):
+        return await self._repo.sync_security_master(
+            rows, as_of_date=as_of_date, ingested_at=ingested_at
+        )
+
+    async def commit(self) -> None:
+        await self._repo.commit()
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -444,6 +513,51 @@ async def test_security_master_backfills_only_null_and_is_idempotent() -> None:
         assert (await live.session.scalar(select(Security).where(Security.code == "600000"))).listed_date == date(1999, 11, 10)
         count = await live.session.scalar(text("SELECT count(*) FROM securities"))
         assert count == 4
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_empty_db_first_full_sync_is_complete_not_partial() -> None:
+    """真库空表首次全量：10 只全新且都有股本 → coverage=1.0、partial=False。
+
+    旧实现 `float_updated` 只数 UPDATE 行，空库全是 INSERT → coverage=0 → 误判 partial，
+    周更当天反复重拉全市场。
+    """
+    rows = [
+        _master(f"6000{i:02d}", listed=date(2026, 11, 10), shares=100)
+        for i in range(10)
+    ]
+
+    async with LiveSchema() as live:
+        repo = _LiveRepo(live.session)
+        result = await SyncSecurities(_Port(rows), repo).execute(
+            trade_date=date(2026, 11, 24)
+        )
+        await live.session.commit()
+
+    assert result.fact["inserted"] == 10
+    assert result.fact["updated"] == 10
+    assert result.fact["coverage"] == 1.0
+    assert result.fact["partial"] is False
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_empty_db_first_sync_with_missing_float_shares_is_partial() -> None:
+    """10 只全新里只有 5 只有股本：coverage=0.5、partial=True（真实失败，周内重试）。"""
+    rows = [
+        _master(f"6000{i:02d}", listed=date(2026, 11, 10), shares=100 if i < 5 else None)
+        for i in range(10)
+    ]
+
+    async with LiveSchema() as live:
+        repo = _LiveRepo(live.session)
+        result = await SyncSecurities(_Port(rows), repo).execute(
+            trade_date=date(2026, 11, 24)
+        )
+        await live.session.commit()
+
+    assert result.fact["inserted"] == 10
+    assert result.fact["coverage"] == 0.5
+    assert result.fact["partial"] is True
 
 
 @pytest.mark.asyncio(loop_scope="session")

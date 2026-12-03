@@ -358,4 +358,3 @@ def action_price(
     if band.effective_hi is not None and price > band.effective_hi:
         price, clamped = band.effective_hi, True
     return ActionPrice(price, requested, clamped)
-

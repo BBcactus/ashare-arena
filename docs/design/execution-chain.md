@@ -1700,5 +1700,3 @@ oms_order_trigger.status:
 - 条件单是否允许买未定（Q9）；允许买会显著增加自成交风险，建议第一版只开卖或默认关闭买入条件单。
 - 前端页面（持仓保护展示、触发单列表、拒因面板）只定义了字段，未做交互设计；由 `arena-frontend` 另开。
 - 通知通道（`docs/notification.md`）是否要推「保护失败」站内信未定；当前走 `risk.anomaly_pause` 事件订阅。
-
-

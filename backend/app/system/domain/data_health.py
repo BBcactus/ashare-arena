@@ -108,6 +108,14 @@ SCHEDULE_CHECKS: tuple[ScheduleCheckSpec, ...] = (
         description="09:25 定开盘价后采集集合竞价快照",
         table="auction_daily",
     ),
+    # 两融是 T+1 发布、日更任务默认取最近 5 个交易日：窗口内漏采下一轮能自愈，但任务没跑/
+    # 跑失败仍必须在**当天**就看见（否则可能一路拖出窗口）。16:25 是任务自身的截止时点，
+    # 排在 16:30 守卫之前；「跑成功但返回 gap」由 source_gaps 那条路径兜住。
+    ScheduleCheckSpec(
+        task_name="margin",
+        due_at=time(16, 25),
+        description="16:25 采集两融最近 5 个交易日（T+1 发布；5 是默认窗口，可加大/翻页回补）",
+    ),
 )
 
 
@@ -161,12 +169,16 @@ def evaluate_schedule(
     is_trading_day: bool,
     runs: Sequence[TaskRunSnapshot],
     rows: int | None = None,
+    enabled: bool = True,
 ) -> ScheduleCheck:
     """判定一个时点任务到点后是否已产出。
 
-    优先级：非交易日 > 未到点 > 成功（且表有行）> 运行中 > 失败/缺失。
+    优先级：非交易日 > 已停用 > 未到点 > 成功（且表有行）> 运行中 > 失败/缺失。
     一天里只要有一次成功的执行就算 ok（手动补跑、重启补跑都算），
     不要求一定是 `due_at` 之后那次。
+
+    `enabled=False`（后台把端点关掉）时返回 `skipped` 而不是 missing：任务停用是
+    管理员的显式选择，不能每天误报一次「到点仍未执行」。
     """
     moment = now.astimezone(CN_TZ)
     latest = max(runs, key=lambda run: run.started_at, default=None)
@@ -187,6 +199,8 @@ def evaluate_schedule(
 
     if not is_trading_day:
         return _check("skipped", f"{spec.task_name} 非交易日，不检查")
+    if not enabled:
+        return _check("skipped", f"{spec.task_name} 已在后台停用，不检查")
     if moment.timetz().replace(tzinfo=None) < spec.due_at:
         return _check("pending", f"{spec.task_name} 还没到 {spec.due_at:%H:%M}")
 
@@ -308,9 +322,17 @@ TRADE_DATE_TABLES: tuple[TableSpec, ...] = tuple(
 ) + (TableSpec(table="margin_trade_daily", date_column="trade_date", allowed_lag_days=1),)
 
 #: 只有入库时间、没有业务日期的 4 张表。
-INGESTED_AT_TABLES: tuple[TableSpec, ...] = tuple(
-    TableSpec(table=name, date_column="ingested_at")
-    for name in ("news", "sector_member", "sector_meta", "securities")
+#:
+#: `sector_member` / `securities` 是静态数据，调度改成「每周成功一次，本周未成功时补跑」
+#: （见 `system/application/scheduler.py` 的 `Job.weekly`）。新鲜度判定相应放宽到 10 个
+#: 交易日：周更任务成功后本周不再写，「一致到上一次成功」本身就跨 5 个交易日（含当天）；
+#: 再留 5 个交易日余量给周内重试 / 节假日调休，超过 10 个交易日仍没刷新才报 stale。
+#: `news` / `sector_meta` 仍是日更，维持默认 0。
+INGESTED_AT_TABLES: tuple[TableSpec, ...] = (
+    TableSpec(table="news", date_column="ingested_at"),
+    TableSpec(table="sector_member", date_column="ingested_at", allowed_lag_days=10),
+    TableSpec(table="sector_meta", date_column="ingested_at"),
+    TableSpec(table="securities", date_column="ingested_at", allowed_lag_days=10),
 )
 
 #: 业务日期不是 `trade_date` 的表：外盘日线按**美股当地交易日** `us_date` 落库，
@@ -498,8 +520,9 @@ UNREPAIRABLE_REASON: Mapping[str, str] = {
         "历史数据需回补，见 docs/data-bootstrap.md。"
     ),
     "margin_trade_daily": (
-        "东财两融汇总只给当前最新一行（T+1 发布），历史缺口无法从现有采集入口回补；"
-        "日更已接入（16:25 的 margin 任务），历史数据需回补，见 docs/data-bootstrap.md。"
+        "日更任务默认只写最近 5 个交易日（T+1 发布），窗口内缺口下一轮自愈；"
+        "更早的历史现有调度入口不翻页，需手动用 `SyncMarginTrade(days=…)` 或按 pageNumber 翻页回补，"
+        "见 docs/data-bootstrap.md。"
     ),
     "market_intraday": (
         "盘中情绪脉冲只在当时提供，上游不提供历史；"

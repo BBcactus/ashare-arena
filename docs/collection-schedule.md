@@ -2,7 +2,7 @@
 title: 采集调度表
 aliases: [Collection Schedule, 采集调度]
 status: stable
-updated: 2026-12-02
+updated: 2026-12-03
 tags: [doc/spec, domain/marketdata, domain/system]
 code_anchor: [backend/app/system, backend/app/marketdata]
 ---
@@ -30,19 +30,19 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:07 | `emotion` 盘面情绪日表 | `emotion_daily` |
 | 15:10 | `minute` 5 分钟线（池子并集） | `kline_minute` |
 | 15:10 | `kline-daily` 个股日线回补（收盘后当日截面走 `clist` 批量快照，历史缺口逐只只补缺，见下节） | `kline_daily` |
-| 15:15 | `float-shares` 证券主数据 + 流通股本（`clist` 的 `f26` 上市日、`f21`÷`f2` 股本；新代码拿到上市日才 INSERT，已有行只补 NULL 上市日 + 刷股本） | `securities` |
+| 15:15（**每周一次，本周未成功时补跑**） | `float-shares` 证券主数据 + 流通股本（`clist` 的 `f26` 上市日、`f21`÷`f2` 股本；新代码拿到上市日才 INSERT，已有行只补 NULL 上市日 + 刷股本） | `securities` |
 | 15:20 / 15:21 | `flows` 个股资金流（**全市场**：当日 `kline_daily` 全体代码）/ `themes` 题材标签 | `stock_flow` / `stock_theme` / `theme_daily` |
 | 15:25 | `sector` 板块榜 | `sector_daily` |
 | 15:30 | `index` 指数日线（6 条，增量 upsert） | `index_kline` |
 | 15:35 | `candidate-score` 龙头候选池打分（analysis，读涨停池/情绪/资金流/题材，覆盖写） | `candidates` |
 | 15:40 | `sector-flow` 板块资金流历史 | `sector_flow_daily` |
 | 15:45 | `sector-flow-recon` 本地板块资金 vs 上游影子对拍（只读三张表 + 写摘要） | `sector_flow_recon` |
-| 16:00 | `members` 板块成分股 | `sector_member` |
+| 16:00（**每周一次，本周未成功时补跑**） | `members` 板块成分股 | `sector_member` |
 | 17:00–20:00（每 5 分钟） | `lhb` 龙虎榜 + 席位 + 派生统计（当天落库即停） | `lhb_record` / `lhb_seat` / `lhb_org` / `lhb_*_stat` |
 | 16:15 | `pool-flow` 池内资金流（读同日已落库的池子/成分/资金流聚合，不打上游） | `pool_flow` |
 | 16:20（**含非交易日**） | `overseas` 外盘指数日线（10 条，按 `(secid, us_date)` 幂等） | `overseas_kline` |
 | 04:20 | `gap-purge` 清理已解决且超过保留期的采集缺口（`MARKETDATA_GAP_RETENTION_DAYS`，默认 30；只删 `resolved_at IS NOT NULL` 且超期行，未解决缺口永不自动删） | `market_data_gap` |
-| 16:25 | `margin` 两融余额（东财 datacenter 最新一行，T+1 发布；排在 16:30 新鲜度守卫之前） | `margin_trade_daily` |
+| 16:25 | `margin` 两融余额（东财 datacenter 最近 5 个交易日逐行 upsert，T+1 发布；排在 16:30 新鲜度守卫之前，守卫同时按 16:25 截止检查该任务是否跑过） | `margin_trade_daily` |
 | 16:30 | `data-freshness` 盘后数据新鲜度守卫（只读体检，不写行情表） | 结论进 `task_run.result` + warning 日志 |
 | 16:35 | `intraday-purge` 清理 90 天前的盘中情绪快照（保留期 `MARKET_INTRADAY_RETENTION_DAYS`，默认 90；重跑幂等） | `market_intraday` |
 | 16:36 | `sector-flow-tick-purge` 清理 5 天前的盘中逐只资金流快照（保留期 `SECTOR_FLOW_TICK_RETENTION_DAYS`，默认 5；重跑幂等） | `sector_flow_tick` |
@@ -61,7 +61,10 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 > **item 115（2026-11-23）**：上表 `pool-flow` / `overseas` / `margin` / `intraday-snapshot` 是这次补上来的日更生产者。> 此前这四张表只有 11-19 的一次性 bootstrap 写入，没有任何任务续写，于是「表存在、数据停在 11-19」。四张表的
 > 新鲜度与可修性同时接进了「数据健康」看板：`pool_flow` 走 `pool-flow` 重算（可按日指定），`overseas_kline` 走
-> `overseas` 重拉，`margin_trade_daily` / `market_intraday` 仍登记为不可回补（上游不提供历史，见 `docs/data-bootstrap.md`）。
+> `overseas` 重拉，`market_intraday` 仍登记为不可回补（上游不提供历史）；`margin_trade_daily` 的日更入口
+> 默认只写最近 5 个交易日（5 是本项目的默认窗口，不是上游上限：上游可按 `pageSize` / `pageNumber` 翻页取更早），
+> 现有调度不翻页，窗口外需手动用 `SyncMarginTrade(days=…)` 回补，见 `docs/data-bootstrap.md`；
+> `margin` 每轮写最近 5 个交易日，窗口内漏采靠下一轮自愈，窗口外则要显式回补。
 >
 > **为什么 `margin` 放 16:25 而不是与 `data-freshness` 同点 16:30**：后者是只读守卫，会读 `margin_trade_daily` 判新鲜度。
 > 让 `margin` 先写完、守卫再读，守卫的结论反映一次已完成的写入；若同点触发，两者执行顺序由调度器堆序决定（不确定），
@@ -94,10 +97,31 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 > **item 193（2026-11-24）**：同一任务现在也写证券主数据——`clist` 同时取 `f14`/`f26`/`f100`，新代码**拿到真实上市日才 INSERT**，
 > 已有行只在 `listed_date IS NULL` 时补、非空一律不覆盖（上游不一致只 warning）；股本列仍只在上游有值时刷。
 > 上面 item 172 的「只 UPDATE 不 INSERT」只描述当时的范围，现行口径以本条为准。CLI 也可用 `--what securities`（同一任务，跑一次）。
+>
+> **2026-12-02（静态数据低频刷新）**：`float-shares`（证券主数据 + 流通股本）与 `members`（板块成分）
+> 从「每交易日全量」改成 **`Job.weekly`：每个自然周成功一次即可**。本周尚无成功记录时，每个交易日
+> `at` 之后都可补跑（周一失败、进程周一不在、周中首次部署都能在本周内补上）；成功后本周不再跑。
+> 部分板块失败/覆盖不足时不写完成标记，按当天第 N 次尝试取 `WEEKLY_BACKOFF_SECONDS` 的对应档位冷却后本周内重试。
+> 理由是这两张都是变化很慢的静态数据，每天全量拉 60 页 / 1000+ 板块既无必要，也把一次上游抖动放大成
+> 当天的失败面。时点不变（15:15 / 16:00），`pool-flow` 其余交易日继续用已有成分聚合；手动 CLI
+> （`--what float-shares` / `--what members`）与后台「立即采集」不受 weekly 节律限制。数据健康的
+> `securities` / `sector_member` 相应放宽到 10 个交易日滞后（周更本身跨 5 个交易日 + 5 个交易日重试余量；见「盘后数据新鲜度守卫」）。
+> 周内重试按 30m→1h→2h→4h 退避、每天最多 4 次；总失败（`fact=None`+gap）与部分失败一样不写本周完成标记。
+> **后台手动与自动尝试共用同一本账**：后台「立即采集」（`run_now`）与自动 tick 走同一条 `_run`，
+> 成功同样写本周完成标记；失败同样记进当天的尝试次数、占用退避与 4 次上限（重启后
+> `attempt_times_since` 不按 trigger 过滤，手动与自动的行同构）。即**后台手动重试会消耗当天的
+> 自动重试额度**；手动触发是否被每日上限拒绝由 `WEEKLY_MANUAL_BYPASS_CAP` 决定（默认 `true` =
+> 人工覆盖，当天打满 4 次仍可立即重跑；`false` = 与自动 gate 对齐，当天已达上限时手动触发返回
+> 409 `weekly_daily_cap`，不再空跑一次耗尽上游）。
+> **CLI 不在该账本内**：`scripts/sync_marketdata.py` 直接调用 `run_sync`，不经过调度器、也不写
+> `task_run`，所以 CLI 成功既不写本周完成标记，失败也不占当天的尝试次数与退避档位。
 
-- 配置：`SCHEDULER_ENABLED`（默认 true）、`SCHEDULER_INTERVAL_SECONDS`（默认 20）、`SCHEDULER_FORCE_SESSION`（默认 false；只允许 `/admin/datasources` 的「立即采集」跳过 daily 时点，**不影响启动补跑与自动调度**。2026-11-23 前的旧语义会把它当成「启动即跑全部」，重启一次打出上千次上游请求，已移除）。
-- **后台可调参数**（`collection.*` 配置项，页面 `/admin/datasources`）：`collection.<端点>.enabled` 关掉某端点后 tick / 周期循环按任务名跳过它；`collection.<端点>.interval_seconds` 覆盖周期任务间隔（冷却按新值算，`status()` 也按新值回显）。env var 仍是总闸——env 关掉的任务不会注册，页面再打开也不会有任务跑。时点是代码事实（交易所规则 + 文档铁律），页面不提供改时点入口。
+- 配置：`SCHEDULER_ENABLED`（默认 true）、`SCHEDULER_INTERVAL_SECONDS`（默认 20）、`SCHEDULER_FORCE_SESSION`（默认 false；只允许 `/admin/datasources` 的「立即采集」跳过 daily 时点，**不影响启动补跑与自动调度**。2026-11-23 前的旧语义会把它当成「启动即跑全部」，重启一次打出上千次上游请求，已移除）、`WEEKLY_MANUAL_BYPASS_CAP`（默认 true；周更任务手动触发的每日上限语义见上）。
+- **后台可调参数**（`collection.*` 配置项，页面 `/admin/datasources`）：`collection.<端点>.enabled` 关掉某端点后 tick / 周期循环按任务名跳过它；`collection.<端点>.interval_seconds` 覆盖周期任务间隔（冷却按新值算，`status()` 也按新值回显）。env var 仍是总闸——env 关掉的任务不会注册，页面再打开也不会有任务跑。时点默认值是代码事实（交易所规则 + 文档铁律），但后台页面可通过 `collection.<端点>.at` 在铁律窗口（`at_min`/`at_max`）内调整；数据健康守卫按生效时点判定，不会误报。
 - 状态：`GET /api/v1/system/schedule`（任务表、今日已跑、在跑）；手动补跑 `POST /api/v1/system/schedule/run`。
+  启动时 `_ensure_week_history` 完成之前，周更任务在该接口里报 `weekly_history_ready=false`、
+  `weekly_attempts=null`、`next_run=null`（页面显示「—」而不是拿空账本算出一个错误时点）；
+  恢复完成后恢复正常。
 - 手动 CLI 仍保留：`python -m scripts.sync_marketdata --what pools,lhb,...`（同一套用例，见 `run_sync`）。
 
 ### 板块资金流的「已回填」判定：基准是目标交易日，不是本地最大日期
@@ -109,10 +133,10 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 ### 盘后数据新鲜度守卫（`data-freshness`，16:30）
 
-收盘采集（最晚 `lhb` 20:00 收尾）跑完后，任务会拿数据健康看板的判定逻辑（`app/system/application/data_health.py` + `domain/data_health.py`）体检全部 23 张表 **以及 09:20 基准 / 09:25 竞价两个时点任务**（`report.schedule`）：业务日期列的最新值落后最近交易日、最新一天行数低于基线、空表，或时点任务到点没产出（含「任务成功但表当天 0 行」），都会折成告警写进 `task_run.result`（`{ok, alert_count, summary, alerts[]}`，每条带 `kind=table|schedule`），同时逐条打 `warning` 日志。
+收盘采集（最晚 `lhb` 20:00 收尾）跑完后，任务会拿数据健康看板的判定逻辑（`app/system/application/data_health.py` + `domain/data_health.py`）体检全部 23 张表 **以及 09:20 基准 / 09:25 竞价 / 16:25 两融三个时点任务**（`report.schedule`）：业务日期列的最新值落后最近交易日、最新一天行数低于基线、空表，或时点任务到点没产出（含「任务成功但表当天 0 行」），都会折成告警写进 `task_run.result`（`{ok, alert_count, summary, alerts[]}`，每条带 `kind=table|schedule`），同时逐条打 `warning` 日志。
 
 - **为什么需要它**：看板是「人打开才看」的页面。任务每日记 `ok`、库里却没进新数据时，只有主动跑一遍新鲜度检查才会把问题顶到日志和任务页（2026-11-23 板块资金流停在 11-20 就是这样暴露的）。
-- **口径不做白名单**：`pool_flow` / `market_intraday` / `margin_trade_daily` / `securities` 也照查——前三个已有日更生产者，但守卫不因此免检；`securities` 还没有采集入口，更该暴露。
+- **口径不做白名单**：`pool_flow` / `market_intraday` / `margin_trade_daily` / `securities` 也照查——`securities` 与 `sector_member` 现在是**每周一次（本周未成功时补跑）**，新鲜度按 10 个交易日宽限（`allowed_lag_days=10`：周更成功后本周不再写，本身跨 5 个交易日，另留 5 个交易日给周内重试/调休），一周内停在周一/上周五不误报。
 - 复用而非另造：判定（`trading_lag` / `classify_status`）与文案（`freshness_message`）都在 `system/domain/data_health.py`，守卫只负责「什么时候跑、怎么留痕」。
 
 ### 铁律：同步用例只连上游，不读本库
@@ -125,7 +149,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 **唯一例外：`pool-flow`（`app/marketdata/application/sync_daily_tables.py` 的 `SyncPoolFlow`）。**
 它的定位是「聚合表」，不是「采集表」——输入是同一交易日本库已落库的四张表（三池 15:05 / 个股资金流 15:20 /
-板块资金流 15:40 / 板块成分 16:00），输出是板块 × 池子的净流入汇总。重新打一遍上游要 590 个板块 × 90 天，
+板块资金流 15:40 / 板块成分（周更，16:00 时点）），输出是板块 × 池子的净流入汇总。重新打一遍上游要 590 个板块 × 90 天，
 还会把不同时点拉到的事实混进同一天。它不违反上面那条铁律的本意：铁律禁止的是「用读优先包装把要写的数据读回来」
 （自举），而 `pool-flow` 写的是**另一张**表，且有明确的同交易日依赖顺序。
 
@@ -241,9 +265,9 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 24×7（每 3 分钟） | 资讯 | `news-collect`（三源 7×24） | 全天采，盘前/盘后公告同样影响决策；不翻页必须定时抓 |
 | 15:05 后 | 涨停池（最终版） | 东财 | 15:05 才给当日完整名单 |
 | 盘后当晚 | 龙虎榜 | 东财/交易所 | 陆续发布，通常 19:20 后才稳定 |
-| 16:15 | 池内资金流 | 本库同日四张表聚合（`pool-flow`） | 依赖 15:05 三池 + 15:20 个股资金流 + 15:40 板块资金流 + 16:00 成分 |
+| 16:15 | 池内资金流 | 本库同日四张表聚合（`pool-flow`） | 依赖 15:05 三池 + 15:20 个股资金流 + 15:40 板块资金流 + 成分（周更，16:00 时点；其他交易日沿用最近一次） |
 | 16:20（含非交易日） | 外盘 10 条指数日线 | 东财 push2his（`overseas`） | 日线日期是当地交易日 `us_date`，A 股收盘后即可取最近一根已收盘日线；跟的是美/亚/欧日历，非交易日也要跑（见上节 `trading_day_only=False`） |
-| 16:25 | 两融余额 | 东财 datacenter `RPTA_RZRQ_LSHJ`（`margin`） | **T+1 发布**：取到的最新一行是上一交易日；排在 16:30 新鲜度守卫前，北向净买入 2024-08 起停发 |
+| 16:25 | 两融余额 | 东财 datacenter `RPTA_RZRQ_LSHJ`（`margin`） | **T+1 发布**：取到的最新一行是上一交易日（16:25 实测可用，lag=1）；逐行写默认最近 5 个交易日（自愈窗口，不是上游上限），补到旧日期时一并 resolve 那天的缺口；窗口外回补用 `--margin-days N`（1–30，上游 `pageSize` 上限 30，见 `docs/data-bootstrap.md`）；排在 16:30 新鲜度守卫前，北向净买入 2024-08 起停发 |
 | 每日 | 日线回补 | 东财 | 每日一次 |
 | 每日 | 交易日历 | market_clock | 以 index_kline 最大日期为准 |
 

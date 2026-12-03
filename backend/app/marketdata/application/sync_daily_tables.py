@@ -20,6 +20,7 @@ from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Protocol
 
+from app.marketdata.domain.gap import classify_exception
 from app.marketdata.domain.models import (
     MARGIN_YUAN_FLOOR,
     IntradayRow,
@@ -29,7 +30,7 @@ from app.marketdata.domain.models import (
 )
 from app.marketdata.domain.ports import SyncRepository, TradingCalendarPort
 from app.marketdata.domain.source_health import current_source
-from app.shared.kernel.errors import DataUnavailable
+from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import CN_TZ, now_cn, now_utc, trade_date_of
 
@@ -39,6 +40,8 @@ _RATIO_QUANT = Decimal("0.0001")
 _RATIO_LIMIT = Decimal("999.9999")
 #: 两融是 T+1 发布：最新一行落后最近交易日 1 个交易日是**正常**，不是缺数
 MARGIN_PUBLISH_LAG = 1
+#: 两融回补窗口上限：东财 `pageSize` 上限 30，CLI `--margin-days` 也按 1–30 校验
+MARGIN_MAX_DAYS = 30
 
 
 class PoolPort(Protocol):
@@ -188,10 +191,14 @@ class SyncMarketIntraday:
 
 
 class SyncMarginTrade:
-    """两融日表：写「上游最新发布的那一行」（`RPTA_RZRQ_LSHJ`，单位元，T+1 发布）。
+    """两融日表：把上游最近 N 个交易日（默认 5）逐行幂等 upsert（`RPTA_RZRQ_LSHJ`，单位元，T+1 发布）。
 
     - 幂等：`upsert_margin_trade` 按 `trade_date` 冲突更新，同一天重复跑只更新不新增；
-    - 只写最新一行，不做历史回补（边界见任务书；回补口径见 `docs/data-bootstrap.md`）；
+    - **写最近 N 行而不是只写最新一行**：某天 16:25 进程不在/上游晚发，下一轮跑的时候
+      窗口内的那一行会自动补上（自愈），不再永久缺口；窗口外的历史回补仍走
+      `docs/data-bootstrap.md` 的口径；
+    - 逐行单位守卫：某一行金额像「亿元」只跳过那一行并报 gap，不因一行脏数据放弃整批
+      （最新一行脏则整体报 gap、不落库——那是本次采集的主结果）；
     - 2026-11 瘦身：北向成交额 / 额度余额 / 两融标的数结构性不可得，这三列已从
       `margin_trade_daily` 删掉，不再以 None 落库，也不写 0；
     - 最新一行仍落后最近交易日时，`lag_trading_days` 会进 task_run 结果；16:30 的数据健康
@@ -209,24 +216,44 @@ class SyncMarginTrade:
         self._calendar = calendar
 
     async def execute(self, *, trade_date: date | None = None, days: int = 5) -> ToolResult:
+        # 用例层也挡一道：CLI 有同样的 1–30 校验，但调度器/其它调用方不经过 CLI。
+        # 上限 30 是东财 pageSize 的硬上限，超出会静默拿不全或报错。
+        if not 1 <= days <= MARGIN_MAX_DAYS:
+            raise InvalidArgument(
+                f"两融回补窗口 days 必须在 1–{MARGIN_MAX_DAYS} 之间"
+                f"（上游 pageSize 上限 {MARGIN_MAX_DAYS}），收到 {days}"
+            )
         target = trade_date or trade_date_of(now_cn())
         try:
             rows = await self._port.get_margin_trades(days=days)
         except asyncio.CancelledError:
             raise
         except DataUnavailable as exc:
+            error_type = classify_exception(exc)
             return missing(
                 f"两融汇总不可用：{exc}",
                 evidence="东财 datacenter RPTA_RZRQ_LSHJ",
                 as_of=now_utc(),
+                # 结构化类型：AllSourcesUnavailable 的文案含 timeout/502 等源内标记，
+                # 不要让文本分类把「全源失败」降级成 warn（见 classify_error 优先级）。
+                **({"error_type": error_type} if error_type else {}),
+                # 调度器据此不写本周完成标记（日更任务同样「没完成就重试」，语义一致）
+                partial=True,
             )
         if not rows:
             return missing(
                 "两融汇总为空（上游未发布或接口异常）",
                 evidence="东财 datacenter RPTA_RZRQ_LSHJ",
                 as_of=now_utc(),
+                # 调度器据此不写本周完成标记（日更任务同样「没完成就重试」，语义一致）
+                partial=True,
             )
-        latest = max(rows, key=lambda item: item.trade_date)
+        # 上游偶尔会返回重复 trade_date：先按日期去重（保留最后一条），再按日期升序落库。
+        ordered = sorted(
+            {row.trade_date: row for row in rows}.values(),
+            key=lambda item: item.trade_date,
+        )
+        latest = ordered[-1]
         # 单位守卫（item 155）：契约是「元」。上游若返回亿元量级（≈2e4），拒写并报 gap，
         # 不把脏数据落库——2026-11-19 的旧 importer 就是没这道守卫，写进 9 行亿元。
         if not margin_amounts_look_yuan(
@@ -239,27 +266,59 @@ class SyncMarginTrade:
                 f"元口径单日两融余额应在万亿量级，低于 {MARGIN_YUAN_FLOOR} 一律拒写",
                 evidence="东财 datacenter RPTA_RZRQ_LSHJ",
                 as_of=now_utc(),
+                # 结构化类型：文案带原始金额，`1900500000000.0` 含 "500"、
+                # `403000000000` 含 "403"，不能交给文本 marker 先判成 5xx/blocked。
+                error_type="unit_mismatch",
+                partial=True,
             )
+        # 非最新行单独守卫：只跳过脏的那天，其余窗口内正常日期照写（否则一行脏数据
+        # 会把本来能自愈的缺口一起拖住）。
+        valid: list[MarginTradeRow] = []
+        rejected: list[date] = []
+        for row in ordered:
+            if margin_amounts_look_yuan(
+                row.margin_balance, row.margin_finance, row.margin_securities
+            ):
+                valid.append(row)
+            else:
+                rejected.append(row.trade_date)
         expected, lag = await self._lag(latest.trade_date, target)
         ingested_at = now_utc()
-        written = await self._repo.upsert_margin_trade(latest, ingested_at=ingested_at)
+        written = 0
+        for row in valid:
+            written += await self._repo.upsert_margin_trade(row, ingested_at=ingested_at)
         await self._repo.commit()
-        return ok(
-            {
+        gap_parts: list[str] = []
+        if rejected:
+            gap_parts.append(
+                f"{len(rejected)} 行金额数量级不像「元」，已跳过："
+                + ", ".join(day.isoformat() for day in rejected)
+            )
+        return ToolResult(
+            fact={
                 **latest.to_payload(),
                 "expected_trade_date": None if expected is None else expected.isoformat(),
                 "lag_trading_days": lag,
+                "fetched": len(ordered),
                 "written": written,
+                "written_dates": [row.trade_date.isoformat() for row in valid],
+                # 结构化缺口：被单位守卫拒掉的日期。文本 gap 仍然保留（人读），
+                # 这里另给机器可读列表，`sync_runner._record_gaps` 会写进缺口 detail。
+                "rejected_dates": [day.isoformat() for day in rejected],
                 "structural_gaps": (
                     "北向成交额 / 额度余额 / 两融标的数结构性不可得，已从 margin_trade_daily 移除"
                     "（北向净买入 2024-08 起停发、额度余额不再披露、标的数不在该报表内）"
                 ),
             },
+            gap="；".join(gap_parts) or None,
             evidence=(
                 "东财 datacenter RPTA_RZRQ_LSHJ（金额单位元，T+1 发布）；"
                 f"source={current_source() or 'eastmoney'}"
             ),
             as_of=ingested_at,
+            # 部分日期被单位守卫拒收：结构化类型让 `_record_gaps` 为被拒日期
+            # 写 unit_mismatch（warn），而不是从含大额数字的文本里猜。
+            extra={"error_type": "unit_mismatch"} if rejected else {},
         )
 
     async def _lag(self, latest: date, day: date) -> tuple[date | None, int | None]:
@@ -289,7 +348,7 @@ class SyncPoolFlow:
     一只票同属多个概念板块 → 每个命中的板块各出一行，所以行数会明显多于池子家数。
 
     为什么从本库派生而不是再打一遍上游：池子（15:05）、个股资金流（15:20）、板块资金流
-    （15:40）、板块成分（16:00）都已经在同一个交易日落库，重拉一遍上游要 590 个板块 × 90 天，
+    （15:40）、板块成分（周更，最近一次已落库）已经在同一个交易日可用，重拉一遍上游要 590 个板块 × 90 天，
     还会把「同一天不同时点」的数据混在一起。这里只在同一个 `trade_date` 内做代数聚合。
     **依赖顺序**：必须排在这四个采集之后（调度器里挂在 16:15）。
 

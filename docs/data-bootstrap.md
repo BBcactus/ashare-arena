@@ -2,7 +2,7 @@
 title: 历史数据回补
 aliases: [Data Bootstrap, 历史数据初始化, 回补]
 status: stable
-updated: 2026-12-02
+updated: 2026-12-03
 tags: [doc/spec, domain/marketdata, domain/system]
 code_anchor: [backend/scripts/bootstrap_history.py, backend/scripts/sync_marketdata.py, backend/app/marketdata/application/sync_runner.py, backend/app/marketdata/application/collect_daily_kline.py, backend/app/shared/infra/calendar.py, backend/app/main.py]
 ---
@@ -17,8 +17,10 @@ code_anchor: [backend/scripts/bootstrap_history.py, backend/scripts/sync_marketd
 - 日线十八个月就有几百万行，三年全市场一千多万行，塞进仓库既拖慢克隆，也让数据口径
   与代码版本脱钩；
 - 本项目只依赖公开行情接口（东财 `push2his`，零密钥），任何部署方都能自己回补；
-- 回补是**幂等**的：`ON CONFLICT (code, trade_date) DO NOTHING`，只补缺、不覆盖，
-  中断、重跑、分批跑都不会写坏已有数据。
+- 回补是**幂等**的：写入走 `upsert_kline_daily` 默认的 `ON CONFLICT (code, trade_date)
+  DO UPDATE SET amount=excluded.amount WHERE kline_daily.amount IS NULL AND
+  excluded.amount IS NOT NULL`——只补缺、只回填已有行里为 NULL 的成交额，
+  **不覆盖已存在的 OHLC/volume/其他列**，中断、重跑、分批跑都不会写坏已有数据。
 
 ## 2. 数据从哪来
 
@@ -83,16 +85,36 @@ python -m scripts.bootstrap_history --years 1 --codes 600000,000001
 python -m scripts.bootstrap_history --years 3 --throttle 1.2
 ```
 
+**`--force` / `--no-force`**：默认 `--force`（旧伤库修复）。force 时**不看库内 `latest`**，
+整个 universe 每只都逐只重拉 `[beg, end]`——旧伤库的形状是「每只只有当天一行、`latest == end`」，
+按 `latest < end` 过滤会让 force 也补不到任何历史。写入按 `(code, trade_date)` 幂等，重拉不重复；
+这是一次性修复，会重拉全市场（约 1–2 小时）。中途 Ctrl-C 或单次预算截断后重跑**从队列头重新开始**
+（不记忆进度），已写的行幂等跳过。日常增量/排查用 `--no-force` 保留「只差当天由快照补」的优化。
+
 ## 4. 日常增量靠谁
 
 | 触发 | 做什么 |
 |---|---|
-| 每日 **15:10** `kline-daily` 定时任务（`backend/app/main.py`） | 回补最近 10 天。收盘后当日截面先走东财 `clist` 全市场批量快照（约 60 请求 / 10 余秒，只补库里没有或 0 值占位的票），历史缺口再逐只补（0.9s 节流）；停牌/退市记 `stale_kline` gap，不每天重试 |
+| 每日 **15:10** `kline-daily` 定时任务（`backend/app/main.py`） | 回补最近 10 天。收盘后当日截面先走东财 `clist` 全市场批量快照（约 60 请求 / 10 余秒；`repair_zero` 只修复库里没有、或 `volume=0 / amount 为 NULL 或 0 / close=0` 的坏占位行），历史缺口再逐只补（0.9s 节流）；停牌/退市记 `stale_kline` gap，不每天重试 |
 | `scripts/sync_marketdata.py --what kline` | 手动跑同一套，最近 30 天窗口（逐只路径，快照只对当日生效） |
 | 管理后台「数据健康」`kline_daily` 行 | 按缺失交易日区间回补（最多 10 天，更早的提示人工处理） |
 
 15:10 排在 15:05 的废单/涨停池任务之后，避开抢写；盘中（15:00 前）采集会跳过当日那根
 半截 K 线、也不启用批量快照，所以盘中重跑只会补到昨天为止。
+
+> **当日快照只补「当天这一根」**（issue #240）：收盘后 `beg < end == today` 时，快照不会再
+> 把所有票标成「历史已到 end」。空库/历史不全的票仍会进入逐只回补队列；只有「历史已到
+> 上一交易日、只差当天」的票才由快照直接补齐，不重复请求。`--throttle` 也会真的传给
+> collector（此前只用于 dry-run 估算）。快照不可用的非快照分支（历史回补 / 盘中 / 快照故障）
+> 只排队 `latest < end` 的票——`latest` 已到 `end` 的票**不再逐只重拉**（旧行为每轮把几千只
+> 已齐代码再请求一遍、换回 0 行新数据）。`CollectDailyKline` 还有一个程序参数
+> `refresh_current=True` 能把已齐票排到队尾，但它**只对非快照路径生效**（历史回补 / 盘中 /
+> 快照故障）；收盘后走快照分支时它是静默无效的，所以 `bootstrap_history` 不再暴露
+> `--refresh-current` 开关——回补一律用默认的 `--force`（整个 universe 重拉，本身就是全量刷新）。
+> 无论哪条路径，写入都是 `upsert_kline_daily` 默认的
+> `ON CONFLICT (code, trade_date) DO UPDATE SET amount=excluded.amount WHERE kline_daily.amount IS NULL AND excluded.amount IS NOT NULL`：
+> 只补已有行里 NULL 的成交额，**不会覆盖已存在的 OHLC/volume/其他列**（要改已有值请走
+> 专门的数据修复）；force 分支整个 universe 按代码排序。
 
 ## 5. 启动检测（不自动回补）
 
@@ -107,9 +129,23 @@ python -m scripts.bootstrap_history --years 3 --throttle 1.2
 | `zt_pool` / `zb_pool` / `dt_pool` / `lhb_record` / `lhb_seat` / `sector_daily` / `index_kline` … | ✅ `sync_marketdata.py` 对应 `--what` |
 | `lhb_seat_alias` / `lhb_alias_seat` / `lhb_alias_profile` | ❌ 人工维护的游资别名/画像，上游不提供、无代码路径重建。随仓库 `backend/app/marketdata/infrastructure/lhb_seed.json` 在启动时幂等灌入（`main.py` → `seed_lhb_reference()`，`ON CONFLICT DO NOTHING`，不覆盖控制台人工改动）；别名有新增后重跑 `python -m scripts.export_lhb_seed` 再提交文件 |
 | `lhb_seat_stats` / `lhb_stock_stat` / `lhb_market_stat` / `lhb_org` | ⚠️ 由 `lhb_record` + `lhb_seat` 重算（`backfill_lhb_seat_stats.py`）；新环境另有导出时最新一批 `lhb_seat_stats` 随上面的 seed 一起灌入，供采集/重算跑起来之前先有 `grade` 可读 |
-| `auction_daily` / `margin_trade_daily` / `market_intraday` / `news` | ❌ 时点快照，上游不提供历史，缺就写 gap |
+| `auction_daily` / `market_intraday` / `news` | ❌ 时点快照，上游不提供历史，缺就写 gap |
+| `margin_trade_daily` | ⚠️ `margin` 任务每轮写**默认最近 5 个交易日**的行（窗口内漏采下一轮自愈）；5 是本项目的默认选择而非上游上限——上游按 `pageSize` 分页（上限 30）。窗口外历史回补用 CLI：`python -m scripts.sync_marketdata --what margin --margin-days 30`（`--margin-days` 取值 1–30，越界在起容器前拒绝；一次补不回更早的历史需多次/翻页，当前 CLI 只暴露 `pageSize`） |
 | `pool_flow` / `overseas_kline` | ⚠️ 有日更生产者（`pool-flow` / `overseas`，见 `docs/collection-schedule.md`），但**不做历史回补**：`overseas` 每次带近 520 根可自愈近期缺口，`pool-flow` 只能按「已落库的池子×成分×资金流」重算当日 |
 | `securities` | ✅ `python -m scripts.sync_marketdata --what float-shares`（同一任务的规范别名）；全市场证券主数据 + 流通股本，新股拿到真实上市日才 INSERT |
+
+两融的缺口口径：单位守卫拒掉的行会计入 fact 的 `rejected_dates`。**结构化 detail 的
+前提是任务返回了 fact**：`sync_runner._record_gaps` 只从 `result.fact` 读
+`rejected_dates`，因此
+
+- 有有效行落库、另有日期被拒（混合场景）：对**每个被拒日期**各记一条缺口，detail 带
+  `rejected_dates`；显式 `--date` 的目标日被拒、其它（窗口内）日期有效时同理；
+- 整轮零写入且 fact 带 `rejected_dates` 时：给**目标日**记一条，detail 带
+  `rejected_dates`。注意当前 `SyncMarginTrade` 在 latest 行就被单位守卫拒掉时直接返回
+  `missing()`（`fact=None`），走的是「零写入」分支但 detail **只有文本 gap**；
+  「detail 带 rejected_dates」只在调用方提供了 fact 的场景可达。
+
+目标日本身没被拒则不会凭空记——T+1 场景下「今天还没发布」不是缺口。
 
 ## 7. 单位与口径速查
 

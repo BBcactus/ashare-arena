@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from uuid import UUID
 
@@ -33,7 +33,7 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.selectable import TableClause
 
-from app.shared.kernel.time import CN_TZ
+from app.shared.kernel.time import CN_TZ, combine_cn
 from app.system.domain.data_health import (
     TABLE_SPECS,
     AccountArchiveFacts,
@@ -103,6 +103,13 @@ def table_stats_statement(specs: Sequence[TableSpec] = TABLE_SPECS) -> Select:
 def count_on_statement(spec: TableSpec, day: date) -> Select:
     target = health_table(spec.table, spec.date_column)
     column_ = target.c[spec.date_column]
+    if spec.date_column == "ingested_at":
+        # 入库时间按**北京自然日**归日：`timestamptz = date` 会被隐式转成当天零点 UTC，
+        # 「北京 12-02 00:30」（=UTC 12-01 16:30）就数不进来。与 task_run 的口径一致。
+        start = combine_cn(day, time.min)
+        return select(func.count()).select_from(target).where(
+            column_ >= start, column_ < start + timedelta(days=1)
+        )
     return select(func.count()).select_from(target).where(column_ == day)
 
 
@@ -497,7 +504,14 @@ class SqlDataHealthRepository:
             if row.trade_date is not None
         )
 
-    async def open_source_gaps(self, day: date) -> tuple[SourceGap, ...]:
+    async def open_source_gaps(
+        self, *, since: date, until: date
+    ) -> tuple[SourceGap, ...]:
+        """`[since, until]` 内仍未解决的采集缺口。
+
+        按区间而不是单日查：16:25 那次跑过收盘、或进程不在到次日才补跑时，
+        当天的缺口在次日及以后仍要可见（`market_data_gap` 只有 resolved_at 才消失）。
+        """
         gap = _GAP_TABLE
         statement = (
             select(
@@ -510,14 +524,18 @@ class SqlDataHealthRepository:
                 gap.c.first_seen_at,
                 gap.c.last_seen_at,
             )
-            .where(gap.c.trade_date == day, gap.c.resolved_at.is_(None))
+            .where(
+                gap.c.trade_date >= since,
+                gap.c.trade_date <= until,
+                gap.c.resolved_at.is_(None),
+            )
             .order_by(gap.c.last_seen_at.desc())
             .limit(500)
         )
         rows = (await self.session.execute(statement)).all()
         return tuple(
             SourceGap(
-                trade_date=_as_date(row.trade_date) or day,
+                trade_date=_as_date(row.trade_date) or until,
                 data_point=str(row.data_point),
                 code=str(row.code or ""),
                 source=str(row.source or ""),

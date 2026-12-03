@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 
 from app.core.config import settings
-from app.shared.kernel.time import CN_TZ
+from app.shared.kernel.time import CN_TZ, now_cn
 from app.system.application.scheduler import DataScheduler, Job, _needs_another_round
+from app.system.domain.task import KIND_DAILY, next_run_at, weekly_retry_backoff
 
 
 class _Calendar:
@@ -166,6 +167,15 @@ def test_needs_another_round_ignores_non_string_skipped():
     assert _needs_another_round({"skipped": "empty"})
 
 
+def test_fact_of_keeps_single_key_direct_fact():
+    """单键的**直接 fact**（`{"skipped":"empty"}`）不能被当成 wrapper 解包成裸值。"""
+    from app.system.application.scheduler import _completed_in_history, _fact_of
+
+    fact = {"skipped": "empty"}
+    assert _fact_of(fact, "auction-snapshot") == fact
+    assert _completed_in_history(fact, "auction-snapshot") is False
+
+
 def test_force_session_does_not_move_job_times():
     """`scheduler_force_session` 只放开后台手动触发，不能改自动调度的时点。
 
@@ -215,6 +225,12 @@ class _History:
     async def successful_results_since(self, *, since):
         self.since_calls.append(since)
         return self.results
+
+    async def successful_result_variants(self, *, since, task_names):
+        return {name: [] for name in task_names}
+
+    async def attempt_times_since(self, *, since, task_names):
+        return {name: [] for name in task_names}
 
     async def started(self, *args: object, **kwargs: object) -> int:
         return 1
@@ -400,3 +416,1495 @@ def test_history_unreadable_does_not_fall_back_to_full_collection():
 
     assert asyncio.run(scenario()) == []
     assert calls == []
+
+
+# ---------------------------------------------------------------- 低频静态数据（weekly）
+
+
+def _on(year: int, month: int, day: int, hour: int = 15, minute: int = 15) -> datetime:
+    return datetime(year, month, day, hour, minute, tzinfo=CN_TZ)
+
+
+class _DaysCalendar:
+    def __init__(self, days: set[date]) -> None:
+        self.days = days
+
+    def is_trading_day(self, day: date) -> bool:
+        return day in self.days
+
+
+class _DaysAdapter:
+    def __init__(self, days: set[date]) -> None:
+        self._calendar = _DaysCalendar(days)
+
+    async def get_calendar(self) -> _DaysCalendar:
+        return self._calendar
+
+
+class _DaysMarket:
+    def __init__(self, days: set[date]) -> None:
+        self.calendar = _DaysAdapter(days)
+
+
+def test_weekly_job_runs_once_per_week():
+    """本周成功一次后，后续交易日不再跑（不是「只看今天是不是周一」）。"""
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("ran")
+        return {}
+
+    scheduler = _scheduler()
+    scheduler._jobs = [Job("float-shares", time(15, 15), _run, weekly=True)]
+
+    async def scenario() -> None:
+        assert await scheduler.tick(now=_on(2026, 11, 23, 15, 14)) == []
+        assert await scheduler.tick(now=_on(2026, 11, 23)) == ["float-shares"]
+        await asyncio.sleep(0)
+        assert scheduler._week_done["float-shares"] == date(2026, 11, 23)
+        for day in (24, 25, 26, 27):
+            assert await scheduler.tick(now=_on(2026, 11, day)) == []
+
+    asyncio.run(scenario())
+    assert calls == ["ran"]
+
+
+def test_weekly_job_retries_within_week_after_failure():
+    """周一失败 → 周二补跑成功 → 周三到周五跳过；周末结束前不会等到下一周。"""
+    attempts = 0
+
+    async def _run() -> dict:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("upstream boom")
+        return {"members": {"fact": {"partial": False, "rows": 10}, "gap": None}}
+
+    scheduler = DataScheduler(
+        settings,
+        _Market(),  # type: ignore[arg-type]
+        weekly_retry_seconds=0,
+    )
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    async def scenario() -> None:
+        assert await scheduler.tick(now=_on(2026, 11, 23, 16, 0)) == ["members"]
+        await asyncio.sleep(0.01)
+        assert scheduler._week_done == {}  # 失败不写完成
+        assert await scheduler.tick(now=_on(2026, 11, 24, 16, 0)) == ["members"]
+        await asyncio.sleep(0.01)
+        assert scheduler._week_done["members"] == date(2026, 11, 23)
+        for day in (25, 26, 27):
+            assert await scheduler.tick(now=_on(2026, 11, day, 16, 0)) == []
+
+    asyncio.run(scenario())
+    assert attempts == 2
+
+
+def test_weekly_job_runs_after_midweek_deployment():
+    """周中首次部署/进程周一不在：本周尚无成功记录，周三也应当补跑。"""
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("ran")
+        return {"members": {"fact": {"partial": False, "rows": 10}, "gap": None}}
+
+    scheduler = _scheduler()
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    async def scenario() -> None:
+        assert await scheduler.tick(now=_on(2026, 11, 25, 16, 0)) == ["members"]
+        await asyncio.sleep(0)
+        assert await scheduler.tick(now=_on(2026, 11, 26, 16, 0)) == []
+
+    asyncio.run(scenario())
+    assert calls == ["ran"]
+
+
+def test_weekly_partial_result_is_not_marked_done_and_retries():
+    """部分板块失败：本轮不写完成标记，本周内再试；完整后才停。"""
+    attempts = 0
+
+    async def _run() -> dict:
+        nonlocal attempts
+        attempts += 1
+        partial = attempts == 1
+        return {
+            "members": {
+                "fact": {
+                    "partial": partial,
+                    "gaps": ["BK1: timeout"] if partial else [],
+                    "gap_count": 1 if partial else 0,
+                },
+                "gap": None,
+            }
+        }
+
+    scheduler = DataScheduler(
+        settings, _Market(), weekly_retry_seconds=0  # type: ignore[arg-type]
+    )
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    async def scenario() -> None:
+        assert await scheduler.tick(now=_on(2026, 11, 23, 16, 0)) == ["members"]
+        await asyncio.sleep(0.01)
+        assert scheduler._week_done == {}
+        assert scheduler._done.get("members") is None
+        # 冷却 0：同日下一 tick 再来一次，这次完整
+        assert await scheduler.tick(now=_on(2026, 11, 23, 16, 1)) == ["members"]
+        await asyncio.sleep(0.01)
+        assert scheduler._week_done["members"] == date(2026, 11, 23)
+        assert await scheduler.tick(now=_on(2026, 11, 24, 16, 0)) == []
+
+    asyncio.run(scenario())
+    assert attempts == 2
+
+
+class _WeekHistory:
+    """今天没有成功记录，但本周一有一条成功的周更记录。"""
+
+    def __init__(self) -> None:
+        self.week_results = {
+            "members": {
+                "members": {"fact": {"partial": False, "rows": 10}, "gap": None}
+            }
+        }
+
+    async def abandon_running(self, **kwargs) -> int:
+        return 0
+
+    async def successful_results_since(self, *, since):
+        if since.date() == date(2026, 11, 23):
+            return self.week_results
+        return {}
+
+    async def successful_result_variants(self, *, since, task_names):
+        if since.date() == date(2026, 11, 23):
+            return {name: [self.week_results[name]] for name in task_names if name in self.week_results}
+        return {}
+
+    async def attempt_times_since(self, *, since, task_names):
+        return {name: [] for name in task_names}
+
+    async def started(self, *args, **kwargs) -> int:
+        return 1
+
+    async def finished(self, *args, **kwargs) -> None:
+        return None
+
+
+def test_weekly_job_skips_when_history_says_succeeded_this_week():
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("ran")
+        return {}
+
+    scheduler = DataScheduler(
+        settings, _Market(), history=_WeekHistory()  # type: ignore[arg-type]
+    )
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    assert asyncio.run(scheduler.tick(now=_on(2026, 11, 24, 16, 0))) == []
+    assert calls == []
+
+
+def test_static_data_jobs_are_weekly_but_daily_jobs_are_not():
+    scheduler = DataScheduler(settings, _Market())  # type: ignore[arg-type]
+    jobs = {job.name: job for job in scheduler._jobs}
+
+    assert jobs["float-shares"].weekly is True
+    assert jobs["members"].weekly is True
+    # 其余日更任务不受影响
+    assert jobs["sector"].weekly is False
+    assert jobs["sector-flow"].weekly is False
+    # 后台任务页据此计算「下一次真实执行日」
+    status = {item["name"]: item for item in scheduler.status()["jobs"]}
+    assert status["float-shares"]["weekly"] is True
+    assert status["float-shares"]["week_done"] is False
+    # 本周未成功：页面按退避冷却算重试时间（没有历史失败时是首档 30 分钟）
+    assert status["float-shares"]["retry_wait_seconds"] == 1800
+    assert status["sector"]["retry_wait_seconds"] is None
+    assert status["sector"]["weekly"] is False
+
+
+def test_manual_run_ignores_weekly_gate():
+    """今天本周已成功、tick 会拦下时，后台「立即采集」仍应能跑。"""
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("ran")
+        return {"ok": True}
+
+    scheduler = DataScheduler(
+        settings, _DaysMarket({date(2026, 11, 23), date(2026, 11, 24)})  # type: ignore[arg-type]
+    )
+    scheduler._jobs = [Job("float-shares", time(15, 15), _run, weekly=True)]
+
+    async def scenario() -> list[str]:
+        assert await scheduler.tick(now=_on(2026, 11, 23, 15, 15)) == ["float-shares"]
+        await asyncio.sleep(0)
+        # 周二 tick 会被 weekly gate 拦下（本周已成功），证明前提成立
+        return await scheduler.tick(now=_on(2026, 11, 24, 15, 15))
+
+    assert asyncio.run(scenario()) == []
+    result = asyncio.run(scheduler.run_now("float-shares"))
+
+    assert result["ok"] is True
+    assert calls == ["ran", "ran"]
+
+
+# ---------------------------------------------------------------- 周更：全失败 / 重试退避 / 历史
+
+
+def _weekly_history(results: dict[str, list[object]]):
+    """按 `since`（本周一零点）返回该任务的若干次成功结果；非本周返回 {}。"""
+
+    class _Port:
+        async def abandon_running(self, **kwargs) -> int:
+            return 0
+
+        async def started(self, *args, **kwargs) -> int:
+            return 1
+
+        async def finished(self, *args, **kwargs) -> None:
+            return None
+
+        async def successful_results_since(self, *, since):
+            return {}
+
+        async def successful_result_variants(self, *, since, task_names):
+            if since.date() == date(2026, 11, 23):
+                return {name: list(items) for name, items in results.items()}
+            return {}
+
+        async def attempt_times_since(self, *, since, task_names):
+            # 尝试次数直接来自每条 result 的 `as_of`（error 行在真库里是 started_at）
+            out: dict[str, list[datetime]] = {name: [] for name in task_names}
+            for name, items in results.items():
+                for item in items:
+                    payload = next(iter(item.values())) if isinstance(item, dict) and len(item) == 1 else None
+                    raw = payload.get("as_of") if isinstance(payload, dict) else None
+                    if not isinstance(raw, str):
+                        continue
+                    at = datetime.fromisoformat(raw)
+                    if at >= since:
+                        out.setdefault(name, []).append(at)
+            return out
+
+    return _Port()
+
+
+def test_weekly_total_failure_does_not_mark_week_done():
+    """上游全挂返回 missing（fact=None + gap）不算完成：本周内还要重试，不能锁死一周。"""
+    async def _run() -> dict:
+        return {"members": {"fact": None, "gap": "BK1: 502；BK2: 502"}}
+
+    scheduler = DataScheduler(
+        settings, _Market(), weekly_retry_seconds=0  # type: ignore[arg-type]
+    )
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    async def scenario() -> list[str]:
+        assert await scheduler.tick(now=_on(2026, 11, 23, 16, 0)) == ["members"]
+        await asyncio.sleep(0.01)
+        assert scheduler._week_done == {}
+        assert scheduler._done.get("members") is None
+        return await scheduler.tick(now=_on(2026, 11, 23, 16, 1))
+
+    assert asyncio.run(scenario()) == ["members"]
+
+
+def test_weekly_history_total_failure_does_not_restore_week_done():
+    scheduler = DataScheduler(
+        settings,
+        _Market(),  # type: ignore[arg-type]
+        history=_weekly_history({"members": [{"members": {"fact": None, "gap": "all down"}}]}),  # type: ignore[arg-type]
+    )
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("ran")
+        return {"members": {"fact": {"partial": False}, "gap": None}}
+
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    assert asyncio.run(scheduler.tick(now=_on(2026, 11, 24, 16, 0))) == ["members"]
+    assert calls == ["ran"]
+
+
+def test_weekly_multi_payload_without_matching_name_is_conservative():
+    """多键且无一个键匹配 job 名：任一 `fact=None+gap` / partial 即未完成，不默认成功。"""
+    from app.system.application.scheduler import _weekly_missing, _weekly_partial
+
+    missing = {
+        "alpha": {"fact": None, "gap": "down"},
+        "beta": {"fact": {"partial": False}, "gap": None},
+    }
+    assert _weekly_missing(missing, "members") is True
+    assert _weekly_partial(missing, "members") is False
+
+    partial = {
+        "alpha": {"fact": {"partial": True}, "gap": None},
+        "beta": {"fact": {"partial": False}, "gap": None},
+    }
+    assert _weekly_missing(partial, "members") is False
+    assert _weekly_partial(partial, "members") is True
+
+    # 未命中但只有一个 payload：用它（历史单键行 / 任务名与结果键不一致）
+    assert _weekly_missing({"other": {"fact": None, "gap": "x"}}, "members") is True
+
+
+def test_payload_of_resolves_job_name_aliases():
+    """job 名与结果键不一致时按别名取 payload（`sprint-pool`→`sprint`、槽位名去后缀）。"""
+    from app.system.application.scheduler import (
+        _payload_of,
+        _weekly_missing,
+        _weekly_partial,
+    )
+
+    sprint = {"fact": {"partial": True}, "gap": None}
+    seal = {"fact": {"written": 5}, "gap": None}
+    multi = {
+        "sprint": sprint,
+        "seal": seal,
+        "sector-local-history": {"fact": None, "gap": "aux"},
+    }
+
+    assert _payload_of(multi, "sprint-pool") is sprint
+    assert _payload_of(multi, "seal:10:00") is seal
+    assert _weekly_partial(multi, "sprint-pool") is True
+    assert _weekly_missing(multi, "seal:10:00") is False
+
+    # `kline-daily` 的 job 在 main.py 里直接返回 `collect_daily_kline` 的扁平 fact
+    # （键是 inserted/pending/stopped/sector_local_history），**没有** `kline` 键；
+    # 旧别名 `kline-daily`→`kline` 是死代码，已删除。扁平 fact 必须原样交给
+    # `_needs_another_round` 判定「预算用尽」，不能因为多一个键就当成包装解包。
+    from app.system.application.scheduler import _completed_in_history
+
+    flat = {
+        "inserted": 3,
+        "pending": 100,
+        "stopped": "budget",
+        "sector_local_history": {"rows": 1, "gaps": []},
+    }
+    assert _payload_of(flat, "kline-daily") is None
+    assert _completed_in_history(flat, "kline-daily") is False
+
+
+def test_weekly_members_two_key_missing_is_not_done_and_retries():
+    """`run_sync(["members"])` 的真实形状是两个键：members 全挂时仍必须视为未完成。
+
+    `sector-local-history` 是 members/kline 的辅助任务，结果里多一个键不能把
+    members 的 `fact=None + gap` 洗成「单键之外的东西」——旧实现只看 `len==1`，
+    会直接把这轮当成功、写 `_week_done`，本周再也不重试。
+    """
+
+    async def _run() -> dict:
+        return {
+            "members": {"fact": None, "gap": "BK1: 502；BK2: 502"},
+            "sector-local-history": {"fact": {"rows": 3, "gaps": []}, "gap": None},
+        }
+
+    scheduler = DataScheduler(
+        settings, _Market(), weekly_retry_seconds=0  # type: ignore[arg-type]
+    )
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    async def scenario() -> list[str]:
+        assert await scheduler.tick(now=_on(2026, 11, 23, 16, 0)) == ["members"]
+        await asyncio.sleep(0.01)
+        assert scheduler._week_done == {}
+        assert scheduler._done.get("members") is None
+        return await scheduler.tick(now=_on(2026, 11, 23, 16, 1))
+
+    assert asyncio.run(scenario()) == ["members"]
+
+
+def test_weekly_members_two_key_ok_with_aux_failure_is_done():
+    """按 job 选对应键：members 成功即完成，辅助键失败不阻塞周更。
+
+    明确策略：`_fact_of` / `_weekly_*` 按 job 名取 payload（`members`），
+    不再要求「结果必须单键」；辅助键 `sector-local-history` 的失败只影响它自己。
+
+    后半段注入故障：同一两键形状里 members 自己 `partial=True` 时，必须判未完成、
+    不写新一周的 `_week_done`——旧实现（只认单键）会把多键结果当「非 partial」放行。
+    """
+    mode = {"partial": False}
+
+    async def _run() -> dict:
+        return {
+            "members": {"fact": {"partial": mode["partial"], "rows": 10}, "gap": None},
+            "sector-local-history": {"fact": None, "gap": "kline 全日失败"},
+        }
+
+    scheduler = DataScheduler(
+        settings, _Market(), weekly_retry_seconds=0  # type: ignore[arg-type]
+    )
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    async def scenario() -> list[str]:
+        assert await scheduler.tick(now=_on(2026, 11, 23, 16, 0)) == ["members"]
+        await asyncio.sleep(0.01)
+        assert scheduler._week_done["members"] == date(2026, 11, 23)
+        assert await scheduler.tick(now=_on(2026, 11, 24, 16, 0)) == []
+
+        mode["partial"] = True
+        started = await scheduler.tick(now=_on(2026, 11, 30, 16, 0))
+        await asyncio.sleep(0.01)
+        assert scheduler._week_done["members"] == date(2026, 11, 23), (
+            "members partial=True 不能被辅助键的形状洗成成功"
+        )
+        return started
+
+    assert asyncio.run(scenario()) == ["members"]
+
+
+def test_weekly_history_two_key_missing_does_not_restore_week_done():
+    """重启恢复同样按 job 取键：历史里的两键结果 members 失败 → 本周继续补跑。"""
+    two_key = {
+        "members": {"fact": None, "gap": "all down"},
+        "sector-local-history": {"fact": {"gaps": []}, "gap": None},
+    }
+    scheduler = DataScheduler(
+        settings,
+        _Market(),  # type: ignore[arg-type]
+        history=_weekly_history({"members": [two_key]}),  # type: ignore[arg-type]
+        weekly_retry_seconds=0,
+    )
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("ran")
+        return {"members": {"fact": {"partial": False}, "gap": None}}
+
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    assert asyncio.run(scheduler.tick(now=_on(2026, 11, 24, 16, 0))) == ["members"]
+    assert calls == ["ran"]
+
+
+def test_ensure_history_two_key_members_failure_is_not_done_directly():
+    """直接测 `_ensure_history`：两键结果里 members 失败不能恢复成「今天已跑完」。"""
+    two_key = {
+        "members": {"fact": None, "gap": "all down"},
+        "sector-local-history": {"fact": {"gaps": []}, "gap": None},
+    }
+    history = _History({"members": two_key})
+    scheduler = DataScheduler(settings, _Market(), history=history)  # type: ignore[arg-type]
+    day = date(2026, 11, 23)
+    scheduler._jobs = [Job("members", time(16, 0), _noop, weekly=True)]
+
+    assert asyncio.run(scheduler._ensure_history(day)) is True
+
+    assert "members" not in scheduler._done
+    assert scheduler._week_done == {}
+    assert scheduler._history_ready is True
+
+
+def test_ensure_history_two_key_aux_failure_still_restores_done_directly():
+    """直接测 `_ensure_history`：members 成功、辅助键失败 → 恢复完成（辅助键不阻塞）。"""
+    two_key = {
+        "members": {"fact": {"partial": False, "rows": 10}, "gap": None},
+        "sector-local-history": {"fact": None, "gap": "kline 全日失败"},
+    }
+    history = _History({"members": two_key})
+    scheduler = DataScheduler(settings, _Market(), history=history)  # type: ignore[arg-type]
+    day = date(2026, 11, 23)
+    scheduler._jobs = [Job("members", time(16, 0), _noop, weekly=True)]
+
+    assert asyncio.run(scheduler._ensure_history(day)) is True
+
+    assert scheduler._done["members"] == day
+    assert scheduler._week_done["members"] == day - timedelta(days=day.weekday())
+
+
+def test_ensure_week_history_merges_in_memory_attempts():
+    """覆盖 `_weekly_failures` 时不能丢掉覆盖期间追加的尝试（DB 里可能还是 RUNNING）。"""
+    auto = _on(2026, 11, 23, 16, 0)
+    manual = _on(2026, 11, 23, 16, 5)
+
+    class _History:
+        async def successful_result_variants(self, *, since, task_names):
+            return {}
+
+        async def attempt_times_since(self, *, since, task_names):
+            return {name: [auto] for name in task_names}
+
+    scheduler = DataScheduler(settings, _Market(), history=_History())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(16, 0), _noop, weekly=True)]
+    scheduler._weekly_failures = {"members": [manual]}
+
+    async def scenario() -> list[datetime]:
+        assert await scheduler._ensure_week_history(date(2026, 11, 23)) is True
+        return scheduler._weekly_failures["members"]
+
+    assert asyncio.run(scenario()) == [auto, manual]
+
+
+def test_ensure_week_history_drops_previous_day_and_dedupes_memory():
+    """只并「今天」的内存尝试并按时间戳去重：跨天累积会把周一的失败算进周二。
+
+    DB 里同一时刻的多条尝试是真实尝试，保留条数；内存里与 DB 重复的时刻只算一次。
+    """
+    yesterday = _on(2026, 11, 22, 16, 0)
+    auto = _on(2026, 11, 23, 16, 0)
+    manual = _on(2026, 11, 23, 16, 5)
+
+    class _History:
+        async def successful_result_variants(self, *, since, task_names):
+            return {}
+
+        async def attempt_times_since(self, *, since, task_names):
+            return {name: [auto, auto] for name in task_names}
+
+    scheduler = DataScheduler(settings, _Market(), history=_History())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(16, 0), _noop, weekly=True)]
+    scheduler._weekly_failures = {"members": [yesterday, auto, manual, manual]}
+
+    async def scenario() -> list[datetime]:
+        assert await scheduler._ensure_week_history(date(2026, 11, 23)) is True
+        return scheduler._weekly_failures["members"]
+
+    # 昨天丢弃；auto 与 DB 重复（DB 两条保留两条），manual 去重后一条。
+    assert asyncio.run(scenario()) == [auto, auto, manual]
+    assert scheduler._weekly_attempts_today("members", auto) == 3
+
+
+def test_weekly_failures_persist_across_restart_within_day():
+    """失败次数落在 task_run 里：进程重启不清零，当天 4 次后不再自动重试。"""
+    failed = {
+        "members": {
+            "fact": {"partial": True},
+            "gap": None,
+            "as_of": "2026-11-23T16:00:00+08:00",
+        }
+    }
+    scheduler = DataScheduler(
+        settings,
+        _Market(),  # type: ignore[arg-type]
+        history=_weekly_history({"members": [failed] * 4}),
+    )
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("ran")
+        return {}
+
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    assert asyncio.run(scheduler.tick(now=_on(2026, 11, 23, 20, 0))) == []
+    assert calls == []
+
+
+def test_weekly_retry_uses_backoff_and_daily_cap():
+    """周内重试不是每 30 分钟全量：退避 30m→1h→2h→4h，每天最多 4 次。"""
+    attempts = 0
+
+    async def _run() -> dict:
+        nonlocal attempts
+        attempts += 1
+        return {"members": {"fact": {"partial": True}, "gap": None}}
+
+    scheduler = DataScheduler(settings, _Market())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    async def scenario() -> list[datetime]:
+        started: list[datetime] = []
+        for hour in range(16, 24):
+            for minute in (0, 20, 40):
+                now = _on(2026, 11, 23, hour, minute)
+                if await scheduler.tick(now=now):
+                    started.append(now)
+                await asyncio.sleep(0.01)
+        return started
+
+    started = asyncio.run(scenario())
+
+    # 23 日 16:00–23:40 每 20 分钟一个 tick：首跑 + 退避 30m/1h/2h/4h 恰好 4 次后触到每日上限
+    assert len(started) == 4
+    import itertools
+
+    gaps = [(b - a).total_seconds() for a, b in itertools.pairwise(started)]
+    # tick 粒度 20 分钟：30m 冷却要到 16:40 才满足，1h/2h/4h 依次 17:40、19:40、23:40
+    assert gaps == [2400, 3600, 7200]
+
+
+def test_weekly_backoff_resets_across_days():
+    """周一失败 4 次后，周二重新从 30m 起退避，而不是把周一的次数算进索引变成 4h。
+
+    复现：周一 16:00/16:20/16:40/17:00 四次 partial；旧实现 `_weekly_retry_wait` 用
+    「本周累计次数」取索引，周二第一次重试后立即变成 4h 冷却，16:30/17:30/18:30/19:30
+    全被拦。按 30m→1h→2h 退避时，周二的尝试应是 16:00 / 16:30 / 17:30 / 19:30。
+    """
+    attempts: list[datetime] = []
+
+    async def _run() -> dict:
+        return {"members": {"fact": {"partial": True}, "gap": None}}
+
+    scheduler = DataScheduler(settings, _Market())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    async def scenario() -> list[datetime]:
+        # 周一：按 30m→1h→2h 的真实退避拿满当日 4 次尝试
+        for hour, minute in ((16, 0), (16, 40), (17, 40), (19, 40)):
+            now = _on(2026, 11, 23, hour, minute)
+            if await scheduler.tick(now=now):
+                attempts.append(now)
+            await asyncio.sleep(0.01)
+        # 周二：每 10 分钟 tick，记录真实启动时刻
+        tuesday: list[datetime] = []
+        for hour in range(16, 21):
+            for minute in range(0, 60, 10):
+                now = _on(2026, 11, 24, hour, minute)
+                if await scheduler.tick(now=now):
+                    tuesday.append(now)
+                await asyncio.sleep(0.01)
+        return tuesday
+
+    tuesday = asyncio.run(scenario())
+
+    assert len(attempts) == 4
+    assert tuesday == [
+        _on(2026, 11, 24, 16, 0),
+        _on(2026, 11, 24, 16, 30),
+        _on(2026, 11, 24, 17, 30),
+        _on(2026, 11, 24, 19, 30),
+    ]
+
+
+def test_weekly_attempt_counts_reset_across_days_from_task_run():
+    """周一的 4 次失败留在 task_run 里，周二从 0 次开始（首次重试仍按 30m）。"""
+    monday_failed = {
+        "members": {
+            "fact": {"partial": True},
+            "gap": None,
+            "as_of": "2026-11-23T16:00:00+08:00",
+        }
+    }
+    scheduler = DataScheduler(
+        settings,
+        _Market(),  # type: ignore[arg-type]
+        history=_weekly_history({"members": [monday_failed] * 4}),
+        weekly_retry_seconds=0,
+    )
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("ran")
+        return {"members": {"fact": {"partial": False}, "gap": None}}
+
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    # 周一 20:00：已满 4 次 → 不再自动重试
+    assert asyncio.run(scheduler.tick(now=_on(2026, 11, 23, 20, 0))) == []
+    # 周二 16:00：新的一天，尝试次数重置为 0 → 允许首跑
+    assert asyncio.run(scheduler.tick(now=_on(2026, 11, 24, 16, 0))) == ["members"]
+    assert calls == ["ran"]
+
+
+def test_weekly_retry_backoff_sequence_is_shared_with_display():
+    """退避序列 30m→1h→2h→4h 是 gate 与展示的唯一来源，索引口径锁定。"""
+    assert [weekly_retry_backoff(n) for n in (0, 1, 2, 3, 4, 9)] == [
+        1800.0,
+        1800.0,
+        3600.0,
+        7200.0,
+        14400.0,
+        14400.0,
+    ]
+
+
+def test_next_run_matches_scheduler_weekly_gate():
+    """展示值 `next_run` 与真实 gate 对拍：到达前不能重试，到达时可以。"""
+    scheduler = _scheduler()
+    scheduler._jobs = [Job("members", time(16, 0), _noop, weekly=True)]
+    first = _on(2026, 11, 23, 16, 0)
+    scheduler._weekly_failures = {"members": [first]}
+
+    display = next_run_at(
+        KIND_DAILY,
+        now=_on(2026, 11, 23, 16, 10),
+        at=time(16, 0),
+        weekly=True,
+        week_done=False,
+        weekly_attempts=[first],
+    )
+
+    assert display == _on(2026, 11, 23, 16, 30)
+    assert scheduler._weekly_can_retry("members", display - timedelta(seconds=1)) is False
+    assert scheduler._weekly_can_retry("members", display) is True
+
+
+def test_next_run_weekly_past_slot_without_attempts_is_immediate():
+    """当天 at 已过且今天 0 次尝试：gate 下一 tick 就放行，展示值不能是下一交易日。"""
+    now = _on(2026, 11, 23, 16, 10)
+    display = next_run_at(
+        KIND_DAILY,
+        now=now,
+        at=time(16, 0),
+        weekly=True,
+        week_done=False,
+        weekly_attempts=[],
+        is_trading_day=lambda day: day.weekday() < 5,
+    )
+
+    assert display == now
+    scheduler = _scheduler()
+    scheduler._jobs = [Job("members", time(16, 0), _noop, weekly=True)]
+    assert scheduler._weekly_can_retry("members", display) is True
+
+
+def test_next_run_weekly_non_trading_day_points_to_next_trading_slot() -> None:
+    """非交易日 gate 不放行周更任务：next_run 必须是下一个交易日的 at。
+
+    旧实现直接返回「最后一次尝试 + 退避」或 `now`，在周六显示一个永远不会启动的时刻。
+    """
+    saturday = _on(2026, 11, 28, 16, 10)
+    attempt = _on(2026, 11, 28, 16, 0)
+    trading = lambda day: day.weekday() < 5
+
+    display = next_run_at(
+        KIND_DAILY,
+        now=saturday,
+        at=time(16, 0),
+        weekly=True,
+        week_done=False,
+        weekly_attempts=[attempt],
+        is_trading_day=trading,
+    )
+    assert display == datetime(2026, 11, 30, 16, 0, tzinfo=CN_TZ)
+
+
+def test_next_run_weekly_non_trading_day_without_attempts_is_next_slot() -> None:
+    """非交易日 0 次尝试也不能返回 `now`（gate 当天不会启动）。"""
+    saturday = _on(2026, 11, 28, 16, 10)
+    display = next_run_at(
+        KIND_DAILY,
+        now=saturday,
+        at=time(16, 0),
+        weekly=True,
+        week_done=False,
+        weekly_attempts=[],
+        is_trading_day=lambda day: day.weekday() < 5,
+    )
+    assert display == datetime(2026, 11, 30, 16, 0, tzinfo=CN_TZ)
+
+
+def test_next_run_weekly_on_trading_day_still_uses_backoff() -> None:
+    """对照：交易日行为不变（at 已过 + 有尝试 → 退避到点）。"""
+    monday = _on(2026, 11, 30, 16, 10)
+    attempt = _on(2026, 11, 30, 16, 0)
+    display = next_run_at(
+        KIND_DAILY,
+        now=monday,
+        at=time(16, 0),
+        weekly=True,
+        week_done=False,
+        weekly_attempts=[attempt],
+        is_trading_day=lambda day: day.weekday() < 5,
+    )
+    assert display == _on(2026, 11, 30, 16, 30)
+
+
+def test_next_run_and_gate_agree_after_daily_cap():
+    """当天 4 次用尽：展示下一个交易日 16:00，gate 当天剩余时间不再放行、次日恢复。"""
+    scheduler = _scheduler()
+    scheduler._jobs = [Job("members", time(16, 0), _noop, weekly=True)]
+    attempts = [
+        _on(2026, 11, 23, hour, minute)
+        for hour, minute in ((16, 0), (16, 40), (17, 40), (19, 40))
+    ]
+    scheduler._weekly_failures = {"members": attempts}
+
+    display = next_run_at(
+        KIND_DAILY,
+        now=_on(2026, 11, 23, 20, 0),
+        at=time(16, 0),
+        weekly=True,
+        week_done=False,
+        weekly_attempts=attempts,
+        is_trading_day=lambda day: day.weekday() < 5,
+    )
+
+    assert display == _on(2026, 11, 24, 16, 0)
+    assert scheduler._weekly_can_retry("members", _on(2026, 11, 23, 23, 59)) is False
+    assert scheduler._weekly_can_retry("members", _on(2026, 11, 24, 16, 0)) is True
+
+
+def test_next_run_after_restart_uses_recovered_attempts():
+    """重启后尝试次数从 task_run 恢复，展示与 gate 用同一批 attempts。"""
+    failed = {
+        "members": {
+            "fact": {"partial": True},
+            "gap": None,
+            "as_of": "2026-11-23T16:00:00+08:00",
+        }
+    }
+    scheduler = DataScheduler(
+        settings,
+        _Market(),  # type: ignore[arg-type]
+        history=_weekly_history({"members": [failed]}),
+    )
+    scheduler._jobs = [Job("members", time(16, 0), _noop, weekly=True)]
+
+    async def scenario() -> list[datetime]:
+        assert await scheduler._ensure_week_history(date(2026, 11, 23)) is True
+        return list(scheduler._weekly_failures["members"])
+
+    recovered = asyncio.run(scenario())
+    assert recovered == [_on(2026, 11, 23, 16, 0)]
+    # 重启后 status 也必须把这批 attempts 暴露给后台（否则页面又回到「明天 at」）
+    job = {item["name"]: item for item in scheduler.status()["jobs"]}["members"]
+    assert job["weekly_attempts"] == ["2026-11-23T16:00:00+08:00"]
+
+    display = next_run_at(
+        KIND_DAILY,
+        now=_on(2026, 11, 23, 16, 10),
+        at=time(16, 0),
+        weekly=True,
+        week_done=False,
+        weekly_attempts=recovered,
+        is_trading_day=lambda day: day.weekday() < 5,
+    )
+    assert display == _on(2026, 11, 23, 16, 30)
+
+
+def test_weekly_attempt_count_recovers_error_runs_from_task_run():
+    """`error` 运行没有 result，但同样占用当天次数；重启后必须从 task_run 恢复。"""
+    class _ErrorHistory:
+        async def abandon_running(self, **kwargs) -> int:
+            return 0
+
+        async def successful_results_since(self, *, since):
+            return {}
+
+        async def successful_result_variants(self, *, since, task_names):
+            return {name: [] for name in task_names}  # 本周没有成功
+
+        async def attempt_times_since(self, *, since, task_names):
+            # 今天已经试过 4 次（进程重启前全是抛异常）
+            return {
+                name: [
+                    _on(2026, 11, 23, 16, 0),
+                    _on(2026, 11, 23, 16, 30),
+                    _on(2026, 11, 23, 17, 30),
+                    _on(2026, 11, 23, 19, 30),
+                ]
+                for name in task_names
+            }
+
+        async def started(self, *args, **kwargs) -> int:
+            return 1
+
+        async def finished(self, *args, **kwargs) -> None:
+            return None
+
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("ran")
+        return {"members": {"fact": {"partial": True}, "gap": None}}
+
+    scheduler = DataScheduler(
+        settings, _Market(), history=_ErrorHistory()  # type: ignore[arg-type]
+    )
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    assert asyncio.run(scheduler.tick(now=_on(2026, 11, 23, 20, 0))) == []
+    assert calls == []
+
+
+def test_weekly_history_read_failure_pauses_auto_retry():
+    """读不出本周历史时不能当成「没跑过」：暂停自动补跑，避免重启风暴。"""
+    class _BrokenHistory:
+        async def abandon_running(self, **kwargs) -> int:
+            return 0
+
+        async def successful_results_since(self, *, since):
+            return {}
+
+        async def successful_result_variants(self, *, since, task_names):
+            return None
+
+        async def attempt_times_since(self, *, since, task_names):
+            raise AssertionError("variants 都读失败时不应继续读尝试次数")
+
+        async def started(self, *args, **kwargs) -> int:
+            return 1
+
+        async def finished(self, *args, **kwargs) -> None:
+            return None
+
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("ran")
+        return {"members": {"fact": {"partial": False}, "gap": None}}
+
+    scheduler = DataScheduler(
+        settings, _Market(), history=_BrokenHistory()  # type: ignore[arg-type]
+    )
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    assert asyncio.run(scheduler.tick(now=_on(2026, 11, 24, 16, 0))) == []
+    assert calls == []
+
+
+def test_weekly_attempt_read_failure_pauses_auto_retry():
+    """成功结果读得到、尝试次数读失败：仍不能按「今天没试过」放行。"""
+    class _BrokenAttempts:
+        async def abandon_running(self, **kwargs) -> int:
+            return 0
+
+        async def successful_results_since(self, *, since):
+            return {}
+
+        async def successful_result_variants(self, *, since, task_names):
+            return {name: [] for name in task_names}
+
+        async def attempt_times_since(self, *, since, task_names):
+            return None
+
+        async def started(self, *args, **kwargs) -> int:
+            return 1
+
+        async def finished(self, *args, **kwargs) -> None:
+            return None
+
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("ran")
+        return {"members": {"fact": {"partial": False}, "gap": None}}
+
+    scheduler = DataScheduler(
+        settings, _Market(), history=_BrokenAttempts()  # type: ignore[arg-type]
+    )
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    assert asyncio.run(scheduler.tick(now=_on(2026, 11, 24, 16, 0))) == []
+    assert calls == []
+
+
+def test_weekly_history_any_complete_success_counts_even_after_partial():
+    """本周先完整成功、后手动 partial：历史应按「本周内存在 OK」判定，重启后不重跑整周。"""
+    scheduler = DataScheduler(
+        settings,
+        _Market(),  # type: ignore[arg-type]
+        history=_weekly_history(
+            {
+                "members": [
+                    {"members": {"fact": {"partial": False, "rows": 10}, "gap": None}},
+                    {"members": {"fact": {"partial": True}, "gap": None}},
+                ]
+            }
+        ),
+    )
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("ran")
+        return {}
+
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    assert asyncio.run(scheduler.tick(now=_on(2026, 11, 24, 16, 0))) == []
+    assert calls == []
+
+
+def test_weekly_manual_run_racing_history_reload_starts_only_one_run():
+    """自动 tick 在 `await` 读历史期间被手动 run_now 抢先：恢复后必须重查 `_running`，只起一个 run。"""
+    import threading
+
+    class _SlowPort:
+        def __init__(self) -> None:
+            self.gate = threading.Event()
+            self.start_calls = 0
+            self.finish_calls: list[object] = []
+
+        async def abandon_running(self, **kwargs) -> int:
+            return 0
+
+        async def started(self, *args, **kwargs) -> int:
+            self.start_calls += 1
+            return self.start_calls
+
+        async def finished(self, *args, **kwargs) -> None:
+            self.finish_calls.append(args)
+
+        async def successful_results_since(self, *, since):
+            return {}
+
+        async def successful_result_variants(self, *, since, task_names):
+            # 模拟慢查询：等测试在主线程里把手动 run 推进到「在跑」再返回
+            await asyncio.get_running_loop().run_in_executor(None, self.gate.wait, 2)
+            return {name: [] for name in task_names}
+
+        async def attempt_times_since(self, *, since, task_names):
+            return {name: [] for name in task_names}
+
+    port = _SlowPort()
+    scheduler = DataScheduler(settings, _Market(), history=port)  # type: ignore[arg-type]
+    release = asyncio.Event()
+
+    async def _run() -> dict:
+        await release.wait()
+        return {}
+
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+    tick_task_box: list[asyncio.Task] = []
+
+    async def scenario() -> None:
+        async def _tick() -> list[str]:
+            return await scheduler.tick(now=_on(2026, 11, 23, 16, 0))
+
+        tick_task = asyncio.create_task(_tick())
+        tick_task_box.append(tick_task)
+        await asyncio.sleep(0)  # 让 tick 停在 await 读历史
+        await asyncio.sleep(0)  # run_in_executor 真正开跑（否则手动 run 会同步抢先结束）
+        assert tick_task.done() is False
+        manual = asyncio.create_task(scheduler.run_now("members"))
+        await asyncio.sleep(0.01)
+        assert scheduler._running == {"members"}
+        port.gate.set()
+        tick_started = await tick_task
+        release.set()
+        await manual
+        await asyncio.sleep(0.01)
+        assert tick_started == [], "手动已在跑，自动分支恢复后不能再起一份"
+        assert port.start_calls == 1
+        assert len(port.finish_calls) == 1, "只有一个 run，且正常收尾（没有 orphan running 行）"
+
+    asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------- 周更：手动尝试与自动同一本账
+#
+# 语义（二选一，本片选「全部计入」）：`run_now`（后台「立即采集」）落的 task_run 行与
+# 定时触发完全同构，重启恢复 `attempt_times_since` 会一并计入。所以进程内也必须把
+# 手动尝试记进 `_weekly_failures`——否则同一批记录在「运行中 gate」与「重启后 gate」
+# 两种算法下得出不同的重试时机。手动触发本身不受每日上限拒绝（人工覆盖），但它会
+# 消耗当天的自动重试额度。
+
+
+def test_manual_failure_consumes_weekly_retry_budget():
+    """手动「立即采集」失败也记进当天尝试账本：退避内自动 tick 不能再起一份。"""
+
+    async def _fail() -> dict:
+        raise RuntimeError("upstream boom")
+
+    scheduler = DataScheduler(settings, _Market())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(0, 0), _fail, weekly=True)]
+
+    result = asyncio.run(scheduler.run_now("members"))
+    assert result["ok"] is False
+
+    attempts = scheduler._weekly_failures["members"]
+    assert len(attempts) == 1
+    started_at = attempts[0]
+    # 距这次手动尝试不足首档退避（30m）：自动 gate 不放行，tick 不会立刻重跑
+    assert scheduler._weekly_can_retry("members", started_at) is False
+    assert asyncio.run(scheduler.tick(now=started_at)) == []
+    # 过了首档退避即可重试（跨天也无妨：当天计数重置后同样放行）
+    assert scheduler._weekly_can_retry("members", started_at + timedelta(minutes=30)) is True
+
+
+def test_manual_attempt_restart_agrees_with_in_process_gate():
+    """重启前后对同一批 task_run 判定一致：手动失败那行重启后同样占退避。"""
+
+    async def _fail() -> dict:
+        raise RuntimeError("upstream boom")
+
+    scheduler = DataScheduler(settings, _Market())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(0, 0), _fail, weekly=True)]
+    asyncio.run(scheduler.run_now("members"))
+    started_at = scheduler._weekly_failures["members"][0]
+    day = started_at.date()
+
+    class _ManualRunHistory:
+        """模拟 task_run：同一条手动失败行在重启后被 `attempt_times_since` 读回。"""
+
+        async def abandon_running(self, **kwargs: object) -> int:
+            return 0
+
+        async def successful_results_since(self, *, since):
+            return {}
+
+        async def successful_result_variants(self, *, since, task_names):
+            return {name: [] for name in task_names}  # 本周尚无成功
+
+        async def attempt_times_since(self, *, since, task_names):
+            rows = [started_at] if started_at >= since else []
+            return {name: list(rows) for name in task_names}
+
+        async def started(self, *args: object, **kwargs: object) -> int:
+            return 1
+
+        async def finished(self, *args: object, **kwargs: object) -> None:
+            return None
+
+    restarted = DataScheduler(
+        settings, _Market(), history=_ManualRunHistory()  # type: ignore[arg-type]
+    )
+    restarted._jobs = [Job("members", time(0, 0), _fail, weekly=True)]
+
+    async def restore() -> list[datetime]:
+        assert await restarted._ensure_week_history(day) is True
+        return list(restarted._weekly_failures["members"])
+
+    assert asyncio.run(restore()) == [started_at]
+    for delta in (
+        timedelta(0),
+        timedelta(minutes=29),
+        timedelta(minutes=30),
+        timedelta(hours=8),
+    ):
+        moment = started_at + delta
+        assert restarted._weekly_can_retry(
+            "members", moment
+        ) == scheduler._weekly_can_retry("members", moment), delta
+
+
+def test_daily_cap_counts_manual_attempts_against_automatic_retry():
+    """每日 4 次上限对两条路径用同一本账：手动打满后自动 tick 当天不再跑，重启后也一样。"""
+    calls: list[str] = []
+
+    async def _fail() -> dict:
+        calls.append("ran")
+        raise RuntimeError("upstream boom")
+
+    scheduler = DataScheduler(settings, _Market())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(0, 0), _fail, weekly=True)]
+
+    async def manual_four_times() -> None:
+        for _ in range(4):
+            await scheduler.run_now("members")
+
+    asyncio.run(manual_four_times())
+    attempts = scheduler._weekly_failures["members"]
+    assert len(attempts) == 4
+    last = max(attempts)
+    assert scheduler._weekly_can_retry("members", last) is False
+    assert asyncio.run(scheduler.tick(now=last)) == []
+    assert calls == ["ran"] * 4
+
+    class _FourAttemptsHistory:
+        async def abandon_running(self, **kwargs: object) -> int:
+            return 0
+
+        async def successful_results_since(self, *, since):
+            return {}
+
+        async def successful_result_variants(self, *, since, task_names):
+            return {name: [] for name in task_names}
+
+        async def attempt_times_since(self, *, since, task_names):
+            rows = [at for at in attempts if at >= since]
+            return {name: list(rows) for name in task_names}
+
+        async def started(self, *args: object, **kwargs: object) -> int:
+            return 1
+
+        async def finished(self, *args: object, **kwargs: object) -> None:
+            return None
+
+    restarted = DataScheduler(
+        settings, _Market(), history=_FourAttemptsHistory()  # type: ignore[arg-type]
+    )
+    restarted._jobs = [Job("members", time(0, 0), _fail, weekly=True)]
+    assert asyncio.run(restarted.tick(now=last)) == []
+    assert calls == ["ran"] * 4
+
+
+def test_manual_success_marks_week_done_and_stops_auto_runs():
+    """手动跑成功与自动成功一样写 `_week_done`，本周自动 tick 不再跑。"""
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("ran")
+        return {"members": {"fact": {"partial": False, "rows": 10}, "gap": None}}
+
+    scheduler = DataScheduler(settings, _Market())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(0, 0), _run, weekly=True)]
+
+    result = asyncio.run(scheduler.run_now("members"))
+    assert result["ok"] is True
+    day = now_cn().date()
+    assert scheduler._week_done["members"] == day - timedelta(days=day.weekday())
+    assert asyncio.run(scheduler.tick(now=now_cn())) == []
+    assert calls == ["ran"]
+
+
+# ---------------------------------------------------------------- 周更启动恢复前的状态准确性
+
+
+def test_weekly_status_reports_not_ready_until_history_restored():
+    """恢复完成前不能拿空账本冒充「今天一次没试过」：显式 null，恢复后再报真实值。"""
+
+    class _History:
+        async def successful_result_variants(self, *, since, task_names):
+            return {name: [] for name in task_names}
+
+        async def attempt_times_since(self, *, since, task_names):
+            return {name: [] for name in task_names}
+
+    scheduler = DataScheduler(
+        settings, _Market(), history=_History()  # type: ignore[arg-type]
+    )
+    scheduler._jobs = [Job("members", time(16, 0), _noop, weekly=True)]
+
+    before = scheduler.status()["jobs"][0]
+    assert before["weekly_history_ready"] is False
+    assert before["weekly_attempts"] is None
+    assert before["retry_wait_seconds"] is None
+    assert before["week_done"] is False
+
+    assert asyncio.run(scheduler._ensure_week_history(now_cn().date())) is True
+
+    after = scheduler.status()["jobs"][0]
+    assert after["weekly_history_ready"] is True
+    assert after["weekly_attempts"] == []
+    assert after["retry_wait_seconds"] == 1800  # 今天 0 次尝试：首档退避
+
+
+def test_weekly_status_non_weekly_jobs_keep_old_shape():
+    """非周更任务不受影响：`weekly_attempts=[]`、`weekly_history_ready=None`。"""
+    scheduler = _scheduler()
+    scheduler._jobs = [Job("pools", time(15, 5), _noop)]
+
+    job = scheduler.status()["jobs"][0]
+
+    assert job["weekly_attempts"] == []
+    assert job["weekly_history_ready"] is None
+
+
+# ---------------------------------------------------------------- 周更：手动触发与每日上限
+
+
+def test_manual_bypass_cap_true_allows_run_after_daily_cap():
+    """默认语义（人工覆盖）：当天打满 4 次，手动触发仍可立刻重跑。"""
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("ran")
+        return {"members": {"fact": {"partial": False}, "gap": None}}
+
+    scheduler = DataScheduler(settings, _Market())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(0, 0), _run, weekly=True)]
+    moment = now_cn()
+    scheduler._weekly_failures["members"] = [
+        moment - timedelta(minutes=offset) for offset in range(4)
+    ]
+
+    result = asyncio.run(scheduler.run_now("members"))
+
+    assert result["ok"] is True
+    assert calls == ["ran"]
+    assert len(scheduler._weekly_failures["members"]) == 5
+
+
+def test_manual_bypass_cap_false_rejects_after_daily_cap():
+    """`WEEKLY_MANUAL_BYPASS_CAP=false`：当天已达上限时手动触发返回 409，不再空跑。"""
+    import pytest
+
+    from app.shared.kernel.errors import Conflict
+
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("ran")
+        return {}
+
+    strict = settings.model_copy(update={"weekly_manual_bypass_cap": False})
+    scheduler = DataScheduler(strict, _Market())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(0, 0), _run, weekly=True)]
+    moment = now_cn()
+    scheduler._weekly_failures["members"] = [
+        moment - timedelta(minutes=offset) for offset in range(4)
+    ]
+
+    with pytest.raises(Conflict, match="已尝试"):
+        asyncio.run(scheduler.run_now("members"))
+
+    assert calls == []
+    assert len(scheduler._weekly_failures["members"]) == 4  # 被拒的尝试不记账
+
+
+def test_manual_bypass_cap_false_rejects_when_attempt_history_unreadable():
+    """`WEEKLY_MANUAL_BYPASS_CAP=false` 且尝试次数读失败：409，任务不启动、不记账。"""
+    import pytest
+
+    from app.shared.kernel.errors import Conflict
+
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("ran")
+        return {}
+
+    class _History:
+        async def successful_result_variants(self, *, since, task_names):
+            return {name: [] for name in task_names}
+
+        async def attempt_times_since(self, *, since, task_names):
+            return None  # 读不出今天的尝试次数：不能确认是否已达上限
+
+    strict = settings.model_copy(update={"weekly_manual_bypass_cap": False})
+    scheduler = DataScheduler(strict, _Market(), history=_History())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(0, 0), _run, weekly=True)]
+
+    with pytest.raises(Conflict) as excinfo:
+        asyncio.run(scheduler.run_now("members"))
+
+    assert excinfo.value.detail.get("reason") == "weekly_history_unavailable"
+    assert calls == []  # 任务没启动
+    # 被拒的尝试不记账：不写尝试次数、不写本周完成标记、不留运行中
+    assert not scheduler._weekly_failures.get("members")
+    assert "members" not in scheduler._week_done
+    assert "members" not in scheduler._running
+
+
+# ---------------------------------------------------------------- R4/R5：尝试账本的去重/取时一致性
+
+
+def _merge_case(db_times: list[datetime], memory_times: list[datetime]) -> list[datetime]:
+    """直接测 `_merge_attempt_times`：不构造调度器，输入即账本。"""
+    from app.system.application.scheduler import _merge_attempt_times
+
+    return _merge_attempt_times(db_times, memory_times)
+
+
+def test_merge_attempt_times_counts_identical_timestamp_once() -> None:
+    """守恒用例（HEAD 也绿）：内存与 DB 指向同一个 started_at 时只算一次尝试。
+
+    R4 已让 `tick` / `run_now` 把同一个 `started_at` 同时写进内存账本与 `task_run`，
+    所以生产路径里两边精确相等；这里钉住「同一次尝试不重复计数」这个不变量。
+    """
+    at = _on(2026, 11, 23, 16, 0)
+    assert _merge_case([at], [at]) == [at]
+
+
+def test_merge_attempt_times_keeps_two_real_attempts_under_one_second_apart() -> None:
+    """两次真实尝试相差 500ms 仍是两次：不能再用 ±1s 容忍把它们并成一次。
+
+    这是对「精确匹配/唯一 attempt key」的回归用例——旧实现（±1s 贪心配对）
+    会把 16:00:00 与 16:00:00.5 并成 1 次，退避少算一档、每日上限被多放行一轮。
+    """
+    first = _on(2026, 11, 23, 16, 0)
+    second = first + timedelta(milliseconds=500)
+    assert _merge_case([first], [second]) == [first, second]
+
+
+def test_merge_attempt_times_counts_two_real_attempts_two_seconds_apart() -> None:
+    """两次真实尝试相差 2s 计 2 次（任务要求的显式边界）。"""
+    first = _on(2026, 11, 23, 16, 0)
+    second = first + timedelta(seconds=2)
+    assert _merge_case([first], [second]) == [first, second]
+    assert _merge_case([first, second], [first, second]) == [first, second]
+
+
+def test_tick_records_same_started_at_in_memory_and_task_run():
+    """`tick` 的内存尝试时刻必须与 `_record_start` 落库的 started_at 完全一致。
+
+    两处各自 `now_cn()` 会差几微秒，DB 恢复后与内存账本对不上（同一次尝试计两次）。
+    """
+    recorded: list[datetime] = []
+
+    class _History:
+        async def successful_results_since(self, *, since):
+            return {}
+
+        async def successful_result_variants(self, *, since, task_names):
+            return {}
+
+        async def attempt_times_since(self, *, since, task_names):
+            return {name: [] for name in task_names}
+
+        async def started(self, name, *, trigger, started_at):
+            recorded.append(started_at)
+            return 1
+
+        async def finished(self, *args, **kwargs):
+            return None
+
+    async def _run() -> dict:
+        return {"members": {"fact": {"partial": True}, "gap": None}}
+
+    scheduler = DataScheduler(settings, _Market(), history=_History())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    moment = _on(2026, 11, 23, 16, 0)
+    assert asyncio.run(scheduler.tick(now=moment)) == ["members"]
+    asyncio.run(asyncio.sleep(0))
+
+    assert recorded == [moment]
+    assert scheduler._weekly_failures["members"] == [moment]
+
+
+def test_run_now_records_same_started_at_in_memory_and_task_run():
+    recorded: list[datetime] = []
+
+    class _History:
+        async def successful_result_variants(self, *, since, task_names):
+            return {}
+
+        async def attempt_times_since(self, *, since, task_names):
+            return {name: [] for name in task_names}
+
+        async def started(self, name, *, trigger, started_at):
+            recorded.append(started_at)
+            return 1
+
+        async def finished(self, *args, **kwargs):
+            return None
+
+    async def _run() -> dict:
+        return {"members": {"fact": {"partial": True}, "gap": None}}
+
+    scheduler = DataScheduler(settings, _Market(), history=_History())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    asyncio.run(scheduler.run_now("members"))
+
+    assert len(recorded) == 1
+    assert scheduler._weekly_failures["members"] == recorded
+
+
+def test_next_run_weekly_manual_before_at_waits_for_scheduled_slot():
+    """at 之前手动试过一次：退避可能早于 at，但 tick 在 at 前不会放行。
+
+    展示值必须取 `max(退避到点, 今天 at)`，不能显示一个 gate 实际不会启动的时刻。
+    """
+    now = _on(2026, 11, 23, 8, 0)
+    attempt = _on(2026, 11, 23, 7, 50)  # 30m 退避 → 08:20，早于 at 09:00
+
+    display = next_run_at(
+        KIND_DAILY,
+        now=now,
+        at=time(9, 0),
+        weekly=True,
+        week_done=False,
+        weekly_attempts=[attempt],
+        is_trading_day=lambda day: day.weekday() < 5,
+    )
+
+    assert display == _on(2026, 11, 23, 9, 0)
+
+
+def test_next_run_weekly_at_passed_still_uses_backoff_after_manual_attempt():
+    """at 已过时展示退避到点（与 gate 一致），不会被 at 提前。"""
+    now = _on(2026, 11, 23, 16, 10)
+    attempt = _on(2026, 11, 23, 16, 0)
+
+    display = next_run_at(
+        KIND_DAILY,
+        now=now,
+        at=time(9, 0),
+        weekly=True,
+        week_done=False,
+        weekly_attempts=[attempt],
+        is_trading_day=lambda day: day.weekday() < 5,
+    )
+
+    assert display == _on(2026, 11, 23, 16, 30)

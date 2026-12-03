@@ -1265,6 +1265,8 @@ export interface AdminDatasourceItem {
   /** `daily` / `interval` / `on_demand`。 */
   schedule: string;
   schedule_label: string;
+  /** 每周成功一次即可（本周未成功时按交易日补跑）。 */
+  weekly: boolean;
   at: string | null;
   job_names: string[];
   /** 配置表里的覆盖值，未覆盖为 null。 */
@@ -1664,6 +1666,8 @@ export interface AdminTask {
   enabled: boolean;
   running: boolean;
   next_run: string | null;
+  /** 周更任务：启动恢复完成前为 false（attempts/next_run 不可信）；非周更任务为 null。 */
+  weekly_history_ready?: boolean | null;
   last: AdminTaskLastRun | null;
 }
 

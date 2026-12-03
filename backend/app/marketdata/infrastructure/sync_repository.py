@@ -150,6 +150,40 @@ def _chunks(rows: list[dict], size: int = _CHUNK):
         yield rows[start : start + size]
 
 
+def _dedupe_by(seq: Sequence, key, *, label: str) -> list:
+    """按目标表冲突键去重（保留第一条），跨 chunk 之前就做。
+
+    同一条 `INSERT ... VALUES (...) ON CONFLICT` 里出现两个相同冲突键时，Postgres
+    会直接 `CardinalityViolationError` 并把整条语句回滚（issue #241：上游对同一板块
+    返回两行，992 个板块一行都没写进去）。这里在构造语句前归一，并按「保留第一条」
+    的确定规则丢弃重复行；丢弃数量写 warning，避免变成静默少写。
+    """
+    seen: set = set()
+    unique: list = []
+    for item in seq:
+        marker = key(item)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        unique.append(item)
+    dropped = len(seq) - len(unique)
+    if dropped:
+        logger.warning(
+            "%s：上游 %d 行含 %d 行重复主键，按「保留第一条」去重后 %d 行",
+            label,
+            len(seq),
+            dropped,
+            len(unique),
+        )
+    return unique
+
+
+def _rowcount_or(chunk: int, result) -> int:
+    """`INSERT` 的受影响行数；驱动返回 -1/None 时退回输入行数（不制造假告警）。"""
+    count = getattr(result, "rowcount", None)
+    return count if isinstance(count, int) and count >= 0 else chunk
+
+
 def _recon_row(row) -> dict:
     """`sector_flow_recon` 一行 → dict（对拍用例与读路径都用同一形状）。"""
     return {
@@ -238,6 +272,24 @@ class SqlSyncRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    def _assert_transaction_unchanged(self, transaction: object) -> None:
+        """共享 session 仍必须是 `transaction` 这**一个**事务。
+
+        不能用 `in_transaction()` 判断「有没有被回滚」：`execute` 会 autobegin，
+        rollback 之后的下一条 SQL 又会开一个新事务，`in_transaction()` 恒为 True。
+        只能比较 `get_transaction()` 的身份——被兄弟协程回滚后身份必变（或变 None），
+        这时后续 chunk 一个都不许再写，让外层收尾整体重来。
+
+        入口**不要求**已有事务：调用方在新 session 上首写时，由 DELETE 自己 autobegin。
+        也**不会拒绝**「进入函数前外层已被回滚」的情况——DELETE 会 autobegin 一个新事务，
+        这一步在函数内无法与正常首写区分；安全性依赖写串行（同一个共享 session 不并发
+        使用，调用方 `SyncSectorMembers` 串行写库），回滚只会发生在 chunk 之间。
+        """
+        if self._session.get_transaction() is not transaction:
+            raise RuntimeError(
+                "sector_member: 写入期间外层事务被回滚，本次成分替换放弃"
+            )
+
     async def upsert_pools(
         self,
         kind: str,
@@ -250,9 +302,14 @@ class SqlSyncRepository:
         table = _POOL_TABLES[kind]
         if not stocks:
             return 0
+        # 冲突键是 (code, trade_date)；trade_date 对本次调用恒定，按 code 去重等价。
+        unique_stocks = _dedupe_by(
+            stocks, lambda stock: stock.code, label=f"pool:{kind}"
+        )
         src = resolve_source(source)
         rows = [
-            _pool_row(stock, trade_date, ingested_at, source=src) for stock in stocks
+            _pool_row(stock, trade_date, ingested_at, source=src)
+            for stock in unique_stocks
         ]
         update_cols = [
             col
@@ -281,6 +338,9 @@ class SqlSyncRepository:
         """强势股池定格：按 `(code, trade_date)` 幂等 upsert（同日重跑只刷新，不重复）。"""
         if not stocks:
             return 0
+        unique_stocks = _dedupe_by(
+            stocks, lambda stock: stock.code, label="sprint_pool"
+        )
         src = resolve_source(source)
         rows = [
             {
@@ -295,7 +355,7 @@ class SqlSyncRepository:
                 "as_of": stock.as_of,
                 "ingested_at": ingested_at,
             }
-            for stock in stocks
+            for stock in unique_stocks
         ]
         for chunk in _chunks(rows):
             stmt = insert(SprintPool).values(chunk)
@@ -321,8 +381,16 @@ class SqlSyncRepository:
     ) -> int:
         if not sectors:
             return 0
+        # 冲突键是 (board_code, kind, trade_date)；kind/date 对本次调用恒定，
+        # 所以按 sector_code 去重等价于按完整冲突键去重（保留第一条）。
+        unique_sectors = _dedupe_by(
+            sectors, lambda sector: sector.sector_code, label=f"sector_daily:{kind}"
+        )
         src = resolve_source(source)
-        total = sum((s.amount for s in sectors if s.amount is not None), Decimal(0))
+        # share 的分母用去重后的金额合计：上游重复行如果参与求和会把占比算小。
+        total = sum(
+            (s.amount for s in unique_sectors if s.amount is not None), Decimal(0)
+        )
         rows = [
             {
                 "board_code": sector.sector_code,
@@ -341,8 +409,9 @@ class SqlSyncRepository:
                 "source": src,
                 "ingested_at": ingested_at,
             }
-            for sector in sectors
+            for sector in unique_sectors
         ]
+        written_rows = 0
         for chunk in _chunks(rows):
             stmt = insert(SectorDaily).values(chunk)
             stmt = stmt.on_conflict_do_update(
@@ -357,8 +426,18 @@ class SqlSyncRepository:
                     **({"source": stmt.excluded.source} if src is not None else {}),
                 },
             )
-            await self._session.execute(stmt)
-        await self._upsert_sector_meta(kind, sectors, ingested_at=ingested_at)
+            result = await self._session.execute(stmt)
+            written_rows += _rowcount_or(len(chunk), result)
+        if written_rows != len(rows):
+            # 覆盖率校验：去重后应写入 N 行，实际只影响 M 行时不能静默。
+            logger.warning(
+                "sector_daily 写入覆盖率不足：%s %s 上游唯一 %d 行，实际写入 %d 行",
+                trade_date,
+                kind,
+                len(rows),
+                written_rows,
+            )
+        await self._upsert_sector_meta(kind, unique_sectors, ingested_at=ingested_at)
         return len(rows)
 
     async def _upsert_sector_meta(
@@ -367,8 +446,11 @@ class SqlSyncRepository:
         """板块名称索引：搜索靠它，采集时顺手刷新拼音。"""
         from app.shared.kernel.pinyin import pinyin_of
 
+        unique_sectors = _dedupe_by(
+            sectors, lambda sector: sector.sector_code, label=f"sector_meta:{kind}"
+        )
         rows = []
-        for sector in sectors:
+        for sector in unique_sectors:
             full, initials = pinyin_of(sector.sector_name)
             rows.append(
                 {
@@ -380,6 +462,7 @@ class SqlSyncRepository:
                     "ingested_at": ingested_at,
                 }
             )
+        written_rows = 0
         for chunk in _chunks(rows):
             stmt = insert(SectorMeta).values(chunk)
             stmt = stmt.on_conflict_do_update(
@@ -392,7 +475,15 @@ class SqlSyncRepository:
                     "ingested_at": stmt.excluded.ingested_at,
                 },
             )
-            await self._session.execute(stmt)
+            result = await self._session.execute(stmt)
+            written_rows += _rowcount_or(len(chunk), result)
+        if written_rows != len(rows):
+            logger.warning(
+                "sector_meta 写入覆盖率不足：%s 上游唯一 %d 行，实际写入 %d 行",
+                kind,
+                len(rows),
+                written_rows,
+            )
 
     async def upsert_index_kline(
         self,
@@ -458,6 +549,12 @@ class SqlSyncRepository:
         source: str | None = None,
     ) -> int:
         src = resolve_source(source) or "eastmoney"
+        # 冲突键是 (board_code, trade_date)，board_code 对本次调用恒定 → 按 trade_date 去重。
+        unique_points = _dedupe_by(
+            points,
+            lambda point: point.trade_date,
+            label=f"sector_flow:{board_code}",
+        )
         rows = [
             {
                 "board_code": board_code,
@@ -473,7 +570,7 @@ class SqlSyncRepository:
                 "source": src,
                 "ingested_at": ingested_at,
             }
-            for point in points
+            for point in unique_points
         ]
         if not rows:
             return 0
@@ -499,36 +596,104 @@ class SqlSyncRepository:
         ingested_at: datetime,
         source: str | None = None,
     ) -> int:
+        """用一个板块的最新成分替换旧成分（先删后插，同一外层事务）。
+
+        空成分早退：`codes` 去重后为空时直接返回 0，保留旧成员（上游偶发空页不能
+        把板块清空）。
+
+        事务守卫边界：**进入函数前外层已被回滚的情况不再拒绝**。回滚后
+        `session.get_transaction()` 返回 None，与「新 session 首写、DELETE 会 autobegin」
+        无法区分，任何入口检查都会把正常首写误报成故障。安全性依赖**写串行**：
+        调用方（`SyncSectorMembers`）在同一个共享 session 上串行写库，回滚只会发生在
+        chunk 之间；入口已有事务时，DELETE 后仍校验身份没变，之后每个 chunk 写前/写后
+        也校验（`_assert_transaction_unchanged`），一旦被兄弟协程换掉事务就在写之前抛错。
+        """
         src = resolve_source(source)
-        codes = list(dict.fromkeys(normalize_code(code) for code in codes))
-        await self._session.execute(
-            delete(SectorMember).where(SectorMember.board_code == board_code)
+        # 成分股主键是 (board_code, code)：normalize 后再去重（保留第一次出现的顺序）。
+        normalized = [normalize_code(code) for code in codes]
+        unique_codes = _dedupe_by(
+            normalized, lambda code: code, label=f"sector_member:{board_code}"
         )
+        if not unique_codes:
+            # 空成分早退：先删后插会把旧成员清空、再写 0 行。上游偶发空页/过滤后为空
+            # 时保留旧成员，等下一轮成功数据覆盖。
+            return 0
         rows = [
             {
                 "board_code": board_code,
-                "code": normalize_code(code),
+                "code": code,
                 "board_name": board_name,
                 "weight": None,
                 "source": src,
                 "ingested_at": ingested_at,
             }
-            for code in codes
+            for code in unique_codes
         ]
-        if not rows:
-            return 0
+        written_rows = 0
+        # 先删后插在**同一个外层事务**里：插入失败由调用方的 `session_scope` 整体回滚，
+        # 不能留下「板块成员被清空」的中间态。这里刻意不用 `begin_nested()`——调用方
+        # （`SyncSectorMembers`）与其它写操作共享同一个 AsyncSession，并发进出 SAVEPOINT
+        # 会让 `session._transaction` 被覆盖（SQLAlchemy 不支持并发使用 session）。
+        # 入口不要求已有事务（新 session 首写会自动开）；只在 DELETE / 每个 INSERT
+        # chunk 之后确认事务身份没变（见 `_assert_transaction_unchanged`）。
+        # 入口可能还没有事务（新 session 首写时 DELETE 会 autobegin）；有事务时记下身份，
+        # DELETE 之后必须还是同一个，否则说明 DELETE 期间被兄弟协程回滚了。
+        entry_transaction = self._session.get_transaction()
+        await self._session.execute(
+            delete(SectorMember).where(SectorMember.board_code == board_code)
+        )
+        transaction = self._session.get_transaction()
+        if entry_transaction is not None:
+            self._assert_transaction_unchanged(entry_transaction)
+        self._assert_transaction_unchanged(transaction)
         for chunk in _chunks(rows):
-            await self._session.execute(insert(SectorMember).values(chunk))
-        await self.snapshot_sector_members(board_code, codes, as_of=ingested_at, source=src or "unknown")
+            # 上一 chunk 之后若已被兄弟协程回滚，这里抛在写之前，不再往新事务里插半批。
+            self._assert_transaction_unchanged(transaction)
+            result = await self._session.execute(insert(SectorMember).values(chunk))
+            written_rows += _rowcount_or(len(chunk), result)
+            self._assert_transaction_unchanged(transaction)
+        if written_rows != len(rows):
+            logger.warning(
+                "sector_member 写入覆盖率不足：%s 上游唯一 %d 个 code，实际写入 %d 行",
+                board_code,
+                len(rows),
+                written_rows,
+            )
+        self._assert_transaction_unchanged(transaction)
+        await self.snapshot_sector_members(
+            board_code,
+            unique_codes,
+            as_of=ingested_at,
+            source=src or "unknown",
+            expect_transaction=transaction,
+        )
         return len(rows)
 
+    def _assert_snapshot_transaction(self, transaction: object | None) -> None:
+        """快照段与成员段共用同一个外层事务；`None` 表示调用方未要求校验。"""
+        if transaction is not None:
+            self._assert_transaction_unchanged(transaction)
+
     async def snapshot_sector_members(
-        self, board_code: str, codes: Sequence[str], *, as_of: datetime, source: str
+        self,
+        board_code: str,
+        codes: Sequence[str],
+        *,
+        as_of: datetime,
+        source: str,
+        expect_transaction: object | None = None,
     ) -> None:
-        """只归档真实观测日期；不从当前成分制造过去的名单。"""
+        """只归档真实观测日期；不从当前成分制造过去的名单。
+
+        `expect_transaction` 由 `replace_sector_members` 传入：快照的三段写（batch
+        upsert / 明细 DELETE / 明细 INSERT）必须仍在同一个外层事务里。否则兄弟协程
+        rollback 后，快照的下一句 SQL 会 autobegin 新事务，跟着外层收尾单独提交，
+        留下「成员没写、快照写了」的中间态。
+        """
         snapshot_date = to_cn(as_of).date()
         ingested_at = now_utc()
         meta = await self._session.get(SectorMeta, board_code)
+        self._assert_snapshot_transaction(expect_transaction)
         kind = meta.kind if meta else None
         expected = (
             await self._session.scalar(
@@ -537,6 +702,7 @@ class SqlSyncRepository:
             if kind
             else 0
         )
+        self._assert_snapshot_transaction(expect_transaction)
         stmt = insert(SectorMemberSnapshotBatch).values(
             board_code=board_code,
             snapshot_date=snapshot_date,
@@ -568,12 +734,14 @@ class SqlSyncRepository:
                 },
             )
         )
+        self._assert_snapshot_transaction(expect_transaction)
         await self._session.execute(
             delete(SectorMemberSnapshot).where(
                 SectorMemberSnapshot.board_code == board_code,
                 SectorMemberSnapshot.snapshot_date == snapshot_date,
             )
         )
+        self._assert_snapshot_transaction(expect_transaction)
         for chunk in _chunks(
             [
                 {
@@ -586,7 +754,9 @@ class SqlSyncRepository:
                 for code in codes
             ]
         ):
+            self._assert_snapshot_transaction(expect_transaction)
             await self._session.execute(insert(SectorMemberSnapshot).values(chunk))
+            self._assert_snapshot_transaction(expect_transaction)
 
     async def rebuild_sector_daily_local(
         self, start: date, end: date, *, ingested_at: datetime, apply: bool = True
@@ -1400,6 +1570,7 @@ class SqlSyncRepository:
                 f"finance={row.margin_finance} securities={row.margin_securities}"
             )
         table = MarginTradeDaily
+        existing = table.__table__
         values = {
             "trade_date": row.trade_date,
             "margin_balance": row.margin_balance,
@@ -1409,9 +1580,15 @@ class SqlSyncRepository:
             "ingested_at": ingested_at,
         }
         stmt = insert(table).values(values)
+        # 窗口内逐行重写：上游某天金额返回 NULL（未披露）时**保留库内旧值**，
+        # 不能把已经落好的历史金额清成 NULL（COALESCE(新值, 旧值)）。
         stmt = stmt.on_conflict_do_update(
             index_elements=[table.trade_date],
-            set_={key: getattr(stmt.excluded, key) for key in values if key != "trade_date"},
+            set_={
+                key: func.coalesce(getattr(stmt.excluded, key), existing.c[key])
+                for key in values
+                if key != "trade_date"
+            },
         )
         await self._session.execute(stmt)
         return 1
@@ -3583,6 +3760,7 @@ class SqlSyncRepository:
         )
         inserts: list[dict] = []
         inserted_by_code: dict[str, date] = {}
+        inserted_with_float: set[str] = set()
         fills: list[dict] = []
         listed_filled: list[tuple[str, date]] = []
         conflicts: list[tuple[str, date, date]] = []
@@ -3613,6 +3791,8 @@ class SqlSyncRepository:
                     }
                 )
                 inserted_by_code[row.code] = row.listed_date
+                if row.float_shares is not None:
+                    inserted_with_float.add(row.code)
                 continue
             if row.float_shares is not None:
                 float_updates.append(
@@ -3639,6 +3819,7 @@ class SqlSyncRepository:
                 conflicts.append((row.code, db_listed, row.listed_date))
 
         inserted: tuple[tuple[str, date], ...] = ()
+        done: set[str] = set()
         if inserts:
             # 冲突即忽略：另一个进程可能刚插了同一只票。那种情况下本轮不改它（不覆盖别人的值），
             # 上市日/股本留给下一轮增量按「只补空」补齐。
@@ -3647,7 +3828,6 @@ class SqlSyncRepository:
             # asyncpg 会炸 `InterfaceError: number of query arguments cannot exceed 32767`
             # （增量只有几十只，所以以前侥幸没炸）。每块行数按列数反推，不依赖 _CHUNK 默认值。
             rows_per_chunk = max(1, _MAX_BIND_PARAMS // len(inserts[0]))
-            done: set[str] = set()
             for chunk in _chunks(inserts, size=rows_per_chunk):
                 returned = await self._session.scalars(
                     insert(securities)
@@ -3693,7 +3873,10 @@ class SqlSyncRepository:
         return SecuritySyncResult(
             upstream=len(rows),
             inserted=inserted,
-            float_updated=len(float_updates),
+            # 覆盖率分子必须包含新 INSERT 行：空库首次全量全是 INSERT，只数 UPDATE 会让
+            # 一次完整成功被误判成 partial，周更当天反复重拉全市场。
+            float_updated=len(float_updates)
+            + sum(1 for code in inserted_with_float if code in done),
             listed_filled=tuple(listed_filled),
             listed_conflicts=tuple(conflicts),
             skipped_no_date=tuple(skipped),

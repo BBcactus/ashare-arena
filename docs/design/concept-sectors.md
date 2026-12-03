@@ -146,12 +146,12 @@ code_anchor: [backend/app/marketdata/application/get_profile.py, backend/app/mar
 
 | 数据 | 接口 | 落库 | 调度 |
 |---|---|---|---|
-| 概念/行业板块列表 + 当日资金流 | `clist/get`，`fs=m:90+t:2`（行业）/ `m:90+t:3`（概念），每页 100、最多 5 页 | `sector_daily` + `sector_meta` | `SyncSectorDaily` 15:25（`scheduler.py:685`），行业/概念各跑一遍（`sync.py:129-160`） |
-| 板块成分股 | `clist/get`，`fs=b:BKxxxx`，每页硬上限 100 | `sector_member`（整板先删后插） | `SyncSectorMembers` 16:00（`scheduler.py:688`），按 `list_sector_codes()` 遍历所有 BK 板块（`sync.py:368-412`） |
-| 个股题材串 f129 + 题材榜 | `stock/get`（f57/f58/f100/f128/f129） | `stock_theme` / `theme_daily` | `SyncStockThemes` 15:21（`scheduler.py:684`），只采当日热股池（`sync_extras.py:189-196`） |
+| 概念/行业板块列表 + 当日资金流 | `clist/get`，`fs=m:90+t:2`（行业）/ `m:90+t:3`（概念），每页 100、最多 5 页 | `sector_daily` + `sector_meta` | `SyncSectorDaily` 15:25（`scheduler.py:896`），行业/概念各跑一遍（`sync.py:130-160`） |
+| 板块成分股 | `clist/get`，`fs=b:BKxxxx`，每页硬上限 100 | `sector_member`（整板先删后插） | `SyncSectorMembers` 16:00 **周更**（`scheduler.py:901`，每个自然周成功一次即可），按 `list_sector_codes()` 遍历所有 BK 板块（`sync.py:372-476`） |
+| 个股题材串 f129 + 题材榜 | `stock/get`（f57/f58/f100/f128/f129） | `stock_theme` / `theme_daily` | `SyncStockThemes` 15:21（`scheduler.py:895`），只采当日热股池（`sync_extras.py:196-246`） |
 | 板块资金流历史 | `push2his` fflow/daykline | `sector_flow_daily` | 15:40 |
 
-结论：**概念板块的列表、成分、日频水位/资金流全都有，且每天更新；唯一没接上的是「个股详情」和「候选池打分」的消费端。**
+结论：**概念板块的列表、当日水位/资金流每日更新；板块成分与证券主数据是周更（本周成功一次后不再跑）。** 唯一没接上的是「个股详情」和「候选池打分」的消费端。
 
 ### 2.4 「概念」与「行业」在现有数据里是混着的吗？
 
@@ -361,7 +361,7 @@ sector_hits = max(industry_hits, max(concept_hits for concept in row.themes if n
 **做法**：
 
 - 在 `backend/app/marketdata/application/lhb_stats.py` 增加 `seat_stats(details, window_days=90)`：按 `lhb_seat` 聚合每席位 90 天 `n_buy/n_sell/net_sum/ret1_mean/ret3_mean/win1/lianban_hit/inst_cooccur/hhi/score`，按分位给 `grade`，按规则打 `tags`（高连板/高溢价/出货型）。
-- 调度：LHB 采集窗口结束后（`scheduler.py:691` 的 `lhb` 最后一次轮询之后，约 19:30–20:00）跑一次 `seat-stats` job；或独立 `Job("seat-stats", time(19, 40), ...)`，仅交易日。
+- 调度：LHB 采集窗口结束后（`scheduler.py:904` 的 `lhb` 最后一次轮询之后，约 19:30–20:00）跑一次 `seat-stats` job；或独立 `Job("seat-stats", time(19, 40), ...)`，仅交易日。
 - 别名/画像：`lhb_seat_alias` / `lhb_alias_seat` 目前是人工维护，新增一个 `refresh_alias_profiles` 从别名表聚合到 `lhb_alias_profile`（`sync_repository.py` 已有 `alias_profiles` 读方法，需补写方法）。
 - 写库用已有的 `upsert_seat_stats`（`sync_repository.py:1410`）；注意 `(seat_code, as_of_date)` 冲突更新。
 
@@ -392,7 +392,7 @@ sector_hits = max(industry_hits, max(concept_hits for concept in row.themes if n
 ## 5. 需要 owner 决策的点
 
 1. **概念口径三选一**：
-   - (a) `sector_member` 全量概念 + 过滤动态/宽基（推荐：覆盖 5,661 只，日更）；
+   - (a) `sector_member` 全量概念 + 过滤动态/宽基（推荐：覆盖 5,661 只，按周刷新）；
    - (b) `stock_theme.themes` f129（更贴「炒作题材」，但只覆盖当日热股 365 只 / 累计 1,340 只）；
    - (c) 两者合并去重（字段多、口径复杂，不建议第一版）。
 2. **候选池权重**：
@@ -439,6 +439,6 @@ select as_of_date, count(*),
 - 个股详情：`get_profile.py:33-66`、`ports.py:61-64`、`models.py:138-163`、`container.py:484-491`、`mcp_server.py:1193-1231`。
 - 候选池：`analysis/infrastructure/repository.py:33-111,154-174`、`analysis/application/scoring.py:26-80`、`analysis/domain/scoring.py:25,40-50,96-110,243-266,269-340`。
 - 唤醒：`wake_snapshot_repository.py:45,359-426`、`analysis/domain/wake_snapshot.py`、`prompt.py:783-810,1525-1618`。
-- 龙虎榜：`lhb_view.py:6,50-92`、`models.py:458-482`、`container.py:512-523`、`sync_repository.py:1410,1573-1641`、`scheduler.py:691`。
-- 采集：`eastmoney.py:1429-1478`、`sync.py:128-152,368-412`、`sync_extras.py:189-196`、`scheduler.py:684-688`。
+- 龙虎榜：`lhb_view.py:6,50-92`、`models.py:458-482`、`container.py:512-523`、`sync_repository.py:1410,1573-1641`、`scheduler.py:904`。
+- 采集：`eastmoney.py:1478-1535`、`sync.py:130-160,372-476`、`sync_extras.py:196-246`、`scheduler.py:880-916`。
 - 前端：`DragonTigerPage.tsx:38,131-153,196-199,214-246,269-308`、`stock-detail.tsx:244,251-287,364,568`、`types.ts:482-493,525-538`、`CandidatesPage.tsx:71,338,368`。

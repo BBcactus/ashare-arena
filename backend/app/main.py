@@ -391,7 +391,16 @@ async def lifespan(app: FastAPI):
         async with session_scope() as session:
             event_store = SqlEventStore(session)
             return await CheckDataFreshness(
-                GetDataHealth(SqlDataHealthRepository(session), marketdata.calendar),
+                GetDataHealth(
+                    SqlDataHealthRepository(session),
+                    marketdata.calendar,
+                    # 时点检查跟着后台配置走：改了 collection.margin.at 或停用端点后，
+                    # 16:30 守卫不能再用硬编码 16:25 误报 missing。
+                    schedule_at=datasource_switch.job_at,
+                    schedule_enabled=lambda name: (
+                        datasource_switch.job_enabled(name) and task_switch.enabled(name)
+                    ),
+                ),
                 PublishEvent(event_store),
             ).execute()
 

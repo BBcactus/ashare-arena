@@ -22,12 +22,23 @@ GAP_ERROR_TYPES = frozenset(
         "blocked",
         "empty",
         "insufficient_rows",
+        # 单位守卫拒收（例如两融金额疑似亿元写成元）：既不是行数不足，也不是源全挂。
+        "unit_mismatch",
         "parse_error",
         "all_sources_failed",
     }
 )
 
 _MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    # 全源失败先于源内标记：`AllSourcesUnavailable` 的文案会带 attempts 的
+    # "timeout" / "502" 等字样，不能被它们抢走分类（否则 16:30 守卫只发 warn）。
+    (
+        "all_sources_failed",
+        ("所有源均不可用", "所有源均失败", "all sources unavailable"),
+    ),
+    # 单位守卫先于 5xx/403：真实两融文案带原始金额，`1900500000000.0` 含 "500"、
+    # `403000000000` 含 "403"，按文本 marker 的旧顺序会被误判成 http_5xx / blocked。
+    ("unit_mismatch", ("unit_mismatch", "数量级不像", "不像「元」")),
     ("timeout", ("超时", "timeout", "timed out")),
     ("rate_limited", ("限流", "429", "rate limit", "too many requests")),
     ("http_5xx", ("500", "502", "503", "504", "5xx", "server error")),
@@ -38,14 +49,42 @@ _MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
-def classify_error(text: str | None) -> str:
-    """把错误文案归一到 `GAP_ERROR_TYPES`；认不出就按全源失败处理。"""
+def classify_exception(exc: BaseException | None) -> str | None:
+    """异常对象 → 结构化 `error_type`（可回传 `classify_error`）；认不出返回 None。
+
+    调用方按异常类型传结构化类型，比事后解析中文文案可靠：`AllSourcesUnavailable`
+    的 message 内嵌各源失败原因（timeout/502），文本 marker 无法区分「全源失败」
+    与「单源超时」。
+    """
+    from app.shared.kernel.errors import AllSourcesUnavailable
+
+    if isinstance(exc, AllSourcesUnavailable):
+        return "all_sources_failed"
+    return None
+
+
+def classify_error(text: str | None, *, error_type: str | None = None) -> str:
+    """把错误归一到 `GAP_ERROR_TYPES`；认不出就按全源失败处理。
+
+    判定顺序（结构化优先，文本兜底）：
+    1. 调用方显式传入的 `error_type`（异常类型 / `ToolResult.extra`）；
+    2. `AllSourcesUnavailable` 的 `code`（`all_sources_unavailable`）→ `all_sources_failed`；
+    3. 全源失败 canonical 文案；
+    4. 单位守卫拒收（先于 5xx/403，避免金额数字抢分类）；
+    5. 其它源内文本 marker；
+    6. 认不出 → `all_sources_failed`。
+    """
+    if error_type:
+        if error_type in GAP_ERROR_TYPES:
+            return error_type
+        if error_type == "all_sources_unavailable":
+            return "all_sources_failed"
     if not text:
         return "all_sources_failed"
     lowered = text.lower()
-    for error_type, markers in _MARKERS:
+    for kind, markers in _MARKERS:
         if any(marker in lowered for marker in markers):
-            return error_type
+            return kind
     return "all_sources_failed"
 
 

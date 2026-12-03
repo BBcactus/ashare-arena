@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Coroutine
 from datetime import date, datetime, timedelta
+from typing import Any
 
 from app.marketdata.domain import index_catalog
 from app.marketdata.domain.models import (
@@ -36,6 +38,38 @@ POOL_KINDS = ("zt", "zb", "dt")
 
 #: 最长连休（国庆 + 中秋）也在这个天数以内；超过就说明休市表本身有问题，不再回退。
 MAX_HOLIDAY_LOOKBACK = 10
+
+
+async def gather_cancel_siblings[T](coros: list[Coroutine[Any, Any, T]]) -> list[T]:
+    """`asyncio.gather` 的失败收尾版：任一协程抛错时立刻取消所有兄弟任务。
+
+    为什么不用裸 `gather`：它在一个协程抛错时**不会取消**其余协程，父任务被唤醒前
+    兄弟仍可能进写路径；而本模块的写操作共享调用方传入的同一个 `AsyncSession`，
+    SQLAlchemy 不支持并发使用，外层 `session_scope` 的 rollback/close 之后也不能
+    再有任何协程写库。这里在异常发生的那一帧同步 `cancel()` 兄弟任务，并在异常
+    传回调用方之前 `await` 全部任务收尾。
+    """
+    tasks: list[asyncio.Task[T]] = []
+
+    async def guarded(coro: Coroutine[Any, Any, T]) -> T:
+        try:
+            return await coro
+        except BaseException:
+            current = asyncio.current_task()
+            for task in tasks:
+                if task is not current:
+                    task.cancel()
+            raise
+
+    tasks.extend(asyncio.create_task(guarded(coro)) for coro in coros)
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
 
 
 def latest_trading_day(day: date) -> date:
@@ -328,6 +362,10 @@ class SyncSectorFlowHistory:
                 )
             return missing("本地没有板块清单，先跑一次 --what sector 或传入 --board", as_of=ingested_at)
         sem = asyncio.Semaphore(max(1, concurrency))
+        # 取数可以并发（东财 fflow 的瓶颈是网络与限速），但写库必须在共享 session 上串行：
+        # `SqlSyncRepository` 与调用方共用同一个 `AsyncSession`，SQLAlchemy 不允许并发
+        # `execute`。写只有一条 upsert、耗时可忽略，串行化不影响整体窗口。
+        write_lock = asyncio.Lock()
         gaps: list[str] = []
 
         stopped = False
@@ -347,9 +385,12 @@ class SyncSectorFlowHistory:
                 finally:
                     # 东财 fflow 并发稍高就整段断连（Server disconnected），必须限速
                     await asyncio.sleep(pause_seconds)
-                return await self._repo.upsert_sector_flow(code, points, ingested_at=ingested_at)
+                async with write_lock:
+                    return await self._repo.upsert_sector_flow(
+                        code, points, ingested_at=ingested_at
+                    )
 
-        written = await asyncio.gather(*(one(code) for code in codes))
+        written = await gather_cancel_siblings([one(code) for code in codes])
         total = sum(written)
         if total == 0:
             return missing("；".join(gaps) or "无资金流数据", as_of=ingested_at)
@@ -383,6 +424,12 @@ class SyncSectorMembers:
         kind: str | None = None,
         concurrency: int = 2,
     ) -> ToolResult:
+        """刷新板块成分。
+
+        网络取数并发（`concurrency` 控制），数据库写入串行：`SqlSyncRepository`
+        与调用方共享同一个 `AsyncSession`，SQLAlchemy 不允许并发使用，因此
+        `gather` 只做网络请求，拿到结果后再逐个 `replace_sector_members`。
+        """
         ingested_at = now_utc()
         codes = board_codes or await self._repo.list_sector_codes(kind)
         if board_codes is None:
@@ -392,17 +439,21 @@ class SyncSectorMembers:
         sem = asyncio.Semaphore(max(1, concurrency))
         gaps: list[str] = []
         boards = 0
+        failed = 0
+        empty = 0
 
         async def one(code: str) -> tuple[str, list[str], datetime, str | None] | None:
-            nonlocal boards
+            nonlocal boards, failed, empty
             async with sem:
                 try:
                     members = await self._port.get_sector_members(code)
                 except (DataUnavailable, InvalidArgument) as exc:
                     gaps.append(f"{code}: {exc}")
+                    failed += 1
                     return None
                 if not members:
                     gaps.append(f"{code}: 空成分")
+                    empty += 1
                     return None
                 boards += 1
                 return code, [m.code for m in members], now_utc(), current_source()
@@ -417,10 +468,23 @@ class SyncSectorMembers:
                     code, None, members, ingested_at=observed, source=source
                 )
         if total == 0:
-            return missing("；".join(gaps) or "无成分股数据", as_of=ingested_at)
+            # 全失败/上游全挂：fact 带上 partial，调度器据此不写本周完成标记、冷却后重试
+            # （不能退化成 `missing`：`partial` 字段丢了，一次全量故障会锁死整周）。
+            return missing("；".join(gaps) or "无成分股数据", as_of=ingested_at,
+                           partial=True, failed=failed, empty=empty, gap_count=len(gaps))
         await self._repo.commit()
         return ok(
-            {"boards": boards, "rows": total, "gaps": gaps[:5], "gap_count": len(gaps)},
+            {
+                "boards": boards,
+                "rows": total,
+                "gaps": gaps[:5],
+                "gap_count": len(gaps),
+                "failed": failed,
+                "empty": empty,
+                # 部分板块取数失败 = 本轮不算完整成功；调度器据此在本周内补跑。
+                # 「空成分」是上游正常返回（板块确实没有成分），不算 partial。
+                "partial": failed > 0,
+            },
             evidence="东财 push2 clist/get（fs=b:BKxxxx）",
             as_of=ingested_at,
         )

@@ -63,6 +63,8 @@ class SyncSecurities:
                 LISTED_SOURCE,
             )
 
+        # 覆盖率分子包含新 INSERT 行（见 `SecuritySyncResult.float_updated` 注释）：
+        # 空库首次全量不能因为「全是 INSERT、没有 UPDATE」被误判成 gap。
         coverage = result.float_updated / len(rows)
         null_after = result.listed_null_before - len(result.listed_filled)
         gaps: list[str] = []
@@ -96,6 +98,11 @@ class SyncSecurities:
                 "listed_null_after": null_after,
                 "listed_conflicts": [code for code, _, _ in result.listed_conflicts][:20],
                 "skipped_no_date": list(result.skipped_no_date)[:20],
+                # 周更调度据此判断「本轮是否完整」：**只有覆盖不足算未完成**（这是真实失败，
+                # 本周内该重试）；`skipped_no_date`（待上市/申购中）是上游的常态，几乎每周都会
+                # 有几只，把它当 partial 会把整周每个交易日都拖进全量重拉。上市日冲突是
+                # 永久性核对项，重试也不会变，不算 partial。
+                "partial": coverage < MIN_COVERAGE,
             },
             gap="；".join(gaps) or None,
             evidence=(

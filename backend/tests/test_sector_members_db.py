@@ -1,0 +1,260 @@
+"""板块成分替换的**真 session** 原子性（P0.1）。
+
+共享 `AsyncSession` 上不开 savepoint；删除 + 插入同处外层事务，插入失败由调用方
+整体回滚，旧成员不会丢。用探针板块代码，用例结束清理。
+"""
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+import pytest
+from sqlalchemy import delete, select, text
+
+from app.marketdata.infrastructure import sync_repository
+from app.marketdata.infrastructure.models import (
+    SectorMember,
+    SectorMemberSnapshot,
+    SectorMemberSnapshotBatch,
+)
+from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
+from app.shared.infra.db import session_scope
+
+LOOP_SCOPE = "session"
+BOARD = "BKTST_MEMBERS"
+NOW = datetime(2026, 12, 2, 16, 0, tzinfo=UTC)
+
+
+async def _cleanup() -> None:
+    """删掉探针板块的全部痕迹：成员 + 当日快照（明细先于 batch，FK 指向 batch）。"""
+    async with session_scope() as session:
+        await session.execute(
+            delete(SectorMember).where(SectorMember.board_code == BOARD)
+        )
+        await session.execute(
+            delete(SectorMemberSnapshot).where(SectorMemberSnapshot.board_code == BOARD)
+        )
+        await session.execute(
+            delete(SectorMemberSnapshotBatch).where(
+                SectorMemberSnapshotBatch.board_code == BOARD
+            )
+        )
+        await session.commit()
+
+
+async def _members() -> set[str]:
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                select(SectorMember.code).where(SectorMember.board_code == BOARD)
+            )
+        ).scalars().all()
+        return set(rows)
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_insert_failure_rolls_back_delete_and_keeps_old_members(monkeypatch):
+    try:
+        async with session_scope() as session:
+            await session.execute(text("select 1"))
+    except Exception as exc:  # noqa: BLE001 - 连不上库整个用例 skip
+        pytest.skip(f"需要真库（backend/.env 的 DATABASE_URL）：{exc}")
+
+    await _cleanup()
+    try:
+        async with session_scope() as session:
+            session.add_all(
+                [
+                    SectorMember(
+                        board_code=BOARD,
+                        code="600000",
+                        board_name="测试板块",
+                        source="test",
+                        ingested_at=NOW,
+                    ),
+                    SectorMember(
+                        board_code=BOARD,
+                        code="000001",
+                        board_name="测试板块",
+                        source="test",
+                        ingested_at=NOW,
+                    ),
+                ]
+            )
+            await session.commit()
+
+        real_insert = sync_repository.insert
+
+        def _failing_insert(table):
+            if table is SectorMember:
+                raise RuntimeError("insert boom")
+            return real_insert(table)
+
+        monkeypatch.setattr(sync_repository, "insert", _failing_insert)
+        async with session_scope() as session:
+            repo = SqlSyncRepository(session)
+            with pytest.raises(RuntimeError, match="insert boom"):
+                await repo.replace_sector_members(
+                    BOARD,
+                    "测试板块",
+                    ["600000", "000002"],
+                    ingested_at=NOW,
+                )
+            # 等价于调用方 session_scope 收尾时的 rollback
+            await session.rollback()
+
+        assert await _members() == {"600000", "000001"}
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_replace_after_commit_does_not_false_alarm_on_real_session():
+    """真 `AsyncSession`：commit / rollback 后 `in_transaction()` 为 False 是正常的。
+
+    入口不要求已有事务（首条写会自动开事务）；旧实现用粘滞的 `_transaction_seen`
+    区分「没跑过 SQL」与「事务已结束」，commit 后的第一次成分替换会误抛。
+    """
+    try:
+        async with session_scope() as session:
+            await session.execute(text("select 1"))
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"需要真库（backend/.env 的 DATABASE_URL）：{exc}")
+
+    await _cleanup()
+    try:
+        async with session_scope() as session:
+            session.add(
+                SectorMember(
+                    board_code=BOARD,
+                    code="600000",
+                    board_name="测试板块",
+                    source="test",
+                    ingested_at=NOW,
+                )
+            )
+            await session.commit()
+
+        async with session_scope() as session:
+            # 先读一次再 commit：模拟任务在同一个 session 上先读板块清单
+            await session.execute(text("select 1"))
+            repo = SqlSyncRepository(session)
+            await session.commit()
+            assert session.in_transaction() is False
+
+            written = await repo.replace_sector_members(
+                BOARD, "测试板块", ["000002"], ingested_at=NOW
+            )
+            await session.commit()
+
+        assert written == 1
+        assert await _members() == {"000002"}
+
+        async with session_scope() as session:
+            await session.execute(text("select 1"))
+            repo = SqlSyncRepository(session)
+            await session.rollback()
+            assert session.in_transaction() is False
+
+            # rollback 后同样允许下一轮重新开事务写（不是「拒写」）
+            written = await repo.replace_sector_members(
+                BOARD, "测试板块", ["000003"], ingested_at=NOW
+            )
+            await session.commit()
+
+        assert written == 1
+        assert await _members() == {"000003"}
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_replace_commits_deduped_members():
+    try:
+        async with session_scope() as session:
+            await session.execute(text("select 1"))
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"需要真库（backend/.env 的 DATABASE_URL）：{exc}")
+
+    await _cleanup()
+    try:
+        async with session_scope() as session:
+            repo = SqlSyncRepository(session)
+            written = await repo.replace_sector_members(
+                BOARD,
+                "测试板块",
+                ["600000", "600000", "000009"],
+                ingested_at=NOW,
+            )
+            await session.commit()
+
+        assert written == 2
+        assert await _members() == {"600000", "000009"}
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_chunk_boundary_rollback_is_detected_on_real_session(monkeypatch):
+    """真 `AsyncSession`：chunk 之间被兄弟协程回滚并 autobegin 新事务，守卫必须识别。
+
+    这是 P2 的核心用例：rollback 之后的下一条 SQL 会让 `in_transaction()` 重新变 True，
+    只看 `in_transaction()` 的守卫在真 session 上永远测不出回滚（死代码）。这里在第 1 个
+    chunk 写完后真的 `rollback()` + `begin()`（等价于兄弟协程回滚后又开了新事务），断言：
+    守卫按 `get_transaction()` 身份发现事务已换、抛错，且第 2 个 chunk 一条都不写；
+    第 1 个 chunk 与 DELETE 已随回滚消失，旧成员保留。
+    """
+    try:
+        async with session_scope() as session:
+            await session.execute(text("select 1"))
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"需要真库（backend/.env 的 DATABASE_URL）：{exc}")
+
+    await _cleanup()
+    try:
+        async with session_scope() as session:
+            session.add(
+                SectorMember(
+                    board_code=BOARD,
+                    code="600000",
+                    board_name="测试板块",
+                    source="test",
+                    ingested_at=NOW,
+                )
+            )
+            await session.commit()
+
+        monkeypatch.setattr(
+            sync_repository,
+            "_chunks",
+            lambda rows, size=1: (rows[i : i + 1] for i in range(0, len(rows), 1)),
+        )
+
+        async with session_scope() as session:
+            repo = SqlSyncRepository(session)
+            real_execute = session.execute
+            member_inserts = 0
+
+            async def execute(stmt, *args, **kwargs):
+                nonlocal member_inserts
+                result = await real_execute(stmt, *args, **kwargs)
+                if not stmt.is_delete and getattr(stmt.table, "name", "") == "sector_member":
+                    member_inserts += 1
+                    if member_inserts == 1:
+                        # 兄弟协程在这一 chunk 之后回滚，并在自己的下一句写时 autobegin。
+                        await session.rollback()
+                        await session.begin()
+                return result
+
+            monkeypatch.setattr(session, "execute", execute)
+
+            with pytest.raises(RuntimeError, match="外层事务被回滚"):
+                await repo.replace_sector_members(
+                    BOARD, "测试板块", ["000002", "000003"], ingested_at=NOW
+                )
+            await session.rollback()
+
+        # 第 2 个 chunk 一个都没写（守卫在写之前抛）；第 1 个已随回滚消失。
+        assert member_inserts == 1
+        assert await _members() == {"600000"}
+    finally:
+        await _cleanup()
