@@ -244,7 +244,7 @@ agent 自己（通过 MCP / `GET /api/v1/events`）不是第三层：它读的�
 |---|---|---|
 | agent 名字 / 状态 | `SqlAgentDirectory`（`backend/app/shared/events/infrastructure/directory.py`，后台订阅页已在用） | 无 |
 | 命中订阅 pattern | **按当前 policy 用 `subscription_covers` / `match_subscription` 重算**（`matching.py:96-117`） | 当时命中的 pattern 未存；且 `on` 里多条 pattern 同时覆盖时，现状算法只回答「是否覆盖」不回答「哪条」 |
-| 闸门 / 未投递原因 | 跳过：`subscription_skip.reason`（7 种）；主角收敛 `scoped_out` **不落表**（`publish.py:446-448`）；未订阅 / 定向排除 / 级别上限 **不落表**（`publish.py:299-308`） | 四类原因缺失；P0 只能显示「按当前订阅重算：未覆盖」并明确标注是重算结论 |
+| 闸门 / 未投递原因 | 跳过：`subscription_skip.reason`（7 种）；主角收敛 `scoped_out` **不落表**（`publish.py:446-448`）；未订阅 / 定向排除 / 级别上限 **不落表**（`publish.py:299-308`） | 四类原因不落表，详情页按**当前**订阅重算（范围见 §4.4 P1 补记），并明确标注是重算结论 |
 | 投递 / 唤醒 | `wake_queue`（`sql_store.py:946`） | `coalesced` 的普通事件只在 `subscription_skip` 有一行，没有「并入了哪个 wake」 |
 | 运行结果 | `wake_queue.status` + 两跳 join：wake_id → `session_id="wake:{id}"` → `get_run_by_session`（`sql_store.py:1174`）→ `run.state/outcome/token/started/ended` | 需要新 join（后台现在没有）；`session_id` 字符串解析是全库唯一的关联方式 |
 | 事件级结果（资讯批） | `news_batch_event.outcome/summary`（`sql_store.py:654`） | 普通单事件轮没有事件级回执 |
@@ -279,6 +279,13 @@ GET /api/v1/admin/events/{event_id}/delivery?limit=50
 owner 侧不需要新接口：`subscription_history`（`sql_store.py:688`）已经是这个矩阵「按 agent 反向」的版本，只是缺 run 结果列。
 
 **诚实边界**：P0 的 `matched` 是**按当前订阅重算**，不是历史真相。订阅改过、agent 被删过、策略被替换过，重算结果就会和历史不同。UI 必须在重算行上标出来（一句话：`按当前订阅重算`），否则这张表会变成「看起来很确定的历史」。
+
+**P1 补记（2026-12-03）：四种不落表原因的重算范围**。`unsubscribed / targeted_away / severity_capped / scoped_out` 已按当前订阅（`match_subscription`）与当前账户绑定（`scoped_agent_ids`）重算进 `gate.reason`，不落表。候选刻意收窄为：
+
+1. 当前 `on` **类型级**覆盖该事件类型的 agent（`subscription_covers`，把 where / max_severity 都抹掉）；
+2. 该事件有唤醒项或 `subscription_skip` 记录的 agent（历史行不能因为现在退订就凭空消失）。
+
+完全没订阅相关类型的 agent **不列**——否则一条 `market.limit_up` 会把全平台 agent 拖进矩阵，而「没订阅这类事件」对管理员没有信息量。由此 `unsubscribed` 只剩两种有意义的行：订了类型但 `where` 不匹配，以及历史有投递/跳过、当前已退订的 agent。`matched.covered` 也随之改为「类型级覆盖」；where / 级别 / 定向 / 收敛一律进 `gate.reason`，与发布顺序一致（订阅级结论先于主角收敛）。
 
 ### 4.5 P1：接 `event_delivery` 五态
 

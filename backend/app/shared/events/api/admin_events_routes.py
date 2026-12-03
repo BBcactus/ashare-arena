@@ -324,7 +324,7 @@ async def admin_get_event_delivery(
     时刻的历史；四种没落表的原因（未订阅 / 定向排除 / 级别上限 / 主角收敛）只能这样反推。
     """
     result = await GetAdminEventDelivery(
-        _store(session), SqlAgentDirectory(session)
+        _store(session), SqlAgentDirectory(session), SqlAccountAudience(session)
     ).execute(event_id, limit=limit)
     return api_ok(result)
 

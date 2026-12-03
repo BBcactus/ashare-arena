@@ -5,7 +5,7 @@
 2. **幂等**：`dedupe_key` 唯一，重复发布返回首次事件、不重复入队；
 3. **订阅匹配**：`wake_policy.on` 精确 / `market.*` 通配 + `where` 条件过滤；
 3.5 **主角收敛**：`trading.*` / `risk.*` 带 `account_id` 时只投绑定该账户的 agent；
-   `agent.*` 带 `agent_id` 时只投那个 agent（没带就回落为广播，见 `_scoped_agent_ids`）；
+   `agent.*` 带 `agent_id` 时只投那个 agent（没带就回落为广播，见 `scoped_agent_ids`）；
 4. **回灌防护**：`origin=agent:{id}` 的事件 60 秒内不回灌同 agent（防自激）；
 5. **注意力预算**：超每日唤醒配额只投 P0，P1/P2 丢弃（防刷屏）。
 5.5 **唤醒间隔**：采集的资讯按固定窗口完整组批，一批占一个唤醒名额。其余类型沿用冷却跳过。
@@ -25,6 +25,7 @@ from typing import Any
 from uuid import UUID
 
 from app.shared.events.application.wake_signal import notify_wake_queued
+from app.shared.events.domain.admin import GATE_SCOPED_OUT
 from app.shared.events.domain.budget import BudgetLimits, day_start, quiet_until
 from app.shared.events.domain.catalog import (
     SCHEDULE_TYPES,
@@ -72,6 +73,7 @@ __all__ = [
     "SKIP_WAKE_COOLDOWN",
     "PublishEvent",
     "register_event_hook",
+    "scoped_agent_ids",
 ]
 
 # 默认每日唤醒预算（`agent-cycle-and-arena.md` §5 注意力预算）
@@ -81,7 +83,8 @@ DEFAULT_MAX_WAKES_PER_DAY = 100
 # 预算类（quiet_hours / wake_budget / token_budget）说明「不是没订阅，是被限额挡住」，
 # 投递类（reflow / scoped_out / coalesced / enqueue_conflict）说明「这条没投给它」。
 SKIP_REFLOW = "reflow"
-SKIP_SCOPED_OUT = "scoped_out"
+# 词表常量放在 domain，admin 的「为什么没投」重算与本文件共用同一个字面量。
+SKIP_SCOPED_OUT = GATE_SCOPED_OUT
 #: 静默丢弃（item 323 之前的老口径）：只落库、没进任何资讯批。静默期资讯摘要
 #: （owner 2026-11-30）就是把这些行补进窗口结束后第一次唤醒。
 SKIP_QUIET_HOURS = QUIET_HOURS_SKIP_REASON
@@ -179,7 +182,7 @@ def _agent_scoped_agent_id(event: EventRecord) -> UUID | None:
     return optional_uuid(event.payload.get("agent_id"))
 
 
-async def _scoped_agent_ids(
+async def scoped_agent_ids(
     event: EventRecord, audience: AccountAudiencePort | None
 ) -> set[UUID] | None:
     """这条事件只该投给哪些 agent；`None` 表示不收敛（广播）。
@@ -187,6 +190,8 @@ async def _scoped_agent_ids(
     - `agent.*` 带 `agent_id` → 只投该 agent（不需要 audience port）；
     - `trading.*` / `risk.*` 带 `account_id` 且装配了 audience → 投绑定该账户的 agent；
     - 其余情况（没带 id / 未装配 audience）→ `None`，保持广播。
+
+    后台闭环视图的重算也走这里：主角收敛的规则只有一份，详情页与真实投递同口径。
     """
     agent_id = _agent_scoped_agent_id(event)
     if agent_id is not None:
@@ -278,7 +283,7 @@ class PublishEvent:
 
         policies = await self.store.list_policies()
         # 主角收敛一次算完（账户受众也不在循环里按 policy 查）：整条事件只有一个受众集合。
-        scoped_agents = await _scoped_agent_ids(record, self.audience)
+        scoped_agents = await scoped_agent_ids(record, self.audience)
         woken: list[UUID] = []
         batched: list[UUID] = []
         skipped: list[UUID] = []

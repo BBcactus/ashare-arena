@@ -11,6 +11,41 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：事件中心 P1 未投递原因重算（不落表）（2026-12-03 报）
+
+- **为什么**：P0 的投递矩阵对「没叫醒」只会写「无投递记录」，把四种静态过滤原因
+  （未订阅 / 定向排除 / 级别上限 / 赛内收敛）和「压根没订阅这类事件」混成一片。这四类
+  是**按当前订阅随时可重算**的，落表会让 `subscription_skip` 按「事件 × 每个不匹配 agent」
+  膨胀，所以选择不落表、详情页重算，规则只复用 `matching.py` 一份。
+- **重算范围（最终定义）**：候选 = ①当前 `on` **类型级**覆盖事件类型的 agent
+  （`subscription_covers`，抹掉 where / max_severity）∪ ②该事件有唤醒项或
+  `subscription_skip` 记录的 agent。完全没订阅相关类型的 agent **不列**——否则一条
+  `market.limit_up` 会把全平台 agent 拖进矩阵，而「没订阅这类事件」对管理员没有信息量。
+  因此 `unsubscribed` 只展示两种有意义的行：订了类型但 `where` 不匹配；历史有投递/跳过、
+  当前已退订（历史行不能凭空消失）。
+- **业务判断下沉 domain**：`domain/admin.py` 新增 `is_delivery_candidate()`（复用
+  `subscription_covers`）、`delivery_gate_reason()`（与发布同序：未订阅/定向/级别结论先于
+  赛内收敛，策略已删则退回落表原因）、`GATE_SCOPED_OUT`；
+  应用层 `GetAdminEventDelivery` 只编排：候选集合、唤醒/跳过历史并集、批量补目录/运行/产出。
+- **赛内收敛复用发布侧**：`publish.py` 的 `_scoped_agent_ids` 提为公开
+  `scoped_agent_ids(event, audience)`，`SKIP_SCOPED_OUT` 改引用 domain 常量，避免两份词表；
+  路由给用例注入 `SqlAccountAudience`，未装配受众时与发布侧同口径退化为广播（宁可不报原因，
+  不凭空说被排除）。
+- **命中列口径**：`matched.covered` 从「有命中结论」改为「类型级候选」，
+  `pattern` 仍用 `matched_pattern`；where / 级别 / 定向 / 收敛一律进 `gate.reason`，
+  前端现有渲染（`GateCell` + `GATE_REASON_LABEL`）无需改动即显示四种中文原因。
+- **不做**：不改表、不改 `event_delivery`、不动 owner 侧（仍不披露 `scoped_out`）。
+- **验证**：
+  - `pytest tests/test_admin_events.py -q` → 36 passed（新增 4 条：未订阅/级别/定向、
+    agent 事件收敛、账户事件收敛含未装配受众退化、退订后历史行仍可见）。
+  - `pytest tests/test_admin_events.py tests/test_event_audience.py tests/test_event_hub.py
+    tests/test_admin_event_subscriptions.py tests/test_my_agent_workspace.py
+    tests/test_event_delivery.py -q` → 136 passed, 1 skipped。
+  - `ruff check` 改动文件 + 测试 → All checks passed；`mypy` 改动文件仅剩未触碰行的存量告警。
+  - 前端：`npm run typecheck` 通过；`npm test` 324 pass / 0 fail；`npm run lint` 退出 0
+    （存量 13 处，新增 0）；`npm run build` 通过（2,590.21 kB，9.97s）。
+  - `python scripts/check_docs.py` → 0 error(s), 0 warning(s)。
+
 ### ✅ 已落地：事件中心闭环视图 P0（不改表）（2026-12-03 报）
 
 - **痛点**：事件详情停在队列——只看得到 `#<uuid>` 和 `queued`，看不到「这条事件投给了谁、

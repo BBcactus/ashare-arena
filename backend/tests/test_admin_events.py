@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -87,13 +88,20 @@ def _wake(
     )
 
 
-def _policy(agent_id: int, *, on: list[str] | None = None, priority: int = 2) -> WakePolicyRecord:
+def _policy(
+    agent_id: int | UUID,
+    *,
+    on: list[str] | None = None,
+    priority: int = 2,
+    where: dict[str, Any] | None = None,
+    budget: dict[str, Any] | None = None,
+) -> WakePolicyRecord:
     return WakePolicyRecord(
         agent_id=agent_id,
         subscribe_on=on or ["market.*"],
-        subscribe_where={},
+        subscribe_where=where or {},
         priority=priority,
-        budget={},
+        budget=budget or {},
     )
 
 
@@ -795,6 +803,18 @@ class FakeDirectory:
         return {agent_id: self.infos[agent_id] for agent_id in agent_ids if agent_id in self.infos}
 
 
+class FakeAudience:
+    """`AccountAudiencePort` 的内存实现：账户 → 绑定它的 agent。"""
+
+    def __init__(self, mapping: dict[UUID, set[UUID]] | None = None) -> None:
+        self.mapping = mapping or {}
+        self.asked: list[UUID] = []
+
+    async def agents_for_account(self, account_id: UUID) -> set[UUID]:
+        self.asked.append(account_id)
+        return self.mapping.get(account_id, set())
+
+
 def _run(
     run_id: int,
     *,
@@ -900,6 +920,130 @@ async def test_delivery_reads_skip_reasons_and_flags_the_honest_gap():
         "skipped": 2,
         "failed": 0,
         "no_wake": 1,
+    }
+
+
+async def test_delivery_recomputes_subscription_level_gates():
+    store = FakeAdminStore()
+    store.events[1] = _event(
+        1,
+        event_type="market.limit_up",
+        severity=1,
+        payload={"symbol": "000001.SZ", "target_agent_id": 8},
+    )
+    store.policies = [
+        _policy(5, where={"symbol": "600519.SH"}),  # 订了类型，where 不匹配
+        _policy(6, budget={"max_severity": 0}),  # 订了类型，级别被上限挡下
+        _policy(7),  # 订了类型，但事件定向给了别人
+        _policy(9, on=["analysis.*"]),  # 完全没订阅这类事件：不进矩阵
+    ]
+
+    result = await GetAdminEventDelivery(store, FakeDirectory()).execute(1)
+
+    rows = {row["agent"]["id"]: row for row in result["rows"]}
+    assert set(rows) == {5, 6, 7}
+    assert rows[5]["gate"]["reason"] == "unsubscribed"
+    assert rows[5]["matched"] == {
+        "covered": True,
+        "pattern": "market.*",
+        "source": "current_policy",
+    }
+    assert rows[6]["gate"]["reason"] == "severity_capped"
+    assert rows[7]["gate"]["reason"] == "targeted_away"
+    assert result["summary"] == {
+        "candidates": 3,
+        "delivered": 0,
+        "skipped": 3,
+        "failed": 0,
+        "no_wake": 0,
+    }
+
+
+async def test_delivery_recomputes_scoped_out_for_agent_events():
+    agent_five = UUID(int=5)
+    agent_six = UUID(int=6)
+    store = FakeAdminStore()
+    store.events[1] = _event(
+        1, event_type="agent.agenda_due", payload={"agent_id": str(agent_five)}
+    )
+    store.policies = [
+        _policy(agent_five, on=["agent.*"]),
+        _policy(agent_six, on=["agent.*"]),
+    ]
+    store.wakes = [
+        _wake(1, event_id=1, agent_id=agent_five, status=WakeStatus.DONE.value)
+    ]
+
+    result = await GetAdminEventDelivery(store, FakeDirectory()).execute(1)
+
+    rows = {row["agent"]["id"]: row for row in result["rows"]}
+    assert set(rows) == {agent_five, agent_six}
+    assert rows[agent_five]["gate"]["reason"] is None
+    assert rows[agent_six]["gate"]["reason"] == "scoped_out"
+    assert rows[agent_six]["matched"]["covered"] is True
+    assert rows[agent_six]["delivery"] is None
+    assert result["summary"] == {
+        "candidates": 2,
+        "delivered": 1,
+        "skipped": 1,
+        "failed": 0,
+        "no_wake": 0,
+    }
+
+
+async def test_delivery_recomputes_scoped_out_for_account_events():
+    account_id = uuid4()
+    agent_five = UUID(int=5)
+    agent_six = UUID(int=6)
+    store = FakeAdminStore()
+    store.events[1] = _event(
+        1,
+        event_type="trading.order_filled",
+        payload={"account_id": str(account_id)},
+    )
+    store.policies = [
+        _policy(agent_five, on=["trading.*"]),
+        _policy(agent_six, on=["trading.*"]),
+    ]
+    store.wakes = [_wake(1, event_id=1, agent_id=agent_five)]
+    audience = FakeAudience({account_id: {agent_five}})
+
+    with_audience = await GetAdminEventDelivery(store, FakeDirectory(), audience).execute(1)
+    without_audience = await GetAdminEventDelivery(store, FakeDirectory()).execute(1)
+
+    rows = {row["agent"]["id"]: row for row in with_audience["rows"]}
+    assert set(rows) == {agent_five, agent_six}
+    assert rows[agent_six]["gate"]["reason"] == "scoped_out"
+    assert audience.asked == [account_id]
+    # 未装配受众时与发布侧同口径退化为广播：宁可少报一个原因，不能凭空说它被排除
+    fallback = {row["agent"]["id"]: row for row in without_audience["rows"]}
+    assert fallback[agent_six]["gate"]["reason"] is None
+    assert without_audience["summary"]["no_wake"] == 1
+
+
+async def test_delivery_keeps_history_rows_after_unsubscribe():
+    store = FakeAdminStore()
+    store.events[1] = _event(1, event_type="market.limit_up")
+    store.policies = [_policy(5, on=["analysis.*"])]
+    store.wakes = [_wake(1, event_id=1, agent_id=5, status=WakeStatus.DONE.value)]
+
+    result = await GetAdminEventDelivery(store, FakeDirectory()).execute(1)
+
+    rows = {row["agent"]["id"]: row for row in result["rows"]}
+    # 历史行不能因为「现在退订了」就凭空消失：要显示它当前为什么不会再投
+    assert set(rows) == {5}
+    assert rows[5]["matched"] == {
+        "covered": False,
+        "pattern": None,
+        "source": "current_policy",
+    }
+    assert rows[5]["gate"]["reason"] == "unsubscribed"
+    assert result["summary"] == {
+        "candidates": 0,
+        "delivered": 1,
+        "skipped": 0,
+        "failed": 0,
+        "no_wake": 0,
     }
 
 

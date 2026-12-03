@@ -21,7 +21,7 @@ from typing import Any, Protocol
 from uuid import UUID
 
 from app.shared.audit.records import AuditRecord
-from app.shared.events.application.publish import PublishEvent
+from app.shared.events.application.publish import PublishEvent, scoped_agent_ids
 from app.shared.events.domain.admin import (
     AUDIT_DLQ_DISCARD_ACTION,
     AUDIT_DLQ_REQUEUE_ACTION,
@@ -33,8 +33,10 @@ from app.shared.events.domain.admin import (
     FAILED_STATUSES,
     SKIPPED_STATUSES,
     clean_discard_reason,
+    delivery_gate_reason,
     delivery_summary,
     ensure_manual_severity,
+    is_delivery_candidate,
 )
 from app.shared.events.domain.catalog import EVENT_LABELS, is_registered
 from app.shared.events.domain.market_feed import MARKET_FEED, same_window
@@ -150,34 +152,27 @@ def _wake_dict(wake: WakeItem) -> dict[str, Any]:
     }
 
 
-#: 这几档是「订阅覆盖了这条事件」，只是被闸门挡住：命中列仍算命中，闸门列写原因。
-_COVERED_OUTCOMES = frozenset(
-    {MatchOutcome.MATCH, MatchOutcome.REFLOW, MatchOutcome.SEVERITY_CAPPED}
-)
-
-#: 发布时落表的跳过原因（`domain/matching.MatchOutcome` 里没有的那几种不在这里）。
-_GATE_LABELS: dict[str, str] = {
-    MatchOutcome.UNSUBSCRIBED.value: "unsubscribed",
-    MatchOutcome.TARGETED_AWAY.value: "targeted_away",
-    MatchOutcome.SEVERITY_CAPPED.value: "severity_capped",
-    MatchOutcome.REFLOW.value: "reflow",
-}
-
-
+#: 发布时落表的七种跳过原因由 `subscription_skip` 提供；未订阅 / 定向排除 / 级别上限 /
+#: 赛内收敛四种不落表，按当前订阅重算（规则在 `domain/admin.delivery_gate_reason`）。
 def _delivery_row(
     agent_id: UUID,
     *,
     event_type: str,
     policy: WakePolicyRecord | None,
     outcome: MatchOutcome | None,
+    candidate: bool,
     wake: WakeItem | None,
     skip_reason: str | None,
+    scoped_agents: set[UUID] | None,
 ) -> dict[str, Any]:
     """一行 = 一个候选消费者。`_wake` 是内部句柄，补完运行账后弹出。"""
     # 当前策略给的闸门原因优先：matched 本来就是「按当前订阅重算」，闸门与它同口径。
-    gate_reason = _GATE_LABELS.get(outcome.value) if outcome is not None else None
-    if gate_reason is None:
-        gate_reason = skip_reason
+    gate_reason = delivery_gate_reason(
+        outcome,
+        agent_id=agent_id,
+        scoped_agents=scoped_agents,
+        stored_reason=skip_reason,
+    )
     return {
         "agent": {
             "id": agent_id,
@@ -186,8 +181,11 @@ def _delivery_row(
             "owner_username": None,
         },
         "matched": {
-            "covered": outcome in _COVERED_OUTCOMES if outcome is not None else False,
-            "pattern": matched_pattern(policy, event_type) if policy is not None else None,
+            # covered 只表示「订阅的 on 覆盖了类型」；where / 级别 / 定向 / 收敛是 gate 列。
+            "covered": candidate,
+            "pattern": matched_pattern(policy, event_type)
+            if candidate and policy is not None
+            else None,
             "source": "current_policy",
         },
         "gate": {"reason": gate_reason, "detail": None},
@@ -371,11 +369,14 @@ class GetAdminEvent:
 class GetAdminEventDelivery:
     """一条事件的完整闭环：事实 → 候选 → 闸门 → 投递 → 运行 → 产出 → 回执。
 
-    **诚实边界（设计文档 §4.4）**：`matched` 是**按当前订阅重算**的，不是发布时刻的
-    历史真相，接口一律标 `source="current_policy"`，界面必须标注；「未订阅 / 定向排除 /
-    级别上限 / 主角收敛」四种原因发布时根本没有落表（`subscription_skip` 只记七种），
-    也只能这样反推。有唤醒项的行仍按真实 `wake_queue` 展示——重算与历史不一致时，
-    两列会同时出现，这本身就是要让管理员看到的信息。
+    **诚实边界（设计文档 §4.4）**：`matched` 与四种闸门（未订阅 / 定向排除 / 级别上限 /
+    赛内收敛）都是**按当前订阅重算**的，不是发布时刻的历史真相，接口一律标
+    `source="current_policy"`，界面必须标注。这四种原因发布时根本没有落表
+    （`subscription_skip` 只记七种），只能按 `wake_policy` + 当前账户绑定反推。
+    重算范围刻意收窄：只列「当前 `on` 覆盖事件类型」的 agent（`is_delivery_candidate`）
+    与有唤醒/跳过历史的 agent；完全没订阅相关类型的 agent 不列，否则一条
+    `market.limit_up` 会把全平台 agent 拖进矩阵。有唤醒项的行仍按真实 `wake_queue`
+    展示——重算与历史不一致时，两列会同时出现，这本身就是要让管理员看到的信息。
 
     `summary` 只做描述性计数（不是分区）：pending 行不进入 delivered/skipped/failed，
     `no_wake` 专指「当前订阅覆盖、却既没有唤醒项也没有闸门原因」的历史缺口。
@@ -383,6 +384,8 @@ class GetAdminEventDelivery:
 
     store: AdminEventStorePort
     directory: AgentDirectoryPort
+    #: 账户收敛事件按当前绑定重算「赛内收敛」；None 时按广播回落（与发布侧一致）。
+    audience: AccountAudiencePort | None = None
 
     async def execute(self, event_id: int, *, limit: int = 50) -> dict[str, Any]:
         record = await self.store.get_event(event_id)
@@ -397,15 +400,21 @@ class GetAdminEventDelivery:
         wakes = await self.store.list_wakes_for_event(event_id)
         skip_reasons = await self.store.list_skips_for_event(event_id)
         wakes_by_agent = {wake.agent_id: wake for wake in wakes}
-        outcomes = {
-            agent_id: match_subscription(policy, record, now=now)
+        candidates = {
+            agent_id
             for agent_id, policy in policies.items()
+            if is_delivery_candidate(policy, record.type, now=now)
         }
-        covered = {
-            agent_id for agent_id, outcome in outcomes.items()
-            if outcome in _COVERED_OUTCOMES
+        # 历史行（有唤醒/跳过、但当前已退订）也要算当前结论，才能显示「现在为什么不会再投」。
+        agent_ids = candidates | set(wakes_by_agent) | set(skip_reasons)
+        outcomes = {
+            agent_id: match_subscription(policies[agent_id], record, now=now)
+            for agent_id in agent_ids
+            if agent_id in policies
         }
-        agent_ids = covered | set(wakes_by_agent) | set(skip_reasons)
+        scoped_agents = (
+            await scoped_agent_ids(record, self.audience) if agent_ids else None
+        )
 
         rows = [
             _delivery_row(
@@ -413,8 +422,10 @@ class GetAdminEventDelivery:
                 event_type=record.type,
                 policy=policies.get(agent_id),
                 outcome=outcomes.get(agent_id),
+                candidate=agent_id in candidates,
                 wake=wakes_by_agent.get(agent_id),
                 skip_reason=skip_reasons.get(agent_id),
+                scoped_agents=scoped_agents,
             )
             for agent_id in agent_ids
         ]

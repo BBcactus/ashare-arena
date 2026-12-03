@@ -11,8 +11,11 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from datetime import datetime
+from uuid import UUID
 
-from app.shared.events.domain.models import WakeItem, WakeStatus
+from app.shared.events.domain.matching import MatchOutcome, subscription_covers
+from app.shared.events.domain.models import WakeItem, WakePolicyRecord, WakeStatus
 from app.shared.kernel.errors import InvalidArgument
 
 # 审计动作（`docs/observability.md`：写操作一律 append-only 落审计）
@@ -62,6 +65,54 @@ def delivery_summary(wakes: Iterable[WakeItem]) -> dict[str, int]:
         summary[_BUCKETS.get(wake.status, "unknown")] += 1
     summary["total"] = total
     return summary
+
+
+#: 主角收敛：`trading.*` / `risk.*` 只投绑定该账户的 agent，`agent.*` 带 id 时只投主角。
+#: 与 `MatchOutcome` 同属「为什么没投」词表；发布时**故意不落表**（`publish.py` 的
+#: `visible_reasons` 会过滤掉），详情页按当前账户绑定重算。
+GATE_SCOPED_OUT = "scoped_out"
+
+
+def is_delivery_candidate(
+    policy: WakePolicyRecord, event_type: str, *, now: datetime
+) -> bool:
+    """该 agent 是否进入投递矩阵：当前 `on` 是否覆盖这条事件的类型。
+
+    只做**类型级**覆盖（`subscription_covers` 把 where / max_severity 都抹掉），因为
+    where 不匹配、级别封顶、定向排除正是这一列要解释的闸门。完全没订阅相关类型的
+    agent 不列——否则一条 `market.limit_up` 会把全平台所有 agent 拖进矩阵，而
+    「没订阅这类事件」对管理员没有信息量。
+
+    有唤醒/跳过历史的 agent 由应用层另外并进来：它们即使当前已退订，也要把
+    「现在为什么不会再投」显示出来（否则历史行会凭空消失）。
+    """
+    return subscription_covers(policy, event_type, now=now)
+
+
+def delivery_gate_reason(
+    outcome: MatchOutcome | None,
+    *,
+    agent_id: UUID,
+    scoped_agents: set[UUID] | None,
+    stored_reason: str | None,
+) -> str | None:
+    """这一行为什么没投（`None` = 当前订阅放行且没有落表跳过原因）。
+
+    与发布顺序一致：订阅级结论（未订阅 / 定向 / 级别 / 回灌）先于主角收敛；落表原因
+    只兜底「当前订阅已放行、但发布时被预算 / 静默 / 冷却 / 合并拦下」的情形。
+    `outcome is None` 是策略已删的历史行，无法重算，只能信落表记录。
+
+    `scoped_agents is None` 表示广播（或账户受众未装配），不做收敛判断。
+    """
+    if outcome is not None and outcome is not MatchOutcome.MATCH:
+        return outcome.value
+    if (
+        outcome is MatchOutcome.MATCH
+        and scoped_agents is not None
+        and agent_id not in scoped_agents
+    ):
+        return GATE_SCOPED_OUT
+    return stored_reason
 
 
 def ensure_manual_severity(severity: int | None) -> int:
