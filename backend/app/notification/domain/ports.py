@@ -120,6 +120,15 @@ class ChannelPort(Protocol):
         会让消息悄悄投错地方，应用层要能看见并使用 `inbound_rejected` 拒收。
         """
 
+    async def outbound_binding(
+        self, *, channel: str, target_kind: str, target_id: UUID
+    ) -> ChannelBinding | None:
+        """某个平台目标（agent / room）的激活出站绑定；没有返回 `None`。
+
+        部分唯一索引保证至多一行；「单选激活」是设计 §4.6 的硬约束，调用方
+        不需要在多行之间做选择。
+        """
+
     async def identity_for(
         self, *, channel: str, external_user_id: str
     ) -> ChannelIdentity | None:

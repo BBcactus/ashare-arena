@@ -33,6 +33,8 @@ def _binding(row: ChannelBindingRow) -> ChannelBinding:
         target_id=row.target_id,
         direction=row.direction,
         enabled=bool(row.enabled),
+        reply_mode=row.reply_mode or "mirror",
+        notify=bool(row.notify),
         metadata=dict(row.metadata_ or {}),
     )
 
@@ -69,6 +71,31 @@ class SqlChannelRepository:
             )
         ).scalars()
         return [_binding(row) for row in rows]
+
+    async def outbound_binding(
+        self, *, channel: str, target_kind: str, target_id: UUID
+    ) -> ChannelBinding | None:
+        """某个平台目标的激活出站绑定（`enabled` 且 direction 含 outbound）。
+
+        部分唯一索引 `ux_channel_binding_active_outbound(target_kind,target_id)`
+        保证至多一行；这里仍 `order_by(id).limit(1)`，让索引缺失时的脏数据不会
+        把投递规划炸掉（取最早的一条，控制台能看到异常配置）。
+        """
+        row = (
+            await self.session.execute(
+                select(ChannelBindingRow)
+                .where(
+                    ChannelBindingRow.channel == channel,
+                    ChannelBindingRow.target_kind == target_kind,
+                    ChannelBindingRow.target_id == target_id,
+                    ChannelBindingRow.enabled.is_(True),
+                    ChannelBindingRow.direction.in_(("outbound", "both")),
+                )
+                .order_by(ChannelBindingRow.id)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        return _binding(row) if row is not None else None
 
     async def identity_for(
         self, *, channel: str, external_user_id: str

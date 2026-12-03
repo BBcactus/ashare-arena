@@ -106,11 +106,19 @@ class ChannelBinding:
     target_id: str
     direction: str = "both"
     enabled: bool = True
+    #: 出站模式（mirror / mention_only / off，见 domain/delivery.py）
+    reply_mode: str = "mirror"
+    #: 是否把通知类事件也推到该通道（S4 使用；本片只读不写）
+    notify: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
     def accepts_inbound(self) -> bool:
         return self.enabled and self.direction in ("inbound", "both")
+
+    @property
+    def accepts_outbound(self) -> bool:
+        return self.enabled and self.direction in ("outbound", "both")
 
     @property
     def allow_all_mention(self) -> bool:

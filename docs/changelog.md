@@ -11,6 +11,46 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：飞书接入 S3 出站回写（dispatcher + 折叠卡片档2）（2026-12-04 报）
+
+- **为什么**：S1 已把 `agent.reply` 写进 `event_delivery`（`consumer_kind=feishu`），S2 已建好
+  `channel_binding`，但**没有进程去真正发出这些行**。本片补上出站那一段：dispatcher 轮询认领账本行 →
+  调飞书发消息 → 写回执并退避重试。边界照设计 §4：外部 HTTP **只在 dispatcher**，事件 hook 只写 DB；
+  dispatcher 反过来只改 `event_delivery` 回执列，不碰业务表。
+- **账本队列下沉到 shared**：`EventStorePort` 增 `claim_deliveries()` / `finish_delivery()`，
+  `SqlEventStore` 用与 `claim_wakes` 同一套 `FOR UPDATE SKIP LOCKED` + `ORDER BY id LIMIT n` 范式实现
+  （认领即提交、租约 60s、`attempts+1`；回执更新带 `WHERE status='claimed'` 租约栅栏，重复认领时旧持有者写不进去）。
+  dispatcher 本身放 `notification/application/outbound.py`，handler 按 `consumer_kind` 注册，
+  飞书实现在 `notification/infrastructure/feishu_outbound.py`（import 即注册）。
+- **退避与死信**：`5s/30s/2min/10min/30min`（`domain/delivery.py::RETRY_DELAYS_SECONDS`），
+  `attempts >= max_attempts(5)` 时 `status=failed, outcome=expired, next_attempt_at=NULL`；
+  `skipped`（闸门未过）是旁路终态。每次出站落 `channel.outbound` 审计（成功/失败/降级/耗尽）。
+- **折叠卡片档2**：`msg_type=interactive`，card 2.0；最终回复 markdown 展开，思考/工具两个
+  `collapsible_panel` 默认收起，分别只放 500 字摘要与 20 条工具摘要（全文只在控制台）。
+  卡片载荷在 planner 里快照成 `payload.card`，dispatcher 只做纯拼装，不再读业务表。
+- **reply_mode 闸门**：`mirror` 全回 / `mention_only` 仅在 `payload.mentions` 非空时回 / `off` 不回；
+  未过的行写 `status=skipped` + `gate`（`binding_off` / `mention_only` / `binding_disabled`），不发 HTTP。
+  `channel_binding` 领域模型补 `reply_mode` / `notify`，并新增 `ChannelPort.outbound_binding()` 按 target 查激活出站绑定。
+- **凭证与降级**：`FeishuClient` 用 `app_id/app_secret` 换 `tenant_access_token`（进程内缓存，
+  提前 300s 刷新），`im/v1/messages` 发送；卡片被飞书 schema 拒（400/422 或 230xxx）时降级纯文本只发最终回复，
+  记 `degraded` 审计，不丢整条回复；token/权限/频控错误不降级，按失败退避。
+- **改动落点**：新建 `notification/{domain/delivery.py, application/outbound.py,
+  infrastructure/feishu_outbound.py}`；`notification/domain/{channels,ports}.py`；
+  `notification/application/channels.py`（feishu 行 + 绑定查询容错，查询失败只丢外部行、内部行照常记账）；
+  `notification/infrastructure/channel_repository.py`；`shared/events/domain/{models,ports}.py`；
+  `shared/events/infrastructure/sql_store.py`；`core/config.py`（`feishu_api_base`、调度间隔/批量）；
+  `main.py`（凭证齐全才挂 `delivery-dispatch`，默认 3s/50 条）；`shared/audit/actions.py` 新增
+  `channel.outbound` 中文名；测试 `tests/test_feishu_outbound.py` 18 条。
+- **范围外两处（本片必须动，原因记录在此）**：`tests/test_migrations.py` 与
+  `tests/test_migrations_execution_chain.py` 的「单头」断言仍停在 S1 的 `20261268_event_delivery`，
+  S2 加了 `20261269_channel_binding` 后基线一直红；本片要让 `pytest` 全绿，把期望头改成
+  `20261269_channel_binding` 并补一条 `20261269 → 20261268` 的父链断言，未改任何迁移文件。
+- **不做 / 未验证**：通知事件派生飞书行（S4）；真实飞书联调（本片只用假适配器验证拼装、token 缓存、
+  降级与重试状态机）；card 2.0 / `collapsible_panel` 的准确 schema 以飞书文档为准，上线前需一次真机发送验证。
+- **验证**：`ruff check` 全绿；`mypy` 改动文件零新增（既有存量错误未动）；
+  `pytest tests/test_feishu_outbound.py` 18 passed，`tests/test_event_delivery.py tests/test_notifications.py
+  tests/test_feishu_inbound.py tests/test_labels_inventory.py` 74 passed；`python scripts/check_docs.py` 0 error 0 warning。
+
 ### ✅ 已落地：飞书接入 S2 入站适配器（origin=feishu 复用 human.directive）（2026-12-04 报）
 
 - **为什么**：飞书用户要能在私聊/群聊里直接给平台 agent 发指令，但**不能新开一条投递链路**

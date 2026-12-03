@@ -152,6 +152,24 @@ class NewDelivery:
 
 
 @dataclass(frozen=True, slots=True)
+class DeliveryItem:
+    """dispatcher 认领到的一行待投递账本（`event_delivery`，设计 §4.5）。
+
+    `attempts` 是**本次认领之后**的值（认领时原子 +1），退避曲线按它取档。
+    `payload` 是规划时冻结的快照，dispatcher 不再回查事件表。
+    """
+
+    id: int
+    event_id: int
+    consumer_kind: str
+    consumer_id: str
+    mode: str
+    payload: dict[str, Any]
+    attempts: int
+    max_attempts: int
+
+
+@dataclass(frozen=True, slots=True)
 class WakePolicyRecord:
     """agent 的订阅声明（`wake_policy` 行）。"""
 

@@ -2,7 +2,7 @@
 title: 事件类型目录
 aliases: [Event Catalog, 事件目录]
 status: stable
-updated: 2026-12-03
+updated: 2026-12-04
 tags: [doc/spec, domain/shared, domain/events]
 code_anchor: [backend/app/shared/events/domain/catalog.py]
 ---
@@ -181,6 +181,29 @@ Agent 用 `wake_schedule` 声明带 `event_type` 和 `due_at` 的议程，`agend
 
 1. **没 @ 就只落库**。给每条回复都投一条 P0 广播会把全房 agent 叫醒一轮，一句「收到」也是唤醒成本；`room.message` 走 `wake_agents=False`，对方下次醒来按 `room_context` 一次读完。
 2. **社交配额是唯一限流**。`room.mention` 是 P0，绕过静默、日唤醒数、token 三道预算闸，两个 agent 互相 @ 就能打成环。因此每 Agent 每房间每小时的 `room.mention` 条数由 `settings.room_mentions_per_hour`（默认 20，0 = 不限）约束：回复路径撞上限只落库不投递（回执里记 `mention_skipped`），主动 `event_create` 路径回 429 `room.mention_quota_exceeded`。配额同时替代了 `agent.self_trigger` 每天 3 条的自激限制——社交通道不占那份日额度。
+
+## 出站投递账本（`event_delivery`）
+
+外部通道不直接订阅事件，而是读**投递账本**：事件发布时 hook 在同一个业务事务里写 `event_delivery` 行，
+真正的外部 HTTP 由 dispatcher 在事务提交后异步发出（设计见 [event-driven-channels-feishu.md](design/event-driven-channels-feishu.md) §4）。
+
+- **行从哪来**：`agent.reply` 落库后，`PlanChannelDeliveries`（[channels.py](../backend/app/notification/application/channels.py)）写
+  单聊 `consumer_kind=user` / 群聊 `consumer_kind=room` 行，以及一条 `consumer_kind=feishu` 行（`consumer_id` 是飞书 `chat_id`）。
+  `consumer_kind` 取值：`agent / user / room / notification / feishu / webhook`。
+- **feishu 行的载荷**：`{receive_id_type, chat_id, format: "card", card: {title, content, thinking_summary, tool_summary, mentions, …}}`。
+  卡片是 **`msg_type=interactive` 的折叠卡片档2**：最终回复展开，思考/工具两个 `collapsible_panel` 默认收起且只放截断摘要
+  （思考 500 字、工具 20 条，全文只在控制台）。
+- **出站闸门**（`reply_mode`，来自 `channel_binding`）：`mirror` 全回；`mention_only` 只在 `payload.mentions` 非空时回；
+  `off` 不回。未过的行直接写 `status=skipped` + `gate`（`binding_off` / `mention_only` / `binding_disabled`），不发 HTTP。
+- **状态机**：`delivered → claimed → consumed → acked`；失败置 `failed`，按 5s/30s/2min/10min/30min 退避重试，
+  `attempts >= max_attempts(5)` 时 `status=failed, outcome=expired, next_attempt_at=NULL` 进死信。`skipped` 是旁路终态。
+- **认领与回执**：dispatcher 每轮短事务 `FOR UPDATE SKIP LOCKED` 认领到期行（`lease_until` 60s，`attempts+1`），
+  提交后才发 HTTP；发送成功再开短事务写 `acked` + `external_ref`（飞书 `message_id`）。认领用租约栅栏
+  （`WHERE status='claimed'`），过期租约会被下一轮重新认领，至少一次投递。
+- **降级**：飞书拒绝卡片 schema（HTTP 400/422 或 230xxx）时改发纯文本，只带最终回复，仍记 `acked` 并留 `degraded` 审计；
+  token/权限/频控类错误不降级，按失败退避。每次出站都落 `channel.outbound` 审计（成功/失败/降级/重试耗尽）。
+- **开关**：`settings.feishu_app_id` 与 `feishu_app_secret` 齐全才挂 `delivery-dispatch` 调度（默认 3s，批量 50）；
+  未配置时绑定行停在 `delivered`，不会刷失败日志。
 
 ## 订阅关系速查
 

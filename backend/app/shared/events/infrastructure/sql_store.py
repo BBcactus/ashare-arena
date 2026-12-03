@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -37,6 +37,7 @@ from app.shared.events.domain.budget import billed
 from app.shared.events.domain.catalog import severity_of
 from app.shared.events.domain.liveness import RUN_LIVENESS_CAPABILITY
 from app.shared.events.domain.models import (
+    DeliveryItem,
     EventRecord,
     NewDelivery,
     NewEvent,
@@ -445,6 +446,124 @@ class SqlEventStore:
         )
         result = await self.session.execute(stmt)
         return len(result.all())
+
+    async def claim_deliveries(
+        self,
+        *,
+        kinds: Sequence[str],
+        now: datetime,
+        limit: int = 50,
+        lease_seconds: int = 60,
+    ) -> list[DeliveryItem]:
+        """认领待投递行：同一条 UPDATE 里置 claimed + 续租 + attempts+1。
+
+        可认领的三种行与设计 §4.5 一致：
+        - `delivered`（刚规划，还没发过）；
+        - `failed` 且退避到点（`next_attempt_at` 非空且 <= now；终态行为空，永不重试）；
+        - `claimed` 且租约过期（dispatcher 发到一半崩了，不能永远占着）。
+        """
+        if not kinds or limit <= 0:
+            return []
+        due = or_(
+            and_(
+                EventDelivery.status == "delivered",
+                or_(
+                    EventDelivery.next_attempt_at.is_(None),
+                    EventDelivery.next_attempt_at <= now,
+                ),
+            ),
+            and_(
+                EventDelivery.status == "failed",
+                EventDelivery.next_attempt_at.is_not(None),
+                EventDelivery.next_attempt_at <= now,
+            ),
+            and_(
+                EventDelivery.status == "claimed",
+                or_(EventDelivery.lease_until.is_(None), EventDelivery.lease_until < now),
+            ),
+        )
+        pick = (
+            select(EventDelivery.id)
+            .where(EventDelivery.consumer_kind.in_(list(kinds)), due)
+            .order_by(EventDelivery.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        ids = list((await self.session.execute(pick)).scalars())
+        if not ids:
+            return []
+        claim = (
+            update(EventDelivery)
+            .where(EventDelivery.id.in_(ids))
+            .values(
+                status="claimed",
+                claimed_at=now,
+                lease_until=now + timedelta(seconds=lease_seconds),
+                attempts=EventDelivery.attempts + 1,
+                updated_at=now,
+            )
+            .returning(
+                EventDelivery.id,
+                EventDelivery.event_id,
+                EventDelivery.consumer_kind,
+                EventDelivery.consumer_id,
+                EventDelivery.mode,
+                EventDelivery.payload,
+                EventDelivery.attempts,
+                EventDelivery.max_attempts,
+            )
+        )
+        rows = (await self.session.execute(claim)).all()
+        return sorted(
+            (
+                DeliveryItem(
+                    id=row.id,
+                    event_id=row.event_id,
+                    consumer_kind=row.consumer_kind,
+                    consumer_id=row.consumer_id,
+                    mode=row.mode,
+                    payload=dict(row.payload or {}),
+                    attempts=row.attempts,
+                    max_attempts=row.max_attempts,
+                )
+                for row in rows
+            ),
+            key=lambda item: item.id,
+        )
+
+    async def finish_delivery(
+        self,
+        delivery_id: int,
+        *,
+        status: str,
+        now: datetime,
+        external_ref: str | None = None,
+        last_error: str | None = None,
+        next_attempt_at: datetime | None = None,
+        outcome: str | None = None,
+    ) -> bool:
+        """推进回执；`WHERE status='claimed'` 是租约栅栏，避免覆盖别人已写的结果。"""
+        values: dict[str, Any] = {
+            "status": status,
+            "updated_at": now,
+            "lease_until": None,
+            "last_error": last_error,
+            "next_attempt_at": next_attempt_at,
+            "outcome": outcome,
+        }
+        if status == "acked":
+            values["consumed_at"] = now
+            values["acked_at"] = now
+            values["external_ref"] = external_ref
+        elif external_ref is not None:
+            values["external_ref"] = external_ref
+        stmt = (
+            update(EventDelivery)
+            .where(EventDelivery.id == delivery_id, EventDelivery.status == "claimed")
+            .values(**values)
+            .returning(EventDelivery.id)
+        )
+        return len((await self.session.execute(stmt)).all()) == 1
 
     async def list_events(
         self,

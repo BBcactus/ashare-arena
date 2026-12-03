@@ -124,6 +124,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "channel.inbound": "外部通道消息入站（已转成指令）",
     "channel.inbound_rejected": "外部通道消息被拒（验签通过但身份/绑定不认）",
     "channel.attachment_unsupported": "外部通道附件消息（Phase 1 不支持，已忽略）",
+    "channel.outbound": "外部通道消息出站（成功/失败/降级/重试耗尽都留痕）",
     "room.noop": "Agent 跳过群聊摘要（显式不回）",
     "room.reply_mode": "修改群聊唤醒口径",
     "turn.cancel": "撤销唤醒回合",

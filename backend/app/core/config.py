@@ -305,6 +305,11 @@ class Settings(BaseSettings):
     feishu_encrypt_key: str = ""
     # 回调时间戳允许偏差（秒）：超过即拒，防重放
     feishu_signature_tolerance_seconds: int = 300
+    # 出站 OpenAPI 基址（测试可指向 mock；私有化部署换域名）
+    feishu_api_base: str = "https://open.feishu.cn"
+    # 出站投递 dispatcher 的轮询间隔（秒）与单轮认领上限（设计 §4.5）
+    delivery_dispatch_interval_seconds: float = 3.0
+    delivery_dispatch_batch_size: int = 50
 
     @property
     def cors_origin_list(self) -> list[str]:

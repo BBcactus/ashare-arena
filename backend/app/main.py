@@ -112,6 +112,10 @@ from app.notification.api.routes import router as notification_router
 # 通知分发钩子在模块 import 时注册到事件中枢（见 notification/application/dispatch.py）
 from app.notification.application import channels as _notification_channels  # noqa: F401
 from app.notification.application import dispatch as _notification_dispatch  # noqa: F401
+from app.notification.application.outbound import DispatchDeliveries
+
+# 飞书出站 handler 在模块 import 时注册到 dispatcher（见 infrastructure/feishu_outbound.py）
+from app.notification.infrastructure import feishu_outbound as _feishu_outbound  # noqa: F401
 from app.shared.audit.context import (
     client_meta_from_request,
     reset_client_meta,
@@ -337,6 +341,23 @@ async def lifespan(app: FastAPI):
                     breadth=MarketWatchBreadthAdapter(marketdata.get_market_breadth),
                 ).execute()
             ).to_payload()
+
+    # 飞书出站回写（S3）：规划阶段只写 `event_delivery` 行，真正的 HTTP 只在这里发。
+    # 未配置 app_id/app_secret 就不挂任务——绑定行会停在 `delivered`，运维能看见「没推」，
+    # 但不会每 3 秒刷一条必然失败的日志。凭证齐全时 handler 已在 import 时注册。
+    if settings.feishu_app_id and settings.feishu_app_secret:
+        delivery_dispatcher = DispatchDeliveries(
+            batch_size=settings.delivery_dispatch_batch_size
+        )
+
+        async def _dispatch_deliveries() -> dict[str, int]:
+            return (await delivery_dispatcher.execute()).to_payload()
+
+        scheduler.add_interval_job(
+            "delivery-dispatch",
+            settings.delivery_dispatch_interval_seconds,
+            _dispatch_deliveries,
+        )
 
     scheduler.add_interval_job("agenda-dispatch", 30.0, _dispatch_agenda)
     scheduler.add_interval_job("wake-reap", 60.0, _reap_wakes)

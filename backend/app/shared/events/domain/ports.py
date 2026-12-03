@@ -11,6 +11,7 @@ from typing import Protocol
 from uuid import UUID
 
 from app.shared.events.domain.models import (
+    DeliveryItem,
     EventRecord,
     NewDelivery,
     NewEvent,
@@ -75,6 +76,42 @@ class EventStorePort(Protocol):
 
         唯一键 `(event_id, consumer_kind, consumer_id, mode)` 冲突时静默跳过：
         事件重放、hook 重入都不应产生重复投递行。
+        """
+
+    # -- 出站投递队列（dispatcher 用，设计 §4.5） -------------------------
+
+    async def claim_deliveries(
+        self,
+        *,
+        kinds: Sequence[str],
+        now: datetime,
+        limit: int = 50,
+        lease_seconds: int = 60,
+    ) -> list[DeliveryItem]:
+        """原子认领到期的外部通道投递行。
+
+        `FOR UPDATE SKIP LOCKED` + 同事务置 `claimed` / `lease_until`，多 worker
+        并发不重复发。可认领 = `delivered` 行 / 退避到点的 `failed` 行 / 租约过期的
+        `claimed` 行（进程崩过，不能永远卡在 claimed）。认领时 `attempts + 1`，
+        返回值里是**加过之后**的次数。
+        """
+
+    async def finish_delivery(
+        self,
+        delivery_id: int,
+        *,
+        status: str,
+        now: datetime,
+        external_ref: str | None = None,
+        last_error: str | None = None,
+        next_attempt_at: datetime | None = None,
+        outcome: str | None = None,
+    ) -> bool:
+        """推进一行回执；只在它仍是 `claimed` 时生效（租约丢了就不覆盖别人的结果）。
+
+        `status="acked"` 同时补 `consumed_at=acked_at=now`；`status="failed"` 带
+        `next_attempt_at` 表示还会重试，置空表示终态（`outcome="expired"`）。
+        返回是否真的更新了一行。
         """
 
     async def list_events(

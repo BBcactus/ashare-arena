@@ -76,7 +76,7 @@ def test_down_revision_follows_previous_head() -> None:
     data = _assignments(MIGRATION_FILE)
     assert data["revision"] == REVISION
     assert data["down_revision"] == PREVIOUS
-    assert _heads() == {"20261268_event_delivery"}
+    assert _heads() == {"20261269_channel_binding"}
 
 
 @asynccontextmanager
