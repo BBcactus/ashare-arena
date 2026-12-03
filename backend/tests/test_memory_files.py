@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from app.agent.application.memory_files import ListMemoryFiles, WriteMemoryFile
+from app.agent.application.memory_files import ListMemoryFiles, ReadMemoryFile, WriteMemoryFile
 from app.agent.domain.memory_files import (
     MAX_MEMORY_FILE_BYTES,
     MAX_MEMORY_TOTAL_BYTES,
@@ -83,6 +83,10 @@ class FakeRepo:
 
     async def list_memory_files(self, agent_id: int) -> list[MemoryFile]:
         return [file for path, file in sorted(self.files.items())]
+
+    async def get_memory_file(self, agent_id, path):
+        file = self.files.get(path)
+        return file if file is not None and file.agent_id == agent_id else None
 
     async def memory_files_size(self, agent_id: int, *, exclude_path: str | None = None) -> int:
         return sum(f.size for p, f in self.files.items() if p != exclude_path)
@@ -518,3 +522,31 @@ def test_prompt_unchanged_without_index() -> None:
     assert render(build_prompt_sections(ctx)) == render(
         build_prompt_sections(ctx, memory_index="")
     )
+
+
+async def test_nested_topic_upload_is_listed_and_readable_on_server(tmp_path: Path) -> None:
+    """递归扫描 → 真实写入用例 → 服务端清单与单文件读取，保留目录与正文。"""
+    paths = {
+        "memory/复盘/2026/12-03.md": "# 复盘\n当日完整结论。\n",
+        "memory/行业/芯片.md": "# 芯片\n**主题证据**\n",
+    }
+    for path, content in paths.items():
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8", newline="\n")
+    repo = FakeRepo()
+
+    class UploadClient:
+        async def upload_memory_file(self, agent_id, **kwargs):
+            return await WriteMemoryFile(repo).execute(agent_id=agent_id, **kwargs)
+
+    uploaded = await upload_to_server(UploadClient(), AGENT_ID, tmp_path)
+    assert set(uploaded.uploaded) == set(paths)
+    assert uploaded.error == ""
+    listing = await ListMemoryFiles(repo).execute(AGENT_ID)
+    assert {file["path"] for file in listing["items"]} == set(paths)
+    for path, content in paths.items():
+        detail = await ReadMemoryFile(repo).execute(AGENT_ID, path)
+        assert detail["path"] == path and detail["content"] == content
+        assert detail["version"] == 1 and detail["sha256"] == sha256_of(content)
+        assert detail["size"] == byte_size(content)

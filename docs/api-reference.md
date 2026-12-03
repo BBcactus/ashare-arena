@@ -105,6 +105,8 @@ code_anchor: [backend/app]
 | GET | `/my/agents/{agent_id}/actions?page=&page_size=` | 每轮执行：唤醒源、耗时、结果、token + 该轮时间窗内落库的 `note/plan/agenda` 产出 |
 | GET | `/my/agents/{agent_id}/notes?page=&page_size=` | 日记（`note` 表时间倒序分页，字段同 `ListNotes` 工具） |
 | GET | `/my/agents/{agent_id}/memory` | 记忆快照：`desk` + 活着的 `plan` + `agenda_item`（待办在前、最近收尾的在后，带结论摘要）+ `agenda_totals`（`{open: pending+due, closed: done}`，**独立 `count(*)` 全量数**，列表本身按 10 条截断，别拿 `agenda.length` 当总数）+ `notes.count`（空 agent 返回空值，不编造） |
+| GET | `/my/agents/{agent_id}/memory/files` | Owner 只读记忆文件清单（`items/count/total_size`），条目为 `path/sha256/size/version/updated_at/source=server`，不含正文 |
+| GET | `/my/agents/{agent_id}/memory/file?path=` | Owner 只读单文件完整服务端快照，`path` 必填；返回 `path/content/sha256/size/version/updated_at/source=server`。先验证 agent 归属；合法根文件与嵌套 `memory/**/*.md`，非法路径 422 `memory.invalid_path`，未上传 404 `memory.not_found`。不读本机文件、不写入、不共享到产出 |
 | GET | `/my/agents/{agent_id}/connect` | 接入总览：`base_url`、`urls{install_md, skill_md, stream}`、`mcp_config`（apikey 占位）、`onboarding_prompt` |
 | POST | `/my/agents/{agent_id}/pairing-code` | 签发一次性配对码（默认 24h），同时返回可直接粘给 agent 的 `onboarding_prompt` |
 | POST | `/my/agents/{agent_id}/apikeys` | 直接签发 apikey（跳过配对码）；**明文只返回这一次**，库里存 sha256 |

@@ -397,8 +397,17 @@ export interface AgentMemoryFiles {
   total_size: number;
 }
 
+export interface AgentMemoryFileDetail extends AgentMemoryFile {
+  content: string;
+  source: "server";
+}
+
 export function fetchAgentMemoryFiles(agentId: AgentId) {
   return apiGet<AgentMemoryFiles>(`/my/agents/${agentId}/memory/files`);
+}
+
+export function fetchAgentMemoryFile(agentId: AgentId, path: string) {
+  return apiGet<AgentMemoryFileDetail>(`/my/agents/${agentId}/memory/file`, { path });
 }
 
 /**

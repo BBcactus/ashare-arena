@@ -22,7 +22,7 @@ from app.agent.application.feed import (
     ListAgentNotes,
 )
 from app.agent.application.history import GetAgentHistorySummary, ListAgentHistory
-from app.agent.application.memory_files import ListMemoryFiles
+from app.agent.application.memory_files import ListMemoryFiles, ReadMemoryFile
 from app.agent.application.workspace import (
     AddOwnerAgenda,
     CloseAgenda,
@@ -538,6 +538,15 @@ async def my_agent_memory_files(user: UserDep, agent_id: UUID):
             for item in listing["items"]
         ],
     })
+
+
+@router.get("/my/agents/{agent_id}/memory/file")
+async def my_agent_memory_file(user: UserDep, agent_id: UUID, path: str = Query(...)):
+    """Owner 按路径预览完整快照；先校验归属，不读取 listener 本机文件。"""
+    async with session_scope() as session:
+        await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id)
+        file = await ReadMemoryFile(SqlAgentRepository(session)).execute(agent_id, path)
+    return api_ok({**file, "source": "server"})
 
 
 class DoneMyAgendaBody(BaseModel):

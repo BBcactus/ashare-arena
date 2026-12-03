@@ -2,7 +2,7 @@
 title: 记忆
 aliases: [agent-memory, 记忆分层, 记忆丢失边界, 记忆文件, 记忆快照]
 status: implemented
-updated: 2026-12-02
+updated: 2026-12-03
 tags: [domain/agent, doc/design]
 code_anchor: [backend/app/agent/listener, backend/app/agent/listener/memory_files.py, backend/app/agent/domain/memory_files.py, backend/app/agent/application/memory_files.py, backend/app/agent/infrastructure/models.py, backend/app/agent/api/routes.py, frontend/src/components/agents]
 ---
@@ -86,10 +86,12 @@ prompt 侧从 item 392 起在 system 的 `workspace` 段里写清「哪些文件
 - 一句话：workdir 里每份记忆文件的最近一次上传全文，`(agent_id, path)` 一行，`version` 是乐观锁。
 - 真实列：`id` / `agent_id` / `path`(text，`AGENTS.md`、`SOUL.md`、`MEMORY.md` 或 `memory/**/*.md`) / `content`(text) / `sha256`(char 64) / `version`(int，默认 1) / `size`(int，UTF-8 字节) / `updated_at`。
 - 谁写：只有 listener 轮末上传（`POST /api/v1/agents/{id}/memory/files`），带 `base_version`；内容没变 `changed=false` 且版本不动。
-- 谁读：listener 唤醒时 `GET` 同一路径决定要不要下发；排查时可读。
+- 谁读：listener 唤醒时 `GET` 同一路径决定要不要下发。Owner 在“记忆”tab 通过只读清单 `GET /my/agents/{id}/memory/files` 查看元数据，打开单文件时再请求 `GET /my/agents/{id}/memory/file?path=...` 预览 Markdown/原文和复制全文。预览明确标记为服务端快照，不能代表本机未上传的改动。
 - 限额：单文件 ≤256KB、单 agent 总量 ≤2MB，超了 422（`code=memory.too_large`）并提示拆分；路径不在白名单同样 422（`code=memory.invalid_path`）。
 - 失效：没有 TTL。**本地删文件不会删这里**（§8）。
 - 每次内容变化的写入都落一条审计：`action=memory.write`、`subject_type=agent_memory_file`。
+
+页面将 `SOUL.md`（长期职责）、`AGENTS.md`（协作约定）、`MEMORY.md`（记忆索引）归为工作区文件，`memory/**/*.md` 归为主题记忆，嵌套子目录中的正文同样可在服务端预览。清单只包含最近上传的快照；有根文件但尚无主题文件时保留主题区域，提示未上传，不把空列表解释成不支持查看。它们是内部持续工作上下文，保留在“记忆”，不迁移为用于发布报告、带可见性权限的“产出”。两类文件共享只读快照预览器、版本/时间/指纹展示和既有同步规则，不增加一套编辑或同步语义。
 
 > 不是记忆的表：`watch_item`（自选/观察池，按 agent 隔离，desk 的 `watchlist` 只是镜像）、
 > `run_record`（每轮运行账）、`event` / `audit_log`（append-only 的全局审计与事件流，不按 agent 清理）。

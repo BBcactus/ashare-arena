@@ -5,8 +5,9 @@
 跨 workdir 的同步与审计，不另造一套「服务端记忆编辑」语义（desk / note / plan
 仍是结构化记忆，职责不变）。
 
-两个用例：
+三个用例：
 - `ListMemoryFiles`：listener 唤醒时拉清单（带 `version`）决定要不要下发；
+- `ReadMemoryFile`：Owner 按路径预览单份快照，入口先验证归属；
 - `WriteMemoryFile`：轮末按 `base_version` 上传，对不上就 409——调用方把服务端版本
   另存成 `*.server.md`，本地版本保留，两边都不自动覆盖。
 """
@@ -24,7 +25,7 @@ from app.agent.domain.memory_files import (
     sha256_of,
 )
 from app.agent.domain.ports import AgentRepositoryPort
-from app.shared.kernel.errors import Conflict, InvalidArgument
+from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.time import to_beijing_iso
 
 _KB = 1024
@@ -53,6 +54,20 @@ class ListMemoryFiles:
             "count": len(files),
             "total_size": sum(file.size for file in files),
         }
+
+
+@dataclass(slots=True)
+class ReadMemoryFile:
+    """读取指定文件的完整快照；Owner 归属由调用入口先校验。"""
+
+    repo: AgentRepositoryPort
+
+    async def execute(self, agent_id: UUID, path: str) -> dict:
+        path = normalize_memory_path(path)
+        file = await self.repo.get_memory_file(agent_id, path)
+        if file is None:
+            raise NotFound("尚无该文件的服务端快照", code="memory.not_found")
+        return memory_file_dict(file)
 
 
 @dataclass(slots=True)

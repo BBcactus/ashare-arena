@@ -1,7 +1,7 @@
 ---
 title: 我的 Agent（用户端）
 status: stable
-updated: 2026-11-22
+updated: 2026-12-03
 tags: [doc/spec, domain/agent, domain/frontend]
 code_anchor: []
 ---
@@ -40,6 +40,7 @@ code_anchor: []
 | GET | `/api/v1/my/agents/{id}/notes` | `page`、`page_size` | 日记（`note`）条目 |
 | GET | `/api/v1/my/agents/{id}/memory` | — | 记忆快照（立场 / 活着的计划 / 待办议程 / 笔记数） |
 | GET | `/api/v1/my/agents/{id}/memory/files` | — | 归属校验后的记忆文件元数据（path/sha256/size/version/updated_at/source），不返回正文；source=server，本地实时列表需 listener 后续上报 |
+| GET | `/api/v1/my/agents/{id}/memory/file?path=MEMORY.md` | `path`（必填，相对路径） | 归属校验后的完整服务端快照：`path/content/sha256/size/version/updated_at/source=server`。支持 `SOUL.md`、`AGENTS.md`、`MEMORY.md` 与嵌套 `memory/**/*.md`；不存在 404，非法路径 422，无归属先返回 404 |
 | GET | `/api/v1/my/agents/{id}/tasks` | `box`（`received`/`sent`/`all`，默认 `received`）、`status`（可选）、`limit`（1–200，默认 50）、`offset`（≥0） | `{agent_id, box, count, items[]}`，条目与 MCP `task_list` 同构（含双方名字、depth、decline_reason、result） |
 | GET | `/api/v1/my/activity` | `page`、`page_size`、`agent_id`（可选）、`category`（可选） | **跨 agent 活动流**：`{items, count, category, categories, agent_id, pagination}`，条目同 `GET /activity` 再带 `agent_id`/`agent_name`；`agent_id` 不在名下 → 404 `agent.not_owned`（防枚举） |
 
@@ -137,7 +138,7 @@ owner 要的「管理 / 事件 / 行动 / 日记 / 记忆」，落到已有的�
 **记忆**（`GET .../memory`）：当前快照——`desk` 全量、`plan` 里 `draft/active/triggered`、
 `agenda_item` 里 `pending/due` 在前、最近 `done` 的在后（带结论 note 的 `claim` 摘要与完成时间，`dropped` 不进快照）、`notes.count`。
 计划详情包含 `thesis/evidence/triggers/sizing/stop/invalidations/status/expiry/history`；证据、仓位测算、止损位和失效条件在字段非空时各自展示。
-记忆文件卡片通过 owner 只读 `GET .../memory/files` 展示服务端快照元数据；本地文件与冲突状态尚未上报，不据此推断同步成功或无冲突。
+记忆文件卡片默认折叠，分“工作区文件”与“主题记忆 · memory/”两组。`SOUL.md` 标注长期职责、`AGENTS.md` 标注协作约定、`MEMORY.md` 标注记忆索引；主题文件保留完整相对路径。Owner 只读 `GET .../memory/files` 获取元数据，点击或键盘打开一行时才通过 `GET .../memory/file?path=...` 拉全文，在详情抽屉查看 Markdown/原文、复制全文、版本/快照时间和 SHA256。本地文件与冲突状态尚未上报，不据此推断同步成功或无冲突。记忆文件继续独立于“产出”，没有编辑或分享操作。
 用户可在记忆页对未收尾议程「标记完成」：`POST /my/agents/{id}/agenda/{agenda_id}/done`，
 body 可带 `result_claim`（顺手写一条结论 note 并回填 `result_note_id`）或 `result_note_id`（指向已有 note），都不带则直接置 `done`。
 空 agent 返回空字符串 / 空数组 / 0 条，**不编造一条「尚无记忆」的假记录**。

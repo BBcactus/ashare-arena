@@ -18,6 +18,7 @@ import {
   fetchAgentEvents,
   fetchAgentHistory,
   fetchAgentMemory,
+  fetchAgentMemoryFile,
   fetchAgentMemoryFiles,
   fetchAgentNotes,
   fetchConnect,
@@ -207,6 +208,18 @@ export function useAgentMemoryFiles(agentId: AgentId | null) {
     enabled: Boolean(token) && agentId != null,
     retry: false,
     staleTime: 15_000,
+  });
+}
+
+/** 打开预览才读正文，路径和 agent 同时进入缓存键，切文件不复用旧正文。 */
+export function useAgentMemoryFile(agentId: AgentId | null, path: string | null) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "memory", "file", path],
+    queryFn: () => fetchAgentMemoryFile(agentId!, path!),
+    enabled: Boolean(token) && agentId != null && path != null,
+    retry: false,
+    staleTime: 0,
   });
 }
 

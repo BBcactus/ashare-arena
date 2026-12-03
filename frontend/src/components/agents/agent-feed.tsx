@@ -21,7 +21,7 @@ import {
   formatRecordTime,
 } from "@/components/agents/agent-record-sheet";
 import { TimelineRow } from "@/components/agents/agent-history";
-import { MemoryFilesCard, PlanDetailFields } from "@/components/agents/agent-memory-details";
+import { MemoryFilesCard, MemoryFilePreviewContent, PlanDetailFields } from "@/components/agents/agent-memory-details";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -52,6 +52,7 @@ import {
   useAgentActions,
   useAgentEvents,
   useAgentMemory,
+  useAgentMemoryFile,
   useAgentMemoryFiles,
   useAgentNotes,
   useCloseAgentAgenda,
@@ -61,6 +62,7 @@ import {
   type AgentActionItem,
   type AgentHistoryItem,
   type AgentMemory as AgentMemoryFact,
+  type AgentMemoryFile,
   type AgentNoteItem,
 } from "@/lib/user-auth";
 import type { PaginationMeta } from "@/lib/types";
@@ -371,8 +373,20 @@ type MemoryPlan = AgentMemoryFact["plans"][number];
 
 function AgentMemoryFiles({ agentId }: { agentId: AgentId }) {
   const query = useAgentMemoryFiles(agentId);
-  return <MemoryFilesCard items={query.data?.items} loading={query.isLoading}
-    error={query.error} onRetry={() => void query.refetch()} />;
+  const [selection, setSelection] = useState<{ agentId: AgentId; file: AgentMemoryFile } | null>(null);
+  const selected = selection?.agentId === agentId ? selection.file : null;
+  const preview = useAgentMemoryFile(agentId, selected?.path ?? null);
+  return <>
+    <MemoryFilesCard items={query.data?.items} loading={query.isLoading}
+      error={query.error} onRetry={() => { void query.refetch(); }}
+      onPreview={(file) => setSelection({ agentId, file })} />
+    <AgentRecordSheet open={selected != null} onOpenChange={(open) => { if (!open) setSelection(null); }}
+      title={selected?.path ?? "记忆文件"} time={preview.data?.updated_at ?? selected?.updated_at}
+      timeLabel="快照更新 " badges={<Badge variant="outline">记忆文件</Badge>}>
+      <MemoryFilePreviewContent file={preview.data} loading={preview.isLoading}
+        error={preview.error} onRetry={() => { void preview.refetch(); }} />
+    </AgentRecordSheet>
+  </>;
 }
 type MemoryAgenda = AgentMemoryFact["agenda"][number];
 
