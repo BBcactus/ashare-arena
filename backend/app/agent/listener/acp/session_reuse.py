@@ -30,6 +30,11 @@
 `acp:<cli>` **与 CLI 的 `<cli>` 分开**：CLI 的 `--resume` 读的是裸会话号，ACP 存的是
 带元数据的 JSON 串，混用会互相覆盖。值编码成紧凑 JSON（服务端字段上限 200 字符，
 所以 workdir 只存摘要），脏数据一律当「没有记录」降级新开，绝不让轮次失败。
+
+**会话按线路分键**（`docs/design/agent-room-event-hub.md` §2.8 断点 9）：群聊轮用
+`acp:<cli>:room:{id}` / `claude:room:{id}` / `rk:<cli>:room:{id}`，每个房间一条独立会话；
+DM / 交易 / 竞争 / 后台轮仍是不带后缀的旧键，逐字节不变。会话只是执行队列，记忆
+（workdir / 笔记 / memory 文件）仍跟 agent 走——分身的是会话号，不是记忆。
 """
 
 from __future__ import annotations
@@ -70,22 +75,64 @@ DEFAULT_HANDOFF_TURNS = 8
 MAX_HANDOFF_TURNS = 50
 #: 单条对话在摘要里的最大字数（长回答只留开头，避免摘要自己撑爆 prompt）
 HANDOFF_MESSAGE_CHARS = 500
+#: 群聊线路前缀：一条会话线 = 一个房间（`room:{room_id}`）
+ROOM_LINE_PREFIX = "room:"
+#: 线路分隔符：`acp:claude:room:12` / `claude:room:12` / `rk:claude:room:12`
+LINE_SEPARATOR = ":"
 
 
-def session_key(cli: str) -> str:
-    """`agent_conversation.cli_sessions` 里 ACP 记录的键。"""
-    return f"{SESSION_KEY_PREFIX}{cli}"
+def line_key(room_id: object = "") -> str:
+    """会话线路：群聊轮按房间分线，其余轮共用默认线（空串）。
+
+    判据必须与 `prompt.room_context_from_payload` 一致——daemon 传的就是它解出来的
+    `room_id`。room 段、重建指纹、会话键三处走同一条线，否则 room 轮会落回 DM 会话：
+    拿旧房间的成员表说话，或在重建时把 DM 会话冲掉。
+
+    返回空串 = 默认线：`session_key` / `cli_rebuild_key` / CLI 裸键都不加后缀，
+    与「独立 room session」落地前**逐字节相同**（DM / 交易 / 竞争轮不受影响）。
+    """
+    if room_id is None or room_id == "":
+        return ""
+    return f"{ROOM_LINE_PREFIX}{room_id}"
 
 
-def cli_rebuild_key(cli: str) -> str:
+def session_key(cli: str, line: str = "") -> str:
+    """`agent_conversation.cli_sessions` 里 ACP 记录的键。
+
+    `line` 是 `line_key` 的返回值：空串 → `acp:<cli>`（默认线，不变）；
+    群聊轮 → `acp:<cli>:room:{id}`，每个房间一条独立会话：room 轮的重建/轮换
+    只动自己那条线，不会清掉 DM 的会话记录，反之亦然。
+    """
+    return (
+        f"{SESSION_KEY_PREFIX}{cli}{LINE_SEPARATOR}{line}"
+        if line
+        else f"{SESSION_KEY_PREFIX}{cli}"
+    )
+
+
+def cli_session_key(cli: str, line: str = "") -> str:
+    """CLI 裸会话号的键（值就是纯会话号，不带元数据）。
+
+    与 `session_key` 同样按线分键：room 轮写 `claude:room:{id}`，否则 room 轮写回
+    的会话号会覆盖 DM 的裸键，下一轮 DM 会 resume 到 room 的会话上。
+    """
+    return f"{cli}{LINE_SEPARATOR}{line}" if line else cli
+
+
+def cli_rebuild_key(cli: str, line: str = "") -> str:
     """CLI 会话的 static 段指纹键（与裸 `<cli>` 键并列，不覆盖会话号）。
 
     CLI 的裸键存的是**纯会话号**（服务端接口/前端按字符串直接展示），塞不下元数据，
     所以指纹单独一个键。CLI 每轮都是新进程、`--append-system-prompt` 每轮都带，
     之所以也跟着换会话：保持「system 段变了就换会话」这一条对所有客户端一致，
-    不让两种传输在同一个 agent 上留下两套会话语义。
+    不让两种传输在同一个 agent 上留下两套会话语义。按线分键：一条线重建不换掉
+    另一条线的会话。
     """
-    return f"{SESSION_REBUILD_KEY_PREFIX}{cli}"
+    return (
+        f"{SESSION_REBUILD_KEY_PREFIX}{cli}{LINE_SEPARATOR}{line}"
+        if line
+        else f"{SESSION_REBUILD_KEY_PREFIX}{cli}"
+    )
 
 
 def workdir_key(workdir: str | Path) -> str:

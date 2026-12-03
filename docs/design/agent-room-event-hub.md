@@ -293,7 +293,7 @@ POST /agent/rooms/{room_id}/messages/{mid}/recall
 | **6** | **群聊轮不合并离线指令** | `_merge_directives` 对 `payload.room_id` 直接返回（`daemon.py:1059-1061`） | 用户连发 N 条 = N 次唤醒，成本与延迟都高 |
 | **7** | **回复物化双写** | daemon `room_reply`（`daemon.py:2425-2431`）+ turns `_append_room_reply`（`turns.py:316`）都写，靠 `dedupe_key=room-agent:{batch_id}` 幂等 | 当前不重复，但两条路径语义要统一，否则改一处漏一处 |
 | **8** | **前端 3 秒轮询** | `frontend/src/lib/room-queries.ts` | 多 agent 同时说话时延迟明显，无 SSE |
-| **9** | **room 唤醒复用旧 session，无独立 room session** | owner 2026-12-03 实测：@alpha 唤醒后在旧 session 续用 | room 轮与 DM 共 session 排队阻塞；独立 session 是 room_system_prompt 的前提（§3.3） |
+| **9** | **room 唤醒复用旧 session，无独立 room session** | owner 2026-12-03 实测：@alpha 唤醒后在旧 session 续用 | room 轮与 DM 共 session 排队阻塞；独立 session 是 room_system_prompt 的前提（§3.3）。**2026-12-04 已修**：会话按 room 线分键（`acp:<cli>:room:{id}`），见 §3.3「Phase 1 落地（独立 room session）」；墙钟串行仍留 §2 阶段 2（agent-concurrency） |
 
 **结论**：Phase 1 的最小闭环是「断点 1 + 2 + 3 + 5」——让 agent 能产事件、能 @、能被事件唤醒、判断后能 noop；断点 4/6/7/8 是质量与安全收口，可与主链并行。
 
@@ -376,7 +376,15 @@ POST /agent/rooms/{room_id}/messages/{mid}/recall
 - **指纹**：`room_prompt_signature(payload)` 哈希 `(room_id, room_name, sorted(members))` 并进 `rebuild_fingerprint(..., room_sig)`；daemon `_context` 与 `prompt_snapshot.issue_prompt` 用同一个派生函数。换房间 / 改名 / 成员进出触发重建，成员顺序变化不触发；`PROMPT_BUILD_VERSION` 升到 6 让存量会话重建一次。
 - **来源**：成员名必须由平台投递进 payload——`room.mention` 补了 `members` 与 `from_agent_name`（原先只有 UUID，被 @ 的 agent 无法把「@小北」对上 beta）。
 - **动态层**：`_directive_lines` 对 `human.directive`（带 room_id）/ `room.mention` / `room.digest` 用人话渲染本轮是谁说的、要不要 `room_noop`，不再以 dict repr 打印 payload。
-- **未做**：独立 room session（断点 9）仍复用 DM 会话；room 主题 / 回复模式（mention/digest）进段、可见性说明、跨用户脱敏成员标识留到后续片。
+- **未做**：room 主题 / 回复模式（mention/digest）进段、可见性说明、跨用户脱敏成员标识留到后续片。
+
+**Phase 1 落地（2026-12-04，独立 room session / 断点 9）**：
+
+- **线路键**：`session_reuse.line_key(room_id)` 只认 `room_id`（与 `room_context_from_payload` 同一判据）：有房间 → `room:{id}`，其余（DM / 交易 / 竞争 / 后台）→ 空串。三类会话键都带线：`session_key(cli, line)` (`acp:<cli>[:<line>]`)、`cli_session_key` (`<cli>[:<line>]`)、`cli_rebuild_key` (`rk:<cli>[:<line>]`)。
+- **默认线逐字节不变**：`line=""` 时三个键与改造前完全一致，DM / 交易 / 竞争轮读到写到的还是原键，`test_session_keys_keep_default_line_byte_identical` 锁死。
+- **为什么不做并发 lane**：断点 9 的真实伤害是「room_sig 进了 `rebuild_key`，room 轮与 DM 轮交替时互相把对方的共享会话判成配置变更 → 每次切换全量重灌、DM 记忆丢失」。按 room 分键即消除，且不需要动 `_drain` 的串行模型。真正的墙钟并发（room 轮不等 DM 轮跑完）属 `docs/design/agent-concurrency.md` 阶段 2：需要 `TaskGroup` + claim 按 origin 过滤 + 心跳 <90s 证明，风险独立，本片不硬改。
+- **记忆仍跟 agent 走**：workdir / notes / memory 文件不按线分，session 只是执行队列。
+- **未做**：`agent.unbound` 只清默认线，room 线记录靠 `reuse_verdict` 的 workdir/agent 变化自然失效（agent 目录删掉后 workdir 键对不上）；`/new`、`/resume`、历史列表只操作默认线；后端与 DM 并发的墙钟隔离留阶段 2。
 
 **Phase 2（跨用户增量）**：
 
@@ -573,7 +581,7 @@ POST /agent/rooms/{room_id}/messages/{mid}/recall
 | **S1** | `event_delivery` 五态回执 + `room.message/mention/topic` 事件类型 | S0 | 一条事件能查到「被谁认领/消费/acked」；老类型回归不破 |
 | **S2** | 规则层路由（@ / 关键词 / 话题 / 指定 agent）+ mention 模式 noop 通道 | S1 | 未命中不唤醒；@ 必回；被 @ 也可 noop（有回执）；规则层零 LLM |
 | **S3** | 判断层与认领统一（广播 → 认领 → 回复 / noop） | S1、S2 | 广播消息只有认领者回复；noop 落回执 |
-| **S4** | 三层 prompt（room_system_prompt + 指纹 + 按 origin 选 room） | S1 | 一 agent 多 room 各用各的 prompt；改规则触发重建（room 段 + 指纹 2026-12-04 已落地，见 §3.3；独立 room session 未做） |
+| **S4** | 三层 prompt（room_system_prompt + 指纹 + 按 origin 选 room） | S1 | 一 agent 多 room 各用各的 prompt；改规则触发重建（room 段 + 指纹 2026-12-04 已落地；独立 room session 同日落地，见 §3.3） |
 | **S5** | 前端卡片注册 + 交割单/持仓/复盘卡片 + 多 agent 身份区分 | S1 | 卡片可展开原文；Markdown 不回退 |
 | **S6** | origin 工具裁剪的接口层（Phase 1 白名单 = 全集；安全收口：room 轮不再默认 full，按能力给） | S4 | room 轮工具清单可配置；DM 不受影响 |
 | **S7** | 存储分层（`ObjectStorePort` + 关系表对账） | S5 | 附件/长文走对象存储；交割单走关系表 |

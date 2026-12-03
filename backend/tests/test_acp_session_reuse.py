@@ -20,8 +20,11 @@ from app.agent.listener.acp import arena_mcp_servers
 from app.agent.listener.acp import transport as transport_mod
 from app.agent.listener.acp.session_reuse import (
     SessionRecord,
+    cli_rebuild_key,
+    cli_session_key,
     decode_record,
     encode_record,
+    line_key,
     reuse_enabled,
     reuse_minutes,
     reuse_verdict,
@@ -109,6 +112,32 @@ def test_decode_record_treats_dirty_data_as_missing(raw: object) -> None:
 def test_workdir_key_is_stable_and_path_insensitive() -> None:
     assert workdir_key("/tmp/agent-d51d9b8e-4a3b-4733-9f2c-000000000007") == workdir_key(Path("/tmp/agent-d51d9b8e-4a3b-4733-9f2c-000000000007/"))
     assert workdir_key("/tmp/agent-d51d9b8e-4a3b-4733-9f2c-000000000007") != workdir_key("/tmp/agent-d51d9b8e-4a3b-4733-9f2c-000000000008")
+
+
+def test_line_key_only_parts_room_turns() -> None:
+    """线路判据：有 room_id 才分线；DM / 交易 / 后台轮的空串 = 旧键不变。"""
+    assert line_key(None) == ""
+    assert line_key("") == ""
+    assert line_key(12) == "room:12"
+    assert line_key("12") == "room:12"
+
+
+def test_session_keys_keep_default_line_byte_identical() -> None:
+    """默认线（空串）三个键与改造前逐字相同：DM / 交易 / 竞争轮不受影响。"""
+    assert session_key("claude") == "acp:claude"
+    assert cli_session_key("claude") == "claude"
+    assert cli_rebuild_key("claude") == "rk:claude"
+    assert session_key("claude", "") == "acp:claude"
+
+
+def test_session_keys_scope_room_line() -> None:
+    """群聊线三条键都带 `room:{id}`，与 DM 键完全分开。"""
+    line = line_key(12)
+    assert session_key("claude", line) == "acp:claude:room:12"
+    assert cli_session_key("claude", line) == "claude:room:12"
+    assert cli_rebuild_key("claude", line) == "rk:claude:room:12"
+    assert session_key("claude", line) != session_key("claude")
+    assert session_key("claude", line_key(13)) != session_key("claude", line)
 
 
 def test_reuse_defaults_to_long_lived_session() -> None:
@@ -396,6 +425,17 @@ class ReuseClient(FakeTurnClient):
         super().__init__()
         self.sessions = dict(sessions or {})
         self.session_keys: list[str] = []
+        self.room_replies: list[tuple[int, str, str | None]] = []
+
+    async def memory_files(self, agent_id: str) -> list[dict[str, Any]] | None:
+        """room 轮也会走记忆下发；返回 None = 沿用本地文件（这些用例不测记忆）。"""
+        return None
+
+    async def room_reply(
+        self, room_id: int, content: str, *, batch_id: str | None = None
+    ) -> dict[str, Any] | None:
+        self.room_replies.append((room_id, content, batch_id))
+        return {"id": 1}
 
     async def cli_session(self, cli: str) -> str:
         return self.sessions.get(cli, "")
@@ -414,6 +454,8 @@ def _daemon(
     listener_mod,
     client: ReuseClient,
     workdir: Path,
+    *,
+    payload: dict[str, Any] | None = None,
 ):
     monkeypatch.setattr(
         listener_mod,
@@ -434,7 +476,7 @@ def _daemon(
 
     async def fake_context(item):
         return (
-            _ctx(event_payload={"batch_id": "turn-1"}),
+            _ctx(event_payload=payload or {"batch_id": "turn-1"}),
             EventDelta(window=2, new=2, since_last_wake=True),
             _rebuild_key(),
         )
@@ -448,6 +490,19 @@ _ITEM = {
     "run_id": 46,
     "agent_id": AGENT_7,
     "event_payload": {"batch_id": "turn-1"},
+}
+
+_ROOM_PAYLOAD = {
+    "batch_id": "room12-c1-alpha",
+    "room_id": 12,
+    "room_name": "早盘",
+    "members": ["阿戊", "小北"],
+}
+_ROOM_ITEM = {
+    "session_id": "wake:room-91",
+    "run_id": 47,
+    "agent_id": AGENT_7,
+    "event_payload": _ROOM_PAYLOAD,
 }
 
 
@@ -638,3 +693,145 @@ async def test_daemon_retries_with_new_session_after_reuse_timeout(
     assert "上一轮会话不可用，已新开本轮会话" in progress
     stored = decode_record(client.sessions[session_key("claude")])
     assert stored is not None and stored.session_id == "sess-new"
+
+
+# --- 独立 room session（断点 9）：room 轮走自己的会话线，不碰 DM ------------------
+
+
+async def test_daemon_room_turn_reuses_only_its_room_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """room 轮从 `acp:<cli>:room:{id}` 取/写会话；DM 的 `acp:<cli>` 记录逐字节不变。"""
+    from app.agent.listener import daemon as listener_mod
+
+    dm_record = _record(
+        session_id="sess-dm",
+        rebuild_key=_rebuild_key(),
+        turns=4,
+        workdir=workdir_key(tmp_path / "agent-d51d9b8e-4a3b-4733-9f2c-000000000007"),
+    )
+    room_record = _record(
+        session_id="sess-room",
+        rebuild_key=_rebuild_key(),
+        turns=2,
+        workdir=workdir_key(tmp_path / "agent-d51d9b8e-4a3b-4733-9f2c-000000000007"),
+    )
+    dm_raw = encode_record(dm_record)
+    client = ReuseClient(
+        {
+            session_key("claude"): dm_raw,
+            session_key("claude", line_key(12)): encode_record(room_record),
+        }
+    )
+    listener = _daemon(
+        monkeypatch,
+        listener_mod,
+        client,
+        tmp_path,
+        payload=_ROOM_PAYLOAD,
+    )
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        listener_mod,
+        "run_acp_streaming",
+        _fake_acp(calls, [_result(reused=True, session_id="sess-room", tokens=7)]),
+    )
+
+    outcome = await listener._run_session(_ROOM_ITEM)
+
+    assert outcome is not None and outcome.outcome == "acted"
+    # 复用 room 自己的会话，而不是 DM 的 sess-dm
+    assert calls[0]["resume_session_id"] == "sess-room"
+    assert _done_payload(client)["timing"]["acp_session_reused"] is True
+    # DM 记录一个字节都没动，也没被写回
+    assert client.sessions[session_key("claude")] == dm_raw
+    assert session_key("claude") not in client.session_keys
+    # room 线的轮数接上，仍写在自己的键上
+    stored = decode_record(client.sessions[session_key("claude", line_key(12))])
+    assert stored is not None and stored.session_id == "sess-room"
+    assert stored.turns == 3
+
+
+async def test_daemon_dm_turn_never_touches_room_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DM / 交易轮仍只读写 `acp:<cli>`：room 线的记录既不被读，也不被清。"""
+    from app.agent.listener import daemon as listener_mod
+
+    room_record = _record(session_id="sess-room", rebuild_key=_rebuild_key(), turns=2)
+    room_raw = encode_record(room_record)
+    client = ReuseClient({session_key("claude", line_key(12)): room_raw})
+    listener = _daemon(monkeypatch, listener_mod, client, tmp_path)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        listener_mod,
+        "run_acp_streaming",
+        _fake_acp(calls, [_result(session_id="sess-dm-new")]),
+    )
+
+    outcome = await listener._run_session(_ITEM)
+
+    assert outcome is not None and outcome.outcome == "acted"
+    # 默认线没有记录 → 新开会话；不会顺手借用 room 的会话
+    assert calls[0]["resume_session_id"] == ""
+    assert session_key("claude", line_key(12)) not in client.session_keys
+    assert client.sessions[session_key("claude", line_key(12))] == room_raw
+    stored = decode_record(client.sessions[session_key("claude")])
+    assert stored is not None and stored.session_id == "sess-dm-new"
+
+
+async def test_daemon_room_turn_scopes_cli_session_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CLI 降级路径同样分线：裸会话号与 `rk:` 指纹都写在 room 键上，DM 的 `claude`/`rk:claude` 不动。"""
+    from app.agent.listener import daemon as listener_mod
+    from app.agent.listener.runner import RunResult
+
+    client = ReuseClient(
+        {
+            cli_session_key("claude"): "sid-dm",
+            cli_rebuild_key("claude"): _rebuild_key(),
+            cli_session_key("claude", line_key(12)): "sid-room",
+            cli_rebuild_key("claude", line_key(12)): _rebuild_key(),
+        }
+    )
+    listener = listener_mod.Listener(
+        listener_mod.ListenerConfig(
+            agent_id=AGENT_7, cli="claude", workdir=tmp_path, transport="cli"
+        )
+    )
+    listener.client = client
+
+    async def fake_context(item):
+        return (
+            _ctx(event_payload=_ROOM_PAYLOAD),
+            EventDelta(window=2, new=2, since_last_wake=True),
+            _rebuild_key(),
+        )
+
+    monkeypatch.setattr(listener, "_context", fake_context)
+    seen: dict[str, Any] = {}
+
+    async def fake_run(preset, prompt, **kwargs):
+        seen["command"] = kwargs.get("command")
+        return RunResult(
+            exit_code=0,
+            stdout="ok",
+            stderr="",
+            duration_s=0.1,
+            session_id="sid-room-next",
+        )
+
+    monkeypatch.setattr(listener_mod, "run_cli_streaming", fake_run)
+
+    outcome = await listener._run_session(_ROOM_ITEM)
+
+    assert outcome is not None and outcome.outcome == "acted"
+    command = seen["command"]
+    assert command is not None
+    assert command[command.index("--resume") + 1] == "sid-room"
+    # room 线的裸会话号推进，DM 的与会话指纹都不动
+    assert client.sessions[cli_session_key("claude", line_key(12))] == "sid-room-next"
+    assert client.sessions[cli_session_key("claude")] == "sid-dm"
+    assert client.sessions[cli_rebuild_key("claude")] == _rebuild_key()
+    assert cli_rebuild_key("claude") not in client.session_keys

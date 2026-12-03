@@ -355,6 +355,30 @@ async def test_set_cli_session_appends_history_idempotently() -> None:
     assert history[0]["batch_id"] == "turn-1"
 
 
+async def test_set_cli_session_keeps_room_line_history_separate() -> None:
+    """room 线的记录只进自己的 `acp:<cli>:room:{id}:history`，DM 历史与记录都不动。"""
+    conversations, _, _, _ = make()
+    writer = SetCliSession(conversations)
+    raw = record("sess-room", turns=2)
+    conversations.sessions[(AGENT, "acp:claude")] = record("sess-dm")
+
+    await writer.execute(
+        agent_id=AGENT, cli="acp:claude:room:12", session_id=raw, batch_id="room12-c1"
+    )
+
+    room_history = decode_history(
+        await conversations.get_cli_session(
+            agent_id=AGENT, cli=history_key("claude:room:12")
+        )
+    )
+    assert [item["session_id"] for item in room_history] == ["sess-room"]
+    assert await conversations.get_cli_session(
+        agent_id=AGENT, cli=history_key("claude")
+    ) == ""
+    assert conversations.sessions[(AGENT, "acp:claude")] == record("sess-dm")
+    assert (AGENT, "acp:claude:room:12:history:history") not in conversations.sessions
+
+
 async def test_history_caps_at_limit_and_evicts_oldest() -> None:
     raw = ""
     for index in range(HISTORY_LIMIT + 2):

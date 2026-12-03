@@ -151,20 +151,25 @@ item 305 在修「对话轮 240s 硬超时 + 部分产出丢弃」：`CHAT_RUN_T
 
 ### 3.2 ACP session 按对话线分键（私聊 / 群 / task 各一个 session id）
 
+> **落地状态（2026-12-04，item 426）**：先只落**群聊线**。`line_key(room_id)` 有 `room_id` → `room:{id}`，其余一律空串（DM / 交易 / 竞争 / 后台仍共用旧键 `acp:<cli>`，逐字节不变）。理由：断点 9 的实测伤害是 room 轮与 DM 轮交替时因 `room_sig` 进 `rebuild_key` 互相重建对方会话；只隔离 room 即可消除，且默认线键不变意味着存量测试 fixture 与真实会话零迁移。`dm` / `bg` 拆线留给阶段 2 与并发一起做（那时才需要区分后台轮），见下方「与初版设计的偏差」。
+
 **改动文件与函数**：
 
-- `session_reuse.py:session_key`（`:75-77`）：`"acp:" + cli` → `"acp:" + cli + ":" + line_key`。
-- 新增纯函数 `line_key(origin, payload) -> str`（放在 `session_reuse.py` 或 daemon 侧）：
-  - `origin.startswith("human:")` 且 payload 无 `room_id` → `"dm"`（私聊一条线）；
-  - `origin == "human:room"` 且 payload 有 `room_id` → `f"room:{room_id}"`（每个群一条线）；
-  - 其余（`scheduler`/`agent:{id}`/`rule`/`system`/`user:{owner}`/`owner`）→ `"bg"`（后台任务共享一条线，即任务里说的「task 一个 session id」）。
-- `cli_rebuild_key`（`:80-88`）同样按线分键 `"rk:" + cli + ":" + line_key`，这样每条线的「配置变了要重建」判定独立、在各自下一次使用时才触发。
-- daemon 侧 `_run_session` 里两处会话读写（CLI `:1253`/`:1888`、ACP `:1514`/`:1910`）都要带上 `line_key`。
+- `session_reuse.py:session_key(cli, line="")`：`"acp:" + cli`，`line` 非空时 `"acp:" + cli + ":" + line`（实际落地 `acp:<cli>:room:{id}`）。
+- 纯函数 `line_key(room_id) -> str`（放在 `session_reuse.py`）：`None` / `""` → `""`；否则 `f"room:{room_id}"`。判据与 `prompt.room_context_from_payload` 完全一致——room 语境只由 `room_id` 决定，`origin` 在此不参与，避免两处判据漂移。
+- `cli_rebuild_key(cli, line="")` 同样按线分键 `"rk:" + cli[:":" + line]`，每条线的「配置变了要重建」判定独立、在各自下一次使用时才触发。
+- `cli_session_key(cli, line="")`（CLI 裸会话号）也按线分键：`"<cli>[:<line>]"`；否则 room 轮会把 CLI 的默认线会话号写脏。
+- daemon 侧 `_run_session` 的**全部**会话读写（candidate 读、CLI resume/写回、ACP candidate/写回/清空、续用失败清键、`session_info["key"]`、`archive_rotated_session`）都带 `line`；`line` 在一次 `_run_session` 开头由 `room_context_from_payload(item["event_payload"])` 算出。
+
+**与初版设计的偏差**：
+
+- 初版 `line_key(origin, payload)` 分 `dm` / `room:{id}` / `bg` 三线。实际实现只分 `room` 与默认线：`dm` / `bg` 共用默认键在**本轮**无行为差异（两者本来就串行、且 `bg` 不需要独立上下文），等到阶段 2 开并发时再拆 `bg`，否则现在就要为「后台任务一条独立 session」付一次无收益的重建。
+- 也因此 `test_acp_session_reuse.py` 旧 fixture 不需要按 `line_key` 重写——默认线键未变；新增用例只覆盖 room 线。
 
 **对事件流与 `wake_done` 语义的影响**：
 
-- `agent_conversation.cli_sessions` JSONB 只多出新的带线键（`acp:claude:dm` 等），表结构不变；`agent_conversation_events` 与 `wake_done` 完全不受影响。
-- 首轮升级后旧键（`acp:claude`）不再被读 → 每条线第一次用时按「无记录」重开一个新会话，之后稳定复用。**可接受的断一次**。
+- `agent_conversation.cli_sessions` JSONB 只多出带线键（`acp:claude:room:12`），表结构不变；`agent_conversation_events` 与 `wake_done` 完全不受影响。
+- room 线的记录写入仍走服务端 `SetCliSession` 的自动归档，历史落在 `acp:claude:room:12:history`（`acp:` 前缀截断后拼 `:history`），不会和 DM 历史混淆。
 
 **取舍理由**：
 
@@ -172,9 +177,9 @@ item 305 在修「对话轮 240s 硬超时 + 部分产出丢弃」：`CHAT_RUN_T
   - 代价：会话数量 = 1 私聊 + N 群 + 1 后台；token 与存储线性上升；轮换阈值按会话计，单会话吞吐变小、轮换更不频繁（`rotate_verdict` `session_reuse.py:340-366` 按累计吞吐判断，受影响）。
 - 方案 3.2-b：不分键，只把并发轮的 `new`/`resume` 用锁串行化。
   - 代价：一条线的重建/轮换仍会断掉另一条正在进行的对话，达不到目标 2，只是「不撞车」。
-- 结论：选 3.2-a。会话变多是最小的代价，换来目标 2 成立。
+- 结论：选 3.2-a，先落 room 线。
 
-**失败/回滚**：`line_key` 是纯函数，回滚 = 改回 `"acp:" + cli`；会话号都在 `cli_sessions` 里，无需 DB 迁移，旧键保留作历史（或后续加一条惰性清理）。
+**失败/回滚**：`line_key` 是纯函数，回滚 = daemon 调用处不传 `line`（键立刻回到 `acp:<cli>`）；会话号都在 `cli_sessions` 里，无需 DB 迁移，room 线旧键保留作历史（或后续加一条惰性清理）。
 
 ### 3.3 记忆并发：文件锁 vs 走后端服务
 
@@ -237,10 +242,11 @@ item 305 在修「对话轮 240s 硬超时 + 部分产出丢弃」：`CHAT_RUN_T
 ### 阶段 3：ACP session 按线路分键
 
 - **目标**：目标 2（每条对话线独立会话）。
-- **改动范围**：`session_reuse.py` 的 `session_key`/`cli_rebuild_key` 分键 + `line_key` 纯函数；`daemon.py` 会话读写带 `line_key`。
-- **风险**：会话数量 ×N；首轮每条线重开会话（断一次）；轮换阈值按会话计。
-- **验收标准**：私聊、群 A、后台三条线各自拿到不同 session id；一条线的 rebuild/轮换不影响另一条线正在进行的会话。
-- **迁移**：无（旧键惰性作废），可选加一条清理旧键的文档说明。
+- **状态（2026-12-04）**：**room 线已落地**（item 426，§3.2 的 `line_key(room_id)` 版本）；`dm` / `bg` 拆线与并发一起留到阶段 2 之后。
+- **改动范围**：`session_reuse.py` 的 `session_key`/`cli_session_key`/`cli_rebuild_key` 分键 + `line_key` 纯函数；`daemon.py` 会话读写带 `line`。
+- **风险**：会话数量 ×N；room 线首次进入时重开会话（断一次，可接受）；轮换阈值按会话计。
+- **验收标准**：私聊、群 A、后台三条线各自拿到不同 session id；一条线的 rebuild/轮换不影响另一条线正在进行的会话。**当前只验收 room 线**：room 轮复用/推进 `acp:<cli>:room:{id}` 且 DM 记录字节不变（`test_acp_session_reuse.py` 的 `test_daemon_room_turn_*` / `test_daemon_dm_turn_never_touches_room_session`）。
+- **迁移**：无（默认线键不变；room 线首次使用时按无记录重开）。
 
 ### 阶段 4：回复路由统一（去 daemon 兜底分歧）
 
@@ -265,8 +271,8 @@ item 305 在修「对话轮 240s 硬超时 + 部分产出丢弃」：`CHAT_RUN_T
 - `test_listener_updater.py:152/159` `test_busy_listener_defers_update`：`_busy` 从 bool 变成 `bool(_active_runs)`，断言对象要改。
 - `test_listener_run_profile.py:329/337` 直接戳 `_active_runs`：仍成立，但阶段 2 后并发下可能同时有多个 key，需补多 key 用例。
 - `test_wake_replay_loop.py:297` 断言 `listener._active_runs == {}`：单轮收尾后仍应为空，但阶段 2 下要明确「这轮结束后」的前置条件。
-- `test_acp_session_reuse.py`（`:506`/`:546`/`:585`/`:606` 等 daemon 复用场景）：阶段 3 分键后 session key 变了，这些用例要按 `line_key` 重写 fixture。
-- `test_acp_sessions.py:147/316`（new/resume refused while turn running）、`:368`（关开关隐藏记录）：分键后按线隔离，用例要覆盖多线。
+- `test_acp_session_reuse.py`（`:506`/`:546`/`:585`/`:606` 等 daemon 复用场景）：默认线键未变，**现有 fixture 不需重写**；新增 room 线用例见该文件 `_ROOM_PAYLOAD` / `test_daemon_room_turn_*`。
+- `test_acp_sessions.py:147/316`（new/resume refused while turn running）、`:368`（关开关隐藏记录）：默认线行为不变；room 线历史已补 `test_set_cli_session_keeps_room_line_history_separate`。
 - `test_active_turn.py:36/47/59/73`（batch 派生/claim 回执/active turn）：阶段 2 后 active turn 可能是多条，需补多轮并存的断言。
 
 **新增（尤其并发相关）**：
@@ -274,7 +280,7 @@ item 305 在修「对话轮 240s 硬超时 + 部分产出丢弃」：`CHAT_RUN_T
 - 记忆并发：两协程并发 `_memory_index`/`_flush_memory` 不丢版本、不产生半截文件（阶段 1）。
 - 多 run 心跳：并发两轮时 `_heartbeat_args()` 报两条 run；慢轮（>90s）不被 `ReapTimeouts` 回收（阶段 2）。
 - 并发事件流隔离：两轮并发写各自 batch_id，`agent_conversation_events` 序号不冲突、`source_event_id` 幂等（阶段 2）。
-- 会话分键：`line_key` 纯函数单测（dm/room:{id}/bg 三种）；不同线取到不同 session id（阶段 3）。
+- 会话分键：`line_key` 纯函数单测（默认线空串 / `room:{id}`）；room 轮取到 room 自己的 session id、DM 记录字节不变（阶段 3 room 部分已落）。
 - 回复路由：三种 origin（私聊/群/后台 noop）落点正确、daemon 兜底关闭后无重复气泡（阶段 4）。
 
 ## 7. 待确认项

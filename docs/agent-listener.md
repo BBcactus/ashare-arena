@@ -748,6 +748,23 @@ ACP 用独立键 `acp:<cli>`，值是一段紧凑 JSON（服务端 `/cli-session
  "r": "end_turn", "n": 3, "u": 18432, "c": 198765432, "ra": 0, "rr": ""}
 ```
 
+**群聊线另起键（item 426 / 断点 9）**：payload 带 `room_id` 的轮次走独立的会话线，
+键由 `session_reuse.line_key(room_id)` 给出（`room:<id>`），三条键都带线：
+
+| 用途 | 默认线（DM / 交易 / 竞争 / 后台） | 群聊线（room 12） |
+|---|---|---|
+| ACP 记录 | `acp:claude` | `acp:claude:room:12` |
+| CLI 裸会话号 | `claude` | `claude:room:12` |
+| CLI 重建键 | `rk:claude` | `rk:claude:room:12` |
+
+`line_key` 只认 `room_id`（与 `prompt.room_context_from_payload` 同一判据），默认线是空串，
+所以上表左列与改造前逐字节相同。历史归档沿用服务端 `SetCliSession` 的 `acp:` 前缀规则，
+room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影响。
+会话按线分、**记忆不按线分**（workdir / notes / memory 文件仍跟 agent 走）：session 只是执行队列。
+`/new`、`/resume`、历史列表只操作默认线，room 线记录不会被它们清掉或列出；
+墙钟并发（room 轮不等 DM 轮跑完）仍是 `docs/design/agent-concurrency.md` 阶段 2，
+本片只消除「room 与 DM 互相重建对方会话」。
+
 | 键 | 字段 | 用途 |
 |---|---|---|
 | `s` | session_id | `session/load` 的 `sessionId` |

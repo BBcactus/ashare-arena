@@ -69,6 +69,7 @@ from app.agent.listener.prompt import (
     prompt_system_mode,
     rebuild_fingerprint,
     render,
+    room_context_from_payload,
     room_prompt_signature,
     section_spans,
     split_prompt,
@@ -455,13 +456,17 @@ def _read_lock_holder(path: Path) -> str:
 
 
 async def archive_rotated_session(
-    client: ArenaClient, cli: str, record_raw: str, *, batch_id: str
+    client: ArenaClient, cli: str, record_raw: str, *, batch_id: str, line: str = ""
 ) -> None:
     """把要轮换掉的 ACP 会话归档进 `acp:<cli>:history`，再清掉 `acp:<cli>`。
 
     归档复用 item 202 的 `upsert_history`（同一份去重/上限语义，不另写一套）。归档失败
     不拦轮换：留着一条超大旧会话比丢一条历史更糟，失败只留日志；清键由
     `set_cli_session` 自己吞异常，最坏情况是下一轮再轮换一次。
+
+    `line` 非空时读写的是这条线自己的历史与记录键（`acp:<cli>:room:{id}` /
+    `acp:<cli>:room:{id}:history`），DM 线的历史与记录都不动——与 `SetCliSession`
+    服务端自动追加历史的键规则一致。
     """
     # 延迟 import：服务端应用层只在这一处复用；listener 平时不需要它
     from app.agent.application.acp_sessions import (
@@ -470,15 +475,16 @@ async def archive_rotated_session(
         upsert_history,
     )
 
+    history_cli = session_reuse.cli_session_key(cli, line)
     try:
-        history = await client.cli_session(history_key(cli))
+        history = await client.cli_session(history_key(history_cli))
         await client.set_cli_session(
-            history_key(cli),
+            history_key(history_cli),
             upsert_history(history, record_raw, batch_id=batch_id, limit=HISTORY_LIMIT),
         )
     except Exception:
-        logger.warning("轮换归档失败（cli=%s），继续新开会话", cli, exc_info=True)
-    await client.set_cli_session(session_reuse.session_key(cli), "")
+        logger.warning("轮换归档失败（cli=%s line=%s），继续新开会话", cli, line or "默认", exc_info=True)
+    await client.set_cli_session(session_reuse.session_key(cli, line), "")
 
 
 async def rotation_handoff(
@@ -1369,6 +1375,13 @@ class Listener:
                 logger.exception("wake.done 失败（服务端会代关）：%s", session_id)
             return None
 
+        # 会话线路（`docs/design/agent-room-event-hub.md` §2.8 断点 9）：群聊轮按房间
+        # 一条独立会话，DM / 交易 / 竞争 / 后台轮共用默认线（空串，键不变）。判据复用
+        # room 段 / 重建指纹的同一个解析函数，保证「prompt 有 room 段」与「会话键带
+        # room 后缀」永远同时成立。会话独立的是执行队列，记忆仍跟 agent 走。
+        room = room_context_from_payload(item.get("event_payload"))
+        line = session_reuse.line_key(room.room_id if room is not None else "")
+
         # CLI 的工作目录必须稳定（claude/codex 的会话按 cwd 归档，换目录就 resume 不上）；
         # 每轮的 prompt/日志另放 runs/<session> 下，方便排查。
         agent_dir = self.config.agent_dir
@@ -1438,7 +1451,9 @@ class Listener:
                 candidate = None
                 reason = ""
                 if active.profile.is_acp and preset.resume:
-                    candidate_raw = await self.client.cli_session(session_reuse.session_key(cli))
+                    candidate_raw = await self.client.cli_session(
+                        session_reuse.session_key(cli, line)
+                    )
                     candidate = decode_record(candidate_raw)
                     if candidate and not reuse_verdict(candidate, workdir=workdir_key(agent_dir),
                             now=time.time(), minutes=reuse_minutes(), enabled=reuse_enabled()):
@@ -1654,15 +1669,16 @@ class Listener:
                     await on_usage(usage)
 
         # 续用上一轮 CLI 会话（优化项 C）：只补增量 prompt，不重灌全量上下文。
+        # 裸会话号也按线路取：room 轮的会话号写在 `claude:room:{id}`，不碰 DM 的 `claude`。
         resume_id = (
-            await self.client.cli_session(cli)
+            await self.client.cli_session(session_reuse.cli_session_key(cli, line))
             if preset.resume and active.profile.is_cli
             else ""
         )
         # item 227：static 段变了就别续用——会话里的 system 提示词是旧的，续上等于让
         # agent 在两套契约之间跳。换新会话（下次落库时把新指纹一起写回去）。
         if resume_id:
-            stored_key = await self.client.cli_session(cli_rebuild_key(cli))
+            stored_key = await self.client.cli_session(cli_rebuild_key(cli, line))
             if stored_key != rebuild_key:
                 logger.info(
                     "CLI 会话配置变更（%s→%s），本轮新开会话：cli=%s session=%s",
@@ -1709,7 +1725,9 @@ class Listener:
             if not preset.resume:
                 acp_reuse_reason = "当前 CLI 不支持续用"
             else:
-                record_raw = candidate_raw if server_prompt else await self.client.cli_session(session_reuse.session_key(cli))
+                record_raw = candidate_raw if server_prompt else await self.client.cli_session(
+                    session_reuse.session_key(cli, line)
+                )
                 acp_record_raw = record_raw
                 record = decode_record(record_raw)
                 acp_workdir_changed = bool(record and record.workdir != acp_workdir)
@@ -1744,7 +1762,7 @@ class Listener:
                         rotation = record
                         rotation_reason = rotate_reason
                         await archive_rotated_session(
-                            self.client, cli, record_raw, batch_id=batch_id
+                            self.client, cli, record_raw, batch_id=batch_id, line=line
                         )
                         logger.info(
                             "acp.session rotate session=%s cli=%s reason=%s turns=%s total=%s",
@@ -1767,7 +1785,9 @@ class Listener:
                 elif record_raw and enabled:
                     # 脏数据/上轮异常结束/显式窗口过期：清掉，别让下一轮再拿它试。
                     # 开关关着时保留记录（重新打开还能接上），与 /new 的清除语义分开。
-                    await self.client.set_cli_session(session_reuse.session_key(cli), "")
+                    await self.client.set_cli_session(
+                        session_reuse.session_key(cli, line), ""
+                    )
         # 交接摘要只算一次：重试/降级都要带着走（新会话从零开始，靠它接上旧上下文）
         handoff = ""
         if rotation is not None and not server_prompt:
@@ -1873,7 +1893,7 @@ class Listener:
                 transport="acp" if use_acp else "cli",
                 cli=cli,
                 session_info={
-                    "key": session_reuse.session_key(cli) if use_acp else "",
+                    "key": session_reuse.session_key(cli, line) if use_acp else "",
                     # 轮换轮的新会话还没建，prefix 必须是空（不是旧会话的前缀）
                     "prefix": "" if rotation is not None else acp_reuse_id[:8],
                     "reuse_hit": bool(acp_reuse_id),
@@ -2072,7 +2092,9 @@ class Listener:
                     result.exit_code,
                     result.stderr.strip()[-200:],
                 )
-                await self.client.set_cli_session(cli, "")
+                await self.client.set_cli_session(
+                    session_reuse.cli_session_key(cli, line), ""
+                )
                 resume_id = ""
                 attempt = 1
                 streamed.clear()
@@ -2156,14 +2178,18 @@ class Listener:
 
         # CLI 会话号：中断的不值得续用（下次还是新的一轮）
         if result.session_id and not result.cancelled and not use_acp:
-            await self.client.set_cli_session(cli, result.session_id, batch_id=batch_id)
+            await self.client.set_cli_session(
+                session_reuse.cli_session_key(cli, line),
+                result.session_id,
+                batch_id=batch_id,
+            )
             # 记下本轮 system 段指纹：下一轮指纹一致才续用。
             # 只有本轮真走了 `--append-system-prompt`（cli_flag）才记——inline 轮
             # （codex 没有 system 提示词入口、claude 静态段超长或被关掉）从没注入过，
             # 记了会让下一轮误判「可续用」；而续用只发增量 prompt（不含静态段），
             # agent 会整轮丢角色契约（item 227 追加）。
             await self.client.set_cli_session(
-                cli_rebuild_key(cli),
+                cli_rebuild_key(cli, line),
                 rebuild_key if resolved_channel == SYSTEM_CHANNEL_CLI_FLAG else "",
             )
         if use_acp:
@@ -2179,7 +2205,7 @@ class Listener:
             )
             if reusable:
                 await self.client.set_cli_session(
-                    session_reuse.session_key(cli),
+                    session_reuse.session_key(cli, line),
                     encode_record(
                         SessionRecord(
                             session_id=result.session_id,
@@ -2219,10 +2245,14 @@ class Listener:
                     batch_id=batch_id,
                 )
             else:
-                await self.client.set_cli_session(session_reuse.session_key(cli), "")
+                await self.client.set_cli_session(
+                    session_reuse.session_key(cli, line), ""
+                )
         elif started_acp and acp_record_raw:
             # 本轮从 ACP 降级到 cli：这一轮的对话不在 adapter 会话里，旧会话不再连续
-            await self.client.set_cli_session(session_reuse.session_key(cli), "")
+            await self.client.set_cli_session(
+                session_reuse.session_key(cli, line), ""
+            )
         # 「跑到档位上限被中止」= partial：对话轮同样适用（owner 2026-11-30）——
         # 已产出的内容要按 partial 落库，不能整段丢弃，也不能笼统记成 failed。
         # 非对话轮软收尾（到点主动请求退出）也是 partial：产出了多少算多少。

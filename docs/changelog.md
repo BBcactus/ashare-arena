@@ -11,6 +11,31 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：群聊轮独立会话线（断点 9 / item 426）（2026-12-04 报）
+
+- **为什么**：room 轮的 `room_sig` 已进 `rebuild_key`，但 room 与 DM 共用 `acp:<cli>` 一条会话记录——
+  交替唤醒时互相把对方判成「配置需要重建」，每次切换全量重灌 prompt 且 DM 上下文丢失；
+  这就是设计文档 §2.8 断点 9 在当前代码里的真实伤害。owner 定调：session 只是执行队列，记忆跟 agent 走。
+- **线路键**：`session_reuse.line_key(room_id)`（`None`/`""` → `""`，否则 `room:{id}`，判据与
+  `prompt.room_context_from_payload` 一致）；`session_key` / `cli_session_key` / `cli_rebuild_key`
+  三个键都接受可选 `line`，**默认线（空串）与改造前逐字节相同**，DM / 交易 / competition / 后台轮零改动。
+- **daemon**：`_run_session` 开头算一次 `line`，candidate 读、CLI resume/写回、ACP candidate/写回/清空、
+  续用失败清键、`session_info["key"]`、`archive_rotated_session`（含历史键 `history_key(cli_session_key(cli, line))`）
+  全部带线；room 历史落 `acp:<cli>:room:{id}:history`，与 DM 历史互不影响。
+- **不做 / 未做**：不做并发 lane——墙钟串行属 `docs/design/agent-concurrency.md` 阶段 2
+  （TaskGroup + claim 按 origin 过滤 + 心跳 <90s 证明），需要单独风险预算；本片只消除会话互相重建。
+  `agent.unbound` 仍只清默认线；`/new` / `/resume` / 历史列表只操作默认线（已在 agent-listener §13.8 记录）。
+- **改动落点**：`backend/app/agent/listener/acp/session_reuse.py`（`line_key` + 三键 `line` 参数）、
+  `backend/app/agent/listener/daemon.py`（全部会话读写带 line、轮换归档带 line）、
+  `backend/tests/test_acp_session_reuse.py`（纯函数 3 条 + room/DM 隔离 3 条）、
+  `backend/tests/test_acp_sessions.py`（room 历史隔离 1 条）、
+  `docs/design/agent-room-event-hub.md`（§2.8 / §3.3 / §5.1）、
+  `docs/design/agent-concurrency.md`（§3.2 / 阶段 3）、`docs/agent-listener.md`（§13.8 键表）。
+- **验证**：`ruff check` 改动文件全绿；`mypy` 改动源文件与 HEAD 基线逐条比对零新增（存量 90 条未动）；
+  `pytest tests/test_acp_session_reuse.py tests/test_acp_sessions.py tests/test_acp_session_rotation.py
+  tests/test_prompt_room.py tests/test_prompt_rebuild_key.py tests/test_listener.py tests/test_listener_concurrency.py`
+  210 passed；`python scripts/check_docs.py` 0 error 0 warning；changelog 单调门禁通过。
+
 ### ✅ 已落地：飞书接入 S4 通知派生飞书行（2026-12-04 报）
 
 - **为什么**：S3 的 dispatcher 只消费 `agent.reply` 的卡片行，S1 的账本里也只有 `notification` 记账行——
