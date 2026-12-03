@@ -34,20 +34,21 @@ export interface BudgetDraft {
  * 回显：唤醒上限没配时放**实际生效值**（`effective_max_wakes_per_day`），
  * 空框分不清「没配」和「没生效」；其余三项没配就留空，由 placeholder 说明回落默认。
  */
-export function toBudgetDraft(budget: BudgetSource, effectiveWakes: number): BudgetDraft {
+export function toBudgetDraft(
+  budget: BudgetSource,
+  effectiveWakes: number,
+): BudgetDraft {
   const quiet = budget.quiet_hours;
   return {
     wakes: String(budget.max_wakes_per_day ?? effectiveWakes),
-    tokens: budget.max_tokens_per_day == null ? "" : String(budget.max_tokens_per_day),
+    tokens:
+      budget.max_tokens_per_day == null
+        ? ""
+        : String(budget.max_tokens_per_day),
     quietStart: quiet ? String(quiet[0]) : "",
     quietEnd: quiet ? String(quiet[1]) : "",
     coalesceMs: budget.coalesce_ms == null ? "" : String(budget.coalesce_ms),
   };
-}
-
-function positiveInt(value: string): number | null {
-  const parsed = Number(value);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
 function nonNegativeInt(value: string): number | null {
@@ -58,7 +59,9 @@ function nonNegativeInt(value: string): number | null {
 function quietHour(value: string): number | null {
   if (value.trim() === "") return null;
   const parsed = Number(value);
-  return Number.isInteger(parsed) && parsed >= QUIET_HOUR_MIN && parsed <= QUIET_HOUR_MAX
+  return Number.isInteger(parsed) &&
+    parsed >= QUIET_HOUR_MIN &&
+    parsed <= QUIET_HOUR_MAX
     ? parsed
     : null;
 }
@@ -73,23 +76,30 @@ export function diffBudget(initial: BudgetDraft, draft: BudgetDraft) {
 
   if (draft.wakes !== initial.wakes) {
     const blank = draft.wakes.trim() === "";
-    const wakes = blank ? null : positiveInt(draft.wakes);
-    if (!blank && wakes === null) errors.push("唤醒上限要是正整数");
+    const wakes = blank ? null : nonNegativeInt(draft.wakes);
+    if (!blank && wakes === null)
+      errors.push("唤醒上限要是非负整数（0 表示不限制）");
     else changes.max_wakes_per_day = wakes;
   }
   if (draft.tokens !== initial.tokens) {
     const blank = draft.tokens.trim() === "";
-    const tokens = blank ? null : positiveInt(draft.tokens);
-    if (!blank && tokens === null) errors.push("token 上限要是正整数");
+    const tokens = blank ? null : nonNegativeInt(draft.tokens);
+    if (!blank && tokens === null)
+      errors.push("token 上限要是非负整数（0 表示不限制）");
     else changes.max_tokens_per_day = tokens;
   }
-  if (draft.quietStart !== initial.quietStart || draft.quietEnd !== initial.quietEnd) {
+  if (
+    draft.quietStart !== initial.quietStart ||
+    draft.quietEnd !== initial.quietEnd
+  ) {
     const start = quietHour(draft.quietStart);
     const end = quietHour(draft.quietEnd);
     if (draft.quietStart.trim() === "" && draft.quietEnd.trim() === "") {
       changes.quiet_hours = null;
     } else if (start === null || end === null) {
-      errors.push(`静默时段两头都得填 ${QUIET_HOUR_MIN}–${QUIET_HOUR_MAX} 的整点`);
+      errors.push(
+        `静默时段两头都得填 ${QUIET_HOUR_MIN}–${QUIET_HOUR_MAX} 的整点`,
+      );
     } else {
       changes.quiet_hours = [start, end];
     }

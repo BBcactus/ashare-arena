@@ -530,7 +530,7 @@ class DbKlineAdapter:
         self._scope = repo_scope
 
     async def get_kline_daily(
-        self, code: str, count: int = 120, adjust: str = "qfq", *, period: str = "1d"
+        self, code: str, count: int | None = 120, adjust: str = "qfq", *, period: str = "1d"
     ) -> list[Kline]:
         if period != "1d":
             raise DataUnavailable("库内只有日线")
@@ -571,11 +571,14 @@ class DbKlineAdapter:
             )
         return bars
 
+    async def get_kline_daily_all(self, code: str, *, adjust: str = "qfq") -> list[Kline]:
+        return await self.get_kline_daily(code, count=None, adjust=adjust)
+
     async def get_index_kline(
-        self, index: str, count: int = 120, adjust: str = "none", *, period: str = "1d"
+        self, index: str, count: int | None = 120, adjust: str = "none", *, period: str = "1d"
     ) -> list[Kline]:
         bars = await self.get_index_kline_all(index, adjust=adjust)
-        return bars[-count:]
+        return bars if count is None else bars[-count:]
 
     async def get_index_kline_all(self, index: str, *, adjust: str = "none") -> list[Kline]:
         key = index.strip().lower()

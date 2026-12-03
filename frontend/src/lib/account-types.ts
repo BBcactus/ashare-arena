@@ -1,4 +1,9 @@
-import type { AccountId, AgentId, PrincipalId, UserId } from "@/lib/identity-ids";
+import type {
+  AccountId,
+  AgentId,
+  PrincipalId,
+  UserId,
+} from "@/lib/identity-ids";
 /**
  * agent ↔ 股票账户分离管理的类型（`docs` 口径：agent 可绑 0..n 个账户，
  * 一个账户最多绑 1 个 agent，有交易记录的账户只能归档不能删）。
@@ -27,6 +32,8 @@ export interface MyAccount {
   market_value?: number;
   equity?: number;
   total_pnl?: number;
+  today_pnl?: number | null;
+  position_count?: number;
   rules: AccountRules;
   /** 比赛账户的归属信息由后端按实际可用字段返回。 */
   contest_name?: string | null;
@@ -105,7 +112,12 @@ export interface AccountDetail extends MyAccount {
 /** 「我的」页汇总。 */
 export interface MyOverview {
   agents: { total: number; bound: number; unbound: number };
-  accounts: { total: number; active: number; archived: number; unbound: number };
+  accounts: {
+    total: number;
+    active: number;
+    archived: number;
+    unbound: number;
+  };
   cash: number;
   market_value: number;
   equity: number;

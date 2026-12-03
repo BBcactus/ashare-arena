@@ -103,8 +103,8 @@ class SubscriptionBudgetBody(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    max_wakes_per_day: StrictInt | None = Field(None, gt=0)
-    max_tokens_per_day: StrictInt | None = Field(None, gt=0)
+    max_wakes_per_day: StrictInt | None = Field(None, ge=0)
+    max_tokens_per_day: StrictInt | None = Field(None, ge=0)
     quiet_hours: list[StrictInt] | None = None
     coalesce_ms: StrictInt | None = Field(None, ge=0)
 

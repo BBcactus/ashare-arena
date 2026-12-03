@@ -44,7 +44,7 @@ RepoScope = Callable[[], AbstractAsyncContextManager[object]]
 DEFAULT_LIVE_MAX_AGE_SECONDS = 240.0
 
 #: seal_snapshot 的时点集合：说清楚「为什么没有记录」，别让 agent 以为脚本挂了
-_SEAL_EVIDENCE = "本地 seal_snapshot（10:00/11:00/14:30/15:00 四个时点采集）"
+_SEAL_EVIDENCE = "本地 seal_snapshot（10:00/11:00/13:30/14:30/15:00 五个时点采集）"
 
 #: 旧快照的外盘集合（key→名）。名称与顺序的唯一来源是指数目录；新增外盘默认不进快照，
 #: 否则顶栏顺序与 agent watch 目标会跟着变。
@@ -161,7 +161,7 @@ class GetLimitUpDates:
 
 
 class GetSealDay:
-    """封单走势：当日 4 个时点的封单家数/总额/平均封单比 + 最新时点前 5 名。"""
+    """封单走势：当日 5 个时点的封单家数/总额/平均封单比 + 最新时点前 5 名。"""
 
     def __init__(self, repo_scope: RepoScope) -> None:
         self._repo_scope = repo_scope
@@ -175,9 +175,9 @@ class GetSealDay:
 
 
 class GetSealSeries:
-    """单票封单时序（打板细节）：最近 N 个交易日 × 4 个时点的封单额/封单比/炸板次数。
+    """单票封单时序（打板细节）：最近 N 个交易日 × 5 个时点的封单额/封单比/炸板次数。
 
-    数据只来自 `seal_snapshot`（10:00/11:00/14:30/15:00 采集）。没进过涨停池的票没有记录，
+    数据只来自 `seal_snapshot`（10:00/11:00/13:30/14:30/15:00 采集）。没进过涨停池的票没有记录，
     返回空 + `gap` 并说明为什么没有，**不编造也不补 0**。
     """
 
@@ -199,7 +199,7 @@ class GetSealSeries:
                 as_of=now_utc(),
                 evidence=_SEAL_EVIDENCE,
                 notes=[
-                    "只有当日进过涨停池、且落在 10:00/11:00/14:30/15:00 四个采集时点的票才有记录",
+                    "只有当日进过涨停池、且落在 10:00/11:00/13:30/14:30/15:00 五个采集时点的票才有记录",
                     "先确认它今天/那天是否涨停：用 pool_get(kind=zt)；盘中盘口（含五档）用 quote_get",
                 ],
             )

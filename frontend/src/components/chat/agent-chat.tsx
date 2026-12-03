@@ -1,5 +1,11 @@
 import type { AgentId, UserId } from "@/lib/identity-ids";
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+} from "react";
 import { Bot, Loader2, RotateCcw } from "lucide-react";
 
 import {
@@ -70,9 +76,11 @@ export function AgentChat({
   const bottomRef = useRef<HTMLDivElement>(null);
   const scrollerRef = useRef<HTMLElement | null>(null);
   // 向上翻页前的位置锚点：加载完后用 scrollHeight 差值把视口钉在原地
-  const anchorRef = useRef<{ firstId: number | null; height: number; top: number } | null>(
-    null
-  );
+  const anchorRef = useRef<{
+    firstId: number | null;
+    height: number;
+    top: number;
+  } | null>(null);
 
   // 本轮 agent 气泡落库后就不再用流式内容（避免重复显示）
   const lastAgent = [...items].reverse().find((item) => item.role === "agent");
@@ -120,13 +128,19 @@ export function AgentChat({
     if (!onLoadOlder || !hasOlder || loadingOlder) return;
     const scroller = scrollerRef.current;
     if (!scroller) return;
-    anchorRef.current = { firstId, height: scroller.scrollHeight, top: scroller.scrollTop };
+    anchorRef.current = {
+      firstId,
+      height: scroller.scrollHeight,
+      top: scroller.scrollTop,
+    };
     onLoadOlder();
   }, [firstId, hasOlder, loadingOlder, onLoadOlder]);
 
   // 滚动的是外层 TabsContent（列表自己不再开第二个滚动容器，否则滚不到底）
   useLayoutEffect(() => {
-    const scroller = bottomRef.current?.closest<HTMLElement>("[data-chat-scroller]");
+    const scroller = bottomRef.current?.closest<HTMLElement>(
+      "[data-chat-scroller]",
+    );
     if (scroller) scroller.scrollTop = scroller.scrollHeight;
   }, [tailKey]);
 
@@ -148,7 +162,9 @@ export function AgentChat({
   // 顶部附近触发加载；滚到底部/中间不触发。失败后不再自动重试（否则每次
   // 失败都会因为 loadingOlder 翻转再触发一次），只留顶部的手动重试。
   useEffect(() => {
-    const scroller = bottomRef.current?.closest<HTMLElement>("[data-chat-scroller]");
+    const scroller = bottomRef.current?.closest<HTMLElement>(
+      "[data-chat-scroller]",
+    );
     if (!scroller) return;
     scrollerRef.current = scroller;
     const handleScroll = () => {
@@ -184,7 +200,7 @@ export function AgentChat({
   }
 
   return (
-    <div className="flex flex-col gap-4 p-4">
+    <div className="flex min-w-0 max-w-full flex-col gap-4 p-4">
       <div className="flex min-h-6 items-center justify-center text-[11px] text-muted-foreground">
         {loadingOlder ? (
           <span className="flex items-center gap-1.5">
@@ -244,7 +260,7 @@ export function AgentChat({
                     createdAt: message.created_at,
                     recalled,
                   },
-                  { userId, ownAgentIds }
+                  { userId, ownAgentIds },
                 )
               }
               recalling={recallingId === message.id}

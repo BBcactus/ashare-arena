@@ -244,9 +244,9 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="池子并集封单额，落 seal_snapshot",
         url="https://push2ex.eastmoney.com/getTopicZTPool",
         at_editable=False,
-        job_names=("seal:10:00", "seal:11:00", "seal:14:30", "seal:15:00"),
+        job_names=("seal:10:00", "seal:11:00", "seal:13:30", "seal:14:30", "seal:15:00"),
         note=(
-            "一天四个时点（10:00 / 11:00 / 14:30 / 15:00），暂停/恢复对整个端点生效；"
+            "一天五个时点（10:00 / 11:00 / 13:30 / 14:30 / 15:00），暂停/恢复对整个端点生效；"
             "单个时点表达不了，故不开放时点编辑"
         ),
     ),

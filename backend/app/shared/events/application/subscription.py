@@ -426,8 +426,8 @@ def _validate_budget(budget: dict[str, Any] | None) -> dict[str, Any]:
     for key in POSITIVE_INT_BUDGET_KEYS:
         if key in cleaned:
             value = cleaned[key]
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                raise InvalidArgument(f"budget.{key} 必须是正整数", code=INVALID_CODE)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise InvalidArgument(f"budget.{key} 必须是非负整数（0 表示不限制）", code=INVALID_CODE)
 
     if "coalesce_ms" in cleaned:
         value = cleaned["coalesce_ms"]

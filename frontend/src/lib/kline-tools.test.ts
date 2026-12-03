@@ -1,0 +1,86 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  aggregateKline,
+  chartRangeLevels,
+  klineTooltip,
+  chartNumber,
+} from "./kline-tools.ts";
+import type { KlineBar } from "./types.ts";
+const bar = (
+  day: string,
+  open: string,
+  close: string,
+  high: string,
+  low: string,
+) =>
+  ({
+    code: "sh",
+    trade_date: day,
+    open,
+    close,
+    high,
+    low,
+    volume: 100,
+    amount: "200",
+    as_of: "",
+    ingested_at: "",
+    source: "db",
+  }) as KlineBar;
+test("周和年聚合保留真实首开末收、极值与累计成交量", () => {
+  const daily = [
+    bar("2025-12-31", "10", "11", "12", "9"),
+    bar("2026-01-01", "11", "13", "14", "10"),
+    bar("2026-01-05", "13", "15", "16", "12"),
+  ];
+  const weekly = aggregateKline(daily, "1w");
+  assert.equal(weekly.length, 2);
+  assert.equal(weekly[0].open, "10");
+  assert.equal(weekly[0].close, "13");
+  assert.equal(weekly[0].high, "14");
+  assert.equal(weekly[0].low, "9");
+  assert.equal(weekly[0].volume, 200);
+  assert.equal(weekly[0].amount, "400");
+  const yearly = aggregateKline(daily, "1y");
+  assert.equal(yearly.length, 2);
+  assert.equal(yearly[1].open, "11");
+  assert.equal(yearly[1].close, "15");
+  assert.equal(daily[0].close, "11");
+});
+test("K线浮层中文两位小数，且转义外部字符串", () => {
+  const html = klineTooltip([
+    {
+      axisValue: "2026-12-02",
+      seriesType: "candlestick",
+      value: [0, 113.74, 113.82, 112.77, 114.89],
+    },
+    { seriesName: "MA20", value: 109.48799999999999 },
+    { seriesName: "<img>", value: 1 },
+  ]);
+  for (const label of [
+    "开盘",
+    "收盘",
+    "最低",
+    "最高",
+    "20周期均线",
+    "109.49",
+    "1.00",
+  ])
+    assert.ok(html.includes(label));
+  assert.ok(!html.includes("<img>"));
+  assert.ok(!html.includes("lowest"));
+  assert.equal(chartNumber(null), "—");
+  assert.equal(chartNumber(0), "0.00");
+});
+test("支撑压力取当前窗口最近60根，不引用更早极值", () => {
+  const data = Array.from({ length: 61 }, (_, i) => ({
+    low: i === 0 ? "1" : "10",
+    high: i === 0 ? "1000" : "20",
+  }));
+  assert.deepEqual(chartRangeLevels(data), {
+    support: 10,
+    resistance: 20,
+    count: 60,
+  });
+  assert.equal(chartRangeLevels([]), null);
+});

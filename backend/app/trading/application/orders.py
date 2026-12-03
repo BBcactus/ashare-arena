@@ -502,7 +502,7 @@ async def place_order(
             used = await repo.count_held_orders_since(
                 actor_id, combine_cn(today, time.min)
             )
-            if used >= quota:
+            if quota > 0 and used >= quota:
                 raise Forbidden(
                     f"平台唤醒的自主下单已达今日上限（今日已用 {used}/{quota} 笔）；"
                     "剩余交易需 owner 显式指令",

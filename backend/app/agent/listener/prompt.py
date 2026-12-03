@@ -1232,10 +1232,10 @@ def _budget_text(budget: Mapping[str, Any] | None) -> str:
     parts: list[str] = []
     wakes = data.get("max_wakes_per_day")
     if isinstance(wakes, int) and not isinstance(wakes, bool):
-        parts.append(f"每日最多唤醒 {wakes} 次")
+        parts.append("每日唤醒不限制" if wakes == 0 else f"每日最多唤醒 {wakes} 次")
     tokens = data.get("max_tokens_per_day")
     if isinstance(tokens, int) and not isinstance(tokens, bool):
-        parts.append(f"{tokens:,} tokens")
+        parts.append("每日 token 不限制" if tokens == 0 else f"{tokens:,} tokens")
     return "、".join(parts) if parts else "按平台默认"
 
 
@@ -1257,7 +1257,7 @@ def _config_lines(ctx: WakeContext) -> str:
     if ctx.mandate:
         lines.append(_mandate_text(ctx.mandate))
     quota = ctx.max_held_orders_per_day
-    quota_text = "按平台默认" if quota is None else f"{quota} 笔"
+    quota_text = "按平台默认" if quota is None else "不限制" if quota == 0 else f"{quota} 笔"
     lines.append(f"- 额度：每日最多自主下单 {quota_text}；唤醒预算：{_budget_text(ctx.wake_budget)}")
     if ctx.autoexec_enabled is not None or ctx.auto_level:
         autoexec = (
@@ -1927,7 +1927,7 @@ def _situation(ctx: WakeContext) -> str:
     elif ctx.access == "held":
         quota = ctx.max_held_orders_per_day
         quota_text = (
-            "每日自主下单上限以服务端返回为准" if quota is None else f"今天最多自主下 {quota} 笔"
+            "每日自主下单上限以服务端返回为准" if quota is None else "今日自主下单笔数不限制" if quota == 0 else f"今天最多自主下 {quota} 笔"
         )
         lines.append(
             "**当次授权：held（连续竞价内限量自主）**\n"
@@ -2289,7 +2289,7 @@ def build_resume_sections(
         delta_lines.append(memory_index.strip())
     if ctx.access == "held":
         quota = ctx.max_held_orders_per_day
-        quota_text = "额度以服务端为准" if quota is None else f"今日最多自主下 {quota} 笔"
+        quota_text = "额度以服务端为准" if quota is None else "今日自主下单笔数不限制" if quota == 0 else f"今日最多自主下 {quota} 笔"
         delta_lines.append(
             "- **当次授权：held**（连续竞价 09:30–11:30 / 13:00–14:57 内可自主下单，"
             f"{quota_text}，受 mandate 约束；集合竞价与非交易时段会被拒；撤单不受限）"

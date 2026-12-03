@@ -680,6 +680,7 @@ class DataScheduler:
             # 每槽一个任务名：`seal:10:00` 只管 10:00 那一槽，补跑不串槽
             Job("seal:10:00", time(10, 0), _seal_job("10:00"), slot="10:00"),
             Job("seal:11:00", time(11, 0), _seal_job("11:00"), slot="11:00"),
+            Job("seal:13:30", time(13, 30), _seal_job("13:30"), slot="13:30"),
             Job("seal:14:30", time(14, 30), _seal_job("14:30"), slot="14:30"),
             Job("seal:15:00", time(15, 0), _seal_job("15:00"), slot="15:00"),
             Job("pools", time(15, 5), _pools),

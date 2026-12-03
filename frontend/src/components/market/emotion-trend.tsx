@@ -1,86 +1,195 @@
-import { CardTitle, Card, CardContent, CardHeaderRow, CardHeader } from "@/components/ui/card";
+import { useState } from "react";
+import {
+  CardTitle,
+  Card,
+  CardContent,
+  CardHeaderRow,
+} from "@/components/ui/card";
 import { ErrorState, EmptyState } from "@/components/market/data-state";
-import { useBoardHistory } from "@/lib/queries"
-import { Skeleton } from "@/components/ui/skeleton"
-import { DOWN_COLOR, UP_COLOR, ZB_COLOR } from "@/components/charts/chart-theme"
-import { formatRatioPct } from "@/lib/format"
-import type { EmotionPoint } from "@/lib/types"
-
-/** 情绪趋势：涨停/炸板/跌停三条线的迷你走势（纯 SVG，避免为一张小图引入图表实例）。 */
+import { useBoardHistory, useEmotion } from "@/lib/queries";
+import { Skeleton } from "@/components/ui/skeleton";
+import {
+  DOWN_COLOR,
+  UP_COLOR,
+  ZB_COLOR,
+} from "@/components/charts/chart-theme";
+import { formatRatioPct } from "@/lib/format";
+import { formatBeijingTime } from "@/lib/time";
+import type { EmotionPoint } from "@/lib/types";
+const SERIES = [
+  { key: "zt_count", color: UP_COLOR, label: "涨停" },
+  { key: "zb_count", color: ZB_COLOR, label: "炸板" },
+  { key: "dt_count", color: DOWN_COLOR, label: "跌停" },
+] as const;
+/** 历史走势叠加最新三池统计；悬停可读每一个交易日。 */
 export function EmotionTrend() {
-  const dataQuery = useBoardHistory();
-  const { data, isLoading } = dataQuery
-  if (dataQuery.isError) return <ErrorState message={dataQuery.error?.message} onRetry={() => void dataQuery.refetch()} />;
-  const points = data?.fact?.emotion ?? []
-
-  if (isLoading) return <Skeleton className="h-40 w-full" />
-  if (points.length === 0) {
+  const history = useBoardHistory();
+  const live = useEmotion();
+  const [hovered, setHovered] = useState<number | null>(null);
+  const points: EmotionPoint[] = [...(history.data?.fact?.emotion ?? [])];
+  const current = live.data?.fact;
+  if (current) {
+    const point = {
+      trade_date: current.trade_date,
+      zt_count: current.zt_count,
+      zb_count: current.zb_count,
+      dt_count: current.dt_count,
+      zb_rate: current.zb_rate,
+      max_board: current.max_board,
+      sentiment: current.sentiment,
+    };
+    const index = points.findIndex((p) => p.trade_date === current.trade_date);
+    if (index >= 0) points[index] = point;
+    else points.push(point);
+  }
+  points.sort((a, b) => a.trade_date.localeCompare(b.trade_date));
+  if (history.isPending && !current)
+    return <Skeleton className="h-40 w-full" />;
+  if (history.error && !points.length)
     return (
-      <Card size="sm">
-        <CardHeader>
+      <ErrorState
+        message={history.error.message}
+        onRetry={() => void history.refetch()}
+      />
+    );
+  if (!points.length)
+    return (
+      <Card>
+        <CardHeaderRow>
           <CardTitle className="text-sm">情绪趋势</CardTitle>
-        </CardHeader>
-        <CardContent scroll className="text-xs text-muted-foreground">
+        </CardHeaderRow>
+        <CardContent>
           <EmptyState message="暂无情绪历史" />
         </CardContent>
       </Card>
-    )
-  }
-
-  const width = 320
-  const height = 96
-  const series: { key: "zt_count" | "zb_count" | "dt_count"; color: string; label: string }[] = [
-    { key: "zt_count", color: UP_COLOR, label: "涨停" },
-    { key: "zb_count", color: ZB_COLOR, label: "炸板" },
-    { key: "dt_count", color: DOWN_COLOR, label: "跌停" },
-  ]
+    );
+  const width = 320,
+    height = 96;
   const max = Math.max(
     1,
-    ...points.flatMap((point: EmotionPoint) => series.map((item) => Number(point[item.key] ?? 0))),
-  )
-  const step = points.length > 1 ? width / (points.length - 1) : width
-  const path = (key: "zt_count" | "zb_count" | "dt_count") =>
-    points
-      .map((point: EmotionPoint, index: number) => {
-        const value = Number(point[key] ?? 0)
-        const x = index * step
-        const y = height - (value / max) * (height - 8) - 4
-        return `${index === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`
+    ...points.flatMap((point) =>
+      SERIES.map((series) => point[series.key] ?? 0),
+    ),
+  );
+  const step = points.length > 1 ? width / (points.length - 1) : width;
+  const y = (value: number) => height - (value / max) * (height - 8) - 4;
+  const path = (key: "zt_count" | "zb_count" | "dt_count") => {
+    let connected = false;
+    return points
+      .map((point, i) => {
+        const value = point[key];
+        if (value == null) {
+          connected = false;
+          return "";
+        }
+        const command = connected ? "L" : "M";
+        connected = true;
+        return `${command}${(i * step).toFixed(1)},${y(value).toFixed(1)}`;
       })
-      .join(" ")
-
-  const last = points[points.length - 1]
-  const first = points[0]
-
+      .join(" ");
+  };
+  const index =
+    hovered === null ? points.length - 1 : Math.min(hovered, points.length - 1);
+  const active = points[index];
+  const summary = `${active.trade_date} · 涨停 ${active.zt_count ?? "—"} / 炸板 ${active.zb_count ?? "—"} / 跌停 ${active.dt_count ?? "—"} · 炸板率 ${formatRatioPct(active.zb_rate, 2, false)}`;
   return (
     <Card size="sm">
       <CardHeaderRow>
         <CardTitle className="text-sm">情绪趋势</CardTitle>
-        <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
-          {series.map((item) => (
-            <span key={item.key} className="flex items-center gap-1">
-              <span className="inline-block h-1.5 w-3 rounded-sm" style={{ background: item.color }} />
-              {item.label}
+        <div className="flex gap-2 text-[11px] text-muted-foreground">
+          {SERIES.map((s) => (
+            <span key={s.key} className="flex items-center gap-1">
+              <span
+                className="h-1.5 w-3 rounded-sm"
+                style={{ background: s.color }}
+              />
+              {s.label}
             </span>
           ))}
         </div>
       </CardHeaderRow>
       <CardContent scroll className="space-y-2">
-        <svg viewBox={`0 0 ${width} ${height}`} className="h-24 w-full" preserveAspectRatio="none">
-          <line x1="0" y1={height - 4} x2={width} y2={height - 4} stroke="#e5e5ea" strokeWidth="1" />
-          {series.map((item) => (
-            <path key={item.key} d={path(item.key)} fill="none" stroke={item.color} strokeWidth="1.5" />
-          ))}
-        </svg>
-        <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-          <span>{first.trade_date.slice(5)}</span>
-          <span>
-            最新 {last.trade_date.slice(5)} · 涨停 {last.zt_count ?? "-"} / 炸板{" "}
-            {last.zb_count ?? "-"} / 跌停 {last.dt_count ?? "-"} · 炸板率{" "}
-            {last.zb_rate == null ? "-" : formatRatioPct(last.zb_rate)}
-          </span>
+        <div
+          className="relative"
+          onPointerMove={(event) => {
+            const rect = event.currentTarget.getBoundingClientRect();
+            setHovered(
+              Math.max(
+                0,
+                Math.min(
+                  points.length - 1,
+                  Math.round(
+                    ((event.clientX - rect.left) / rect.width) *
+                      (points.length - 1),
+                  ),
+                ),
+              ),
+            );
+          }}
+          onPointerLeave={() => setHovered(null)}
+        >
+          <svg
+            role="img"
+            aria-label="情绪趋势，悬停查看交易日统计"
+            viewBox={`0 0 ${width} ${height}`}
+            className="h-24 w-full"
+            preserveAspectRatio="none"
+          >
+            {SERIES.map((s) => (
+              <path
+                key={s.key}
+                d={path(s.key)}
+                fill="none"
+                stroke={s.color}
+                strokeWidth="1.5"
+              />
+            ))}
+            {hovered !== null ? (
+              <>
+                <line
+                  x1={index * step}
+                  x2={index * step}
+                  y1={0}
+                  y2={height}
+                  className="stroke-muted-foreground/40"
+                  strokeDasharray="3 3"
+                />
+                {SERIES.map((s) =>
+                  active[s.key] == null ? null : (
+                    <circle
+                      key={s.key}
+                      cx={index * step}
+                      cy={y(active[s.key]!)}
+                      r={2.5}
+                      fill={s.color}
+                    />
+                  ),
+                )}
+              </>
+            ) : null}
+          </svg>
+          {hovered !== null ? (
+            <div className="pointer-events-none absolute left-1 top-1 rounded border bg-popover px-2 py-1 text-[10px] shadow">
+              <div>{active.trade_date}</div>
+              {SERIES.map((s) => (
+                <div key={s.key}>
+                  {s.label}：{active[s.key] ?? "—"}
+                </div>
+              ))}
+              <div>炸板率：{formatRatioPct(active.zb_rate, 2, false)}</div>
+            </div>
+          ) : null}
         </div>
+        <p className="text-[11px] text-muted-foreground">{summary}</p>
+        {live.data?.as_of ? (
+          <p className="text-[10px] text-muted-foreground">
+            统计更新 {formatBeijingTime(live.data.as_of, { date: true })}
+          </p>
+        ) : null}
+        {live.error ? (
+          <p className="text-[10px] text-destructive">实时统计暂不可用</p>
+        ) : null}
       </CardContent>
     </Card>
-  )
+  );
 }

@@ -132,7 +132,12 @@ export function toneClass(tone: string | null | undefined): string {
   return "";
 }
 
-/** ISO 时间 → HH:mm（北京时间）。`Z`/`+00:00`/`+08:00` 都能正确解析。 */
+/** 交易列表时间：YY-MM-DD HH:mm（北京时间）。 */
+export function formatTradeTime(iso: string | null | undefined): string {
+  return iso ? `${formatDate(iso).slice(2)} ${formatTime(iso)}` : "—";
+}
+
+/** ISO 时间 → HH:mm（北京时间）。 */
 export function formatTime(iso: string | null | undefined): string {
   return formatBeijingTime(iso);
 }

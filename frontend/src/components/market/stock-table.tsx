@@ -1,116 +1,117 @@
-import { useState } from "react";
-import type { ReactNode } from "react";
-
-import { Button } from "@/components/ui/button";
+import { useState, type ReactNode } from "react";
 import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
+  DataTable,
+  type TableSort,
+  type DataColumn,
+} from "@/components/ui/data-table";
+import { Button } from "@/components/ui/button";
+import { Pagination } from "@/components/ui/pagination";
+import { useMarketSearch, useRanking } from "@/lib/queries";
 import {
   changeClass,
   formatAmount,
   formatLots,
   formatPrice,
   formatRatioPct,
+  toNumber,
 } from "@/lib/format";
-import { Pagination } from "@/components/ui/pagination";
-import { useMarketSearch, useRanking } from "@/lib/queries";
 import type { RankingItem, RankingSort } from "@/lib/types";
-import { cn } from "@/lib/utils";
-
-import { MobileDataCards } from "./mobile-data-cards";
-
 import { EmptyState, ErrorState, TableSkeleton } from "./data-state";
-
-type StockRow = Pick<RankingItem, "code" | "name" | "volume" | "amount" | "turnover_rate"> & {
-  price: string | number | null;
-  change_pct: string | number | null;
-};
-
-function StockRows({ items, onSelect }: { items: StockRow[]; onSelect: (code: string) => void }) {
+type StockRow = Pick<
+  RankingItem,
+  "code" | "name" | "volume" | "amount" | "turnover_rate"
+> & { price: string | number | null; change_pct: string | number | null };
+function StockRows({
+  items,
+  onSelect,
+  sort,
+  onSortChange,
+}: {
+  items: StockRow[];
+  onSelect: (code: string) => void;
+  sort?: TableSort | null;
+  onSortChange?: (sort: TableSort | null) => void;
+}) {
+  const columns: DataColumn<StockRow>[] = [
+    {
+      key: "code",
+      label: "代码",
+      width: 90,
+      value: (r) => r.code,
+      sortable: !onSortChange,
+    },
+    {
+      key: "name",
+      label: "名称",
+      width: 120,
+      value: (r) => r.name,
+      sortable: !onSortChange,
+    },
+    {
+      key: "price",
+      label: "现价",
+      value: (r) => toNumber(r.price),
+      render: (r) => (
+        <span className={changeClass(r.change_pct)}>
+          {formatPrice(r.price)}
+        </span>
+      ),
+      sortable: !onSortChange,
+      className: "text-right tabular-nums",
+    },
+    {
+      key: "change_pct",
+      label: "涨跌幅",
+      value: (r) => toNumber(r.change_pct),
+      render: (r) => (
+        <span className={changeClass(r.change_pct)}>
+          {formatRatioPct(r.change_pct)}
+        </span>
+      ),
+      className: "text-right tabular-nums",
+    },
+    {
+      key: "volume",
+      label: "成交量",
+      value: (r) => r.volume,
+      render: (r) => formatLots(r.volume),
+      className: "text-right tabular-nums",
+    },
+    {
+      key: "amount",
+      label: "成交额",
+      value: (r) => toNumber(r.amount),
+      render: (r) => formatAmount(r.amount),
+      className: "text-right tabular-nums",
+    },
+    {
+      key: "turnover_rate",
+      label: "换手率",
+      value: (r) => toNumber(r.turnover_rate),
+      render: (r) => formatRatioPct(r.turnover_rate, 2, false),
+      className: "text-right tabular-nums",
+    },
+  ];
   return (
-    <>
-      <MobileDataCards
-        onSelect={onSelect}
-        rows={items.map((item) => ({
-          code: item.code,
-          title: item.name,
-          fields: [
-            { label: "现价", value: formatPrice(item.price), className: changeClass(item.change_pct) },
-            { label: "涨跌幅", value: formatRatioPct(item.change_pct), className: changeClass(item.change_pct) },
-            { label: "成交量", value: formatLots(item.volume) },
-            { label: "成交额", value: formatAmount(item.amount) },
-            { label: "换手率", value: formatRatioPct(item.turnover_rate, 2, false) },
-          ],
-        }))}
-      />
-      <div className="hidden sm:block">
-        <Table className="min-w-[560px] md:min-w-[720px]">
-          <TableHeader>
-            <TableRow>
-              <TableHead>代码</TableHead>
-              <TableHead>名称</TableHead>
-              <TableHead className="text-right tabular-nums">现价</TableHead>
-              <TableHead className="text-right tabular-nums">涨跌幅</TableHead>
-              <TableHead className="hidden text-right tabular-nums md:table-cell">成交量</TableHead>
-              <TableHead className="text-right tabular-nums">成交额</TableHead>
-              <TableHead className="text-right tabular-nums">换手率</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {items.map((item) => (
-              <TableRow
-                key={item.code}
-                className="cursor-pointer"
-                onClick={() => onSelect(item.code)}
-              >
-                <TableCell className="font-mono text-xs">{item.code}</TableCell>
-                <TableCell className="whitespace-nowrap">{item.name}</TableCell>
-                <TableCell
-                  className={cn("text-right tabular-nums", changeClass(item.change_pct))}
-                >
-                  {formatPrice(item.price)}
-                </TableCell>
-                <TableCell
-                  className={cn("text-right tabular-nums", changeClass(item.change_pct))}
-                >
-                  {formatRatioPct(item.change_pct)}
-                </TableCell>
-                <TableCell className="hidden text-right tabular-nums md:table-cell">
-                  {formatLots(item.volume)}
-                </TableCell>
-                <TableCell className="text-right tabular-nums">
-                  {formatAmount(item.amount)}
-                </TableCell>
-                <TableCell className="text-right tabular-nums">
-                  {formatRatioPct(item.turnover_rate, 2, false)}
-                </TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      </div>
-    </>
+    <DataTable
+      storageKey="ashare.market.stocks.table.v1"
+      rows={items}
+      columns={columns}
+      rowKey={(r) => r.code}
+      onRowClick={(r) => onSelect(r.code)}
+      sort={sort}
+      onSortChange={onSortChange}
+    />
   );
 }
-
-const SORT_OPTIONS: { value: RankingSort; label: string }[] = [
-  { value: "change_pct", label: "涨跌幅" },
-  { value: "amount", label: "成交额" },
-  { value: "turnover_rate", label: "换手率" },
-];
-
 interface StockTableProps {
   onSelect: (code: string) => void;
   /** 受控模式（如 `/market/stocks` 把状态放 URL）；不传则组件内部管理。 */
-  sort?: RankingSort;
+  sort?: RankingSort | null;
+  direction?: "asc" | "desc";
   page?: number;
   pageSize?: number;
-  onSortChange?: (sort: RankingSort) => void;
+  onSortChange?: (sort: RankingSort | null, direction?: "asc" | "desc") => void;
   onPageChange?: (page: number) => void;
   onPageSizeChange?: (pageSize: number) => void;
   /** 搜索词（代码/名称/拼音首字母）：非空时走搜索接口，不分页。 */
@@ -122,6 +123,7 @@ interface StockTableProps {
 export function StockTable({
   onSelect,
   sort: sortProp,
+  direction: directionProp,
   page: pageProp,
   pageSize: sizeProp,
   onSortChange,
@@ -130,18 +132,22 @@ export function StockTable({
   q,
   onClearSearch,
 }: StockTableProps) {
-  const [innerSort, setInnerSort] = useState<RankingSort>("change_pct");
+  const [innerDirection, setInnerDirection] = useState<"asc" | "desc">("desc");
+  const [innerSort, setInnerSort] = useState<RankingSort | null>(null);
   const [innerPage, setInnerPage] = useState(1);
   const [innerPageSize, setInnerPageSize] = useState(20);
 
-  const sort = sortProp ?? innerSort;
+  const direction = directionProp ?? innerDirection;
+  const sort = sortProp === undefined ? innerSort : sortProp;
   const page = pageProp ?? innerPage;
   const pageSize = sizeProp ?? innerPageSize;
 
-  const setSort = (next: RankingSort) => {
+  const setSort = (next: RankingSort | null, nextDirection: "asc" | "desc") => {
     setInnerSort(next);
-    onSortChange?.(next);
-    setPage(1);
+    setInnerDirection(nextDirection);
+    setInnerPage(1);
+    if (onSortChange) onSortChange(next, nextDirection);
+    else onPageChange?.(1);
   };
   const setPage = (next: number) => {
     setInnerPage(next);
@@ -149,13 +155,14 @@ export function StockTable({
   };
   const setPageSize = (next: number) => {
     setInnerPageSize(next);
-    onPageSizeChange?.(next);
-    setPage(1);
+    setInnerPage(1);
+    if (onPageSizeChange) onPageSizeChange(next);
+    else onPageChange?.(1);
   };
 
   const keyword = (q ?? "").trim();
   const searching = keyword.length > 0;
-  const query = useRanking(sort, page, pageSize);
+  const query = useRanking(sort ?? "change_pct", page, pageSize, sort ? direction : "desc");
   const searchQuery = useMarketSearch(keyword, 50);
 
   // 搜索态保持后端相关性排序（精确代码 > 名称 > 首字母前缀 > 包含）
@@ -222,7 +229,14 @@ export function StockTable({
             <p className="mb-2 text-xs text-muted-foreground">{result.gap}</p>
           ) : null}
           <div className="min-h-0 flex-1 overflow-auto">
-            <StockRows items={items} onSelect={onSelect} />
+            <StockRows
+              items={items}
+              onSelect={onSelect}
+              sort={sort ? { column: sort, direction } : null}
+              onSortChange={(next) =>
+                setSort(next?.column as RankingSort ?? null, next?.direction ?? "desc")
+              }
+            />
           </div>
           <Pagination
             className="mt-2 shrink-0"
@@ -239,24 +253,5 @@ export function StockTable({
     }
   }
 
-  return (
-    <div className="flex h-full min-h-0 flex-col gap-3">
-      {!searching && (
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs text-muted-foreground">排序</span>
-          {SORT_OPTIONS.map((option) => (
-            <Button
-              key={option.value}
-              size="sm"
-              variant={sort === option.value ? "default" : "outline"}
-              onClick={() => setSort(option.value)}
-            >
-              {option.label}
-            </Button>
-          ))}
-        </div>
-      )}
-      {content}
-    </div>
-  );
+  return <div className="flex h-full min-h-0 flex-col gap-3">{content}</div>;
 }

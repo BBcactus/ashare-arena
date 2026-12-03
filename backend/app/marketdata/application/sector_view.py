@@ -22,7 +22,7 @@ def _keyword_hit(row: dict, keyword: str) -> bool:
     if not keyword:
         return True
     name = row.get("board_name") or ""
-    initials, full = pinyin_of(name)
+    full, initials = pinyin_of(name)
     fields = [row.get("board_code") or "", name, initials, full]
     return any(keyword in field.lower() for field in fields if field)
 
@@ -40,13 +40,15 @@ class GetSectorBoard:
         q: str | None = None,
         sort: str = "share",
     ) -> ToolResult:
-        """返回该 kind 的**全量**板块（本地库 2026-11-23：行业 496 / 概念 500）。
+        """返回该 kind 的全量板块，再由路由统一分页。
 
         分页由路由层的 `page_fact` 统一做：用例再切一刀会让 `pagination.total`
         只统计切后的条数，调用方看不出还有多少（item 146）。
         """
         if kind not in KINDS:
             raise InvalidArgument(f"kind 必须是 {'/'.join(KINDS)}")
+        if sort not in {"share", "change", "zt"}:
+            raise InvalidArgument("sort 必须是 share/change/zt")
         async with self._repo() as repo:
             payload = await repo.sector_board_rows(kind=kind)
         boards = payload.get("boards") or []
@@ -56,10 +58,15 @@ class GetSectorBoard:
         if sort == "change":
             boards.sort(key=lambda row: _num(row.get("change_pct")), reverse=True)
         elif sort == "zt":
-            boards.sort(key=lambda row: (row.get("zt_count") or 0), reverse=True)
+            boards.sort(key=lambda row: (_num(row.get("zt_count")), _num(row.get("share"))), reverse=True)
+        else:
+            boards.sort(key=lambda row: _num(row.get("share")), reverse=True)
+        for rank, row in enumerate(boards, 1):
+            row["rank"] = rank
         trade_date = payload.get("trade_date")
         notes: list[str] = [] if boards else ["本地库没有该板块类型的成交额数据"]
         flow_missing = sum(1 for row in boards if row.get("flow_missing"))
+        snapshot_missing = sum(1 for row in boards if row.get("snapshot_missing"))
         if flow_missing:
             notes.append(
                 f"{flow_missing} 个板块在 {trade_date} 无资金流行："
@@ -72,6 +79,8 @@ class GetSectorBoard:
             "boards": boards,
             "flow_missing_count": flow_missing,
             "notes": notes,
+            "coverage": {"total": len(boards), "quoted": len(boards) - snapshot_missing, "missing": snapshot_missing}
+            if payload.get("coverage") is not None else None,
         }
         if not boards:
             # 两张表凑不出同一个交易日时不拼行，原样把仓库层的原因报成 gap
@@ -143,6 +152,8 @@ class GetSectorProfile:
         board = payload["board"]
         member_quotes = build_member_quote_rows(members)
         notes = [] if members else ["本地库没有该板块成分股"]
+        if board.get("snapshot_missing"):
+            notes.append("板块目录已收录，尚无每日行情快照")
         if board.get("flow_missing"):
             notes.append(
                 f"该板块在 {board.get('trade_date')} 无资金流行："

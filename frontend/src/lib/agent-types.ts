@@ -203,8 +203,8 @@ export interface WatchFact {
 
 /** 用户视角的自选条目：多一个归属 agent（写操作要打给这个 agent）。 */
 export interface MyWatchItem extends WatchItem {
-  agent_id: AgentId;
-  agent_name: string;
+  agent_id: AgentId | null;
+  agent_name: string | null;
 }
 
 export interface MyWatchFact {

@@ -425,6 +425,7 @@ export interface PositionItem {
 }
 
 export interface OrderItem {
+  name?: string | null;
   id: number;
   account_id: AccountId;
   code: string;
@@ -443,6 +444,7 @@ export interface OrderItem {
 }
 
 export interface TradeItem {
+  name?: string | null;
   id: number;
   order_id: number;
   code: string;
@@ -845,7 +847,7 @@ export interface SectorBoardRow {
   kind: string;
   trade_date: string;
   amount?: string | null;
-  share: number;
+  share: number | null;
   crowd?: number | null;
   change_pct?: string | null;
   up_count?: number | null;
@@ -862,6 +864,7 @@ export interface SectorBoardFact {
   trade_date: string | null;
   count: number;
   boards: SectorBoardRow[];
+  coverage?: { total: number; quoted: number; missing: number } | null;
   notes?: string[];
 }
 
@@ -902,7 +905,7 @@ export interface SectorProfileFact {
     board_code: string;
     board_name: string;
     kind: string;
-    trade_date: string;
+    trade_date: string | null;
     amount?: string | null;
     share?: string | null;
     change_pct?: string | null;

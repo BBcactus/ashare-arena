@@ -1,5 +1,11 @@
+import { Button } from "@/components/ui/button";
 import { PageHeader } from "@/components/layout/page-header";
-import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
+import {
+  Card,
+  CardContent,
+  CardTitle,
+  CardHeaderRow,
+} from "@/components/ui/card";
 import { ErrorState } from "@/components/market/data-state";
 import { Link } from "react-router-dom";
 import { useNavigate } from "react-router-dom";
@@ -47,9 +53,31 @@ export function MarketPage() {
   return (
     <div className="space-y-4">
       <PageHeader title="行情" />
+      <nav aria-label="行情详情导航" className="flex flex-wrap justify-end gap-2">
+        {[
+          ["指数", "/market/indexes"],
+          ["个股", "/market/stocks"],
+          ["竞价", "/market/auction"],
+          ["涨停天梯", "/market/limit-up"],
+          ["板块", "/market/sectors"],
+          ["龙虎榜", "/market/dragon-tiger"],
+          ["资讯", "/market/news"],
+        ].map(([label, to]) => (
+          <Button key={to} variant="outline" size="sm" asChild>
+            <Link to={to}>{label}</Link>
+          </Button>
+        ))}
+      </nav>
       <MarketIndexesOverviewCard />
       {fact ? <WeatherGrid cells={fact.weather} /> : null}
-      {emotion.isError ? <ErrorState message={emotion.error.message} onRetry={() => void emotion.refetch()} /> : <EmotionSummary fact={fact} gap={emotion.data?.gap ?? null} />}
+      {emotion.isError ? (
+        <ErrorState
+          message={emotion.error.message}
+          onRetry={() => void emotion.refetch()}
+        />
+      ) : (
+        <EmotionSummary fact={fact} gap={emotion.data?.gap ?? null} />
+      )}
 
       <div className="grid gap-4 lg:grid-cols-12">
         <div className="space-y-4 lg:col-span-8">
@@ -72,14 +100,20 @@ export function MarketPage() {
               </div>
             </CardHeaderRow>
             <CardContent scroll={false}>
-              {ladder.isError ? <ErrorState message={ladder.error.message} onRetry={() => void ladder.refetch()} /> : <LimitUpBoard
-                selected={null}
-                onSelect={(stock) => openStock(stock.code)}
-                data={ladder.data?.fact ?? null}
-                isLoading={ladder.isLoading}
-                maxStocks={10}
-                compact
-              />}
+              {ladder.isError ? (
+                <ErrorState
+                  message={ladder.error.message}
+                  onRetry={() => void ladder.refetch()}
+                />
+              ) : (
+                <LimitUpBoard
+                  selected={null}
+                  onSelect={(stock) => openStock(stock.code)}
+                  data={ladder.data?.fact ?? null}
+                  isLoading={ladder.isLoading}
+                  compact
+                />
+              )}
             </CardContent>
           </Card>
 
@@ -89,27 +123,29 @@ export function MarketPage() {
           </div>
 
           <div className="grid gap-4 sm:grid-cols-2">
-          <PoolMiniCard
-            title="炸板股"
-            data={brokenBoard.data}
-            isLoading={brokenBoard.isLoading}
-            error={brokenBoard.error}
-            onRetry={() => void brokenBoard.refetch()}
-            onSelect={openStock}
-            hint={(row) => (row.open_times ? `炸 ${row.open_times} 次` : null)}
-          />
-          <PoolMiniCard
-            title="跌停股"
-            data={limitDown.data}
-            isLoading={limitDown.isLoading}
-            error={limitDown.error}
-            onRetry={() => void limitDown.refetch()}
-            onSelect={openStock}
-            hint={(row) => {
-              const days = row.days ?? row.limit_days;
-              return days ? `连跌 ${days} 天` : null;
-            }}
-          />
+            <PoolMiniCard
+              title="炸板股"
+              data={brokenBoard.data}
+              isLoading={brokenBoard.isLoading}
+              error={brokenBoard.error}
+              onRetry={() => void brokenBoard.refetch()}
+              onSelect={openStock}
+              hint={(row) =>
+                row.open_times ? `炸 ${row.open_times} 次` : null
+              }
+            />
+            <PoolMiniCard
+              title="跌停股"
+              data={limitDown.data}
+              isLoading={limitDown.isLoading}
+              error={limitDown.error}
+              onRetry={() => void limitDown.refetch()}
+              onSelect={openStock}
+              hint={(row) => {
+                const days = row.days ?? row.limit_days;
+                return days ? `连跌 ${days} 天` : null;
+              }}
+            />
           </div>
         </div>
 

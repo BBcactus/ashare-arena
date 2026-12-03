@@ -136,6 +136,8 @@ def _positive_int(raw: Any) -> int | None:
 
 
 def daily_wake_limit(budget: dict[str, Any]) -> int:
+    if type(budget.get("max_wakes_per_day")) is int and budget["max_wakes_per_day"] == 0:
+        return 0
     return _positive_int(budget.get("max_wakes_per_day")) or DEFAULT_MAX_WAKES_PER_DAY
 
 
@@ -452,7 +454,8 @@ class PublishEvent:
 
     async def _wake_limit_reached(self, policy: WakePolicyRecord, now: datetime) -> bool:
         used = await self.store.count_wakes_since(policy.agent_id, day_start(now))
-        return used >= daily_wake_limit(policy.budget)
+        limit = daily_wake_limit(policy.budget)
+        return limit > 0 and used >= limit
 
     async def recent_targets(
         self,

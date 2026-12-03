@@ -1,3 +1,4 @@
+import { accountDisplayName } from "@/lib/account-name";
 import type { AgentId } from "@/lib/identity-ids";
 import { EmptyState } from "@/components/market/data-state";
 /**
@@ -7,24 +8,21 @@ import { EmptyState } from "@/components/market/data-state";
  * 「最近发生」与「动态」共用同一条合流（run 一行一轮 + 日记混入），
  * 只是这里只取前 5 条，点「查看全部」再进动态 tab。
  */
-import {
-  AlertTriangle,
-  ChevronRight,
-  Wallet,
-} from "lucide-react";
+import { AlertTriangle, ChevronRight, Wallet } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
+import {
+  Card,
+  CardContent,
+  CardTitle,
+  CardHeaderRow,
+} from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { AgentBindingList } from "@/lib/account-types";
 import { formatAccountPlaybook } from "@/components/portfolio/account-playbook";
-import {
-  outputCounts,
-  outputSummary,
-  runTitle,
-} from "@/lib/agent-dynamic";
+import { outputCounts, outputSummary, runTitle } from "@/lib/agent-dynamic";
 import { useAgentDynamicStream } from "@/lib/agent-dynamic-queries";
 import { useCalendar } from "@/lib/calendar-queries";
 import {
@@ -52,14 +50,14 @@ export function AgentOverview({
   agent,
   bindings,
   bindingsLoading,
-  onOpenSettings,
+  onBindAccounts,
   onOpenDynamic,
   onOpenCalendar,
 }: {
   agent: MyAgentDetail;
   bindings: AgentBindingList | undefined;
   bindingsLoading: boolean;
-  onOpenSettings: () => void;
+  onBindAccounts: () => void;
   onOpenDynamic: () => void;
   onOpenCalendar: () => void;
 }) {
@@ -69,10 +67,10 @@ export function AgentOverview({
       <AccountsCard
         bindings={bindings}
         loading={bindingsLoading}
-        onOpenSettings={onOpenSettings}
+        onOpenSettings={onBindAccounts}
       />
       <RecentCard agentId={agent.agent_id} onOpenAll={onOpenDynamic} />
-      <ConnectCard agent={agent} onOpenSettings={onOpenSettings} />
+      <ConnectCard agent={agent} />
     </div>
   );
 }
@@ -208,7 +206,7 @@ function AccountsCard({
           className="h-7 gap-1 px-2 text-[11px]"
           onClick={onOpenSettings}
         >
-          设置
+          绑定账户
           <ChevronRight className="size-3.5" />
         </Button>
       </CardHeaderRow>
@@ -222,39 +220,41 @@ function AccountsCard({
         ) : (
           <div className="space-y-1">
             {accounts.map((row) => {
-                const playbook = formatAccountPlaybook(
-                  row.playbook_key,
-                  row.playbook_source,
-                  playbooksQuery.data?.fact?.items ?? [],
-                );
-                const playbookText = `${playbook.name}${playbook.sourceLabel ? `（${playbook.sourceLabel}）` : ""}`;
-                return (
-              <Link
-                key={row.account_id}
-                to={`/me/accounts/${row.account_id}`}
-                className="flex items-center gap-2 rounded-md text-xs hover:underline"
-              >
-                <Wallet className="size-3.5 shrink-0 text-muted-foreground" />
-                <span className="min-w-0 flex-1 truncate">{row.name}</span>
-                {row.is_default ? (
-                  <Badge
-                    variant="secondary"
-                    className="text-[10px] font-normal"
-                  >
-                    默认
-                  </Badge>
-                ) : null}
-                <span
-                  className="max-w-32 truncate text-[10px] text-muted-foreground"
-                  title={playbook.hint ?? playbookText}
+              const playbook = formatAccountPlaybook(
+                row.playbook_key,
+                row.playbook_source,
+                playbooksQuery.data?.fact?.items ?? [],
+              );
+              const playbookText = `${playbook.name}${playbook.sourceLabel ? `（${playbook.sourceLabel}）` : ""}`;
+              return (
+                <Link
+                  key={row.account_id}
+                  to={`/me/accounts/${row.account_id}`}
+                  className="flex items-center gap-2 rounded-md text-xs hover:underline"
                 >
-                  {playbookText}
-                </span>
-                <span className="shrink-0 tabular-nums text-muted-foreground">
-                  ¥{formatAmount(row.equity ?? row.cash)}
-                </span>
-              </Link>
-                );
+                  <Wallet className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span className="min-w-0 flex-1 truncate">
+                    {accountDisplayName(row)}
+                  </span>
+                  {row.is_default ? (
+                    <Badge
+                      variant="secondary"
+                      className="text-[10px] font-normal"
+                    >
+                      默认
+                    </Badge>
+                  ) : null}
+                  <span
+                    className="max-w-32 truncate text-[10px] text-muted-foreground"
+                    title={playbook.hint ?? playbookText}
+                  >
+                    {playbookText}
+                  </span>
+                  <span className="shrink-0 tabular-nums text-muted-foreground">
+                    ¥{formatAmount(row.equity ?? row.cash)}
+                  </span>
+                </Link>
+              );
             })}
           </div>
         )}
@@ -274,8 +274,10 @@ function RecentCard({
   agentId: AgentId;
   onOpenAll: () => void;
 }) {
-  const { rows, isLoading, actionsError, notesError } =
-    useAgentDynamicStream(agentId, RECENT_FETCH_SIZE);
+  const { rows, isLoading, actionsError, notesError } = useAgentDynamicStream(
+    agentId,
+    RECENT_FETCH_SIZE,
+  );
   const recent = rows.slice(0, RECENT_ROWS);
 
   return (
@@ -342,43 +344,25 @@ function RecentCard({
   );
 }
 
-function ConnectCard({
-  agent,
-  onOpenSettings,
-}: {
-  agent: MyAgentDetail;
-  onOpenSettings: () => void;
-}) {
+function ConnectCard({ agent }: { agent: MyAgentDetail }) {
   const missing = agent.missing_capabilities?.length ?? 0;
 
   return (
     <Card>
       <CardHeaderRow>
         <CardTitle className="text-sm">接入</CardTitle>
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="h-7 gap-1 px-2 text-[11px]"
-          onClick={onOpenSettings}
-        >
-          设置
-          <ChevronRight className="size-3.5" />
-        </Button>
       </CardHeaderRow>
       <CardContent className="space-y-2 text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
           <span
             className={cn(
               "size-1.5 rounded-full",
-              agent.online ? "bg-emerald-500" : "bg-muted-foreground/40"
+              agent.online ? "bg-emerald-500" : "bg-muted-foreground/40",
             )}
           />
           <span>{agent.online ? "listener 在线" : "listener 离线"}</span>
           <span className="text-muted-foreground">
-            {agent.listener_version
-              ? `v${agent.listener_version}`
-              : "未安装"}
+            {agent.listener_version ? `v${agent.listener_version}` : "未安装"}
           </span>
           <Badge variant="outline" className="text-[10px] font-normal">
             {labelOf(AGENT_STATUS_LABEL, agent.status)}

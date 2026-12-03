@@ -1,3 +1,4 @@
+import { Link } from "react-router-dom";
 /**
  * agent 消息里的结构化块（`meta.blocks` / turn 事件流 `block`）与新事件卡
  * （thinking / tool_call+tool_result / usage / 未知 kind）。
@@ -65,7 +66,6 @@ function fmtQty(value: unknown): string {
   return num === null ? "—" : String(Math.round(num));
 }
 
-
 /**
  * 思考块：**默认折叠**成一行（流式中「思考中…」，结束后「思考（N 字）」），
  * 点开看全文。展开是用户主动动作——自动展开会让正文在流式中被反复顶下去。
@@ -122,9 +122,12 @@ const TOOL_STATUS_LABEL: Record<TurnToolCard["status"], string> = {
   error: "失败",
 };
 
-function cardBlocks(blocks: MessageBlock[]): Array<TradeBlockData | QuoteBlockData> {
+function cardBlocks(
+  blocks: MessageBlock[],
+): Array<TradeBlockData | QuoteBlockData> {
   return blocks.filter(
-    (block): block is TradeBlockData | QuoteBlockData => block.type !== "thinking"
+    (block): block is TradeBlockData | QuoteBlockData =>
+      block.type !== "thinking",
   );
 }
 
@@ -145,7 +148,10 @@ export function ToolCallCard({ card }: { card: TurnToolCard }) {
   const blocks = cardBlocks(card.blocks);
 
   return (
-    <Card className="gap-0 border-l-2 py-0 shadow-none" data-block="tool">
+    <Card
+      className="min-w-0 w-full max-w-full gap-0 border-l-2 py-0 shadow-none [overflow-wrap:anywhere]"
+      data-block="tool"
+    >
       <CardContent className="space-y-1 text-xs">
         <Button
           type="button"
@@ -161,9 +167,13 @@ export function ToolCallCard({ card }: { card: TurnToolCard }) {
             <ChevronRight className="size-3 shrink-0" />
           )}
           <Wrench className="size-3 shrink-0" />
-          <span className="max-w-[40%] shrink-0 truncate font-medium">{title}</span>
+          <span className="max-w-[40%] shrink-0 truncate font-medium">
+            {title}
+          </span>
           {summary ? (
-            <span className="min-w-0 truncate text-muted-foreground">{summary}</span>
+            <span className="min-w-0 truncate text-muted-foreground">
+              {summary}
+            </span>
           ) : null}
           <span
             className={cn(
@@ -174,7 +184,7 @@ export function ToolCallCard({ card }: { card: TurnToolCard }) {
                   ? "text-destructive"
                   : running
                     ? "text-emerald-600"
-                    : "text-muted-foreground"
+                    : "text-muted-foreground",
             )}
           >
             {unreported ? "未回传" : TOOL_STATUS_LABEL[card.status]}
@@ -203,7 +213,9 @@ export function ToolCallCard({ card }: { card: TurnToolCard }) {
               <div>
                 <p className="text-[10px] text-muted-foreground">
                   结果{card.truncated ? "（已截断）" : ""}
-                  {card.bytes != null ? ` · ${formatTokenCount(card.bytes)} 字节` : ""}
+                  {card.bytes != null
+                    ? ` · ${formatTokenCount(card.bytes)} 字节`
+                    : ""}
                 </p>
                 <pre className="max-h-64 max-w-full overflow-auto rounded-md bg-muted/60 p-2 text-[11px] whitespace-pre-wrap break-all">
                   {card.content}
@@ -232,7 +244,10 @@ export function ToolCallGroup({ tools }: { tools: TurnToolCard[] }) {
   const group = summarizeToolCalls(tools);
 
   return (
-    <Card className="gap-0 border-l-2 py-0 shadow-none" data-block="tool-group">
+    <Card
+      className="min-w-0 w-full max-w-full gap-0 border-l-2 py-0 shadow-none [overflow-wrap:anywhere]"
+      data-block="tool-group"
+    >
       <CardContent className="space-y-1 text-xs">
         <Button
           type="button"
@@ -261,7 +276,7 @@ export function ToolCallGroup({ tools }: { tools: TurnToolCard[] }) {
                 ? "text-emerald-600"
                 : group.status === "error"
                   ? "text-destructive"
-                  : "text-muted-foreground"
+                  : "text-muted-foreground",
             )}
           >
             {group.runningTool
@@ -310,7 +325,7 @@ export function UsageLine({ usage }: { usage: TurnUsage | null }) {
   }
   if (usage.quotaSize != null) {
     parts.push(
-      `上下文 ${formatTokenCount(usage.quotaUsed)} / ${formatTokenCount(usage.quotaSize)}`
+      `上下文 ${formatTokenCount(usage.quotaUsed)} / ${formatTokenCount(usage.quotaSize)}`,
     );
   }
   if (usage.costUsd != null) parts.push(`$${usage.costUsd.toFixed(4)}`);
@@ -406,30 +421,34 @@ export function TradeBlock({ block }: { block: TradeBlockData }) {
   const avgPrice = toNumber(block.avg_fill_price);
 
   return (
-    <Card className="gap-0 border-l-2 py-0 shadow-none" data-block="trade">
+    <Card
+      className="min-w-0 w-full max-w-full gap-0 border-l-2 py-0 shadow-none [overflow-wrap:anywhere]"
+      data-block="trade"
+    >
       <CardContent className="space-y-1.5 text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className={cn("font-semibold", sideTone)}>{sideLabel}</span>
-          <span className="font-medium">{block.code}</span>
-          {block.name ? (
-            <span className="text-muted-foreground">{block.name}</span>
-          ) : null}
+          <Link
+            to={`/market/stock/${block.code}`}
+            className="font-medium hover:underline"
+          >
+            {block.code} {block.name}
+          </Link>
+
           <Badge variant="secondary" className="ml-auto h-5 px-1.5 text-[10px]">
             {statusLabel}
           </Badge>
         </div>
-        <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-muted-foreground sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-muted-foreground">
           <span>
-            委托价 <span className="text-foreground">{fmtPrice(block.price)}</span>
+            委托价{" "}
+            <span className="text-foreground">{fmtPrice(block.price)}</span>
           </span>
           <span>
             数量 <span className="text-foreground">{fmtQty(qty)}</span>
           </span>
           <span>
-            成交{" "}
-            <span className="text-foreground">
-              {fmtQty(filledQty)}
-            </span>
+            成交 <span className="text-foreground">{fmtQty(filledQty)}</span>
           </span>
           <span>
             均价 <span className="text-foreground">{fmtPrice(avgPrice)}</span>
@@ -437,7 +456,11 @@ export function TradeBlock({ block }: { block: TradeBlockData }) {
         </div>
         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-muted-foreground">
           {block.order_id ? <span>#{block.order_id}</span> : null}
-          {block.reason ? <span className="truncate">· {block.reason}</span> : null}
+          {block.reason ? (
+            <span className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">
+              · {block.reason}
+            </span>
+          ) : null}
           {block.as_of ? (
             <span className="ml-auto">{formatBeijingTime(block.as_of)}</span>
           ) : null}
@@ -450,17 +473,23 @@ export function TradeBlock({ block }: { block: TradeBlockData }) {
 /** 行情卡：agent 一次 `quote_get` 的结果（双时间戳口径，展示 as_of）。 */
 export function QuoteBlock({ block }: { block: QuoteBlockData }) {
   return (
-    <Card className="gap-0 border-l-2 py-0 shadow-none" data-block="quote">
+    <Card
+      className="min-w-0 w-full max-w-full gap-0 border-l-2 py-0 shadow-none [overflow-wrap:anywhere]"
+      data-block="quote"
+    >
       <CardContent className="space-y-1.5 text-xs">
         <div className="flex flex-wrap items-baseline gap-1.5">
-          <span className="font-medium">{block.code}</span>
-          {block.name ? (
-            <span className="text-muted-foreground">{block.name}</span>
-          ) : null}
+          <Link
+            to={`/market/stock/${block.code}`}
+            className="font-medium hover:underline"
+          >
+            {block.code} {block.name}
+          </Link>
+
           <span
             className={cn(
               "ml-auto text-base font-semibold",
-              changeClass(block.change_pct)
+              changeClass(block.change_pct),
             )}
           >
             {fmtPrice(block.price)}
@@ -469,14 +498,16 @@ export function QuoteBlock({ block }: { block: QuoteBlockData }) {
             {formatRatioPct(block.change_pct)}
           </span>
         </div>
-        <div className="grid grid-cols-3 gap-x-3 text-[10px] text-muted-foreground">
+        <div className="grid grid-cols-1 gap-x-3 text-[10px] text-muted-foreground">
           <span>昨收 {fmtPrice(block.prev_close)}</span>
           {block.limit_up == null || block.limit_down == null ? (
             <span className="col-span-2">无涨跌幅</span>
           ) : (
             <>
               <span className="text-up">涨停 {fmtPrice(block.limit_up)}</span>
-              <span className="text-down">跌停 {fmtPrice(block.limit_down)}</span>
+              <span className="text-down">
+                跌停 {fmtPrice(block.limit_down)}
+              </span>
             </>
           )}
         </div>
@@ -500,7 +531,8 @@ export function splitBlocks(blocks: MessageBlock[]): {
 } {
   const thought = blocks.find((block) => block.type === "thinking");
   const cards = blocks.filter(
-    (block): block is TradeBlockData | QuoteBlockData => block.type !== "thinking"
+    (block): block is TradeBlockData | QuoteBlockData =>
+      block.type !== "thinking",
   );
   return {
     thinking: thought && thought.type === "thinking" ? thought.text : "",
@@ -516,13 +548,19 @@ export function BlockCards({
 }) {
   if (blocks.length === 0) return null;
   return (
-    <div className="flex flex-col gap-1.5">
+    <div className="flex min-w-0 max-w-full flex-col gap-1.5">
       {blocks.map((block, index) =>
         block.type === "trade" ? (
-          <TradeBlock key={block.tool_use_id ?? `trade-${index}`} block={block} />
+          <TradeBlock
+            key={block.tool_use_id ?? `trade-${index}`}
+            block={block}
+          />
         ) : (
-          <QuoteBlock key={block.tool_use_id ?? `quote-${index}`} block={block} />
-        )
+          <QuoteBlock
+            key={block.tool_use_id ?? `quote-${index}`}
+            block={block}
+          />
+        ),
       )}
     </div>
   );
@@ -539,8 +577,10 @@ export function MessageBlocks({
   const { thinking, cards } = splitBlocks(blocks);
   if (!thinking && cards.length === 0) return null;
   return (
-    <div className="flex flex-col gap-1.5">
-      {thinking ? <ThinkingBlock text={thinking} streaming={streaming} /> : null}
+    <div className="flex min-w-0 max-w-full flex-col gap-1.5">
+      {thinking ? (
+        <ThinkingBlock text={thinking} streaming={streaming} />
+      ) : null}
       <BlockCards blocks={cards} />
     </div>
   );

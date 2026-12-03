@@ -1,6 +1,6 @@
 import { PageHeader } from "@/components/layout/page-header";
 import { ErrorState, EmptyState } from "@/components/market/data-state";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { PoolRows, SectorRankList, SortSwitch } from "@/components/market/sector-rank-list";
@@ -37,11 +37,25 @@ export function SectorsPage() {
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
   const kind = params.get("kind") === "concept" ? "concept" : "industry";
-  const sort = params.get("sort") ?? "share";
+  const sort = ["share", "change", "zt"].includes(params.get("sort") ?? "") ? params.get("sort")! : "share";
   const page = Number(params.get("page") ?? "1") || 1;
   const board = params.get("board");
-  const [keyword, setKeyword] = useState(params.get("q") ?? "");
+  const keyword = params.get("q") ?? "";
   const [draft, setDraft] = useState(keyword);
+  useEffect(() => setDraft(keyword), [keyword]);
+  useEffect(() => {
+    if (draft.trim() === keyword) return;
+    const timer = window.setTimeout(() => {
+      setParams((current) => {
+        const next = new URLSearchParams(current);
+        if (draft.trim()) next.set("q", draft.trim()); else next.delete("q");
+        next.delete("page");
+        next.delete("board");
+        return next;
+      }, { replace: true });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [draft, keyword, setParams]);
 
   const patch = (next: Record<string, string | null>, replace = true) => {
     const merged = new URLSearchParams(params);
@@ -80,8 +94,7 @@ export function SectorsPage() {
 
   const submitKeyword = () => {
     const next = draft.trim();
-    setKeyword(next);
-    patch({ q: next || null, page: null });
+    patch({ q: next || null, page: null, board: null });
   };
 
   return (
@@ -97,13 +110,14 @@ export function SectorsPage() {
         <SearchInput
           className="ml-auto w-[260px]"
           value={draft}
+          aria-label="搜索板块"
           onChange={(event) => setDraft(event.target.value)}
+          onClear={() => setDraft("")}
           onKeyDown={(event) => {
-            if (event.key === "Enter") submitKeyword();
+            if (event.key === "Enter" && !event.nativeEvent.isComposing) submitKeyword();
           }}
           placeholder="板块名称 / 代码 / 拼音"
         />
-        <SortSwitch value={sort} onChange={(next) => patch({ sort: next, page: null })} />
       </div>
 
       <SectorFlowSource fact={flowFact} asOf={flowQuery.asOf} className="px-0.5" />
@@ -145,9 +159,13 @@ export function SectorsPage() {
             <CardTitle className="flex items-center justify-between text-sm">
               <span>板块榜</span>
               <span className="text-[10px] font-normal text-muted-foreground">
-                {fact?.trade_date ?? "—"} · 共 {fact?.count ?? 0} 个
+                {fact?.trade_date ?? "—"} · 共 {fact?.pagination?.total ?? fact?.count ?? 0} 个
               </span>
             </CardTitle>
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+              <SortSwitch value={sort} onChange={(next) => patch({ sort: next, page: null })} />
+              {fact?.coverage?.missing ? <span className="text-[10px] text-muted-foreground">{fact.coverage.quoted} 个有当日快照 · {fact.coverage.missing} 个待补齐</span> : null}
+            </div>
           </CardHeader>
           <CardContent className="min-w-0">
             {boardQuery.isError ? <ErrorState message={boardQuery.error.message} onRetry={() => void boardQuery.refetch()} /> : <SectorRankList

@@ -1425,7 +1425,7 @@ async def sector_members_get(
     "days 默认 5、上限 20。"
     "返回：fact.code/name/dates[]/slots[]（trade_date/slot/ts/price/seal_amount/seal_ratio/break_count/"
     "board_count/first_limit_time/late）+ fact.daily[]（每日最后一个时点汇总）+ fact.latest_ts。"
-    "seal_ratio 是 ratio（0.052=5.2%，封单额/流通市值）；slot 只有 10:00/11:00/14:30/15:00 四个。"
+    "seal_ratio 是 ratio（0.052=5.2%，封单额/流通市值）；slot 只有 10:00/11:00/13:30/14:30/15:00 五个。"
     "失败：gap 表示该票在这些交易日没有封单快照——只有当日进过涨停池才有记录，**不是封单为 0**。"
 )
 async def seal_snapshot_get(

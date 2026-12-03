@@ -162,3 +162,11 @@ async def test_daily_loss_gate_applies_to_held_too() -> None:
     assert excinfo.value.code == CODE_DAILY_LOSS
     assert len(repo.breakers) == 1  # 触及即熔断
     assert not repo.orders
+
+@pytest.mark.asyncio
+async def test_zero_held_quota_allows_multiple_orders() -> None:
+    repo, _ = _setup()
+    now = _at(10, 0)
+    for _ in range(3):
+        await place_order(repo, _market(now), _settings(), _held(quota=0), now=now)
+    assert len(repo.orders) == 3

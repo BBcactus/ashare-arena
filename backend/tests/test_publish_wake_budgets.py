@@ -287,3 +287,11 @@ async def test_wake_cooldown_never_blocks_p0():
     )
 
     assert receipt.woken_agents == [AGENT_ID]
+
+
+@pytest.mark.asyncio
+async def test_zero_wake_and_token_limits_are_unlimited() -> None:
+    store = FakeStore({"max_wakes_per_day": 0, "max_tokens_per_day": 0}, wakes_today=100_000, tokens_used=10**10)
+    receipt = await _publish(store, event_type=P1_TYPE, now=_at(10))
+    assert receipt.woken_agents == [AGENT_ID]
+    assert receipt.skipped_reasons == {}

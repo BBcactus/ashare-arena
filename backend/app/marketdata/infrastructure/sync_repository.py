@@ -2111,7 +2111,7 @@ class SqlSyncRepository:
     async def seal_series(self, code: str, *, trade_date=None, days: int = 5) -> dict:
         """单票封单时序：最近 N 个**有记录**的交易日 × 各时点（打板细节）。
 
-        只有 10:00/11:00/14:30/15:00 四个时点采过、且当日进过涨停池的票才有行；
+        只有 10:00/11:00/13:30/14:30/15:00 五个时点采过、且当日进过涨停池的票才有行；
         没记录就是没打过板，返回空列表让调用方报 gap，**不补 0 也不猜**。
         """
         dates_stmt = select(SealSnapshot.trade_date).where(SealSnapshot.code == code)
@@ -2246,12 +2246,14 @@ class SqlSyncRepository:
                 continue
             history.setdefault(row.board_code, []).append(float(row.share))
         latest_boards = [row for row in rows if row.trade_date == day]
+        catalog = (await self._session.execute(select(SectorMeta).where(SectorMeta.kind == kind))).scalars().all()
+        codes = {row.board_code for row in latest_boards} | {row.board_code for row in catalog}
         flow_rows = (
             (
                 await self._session.execute(
                     select(SectorFlowDaily)
                     .where(SectorFlowDaily.trade_date == day)
-                    .where(SectorFlowDaily.board_code.in_([r.board_code for r in latest_boards]))
+                    .where(SectorFlowDaily.board_code.in_(codes))
                 )
             )
             .scalars()
@@ -2285,11 +2287,39 @@ class SqlSyncRepository:
                 }
             )
         boards.sort(key=lambda item: item["share"], reverse=True)
+        present = {row["board_code"] for row in boards}
+        for meta in catalog:
+            if meta.board_code in present:
+                continue
+            flow = flows.get(meta.board_code)
+            boards.append({
+                "board_code": meta.board_code, "board_name": meta.board_name,
+                "kind": kind, "trade_date": day, "share": None, "amount": None,
+                "crowd": None, "change_pct": flow.change_pct if flow else None,
+                "main_net": flow.main_net if flow else None, "flow_missing": flow is None,
+                "zt_count": None, "snapshot_missing": True,
+            })
+        limits = await self.sector_limit_up_counts(list(codes), day)
+        for item in boards:
+            if item["zt_count"] is None:
+                item["zt_count"] = limits.get(item["board_code"])
         total = len(boards)
         for index, item in enumerate(boards):
             item["rank"] = index + 1
             item["rank_pct"] = round(1 - index / (total - 1), 4) if total > 1 else 1.0
-        return {"kind": kind, "trade_date": day.isoformat(), "boards": boards}
+        return {"kind": kind, "trade_date": day.isoformat(), "boards": boards,
+                "coverage": {"total": len(boards), "quoted": len(present), "missing": len(boards) - len(present)}}
+
+    async def sector_limit_up_counts(self, codes: list[str], day: date) -> dict[str, int]:
+        """同日涨停池与本地成分关系相交；无涨停池数据时保留缺失。"""
+        if not codes or not await self._session.scalar(select(exists().where(ZtPool.trade_date == day))):
+            return {}
+        rows = await self._session.execute(
+            select(SectorMember.board_code, func.count(ZtPool.code))
+            .outerjoin(ZtPool, and_(ZtPool.code == SectorMember.code, ZtPool.trade_date == day))
+            .where(SectorMember.board_code.in_(codes)).group_by(SectorMember.board_code)
+        )
+        return {code: count for code, count in rows.all()}
 
     async def sector_pool_rows(self, *, kind: str = "industry", limit: int = 10) -> dict:
         """资金池：该 kind 的板块在最新资金流日的主力净流入/净流出前 N。"""
@@ -2366,7 +2396,14 @@ class SqlSyncRepository:
             )
         ).scalar_one_or_none()
         if latest is None:
-            return None
+            meta = (await self._session.execute(select(SectorMeta).where(SectorMeta.board_code == board_code))).scalar_one_or_none()
+            if meta is None:
+                return None
+            return {
+                "board": {"board_code": board_code, "board_name": meta.board_name,
+                          "kind": meta.kind, "trade_date": None, "snapshot_missing": True},
+                "history": [], "flow": [], "share_window": {"avg": None, "last": None},
+            }
         flow = (
             (
                 await self._session.execute(
@@ -2412,7 +2449,7 @@ class SqlSyncRepository:
                 "main_net": latest_flow.main_net if latest_flow else None,
                 "flow_trade_date": latest_flow.trade_date.isoformat() if latest_flow else None,
                 "flow_missing": latest_flow is None,
-                "zt_count": latest.zt_count,
+                "zt_count": latest.zt_count if latest.zt_count is not None else (await self.sector_limit_up_counts([board_code], latest.trade_date)).get(board_code),
             },
             "history": [
                 {
@@ -3270,14 +3307,14 @@ class SqlSyncRepository:
         return list(latest.values())
 
     async def overseas_bars(
-        self, secids: Sequence[str], *, count: int = 1
+        self, secids: Sequence[str], *, count: int | None = 1
     ) -> dict[str, list[dict]]:
         """每个 secid 最近 `count+1` 根日线，按 secid 分组、日期升序。
 
         多取一根是给用例算 `pct_chg` 用的：库里的 `change_pct` 历史行是百分数、
         实时行是比例（见 `latest_overseas` 的注释），所以涨跌幅一律用收盘价现算。
         """
-        if not secids or count < 1:
+        if not secids or (count is not None and count < 1):
             return {}
         sql = text(
             """
@@ -3290,13 +3327,13 @@ class SqlSyncRepository:
                   from overseas_kline
                  where secid = any(:secids)
               ) t
-             where rn <= :limit
+             where rn <= coalesce(:limit, rn)
              order by secid, us_date asc
             """
         )
         rows = (
             await self._session.execute(
-                sql, {"secids": list(secids), "limit": count + 1}
+                sql, {"secids": list(secids), "limit": None if count is None else count + 1}
             )
         ).mappings().all()
         grouped: dict[str, list[dict]] = {}

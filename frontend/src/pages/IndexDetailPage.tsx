@@ -8,20 +8,37 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Skeleton } from "@/components/ui/skeleton";
-import { changeClass, formatAmount, formatPrice, formatRatioPct, toNumber } from "@/lib/format";
+import {
+  changeClass,
+  formatAmount,
+  formatPrice,
+  formatRatioPct,
+  toNumber,
+} from "@/lib/format";
 import { DATA_SOURCE_LABEL, labelOf } from "@/lib/labels";
 import { INDEX_ITEMS, useIndexHistory, useIndexSnapshot } from "@/lib/queries";
 import type { IndexKey } from "@/lib/queries";
 import { formatBeijingDate, formatBeijingTime } from "@/lib/time";
 
 /** 指数量化区间：区间涨跌幅、最高/最低、成交额合计。 */
-function summarize(bars: Array<{ trade_date: string; close: string; high: string; low: string; amount?: string | null }>) {
+function summarize(
+  bars: Array<{
+    trade_date: string;
+    close: string;
+    high: string;
+    low: string;
+    amount?: string | null;
+  }>,
+) {
   if (bars.length === 0) return null;
   const first = toNumber(bars[0].close);
   const last = toNumber(bars[bars.length - 1].close);
   const highs = bars.map((bar) => toNumber(bar.high) ?? 0);
   const lows = bars.map((bar) => toNumber(bar.low) ?? Number.POSITIVE_INFINITY);
-  const amount = bars.reduce((sum, bar) => sum + (toNumber(bar.amount) ?? 0), 0);
+  const amount = bars.reduce(
+    (sum, bar) => sum + (toNumber(bar.amount) ?? 0),
+    0,
+  );
   return {
     start: bars[0].trade_date,
     end: bars[bars.length - 1].trade_date,
@@ -36,7 +53,7 @@ function summarize(bars: Array<{ trade_date: string; close: string; high: string
 export function IndexDetailPage() {
   const { key = "" } = useParams();
   const meta = INDEX_ITEMS.find((item) => item.key === key);
-  const history = useIndexHistory((meta?.key ?? "sh") as IndexKey, 250);
+  const history = useIndexHistory((meta?.key ?? "sh") as IndexKey, 250, true);
   const snapshot = useIndexSnapshot();
   if (history.isError)
     return (
@@ -61,10 +78,13 @@ export function IndexDetailPage() {
   const bars = history.data?.fact?.bars ?? [];
   const quote = snapshot.data?.fact?.indexes.find((item) => item.key === key);
   const stats = summarize(bars);
-  const latest = quote?.price ?? (bars.length ? toNumber(bars[bars.length - 1].close) : null);
-  const pct = quote?.change_pct !== null && quote?.change_pct !== undefined
-    ? quote.change_pct
-    : stats?.pct ?? null;
+  const latest =
+    quote?.price ??
+    (bars.length ? toNumber(bars[bars.length - 1].close) : null);
+  const pct =
+    quote?.change_pct !== null && quote?.change_pct !== undefined
+      ? quote.change_pct
+      : (stats?.pct ?? null);
 
   if (!meta) {
     return (
@@ -88,7 +108,6 @@ export function IndexDetailPage() {
     <div className="space-y-4">
       <PageHeader title="指数详情" back={{ to: "/market" }} />
       <div className="flex flex-wrap items-center gap-2">
-
         <SegmentedControl
           options={INDEX_ITEMS.map((item) => ({
             value: item.key,
@@ -104,7 +123,9 @@ export function IndexDetailPage() {
         <CardHeader>
           <CardTitle className="flex flex-wrap items-baseline gap-3 text-base">
             <span>{meta.label}</span>
-            <span className="text-xs font-normal text-muted-foreground">{meta.key.toUpperCase()}</span>
+            <span className="text-xs font-normal text-muted-foreground">
+              {meta.key.toUpperCase()}
+            </span>
             <span className={"text-2xl tabular-nums " + changeClass(pct)}>
               {formatPrice(latest)}
             </span>
@@ -125,7 +146,9 @@ export function IndexDetailPage() {
             <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 sm:grid-cols-5">
               <div>
                 <p className="text-[10px] text-muted-foreground">区间</p>
-                <p className="text-xs tabular-nums">{stats.start} → {stats.end}</p>
+                <p className="text-xs tabular-nums">
+                  {stats.start} → {stats.end}
+                </p>
               </div>
               <div>
                 <p className="text-[10px] text-muted-foreground">区间涨跌</p>
@@ -135,7 +158,9 @@ export function IndexDetailPage() {
               </div>
               <div>
                 <p className="text-[10px] text-muted-foreground">区间最高</p>
-                <p className="text-xs tabular-nums">{formatPrice(stats.high)}</p>
+                <p className="text-xs tabular-nums">
+                  {formatPrice(stats.high)}
+                </p>
               </div>
               <div>
                 <p className="text-[10px] text-muted-foreground">区间最低</p>
@@ -143,14 +168,16 @@ export function IndexDetailPage() {
               </div>
               <div>
                 <p className="text-[10px] text-muted-foreground">成交额合计</p>
-                <p className="text-xs tabular-nums">{formatAmount(stats.amount)}</p>
+                <p className="text-xs tabular-nums">
+                  {formatAmount(stats.amount)}
+                </p>
               </div>
             </div>
           ) : null}
           {history.isPending ? (
             <Skeleton className="h-[360px] w-full" />
           ) : bars.length > 0 ? (
-            <KlineChart bars={bars} />
+            <KlineChart key={key} bars={bars} fullHistory />
           ) : (
             <EmptyState message={history.data?.gap ?? "暂无该指数日线"} />
           )}

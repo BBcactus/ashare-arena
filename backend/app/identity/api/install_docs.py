@@ -409,7 +409,7 @@ def _step_init(base: str, engine: str) -> str:
         "`{base}/mcp/account` 里调 `account_rules_update`；比赛账户按赛制，不能改。\n\n"
         "平台唤醒下单还有两道额度：只在连续竞价 `09:30–11:30` / `13:00–14:57` 可下单"
         "（集合竞价与非交易时段直接拒），且每日 held 成功受理笔数受 "
-        "`max_held_orders_per_day` 限制（默认 10，范围 1..50，撤单不计）。三闸顺序是 "
+        "`max_held_orders_per_day` 限制（默认 10，范围 0..50，0 表示不限，撤单不计）。三闸顺序是 "
         "`kill_switch` → `autoexec_enabled` → `access` → `auto_level`，任一不过直接拒单，"
         "不会先入队再拦。\n\n"
         "**能力边界（别写成已有）**：\n\n"

@@ -22,7 +22,7 @@ router = APIRouter(
 )
 
 PeriodQuery = Annotated[str, Query(pattern="^(1d|1w|1m)$")]
-CountQuery = Annotated[int, Query(ge=1, le=2000)]
+CountQuery = Annotated[int, Query(ge=1, le=20000)]
 AdjustQuery = Annotated[str, Query(pattern="^(qfq|hfq|none)$")]
 #: 交易日参数：同时收 `trade_date`（规范名）与 `date`（历史别名），见 shared/kernel/query.py。
 DateQuery = TradeDateParam
@@ -102,9 +102,11 @@ async def get_kline(
     period: PeriodQuery = "1d",
     count: CountQuery = 100,
     adjust: AdjustQuery = "qfq",
+    full_history: bool = False,
 ):
     result = await _container(request).get_kline.execute(
-        code, period=period, count=count, adjust=adjust
+        code, period=period, count=count, adjust=adjust,
+        **({"full_history": True} if full_history else {}),
     )
     return api_ok(result.to_dict())
 
@@ -151,9 +153,11 @@ async def get_index_kline(
     request: Request,
     period: PeriodQuery = "1d",
     count: CountQuery = 100,
+    full_history: bool = False,
 ):
     result = await _container(request).get_index_kline.execute(
-        index, period=period, count=count
+        index, period=period, count=count,
+        **({"full_history": True} if full_history else {}),
     )
     return api_ok(result.to_dict())
 
@@ -376,7 +380,7 @@ async def sector_board(
 ) -> dict:
     """板块榜（本地库）：成交额占比 + 水位 + 分位；sort=share/change/zt。
 
-    用例返回该 kind 全量（行业 496 / 概念 500），分页只在这里做；`total` 是板块总数。
+    用例返回该 kind 全量，分页只在这里做；`total` 是板块总数。
     旧 `limit` 参数已移除（它只切到 600，单 kind 从未触顶，却让 total 变成截断后的条数）。
     """
     container = _container(request)

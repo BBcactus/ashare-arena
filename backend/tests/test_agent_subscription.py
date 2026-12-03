@@ -208,12 +208,11 @@ async def test_invalid_priority_rejected(priority: Any) -> None:
 @pytest.mark.parametrize(
     "budget",
     [
-        {"max_wakes_per_day": 0},
         {"max_wakes_per_day": -1},
         {"max_wakes_per_day": 1.5},
         {"max_wakes_per_day": "10"},
         {"max_wakes_per_day": True},
-        {"max_tokens_per_day": 0},
+        {"max_tokens_per_day": -1},
         {"coalesce_ms": -1},
         {"quiet_hours": [23]},
         {"quiet_hours": [24, 8]},
@@ -339,7 +338,7 @@ async def test_update_budget_without_policy_creates_required_subscriptions() -> 
     [
         {"quiet_hours": [24, 8]},
         {"quiet_hours": [23]},
-        {"max_tokens_per_day": 0},
+        {"max_tokens_per_day": -1},
         {"coalesce_ms": -1},
     ],
 )
@@ -383,3 +382,10 @@ def test_available_types_carry_origin_and_default() -> None:
     assert types["risk.stop_loss"]["default"] is True
     assert types["agent.task_status"]["default"] is False
     assert all(item["origin"] in EVENT_ORIGIN_VALUES for item in types.values())
+
+
+async def test_zero_budget_is_saved_as_unlimited() -> None:
+    store = FakeStore([_policy()])
+    data = await UpdateAgentSubscription(store).update_budget(7, {"max_wakes_per_day": 0, "max_tokens_per_day": 0}, by="user:owner")
+    assert data["budget"]["max_wakes_per_day"] == 0
+    assert data["budget"]["max_tokens_per_day"] == 0

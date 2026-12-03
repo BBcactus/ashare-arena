@@ -221,11 +221,14 @@ class WatchItem(Base):
     __table_args__ = (
         UniqueConstraint("agent_id", "code", "source", name="uq_watch_item_owner"),
         Index("ix_watch_item_agent_source", "agent_id", "source"),
+        CheckConstraint("agent_id IS NOT NULL OR owner_user_id IS NOT NULL", name="watch_has_owner"),
+        Index("uq_watch_personal_owner_code", "owner_user_id", "code", unique=True, postgresql_where=text("agent_id IS NULL")),
         CheckConstraint("on_trigger in ('every','once')", name="on_trigger"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     code: Mapped[str] = mapped_column(TEXT, nullable=False)
     name: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'user'"))

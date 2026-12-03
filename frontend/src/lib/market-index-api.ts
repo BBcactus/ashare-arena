@@ -98,11 +98,15 @@ export function useMarketIndexes() {
   });
 }
 
-export function useMarketIndexKline(key: string, count = 250) {
+export function useMarketIndexKline(key: string, count = 250, fullHistory = false) {
   return useQuery({
-    queryKey: ["market", "index", key, "daily", count],
+    queryKey: ["market", "index", key, "daily", count, fullHistory],
+    placeholderData: (previous, query) => query?.queryKey[2] === key ? previous : undefined,
     queryFn: () =>
-      apiGet<ToolResult<MarketIndexKlineFact>>(`/market/index/${encodeURIComponent(key)}/kline`, { count }),
+      apiGet<ToolResult<MarketIndexKlineFact>>(
+        `/market/index/${encodeURIComponent(key)}/kline`,
+        { count, full_history: fullHistory || undefined },
+      ),
     enabled: Boolean(key),
     staleTime: 30_000,
   });
@@ -112,7 +116,10 @@ export function useMarketIndexMinute(key: string, granularity: 1 | 5) {
   return useQuery({
     queryKey: ["market", "index", key, "minute", granularity],
     queryFn: () =>
-      apiGet<ToolResult<MarketIndexMinuteFact>>(`/market/index/${encodeURIComponent(key)}/minute`, { granularity }),
+      apiGet<ToolResult<MarketIndexMinuteFact>>(
+        `/market/index/${encodeURIComponent(key)}/minute`,
+        { granularity },
+      ),
     enabled: Boolean(key),
     staleTime: 15_000,
   });

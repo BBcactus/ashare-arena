@@ -1031,10 +1031,10 @@ async def my_watchlist(
             agent_id=agent_id,
             source=source,
         )
-    return ok(
-        fact={"items": items, "count": len(items)},
-        evidence="watch_item 表（owner_user_id 名下全部 agent 聚合）",
-    )
+        if agent_id is None and source in (None, WatchSource.USER):
+            from app.agent.infrastructure.owner_watch_repository import OwnerWatchRepository
+            items.extend(await OwnerWatchRepository(session, user.user.id, agents).personal_items())
+    return ok(fact={"items": items, "count": len(items)}, evidence="watch_item 个人自选及名下 agent 自选")
 
 
 @router.post("/watchlist")
@@ -1779,3 +1779,51 @@ async def stream_turn_events(
             await asyncio.sleep(0.5)
 
     return StreamingResponse(generator(), media_type="text/event-stream")
+
+
+class OwnerWatchPatch(BaseModel):
+    note: str | None = Field(None, max_length=200)
+    agent_id: UUID | None = None
+
+
+async def _owner_watch_repo(session, user):
+    from app.agent.infrastructure.owner_watch_repository import OwnerWatchRepository
+    agents = await ListMyAgents(SqlIdentityRepository(session)).execute(user.user.id)
+    return OwnerWatchRepository(session, user.user.id, agents)
+
+
+async def _watch_owner_audit(session, user, action, item_id):
+    await audit_record(session, AuditRecord(actor_type="owner", actor_id=str(user.user.id), action=action, subject_type="watch_item", subject_id=str(item_id), result="success"))
+
+
+@router.post("/my/watchlist")
+async def add_personal_watch(body: WatchBody, request: Request, user: UserDep):
+    from app.agent.application.owner_watchlist import AddPersonalWatch
+    async with session_scope() as session:
+        repo = await _owner_watch_repo(session, user)
+        fact = await AddPersonalWatch(repo, MarketWatchQuoteAdapter(request.app.state.marketdata.quote_port)).execute(body)
+        await _watch_owner_audit(session, user, "watch.add", fact["id"])
+        await session.commit()
+    return ok(fact=fact, evidence="个人自选已添加")
+
+
+@router.patch("/my/watchlist/{item_id}")
+async def patch_owner_watch(item_id: int, body: OwnerWatchPatch, user: UserDep):
+    changes = body.model_dump(exclude_unset=True)
+    if "note" in changes and changes["note"] is None: changes["note"] = ""
+    async with session_scope() as session:
+        repo = await _owner_watch_repo(session, user)
+        fact = await repo.patch(item_id, changes)
+        await _watch_owner_audit(session, user, "watch.update", item_id)
+        await session.commit()
+    return ok(fact=fact, evidence="自选已更新")
+
+
+@router.delete("/my/watchlist/{item_id}")
+async def delete_owner_watch(item_id: int, user: UserDep):
+    async with session_scope() as session:
+        repo = await _owner_watch_repo(session, user)
+        await repo.remove(item_id)
+        await _watch_owner_audit(session, user, "watch.remove", item_id)
+        await session.commit()
+    return ok(fact={"removed": 1}, evidence="自选已删除")

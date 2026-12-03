@@ -1321,7 +1321,7 @@ class SqlAgentRepository:
         limit: int | None = None,
     ) -> list[WatchItem]:
         """跨 agent 取观察池（watch 评估器一次读全量，避免 N 个 agent 各查一次库）。"""
-        stmt = select(WatchRow).order_by(WatchRow.id.asc())
+        stmt = select(WatchRow).where(WatchRow.agent_id.is_not(None)).order_by(WatchRow.id.asc())
         if source is not None:
             stmt = stmt.where(WatchRow.source == str(source))
         if limit is not None:

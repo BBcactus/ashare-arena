@@ -2,6 +2,11 @@
 @tailwind components;
 @tailwind utilities;
 
+/* 全站表头保持居中，数值单元格仍可按阅读习惯右对齐。 */
+thead th {
+  text-align: center !important;
+}
+
 @layer base {
   :root {
     --background: 0 0% 100%;

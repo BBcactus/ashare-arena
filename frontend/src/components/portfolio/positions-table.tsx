@@ -1,3 +1,4 @@
+import { StockLink } from "@/components/market/stock-link";
 import { EmptyState } from "@/components/market/data-state";
 import { Button } from "@/components/ui/button";
 import {
@@ -8,8 +9,13 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { changeClass, formatPrice, formatRatioPct, toNumber } from "@/lib/format";
-import { formatBeijingTime } from "@/lib/time";
+import {
+  formatTradeTime,
+  changeClass,
+  formatPrice,
+  formatRatioPct,
+  toNumber,
+} from "@/lib/format";
 import type { PositionItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -28,9 +34,7 @@ function pnlPct(position: PositionItem): number | null {
 
 export function PositionsTable({ positions, onSell }: PositionsTableProps) {
   if (positions.length === 0) {
-    return (
-      <EmptyState message="这个账户还没有持仓" />
-    );
+    return <EmptyState message="这个账户还没有持仓" />;
   }
 
   return (
@@ -39,10 +43,14 @@ export function PositionsTable({ positions, onSell }: PositionsTableProps) {
         <TableRow>
           <TableHead>股票</TableHead>
           <TableHead className="text-right tabular-nums">持仓</TableHead>
-          <TableHead className="hidden text-right tabular-nums sm:table-cell">可用</TableHead>
+          <TableHead className="hidden text-right tabular-nums sm:table-cell">
+            可用
+          </TableHead>
           <TableHead className="text-right tabular-nums">成本</TableHead>
           <TableHead className="text-right tabular-nums">现价</TableHead>
-          <TableHead className="hidden text-right tabular-nums sm:table-cell">市值</TableHead>
+          <TableHead className="hidden text-right tabular-nums sm:table-cell">
+            市值
+          </TableHead>
           <TableHead className="text-right tabular-nums">盈亏</TableHead>
           <TableHead className="text-right tabular-nums">操作</TableHead>
         </TableRow>
@@ -56,12 +64,7 @@ export function PositionsTable({ positions, onSell }: PositionsTableProps) {
           return (
             <TableRow key={position.code}>
               <TableCell>
-                <div className="font-medium">
-                  {position.name ?? position.code}
-                </div>
-                <div className="text-xs text-muted-foreground">
-                  {position.code}
-                </div>
+                <StockLink code={position.code} name={position.name} />
               </TableCell>
               <TableCell className="text-right tabular-nums">
                 {position.qty_total}
@@ -81,7 +84,7 @@ export function PositionsTable({ positions, onSell }: PositionsTableProps) {
                 {hasQuote ? formatPrice(position.last_price) : "—"}
                 <div className="text-[10px] text-muted-foreground">
                   {hasQuote
-                    ? formatBeijingTime(position.quote_as_of)
+                    ? formatTradeTime(position.quote_as_of)
                     : "无实时行情"}
                 </div>
               </TableCell>
@@ -91,13 +94,11 @@ export function PositionsTable({ positions, onSell }: PositionsTableProps) {
               <TableCell
                 className={cn(
                   "text-right tabular-nums",
-                  changeClass(position.pnl)
+                  changeClass(position.pnl),
                 )}
               >
                 <div>{formatPrice(position.pnl)}</div>
-                <div className="text-xs">
-                  {formatRatioPct(pct, 2, false)}
-                </div>
+                <div className="text-xs">{formatRatioPct(pct, 2, false)}</div>
               </TableCell>
               <TableCell className="text-right tabular-nums">
                 <Button

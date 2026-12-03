@@ -1,3 +1,4 @@
+import { aggregateKline, CHART_PERIODS, type ChartPeriod } from "@/lib/kline-tools";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
@@ -10,7 +11,13 @@ import { LhbSeatProfileInline } from "@/components/market/lhb-seat-profile";
 import { StockConcepts } from "@/components/market/stock-concepts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
+import {
+  Card,
+  CardContent,
+  CardTitle,
+  CardHeaderRow,
+  CardHeader,
+} from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -29,10 +36,11 @@ import {
   useLimitUpDates,
   useStockKline,
   useStockMinute,
+  useStockFiveDayMinute,
   useStockProfile,
 } from "@/lib/queries";
 import { DATA_SOURCE_LABEL, labelOf } from "@/lib/labels";
-import { beijingToday, formatBeijingTime } from "@/lib/time";
+import { beijingToday, formatBeijingTime, formatBeijingDate } from "@/lib/time";
 import type {
   LhbDetail,
   Quote,
@@ -52,14 +60,8 @@ const BOARD_LABEL: Record<string, string> = {
   bse: "北交所",
 };
 
-const PERIODS = [
-  { value: "min", label: "分时" },
-  { value: "1d", label: "日K" },
-  { value: "1w", label: "周K" },
-  { value: "1m", label: "月K" },
-] as const;
-
-type Period = (typeof PERIODS)[number]["value"];
+const PERIODS = CHART_PERIODS;
+type Period = ChartPeriod;
 
 /** 分时回看窗口：最近 20 个交易日（与选择器范围一致）。 */
 const MINUTE_DAYS = 20;
@@ -125,7 +127,9 @@ function HeaderCard({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="truncate text-xl font-semibold">{quote.name}</h1>
-              <span className="text-sm text-muted-foreground">{quote.code}</span>
+              <span className="text-sm text-muted-foreground">
+                {quote.code}
+              </span>
               {board ? (
                 <Badge variant="secondary">{BOARD_LABEL[board] ?? board}</Badge>
               ) : null}
@@ -138,7 +142,7 @@ function HeaderCard({
               <span
                 className={cn(
                   "text-3xl font-semibold tabular-nums",
-                  changeClass(quote.change_pct)
+                  changeClass(quote.change_pct),
                 )}
               >
                 {formatPrice(quote.price)}
@@ -146,7 +150,7 @@ function HeaderCard({
               <span
                 className={cn(
                   "text-sm tabular-nums",
-                  changeClass(quote.change_pct)
+                  changeClass(quote.change_pct),
                 )}
               >
                 {delta === null
@@ -156,7 +160,7 @@ function HeaderCard({
               <span
                 className={cn(
                   "text-sm tabular-nums",
-                  changeClass(quote.change_pct)
+                  changeClass(quote.change_pct),
                 )}
               >
                 {formatRatioPct(quote.change_pct)}
@@ -172,7 +176,11 @@ function HeaderCard({
               <Field label="涨跌停" value="无涨跌幅" />
             ) : (
               <>
-                <Field label="涨停" value={formatPrice(quote.limit_up)} className="text-up" />
+                <Field
+                  label="涨停"
+                  value={formatPrice(quote.limit_up)}
+                  className="text-up"
+                />
                 <Field
                   label="跌停"
                   value={formatPrice(quote.limit_down)}
@@ -190,7 +198,8 @@ function HeaderCard({
             <Field
               label="量比"
               value={
-                extras?.volume_ratio === null || extras?.volume_ratio === undefined
+                extras?.volume_ratio === null ||
+                extras?.volume_ratio === undefined
                   ? "-"
                   : Number(extras.volume_ratio).toFixed(2)
               }
@@ -326,7 +335,9 @@ function ReasonCard({ row }: { row: ZtReasonRow & { trade_date?: string } }) {
             {row.limit_up_type ? (
               <Badge variant="secondary">{row.limit_up_type}</Badge>
             ) : null}
-            {row.high_days ? <Badge variant="outline">{row.high_days}</Badge> : null}
+            {row.high_days ? (
+              <Badge variant="outline">{row.high_days}</Badge>
+            ) : null}
           </span>
         </CardTitle>
       </CardHeader>
@@ -368,7 +379,19 @@ function MoneyCard({
           value={formatSignedAmount(extras?.main_net)}
           className={changeClass(extras?.main_net)}
         />
-        <Field label="所属行业" value={sector ?? "-"} />
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <span className="text-muted-foreground">行业板块</span>
+          {sector ? (
+            <Link
+              to={`/market/sectors?kind=industry&q=${encodeURIComponent(sector)}`}
+              className="rounded-md border px-2 py-1 hover:bg-accent"
+            >
+              {sector}
+            </Link>
+          ) : (
+            <span>暂无行业数据</span>
+          )}
+        </div>
         <StockConcepts concepts={concepts} conceptCount={conceptCount} />
         <Button variant="outline" size="sm" className="w-full" asChild>
           <Link to="/market/sectors">查看板块资金流</Link>
@@ -385,12 +408,19 @@ export function StockDetailContent({ code }: { code: string }) {
   // 分时回看的交易日：null = 今日（走实时 1 分钟线），有值 = 读库。
   const [minuteDate, setMinuteDate] = useState<string | null>(null);
 
-  const isMinute = period === "min";
+  const isMinute = period === "min" || period === "5d";
   const profileQuery = useStockProfile(code);
   const depthQuery = useDepth(code);
   // `min` 不传给 K 线接口（那个只认 1d/1w/1m），分时走 useStockMinute。
-  const klineQuery = useStockKline(code, isMinute ? "1d" : period, 120);
-  const minuteQuery = useStockMinute(isMinute ? code : null, minuteDate);
+  const klineQuery = useStockKline(code, "1d", 250, true);
+  const dayMinuteQuery = useStockMinute(isMinute ? code : null, minuteDate);
+  const latestMinute = dayMinuteQuery.data?.fact?.bars;
+  const minuteTarget = minuteDate ?? (latestMinute?.length ? formatBeijingDate(latestMinute[latestMinute.length - 1].bar_time) : undefined);
+  const historyDates = (klineQuery.data?.fact?.bars ?? []).map((bar) => bar.trade_date);
+  if (minuteTarget && dayMinuteQuery.data?.fact?.bars.length) historyDates.push(minuteTarget);
+  const fiveDates = [...new Set(historyDates)].sort().filter((date) => !minuteTarget || date <= minuteTarget).slice(-5);
+  const fiveDayQuery = useStockFiveDayMinute(period === "5d" ? code : null, fiveDates);
+  const minuteQuery = period === "5d" ? fiveDayQuery : dayMinuteQuery;
   // 分时回看的可选项复用现成的交易日列表（emotion_daily 里最近 20 个交易日）。
   const minuteDatesQuery = useLimitUpDates(MINUTE_DAYS);
 
@@ -400,7 +430,8 @@ export function StockDetailContent({ code }: { code: string }) {
   const concepts = fact?.concepts;
   const conceptCount = fact?.concept_count;
   const depth = depthQuery.data?.fact ?? null;
-  const bars = klineQuery.data?.fact?.bars ?? [];
+  const dailyBars = klineQuery.data?.fact?.bars ?? [];
+  const bars = aggregateKline(dailyBars, isMinute ? "1d" : period as "1d" | "1w" | "1m" | "1y");
   const minuteBars = minuteQuery.data?.fact?.bars ?? [];
 
   const today = beijingToday();
@@ -409,15 +440,22 @@ export function StockDetailContent({ code }: { code: string }) {
   const activeDate = minuteDate ?? today;
   const activeIndex = tradingDays.indexOf(activeDate);
   const prevDate =
-    activeIndex >= 0 ? (tradingDays[activeIndex + 1] ?? "") : (tradingDays[0] ?? "");
+    activeIndex >= 0
+      ? (tradingDays[activeIndex + 1] ?? "")
+      : (tradingDays[0] ?? "");
   const nextDate = activeIndex > 0 ? tradingDays[activeIndex - 1] : "";
-  const selectDate = (value: string) => setMinuteDate(value === today ? null : value);
+  const selectDate = (value: string) =>
+    setMinuteDate(value === today ? null : value);
 
   const refresh = () => {
-    void queryClient.invalidateQueries({ queryKey: ["market", "profile", code] });
+    void queryClient.invalidateQueries({
+      queryKey: ["market", "profile", code],
+    });
     void queryClient.invalidateQueries({ queryKey: ["market", "depth", code] });
     void queryClient.invalidateQueries({ queryKey: ["market", "kline", code] });
-    void queryClient.invalidateQueries({ queryKey: ["market", "minute", code] });
+    void queryClient.invalidateQueries({
+      queryKey: ["market", "minute", code],
+    });
   };
 
   return (
@@ -530,10 +568,11 @@ export function StockDetailContent({ code }: { code: string }) {
               ) : minuteBars.length === 0 ? (
                 <EmptyState message={minuteQuery.data?.gap ?? "暂无分时数据"} />
               ) : (
-                <MinuteChart
+                <div className="space-y-2">{minuteQuery.data?.gap ? <p className="text-xs text-muted-foreground">{minuteQuery.data.gap}</p> : null}<MinuteChart
                   bars={minuteBars}
+                  continuous={period === "5d"}
                   prevClose={minuteQuery.data?.fact?.prev_close ?? null}
-                />
+                /></div>
               )
             ) : klineQuery.isPending ? (
               <Skeleton className="h-[320px] w-full sm:h-[360px]" />
@@ -545,7 +584,7 @@ export function StockDetailContent({ code }: { code: string }) {
             ) : bars.length === 0 ? (
               <EmptyState message={klineQuery.data?.gap ?? "暂无 K 线数据"} />
             ) : (
-              <KlineChart bars={bars} />
+              <KlineChart key={`${code}-${period}`} bars={bars} fullHistory candleLabel={PERIODS.find((item) => item.value === period)?.label} />
             )}
           </CardContent>
         </Card>

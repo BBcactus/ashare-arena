@@ -557,7 +557,7 @@ class EmotionDaily(Base):
 
 
 class SealSnapshot(Base):
-    """封单快照：4 个时点（10:00/11:00/14:30/15:00）拉涨停池，错过的时点不补。"""
+    """封单快照：5 个时点（10:00/11:00/13:30/14:30/15:00）拉涨停池，错过的时点不补。"""
 
     __tablename__ = "seal_snapshot"
     __table_args__ = (Index("ix_seal_snapshot_date_slot", "trade_date", "slot"),)

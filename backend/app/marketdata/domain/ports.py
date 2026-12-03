@@ -144,6 +144,15 @@ class KlinePort(Protocol):
 
 
 @runtime_checkable
+class KlineHistoryPort(Protocol):
+    """库内全历史，独立于上游接口的单次条数限制。"""
+
+    async def get_kline_daily_all(self, code: str, *, adjust: str = "qfq") -> list[Kline]: ...
+
+    async def get_index_kline_all(self, index: str, *, adjust: str = "none") -> list[Kline]: ...
+
+
+@runtime_checkable
 class DailyKlinePort(Protocol):
     """个股日线区间拉取（回补/增量采集用，主列口径 = 不复权原价）。"""
 

@@ -1,3 +1,4 @@
+import type { MyWatchItem } from "@/lib/agent-types";
 import type { AgentId } from "@/lib/identity-ids";
 /**
  * agent 查询/变更定义（TanStack Query）：身份 / 对话 / 自选。
@@ -10,7 +11,7 @@ import type { AgentId } from "@/lib/identity-ids";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { apiDelete, apiGet, apiPost, apiPut, apiUpload } from "@/lib/api";
+import { apiDelete, apiGet, apiPatch, apiPost, apiPut, apiUpload } from "@/lib/api";
 import type { UploadedAttachment } from "@/lib/room-types";
 import type {
   AcpReuseResult,
@@ -536,7 +537,7 @@ export function useAcpReuse(agentId: AgentId | null) {
   return useQuery({
     queryKey: ["agent", "acp-reuse", agentId],
     queryFn: () =>
-      apiGet<AcpReuseResult>("/chat/acp-reuse", undefined, { agentId }),
+      apiGet<ToolResult<AcpReuseResult>>("/chat/acp-reuse", undefined, { agentId }).then((result) => result.fact!),
     enabled: agentId != null,
     staleTime: 60_000,
   });
@@ -547,7 +548,7 @@ export function useSetAcpReuse(agentId: AgentId) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (enabled: boolean) =>
-      apiPut<AcpReuseResult>("/chat/acp-reuse", { enabled }, { agentId }),
+      apiPut<ToolResult<AcpReuseResult>>("/chat/acp-reuse", { enabled }, { agentId }).then((result) => result.fact!),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["agent", "acp-reuse", agentId] });
     },
@@ -565,4 +566,15 @@ export function useRunChatCommand(agentId: AgentId | null) {
     mutationFn: (text: string) =>
       apiPost<ChatCommandResult>("/chat/commands", { text }, { agentId }),
   });
+}
+
+
+export function useAddPersonalWatch() {
+ const qc = useQueryClient(); return useMutation({ mutationFn: (input: Omit<AddWatchInput, "agentId">) => apiPost<ToolResult<MyWatchItem>>("/my/watchlist", input), onSuccess: () => { void qc.invalidateQueries({ queryKey: ["watch"] }); } });
+}
+export function useUpdateOwnerWatch() {
+ const qc = useQueryClient(); return useMutation({ mutationFn: ({ id, ...input }: { id: number; note?: string; agent_id?: AgentId | null }) => apiPatch<ToolResult<MyWatchItem>>(`/my/watchlist/${id}`, input), onSuccess: () => { void qc.invalidateQueries({ queryKey: ["watch"] }); } });
+}
+export function useDeleteOwnerWatch() {
+ const qc = useQueryClient(); return useMutation({ mutationFn: (id: number) => apiDelete(`/my/watchlist/${id}`), onSuccess: () => { void qc.invalidateQueries({ queryKey: ["watch"] }); } });
 }

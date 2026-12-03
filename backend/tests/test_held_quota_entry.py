@@ -101,8 +101,8 @@ async def test_use_case_writes_held_quota() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad", [0, -1, 51, 1000])
-async def test_use_case_rejects_quota_outside_1_50(bad: int) -> None:
+@pytest.mark.parametrize("bad", [-1, 51, 1000])
+async def test_use_case_rejects_quota_outside_0_50(bad: int) -> None:
     """越界在写之前就拒：0 请走 autoexec_enabled，>50 是误填。"""
     use_case, repo = _use_case()
 
@@ -110,7 +110,7 @@ async def test_use_case_rejects_quota_outside_1_50(bad: int) -> None:
         await use_case.execute(agent_id=1, max_held_orders_per_day=bad)
 
     assert info.value.code == "agent.held_quota_invalid"
-    assert "1..50" in info.value.message
+    assert "0..50" in info.value.message
     assert repo.calls == []
     assert repo.committed is False
 
@@ -183,7 +183,7 @@ def test_patch_rejects_out_of_range_before_touching_the_db() -> None:
     )
     try:
         client = TestClient(app)
-        for bad in (0, 51, "abc", 1.5):
+        for bad in (-1, 51, "abc", 1.5):
             response = client.patch(
                 "/api/v1/my/agents/1", json={"max_held_orders_per_day": bad}
             )
@@ -208,3 +208,12 @@ def test_patch_accepts_the_boundaries() -> None:
     assert UpdateMyAgentBody(max_held_orders_per_day=1).max_held_orders_per_day == 1
     assert UpdateMyAgentBody(max_held_orders_per_day=50).max_held_orders_per_day == 50
     assert UpdateMyAgentBody().max_held_orders_per_day is None
+
+
+@pytest.mark.asyncio
+async def test_zero_quota_saves_unlimited() -> None:
+    use_case, repo = _use_case()
+    outcome = await use_case.execute(agent_id=1, max_held_orders_per_day=0)
+    assert outcome.agent.max_held_orders_per_day == 0
+    assert repo.committed
+    assert UpdateMyAgentBody(max_held_orders_per_day=0).max_held_orders_per_day == 0

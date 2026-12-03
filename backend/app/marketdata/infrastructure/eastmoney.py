@@ -1438,7 +1438,9 @@ class EastmoneyAdapter:
         fs = "m:90+t:2" if kind == "industry" else "m:90+t:3"
         collected: list[dict] = []
         total: int | None = None
-        for page in range(1, 6):  # 行业 ~86，概念 ~500
+        seen: set[str] = set()
+        # 页数由上游 total 决定，不能把概念板块截在前 5 页。
+        for page in range(1, 101):
             payload = await self._get_json(
                 f"{self._base}/api/qt/clist/get",
                 {
@@ -1462,10 +1464,20 @@ class EastmoneyAdapter:
                 total = _int(data.get("total")) or 0
             if not diff:
                 break
-            collected.extend(diff)
-            if len(collected) >= total or len(diff) < 100:
+            fresh = []
+            for row in diff:
+                code = str(row.get("f12") or "").strip()
+                if code and code not in seen:
+                    seen.add(code)
+                    fresh.append(row)
+            collected.extend(fresh)
+            if total and len(collected) >= total:
+                break
+            if not fresh or (not total and len(diff) < 100):
                 break
             await asyncio.sleep(0.9)
+        if total and len(collected) < total:
+            raise DataUnavailable(f"板块资金流分页不完整（kind={kind}，已取 {len(collected)}/{total}）")
         if not collected:
             raise DataUnavailable(f"板块资金流无数据（kind={kind}）")
         now = now_cn()

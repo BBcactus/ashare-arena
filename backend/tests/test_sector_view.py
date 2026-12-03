@@ -122,6 +122,22 @@ async def test_board_rejects_unknown_kind() -> None:
         await GetSectorBoard(scope_factory(FakeRepo())).execute(kind="sw1")
 
 
+async def test_zt_sort_counts_zero_and_missing_and_refreshes_rank():
+    repo = FakeRepo()
+    repo.boards[0]["zt_count"] = 0
+    repo.boards[1]["zt_count"] = 4
+    repo.boards.append({**repo.boards[0], "board_code": "BK9999", "zt_count": None})
+    result = await GetSectorBoard(scope_factory(repo)).execute(sort="zt")
+    assert [row["board_code"] for row in result.fact["boards"]] == ["BK0475", "BK1036", "BK9999"]
+    assert [row["rank"] for row in result.fact["boards"]] == [1, 2, 3]
+
+
+@pytest.mark.parametrize("keyword", ["半导", "bdt", "bandaoti", "bk1036"])
+async def test_board_fuzzy_search_accepts_partial_name_pinyin_and_code(keyword):
+    result = await GetSectorBoard(scope_factory(FakeRepo())).execute(q=keyword)
+    assert [row["board_code"] for row in result.fact["boards"]] == ["BK1036"]
+
+
 async def test_pool_returns_both_sides() -> None:
     result = await GetSectorPool(scope_factory(FakeRepo())).execute(kind="industry", limit=5)
     assert result.gap is None

@@ -601,9 +601,9 @@ class MarketDataContainer:
         self.get_market_session = GetMarketSession()
         self.get_quotes = GetQuotes(self.quote_port)
         self.get_depth = GetDepth(self.depth_port)
-        self.get_kline = GetKline(self.kline_port)
+        self.get_kline = GetKline(self.kline_port, history_port=DbKlineAdapter(session_scope))
         # 指数日线：国内读 index_kline / 外盘读 overseas_kline，按目录里的 series 分派。
-        self.get_index_kline = GetIndexKline(self.kline_port, market_repo_scope)
+        self.get_index_kline = GetIndexKline(self.kline_port, market_repo_scope, history_port=DbKlineAdapter(session_scope))
         self.get_zt_reasons = GetZtReasons(
             LockedFirstZtReasons(self.db_snapshot, self.ths), self.calendar
         )

@@ -10,37 +10,66 @@ export interface AccountStatus {
 }
 
 /** Derive the display state from server-owned account fields only. */
-export function getAccountStatus(account: Pick<MyAccount, "archived" | "source"> & {
-  is_contest?: boolean;
-  contest_phase?: string | null;
-  binding_locked?: boolean;
-  binding_lock_reason?: string | null;
-  contest_name?: string | null;
-  contest?: { name?: string | null } | null;
-}): AccountStatus {
+export function getAccountStatus(
+  account: Pick<MyAccount, "archived" | "source"> & {
+    is_contest?: boolean;
+    contest_phase?: string | null;
+    binding_locked?: boolean;
+    binding_lock_reason?: string | null;
+    contest_name?: string | null;
+    contest?: { name?: string | null } | null;
+  },
+): AccountStatus {
   const contestName = account.contest_name ?? account.contest?.name ?? null;
   if (account.archived) {
-    return { kind: "archived", label: "已归档", description: "已归档账户不可交易", contestName };
-  }
-  if (account.is_contest || account.source === "contest") {
-    const phaseLabel = account.contest_phase == null
-      ? (contestName ? `比赛（${contestName}，赛期内锁定）` : "比赛（赛期内锁定）")
-      : account.contest_phase === "applying" || account.contest_phase === "published"
-      ? "报名中"
-      : account.contest_phase === "finished" || account.contest_phase === "archived"
-        ? "已结束·待归档"
-        : "比赛中";
     return {
-      kind: "contest",
-      label: account.contest_phase == null ? phaseLabel : contestName ? `${phaseLabel}（${contestName}）` : phaseLabel,
-      description: account.binding_lock_reason ?? (account.binding_locked ? "比赛中·不可解绑" : "比赛账户不能自行归档或删除"),
+      kind: "archived",
+      label: "已归档",
+      description: "已归档账户不可交易",
       contestName,
     };
   }
-  return { kind: "personal", label: "个人", description: "个人账户", contestName };
+  if (account.is_contest || account.source === "contest") {
+    const phaseLabel =
+      account.contest_phase == null
+        ? contestName
+          ? `比赛（${contestName}，赛期内锁定）`
+          : "比赛（赛期内锁定）"
+        : account.contest_phase === "applying" ||
+            account.contest_phase === "published"
+          ? "报名中"
+          : account.contest_phase === "finished" ||
+              account.contest_phase === "archived"
+            ? "已结束·待归档"
+            : "比赛中";
+    return {
+      kind: "contest",
+      label:
+        account.contest_phase == null
+          ? phaseLabel
+          : contestName
+            ? `${phaseLabel}（${contestName}）`
+            : phaseLabel,
+      description:
+        account.binding_lock_reason ??
+        (account.binding_locked
+          ? "比赛中·不可解绑"
+          : "比赛账户不能自行归档或删除"),
+      contestName,
+    };
+  }
+  return {
+    kind: "personal",
+    label: "个人",
+    description: "个人账户",
+    contestName,
+  };
 }
 
-export function accountErrorMessage(code: string | undefined, fallback?: string): string {
+export function accountErrorMessage(
+  code: string | undefined,
+  fallback?: string,
+): string {
   switch (code) {
     case "account.has_open_exposure":
       return "账户有持仓或未成交委托，请先平仓并撤单后再归档。";
@@ -55,4 +84,24 @@ export function accountErrorMessage(code: string | undefined, fallback?: string)
     default:
       return fallback || "操作失败，请稍后重试。";
   }
+}
+
+/** 与服务端自助归档前置条件一致；在途委托仍由服务端在提交时复核。 */
+export function accountArchiveBlockReason(account: {
+  source: string;
+  is_contest?: boolean;
+  position_count?: number;
+}): string | null {
+  if (account.is_contest || account.source === "contest")
+    return "比赛账户不能自行归档，赛后由系统统一处理";
+  if ((account.position_count ?? 0) > 0)
+    return "账户有持仓，请全部卖出后再归档";
+  return null;
+}
+export function accountDailyPnlTotal(
+  accounts: { today_pnl?: number | null; position_count?: number }[],
+): number | null {
+  if (accounts.some((a) => a.today_pnl == null && a.position_count !== 0))
+    return null;
+  return accounts.reduce((sum, a) => sum + (a.today_pnl ?? 0), 0);
 }

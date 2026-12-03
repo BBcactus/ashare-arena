@@ -726,3 +726,9 @@ class AgentTaskRepositoryPort(Protocol):
     async def agent_exists(self, agent_id: UUID) -> bool:
         """目标 agent 是否存在且未删除（派发前置校验）。"""
         ...
+
+
+class CalendarPortfolioPort(Protocol):
+    """日历按所选日读取账户权益及历史持仓。"""
+
+    async def portfolio_for_day(self, agent_ids: list[UUID], day: date) -> dict: ...
