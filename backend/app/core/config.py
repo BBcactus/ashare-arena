@@ -296,6 +296,16 @@ class Settings(BaseSettings):
     admin_bootstrap_username: str = ""
     admin_bootstrap_password: str = ""
 
+    # 飞书接入（docs/design/event-driven-channels-feishu.md）S2 只用于**入站**验签：
+    # 全部留空 = 未接入（`/channels/feishu/events` 回 503，不是回 401 假装验签过）。
+    # 凭证只从环境读，不进数据库、不进日志（设计 §3.2 第 1 条）。
+    feishu_app_id: str = ""
+    feishu_app_secret: str = ""
+    feishu_verification_token: str = ""
+    feishu_encrypt_key: str = ""
+    # 回调时间戳允许偏差（秒）：超过即拒，防重放
+    feishu_signature_tolerance_seconds: int = 300
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]

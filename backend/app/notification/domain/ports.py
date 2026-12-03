@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any, Protocol
 from uuid import UUID
 
+from app.notification.domain.channels import ChannelBinding, ChannelIdentity
 from app.notification.domain.models import AgentContact, Notification
 
 
@@ -100,3 +101,45 @@ class AdminNotificationPort(NotificationPort, Protocol):
 
     async def user_id_for_username(self, username: str) -> UUID | None:
         """按 `user_account.username` 反查 id（管理端「发给自己」兜底用）。"""
+
+
+class ChannelPort(Protocol):
+    """飞书入站适配器的只读查询端口（S2，设计 §3.2 / §4.6）。
+
+    只读：绑定与身份由 owner 侧配置（Phase 1 手工写库/owner API），入站链路**永不**
+    自行创建绑定——否则「谁发消息谁成为主人」，等于绕过归属校验。
+    跨域信息（agent / chat_room / chat_room_member）走只读投影，同 `NotificationPort`。
+    """
+
+    async def bindings_for(
+        self, *, channel: str, external_type: str, external_id: str
+    ) -> list[ChannelBinding]:
+        """某个外部会话/用户的全部绑定行（含 disabled，由应用层判定）。
+
+        返回列表而不是单行：同一 chat 绑了两个目标属于配置错误，隐式取第一条
+        会让消息悄悄投错地方，应用层要能看见并使用 `inbound_rejected` 拒收。
+        """
+
+    async def identity_for(
+        self, *, channel: str, external_user_id: str
+    ) -> ChannelIdentity | None:
+        """外部用户 → 平台用户；未映射返回 `None`（不猜、不自动建）。"""
+
+    async def identities_for(
+        self, *, channel: str, external_user_ids: Sequence[str]
+    ) -> dict[str, ChannelIdentity]:
+        """批量身份映射（群聊 @ 多人时避免逐条查询）；未映射的不出现在结果里。"""
+
+    async def agent_owner(self, agent_id: UUID) -> UUID | None:
+        """agent 的 owner；agent 不存在返回 `None`（跨域只读投影）。"""
+
+    async def room_owner(self, room_id: int) -> UUID | None:
+        """未解散房间的 owner；房间不存在/已解散返回 `None`（跨域只读投影）。"""
+
+    async def room_agent_ids(self, room_id: int) -> list[UUID]:
+        """房间成员 agent 列表（`@all` 展开用）。"""
+
+    async def agents_owned_in_room(
+        self, *, room_id: int, user_ids: Sequence[UUID]
+    ) -> list[UUID]:
+        """这些用户拥有、且在房间里的 agent（群聊 @ 某人的 agent 时用）。"""

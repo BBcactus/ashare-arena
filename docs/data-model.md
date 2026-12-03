@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-03
+updated: 2026-12-04
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -901,6 +901,53 @@ updated_at      timestamptz
 （写入用 `ON CONFLICT DO NOTHING`）。索引：`ix_event_delivery_due(status, next_attempt_at)`
 （dispatcher 扫到期）、`ix_event_delivery_event(event_id)`、`ix_event_delivery_kind(consumer_kind, status)`。
 语义与设计见 `docs/design/event-driven-channels-feishu.md` §4.4 / §5.1。
+
+### channel_binding（外部 IM 会话 ↔ 平台目标的绑定）
+
+飞书会话（`chat_id` / `open_id`）指向哪个 agent / 房间。入站靠它路由
+（没有绑定记录就 403，绝不回落到「这个 agent 的 owner」），出站靠它决定回哪。
+`target_id` 存 text：agent 是 UUID、room 是整数、user 是 UUID，由 `target_kind` 解释。
+
+```
+id              bigint PK
+owner_user_id   uuid        -- 绑定人（必须是目标 agent/room 的 owner，入站会二次校验）
+channel         text        -- feishu / webhook…
+external_type   text        -- chat（会话）/ user（个人）
+external_id     text        -- chat_id / open_id
+external_name   text        -- 会话名（展示用，可空）
+target_kind     text        -- agent / room / user
+target_id       text        -- 见上
+direction       text        -- inbound/outbound/both，默认 both
+reply_mode      text        -- mirror/mention_only/off，默认 mirror
+notify          boolean     -- 是否走通知通道，默认 false
+enabled         boolean     -- 默认 true
+metadata        jsonb       -- allow_all_mention 等开关，默认 {}
+created_at      timestamptz
+updated_at      timestamptz
+```
+
+约束：`UNIQUE (channel, external_type, external_id, target_kind, target_id)`（同一会话同一目标只一条）；
+部分唯一索引 `ux_channel_binding_active_outbound (target_kind, target_id) WHERE enabled AND direction IN ('outbound','both')`
+——同一 target 同一时刻只允许一条启用的出站绑定（「单选激活」，并发切换靠库挡住）。
+索引：`ix_channel_binding_owner(owner_user_id)`、`ix_channel_binding_external(channel, external_type, external_id)`。
+
+### channel_identity（外部 IM 用户 → 平台用户）
+
+入站消息的发送者是谁。`trusted=false` 视为只读（不能下发指令），Phase 1 只有 owner 自己可信。
+`UNIQUE (channel, external_user_id)`；索引 `ix_channel_identity_user(user_id)`。
+
+```
+id                bigint PK
+channel           text
+external_user_id  text      -- 飞书 open_id
+user_id           uuid      -- user_account.id
+display_name      text      -- 可空
+trusted           boolean   -- 默认 false
+created_at        timestamptz
+updated_at        timestamptz
+```
+
+绑定模型与入站链路见 `docs/design/event-driven-channels-feishu.md` §3.2 / §4.6。
 
 ### wake_policy（每个 Agent 最多一份订阅策略）
 ```

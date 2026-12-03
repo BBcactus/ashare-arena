@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from app.agent.application.attachments import AttachmentStore, room_scope, validate_uploads
+from app.agent.application.chat import checked_origin
 from app.agent.application.content_guard import ensure_plain_text
 from app.agent.domain.models import (
     DIGEST_WINDOW_CHOICES,
@@ -229,6 +230,26 @@ def parse_room_batch_id(batch_id: str) -> tuple[int, UUID] | None:
     if len(tail) < 37 or tail[-37] != "-" or agent_part is None:
         return None
     return int(head), agent_part
+
+
+def _resolve_targets(
+    text: str,
+    names: dict[UUID, str],
+    member_ids: list[UUID],
+    target_agent_ids: list[UUID] | None,
+) -> list[UUID]:
+    """本轮要唤醒的 agent：给了 UUID 就按 UUID（外部通道的结构化 @），否则解析正文。
+
+    传入的 UUID 不在房间里就丢弃——外部通道的映射结果不能成为「越房投递」的入口。
+    """
+    if target_agent_ids is not None:
+        members = set(member_ids)
+        resolved: list[UUID] = []
+        for agent_id in target_agent_ids:
+            if agent_id in members and agent_id not in resolved:
+                resolved.append(agent_id)
+        return resolved
+    return [a for a in parse_mentions(text, names) if a in member_ids]
 
 
 def parse_mentions(text: str, agent_names: dict[UUID, str]) -> list[UUID]:
@@ -626,6 +647,9 @@ class SendRoomMessage:
         reply_to_id: int | None = None,
         attachments: list[dict] | None = None,
         now: datetime | None = None,
+        target_agent_ids: list[UUID] | None = None,
+        origin: str | None = None,
+        event_meta: dict | None = None,
     ) -> dict:
         text = (content or "").strip()
         if not text:
@@ -639,6 +663,9 @@ class SendRoomMessage:
         room = await _load_room(self.repo, room_id=room_id, owner_user_id=owner_user_id)
         if client_message_id is not None and not client_message_id.strip():
             raise InvalidArgument("client_message_id 不能为空字符串")
+        # 外部通道（飞书入站）由调用方显式给 origin；不传就是控制台的 `human:room`
+        event_origin = checked_origin(origin or "human:room")
+        extra = dict(event_meta or {})
 
         names = {a: (agent_names or {}).get(a, f"agent#{a}") for a in room.agent_ids}
         dedupe_key = f"room-user:{client_message_id}" if client_message_id else None
@@ -652,9 +679,9 @@ class SendRoomMessage:
                 return {
                     "room": _room_fact(room, names),
                     "message": _message_fact(existing, names),
-                    "targets": [
-                        a for a in parse_mentions(existing.content, names) if a in room.agent_ids
-                    ],
+                    "targets": _resolve_targets(
+                        existing.content, names, room.agent_ids, target_agent_ids
+                    ),
                     "woken_agents": [],
                     "deduped": True,
                 }
@@ -663,13 +690,13 @@ class SendRoomMessage:
             if quoted is None:
                 raise ReplyNotFound("引用的消息不存在")
 
-        targets = [a for a in parse_mentions(text, names) if a in room.agent_ids]
+        targets = _resolve_targets(text, names, room.agent_ids, target_agent_ids)
         message = await self.repo.append_message(
             room_id=room_id,
             sender=RoomSender.USER,
             sender_id=user_id,
             content=text,
-            meta={"client_message_id": client_message_id},
+            meta={"client_message_id": client_message_id, **extra},
             dedupe_key=dedupe_key,
             reply_to_id=int(reply_to_id) if reply_to_id is not None else None,
             mentions=targets,
@@ -695,8 +722,14 @@ class SendRoomMessage:
         )
         woken: list[UUID] = []
         if room.reply_mode == REPLY_MODE_DIGEST:
-            # digest 模式：@all 不再逐人 P0（那是 8 条 full 会话），显式 @ 的单人仍 P0
-            p0_targets: list[int] = [] if is_all_mention(text) else list(targets)
+            # digest 模式：@all 不再逐人 P0（那是 8 条 full 会话），显式 @ 的单人仍 P0。
+            # 外部通道若已把 @ 解析成具体 agent（`target_agent_ids`），正文里的 `@all`
+            # 就只是文本，不再用来压制 P0——那不是它的职责。
+            p0_targets: list[int] = (
+                []
+                if target_agent_ids is None and is_all_mention(text)
+                else list(targets)
+            )
         else:
             p0_targets = list(targets)
         for agent_id in p0_targets:
@@ -722,9 +755,10 @@ class SendRoomMessage:
                             else None
                         ),
                         "client_message_id": client_message_id,
+                        **extra,
                     },
                     dedupe_key=f"room-directive:{message.id}:{agent_id}",
-                    origin="human:room",
+                    origin=event_origin,
                     trace_id=None,
                 )
             )

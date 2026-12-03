@@ -120,6 +120,10 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "chat.acp_reuse": "人改会话复用开关",
     "chat.session_rotate": "Agent 请求换新会话（下一轮边界生效）",
     "chat.reply": "Agent 回复对话",
+    # ---- 外部 IM 入站（飞书 S2，design/event-driven-channels-feishu.md §3.2）----
+    "channel.inbound": "外部通道消息入站（已转成指令）",
+    "channel.inbound_rejected": "外部通道消息被拒（验签通过但身份/绑定不认）",
+    "channel.attachment_unsupported": "外部通道附件消息（Phase 1 不支持，已忽略）",
     "room.noop": "Agent 跳过群聊摘要（显式不回）",
     "room.reply_mode": "修改群聊唤醒口径",
     "turn.cancel": "撤销唤醒回合",

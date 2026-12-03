@@ -43,6 +43,21 @@ def batch_id_for(client_message_id: str) -> str:
     return f"turn-{client_message_id}"
 
 
+def checked_origin(origin: str) -> str:
+    """规整事件 origin：去空白、非空、不含空白或控制字符。
+
+    origin 直接决定 `access_for_origin` 的权限档（FULL / HELD），所以不允许夹带
+    任意文本；具体**构造哪个前缀**由 api 层负责（`feishu:` 的唯一构造点是
+    `notification/application/feishu_inbound.py`），这里只做通用格式兜底。
+    """
+    value = (origin or "").strip()
+    if not value:
+        raise InvalidArgument("origin 不能为空")
+    if any(character.isspace() or ord(character) < 0x20 for character in value):
+        raise InvalidArgument("origin 不能包含空白或控制字符")
+    return value
+
+
 def _message(message: ChatMessage) -> dict:
     return {
         "id": message.id,
@@ -189,12 +204,17 @@ class SendDirective:
         trace_id: str | None = None,
         client_message_id: str | None = None,
         attachments: list[dict] | None = None,
+        origin: str | None = None,
+        event_meta: dict | None = None,
     ) -> dict:
         text = (content or "").strip()
         if not text and not attachments:
             raise InvalidArgument("指令不能为空")
         if client_message_id is not None and not client_message_id.strip():
             raise InvalidArgument("client_message_id 不能为空字符串")
+        # 外部通道（飞书入站）由调用方显式给 origin；不传就是控制台的 `human:{agent_id}`
+        message_origin = checked_origin(origin or f"human:{agent_id}")
+        extra = dict(event_meta or {})
         # 斜杠指令由 `/chat/commands` 解析成会话操作，绝不透传给 CLI：claude 与 codex
         # 的斜杠命令集不同，透传会让同一个入口在两个执行端行为不一致。
         if text.startswith("/"):
@@ -222,7 +242,7 @@ class SendDirective:
             trace_id=trace_id,
             batch_id=batch_id,
             client_message_id=client_message_id,
-            meta={"origin": f"human:{agent_id}"},
+            meta={"origin": message_origin, **extra},
         )
         if not created:
             # 同一 client_message_id 重发：不重复投事件、不重复唤醒（附件跟着已有消息走）
@@ -249,9 +269,10 @@ class SendDirective:
                     "batch_id": batch_id,
                     "client_message_id": client_message_id,
                     "attachments": _attachment_brief(message.attachments),
+                    **extra,
                 },
                 dedupe_key=f"directive:{message.id}",
-                origin=f"human:{agent_id}",
+                origin=message_origin,
                 trace_id=trace_id,
             )
         )

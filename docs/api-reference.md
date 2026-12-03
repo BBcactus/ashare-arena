@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-12-03
+updated: 2026-12-04
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
@@ -142,6 +142,16 @@ code_anchor: [backend/app]
 | GET | `/admin/notifications/stats?since=&until=` | `{total, unread, by_kind: {...}, by_severity: {"0":…}, by_channel: {...}}`，同一套时间范围 |
 | POST | `/admin/notifications/test` | body `{recipient_user_id?, severity?}`；不传收件人 = 按管理员用户名反查 `user_account` 发给自己（查不到 422 `notification.recipient_unresolved`），`severity` 默认 2。写一条 `kind=test` 的站内信，返回 `{id, recipient_user_id, kind, severity, channel, title}`；落审计 `action=notification.test.send` |
 | GET | `/admin/notifications/channels` | `{channels:[{name, enabled, description, configured}]}`；现在只有 `inbox` 的 `enabled`/`configured` 为 true，`webhook`/`email`/`sms` 为 false（配置项不存在即 false） |
+
+### 外部通道入站（/channels/feishu/events）
+
+> 飞书事件订阅回调（事件驱动通道 S2，见 `docs/design/event-driven-channels-feishu.md` §3.2）。
+> **不走 JWT / apikey**：身份由 `X-Lark-Signature`（+ 解密）证明，调用方是飞书服务器。
+> 入口 `backend/app/notification/api/channel_routes.py`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/channels/feishu/events` | 飞书事件回调。`raw_body` 原文验签（`sha256(timestamp + nonce + encrypt_key + body)`），`encrypt_key` 开启时先 AES-256-CBC 解密。`type=url_verification` → 回 `{challenge}`（不落库）；`im.message.receive_v1` 且发送者是 `trusted` 用户且 `chat_id` 已绑定 → 复用 `SendDirective`（私聊）/ `SendRoomMessage`（群聊），回 `{status:"accepted", message_id, deduped, woken_agents}`；同一条飞书 `message_id` 重投按 `client_message_id=feishu:{message_id}` 幂等（`deduped=true`，不产生第二条消息）；bot / 非文本 / 空文本回 `{status:"ignored", reason}`；身份未映射、不可信、会话未绑定或 owner 不一致 → **403 `channel.inbound_rejected`**（detail 带 reason，落审计）。未配置 `FEISHU_VERIFICATION_TOKEN` / `FEISHU_ENCRYPT_KEY` → **503 `channel.not_configured`**；签名错 / 时间戳偏差超 `FEISHU_SIGNATURE_TOLERANCE_SECONDS` → **401 `channel.signature_invalid`** |
 
 ### 用户通道（群聊，S5 + chat-ui P0）
 

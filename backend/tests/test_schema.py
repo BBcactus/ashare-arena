@@ -138,6 +138,10 @@ EXPECTED_TABLES = {
     "leaderboard_snapshot",
     # notification（人侧站内信）
     "notification",
+    # 事件驱动通道（S1 投递账本 + S2 外部 IM 绑定/身份）
+    "event_delivery",
+    "channel_binding",
+    "channel_identity",
 }
 
 # 每一张行情表都必须带 ingested_at（双时间戳铁律，docs/time-semantics.md）
@@ -217,6 +221,10 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "role",
     # notification 是站内信，用 created_at（写入即发生），无 ingested_at
     "notification",
+    # 通道账本是平台内部状态（created_at/updated_at 即写入时间），无采集口径
+    "event_delivery",
+    "channel_binding",
+    "channel_identity",
 }
 
 

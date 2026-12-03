@@ -76,8 +76,12 @@ class AccessLevel(StrEnum):
     HELD = "held"
 
 
-#: owner 直连（人工对话、owner 通道）——当次即 full
-_FULL_ORIGIN_PREFIXES = ("human:", "owner", "chat:")
+#: owner 直连（人工对话、owner 通道）——当次即 full。
+#: `feishu:` 是同一性质的「人发起的指令」，只是经入站适配器进来（S2）；
+#: 它作为 FULL 前缀是一条**安全边界**：全仓只有
+#: `app/notification/domain/channels.py::feishu_origin()` 允许构造这个字符串，
+#: `backend/tests/test_feishu_inbound.py` 用字面量扫描兜住（设计 §3.3）。
+_FULL_ORIGIN_PREFIXES = ("human:", "owner", "chat:", "feishu:")
 
 
 def access_for_origin(origin: str) -> AccessLevel:

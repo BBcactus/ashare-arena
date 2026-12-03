@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-03
+updated: 2026-12-04
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,48 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：飞书接入 S2 入站适配器（origin=feishu 复用 human.directive）（2026-12-04 报）
+
+- **为什么**：飞书用户要能在私聊/群聊里直接给平台 agent 发指令，但**不能新开一条投递链路**
+  ——指令只有一条事实路径（`chat_message` + `human.directive`），否则会出现「同一条指令两条审计、
+  两种权限」。所以入站只做协议层（验签/解密/归一化）与判定（身份/绑定/归属），投递原样复用
+  `SendDirective` / `SendRoomMessage`，只把 `origin` 从 `human:*` 换成 `feishu:{open_id}`。
+- **SDK vs 手写验签（结论：手写）**：飞书 v2.0 事件订阅协议只有两段稳定公开的算法——
+  验签 `sha256(timestamp + nonce + encrypt_key + raw_body)`（与 lark-oapi
+  `EventDispatcherHandler._verify_signature` 同一段拼接、无分隔符），解密 `key=sha256(encrypt_key)` +
+  AES-256-CBC + `iv=密文前 16 字节` + PKCS#7。合计约 40 行、可完全单测；引 lark-oapi 会连带
+  requests/websockets 一整条依赖树，而本仓只需要「收事件」这一侧（出站是 S3）。落地为
+  `notification/infrastructure/feishu_callback.py`，只新增依赖 `cryptography`（pyproject 显式声明）。
+- **入站五步**（`channel_routes.py` → `HandleFeishuInbound`）：①原文验签 + 可选解密 +
+  `type=url_verification` 回 challenge（不落库）②`im.message.receive_v1` 归一化：`@_user_N`
+  换回 `@名字`、`@_all` 记 `is_all_mention`，bot/非文本/空文本回 200 ignored ③身份映射
+  `channel_identity.open_id → user_account`，未映射或 `trusted=false` → 403 ④绑定
+  `channel_binding(chat_id)` → agent/room，并**二次校验绑定 owner == 目标 owner**（防串号），
+  未绑定 → 403（绝不回落到 owner）⑤按「私聊/群聊」分叉调用例，回 `{status, message_id, deduped,
+  woken_agents}`。幂等：`client_message_id = feishu:{message_id}`，同一条飞书消息重投不产生第二条消息。
+- **群聊 @ 的结构化映射**（设计 §3.4）：飞书给的是 open_id，先经 `channel_identity` 换成平台用户，
+  再取「该用户拥有且在本房间」的 agent，作为 `target_agent_ids` 传给 `SendRoomMessage`；
+  `@all` 只有 `binding.metadata.allow_all_mention=true` 才展开，否则落空（不唤醒）；
+  无 @ 时不传 `target_agent_ids`，保持 digest / 不唤醒的老语义。
+- **安全边界**：`shared/events/domain/models.py` 的 `_FULL_ORIGIN_PREFIXES` 加 `feishu:`；
+  唯一构造点是 `notification/domain/channels.py::feishu_origin()`，`tests/test_feishu_inbound.py`
+  用字面量扫描兜住「`app/` 下除四个通道文件外不许出现 `feishu_origin(` 或手拼 `f"feishu:`」。
+  审计保留 origin 原文。
+- **改动落点**：`notification/{domain/channels.py, application/feishu_inbound.py,
+  infrastructure/{models,channel_repository,feishu_callback}.py, api/channel_routes.py}`；
+  `agent/application/chat.py`（`SendDirective` 加可选 `origin`/`event_meta` + `checked_origin()` 共用校验）、
+  `agent/application/rooms.py`（`SendRoomMessage` 加 `target_agent_ids`/`origin`/`event_meta`，
+  `_resolve_targets()` 抽成纯函数）；`shared/events/domain/models.py`；`core/config.py`（`FEISHU_*` 五项）；
+  `main.py` 挂路由；迁移 `20261269_channel_binding`（`channel_binding` / `channel_identity`）；
+  `shared/audit/actions.py` 三个 action 中文名。
+- **范围外的两处（本片必须动，原因记录在此）**：①`tests/test_schema.py` 补登记
+  `event_delivery`（S1 遗漏，基线已红）与两张新表；②`frontend/src/lib/event-catalog.ts` 补
+  `agent.reply` 条目（S1 只加了后端 catalog，前端目录一致性门禁 `test_frontend_event_catalog_matches_backend`
+  一直红）。两处都是既有红门禁，不补则本片门禁无法全绿。
+- **不做**：出站回写（S3）、通知通道（S4）、附件/富文本/线程/撤回（Phase 2）、管理后台绑定配置页。
+- **验证**：见下方门禁输出（ruff / mypy 新文件零新增 / `pytest tests/test_feishu_inbound.py`
+  21 条 + 相邻用例 / `check_docs.py`）。
 
 ### ✅ 已落地：事件中心 P1 未投递原因重算（不落表）（2026-12-03 报）
 

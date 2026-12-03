@@ -19,6 +19,8 @@ dependencies = [
     "pandas>=2.2",
     "mcp>=1.7",
     "pypinyin>=0.53",
+    # 飞书回调加密体解密（AES-256-CBC），见 notification/infrastructure/feishu_callback.py
+    "cryptography>=43",
 ]
 
 [project.optional-dependencies]
