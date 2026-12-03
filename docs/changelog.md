@@ -11,6 +11,36 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：飞书接入 S4 通知派生飞书行（2026-12-04 报）
+
+- **为什么**：S3 的 dispatcher 只消费 `agent.reply` 的卡片行，S1 的账本里也只有 `notification` 记账行——
+  通知（7 类白名单）能落站内信却出不了门。本片把「通知」接到同一条出站账本上：站内信照旧同事务同步写，
+  外部推送另派生一行 `consumer_kind=feishu` 交给 dispatcher 异步发，不占事件发布事务（设计 §4.8）。
+- **通知派生路径**：`dispatch_on_event` → `notify_owner` / `notify_operators` 写站内信 → `_record_notification_deliveries`
+  在 savepoint 外一次 `add_deliveries`：①每封站内信一行 `consumer_kind=notification, status=acked,
+  external_ref=notification.id`（记账「已写过」，dispatcher 不处理）；②同一收件人查
+  `channel_binding(external_type=user, target_kind=user, notify=true, enabled=true, direction 含出站)`，命中则为
+  `open_id` 写一行 `consumer_kind=feishu, status=delivered, payload={receive_id_type:"open_id", title, body}`。
+  同一批里同一 `open_id` 去重（owner 兼任运营者时一条事件只推一次）；绑定查询失败只丢外部行，
+  已写好的站内信账本行照常落。
+- **绑定查询**：`ChannelPort.notification_binding(*, channel, user_id)` + `SqlChannelRepository` 实现，
+  `target_id` 按 `str(uuid)` 比较；`notify=false` / `enabled=false` / direction 只入站在 SQL 层就被排除，
+  与 `outbound_binding` 共用 `ux_channel_binding_active_outbound` 的单选激活约束（至多一条）。
+- **feishu 通知文本分支**：`FeishuReplySender` 先认 `payload.card`（回复，卡片+降级），没有 card 但有
+  `title`/`body` 时拼 `标题\n\n正文` 发 `msg_type=text`（`receive_id_type` 默认 `open_id`）；
+  两者都没有才回 failure，不发空消息。发送失败回 failure，退避/死信复用 dispatcher 现有机制。
+  回复与通知仍是同一个 `feishu` handler，不新增 consumer_kind、不动绑定模型与入站。
+- **不做 / 未验证**：不扩大通知白名单（仍 7 类），「agent 回复」继续走 `agent.reply` 独立路径；
+  真实飞书联调未做（本片只用假适配器验证派生、文本拼装与失败重试）。
+- **改动落点**：`notification/application/dispatch.py`（派生 + `_channel_repo_factory` 测试注入口）、
+  `notification/domain/ports.py`、`notification/infrastructure/channel_repository.py`、
+  `notification/infrastructure/feishu_outbound.py`（`notification_text` + 分支）、
+  `tests/test_event_delivery.py`（命中/未命中/notify=false/查询失败/同 open_id 去重/SQL 条件 6 条）、
+  `tests/test_feishu_outbound.py`（通知文本成功/失败/未知载荷 3 条）、`docs/event-catalog.md`。
+- **验证**：`ruff check` 改动文件全绿；`mypy` 改动源文件零新增（既有存量错误未动）；
+  `pytest tests/test_event_delivery.py tests/test_feishu_outbound.py` 36 passed, 1 skipped（skip 为真库幂等用例）；
+  `python scripts/check_docs.py` 0 error 0 warning。
+
 ### ✅ 已落地：飞书接入 S3 出站回写（dispatcher + 折叠卡片档2）（2026-12-04 报）
 
 - **为什么**：S1 已把 `agent.reply` 写进 `event_delivery`（`consumer_kind=feishu`），S2 已建好

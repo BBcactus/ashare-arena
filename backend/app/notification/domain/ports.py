@@ -129,6 +129,17 @@ class ChannelPort(Protocol):
         不需要在多行之间做选择。
         """
 
+    async def notification_binding(
+        self, *, channel: str, user_id: UUID
+    ) -> ChannelBinding | None:
+        """该用户的激活通知绑定（`external_type=user`、`target_kind=user`、
+        `notify=true`、`enabled=true`、direction 含 outbound）；没有返回 `None`。
+
+        设计 §4.8 的派生口径：通知走「按用户绑定」，不是「按 agent/room 绑定」。
+        `ux_channel_binding_active_outbound(target_kind,target_id)` 保证同一用户
+        至多一条启用的通知绑定，调用方不需要在多行之间做选择。
+        """
+
     async def identity_for(
         self, *, channel: str, external_user_id: str
     ) -> ChannelIdentity | None:

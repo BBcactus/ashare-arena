@@ -189,10 +189,17 @@ Agent 用 `wake_schedule` 声明带 `event_type` 和 `due_at` 的议程，`agend
 
 - **行从哪来**：`agent.reply` 落库后，`PlanChannelDeliveries`（[channels.py](../backend/app/notification/application/channels.py)）写
   单聊 `consumer_kind=user` / 群聊 `consumer_kind=room` 行，以及一条 `consumer_kind=feishu` 行（`consumer_id` 是飞书 `chat_id`）。
+  通知事件由 `dispatch_on_event` 写完站内信后另写通知账本行，见下条。
   `consumer_kind` 取值：`agent / user / room / notification / feishu / webhook`。
-- **feishu 行的载荷**：`{receive_id_type, chat_id, format: "card", card: {title, content, thinking_summary, tool_summary, mentions, …}}`。
-  卡片是 **`msg_type=interactive` 的折叠卡片档2**：最终回复展开，思考/工具两个 `collapsible_panel` 默认收起且只放截断摘要
-  （思考 500 字、工具 20 条，全文只在控制台）。
+- **通知派生**（设计 §4.8）：`dispatch_on_event` 与站内信同事务、只写 DB，补两类行——
+  `consumer_kind=notification, status=acked, external_ref=notification.id`（记账「站内信已写」，dispatcher 不再重复写）；
+  收件人若有 `channel_binding(external_type=user, target_kind=user, notify=true, enabled=true)`，再写一行
+  `consumer_kind=feishu, status=delivered, payload={receive_id_type:"open_id", title, body}`。没有绑定或 `notify=false`
+  不写行（不算漏推）；运营告警（`notify_operators`）同样只对有绑定的用户派生，不群发。
+- **feishu 行的载荷**：回复是 `{receive_id_type, chat_id, format: "card", card: {title, content, thinking_summary, tool_summary, mentions, …}}`；
+  通知是 `{receive_id_type: "open_id", title, body}`。回复卡片是 **`msg_type=interactive` 的折叠卡片档2**：最终回复展开，
+  思考/工具两个 `collapsible_panel` 默认收起且只放截断摘要（思考 500 字、工具 20 条，全文只在控制台）。
+  通知则拼成一条 `msg_type=text` 文本消息（`标题\n\n正文`），发送失败按同一套退避重试。
 - **出站闸门**（`reply_mode`，来自 `channel_binding`）：`mirror` 全回；`mention_only` 只在 `payload.mentions` 非空时回；
   `off` 不回。未过的行直接写 `status=skipped` + `gate`（`binding_off` / `mention_only` / `binding_disabled`），不发 HTTP。
 - **状态机**：`delivered → claimed → consumed → acked`；失败置 `failed`，按 5s/30s/2min/10min/30min 退避重试，

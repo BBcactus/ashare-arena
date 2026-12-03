@@ -41,6 +41,7 @@ __all__ = [
     "FeishuClient",
     "FeishuNotConfigured",
     "FeishuReplySender",
+    "notification_text",
 ]
 
 #: token 提前刷新窗口（秒）
@@ -204,8 +205,22 @@ class FeishuClient:
         return data if isinstance(data, dict) else {}
 
 
+def notification_text(payload: dict[str, Any]) -> str | None:
+    """通知投递行（`payload={title, body}`）→ 一条飞书文本消息。
+
+    通知不是回复：没有折叠面板，也不用卡片，直接用 `text` 消息。只缺标题或
+    正文时发有的那一半；两者都空返回 `None`，由调用方按「载荷不认识」失败，
+    不往飞书发一条空消息。
+    """
+    title = str(payload.get("title") or "").strip()
+    body = str(payload.get("body") or "").strip()
+    if title and body:
+        return f"{title}\n\n{body}"
+    return title or body or None
+
+
 class FeishuReplySender:
-    """`agent.reply` 投递行的 handler：卡片优先，被拒降级纯文本。"""
+    """`event_delivery` 的 feishu handler：回复发卡片（被拒降级文本），通知发文本。"""
 
     def __init__(
         self,
@@ -233,8 +248,33 @@ class FeishuReplySender:
     async def __call__(self, item: DeliveryItem) -> DeliveryResult:
         payload = item.payload or {}
         card = payload.get("card")
-        if not isinstance(card, dict):
-            return DeliveryResult.failure("投递载荷缺少 card 快照")
+        if isinstance(card, dict):
+            return await self._send_reply_card(item, payload, card)
+        text = notification_text(payload)
+        if text is None:
+            return DeliveryResult.failure("投递载荷既无 card 快照，也不是通知文本")
+        return await self._send_notification_text(item, payload, text)
+
+    async def _send_notification_text(
+        self, item: DeliveryItem, payload: dict[str, Any], text: str
+    ) -> DeliveryResult:
+        """通知文本：失败直接回 `failure`，退避重试由 dispatcher 统一处理。"""
+        client = self._client_or_raise()
+        receive_id_type = str(payload.get("receive_id_type") or "open_id")
+        try:
+            message_id = await client.send_text(
+                receive_id=item.consumer_id,
+                receive_id_type=receive_id_type,
+                text=text,
+            )
+        except FeishuApiError as exc:
+            return DeliveryResult.failure(str(exc))
+        return DeliveryResult.success(message_id)
+
+    async def _send_reply_card(
+        self, item: DeliveryItem, payload: dict[str, Any], card: dict[str, Any]
+    ) -> DeliveryResult:
+        """agent 回复卡片：被拒（schema 不兼容）时降级纯文本。"""
         receive_id_type = str(payload.get("receive_id_type") or "chat_id")
         receive_id = item.consumer_id
         client = self._client_or_raise()

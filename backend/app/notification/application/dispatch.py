@@ -16,21 +16,28 @@
 `contest.eliminated` 是 `subject_type="contest"`。所以不能只认 `subject_type=="agent"`：
 先取载荷里的 `agent_id`，再退回主体 id，最后按 `account_id` 反查账户归属的 agent。
 反查不到（无主账户）就跳过——宁可少发一条，也不发给错的人。
+
+通知派生（设计 §4.8）：站内信行之外，还给「有通知绑定的收件人」写一行
+`consumer_kind=feishu` 的待投递行；本模块仍然只写 DB，外部 HTTP 由 dispatcher
+异步发出，不占事件发布事务。
 """
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.notification.domain.channels import FEISHU_CHANNEL
 from app.notification.domain.models import (
     SEVERITY_LABELS,
     Notification,
     NotificationKind,
 )
-from app.notification.domain.ports import NotificationPort
+from app.notification.domain.ports import ChannelPort, NotificationPort
+from app.notification.infrastructure.channel_repository import SqlChannelRepository
 from app.notification.infrastructure.repository import SqlNotificationRepository
 from app.notification.infrastructure.templates import NOTIFY_EVENT_TYPES, render
 from app.shared.events.application.publish import register_event_hook
@@ -156,14 +163,79 @@ async def notify_operators(
     return created
 
 
+#: 按用户查通知绑定所用的通道仓储。生产走 `SqlChannelRepository(session)`；
+#: 测试 monkeypatch 本模块属性注入假仓储（派生只读，不写绑定表）。
+ChannelRepoFactory = Callable[[AsyncSession], ChannelPort]
+_channel_repo_factory: ChannelRepoFactory = SqlChannelRepository
+
+
+async def _feishu_notification_rows(
+    session: AsyncSession,
+    event: EventRecord,
+    created: list[Notification],
+    *,
+    channel_repo_factory: ChannelRepoFactory | None = None,
+) -> list[NewDelivery]:
+    """站内信 → 飞书待投递行（设计 §4.8 第 2 步），只写 DB，HTTP 归 dispatcher。
+
+    口径：收件人有一条 `channel_binding(external_type=user, target_kind=user,
+    notify=true, enabled=true)`（单选激活保证至多一条），就为该绑定的 `open_id`
+    写一行 `consumer_kind=feishu`、`status=delivered`；没有绑定不写行——通知只落
+    站内信，不是「漏推」。
+
+    同一批里两个收件人共用一条绑定时按 open_id 去重（例如 owner 与运营者恰好
+    是同一人）：一条事件对同一飞书会话只推一次。
+    """
+    factory = channel_repo_factory or _channel_repo_factory
+    rows: list[NewDelivery] = []
+    seen: set[str] = set()
+    try:
+        repo = factory(session)
+        for item in created:
+            if getattr(item, "id", None) is None:
+                continue
+            binding = await repo.notification_binding(
+                channel=FEISHU_CHANNEL, user_id=item.recipient_user_id
+            )
+            if binding is None or binding.external_id in seen:
+                continue
+            seen.add(binding.external_id)
+            rows.append(
+                NewDelivery(
+                    event_id=event.id,
+                    consumer_kind=FEISHU_CHANNEL,
+                    consumer_id=binding.external_id,
+                    mode="targeted",
+                    status="delivered",
+                    # 绑定查询已限定 external_type=user，收件人一定是 open_id
+                    payload={
+                        "receive_id_type": "open_id",
+                        "title": item.title,
+                        "body": item.body,
+                    },
+                )
+            )
+    except Exception:
+        # 绑定查询失败只丢外部行：站内信和 notification 账本行照常落
+        logger.warning(
+            "notification feishu delivery derivation failed for event %s",
+            event.id,
+            exc_info=True,
+        )
+        return []
+    return rows
+
+
 async def _record_notification_deliveries(
     store: Any, event: EventRecord, created: list[Notification]
 ) -> None:
-    """站内信写完补投递账本行（设计 §4.8 第 1 步）。
+    """站内信写完补投递账本行（设计 §4.8 第 1、2 步）。
 
-    `external_ref` 指回 `notification.id`：账本回答「谁在哪个通道收到了哪一条」，
-    派生飞书行按 `channel_binding` 另算（S2/S3 本片不做）。
-    账本写失败只告警，不回滚已经落库的站内信。
+    `notification` 行 `status=acked` + `external_ref=notification.id` 只是记账「站内信
+    已经写过」，不是让 dispatcher 再写一遍；`feishu` 行 `status=delivered` 才是给
+    dispatcher 的队列。回调 `add_deliveries` 一次写入，按
+    `(event_id, consumer_kind, consumer_id, mode)` 幂等。账本写失败只告警，
+    不回滚已经落库的站内信。
     """
     rows = [
         NewDelivery(
@@ -178,6 +250,9 @@ async def _record_notification_deliveries(
         for item in created
         if getattr(item, "id", None) is not None
     ]
+    session = getattr(store, "session", None)
+    if session is not None:
+        rows.extend(await _feishu_notification_rows(session, event, created))
     add = getattr(store, "add_deliveries", None)
     if not rows or add is None:
         return

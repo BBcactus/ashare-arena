@@ -22,6 +22,7 @@ from app.agent.application.turns import AppendTurnEvents
 from app.agent.domain.models import ConversationEventKind
 from app.notification.application import dispatch
 from app.notification.application.channels import PlanChannelDeliveries
+from app.notification.domain.channels import FEISHU_CHANNEL, ChannelBinding
 from app.notification.domain.models import Notification
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.catalog import AGENT_REPLY_TYPE
@@ -107,6 +108,77 @@ class FakeSession:
     @asynccontextmanager
     async def begin_nested(self):
         yield self
+
+
+class _EmptyResult:
+    def scalar_one_or_none(self) -> None:
+        return None
+
+
+class _RecordingSession:
+    """只记录 SQL、不连库：用来断言仓储查询的 WHERE 口径。"""
+
+    def __init__(self) -> None:
+        self.statements: list[Any] = []
+
+    async def execute(self, statement: Any) -> _EmptyResult:
+        self.statements.append(statement)
+        return _EmptyResult()
+
+
+class FakeChannelRepo:
+    """按用户返回通知绑定；按 `notify`/`enabled` 过滤，模拟 `notification_binding` 契约。"""
+
+    def __init__(
+        self,
+        bindings: dict[uuid.UUID, ChannelBinding] | None = None,
+        *,
+        error: Exception | None = None,
+    ) -> None:
+        self._bindings = bindings or {}
+        self._error = error
+        self.calls: list[tuple[str, uuid.UUID]] = []
+
+    async def notification_binding(
+        self, *, channel: str, user_id: uuid.UUID
+    ) -> ChannelBinding | None:
+        self.calls.append((channel, user_id))
+        if self._error is not None:
+            raise self._error
+        binding = self._bindings.get(user_id)
+        if binding is None or not binding.notify or not binding.enabled:
+            return None
+        return binding
+
+
+def _feishu_binding(*, notify: bool = True, external_id: str = "ou_owner") -> ChannelBinding:
+    return ChannelBinding(
+        id=3,
+        owner_user_id=user_uuid(7),
+        channel=FEISHU_CHANNEL,
+        external_type="user",
+        external_id=external_id,
+        target_kind="user",
+        target_id=str(user_uuid(7)),
+        direction="both",
+        enabled=True,
+        notify=notify,
+    )
+
+
+def _notification(*, nid: int = 5, title: str = "止损提醒", body: str = "600000 触及止损") -> Notification:
+    return Notification(
+        recipient_user_id=user_uuid(7),
+        kind="risk_warning",
+        severity=0,
+        title=title,
+        body=body,
+        payload={},
+        event_id=11,
+        dedupe_key=uuid.uuid4().hex,
+        id=nid,
+        created_at=NOW,
+    )
 
 
 def _reply_events(store: FakeStore) -> list[EventRecord]:
@@ -324,6 +396,129 @@ async def test_dispatch_records_notification_delivery(monkeypatch) -> None:
     assert rows[0].status == "acked"
     assert rows[0].external_ref == "5"
     assert rows[0].payload == {"notification_id": 5}
+
+
+def _patch_dispatch(
+    monkeypatch,
+    *,
+    created: list[Notification],
+    channel_repo: FakeChannelRepo,
+) -> None:
+    async def fake_notify_owner(session, event, *, repo=None):
+        return created
+
+    async def fake_notify_operators(session, event, *, repo=None):
+        return []
+
+    monkeypatch.setattr(dispatch, "notify_owner", fake_notify_owner)
+    monkeypatch.setattr(dispatch, "notify_operators", fake_notify_operators)
+    monkeypatch.setattr(dispatch, "_channel_repo_factory", lambda session: channel_repo)
+
+
+async def test_dispatch_derives_feishu_row_for_notification_binding(monkeypatch) -> None:
+    """有通知绑定的收件人：站内信之外再派生一行飞书待投递（payload=title/body）。"""
+    store = FakeStore(session=FakeSession())
+    repo = FakeChannelRepo({user_uuid(7): _feishu_binding()})
+    _patch_dispatch(monkeypatch, created=[_notification()], channel_repo=repo)
+    event = _event({"agent_id": str(agent_uuid(1))}, event_type="risk.stop_loss")
+
+    await dispatch.dispatch_on_event(store, event)  # type: ignore[arg-type]
+
+    feishu = [row for row in store.deliveries if row.consumer_kind == FEISHU_CHANNEL]
+    assert len(feishu) == 1
+    row = feishu[0]
+    assert row.consumer_id == "ou_owner"
+    assert row.mode == "targeted"
+    assert row.status == "delivered"
+    assert row.payload == {
+        "receive_id_type": "open_id",
+        "title": "止损提醒",
+        "body": "600000 触及止损",
+    }
+    assert repo.calls == [(FEISHU_CHANNEL, user_uuid(7))]
+    # 站内信的账本行照常落，两个通道各一行且互不覆盖
+    assert [r.consumer_kind for r in store.deliveries] == ["notification", FEISHU_CHANNEL]
+
+
+async def test_dispatch_without_binding_writes_only_notification_row(monkeypatch) -> None:
+    """没有绑定不写飞书行：通知只落站内信，不是「漏推」。"""
+    store = FakeStore(session=FakeSession())
+    repo = FakeChannelRepo()
+    _patch_dispatch(monkeypatch, created=[_notification()], channel_repo=repo)
+    event = _event({"agent_id": str(agent_uuid(1))}, event_type="risk.stop_loss")
+
+    await dispatch.dispatch_on_event(store, event)  # type: ignore[arg-type]
+
+    assert [row.consumer_kind for row in store.deliveries] == ["notification"]
+    assert repo.calls == [(FEISHU_CHANNEL, user_uuid(7))]
+
+
+async def test_dispatch_skips_binding_with_notify_false(monkeypatch) -> None:
+    """绑定了飞书但没勾「接收通知」：不派生，站内信照常。"""
+    store = FakeStore(session=FakeSession())
+    repo = FakeChannelRepo({user_uuid(7): _feishu_binding(notify=False)})
+    _patch_dispatch(monkeypatch, created=[_notification()], channel_repo=repo)
+    event = _event({"agent_id": str(agent_uuid(1))}, event_type="risk.stop_loss")
+
+    await dispatch.dispatch_on_event(store, event)  # type: ignore[arg-type]
+
+    assert [row.consumer_kind for row in store.deliveries] == ["notification"]
+
+
+async def test_dispatch_keeps_notification_row_when_binding_lookup_fails(
+    monkeypatch,
+) -> None:
+    """绑定查询失败只丢外部行，不能把已经写好的站内信账本行一起丢掉。"""
+    store = FakeStore(session=FakeSession())
+    repo = FakeChannelRepo(error=RuntimeError("binding query down"))
+    _patch_dispatch(monkeypatch, created=[_notification()], channel_repo=repo)
+    event = _event({"agent_id": str(agent_uuid(1))}, event_type="risk.stop_loss")
+
+    await dispatch.dispatch_on_event(store, event)  # type: ignore[arg-type]
+
+    assert [row.consumer_kind for row in store.deliveries] == ["notification"]
+    assert store.deliveries[0].external_ref == "5"
+
+
+async def test_dispatch_dedupes_feishu_rows_per_open_id(monkeypatch) -> None:
+    """同一批两条站内信命中同一绑定（owner 兼任运营者）时只推一条飞书。"""
+    store = FakeStore(session=FakeSession())
+    repo = FakeChannelRepo({user_uuid(7): _feishu_binding()})
+    created = [_notification(nid=5), _notification(nid=6, title="数据新鲜度")]
+    _patch_dispatch(monkeypatch, created=created, channel_repo=repo)
+    event = _event({"agent_id": str(agent_uuid(1))}, event_type="risk.stop_loss")
+
+    await dispatch.dispatch_on_event(store, event)  # type: ignore[arg-type]
+
+    feishu = [row for row in store.deliveries if row.consumer_kind == FEISHU_CHANNEL]
+    assert len(feishu) == 1
+    assert feishu[0].payload["title"] == "止损提醒"
+
+
+async def test_notification_binding_query_requires_user_notify_and_enabled() -> None:
+    """仓储查询条件（notify=false 在 SQL 层就被排除，不会走到应用层）。"""
+    from sqlalchemy.dialects import postgresql
+
+    from app.notification.infrastructure.channel_repository import SqlChannelRepository
+
+    session = _RecordingSession()
+    binding = await SqlChannelRepository(session).notification_binding(  # type: ignore[arg-type]
+        channel=FEISHU_CHANNEL, user_id=user_uuid(7)
+    )
+
+    assert binding is None
+    sql = str(
+        session.statements[0].compile(
+            dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+        )
+    )
+    assert "channel_binding.channel = 'feishu'" in sql
+    assert "channel_binding.external_type = 'user'" in sql
+    assert "channel_binding.target_kind = 'user'" in sql
+    assert f"channel_binding.target_id = '{user_uuid(7)}'" in sql
+    assert "channel_binding.notify IS true" in sql
+    assert "channel_binding.enabled IS true" in sql
+    assert "channel_binding.direction IN ('outbound', 'both')" in sql
 
 
 # -- 真库：ON CONFLICT DO NOTHING --------------------------------------------

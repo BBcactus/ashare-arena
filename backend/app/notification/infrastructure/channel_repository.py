@@ -97,6 +97,37 @@ class SqlChannelRepository:
         ).scalar_one_or_none()
         return _binding(row) if row is not None else None
 
+    async def notification_binding(
+        self, *, channel: str, user_id: UUID
+    ) -> ChannelBinding | None:
+        """该用户的激活通知绑定（设计 §4.8）。
+
+        四个条件缺一不可：`external_type=user`（私聊而不是群）、`target_kind=user`
+        （绑定到人）、`notify=true`（勾了「接收通知」）、`enabled=true` 且 direction
+        含出站（没有被新 IM 休眠）。与 `outbound_binding` 共用
+        `ux_channel_binding_active_outbound` 的部分唯一索引，至多一行。
+
+        `target_id` 是文本列（跨域不建外键），UUID 统一 `str()` 比较；脏数据用
+        `order_by(id).limit(1)` 兜底，不让派生炸掉通知链路。
+        """
+        row = (
+            await self.session.execute(
+                select(ChannelBindingRow)
+                .where(
+                    ChannelBindingRow.channel == channel,
+                    ChannelBindingRow.external_type == "user",
+                    ChannelBindingRow.target_kind == "user",
+                    ChannelBindingRow.target_id == str(user_id),
+                    ChannelBindingRow.notify.is_(True),
+                    ChannelBindingRow.enabled.is_(True),
+                    ChannelBindingRow.direction.in_(("outbound", "both")),
+                )
+                .order_by(ChannelBindingRow.id)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        return _binding(row) if row is not None else None
+
     async def identity_for(
         self, *, channel: str, external_user_id: str
     ) -> ChannelIdentity | None:

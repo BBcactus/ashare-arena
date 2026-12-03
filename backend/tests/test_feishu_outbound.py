@@ -468,3 +468,76 @@ async def test_sender_does_not_degrade_on_auth_error() -> None:
     result = await sender(_item())
     assert not result.ok
     assert "99991663" in (result.error or "")
+
+
+# ------------------------------------------------------------- 通知文本分支（S4）
+
+
+def _notification_item(*, payload: dict[str, Any] | None = None) -> DeliveryItem:
+    return DeliveryItem(
+        id=21,
+        event_id=9,
+        consumer_kind=FEISHU_CHANNEL,
+        consumer_id="ou_owner",
+        mode="targeted",
+        payload=payload
+        if payload is not None
+        else {
+            "receive_id_type": "open_id",
+            "title": "止损提醒",
+            "body": "600000 触及止损",
+        },
+        attempts=1,
+        max_attempts=5,
+    )
+
+
+async def test_sender_sends_notification_as_text_message() -> None:
+    """通知走 `text` 消息（不是卡片），收件人是绑定的 open_id。"""
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("tenant_access_token/internal"):
+            return _json({"code": 0, "tenant_access_token": "t", "expire": 7200})
+        sent.append((str(request.url), json.loads(request.content)))
+        return _json({"code": 0, "data": {"message_id": "om_notice"}})
+
+    sender = FeishuReplySender(client=_client(handler), clock=lambda: NOW)
+    result = await sender(_notification_item())
+
+    assert result.ok and not result.degraded
+    assert result.external_ref == "om_notice"
+    url, body = sent[0]
+    assert body["msg_type"] == "text"
+    assert body["receive_id"] == "ou_owner"
+    assert json.loads(body["content"])["text"] == "止损提醒\n\n600000 触及止损"
+    assert "receive_id_type=open_id" in url
+
+
+async def test_sender_notification_failure_is_retryable() -> None:
+    """通知文本发送失败回 failure（不带降级），退避重试交给 dispatcher。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("tenant_access_token/internal"):
+            return _json({"code": 0, "tenant_access_token": "t", "expire": 7200})
+        return _json({"code": 99991400, "msg": "rate limit"}, status=429)
+
+    sender = FeishuReplySender(client=_client(handler), clock=lambda: NOW)
+    result = await sender(_notification_item())
+
+    assert not result.ok
+    assert not result.degraded
+    assert "99991400" in (result.error or "")
+
+
+async def test_sender_rejects_payload_without_card_or_notification_text() -> None:
+    """既不是回复卡片、也没有 title/body：不往飞书发空消息，直接失败。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("未知载荷不应发起 HTTP 请求")
+
+    sender = FeishuReplySender(client=_client(handler), clock=lambda: NOW)
+    result = await sender(_notification_item(payload={"receive_id_type": "open_id"}))
+
+    assert not result.ok
+    assert "通知文本" in (result.error or "")
