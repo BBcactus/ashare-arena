@@ -9,7 +9,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 
 # 事件类型目录（Event Catalog）
 
-> 当前工作树在 `EVENT_SEVERITY` 登记了 **61 类**事件。各表列出默认级别、内置生产路径、可用于过滤的主要 payload 字段和事实去重键。订阅匹配、预算、认领和消费时序见[事件订阅与消费全流程](event-subscription-flow.md)。
+> 当前工作树在 `EVENT_SEVERITY` 登记了 **62 类**事件。各表列出默认级别、内置生产路径、可用于过滤的主要 payload 字段和事实去重键。订阅匹配、预算、认领和消费时序见[事件订阅与消费全流程](event-subscription-flow.md)。
 
 此前审计按当时的 58 类统计，随后迁移清除了 9 个旧类型的显式订阅；历史审计与现行注册表应按对应版本查阅。[目录清理迁移](../backend/alembic/versions/20261246_catclean01_event_catalog_cleanup.py)
 
@@ -72,7 +72,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 
 归档先撤销绑定再发布 `kind=account_archived`；此时账户查询通常返回空集，事实仍保留。金额字符串以分为精度，`amount` 可为 null。[归档顺序](../backend/app/trading/application/binding.py) · [资金事件构造](../backend/app/shared/events/domain/capital_changed.py)
 
-### agent（10 类）
+### agent（11 类）
 
 | type | 中文名 | 级别 | 生产者与触发条件 | payload 主要字段 | 唤醒候选 | dedupe_key |
 |---|---|---|---|---|---|---|
@@ -85,6 +85,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | `agent.self_trigger` | 自建触发 | P2 | `CreateSelfTrigger` 收到自建请求，每 Agent 每日最多 3 条 | 调用方的 payload 加 `reason` | 自建时未自动补 `agent_id` 或 `target_agent_id`；按实际 payload 匹配并抑制刚发布的自身回灌 | `agent.self_trigger:{agent}:{uuid}` |
 | `agent.task_assigned` | 收到任务 | P2 | `AssignTask` 成功派单 | `agent_id, target_agent_id, task_id, from_agent_id, title, depth, deadline` | 接单 Agent，默认订阅 | `task-assigned:{task_id}` |
 | `agent.task_status` | 任务回执 | P2 | 接单方接受、拒绝或完成任务时发送状态回执 | `agent_id, target_agent_id, task_id, status, by_agent_id` | 发起方 Agent，默认未订阅 | `task-status:{task_id}:{status}` |
+| `agent.reply` | Agent 回复 | P2 | `AppendTurnEvents` 物化完一轮回复（单聊 `chat_message` / 群聊 `chat_room_message`）后，用同一个 session 发布；`wake_agents=False`，不唤醒任何 Agent | `agent_id, agent_name?, batch_id, message_id, room_id?, room_name?, content, content_format, mentions, reply_to?, truncated?, thinking_summary?, tool_summary?` | 无（`wake_agents=False`，只供投递账本与外部通道消费） | `reply:{agent_id}:{batch_id}` |
 | `agent.proactive_glance` | 主动看盘 | P2 | `ProactiveGlance` 在交易日 09:50–11:20、13:00–14:50 对 active Agent 抽签（右端不含）。默认每 60 秒一拍、均值 90 分钟，间隔 ≥ 30 分钟，当日最多 3 条（`PROACTIVE_GLANCE_DAILY_CAP` 可调，见 [配置](agent-wake-flow.md)），有待处理唤醒即跳过 | `agent_id, target_agent_id, kind, reason, as_of, daily_used, daily_cap, mean_interval_minutes` | 目标 Agent，默认订阅 | `proactive_glance:{agent}:{yyyyMMddTHHmmss}` |
 
 生命周期操作的 `origin` 为 `user:{owner_user_id}`，缺 owner 时为 `owner`。议程和主动看盘写 `scheduler`，自建/派单/回执/配置申请写 `agent:{发起动作的 Agent}`。`agent.config_changed` 是必订类型，`subscribe_update` 删除全部覆盖它的 pattern 触发必订校验错误。Listener 按 `rebuild_key` 决定会话复用，`rebuild_required` 记录本次变更属性。[生命周期与档案](../backend/app/identity/application/agents.py) · [订阅写入](../backend/app/shared/events/application/subscription.py) · [盯盘写入](../backend/app/agent/application/watchlist.py) · [后台配置](../backend/app/agent/application/admin_agent_ops.py) · [议程与自建](../backend/app/agent/application/wake.py) · [任务](../backend/app/agent/application/tasks.py) · [主动看盘](../backend/app/identity/application/proactive_glance.py) · [配置申请](../backend/app/identity/application/config_requests.py)

@@ -12,6 +12,7 @@ from uuid import UUID
 
 from app.shared.events.domain.models import (
     EventRecord,
+    NewDelivery,
     NewEvent,
     RunRecord,
     WakeItem,
@@ -65,6 +66,13 @@ class EventStorePort(Protocol):
         """追加事件；返回 (事件, 是否新建)。`dedupe_key` 冲突时返回已存在的行。"""
 
     async def get_event(self, event_id: int) -> EventRecord | None: ...
+
+    async def add_deliveries(self, items: Sequence[NewDelivery]) -> int:
+        """批量写投递账本，返回新插入行数。
+
+        唯一键 `(event_id, consumer_kind, consumer_id, mode)` 冲突时静默跳过：
+        事件重放、hook 重入都不应产生重复投递行。
+        """
 
     async def list_events(
         self,

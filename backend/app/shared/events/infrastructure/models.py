@@ -51,6 +51,59 @@ class Event(Base):
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 
+class EventDelivery(Base):
+    """投递账本：一条事件该给哪些 consumer、走到哪一态（设计 §4.4 / §5.1）。
+
+    与 `wake_queue` 分工：`wake_queue` 是 agent 唤醒的**执行队列**，本表是所有
+    consumer（agent/user/room/notification/feishu/webhook）的**投递事实与状态**。
+    内部通道规划时直接写终态 `acked`；外部通道由 dispatcher 走
+    delivered → claimed → consumed → acked，`skipped` / `failed` 是旁路。
+    """
+
+    __tablename__ = "event_delivery"
+    __table_args__ = (
+        UniqueConstraint("event_id", "consumer_kind", "consumer_id", "mode"),
+        Index("ix_event_delivery_due", "status", "next_attempt_at"),
+        Index("ix_event_delivery_event", "event_id"),
+        Index("ix_event_delivery_kind", "consumer_kind", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    event_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("event.id", ondelete="CASCADE"), nullable=False
+    )
+    consumer_kind: Mapped[str] = mapped_column(TEXT, nullable=False)
+    consumer_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    mode: Mapped[str] = mapped_column(TEXT, nullable=False)
+    pattern: Mapped[str | None] = mapped_column(TEXT)
+    gate: Mapped[str | None] = mapped_column(TEXT)
+    status: Mapped[str] = mapped_column(TEXT, nullable=False)
+    outcome: Mapped[str | None] = mapped_column(TEXT)
+    payload: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    attempts: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    max_attempts: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("5"))
+    next_attempt_at: Mapped[datetime | None] = mapped_column(TZ)
+    lease_until: Mapped[datetime | None] = mapped_column(TZ)
+    external_ref: Mapped[str | None] = mapped_column(TEXT)
+    last_error: Mapped[str | None] = mapped_column(TEXT)
+    delivered_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+    claimed_at: Mapped[datetime | None] = mapped_column(TZ)
+    consumed_at: Mapped[datetime | None] = mapped_column(TZ)
+    acked_at: Mapped[datetime | None] = mapped_column(TZ)
+    wake_id: Mapped[int | None] = mapped_column(ID)
+    run_id: Mapped[int | None] = mapped_column(ID)
+    created_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+
+
 class WakePolicy(Base):
     """每个 agent 一条：订阅哪些事件、过滤条件、优先级、注意力预算。"""
 

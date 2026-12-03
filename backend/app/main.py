@@ -109,6 +109,7 @@ from app.notification.api.admin_routes import router as admin_notification_route
 from app.notification.api.routes import router as notification_router
 
 # 通知分发钩子在模块 import 时注册到事件中枢（见 notification/application/dispatch.py）
+from app.notification.application import channels as _notification_channels  # noqa: F401
 from app.notification.application import dispatch as _notification_dispatch  # noqa: F401
 from app.shared.audit.context import (
     client_meta_from_request,

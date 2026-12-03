@@ -862,6 +862,46 @@ as_of           timestamptz -- 事实时点
 created_at      timestamptz
 ```
 
+### event_delivery（投递账本）
+
+一条事件「该给谁、走到哪一态」。`wake_queue` 只管 Agent 唤醒的执行队列；本表覆盖全部
+consumer（`agent` / `user` / `room` / `notification` / `feishu` / `webhook`），是控制台
+「投递矩阵」与外部通道重试的事实来源。状态机：`delivered → claimed → consumed → acked`，
+`skipped` / `failed` 是旁路；内部通道（user/room/notification）规划即终态 `acked`
+（`consumed_at = acked_at = 规划时刻`），不需要 dispatcher 再推。
+
+```
+id              bigint PK
+event_id        bigint      -- FK event.id
+consumer_kind   text        -- agent/user/room/notification/feishu/webhook
+consumer_id     text        -- agent_id / user_id / room_id / notification_id 等
+mode            text        -- subscription/targeted/broadcast/replay/manual
+pattern         text        -- 命中的订阅 pattern（可空）
+gate            text        -- 被闸门拦下的原因，如 binding_off / mention_only / quiet_hours
+status          text        -- delivered/claimed/consumed/acked/skipped/failed
+outcome         text        -- acted/noop/blocked/partial/expired（可空）
+payload         jsonb       -- 投递时的快照（如 {message_id}）
+attempts        int         -- 已尝试次数，默认 0
+max_attempts    int         -- 重试上限，默认 5
+next_attempt_at timestamptz -- 下次可投递时刻（可空）
+lease_until     timestamptz -- dispatcher 认领租约（可空）
+external_ref    text        -- 外部对象 id（chat_message.id / notification.id / 外部消息 id）
+last_error      text
+delivered_at    timestamptz -- 默认 now()
+claimed_at      timestamptz
+consumed_at     timestamptz
+acked_at        timestamptz
+wake_id         bigint      -- 若由某次唤醒触发
+run_id          bigint
+created_at      timestamptz
+updated_at      timestamptz
+```
+
+约束：`UNIQUE (event_id, consumer_kind, consumer_id, mode)`——重放与 hook 重入都靠它幂等
+（写入用 `ON CONFLICT DO NOTHING`）。索引：`ix_event_delivery_due(status, next_attempt_at)`
+（dispatcher 扫到期）、`ix_event_delivery_event(event_id)`、`ix_event_delivery_kind(consumer_kind, status)`。
+语义与设计见 `docs/design/event-driven-channels-feishu.md` §4.4 / §5.1。
+
 ### wake_policy（每个 Agent 最多一份订阅策略）
 ```
 agent_id        uuid PK

@@ -38,6 +38,7 @@ from app.shared.events.domain.catalog import severity_of
 from app.shared.events.domain.liveness import RUN_LIVENESS_CAPABILITY
 from app.shared.events.domain.models import (
     EventRecord,
+    NewDelivery,
     NewEvent,
     RunRecord,
     RunState,
@@ -54,6 +55,7 @@ from app.shared.events.domain.visibility import visible_to_agent
 from app.shared.events.infrastructure.batch_delivery import expire_quotes, freeze_members
 from app.shared.events.infrastructure.models import (
     Event,
+    EventDelivery,
     NewsBatchEvent,
     SubscriptionSkip,
     WakePolicy,
@@ -361,6 +363,52 @@ class SqlEventStore:
     async def get_event(self, event_id: int) -> EventRecord | None:
         row = await self.session.get(Event, event_id)
         return _event(row) if row is not None else None
+
+    async def add_deliveries(self, items: Sequence[NewDelivery]) -> int:
+        """写投递账本；唯一键冲突静默跳过（重放 / hook 重入都不产生重复行）。"""
+        if not items:
+            return 0
+        now = now_utc()
+        values = []
+        for item in items:
+            # 内部通道在规划时就走完生命周期：直接写终态 acked，不留给 dispatcher 再推。
+            terminal = item.status == "acked"
+            values.append(
+                {
+                    "event_id": item.event_id,
+                    "consumer_kind": item.consumer_kind,
+                    "consumer_id": item.consumer_id,
+                    "mode": item.mode,
+                    "pattern": item.pattern,
+                    "gate": item.gate,
+                    "status": item.status,
+                    "outcome": item.outcome,
+                    "payload": uuid_strings(item.payload),
+                    "attempts": item.attempts,
+                    "max_attempts": item.max_attempts,
+                    "external_ref": item.external_ref,
+                    "wake_id": item.wake_id,
+                    "run_id": item.run_id,
+                    "delivered_at": now,
+                    "consumed_at": now if terminal else None,
+                    "acked_at": now if terminal else None,
+                }
+            )
+        stmt = (
+            pg_insert(EventDelivery)
+            .values(values)
+            .on_conflict_do_nothing(
+                index_elements=[
+                    EventDelivery.event_id,
+                    EventDelivery.consumer_kind,
+                    EventDelivery.consumer_id,
+                    EventDelivery.mode,
+                ]
+            )
+            .returning(EventDelivery.id)
+        )
+        result = await self.session.execute(stmt)
+        return len(result.all())
 
     async def list_events(
         self,

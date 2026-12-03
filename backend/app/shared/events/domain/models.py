@@ -123,6 +123,31 @@ class EventRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class NewDelivery:
+    """待写入投递账本的一行（`event_delivery`，设计 §4.4）。
+
+    只描述「这条事件该给谁」；`id` / `delivered_at` / `updated_at` 由库补。
+    内部通道（user/room/notification）规划时就是终态 `acked`，SQL 层会补
+    `consumed_at=acked_at=now`；外部通道（feishu/webhook）由 dispatcher 推进状态机。
+    """
+
+    event_id: int
+    consumer_kind: str
+    consumer_id: str
+    mode: str
+    status: str
+    payload: dict[str, Any] = field(default_factory=dict)
+    pattern: str | None = None
+    gate: str | None = None
+    outcome: str | None = None
+    external_ref: str | None = None
+    attempts: int = 0
+    max_attempts: int = 5
+    wake_id: int | None = None
+    run_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class WakePolicyRecord:
     """agent 的订阅声明（`wake_policy` 行）。"""
 

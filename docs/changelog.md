@@ -11,6 +11,33 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：event_delivery 投递账本 + agent.reply 回复事件（S1）（2026-12-03 报）
+
+- **为什么**：事件驱动通道（控制台/飞书）缺一张「谁收到了、走到哪一态」的事实表；
+  单聊 agent 回复此前完全不产事件，外部通道只能拿 `room.mention` 当源，群里 @ 三人就会
+  推三条重复消息。设计见 `docs/design/event-driven-channels-feishu.md` §4.1–§4.4 / §6 S1。
+- **迁移 `20261268_event_delivery`**：建 `event_delivery`（22 列 + 唯一键
+  `(event_id, consumer_kind, consumer_id, mode)` + 三个索引），down_revision 接
+  `20261267_room_mention_subscription`。只建文件，不在共享库跑 upgrade。
+- **事件中枢**：`EventStorePort.add_deliveries(items)`；SQL 实现批量
+  `INSERT ... ON CONFLICT DO NOTHING`，内部通道写终态 `acked` 并补
+  `consumed_at/acked_at`，返回新插入行数（重放幂等）。
+- **新事件 `agent.reply`**（P2，`origin=agent:{id}`，`dedupe_key=reply:{agent_id}:{batch_id}`）：
+  `AppendTurnEvents` 物化单聊 `chat_message` / 群聊 `chat_room_message` 后，同事务
+  （`commit=False`）、`wake_agents=False` 发布；payload 带截断正文（16k）、
+  `thinking_summary`（首尾约 500 字）与 `tool_summary`（`{name,status,count}`），
+  空正文不物化也不发。`_append_room_reply` 一并返回 `room_name` 供载荷使用。
+- **投递规划**：新增 `notification/application/channels.py` 的 `PlanChannelDeliveries`，
+  `register_event_hook` 注册，只认 `agent.reply`——单聊有 owner 写 `user` 行，群聊写 `room` 行，
+  均 `status=acked`、`external_ref` 指回控制台消息 id；显式忽略 `room.message` / `room.mention`。
+  平台公共 agent（无 owner）不写 user 行。
+- **通知补账本**：`dispatch_on_event` 写完站内信后补
+  `event_delivery(consumer_kind=notification, status=acked, external_ref=notification.id)`；
+  写账本放在 savepoint 外，失败只告警，不回滚站内信。
+- **不做**：飞书入站/出站 dispatcher、`channel_binding` / `channel_identity` 迁移、
+  通知派生飞书行（S2/S3）。
+- **验证**：见本片提交说明（ruff / mypy / pytest / `check_docs.py` / `alembic heads`）。
+
 ### ✅ 已落地：存量 agent 补订 room.mention（2026-12-03 报）
 
 - **痛点**：`room.mention` 是 P0，靠 `DEFAULT_SUBSCRIPTIONS`（按 `EVENT_SEVERITY == 0`

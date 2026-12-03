@@ -34,7 +34,7 @@ from app.notification.domain.ports import NotificationPort
 from app.notification.infrastructure.repository import SqlNotificationRepository
 from app.notification.infrastructure.templates import NOTIFY_EVENT_TYPES, render
 from app.shared.events.application.publish import register_event_hook
-from app.shared.events.domain.models import EventRecord
+from app.shared.events.domain.models import EventRecord, NewDelivery
 from app.shared.kernel.uuid_values import optional_uuid
 
 logger = logging.getLogger(__name__)
@@ -156,6 +156,39 @@ async def notify_operators(
     return created
 
 
+async def _record_notification_deliveries(
+    store: Any, event: EventRecord, created: list[Notification]
+) -> None:
+    """站内信写完补投递账本行（设计 §4.8 第 1 步）。
+
+    `external_ref` 指回 `notification.id`：账本回答「谁在哪个通道收到了哪一条」，
+    派生飞书行按 `channel_binding` 另算（S2/S3 本片不做）。
+    账本写失败只告警，不回滚已经落库的站内信。
+    """
+    rows = [
+        NewDelivery(
+            event_id=event.id,
+            consumer_kind="notification",
+            consumer_id=str(item.recipient_user_id),
+            mode="targeted",
+            status="acked",
+            external_ref=str(item.id),
+            payload={"notification_id": item.id},
+        )
+        for item in created
+        if getattr(item, "id", None) is not None
+    ]
+    add = getattr(store, "add_deliveries", None)
+    if not rows or add is None:
+        return
+    try:
+        await add(rows)
+    except Exception:
+        logger.warning(
+            "notification ledger write failed for event %s", event.id, exc_info=True
+        )
+
+
 async def dispatch_on_event(store: Any, event: EventRecord) -> None:
     """事件中枢的旁路钩子：savepoint 隔离，失败只记日志。
 
@@ -165,10 +198,11 @@ async def dispatch_on_event(store: Any, event: EventRecord) -> None:
     session = getattr(store, "session", None)
     if session is None or not hasattr(session, "begin_nested"):
         return
+    created: list[Notification] = []
     for handler in (notify_owner, notify_operators):
         try:
             async with session.begin_nested():
-                await handler(session, event)
+                result = await handler(session, event)
         except Exception:
             logger.warning(
                 "notification dispatch failed for event %s (%s)",
@@ -176,6 +210,13 @@ async def dispatch_on_event(store: Any, event: EventRecord) -> None:
                 handler.__name__,
                 exc_info=True,
             )
+            continue
+        if isinstance(result, list):
+            created.extend(result)
+        elif result is not None:
+            created.append(result)
+    # 账本在 savepoint 外写：站内信已提交，账本失败只告警（辅助事实）
+    await _record_notification_deliveries(store, event, created)
 
 
 # 事件中枢不依赖本域（shared 是最底层），注册方向反过来：由本域把钩子挂上去。

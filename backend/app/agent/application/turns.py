@@ -37,6 +37,8 @@ from app.agent.domain.ports import (
 )
 from app.agent.domain.web_gate import is_web_tool_name, normalize_web_tool_name
 from app.shared.events.application.publish import PublishEvent
+from app.shared.events.domain.catalog import AGENT_REPLY_TYPE
+from app.shared.events.domain.models import NewEvent
 from app.shared.events.domain.ports import AgentDirectoryPort
 from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import to_beijing_iso
@@ -46,6 +48,13 @@ MAX_TURN_EVENTS = 200
 #: 物化进 `meta.blocks` 的上限：卡片条数与思考全文长度（避免一条消息撑爆）
 MAX_BLOCKS = 20
 MAX_THINKING_CHARS = 8000
+#: `agent.reply.payload.content` 上限（设计 §4.1）：只带截断后的正文给外部通道，
+#: 完整内容留在控制台（`chat_message` / `chat_room_message`）。
+REPLY_CONTENT_CHARS = 16000
+#: `thinking_summary` 保留首尾各一半，合计约 500 字
+REPLY_THINKING_CHARS = 500
+#: `tool_summary` 最多列多少个不同的工具
+REPLY_TOOL_SUMMARY_LIMIT = 20
 
 #: 出网审计的动作码（`app/shared/audit/actions.py` 里有中文名）。
 WEB_FETCH_ACTION = "agent.web.fetch"
@@ -205,7 +214,12 @@ class AppendTurnEvents:
                 # 超时中断标记：单聊物化与群聊回灌写同一份（`partial` / `timed_out`），
                 # 刷新/换端后前端据此展示「已完成的部分 + 被中断」（owner 2026-11-30）。
                 marks = _interruption_marks(done_payload)
-                room_message, room_id = await self._append_room_reply(
+                # 本批已落库事件（含刚补的工具结果）：单聊拼 blocks、群聊做回复摘要，
+                # 两处共用一次查询。
+                turn_events = await self.conversations.list_events(
+                    conversation_id=conversation.id, batch_id=batch_id, limit=5000
+                )
+                room_message, room_id, room_name = await self._append_room_reply(
                     agent_id=agent_id, batch_id=batch_id, text=text, marks=marks
                 )
                 if room_message is not None:
@@ -231,11 +245,7 @@ class AppendTurnEvents:
                     merged_batch_ids = done_payload.get("merged_batch_ids")
                     if isinstance(merged_batch_ids, list) and merged_batch_ids:
                         meta["merged_batch_ids"] = [str(item) for item in merged_batch_ids]
-                    blocks = _collect_blocks(
-                        await self.conversations.list_events(
-                            conversation_id=conversation.id, batch_id=batch_id, limit=5000
-                        )
-                    )
+                    blocks = _collect_blocks(turn_events)
                     if blocks:
                         meta["blocks"] = blocks
                     row, _created = await self.chat.ensure_chat_message(
@@ -253,6 +263,15 @@ class AppendTurnEvents:
                         "created_at": to_beijing_iso(row.created_at) if row.created_at else None,
                         **marks,
                     }
+                await self._publish_reply(
+                    agent_id=agent_id,
+                    batch_id=batch_id,
+                    text=text,
+                    message=message,
+                    events=turn_events,
+                    room_message=room_message,
+                    room_name=room_name,
+                )
 
         return {
             "conversation_id": conversation.id,
@@ -322,19 +341,21 @@ class AppendTurnEvents:
 
     async def _append_room_reply(
         self, *, agent_id: UUID, batch_id: str, text: str, marks: dict | None = None
-    ) -> tuple[dict | None, int | None]:
-        """群聊轮：把回复写回 batch 指定的房间；不是群聊轮或房间已不可写则返回 `(None, None)`。
+    ) -> tuple[dict | None, int | None, str | None]:
+        """群聊轮：把回复写回 batch 指定的房间。
 
-        房间被解散 / agent 被移出成员时退回单聊物化——回复不能凭空丢掉。
+        不是群聊轮或房间已不可写时返回 `(None, None, None)`——房间被解散 / agent 被
+        移出成员退回单聊物化，回复不能凭空丢掉。
         `marks` 是超时中断标记（`partial` / `timed_out`），与单聊物化写同一份 meta。
+        `room_name` 只用于 `agent.reply.payload`（外部通道要展示群名），不改消息契约。
         """
         parsed = parse_room_batch_id(batch_id)
         if not text or parsed is None or self.rooms is None:
-            return None, None
+            return None, None, None
         room_id, _agent = parsed
         room = await self.rooms.get_room(room_id=room_id)
         if room is None or room.archived_at is not None or agent_id not in room.agent_ids:
-            return None, None
+            return None, None, None
         fact = await AppendRoomAgentReply(
             self.rooms, self.events, self.directory
         ).execute(
@@ -347,7 +368,87 @@ class AppendTurnEvents:
             # 这份事务走，不能在这里 commit（否则半轮事件提前落库）
             commit=False,
         )
-        return fact["message"], room_id
+        return fact["message"], room_id, room.name
+
+    async def _publish_reply(
+        self,
+        *,
+        agent_id: UUID,
+        batch_id: str,
+        text: str,
+        message: dict,
+        events: Sequence[object],
+        room_message: dict | None = None,
+        room_name: str | None = None,
+    ) -> None:
+        """物化后同事务发 `agent.reply`（设计 §4.1 / §4.2）。
+
+        `commit=False`：事件与消息同生共死（提交由路由外层负责）。
+        `wake_agents=False`：回复是**输出事实**，不唤醒任何 agent——否则一轮回复会
+        触发下一轮，直接自激。
+
+        正文超限只截断进事件，完整内容仍在控制台消息里；`thinking_summary` /
+        `tool_summary` 是摘要，不是全文。
+        """
+        if self.events is None:
+            return
+        thinking, tools = reply_summaries(events)
+        payload: dict[str, Any] = {
+            "agent_id": str(agent_id),
+            "batch_id": batch_id,
+            "message_id": str(message["id"]),
+            "content": text[:REPLY_CONTENT_CHARS],
+            "content_format": "markdown",
+            "mentions": _reply_mentions(room_message),
+        }
+        agent_name = await self._agent_name(agent_id)
+        if agent_name:
+            payload["agent_name"] = agent_name
+        room_id = message.get("room_id")
+        if room_id is not None:
+            payload["room_id"] = str(room_id)
+            if room_name:
+                payload["room_name"] = room_name
+            reply_to = (room_message or {}).get("reply_to_id")
+        else:
+            reply_to = message.get("reply_to_id")
+        if reply_to:
+            payload["reply_to"] = str(reply_to)
+        if len(text) > REPLY_CONTENT_CHARS:
+            payload["truncated"] = True
+        if thinking:
+            payload["thinking_summary"] = thinking
+        if tools:
+            payload["tool_summary"] = tools
+
+        await self.events.execute(
+            NewEvent(
+                type=AGENT_REPLY_TYPE,
+                subject_type="agent",
+                subject_id=str(agent_id),
+                payload=payload,
+                # 一批一回复 → 一批最多一条；listener 重投同一 batch 也不会重复
+                dedupe_key=f"reply:{agent_id}:{batch_id}",
+                origin=f"agent:{agent_id}",
+            ),
+            commit=False,
+            wake_agents=False,
+        )
+
+    async def _agent_name(self, agent_id: UUID) -> str | None:
+        """agent 展示名（只读投影，可选）；查不到就退回无名字的载荷。"""
+        if self.directory is None:
+            return None
+        try:
+            summary = (await self.directory.get_many([agent_id])).get(agent_id)
+        except Exception:
+            # 名字只是展示字段：读失败不能拖垮本轮回复的物化与事件发布
+            logger.warning(
+                "agent.reply 解析 agent_name 失败 agent=%s", agent_id, exc_info=True
+            )
+            return None
+        name = getattr(summary, "name", None) if summary is not None else None
+        return str(name) if name else None
 
 
 class ListTurnEvents:
@@ -624,6 +725,82 @@ def _collect_blocks(events) -> list[dict]:
         out.append({"type": "thinking", "text": thinking})
     out.extend(cards[:MAX_BLOCKS])
     return out
+
+
+def reply_summaries(events) -> tuple[str | None, list[dict]]:
+    """从本批事件提炼 `agent.reply` 的两个摘要字段（设计 §4.1）。
+
+    - `thinking_summary`：最后一次 `reset` 之后最后一份思考快照，首尾保留约 500 字；
+    - `tool_summary`：按工具名合并 `[{name,status,count}]`，状态取最后一帧。
+
+    只发摘要不发全文：思考与工具流水可能很长，外部通道要的是「这轮做了什么」。
+    """
+    reset_sequence = -1
+    for event in events:
+        if _kind(event) == ConversationEventKind.RESET.value:
+            reset_sequence = event.sequence
+
+    thinking = ""
+    calls: dict[str, dict] = {}
+    for event in events:
+        if event.sequence <= reset_sequence:
+            continue
+        kind = _kind(event)
+        payload = getattr(event, "payload", None) or {}
+        if kind == ConversationEventKind.BLOCK.value:
+            block = payload.get("block")
+            if isinstance(block, dict) and block.get("type") == "thinking":
+                value = str(block.get("text") or "")
+                if value:
+                    thinking = value
+            continue
+        if kind not in (_TOOL_CALL, _TOOL_RESULT):
+            continue
+        # ACP 用 call_id、旧的 CLI 传输用 tool_use_id，两条都认
+        call_id = str(payload.get("call_id") or payload.get("tool_use_id") or "")
+        if not call_id:
+            continue
+        entry = calls.setdefault(
+            call_id,
+            {
+                "name": str(payload.get("name") or payload.get("tool") or "tool"),
+                "status": "",
+            },
+        )
+        status = str(payload.get("status") or "")
+        if status:
+            entry["status"] = status
+
+    merged: dict[str, dict] = {}
+    for entry in calls.values():
+        row = merged.setdefault(
+            entry["name"], {"name": entry["name"], "status": entry["status"], "count": 0}
+        )
+        row["count"] += 1
+        if entry["status"]:
+            row["status"] = entry["status"]
+
+    return _clip_middle(thinking, REPLY_THINKING_CHARS), list(
+        merged.values()
+    )[:REPLY_TOOL_SUMMARY_LIMIT]
+
+
+def _clip_middle(text: str, limit: int) -> str | None:
+    """首尾各留一半，中间用 `…` 表示省略；空串/纯空白返回 `None`。"""
+    value = (text or "").strip()
+    if not value:
+        return None
+    if len(value) <= limit:
+        return value
+    half = max(limit // 2, 1)
+    return f"{value[:half]}…{value[-half:]}"
+
+
+def _reply_mentions(room_message: dict | None) -> list[str]:
+    """群聊回复的 @ 名单（UUID 字符串）；单聊回复没有 mention。"""
+    if not room_message:
+        return []
+    return [str(item) for item in room_message.get("mentions") or []]
 
 
 def _kind(event) -> str:

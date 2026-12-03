@@ -10,6 +10,10 @@ from dataclasses import dataclass
 
 from app.shared.events.domain.models import Severity
 
+#: Agent 一轮回复的输出事实。生产者（turns.py）与消费者（投递规划）共用这个常量，
+#: 避免「reply / replied」两种拼法在各处静默漂移。
+AGENT_REPLY_TYPE = "agent.reply"
+
 # type -> 默认 severity（0=P0 1=P1 2=P2）
 EVENT_SEVERITY: dict[str, int] = {
     # market（行情）
@@ -114,6 +118,8 @@ EVENT_SEVERITY: dict[str, int] = {
     # 两者都是 P2——任务不是安全事件，要排队、走预算闸，也不许抢 P0 通道。
     "agent.task_assigned": int(Severity.P2),
     "agent.task_status": int(Severity.P2),
+    # Agent 回复（事件驱动通道 S1）：输出事实，不唤醒任何 agent（wake_agents=False）。
+    "agent.reply": int(Severity.P2),
     # 随机主动唤醒（item 265）：非静默时段平台按指数到达抽签叫醒 agent「主动看盘」。
     # P2 而不是 P1——它不携带任何业务事实（不是异动信号），跑满一天默认也只有 3 条。
     "agent.proactive_glance": int(Severity.P2),
@@ -189,6 +195,9 @@ EVENT_LABELS: dict[str, EventLabel] = {
     ),
     "agent.task_status": EventLabel(
         "任务回执", "任务被接受/拒绝/完成，投回发起方（不默认订阅，下次唤醒读 task_list）"
+    ),
+    "agent.reply": EventLabel(
+        "Agent 回复", "一轮回复已物化到控制台（单聊 chat_message / 群聊 chat_room_message），供投递账本与外部通道消费"
     ),
     "agent.proactive_glance": EventLabel(
         "主动看盘", "非静默时段平台随机叫醒，看指数/涨跌家数/自选；每日上限服务端可配（默认 3 次）"
@@ -302,6 +311,7 @@ EVENT_ORIGINS: dict[str, str] = {
     "agent.self_trigger": "agent",
     "agent.task_assigned": "agent",
     "agent.task_status": "agent",
+    "agent.reply": "agent",
     "agent.proactive_glance": "scheduler",
     # schedule（节律）——AgendaDispatcher 到点产出
     "schedule.open": "scheduler",
