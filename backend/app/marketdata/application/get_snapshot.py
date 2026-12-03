@@ -52,7 +52,7 @@ _POOL_META = {
 }
 
 _SECTOR_MEMBERS_EVIDENCE = (
-    "本地 sector_member + kline_daily（成分每交易日 16:00 刷新；"
+    "本地 sector_member + kline_daily（成分每周刷新一次，本周未成功时按交易日补跑；"
     "行情取每只成分股最新一根日线，原价不复权）"
 )
 _KIND_LABELS = {"industry": "行业", "concept": "概念"}
@@ -501,7 +501,7 @@ class GetSectorFlow:
 class GetSectorMembers:
     """板块成分股 + 每只成分股最新一根日线（只读库，不打上游）。
 
-    成分关系来自 `sector_member`（每交易日 16:00 整板先删后插）；行情来自
+    成分关系来自 `sector_member`（每周刷新一次，本周未成功时按交易日补跑；整板先删后插）；行情来自
     `kline_daily`，一次 `LEFT JOIN LATERAL` 查询取全板块，避免 N+1。**盘中调用
     拿到的也是最近一根日线（通常是上一交易日收盘），不是实时价**；要实时值用行情接口。
     「最新」是**每只股票各自的最后一根日线**，不是全市场同一交易日：停牌股会停在
@@ -558,7 +558,7 @@ class GetSectorMembers:
             return missing(
                 "sector_members.empty",
                 evidence=_SECTOR_MEMBERS_EVIDENCE,
-                notes=[f"本地 sector_member 没有 {code} 的成分股（每交易日 16:00 刷新）"],
+                notes=[f"本地 sector_member 没有 {code} 的成分股（成分每周刷新一次，16:00 时点，本周未成功时补跑）"],
             )
         quotes = build_member_quote_rows(rows)
         fact: dict = {

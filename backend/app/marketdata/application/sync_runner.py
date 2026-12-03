@@ -64,7 +64,7 @@ ALL_WHAT = (
 )
 EXTRA_WHAT = ("flows", "themes", "minute", "seal")
 #: 日更、且不需要股票池的表（item 115 / 172 / 193）。`overseas` 是 10 条外盘指数、
-#: `margin` 只取上游最新一行、`pool-flow` 从同交易日已落库的四张表派生、
+#: `margin` 写上游最近 5 个交易日（窗口内自愈）、`pool-flow` 从同交易日已落库的四张表派生、
 #: `float-shares` 是全市场证券主数据 + 流通股本（item 193 起新股会 INSERT；任务名沿用历史名，
 #: `securities` 是同一件事的规范别名，两者只跑一次）。
 DAILY_TABLE_WHAT = ("overseas", "margin", "pool-flow", "float-shares", "securities")
@@ -158,9 +158,13 @@ async def run_sync(
     universe: list[str] | None = None,
     seal_slot: str | None = None,
     skip_if_landed: tuple[str, ...] = (),
+    margin_days: int = 5,
     now: datetime | None = None,
 ) -> dict[str, dict]:
     """按 `what` 跑采集，返回 {任务名: 结果 payload}。调用方负责 container 生命周期。
+
+    `margin_days`：`margin` 任务向上游要多少个交易日的行（默认 5，上游 `pageSize`
+    上限 30）。窗口外历史回补用 `--margin-days N`（见 `docs/data-bootstrap.md`）。
 
     `seal_slot`：调度器按任务名（`seal:10:00`）传入的目标时点。**必须显式传**——
     进程重启后补跑时，时钟早已过了时点窗口，靠当下时刻反推会返回
@@ -278,7 +282,7 @@ async def run_sync(
                     "margin",
                     await SyncMarginTrade(
                         eastmoney, repo, container.calendar
-                    ).execute(trade_date=trade_date),
+                    ).execute(trade_date=trade_date, days=margin_days),
                 )
             )
         if "float-shares" in what or "securities" in what:
@@ -355,19 +359,68 @@ async def _record_gaps(
 
     for name, result in tasks:
         try:
-            if result.ok:
-                await recorder.resolve(trade_date=day, data_point=name, now=moment)
-            else:
+            written_days = _written_dates(result.fact)
+            # 只要实际写入了日期就 resolve，**不依赖 result.ok**：margin 部分行被单位
+            # 守卫拒绝时仍会带 gap（ok=False），但 valid 行已经落库。旧实现只在 ok 时
+            # resolve，已写日期的旧缺口会一直留到窗口外才再被看见。
+            # ok 时仍额外 resolve 目标日（任务成功即视为当天已有数据）。
+            resolved_days = ({day, *written_days} if result.ok else set(written_days))
+            for written_day in sorted(resolved_days):
+                await recorder.resolve(
+                    trade_date=written_day, data_point=name, now=moment
+                )
+            if not result.ok and day not in written_days:
+                # 目标交易日没有写入（整轮失败，或被拒的正是目标日）才记缺口。
+                # 已写日期不能因为同日其它行被拒而新记一个「假缺口」；被拒的其它
+                # 日期已有缺口不动，保持未解决。
+                rejected_dates = _rejected_dates(result.fact)
+                detail: dict[str, object] = {
+                    "gap": result.gap,
+                    "evidence": result.evidence,
+                    "served_from": "scheduled_sync",
+                }
+                if rejected_dates:
+                    # 结构化缺口：哪些日期被拒（margin 单位守卫）。文本 gap 仍保留给人读，
+                    # 这里给数据健康/告警按日期消费，不用再解析中文句子。
+                    detail["rejected_dates"] = rejected_dates
                 await recorder.record(
                     trade_date=day,
                     data_point=name,
                     error_type=classify_error(result.gap),
-                    detail={
-                        "gap": result.gap,
-                        "evidence": result.evidence,
-                        "served_from": "scheduled_sync",
-                    },
+                    detail=detail,
                     now=moment,
                 )
         except Exception:
             logger.warning("记录采集缺口失败：%s", name, exc_info=True)
+
+
+def _written_dates(fact: object) -> list[date]:
+    """fact 里 `written_dates`（任务实际写到的交易日）→ date 列表；没有/非法返回空。"""
+    if not isinstance(fact, dict):
+        return []
+    raw = fact.get("written_dates")
+    if not isinstance(raw, list):
+        return []
+    days: list[date] = []
+    for item in raw:
+        try:
+            days.append(date.fromisoformat(str(item)))
+        except ValueError:
+            continue
+    return days
+
+
+def _rejected_dates(fact: object) -> list[str]:
+    """fact 里结构化的 `rejected_dates`（被拒日期，ISO 字符串）→ 合法字符串列表。"""
+    if not isinstance(fact, dict):
+        return []
+    raw = fact.get("rejected_dates")
+    if not isinstance(raw, list):
+        return []
+    days: list[str] = []
+    for item in raw:
+        try:
+            days.append(date.fromisoformat(str(item)).isoformat())
+        except ValueError:
+            continue
+    return days

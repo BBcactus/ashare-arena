@@ -1,0 +1,241 @@
+"""两融缺口当日可见（issue 交付项 D）。
+
+`margin_trade_daily` 的上游只给最近 5 个交易日（T+1 发布）：窗口内漏采下一轮能自愈，
+但任务失败仍必须**当天**可见（否则可能一路拖出窗口）。所以失败必须
+**当天**可见：`run_sync` 的缺口收口（P3 `market_data_gap`）要写一行、并发一条
+`system.data_gap` 事件，16:30 的新鲜度守卫再把它折成 fail 告警。
+
+用共享真库验证 SQL/事件语义；数据点与交易日用探针值，用例结束清理，不碰真数据。
+"""
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from datetime import date, datetime
+
+import pytest
+from sqlalchemy import delete, select, text
+
+from app.marketdata.application import sync_runner
+from app.marketdata.infrastructure.gap_recorder import SqlGapRecorder
+from app.marketdata.infrastructure.models import MarketDataGap
+from app.shared.events.infrastructure.models import Event
+from app.shared.infra.db import session_scope
+from app.shared.kernel.result import missing
+from app.shared.kernel.time import CN_TZ
+
+LOOP_SCOPE = "session"
+#: 探针交易日：远早于真实数据，清理时按它精确删除。
+PROBE_DAY = date(1999, 1, 4)
+PROBE_MOMENT = datetime(1999, 1, 4, 16, 25, tzinfo=CN_TZ)
+DEDUPE_KEY = f"gap:{PROBE_DAY.isoformat()}:margin:"
+
+
+class _Container:
+    """`run_sync` 只用到缺口记录器；采集用例被替换成返回 gap 的假实现。"""
+
+    gap_recorder = SqlGapRecorder()
+    eastmoney = None
+    calendar = None
+
+
+@asynccontextmanager
+async def _fake_scope():
+    yield object()
+
+
+async def _cleanup() -> None:
+    async with session_scope() as session:
+        await session.execute(
+            delete(MarketDataGap).where(
+                MarketDataGap.trade_date == PROBE_DAY,
+                MarketDataGap.data_point == "margin",
+            )
+        )
+        await session.execute(delete(Event).where(Event.dedupe_key == DEDUPE_KEY))
+        await session.commit()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_margin_failure_writes_gap_row_and_data_gap_event(monkeypatch) -> None:
+    try:
+        async with session_scope() as session:
+            await session.execute(text("select 1"))
+    except Exception as exc:  # noqa: BLE001 - 连不上库整个用例 skip
+        pytest.skip(f"需要真库（backend/.env 的 DATABASE_URL）：{exc}")
+
+    await _cleanup()
+    try:
+
+        class _FailingMargin:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            async def execute(self, *, trade_date=None, days: int = 5):
+                return missing(
+                    "两融汇总不可用：所有源均失败", evidence="datacenter", as_of=PROBE_MOMENT
+                )
+
+        monkeypatch.setattr(sync_runner, "SyncMarginTrade", _FailingMargin)
+        monkeypatch.setattr(sync_runner, "SqlSyncRepository", lambda session: object())
+
+        results = await sync_runner.run_sync(
+            _Container(),
+            ["margin"],
+            session_scope=_fake_scope,
+            trade_date=PROBE_DAY,
+            now=PROBE_MOMENT,
+        )
+
+        assert results["margin"]["fact"] is None
+
+        async with session_scope() as session:
+            gaps = (
+                await session.execute(
+                    select(MarketDataGap).where(
+                        MarketDataGap.trade_date == PROBE_DAY,
+                        MarketDataGap.data_point == "margin",
+                    )
+                )
+            ).scalars().all()
+            events = (
+                await session.execute(
+                    select(Event).where(Event.dedupe_key == DEDUPE_KEY)
+                )
+            ).scalars().all()
+
+        assert len(gaps) == 1
+        assert gaps[0].error_type == "all_sources_failed"
+        assert gaps[0].resolved_at is None
+        assert len(events) == 1, "缺口首次出现必须发一条 system.data_gap 事件"
+        assert events[0].type == "system.data_gap"
+        assert events[0].payload["data_point"] == "margin"
+        assert events[0].payload["trade_date"] == PROBE_DAY.isoformat()
+    finally:
+        await _cleanup()
+
+
+class _RecordingRecorder:
+    def __init__(self) -> None:
+        self.resolved: list[tuple[date, str]] = []
+        self.recorded: list[tuple[date, str]] = []
+        self.details: list[dict] = []
+
+    async def resolve(self, *, trade_date, data_point, code="", now=None) -> int:
+        self.resolved.append((trade_date, data_point))
+        return 0
+
+    async def record(self, *, trade_date, data_point, **kwargs) -> bool:
+        self.recorded.append((trade_date, data_point))
+        self.details.append(dict(kwargs.get("detail") or {}))
+        return True
+
+
+async def test_margin_backfill_resolves_gaps_of_older_dates() -> None:
+    """12-02 补回 11-30 / 12-01 后，这两天的 margin 缺口也要 resolve，不能只合上今天。"""
+    from app.shared.kernel.result import ok
+
+    recorder = _RecordingRecorder()
+    container = type("C", (), {"gap_recorder": recorder})()
+
+    today = date(2026, 12, 2)
+    older = [date(2026, 11, 30), date(2026, 12, 1)]
+
+    await sync_runner._record_gaps(
+        container,
+        [
+            (
+                "margin",
+                ok(
+                    {
+                        "trade_date": older[-1].isoformat(),
+                        "written_dates": [d.isoformat() for d in older],
+                    },
+                    as_of=PROBE_MOMENT,
+                ),
+            ),
+            ("pool-flow", ok({"trade_date": today.isoformat(), "rows": 1}, as_of=PROBE_MOMENT)),
+        ],
+        today,
+        PROBE_MOMENT,
+    )
+
+    assert set(recorder.resolved) == {
+        (today, "margin"),
+        (older[0], "margin"),
+        (older[1], "margin"),
+        (today, "pool-flow"),
+    }
+    assert recorder.recorded == []
+
+
+async def test_margin_partial_success_resolves_written_dates_and_keeps_rejected() -> None:
+    """margin 部分成功（有 gap 但 valid 行已写）仍要 resolve 已写日期。
+
+    旧实现只在 `result.ok` 时 resolve：单位守卫拒掉一行、其余行照写时结果是带 gap 的
+    `ok=False`，已写日期的旧缺口会留到第二天仍不可见。被拒日期不能跟着被 resolve。
+    """
+    from app.shared.kernel.result import ToolResult
+
+    recorder = _RecordingRecorder()
+    container = type("C", (), {"gap_recorder": recorder})()
+
+    today = date(2026, 12, 2)
+    written = [date(2026, 11, 28), date(2026, 12, 1), today]
+    rejected = date(2026, 11, 27)
+    result = ToolResult(
+        fact={
+            "trade_date": today.isoformat(),
+            "written": len(written),
+            "written_dates": [d.isoformat() for d in written],
+        },
+        gap=f"1 行金额数量级不像「元」，已跳过：{rejected.isoformat()}",
+        evidence="东财 datacenter RPTA_RZRQ_LSHJ",
+        as_of=PROBE_MOMENT,
+    )
+    assert result.ok is False  # 前提：partial 成功带 gap
+
+    await sync_runner._record_gaps(
+        container, [("margin", result)], today, PROBE_MOMENT
+    )
+
+    # 已写日期逐日 resolve，包括目标日
+    assert set(recorder.resolved) == {(d, "margin") for d in written}
+    # 被拒日期没有被 resolve（它的旧缺口保持未解决）
+    assert (rejected, "margin") not in recorder.resolved
+    # 已写日期不能新记缺口（目标日已写入 → 本轮不写 record）
+    assert recorder.recorded == []
+
+
+async def test_margin_rejected_dates_written_into_gap_detail() -> None:
+    """`rejected_dates` 是机器可读的结构化缺口：文本 gap 之外要落进 detail。"""
+    from app.shared.kernel.result import ToolResult
+
+    recorder = _RecordingRecorder()
+    container = type("C", (), {"gap_recorder": recorder})()
+
+    today = date(2026, 12, 2)
+    rejected = [date(2026, 11, 27), today]
+    result = ToolResult(
+        fact={
+            "trade_date": today.isoformat(),
+            "written": 0,
+            "written_dates": [],
+            "rejected_dates": [d.isoformat() for d in rejected],
+        },
+        gap="2 行金额数量级不像「元」，已跳过：2026-11-27, 2026-12-02",
+        evidence="东财 datacenter RPTA_RZRQ_LSHJ",
+        as_of=PROBE_MOMENT,
+    )
+    assert result.ok is False  # 前提：全被拒 → 目标日没写入 → 记缺口
+
+    await sync_runner._record_gaps(
+        container, [("margin", result)], today, PROBE_MOMENT
+    )
+
+    assert recorder.recorded == [(today, "margin")]
+    assert recorder.details[0]["rejected_dates"] == [
+        "2026-11-27",
+        "2026-12-02",
+    ]
+    # 文本 gap 仍然保留，供人读
+    assert "金额数量级" in recorder.details[0]["gap"]

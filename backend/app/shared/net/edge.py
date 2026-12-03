@@ -5,11 +5,16 @@
 在用的上海电信边缘）后 `ulist/clist/stock/get/kline/fflow` 全部 200。ashare-arena 在
 2026-11-19 晚上复现了同一现象（`Server disconnected without sending a response`）。
 
-做法：进程内把这两个域名解析到一个「已验证可用」的边缘 IP，请求本身不变（URL、SNI、
+2026-12-01：`datacenter-web.eastmoney.com`（龙虎榜 / 两融的上游）没在覆盖内，DNS
+抖动时这两条链路直接失败。现在它也进钉子表，探活走自己的数据接口并解析 JSON
+检查 `success is True`（不再做字节级标记匹配）；候选边缘按该域名自己的 DoH 结果发现，
+不再复用 push2 的。
+
+做法：进程内把域名解析到一个「已验证可用」的边缘 IP，请求本身不变（URL、SNI、
 证书全按域名走）。边缘不通就退回正常 DNS，不会比现在更差。
 
-候选边缘：先钉死的默认表，再用 DoH 查 `push2ex.eastmoney.com`（涨停池那条一直活着）当前
-的边缘 IP —— 同一批 CDN 边缘通常同时服务 push2/push2his，东财换边缘后下次探测自动跟上。
+候选边缘：先钉死的默认表，再用 DoH 查该域名的引流域名当前边缘 IP——同一批 CDN
+边缘通常同时服务同域，东财换边缘后下次探测自动跟上。
 
 配置（`core/config.py`）：
 - `em_edge_enabled`（默认 True）：关掉就不打补丁；
@@ -27,19 +32,79 @@ import ssl
 import threading
 import time
 import urllib.request
+from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
 
+
+@dataclass(frozen=True, slots=True)
+class ProbeSpec:
+    """一台边缘的「探活请求 + 业务成功判据」。
+
+    不同域名的最小可用路径不一样：`push2` 走行情接口、看 `rc == 0`；
+    `datacenter-web` 走数据接口、看 `success is True`。只看 HTTP 200 不够——
+    坏 IP 也可能返回 502 或一份空壳 JSON，所以必须把响应体当 JSON 解析后看字段。
+    """
+
+    path: str
+    field: str
+    expected: object
+
+    def accepts(self, payload: object) -> bool:
+        """响应体必须能解析成 JSON 对象，且指定字段等于期望值。
+
+        布尔字段用 `is` 严格比较：`"success": 1` 不是上游契约里的 `true`，不能算活。
+        """
+        if not isinstance(payload, dict):
+            return False
+        value = payload.get(self.field)
+        if isinstance(self.expected, bool):
+            return value is self.expected
+        return value == self.expected
+
+
+PUSH2_PROBE = ProbeSpec(
+    "/api/qt/ulist.np/get?fltt=2&secids=1.000001&fields=f2", "rc", 0
+)
+#: 两融汇总（`RPTA_RZRQ_LSHJ`）是 datacenter 上最轻的一条报表，一次一行。
+DATACENTER_PROBE = ProbeSpec(
+    "/api/data/v1/get?reportName=RPTA_RZRQ_LSHJ&columns=ALL"
+    "&sortColumns=DIM_DATE&sortTypes=-1&pageNumber=1&pageSize=1&source=WEB&client=WEB",
+    "success",
+    True,
+)
+
+# 2026-12-01 事故补充：`datacenter-web`（龙虎榜 / 两融）不在钉子里，DNS 抖动时
+# 这两条链路直接打穿。下面的 IP 是 2026-12-02 对当前 DNS 返回的 8 个候选逐个做
+# 「TLS 握手 + 证书校验 + JSON 业务响应」实测可用的三台边缘（HTTP 200、success=true、
+# 响应 {version,result{pages,data,count},success,message,code}，单次 89–147ms）。
 DEFAULT_PINS: dict[str, list[str]] = {
     "push2.eastmoney.com": ["61.129.249.5"],
     "push2his.eastmoney.com": ["61.129.249.5"],
+    "datacenter-web.eastmoney.com": [
+        "120.232.98.104",
+        "120.232.98.100",
+        "183.232.174.111",
+    ],
 }
 
-# 拿候选边缘用的「引流域名」：它本身可解析可达，同一批边缘也服务 push2/push2his。
-SEED_HOSTS = ("push2ex.eastmoney.com",)
+PROBE_SPECS: dict[str, ProbeSpec] = {
+    "push2.eastmoney.com": PUSH2_PROBE,
+    "push2his.eastmoney.com": PUSH2_PROBE,
+    "datacenter-web.eastmoney.com": DATACENTER_PROBE,
+}
+DEFAULT_PROBE = PUSH2_PROBE
+
+# 拿候选边缘用的「引流域名」：它本身可解析可达，同一批边缘也服务目标域名。
+# `datacenter-web` 有独立的 CDN 边缘，不能拿 push2 的候选去探它。
+DEFAULT_SEED_HOSTS = ("push2ex.eastmoney.com",)
+DISCOVERY_SEEDS: dict[str, tuple[str, ...]] = {
+    "push2.eastmoney.com": DEFAULT_SEED_HOSTS,
+    "push2his.eastmoney.com": DEFAULT_SEED_HOSTS,
+    "datacenter-web.eastmoney.com": ("datacenter-web.eastmoney.com",),
+}
 DOH_URL = "http://223.5.5.5/resolve?name={host}&type=A"
 
-PROBE_PATH = "/api/qt/ulist.np/get?fltt=2&secids=1.000001&fields=f2"
 PROBE_TIMEOUT = 3.0
 DOH_TIMEOUT = 2.5
 MAX_CANDIDATES = 6
@@ -52,7 +117,8 @@ _pin_override: dict[str, list[str]] | None = None
 _probe_ttl = 600.0
 _state: dict[str, tuple[bool, float]] = {}
 _state_ip: dict[str, str | None] = {}
-_seed_state: tuple[bool, float, tuple[str, ...]] = (False, 0.0, ())
+#: 每个域名各自缓存的 DoH 探测结果；`datacenter-web` 不能复用 push2 的候选。
+_seed_state: dict[str, tuple[bool, float, tuple[str, ...]]] = {}
 
 
 def configure(*, enabled: bool = True, pins: str | dict | None = None, probe_ttl: float = 600.0) -> None:
@@ -82,12 +148,94 @@ def pins() -> dict[str, list[str]]:
     return {k: list(v) for k, v in DEFAULT_PINS.items()}
 
 
-def _probe(host: str, ip: str) -> bool:
-    """直连某台边缘：TLS 握手 + 发一个最小请求，必须 200 且带 `"rc":0` 才算活。
+def _recv_head(tls) -> tuple[bytes, bytes] | None:
+    """读到 `\\r\\n\\r\\n` 为止，返回（响应头, 头之后已收到的字节）；连不上/读空返回 None。"""
+    buf = b""
+    while b"\r\n\r\n" not in buf and len(buf) < 16384:
+        chunk = tls.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    head, separator, rest = buf.partition(b"\r\n\r\n")
+    return (head, rest) if separator else None
 
-    只看状态行不够：随便一个坏 IP 也能拿到 `502 Bad Gateway`（还带东财证书），
-    所以必须看到业务体里的 `"rc":0`。
+
+def _read_chunked(tls, rest: bytes) -> bytes:
+    """解 HTTP/1.1 chunked 传输（CDN 边缘会按需在 chunked / Content-Length 之间切换）。
+
+    原始报文形如 `38d\\r\\n{json}\\r\\n0\\r\\n\\r\\n`，直接 `json.loads` 会解析失败、
+    把真边缘误判成死。
     """
+    body = b""
+    pending = rest
+    while True:
+        while b"\r\n" not in pending:
+            chunk = tls.recv(4096)
+            if not chunk:
+                return body
+            pending += chunk
+        line, _, pending = pending.partition(b"\r\n")
+        try:
+            size = int(line.split(b";", 1)[0].strip() or b"0", 16)
+        except ValueError:
+            return body
+        if size == 0:
+            return body
+        while len(pending) < size + 2:
+            chunk = tls.recv(4096)
+            if not chunk:
+                return body + pending[:size]
+            pending += chunk
+        body += pending[:size]
+        pending = pending[size + 2:]  # 跳过 chunk 结尾的 CRLF
+
+
+def _read_body(tls, head: bytes, rest: bytes) -> bytes | None:
+    """按响应头的传输方式取完整 body：chunked 解块，Content-Length 按长度读，其余读到 EOF。"""
+    headers = {}
+    for line in head.split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        headers[name.strip().lower()] = value.strip().lower()
+    if b"chunked" in headers.get(b"transfer-encoding", b""):
+        return _read_chunked(tls, rest)
+    length = headers.get(b"content-length")
+    if length is not None:
+        try:
+            want = int(length)
+        except ValueError:
+            return None
+        if want < 0:
+            return None
+        body = rest
+        while len(body) < want:
+            chunk = tls.recv(4096)
+            if not chunk:
+                # 声明了 N 字节却只收到 < N：连接被截断或边缘说谎，判死。
+                # 拿半截 body 去 json.loads 可能恰好解析成功（例如截在字符串外），
+                # 那会把坏边缘当成活 IP 钉住。
+                return None
+            body += chunk
+        return body[:want]
+    body = rest
+    while len(body) < 32768:
+        chunk = tls.recv(4096)
+        if not chunk:
+            break
+        body += chunk
+    return body
+
+
+def _probe(host: str, ip: str) -> bool:
+    """直连某台边缘：TLS 握手 + 发一个最小请求，必须 200 且 JSON 业务字段合格才算活。
+
+    只看状态行不够：随便一个坏 IP 也能拿到 `502 Bad Gateway`（还带东财证书）；
+    响应体也可能是空壳/错误页。所以按 `ProbeSpec` 解析 JSON 再看字段
+    （push2 的 `rc == 0` / datacenter 的 `success is True`），不做字节级标记匹配。
+
+    传输层两种都要处理：CDN 边缘可能回 `Transfer-Encoding: chunked`（body 以
+    `38d\\r\\n` 开头），也可能回 `Content-Length`；上游 `Content-Type` 是 `text/plain`。
+    """
+    spec = PROBE_SPECS.get(host, DEFAULT_PROBE)
     sock = None
     try:
         sock = socket.create_connection((ip, 443), timeout=PROBE_TIMEOUT)
@@ -95,17 +243,24 @@ def _probe(host: str, ip: str) -> bool:
         tls = ctx.wrap_socket(sock, server_hostname=host)
         sock = tls
         req = (
-            f"GET {PROBE_PATH} HTTP/1.1\r\nHost: {host}\r\n"
+            f"GET {spec.path} HTTP/1.1\r\nHost: {host}\r\n"
             "User-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
         )
         tls.sendall(req.encode())
-        buf = b""
-        while len(buf) < 8192:
-            chunk = tls.recv(2048)
-            if not chunk:
-                break
-            buf += chunk
-        return buf.startswith(b"HTTP/1.") and b" 200" in buf[:64] and b'"rc":0' in buf
+        head_rest = _recv_head(tls)
+        if head_rest is None:
+            return False
+        head, rest = head_rest
+        if not head.startswith(b"HTTP/1.") or b" 200" not in head[:64]:
+            return False
+        body = _read_body(tls, head, rest)
+        if not body:
+            return False
+        try:
+            payload = json.loads(body.decode("utf-8", "replace"))
+        except ValueError:
+            return False
+        return spec.accepts(payload)
     except OSError:
         return False
     finally:
@@ -116,30 +271,30 @@ def _probe(host: str, ip: str) -> bool:
                 pass
 
 
-def _discover() -> list[str]:
-    """用引流域名查一批当前可达的边缘 IP；查不到就返回空，不影响钉子表。"""
-    global _seed_state
+def _discover(host: str) -> list[str]:
+    """用该域名的引流域名查一批当前可达的边缘 IP；查不到就返回空，不影响钉子表。"""
+    seeds = DISCOVERY_SEEDS.get(host, DEFAULT_SEED_HOSTS)
     with _lock:
-        ok, at, ips = _seed_state
+        ok, at, ips = _seed_state.get(host, (False, 0.0, ()))
         if at and (time.time() - at) < _probe_ttl:
             return list(ips) if ok else []
     found: list[str] = []
-    for host in SEED_HOSTS:
+    for seed in seeds:
         try:
             req = urllib.request.Request(
-                DOH_URL.format(host=host), headers={"User-Agent": "curl/8"}
+                DOH_URL.format(host=seed), headers={"User-Agent": "curl/8"}
             )
             with urllib.request.urlopen(req, timeout=DOH_TIMEOUT) as resp:
                 payload = json.loads(resp.read().decode("utf-8", "replace"))
         except Exception:
-            logger.debug("DoH 查询引流域名失败：%s", host, exc_info=True)
+            logger.debug("DoH 查询引流域名失败：%s（目标 %s）", seed, host, exc_info=True)
             continue
         for ans in (payload or {}).get("Answer") or []:
             ip = str((ans or {}).get("data") or "")
             if (ans or {}).get("type") == 1 and ip.count(".") == 3 and ip not in found:
                 found.append(ip)
     with _lock:
-        _seed_state = (bool(found), time.time(), tuple(found[:MAX_CANDIDATES]))
+        _seed_state[host] = (bool(found), time.time(), tuple(found[:MAX_CANDIDATES]))
     return found[:MAX_CANDIDATES]
 
 
@@ -155,7 +310,7 @@ def host_ip(host: str) -> str | None:
     if warm:
         return warm_ip if ok else None
     cands = list(table.get(host) or [])
-    for ip in _discover():
+    for ip in _discover(host):
         if ip not in cands:
             cands.append(ip)
     for ip in cands[: MAX_CANDIDATES + len(table.get(host) or [])]:
@@ -210,8 +365,8 @@ def status() -> list[dict]:
     seen: dict[str, list[str]] = {}
     for host, cands in pins().items():
         seen[host] = list(cands)
-    for ip in _discover():
-        for host, cands in seen.items():
+    for host, cands in seen.items():
+        for ip in _discover(host):
             if ip not in cands:
                 cands.append(ip)
     for host, cands in seen.items():

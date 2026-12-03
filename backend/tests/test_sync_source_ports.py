@@ -291,6 +291,12 @@ class _History:
     async def successful_results_since(self, *, since: datetime) -> dict[str, Any]:
         return {}
 
+    async def successful_result_variants(self, *, since, task_names):
+        return {name: [] for name in task_names}
+
+    async def attempt_times_since(self, *, since, task_names):
+        return {name: [] for name in task_names}
+
 
 def test_daily_kline_budget_stops_and_task_run_finishes_ok() -> None:
     """预算耗尽：任务正常结束（task_run 记 ok），已拉到的落库，result.stopped="budget"。"""

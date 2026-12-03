@@ -329,6 +329,21 @@ def test_seal_has_no_at_param() -> None:
     assert excinfo.value.code == "datasource.param_not_editable"
 
 
+def test_weekly_datasource_items_show_weekly_label() -> None:
+    """周更端点的展示文案不能再说「每日时点」：列表/详情按每周一次解释。"""
+    for endpoint_id in ("float_shares", "members"):
+        item = build_item(
+            endpoint(endpoint_id), overrides={}, health={}, scheduler_up=False
+        )
+        assert item["weekly"] is True
+        assert item["schedule_label"] == "每周时点"
+        assert item["at"] in {"15:15", "16:00"}
+
+    daily = build_item(endpoint("pools"), overrides={}, health={}, scheduler_up=False)
+    assert daily["weekly"] is False
+    assert daily["schedule_label"] != "每周时点"
+
+
 def test_registry_exposes_upstream_url() -> None:
     """url 是主请求地址（后台只读展示）；派生端点没有独立上游时给 None，不编造。"""
     item = build_item(

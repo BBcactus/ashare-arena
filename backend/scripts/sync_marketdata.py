@@ -4,12 +4,13 @@
     .venv/Scripts/python.exe -m scripts.sync_marketdata --what pools,lhb,sector,index
     .venv/Scripts/python.exe -m scripts.sync_marketdata --what lhb --date 2026-11-18
     .venv/Scripts/python.exe -m scripts.sync_marketdata --what index --index sh --index hs300
+    .venv/Scripts/python.exe -m scripts.sync_marketdata --what margin --margin-days 30   # 窗口外回补
 
 `--what` 取值：`pools`（涨停/炸板/跌停）、`reasons`（同花顺涨停原因）、`lhb`（龙虎榜+席位）、`sector`（板块资金流）、
 `sector-flow`（板块资金流历史回填）、`members`（板块成分股）、`index`（指数全历史日线）、
 `emotion`（盘面情绪日表）、`flows`（个股资金流）、`themes`（题材标签+题材榜）、`minute`（5 分钟线）、
 `seal`（封单快照）、`kline`（个股日线回补最近 30 天，只补缺）、
-`overseas`（10 条外盘指数日线）、`margin`（两融最新一行）、`pool-flow`（按同交易日已落库数据重算池内资金流）、
+`overseas`（10 条外盘指数日线）、`margin`（两融最近 5 个交易日逐行 upsert）、`pool-flow`（按同交易日已落库数据重算池内资金流）、
 `float-shares`（全市场证券主数据 + 流通股本 → `securities`：新股拿到真实上市日才插入，已有行只补
 NULL 上市日、刷 `float_shares`；`securities` 是同一任务的规范别名）。
 默认全跑（不含 flows/themes/minute/seal/kline，它们按池子/全市场逐只取，单独触发更合适；
@@ -67,6 +68,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help=f"指数代码，可重复；默认全部 {DEFAULT_INDEXES}",
     )
+    parser.add_argument(
+        "--margin-days",
+        type=int,
+        default=5,
+        help=(
+            "两融回补窗口（交易日数，1–30）：默认 5；窗口外历史回补用更大值，"
+            "上游 pageSize 上限 30（见 docs/data-bootstrap.md）"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -79,6 +89,12 @@ async def _run(args: argparse.Namespace) -> int:
         return 2
     trade_date = date.fromisoformat(args.date) if args.date else None
     indexes = tuple(args.index) if args.index else DEFAULT_INDEXES
+    if not 1 <= args.margin_days <= 30:
+        print(
+            f"--margin-days 必须在 1–30 之间（上游 pageSize 上限 30），收到 {args.margin_days}",
+            file=sys.stderr,
+        )
+        return 2
 
     container = MarketDataContainer(settings)
     await container.start()
@@ -90,6 +106,7 @@ async def _run(args: argparse.Namespace) -> int:
             trade_date=trade_date,
             indexes=indexes,
             boards=args.board,
+            margin_days=args.margin_days,
         )
     finally:
         await container.stop()

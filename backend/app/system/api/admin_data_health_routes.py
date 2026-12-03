@@ -81,11 +81,28 @@ def _container(request: Request):
     return getattr(request.app.state, "marketdata", None)
 
 
-async def _report(session: AsyncSession, request: Request):
+def _health_report(session: AsyncSession, request: Request) -> GetDataHealth:
+    """构造体检用例：时点检查的时点/开关跟随后台数据接口配置。"""
     calendar = _calendar(request)
     if calendar is None:
         raise DataUnavailable("交易日历不可用，无法判断数据新鲜度")
-    return await GetDataHealth(SqlDataHealthRepository(session), calendar).execute()
+    switch = getattr(request.app.state, "datasource_switch", None)
+    task_switch = getattr(request.app.state, "task_switch", None)
+    return GetDataHealth(
+        SqlDataHealthRepository(session),
+        calendar,
+        schedule_at=switch.job_at if switch is not None else None,
+        schedule_enabled=(
+            lambda name: (
+                (switch is None or switch.job_enabled(name))
+                and (task_switch is None or task_switch.enabled(name))
+            )
+        ),
+    )
+
+
+async def _report(session: AsyncSession, request: Request):
+    return await _health_report(session, request).execute()
 
 
 @router.get("")
@@ -143,7 +160,7 @@ async def admin_data_health_repair_all(
         raise DataUnavailable("交易日历不可用，无法判断数据新鲜度")
     store = SqlDataHealthRepository(session)
     result = await RepairAllDataHealth(
-        GetDataHealth(store, calendar),
+        _health_report(session, request),
         RepairDataHealth(store, _container(request), calendar),
     ).execute(mode=body.mode)
     return api_ok(result.to_payload())

@@ -47,6 +47,12 @@ class _History:
         self.successful_calls.append(since)
         return {}
 
+    async def successful_result_variants(self, *, since, task_names):
+        return {name: [] for name in task_names}
+
+    async def attempt_times_since(self, *, since, task_names):
+        return {name: [] for name in task_names}
+
 
 async def _noop() -> None:
     return None
@@ -257,3 +263,28 @@ def test_zero_threshold_reclaims_everything():
         return await _statuses()
 
     assert _scenario(body) == {old: "error", fresh: "error"}
+
+
+def test_attempt_times_count_error_runs_but_not_running():
+    """周更每日次数：`error` 要计入（重启不能绕过上限），`running` 等孤儿回收后再算。"""
+    now = datetime.now(CN_TZ).replace(microsecond=0)
+    name = f"{PREFIX}weekly"
+    other = f"{PREFIX}other"
+
+    async def body() -> dict[str, list[datetime]] | None:
+        await _insert(name, status="ok", started_at=now - timedelta(minutes=90))
+        await _insert(name, status="error", started_at=now - timedelta(minutes=60))
+        await _insert(name, status="running", started_at=now - timedelta(minutes=30))
+        await _insert(other, status="ok", started_at=now - timedelta(minutes=30))
+        recorder = SqlTaskRunRecorder(scope=_db_session)
+        return await recorder.attempt_times_since(
+            since=now - timedelta(hours=2), task_names=[name]
+        )
+
+    attempts = _scenario(body)
+
+    assert attempts is not None
+    assert list(attempts) == [name]
+    # 新→旧：error(60m) / ok(90m)；running 与其它任务都不算
+    assert len(attempts[name]) == 2
+    assert attempts[name][0] > attempts[name][1]

@@ -6,7 +6,8 @@
   替代逐只 `kline/get`（5900 只、0.9s 节流要 1.5 小时）。只补「库里没有」或
   「行是 volume/amount/close=0 的坏占位」的票，已有正常行不重写；
 - **历史缺口逐只补**：只对「最新日线落在 [beg, end) 之间」的票逐只拉；更早的（停牌 /
-  退市 / 上游缺失）不无限重试，按 `stale_kline` 写进 gap，不伪造 0 值；
+  退市 / 上游缺失）不无限重试，按 `stale_kline` 写进 gap，不伪造 0 值；非快照路径只排队
+  `latest < end` 的 backlog，刷新已齐票要显式传 `refresh_current=True`（默认关）；
 - **只补缺**：默认 `ON CONFLICT (code, trade_date) DO NOTHING`；仅当日快照允许修复
   已知的 0 值占位行（`repair_zero=True`）；
 - **不写未收盘的当日 K 线**：盘中断点续跑时当根 bar 只是半截，写进去就永久错了；
@@ -143,11 +144,17 @@ class CollectDailyKline:
         codes: Sequence[str] | None = None,
         now: datetime | None = None,
         budget_seconds: float | None = None,
+        throttle: float | None = None,
+        force: bool = False,
+        refresh_current: bool = False,
     ) -> DailyKlineCollectResult:
         started = self._clock()
         as_of = now or now_cn()
         cn_now = to_cn(as_of)
         gaps: list[str] = []
+        # 逐只之间的节流：本次调用可覆盖构造时的默认值（`bootstrap_history --throttle`），
+        # 不传则沿用容器里配置的 0.9s。
+        sleep_seconds = self._throttle if throttle is None else max(0.0, throttle)
         if self._source is None:
             return self._result(beg, end, 0, 0, 0, 0, ("未配置行情源，无法回补日线",), as_of)
 
@@ -163,9 +170,14 @@ class CollectDailyKline:
                 )
 
             latest = await repo.kline_latest_dates(universe)  # type: ignore[attr-defined]
+            #: 快照写入**之前**的历史进度。快照只补当日一根，不能拿它冒充「历史已齐」
+            #: （issue #240：空库收盘后跑 bootstrap，所有票被标成已到 end，历史整段空转）。
+            latest_before = dict(latest)
             snapshot_used = False
             snapshot_fetched = 0
             snapshot_written = 0
+            #: 快照实际覆盖到的代码（用于判断「只差当天」的票无需再逐只请求）
+            snapshot_codes: set[str] = set()
             #: 单位可疑、拒绝写入的 bar（最后统一报进 gap）
             suspect: list[DailyBar] = []
 
@@ -187,6 +199,7 @@ class CollectDailyKline:
                     if snapshot.bars:
                         snapshot_used = True
                         snapshot_fetched = len(snapshot.bars)
+                        snapshot_codes = {bar.code for bar in snapshot.bars}
                         if snapshot.failed_pages or snapshot.truncated:
                             gaps.append(
                                 f"daily_snapshot:partial:pages={snapshot.pages},"
@@ -220,9 +233,6 @@ class CollectDailyKline:
                                 repair_zero=True,
                                 source=current_source(),
                             )
-                        # 快照里的票（含已有正常行的）都视为已到 end，后面的逐只只补真正缺口
-                        for bar in snapshot.bars:
-                            latest[bar.code] = end
                         logger.info(
                             "日线快照 %s：上游 %d 行，库内需补 %d 行，写入/修复 %d 行",
                             end,
@@ -235,16 +245,58 @@ class CollectDailyKline:
 
             stale: list[str] = []
             if snapshot_used:
-                # 只需逐只补「最新日期落在本窗口内」的票；更早的是停牌/退市，
-                # 每天重试只会白烧 0.9s × N，按 gap 如实上报。
-                ordered = sorted(
-                    code
-                    for code in universe
-                    if beg <= (latest.get(code) or date.min) < end
-                )
-                stale = [
-                    code for code in universe if (latest.get(code) or date.min) < beg
-                ]
+                # 快照只补「当日这一根」，判断还要不要逐只回补必须用**快照前**的
+                # `latest_before`（issue #240）：
+                # - latest >= end：历史已齐，快照不写、也不逐只拉；
+                # - latest == 上一交易日：只差当天，快照补上即可，不重复逐只请求；
+                # - latest 更早 / 从无数据：窗口内还有缺口，继续逐只回补（空库也在此列，
+                #   不能因为日期小于 beg 就当成停牌）；
+                # - latest < beg 且不在快照里：停牌/退市，记 stale，不每天重试。
+                #
+                # `force=True`（bootstrap 历史回补）或日历不可用（拿不到上一交易日）时，
+                # 关闭上面所有「跳过」优化：所有 latest < end 的票都进逐只回补。
+                # 旧版曾把快照票统一标成 latest=end，旧伤库的形状恰好是
+                # 「只有上一交易日一行 + 快照里有」——不 force 会被永久排除。
+                prev_day = await self._previous_trading_day(end)
+                conservative = force or prev_day is None
+                universe_set = set(universe)
+                if conservative:
+                    # `force=True` 或日历不可用：**不看 `latest` 过滤**，整个 universe 都进逐只回补。
+                    # 旧伤库的形状是「只有当天一行、latest == end、历史全空」，按 latest < end
+                    # 过滤会让 force 也什么都补不到（#240 根因）；日历不可用时同样拿不到
+                    # 「上一交易日」，不能据此判「只差当天」。
+                    stale_codes: set[str] = set()
+                    ordered = sorted(universe)
+                else:
+                    stale_codes = {
+                        code
+                        for code in universe
+                        if (latest_date := latest_before.get(code)) is not None
+                        and latest_date < beg
+                        and code not in snapshot_codes
+                    }
+                    # 上市/复牌很晚的票：窗口内本来就没有历史（latest < beg），今天由快照补上，
+                    # 无需为了一个空窗口逐只打上游。
+                    snapshot_covered = {
+                        code
+                        for code in snapshot_codes & universe_set
+                        if (latest_date := latest_before.get(code)) is not None
+                        and latest_date < beg
+                    }
+                    ordered = sorted(
+                        code
+                        for code in universe
+                        if code not in stale_codes
+                        and code not in snapshot_covered
+                        and (latest_before.get(code) or date.min) < end
+                        and not (
+                            prev_day is not None
+                            and code in snapshot_codes
+                            and (latest_date := latest_before.get(code)) is not None
+                            and prev_day <= latest_date < end
+                        )
+                    )
+                stale = sorted(stale_codes)
                 if stale:
                     sample = "、".join(stale[:5])
                     gaps.append(
@@ -253,15 +305,20 @@ class CollectDailyKline:
                     )
                 pending = len(ordered)
             else:
-                # 批量快照不可用（历史回补 / 盘中 / 快照故障）：保持原行为，
-                # 所有 latest < end 的票按优先级逐只补，预算截断后下一轮接着来。
+                # 批量快照不可用（历史回补 / 盘中 / 快照故障）：只排队 `latest < end`
+                # 的 backlog。已经到 end 的票再逐只请求一遍纯属浪费（一轮几千次上游
+                # 调用，换回 0 行新数据）；确需刷新已齐票（怀疑库内值脏）才显式传
+                # `refresh_current=True`，默认关闭。
                 backlog = [
                     code for code in universe if (latest.get(code) or date.min) < end
                 ]
-                backlog_set = set(backlog)
-                ordered = backlog + [
-                    code for code in universe if code not in backlog_set
-                ]
+                if refresh_current:
+                    backlog_set = set(backlog)
+                    ordered = backlog + [
+                        code for code in universe if code not in backlog_set
+                    ]
+                else:
+                    ordered = backlog
                 pending = len(backlog)
 
             fetched = snapshot_fetched
@@ -330,8 +387,8 @@ class CollectDailyKline:
                         fetched,
                         inserted,
                     )
-                if self._throttle and index < len(ordered):
-                    await asyncio.sleep(self._throttle)
+                if sleep_seconds and index < len(ordered):
+                    await asyncio.sleep(sleep_seconds)
 
             if buffer:
                 inserted += await repo.upsert_kline_daily(  # type: ignore[attr-defined]
@@ -365,6 +422,17 @@ class CollectDailyKline:
             snapshot=snapshot_written,
             stale=len(stale),
         )
+
+    async def _previous_trading_day(self, day: date) -> date | None:
+        """`day` 之前最近的交易日；日历不可用返回 None（保守：按需要回补处理）。"""
+        if self._calendar is None:
+            return None
+        try:
+            calendar = await self._calendar.get_calendar()
+            return calendar.prev_trading_day(day)
+        except Exception as exc:  # noqa: BLE001 — 只影响「只差当天」的跳过优化
+            logger.warning("日线快照拿不到上一交易日，保守逐只回补: %s", exc)
+            return None
 
     async def _is_trading_day(
         self, day: date, as_of: datetime, gaps: list[str]

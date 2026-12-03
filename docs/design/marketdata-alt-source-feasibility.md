@@ -205,7 +205,7 @@ code_anchor: [backend/app/marketdata/infrastructure/eastmoney.py, backend/app/ma
 ### 5.1 东财现状
 
 - `get_sector_members`（`eastmoney.py:1478`）走 `push2/api/qt/clist/get`，`fs=b:BKxxxx`，字段 `f12,f14,f2,f3,f6,f8`（代码/名称/价/涨跌幅/成交额/换手），每页 100。
-- 同步任务 `backend/app/marketdata/application/sync.py:369` 每交易日 16:00 刷新 `sector_member`。
+- 同步任务 `backend/app/marketdata/application/sync.py:372` 每周刷新一次 `sector_member`（本周尚无成功记录时按交易日补跑，16:00 时点）。
 - 现状：`push2` 不可达，成分刷新失败。
 
 ### 5.2 候选实测

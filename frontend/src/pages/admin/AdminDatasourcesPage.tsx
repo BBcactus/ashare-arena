@@ -522,7 +522,9 @@ export function AdminDatasourcesPage() {
                       </TableCell>
                       <TableCell className="align-top text-xs text-muted-foreground">
                         <div className="whitespace-nowrap tabular-nums">
-                          {item.at ?? item.schedule_label}
+                          {item.weekly
+                            ? `每周 ${item.at ?? ""}`
+                            : (item.at ?? item.schedule_label)}
                         </div>
                         <div
                           className="max-w-[180px] truncate font-mono text-[11px]"
@@ -694,6 +696,8 @@ export function AdminDatasourcesPage() {
                 <Field
                   label="时点"
                   value={`${detail.at ?? "—"} · ${detail.schedule_label}${
+                    detail.weekly ? "（本周未成功时按交易日补跑）" : ""
+                  }${
                     detail.limits.at?.min
                       ? `（不早于 ${detail.limits.at.min}${
                           detail.limits.at.max

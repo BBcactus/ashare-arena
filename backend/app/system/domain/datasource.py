@@ -123,6 +123,8 @@ class EndpointSpec:
     # None 只给「本地派生、不直接打上游」的端点（pool_flow / seat-stats）。
     capability: DataCapability | None = None
     extra_capabilities: tuple[DataCapability, ...] = ()
+    #: 每周成功一次即可（本周未成功时按交易日补跑）；后台据此显示「每周时点」。
+    weekly: bool = False
 
     @property
     def config_prefix(self) -> str:
@@ -198,6 +200,7 @@ def _daily(
     at_editable: bool = True,
     job_names: tuple[str, ...] = (),
     note: str | None = None,
+    weekly: bool = False,
 ) -> EndpointSpec:
     return EndpointSpec(
         id=id,
@@ -215,6 +218,7 @@ def _daily(
         note=note,
         capability=capability,
         extra_capabilities=extra_capabilities,
+        weekly=weekly,
     )
 
 
@@ -328,10 +332,11 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         at_min=time(15, 10),
         at_max=time(15, 30),
         job_names=("float-shares",),
+        weekly=True,
         note=(
-            "排行的换手率分母。必须早于 15:30 的日线定格（KLINE_READY），"
-            "否则会出现「日线有了、分母还没有」的空窗；停牌/无价只让股本保持 NULL，"
-            "上市日照写；已有非空 listed_date 一律不覆盖"
+            "排行的换手率分母。**每周成功一次即可**（本周未成功时按交易日补跑）："
+            "必须早于 15:30 的日线定格（KLINE_READY），否则会出现「日线有了、分母还没有」"
+            "的空窗；停牌/无价只让股本保持 NULL，上市日照写；已有非空 listed_date 一律不覆盖"
         ),
     ),
     _daily(
@@ -407,6 +412,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         url="https://push2.eastmoney.com/api/qt/clist/get",
         at_min=time(16, 0),
         job_names=("members",),
+        weekly=True,
+        note="**每周成功一次即可**（本周未成功时按交易日补跑）；成分是当前状态快照，变化很慢",
     ),
     _daily(
         "pool_flow",
@@ -419,7 +426,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         job_names=("pool-flow",),
         note=(
             "不新增上游请求：吃当天已落库的 zt_pool/zb_pool/dt_pool(15:05)、stock_flow(15:20)、"
-            "sector_flow_daily(15:40)、sector_member(16:00)，故必须排在这四个之后"
+            "sector_flow_daily(15:40)、sector_member(周更，16:00 时点)，故必须排在这四个之后"
         ),
     ),
     _daily(
@@ -442,12 +449,13 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         time(16, 25),
         "margin",
         capability=DataCapability.MARGIN,
-        description="东财 datacenter RPTA_RZRQ_LSHJ 最新一行，落 margin_trade_daily",
+        description="东财 datacenter RPTA_RZRQ_LSHJ 最近 5 个交易日逐行，落 margin_trade_daily",
         url="https://datacenter-web.eastmoney.com/api/data/v1/get",
         at_min=time(16, 25),
         job_names=("margin",),
         note=(
-            "T+1 发布：取到的最新一行是上一交易日；排在 16:30 新鲜度守卫前（16:25 跑）。"
+            "T+1 发布：取到的最新一行是上一交易日；每轮重写最近 5 个交易日（窗口内漏采下一轮自愈）。"
+            "排在 16:30 新鲜度守卫前（16:25 跑）。"
             "北向成交额 / 额度余额 / 两融标的数结构性不可得（2024-08 起停发、额度不再披露、"
             "标的数不在该报表内），三列已从表里删掉，不做 gap"
         ),

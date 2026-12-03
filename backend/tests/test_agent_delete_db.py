@@ -69,6 +69,21 @@ def _user_ctx() -> UserContext:
     )
 
 
+class _EmptyMarket:
+    """删除路由只读 `.market` 的存在；真走到收口时也只要 `quotes`，回空表不摸上游。
+
+    本文件不跑 lifespan，`app.state.trading` 不会被装配；这里补最小 stub，
+    避免删除用例依赖「别的模块先设置过」的执行顺序。
+    """
+
+    async def quotes(self, codes: list[str]) -> dict[str, Any]:
+        return {}
+
+
+class _TradingStub:
+    market = _EmptyMarket()
+
+
 @pytest_asyncio.fixture(loop_scope=LOOP_SCOPE)
 async def delete_client() -> AsyncIterator[AsyncClient]:
     """真 app + 冒充业主的 `require_user`；不跑 lifespan（删除用例不依赖容器）。
@@ -85,6 +100,12 @@ async def delete_client() -> AsyncIterator[AsyncClient]:
     except Exception as exc:  # noqa: BLE001 - 任何连库失败都只表示「本机无库」
         pytest.skip(f"删除链路真库用例需要 backend/.env 的 DATABASE_URL：{exc}")
 
+    # 删除路由要读 `request.app.state.trading.market`（生产由 lifespan 装配）。
+    # 用完还原，不让 stub 泄漏给其它模块。
+    had_trading = hasattr(app.state, "trading")
+    previous_trading = getattr(app.state, "trading", None)
+    app.state.trading = _TradingStub()
+
     app.dependency_overrides[require_user] = _user_ctx
     try:
         async with AsyncClient(
@@ -94,6 +115,10 @@ async def delete_client() -> AsyncIterator[AsyncClient]:
             yield client
     finally:
         app.dependency_overrides.pop(require_user, None)
+        if had_trading:
+            app.state.trading = previous_trading
+        else:
+            del app.state.trading
 
 
 async def _spawn(
@@ -224,15 +249,26 @@ async def _spawn(
 
 
 async def _cleanup(temp: TempAgent) -> None:
-    """软删路径留下的行也清掉；删已不存在的行是 no-op。顺序遵守 FK（持仓→账户）。"""
+    """软删路径留下的行也清掉；删已不存在的行是 no-op。顺序遵守 FK（持仓→账户）。
+
+    账户侧要按生产 `user_purge` 的顺序先清引用行再删 `capital_account`：本机若有
+    真服务在跑，它的 matcher 每 3 秒会给所有有持仓的账户补一行 `oms_roll`（T+1 幂等标记），
+    漏删就会在删账户时吃 FK violation。
+    """
     async with session_scope() as session:
         params = {"aid": temp.agent_id, "pid": temp.principal_id, "acc": temp.account_id}
+        account_rows: tuple[str, ...] = ()
+        if temp.account_id is not None:
+            account_rows = (
+                "DELETE FROM risk_breaker WHERE account_id = :acc",
+                "DELETE FROM oms_order WHERE account_id = :acc",
+                "DELETE FROM oms_roll WHERE account_id = :acc",
+                "DELETE FROM oms_position WHERE account_id = :acc",
+                "DELETE FROM capital_account WHERE id = :acc",
+            )
         for sql in (
             "DELETE FROM agent_account_binding WHERE agent_id = :aid",
-            "DELETE FROM oms_position WHERE account_id = :acc"
-            if temp.account_id is not None
-            else None,
-            "DELETE FROM capital_account WHERE id = :acc" if temp.account_id is not None else None,
+            *account_rows,
             "DELETE FROM note WHERE agent_id = :aid",
             "DELETE FROM wake_policy WHERE agent_id = :aid",
             "DELETE FROM pairing_code WHERE agent_id = :aid",

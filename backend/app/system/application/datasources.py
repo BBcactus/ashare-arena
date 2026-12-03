@@ -278,7 +278,11 @@ def build_item(
         "description": spec.description,
         "url": spec.url,
         "schedule": spec.schedule,
-        "schedule_label": SCHEDULE_LABELS.get(spec.schedule, spec.schedule),
+        "schedule_label": (
+            "每周时点" if spec.weekly else SCHEDULE_LABELS.get(spec.schedule, spec.schedule)
+        ),
+        # 周更任务：本周尚无成功记录时按交易日补跑，成功后本周不再跑
+        "weekly": spec.weekly,
         # 展示「生效时点」而不是注册表默认：后台改了就立刻在这里看到
         "at": effective.get(PARAM_AT) or _at_label(spec.at),
         "job_names": list(spec.job_names),

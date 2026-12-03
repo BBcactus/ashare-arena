@@ -86,7 +86,7 @@ code_anchor: [backend/app/marketdata]
 |---|---|---|
 | 证券主数据 | `securities` | 全市场 5927 只代码/名称 |
 | K 线 | `kline_daily`（656 万根，前复权）`index_kline` | 指数与个股分表（000001 撞号） |
-| 板块 | `sector_daily`（含 `kind`）`sector_members` | 行业/概念/申万四口径水位 |
+| 板块 | `sector_daily`（含 `kind`）`sector_member` | 行业/概念/申万四口径水位 |
 | 涨停池 | `zt_pool` `zb_pool` `dt_pool` | 涨停/炸板/跌停池（15 日回溯） |
 | 竞价 | `auction_daily` `auction_runs` | 集合竞价快照 + 流水 |
 | 资讯 | `news` | `id` 前缀 `cls-/wscn-/ths-/em-` |

@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-02
+updated: 2026-12-03
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,232 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：第 8 轮收尾小修（kline 文档纠偏 / refresh-current 入口 / margin days 校验 / weekly 缺口测试）（2026-12-03 报）
+
+- **kline 文档纠偏**：`docs/data-bootstrap.md` 原写「非快照分支把已齐票排在队尾」，与第 8 轮
+  后的默认相反；改为只排 `latest < end`，并说明 `refresh_current=True` 只补窗口空洞、
+  **不覆盖已存在的脏值**（`upsert_kline_daily` 默认 `ON CONFLICT DO NOTHING`）。
+  `scripts/bootstrap_history.py` 新增 `--refresh-current`（默认关）作为生产入口。
+- **margin days 用例层校验**：`SyncMarginTrade.execute` 对 `days` 做 1–30 校验（上游
+  `pageSize` 上限），非法值抛 `InvalidArgument`；CLI 原有校验不变。
+- **weekly 缺口分支补测**：`WEEKLY_MANUAL_BYPASS_CAP=false` 且 `attempt_times_since`
+  读失败时，手动触发返回 409 `weekly_history_unavailable`，任务不启动、不记账。
+- **文案与契约小一致**：`next_run=null` 的页面展示统一为「—」；`GET /system/schedule`
+  文档补 `weekly_history_ready` / `weekly_attempts` / `retry_wait_seconds`；前端
+  `AdminTask` 类型补 `weekly_history_ready`。
+- 测试：`test_daily_tables_sync.py`（days 0/-1/31 拒绝、30 合法）、`test_scheduler.py`
+  （尝试历史读失败时拒绝手动触发）。未 commit / push / PR；无迁移、无部署配置改动。
+
+### ✅ 已落地：剩余可优化项第 8 轮（gather 收尾 / margin 结构化 / weekly 就绪 / kline 重复请求 / 手动上限开关）（2026-12-03 报）
+
+- **sector-flow / minute 的 gather 收尾**：`SyncSectorFlowHistory`（`concurrency=2`）与
+  `SyncMinuteBars`（`concurrency=4`）此前在共享 `AsyncSession` 上并发 `execute`，且
+  `asyncio.gather` 失败时不取消兄弟协程。抽出 `gather_cancel_siblings`（失败那一帧同步
+  cancel 兄弟 + 返回前 await 全部收尾），取数保持并发、共享 session 上的写用 `asyncio.Lock`
+  串行。`SyncSectorMembers` 改用同一 helper（行为不变）。性能取舍：写只是每板块/每只的一条
+  upsert，串行不改变以网络为主的整体窗口；不引入每任务独立 session（连接数与时序复杂度
+  换不来可测收益）。
+- **margin 结构化拒收 + 历史回补入口**：`SyncMarginTrade` 的 fact 新增
+  `rejected_dates`（ISO 列表），`sync_runner._record_gaps` 把它写进缺口 `detail`
+  （文本 gap 保留）；`sync_marketdata --margin-days N`（1–30，默认 5）透传到
+  `SyncMarginTrade(days=N)`，用于窗口外历史回补（`docs/data-bootstrap.md`）。
+- **weekly 启动恢复前的状态准确性**：`DataScheduler.status()` 在 `_ensure_week_history`
+  完成前对周更任务返回 `weekly_history_ready=false` + `weekly_attempts=null` +
+  `retry_wait_seconds=null`，`ListTasks` 据此把 `next_run` 置 null（页面显示「—」而不是
+  假时点）；恢复完成后恢复正常。
+  非周更任务 `weekly_history_ready=null`，既有字段含义不变。
+- **kline 非快照分支不再重拉已齐票**：`CollectDailyKline` 非快照路径只排队 `latest < end`
+  的 backlog；刷新已齐票改为显式 `refresh_current=True`（默认关）。旧行为是每轮把几千只
+  已齐代码再请求一遍、写回 0 行新数据。
+- **手动触发每日上限可配置**：新增 `WEEKLY_MANUAL_BYPASS_CAP`（默认 true = 现行人工覆盖
+  语义；false = 当天已达 4 次上限时手动触发返回 409 `weekly_daily_cap`，无法从 task_run
+  确认次数时也拒绝）。
+- 测试：`test_sync_usecases.py`（sector-flow / minute 的取消 + 共享 session 串行）、
+  `test_daily_tables_sync.py`（rejected_dates / days=8 / CLI 透传）、
+  `test_margin_gap_alert.py`（detail 结构化）、`test_scheduler.py` + `test_admin_tasks.py`
+  （就绪前/后、bypass true/false）、`test_collect_daily_kline.py`（只请求落后代码、
+  `refresh_current` 显式开启）。未 commit / push / PR；无迁移、无部署配置改动。
+
+### ✅ 已落地：周更手动尝试与自动尝试统一口径（2026-12-03 报）
+
+- 根因：尝试账本有两套算法。进程内只有 `tick` 自动分支把尝试写进 `_weekly_failures`；
+  `run_now`（`trigger=manual`）失败不写。但重启恢复走 `attempt_times_since`，它把**所有
+  trigger** 的 `ok`/`error` 行都计入。后果：手动失败后运行中的 gate 看不到这次尝试、可能
+  立即自动重跑；重启后同一批记录又开始占用退避与每日上限，重试时机前后不一致。
+- 选择「**全部计入**」：`run_now` 与定时触发落的 `task_run` 行本就同构，重启恢复也无从区分
+  trigger；反过来按 trigger 过滤会让「手动重试」变成绕过退避的后门。口径统一为
+  「每次真正启动的周更尝试（成功/失败、手动/自动）都记一次」。
+  - 进程内两个启动分支各记一次尝试：`tick` 自动分支沿用 tick 的 `moment`，`run_now`
+    手动分支用 `now_cn()`；记录点都在「真正启动、条件全部通过之后」，被拦下不算。
+  - `_ensure_week_history` 恢复时仍以 task_run 为准（`attempt_times_since` 不按 trigger
+    过滤），与进程内账本同源同口径。
+  - 手动成功与自动成功一样写 `_week_done`（`_run` 里本来就不分 trigger，本片补测试锁定）。
+  - 手动触发本身不被每日上限拒绝（人工覆盖：修好上游后可立即重跑），但它会消耗当天的
+    自动重试额度；文档写明见 `docs/collection-schedule.md`。
+- 测试（`backend/tests/test_scheduler.py`）：手动失败后自动 gate 退避内不放行、过退避放行；
+  重启前后对同一条手动失败记录的 gate 判定逐点一致；4 次手动失败打满日上限后自动 tick
+  不再跑（重启后同样）；手动成功写 `_week_done` 且本周不再自动跑。前三条在旧实现上必红。
+- 未 commit / push / PR；无迁移、无部署配置改动。
+
+### ✅ 已落地：审查返工第 3 轮——核对 1–9、补 gather 取消、周更 partial 口径、表名回归（2026-12-02 报）
+
+- 背景：上一轮 worker 在写报告前连接中断，工作树里已有 P0/P1 的大部分实现但未报告。本片先逐项核对
+  1–9，保留已实现且测试有效的部分，修掉不完整/伪回归/新引入的问题，再补测试。未 commit / push / PR。
+- **核对结论（原有 vs 本片补）**：
+  - 原有（上一轮已实现、测试有效，未改）：①force 绕过 `latest < end` + 预算续跑；②周更 `fact=None+gap`
+    视为未完成、退避 30m→1h→2h→4h、每天最多 4 次；④周更 `await` 后重查 `_running`/`_week_done`；
+    ⑤edge 分块传输解析；⑥两融 `COALESCE` 保留旧金额；⑦按 `written_dates` 一并 resolve 跨日缺口；
+    ⑧本周内「存在一次完整成功」判定；⑨大部分文档纠正。
+  - 本片补：③`SyncSectorMembers` 的兄弟协程取消（原注释声称 gather 会取消，实际不会）；②
+    `SyncSecurities` 的 `partial` 不再把常态 `skipped_no_date` 当失败；⑨补掉 `sector_member` 表名回归
+    与两融「上游只给 5 行」的残余错误表述。
+- **P0.3（gather 异常后仍写库）**：`SyncSectorMembers` 用 `guarded(one)` 在失败发生的同一任务步内
+  `cancel()` 所有兄弟任务，外层再 `gather(return_exceptions=True)` 收尾；保证调用方 `session_scope`
+  rollback/close 之前没有任何协程还能写。仓储的「事务已回滚就拒写」保留为兜底。生产入口测试改为
+  「BK1 写库抛错 → BK2 从未写入」，不再依赖测试内手工 rollback。
+- **P0.2 残余（周更 partial 口径）**：`SyncSecurities` 的 `partial` 只看流通股本覆盖率；
+  `skipped_no_date`（待上市/申购中）每周常态存在，只报 gap，不再把整周拖进每日全量重拉。
+- **P0 回归（本片发现）**：上一轮把 `TABLE_SPECS` / `REPAIR_BY_TABLE` 的 `sector_member` 写成
+  `sector_members`，数据健康整张表统计会查不存在的表。已改回单数；`test_data_health_db` 改用生产
+  `TABLE_SPECS` 取 spec，不再手写表名。
+- **文档**：`allowed_lag_days=10` 的理由改为「周更跨 5 个交易日 + 5 个交易日重试余量」；两融 5 行明确为
+  **默认窗口**（上游可 `pageSize`/`pageNumber` 取更早，现有调度不翻页）；`data-source-inventory` /
+  `collection-schedule` 的 `sector_members` 表名、`marketdata-source-topology-survey` 的
+  `sync.py:368→372` 一并纠正。
+- 验证（真实退出码，本机，共享开发库）：
+  - 全量：`ARENA_TEST_ALLOW_EMPTY_DB=1 pytest tests -q` → **4549 passed, 14 skipped, 10 failed**；
+    10 条全是环境数据漂移（`test_pagination_envelope` ×7：库里 2026-11-23 池子/龙虎榜/竞价无数据、
+    席位仅 21 条；`test_stock_concepts`：002197 概念从 45 变 41；`test_query_param_contract`：真实
+    ranking 行 `change_pct=3.0413`；`test_serialization_contract`：无 agent → 401），改动逻辑无新增失败。
+  - 针对性：`pytest tests/test_sync_usecases.py tests/test_daily_tables_sync.py
+    tests/test_securities_master.py tests/test_margin_units.py tests/test_data_health_db.py
+    tests/test_scheduler.py tests/test_admin_data_health.py -q` → **120 passed**。
+  - 真实边缘复测（模块 `_probe`）：`push2/push2his 61.129.249.5` 均 content-length、约 150ms；
+    `datacenter-web 120.232.98.104` **chunked**、约 240–670ms；`120.232.98.100` / `183.232.174.111`
+    content-length、约 160–640ms；五台全部 `ok=True`。
+  - `ruff check app tests scripts` → 仅 4 条存量 `EXE001`；`check_docs.py` → 0/0；
+    `check_holidays.py` → 0 error / 1 warning（2027 预估）；`alembic heads` → 单头；
+    `frontend && npm run build` → 成功。
+
+### ✅ 已落地：审查返工 P0/P1/P2——周更门禁、强制回补、成分原子性、两融窗口、缺口跨日（2026-12-02 报）
+
+- 背景：上一片（#240/#241 + 边缘 + 两融 + 静态数据周更）经四路只读审查（A/B、C/E、对抗性、codex），
+  主路径成立但有 3 个必修问题：共享 session 上开 savepoint、旧伤库无法强制回补、周更门禁按「本周第一个
+  交易日」导致周一失败/周中部署本周不补。本片只改工作树，未 commit / push / 开 PR。
+- **P0.1（B，#241 余波）**：
+  - `replace_sector_members` **移除 `begin_nested()`**：`SyncSectorMembers` 与其它写操作共享同一个
+    `AsyncSession`，`asyncio.gather` 并发进出 SAVEPOINT 会互相覆盖事务状态。删除 + 分块插入改回同一个
+    外层事务，插入失败由调用方 `session_scope` 整体回滚，旧成员不丢。
+  - `SyncSectorMembers.execute(concurrency=1)` 默认串行（成分已周更，串行无性能问题）；fact 增加
+    `failed` / `empty` / `partial = failed > 0`，空成分不算 partial。
+  - 测试：`test_sector_upsert_dedupe.py` 的 `_RecordingSession.begin_nested` 改为调用即抛错（守卫「共享
+    session 不得开 savepoint」）；新增 `test_sector_members_db.py` 真 session 用例（插入失败回滚后旧成员
+    仍在、成功路径去重提交，探针板块清理，不碰真数据）；`test_sync_usecases.py` 断言最大并发 == 1。
+- **P0.2（A，#240 余波）**：`CollectDailyKline.execute(force=False)` 新增显式 `force`；
+  `bootstrap_history` 默认 `--force`（`--no-force` 保留日常优化）。force 时关闭「latest == 上一交易日
+  且快照覆盖 → 跳过」优化，所有 `latest < end` 的票逐只回补（`latest >= end` 仍跳过），不再依赖
+  「旧伤库是否有上一交易日一行」。日历不可用时同样不走任何跳过优化。测试覆盖旧伤库 force 全回补、
+  非 force 保持文档语义、日历不可用不跳票、bootstrap 默认 force / `--no-force` 可关。
+- **P0.3（E 调度）**：周更判据从「本周第一个交易日」改为**本周尚无成功记录**：
+  - `DataScheduler` 启动 / 每周首次 tick / **每个新交易日首次 tick** 从 `task_run` 恢复本周成功记录
+    （`successful_result_variants`）与**当天尝试次数**（`attempt_times_since`，含 `error` 行），
+    周一失败、周一进程不在、周中首次部署都能在本周内补跑；成功后本周不再跑。
+  - 失败/部分完成不写 `_week_done`，按 `WEEKLY_BACKOFF_SECONDS`（30m→1h→2h→4h）在本周内重试，
+    每天最多 4 次且**跨天重置**（退避索引只看当天次数）；
+    `SyncSectorMembers` / `SyncSecurities` 显式返回 `partial`，调度器优先读该字段，回退看 `gaps`。
+  - `securities` / `sector_member` 新鲜度宽限改为 10 个交易日（周更成功后本周不再写，跨 5 个交易日 +
+    5 个交易日重试余量；休市不累计交易日，不是按长假天数放宽）。
+  - 测试：周一失败→周二成功→周三至周五跳过、周中部署补跑、partial 重试、历史已有成功→跳过、
+    手动「立即采集」不受 weekly gate 限制。
+- **P1.4（可观测/文案）**：后台任务页 `next_run` 按 `week_done` 计算「下周第一个交易日」；数据接口页
+  对周更端点显示「每周 {时点}」与「本周未成功时按交易日补跑」，不再显示「每日时点」；
+  `get_snapshot` agent 文案、`docs/data-model.md`、`docs/api-reference.md`、`docs/collection-schedule.md`、
+  `docs/data-bootstrap.md`、两份 design 调研同步；全仓 sweep 不再有「成分/主数据每交易日 16:00 刷新」。
+- **P1.5（D 两融/缺口）**：
+  - `SCHEDULE_CHECKS` 的 margin 时点/开关跟随后台配置（`collection.margin.at` / `enabled=false`），
+    `main.py` 与 admin 数据健康路由都注入真实配置源；改时点/停用后不再误报 missing。
+  - 缺口可见性从「只看 `expected` 当天」扩到**最近 5 个交易日**（`open_source_gaps(since, until)`），
+    16:25 跑过收盘/次日才补跑也能看见；`/admin/datasources/gaps` 同步改为最近 7 个自然日。
+  - `SyncMarginTrade` 从「只写最新一行」改为**写上游最近 5 个交易日逐行 upsert**：窗口内漏采下一轮
+    自愈；最新一行脏则整体 gap 不落库，其它行按行跳过并在 gap 点名。
+  - 16:25 实测（2026-12-02 16:25 CST）：最新 `TRADE_DATE=2026-12-01`、期望 12-02、`lag=1`，T+1 在
+    16:25 已可取；12-01 那次 DNS 失败导致 11-30 行漏写、12-02 旧逻辑只写最新行（12-01）——正是改成
+    窗口内逐行的直接原因。证据写入 `docs/data-model.md` 与 `collection-schedule.md`。
+- **P1.6（C 边缘探测）**：`_probe` 改为切分 HTTP 头后 **JSON 解析响应体**，按 `ProbeSpec(field, expected)`
+  判活（push2 `rc == 0`、datacenter `success is True`，布尔用 `is` 严格比较），不再做字节级标记匹配；
+  移除内部地址。2026-12-02 复测三台钉子：`120.232.98.104` / `120.232.98.100` / `183.232.174.111`
+  均 HTTP 200、`success=true`、89–147ms，响应结构 `{version,result{pages,data,count},success,message,code}`。
+- **P2（测试卫生）**：修正 `test_snapshot_only_writes_missing_and_zero_rows` 不可能 fixture（当日有
+  0 值行却把 latest 停在上一交易日）；新增数据接口 weekly 文案用例；回归/现状用例在 docstring 里标明
+  （#240 回归、旧伤库 force、日历不可用 vs 「保留原优化」的现状用例）。
+- 验证（真实退出码，本机，DATABASE_URL 取共享开发库）：
+  - 针对性：`pytest tests/test_collect_daily_kline.py tests/test_scheduler.py tests/test_admin_tasks.py
+    tests/test_sync_usecases.py tests/test_sector_upsert_dedupe.py tests/test_sector_members_db.py
+    tests/test_admin_data_health.py tests/test_data_freshness.py tests/test_edge_pins.py
+    tests/test_daily_tables_sync.py tests/test_margin_units.py tests/test_margin_gap_alert.py
+    tests/test_admin_datasources.py -q` → **188 passed**。
+  - 全量：`ARENA_TEST_ALLOW_EMPTY_DB=1 pytest tests -q` → **4527 passed, 14 skipped, 9 failed**；
+    9 条与基线 `203f9dd0` 逐条一致（同一批 `test_pagination_envelope` / `test_stock_concepts` /
+    `test_query_param_contract` / `test_serialization_contract` 数据漂移；共享库今日 16:00 周更后
+    `sector_member` 002197 概念数从 45 变 41、`auction_daily` 旧日期被清理），用 `203f9dd0` 临时
+    worktree 对同一份数据重跑，失败集合完全相同，无本片新增失败。
+  - `ruff check app tests scripts` → 本片 0 错误，剩 4 条存量 `EXE001`；`python scripts/check_docs.py`
+    → 0 error / 0 warning；`python scripts/check_holidays.py` → 0 error / 1 warning（2027 预估，存量）；
+    `alembic heads` → 单头 `20261262_market_data_gap`（本片无迁移）。
+- 剩余风险：①周更「本周成功」依赖 `task_run` 可读，读不到时暂停自动补跑（宁可停也不反复打上游）；
+  ②两融只能自愈最近 5 个交易日，更早缺口仍需人工；③16:25 可用性是当前上游节奏的实测，若东财推迟发布
+  需把 `collection.margin.at` 往后调（守卫已跟配置）；④边缘钉子仍是时点快照，换边缘依赖 DoH 发现。
+
+### ✅ 已落地：issue #240/#241 修复 + datacenter 边缘 + 两融当日告警 + 静态数据周更（2026-12-02 报）
+
+- 问题（五项）：
+  1. **#240**：交易日收盘后跑 `bootstrap_history`（`beg < end == today`）时，当日批量快照把快照里每只票
+     都标成 `latest=end`，空库/历史不全的票因此被踢出逐只回补队列，30 秒退出只写当天一根；
+     `--throttle` 只用于 dry-run 估算，执行时没传给 collector。
+  2. **#241**：`sector` / `members` 上游返回重复主键时，同一条 `INSERT ... ON CONFLICT` 内出现两个相同
+     冲突键触发 Postgres `CardinalityViolationError`，整批一行都没写入（992 个板块 / 428 个重复 code）。
+  3. `datacenter-web.eastmoney.com`（龙虎榜 / 两融上游）不在边缘钉子表，2026-12-01 DNS 抖动直接打穿这两条链路。
+  4. `margin_trade_daily` 只写上游最新一行，错过当天无法补采；失败必须当天可见，不能等次日。
+  5. 证券主数据 / 板块成分每天全量刷新没有必要，且放大失败面。
+- 修法：
+  - **A（#240）**：`collect_daily_kline.py` 保留快照写当日那一根，但队列判定改用**快照前**的
+    `latest_before` + 日历的上一交易日：`latest >= end` 已完成；`latest == 上一交易日` 只差当天、
+    由快照补且不重复请求；`latest` 更早或**从无数据**继续逐只回补；`latest < beg` 且不在快照里才记
+    `stale_kline`。`execute()` 新增可选 `throttle` 覆盖，`bootstrap_history --throttle` 真正传入。
+  - **B（#241）**：新增 `_dedupe_by`（按目标冲突键、保留第一条、跨 chunk 前执行）用于
+    `upsert_sector_daily` / `_upsert_sector_meta` / `replace_sector_members`；share 分母改用去重后金额；
+    members 的删除 + 插入包在 `begin_nested()` savepoint 里，插入失败不会留下「成员被清空」；
+    写入后核对 `rowcount` 与上游唯一行数，不一致写 warning，返回值仍是可观测的唯一行数。
+  - **C**：`edge.py` 把 `datacenter-web.eastmoney.com` 加入 `DEFAULT_PINS`，并支持按 host 配置探活
+    路径/成功标记（datacenter 看 `"success":true`）与各自的 DoH 引流域名；探测失败仍返回 `None`
+    回退正常 DNS。本机实测 8 个候选 IP 全部 200、证书 `*.eastmoney.com` 有效，
+    钉了最快的三台：`120.232.98.104`（71ms）、`120.232.98.100`（85ms）、`183.232.174.111`（87ms）。
+  - **D**：核实 `run_sync` 的缺口收口本就覆盖 margin（失败 → `market_data_gap` 一行 + 首次
+    `system.data_gap` 事件）；新增 `SCHEDULE_CHECKS` 的 `margin`（due 16:25），让 16:30 守卫当天就能
+    报「任务没跑/跑失败」，「跑成功但返回 gap」由 `source_gaps` 折成 fail 告警。可补表（lhb/overseas）
+    的宽限语义未改。
+  - **E**：`Job.weekly`：本周第一个交易日才跑（周一休市顺延），`float-shares`（证券主数据 + 流通股本）
+    与 `members`（板块成分）改为每周一次；时点、采集实现、手动 CLI / 后台「立即采集」均不变。
+    `securities` / `sector_member` 的新鲜度宽限改为 7 个交易日，避免一周内停在周一被误报。
+- 验证（真实退出码，本机）：
+  - 新增/修改的针对性用例：`pytest tests/test_collect_daily_kline.py tests/test_sector_upsert_dedupe.py
+    tests/test_edge_pins.py tests/test_margin_gap_alert.py tests/test_data_freshness.py
+    tests/test_admin_data_health.py tests/test_scheduler.py tests/test_sync_usecases.py
+    tests/test_daily_tables_sync.py tests/test_volume_unit_guard.py tests/test_sync_source_ports.py
+    tests/test_data_health_repair.py -q` → **167 passed**。
+  - 全量：`ARENA_TEST_ALLOW_EMPTY_DB=1 pytest tests -q` → **4511 passed, 14 skipped, 9 failed**；
+    9 条全是既有环境数据漂移（`test_pagination_envelope` 板块数、`test_stock_concepts` 002197、
+    `test_query_param_contract` / `test_serialization_contract` 的比率/401），无新增失败。
+  - `ruff check app tests scripts` → 本片改动 0 错误；仅剩 4 条**存量** `EXE001`（`scripts/*.py` 以
+    100644 入库却带 shebang，ruff 0.17.6 新规则，与本片无关）。
+  - `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`python scripts/check_holidays.py`
+    → `0 error / 1 warning`（2027 休市表为预估，存量）；`alembic heads` → 单头
+    `20261262_market_data_gap`（本片无迁移）。
+- 剩余风险：①`securities` / `sector_member` 最长可能 7 个交易日不刷新，这期间数据健康不会报 stale
+  （低频化的取舍）；②datacenter 的钉子来自 2026-12-02 的实测，东财换边缘后依赖 DoH 发现跟上；
+  ③`--throttle` 只作用于逐只回补，批量快照本身没有额外节流；④板块去重「保留第一条」意味着上游
+  同一板块后出现的修正值会被丢弃（选择确定性优先，重复行按 warning 留痕）。
 
 ### ✅ 已落地：P4b 等价源接入第二批（三池 / 板块成分 + 板块代码映射表，2026-12-02 报）
 

@@ -7,7 +7,7 @@ SQL 用文件型 SQLite 真跑（`UNION ALL` / `NOT EXISTS` / `MAX` 都是两边
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 import pytest
@@ -181,12 +181,21 @@ def _insert_dates(session: Session, metadata: MetaData, table: str, column: str,
     session.execute(target.insert(), [{column: day} for day in days])
 
 
-async def _run(session: Session, calendar: TradingCalendar | None = None, now: datetime | None = None):
+async def _run(
+    session: Session,
+    calendar: TradingCalendar | None = None,
+    now: datetime | None = None,
+    *,
+    schedule_at=None,
+    schedule_enabled=None,
+):
     store = SqlDataHealthRepository(_SyncSession(session))
     use_case = GetDataHealth(
         store,
         _FakeCalendar(calendar or TradingCalendar(TRADING_DAYS)),
         clock=lambda: now or NOW,
+        schedule_at=schedule_at,
+        schedule_enabled=schedule_enabled,
     )
     return await use_case.execute()
 
@@ -488,10 +497,11 @@ def _schedule(report) -> dict[str, object]:
     return {check.task_name: check for check in report.schedule}
 
 
-def test_schedule_checks_cover_both_due_tasks():
+def test_schedule_checks_cover_due_tasks():
     assert [spec.task_name for spec in SCHEDULE_CHECKS] == [
         "mandate-baseline",
         "auction-snapshot",
+        "margin",
     ]
 
 
@@ -550,7 +560,10 @@ async def test_schedule_ok_when_tasks_ran_and_auction_has_rows(db):
 
     report = await _run(session, now=_clock("2026-11-23", "10:30:00"))
 
-    assert {check.status for check in report.schedule} == {"ok"}
+    statuses = {check.task_name: check.status for check in report.schedule}
+    assert statuses["mandate-baseline"] == "ok"
+    assert statuses["auction-snapshot"] == "ok"
+    assert statuses["margin"] == "pending"  # 16:25 才到点，不是异常
     assert not any("仍未执行" in item.message for item in report.anomalies)
 
 
@@ -873,25 +886,86 @@ async def test_orphan_archive_refuses_a_live_account(db):
     assert _account_row(session, metadata)["archived_at"] is None
 
 
-async def test_open_source_gaps_only_returns_unresolved_rows_for_the_day(db):
+async def test_open_source_gaps_looks_back_recent_trading_days(db):
+    """缺口不只看 `expected` 当天：前几个交易日未解决的仍要报，已解决/太旧的不报。"""
     metadata, session = db
     gap = metadata.tables["market_data_gap"]
     at = datetime(2026, 11, 23, 15, 10, tzinfo=CN_TZ)
     session.execute(
         gap.insert(),
         [
+            # 当天未解决 → 报
             {"trade_date": EXPECTED_TRADE_DATE, "data_point": "index", "code": "sh",
              "source": "", "error_type": "all_sources_failed", "attempts": 2,
              "first_seen_at": at, "last_seen_at": at, "resolved_at": None},
+            # 当天已解决 → 不报
             {"trade_date": EXPECTED_TRADE_DATE, "data_point": "pools", "code": "",
              "source": "eastmoney", "error_type": "timeout", "attempts": 1,
              "first_seen_at": at, "last_seen_at": at, "resolved_at": at},
+            # 前一个交易日未解决（16:25 跑过收盘/次日才补跑的场景）→ 仍要报
+            {"trade_date": date(2026, 11, 19), "data_point": "margin", "code": "",
+             "source": "eastmoney", "error_type": "timeout", "attempts": 1,
+             "first_seen_at": at, "last_seen_at": at, "resolved_at": None},
+            # 超出回看窗口的旧缺口 → 不报
+            {"trade_date": date(2026, 11, 2), "data_point": "margin", "code": "",
+             "source": "eastmoney", "error_type": "timeout", "attempts": 1,
+             "first_seen_at": at, "last_seen_at": at, "resolved_at": None},
         ],
     )
     session.commit()
 
     report = await _run(session)
 
-    assert [g.data_point for g in report.source_gaps] == ["index"]
+    assert {(g.trade_date, g.data_point) for g in report.source_gaps} == {
+        (EXPECTED_TRADE_DATE, "index"),
+        (date(2026, 11, 19), "margin"),
+    }
     assert any("采集缺口" in item.message for item in report.anomalies)
-    assert report.source_gaps[0].attempts == 2
+    by_point = {g.data_point: g for g in report.source_gaps}
+    assert by_point["index"].attempts == 2
+
+
+async def test_schedule_margin_uses_configured_at(db):
+    """后台把 margin 时点改到 16:50 后，16:30 守卫应是 pending 而不是 missing。"""
+    _metadata, session = db
+    report = await _run(
+        session,
+        now=_clock("2026-11-23", "16:30:00"),
+        schedule_at=lambda name, default: time(16, 50) if name == "margin" else default,
+    )
+
+    check = _schedule(report)["margin"]
+    assert check.status == "pending"
+    assert check.due_at == time(16, 50)
+    assert not any("margin 到 16:50 仍未执行" in item.message for item in report.anomalies)
+
+
+async def test_schedule_margin_disabled_is_skipped_not_missing(db):
+    """后台停用 margin 后，守卫不能每天误报「到点仍未执行」。"""
+    _metadata, session = db
+    report = await _run(
+        session,
+        now=_clock("2026-11-23", "16:30:00"),
+        schedule_enabled=lambda name: name != "margin",
+    )
+
+    check = _schedule(report)["margin"]
+    assert check.status == "skipped"
+    assert check.severity == "ok"
+    assert not any("margin 到 16:25 仍未执行" in item.message for item in report.anomalies)
+
+
+async def test_weekly_schedule_labels_resolve_real_tables(db):
+    """09:20 / 09:25 / 16:25 三个时点检查必须落到真实表名（sector_member / securities）。
+
+    `sector_member` / `float_shares` 是任务名，不是表名：按表名查会永远 0 行，
+    守卫会把一个正常跑过的基准/股本任务误报成「成功但 0 行」。
+    """
+    _metadata, session = db
+    await _run(session, now=_clock("2026-11-23", "09:30:00"))
+
+    from app.system.domain.data_health import SCHEDULE_CHECKS
+
+    for spec in SCHEDULE_CHECKS:
+        if spec.table is not None:
+            assert spec.table in {item.table for item in TABLE_SPECS}, spec.table

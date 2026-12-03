@@ -5,9 +5,9 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from datetime import date, datetime
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import date, datetime, time, timedelta
 from typing import Protocol
 
 from app.shared.infra.calendar import TradingCalendar
@@ -67,7 +67,9 @@ class DataHealthStorePort(Protocol):
         self, days: int
     ) -> Sequence[SectorFlowReconSnapshot]: ...
 
-    async def open_source_gaps(self, day: date) -> Sequence[SourceGap]: ...
+    async def open_source_gaps(
+        self, *, since: date, until: date
+    ) -> Sequence[SourceGap]: ...
 
 
 class CalendarPort(Protocol):
@@ -84,6 +86,9 @@ _COUNT_KEYS: Mapping[str, str] = {
 #: 板块资金影子对拍在健康看板上回看的交易日数（与留档天数一致）。
 RECON_HEALTH_DAYS = 5
 
+#: 采集缺口回看的交易日数：缺口跨日仍要可见（尤其不可补的 margin）。
+SOURCE_GAP_LOOKBACK_TRADING_DAYS = 5
+
 
 @dataclass(frozen=True, slots=True)
 class _Completeness:
@@ -97,10 +102,17 @@ class GetDataHealth:
         store: DataHealthStorePort,
         calendar: CalendarPort,
         clock=now_cn,
+        *,
+        schedule_at: Callable[[str, time], time] | None = None,
+        schedule_enabled: Callable[[str], bool] | None = None,
     ) -> None:
         self._store = store
         self._calendar = calendar
         self._clock = clock
+        # 时点检查的生效时点/开关：后台可改 `collection.<task>.at` 或 `enabled=false`，
+        # 硬编码 16:25 会在配置变更后误报 missing。调用方注入真实配置源；不注入则用默认表。
+        self._schedule_at = schedule_at
+        self._schedule_enabled = schedule_enabled
 
     async def execute(self) -> DataHealthReport:
         as_of = self._clock()
@@ -199,7 +211,10 @@ class GetDataHealth:
         # 板块资金影子对拍：有偏差就进同一条 anomalies 流（读 `sector_flow_recon` 留档，不写）
         recon = await self._store.sector_flow_recon(RECON_HEALTH_DAYS)
         # 未解决的采集缺口（P3 `market_data_gap`）：全源失败/单源无等价源在这里显式可见。
-        gaps = await self._store.open_source_gaps(expected)
+        # 回看最近 N 个交易日，而不是只看 `expected` 当天：margin 16:25 那次跑过 16:30、
+        # 或进程不在直到次日才补跑时，当天的缺口次日及以后仍要可见（不可补数据尤其如此）。
+        since = self._source_gap_since(expected, trading_calendar)
+        gaps = await self._store.open_source_gaps(since=since, until=expected)
         # 时点任务的问题也进同一条 anomalies 流（看板/告警只认这一处），fail 排前面。
         anomalies = tuple(
             sorted(
@@ -233,9 +248,19 @@ class GetDataHealth:
         trading_today = trading_calendar.is_trading_day(day, today=day)
         checks: list[ScheduleCheck] = []
         for spec in SCHEDULE_CHECKS:
+            effective = spec
+            if self._schedule_at is not None:
+                effective = replace(
+                    spec, due_at=self._schedule_at(spec.task_name, spec.due_at)
+                )
+            enabled = (
+                True
+                if self._schedule_enabled is None
+                else self._schedule_enabled(spec.task_name)
+            )
             if not trading_today:
                 checks.append(
-                    evaluate_schedule(spec, now=as_of, is_trading_day=False, runs=())
+                    evaluate_schedule(effective, now=as_of, is_trading_day=False, runs=())
                 )
                 continue
             runs = await self._store.task_runs_on(day, [spec.task_name])
@@ -248,7 +273,12 @@ class GetDataHealth:
             )
             checks.append(
                 evaluate_schedule(
-                    spec, now=as_of, is_trading_day=True, runs=runs, rows=rows
+                    effective,
+                    now=as_of,
+                    is_trading_day=True,
+                    runs=runs,
+                    rows=rows,
+                    enabled=enabled,
                 )
             )
         return tuple(checks)
@@ -281,6 +311,19 @@ class GetDataHealth:
 
         latest_rows = await self._store.count_on(spec, stat.latest)
         return _Completeness(latest_rows=latest_rows, baseline=baseline)
+
+    @staticmethod
+    def _source_gap_since(expected: date, trading_calendar: TradingCalendar) -> date:
+        """缺口回看的起点：`expected` 往前第 N 个交易日（含当天）。
+
+        日历取不到时退化成自然日兜底（14 天 ≈ 10 个交易日），宁可多看几天也不漏。
+        """
+        try:
+            return trading_calendar.shift(
+                expected, -(SOURCE_GAP_LOOKBACK_TRADING_DAYS - 1)
+            )
+        except Exception:  # noqa: BLE001 - 回看范围算不出来就放宽，不影响主流程
+            return expected - timedelta(days=14)
 
 
 __all__ = ["CalendarPort", "DataHealthStorePort", "GetDataHealth"]

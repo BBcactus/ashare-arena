@@ -16,6 +16,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -32,6 +33,7 @@ from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.time import CN_TZ
 
 DAY = date(2026, 11, 23)  # 周一
+PREV_DAY = date(2026, 11, 20)  # 上一交易日（周五）
 AFTER_CLOSE = datetime(2026, 11, 23, 15, 30, tzinfo=CN_TZ)
 INTRADAY = datetime(2026, 11, 23, 11, 0, tzinfo=CN_TZ)
 BEG = DAY - timedelta(days=9)
@@ -95,21 +97,26 @@ class FakeSnapshot:
 
 
 class _Calendar:
-    def __init__(self, trading: bool) -> None:
+    def __init__(self, trading: bool, prev: date = PREV_DAY) -> None:
         self.trading = trading
+        self.prev = prev
 
     def is_trading_day(self, _day, *, today=None) -> bool:
         return self.trading
 
+    def prev_trading_day(self, _day: date) -> date:
+        return self.prev
+
 
 class FakeCalendar:
-    def __init__(self, trading: bool = True) -> None:
+    def __init__(self, trading: bool = True, prev: date = PREV_DAY) -> None:
         self.trading = trading
+        self.prev = prev
         self.calls = 0
 
     async def get_calendar(self):
         self.calls += 1
-        return _Calendar(self.trading)
+        return _Calendar(self.trading, self.prev)
 
 
 class FakeRepo:
@@ -186,9 +193,12 @@ def test_snapshot_only_writes_missing_and_zero_rows():
     repo = FakeRepo(
         universe=["600000", "000001", "600999"],
         presence={
-            "600000": (10000, Decimal(100000), Decimal("10.00")),  # 已有正常行
-            "000001": (0, Decimal(0), Decimal("9.90")),  # 0 值占位
+            "600000": (10000, Decimal(100000), Decimal("10.00")),  # DAY 已有正常行
+            "000001": (0, Decimal(0), Decimal("9.90")),  # DAY 的 0 值占位
         },
+        # 库内 latest 与 presence 必须一致：有当日行（哪怕是 0 值占位）就说明 latest 已到 DAY；
+        # 600999 当天没有行，latest 停在上一交易日，快照补上后不该再逐只请求。
+        latest={"600000": DAY, "000001": DAY, "600999": PREV_DAY},
     )
     snapshot = FakeSnapshot([_bar("600000"), _bar("000001"), _bar("600999")])
     source = FakeSource()
@@ -224,7 +234,10 @@ def test_snapshot_write_respects_explicit_codes_scope():
 
 
 def test_snapshot_rerun_is_idempotent_and_does_not_refetch():
-    repo = FakeRepo(universe=["600000", "000001"])
+    repo = FakeRepo(
+        universe=["600000", "000001"],
+        latest={"600000": PREV_DAY, "000001": PREV_DAY},  # 历史已到上一交易日
+    )
     snapshot = FakeSnapshot([_bar("600000"), _bar("000001")])
     source = FakeSource()
     use_case = CollectDailyKline(
@@ -317,7 +330,7 @@ def test_snapshot_partial_pages_are_reported_as_gap():
 def test_stale_codes_reported_but_not_retried():
     repo = FakeRepo(
         universe=["600000", "600999"],
-        latest={"600999": date(2026, 10, 1)},  # 早就停牌/退市
+        latest={"600000": PREV_DAY, "600999": date(2026, 10, 1)},  # 600999 早就停牌/退市
     )
     snapshot = FakeSnapshot([_bar("600000")])
     source = FakeSource()
@@ -330,6 +343,73 @@ def test_stale_codes_reported_but_not_retried():
     assert result.stale == 1
     assert any(gap.startswith("stale_kline:1") for gap in result.gaps)
     assert source.calls == []
+
+
+def test_close_snapshot_does_not_swallow_historical_backfill():
+    """issue #240：收盘后 beg < end == today 时，快照只能补当日那一根，不能把
+    空库/历史不全的票从逐只回补队列里删掉。旧代码把所有快照票 `latest=end`，
+    历史回补整段空转（只写当天一根）。"""
+    repo = FakeRepo(
+        universe=["600000", "000001", "600999"],
+        # 600000 历史完整、只差当天；000001 有 11-17 之前的历史（窗口内缺口）；
+        # 600999 空库（从无任何日线）——后两者都必须继续逐只回补。
+        latest={"600000": PREV_DAY, "000001": date(2026, 11, 17)},
+    )
+    source = FakeSource(
+        {
+            "000001": [
+                _bar("000001", trade_date=date(2026, 11, 17)),
+                _bar("000001", trade_date=date(2026, 11, 18)),
+                _bar("000001"),
+            ],
+            "600999": [
+                _bar("600999", trade_date=date(2026, 11, 18)),
+                _bar("600999"),
+            ],
+        }
+    )
+    snapshot = FakeSnapshot([_bar("600000"), _bar("000001"), _bar("600999")])
+    use_case = CollectDailyKline(
+        source, repo.scope, throttle=0, snapshot=snapshot, calendar=FakeCalendar(True)
+    )
+
+    result = _run(use_case)
+
+    assert snapshot.calls == 1
+    assert result.snapshot == 3  # 当日快照仍然使用
+    assert source.calls == ["000001", "600999"]  # 空库 + 历史不全都继续逐只补
+    assert result.pending == 2
+    assert result.stale == 0  # 「空库」不是停牌，不能记 stale 后跳过
+    history_written = {
+        (bar.code, bar.trade_date)
+        for rows, _ in repo.upserts
+        for bar in rows
+        if bar.trade_date < DAY
+    }
+    assert ("000001", date(2026, 11, 17)) in history_written
+    assert ("600999", date(2026, 11, 18)) in history_written
+
+
+def test_snapshot_fills_today_without_refetching_complete_codes():
+    """保留原设计意图：只差当天一根的票由快照补，不重复逐只请求/重复写。"""
+    repo = FakeRepo(
+        universe=["600000", "000001"],
+        latest={"600000": PREV_DAY, "000001": PREV_DAY},
+    )
+    snapshot = FakeSnapshot([_bar("600000"), _bar("000001")])
+    source = FakeSource()
+    use_case = CollectDailyKline(
+        source, repo.scope, throttle=0, snapshot=snapshot, calendar=FakeCalendar(True)
+    )
+
+    result = _run(use_case)
+
+    assert result.snapshot == 2
+    assert source.calls == []
+    assert result.pending == 0
+    assert len(repo.upserts) == 1  # 只有快照那一次写
+    assert {bar.code for bar in repo.upserts[0][0]} == {"600000", "000001"}
+    assert {bar.trade_date for bar in repo.upserts[0][0]} == {DAY}
 
 
 # ---------------------------------------------------------------- 预算 / 续跑
@@ -361,8 +441,20 @@ def test_per_stock_only_fetches_codes_behind_end():
 
     result = _run(use_case)
 
-    assert source.calls == ["000001", "600999", "600000"]  # 缺口优先，已齐的排最后
+    # 已齐的 600000 不再逐只请求（旧行为会白跑一遍上游换 0 行新数据）
+    assert source.calls == ["000001", "600999"]
     assert result.pending == 2
+
+
+def test_refresh_current_opt_in_requeues_complete_codes():
+    """刷新已齐票是显式能力（默认关）：`refresh_current=True` 才排到队尾。"""
+    repo = FakeRepo(universe=["600000", "000001"], latest={"600000": DAY})
+    source = FakeSource()
+
+    result = _run(CollectDailyKline(source, repo.scope, throttle=0), refresh_current=True)
+
+    assert source.calls == ["000001", "600000"]  # backlog 优先，已齐的排最后
+    assert result.pending == 1
 
 
 # ---------------------------------------------------------------- 分批提交（可中断可重跑）
@@ -596,3 +688,234 @@ def test_repository_default_upsert_keeps_do_nothing():
 
     statement = session.statements[0]
     assert "ON CONFLICT (code, trade_date) DO NOTHING" in statement
+
+
+# ---------------------------------------------------------------- 节流参数（issue #240 附带）
+
+
+def test_execute_throttle_override_applies_between_codes(monkeypatch):
+    """CLI 的 `--throttle` 必须真的生效：用例构造时默认 0，本次调用覆盖为 0.25。"""
+    sleeps: list[float] = []
+
+    async def _fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(
+        "app.marketdata.application.collect_daily_kline.asyncio.sleep", _fake_sleep
+    )
+    repo = FakeRepo(universe=["600000", "000001"])
+    use_case = CollectDailyKline(FakeSource(), repo.scope, throttle=0)
+
+    _run(use_case, throttle=0.25)
+
+    assert sleeps == [0.25]  # 两只票之间睡一次，最后一票后不再睡
+
+
+def test_bootstrap_history_forwards_throttle_to_collector(monkeypatch):
+    """`scripts/bootstrap_history --throttle` 不能再只用于 dry-run 估算。"""
+    import scripts.bootstrap_history as bootstrap
+
+    captured: dict = {}
+
+    class _Collector:
+        async def execute(self, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(
+                to_payload=lambda: {"inserted": 1},
+                gaps=[],
+                inserted=1,
+                fetched=1,
+            )
+
+    class _Container:
+        def __init__(self, settings):
+            self.collect_daily_kline = _Collector()
+
+        async def start(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(bootstrap, "MarketDataContainer", _Container)
+    args = bootstrap._parse_args(
+        ["--years", "1", "--codes", "600000", "--throttle", "0.25"]
+    )
+
+    code = asyncio.run(bootstrap._run(args))
+
+    assert code == 0
+    assert captured["throttle"] == 0.25
+
+
+# ---------------------------------------------------------------- force / 日历不可用（P0.2）
+
+
+class _FlakyCalendar:
+    """第一次能取到日历（快照分支进入），第二次失败（拿不到上一交易日）。"""
+
+    def __init__(self, trading: bool = True, prev: date = PREV_DAY) -> None:
+        self.trading = trading
+        self.prev = prev
+        self.calls = 0
+
+    async def get_calendar(self):
+        self.calls += 1
+        if self.calls >= 2:
+            raise RuntimeError("calendar down")
+        return _Calendar(self.trading, self.prev)
+
+
+def test_force_refetches_old_wound_library():
+    """旧伤库的**真实形状**：每只只有当天（`latest == end`）一行，历史全空。
+
+    非 force 会被快照优化排除（快照里有、latest 不早于 end）；force 必须全部逐只回补。
+    """
+    history = {
+        "600000": [
+            _bar("600000", trade_date=date(2026, 11, 18)),
+            _bar("600000"),
+        ],
+        "000001": [
+            _bar("000001", trade_date=date(2026, 11, 18)),
+            _bar("000001"),
+        ],
+    }
+    repo = FakeRepo(
+        universe=["600000", "000001"],
+        # 旧版 bootstrap 快照把当天那一行写上、历史没补：latest 就是 end
+        presence={
+            "600000": (10000, Decimal(100000), Decimal("10.00")),
+            "000001": (10000, Decimal(100000), Decimal("10.00")),
+        },
+        latest={"600000": DAY, "000001": DAY},
+    )
+    source = FakeSource(history)
+    use_case = CollectDailyKline(
+        source,
+        repo.scope,
+        throttle=0,
+        snapshot=FakeSnapshot([_bar("600000"), _bar("000001")]),
+        calendar=FakeCalendar(True),
+    )
+
+    normal = _run(use_case)
+
+    assert normal.pending == 0
+    assert source.calls == []  # 非 force：documented 现状，latest >= end 不逐只
+
+    repo2 = FakeRepo(
+        universe=["600000", "000001"],
+        presence={
+            "600000": (10000, Decimal(100000), Decimal("10.00")),
+            "000001": (10000, Decimal(100000), Decimal("10.00")),
+        },
+        latest={"600000": DAY, "000001": DAY},
+    )
+    source2 = FakeSource(history)
+    forced = CollectDailyKline(
+        source2,
+        repo2.scope,
+        throttle=0,
+        snapshot=FakeSnapshot([_bar("600000"), _bar("000001")]),
+        calendar=FakeCalendar(True),
+    )
+
+    result = _run(forced, force=True)
+
+    assert result.pending == 2, "force 必须绕过 latest >= end 的过滤"
+    assert source2.calls == ["000001", "600000"]
+    written = {(bar.code, bar.trade_date) for rows, _ in repo2.upserts for bar in rows}
+    assert ("600000", date(2026, 11, 18)) in written
+    assert ("000001", date(2026, 11, 18)) in written
+
+
+def test_force_budget_interrupt_resumes_from_queue_head():
+    """force 下预算中断：快照写当天后停在队列中段，下一轮仍要续补（latest 已到 end 也不能漏）。"""
+    repo = FakeRepo(
+        universe=["600000", "000001", "600999"],
+        latest={"600000": DAY, "000001": DAY, "600999": DAY},
+    )
+    source = FakeSource()
+    ticks = iter(range(100))
+
+    use_case = CollectDailyKline(
+        source,
+        repo.scope,
+        throttle=0,
+        snapshot=FakeSnapshot([_bar("600000"), _bar("000001"), _bar("600999")]),
+        calendar=FakeCalendar(True),
+        clock=lambda: next(ticks),
+    )
+
+    first = _run(use_case, force=True, budget_seconds=2)
+
+    assert first.stopped == "budget"
+    assert first.snapshot == 3  # 快照写了当天
+    assert first.pending == 3
+    assert len(source.calls) == 1  # 只逐只拉了一只就被预算截断
+
+    forced = CollectDailyKline(
+        source,
+        repo.scope,
+        throttle=0,
+        snapshot=FakeSnapshot([_bar("600000"), _bar("000001"), _bar("600999")]),
+        calendar=FakeCalendar(True),
+    )
+    second = _run(forced, force=True)
+
+    assert second.pending == 3
+    assert len(source.calls) == 4, "下一轮仍从队列头开始，三只全部续补"
+
+
+def test_calendar_unavailable_does_not_skip_any_latest_below_end():
+    """拿不到上一交易日时，不得用「只差当天」或 stale 优化跳过任何 latest < end 的票。"""
+    repo = FakeRepo(
+        universe=["600000", "600999"],
+        latest={"600000": PREV_DAY, "600999": date(2026, 10, 1)},
+    )
+    source = FakeSource()
+    use_case = CollectDailyKline(
+        source,
+        repo.scope,
+        throttle=0,
+        snapshot=FakeSnapshot([_bar("600000")]),
+        calendar=_FlakyCalendar(),
+    )
+
+    result = _run(use_case)
+
+    assert source.calls == ["600000", "600999"]
+    assert result.pending == 2
+    assert result.stale == 0
+
+
+def test_bootstrap_history_defaults_to_force_and_no_force_is_available(monkeypatch):
+    import scripts.bootstrap_history as bootstrap
+
+    assert bootstrap._parse_args([]).force is True
+    assert bootstrap._parse_args(["--no-force"]).force is False
+
+    captured: dict = {}
+
+    class _Collector:
+        async def execute(self, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(
+                to_payload=lambda: {"inserted": 1}, gaps=[], inserted=1, fetched=1
+            )
+
+    class _Container:
+        def __init__(self, settings):
+            self.collect_daily_kline = _Collector()
+
+        async def start(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(bootstrap, "MarketDataContainer", _Container)
+    asyncio.run(bootstrap._run(bootstrap._parse_args(["--years", "1", "--codes", "600000"])))
+
+    assert captured["force"] is True

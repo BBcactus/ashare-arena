@@ -199,7 +199,30 @@ class ListTasks:
         for job in status.get("jobs") or []:
             name = str(job.get("name") or "")
             at = _parse_time(job.get("at"))
+            weekly = bool(job.get("weekly"))
+            week_done = bool(job.get("week_done"))
+            # 启动恢复完成前调度器报 false：此时尝试账本还不可信，next_run 不能按
+            # 「今天一次没试过」算出一个错误时点（页面显示「—」）。
+            weekly_ready = job.get("weekly_history_ready")
+            attempts = [
+                parsed
+                for raw in job.get("weekly_attempts") or []
+                if (parsed := _parse_datetime(raw)) is not None
+            ]
             last = _last_payload(health.get(name))
+            next_run = (
+                None
+                if weekly and weekly_ready is False
+                else next_run_at(
+                    KIND_DAILY,
+                    now=moment,
+                    at=at,
+                    is_trading_day=self._is_trading_day,
+                    weekly=weekly,
+                    week_done=week_done,
+                    weekly_attempts=attempts,
+                )
+            )
             items.append(
                 TaskView(
                     name=name,
@@ -207,13 +230,8 @@ class ListTasks:
                     schedule=schedule_label(KIND_DAILY, at=at),
                     enabled=self._scheduler.enabled(name),
                     running=name in running,
-                    next_run=next_run_at(
-                        KIND_DAILY,
-                        now=moment,
-                        at=at,
-                        last_started_at=_parse_datetime((last or {}).get("started_at")),
-                        is_trading_day=self._is_trading_day,
-                    ),
+                    next_run=next_run,
+                    weekly_history_ready=(weekly_ready if weekly else None),
                     last=last,
                 ).to_payload()
             )

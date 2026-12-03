@@ -33,11 +33,13 @@ from app.marketdata.domain import index_catalog
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Conflict, NotFound
-from app.shared.kernel.time import combine_cn, now_cn, now_utc
+from app.shared.kernel.time import CN_TZ, combine_cn, now_cn, now_utc
 from app.system.domain.task import (
     TRIGGER_MANUAL,
     TRIGGER_SCHEDULE,
+    WEEKLY_MAX_ATTEMPTS_PER_DAY,
     TaskRunWriterPort,
+    weekly_retry_backoff,
 )
 
 logger = logging.getLogger(__name__)
@@ -108,6 +110,45 @@ def _completed_in_history(result: Any) -> bool:
     return not _needs_another_round(_fact_of(result))
 
 
+def _week_start(day: date) -> date:
+    """`day` 所在 ISO 周的周一。"""
+    return day - timedelta(days=day.weekday())
+
+
+def _weekly_partial(result: Any) -> bool:
+    """周更任务这一轮是否**没完成**：部分失败 / 覆盖不足 / 整体失败都不写完成标记。
+
+    优先看任务自己声明的 `partial`（`SyncSectorMembers` / `SyncSecurities` 会写），
+    没有该字段时退回 `gaps` / `gap_count`（兼容 run_sync 的包装）。
+    wrapper 的形状 `{"<label>": {"fact": None, "gap": "..."}}`（上游全挂返回 `missing`）
+    必须视为未完成——`ok` 只代表没抛异常，一次全量故障不能锁死整周。
+    """
+    fact = _fact_of(result)
+    if not isinstance(fact, dict):
+        return False
+    if "partial" in fact:
+        return bool(fact["partial"])
+    gaps = fact.get("gaps")
+    if isinstance(gaps, list) and gaps:
+        return True
+    count = fact.get("gap_count")
+    return isinstance(count, int) and count > 0
+
+
+def _weekly_missing(result: Any) -> bool:
+    """wrapper 结果里 `fact is None` 且带 gap：任务整体失败（与抛异常同级）。"""
+    if not isinstance(result, dict) or len(result) != 1:
+        return False
+    payload = next(iter(result.values()))
+    if not isinstance(payload, dict) or "fact" not in payload:
+        return False
+    return payload.get("fact") is None and bool(payload.get("gap"))
+
+
+#: 周更任务的退避/每日上限与后台 `next_run` 展示共用 `app.system.domain.task`
+#: 里的同一份定义（`WEEKLY_BACKOFF_SECONDS` / `weekly_retry_backoff`）。
+
+
 @dataclass(frozen=True)
 class Job:
     """一个采集任务：`at` 之后当天执行一次。
@@ -121,6 +162,10 @@ class Job:
 
     `trading_day_only`：默认 `True`（A 股交易日才跑）。外盘这类跟别人市场日历的任务
     置 `False`——A 股休市它照样收盘，被 A 股日历拦掉就会整段假期停在旧日期。
+
+    `weekly`：低频静态数据（证券主数据 / 板块成分）**每个自然周成功一次**即可。
+    本周尚无成功记录时，每个交易日 `at` 之后都可以补跑（失败/进程不在/周中部署都能
+    在本周内补上）；成功后本周不再跑。手动触发（`run_now` / CLI）不受此限制。
     """
 
     name: str
@@ -133,6 +178,8 @@ class Job:
     until: time | None = None
     #: 是否只在 A 股交易日运行；False = 非交易日（周末/假期）也跑。
     trading_day_only: bool = True
+    #: 每周成功一次；本周未成功时按交易日补跑（用于低频静态数据）。
+    weekly: bool = False
 
 
 @dataclass(frozen=True)
@@ -159,6 +206,7 @@ class DataScheduler:
         at_of: Callable[[str, time], time] | None = None,
         history: TaskRunWriterPort | None = None,
         orphan_sweep_seconds: float = ORPHAN_SWEEP_SECONDS,
+        weekly_retry_seconds: float | None = None,
     ) -> None:
         self._settings = settings
         self._market = market
@@ -170,6 +218,18 @@ class DataScheduler:
         self._done: dict[str, date] = {}
         self._running: set[str] = set()
         self._calendar_day: tuple[date, bool] | None = None
+        #: 周更任务本周已成功：task_name -> 本周周一（内存态；启动时从 task_run 恢复）
+        self._week_done: dict[str, date] = {}
+        self._week_history_start: date | None = None
+        #: 周更「今天已尝试几次」的恢复日：跨天必须重读，退避/上限按当天重置
+        self._week_history_day: date | None = None
+        self._week_history_ready = False
+        #: 周更任务**今天**的尝试时间（成功/失败都算；重启后从 task_run 恢复，跨天重置）
+        self._weekly_failures: dict[str, list[datetime]] = {}
+        #: 测试注入：固定冷却（None = 按 `WEEKLY_BACKOFF_SECONDS` 退避）
+        self._weekly_retry_seconds = (
+            None if weekly_retry_seconds is None else max(0.0, weekly_retry_seconds)
+        )
         self._gate = asyncio.Semaphore(2)  # 采集并发上限，避免把上游/数据库打满
         self._jobs = self._build_jobs()
         self._interval_jobs: list[IntervalJob] = []
@@ -228,6 +288,8 @@ class DataScheduler:
             # 恢复「今天已成功跑过」的任务，否则每个 tick 都会把当天时点已过的任务
             # 重新跑一遍（重启一次 = 一次全量采集）。
             await self._ensure_history(now_cn().date())
+            # 周更任务还要恢复「本周是否已成功」，否则重启后会在同周内重跑。
+            await self._ensure_week_history(now_cn().date())
         self._task = asyncio.create_task(self._loop(), name="market-scheduler")
         # 进程活着、任务却被静默取消（没走收尾）时，只有年龄阈值能判出来 → 周期兜底
         self._orphan_task = asyncio.create_task(
@@ -258,13 +320,54 @@ class DataScheduler:
             await self._history.abandon_running(finished_at=now_cn())
 
     def status(self) -> dict:
-        """调度状态：任务表 + 今日已跑/在跑。"""
+        """调度状态：任务表 + 今日已跑/在跑。
+
+        **周更任务就绪语义**：`_ensure_week_history` 跑完之前，内存里的尝试账本是空的，
+        此时若照常报 `weekly_attempts=[]`，后台会把 `next_run` 算成一个错误的时间
+        （像「今天还没试过」）。所以恢复完成前，周更任务显式报
+        `weekly_history_ready=false` + `weekly_attempts=null` + `retry_wait_seconds=null`，
+        `ListTasks` 据此把 `next_run` 置 null（页面显示「—」而不是假时点）。
+        """
+        day = now_cn().date()
+        week = _week_start(day)
+        weekly_ready = self._weekly_status_ready()
         return {
             "enabled": self._settings.scheduler_enabled,
             "force_session": self._settings.scheduler_force_session,
             "interval_seconds": self._interval,
             "jobs": [
-                {"name": job.name, "at": self._effective_at(job).strftime("%H:%M")}
+                {
+                    "name": job.name,
+                    "at": self._effective_at(job).strftime("%H:%M"),
+                    "weekly": job.weekly,
+                    "week_done": (
+                        job.weekly and self._week_done.get(job.name) == week
+                    ),
+                    # 周更状态是否已从 task_run 恢复（完成前 attempts/next_run 不可信）
+                    "weekly_history_ready": weekly_ready if job.weekly else None,
+                    # 周更任务本周未成功时的退避冷却（秒）；仅作信息展示，
+                    # `next_run` 由 `weekly_attempts` 走 domain 的同一套计算。
+                    "retry_wait_seconds": (
+                        self._weekly_retry_wait(job.name, now_cn())
+                        if job.weekly
+                        and weekly_ready
+                        and self._week_done.get(job.name) != week
+                        else None
+                    ),
+                    # 今天的尝试开始时刻（成功/失败都算，重启后从 task_run 恢复）：
+                    # 后台据此把 `next_run` 算成「最后一次尝试 + 第 N 档退避」，
+                    # 与调度器 gate（`_weekly_can_retry`）完全一致。恢复完成前给 null，
+                    # 不能拿空账本冒充「今天一次都没试过」。
+                    "weekly_attempts": (
+                        (
+                            [at.isoformat() for at in self._weekly_failures.get(job.name, ())]
+                            if weekly_ready
+                            else None
+                        )
+                        if job.weekly
+                        else []
+                    ),
+                }
                 for job in self._jobs
             ],
             "interval_jobs": [
@@ -403,11 +506,17 @@ class DataScheduler:
         # 「已跑完」，重启后正好把当天窗口整段吃掉——2026-11-25 就是被 16:10 那条
         # 空结果顶掉的。
         window_jobs = {job.name for job in self._jobs if job.every is not None}
+        weekly_jobs = {job.name for job in self._jobs if job.weekly}
         for name, result in results.items():
             if name in window_jobs:
                 continue
+            # 周更任务「没完成」不算完成：本周内还要补跑，不能恢复成 _done。
+            if name in weekly_jobs and (_weekly_missing(result) or _weekly_partial(result)):
+                continue
             if _completed_in_history(result):
                 self._done[name] = day
+                if name in weekly_jobs:
+                    self._week_done[name] = _week_start(day)
                 completed += 1
         self._history_day = day
         self._history_ready = True
@@ -417,6 +526,114 @@ class DataScheduler:
             completed,
         )
         return True
+
+    async def _ensure_week_history(self, day: date) -> bool:
+        """从 task_run 恢复「本周哪些周更任务已成功」与「今天已尝试几次」。
+
+        周更任务的判据不是「本周第一个交易日」，而是**本周尚无成功记录**：周一失败、
+        进程周一不在、周中首次部署，都能在本周内补跑；成功后本周不再跑。
+        判据是「本周内**存在**一次完整成功」，而不是「最近一次成功」——先完整成功、
+        后手动 partial 不能被后者遮住。
+
+        **尝试次数按「今天」恢复，跨天重置**：退避与每日上限都只看当天次数。缓存按
+        (`week_start`, `day`) 双键失效——只按周缓存会让周一的 4 次尝试在周二继续
+        计入索引，把 30m/1h/2h 的退避直接顶成 4h。
+
+        **恢复不分 trigger**：`run_now`（后台「立即采集」）与定时触发落的是同构的
+        `task_run` 行，`attempt_times_since` 全部计入。所以手动重试会消耗当天的自动
+        重试额度——这条与进程内两个启动分支（`tick` 自动 / `run_now` 手动各记一次
+        尝试）是同一口径。
+
+        返回 False = task_run 读不出来，不能确认，暂停自动补跑。
+        """
+        if self._history is None:
+            return True
+        start = _week_start(day)
+        if (
+            self._week_history_ready
+            and self._week_history_start == start
+            and self._week_history_day == day
+        ):
+            return True
+        weekly_jobs = sorted({job.name for job in self._jobs if job.weekly})
+        variants = await self._history.successful_result_variants(
+            since=combine_cn(start, time.min), task_names=weekly_jobs
+        )
+        if variants is None:
+            logger.warning(
+                "无法从 task_run 恢复本周（%s 起）的周更任务，自动补跑暂停到读取恢复",
+                start,
+            )
+            return False
+        # `error` 运行没有 result，但同样占用当天的尝试次数；只读成功结果会让
+        # 「进程每天重启一次」绕过每日上限。**手动与自动一视同仁**：`run_now` 落下的
+        # 行同样在这里被恢复，否则同一批 task_run 在「进程内 gate」与「重启后 gate」
+        # 两种算法下得出不同的退避/上限，重试时机会莫名提前或推迟。
+        attempts = await self._history.attempt_times_since(
+            since=combine_cn(day, time.min), task_names=weekly_jobs
+        )
+        if attempts is None:
+            logger.warning(
+                "无法从 task_run 恢复 %s 的周更尝试次数，自动补跑暂停到读取恢复",
+                day,
+            )
+            return False
+        self._weekly_failures = {
+            name: list(times) for name, times in attempts.items()
+        }
+        for name, results in variants.items():
+            if name not in weekly_jobs:
+                continue
+            if any(not (_weekly_missing(result) or _weekly_partial(result)) for result in results):
+                self._week_done[name] = start
+        self._week_history_start = start
+        self._week_history_day = day
+        self._week_history_ready = True
+        return True
+
+    def _weekly_status_ready(self) -> bool:
+        """`status()` 能否报出可信的周更尝试账本。
+
+        启动时 `_ensure_week_history` 完成之前为 False（内存账本是空的，不能冒充
+        「今天一次都没试过」）；没有执行历史（单测 / 未接库）时视为就绪。
+        缓存的按日/按周失效仍由 `_ensure_week_history` 自己管——这里只回答
+        「恢复有没有做过」，不改变它每天重读的行为。
+        """
+        return self._history is None or self._week_history_ready
+
+    def _weekly_attempts_today(self, name: str, moment: datetime | None = None) -> int:
+        """今天对该周更任务的尝试次数（手动 + 自动同一本账，跨天重置）。"""
+        day = (moment or now_cn()).astimezone(CN_TZ).date()
+        return sum(
+            1
+            for at in self._weekly_failures.get(name, ())
+            if at.astimezone(CN_TZ).date() == day
+        )
+
+    def _weekly_retry_wait(self, name: str, moment: datetime | None = None) -> float:
+        """今天已尝试 N 次后距下一次尝试需要的冷却秒数（`WEEKLY_BACKOFF_SECONDS`）。
+
+        索引只数**今天**的尝试：周二第一次重试重新从 30m 起，不继承周一的 4h。
+        """
+        if self._weekly_retry_seconds is not None:
+            return self._weekly_retry_seconds
+        return weekly_retry_backoff(self._weekly_attempts_today(name, moment))
+
+    def _weekly_can_retry(self, name: str, moment: datetime) -> bool:
+        """今天尝试次数没到上限，且距最近一次尝试已过退避时间。"""
+        day = moment.astimezone(CN_TZ).date()
+        todays = [
+            at
+            for at in self._weekly_failures.get(name, ())
+            if at.astimezone(CN_TZ).date() == day
+        ]
+        if len(todays) >= WEEKLY_MAX_ATTEMPTS_PER_DAY:
+            return False
+        if not todays:
+            return True
+        return (moment - max(todays)).total_seconds() >= self._weekly_retry_wait(
+            name, moment
+        )
 
     async def _loop(self) -> None:
         while not self._stop.is_set():
@@ -449,8 +666,28 @@ class DataScheduler:
             time_of_day = moment.timetz().replace(tzinfo=None)
             if time_of_day < self._effective_at(job):
                 continue
+            if job.weekly:
+                # 本周尚无成功记录才跑；本轮失败不写成功标记，按 30m→1h→2h→4h 退避、
+                # 每天最多 4 次在本周内重试。
+                if not await self._ensure_week_history(day):
+                    continue
+                # `await` 期间 `run_now` 可能抢先启动了同一任务（或读完历史发现本周已成功）：
+                # 恢复后**必须重查**，否则自动分支会再起一份，两个 run 并发、`_run_ids` 被覆盖。
+                if job.name in self._running:
+                    continue
+                if self._week_done.get(job.name) == _week_start(day):
+                    continue
+                if not self._weekly_can_retry(job.name, moment):
+                    continue
             if not self._window_due(job, day, time_of_day):
                 continue
+            if job.name in self._running:  # 窗口冷却不 await，这里只是防御
+                continue
+            if job.weekly:
+                # 只在真正启动时记一次尝试：被后面条件拦下不算「今天试过了」。
+                # 手动 `run_now` 也记同一本账（见 `run_now`），重启后 `attempt_times_since`
+                # 不按 trigger 过滤——三处口径一致，退避与每日上限才不会被绕过。
+                self._weekly_failures.setdefault(job.name, []).append(moment)
             self._running.add(job.name)
             asyncio.create_task(self._run(job, day), name=f"market-job:{job.name}")
             started.append(job.name)
@@ -528,13 +765,21 @@ class DataScheduler:
         try:
             async with self._gate:
                 fact = await job.run()
-            if _needs_another_round(fact):
+            incomplete = _needs_another_round(fact)
+            if job.weekly and (_weekly_missing(fact) or _weekly_partial(fact)):
+                incomplete = True
+                logger.info(
+                    "周更任务本轮未完成，按退避在本周内重试 %s：%s", job.name, fact
+                )
+            if incomplete:
                 # 没跑完就不记 done：下一 tick（20s 后）从断点接着补。
                 # 预算型任务（日线回补）靠这条把「一次 15 分钟」变成「一轮接一轮直到补齐」，
                 # 否则 `_done` 一天只放行一次，超出预算的票当天永远补不上。
                 logger.info("采集本轮未跑完，下一轮继续 %s：%s", job.name, fact)
             else:
                 self._done[job.name] = day
+                if job.weekly:
+                    self._week_done[job.name] = _week_start(day)
             logger.info("采集完成 %s：%s", job.name, fact)
             return await self._record_end(job.name, ok=True, result=fact)
         except asyncio.CancelledError:
@@ -570,7 +815,33 @@ class DataScheduler:
         self._running.add(name)
         try:
             if job is not None:
-                return await self._run(job, now_cn().date(), trigger=TRIGGER_MANUAL)
+                started_at = now_cn()
+                if job.weekly:
+                    # 手动尝试与自动尝试共用同一本账：失败同样占用当天的退避与每日上限。
+                    # 重启恢复 `attempt_times_since` 不按 trigger 过滤，这里不记就会让
+                    # 「运行中 gate」与「重启后 gate」对同一批 task_run 给出不同判定。
+                    # 默认 `WEEKLY_MANUAL_BYPASS_CAP=true`：手动触发本身不被每日上限拒绝
+                    # （人工覆盖：修好上游后要能立刻重跑）。设为 false 时与自动 gate 对齐，
+                    # 当天已达上限直接 409，不再空跑一次耗尽上游。
+                    if not self._settings.weekly_manual_bypass_cap:
+                        if not await self._ensure_week_history(started_at.date()):
+                            raise Conflict(
+                                f"无法从执行历史确认 {name} 今天的尝试次数，"
+                                "WEEKLY_MANUAL_BYPASS_CAP=false 时拒绝手动触发",
+                                detail={"name": name, "reason": "weekly_history_unavailable"},
+                            )
+                        if (
+                            self._weekly_attempts_today(name, started_at)
+                            >= WEEKLY_MAX_ATTEMPTS_PER_DAY
+                        ):
+                            raise Conflict(
+                                f"任务 {name} 今天已尝试 {WEEKLY_MAX_ATTEMPTS_PER_DAY} 次"
+                                f"（上限 {WEEKLY_MAX_ATTEMPTS_PER_DAY}），"
+                                "WEEKLY_MANUAL_BYPASS_CAP=false 时拒绝手动触发",
+                                detail={"name": name, "reason": "weekly_daily_cap"},
+                            )
+                    self._weekly_failures.setdefault(name, []).append(started_at)
+                return await self._run(job, started_at.date(), trigger=TRIGGER_MANUAL)
             assert interval_job is not None
             self._last_run[name] = asyncio.get_running_loop().time()
             return await self._run_interval(interval_job, trigger=TRIGGER_MANUAL)
@@ -688,15 +959,20 @@ class DataScheduler:
             Job("reasons", time(15, 6), _reasons),
             Job("emotion", time(15, 7), _emotion),
             Job("minute", time(15, 10), _minute),
-            # 流通股本（换手率的分母）：必须早于 15:30 的日线定格——盘后第一次读 `/market/ranking`
-            # 就要能算换手率，晚于定格会出现「日线有了、分母还没有」的空窗
-            Job("float-shares", time(15, 15), _share_capital),
+            # 流通股本 + 证券主数据：静态数据，每个自然周成功一次即可。
+            # 本周尚无成功记录时，每个交易日 15:15 之后都允许补跑（失败/进程不在/周中部署）；
+            # 成功后本周不再跑。时点仍保持 15:15（必须早于 15:30 的日线定格）；
+            # 每天全量拉 60 页既无必要，也把一次上游抖动放大成当天的失败面。
+            Job("float-shares", time(15, 15), _share_capital, weekly=True),
             Job("flows", time(15, 20), _flows),
             Job("themes", time(15, 21), _themes),
             Job("sector", time(15, 25), _sector),
             Job("index", time(15, 30), _index),
             Job("sector-flow", time(15, 40), _sector_flow),
-            Job("members", time(16, 0), _members),
+            # 板块成分是「当前状态」快照，变化很慢：每个自然周成功一次即可。
+            # 本周尚无成功记录时任一交易日 16:00 之后都可补跑，成功后本周不再跑；
+            # 避免每天抓 1000+ 个板块；`pool-flow` 其余交易日继续用已有成分聚合。
+            Job("members", time(16, 0), _members, weekly=True),
             # 东财龙虎榜盘后陆续发布（19:20 左右才稳定）：17:00 起每 5 分钟轮询到 20:00，
             # 当天一旦落库就停。20:00 仍没有 → 数据健康页亮异常。
             Job("lhb", time(17, 0), _lhb, every=LHB_POLL_SECONDS, until=LHB_WINDOW_END),
@@ -709,7 +985,7 @@ class DataScheduler:
             # 美股周五（半日市）收盘在北京 11-28 02:00，周末不跑就得到下周一 16:20 才入库，
             # 整个周末「外盘」卡片停在 11-25（实测：美股三只 11-25，亚欧七只已是 11-27）。
             Job("overseas", time(16, 20), _overseas, trading_day_only=False),
-            # 两融 T+1 发布：16:25 取到的「最新一行」就是昨天（或上一交易日）那行；
+            # 两融 T+1 发布：16:25 取到的「最新一行」就是昨天（或上一交易日）那行（并回写窗口内多行）；
             # 排在 16:30 的 data-freshness 只读守卫之前，让守卫读到的是已完成的两融写入（同点触发顺序不确定）
             Job("margin", time(16, 25), _margin),
         ]

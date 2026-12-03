@@ -13,6 +13,7 @@ from datetime import time as dt_time
 from typing import Protocol
 
 from app.marketdata.application.emotion import GetEmotion
+from app.marketdata.application.sync import gather_cancel_siblings
 from app.marketdata.domain import index_catalog
 from app.marketdata.domain.models import (
     DtStock,
@@ -268,6 +269,10 @@ class SyncMinuteBars:
             return missing("没有需要采集分钟线的股票（自选里只有指数/涨跌家数等非个股目标）")
         ingested_at = now_utc()
         semaphore = asyncio.Semaphore(max(1, concurrency))
+        # 取数并发（上游逐只请求，并发是必要性能），写库在共享 session 上串行：
+        # `SqlSyncRepository` 与调用方共用同一个 `AsyncSession`，SQLAlchemy 不允许并发
+        # `execute`；单只只有一条 replace，串行化对整轮耗时影响可忽略。
+        write_lock = asyncio.Lock()
         written = 0
         failed: list[str] = []
         skipped: list[str] = list(dropped)
@@ -290,11 +295,14 @@ class SyncMinuteBars:
                 if not bars:
                     failed.append(code)
                     return
-                written += await self._repo.replace_kline_minute(
-                    code, target, bars, ingested_at=ingested_at
-                )
+                async with write_lock:
+                    written += await self._repo.replace_kline_minute(
+                        code, target, bars, ingested_at=ingested_at
+                    )
 
-        await asyncio.gather(*(_one(code) for code in wanted))
+        # 写库异常（DB 断连等）时立刻取消兄弟任务并等全部收尾，外层 rollback/close
+        # 之后不会再有协程写库（见 `gather_cancel_siblings`）。
+        await gather_cancel_siblings([_one(code) for code in wanted])
         await self._repo.commit()
         if written == 0:
             return missing("分钟线全部取数失败（非交易日或上游限流）", as_of=ingested_at)

@@ -112,12 +112,20 @@ class FakeScheduler:
         health: dict[str, dict[str, Any]] | None = None,
         conflict: set[str] | None = None,
         running: list[str] | None = None,
+        weekly: set[str] | None = None,
+        week_done: set[str] | None = None,
+        weekly_attempts: dict[str, list[str]] | None = None,
+        weekly_history_ready: dict[str, bool] | None = None,
     ) -> None:
         self._jobs = jobs if jobs is not None else {"pools": "15:05", "seal:10:00": "10:00"}
         self._intervals = intervals if intervals is not None else {"agenda-dispatch": 30.0}
         self._health = health or {}
         self._conflict = conflict or set()
         self._running = running or []
+        self._weekly = weekly or set()
+        self._week_done = week_done or set()
+        self._weekly_attempts = weekly_attempts or {}
+        self._weekly_history_ready = weekly_history_ready or {}
         self.ran: list[str] = []
         self.resumed: list[str] = []
         self._off: set[str] = set()
@@ -130,7 +138,25 @@ class FakeScheduler:
 
     def status(self) -> dict[str, Any]:
         return {
-            "jobs": [{"name": name, "at": at} for name, at in self._jobs.items()],
+            "jobs": [
+                {
+                    "name": name,
+                    "at": at,
+                    "weekly": name in self._weekly,
+                    "week_done": name in self._week_done,
+                    "weekly_history_ready": (
+                        self._weekly_history_ready.get(name, True)
+                        if name in self._weekly
+                        else None
+                    ),
+                    "weekly_attempts": (
+                        list(self._weekly_attempts.get(name, []))
+                        if name in self._weekly
+                        else []
+                    ),
+                }
+                for name, at in self._jobs.items()
+            ],
             "interval_jobs": [
                 {"name": name, "seconds": seconds}
                 for name, seconds in self._intervals.items()
@@ -200,6 +226,12 @@ class FakeHistory:
 
     async def successful_results_since(self, *, since: datetime) -> dict[str, Any]:
         return {}
+
+    async def successful_result_variants(self, *, since: datetime, task_names):
+        return {name: [] for name in task_names}
+
+    async def attempt_times_since(self, *, since: datetime, task_names):
+        return {name: [] for name in task_names}
 
 
 class FakeStore:
@@ -286,6 +318,34 @@ def test_list_tasks_covers_daily_interval_and_matcher() -> None:
     ]
 
 
+def test_list_tasks_uses_weekly_attempts_for_next_run() -> None:
+    """周更任务未成功时，`next_run` = 最后一次尝试 started_at + 当天退避，不是「明天 at」。
+
+    展示值与调度器 gate 共用 `next_run_at` 的同一套计算（见
+    `test_next_run_matches_scheduler_weekly_gate`）。
+    """
+    scheduler = FakeScheduler(
+        jobs={"members": "16:00"},
+        weekly={"members"},
+        week_done=set(),
+        weekly_attempts={"members": ["2026-11-20T16:00:00+08:00"]},
+    )
+    fact = ListTasks(scheduler, FakeMatcher()).execute(now=_at(16, 10))
+    members = _view(fact, "members")
+    # 16:00 尝试一次失败 → 30m 退避 → 16:30（晚于当天 16:00 的槽位）
+    assert members["next_run"] == "2026-11-20T16:30:00+08:00"
+
+    done = FakeScheduler(
+        jobs={"members": "16:00"},
+        weekly={"members"},
+        week_done={"members"},
+        weekly_attempts={"members": ["2026-11-20T16:00:00+08:00"]},
+    )
+    fact_done = ListTasks(done, FakeMatcher()).execute(now=_at(16, 10))
+    # 本周已成功 → 下一个交易日（周一）16:00
+    assert _view(fact_done, "members")["next_run"] == "2026-11-23T16:00:00+08:00"
+
+
 def test_list_tasks_marks_paused_and_running() -> None:
     scheduler = FakeScheduler(running=["pools"])
     scheduler._off.add("pools")
@@ -307,6 +367,108 @@ def test_next_run_daily_skips_non_trading_days() -> None:
     assert result is not None
     assert result.date() == date(2026, 11, 23)  # 周日的 15:05 已过 → 下周一
     assert result.hour == 15 and result.minute == 5
+
+
+def test_next_run_weekly_compares_week_done() -> None:
+    """周更任务本周已成功后，next_run 必须跳到下周，而不是显示明天。"""
+
+    def _trading(day: date) -> bool:
+        return day.weekday() < 5
+
+    tuesday = datetime(2026, 11, 24, 16, 0, tzinfo=CN_TZ)
+    done = next_run_at(
+        KIND_DAILY,
+        now=tuesday,
+        at=time(16, 0),
+        is_trading_day=_trading,
+        weekly=True,
+        week_done=True,
+    )
+    pending = next_run_at(
+        KIND_DAILY,
+        now=tuesday,
+        at=time(16, 0),
+        is_trading_day=_trading,
+        weekly=True,
+        week_done=False,
+    )
+
+    assert done is not None and done.date() == date(2026, 11, 30)  # 下周一
+    assert pending is not None and pending.date() == date(2026, 11, 25)  # 明天继续补跑
+
+
+def test_next_run_weekly_after_failure_shows_retry_not_tomorrow() -> None:
+    """周更失败后实际 30 分钟后重试：next_run 必须是今天 16:30，不能显示明天 16:00。"""
+
+    def _trading(day: date) -> bool:
+        return day.weekday() < 5
+
+    tuesday = datetime(2026, 11, 24, 16, 10, tzinfo=CN_TZ)
+    first = datetime(2026, 11, 24, 16, 0, tzinfo=CN_TZ)
+    retry = next_run_at(
+        KIND_DAILY,
+        now=tuesday,
+        at=time(16, 0),
+        is_trading_day=_trading,
+        weekly=True,
+        week_done=False,
+        weekly_attempts=[first],
+    )
+    # 第 3 次尝试（16:00 / 16:40 / 17:40）之后 → 2h 退避 → 19:40
+    backoff = next_run_at(
+        KIND_DAILY,
+        now=datetime(2026, 11, 24, 18, 0, tzinfo=CN_TZ),
+        at=time(16, 0),
+        is_trading_day=_trading,
+        weekly=True,
+        week_done=False,
+        weekly_attempts=[
+            first,
+            datetime(2026, 11, 24, 16, 40, tzinfo=CN_TZ),
+            datetime(2026, 11, 24, 17, 40, tzinfo=CN_TZ),
+        ],
+    )
+
+    assert retry == datetime(2026, 11, 24, 16, 30, tzinfo=CN_TZ)
+    assert backoff == datetime(2026, 11, 24, 19, 40, tzinfo=CN_TZ)
+
+
+def test_next_run_weekly_exhausted_shows_next_trading_day() -> None:
+    """今天 4 次尝试用完（gate 当天不再放行）→ 展示下一个交易日的 at，而不是 +4h。"""
+
+    def _trading(day: date) -> bool:
+        return day.weekday() < 5
+
+    attempts = [
+        datetime(2026, 11, 24, hour, minute, tzinfo=CN_TZ)
+        for hour, minute in ((16, 0), (16, 40), (17, 40), (19, 40))
+    ]
+    tuesday = next_run_at(
+        KIND_DAILY,
+        now=datetime(2026, 11, 24, 20, 0, tzinfo=CN_TZ),
+        at=time(16, 0),
+        is_trading_day=_trading,
+        weekly=True,
+        week_done=False,
+        weekly_attempts=attempts,
+    )
+    # 周五 4 次用完 → 跳过周末 → 下周一 16:00
+    friday_attempts = [
+        datetime(2026, 11, 20, hour, minute, tzinfo=CN_TZ)
+        for hour, minute in ((16, 0), (16, 40), (17, 40), (19, 40))
+    ]
+    friday = next_run_at(
+        KIND_DAILY,
+        now=datetime(2026, 11, 20, 20, 0, tzinfo=CN_TZ),
+        at=time(16, 0),
+        is_trading_day=_trading,
+        weekly=True,
+        week_done=False,
+        weekly_attempts=friday_attempts,
+    )
+
+    assert tuesday == datetime(2026, 11, 25, 16, 0, tzinfo=CN_TZ)
+    assert friday == datetime(2026, 11, 23, 16, 0, tzinfo=CN_TZ)
 
 
 class _WeekendClosedClock:
@@ -665,3 +827,25 @@ def test_history_filters_by_name_and_paginates() -> None:
     assert all_rows["name"] is None
     assert all_rows["pagination"]["total"] == 3
     assert [item["id"] for item in all_rows["items"]] == [3, 2, 1]
+
+
+def test_list_tasks_weekly_not_ready_has_null_next_run() -> None:
+    """周更状态未恢复时，`next_run` 必须是 null（页面显示「待跑」），不能编造时点。"""
+    scheduler = FakeScheduler(
+        jobs={"members": "16:00"},
+        weekly={"members"},
+        weekly_history_ready={"members": False},
+    )
+    fact = ListTasks(scheduler, FakeMatcher()).execute(now=_at(16, 10))
+    members = _view(fact, "members")
+
+    assert members["weekly_history_ready"] is False
+    assert members["next_run"] is None
+
+    ready = FakeScheduler(
+        jobs={"members": "16:00"},
+        weekly={"members"},
+        weekly_history_ready={"members": True},
+    )
+    ready_fact = ListTasks(ready, FakeMatcher()).execute(now=_at(16, 10))
+    assert _view(ready_fact, "members")["next_run"] is not None

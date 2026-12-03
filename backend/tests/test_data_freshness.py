@@ -168,3 +168,44 @@ async def test_source_gap_all_sources_failed_is_a_fail_alert():
     assert alert["severity"] == "fail"
     assert "index:sh" in alert["message"] and "all_sources_failed" in alert["message"]
     assert result["source_gaps"][0]["error_type"] == "all_sources_failed"
+
+
+@pytest.mark.asyncio
+async def test_margin_source_gap_is_same_day_fail_alert():
+    """两融当日失败不能等到次日：缺口行当天（16:30 守卫）就要折成 fail 告警。"""
+    gap = SourceGap(
+        trade_date=_EXPECTED,
+        data_point="margin",
+        code="",
+        source="",
+        error_type="all_sources_failed",
+        attempts=1,
+        first_seen_at=datetime(2026, 11, 23, 16, 25, tzinfo=CN_TZ),
+        last_seen_at=datetime(2026, 11, 23, 16, 25, tzinfo=CN_TZ),
+    )
+    report = DataHealthReport(
+        as_of=datetime(2026, 11, 23, 16, 30, tzinfo=CN_TZ),
+        latest_trade_date=_EXPECTED,
+        tables=(_table("kline_daily"),),
+        orphans={},
+        anomalies=(),
+        source_gaps=(gap,),
+    )
+
+    result = await CheckDataFreshness(_Health(report)).execute()
+
+    assert result["ok"] is False
+    alert = result["alerts"][0]
+    assert alert["kind"] == "source_gap"
+    assert alert["table"] == "margin"
+    assert alert["severity"] == "fail"
+    assert alert["expected"] == "2026-11-23"
+
+
+def test_margin_schedule_check_due_before_the_guard():
+    """不可补的两融表按任务自身截止时点（16:25）检查，守卫 16:30 跑时已能判定。"""
+    from app.system.domain.data_health import SCHEDULE_CHECKS
+
+    spec = next(item for item in SCHEDULE_CHECKS if item.task_name == "margin")
+    assert spec.due_at == time(16, 25)
+    assert spec.due_at < time(16, 30)

@@ -871,7 +871,8 @@ class SecuritySyncResult:
     - `listed_filled`：库内原本为 NULL、这次补上的 `(code, listed_date)`
     - `listed_conflicts`：库内非空且与上游不一致的 `(code, 库内值, 上游值)`——只报告，不覆盖
     - `skipped_no_date`：上游是新代码但没给上市日（多为待上市/申购中），本次不入库
-    - `float_updated`：流通股本刷新行数
+    - `float_updated`：本轮写入流通股本的行数（已有行 UPDATE + 新 INSERT 行都算）；
+      它是覆盖率分子，空库首次全量不能因为「全是 INSERT」算成 0
     """
 
     upstream: int = 0

@@ -140,6 +140,10 @@ class Settings(BaseSettings):
     scheduler_enabled: bool = True
     scheduler_interval_seconds: float = 20.0
     scheduler_force_session: bool = False  # dev：后台手动采集可跳过 daily 时点（不影响启动/自动调度）
+    # 周更任务「立即采集」是否绕过每日尝试上限：true（默认）= 人工覆盖，修好上游后
+    # 当天打满 4 次仍能手动重跑；false = 当天已达上限时手动触发也返回 409（与自动 gate 一致）。
+    # 手动尝试无论真假都计入当天账本（重启恢复的 `attempt_times_since` 不按 trigger 过滤）。
+    weekly_manual_bypass_cap: bool = True
     # 盘中巡检（pulse）：涨停/炸板/板块异动/持仓止损止盈 → 事件
     pulse_enabled: bool = True
     pulse_interval_seconds: float = 300.0
