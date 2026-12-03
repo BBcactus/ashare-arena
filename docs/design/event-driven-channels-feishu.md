@@ -498,8 +498,8 @@ event → dispatch_on_event (dispatch.py:159)
 | `produced` | `store.append`（`publish.py:249`） | 事件已落 `event` 表（不在 delivery 行里，事件本身就是 produced） |
 | `delivered` | 投递规划 hook | 已确定「这条事件要给这个消费者」，delivery 行已插入 |
 | `claimed` | dispatcher | 某个 worker 拿到租约，正在处理 |
-| `consumed` | handler / 控制台物化 | 副作用已发生（飞书已发 / 站内信已写 / 控制台消息已落库） |
-| `acked` | handler | 拿到外部确认（`external_ref`），可以终态 |
+| `consumed` | handler（外部通道） | 副作用已发生（飞书已发 / webhook 已 POST） |
+| `acked` | handler / 投递规划（内部通道） | 拿到外部确认（`external_ref`）或内部消息已落库，可以终态 |
 
 旁路：`skipped`（有消费者但被 gate 拦：绑定关闭、`reply_mode=off`、`mention_only` 不满足）、`failed`（handler 异常；`attempts<max` 时 `next_attempt_at` 非空，可重试；否则终态 `expired`）。
 
