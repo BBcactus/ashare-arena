@@ -5,13 +5,22 @@ import asyncio
 import logging
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
+from datetime import datetime
 
 from app.marketdata.domain import index_catalog
 from app.marketdata.domain.ports import DepthPort, KlineHistoryPort, KlinePort, QuotePort
 from app.marketdata.domain.source_health import current_source
+from app.marketdata.domain.trading_days import is_trading_day
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.result import ToolResult, missing, ok
-from app.shared.kernel.time import to_beijing_iso
+from app.shared.kernel.time import (
+    CONTINUOUS_AM_START,
+    KLINE_READY,
+    MARKET_CLOSE,
+    now_cn,
+    to_beijing_iso,
+    to_cn,
+)
 from app.shared.kernel.trading_rules import normalize_code
 
 logger = logging.getLogger(__name__)
@@ -178,7 +187,7 @@ class GetIndexKline:
 
     async def execute(
         self, index: str, *, period: str = "1d", count: int = 100, adjust: str = "none",
-        full_history: bool = False,
+        full_history: bool = False, now: datetime | None = None,
     ) -> ToolResult:
         defn = index_catalog.get_index(index)
         if defn.series == "overseas_kline":
@@ -200,17 +209,41 @@ class GetIndexKline:
             )
         if not bars:
             return missing(f"{key} 无 {period} K 线数据")
-        return ok(
-            {
+        moment = to_cn(now or now_cn())
+        live_gap = None
+        # 全历史只从本地读取；盘中仅补当天一根，不重新回源拉历史、不写日终表。
+        if full_history and is_trading_day(moment.date()) and CONTINUOUS_AM_START <= moment.time() < KLINE_READY:
+            try:
+                recent = await self._port.get_index_kline(key, count=2, adjust=adjust, period="1d")
+                current = next((bar for bar in reversed(recent) if bar.trade_date == moment.date()), None)
+                if current is None:
+                    raise DataUnavailable("上游尚未返回当天日线")
+                if not (0 < current.low <= min(current.open, current.close) <= max(current.open, current.close) <= current.high):
+                    raise DataUnavailable("当天日线价格范围无效")
+                by_day = {bar.trade_date: bar for bar in bars}
+                by_day[current.trade_date] = current
+                bars = [by_day[day] for day in sorted(by_day)]
+            except DataUnavailable as exc:
+                logger.warning("指数全历史叠加当日线失败 key=%s: %s", key, exc)
+                live_gap = f"当天日线暂不可用：{exc}"
+        payloads = [bar.to_payload() for bar in bars]
+        for bar, payload in zip(bars, payloads, strict=True):
+            payload["is_final"] = bar.trade_date < moment.date() or (bar.trade_date == moment.date() and moment.time() >= MARKET_CLOSE)
+            # 部分备用源把盘中线的 as_of 固定为 15:00，用采集时点限定，避免未来时间。
+            if not payload["is_final"] and bar.as_of > moment:
+                payload["as_of"] = to_beijing_iso(min(moment, bar.ingested_at))
+        return ToolResult(
+            fact={
                 "index": key,
                 "name": defn.name,
                 "series": defn.series,
                 "period": period,
                 "count": len(bars),
-                "bars": [bar.to_payload() for bar in bars],
+                "bars": payloads,
             },
             evidence=f"指数日线（{key}）；source={bars[-1].source}",
-            as_of=bars[-1].as_of,
+            as_of=datetime.fromisoformat(payloads[-1]["as_of"]),
+            gap=live_gap,
         )
 
     async def _overseas(

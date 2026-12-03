@@ -9,6 +9,23 @@ export const CHART_PERIODS = [
   { value: "1y", label: "年K" },
 ] as const;
 export type ChartPeriod = (typeof CHART_PERIODS)[number]["value"];
+/** 浏览最新区间时跟随新增日线；已拖到历史区间时保留原窗口。 */
+export function klineViewport(
+  dates: string[],
+  previous: { start: string; end: string } | null,
+  previousLatest: string | null,
+) {
+  if (!dates.length) return null;
+  const startIndex = previous ? dates.indexOf(previous.start) : -1;
+  const endIndex = previous ? dates.indexOf(previous.end) : -1;
+  const followsLatest = previous && previous.end === previousLatest && startIndex >= 0 && endIndex >= 0;
+  return {
+    start: followsLatest
+      ? dates[Math.max(0, dates.length - 1 - (endIndex - startIndex))]
+      : startIndex >= 0 ? dates[startIndex] : dates[Math.max(0, dates.length - 40)],
+    end: followsLatest || endIndex < 0 ? dates[dates.length - 1] : dates[endIndex],
+  };
+}
 /** 日线按自然周/月/年聚合，保留首开、末收、区间高低与累计量额。 */
 export function aggregateKline(
   bars: KlineBar[],

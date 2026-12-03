@@ -700,6 +700,15 @@ class SqlTradingRepository:
         ).scalars().all()
         return [_position(row) for row in rows]
 
+    async def list_position_trades(self, account_id: UUID, codes: list[str]) -> list[Trade]:
+        if not codes:
+            return []
+        rows = (await self.session.execute(
+            select(OmsTrade).where(OmsTrade.account_id == account_id, OmsTrade.code.in_(codes))
+            .order_by(OmsTrade.traded_at, OmsTrade.id)
+        )).scalars().all()
+        return [_trade(row) for row in rows]
+
     async def save_position(self, position: Position) -> None:
         row = (
             await self.session.execute(

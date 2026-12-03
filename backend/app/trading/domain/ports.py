@@ -203,6 +203,10 @@ class TradingRepository(Protocol):
 
     async def list_positions(self, account_id: UUID) -> list[Position]: ...
 
+    async def list_position_trades(self, account_id: UUID, codes: list[str]) -> list[Trade]:
+        """当前持仓股票的完整成交历史，按时点升序，不能按列表页条数截断。"""
+        ...
+
     async def save_position(self, position: Position) -> None: ...
 
     # 委托

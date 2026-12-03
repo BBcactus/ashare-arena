@@ -422,6 +422,30 @@ export interface PositionItem {
   market_value: string;
   pnl: string;
   quote_as_of: string | null;
+  pnl_pct?: string | null;
+  daily_pnl?: string | null;
+  daily_pnl_pct?: string | null;
+  daily_pnl_date?: string | null;
+  daily_pnl_gap?: string | null;
+  position_pct?: string | null;
+  opened_on?: string | null;
+  opened_at?: string | null;
+  holding_days?: number | null;
+  break_even_pct?: string | null;
+  protected_qty?: number;
+  unprotected_qty?: number;
+  protection?: PositionProtection[];
+}
+
+export interface PositionProtection {
+  trigger_id: number;
+  kind: string;
+  status: string;
+  qty: number;
+  reserved_qty: number;
+  stop_price: string | number | null;
+  take_profit_price: string | number | null;
+  last_block_reason?: string | null;
 }
 
 export interface OrderItem {

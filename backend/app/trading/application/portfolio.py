@@ -21,6 +21,7 @@ from app.trading.application.orders import (
 from app.trading.application.protection import trigger_payload
 from app.trading.domain.models import Account, Order, Position, QuoteView
 from app.trading.domain.ports import MarketReadPort, TradingRepository
+from app.trading.domain.position_metrics import position_metrics
 from app.trading.domain.trigger import OrderTrigger, TriggerStatus
 
 
@@ -30,7 +31,8 @@ async def _quote_map(
     if not codes:
         return {}, []
     try:
-        return await market.quotes(codes), []
+        quotes = await market.quotes(codes)
+        return quotes, [code for code in codes if code not in quotes]
     except DataUnavailable:
         quotes: dict[str, QuoteView] = {}
         for code in codes:
@@ -45,12 +47,19 @@ async def _positions_with_price(
     repo: TradingRepository,
     market: MarketReadPort,
     account: Account,
+    *,
+    details: bool = False,
 ) -> tuple[list[dict], list[str], Decimal]:
     positions = await repo.list_positions(account.id)
     quotes, missing = await _quote_map(market, [p.code for p in positions])
     rows: list[dict] = []
     market_value = Decimal("0.00")
     gaps: list[str] = [f"{code}:quote.missing" for code in missing]
+    history = await repo.list_position_trades(account.id, [p.code for p in positions]) if details and positions else []
+    trades_by_code: dict[str, list] = {}
+    for trade in history:
+        trades_by_code.setdefault(trade.code, []).append(trade)
+    today = now_cn().date()
     for position in positions:
         quote = quotes.get(position.code)
         view: Position = (
@@ -60,7 +69,14 @@ async def _positions_with_price(
         row = view.to_payload()
         row["name"] = quote.name if quote else None
         row["quote_as_of"] = quote.as_of if quote else None
+        if details:
+            row.update(position_metrics(view, quote, trades_by_code.get(position.code, []), today=today))
         rows.append(row)
+    if details:
+        complete_prices = all(quotes.get(position.code) is not None for position in positions)
+        equity = account.cash + market_value
+        for row in rows:
+            row["position_pct"] = Decimal(row["market_value"]) / equity if complete_prices and equity > 0 else None
     return rows, gaps, Decimal(market_value).quantize(Decimal("0.01"))
 
 
@@ -250,7 +266,7 @@ async def list_positions(
     account = await resolve_account(
         repo, settings, principal_id, agent_id=agent_id, account_id=account_id
     )
-    rows, gaps, _ = await _positions_with_price(repo, market, account)
+    rows, gaps, _ = await _positions_with_price(repo, market, account, details=True)
     triggers = await repo.list_triggers_by_account(
         _account_key(account),
         statuses=[

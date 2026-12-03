@@ -1,0 +1,139 @@
+from datetime import date, datetime
+from decimal import Decimal
+from uuid import uuid4
+
+from app.shared.kernel.time import CN_TZ
+from app.shared.kernel.trading_rules import Fee, Side
+from app.trading.domain.models import Position, QuoteView, Trade
+from app.trading.domain.position_metrics import position_metrics
+
+ACCOUNT = uuid4()
+TODAY = date(2026, 12, 3)
+
+
+def trade(day, side, qty, price, fee="0", *, code="600601", account_id=ACCOUNT):
+    moment = datetime.fromisoformat(f"{day}T10:00:00+08:00")
+    fee_value = Decimal(fee)
+    return Trade(
+        order_id=1,
+        account_id=account_id,
+        code=code,
+        side=Side(side),
+        qty=qty,
+        price=Decimal(price),
+        amount=Decimal(price) * qty,
+        fee=Fee(
+            commission=fee_value, stamp_tax=Decimal(0), transfer_fee=Decimal(0), total=fee_value
+        ),
+        traded_at=moment,
+    )
+
+
+def quote(price="10.35", prev="10", day=TODAY):
+    moment = datetime.combine(day, datetime.min.time(), tzinfo=CN_TZ).replace(hour=11)
+    return QuoteView(
+        code="600601",
+        name="方正科技",
+        price=Decimal(price),
+        prev_close=Decimal(prev),
+        limit_up=None,
+        limit_down=None,
+        as_of=moment,
+        ingested_at=moment,
+        trade_date=day,
+    )
+
+
+def position(qty=100, cost="10.5001", price="10.35"):
+    return Position(
+        account_id=ACCOUNT,
+        code="600601",
+        qty_total=qty,
+        cost_price=Decimal(cost),
+        last_price=Decimal(price),
+    )
+
+
+def test_first_day_pnl_uses_actual_fill_and_fees_not_stock_change():
+    row = position_metrics(
+        position(), quote(), [trade("2026-12-03", "buy", 100, "10.45", "5.01")], today=TODAY
+    )
+    assert row["daily_pnl"] == Decimal("-15.01")
+    assert row["daily_pnl_pct"] == Decimal("-15.01") / Decimal("1050.01")
+    assert row["holding_days"] == 1 and row["opened_on"] == TODAY
+    assert row["opened_at"].isoformat() == "2026-12-03T10:00:00+08:00"
+    assert row["break_even_pct"] == Decimal("10.5001") / Decimal("10.35") - 1
+
+
+def test_overnight_pnl_differs_from_accumulated_pnl():
+    row = position_metrics(
+        position(cost="10", price="10.9"),
+        quote("10.9", "10.8"),
+        [trade("2026-11-30", "buy", 100, "10")],
+        today=TODAY,
+    )
+    assert row["daily_pnl"] == Decimal("10.00")
+    assert row["pnl_pct"] == Decimal("0.09")
+    assert row["holding_days"] == 4
+    assert row["break_even_pct"] == 0
+
+
+def test_partial_sale_and_top_up_include_sell_fees_and_buy_capital():
+    history = [
+        trade("2026-12-02", "buy", 100, "10"),
+        trade("2026-12-03", "buy", 100, "11", "5"),
+        trade("2026-12-03", "sell", 50, "12", "5"),
+    ]
+    row = position_metrics(position(150, "10.525", "12"), quote("12", "10"), history, today=TODAY)
+    assert row["daily_pnl"] == Decimal("290.00")
+    assert row["daily_pnl_pct"] == Decimal(290) / Decimal(2105)
+    assert row["holding_days"] == 2
+
+
+def test_fully_exited_previous_cycle_does_not_inflate_holding_days():
+    history = [
+        trade("2026-11-01", "buy", 100, "10"),
+        trade("2026-11-02", "sell", 100, "11"),
+        trade("2026-12-03", "buy", 100, "10.45", "5.01"),
+    ]
+    row = position_metrics(position(), quote(), history, today=TODAY)
+    assert row["holding_days"] == 1
+    assert row["opened_at"].isoformat() == "2026-12-03T10:00:00+08:00"
+
+
+def test_incomplete_trade_history_leaves_history_metrics_blank():
+    row = position_metrics(position(), quote(), [], today=TODAY)
+    assert row["daily_pnl"] is None and row["holding_days"] is None
+    assert row["daily_pnl_gap"]
+
+
+def test_missing_quote_and_prev_close_do_not_create_fake_profit():
+    history = [trade("2026-12-02", "buy", 100, "10")]
+    row = position_metrics(position(), None, history, today=TODAY)
+    assert row["daily_pnl"] is None and row["break_even_pct"] is None and row["pnl_pct"] is None
+    row = position_metrics(position(), quote(prev="0"), history, today=TODAY)
+    assert row["daily_pnl"] is None
+
+
+def test_quote_before_latest_buy_cannot_value_new_position():
+    row = position_metrics(
+        position(),
+        quote(day=date(2026, 12, 2)),
+        [trade("2026-12-03", "buy", 100, "10.45", "5.01")],
+        today=TODAY,
+    )
+    assert row["daily_pnl"] is None and "行情早于" in row["daily_pnl_gap"]
+
+
+def test_other_accounts_and_stocks_are_not_mixed_into_metrics():
+    row = position_metrics(
+        position(),
+        quote(),
+        [
+            trade("2026-12-03", "buy", 100, "10.45", "5.01"),
+            trade("2026-12-03", "buy", 1000, "20", account_id=uuid4()),
+            trade("2026-12-03", "buy", 1000, "20", code="600000"),
+        ],
+        today=TODAY,
+    )
+    assert row["daily_pnl"] == Decimal("-15.01")

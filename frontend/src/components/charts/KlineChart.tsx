@@ -5,7 +5,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import { chartRangeLevels, chartNumber, klineTooltip } from "@/lib/kline-tools";
+import { chartRangeLevels, chartNumber, klineTooltip, klineViewport } from "@/lib/kline-tools";
 import { useEffect, useRef, useState } from "react";
 import * as echarts from "echarts";
 import type {
@@ -101,6 +101,7 @@ export function KlineChart({
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
   const range = useRef<{ start: string; end: string } | null>(null);
+  const previousLatest = useRef<string | null>(null);
   const barsRef = useRef(bars);
   barsRef.current = bars;
   const loadRef = useRef({ onLoadMore, loadingMore, hasMore });
@@ -306,15 +307,9 @@ export function KlineChart({
           })),
         });
     });
-    const previous = range.current;
-    const start =
-      previous && dates.includes(previous.start)
-        ? previous.start
-        : dates[Math.max(0, dates.length - 40)];
-    const end =
-      previous && dates.includes(previous.end)
-        ? previous.end
-        : dates[dates.length - 1];
+    const { start, end } = klineViewport(dates, range.current, previousLatest.current)!;
+    range.current = { start, end };
+    previousLatest.current = dates[dates.length - 1];
     const startPercent =
       dates.length <= 1 ? 0 : (dates.indexOf(start) / (dates.length - 1)) * 100;
     const endPercent =

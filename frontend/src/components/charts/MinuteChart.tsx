@@ -7,9 +7,10 @@
  */
 import { useState } from "react";
 import { formatPrice, toNumber } from "@/lib/format";
-import { formatBeijingDate, formatBeijingTime } from "@/lib/time";
+import { formatBeijingDate, formatBeijingMonthDay, formatBeijingTime } from "@/lib/time";
 import type { MinuteBarItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { minuteDaySegments } from "@/lib/minute-chart";
 
 import { DOWN_COLOR, MA_COLORS, UP_COLOR } from "./chart-theme";
 
@@ -99,11 +100,20 @@ export function MinuteChart({
 
   const prev = toNumber(prevClose);
   const x = (index: number) => (index / LAST_SLOT) * W;
+  const days = continuous ? minuteDaySegments(points) : [];
+  const dayBoundaries = days.flatMap((day) => day.boundary === null ? [] : [day.boundary]);
 
   // 均价 = 累计成交额 / 累计成交量；amount 缺失时用 close × volume 兜底（口径写进 evidence）。
   let cumAmount = 0;
   let cumVolume = 0;
+  let averageDay = "";
   const avgPoints = points.map((point) => {
+    const day = formatBeijingDate(point.time);
+    if (continuous && averageDay !== day) {
+      cumAmount = 0;
+      cumVolume = 0;
+    }
+    averageDay = day;
     cumAmount += point.amount ?? point.close * point.volume;
     cumVolume += point.volume;
     return {
@@ -135,7 +145,7 @@ export function MinuteChart({
     series
       .map(
         (point, i) =>
-          `${i === 0 ? "M" : "L"}${x(point.index).toFixed(2)},${y(point.value).toFixed(2)}`,
+          `${i === 0 || dayBoundaries.some((boundary) => series[i - 1].index < boundary && point.index > boundary) ? "M" : "L"}${x(point.index).toFixed(2)},${y(point.value).toFixed(2)}`,
       )
       .join(" ");
 
@@ -158,17 +168,7 @@ export function MinuteChart({
     return { ...point, rising };
   });
   const timeTicks = continuous
-    ? [
-        { index: 0, label: formatBeijingDate(points[0].time) },
-        {
-          index: LAST_SLOT / 2,
-          label: formatBeijingDate(points[Math.floor(points.length / 2)].time),
-        },
-        {
-          index: LAST_SLOT,
-          label: formatBeijingDate(points[points.length - 1].time),
-        },
-      ]
+    ? days.map((day) => ({ index: day.center, label: formatBeijingMonthDay(day.time) }))
     : TIME_TICKS;
 
   return (
@@ -212,6 +212,11 @@ export function MinuteChart({
                 strokeWidth={1}
                 vectorEffect="non-scaling-stroke"
               />
+            ))}
+            {dayBoundaries.map((boundary) => (
+              <line key={boundary} x1={x(boundary)} x2={x(boundary)} y1={0} y2={PRICE_H}
+                data-day-boundary className="stroke-muted-foreground/40" strokeWidth={1}
+                strokeDasharray="4 4" vectorEffect="non-scaling-stroke" />
             ))}
             {prev !== null && prev >= lo && prev <= hi ? (
               <line
@@ -309,12 +314,17 @@ export function MinuteChart({
                 />
               );
             })}
+            {dayBoundaries.map((boundary) => (
+              <line key={boundary} x1={x(boundary)} x2={x(boundary)} y1={0} y2={VOL_H}
+                data-day-boundary className="stroke-muted-foreground/40" strokeWidth={1}
+                strokeDasharray="4 4" vectorEffect="non-scaling-stroke" />
+            ))}
           </svg>
         </div>
         <div className="w-11 shrink-0" />
       </div>
 
-      <div className="relative h-4 text-[10px] tabular-nums text-muted-foreground">
+      <div className="mr-12 relative h-4 text-[10px] tabular-nums text-muted-foreground">
         {timeTicks.map((tick, i) => (
           <span
             key={tick.label}
@@ -322,7 +332,7 @@ export function MinuteChart({
             style={{
               left: `${(tick.index / LAST_SLOT) * 100}%`,
               transform:
-                i === 0
+                continuous ? undefined : i === 0
                   ? "translateX(0)"
                   : i === timeTicks.length - 1
                     ? "translateX(-100%)"

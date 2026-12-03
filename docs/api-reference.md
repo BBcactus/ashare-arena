@@ -510,9 +510,12 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | POST | `/order/{id}/cancel` | 撤单（异步受理；body 可选 `account_id`，与委托账户不一致 → 404 `order.not_found`） |
 | GET | `/risk/breakers?status=active\|cleared\|all&limit=` | 熔断列表（默认只看生效中的） |
 | GET | `/risk/protection` | 触发引擎健康（`state/last_ok_at/last_ok_age_seconds/stale/stale_threshold_seconds/armed/fired/blocked/errors/last_error`）；`stale=true` 表示连续 >2 个撮合周期没成功，带 `protect` 的新 BUY 会被拒 `risk.protection_unavailable` |
+
 | GET | `/risk/kill-switch` | 全局紧急停止状态（`enabled/by/reason/since`，前端横幅用） |
 | POST | `/risk/kill-switch` | 置位 / 解除全局紧急停止（owner 通道，`{enabled, reason}`，审计 `system.kill_switch`，重复置位返回 `changed=false`） |
 | POST | `/risk/breakers/{id}/clear` | 人工解除熔断（owner 通道 `X-ZT-Key`，审计 `risk.breaker.clear`） |
+
+持仓扩展指标（2026-12-03）：`pnl_pct` 为含费成本收益率；`daily_pnl/daily_pnl_pct/daily_pnl_date/daily_pnl_gap` 为行情所属交易日的个股当日收益。金额 = 当前持仓市值 − 昨收持仓市值 + 当日卖出金额 − 卖出费用 − 当日买入金额 − 买入费用；收益率分母 = 昨收持仓市值 + 当日买入含费金额。成交历史按账户和当前持仓代码完整读取，无分页截断；不能还原库存、行情早于最新成交或缺少昨收基准时返回 null 与原因。`position_pct` = 个股市值 / 账户现金与持仓总市值，任一持仓缺行情时留空。`opened_at` 为本轮首次买入时刻（北京时间 ISO，清仓重入后重计），`opened_on/holding_days` 为本轮持仓首日与自然日天数（首日 1 天，清仓重买后重计）。`break_even_pct` = max(含费成本 / 现价 − 1, 0)，只恢复已付成本，不包含未来卖出费用。比例与金额均为 Decimal 字符串或 null，天数为整数或 null；保护价格沿用 `protection[]` 真实记录。
 
 风控拒单码（`detail` 里带 mandate 现值与实际值，`audit_log.scope` 标分层）：
 

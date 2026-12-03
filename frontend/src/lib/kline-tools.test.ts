@@ -5,6 +5,7 @@ import {
   chartRangeLevels,
   klineTooltip,
   chartNumber,
+  klineViewport,
 } from "./kline-tools.ts";
 import type { KlineBar } from "./types.ts";
 const bar = (
@@ -27,6 +28,14 @@ const bar = (
     ingested_at: "",
     source: "db",
   }) as KlineBar;
+test("最新K线自动跟随，历史浏览窗口不跳回今天", () => {
+  const dates = ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03"];
+  assert.deepEqual(klineViewport(dates, {start: "2026-11-30", end: "2026-12-02"}, "2026-12-02"),
+    {start: "2026-12-01", end: "2026-12-03"});
+  assert.deepEqual(klineViewport(dates, {start: "2026-11-30", end: "2026-12-01"}, "2026-12-02"),
+    {start: "2026-11-30", end: "2026-12-01"});
+  assert.equal(klineViewport([], null, null), null);
+});
 test("周和年聚合保留真实首开末收、极值与累计成交量", () => {
   const daily = [
     bar("2025-12-31", "10", "11", "12", "9"),

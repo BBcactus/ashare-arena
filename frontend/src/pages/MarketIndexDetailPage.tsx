@@ -48,9 +48,9 @@ export function MarketIndexDetailPage() {
     close: String(bar.close),
     volume: bar.volume,
     amount: bar.amount === null ? "" : String(bar.amount),
-    as_of: kline.data?.as_of ?? "",
-    ingested_at: kline.data?.fact?.synced_at ?? "",
-    source: kline.data?.fact?.source ?? "",
+    as_of: bar.as_of ?? kline.data?.as_of ?? "",
+    ingested_at: bar.ingested_at ?? kline.data?.fact?.synced_at ?? "",
+    source: bar.source ?? kline.data?.fact?.source ?? "",
   })) as KlineBar[];
   const klineBars = aggregateKline(
     dailyBars,
@@ -231,6 +231,10 @@ export function MarketIndexDetailPage() {
             </div>
           ) : (
             <div className="space-y-3">
+              {kline.data?.fact?.bars[dailyBars.length - 1]?.is_final === false ? (
+                <p className="text-right text-xs text-muted-foreground">{latest?.trade_date} · 盘中未收盘</p>
+              ) : null}
+              {kline.data?.gap ? <p className="text-xs text-muted-foreground">{kline.data.gap}</p> : null}
               {kline.isError ? (
                 <ErrorState
                   message={kline.error.message}
