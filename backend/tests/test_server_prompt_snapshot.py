@@ -180,7 +180,15 @@ async def test_claim_issue_replay_deliver_close(monkeypatch):
             headers=headers,
             json={"session_id": previous_session, "expected_run_id": run_id, "outcome": "blocked"},
         )
-        assert late_done.status_code == 409
+        # 过期回执幂等拒绝：不再 409 刷噪音，也不许碰正在跑的新一轮（item 398 后续）
+        assert late_done.status_code == 200, late_done.text
+        late_fact = late_done.json()["data"]
+        assert late_fact["run_expired"] is True and late_fact["run_closed"] is False
+        async with session_scope() as session:
+            current = await session.get(RunRecord, item["run_id"])
+            assert current.state == "running", "过期回执不许关当前 run"
+            late_wake = await session.get(WakeQueue, item["wake_id"])
+            assert late_wake.status != "done", "过期回执不许把唤醒落终态"
         new = (
             await client.post(f"agent/runs/{item['run_id']}/prompt", headers=headers, json={})
         ).json()["data"]

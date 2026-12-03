@@ -1,17 +1,20 @@
+import { AccountLifecycleActions } from "@/components/portfolio/account-lifecycle-actions";
+import { accountDisplayName } from "@/lib/account-name";
 import { PageHeader } from "@/components/layout/page-header";
-import { useState } from "react";
-import { ArrowDownToLine, ArrowUpFromLine, Plus, Wallet } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import {
+  ArrowDownToLine,
+  ArrowUpFromLine,
+  Plus,
+  Wallet,
+  Info,
+} from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -53,7 +56,7 @@ const TRANSFER_LABEL: Record<CapitalTransfer["kind"], string> = {
 
 type Action = { kind: "allocate" | "withdraw"; account: MyAccount };
 
-function PoolStat({ label, value }: { label: string; value: string }) {
+function PoolStat({ label, value }: { label: ReactNode; value: string }) {
   return (
     <div className="space-y-1">
       <div className="text-xs text-muted-foreground">{label}</div>
@@ -86,15 +89,20 @@ export function CapitalPage() {
   const createMax = Math.min(available, maxAccountCash);
   const createValue = Number(createAmount);
   const createInvalid =
-    !Number.isFinite(createValue) || createValue <= 0 || createValue > createMax;
+    !Number.isFinite(createValue) ||
+    createValue <= 0 ||
+    createValue > createMax;
   const actionMax =
     action?.kind === "withdraw"
       ? action.account.available_cash
       : Math.min(available, maxAccountCash - (action?.account.cash ?? 0));
   const actionValue = Number(actionAmount);
   const actionInvalid =
-    !Number.isFinite(actionValue) || actionValue <= 0 || actionValue > actionMax;
-  const atAccountLimit = (pool?.accounts.active ?? 0) >= (pool?.accounts.limit ?? 5);
+    !Number.isFinite(actionValue) ||
+    actionValue <= 0 ||
+    actionValue > actionMax;
+  const atAccountLimit =
+    (pool?.accounts.active ?? 0) >= (pool?.accounts.limit ?? 5);
 
   function resetCreate() {
     setCreateName("");
@@ -123,7 +131,12 @@ export function CapitalPage() {
   }
 
   async function submitAction() {
-    if (!action) return;
+    if (
+      !action ||
+      action.account.source === "contest" ||
+      action.account.is_contest
+    )
+      return;
     setError("");
     try {
       if (action.kind === "withdraw") {
@@ -202,7 +215,21 @@ export function CapitalPage() {
             value={`¥${formatAmount(pool?.allocated_capital ?? 0)}`}
           />
           <PoolStat
-            label="账户"
+            label={
+              <span className="inline-flex items-center gap-1">
+                账户
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="ghost"
+                  className="size-5"
+                  aria-label="账户额度说明"
+                  title="仅未归档的个人账户占用额度；比赛账户不占用账户数量额度。"
+                >
+                  <Info className="size-3.5" />
+                </Button>
+              </span>
+            }
             value={`${pool?.accounts.active ?? 0}/${pool?.accounts.limit ?? 5}`}
           />
         </CardContent>
@@ -220,152 +247,187 @@ export function CapitalPage() {
             </Link>
           </div>
         </CardHeader>
-        <CardContent><div className="-mx-4 -mb-4">
-          {accountsQuery.isError ? (
-            <ErrorState
-              message={`读不到账户：${(accountsQuery.error as Error).message}`}
-              onRetry={() => void accountsQuery.refetch()}
-            />
-          ) : accounts.length === 0 ? (
-            <div className="flex flex-col items-center gap-2 p-8 text-center">
-              <Wallet className="size-5 text-muted-foreground" />
-              <Button size="sm" variant="outline" onClick={() => setCreateOpen(true)}>
-                新建账户
-              </Button>
-            </div>
-          ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>账户</TableHead>
-                  <TableHead className="text-right tabular-nums">现金</TableHead>
-                  <TableHead className="text-right tabular-nums">可用</TableHead>
-                  <TableHead className="text-right tabular-nums">本金</TableHead>
-                  <TableHead className="text-right tabular-nums">操作</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {accounts.map((account) => (
-                  <TableRow key={account.account_id}>
-                    <TableCell>
-                      <div className="flex items-center gap-1.5">
-                        <Link
-                          to={`/me/accounts/${account.account_id}`}
-                          className="text-sm font-medium hover:underline"
-                        >
-                          {account.name}
-                        </Link>
-                        {account.source === "contest" ? (
-                          <Badge variant="secondary" className="text-[10px] font-normal">
-                            比赛
-                          </Badge>
-                        ) : null}
-                      </div>
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums">
-                      ¥{formatAmount(account.cash)}
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums">
-                      ¥{formatAmount(account.available_cash)}
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums">
-                      ¥{formatAmount(account.initial_capital)}
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums">
-                      <div className="flex justify-end gap-1">
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="h-7 px-2 text-xs"
-                          onClick={() => {
-                            setError("");
-                            setAction({ kind: "allocate", account });
-                          }}
-                        >
-                          <ArrowDownToLine className="mr-1 size-3.5" />
-                          追加
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="h-7 px-2 text-xs"
-                          disabled={
-                            account.source === "contest" ||
-                            account.available_cash <= 0
-                          }
-                          onClick={() => {
-                            setError("");
-                            setAction({ kind: "withdraw", account });
-                          }}
-                        >
-                          <ArrowUpFromLine className="mr-1 size-3.5" />
-                          转出
-                        </Button>
-                      </div>
-                    </TableCell>
+        <CardContent>
+          <div className="-mx-4 -mb-4">
+            {accountsQuery.isError ? (
+              <ErrorState
+                message={`读不到账户：${(accountsQuery.error as Error).message}`}
+                onRetry={() => void accountsQuery.refetch()}
+              />
+            ) : accounts.length === 0 ? (
+              <div className="flex flex-col items-center gap-2 p-8 text-center">
+                <Wallet className="size-5 text-muted-foreground" />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setCreateOpen(true)}
+                >
+                  新建账户
+                </Button>
+              </div>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>账户</TableHead>
+                    <TableHead className="text-right tabular-nums">
+                      现金
+                    </TableHead>
+                    <TableHead className="text-right tabular-nums">
+                      可用
+                    </TableHead>
+                    <TableHead className="text-right tabular-nums">
+                      本金
+                    </TableHead>
+                    <TableHead className="text-right tabular-nums">
+                      操作
+                    </TableHead>
                   </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          )}
-        </div></CardContent>
+                </TableHeader>
+                <TableBody>
+                  {accounts.map((account) => (
+                    <TableRow key={account.account_id}>
+                      <TableCell>
+                        <div className="flex items-center gap-1.5">
+                          <Link
+                            to={`/me/accounts/${account.account_id}`}
+                            className="text-sm font-medium hover:underline"
+                          >
+                            {accountDisplayName(account)}
+                          </Link>
+                          {account.source === "contest" ? (
+                            <Badge
+                              variant="secondary"
+                              className="text-[10px] font-normal"
+                            >
+                              比赛
+                            </Badge>
+                          ) : null}
+                        </div>
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums">
+                        ¥{formatAmount(account.cash)}
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums">
+                        ¥{formatAmount(account.available_cash)}
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums">
+                        ¥{formatAmount(account.initial_capital)}
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums">
+                        <div className="flex justify-end gap-1">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 px-2 text-xs"
+                            disabled={
+                              account.source === "contest" || account.is_contest
+                            }
+                            title={
+                              account.source === "contest" || account.is_contest
+                                ? "比赛账户只在报名时注资，不支持追加本金"
+                                : undefined
+                            }
+                            onClick={() => {
+                              setError("");
+                              setAction({ kind: "allocate", account });
+                            }}
+                          >
+                            <ArrowDownToLine className="mr-1 size-3.5" />
+                            追加
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 px-2 text-xs"
+                            disabled={
+                              account.source === "contest" ||
+                              account.is_contest ||
+                              account.available_cash <= 0
+                            }
+                            onClick={() => {
+                              setError("");
+                              setAction({ kind: "withdraw", account });
+                            }}
+                          >
+                            <ArrowUpFromLine className="mr-1 size-3.5" />
+                            转出
+                          </Button>
+                          <AccountLifecycleActions account={account} compact />
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </div>
+        </CardContent>
       </Card>
 
       <Card>
         <CardHeader>
           <CardTitle className="text-base">资金流水</CardTitle>
         </CardHeader>
-        <CardContent><div className="-mx-4 -mb-4">
-          {transfersQuery.isLoading ? (
-            <div className="p-4">
-              <Skeleton className="h-24 w-full" />
-            </div>
-          ) : transfersQuery.isError ? (
-            <ErrorState
-              message={`读不到资金流水：${(transfersQuery.error as Error).message}`}
-              onRetry={() => void transfersQuery.refetch()}
-            />
-          ) : (transfersQuery.data?.items.length ?? 0) === 0 ? (
-            <EmptyState message="还没有流水" />
-          ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>时间</TableHead>
-                  <TableHead>类型</TableHead>
-                  <TableHead className="text-right tabular-nums">金额</TableHead>
-                  <TableHead className="text-right tabular-nums">池余额</TableHead>
-                  <TableHead className="text-right tabular-nums">账户</TableHead>
-                  <TableHead>备注</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {(transfersQuery.data?.items ?? []).map((item) => (
-                  <TableRow key={item.transfer_id}>
-                    <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
-                      {formatBeijingTime(item.created_at, { date: true })}
-                    </TableCell>
-                    <TableCell className="text-sm">
-                      {TRANSFER_LABEL[item.kind] ?? item.kind}
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums">
-                      ¥{formatAmount(item.amount)}
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums">
-                      ¥{formatAmount(item.pool_balance_after)}
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums text-xs text-muted-foreground">
-                      {item.account_id != null ? `#${item.account_id}` : "—"}
-                    </TableCell>
-                    <TableCell className="max-w-48 truncate text-xs text-muted-foreground">
-                      {item.note || "—"}
-                    </TableCell>
+        <CardContent>
+          <div className="-mx-4 -mb-4">
+            {transfersQuery.isLoading ? (
+              <div className="p-4">
+                <Skeleton className="h-24 w-full" />
+              </div>
+            ) : transfersQuery.isError ? (
+              <ErrorState
+                message={`读不到资金流水：${(transfersQuery.error as Error).message}`}
+                onRetry={() => void transfersQuery.refetch()}
+              />
+            ) : (transfersQuery.data?.items.length ?? 0) === 0 ? (
+              <EmptyState message="还没有流水" />
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>时间</TableHead>
+                    <TableHead>类型</TableHead>
+                    <TableHead className="text-right tabular-nums">
+                      金额
+                    </TableHead>
+                    <TableHead className="text-right tabular-nums">
+                      池余额
+                    </TableHead>
+                    <TableHead className="text-right tabular-nums">
+                      账户
+                    </TableHead>
+                    <TableHead>备注</TableHead>
                   </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          )}
-        </div></CardContent>
+                </TableHeader>
+                <TableBody>
+                  {(transfersQuery.data?.items ?? []).map((item) => (
+                    <TableRow key={item.transfer_id}>
+                      <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                        {formatBeijingTime(item.created_at, { date: true })}
+                      </TableCell>
+                      <TableCell className="text-sm">
+                        {TRANSFER_LABEL[item.kind] ?? item.kind}
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums">
+                        ¥{formatAmount(item.amount)}
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums">
+                        ¥{formatAmount(item.pool_balance_after)}
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums text-xs text-muted-foreground">
+                        {item.account_id != null ? `#${item.account_id}` : "—"}
+                      </TableCell>
+                      <TableCell className="max-w-48 truncate text-xs text-muted-foreground">
+                        {item.note || "—"}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </div>
+        </CardContent>
       </Card>
 
       <Dialog
@@ -434,7 +496,9 @@ export function CapitalPage() {
           </DialogHeader>
           <div className="space-y-3">
             <div className="flex items-center justify-between text-sm">
-              <span className="text-muted-foreground">{action?.account.name}</span>
+              <span className="text-muted-foreground">
+                {action?.account.name}
+              </span>
               <span className="tabular-nums">
                 可{action?.kind === "withdraw" ? "转出" : "分配"} ¥
                 {formatAmount(actionMax)}

@@ -97,6 +97,14 @@ run() { echo; echo "▶ (cd $1 && ${*:2})"; ( cd "$ROOT/$1" && shift && "$@" ); 
 
 # ---------- 后端 ----------
 if [ "$BACKEND" = "1" ]; then
+  # listener 包（会被下发到用户机器）改了就必须 bump __version__，否则已安装的 agent
+  # 一直跑旧包。包内注释/docstring 与资源变化同样要求提升版本；--all 没有 diff 基线时跳过。
+  if [ "$MODE" = "all" ]; then
+    echo "▶ 跳过 listener 版本门禁（--all 没有 diff 基线）"
+  else
+    run backend "$PY" -m scripts.check_listener_version_bump --base "$BASE_REF"
+  fi
+
   run backend "$PY" -m ruff check app tests
 
   run backend "$PY" -m alembic upgrade head

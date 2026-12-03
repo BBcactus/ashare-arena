@@ -106,6 +106,7 @@ def build(
     publish: FakePublish | None = None,
     now: datetime | None = None,
     salt: str = "test-salt",
+    daily_cap: int = MAX_PER_DAY,
 ) -> tuple[ProactiveGlance, FakeAgents, FakeStore, FakePublish]:
     agents = agents or FakeAgents([(7, "alpha")])
     store = store or FakeStore()
@@ -117,6 +118,7 @@ def build(
         salt=salt,
         interval_seconds=60.0,
         mean_interval_minutes=90.0,
+        daily_cap=daily_cap,
         now=now or cn(10, 30),
     )
     return use_case, agents, store, publish
@@ -228,6 +230,31 @@ async def test_daily_cap_blocks_publish():
     assert publish.events == []
 
 
+async def test_configured_daily_cap_takes_effect():
+    # 默认 3 次已用完，但服务端把上限调到 5：这一拍应当照常叫醒，且 payload 报新上限。
+    salt, moment = find_draw()
+    use_case, _agents, _store, publish = build(
+        now=moment,
+        salt=salt,
+        store=FakeStore(total=MAX_PER_DAY, latest=moment - timedelta(minutes=60)),
+        daily_cap=5,
+    )
+    stats = await use_case.execute()
+    assert stats["capped"] == 0
+    assert stats["sent"] == 1
+    assert publish.events[0].payload["daily_cap"] == 5
+
+
+def test_daily_cap_must_be_positive():
+    # 0 会让这条节律静默失效，比报错更难查：要在启动时就炸，而不是每天悄悄不叫醒。
+    for bad in (0, -1):
+        try:
+            ProactiveGlance(None, None, None, daily_cap=bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"daily_cap={bad} 应当被拒绝")
+
+
 async def test_min_gap_blocks_publish():
     salt, moment = find_draw()
     use_case, _agents, _store, publish = build(
@@ -322,12 +349,15 @@ async def test_publish_without_woken_agents_counts_nothing():
 # ---------------------------------------------------------------- 10. 常量守卫
 
 
-def test_hard_caps_stay_constants():
-    # 日上限只该写在代码里：一旦被做成 budget key，agent 自己就能改上限
+def test_defaults_stay_server_side_and_out_of_budget():
+    # 默认值 = 原口径 3/30；频率只能由 owner 改服务端配置，agent 自己写不了 budget。
     assert MAX_PER_DAY == 3
     assert MIN_GAP_MINUTES == 30
+    from app.core.config import Settings
     from app.identity.application import agents as agents_module
 
+    assert Settings.model_fields["proactive_glance_daily_cap"].default == MAX_PER_DAY
+    assert Settings.model_fields["proactive_glance_mean_interval_minutes"].default == 90.0
     budget = agents_module.DEFAULT_BUDGET
     assert "max_proactive_glance_per_day" not in budget
     assert not any("glance" in key for key in budget)

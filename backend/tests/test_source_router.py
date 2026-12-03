@@ -62,6 +62,14 @@ class _Port:
             raise DataUnavailable(f"{self.name} 不可用")
         return {code: {"code": code, "source": self.name} for code in codes}
 
+    async def fetch_index_quotes(self, secids: list[str]):
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        if self.fail:
+            raise DataUnavailable(f"{self.name} 不可用")
+        return {secid: {"secid": secid, "source": self.name} for secid in secids}
+
 
 class _EmptyPort(_Port):
     async def get_quotes(self, codes: list[str]):
@@ -105,6 +113,23 @@ async def test_failover_to_secondary_on_data_unavailable() -> None:
     assert result["source"] == "tencent"
     assert health.get("eastmoney", QUOTE).status == "degraded"
     assert health.get("tencent", QUOTE).status == "ok"
+
+
+async def test_index_quote_fails_over_to_tencent_batch_method() -> None:
+    """P5.3：东财挂时 INDEX_QUOTE 整组切腾讯，走 `fetch_index_quotes` 批量方法。"""
+    east = _Port("eastmoney", fail=True)
+    tencent = _Port("tencent")
+    _, router, health, _ = _build(
+        ["eastmoney", "tencent"], {"eastmoney": east, "tencent": tencent}
+    )
+
+    result = await router.call(
+        DataCapability.INDEX_QUOTE, "fetch_index_quotes", ["1.000001", "1.000016"]
+    )
+
+    assert set(result) == {"1.000001", "1.000016"}
+    assert result["1.000016"]["source"] == "tencent"
+    assert health.get("eastmoney", DataCapability.INDEX_QUOTE).status == "degraded"
 
 
 async def test_source_not_applicable_is_skipped_without_failure() -> None:

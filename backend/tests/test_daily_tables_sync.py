@@ -515,7 +515,9 @@ async def test_members_some_empty_is_not_partial() -> None:
         async def list_sector_codes(self, kind=None):
             return ["BK1", "BK2"]
 
-        async def replace_sector_members(self, board_code, board_name, codes, *, ingested_at):
+        async def replace_sector_members(
+            self, board_code, board_name, codes, *, ingested_at, source=None
+        ):
             return len(codes)
 
         async def commit(self):

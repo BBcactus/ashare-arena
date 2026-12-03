@@ -1,3 +1,4 @@
+import { StockLink } from "@/components/market/stock-link";
 import { EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
 
@@ -11,11 +12,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import {
-  formatPrice,
-  formatTime,
-  sideClass,
-} from "@/lib/format";
+import { formatPrice, formatTradeTime, sideClass } from "@/lib/format";
 import { useCancelOrder } from "@/lib/trading-queries";
 import type { TradeScope } from "@/lib/account-scope";
 import type { OrderItem, OrderStatus } from "@/lib/types";
@@ -51,9 +48,7 @@ export function OrdersTable({
   const [cancellingId, setCancellingId] = useState<number | null>(null);
 
   if (orders.length === 0) {
-    return (
-      <EmptyState message="暂无委托" />
-    );
+    return <EmptyState message="暂无委托" />;
   }
 
   return (
@@ -85,9 +80,11 @@ export function OrdersTable({
             return (
               <TableRow key={order.id}>
                 <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
-                  {formatTime(order.submitted_at)}
+                  {formatTradeTime(order.submitted_at)}
                 </TableCell>
-                <TableCell className="font-medium">{order.code}</TableCell>
+                <TableCell className="font-medium">
+                  <StockLink code={order.code} name={order.name} />
+                </TableCell>
                 <TableCell>
                   <span className={sideClass(order.side)}>
                     {order.side === "buy" ? "买入" : "卖出"}

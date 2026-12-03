@@ -55,7 +55,7 @@ class _Repo:
         self.flows[board_code] = len(points)
         return len(points)
 
-    async def replace_sector_members(self, board_code, board_name, codes, *, ingested_at):
+    async def replace_sector_members(self, board_code, board_name, codes, *, ingested_at, source=None):
         self.members[board_code] = list(codes)
         return len(codes)
 
@@ -207,20 +207,27 @@ async def test_stock_themes_rebuilds_daily_from_zt_pool_only():
 
 
 @pytest.mark.asyncio
-async def test_sector_members_serializes_shared_session_access():
-    """P0.1 守卫：members 默认串行，绝不让两个协程同时用同一个 session。"""
+async def test_sector_members_fetches_concurrently_but_writes_serially():
+    """共享 session 的安全边界：取数可并发，写库必须串行。
+
+    `SqlSyncRepository` 与调用方共享同一个 `AsyncSession`，SQLAlchemy 不允许并发
+    使用。实现是「`gather` 只跑网络请求，拿到结果后逐个 `replace_sector_members`」，
+    所以断言写路径的最大并发数恒为 1（取数并发 >1 是允许的）。
+    """
     import asyncio
 
-    active = 0
-    max_active = 0
+    fetch_active = 0
+    fetch_max = 0
+    write_active = 0
+    write_max = 0
 
     class _Port:
         async def get_sector_members(self, code):
-            nonlocal active, max_active
-            active += 1
-            max_active = max(max_active, active)
+            nonlocal fetch_active, fetch_max
+            fetch_active += 1
+            fetch_max = max(fetch_max, fetch_active)
             await asyncio.sleep(0.01)
-            active -= 1
+            fetch_active -= 1
             return [SectorMember(
                 sector_code=code, code="600000", name="浦发银行",
                 price=1, change_pct=0.01, amount=1, turnover_pct=0.01,
@@ -230,12 +237,14 @@ async def test_sector_members_serializes_shared_session_access():
         async def list_sector_codes(self, kind=None):
             return ["BK1", "BK2", "BK3"]
 
-        async def replace_sector_members(self, board_code, board_name, codes, *, ingested_at):
-            nonlocal active, max_active
-            active += 1
-            max_active = max(max_active, active)
+        async def replace_sector_members(
+            self, board_code, board_name, codes, *, ingested_at, source=None
+        ):
+            nonlocal write_active, write_max
+            write_active += 1
+            write_max = max(write_max, write_active)
             await asyncio.sleep(0.01)
-            active -= 1
+            write_active -= 1
             return len(codes)
 
         async def commit(self):
@@ -246,42 +255,18 @@ async def test_sector_members_serializes_shared_session_access():
     )
 
     assert result.fact["boards"] == 3
-    assert max_active == 1
-
-
-@pytest.mark.asyncio
-async def test_sector_members_rejects_concurrency_above_one():
-    """`concurrency>1` 必须直接拒绝，不能接住参数却仍共享同一个 AsyncSession。
-
-    `SqlSyncRepository` 与调用方共享 session，SQLAlchemy 不允许并发使用；每板块
-    独立 session 尚未实现，所以 >1 只能报错（见 `docs/architecture.md` 的事务口径）。
-    """
-    from app.shared.kernel.errors import InvalidArgument
-
-    class _Repo:
-        async def list_sector_codes(self, kind=None):
-            return ["BK1", "BK2"]
-
-    class _Port:
-        async def get_sector_members(self, code):  # pragma: no cover - 必须在取数前拦下
-            raise AssertionError("concurrency>1 不应进入取数路径")
-
-    with pytest.raises(InvalidArgument, match="concurrency=1"):
-        await SyncSectorMembers(_Port(), _Repo()).execute(  # type: ignore[arg-type]
-            board_codes=["BK1", "BK2"], concurrency=2
-        )
+    assert write_max == 1, "同一 session 上的写必须串行"
+    assert fetch_max > 1, "默认 concurrency=2，取数应并发"
 
 
 # ---------------------------------------------------------------- 共享 session 的事务生命周期
 
 
-def test_members_write_failure_cancels_siblings_before_outer_rollback():
-    """生产入口：一个板块写库抛错后，外层回滚/关闭之前，任何协程都不得再进写路径。
+def test_members_write_failure_stops_before_outer_rollback():
+    """生产入口：写库抛错后，外层回滚/关闭之前，不得再有写进入 shared session。
 
-    `asyncio.gather` 本身**不会**取消兄弟协程；`SyncSectorMembers` 在异常路径上
-    显式 cancel + await 所有任务。用例让 BK2 已读到上游、正排队等写，BK1 写库抛错：
-    等 `execute` 把异常抛回来时，BK2 必须已被取消，不能等到外层 rollback/close
-    之后再去写库。
+    `SyncSectorMembers` 的写路径是 `gather` 之后的串行循环：BK1 写库抛错即中止循环，
+    BK2 根本轮不到写；用例再验证 rollback/close 之后也不会有漏网写入。
     """
     import asyncio
 
@@ -350,8 +335,8 @@ def test_members_write_failure_cancels_siblings_before_outer_rollback():
 def test_members_guard_raises_when_outer_transaction_already_rolled_back():
     """外层事务已回滚（真 `in_transaction()` 返回 False）时，仓储必须拒写而不是裸开新事务。
 
-    `SyncSectorMembers` 捕获这个 `RuntimeError` 并整体作废本轮（`sync.py` 的兜底分支）；
-    这里同时证明该分支可达：仓储存量被回滚后调用写方法 → 抛错、没有任何 DELETE/INSERT。
+    `RuntimeError` 沿用例入口抛给调度器，本轮整体作废；这里同时证明该守卫可达：
+    事务已被回滚后调用写方法 → 抛错、没有任何 DELETE/INSERT。
     """
     import asyncio
 

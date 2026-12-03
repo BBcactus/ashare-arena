@@ -82,6 +82,7 @@ alembic heads                 # 必须只有一行（单头）
 pytest tests -q
 python ../scripts/check_docs.py   # 0 error 0 warning
 python ../scripts/check_holidays.py   # 休市表：0 error（`--today` 可指定日期复核）
+python -m scripts.check_listener_version_bump   # 改了 listener 包就必须 bump（纯注释/docstring 放过）
 
 # 前端（在 frontend/ 下，改了前端才需要）
 npx tsc -b --noEmit
@@ -89,6 +90,11 @@ npm run build
 ```
 
 CI 会起一个 PostgreSQL 16 service container，库名 `ashare_test`，所以「连不上库就 skip」的用例在 CI 里是**真跑**的。本地如果没有可连的库，这些用例会静默跳过——别把跳过当通过。
+
+> listener 版本门禁按 `origin/develop`（CI 里是 PR 的 base，push 时是推送前的提交）比较。改了
+> `backend/app/agent/listener/**/*.py` 的实质代码（AST 比较忽略注释与 docstring）却没提升
+> `listener/__init__.py` 的 `__version__` 会非 0 退出——已安装的 agent 只有版本变了才会升级。
+> pre-commit 用 `--staged` 只看暂存区，版本号记得一起 `git add`。
 
 > `alembic upgrade head --sql`（离线渲染）在本仓库**不可用**：`20261120_e96689f307e0` 的回填调了 `result.all()`，offline 模式下 bind 是 `None`。CI 因此只跑连真库的 `alembic upgrade head`。别为了加离线 job 去改历史迁移。
 

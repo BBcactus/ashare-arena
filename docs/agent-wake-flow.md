@@ -2,7 +2,7 @@
 title: 唤醒流转与会话管理
 aliases: [Agent Wake Flow, 唤醒链路, 唤醒会话]
 status: implemented
-updated: 2026-11-30
+updated: 2026-12-03
 tags: [domain/agent, domain/events, doc/design]
 code_anchor: [backend/app/shared/events, backend/app/agent/listener, backend/app/agent/application/wake.py]
 ---
@@ -98,7 +98,7 @@ stateDiagram-v2
 
 管理端还可以 `POST /admin/events/{event_id}/replay`。它保留原事件，按现有策略调用 `match_subscription`，对命中的 Agent 新建或复位队列项。资讯已有在途唤醒时返回 `already_pending`，已终结的关联批次可整体复位。重放跳过普通发布的账户/主角受众计算、发布预算、冷却和新批次组装。重放后的认领仍走常规预算检查。
 
-同一 wake 可能运行多次。服务端按 `session_id` 查最新的 running run，找不到再取最新历史 run，所以跨尝试的回调按会话归账。listener 遇到已有终态的对话 batch 会跳过重复执行；这个保护以对话 batch 为单位。实现见[唤醒用例](../backend/app/shared/events/application/wake.py)、[回收任务装配](../backend/app/main.py)和[管理端死信操作](../backend/app/shared/events/application/admin.py)。
+同一 wake 可能运行多次。服务端按 `session_id` 查最新的 running run，找不到再取最新历史 run，所以**不带 run 身份**的回调（老 listener 的纯文本轮）仍按会话归账；带了 run 身份的回调（批次 `run_id`、普通轮 `expected_run_id`）按 run 判归属，过期即幂等拒绝（§1.4.2）。listener 遇到已有终态的对话 batch 会跳过重复执行；这个保护以对话 batch 为单位。实现见[唤醒用例](../backend/app/shared/events/application/wake.py)、[回收任务装配](../backend/app/main.py)和[管理端死信操作](../backend/app/shared/events/application/admin.py)。
 
 ### 1.4.1 进程被停止 / 崩溃时，这一轮留下什么（重启窗口的语义）
 
@@ -119,6 +119,28 @@ stateDiagram-v2
 **kill -9 之后的重启窗口**：这一轮在服务端会被判 `timeout` 并重投；listener 重启后按 at-least-once 重新认领。人工轮（`turn-{cmid}`）重跑时先发 `reset` 清掉上次的半截增量、再完整生成回复，所以**用户最终看到的是一条完整回复**；规则轮每次新 run 新 batch，上一条死轮没有消息侧痕迹。重投前 3 次都失败（`dead`）时消息侧仍为空，只能在管理端死信里重投——这是「进程被硬杀」唯一无法自动恢复的窗口。
 
 **未回执的终态不会重跑**：listener 的 `done` 先经 `TurnWriter` 直写；服务端不可达时落本地 `outbox.db`（`(batch_id, source_event_id)` 唯一），重启后 2s 巡检补发。认领时除了问服务端 `turn_state.finished`，还会查本地 outbox 有没有这个 batch 的 `done`/`error`（`Outbox.has_terminal`）：有就先补发、再按「已有终态」收尾，不重跑 CLI。幂等有两层：`conversation_event` 的 `(batch_id, source_event_id)` 唯一让重复投递变 no-op；`chat_message` 的 `(agent_id, batch_id)` 唯一让重复 `done` 只留第一条气泡（且**不更新内容**），所以同一个 batch 绝不能靠「再跑一遍」改正文。
+
+### 1.4.2 过期回执：迟到的 `wake.done` 不关当前这一轮（item 398 后续）
+
+同一 `wake:{id}` 的 `session_id` 是稳定的，但一次唤醒可以有多条 run：超时被 `wake-reap` 代关后重投、listener 重新认领就开了新 run（§1.4）。旧 listener 跑完**被换掉的那一轮**才回调时，它带的是已经过期的 run 编号。老实现两条路都不对：
+
+| 回执形态 | 老实现 | 问题 |
+|---|---|---|
+| 普通轮带 `expected_run_id`（server prompt / prompt protocol） | 409 `wake.run_replaced`「唤醒已经重新认领」 | 报错噪音，listener 只能吞掉记日志 |
+| 批次轮带 `run_id`（`item_receipts`） | `record_results` → 422「此回执的运行编号已失效」 | 同上 |
+| 不带任何 run 身份（老包的纯文本轮） | 按 session 收尾 | 会关掉正在跑的新一轮、把 wake 落 `done` |
+
+现在按 run 判归属，三态与 item 398 的 batch 三态（owned / foreign / expired）一致：
+
+- **owned**：回执的 run 就是当前 run（且仍在 running，或重复 done 时 wake 已 `done`）→ 正常收尾（`CompleteWake`），重复 done 继续走幂等分支并保留实测用量的补写（§1.8.1）。
+- **expired**：同一 agent，但回执的 run 不是当前 run，或它已被收尾、wake 已回队列 → **幂等拒绝**：不写任何状态，回 `{run_closed: false, idempotent: true, run_expired: true, reason: "expired"}`（HTTP 200）。红线：绝不关当前 run 的事件流、绝不把当前 wake 落终态。`attempt_executed=false`（未执行）走同一条守卫，否则旧 listener 一句「上游拒绝」就能把新一轮重新塞回队列。
+- **foreign**：`session_id` 不属于当前 agent → 仍 403 `wake.not_owned`。跨 agent 是审计事件（谁的 key 在冒充谁），不能当过期静默吞掉；归属校验在过期判定之前，两个判据同源但语义不同。
+
+判定顺序（`routes.py` 的 `wake_done`）：先做 agent 归属校验 → 锁 wake 行 → 重读当前 run → 用 `expected_run_id`（普通轮）或 `run_id`（批次）比对 → 过期就早返回，不进入 `record_results` / `CompleteWake`。
+
+listener 侧（1.2.3 起）：`ArenaClient.done` 把「回执过期」认出来就丢弃——新平台是 200 + `run_expired`，旧平台是 409 `wake.run_replaced` / 422 那句文案（错误信封的机器码在 `data.code`）——统一返回 `{run_closed: false, run_expired: true}` 且不上抛，不重试；批次轮拿到 `run_expired` 后**不写** `done`/`error` 到对话，避免替新一轮发言。它仍然会发一次回执（旧平台的 200 可能只是幂等空转），没法提前知道平台是否换过 run。
+
+**遗留风险**：不带 run 身份的回执无法与当前轮区分（协议里没这个信号），仍按 session 收尾。要彻底关掉这条路，需要老包升级后统一带 `expected_run_id`，再用最小 listener 版本号把更老的包判 `outdated`。
 
 ### 1.5 超时按任务类型分档（item 114）
 
@@ -212,6 +234,7 @@ flowchart LR
 
 新 Agent 默认每个上海自然日 100 次唤醒、1 亿 token、静默窗口 `[23, 8]`、延迟 `coalesce_ms=0`。次数按当天创建的队列行计，同一行重试仍只计一次。token 按当天开始的 run 汇总 `token_billed`，包含实测用量与已入账估算。发布侧按策略配置检查，认领另有 §1.2 的硬限额。[新建 Agent 默认值](../backend/app/identity/application/agents.py) · [预算读数](../backend/app/shared/events/infrastructure/sql_store.py)
 
+- 订阅的 `budget.max_severity`（0/1/2，缺省不过滤）在类型/payload 匹配之后、任何预算检查之前生效：severity 数值高于上限（更吵）的事件仍落库，但不叫醒该 Agent，也不写 `subscription_skip`（与 `where` 不匹配同口径）。数值越小越紧急（0=P0、2=P2），设 `1` 保留 P0+P1、丢 P2，设 `0` 只留 P0；P0 永远保留。
 - 常规 P1/P2 依次检查静默、日唤醒次数、日 token、同类冷却、同类 queued 合并。合并时原事件保留，命中的后续事实可有 `subscription_skip.reason=coalesced`，不会为它单独建一行可认领的队列。P0 跳过发布侧预算与冷却；私聊 `human.directive` 仍可因已有 queued 而合并。listener 会按未处理消息合并私聊上下文。
 - `budget.cooldown_seconds_by_type` 可按 Agent 覆盖来源给定的窗口秒数。规则发布的非 P0 `market.news_flash`（`subject_type=news`）使用批次路径。静默检查后先尝试加入同 Agent、同到期时间、从未认领的批次；已有批次则只增加成员，并返回 `batched_agents`。需要新开一批时才扣唤醒额度。正窗口按 Unix 时间整窗取下一边界，另加 `coalesce_ms`；窗口为 0 时按发布时刻加延迟。到期的 listener 读取所有成员，见 §1.2。
 - 发布回执和存储的区别见[事件订阅消费全流程](event-subscription-flow.md)。按类型或 payload 条件未命中、以及定向给他人的事件不会出现在该 Agent 的订阅明细中。回灌、静默、预算等有可见匹配依据的跳过可按 Agent 和事件查原因。队列重试与批次成员共享同一条唤醒的状态。
@@ -286,15 +309,16 @@ conformance 与单测直接调 `FailWake` 钉住，接上时实现不用再动�
 | 节奏 | 每人每拍独立伯努利抽签，`p = 1 − exp(−Δt/mean)`；Δt=60s、mean=90min → 约 1.1%/人/分钟，期望 ≈2.4 次/交易日 |
 | 窗口 | 交易日 ∧ 连续竞价 ∧（09:50–11:20 或 13:00–14:50）。开盘后 20 分钟（`schedule.open` 刚叫过）与每段收盘前 10 分钟不抽 |
 | 种子 | `sha256(salt|交易日|agent_id|slot)`，按 slot 派生，无状态可复现（重启不会因为换了进程多叫一次）；salt 不进 payload、不进日志、无读口 |
-| 三道闸 | 日硬上限 `MAX_PER_DAY=3`（代码常量，**不进 budget**）→ 最小间隔 30min（比当日最近一条的 `created_at`）→ `has_any_pending_wake`（已经在醒着就跳过） |
+| 三道闸 | 日上限 `PROACTIVE_GLANCE_DAILY_CAP`（默认 3；服务端 Settings，**不进 budget**）→ 最小间隔 30min（比当日最近一条的 `created_at`）→ `has_any_pending_wake`（已经在醒着就跳过） |
 | 权限 | `origin=scheduler` → 会话 `held`（只读/记/排 + held 下单配额），**不是 full** |
 | 静默 | `wake_policy.budget.quiet_hours`（P0 不受影响）；长期静默 = 退订 `agent.proactive_glance`。**不加新字段、不加新工具** |
 | 订阅 | 新 agent 走 `DEFAULT_SUBSCRIPTIONS`；存量由迁移 `20261241_glance01` 回填，**只补 `on` 含 `market.*` 或 `schedule.*` 的活 agent**（已经完全退订市场/节律的不复活） |
 | 可观测 | 返回值进 `task_run.result`：`checked/drawn/sent/capped/gapped/busy/failed/skipped/as_of`；后台健康看板读 `scheduler.health()["proactive-glance"]` |
 
-为什么上限是代码常量而不是 budget key：budget 是 agent 自己能写的（`subscribe_update`），
-把防刷放进被限流方可写的字段等于没有防刷。agent 唯一能做的是**减少**自己被叫（退订 /
-`quiet_hours`），这是设计意图。设计取舍与概率推导见 `docs/design/random-proactive-wake.md`。
+为什么上限不是 budget key：budget 是 agent 自己能写的（`subscribe_update`），
+把防刷放进被限流方可写的字段等于没有防刷。频率只能由 owner 改服务端配置
+（`PROACTIVE_GLANCE_DAILY_CAP` / `PROACTIVE_GLANCE_MEAN_INTERVAL_MINUTES`），
+agent 唯一能做的是**减少**自己被叫（退订 / `quiet_hours` / `max_severity`），这是设计意图。设计取舍与概率推导见 `docs/design/random-proactive-wake.md`。
 
 ### 1.9b 赛事事件源（item 377）
 

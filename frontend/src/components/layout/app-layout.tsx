@@ -87,7 +87,7 @@ function NavLinks({ pathname, collapsed = false, onNavigate }: NavLinksProps) {
 
 /** 左侧导航（抽屉式左栏：宽栏 212px，可折叠成图标栏）。 */
 export function AppLayout() {
-  const { pathname, search } = useLocation();
+  const { pathname } = useLocation();
   const [collapsed, setCollapsed] = useRailCollapsed();
 
   return (
@@ -143,7 +143,7 @@ export function AppLayout() {
 
         <main className="flex-1">
           <div className="mx-auto w-full max-w-[1200px] px-4 pt-4 pb-[calc(4rem+env(safe-area-inset-bottom))] min-[900px]:pb-4">
-            <ErrorBoundary key={pathname + search}>
+            <ErrorBoundary key={pathname}>
               <Outlet />
             </ErrorBoundary>
           </div>

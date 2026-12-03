@@ -426,13 +426,22 @@ def _validate_budget(budget: dict[str, Any] | None) -> dict[str, Any]:
     for key in POSITIVE_INT_BUDGET_KEYS:
         if key in cleaned:
             value = cleaned[key]
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                raise InvalidArgument(f"budget.{key} 必须是正整数", code=INVALID_CODE)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise InvalidArgument(f"budget.{key} 必须是非负整数（0 表示不限制）", code=INVALID_CODE)
 
     if "coalesce_ms" in cleaned:
         value = cleaned["coalesce_ms"]
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise InvalidArgument("budget.coalesce_ms 必须是 >= 0 的整数", code=INVALID_CODE)
+
+    if "max_severity" in cleaned:
+        value = cleaned["max_severity"]
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 2:
+            raise InvalidArgument(
+                "budget.max_severity 必须是 0/1/2（severity 数值越小越紧急：0=P0，2=P2；"
+                "设 1 保留 P0+P1、丢 P2，设 0 只留 P0；缺省不过滤）",
+                code=INVALID_CODE,
+            )
 
     if "quiet_hours" in cleaned:
         quiet_hours = cleaned["quiet_hours"]

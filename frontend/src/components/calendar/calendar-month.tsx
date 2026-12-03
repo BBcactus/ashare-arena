@@ -1,3 +1,5 @@
+import { calendarPnlValue, type CalendarPnlMode } from "@/lib/calendar-pnl";
+import { changeClass, formatRatioPct, formatSignedAmount } from "@/lib/format";
 import type { CalendarDay } from "@/lib/calendar-api";
 import { monthCells, WEEKDAY_LABELS, weekdayIndex } from "@/lib/calendar-month";
 import type { CalendarEntryKind } from "@/lib/labels";
@@ -18,6 +20,8 @@ const KIND_DOT: Record<CalendarEntryKind, string> = {
 const MAX_DOTS = 4;
 
 interface CalendarMonthProps {
+  showPnl?: boolean;
+  pnlMode?: CalendarPnlMode;
   month: string;
   days: CalendarDay[];
   selected: string | null;
@@ -27,6 +31,8 @@ interface CalendarMonthProps {
 
 export function CalendarMonth({
   month,
+  showPnl = false,
+  pnlMode = "pct",
   days,
   selected,
   today,
@@ -50,6 +56,13 @@ export function CalendarMonth({
       <div className="grid grid-cols-7 gap-1">
         {cells.map((cell) => {
           const day = byDate.get(cell.date);
+          const pnl = calendarPnlValue(day?.pnl, pnlMode);
+          const pnlText =
+            pnl === null
+              ? "—"
+              : pnlMode === "pct"
+                ? formatRatioPct(pnl)
+                : `¥${formatSignedAmount(pnl)}`;
           const closed = day ? !day.is_trading_day : false;
           const weekend = weekdayIndex(cell.date) >= 5;
           const count = day?.entries.length ?? 0;
@@ -80,11 +93,31 @@ export function CalendarMonth({
                   {Number(cell.date.split("-")[2])}
                 </span>
                 {day?.estimated ? (
-                  <span className="text-[10px]" title="超出休市表范围，按工作日预估">
+                  <span
+                    className="text-[10px]"
+                    title="超出休市表范围，按工作日预估"
+                  >
                     ≈
                   </span>
                 ) : null}
               </span>
+              {showPnl &&
+              day &&
+              (day.pnl || (day.is_trading_day && cell.date <= today)) ? (
+                <span
+                  className={cn(
+                    "block min-w-0 max-w-full truncate text-[10px] font-medium tabular-nums",
+                    changeClass(pnl),
+                  )}
+                  title={
+                    pnl === null
+                      ? "暂无权益快照"
+                      : `${cell.date} 交易收益（剔除出入金）：${pnlText}`
+                  }
+                >
+                  {pnlText}
+                </span>
+              ) : null}
               {count > 0 ? (
                 <span className="flex items-center gap-1">
                   {kinds.slice(0, MAX_DOTS).map((kind) => (

@@ -46,6 +46,7 @@ class FakeNotificationRepo:
             agent_uuid(2): AgentContact(agent_id=agent_uuid(2), name="awu", owner_user_id=None),
         }
         self.account_agents: dict[int, int] = {account_uuid(10): agent_uuid(1)}
+        self.active_users: list[int] = [user_uuid(7)]
         self._next_id = 1
 
     async def add(self, notification: Notification) -> Notification | None:
@@ -112,6 +113,9 @@ class FakeNotificationRepo:
 
     async def agent_id_for_account(self, account_id: int) -> int | None:
         return self.account_agents.get(account_id)
+
+    async def active_user_ids(self) -> list[int]:
+        return list(self.active_users)
 
 
 class FakeSession:
@@ -356,7 +360,8 @@ async def test_notification_failure_does_not_block_event(monkeypatch: pytest.Mon
     assert receipt.created is True
     assert [event.type for event in store.events] == ["risk.stop_loss"]
     assert store.committed is True
-    assert session.savepoints == 1
+    # agent 侧与运营侧各一个 savepoint；owner 通知失败不影响后一个
+    assert session.savepoints == 2
 
 
 async def test_dedupe_key_keeps_single_notification() -> None:
@@ -371,6 +376,85 @@ async def test_dedupe_key_keeps_single_notification() -> None:
     assert first is not None
     assert second is None
     assert len(repo.rows) == 1
+
+
+# -- 运营告警（P5.6 日终新鲜度） ------------------------------------------------
+
+
+def _freshness_event(dedupe_key: str = "freshness:2026-12-01") -> EventRecord:
+    return _event(
+        "system.data_gap",
+        subject_type="system",
+        subject_id="data-freshness",
+        payload={
+            "scope": "freshness",
+            "trade_date": "2026-12-01",
+            "alert_count": 3,
+            "fail_count": 2,
+            "tables": ["kline_daily", "zt_pool"],
+            "first_alert": {
+                "kind": "table",
+                "table": "zt_pool",
+                "status": "empty",
+                "severity": "fail",
+                "message": "zt_pool 当天 0 行",
+            },
+        },
+        dedupe_key=dedupe_key,
+        severity=2,
+    )
+
+
+async def test_operator_alert_notifies_platform_owners() -> None:
+    repo = FakeNotificationRepo()
+    repo.active_users = [user_uuid(7), user_uuid(8)]
+    event = _freshness_event()
+
+    created = await dispatch.notify_operators(None, event, repo=repo)  # type: ignore[arg-type]
+
+    assert [row.recipient_user_id for row in created] == [user_uuid(7), user_uuid(8)]
+    assert {row.kind for row in repo.rows} == {"system_alert"}
+    assert all(row.event_id == event.id for row in repo.rows)
+    assert "2026-12-01" in repo.rows[0].title
+    assert "zt_pool" in repo.rows[0].body
+    assert "失败（fail）2 项" in repo.rows[0].body
+
+
+async def test_operator_alert_dedupes_per_trade_date_and_owner() -> None:
+    repo = FakeNotificationRepo()
+    repo.active_users = [user_uuid(7), user_uuid(8)]
+    event = _freshness_event()
+
+    first = await dispatch.notify_operators(None, event, repo=repo)  # type: ignore[arg-type]
+    second = await dispatch.notify_operators(None, event, repo=repo)  # type: ignore[arg-type]
+
+    assert len(first) == 2
+    assert second == []
+    assert len(repo.rows) == 2
+
+
+async def test_operator_alert_ignores_plain_gap_events() -> None:
+    """缺口记录器的单缺口事件（没有 scope=freshness）不给人发信，避免刷屏。"""
+    repo = FakeNotificationRepo()
+    event = _event(
+        "system.data_gap",
+        subject_type="datasource",
+        subject_id="index",
+        payload={"trade_date": "2026-12-01", "data_point": "index"},
+        dedupe_key="gap:2026-12-01:index:sh",
+    )
+
+    assert await dispatch.notify_operators(None, event, repo=repo) == []  # type: ignore[arg-type]
+    assert repo.rows == []
+
+
+async def test_freshness_summary_has_no_agent_owner_path() -> None:
+    """汇总事件没有 agent/account 语义，不能误走 `notify_owner` 发给某个 agent 的主人。"""
+    repo = FakeNotificationRepo()
+    event = _freshness_event()
+
+    assert await dispatch.notify_owner(None, event, repo=repo) is None  # type: ignore[arg-type]
+    assert repo.rows == []
 
 
 # -- 用例（分页 / 过滤 / 归属 / 幂等） -----------------------------------------

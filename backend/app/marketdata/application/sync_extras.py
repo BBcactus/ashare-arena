@@ -37,10 +37,11 @@ from app.shared.kernel.trading_rules import is_stock_code
 
 logger = logging.getLogger(__name__)
 
-# 封单快照的四个时点（10:00 / 11:00 / 14:30 / 15:00）
+# 封单快照的五个时点（10:00 / 11:00 / 13:30 / 14:30 / 15:00）
 SEAL_SLOTS: tuple[tuple[str, dt_time], ...] = (
     ("10:00", dt_time(10, 0)),
     ("11:00", dt_time(11, 0)),
+    ("13:30", dt_time(13, 30)),
     ("14:30", dt_time(14, 30)),
     ("15:00", dt_time(15, 0)),
 )
@@ -320,7 +321,7 @@ class SyncMinuteBars:
         return ToolResult(
             fact=fact,
             gap=gap,
-            evidence=f"东财 kline/get klt=5；source={current_source() or 'eastmoney'}",
+            evidence=f"分时 5 分钟线；source={current_source() or 'unknown'}",
             as_of=ingested_at,
         )
 
@@ -471,8 +472,8 @@ class SyncOverseasKline:
         return ok(
             {"written": written, "gaps": gaps},
             evidence=(
-                "东财 push2his kline/get（外盘 secid），涨跌幅按 close 自算；"
-                f"source={current_source() or 'eastmoney'}"
+                "外盘指数日线（涨跌幅按 close 自算）；"
+                f"source={current_source() or 'unknown'}"
             ),
             as_of=ingested_at,
         )

@@ -58,6 +58,9 @@ class Breaker:
     cleared_at: datetime | None = None
     cleared_by: str | None = None
     note: str = ""
+    # 细分原因（anomaly 的 order_amount/hourly/daily、protection_failed 的 stop_leg_failed…）；
+    # 现有 unique(account_id, kind, day) 不变，rule 只补充说明，不参与定位。
+    rule: str | None = None
     id: int | None = None
 
     def is_active(self, today: date) -> bool:

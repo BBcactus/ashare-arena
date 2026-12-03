@@ -75,7 +75,7 @@ class CreateAgentBody(BaseModel):
     max_daily_loss_pct: float | None = Field(None, gt=0, le=1)
     max_trades_per_day: int | None = Field(None, ge=0)
     max_held_orders_per_day: int | None = Field(
-        None, ge=0, description="平台唤醒（held）会话每日自主下单上限，0 = 不许自主下单"
+        None, ge=0, description="平台唤醒（held）会话每日自主下单上限，0 = 不限制笔数"
     )
     auto_level: str = Field("L2", pattern="^L[012]$")
     memory_namespace: str | None = Field(None, max_length=64)

@@ -1,22 +1,19 @@
-import type { AgentId } from "@/lib/identity-ids";
-import { useEffect, useRef, useState } from "react";
-import { Bot, Loader2, Plus, X } from "lucide-react";
+import { StockSearchInput } from "@/components/market/stock-search-input";
+import { useAddPersonalWatch } from "@/lib/agent-queries";
+import { useState } from "react";
+import { Loader2, Plus, X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
-  DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
-import { useAddWatch } from "@/lib/agent-queries";
-import { useMarketSearch } from "@/lib/queries";
 import type {
   WatchCondition,
   WatchConditionMetric,
@@ -24,13 +21,8 @@ import type {
 } from "@/lib/agent-types";
 import { beijingToday } from "@/lib/time";
 import { WATCH_METRIC_LABELS, WATCH_OP_LABELS } from "@/lib/watch-conditions";
-import type { MyAgent } from "@/lib/user-auth";
 
 export interface AddWatchFormProps {
-  agents: MyAgent[];
-  /** 写进哪个 agent 名下；null = 还没选（有多个 agent 时必须先选，不替用户决定） */
-  agentId: AgentId | null;
-  onAgentIdChange: (agentId: AgentId) => void;
   disabled?: boolean;
 }
 
@@ -47,7 +39,7 @@ const DEFAULT_EXPIRY_DAYS = 30;
 
 function defaultExpiry(): string {
   return beijingToday(
-    new Date(Date.now() + DEFAULT_EXPIRY_DAYS * 24 * 60 * 60 * 1000)
+    new Date(Date.now() + DEFAULT_EXPIRY_DAYS * 24 * 60 * 60 * 1000),
   );
 }
 
@@ -63,48 +55,23 @@ function draftToCondition(draft: ConditionDraft): WatchCondition | null {
 }
 
 /** 加自选：代码 + 到期日必填，条件可选（不填 = 涨跌停提醒）。 */
-export function AddWatchForm({
-  agents,
-  agentId,
-  onAgentIdChange,
-  disabled = false,
-}: AddWatchFormProps) {
+export function AddWatchForm({ disabled = false }: AddWatchFormProps) {
   const [code, setCode] = useState("");
-  const [searchText, setSearchText] = useState("");
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [note, setNote] = useState("");
   const [expiry, setExpiry] = useState(defaultExpiry);
   const [once, setOnce] = useState(false);
   const [drafts, setDrafts] = useState<ConditionDraft[]>([]);
-  const add = useAddWatch();
-  const searchRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const timer = window.setTimeout(() => setSearchText(code.trim()), 220);
-    return () => window.clearTimeout(timer);
-  }, [code]);
-  useEffect(() => {
-    const onPointerDown = (event: PointerEvent) => {
-      if (!searchRef.current?.contains(event.target as Node)) setSearchOpen(false);
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    return () => document.removeEventListener("pointerdown", onPointerDown);
-  }, []);
-  const search = useMarketSearch(searchText, 8);
-  const stockMatches = search.data?.fact?.stocks ?? [];
-
-  const target = agents.find((agent) => agent.agent_id === agentId);
+  const add = useAddPersonalWatch();
   // 填了一半的条件不算数也不默默丢掉：阈值不合法就不让提交
   const parsed = drafts.map(draftToCondition);
   const ready =
     code.trim() !== "" &&
-    agentId !== null &&
     expiry !== "" &&
     parsed.every((condition) => condition !== null) &&
     !disabled;
 
   const patchDraft = (index: number, patch: Partial<ConditionDraft>) => {
     setDrafts((prev) =>
-      prev.map((draft, i) => (i === index ? { ...draft, ...patch } : draft))
+      prev.map((draft, i) => (i === index ? { ...draft, ...patch } : draft)),
     );
   };
 
@@ -112,88 +79,36 @@ export function AddWatchForm({
     const value = code.trim();
     if (!ready) return;
     const conditions = parsed.filter(
-      (condition): condition is WatchCondition => condition !== null
+      (condition): condition is WatchCondition => condition !== null,
     );
     add.mutate(
       {
         code: value,
-        note: note.trim(),
         source: "user",
         conditions,
         on_trigger: once ? "once" : "every",
         // 到期日当天收盘后失效：日期只到天，补北京时间日终
         expires_at: `${expiry}T23:59:59+08:00`,
-        agentId: agentId!,
       },
       {
         onSuccess: () => {
           setCode("");
-          setNote("");
           setDrafts([]);
           setOnce(false);
           setExpiry(defaultExpiry());
         },
-      }
+      },
     );
   };
 
   return (
     <div className="space-y-2">
       <div className="flex flex-col gap-2 sm:flex-row">
-        <div ref={searchRef} className="relative sm:max-w-[260px] sm:flex-1">
-          <Input
-            value={code}
-            maxLength={16}
-            placeholder="搜索股票代码、名称或拼音"
-            disabled={disabled}
-            onFocus={() => setSearchOpen(true)}
-            onChange={(event) => {
-              setCode(event.target.value);
-              setSearchOpen(true);
-            }}
-            onKeyDown={(event) => {
-              if (event.key === "Escape") setSearchOpen(false);
-              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-                if (stockMatches.length && searchOpen) {
-                  setCode(stockMatches[0].code);
-                  setSearchOpen(false);
-                } else submit();
-              }
-            }}
-          />
-          {searchOpen && searchText && stockMatches.length > 0 ? (
-            <div className="absolute left-0 top-full z-30 mt-1 max-h-64 w-full overflow-y-auto rounded-md border bg-popover p-1 shadow-md">
-              {stockMatches.map((stock) => (
-                <Button
-                  key={stock.code}
-                  type="button"
-                  variant="ghost"
-                  className="h-8 w-full justify-start gap-2 px-2 text-left text-xs"
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => {
-                    setCode(stock.code);
-                    setSearchOpen(false);
-                  }}
-                >
-                  <span className="min-w-0 flex-1 truncate">{stock.name}</span>
-                  <span className="font-mono text-muted-foreground">{stock.code}</span>
-                </Button>
-              ))}
-            </div>
-          ) : null}
-        </div>
-        <Input
-          value={note}
-          maxLength={200}
-          placeholder="备注"
-          className="sm:max-w-[320px]"
+        <StockSearchInput
+          value={code}
+          onChange={setCode}
           disabled={disabled}
-          onChange={(event) => setNote(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-              submit();
-            }
-          }}
+          className="flex-1"
         />
         <Input
           type="date"
@@ -204,39 +119,11 @@ export function AddWatchForm({
           disabled={disabled}
           onChange={(event) => setExpiry(event.target.value)}
         />
-        {agents.length > 1 ? (
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                type="button"
-                variant="outline"
-                className="justify-start gap-2 sm:max-w-[160px]"
-                disabled={disabled}
-              >
-                <Bot className="size-4 shrink-0" />
-                <span className="truncate">{target?.name ?? "选择 agent"}</span>
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="w-48">
-              <DropdownMenuLabel>加到哪个 agent</DropdownMenuLabel>
-              <DropdownMenuSeparator />
-              <DropdownMenuRadioGroup
-                value={agentId === null ? "" : String(agentId)}
-                onValueChange={(value) => onAgentIdChange(value)}
-              >
-                {agents.map((agent) => (
-                  <DropdownMenuRadioItem
-                    key={agent.agent_id}
-                    value={String(agent.agent_id)}
-                  >
-                    <span className="truncate">{agent.name}</span>
-                  </DropdownMenuRadioItem>
-                ))}
-              </DropdownMenuRadioGroup>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        ) : null}
-        <Button type="button" disabled={!ready || add.isPending} onClick={submit}>
+        <Button
+          type="button"
+          disabled={!ready || add.isPending}
+          onClick={submit}
+        >
           {add.isPending ? (
             <Loader2 className="size-4 animate-spin" />
           ) : (
@@ -253,7 +140,12 @@ export function AddWatchForm({
           >
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button type="button" variant="ghost" size="sm" disabled={disabled}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={disabled}
+                >
                   {WATCH_METRIC_LABELS[draft.metric]}
                 </Button>
               </DropdownMenuTrigger>
@@ -274,7 +166,12 @@ export function AddWatchForm({
             </DropdownMenu>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button type="button" variant="ghost" size="sm" disabled={disabled}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={disabled}
+                >
                   {WATCH_OP_LABELS[draft.op]}
                 </Button>
               </DropdownMenuTrigger>
@@ -346,7 +243,9 @@ export function AddWatchForm({
         </div>
       </div>
       {add.isError ? (
-        <p className="text-xs text-destructive">{(add.error as Error).message}</p>
+        <p className="text-xs text-destructive">
+          {(add.error as Error).message}
+        </p>
       ) : null}
     </div>
   );

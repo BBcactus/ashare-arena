@@ -86,6 +86,18 @@ def _needs_another_round(fact: Any) -> bool:
     return isinstance(skipped, str) and skipped in RETRYABLE_SKIPS
 
 
+def _terminal_failure(fact: Any) -> str | None:
+    """任务自己声明「这一轮是确定性失败」：task_run 标 error，不让 ok 掩盖。
+
+    与 `_needs_another_round` 互斥：这类失败重试无意义（如竞价窗口已关、
+    数据源未配置），所以同时记 `_done`；`failure` 文案直接写进 `task_run.error`。
+    """
+    if not isinstance(fact, dict):
+        return None
+    failure = fact.get("failure")
+    return failure if isinstance(failure, str) and failure else None
+
+
 def _fact_of(result: Any) -> Any:
     """从 task_run.result 里取任务事实。
 
@@ -780,6 +792,12 @@ class DataScheduler:
                 self._done[job.name] = day
                 if job.weekly:
                     self._week_done[job.name] = _week_start(day)
+            failure = _terminal_failure(fact)
+            if failure is not None:
+                logger.error("采集确定性失败 %s：%s", job.name, failure)
+                return await self._record_end(
+                    job.name, ok=False, result=fact, error=failure
+                )
             logger.info("采集完成 %s：%s", job.name, fact)
             return await self._record_end(job.name, ok=True, result=fact)
         except asyncio.CancelledError:
@@ -951,6 +969,7 @@ class DataScheduler:
             # 每槽一个任务名：`seal:10:00` 只管 10:00 那一槽，补跑不串槽
             Job("seal:10:00", time(10, 0), _seal_job("10:00"), slot="10:00"),
             Job("seal:11:00", time(11, 0), _seal_job("11:00"), slot="11:00"),
+            Job("seal:13:30", time(13, 30), _seal_job("13:30"), slot="13:30"),
             Job("seal:14:30", time(14, 30), _seal_job("14:30"), slot="14:30"),
             Job("seal:15:00", time(15, 0), _seal_job("15:00"), slot="15:00"),
             Job("pools", time(15, 5), _pools),

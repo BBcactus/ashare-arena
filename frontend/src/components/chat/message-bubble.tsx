@@ -59,7 +59,7 @@ function Avatar({ role }: { role: MessageRole }) {
         "mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full",
         isUser
           ? "bg-primary text-primary-foreground"
-          : "bg-primary/10 text-primary"
+          : "bg-primary/10 text-primary",
       )}
       aria-hidden
     >
@@ -161,7 +161,7 @@ export function MessageBubble({
   const isUser = role === "user";
   // 已撤回：正文/附件/卡片都不渲染，只留灰色占位与时间戳（原文在库里供审计）
   const { thinking, cards } = splitBlocks(
-    isUser || recalled ? [] : (blocks ?? [])
+    isUser || recalled ? [] : (blocks ?? []),
   );
   const files = recalled ? [] : (attachments ?? []);
   // 只发了附件：正文是占位符，不渲染空气泡
@@ -171,8 +171,8 @@ export function MessageBubble({
   return (
     <div
       className={cn(
-        "group flex gap-2",
-        isUser ? "flex-row-reverse" : "flex-row"
+        "group flex min-w-0 max-w-full gap-2",
+        isUser ? "flex-row-reverse" : "flex-row",
       )}
       data-pending={failed ? "failed" : undefined}
     >
@@ -180,7 +180,7 @@ export function MessageBubble({
       <div
         className={cn(
           "flex min-w-0 max-w-[85%] flex-col gap-1 sm:max-w-[75%]",
-          isUser ? "items-end" : "items-start"
+          isUser ? "items-end" : "items-start",
         )}
       >
         <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
@@ -201,7 +201,7 @@ export function MessageBubble({
               isUser
                 ? "bg-primary text-primary-foreground [&_.markdown]:text-primary-foreground"
                 : "bg-card",
-              failed && "border-destructive/40"
+              failed && "border-destructive/40",
             )}
           >
             {event ? (
@@ -281,12 +281,15 @@ export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
   const failed = stream.status === "error";
   const running =
     stream.status === "streaming" || stream.status === "cancelling";
-  const hasThinking = stream.thinking.trim().length > 0 || stream.thinkingRedacted;
+  const hasThinking =
+    stream.thinking.trim().length > 0 || stream.thinkingRedacted;
   // 工具卡被显示开关关掉时按「没有工具」算，否则正文占位会一起消失、留一片空白
   const visibleToolCount = showTools ? stream.tools.length : 0;
   // 正文占位只在「还没有任何东西可看」时出现：工具有卡、未知事件有行，就不再顶一个思考中
   const showBody =
-    hasText || failed || (visibleToolCount === 0 && stream.unknown.length === 0);
+    hasText ||
+    failed ||
+    (visibleToolCount === 0 && stream.unknown.length === 0);
 
   // 每秒重绘：等待时长 / 静默提醒都得靠时间流逝触发
   const [now, setNow] = useState(() => Date.now());
@@ -304,13 +307,15 @@ export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
       <div className="flex min-w-0 max-w-[85%] flex-col gap-1 sm:max-w-[75%]">
         <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
           <span>{ROLE_LABEL.agent}</span>
-          {stream.partial ? <PartialMessageMarker timedOut={stream.timedOut} /> : null}
+          {stream.partial ? (
+            <PartialMessageMarker timedOut={stream.timedOut} />
+          ) : null}
           {running ? (
             <span
               className={cn(
                 stream.status === "cancelling"
                   ? "text-amber-600"
-                  : "text-emerald-600"
+                  : "text-emerald-600",
               )}
             >
               {activity.label}
@@ -340,7 +345,7 @@ export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
           <div
             className={cn(
               "rounded-lg border bg-card px-3 py-2",
-              failed && "border-destructive/40"
+              failed && "border-destructive/40",
             )}
           >
             {hasText ? (

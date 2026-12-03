@@ -117,7 +117,7 @@ class SyncPools:
         await self._repo.commit()
         return ok(
             {"trade_date": target.isoformat(), "written": written, "gaps": gaps},
-            evidence=f"东财 push2ex getTopic{{ZT,ZB,DT}}Pool；source={current_source() or 'eastmoney'}",
+            evidence=f"三池快照（涨停/炸板/跌停）；source={current_source() or 'unknown'}",
             as_of=ingested_at,
         )
 
@@ -156,7 +156,7 @@ class SyncSprintPool:
         await self._repo.commit()
         return ok(
             {"trade_date": target.isoformat(), "written": written},
-            evidence=f"东财 push2ex getTopicQSPool；source={current_source() or 'eastmoney'}",
+            evidence=f"强势股池快照；source={current_source() or 'unknown'}",
             as_of=ingested_at,
         )
 
@@ -188,7 +188,7 @@ class SyncSectorDaily:
         await self._repo.commit()
         return ok(
             {"trade_date": target.isoformat(), "written": written, "gaps": gaps},
-            evidence=f"东财 push2 clist/get 板块资金流；source={current_source() or 'eastmoney'}",
+            evidence=f"板块资金流；source={current_source() or 'unknown'}",
             as_of=ingested_at,
         )
 
@@ -422,22 +422,14 @@ class SyncSectorMembers:
         *,
         board_codes: list[str] | None = None,
         kind: str | None = None,
-        concurrency: int = 1,
+        concurrency: int = 2,
     ) -> ToolResult:
         """刷新板块成分。
 
-        **只支持串行（concurrency=1）**：`SqlSyncRepository` 与调用方共享同一个
-        `AsyncSession`，SQLAlchemy 不允许并发使用。`concurrency>1` 只有在每个板块
-        各自持有独立 session 时才安全，本用例尚未实现那种模式，因此直接拒绝——
-        接住参数却仍共享 session，会把「并发写同一事务」的偶发错误留到线上。
-        成分已改周更，串行没有性能问题。
+        网络取数并发（`concurrency` 控制），数据库写入串行：`SqlSyncRepository`
+        与调用方共享同一个 `AsyncSession`，SQLAlchemy 不允许并发使用，因此
+        `gather` 只做网络请求，拿到结果后再逐个 `replace_sector_members`。
         """
-        if concurrency > 1:
-            raise InvalidArgument(
-                f"板块成分同步只支持 concurrency=1（收到 {concurrency}）："
-                "仓储与调用方共享同一个 AsyncSession，逐板块独立 session 尚未实现",
-                code="sync.sector_members.concurrency",
-            )
         ingested_at = now_utc()
         codes = board_codes or await self._repo.list_sector_codes(kind)
         if board_codes is None:
@@ -450,7 +442,7 @@ class SyncSectorMembers:
         failed = 0
         empty = 0
 
-        async def one(code: str) -> int:
+        async def one(code: str) -> tuple[str, list[str], datetime, str | None] | None:
             nonlocal boards, failed, empty
             async with sem:
                 try:
@@ -458,29 +450,23 @@ class SyncSectorMembers:
                 except (DataUnavailable, InvalidArgument) as exc:
                     gaps.append(f"{code}: {exc}")
                     failed += 1
-                    return 0
+                    return None
                 if not members:
                     gaps.append(f"{code}: 空成分")
                     empty += 1
-                    return 0
-                try:
-                    written = await self._repo.replace_sector_members(
-                        code, None, [m.code for m in members], ingested_at=ingested_at
-                    )
-                except RuntimeError as exc:
-                    # 仓储检测到外层事务已被兄弟协程回滚（裸 execute 会偷偷开新事务）：
-                    # 本轮整体作废，后续板块不再写；不吞成「部分成功」。
-                    gaps.append(f"{code}: {exc}")
-                    failed += 1
-                    raise
+                    return None
                 boards += 1
-                return written
+                return code, [m.code for m in members], now_utc(), current_source()
 
-        # 失败发生的那一刻同步取消兄弟任务，调用方 await 全部收尾后才回滚/关闭 session
-        # （语义见 `gather_cancel_siblings`）。仓储另有「事务已回滚就拒写」的兜底
-        # （见 `replace_sector_members`），但正确性不能只靠兜底。
-        written = await gather_cancel_siblings([one(code) for code in codes])
-        total = sum(written)
+        fetched = await asyncio.gather(*(one(code) for code in codes))
+        total = 0
+        # 网络并发，数据库同一 session 的写入串行。
+        for item in fetched:
+            if item is not None:
+                code, members, observed, source = item
+                total += await self._repo.replace_sector_members(
+                    code, None, members, ingested_at=observed, source=source
+                )
         if total == 0:
             # 全失败/上游全挂：fact 带上 partial，调度器据此不写本周完成标记、冷却后重试
             # （不能退化成 `missing`：`partial` 字段丢了，一次全量故障会锁死整周）。

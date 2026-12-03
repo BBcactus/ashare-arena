@@ -136,6 +136,8 @@ def _positive_int(raw: Any) -> int | None:
 
 
 def daily_wake_limit(budget: dict[str, Any]) -> int:
+    if type(budget.get("max_wakes_per_day")) is int and budget["max_wakes_per_day"] == 0:
+        return 0
     return _positive_int(budget.get("max_wakes_per_day")) or DEFAULT_MAX_WAKES_PER_DAY
 
 
@@ -224,8 +226,14 @@ class PublishEvent:
         *,
         now: datetime | None = None,
         commit: bool = True,
+        wake_agents: bool = True,
     ) -> PublishReceipt:
-        """发布一条事件。`commit=False` 用于「调用方自己管事务」的场景（如撮合成交同事务投事件）。"""
+        """发布一条事件。`commit=False` 用于「调用方自己管事务」的场景（如撮合成交同事务投事件）。
+
+        `wake_agents=False` 用于**运营侧事件**（如日终新鲜度汇总）：事件照常落库并跑
+        旁路钩子（站内信），但跳过 `wake_policy` 匹配，杜绝 agent 被 system.* 叫醒。
+        目录里 `system.*` 的口径是「不唤醒 agent」，这里是该口径的代码闸。
+        """
         now = now or now_utc()
         if not event.type:
             raise InvalidArgument("事件 type 必填")
@@ -260,6 +268,14 @@ class PublishEvent:
         # 旁路（站内信等）：在提交之前、独立 savepoint 里跑，失败只回滚它自己
         await _run_hooks(self.store, record)
 
+        if not wake_agents:
+            # 运营侧事件：只落库 + 旁路通知，不读 wake_policy、不入 wake_queue。
+            if commit:
+                await self.store.commit()
+            return PublishReceipt(
+                event=record, created=True, woken_agents=[], skipped_agents=[]
+            )
+
         policies = await self.store.list_policies()
         # 主角收敛一次算完（账户受众也不在循环里按 policy 查）：整条事件只有一个受众集合。
         scoped_agents = await _scoped_agent_ids(record, self.audience)
@@ -281,7 +297,13 @@ class PublishEvent:
                     and MARKET_FEED in policy.subscribe_on and "news" in feed_settings(policy.budget)["modules"]):
                 policy = replace(policy, subscribe_on=[*policy.subscribe_on, record.type])
             outcome = match_subscription(policy, record, now=now)
-            if outcome is MatchOutcome.UNSUBSCRIBED or outcome is MatchOutcome.TARGETED_AWAY:
+            # 订阅级别上限：比 max_severity 更吵的事件照旧落库，但不叫醒这个 agent。
+            # 与 where 不匹配同口径——不算「唤醒被跳过」，不写 subscription_skip。
+            if outcome in (
+                MatchOutcome.UNSUBSCRIBED,
+                MatchOutcome.TARGETED_AWAY,
+                MatchOutcome.SEVERITY_CAPPED,
+            ):
                 continue
             # 回灌防护：agent 自己刚发的事件不回灌给它自己
             if outcome is MatchOutcome.REFLOW:
@@ -438,7 +460,8 @@ class PublishEvent:
 
     async def _wake_limit_reached(self, policy: WakePolicyRecord, now: datetime) -> bool:
         used = await self.store.count_wakes_since(policy.agent_id, day_start(now))
-        return used >= daily_wake_limit(policy.budget)
+        limit = daily_wake_limit(policy.budget)
+        return limit > 0 and used >= limit
 
     async def recent_targets(
         self,

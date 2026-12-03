@@ -137,12 +137,17 @@ def test_container_exposes_unwrapped_source_ports() -> None:
     """读优先端口还在（读接口用），但每个都有一个不读本库的源端口配对。"""
 
     async def run() -> None:
-        container = MarketDataContainer(Settings(em_edge_enabled=False))
+        container = MarketDataContainer(
+            Settings(source_routing_mode="legacy", em_edge_enabled=False)
+        )
         await container.start()
         try:
             assert isinstance(container.kline_port, LockedFirstKline)
             assert not isinstance(container.source_kline_port, LockedFirstKline)
             assert container.source_snapshot_port is container.primary
+            # P5.5 批量专用端口：legacy 下同样是裸主源，由 sync_runner 交用例前补记源代理
+            assert container.source_minute_port is container.primary
+            assert container.source_overseas_port is container.primary
             assert container.source_emotion is not container.get_emotion
         finally:
             await container.stop()

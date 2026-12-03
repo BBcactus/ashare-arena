@@ -335,7 +335,9 @@ def _step_init(base: str, engine: str) -> str:
         "先 `agent_whoami` 拿 `agent_id` / 当前 `role` / `mandate` / `auto_level`，然后：\n\n"
         "1. **订阅**（你能设）：`subscribe_update(on=[...], budget={...})` 写套餐那套；"
         "`budget` 要整块给（`max_wakes_per_day` / `max_tokens_per_day` / `coalesce_ms` / "
-        "`quiet_hours`），少给的键会被丢掉、不会沿用旧值。设完 `subscribe_list` 回读。\n"
+        "`quiet_hours`，可选 `max_severity` 取 0/1/2 按事件级别上限过滤，注意 0 最急、"
+        "2 最不急：设 1 只收 P0/P1、设 0 只收 P0，P0 永远保留），少给的键会被丢掉、"
+        "不会沿用旧值。设完 `subscribe_list` 回读。\n"
         '2. **复盘/研究时点**（你能设）：`wake_schedule(due_at=..., reason=..., '
         'event_type="schedule.reflect")`。due_at 必须是未来，当天时点已过就排下一个交易日；'
         "这是一次性的，不是周期任务，每次收尾用 `wake_done(next_at=...)` 续排下一次；"
@@ -409,7 +411,7 @@ def _step_init(base: str, engine: str) -> str:
         "`{base}/mcp/account` 里调 `account_rules_update`；比赛账户按赛制，不能改。\n\n"
         "平台唤醒下单还有两道额度：只在连续竞价 `09:30–11:30` / `13:00–14:57` 可下单"
         "（集合竞价与非交易时段直接拒），且每日 held 成功受理笔数受 "
-        "`max_held_orders_per_day` 限制（默认 10，范围 1..50，撤单不计）。三闸顺序是 "
+        "`max_held_orders_per_day` 限制（默认 10，范围 0..50，0 表示不限，撤单不计）。三闸顺序是 "
         "`kill_switch` → `autoexec_enabled` → `access` → `auto_level`，任一不过直接拒单，"
         "不会先入队再拦。\n\n"
         "**能力边界（别写成已有）**：\n\n"

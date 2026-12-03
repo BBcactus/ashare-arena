@@ -1,5 +1,6 @@
-"""交易事件回灌：成交 / 部分成交 / 撤单 → 事件中枢（`docs/event-catalog.md` trading 段）。
+"""交易事件回灌：成交 / 部分成交 / 撤单 / 拒单 / 条件触发 → 事件中枢。
 
+（`docs/event-catalog.md` trading 段，执行链 §8）
 这是「创建-订阅-唤醒」闭环的**第三只脚**：下单只是排队，成交由 matcher 异步完成，agent 必须
 被告知结果，否则只能轮询。事件与成交写在**同一个事务**里（`TradingRepository.emit`），
 所以「记了成交却没发事件」不可能发生。
@@ -10,11 +11,14 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
+from typing import Any
 from uuid import UUID
 
 from app.shared.events.domain.models import NewEvent
-from app.trading.domain.models import Order, OrderStatus, Trade
+from app.trading.domain.matching import is_sealed, seal_volume
+from app.trading.domain.models import BookView, Order, OrderStatus, QuoteView, Trade
 from app.trading.domain.rejections import scope_of
+from app.trading.domain.trigger import ActionPrice, OrderTrigger
 
 #: 订单状态 → 事件类型（`submitted` 不发：那只是排队，没有新事实）
 _STATUS_EVENTS = {
@@ -24,6 +28,26 @@ _STATUS_EVENTS = {
     OrderStatus.EXPIRED: "trading.order_expired",
 }
 
+#: 触发即保命的两类：P0 唤醒，不能被 P2 合并掉（执行链 §8.2）
+_P0_TRIGGER_KINDS = frozenset({"oco_stop", "stop_loss"})
+
+
+def rejection_payload(
+    *,
+    reason_code: str,
+    message: str,
+    detail: dict | None = None,
+) -> dict[str, Any]:
+    """S4 的简化拒因（S5 结构化前的占位，字段只增不改）。"""
+    payload: dict[str, Any] = {
+        "code": reason_code,
+        "scope": str(scope_of(reason_code)),
+        "message": message,
+    }
+    if detail:
+        payload["detail"] = detail
+    return payload
+
 
 def order_event(
     order: Order,
@@ -31,8 +55,14 @@ def order_event(
     as_of: datetime,
     trade: Trade | None = None,
     reason: str | None = None,
+    replaced_by_order_id: int | None = None,
 ) -> NewEvent | None:
-    """把一次订单状态变化翻译成事件；不该发（未成交的排队/待撮合）返回 `None`。"""
+    """把一次订单状态变化翻译成事件；不该发（未成交的排队/待撮合）返回 `None`。
+
+    `origin` / `parent_trigger_id` 让 agent 能区分「自己下的单」和「保护子单」，
+    并把子单回指触发单（执行链 §8.3）。`replaced_by_order_id` 只对改单旧单有值
+    （S3 改单时由调用方传入）。
+    """
     event_type = _STATUS_EVENTS.get(order.status)
     if event_type is None or order.id is None:
         return None
@@ -54,7 +84,11 @@ def order_event(
         "avg_price": str(avg) if avg is not None else None,
         "limit_price": str(order.price),
         "reason": order.reason,
+        "origin": order.origin,
+        "parent_trigger_id": order.parent_trigger_id,
     }
+    if order.status is OrderStatus.CANCELLED:
+        payload["replaced_by_order_id"] = replaced_by_order_id
     if trade is not None:
         payload["last_trade"] = {
             "price": str(trade.price),
@@ -88,11 +122,19 @@ def rejected_event(
     message: str,
     as_of: datetime,
     detail: dict | None = None,
+    origin: str = "agent",
+    trigger_id: int | None = None,
+    reject_id: int | None = None,
+    rejection: dict | None = None,
 ) -> NewEvent:
     """前置风控拒单 → 事件（`docs/event-catalog.md` trading 段）。
 
     拒单**不入队、没有 order_id**，所以 dedupe 用 `reject:{account}:{ts}:{code}`：
     同一次下单尝试只投一条（一次尝试可能触发多条 violation，调用方只取第一条）。
+
+    `origin` 标识这单是谁发起的（`risk_trigger` = 保护子单）；`trigger_id` 让
+    `order_triggered(child_status="rejected")` 与本条能互相关联。`reject_id` /
+    `rejection` 在 S5 落 `oms_order_reject` 后才有完整值，本片先给简化 dict。
     """
     return NewEvent(
         type="trading.order_rejected",
@@ -108,6 +150,13 @@ def rejected_event(
             "reason_code": reason_code,
             "scope": str(scope_of(reason_code)),
             "message": message,
+            "origin": origin,
+            "trigger_id": trigger_id,
+            "reject_id": reject_id,
+            "rejection": rejection
+            or rejection_payload(
+                reason_code=reason_code, message=message, detail=detail
+            ),
             **({"detail": detail} if detail else {}),
             # 定向唤醒：只有下单的那个 agent 需要知道自己被拒，别吵醒别的 agent
             **({"target_agent_id": agent_id} if agent_id is not None else {}),
@@ -115,5 +164,146 @@ def rejected_event(
         dedupe_key=f"reject:{account_id}:{as_of.isoformat()}:{code}",
         origin="trading",
         severity=1,  # P1：拒单要唤醒下单 agent，但不抢 P0 事故通道
+        as_of=as_of,
+    )
+
+
+def _trigger_severity(kind: str) -> int:
+    """`oco_stop`/`stop_loss` 是保命 P0，其余触发是 P1（执行链 §8.2）。"""
+    return 0 if kind in _P0_TRIGGER_KINDS else 1
+
+
+def _trigger_snapshot(
+    trigger: OrderTrigger,
+    quote: QuoteView | None,
+    book: BookView | None,
+) -> dict[str, Any]:
+    """触发时点的行情快照；崩溃恢复没有 quote 时退化为最后一次观测值。
+
+    `sealed` / `seal_volume` 取**卖出侧**（跌停封单），因为保护触发都是卖出：
+    跌停封死时 agent 要知道「触发了但卖不出去」。
+    """
+    if quote is None:
+        return {
+            "price": (
+                str(trigger.last_observed_price)
+                if trigger.last_observed_price is not None
+                else None
+            ),
+            "prev_close": None,
+            "change_pct": None,
+            "seal_volume": trigger.last_seal_volume,
+            "sealed": None,
+            "as_of": (
+                trigger.last_quote_as_of.isoformat()
+                if trigger.last_quote_as_of is not None
+                else None
+            ),
+        }
+
+    change_pct = None
+    if quote.prev_close:
+        change_pct = str(
+            ((quote.price - quote.prev_close) / quote.prev_close * 100).quantize(
+                Decimal("0.01")
+            )
+        )
+    sealed = None
+    seal_qty = None
+    if book is not None:
+        sealed = is_sealed(
+            book,
+            side=trigger.side,
+            limit_up=quote.limit_up,
+            limit_down=quote.limit_down,
+        )
+        seal_qty = seal_volume(
+            book,
+            side=trigger.side,
+            limit_up=quote.limit_up,
+            limit_down=quote.limit_down,
+        )
+    return {
+        "price": str(quote.price),
+        "prev_close": str(quote.prev_close),
+        "change_pct": change_pct,
+        "seal_volume": seal_qty,
+        "sealed": sealed,
+        "as_of": quote.as_of.isoformat(),
+    }
+
+
+def _action_payload(
+    trigger: OrderTrigger, action: ActionPrice | None
+) -> dict[str, Any]:
+    return {
+        "type": (trigger.action_spec or {}).get("type"),
+        "price": (
+            str(action.price)
+            if action is not None and action.price is not None
+            else None
+        ),
+        "requested_price": (
+            str(action.requested)
+            if action is not None and action.requested is not None
+            else None
+        ),
+        "clamped": bool(action.clamped) if action is not None else False,
+    }
+
+
+def triggered_event(
+    *,
+    trigger: OrderTrigger,
+    as_of: datetime,
+    child_order_id: int | None,
+    child_status: str,
+    action: ActionPrice | None = None,
+    quote: QuoteView | None = None,
+    book: BookView | None = None,
+    position_qty: int = 0,
+    sellable_qty: int = 0,
+    sibling_trigger_id: int | None = None,
+    rejection: dict | None = None,
+    gaps: list[str] | None = None,
+) -> NewEvent:
+    """条件触发结果 → `trading.order_triggered`（执行链 §8.2）。
+
+    **在子单结果确定后发**：`child_status` 只有 `submitted` / `rejected` 两种，
+    子单后续成交/撤单由 `order_filled` / `order_cancelled` 补完。dedupe 用
+    `trigger:{id}:{fire_seq}`，崩溃恢复按同一 fire_seq 补发会被事件中枢去重。
+    """
+    kind = str(trigger.kind)
+    payload: dict[str, Any] = {
+        "trigger_id": trigger.id,
+        "account_id": trigger.account_id,
+        "agent_id": trigger.agent_id,
+        "code": trigger.code,
+        "side": str(trigger.side),
+        "kind": kind,
+        "oco_group": str(trigger.oco_group) if trigger.oco_group else None,
+        "oco_role": str(trigger.oco_role) if trigger.oco_role else None,
+        "trigger_spec": dict(trigger.trigger_spec or {}),
+        "trigger_snapshot": _trigger_snapshot(trigger, quote, book),
+        "action": _action_payload(trigger, action),
+        "qty": trigger.reserved_qty or trigger.qty,
+        "child_order_id": child_order_id,
+        "child_status": child_status,
+        "rejection": rejection,
+        "sibling_trigger_id": sibling_trigger_id,
+        "position_qty": position_qty,
+        "sellable_qty": sellable_qty,
+        "gaps": list(gaps or []),
+        **({"target_agent_id": trigger.agent_id} if trigger.agent_id is not None else {}),
+    }
+    return NewEvent(
+        type="trading.order_triggered",
+        subject_type="stock",
+        subject_id=trigger.code,
+        payload=payload,
+        dedupe_key=f"trigger:{trigger.id}:{trigger.fire_seq}",
+        origin="trading",
+        # 目录默认 P1；保命类按 kind 覆盖为 P0（静态扫描需登记 dynamic site）
+        severity=_trigger_severity(kind),
         as_of=as_of,
     )

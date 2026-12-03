@@ -1074,6 +1074,7 @@ class LhbSeatStatsRow:
             "net_sum": None if self.net_sum is None else str(self.net_sum),
             "ret1_mean": None if self.ret1_mean is None else str(self.ret1_mean),
             "ret3_mean": None if self.ret3_mean is None else str(self.ret3_mean),
+            "win1": None if self.win1 is None else str(self.win1),
             "lianban_hit": None if self.lianban_hit is None else str(self.lianban_hit),
             "hhi": None if self.hhi is None else str(self.hhi),
             "score": None if self.score is None else str(self.score),

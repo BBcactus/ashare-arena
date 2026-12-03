@@ -2291,7 +2291,11 @@ class Listener:
                 logger.exception("未取得批次最终回执：%s", session_id)
         failed_output = False
         if receipt_run and writer is not None:
-            if batch_fact.get("untried"):
+            if batch_fact.get("run_expired"):
+                # 这一轮的 run 已被平台换掉（超时代关后重新认领）：回执按过期丢弃，
+                # 结果不能再写进对话——对话里正在跑的是新一轮，替它发言就是错话。
+                logger.info("本轮回执已过期，结果丢弃：%s", session_id)
+            elif batch_fact.get("untried"):
                 await writer.error(f"本轮未执行：{unexecuted_reason}")
                 failed_output = True
             elif batch_fact.get("run_closed"):

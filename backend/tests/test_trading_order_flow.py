@@ -175,6 +175,41 @@ class FakeRepo:
     async def list_open_orders(self, limit: int = 50):
         return [o for o in self.orders.values() if o.status.is_open][:limit]
 
+    # ---- 保护单（OCO）：假仓储不存 trigger，撤单/废单的级联查询返回空 ----
+
+    async def add_trigger(self, trigger):
+        return trigger
+
+    async def save_trigger(self, trigger) -> None:
+        return None
+
+    async def get_trigger(self, trigger_id: int):
+        return None
+
+    async def get_trigger_for_update(self, trigger_id: int):
+        return None
+
+    async def get_trigger_by_child_order(self, order_id: int):
+        return None
+
+    async def find_trigger_by_child_idempotency_key(self, key: str):
+        return None
+
+    async def list_triggers_by_account(self, account_id, *, statuses=None, limit: int = 100):
+        return []
+
+    async def list_triggers_by_code(self, code, *, statuses=None, limit: int = 100):
+        return []
+
+    async def list_triggers_by_status(self, statuses, limit: int = 100):
+        return []
+
+    async def list_triggers_by_oco_group(self, oco_group):
+        return []
+
+    async def list_triggers_by_parent_order(self, order_id):
+        return []
+
     async def load_fill_features(self, code, *, trade_date, now):
         """默认不给特征 → 撮合退化成确定性队列（概率测试自己塞 FakeFillRepo）。"""
         return FillFeatures()

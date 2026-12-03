@@ -2,9 +2,9 @@
 title: 概念板块缺失与龙虎榜游资标签（item 348 调研）
 aliases: [concept-sectors, 概念板块, 个股概念, 候选池板块, 游资标签, 龙虎榜标签]
 status: draft
-updated: 2026-11-30
+updated: 2026-12-02
 tags: [doc/design, domain/marketdata, domain/analysis, domain/agent, domain/frontend]
-code_anchor: [backend/app/marketdata/application/get_profile.py, backend/app/marketdata/domain/ports.py, backend/app/marketdata/domain/models.py, backend/app/marketdata/infrastructure/sync_repository.py, backend/app/marketdata/application/sync.py, backend/app/marketdata/application/sync_extras.py, backend/app/marketdata/infrastructure/eastmoney.py, backend/app/marketdata/infrastructure/container.py, backend/app/marketdata/application/lhb_view.py, backend/app/analysis/infrastructure/repository.py, backend/app/analysis/application/scoring.py, backend/app/analysis/domain/scoring.py, backend/app/analysis/infrastructure/wake_snapshot_repository.py, backend/app/agent/listener/prompt.py, backend/app/agent/api/mcp_server.py, backend/app/system/application/scheduler.py, frontend/src/pages/DragonTigerPage.tsx, frontend/src/components/market/stock-detail.tsx, frontend/src/lib/types.ts]
+code_anchor: [backend/app/marketdata/application/get_profile.py, backend/app/marketdata/application/lhb_alias.py, backend/scripts/lhb_alias_coverage.py, backend/app/marketdata/domain/ports.py, backend/app/marketdata/domain/models.py, backend/app/marketdata/infrastructure/sync_repository.py, backend/app/marketdata/application/sync.py, backend/app/marketdata/application/sync_extras.py, backend/app/marketdata/infrastructure/eastmoney.py, backend/app/marketdata/infrastructure/container.py, backend/app/marketdata/application/lhb_view.py, backend/app/analysis/infrastructure/repository.py, backend/app/analysis/application/scoring.py, backend/app/analysis/domain/scoring.py, backend/app/analysis/infrastructure/wake_snapshot_repository.py, backend/app/agent/listener/prompt.py, backend/app/agent/api/mcp_server.py, backend/app/system/application/scheduler.py, frontend/src/pages/DragonTigerPage.tsx, frontend/src/components/market/stock-detail.tsx, frontend/src/lib/types.ts]
 ---
 
 # 概念板块缺失与龙虎榜游资标签（item 348 调研）
@@ -368,6 +368,8 @@ sector_hits = max(industry_hits, max(concept_hits for concept in row.themes if n
 **改动文件**：`lhb_stats.py`、`scheduler.py`、`sync_repository.py`、可能的 `scripts/` 一次性回填脚本、`docs/data-model.md`（若加列）。
 
 **风险**：① 90 天窗口对 929k 席位聚合需要索引（`lhb_seat(trade_date)` / `(seat_code)`）；② `grade/tags` 的分位阈值是口径决策，需要 owner 确认（S/A/B 占比、tag 规则）；③ 别名表是知识资产，不能自动生成，只能人工维护 + 聚合。
+
+> 2026-12-02 补充：③ 的「不能自动生成」指**游资身份**（alias→章盟主/赵老哥这类名号）不能造。展示别名可以机械派生：`scripts/lhb_alias_coverage.py` 按近 90 天活跃度取头部未映射席位，用 `derive_seat_alias()` 从营业部全名剥出「券商简称 + 地名」，以 `source=auto:seat_name` / `confidence=0.3` 写入 `lhb_seat_alias` + `lhb_alias_seat`，带「待人工确认」note，且**不写** `lhb_alias_profile`。当前 top100 活跃席位的 60 个缺口已按此补进 `lhb_seed.json`（version 2）。
 
 **验证**：跑完后 `as_of_date = 当日`，S/A/B 数量与旧版同量级；抽查章盟主/作手新一/呼家楼的 grade/tags；`active_net` 的席位覆盖率从 46% 提升。
 

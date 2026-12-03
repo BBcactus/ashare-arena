@@ -5,13 +5,19 @@ import asyncio
 import logging
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
+from datetime import datetime
 
+from app.marketdata.application.kline_history import history_with_current_day
 from app.marketdata.domain import index_catalog
-from app.marketdata.domain.ports import DepthPort, KlinePort, QuotePort
+from app.marketdata.domain.ports import DepthPort, KlineHistoryPort, KlinePort, QuotePort
 from app.marketdata.domain.source_health import current_source
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.result import ToolResult, missing, ok
-from app.shared.kernel.time import to_beijing_iso
+from app.shared.kernel.time import (
+    now_cn,
+    to_beijing_iso,
+    to_cn,
+)
 from app.shared.kernel.trading_rules import normalize_code
 
 logger = logging.getLogger(__name__)
@@ -122,37 +128,49 @@ class GetDepth:
 
 
 class GetKline:
-    def __init__(self, port: KlinePort) -> None:
+    def __init__(self, port: KlinePort, *, history_port: KlineHistoryPort | None = None) -> None:
         self._port = port
+        self._history_port = history_port
 
     async def execute(
-        self, code: str, *, period: str = "1d", count: int = 100, adjust: str = "qfq"
+        self, code: str, *, period: str = "1d", count: int = 100, adjust: str = "qfq",
+        full_history: bool = False, now: datetime | None = None,
     ) -> ToolResult:
         c = normalize_code(code)
         _validate(period, count, adjust)
         try:
-            bars = await self._port.get_kline_daily(
-                c, count=count, adjust=adjust, period=period
-            )
+            if full_history:
+                if period != "1d":
+                    raise InvalidArgument("全历史读取仅支持日线")
+                if self._history_port is None:
+                    raise DataUnavailable("本地历史日线未接线")
+                bars = await self._history_port.get_kline_daily_all(c, adjust=adjust)
+            else:
+                bars = await self._port.get_kline_daily(c, count=count, adjust=adjust, period=period)
         except DataUnavailable as exc:
             return missing(
                 str(exc), evidence=f"日线；source={current_source() or 'unknown'}"
             )
         if not bars:
             return missing(f"{c} 无 {period} K 线数据（停牌 / 代码错误）")
-        return ok(
-            {
+        payloads, live_gap = await history_with_current_day(
+            bars, full_history=full_history, moment=to_cn(now or now_cn()), adjust=adjust,
+            load_recent=lambda: self._port.get_kline_daily(c, count=2, adjust=adjust, period="1d"),
+        )
+        return ToolResult(
+            fact={
                 "code": c,
                 "period": period,
                 "adjust": adjust,
-                "count": len(bars),
-                "bars": [bar.to_payload() for bar in bars],
+                "count": len(payloads),
+                "bars": payloads,
             },
             evidence=(
-                f"日线 klt={period} fqt={adjust}；source={bars[-1].source}"
+                f"日线 klt={period} fqt={adjust}；source={payloads[-1]['source']}"
                 + ("；不复权原价" if adjust == "none" else "；价格已复权")
             ),
-            as_of=bars[-1].as_of,
+            as_of=datetime.fromisoformat(payloads[-1]["as_of"]),
+            gap=live_gap,
         )
 
 
@@ -164,51 +182,63 @@ class GetIndexKline:
     200 + gap，而不是假装能聚合出周线。
     """
 
-    def __init__(self, port: KlinePort, repo_scope: RepoScope | None = None) -> None:
+    def __init__(self, port: KlinePort, repo_scope: RepoScope | None = None, *, history_port: KlineHistoryPort | None = None) -> None:
         self._port = port
         self._repo_scope = repo_scope
+        self._history_port = history_port
 
     async def execute(
-        self, index: str, *, period: str = "1d", count: int = 100, adjust: str = "none"
+        self, index: str, *, period: str = "1d", count: int = 100, adjust: str = "none",
+        full_history: bool = False, now: datetime | None = None,
     ) -> ToolResult:
         defn = index_catalog.get_index(index)
         if defn.series == "overseas_kline":
-            return await self._overseas(defn, period=period, count=count)
+            return await self._overseas(defn, period=period, count=None if full_history else count)
         key = defn.key
         _validate(period, count, adjust)
         try:
-            bars = await self._port.get_index_kline(
-                key, count=count, adjust=adjust, period=period
-            )
+            if full_history:
+                if period != "1d":
+                    raise InvalidArgument("全历史读取仅支持日线")
+                if self._history_port is None:
+                    raise DataUnavailable("本地历史日线未接线")
+                bars = await self._history_port.get_index_kline_all(key, adjust=adjust)
+            else:
+                bars = await self._port.get_index_kline(key, count=count, adjust=adjust, period=period)
         except DataUnavailable as exc:
             return missing(
                 str(exc), evidence=f"指数日线；source={current_source() or 'unknown'}"
             )
         if not bars:
             return missing(f"{key} 无 {period} K 线数据")
-        return ok(
-            {
+        payloads, live_gap = await history_with_current_day(
+            bars, full_history=full_history, moment=to_cn(now or now_cn()), adjust=adjust,
+            load_recent=lambda: self._port.get_index_kline(key, count=2, adjust=adjust, period="1d"),
+        )
+        return ToolResult(
+            fact={
                 "index": key,
                 "name": defn.name,
                 "series": defn.series,
                 "period": period,
-                "count": len(bars),
-                "bars": [bar.to_payload() for bar in bars],
+                "count": len(payloads),
+                "bars": payloads,
             },
-            evidence=f"指数日线（{key}）；source={bars[-1].source}",
-            as_of=bars[-1].as_of,
+            evidence=f"指数日线（{key}）；source={payloads[-1]['source']}",
+            as_of=datetime.fromisoformat(payloads[-1]["as_of"]),
+            gap=live_gap,
         )
 
     async def _overseas(
-        self, defn: index_catalog.IndexDef, *, period: str, count: int
+        self, defn: index_catalog.IndexDef, *, period: str, count: int | None
     ) -> ToolResult:
         if period != "1d":
             return missing(
                 f"{defn.name} 只有日线，不支持 {period}",
                 evidence="overseas_kline（每日 06:00 后增量采集）",
             )
-        if not 1 <= count <= 520:
-            raise InvalidArgument("外盘 count 必须在 1..520")
+        if count is not None and not 1 <= count <= 20000:
+            raise InvalidArgument("外盘 count 必须在 1..20000")
         if self._repo_scope is None:
             return missing(
                 f"外盘仓库未接线，读不到 {defn.name} 日线",
@@ -216,7 +246,7 @@ class GetIndexKline:
             )
         try:
             async with self._repo_scope() as repo:
-                grouped = await repo.overseas_bars([defn.secid], count=count + 1)  # type: ignore[attr-defined]
+                grouped = await repo.overseas_bars([defn.secid], count=None if count is None else count + 1)  # type: ignore[attr-defined]
         except Exception as exc:  # noqa: BLE001 - 缺库/缺表都要转 gap，不能 500
             logger.warning("读取外盘日线失败 secid=%s: %s", defn.secid, exc)
             return missing(
@@ -230,8 +260,8 @@ class GetIndexKline:
                 evidence="overseas_kline",
             )
         # 第一根多取的只用于算涨幅，不对外返回；最多返回 count 根。
-        start = max(1, len(rows) - count)
-        bars = [self._overseas_bar(defn, rows[i], rows[i - 1]) for i in range(start, len(rows))]
+        start = 0 if count is None else max(1, len(rows) - count)
+        bars = [self._overseas_bar(defn, rows[i], rows[i - 1] if i else {}) for i in range(start, len(rows))]
         last_moment = index_catalog.close_moment(defn, rows[-1]["us_date"])
         return ok(
             {
@@ -284,8 +314,8 @@ def _validate(period: str, count: int, adjust: str) -> None:
         raise InvalidArgument(f"period 仅支持 {sorted(_PERIODS)}")
     if adjust not in _ADJUSTS:
         raise InvalidArgument(f"adjust 仅支持 {sorted(_ADJUSTS)}")
-    if not 1 <= count <= 2000:
-        raise InvalidArgument("count 必须在 1..2000")
+    if not 1 <= count <= 20000:
+        raise InvalidArgument("count 必须在 1..20000")
 
 
 def _float_or_none(value: object) -> float | None:

@@ -1438,7 +1438,9 @@ class EastmoneyAdapter:
         fs = "m:90+t:2" if kind == "industry" else "m:90+t:3"
         collected: list[dict] = []
         total: int | None = None
-        for page in range(1, 6):  # 行业 ~86，概念 ~500
+        seen: set[str] = set()
+        # 页数由上游 total 决定，不能把概念板块截在前 5 页。
+        for page in range(1, 101):
             payload = await self._get_json(
                 f"{self._base}/api/qt/clist/get",
                 {
@@ -1462,10 +1464,20 @@ class EastmoneyAdapter:
                 total = _int(data.get("total")) or 0
             if not diff:
                 break
-            collected.extend(diff)
-            if len(collected) >= total or len(diff) < 100:
+            fresh = []
+            for row in diff:
+                code = str(row.get("f12") or "").strip()
+                if code and code not in seen:
+                    seen.add(code)
+                    fresh.append(row)
+            collected.extend(fresh)
+            if total and len(collected) >= total:
+                break
+            if not fresh or (not total and len(diff) < 100):
                 break
             await asyncio.sleep(0.9)
+        if total and len(collected) < total:
+            raise DataUnavailable(f"板块资金流分页不完整（kind={kind}，已取 {len(collected)}/{total}）")
         if not collected:
             raise DataUnavailable(f"板块资金流无数据（kind={kind}）")
         now = now_cn()
@@ -1652,6 +1664,8 @@ class EastmoneyAdapter:
                 resp.raise_for_status()
                 payload = resp.json()
                 await self._save_raw(endpoint, params, payload, resp.status_code)
+                if isinstance(payload, dict) and payload.get("rc") not in (None, 0) and payload.get("data") is None:
+                    raise DataUnavailable(f"东财业务响应拒绝 endpoint={endpoint} rc={payload['rc']}", code="source_rejected")
                 return payload
             except UpstreamBlocked as exc:
                 # 上游闸门主动拦截（熔断冷却 / 限速等待超时）：一个字节都没发，

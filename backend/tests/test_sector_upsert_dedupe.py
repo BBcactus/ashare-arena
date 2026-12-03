@@ -54,6 +54,11 @@ class _RecordingSession:
         # 与真 `AsyncSession.in_transaction()` 一致：是方法，不是布尔属性。
         return True
 
+    async def get(self, model, key):
+        # `snapshot_sector_members` 会读 `sector_meta` 的 kind；假 session 返回 None
+        # 表示没有元数据，走 kind=None 的快照分支。
+        return None
+
     async def execute(self, stmt):
         if stmt.is_delete:
             self.deletes.append(stmt.table.name)
@@ -150,7 +155,8 @@ def test_replace_sector_members_dedupes_normalized_codes() -> None:
         ("BK1", "600000"),
         ("BK1", "000001"),
     ]
-    assert session.deletes == ["sector_member"]
+    # 先删后插成分；随后归档当日快照（`snapshot_sector_members`）。
+    assert session.deletes == ["sector_member", "sector_member_snapshot"]
 
 
 def test_replace_sector_members_never_opens_savepoint_on_shared_session() -> None:
@@ -169,7 +175,8 @@ def test_replace_sector_members_never_opens_savepoint_on_shared_session() -> Non
     )
 
     assert written == 2
-    assert session.deletes == ["sector_member"]
+    # 先删后插成分；随后归档当日快照（`snapshot_sector_members`）。
+    assert session.deletes == ["sector_member", "sector_member_snapshot"]
     assert [row["code"] for row in session.rows_for("sector_member")] == [
         "600000",
         "000002",

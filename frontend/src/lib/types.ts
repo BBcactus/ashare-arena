@@ -91,6 +91,7 @@ export interface KlineBar {
   as_of: string;
   ingested_at: string;
   source: string;
+  is_final?: boolean;
 }
 
 export interface KlineFact {
@@ -422,9 +423,34 @@ export interface PositionItem {
   market_value: string;
   pnl: string;
   quote_as_of: string | null;
+  pnl_pct?: string | null;
+  daily_pnl?: string | null;
+  daily_pnl_pct?: string | null;
+  daily_pnl_date?: string | null;
+  daily_pnl_gap?: string | null;
+  position_pct?: string | null;
+  opened_on?: string | null;
+  opened_at?: string | null;
+  holding_days?: number | null;
+  break_even_pct?: string | null;
+  protected_qty?: number;
+  unprotected_qty?: number;
+  protection?: PositionProtection[];
+}
+
+export interface PositionProtection {
+  trigger_id: number;
+  kind: string;
+  status: string;
+  qty: number;
+  reserved_qty: number;
+  stop_price: string | number | null;
+  take_profit_price: string | number | null;
+  last_block_reason?: string | null;
 }
 
 export interface OrderItem {
+  name?: string | null;
   id: number;
   account_id: AccountId;
   code: string;
@@ -443,6 +469,7 @@ export interface OrderItem {
 }
 
 export interface TradeItem {
+  name?: string | null;
   id: number;
   order_id: number;
   code: string;
@@ -845,7 +872,7 @@ export interface SectorBoardRow {
   kind: string;
   trade_date: string;
   amount?: string | null;
-  share: number;
+  share: number | null;
   crowd?: number | null;
   change_pct?: string | null;
   up_count?: number | null;
@@ -862,6 +889,7 @@ export interface SectorBoardFact {
   trade_date: string | null;
   count: number;
   boards: SectorBoardRow[];
+  coverage?: { total: number; quoted: number; missing: number } | null;
   notes?: string[];
 }
 
@@ -902,7 +930,7 @@ export interface SectorProfileFact {
     board_code: string;
     board_name: string;
     kind: string;
-    trade_date: string;
+    trade_date: string | null;
     amount?: string | null;
     share?: string | null;
     change_pct?: string | null;
@@ -913,6 +941,11 @@ export interface SectorProfileFact {
     zt_count?: number | null;
   };
   history: SectorProfilePoint[];
+  /** 独立的同日成分成交额聚合口径，不与官方历史拼接。 */
+  local_history?: (SectorProfilePoint & {
+    source: string; member_count: number; priced_count: number; universe_complete: boolean;
+  })[];
+  history_source?: "sector_daily" | "local_members_daily";
   share_window: { avg?: number | null; last?: number | null };
   flow: SectorProfilePoint[];
   members: SectorProfileMember[];

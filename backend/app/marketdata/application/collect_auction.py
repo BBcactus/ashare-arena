@@ -6,6 +6,10 @@
 - **幂等**：按 `(code, trade_date)` 落库；同一窗口重复跑只在价格/量额变化时更新。
 - **缺数据写 gap 不崩**：单页失败在适配器里跳过，整轮失败记 gap 等下一轮；
   节假日 / 窗口外直接 skipped，不伪造数据。
+- **窗口关后失败必须可见**：窗口内每 20s 重试，单次失败只让调度器续跑，不刷事件；
+  到了 09:31 仍没有当天数据，才置 `failure`（调度器把 task_run 标 error）并落
+  `market_data_gap`（`data_point="auction"`，触发 `system.data_gap`）。
+  竞价不能事后回填——09:30 后抓到的已是连续竞价价。
 """
 from __future__ import annotations
 
@@ -21,6 +25,7 @@ from app.shared.kernel.time import now_cn, to_beijing_iso, to_cn, trade_date_of
 from app.shared.kernel.trading_rules import ListingPosition, limit_prices, normalize_code
 
 if TYPE_CHECKING:
+    from app.marketdata.domain.gap import GapRecorderPort
     from app.marketdata.domain.models import AuctionTick
     from app.marketdata.domain.ports import (
         AuctionRepositoryPort,
@@ -35,10 +40,19 @@ logger = logging.getLogger(__name__)
 AUCTION_WINDOW_START = time(9, 25)
 AUCTION_WINDOW_END = time(9, 31)
 
+#: 缺口表里的数据点 = `datasource.ENDPOINTS` 的端点 id（不是任务名），
+#: 管理端 `GET /admin/datasources/gaps?data_point=auction` 才能对上。
+AUCTION_DATA_POINT = "auction"
+
 
 @dataclass(frozen=True, slots=True)
 class AuctionCollectResult:
-    """一轮竞价采集的结果（可直接 to_payload 落日志/接口）。"""
+    """一轮竞价采集的结果（可直接 to_payload 落日志/接口）。
+
+    `failure` 只用于**窗口关后仍然没有当天数据**（或数据源未配置）这种确定性失败：
+    调度器看到它就把 task_run 标 error；窗口内的瞬时失败（`fetch_failed` / `empty`）
+    照旧留空，让调度器下一 tick 重试，不提前报警。
+    """
 
     ran: bool
     skipped: str | None
@@ -47,6 +61,7 @@ class AuctionCollectResult:
     written: int
     gaps: tuple[str, ...]
     as_of: datetime
+    failure: str | None = None
 
     def to_payload(self) -> dict:
         return {
@@ -57,6 +72,7 @@ class AuctionCollectResult:
             "written": self.written,
             "gaps": list(self.gaps),
             "as_of": to_beijing_iso(self.as_of),
+            "failure": self.failure,
         }
 
 
@@ -70,11 +86,13 @@ class CollectAuction:
         *,
         calendar: TradingCalendarPort | None = None,
         listing: ListingIndexPort | None = None,
+        gap_recorder: GapRecorderPort | None = None,
     ) -> None:
         self._source = source
         self._repository = repository
         self._calendar = calendar
         self._listing = listing
+        self._gap_recorder = gap_recorder
 
     async def execute(
         self, *, now: datetime | None = None, force: bool = False
@@ -84,13 +102,31 @@ class CollectAuction:
         gaps: list[str] = []
 
         if not force:
-            if not AUCTION_WINDOW_START <= to_cn(as_of).time() < AUCTION_WINDOW_END:
+            moment = to_cn(as_of).time()
+            if moment >= AUCTION_WINDOW_END:
+                # 窗口已关：先排除非交易日，再看当天到底有没有落库。
+                # 有数据（手动补过/上一轮成功但没记 done）就正常跳过；
+                # 没数据就是末次失败，必须让 task_run 和缺口表都看得见。
+                if not await self._is_trading_day(as_of, gaps):
+                    return self._skipped("non_trading_day", as_of, trade_date, gaps)
+                if await self._auction_stored(trade_date):
+                    return self._skipped("outside_auction_window", as_of, trade_date, gaps)
+                return await self._window_missed(as_of, trade_date, gaps)
+            if moment < AUCTION_WINDOW_START:
                 return self._skipped("outside_auction_window", as_of, trade_date, gaps)
             if not await self._is_trading_day(as_of, gaps):
                 return self._skipped("non_trading_day", as_of, trade_date, gaps)
 
         if self._source is None:
-            return self._skipped("source_unavailable", as_of, trade_date, gaps)
+            # 数据源没装/没配：窗口内重试也不会好，按确定性失败处理。
+            await self._record_gap(trade_date, as_of, reason="source_unavailable")
+            return self._skipped(
+                "source_unavailable",
+                as_of,
+                trade_date,
+                gaps,
+                failure="竞价数据源不可用（auction_source 未配置），当日竞价无法采集",
+            )
 
         try:
             rows = await self._source.fetch_auction()
@@ -186,9 +222,69 @@ class CollectAuction:
             gaps.append("auction:calendar_unavailable")
             return True
 
+    async def _window_missed(
+        self, as_of: datetime, trade_date: date, gaps: list[str]
+    ) -> AuctionCollectResult:
+        """窗口关后仍无当天数据：确定性失败（不可回填），落 gap 并交给调度器标 error。
+
+        `error_type` 用 `all_sources_failed`：竞价只有东财一条源，到窗口关都没拿到，
+        等价于全源失败；数据健康看板据此判 fail（`empty` 只会判 warn，不够重）。
+        """
+        gaps.append("auction:window_missed")
+        await self._record_gap(trade_date, as_of, reason="auction_window_missed")
+        failure = (
+            f"竞价窗口 {AUCTION_WINDOW_START:%H:%M}–{AUCTION_WINDOW_END:%H:%M} 已结束，"
+            f"{trade_date} 未采到竞价数据（09:30 后只能抓到连续竞价价，不能回填）"
+        )
+        logger.error("集合竞价当天缺数据：%s", failure)
+        return self._skipped(
+            "window_missed", as_of, trade_date, gaps, failure=failure
+        )
+
+    async def _auction_stored(self, trade_date: date) -> bool:
+        """当天 `auction_daily` 是否已有行（判断窗口关后是真缺还是已经采过）。"""
+        probe = getattr(self._repository, "has_auction", None)
+        if probe is None:
+            # 旧仓储实现没有查询能力：宁可漏报一次，也不要误报「已采到/没采到」
+            logger.warning("竞价仓储不支持 has_auction，跳过窗口关后判定")
+            return True
+        try:
+            return bool(await probe(trade_date=trade_date))
+        except Exception:  # 查询失败不把采集用例打挂
+            logger.warning("查询竞价落库状态失败，按已采到处理", exc_info=True)
+            return True
+
+    async def _record_gap(
+        self, trade_date: date, as_of: datetime, *, reason: str
+    ) -> None:
+        """把当天竞价缺口写进 `market_data_gap`（首次写入时 `SqlGapRecorder` 发事件）。"""
+        if self._gap_recorder is None:
+            return
+        try:
+            await self._gap_recorder.record(
+                trade_date=trade_date,
+                data_point=AUCTION_DATA_POINT,
+                error_type="all_sources_failed",
+                detail={
+                    "reason": reason,
+                    "endpoint_id": AUCTION_DATA_POINT,
+                    "window": f"{AUCTION_WINDOW_START:%H:%M}-{AUCTION_WINDOW_END:%H:%M}",
+                    "served_from": "scheduled_sync",
+                    "note": "竞价窗口过期不可回填：09:30 后抓到的是连续竞价价",
+                },
+                now=as_of,
+            )
+        except Exception:  # 记录器自己吞异常，这里再兜一层
+            logger.warning("记录竞价缺口失败", exc_info=True)
+
     @staticmethod
     def _skipped(
-        reason: str, as_of: datetime, trade_date: date, gaps: list[str]
+        reason: str,
+        as_of: datetime,
+        trade_date: date,
+        gaps: list[str],
+        *,
+        failure: str | None = None,
     ) -> AuctionCollectResult:
         return AuctionCollectResult(
             ran=False,
@@ -198,4 +294,5 @@ class CollectAuction:
             written=0,
             gaps=tuple(gaps),
             as_of=as_of,
+            failure=failure,
         )

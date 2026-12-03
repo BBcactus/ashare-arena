@@ -31,8 +31,9 @@ _BINDING = table(
     column("is_default"),
     column("revoked_at"),
 )
-# 管理端列表要把 `recipient_user_id` 翻成用户名：只读投影，不 import identity 的 ORM
-_USER = table("user_account", column("id"), column("username"))
+# 管理端列表要把 `recipient_user_id` 翻成用户名；运营告警要筛 active 收件人。
+# 只读投影，不 import identity 的 ORM
+_USER = table("user_account", column("id"), column("username"), column("status"))
 
 
 def _notification(row: NotificationRow) -> Notification:
@@ -207,6 +208,12 @@ class SqlNotificationRepository:
             name=row.name or f"agent#{row.id}",
             owner_user_id=row.owner_user_id,
         )
+
+    async def active_user_ids(self) -> list[UUID]:
+        rows = await self.session.execute(
+            select(_USER.c.id).where(_USER.c.status == "active").order_by(_USER.c.id)
+        )
+        return [row[0] for row in rows.all()]
 
     async def agent_id_for_account(self, account_id: UUID) -> UUID | None:
         owner = (

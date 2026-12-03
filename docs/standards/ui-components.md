@@ -2,7 +2,7 @@
 title: 组件与交互规范
 aliases: [UI Components, 组件规范, 交互规范]
 status: stable
-updated: 2026-11-27
+updated: 2026-12-03
 tags: [doc/reference, domain/frontend, doc/standards]
 code_anchor: [frontend/src/components/ui, frontend/src/components/market/data-state.tsx, frontend/src/pages]
 ---
@@ -360,6 +360,7 @@ item 106 把这 5 处上移到 `<Button>`（Slot 透传，渲染不变），之�
 |---|---|
 | 空态 | `EmptyState`，**不渲染 `<thead>` + 空 `<tbody>`** |
 | 加载态 | `TableSkeleton`，**不渲染空表格** |
+| 列对齐 | 表头统一居中，所有数据单元格（代码、名称、文本、数值、两行指标）统一右对齐；共享 Table/CSS 负责默认值 |
 | 数字列 | `text-right tabular-nums`（等宽，小数点对齐） |
 | 涨跌列 | `changeClass(value)`（`frontend/src/lib/format.ts`），红涨绿跌 |
 | 行内操作 | 图标按钮 + `aria-label` + `Tooltip`，最多 **3 个**，多的进 `DropdownMenu` |

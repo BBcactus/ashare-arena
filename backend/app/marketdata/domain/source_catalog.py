@@ -236,6 +236,16 @@ BUILTIN_SOURCES: tuple[SourceSpec, ...] = (
                 probe_tier="critical",
                 probe_method="depth",
             ),
+            # 只覆盖 `INDEX_SYMBOLS` 的 6 个指数（上证/深成/创业板/科创50/北证50/
+            # 沪深300），其余 secid 由 adapter 抛 SourceNotApplicable（路由跳过、
+            # 不冷却）。不支持成交额/昨收，故是 partial 而非 exact。
+            SourceCapabilitySpec(
+                DataCapability.INDEX_QUOTE,
+                ("get_index_quotes", "fetch_index_quotes"),
+                equivalence="partial",
+                limitations=("仅 6 个指数",),
+                probe_method="index_quotes",
+            ),
             SourceCapabilitySpec(
                 DataCapability.KLINE_STOCK,
                 ("get_kline_daily",),
@@ -255,6 +265,19 @@ BUILTIN_SOURCES: tuple[SourceSpec, ...] = (
                 limitations=("北证50只回1根",),
                 min_rows=100,
                 probe_method="index_kline",
+            ),
+            # 个股区间日线（P5.4）：主列口径不复权原价；上游不给成交额，
+            # `amount` 只能是 NULL（D5：缺失不派生）。单页约 640 根，adapter 自动翻页。
+            SourceCapabilitySpec(
+                DataCapability.DAILY_KLINE,
+                ("get_daily_kline",),
+                equivalence="partial",
+                limitations=(
+                    "无成交额（amount 恒为 NULL）",
+                    "单页上限约 640 根（adapter 向前翻页）",
+                    "不复权原价，无复权派生列",
+                ),
+                probe_method="kline",
             ),
             # 只等价美/港 5 个指数（道指/纳指100/标普500/恒生/国企）；
             # 日经/韩国/德国/英国腾讯不提供，adapter 直接 SourceNotApplicable 回落东财。

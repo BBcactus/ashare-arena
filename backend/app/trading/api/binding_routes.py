@@ -190,6 +190,10 @@ def _account_payload(
         payload["market_value"] = float(market_value)
         payload["equity"] = float(equity)
         payload["total_pnl"] = float((equity - account.initial_capital).quantize(_CENT))
+        payload["today_pnl"] = (
+            float((equity - account.day_start_equity).quantize(_CENT))
+            if account.day_start_equity is not None else None
+        )
     return payload
 
 
@@ -309,6 +313,7 @@ async def my_accounts(
     async with container.repo_scope() as repo:
         principals = await _my_principals(repo.session, user)
         items = []
+        valuations = []
         for principal_id in sorted(principals):
             for account in await repo.list_accounts_by_principal(
                 principal_id, include_archived=include_archived
@@ -330,6 +335,20 @@ async def my_accounts(
                         **fields,
                     }
                 )
+                positions = await repo.list_positions(account.id)
+                valuations.append((account, positions, items[-1]))
+        quotes, _ = await _quote_map(
+            container.market, sorted({p.code for _, positions, _ in valuations for p in positions})
+        )
+        for account, positions, payload in valuations:
+            market_value = sum(
+                (p.qty_total * (quotes[p.code].price if p.code in quotes else p.last_price)
+                 for p in positions), Decimal(0)
+            ).quantize(_CENT)
+            values = _account_payload(account, market_value=market_value)
+            for key in ("market_value", "equity", "total_pnl", "today_pnl"):
+                payload[key] = values[key]
+            payload["position_count"] = len(positions)
     # 在用账户排前面，归档的沉底
     items.sort(key=lambda item: (bool(item["archived"]), item["account_id"]))
     return api_ok({"items": items, "count": len(items)})

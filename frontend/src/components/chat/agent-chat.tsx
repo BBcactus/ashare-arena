@@ -1,5 +1,11 @@
 import type { AgentId, UserId } from "@/lib/identity-ids";
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+} from "react";
 import { Bot, Loader2, RotateCcw } from "lucide-react";
 
 import {
@@ -18,6 +24,7 @@ import {
 import { canRecallMessage } from "@/lib/chat-recall";
 import { placeFailedTurn } from "@/lib/chat-failed-turn";
 import { shouldLoadOlder } from "@/lib/chat-history";
+import { streamTail } from "@/lib/chat-stream-handover";
 
 export interface AgentChatProps {
   items: ChatMessage[];
@@ -69,24 +76,37 @@ export function AgentChat({
   const bottomRef = useRef<HTMLDivElement>(null);
   const scrollerRef = useRef<HTMLElement | null>(null);
   // 向上翻页前的位置锚点：加载完后用 scrollHeight 差值把视口钉在原地
-  const anchorRef = useRef<{ firstId: number | null; height: number; top: number } | null>(
-    null
-  );
+  const anchorRef = useRef<{
+    firstId: number | null;
+    height: number;
+    top: number;
+  } | null>(null);
 
   // 本轮 agent 气泡落库后就不再用流式内容（避免重复显示）
   const lastAgent = [...items].reverse().find((item) => item.role === "agent");
   const materialized =
     activeBatchId !== null && lastAgent?.batch_id === activeBatchId;
+  // 流式气泡交棒给落库气泡的时机：**看数据不看状态**（`lib/chat-stream-handover.ts`）。
+  // 旧写法在 `done` 那一刻就把气泡摘掉，而正文只存在于 `stream.text`（服务端多数轮次
+  // 没有 delta），落库消息又要等 `/chat/messages` 下一跳——中间那段正文会整块消失。
+  const tail = streamTail({
+    activeBatchId,
+    streamBatchId: stream.batchId,
+    streamStatus: stream.status,
+    hasContent:
+      stream.text.trim().length > 0 ||
+      stream.thinking.trim().length > 0 ||
+      stream.thinkingRedacted ||
+      stream.tools.length > 0 ||
+      stream.blocks.length > 0 ||
+      stream.unknown.length > 0,
+    items,
+  });
   // 换 batch 的那一帧 effect 还没重跑，stream 里还是上一轮的终态——按 batchId 认领，
   // 否则刚发出新消息会先闪一下旧错误
   const activeStream =
-    activeBatchId !== null && stream.batchId === activeBatchId ? stream : null;
-  const streamLive =
-    activeStream?.status === "streaming" || activeStream?.status === "cancelling";
-  const showStream =
-    activeBatchId !== null &&
-    !materialized &&
-    (streamLive || (stream.status === "done" && stream.partial));
+    tail.batchId !== null && tail.batchId === stream.batchId ? stream : null;
+  const showStream = tail.visible && activeStream !== null;
   // 轮次已经结束（error）：流式气泡让位，折叠成一行历史 + 可展开的原始错误。
   // 位置按 batch_id 认领（挂在失败那一轮最后一条消息之后 = agent 气泡位），
   // 不再钉在列表末尾——否则失败后发新消息，它会掉到新消息下面。
@@ -108,13 +128,19 @@ export function AgentChat({
     if (!onLoadOlder || !hasOlder || loadingOlder) return;
     const scroller = scrollerRef.current;
     if (!scroller) return;
-    anchorRef.current = { firstId, height: scroller.scrollHeight, top: scroller.scrollTop };
+    anchorRef.current = {
+      firstId,
+      height: scroller.scrollHeight,
+      top: scroller.scrollTop,
+    };
     onLoadOlder();
   }, [firstId, hasOlder, loadingOlder, onLoadOlder]);
 
   // 滚动的是外层 TabsContent（列表自己不再开第二个滚动容器，否则滚不到底）
   useLayoutEffect(() => {
-    const scroller = bottomRef.current?.closest<HTMLElement>("[data-chat-scroller]");
+    const scroller = bottomRef.current?.closest<HTMLElement>(
+      "[data-chat-scroller]",
+    );
     if (scroller) scroller.scrollTop = scroller.scrollHeight;
   }, [tailKey]);
 
@@ -136,7 +162,9 @@ export function AgentChat({
   // 顶部附近触发加载；滚到底部/中间不触发。失败后不再自动重试（否则每次
   // 失败都会因为 loadingOlder 翻转再触发一次），只留顶部的手动重试。
   useEffect(() => {
-    const scroller = bottomRef.current?.closest<HTMLElement>("[data-chat-scroller]");
+    const scroller = bottomRef.current?.closest<HTMLElement>(
+      "[data-chat-scroller]",
+    );
     if (!scroller) return;
     scrollerRef.current = scroller;
     const handleScroll = () => {
@@ -172,7 +200,7 @@ export function AgentChat({
   }
 
   return (
-    <div className="flex flex-col gap-4 p-4">
+    <div className="flex min-w-0 max-w-full flex-col gap-4 p-4">
       <div className="flex min-h-6 items-center justify-center text-[11px] text-muted-foreground">
         {loadingOlder ? (
           <span className="flex items-center gap-1.5">
@@ -232,7 +260,7 @@ export function AgentChat({
                     createdAt: message.created_at,
                     recalled,
                   },
-                  { userId, ownAgentIds }
+                  { userId, ownAgentIds },
                 )
               }
               recalling={recallingId === message.id}

@@ -43,8 +43,9 @@ from app.marketdata.application.sync_securities import SyncSecurities
 from app.marketdata.domain import index_catalog
 from app.marketdata.domain.source_health import current_source
 from app.marketdata.infrastructure.container import MarketDataContainer
-from app.marketdata.infrastructure.provenance import SourceTaggedPort
+from app.marketdata.infrastructure.provenance import HealthTaggedPort, SourceTaggedPort
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
+from app.shared.kernel.data_capability import DataCapability
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import now_cn
 from app.shared.kernel.trading_rules import is_stock_code
@@ -147,6 +148,24 @@ async def _universe(
     )
 
 
+def _batch_port(container: MarketDataContainer, attr: str) -> Any:
+    """批量任务的源端口（P5.5）：routed 交给路由器，legacy 补一层记源代理。
+
+    `container.source_*` 是「只连上游、不读本库」的端口（见模块头铁律）。
+    routed 模式下端口自己会 `note_source` + 回写健康；legacy 模式的
+    `source_snapshot_port` / `source_minute_port` / `source_overseas_port` 是裸主源，
+    交给写用例前套一层 `SourceTaggedPort`，保持 P3 provenance 不退化。
+    不改 container 的公开端口身份（`test_container_exposes_unwrapped_source_ports`
+    钉着「legacy 的 source_snapshot_port 就是 primary」）。
+    """
+    port = getattr(container, attr, None)
+    if port is None:
+        return None
+    if getattr(container, "routed", False):
+        return port
+    return SourceTaggedPort(getattr(container, "primary_name", "eastmoney"), port)
+
+
 async def run_sync(
     container: MarketDataContainer,
     what: list[str],
@@ -180,14 +199,32 @@ async def run_sync(
     """
     moment = now or now_cn()
     results: dict[str, dict] = {}
-    # P3 provenance：同步链路里 pools/lhb/资金流等仍直连东财（routed 只覆盖
-    # quote/kline/sector_flow），给直连端口套一层「成功即记源」代理。
+    # P5.5：批量路径按能力换端口。
+    # - 有等价源的（pools/sprint/sector/sector-flow/members/minute/overseas）走
+    #   `container.source_*`：routed 模式由 SourceRouter 选源并回写健康；legacy
+    #   仍是主源直连，行为与之前一致。
+    # - 无等价源的（lhb/margin/flows/themes/float-shares）保留直连东财，但套一层
+    #   `HealthTaggedPort` 把成功/失败喂给健康存储。**只标内存脏**，由调度器每
+    #   `SOURCE_HEALTH_FLUSH_SECONDS`（15s）批量落库——逐请求写表会把 3 秒轮询
+    #   放大成写热点（设计稿 §7 风险 5）。
+    health = getattr(container, "health_store", None)
     direct_primary = getattr(container, "eastmoney", None)
-    eastmoney: Any = (
-        SourceTaggedPort("eastmoney", direct_primary)
-        if direct_primary is not None
-        else None
-    )
+
+    def direct(capability: DataCapability) -> Any:
+        if direct_primary is None:
+            return None
+        if health is not None:
+            return HealthTaggedPort("eastmoney", direct_primary, capability, health)
+        return SourceTaggedPort("eastmoney", direct_primary)
+
+    flows_port = direct(DataCapability.STOCK_FLOW)
+    themes_port = direct(DataCapability.SECTOR_MEMBERS)
+    lhb_port = direct(DataCapability.LHB)
+    margin_port = direct(DataCapability.MARGIN)
+    securities_port = direct(DataCapability.SECURITY_MASTER)
+    snapshot_port = _batch_port(container, "source_snapshot_port")
+    minute_port = _batch_port(container, "source_minute_port")
+    overseas_port = _batch_port(container, "source_overseas_port")
     ths: Any = (
         SourceTaggedPort("ths", container.ths)
         if getattr(container, "ths", None) is not None
@@ -219,33 +256,26 @@ async def run_sync(
                     )
             tasks.append((
                 "flows",
-                await SyncStockFlows(eastmoney, repo).execute(
+                await SyncStockFlows(flows_port, repo).execute(
                     flow_universe, trade_date=trade_date
                 ),
             ))
         if "themes" in what:
-            tasks.append(("themes", await SyncStockThemes(eastmoney, repo).execute(universe, trade_date=trade_date)))
+            tasks.append(("themes", await SyncStockThemes(themes_port, repo).execute(universe, trade_date=trade_date)))
         if "minute" in what:
-            tasks.append(("minute", await SyncMinuteBars(eastmoney, repo).execute(universe, trade_date=trade_date)))
+            tasks.append(("minute", await SyncMinuteBars(minute_port, repo).execute(universe, trade_date=trade_date)))
         if "seal" in what:
-            # routed 端口自己会记源；legacy 的 source_snapshot_port 是主源直连，
-            # 只在交给写用例时套一层记源代理，避免改 container 的公开端口身份。
-            seal_port: Any = container.source_snapshot_port
-            if not getattr(container, "routed", False):
-                seal_port = SourceTaggedPort(
-                    getattr(container, "primary_name", "eastmoney"), seal_port
-                )
             tasks.append((
                 "seal",
-                await SyncSealSnapshot(seal_port, repo).execute(
+                await SyncSealSnapshot(snapshot_port, repo).execute(
                     slot=seal_slot, trade_date=trade_date, now=moment
                 ),
             ))
         if "pools" in what:
-            tasks.append(("pools", await SyncPools(eastmoney, repo).execute(trade_date=trade_date)))
+            tasks.append(("pools", await SyncPools(snapshot_port, repo).execute(trade_date=trade_date)))
         if "sprint" in what:
             tasks.append(
-                ("sprint", await SyncSprintPool(eastmoney, repo).execute(trade_date=trade_date))
+                ("sprint", await SyncSprintPool(snapshot_port, repo).execute(trade_date=trade_date))
             )
         if "reasons" in what:
             day = trade_date or moment.date()
@@ -253,35 +283,35 @@ async def run_sync(
         if "lhb" in what:
             tasks.append((
                 "lhb",
-                await SyncLhb(eastmoney, repo).execute(
+                await SyncLhb(lhb_port, repo).execute(
                     trade_date=trade_date, skip_if_landed="lhb" in skip_if_landed
                 ),
             ))
         if "sector" in what:
-            tasks.append(("sector", await SyncSectorDaily(eastmoney, repo).execute(trade_date=trade_date)))
+            tasks.append(("sector", await SyncSectorDaily(snapshot_port, repo).execute(trade_date=trade_date)))
         if "sector-flow" in what:
             tasks.append((
                 "sector-flow",
-                await SyncSectorFlowHistory(eastmoney, repo).execute(
+                await SyncSectorFlowHistory(snapshot_port, repo).execute(
                     board_codes=boards, trade_date=trade_date
                 ),
             ))
         if "members" in what:
             tasks.append((
                 "members",
-                await SyncSectorMembers(eastmoney, repo).execute(board_codes=boards),
+                await SyncSectorMembers(snapshot_port, repo).execute(board_codes=boards),
             ))
         if "overseas" in what:
             # 外盘 9 条指数：近 520 根日线 upsert，重跑只更新（幂等由 (secid, us_date) 主键保证）
             tasks.append(
-                ("overseas", await SyncOverseasKline(eastmoney, repo).execute())
+                ("overseas", await SyncOverseasKline(overseas_port, repo).execute())
             )
         if "margin" in what:
             tasks.append(
                 (
                     "margin",
                     await SyncMarginTrade(
-                        eastmoney, repo, container.calendar
+                        margin_port, repo, container.calendar
                     ).execute(trade_date=trade_date, days=margin_days),
                 )
             )
@@ -293,7 +323,7 @@ async def run_sync(
                     # 任务名沿用 `float-shares`：调度/数据健康/手动触发都按它取结果，
                     # 换名会让今晚的头一次健康检查误报「今天没跑」。`securities` 只是 CLI 别名。
                     "float-shares",
-                    await SyncSecurities(eastmoney, repo).execute(
+                    await SyncSecurities(securities_port, repo).execute(
                         trade_date=trade_date
                     ),
                 )
@@ -313,14 +343,17 @@ async def run_sync(
             )
             payload = collected.to_payload()
             if collected.gaps and not collected.inserted:
+                # payload 里已有 "as_of"（ISO 字符串），不能再显式传 as_of，
+                # 否则 TypeError: got multiple values for keyword argument 'as_of'。
+                # 用 collected.as_of（datetime）覆盖，语义与 ok 分支一致。
+                gap_extra = {**payload, "as_of": collected.as_of}
                 tasks.append(
                     (
                         "kline",
                         missing(
                             "；".join(collected.gaps[:3]),
                             evidence=f"kline/get klt=101 fqt=0；source={current_source() or 'unknown'}",
-                            as_of=collected.as_of,
-                            **payload,
+                            **gap_extra,
                         ),
                     )
                 )
@@ -335,6 +368,17 @@ async def run_sync(
                         ),
                     )
                 )
+        if {"members", "kline"} & set(what):
+            from app.marketdata.application.sector_history import RebuildLocalSectorHistory
+
+            # 收盘后补当天；盘中仅重算已收盘日期，避免把半截日线当成日终水位。
+            local = await RebuildLocalSectorHistory(repo).recent(now=moment)
+            results["sector-local-history"] = ToolResult(
+                fact=local,
+                gap="；".join(local["gaps"]) or None,
+                evidence="sector_member_snapshot + kline_daily（同日成分聚合）",
+                as_of=moment,
+            ).to_dict()
         await _record_gaps(container, tasks, trade_date or moment.date(), moment)
         for name, result in tasks:
             results[name] = result.to_dict()

@@ -8,8 +8,16 @@
 - **历史缺口逐只补**：只对「最新日线落在 [beg, end) 之间」的票逐只拉；更早的（停牌 /
   退市 / 上游缺失）不无限重试，按 `stale_kline` 写进 gap，不伪造 0 值；非快照路径只排队
   `latest < end` 的 backlog，刷新已齐票要显式传 `refresh_current=True`（默认关）；
-- **只补缺**：默认 `ON CONFLICT (code, trade_date) DO NOTHING`；仅当日快照允许修复
-  已知的 0 值占位行（`repair_zero=True`）；
+- **只补缺**：默认 `ON CONFLICT (code, trade_date) DO UPDATE SET amount=excluded.amount
+  WHERE kline_daily.amount IS NULL`（P5.4）——混源时腾讯行的 `amount` 恒为 NULL，
+  东财恢复后再回补同一段只补成交额，不覆盖 OHLC 等已有列；仅当日快照允许修复
+  已知的 0 值占位行（`repair_zero=True`）；腾讯行 `amount IS NULL` 是正常形态，
+  不算坏占位（P5.1）。**存量 amount 空洞也走同一条默认 upsert**：当日快照里
+  「行正常、只缺 amount」的票单独成批（`_amount_gap`），只补 amount；历史存量
+  用 `scripts/backfill_kline_amount.py` 显式回补，触发条件与幂等见
+  `docs/data-model.md`；
+- **provenance 按行**：写入缓冲按 `source` 分组，一批只含同一个源的行。逐只回补在
+  路由切换后会跨源，不能再用「最后一颗票的源」标整批（P5.1）；
 - **不写未收盘的当日 K 线**：盘中断点续跑时当根 bar 只是半截，写进去就永久错了；
   批量快照同样只在「目标日=今天 且 已过收盘」时启用；
 - **可续跑**：进度就是 `kline_daily` 里已落库的行——中断后重跑，`latest_dates` 已到 end 的
@@ -17,7 +25,7 @@
 - **分批提交**：每批落库后按 `commit_every`（默认 1 = 每批）提交，不在一个事务里跑完全场。
   全量回补动辄几十分钟，只在收尾 commit 会让中途被杀前的几百万行全丢，还会长期挂
   `idle in transaction`。中途提交不改变本轮逻辑（`latest` 是循环前的快照，
-  `upsert_kline_daily` 是 `ON CONFLICT DO NOTHING` 幂等），只让重跑更便宜。
+  `upsert_kline_daily` 是幂等的「补 amount 空洞 / 不覆盖其它列」），只让重跑更便宜。
 - **限速**：逐只回补仍按 `throttle` 串行；批量快照只在收盘后跑，不占盘中带宽。
 - **单位守卫**（item 181）：`volume` 与 `amount/close` 量级差 20 倍以上（典型是上游按「手」
   给、我们按「股」存）的 bar **不写**，按 `volume_unit_suspect` 写进 gap；不猜、不自动 ×100，
@@ -32,6 +40,7 @@ from collections.abc import Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from app.marketdata.domain.source_health import current_source
@@ -50,6 +59,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 RepoScope = Callable[[], AbstractAsyncContextManager[object]]
+
+#: `SyncRepository.kline_presence_on` 的返回值：volume / amount / close / source
+PresenceRow = tuple[int, Decimal | None, Decimal, str | None]
 
 #: 每攒够这么多行落一次库，中断时已落库的部分不会丢
 BATCH_ROWS = 2000
@@ -98,12 +110,45 @@ class DailyKlineCollectResult:
         }
 
 
-def _zero_placeholder(state: tuple[int, object, object] | None) -> bool:
-    """库里这一行是不是「缺数据当 0」的坏占位（没有行也算要补）。"""
+def _zero_placeholder(
+    state: PresenceRow | None,
+) -> bool:
+    """库里这一行是不是「缺数据当 0」的坏占位（没有行也算要补）。
+
+    `amount IS NULL` 不能一概算坏行：腾讯个股日线本来就不返回成交额（P5 设计稿
+    §6 / D5），它的 `NULL` 是正常形态；只有东财（含未标源的历史行）缺 amount
+    才说明「本应有却没有」，属于要修的坏占位。
+    """
     if state is None:
         return True
-    volume, amount, close = state
-    return volume == 0 or amount is None or amount == 0 or close == 0
+    volume, amount, close, source = state
+    if volume == 0 or close == 0:
+        return True
+    if amount is None:
+        return source != "tencent"
+    return amount == 0
+
+
+def _amount_gap(
+    state: PresenceRow | None,
+    bar: DailyBar,
+) -> bool:
+    """存量行只缺成交额：行本身 OHLC 正常，只是当时那个源没给 amount。
+
+    与 `_zero_placeholder` 的分工：坏占位（没有行 / volume=0 / close=0 / 东财缺
+    amount）走整行修复；这里只处理「行是正常的、amount 是 NULL」的混源存量，
+    典型是混源回补时先写进来的腾讯行（腾讯日线本来就不返回成交额）。快照条目
+    必须带得到 `amount`，否则没有可补的值。
+    """
+    if state is None or bar.amount is None:
+        return False
+    volume, amount, close, _source = state
+    return (
+        amount is None
+        and volume > 0
+        and close > 0
+        and not _zero_placeholder(state)
+    )
 
 
 class CollectDailyKline:
@@ -129,7 +174,8 @@ class CollectDailyKline:
         # 中途挂掉/被杀就前功尽弃（实测 38 分钟、415 万行全丢，库内一直是 0 行），
         # 而且 `idle in transaction` 会挂很久，autovacuum 收不回死元组、结束时一次性
         # 刷巨量 WAL。中途提交只影响「重跑」不影响本轮逻辑：`latest` 是循环前一次
-        # 读的快照，`upsert_kline_daily` 是 ON CONFLICT DO NOTHING，重复提交安全。
+        # 读的快照，`upsert_kline_daily` 幂等（只补 amount 空洞、不覆盖其它列），
+        # 重复提交安全。
         self._commit_every = max(1, commit_every)
         self._snapshot = snapshot
         self._calendar = calendar
@@ -209,35 +255,61 @@ class CollectDailyKline:
                         presence = await repo.kline_presence_on(end)  # type: ignore[attr-defined]
                         # 传了 codes 就只写这个范围（脚本/修复用的定向回补不该顺手写全市场）
                         scope = set(universe) if codes is not None else None
-                        candidates = [
+                        in_scope = [
                             bar
                             for bar in snapshot.bars
-                            if (scope is None or bar.code in scope)
-                            and _zero_placeholder(presence.get(bar.code))
+                            if scope is None or bar.code in scope
+                        ]
+                        # ① 坏占位（没有行 / 0 值）：整行修复；
+                        # ② 存量混源行只缺 amount（OHLC 正常，腾讯行 amount 恒 NULL）：
+                        #    走默认 upsert 只补 amount，不碰 OHLC/volume/source。
+                        repair = [
+                            bar
+                            for bar in in_scope
+                            if _zero_placeholder(presence.get(bar.code))
+                        ]
+                        fill_amount = [
+                            bar
+                            for bar in in_scope
+                            if _amount_gap(presence.get(bar.code), bar)
                         ]
                         # 单位守卫：量级不对的 bar 不写（写进去就是 100 倍的错），改报 gap
-                        need = [
-                            bar
-                            for bar in candidates
-                            if not is_volume_unit_suspect(bar.volume, bar.close, bar.amount)
-                        ]
                         suspect.extend(
                             bar
-                            for bar in candidates
+                            for bar in (*repair, *fill_amount)
                             if is_volume_unit_suspect(bar.volume, bar.close, bar.amount)
                         )
-                        if need:
-                            snapshot_written = await repo.upsert_kline_daily(  # type: ignore[attr-defined]
-                                need,
+                        repair = [
+                            bar
+                            for bar in repair
+                            if not is_volume_unit_suspect(bar.volume, bar.close, bar.amount)
+                        ]
+                        fill_amount = [
+                            bar
+                            for bar in fill_amount
+                            if not is_volume_unit_suspect(bar.volume, bar.close, bar.amount)
+                        ]
+                        if repair:
+                            snapshot_written += await repo.upsert_kline_daily(  # type: ignore[attr-defined]
+                                repair,
                                 ingested_at=as_of,
                                 repair_zero=True,
                                 source=current_source(),
                             )
+                        if fill_amount:
+                            snapshot_written += await repo.upsert_kline_daily(  # type: ignore[attr-defined]
+                                fill_amount,
+                                ingested_at=as_of,
+                                source=current_source(),
+                            )
                         logger.info(
-                            "日线快照 %s：上游 %d 行，库内需补 %d 行，写入/修复 %d 行",
+                            "日线快照 %s：上游 %d 行，库内需补 %d 行"
+                            "（坏占位 %d / 只缺成交额 %d），写入 %d 行",
                             end,
                             snapshot_fetched,
-                            len(need),
+                            len(repair) + len(fill_amount),
+                            len(repair),
+                            len(fill_amount),
                             snapshot_written,
                         )
                     else:
@@ -325,13 +397,29 @@ class CollectDailyKline:
             inserted = snapshot_written
             skipped = 0
             stopped: str | None = None
-            buffer = []
-            #: 当前 buffer 里 bar 实际来自哪个源（逐只回补期间可能切源）
-            buffer_source: str | None = None
+            #: 按来源分组的待写缓冲。逐只回补时可能切成不同源（P5 混源），
+            #: 一批只能有一个 `source`，所以绝不能把不同源的行混在同一批里：
+            #: 旧实现用「最后一颗票的源」标整批，混源后前面的行会 provenance 错标。
+            buffers: dict[str | None, list[DailyBar]] = {}
             #: 已落库的批次数 / 已随 commit 落盘的批次数（快照那一次不算：它和后续批次
             #: 共用一个 session，随下一批 commit 一起提交）
             batches = 0
             committed = 0
+
+            async def flush(source: str | None) -> int:
+                """把某个源的缓冲落成一批，并按 `commit_every` 决定是否提交。"""
+                nonlocal batches, committed
+                rows = buffers.pop(source, None)
+                if not rows:
+                    return 0
+                written = await repo.upsert_kline_daily(  # type: ignore[attr-defined]
+                    rows, ingested_at=as_of, source=source
+                )
+                batches += 1
+                if batches - committed >= self._commit_every:
+                    await repo.commit()  # type: ignore[attr-defined]
+                    committed = batches
+                return written
             for index, code in enumerate(ordered, start=1):
                 if budget_seconds is not None and self._clock() - started >= budget_seconds:
                     stopped = "budget"
@@ -366,19 +454,14 @@ class CollectDailyKline:
                         # 单位明显不对（按手入库那类）：不写、不猜，报 gap 等人收
                         suspect.append(bar)
                         continue
-                    buffer.append(bar)
-                    buffer_source = bar_source
+                    buffers.setdefault(bar_source, []).append(bar)
 
                 fetched += len(bars)
-                if len(buffer) >= self._batch_rows:
-                    inserted += await repo.upsert_kline_daily(  # type: ignore[attr-defined]
-                        buffer, ingested_at=as_of, source=buffer_source
-                    )
-                    buffer = []
-                    batches += 1
-                    if batches - committed >= self._commit_every:
-                        await repo.commit()  # type: ignore[attr-defined]
-                        committed = batches
+                # 只按当前源那一组判断阈值：切源时各组的行不会互相掺和，
+                # 真正写入时 `source` 与行内每一根 bar 的实际来源一一对应。
+                group = buffers.get(bar_source)
+                if group is not None and len(group) >= self._batch_rows:
+                    inserted += await flush(bar_source)
                 if index % LOG_EVERY == 0:
                     logger.info(
                         "日线回补进度 %d/%d，已取 %d 行，新增 %d 行",
@@ -390,11 +473,8 @@ class CollectDailyKline:
                 if sleep_seconds and index < len(ordered):
                     await asyncio.sleep(sleep_seconds)
 
-            if buffer:
-                inserted += await repo.upsert_kline_daily(  # type: ignore[attr-defined]
-                    buffer, ingested_at=as_of, source=buffer_source
-                )
-                batches += 1
+            for source in list(buffers):
+                inserted += await flush(source)
             if batches > committed:
                 # 收尾的零头批也要落盘：否则「预算用尽 / 进程被杀」时最后一批白拿
                 await repo.commit()  # type: ignore[attr-defined]

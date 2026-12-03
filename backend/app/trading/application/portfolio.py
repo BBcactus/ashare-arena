@@ -18,8 +18,11 @@ from app.trading.application.orders import (
     default_account_for_agent,
     resolve_account,
 )
+from app.trading.application.protection import trigger_payload
 from app.trading.domain.models import Account, Order, Position, QuoteView
 from app.trading.domain.ports import MarketReadPort, TradingRepository
+from app.trading.domain.position_metrics import position_metrics
+from app.trading.domain.trigger import OrderTrigger, TriggerStatus
 
 
 async def _quote_map(
@@ -28,7 +31,8 @@ async def _quote_map(
     if not codes:
         return {}, []
     try:
-        return await market.quotes(codes), []
+        quotes = await market.quotes(codes)
+        return quotes, [code for code in codes if code not in quotes]
     except DataUnavailable:
         quotes: dict[str, QuoteView] = {}
         for code in codes:
@@ -43,12 +47,19 @@ async def _positions_with_price(
     repo: TradingRepository,
     market: MarketReadPort,
     account: Account,
+    *,
+    details: bool = False,
 ) -> tuple[list[dict], list[str], Decimal]:
     positions = await repo.list_positions(account.id)
     quotes, missing = await _quote_map(market, [p.code for p in positions])
     rows: list[dict] = []
     market_value = Decimal("0.00")
     gaps: list[str] = [f"{code}:quote.missing" for code in missing]
+    history = await repo.list_position_trades(account.id, [p.code for p in positions]) if details and positions else []
+    trades_by_code: dict[str, list] = {}
+    for trade in history:
+        trades_by_code.setdefault(trade.code, []).append(trade)
+    today = now_cn().date()
     for position in positions:
         quote = quotes.get(position.code)
         view: Position = (
@@ -58,7 +69,14 @@ async def _positions_with_price(
         row = view.to_payload()
         row["name"] = quote.name if quote else None
         row["quote_as_of"] = quote.as_of if quote else None
+        if details:
+            row.update(position_metrics(view, quote, trades_by_code.get(position.code, []), today=today))
         rows.append(row)
+    if details:
+        complete_prices = all(quotes.get(position.code) is not None for position in positions)
+        equity = account.cash + market_value
+        for row in rows:
+            row["position_pct"] = Decimal(row["market_value"]) / equity if complete_prices and equity > 0 else None
     return rows, gaps, Decimal(market_value).quantize(Decimal("0.01"))
 
 
@@ -101,6 +119,13 @@ async def effective_playbook_fields(
     }
 
 
+def _account_key(account: Account) -> UUID:
+    """已落库账户的主键；未落库（内存构造）按「账户不存在」处理，避免把 None 传进仓储。"""
+    if account.id is None:
+        raise NotFound("账户不存在", code="account.not_found")
+    return account.id
+
+
 def _account_echo(account: Account) -> dict:
     """账户维度的最小回显：账户 id / 名称 / 来源（personal|contest）/ 比赛 id / 交易规则。"""
     return {
@@ -114,6 +139,36 @@ def _account_echo(account: Account) -> dict:
 
 def _order_payload(order: Order) -> dict:
     return order.to_payload()
+
+
+#: 还占着持仓的保护状态（pending_fill 只是「等父单成交」，不算已保护）。
+_PROTECTED_STATUSES = (
+    TriggerStatus.ARMED,
+    TriggerStatus.PAUSED,
+    TriggerStatus.FIRING,
+    TriggerStatus.CHILD_LIVE,
+)
+
+
+def _protection_by_code(
+    triggers: list[OrderTrigger],
+) -> dict[str, tuple[int, list[dict]]]:
+    """按代码归并保护单：`protected_qty` 按组去重（OCO 两腿共享预留，不能相加）。"""
+    grouped: dict[object, list[OrderTrigger]] = {}
+    for trigger in triggers:
+        key = trigger.oco_group if trigger.oco_group is not None else f"single:{trigger.id}"
+        grouped.setdefault(key, []).append(trigger)
+    by_code: dict[str, tuple[int, list[dict]]] = {}
+    for legs in grouped.values():
+        code = legs[0].code
+        reserved = max((t.reserved_qty for t in legs), default=0)
+        accumulated, payloads = by_code.setdefault(code, (0, []))
+        protected = reserved if any(t.status in _PROTECTED_STATUSES for t in legs) else 0
+        by_code[code] = (
+            accumulated + protected,
+            [*payloads, *(trigger_payload(t) for t in legs)],
+        )
+    return by_code
 
 
 async def list_accounts(
@@ -211,12 +266,85 @@ async def list_positions(
     account = await resolve_account(
         repo, settings, principal_id, agent_id=agent_id, account_id=account_id
     )
-    rows, gaps, _ = await _positions_with_price(repo, market, account)
+    rows, gaps, _ = await _positions_with_price(repo, market, account, details=True)
+    triggers = await repo.list_triggers_by_account(
+        _account_key(account),
+        statuses=[
+            TriggerStatus.PENDING_FILL,
+            TriggerStatus.ARMED,
+            TriggerStatus.PAUSED,
+            TriggerStatus.FIRING,
+            TriggerStatus.CHILD_LIVE,
+        ],
+        limit=200,
+    )
+    protection = _protection_by_code(triggers)
+    for row in rows:
+        protected, payloads = protection.get(str(row.get("code")), (0, []))
+        total = int(row.get("qty_total") or 0)
+        row["protected_qty"] = protected
+        row["unprotected_qty"] = max(0, total - protected)
+        row["protection"] = payloads
     return ok(
         {**_account_echo(account), "items": rows, "count": len(rows)},
         evidence=f"共 {len(rows)} 只持仓",
         gaps=gaps,
         as_of=now_cn(),
+    )
+
+
+async def list_triggers(
+    repo: TradingRepository,
+    settings: Settings,
+    *,
+    statuses: list[str] | None = None,
+    limit: int = 100,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
+    account_id: UUID | None = None,
+) -> ToolResult:
+    """服务端保护单查询（`order_query(kind="triggers")` 的读侧）。"""
+    account = await resolve_account(
+        repo, settings, principal_id, agent_id=agent_id, account_id=account_id
+    )
+    parsed = [TriggerStatus(s) for s in statuses] if statuses else None
+    triggers = await repo.list_triggers_by_account(
+        _account_key(account), statuses=parsed, limit=limit
+    )
+    return ok(
+        {
+            **_account_echo(account),
+            "items": [trigger_payload(t) for t in triggers],
+            "count": len(triggers),
+        },
+        evidence=f"共 {len(triggers)} 条触发单（最新在前）",
+        as_of=now_cn(),
+    )
+
+
+async def get_trigger(
+    repo: TradingRepository,
+    settings: Settings,
+    trigger_id: int,
+    *,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
+    account_id: UUID | None = None,
+) -> ToolResult:
+    trigger = await repo.get_trigger(trigger_id)
+    if trigger is None or not await can_access_account(
+        repo, trigger.account_id, principal_id=principal_id, agent_id=agent_id
+    ):
+        raise NotFound(f"触发单不存在: {trigger_id}", code="trigger.not_found")
+    if account_id is not None and trigger.account_id != account_id:
+        raise NotFound(f"触发单不存在: {trigger_id}", code="trigger.not_found")
+    account = await repo.get_account(trigger.account_id)
+    if account is None:
+        raise NotFound(f"触发单不存在: {trigger_id}", code="trigger.not_found")
+    return ok(
+        {**_account_echo(account), **trigger_payload(trigger)},
+        evidence="触发单状态",
+        as_of=trigger.updated_at or trigger.created_at,
     )
 
 

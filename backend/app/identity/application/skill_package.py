@@ -365,6 +365,23 @@ def _render_tool_refs(root: Path | None) -> dict[str, str]:
     return files
 
 
+def _without_mermaid(section: str) -> str:
+    """技能包里不摘 mermaid 图：状态图是给人看的，agent 读的是同一节里的文字和表格。"""
+    kept: list[str] = []
+    in_mermaid = False
+    for line in section.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```mermaid"):
+            in_mermaid = True
+            continue
+        if in_mermaid:
+            if stripped == "```":
+                in_mermaid = False
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
 def _render_wake_flow(root: Path | None) -> str:
     """唤醒主链路与权限/超时口径：agent 只需要「谁按了什么门铃、我能做什么」。"""
     flow = _read_doc(root, "agent-wake-flow.md")
@@ -376,6 +393,7 @@ def _render_wake_flow(root: Path | None) -> str:
     ]
     for heading in ("1.2 主链路", "1.3 时间与权限口径", "1.4 失败与收尸", "1.5 超时按任务类型分档"):
         section = _section(flow, heading) if flow else ""
+        section = _without_mermaid(section)
         if section:
             parts += [section, ""]
     if len(parts) <= 5:

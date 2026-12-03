@@ -65,15 +65,17 @@ test("清空输入框 = 删掉这一项回落默认，不是改成 0", () => {
 });
 
 test("静默时段两头一起改，跨零点照发（23–8）", () => {
-  const { changes } = diffBudget(draft(), draft({ quietStart: "1", quietEnd: "6" }));
+  const { changes } = diffBudget(
+    draft(),
+    draft({ quietStart: "1", quietEnd: "6" }),
+  );
   assert.deepEqual(changes, { quiet_hours: [1, 6] });
 });
 
 test("非法输入进错误、不产生提交", () => {
   const cases: Array<[Partial<BudgetDraft>, RegExp]> = [
-    [{ wakes: "0" }, /唤醒上限要是正整数/],
-    [{ wakes: "-3" }, /唤醒上限要是正整数/],
-    [{ tokens: "1.5" }, /token 上限要是正整数/],
+    [{ wakes: "-3" }, /唤醒上限要是非负整数/],
+    [{ tokens: "1.5" }, /token 上限要是非负整数/],
     [{ quietStart: "24" }, /静默时段两头都得填 0–23 的整点/],
     [{ quietStart: "", quietEnd: "8" }, /静默时段两头都得填 0–23 的整点/],
     [{ coalesceMs: "-1" }, /合并窗口得是不小于 0 的整数/],
@@ -83,4 +85,18 @@ test("非法输入进错误、不产生提交", () => {
     assert.equal(Object.keys(changes).length, 0, JSON.stringify(patch));
     assert.match(errors.join("；"), pattern, JSON.stringify(patch));
   }
+});
+
+test("0 为不限制，保存后回显且区别于清空默认", () => {
+  const { changes, errors } = diffBudget(
+    draft(),
+    draft({ wakes: "0", tokens: "0" }),
+  );
+  assert.deepEqual(changes, { max_wakes_per_day: 0, max_tokens_per_day: 0 });
+  assert.deepEqual(errors, []);
+  assert.equal(
+    toBudgetDraft({ max_wakes_per_day: 0, max_tokens_per_day: 0 }, 60).wakes,
+    "0",
+  );
+  assert.equal(toBudgetDraft({ max_tokens_per_day: 0 }, 60).tokens, "0");
 });

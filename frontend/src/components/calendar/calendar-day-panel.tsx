@@ -53,7 +53,7 @@ export function CalendarDayPanel({ day, showAgent }: CalendarDayPanelProps) {
               />
             </div>
           ) : (
-            <span className="text-xs text-muted-foreground">这天没有权益快照</span>
+            <span className="text-xs text-muted-foreground">暂无完整账户收益汇总</span>
           )}
         </CardContent>
       </Card>

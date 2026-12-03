@@ -1,0 +1,554 @@
+"""触发引擎：评估 `armed` 保护腿 → 认领 → 下子单 → 回写（§3.2 / §3.4）。
+
+三段式事务（和 `docs/design/execution-chain.md` §3.4 对齐）：
+
+1. **认领**（短事务，`SELECT ... FOR UPDATE`）：`armed → firing`，`fire_seq += 1`，
+   生成唯一 `child_idempotency_key`，并把同组兄弟置 `paused`；
+2. **下单**（另一事务）：走 `place_order(origin="risk_trigger")`，只过市场/券商/账务闸门；
+3. **回写**（短事务）：`firing → child_live` + `child_order_id`。
+
+崩溃恢复：`firing` 超过 `FIRE_CLAIM_TIMEOUT_SECONDS` 视为孤儿，按
+`child_idempotency_key` 查回子单——查到就回写，查不到就退回 `armed`（`fire_seq`
+不变，下一轮用同一个幂等键，最坏情况也只会下一张）。
+"""
+
+from __future__ import annotations
+
+import logging
+import time as clock
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal
+
+from app.core.config import Settings
+from app.marketdata.domain.trading_days import is_trading_day
+from app.shared.kernel.errors import DomainError
+from app.shared.kernel.time import is_continuous_trading, now_cn, trade_date_of
+from app.shared.kernel.trading_rules import Side
+from app.trading.application import orders as order_uc
+from app.trading.application import protection
+from app.trading.application.events import rejection_payload, triggered_event
+from app.trading.application.orders import PlaceOrderCommand
+from app.trading.domain.models import BookView, OrderStatus, Position, QuoteView
+from app.trading.domain.ports import MarketReadPort, TradingRepository
+from app.trading.domain.trigger import (
+    ActionPrice,
+    Decision,
+    OrderTrigger,
+    TriggerContext,
+    TriggerStatus,
+    action_price,
+    evaluate,
+)
+
+logger = logging.getLogger(__name__)
+
+RepoScope = Callable[[], AbstractAsyncContextManager[TradingRepository]]
+
+#: `firing` 卡死多久算孤儿（§3.4）。太短会把慢的 place_order 误判成崩溃。
+FIRE_CLAIM_TIMEOUT_SECONDS = 30.0
+
+#: 保护子单的排队优先级（§4.2：保护 10 < 条件单 50 < 普通 100）。
+TRIGGER_ORDER_PRIORITY = 10
+
+#: 连续多少轮没有成功跑完算「引擎失效」（§5.12 风险第 1 行）。
+#: 阈值 = 撮合周期 × 该倍数，默认 3s × 2 = 6s；不把 6 写死，改周期时自动跟着变。
+PROTECTION_STALE_CYCLES = 2.0
+
+ERROR_TEXT_LIMIT = 300
+
+
+@dataclass(slots=True)
+class TriggerRunSummary:
+    """一轮触发扫描的结果（进 matcher health，供 selfcheck / 排障）。"""
+
+    armed: int = 0
+    fired: int = 0
+    blocked: int = 0
+    no_data: int = 0
+    recovered: int = 0
+    errors: int = 0
+    gaps: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        return {
+            "armed": self.armed,
+            "fired": self.fired,
+            "blocked": self.blocked,
+            "no_data": self.no_data,
+            "recovered": self.recovered,
+            "errors": self.errors,
+            "gaps": list(self.gaps),
+        }
+
+
+async def _maybe_position(
+    repo: TradingRepository, trigger: OrderTrigger
+) -> Position | None:
+    return await repo.get_position(trigger.account_id, trigger.code)
+
+
+class TriggerEngine:
+    """S1 触发引擎；只处理 `armed` 的保护腿，不评估条件单。"""
+
+    def __init__(
+        self,
+        repo_scope: RepoScope,
+        market: MarketReadPort,
+        settings: Settings,
+        *,
+        calendar=None,
+    ) -> None:
+        self._repo_scope = repo_scope
+        self._market = market
+        self._settings = settings
+        self._calendar = calendar
+        #: 最近一次「整轮成功跑完」的时刻；engine 连续抛异常时它不再前进，
+        #: `health()` 据此给出 stale，`place_order` 据此拒带 protect 的新 BUY。
+        self._last_successful_cycle_at: datetime | None = None
+        self._health: dict[str, object] = {
+            "state": "never",
+            "armed": 0,
+            "fired": 0,
+            "blocked": 0,
+            "errors": 0,
+            "last_error": None,
+            "finished_at": None,
+        }
+
+    # ---------------------------------------------------------------- health
+    def health(self, now: datetime | None = None) -> dict:
+        """触发引擎健康快照（进 matcher health → selfcheck / risk_get）。
+
+        `stale` 的判定口径（§5.12 风险第 1 行）：
+        - 引擎没开（`protection_enabled=false`）→ 不 stale（no-op 谈不上失效）；
+        - 非连续竞价时段 → 不 stale（本来就不该跑）；
+        - 从未跑过一轮（state=never）→ 不 stale（无法区分「没轮到」和「跑挂了」）；
+        - 跑过但最近一次成功已超过 `matcher_interval_seconds × 2` 个周期 → stale；
+        - 跑过且一次都没成功过（state=error）→ stale。
+        """
+        current = now or now_cn()
+        threshold = max(0.0, self._settings.matcher_interval_seconds * PROTECTION_STALE_CYCLES)
+        last_ok = self._last_successful_cycle_at
+        age = (
+            max(0.0, (current - last_ok).total_seconds())
+            if last_ok is not None
+            else None
+        )
+        attempted = self._health.get("state") != "never"
+        if (
+            not self._settings.protection_enabled
+            or not attempted
+            or not self._protection_session_open(current)
+        ):
+            stale = False
+        elif last_ok is None:
+            stale = True
+        else:
+            stale = bool(age is not None and age > threshold)
+        payload = dict(self._health)
+        payload.update(
+            {
+                "last_ok_at": last_ok,
+                "last_ok_age_seconds": round(age, 1) if age is not None else None,
+                "stale": stale,
+                "stale_threshold_seconds": round(threshold, 1),
+            }
+        )
+        return payload
+
+    def _protection_session_open(self, now: datetime) -> bool:
+        """同步版「当前是否连续竞价」——给 health 用，避免为一个布尔再开一整个异步 scope。
+
+        与 `_session_open` 对「今天」的口径一致：今天的交易日判定走离线休市表
+        （`TradingCalendar.is_trading_day` 对 `d >= today` 也是这么做的）。
+        """
+        if self._settings.matcher_force_session:
+            return True
+        if not is_trading_day(trade_date_of(now)):
+            return False
+        return is_continuous_trading(now)
+
+    def _record(
+        self,
+        summary: TriggerRunSummary,
+        *,
+        started: float,
+        error: str | None,
+        now: datetime,
+    ) -> None:
+        # 只有「整轮跑完」才刷新成功时刻：单条 trigger 抛异常只累加 errors，
+        # 引擎整体仍在工作，不应当成 stale 去拦新 BUY。
+        if error is None:
+            self._last_successful_cycle_at = now
+        self._health = {
+            "state": "error" if error else "ok",
+            "armed": summary.armed,
+            "fired": summary.fired,
+            "blocked": summary.blocked,
+            "no_data": summary.no_data,
+            "recovered": summary.recovered,
+            "errors": summary.errors,
+            "last_error": error,
+            "duration_ms": round((clock.monotonic() - started) * 1000, 1),
+            "finished_at": now,
+        }
+
+    # ---------------------------------------------------------------- 主体
+    async def run_once(self, now: datetime) -> TriggerRunSummary:
+        summary = TriggerRunSummary()
+        if not self._settings.protection_enabled:
+            return summary
+        started = clock.monotonic()
+        error: str | None = None
+        try:
+            async with self._repo_scope() as repo:
+                await self._recover(repo, now, summary)
+                await repo.commit()
+            if not await self._session_open(now):
+                # 非连续竞价不评估：集合竞价/午休的价格不是可执行价（§5.4.8）
+                self._record(summary, started=started, error=None, now=now)
+                return summary
+            async with self._repo_scope() as repo:
+                armed = await repo.list_triggers_by_status(
+                    [TriggerStatus.ARMED], limit=self._settings.matcher_batch_size
+                )
+                positions = {
+                    (t.account_id, t.code): await _maybe_position(repo, t) for t in armed
+                }
+                await repo.commit()
+            summary.armed = len(armed)
+            for trigger in armed:
+                try:
+                    await self._evaluate_one(
+                        trigger, positions.get((trigger.account_id, trigger.code)), now, summary
+                    )
+                except Exception as exc:
+                    summary.errors += 1
+                    summary.gaps.append(f"trigger:{trigger.id}:{type(exc).__name__}")
+                    logger.exception("trigger %s evaluation failed", trigger.id)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            summary.errors += 1
+            logger.exception("trigger engine round failed")
+        self._record(summary, started=started, error=error, now=now)
+        if error:
+            self._health["last_error"] = error[:ERROR_TEXT_LIMIT]
+        return summary
+
+    async def _session_open(self, now: datetime) -> bool:
+        if self._settings.matcher_force_session:
+            return True
+        if self._calendar is not None:
+            calendar = await self._calendar.get_calendar()
+            if not calendar.is_trading_day(trade_date_of(now)):
+                return False
+        return is_continuous_trading(now)
+
+    async def _fetch(
+        self, code: str
+    ) -> tuple[QuoteView | None, BookView | None]:
+        try:
+            quote = await self._market.quote(code)
+        except Exception:  # noqa: BLE001 - 行情失败按缺数据处理（缺口留给 evaluate 记 reason）
+            quote = None
+        try:
+            book = await self._market.book(code)
+        except Exception:  # noqa: BLE001
+            book = None
+        return quote, book
+
+    async def _evaluate_one(
+        self,
+        trigger: OrderTrigger,
+        position: Position | None,
+        now: datetime,
+        summary: TriggerRunSummary,
+    ) -> None:
+        quote, book = await self._fetch(trigger.code)
+        qty = trigger.reserved_qty or trigger.qty
+        ctx = TriggerContext(
+            now=now,
+            quote=quote,
+            book=book,
+            position_qty=position.qty_total if position else 0,
+            sellable_qty=position.sellable_qty if position else 0,
+            qty=qty,
+            side=Side.SELL,
+            can_fire=True,
+            quote_max_age=self._settings.risk_quote_max_age_seconds,
+        )
+        decision = evaluate(trigger.trigger_spec, ctx)
+        if decision.action is Decision.WAIT:
+            await self._touch_observation(trigger, quote, now, block=None)
+            return
+        if decision.action is Decision.NO_DATA:
+            summary.no_data += 1
+            await self._touch_observation(trigger, quote, now, block=decision.reason)
+            return
+        if not decision.fire:
+            summary.blocked += 1
+            await self._touch_observation(trigger, quote, now, block=decision.reason)
+            return
+
+        # ---- 条件满足：算价 → 认领 → 下单 → 回写 ----
+        if quote is None or book is None:
+            summary.blocked += 1
+            await self._touch_observation(trigger, quote, now, block="quote.missing")
+            return
+        action = action_price(trigger.action_spec, Side.SELL, trigger.code, quote, book)
+        if action.price is None:
+            summary.blocked += 1
+            await self._touch_observation(
+                trigger, quote, now, block=action.block_reason or "price_band.unavailable"
+            )
+            return
+        claimed = await self._claim(trigger, quote, now)
+        if claimed is None:
+            return  # 被别的 worker 抢先 / 状态已变
+        summary.fired += 1
+        await self._fire(
+            claimed,
+            action.price,
+            now,
+            summary,
+            action=action,
+            quote=quote,
+            book=book,
+            position_qty=ctx.position_qty,
+            sellable_qty=ctx.sellable_qty,
+        )
+
+    async def _touch_observation(
+        self,
+        trigger: OrderTrigger,
+        quote: QuoteView | None,
+        now: datetime,
+        *,
+        block: str | None,
+    ) -> None:
+        """记录本轮观察到的价格/封单量和阻断原因（不改状态）。"""
+        if trigger.id is None:
+            return
+        async with self._repo_scope() as repo:
+            fresh = await repo.get_trigger_for_update(trigger.id)
+            if fresh is None or fresh.status is not TriggerStatus.ARMED:
+                await repo.commit()
+                return
+            fresh.last_observed_price = quote.price if quote else fresh.last_observed_price
+            fresh.last_quote_as_of = quote.as_of if quote else fresh.last_quote_as_of
+            fresh.last_block_reason = block
+            fresh.last_block_at = now if block else None
+            fresh.updated_at = now
+            await repo.save_trigger(fresh)
+            await repo.commit()
+
+    async def _claim(
+        self, trigger: OrderTrigger, quote: QuoteView, now: datetime
+    ) -> OrderTrigger | None:
+        """短事务认领：`armed → firing`，并发下只有一个 worker 拿到。"""
+        if trigger.id is None:
+            return None
+        async with self._repo_scope() as repo:
+            fresh = await repo.get_trigger_for_update(trigger.id)
+            if fresh is None or fresh.status is not TriggerStatus.ARMED:
+                await repo.commit()
+                return None
+            if (fresh.reserved_qty or fresh.qty) <= 0:
+                await repo.commit()
+                return None
+            fresh.fire_seq += 1
+            fresh.status = TriggerStatus.FIRING
+            fresh.triggered_at = now
+            fresh.firing_since = now
+            fresh.child_idempotency_key = f"protect:{fresh.id}:{fresh.fire_seq}"
+            fresh.last_observed_price = quote.price
+            fresh.last_quote_as_of = quote.as_of
+            fresh.last_block_reason = None
+            fresh.last_block_at = None
+            fresh.updated_at = now
+            await repo.save_trigger(fresh)
+            await protection.pause_siblings(repo, fresh, now=now)
+            await repo.commit()
+            return fresh
+
+    async def _fire(
+        self,
+        trigger: OrderTrigger,
+        price: Decimal,
+        now: datetime,
+        summary: TriggerRunSummary,
+        *,
+        action: ActionPrice | None = None,
+        quote: QuoteView | None = None,
+        book: BookView | None = None,
+        position_qty: int = 0,
+        sellable_qty: int = 0,
+    ) -> None:
+        qty = trigger.reserved_qty or trigger.qty
+        cmd = PlaceOrderCommand(
+            code=trigger.code,
+            side=str(Side.SELL),
+            price=price,
+            qty=qty,
+            reason=f"保护单触发（{trigger.kind}）",
+            idempotency_key=trigger.child_idempotency_key,
+            agent_id=trigger.agent_id,
+            account_id=trigger.account_id,
+            origin="risk_trigger",
+            parent_trigger_id=trigger.id,
+            priority=TRIGGER_ORDER_PRIORITY,
+        )
+        async with self._repo_scope() as repo:
+            try:
+                result = await order_uc.place_order(
+                    repo,
+                    self._market,
+                    self._settings,
+                    cmd,
+                    principal_id=None,
+                    now=now,
+                )
+            except DomainError as exc:
+                reason_code = exc.code or "trigger.rejected"
+                await protection.on_child_rejected(
+                    repo, trigger, now=now, reason=reason_code
+                )
+                await protection.resume_siblings(repo, trigger, now=now)
+                # 执行链 §8.2 / I8：子单被拒的结果与触发状态同一事务落事件；
+                # 同一 fire_seq 的崩溃重放由 dedupe 兜住。
+                await repo.emit(
+                    triggered_event(
+                        trigger=trigger,
+                        as_of=now,
+                        child_order_id=None,
+                        child_status="rejected",
+                        action=action,
+                        quote=quote,
+                        book=book,
+                        position_qty=position_qty,
+                        sellable_qty=sellable_qty,
+                        sibling_trigger_id=await self._sibling_trigger_id(
+                            repo, trigger
+                        ),
+                        rejection=rejection_payload(
+                            reason_code=reason_code,
+                            message=exc.message,
+                            detail=exc.detail,
+                        ),
+                        gaps=None if quote is not None else ["quote.unavailable"],
+                    )
+                )
+                await repo.commit()
+                summary.gaps.append(f"trigger:{trigger.id}:{exc.code}")
+                return
+            order_id = (result.fact or {}).get("id")
+            fresh = await repo.get_trigger_for_update(trigger.id) if trigger.id else None
+            if fresh is not None:
+                fresh.status = TriggerStatus.CHILD_LIVE
+                fresh.child_order_id = order_id
+                fresh.firing_since = None
+                fresh.updated_at = now
+                await repo.save_trigger(fresh)
+            await repo.emit(
+                triggered_event(
+                    trigger=trigger,
+                    as_of=now,
+                    child_order_id=order_id,
+                    child_status="submitted",
+                    action=action,
+                    quote=quote,
+                    book=book,
+                    position_qty=position_qty,
+                    sellable_qty=sellable_qty,
+                    sibling_trigger_id=await self._sibling_trigger_id(repo, trigger),
+                    gaps=None if quote is not None else ["quote.unavailable"],
+                )
+            )
+            await repo.commit()
+
+    async def _sibling_trigger_id(
+        self, repo: TradingRepository, trigger: OrderTrigger
+    ) -> int | None:
+        """OCO 同组另一条腿的 id（没有组就 None），供 agent 关联兄弟单状态。"""
+        if trigger.oco_group is None:
+            return None
+        for sibling in await repo.list_triggers_by_oco_group(trigger.oco_group):
+            if sibling.id != trigger.id:
+                return sibling.id
+        return None
+
+    # ---------------------------------------------------------------- 恢复
+    async def _recover(
+        self, repo: TradingRepository, now: datetime, summary: TriggerRunSummary
+    ) -> None:
+        for trigger in await repo.list_triggers_by_status(
+            [TriggerStatus.FIRING], limit=50
+        ):
+            if trigger.firing_since is None:
+                continue
+            stale = (now - trigger.firing_since).total_seconds()
+            if stale <= FIRE_CLAIM_TIMEOUT_SECONDS:
+                continue
+            await self._recover_one(repo, trigger, now)
+            summary.recovered += 1
+
+    async def _recover_one(
+        self, repo: TradingRepository, trigger: OrderTrigger, now: datetime
+    ) -> None:
+        fresh = await repo.get_trigger_for_update(trigger.id) if trigger.id else None
+        if fresh is None or fresh.status is not TriggerStatus.FIRING:
+            return
+        child = None
+        if fresh.child_idempotency_key:
+            child = await repo.find_order_by_idempotency(fresh.child_idempotency_key)
+        if child is None:
+            # 子单没落库：退回 armed，`fire_seq` 不变 → 下一轮用同一个幂等键
+            fresh.status = TriggerStatus.ARMED
+            fresh.firing_since = None
+            fresh.updated_at = now
+            await repo.save_trigger(fresh)
+            logger.warning("trigger %s firing 超时且无子单，退回 armed", fresh.id)
+            return
+        # 崩溃补发（§8.8 风险 1）：子单已确定但 `_fire` 没来得及提交事件。
+        # 同一 `fire_seq` 的 dedupe_key 让「其实已经发过」的补发被事件中枢丢掉。
+        position = await _maybe_position(repo, fresh)
+        await repo.emit(
+            triggered_event(
+                trigger=fresh,
+                as_of=now,
+                child_order_id=child.id,
+                child_status="submitted",
+                action=ActionPrice(
+                    price=child.price, requested=child.price, clamped=False
+                ),
+                position_qty=position.qty_total if position else 0,
+                sellable_qty=position.sellable_qty if position else 0,
+                sibling_trigger_id=await self._sibling_trigger_id(repo, fresh),
+                gaps=["trigger:recovered"],
+            )
+        )
+        if child.status is OrderStatus.FILLED:
+            fresh.status = TriggerStatus.FILLED
+            fresh.reserved_qty = 0
+            fresh.child_order_id = child.id
+            fresh.firing_since = None
+            await repo.save_trigger(fresh)
+            return
+        if child.status.is_open:
+            fresh.status = TriggerStatus.CHILD_LIVE
+            fresh.child_order_id = child.id
+            fresh.firing_since = None
+            await repo.save_trigger(fresh)
+            return
+        # 子单已撤/废：回 armed 重试（次数上限与正常终态一致）
+        fresh.child_order_id = child.id
+        fresh.firing_since = None
+        if fresh.retry_count < protection.MAX_PROTECTION_RETRY:
+            fresh.retry_count += 1
+            fresh.status = TriggerStatus.ARMED
+        else:
+            fresh.status = TriggerStatus.REJECTED
+        await repo.save_trigger(fresh)

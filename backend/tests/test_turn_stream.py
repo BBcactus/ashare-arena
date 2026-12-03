@@ -194,16 +194,15 @@ class FakeConversationRepo:
             for e in self.events
         )
 
-    async def batch_belongs_to_agent(self, *, agent_id: int, batch_id: str) -> bool:
-        conversation = next(
-            (c for c in self.conversations.values() if c.agent_id == agent_id), None
-        )
-        if conversation is None:
-            return False
-        return any(
-            e.conversation_id == conversation.id and e.batch_id == batch_id
-            for e in self.events
-        )
+    async def batch_scope(self, *, agent_id: int, batch_id: str) -> str:
+        owners = {
+            self.conversations[event.conversation_id].agent_id
+            for event in self.events
+            if event.batch_id == batch_id
+        }
+        if agent_id in owners:
+            return "owned"
+        return "foreign" if owners else "expired"
 
 
 async def claim_batch(repo: FakeConversationRepo, agent_id: int, batch_id: str) -> None:
@@ -611,17 +610,33 @@ async def test_cancel_rejects_batch_of_another_agent() -> None:
     assert ConversationEventKind.CANCEL not in [e.kind for e in repo.events]
 
 
-async def test_cancel_rejects_unknown_batch() -> None:
-    """归属不明（库里没有任何凭据）同样拒绝：宁可让前端刷新，也不猜着写。"""
+async def test_cancel_expired_batch_is_noop() -> None:
+    """过期 batch（轮次已轮换 / 库里已无凭据）幂等忽略，不再报 batch_mismatch。
+
+    旧 listener 轮换后还会拿着上一轮的 batch 发回执；平台规则唤醒的
+    `turn-run-{run_id}` 在写出第一条事件前库里也没有归属凭据——都是正常时序，
+    不是越权，所以不抛错、不写事件、也不建会话。
+    """
     repo = FakeConversationRepo()
 
-    with pytest.raises(Conflict) as excinfo:
-        await RequestTurnCancel(repo).execute(  # type: ignore[arg-type]
-            agent_id=3, batch_id="turn-unknown"
-        )
+    first = await RequestTurnCancel(repo).execute(agent_id=3, batch_id="turn-expired")  # type: ignore[arg-type]
+    second = await RequestTurnCancel(repo).execute(agent_id=3, batch_id="turn-expired")  # type: ignore[arg-type]
 
-    assert excinfo.value.code == "turn.batch_mismatch"
+    assert first == {"batch_id": "turn-expired", "cancelled": False, "reason": "expired"}
+    assert second == first
     assert repo.events == []
+    assert repo.conversations == {}
+
+
+async def test_get_turn_cancel_expired_batch_is_not_finished() -> None:
+    """过期 batch 的轮询同样幂等；但不能报 finished，否则 listener 会把新轮跳过。"""
+    repo = FakeConversationRepo()
+
+    fact = await GetTurnCancel(repo).execute(agent_id=3, batch_id="turn-expired")  # type: ignore[arg-type]
+
+    assert fact == {"batch_id": "turn-expired", "cancelled": False, "finished": False}
+    assert repo.events == []
+    assert repo.conversations == {}
 
 
 async def test_cancel_after_done_is_noop() -> None:

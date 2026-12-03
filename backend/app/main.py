@@ -86,6 +86,7 @@ from app.marketdata.application.collect_snapshot import CollectQuoteSnapshot
 from app.marketdata.application.market_feed import publish_market_slot
 from app.marketdata.application.purge_market_intraday import PurgeMarketIntraday
 from app.marketdata.application.purge_sector_flow_ticks import PurgeSectorFlowTicks
+from app.marketdata.application.sector_history import RebuildLocalSectorHistory
 from app.marketdata.application.source_health import ProbeSourceHealth
 from app.marketdata.application.sync_daily_tables import SyncMarketIntraday
 from app.marketdata.domain.snapshot import (
@@ -127,6 +128,7 @@ from app.shared.events.domain.market_feed import session_window, slot_due
 from app.shared.events.domain.timeouts import TaskKind, TimeoutPolicy
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
+from app.shared.infra.logging import install_cooldown_summary
 from app.shared.kernel.envelope import api_error
 from app.shared.kernel.errors import DomainError
 from app.shared.kernel.time import is_continuous_trading, now_cn
@@ -200,6 +202,7 @@ async def lifespan(app: FastAPI):
         level=settings.log_level.upper(),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    install_cooldown_summary()
     # Windows Proactor 在远端 reset keep-alive 连接时会把 ConnectionResetError
     # 打到事件循环默认 handler，刷一屏 ERROR 栈；只降级这一类，其余异常原样交回。
     install_loop_exception_handler(asyncio.get_running_loop())
@@ -356,6 +359,7 @@ async def lifespan(app: FastAPI):
                 salt=settings.proactive_glance_salt,
                 interval_seconds=settings.proactive_glance_interval_seconds,
                 mean_interval_minutes=settings.proactive_glance_mean_interval_minutes,
+                daily_cap=settings.proactive_glance_daily_cap,
             ).execute()
 
     if settings.proactive_glance_enabled:
@@ -381,9 +385,11 @@ async def lifespan(app: FastAPI):
 
     # 盘后数据新鲜度守卫：收盘采集跑完后再体检一遍（龙虎榜窗口轮询到 20:00，20:00 前
     # 缺当日数据是 `waiting` 不是异常）。
-    # 用 task_run 结果 + warning 日志留痕，避免「任务全 ok、页面停在旧日期」再次无声发生。
+    # fail → 发布一条按交易日去重的汇总事件（system.data_gap + scope=freshness），
+    # 事件落库同事务给 owner/管理员写站内信；wake_agents=False 保证不叫醒 agent。
     async def _check_data_freshness() -> dict:
         async with session_scope() as session:
+            event_store = SqlEventStore(session)
             return await CheckDataFreshness(
                 GetDataHealth(
                     SqlDataHealthRepository(session),
@@ -394,7 +400,8 @@ async def lifespan(app: FastAPI):
                     schedule_enabled=lambda name: (
                         datasource_switch.job_enabled(name) and task_switch.enabled(name)
                     ),
-                )
+                ),
+                PublishEvent(event_store),
             ).execute()
 
     scheduler.add_daily_job("data-freshness", time(16, 30), _check_data_freshness)
@@ -684,6 +691,7 @@ async def lifespan(app: FastAPI):
                     SqlSyncRepository(session),
                     calendar=marketdata.calendar,
                     listing=marketdata.listing,
+                    gap_recorder=marketdata.gap_recorder,
                 ).execute()
             ).to_payload()
 
@@ -709,13 +717,19 @@ async def lifespan(app: FastAPI):
     # 任务正常结束（result.stopped="budget"），下一轮按「库里最新日期 < 目标日」接着补。
     async def _collect_daily_kline() -> dict:
         day = now_cn().date()
-        return (
+        result = (
             await marketdata.collect_daily_kline.execute(
                 beg=day - timedelta(days=10),
                 end=day,
                 budget_seconds=KLINE_TASK_BUDGET_SECONDS,
             )
         ).to_payload()
+        # 日线可能晚于 16:00 的成分任务补齐；定时采集也重算，不能只挂在 CLI 上。
+        async with session_scope() as session:
+            result["sector_local_history"] = await RebuildLocalSectorHistory(
+                SqlSyncRepository(session)
+            ).recent()
+        return result
 
     scheduler.add_daily_job("kline-daily", time(15, 10), _collect_daily_kline)
 

@@ -22,6 +22,7 @@ import { AdminRiskPage } from "@/pages/admin/AdminRiskPage";
 import { AdminStrategyPage } from "@/pages/admin/AdminStrategyPage";
 import { AdminTasksPage } from "@/pages/admin/AdminTasksPage";
 import { AuctionPage } from "@/pages/AuctionPage"
+import { ContestDetailPage } from "@/pages/ContestDetailPage";
 import { ArenaPage } from "@/pages/ArenaPage";
 import { CandidatesPage } from "@/pages/CandidatesPage";
 import { ChatPage } from "@/pages/ChatPage";
@@ -100,6 +101,8 @@ export default function App() {
           <Route path="/chat" element={<ChatPage />} />
           <Route path="/watchlist" element={<WatchlistPage />} />
           <Route path="/arena" element={<ArenaPage />} />
+          <Route path="/arena/:contestId" element={<ContestDetailPage />} />
+          <Route path="/arena/:contestId/leaderboard" element={<ContestDetailPage leaderboardOnly />} />
           <Route path="/records" element={<RecordsPage />} />
           <Route path="/calendar" element={<CalendarPage />} />
           <Route path="/me" element={<MePage />} />

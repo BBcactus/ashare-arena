@@ -37,14 +37,19 @@ _GRADE_B = 0.69
 #: 与旧表同量级）。低于 8 次上榜的席位没有统计意义，写进去只会把评级池摊薄。
 _MIN_ACTIVE_BUY = 8
 _TAG_PREMIUM = Decimal("0.016")
-_TAG_LIANBAN = Decimal("0.08")
+#: 高连板：旧版 8% 在 2026-12 的 184 行里命中 69 家（37%），p75 才 10.7%，已经不算「高」。
+#: 提到 12% 命中 42 家（23%，接近旧表 48/184=26%），p90=16.7% 才落在头部。
+_TAG_LIANBAN = Decimal("0.12")
 _TAG_SINGLE_STOCK = Decimal("0.5")
 
 # 别名画像：行为标签与旧画像表一致；其余人工标签刷新时保留。
 _BEHAVIOR_TAGS = frozenset({"大资金", "净卖出", "高胜率", "无近期交易"})
 _ALIAS_WIN1 = Decimal("0.53")
 _ALIAS_BIG_GROSS = Decimal(20000000000)
-_ALIAS_GRADE_CUTS = ((Decimal(70), "A"), (Decimal(60), "B"), (Decimal(50), "C"))
+#: 别名 score 的绝对切分。旧的 70/60/50 在当前 92 个有分画像里 A 段为空
+#: （最高 69.8），等于「A 级」不可达；改成 65/55/45 后 A6/B12/C25/D50，
+#: 与席位分级（S3/A16/B38）的头部比例同量级。
+_ALIAS_GRADE_CUTS = ((Decimal(65), "A"), (Decimal(55), "B"), (Decimal(45), "C"))
 _STYLE_TAGS = {
     "短线打板": ("打板", "短线"),
     "量化打板": ("量化", "打板"),
@@ -344,16 +349,44 @@ def _limit_pct(code: str) -> Decimal:
     return Decimal("0.10")
 
 
+def _return_basis(
+    base_row: tuple[date, Decimal | None, Decimal | None],
+    forward_row: tuple[date, Decimal | None, Decimal | None],
+) -> tuple[Decimal, Decimal] | None:
+    """取同一口径的 (基准价, 后续价)：两端都有 adj_close 才用复权价，否则都用原价。
+
+    不允许一端 adj、一端 close 地混算：kline_daily 的 adj_close 目前全库 NULL，
+    混算时段（回填到一半）会把除权跳空当成真实涨跌。全 NULL 时统一回退 close，
+    精度损失只发生在除权除息日。
+    """
+    base_close, base_adj = base_row[1], base_row[2]
+    forward_close, forward_adj = forward_row[1], forward_row[2]
+    if base_adj is not None and forward_adj is not None:
+        return base_adj, forward_adj
+    if base_close is not None and forward_close is not None:
+        return base_close, forward_close
+    return None
+
+
+def _pair_return(pair: tuple[Decimal, Decimal] | None) -> Decimal | None:
+    if pair is None or pair[0] == 0:
+        return None
+    ratio = (pair[1] - pair[0]) / pair[0]
+    return ratio.quantize(_RATIO, rounding=ROUND_HALF_UP)
+
+
 def seat_events_with_returns(
     events: Sequence[LhbSeatEvent],
     bars: Mapping[str, Sequence[tuple[date, Decimal | None, Decimal | None]]],
 ) -> list[LhbSeatEvent]:
     """用日线补每个事件的 T+1 / T+3 收盘收益与「连板」标记。
 
-    `bars[code]` 是按日期升序的 `(trade_date, close, adj_close)`；收益用 adj_close
-    （缺失时回退 close）。`next_lianban` = 次日与 T+2 连续收盘涨停（连板），
-    涨停用未复权 close 对比按板块幅度算出的涨停价；旧版 184 行的 `lianban_hit`
-    均值约 6%~10%，用「次日单日涨停」会高到 20%+，用连续两板才与旧口径同量级。
+    `bars[code]` 是按日期升序的 `(trade_date, close, adj_close)`；收益优先用
+    adj_close，但要求**基准日与后续日都有** adj_close 才用（详见 `_return_basis`），
+    否则两端统一回退 close（不复权，除权除息日会偏）。`next_lianban` = 次日与
+    T+2 连续收盘涨停（连板），涨停用未复权 close 对比按板块幅度算出的涨停价；
+    旧版 184 行的 `lianban_hit` 均值约 6%~10%，用「次日单日涨停」会高到 20%+，
+    用连续两板才与旧口径同量级。
     """
     indexes: dict[str, dict[date, int]] = {}
     for code, series in bars.items():
@@ -366,20 +399,12 @@ def seat_events_with_returns(
         if position is None:
             enriched.append(event)
             continue
-        base_close, base_adj = series[position][1], series[position][2]
-        base = base_adj if base_adj is not None else base_close
+        base_close = series[position][1]
         ret1 = ret3 = None
-        if base is not None:
-            if position + 1 < len(series):
-                adj1 = series[position + 1][2]
-                if base != 0 and adj1 is not None:
-                    ret1 = (adj1 - base) / base
-                    ret1 = ret1.quantize(_RATIO, rounding=ROUND_HALF_UP)
-            if position + 3 < len(series):
-                adj3 = series[position + 3][2]
-                if base != 0 and adj3 is not None:
-                    ret3 = (adj3 - base) / base
-                    ret3 = ret3.quantize(_RATIO, rounding=ROUND_HALF_UP)
+        if position + 1 < len(series):
+            ret1 = _pair_return(_return_basis(series[position], series[position + 1]))
+        if position + 3 < len(series):
+            ret3 = _pair_return(_return_basis(series[position], series[position + 3]))
         next_lianban = None
         if position + 2 < len(series) and base_close is not None:
             next_close = series[position + 1][1]
@@ -613,7 +638,8 @@ def alias_profile_tags(
     return tuple(tags)
 
 
-def _alias_grade(score: Decimal | None) -> str | None:
+def alias_grade(score: Decimal | None) -> str | None:
+    """别名画像的绝对分档（A/B/C/D）；无分（窗口内无成员统计）留 None。"""
     if score is None:
         return None
     for cut, grade in _ALIAS_GRADE_CUTS:
@@ -754,7 +780,7 @@ def alias_profiles(
                 **values,
                 activity_rank=ranks[index],
                 score=score,
-                grade=_alias_grade(score),
+                grade=alias_grade(score),
             )
         )
     return rows

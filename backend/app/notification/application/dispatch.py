@@ -25,7 +25,11 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.notification.domain.models import SEVERITY_LABELS, Notification
+from app.notification.domain.models import (
+    SEVERITY_LABELS,
+    Notification,
+    NotificationKind,
+)
 from app.notification.domain.ports import NotificationPort
 from app.notification.infrastructure.repository import SqlNotificationRepository
 from app.notification.infrastructure.templates import NOTIFY_EVENT_TYPES, render
@@ -103,22 +107,84 @@ async def notify_owner(
     )
 
 
+async def notify_operators(
+    session: AsyncSession,
+    event: EventRecord,
+    *,
+    repo: NotificationPort | None = None,
+) -> list[Notification]:
+    """运营告警 → 平台 owner/管理员站内信；不涉及 agent，也不入 wake_queue。
+
+    目前只认 `system.data_gap` 且 `payload.scope == "freshness"`（日终新鲜度汇总，
+    见 `CheckDataFreshness`）。这类事件没有 agent/account 语义，`notify_owner` 解析
+    不出收件人，所以收件人口径是「全部 active 的 user_account」而非某个 agent 的 owner。
+
+    与 `notify_owner` 共用 `event.dedupe_key`：同一交易日重复发布/重启重跑，按收件人
+    幂等，不会刷屏。
+    """
+    payload = event.payload or {}
+    if event.type != "system.data_gap" or payload.get("scope") != "freshness":
+        return []
+    repo = repo or SqlNotificationRepository(session)
+    recipients = await repo.active_user_ids()
+    if not recipients:
+        return []
+
+    enriched = dict(payload)
+    enriched["event_type"] = event.type
+    enriched["event_id"] = event.id
+    enriched["event_severity"] = int(event.severity)
+    enriched["severity_label"] = SEVERITY_LABELS.get(int(event.severity), "P2")
+    title, body = render(NotificationKind.SYSTEM_ALERT.value, enriched)
+
+    created: list[Notification] = []
+    for user_id in recipients:
+        notification = await repo.add(
+            Notification(
+                recipient_user_id=user_id,
+                kind=NotificationKind.SYSTEM_ALERT.value,
+                severity=int(event.severity),
+                title=title,
+                body=body,
+                payload=dict(enriched),
+                event_id=event.id,
+                dedupe_key=event.dedupe_key,
+            )
+        )
+        if notification is not None:
+            created.append(notification)
+    return created
+
+
 async def dispatch_on_event(store: Any, event: EventRecord) -> None:
-    """事件中枢的旁路钩子：savepoint 隔离，失败只记日志。"""
+    """事件中枢的旁路钩子：savepoint 隔离，失败只记日志。
+
+    agent 侧与运营侧各用一个 savepoint：运营通知写失败不能把 owner 的风控告警
+    一起回滚。
+    """
     session = getattr(store, "session", None)
     if session is None or not hasattr(session, "begin_nested"):
         return
-    try:
-        async with session.begin_nested():
-            await notify_owner(session, event)
-    except Exception:
-        logger.warning(
-            "notification dispatch failed for event %s", event.id, exc_info=True
-        )
+    for handler in (notify_owner, notify_operators):
+        try:
+            async with session.begin_nested():
+                await handler(session, event)
+        except Exception:
+            logger.warning(
+                "notification dispatch failed for event %s (%s)",
+                event.id,
+                handler.__name__,
+                exc_info=True,
+            )
 
 
 # 事件中枢不依赖本域（shared 是最底层），注册方向反过来：由本域把钩子挂上去。
 # 任何 import 到本模块的进程（main.py 的 router 注册即会 import）都自动生效。
 register_event_hook(dispatch_on_event)
 
-__all__ = ["dispatch_on_event", "notify_owner", "register_event_hook"]
+__all__ = [
+    "dispatch_on_event",
+    "notify_operators",
+    "notify_owner",
+    "register_event_hook",
+]

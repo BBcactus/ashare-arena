@@ -26,6 +26,45 @@ SSE_READ_TIMEOUT_SECONDS = 60.0
 #: 技能包下载上限：正常包几百 KB，超过这个数说明下到了错误页面/代理，直接拒绝
 MAX_SKILL_ZIP_BYTES = 8 * 1024 * 1024
 
+#: 「这轮回执已经过期」的服务端应答：新平台是 200 + `run_expired`；旧平台还是
+#: 409 `wake.run_replaced` / 422「此回执的运行编号已失效」。文案只给旧平台兜底，
+#: 主干判据是错误码。
+EXPIRED_DONE_CODES = frozenset({"wake.run_replaced"})
+EXPIRED_DONE_MARKERS = ("运行编号已失效",)
+
+
+def _expired_done_response(response: httpx.Response) -> bool:
+    """旧平台把过期回执当错误回：认出它，按「已丢弃」处理而不是抛异常。
+
+    错误信封是 `{code: <HTTP 状态码>, message, data: {code: "wake.run_replaced", ...}}`
+    （`shared/kernel/envelope.py`）：机器码在 `data.code`，顶层是数字。422 那条没带
+    机器码，只能按文案认。
+    """
+    if response.status_code not in (409, 422):
+        return False
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    data = payload.get("data")
+    data = data if isinstance(data, dict) else {}
+    codes = {str(payload.get("code") or ""), str(data.get("code") or "")}
+    if codes & EXPIRED_DONE_CODES:
+        return True
+    message = " ".join(
+        str(part)
+        for part in (
+            payload.get("message"),
+            payload.get("detail"),
+            data.get("message"),
+            data.get("detail"),
+        )
+        if part
+    )
+    return any(marker in message for marker in EXPIRED_DONE_MARKERS)
+
 
 class ArenaError(RuntimeError):
     """平台返回非 0 code 或网络不可达。"""
@@ -451,6 +490,12 @@ class ArenaClient:
         `attempt_executed=False` = 上游根本没让这一轮跑起来（认证失败 / CLI 不存在）：
         服务端关掉 run 记真实原因、把 wake 按租约放回队列且**不消耗尝试额度**，
         所以这种收尾不能带 `run_id`（带了就等于宣告「跑过并交回执」）。
+
+        过期回执（run 已被超时代关、平台开了新一轮）服务端按 run_id 幂等拒绝：
+        新平台回 200 + `run_expired`，旧平台回 409/422。两种情况都归一成
+        `{"run_closed": False, "run_expired": True}` 返回，**不上抛**——这一轮的
+        结论已经没人要了，报错只会让旧包在日志里刷屏；也绝不能让本地误以为收尾
+        成功而去写对话（那会替新一轮发言）。
         """
         body: dict[str, Any] = {
             "session_id": session_id,
@@ -467,12 +512,17 @@ class ArenaClient:
             body["attempt_executed"] = False
         if usage:
             body.update(usage)
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            response = await client.post(
-                self._url("/agent/wake/done"), json=body, headers=self._headers
-            )
-            response.raise_for_status()
-            return self._unwrap(response.json())
+        response = await self._shared().post(
+            self._url("/agent/wake/done"), json=body, headers=self._headers
+        )
+        if _expired_done_response(response):
+            logger.info("wake.done 回执已过期，丢弃（不重试）：%s", session_id)
+            return {"run_closed": False, "run_expired": True, "idempotent": True}
+        response.raise_for_status()
+        fact = self._unwrap(response.json())
+        if fact.get("run_expired"):
+            logger.info("wake.done 回执已过期，丢弃（不重试）：%s", session_id)
+        return fact
 
     async def pending_directives(
         self, *, after_id: int | None = None, limit: int = 50

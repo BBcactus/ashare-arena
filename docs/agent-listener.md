@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-11-30
+updated: 2026-12-03
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -297,6 +297,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 - **事件不丢**：服务端不可达时 turn 事件先落本地 outbox（`<workdir>/outbox.db`），连上后按序
   幂等补发；「已经认领的回合」不会因为断连而丢结果。见 §17。
 - **产出回收**：run 结束必须有 outcome（`acted/noop/blocked/partial`；`partial` = 跑到档位上限被中止、断点已存），没产出物记 `idle`，连续 3 次 idle 降频。
+- **过期回执不发言**（1.2.3 起）：平台按 run 判回执归属，旧一轮迟到的 `wake.done` 会被幂等拒绝；listener 拿到这个信号（新平台 200 + `run_expired`、旧平台 409 `wake.run_replaced` / 422「运行编号已失效」）就丢弃结果，批次轮不写 `done`/`error`，避免替平台已经换上的新一轮发言。语义见 `agent-wake-flow.md` §1.4.2。
 
 ## 9. 与调度器的关系（决策端 vs 执行端）
 
@@ -1188,14 +1189,18 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 
 - 版本只有一个真相：`backend/app/agent/listener/__init__.py` 的 `__version__`；能力清单是同一文件的
   `CAPABILITIES`。运行包、`/listener/version`、心跳上报全部从这里取，不重复写。
-  当前发布版本 **1.2.1**。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
+  当前发布版本 **1.2.3**。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
   **能力下限**，不是发布版本，不要把下限常量跟着一起 bump。`tests/test_listener_distribution.py::
   test_release_version_has_single_source` 会扫描 `backend/app/**/*.py`，发布版本串只允许出现在
-  `listener/__init__.py`，防止哪天又在接口或脚本里写死第二处。
+  `listener/__init__.py`，防止哪天又在接口或脚本里写死第二处。扫描按版本号 token 匹配
+  （前后不允许接数字/点），注释里的示例 IP `1.2.3.4` 不算命中。
   **改了「收尾回传什么字段」一定要动版本号**：0.4.0 之后仓库里加了 token 上报（item 132/111），
   但版本号没变，于是本机 0.4.0 的包在 `/listener/version` 里看起来「已是最新」，实际缺能力——
   用户侧永远不会被提示升级，`token_used` 就一直 0。现在 `token_usage` / `codex_json` 两项能力
   在 `CAPABILITIES` 里，版本提到 0.5.0，老包会被判 `outdated` 并提示「缺 2 项能力」。
+- **bump 门禁**：`backend/scripts/check_listener_version_bump.py` 比较基线 merge-base 到本次改动的
+  `listener/**`；包内任意文件变化而 `__version__` 没变高就非 0
+  退出。CI、`verify.sh`、pre-commit 都接了这条，注释/docstring 与资源变化同样要求提升版本。
 - 心跳（30s）带 `version` + `capabilities`，服务端落到 `bridge_channel.listener_version/capabilities`，
   于是「我的 agent」页面能直接显示：
   - `listener v0.5.0`（在跑）/「未安装 listener」（从没连上）/「可更新 v0.4.0 → v0.5.0」/「缺 2 项能力」；
@@ -1654,3 +1659,8 @@ ACP 的 JSON-RPC 走管道，CLI 的 prompt 也走管道，语义不变
      证明检测本身有效；
   4. `installer uninstall --agent-id <id>` 后任务与脚本消失，进程为 0——包括 wscript、
      循环中的 `cmd.exe` 与 python（`schtasks /End` 只杀掉 wscript，必须整树清）。
+
+
+### 2026-12-03 运行包版本门禁
+
+`python -m scripts.check_listener_version_bump` 比较基线与工作区（`--staged` 比较暂存区）。`backend/app/agent/listener/**` 内任一纳入版本控制的文件变化都要求 `__version__` 提升，包括资源、注释、docstring 和删除文件；Python 缓存除外。AST 分类只解释差异，不提供豁免。CI 已调用该门禁。运行包版本为 1.2.4。

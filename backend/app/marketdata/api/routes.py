@@ -22,7 +22,7 @@ router = APIRouter(
 )
 
 PeriodQuery = Annotated[str, Query(pattern="^(1d|1w|1m)$")]
-CountQuery = Annotated[int, Query(ge=1, le=2000)]
+CountQuery = Annotated[int, Query(ge=1, le=20000)]
 AdjustQuery = Annotated[str, Query(pattern="^(qfq|hfq|none)$")]
 #: 交易日参数：同时收 `trade_date`（规范名）与 `date`（历史别名），见 shared/kernel/query.py。
 DateQuery = TradeDateParam
@@ -48,6 +48,8 @@ IndexGroupQuery = Annotated[str, Query(pattern="^(all|cn|hk|global|futures_fx)$"
 IndexGranularityQuery = Annotated[str, Query(pattern="^(1|5)$")]
 #: 指数分时根数上限：1 分钟 240 根 / 5 分钟 1000 根，交给用例与上游卡。
 IndexCountQuery = Annotated[int, Query(ge=1, le=1000)]
+#: 涨速窗口（秒）：与 application/get_speed.py 的上下限保持一致。
+WindowQuery = Annotated[int, Query(ge=30, le=600)]
 
 
 def _container(request: Request) -> MarketDataContainer:
@@ -102,9 +104,11 @@ async def get_kline(
     period: PeriodQuery = "1d",
     count: CountQuery = 100,
     adjust: AdjustQuery = "qfq",
+    full_history: bool = False,
 ):
     result = await _container(request).get_kline.execute(
-        code, period=period, count=count, adjust=adjust
+        code, period=period, count=count, adjust=adjust,
+        **({"full_history": True} if full_history else {}),
     )
     return api_ok(result.to_dict())
 
@@ -113,6 +117,30 @@ async def get_kline(
 async def get_minute(code: str, request: Request, trade_date: DateQuery = None):
     """个股分时：当日实时（1 分钟线），历史读 `kline_minute`（5 分钟线）。"""
     result = await _container(request).get_minute.execute(code, trade_date=trade_date)
+    return api_ok(result.to_dict())
+
+
+@router.get("/speed/{code}")
+async def get_speed(code: str, request: Request, window_seconds: WindowQuery = 60):
+    """个股涨速：`P_t / P_{t-window} - 1`，用 1 分钟线本地算，不落库。
+
+    返回里的 `speed_pct` 是比例（0.0123 = +1.23%）；`window_seconds` 是实际跨度，
+    停牌/午休造成缺口时会大于请求值。
+    """
+    result = await _container(request).get_speed.execute(code, window_seconds=window_seconds)
+    return api_ok(result.to_dict())
+
+
+@router.get("/sector-speed/{code}")
+async def get_sector_speed(code: str, request: Request, window_seconds: WindowQuery = 120):
+    """板块涨速：成分股涨跌幅均值（算术平均）在 `window` 内的变化。
+
+    数据来自本地 `sector_flow_tick`（盘中约每 2 分钟一拍），实时算、不落库；
+    `code` 是板块代码 `BKxxxx`，不是个股代码。
+    """
+    result = await _container(request).get_sector_speed.execute(
+        code, window_seconds=window_seconds
+    )
     return api_ok(result.to_dict())
 
 
@@ -151,9 +179,11 @@ async def get_index_kline(
     request: Request,
     period: PeriodQuery = "1d",
     count: CountQuery = 100,
+    full_history: bool = False,
 ):
     result = await _container(request).get_index_kline.execute(
-        index, period=period, count=count
+        index, period=period, count=count,
+        **({"full_history": True} if full_history else {}),
     )
     return api_ok(result.to_dict())
 
@@ -376,7 +406,7 @@ async def sector_board(
 ) -> dict:
     """板块榜（本地库）：成交额占比 + 水位 + 分位；sort=share/change/zt。
 
-    用例返回该 kind 全量（行业 496 / 概念 500），分页只在这里做；`total` 是板块总数。
+    用例返回该 kind 全量，分页只在这里做；`total` 是板块总数。
     旧 `limit` 参数已移除（它只切到 600，单 kind 从未触顶，却让 total 变成截断后的条数）。
     """
     container = _container(request)
@@ -660,14 +690,20 @@ async def get_auction(
     limit: int | None = None,
     page: PageQuery = 1,
     page_size: PageSizeQuery | None = None,
+    code: Annotated[
+        str | None, Query(min_length=6, max_length=12, description="单票代码；给了就只查该票")
+    ] = None,
 ):
     """集合竞价榜：按竞价额倒序，`total` 是当日全市场条数（真库 5523）。
 
     `limit` 是旧前端传的「一页多少条」，等价于首页 `page_size`；翻页用 page。
+    带 `code` 时返回单票（`rows` 一条）；数据来自本地 `auction_daily`，
+    09:31 竞价窗口结束后照样能读当日已落库结果。
     """
     result = await _container(request).get_auction.execute(
         trade_date=trade_date,
         page=page,
         page_size=page_size or limit or 50,
+        code=code,
     )
     return api_ok(result.to_dict())

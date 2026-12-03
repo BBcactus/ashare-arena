@@ -69,7 +69,7 @@ export function SectorRankList({
                 {formatRatioPct(row.change_pct)}
               </span>
               <span className="hidden w-9 shrink-0 text-right text-[10px] tabular-nums text-muted-foreground sm:block">
-                {row.zt_count ? `${row.zt_count}停` : "—"}
+                {row.zt_count != null ? `${row.zt_count}停` : "—"}
               </span>
               <span className="hidden w-9 shrink-0 text-right text-[10px] tabular-nums text-muted-foreground sm:block">
                 <Tooltip>

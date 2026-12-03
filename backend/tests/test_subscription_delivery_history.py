@@ -63,7 +63,14 @@ async def test_owner_delivery_history_and_cadence(api_client, monkeypatch):
             }
             reread = await api_client.get(f"/api/v1/my/agents/{agent}/subscription")
             assert reread.json()["data"]["budget"] == limited.json()["data"]["budget"]
-            assert (await api_client.patch(budget_url, json={"max_wakes_per_day": 0})).status_code == 422
+            unlimited = await api_client.patch(budget_url, json={"max_wakes_per_day": 0, "max_tokens_per_day": 0})
+            assert unlimited.status_code == 200, unlimited.text
+            assert unlimited.json()["data"]["budget"]["max_wakes_per_day"] == 0
+            assert unlimited.json()["data"]["budget"]["max_tokens_per_day"] == 0
+            for invalid in (-1, 1.5, True):
+                assert (await api_client.patch(budget_url, json={"max_wakes_per_day": invalid})).status_code == 422
+            # 后面的派送回执仍验证有限预算，恢复为两次。
+            assert (await api_client.patch(budget_url, json={"max_wakes_per_day": 2})).status_code == 200
             publisher = PublishEvent(SqlEventStore(session))
 
             def news(key):
@@ -228,7 +235,11 @@ async def test_mixed_feed_receipts_retry_and_expiry(api_client, monkeypatch):
             retry, = await claim()
             assert retry["run_id"] != batch["run_id"] and retry["wake_id"] == batch["wake_id"]
             assert [e["event_id"] for e in retry["event_payload"]["events"]] == [first.event.id]
-            assert (await done(batch, event_results=[tick_ack])).status_code == 422
+            # 旧一轮的迟到回执：按 run_id 幂等拒绝（200 + run_expired），不再 422 刷噪音，
+            # 也不许碰正在跑的 retry（下一段用 retry 正常收尾来证明它没被关掉）。
+            stale = await done(batch, event_results=[tick_ack])
+            assert stale.status_code == 200, stale.text
+            assert stale.json()["data"]["run_expired"] is True
             acted = [{"event_id": first.event.id, "outcome": "acted", "summary": "计划已更新"}]
             for _ in range(2):
                 ack = (await done(retry, event_results=acted)).json()["data"]

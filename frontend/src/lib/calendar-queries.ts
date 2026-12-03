@@ -1,3 +1,4 @@
+import { fetchCalendarPortfolio } from "@/lib/calendar-api";
 import type { AgentId } from "@/lib/identity-ids";
 /**
  * 日历查询 hook。queryKey 约定：`['user', 'calendar', from, to, agentId]`——
@@ -59,4 +60,10 @@ export function useDeleteOwnerEntry() {
       void qc.invalidateQueries({ queryKey: ["user", "calendar"] });
     },
   });
+}
+
+
+export function useCalendarPortfolio(day: string | null, agentId: AgentId | null) {
+  const token = useAuthStore((state) => state.token);
+  return useQuery({ queryKey: ["user", "calendar", "portfolio", day, agentId], queryFn: () => fetchCalendarPortfolio(day!, agentId), enabled: !!token && !!day, staleTime: 30_000, retry: false });
 }

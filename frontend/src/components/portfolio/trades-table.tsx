@@ -1,3 +1,4 @@
+import { StockLink } from "@/components/market/stock-link";
 import { EmptyState } from "@/components/market/data-state";
 import {
   Table,
@@ -7,14 +8,12 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { formatPrice, formatTime, sideClass } from "@/lib/format";
+import { formatPrice, formatTradeTime, sideClass } from "@/lib/format";
 import type { TradeItem } from "@/lib/types";
 
 export function TradesTable({ trades }: { trades: TradeItem[] }) {
   if (trades.length === 0) {
-    return (
-      <EmptyState message="暂无成交" />
-    );
+    return <EmptyState message="暂无成交" />;
   }
 
   return (
@@ -26,7 +25,9 @@ export function TradesTable({ trades }: { trades: TradeItem[] }) {
           <TableHead>方向</TableHead>
           <TableHead className="text-right tabular-nums">成交价</TableHead>
           <TableHead className="text-right tabular-nums">数量</TableHead>
-          <TableHead className="hidden text-right tabular-nums sm:table-cell">金额</TableHead>
+          <TableHead className="hidden text-right tabular-nums sm:table-cell">
+            金额
+          </TableHead>
           <TableHead className="text-right tabular-nums">费用</TableHead>
         </TableRow>
       </TableHeader>
@@ -34,9 +35,11 @@ export function TradesTable({ trades }: { trades: TradeItem[] }) {
         {trades.map((trade) => (
           <TableRow key={trade.id}>
             <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
-              {formatTime(trade.traded_at)}
+              {formatTradeTime(trade.traded_at)}
             </TableCell>
-            <TableCell className="font-medium">{trade.code}</TableCell>
+            <TableCell className="font-medium">
+              <StockLink code={trade.code} name={trade.name} />
+            </TableCell>
             <TableCell>
               <span className={sideClass(trade.side)}>
                 {trade.side === "buy" ? "买入" : "卖出"}

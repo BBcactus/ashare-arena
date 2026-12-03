@@ -25,12 +25,17 @@ from app.shared.kernel.time import now_cn
 logger = logging.getLogger(__name__)
 
 RepoScope = Callable[[], AbstractAsyncContextManager[object]]
-#: `secids -> {secid: IndexQuote}`。容器注入 `EastmoneyAdapter.get_index_quotes`；
+#: `secids -> {secid: IndexQuote}`。容器注入 `IndexQuoteCache.get`（10s 进程缓存；
+#: routed 模式下底层是 `INDEX_QUOTE` 能力路由，东财失败整组切腾讯）。
 #: 上游不可用时抛异常，由用例降级为「只回日线」。
 LiveQuotes = Callable[[list[str]], Awaitable[dict[str, IndexQuote]]]
 
 GROUPS = index_catalog.GROUPS
 GROUP_LABELS = index_catalog.GROUP_LABELS
+
+#: 腾讯 `INDEX_QUOTE` 覆盖的 6 个指数（与 `tencent.INDEX_SYMBOLS` 同步），
+#: 只用于 `live_missing` 文案：切到备源后其余指数会缺报价，必须说清是覆盖范围。
+TENCENT_INDEX_COVERAGE = "上证/深成/创业板/科创50/北证50/沪深300"
 
 _EVIDENCE = (
     "本地库 index_kline / overseas_kline；国内由每日 index 采集写入（15:05 后定格），"
@@ -39,6 +44,22 @@ _EVIDENCE = (
     "报价时间戳须晚于日线才采用）；"
     "涨跌幅 = close/prev_close-1"
 )
+
+
+def _live_missing_reason(quotes: dict[str, IndexQuote]) -> str:
+    """「实时源没这只指数」的原因：区分上游没给 vs 备源覆盖不到。
+
+    `INDEX_QUOTE` 整组切到腾讯后（partial：只覆盖 6 个指数），非这 6 个标的与
+    全部外盘都会缺报价。整批都来自腾讯时必须让调用方知道是**覆盖范围**而不是
+    上游异常，否则会把「备源本来就没有」误读成「盘中行情停摆」。
+    """
+    sources = {getattr(quote, "source", None) for quote in quotes.values()}
+    if sources == {"tencent"}:
+        return (
+            "实时源无该指数报价（备源腾讯仅覆盖 6 个指数："
+            f"{TENCENT_INDEX_COVERAGE}）"
+        )
+    return "实时源无该指数报价"
 
 
 class ListIndexes:
@@ -233,7 +254,7 @@ class ListIndexes:
         for defn, item in wanted:
             quote = quotes.get(defn.secid)
             if quote is None:
-                item["live_missing"] = "实时源无该指数报价"
+                item["live_missing"] = _live_missing_reason(quotes)
                 continue
             item["live_missing"] = self._apply_quote(defn, item, quote, now)
 
@@ -284,16 +305,23 @@ class ListIndexes:
         item["price"] = price
         item["close"] = price
         item["prev_close"] = prev_close
-        if quote.high is not None:
-            item["high"] = _float(quote.high)
-        if quote.low is not None:
-            item["low"] = _float(quote.low)
+        same_day = _parse_date(item.get("trade_date")) == index_catalog.session_trade_date(
+            defn, quote.as_of
+        )
+        for field in ("open", "high", "low"):
+            value = getattr(quote, field)
+            item[field] = (
+                _float(value) if value is not None else item.get(field) if same_day else None
+            )
         # 开盘价必须跟实时报价一起换：库里那根日线是**上一交易日**的，只叠 price/high/low
         # 而漏了 open，就会出现「open 是上周五、high/low 是今天」的越界
         # （2026-11-30 现场：sh open=3482.38 < 今日 low=3592.51，物理不可能）。
-        # quote.open 为 None（上游缺口/校验越界）时置 None —— 宁可缺口，也不拿上一交易日的
-        # open 冒充今日开盘价。
-        item["open"] = _float(quote.open)
+        # quote.open 缺失时仅保留同日 index_kline.open；不得拿上一交易日的 open 冒充。
+        if item["open"] is not None and (
+            (item["low"] is not None and item["open"] < item["low"])
+            or (item["high"] is not None and item["open"] > item["high"])
+        ):
+            item["open"] = None
         item["change"] = _round(price - prev_close) if prev_close is not None else None
         item["change_pct"] = change_pct if change_pct is not None else _pct(price, prev_close)
         item["as_of"] = _iso(quote.as_of)

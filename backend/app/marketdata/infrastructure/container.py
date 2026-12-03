@@ -54,6 +54,7 @@ from app.marketdata.application.get_snapshot import (
     GetZtPool,
     GetZtReasons,
 )
+from app.marketdata.application.get_speed import GetSectorSpeed, GetStockSpeed
 from app.marketdata.application.lhb_history import (
     GetLhbDates,
     GetLhbProfiles,
@@ -116,7 +117,9 @@ from app.marketdata.infrastructure.routed_ports import (
     RoutedDailySnapshotPort,
     RoutedIndexQuotePort,
     RoutedKlinePort,
+    RoutedMinutePort,
     RoutedNewsSource,
+    RoutedOverseasPort,
     RoutedQuotePort,
     RoutedSectorFlowPort,
     RoutedSnapshotPort,
@@ -211,6 +214,10 @@ class MarketDataContainer:
         self.get_market_session: GetMarketSession | None = None
         self.get_quotes: GetQuotes | None = None
         self.get_depth: GetDepth | None = None
+        # 这两个用例只依赖必装端口（主源 / 仓储），装配完成前不会被路由访问，
+        # 类型上不给 Optional，免得调用方每次都要断言（见 routes 的 _container 守卫）。
+        self.get_speed: GetStockSpeed
+        self.get_sector_speed: GetSectorSpeed
         self.get_kline: GetKline | None = None
         self.get_index_kline: GetIndexKline | None = None
         self.list_indexes: ListIndexes | None = None
@@ -248,6 +255,9 @@ class MarketDataContainer:
         self.source_kline_port: Any = None
         self.source_snapshot_port: Any = None
         self.source_sector_flow_port: Any = None
+        # 批量分钟/外盘：批量同步专用，读接口仍走 primary/kline_port（见 start()）。
+        self.source_minute_port: Any = None
+        self.source_overseas_port: Any = None
 
     def _source(
         self, name: str, plugins: str, *, capability: DataCapability | None = None
@@ -481,8 +491,6 @@ class MarketDataContainer:
             else None
         )
 
-        self.calendar = EastmoneyCalendarAdapter(self.primary, cache=self.cache)
-
         # 板块资金流备源 / 指数 K 线备源
         self.sina = self._source("sina", plugins)
         self.sina_kline = self._source(
@@ -551,12 +559,27 @@ class MarketDataContainer:
             self.source_quote_port = RoutedQuotePort(self.source_router)
             self.source_kline_port = RoutedKlinePort(self.source_router)
             self.source_sector_flow_port = RoutedSectorFlowPort(self.source_router)
+            self.source_minute_port = RoutedMinutePort(self.source_router)
+            self.source_overseas_port = RoutedOverseasPort(self.source_router)
         else:
             # legacy 固定顺序降级（P3 provenance 在仓储写入口统一 resolve）。
             self.source_snapshot_port = self.primary
             self.source_quote_port = _fold_quote(quote_ports)
             self.source_kline_port = LegacyKlineFailover(*kline_ports)
             self.source_sector_flow_port = SourceTaggedPort("sina", self.sina)
+            # 批量分钟/外盘在 legacy 仍是主源直连，与 P5.5 之前逐字节一致；
+            # 记源代理由 `run_sync._batch_port` 统一套（同 seal 的处理）。
+            self.source_minute_port = self.primary
+            self.source_overseas_port = self.primary
+
+        # 日历从沪深 300 指数日线倒推交易日：必须接 `source_kline_port` 而不是裸
+        # `self.primary`。东财指数日线被封时，routed 模式会切 KLINE_INDEX 的备源、
+        # legacy 模式按 `marketdata_fallback_sources` 顺序降级；挂 primary 则整链失败，
+        # 把「日历不可用」放大成当日快照与多个依赖日历的任务一起退化。
+        # `EastmoneyCalendarAdapter` 是历史命名，构造参数就是 `KlinePort`（改名另议）。
+        self.calendar = EastmoneyCalendarAdapter(
+            self.source_kline_port, cache=self.cache
+        )
 
         # 盘后读库：池子/龙虎榜/板块在数据定格后直接读 PG，减少上游调用；K 线同理。
         # 只给「读接口」用，不要交给 Sync*（见上）。
@@ -583,9 +606,9 @@ class MarketDataContainer:
         self.get_market_session = GetMarketSession()
         self.get_quotes = GetQuotes(self.quote_port)
         self.get_depth = GetDepth(self.depth_port)
-        self.get_kline = GetKline(self.kline_port)
+        self.get_kline = GetKline(self.kline_port, history_port=DbKlineAdapter(session_scope))
         # 指数日线：国内读 index_kline / 外盘读 overseas_kline，按目录里的 series 分派。
-        self.get_index_kline = GetIndexKline(self.kline_port, market_repo_scope)
+        self.get_index_kline = GetIndexKline(self.kline_port, market_repo_scope, history_port=DbKlineAdapter(session_scope))
         self.get_zt_reasons = GetZtReasons(
             LockedFirstZtReasons(self.db_snapshot, self.ths), self.calendar
         )
@@ -728,6 +751,9 @@ class MarketDataContainer:
         self.get_minute = GetMinuteBars(
             self.primary, self.kline_port, market_repo_scope, self.calendar
         )
+        # 涨速实时算、不落库：个股读 1 分钟线，板块读 sector_flow_tick 最近两拍
+        self.get_speed = GetStockSpeed(self.primary)
+        self.get_sector_speed = GetSectorSpeed(market_repo_scope)
         # 个股日线回补：只补缺不覆盖，bootstrap / 每日定时 / 数据健康修复共用。
         # 当日截面走东财批量 clist（60 个请求 vs 逐只 5900 个），所以只在主源是
         # 东财时启用——混源会把东财价写进别家口径的 kline_daily。

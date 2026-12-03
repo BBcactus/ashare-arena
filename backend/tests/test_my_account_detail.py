@@ -591,3 +591,23 @@ async def test_activity_counts_match_real_rows() -> None:
             await session.rollback()
     finally:
         await engine.dispose()
+
+
+@pytest.mark.parametrize("opening,expected", [("100000.00", -5000.0), ("94000.00", 1000.0), (None, None)])
+def test_today_pnl_is_equity_minus_day_start(opening, expected) -> None:
+    account = _account(cash="90000.00")
+    account.day_start_equity = Decimal(opening) if opening is not None else None
+    payload = binding_routes._account_payload(account, market_value=Decimal("5000.00"))
+    assert payload["today_pnl"] == expected
+    assert payload["total_pnl"] == -5000.0
+
+
+async def test_account_list_exposes_today_pnl_and_open_position_count(monkeypatch) -> None:
+    repo = _playbook_repo(agent_key="daban")
+    repo.accounts[1].day_start_equity = Decimal("95000.00")
+    _allow(monkeypatch, {1})
+    payload = await binding_routes.my_accounts(_user(1), _request(FakeContainer(repo, FakeMarket())), include_archived=False)
+    item = next(item for item in payload["data"]["items"] if item["account_id"] == 1)
+    assert item["position_count"] == 0
+    assert item["equity"] == 90000.0
+    assert item["today_pnl"] == -5000.0

@@ -347,6 +347,59 @@ class SectorMember(Base):
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 
+class SectorMemberSnapshotBatch(Base):
+    """按观测日归档成分，禁止把当前名单回填成过去某天。"""
+
+    __tablename__ = "sector_member_snapshot_batch"
+    board_code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    snapshot_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    board_name: Mapped[str | None] = mapped_column(TEXT)
+    kind: Mapped[str | None] = mapped_column(TEXT)
+    member_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    expected_boards: Mapped[int] = mapped_column(Integer, nullable=False)
+    as_of: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    source: Mapped[str] = mapped_column(TEXT, nullable=False)
+
+
+class SectorMemberSnapshot(Base):
+    __tablename__ = "sector_member_snapshot"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["board_code", "snapshot_date"],
+            [
+                "sector_member_snapshot_batch.board_code",
+                "sector_member_snapshot_batch.snapshot_date",
+            ],
+            ondelete="CASCADE",
+        ),
+    )
+    board_code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    snapshot_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    as_of: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+
+
+class SectorDailyLocal(Base):
+    """独立的本地成分成交额/水位历史；不是官方板块指数 K 线。"""
+
+    __tablename__ = "sector_daily_local"
+    __table_args__ = (Index("ix_sector_daily_local_date_kind", "trade_date", "kind"),)
+    board_code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)
+    board_name: Mapped[str | None] = mapped_column(TEXT)
+    amount: Mapped[Decimal | None] = mapped_column(AMOUNT)
+    share: Mapped[Decimal | None] = mapped_column(RATIO)
+    member_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    priced_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    universe_complete: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    source: Mapped[str] = mapped_column(TEXT, nullable=False)
+    as_of: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+
+
 class SectorMeta(Base):
     """板块名称与拼音索引（板块名散落在 sector_daily/sector_member，搜索需要一处唯一来源）。"""
 
@@ -557,7 +610,7 @@ class EmotionDaily(Base):
 
 
 class SealSnapshot(Base):
-    """封单快照：4 个时点（10:00/11:00/14:30/15:00）拉涨停池，错过的时点不补。"""
+    """封单快照：5 个时点（10:00/11:00/13:30/14:30/15:00）拉涨停池，错过的时点不补。"""
 
     __tablename__ = "seal_snapshot"
     __table_args__ = (Index("ix_seal_snapshot_date_slot", "trade_date", "slot"),)

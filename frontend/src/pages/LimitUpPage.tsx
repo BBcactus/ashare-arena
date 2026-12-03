@@ -1,5 +1,10 @@
+import { DataTable } from "@/components/ui/data-table";
 import { PageHeader } from "@/components/layout/page-header";
-import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
+import {
+  EmptyState,
+  ErrorState,
+  TableSkeleton,
+} from "@/components/market/data-state";
 import { MobileDataCards } from "@/components/market/mobile-data-cards";
 import { useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -8,7 +13,13 @@ import { ChevronLeft, ChevronRight } from "lucide-react";
 import { FactorPanel, LimitUpBoard } from "@/components/market/limit-up-board";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardTitle, CardHeaderRow } from "@/components/ui/card";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardTitle,
+  CardHeaderRow,
+} from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import {
   Table,
@@ -18,7 +29,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import type { LadderStockItem, PoolFact } from "@/lib/types";
+import type { LadderStockItem, LadderLevelItem, PoolFact } from "@/lib/types";
 import {
   useBrokenBoardPool,
   useEmotion,
@@ -82,45 +93,64 @@ function PoolList({
             { label: "代码", value: row.code },
             { label: "名称", value: row.name },
             { label: "现价", value: formatPrice(row.price) },
-            { label: "涨跌幅", value: formatRatioPct(row.change_pct, 2), className: changeClass(row.change_pct) },
+            {
+              label: "涨跌幅",
+              value: formatRatioPct(row.change_pct, 2),
+              className: changeClass(row.change_pct),
+            },
             { label: extraLabel, value: extraValue(row) },
             { label: "行业", value: row.sector ?? "—" },
           ],
         }))}
       />
       <div className="hidden sm:block">
-      <Table className="min-w-[640px]">
-        <TableHeader className="sticky top-0 z-10 bg-card">
-          <TableRow>
-            <TableHead className="w-16">代码</TableHead>
-            <TableHead>名称</TableHead>
-            <TableHead className="text-right tabular-nums">现价</TableHead>
-            <TableHead className="text-right tabular-nums">涨跌幅</TableHead>
-            <TableHead className="text-right tabular-nums">{extraLabel}</TableHead>
-            <TableHead>行业</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {rows.map((row) => (
-            <TableRow
-              key={row.code}
-              className="cursor-pointer"
-              onClick={() => selectStock(row.code)}
-            >
-              <TableCell className="tabular-nums text-xs text-muted-foreground">{row.code}</TableCell>
-              <TableCell className="text-xs font-medium">{row.name}</TableCell>
-              <TableCell className="tabular-nums text-right text-xs">{formatPrice(row.price)}</TableCell>
-              <TableCell className={cn("tabular-nums text-right text-xs", changeClass(row.change_pct))}>
-                {formatRatioPct(row.change_pct, 2)}
-              </TableCell>
-              <TableCell className="tabular-nums text-right text-xs">{extraValue(row)}</TableCell>
-              <TableCell className="max-w-[140px] truncate text-xs text-muted-foreground">
-                {row.sector ?? "—"}
-              </TableCell>
+        <Table className="min-w-[640px]">
+          <TableHeader className="sticky top-0 z-10 bg-card">
+            <TableRow>
+              <TableHead className="w-16">代码</TableHead>
+              <TableHead>名称</TableHead>
+              <TableHead className="text-right tabular-nums">现价</TableHead>
+              <TableHead className="text-right tabular-nums">涨跌幅</TableHead>
+              <TableHead className="text-right tabular-nums">
+                {extraLabel}
+              </TableHead>
+              <TableHead>行业</TableHead>
             </TableRow>
-          ))}
-        </TableBody>
-      </Table>
+          </TableHeader>
+          <TableBody>
+            {rows.map((row) => (
+              <TableRow
+                key={row.code}
+                className="cursor-pointer"
+                onClick={() => selectStock(row.code)}
+              >
+                <TableCell className="tabular-nums text-xs text-muted-foreground">
+                  {row.code}
+                </TableCell>
+                <TableCell className="text-xs font-medium">
+                  {row.name}
+                </TableCell>
+                <TableCell className="tabular-nums text-right text-xs">
+                  {formatPrice(row.price)}
+                </TableCell>
+                <TableCell
+                  className={cn(
+                    "tabular-nums text-right text-xs",
+                    changeClass(row.change_pct),
+                  )}
+                >
+                  {formatRatioPct(row.change_pct, 2)}
+                </TableCell>
+                <TableCell className="tabular-nums text-right text-xs">
+                  {extraValue(row)}
+                </TableCell>
+                <TableCell className="max-w-[140px] truncate text-xs text-muted-foreground">
+                  {row.sector ?? "—"}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
       </div>
     </div>
   );
@@ -132,7 +162,11 @@ function PoolList({
  * 日期走 URL `?date=`（空 = 最新交易日），可选区间由 `/market/limit-up/dates` 给出。
  */
 export function LimitUpPage() {
-  const [pool, setPool] = useState<PoolKey>("zt");
+  const [pool, setPool] = useState<PoolKey>(() => {
+    const p = new URLSearchParams(window.location.search).get("pool");
+    return p === "zb" || p === "dt" || p === "sprint" ? p : "zt";
+  });
+  const [view, setView] = useState<"ladder" | "list">("ladder");
   const [selected, setSelected] = useState<LadderStockItem | null>(null);
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -160,9 +194,12 @@ export function LimitUpPage() {
   const dates = datesQuery.data?.fact?.dates ?? [];
   const storedLatest = dates[0] ?? "";
   const earliest = dates[dates.length - 1] ?? "";
-  const activeDate = dateParam || fact?.trade_date || storedLatest || beijingToday();
+  const activeDate =
+    dateParam || fact?.trade_date || storedLatest || beijingToday();
   const upperDate =
-    fact?.trade_date && fact.trade_date > storedLatest ? fact.trade_date : storedLatest;
+    fact?.trade_date && fact.trade_date > storedLatest
+      ? fact.trade_date
+      : storedLatest;
   const dateIndex = dates.indexOf(activeDate);
   const prevDate =
     dateIndex >= 0 ? (dates[dateIndex + 1] ?? "") : shiftDay(activeDate, -1);
@@ -267,7 +304,8 @@ export function LimitUpPage() {
             </CardTitle>
             <CardDescription>
               {fact?.trade_date ?? "-"} · 涨停 {counts.zt ?? "-"} 家 · 炸板{" "}
-              {counts.zb ?? "-"} · 跌停 {counts.dt ?? "-"} · 最高 {fact?.max_days ?? "-"} 板
+              {counts.zb ?? "-"} · 跌停 {counts.dt ?? "-"} · 最高{" "}
+              {fact?.max_days ?? "-"} 板
               {emotionFact ? ` · 情绪 ${emotionFact.sentiment}` : ""}
             </CardDescription>
             <div className="flex flex-wrap items-center gap-1">
@@ -311,14 +349,35 @@ export function LimitUpPage() {
                 </Button>
               ) : null}
               {datesQuery.isSuccess && dates.length <= 1 ? (
-                <span className="text-[10px] text-muted-foreground">暂无更早数据</span>
+                <span className="text-[10px] text-muted-foreground">
+                  暂无更早数据
+                </span>
               ) : null}
             </div>
           </div>
-
         </CardHeaderRow>
         <CardContent className="space-y-3">
           <div className="flex flex-wrap items-center gap-1.5">
+            {pool === "zt" ? (
+              <div className="ml-auto flex gap-1">
+                {(
+                  [
+                    ["ladder", "天梯"],
+                    ["list", "列表"],
+                  ] as const
+                ).map(([value, label]) => (
+                  <Button
+                    key={value}
+                    size="sm"
+                    variant={view === value ? "secondary" : "ghost"}
+                    aria-pressed={view === value}
+                    onClick={() => setView(value)}
+                  >
+                    {label}
+                  </Button>
+                ))}
+              </div>
+            ) : null}
             {POOL_TABS.map((tab) => (
               <Button
                 key={tab.key}
@@ -329,7 +388,9 @@ export function LimitUpPage() {
               >
                 {tab.label}
                 {counts[tab.key] != null ? (
-                  <span className="tabular-nums ml-1 opacity-70">{counts[tab.key]}</span>
+                  <span className="tabular-nums ml-1 opacity-70">
+                    {counts[tab.key]}
+                  </span>
                 ) : null}
               </Button>
             ))}
@@ -343,12 +404,67 @@ export function LimitUpPage() {
 
           {pool === "zt" ? (
             <div className="grid min-h-[520px] gap-3 lg:grid-cols-[minmax(0,1fr)_360px]">
-              <LimitUpBoard
-                data={fact}
-                isLoading={ladder.isLoading}
-                selected={selected}
-                onSelect={setSelected}
-              />
+              {view === "ladder" ? (
+                <LimitUpBoard
+                  data={fact}
+                  isLoading={ladder.isLoading}
+                  selected={selected}
+                  onSelect={setSelected}
+                />
+              ) : (
+                <DataTable<LadderStockItem & { days: number }>
+                  storageKey="ashare.limit-up.table.v1"
+                  rows={(
+                    (fact?.ladder ?? []) as unknown as LadderLevelItem[]
+                  ).flatMap((level) =>
+                    level.stocks.map((stock) => ({
+                      ...stock,
+                      days: level.days,
+                    })),
+                  )}
+                  rowKey={(row) => row.code}
+                  onRowClick={(row) => setSelected(row)}
+                  columns={[
+                    {
+                      key: "code",
+                      label: "代码",
+                      width: 90,
+                      value: (r) => r.code,
+                    },
+                    {
+                      key: "name",
+                      label: "名称",
+                      width: 120,
+                      value: (r) => r.name,
+                    },
+                    {
+                      key: "days",
+                      label: "连板",
+                      width: 80,
+                      value: (r) => r.days,
+                    },
+                    {
+                      key: "price",
+                      label: "现价",
+                      value: (r) => Number(r.price),
+                      render: (r) => formatPrice(r.price),
+                    },
+                    {
+                      key: "change",
+                      label: "涨跌幅",
+                      value: (r) => Number(r.change_pct),
+                      render: (r) => formatRatioPct(r.change_pct),
+                    },
+                    { key: "sector", label: "行业", value: (r) => r.sector },
+                    {
+                      key: "reason",
+                      label: "涨停原因",
+                      width: 260,
+                      value: (r) => r.reason,
+                    },
+                  ]}
+                />
+              )}
               <FactorPanel stock={selected} />
             </div>
           ) : null}
@@ -358,7 +474,9 @@ export function LimitUpPage() {
               isLoading={broken.isLoading}
               empty={dateParam ? "该日无炸板" : "今日暂无炸板"}
               extraLabel="炸板次数"
-              extraValue={(row) => `${row.open_times ?? row.break_count ?? 0} 次`}
+              extraValue={(row) =>
+                `${row.open_times ?? row.break_count ?? 0} 次`
+              }
             />
           ) : null}
           {pool === "dt" ? (
@@ -373,7 +491,9 @@ export function LimitUpPage() {
           {pool === "sprint" ? (
             <div className="space-y-2">
               {dateParam ? (
-                <p className="text-xs text-muted-foreground">强势股仅展示当日实时，无历史</p>
+                <p className="text-xs text-muted-foreground">
+                  强势股仅展示当日实时，无历史
+                </p>
               ) : null}
               <PoolList
                 data={sprint.data?.fact ?? null}

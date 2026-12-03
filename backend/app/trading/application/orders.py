@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, time
 from decimal import Decimal
@@ -45,6 +46,16 @@ from app.trading.application.contest_gate import ensure_contest_trading_open
 from app.trading.application.events import order_event, rejected_event
 from app.trading.application.kill_switch import ensure_not_killed
 from app.trading.application.mandate import ensure_day_start_equity
+from app.trading.application.protection import (
+    bind_protection,
+    on_child_terminal,
+    on_parent_terminal,
+    protection_summary,
+    trigger_payload,
+)
+from app.trading.application.protection import (
+    cancel as cancel_trigger_legs,
+)
 from app.trading.application.session_window import CODE_HELD_QUOTA_EXCEEDED, ensure_held_window
 from app.trading.domain.account_rules import check_account_rules
 from app.trading.domain.anomaly import CODE_ANOMALY_PAUSE
@@ -57,7 +68,6 @@ from app.trading.domain.mandate import (
     check_mandate,
     equity_snapshot,
 )
-from app.trading.domain.matching import check_price
 from app.trading.domain.models import (
     Account,
     AccountBinding,
@@ -69,11 +79,15 @@ from app.trading.domain.models import (
     money,
 )
 from app.trading.domain.ports import MarketReadPort, TradingRepository
+from app.trading.domain.price_band import check_price
 from app.trading.domain.rejections import scope_of
 
 #: 角色闸门拒单码（item 111 / S2）：角色没开交易，开仓被最外层拒。
 #: **撤单与平仓不走这条**——见 `place_order` 里的判据与 `docs/role-kinds.md` §闸门。
 CODE_ROLE_TRADING_DISABLED = "role.trading_disabled"
+
+#: 触发引擎 stale 拒单码（§5.12 风险第 1 行）：保护会静默失效，带 protect 的新 BUY 暂不允许。
+CODE_PROTECTION_UNAVAILABLE = "risk.protection_unavailable"
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +108,13 @@ class PlaceOrderCommand:
     session_id: str | None = None
     # agent 上的每日自主下单上限（`agent.max_held_orders_per_day`）；None 走 settings 兜底
     held_order_quota: int | None = None
+    # 执行链 §4.2：归因与排序。`risk_trigger` = 保护子单，跳过交易类闸门（§3.3）。
+    origin: str = "agent"
+    priority: int = 100
+    #: 保护子单回指触发单（`origin == "risk_trigger"` 时必填，§4.2）
+    parent_trigger_id: int | None = None
+    #: OCO 绑定参数（仅在 `origin == "agent"` 的 BUY 上生效，§5.2）
+    protect: dict | None = None
 
 
 def is_held(cmd: PlaceOrderCommand) -> bool:
@@ -267,6 +288,30 @@ def _order_fact(order: Order, account: Account, **extra) -> dict:
     return payload
 
 
+def _ensure_protection_available(health: dict) -> None:
+    """触发引擎 stale 时拒绝「带 protect 的新 BUY」（§5.12 风险第 1 行）。
+
+    为什么只拒带 `protect` 的 BUY：`protect` 是 opt-in，只有它承诺了「成交后自动
+    止损/止盈」；引擎失效时这张单会变成裸仓，必须拦。不带 protect 的买单不依赖
+    引擎，拦它属于误伤；SELL 更不拦（平仓永远放行，否则会造出裸仓）。
+    """
+    if not health.get("stale"):
+        return
+    last_ok = health.get("last_ok_at")
+    raise Forbidden(
+        "触发引擎已失效，带保护的委托无法保证止损/止盈；暂不能开新仓",
+        code=CODE_PROTECTION_UNAVAILABLE,
+        detail={
+            "last_ok_at": last_ok.isoformat() if isinstance(last_ok, datetime) else last_ok,
+            "last_ok_age_seconds": health.get("last_ok_age_seconds"),
+            "stale_threshold_seconds": health.get("stale_threshold_seconds"),
+            "engine_state": health.get("state"),
+            "last_error": health.get("last_error"),
+            "hint": "先平仓或等待引擎恢复；恢复后重试，不要反复重试",
+        },
+    )
+
+
 async def place_order(
     repo: TradingRepository,
     market: MarketReadPort,
@@ -275,12 +320,16 @@ async def place_order(
     *,
     principal_id: UUID | None = None,
     now: datetime | None = None,
+    protection_health: Callable[[], dict] | None = None,
 ) -> ToolResult:
     now = now or now_cn()
     side = parse_side(cmd.side)
     code = normalize_code(cmd.code)
     today = trade_date_of(now)
-    held = is_held(cmd)
+    # 保护子单（§3.3）：只走市场/券商/账务事实闸门，跳过交易授权类闸门——
+    # 否则 owner 关掉 autoexec 或收紧 mandate 会让已经承诺的止损失效。
+    risk_trigger = cmd.origin == "risk_trigger"
+    held = is_held(cmd) and not risk_trigger
     access_value = HELD_ACCESS if held else FULL_ACCESS
     account = await resolve_account(
         repo, settings, principal_id, agent_id=cmd.agent_id, account_id=cmd.account_id
@@ -306,6 +355,16 @@ async def place_order(
             )
 
     try:
+        # ---- 保护可用性闸门（§5.12 风险第 1 行）----
+        # 放在身份/比赛/行情判定之前：引擎 stale 是平台自身故障，先拒可以避免
+        # 在行情缺失时给出 quote.stale 这种误导性理由。只拦带 protect 的 BUY。
+        if (
+            protection_health is not None
+            and cmd.protect is not None
+            and side is Side.BUY
+            and not risk_trigger
+        ):
+            _ensure_protection_available(protection_health())
         # ---- 角色闸门（item 111 / S2）：最外层，先于 kill switch/额度/行情判定 ----
         # 为什么在最外层：非交易角色「能不能下单」是**身份问题**，不是行情或资金问题；
         # 放在 any 一道行情检查之后，就会在行情缺失时返回 quote.stale 这种误导性理由。
@@ -315,7 +374,7 @@ async def place_order(
         # 「不让它处理已有持仓」——挡住平仓会造出裸仓，违背风控第一原则。
         # 为什么只对 BUY 取闸门（D4）：查不到角色的实现是 fail-closed 抛错，若对卖单
         # 也取，角色被删的 agent 连平仓都做不到；闸门语义本来就只约束开仓。
-        if cmd.agent_id is not None and side is Side.BUY:
+        if cmd.agent_id is not None and side is Side.BUY and not risk_trigger:
             gate = await repo.agent_role_gate(cmd.agent_id)
             if gate is not None and not gate.can_open:
                 raise Forbidden(
@@ -337,8 +396,10 @@ async def place_order(
         # 判据只有 `ensure_contest_trading_open` 一处；只拦 BUY（平仓永远放行），
         # 非比赛账户与卖单在该函数里直接返回。开赛解锁不需要额外动作：phase 按
         # start_date 推导，到日子自动 running。
-        await ensure_contest_trading_open(repo, account, side=side, today=today)
+        if not risk_trigger:
+            await ensure_contest_trading_open(repo, account, side=side, today=today)
         # 全局紧急停止：事故态下不看行情、不算额度，直接拒（撤单不经过这里）
+        # 保护子单同样被 kill_switch 拦（§3.3 闸门矩阵里唯一的全拦项）。
         await ensure_not_killed(repo)
         # 自动执行总开关（item 136）：平台唤醒（held）且 agent 没开 autoexec 时，
         # 连 L0/L1/L2 与时段/额度都不用看，直接拒；owner 指令（full）不拦。
@@ -353,7 +414,8 @@ async def place_order(
         if held:
             # 平台唤醒的会话：连续竞价之外一律不许自主下单（集合竞价价格未定）
             ensure_held_window(now)
-        check_auto_level(cmd.auto_level, side=cmd.side, confirmed=cmd.confirmed)
+        if not risk_trigger:
+            check_auto_level(cmd.auto_level, side=cmd.side, confirmed=cmd.confirmed)
 
         if cmd.qty <= 0:
             raise InvalidArgument("申报数量必须为正", code="risk.bad_qty")
@@ -406,11 +468,8 @@ async def place_order(
             code,
             side=side,
             price=price,
-            limit_up=quote.limit_up,
-            limit_down=quote.limit_down,
+            quote=quote,
             book=book,
-            last_price=quote.price,
-            prev_close=quote.prev_close,
         )
         if gaps:
             # 上市初期无涨跌幅：此时唯一的拦截来源是价格笼子，提示里不能说「跌停 None」
@@ -460,7 +519,7 @@ async def place_order(
         # 先给具体理由；「该不该让这个账户买这个板块」是授权问题，放在账务之后、
         # 仓位上限之前（板块无权限时谈仓位上限没有意义）。
         # 只拦 BUY：卖出永远放行，否则规则收紧会把已有仓位锁成裸仓。
-        if side is Side.BUY:
+        if side is Side.BUY and not risk_trigger:
             account_rules = account.rules
             # 打法只在账户配了白/黑名单时才查（多一次只读查询，普通账户不受影响）。
             # 口径（D2）：账户主打法优先，账户没设才回退 agent 主打法——同一 agent
@@ -502,7 +561,7 @@ async def place_order(
             used = await repo.count_held_orders_since(
                 actor_id, combine_cn(today, time.min)
             )
-            if used >= quota:
+            if quota > 0 and used >= quota:
                 raise Forbidden(
                     f"平台唤醒的自主下单已达今日上限（今日已用 {used}/{quota} 笔）；"
                     "剩余交易需 owner 显式指令",
@@ -511,7 +570,7 @@ async def place_order(
                 )
 
         # ---- mandate 前置风控（只拦买入；越权不是 bug 是特性） ----
-        if side is Side.BUY:
+        if side is Side.BUY and not risk_trigger:
             # 先锁账户：笔数是 count-then-insert，不加锁两笔并发会一起看到 4 笔都放行
             if not await repo.try_lock_account(account.id):
                 raise Conflict(
@@ -649,6 +708,9 @@ async def place_order(
             reason=cmd.reason,
             idempotency_key=cmd.idempotency_key,
             submitted_at=now,
+            origin=cmd.origin,
+            parent_trigger_id=cmd.parent_trigger_id,
+            priority=cmd.priority,
         )
         order = await repo.add_order(order)
 
@@ -660,6 +722,18 @@ async def place_order(
             assert position is not None
             position.frozen_qty += cmd.qty
             await repo.save_position(position)
+
+        # ---- OCO 绑定（§5.2）：与父单同一事务，状态 pending_fill 等成交激活 ----
+        protection: dict | None = None
+        if cmd.protect is not None:
+            if not settings.protection_enabled:
+                raise InvalidArgument(
+                    "服务端保护（protect）当前已关闭，请用 protect=null 或联系管理员",
+                    code="trigger.disabled",
+                )
+            triggers = bind_protection(order, cmd.protect, current_price=quote.price, now=now)
+            stored = [await repo.add_trigger(trigger) for trigger in triggers]
+            protection = protection_summary(stored)
 
         await _audit(
             repo,
@@ -695,6 +769,7 @@ async def place_order(
                 account,
                 quote=_quote_payload(quote),
                 gaps=[book_gap] if book_gap else [],
+                protection=protection,
             ),
             evidence=evidence,
             as_of=quote.as_of,
@@ -714,6 +789,10 @@ async def place_order(
                 message=exc.message,
                 as_of=now,
                 detail=exc.detail,
+                # 执行链 §8.3：保护子单被拒时，agent 要能把 order_rejected 与
+                # order_triggered(child_status="rejected") 关联起来。
+                origin=cmd.origin,
+                trigger_id=cmd.parent_trigger_id,
             )
         )
         await _audit(
@@ -763,6 +842,8 @@ async def cancel_order(
     agent_id: UUID | None = None,
     account_id: UUID | None = None,
     now: datetime | None = None,
+    # 执行链 §8.3：改单撤旧时由 S3 replace 传入新单 id，普通撤单为 None
+    replaced_by_order_id: int | None = None,
 ) -> ToolResult:
     now = now or now_cn()
     existing = await repo.get_order(order_id)
@@ -822,9 +903,26 @@ async def cancel_order(
     if reason:
         order.reason = f"{order.reason} | 撤单：{reason}" if order.reason else f"撤单：{reason}"
     await repo.save_order(order)
-    event = order_event(order, as_of=now, reason=reason or None)
+    event = order_event(
+        order,
+        as_of=now,
+        reason=reason or None,
+        replaced_by_order_id=replaced_by_order_id,
+    )
     if event is not None:
         await repo.emit(event)
+
+    # ---- 保护联动（§5.7，与撤单同一事务） ----
+    if not settings.protection_enabled:
+        pass
+    elif order.side is Side.BUY:
+        # 撤未成交/部分成交的买单：只取消还没激活的保护腿，已 armed 的保持不动
+        await on_parent_terminal(repo, order, now=now, reason="parent_cancelled")
+    else:
+        child = await repo.get_trigger_by_child_order(order.id) if order.id else None
+        if child is not None:
+            # 撤的是保护子单：回 armed 等下一轮重试（或累计失败后 rejected）
+            await on_child_terminal(repo, child, order, now=now)
 
     await _audit(
         repo,
@@ -839,6 +937,63 @@ async def cancel_order(
     return ok(
         _order_fact(order, account),
         evidence="已撤单并释放冻结（资金/数量）",
+        as_of=now,
+    )
+
+
+async def cancel_trigger(
+    repo: TradingRepository,
+    settings: Settings,
+    trigger_id: int,
+    *,
+    oco: bool = True,
+    reason: str = "",
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
+    account_id: UUID | None = None,
+    now: datetime | None = None,
+) -> ToolResult:
+    """撤触发单（§5.2）：`oco=true`（默认）整组撤，`false` 只撤该腿。"""
+    now = now or now_cn()
+    if not settings.protection_enabled:
+        raise InvalidArgument("服务端保护（protect）当前已关闭", code="trigger.disabled")
+    trigger = await repo.get_trigger(trigger_id)
+    if trigger is None:
+        raise NotFound(f"触发单不存在: {trigger_id}", code="trigger.not_found")
+    if account_id is not None and trigger.account_id != account_id:
+        raise NotFound(f"触发单不存在: {trigger_id}", code="trigger.not_found")
+    if not await can_access_account(
+        repo, trigger.account_id, principal_id=principal_id, agent_id=agent_id
+    ):
+        raise NotFound(f"触发单不存在: {trigger_id}", code="trigger.not_found")
+    account = await repo.get_account(trigger.account_id)
+
+    cancelled = await cancel_trigger_legs(
+        repo, trigger, now=now, oco=oco, reason=reason or "manual"
+    )
+    await _audit(
+        repo,
+        action="cancel_trigger",
+        result="success",
+        actor_id=str(agent_id) if agent_id is not None else str(trigger.account_id),
+        subject_type="order_trigger",
+        subject_id=str(trigger_id),
+        detail={
+            "oco": oco,
+            "oco_group": trigger.oco_group,
+            "trigger_ids": [t.id for t in cancelled],
+            "reason": reason,
+        },
+    )
+    await repo.commit()
+    return ok(
+        {
+            "trigger_ids": [t.id for t in cancelled],
+            "oco_group": trigger.oco_group,
+            "items": [trigger_payload(t) for t in cancelled],
+            "account": account.to_payload() if account is not None else None,
+        },
+        evidence=f"已撤 {len(cancelled)} 条触发单" + ("（OCO 整组）" if oco else "（单腿）"),
         as_of=now,
     )
 
@@ -944,6 +1099,20 @@ async def expire_open_orders(
             event = order_event(fresh, as_of=now, reason=reason)
             if event is not None:
                 await repo.emit(event)
+
+            # 日终废单同样要推动保护腿流转：买单只废 pending_fill，卖单回 armed/rejected
+            if not settings.protection_enabled:
+                pass
+            elif fresh.side is Side.BUY:
+                await on_parent_terminal(repo, fresh, now=now, reason="parent_expired")
+            else:
+                child = (
+                    await repo.get_trigger_by_child_order(fresh.id)
+                    if fresh.id
+                    else None
+                )
+                if child is not None:
+                    await on_child_terminal(repo, child, fresh, now=now)
 
             await _audit(
                 repo,

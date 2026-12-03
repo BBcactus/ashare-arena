@@ -238,6 +238,19 @@ CODE_HINT: dict[str, str] = {
     "order.state_changed": "状态已变化；重新 order_query 再决定",
     "order.expired": "委托已过期，重新下单",
     "order.idempotency_conflict": "同一 idempotency_key 已被其他账户使用，换一个 key",
+    # 执行链 S1：服务端保护单
+    "trigger.protect_requires_buy": "只有买单能绑定止损/止盈；卖出平仓请直接 order_place(side=sell)",
+    "trigger.protect_empty": "protect 至少要给一腿：stop_loss_price/stop_loss_pct 或 "
+    "take_profit_price/take_profit_pct",
+    "trigger.price_invalid": "每腿价格与比例二选一且 >0（止损比例必须为负、止盈为正，|pct|<=100）；"
+    "止损价必须低于现价、止盈价必须高于现价",
+    "trigger.invalid_qty": "protect.qty 必须 >0 且不超过本单数量；不传默认=本单数量",
+    "trigger.invalid_action": "stop_action/take_action 的 type 只能是 far_limit/opposite_best/"
+    "own_best/limit；type=limit 必须带 price",
+    "trigger.not_found": "trigger_id 不对或不属于你；order_query(kind=triggers) 看当前保护单",
+    "trigger.not_cancellable": "该保护单已经触发或在途，撤不了；看 order_query(kind=orders) 等子单终态",
+    "trigger.disabled": "服务端保护当前被管理员关闭；去掉 protect 重新下单，或让 owner 联系管理员",
+    "risk.protection_unavailable": "服务端保护不可用（触发引擎异常），暂不能开新仓；先平仓/等待，不要重试",
     "quote.missing": "行情源暂时没有该代码；换个代码或稍后再取，不要当成停牌",
     "quote.stale": "盘口超过 10 秒未更新，撮合不会成交；稍后重试",
     "quote.no_prev_close": "缺昨收，无法算涨跌停；当日不要交易该代码",
@@ -478,7 +491,9 @@ async def account_playbook_bind(
     description="当前持仓。何时用：卖出前先看 sellable_qty；下单前看已占多少仓位。"
     "多账户时用 account_id 指定户，不传走个人默认账户（比赛账户必须显式传）。"
     "返回：fact.items[]，每行 code/qty_total/qty_available/frozen_qty/sellable_qty/cost_price/"
-    "last_price/market_value/pnl；另回显 account_id/account_name/source。T+1 买入当天 "
+    "last_price/market_value/pnl，以及 protected_qty/unprotected_qty/protection[]"
+    "（服务端止损止盈单：trigger_id/kind/status/stop_price/take_profit_price/qty/"
+    "reserved_qty/last_block_reason）；另回显 account_id/account_name/source。T+1 买入当天 "
     "qty_available=0。"
     "失败：quote.missing 表示该行估值用最近价，不影响可卖数量。"
 )
@@ -498,8 +513,13 @@ async def position_query(
     "科创 200 起），price 在涨跌停内。**多账户必须显式传 account_id**：不传只在你有"
     "个人默认账户时兜底到它，比赛账户永远不会被自动兜底（没有个人户会返回 "
     "account.required）；先用不带 id 的 account_query 看账户清单再下单。"
-    "返回 order_id/status=submitted/est_fee。"
+    "返回 order_id/status=submitted/est_fee，绑定 protect 时另有 protection 块"
+    "（oco_group/trigger_ids/status/stop_price/take_profit_price）。"
     "成交查 order_query(kind=trades)，撤单用 order_cancel；风控码看 gap，别原样重试。"
+    "买单可带 protect 绑定服务端原生止损/止盈（OCO）：成交后由服务端在条件满足时自动发卖单，"
+    "不依赖唤醒。stop_loss_price/take_profit_price 与 stop_loss_pct/take_profit_pct 每腿二选一；"
+    "只给一个=单腿，两个都给=OCO（任一触发另一腿自动撤）。触发状态看 "
+    "order_query(kind=triggers) 或 position_query 的 protection。"
 )
 async def order_place(
     code: Annotated[str, Field(description="6 位股票代码，如 600000；指数代码请用 index_snapshot_get")],
@@ -512,6 +532,16 @@ async def order_place(
     ] = False,
     account_id: AccountId = None,
     idempotency_key: Annotated[str | None, Field(max_length=80, description="批次下单用会话号-事件ID-操作序号，重试沿用")] = None,
+    protect: Annotated[
+        dict[str, Any] | None,
+        Field(
+            description="买单的服务端止损/止盈（OCO）。字段：stop_loss_price / take_profit_price"
+            "（绝对值，止损<现价、止盈>现价）、stop_loss_pct / take_profit_pct（百分比，"
+            "止损为负）、qty（默认=本单数量）、stop_action / take_action（{type: far_limit|"
+            "opposite_best|own_best|limit, price?, buffer_bps?}，默认止损 far_limit、止盈 "
+            "opposite_best）。至少一腿；卖单不可绑定。"
+        ),
+    ] = None,
 ) -> dict[str, Any]:
     body = {
         "code": code,
@@ -524,6 +554,8 @@ async def order_place(
     }
     if idempotency_key:
         body["idempotency_key"] = idempotency_key
+    if protect is not None:
+        body["protect"] = protect
     try:
         return await _request("POST", "/api/v1/order", json=body)
     except ArenaError as exc:
@@ -531,26 +563,41 @@ async def order_place(
 
 
 @server.tool(
-    description="撤单。只对未成交/部分成交的单有效；受理是异步的，终态用 order_query 确认。"
-    "参数：order_id 来自 order_query 或下单返回；多账户时用 account_id 指定户，"
-    "不传走个人默认账户（比赛账户要显式传）。"
-    "返回：fact.status=cancelled 与释放的冻结资金/数量，并回显 account_id/account_name/source。"
-    "失败：order.already_filled 撤不了，改查 order_query(kind=trades)；order.state_changed 重新查单。"
+    description="撤单。只对未成交/部分成交的单、以及未触发的保护单（trigger_id）有效；"
+    "受理是异步的，终态用 order_query 确认。"
+    "参数：order_id 或 trigger_id 二选一（trigger_id 来自 order_place 的 protection 或 "
+    "order_query(kind=triggers)）；撤保护单时 oco=true（默认）整组撤、false 只撤该腿；"
+    "多账户时用 account_id 指定户，不传走个人默认账户（比赛账户要显式传）。"
+    "返回：fact.status=cancelled 与释放的冻结资金/数量（撤保护单返回 trigger_ids 与 items），"
+    "并回显 account_id/account_name/source。"
+    "失败：order.already_filled 撤不了，改查 order_query(kind=trades)；order.state_changed 重新查单；"
+    "trigger.not_cancellable 表示该腿已经触发或在途，只能等子单终态。"
 )
 async def order_cancel(
-    order_id: Annotated[int, Field(description="委托 id（整数）", ge=1)],
+    order_id: Annotated[int | None, Field(description="委托 id（整数）；与 trigger_id 二选一", ge=1)] = None,
+    trigger_id: Annotated[int | None, Field(description="保护单 id；撤服务端止损/止盈用", ge=1)] = None,
+    oco: Annotated[bool, Field(description="撤保护单时是否整组撤（默认 true）")] = True,
     account_id: AccountId = None,
 ) -> dict[str, Any]:
     try:
         body = {"account_id": account_id} if account_id is not None else None
+        if trigger_id is not None and order_id is None:
+            payload: dict[str, object] = dict(body or {})
+            payload["oco"] = oco
+            return await _request(
+                "POST", f"/api/v1/trigger/{trigger_id}/cancel", json=payload
+            )
+        if order_id is None:
+            raise ArenaError("order_id 与 trigger_id 至少给一个", code="order.not_found")
         return await _request("POST", f"/api/v1/order/{order_id}/cancel", json=body)
     except ArenaError as exc:
         return _gap(exc)
 
 
 @server.tool(
-    description="查委托/成交。kind 选看什么：kind=orders（默认）查委托（含状态与未成交原因）；"
-    "kind=trades 查当日逐笔成交（确认是否真的成交、算实际费用）。"
+    description="查委托/成交/保护单。kind 选看什么：kind=orders（默认）查委托（含状态与未成交原因）；"
+    "kind=trades 查当日逐笔成交（确认是否真的成交、算实际费用）；"
+    "kind=triggers 查服务端止损/止盈单（成交后由服务端自动发卖单，不依赖唤醒）。"
     "何时用：下单/撤单后用 orders 确认状态，成交明细用 trades；别用 trades 查未成交单。"
     "参数：kind 默认 orders；order_id 仅 kind=orders 时用于查单笔（省略返回当日全部委托）；"
     "多账户时用 account_id 指定户，不传走个人默认账户（比赛账户必须显式传）。"
@@ -560,15 +607,31 @@ async def order_cancel(
     "traded_at/order_id（可拿去 order_query 查委托终态）；都回显 account_id/account_name/source。"
     "失败：order.not_found 表示 id 不对或不属于你（或不在指定户上），去掉参数查当日列表；"
     "trades 空列表表示当日还没有成交，不是数据缺失。"
+    "kind=triggers：fact.items[] 每行 trigger_id/code/kind/status/stop_price/take_profit_price/"
+    "trigger_price/action/qty/reserved_qty/oco_group/oco_role/parent_order_id/child_order_id/"
+    "fire_seq/retry_count/last_block_reason（t1.unsellable 表示 T+1 当天还不能卖，"
+    "解锁后自动再评估）；传 trigger_id 查单条。触发结果也会以 trading.order_triggered 事件"
+    "主动推送（child_status=submitted/rejected），默认订阅的 agent 不必轮询；"
+    "没订到或要补看历史时再查本工具。"
 )
 async def order_query(
     kind: Annotated[
-        Literal["orders", "trades"], Field(description="orders 委托（默认）/ trades 成交")
+        Literal["orders", "trades", "triggers"],
+        Field(description="orders 委托（默认）/ trades 成交 / triggers 保护单"),
     ] = "orders",
     order_id: Annotated[int | None, Field(description="委托 id（整数）；省略则查当日全部", ge=1)] = None,
+    trigger_id: Annotated[int | None, Field(description="保护单 id（kind=triggers 时查单条）", ge=1)] = None,
     account_id: AccountId = None,
 ) -> dict[str, Any]:
     try:
+        if kind == "triggers":
+            if trigger_id is not None:
+                return await _request(
+                    "GET", f"/api/v1/trigger/{trigger_id}", params=_account_params(account_id)
+                )
+            return await _request(
+                "GET", "/api/v1/portfolio/trigger", params=_account_params(account_id)
+            )
         if kind == "trades":
             return await _request(
                 "GET", "/api/v1/portfolio/trade", params=_account_params(account_id)
@@ -602,18 +665,21 @@ async def ledger_get(
 
 @server.tool(
     description="风控状态，view 选看什么：view=switch（默认）看全局熔断开关（kill_switch）；"
-    "view=breakers 看熔断器列表（哪条 mandate 线被触发：当日亏损/仓位/交易次数）。"
+    "view=breakers 看熔断器列表（哪条 mandate 线被触发：当日亏损/仓位/交易次数）；"
+    "view=protection 看触发引擎健康（stale=true 表示保护单已不可信，带 protect 的新 BUY 会被拒）。"
     "何时用：下单被拒时先看这里，别反复重试；enabled=true 表示一切新委托被拒、只能平仓，"
     "置位与解除都是人工动作，等 owner 处理。"
     "参数：view 默认 switch；view=breakers 时 status=active（默认，生效中）/cleared（已解除）/all，"
     "limit 默认 50、上限 200（仅 breakers 用）。"
     "返回：switch → fact.enabled/by/reason/since；breakers → fact.items[]（kind/status/day/account_id/"
-    "agent_id/loss_pct/limit_pct/equity/triggered_at）。"
+    "agent_id/loss_pct/limit_pct/equity/triggered_at）；protection → fact.stale/last_ok_at/"
+    "last_ok_age_seconds/stale_threshold_seconds/state/armed。"
     "失败：gap 说明后端不可达，稍后再查；breakers 空 items 表示该状态下没有熔断器，不是接口错误。"
 )
 async def risk_get(
     view: Annotated[
-        Literal["switch", "breakers"], Field(description="switch 熔断开关（默认）/ breakers 熔断器")
+        Literal["switch", "breakers", "protection"],
+        Field(description="switch 熔断开关（默认）/ breakers 熔断器 / protection 触发引擎"),
     ] = "switch",
     status: Annotated[str, Field(description="active（默认）/cleared/all，仅 breakers 用")] = "active",
     limit: Annotated[
@@ -625,6 +691,8 @@ async def risk_get(
             return await _request(
                 "GET", "/api/v1/risk/breakers", params={"status": status, "limit": limit}
             )
+        if view == "protection":
+            return await _request("GET", "/api/v1/risk/protection")
         return await _request("GET", "/api/v1/risk/kill-switch")
     except ArenaError as exc:
         return _gap(exc)
@@ -793,7 +861,8 @@ async def _quote_batch(codes: str) -> dict[str, Any]:
 
 @server.tool(
     description="个股快照；单只 `code`，多只 `codes`（逗号分隔）。"
-    "返回 price/name/limit_up/limit_down/bids/asks；盘前昨收、盘中约 3 秒刷新、盘后收盘。"
+    "返回 price/name/limit_up/limit_down；盘前昨收、盘中约 3 秒刷新、盘后收盘。"
+    "**没有五档盘口**：买卖五档用 depth_get。"
     "多只时 fact.items[] + fact.count；取不到的代码在 gap 里列出，"
     "不要当成停牌。"
     "**这是个股行情，不是指数**：指数点位/开高低用 index_snapshot_get（撞码表也在那边）；"
@@ -871,6 +940,24 @@ async def quote_get(
             "evidence": "东财批量行情",
             "as_of": (data.get("fact") or {}).get("as_of"),
         }
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="个股五档盘口（买五/卖五价量）。何时用：看盘口厚度、封单/抛压、判断限价单"
+    "能不能在当前买一/卖一成交；**quote_get 不返回盘口**，要五档就用这个。"
+    "参数：code 必填（6 位个股代码）。"
+    "返回：fact.code/bids[]/asks[]（各 5 档，每档 price 价格、qty 股数；"
+    "bids 是买一→买五，asks 是卖一→卖五），ts 是盘口时点，source=tencent。"
+    "空档返回空数组或 null（集合竞价前、停牌），**不是 0 元 0 手**。"
+    "失败：gap=五档为空 表示停牌/集合竞价前或源暂时拿不到，不要当成没有卖盘。"
+)
+async def depth_get(
+    code: Annotated[str, Field(description="6 位股票代码，如 600000")],
+) -> dict[str, Any]:
+    try:
+        return await _request("GET", f"/api/v1/market/depth/{code}")
     except ArenaError as exc:
         return _gap(exc)
 
@@ -960,6 +1047,63 @@ async def minute_get(
     try:
         params = {"trade_date": trade_date.isoformat()} if trade_date else {}
         return await _request("GET", f"/api/v1/market/minute/{code}", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="个股涨速（分钟级斜率）：近 window_seconds 的价格变化率，本地用 1 分钟线算、不落库。"
+    "何时用：判断某只票此刻是不是在加速拉升/跳水；看趋势形态用 minute_get，别拿涨速代替分时。"
+    "参数：code 必填（6 位个股代码）；window_seconds 默认 60，范围 30–600。"
+    "返回：fact.speed_pct（比例，0.0123 = +1.23%）、fact.speed_per_min_pct（归一到每分钟）、"
+    "price/base_price、bar_time/base_bar_time；fact.window_seconds 是**实际跨度**，"
+    "停牌/午休有缺口时大于请求值，按它读，不要假设刚好等于 window_seconds。"
+    "失败：gap=speed.no_data 表示分钟线不够/取不到；gap=speed.window_short 表示窗口内没有更早的线；"
+    "gap=speed.stale 表示最新线不是今天，fact 仍返回但只能当历史最后一段，别当现价。"
+)
+async def speed_get(
+    code: Annotated[str, Field(description="6 位股票代码，如 600000")],
+    window_seconds: Annotated[
+        int, Field(description="回看窗口（秒），默认 60，范围 30–600", ge=30, le=600)
+    ] = 60,
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "GET",
+            f"/api/v1/market/speed/{code}",
+            params={"window_seconds": window_seconds},
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="板块涨速：板块成分股涨跌幅均值（算术平均）在窗口内的变化，实时算、不落库。"
+    "何时用：看板块是不是在加速走强/退潮，配合 sector_flow_get 看资金方向；"
+    "个股涨速用 speed_get，别拿板块斜率代替个股。"
+    "参数：code 必填，**板块代码 BKxxxx**（不是个股代码；只有名字时先用 "
+    "sector_board_get(q=板块名) 查 board_code）；"
+    "window_seconds 默认 120，范围 30–600。"
+    "返回：fact.code/name/speed_pct（比例差，0.005 = +0.5 个百分点）、speed_per_min_pct、"
+    "change_pct/base_change_pct、captured_at/base_captured_at、member_count；"
+    "fact.window_seconds 是实际采样跨度（盘中每 2 分钟一拍，通常 120–240s）。"
+    "失败：gap=sector_speed.empty 表示本地没有当日盘中快照；"
+    "gap=sector_speed.stale 表示最近一拍已过期（非交易时段/采集停了）；"
+    "gap=sector_speed.dynamic_members 表示动态板块（昨日连板/热股等）成分每日重算，本地算不了；"
+    "gap=sector.not_found 表示板块代码不在本地 sector_meta。都不要当成涨速为 0。"
+)
+async def sector_speed_get(
+    code: Annotated[str, Field(description="板块代码 BKxxxx，如 BK0475")],
+    window_seconds: Annotated[
+        int, Field(description="回看窗口（秒），默认 120，范围 30–600", ge=30, le=600)
+    ] = 120,
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "GET",
+            f"/api/v1/market/sector-speed/{code}",
+            params={"window_seconds": window_seconds},
+        )
     except ArenaError as exc:
         return _gap(exc)
 
@@ -1157,15 +1301,18 @@ async def limit_up_ladder_get(trade_date: TradeDate = None) -> dict[str, Any]:
 
 
 @server.tool(
-    description="集合竞价榜：按竞价额倒序（09:25 定盘）。何时用：9:25 后看谁被抢跑、谁低开。"
-    "参数：trade_date 省略=最近交易日；limit 是每页条数（默认 50、上限 200，旧语义）；"
-    "page 从 1 开始翻页，page_size 与 limit 二选一（给了 page_size 就以它为准）。"
-    "时点：**只在 09:25–09:31 窗口内有效**，时点外返回空/薄是上游设计，不要当成没有竞价、更不要伪造。"
+    description="集合竞价：按竞价额倒序（09:25 定盘）看全市场，或给 code 查单票。"
+    "何时用：9:25 后看谁被抢跑、谁低开；看某只票自己的竞价（竞价价/量/额、竞价涨跌幅、是否竞价涨停）。"
+    "参数：trade_date 省略=最近交易日；**code 给了就只返回该票一条**（命中 fact.rows 一条，"
+    "没数据 gap=auction.empty:<code>，不是报错）；不给 code 时 limit 是每页条数（默认 50、上限 200，"
+    "旧语义）、page 从 1 开始翻页、page_size 与 limit 二选一。"
+    "时点：**09:25–09:31 是采集窗口**；窗口外读的是当日已落库的 auction_daily（09:25 那一次竞价结果），"
+    "不会去抓 09:30 之后的连续竞价价，所以数不会随盘中变化，也不要当实时价。"
     "返回：fact.rows[]（code/name/竞价额/竞价涨跌幅等；items 是同页别名）+ pagination。"
     "分页信封：count 是当日有竞价数据的股票总数（=pagination.total，真库约 5500），"
     "本页条数看 len(items)；truncated=true 表示还有没展示的（按 total_pages 翻页），"
     "complete=true 表示当日全量都在本页。当日没有数据时走 gap（不是截断）。"
-    "失败：gap 说明竞价还没定盘或已过窗口。"
+    "失败：gap 说明该日竞价还没采集/该票当日无竞价记录。"
 )
 async def auction_get(
     trade_date: TradeDate = None,
@@ -1174,12 +1321,17 @@ async def auction_get(
     page_size: Annotated[
         int | None, Field(description="每页几条（给了就覆盖 limit）", ge=1, le=200)
     ] = None,
+    code: Annotated[
+        str | None, Field(description="单票 6 位代码；给了就只查该票，忽略分页")
+    ] = None,
 ) -> dict[str, Any]:
     params: dict[str, Any] = {"limit": limit, "page": page}
     if page_size:
         params["page_size"] = page_size
     if trade_date:
         params["trade_date"] = trade_date.isoformat()
+    if code:
+        params["code"] = code
     try:
         return await _request("GET", "/api/v1/market/auction", params=params)
     except ArenaError as exc:
@@ -1425,7 +1577,7 @@ async def sector_members_get(
     "days 默认 5、上限 20。"
     "返回：fact.code/name/dates[]/slots[]（trade_date/slot/ts/price/seal_amount/seal_ratio/break_count/"
     "board_count/first_limit_time/late）+ fact.daily[]（每日最后一个时点汇总）+ fact.latest_ts。"
-    "seal_ratio 是 ratio（0.052=5.2%，封单额/流通市值）；slot 只有 10:00/11:00/14:30/15:00 四个。"
+    "seal_ratio 是 ratio（0.052=5.2%，封单额/流通市值）；slot 只有 10:00/11:00/13:30/14:30/15:00 五个。"
     "失败：gap 表示该票在这些交易日没有封单快照——只有当日进过涨停池才有记录，**不是封单为 0**。"
 )
 async def seal_snapshot_get(
@@ -2014,7 +2166,9 @@ async def subscribe_list() -> dict[str, Any]:
     "频繁唤醒时，缩小 on 或收紧预算；改完用 subscribe_list 确认。"
     "参数：on 事件类型数组（每项取 subscribe_list 的 available_types.type，或 `域.*`，至少 1 个）；"
     "where payload 过滤对象；priority 0/1/2；budget 可含 max_wakes_per_day/max_tokens_per_day"
-    "（正整数）、quiet_hours（[开始,结束]，0–23）、coalesce_ms（>=0）。"
+    "（正整数）、quiet_hours（[开始,结束]，0–23）、coalesce_ms（>=0）、"
+    "max_severity（事件级别上限 0/1/2；数值越小越紧急，设 1 保留 P0+P1、丢 P2，"
+    "设 0 只留 P0，缺省不过滤；P0 永远保留，超上限的事件照旧落库，只是不叫醒你）。"
     "budget.cooldown_seconds_by_type 为具体 P1/P2 设置间隔（资讯按周期汇总整批投递，整数秒，"
     "0 关闭冷却）。传 budget 会替换整个预算对象，建议先用 subscribe_list 读取后修改。"
     "返回 fact：改后的 on/where/priority/budget。"

@@ -95,6 +95,7 @@ def test_each_seal_slot_is_its_own_job():
     assert seal_jobs == [
         ("seal:10:00", "10:00", time(10, 0)),
         ("seal:11:00", "11:00", time(11, 0)),
+        ("seal:13:30", "13:30", time(13, 30)),
         ("seal:14:30", "14:30", time(14, 30)),
         ("seal:15:00", "15:00", time(15, 0)),
     ]

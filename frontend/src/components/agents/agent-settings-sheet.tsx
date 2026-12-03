@@ -1,13 +1,6 @@
 import type { AgentId } from "@/lib/identity-ids";
 /** 页头齿轮抽屉：运行配置、接入与危险操作。 */
-import {
-  Link2,
-  Pause,
-  Play,
-  ShieldAlert,
-  Trash2,
-  Unlink,
-} from "lucide-react";
+import { Link2, Pause, Play, ShieldAlert, Trash2, Unlink } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { AgentConnectCard } from "@/components/agents/agent-connect-card";
@@ -15,12 +8,7 @@ import { AgentWakeBudget } from "@/components/agents/agent-wake-budget";
 import { AgentWebAccess } from "@/components/agents/agent-web-access";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
@@ -38,7 +26,7 @@ import { useSetAgentStatus, useUpdateMyAgent } from "@/lib/user-queries";
 import { engineLabel, type MyAgentDetail } from "@/lib/user-auth";
 
 /** `max_held_orders_per_day` 的区间，与后端 `UpdateMyAgentBody` 一致（0 由 autoexec 开关表达）。 */
-const HELD_QUOTA_MIN = 1;
+const HELD_QUOTA_MIN = 0;
 const HELD_QUOTA_MAX = 50;
 const HELD_QUOTA_FALLBACK = 10;
 
@@ -48,7 +36,6 @@ export function AgentSettingsSheet({
   onOpenChange,
   onEdit,
   onBind,
-  onBindAccounts,
   onUnbind,
   onDelete,
 }: {
@@ -72,16 +59,14 @@ export function AgentSettingsSheet({
             {agent.name} · 设置
           </SheetTitle>
           <SheetDescription className="sr-only">
-            启停用、自动执行、每日自主额度、运行预算、web 访问、改名字与角色、接入与危险操作
+            启停用、自动执行、每日自主额度、运行预算、web
+            访问、改名字与角色、接入与危险操作
           </SheetDescription>
         </SheetHeader>
 
         {/* 普通文档流保持卡片自然高度，避免 flex 收缩后内容覆盖下一张卡片。 */}
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4 sm:px-5">
-          <AgentStatusCard
-            agentId={agent.agent_id}
-            status={agent.status}
-          />
+          <AgentStatusCard agentId={agent.agent_id} status={agent.status} />
 
           <Card>
             <CardHeader>
@@ -97,30 +82,22 @@ export function AgentSettingsSheet({
               <HeldQuotaField agent={agent} />
               <AcpReuseToggle agent={agent} />
               <AgentWebAccess allowWeb={agent.allow_web} />
-              <p className="text-xs text-muted-foreground">仓位、止损和允许使用的打法，按股票账户分别配置。</p>
+              <p className="text-xs text-muted-foreground">
+                仓位、止损和允许使用的打法，按股票账户分别配置。
+              </p>
             </CardContent>
           </Card>
 
           <AgentWakeBudget agentId={agent.agent_id} />
 
-          <AgentConnectCard
-            agentId={agent.agent_id}
-            agentName={agent.name}
-          />
+          <AgentConnectCard agentId={agent.agent_id} agentName={agent.name} />
 
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={onBind}
-          >
+          <Button size="sm" variant="outline" onClick={onBind}>
             <Link2 className="mr-1 size-4" />
             {agent.engine ? "换引擎" : "绑定引擎"}
             <span className="ml-1 text-[11px] text-muted-foreground">
               {engineLabel(agent.engine)}
             </span>
-          </Button>
-          <Button size="sm" variant="outline" onClick={onBindAccounts}>
-            管理账户绑定
           </Button>
 
           <Card>
@@ -194,11 +171,7 @@ function AgentStatusCard({
             ) : (
               <Pause className="mr-1 size-4" />
             )}
-            {mutation.isPending
-              ? "处理中…"
-              : paused
-                ? "恢复唤醒"
-                : "暂停唤醒"}
+            {mutation.isPending ? "处理中…" : paused ? "恢复唤醒" : "暂停唤醒"}
           </Button>
         </div>
         {disabled ? (
@@ -280,17 +253,38 @@ function AcpReuseToggle({ agent }: { agent: MyAgentDetail }) {
             variant={supported && enabled ? "secondary" : "outline"}
             className="text-[10px] font-normal"
           >
-            {!supported ? "不支持" : enabled ? "开" : "关"}
+            {query.isPending
+              ? "加载中"
+              : query.isError
+                ? "读取失败"
+                : !supported
+                  ? "不支持"
+                  : enabled
+                    ? "开"
+                    : "关"}
           </Badge>
         </div>
         <Switch
           checked={supported && enabled}
-          disabled={!supported || mutation.isPending}
+          disabled={
+            query.isPending || query.isError || !supported || mutation.isPending
+          }
           aria-label="会话复用"
           onCheckedChange={(next) => mutation.mutate(next)}
         />
       </div>
-      {!supported ? (
+      {query.isError ? (
+        <p className="text-xs text-destructive">
+          {query.error.message}
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => void query.refetch()}
+          >
+            重试
+          </Button>
+        </p>
+      ) : !supported && !query.isPending ? (
         <p className="text-[11px] text-muted-foreground">
           当前执行端不支持会话复用
         </p>
@@ -325,7 +319,7 @@ function HeldQuotaField({ agent }: { agent: MyAgentDetail }) {
 
   const next = Number(draft);
   const inRange =
-    Number.isInteger(next) && next >= HELD_QUOTA_MIN && next <= HELD_QUOTA_MAX;
+    draft.trim() !== "" && Number.isInteger(next) && next >= HELD_QUOTA_MIN && next <= HELD_QUOTA_MAX;
   const dirty = inRange && next !== saved;
   const save = () =>
     mutation.mutate({
@@ -338,11 +332,11 @@ function HeldQuotaField({ agent }: { agent: MyAgentDetail }) {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <Label htmlFor="held-quota" className="text-sm font-medium">
-            每日自主下单
+            每日自主下单（0 不限制）
           </Label>
           {typeof used === "number" ? (
             <Badge variant="outline" className="text-[10px] font-normal">
-              今日已用 {used}/{saved}
+              今日已用 {used}/{saved === 0 ? "不限制" : saved}
             </Badge>
           ) : null}
         </div>

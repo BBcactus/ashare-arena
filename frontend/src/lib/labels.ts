@@ -137,6 +137,7 @@ export type EventSubjectType =
   | "agent"
   | "agenda"
   | "contest"
+  | "datasource"
   | "market"
   | "news"
   | "order"
@@ -302,6 +303,7 @@ export const EVENT_SUBJECT_LABEL: Record<EventSubjectType, string> = {
   agent: "Agent",
   agenda: "日程",
   contest: "大赛",
+  datasource: "数据源",
   market: "大盘",
   news: "资讯",
   order: "委托",
@@ -341,6 +343,30 @@ export const ORDER_STATUS_LABEL: Record<OrderStatus, string> = {
   filled: "已成交",
   cancelled: "已撤单",
   expired: "收盘废单",
+};
+
+/** 触发单状态（`trading/domain/trigger.py` 的 `TriggerStatus`，`order_query(kind=triggers)`）。 */
+export type TriggerStatus =
+  | "pending_fill"
+  | "armed"
+  | "paused"
+  | "firing"
+  | "child_live"
+  | "filled"
+  | "cancelled"
+  | "expired"
+  | "rejected";
+
+export const TRIGGER_STATUS_LABEL: Record<TriggerStatus, string> = {
+  pending_fill: "等成交",
+  armed: "已挂起",
+  paused: "已暂停",
+  firing: "触发生单中",
+  child_live: "子单已报",
+  filled: "已完成",
+  cancelled: "已取消",
+  expired: "已过期",
+  rejected: "已拒绝",
 };
 
 /** 买卖方向（`trading/domain/models.py` 的委托 `side`）。 */
@@ -654,6 +680,7 @@ export type NotificationKind =
   | "contest"
   | "anomaly"
   | "listener"
+  | "system_alert"
   | "test";
 
 export const NOTIFICATION_KIND_LABEL: Record<NotificationKind, string> = {
@@ -662,6 +689,7 @@ export const NOTIFICATION_KIND_LABEL: Record<NotificationKind, string> = {
   contest: "赛况",
   anomaly: "异常",
   listener: "执行端",
+  system_alert: "数据告警",
   test: "测试消息",
 };
 

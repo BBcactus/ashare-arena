@@ -23,6 +23,7 @@ const ACCOUNT_KEY = ["accounts"] as const;
 
 function invalidateAll(queryClient: ReturnType<typeof useQueryClient>) {
   void queryClient.invalidateQueries({ queryKey: ACCOUNT_KEY });
+  void queryClient.invalidateQueries({ queryKey: ["capital"] });
   void queryClient.invalidateQueries({ queryKey: ["portfolio"] });
   void queryClient.invalidateQueries({ queryKey: ["agents"] });
 }

@@ -17,13 +17,15 @@ import pytest
 from sqlalchemy import delete, func, select
 
 from app.marketdata.application.lhb_stats import (
+    alias_grade,
     alias_profile_tags,
+    alias_profiles,
     seat_events_with_returns,
     seat_stats,
     seat_tags,
 )
 from app.marketdata.application.refresh_seat_stats import RefreshLhbSeatStats
-from app.marketdata.domain.models import LhbSeatEvent
+from app.marketdata.domain.models import LhbSeatEvent, LhbSeatStatsRow
 from app.marketdata.infrastructure.container import market_repo_scope
 
 WRITE_DB = os.environ.get("ARENA_TEST_WRITE_DB") == "1"
@@ -89,6 +91,58 @@ class TestSeatEventsWithReturns:
         [out] = seat_events_with_returns([event], bars)
         assert out.next_lianban is False
 
+    def test_returns_fall_back_to_close_when_adj_close_is_null(self) -> None:
+        """全库 adj_close 为 NULL 时仍要用 close 算出 T+1 / T+3。"""
+        days = [date(2026, 11, 2) + timedelta(days=i) for i in range(4)]
+        bars = _bars(days, ["10.00", "11.00", "12.10", "13.31"], adj=False)
+        [out] = seat_events_with_returns([_event(day=days[0])], bars)
+        assert out.ret1 == D("0.1000")
+        assert out.ret3 == D("0.3310")
+
+    def test_returns_use_adj_close_when_both_ends_have_it(self) -> None:
+        days = [date(2026, 11, 2) + timedelta(days=i) for i in range(4)]
+        bars = {
+            "000001": [
+                (days[0], D("10.00"), D("12.00")),
+                (days[1], D("11.00"), D("12.60")),
+                (days[2], D("12.10"), D("13.86")),
+                (days[3], D("13.31"), D("15.25")),
+            ]
+        }
+        [out] = seat_events_with_returns([_event(day=days[0])], bars)
+        # 复权口径 12.00 → 12.60 / 15.25，不是 close 的 10.00 → 11.00 / 13.31
+        assert out.ret1 == D("0.0500")
+        assert out.ret3 == D("0.2708")
+
+    def test_never_mixes_adj_close_with_raw_close(self) -> None:
+        """回填到一半（基准日有 adj、后续日没有）时两端统一回退 close。"""
+        days = [date(2026, 11, 2) + timedelta(days=i) for i in range(4)]
+        bars = {
+            "000001": [
+                (days[0], D("10.00"), D("9.00")),
+                (days[1], D("11.00"), None),
+                (days[2], D("12.10"), D("12.00")),
+                (days[3], D("13.31"), None),
+            ]
+        }
+        [out] = seat_events_with_returns([_event(day=days[0])], bars)
+        # ret1 用 close（10.00 → 11.00）；ret3 也回退 close（10.00 → 13.31），
+        # 不能出现 9.00 → 11.00 这种跨口径假收益
+        assert out.ret1 == D("0.1000")
+        assert out.ret3 == D("0.3310")
+
+    def test_returns_stay_none_without_usable_prices(self) -> None:
+        days = [date(2026, 11, 2) + timedelta(days=i) for i in range(4)]
+        bars = {"000001": [(day, None, None) for day in days]}
+        [out] = seat_events_with_returns([_event(day=days[0])], bars)
+        assert out.ret1 is None and out.ret3 is None
+
+    def test_zero_base_price_stays_none(self) -> None:
+        days = [date(2026, 11, 2) + timedelta(days=i) for i in range(2)]
+        bars = _bars(days, ["0.00", "11.00"], adj=False)
+        [out] = seat_events_with_returns([_event(day=days[0])], bars)
+        assert out.ret1 is None
+
 
 class TestSeatTags:
     @pytest.mark.parametrize(
@@ -104,10 +158,24 @@ class TestSeatTags:
             n_buy=10,
             n_sell=10,
             ret1_mean=D("0.02"),
-            lianban_hit=D("0.10"),
+            lianban_hit=D("0.12"),
             hhi=D("0.6"),
         )
         assert tags == ("高溢价", "高连板", "出货型", "单票型")
+
+    @pytest.mark.parametrize(
+        ("lianban", "expected"),
+        [("0.1200", True), ("0.1199", False)],
+    )
+    def test_lianban_threshold(self, lianban: str, expected: bool) -> None:
+        tags = seat_tags(
+            n_buy=10,
+            n_sell=1,
+            ret1_mean=D("0"),
+            lianban_hit=D(lianban),
+            hhi=D("0"),
+        )
+        assert ("高连板" in tags) is expected
 
     def test_none_never_becomes_zero(self) -> None:
         assert seat_tags(
@@ -181,6 +249,94 @@ class TestAliasProfileTags:
             has_stats=False,
         )
         assert tags == ("无近期交易",)
+
+
+class TestAliasGrade:
+    @pytest.mark.parametrize(
+        ("score", "expected"),
+        [
+            ("65", "A"),
+            ("64.99", "B"),
+            ("55", "B"),
+            ("54.99", "C"),
+            ("45", "C"),
+            ("44.99", "D"),
+            (None, None),
+        ],
+    )
+    def test_absolute_cuts(self, score: str | None, expected: str | None) -> None:
+        assert alias_grade(None if score is None else D(score)) == expected
+
+
+class TestAliasProfiles:
+    def test_alias_level_returns_are_weighted_by_member_buy_count(self) -> None:
+        members = [
+            {"alias": "测试游资", "seat_code": "S1", "style": "短线打板"},
+            {"alias": "测试游资", "seat_code": "S2", "style": "短线打板"},
+        ]
+        stats = [
+            LhbSeatStatsRow(
+                seat_code="S1",
+                as_of_date=date(2026, 11, 13),
+                n_buy=10,
+                n_sell=3,
+                buy_sum=D("100"),
+                sell_sum=D("10"),
+                ret1_mean=D("0.0100"),
+                ret3_mean=D("0.0200"),
+                win1=D("0.4000"),
+                lianban_hit=D("0.0000"),
+            ),
+            LhbSeatStatsRow(
+                seat_code="S2",
+                as_of_date=date(2026, 11, 13),
+                n_buy=30,
+                n_sell=5,
+                buy_sum=D("300"),
+                sell_sum=D("20"),
+                ret1_mean=D("0.0300"),
+                ret3_mean=D("0.0600"),
+                win1=D("0.6000"),
+                lianban_hit=D("0.1000"),
+            ),
+        ]
+        rows = alias_profiles(
+            members,
+            stats,
+            existing={
+                "测试游资": {
+                    "alias_type": "youzi",
+                    "style": "短线打板",
+                    "tags": ("高胜率", "人工标签"),
+                }
+            },
+            as_of=date(2026, 11, 13),
+        )
+
+        assert len(rows) == 1
+        row = rows[0]
+        assert row.seat_count == 2
+        assert (row.n_buy, row.n_sell) == (40, 8)
+        # 按成员 n_buy 加权：(0.01*10 + 0.03*30) / 40 = 0.025
+        assert row.ret1_mean == D("0.0250")
+        assert row.ret3_mean == D("0.0500")
+        assert row.win1 == D("0.5500")
+        assert row.lianban_hit == D("0.0750")
+        assert row.tags == ("打板", "短线", "人工标签", "高胜率")
+
+    def test_alias_without_member_stats_keeps_row_without_numbers(self) -> None:
+        rows = alias_profiles(
+            [{"alias": "测试游资", "seat_code": "S1", "style": None}],
+            [],
+            existing={"测试游资": {"alias_type": "youzi", "style": None, "tags": ()}},
+            as_of=date(2026, 11, 13),
+        )
+        assert len(rows) == 1
+        assert rows[0].n_buy is None
+        assert rows[0].ret1_mean is None
+        assert rows[0].win1 is None
+        assert rows[0].grade is None
+        assert rows[0].tags == ("无近期交易",)
 
 
 # --------------------------------------------------------------------------- #

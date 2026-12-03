@@ -1,6 +1,7 @@
 """集合竞价每日采集单测（不连库不联网）。
 
-覆盖：09:25 窗口判定、非交易日跳过、force 绕过窗口、去重 / 非法价格过滤、
+覆盖：09:25 窗口判定、非交易日跳过、force 绕过窗口、窗口关后「末次失败」
+置 failure + 落 gap（09:31 后无当天数据）、去重 / 非法价格过滤、
 单源失败降级 gap、涨跌幅百分数转比例、涨停价复用交易规则、仓储
 `ON CONFLICT (code, trade_date) DO UPDATE` 幂等 SQL。
 连库语义由仓储编译 SQL + 迁移冒烟覆盖。
@@ -8,8 +9,9 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy.dialects import postgresql
 
@@ -51,11 +53,12 @@ class FakeSource:
 
 
 class FakeRepo:
-    def __init__(self) -> None:
+    def __init__(self, *, stored: bool = False) -> None:
         self.rows: list[AuctionTick] = []
         self.trade_date = None
         self.captured_at = None
         self.ingested_at = None
+        self.stored = stored
 
     async def upsert_auction(
         self, rows, *, trade_date, captured_at, ingested_at, source=None
@@ -65,6 +68,21 @@ class FakeRepo:
         self.captured_at = captured_at
         self.ingested_at = ingested_at
         return len(rows)
+
+    async def has_auction(self, *, trade_date: date) -> bool:
+        return self.stored
+
+
+class FakeGapRecorder:
+    def __init__(self) -> None:
+        self.records: list[dict[str, Any]] = []
+
+    async def record(self, **kwargs: Any) -> bool:
+        self.records.append(kwargs)
+        return True
+
+    async def resolve(self, **kwargs: Any) -> int:
+        return 0
 
 
 class _Calendar:
@@ -122,17 +140,89 @@ def test_parse_auction_row_skips_invalid_code_and_price():
 # ---------------------------------------------------------------- 窗口 / 交易日
 
 
-def test_auction_skips_outside_window():
+def test_auction_window_closed_without_data_is_visible_failure():
+    """窗口关后没有当天数据 = 末次失败：不抓数、不打 ok，交 failure + gap。"""
     source = FakeSource()
-    repo = FakeRepo()
-    use_case = CollectAuction(source, repo, calendar=FakeCalendar(True))
+    repo = FakeRepo(stored=False)
+    recorder = FakeGapRecorder()
+    use_case = CollectAuction(
+        source, repo, calendar=FakeCalendar(True), gap_recorder=recorder
+    )
+
+    result = asyncio.run(use_case.execute(now=NOW.replace(hour=12)))
+
+    assert result.ran is False
+    assert result.skipped == "window_missed"
+    assert result.failure is not None and "不能回填" in result.failure
+    assert source.calls == 0  # 09:30 后重抓是连续竞价价，绝不能补
+    assert repo.rows == []
+    assert len(recorder.records) == 1
+    gap = recorder.records[0]
+    assert gap["trade_date"] == TRADE_DATE
+    assert gap["data_point"] == "auction"
+    assert gap["error_type"] == "all_sources_failed"
+    assert gap["detail"]["reason"] == "auction_window_missed"
+
+
+def test_auction_window_closed_with_data_skips_without_failure():
+    source = FakeSource()
+    repo = FakeRepo(stored=True)
+    recorder = FakeGapRecorder()
+    use_case = CollectAuction(
+        source, repo, calendar=FakeCalendar(True), gap_recorder=recorder
+    )
 
     result = asyncio.run(use_case.execute(now=NOW.replace(hour=12)))
 
     assert result.ran is False
     assert result.skipped == "outside_auction_window"
-    assert source.calls == 0
-    assert repo.rows == []
+    assert result.failure is None
+    assert recorder.records == []
+
+
+def test_auction_before_window_skips_without_failure():
+    """09:25 之前没有数据是正常的，不能记缺口。"""
+    source = FakeSource()
+    recorder = FakeGapRecorder()
+    use_case = CollectAuction(
+        source, FakeRepo(), calendar=FakeCalendar(True), gap_recorder=recorder
+    )
+
+    result = asyncio.run(use_case.execute(now=NOW.replace(hour=8)))
+
+    assert result.skipped == "outside_auction_window"
+    assert result.failure is None
+    assert recorder.records == []
+
+
+def test_auction_window_closed_on_non_trading_day_is_not_failure():
+    recorder = FakeGapRecorder()
+    use_case = CollectAuction(
+        FakeSource(),
+        FakeRepo(stored=False),
+        calendar=FakeCalendar(False),
+        gap_recorder=recorder,
+    )
+
+    result = asyncio.run(use_case.execute(now=NOW.replace(hour=12)))
+
+    assert result.skipped == "non_trading_day"
+    assert result.failure is None
+    assert recorder.records == []
+
+
+def test_auction_missing_source_is_terminal_failure():
+    recorder = FakeGapRecorder()
+    result = asyncio.run(
+        CollectAuction(
+            None, FakeRepo(), calendar=FakeCalendar(True), gap_recorder=recorder
+        ).execute(now=NOW)
+    )
+
+    assert result.ran is False
+    assert result.skipped == "source_unavailable"
+    assert result.failure is not None
+    assert recorder.records[0]["detail"]["reason"] == "source_unavailable"
 
 
 def test_auction_skips_non_trading_day():

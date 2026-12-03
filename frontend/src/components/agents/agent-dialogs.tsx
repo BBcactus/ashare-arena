@@ -1,3 +1,4 @@
+import { accountDisplayName } from "@/lib/account-name";
 /** agent 详情页齿轮抽屉使用的编辑、引擎接入和账户管理对话框。 */
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -53,7 +54,7 @@ import { Link } from "react-router-dom";
 function AccountLabel({ account }: { account: MyAccount }) {
   return (
     <div className="min-w-0">
-      <div className="break-words text-sm font-medium">{account.name}</div>
+      <div className="break-words text-sm font-medium">{accountDisplayName(account)}</div>
       <div className="text-xs text-muted-foreground">
         可用资金 {formatAmount(account.available_cash)} {account.currency}
       </div>

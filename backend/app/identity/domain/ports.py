@@ -88,7 +88,7 @@ class IdentityRepositoryPort(Protocol):
 
         `playbook_id=None` 语义是「不动」；要解绑请传 `clear_playbook=True`。
         `autoexec_enabled=None` 也是「不动」（布尔开关没有「清空」语义）。
-        `max_held_orders_per_day=None` 同理（held 会话每日自主笔数上限，1..50）。
+        `max_held_orders_per_day=None` 同理（held 会话每日自主笔数上限，0..50，0 表示不限）。
 
         写入主打法时，实现方必须顺手删掉同 id 的附加关联（主不能同时是附加）。
         """

@@ -277,6 +277,11 @@ class Order:
     queued_at: datetime | None = None  # 首次入队时刻
     queue_ref_volume: int | None = None  # 上一轮的累计成交量基准（差分出区间成交）
     queue_ref_seal: int | None = None  # 上一轮的封单量基准（差分出撤单让位）
+    # 执行链增量（docs/design/execution-chain.md §4.2）：只做归因/排序，不参与账务。
+    origin: str = "agent"  # agent|risk_trigger|conditional|replace|admin|liquidation
+    parent_trigger_id: int | None = None  # 子单指回 oms_order_trigger.id
+    replaces_order_id: int | None = None  # 改单：旧订单 id
+    priority: int = 100  # 撮合排序：保护子单 10、条件子单 50、普通单 100
 
     @property
     def remaining_qty(self) -> int:
@@ -335,6 +340,10 @@ class Order:
             "expired_at": self.expired_at,
             "queue_ahead": self.queue_ahead,
             "queued_at": self.queued_at,
+            # 执行链 §4.2：归因与排序字段（只读展示，不参与账务）
+            "origin": self.origin,
+            "parent_trigger_id": self.parent_trigger_id,
+            "priority": self.priority,
         }
 
 
@@ -487,6 +496,8 @@ class MatchSummary:
     # 贴板排队的逐单进度（queue_ahead / 本轮推进量 / 区间成交量），便于 agent 与
     # 后台看出「在队里，前面还有 N 股」。不进 skipped（那是 gap 计数）。
     queue_progress: list[dict] = field(default_factory=list)
+    # 触发引擎本轮结果（scanned/fired/blocked/errors），进 task_run 与 health
+    triggers: dict = field(default_factory=dict)
 
     def skip(self, reason: str) -> None:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1

@@ -1,3 +1,4 @@
+import { StockSearchInput } from "@/components/market/stock-search-input";
 import { useEffect, useMemo, useState } from "react";
 import { Info } from "lucide-react";
 
@@ -81,7 +82,7 @@ export function OrderPanel({ preset, scope }: OrderPanelProps) {
 
   const canSubmit =
     scope !== null &&
-    code.trim().length >= 6 &&
+    /^\d{6}$/.test(code.trim()) &&
     Number(price) > 0 &&
     Number.isInteger(Number(qty)) &&
     Number(qty) > 0 &&
@@ -138,13 +139,7 @@ export function OrderPanel({ preset, scope }: OrderPanelProps) {
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
             <div className="space-y-1">
               <p className="text-xs text-muted-foreground">代码</p>
-              <Input
-                value={code}
-                inputMode="numeric"
-                maxLength={6}
-                placeholder="600000"
-                onChange={(event) => setCode(event.target.value)}
-              />
+              <StockSearchInput value={code} onChange={setCode} label="搜索下单股票" />
             </div>
             <div className="space-y-1">
               <p className="flex items-center gap-0.5 text-xs text-muted-foreground">

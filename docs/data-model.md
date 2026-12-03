@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-02
+updated: 2026-12-03
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -65,10 +65,36 @@ trade_date      date
 open/high/low/close  Decimal(10,3)   -- 不复权原价：真实成交价，唯一事实，可审计可重放
 adj_open/adj_high/adj_low/adj_close  Decimal(10,3) NULL  -- 前复权派生，源侧算成 0/负数时 NULL
 volume          bigint      -- 股（数据源多给「手」，入库前 ×100）
-amount          Decimal(18,2) NULL   -- 90 年代早期个别行源侧就没有成交额 → NULL，不填 0
+amount          Decimal(18,2) NULL   -- NULL = 源侧没有（腾讯日线恒 NULL / 早期行缺失），不填 0；见下方升级策略
 change_pct      Decimal(7,4) NULL    -- 小数口径，0.0999 = +9.99%；源侧缺值且疑似除权跳空时 NULL
 PK(code, trade_date)                 -- 时序大表用自然复合主键，见 §约定
 ```
+
+> **写入策略（P5.4，混源后）**：默认 `ON CONFLICT (code, trade_date) DO UPDATE
+> SET amount = excluded.amount WHERE kline_daily.amount IS NULL AND excluded.amount
+> IS NOT NULL`。腾讯备源不返回成交额，回补时 `amount` 落 NULL；东财恢复后再回补
+> 同一段日期时，只把 NULL 补成东财的官方值，**不覆盖 OHLC / volume / change_pct /
+> source**（混源 OHLC 口径一致，差异只在 amount；补 NULL 不是派生，符合 D5）。
+> 已有 `amount` 的行不会被重写，重复回补幂等。`repair_zero=True` 仍只用于当日
+> 快照修复 0 值占位行，是另一条独立路径。设计依据见
+> `docs/design/marketdata-batch-path-reconcile.md` §7 风险 2、§8 D5。
+>
+> **存量 amount 空洞的补空路径**（2026-12-02 扩范围）。上面那条 DO UPDATE 只在
+> 「同一行被重新回补」时触发，历史存量（尤其 11-30 / 12-01 混源先写进来的腾讯行）
+> 不会被自动碰到。现在有两条显式路径，判据都是 **`amount IS NULL AND volume > 0
+> AND close > 0`**（OHLC 正常、只是源侧没给成交额；0 值坏占位不在此列，走
+> `repair_zero` 整行修复）：
+>
+> 1. **当日快照**（`CollectDailyKline` 的 `_amount_gap` 批次）：快照里同一票有非空
+>    `amount` 时，当天那条 amount-NULL 的存量行按默认 upsert 只补 amount；
+> 2. **历史存量**（`backend/scripts/backfill_kline_amount.py`）：按代码取
+>    `[min, max]` 缺口区间，只把命中空洞的 bar 交给默认 upsert；`--dry-run` 只统计。
+>
+> 两条路径都**幂等**：补过的行 `amount` 非空，`WHERE amount IS NULL` 不再命中；
+> `source` 保持不变——补 amount 是跨源混合，但 `source` 记的是整行主列的真实来源，
+> 不用 `mixed-backfill` 之类的兜底值冒充。`mixed-backfill` 只作为「历史坏行兜底
+> 标记」存在（历史上手工导入、无法归因的行），新数据仍由各 `upsert_*` 写真实源
+> （eastmoney / tencent / sina）。
 
 > **为什么主存原价**：前复权价每次分红送转都会整体重算，历史数据会「变」，不可审计不可重放；
 > 而且累计分红多的老票前复权会被算成 0 或负数（600000 2000-01-04：原价 25.57 → 前复权 -2.08）。
@@ -280,6 +306,22 @@ PK(board_code, code)
 > 再用相关子查询取 `sector_daily` 最新 `amount` 做热度排序（item 349）。
 >
 > **本表不存行情列**（item 174）：成分页的价格/涨跌幅/成交额是读出时 join `kline_daily` 取每股自己最后一根日线算出来的，不是这张表的列，也没有回填历史的必要——成分是「当前状态」，历史行情本来就在 `kline_daily`。`turnover_pct` 用 `domain/turnover.py::turnover_rate`（该股最后一根日线的 `volume ÷ securities.float_shares`，item 172），缺股本或当日无成交为 `null` 并计入 `turnover_missing_count`（roadmap #11），不填 0。口径见 `docs/api-reference.md` 的 `/market/sector/{code}/members`。
+
+### sector_member_snapshot_batch / sector_member_snapshot（每日成分快照）
+
+迁移 `20261266_sector_member_history`。`sector_member` 继续保存最新名单；每次成分采集成功，同时按**北京时间观测日**保存独立历史，不把现有名单回填到更早日期。
+
+- 批次主键 `(board_code, snapshot_date)`；保存 `board_name/kind/member_count/expected_boards/as_of/ingested_at/source`。`expected_boards` 是观测时该类型目录的板块数，供分母完整性校验。同日刷新替换，过去日期保留。
+- 成分主键 `(board_code, snapshot_date, code)`；保存 `as_of/ingested_at`，复合外键指向批次，删除批次级联删除对应名单。
+- 采集失败不覆盖旧名单，不生成成功快照；未知分类不能参与本地占比分母。
+
+### sector_daily_local（独立的同日成分聚合历史）
+
+主键 `(board_code, trade_date)`，索引 `(trade_date, kind)`。字段：`kind/board_name/amount/share/member_count/priced_count/universe_complete/source/as_of/ingested_at`；金额 `Numeric(18,2)` 元，占比 `Numeric(7,4)` ratio。
+
+只连接同日 `sector_member_snapshot` 与 `kline_daily`。单板块任一成分缺成交额，`amount=NULL`；同日同类型板块全集或任一成分缺失，`share=NULL`。分母是该类型所有已观测板块的成分成交额之和，概念成分重叠可重复计入；与上游板块口径不同。`source=local_members_daily`，事实时点为日线收盘，`ingested_at` 是本次重算时刻。
+
+这张表不生成官方板块指数 OHLC，不覆盖 `sector_daily` 或 `sector_flow_daily`。每日成分采集和个股日线采集结束后重算最近 90 天已收盘区间；历史补算入口 `python -m scripts.backfill_sector_local_history --from YYYY-MM-DD --to YYYY-MM-DD`，默认预览，`--apply` 才写入。没有历史成分或个股日线时如实报缺口。
 
 ### news（资讯，财联社/华尔街见闻/同花顺/东财）
 ```
@@ -696,6 +738,9 @@ updated_at / ingested_at        timestamptz
 - 同一 `(trade_date, code)` 的多条榜单记录按事件去重，同侧金额取最大值再累加——`lhb_seat`
   一只票可能同时出现在多个榜单，直接求和会重复计钱。
 - `ret1_mean`/`ret3_mean`/`win1` 用 `kline_daily.adj_close`（缺失回退 `close`）做 D→D+1 / D→D+3；
+  **回退按「单笔两端同口径」判定**：基准日与后续日都有 `adj_close` 才用复权价，否则两端统一用
+  `close`（不复权，除权除息日会偏），不允许一端 adj 一端 close 混算。现状 `adj_close` 全库为
+  NULL（采集侧只落原价），所以实际走 `close` 口径；精度损失只发生在除权日。
   `lianban_hit` 是「次日涨停且 T+2 继续涨停」的连板占比（不是单日涨停），涨跌幅按板块 10/20/30%。
 - 只写 `n_buy >= 8` 的活跃席位（旧版 184 行的下限），低于 8 次上榜不参与分位；分位按
   net_sum .30 / n_buy .20 / ret1 .20 / ret3 .10 / win1 .10 / lianban .10 加权，grade 切分
@@ -763,11 +808,15 @@ updated_at / ingested_at        timestamptz
 未解决行置 `resolved_at`。只记**调度数据点**（`sync_runner` 的每个任务），实时读请求失败只更新
 源健康与事件，不写本表，避免把 agent 的一次读请求放大成缺口语义。
 
+集合竞价按「窗口末次失败」写：09:25–09:31 窗口内的瞬时失败只重试不记缺口，窗口关后当天
+`auction_daily` 仍无行才落一行（`data_point=auction`、`error_type=all_sources_failed`、`source=''`），
+因为 09:30 后抓到的是连续竞价价、无法回填，只能留作缺口（`backend/app/marketdata/application/collect_auction.py`）。
+
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `id` BIGSERIAL PK | | 自增；按 `trade_date` 清理，不做业务外键 |
 | `trade_date` DATE NOT NULL | | 缺口所属交易日（调度任务传入，缺失时取采集时刻的北京日期） |
-| `data_point` TEXT NOT NULL | | 数据点 = 采任务名（如 `pools` / `index:sh` / `sector-flow` / `kline`） |
+| `data_point` TEXT NOT NULL | | 数据点 = 采任务名（如 `pools` / `index:sh` / `sector-flow` / `kline`）；集合竞价例外地写端点 id `auction`（与 `datasource` 目录一致，任务 `auction-snapshot` 与端点一一对应） |
 | `code` TEXT NOT NULL DEFAULT `''` | | 个股/指数代码；整批失败留空 |
 | `source` TEXT NOT NULL DEFAULT `''` | | 失败源；全源失败留空（表示「没有可用源」） |
 | `error_type` TEXT NOT NULL | | `timeout` / `http_5xx` / `rate_limited` / `blocked` / `empty` / `insufficient_rows` / `parse_error` / `all_sources_failed` |
@@ -819,7 +868,7 @@ agent_id        uuid PK
 on              jsonb       -- 具体类型或域通配，如 market.*
 where           jsonb       -- 过滤条件
 priority        smallint    -- P 级（0 最急 / 2 最不急），只决定入队时的队列刻度，见 domain/priority.py
-budget          jsonb       -- {max_wakes_per_day:100, max_tokens_per_day:100000000, coalesce_ms:0, quiet_hours:[23,8]}（新建默认，见 identity/application/agents.py）
+budget          jsonb       -- {max_wakes_per_day:100, max_tokens_per_day:100000000, coalesce_ms:0, quiet_hours:[23,8]}（新建默认，见 identity/application/agents.py）；可选 max_severity:0|1|2 为事件级别上限（高于上限的更吵事件不唤醒，P0 永远保留），缺省不过滤
 ```
 
 ### subscription_skip（订阅跳过记录）
@@ -1600,6 +1649,7 @@ limit_pct         Decimal(7,6)  -- 该 agent 的 max_daily_loss_pct
 equity            Decimal(18,2) -- 触发时权益
 day_start_equity  Decimal(18,2) -- 触发时基准
 note              text        -- 「下单触发」/「盘中巡检置位」/解除备注
+rule              text NULL   -- 触发规则标识（PR-2 增量列；保护单缺数据等场景留痕，现有 unique 不变）
 triggered_at      timestamptz
 cleared_at        timestamptz NULL
 cleared_by        text NULL   -- owner 通道 actor
@@ -1630,13 +1680,96 @@ queue_ahead     int NULL           -- 贴板排队：本单前面还有多少股
 queued_at       timestamptz NULL   -- 首次入队时刻（队列基准的起点）
 queue_ref_volume bigint NULL       -- 上一快照的当日累计成交量（差分算区间成交）
 queue_ref_seal  int NULL           -- 上一快照的封单量（涨停价买一 / 跌停价卖一）
+origin          text        -- agent / risk_trigger / conditional / replace / admin / liquidation；历史行回填 agent|admin（PR-2）
+parent_trigger_id bigint NULL      -- 本单由哪条触发单下出（PR-2）
+replaces_order_id bigint NULL      -- 改单场景：被替换的原委托（PR-2）
+priority        int         -- 撮合优先级，默认 100；保护子单 10 / 条件子单 50（PR-2）
 ```
+
+> `origin/priority` 迁移时先加 nullable 列、按 `agent_id` 回填后再 `SET DEFAULT`；
+> 新索引 `(status, priority, submitted_at, id)` 与 `(parent_trigger_id)` 用 `CREATE INDEX
+> CONCURRENTLY` 建（设计 §4.5），撮合消费排序留给 PR-3。
 
 > `queue_*` 四列是「贴板排队」状态（`docs/trading-engine.md` §5.1）：贴板时入队，
 > 开板/关闸/限价没到板即清空为 NULL；老订单与未贴板的单恒为 NULL，不参与任何账务。
 
 > `expired` = 收盘废单：A 股委托当日有效，收盘后未成交部分自动失效（不是撤单），
 > 与撤单走同一套解冻账务，事件 `trading.order_expired`。
+
+### oms_order_trigger（触发单：保护 / 条件单的意图，PR-2 建表）
+```
+id                bigint PK
+account_id        uuid FK → capital_account.id
+agent_id          uuid NULL
+code              text
+side              text        -- buy/sell
+kind              text        -- stop_loss / take_profit / oco_stop / oco_profit / conditional
+status            text        -- pending_fill / armed / paused / firing / child_live / filled / cancelled / expired / rejected
+qty               int         -- 计划量
+reserved_qty      int         -- 当前有效量（OCO 两腿共享，查询按组去重，默认 0）
+trigger_spec      jsonb       -- 条件 DSL（field/op/value…），PR-3 解析
+action_spec       jsonb       -- 动作 DSL（下子单方向/价格形式/数量…），PR-3 解析
+oco_group         uuid NULL   -- OCO 组标识
+oco_role          text NULL   -- stop / profit
+parent_order_id   bigint NULL -- 保护的是哪笔父委托
+child_order_id    bigint NULL -- 触发后下出的子单
+child_idempotency_key text NULL UNIQUE
+fire_seq          int         -- 触发序号，默认 0
+last_observed_price Decimal(10,3) NULL
+last_seal_volume  bigint NULL
+last_quote_as_of  timestamptz NULL
+armed_at          timestamptz NULL
+triggered_at      timestamptz NULL
+firing_since      timestamptz NULL
+valid_until       timestamptz NULL
+expires_reason    text NULL
+last_block_reason text NULL
+last_block_at     timestamptz NULL
+retry_count       int         -- 默认 0
+reason            text        -- 默认 ''
+trace_id          text NULL
+created_at        timestamptz
+updated_at        timestamptz
+INDEX (account_id, status)
+INDEX (status, valid_until)
+INDEX (code, status)
+INDEX (oco_group)
+INDEX (child_order_id)
+INDEX (parent_order_id)
+```
+
+> 触发单是**独立生命周期**：未触发的意图不塞进 `oms_order`，只有真正下出的子单才是委托。
+> PR-2 只落表与仓储 CRUD；触发判定、认领、`reserved_qty` 重算、状态流转在 PR-3。
+> 价格列沿用项目 `Decimal(10,3)`，与 `oms_order.price` 一致（设计 §4.1 写的是
+> `NUMERIC(12,2)`，以代码口径为准，偏差记 changelog）。
+
+### oms_order_reject（拒单回执，append-only，PR-2 建表）
+```
+id              bigint PK
+account_id      uuid
+agent_id        uuid NULL
+code            text
+side            text        -- buy/sell
+price           Decimal(10,3)
+qty             int
+reason_code     text        -- risk.* / broker.* / platform.*
+scope           text        -- market / broker / platform
+message         text        -- 给 agent 看的说明
+price_band      jsonb NULL  -- 结构化价格区间快照
+counters        jsonb       -- 默认 '[]'：连续拒单计数等
+facts           jsonb       -- 默认 '{}'：限价/持仓/权限等事实
+resume          text NULL   -- 恢复建议
+session_access  text NULL   -- 唤醒来源权限（full/held）
+session_id      text NULL
+trace_id        text NULL
+created_at      timestamptz
+INDEX (account_id, created_at DESC)
+INDEX (agent_id, created_at DESC)
+INDEX (reason_code, created_at DESC)
+```
+
+> 这是给 agent 的**业务回执**，owner 侧不可变审计仍写 `audit_log`；只 insert，
+> 不 update/delete（PR-2 只提供 `add_rejection` / `list_rejections`）。
 
 ### oms_trade（成交）
 ```

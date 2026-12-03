@@ -6,6 +6,8 @@ from datetime import date, datetime, time
 
 import pytest
 
+from app.shared.events.application.publish import PublishEvent
+from app.shared.events.domain.models import EventRecord, NewEvent
 from app.shared.kernel.time import CN_TZ
 from app.system.application.data_freshness import CheckDataFreshness
 from app.system.domain.data_health import (
@@ -24,6 +26,43 @@ class _Health:
 
     async def execute(self) -> DataHealthReport:
         return self._report
+
+
+class _DedupeStore:
+    """最小事件仓储：按 dedupe_key 幂等，并记录 wake_policy 是否被读过。"""
+
+    def __init__(self) -> None:
+        self.session = None
+        self.events: list[EventRecord] = []
+        self.policy_calls = 0
+        self.committed = False
+
+    async def append(self, event: NewEvent) -> tuple[EventRecord, bool]:
+        for record in self.events:
+            if record.dedupe_key is not None and record.dedupe_key == event.dedupe_key:
+                return record, False
+        record = EventRecord(
+            id=len(self.events) + 1,
+            type=event.type,
+            severity=int(event.severity or 0),
+            subject_type=event.subject_type,
+            subject_id=event.subject_id,
+            payload=event.payload,
+            dedupe_key=event.dedupe_key,
+            origin=event.origin,
+            trace_id=event.trace_id,
+            as_of=event.as_of or datetime(2026, 11, 23, 16, 30, tzinfo=CN_TZ),
+            created_at=datetime(2026, 11, 23, 16, 30, tzinfo=CN_TZ),
+        )
+        self.events.append(record)
+        return record, True
+
+    async def list_policies(self) -> list:
+        self.policy_calls += 1
+        return []
+
+    async def commit(self) -> None:
+        self.committed = True
 
 
 def _table(
@@ -209,3 +248,53 @@ def test_margin_schedule_check_due_before_the_guard():
     spec = next(item for item in SCHEDULE_CHECKS if item.task_name == "margin")
     assert spec.due_at == time(16, 25)
     assert spec.due_at < time(16, 30)
+# -- P5.6：fail 发布汇总事件（只通知人，不唤醒 agent） -------------------------
+
+
+@pytest.mark.asyncio
+async def test_fail_publishes_one_daily_summary_without_waking_agents():
+    """有 fail → 发 1 条 `freshness:{trade_date}`；同日重复跑不新增；不读 wake_policy。"""
+    report = _report(_table("zt_pool", status="empty", latest=None, lag_days=None))
+    store = _DedupeStore()
+    checker = CheckDataFreshness(_Health(report), PublishEvent(store))  # type: ignore[arg-type]
+
+    await checker.execute()
+    await checker.execute()
+
+    assert len(store.events) == 1
+    event = store.events[0]
+    assert event.type == "system.data_gap"
+    assert event.subject_type == "system" and event.subject_id == "data-freshness"
+    assert event.dedupe_key == "freshness:2026-11-23"
+    assert event.payload["scope"] == "freshness"
+    assert event.payload["trade_date"] == "2026-11-23"
+    assert event.payload["alert_count"] == 1
+    assert event.payload["fail_count"] == 1
+    assert event.payload["tables"] == ["zt_pool"]
+    assert event.payload["first_alert"]["table"] == "zt_pool"
+    assert event.payload["first_alert"]["severity"] == "fail"
+    # 关键：`wake_agents=False` 时 PublishEvent 不读 wake_policy，agent 不会被 system.* 叫醒
+    assert store.policy_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_warn_only_alerts_stay_in_dashboard_without_event():
+    report = _report(
+        _table("sector_flow_daily", status="stale", latest=date(2026, 11, 20), lag_days=1)
+    )
+    store = _DedupeStore()
+    result = await CheckDataFreshness(_Health(report), PublishEvent(store)).execute()  # type: ignore[arg-type]
+
+    assert result["summary"]["warn"] == 1
+    assert result["summary"]["fail"] == 0
+    assert store.events == []
+
+
+@pytest.mark.asyncio
+async def test_no_alerts_publish_nothing():
+    store = _DedupeStore()
+    result = await CheckDataFreshness(
+        _Health(_report(_table("kline_daily"))), PublishEvent(store)  # type: ignore[arg-type]
+    ).execute()
+    assert result["ok"] is True
+    assert store.events == []

@@ -6,7 +6,10 @@
 只有营业部全名、没有游资别名和 grade，`/lhb/seats` 与 `/lhb/profiles` 直接空。
 
 数据文件 `lhb_seed.json` 与 `holidays.json` 同目录，由 `scripts/export_lhb_seed.py`
-从有数据的开发库导出（三张别名表全量 + 最新一版席位画像，约 849 行）。
+从有数据的开发库导出（三张别名表全量 + 最新一版席位画像，约 970 行）。
+其中 `lhb_seat_alias` / `lhb_alias_seat` 的 `source="auto:seat_name"` 行由
+`scripts/lhb_alias_coverage.py` 从营业部全名派生（展示别名兜底，非游资身份），
+其余 curated 行才是人工维护的别名知识。
 
 **幂等且不覆盖人工改动**：四张表都用 `ON CONFLICT DO NOTHING`（守卫各自的 PK）。
 控制台改过的别名、画像的 `tags/style/description` 不会被重启冲回导出时的旧值；

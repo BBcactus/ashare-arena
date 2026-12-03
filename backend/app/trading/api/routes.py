@@ -79,6 +79,26 @@ async def _session_access(request: Request, identity: AgentIdentity) -> tuple[Ac
     return access, session_id
 
 
+class ProtectActionBody(BaseModel):
+    """保护单触发后的动作（§5.5）。"""
+
+    type: str = Field(..., description="far_limit / opposite_best / own_best / limit")
+    price: Decimal | None = Field(None, description="type=limit 时的限价")
+    buffer_bps: Decimal | None = Field(None, description="opposite_best 的让价（基点）")
+
+
+class ProtectBody(BaseModel):
+    """买入时绑定服务端止损/止盈（OCO，执行链 S1）。"""
+
+    stop_loss_price: Decimal | None = Field(None, description="止损价（低于当前价）")
+    take_profit_price: Decimal | None = Field(None, description="止盈价（高于当前价）")
+    stop_loss_pct: Decimal | None = Field(None, description="止损回撤百分比，如 -5")
+    take_profit_pct: Decimal | None = Field(None, description="止盈百分比，如 10")
+    qty: int | None = Field(None, description="保护数量，默认=本单数量且不得超过")
+    stop_action: ProtectActionBody | None = Field(None, description="止损动作，默认 far_limit")
+    take_action: ProtectActionBody | None = Field(None, description="止盈动作，默认 opposite_best")
+
+
 class PlaceOrderBody(BaseModel):
     code: str = Field(..., description="6 位证券代码")
     side: str = Field(..., description="buy / sell")
@@ -92,6 +112,9 @@ class PlaceOrderBody(BaseModel):
         "比赛账户永远不会被自动兜底）",
     )
     confirmed: bool = Field(False, description="L1 半自动档的显式确认")
+    protect: ProtectBody | None = Field(
+        None, description="买入后服务端原生止损/止盈（OCO）；卖单不可绑定"
+    )
 
 
 class CancelOrderBody(BaseModel):
@@ -265,6 +288,9 @@ async def place_order(request: Request, body: PlaceOrderBody, identity: AgentIde
         session_access=access.value,
         session_id=session_id or None,
         held_order_quota=identity.agent.max_held_orders_per_day,
+        protect=(
+            body.protect.model_dump(exclude_none=True) if body.protect is not None else None
+        ),
     )
     async with container.repo_scope() as repo:
         result = await order_uc.place_order(
@@ -273,6 +299,7 @@ async def place_order(request: Request, body: PlaceOrderBody, identity: AgentIde
             container.settings,
             cmd,
             principal_id=identity.principal.id,
+            protection_health=container.trigger_engine.health,
         )
     return api_ok(result.to_dict())
 
@@ -290,6 +317,79 @@ async def cancel_order(
             repo,
             container.settings,
             order_id,
+            reason=(body.reason if body else ""),
+            principal_id=identity.principal.id,
+            agent_id=identity.agent.id,
+            account_id=(body.account_id if body else None),
+        )
+    return api_ok(result.to_dict())
+
+
+@router.get("/portfolio/trigger")
+async def list_triggers(
+    request: Request,
+    identity: AgentIdentityDep,
+    status: Annotated[
+        list[str] | None,
+        Query(description="pending_fill/armed/paused/firing/child_live/filled/cancelled/expired/rejected"),
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    account_id: Annotated[UUID | None, Query(description="指定账户；不传走个人默认账户（比赛账户必须显式传）")] = None,
+):
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        result = await portfolio_uc.list_triggers(
+            repo,
+            container.settings,
+            statuses=status,
+            limit=limit,
+            principal_id=identity.principal.id,
+            agent_id=identity.agent.id,
+            account_id=account_id,
+        )
+    return api_ok(_as_items(result))
+
+
+@router.get("/trigger/{trigger_id}")
+async def get_trigger(
+    request: Request,
+    trigger_id: int,
+    identity: AgentIdentityDep,
+    account_id: Annotated[UUID | None, Query(description="指定账户；不传走个人默认户")] = None,
+):
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        result = await portfolio_uc.get_trigger(
+            repo,
+            container.settings,
+            trigger_id,
+            principal_id=identity.principal.id,
+            agent_id=identity.agent.id,
+            account_id=account_id,
+        )
+    return api_ok(_as_items(result))
+
+
+class CancelTriggerBody(BaseModel):
+    oco: bool = Field(True, description="OCO 组默认整组撤；false 只撤该腿")
+    reason: str = Field("", max_length=200)
+    account_id: UUID | None = Field(None, description="账户 id（多账户时显式指定）")
+
+
+@router.post("/trigger/{trigger_id}/cancel")
+async def cancel_trigger(
+    request: Request,
+    trigger_id: int,
+    identity: AgentIdentityDep,
+    body: CancelTriggerBody | None = None,
+):
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        result = await order_uc.cancel_trigger(
+            repo,
+            container.settings,
+            trigger_id,
+            oco=(body.oco if body else True),
             reason=(body.reason if body else ""),
             principal_id=identity.principal.id,
             agent_id=identity.agent.id,
@@ -330,6 +430,17 @@ async def get_kill_switch(request: Request):
     async with container.repo_scope() as repo:
         switch = await kill_switch_uc.read_switch(repo)
     return api_ok(switch.to_payload())
+
+
+@router.get("/risk/protection")
+async def get_protection_health(request: Request):
+    """触发引擎健康（§5.12 风险第 1 行）。
+
+    `stale=true` 表示引擎连续 >2 个撮合周期没成功跑完，armed 保护不再可信：
+    平台会拒「带 protect 的新 BUY」（`risk.protection_unavailable`），平仓不受限。
+    """
+    container = _container(request)
+    return api_ok(container.trigger_engine.health())
 
 
 @router.post("/risk/kill-switch")

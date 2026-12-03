@@ -23,6 +23,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 要做的事 | 先读 | 再读 |
 |---|---|---|
 | 改撮合 / 交易账务 | [trading-engine](trading-engine.md) | [trading-rules-reference](trading-rules-reference.md) → [account-ledger](account-ledger.md) → [risk-control](risk-control.md) → [data-model](data-model.md) 交易节 → [testing](testing.md) |
+| 加执行链能力（原生止损 / 条件单 / 改单 / 自成交） | [execution-chain](design/execution-chain.md) | [execution-chain-research](design/execution-chain-research.md) → [trading-engine](trading-engine.md) → [risk-control](risk-control.md) → [mcp-tools](mcp-tools.md) → [event-catalog](event-catalog.md) |
 | 写策略 / 做历史回测 | [backtest-baseline](backtest-baseline.md) | [backtest-engine](backtest-engine.md) → [testing](testing.md) §四 → [time-semantics](time-semantics.md) |
 | 改行情采集 / 数据源 | [data-source-port](data-source-port.md) | [data-source-adapter](data-source-adapter.md) → [data-source-inventory](data-source-inventory.md) → [collection-schedule](collection-schedule.md) → [time-semantics](time-semantics.md) |
 | 做选股 / 形态筛选 | [pattern-screening](pattern-screening.md) | [glossary](glossary.md) → [data-model](data-model.md) kline 节 → [testing](testing.md) |
@@ -79,6 +80,8 @@ code_anchor: [docs, scripts/check_docs.py]
 | [trading-rules-reference](trading-rules-reference.md) | 撮合/账务/风控的唯一事实来源 |
 | [account-ledger](account-ledger.md) | 资金三态 / 四表 / T+1 / 对账不变量 |
 | [risk-control](risk-control.md) | 三层 / mandate / 熔断 / 初始配额（限额与四闸门不建设） |
+| [execution-chain](design/execution-chain.md) | 执行链设计（draft）：原生止损/止盈 OCO / 条件单 / 改单与批量撤 / 委托状态机 + `order_triggered` / 结构化拒因 / breakers / 自成交 / 交易时段发布边界 |
+| [execution-chain-research](design/execution-chain-research.md) | 执行链现状调研（draft）：order_place 无条件单 / 止损只是提醒链 / 单笔撤单 / 五态无 rejected / MCP 丢 detail / breakers 仅 3 类 / 自成交零实现 / 可扩展点与边界 |
 | [backtest-engine](backtest-engine.md) | 同链路重放 / 防未来函数 |
 | [backtest-baseline](backtest-baseline.md) | 市场快照回放 / 策略接口 / MA20+放量基线实测 / 已知偏差 |
 
@@ -101,6 +104,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [marketdata-source-topology-survey](design/marketdata-source-topology-survey.md) | 行情源拓扑调研（draft）：28 端点中 22 个东财 / 只有 4 条链路有备源 / 三处源定义漂移 / 自动漂移不能全覆盖的 9 个数据点 |
 | [marketdata-multisource-architecture](design/marketdata-multisource-architecture.md) | 行情多源架构改造方案（draft）：能力注册表 / 源健康持久化 + 能力级路由 / provenance 与 gap / P1–P3 切片与验收 |
 | [marketdata-alt-source-feasibility](design/marketdata-alt-source-feasibility.md) | 等价源实测（draft 调研）：9 个东财单源逐点实测 / 分时等价、竞价三池成分部分等价、资金流历史·LHB席位·两融历史·DAX/KOSPI 无等价源 / P4 分档与映射成本 |
+| [marketdata-batch-path-reconcile](design/marketdata-batch-path-reconcile.md) | P5 收编清单（draft 调研）：137 的 4 处热修 + 7 条建议对账 / 4 已覆盖·6 需适配·1 无等价源 / 批量直连未过能力路由 / 日线混源前置修 provenance / P5.1–P5.7 |
 | [agent-memory](agent-memory.md) | 记忆三层 / 四张记忆表 / 换机器·换 CLI·换 agent 的丢失边界 |
 | [agent-listener](agent-listener.md) | 常驻 daemon / SSE / 本机唤起 / 权限分级 / 安装器五项体检 / ACP adapter 与传输降级（§13.8） |
 | [cost-budget](cost-budget.md) | token 计量口径 / 三级硬闸（单 run·单 agent 日·单 room 日）/ 成本视图 |

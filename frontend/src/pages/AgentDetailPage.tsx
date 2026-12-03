@@ -2,7 +2,12 @@ import { isIdentityId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { useEffect, useState, type ReactNode } from "react";
 import { AlertTriangle, RefreshCw, Settings } from "lucide-react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import {
+  Link,
+  useNavigate,
+  useParams,
+  useSearchParams,
+} from "react-router-dom";
 
 import { AgentDynamic } from "@/components/agents/agent-dynamic";
 import { AgentOverview } from "@/components/agents/agent-overview";
@@ -52,13 +57,7 @@ import { engineLabel } from "@/lib/user-auth";
  * - tab / view / filter 全部进 URL；旧 `?tab=events|actions|notes|calendar`
  *   会 replace 到新位置，书签不 404（映射见 `lib/agent-tabs.ts`）。
  */
-function Hint({
-  content,
-  children,
-}: {
-  content: string;
-  children: ReactNode;
-}) {
+function Hint({ content, children }: { content: string; children: ReactNode }) {
   return (
     <TooltipProvider delayDuration={200}>
       <Tooltip>
@@ -81,7 +80,7 @@ export function AgentDetailPage() {
   const tab = resolveAgentTab(rawTab);
   const view = resolveDynamicView(searchParams.get("view") ?? legacy?.view);
   const filter = resolveDynamicFilter(
-    searchParams.get("filter") ?? legacy?.filter
+    searchParams.get("filter") ?? legacy?.filter,
   );
   const agentQuery = useMyAgent(isIdentityId(id) ? id : null);
   const bindings = useAgentAccounts(isIdentityId(id) ? id : null);
@@ -212,9 +211,15 @@ export function AgentDetailPage() {
                 未安装 listener
               </Badge>
             )}
-            {agent.missing_capabilities && agent.missing_capabilities.length > 0 ? (
-              <Hint content={`缺少 ${agent.missing_capabilities.length} 项能力`}>
-                <Badge variant="outline" className="gap-1 text-[10px] font-normal">
+            {agent.missing_capabilities &&
+            agent.missing_capabilities.length > 0 ? (
+              <Hint
+                content={`缺少 ${agent.missing_capabilities.length} 项能力`}
+              >
+                <Badge
+                  variant="outline"
+                  className="gap-1 text-[10px] font-normal"
+                >
                   <AlertTriangle className="size-3" />
                   缺能力
                 </Badge>
@@ -226,16 +231,14 @@ export function AgentDetailPage() {
           <>
             <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
               <span>
-                {agent.role || "未设角色"} · 历史 {agent.history_summary.total} 条
+                {agent.role || "未设角色"} · 历史 {agent.history_summary.total}{" "}
+                条
               </span>
             </div>
           </>
         }
         actions={
           <>
-            <Button type="button" variant="outline" size="sm" onClick={() => setDialog("accounts")}>
-              绑定账户
-            </Button>
             <Button
               type="button"
               variant="outline"
@@ -264,7 +267,7 @@ export function AgentDetailPage() {
             agent={agent}
             bindings={bindings.data}
             bindingsLoading={bindings.isLoading}
-            onOpenSettings={() => setSettingsOpen(true)}
+            onBindAccounts={() => setDialog("accounts")}
             onOpenDynamic={() => openDynamic("list")}
             onOpenCalendar={() => openDynamic("calendar")}
           />
@@ -320,7 +323,11 @@ export function AgentDetailPage() {
         />
       ) : null}
       {dialog === "accounts" ? (
-        <AccountBindDialog agent={agent} open onOpenChange={() => setDialog(null)} />
+        <AccountBindDialog
+          agent={agent}
+          open
+          onOpenChange={() => setDialog(null)}
+        />
       ) : null}
       {dialog === "bind" ? (
         <BindEngineDialog

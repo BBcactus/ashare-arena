@@ -8,14 +8,14 @@ from __future__ import annotations
 
 import logging
 import time as _time
-from collections.abc import Callable
-from datetime import date, datetime, time
+from collections.abc import Callable, Sequence
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 import httpx
 
 from app.marketdata.domain import index_catalog
-from app.marketdata.domain.models import Depth, DepthLevel, IndexQuote, Kline, Quote
+from app.marketdata.domain.models import DailyBar, Depth, DepthLevel, IndexQuote, Kline, Quote
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.raw_store import RawStore
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument, SourceNotApplicable
@@ -199,6 +199,41 @@ class TencentAdapter:
             for row in rows
         ][-count:]
 
+    async def get_daily_kline(
+        self, code: str, beg: date, end: date
+    ) -> Sequence[DailyBar]:
+        """个股日线区间回补（`DailyKlinePort`）：**不复权原价**，无成交额。
+
+        腾讯单页最多约 640 根，按 `end` 向前翻页直到覆盖 `beg`（封顶 40 页）；
+        `fq=""` 显式取不复权，主列口径与 `kline_daily` 一致。上游不返回成交额，
+        `amount` 一律 `None`（缺数据不当 0，见设计稿 D5）。
+        """
+        if beg > end:
+            raise InvalidArgument("beg 不能晚于 end")
+        symbol = tencent_symbol(code)
+        # 上游 `end` 的边界口径（含/不含当日）未在文档中约定：统一多要一天再按
+        # [beg, end] 过滤，避免漏掉 end 当天，也避免多写的行落库。
+        cursor = (end + timedelta(days=1)).isoformat()
+        seen: dict[str, list] = {}
+        for _ in range(40):
+            rows = await self._fetch_kline_rows(symbol, end=cursor, count=640, fq="")
+            new = [row for row in rows if row[0] not in seen]
+            if not new:
+                break
+            for row in new:
+                seen[row[0]] = row
+            earliest = min(date.fromisoformat(str(row[0])) for row in rows)
+            if earliest <= beg or len(rows) < 640:
+                break
+            cursor = earliest.isoformat()
+        ingested = now_utc()
+        result = [
+            self.parse_daily_bar(seen[day], code=normalize_code(code), ingested_at=ingested)
+            for day in sorted(seen)
+            if beg <= date.fromisoformat(day) <= end
+        ]
+        return result
+
     async def _fetch_kline_rows(
         self, symbol: str, *, end: str | None, count: int, fq: str = ""
     ) -> list[list]:
@@ -272,6 +307,27 @@ class TencentAdapter:
             source="tencent",
         )
 
+    @staticmethod
+    def parse_daily_bar(row: list, *, code: str, ingested_at: datetime) -> DailyBar:
+        """腾讯一行 → `DailyBar`：不复权原价，成交额固定 `None`。"""
+        if len(row) < 6:
+            raise DataUnavailable(f"腾讯日线字段不足: {row!r}")
+        trade_date = date.fromisoformat(str(row[0]))
+        return DailyBar(
+            code=code,
+            trade_date=trade_date,
+            open=_dec(str(row[1])) or Decimal(0),
+            close=_dec(str(row[2])) or Decimal(0),
+            high=_dec(str(row[3])) or Decimal(0),
+            low=_dec(str(row[4])) or Decimal(0),
+            volume=int(_dec(str(row[5])) or 0) * 100,
+            amount=None,  # 腾讯日线不返回成交额：缺数据不当 0
+            change_pct=None,  # 上游不给涨跌幅，不从相邻收盘价反推（D5）
+            as_of=combine_cn(trade_date, time(15, 0)),
+            ingested_at=ingested_at,
+            source="tencent",
+        )
+
     async def index_quotes(self) -> list[dict]:
         """指数使用带市场前缀的专用符号，避免 000001 被当作深市个股。"""
         text = await self._fetch_text(",".join(INDEX_SYMBOLS.values()), what="指数快照")
@@ -338,6 +394,14 @@ class TencentAdapter:
         if not result:
             raise DataUnavailable("腾讯指数快照返回空")
         return result
+
+    async def fetch_index_quotes(self, secids: list[str]) -> dict[str, IndexQuote]:
+        """直取上游、不读本适配器缓存：语义同 `get_index_quotes`。
+
+        给 `infrastructure/index_quotes.py` 的进程级缓存用（10s TTL 只由那一层
+        拥有）；腾讯这条链路本来就不做本地缓存，所以直接委托。
+        """
+        return await self.get_index_quotes(secids)
 
     async def get_quote(self, code: str) -> Quote:
         """单只实时行情（东财不可用时的兜底源）。"""

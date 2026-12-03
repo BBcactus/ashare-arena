@@ -144,6 +144,15 @@ class KlinePort(Protocol):
 
 
 @runtime_checkable
+class KlineHistoryPort(Protocol):
+    """库内全历史，独立于上游接口的单次条数限制。"""
+
+    async def get_kline_daily_all(self, code: str, *, adjust: str = "qfq") -> list[Kline]: ...
+
+    async def get_index_kline_all(self, index: str, *, adjust: str = "none") -> list[Kline]: ...
+
+
+@runtime_checkable
 class DailyKlinePort(Protocol):
     """个股日线区间拉取（回补/增量采集用，主列口径 = 不复权原价）。"""
 
@@ -237,6 +246,8 @@ class SyncRepository(Protocol):
     async def replace_sector_members(
         self, board_code, board_name, codes, *, ingested_at, source: str | None = None
     ) -> int: ...
+
+    async def rebuild_sector_daily_local(self, start: date, end: date, *, ingested_at: datetime, apply: bool = True) -> dict: ...
 
     async def list_sector_codes(self, kind: str | None = None) -> list[str]: ...
 
@@ -364,6 +375,10 @@ class AuctionRepositoryPort(Protocol):
         ingested_at: datetime,
         source: str | None = None,
     ) -> int: ...
+
+    async def has_auction(self, *, trade_date: date) -> bool:
+        """当天是否已有竞价数据（窗口关后区分「已经采过」与「真缺一天」）。"""
+        ...
 
 
 @runtime_checkable

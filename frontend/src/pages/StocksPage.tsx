@@ -4,11 +4,11 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { StockTable } from "@/components/market/stock-table";
 
-import { Input } from "@/components/ui/input";
+import { StockSearchInput } from "@/components/market/stock-search-input";
 import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import type { RankingSort } from "@/lib/types";
 
-const SORTS: RankingSort[] = ["change_pct", "amount", "turnover_rate"];
+const SORTS: RankingSort[] = ["change_pct", "volume", "amount", "turnover_rate"];
 const SIZES = [20, 50, 100];
 
 function positiveInt(raw: string | null, fallback: number, max = Number.MAX_SAFE_INTEGER) {
@@ -24,9 +24,9 @@ export function StocksPage() {
   const [params, setParams] = useSearchParams();
 
   const sortRaw = params.get("sort");
-  const sort: RankingSort = SORTS.includes(sortRaw as RankingSort)
+  const sort: RankingSort | null = SORTS.includes(sortRaw as RankingSort)
     ? (sortRaw as RankingSort)
-    : "change_pct";
+    : null;
   const page = positiveInt(params.get("page"), 1);
   const pageSize = positiveInt(params.get("size"), 20, 100);
   const safeSize = SIZES.includes(pageSize) ? pageSize : 20;
@@ -52,10 +52,10 @@ export function StocksPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchText, q]);
 
-  const update = (next: Record<string, string | number>) => {
+  const update = (next: Record<string, string | number | null>) => {
     const merged = new URLSearchParams(params);
     for (const [key, value] of Object.entries(next)) {
-      merged.set(key, String(value));
+      if (value === null) merged.delete(key); else merged.set(key, String(value));
     }
     setParams(merged, { replace: true });
   };
@@ -70,21 +70,16 @@ export function StocksPage() {
           </div>
         </CardHeaderRow>
         <CardContent className="flex min-h-0 flex-1 flex-col gap-2">
-          <Input
-            value={searchText}
-            onChange={(event) => setSearchText(event.target.value)}
-            placeholder="代码 / 名称 / 拼音首字母，如 yhdz"
-            className="h-8 max-w-xs"
-            aria-label="搜索个股"
-          />
+          <StockSearchInput value={searchText} onChange={setSearchText} className="max-w-xs" label="搜索个股" />
           <StockTable
             q={q}
             onClearSearch={() => setSearchText("")}
             onSelect={(code) => navigate(`/market/stock/${code}`)}
             sort={sort}
+            direction={params.get("direction") === "asc" ? "asc" : "desc"}
             page={page}
             pageSize={safeSize}
-            onSortChange={(next) => update({ sort: next, page: 1 })}
+            onSortChange={(next, direction) => update({ sort: next, direction: next ? direction ?? "desc" : null, page: 1 })}
             onPageChange={(next) => update({ page: next })}
             onPageSizeChange={(next) => update({ size: next, page: 1 })}
           />

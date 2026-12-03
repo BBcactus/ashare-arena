@@ -38,6 +38,7 @@ from app.shared.events.application.wake import (
     ReapStaleClaims,
     ReapTimeouts,
     RequeueUnexecutedWake,
+    expired_receipt_fact,
 )
 from app.shared.events.application.wake_signal import wait_wake_queued
 from app.shared.events.domain.budget import (
@@ -46,7 +47,7 @@ from app.shared.events.domain.budget import (
     BudgetLimits,
     day_start,
 )
-from app.shared.events.domain.models import NewEvent, WakeOutcome
+from app.shared.events.domain.models import NewEvent, RunState, WakeOutcome
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.events.domain.timeouts import TaskKind, TimeoutPolicy
 from app.shared.events.domain.turn_batch import turn_batch_for_wake
@@ -57,7 +58,7 @@ from app.shared.events.infrastructure.models import WakeQueue
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import jsonable
 from app.shared.kernel.schemas import AwareDateTime
@@ -665,22 +666,47 @@ async def list_wakes(
 
 @router.post("/agent/wake/done")
 async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentityDep):
-    """`wake.done`：结束本轮，必须给 outcome（不回调则由心跳判活收尸：90 秒无心跳，6 小时硬上限）。"""
+    """`wake.done`：结束本轮，必须给 outcome（不回调则由心跳判活收尸：90 秒无心跳，6 小时硬上限）。
+
+    带 run 身份的回执（批次 `run_id` / 普通轮 `expected_run_id`）按 run 判归属：
+    不是当前这条 run 就按过期回执幂等拒绝，**绝不按 session 去关当前那一轮**
+    （同一个 `wake:{id}` 被超时代关后会重新开 run，按 session 收尾会误杀新一轮）。
+    """
     async with session_scope() as session:
+        store = SqlEventStore(session)
         if extract_key(request):
-            run = await SqlEventStore(session).get_run_by_session(body.session_id)
+            run = await store.get_run_by_session(body.session_id)
             if run is None or run.agent_id != identity.agent.id:
                 raise Forbidden("这个唤醒会话不属于当前 agent", code="wake.not_owned")
-        store = SqlEventStore(session)
         outcome = body.outcome
         public_summary = None
         prefix, _, wid = body.session_id.partition(":")
         wake = (await session.get(WakeQueue, int(wid), with_for_update=True)
                 if prefix == "wake" and wid.isascii() and wid.isdigit() and len(wid) < 19 else None)
-        if body.expected_run_id is not None:
+        # 认领（claim）与收尾（done）都先锁 wake 行，所以拿到锁之后重读的 run 就是
+        # 这条回执真正面对的那一轮：期间被超时代关+重新认领也只会看到新 run。
+        receipt_run_id = body.expected_run_id if body.expected_run_id is not None else body.run_id
+        if receipt_run_id is not None:
             current = await store.get_run_by_session(body.session_id)
-            if current is None or current.id != body.expected_run_id:
-                raise Conflict("唤醒已经重新认领", code="wake.run_replaced")
+            # 过期 = 回执指的 run 不是当前这条，或者它已经收过尾、唤醒已回队列
+            # （超时代关/失败重投）。后者仍是迟到回执：当前轮要么还没开始，要么是
+            # 新的一轮，都不能拿这条回执去关它。
+            expired = current is None or current.id != receipt_run_id or (
+                wake is not None
+                and wake.status != "done"
+                and current.state != RunState.RUNNING.value
+            )
+            if expired:
+                # 幂等拒绝：不落任何状态。跨 agent 的会话上面已经 403 掉，这里是
+                # 「同一个 agent、但不是当前轮」。
+                logger.info(
+                    "wake.done 忽略过期回执：session=%s 回执 run=%s 当前 run=%s 唤醒=%s",
+                    body.session_id,
+                    receipt_run_id,
+                    current.id if current is not None else None,
+                    wake.status if wake is not None else None,
+                )
+                return api_ok(expired_receipt_fact())
         if not body.attempt_executed:
             # 本轮根本没跑：关账记真实原因，唤醒回队列且不消耗尝试额度。
             # 这种收尾不能带 run_id——带了就是「跑过并交回执」，与语义冲突。
@@ -689,6 +715,7 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
             fact = await RequeueUnexecutedWake(store).execute(
                 session_id=body.session_id,
                 reason=body.summary[:200] or "上游未执行，本轮回队列",
+                expected_run_id=body.expected_run_id,
             )
             return api_ok(fact)
         if wake and wake.item_receipts:
@@ -720,6 +747,7 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
             token_used=body.token_used,
             usage=body.to_usage(),
             unmeasured_charge=settings.budget_unmeasured_run_tokens,
+            expected_run_id=receipt_run_id,
         )
         if public_summary is not None:
             fact["public_summary"] = public_summary

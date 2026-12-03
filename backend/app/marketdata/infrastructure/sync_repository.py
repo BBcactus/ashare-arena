@@ -15,6 +15,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import (
+    and_,
     bindparam,
     case,
     delete,
@@ -73,10 +74,13 @@ from app.marketdata.infrastructure.models import (
     PoolFlow,
     SealSnapshot,
     SectorDaily,
+    SectorDailyLocal,
     SectorFlowDaily,
     SectorFlowRecon,
     SectorFlowTick,
     SectorMember,
+    SectorMemberSnapshot,
+    SectorMemberSnapshotBatch,
     SectorMeta,
     Security,
     SprintPool,
@@ -92,6 +96,7 @@ from app.marketdata.infrastructure.models import (
 )
 from app.marketdata.infrastructure.provenance import resolve_source
 from app.shared.kernel.pagination import page_meta
+from app.shared.kernel.time import now_utc, to_cn
 from app.shared.kernel.trading_rules import normalize_code
 
 logger = logging.getLogger(__name__)
@@ -201,6 +206,22 @@ def _recon_row(row) -> dict:
 def _num(value) -> float | None:
     """Numeric 列 → float；None 保持 None（缺数据不当 0，见 CLAUDE.md 铁律）。"""
     return None if value is None else float(value)
+
+
+def _auction_row(row: AuctionDaily) -> dict:
+    """`auction_daily` 一行 → dict（竞价榜与单票查询共用同一字段形状）。"""
+    return {
+        "code": row.code,
+        "auction_price": row.auction_price,
+        "prev_close": row.prev_close,
+        "change_pct": row.change_pct,
+        "limit_up": row.limit_up,
+        "is_limit": row.is_limit,
+        "auction_volume": row.auction_volume,
+        "auction_amount": row.auction_amount,
+        "match_ratio": row.match_ratio,
+        "captured_at": row.captured_at,
+    }
 
 
 def _pool_row(
@@ -598,13 +619,161 @@ class SqlSyncRepository:
                 len(rows),
                 written_rows,
             )
+        await self.snapshot_sector_members(
+            board_code, unique_codes, as_of=ingested_at, source=src or "unknown"
+        )
         return len(rows)
 
+    async def snapshot_sector_members(
+        self, board_code: str, codes: Sequence[str], *, as_of: datetime, source: str
+    ) -> None:
+        """只归档真实观测日期；不从当前成分制造过去的名单。"""
+        snapshot_date = to_cn(as_of).date()
+        ingested_at = now_utc()
+        meta = await self._session.get(SectorMeta, board_code)
+        kind = meta.kind if meta else None
+        expected = (
+            await self._session.scalar(
+                select(func.count()).select_from(SectorMeta).where(SectorMeta.kind == kind)
+            )
+            if kind
+            else 0
+        )
+        stmt = insert(SectorMemberSnapshotBatch).values(
+            board_code=board_code,
+            snapshot_date=snapshot_date,
+            board_name=meta.board_name if meta else None,
+            kind=kind,
+            member_count=len(codes),
+            expected_boards=expected,
+            as_of=as_of,
+            ingested_at=ingested_at,
+            source=source,
+        )
+        await self._session.execute(
+            stmt.on_conflict_do_update(
+                index_elements=[
+                    SectorMemberSnapshotBatch.board_code,
+                    SectorMemberSnapshotBatch.snapshot_date,
+                ],
+                set_={
+                    key: getattr(stmt.excluded, key)
+                    for key in (
+                        "board_name",
+                        "kind",
+                        "member_count",
+                        "expected_boards",
+                        "as_of",
+                        "ingested_at",
+                        "source",
+                    )
+                },
+            )
+        )
+        await self._session.execute(
+            delete(SectorMemberSnapshot).where(
+                SectorMemberSnapshot.board_code == board_code,
+                SectorMemberSnapshot.snapshot_date == snapshot_date,
+            )
+        )
+        for chunk in _chunks(
+            [
+                {
+                    "board_code": board_code,
+                    "snapshot_date": snapshot_date,
+                    "code": code,
+                    "as_of": as_of,
+                    "ingested_at": ingested_at,
+                }
+                for code in codes
+            ]
+        ):
+            await self._session.execute(insert(SectorMemberSnapshot).values(chunk))
+
+    async def rebuild_sector_daily_local(
+        self, start: date, end: date, *, ingested_at: datetime, apply: bool = True
+    ) -> dict:
+        from app.marketdata.domain.sector_history import local_sector_water
+
+        rows = (
+            (
+                await self._session.execute(
+                    text("""
+            SELECT b.board_code, b.snapshot_date, b.kind, b.board_name,
+                   b.member_count, b.expected_boards, b.as_of,
+                   count(k.amount)::integer AS priced_count, sum(k.amount) AS amount
+            FROM sector_member_snapshot_batch b
+            LEFT JOIN sector_member_snapshot m ON m.board_code=b.board_code AND m.snapshot_date=b.snapshot_date
+            LEFT JOIN kline_daily k ON k.code=m.code AND k.trade_date=b.snapshot_date
+            WHERE b.snapshot_date BETWEEN :start AND :end AND b.kind IN ('industry','concept')
+            GROUP BY b.board_code,b.snapshot_date ORDER BY b.snapshot_date,b.board_code
+        """),
+                    {"start": start, "end": end},
+                )
+            )
+            .mappings()
+            .all()
+        )
+        values = local_sector_water([dict(row) for row in rows])
+        if apply:
+            await self._session.execute(
+                delete(SectorDailyLocal).where(SectorDailyLocal.trade_date.between(start, end))
+            )
+            for chunk in _chunks([{**row, "ingested_at": ingested_at} for row in values]):
+                await self._session.execute(insert(SectorDailyLocal).values(chunk))
+        incomplete = sum(row["share"] is None for row in values)
+        gaps = []
+        if not values:
+            gaps.append("区间没有已观测的历史成分，不能用当前成分倒填")
+        elif incomplete:
+            gaps.append(f"{incomplete} 行缺完整成分、同日日线或板块全集，占比留空")
+        return {
+            "rows": len(values),
+            "days": len({row["trade_date"] for row in values}),
+            "incomplete_rows": incomplete,
+            "applied": apply,
+            "source": "local_members_daily",
+            "gaps": gaps,
+        }
+
+    async def sector_local_history_rows(self, board_code: str, *, days: int = 60) -> list[dict]:
+        rows = (
+            (
+                await self._session.execute(
+                    select(SectorDailyLocal)
+                    .where(SectorDailyLocal.board_code == board_code)
+                    .order_by(SectorDailyLocal.trade_date.desc())
+                    .limit(days)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return [
+            {
+                "trade_date": row.trade_date.isoformat(),
+                "share": row.share,
+                "amount": row.amount,
+                "source": row.source,
+                "member_count": row.member_count,
+                "priced_count": row.priced_count,
+                "universe_complete": row.universe_complete,
+                "as_of": row.as_of,
+                "ingested_at": row.ingested_at,
+            }
+            for row in reversed(rows)
+        ]
+
     async def list_sector_codes(self, kind: str | None = None) -> list[str]:
-        stmt = select(SectorDaily.board_code).distinct()
+        stmt = select(SectorDaily.board_code)
+        catalog = select(SectorMeta.board_code)
         if kind:
             stmt = stmt.where(SectorDaily.kind == kind)
-        result = await self._session.execute(stmt.order_by(SectorDaily.board_code))
+            catalog = catalog.where(SectorMeta.kind == kind)
+        combined = stmt.union(catalog).subquery()
+        result = await self._session.execute(
+            select(combined.c.board_code).order_by(combined.c.board_code)
+        )
         self._transaction_seen = True
         return [row[0] for row in result.all()]
 
@@ -967,7 +1136,14 @@ class SqlSyncRepository:
         repair_zero: bool = False,
         source: str | None = None,
     ) -> int:
-        """日线回补：默认 `ON CONFLICT DO NOTHING`，**只补缺不覆盖**。
+        """日线回补：默认「只补 amount 的空洞」，其余已有列一律不覆盖。
+
+        默认 `ON CONFLICT (code, trade_date) DO UPDATE SET amount=excluded.amount
+        WHERE kline_daily.amount IS NULL AND excluded.amount IS NOT NULL`：
+        混源后腾讯行 `amount` 恒为 NULL，东财恢复再回补同一段时把成交额补上，
+        但**不碰 OHLC/volume/change_pct/source**（OHLC 口径一致，差异只在 amount；
+        东财 amount 是官方口径，补 NULL 不是 D5 说的「派生」）。重复回补幂等：
+        已有 amount 的行不会被重写。
 
         已有行可能是更权威的整段历史（含复权派生列、别处校对过的值），
         回补只负责把空洞填上；要改已有值请走专门的数据修复，不在这里顺手覆盖。
@@ -1039,8 +1215,14 @@ class SqlSyncRepository:
                     ),
                 )
             else:
-                stmt = stmt.on_conflict_do_nothing(
-                    index_elements=[table.code, table.trade_date]
+                excluded = stmt.excluded
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=[table.code, table.trade_date],
+                    set_={"amount": excluded.amount},
+                    where=and_(
+                        table.amount.is_(None),
+                        excluded.amount.is_not(None),
+                    ),
                 )
             result = await self._session.execute(stmt)
             inserted += result.rowcount or 0
@@ -1048,10 +1230,12 @@ class SqlSyncRepository:
 
     async def kline_presence_on(
         self, trade_date: date
-    ) -> dict[str, tuple[int, Decimal | None, Decimal]]:
-        """某交易日已落库的代码 → `(volume, amount, close)`。
+    ) -> dict[str, tuple[int, Decimal | None, Decimal, str | None]]:
+        """某交易日已落库的代码 → `(volume, amount, close, source)`。
 
         当日快照落库前用：只补「没有行」或「行是 0 值占位」的票，已有正常行不重写。
+        `source` 用来区分「腾讯日线本来就不返回 amount」与「东财行缺 amount 的坏占位」
+        ——前者不算坏行，不能被快照反复重写（P5.1）。
         """
         result = await self._session.execute(
             select(
@@ -1059,12 +1243,49 @@ class SqlSyncRepository:
                 KlineDaily.volume,
                 KlineDaily.amount,
                 KlineDaily.close,
+                KlineDaily.source,
             ).where(KlineDaily.trade_date == trade_date)
         )
         return {
-            code: (volume, amount, close)
-            for code, volume, amount, close in result.all()
+            code: (volume, amount, close, source)
+            for code, volume, amount, close, source in result.all()
         }
+
+    async def kline_amount_gap_dates(
+        self,
+        *,
+        beg: date | None = None,
+        end: date | None = None,
+        codes: Sequence[str] | None = None,
+    ) -> dict[str, list[date]]:
+        """`amount` 为空但 OHLC 正常的存量行，按代码分组。
+
+        判据是 `amount IS NULL AND volume > 0 AND close > 0`：说明行本身不是
+        「缺数据当 0」的坏占位，只是当时那个源没给成交额（混源回补时先写进来的
+        腾讯行是典型）。0 值占位行走当日快照的 `repair_zero` 路径，不在这里处理。
+
+        补库脚本按代码一次拉 `[min, max]` 区间，再用 `upsert_kline_daily` 默认
+        分支只补 amount——重复跑不会命中已补过的行，OHLC/source 不动。
+        """
+        stmt = (
+            select(KlineDaily.code, KlineDaily.trade_date)
+            .where(
+                KlineDaily.amount.is_(None),
+                KlineDaily.volume > 0,
+                KlineDaily.close > 0,
+            )
+            .order_by(KlineDaily.code, KlineDaily.trade_date)
+        )
+        if beg is not None:
+            stmt = stmt.where(KlineDaily.trade_date >= beg)
+        if end is not None:
+            stmt = stmt.where(KlineDaily.trade_date <= end)
+        if codes:
+            stmt = stmt.where(KlineDaily.code.in_([normalize_code(code) for code in codes]))
+        gaps: dict[str, list[date]] = {}
+        for code, trade_date in (await self._session.execute(stmt)).all():
+            gaps.setdefault(code, []).append(trade_date)
+        return gaps
 
     async def active_security_codes(self) -> list[str]:
         """全部在市 A 股代码（`securities.status='active'`），日线回补的默认范围。"""
@@ -2167,7 +2388,7 @@ class SqlSyncRepository:
     async def seal_series(self, code: str, *, trade_date=None, days: int = 5) -> dict:
         """单票封单时序：最近 N 个**有记录**的交易日 × 各时点（打板细节）。
 
-        只有 10:00/11:00/14:30/15:00 四个时点采过、且当日进过涨停池的票才有行；
+        只有 10:00/11:00/13:30/14:30/15:00 五个时点采过、且当日进过涨停池的票才有行；
         没记录就是没打过板，返回空列表让调用方报 gap，**不补 0 也不猜**。
         """
         dates_stmt = select(SealSnapshot.trade_date).where(SealSnapshot.code == code)
@@ -2302,12 +2523,14 @@ class SqlSyncRepository:
                 continue
             history.setdefault(row.board_code, []).append(float(row.share))
         latest_boards = [row for row in rows if row.trade_date == day]
+        catalog = (await self._session.execute(select(SectorMeta).where(SectorMeta.kind == kind))).scalars().all()
+        codes = {row.board_code for row in latest_boards} | {row.board_code for row in catalog}
         flow_rows = (
             (
                 await self._session.execute(
                     select(SectorFlowDaily)
                     .where(SectorFlowDaily.trade_date == day)
-                    .where(SectorFlowDaily.board_code.in_([r.board_code for r in latest_boards]))
+                    .where(SectorFlowDaily.board_code.in_(codes))
                 )
             )
             .scalars()
@@ -2341,11 +2564,39 @@ class SqlSyncRepository:
                 }
             )
         boards.sort(key=lambda item: item["share"], reverse=True)
+        present = {row["board_code"] for row in boards}
+        for meta in catalog:
+            if meta.board_code in present:
+                continue
+            flow = flows.get(meta.board_code)
+            boards.append({
+                "board_code": meta.board_code, "board_name": meta.board_name,
+                "kind": kind, "trade_date": day, "share": None, "amount": None,
+                "crowd": None, "change_pct": flow.change_pct if flow else None,
+                "main_net": flow.main_net if flow else None, "flow_missing": flow is None,
+                "zt_count": None, "snapshot_missing": True,
+            })
+        limits = await self.sector_limit_up_counts(list(codes), day)
+        for item in boards:
+            if item["zt_count"] is None:
+                item["zt_count"] = limits.get(item["board_code"])
         total = len(boards)
         for index, item in enumerate(boards):
             item["rank"] = index + 1
             item["rank_pct"] = round(1 - index / (total - 1), 4) if total > 1 else 1.0
-        return {"kind": kind, "trade_date": day.isoformat(), "boards": boards}
+        return {"kind": kind, "trade_date": day.isoformat(), "boards": boards,
+                "coverage": {"total": len(boards), "quoted": len(present), "missing": len(boards) - len(present)}}
+
+    async def sector_limit_up_counts(self, codes: list[str], day: date) -> dict[str, int]:
+        """同日涨停池与本地成分关系相交；无涨停池数据时保留缺失。"""
+        if not codes or not await self._session.scalar(select(exists().where(ZtPool.trade_date == day))):
+            return {}
+        rows = await self._session.execute(
+            select(SectorMember.board_code, func.count(ZtPool.code))
+            .outerjoin(ZtPool, and_(ZtPool.code == SectorMember.code, ZtPool.trade_date == day))
+            .where(SectorMember.board_code.in_(codes)).group_by(SectorMember.board_code)
+        )
+        return {code: count for code, count in rows.all()}
 
     async def sector_pool_rows(self, *, kind: str = "industry", limit: int = 10) -> dict:
         """资金池：该 kind 的板块在最新资金流日的主力净流入/净流出前 N。"""
@@ -2422,7 +2673,14 @@ class SqlSyncRepository:
             )
         ).scalar_one_or_none()
         if latest is None:
-            return None
+            meta = (await self._session.execute(select(SectorMeta).where(SectorMeta.board_code == board_code))).scalar_one_or_none()
+            if meta is None:
+                return None
+            return {
+                "board": {"board_code": board_code, "board_name": meta.board_name,
+                          "kind": meta.kind, "trade_date": None, "snapshot_missing": True},
+                "history": [], "flow": [], "share_window": {"avg": None, "last": None},
+            }
         flow = (
             (
                 await self._session.execute(
@@ -2452,7 +2710,7 @@ class SqlSyncRepository:
             .all()
         )
         history = list(reversed(history))
-        shares = [float(row.share or 0) for row in history]
+        shares = [float(row.share) for row in history if row.share is not None]
         return {
             "board": {
                 "board_code": latest.board_code,
@@ -2468,7 +2726,7 @@ class SqlSyncRepository:
                 "main_net": latest_flow.main_net if latest_flow else None,
                 "flow_trade_date": latest_flow.trade_date.isoformat() if latest_flow else None,
                 "flow_missing": latest_flow is None,
-                "zt_count": latest.zt_count,
+                "zt_count": latest.zt_count if latest.zt_count is not None else (await self.sector_limit_up_counts([board_code], latest.trade_date)).get(board_code),
             },
             "history": [
                 {
@@ -2732,6 +2990,46 @@ class SqlSyncRepository:
                 SectorFlowTick.trade_date == trade_date
             )
         )
+
+    async def sector_flow_capture_at_or_before(
+        self, *, trade_date: date, at_or_before: datetime
+    ) -> datetime | None:
+        """该交易日不晚于 `at_or_before` 的最近一拍；涨速据此找基准拍。"""
+        return await self._session.scalar(
+            select(func.max(SectorFlowTick.captured_at)).where(
+                SectorFlowTick.trade_date == trade_date,
+                SectorFlowTick.captured_at <= at_or_before,
+            )
+        )
+
+    async def sector_tick_level(self, *, board_code: str, captured_at: datetime) -> dict:
+        """某一拍某板块的成分股涨跌幅算术平均 + 成交额合计（只读本地 tick）。
+
+        口径与 `sector_flow_local.aggregate_sector_flow` 一致：涨跌幅取**算术平均**
+        （不是成交额加权），缺涨跌幅的成分股不参与均值；没有任何有效成分时
+        `change_pct=None`，由用例转成 gap，不填 0。
+        """
+        row = (
+            await self._session.execute(
+                select(
+                    func.avg(SectorFlowTick.change_pct),
+                    func.count(),
+                    func.sum(SectorFlowTick.amount),
+                )
+                .join(SectorMember, SectorMember.code == SectorFlowTick.code)
+                .where(
+                    SectorMember.board_code == board_code,
+                    SectorFlowTick.captured_at == captured_at,
+                    SectorFlowTick.change_pct.is_not(None),
+                )
+            )
+        ).one()
+        mean, count, amount = row
+        return {
+            "change_pct": Decimal(mean) if mean is not None else None,
+            "member_count": int(count or 0),
+            "amount": amount,
+        }
 
     async def sector_live_board_amounts(self, *, captured_at: datetime) -> dict:
         """把某一拍逐只成交额按 `sector_member` 聚合成板块成交额（含动态板块）。
@@ -3046,22 +3344,27 @@ class SqlSyncRepository:
         return {
             "trade_date": day,
             "total": int(total or 0),
-            "rows": [
-                {
-                    "code": row.code,
-                    "auction_price": row.auction_price,
-                    "prev_close": row.prev_close,
-                    "change_pct": row.change_pct,
-                    "limit_up": row.limit_up,
-                    "is_limit": row.is_limit,
-                    "auction_volume": row.auction_volume,
-                    "auction_amount": row.auction_amount,
-                    "match_ratio": row.match_ratio,
-                    "captured_at": row.captured_at,
-                }
-                for row in rows
-            ],
+            "rows": [_auction_row(row) for row in rows],
         }
+
+    async def auction_one(self, *, code: str, trade_date: date | None = None) -> dict:
+        """单票竞价（只读本地 `auction_daily`），窗口外也能读当日已落库结果。
+
+        日期口径与 `auction_top` 一致：没指定 `trade_date` 就用库里最近一天，而不是
+        `now()` 的日期——盘前/节假日调用时「今天」还没有竞价行，拿最近一天才有意义。
+        该票当天没有行时返回 `total=0`，由用例转成明确的 gap，不报错。
+        """
+        day = trade_date or await self._session.scalar(select(func.max(AuctionDaily.trade_date)))
+        if day is None:
+            return {"trade_date": None, "total": 0, "rows": []}
+        row = await self._session.scalar(
+            select(AuctionDaily).where(
+                AuctionDaily.trade_date == day, AuctionDaily.code == normalize_code(code)
+            )
+        )
+        if row is None:
+            return {"trade_date": day, "total": 0, "rows": []}
+        return {"trade_date": day, "total": 1, "rows": [_auction_row(row)]}
 
     async def auction_board(self, *, trade_date: date | None, limit: int = 500) -> dict:
         """竞价榜：当日全表（按竞价额降序），昨收缺失时用前一根日线收盘回填。"""
@@ -3126,6 +3429,14 @@ class SqlSyncRepository:
             )
             inserted.extend((await self._session.execute(stmt)).scalars().all())
         return inserted
+
+    async def has_auction(self, *, trade_date: date) -> bool:
+        """当天 `auction_daily` 是否已有行（`EXISTS` 走 `ix_auction_daily_date_amount` 的日期前缀）。"""
+        return bool(
+            await self._session.scalar(
+                select(exists().where(AuctionDaily.trade_date == trade_date))
+            )
+        )
 
     async def upsert_auction(
         self,
@@ -3326,14 +3637,14 @@ class SqlSyncRepository:
         return list(latest.values())
 
     async def overseas_bars(
-        self, secids: Sequence[str], *, count: int = 1
+        self, secids: Sequence[str], *, count: int | None = 1
     ) -> dict[str, list[dict]]:
         """每个 secid 最近 `count+1` 根日线，按 secid 分组、日期升序。
 
         多取一根是给用例算 `pct_chg` 用的：库里的 `change_pct` 历史行是百分数、
         实时行是比例（见 `latest_overseas` 的注释），所以涨跌幅一律用收盘价现算。
         """
-        if not secids or count < 1:
+        if not secids or (count is not None and count < 1):
             return {}
         sql = text(
             """
@@ -3346,13 +3657,13 @@ class SqlSyncRepository:
                   from overseas_kline
                  where secid = any(:secids)
               ) t
-             where rn <= :limit
+             where rn <= coalesce(:limit, rn)
              order by secid, us_date asc
             """
         )
         rows = (
             await self._session.execute(
-                sql, {"secids": list(secids), "limit": count + 1}
+                sql, {"secids": list(secids), "limit": None if count is None else count + 1}
             )
         ).mappings().all()
         grouped: dict[str, list[dict]] = {}
