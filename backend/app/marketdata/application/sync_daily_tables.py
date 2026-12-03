@@ -20,6 +20,7 @@ from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Protocol
 
+from app.marketdata.domain.gap import classify_exception
 from app.marketdata.domain.models import (
     MARGIN_YUAN_FLOOR,
     IntradayRow,
@@ -228,10 +229,14 @@ class SyncMarginTrade:
         except asyncio.CancelledError:
             raise
         except DataUnavailable as exc:
+            error_type = classify_exception(exc)
             return missing(
                 f"两融汇总不可用：{exc}",
                 evidence="东财 datacenter RPTA_RZRQ_LSHJ",
                 as_of=now_utc(),
+                # 结构化类型：AllSourcesUnavailable 的文案含 timeout/502 等源内标记，
+                # 不要让文本分类把「全源失败」降级成 warn（见 classify_error 优先级）。
+                **({"error_type": error_type} if error_type else {}),
                 # 调度器据此不写本周完成标记（日更任务同样「没完成就重试」，语义一致）
                 partial=True,
             )
@@ -261,6 +266,9 @@ class SyncMarginTrade:
                 f"元口径单日两融余额应在万亿量级，低于 {MARGIN_YUAN_FLOOR} 一律拒写",
                 evidence="东财 datacenter RPTA_RZRQ_LSHJ",
                 as_of=now_utc(),
+                # 结构化类型：文案带原始金额，`1900500000000.0` 含 "500"、
+                # `403000000000` 含 "403"，不能交给文本 marker 先判成 5xx/blocked。
+                error_type="unit_mismatch",
                 partial=True,
             )
         # 非最新行单独守卫：只跳过脏的那天，其余窗口内正常日期照写（否则一行脏数据
@@ -308,6 +316,9 @@ class SyncMarginTrade:
                 f"source={current_source() or 'eastmoney'}"
             ),
             as_of=ingested_at,
+            # 部分日期被单位守卫拒收：结构化类型让 `_record_gaps` 为被拒日期
+            # 写 unit_mismatch（warn），而不是从含大额数字的文本里猜。
+            extra={"error_type": "unit_mismatch"} if rejected else {},
         )
 
     async def _lag(self, latest: date, day: date) -> tuple[date | None, int | None]:

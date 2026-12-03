@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from app.shared.net import edge
@@ -287,3 +289,91 @@ def test_probe_rejects_negative_content_length(monkeypatch) -> None:
         b'{"success": true, "code": 0}',
     )
     assert edge._probe(HOST, "120.232.98.100") is False
+
+
+def test_configure_pins_merges_with_defaults_custom_wins() -> None:
+    """`EM_EDGE_PINS` 只覆盖自己声明的域名，不能把默认的 datacenter 钉子整表挤掉。"""
+    edge.configure(pins={"push2.eastmoney.com": ["203.0.113.9"]})
+
+    table = edge.pins()
+
+    assert table["push2.eastmoney.com"] == ["203.0.113.9"]
+    assert table["datacenter-web.eastmoney.com"] == edge.DEFAULT_PINS[
+        "datacenter-web.eastmoney.com"
+    ]
+    assert table["push2his.eastmoney.com"] == edge.DEFAULT_PINS["push2his.eastmoney.com"]
+
+
+def test_configure_pins_json_string_also_merges() -> None:
+    edge.configure(pins=json.dumps({"push2his.eastmoney.com": ["203.0.113.10"]}))
+
+    table = edge.pins()
+
+    assert table["push2his.eastmoney.com"] == ["203.0.113.10"]
+    assert table["datacenter-web.eastmoney.com"] == edge.DEFAULT_PINS[
+        "datacenter-web.eastmoney.com"
+    ]
+
+
+def test_configure_pins_null_value_falls_back_to_defaults() -> None:
+    """`EM_EDGE_PINS` 某域名为 `null`：跳过覆盖、保留默认钉子，不能抛 TypeError。"""
+    edge.configure(pins=json.dumps({"push2.eastmoney.com": None}))
+
+    table = edge.pins()
+
+    assert table["push2.eastmoney.com"] == edge.DEFAULT_PINS["push2.eastmoney.com"]
+    assert table["datacenter-web.eastmoney.com"] == edge.DEFAULT_PINS[
+        "datacenter-web.eastmoney.com"
+    ]
+
+
+def test_configure_pins_empty_list_disables_that_host() -> None:
+    """显式 `[]` = 关闭该域名的钉子（走正常 DNS），不是回落默认。"""
+    edge.configure(pins={"push2.eastmoney.com": []})
+
+    table = edge.pins()
+
+    assert "push2.eastmoney.com" not in table
+    # 其它域名不受影响
+    assert table["datacenter-web.eastmoney.com"] == edge.DEFAULT_PINS[
+        "datacenter-web.eastmoney.com"
+    ]
+    # 即使默认表里还有该域名，host_ip 也必须返回 None
+    assert edge.host_ip("push2.eastmoney.com") is None
+
+
+def test_configure_clears_cached_probe_state() -> None:
+    """重新配置后旧的探活结论必须失效，否则换了钉子仍按旧 IP 走。"""
+    edge._state[HOST] = (True, 1.0)
+    edge._state_ip[HOST] = "203.0.113.9"
+
+    edge.configure(pins={HOST: ["203.0.113.10"]})
+
+    assert edge._state == {}
+    assert edge._state_ip == {}
+
+
+def test_probe_failure_falls_back_to_default_pins_for_same_host(monkeypatch) -> None:
+    """自定义钉子全部探不通时，先回落默认表同域名的边缘，最后才走 DNS。"""
+    edge.configure(pins={HOST: ["203.0.113.9"]})
+    monkeypatch.setattr(edge, "_discover", lambda host: [])
+    probed: list[str] = []
+
+    def _fake_probe(host: str, ip: str) -> bool:
+        probed.append(ip)
+        return ip in edge.DEFAULT_PINS[HOST]
+
+    monkeypatch.setattr(edge, "_probe", _fake_probe)
+
+    assert edge.host_ip(HOST) == edge.DEFAULT_PINS[HOST][0]
+    # 自定义钉子先试、失败后再试默认钉子的第一台；探到可用即停。
+    assert probed == ["203.0.113.9", edge.DEFAULT_PINS[HOST][0]]
+
+
+def test_probe_failure_falls_back_to_dns_when_disabled_host(monkeypatch) -> None:
+    """关闭钉子的域名不探活、也不回落到默认表，直接走 DNS。"""
+    edge.configure(pins={HOST: []})
+    monkeypatch.setattr(edge, "_probe", lambda host, ip: pytest.fail("不应探活"))
+    monkeypatch.setattr(edge, "_discover", lambda host: pytest.fail("不应发现候选"))
+
+    assert edge.host_ip(HOST) is None

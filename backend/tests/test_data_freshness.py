@@ -15,6 +15,7 @@ from app.system.domain.data_health import (
     ScheduleCheck,
     SourceGap,
     TableFreshness,
+    source_gap_anomalies,
 )
 
 _EXPECTED = date(2026, 11, 23)
@@ -298,3 +299,71 @@ async def test_no_alerts_publish_nothing():
     ).execute()
     assert result["ok"] is True
     assert store.events == []
+
+
+@pytest.mark.asyncio
+async def test_unit_mismatch_source_gap_is_warn_not_fail():
+    """单位守卫拒收写的是结构化缺口（unit_mismatch）：可见但不冒充全源失败。"""
+    gap = SourceGap(
+        trade_date=_EXPECTED,
+        data_point="margin",
+        code="",
+        source="",
+        error_type="unit_mismatch",
+        attempts=1,
+        first_seen_at=datetime(2026, 11, 23, 16, 25, tzinfo=CN_TZ),
+        last_seen_at=datetime(2026, 11, 23, 16, 25, tzinfo=CN_TZ),
+    )
+    report = DataHealthReport(
+        as_of=datetime(2026, 11, 23, 16, 30, tzinfo=CN_TZ),
+        latest_trade_date=_EXPECTED,
+        tables=(_table("kline_daily"),),
+        orphans={},
+        anomalies=(),
+        source_gaps=(gap,),
+    )
+
+    result = await CheckDataFreshness(_Health(report)).execute()
+
+    alert = result["alerts"][0]
+    assert alert["kind"] == "source_gap"
+    assert alert["severity"] == "warn"
+    assert alert["status"] == "unit_mismatch"
+
+    anomalies = source_gap_anomalies((gap,))
+    assert anomalies[0].severity == "warn"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", ["timeout", "http_5xx", "rate_limited", "blocked"])
+async def test_transient_source_gaps_keep_warn_severity(error_type: str):
+    """单源瞬时失败维持原语义（warn）：只有 all_sources_failed 才升 fail。
+
+    分类顺序调整后（结构化类型 → 全源失败 → 单位守卫 → 文本 marker），
+    timeout/http_5xx 仍要各自归类、仍只发 warn。
+    """
+    gap = SourceGap(
+        trade_date=_EXPECTED,
+        data_point="lhb",
+        code="",
+        source="eastmoney",
+        error_type=error_type,
+        attempts=2,
+        first_seen_at=datetime(2026, 11, 23, 17, 0, tzinfo=CN_TZ),
+        last_seen_at=datetime(2026, 11, 23, 17, 5, tzinfo=CN_TZ),
+    )
+    report = DataHealthReport(
+        as_of=datetime(2026, 11, 23, 16, 30, tzinfo=CN_TZ),
+        latest_trade_date=_EXPECTED,
+        tables=(_table("kline_daily"),),
+        orphans={},
+        anomalies=(),
+        source_gaps=(gap,),
+    )
+
+    result = await CheckDataFreshness(_Health(report)).execute()
+
+    alert = result["alerts"][0]
+    assert alert["status"] == error_type
+    assert alert["severity"] == "warn"
+    assert source_gap_anomalies((gap,))[0].severity == "warn"

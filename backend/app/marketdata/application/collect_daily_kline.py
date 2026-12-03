@@ -26,6 +26,15 @@
   全量回补动辄几十分钟，只在收尾 commit 会让中途被杀前的几百万行全丢，还会长期挂
   `idle in transaction`。中途提交不改变本轮逻辑（`latest` 是循环前的快照，
   `upsert_kline_daily` 是幂等的「补 amount 空洞 / 不覆盖其它列」），只让重跑更便宜。
+- **不写/跳过的条件**（"excluded"，按判定顺序）：
+  1. 传了 `codes` 时，范围外的代码一律不处理（含快照写入，只写 `codes` 交集）；
+  2. 快照分支：`latest >= end`（历史已齐）的票不逐只重拉；`latest < beg` 且不在当日
+     快照里的票判停牌/退市（`stale_kline`），当轮不逐只；`latest` 落在「上一交易日..end」
+     且快照已覆盖当日的票不重复逐只（`force=True` / 日历不可用时关闭这三条跳过）；
+  3. 非快照分支：`latest >= end` 的票不排队，除非显式 `refresh_current=True`；
+  4. 单位量级可疑的 bar 不写（`volume_unit_suspect`，见末条）；
+  5. 未收盘的当日 bar 不写（见上条）；`source is None` / `securities` 为空时整轮不写，
+     只返回 gap。
 - **限速**：逐只回补仍按 `throttle` 串行；批量快照只在收盘后跑，不占盘中带宽。
 - **单位守卫**（item 181）：`volume` 与 `amount/close` 量级差 20 倍以上（典型是上游按「手」
   给、我们按「股」存）的 bar **不写**，按 `volume_unit_suspect` 写进 gap；不猜、不自动 ×100，
@@ -152,7 +161,13 @@ def _amount_gap(
 
 
 class CollectDailyKline:
-    """个股日线回补/增量用例（bootstrap 与每日 15:10 定时任务共用）。"""
+    """个股日线回补/增量用例（bootstrap 与每日 15:10 定时任务共用）。
+
+    `snapshot`（`DailySnapshotPort | None`）语义：**`None` = 显式不启用当日批量快照**
+    （容器在主源不是东财时没有等价 clist 能力），只走逐只回补；它不是「快照返回空」，
+    不写 `daily_snapshot:*` gap，也不因此跳过逐只路径。传了端口才在「目标日=今天、
+    已过收盘、日历确认是交易日」时尝试批量快照，失败再退回逐只。
+    """
 
     def __init__(
         self,

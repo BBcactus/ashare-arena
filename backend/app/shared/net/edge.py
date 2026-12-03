@@ -18,7 +18,8 @@
 
 配置（`core/config.py`）：
 - `em_edge_enabled`（默认 True）：关掉就不打补丁；
-- `em_edge_pins`：JSON，形如 `{"push2.eastmoney.com":["1.2.3.4"]}`，覆盖默认钉子；
+- `em_edge_pins`：JSON，形如 `{"push2.eastmoney.com":["1.2.3.4"]}`，按域名覆盖默认钉子；
+  值为 `null` = 回落默认钉子，值为 `[]` = **关闭该域名的钉子**（走正常 DNS）；
 - `em_edge_probe_ttl`：一台边缘好不好，多久内不重复探（默认 600s）。
 
 自检：`python -m app.shared.net.edge`
@@ -137,15 +138,40 @@ def configure(*, enabled: bool = True, pins: str | dict | None = None, probe_ttl
         _pin_override = pins
     else:
         _pin_override = None
+    # 配置变了，旧的探活结论不再可信：清掉已缓存的「这个域名钉哪台」结果，
+    # 下一次 host_ip() 按新表重新探活。
+    with _lock:
+        _state.clear()
+        _state_ip.clear()
 
 
 def pins() -> dict[str, list[str]]:
-    """当前生效的钉子表：默认表 ← 环境变量/配置覆盖。"""
+    """当前生效的钉子表：默认表 ← 环境变量/配置覆盖（自定义优先）。
+
+    覆盖是**按域名合并**而不是整表替换：`EM_EDGE_PINS` 只声明 `push2` 时，
+    默认表里的 `datacenter-web` 钉子仍要保留，不能被整表覆盖悄悄挤掉。
+
+    单个域名的语义：
+    - `null` → 回落默认钉子（该域名仍走默认表）；
+    - `[]`   → 关闭该域名的钉子（从结果里移除，走正常 DNS）；
+    - 非空列表 → 覆盖该域名的钉子。
+    """
     if not _enabled:
         return {}
+    merged = {host: list(ips) for host, ips in DEFAULT_PINS.items()}
     if _pin_override:
-        return {str(k): [str(x) for x in v] for k, v in _pin_override.items() if v}
-    return {k: list(v) for k, v in DEFAULT_PINS.items()}
+        for host, ips in _pin_override.items():
+            key = str(host)
+            if ips is None:
+                # 显式 `null` = 不覆盖该域名，保留默认钉子（不能迭代 None）。
+                continue
+            values = [str(x) for x in ips]
+            if not values:
+                # 显式空列表 = 关闭该域名的钉子（恢复「不钉、走 DNS」的旧能力）。
+                merged.pop(key, None)
+                continue
+            merged[key] = values
+    return {host: ips for host, ips in merged.items() if ips}
 
 
 def _recv_head(tls) -> tuple[bytes, bytes] | None:
@@ -310,10 +336,15 @@ def host_ip(host: str) -> str | None:
     if warm:
         return warm_ip if ok else None
     cands = list(table.get(host) or [])
+    # 自定义钉子全部探不通时，先回落到默认表里同域名的边缘，再试 DoH 发现的候选，
+    # 都失败才走正常 DNS——覆盖配置写错不该让整条采集链路直接降级。
+    for ip in DEFAULT_PINS.get(host, ()):
+        if ip not in cands:
+            cands.append(ip)
     for ip in _discover(host):
         if ip not in cands:
             cands.append(ip)
-    for ip in cands[: MAX_CANDIDATES + len(table.get(host) or [])]:
+    for ip in cands[: MAX_CANDIDATES + len(table.get(host) or ())]:
         ok = _probe(host, ip)
         with _lock:
             _state[host] = (ok, time.time())

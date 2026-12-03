@@ -114,10 +114,96 @@ async def test_margin_failure_writes_gap_row_and_data_gap_event(monkeypatch) -> 
         await _cleanup()
 
 
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_sql_gap_recorder_persists_structured_unit_mismatch() -> None:
+    """结构化类型经 `SqlGapRecorder` 落库后仍是 unit_mismatch（不是全源失败）。
+
+    两融单位守卫的文案含大额数字（`1900500000000.0` / `403000000000`），若走文本分类
+    会被 http_5xx/blocked 抢走；调用方传结构化 `error_type` 后，写库与事件 payload
+    都必须保持 unit_mismatch。
+    """
+    try:
+        async with session_scope() as session:
+            await session.execute(text("select 1"))
+    except Exception as exc:  # noqa: BLE001 - 连不上库整个用例 skip
+        pytest.skip(f"需要真库（backend/.env 的 DATABASE_URL）：{exc}")
+
+    await _cleanup()
+    try:
+        recorder = SqlGapRecorder()
+        first = await recorder.record(
+            trade_date=PROBE_DAY,
+            data_point="margin",
+            error_type="unit_mismatch",
+            detail={
+                "gap": (
+                    "两融金额数量级不像契约口径「元」："
+                    "balance=1900500000000.0 finance=403000000000"
+                )
+            },
+            now=PROBE_MOMENT,
+        )
+        assert first is True
+
+        async with session_scope() as session:
+            gap = (
+                await session.execute(
+                    select(MarketDataGap).where(
+                        MarketDataGap.trade_date == PROBE_DAY,
+                        MarketDataGap.data_point == "margin",
+                    )
+                )
+            ).scalar_one()
+            event = (
+                await session.execute(
+                    select(Event).where(Event.dedupe_key == DEDUPE_KEY)
+                )
+            ).scalar_one()
+
+        assert gap.error_type == "unit_mismatch"
+        assert event.payload["error_type"] == "unit_mismatch"
+    finally:
+        await _cleanup()
+
+
+async def test_record_gaps_prefers_structured_error_type_from_tool_result() -> None:
+    """`_record_gaps` 先读 `ToolResult.extra["error_type"]`，不再只解析中文 gap。
+
+    全源失败的文案里会带各源原因（timeout/502）；单位守卫文案里带大额数字。
+    只要调用方给了结构化类型，缺口行就按它落库。
+    """
+    from app.shared.kernel.result import missing
+
+    recorder = _RecordingRecorder()
+    container = type("C", (), {"gap_recorder": recorder})()
+
+    today = date(2026, 12, 2)
+    all_sources = missing(
+        "quote 所有源均不可用：eastmoney（timeout: 请求超时）；tencent（502）",
+        error_type="all_sources_failed",
+        as_of=PROBE_MOMENT,
+    )
+    unit = missing(
+        "两融金额数量级不像契约口径「元」：balance=1900500000000.0 finance=403000000000",
+        error_type="unit_mismatch",
+        as_of=PROBE_MOMENT,
+    )
+
+    await sync_runner._record_gaps(
+        container,
+        [("quote", all_sources), ("margin", unit)],
+        today,
+        PROBE_MOMENT,
+    )
+
+    assert recorder.error_types == ["all_sources_failed", "unit_mismatch"]
+
+
 class _RecordingRecorder:
     def __init__(self) -> None:
         self.resolved: list[tuple[date, str]] = []
         self.recorded: list[tuple[date, str]] = []
+        self.error_types: list[str] = []
         self.details: list[dict] = []
 
     async def resolve(self, *, trade_date, data_point, code="", now=None) -> int:
@@ -126,6 +212,7 @@ class _RecordingRecorder:
 
     async def record(self, *, trade_date, data_point, **kwargs) -> bool:
         self.recorded.append((trade_date, data_point))
+        self.error_types.append(str(kwargs.get("error_type") or ""))
         self.details.append(dict(kwargs.get("detail") or {}))
         return True
 
@@ -206,6 +293,77 @@ async def test_margin_partial_success_resolves_written_dates_and_keeps_rejected(
     assert recorder.recorded == []
 
 
+async def test_margin_t1_partial_rejection_does_not_record_target_day_gap() -> None:
+    """两融 T+1：written_dates 不含 today，旧日期被拒但有效行已写 → 只记被拒日期缺口。
+
+    目标日（today）本来就要等明天才发布；一笔旧行被单位守卫拒绝不能把「今天缺数据」
+    写进缺口表，否则每天都会凭空多一条目标日 gap。但被拒日期自己的缺口必须可见
+    （混合场景旧实现整条 detail 都被吞掉）。
+    """
+    from app.shared.kernel.result import ToolResult
+
+    recorder = _RecordingRecorder()
+    container = type("C", (), {"gap_recorder": recorder})()
+
+    today = date(2026, 12, 2)
+    written = [date(2026, 11, 28), date(2026, 12, 1)]  # T+1：今天的数据明天才有
+    rejected = date(2026, 11, 27)
+    result = ToolResult(
+        fact={
+            "trade_date": today.isoformat(),
+            "written": len(written),
+            "written_dates": [d.isoformat() for d in written],
+            "rejected_dates": [rejected.isoformat()],
+        },
+        gap=f"1 行金额数量级不像「元」，已跳过：{rejected.isoformat()}",
+        evidence="东财 datacenter RPTA_RZRQ_LSHJ",
+        as_of=PROBE_MOMENT,
+    )
+    assert result.ok is False  # 前提：partial 成功带 gap
+
+    await sync_runner._record_gaps(
+        container, [("margin", result)], today, PROBE_MOMENT
+    )
+
+    # 已写日期照常 resolve，但不 resolve 目标日（本轮目标日没有写入）
+    assert set(recorder.resolved) == {(d, "margin") for d in written}
+    assert (today, "margin") not in recorder.resolved
+    # 有效行已写 → 不新记目标日 gap；被拒日期单独记一条结构化缺口
+    assert recorder.recorded == [(rejected, "margin")]
+    assert recorder.details[0]["rejected_dates"] == [rejected.isoformat()]
+    assert "2026-11-27" in recorder.details[0]["gap"]
+
+
+async def test_explicit_date_rejected_but_other_dates_valid_records_target_gap() -> None:
+    """显式 `--date` 的目标日被单位守卫拒绝、同轮其它日期有效：目标日仍要记缺口。"""
+    from app.shared.kernel.result import ToolResult
+
+    recorder = _RecordingRecorder()
+    container = type("C", (), {"gap_recorder": recorder})()
+
+    today = date(2026, 12, 2)
+    older = [date(2026, 11, 30), date(2026, 12, 1)]
+    result = ToolResult(
+        fact={
+            "trade_date": today.isoformat(),
+            "written": len(older),
+            "written_dates": [d.isoformat() for d in older],
+            "rejected_dates": [today.isoformat()],
+        },
+        gap="1 行金额数量级不像「元」，已跳过：2026-12-02",
+        evidence="东财 datacenter RPTA_RZRQ_LSHJ",
+        as_of=PROBE_MOMENT,
+    )
+
+    await sync_runner._record_gaps(
+        container, [("margin", result)], today, PROBE_MOMENT
+    )
+
+    assert set(recorder.resolved) == {(d, "margin") for d in older}
+    assert recorder.recorded == [(today, "margin")]
+    assert recorder.details[0]["rejected_dates"] == [today.isoformat()]
+
+
 async def test_margin_rejected_dates_written_into_gap_detail() -> None:
     """`rejected_dates` 是机器可读的结构化缺口：文本 gap 之外要落进 detail。"""
     from app.shared.kernel.result import ToolResult
@@ -237,5 +395,7 @@ async def test_margin_rejected_dates_written_into_gap_detail() -> None:
         "2026-11-27",
         "2026-12-02",
     ]
+    # 单位守卫拒收是结构化缺口，不能冒充「全源失败」（数据健康会判 fail）
+    assert recorder.error_types == ["unit_mismatch"]
     # 文本 gap 仍然保留，供人读
     assert "金额数量级" in recorder.details[0]["gap"]

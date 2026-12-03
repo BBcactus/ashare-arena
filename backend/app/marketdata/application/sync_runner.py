@@ -413,11 +413,9 @@ async def _record_gaps(
                 await recorder.resolve(
                     trade_date=written_day, data_point=name, now=moment
                 )
-            if not result.ok and day not in written_days:
-                # 目标交易日没有写入（整轮失败，或被拒的正是目标日）才记缺口。
-                # 已写日期不能因为同日其它行被拒而新记一个「假缺口」；被拒的其它
-                # 日期已有缺口不动，保持未解决。
-                rejected_dates = _rejected_dates(result.fact)
+            rejected_dates = _rejected_dates(result.fact)
+            if not result.ok and not written_days:
+                # 整轮零写入（目标日没有数据）：给目标日记一条缺口，被拒日期放进 detail。
                 detail: dict[str, object] = {
                     "gap": result.gap,
                     "evidence": result.evidence,
@@ -430,12 +428,45 @@ async def _record_gaps(
                 await recorder.record(
                     trade_date=day,
                     data_point=name,
-                    error_type=classify_error(result.gap),
+                    error_type=classify_error(
+                        result.gap, error_type=_structured_error_type(result)
+                    ),
                     detail=detail,
                     now=moment,
                 )
+            elif rejected_dates:
+                # 混合场景（有 valid 行落库 + 某些日期被单位守卫拒绝）：上面的分支不会写，
+                # 但被拒日期确实是缺数据，逐日记一条，否则这部分在缺口表里完全不可见。
+                # 目标日被拒但其它日期有效（显式 `--date` 回补）也走这里，记为当天的缺口。
+                for rejected in rejected_dates:
+                    rejected_day = date.fromisoformat(rejected)
+                    if rejected_day in written_days:
+                        continue
+                    await recorder.record(
+                        trade_date=rejected_day,
+                        data_point=name,
+                        error_type=classify_error(
+                            result.gap, error_type=_structured_error_type(result)
+                        ),
+                        detail={
+                            "gap": result.gap,
+                            "evidence": result.evidence,
+                            "served_from": "scheduled_sync",
+                            "rejected_dates": [rejected],
+                        },
+                        now=moment,
+                    )
         except Exception:
             logger.warning("记录采集缺口失败：%s", name, exc_info=True)
+
+
+def _structured_error_type(result: ToolResult) -> str | None:
+    """`ToolResult.extra` 里的结构化错误类型（调用方按异常类型传入）。"""
+    raw = getattr(result, "extra", None)
+    if not isinstance(raw, dict):
+        return None
+    value = raw.get("error_type")
+    return value if isinstance(value, str) and value else None
 
 
 def _written_dates(fact: object) -> list[date]:

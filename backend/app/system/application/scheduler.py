@@ -23,7 +23,7 @@ import asyncio
 import contextlib
 import logging
 import time as time_module
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import Any
@@ -98,28 +98,77 @@ def _terminal_failure(fact: Any) -> str | None:
     return failure if isinstance(failure, str) and failure else None
 
 
-def _fact_of(result: Any) -> Any:
+#: `_payload_of` 的哨兵：多键结果里没有匹配 job 名的 payload，调用方必须保守判定。
+_MULTI_PAYLOAD = object()
+
+#: job 名与 `run_sync` 结果键不一致时的别名（按 job 取 payload 不能落空）。
+_RESULT_KEY_ALIASES = {
+    # 15:06 的强势股池任务名带 `-pool`，`run_sync(["sprint"])` 的结果键是 `sprint`。
+    "sprint-pool": "sprint",
+}
+
+
+def _result_key(name: str) -> str:
+    """job 名 → 结果键：`seal:10:00` 这类先去掉槽位后缀，再查别名表。"""
+    base = name.split(":", 1)[0]
+    return _RESULT_KEY_ALIASES.get(base, base)
+
+
+def _payload_of(result: Any, name: str | None) -> Any:
+    """从 `run_sync` 的结果里取出 `name`（job 名）对应的 payload。
+
+    `run_sync(["members"])` 会额外返回辅助键 `sector-local-history`，所以不能再用
+    「结果必须恰好一个键」来判定成员任务是否完成——那会把 members 的
+    `fact=None + gap` 洗成「非单键」而误判成功。
+
+    - `name` 命中（含 `sprint-pool`→`sprint`、`seal:10:00`→`seal` 别名）→ 用该键；
+    - 未命中且只有一个键 → 用它（单键包装 / 历史行）；
+    - 多个键且无一个命中 → 返回 `_MULTI_PAYLOAD`，由调用方按「任一失败即未完成」保守判定；
+    - 不是可识别的包装（直接是 fact，或 ToolResult 四段）→ `None`。
+
+    **辅助键失败有意不阻塞周更**：命中 job 名时只看该 payload；`sector-local-history`
+    失败只影响它自己，不能把 `members` 的完整成功拖成未完成。
+    """
+    if not isinstance(result, dict):
+        return None
+    if name:
+        if name in result:
+            return result[name]
+        alias = _result_key(name)
+        if alias in result:
+            return result[alias]
+    if len(result) == 1:
+        return next(iter(result.values()))
+    if result and all(isinstance(v, dict) and "fact" in v for v in result.values()):
+        return _MULTI_PAYLOAD
+    return None
+
+
+def _fact_of(result: Any, name: str | None = None) -> Any:
     """从 task_run.result 里取任务事实。
 
     多数采集任务的结果是 `{"<label>": {"fact": {...}, "gap": ..., "as_of": ...}}`
     （`run_sync` 的包装），`kline-daily` / `auction-snapshot` 等则直接是 fact。
+    传入 `name` 时优先取同名 payload；多键且无匹配时原样返回（交给周更判定保守处理）。
     """
-    if not isinstance(result, dict) or len(result) != 1:
+    payload = _payload_of(result, name)
+    if payload is _MULTI_PAYLOAD:
         return result
-    payload = next(iter(result.values()))
-    if isinstance(payload, dict) and isinstance(payload.get("fact"), dict):
+    # 只解包 `{fact, gap, ...}` 包装；单键直接 fact（如 `{"skipped": "empty"}`）
+    # 必须原样返回，否则会把裸 fact 的单个值当成整条事实、判错「跑没跑完」。
+    if isinstance(payload, dict) and "fact" in payload:
         return payload["fact"]
     return result
 
 
-def _completed_in_history(result: Any) -> bool:
+def _completed_in_history(result: Any, name: str | None = None) -> bool:
     """task_run 里那条 ok 是否真的把当天这一轮跑完了。
 
     `ok` 只代表「没有抛异常」，预算用尽后还有 pending、或瞬时 `empty`/`fetch_failed`
     的轮次会继续在下一 tick 重跑。启动恢复 `_done` 时必须沿用同一判定，否则会把
     「没跑完但没报错」误当成已完成，当天再也不补。
     """
-    return not _needs_another_round(_fact_of(result))
+    return not _needs_another_round(_fact_of(result, name))
 
 
 def _week_start(day: date) -> date:
@@ -127,15 +176,41 @@ def _week_start(day: date) -> date:
     return day - timedelta(days=day.weekday())
 
 
-def _weekly_partial(result: Any) -> bool:
-    """周更任务这一轮是否**没完成**：部分失败 / 覆盖不足 / 整体失败都不写完成标记。
+def _merge_attempt_times(
+    db_times: Sequence[datetime], memory_times: Sequence[datetime]
+) -> list[datetime]:
+    """把 DB 恢复的尝试时刻与内存账本合并，按**精确 started_at** 识别「同一次尝试」。
 
-    优先看任务自己声明的 `partial`（`SyncSectorMembers` / `SyncSecurities` 会写），
-    没有该字段时退回 `gaps` / `gap_count`（兼容 run_sync 的包装）。
-    wrapper 的形状 `{"<label>": {"fact": None, "gap": "..."}}`（上游全挂返回 `missing`）
-    必须视为未完成——`ok` 只代表没抛异常，一次全量故障不能锁死整周。
+    唯一 attempt key 就是 `started_at`：`tick` / `run_now` 已把同一个时刻同时写进
+    内存账本与 `task_run`（见 `_record_start(started_at=...)`），生产路径里两边相等。
+    因此这里用精确等值配对，不再按 ±1s 容忍——两次真实尝试即使只隔 500ms 也是两次，
+    容忍会把它们并成一次、让退避少算一档、每日上限被多放行。
+
+    DB 里同一时刻的多条**真实尝试**保留条数（多重集合逐条消费）；内存里完全相同的
+    重复项仍只算一次（同一次尝试被重复 append）。
     """
-    fact = _fact_of(result)
+    merged = sorted(db_times)
+    available: dict[datetime, int] = {}
+    for at in merged:
+        available[at] = available.get(at, 0) + 1
+    extra: list[datetime] = []
+    seen_memory: set[datetime] = set()
+    for at in sorted(memory_times):
+        if at in seen_memory:
+            continue
+        seen_memory.add(at)
+        if available.get(at, 0) > 0:
+            available[at] -= 1  # 本次尝试已由 DB 行代表
+            continue
+        extra.append(at)
+    return sorted([*merged, *extra])
+
+
+def _payload_partial(payload: Any) -> bool:
+    """单个 payload（`{fact, gap, ...}` 或裸 fact）是否声明了「这一轮没完成」。"""
+    if not isinstance(payload, dict):
+        return False
+    fact = payload.get("fact") if "fact" in payload else payload
     if not isinstance(fact, dict):
         return False
     if "partial" in fact:
@@ -147,14 +222,39 @@ def _weekly_partial(result: Any) -> bool:
     return isinstance(count, int) and count > 0
 
 
-def _weekly_missing(result: Any) -> bool:
-    """wrapper 结果里 `fact is None` 且带 gap：任务整体失败（与抛异常同级）。"""
-    if not isinstance(result, dict) or len(result) != 1:
-        return False
-    payload = next(iter(result.values()))
+def _weekly_partial(result: Any, name: str | None = None) -> bool:
+    """周更任务这一轮是否**没完成**：部分失败 / 覆盖不足 / 整体失败都不写完成标记。
+
+    优先看任务自己声明的 `partial`（`SyncSectorMembers` / `SyncSecurities` 会写），
+    没有该字段时退回 `gaps` / `gap_count`（兼容 run_sync 的包装）。
+    wrapper 的形状 `{"<label>": {"fact": None, "gap": "..."}}`（上游全挂返回 `missing`）
+    必须视为未完成——`ok` 只代表没抛异常，一次全量故障不能锁死整周。
+
+    `name` 存在时按 job 选键（members 结果还含 `sector-local-history`）；
+    多键且无匹配时**任一** payload 未完成即算未完成，不默认成功。
+    """
+    payload = _payload_of(result, name)
+    if payload is _MULTI_PAYLOAD:
+        return any(_payload_partial(item) for item in result.values())
+    return _payload_partial(payload if payload is not None else result)
+
+
+def _payload_missing(payload: Any) -> bool:
+    """单个 payload 是否为「整体失败」（`fact is None` 且带 gap）。"""
     if not isinstance(payload, dict) or "fact" not in payload:
         return False
     return payload.get("fact") is None and bool(payload.get("gap"))
+
+
+def _weekly_missing(result: Any, name: str | None = None) -> bool:
+    """wrapper 结果里 `fact is None` 且带 gap：任务整体失败（与抛异常同级）。
+
+    同 `_weekly_partial`：按 job 选键；多键且无匹配时任一 payload 整体失败即算失败。
+    """
+    payload = _payload_of(result, name)
+    if payload is _MULTI_PAYLOAD:
+        return any(_payload_missing(item) for item in result.values())
+    return _payload_missing(payload)
 
 
 #: 周更任务的退避/每日上限与后台 `next_run` 展示共用 `app.system.domain.task`
@@ -424,8 +524,17 @@ class DataScheduler:
 
     # -- 健康记录（只记最近一次，进程内） ---------------------------------
 
-    async def _record_start(self, name: str, *, trigger: str = TRIGGER_SCHEDULE) -> None:
-        started_at = now_cn()
+    async def _record_start(
+        self,
+        name: str,
+        *,
+        trigger: str = TRIGGER_SCHEDULE,
+        started_at: datetime | None = None,
+    ) -> None:
+        # 调用方已经为这次尝试取过时刻（`tick` 的 `moment` / `run_now` 的 `started_at`）时
+        # 必须沿用同一个值：内存账本与 `task_run.started_at` 各取一次 `now_cn()` 会差
+        # 几十微秒，DB 恢复后同一次尝试会被当成两次。
+        started_at = started_at or now_cn()
         self._health_started[name] = time_module.monotonic()
         entry = self._health.setdefault(name, {"name": name, "last_success_at": None})
         entry.update(
@@ -523,9 +632,11 @@ class DataScheduler:
             if name in window_jobs:
                 continue
             # 周更任务「没完成」不算完成：本周内还要补跑，不能恢复成 _done。
-            if name in weekly_jobs and (_weekly_missing(result) or _weekly_partial(result)):
+            if name in weekly_jobs and (
+                _weekly_missing(result, name) or _weekly_partial(result, name)
+            ):
                 continue
-            if _completed_in_history(result):
+            if _completed_in_history(result, name):
                 self._done[name] = day
                 if name in weekly_jobs:
                     self._week_done[name] = _week_start(day)
@@ -590,13 +701,28 @@ class DataScheduler:
                 day,
             )
             return False
-        self._weekly_failures = {
-            name: list(times) for name, times in attempts.items()
+        # 合并而不是覆盖：读取期间 `run_now` / 自动 tick 可能已把新尝试写进内存，
+        # 而 DB 里那条 task_run 还是 RUNNING（`attempt_times_since` 不一定包含它）。
+        # 直接用 DB 结果覆盖会丢掉这些较新的尝试，让退避/上限被重复放行。
+        # **只并今天的内存项**：账本按「今天尝试几次」计，跨天累积会把周一的失败算到
+        # 周二头上、把退避直接顶满。
+        memory_today = {
+            name: [at for at in times if at.astimezone(CN_TZ).date() == day]
+            for name, times in self._weekly_failures.items()
         }
+        merged: dict[str, list[datetime]] = {}
+        for name in set(attempts) | {name for name, times in memory_today.items() if times}:
+            merged[name] = _merge_attempt_times(
+                attempts.get(name, ()), memory_today.get(name, ())
+            )
+        self._weekly_failures = merged
         for name, results in variants.items():
             if name not in weekly_jobs:
                 continue
-            if any(not (_weekly_missing(result) or _weekly_partial(result)) for result in results):
+            if any(
+                not (_weekly_missing(result, name) or _weekly_partial(result, name))
+                for result in results
+            ):
                 self._week_done[name] = start
         self._week_history_start = start
         self._week_history_day = day
@@ -701,7 +827,9 @@ class DataScheduler:
                 # 不按 trigger 过滤——三处口径一致，退避与每日上限才不会被绕过。
                 self._weekly_failures.setdefault(job.name, []).append(moment)
             self._running.add(job.name)
-            asyncio.create_task(self._run(job, day), name=f"market-job:{job.name}")
+            asyncio.create_task(
+                self._run(job, day, started_at=moment), name=f"market-job:{job.name}"
+            )
             started.append(job.name)
         return started
 
@@ -771,14 +899,21 @@ class DataScheduler:
             self._running.discard(job.name)
 
     async def _run(
-        self, job: Job, day: date, *, trigger: str = TRIGGER_SCHEDULE
+        self,
+        job: Job,
+        day: date,
+        *,
+        trigger: str = TRIGGER_SCHEDULE,
+        started_at: datetime | None = None,
     ) -> dict[str, Any]:
-        await self._record_start(job.name, trigger=trigger)
+        await self._record_start(job.name, trigger=trigger, started_at=started_at)
         try:
             async with self._gate:
                 fact = await job.run()
             incomplete = _needs_another_round(fact)
-            if job.weekly and (_weekly_missing(fact) or _weekly_partial(fact)):
+            if job.weekly and (
+                _weekly_missing(fact, job.name) or _weekly_partial(fact, job.name)
+            ):
                 incomplete = True
                 logger.info(
                     "周更任务本轮未完成，按退避在本周内重试 %s：%s", job.name, fact
@@ -859,7 +994,9 @@ class DataScheduler:
                                 detail={"name": name, "reason": "weekly_daily_cap"},
                             )
                     self._weekly_failures.setdefault(name, []).append(started_at)
-                return await self._run(job, started_at.date(), trigger=TRIGGER_MANUAL)
+                return await self._run(
+                    job, started_at.date(), trigger=TRIGGER_MANUAL, started_at=started_at
+                )
             assert interval_job is not None
             self._last_run[name] = asyncio.get_running_loop().time()
             return await self._run_interval(interval_job, trigger=TRIGGER_MANUAL)
@@ -1040,12 +1177,16 @@ class DataScheduler:
             # P3.3：抛到调度器的异常同样要落缺口，否则「全源失败」只剩 task_run 里一行。
             recorder = getattr(market, "gap_recorder", None)
             if recorder is not None:
-                from app.marketdata.domain.gap import classify_error
+                from app.marketdata.domain.gap import classify_error, classify_exception
 
                 await recorder.record(
                     trade_date=now_cn().date(),
                     data_point=what,
-                    error_type=classify_error(str(exc)),
+                    # 结构化异常类型优先：AllSourcesUnavailable 的文案含各源
+                    # timeout/5xx，纯文本会被误判成单源失败（warn）。
+                    error_type=classify_error(
+                        str(exc), error_type=classify_exception(exc)
+                    ),
                     detail={"error": str(exc), "served_from": "scheduled_sync"},
                 )
             raise

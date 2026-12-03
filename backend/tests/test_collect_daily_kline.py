@@ -209,6 +209,27 @@ def _run(use_case: CollectDailyKline, **kwargs):
 # ---------------------------------------------------------------- 当日快照
 
 
+def test_snapshot_none_disables_batch_snapshot_path():
+    """`snapshot=None` 是显式 opt-out：不启用当日批量快照，只走逐只回补。
+
+    容器在主源不是东财时会给 `snapshot=None`（没有等价的全市场 clist），
+    语义是「没有这个能力」，不是「快照返回空」——不能报 daily_snapshot gap，
+    也不能因此跳过逐只路径。
+    """
+    repo = FakeRepo(universe=["600000"], presence={}, latest={})
+    source = FakeSource()
+    use_case = CollectDailyKline(
+        source, repo.scope, throttle=0, snapshot=None, calendar=FakeCalendar(True)
+    )
+
+    result = _run(use_case)
+
+    assert result.snapshot == 0
+    assert result.inserted == 1
+    assert source.calls == ["600000"]
+    assert not any(gap.startswith("daily_snapshot") for gap in result.gaps)
+
+
 def test_snapshot_only_writes_missing_and_zero_rows():
     repo = FakeRepo(
         universe=["600000", "000001", "600999"],

@@ -819,7 +819,7 @@ updated_at / ingested_at        timestamptz
 | `data_point` TEXT NOT NULL | | 数据点 = 采任务名（如 `pools` / `index:sh` / `sector-flow` / `kline`）；集合竞价例外地写端点 id `auction`（与 `datasource` 目录一致，任务 `auction-snapshot` 与端点一一对应） |
 | `code` TEXT NOT NULL DEFAULT `''` | | 个股/指数代码；整批失败留空 |
 | `source` TEXT NOT NULL DEFAULT `''` | | 失败源；全源失败留空（表示「没有可用源」） |
-| `error_type` TEXT NOT NULL | | `timeout` / `http_5xx` / `rate_limited` / `blocked` / `empty` / `insufficient_rows` / `parse_error` / `all_sources_failed` |
+| `error_type` TEXT NOT NULL | | `timeout` / `http_5xx` / `rate_limited` / `blocked` / `empty` / `insufficient_rows` / `unit_mismatch` / `parse_error` / `all_sources_failed` |
 | `attempts` INTEGER NOT NULL DEFAULT 1 | | 同一 `(交易日, 数据点, 代码, 源)` 重复失败累加，不新增行 |
 | `first_seen_at` / `last_seen_at` TIMESTAMPTZ | | 首次 / 最近一次出现缺口 |
 | `resolved_at` TIMESTAMPTZ | | 成功回填后置值；NULL = 未解决 |

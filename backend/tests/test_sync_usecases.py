@@ -277,9 +277,13 @@ def test_members_write_failure_stops_before_outer_rollback():
     class _Session:
         def __init__(self) -> None:
             self.finished = False
+            self._transaction: object | None = None
 
         def in_transaction(self) -> bool:
             return not self.finished
+
+        def get_transaction(self):
+            return None if self.finished else self._transaction
 
         async def rollback(self) -> None:
             log.append(("rollback",))
@@ -290,6 +294,8 @@ def test_members_write_failure_stops_before_outer_rollback():
             self.finished = True
 
         async def execute(self, stmt):
+            if not self.finished and self._transaction is None:
+                self._transaction = object()  # autobegin
             if not stmt.is_delete:
                 rows = stmt.compile(dialect=postgresql.dialect()).params
                 board = next((v for k, v in rows.items() if k.startswith("board_code")), "")
@@ -332,11 +338,11 @@ def test_members_write_failure_stops_before_outer_rollback():
     assert log[-1] == ("settled", False)
 
 
-def test_members_guard_raises_when_outer_transaction_already_rolled_back():
-    """外层事务已回滚（真 `in_transaction()` 返回 False）时，仓储必须拒写而不是裸开新事务。
+def test_members_write_raises_when_transaction_lost_mid_write():
+    """写库过程中外层事务被回滚（`in_transaction()` 变 False）：用例必须抛给调度器。
 
-    `RuntimeError` 沿用例入口抛给调度器，本轮整体作废；这里同时证明该守卫可达：
-    事务已被回滚后调用写方法 → 抛错、没有任何 DELETE/INSERT。
+    入口不要求已有事务（新 session 首写会自动开）；守卫只拦「写到一半事务消失」，
+    这层错误不能被吞成「部分成功」。
     """
     import asyncio
 
@@ -344,22 +350,25 @@ def test_members_guard_raises_when_outer_transaction_already_rolled_back():
 
     log: list[str] = []
 
-    class _RolledBackSession:
+    class _LostSession:
         def __init__(self) -> None:
-            self.finished = False
+            # 调用方共享的 session 已在一个事务里（用例先读板块清单），入口身份要保留。
+            self._transaction: object | None = object()
 
-        def in_transaction(self) -> bool:
-            return not self.finished
+        def get_transaction(self):
+            return self._transaction
 
-        async def rollback(self) -> None:
-            self.finished = True
+        async def execute(self, stmt):
+            if stmt.is_delete:
+                # DELETE 之后、INSERT 之前事务消失（兄弟协程回滚了外层事务）
+                self._transaction = None
+                return _Result(1)
+            self._transaction = object()  # pragma: no cover - 守卫必须在此之前拦下
+            log.append("insert")
+            raise AssertionError("事务已失效，不得再写")  # pragma: no cover
 
-        async def execute(self, stmt):  # pragma: no cover - 守卫必须在此之前拦下
-            log.append("execute")
-            raise AssertionError("事务已回滚，不得再执行任何 SQL")
-
-    session = _RolledBackSession()
-    repo = SqlSyncRepository(session)  # type: ignore[arg-type]  # 构造时事务还在
+    session = _LostSession()
+    repo = SqlSyncRepository(session)  # type: ignore[arg-type]
 
     class _Port:
         async def get_sector_members(self, code):
@@ -369,15 +378,8 @@ def test_members_guard_raises_when_outer_transaction_already_rolled_back():
             )]
 
     async def _scenario() -> None:
-        await session.rollback()
-        assert session.in_transaction() is False
-        with pytest.raises(RuntimeError, match="外层事务已回滚"):
-            await repo.replace_sector_members(
-                "BK1", None, ["600000"], ingested_at=None  # type: ignore[arg-type]
-            )
-        # 走用例入口：sync.py 的 `except RuntimeError` 分支必须再把错误抛给调度器。
         use_case = SyncSectorMembers(_Port(), repo)  # type: ignore[arg-type]
-        with pytest.raises(RuntimeError, match="外层事务已回滚"):
+        with pytest.raises(RuntimeError, match="外层事务被回滚"):
             await use_case.execute(board_codes=["BK1"])
 
     asyncio.run(_scenario())

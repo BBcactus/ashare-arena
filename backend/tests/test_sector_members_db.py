@@ -11,7 +11,11 @@ import pytest
 from sqlalchemy import delete, select, text
 
 from app.marketdata.infrastructure import sync_repository
-from app.marketdata.infrastructure.models import SectorMember
+from app.marketdata.infrastructure.models import (
+    SectorMember,
+    SectorMemberSnapshot,
+    SectorMemberSnapshotBatch,
+)
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.shared.infra.db import session_scope
 
@@ -21,9 +25,18 @@ NOW = datetime(2026, 12, 2, 16, 0, tzinfo=UTC)
 
 
 async def _cleanup() -> None:
+    """删掉探针板块的全部痕迹：成员 + 当日快照（明细先于 batch，FK 指向 batch）。"""
     async with session_scope() as session:
         await session.execute(
             delete(SectorMember).where(SectorMember.board_code == BOARD)
+        )
+        await session.execute(
+            delete(SectorMemberSnapshot).where(SectorMemberSnapshot.board_code == BOARD)
+        )
+        await session.execute(
+            delete(SectorMemberSnapshotBatch).where(
+                SectorMemberSnapshotBatch.board_code == BOARD
+            )
         )
         await session.commit()
 
@@ -95,11 +108,11 @@ async def test_insert_failure_rolls_back_delete_and_keeps_old_members(monkeypatc
 
 
 @pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
-async def test_rolled_back_session_refuses_sector_member_writes():
-    """真 `AsyncSession`：rollback 后 `in_transaction()` 为 False，写方法必须拒写。
+async def test_replace_after_commit_does_not_false_alarm_on_real_session():
+    """真 `AsyncSession`：commit / rollback 后 `in_transaction()` 为 False 是正常的。
 
-    裸 `execute` 在已回滚的 session 上会**悄悄开一个新事务**，兄弟协程的写入就会在
-    外层收尾后单独提交（半批成分）。守卫必须真的可达，而不是绑定方法恒真。
+    入口不要求已有事务（首条写会自动开事务）；旧实现用粘滞的 `_transaction_seen`
+    区分「没跑过 SQL」与「事务已结束」，commit 后的第一次成分替换会误抛。
     """
     try:
         async with session_scope() as session:
@@ -122,19 +135,34 @@ async def test_rolled_back_session_refuses_sector_member_writes():
             await session.commit()
 
         async with session_scope() as session:
+            # 先读一次再 commit：模拟任务在同一个 session 上先读板块清单
             await session.execute(text("select 1"))
-            assert session.in_transaction() is True
-            # 仓储在事务内构造（生产里也同样：task 先读板块清单再写成分）
+            repo = SqlSyncRepository(session)
+            await session.commit()
+            assert session.in_transaction() is False
+
+            written = await repo.replace_sector_members(
+                BOARD, "测试板块", ["000002"], ingested_at=NOW
+            )
+            await session.commit()
+
+        assert written == 1
+        assert await _members() == {"000002"}
+
+        async with session_scope() as session:
+            await session.execute(text("select 1"))
             repo = SqlSyncRepository(session)
             await session.rollback()
             assert session.in_transaction() is False
-            with pytest.raises(RuntimeError, match="外层事务已回滚"):
-                await repo.replace_sector_members(
-                    BOARD, "测试板块", ["000002"], ingested_at=NOW
-                )
 
-        # 守卫在 DELETE 之前拦下：旧成员原样保留，没有被清空
-        assert await _members() == {"600000"}
+            # rollback 后同样允许下一轮重新开事务写（不是「拒写」）
+            written = await repo.replace_sector_members(
+                BOARD, "测试板块", ["000003"], ingested_at=NOW
+            )
+            await session.commit()
+
+        assert written == 1
+        assert await _members() == {"000003"}
     finally:
         await _cleanup()
 
@@ -161,5 +189,72 @@ async def test_replace_commits_deduped_members():
 
         assert written == 2
         assert await _members() == {"600000", "000009"}
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_chunk_boundary_rollback_is_detected_on_real_session(monkeypatch):
+    """真 `AsyncSession`：chunk 之间被兄弟协程回滚并 autobegin 新事务，守卫必须识别。
+
+    这是 P2 的核心用例：rollback 之后的下一条 SQL 会让 `in_transaction()` 重新变 True，
+    只看 `in_transaction()` 的守卫在真 session 上永远测不出回滚（死代码）。这里在第 1 个
+    chunk 写完后真的 `rollback()` + `begin()`（等价于兄弟协程回滚后又开了新事务），断言：
+    守卫按 `get_transaction()` 身份发现事务已换、抛错，且第 2 个 chunk 一条都不写；
+    第 1 个 chunk 与 DELETE 已随回滚消失，旧成员保留。
+    """
+    try:
+        async with session_scope() as session:
+            await session.execute(text("select 1"))
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"需要真库（backend/.env 的 DATABASE_URL）：{exc}")
+
+    await _cleanup()
+    try:
+        async with session_scope() as session:
+            session.add(
+                SectorMember(
+                    board_code=BOARD,
+                    code="600000",
+                    board_name="测试板块",
+                    source="test",
+                    ingested_at=NOW,
+                )
+            )
+            await session.commit()
+
+        monkeypatch.setattr(
+            sync_repository,
+            "_chunks",
+            lambda rows, size=1: (rows[i : i + 1] for i in range(0, len(rows), 1)),
+        )
+
+        async with session_scope() as session:
+            repo = SqlSyncRepository(session)
+            real_execute = session.execute
+            member_inserts = 0
+
+            async def execute(stmt, *args, **kwargs):
+                nonlocal member_inserts
+                result = await real_execute(stmt, *args, **kwargs)
+                if not stmt.is_delete and getattr(stmt.table, "name", "") == "sector_member":
+                    member_inserts += 1
+                    if member_inserts == 1:
+                        # 兄弟协程在这一 chunk 之后回滚，并在自己的下一句写时 autobegin。
+                        await session.rollback()
+                        await session.begin()
+                return result
+
+            monkeypatch.setattr(session, "execute", execute)
+
+            with pytest.raises(RuntimeError, match="外层事务被回滚"):
+                await repo.replace_sector_members(
+                    BOARD, "测试板块", ["000002", "000003"], ingested_at=NOW
+                )
+            await session.rollback()
+
+        # 第 2 个 chunk 一个都没写（守卫在写之前抛）；第 1 个已随回滚消失。
+        assert member_inserts == 1
+        assert await _members() == {"600000"}
     finally:
         await _cleanup()

@@ -11,6 +11,80 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：第 4 轮修复（尝试账本取时 / 快照事务守卫 / margin 单位缺口 / next_run 对齐 / edge 配置语义）（2026-12-03 报）
+
+- **周更尝试账本按同一次尝试去重（P2-1）**：`tick` 的内存账本记 `moment`、`_record_start`
+  另取 `now_cn()` 写 `task_run.started_at`，两次取时相差微秒级，`_ensure_week_history`
+  按精确时间戳去重失效，降级窗口内同一次尝试计两次（退避少算一档）。现在把同一个
+  `started_at` 贯穿 `_record_start`（`tick` / `run_now` 都显式传入），内存账本与
+  `task_run.started_at` 在生产路径里完全相等；`_merge_attempt_times` 以该时刻作为
+  唯一 attempt key 做**精确等值配对**（不再按 ±1s 容忍：两次真实尝试即使只隔 500ms
+  也各计一次，避免并成一次后少算退避档位、多放行每日上限）；DB 同刻多条真实尝试
+  仍保留条数。
+- **板块成分快照纳入事务守卫**：成员 chunk 之后、`snapshot_sector_members` 之前补一次
+  事务身份校验，快照段（batch upsert / 明细 DELETE / 明细 INSERT）每步写前写后同样校验；
+  兄弟协程在快照前回滚时不再把快照单独写进新事务。删除不可达的 `transaction is None`
+  死防御：入口不要求已有事务，进入函数前已回滚不再拒绝（DELETE 会 autobegin 新事务），
+  安全依赖写串行；入口已有事务时仍按身份校验 DELETE 期间是否被回滚。
+- **margin 单位守卫拒收不再冒充全源失败**：`market_data_gap.error_type` 新增
+  `unit_mismatch`，`classify_error` 识别单位守卫文案；数据健康 / 数据新鲜度对它判
+  `warn`（原 `all_sources_failed` 会判 `fail`），测试同步覆盖分类与严重度。
+- **`next_run` 与 gate 在 `at` 前手动尝试时一致**：周更任务今天 `at` 未过且是交易日时，
+  展示值取 `max(退避到点, 今天 at)`；否则显示退避到点（`scheduler.tick` 在 `at` 前不放行）。
+- **edge 配置语义显式化**：`null` = 回落默认钉子、`[]` = 关闭该域名钉子（走正常 DNS，
+  恢复旧能力）；`configure` 清空 `_state` / `_state_ip` 探活缓存；自定义钉子全部探不通时
+  先回落 `DEFAULT_PINS` 同域名的边缘，再试 DoH 候选、最后走 DNS。
+- **文档与测试清理**：kline 回补文案从 `ON CONFLICT DO NOTHING` 改为实际的
+  `DO UPDATE SET amount ... WHERE amount IS NULL`（`docs/data-bootstrap.md`、
+  `scripts/bootstrap_history.py`）；`rejected_dates` detail 的适用前提写清（只在任务返回
+  fact 时可达）；`test_sector_members_db` 清理探针时补删两张快照表；新增 chunk 间
+  `commit` / `session.close()` 的守卫用例（预期：抛错止损，后续 chunk 与快照都不写）。
+- **`--refresh-current` CLI 已移除**：`bootstrap_history` 不再暴露该开关（收盘后走快照
+  分支时静默无效），回补一律用默认 `--force`；上一轮条目保留原文，移除记录见本条。
+- 测试：`test_scheduler.py`（精确 attempt key 去重、相隔 500ms 的两次尝试仍计两次、
+  tick/run_now 同一 started_at、at 前手动尝试的
+  next_run）、`test_gap_domain.py` + `test_data_freshness.py` + `test_margin_gap_alert.py`
+  （unit_mismatch）、`test_sector_upsert_dedupe.py`（chunk 间 commit/close、快照守卫）、
+  `test_sector_members_db.py`（快照清理）、`test_edge_pins.py`（null/[] 语义、缓存清理、
+  默认钉子回落）。未 commit / push / PR；无迁移、无部署配置改动。
+
+### ✅ 已落地：剩余可优化项第 2 轮（weekly 多键 / 事务守卫 / margin T+1 / next_run / upsert 去重 / 空成分保护）（2026-12-03 报）
+
+- **weekly 结果按 job 取键**：`run_sync(["members"])` 会额外返回辅助键
+  `sector-local-history`，旧实现要求「结果恰好单键」，多键时把 members 的
+  `fact=None + gap` 洗成成功、写 `_week_done` 锁死整周。`_payload_of(result, name)`
+  优先取同名 payload（含 `sprint-pool`→`sprint`、`seal:10:00`→`seal` 别名回退），
+  多键且无匹配时按「任一失败即未完成」保守判定；辅助键失败不阻塞周更。
+  本轮补强：内存尝试账本只并**当天**条目、按时间戳与 DB 去重（DB 同刻多条仍保留条数），
+  避免跨天累积把周一失败算进周二；`_ensure_history` 两键恢复路径补直接用例。
+- **板块成分写入的事务守卫**：共享 `AsyncSession` 上先删后插，若兄弟协程中途 `rollback`，
+  后续 `execute` 会 autobegin 新事务，`in_transaction()` 恒为 True——旧守卫在真 session
+  上是死代码。改为在 DELETE 后捕获 `get_transaction()` 身份，每个 chunk 写前/写后比较身份
+  （变更即抛 `RuntimeError`，后续 chunk 不写）。真库用例用真实 `rollback()+begin()`
+  模拟 chunk 间回滚，证明守卫可达且第 2 个 chunk 未被写入；mock 用例同步改成事务身份语义。
+  空成分早退保护保留：上游偶发空页时不再先删光旧成员、再写 0 行。
+- **margin T+1 的缺口语义**：`written_dates` 不含目标日（T+1 正常）时，不再给目标日
+  凭空记缺口；整轮零写入才给目标日记一条（detail 带 `rejected_dates`）。混合场景
+  （有 valid 行 + 某些日期被单位守卫拒绝）此前整条 detail 被吞掉，现在对每个被拒日期
+  各记一条结构化缺口；显式 `--date` 的目标日被拒、其它日期有效时同样按被拒日期记，
+  口径写入 `docs/data-bootstrap.md` §6。
+- **`next_run` 展示与 gate 一致**：周更任务当天 `at` 已过且今天 0 次尝试时返回 `now`
+  （下一 tick 即放行），不再显示下一交易日；与 `_weekly_can_retry` 共用同一判定。
+- **upsert 冲突键去重**：三池 / 强势股池 / 板块资金流 / 板块成员在进 `_chunks` 之前按
+  冲突键去重（`(code, trade_date)`、`(board_code, trade_date)`、`(board_code, code)`），
+  避免同一 `INSERT ... ON CONFLICT DO UPDATE` 里重复键触发 Postgres
+  `CardinalityViolationError` 导致整批 0 行。
+- **`EM_EDGE_PINS` 按域名合并**：自定义钉子只覆盖声明的域名，默认表里的
+  `datacenter-web` 等不被整表挤掉；某域名值为 `null` 时跳过覆盖保留默认，
+  不再抛 `TypeError`。
+  （注：`[]` 的语义在第 4 轮修复中改为「关闭该域名的钉子、走正常 DNS」，见本文件顶部
+  「第 4 轮修复」条目；上句原本的「空列表也保留默认」已不再成立。）
+- 测试：`test_sector_members_db.py`（真库 chunk 间回滚）、`test_sector_upsert_dedupe.py`
+  （同批/跨 chunk 去重、空成分、事务身份）、`test_scheduler.py`（多键/别名/尝试合并/
+  next_run）、`test_margin_gap_alert.py`（T+1 与被拒日期缺口）、`test_edge_pins.py`
+  （合并与 null）、`test_sync_usecases.py`（写中途事务丢失）。未 commit / push / PR；
+  无迁移、无部署配置改动。
+
 ### ✅ 已落地：第 8 轮收尾小修（kline 文档纠偏 / refresh-current 入口 / margin days 校验 / weekly 缺口测试）（2026-12-03 报）
 
 - **kline 文档纠偏**：`docs/data-bootstrap.md` 原写「非快照分支把已齐票排在队尾」，与第 8 轮

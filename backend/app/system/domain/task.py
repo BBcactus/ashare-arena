@@ -185,6 +185,10 @@ def next_run_at(
         if at is None:
             return None
         if weekly and not week_done:
+            if is_trading_day is not None and not is_trading_day(now.date()):
+                # 非交易日 gate 根本不放行（`tick` 只跑 trading_day_only=False 的任务），
+                # 展示值必须是下一个交易日的 `at`，不能显示今天一个不会启动的时刻。
+                return _next_daily_slot(now.date(), at, now, is_trading_day)
             attempts = _attempts_on(weekly_attempts, now.date(), now.tzinfo)
             if len(attempts) >= max_attempts_per_day:
                 # 今天次数用尽：gate 当天不会再放行，展示下一个交易日的时点。
@@ -193,9 +197,25 @@ def next_run_at(
                 )
             if attempts:
                 # 与 gate 一致：最后一次尝试的**开始时刻** + 当天第 N 档退避。
-                return max(attempts) + timedelta(
+                retry_at = max(attempts) + timedelta(
                     seconds=weekly_retry_backoff(len(attempts), backoff_seconds)
                 )
+                # 退避可能早于今天的 `at`（例如 at 前手动触发过一次）：调度器 tick
+                # 在 `at` 之前不会放行，展示值必须等 `at`，否则显示一个永不启动的时刻。
+                today_slot = datetime.combine(now.date(), at, tzinfo=now.tzinfo)
+                if today_slot > now and (
+                    is_trading_day is None or is_trading_day(now.date())
+                ):
+                    return max(retry_at, today_slot)
+                return retry_at
+            if weekly_attempts is not None:
+                # 今天 0 次尝试：只要今天的 `at` 已过、且今天是交易日，gate 下一 tick
+                # 就会放行。展示值必须与 gate 一致（返回 now），不能显示下一交易日。
+                today_slot = datetime.combine(now.date(), at, tzinfo=now.tzinfo)
+                if today_slot <= now and (
+                    is_trading_day is None or is_trading_day(now.date())
+                ):
+                    return now
         start = now.date()
         if weekly and week_done:
             # 下周一之后第一个交易日（无日历就按周一）

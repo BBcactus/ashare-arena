@@ -167,6 +167,15 @@ def test_needs_another_round_ignores_non_string_skipped():
     assert _needs_another_round({"skipped": "empty"})
 
 
+def test_fact_of_keeps_single_key_direct_fact():
+    """单键的**直接 fact**（`{"skipped":"empty"}`）不能被当成 wrapper 解包成裸值。"""
+    from app.system.application.scheduler import _completed_in_history, _fact_of
+
+    fact = {"skipped": "empty"}
+    assert _fact_of(fact, "auction-snapshot") == fact
+    assert _completed_in_history(fact, "auction-snapshot") is False
+
+
 def test_force_session_does_not_move_job_times():
     """`scheduler_force_session` 只放开后台手动触发，不能改自动调度的时点。
 
@@ -724,6 +733,244 @@ def test_weekly_history_total_failure_does_not_restore_week_done():
     assert calls == ["ran"]
 
 
+def test_weekly_multi_payload_without_matching_name_is_conservative():
+    """多键且无一个键匹配 job 名：任一 `fact=None+gap` / partial 即未完成，不默认成功。"""
+    from app.system.application.scheduler import _weekly_missing, _weekly_partial
+
+    missing = {
+        "alpha": {"fact": None, "gap": "down"},
+        "beta": {"fact": {"partial": False}, "gap": None},
+    }
+    assert _weekly_missing(missing, "members") is True
+    assert _weekly_partial(missing, "members") is False
+
+    partial = {
+        "alpha": {"fact": {"partial": True}, "gap": None},
+        "beta": {"fact": {"partial": False}, "gap": None},
+    }
+    assert _weekly_missing(partial, "members") is False
+    assert _weekly_partial(partial, "members") is True
+
+    # 未命中但只有一个 payload：用它（历史单键行 / 任务名与结果键不一致）
+    assert _weekly_missing({"other": {"fact": None, "gap": "x"}}, "members") is True
+
+
+def test_payload_of_resolves_job_name_aliases():
+    """job 名与结果键不一致时按别名取 payload（`sprint-pool`→`sprint`、槽位名去后缀）。"""
+    from app.system.application.scheduler import (
+        _payload_of,
+        _weekly_missing,
+        _weekly_partial,
+    )
+
+    sprint = {"fact": {"partial": True}, "gap": None}
+    seal = {"fact": {"written": 5}, "gap": None}
+    multi = {
+        "sprint": sprint,
+        "seal": seal,
+        "sector-local-history": {"fact": None, "gap": "aux"},
+    }
+
+    assert _payload_of(multi, "sprint-pool") is sprint
+    assert _payload_of(multi, "seal:10:00") is seal
+    assert _weekly_partial(multi, "sprint-pool") is True
+    assert _weekly_missing(multi, "seal:10:00") is False
+
+    # `kline-daily` 的 job 在 main.py 里直接返回 `collect_daily_kline` 的扁平 fact
+    # （键是 inserted/pending/stopped/sector_local_history），**没有** `kline` 键；
+    # 旧别名 `kline-daily`→`kline` 是死代码，已删除。扁平 fact 必须原样交给
+    # `_needs_another_round` 判定「预算用尽」，不能因为多一个键就当成包装解包。
+    from app.system.application.scheduler import _completed_in_history
+
+    flat = {
+        "inserted": 3,
+        "pending": 100,
+        "stopped": "budget",
+        "sector_local_history": {"rows": 1, "gaps": []},
+    }
+    assert _payload_of(flat, "kline-daily") is None
+    assert _completed_in_history(flat, "kline-daily") is False
+
+
+def test_weekly_members_two_key_missing_is_not_done_and_retries():
+    """`run_sync(["members"])` 的真实形状是两个键：members 全挂时仍必须视为未完成。
+
+    `sector-local-history` 是 members/kline 的辅助任务，结果里多一个键不能把
+    members 的 `fact=None + gap` 洗成「单键之外的东西」——旧实现只看 `len==1`，
+    会直接把这轮当成功、写 `_week_done`，本周再也不重试。
+    """
+
+    async def _run() -> dict:
+        return {
+            "members": {"fact": None, "gap": "BK1: 502；BK2: 502"},
+            "sector-local-history": {"fact": {"rows": 3, "gaps": []}, "gap": None},
+        }
+
+    scheduler = DataScheduler(
+        settings, _Market(), weekly_retry_seconds=0  # type: ignore[arg-type]
+    )
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    async def scenario() -> list[str]:
+        assert await scheduler.tick(now=_on(2026, 11, 23, 16, 0)) == ["members"]
+        await asyncio.sleep(0.01)
+        assert scheduler._week_done == {}
+        assert scheduler._done.get("members") is None
+        return await scheduler.tick(now=_on(2026, 11, 23, 16, 1))
+
+    assert asyncio.run(scenario()) == ["members"]
+
+
+def test_weekly_members_two_key_ok_with_aux_failure_is_done():
+    """按 job 选对应键：members 成功即完成，辅助键失败不阻塞周更。
+
+    明确策略：`_fact_of` / `_weekly_*` 按 job 名取 payload（`members`），
+    不再要求「结果必须单键」；辅助键 `sector-local-history` 的失败只影响它自己。
+
+    后半段注入故障：同一两键形状里 members 自己 `partial=True` 时，必须判未完成、
+    不写新一周的 `_week_done`——旧实现（只认单键）会把多键结果当「非 partial」放行。
+    """
+    mode = {"partial": False}
+
+    async def _run() -> dict:
+        return {
+            "members": {"fact": {"partial": mode["partial"], "rows": 10}, "gap": None},
+            "sector-local-history": {"fact": None, "gap": "kline 全日失败"},
+        }
+
+    scheduler = DataScheduler(
+        settings, _Market(), weekly_retry_seconds=0  # type: ignore[arg-type]
+    )
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    async def scenario() -> list[str]:
+        assert await scheduler.tick(now=_on(2026, 11, 23, 16, 0)) == ["members"]
+        await asyncio.sleep(0.01)
+        assert scheduler._week_done["members"] == date(2026, 11, 23)
+        assert await scheduler.tick(now=_on(2026, 11, 24, 16, 0)) == []
+
+        mode["partial"] = True
+        started = await scheduler.tick(now=_on(2026, 11, 30, 16, 0))
+        await asyncio.sleep(0.01)
+        assert scheduler._week_done["members"] == date(2026, 11, 23), (
+            "members partial=True 不能被辅助键的形状洗成成功"
+        )
+        return started
+
+    assert asyncio.run(scenario()) == ["members"]
+
+
+def test_weekly_history_two_key_missing_does_not_restore_week_done():
+    """重启恢复同样按 job 取键：历史里的两键结果 members 失败 → 本周继续补跑。"""
+    two_key = {
+        "members": {"fact": None, "gap": "all down"},
+        "sector-local-history": {"fact": {"gaps": []}, "gap": None},
+    }
+    scheduler = DataScheduler(
+        settings,
+        _Market(),  # type: ignore[arg-type]
+        history=_weekly_history({"members": [two_key]}),  # type: ignore[arg-type]
+        weekly_retry_seconds=0,
+    )
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("ran")
+        return {"members": {"fact": {"partial": False}, "gap": None}}
+
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    assert asyncio.run(scheduler.tick(now=_on(2026, 11, 24, 16, 0))) == ["members"]
+    assert calls == ["ran"]
+
+
+def test_ensure_history_two_key_members_failure_is_not_done_directly():
+    """直接测 `_ensure_history`：两键结果里 members 失败不能恢复成「今天已跑完」。"""
+    two_key = {
+        "members": {"fact": None, "gap": "all down"},
+        "sector-local-history": {"fact": {"gaps": []}, "gap": None},
+    }
+    history = _History({"members": two_key})
+    scheduler = DataScheduler(settings, _Market(), history=history)  # type: ignore[arg-type]
+    day = date(2026, 11, 23)
+    scheduler._jobs = [Job("members", time(16, 0), _noop, weekly=True)]
+
+    assert asyncio.run(scheduler._ensure_history(day)) is True
+
+    assert "members" not in scheduler._done
+    assert scheduler._week_done == {}
+    assert scheduler._history_ready is True
+
+
+def test_ensure_history_two_key_aux_failure_still_restores_done_directly():
+    """直接测 `_ensure_history`：members 成功、辅助键失败 → 恢复完成（辅助键不阻塞）。"""
+    two_key = {
+        "members": {"fact": {"partial": False, "rows": 10}, "gap": None},
+        "sector-local-history": {"fact": None, "gap": "kline 全日失败"},
+    }
+    history = _History({"members": two_key})
+    scheduler = DataScheduler(settings, _Market(), history=history)  # type: ignore[arg-type]
+    day = date(2026, 11, 23)
+    scheduler._jobs = [Job("members", time(16, 0), _noop, weekly=True)]
+
+    assert asyncio.run(scheduler._ensure_history(day)) is True
+
+    assert scheduler._done["members"] == day
+    assert scheduler._week_done["members"] == day - timedelta(days=day.weekday())
+
+
+def test_ensure_week_history_merges_in_memory_attempts():
+    """覆盖 `_weekly_failures` 时不能丢掉覆盖期间追加的尝试（DB 里可能还是 RUNNING）。"""
+    auto = _on(2026, 11, 23, 16, 0)
+    manual = _on(2026, 11, 23, 16, 5)
+
+    class _History:
+        async def successful_result_variants(self, *, since, task_names):
+            return {}
+
+        async def attempt_times_since(self, *, since, task_names):
+            return {name: [auto] for name in task_names}
+
+    scheduler = DataScheduler(settings, _Market(), history=_History())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(16, 0), _noop, weekly=True)]
+    scheduler._weekly_failures = {"members": [manual]}
+
+    async def scenario() -> list[datetime]:
+        assert await scheduler._ensure_week_history(date(2026, 11, 23)) is True
+        return scheduler._weekly_failures["members"]
+
+    assert asyncio.run(scenario()) == [auto, manual]
+
+
+def test_ensure_week_history_drops_previous_day_and_dedupes_memory():
+    """只并「今天」的内存尝试并按时间戳去重：跨天累积会把周一的失败算进周二。
+
+    DB 里同一时刻的多条尝试是真实尝试，保留条数；内存里与 DB 重复的时刻只算一次。
+    """
+    yesterday = _on(2026, 11, 22, 16, 0)
+    auto = _on(2026, 11, 23, 16, 0)
+    manual = _on(2026, 11, 23, 16, 5)
+
+    class _History:
+        async def successful_result_variants(self, *, since, task_names):
+            return {}
+
+        async def attempt_times_since(self, *, since, task_names):
+            return {name: [auto, auto] for name in task_names}
+
+    scheduler = DataScheduler(settings, _Market(), history=_History())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(16, 0), _noop, weekly=True)]
+    scheduler._weekly_failures = {"members": [yesterday, auto, manual, manual]}
+
+    async def scenario() -> list[datetime]:
+        assert await scheduler._ensure_week_history(date(2026, 11, 23)) is True
+        return scheduler._weekly_failures["members"]
+
+    # 昨天丢弃；auto 与 DB 重复（DB 两条保留两条），manual 去重后一条。
+    assert asyncio.run(scenario()) == [auto, auto, manual]
+    assert scheduler._weekly_attempts_today("members", auto) == 3
+
+
 def test_weekly_failures_persist_across_restart_within_day():
     """失败次数落在 task_run 里：进程重启不清零，当天 4 次后不再自动重试。"""
     failed = {
@@ -887,6 +1134,77 @@ def test_next_run_matches_scheduler_weekly_gate():
     assert display == _on(2026, 11, 23, 16, 30)
     assert scheduler._weekly_can_retry("members", display - timedelta(seconds=1)) is False
     assert scheduler._weekly_can_retry("members", display) is True
+
+
+def test_next_run_weekly_past_slot_without_attempts_is_immediate():
+    """当天 at 已过且今天 0 次尝试：gate 下一 tick 就放行，展示值不能是下一交易日。"""
+    now = _on(2026, 11, 23, 16, 10)
+    display = next_run_at(
+        KIND_DAILY,
+        now=now,
+        at=time(16, 0),
+        weekly=True,
+        week_done=False,
+        weekly_attempts=[],
+        is_trading_day=lambda day: day.weekday() < 5,
+    )
+
+    assert display == now
+    scheduler = _scheduler()
+    scheduler._jobs = [Job("members", time(16, 0), _noop, weekly=True)]
+    assert scheduler._weekly_can_retry("members", display) is True
+
+
+def test_next_run_weekly_non_trading_day_points_to_next_trading_slot() -> None:
+    """非交易日 gate 不放行周更任务：next_run 必须是下一个交易日的 at。
+
+    旧实现直接返回「最后一次尝试 + 退避」或 `now`，在周六显示一个永远不会启动的时刻。
+    """
+    saturday = _on(2026, 11, 28, 16, 10)
+    attempt = _on(2026, 11, 28, 16, 0)
+    trading = lambda day: day.weekday() < 5
+
+    display = next_run_at(
+        KIND_DAILY,
+        now=saturday,
+        at=time(16, 0),
+        weekly=True,
+        week_done=False,
+        weekly_attempts=[attempt],
+        is_trading_day=trading,
+    )
+    assert display == datetime(2026, 11, 30, 16, 0, tzinfo=CN_TZ)
+
+
+def test_next_run_weekly_non_trading_day_without_attempts_is_next_slot() -> None:
+    """非交易日 0 次尝试也不能返回 `now`（gate 当天不会启动）。"""
+    saturday = _on(2026, 11, 28, 16, 10)
+    display = next_run_at(
+        KIND_DAILY,
+        now=saturday,
+        at=time(16, 0),
+        weekly=True,
+        week_done=False,
+        weekly_attempts=[],
+        is_trading_day=lambda day: day.weekday() < 5,
+    )
+    assert display == datetime(2026, 11, 30, 16, 0, tzinfo=CN_TZ)
+
+
+def test_next_run_weekly_on_trading_day_still_uses_backoff() -> None:
+    """对照：交易日行为不变（at 已过 + 有尝试 → 退避到点）。"""
+    monday = _on(2026, 11, 30, 16, 10)
+    attempt = _on(2026, 11, 30, 16, 0)
+    display = next_run_at(
+        KIND_DAILY,
+        now=monday,
+        at=time(16, 0),
+        weekly=True,
+        week_done=False,
+        weekly_attempts=[attempt],
+        is_trading_day=lambda day: day.weekday() < 5,
+    )
+    assert display == _on(2026, 11, 30, 16, 30)
 
 
 def test_next_run_and_gate_agree_after_daily_cap():
@@ -1445,3 +1763,148 @@ def test_manual_bypass_cap_false_rejects_when_attempt_history_unreadable():
     assert not scheduler._weekly_failures.get("members")
     assert "members" not in scheduler._week_done
     assert "members" not in scheduler._running
+
+
+# ---------------------------------------------------------------- R4/R5：尝试账本的去重/取时一致性
+
+
+def _merge_case(db_times: list[datetime], memory_times: list[datetime]) -> list[datetime]:
+    """直接测 `_merge_attempt_times`：不构造调度器，输入即账本。"""
+    from app.system.application.scheduler import _merge_attempt_times
+
+    return _merge_attempt_times(db_times, memory_times)
+
+
+def test_merge_attempt_times_counts_identical_timestamp_once() -> None:
+    """守恒用例（HEAD 也绿）：内存与 DB 指向同一个 started_at 时只算一次尝试。
+
+    R4 已让 `tick` / `run_now` 把同一个 `started_at` 同时写进内存账本与 `task_run`，
+    所以生产路径里两边精确相等；这里钉住「同一次尝试不重复计数」这个不变量。
+    """
+    at = _on(2026, 11, 23, 16, 0)
+    assert _merge_case([at], [at]) == [at]
+
+
+def test_merge_attempt_times_keeps_two_real_attempts_under_one_second_apart() -> None:
+    """两次真实尝试相差 500ms 仍是两次：不能再用 ±1s 容忍把它们并成一次。
+
+    这是对「精确匹配/唯一 attempt key」的回归用例——旧实现（±1s 贪心配对）
+    会把 16:00:00 与 16:00:00.5 并成 1 次，退避少算一档、每日上限被多放行一轮。
+    """
+    first = _on(2026, 11, 23, 16, 0)
+    second = first + timedelta(milliseconds=500)
+    assert _merge_case([first], [second]) == [first, second]
+
+
+def test_merge_attempt_times_counts_two_real_attempts_two_seconds_apart() -> None:
+    """两次真实尝试相差 2s 计 2 次（任务要求的显式边界）。"""
+    first = _on(2026, 11, 23, 16, 0)
+    second = first + timedelta(seconds=2)
+    assert _merge_case([first], [second]) == [first, second]
+    assert _merge_case([first, second], [first, second]) == [first, second]
+
+
+def test_tick_records_same_started_at_in_memory_and_task_run():
+    """`tick` 的内存尝试时刻必须与 `_record_start` 落库的 started_at 完全一致。
+
+    两处各自 `now_cn()` 会差几微秒，DB 恢复后与内存账本对不上（同一次尝试计两次）。
+    """
+    recorded: list[datetime] = []
+
+    class _History:
+        async def successful_results_since(self, *, since):
+            return {}
+
+        async def successful_result_variants(self, *, since, task_names):
+            return {}
+
+        async def attempt_times_since(self, *, since, task_names):
+            return {name: [] for name in task_names}
+
+        async def started(self, name, *, trigger, started_at):
+            recorded.append(started_at)
+            return 1
+
+        async def finished(self, *args, **kwargs):
+            return None
+
+    async def _run() -> dict:
+        return {"members": {"fact": {"partial": True}, "gap": None}}
+
+    scheduler = DataScheduler(settings, _Market(), history=_History())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    moment = _on(2026, 11, 23, 16, 0)
+    assert asyncio.run(scheduler.tick(now=moment)) == ["members"]
+    asyncio.run(asyncio.sleep(0))
+
+    assert recorded == [moment]
+    assert scheduler._weekly_failures["members"] == [moment]
+
+
+def test_run_now_records_same_started_at_in_memory_and_task_run():
+    recorded: list[datetime] = []
+
+    class _History:
+        async def successful_result_variants(self, *, since, task_names):
+            return {}
+
+        async def attempt_times_since(self, *, since, task_names):
+            return {name: [] for name in task_names}
+
+        async def started(self, name, *, trigger, started_at):
+            recorded.append(started_at)
+            return 1
+
+        async def finished(self, *args, **kwargs):
+            return None
+
+    async def _run() -> dict:
+        return {"members": {"fact": {"partial": True}, "gap": None}}
+
+    scheduler = DataScheduler(settings, _Market(), history=_History())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(16, 0), _run, weekly=True)]
+
+    asyncio.run(scheduler.run_now("members"))
+
+    assert len(recorded) == 1
+    assert scheduler._weekly_failures["members"] == recorded
+
+
+def test_next_run_weekly_manual_before_at_waits_for_scheduled_slot():
+    """at 之前手动试过一次：退避可能早于 at，但 tick 在 at 前不会放行。
+
+    展示值必须取 `max(退避到点, 今天 at)`，不能显示一个 gate 实际不会启动的时刻。
+    """
+    now = _on(2026, 11, 23, 8, 0)
+    attempt = _on(2026, 11, 23, 7, 50)  # 30m 退避 → 08:20，早于 at 09:00
+
+    display = next_run_at(
+        KIND_DAILY,
+        now=now,
+        at=time(9, 0),
+        weekly=True,
+        week_done=False,
+        weekly_attempts=[attempt],
+        is_trading_day=lambda day: day.weekday() < 5,
+    )
+
+    assert display == _on(2026, 11, 23, 9, 0)
+
+
+def test_next_run_weekly_at_passed_still_uses_backoff_after_manual_attempt():
+    """at 已过时展示退避到点（与 gate 一致），不会被 at 提前。"""
+    now = _on(2026, 11, 23, 16, 10)
+    attempt = _on(2026, 11, 23, 16, 0)
+
+    display = next_run_at(
+        KIND_DAILY,
+        now=now,
+        at=time(9, 0),
+        weekly=True,
+        week_done=False,
+        weekly_attempts=[attempt],
+        is_trading_day=lambda day: day.weekday() < 5,
+    )
+
+    assert display == _on(2026, 11, 23, 16, 30)

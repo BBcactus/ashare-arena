@@ -1,15 +1,16 @@
 """历史数据一键回补：个股日线（`kline_daily`）。
 
 本项目的历史行情**不随仓库分发**，初次部署由部署方自己从东财回补（见 `docs/data-bootstrap.md`）。
-这个脚本就是那个入口：`--years 3` 拉最近三年的日线，`ON CONFLICT DO NOTHING` 只补缺，
-所以**可以随时 Ctrl-C，重跑只补没写进去的部分**。
+这个脚本就是那个入口：`--years 3` 拉最近三年的日线，写入走 `upsert_kline_daily`
+（`ON CONFLICT (code, trade_date) DO UPDATE ... WHERE amount IS NULL`）：只补缺、
+只回填已有行里为 NULL 的成交额，不覆盖已存在的 OHLC/volume，所以**可以随时 Ctrl-C，
+重跑只补没写进去的部分**。
 
 用法（在 `backend/` 下）：
 
     python -m scripts.bootstrap_history --dry-run          # 只算请求量与耗时，不发请求
     python -m scripts.bootstrap_history --years 3          # 全市场，约 1–2 小时
     python -m scripts.bootstrap_history --years 1 --codes 600000,000001
-    python -m scripts.bootstrap_history --years 3 --refresh-current  # 已齐票也重拉补窗口空洞
 
 全市场 5900 只、一只一个请求、默认 0.9s 节流，跑完约 1.5–2 小时；某个代码失败只记 gap，
 不中断整轮。日常增量不靠这个脚本：`main.py` 里 15:10 的 `kline-daily` 定时任务会补当日。
@@ -66,14 +67,6 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "强制逐只回补（默认开）：不看库内 latest，整个 universe 每只都重拉 [beg, end]，"
             "用于修复「每只只有当天一行」的旧伤库；写入按 (code, trade_date) 幂等。"
             "排查/日常增量用 --no-force 保留「只差当天由快照补」的优化"
-        ),
-    )
-    parser.add_argument(
-        "--refresh-current",
-        action="store_true",
-        help=(
-            "连「最新日线已到 end」的票也逐只重拉一遍（默认关）。只补 [beg, end] 窗口内"
-            "的空洞：写入仍是 ON CONFLICT DO NOTHING，不会覆盖已存在的脏值"
         ),
     )
     args = parser.parse_args(argv)
@@ -140,7 +133,6 @@ async def _run(args: argparse.Namespace) -> int:
             codes=codes,
             throttle=args.throttle,
             force=args.force,
-            refresh_current=args.refresh_current,
         )
     finally:
         await container.stop()
