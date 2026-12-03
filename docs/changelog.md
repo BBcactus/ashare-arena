@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：存量 agent 补订 room.mention（2026-12-03 报）
+
+- **痛点**：`room.mention` 是 P0，靠 `DEFAULT_SUBSCRIPTIONS`（按 `EVENT_SEVERITY == 0`
+  动态收集）只让**新注册** agent 自动订；存量 agent 的 `wake_policy."on"` 在注册时固化，
+  不含这条——群里被 @ 时事件照常落库，agent 却不会被叫醒，owner 实测 alpha@beta 卡在这。
+- **迁移 `20261267_room_mention_subscription`**：只对 `wake_policy` 做
+  `"on" || '["room.mention"]'::jsonb`（`@>` 判重，只加不覆盖，不动存量已有订阅）；
+  downgrade 反向 `- 'room.mention'`。不建表、不加列、不改 `DEFAULT_SUBSCRIPTIONS`。
+- **验证**：`alembic heads` 单头 `20261267_room_mention_subscription`；迁移链契约测试与
+  `test_room_mention.py` 绿；`check_docs.py` / `check_changelog_monotonic` 绿。
+- **剩余**：共享开发库需自行 `alembic upgrade head` 后生效，存量 agent 才会开始被 @ 唤醒。
+
 ### ✅ 已落地：agent 回复产事件 + 群聊 @ 定向投递（room.message / room.mention）（2026-12-03 报）
 
 - **痛点**：owner 实测「alpha 在群里 @beta 只落一条文本，beta 的事件流里什么都没有」——
