@@ -49,7 +49,7 @@ class _Repo:
         self.flows[board_code] = len(points)
         return len(points)
 
-    async def replace_sector_members(self, board_code, board_name, codes, *, ingested_at):
+    async def replace_sector_members(self, board_code, board_name, codes, *, ingested_at, source=None):
         self.members[board_code] = list(codes)
         return len(codes)
 

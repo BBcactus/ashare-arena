@@ -941,6 +941,11 @@ export interface SectorProfileFact {
     zt_count?: number | null;
   };
   history: SectorProfilePoint[];
+  /** 独立的同日成分成交额聚合口径，不与官方历史拼接。 */
+  local_history?: (SectorProfilePoint & {
+    source: string; member_count: number; priced_count: number; universe_complete: boolean;
+  })[];
+  history_source?: "sector_daily" | "local_members_daily";
   share_window: { avg?: number | null; last?: number | null };
   flow: SectorProfilePoint[];
   members: SectorProfileMember[];

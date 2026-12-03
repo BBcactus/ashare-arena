@@ -15,7 +15,12 @@ item 142 的现场：`/market/dragon-tiger` 的用例返回 `rows`，路由却�
 """
 from __future__ import annotations
 
+from datetime import date
+
 import pytest
+from sqlalchemy import text
+
+from app.shared.infra.db import get_engine
 
 module_loop = pytest.mark.asyncio(loop_scope="session")
 #: 依赖真库行情数据；CI 空库时由 tests/conftest.py 统一 skip。
@@ -129,30 +134,33 @@ async def test_news_envelope_matches_news(api_client) -> None:
 # ---------------------------------------------------------------- item 146 补齐
 
 
+async def _expected_sector_codes(kind: str, trade_date: str) -> set[str]:
+    # 独立从目录和同日快照取全集，不能用接口自己报的 total 作为期待值。
+    async with get_engine().connect() as conn:
+        rows = await conn.execute(text("""
+            SELECT board_code FROM sector_meta WHERE kind=:kind
+            UNION
+            SELECT board_code FROM sector_daily WHERE kind=:kind AND trade_date=:day
+        """), {"kind": kind, "day": date.fromisoformat(str(trade_date))})
+        return set(rows.scalars())
+
+
 @module_loop
 @env_data
-async def test_sector_board_total_covers_all_996_boards(api_client) -> None:
-    """板块榜：行业 496 + 概念 500 = 996（2026-11-23 实测），旧 limit=600 只回 600。
-
-    单 kind 都没到 600，所以「996」是两 kind 合计；这里分别断言两个 kind 的 total，
-    并证明第二页拿得到剩下的板块，而不是被用例切掉。
-    """
-    industry = _fact(await api_client.get("/api/v1/market/sector-board"))
-    concept = _fact(
-        await api_client.get("/api/v1/market/sector-board", params={"kind": "concept"})
-    )
-    assert industry["pagination"]["total"] == 496
-    assert concept["pagination"]["total"] == 500
-    assert industry["pagination"]["total"] + concept["pagination"]["total"] == 996
-
-    third = _fact(
-        await api_client.get(
-            "/api/v1/market/sector-board",
-            params={"kind": "concept", "page": 3, "page_size": 200},
-        )
-    )
-    assert third["items"] and len(third["items"]) == 100
-    _assert_envelope(third, alias="boards", page=3, page_size=200, total=500)
+async def test_sector_board_total_covers_catalog_beyond_old_500_cap(api_client) -> None:
+    """板块数量随目录变化；逐页结果须等于数据库全集，不能把历史 500 截断写死为契约。"""
+    for kind in ("industry", "concept"):
+        first = _fact(await api_client.get("/api/v1/market/sector-board", params={"kind": kind, "page_size": 200}))
+        expected = await _expected_sector_codes(kind, first["trade_date"])
+        assert len(expected) > 200, "需要跨页数据验证截断契约"
+        _assert_envelope(first, alias="boards", page=1, page_size=200, total=len(expected))
+        actual = [row["board_code"] for row in first["items"]]
+        for page in range(2, first["pagination"]["total_pages"] + 1):
+            payload = _fact(await api_client.get("/api/v1/market/sector-board", params={"kind": kind, "page": page, "page_size": 200}))
+            _assert_envelope(payload, alias="boards", page=page, page_size=200, total=len(expected))
+            actual.extend(row["board_code"] for row in payload["items"])
+        assert len(actual) == len(set(actual)) == len(expected)
+        assert set(actual) == expected
 
 
 @module_loop
@@ -166,7 +174,7 @@ async def test_sector_board_clamps_out_of_range_page(api_client) -> None:
     )
     assert fact["pagination"]["page"] == fact["pagination"]["total_pages"]
     assert len(fact["items"]) > 0
-    assert fact["count"] == fact["pagination"]["total"] == 496
+    assert fact["count"] == fact["pagination"]["total"] == len(await _expected_sector_codes("industry", fact["trade_date"]))
 
 
 @module_loop

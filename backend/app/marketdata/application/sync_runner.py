@@ -364,6 +364,17 @@ async def run_sync(
                         ),
                     )
                 )
+        if {"members", "kline"} & set(what):
+            from app.marketdata.application.sector_history import RebuildLocalSectorHistory
+
+            # 收盘后补当天；盘中仅重算已收盘日期，避免把半截日线当成日终水位。
+            local = await RebuildLocalSectorHistory(repo).recent(now=moment)
+            results["sector-local-history"] = ToolResult(
+                fact=local,
+                gap="；".join(local["gaps"]) or None,
+                evidence="sector_member_snapshot + kline_daily（同日成分聚合）",
+                as_of=moment,
+            ).to_dict()
         await _record_gaps(container, tasks, trade_date or moment.date(), moment)
         for name, result in tasks:
             results[name] = result.to_dict()

@@ -2,9 +2,13 @@
 @tailwind components;
 @tailwind utilities;
 
-/* 全站表头保持居中，数值单元格仍可按阅读习惯右对齐。 */
+/* 全站表头居中、数据统一右对齐，覆盖页面遗留的左/中对齐。 */
 thead th {
   text-align: center !important;
+}
+td,
+td :where(.text-left, .text-center) {
+  text-align: right !important;
 }
 
 @layer base {

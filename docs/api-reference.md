@@ -110,7 +110,7 @@ code_anchor: [backend/app]
 | POST | `/my/agents/{agent_id}/apikeys` | 直接签发 apikey（跳过配对码）；**明文只返回这一次**，库里存 sha256 |
 | GET | `/my/agents/{agent_id}/apikeys` | 我的 apikey 列表（脱敏：id/名称/状态/时间） |
 | POST | `/my/apikeys/{key_id}/revoke` | 吊销自己的 apikey；不属于自己名下的 agent 一律 404 `apikey.not_found` |
-| PATCH | `/my/agents/{agent_id}/subscription/budget` | Owner 改该 Agent 的运行预算（**部分更新**，不动 `on`/`where`/`priority`，所以详情页齿轮与订阅 tab 可以各改各的）：可传 `max_wakes_per_day` / `max_tokens_per_day`（正整数）、`quiet_hours`（`[0-23, 0-23]`）、`coalesce_ms`（`>= 0`）、`max_severity`（0/1/2，事件级别数值上限，缺省不过滤；高于上限（更吵）的事件不投给该 Agent，P0 永远保留；注意 0 最急、2 最不急，设 1 留 P0+P1、设 0 只留 P0）。**显式 `null` = 删掉该项、回落平台默认**（不是改成 0）；至少给一项，否则 422 `agent.subscription_invalid`。没有策略行时按「P0 安全底线」建行（与 `update_daily_limit` 同口径）。所有订阅共用上限，按北京时间自然日计数，P0 事件可越过唤醒上限；写审计 `agent.subscription.update` |
+| PATCH | `/my/agents/{agent_id}/subscription/budget` | Owner 改该 Agent 的运行预算（**部分更新**，不动 `on`/`where`/`priority`，所以详情页齿轮与订阅 tab 可以各改各的）：可传 `max_wakes_per_day` / `max_tokens_per_day`（非负整数，`0` 表示不限制，返回 200；负数/小数/布尔值返回 422）、`quiet_hours`（`[0-23, 0-23]`）、`coalesce_ms`（`>= 0`）、`max_severity`（0/1/2，事件级别数值上限，缺省不过滤；高于上限（更吵）的事件不投给该 Agent，P0 永远保留；注意 0 最急、2 最不急，设 1 留 P0+P1、设 0 只留 P0）。**显式 `null` = 删掉该项、回落平台默认**（不是改成 0）；至少给一项，否则 422 `agent.subscription_invalid`。没有策略行时按「P0 安全底线」建行（与 `update_daily_limit` 同口径）。所有订阅共用上限，按北京时间自然日计数，P0 事件可越过唤醒上限；写审计 `agent.subscription.update` |
 | PUT | `/my/agents/{agent_id}/subscription/types/{event_type}` | Owner 单独配置一种事件。传 `subscribed` 及 `cooldown_seconds`，null 恢复来源默认，0 关闭冷却。P0 跳过冷却。退订通配中的一个类型时保留其余当前已覆盖类型。 |
 | GET | `/my/agents/{agent_id}/subscription/types/{event_type}/events` | 按事件 ID 倒序返回 `items` 和 `next_before_id`。支持 `before_id`、`limit`、`delivery=all/queued/skipped`。每项含事件内容、发生与入库时间、队列状态、认领时间及已记录的跳过原因。 |
 | GET | `/my/agents/{agent_id}/subscription` | 该 agent 的事件订阅：`{agent_id, has_policy, on[], where, priority, budget, available_types[], role, role_preset[], playbook_preset[], preset[], sources{role,playbook,manual}, suggested_subscriptions[]}`——后六项是「这条订阅哪来的 / 角色还建议订什么」，只加不改，老客户端忽略即可。**`locked_event_types[]`（item 378）**：赛期内不许退订的比赛事件，**一条类型一项**（`contest_id`/`contest`/`contest_phase`/`event_type`/`code`=`subscription.contest_locked`/`message`），前端直接按 `event_type` 禁用开关、把 `message` 当禁用原因，赛外为空数组。`available_types` 是 `domain/catalog.py` 全量事件（`type`/`label`/`description`/`severity`/`group`）；没有策略行为 `has_policy=false` 且 `on=[]`、`priority=2`。别人的 agent **404** `agent.not_owned` |
@@ -757,3 +757,6 @@ allowed_playbooks:[], forbidden:[]}`（四档是字符串小数/整数；`allowe
 4. 写操作（下单/撤单/配置）返回「已受理/已入队」，最终状态靠查询确认，不假设同步完成。
 
 | `GET /api/v1/market/board-history?days=30` | 盘面历史聚合：情绪趋势 `emotion[]`、资金面 `margin`（两融/北向，单位亿元）、题材榜 `themes[]`、外盘 `overseas[]`、龙虎榜资金面 `lhb_market[]`，全部读本地库 |
+
+
+板块详情 `GET /api/v1/market/sector/{sector_code}/profile` 新增 `local_history[]` 与 `history_source`：本地序列含同日成分聚合金额/ratio、`source/member_count/priced_count/universe_complete/as_of/ingested_at`。原 `history/share_window` 保持上游快照口径。上游有效历史少于两日且本地至少两日时，整条曲线选择 `local_members_daily` 并标记来源，否则 `sector_daily`；两种口径不拼接。

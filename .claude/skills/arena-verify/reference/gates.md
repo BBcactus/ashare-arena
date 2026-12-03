@@ -21,7 +21,7 @@
 ```bash
 pip install -e ".[dev]"
 ruff check app tests            # 先跑 lint，失败最快
-python -m scripts.check_listener_version_bump --base origin/develop  # 改了 listener 包必须 bump（纯注释放过）
+python -m scripts.check_listener_version_bump --base origin/develop  # 改了 listener 包必须 bump（含注释与资源）
 alembic upgrade head
 heads=$(alembic heads | wc -l); test "$heads" -eq 1   # 单头断言
 python -m scripts.alembic_roundtrip_smoke            # 迁移降级冒烟（全链往返）

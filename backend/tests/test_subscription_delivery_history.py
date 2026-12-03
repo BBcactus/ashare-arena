@@ -63,7 +63,14 @@ async def test_owner_delivery_history_and_cadence(api_client, monkeypatch):
             }
             reread = await api_client.get(f"/api/v1/my/agents/{agent}/subscription")
             assert reread.json()["data"]["budget"] == limited.json()["data"]["budget"]
-            assert (await api_client.patch(budget_url, json={"max_wakes_per_day": 0})).status_code == 422
+            unlimited = await api_client.patch(budget_url, json={"max_wakes_per_day": 0, "max_tokens_per_day": 0})
+            assert unlimited.status_code == 200, unlimited.text
+            assert unlimited.json()["data"]["budget"]["max_wakes_per_day"] == 0
+            assert unlimited.json()["data"]["budget"]["max_tokens_per_day"] == 0
+            for invalid in (-1, 1.5, True):
+                assert (await api_client.patch(budget_url, json={"max_wakes_per_day": invalid})).status_code == 422
+            # 后面的派送回执仍验证有限预算，恢复为两次。
+            assert (await api_client.patch(budget_url, json={"max_wakes_per_day": 2})).status_code == 200
             publisher = PublishEvent(SqlEventStore(session))
 
             def news(key):

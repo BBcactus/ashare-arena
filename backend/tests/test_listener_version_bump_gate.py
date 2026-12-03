@@ -3,7 +3,7 @@
 覆盖门禁承诺的四件事：
 1. 改了 listener 的 .py 但没 bump `__version__` → 非 0 退出；
 2. bump 了就通过；
-3. 只改注释/docstring 不触发（避免误报）；
+3. 注释/docstring、非 Python 资源变化同样触发；
 4. `--staged` 按暂存区判断——工作区 bump 了但没 `git add`，pre-commit 仍要红。
 """
 
@@ -106,24 +106,23 @@ def test_code_change_with_bump_is_green(tmp_path: Path) -> None:
     assert "1.2.1 → 1.2.2" in result.stdout
 
 
-def test_comment_only_change_does_not_require_bump(tmp_path: Path) -> None:
+def test_comment_only_package_change_requires_bump(tmp_path: Path) -> None:
     root, base = _repo(tmp_path)
     _write(root, PROMPT, PROMPT_SRC.replace("# 这是一句注释", "# 这是一句新注释\n# 又一行"))
 
     result = _run(root, base)
 
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "仅注释/docstring 1" in result.stdout
+    assert result.returncode == 1, result.stdout + result.stderr
 
 
-def test_docstring_only_change_does_not_require_bump(tmp_path: Path) -> None:
+def test_docstring_only_package_change_requires_bump(tmp_path: Path) -> None:
     root, base = _repo(tmp_path)
     _write(root, PROMPT, PROMPT_SRC.replace('"""prompt 正文。"""', '"""prompt 正文（新说明）。"""'))
 
     result = _run(root, base)
 
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "仅注释/docstring 1" in result.stdout
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "仅注释/docstring 1" in result.stderr
 
 
 def test_new_listener_file_requires_bump(tmp_path: Path) -> None:
@@ -216,3 +215,24 @@ def test_comment_only_fingerprint_ignores_formatting_but_not_prompt_text() -> No
 
     prompt_changed = PROMPT_SRC.replace("你是交易助手", "你是打板助手")
     assert not is_comment_only_change(PROMPT_SRC, prompt_changed)
+
+
+def test_non_python_resource_requires_bump(tmp_path: Path) -> None:
+    root, base = _repo(tmp_path)
+    resource = "backend/app/agent/listener/defaults.json"
+    _write(root, resource, '{"enabled": true}')
+    _git(root, "add", resource)
+    assert _run(root, base).returncode == 1
+    _bump(root)
+    assert _run(root, base).returncode == 0
+
+
+def test_deleted_resource_requires_bump(tmp_path: Path) -> None:
+    root, _ = _repo(tmp_path)
+    resource = "backend/app/agent/listener/config.txt"
+    _write(root, resource, "default")
+    _git(root, "add", resource)
+    _git(root, "commit", "-q", "-m", "resource")
+    base = _git(root, "rev-parse", "HEAD").stdout.strip()
+    (root / resource).unlink()
+    assert _run(root, base).returncode == 1

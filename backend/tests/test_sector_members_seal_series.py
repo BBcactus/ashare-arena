@@ -200,7 +200,7 @@ def test_seal_series_empty_is_gap_not_zero():
     result = asyncio.run(GetSealSeries(scope).execute("002199"))
     assert result.fact is None
     assert "seal_series.empty" in result.gap
-    assert any("10:00/11:00/14:30/15:00" in note for note in result.extra["notes"])
+    assert any("10:00/11:00/13:30/14:30/15:00" in note for note in result.extra["notes"])
 
 
 def test_seal_series_returns_slots():

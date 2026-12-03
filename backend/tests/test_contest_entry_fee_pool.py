@@ -256,7 +256,13 @@ async def _drop(contest_ids: list[int], seeded: Seeded | None) -> None:
             )
         if seeded is not None:
             if account_ids:
+                # 锁定本测试账户，防止并发日结在清理子表后重新插入 oms_roll。
+                await session.execute(
+                    text("SELECT id FROM capital_account WHERE id = ANY(:ids) FOR UPDATE"),
+                    {"ids": list(account_ids)},
+                )
                 for table in (
+                    "oms_roll",
                     "account_equity_daily",
                     "oms_ledger",
                     "oms_position",

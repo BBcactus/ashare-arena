@@ -91,7 +91,15 @@ def _run(monkeypatch: pytest.MonkeyPatch, container: _FakeContainer) -> dict[str
     captured: dict[str, Any] = {}
     for cls_name, task in _SYNC_CLASSES.items():
         monkeypatch.setattr(sync_runner, cls_name, _spy(task, captured))
-    monkeypatch.setattr(sync_runner, "SqlSyncRepository", lambda session: object())
+    class LocalRepo:
+        async def rebuild_sector_daily_local(self, start, end, *, ingested_at, apply=True):
+            captured["local_range"] = (start, end)
+            return {"rows": 0, "gaps": []}
+
+        async def commit(self):
+            pass
+
+    monkeypatch.setattr(sync_runner, "SqlSyncRepository", lambda session: LocalRepo())
 
     @asynccontextmanager
     async def scope():
@@ -119,6 +127,7 @@ def test_routed_batch_tasks_use_container_source_ports(
 
     for task in ("pools", "sprint", "sector", "sector-flow", "members", "seal"):
         assert captured[task] is container.source_snapshot_port, task
+    assert "local_range" in captured
     assert captured["minute"] is container.source_minute_port
     assert captured["overseas"] is container.source_overseas_port
 
@@ -383,7 +392,15 @@ def test_no_backup_task_failure_records_gap(
             return missing("eastmoney down")
 
     monkeypatch.setattr(sync_runner, "SyncLhb", _FailingLhb)
-    monkeypatch.setattr(sync_runner, "SqlSyncRepository", lambda session: object())
+    class LocalRepo:
+        async def rebuild_sector_daily_local(self, start, end, *, ingested_at, apply=True):
+            captured["local_range"] = (start, end)
+            return {"rows": 0, "gaps": []}
+
+        async def commit(self):
+            pass
+
+    monkeypatch.setattr(sync_runner, "SqlSyncRepository", lambda session: LocalRepo())
 
     @asynccontextmanager
     async def scope():

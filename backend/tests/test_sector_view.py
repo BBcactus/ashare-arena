@@ -18,6 +18,7 @@ from app.shared.kernel.errors import InvalidArgument, NotFound
 
 class FakeRepo:
     def __init__(self) -> None:
+        self.local_history = []
         self.boards = [
             {
                 "board_code": "BK1036",
@@ -77,6 +78,9 @@ class FakeRepo:
             "share_window": {"avg": 0.051, "last": 0.0546},
             "flow": [{"trade_date": "2026-11-20", "main_net": Decimal(1500000000)}],
         }
+
+    async def sector_local_history_rows(self, board_code: str, *, days: int = 60) -> list[dict]:
+        return self.local_history
 
     async def sector_member_rows(self, board_code: str, *, limit: int = 5000) -> list[dict]:
         return [
@@ -163,3 +167,28 @@ async def test_profile_and_not_found() -> None:
 
     with pytest.raises(NotFound):
         await usecase.execute("BK9999")
+
+
+async def test_profile_local_history_fallback_never_splices_official_series():
+    repo = FakeRepo()
+    repo.local_history = [
+        {"trade_date": "2026-11-19", "share": Decimal("0.03"), "source": "local_members_daily"},
+        {"trade_date": "2026-11-20", "share": Decimal("0.04"), "source": "local_members_daily"},
+    ]
+    result = await GetSectorProfile(scope_factory(repo)).execute("BK1036")
+    assert result.fact["history_source"] == "local_members_daily"
+    assert len(result.fact["history"]) == 1
+    assert result.fact["history"][0]["share"] == 0.0546
+    assert result.fact["local_history"] == repo.local_history
+
+
+async def test_profile_keeps_official_history_when_it_has_multiple_days():
+    class Repo(FakeRepo):
+        async def sector_profile_rows(self, board_code, *, days=60):
+            payload = await super().sector_profile_rows(board_code, days=days)
+            payload["history"].insert(0, {"trade_date": "2026-11-19", "share": 0.05})
+            return payload
+    repo = Repo()
+    repo.local_history = [{"trade_date": "2026-11-19", "share": 0.03}, {"trade_date": "2026-11-20", "share": 0.04}]
+    result = await GetSectorProfile(scope_factory(repo)).execute("BK1036")
+    assert result.fact["history_source"] == "sector_daily"

@@ -16,7 +16,7 @@
 
 - [ ] CI 全绿（backend：ruff / listener 版本 / alembic 单头 / roundtrip / pytest / check_docs / check_holidays；frontend：tsc / lint / build）
 - [ ] 至少一个 approve
-- [ ] 改了 `backend/app/agent/listener/**/*.py` 已 bump `listener/__init__.py` 的 `__version__`（纯注释/docstring 不需要）
+- [ ] 改了 `backend/app/agent/listener/**` 已 bump `listener/__init__.py` 的 `__version__`（含注释/docstring 与资源变化）
 - [ ] `docs/changelog.md` 只增不减（`python -m scripts.check_changelog_monotonic`）
 - [ ] 改了契约文档（事件 / MCP / 数据模型 / REST）已同步
 

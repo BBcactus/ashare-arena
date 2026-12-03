@@ -149,9 +149,19 @@ class GetSectorProfile:
             if payload is None:
                 raise NotFound(f"板块 {code} 没有本地数据")
             members = await repo.sector_member_rows(code)
+            local_history = await repo.sector_local_history_rows(code, days=days)
         board = payload["board"]
         member_quotes = build_member_quote_rows(members)
         notes = [] if members else ["本地库没有该板块成分股"]
+        history_source = "sector_daily"
+        if (
+            sum(row.get("share") is not None for row in payload["history"]) < 2
+            and sum(row.get("share") is not None for row in local_history) >= 2
+        ):
+            history_source = "local_members_daily"
+            notes.append("历史图取同日成分聚合口径；与上方官方快照独立，不是官方板块指数")
+        if not local_history:
+            notes.append("尚无历史成分快照补算结果；不会用当前成分倒填过去")
         if board.get("snapshot_missing"):
             notes.append("板块目录已收录，尚无每日行情快照")
         if board.get("flow_missing"):
@@ -176,6 +186,8 @@ class GetSectorProfile:
             {
                 "board": board,
                 "history": payload["history"],
+                "local_history": local_history,
+                "history_source": history_source,
                 "share_window": payload["share_window"],
                 "flow": payload["flow"],
                 "members": member_quotes["members"],
@@ -187,7 +199,7 @@ class GetSectorProfile:
                 "notes": notes,
             },
             as_of=combine_cn(board_day, time(15, 0)) if board_day else now_cn(),
-            evidence="sector_daily / sector_flow_daily / sector_member（本地库）",
+            evidence="sector_daily / sector_flow_daily / sector_member / sector_daily_local（本地库，来源独立）",
         )
         return profile
 

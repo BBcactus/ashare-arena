@@ -2,7 +2,7 @@
 title: 测试规范
 aliases: [Testing, 测试]
 status: stable
-updated: 2026-12-02
+updated: 2026-12-03
 tags: [doc/reference, domain/shared, domain/testing]
 code_anchor: [backend/tests]
 ---
@@ -251,16 +251,12 @@ cd backend && python -m scripts.check_listener_version_bump --staged        # pr
 cd backend && python -m scripts.check_listener_version_bump --base HEAD~3   # 指定基线
 ```
 
-- **判据**：基线 merge-base 到本次改动之间，`backend/app/agent/listener/**/*.py` 有实质改动
-  （新增/删除/代码或字符串变化）时，`__version__` 必须严格变高；否则非 0 退出（真实退出码，
-  不靠管道 `$?`）。
-- **不误报**：用 `ast.parse` + 去掉 module/class/function 首条 docstring 后比较 AST，注释、
-  空白格式、docstring 变化不触发；prompt 正文在字符串字面量里，改了照样触发。
+- **判据**：基线 merge-base 到本次改动之间，`backend/app/agent/listener/**` 内任意文件变化都要求 `__version__` 严格变高（忽略 Python 缓存）。含注释/docstring、资源、删除文件；AST 只用于说明差异，不作为豁免。
 - **接入点**：`ci.yml` backend job（PR 用 `origin/<base_ref>`，push 用 `github.event.before`；
   checkout `fetch-depth: 0`）、`.claude/skills/arena-verify/scripts/verify.sh`、
   `.claude/skills/arena-git/scripts/pre-commit.sh`（`--staged`）。
 - **自测**：`backend/tests/test_listener_version_bump_gate.py` 用临时 git 仓跑真实进程，覆盖
-  「改代码不 bump 红 / bump 绿 / 纯注释绿 / 新增与删除文件红 / 版本回退红 / 暂存区未 add 版本号红」。
+  「改代码不 bump 红 / bump 绿 / 注释和资源未 bump 红 / 新增与删除文件红 / 版本回退红 / 暂存区未 add 版本号红」。
 
 ## 七、防跑偏铁律
 

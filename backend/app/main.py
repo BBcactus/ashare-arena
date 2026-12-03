@@ -86,6 +86,7 @@ from app.marketdata.application.collect_snapshot import CollectQuoteSnapshot
 from app.marketdata.application.market_feed import publish_market_slot
 from app.marketdata.application.purge_market_intraday import PurgeMarketIntraday
 from app.marketdata.application.purge_sector_flow_ticks import PurgeSectorFlowTicks
+from app.marketdata.application.sector_history import RebuildLocalSectorHistory
 from app.marketdata.application.source_health import ProbeSourceHealth
 from app.marketdata.application.sync_daily_tables import SyncMarketIntraday
 from app.marketdata.domain.snapshot import (
@@ -127,6 +128,7 @@ from app.shared.events.domain.market_feed import session_window, slot_due
 from app.shared.events.domain.timeouts import TaskKind, TimeoutPolicy
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
+from app.shared.infra.logging import install_cooldown_summary
 from app.shared.kernel.envelope import api_error
 from app.shared.kernel.errors import DomainError
 from app.shared.kernel.time import is_continuous_trading, now_cn
@@ -200,6 +202,7 @@ async def lifespan(app: FastAPI):
         level=settings.log_level.upper(),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    install_cooldown_summary()
     # Windows Proactor 在远端 reset keep-alive 连接时会把 ConnectionResetError
     # 打到事件循环默认 handler，刷一屏 ERROR 栈；只降级这一类，其余异常原样交回。
     install_loop_exception_handler(asyncio.get_running_loop())
@@ -705,13 +708,19 @@ async def lifespan(app: FastAPI):
     # 任务正常结束（result.stopped="budget"），下一轮按「库里最新日期 < 目标日」接着补。
     async def _collect_daily_kline() -> dict:
         day = now_cn().date()
-        return (
+        result = (
             await marketdata.collect_daily_kline.execute(
                 beg=day - timedelta(days=10),
                 end=day,
                 budget_seconds=KLINE_TASK_BUDGET_SECONDS,
             )
         ).to_payload()
+        # 日线可能晚于 16:00 的成分任务补齐；定时采集也重算，不能只挂在 CLI 上。
+        async with session_scope() as session:
+            result["sector_local_history"] = await RebuildLocalSectorHistory(
+                SqlSyncRepository(session)
+            ).recent()
+        return result
 
     scheduler.add_daily_job("kline-daily", time(15, 10), _collect_daily_kline)
 

@@ -29,7 +29,7 @@ function pnlPct(position: PositionItem): number | null {
 }
 
 function Pair({ top, bottom, className, title }: { top: ReactNode; bottom: ReactNode; className?: string; title?: string }) {
-  return <div className={cn("space-y-1 py-1 text-center leading-4", className)} title={title}>
+  return <div className={cn("space-y-1 py-1 text-right leading-4", className)} title={title}>
     <div className="font-medium">{top}</div>
     <div className="text-[11px]">{bottom}</div>
   </div>;
@@ -86,6 +86,6 @@ export function PositionsTable({ positions, onSell }: PositionsTableProps) {
     { key: "openedAt", label: "买入时间", width: 145, value: (row) => row.opened_at,
       render: (row) => <span className="text-xs text-muted-foreground" title="本轮持仓首次买入时间">{row.opened_at ? formatTradeTime(row.opened_at) : "—"}</span> },
   ];
-  return <DataTable rows={positions} columns={columns.map((column) => ({...column, className: "text-center tabular-nums"}))}
+  return <DataTable rows={positions} columns={columns.map((column) => ({...column, className: "text-right tabular-nums"}))}
     storageKey="ashare.portfolio.positions.v2" rowKey={(row) => row.code} />;
 }

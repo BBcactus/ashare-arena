@@ -453,6 +453,10 @@ class TemplateAdapter:
         """整体替换板块成分。返回写入行数；先删后插，保留最新成分。"""
         raise _todo("replace_sector_members")
 
+    async def rebuild_sector_daily_local(self, start: date, end: date, *, ingested_at: datetime, apply: bool = True) -> dict:
+        """用同日成分快照补算独立水位；不覆盖官方 sector_daily。"""
+        raise _todo("rebuild_sector_daily_local")
+
     async def list_sector_codes(self, kind: str | None = None) -> list[str]:
         """列出已入库的板块代码；`kind` 为空表示全部。无数据返回 `[]`。"""
         raise _todo("list_sector_codes")

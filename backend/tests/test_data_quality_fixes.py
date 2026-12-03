@@ -148,6 +148,9 @@ class _BoardRepo:
     async def sector_profile_rows(self, board_code: str, *, days: int = 60) -> dict | None:
         return self.profile
 
+    async def sector_local_history_rows(self, board_code: str, *, days: int = 60) -> list[dict]:
+        return []
+
     async def sector_member_rows(self, board_code: str, *, limit: int = 5000) -> list[dict]:
         return []
 

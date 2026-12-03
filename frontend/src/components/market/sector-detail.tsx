@@ -23,6 +23,11 @@ export function SectorDetail({
 }) {
   const board = fact.board;
   const flows = fact.flow.slice(-20);
+  const local = fact.history_source === "local_members_daily";
+  const history = local ? fact.local_history ?? [] : fact.history;
+  const shares = history.map((point) => toNumber(point.share)).filter((value): value is number => value != null);
+  const average = local ? (shares.length ? shares.reduce((a, b) => a + b, 0) / shares.length : null) : fact.share_window.avg ?? null;
+  const lastShare = local ? history[history.length - 1]?.share : fact.share_window.last;
   const metrics: Array<{ label: string; value: string; tone?: string }> = [
     { label: "成交额", value: formatAmount(board.amount) },
     { label: "占比", value: formatRatioPct(board.share, 2, false) },
@@ -57,10 +62,10 @@ export function SectorDetail({
 
         <div className="rounded-md border p-2">
           <div className="mb-1 flex items-center justify-between text-[10px] text-muted-foreground">
-            <span>近 {fact.history.length} 日成交额占比</span>
-            <span>最新 {formatRatioPct(fact.share_window.last, 2, false)}</span>
+            <span>近 {history.length} 日成交额占比 · {local ? "同日成分聚合" : "上游快照"}</span>
+            <span>最新 {formatRatioPct(lastShare, 2, false)}</span>
           </div>
-          <SectorShareChart history={fact.history} average={fact.share_window.avg ?? null} />
+          <SectorShareChart history={history} average={average} />
         </div>
 
         {flows.length > 0 ? (

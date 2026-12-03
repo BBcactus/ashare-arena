@@ -1664,6 +1664,8 @@ class EastmoneyAdapter:
                 resp.raise_for_status()
                 payload = resp.json()
                 await self._save_raw(endpoint, params, payload, resp.status_code)
+                if isinstance(payload, dict) and payload.get("rc") not in (None, 0) and payload.get("data") is None:
+                    raise DataUnavailable(f"东财业务响应拒绝 endpoint={endpoint} rc={payload['rc']}", code="source_rejected")
                 return payload
             except UpstreamBlocked as exc:
                 # 上游闸门主动拦截（熔断冷却 / 限速等待超时）：一个字节都没发，

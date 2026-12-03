@@ -305,16 +305,23 @@ class ListIndexes:
         item["price"] = price
         item["close"] = price
         item["prev_close"] = prev_close
-        if quote.high is not None:
-            item["high"] = _float(quote.high)
-        if quote.low is not None:
-            item["low"] = _float(quote.low)
+        same_day = _parse_date(item.get("trade_date")) == index_catalog.session_trade_date(
+            defn, quote.as_of
+        )
+        for field in ("open", "high", "low"):
+            value = getattr(quote, field)
+            item[field] = (
+                _float(value) if value is not None else item.get(field) if same_day else None
+            )
         # 开盘价必须跟实时报价一起换：库里那根日线是**上一交易日**的，只叠 price/high/low
         # 而漏了 open，就会出现「open 是上周五、high/low 是今天」的越界
         # （2026-11-30 现场：sh open=3482.38 < 今日 low=3592.51，物理不可能）。
-        # quote.open 为 None（上游缺口/校验越界）时置 None —— 宁可缺口，也不拿上一交易日的
-        # open 冒充今日开盘价。
-        item["open"] = _float(quote.open)
+        # quote.open 缺失时仅保留同日 index_kline.open；不得拿上一交易日的 open 冒充。
+        if item["open"] is not None and (
+            (item["low"] is not None and item["open"] < item["low"])
+            or (item["high"] is not None and item["open"] > item["high"])
+        ):
+            item["open"] = None
         item["change"] = _round(price - prev_close) if prev_close is not None else None
         item["change_pct"] = change_pct if change_pct is not None else _pct(price, prev_close)
         item["as_of"] = _iso(quote.as_of)

@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-12-02
+updated: 2026-12-03
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -1199,8 +1199,8 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
   用户侧永远不会被提示升级，`token_used` 就一直 0。现在 `token_usage` / `codex_json` 两项能力
   在 `CAPABILITIES` 里，版本提到 0.5.0，老包会被判 `outdated` 并提示「缺 2 项能力」。
 - **bump 门禁**：`backend/scripts/check_listener_version_bump.py` 比较基线 merge-base 到本次改动的
-  `listener/**/*.py`；有实质改动（AST 比较，忽略注释与 docstring）而 `__version__` 没变高就非 0
-  退出。CI、`verify.sh`、pre-commit 都接了这条，只改注释/docstring 不会误报。
+  `listener/**`；包内任意文件变化而 `__version__` 没变高就非 0
+  退出。CI、`verify.sh`、pre-commit 都接了这条，注释/docstring 与资源变化同样要求提升版本。
 - 心跳（30s）带 `version` + `capabilities`，服务端落到 `bridge_channel.listener_version/capabilities`，
   于是「我的 agent」页面能直接显示：
   - `listener v0.5.0`（在跑）/「未安装 listener」（从没连上）/「可更新 v0.4.0 → v0.5.0」/「缺 2 项能力」；
@@ -1659,3 +1659,8 @@ ACP 的 JSON-RPC 走管道，CLI 的 prompt 也走管道，语义不变
      证明检测本身有效；
   4. `installer uninstall --agent-id <id>` 后任务与脚本消失，进程为 0——包括 wscript、
      循环中的 `cmd.exe` 与 python（`schtasks /End` 只杀掉 wscript，必须整树清）。
+
+
+### 2026-12-03 运行包版本门禁
+
+`python -m scripts.check_listener_version_bump` 比较基线与工作区（`--staged` 比较暂存区）。`backend/app/agent/listener/**` 内任一纳入版本控制的文件变化都要求 `__version__` 提升，包括资源、注释、docstring 和删除文件；Python 缓存除外。AST 分类只解释差异，不提供豁免。CI 已调用该门禁。运行包版本为 1.2.4。

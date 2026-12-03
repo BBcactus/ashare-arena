@@ -23,6 +23,14 @@ TRADE_DATE = date(2026, 12, 1)
 AS_OF = datetime(2026, 12, 2, 15, 30)
 
 
+class _LocalRepo:
+    async def rebuild_sector_daily_local(self, start, end, *, ingested_at, apply=True):
+        return {"rows": 0, "gaps": []}
+
+    async def commit(self):
+        pass
+
+
 class _GapSpy:
     def __init__(self) -> None:
         self.records: list[dict[str, Any]] = []
@@ -90,7 +98,7 @@ def test_kline_gap_path_does_not_raise_and_records_gap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """gaps 非空 + inserted==0：走 missing，payload 的 as_of 被 collected.as_of 覆盖。"""
-    monkeypatch.setattr(sync_runner, "SqlSyncRepository", lambda session: object())
+    monkeypatch.setattr(sync_runner, "SqlSyncRepository", lambda session: _LocalRepo())
     collected = _collected(gaps=("kline_daily:600000:empty", "kline_daily:000001:empty"), inserted=0)
     container = _FakeContainer(collected)
 
@@ -117,7 +125,7 @@ def test_kline_ok_path_still_uses_payload_as_fact(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """对照：inserted>0 时走 ok，fact 仍是 to_payload() 的 dict（as_of 字符串在 fact 内）。"""
-    monkeypatch.setattr(sync_runner, "SqlSyncRepository", lambda session: object())
+    monkeypatch.setattr(sync_runner, "SqlSyncRepository", lambda session: _LocalRepo())
     collected = _collected(gaps=(), inserted=5)
     container = _FakeContainer(collected)
 

@@ -306,6 +306,22 @@ PK(board_code, code)
 >
 > **本表不存行情列**（item 174）：成分页的价格/涨跌幅/成交额是读出时 join `kline_daily` 取每股自己最后一根日线算出来的，不是这张表的列，也没有回填历史的必要——成分是「当前状态」，历史行情本来就在 `kline_daily`。`turnover_pct` 用 `domain/turnover.py::turnover_rate`（该股最后一根日线的 `volume ÷ securities.float_shares`，item 172），缺股本或当日无成交为 `null` 并计入 `turnover_missing_count`（roadmap #11），不填 0。口径见 `docs/api-reference.md` 的 `/market/sector/{code}/members`。
 
+### sector_member_snapshot_batch / sector_member_snapshot（每日成分快照）
+
+迁移 `20261266_sector_member_history`。`sector_member` 继续保存最新名单；每次成分采集成功，同时按**北京时间观测日**保存独立历史，不把现有名单回填到更早日期。
+
+- 批次主键 `(board_code, snapshot_date)`；保存 `board_name/kind/member_count/expected_boards/as_of/ingested_at/source`。`expected_boards` 是观测时该类型目录的板块数，供分母完整性校验。同日刷新替换，过去日期保留。
+- 成分主键 `(board_code, snapshot_date, code)`；保存 `as_of/ingested_at`，复合外键指向批次，删除批次级联删除对应名单。
+- 采集失败不覆盖旧名单，不生成成功快照；未知分类不能参与本地占比分母。
+
+### sector_daily_local（独立的同日成分聚合历史）
+
+主键 `(board_code, trade_date)`，索引 `(trade_date, kind)`。字段：`kind/board_name/amount/share/member_count/priced_count/universe_complete/source/as_of/ingested_at`；金额 `Numeric(18,2)` 元，占比 `Numeric(7,4)` ratio。
+
+只连接同日 `sector_member_snapshot` 与 `kline_daily`。单板块任一成分缺成交额，`amount=NULL`；同日同类型板块全集或任一成分缺失，`share=NULL`。分母是该类型所有已观测板块的成分成交额之和，概念成分重叠可重复计入；与上游板块口径不同。`source=local_members_daily`，事实时点为日线收盘，`ingested_at` 是本次重算时刻。
+
+这张表不生成官方板块指数 OHLC，不覆盖 `sector_daily` 或 `sector_flow_daily`。每日成分采集和个股日线采集结束后重算最近 90 天已收盘区间；历史补算入口 `python -m scripts.backfill_sector_local_history --from YYYY-MM-DD --to YYYY-MM-DD`，默认预览，`--apply` 才写入。没有历史成分或个股日线时如实报缺口。
+
 ### news（资讯，财联社/华尔街见闻/同花顺/东财）
 ```
 id              text PK     -- 前缀 cls-/wscn-/ths-/em-

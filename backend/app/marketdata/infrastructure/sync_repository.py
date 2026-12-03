@@ -74,10 +74,13 @@ from app.marketdata.infrastructure.models import (
     PoolFlow,
     SealSnapshot,
     SectorDaily,
+    SectorDailyLocal,
     SectorFlowDaily,
     SectorFlowRecon,
     SectorFlowTick,
     SectorMember,
+    SectorMemberSnapshot,
+    SectorMemberSnapshotBatch,
     SectorMeta,
     Security,
     SprintPool,
@@ -93,6 +96,7 @@ from app.marketdata.infrastructure.models import (
 )
 from app.marketdata.infrastructure.provenance import resolve_source
 from app.shared.kernel.pagination import page_meta
+from app.shared.kernel.time import now_utc, to_cn
 from app.shared.kernel.trading_rules import normalize_code
 
 logger = logging.getLogger(__name__)
@@ -496,6 +500,7 @@ class SqlSyncRepository:
         source: str | None = None,
     ) -> int:
         src = resolve_source(source)
+        codes = list(dict.fromkeys(normalize_code(code) for code in codes))
         await self._session.execute(
             delete(SectorMember).where(SectorMember.board_code == board_code)
         )
@@ -514,13 +519,159 @@ class SqlSyncRepository:
             return 0
         for chunk in _chunks(rows):
             await self._session.execute(insert(SectorMember).values(chunk))
+        await self.snapshot_sector_members(board_code, codes, as_of=ingested_at, source=src or "unknown")
         return len(rows)
 
+    async def snapshot_sector_members(
+        self, board_code: str, codes: Sequence[str], *, as_of: datetime, source: str
+    ) -> None:
+        """只归档真实观测日期；不从当前成分制造过去的名单。"""
+        snapshot_date = to_cn(as_of).date()
+        ingested_at = now_utc()
+        meta = await self._session.get(SectorMeta, board_code)
+        kind = meta.kind if meta else None
+        expected = (
+            await self._session.scalar(
+                select(func.count()).select_from(SectorMeta).where(SectorMeta.kind == kind)
+            )
+            if kind
+            else 0
+        )
+        stmt = insert(SectorMemberSnapshotBatch).values(
+            board_code=board_code,
+            snapshot_date=snapshot_date,
+            board_name=meta.board_name if meta else None,
+            kind=kind,
+            member_count=len(codes),
+            expected_boards=expected,
+            as_of=as_of,
+            ingested_at=ingested_at,
+            source=source,
+        )
+        await self._session.execute(
+            stmt.on_conflict_do_update(
+                index_elements=[
+                    SectorMemberSnapshotBatch.board_code,
+                    SectorMemberSnapshotBatch.snapshot_date,
+                ],
+                set_={
+                    key: getattr(stmt.excluded, key)
+                    for key in (
+                        "board_name",
+                        "kind",
+                        "member_count",
+                        "expected_boards",
+                        "as_of",
+                        "ingested_at",
+                        "source",
+                    )
+                },
+            )
+        )
+        await self._session.execute(
+            delete(SectorMemberSnapshot).where(
+                SectorMemberSnapshot.board_code == board_code,
+                SectorMemberSnapshot.snapshot_date == snapshot_date,
+            )
+        )
+        for chunk in _chunks(
+            [
+                {
+                    "board_code": board_code,
+                    "snapshot_date": snapshot_date,
+                    "code": code,
+                    "as_of": as_of,
+                    "ingested_at": ingested_at,
+                }
+                for code in codes
+            ]
+        ):
+            await self._session.execute(insert(SectorMemberSnapshot).values(chunk))
+
+    async def rebuild_sector_daily_local(
+        self, start: date, end: date, *, ingested_at: datetime, apply: bool = True
+    ) -> dict:
+        from app.marketdata.domain.sector_history import local_sector_water
+
+        rows = (
+            (
+                await self._session.execute(
+                    text("""
+            SELECT b.board_code, b.snapshot_date, b.kind, b.board_name,
+                   b.member_count, b.expected_boards, b.as_of,
+                   count(k.amount)::integer AS priced_count, sum(k.amount) AS amount
+            FROM sector_member_snapshot_batch b
+            LEFT JOIN sector_member_snapshot m ON m.board_code=b.board_code AND m.snapshot_date=b.snapshot_date
+            LEFT JOIN kline_daily k ON k.code=m.code AND k.trade_date=b.snapshot_date
+            WHERE b.snapshot_date BETWEEN :start AND :end AND b.kind IN ('industry','concept')
+            GROUP BY b.board_code,b.snapshot_date ORDER BY b.snapshot_date,b.board_code
+        """),
+                    {"start": start, "end": end},
+                )
+            )
+            .mappings()
+            .all()
+        )
+        values = local_sector_water([dict(row) for row in rows])
+        if apply:
+            await self._session.execute(
+                delete(SectorDailyLocal).where(SectorDailyLocal.trade_date.between(start, end))
+            )
+            for chunk in _chunks([{**row, "ingested_at": ingested_at} for row in values]):
+                await self._session.execute(insert(SectorDailyLocal).values(chunk))
+        incomplete = sum(row["share"] is None for row in values)
+        gaps = []
+        if not values:
+            gaps.append("区间没有已观测的历史成分，不能用当前成分倒填")
+        elif incomplete:
+            gaps.append(f"{incomplete} 行缺完整成分、同日日线或板块全集，占比留空")
+        return {
+            "rows": len(values),
+            "days": len({row["trade_date"] for row in values}),
+            "incomplete_rows": incomplete,
+            "applied": apply,
+            "source": "local_members_daily",
+            "gaps": gaps,
+        }
+
+    async def sector_local_history_rows(self, board_code: str, *, days: int = 60) -> list[dict]:
+        rows = (
+            (
+                await self._session.execute(
+                    select(SectorDailyLocal)
+                    .where(SectorDailyLocal.board_code == board_code)
+                    .order_by(SectorDailyLocal.trade_date.desc())
+                    .limit(days)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return [
+            {
+                "trade_date": row.trade_date.isoformat(),
+                "share": row.share,
+                "amount": row.amount,
+                "source": row.source,
+                "member_count": row.member_count,
+                "priced_count": row.priced_count,
+                "universe_complete": row.universe_complete,
+                "as_of": row.as_of,
+                "ingested_at": row.ingested_at,
+            }
+            for row in reversed(rows)
+        ]
+
     async def list_sector_codes(self, kind: str | None = None) -> list[str]:
-        stmt = select(SectorDaily.board_code).distinct()
+        stmt = select(SectorDaily.board_code)
+        catalog = select(SectorMeta.board_code)
         if kind:
             stmt = stmt.where(SectorDaily.kind == kind)
-        result = await self._session.execute(stmt.order_by(SectorDaily.board_code))
+            catalog = catalog.where(SectorMeta.kind == kind)
+        combined = stmt.union(catalog).subquery()
+        result = await self._session.execute(
+            select(combined.c.board_code).order_by(combined.c.board_code)
+        )
         return [row[0] for row in result.all()]
 
     async def list_sector_flow_latest(self) -> dict[str, date]:
@@ -2449,7 +2600,7 @@ class SqlSyncRepository:
             .all()
         )
         history = list(reversed(history))
-        shares = [float(row.share or 0) for row in history]
+        shares = [float(row.share) for row in history if row.share is not None]
         return {
             "board": {
                 "board_code": latest.board_code,

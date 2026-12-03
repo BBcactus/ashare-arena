@@ -57,7 +57,9 @@ async def _temp_account() -> AsyncIterator[tuple[uuid.UUID, SqlTradingRepository
             try:
                 yield account_id, SqlTradingRepository(session)
             finally:
+                await session.rollback()
                 # 触发单对 capital_account 有 FK，先删子行再删账户。
+                await session.execute(text("delete from oms_roll where account_id = :aid"), {"aid": account_id})
                 await session.execute(
                     text("delete from oms_order_trigger where account_id = :aid"),
                     {"aid": account_id},

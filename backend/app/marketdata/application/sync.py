@@ -393,24 +393,29 @@ class SyncSectorMembers:
         gaps: list[str] = []
         boards = 0
 
-        async def one(code: str) -> int:
+        async def one(code: str) -> tuple[str, list[str], datetime, str | None] | None:
             nonlocal boards
             async with sem:
                 try:
                     members = await self._port.get_sector_members(code)
                 except (DataUnavailable, InvalidArgument) as exc:
                     gaps.append(f"{code}: {exc}")
-                    return 0
+                    return None
                 if not members:
                     gaps.append(f"{code}: 空成分")
-                    return 0
+                    return None
                 boards += 1
-                return await self._repo.replace_sector_members(
-                    code, None, [m.code for m in members], ingested_at=ingested_at
-                )
+                return code, [m.code for m in members], now_utc(), current_source()
 
-        written = await asyncio.gather(*(one(code) for code in codes))
-        total = sum(written)
+        fetched = await asyncio.gather(*(one(code) for code in codes))
+        total = 0
+        # 网络并发，数据库同一 session 的写入串行。
+        for item in fetched:
+            if item is not None:
+                code, members, observed, source = item
+                total += await self._repo.replace_sector_members(
+                    code, None, members, ingested_at=observed, source=source
+                )
         if total == 0:
             return missing("；".join(gaps) or "无成分股数据", as_of=ingested_at)
         await self._repo.commit()

@@ -122,6 +122,10 @@ class SourceCircuitBreaker:
         if self._open_until.pop(key, None) is not None:
             logger.info("event=upstream.recovered source=%s", source_label(key))
 
+    def release_probe(self, key: str) -> None:
+        """限速器等内层闸门未发请求时，归还半开探针，避免永久卡住。"""
+        self._probing.discard(key)
+
     def record_failure(self, key: str) -> None:
         self._probing.discard(key)
         count = self._failures.get(key, 0) + 1
@@ -159,6 +163,7 @@ class CircuitBreakerTransport(httpx.AsyncBaseTransport):
             response = await self._inner.handle_async_request(request)
         except UpstreamBlocked:
             # 内层闸门（限速等待超时）主动没发请求：不是上游故障，不记账、不触发熔断
+            self._breaker.release_probe(key)
             raise
         except BaseException:
             # 任何异常（含取消）都要把失败记上并交还探针，否则该 host 会被永久卡住

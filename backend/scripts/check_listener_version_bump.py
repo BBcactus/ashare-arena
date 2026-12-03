@@ -10,13 +10,11 @@
 **判据**：
 
 1. 取基线（默认 `origin/develop`）与 HEAD 的 merge-base，列出基线到「工作区 / 暂存区」
-   之间改动过的 `backend/app/agent/listener/**/*.py`；
-2. 用 AST 比较改动前后（忽略注释、docstring、空白），**只改注释/docstring 不算实质改动**；
-3. 有实质改动时，`listener/__init__.py` 的 `__version__` 必须同时变高；否则非 0 退出。
+   之间改动过的 `backend/app/agent/listener/**`，忽略生成的 Python 缓存；
+2. 包内任意已纳入版本控制的文件变化（包括非 Python 资源、注释）都要求提升版本；
+3. `listener/__init__.py` 的 `__version__` 必须同时变高；否则非 0 退出。
 
-**为什么不看 git diff 的 `+`/`-` 行**：行级 diff 分不清「只改了一句注释」和「改了常量」，
-而 prompt 正文就存在字符串字面量里（字符串改动必须 bump）——AST 比较能同时满足
-「注释/docstring 不触发」与「prompt 字符串改动触发」。
+AST 分类只用于解释变化，不豁免注释或资源改动；版本比较以包内文件是否变化为准。
 
 用法（在 `backend/` 下）：
 
@@ -24,7 +22,7 @@
     python -m scripts.check_listener_version_bump --base HEAD~3    # 指定基线
     python -m scripts.check_listener_version_bump --staged        # 只检查暂存区（pre-commit）
 
-退出码：0 通过（无实质改动，或版本已变高）；1 该 bump 没 bump / 参数 / git 读取失败。
+退出码：0 通过（无包内改动，或版本已变高）；1 该 bump 没 bump / 参数 / git 读取失败。
 """
 
 from __future__ import annotations
@@ -63,8 +61,8 @@ class Result:
     def ok(self) -> bool:
         if self.error:
             return False
-        # 没有实质改动时不需要 bump；有实质改动时版本必须变高。
-        return not self.substantive or self.version_bumped
+        # 包内任意文件变化都需要版本变高。
+        return not self.changed or self.version_bumped
 
     @property
     def version_bumped(self) -> bool:
@@ -119,7 +117,7 @@ def _changed_paths(root: Path, base_commit: str, *, staged: bool) -> list[str]:
 
 
 def _is_listener_source(path: str) -> bool:
-    return path.startswith(f"{WATCH_DIR}/") and path.endswith(".py")
+    return path.startswith(f"{WATCH_DIR}/") and "__pycache__" not in Path(path).parts and not path.endswith((".pyc", ".pyo"))
 
 
 def _source_at(root: Path, rev: str, path: str) -> str | None:
@@ -234,25 +232,22 @@ def render(result: Result) -> str:
     lines = [
         f"listener 版本门禁：{result.base_ref} ({result.base_commit[:8]})..{result.scope}",
         (
-            f"  改动 {len(result.changed)} 个 listener 源文件：实质 {len(result.substantive)}，"
+            f"  改动 {len(result.changed)} 个 listener 包文件：实质 {len(result.substantive)}，"
             f"仅注释/docstring {len(result.comment_only)}"
         ),
     ]
     if result.comment_only:
-        lines.append("  仅注释/docstring（不要求 bump）：")
+        lines.append("  仅注释/docstring（包内容有变化，同样要求 bump）：")
         lines.extend(f"    - {path}" for path in result.comment_only)
-    if not result.substantive:
-        lines.append("[OK] 没有实质代码改动，不要求 bump __version__。")
-        return "\n".join(lines)
 
     lines.append("  实质改动：")
     lines.extend(f"    - {path}" for path in result.substantive)
     lines.append(f"  __version__：{result.old_version or '?'} → {result.new_version or '?'}")
     if result.version_bumped:
-        lines.append("[OK] listener 有实质改动，__version__ 已同步提升。")
+        lines.append("[OK] listener 包有改动，__version__ 已同步提升。")
     else:
         lines.append(
-            "[FAIL] listener 包有实质改动，但 __version__ 没有提升。"
+            "[FAIL] listener 包有改动，但 __version__ 没有提升。"
             f"请改 {VERSION_FILE} 的 __version__（当前 {result.new_version or '?'}）。"
         )
     return "\n".join(lines)
@@ -260,7 +255,7 @@ def render(result: Result) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="改了 listener 包就必须 bump __version__（忽略纯注释/docstring 改动）"
+        description="listener 包内任意文件有 diff 就必须提升 __version__"
     )
     parser.add_argument(
         "--base", default=DEFAULT_BASE, help=f"基线提交（默认 {DEFAULT_BASE}）"
