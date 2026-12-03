@@ -38,6 +38,7 @@ from app.shared.events.domain.catalog import severity_of
 from app.shared.events.domain.liveness import RUN_LIVENESS_CAPABILITY
 from app.shared.events.domain.models import (
     DeliveryItem,
+    DeliveryRecord,
     EventRecord,
     NewDelivery,
     NewEvent,
@@ -65,6 +66,10 @@ from app.shared.events.infrastructure.models import (
 )
 from app.shared.events.infrastructure.models import (
     RunRecord as RunRecordRow,
+)
+from app.shared.events.infrastructure.wake_delivery import (
+    record_wake_delivery,
+    sync_wake_status,
 )
 from app.shared.kernel.time import now_utc
 from app.shared.kernel.trace import ensure_trace_id
@@ -133,6 +138,28 @@ def _wake(row: WakeQueue) -> WakeItem:
         claimed_at=row.claimed_at,
         item_receipts=row.item_receipts,
         created_at=row.created_at,
+    )
+
+
+def _delivery(row: EventDelivery) -> DeliveryRecord:
+    return DeliveryRecord(
+        id=row.id,
+        event_id=row.event_id,
+        consumer_kind=row.consumer_kind,
+        consumer_id=row.consumer_id,
+        mode=row.mode,
+        status=row.status,
+        payload=dict(row.payload or {}),
+        attempts=int(row.attempts),
+        gate=row.gate,
+        external_ref=row.external_ref,
+        last_error=row.last_error,
+        wake_id=row.wake_id,
+        run_id=row.run_id,
+        delivered_at=row.delivered_at,
+        claimed_at=row.claimed_at,
+        consumed_at=row.consumed_at,
+        acked_at=row.acked_at,
     )
 
 
@@ -756,6 +783,14 @@ class SqlEventStore:
         await self.session.execute(pg_insert(NewsBatchEvent).values(
             wake_id=wake.id, agent_id=agent_id, event_id=wake.event_id).on_conflict_do_nothing())
         await self._add_news_member(wake.id, agent_id, event.id)
+        # 事件并入既有唤醒批次：账本行挂到同一个 wake 上（item 425）。
+        await record_wake_delivery(
+            self.session,
+            event_id=event.id,
+            agent_ids=[agent_id],
+            wake_id=wake.id,
+            now=now_utc(),
+        )
         # 队列刻度越大越急：合并取两者中更急的那个（旧刻度是 P 级，才用 min）
         wake.priority = max(priority, wake.priority)
         wake.item_receipts = True
@@ -785,6 +820,14 @@ class SqlEventStore:
         if wake_id is None:
             return 0
         await self._add_news_member(wake_id, agent_id, event_id)
+        # 事件并入静默期资讯批：账本行记到批次根唤醒上（item 425）。
+        await record_wake_delivery(
+            self.session,
+            event_id=event_id,
+            agent_ids=[agent_id],
+            wake_id=wake_id,
+            now=now_utc(),
+        )
         # 返回并入后的成员数：静默期累计用它记「这一批攒了几条」。
         return int(await self.session.scalar(
             select(func.count()).select_from(NewsBatchEvent).where(NewsBatchEvent.wake_id == wake_id)
@@ -1118,7 +1161,17 @@ class SqlEventStore:
             .on_conflict_do_nothing(index_elements=[WakeQueue.event_id, WakeQueue.agent_id])
             .returning(WakeQueue.id)
         )
-        return await self.session.scalar(stmt)
+        wake_id = await self.session.scalar(stmt)
+        if wake_id is not None:
+            # 投递账本镜像（item 425）：与入队同事务，失败只告警不阻塞唤醒。
+            await record_wake_delivery(
+                self.session,
+                event_id=event_id,
+                agent_ids=[agent_id],
+                wake_id=wake_id,
+                now=now_utc(),
+            )
+        return wake_id
 
     async def enqueue_wake(
         self, *, event_id: int, agent_id: UUID, priority: int, run_after: datetime | None = None,
@@ -1238,7 +1291,11 @@ class SqlEventStore:
             .values(status="claimed", claimed_at=now, attempts=WakeQueue.attempts + 1)
             .returning(WakeQueue)
         )
-        rows = (await self.session.execute(stmt)).scalars()
+        rows = list((await self.session.execute(stmt)).scalars())
+        # 认领即账本「已认领」（item 425）：listener 取走唤醒后事件详情能立刻看到。
+        await sync_wake_status(
+            self.session, wake_ids=[row.id for row in rows], status="claimed", now=now
+        )
         return [_wake(r) for r in rows]
 
     async def update_wake(
@@ -1259,6 +1316,10 @@ class SqlEventStore:
             values["priority"] = priority
         await self.session.execute(
             update(WakeQueue).where(WakeQueue.id == wake_id).values(**values)
+        )
+        # 状态迁移同步到投递账本（item 425）：done→acked / dead→failed / 回退→delivered。
+        await sync_wake_status(
+            self.session, wake_ids=[wake_id], status=status, now=now_utc()
         )
 
     async def list_wakes(
@@ -1301,6 +1362,19 @@ class SqlEventStore:
             .order_by(WakeQueue.priority.desc(), WakeQueue.id)
         )
         return [replace(_wake(row), event_id=event_id) for row, event_id in await self.session.execute(stmt)]
+
+    async def list_deliveries_for_event(
+        self, event_id: int, *, kinds: Sequence[str] = ("agent",)
+    ) -> list[DeliveryRecord]:
+        rows = await self.session.scalars(
+            select(EventDelivery)
+            .where(
+                EventDelivery.event_id == event_id,
+                EventDelivery.consumer_kind.in_(list(kinds)),
+            )
+            .order_by(EventDelivery.id)
+        )
+        return [_delivery(row) for row in rows]
 
     async def list_dead_letters(
         self, *, limit: int = 50, offset: int = 0

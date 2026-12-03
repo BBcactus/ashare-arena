@@ -545,13 +545,13 @@ owner 2026-12-03 拍板：飞书侧用**档 2 折叠卡片**——最终回复�
 
 旁路：`skipped`（有消费者但被 gate 拦：绑定关闭、`reply_mode=off`、`mention_only` 不满足）、`failed`（handler 异常；`attempts<max` 时 `next_attempt_at` 非空，可重试；否则终态 `expired`）。
 
-与已有设计的关系：`event-hub-layered-closed-loop.md` 把 `wake_queue` 叫调度层、`event_delivery` 叫事实消费层，本设计沿用；agent 路径 Phase 1 仍以 `wake_queue` 为准，不双写 delivery 行，避免「一条唤醒两个账本对不上」。Phase 2 若要统一事件中心的 agent 列，再把 `wake_queue` 镜像成 `consumer_kind=agent` 的行，`wake_id` 就是现成的 join key。
+与已有设计的关系：`event-hub-layered-closed-loop.md` 把 `wake_queue` 叫调度层、`event_delivery` 叫事实消费层，本设计沿用；agent 路径 Phase 1 以 `wake_queue` 为准、不双写 delivery 行，避免「一条唤醒两个账本对不上」。Phase 2（item 425）把 `wake_queue` 镜像成 `consumer_kind=agent` 的行：入队即写 `delivered`（`payload={wake_id}`），认领/收尾同步推进 `claimed → acked`，合并时只改 `wake_id` 指向根唤醒。落地口径见 `docs/data-model.md` §event_delivery 与 `infrastructure/wake_delivery.py`。
 
 ### 5.2 `consumer_kind` 扩展
 
 | `consumer_kind` | `consumer_id` | 消费者 | Phase |
 |---|---|---|---|
-| `agent` | agent UUID | 唤醒（`wake_queue`）；Phase 1 不写 delivery | 预留 |
+| `agent` | agent UUID | 唤醒（`wake_queue`）→ 镜像成 delivery 行 | Phase 2 |
 | `user` | user UUID | 控制台单聊收件人（`chat_message` 已物化） | S1 |
 | `room` | room id | 控制台房间（`chat_room_message` 已物化） | S1 |
 | `notification` | recipient user UUID | 站内信（`notification` 行） | S1 |

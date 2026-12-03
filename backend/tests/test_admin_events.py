@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -26,6 +27,7 @@ from app.shared.events.application.admin import (
 )
 from app.shared.events.domain.admin import delivery_summary
 from app.shared.events.domain.models import (
+    DeliveryRecord,
     EventRecord,
     NewEvent,
     RunRecord,
@@ -121,6 +123,7 @@ class FakeAdminStore:
         # news_batch_event / run_record / note·plan·agenda）。
         self.skips: dict[tuple[int, int], str] = {}
         self.receipts: dict[tuple[int, int], dict[str, Any]] = {}
+        self.deliveries: list[DeliveryRecord] = []
         self.runs: list[RunRecord] = []
         self.outputs: list[dict[str, Any]] = []
 
@@ -243,6 +246,16 @@ class FakeAdminStore:
             for (agent_id, eid), receipt in self.receipts.items()
             if eid == event_id
         }
+
+    async def list_deliveries_for_event(
+        self, event_id: int, *, kinds: Sequence[str] = ("agent",)
+    ) -> list[DeliveryRecord]:
+        wanted = set(kinds)
+        return [
+            delivery
+            for delivery in self.deliveries
+            if delivery.event_id == event_id and delivery.consumer_kind in wanted
+        ]
 
     async def list_runs_by_session_ids(self, session_ids: list[str]) -> list[RunRecord]:
         wanted = set(session_ids)
@@ -1077,3 +1090,66 @@ def test_delivery_summary_separates_skipped_from_delivered():
 
     assert summary["delivered"] == 1
     assert summary["skipped"] == 1
+
+
+async def test_delivery_matrix_falls_back_to_ledger_rows():
+    """唤醒行被合并/清理后，投递账本行仍要出现在矩阵里（item 425）。"""
+    agent_id = uuid4()
+    other_id = uuid4()
+    store = FakeAdminStore()
+    store.events[1] = _event(1, event_type="market.limit_up", severity=1)
+    store.policies = [_policy(agent_id), _policy(other_id)]
+    # other 的唤醒项还在；agent 的唤醒行已被合并删除，只剩账本行（已回执）。
+    store.wakes = [_wake(1, event_id=1, agent_id=other_id, status=WakeStatus.QUEUED.value)]
+    store.deliveries = [
+        DeliveryRecord(
+            id=1,
+            event_id=1,
+            consumer_kind="agent",
+            consumer_id=str(agent_id),
+            mode="subscription",
+            status="acked",
+            payload={"wake_id": 9},
+            attempts=1,
+            wake_id=None,
+            delivered_at=NOW,
+            claimed_at=NOW,
+            consumed_at=NOW,
+            acked_at=NOW,
+        ),
+        # 非 agent 的行（user/room/feishu）不进 agent 矩阵
+        DeliveryRecord(
+            id=2,
+            event_id=1,
+            consumer_kind="user",
+            consumer_id=str(uuid4()),
+            mode="targeted",
+            status="acked",
+            payload={},
+            attempts=0,
+        ),
+    ]
+
+    result = await GetAdminEventDelivery(store, FakeDirectory()).execute(1)
+
+    rows = {row["agent"]["id"]: row for row in result["rows"]}
+    assert set(rows) == {agent_id, other_id}
+    # 结算成唤醒词汇，前端 StatusBadge / rollup 都不用改口径
+    ledger = rows[agent_id]["delivery"]
+    assert (ledger["status"], ledger["via"], ledger["ledger_status"]) == (
+        "done",
+        "ledger",
+        "acked",
+    )
+    assert (ledger["wake_id"], ledger["attempts"]) == (None, 1)
+    assert ledger["acknowledged_at"] is not None
+    # 有唤醒项的行仍以唤醒为准，不被账本抢口径
+    assert rows[other_id]["delivery"]["via"] == "subscription"
+    # 只有已回执（done）算 delivered；queued 仍是 pending，不进任何一档
+    assert result["summary"] == {
+        "candidates": 2,
+        "delivered": 1,
+        "skipped": 0,
+        "failed": 0,
+        "no_wake": 0,
+    }

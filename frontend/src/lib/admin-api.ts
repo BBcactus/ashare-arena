@@ -1458,12 +1458,19 @@ export interface AdminEventDeliveryRow {
     detail: Record<string, unknown> | null;
   };
   delivery: {
-    wake_id: number;
+    /** 唤醒项被合并掉后仍可能有账本行，此时按账本的 `wake_id` 展示。 */
+    wake_id: number | null;
+    /** 唤醒状态词汇（`done` / `dead` / `skipped` …），账本行已换算成同一套。 */
     status: string;
-    queued_at: string;
+    queued_at: string | null;
     claimed_at: string | null;
     attempts: number;
-    via: "subscription";
+    /** `subscription` = 有唤醒项（执行真相）；`ledger` = 只剩投递账本行。 */
+    via: "subscription" | "ledger";
+    /** 仅 `via="ledger"`：账本原值（`delivered` / `acked` …）。 */
+    ledger_status?: string;
+    /** 仅 `via="ledger"`：agent 回执时刻。 */
+    acknowledged_at?: string | null;
   } | null;
   run: {
     run_id: number;

@@ -170,6 +170,34 @@ class DeliveryItem:
 
 
 @dataclass(frozen=True, slots=True)
+class DeliveryRecord:
+    """投递账本的一行事实（`event_delivery`，设计 §4.4）。
+
+    与 `NewDelivery`（待写入）相对：这里带 `id` 与各时点，读接口直接用。
+    `consumer_kind=agent` 行由 `wake_queue` 镜像而来（item 425），`wake_id` 是两表
+    的 join key；`status` 走 delivered → claimed → acked 五态。
+    """
+
+    id: int
+    event_id: int
+    consumer_kind: str
+    consumer_id: str
+    mode: str
+    status: str
+    payload: dict[str, Any]
+    attempts: int
+    gate: str | None = None
+    external_ref: str | None = None
+    last_error: str | None = None
+    wake_id: int | None = None
+    run_id: int | None = None
+    delivered_at: datetime | None = None
+    claimed_at: datetime | None = None
+    consumed_at: datetime | None = None
+    acked_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class WakePolicyRecord:
     """agent 的订阅声明（`wake_policy` 行）。"""
 

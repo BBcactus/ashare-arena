@@ -902,6 +902,13 @@ updated_at      timestamptz
 （dispatcher 扫到期）、`ix_event_delivery_event(event_id)`、`ix_event_delivery_kind(consumer_kind, status)`。
 语义与设计见 `docs/design/event-driven-channels-feishu.md` §4.4 / §5.1。
 
+`consumer_kind='agent'` 的行由 `wake_queue` **镜像**而来（item 425，`infrastructure/wake_delivery.py`）：
+入队成功即在同一事务写 `status='delivered'`、`payload={wake_id}`，`wake_id` 是两表的 join
+键；唤醒状态迁移同步推进 `delivered → claimed → acked`（`running` 并入 `claimed`、`dead →
+failed`、`skipped`/`discarded → skipped`、`coalesced → consumed`）。唤醒被合并进另一条时
+只改账本的 `wake_id` 指向根唤醒，不删行——账本是事实。镜像写入包 `SAVEPOINT`，失败只告警，
+不回滚也不阻塞唤醒（唤醒是主链路，账本是观测面）。
+
 ### channel_binding（外部 IM 会话 ↔ 平台目标的绑定）
 
 飞书会话（`chat_id` / `open_id`）指向哪个 agent / 房间。入站靠它路由

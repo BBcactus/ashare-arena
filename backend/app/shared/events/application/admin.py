@@ -48,6 +48,7 @@ from app.shared.events.domain.matching import (
     subscription_covers,
 )
 from app.shared.events.domain.models import (
+    DeliveryRecord,
     EventRecord,
     NewEvent,
     RunRecord,
@@ -91,9 +92,22 @@ class AdminEventStorePort(EventStorePort, Protocol):
         self, agent_ids: Sequence[UUID], *, since: datetime, until: datetime
     ) -> list[dict[str, Any]]: ...
 
+    #: 这条事件的投递账本行（默认只看 agent：唤醒记录并排展示的「投过了没」）。
+    async def list_deliveries_for_event(
+        self, event_id: int, *, kinds: Sequence[str] = ("agent",)
+    ) -> list[DeliveryRecord]: ...
+
 
 def _iso(moment: datetime | None) -> str | None:
     return to_beijing_iso(moment) if moment is not None else None
+
+
+def _consumer_uuid(consumer_id: str) -> UUID | None:
+    """账本的 `consumer_id` 是字符串（`str(uuid)`）；非法的不是 agent 行，跳过。"""
+    try:
+        return UUID(consumer_id)
+    except ValueError:
+        return None
 
 
 def _type_label(event_type: str) -> dict[str, str]:
@@ -164,6 +178,7 @@ def _delivery_row(
     wake: WakeItem | None,
     skip_reason: str | None,
     scoped_agents: set[UUID] | None,
+    ledger: DeliveryRecord | None = None,
 ) -> dict[str, Any]:
     """一行 = 一个候选消费者。`_wake` 是内部句柄，补完运行账后弹出。"""
     # 当前策略给的闸门原因优先：matched 本来就是「按当前订阅重算」，闸门与它同口径。
@@ -189,21 +204,54 @@ def _delivery_row(
             "source": "current_policy",
         },
         "gate": {"reason": gate_reason, "detail": None},
-        "delivery": (
-            {
-                "wake_id": wake.id,
-                "status": wake.status,
-                "queued_at": _iso(wake.created_at),
-                "claimed_at": _iso(wake.claimed_at),
-                "attempts": wake.attempts,
-                "via": "subscription",
-            }
-            if wake is not None
-            else None
-        ),
+        "delivery": _delivery_view(wake, ledger),
         "run": None,
         "receipt": None,
         "_wake": wake,
+    }
+
+
+#: 账本五态 → 唤醒状态词汇。前端 `StatusBadge` 与 `_delivery_rollup` 都按唤醒词汇
+#: 计数；账本原值另放 `ledger_status`，两种口径不互相污染。
+_LEDGER_STATUS = {
+    "delivered": "queued",
+    "claimed": "claimed",
+    "acked": "done",
+    "consumed": "done",
+    "skipped": "skipped",
+    "failed": "dead",
+}
+
+
+def _delivery_view(
+    wake: WakeItem | None, ledger: DeliveryRecord | None
+) -> dict[str, Any] | None:
+    """投递列：唤醒项是执行真相，账本行是「投过没、回执没」的事实（item 425）。
+
+    唤醒项还在时以它为准（`via="subscription"`），账本只可能是同一状态或 Phase 1
+    的缺口；唤醒项已被合并/清理（`wake_queue` 行随合并删除）时才回落到账本行
+    （`via="ledger"`），如实展示，不凭空造唤醒。
+    """
+    if wake is not None:
+        return {
+            "wake_id": wake.id,
+            "status": wake.status,
+            "queued_at": _iso(wake.created_at),
+            "claimed_at": _iso(wake.claimed_at),
+            "attempts": wake.attempts,
+            "via": "subscription",
+        }
+    if ledger is None:
+        return None
+    return {
+        "wake_id": ledger.wake_id,
+        "status": _LEDGER_STATUS.get(ledger.status, ledger.status),
+        "queued_at": _iso(ledger.delivered_at),
+        "claimed_at": _iso(ledger.claimed_at),
+        "attempts": ledger.attempts,
+        "via": "ledger",
+        "ledger_status": ledger.status,
+        "acknowledged_at": _iso(ledger.acked_at),
     }
 
 
@@ -211,7 +259,7 @@ def _delivery_order(row: dict[str, Any]) -> tuple[int, str]:
     """有投递记录的排前面（按唤醒 id），其次有闸门原因的，最后是「该投却没记录」。"""
     wake = row["delivery"]
     if wake is not None:
-        return (0, f"{wake['wake_id']:012d}")
+        return (0, f"{(wake['wake_id'] or 0):012d}")
     if row["gate"]["reason"] is not None:
         return (1, str(row["agent"]["id"]))
     return (2, str(row["agent"]["id"]))
@@ -399,14 +447,22 @@ class GetAdminEventDelivery:
         }
         wakes = await self.store.list_wakes_for_event(event_id)
         skip_reasons = await self.store.list_skips_for_event(event_id)
+        # 投递账本（item 425）：agent 行与唤醒项同源，唤醒被合并掉后仍留在这里。
+        ledger = {
+            agent_id: delivery
+            for delivery in await self.store.list_deliveries_for_event(event_id)
+            if (agent_id := _consumer_uuid(delivery.consumer_id)) is not None
+        }
         wakes_by_agent = {wake.agent_id: wake for wake in wakes}
         candidates = {
             agent_id
             for agent_id, policy in policies.items()
             if is_delivery_candidate(policy, record.type, now=now)
         }
-        # 历史行（有唤醒/跳过、但当前已退订）也要算当前结论，才能显示「现在为什么不会再投」。
-        agent_ids = candidates | set(wakes_by_agent) | set(skip_reasons)
+        # 历史行（有唤醒/跳过/账本、但当前已退订）也要算当前结论，才能显示「现在为什么不会再投」。
+        agent_ids = (
+            candidates | set(wakes_by_agent) | set(skip_reasons) | set(ledger)
+        )
         outcomes = {
             agent_id: match_subscription(policies[agent_id], record, now=now)
             for agent_id in agent_ids
@@ -426,6 +482,7 @@ class GetAdminEventDelivery:
                 wake=wakes_by_agent.get(agent_id),
                 skip_reason=skip_reasons.get(agent_id),
                 scoped_agents=scoped_agents,
+                ledger=ledger.get(agent_id),
             )
             for agent_id in agent_ids
         ]

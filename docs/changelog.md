@@ -36,6 +36,38 @@ code_anchor: []
   tests/test_prompt_room.py tests/test_prompt_rebuild_key.py tests/test_listener.py tests/test_listener_concurrency.py`
   210 passed；`python scripts/check_docs.py` 0 error 0 warning；changelog 单调门禁通过。
 
+### ✅ 已落地：agent 投递账本 Phase 2（wake_queue 镜像 consumer_kind=agent 行，item 425）（2026-12-04）
+
+- **为什么**：S1–S4 的 `event_delivery` 只写 `user` / `room` / `notification` / `feishu` 行；agent 被唤醒这件事
+  只存在 `wake_queue` 里，控制台投递矩阵看不到「这条事件唤醒了谁、认领没认领、回执没回执」，两条账本各说各话。
+  本片把 agent 路径接进同一本账（设计 §5.1 Phase 2）：`wake_id` 就是现成的 join key。
+- **镜像写入**：新增 `shared/events/infrastructure/wake_delivery.py`——`record_wake_delivery` 在唤醒入队的**同一事务**
+  写 `consumer_kind="agent" / consumer_id=str(agent_id) / status="delivered" / payload={"wake_id": wake_id}`；
+  `mode` 由事件类型决定（`human.directive` → `targeted`，其余 → `subscription`）。
+  三个入队点全部覆盖：`_insert_wake`（普通唤醒 / 资讯批）、`attach_ready_market_event`（并入已有行情唤醒）、
+  `append_to_news_batch`（并入静默期资讯批）。
+- **状态推进**：`sync_wake_status` 把唤醒状态机映射到账本五态——`queued→delivered`、`claimed|running→claimed`、
+  `done→acked`（补 `consumed_at`/`acked_at`）、`dead→failed`、`skipped|discarded→skipped`、`coalesced→consumed`。
+  挂载点：`claim_wakes`（认领）、`update_wake`（收尾/重试/跳过/复位）、`batch_delivery.expire_quotes`（行情过期）。
+- **合并语义**：`batch_delivery.freeze_members` 会删掉被合并的 `wake_queue` 行；账本是事实，不能跟着消失——
+  `repoint_wake_delivery` 只改账本 `wake_id` 指向根唤醒（唯一键含 `event_id`，不会撞行）。
+- **不阻塞唤醒**：每次镜像写入都包在 `SAVEPOINT` 里，失败只回滚这一小段并 `warning(exc_info=True)`，唤醒照常提交。
+  幂等靠 `add_deliveries` 同款 `ON CONFLICT DO NOTHING`（重复入队不产第二行）。
+- **投递矩阵**：`GetAdminEventDelivery` 增读 `list_deliveries_for_event`（`AdminEventStorePort` 新方法），
+  账本行与唤醒项**按 agent 合并**——唤醒项还在时以它为准（`via="subscription"`），唤醒行已被合并/清理时回落到
+  账本行（`via="ledger"`，附 `ledger_status` / `acknowledged_at`）。状态换算成唤醒词汇，`StatusBadge` 与
+  `summary` 计数口径不变；前端对 `via="ledger"` 加「账本」小标签，说明这一行没有 `wake_id` 可点。
+- **不做**：不改 user/room 行与 `room.message`/`room.mention` 忽略规则；不加迁移（`consumer_kind` 早已含 `agent`）；
+  账本 `run_id` 不回填（运行账仍由 `wake:{id}` 会话两跳 join）。
+- **改动落点**：`shared/events/infrastructure/wake_delivery.py`（新）、`infrastructure/sql_store.py`（入队/认领/收尾/
+  查询）、`infrastructure/batch_delivery.py`（过期/合并）、`domain/models.py`（`DeliveryRecord`）、
+  `application/admin.py`（`AdminEventStorePort.list_deliveries_for_event` + 矩阵合并）、`tests/test_wake_delivery.py`（新）、
+  `tests/test_admin_events.py`（账本回落用例）、`frontend/src/lib/admin-api.ts` + `pages/admin/AdminEventsPage.tsx`、
+  `docs/data-model.md`、`docs/design/event-driven-channels-feishu.md` §5.1/§5.2。
+- **验证**：`ruff check` 改动文件 All checks passed；`mypy` 改动源文件零新增（16 条存量错误全在未改动的行）；
+  `pytest` 事件中枢相关 16 个文件 233 passed / 21 skipped、`tests/test_admin_events.py tests/test_wake_delivery.py`
+  41 passed / 1 skipped（skip 为本地无 PG 的真库用例）；`python scripts/check_docs.py` 0 error 0 warning。
+
 ### ✅ 已落地：飞书接入 S4 通知派生飞书行（2026-12-04 报）
 
 - **为什么**：S3 的 dispatcher 只消费 `agent.reply` 的卡片行，S1 的账本里也只有 `notification` 记账行——

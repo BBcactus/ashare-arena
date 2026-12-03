@@ -561,6 +561,15 @@ function EventDetail({
                     {row.delivery ? (
                       <span className="flex items-center gap-1.5">
                         <StatusBadge status={row.delivery.status} />
+                        {row.delivery.via === "ledger" ? (
+                          <Badge
+                            variant="outline"
+                            className="text-[10px] font-normal text-muted-foreground"
+                            title="唤醒项已被合并或清理，这一行来自投递账本"
+                          >
+                            账本
+                          </Badge>
+                        ) : null}
                         {row.delivery.attempts > 0 ? (
                           <span className="text-[11px] tabular-nums text-muted-foreground">
                             重试 {row.delivery.attempts}

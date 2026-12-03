@@ -11,6 +11,10 @@ from app.marketdata.domain.trading_days import is_trading_day
 from app.shared.events.domain.market_feed import MARKET_FEED, feed_settings, same_window, slot_due
 from app.shared.events.infrastructure.models import Event, RunRecord, WakePolicy, WakeQueue
 from app.shared.events.infrastructure.models import NewsBatchEvent as Member
+from app.shared.events.infrastructure.wake_delivery import (
+    repoint_wake_delivery,
+    sync_wake_status,
+)
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.time import to_cn
 
@@ -53,16 +57,29 @@ async def expire_quotes(session: AsyncSession, agent_id: UUID, now: datetime) ->
             affected.add(member.wake_id)
     if affected:
         await session.flush()
-        await session.execute(
-            update(WakeQueue)
-            .where(
-                WakeQueue.id.in_(affected),
-                ~select(Member.event_id)
-                .where(Member.wake_id == WakeQueue.id, Member.outcome.is_(None))
-                .exists(),
-            )
-            .values(status="skipped")
+        # 只有「整批再没有未收尾成员」的唤醒才落 skipped；仍有在途成员的保持 queued。
+        skipped = set(
+            (
+                await session.execute(
+                    update(WakeQueue)
+                    .where(
+                        WakeQueue.id.in_(affected),
+                        ~select(Member.event_id)
+                        .where(
+                            Member.wake_id == WakeQueue.id, Member.outcome.is_(None)
+                        )
+                        .exists(),
+                    )
+                    .values(status="skipped")
+                    .returning(WakeQueue.id)
+                )
+            ).scalars()
         )
+        # 过期的行情唤醒没有 agent 回执，账本如实记 skipped（item 425）。
+        if skipped:
+            await sync_wake_status(
+                session, wake_ids=sorted(skipped), status="skipped", now=now
+            )
 
 
 async def freeze_members(session: AsyncSession, wake_id: int, now: datetime) -> bool:
@@ -138,6 +155,10 @@ async def freeze_members(session: AsyncSession, wake_id: int, now: datetime) -> 
     )
     if others:
         await session.execute(delete(WakeQueue).where(WakeQueue.id.in_(others)))
+        # 被合并的唤醒行会被删，账本行不能跟着丢：把 join key 挪到根唤醒（item 425）。
+        await repoint_wake_delivery(
+            session, from_wake_ids=sorted(others), wake_id=root.id
+        )
     root.item_receipts = True
     await session.flush()
     return True
