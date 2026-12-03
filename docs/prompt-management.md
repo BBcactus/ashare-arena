@@ -338,7 +338,8 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 ### 7.2 段的实际清单（与 `docs/agent-wake-flow.md` §4.1 对齐）
 
 > **item 273 S1 起口径变了**：system 段 = 下面 12 段全部（`PROMPT_SECTION_KEYS`，
-> `STATIC_SECTION_KEYS == frozenset(PROMPT_SECTION_KEYS)`），判据从「静态文本哈希」换成
+> `STATIC_SECTION_KEYS == frozenset(PROMPT_SECTION_KEYS) | {"room"}`——`room` 是群聊轮的
+> 条件静态段，见 §15.6 room_system_prompt 注记），判据从「静态文本哈希」换成
 > `rebuild_key`（见 §15.6）。「必稳 / 半稳」二分只在 S1 之前的历史记录里有效。
 
 | # | key | 标题 | source | 全量 | 续用 | 备注 |
@@ -363,8 +364,9 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 
 > 记忆（desk / 笔记）与最近事件**不再是段**（item 243-S4 起改由 `desk_get` / `note_list` / `event_list` 按需拉，
 > `situation` 只留计数与入口）。旧版这里的两行 `memory` / `recent` 已删除。
-> system 段 = `PROMPT_SECTION_KEYS` 的 12 段全部（`STATIC_SECTION_KEYS` 与它相等），session 内一次组装、
-> 之后逐字节不变；判据是 `rebuild_key`（`rebuild_fingerprint(me, competition_signature)`），不是静态文本哈希。
+> system 段 = `PROMPT_SECTION_KEYS` 的 12 段全部（外加群聊轮的条件段 `room`，所以
+> `STATIC_SECTION_KEYS` 比 12 段多这一个键），session 内一次组装、
+> 之后逐字节不变；判据是 `rebuild_key`（`rebuild_fingerprint(me, competition_signature, room_sig)`），不是静态文本哈希。
 
 > 续用只带动态段（`delta` / `owner_notes`，有交接轮再加 `handoff`），这正是「首次发送 vs 续用」在页面上的
 > 可见差异：同一个页面能算出「本轮省了 full 与 resume 的字数差」。
@@ -829,10 +831,14 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
 
 - **12 段**（`backend/app/agent/listener/prompt.py` 的 `PROMPT_SECTION_KEYS`，顺序即渲染顺序）：
   `platform` → `who` → `owner` → `competition` → `role` → `playbook` → `capabilities` →
-  `workspace` → `tools` → `subscriptions` → `config` → `closing`。`STATIC_SECTION_KEYS = frozenset(PROMPT_SECTION_KEYS)`；
+  `workspace` → `tools` → `subscriptions` → `config` → `closing`。
+  `STATIC_SECTION_KEYS = frozenset(PROMPT_SECTION_KEYS) | {"room"}`（`room` 是群聊轮的
+  条件静态段，不进角色档位白名单，见下条）；
   `DYNAMIC_SECTION_KEYS` = `situation` / `market_stream` / `event_delta` / `config_delta` /
   `capital_delta` / `owner_notes` / `handoff`（后四个是 S2/S3 的预留键）。标题全部去编号。
-- **`owner` / `competition` 是条件段**：没有快照就整段不出现（连标题都没有），不硬凑。
+- **`owner` / `competition` / `room` 是条件段**：没有快照（`room` 是 payload 没有 `room_id`）
+  就整段不出现（连标题都没有），不硬凑。`room` 段紧跟 `owner`，内容只有房间名 / 成员 / @ 规则 /
+  群聊规则；本轮消息与「谁 @ 了我」走动态段（`_room_event_lines`）。
 - **`competition` 不新造规则文案**：直接读 `contest.prompt_text`（版本化快照，`prompt_version` 一起渲染），
   一级标题去掉、`##`→`####` 嵌入；无 active 参赛返回空串；多赛事按 `(start_date, contest_id)` 排序，
   超 8 场只展开最近 8 场 + `contest_list` 指针；`ContestEntry.account_id` 映射坏了记 gap 行（不静默丢一场）。
@@ -840,11 +846,13 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
   的 `environment_snapshot`，只组装时调一次）给 owner / 本金池 / 比赛账户 / 订阅 / 配置；
   `GET /api/v1/agent/environment/rebuild-key`（`contest_rows`，轻查询，不读 `prompt_text`）每轮调。
   后者仅返回 `competition_signature`，避免每轮把规则全文搬一遍。
-- **`rebuild_key`**：`rebuild_fingerprint(me, competition_signature)` = 对
+- **`rebuild_key`**：`rebuild_fingerprint(me, competition_signature, room_sig)` = 对
   `{v, role, role_kind, trading_enabled, capabilities, mandate, local_tools_allowed, allow_web,
-  owner_user_id, competition, sections, max_chars}` 做 `json.dumps(sort_keys)` 后 sha256 前 12 位。
+  owner_user_id, competition, room, sections, max_chars}` 做 `json.dumps(sort_keys)` 后 sha256 前 12 位。
+  `room` 是 `room_prompt_signature(payload)`：`(room_id, room_name, sorted(members))` 哈希，
+  DM / 交易轮为空串；换房间 / 改名 / 成员进出 → 重建（2026-12-04，`PROMPT_BUILD_VERSION` 5→6）。
   **不含** brief / 打法文案 / 订阅 / 盯盘 / 净值名次——这些变只通知（S2a），不重建（owner 拍板：
-  不为文案更新扔掉 18 万 token 前缀缓存）。`PROMPT_BUILD_VERSION = 1`，段结构再变就 +1。
+  不为文案更新扔掉 18 万 token 前缀缓存）。`PROMPT_BUILD_VERSION = 6`，段结构再变就 +1。
 - **`competition_signature`**：每场取 `(contest_id, account_id, account_name, prompt_version)`，
   按 `(contest_id, account_id or 0)` 排序后哈希；无参赛 = 空串。报名 / 退赛 / 结算 / 换比赛账户 /
   规则升版 → 签名变 → 重建；赛事改名、净值名次资金变 → 不变。

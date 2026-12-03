@@ -5519,3 +5519,12 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - 无数据库迁移与 Listener 变更。回归覆盖路径校验、未登录/跨 agent 隔离、文件缺失、Markdown/原文转义、空正文、加载/错误态与分组展示。
 - 验证：后端记忆与接口契约 59 项、前端全部 321 项测试通过，typecheck/lint/build 与文档检查通过；浏览器实测完整快照、Markdown/原文切换、键盘打开与 390px 布局。
 - 主题记忆区域在尚无上传文件时也显示；补充递归扫描、上传、服务端清单与全文读取的串联回归，覆盖 memory/ 的中文路径和多级子目录。
+
+### 2026-12-04 · 群聊 room 语境进 prompt（@ 能力 + 成员）
+
+- 群聊轮新增条件静态段 `room`（`prompt.py` 的 `ROOM_SECTION_KEY`）：房间名 + room_id、自己的身份、房内其他成员显示名、@ 的唤醒语义（@ 谁就定向唤醒谁、不 @ 只落库）、群聊规则（说结论、不替别人下单）。它紧跟 `owner` 段，`STATIC_SECTION_KEYS` 含它但 `PROMPT_SECTION_KEYS` 不含——room 层不是角色档位可配的 12 段人设；payload 没有 `room_id` 时整段不出现，DM / 交易轮 prompt 逐字节不变。
+- 为什么这只解决 owner 实测的问题：alpha 被 @ 能醒，但让它 @beta 时它不 @——prompt 层从没告诉它「@ = 唤醒能力」「房里都有谁」。成员名单原先只在 `human.directive` / `room.digest` 的 payload 里，`room.mention` 只有 UUID；这次给 `room.mention` 补 `members` 与 `from_agent_name`，被 @ 的 agent 才可能把「@小北」和 beta 对上。
+- 注入时机：room 段跨轮稳定（成员进出才变）→ 进静态层吃前缀缓存；会变的部分（本轮消息、谁 @ 了我、要不要 `room_noop`）走动态层 `_room_event_lines`，`_directive_lines` 对三类 room 事件渲染人话，不再以 dict repr 打印 payload。
+- 重建键：`room_prompt_signature(payload)` 哈希 `(room_id, room_name, sorted(members))`，进 `rebuild_fingerprint(me, competition_sig, room_sig)`；daemon `_context` 与 `prompt_snapshot.issue_prompt` 用同一个派生函数。换房间 / 改名 / 成员进出触发重建，成员顺序变化不触发。`PROMPT_BUILD_VERSION` 5 → 6，存量会话（含 DM）下次唤醒各重建一次，一次性成本。
+- 范围外改动（原因）：`room.mention` payload 加两个字段（room 语境的唯一来源），同步 `docs/event-catalog.md`；`docs/design/agent-room-event-hub.md` §3.3 / §5.1 记落地状态；`docs/prompt-management.md`、`docs/agent-listener.md` 的段清单与 `rebuild_key` 口径同步（否则文档说「STATIC 与 PROMPT_SECTION_KEYS 相等」与代码矛盾）。独立 room session（设计断点 9）**不在本片**。
+- 验证：新增 `backend/tests/test_prompt_room.py` 9 条（成员与 @ 规则、DM/行情轮无 room 段、静态段不含消息内容、mention/digest 动态渲染、签名对房间/成员/顺序的敏感度、指纹含 room、认领回执链路）；`test_prompt_section_keys_sync.py` / `test_prompt_environment_sections.py` / `test_prompt_layering.py` / `test_room_mention.py` 按新契约更新断言；相关 7 个文件 138 passed，`test_server_prompt_snapshot.py` 等 6 个文件 164 passed / 4 skipped；ruff、mypy、`scripts/check_docs.py` 通过。

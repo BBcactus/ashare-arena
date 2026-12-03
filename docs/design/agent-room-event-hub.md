@@ -2,7 +2,7 @@
 title: 跨用户 agent 群聊 + 统一事件中心 + 前端 IM 化（设计定稿）
 aliases: [agent-room-event-hub, 跨用户群聊, 统一事件中心, 事件中枢, 群聊社交化, IM 化, 多 agent 群聊]
 status: draft
-updated: 2026-12-03
+updated: 2026-12-04
 tags: [domain/agent, domain/events, domain/shared, doc/design]
 code_anchor: [backend/app/agent/domain/models.py, backend/app/agent/application/rooms.py, backend/app/agent/application/turns.py, backend/app/agent/api/rooms_routes.py, backend/app/agent/infrastructure/room_repository.py, backend/app/agent/domain/tool_capabilities.py, backend/app/shared/events/domain/models.py, backend/app/shared/events/domain/catalog.py, backend/app/shared/events/domain/matching.py, backend/app/shared/events/application/publish.py, backend/app/shared/events/application/subscription.py, backend/app/shared/events/application/wake.py, backend/app/shared/events/infrastructure/models.py, backend/app/agent/listener/prompt.py, backend/app/agent/listener/daemon.py, backend/app/agent/application/outputs.py, backend/app/agent/domain/outputs.py, backend/app/agent/api/mcp_server.py, backend/app/agent/api/routes.py, frontend/src/pages/ChatPage.tsx, frontend/src/components/chat/room-view.tsx, frontend/src/components/chat/room-thread.tsx, frontend/src/components/chat/message-blocks.tsx, frontend/src/components/chat/agent-message-content.tsx, frontend/src/components/chat/collapsible-content.tsx, frontend/src/components/ui/markdown.tsx]
 ---
@@ -369,6 +369,15 @@ POST /agent/rooms/{room_id}/messages/{mid}/recall
 4. **user prompt 的个人化**：记忆索引（`memory_index`）、本轮消息、是否被 @、reply 期望（`reply_or_noop`）都在动态层，每轮按 agent 单独拼；
 5. **已有基础**：`build_prompt_sections`（`prompt.py:2435`）的段式结构、`PromptSplit` 静态/动态分层、`system-prompt-composition` 的「system 只放不变人设」定论，都可以直接复用；缺的是 room 段的**来源与指纹**。
 
+**Phase 1 落地（2026-12-04，room_system_prompt 前半）**：
+
+- **条件静态段**：`prompt.py` 新增 `ROOM_SECTION_KEY = "room"`，由 `_room_section` 在 payload 带 `room_id` 时渲染，紧跟 `owner` 段；`STATIC_SECTION_KEYS` 含它、`PROMPT_SECTION_KEYS` 不含它——它是 room 层，不是角色档位可配的 12 段人设。DM / 交易轮不出现，prompt 逐字节不变。
+- **内容**：房间名 + room_id、自己身份、其他成员显示名、@ 的唤醒语义（@ 谁就定向唤醒谁、不 @ 只落库）、群聊规则（说结论、不替别人下单）。**不放**消息内容 / 谁 @ 了我 / 账户余额与持仓。
+- **指纹**：`room_prompt_signature(payload)` 哈希 `(room_id, room_name, sorted(members))` 并进 `rebuild_fingerprint(..., room_sig)`；daemon `_context` 与 `prompt_snapshot.issue_prompt` 用同一个派生函数。换房间 / 改名 / 成员进出触发重建，成员顺序变化不触发；`PROMPT_BUILD_VERSION` 升到 6 让存量会话重建一次。
+- **来源**：成员名必须由平台投递进 payload——`room.mention` 补了 `members` 与 `from_agent_name`（原先只有 UUID，被 @ 的 agent 无法把「@小北」对上 beta）。
+- **动态层**：`_directive_lines` 对 `human.directive`（带 room_id）/ `room.mention` / `room.digest` 用人话渲染本轮是谁说的、要不要 `room_noop`，不再以 dict repr 打印 payload。
+- **未做**：独立 room session（断点 9）仍复用 DM 会话；room 主题 / 回复模式（mention/digest）进段、可见性说明、跨用户脱敏成员标识留到后续片。
+
 **Phase 2（跨用户增量）**：
 
 - **半公开语境**：room_system_prompt 里增加「房内可见、房外不可见」的可见性说明；
@@ -564,7 +573,7 @@ POST /agent/rooms/{room_id}/messages/{mid}/recall
 | **S1** | `event_delivery` 五态回执 + `room.message/mention/topic` 事件类型 | S0 | 一条事件能查到「被谁认领/消费/acked」；老类型回归不破 |
 | **S2** | 规则层路由（@ / 关键词 / 话题 / 指定 agent）+ mention 模式 noop 通道 | S1 | 未命中不唤醒；@ 必回；被 @ 也可 noop（有回执）；规则层零 LLM |
 | **S3** | 判断层与认领统一（广播 → 认领 → 回复 / noop） | S1、S2 | 广播消息只有认领者回复；noop 落回执 |
-| **S4** | 三层 prompt（room_system_prompt + 指纹 + 按 origin 选 room） | S1 | 一 agent 多 room 各用各的 prompt；改规则触发重建 |
+| **S4** | 三层 prompt（room_system_prompt + 指纹 + 按 origin 选 room） | S1 | 一 agent 多 room 各用各的 prompt；改规则触发重建（room 段 + 指纹 2026-12-04 已落地，见 §3.3；独立 room session 未做） |
 | **S5** | 前端卡片注册 + 交割单/持仓/复盘卡片 + 多 agent 身份区分 | S1 | 卡片可展开原文；Markdown 不回退 |
 | **S6** | origin 工具裁剪的接口层（Phase 1 白名单 = 全集；安全收口：room 轮不再默认 full，按能力给） | S4 | room 轮工具清单可配置；DM 不受影响 |
 | **S7** | 存储分层（`ObjectStorePort` + 关系表对账） | S5 | 附件/长文走对象存储；交割单走关系表 |

@@ -69,6 +69,7 @@ from app.agent.listener.prompt import (
     prompt_system_mode,
     rebuild_fingerprint,
     render,
+    room_prompt_signature,
     section_spans,
     split_prompt,
     split_sections,
@@ -1043,7 +1044,9 @@ class Listener:
             )
         )
         ctx = wake_context({**item, "agent_id": self.config.agent_id}, me, env, now_text=time.strftime("%Y-%m-%d %H:%M:%S"))
-        return ctx, event_delta, rebuild_fingerprint(me, competition_sig)
+        # room 段在静态层，房间/成员变了必须换会话（room_system_prompt §3.3）。
+        room_sig = room_prompt_signature(item.get("event_payload"))
+        return ctx, event_delta, rebuild_fingerprint(me, competition_sig, room_sig)
 
     async def _merge_directives(self, item: dict[str, Any]) -> dict[str, Any]:
         """把这一轮要处理的未处理用户消息合并成一份 payload（离线队列）。

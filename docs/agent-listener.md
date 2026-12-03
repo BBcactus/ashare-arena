@@ -328,7 +328,7 @@ listener 不知道别人的账，判在服务端认领时（口径与理由见 [
 |---|---|
 | `daemon.py` | 主循环：单实例锁（Windows `msvcrt` / POSIX `flock`）→ 认领 → 串行唤起 → `wake.done`；SSE 断线退避 1s/5s/30s/60s 重连，轮询兜底 `--poll-interval`（默认 120s）。**锁固定在 `~/.arena-runs/listener-{agent-<id>}.lock`，与启动目录、apikey 都无关**（跟着 `--workdir` 走会挡不住换目录双跑；跟着 apikey 指纹走会挡不住重装换 key 双跑，见 §13.6 坑 4）。`agent_id` 未知时先解析身份再抢锁 |
 | `client.py` | `ArenaClient`：`claim` / `done` / `me` / `desk` / `notes` / `stream_wakes`（SSE，读超时 60s > 服务端心跳 15s） |
-| `prompt.py` | 分段 prompt（system 12 段：平台 / 你是谁 / owner 与账户 / 比赛 / 角色 / 打法 / 能做什么 / 工作区与长期记忆 / 工具 / 订阅 / 当前配置 / 收尾；动态段：现在什么情况 / owner 持久指令）+ 事件计数提示；**记忆与事件内容不注入**（S4，由 `desk_get` / `note_list` / `event_list` 拉）；`access=held` 时第 2 段写明「连续竞价内限量自主（带 N）+ 竞价与非交易时段不可下」；「你是谁」段含**角色设定**块（`/agent/me` 的 brief 五区块 + style + horizon + 允许板块/允许打法/禁止，只渲染非空字段，位于 mandate 硬边界之前；非交易角色不渲染交易约束）。允许板块来自默认账户 `rules.allowed_boards`（空→主板，fail-closed）；允许打法空 → 「不限」；板块/打法行属半稳段，`who` 静态前缀不含任何板块/数字（item 275-S4） |
+| `prompt.py` | 分段 prompt（system 12 段：平台 / 你是谁 / owner 与账户 / 比赛 / 角色 / 打法 / 能做什么 / 工作区与长期记忆 / 工具 / 订阅 / 当前配置 / 收尾；动态段：现在什么情况 / owner 持久指令）+ 事件计数提示；**记忆与事件内容不注入**（S4，由 `desk_get` / `note_list` / `event_list` 拉）；`access=held` 时第 2 段写明「连续竞价内限量自主（带 N）+ 竞价与非交易时段不可下」；「你是谁」段含**角色设定**块（`/agent/me` 的 brief 五区块 + style + horizon + 允许板块/允许打法/禁止，只渲染非空字段，位于 mandate 硬边界之前；非交易角色不渲染交易约束）。允许板块来自默认账户 `rules.allowed_boards`（空→主板，fail-closed）；允许打法空 → 「不限」；板块/打法行属半稳段，`who` 静态前缀不含任何板块/数字（item 275-S4）。群聊轮另加条件静态段 `room`（房间名 + 成员 + @ 唤醒规则 + 群聊规则，紧跟 `owner`；payload 无 `room_id` 时不出现），room 指纹进 `rebuild_key`（`docs/design/agent-room-event-hub.md` §3.3） |
 | `runner.py` | `CliPreset` + `run_cli`：prompt 走 stdin、stdout/stderr 落会话目录、超时 kill；预设 `claude -p --output-format stream-json --verbose`、`codex exec -`、`echo`（自测） |
 | `__main__.py` | `python -m app.agent.listener --base-url ... --cli claude --agent-id d51d9b8e-4a3b-4733-9f2c-000000000003 --api-key-file ~/.arena-runs/agent-d51d9b8e-4a3b-4733-9f2c-000000000003/api-key --workdir ~/.arena-runs` |
 
@@ -1543,10 +1543,10 @@ dynamic 每轮都变。S4 起 `situation` 只保留「自上次唤醒新增 N �
 - **判据：`rebuild_key`，不是静态文本**（item 273 S1）：system 段从 3 段扩到 12 段（`platform` / `who` /
   `owner` / `competition` / `role` / `playbook` / `capabilities` / `workspace` / `tools` /
   `subscriptions` / `config` / `closing`），每轮重生一次静态文本，但**要不要换会话**只看
-  `prompt.rebuild_fingerprint(me, competition_signature)`（sha256 前 12 位）：它哈希权限边界（role_kind /
+  `prompt.rebuild_fingerprint(me, competition_signature, room_sig)`（sha256 前 12 位）：它哈希权限边界（role_kind /
   trading_enabled / capabilities / mandate / local_tools_allowed / allow_web）、账户归属（`owner_user_id`）、
   参赛签名（`contest_id + account_id + account_name + prompt_version`）与 `prompt_profile.sections` /
-  `max_chars`，**不哈希** brief / 打法文案 / 订阅 / 盯盘 / 净值名次。于是「改一句角色描述」「多订阅一类事件」
+  `max_chars`，以及群聊轮的 `room_sig`（房间 + 成员；DM 轮为空串）。**不哈希** brief / 打法文案 / 订阅 / 盯盘 / 净值名次。于是「改一句角色描述」「多订阅一类事件」
   只通知不重建（owner 拍板：文案更新不值得扔掉前缀缓存），而「改 mandate」「换 owner」「报名/退赛/升版规则」
   必须重建。记录 JSON 键 `sh` → `rk`（CLI 裸键前缀 `sh:` → `rk:`），`decode_record` 读
   `data.get("rk", data.get("sh", ""))`——老记录存的是静态文本哈希，算法不同必然不等，**每个 agent 首次唤醒

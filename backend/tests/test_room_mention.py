@@ -178,6 +178,10 @@ async def test_agent_reply_mention_publishes_targeted_room_mention() -> None:
     assert payload["room_name"] == "早盘"
     assert payload["message_id"] == fact["message"]["id"]
     assert payload["from_agent_id"] == ALPHA
+    # 房间语境：被 @ 的 beta 醒来后要靠这两个字段把「@小北」和 agent 对上
+    # （room_system_prompt，设计 §3.3）
+    assert payload["from_agent_name"] == "阿戊"
+    assert payload["members"] == ["阿戊", "小北"]
     assert payload["to_agent_ids"] == [BETA]
     assert payload["content"] == "@小北 银行怎么看？"
     # 被 @ 的人回复时带回去的 batch：解析得回 (房间, 自己)，答复才能写回同一个房间

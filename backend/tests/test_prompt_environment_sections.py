@@ -309,8 +309,9 @@ def test_signature_changes_when_entry_disappears() -> None:
 def test_rebuild_fingerprint_includes_competition_signature() -> None:
     me = _me()
     assert rebuild_fingerprint(me, "sig-a") != rebuild_fingerprint(me, "sig-b")
-    # v5（item 392）：capabilities 段补「主动用机制」、新增 workspace 段，必须让存量会话重建
-    assert PROMPT_BUILD_VERSION == 5
+    # v6（room_system_prompt）：新增条件静态段 `room`，指纹 payload 多一个 `room` 键，
+    # 必须让存量会话（含 DM 会话）重建一次
+    assert PROMPT_BUILD_VERSION == 6
 
 
 def test_rebuild_fingerprint_tracks_role_and_playbook_prompt_content() -> None:

@@ -234,7 +234,9 @@ def test_static_sections_are_the_full_system_set() -> None:
     static_keys = [section.key for section in split.sections if section.key in STATIC_SECTION_KEYS]
 
     assert static_keys == list(PROMPT_SECTION_KEYS)
-    assert STATIC_SECTION_KEYS <= set(PROMPT_SECTION_KEYS)
+    # 12 段都在静态集里；静态集还多一个条件段 `room`（群聊轮才有，本 fixture 没有）。
+    assert set(PROMPT_SECTION_KEYS) <= STATIC_SECTION_KEYS
+    assert STATIC_SECTION_KEYS - set(PROMPT_SECTION_KEYS) == {"room"}
 
 
 def test_conditional_sections_disappear_without_environment() -> None:

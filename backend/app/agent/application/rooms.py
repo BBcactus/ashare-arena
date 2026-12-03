@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
@@ -113,6 +114,8 @@ async def publish_room_mentions(
     targets: list[UUID],
     content: str,
     now: datetime,
+    members: Sequence[str] = (),
+    from_agent_name: str = "",
     commit: bool = True,
 ) -> tuple[list[UUID], list[UUID]]:
     """逐人投 `room.mention`（P0 定向），返回 `(已投递, 撞配额被跳过)`。
@@ -120,6 +123,10 @@ async def publish_room_mentions(
     为什么一人一条而不是一条多目标：`matching.targeted_away` 只认单一
     `payload.target_agent_id`，多目标事件会被投给整房（等于广播）。`to_agent_ids`
     仍写全量，读侧一眼能看到这一句 @ 了谁。
+
+    `members` / `from_agent_name`：被 @ 的那个 agent 醒来后要靠 prompt 里的房间语境
+    决定「要不要 @ 回去」，所以 payload 必须自带成员显示名与发送者名字——只给 UUID
+    它没法把 `@小北` 和 `beta` 对上（room_system_prompt，设计 §3.3）。
 
     配额是这条链路上**唯一**的限流：`room.mention` 是 P0，静默时段 / 唤醒笔数 /
     token 三闸都不拦它（见 `publish.py` 的 P0 分支）。撞配额时静默丢弃并回报给调用方，
@@ -148,7 +155,10 @@ async def publish_room_mentions(
                     "room_id": room.id,
                     "room_name": room.name,
                     "message_id": message.id,
+                    # 房间语境：成员显示名 + 发送者名字（prompt 的 room 段据此列出房里都有谁）
+                    "members": list(members),
                     "from_agent_id": from_agent_id,
+                    "from_agent_name": from_agent_name,
                     "to_agent_ids": list(targets),
                     "content": content,
                     # 被 @ 的人回复时原样带回：turns 据此找回房间，且同一条 @ 的回复
@@ -977,11 +987,12 @@ class AppendRoomAgentReply:
                 return {"message": existing.to_payload(), "deduped": True}
         # 同一份 @ 目标同时用于落库（消息的 mentions）和投递：解析两次可能不一致，
         # 而且多查一次目录。不产事件的老路径保持 `mentions=None`（与改动前一致）。
-        targets = (
-            await self._mention_targets(room, text, agent_id=agent_id)
-            if self.events is not None
-            else None
-        )
+        # 目录查询顺带把成员显示名带出来，供 `room.mention` 的 room 语境使用
+        # （被 @ 的 agent 醒来后要知道房里都有谁、刚才是谁 @ 的它）。
+        if self.events is not None:
+            targets, names = await self._mention_targets(room, text, agent_id=agent_id)
+        else:
+            targets, names = None, {}
         message = await self.repo.append_message(
             room_id=room_id,
             sender=RoomSender.AGENT,
@@ -1003,6 +1014,8 @@ class AppendRoomAgentReply:
             await self._publish(
                 room=room, message=message, agent_id=agent_id, text=text,
                 targets=targets or [], batch_id=batch_id, now=now or datetime.now(UTC),
+                members=[names[item] for item in room.agent_ids if item in names],
+                from_agent_name=names.get(agent_id, ""),
                 commit=commit,
             )
         )
@@ -1010,14 +1023,21 @@ class AppendRoomAgentReply:
 
     async def _mention_targets(
         self, room: ChatRoom, text: str, *, agent_id: UUID
-    ) -> list[UUID]:
-        """正文里 @ 到的房内**其他**成员（@ 自己不算，避免自己叫醒自己）。"""
+    ) -> tuple[list[UUID], dict[UUID, str]]:
+        """正文里 @ 到的房内**其他**成员（@ 自己不算，避免自己叫醒自己）+ 成员显示名。
+
+        名字表和 targets 用同一次目录查询：分两次查会多一次 RPC，也可能拿到不一致的
+        快照（`@` 解析一套名字、payload 里另一套名字）。
+        """
         names = await member_names(self.directory, room)
-        return [
-            target
-            for target in parse_mentions(text, names)
-            if target in room.agent_ids and target != agent_id
-        ]
+        return (
+            [
+                target
+                for target in parse_mentions(text, names)
+                if target in room.agent_ids and target != agent_id
+            ],
+            names,
+        )
 
     async def _publish(
         self,
@@ -1029,6 +1049,8 @@ class AppendRoomAgentReply:
         targets: list[UUID],
         batch_id: str | None,
         now: datetime,
+        members: Sequence[str] = (),
+        from_agent_name: str = "",
         commit: bool = True,
     ) -> dict:
         if targets:
@@ -1040,6 +1062,8 @@ class AppendRoomAgentReply:
                 targets=targets,
                 content=text,
                 now=now,
+                members=members,
+                from_agent_name=from_agent_name,
                 commit=commit,
             )
             return {
@@ -1152,6 +1176,8 @@ class CreateRoomMention:
             targets=targets,
             content=text,
             now=moment,
+            members=[names[item] for item in room.agent_ids if item in names],
+            from_agent_name=names.get(agent_id, ""),
         )
         return {
             "room_id": room.id,

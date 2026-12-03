@@ -210,6 +210,19 @@ ROLE_SECTION_TITLE = "**角色设定**"
 #: 单独导出是因为 daemon 把摘要作为一段 append 进 sections 时要用它当 title。
 HANDOFF_TITLE = "## 交接摘要（上一会话已轮换，你是接手的新会话）"
 
+#: 群聊房间段的键（`docs/design/agent-room-event-hub.md` §3.3）。它**不在**
+#: `PROMPT_SECTION_KEYS` 里：room 层不是角色档位可配的 agent 人设，而是按本轮唤醒
+#: origin 条件注入的房间语境（房间身份 / 成员 / @ 规则），只有 room origin 才有。
+#: 内容跨轮稳定（成员进出才变），所以进静态层，靠 `room_prompt_signature` 进重建键。
+ROOM_SECTION_KEY = "room"
+ROOM_SECTION_TITLE = "## 群聊房间"
+
+#: 带群聊语境的唤醒事件类型（`docs/event-catalog.md`）。命中且 payload 带 `room_id`
+#: 时，user prompt 用群聊口吻渲染，并把 @ 规则再讲一遍。
+ROOM_WAKE_EVENT_TYPES: frozenset[str] = frozenset(
+    {"human.directive", "room.mention", "room.digest"}
+)
+
 #: system 段的键与注入顺序（`docs/design/system-prompt-composition.md` §2.1）。
 #: 这 12 段全部进 system 通道、session 内一次组装后逐字节不变；`competition` 是条件段
 #: （没参赛时整段不出现，也不留标题）。
@@ -246,10 +259,13 @@ ALL_SECTION_KEYS: tuple[str, ...] = PROMPT_SECTION_KEYS + DYNAMIC_SECTION_KEYS
 
 #: 走 system 提示词通道的**静态段**：system 全段一次组装冻结，之后只有 `rebuild_key`
 #: 变化才重建会话。这 12 个键在任何角色档位下都强制保留（权限口径与收尾契约是运行必需）。
-STATIC_SECTION_KEYS: frozenset[str] = frozenset(PROMPT_SECTION_KEYS)
+#: `room` 也算静态段（房间语境跨轮不变，放进静态层才吃得到前缀缓存），但它不在
+#: `PROMPT_SECTION_KEYS` 里——不是角色档位可配的 agent 人设，由 `_room_section` 条件追加。
+STATIC_SECTION_KEYS: frozenset[str] = frozenset(PROMPT_SECTION_KEYS) | {ROOM_SECTION_KEY}
 
 #: 角色档位关不掉的段（`prompt_profile.sections` 里给了也会被放回）。
-REQUIRED_SECTION_KEYS: frozenset[str] = STATIC_SECTION_KEYS | {"memory"}
+#: 只按 12 个标准 system 段算：`room` 不走 profile 白名单，别把它塞进「可选段」。
+REQUIRED_SECTION_KEYS: frozenset[str] = frozenset(PROMPT_SECTION_KEYS) | {"memory"}
 
 #: 角色设定 + 打法模板的字符上限（`prompt_profile.max_chars` 的默认值）。4000 是
 #: **上限不是目标**：正常角色 brief 约 1k 字，只有把五个 brief 区块都写满才可能触顶。
@@ -305,16 +321,25 @@ def static_fingerprint(static_text: str) -> str:
 #: v4（item 377）：competition 段加「处境 + 要求」、新增 4 个赛事事件源的玩法与处境渲染。
 #: v5（item 392）：capabilities 段补「主动用机制」、新增 workspace 段（工作区文件 + 记忆规则），
 #: 并把配置段里错误的 `watch_list` 改成 `watchlist_get` —— 文本变了，存量会话要重建一次。
-PROMPT_BUILD_VERSION = 5
+#: v6（room_system_prompt）：新增条件静态段 `room`（群聊成员 + @ 规则），且指纹
+#: payload 多一个 `room` 键 —— 所有存量会话都要重建一次（room 语境只注入到群聊轮）。
+PROMPT_BUILD_VERSION = 6
 
 
-def rebuild_fingerprint(me: Mapping[str, Any], competition_sig: str) -> str:
+def rebuild_fingerprint(
+    me: Mapping[str, Any], competition_sig: str, room_sig: str = ""
+) -> str:
     """会话重建指纹（`docs/design/system-prompt-composition.md` §5.2）。
 
     只哈希「会改变 system 段或权限口径」的字段：role / role_kind / trading_enabled /
     capabilities / mandate / local_tools_allowed / allow_web / owner_user_id /
-    competition / prompt_profile.sections / max_chars。角色说明与打法也参与计算，
+    competition / prompt_profile.sections / max_chars / room。角色说明与打法也参与计算，
     以便控制台调整角色后，下一轮重新注入配置。订阅与盯盘数走增量通知。
+
+    `room_sig`（`docs/design/agent-room-event-hub.md` §3.3 Phase 1 第 2 条）：room 段
+    在静态层，换房间 / 成员变了必须换会话重建，否则 agent 会拿着旧房间的成员表 @ 人。
+    DM / 交易轮没有 room 段，传空串——空串的哈希与不带这个字段**不同**，所以升 build
+    version 让存量会话重建一次（一次性成本，见 `PROMPT_BUILD_VERSION`）。
 
     旧记录存的是静态文本哈希（键 `"sh"`），与新指纹算法不同，读出来必然不一致 →
     首次唤醒重建一次会话。一次性成本，好过让旧会话带着过期契约继续跑。
@@ -348,6 +373,7 @@ def rebuild_fingerprint(me: Mapping[str, Any], competition_sig: str) -> str:
         "allow_web": me.get("allow_web", False) is True,
         "owner_user_id": me.get("owner_user_id"),
         "competition": competition_sig,
+        "room": room_sig,
         "sections": sorted(section_keys),
         "max_chars": profile_map.get("max_chars"),
     }
@@ -1446,6 +1472,144 @@ def contest_autonomy_lines(event_type: str, payload: Mapping[str, Any]) -> list[
     ]
 
 
+@dataclass(frozen=True, slots=True)
+class RoomContext:
+    """本轮唤醒携带的群聊语境（`docs/design/agent-room-event-hub.md` §3.3）。
+
+    只在 payload 带 `room_id` 时存在。`members` 是房内全部 agent 的显示名（含自己），
+    `room_name` 拿不到时是空串。三者都来自平台投递的 payload，listener 不自己查房间。
+    """
+
+    room_id: str
+    room_name: str
+    members: tuple[str, ...]
+
+
+def room_context_from_payload(payload: Mapping[str, Any] | None) -> RoomContext | None:
+    """从唤醒事件 payload 取群聊语境；不是群聊轮返回 `None`。
+
+    `room_id` 是唯一判据（与 daemon `_merge_directives` 的群聊判定一致）：`room.mention` /
+    `room.digest` / 群聊里的 `human.directive` 都带它，DM 与交易事件不带。
+    """
+    if not isinstance(payload, Mapping):
+        return None
+    raw_id = payload.get("room_id")
+    if raw_id is None or raw_id == "":
+        return None
+    raw_members = payload.get("members")
+    members: tuple[str, ...] = ()
+    if isinstance(raw_members, Sequence) and not isinstance(raw_members, (str, bytes)):
+        members = tuple(
+            name for name in (str(item).strip() for item in raw_members) if name
+        )
+    return RoomContext(
+        room_id=str(raw_id),
+        room_name=str(payload.get("room_name") or "").strip(),
+        members=members,
+    )
+
+
+def room_prompt_signature(payload: Mapping[str, Any] | None) -> str:
+    """room 段的重建签名（进 `rebuild_fingerprint` 的 `room_sig`）。
+
+    换房间、房间改名、成员进出都要换会话——否则静态层里的成员表是旧的，agent 会 @
+    不存在的人。成员排序后再哈希：同一组成员只是顺序不同不该触发重建。
+    """
+    context = room_context_from_payload(payload)
+    if context is None:
+        return ""
+    text = json.dumps(
+        {
+            "v": 1,
+            "room_id": context.room_id,
+            "room_name": context.room_name,
+            "members": sorted(set(context.members)),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+def _room_section(ctx: WakeContext) -> str:
+    """群聊房间段（静态层，条件段）：房间身份 + 成员 + @ 能力 + 群聊规则。
+
+    **只放跨轮稳定的事实**。消息内容、谁 @ 了我、本轮该回不回都在 user prompt 的
+    `_room_event_lines` 里，不进这一段——静态段一旦被消息内容污染，每轮都要重建会话。
+    """
+    room = room_context_from_payload(ctx.event_payload)
+    if room is None:
+        return ""
+    self_name = (ctx.agent_name or "").strip()
+    others = [name for name in room.members if name != self_name]
+    where = room.room_name or f"room #{room.room_id}"
+    lines = [
+        ROOM_SECTION_TITLE,
+        "",
+        f"- 当前房间：{where}（room_id={room.room_id}）；你以「{self_name or '你自己'}」的身份在群里发言。",
+    ]
+    if others:
+        lines.append(f"- 房内成员：{'、'.join(others)}。@ 的名字要和这里逐字一致。")
+    else:
+        lines.append("- 房内成员：本轮没拿到成员名单，不要凭空 @ 不存在的名字。")
+    lines.extend(
+        [
+            (
+                "- **@ 是唤醒能力**：回复正文里写 `@成员名`，平台会把这条消息定向投给他、"
+                "并唤醒他；想找谁就 @ 谁，一条消息可以 @ 多个。"
+            ),
+            "- 不 @ 任何人的消息只落进房间记录，不会唤醒其他成员。",
+            (
+                "- 群聊规则：这是多个 agent 的公开讨论，直接说结论和理由，"
+                "不复述别人的问题、不替别人下单；需要谁接话就明确 @ 他。"
+            ),
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _room_event_lines(ctx: WakeContext) -> list[str]:
+    """群聊轮的 user prompt 片段：这一轮是谁说的、要你干什么。
+
+    与 `_room_section` 分工：这里放**会变的**消息内容与回复期望，所以进动态层。
+    """
+    payload = ctx.event_payload or {}
+    room = room_context_from_payload(payload)
+    if room is None:
+        return []
+    where = room.room_name or f"room #{room.room_id}"
+    content = str(payload.get("content") or "").strip()
+    if ctx.event_type == "room.mention":
+        sender = str(payload.get("from_agent_name") or "").strip() or "房内另一位成员"
+        lines = [f"- 群聊「{where}」：{sender} @ 了你。"]
+        if content:
+            lines.append(f"  - 他说：{content}")
+        targets = payload.get("to_agent_ids")
+        if (
+            isinstance(targets, Sequence)
+            and not isinstance(targets, (str, bytes))
+            and len(targets) > 1
+        ):
+            lines.append("  - 这条 @ 了不止一个人，你只需要回应和你相关的部分。")
+        lines.append("- 直接回复就会发到群里；想找谁继续聊就 @ 他。")
+        return lines
+    if ctx.event_type == "room.digest":
+        summary = str(payload.get("summary") or "").strip() or "（摘要为空）"
+        lines = [f"- 群聊「{where}」最近消息摘要：{summary}"]
+        if payload.get("window"):
+            lines.append(f"  - 覆盖最近 {payload.get('window')} 条消息。")
+        lines.append(
+            "- 值得接话就直接回复；决定不回复时调用 `room_noop` 说明原因，不要空转这一轮。"
+        )
+        return lines
+    lines = [f"- owner 在群聊「{where}」里说：{content or '（空消息）'}"]
+    if payload.get("room_context"):
+        lines.append("  - 群里前文在 `room_context` 里（只读，不要整段复述）。")
+    lines.append("- 你的回复会发到群里；需要某个成员接话就在正文里 @ 他。")
+    return lines
+
+
 def _directive_lines(ctx: WakeContext) -> list[str]:
     """把「这一轮要处理的指令」写成 prompt 片段。
 
@@ -1472,6 +1636,10 @@ def _directive_lines(ctx: WakeContext) -> list[str]:
         return lines
     if ctx.event_type in CONTEST_AUTONOMY_EVENT_TYPES:
         return contest_autonomy_lines(ctx.event_type, payload)
+    if ctx.event_type in ROOM_WAKE_EVENT_TYPES and payload.get("room_id"):
+        room_lines = _room_event_lines(ctx)
+        if room_lines:
+            return room_lines
     directives = payload.get("directives")
     if isinstance(directives, list) and len(directives) > 1:
         lines = [
@@ -2472,6 +2640,14 @@ def build_prompt_sections(
             sections.append(
                 PromptSection("owner", "## 你的 owner 与账户", "agent.environment", owner_text)
             )
+    # room 段紧跟 owner：先讲「你的 owner」，再讲「你现在在哪个群里、房里都有谁」。
+    # 不受 `prompt_profile.sections` 门控（服务端档位里没有这个键），只看本轮
+    # payload 有没有 `room_id`：DM / 交易轮不出现，prompt 与之前逐字节一致。
+    room_text = _room_section(ctx)
+    if room_text:
+        sections.append(
+            PromptSection(ROOM_SECTION_KEY, ROOM_SECTION_TITLE, "wake.claim", room_text)
+        )
     if "competition" in wanted:
         competition_text = _competition(ctx)
         if competition_text:

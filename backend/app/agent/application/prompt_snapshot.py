@@ -21,6 +21,7 @@ from app.agent.listener.prompt import (
     EventDelta,
     build_resume_sections,
     rebuild_fingerprint,
+    room_prompt_signature,
     section_spans,
     split_prompt,
     split_sections,
@@ -95,7 +96,11 @@ async def issue_prompt(
     # `_registered_tools_text(with_descriptions=False)` 只输出工具名（item 368 片 1）。
     # 两者刻意分开——省的是常驻 token，不是重建判定。
     registry_key = json.dumps(descriptions, ensure_ascii=False, sort_keys=True)
-    key = rebuild_fingerprint(me, f"{signature}:{environment_key}:{registry_key}")
+    # room 段在静态层：换房间 / 成员变了要换会话，签名和本地 daemon 用同一个派生函数
+    # （`room_prompt_signature`），否则服务端与本地算出的重建键对不上
+    # （`docs/design/agent-room-event-hub.md` §3.3 Phase 1 第 2 条）。
+    room_sig = room_prompt_signature((run.prompt_claim or {}).get("event_payload"))
+    key = rebuild_fingerprint(me, f"{signature}:{environment_key}:{registry_key}", room_sig)
     notes_hash = (
         hashlib.sha256(owner_notes.encode()).hexdigest()[:12] if owner_notes.strip() else ""
     )

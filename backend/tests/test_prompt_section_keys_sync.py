@@ -34,7 +34,9 @@ def test_static_keys_are_exactly_the_twelve_system_sections() -> None:
         "config",
         "closing",
     )
-    assert prompt.STATIC_SECTION_KEYS == frozenset(prompt.PROMPT_SECTION_KEYS)
+    # `room` 是条件静态段（群聊轮才有），不进角色档位的 12 段白名单，但确实走 system
+    # 通道——所以 STATIC 比 PROMPT_SECTION_KEYS 多且仅多这一个键。
+    assert prompt.STATIC_SECTION_KEYS == frozenset(prompt.PROMPT_SECTION_KEYS) | {"room"}
 
 
 def test_sections_marks_new_system_keys_static() -> None:
