@@ -6,14 +6,14 @@
 
 这里只给存量 `wake_policy` 补这一条，不动他们已有的订阅。不建表、不加列。
 
-Revision ID: 20261267_room_mention_subscription
+Revision ID: 20261267_mention_subscription
 Revises: 20261266_sector_member_history
 """
 from __future__ import annotations
 
 from alembic import op
 
-revision = "20261267_room_mention_subscription"
+revision = "20261267_mention_subscription"
 down_revision = "20261266_sector_member_history"
 branch_labels = None
 depends_on = None

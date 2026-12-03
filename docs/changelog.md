@@ -18,7 +18,7 @@ code_anchor: []
   推三条重复消息。设计见 `docs/design/event-driven-channels-feishu.md` §4.1–§4.4 / §6 S1。
 - **迁移 `20261268_event_delivery`**：建 `event_delivery`（22 列 + 唯一键
   `(event_id, consumer_kind, consumer_id, mode)` + 三个索引），down_revision 接
-  `20261267_room_mention_subscription`。只建文件，不在共享库跑 upgrade。
+  `20261267_mention_subscription`。只建文件，不在共享库跑 upgrade。
 - **事件中枢**：`EventStorePort.add_deliveries(items)`；SQL 实现批量
   `INSERT ... ON CONFLICT DO NOTHING`，内部通道写终态 `acked` 并补
   `consumed_at/acked_at`，返回新插入行数（重放幂等）。
@@ -43,10 +43,10 @@ code_anchor: []
 - **痛点**：`room.mention` 是 P0，靠 `DEFAULT_SUBSCRIPTIONS`（按 `EVENT_SEVERITY == 0`
   动态收集）只让**新注册** agent 自动订；存量 agent 的 `wake_policy."on"` 在注册时固化，
   不含这条——群里被 @ 时事件照常落库，agent 却不会被叫醒，owner 实测 alpha@beta 卡在这。
-- **迁移 `20261267_room_mention_subscription`**：只对 `wake_policy` 做
+- **迁移 `20261267_mention_subscription`**：只对 `wake_policy` 做
   `"on" || '["room.mention"]'::jsonb`（`@>` 判重，只加不覆盖，不动存量已有订阅）；
   downgrade 反向 `- 'room.mention'`。不建表、不加列、不改 `DEFAULT_SUBSCRIPTIONS`。
-- **验证**：`alembic heads` 单头 `20261267_room_mention_subscription`；迁移链契约测试与
+- **验证**：`alembic heads` 单头 `20261267_mention_subscription`；迁移链契约测试与
   `test_room_mention.py` 绿；`check_docs.py` / `check_changelog_monotonic` 绿。
 - **剩余**：共享开发库需自行 `alembic upgrade head` 后生效，存量 agent 才会开始被 @ 唤醒。
 

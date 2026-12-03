@@ -6,7 +6,7 @@ delivered → claimed → consumed → acked。字段与状态机见
 `docs/design/event-driven-channels-feishu.md` §4.4 / §5.1。
 
 Revision ID: 20261268_event_delivery
-Revises: 20261267_room_mention_subscription
+Revises: 20261267_mention_subscription
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from alembic import op
 
 revision = "20261268_event_delivery"
-down_revision = "20261267_room_mention_subscription"
+down_revision = "20261267_mention_subscription"
 branch_labels = None
 depends_on = None
 
