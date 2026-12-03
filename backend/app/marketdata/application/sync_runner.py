@@ -339,14 +339,17 @@ async def run_sync(
             )
             payload = collected.to_payload()
             if collected.gaps and not collected.inserted:
+                # payload 里已有 "as_of"（ISO 字符串），不能再显式传 as_of，
+                # 否则 TypeError: got multiple values for keyword argument 'as_of'。
+                # 用 collected.as_of（datetime）覆盖，语义与 ok 分支一致。
+                gap_extra = {**payload, "as_of": collected.as_of}
                 tasks.append(
                     (
                         "kline",
                         missing(
                             "；".join(collected.gaps[:3]),
                             evidence=f"kline/get klt=101 fqt=0；source={current_source() or 'unknown'}",
-                            as_of=collected.as_of,
-                            **payload,
+                            **gap_extra,
                         ),
                     )
                 )

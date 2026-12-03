@@ -610,6 +610,10 @@ class TemplateAdapter:
         """写竞价逐笔。返回写入行数；`captured_at` 是抓取时刻。"""
         raise _todo("upsert_auction")
 
+    async def has_auction(self, *, trade_date: date) -> bool:
+        """当天是否已有竞价数据（窗口关后区分「已经采过」与「真缺一天」）。"""
+        raise _todo("has_auction")
+
     # ---- 交易日历 ------------------------------------------------------------
 
     async def get_calendar(self) -> TradingCalendar:

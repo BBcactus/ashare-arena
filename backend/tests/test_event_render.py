@@ -140,3 +140,45 @@ def test_agent_lifecycle_does_not_render_bare_agent_id():
     assert title == "解绑引擎"
     title, _ = render_event("agent.status_changed", {"status": "paused"})
     assert title == "Agent 启停 · 已暂停"
+
+
+def test_order_triggered_renders_condition_and_child_result():
+    title, summary = render_event(
+        "trading.order_triggered",
+        {
+            "code": "600000",
+            "side": "sell",
+            "kind": "oco_stop",
+            "qty": 1000,
+            "child_order_id": 901,
+            "child_status": "submitted",
+            "trigger_snapshot": {"price": "9.49", "change_pct": "-5.10"},
+        },
+    )
+    _assert_shape(title, summary)
+    assert "600000" in title
+    assert "条件触发" in title
+    assert "OCO 止损" in title
+    assert "9.49" in summary
+    assert "-5.10%" in summary
+    assert "901" in summary
+    assert "已提交" in summary
+
+
+def test_order_triggered_renders_rejection_reason():
+    title, summary = render_event(
+        "trading.order_triggered",
+        {
+            "code": "600000",
+            "side": "sell",
+            "kind": "stop_loss",
+            "qty": 1000,
+            "child_status": "rejected",
+            "rejection": {"code": "risk.insufficient_position", "message": "可卖数量不足"},
+        },
+    )
+    _assert_shape(title, summary)
+    assert "止损" in title
+    assert "子单被拒" in summary
+    assert "可卖数量不足" in summary
+    assert "{" not in summary  # 不能只显示 JSON

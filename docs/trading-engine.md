@@ -129,7 +129,7 @@ sequenceDiagram
         alt 非交易时段
             M->>M: 跳过整轮
         else 交易时段
-            M->>Q: 取 submitted|partial 前 50 单<br/>(order by submitted_at, id)
+            M->>Q: 取 submitted|partial 前 50 单<br/>(order by priority, submitted_at, id)
             loop 每单（独立事务）
                 M->>AC: pg_try_advisory_xact_lock(账户)
                 alt 拿不到账户锁
@@ -170,6 +170,21 @@ sequenceDiagram
 | 贴板 | `book.limit_up` / `book.limit_down` / `book.limit_up_queued` / `book.limit_down_queued` / `book.empty_asks` / `book.empty_bids` | 买侧全贴涨停 / 卖侧全贴跌停（在队列中见 §5.1） / 一侧五档空 |
 
 > 铁律：**缺盘口只跳过、不成交，绝不拿「现价」兜底**。停牌/涨停封死时一侧五档为空 → 按「无对手盘」返回，**不拿 0 当价格**。
+
+### 4.1 触发引擎（服务端保护单，S1）
+
+一轮 `_run_once` 的顺序是：`in_session → roll_t1 → TriggerEngine.run_once(now) → list_open_orders → 逐单 apply`。
+触发引擎只做「评估 + 认领 + 下子单」，不碰撮合；子卖单和普通单一样入队，下一轮（或同一轮排在后面的队列）按五档成交。
+
+- **评估**：只扫 `status=armed` 的触发单，用 `quote.as_of` 判新鲜度（> `risk_quote_max_age_seconds` → `quote.stale`）、`trade_date` 判当日；条件成立才进入认领。
+- **认领**（短事务）：`SELECT ... FOR UPDATE` 锁触发单 → 复检 `armed` → `fire_seq += 1`、`status=firing`、写 `child_idempotency_key="protect:{id}:{fire_seq}"` → OCO 兄弟腿置 `paused` → commit。
+- **下单**（另一事务）：调 `place_order(origin="risk_trigger", priority=10, idempotency_key=child_idempotency_key)`。成功 → 回写 `child_live + child_order_id`；抛 `DomainError` → 该腿 `rejected`（持仓不足一类不可自愈拒因）或回到 `armed` 等下一轮（`retry_count ≤ MAX_PROTECTION_RETRY=3`）。
+- **崩溃恢复**：`firing` 停留超过 `FIRE_CLAIM_TIMEOUT=30s` 视为上一轮死在半路；恢复时先按 `child_idempotency_key` 查 `oms_order.idempotency_key`——已存在就接上（open → `child_live`、终态 → 回 `armed`/`rejected`），**绝不重复下单**。
+- **与成交同事务**：买单成交在 `_settle` 里直接把 `pending_fill` 改 `armed`（`reserved_qty = min(qty, filled_qty)`，按成本价解析 pct），卖单成交在同一事务里回写子单终态并按剩余持仓重算组预留。这里只改 `oms_order_trigger`，**不调 `place_order`**，所以不会出现「有成交没保护」或跨事务半更新。
+
+保护预留 `reserved_qty` 是**逻辑预留**：不写 `position.frozen_qty`，不走资金/持仓冻结账；人工卖出可以抢占，事后由 `reconcile_position` 把组预留缩到剩余持仓（降到 0 整组 `cancelled`）。动作定价与涨跌停/笼子共用 `price_band.effective_band()`：`far_limit` 取有效下沿（创业板笼子下沿 8.82 ≠ 跌停价 8.00），算不出区间就 `block("price_band.unavailable")`，不报 0 价。
+
+开关键 `settings.protection_enabled`（默认 `true`）：关掉后引擎与 `_settle` 里的保护联动全部 no-op，撮合行为与接入前逐字节一致。
 
 ## 五、五档撮合算法（逐档吃单）
 

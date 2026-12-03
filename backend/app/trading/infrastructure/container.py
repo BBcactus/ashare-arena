@@ -9,6 +9,7 @@ from app.core.config import Settings
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.shared.kernel.task_run import TaskRunWriterPort
 from app.trading.application.matching import OrderMatcher
+from app.trading.application.trigger_engine import TriggerEngine
 from app.trading.infrastructure.identity_adapter import SqlAgentProfileAdapter
 from app.trading.infrastructure.market_adapter import MarketDataMarketAdapter
 from app.trading.infrastructure.sql_repository import (
@@ -22,6 +23,7 @@ class TradingContainer:
     settings: Settings
     market: MarketDataMarketAdapter
     matcher: OrderMatcher
+    trigger_engine: TriggerEngine
     #: principal → agent 档案（熔断巡检要 agent_id + 该 agent 的 mandate 阈值）
     agents: SqlAgentProfileAdapter
 
@@ -35,6 +37,12 @@ class TradingContainer:
         task_run_history: TaskRunWriterPort | None = None,
     ) -> TradingContainer:
         market = MarketDataMarketAdapter(marketdata, depth_port=marketdata.depth_port)
+        trigger_engine = TriggerEngine(
+            trading_repo_scope,
+            market,
+            settings,
+            calendar=marketdata.calendar,
+        )
         matcher = OrderMatcher(
             repo_scope=trading_repo_scope,
             market=market,
@@ -42,11 +50,13 @@ class TradingContainer:
             calendar=marketdata.calendar,
             history=task_run_history,
             task_enabled=matcher_task_enabled,
+            trigger_engine=trigger_engine,
         )
         return cls(
             settings=settings,
             market=market,
             matcher=matcher,
+            trigger_engine=trigger_engine,
             agents=SqlAgentProfileAdapter(),
         )
 

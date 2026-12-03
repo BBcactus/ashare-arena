@@ -58,6 +58,31 @@ class MatchingSelfCheck:
             health.get("started_at")
         )
         metrics: dict[str, Any] = {"state": state, "running": state == "running"}
+        # 触发引擎心跳（执行链 S1）：armed 数、本轮触发/阻断、最近错误。
+        triggers = health.get("triggers")
+        trigger_state: str | None = None
+        if isinstance(triggers, dict):
+            trigger_state = str(triggers.get("state") or "never")
+            last_ok = triggers.get("last_ok_at")
+            metrics["trigger_engine"] = {
+                "state": trigger_state,
+                "armed": triggers.get("armed", 0),
+                "fired": triggers.get("fired", 0),
+                "blocked": triggers.get("blocked", 0),
+                "errors": triggers.get("errors", 0),
+                "last_error": triggers.get("last_error"),
+                "finished_at": to_beijing_iso(triggers["finished_at"])
+                if isinstance(triggers.get("finished_at"), datetime)
+                else triggers.get("finished_at"),
+                # §5.12 风险第 1 行：引擎连续异常时 armed 保护会静默失效，
+                # stale=true 表示「带 protect 的新 BUY 已被拒」。
+                "stale": bool(triggers.get("stale")),
+                "last_ok_at": to_beijing_iso(last_ok)
+                if isinstance(last_ok, datetime)
+                else last_ok,
+                "last_ok_age_seconds": triggers.get("last_ok_age_seconds"),
+                "stale_threshold_seconds": triggers.get("stale_threshold_seconds"),
+            }
         if last is not None:
             metrics["last_run_at"] = to_beijing_iso(last)
             metrics["age_minutes"] = max(0, round((self._now() - last).total_seconds() / 60))
@@ -92,11 +117,40 @@ class MatchingSelfCheck:
                 detail=detail,
                 metrics=metrics,
             )
+        if isinstance(triggers, dict) and triggers.get("stale"):
+            # 引擎连续 >2 个周期没成功：保护单不再可信，带 protect 的新 BUY 已被拒。
+            age_seconds = triggers.get("last_ok_age_seconds")
+            detail = "触发引擎已失效（stale），带保护的委托会被拒"
+            if isinstance(age_seconds, (int, float)):
+                detail += f"：距上次成功 {float(age_seconds):.0f}s"
+            return CheckResult(
+                name=self.name,
+                label=self.label,
+                status="warn",
+                detail=detail,
+                metrics=metrics,
+            )
+        if trigger_state == "error":
+            # 撮合正常但触发引擎本轮失败：保护承诺已不可信，必须黄灯。
+            error = str((triggers or {}).get("last_error") or "").strip()
+            detail = "触发引擎最近一轮失败"
+            if error:
+                detail += f"：{error[:120]}"
+            return CheckResult(
+                name=self.name,
+                label=self.label,
+                status="warn",
+                detail=detail,
+                metrics=metrics,
+            )
+        detail = f"最近一轮撮合在 {age_hours * 60:.0f} 分钟前"
+        if isinstance(triggers, dict):
+            detail += f"；保护单 armed {triggers.get('armed', 0)} 条"
         return CheckResult(
             name=self.name,
             label=self.label,
             status="ok",
-            detail=f"最近一轮撮合在 {age_hours * 60:.0f} 分钟前",
+            detail=detail,
             metrics=metrics,
         )
 

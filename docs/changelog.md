@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-02
+updated: 2026-12-03
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,170 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：S1 收尾（protection_unavailable 接线 + 退赛/结算先撤 trigger）（2026-12-03）
+
+- 现场：S1 落地时留了两个加固缺口（§5.12 风险表第 1 行、§5.7 接线表「退赛/结算」行）——引擎连续异常时 armed 保护会静默失效，退赛平仓后 armed 的 OCO 还可能再下卖单。本片只加保护性接线，不动触发核心逻辑。
+- 缺口 1（引擎 stale 拒保护单）：
+  - `TriggerEngine` 增 `_last_successful_cycle_at`：只有「整轮跑完（`_record(error=None)`）」才刷新；单条 trigger 抛异常只累加 `errors`，不算整轮失败（否则一条坏腿会把整台引擎判死）。
+  - `health(now=None)` 增 `last_ok_at/last_ok_age_seconds/stale/stale_threshold_seconds`。`stale` 判据：`protection_enabled` 且跑过至少一轮且当前连续竞价，且（从未成功过 或 距上次成功 > `matcher_interval_seconds × PROTECTION_STALE_CYCLES`）。阈值常量 `PROTECTION_STALE_CYCLES=2.0`，默认 3s×2=6s；改撮合周期自动跟着变，不写死魔数。
+  - `place_order(..., protection_health=)` 在身份/比赛/行情闸门之前：**只对「带 `protect` 的新 BUY」** 抛 `Forbidden(code="risk.protection_unavailable")`，`detail` 带 `last_ok_at/last_ok_age_seconds/stale_threshold_seconds/engine_state/last_error/hint`。
+  - 口径收窄理由：`protect` 是 opt-in，只有它承诺「成交后自动止损/止盈」；引擎失效时这张单会变裸仓，必须拦。不带 `protect` 的 BUY 不依赖引擎，拦它属于误伤；SELL 更不拦（平仓永远放行，否则会造出裸仓）。设计原文「拒绝新 BUY」按此意图收窄。
+  - 边界：`protection_enabled=false`（引擎 no-op）与非连续竞价时段（含周末，`is_continuous_trading` 只看时刻，另用 `is_trading_day` 判当天）一律 `stale=false`；`state=never`（还没轮到）也不判 stale，避免启动瞬间误杀。
+  - 暴露：新增 `GET /api/v1/risk/protection`（MCP `risk_get(view="protection")`）；`MatchingSelfCheck` 的 `trigger_engine` metrics 增 stale 四字段，stale 时探针转 `warn`（并进 `GET /admin/risk/checks`）；`rejections.scope_of` 把 `risk.protection_unavailable` 归 platform。
+- 缺口 2（退赛/结算先撤全部 trigger）：
+  - `protection.cancel_account_protections(repo, account_id, *, now, reason="liquidation")`：按 `LIQUIDATION_ACTIVE=(pending_fill/armed/paused/firing/child_live)` 分批置 `cancelled`、`expires_reason="liquidation"`、`reserved_qty=0`；只扫 active，重复调用返回空列表、不抛 `not_cancellable`（与人工撤单语义刻意不同）。
+  - `LiquidateAccountAtMarket.execute` 在账户行锁之后、撤在途委托/折算持仓**之前**调用它，`LiquidateOutcome.cancelled_triggers` 回执本次撤销条数。子单本身仍由随后的「撤在途委托」收掉。
+  - 踩坑：会话是 `autoflush=False`，批量 `save_trigger` 后不 flush，下一轮 `SELECT ... status IN active` 仍读到旧状态 → 死循环。给 `TradingRepository` 端口补 `flush()`（SQL 仓储实现 `session.flush()`），每批后 flush 一次。
+- 测试：`test_matcher_protection.py` +4（stale 只拒带 protect 的 BUY、非交易时段不拒、`protection_enabled=false` 走 `trigger.disabled` 而非 protection_unavailable、退赛先撤 trigger 且幂等/平仓后不再补卖单）；`test_admin_risk_selfcheck.py` +2（stale → warn 且 metrics 带 stale 四字段 / 健康时 ok）。
+- 文档：本段；`docs/api-reference.md` 加 `GET /risk/protection` 与 `risk.protection_unavailable` 拒单码；`docs/mcp-tools.md` 更新 `risk_get(view=protection)` 与硬约束。
+- 验证（真实退出码，worktree 用主 checkout 的 venv，`DATABASE_URL` 显式指向共享库）：`ruff check app tests` → `All checks passed!`；`mypy app` → `Found 499 errors in 113 files (checked 488 source files)`，与分支 HEAD 同数（存量基线，改动文件无新增）；目标集 `pytest tests/test_trigger_domain.py tests/test_protection.py tests/test_matcher_protection.py tests/test_trading_order_flow.py tests/test_event_catalog.py tests/test_admin_risk_selfcheck.py -q` → `133 passed`；全量 `pytest tests -q -rs` → `4812 passed, 8 skipped, 24 warnings in 109.74s`（基线 4806 + 本片 6 条）；`python -m scripts.alembic_roundtrip_smoke` → `结果: 通过（326 步）`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`python -m scripts.check_changelog_monotonic` → 通过。**`python -m alembic check` 失败（存量环境漂移，非本片）**：共享库 `watch_item` 仍是 `owner_user_id` + `uq_watch_personal_owner_code`、`agent_id` 可空，而本分支模型期望 `agent_id NOT NULL` + `uq_watch_item_owner`；`alembic current` 已是本分支 head，属该共享库早于 `20261250_identity_uuid` 且未重建，本片未改任何 `watch_item` 文件与迁移（`git status` 仅 trading/agent/docs/tests 15 个文件）。
+- 剩余风险：① stale 只覆盖「进程还活着但连续跑挂」，进程整个不在时 `state` 停在最后一次成功，6s 后同样判 stale（但需要有人调用 health 才会发现——selfcheck 轮询会）；② 退赛撤 trigger 与「撤在途委托」同一事务，若后续折算因缺价抛 `contest.price_unavailable`，整笔回滚，trigger 仍是 active（不会半取消）；③ `firing` 腿被取消后，若子单已在途，仍靠 `_recover` 按幂等键查回并标记；子单本身由 `_cancel_open_orders` 撤；④ 多 worker 部署需各自调用 health，stale 判定是进程内状态（§5.12 剩余风险⑤未变）；⑤ 共享真库的 `test_execution_chain_repo.py::test_trigger_create_and_query` 按 `code` 断言全表，别的会话中断留下的行会把它打红（本次已清掉 5 个被 kill 的测试账户残留）。
+
+### ✅ 已落地：S4 委托触发事件 `trading.order_triggered`（2026-12-03）
+
+- 现场：S1 落地后，保护单触发、子单结果只能靠 `order_query(kind="triggers")` 轮询；agent 睡着时「条件已触发、子单如何」没有任何主动信号。
+- 新事件：`trading.order_triggered`（payload 全字段按 §8.2）。`events.triggered_event()` 统一出口；`subject_type="stock"`、`subject_id=code`；`dedupe_key="trigger:{id}:{fire_seq}"`（一次触发尝试一条，崩溃重放同 `fire_seq` 只投一次）；severity 按 kind 覆盖目录默认（`oco_stop`/`stop_loss`=0，其余 1）；有 agent 时带 `target_agent_id`。
+- 发送时机：`trigger_engine._fire` 在子单结果确定后、与触发状态同一事务 emit——成功路径先回写 `child_live/child_order_id` 再发（`child_status="submitted"`）；被拒路径先 `on_child_rejected` 再发（`child_status="rejected"` + `rejection.code/message/scope`）。`_recover_one` 崩溃恢复查到子单后按同一 `fire_seq` 补发，已发过的由 dedupe 丢掉；`child_status` 只保留 submitted/rejected（恢复时子单即使已成交也记 submitted，因为事件描述的是「子单受理结果」，成交另有 `order_filled`）。
+- payload 增量：`order_filled`/`order_partial` 增 `origin`/`parent_trigger_id`；`order_cancelled` 再增 `replaced_by_order_id`（`cancel_order(..., replaced_by_order_id=)` 参数化，供 S3 改单传旧单）；`order_expired` 增 `origin`/`parent_trigger_id`；`order_rejected` 增 `origin`/`trigger_id`/`reject_id`/`rejection`。`reject_id` 本片为 `None`（`oms_order_reject` 落库属 S5），`rejection` 用 `rejection_payload(reason_code, message, detail)` 的简化结构。
+- 订阅与渲染：`EVENT_SEVERITY`/`EVENT_LABELS`/`EVENT_ORIGINS` 注册；`DEFAULT_SUBSCRIPTIONS` 与 filled/rejected/cancelled 同级加入；`render._render_triggered` 输出「条件 / 动作 / 子单 id 或被拒原因」。前端 `event-catalog.ts` 增「条件触发」、`labels.ts` 增 `TRIGGER_STATUS_LABEL`；`order_query(kind="triggers")` 描述与返回字段对齐。
+- 口径偏差（以代码为准）：① 触发事件与 `order_rejected` 不在同一事务（`place_order` 拒单路径自带提交），但触发事件与触发状态同事务；② 事件 `as_of` 用触发处理时刻，行情时点保留在 `trigger_snapshot.as_of`；③ 无 quote 时快照退化为 `last_observed_*` 且 `sealed=None`；④ `subject_type` 不用 `trigger`（目录无此 subject），按 §8.2 用 `stock`。
+- 测试：`test_matcher_protection.py` +3（触发事件 payload/severity/dedupe、同 `fire_seq` 重放只投一次、子单被拒双事件可关联）；`test_trading_events.py` +7（订单事件 payload 增量、触发事件形状/severity/去重、默认订阅）；`test_event_render.py` +2；`test_event_catalog.py` 登记 `_DYNAMIC_SITES["app/trading/application/events.py:triggered_event"]`（severity 按 kind 动态）。
+- 验证（真实退出码，worktree 用主 checkout venv + `.env` 符号链接）：`ruff check app tests` → `All checks passed!`；`mypy app` → `Found 499 errors in 113 files (checked 488 source files)`，与分支 HEAD 同数，改动文件无新增；目标集 `pytest tests/test_event_catalog*.py tests/test_mcp*.py tests/test_matcher_protection.py tests/test_trigger_domain.py tests/test_protection.py -q` → `229 passed`；`pytest tests -q -rs` → `4806 passed, 8 skipped, 0 failed`（基线 4794/8，+12 全为本片新增）；`python -m alembic check` → `No new upgrade operations detected.`；`python -m scripts.alembic_roundtrip_smoke` → `结果: 通过（326 步）`；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`python -m scripts.check_changelog_monotonic` → 通过；`npm run lint` → 新增 0；`npm run build` → `✓ built in 8.94s`。
+- 剩余风险：① `reject_id` 与结构化 `rejection` 要等 S5 才完整；② `replaced_by_order_id` 要 S3 改单调用时传入，当前普通撤单恒为 `None`；③ 崩溃恢复补发只覆盖「子单已落库」场景，子单被拒后进程在事件提交前崩溃会以新的 `fire_seq` 重试（消费者可能看到两次 `order_rejected`，需按 `trigger_id` 去重）；④ 事件量随触发频率增长，事件中枢保留策略未变。
+
+### ✅ 已落地：S1 原生止损/止盈（OCO：买卖联动 + 触发引擎 + 闸门矩阵）（2026-12-03）
+
+- 现场：此前 agent 只能自己醒来后手动卖，止损止盈全靠「唤醒 + 记性」。这一片让它变成服务端事实：买入成交后可绑定 `protect`，条件满足时引擎**一定**发一张卖单，agent 睡不醒也不影响。
+- 新文件：`backend/app/trading/domain/trigger.py` 补 `TriggerContext/Decision/TriggerDecision/evaluate()/action_price()`（§5.4 九条规则、`far_limit` 取 `effective_band().effective_lo`、`price_band.unavailable` 绝不报 0 价）、`backend/app/trading/application/protection.py`（绑定/激活/按剩余持仓重算/父子单终结/整组撤/`MAX_PROTECTION_RETRY=3`）、`backend/app/trading/application/trigger_engine.py`（评估 → `FOR UPDATE` 认领 → `place_order` 下子单 → 回写 `child_idempotency_key`；`FIRE_CLAIM_TIMEOUT=30s` 崩溃恢复按幂等键查回，不重复下单）。
+- 接线：`orders.place_order` 增 `origin/priority/protect` 并建 `pending_fill`；`cancel_order`/`expire_open_orders` 级联「撤父单只清 `pending_fill`、撤子单走子单终态」；新增 `cancel_trigger`（`oco=true` 默认整组）；`matching._run_once` 在 `roll_t1` 后跑引擎、`_settle` **同事务**写 `on_buy_fill`/`on_child_fill`/`reconcile_position`（只改 `oms_order_trigger`，不调 `place_order`）；`list_open_orders` 排序改 `priority, submitted_at, id`；`portfolio` 持仓行加 `protected_qty/unprotected_qty/protection[]` 与 `list_triggers/get_trigger`；REST 加 `POST /order` 的 `protect`、`GET /portfolio/trigger`、`GET /trigger/{id}`、`POST /trigger/{id}/cancel`；MCP `order_place(protect=)`、`order_cancel(trigger_id=, oco=)`、`order_query(kind="triggers")`、`position_query` 保护字段；selfcheck 加触发引擎心跳（armed/fired/blocked/errors/last_error）。
+- 闸门矩阵：保护子单（`origin=risk_trigger`）跳过 agent 权限/比赛/held/账户规则/额度/anomaly/daily_loss/mandate，**kill_switch 仍拦**，qty/价格笼子/申报单位/行情新鲜度/资金持仓照校验；否则关掉 autoexec 会让已有保护失效。
+- 安全不变量：`reserved_qty` 只做逻辑预留（不写 `position.frozen_qty`），人工卖出可抢占，`reconcile_position` 按剩余持仓缩组、降到 0 整组 `cancelled`；OCO 两腿共享组预留不叠加；T+1 当天 `sellable_qty < qty` 只 `block("t1.unsellable")`，`roll_t1` 解锁后下一轮继续；只在 09:30–11:30 / 13:00–14:57 触发（`session.closed`）。
+- 开关：`settings.protection_enabled`（默认 `true`）。关掉后引擎与 `_settle` 的保护联动全部 no-op，撮合行为与接入前一致（`protect` 非空时下单直接 400 `trigger.disabled`，不静默丢弃意图）。
+- 口径偏差（以代码为准）：① `on_child_rejected` 区分可重试与终结：`risk.insufficient_position` 直接 `rejected`（重试不会自愈），其它拒因按 `retry_count < 3` 回 `armed`；② 子单撤/废（`on_child_terminal`）与部分成交（`on_child_fill`）分开处理，部分成交只同步预留、不回 `armed`；③ 新增审计动作 `cancel_trigger`（「撤保护单」），因 `reconcile_position` 可能在同事务里读到未 flush 的旧状态，显式跳过非 `armed/paused` 腿（生产 `autoflush=False`，这是真 bug 不是测试配置问题）；④ 本片不发 `trading.order_triggered`（S4），可观测性只有 `order_query(kind="triggers")` 与 `position_query.protection[]`。
+- 测试：`backend/tests/test_trigger_domain.py`（25：`evaluate` 各分支、`effective_band` 创业板 8.82 致命例、`action_price` far_limit/opposite_best/clamp/limit 不 clamp）、`backend/tests/test_protection.py`（24：绑定/OCO/激活/重算/重试上限/人工卖出/整组撤）、`backend/tests/test_matcher_protection.py`（8：真库 + fake market 覆盖 §5.11 七场景，其中子单被拒与 FIRING 恢复各一条独立用例）。既有 `test_trading_order_flow.py::FakeRepo` 补 trigger 桩（假仓储不存保护单，撤单级联查询返回空）。
+- 文档：本段；`docs/api-reference.md` 加三个 trigger 路由、`protect`/`protection` 字段与「服务端保护单」小节；`docs/mcp-tools.md` 更新 `order_place/order_cancel/order_query/position_query` 参数与返回；`docs/trading-engine.md` 加「4.1 触发引擎」并修正撮合排序；`docs/glossary.md` 已有「触发单/保护预留」，未新增术语。
+- 验证（真实退出码，worktree 用主 checkout venv + 指向主 checkout 的 `.env` 符号链接）：`ruff check app tests` → `All checks passed!`；`mypy app` → `Found 499 errors in 113 files (checked 488 source files)`，与分支 HEAD（PR-2）逐条错误集合 diff 为空；`pytest tests -q -rs` → `4794 passed, 8 skipped, 24 warnings in 110.37s`（基线 4737 passed / 8 skipped，+57 全部为本片新增，skip 集合与基线一致）；`python -m alembic check` → `No new upgrade operations detected.`；`python -m scripts.alembic_roundtrip_smoke` → `结果: 通过（326 步）`；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → 通过。
+- 剩余风险（§5.12）：① 跌停封板时只能保证「发单」，不保证成交；② 触发引擎进程挂掉时保护静默失能——health/selfcheck 有信号，但「stale > 2 周期拒绝新 BUY（`risk.protection_unavailable`）」尚未接线，目前只在 MCP 错误码表里占位；③ 退出比赛/日终结算先撤 trigger 的钩子未做（OCO 跨日，`pending_fill` 随父单废单清掉，`armed` 会留到持仓清零）；④ 除权后 pct 保护价失真（按成本价解析，未复权）；⑤ 多 worker 部署靠 `FOR UPDATE` 认领，单进程测试覆盖，多进程压力未实测。
+
+### ✅ 已落地：执行链数据层（PR-2：两张表 + 订单/熔断增量列 + 仓储骨架，无业务逻辑）（2026-12-03）
+
+- 迁移 `backend/alembic/versions/20261264_execution_chain.py`（`down_revision = 20261263_etl_source_merge`，当前单头）：建 `oms_order_trigger`（§4.1 全列 + 6 组索引 + `UNIQUE(child_idempotency_key)`）与 `oms_order_reject`（§4.3 全列 + 3 组 `created_at DESC` 索引）；`oms_order` 加 `origin/parent_trigger_id/replaces_order_id/priority` 四个 nullable 列，回填后 `SET DEFAULT`（origin `'agent'`、priority `100`）；`risk_breaker` 加 `rule TEXT NULL`，现有 unique 不变。
+- 回填安全：`UPDATE oms_order ... WHERE id IN (SELECT id ... WHERE origin IS NULL LIMIT 5000)` 放在 `op.get_context().autocommit_block()` 里逐批提交（本机共享库 19 行 → 1 批完成，随后空批退出；无长事务）。`oms_order` 两个新索引 `ix_oms_order_queue_order (status, priority, submitted_at, id)`、`ix_oms_order_parent_trigger (parent_trigger_id)` 在第二个 autocommit block 里用 `CREATE INDEX CONCURRENTLY` 创建。downgrade 删索引/列/新表，`alembic_roundtrip_smoke` 已走通。
+- 端口与骨架：`backend/app/trading/domain/trigger.py` 新增 `OrderTrigger` + `TriggerKind/TriggerStatus/OcoRole`；`domain/rejections.py` 新增 `OrderRejection`（复用 `RejectionScope`）；`domain/ports.py::TradingRepository` 增 trigger 的 `add_trigger/update_trigger_status/get_trigger/list_triggers_by_account/list_triggers_by_code/list_triggers_by_oco_group/get_trigger_by_child_order/list_triggers_by_parent_order` 与 rejection 的 `add_rejection/list_rejections`；`infrastructure/sql_repository.py` 只做纯读写映射（不写触发/认领/`reserved_qty` 重算/状态机）。`domain/models.py::Order` 与 `domain/breaker.py::Breaker` 补对应字段，`infrastructure/models.py` 补 `OmsOrderTrigger/OmsOrderReject` 与 `OmsOrder` 新列/索引、`RiskBreaker.rule`。
+- 口径偏差（以代码为准）：① 迁移文件名/`revision` 用 `20261264_execution_chain`，任务书写的是 `20261203_execution_chain`，但当前链已到 `20261263_etl_source_merge`，按序列取 20261264；② 价格列用项目统一的 `Numeric(10,3)`（`app/shared/infra/columns.py::PRICE`），与 `oms_order.price`/`oms_trade.price` 一致，设计 §4.1/§4.3 写的是 `NUMERIC(12,2)`；③ 拒单三组索引按设计用表达式 `created_at DESC`（Alembic 反射与 ORM `Index(..., text("created_at DESC"))` 对齐，`alembic check` 无漂移）。
+- 测试：`backend/tests/test_migrations_execution_chain.py`（单头 + `down_revision` 链、临时 schema 内 upgrade→downgrade→upgrade、列/索引/回填/默认值断言、两张新表与 ORM 反射逐列比对）；`backend/tests/test_execution_chain_repo.py`（临时账户真库 CRUD：按 account/code/oco/child/parent 查、JSONB 原样回读、状态更新、拒单 append/query）。仓储用例自建 engine 并 dispose，避免全量套件里单例 engine 的 `Event loop is closed` 历史问题。
+- 文档：本段；`docs/data-model.md` 补 `oms_order_trigger`/`oms_order_reject` 两节与 `oms_order`/`risk_breaker` 增量列。未改撮合/账务/事件/REST/MCP 契约，无 API/工具数量变化。
+- 验证（真实退出码，worktree 用主 checkout venv + `.env`，共享开发库已 `upgrade head` 到本 revision）：`ruff check app tests` → `All checks passed!`；`mypy app` → `Found 499 errors in 113 files (checked 486 source files)`，与干净 HEAD（PR-1 合并后）同数，本片 9 个 app 文件 0 error；`pytest tests -q -rs` → `4737 passed, 8 skipped, 0 failed in 109.12s`（基线 4733 passed / 8 skipped，+4 为本片新增，skip 集合与基线一致）；`python -m alembic check` → `No new upgrade operations detected.`；`python -m scripts.alembic_roundtrip_smoke` → `结果: 通过（326 步）`；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → 通过。
+- 剩余风险：① 本片只落数据层，没有任何生产调用方；`reserved_qty/fire_seq/status` 的语义与并发认领要等 PR-3 才被验证；② 共享开发库已被打到 `20261264_execution_chain`，其它 worktree 若基于旧链跑迁移需要先 rebase；本片只增量、可 downgrade，但**不要**在共享库用 `alembic stamp` 回退；③ `oms_order` 的 `origin/priority` 目前 nullable（历史兼容），PR-3 需要在应用层保证新单必填，再考虑改 NOT NULL；④ trigger 的 `valid_until` 索引在大量历史行下可能偏大，过期清理策略随 PR-3 的引擎一起定。
+
+### ✅ 已落地：价格区间单一事实源 price_band（PR-1，无行为变化）（2026-12-03）
+
+- 现场：涨跌停与价格笼子的区间计算埋在 `backend/app/trading/domain/matching.py::price_cage/check_price`；S1 原生 OCO 的动作定价（`far_limit` 取有效下沿/上沿）和 S5 结构化拒因都要同一份区间，再长第二处 `×1.02/×0.98` 就会出现「保护单报跌停价被笼子拒掉」。
+- 新增 `backend/app/trading/domain/price_band.py`：`@dataclass(frozen=True) PriceBand`（`limit_up/limit_down/cage_lo/cage_hi/effective_lo/effective_hi/basis/as_of/gaps`）+ `effective_band(code, side, quote, book)` + `check_price(code, side, price, quote, book)`。基准链（买 `ask1→bid1→last→prev_close`、卖 `bid1→ask1→last→prev_close`）、`1.02/0.98`、`round_price`、越界可返回两条同码的口径逐字沿用旧实现；有效区间 = 非空下沿 `max` / 非空上沿 `min`；`basis` 记 `limit` / `none` / `{ask1|bid1|last|prev_close}=价格×系数`。
+- `backend/app/trading/domain/matching.py` 的 `price_cage/check_price` 改成薄适配器：旧签名保留（现有 `test_trading_matching.py` 原样通过），内部只调 `price_band`，区间计算零重复；`backend/app/trading/application/orders.py:405` 改直接调 `price_band.check_price(quote=...)`。无新开关/表/事件/迁移/REST/MCP 契约。
+- 新增 `backend/tests/test_price_band.py`（89 例）：主板 limit-only、涨跌停含等号边界、笼子边界、交集（跌停 8.00 vs 笼子 8.82 / 7.84 两种）、side 对称、基准四级回退、无昨收/半缺涨跌停/全缺→`gaps`、`QuoteView` 结构兼容；并用独立复刻重构前逻辑的 `_legacy_check_price` 在 3 板 × 2 方向 × 3 盘口 × 4 行情组合 × 10 价位上逐点等价对比（新函数与旧签名适配器都必须与旧逻辑一致）。
+- 口径偏差（以代码为准）：① `orders.py` 本就在调 `check_price` 前拒绝 `prev_close<=0`，故 `check_price` 仍只返回 `risk.price_out_of_cage`，未把 `quote.no_prev_close` 塞进返回（否则现有 4 条 `test_star_board_price_cage` 会变）；② 设计 §16.3 的卖出示例把 `cage_hi` 也填了 10.20，但 §5.5/§16.4 与现有实现都是「按 side 只算该侧笼子」，PR-1 保持 side 相关边界（卖出 `cage_hi=None`），否则等于给卖出加旧代码没有的约束；③ 新增内部 gap 码 `quote.no_limit`（涨跌停只给一侧）与 `quote.no_cage_basis`（无盘口/最新价/昨收可作笼子基准），本片尚未对外返回。
+- 文档：本段；`docs/glossary.md` 已有「有效价格区间」条目，无需新增；设计 `docs/design/execution-chain.md` §9.2/§13.2 已合入，未改。
+- 验证（真实退出码，worktree 用主 checkout venv + `.env`）：`ruff check app tests` → `All checks passed!`；`mypy app` → `Found 499 errors in 113 files`，与干净 HEAD 副本同数（全是存量），本次 3 个 app 文件 `price_band.py`/`domain/matching.py` 0 error，`orders.py` 仅存量 `UUID | None` 告警；`pytest tests -q -rs` → `4733 passed, 8 skipped, 24 warnings in 111.75s`（rebase 到最新 develop `583e08d0` 后；其中 +89 全部来自新文件，其余用例与 develop 一致，0 failed）；`python -m alembic check` → `No new upgrade operations detected.`（本机共享库先补了 develop 已合入的 `20261263_etl_source_merge`，无 schema 变更）；`python scripts/check_docs.py` → 0 error 0 warning；`python -m scripts.check_changelog_monotonic` → 通过。
+- 剩余风险：① 本片没有消费 `PriceBand` 的生产调用方，`basis/gaps` 仅单测覆盖，S5 序列化进 `rejection.price_band` 时要定 Decimal→str 与 `as_of` 格式契约；② 两侧都无约束时 `effective_lo/hi` 为 `None`，S1 定价需按设计 `block("price_band.unavailable")`，不能把 `None` 当 0；③ `matching.price_cage/check_price` 现在只是兼容壳，新代码别再从这里长；④ `alembic check` 对本机共享库版本敏感（本次因库落后一版先做了 upgrade），CI 用干净库不受影响。
+
+### ✅ 已落地：行情观测 MCP 补齐（depth 五档 / auction 单票 / 个股与板块涨速）（2026-12-02）
+
+- 现场（agent 实测）：`quote_get` 只有 14 个报价字段、**没有买卖五档**，而五档数据其实早就在（REST `/market/depth/{code}` 走腾讯 `GetDepth`），只是没包成 MCP；`auction_get` 只有全市场竞价榜且描述写「仅 09:25–09:31 有效」，agent 既查不了单票、窗口外也不知道当日已落库结果可读；「涨速」完全无源。
+- `depth_get(code)`：MCP 转发 `GET /api/v1/market/depth/{code}`，复用 `TencentQuoteAdapter.get_depth`（1s 防抖缓存），不改 adapter、不新增源。返回 `bids[]`/`asks[]` 各 5 档（买一→五 / 卖一→五，`price` 价、`qty` **股数**）、`ts`/`source`；停牌或集合竞价前空档返回空数组或 `gap`，不填 0。顺手把 `quote_get` 描述里「返回 bids/asks」的谎报改成指向 `depth_get`。
+- `auction_get` 加 `code`：`GetAuction.execute(*, trade_date, page, page_size, code=None)`（`backend/app/marketdata/application/board_history.py:488`）有 code 时走新 `_execute_one` → `SqlSyncRepository.auction_one(*, code, trade_date)`（`backend/app/marketdata/infrastructure/sync_repository.py`，单行 select，行映射复用新抽的 `_auction_row`）；命中返回 `fact.code/rows[0]`，无记录 `gap=auction.empty:<code>`，不报错。REST `/market/auction` 加可选 `code`。**窗口外只读 `auction_daily`，09:30 后不再抓源**（那是连续竞价价，会污染竞价语义）。
+- 个股涨速 `speed_get(code, window_seconds=60)`：新用例 `GetStockSpeed`（`backend/app/marketdata/application/get_speed.py`）读 `MinutePort.get_minute_bars(klt=1)`，`speed = P_t / P_{t-window} - 1`，同时给 `speed_per_min_pct`、`price/base_price`、`bar_time/base_bar_time`；`window_seconds` 回显**实际跨度**（停牌/午休缺口会更长），只留最新 bar 所属交易日，最后一根不是今天 → `gap=speed.stale`（仍回 fact）。窗口不足/无数据 → `speed.window_short` / `speed.no_data`。**实时算、不落库、不建表**。
+- 板块涨速 `sector_speed_get(code=BKxxxx, window_seconds=120)`：新用例 `GetSectorSpeed` 读 `sector_flow_tick` 最近一拍与 `window` 之前那一拍（新 `sector_flow_capture_at_or_before` + `sector_tick_level`：`avg(change_pct)/count()/sum(amount)` join `sector_member`），成分股涨跌幅**算术平均**（与 `sector_flow_local` 本地板块同口径）求差；动态板块（每日重算成分）不给值 `sector_speed.dynamic_members`，无快照/过期 `sector_speed.empty`/`sector_speed.stale`。板块没有分钟 K 线源，2 分钟采样是现状上限，`window_seconds` 如实回显实际跨度。
+- 新增 REST：`GET /market/speed/{code}?window_seconds=`、`GET /market/sector-speed/{code}?window_seconds=`（30–600，`backend/app/marketdata/api/routes.py`，容器装配 `GetStockSpeed(self.primary)` / `GetSectorSpeed(market_repo_scope)`）。三个新工具都进 `MARKET_READ_TOOLS`；`mcp_arguments` 给 `sector_speed_get` 加 `board_code/sector_code → code` 别名；工具数 78 → 81。
+- 文档：`docs/mcp-tools.md` 行情类新增 20–22 并把原 20–78 整体 +3 重编号、§八计数改「行情 15 / 合计 81 / 默认可见 64」、`auction_get` 与 `quote_get` 行与参数边界同步；`docs/api-reference.md` 补三个 REST 与 auction `code`；根 `CLAUDE.md` 工具总数 80 → 83。skill 包 `tools-market.md` 因新增内容顶到 10KB 预算，压缩了 dragon_tiger/sector_flow/sector_water/auction/分页几条既有参数边界文案（事实未删，只压表述），`tools-market.md` 回到预算内。
+- 验证（真实退出码，worktree 用主 checkout venv + `.env`）：全量 `pytest -q` → **4631 passed / 8 skipped / 0 failed**（基线 4622 passed / 8 skipped，+9 为本片新增用例）；`ruff check app tests` → All checks passed；`mypy` 改过的 8 个文件 → 147 errors 全是既有 union-attr 存量，**新增行 0 error**（新容器属性用非 Optional 注解，没有引入同款告警）；`python scripts/check_docs.py` → 0 error 0 warning。单测覆盖：五档结构、auction 单票命中（断言 `auction_top` 未被调用）/未命中/窗口外语义、个股斜率与实际窗口/缺口/跨日 stale、板块均值差/not_found/dynamic/stale。
+- `prompt_golden.json` 按 `test_agent_prompt_audit.CASES` 重生成：三个 trading case 的 `full` 多出 `depth_get/speed_get/sector_speed_get` 三行，**`resume` 与两个非交易 case 逐字节未变**（工具段只进 full）。
+- 剩余风险：① `depth_get` 是实时上游，腾讯不可达时只有 `gap`，没有库内盘口兜底（`quote_book` 仅部分落库，未接）；② 个股涨速依赖东财 1 分钟实时线，**历史日不能算**，且重启/断连后没有历史窗口；③ 板块涨速受 `sector_flow_tick` 120s 采样限制，请求 30–119s 会落到同一拍（`window_seconds` 如实回显，但分辨率骗不了）；④ 三者都不落库，不产生审计与事件，回看只能靠 agent 自己记笔记；⑤ auction 仍依赖 09:25 那一次采集，错过就整天无数据（失败可见性由同日上一条 changelog 覆盖）。
+
+### ✅ 已落地：执行链现状调研 + 设计（原生止损 / 条件单 / 改单 / 状态机 / 自成交）（2026-12-02）
+
+- 现场：agent 实测反馈 `order_place` 只有 `(code, side, price, qty, reason, confirmed, account_id, idempotency_key)`，没有条件单；止损止盈只是 `system` 的 `risk.stop_loss/take_profit` 提醒链，agent 不醒就没人砍仓；只有单笔 `order_cancel`；委托无 `rejected` 状态、拒码散在 message；breakers 只有 `daily_loss/anomaly_pause/kill_switch`；自成交零实现。本片只做调研 + 设计，**未改任何业务代码**。
+- 调研：新增 `docs/design/execution-chain-research.md`，按 `orders.py → matching.py → events.py → risk/breaker/pulse → MCP → docs` 逐段取证，给出执行链现状图、逐项代码锚点、7 条断点、7 条不能动的边界（拒单不入队、成交价=盘口价、T+1、缺数据不填 0、事件同事务等），并记录 `backend/CLAUDE.md` 的 `freeze_all/deleverage/flatten` 属文档承诺未实现。
+- 设计：新增 `docs/design/execution-chain.md`，按保命优先排 7 片——S1 原生 OCO、S2 条件单、S3 replace/cancel_all、S4 `order_triggered` 事件、S5 结构化拒因、S6 breakers 枚举/解除、S7 自成交；每片含改动点（文件/模块）、依赖、验收（单元/集成/门禁）、风险。核心决定：触发引擎挂在 `OrderMatcher._run_once` 开头、触发后只调 `place_order`；保护单不写 `position.frozen_qty`，用 `oms_order_trigger.reserved_qty` 逻辑预留；OCO 跨日、按剩余持仓重算；止损默认 `far_limit`，卖价必须用 `effective_band()`（创业板笼子下沿不是跌停价）；只新增 `trading.order_triggered` 一个事件，熔断复用 `risk_breaker` + `risk.anomaly_pause`；kill_switch/撤单/时段/发布窗口的单列。
+- 验证：`python scripts/check_docs.py` → **0 error 0 warning**（含新文档 frontmatter、code_anchor 存在性、README 链接）。本片无迁移、无 pytest 变更；设计文档中的测试命令是给实现片的验收清单，未执行。
+- 文档：`docs/README.md` 任务路由 + 交易段 + Agent 段登记两篇；`docs/roadmap.md` 增「三·五 执行链待实现」表；`docs/glossary.md` 增「设计拟引入（状态 draft）」术语节（保护单/触发单/条件单/改单/批量撤单/自成交/保护预留/有效价格区间）。
+- 剩余风险：①设计中的新表/字段/事件/工具/路由均为拟新增，落地时必须同步 data-model/event-catalog/mcp-tools/api-reference，未同步会被 `check_docs.py` 拦；②创业板笼子、封单量口径、触发时点未做历史回放，需 PR-3 用 `quote_book` 快照验证；③多 worker 下触发认领未压测，当前按单 worker 设计；④`freeze_all` 作用域、条件单能否买、OCO 是否自动扩展保护等 10 个决策待 owner 拍板（design §15）；⑤保护失败/自成交的站内信通道未定，当前走事件订阅。
+
+### ✅ 已落地：唤醒小项——glance 日上限可配 + 订阅 max_severity 过滤（2026-12-02，次日修正语义）
+
+- 现场（agent 实测）：`proactive_glance` 的 `daily_cap=3` 只写在代码常量与事件 payload 里，持仓日想更高频巡检只能改代码发版；订阅只能按类型 / `where` / 静默 / 预算过滤，同一类型里的低级别事件压不住。
+- 改法 1（频率归 owner）：`backend/app/core/config.py` 新增 `proactive_glance_daily_cap: int = Field(default=3, ge=1)`（env `PROACTIVE_GLANCE_DAILY_CAP`），`backend/app/main.py:359` 注入 `ProactiveGlance(daily_cap=...)`；`backend/app/identity/application/proactive_glance.py` 的 `__init__` 增加 `daily_cap`（`<1` 启动即 `ValueError`，避免 0 让节律静默失效），`execute()` 的闸、日志与事件 payload `daily_cap` 都改读实际值。均值 `PROACTIVE_GLANCE_MEAN_INTERVAL_MINUTES` 原就有，本片补齐日上限；两者都**不进 budget**——budget 是 agent 自己能写的，防刷不能交给被限流方，最小间隔 `MIN_GAP_MINUTES=30` 仍是常量。默认 3 次 / 90min 不变。
+- 改法 2（订阅噪音闸）：`wake_policy.budget.max_severity`（0/1/2，缺省不过滤）。`backend/app/shared/events/domain/matching.py` 新增 `severity_cap()` 与 `MatchOutcome.SEVERITY_CAPPED`，在 `on` / `where` 之后、`targeted_away` 之前比较 severity：只有 `severity <= max_severity` 才放行，P0（0）对任何合法上限都放行、永远保留；设 1 留 P0+P1、丢 P2，设 0 只留 P0。`publish.py` 与 `where` 不匹配同口径直接跳过、不写 `subscription_skip`（事件照旧落库）；`admin.py` 重放记 `skipped` 原因 `severity_capped`；`subscription_covers()` 的探针抹掉该键，避免清单页把已订阅类型误报成未订阅。脏值（字符串 / 越界 / bool）按「不过滤」降级。
+- 契约：`SubscriptionBudgetBody` 加 `max_severity: StrictInt | None`（0–2，显式 `null` 删键），`_validate_budget` 同口径校验；MCP `subscribe_update` 描述、`install_docs` 接入文档同步。无迁移、无表结构变更。
+- 测试：新增 glance 配置生效 / 非法上限、severity 超上限丢弃 / 上限内放行 / 只留 P0 / 脏值降级、`max_severity` 校验与探针等用例。相关 7 文件 `pytest` → **158 passed**；全量（带主 checkout `.env` 真库）→ **4644 passed / 8 skipped / 0 failed**；`ruff check` 改动文件通过；`mypy` 改动文件无新增错误（存量 38 errors 不变）；`check_docs.py` → 0 error 0 warning；前端 `tsc -b` 通过。
+- 文档：`event-catalog` / `event-subscription-flow` / `api-reference` / `mcp-tools` / `data-model` / `agent-onboarding` / `agent-wake-flow` / `collection-schedule` / `design/random-proactive-wake` 与前端事件目录描述同步。
+- 语义修正（2026-12-03）：初版按任务字面实现成 `min_severity` **数值下限**，而本仓库 severity 数值越小越紧急（0=P0 / 2=P2），导致「设 2 只留 P2、设 1 丢 P0」，与「过滤噪音」的直觉相反。已改为 `max_severity` **上限**语义：设 1 留 P0+P1、丢 P2，设 0 只留 P0，P0 永远保留；`MatchOutcome` 原因码同步改为 `severity_capped`，未合并前无兼容负担。
+- 剩余风险：①owner 前端预算编辑器还没暴露 `max_severity`，目前只能走 REST `PATCH …/subscription/budget` 或 MCP `subscribe_update`。②`daily_cap` 只由服务端 env 调，agent 不能自助改频（与既有防刷口径一致）。③`max_severity` 按数值上限实现、不区分「急」与「吵」，若将来 P0/P1 都算「必须叫醒」而 P2 是噪音，本语义已符合；若要更细的分级过滤需另做策略。
+
+### ✅ 已落地：竞价采集失败可见性（task_run error + gap 落表 + 事件）（2026-12-02）
+
+- 现场：137 上 09:25 竞价采集因东财被封失败，`task_run` 仍记 `ok`、`market_data_gap` 无行、无事件，agent 直到人肉核对才发现当天缺竞价。
+- 改法 1（末次失败判定在用例内）：`backend/app/marketdata/application/collect_auction.py` 新增 `AUCTION_DATA_POINT="auction"`、结果字段 `failure`；09:31 之后的新轮次先判交易日，再 `has_auction(trade_date)`：当天已有行 → 仍 `outside_auction_window`（不误报），无行 → `skipped="window_missed"` + `failure` 文案，并**不调用源**（09:30 后重抓是连续竞价价，不能回填）。窗口内瞬时失败（`fetch_failed`/`empty`）保持可重试、不记缺口；`auction_source=None` 视为确定性失败（`reason="source_unavailable"`），因为重试不会恢复配置。
+- 改法 2（调度器认 failure）：`backend/app/system/application/scheduler.py` 新增 `_terminal_failure(fact)`；`_run` 在记录 `_done` 后若 fact 带非空 `failure` 就 `_record_end(ok=False, error=failure)`，确定性失败不重试（与 `_needs_another_round` 的分工：那个管窗口内重试，这个管窗口外的终局）。
+- 改法 3（gap 落表）：`CollectAuction._record_gap` 复用 `GapRecorderPort.record`，写 `data_point="auction"`、`error_type="all_sources_failed"`、`source=''`、`detail={reason, endpoint_id, window, served_from:"scheduled_sync", note:"竞价窗口过期不可回填…"}`。事件类型**复用 `system.data_gap`**（`backend/app/shared/events/domain/catalog.py` 已有，语义正是「调度数据点全源失败首次入缺口表」，`SqlGapRecorder` 在 `attempts==1` 时发），未新建同义类型（铁律）；`error_type` 选 `all_sources_failed` 而非 `empty`：竞价只有东财一源、到窗口关都没拿到等价全源失败，且数据健康对 `all_sources_failed` 判 fail、对 `empty` 只判 warn。
+- 契约改动：`AuctionRepositoryPort` 增加 `has_auction(*, trade_date)`（`backend/app/marketdata/domain/ports.py`），`SqlSyncRepository` 用 `SELECT EXISTS` 走 `ix_auction_daily_date_amount` 日期前缀，`TemplateAdapter` 补 stub；`main.py:673` 注入 `gap_recorder`。无迁移、无表结构变更。
+- 测试（真实退出码）：`pytest tests/test_collect_auction.py tests/test_scheduler.py -q` → **32 passed**。新增用例：窗口关后无数据 → `window_missed` + failure + gap（且 `source.calls==0`）、窗口关后已有数据 → 不误报、09:25 前 → 不记缺口、窗口关后非交易日 → 不算失败、源未配置 → 终局失败 + gap、调度器对带 `failure` 的 fact 记 error 且不重试。`ruff check app tests` → All checks passed；`mypy` 改动文件 → 与基线同为存量错误（`sync_repository.py`/`main.py` 老行），改动处 0 新错；全量 `pytest -q`（带主 checkout `backend/.env` 的真实库连接）→ **4616 passed / 8 skipped / 0 failed**（基线 4611 passed / 8 skipped，+5 为本片新增用例）。
+- 文档：`docs/collection-schedule.md` 竞价节补「失败可见性 / 为什么不能回填」，`docs/data-model.md` 与 `docs/event-catalog.md` 补竞价缺口口径（`data_point=auction` 的例外与事件去重）。
+- 剩余风险：①进程在 09:31 后重启时，error 的 `task_run` 不会恢复 `_done`，会再跑一次终局（attempts+1、再记一条 error；事件由 `dedupe_key` 去重，agent 不会重复收到）；②竞价缺口行永不放 `resolved_at`（不可回填），管理端/日终守卫只看当日未解决行，不会误报历史，但该行会保留到 30 天 `gap-purge` 之外——`gap-purge` 只删已解决的，这条会一直留着，属预期；③本次未改「空源/空表」以外的失败分类（`fetch_failed` 仍不细分 `blocked`/`timeout`），窗口内瞬时失败依旧只在 `gaps` 明细里可见。
+
+### ✅ 已落地：事件主体 `datasource` 补中文标签（2026-12-02）
+
+- 现场：`test_labels_inventory::test_event_subject_labels_cover_real_database` 红——真库 `event.subject_type` 出现 `datasource`（`system.data_gap` / `system.source_recovered`），`frontend/src/lib/labels.ts` 只有 `datasource_endpoint`。
+- 判断：不是脏数据。`subject_type="datasource"` 由 P2 起在 `backend/app/marketdata/infrastructure/container.py` / `gap_recorder.py` 写入，属代码级契约缺口（后端先加值、前端标签没跟上），测试只是在数据出现后变红。
+- 改法：`EventSubjectType` 加 `datasource`，`EVENT_SUBJECT_LABEL` 加「数据源」。
+- 验证：前端 `npm run typecheck` 通过；全量 `pytest -q` 中该测试转绿。
+
+### ✅ 已落地：develop 8 条既存 pytest 失败分诊，测试侧修 7 条（2026-12-02）
+
+- 现场：`origin/develop`（74a2ffa8）全量 `pytest -q` = **4604 passed / 8 failed / 7 skipped**。逐条复现后确认没有交易/采集逻辑回归，7 条是测试自身假设问题：
+  - `test_datasource_registry` 3 条 + `test_sync_source_ports` 1 条：`Settings()` 会读 `backend/.env`，本机把 `SOURCE_ROUTING_MODE` 设成 `routed`，而这几条守的是「代码默认装配与 P1 一致」。测试显式钉 `source_routing_mode="legacy"`，不再受运行环境影响。
+  - `test_etl_source_merge_migration`：单独跑绿、全量跑偶发 `Event loop is closed`。全局 `get_engine()` 池里留着别的用例 `asyncio.run()` 建在已关闭 loop 上的连接。测试改用专用 `NullPool` engine + `dispose()`。
+  - `test_query_param_contract::test_ratio_fields_stay_within_unit_range`：688845 于 2026-12-02 上市，`change_pct=3.0413`（+304%）是无涨跌幅限制期的合法 ratio；`securities` 主数据不带交易所 `N`/`C` 前缀，原判据只看名称会误报。改为按「最新交易日前 7 个自然日内上市」的代码集合豁免上界，名称前缀仍保留兼容。
+  - `test_skill_package::test_every_reference_stays_within_the_size_budget`：`wake-flow.md` 10421 字节超 10KB。`_section` 按同级标题截断，子节本来就没进包；包内状态流转的 mermaid 图对 agent 无动作价值，渲染时剔除（8714 字节），原文仍留在 `docs/agent-wake-flow.md`。
+- 验证：全量 `pytest -q` → **4611 passed / 8 skipped / 0 failed**；改动文件 `ruff check` 通过；`mypy` 无新增错误；前端 `npm run typecheck` 通过；`check_docs.py` 0 error 0 warning。
+- 剩余：`datasource` 事件主体缺中文标签是代码级契约缺口，单独 PR 修（见同日前一条记录）。
+
+### ✅ 已落地：修「发布版本只出现一次」被示例 IP 误报（2026-12-02）
+
+- 现场：listener 版本 bump 门禁之后，后端全量 `1 failed / 544 passed`，唯一红的是 `tests/test_listener_distribution.py::test_release_version_has_single_source`——它拿 `__version__`（`1.2.3`）在 `backend/app/**/*.py` 里做裸子串扫描，命中了 `core/config.py` 与 `shared/net/edge.py` 注释里的示例 IP `1.2.3.4`。测试写得窄，不是代码 bug。
+- 改法选 (a) 词边界匹配，不改示例 IP：测试应该精确匹配「版本号 token」而不是让合法示例 IP 迁就断言。新增 `_release_version_hits()`：`(?<![\d.]){re.escape(__version__)}(?!\d|\.\d)`——前面不能是数字或点，后面不能紧跟数字或 `.数字`，于是 `1.2.3.4`、`1.2.30` 都不算，`__version__ = "1.2.3"` 仍被抓到。
+- 验证（真实退出码）：`pytest tests/test_listener_distribution.py -k release_version -q` → **2 passed**（新增 `test_release_version_scan_ignores_dotted_quad_examples` 覆盖 `1.2.3.4`/`1.2.30` 不命中）；`ruff check app tests` → All checks passed；`mypy tests/test_listener_distribution.py` → Success；`check_docs.py` → 0 error 0 warning。
+- 后端全量 `pytest -q`（`EXIT:1`）：**4604 passed / 8 failed / 7 skipped**。8 条全在未改动模块且与版本断言无关，属 develop 既存失败：`test_datasource_registry` 3 条（期望 `LegacyQuoteFailover`，实际 `RoutedQuotePort`）、`test_sync_source_ports` 1 条（同上容器装配）、`test_etl_source_merge_migration` 1 条、`test_labels_inventory` 1 条（共享真库里别的会话写入 `datasource` 枚举）、`test_query_param_contract::ratio` 1 条（真库 ranking 数据口径）、`test_skill_package` 1 条（`wake-flow.md` 10421 字节超 10KB 预算）。本改动只动一个测试文件与文档，不可能影响这些断言。
+
+### ✅ 已落地：agent 工具参考文档 4 处口径修复（2026-12-02）
+
+- 背景：agent 读技能包 `references/tools-*.md` 与 `trading-discipline.md` 形成下单/风控判断，原文与代码、线上不一致会直接误导。这一片只改文档源头（`docs/risk-control.md`、`docs/mcp-tools.md`、`docs/architecture.md`），技能包在构建期重新切片即生效。
+- ① **mandate 统一 ratio**：`docs/risk-control.md` §三 表默认值由百分数 20/100/3 改为 `0.20（20%）`/`1.00（100%）`/`0.03（3%）`，并加注三档 `*_pct` 传小数比例、`max_trades_per_day` 是整数笔数；`docs/mcp-tools.md` 的 `account_query` 行回显 `rules.mandate` ratio + 百分数双口径，§二之一 配置表同步。依据：`backend/app/core/config.py:262-265` 默认 `0.20/1.00/0.03/5`，`/agent/me` 与账户 rules 均原样回显 ratio，`backend/app/identity/api/install_docs.py:401-407` 早有正确口径。playbook `sizing_pct` 是百分数（`backend/app/strategy/domain/models.py:187-192`，20 = 两成仓），未动。
+- ② **删过时段落**：`docs/mcp-tools.md` 交易类硬约束里「幂等键属于 REST 层（Idempotency-Key 请求头），MCP 不暴露该参数」删除——`order_place` 实际已收 `idempotency_key`（`backend/app/agent/api/mcp_server.py:514`，有值即塞 body）。
+- ③ **委托状态枚举**：`docs/mcp-tools.md` 补「`status` 只有 5 种」及与 `trading.order_*` 事件的对应；据代码明确 `rejected` 是前置拒单**事件**不是委托状态（无 order_id），`accepted` 不存在（`submitted` 即已受理）。依据：`backend/app/trading/domain/models.py:36-50`、`backend/app/shared/events/domain/catalog.py:36-40`、`docs/event-catalog.md` 订单事件表。`docs/architecture.md` 原「订单只有 4 种状态」同步为 5 种（补 `expired`）。
+- ④ **`auction_get` 描述**：标清当日数据只在交易日 09:25–09:31 竞价窗口采集一次、历史交易日可查、当日未采到（窗口开始前或采集失败）返回 gap `auction.empty`。依据：`backend/app/marketdata/application/collect_auction.py` 窗口常量与 `backend/app/main.py:685` 的 09:25:05 调度；`GetAuction` 在 `total==0` 时返回 `auction.empty`。注意 09:31 之后当天数据已落库可查，不能写成「窗口外取当日一律 gap」。
+- 验证：`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**。纯文档改动，无代码、迁移、数据变更。
+- 与任务单的偏差：任务单要求补 7 态（含 `accepted`/`rejected`），代码与事件目录只有 5 态且无 `accepted`；按「事实以代码为准」写成 5 态 + 拒单事件，未虚构状态。`quote_get` / `pool_get` 两处按计划留待盘中复验后另做。
+
+### ✅ 已落地：LHB 席位收益在 adj_close 缺失时回退 close（2026-12-02）
+
+- 现场（#251 后续）：`seat_events_with_returns` 算出的 `ret1/ret3` 恒 NULL，导致 `lhb_seat_stats` 的 `ret1_mean/ret3_mean/win1` 全是 NULL，收益补齐无从生效。
+- 根因：计算侧只对**基准日**做了 `adj_close` 缺失回退 `close`，**后续日**仍写死只读 `adj_close`（`backend/app/marketdata/application/lhb_stats.py` 旧 374-387 行）；而 `kline_daily.adj_close` 全库 0 非空值——采集链 `CollectDailyKline` 只落原价主列，`upsert_kline_daily` 的 rows 与 `DailyBar` 都没有 adj 字段，迁移 `20261119_cffde048cd01` 只加列不写值，东财 `get_daily_kline` 固定 `fqt=0`、腾讯固定 `fq=""`。所以「下一根 bar 的 adj 为 NULL 就放弃」必然命中。
+- 取舍：**选 b（计算侧回退），不落 adj_close**。理由：①源侧确有 fqt=1/qfq 能力，但 qfq 锚定抓取当日，存量行在下次除权后就过期，新旧行混用会算出假收益；②只给未来行写 adj 仍需回填才修历史，而回填要 owner 点头；③原价是唯一事实，docs/data-model.md §kline_daily 已定「raw 主存、adj 派生」；④docstring 与文档本来就承诺「缺失回退 close」，属实现漏了半截。**不做一端 adj 一端 close 的混算**：`_return_basis()` 要求基准日与后续日都有 `adj_close` 才用复权价，否则两端统一 `close`，避免回填到一半时把除权跳空算成涨跌。
+- 改法（`backend/app/marketdata/application/lhb_stats.py`）：新增 `_return_basis` / `_pair_return`，`ret1`/`ret3` 各按同一口径取价；`next_lianban` 不变（本来就只用未复权 close）；`refresh_seat_stats` 的 evidence 改为「adj_close，缺失回退 close」。契约文档 `docs/data-model.md` §席位刷新口径补「单笔两端同口径」判定。**无迁移、无采集改动、未动任何真实数据。**
+- 测试（真实退出码）：`pytest tests/test_lhb_stats.py tests/test_lhb_alias.py tests/test_lhb_payload.py tests/test_lhb_seat_tags.py tests/test_lhb_seed.py tests/test_lhb_sync_window.py -q` → **56 passed, 1 skipped**（skip 是写库用例，需 `ARENA_TEST_WRITE_DB=1` 一次性库）。新增 5 条：全 NULL 用 close 算 T+1/T+3、两端有 adj 用复权价、基准日有 adj/后续无时统一回退 close（防混算）、无可用价保持 None、基准价 0 保持 None。`ruff check` 改动 3 文件 → All checks passed；`mypy` 改动源文件与 HEAD 基线 worktree 逐行 diff → 两侧均 9 errors（存量，行号平移），**0 新增**。
+- 历史回填步骤（**留给 owner 决定，未执行**）：①确认本 PR 已合入并部署；②在目标库上先 `cd backend && python -m scripts.backfill_lhb_seat_stats --dry-run` 核对窗口/席位数与收益非空；③确认后 `--apply` 重算 `lhb_seat_stats`，随后 `seat-stats` 每日 20:05 任务自然接棒。前置：`lhb_seat` 与 `kline_daily` 覆盖同一窗口（90 个日历日），且只写 `n_buy>=8` 的 active 席位。
+- 剩余风险：①回退到 close 后，除权除息日（送转/分红落在 D→D+3 内）的收益会偏，LHB 事件股窗口短、概率低但非零；②真实复权口径要等采集侧落 adj 且历史回填完成，届时同一函数会自动切到 adj（两端齐才切）；③写库用例与 `test_lhb_seed` 依赖可连的 PG，本次 seed 用例在外层事务回滚、未留脏数据。
+
+### ✅ 已落地：`sync_runner --what kline` gap 分支重复 as_of 关键字崩溃（2026-12-02）
+
+- 现场：137 上 `--what kline` 在「gaps 非空且 inserted==0」（重复跑 / 周末 / 上游挂）时抛 `TypeError: got multiple values for keyword argument 'as_of'`，gap 分支整段记账中断。137 当时热修（`{**payload, "as_of": ...}`，备份 `.bak-asof-20261202`）但不在 git。
+- 根因：`DailyKlineCollectResult.to_payload()`（`backend/app/marketdata/application/collect_daily_kline.py`）已经带 `"as_of"`（北京时间 ISO 串），`sync_runner.py` 的 `missing(gap, ..., as_of=collected.as_of, **payload)` 又显式传同名关键字，Python 直接拒绝。
+- 改法（与 137 热修语义一致）：`gap_extra = {**payload, "as_of": collected.as_of}`，用 `collected.as_of`（datetime）覆盖 payload 里的字符串；其余 payload 字段照常进 `extra`。`ok` 分支 payload 是位置参数（fact），没有冲突。
+- 验证（真实退出码）：新增 `tests/test_sync_kline_gap_path.py` 两例（gap 路径不抛 + `gap_recorder.record` 记账 + payload 字段完整；ok 路径对照）→ 2 passed；`pytest tests/test_sync_kline_gap_path.py tests/test_batch_routed_ports.py tests/test_sync_source_ports.py tests/test_seal_snapshot_slot.py tests/test_sync_extras_dirty_codes.py -q` → 35 passed / 3 skipped；`tests/test_collect_daily_kline.py tests/test_tencent_daily_kline.py` → 49 passed；`ruff check` 改动文件 → 通过；`mypy` 检查的两个文件无任何报错（存量 137 errors / 25 files 均在未改动文件）。
+- 同类隐患：全仓 `missing()/ok()/ToolResult(... **payload)` 仅此一处；AST 扫「dict 字面量展开 + 显式同名 kw」0 命中；`_request(**kwargs)`、`body.model_dump(...)` 两处人工核对无关键字重叠。
+- 剩余风险：137 生产热修与 develop 修复语义相同但不在 git，需在下次发布/重启时用 git 版本替换。
 
 ### ✅ 已落地：wake.done 过期回执按 run 幂等拒绝（item 398 后续，2026-12-02）
 

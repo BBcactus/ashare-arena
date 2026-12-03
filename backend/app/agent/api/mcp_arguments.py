@@ -61,6 +61,8 @@ TOOL_ARGUMENT_ALIASES: dict[str, dict[str, str]] = {
         "sector_code": "code",
         **_PAGE_SIZE_ALIASES,
     },
+    # 板块涨速同理：参数是板块代码，agent 会写 board_code/sector_code。
+    "sector_speed_get": {"board_code": "code", "sector_code": "code"},
     # 唤醒时间参数 agent 会写 at，事由会写 question/prompt（§4 第 8 条）。
     "wake_schedule": {"at": "due_at", "question": "reason", "prompt": "reason"},
     # 策略/角色/盯盘的主键叫法不统一（§4 第 12/13 条）。

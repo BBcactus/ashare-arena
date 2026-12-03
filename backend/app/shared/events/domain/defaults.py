@@ -26,6 +26,9 @@ DEFAULT_SUBSCRIPTIONS: tuple[str, ...] = tuple(
             "trading.order_partial",
             "trading.order_rejected",
             "trading.order_cancelled",
+            # 触发结果（执行链 §8.4）：不默认订，新 agent 就不知道「条件触发了、子单成没成」，
+            # 只能靠 order_query(kind=triggers) 轮询。
+            "trading.order_triggered",
             "agent.agenda_due",
             # 任务板（item 111 / S5）：只订「收到任务」，不订「任务回执」——发起方下次唤醒
             # 用 task_list 读状态，避免每条 accept/decline 再唤醒一次（100 条任务=100 次风暴）。

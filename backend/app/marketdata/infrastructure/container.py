@@ -54,6 +54,7 @@ from app.marketdata.application.get_snapshot import (
     GetZtPool,
     GetZtReasons,
 )
+from app.marketdata.application.get_speed import GetSectorSpeed, GetStockSpeed
 from app.marketdata.application.lhb_history import (
     GetLhbDates,
     GetLhbProfiles,
@@ -213,6 +214,10 @@ class MarketDataContainer:
         self.get_market_session: GetMarketSession | None = None
         self.get_quotes: GetQuotes | None = None
         self.get_depth: GetDepth | None = None
+        # 这两个用例只依赖必装端口（主源 / 仓储），装配完成前不会被路由访问，
+        # 类型上不给 Optional，免得调用方每次都要断言（见 routes 的 _container 守卫）。
+        self.get_speed: GetStockSpeed
+        self.get_sector_speed: GetSectorSpeed
         self.get_kline: GetKline | None = None
         self.get_index_kline: GetIndexKline | None = None
         self.list_indexes: ListIndexes | None = None
@@ -746,6 +751,9 @@ class MarketDataContainer:
         self.get_minute = GetMinuteBars(
             self.primary, self.kline_port, market_repo_scope, self.calendar
         )
+        # 涨速实时算、不落库：个股读 1 分钟线，板块读 sector_flow_tick 最近两拍
+        self.get_speed = GetStockSpeed(self.primary)
+        self.get_sector_speed = GetSectorSpeed(market_repo_scope)
         # 个股日线回补：只补缺不覆盖，bootstrap / 每日定时 / 数据健康修复共用。
         # 当日截面走东财批量 clist（60 个请求 vs 逐只 5900 个），所以只在主源是
         # 东财时启用——混源会把东财价写进别家口径的 kline_daily。

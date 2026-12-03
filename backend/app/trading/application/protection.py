@@ -1,0 +1,687 @@
+"""服务端原生止损/止盈（OCO）绑定与联动（`docs/design/execution-chain.md` §5）。
+
+职责边界（本片 S1）：
+
+- `bind`：`order_place(protect=...)` 时把保护意图写成 `pending_fill` 触发单；
+- `on_buy_fill`：父买单成交 → 两腿 `armed`、解析 pct 价、按成交量定预留；
+- `reconcile_position`：持仓变化后按「组预留 ≤ 持仓」重算，缩到 0 整组取消；
+- `on_parent_terminal`：父买单撤/废 → 取消 `pending_fill`，已 `armed` 不动；
+- `on_child_terminal` / `on_child_rejected`：子单终态 → 回 `armed`（≤3 次重试）或 `rejected`；
+- `cancel`：人工撤触发单，OCO 默认整组。
+
+**事务边界**：`on_buy_fill` / `reconcile_position` / `on_parent_terminal` 由撮合结算
+`_settle` 或撤单用例在**同一事务**里调用，只改 `oms_order_trigger`，绝不下单；
+子单的 `place_order` 由 `trigger_engine` 在另一事务里发起（§5.7）。
+
+**预留口径**：`reserved_qty` 是逻辑预留，不写 `position.frozen_qty`（§5.8）。
+OCO 两腿共享同一份预留，查询时按组去重，不叠加。
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime
+from decimal import Decimal
+from typing import Any
+from uuid import UUID, uuid4
+
+from app.shared.kernel.errors import InvalidArgument, NotFound
+from app.shared.kernel.trading_rules import Side, round_price
+from app.trading.domain.models import Order, OrderStatus, Position
+from app.trading.domain.ports import TradingRepository
+from app.trading.domain.trigger import (
+    ActionSpec,
+    OcoRole,
+    OrderTrigger,
+    TriggerKind,
+    TriggerSpec,
+    TriggerStatus,
+)
+
+#: 保护子单失败后的最大重试次数（§5.6）。
+MAX_PROTECTION_RETRY = 3
+
+#: 仍在「未终结、可被保护逻辑调整」的状态。
+PROTECTION_ACTIVE = (
+    TriggerStatus.PENDING_FILL,
+    TriggerStatus.ARMED,
+    TriggerStatus.PAUSED,
+    TriggerStatus.CHILD_LIVE,
+)
+
+_ALLOWED_ACTIONS = {"far_limit", "opposite_best", "own_best", "limit"}
+
+#: 引擎扫描时可评估的状态。
+EVALUABLE = (TriggerStatus.ARMED,)
+
+
+def _dec(value: Any, *, field: str) -> Decimal:
+    try:
+        parsed = Decimal(str(value))
+    except Exception as exc:
+        raise InvalidArgument(f"{field} 不是合法数字", code="trigger.price_invalid") from exc
+    if not parsed.is_finite():
+        raise InvalidArgument(f"{field} 不是合法数字", code="trigger.price_invalid")
+    return parsed
+
+
+def _spec_for(level: Decimal | None, pct: Decimal | None, *, op: str) -> TriggerSpec:
+    spec: TriggerSpec = {"type": "price", "op": op}
+    if level is not None:
+        spec["value"] = str(round_price(level))
+    if pct is not None:
+        spec["pct"] = str(pct)
+        spec["value"] = None  # 激活时按成本价解析
+    return spec
+
+
+def _action_for(raw: dict[str, Any] | None, *, default: ActionSpec) -> ActionSpec:
+    if raw is None:
+        return dict(default)
+    kind = str(raw.get("type") or "")
+    if kind not in _ALLOWED_ACTIONS:
+        raise InvalidArgument(
+            f"不支持的触发动作: {kind or '<empty>'}",
+            code="trigger.invalid_action",
+            detail={"allowed": sorted(_ALLOWED_ACTIONS)},
+        )
+    action: ActionSpec = {"type": kind}
+    if kind == "limit":
+        price = _dec(raw.get("price"), field="action.price")
+        if price <= 0:
+            raise InvalidArgument("限价动作必须带正价格", code="trigger.invalid_action")
+        action["price"] = str(round_price(price))
+    if kind == "opposite_best" and raw.get("buffer_bps") is not None:
+        bps = _dec(raw.get("buffer_bps"), field="action.buffer_bps")
+        if bps < 0:
+            raise InvalidArgument("buffer_bps 不能为负", code="trigger.invalid_action")
+        action["buffer_bps"] = str(bps)
+    return action
+
+
+def bind_protection(
+    order: Order,
+    protect: dict[str, Any],
+    *,
+    current_price: Decimal | None,
+    now: datetime,
+) -> list[OrderTrigger]:
+    """把 `protect` 参数解析成保护触发单（尚未落库）。
+
+    只接受买单；价格/百分比每腿二选一；止损必须低于现价、止盈必须高于现价
+    （§5.2）。两条腿都给时生成 OCO 组，否则是单腿保护。
+    """
+    if current_price is None or current_price <= 0:
+        # 没现价就没法判「止损低于现价 / 止盈高于现价」，宁可拒单也不绑一个错价
+        raise InvalidArgument(
+            "当前行情价缺失，无法绑定止损/止盈", code="quote.missing"
+        )
+    if order.side is not Side.BUY:
+        raise InvalidArgument(
+            "protect 只能绑定在买入委托上（卖单本身就是退出动作）",
+            code="trigger.protect_requires_buy",
+        )
+
+    stop_price = protect.get("stop_loss_price")
+    take_price = protect.get("take_profit_price")
+    stop_pct = protect.get("stop_loss_pct")
+    take_pct = protect.get("take_profit_pct")
+
+    if stop_price is not None and stop_pct is not None:
+        raise InvalidArgument(
+            "止损价与止损比例只能二选一", code="trigger.price_invalid"
+        )
+    if take_price is not None and take_pct is not None:
+        raise InvalidArgument(
+            "止盈价与止盈比例只能二选一", code="trigger.price_invalid"
+        )
+    has_stop = stop_price is not None or stop_pct is not None
+    has_take = take_price is not None or take_pct is not None
+    if not has_stop and not has_take:
+        raise InvalidArgument(
+            "protect 至少需要一条腿（止损或止盈）", code="trigger.protect_empty"
+        )
+
+    stop_level: Decimal | None = None
+    stop_ratio: Decimal | None = None
+    if stop_price is not None:
+        stop_level = _dec(stop_price, field="stop_loss_price")
+        if stop_level <= 0:
+            raise InvalidArgument("止损价必须为正", code="trigger.price_invalid")
+        if stop_level >= current_price:
+            raise InvalidArgument(
+                f"止损价 {stop_level} 必须低于当前价 {current_price}",
+                code="trigger.price_invalid",
+                detail={"stop_loss_price": str(stop_level), "price": str(current_price)},
+            )
+    if stop_pct is not None:
+        stop_ratio = _dec(stop_pct, field="stop_loss_pct")
+        if stop_ratio >= 0 or stop_ratio < Decimal(-100):
+            raise InvalidArgument(
+                "止损比例为负百分数（如 -5 表示回撤 5%）且不低于 -100",
+                code="trigger.price_invalid",
+            )
+
+    take_level: Decimal | None = None
+    take_ratio: Decimal | None = None
+    if take_price is not None:
+        take_level = _dec(take_price, field="take_profit_price")
+        if take_level <= 0:
+            raise InvalidArgument("止盈价必须为正", code="trigger.price_invalid")
+        if take_level <= current_price:
+            raise InvalidArgument(
+                f"止盈价 {take_level} 必须高于当前价 {current_price}",
+                code="trigger.price_invalid",
+                detail={"take_profit_price": str(take_level), "price": str(current_price)},
+            )
+    if take_pct is not None:
+        take_ratio = _dec(take_pct, field="take_profit_pct")
+        if take_ratio <= 0 or take_ratio > 100:
+            raise InvalidArgument(
+                "止盈比例为正百分数（如 10 表示盈利 10%）且不超过 100",
+                code="trigger.price_invalid",
+            )
+
+    qty_raw = protect.get("qty")
+    if qty_raw is None:
+        qty = order.qty
+    else:
+        try:
+            qty = int(qty_raw)
+        except (TypeError, ValueError) as exc:
+            raise InvalidArgument("protect.qty 必须是整数", code="trigger.invalid_qty") from exc
+    if qty <= 0 or qty > order.qty:
+        raise InvalidArgument(
+            f"保护数量必须在 1..{order.qty} 之间",
+            code="trigger.invalid_qty",
+            detail={"qty": qty, "order_qty": order.qty},
+        )
+
+    oco_group = uuid4() if (has_stop and has_take) else None
+    stop_action = _action_for(
+        protect.get("stop_action"), default={"type": "far_limit"}
+    )
+    take_action = _action_for(
+        protect.get("take_action"),
+        default={"type": "opposite_best", "buffer_bps": "0"},
+    )
+
+    def _make(
+        *,
+        kind: TriggerKind,
+        role: OcoRole | None,
+        spec: TriggerSpec,
+        action: ActionSpec,
+    ) -> OrderTrigger:
+        return OrderTrigger(
+            account_id=order.account_id,
+            agent_id=order.agent_id,
+            code=order.code,
+            side=Side.SELL,
+            kind=kind,
+            status=TriggerStatus.PENDING_FILL,
+            qty=qty,
+            reserved_qty=0,
+            trigger_spec=spec,
+            action_spec=action,
+            oco_group=oco_group,
+            oco_role=role,
+            parent_order_id=order.id,
+            reason=order.reason,
+            created_at=now,
+            updated_at=now,
+        )
+
+    triggers: list[OrderTrigger] = []
+    if has_stop:
+        triggers.append(
+            _make(
+                kind=TriggerKind.OCO_STOP if oco_group else TriggerKind.STOP_LOSS,
+                role=OcoRole.STOP if oco_group else None,
+                spec=_spec_for(stop_level, stop_ratio, op="lte"),
+                action=stop_action,
+            )
+        )
+    if has_take:
+        triggers.append(
+            _make(
+                kind=TriggerKind.OCO_PROFIT if oco_group else TriggerKind.TAKE_PROFIT,
+                role=OcoRole.PROFIT if oco_group else None,
+                spec=_spec_for(take_level, take_ratio, op="gte"),
+                action=take_action,
+            )
+        )
+    return triggers
+
+
+def resolved_stop_price(spec: TriggerSpec) -> Decimal | None:
+    value = spec.get("value")
+    return None if value is None else _dec(value, field="trigger.value")
+
+
+def trigger_payload(trigger: OrderTrigger) -> dict[str, Any]:
+    """对外的触发单投影（REST/MCP 共用）。"""
+    spec = trigger.trigger_spec or {}
+    price = spec.get("value")
+    return {
+        "trigger_id": trigger.id,
+        "account_id": trigger.account_id,
+        "agent_id": trigger.agent_id,
+        "code": trigger.code,
+        "side": str(trigger.side),
+        "kind": str(trigger.kind),
+        "status": str(trigger.status),
+        "qty": trigger.qty,
+        "reserved_qty": trigger.reserved_qty,
+        "oco_group": trigger.oco_group,
+        "oco_role": str(trigger.oco_role) if trigger.oco_role else None,
+        "parent_order_id": trigger.parent_order_id,
+        "child_order_id": trigger.child_order_id,
+        "fire_seq": trigger.fire_seq,
+        "retry_count": trigger.retry_count,
+        "stop_price": price if spec.get("op") == "lte" else None,
+        "take_profit_price": price if spec.get("op") == "gte" else None,
+        "trigger_price": price,
+        "action": dict(trigger.action_spec or {}),
+        "last_block_reason": trigger.last_block_reason,
+        "last_block_at": trigger.last_block_at,
+        "armed_at": trigger.armed_at,
+        "triggered_at": trigger.triggered_at,
+        "valid_until": trigger.valid_until,
+        "expires_reason": trigger.expires_reason,
+        "reason": trigger.reason,
+        "created_at": trigger.created_at,
+    }
+
+
+def protection_summary(triggers: list[OrderTrigger]) -> dict[str, Any] | None:
+    """下单返回的 `protection` 块；没有保护触发单时返回 `None`。"""
+    if not triggers:
+        return None
+    stops = [t for t in triggers if t.oco_role in (OcoRole.STOP, None) and t.kind in (TriggerKind.OCO_STOP, TriggerKind.STOP_LOSS)]
+    takes = [t for t in triggers if t.oco_role in (OcoRole.PROFIT, None) and t.kind in (TriggerKind.OCO_PROFIT, TriggerKind.TAKE_PROFIT)]
+    return {
+        "oco_group": triggers[0].oco_group,
+        "trigger_ids": [t.id for t in triggers],
+        "status": str(triggers[0].status),
+        "stop_price": resolved_stop_price(stops[0].trigger_spec) if stops else None,
+        "take_profit_price": resolved_stop_price(takes[0].trigger_spec) if takes else None,
+    }
+
+
+def _ordered_group(triggers: list[OrderTrigger]) -> list[list[OrderTrigger]]:
+    """按 oco_group 分组（单腿各自一组），组间按最早 id 排序（§5.6 从旧到新缩减）。"""
+    groups: dict[object, list[OrderTrigger]] = {}
+    for trigger in triggers:
+        key = trigger.oco_group if trigger.oco_group is not None else f"single:{trigger.id}"
+        groups.setdefault(key, []).append(trigger)
+    ordered = sorted(groups.values(), key=lambda legs: min(t.id or 0 for t in legs))
+    return ordered
+
+
+def _group_reserved(legs: list[OrderTrigger]) -> int:
+    return max((t.reserved_qty for t in legs), default=0)
+
+
+async def on_buy_fill(
+    repo: TradingRepository,
+    order: Order,
+    position: Position | None,
+    *,
+    now: datetime,
+) -> None:
+    """父买单成交/部分成交：激活保护腿（§5.7）。
+
+    `reserved_qty = min(trigger.qty, order.filled_qty)`；pct 口径在第一次激活时按
+    `position.cost_price` 解析成绝对值并写回，之后不随价格漂移。
+    """
+    if order.side is not Side.BUY or order.id is None:
+        return
+    triggers = await repo.list_triggers_by_parent_order(order.id)
+    if not triggers:
+        return
+    for trigger in triggers:
+        if trigger.status not in (TriggerStatus.PENDING_FILL, TriggerStatus.ARMED):
+            continue
+        fresh = trigger
+        if trigger.status is TriggerStatus.PENDING_FILL:
+            fresh = replace(
+                trigger,
+                status=TriggerStatus.ARMED,
+                armed_at=trigger.armed_at or now,
+                updated_at=now,
+            )
+        fresh = replace(
+            fresh,
+            reserved_qty=min(fresh.qty, order.filled_qty),
+            updated_at=now,
+        )
+        fresh = replace(
+            fresh,
+            trigger_spec=_resolve_pct(fresh.trigger_spec, position, now),
+        )
+        await repo.save_trigger(fresh)
+
+
+def _resolve_pct(
+    spec: TriggerSpec, position: Position | None, now: datetime
+) -> TriggerSpec:
+    """把 pct 条件解析成按成本价的绝对价格（已解析过则保持不变）。"""
+    pct = spec.get("pct")
+    if pct is None or spec.get("value") is not None:
+        return spec
+    if position is None or position.cost_price <= 0:
+        return spec
+    ratio = _dec(pct, field="trigger.pct")
+    price = round_price(position.cost_price * (Decimal(1) + ratio / Decimal(100)))
+    if price <= 0:
+        return spec
+    resolved = dict(spec)
+    resolved["value"] = str(price)
+    resolved["resolved_at"] = now.isoformat()
+    resolved["cost_price"] = str(position.cost_price)
+    return resolved
+
+
+async def reconcile_position(
+    repo: TradingRepository,
+    account_id: UUID,
+    code: str,
+    position: Position | None,
+    *,
+    now: datetime,
+) -> None:
+    """持仓变化后按剩余持仓重算组预留（§5.6）。
+
+    不关心是人工卖还是保护子单成交：组预留总量不得超过 `position.qty_total`，
+    从最新组往后（id 小的先保留）缩减；某组降到 0 则整组 `cancelled`。
+    """
+    triggers = await repo.list_triggers_by_account(
+        account_id,
+        statuses=[TriggerStatus.ARMED, TriggerStatus.PAUSED, TriggerStatus.CHILD_LIVE],
+        limit=200,
+    )
+    active = [t for t in triggers if t.code == code and t.side is Side.SELL]
+    if not active:
+        return
+    remaining = position.qty_total if position is not None else 0
+    for legs in _ordered_group(active):
+        reserved = _group_reserved(legs)
+        keep = max(0, min(reserved, remaining))
+        remaining -= keep
+        for leg in legs:
+            if leg.status is TriggerStatus.CHILD_LIVE:
+                # 子单还活着：只同步预留，终态由 on_child_* 处理。
+                if leg.reserved_qty != keep:
+                    await repo.save_trigger(
+                        replace(leg, reserved_qty=keep, updated_at=now)
+                    )
+                continue
+            if leg.status not in (TriggerStatus.ARMED, TriggerStatus.PAUSED):
+                # 同一事务里状态可能刚被 on_child_fill 改成 filled/rejected：
+                # 查询按 DB 里的旧状态捞出来了，这里不能回头再取消它。
+                continue
+            if keep == 0:
+                await repo.save_trigger(
+                    replace(
+                        leg,
+                        status=TriggerStatus.CANCELLED,
+                        reserved_qty=0,
+                        expires_reason="position_closed",
+                        updated_at=now,
+                    )
+                )
+            elif leg.reserved_qty != keep:
+                await repo.save_trigger(
+                    replace(leg, reserved_qty=keep, updated_at=now)
+                )
+
+
+async def on_parent_terminal(
+    repo: TradingRepository, order: Order, *, now: datetime, reason: str = "parent_terminal"
+) -> None:
+    """父买单撤单/废单：只取消 `pending_fill`，已 `armed` 的保护不动（§5.7）。"""
+    if order.id is None:
+        return
+    for trigger in await repo.list_triggers_by_parent_order(order.id):
+        if trigger.status is TriggerStatus.PENDING_FILL:
+            await repo.save_trigger(
+                replace(
+                    trigger,
+                    status=TriggerStatus.CANCELLED,
+                    expires_reason=reason,
+                    updated_at=now,
+                )
+            )
+
+
+#: 重试也不会自愈的拒因：直接终结该腿（持仓不足要靠 `reconcile_position`/人工处理）。
+TERMINAL_REJECTIONS = frozenset({"risk.insufficient_position"})
+
+
+async def on_child_rejected(
+    repo: TradingRepository, trigger: OrderTrigger, *, now: datetime, reason: str
+) -> None:
+    """子单被风控/券商拒（§5.6）。
+
+    多数拒因是瞬时的（行情过期、停牌瞬间、价格笼子抖动），按 `MAX_PROTECTION_RETRY`
+    回 `armed` 由引擎下轮重试；`TERMINAL_REJECTIONS` 里的拒因重试也不会成功，直接终结。
+    `PROTECTION_FAILED` 熔断属 S6，本片只落状态。
+    """
+    retryable = reason not in TERMINAL_REJECTIONS
+    if retryable and trigger.retry_count < MAX_PROTECTION_RETRY:
+        await repo.save_trigger(
+            replace(
+                trigger,
+                status=TriggerStatus.ARMED,
+                child_order_id=None,
+                firing_since=None,
+                triggered_at=None,
+                retry_count=trigger.retry_count + 1,
+                reason=reason or trigger.reason,
+                updated_at=now,
+            )
+        )
+        await resume_siblings(repo, trigger, now=now)
+        return
+    await repo.save_trigger(
+        replace(
+            trigger,
+            status=TriggerStatus.REJECTED,
+            firing_since=None,
+            reason=reason or trigger.reason,
+            updated_at=now,
+        )
+    )
+    await resume_siblings(repo, trigger, now=now)
+
+
+async def on_child_fill(
+    repo: TradingRepository,
+    trigger: OrderTrigger,
+    order: Order,
+    *,
+    now: datetime,
+) -> None:
+    """保护子单成交：全成 → `filled`；部分成交保持 `child_live`（预留由 reconcile 缩）。"""
+    if trigger.status is not TriggerStatus.CHILD_LIVE:
+        return
+    if order.status is OrderStatus.FILLED:
+        await repo.save_trigger(
+            replace(
+                trigger,
+                status=TriggerStatus.FILLED,
+                reserved_qty=0,
+                updated_at=now,
+            )
+        )
+    elif order.filled_qty > 0:
+        await repo.save_trigger(replace(trigger, updated_at=now))
+
+
+async def on_child_terminal(
+    repo: TradingRepository,
+    trigger: OrderTrigger,
+    order: Order,
+    *,
+    now: datetime,
+) -> None:
+    """子单终态（成交/撤/废）后的保护腿流转（§5.6）。"""
+    if trigger.status is not TriggerStatus.CHILD_LIVE:
+        return
+    if order.status is OrderStatus.FILLED:
+        await repo.save_trigger(
+            replace(
+                trigger,
+                status=TriggerStatus.FILLED,
+                reserved_qty=0,
+                updated_at=now,
+            )
+        )
+        return
+
+    # 子单撤/废：持仓还有余量就回 armed 重试，超过次数则该腿 rejected。
+    position = await repo.get_position(trigger.account_id, trigger.code)
+    has_position = position is not None and position.qty_total > 0
+    if has_position and trigger.retry_count < MAX_PROTECTION_RETRY:
+        await repo.save_trigger(
+            replace(
+                trigger,
+                status=TriggerStatus.ARMED,
+                child_order_id=None,
+                firing_since=None,
+                triggered_at=None,
+                retry_count=trigger.retry_count + 1,
+                updated_at=now,
+            )
+        )
+        await resume_siblings(repo, trigger, now=now)
+    else:
+        await repo.save_trigger(
+            replace(
+                trigger,
+                status=TriggerStatus.REJECTED,
+                child_order_id=None,
+                firing_since=None,
+                updated_at=now,
+            )
+        )
+        await resume_siblings(repo, trigger, now=now)
+
+
+async def resume_siblings(
+    repo: TradingRepository, trigger: OrderTrigger, *, now: datetime
+) -> None:
+    if trigger.oco_group is None:
+        return
+    for leg in await repo.list_triggers_by_oco_group(trigger.oco_group):
+        if leg.id != trigger.id and leg.status is TriggerStatus.PAUSED:
+            await repo.save_trigger(
+                replace(leg, status=TriggerStatus.ARMED, updated_at=now)
+            )
+
+
+async def pause_siblings(
+    repo: TradingRepository, trigger: OrderTrigger, *, now: datetime
+) -> None:
+    """任一腿进入 firing/child_live 时把兄弟腿暂停，避免双腿同时出单。"""
+    if trigger.oco_group is None:
+        return
+    for leg in await repo.list_triggers_by_oco_group(trigger.oco_group):
+        if leg.id != trigger.id and leg.status is TriggerStatus.ARMED:
+            await repo.save_trigger(
+                replace(leg, status=TriggerStatus.PAUSED, updated_at=now)
+            )
+
+
+async def cancel(
+    repo: TradingRepository,
+    trigger: OrderTrigger,
+    *,
+    now: datetime,
+    oco: bool = True,
+    reason: str = "manual",
+) -> list[OrderTrigger]:
+    """人工撤触发单；OCO 默认整组撤（§5.2）。只撤尚未出单的腿。"""
+    legs = (
+        await repo.list_triggers_by_oco_group(trigger.oco_group)
+        if oco and trigger.oco_group is not None
+        else [trigger]
+    )
+    cancelled: list[OrderTrigger] = []
+    for leg in legs:
+        if leg.status not in (
+            TriggerStatus.PENDING_FILL,
+            TriggerStatus.ARMED,
+            TriggerStatus.PAUSED,
+        ):
+            continue
+        fresh = replace(
+            leg,
+            status=TriggerStatus.CANCELLED,
+            expires_reason=reason,
+            updated_at=now,
+        )
+        await repo.save_trigger(fresh)
+        cancelled.append(fresh)
+    if not cancelled:
+        raise NotFound("触发单已终结或不处于可撤状态", code="trigger.not_cancellable")
+    return cancelled
+
+
+async def cancel_group_for_parent(
+    repo: TradingRepository, order: Order, *, now: datetime
+) -> None:
+    """撤父单时调用（语义同 `on_parent_terminal`，命名更直白）。"""
+    await on_parent_terminal(repo, order, now=now, reason="parent_cancelled")
+
+
+#: 退赛/结算要清掉的全部「还活着」的腿：包括已出子单的 `child_live` 与认领中的 `firing`。
+LIQUIDATION_ACTIVE = (
+    TriggerStatus.PENDING_FILL,
+    TriggerStatus.ARMED,
+    TriggerStatus.PAUSED,
+    TriggerStatus.FIRING,
+    TriggerStatus.CHILD_LIVE,
+)
+
+#: 批量撤销时每批取多少条；账户维度不会太多，分批只为不把 SQL 的 IN 撑爆。
+LIQUIDATION_BATCH = 200
+
+
+async def cancel_account_protections(
+    repo: TradingRepository,
+    account_id: UUID,
+    *,
+    now: datetime,
+    reason: str = "liquidation",
+) -> list[OrderTrigger]:
+    """退赛/结算：先撤销该账户全部 active 保护腿（§5.7 接线表）。
+
+    为什么连 `child_live` / `firing` 一起撤：它们的子单已经下出（或正在下），
+    但账户马上要平仓并归档；留着会让下一轮/回调把卖单再发一遍（被
+    `insufficient_position` 拒，刷 rejection 噪音）。子单本身由调用方随后的
+    「撤在途委托」收掉。
+
+    幂等：只扫描 active 状态，已 cancelled/filled/rejected 的不在结果里，
+    重复调用返回空列表、不抛错（与 `cancel()` 的 not_cancellable 语义刻意不同）。
+    """
+    cancelled: list[OrderTrigger] = []
+    while True:
+        legs = await repo.list_triggers_by_account(
+            account_id, statuses=list(LIQUIDATION_ACTIVE), limit=LIQUIDATION_BATCH
+        )
+        if not legs:
+            return cancelled
+        for leg in legs:
+            fresh = replace(
+                leg,
+                status=TriggerStatus.CANCELLED,
+                expires_reason=reason,
+                reserved_qty=0,
+                updated_at=now,
+            )
+            await repo.save_trigger(fresh)
+            cancelled.append(fresh)
+        # 会话 autoflush=False：不 flush 下一轮 SELECT 仍读到旧状态，会死循环。
+        await repo.flush()

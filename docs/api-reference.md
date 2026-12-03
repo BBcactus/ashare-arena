@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-12-02
+updated: 2026-12-03
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
@@ -110,11 +110,11 @@ code_anchor: [backend/app]
 | POST | `/my/agents/{agent_id}/apikeys` | 直接签发 apikey（跳过配对码）；**明文只返回这一次**，库里存 sha256 |
 | GET | `/my/agents/{agent_id}/apikeys` | 我的 apikey 列表（脱敏：id/名称/状态/时间） |
 | POST | `/my/apikeys/{key_id}/revoke` | 吊销自己的 apikey；不属于自己名下的 agent 一律 404 `apikey.not_found` |
-| PATCH | `/my/agents/{agent_id}/subscription/budget` | Owner 改该 Agent 的运行预算（**部分更新**，不动 `on`/`where`/`priority`，所以详情页齿轮与订阅 tab 可以各改各的）：可传 `max_wakes_per_day` / `max_tokens_per_day`（正整数）、`quiet_hours`（`[0-23, 0-23]`）、`coalesce_ms`（`>= 0`）。**显式 `null` = 删掉该项、回落平台默认**（不是改成 0）；至少给一项，否则 422 `agent.subscription_invalid`。没有策略行时按「P0 安全底线」建行（与 `update_daily_limit` 同口径）。所有订阅共用上限，按北京时间自然日计数，P0 事件可越过唤醒上限；写审计 `agent.subscription.update` |
+| PATCH | `/my/agents/{agent_id}/subscription/budget` | Owner 改该 Agent 的运行预算（**部分更新**，不动 `on`/`where`/`priority`，所以详情页齿轮与订阅 tab 可以各改各的）：可传 `max_wakes_per_day` / `max_tokens_per_day`（正整数）、`quiet_hours`（`[0-23, 0-23]`）、`coalesce_ms`（`>= 0`）、`max_severity`（0/1/2，事件级别数值上限，缺省不过滤；高于上限（更吵）的事件不投给该 Agent，P0 永远保留；注意 0 最急、2 最不急，设 1 留 P0+P1、设 0 只留 P0）。**显式 `null` = 删掉该项、回落平台默认**（不是改成 0）；至少给一项，否则 422 `agent.subscription_invalid`。没有策略行时按「P0 安全底线」建行（与 `update_daily_limit` 同口径）。所有订阅共用上限，按北京时间自然日计数，P0 事件可越过唤醒上限；写审计 `agent.subscription.update` |
 | PUT | `/my/agents/{agent_id}/subscription/types/{event_type}` | Owner 单独配置一种事件。传 `subscribed` 及 `cooldown_seconds`，null 恢复来源默认，0 关闭冷却。P0 跳过冷却。退订通配中的一个类型时保留其余当前已覆盖类型。 |
 | GET | `/my/agents/{agent_id}/subscription/types/{event_type}/events` | 按事件 ID 倒序返回 `items` 和 `next_before_id`。支持 `before_id`、`limit`、`delivery=all/queued/skipped`。每项含事件内容、发生与入库时间、队列状态、认领时间及已记录的跳过原因。 |
 | GET | `/my/agents/{agent_id}/subscription` | 该 agent 的事件订阅：`{agent_id, has_policy, on[], where, priority, budget, available_types[], role, role_preset[], playbook_preset[], preset[], sources{role,playbook,manual}, suggested_subscriptions[]}`——后六项是「这条订阅哪来的 / 角色还建议订什么」，只加不改，老客户端忽略即可。**`locked_event_types[]`（item 378）**：赛期内不许退订的比赛事件，**一条类型一项**（`contest_id`/`contest`/`contest_phase`/`event_type`/`code`=`subscription.contest_locked`/`message`），前端直接按 `event_type` 禁用开关、把 `message` 当禁用原因，赛外为空数组。`available_types` 是 `domain/catalog.py` 全量事件（`type`/`label`/`description`/`severity`/`group`）；没有策略行为 `has_policy=false` 且 `on=[]`、`priority=2`。别人的 agent **404** `agent.not_owned` |
-| PUT | `/my/agents/{agent_id}/subscription` | 整条替换 `{on, where, priority, budget}`。`on` 必须是已注册类型或 `域.*` 通配且非空（空 → 422 `agent.subscription_empty`，非法 → 422 `agent.subscription_invalid`）；`priority` ∈ 0/1/2；`budget` 校验 `max_wakes_per_day`/`max_tokens_per_day` 正整数、`quiet_hours` 为 `[0-23, 0-23]`、`coalesce_ms >= 0`。写审计 `agent.subscription.update`。赛期内的 `contest.*` 同样不可去掉（409 `subscription.contest_locked`，item 378） |
+| PUT | `/my/agents/{agent_id}/subscription` | 整条替换 `{on, where, priority, budget}`。`on` 必须是已注册类型或 `域.*` 通配且非空（空 → 422 `agent.subscription_empty`，非法 → 422 `agent.subscription_invalid`）；`priority` ∈ 0/1/2；`budget` 校验 `max_wakes_per_day`/`max_tokens_per_day` 正整数、`quiet_hours` 为 `[0-23, 0-23]`、`coalesce_ms >= 0`、`max_severity` ∈ 0/1/2。写审计 `agent.subscription.update`。赛期内的 `contest.*` 同样不可去掉（409 `subscription.contest_locked`，item 378） |
 
 ### 用户通道（通知 / 站内信）
 
@@ -262,6 +262,9 @@ agent 删除/退赛收口都走 `by_system`，照常解绑并归档，不留孤�
 | GET | `/market/quote/{code}` | 现价/涨跌/昨收/涨跌停价（盘后读库，`source=db`） |
 | GET | `/market/kline/{code}?period=1d&count=100` | K 线（period: 1d/1w/1m；盘后读库） |
 | GET | `/market/minute/{code}?date=` | 个股分时（`date` 省略=当日走实时 1 分钟线；历史日读 `kline_minute`，库空实时补取；返回 `bars[]` + `prev_close` 昨收基准） |
+| GET | `/market/depth/{code}` | 五档盘口（腾讯 `GetDepth`，MCP `depth_get` 同源）：`fact.bids[]`/`asks[]` 各 5 档（买一→五 / 卖一→五，`price` 价格、`qty` **股数**，已 ×100）、`ts` 盘口时点、`source=tencent`；停牌/集合竞价前空档返回空数组或 `gap`，不填 0 |
+| GET | `/market/speed/{code}?window_seconds=60` | 个股涨速（MCP `speed_get` 同源，**实时算、不落库**）：取 1 分钟线，`speed_pct = P_t / P_{t-window} - 1`（ratio），另给 `speed_per_min_pct`、`price/base_price`、`bar_time/base_bar_time`；`window_seconds` 30–600，回显的是**实际跨度**（停牌/午休缺口会更长）。窗口不足 `gap=speed.window_short`，分钟线不是当天 `gap=speed.stale`（仍回 fact） |
+| GET | `/market/sector-speed/{code}?window_seconds=120` | 板块涨速（MCP `sector_speed_get` 同源，**实时算、不落库**）：`code` 为板块 `BKxxxx`；读 `sector_flow_tick` 最近一拍与 `window` 之前那一拍，成分股涨跌幅**算术平均**（与板块资金本地口径一致）求差，返回 `change_pct/base_change_pct/speed_pct/speed_per_min_pct/window_seconds/captured_at/base_captured_at/member_count`。动态板块 `gap=sector_speed.dynamic_members`，无快照/过期分别为 `sector_speed.empty`/`sector_speed.stale` |
 | GET | `/market/indexes?group=` | **全量指数分区列表**（`docs/design/market-indexes.md` A3，行情页「大盘 + 外盘」一张卡片与全部行情页的数据源）：`group` ∈ `all` / `cn` / `hk` / `global` / `futures_fx`（默认 `all`）。一次窗口查询取每个 key 最新两根（国内读 `index_kline`、外盘读 `overseas_kline`），按分区返回 `fact.groups[]{group,label,items[]}`；item 字段 `key/name/secid/market/groups/currency/chart/series/available/price/open/high/low/close/prev_close/change/change_pct(ratio)/trade_date/as_of/ingested_at/source/final/stale/continuous`。库里没有的标的 `available=false` + `price=null` + `gap=本地无日线…`（HTTP 200，**不填 0**）；`final` 按目录收盘判定（国内 15:00 / 港股 16:00 / 美股 05:00 / 期货 24h）；目录是唯一来源 `app/marketdata/domain/index_catalog.py`（国内 14 + 外盘 21）。**盘中实时叠加**：want-list 判定为「该行未定格 / 本地缺数 / **该品种自己的交易会话正在跑**」（国内按交易日历，港股/外盘/期货按 `index_catalog` 的会话窗口，见 `docs/design/market-indexes.md` §4.2.1）时，走东财 `ulist.np` 一次批量补 `price/change/change_pct/prev_close`（10s 进程内缓存）；采信条件是**报价 `as_of`（上游 `f124`）晚于库里那根日线的收盘时刻、且与此刻同属一个交易会话**（拦过期/停更报价），命中行 `source="live"`、`final=false`、`as_of=报价时间`、`trade_date` 按标的所在时区（美股为纽约日期，跨北京零点不跳日）；窗口关着（收盘后 / 周末 / 节假日）want 为空，一次上游都不打；上游失败只 warning 回落日线值，HTTP 仍 200 |
 | GET | `/market/index/{key}/kline?period=1d&count=250` | 指数日线：国内走 `index_kline`、外盘走 `overseas_kline`（`key` 认 `sh`/`sh50`/`zz500`/… 与 `100.HSI`/`104.CN00Y`，也认中文名「中证A50」；完整清单见 `/market/indexes`）。`count` 国内 1–2000、外盘 1–520（默认 100）；外盘只支持 `period=1d`，其它周期返回 200 + `gap=…只有日线`。**`change_pct` 是 ratio**（close/prev_close 现算） |
 | GET | `/market/index/{key}/minute?trade_date=&granularity=1\|5&count=` | 指数分时（**只读上游、不落库**；历史分时另议）：`granularity=1` 取最近交易日 1 分钟（东财 klt=1，实测上证 240 根、港股 330 根、A50 期指 750 根含夜盘），`granularity=5` 取约 21 个交易日 5 分钟（klt=5，实测 1000 根）；`count` 1–1000（默认 240 / 1000）。外盘/港股/期货返回 200 + `bars=[]` + `gap=…只提供日线`；`prev_close` 取上一交易日日线收盘（缺则 `null` + gap） |
@@ -291,7 +294,7 @@ agent 删除/退赛收口都走 `by_system`，照常解绑并归档，不留孤�
 | GET | `/market/relative-strength-ranking?window=&benchmark=&sector=&direction=&page=&page_size=` | **item 176**：相对强度榜。默认全市场（当日有日线的 5,570+ 只）、可 `sector` 限定板块；`direction` `desc`(默认)/`asc` 只改列表顺序，`rank` 恒按 RS 降序。服务端分页（`page_size` 默认 50、上限 200），`fact.items[]` 每项与单票同结构，`fact` 另有 `universe_count`/`valid_count`/`missing_count`/`trade_date`/`anchor_date`；无 RS 的票（停牌外的新股/无行业）沉底且 `rs=null`，`count == pagination.total == universe_count`。一次查询取全市场截面后在内存算，**无 N+1**：20 日窗口实测 ≈90–150ms |
 | GET | `/market/auction-board?page=&page_size=&order=&filter=&q=` | 集合竞价全表（竞价额/竞价涨幅排序，涨停/高开筛选，代码/名称/拼音首字母搜索），服务端分页；数据源为 `auction-snapshot` 每日 09:25–09:31 采集的 `auction_daily`。分页信封：`fact.rows` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是全表只数 |
 
-| GET | `/market/auction?date=&limit=&page=&page_size=` | 集合竞价榜（按竞价额倒序，09:25 定盘）。**SQL 分页**：`limit`（旧前端）= 首页页大小，翻页用 `page`/`page_size`；`fact.rows` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是当日有竞价数据的股票总数（2026-11-20 实测 5523，旧实现只回前 50 且无 total）。当日没有竞价数据 → `data.gap`（不是「截断成 0 条」） |
+| GET | `/market/auction?date=&limit=&page=&page_size=&code=` | 集合竞价榜（按竞价额倒序，09:25 定盘）。**SQL 分页**：`limit`（旧前端）= 首页页大小，翻页用 `page`/`page_size`；`fact.rows` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是当日有竞价数据的股票总数（2026-11-20 实测 5523，旧实现只回前 50 且无 total）。**给 `code` 只查单票**（`fact.rows` 一条，忽略分页）；数据来自本地 `auction_daily`，09:31 窗口结束后仍可读当日已落库结果（不抓连续竞价价）。当日/该票没有竞价数据 → `data.gap`（不是「截断成 0 条」） |
 | GET | `/market/search?q=&limit=&kind=` | 个股 + 板块模糊搜索（代码/名称/全拼/首字母，精确代码优先；limit 1–50） |
 | GET | `/market/index-snapshot` | 6 个 A 股指数最新点位 + 10 个外盘（盘中缺当日时按指数补实时；外盘缺失 `unavailable=true`，不换标的）。每个 index 带 `as_of`（真实数据日）与 `stale`（最新一根不是今天时为 true，前端标「截至 MM-DD」）——顶层 `trade_date` 是交易日，不代表点位属于当天 |
 | GET | `/market/overseas?symbols=&count=` | 外盘指数**日线/收盘级**（只读库 `overseas_kline`，16:20 同步；请求路径不打上游）。`symbols` 逗号分隔，认 `100.NDX` / `HSI` / `IXIC` / `道指` 等，缺省=全部已配置 21 个（10 个旧标的 + 恒生科技/国企指数/港股创新药等）；`count` 1–520，默认 1（日线图一次可拉满 520 根）。每标的 `symbol/name/trade_date/close/pct_chg/prev_close/as_of/is_final/stale/synced_at/source`；**`pct_chg` 是 ratio**（0.0203 = +2.03%，由 close/prev_close 现算，不信库里 `change_pct` 的混口径）。库里没有的标的字段全 `null` + `fact.gaps` 说明（HTTP 仍 200）；`is_final=false` 是该交易日未收盘（值截至 `as_of` 的采集时刻）；`stale=true` 是同步落后于预期交易日 |
@@ -496,13 +499,17 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | GET | `/portfolio/accounts` | **账户维度列表**（item 159）：只列自己绑的未撤销账户，每项 `account_id/name/source/contest_id/cash/equity/position_count/is_default/rules/playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null）；`is_default` 只可能标在个人账户上，只有比赛户时全为 `false`（item 376）；没绑过返回 404 `account.not_bound` |
 | GET | `/portfolio/account?account_id=` | 资金三态（cash/frozen/available/withdrawable/equity），回显 `account_id/account_name/source` + 账户生效打法 `playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null） |
 | PUT | `/agent/accounts/{account_id}/playbook` | **agent 通道**设/清账户主打法（MCP `account_playbook_bind`）：body 同 owner 口；只能改**自己 active 绑定的账户**（否则 404 `account.not_found`），且打法必须在该账户白名单内；返回与 owner 口一致 |
-| GET | `/portfolio/position?account_id=` | 持仓列表，fact 带 `account_id/account_name/source/contest_id` |
+| GET | `/portfolio/position?account_id=` | 持仓列表，fact 带 `account_id/account_name/source/contest_id`；每行另有 `protected_qty`（服务端保护单逻辑预留，按 OCO 组去重）/`unprotected_qty`/`protection[]`（`trigger_id/kind/status/qty/reserved_qty/oco_group/stop_price/take_profit_price/last_block_reason`） |
+| GET | `/portfolio/trigger?status=&limit=&account_id=` | 触发单（保护单）列表：`status` 可多值（`pending_fill/armed/paused/firing/child_live/filled/cancelled/expired/rejected`），默认全部；fact 回显 `account_id/account_name/source` + `items[]` |
+| GET | `/trigger/{id}?account_id=` | 单条触发单；不属于自己 → 404 `trigger.not_found` |
+| POST | `/trigger/{id}/cancel` | 撤保护单：body `{oco=true?, reason?, account_id?}`；`oco=true`（默认）整组撤、`false` 只撤该腿；只能撤 `pending_fill/armed/paused`，`firing/child_live` 起来后 409 `trigger.not_cancellable` |
 | GET | `/portfolio/order?status=&date=&account_id=` | 当日委托，同上回显 |
 | GET | `/portfolio/trade?date=&account_id=` | 当日成交，同上回显 |
 | GET | `/portfolio/order/{id}?account_id=` | 单笔委托（`account_id` 与委托账户不一致 → 404 `order.not_found`） |
-| POST | `/order` | 下单（body 可选 `account_id`：不传只兜底到个人默认账户，比赛账户必须显式传，否则 422 `account.required`；走风控前置：角色闸门 → 比赛账户闸门 → kill_switch → 时段/auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → 账户规则（板块/打法，只拦 BUY）→ mandate，返回已入队） |
+| POST | `/order` | 下单（body 可选 `account_id`：不传只兜底到个人默认账户，比赛账户必须显式传，否则 422 `account.required`；走风控前置：角色闸门 → 比赛账户闸门 → kill_switch → 时段/auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → 账户规则（板块/打法，只拦 BUY）→ mandate，返回已入队；带 protect 时 fact 多一个 `protection` 块：`oco_group/trigger_ids/status/stop_price/take_profit_price`） |
 | POST | `/order/{id}/cancel` | 撤单（异步受理；body 可选 `account_id`，与委托账户不一致 → 404 `order.not_found`） |
 | GET | `/risk/breakers?status=active\|cleared\|all&limit=` | 熔断列表（默认只看生效中的） |
+| GET | `/risk/protection` | 触发引擎健康（`state/last_ok_at/last_ok_age_seconds/stale/stale_threshold_seconds/armed/fired/blocked/errors/last_error`）；`stale=true` 表示连续 >2 个撮合周期没成功，带 `protect` 的新 BUY 会被拒 `risk.protection_unavailable` |
 | GET | `/risk/kill-switch` | 全局紧急停止状态（`enabled/by/reason/since`，前端横幅用） |
 | POST | `/risk/kill-switch` | 置位 / 解除全局紧急停止（owner 通道，`{enabled, reason}`，审计 `system.kill_switch`，重复置位返回 `changed=false`） |
 | POST | `/risk/breakers/{id}/clear` | 人工解除熔断（owner 通道 `X-ZT-Key`，审计 `risk.breaker.clear`） |
@@ -518,6 +525,7 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | `risk.mandate.playbook` / `.forbidden` | platform | 账户打法白名单不放行该单打法，或打法在账户禁买名单里；`detail` 给 `playbook` / 允许或禁用列表 |
 | `risk.breaker.daily_loss` | platform | **该账户**当日已熔断，只许平仓；`detail` 带 `account_id/account_name/resume`。账户所有者自助解除 `POST /my/accounts/{account_id}/breaker/clear`（item 385），owner 也可走 `POST /risk/breakers/{id}/clear` |
 | `risk.breaker.anomaly_pause` | platform | 当日已异常暂停（单笔 > 20 万 / 每小时 ≥ 20 笔 / 当日 ≥ 100 笔），只许平仓，人工解除同一入口 |
+| `risk.protection_unavailable` | platform | 触发引擎连续 >2 个撮合周期没成功（`GET /risk/protection` 的 `stale=true`），armed 的止损/止盈不再可信，**带 `protect` 的新 BUY** 被拒；不带 `protect` 的 BUY 与所有 SELL 不受影响（`detail` 给 `last_ok_at/last_ok_age_seconds/stale_threshold_seconds/engine_state/last_error`）。非交易时段与 `protection_enabled=false` 不触发 |
 | `risk.held_session_forbidden` | platform | 平台自动唤醒（`X-Arena-Session` 的 access=held）在非交易时段下单（`detail.phase` 给当时时段） |
 | `risk.held_auction_forbidden` | platform | held 会话在集合竞价（09:15–09:25 / 14:57–15:00）下单——价格未定，不自主 |
 | `risk.held_order_quota_exceeded` | platform | held 会话今日自主下单已达 `agent.max_held_orders_per_day`（消息带「今日已用 N/M」，`detail` 给 `used/quota/day`） |
@@ -529,6 +537,23 @@ workdir 的 `outputs/<kind>/<date>-<slug>.md` 是草稿，这里给前端列表/
 | `account.contest_locked` | platform | 比赛账户在用户通道被锁（三个入口同一个码）：① **赛期内解绑** `DELETE /my/agents/{id}/accounts/{account_id}`（item 378，`detail` 带 `contest_id`/`contest`/`contest_phase`/`status`/`start_date`/`end_date`/`account_id`/`binding_locked`/`binding_lock_reason`）；② **自助归档** `POST /my/accounts/{id}/archive`；③ **自助删除** `DELETE /my/accounts/{id}`（后两者 item 380，`detail.contest_id`）。解绑的锁只到结算（赛后由系统归档并自动解除）；归档/删除是「比赛账户一律走系统」。管理员 `DELETE /admin/accounts/{id}/bind`、结算归档、agent 删除/退赛收口都走系统通道放行 |
 | `subscription.contest_locked` | platform | 赛期内取消比赛事件订阅（`contest.*` 十个类型）：报名成功时平台已代订，赛期内不许退订。`detail` 带 `contest_id`/`contest`/`contest_phase`/`event_type`；`where` 把该赛事筛掉同样拒（等于不投递）。**赛后订阅保留但可取消**（item 378） |
 | `risk.breaker.kill_switch` | platform | 全局紧急停止中，一切新委托暂停（503，撤单不受影响） |
+
+#### 服务端保护单（S1 原生止损/止盈，OCO）
+
+`POST /order` 的 `protect` 只对 **BUY** 生效（卖单绑定 → 400 `trigger.protect_requires_buy`），
+意图是「这笔买入成交后，服务端在条件满足时一定发一张卖单」，不依赖 agent 唤醒。字段规则：
+
+- 每腿给价格或比例，二选一：`stop_loss_price` / `stop_loss_pct`（负）、`take_profit_price` / `take_profit_pct`（正，|pct| ≤ 100）；止损价必须 < 当前行情价、止盈价必须 > 当前行情价，否则 `trigger.price_invalid`；一腿都不给 → `trigger.protect_empty`。
+- `qty` 默认 = 本单数量，`0 < qty ≤ qty`，否则 `trigger.invalid_qty`；两腿共用同一份预留（OCO 不叠加）。
+- `stop_action` / `take_action` 默认：止损 `{"type": "far_limit"}`（卖价取 `effective_band().effective_lo`，**创业板/科创板是笼子下沿，不是跌停价**）、止盈 `{"type": "opposite_best", "buffer_bps": "0"}`（卖价取买一）；也给 `limit`（必须带 `price`）与 `own_best`。
+- 比例价在**买入成交激活时**按 `position.cost_price` 解析成绝对价并落库，之后只有加仓改成本才重算，不随行情漂移。
+
+状态机：`pending_fill`（等父买单成交）→ `armed`（可评估）→ `firing`（已认领）→ `child_live`（子卖单在场）→ `filled` / 回 `armed`（子单撤废且还有余仓，`retry_count` ≤ 3）/ `rejected`；`paused` 只出现在 OCO 兄弟腿执行期间；人工撤单或持仓清零 → `cancelled`。只有 `armed` 会被评估。
+
+触发评估的**阻断原因**（写进 `last_block_reason`，不拒单、不成交，下一轮再评估）：
+`t1.unsellable`（T+1 当天不可卖，`roll_t1` 解锁后自动继续）、`session.closed`（只在 09:30–11:30 / 13:00–14:57 触发）、`quote.stale` / `quote.not_today` / `quote.missing` / `book.missing`、`price_band.unavailable`（算不出有效区间，绝不报 0 价）。
+
+保护子单（`origin=risk_trigger`）的闸门：**跳过** agent 权限 / 比赛 / held / 账户规则 / 额度 / anomaly / daily_loss / mandate（否则关掉 autoexec 会让已有保护失效），但 kill_switch、申报单位、价格笼子、行情新鲜度、资金持仓**照常校验**。保护预留只记 `oms_order_trigger.reserved_qty`（账本校验与展示），**不写 `position.frozen_qty`**；人工卖出可以抢占，由 `reconcile_position` 按剩余持仓重算兜底。
 
 ### 大赛（competition，前端「大赛」栏）
 

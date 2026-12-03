@@ -110,7 +110,7 @@ POST /orders ──► 前置风控(7项，拒单不入队) ──► insert oms
 
 - 撤单 = 订单状态机的状态迁移（`submitted/partial → cancelled`），前提是未成交。
 - **委托队列 = `oms_order` 表里 `submitted`/`partial` 的订单集合**，不是消息队列；撮合器轮询这张表。
-- 订单只有 4 种状态：`submitted`/`partial`/`filled`/`cancelled`，**没有 `rejected`**——风控拒单在前置发生，拒单不入队。
+- 订单只有 5 种状态：`submitted`/`partial`/`filled`/`cancelled`/`expired`，**没有 `rejected`**——风控拒单在前置发生，拒单不入队（只发 `trading.order_rejected` 事件）。
 - `arq` 队列只用于「数据采集、agent 长任务」，**不用于委托撮合**。
 - 模拟盘真实性依赖：五档盘口加权均价成交、部分成交、T+1、涨跌停封死不硬撮、缺盘口只跳过不成交——而非简单 buy/sell 记账。
 

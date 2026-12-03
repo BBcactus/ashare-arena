@@ -297,7 +297,13 @@ class PublishEvent:
                     and MARKET_FEED in policy.subscribe_on and "news" in feed_settings(policy.budget)["modules"]):
                 policy = replace(policy, subscribe_on=[*policy.subscribe_on, record.type])
             outcome = match_subscription(policy, record, now=now)
-            if outcome is MatchOutcome.UNSUBSCRIBED or outcome is MatchOutcome.TARGETED_AWAY:
+            # 订阅级别上限：比 max_severity 更吵的事件照旧落库，但不叫醒这个 agent。
+            # 与 where 不匹配同口径——不算「唤醒被跳过」，不写 subscription_skip。
+            if outcome in (
+                MatchOutcome.UNSUBSCRIBED,
+                MatchOutcome.TARGETED_AWAY,
+                MatchOutcome.SEVERITY_CAPPED,
+            ):
                 continue
             # 回灌防护：agent 自己刚发的事件不回灌给它自己
             if outcome is MatchOutcome.REFLOW:

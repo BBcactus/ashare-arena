@@ -137,7 +137,9 @@ def test_container_exposes_unwrapped_source_ports() -> None:
     """读优先端口还在（读接口用），但每个都有一个不读本库的源端口配对。"""
 
     async def run() -> None:
-        container = MarketDataContainer(Settings(em_edge_enabled=False))
+        container = MarketDataContainer(
+            Settings(source_routing_mode="legacy", em_edge_enabled=False)
+        )
         await container.start()
         try:
             assert isinstance(container.kline_port, LockedFirstKline)

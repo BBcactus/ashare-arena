@@ -2,7 +2,7 @@
 title: 采集调度表
 aliases: [Collection Schedule, 采集调度]
 status: stable
-updated: 2026-11-27
+updated: 2026-12-02
 tags: [doc/spec, domain/marketdata, domain/system]
 code_anchor: [backend/app/system, backend/app/marketdata]
 ---
@@ -215,6 +215,8 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 幂等 | `ON CONFLICT (code, trade_date) DO UPDATE ... WHERE auction_price/auction_amount IS DISTINCT FROM excluded` | 补跑同一天不重复插；值真变了才更新，值没变不动（不写无意义新版本） |
 
 - 落 `auction_daily` 表；`GET /api/v1/market/auction-board` 读它。全市场 ~5400 只，单次滚页约 15–25 秒，单页失败 `continue` 不整轮失败。
+- **失败可见性**（2026-12-02）：窗口内单次失败（`fetch_failed` / `empty`）仍按 20 秒重试、不打 ok 也不报缺口；**窗口关后（≥09:31）当天 `auction_daily` 仍无行**时才算末次失败：`skipped="window_missed"`、结果带 `failure` 文案，调度器据此把该 `task_run` 记 `error` 并不再重试；同时向 `market_data_gap` 写一行（`data_point="auction"`、`error_type=all_sources_failed`、`source=''`、`detail.reason="auction_window_missed"`），`SqlGapRecorder` 首次插入时发 `system.data_gap`（每天最多一条，agent 可订阅）。源未配置（`auction_source=None`）同样按确定性失败处理，`detail.reason="source_unavailable"`。
+- **为什么不能回填**：09:30 之后 `push2` 返回的是连续竞价价，`auction_price` 语义已变，所以只能记缺口、不补抓；缺口行保持未解决（管理端与日终守卫只看当日，不影响历史）。
 
 ## 一、常驻进程清单
 
@@ -226,7 +228,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | matcher | 3 秒 | 无（扫 `oms_order` 表） | — | 撮合委托队列 |
 | sched | 30 秒 | `pg_try_advisory_lock('v2:sched')` 单实例 | — | agenda 到期→事件→唤醒 |
 | evaluator | 3–30 秒 | `collector_lease(name='watch')` | 同 collector | watch 条件评估（已落地：`main.py` 的 `watch-evaluate` 周期任务，默认 30s，只判 `source=agent` 观察池的涨跌停并投 `market.watch_hit`） |
-| glance | 60 秒（默认，可配） | 无（同一调度器 interval 任务 `proactive-glance`） | — | 非静默时段随机主动唤醒：连续竞价内每人每分钟 p≈1.1% 抽签，投 `agent.proactive_glance`（P2，日上限 3、最小间隔 30min、有未收尾唤醒就跳过） |
+| glance | 60 秒（默认，可配） | 无（同一调度器 interval 任务 `proactive-glance`） | — | 非静默时段随机主动唤醒：连续竞价内每人每分钟 p≈1.1% 抽签，投 `agent.proactive_glance`（P2，日上限默认 3（`PROACTIVE_GLANCE_DAILY_CAP`）、最小间隔 30min、有未收尾唤醒就跳过） |
 | watchdog | 30 秒 | — | — | 风控监控（当日亏损/止损止盈） |
 
 ## 二、交易日采集调度表（按时间轴）

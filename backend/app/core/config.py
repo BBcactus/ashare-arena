@@ -130,6 +130,10 @@ class Settings(BaseSettings):
     matcher_batch_size: int = 50
     matcher_book_max_age_seconds: float = 10.0  # 盘口年龄闸门（真实规则）
     matcher_force_session: bool = False  # dev 演示：非交易时段也撮合，盘前盘后跑
+    # 服务端原生止损/止盈（OCO，执行链 S1）。关掉 = 触发引擎与保护联动完全 no-op，
+    # 撮合/下单行为与接入前逐字节一致（§1.3 原则 5）。默认开：protect 是 opt-in，
+    # 空表时引擎只是多一次空扫描。
+    protection_enabled: bool = True
     # 贴板排队（item 209）：涨停/跌停贴板时按队列推进，而不是一律不成交。
     # 关掉 = 旧口径（贴板只记 book.limit_up / book.limit_down，不成交）。
     match_queue_enabled: bool = True
@@ -161,10 +165,13 @@ class Settings(BaseSettings):
     watch_eval_enabled: bool = True
     watch_eval_interval_seconds: float = 30.0
     # 随机主动唤醒（item 265）：非静默时段按指数到达抽签叫醒 agent「主动看盘」。
-    # 日上限 3 / 最小间隔 30min 是代码常量，故意不进 env 也不进 budget（防刷不能交给被限流方）。
+    # 频率两档都可由 owner 在服务端调（持仓日想更密就调小 mean / 调大 cap）；默认值保持
+    # 3 次/日、mean 90min。**不进 budget**：budget 是 agent 自己能写的，防刷不能交给被限流方。
+    # 最小间隔 30min 仍是代码常量（`MIN_GAP_MINUTES`），这里只放开日上限与到达均值。
     proactive_glance_enabled: bool = True
     proactive_glance_interval_seconds: float = 60.0
     proactive_glance_mean_interval_minutes: float = 90.0
+    proactive_glance_daily_cap: int = Field(default=3, ge=1)
     # 种子盐：留空 → 进程启动时随机；填了就能离线复现抽签序列（只该用于调试）
     proactive_glance_salt: str = ""
     # 执行端失联巡检（item 204）：心跳停 > lost 秒判「执行端失联」并发一条告警；
