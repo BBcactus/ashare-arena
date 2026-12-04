@@ -381,9 +381,20 @@ class DataScheduler:
         """注册常驻节律任务（如议程派发 / 唤醒超时代关）。"""
         self._interval_jobs.append(IntervalJob(name, seconds, run, due))
 
-    def add_daily_job(self, name: str, at: time, run: Callable[[], Awaitable[object]]) -> None:
-        """注册「每交易日 `at` 之后跑一次」的任务（如 09:20 记录当日基准权益）。"""
-        self._jobs.append(Job(name, at, run))
+    def add_daily_job(
+        self,
+        name: str,
+        at: time,
+        run: Callable[[], Awaitable[object]],
+        *,
+        trading_day_only: bool = True,
+    ) -> None:
+        """注册「每交易日 `at` 之后跑一次」的任务（如 09:20 记录当日基准权益）。
+
+        `trading_day_only=False` 时周末也跑：运维巡检这类「表看着没坏、但系统可能卡着」的
+        检查在非交易日同样有意义（唤醒积压 / 长事务 / 后台任务报错都没有交易日历概念）。
+        """
+        self._jobs.append(Job(name, at, run, trading_day_only=trading_day_only))
 
     # -- 生命周期 ---------------------------------------------------------
 
