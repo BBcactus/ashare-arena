@@ -76,6 +76,11 @@ PresenceRow = tuple[int, Decimal | None, Decimal, str | None]
 BATCH_ROWS = 2000
 #: 进度日志间隔（只数）
 LOG_EVERY = 200
+
+#: 事务保活：逐只回补期间最长多久不提交就要主动 commit 一次（秒）。
+#: 2026-12-04 现场：东财全挂时一只也取不到 → `flush()` 不触发 → 读阶段开的事务
+#: 挂成 `idle in transaction` 十几分钟，把库里的 `CREATE INDEX CONCURRENTLY` 堵死。
+COMMIT_KEEPALIVE_SECONDS = 60.0
 #: 定时任务单次运行的默认时间预算（15 分钟）：批量路径通常几十秒跑完，
 #: 预算只兜底「批量接口也不可用、退回逐只」的坏情况。
 KLINE_TASK_BUDGET_SECONDS = 15 * 60
@@ -234,6 +239,9 @@ class CollectDailyKline:
             #: 快照写入**之前**的历史进度。快照只补当日一根，不能拿它冒充「历史已齐」
             #: （issue #240：空库收盘后跑 bootstrap，所有票被标成已到 end，历史整段空转）。
             latest_before = dict(latest)
+            # 读阶段到此为止：下面全是上游 I/O（当日快照分页 / 日历 / 逐只），
+            # 分钟级起步，不能让这条读事务一直开着（挡 DDL/autovacuum，见 2026-12-04 现场）。
+            await repo.commit()  # type: ignore[attr-defined]
             snapshot_used = False
             snapshot_fetched = 0
             snapshot_written = 0
@@ -327,6 +335,10 @@ class CollectDailyKline:
                             len(fill_amount),
                             snapshot_written,
                         )
+                        # 快照写入单独提交：否则这批写事务要等逐只循环第一次 flush 才提交，
+                        # 而逐只循环在源全挂时可以一只都不写、跑满整轮预算。
+                        if snapshot_written:
+                            await repo.commit()  # type: ignore[attr-defined]
                     else:
                         gaps.append("daily_snapshot:empty")
 
@@ -435,6 +447,8 @@ class CollectDailyKline:
                     await repo.commit()  # type: ignore[attr-defined]
                     committed = batches
                 return written
+            # 保活用墙钟，不占预算用的注入时钟（单测的假时钟按调用次数跳数）
+            last_commit_at = time_module.monotonic()
             for index, code in enumerate(ordered, start=1):
                 if budget_seconds is not None and self._clock() - started >= budget_seconds:
                     stopped = "budget"
@@ -487,6 +501,12 @@ class CollectDailyKline:
                     )
                 if sleep_seconds and index < len(ordered):
                     await asyncio.sleep(sleep_seconds)
+                # 事务保活：一批都没写（上游全挂/全跳过）时也不能让事务挂着。
+                # 空提交代价可忽略；有 pending 写入时等价于 flush 后的 commit。
+                if time_module.monotonic() - last_commit_at >= COMMIT_KEEPALIVE_SECONDS:
+                    await repo.commit()  # type: ignore[attr-defined]
+                    committed = batches
+                    last_commit_at = time_module.monotonic()
 
             for source in list(buffers):
                 inserted += await flush(source)
