@@ -1318,10 +1318,12 @@ class EastmoneyAdapter:
         sell_rows = await self._lhb_rows(
             "RPT_BILLBOARD_DAILYDETAILSSELL", trade_date, seat_columns
         )
-        # 前提（P8 复审登记）：席位报表为空按「这些记录没有席位」处理，明细照写、不记
+        # 前提（P8 复审登记，P9 加可见性）：席位行缺失（席位报表为空 / 未发布、席位
+        # 缺名被丢弃、TRADE_ID 归属不上）时按「这些记录没有席位」处理，明细照写、不记
         # gap。三张报表独立发布，席位报表可能晚于明细——此时写入的明细没有席位，且库里
-        # 同日的旧席位会随 replace_lhb 的整日/按主键删除一起被带走。是否把「有明细、
-        # 无席位」升级成 gap 或告警，见 docs/roadmap.md 三·六。
+        # 同日的旧席位会随 replace_lhb 的整日/按主键删除一起被带走。
+        # P9 起 `SyncLhb` 对「本批明细非空且未写入任何席位行」记 warning 并在 fact 标
+        # `seats_empty`（不区分成因）；是否升级成 gap 仍要产品定口径（docs/roadmap.md 三·六）。
         as_of = snapshot_as_of(trade_date, dt_time(16, 0))
         ingested = now_utc()
         # 席位按 trade_id 归属：同一只股票的多条上榜记录各自带自己的席位

@@ -175,8 +175,9 @@ async def test_mixed_trade_dates_rewrites_only_target_day_derived(
 
 
 async def test_sync_lhb_fact_reports_target_day_counts_and_market_flag():
-    """SyncLhb 的 fact 只报目标日：`stats`/`orgs` 是计数，`market` 是当日全市场统计
-    是否落库的 0/1 标记。
+    """SyncLhb 的 fact 只报目标日：`stats`/`orgs` 是计数，`market` 是本批是否写出
+    目标日全市场统计的 0/1 标记（`0` 不在库内存在性意义上使用——`no_target_rows`
+    跳过时库里行仍保留）。
 
     P2-1 口径锁（2026-12-04 起）：`market` 旧含义是「营业部/席位行数」（与 `orgs` 同为
     计数），本片改为 0/1 标记。这里让 `orgs > 1` 而 `market == 1`，若把 `market` 改回
@@ -261,3 +262,166 @@ async def test_duplicate_trade_id_is_deduped_before_write_and_derivation():
 
     assert len(repo.derived["orgs"]) == 1
     assert repo.derived["orgs"][0].buy_amt == Decimal(6000000)
+
+
+async def test_all_stray_batch_skips_derived_rewrite_and_keeps_target_derived(
+    caplog: pytest.LogCaptureFixture,
+):
+    """本批没有任何目标日明细时，派生层不重写（与 raw 层同一目标日守卫）。
+
+    注入点：P9 之前 `SyncLhb` 拿 `derive_lhb_by_day` 的目标日空组调用
+    `replace_lhb_derived`，把目标日既有派生行整日删掉且不补——raw 层已跳过整日删，
+    两层不对称。修复后 `replace_lhb_derived` 一次都不调、日志点名 `no_target_rows`。
+    """
+    other_day = date(2026, 11, 24)
+    stray = replace(_detail(), trade_date=other_day, trade_id="T2")
+    port, repo = _Port([stray]), _Repo(landed=False)
+
+    with caplog.at_level(logging.WARNING):
+        result = await SyncLhb(port, repo).execute(trade_date=DAY)
+
+    assert repo.replaced == [DAY]  # raw 层照常写入（目标日整日删由仓储层守卫跳过）
+    assert repo.derived_dates == []  # ← 旧实现 [DAY]（空组清空目标日派生行）→ 红
+    assert result.fact is not None
+    assert result.fact["stats"] == 0
+    assert result.fact["market"] == 0
+    assert result.fact["orgs"] == 0
+    messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any(
+        "no_target_rows" in message and DAY.isoformat() in message for message in messages
+    ), f"未找到点名目标日与 no_target_rows 的 warning，实际日志：{messages}"
+
+
+async def test_missing_primary_record_is_named_in_warning_and_fact(
+    caplog: pytest.LogCaptureFixture,
+):
+    """同一只票 0 条 primary：派生结果不变（该票无统计），但异常必须可见。
+
+    注入点：P9 之前 `is_primary` 恰好一条的前提只写在注释里——0 条时该票静默
+    没有个股统计，日志与 fact 都看不见。修复后 warning 点名 `600000×0`，fact
+    带 `primary_anomalies`；正常票（600001）的统计不受影响。
+    """
+    non_primary = replace(_detail(), is_primary=False)  # 600000，0 条 primary
+    normal = replace(_detail(), code="600001", trade_id="T2")
+    port, repo = _Port([non_primary, normal]), _Repo(landed=False)
+
+    with caplog.at_level(logging.WARNING):
+        result = await SyncLhb(port, repo).execute(trade_date=DAY)
+
+    assert result.fact is not None
+    assert result.fact["primary_anomalies"] == {"600000": 0}  # 旧实现无此键 → 红
+    assert result.fact["stats"] == 1  # 只有正常票产出个股统计
+    assert result.fact["market"] == 1
+    assert any(
+        row.code == "600001" for row in repo.derived["stock_stats"]
+    ), "正常票的个股统计不应受异常票影响"
+    messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any(
+        "600000×0" in message and "is_primary" in message for message in messages
+    ), f"未找到点名 code 与 primary 数量的 warning，实际日志：{messages}"
+
+
+async def test_duplicate_primary_records_are_named_in_warning_and_fact(
+    caplog: pytest.LogCaptureFixture,
+):
+    """同一只票 2 条 primary：个股统计按归一 code 去重只留第一条，但异常必须可见。
+
+    注入点：P9 之前多条 primary 会被 `replace_lhb_derived` 的 code 去重静默吞掉，
+    日志与 fact 都没有信号。修复后 warning 点名 `600000×2`，fact 带计数。
+    """
+    first = _detail()
+    second = replace(_detail(), trade_id="T2", net_buy=Decimal(1000000))
+    normal = replace(_detail(), code="600001", trade_id="T3")
+    port, repo = _Port([first, second, normal]), _Repo(landed=False)
+
+    with caplog.at_level(logging.WARNING):
+        result = await SyncLhb(port, repo).execute(trade_date=DAY)
+
+    assert result.fact is not None
+    assert result.fact["primary_anomalies"] == {"600000": 2}  # 旧实现无此键 → 红
+    # 派生结果不变：本层照常产出 3 条（600000 两条），仓储层再按归一 code 去重留第一条。
+    # `stats == 3` 是**写入前计数**（`len(stats)`，见 docs/mcp-tools.md §9.5）——真仓储下
+    # fact 仍是 3，只是 `replace_lhb_derived` 落库的个股统计只有 2 行（600000 留第一条 +
+    # 600001）。本断言锁「用例层不改派生结果」，不要把 3 读成库内行数。
+    assert result.fact["stats"] == 3
+    assert any(row.code == "600001" for row in repo.derived["stock_stats"])
+    messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any(
+        "600000×2" in message and "is_primary" in message for message in messages
+    ), f"未找到点名 code 与 primary 数量的 warning，实际日志：{messages}"
+
+
+async def test_primary_anomalies_count_normalized_code(
+    caplog: pytest.LogCaptureFixture,
+):
+    """同一只票两种写法（sh600000 / 600000）各一条 primary：按归一口径是同一票两条。
+
+    仓储 `replace_lhb_derived` 按 `normalize_code(code)` 去重，两种写法会静默丢掉一行；
+    计数若按原始字符串，会被数成两只各一条 primary 的正常票、漏报异常（旧实现 → 红）。
+    """
+    prefixed = replace(_detail(), code="sh600000")
+    plain = replace(_detail(), code="600000", trade_id="T2")
+    port, repo = _Port([prefixed, plain]), _Repo(landed=False)
+
+    with caplog.at_level(logging.WARNING):
+        result = await SyncLhb(port, repo).execute(trade_date=DAY)
+
+    assert result.fact is not None
+    assert result.fact["primary_anomalies"] == {"600000": 2}
+    messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any(
+        "600000×2" in message and "is_primary" in message for message in messages
+    ), f"未找到点名归一 code 与 primary 数量的 warning，实际日志：{messages}"
+
+
+async def test_single_primary_spelling_is_not_an_anomaly():
+    """正常单写法（每票恰好一条 primary）不受归一化影响：`primary_anomalies == {}`。"""
+    port, repo = _Port([_detail()]), _Repo(landed=False)
+
+    result = await SyncLhb(port, repo).execute(trade_date=DAY)
+
+    assert result.fact is not None
+    assert result.fact["primary_anomalies"] == {}
+
+
+async def test_empty_seat_report_is_visible_in_warning_and_fact(
+    caplog: pytest.LogCaptureFixture,
+):
+    """明细有行、本批未写入任何席位行：按「无席位」写入，但要 warning + fact 可见。
+
+    注入点：P9 之前这是静默路径——明细照写、库里旧席位被替换带走，日志与 fact
+    都没有信号，看不出「本批席位行为 0」。不升级成 gap/error（产品口径待定）。
+    """
+    no_seats = replace(_detail(), seats_buy=(), seats_sell=())
+    port, repo = _Port([no_seats]), _Repo(landed=False)
+
+    with caplog.at_level(logging.WARNING):
+        result = await SyncLhb(port, repo).execute(trade_date=DAY)
+
+    assert result.fact is not None
+    assert result.fact["seats"] == 0
+    assert result.fact["seats_empty"] == 1  # 旧实现无此键 → 红
+    messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any(
+        "未写入任何席位行" in message and DAY.isoformat() in message and "1 条" in message
+        for message in messages
+    ), f"未找到点名日期与明细条数的 warning，实际日志：{messages}"
+
+
+async def test_non_empty_seat_report_does_not_set_empty_marker(
+    caplog: pytest.LogCaptureFixture,
+):
+    """席位正常时不得产生「未写入任何席位行」的 warning / 标记（防误报）。"""
+    port, repo = _Port([_detail()]), _Repo(landed=False)
+
+    with caplog.at_level(logging.WARNING):
+        result = await SyncLhb(port, repo).execute(trade_date=DAY)
+
+    assert result.fact is not None
+    assert result.fact["seats"] == 1
+    assert result.fact["seats_empty"] == 0
+    assert not any(
+        "未写入任何席位行" in record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    )

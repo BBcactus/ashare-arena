@@ -23,6 +23,7 @@ from app.marketdata.domain.models import (
     LhbSeatStatsRow,
     LhbStockStatRow,
 )
+from app.shared.kernel.trading_rules import normalize_code
 
 _RATIO = Decimal("0.0001")
 _CENT = Decimal("0.01")
@@ -98,9 +99,12 @@ def stock_stats(details: list[LhbDetail]) -> list[LhbStockStatRow]:
     """每只上榜股票一行（取主记录）。
 
     前提（P8 复审登记）：每只票恰好一条 `is_primary` 记录——东财适配器按 code 的
-    |净额| 最大者标记，但若一批里同一票出现 0 条或 2 条 primary（前者让该票无统计、
-    `market_stat` 也返回 None；后者会在 `replace_lhb_derived` 按 code 去重时静默吞掉
-    多出的行），本函数不校验。见 docs/roadmap.md 三·六。
+    |净额| 最大者标记，但若一批里同一票出现 0 条或 2 条 primary，本函数不校验、也不改
+    结果：0 条让该票无个股统计、市场家数少算（只有**整批**都没有 primary 时
+    `market_stat` 才返回 None）；≥2 条会在 `replace_lhb_derived` 按归一 code 去重时
+    吞掉多出的个股统计行（营业部统计按归一 `(code, 席位)` 去重、混写时后一桶金额不计；
+    全市场金额按每条 primary 求和，家数却按未归一 code 集合计）。可见性由用例层在调用前
+    用 `primary_count_anomalies` 点名（P9）。见 docs/roadmap.md 三·六。
     """
     rows: list[LhbStockStatRow] = []
     for detail in details:
@@ -236,16 +240,42 @@ def derive_lhb(
     return stock_stats(details), market_stat(details, trade_date), org_stats(details)
 
 
-def derive_lhb_by_day(
-    details: list[LhbDetail], trade_date: date
-) -> dict[date, tuple[list[LhbStockStatRow], LhbMarketStatRow | None, list[LhbOrgRow]]]:
-    """按明细各自的 `trade_date` 分组派生；目标日即使没有明细也保留空组。
+def primary_count_anomalies(details: Sequence[LhbDetail]) -> dict[str, int]:
+    """按**归一化 code** 统计 `is_primary` 条数，返回不为 1 的 `{code: 条数}`（0 与 ≥2 都是异常）。
 
-    返回 `(个股统计, 市场统计, 营业部统计)` 三元组按日期索引。目标日无明细时
-    保留空组，让调用方仍按目标日 DELETE 旧派生行——否则混入纯其它日的输入时，
-    目标日旧统计会被留在库里。
+    计数键必须与 `replace_lhb_derived` 的去重键一致（`normalize_code(code)`）：同一只票
+    写成 `sh600000` / `600000` 各一条 primary 时，仓储会按归一 code 丢掉一行，按原始
+    写法计数却会数成两只各一条的正常票、漏报异常。本函数为发现「只有非 primary 行」的票，
+    对**全部**明细（不只 primary）归一 code：任何非法 code 都会在这里抛 `InvalidArgument`——
+    primary 的非法 code 即使没有这道检查也会在派生写入（归一 / 去重）时失败；非 primary
+    的非法 code 以前不进派生层，现在会更早失败。别读成「所有脏码都被静默处理」。
+
+    `stock_stats` / `market_stat` 假设每票恰好一条 primary：0 条让该票无个股统计、
+    市场家数少算；≥2 条会被 `replace_lhb_derived` 按归一 code 去重吞掉多出的个股
+    统计行（营业部统计按归一 `(code, 席位)` 去重、混写时后一桶金额不计；全市场金额按
+    每条 primary 求和、家数按未归一 code 集合计）。东财适配器正常产出满足该前提
+    （按 code 的 |净额| 最大者标记），但读库 / 历史数据 / 未来适配器不保证。本函数不改
+    派生结果，只让用例层在写库前把异常点名（warning + 返回 fact），不因此把整批判失败。
+    空输入返回空对象。
     """
-    groups: dict[date, list[LhbDetail]] = {trade_date: []}
+    counts = Counter(
+        normalize_code(detail.code) for detail in details if detail.is_primary
+    )
+    codes = {normalize_code(detail.code) for detail in details}
+    return {code: counts.get(code, 0) for code in sorted(codes) if counts.get(code, 0) != 1}
+
+
+def derive_lhb_by_day(
+    details: list[LhbDetail],
+) -> dict[date, tuple[list[LhbStockStatRow], LhbMarketStatRow | None, list[LhbOrgRow]]]:
+    """按明细各自的 `trade_date` 分组派生，只返回本批实际出现的交易日。
+
+    返回 `(个股统计, 市场统计, 营业部统计)` 三元组按日期索引。P9 起目标日没有明细时
+    `SyncLhb` 直接跳过派生重写（保留既有行，与 raw 层同一 `no_target_rows` 守卫），
+    不再预置目标日空组——空组曾可被误用来「整日删掉目标日派生行」，去掉后键不存在，
+    误用会 `KeyError` 而不是静默清空。目标日判据统一由 `target_day_details` 表达。
+    """
+    groups: dict[date, list[LhbDetail]] = {}
     for detail in details:
         groups.setdefault(detail.trade_date, []).append(detail)
     return {

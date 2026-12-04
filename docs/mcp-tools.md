@@ -477,7 +477,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 > `Sync*` 采集用例由调度器与 `scripts.sync_marketdata` CLI 触发，**不在 MCP 工具清单里**，
 > 其 `ToolResult.fact` 只作为 JSON 落 `task_run` 审计（`run_sync` 与调度器只判 `fact` 是否非空，
-> 不按字段名读）。这里记口径是为复审与后续读审计的人。**2026-12-04 P7 复审起，`SyncLhb` fact 各字段只统计目标日**：
+> 不按字段名读）。这里记口径是为复审与后续读审计的人。**2026-12-04 P7 复审起，`stats` / `orgs` 只统计目标日（P9 起 `primary_anomalies` 同为目标日口径）；`records` / `seats` / `seats_empty` 是本批口径；`market` 是「本批是否写出目标日市场统计」（不是库内存在性），`landed` 是「库里目标日是否已有榜单行」（跨批次状态）——两个口径别混读，逐字段见下**：
 
 - `records` / `seats`：本批写入的龙虎榜明细行数 / 席位行数（raw `lhb_record` / `lhb_seat`）。
   **2026-12-04 P8 起删除面收窄**：只有目标交易日整日先删后插，批次里混入的其它交易日按
@@ -485,9 +485,34 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
   （`no_target_rows`，正常生产不可达的守卫）。`records`/`seats` 仍是本批全量计数，不按日拆。
 - `stats`：目标日**个股统计行数**（`lhb_stock_stat`，= 写入前的个股统计条数）。
 - `orgs`：目标日**营业部/席位统计行数**（`lhb_org`）。
-- `market`：**当日全市场统计（`lhb_market_stat`）是否落库的 0/1 标记**（`1` 有 / `0` 无，等价于当日是否有主记录）。
+- `market`：**本批是否为目标日写出全市场统计行（`lhb_market_stat`）的 0/1 标记**：
+  `1` = 本批写出了（目标日明细里至少一条 primary）；`0` = 本批没写——目标日明细里
+  没有 primary（派生重写会删掉当日旧行且不补），或 `no_target_rows` 跳过派生（既有行
+  保留）。**它是本批写入标记，不是库内存在性**。
   **口径变更**：P7 之前 `market` 是「营业部/席位行数」（与 `orgs` 同为计数，取自 `replace_lhb_derived` 返回值第二项），
   现改为 0/1 标记——无调用方读该字段，属对外审计口径的显式披露，由 `tests/test_lhb_sync_window.py::test_sync_lhb_fact_*` 锁住。
+- `landed`（仅 `skip_if_landed=True` 且库里该目标日已有 `lhb_record` 行时的早退分支）：
+  直接返回 `{"trade_date", "landed": true}`，**不爬上游、不写库、不派生**。它读的是
+  **库里**该目标日是否已有任意榜单行（跨批次：手动补跑 / 历史回补也算），不是本批写入
+  标记；该分支没有 `records` / `stats` 等其它字段。
+- `primary_anomalies`（P9 新增）：**目标日** `is_primary` 条数不为 1 的股票 → 条数映射。
+  键是**归一化 code**（`normalize_code`，与 `replace_lhb_derived` 的去重键一致——
+  `sh600000` / `600000` 算同一票）：`{"600000": 0}` = 该票 0 条主记录、`{"600000": 2}` = 2 条。
+  **空对象有两种语义，消费方别混读**：正常路径 = 目标日每只票都恰好 1 条（全部正常）；
+  `no_target_rows` 跳过分支（见下）= **未经校验**（本批没有目标日明细，无从统计）。
+  **不改变派生结果**：0 条仍让该票无个股统计、市场家数少算，≥2 条仍会在
+  `replace_lhb_derived` 按归一 code 去重时只留第一条个股统计（营业部统计按归一
+  `(code, 席位)` 去重、混写时后一桶金额不计；全市场金额按每条 primary 求和，家数按
+  未归一 code 集合计——同写法算一家、混写算两家）；同时记 warning 点名 `code×条数`。
+- `seats_empty`（P9 新增）：本批明细非空但**未写入任何席位行**的 0/1 标记（`1` = 本批
+  `seats == 0`，明细按「无席位」写入；`0` = 有席位行）。**只报事实、不归因**：席位行为 0
+  可能是东财席位报表为空 / 未发布，也可能是席位缺名被丢弃或 `TRADE_ID` 归属不上（见
+  `eastmoney.py` 的席位归集）。同时记 warning 按日期点名明细条数。**仅可见性**，不是
+  gap/error；是否升级待产品口径（`docs/roadmap.md` 三·六）。
+- **目标日无明细（`no_target_rows`，P9 起两层对称）**：`replace_lhb` 跳过目标日整日删，
+  `SyncLhb` 也跳过 `replace_lhb_derived` 重写（保留库里既有派生行）；此时
+  `stats` / `market` / `orgs` 均为 0（本次未写派生），`primary_anomalies` 为空对象但语义是
+  **未校验**（不是「全部正常」），日志点名目标日。
 
 ## 十、防跑偏铁律
 

@@ -11,6 +11,83 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：P9（LHB 派生层目标日守卫 / `is_primary` 与空席位可见性 / 顺带日 ON CONFLICT 真库用例 / 快照派生整删调查）（2026-12-04 报）
+
+- **为什么**：本片收口 `docs/roadmap.md` 三·六第 5 项（P8 复审登记的五条）。最重的一条是
+  raw / 派生两层在异常输入下不对称：批次不含目标日明细（全顺带日）时，raw 层 `replace_lhb`
+  已跳过目标日整日删（`no_target_rows`，P8 复审），但 `SyncLhb.execute` 仍拿
+  `derive_lhb_by_day` 的目标日空组调用 `replace_lhb_derived`，把目标日既有派生行删空且不补。
+  其余是可见性缺口（`is_primary` 条数异常、空席位报表静默按「无席位」写入）、测试缺口
+  （顺带日 `ON CONFLICT DO UPDATE` 没有真库用例）与一项调查（快照派生类整日 DELETE 的覆盖口径）。
+- **改了什么**：
+  - **派生层目标日守卫（行为改动）**：`SyncLhb.execute` 先按 `detail.trade_date == target`
+    判断本批是否含目标日明细（判据与 raw 层共用 domain 的 `target_day_details`）；没有时
+    跳过 `replace_lhb_derived`（保留目标日既有派生行）、warning 点名 `no_target_rows` 与
+    目标日（与 raw 层同一原因串）。目标日有明细时（单日 / 多日混合）行为不变；顺带日
+    warning 改为按明细日期集合统计（不再依赖派生分组），并按两条路径分别措辞：目标日有
+    明细时说「只重写目标日」，全顺带日时说「派生重写整体跳过、未重写任何日期」，避免
+    跳过时误称已重写。`derive_lhb_by_day` 不再预置目标日空组（P9 复审修复，空组已无消费
+    方，去掉后误用会 KeyError 而不是静默清空）。
+  - **`is_primary` 可见性（不改派生结果）**：`lhb_stats.primary_count_anomalies` 按
+    **归一化 code** 统计目标日明细的 primary 条数（P9 复审修复：键与 `replace_lhb_derived`
+    的去重键一致，`sh600000` / `600000` 算同一票，按原始写法会数成两只正常票、漏报）；
+    `SyncLhb` 在派生前对 0 / ≥2 条记 warning 点名 `code×条数`，返回 fact 新增
+    `primary_anomalies`（`{code: 条数}`，空对象在正常路径 = 全部正常，`no_target_rows`
+    跳过分支 = 未校验）。0 条仍让该票无统计、≥2 条仍按归一 code 去重只留第一条个股统计
+    （营业部统计按归一 `(code, 席位)` 去重、混写时后一桶金额不计；全市场金额按每条
+    primary 求和，家数按未归一 code 集合计）；不因此判整批失败。
+  - **席位行数为 0 的可见性（不升级 gap/error）**：本批明细非空且未写入任何席位行时，
+    warning 按日期点名明细条数（只报事实，不归因于「报表为空」——席位缺名被丢弃、
+    `TRADE_ID` 归属不上同样会造成 0 行），fact 新增 `seats_empty`（0/1 标记）。是否升级成
+    gap/error 仍待产品口径，登记在 roadmap 三·六。
+  - **顺带日 `ON CONFLICT` 真库用例（补强型）**：`replace_lhb` 正常路径先精确删再写，单线程
+    造不出冲突；新增用例绕过删除段直接调写入段 `_write_lhb_rows`，预置同主键旧行后断言被
+    更新且只有一行。旧实现没有该参数（普通 INSERT 会抛 `UniqueViolationError`），如实标注为
+    补强型，不声称「旧实现红」。
+  - **快照派生整删调查（不改代码）**：`replace_pool_flow`（唯一调用方 `SyncPoolFlow`）与
+    `replace_theme_daily` 的调用链核查结论见 roadmap 三·六第 1 项——`replace_pool_flow`
+    保持现状（当日池行只增不删、整批为空提前返回 missing 不发 DELETE，覆盖收缩只来自成分
+    快照调整，整日删正是预期）；`replace_theme_daily` 不在生产路径（`SyncStockThemes` 走
+    `rebuild_theme_daily` 的整日重算），原 roadmap 描述已修正。
+  - **契约注释同步**：`ports.py` / `template.py` 的 `replace_lhb` 注释、`SyncLhb` /
+    `derive_lhb_by_day` / `stock_stats` 文档串、东财适配器空席位注释与新守卫对齐。
+  - **收口轮按复审校正文案（不改行为）**：`market` 改为「本批是否写出目标日市场统计」
+    （原「是否落库 / 等价于当日是否有主记录」在 `no_target_rows` 跳过路径不成立——fact=0
+    但库里行保留），§9.5 补 `landed` 早退分支说明（库内跨批次状态，非本批口径）；≥2 primary
+    的「营业部/全市场统计仍按每条 primary 计入」按实际口径改写（营业部按归一键去重、混写
+    丢一桶金额；全市场家数按未归一 code 集合）；测试里 `stats == 3` 的「不是 fact 契约」
+    说法纠正为「写入前计数，真仓储 fact 仍是 3、落库 2 行」；全顺带日 warning 的「两层都
+    保留库里既有行」收窄为「目标日既有派生行保留」（raw 层仍精确替换本批顺带日行）。
+    `SyncRepository` Protocol 仍缺 `replace_lhb_derived` 声明，登记在 roadmap 三·六。
+- **测试红→绿**（先写会红的）：
+  - `test_all_stray_batch_skips_derived_rewrite_and_keeps_target_derived`（新，假 repo）：
+    旧实现 `derived_dates == [DAY]`（空组清目标日）→ 红；修复后一次不调、warning 点名。
+  - `test_all_stray_batch_preserves_target_derived_rows`（新，真库）：旧实现把目标日
+    `lhb_stock_stat` / `lhb_org` / `lhb_market_stat` 整日删空 → 红；修复后三表原样保留，
+    raw 目标日明细保留、顺带日新行写入。
+  - `test_missing_primary_record_is_named_in_warning_and_fact` /
+    `test_duplicate_primary_records_are_named_in_warning_and_fact`（新，假 repo）：旧实现
+    fact 无 `primary_anomalies` → 红；修复后 `{"600000": 0}` / `{"600000": 2}`，正常票统计
+    不受影响。
+  - `test_primary_anomalies_count_normalized_code`（新，假 repo，P9 复审修复）：
+    `sh600000` + `600000` 各一条 primary，旧实现按原始 code 计数返回 `{}`（漏报）→ 红；
+    修复后按归一 code 返回 `{"600000": 2}`。`test_single_primary_spelling_is_not_an_anomaly`
+    锁正常单写法仍为空对象。
+  - `test_empty_seat_report_is_visible_in_warning_and_fact` /
+    `test_non_empty_seat_report_does_not_set_empty_marker`（新，假 repo）：旧实现无
+    `seats_empty` → 红；修复后空报表标记 1 + warning 点名日期与条数，正常席位标记 0 且无
+    warning（防误报）。
+  - `test_stray_segment_on_conflict_updates_existing_same_pk_row`（新，真库，补强型）：当前
+    实现即绿，锁住顺带日写入段的真实 `ON CONFLICT DO UPDATE` 语义。
+  - `test_target_day_batch_still_rewrites_target_derived_rows`（新，真库）：行为等价锁——
+    目标日有明细时仍整日重写派生（旧统计被带走），防守卫修过头。
+- **验证**：见 `/tmp/p9-report.md` 与复审修复轮 `/tmp/p9-fix.md`。全量
+  `ARENA_TEST_ALLOW_EMPTY_DB=1 pytest tests -q`：基线 13 failed / 5265 passed /
+  14 skipped → 改动后 13 failed / 5275 passed / 14 skipped，失败名单逐条一致
+  （+10 = 本片新增 10 条用例，含复审修复轮新增 2 条）；`ruff check app tests`、
+  `scripts/check_docs.py`、`check_changelog_monotonic`、`alembic heads`、
+  `git diff --check` 全过。
+
 ### ✅ 已落地：P8 复审修复（目标日守卫 / 精确删除事务断言 / 分段写入断言 / 文档事实）（2026-12-04 报）
 
 - **为什么**：P8 复审（对抗复审）上报了 1 个 P2 + 若干 P3：
