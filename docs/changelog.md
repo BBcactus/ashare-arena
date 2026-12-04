@@ -11,6 +11,135 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：P6 发布前收尾（LHB 去重键 / auction 脏行可见 / Protocol 与兜底测试）（2026-12-04 报）
+
+- **为什么**：P5 复审又发现几处「写入层改了、语义层/契约层没跟上」：LHB 用例层按
+  `(trade_date, trade_id)` 去重而仓储层只按 `trade_id`（混合日期输入时派生统计会比
+  库内行数多计）、竞价全批非法时静默 `written=0` 不记 gap、`has_trade_data` 只在实现里
+  没进 `SyncRepository` Protocol，以及文档把基线 auction 行为写成了「整批抛
+  InvalidArgument」。
+- **LHB 去重键统一**：仓储 `replace_lhb` 明细按 `(trade_date, trade_id)`、座位按
+  `(trade_date, trade_id, side, rank)` 去重，写库落每条明细自己的 `trade_date`，与
+  用例层 `dedupe_lhb_details` 同键；混合日期输入时同一 TRADE_ID 的两条都保留，先删后插
+  覆盖本批涉及的全部交易日。
+- **竞价脏行可见**：全批价格非法/代码非法时返回 `skipped="invalid_rows"` 并在 `gaps`
+  里带 `auction:invalid_rows:<n>`，不再静默 `written=0`；用例入口逐行 `normalize_code`
+  校验/跳过，`_apply_listing_limits` 对非法 code 逐行跳过 + warning（部分非法不影响
+  其它行），仓储 `upsert_auction` 按归一 code 写库。基线 `d1cddcee` 的
+  `upsert_auction` 既不归一 code 也不去重，脏 code 会原样写进 `auction_daily`
+  （复审实测 written=3）；P4 的整批 `normalize_code` 才让单个脏 code 抛
+  `InvalidArgument` 整批失败，本片改回逐行处理。
+  `invalid_rows` 同时进 `RETRYABLE_SKIPS`——否则 09:25 第一抓全是脏行就会把当天判成
+  「跑完了」，窗口关后的 `window_missed` 缺口也就永远不会记。
+- **Protocol 与兜底**：`has_trade_data` 进 `marketdata/domain/ports.py` 的
+  `SyncRepository`（`sync_runner` 的 `getattr` 保留兼容）；模板适配器补同名 stub；
+  新增 `_has_existing_rows` 存在性查询抛错 → 按无数据记缺口 + warning 的用例。
+- **文档事实修正**：`docs/changelog.md` 的 P5/P4 条目与
+  `test_upsert_dedupe_multirow.py` 改正「基线 auction 整批抛 InvalidArgument」——实际
+  基线 `d1cddcee` 不归一 code、脏行原样写入（实测 written=3），本片改为逐行归一/跳过；
+  `docs/data-bootstrap.md` 的有效行括注改为「至少一列非 NULL 且所有非 NULL 金额都不低于
+  `MARGIN_YUAN_FLOOR`（10 亿）」。
+- **改动落点**：`backend/app/marketdata/{application/collect_auction.py,
+  infrastructure/sync_repository.py,infrastructure/template.py,domain/ports.py}`、
+  `backend/app/system/application/scheduler.py`、
+  `backend/tests/{test_collect_auction,test_upsert_dedupe_multirow,test_margin_gap_alert,test_scheduler}.py`、
+  `docs/{changelog,data-bootstrap,collection-schedule,roadmap}.md`。
+- **验证**：全量 `ARENA_TEST_ALLOW_EMPTY_DB=1 pytest tests -q` → **5183 passed / 17 failed
+  / 14 skipped**（失败项与基线 17 条逐条相同，均为既有数据漂移；skip 比基线多 1 是
+  `test_equity_daily` 的事件循环抖动，与本片无关；本片新增 7 条用例全绿）；
+  `ruff check app tests` 全绿；`scripts/check_docs.py` 0 error 0 warning；
+  `scripts/check_holidays.py` 0 error / 1 既有预估 warning；`alembic heads` 单头；
+  `git diff --check` 干净。本片未改前端。
+
+### ✅ 已落地：P5 发布前小修（LHB 派生去重 / 缺口 resolve / 竞价脏行 / 周更展示）（2026-12-04 报）
+
+- **为什么**：P4 复审在 P3 的写去重之外又找到几处「写入层修了、语义层没跟上」的问题：
+  龙虎榜派生统计仍吃未去重明细（金额翻倍）、缺口在「库内已有数据」时只跳过不 resolve、
+  竞价非法 code 的处置口径不一（P4 的整批 `normalize_code` 会让单个脏 code 抛
+  `InvalidArgument` 整批失败）、周更完成任务在 `trading_day_only=False` 时绕过
+  `week_done`。本片逐项补齐，并把文档里与基线不符的两处表述改正。
+- **LHB 派生统计去重（P2）**：`SyncLhb.execute` 入口新增
+  `dedupe_lhb_details`（按 `(trade_date, trade_id)`，空 id 退化 `code:reason`），
+  落库（`replace_lhb`）与派生（`derive_lhb`）共用同一份去重结果；仓储层去重保留为兜底。
+  旧实现上游重复 `TRADE_ID` 时 `lhb_market_stat.record_count` / `net_amt` 与
+  `lhb_org` 金额按重复条数翻倍（新用例在旧实现上实测红：records=2 / net=18m）。
+- **缺口 resolve（P3）**：混合场景中被拒日期库内已有有效行时，除「不新建缺口」外，
+  再 `resolve` 该 `(trade_date, data_point)` 的既有未解决缺口——数据既然已在，旧缺口
+  不应一直挂着；`resolve` 对无缺口日期是 no-op。
+- **竞价非法 code（P3）**：`upsert_auction` 改为逐行 `normalize_code`，单个非法 code
+  只跳过该行并 warning（全批非法时返回 0，不构造空 INSERT）。基线 `d1cddcee` 不归一
+  code，脏行会原样写进库（实测 written=3）；本片改为逐行归一/跳过，不再写脏 code。
+- **周更展示（P3）**：`next_run_at` 把 `weekly and week_done` 提到
+  `trading_day_only=False` 之前——完成标记优先；不跟 A 股日历的周更任务成功后展示
+  下周自然周一，不再被「下一自然日」分支绕过。
+- **测试清理与补强**：四个先删后插 `replace_*`（kline_minute / pool_flow / theme_daily /
+  lhb_derived）补跨 chunk 重复主键用例；`test_margin_gap_alert._cleanup` 补删
+  `margin_trade_daily` 探针行。
+- **文档纠偏（P3）**：`docs/data-bootstrap.md` 的有效行括注改为
+  `margin_amounts_look_yuan` 口径（全 NULL / 0 / 亿元脏行不算）并补「顺手 resolve」；
+  `docs/changelog.md` 的 P4 条目按基线事实改正：`d1cddcee` 的 `upsert_auction`
+  既不归一 code 也不去重（脏行原样写入，同键重复才撞主键）；`docs/api-reference.md` 说明 `trading_day_only`
+  是每个任务项都带的字段，只影响 `daily` 的 `next_run`。
+- **改动落点**：`backend/app/marketdata/application/{sync,sync_runner}.py`、
+  `backend/app/marketdata/infrastructure/sync_repository.py`、
+  `backend/app/system/domain/task.py`、
+  `backend/tests/{test_lhb_sync_window,test_margin_gap_alert,test_admin_tasks,test_upsert_dedupe_multirow}.py`、
+  `docs/{data-bootstrap,changelog,api-reference}.md`。
+- **验证**：全量 `ARENA_TEST_ALLOW_EMPTY_DB=1 pytest tests -q` → **5177 passed / 17 failed
+  / 13 skipped**（失败数与基线 17 条相同，均为既有数据漂移；本片新增 8 条用例全绿）；
+  `ruff check app tests` 全绿；`scripts/check_docs.py` 0 error 0 warning；
+  `scripts/check_holidays.py` 0 error / 1 既有预估 warning；`alembic heads` 单头
+  `20261269_channel_binding`；`git diff --check` 干净；前端 `npx tsc -b --noEmit` 通过。
+
+### ✅ 已落地：P3 收口 + P4 发布前小修（写入去重 / 有效行判定 / overseas next_run）（2026-12-04 报）
+
+- **为什么**：P3 修了 sector 的多行写入撞主键，但同样的「同一条 `INSERT ... VALUES (...),
+  (...)` 出现两个相同冲突键 → `CardinalityViolationError` 整批回滚」还散落在其余采集写入；
+  P4 复核时又发现两处会长期误导展示的语义：缺口存在性只认 `IS NOT NULL`（0 / 亿元脏行会
+  永久压掉缺口），以及外盘 `overseas` 在 A 股休市日被展示成「下周一」。本片一次收口。
+- **写入去重（P3）**：`_dedupe_by` 铺到其余多行写 / 先删后插——`index_kline`、
+  `lhb`（按 `trade_id`，含座位 `(trade_id, side, rank)`）、`zt_reason`、`kline_daily`、
+  `stock_flow`、`stock_theme`、`seal_snapshot`、`index_meta`、`overseas_kline`、
+  `lhb_seat_stats`、`auction`。规则统一「保留第一条 + `warning` 记录丢弃行数」，跨 chunk
+  之前完成，避免上游重复/混源重试把整批写废。
+- **sector 成分事务守卫（P3）**：`_assert_transaction_unchanged` 从只看根事务扩展为
+  `(get_transaction(), get_nested_transaction())` 双重身份；兄弟协程在 savepoint 内回滚时
+  根事务不变，旧守卫会漏报并让后续 chunk 写进新事务（`test_savepoint_rollback_between_chunks_is_detected_on_real_session`）。
+- **缺口收口（P3）**：`run_sync` 记录 margin `rejected_dates` 前先查库内是否已有有效行；
+  有就只保留 fact/`task_run.result` 的结构化 `rejected_dates`，不再新记一条永远无法被
+  resolve 的未解决缺口（`SyncRepository.has_trade_data`，未登记的数据点保守返回 False）。
+- **`next_run` 非交易日口径（P3，等价重构）**：所有 daily 任务在非交易日统一展示下一个
+  交易日的 `at`；周更任务仍复用 gate 的退避/每日上限计算。新增的 5 个用例在重构前也是
+  绿的，已标注为「守恒/等价重构」，不作为行为修复的回归证据。
+- **`has_trade_data` 有效行判定（P4）**：改为读取当天三列金额并复用
+  `margin_amounts_look_yuan`：至少一列非 NULL，且所有非 NULL 金额都不低于元口径
+  下限（`MARGIN_YUAN_FLOOR`＝10 亿）；全 NULL 占位、0、亿元量级脏行都不算有效行 →
+  缺口照记。与写入口单位守卫同口径。
+- **overseas `next_run`（P4）**：`Job.trading_day_only` 经 `DataScheduler.status()` →
+  `ListTasks` → `TaskView` 暴露为 `trading_day_only`；`next_run_at` 对
+  `trading_day_only=False` 的任务不套 A 股日历，只按自然日显示当天/下一自然日的 `at`。
+  普通 A 股任务行为不变（周末仍显示下周一）。
+- **`upsert_auction` 写归一 code（P4）**：本轮同时补上按归一 code 去重——基线
+  `d1cddcee` 的 `upsert_auction` 没有任何去重，同键重复会让整批多行 `INSERT` 撞主键；
+  rows 也改为写 `normalize_code(row.code)`（`sh600000`），与主键/查询口径一致。
+- **剩余先删后插去重（P4）**：`replace_kline_minute`（`(code, bar_time, klt)`）、
+  `replace_pool_flow`（`(trade_date, kind, board_code)`）、`replace_theme_daily`
+  （`(trade_date, theme)`）、`replace_lhb_derived`（stock `(trade_date, code)` / org
+  `(trade_date, code, explanation)`）全部先按 PK 去重再插，重复 TRADE_ID 由 P3 的
+  `replace_lhb` 用例覆盖。
+- **改动落点**：`backend/app/marketdata/infrastructure/sync_repository.py`、
+  `backend/app/marketdata/application/sync_runner.py`、`backend/app/system/domain/task.py`、
+  `backend/app/system/application/{scheduler,tasks}.py`、
+  `backend/tests/{test_upsert_dedupe_multirow,test_margin_gap_alert,test_admin_tasks,test_scheduler,test_sector_members_db,test_sector_upsert_dedupe}.py`、
+  `docs/api-reference.md`、`docs/data-bootstrap.md`、`frontend/src/lib/admin-api.ts`
+  （`AdminTask.trading_day_only` 类型）。
+- **验证**：全量 `ARENA_TEST_ALLOW_EMPTY_DB=1 pytest tests -q` → **5169 passed / 17 failed /
+  13 skipped**；17 条失败与 P3 基线逐条相同（环境代理/数据漂移，非本片引入）；
+  `ruff check app tests` 全绿；`scripts/check_docs.py` 0 error 0 warning；
+  `scripts/check_holidays.py` 0 error / 1 既有预估 warning；`alembic heads` 单头
+  `20261269_channel_binding`；`git diff --check` 干净。前端本 worktree 无 `node_modules`，
+  `tsc` 未跑（仅新增一个可选字段）。
+
 ### ✅ 已落地：群聊轮独立会话线（断点 9 / item 426）（2026-12-04 报）
 
 - **为什么**：room 轮的 `room_sig` 已进 `rebuild_key`，但 room 与 DM 共用 `acp:<cli>` 一条会话记录——

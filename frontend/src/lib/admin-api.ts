@@ -1740,6 +1740,8 @@ export interface AdminTask {
   next_run: string | null;
   /** 周更任务：启动恢复完成前为 false（attempts/next_run 不可信）；非周更任务为 null。 */
   weekly_history_ready?: boolean | null;
+  /** false = 不跟 A 股交易日历（外盘）；next_run 已按它算好，不要再按 A 股日历推。 */
+  trading_day_only?: boolean;
   last: AdminTaskLastRun | null;
 }
 

@@ -170,28 +170,52 @@ def next_run_at(
     weekly_attempts: Sequence[datetime] | None = None,
     backoff_seconds: Sequence[float] = WEEKLY_BACKOFF_SECONDS,
     max_attempts_per_day: int = WEEKLY_MAX_ATTEMPTS_PER_DAY,
+    trading_day_only: bool = True,
 ) -> datetime | None:
     """下一次执行时刻（展示用，允许 null）。
 
-    - daily：今天 `at` 还没到且今天是交易日 → 今天；否则沿 `is_trading_day` 往后找，
-      日历缺失（`is_trading_day is None`）时按每天都是交易日；
+    - daily：**今天是非交易日时一律展示下一个交易日的 `at`**——即使今天的 `at` 还没到，
+      这一天也不会被调度器放行（`tick` 只跑 `trading_day_only=False` 的任务），显示今天
+      等于展示一个不可执行的时刻；交易日则今天 `at` 未过取今天，已过取下一个交易日。
+      日历缺失（`is_trading_day is None`）时无法判断，保守按每天都是交易日显示原值时点；
+      `trading_day_only=False`（外盘等跟别人市场日历的任务）不套 A 股日历：今天 `at`
+      未过显示今天，已过显示下一自然日；
     - weekly：本周**尚无成功记录**时，展示值复用调度器 gate 的同一套计算——
       今天已尝试 N 次 → `最后一次尝试的 started_at + 第 N 档退避`
       （`weekly_retry_backoff`，30m→1h→2h→4h）；今天已达上限（N ≥ 4）→
-      下一个交易日的 `at`。本周已成功则跳到下周第一个交易日；
+      下一个交易日的 `at`。本周已成功则跳到下周（完成标记优先于日历口径；
+      `trading_day_only=False` 时按下周自然周一，不套 A 股交易日）；
     - interval / matcher：上次开始 + 间隔；从未跑过返回 None（页面显示「待跑」）。
     """
     if kind == KIND_DAILY:
         if at is None:
             return None
-        if weekly and not week_done:
-            if is_trading_day is not None and not is_trading_day(now.date()):
-                # 非交易日 gate 根本不放行（`tick` 只跑 trading_day_only=False 的任务），
-                # 展示值必须是下一个交易日的 `at`，不能显示今天一个不会启动的时刻。
-                return _next_daily_slot(now.date(), at, now, is_trading_day)
+        if weekly and week_done:
+            # 本周已成功（完成标记优先于日历口径）：跳到下周。
+            # 只跟 A 股日历的任务取下周第一个交易日；`trading_day_only=False` 的任务
+            # 每个自然日都运行，按自然周周一展示即可，不能被 A 股假日推后。
+            start = now.date() + timedelta(days=7 - now.date().weekday())
+            if not trading_day_only:
+                return datetime.combine(start, at, tzinfo=now.tzinfo)
+            return _next_daily_slot(start, at, now, is_trading_day)
+        if (
+            trading_day_only
+            and is_trading_day is not None
+            and not is_trading_day(now.date())
+        ):
+            # 非交易日 gate 根本不放行日任务（`tick` 只跑 trading_day_only=False 的
+            # 任务）。**所有 daily 任务**（不只 weekly）都必须展示下一个交易日的 `at`：
+            # 今天的 `at` 即使还没到也不是可执行时刻。无日历时上面判断不成立，退回
+            # 原值（按每天都是交易日），这是保守的尽力值。
+            return _next_daily_slot(now.date() + timedelta(days=1), at, now, is_trading_day)
+        if weekly:
             attempts = _attempts_on(weekly_attempts, now.date(), now.tzinfo)
             if len(attempts) >= max_attempts_per_day:
-                # 今天次数用尽：gate 当天不会再放行，展示下一个交易日的时点。
+                # 今天次数用尽：gate 当天不会再放行，展示下一个可执行的时点。
+                if not trading_day_only:
+                    return datetime.combine(
+                        now.date() + timedelta(days=1), at, tzinfo=now.tzinfo
+                    )
                 return _next_daily_slot(
                     now.date() + timedelta(days=1), at, now, is_trading_day
                 )
@@ -203,24 +227,25 @@ def next_run_at(
                 # 退避可能早于今天的 `at`（例如 at 前手动触发过一次）：调度器 tick
                 # 在 `at` 之前不会放行，展示值必须等 `at`，否则显示一个永不启动的时刻。
                 today_slot = datetime.combine(now.date(), at, tzinfo=now.tzinfo)
-                if today_slot > now and (
-                    is_trading_day is None or is_trading_day(now.date())
-                ):
+                if today_slot > now:
                     return max(retry_at, today_slot)
                 return retry_at
             if weekly_attempts is not None:
-                # 今天 0 次尝试：只要今天的 `at` 已过、且今天是交易日，gate 下一 tick
-                # 就会放行。展示值必须与 gate 一致（返回 now），不能显示下一交易日。
+                # 今天 0 次尝试：只要今天的 `at` 已过，gate 下一 tick 就会放行。
+                # 展示值必须与 gate 一致（返回 now），不能显示下一交易日。
                 today_slot = datetime.combine(now.date(), at, tzinfo=now.tzinfo)
-                if today_slot <= now and (
-                    is_trading_day is None or is_trading_day(now.date())
-                ):
+                if today_slot <= now:
                     return now
-        start = now.date()
-        if weekly and week_done:
-            # 下周一之后第一个交易日（无日历就按周一）
-            start = now.date() + timedelta(days=7 - now.date().weekday())
-        return _next_daily_slot(start, at, now, is_trading_day)
+        if not trading_day_only:
+            # 外盘在 A 股休市日也运行：展示值只按自然日走，不能用 A 股交易日历推后，
+            # 否则周末会显示一个并不适用的「下周一」。
+            today_slot = datetime.combine(now.date(), at, tzinfo=now.tzinfo)
+            if today_slot > now:
+                return today_slot
+            return datetime.combine(
+                now.date() + timedelta(days=1), at, tzinfo=now.tzinfo
+            )
+        return _next_daily_slot(now.date(), at, now, is_trading_day)
     if kind not in (KIND_INTERVAL, KIND_MATCHER):
         return None
     if interval_seconds is None or last_started_at is None:
@@ -272,6 +297,8 @@ class TaskView:
     #: 周更任务：`task_run` 的尝试/成功状态是否已恢复。False = next_run 暂不可信（null）；
     #: None = 非周更任务（字段不适用）。
     weekly_history_ready: bool | None = None
+    #: False = 非 A 股交易日也运行（外盘）；展示层不套「下一个 A 股交易日」规则。
+    trading_day_only: bool = True
     last: dict[str, Any] | None = field(default=None)
 
     def to_payload(self) -> dict[str, Any]:
@@ -283,6 +310,7 @@ class TaskView:
             "running": self.running,
             "next_run": to_beijing_iso(self.next_run) if self.next_run else None,
             "weekly_history_ready": self.weekly_history_ready,
+            "trading_day_only": self.trading_day_only,
             "last": dict(self.last) if self.last else None,
         }
 

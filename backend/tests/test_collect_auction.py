@@ -104,6 +104,13 @@ class FakeCalendar:
         return _Calendar(self.trading)
 
 
+class FakeListing:
+    """上市位置查询：返回空映射，`_apply_listing_limits` 用默认位置重算涨跌停。"""
+
+    async def positions(self, codes, trade_date):
+        return {}
+
+
 # ---------------------------------------------------------------- 解析
 
 
@@ -276,6 +283,69 @@ def test_auction_dedupes_codes_and_drops_invalid_price():
 
     assert result.written == 1
     assert [row.code for row in repo.rows] == ["600000"]
+    # 被丢掉的行不能静默：全批无效时要能从结果里看出原因。
+    assert "auction:invalid_rows:1" in result.gaps
+
+
+def test_auction_all_invalid_rows_reports_gap_instead_of_silent_zero():
+    """全批价格非法：返回 `invalid_rows` + gap，不再静默 `written=0`。"""
+    source = FakeSource([_tick("600000", price="0"), _tick("000001", price="-1")])
+    repo = FakeRepo()
+    use_case = CollectAuction(source, repo, calendar=FakeCalendar(True))
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.ran is False
+    assert result.skipped == "invalid_rows"
+    assert result.written == 0
+    assert "auction:invalid_rows:2" in result.gaps
+    assert repo.rows == []
+
+
+def test_auction_partial_invalid_rows_writes_valid_rows_and_reports_gap():
+    """部分行非法：合法行照常落库，非法行计入 gap（不静默丢弃）。"""
+    source = FakeSource([_tick("600000"), _tick("000001", price="0")])
+    repo = FakeRepo()
+    use_case = CollectAuction(source, repo, calendar=FakeCalendar(True))
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.ran is True
+    assert result.written == 1
+    assert [row.code for row in repo.rows] == ["600000"]
+    assert "auction:invalid_rows:1" in result.gaps
+
+
+def test_auction_invalid_code_in_listing_limits_does_not_abort_batch():
+    """`_apply_listing_limits` 遇到非法 code 只跳过该行，不让整批落库失败。"""
+    source = FakeSource([_tick("600000"), _tick("XX"), _tick("000001")])
+    repo = FakeRepo()
+    use_case = CollectAuction(
+        source, repo, calendar=FakeCalendar(True), listing=FakeListing()
+    )
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.ran is True
+    assert result.written == 2
+    assert [row.code for row in repo.rows] == ["600000", "000001"]
+    assert "auction:invalid_rows:1" in result.gaps
+
+
+def test_auction_all_invalid_codes_reports_invalid_rows():
+    """全批都是非法 code：同样走 `invalid_rows`，不返回无信息的 empty。"""
+    source = FakeSource([_tick("XX"), _tick("YY")])
+    repo = FakeRepo()
+    use_case = CollectAuction(
+        source, repo, calendar=FakeCalendar(True), listing=FakeListing()
+    )
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.ran is False
+    assert result.skipped == "invalid_rows"
+    assert "auction:invalid_rows:2" in result.gaps
+    assert repo.rows == []
 
 
 def test_auction_records_gap_on_source_failure():

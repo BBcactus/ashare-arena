@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Coroutine
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -33,6 +34,8 @@ from app.marketdata.domain.trading_days import is_trading_day
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import now_cn, now_utc, trade_date_of
+
+logger = logging.getLogger(__name__)
 
 POOL_KINDS = ("zt", "zb", "dt")
 
@@ -237,6 +240,35 @@ class SyncIndexKline:
         )
 
 
+def dedupe_lhb_details(details: list[LhbDetail]) -> list[LhbDetail]:
+    """按 `(trade_date, trade_id)` 去重，保留第一条（上游重试/混源会重复返回同一记录）。
+
+    榜单明细与派生统计**必须吃同一份去重后的列表**：仓储层 `replace_lhb` 的兜底去重
+    与本函数同键（`(trade_date, trade_id)`），但它只保证 `lhb_record` 不撞主键，
+    `derive_lhb` 若拿原始列表会把重复记录算两次
+    （`record_count` / `net_amt` / 机构金额全部翻倍）。`trade_id` 为空时退化为
+    `code:reason`，与仓储层主键口径一致；同一只股票不同上榜原因是不同 trade_id，
+    不能按 code 去重（金额不可跨记录相加）。
+    """
+    seen: set[tuple[date, str]] = set()
+    unique: list[LhbDetail] = []
+    for detail in details:
+        key = (detail.trade_date, detail.trade_id or f"{detail.code}:{detail.reason}")
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(detail)
+    dropped = len(details) - len(unique)
+    if dropped:
+        logger.warning(
+            "lhb：上游 %d 条明细含 %d 条重复 (trade_date, trade_id)，保留第一条后 %d 条",
+            len(details),
+            dropped,
+            len(unique),
+        )
+    return unique
+
+
 class SyncLhb:
     """同步龙虎榜（榜单 + 买卖五席位），按日先删后插。"""
 
@@ -269,6 +301,9 @@ class SyncLhb:
                 f"{target} 龙虎榜尚未发布（东财盘后陆续出，通常 19:20 后才稳定）",
                 as_of=ingested_at,
             )
+        # 落库与派生统计共用同一份去重结果；仓储层的兜底去重只防撞主键，拦住统计翻倍
+        # 必须在用例入口先做。
+        details = dedupe_lhb_details(details)
         records, seats = await self._repo.replace_lhb(
             target, details, ingested_at=ingested_at
         )

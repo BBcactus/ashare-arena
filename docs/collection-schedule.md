@@ -2,7 +2,7 @@
 title: 采集调度表
 aliases: [Collection Schedule, 采集调度]
 status: stable
-updated: 2026-12-03
+updated: 2026-12-04
 tags: [doc/spec, domain/marketdata, domain/system]
 code_anchor: [backend/app/system, backend/app/marketdata]
 ---
@@ -14,11 +14,11 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 ## 行情采集调度（system 域 · DataScheduler）
 
-进程内常驻的 asyncio 调度器（`app/system/application/scheduler.py`），只在交易日触发，每 20 秒扫一次任务表，每个任务当天最多跑一次。**「当天跑过」以 `task_run` 里当天 `status=ok` 且结果不需要续跑为准**：进程重启后先读 `task_run` 恢复已完成集合，只补「时点已过、但当天还没有成功记录」的任务；已成功的不再重跑。读不到 `task_run` 时本轮只跑周期任务，日任务暂停到读取恢复（不能把「读不到」当成「今天没跑」——那会退化成重启全量采集）。采集全部幂等，补跑安全。并发上限 2，避免把上游和数据打满。
+进程内常驻的 asyncio 调度器（`app/system/application/scheduler.py`），只在交易日触发，每 20 秒扫一次任务表，每个日任务当天最多跑一次（周更任务按自然周计，本周未成功时每天最多尝试 4 次，见下）。**「当天跑过」以 `task_run` 里当天 `status=ok` 且结果不需要续跑为准**：进程重启后先读 `task_run` 恢复已完成集合，只补「时点已过、但当天还没有成功记录」的任务；已成功的不再重跑。读不到 `task_run` 时本轮只跑周期任务，日任务暂停到读取恢复（不能把「读不到」当成「今天没跑」——那会退化成重启全量采集）。采集全部幂等，补跑安全。并发上限 2，避免把上游和数据打满。
 
 > **例外（`Job.trading_day_only=False`）**：`overseas` 跟的是美/亚/欧的日历，A 股休市它照常收盘，所以非交易日也跑。2026-11-27（美股感恩节后**半日市**）收盘在北京 11-28 02:00，被 A 股日历拦到周一 16:20 才入库，整个周末「外盘」卡片停在 11-25（亚欧已是 11-27）。其余日任务（三池/日线/龙虎榜/两融/新鲜度守卫）仍只在 A 股交易日跑。
 
-> 「当天最多跑一次」有两个例外，由 `_needs_another_round(fact)` 判定、**不记 `_done`**，下一个 tick（20s 后）接着跑：`result.stopped == "budget"` 且本轮 `inserted > 0`（单轮预算用尽，还有 `pending` 没补完），以及 `result.skipped in {"empty", "fetch_failed"}`（源站瞬时不可用）。两者都会自然收敛：日线补完 `stopped` 变 `None`，竞价窗口 09:25–09:31 一关就返回 `outside_auction_window`（非续跑态）。否则「报 ok 但空跑」和「15 分钟只补了 800 只」都会被当成「今天跑完了」。
+> 「当天最多跑一次」有两个例外，由 `_needs_another_round(fact)` 判定、**不记 `_done`**，下一个 tick（20s 后）接着跑：`result.stopped == "budget"` 且本轮 `inserted > 0`（单轮预算用尽，还有 `pending` 没补完），以及 `result.skipped in {"empty", "fetch_failed", "invalid_rows"}`（源站瞬时不可用，或本轮抓回来全是脏行/非法代码）。两者都会自然收敛：日线补完 `stopped` 变 `None`；竞价窗口 09:25–09:31 一关就停止续跑——当天已有 `auction_daily` 行时返回 `outside_auction_window`（非续跑态），仍无行则返回 `window_missed`（带 `failure`，调度器把该轮 `task_run` 记 `error` 并记 `_done`、不再重试，同时落竞价缺口）。否则「报 ok 但空跑」和「15 分钟只补了 800 只」都会被当成「今天跑完了」。
 
 | 时点 | 任务 | 落库表 |
 |---|---|---|
@@ -107,6 +107,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 > （`--what float-shares` / `--what members`）与后台「立即采集」不受 weekly 节律限制。数据健康的
 > `securities` / `sector_member` 相应放宽到 10 个交易日滞后（周更本身跨 5 个交易日 + 5 个交易日重试余量；见「盘后数据新鲜度守卫」）。
 > 周内重试按 30m→1h→2h→4h 退避、每天最多 4 次；总失败（`fact=None`+gap）与部分失败一样不写本周完成标记。
+> 重启恢复同口径：`_ensure_week_history` 读本周全部 `task_run` 的 ok 结果，**本周内存在一次完整成功**才算完成（先成功后手动 partial 不会把它盖回去）。
 > **后台手动与自动尝试共用同一本账**：后台「立即采集」（`run_now`）与自动 tick 走同一条 `_run`，
 > 成功同样写本周完成标记；失败同样记进当天的尝试次数、占用退避与 4 次上限（重启后
 > `attempt_times_since` 不按 trigger 过滤，手动与自动的行同构）。即**后台手动重试会消耗当天的
@@ -240,6 +241,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 - 落 `auction_daily` 表；`GET /api/v1/market/auction-board` 读它。全市场 ~5400 只，单次滚页约 15–25 秒，单页失败 `continue` 不整轮失败。
 - **失败可见性**（2026-12-02）：窗口内单次失败（`fetch_failed` / `empty`）仍按 20 秒重试、不打 ok 也不报缺口；**窗口关后（≥09:31）当天 `auction_daily` 仍无行**时才算末次失败：`skipped="window_missed"`、结果带 `failure` 文案，调度器据此把该 `task_run` 记 `error` 并不再重试；同时向 `market_data_gap` 写一行（`data_point="auction"`、`error_type=all_sources_failed`、`source=''`、`detail.reason="auction_window_missed"`），`SqlGapRecorder` 首次插入时发 `system.data_gap`（每天最多一条，agent 可订阅）。源未配置（`auction_source=None`）同样按确定性失败处理，`detail.reason="source_unavailable"`。
+- **脏行可见性**（2026-12-04）：本轮抓回的行全部价格 ≤0 或代码非法时，返回 `skipped="invalid_rows"` 并在 `gaps` 里带 `auction:invalid_rows:<n>`（部分非法时合法行照常落库，gap 仍记被跳过的条数），不再静默 `written=0`；该跳过原因属可重试态，窗口内 20 秒后再试一轮。`_apply_listing_limits` 对非法代码逐行跳过 + warning，不再让整批抛 `InvalidArgument`。
 - **为什么不能回填**：09:30 之后 `push2` 返回的是连续竞价价，`auction_price` 语义已变，所以只能记缺口、不补抓；缺口行保持未解决（管理端与日终守卫只看当日，不影响历史）。
 
 ## 一、常驻进程清单

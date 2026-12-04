@@ -167,6 +167,15 @@ def test_needs_another_round_ignores_non_string_skipped():
     assert _needs_another_round({"skipped": "empty"})
 
 
+def test_invalid_auction_rows_are_retried_within_window():
+    """竞价全批脏行是瞬时状态：不记 done，下一 tick（窗口内）再试。
+
+    否则 09:25 第一抓若恰好全是脏行，任务当天直接收敛，09:31 的
+    `window_missed` 也不会再触发，缺口表里什么都看不到。
+    """
+    assert _needs_another_round({"skipped": "invalid_rows"})
+
+
 def test_fact_of_keeps_single_key_direct_fact():
     """单键的**直接 fact**（`{"skipped":"empty"}`）不能被当成 wrapper 解包成裸值。"""
     from app.system.application.scheduler import _completed_in_history, _fact_of
@@ -626,6 +635,10 @@ def test_static_data_jobs_are_weekly_but_daily_jobs_are_not():
     assert status["float-shares"]["retry_wait_seconds"] == 1800
     assert status["sector"]["retry_wait_seconds"] is None
     assert status["sector"]["weekly"] is False
+    # 外盘跟的是别人的日历：状态里必须带 trading_day_only=False，展示层据此不套
+    # 「下一个 A 股交易日」规则。
+    assert status["overseas"]["trading_day_only"] is False
+    assert status["sector"]["trading_day_only"] is True
 
 
 def test_manual_run_ignores_weekly_gate():

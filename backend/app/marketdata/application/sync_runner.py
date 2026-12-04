@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -379,7 +380,13 @@ async def run_sync(
                 evidence="sector_member_snapshot + kline_daily（同日成分聚合）",
                 as_of=moment,
             ).to_dict()
-        await _record_gaps(container, tasks, trade_date or moment.date(), moment)
+        await _record_gaps(
+            container,
+            tasks,
+            trade_date or moment.date(),
+            moment,
+            has_data=getattr(repo, "has_trade_data", None),
+        )
         for name, result in tasks:
             results[name] = result.to_dict()
     return results
@@ -390,11 +397,19 @@ async def _record_gaps(
     tasks: list[tuple[str, ToolResult]],
     day: date,
     moment: datetime,
+    *,
+    has_data: Callable[[str, date], Awaitable[bool]] | None = None,
 ) -> None:
     """P3.3：把每个调度数据点的失败落缺口、成功置已解决。
 
     只记 `run_sync` 产出的任务（调度数据点）；实时读请求失败不写这里。
     缺口写入失败不影响采集结果（记录器自己吞异常并告警）。
+
+    `has_data(data_point, trade_date)`：混合场景下判断「被拒日期库内是否已有有效行」。
+    有就只保留 fact/task_run 里的结构化 `rejected_dates`，不再新建未解决缺口——那种
+    缺口永远不可能被下一次成功 resolve（守卫拒的是上游脏行，不是库内数据），只会
+    形成每天重复的 warn 噪音。目标日被拒仍按既有语义记缺口；未注入检查函数时
+    （旧调用方/单测）一律按「没有数据」记，保持原行为。
     """
     recorder = getattr(container, "gap_recorder", None)
     if recorder is None:
@@ -442,6 +457,25 @@ async def _record_gaps(
                     rejected_day = date.fromisoformat(rejected)
                     if rejected_day in written_days:
                         continue
+                    # 目标日被拒按既有语义记缺口（本轮目标日确实没写入）。
+                    # 非目标日：库内已有有效行时只保留 fact 里的结构化 rejected_dates，
+                    # 不再新建一条无法消解的未解决缺口（每天重复的 warn 噪音）。
+                    if rejected_day != day and await _has_existing_rows(
+                        has_data, name, rejected_day
+                    ):
+                        # 库内已有有效行：不新建缺口；但此前若记过未解决缺口，数据既然
+                        # 已经在了就顺手 resolve，否则它会一直挂到窗口外才被看见。
+                        await recorder.resolve(
+                            trade_date=rejected_day, data_point=name, now=moment
+                        )
+                        logger.info(
+                            "采集缺口：%s 的 %s 被单位守卫拒绝，但库内已有有效行，"
+                            "不新建未解决缺口并 resolve 既有缺口"
+                            "（事实见 task_run/result 的 rejected_dates）",
+                            name,
+                            rejected_day,
+                        )
+                        continue
                     await recorder.record(
                         trade_date=rejected_day,
                         data_point=name,
@@ -458,6 +492,26 @@ async def _record_gaps(
                     )
         except Exception:
             logger.warning("记录采集缺口失败：%s", name, exc_info=True)
+
+
+async def _has_existing_rows(
+    has_data: Callable[[str, date], Awaitable[bool]] | None,
+    data_point: str,
+    day: date,
+) -> bool:
+    """`has_data` 的容错包装：检查失败按「没有数据」处理，缺口照记。
+
+    缺口是可见性兜底，不能因为一次存在性查询失败就把失败藏起来。
+    """
+    if has_data is None:
+        return False
+    try:
+        return bool(await has_data(data_point, day))
+    except Exception:
+        logger.warning(
+            "检查库内是否已有数据失败（%s %s），按无数据处理", data_point, day, exc_info=True
+        )
+        return False
 
 
 def _structured_error_type(result: ToolResult) -> str | None:

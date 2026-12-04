@@ -2,7 +2,7 @@
 title: 历史数据回补
 aliases: [Data Bootstrap, 历史数据初始化, 回补]
 status: stable
-updated: 2026-12-03
+updated: 2026-12-04
 tags: [doc/spec, domain/marketdata, domain/system]
 code_anchor: [backend/scripts/bootstrap_history.py, backend/scripts/sync_marketdata.py, backend/app/marketdata/application/sync_runner.py, backend/app/marketdata/application/collect_daily_kline.py, backend/app/shared/infra/calendar.py, backend/app/main.py]
 ---
@@ -140,6 +140,13 @@ python -m scripts.bootstrap_history --years 3 --throttle 1.2
 
 - 有有效行落库、另有日期被拒（混合场景）：对**每个被拒日期**各记一条缺口，detail 带
   `rejected_dates`；显式 `--date` 的目标日被拒、其它（窗口内）日期有效时同理；
+  **例外（2026-12-04 起）**：被拒日期若库内本来就有有效行（`margin_trade_daily` 当天
+  至少一列非 NULL，且所有非 NULL 金额都不低于元口径下限 `MARGIN_YUAN_FLOOR`＝10 亿，
+  与写入口同用 `margin_amounts_look_yuan`；全 NULL 占位、0、亿元量级脏行都不算），
+  这条缺口永远不会被下一次成功 resolve（守卫拒的是上游脏行），
+  只保留 fact / `task_run.result` 里的结构化 `rejected_dates`，不再新记未解决缺口；
+  若该日期此前已有一条未解决缺口，本轮会顺手把它 resolve（数据既然已在库内），
+  避免每天重复的 warn 噪音。目标日被拒仍按上面的语义记缺口；
 - 整轮零写入且 fact 带 `rejected_dates` 时：给**目标日**记一条，detail 带
   `rejected_dates`。注意当前 `SyncMarginTrade` 在 latest 行就被单位守卫拒掉时直接返回
   `missing()`（`fact=None`），走的是「零写入」分支但 detail **只有文本 gap**；
