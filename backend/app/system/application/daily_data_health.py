@@ -145,10 +145,16 @@ class RunDailyDataHealth:
                 payload={
                     "scope": "daily_health",
                     "trade_date": trade_date,
+                    # 通知模板（`_system_alert`）吃的是 alert_count / first_alert，
+                    # 这里同时给 anomaly_count 便于后台排查。
                     "anomaly_count": len(anomalies),
+                    "alert_count": len(anomalies),
                     "fail_count": len(fails),
                     "tables": sorted({a.table for a in fails if a.table}),
                     "first_failure": fails[0].to_payload() if fails else None,
+                    "first_alert": (
+                        {"kind": "anomaly", **fails[0].to_payload()} if fails else None
+                    ),
                     "ops": snapshot.to_payload(),
                 },
                 dedupe_key=f"daily_health:{trade_date}",

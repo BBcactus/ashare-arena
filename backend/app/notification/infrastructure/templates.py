@@ -231,7 +231,10 @@ def _system_alert(payload: dict[str, Any]) -> tuple[str, str]:
     只发一条（事件 dedupe_key 与通知 dedupe_key 同源）。
     """
     trade_date = _text(payload.get("trade_date"))
-    title = f"[数据] {trade_date} 盘后新鲜度检查未通过"
+    if payload.get("scope") == "daily_health":
+        title = f"[数据] {trade_date} 每日健康巡检未通过"
+    else:
+        title = f"[数据] {trade_date} 盘后新鲜度检查未通过"
     tables = [str(item) for item in payload.get("tables") or []]
     if tables:
         shown = "、".join(tables[:8]) + (" 等" if len(tables) > 8 else "")
