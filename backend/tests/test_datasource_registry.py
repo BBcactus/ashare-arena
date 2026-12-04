@@ -37,6 +37,7 @@ from app.marketdata.infrastructure.routed_ports import (
     RoutedSectorFlowPort,
     RoutedSnapshotPort,
 )
+from app.marketdata.infrastructure.routing_switch import SwitchablePort
 from app.marketdata.infrastructure.sina import SinaKlineAdapter
 from app.marketdata.infrastructure.template import PROTOCOLS, TemplateAdapter
 from app.marketdata.infrastructure.tencent import TencentAdapter
@@ -216,13 +217,15 @@ async def test_default_wiring_matches_previous_types() -> None:
         assert container.quote_port._listing is container.listing
         locked = container.quote_port._inner
         assert isinstance(locked, LockedFirstQuote)
-        quote_chain = locked._live
+        # 读路径统一套 SwitchablePort：legacy 侧保持 P1 逐项一致，routed 侧可即时切入
+        assert isinstance(locked._live, SwitchablePort)
+        quote_chain = locked._live._legacy
         assert isinstance(quote_chain, LegacyQuoteFailover)
         assert isinstance(quote_chain._primary, EastmoneyAdapter)
         assert isinstance(quote_chain._secondary, TencentAdapter)
         # K 线链：LockedFirstKline(db, LegacyKlineFailover(东财, 腾讯, 新浪))
         assert isinstance(container.kline_port, LockedFirstKline)
-        kline_chain = container.kline_port._live
+        kline_chain = container.kline_port._live._legacy
         assert isinstance(kline_chain, LegacyKlineFailover)
         assert [type(port) for port in kline_chain._ports] == [
             EastmoneyAdapter,
@@ -278,9 +281,9 @@ async def test_primary_source_is_configurable_via_plugin() -> None:
         assert isinstance(container.quote_port, ListingAwareQuotePort)
         locked = container.quote_port._inner
         assert isinstance(locked, LockedFirstQuote)
-        assert isinstance(locked._live, EastmoneyAdapter)
+        assert locked._live._legacy is container.primary
         # 新浪按 capability 换成 SinaKlineAdapter 参与 K 线降级
-        kline_chain = container.kline_port._live
+        kline_chain = container.kline_port._live._legacy
         assert [type(port) for port in kline_chain._ports] == [
             EastmoneyAdapter,
             SinaKlineAdapter,
@@ -303,10 +306,12 @@ async def test_legacy_mode_keeps_p1_fallback_chain() -> None:
     await container.start()
     try:
         assert container.routed is False
-        assert isinstance(container.source_quote_port, LegacyQuoteFailover)
-        assert isinstance(container.source_kline_port, LegacyKlineFailover)
-        assert container.source_snapshot_port is container.primary
-        assert container.source_sector_flow_port._port is container.sina
+        assert container.routing_mode == "legacy"
+        assert isinstance(container.source_quote_port, SwitchablePort)
+        assert isinstance(container.source_quote_port._legacy, LegacyQuoteFailover)
+        assert isinstance(container.source_kline_port._legacy, LegacyKlineFailover)
+        assert container.source_snapshot_port._legacy is container.primary
+        assert container.source_sector_flow_port._legacy._port is container.sina
         assert not any(
             isinstance(source, RoutedNewsSource) for source in container.news_sources
         )
@@ -323,16 +328,19 @@ async def test_routed_mode_swaps_in_capability_routers() -> None:
     await container.start()
     try:
         assert container.routed is True
+        assert container.routing_mode == "routed"
         assert container.source_router is not None
-        assert isinstance(container.source_quote_port, RoutedQuotePort)
-        assert isinstance(container.source_kline_port, RoutedKlinePort)
+        assert isinstance(container.source_quote_port._routed, RoutedQuotePort)
+        assert isinstance(container.source_kline_port._routed, RoutedKlinePort)
         # P5.2：routed 模式日历接 RoutedKlinePort，KLINE_INDEX 挂掉自动切备源
         assert container.calendar is not None
         assert container.calendar._kline is container.source_kline_port
-        assert isinstance(container.source_snapshot_port, RoutedSnapshotPort)
-        assert isinstance(container.source_sector_flow_port, RoutedSectorFlowPort)
-        assert isinstance(container.auction_source, RoutedAuctionPort)
-        assert isinstance(container.daily_snapshot_source, RoutedDailySnapshotPort)
+        assert isinstance(container.source_snapshot_port._routed, RoutedSnapshotPort)
+        assert isinstance(
+            container.source_sector_flow_port._routed, RoutedSectorFlowPort
+        )
+        assert isinstance(container.auction_source._routed, RoutedAuctionPort)
+        assert isinstance(container.daily_snapshot_source._routed, RoutedDailySnapshotPort)
         # 资讯是 fanout 能力：每个源各套一层健康代理，而不是合成一个路由器
         assert container.news_sources
         assert all(

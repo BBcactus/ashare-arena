@@ -179,6 +179,23 @@ from app.trading.infrastructure.selfcheck import build_selfcheck_probes
 logger = logging.getLogger(__name__)
 
 
+async def _load_routing_mode(settings) -> str:
+    """读 `config` 表里的 `marketdata.routing_mode`（后台切源落的值）；坏值按 env 默认。"""
+    key = "marketdata.routing_mode"
+    try:
+        async with session_scope() as session:
+            entries = await SqlConfigRepository(session).list_entries("marketdata")
+    except Exception:  # 启动期降级：按 env 默认跑
+        logger.warning("读取路由模式失败，按 env 默认运行", exc_info=True)
+        return getattr(settings, "source_routing_mode", "legacy")
+    for entry in entries:
+        if getattr(entry, "key", None) == key:
+            value = str(getattr(entry, "value", "") or "").strip().lower()
+            if value in {"legacy", "routed"}:
+                return value
+    return getattr(settings, "source_routing_mode", "legacy")
+
+
 async def _load_datasource_switch() -> CollectionSwitch:
     """启动时从 `config` 表灌一次采集开关；数据库未起则全部按默认（开）。
 
@@ -271,6 +288,8 @@ async def lifespan(app: FastAPI):
         logger.warning("出网开关默认行写入失败，按默认值（关闭）运行", exc_info=True)
     marketdata = MarketDataContainer(settings)
     await marketdata.start()
+    # 路由模式：后台切换过的值（config 表）优先，没写过就用 env 默认。
+    marketdata.set_routing_mode(await _load_routing_mode(settings))
     app.state.marketdata = marketdata
     # 后台「数据接口」页的开关与间隔：启动时从 config 表灌一次，改配置后由 PUT 立即生效
     datasource_switch = await _load_datasource_switch()

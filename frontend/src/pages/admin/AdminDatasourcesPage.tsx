@@ -1,3 +1,4 @@
+import { SourceRoutingCard } from "@/pages/admin/source-routing-card";
 import { PageHeader } from "@/components/layout/page-header";
 import { ErrorState } from "@/components/market/data-state";
 import { useMemo, useState, type ReactNode } from "react";
@@ -385,6 +386,7 @@ export function AdminDatasourcesPage() {
   return (
     <div className="space-y-4">
       <PageHeader title="数据接口" />
+      <SourceRoutingCard canWrite={canWrite} />
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1">
           <Button

@@ -45,6 +45,7 @@ import type {
   ToolResult,
   ZtPoolFact,
 } from "@/lib/types";
+import type { QuotesResult } from "@/lib/agent-types";
 
 /** 指数条：6 个 A 股指数（与后端 INDEX_LABELS 一致）。 */
 export const INDEX_ITEMS = [
@@ -530,6 +531,20 @@ export function useSectorPool(kind = "industry", limit = 6) {
 }
 
 /** 板块详情：概况 + 近 N 日占比曲线 + 资金曲线 + 成分股。 */
+/** 成分股批量行情（最多 50 只，交易时段 5s）。详情打开才拉，盘后直接读库里的日线字段。 */
+export function useSectorMemberQuotes(codes: string[]) {
+  const live = useMarketLive();
+  const batch = codes.slice(0, 50);
+  return useQuery({
+    queryKey: ["market", "sector-member-quotes", batch.join(",")],
+    queryFn: () =>
+      apiGet<QuotesResult>("/market/quotes", { codes: batch.join(",") }),
+    enabled: live && batch.length > 0,
+    refetchInterval: 5000,
+    staleTime: 3000,
+  });
+}
+
 export function useSectorProfile(code: string | null, days = 60) {
   const live = useMarketLive();
   return useQuery({

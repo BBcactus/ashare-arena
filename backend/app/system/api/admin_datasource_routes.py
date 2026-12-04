@@ -22,6 +22,7 @@ from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import Conflict, DataUnavailable
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import now_cn, to_beijing_iso
+from app.system.application.config import SetConfig
 from app.system.application.datasources import (
     CollectionSwitch,
     GetDatasourceHealth,
@@ -212,6 +213,82 @@ async def admin_update_source_capability(
         actor_name=_actor_name(admin),
     )
     return api_ok(data)
+
+
+class RoutingModeBody(BaseModel):
+    """切换数据源路由模式：`legacy`（主源+固定兜底链）/ `routed`（健康+优先级自动换源）。"""
+
+    mode: str = Field(pattern="^(legacy|routed)$")
+    reason: str | None = Field(default=None, max_length=MAX_REASON_LENGTH)
+
+
+ROUTING_MODE_KEY = "marketdata.routing_mode"
+
+
+def _routing_capabilities(request: Request) -> list[str]:
+    marketdata = getattr(request.app.state, "marketdata", None)
+    selector = getattr(marketdata, "route_selector", None)
+    if selector is None:
+        return []
+    return sorted(str(cap) for cap in getattr(selector, "enabled_capabilities", ()))
+
+
+@router.get("/routing")
+async def admin_get_routing(_admin: _ReadDep, session: _SessionDep, request: Request):
+    """当前路由模式 + 已开放自动换源的能力 + 是否可用（路由未装配时为 False）。"""
+    marketdata = getattr(request.app.state, "marketdata", None)
+    mode = getattr(marketdata, "routing_mode", None)
+    stored = await SqlConfigRepository(session).get_entry(ROUTING_MODE_KEY, "global")
+    return api_ok(
+        {
+            "mode": mode or "legacy",
+            "stored_mode": (stored.value if stored is not None else None),
+            "router_ready": getattr(marketdata, "source_router", None) is not None,
+            "capabilities": _routing_capabilities(request),
+            "modes": ["legacy", "routed"],
+            "note": (
+                "routed：按「源 × 能力」优先级 + 健康状态自动换源，后台改优先级 5 秒内生效；"
+                "legacy：主源 + marketdata_fallback_sources 固定兜底链。切换即时生效，无需重启。"
+            ),
+        }
+    )
+
+
+@router.put("/routing")
+async def admin_set_routing(
+    body: RoutingModeBody,
+    admin: _WriteDep,
+    session: _SessionDep,
+    request: Request,
+):
+    """切换路由模式：先落 config（重启后仍是管理员选的值），再改进程内开关。"""
+    marketdata = getattr(request.app.state, "marketdata", None)
+    if marketdata is None or getattr(marketdata, "source_router", None) is None:
+        raise DataUnavailable(
+            "路由器未装配，无法切换模式（检查源目录与 SOURCE_ROUTED_CAPABILITIES）",
+            code="datasource.router_unavailable",
+        )
+    repo = SqlConfigRepository(session)
+    current = await repo.get_entry(ROUTING_MODE_KEY, "global")
+    await SetConfig(repo).execute(
+        ROUTING_MODE_KEY,
+        scope="global",
+        value=body.mode,
+        value_type="string",
+        description="数据源路由模式（legacy / routed），后台切换即时生效",
+        old_value=current.value if current is not None else None,
+        reason=body.reason,
+        actor_id=admin.user.id,
+        actor_name=_actor_name(admin),
+    )
+    marketdata.set_routing_mode(body.mode)
+    return api_ok(
+        {
+            "mode": marketdata.routing_mode,
+            "capabilities": _routing_capabilities(request),
+            "as_of": now_cn().isoformat(),
+        }
+    )
 
 
 @router.put("/{endpoint_id}")

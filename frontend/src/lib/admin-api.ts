@@ -1376,6 +1376,104 @@ export function probeAdminDatasource(id: string) {
   );
 }
 
+/* ---------------- 数据源路由（切换源 / 自动转移） ---------------- */
+
+export type AdminRoutingMode = "legacy" | "routed";
+
+export interface AdminRoutingInfo {
+  mode: AdminRoutingMode;
+  stored_mode: AdminRoutingMode | null;
+  router_ready: boolean;
+  capabilities: string[];
+  modes: AdminRoutingMode[];
+  note: string;
+}
+
+export interface AdminSourceCapabilityView {
+  capability: string;
+  enabled: boolean;
+  priority: number;
+  equivalence: string;
+  limitations: string[];
+  min_rows: number | null;
+  allow_empty: boolean;
+}
+
+export interface AdminSourceHealthRow {
+  capability: string;
+  status: string;
+  consecutive_failures: number;
+  consecutive_successes: number;
+  latency_ms_ewma: number | null;
+  last_ok_at: string | null;
+  last_error_at: string | null;
+  last_error_kind: string | null;
+  cooldown_until: string | null;
+  switches_24h: number;
+}
+
+export interface AdminSourceItem {
+  name: string;
+  label: string;
+  enabled: boolean;
+  priority: number;
+  capabilities: AdminSourceCapabilityView[];
+  health: AdminSourceHealthRow[] | null;
+  health_note: string;
+}
+
+export interface AdminSourceRoute {
+  capability: string;
+  sources: string[];
+  enabled_sources: string[];
+}
+
+export interface AdminSourceList {
+  items: AdminSourceItem[];
+  routes: AdminSourceRoute[];
+  as_of: string;
+  health_baseline: string;
+}
+
+export function getAdminRouting() {
+  return adminRequest<AdminRoutingInfo>("GET", "/admin/datasources/routing");
+}
+
+export function setAdminRouting(mode: AdminRoutingMode, reason?: string) {
+  return adminRequest<{ mode: AdminRoutingMode; capabilities: string[]; as_of: string }>(
+    "PUT",
+    "/admin/datasources/routing",
+    { mode, ...(reason ? { reason } : {}) }
+  );
+}
+
+export function listAdminSources() {
+  return adminRequest<AdminSourceList>("GET", "/admin/datasources/sources");
+}
+
+export function updateAdminSource(
+  source: string,
+  input: { enabled?: boolean; notes?: string | null }
+) {
+  return adminRequest<AdminSourceItem>(
+    "PATCH",
+    `/admin/datasources/sources/${encodeURIComponent(source)}`,
+    input
+  );
+}
+
+export function updateAdminSourceCapability(
+  source: string,
+  capability: string,
+  input: { enabled?: boolean; priority?: number }
+) {
+  return adminRequest<AdminSourceCapabilityView>(
+    "PATCH",
+    `/admin/datasources/sources/${encodeURIComponent(source)}/capabilities/${encodeURIComponent(capability)}`,
+    input
+  );
+}
+
 export function runAdminDatasource(id: string) {
   return adminRequest<AdminDatasourceRunResult>(
     "POST",

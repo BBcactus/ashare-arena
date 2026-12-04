@@ -921,6 +921,18 @@ export interface SectorProfileMember {
   code: string;
   name: string;
   board_name?: string | null;
+  /** 最新一根日线收盘（不复权原价）；无日线为 null（不填 0）。 */
+  price?: string | null;
+  /** 涨跌幅，比例（0.0512 = +5.12%）。 */
+  change_pct?: string | null;
+  /** 成交额（元）。 */
+  amount?: string | null;
+  /** 该股最后一根日线的交易日；与事实的 trade_date 不同即 stale。 */
+  trade_date?: string | null;
+  /** 没有日线（B 股/新股/退市太久），价格涨跌幅全空。 */
+  quote_missing?: boolean;
+  /** 这根日线不是板块最新交易日（停牌或采集滞后）。 */
+  stale?: boolean;
   /** 换手率（比例，0.0150 = 1.50%）；当日无日线或无流通股本时为 null。 */
   turnover_pct?: string | null;
 }

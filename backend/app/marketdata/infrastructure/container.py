@@ -124,6 +124,10 @@ from app.marketdata.infrastructure.routed_ports import (
     RoutedSectorFlowPort,
     RoutedSnapshotPort,
 )
+from app.marketdata.infrastructure.routing_switch import (
+    RoutingModeSwitch,
+    SwitchablePort,
+)
 from app.marketdata.infrastructure.sector_flow_local import LocalSectorFlowAdapter
 from app.marketdata.infrastructure.source_catalog_repo import (
     SessionSourceCatalog,
@@ -174,6 +178,11 @@ def _fold_quote(ports: list[Any]) -> Any:
 class MarketDataContainer:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+        # 路由模式可以在后台运行时切换（legacy ⇄ routed），读路径两套实现都装配，
+        # 由 SwitchablePort 逐次择一；启动默认值先取 env，main 起来后再用 config 覆盖。
+        self.routing_switch = RoutingModeSwitch(
+            getattr(settings, "source_routing_mode", "legacy")
+        )
         self._client: httpx.AsyncClient | None = None
         self._ctx: registry.SourceContext | None = None
         self._sources: dict[tuple[str, str | None], Any] = {}
@@ -287,6 +296,15 @@ class MarketDataContainer:
             )
             return None
 
+    @property
+    def routing_mode(self) -> str:
+        """当前生效的路由模式（`legacy` / `routed`）。"""
+        return self.routing_switch.mode
+
+    def set_routing_mode(self, mode: str) -> None:
+        """后台切源：只改读路径的择一开关，进程不重启。"""
+        self.routing_switch.set(mode)
+
     def source_port(self, name: str, capability: DataCapability) -> Any | None:
         """探活任务用的公开端口工厂（与路由器共用同一份适配器记忆化）。"""
         return self._port_for(name, capability)
@@ -311,8 +329,7 @@ class MarketDataContainer:
         # 探活任务在两种模式下都要跑（legacy 只写健康、不参与选路），所以目录端口
         # 与健康存储始终装配；只有路由器是 routed 模式专属。
         self.catalog = SessionSourceCatalog()
-        if not self.routed:
-            return
+        # 路由器在 legacy 下也装配：后台切到 routed 时马上可用（SwitchablePort 择一）。
         enabled: set[DataCapability] = set()
         for value in _source_names(s.source_routed_capabilities):
             try:
@@ -524,13 +541,16 @@ class MarketDataContainer:
         # 老属性名沿用：未配置 ths 资讯源时为 None
         self.news_source = self._news_by_name.get("ths")
 
-        self.auction_source = (
-            RoutedAuctionPort(self.source_router)
-            if self.routed and self.source_router is not None
-            else SourceTaggedPort(
+        self.auction_source = SwitchablePort(
+            "auction",
+            self.routing_switch,
+            SourceTaggedPort(
                 "eastmoney",
                 EastmoneyAuctionAdapter(self._client, timeout=s.http_timeout),
-            )
+            ),
+            RoutedAuctionPort(self.source_router)
+            if self.source_router is not None
+            else None,
         )
 
         # 降级链：源名与主源相同就跳过；不支持该能力的源（例如新浪没有 get_quote）
@@ -553,24 +573,53 @@ class MarketDataContainer:
         # 源端口：只连上游、不读本库。**凡是「同步落库」用例都必须用它**——
         # 把下面三个读优先端口交给 Sync* 会自举：同步时先读本库旧行再写回本库，
         # 库永远学不到新的一天（2026-11-23 指数盘后停在 11-20 的根因）。
-        if self.routed and self.source_router is not None:
-            # 能力级路由：健康 + 优先级选源，主源失败自动漂移、恢复自动切回。
-            self.source_snapshot_port = RoutedSnapshotPort(self.source_router)
-            self.source_quote_port = RoutedQuotePort(self.source_router)
-            self.source_kline_port = RoutedKlinePort(self.source_router)
-            self.source_sector_flow_port = RoutedSectorFlowPort(self.source_router)
-            self.source_minute_port = RoutedMinutePort(self.source_router)
-            self.source_overseas_port = RoutedOverseasPort(self.source_router)
-        else:
-            # legacy 固定顺序降级（P3 provenance 在仓储写入口统一 resolve）。
-            self.source_snapshot_port = self.primary
-            self.source_quote_port = _fold_quote(quote_ports)
-            self.source_kline_port = LegacyKlineFailover(*kline_ports)
-            self.source_sector_flow_port = SourceTaggedPort("sina", self.sina)
-            # 批量分钟/外盘在 legacy 仍是主源直连，与 P5.5 之前逐字节一致；
-            # 记源代理由 `run_sync._batch_port` 统一套（同 seal 的处理）。
-            self.source_minute_port = self.primary
-            self.source_overseas_port = self.primary
+        # legacy 固定顺序降级（P3 provenance 在仓储写入口统一 resolve）。
+        legacy_snapshot_port = self.primary
+        legacy_quote_port = _fold_quote(quote_ports)
+        legacy_kline_port = LegacyKlineFailover(*kline_ports)
+        legacy_sector_flow_port = SourceTaggedPort("sina", self.sina)
+        # 批量分钟/外盘在 legacy 仍是主源直连，与 P5.5 之前逐字节一致；
+        # 记源代理由 `run_sync._batch_port` 统一套（同 seal 的处理）。
+        legacy_minute_port = self.primary
+        legacy_overseas_port = self.primary
+        # routed 一侧：能力级路由，健康 + 优先级选源，主源失败自动漂移、恢复自动切回。
+        routes = self.source_router
+        self.source_snapshot_port = SwitchablePort(
+            "snapshot",
+            self.routing_switch,
+            legacy_snapshot_port,
+            RoutedSnapshotPort(routes) if routes is not None else None,
+        )
+        self.source_quote_port = SwitchablePort(
+            "quote",
+            self.routing_switch,
+            legacy_quote_port,
+            RoutedQuotePort(routes) if routes is not None else None,
+        )
+        self.source_kline_port = SwitchablePort(
+            "kline",
+            self.routing_switch,
+            legacy_kline_port,
+            RoutedKlinePort(routes) if routes is not None else None,
+        )
+        self.source_sector_flow_port = SwitchablePort(
+            "sector_flow",
+            self.routing_switch,
+            legacy_sector_flow_port,
+            RoutedSectorFlowPort(routes) if routes is not None else None,
+        )
+        self.source_minute_port = SwitchablePort(
+            "minute",
+            self.routing_switch,
+            legacy_minute_port,
+            RoutedMinutePort(routes) if routes is not None else None,
+        )
+        self.source_overseas_port = SwitchablePort(
+            "overseas",
+            self.routing_switch,
+            legacy_overseas_port,
+            RoutedOverseasPort(routes) if routes is not None else None,
+        )
 
         # 日历从沪深 300 指数日线倒推交易日：必须接 `source_kline_port` 而不是裸
         # `self.primary`。东财指数日线被封时，routed 模式会切 KLINE_INDEX 的备源、
@@ -708,11 +757,14 @@ class MarketDataContainer:
         # 任何一次刷新都按整张指数目录补齐 → 上游次数只跟时间有关，跟调用方数量无关。
         # routed 走 INDEX_QUOTE 能力路由（东财失败切腾讯）；legacy 保持东财直连，
         # 与 P3.4 之前的行为逐字节一致。缓存只由 IndexQuoteCache 这一层拥有。
-        self.index_quote_port: Any | None
-        if self.routed and self.source_router is not None:
-            self.index_quote_port = RoutedIndexQuotePort(self.source_router)
-        else:
-            self.index_quote_port = self.eastmoney
+        self.index_quote_port: Any | None = SwitchablePort(
+            "index_quote",
+            self.routing_switch,
+            self.eastmoney,
+            RoutedIndexQuotePort(self.source_router)
+            if self.source_router is not None
+            else None,
+        )
         self.index_quotes = (
             IndexQuoteCache(
                 self.index_quote_port.fetch_index_quotes,
@@ -757,22 +809,35 @@ class MarketDataContainer:
         # 个股日线回补：只补缺不覆盖，bootstrap / 每日定时 / 数据健康修复共用。
         # 当日截面走东财批量 clist（60 个请求 vs 逐只 5900 个），所以只在主源是
         # 东财时启用——混源会把东财价写进别家口径的 kline_daily。
-        self.daily_kline_port = (
-            RoutedKlinePort(self.source_router)
-            if self.routed and self.source_router is not None
-            else (
-                SourceTaggedPort(primary_name, self.primary)
-                if registry.supports(self.primary, "get_daily_kline")
-                else None
-            )
+        legacy_daily_kline_port = (
+            SourceTaggedPort(primary_name, self.primary)
+            if registry.supports(self.primary, "get_daily_kline")
+            else None
         )
-        if self.routed and self.source_router is not None:
-            self.daily_snapshot_source = RoutedDailySnapshotPort(self.source_router)
-        elif s.marketdata_source.strip() == "eastmoney":
-            self.daily_snapshot_source = SourceTaggedPort(
+        self.daily_kline_port = SwitchablePort(
+            "daily_kline",
+            self.routing_switch,
+            legacy_daily_kline_port,
+            RoutedKlinePort(self.source_router)
+            if self.source_router is not None
+            else None,
+        )
+        legacy_daily_snapshot_source = (
+            SourceTaggedPort(
                 "eastmoney",
                 EastmoneyDailySnapshotAdapter(self._client, timeout=s.http_timeout),
             )
+            if s.marketdata_source.strip() == "eastmoney"
+            else None
+        )
+        self.daily_snapshot_source = SwitchablePort(
+            "daily_snapshot",
+            self.routing_switch,
+            legacy_daily_snapshot_source,
+            RoutedDailySnapshotPort(self.source_router)
+            if self.source_router is not None
+            else None,
+        )
         self.collect_daily_kline = CollectDailyKline(
             self.daily_kline_port,
             market_repo_scope,
