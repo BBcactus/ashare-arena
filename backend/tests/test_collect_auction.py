@@ -287,6 +287,23 @@ def test_auction_dedupes_codes_and_drops_invalid_price():
     assert "auction:invalid_rows:1" in result.gaps
 
 
+def test_auction_all_invalid_rows_evidence_keeps_real_fetched_count():
+    """全非法时 `skipped` 结果的 `fetched` 是真实抓回条数，不是 0。
+
+    `invalid_rows` 属可重试态；调度器/审计需要区分「上游没给行」（fetched=0）
+    与「给了 2 行但全脏」（fetched=2），否则抓回脏行的现场信息丢失。
+    """
+    source = FakeSource([_tick("600000", price="0"), _tick("000001", price="-1")])
+    repo = FakeRepo()
+    use_case = CollectAuction(source, repo, calendar=FakeCalendar(True))
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.skipped == "invalid_rows"
+    assert result.fetched == 2
+    assert result.gaps == ("auction:invalid_rows:2",)
+
+
 def test_auction_all_invalid_rows_reports_gap_instead_of_silent_zero():
     """全批价格非法：返回 `invalid_rows` + gap，不再静默 `written=0`。"""
     source = FakeSource([_tick("600000", price="0"), _tick("000001", price="-1")])
@@ -302,6 +319,20 @@ def test_auction_all_invalid_rows_reports_gap_instead_of_silent_zero():
     assert repo.rows == []
 
 
+def test_auction_dirty_row_does_not_shadow_later_valid_row_of_same_code():
+    """同一 code 先脏行后合法行：合法行必须落库（去重只能发生在校验之后）。"""
+    source = FakeSource([_tick("600000", price="0"), _tick("600000", price="11.50")])
+    repo = FakeRepo()
+    use_case = CollectAuction(source, repo, calendar=FakeCalendar(True))
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.written == 1
+    assert [row.code for row in repo.rows] == ["600000"]
+    assert repo.rows[0].auction_price == Decimal("11.50")
+    assert "auction:invalid_rows:1" in result.gaps
+
+
 def test_auction_partial_invalid_rows_writes_valid_rows_and_reports_gap():
     """部分行非法：合法行照常落库，非法行计入 gap（不静默丢弃）。"""
     source = FakeSource([_tick("600000"), _tick("000001", price="0")])
@@ -314,6 +345,36 @@ def test_auction_partial_invalid_rows_writes_valid_rows_and_reports_gap():
     assert result.written == 1
     assert [row.code for row in repo.rows] == ["600000"]
     assert "auction:invalid_rows:1" in result.gaps
+
+
+def test_auction_dedupe_uses_normalized_code():
+    """用例层与仓储层按归一 code 去重：混合格式只留一条，不同股票不误并。"""
+    source = FakeSource(
+        [_tick("600000"), _tick("sh600000", price="11.50"), _tick("000001")]
+    )
+    repo = FakeRepo()
+    use_case = CollectAuction(source, repo, calendar=FakeCalendar(True))
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.written == 2
+    assert [row.code for row in repo.rows] == ["600000", "000001"]
+    assert repo.rows[0].auction_price == Decimal("11.00")  # 保留第一条
+
+
+def test_apply_listing_limits_skips_invalid_code_directly():
+    """直接单测 helper：入口校验拦不住时，非法 code 仍只跳过该行、不让整批失败。
+
+    适配器路径当前已过滤脏 code（经 `execute` 的用例测试走不到这个分支），
+    所以这里不经适配器，直接给 `_apply_listing_limits` 喂混合输入。
+    """
+    rows = [_tick("600000"), _tick("XX"), _tick("000001")]
+    use_case = CollectAuction(None, FakeRepo(), calendar=FakeCalendar(True), listing=FakeListing())
+
+    kept, skipped = asyncio.run(use_case._apply_listing_limits(rows, TRADE_DATE))
+
+    assert [row.code for row in kept] == ["600000", "000001"]
+    assert skipped == 1
 
 
 def test_auction_invalid_code_in_listing_limits_does_not_abort_batch():

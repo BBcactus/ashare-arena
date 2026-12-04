@@ -284,8 +284,12 @@ class SqlSyncRepository:
         nested = get_nested() if callable(get_nested) else None
         return self._session.get_transaction(), nested
 
-    def _assert_transaction_unchanged(self, token: tuple[object | None, object | None]) -> None:
+    def _assert_transaction_unchanged(
+        self, token: tuple[object | None, object | None], *, label: str = "sector_member"
+    ) -> None:
         """共享 session 仍必须是 `token` 描述的那**一组**事务（根 + savepoint）。
+
+        `label` 只影响错误前缀（sector_member / lhb / lhb_derived…），断言逻辑一致。
 
         不能用 `in_transaction()` 判断「有没有被回滚」：`execute` 会 autobegin，
         rollback 之后的下一条 SQL 又会开一个新事务，`in_transaction()` 恒为 True。
@@ -300,9 +304,7 @@ class SqlSyncRepository:
         """
         current = self._transaction_token()
         if current[0] is not token[0] or current[1] is not token[1]:
-            raise RuntimeError(
-                "sector_member: 写入期间外层事务被回滚，本次成分替换放弃"
-            )
+            raise RuntimeError(f"{label}: 写入期间外层事务被回滚，本次写入放弃")
 
     async def upsert_pools(
         self,
@@ -1081,6 +1083,7 @@ class SqlSyncRepository:
         # 先删后插覆盖本批明细实际涉及的交易日；正常调用只有目标日，混合输入时
         # 每个日期整块替换，避免重跑与库内旧行撞主键。
         target_dates = {trade_date} | {detail.trade_date for detail in details}
+        entry_transaction = self._transaction_token()
         await self._session.execute(
             delete(LhbRecord).where(LhbRecord.trade_date.in_(target_dates))
         )
@@ -1135,7 +1138,17 @@ class SqlSyncRepository:
                             "ingested_at": ingested_at,
                         }
                     )
-        await self._session.execute(insert(LhbRecord).values(records))
+        # 分块写与 `replace_sector_members` 同款事务身份断言：共享 session 与调用方同源，
+        # 兄弟协程在 chunk 之间回滚时会把事务换掉；若不在写下一块前发现并抛错，就会往新
+        # 事务里插半批（records 写了一半、seats 写进另一事务），破坏先删后插的原子性。
+        transaction = self._transaction_token()
+        if entry_transaction[0] is not None:
+            self._assert_transaction_unchanged(entry_transaction, label="lhb")
+        self._assert_transaction_unchanged(transaction, label="lhb")
+        for chunk in _chunks(records):
+            self._assert_transaction_unchanged(transaction, label="lhb")
+            await self._session.execute(insert(LhbRecord).values(chunk))
+            self._assert_transaction_unchanged(transaction, label="lhb")
         if seats:
             # 座位主键 (trade_date, trade_id, side, rank)；上游同一席位重复返回时
             # （或 detail 重复的兜底）同样不能出现在同一条多行 INSERT 里。
@@ -1149,7 +1162,10 @@ class SqlSyncRepository:
                 ),
                 label=f"lhb_seat:{trade_date}",
             )
-            await self._session.execute(insert(LhbSeatRow).values(unique_seats))
+            for chunk in _chunks(unique_seats):
+                self._assert_transaction_unchanged(transaction, label="lhb")
+                await self._session.execute(insert(LhbSeatRow).values(chunk))
+                self._assert_transaction_unchanged(transaction, label="lhb")
             return len(records), len(unique_seats)
         return len(records), 0
 
@@ -1992,6 +2008,7 @@ class SqlSyncRepository:
         orgs,
         ingested_at: datetime,
     ) -> tuple[int, int]:
+        entry_transaction = self._transaction_token()
         await self._session.execute(
             delete(LhbStockStat).where(LhbStockStat.trade_date == trade_date)
         )
@@ -1999,6 +2016,11 @@ class SqlSyncRepository:
         await self._session.execute(
             delete(LhbMarketStat).where(LhbMarketStat.trade_date == trade_date)
         )
+        # 分块写与 `replace_sector_members` 同款事务身份断言（见 `replace_lhb` 注释）。
+        transaction = self._transaction_token()
+        if entry_transaction[0] is not None:
+            self._assert_transaction_unchanged(entry_transaction, label="lhb_derived")
+        self._assert_transaction_unchanged(transaction, label="lhb_derived")
         # 先删后插同样不能带重复主键：stock 按 (trade_date, code)，org 按
         # (trade_date, code, explanation)，trade_date 本轮恒定。
         stock_stats = _dedupe_by(
@@ -2047,11 +2069,16 @@ class SqlSyncRepository:
         ]
         if stock_rows:
             for chunk in _chunks(stock_rows):
+                self._assert_transaction_unchanged(transaction, label="lhb_derived")
                 await self._session.execute(insert(LhbStockStat).values(chunk))
+                self._assert_transaction_unchanged(transaction, label="lhb_derived")
         if org_rows:
             for chunk in _chunks(org_rows):
+                self._assert_transaction_unchanged(transaction, label="lhb_derived")
                 await self._session.execute(insert(LhbOrg).values(chunk))
+                self._assert_transaction_unchanged(transaction, label="lhb_derived")
         if market_stat is not None:
+            self._assert_transaction_unchanged(transaction, label="lhb_derived")
             await self._session.execute(
                 insert(LhbMarketStat).values(
                     trade_date=trade_date,
@@ -2067,6 +2094,7 @@ class SqlSyncRepository:
                     ingested_at=ingested_at,
                 )
             )
+            self._assert_transaction_unchanged(transaction, label="lhb_derived")
         return len(stock_rows), len(org_rows)
 
     async def upsert_seat_stats(self, rows, *, ingested_at: datetime) -> int:

@@ -39,6 +39,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:45 | `sector-flow-recon` 本地板块资金 vs 上游影子对拍（只读三张表 + 写摘要） | `sector_flow_recon` |
 | 16:00（**每周一次，本周未成功时补跑**） | `members` 板块成分股 | `sector_member` |
 | 17:00–20:00（每 5 分钟） | `lhb` 龙虎榜 + 席位 + 派生统计（当天落库即停） | `lhb_record` / `lhb_seat` / `lhb_org` / `lhb_*_stat` |
+| 龙虎榜混合日期输入（2026-12-04 P7 / 复审收尾） | 明细的 `trade_date` 决定派生归属：`derive_lhb_by_day` 按日分组保证目标日统计不吸收其它日净额/席位；raw 明细层 `replace_lhb` 的 DELETE 覆盖本批全部交易日，但**派生表 `replace_lhb_derived` 只重写本批完整覆盖的目标日**，非目标日跳过并记 warning（不整日删其既有派生行）；records/seats 去重后分块 INSERT，分块写带事务身份断言 | 目标日统计不被其它日拉高、非目标日既有派生行不被静默删除、多日批次不因单条语句参数过多失败 |
 | 16:15 | `pool-flow` 池内资金流（读同日已落库的池子/成分/资金流聚合，不打上游） | `pool_flow` |
 | 16:20（**含非交易日**） | `overseas` 外盘指数日线（10 条，按 `(secid, us_date)` 幂等） | `overseas_kline` |
 | 04:20 | `gap-purge` 清理已解决且超过保留期的采集缺口（`MARKETDATA_GAP_RETENTION_DAYS`，默认 30；只删 `resolved_at IS NOT NULL` 且超期行，未解决缺口永不自动删） | `market_data_gap` |
@@ -247,7 +248,8 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 - 落 `auction_daily` 表；`GET /api/v1/market/auction-board` 读它。全市场 ~5400 只，单次滚页约 15–25 秒，单页失败 `continue` 不整轮失败。
 - **失败可见性**（2026-12-02）：窗口内单次失败（`fetch_failed` / `empty`）仍按 20 秒重试、不打 ok 也不报缺口；**窗口关后（≥09:31）当天 `auction_daily` 仍无行**时才算末次失败：`skipped="window_missed"`、结果带 `failure` 文案，调度器据此把该 `task_run` 记 `error` 并不再重试；同时向 `market_data_gap` 写一行（`data_point="auction"`、`error_type=all_sources_failed`、`source=''`、`detail.reason="auction_window_missed"`），`SqlGapRecorder` 首次插入时发 `system.data_gap`（每天最多一条，agent 可订阅）。源未配置（`auction_source=None`）同样按确定性失败处理，`detail.reason="source_unavailable"`。
-- **脏行可见性**（2026-12-04）：本轮抓回的行全部价格 ≤0 或代码非法时，返回 `skipped="invalid_rows"` 并在 `gaps` 里带 `auction:invalid_rows:<n>`（部分非法时合法行照常落库，gap 仍记被跳过的条数），不再静默 `written=0`；该跳过原因属可重试态，窗口内 20 秒后再试一轮。`_apply_listing_limits` 对非法代码逐行跳过 + warning，不再让整批抛 `InvalidArgument`。
+- **脏行可见性**（2026-12-04）：本轮抓回的行全部价格 ≤0 或代码非法时，返回 `skipped="invalid_rows"` 并在 `gaps` 里带 `auction:invalid_rows:<n>`（部分非法时合法行照常落库，gap 仍记被跳过的条数），不再静默 `written=0`；该跳过原因属可重试态，窗口内 20 秒后再试一轮。`_apply_listing_limits` 对非法代码逐行跳过 + warning，不再让整批抛 `InvalidArgument`。全批无有效行时 `fetched` 仍记真实抓回条数（区分「上游没给行」与「给了但全脏」）。
+- **去重顺序与 code 口径**（2026-12-04 P7）：先按 `normalize_code` 归一 + 校验价格/代码合法，再按归一 code 去重——同一 code 先脏行后合法行时合法行照样落库；用例层与仓储层 `upsert_auction` 用同一个归一 code 键，混合格式（`600000` / `sh600000`）只保留第一条，不同股票不会被误并。
 - **为什么不能回填**：09:30 之后 `push2` 返回的是连续竞价价，`auction_price` 语义已变，所以只能记缺口、不补抓；缺口行保持未解决（管理端与日终守卫只看当日，不影响历史）。
 
 ## 一、常驻进程清单

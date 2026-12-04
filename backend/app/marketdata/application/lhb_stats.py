@@ -222,7 +222,30 @@ def org_stats(details: list[LhbDetail]) -> list[LhbOrgRow]:
 def derive_lhb(
     details: list[LhbDetail], trade_date: date
 ) -> tuple[list[LhbStockStatRow], LhbMarketStatRow | None, list[LhbOrgRow]]:
+    """向后兼容的入口：整批按目标日派生（调用方保证明细只有目标日）。
+
+    混合交易日请用 `derive_lhb_by_day`：每行必须落在自己的交易日，不能把
+    另一天的净额/席位折进目标日。
+    """
     return stock_stats(details), market_stat(details, trade_date), org_stats(details)
+
+
+def derive_lhb_by_day(
+    details: list[LhbDetail], trade_date: date
+) -> dict[date, tuple[list[LhbStockStatRow], LhbMarketStatRow | None, list[LhbOrgRow]]]:
+    """按明细各自的 `trade_date` 分组派生；目标日即使没有明细也保留空组。
+
+    返回 `(个股统计, 市场统计, 营业部统计)` 三元组按日期索引。目标日无明细时
+    保留空组，让调用方仍按目标日 DELETE 旧派生行——否则混入纯其它日的输入时，
+    目标日旧统计会被留在库里。
+    """
+    groups: dict[date, list[LhbDetail]] = {trade_date: []}
+    for detail in details:
+        groups.setdefault(detail.trade_date, []).append(detail)
+    return {
+        day: derive_lhb(day_details, day)
+        for day, day_details in sorted(groups.items())
+    }
 
 
 # -- 席位画像 -------------------------------------------------------------

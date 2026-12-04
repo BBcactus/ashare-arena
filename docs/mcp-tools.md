@@ -473,6 +473,19 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
             "notes": ["参数 type→kind 已按别名解析"] } }
 ```
 
+### 9.5 采集结果（运维：`SyncLhb` 等，非 MCP 工具）
+
+> `Sync*` 采集用例由调度器与 `scripts.sync_marketdata` CLI 触发，**不在 MCP 工具清单里**，
+> 其 `ToolResult.fact` 只作为 JSON 落 `task_run` 审计（`run_sync` 与调度器只判 `fact` 是否非空，
+> 不按字段名读）。这里记口径是为复审与后续读审计的人。**2026-12-04 P7 复审起，`SyncLhb` fact 各字段只统计目标日**：
+
+- `records` / `seats`：本批写入的龙虎榜明细行数 / 席位行数（raw `lhb_record` / `lhb_seat`，先删后插覆盖本批全部交易日）。
+- `stats`：目标日**个股统计行数**（`lhb_stock_stat`，= 写入前的个股统计条数）。
+- `orgs`：目标日**营业部/席位统计行数**（`lhb_org`）。
+- `market`：**当日全市场统计（`lhb_market_stat`）是否落库的 0/1 标记**（`1` 有 / `0` 无，等价于当日是否有主记录）。
+  **口径变更**：P7 之前 `market` 是「营业部/席位行数」（与 `orgs` 同为计数，取自 `replace_lhb_derived` 返回值第二项），
+  现改为 0/1 标记——无调用方读该字段，属对外审计口径的显式披露，由 `tests/test_lhb_sync_window.py::test_sync_lhb_fact_*` 锁住。
+
 ## 十、防跑偏铁律
 
 1. **交易工具对齐真实券商柜台接口**，命名和语义照柜台来，不要自造。

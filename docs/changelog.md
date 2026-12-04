@@ -11,6 +11,85 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：P7 复审收尾（market 字段口径披露 / 派生按日整删收窄 / LHB 分块事务断言）（2026-12-04 报）
+
+- **为什么**：P7 优化片复审发现 2 个 P2 + 3 条廉价 P3——都是「写了但没披露 / 静默扩大
+  删除面 / 加固不一致」，不是新功能缺陷。
+- **P2-1：`SyncLhb` fact 的 `market` 字段口径变更（已披露，未静默）**。
+  含义由**旧口径「营业部/席位行数」（与 `orgs` 同为计数，实为 `replace_lhb_derived`
+  返回值第二项 `len(org_rows)`）改为 0/1 标记**：`1 if market_stat is not None else 0`，
+  即「当日全市场统计（`lhb_market_stat`）这一行是否落库」。同批 `stats`/`orgs` 仍是计数
+  （个股统计行数 / 营业部统计行数），均只统计目标日。**调用方核查**：全仓无一处按字段名读
+  该 `market`（`SyncLhb` 非 MCP 工具，只由调度器与 CLI 触发；`run_sync` 与调度器
+  `_lhb` 只判 `fact` 是否非空、整份 fact 作为 JSON 落 task_run 审计，从不读 `fact["market"]`；
+  前端 / admin / agent prompt 也不读）——因此**无下游依赖旧含义**，按决策规则保留新口径，
+  并加断言测试锁住字段含义（`test_sync_lhb_fact_*`，改回「行数」即红）。
+- **P2-2：`derive_lhb_by_day` 非目标日派生表被整日重删**。原实现在混合交易日批次下，
+  对 `derive_lhb_by_day` 的**每个**交易日各调一次 `replace_lhb_derived`，把非目标日的
+  `lhb_stock_stat` / `lhb_market_stat` / `lhb_org` 整日 DELETE 再写，删除面比基线更大
+  （`replace_lhb_derived` 按 `trade_date` 整日删）。改为**只重写本批完整覆盖的目标日**
+  （`get_lhb_detail(target)` 按日取数，目标日之外都是上游混入的零散记录），其余日跳过并
+  记 warning。单日正常路径与基线逐字段等价（`replace_lhb_derived` 内部未变，仍整日替换目标日）。
+  注入测试：`test_mixed_trade_dates_rewrites_only_target_day_derived` 断言
+  `replace_lhb_derived` 只对目标日调用（非目标日既有派生行不被删）。口径写进
+  `docs/roadmap.md` 三·六与 `docs/collection-schedule.md`。
+- **P3-1：`SyncLhb` fact 的 `market`/`stats`/`orgs` 计数语义**写进
+  `docs/mcp-tools.md`（采集结果口径段）与代码注释，与 P2-1 结论一致。
+- **P3-2：LHB 分块写补事务身份断言**。`replace_lhb`（records/seats 分块）与
+  `replace_lhb_derived`（stock/org/market 分块）补上与 `replace_sector_members`
+  同款的 `_assert_transaction_unchanged`（根事务 + savepoint 双身份比较）：兄弟协程在
+  chunk 之间回滚共享 session 时，下一块写之前抛错、不再往新事务插半批。断言消息前缀改为
+  按 `label` 参数化（sector_member / lhb / lhb_derived），关键子串「外层事务被回滚」不变。
+  测试：`test_replace_lhb_stops_writing_next_chunk_after_transaction_swapped`、
+  `test_replace_lhb_derived_stops_writing_after_transaction_swapped`（假 session 换事务身份，
+  不依赖数据库）。
+- **P3-3：分块边界断言加固**。`test_replace_lhb_chunks_large_record_and_seat_batches`
+  原来只断言座位总行数，补断言分块数量、每块上限、最后一块余数（seats 11550 行 →
+  116 块 = 115×100 + 50），确保 >1000 行确实拆块而非单语句全量。
+- **有意不改（写进 roadmap 已知 P3）**：P3「竞价归一键隐含跨市场唯一前提」「测试直调
+  私有方法」两条不改。`replace_lhb` 原始明细的混合日期整日删仍是产品口径（roadmap 三·六
+  第 1 项已点名，与本片派生表收窄不同：raw record 层未动）。
+- **验证**：见本轮报告 `/tmp/p7-fix2.md`；全量 `ARENA_TEST_ALLOW_EMPTY_DB=1 pytest tests -q`
+  失败名单相对 `/tmp/p7-after-migrate.txt`（21 failed / 5244 passed，已在 `20261271`、
+  无 `last_quote_code` 失败）逐条只减不增。`ruff check app tests`、`scripts/check_docs.py`、
+  `check_changelog_monotonic`、`git diff --check` 全过。未改前端、未加迁移。
+
+### ✅ 已落地：P7 优化片（竞价去重顺序 / 混合日期派生 / 多行写入分块）（2026-12-04 报）
+
+- **为什么**：PR #271 后复审又指出几处「写了但语义没跟上」的 P3：竞价 `seen`
+  在价格校验前标记会让同 code 的脏行挡掉后面的合法行、全非法时 `fetched=0`
+  与事实不符、用例层按原始 code 而仓储层按归一 code 去重、LHB 混合日期派生
+  全部折到目标日、大批量明细/座位单行 INSERT 有参数上限风险。
+- **竞价（`collect_auction.py`）**：改为先归一/校验合法、再按归一 code 去重
+  （同一 code 先 `price=0` 后合法行现在会写合法行；`600000` 与 `sh600000`
+  只留第一条，不同股票不误并）；全批无有效行时仍返回 `ran=False`，但
+  `fetched` 记真实抓回条数（`invalid_rows` / `empty` 均适用），不再伪报 0。
+  `_apply_listing_limits` 的非法 code 分支经适配器路径不可达，选**直接单测
+  覆盖 helper**（不经适配器）而保留防御分支：该分支行为已与文档一致，改动
+  只会是行为等价的代码搬动，无会红的故障注入点。
+- **LHB 混合日期（`sync.py` / `lhb_stats.py` / `sync_repository.py`）**：
+  新增 `derive_lhb_by_day` 按明细自己的 `trade_date` 分组（`lhb_count` /
+  `net_amt` / 机构金额 / `lhb_org` 不再串日），目标日无明细时仍保留空组以
+  清理旧派生行；结果 fact 只报目标日的统计。`replace_lhb` 的 DELETE 覆盖本批全部
+  `trade_date`（原实现已如此，本片补断言验证，未改行为），records/seats
+  去重后按 `_chunks` 分块 INSERT，与 sector/margin 一致。
+  （复审收尾对派生写入范围与 fact 口径的修正见上方「P7 复审收尾」段。）
+- **未改语义（高成本口径）**：`replace_*` 按日整删在批次不覆盖整日时会删
+  同日既有行。真实场景是 `sync_daily_tables` 的池内资金流派生自**当前**
+  板块成分快照，重跑本就应替换旧口径；按本批 code 精确删反而会留陈旧行。
+  这属于产品口径（哪些派生表按快照失效），本片不擅自改，已写入
+  `docs/roadmap.md` 三·六节。
+- **验证**：合并上游 `c77e7458`（含 `d0c44e83`）后重跑基线对比——不含本片
+  `ARENA_TEST_ALLOW_EMPTY_DB=1 pytest tests -q` 为 45 failed / 5214 passed，含本片为
+  45 failed / 5220 passed，失败名单逐条相同、只减不增（+6 即本片新增 6 条用例全绿）。
+  这 45 条里 25 条是共享库停在 `20261270`、未应用上游新迁移 `20261271_oms_trigger_quote_id`
+  导致 `oms_order_trigger.last_quote_code` 等缺列（`UndefinedColumnError`），另 20 条为
+  既有环境依赖失败。本片新增 6 条用例，其中 5 条在旧实现上实测红（竞价脏行遮挡、
+  fetched 伪 0、混合 code 去重、LHB 混合日期派生、LHB 分块写入），
+  `_apply_listing_limits` 那条覆盖既有行为、改动两侧都绿。`ruff check app tests`、
+  `scripts/check_docs.py`、`scripts/check_holidays.py`、`alembic heads`、
+  `git diff --check` 全过（详见 `/tmp/p7-followup.md`）。本片未改前端、未加迁移。
+
 ### ✅ 已落地：串号事故收尾（行情身份可复盘 + 日终腰斩告警 + 飞书 UUID 文本比较）（2026-12-04 报）
 
 - **为什么**：2026-12-04 09:26 那笔错价的「为什么不拦」已由上一片三道闸解决；这一片补的是

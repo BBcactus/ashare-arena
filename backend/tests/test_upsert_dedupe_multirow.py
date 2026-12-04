@@ -14,6 +14,7 @@ import asyncio
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
+import pytest
 from sqlalchemy.dialects import postgresql
 
 from app.marketdata.domain.models import (
@@ -63,7 +64,7 @@ class _RecordingSession:
 
     def __init__(self) -> None:
         self.inserts: list[tuple[str, list[dict]]] = []
-        self.deletes: list[str] = []
+        self.deletes: list[tuple[str, object]] = []
         self._transaction: object | None = None
 
     def get_transaction(self):
@@ -79,7 +80,10 @@ class _RecordingSession:
         if self._transaction is None:
             self._transaction = object()
         if stmt.is_delete:
-            self.deletes.append(stmt.table.name)
+            params = stmt.compile(dialect=postgresql.dialect()).params
+            self.deletes.append(
+                (stmt.table.name, params.get("trade_date_1") or params.get("trade_date"))
+            )
             return _Result()
         rows = _rows_from_params(stmt.compile(dialect=postgresql.dialect()).params)
         self.inserts.append((stmt.table.name, rows))
@@ -87,6 +91,29 @@ class _RecordingSession:
 
     def rows_for(self, table: str) -> list[dict]:
         return [row for name, rows in self.inserts if name == table for row in rows]
+
+
+class _SwappingTransactionSession(_RecordingSession):
+    """在第 N 条目标表 INSERT 之后把事务身份换掉，模拟兄弟协程回滚 + autobegin 新事务。
+
+    用来验证 LHB 分块写的事务身份断言：事务被换掉后，下一块在写之前就该抛错，
+    不再往新事务里插半批（`test_sector_members_db.py` 用真 session 测同一件事，
+    这里用假 session 覆盖 `get_transaction()` 身份比较，不依赖数据库）。
+    """
+
+    def __init__(self, table: str, swap_after: int) -> None:
+        super().__init__()
+        self.swap_table = table
+        self.swap_after = swap_after
+        self.hits = 0
+
+    async def execute(self, stmt):
+        result = await super().execute(stmt)
+        if not stmt.is_delete and stmt.table.name == self.swap_table:
+            self.hits += 1
+            if self.hits == self.swap_after:
+                self._transaction = object()  # 事务身份被换掉
+        return result
 
 
 def _chunks_of(monkeypatch, size: int) -> None:
@@ -210,13 +237,97 @@ def test_replace_lhb_dedupes_duplicate_trade_id() -> None:
     assert [row["trade_id"] for row in session.rows_for("lhb_seat")] == ["T1", "T2"]
 
 
+def test_replace_lhb_chunks_large_record_and_seat_batches(monkeypatch) -> None:
+    """>1000 行明细与座位必须分块写：与 sector/margin 一致，避免单条语句参数超限。
+
+    本用例把 `_chunks` 打到 100（生产默认 `_CHUNK=1000`），既快又能把「分块数量 /
+    每块上限 / 最后一块余数」钉死——records 和 seats 都不能退化成单条全量语句。
+    """
+    _chunks_of(monkeypatch, 100)
+    session = _RecordingSession()
+    repo = SqlSyncRepository(session)  # type: ignore[arg-type]
+    seat = LhbSeat(name="某营业部", side="buy", buy=Decimal(1), sell=Decimal(0), net=Decimal(1))
+    details = [
+        _lhb(f"T{i}", seats_buy=[seat] * 11, code=f"{i % 10:06d}")
+        for i in range(1050)
+    ]
+
+    records, seats = asyncio.run(repo.replace_lhb(DAY, details, ingested_at=NOW))
+
+    chunk_size = 100
+    assert records == 1050
+    assert seats == 11 * 1050
+    record_inserts = [rows for table, rows in session.inserts if table == "lhb_record"]
+    seat_inserts = [rows for table, rows in session.inserts if table == "lhb_seat"]
+    # records：1050 行 → 10 满块 + 1 余 50。
+    assert len(record_inserts) == 11
+    assert [len(chunk) for chunk in record_inserts] == [chunk_size] * 10 + [50]
+    # seats：11550 行必须拆块（不只是「总数对」），否则分块边界没被验证。
+    assert sum(len(chunk) for chunk in seat_inserts) == 11 * 1050
+    assert len(seat_inserts) == 116  # 11550 // 100 = 115 余 50
+    assert [len(chunk) for chunk in seat_inserts] == [chunk_size] * 115 + [50]
+    assert all(len(chunk) <= chunk_size for chunk in seat_inserts)
+
+
+def test_replace_lhb_stops_writing_next_chunk_after_transaction_swapped(monkeypatch) -> None:
+    """LHB records 分块写：事务在 chunk 之间被换掉时，下一块写之前就抛错（P3-2）。
+
+    与 `replace_sector_members` 同款事务身份断言。注入点：第 1 块 lhb_record 写完后
+    把 session 的事务换成另一个对象（等价兄弟协程 rollback + autobegin）。若没有断言，
+    第 2 块会继续写进新事务留下「半批已落新事务」的脏状态；有断言则止损，且座位阶段根本不开始。
+    """
+    _chunks_of(monkeypatch, 2)
+    session = _SwappingTransactionSession("lhb_record", swap_after=1)
+    repo = SqlSyncRepository(session)  # type: ignore[arg-type]
+    seat = LhbSeat(name="某营业部", side="buy", buy=Decimal(1), sell=Decimal(0), net=Decimal(1))
+    details = [_lhb(f"T{i}", seats_buy=[seat] * 3) for i in range(5)]  # 5 行 → 3 块
+
+    with pytest.raises(RuntimeError, match="外层事务被回滚"):
+        asyncio.run(repo.replace_lhb(DAY, details, ingested_at=NOW))
+
+    record_inserts = [rows for table, rows in session.inserts if table == "lhb_record"]
+    seat_inserts = [rows for table, rows in session.inserts if table == "lhb_seat"]
+    assert len(record_inserts) == 1  # 第 2、3 块都没写
+    assert sum(len(chunk) for chunk in record_inserts) == 2
+    assert seat_inserts == []  # 座位阶段未触及
+
+
+def test_replace_lhb_derived_stops_writing_after_transaction_swapped(monkeypatch) -> None:
+    """派生表 stock/org 分块写同样受事务身份断言保护（P3-2，与 records 一致）。"""
+    _chunks_of(monkeypatch, 2)
+    session = _SwappingTransactionSession("lhb_stock_stat", swap_after=1)
+    repo = SqlSyncRepository(session)  # type: ignore[arg-type]
+    stock_stats = [
+        LhbStockStatRow(code=f"{i:06d}", primary_trade_id=f"T{i}") for i in range(5)
+    ]
+    orgs = [LhbOrgRow(code="600000", explanation="原因A")]
+
+    with pytest.raises(RuntimeError, match="外层事务被回滚"):
+        asyncio.run(
+            repo.replace_lhb_derived(
+                DAY,
+                stock_stats=stock_stats,
+                market_stat=None,
+                orgs=orgs,
+                ingested_at=NOW,
+            )
+        )
+
+    stock_inserts = [rows for table, rows in session.inserts if table == "lhb_stock_stat"]
+    org_inserts = [rows for table, rows in session.inserts if table == "lhb_org"]
+    assert len(stock_inserts) == 1  # 第 2、3 块没写
+    assert sum(len(chunk) for chunk in stock_inserts) == 2
+    assert org_inserts == []  # org 阶段未触及
+
+
 def test_replace_lhb_keeps_same_trade_id_on_different_trade_dates() -> None:
     """去重键必须与用例层一致，是 `(trade_date, trade_id)` 而不是 `trade_id`。
 
     上游混源/重试可能带出同一 TRADE_ID 的两条不同交易日记录；用例层
     `dedupe_lhb_details` 会都保留（derive 据此计数），仓储层若只按 trade_id 去重
     就会少写一行，导致 `lhb_market_stat.record_count` 与库内行数对不上。
-    座位同理，键是 `(trade_date, trade_id, side, rank)`。
+    座位同理，键是 `(trade_date, trade_id, side, rank)`。DELETE 也必须覆盖本批
+    全部 `trade_date`（不只是目标日），否则重跑混合批次时另一天的旧行会撞主键。
     """
     session = _RecordingSession()
     repo = SqlSyncRepository(session)  # type: ignore[arg-type]
@@ -249,6 +360,10 @@ def test_replace_lhb_keeps_same_trade_id_on_different_trade_dates() -> None:
         (DAY, "T1", "buy", 1),
         (DAY2, "T1", "buy", 1),
     ]
+    expected_dates = {DAY, DAY2}
+    for table in ("lhb_record", "lhb_seat"):
+        deletes = [set(param) for name, param in session.deletes if name == table]
+        assert expected_dates in deletes
 
 
 # ---------------------------------------------------------------- 其余 ON CONFLICT 多行写

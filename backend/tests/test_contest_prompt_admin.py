@@ -614,14 +614,13 @@ async def test_transition_with_prompt_starts_contest(api_client, admin_auth) -> 
 
 
 async def test_managed_presets_crud_conflict_and_audit(api_client, admin_auth) -> None:
+    # 共享真库里可能残留历史跑的同 key 审计行（按名字生成 key），先记基线，只核对本次新增。
+    from sqlalchemy import func as _func
     from sqlalchemy import select
 
     from app.competition.infrastructure.models import ContestPromptPreset
     from app.shared.infra.db import session_scope
     from app.shared.infra.models import AuditLog
-
-    # 共享真库里可能残留历史跑的同 key 审计行（按名字生成 key），先记基线，只核对本次新增。
-    from sqlalchemy import func as _func
 
     async with session_scope() as session:
         baseline_id = int((await session.scalar(select(_func.max(AuditLog.id)))) or 0)

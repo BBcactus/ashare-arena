@@ -307,24 +307,43 @@ class SyncLhb:
         records, seats = await self._repo.replace_lhb(
             target, details, ingested_at=ingested_at
         )
-        from app.marketdata.application.lhb_stats import derive_lhb
+        from app.marketdata.application.lhb_stats import derive_lhb_by_day
 
-        stats, market, orgs = derive_lhb(details, target)
-        stat_count, market_count = await self._repo.replace_lhb_derived(
+        # 派生统计按明细各自的交易日分组，保证目标日的 record_count / net_amt / 机构
+        # 金额只数目标日的记录，不被上游混入的其它交易日拉高；目标日无明细时保留空组，
+        # 仍能清掉库里旧的目标日派生行。
+        derived_by_day = derive_lhb_by_day(details, target)
+        stats, market, orgs = derived_by_day[target]
+        # 只有目标日是本批「完整覆盖」的交易日（`get_lhb_detail(target)` 按日取数）；
+        # 其余交易日是上游混入的零散记录，据其整日重删派生表会静默扩大删除面
+        # （删掉这些日子库里既有、不在本批的派生行）。保守起见只重写目标日，其余跳过并
+        # 记 warning——口径与遗留项见 docs/roadmap.md 三·六、docs/collection-schedule.md。
+        await self._repo.replace_lhb_derived(
             target,
             stock_stats=stats,
             market_stat=market,
             orgs=orgs,
             ingested_at=ingested_at,
         )
+        stray_days = sorted(day for day in derived_by_day if day != target)
+        if stray_days:
+            logger.warning(
+                "lhb：本批混入非目标交易日 %s 的明细，仅重写目标日 %s 的派生统计，"
+                "未整日覆盖这些日期（避免删掉它们库里既有的派生行）",
+                [day.isoformat() for day in stray_days],
+                target.isoformat(),
+            )
         await self._repo.commit()
         return ok(
             {
                 "trade_date": target.isoformat(),
                 "records": records,
                 "seats": seats,
-                "stats": stat_count,
-                "market": market_count,
+                # fact 口径（2026-12-04 P7 起）：均只统计目标日。`stats` = 个股统计行数、
+                # `orgs` = 营业部/席位统计行数，`market` = 当日全市场统计是否落库（1/0 标记，
+                # 旧含义是营业部行数，见 docs/mcp-tools.md 的采集结果说明与 changelog P7 条目）。
+                "stats": len(stats),
+                "market": 1 if market is not None else 0,
                 "orgs": len(orgs),
             },
             evidence=f"东财 datacenter 龙虎榜 3 报表；source={current_source() or 'eastmoney'}",
