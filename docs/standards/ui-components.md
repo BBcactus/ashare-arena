@@ -360,8 +360,11 @@ item 106 把这 5 处上移到 `<Button>`（Slot 透传，渲染不变），之�
 |---|---|
 | 空态 | `EmptyState`，**不渲染 `<thead>` + 空 `<tbody>`** |
 | 加载态 | `TableSkeleton`，**不渲染空表格** |
-| 列对齐 | 表头统一居中，所有数据单元格（代码、名称、文本、数值、两行指标）统一右对齐；共享 Table/CSS 负责默认值 |
+| 列对齐 | 表头统一居中；正文默认左对齐（名称、说明、标签、状态、标识与操作），数值列显式 text-right（金额、价格、数量、比例等）。混合文案按列用途确定，不因文字含数字自动右对齐；禁止全局强制 td 右对齐 |
 | 数字列 | `text-right tabular-nums`（等宽，小数点对齐） |
+| 统一外观 | 公共 Table 提供淡色表头、40px 表头高度、12px 单元格留白、行悬停；Badge 全局不拆字。业务页只配置列宽与列语义 |
+| 管理列表窄屏 | `Table mobileLayout="cards"` + `TableCell label="字段"`：小于 640px 隐藏列头，正文转双列记录卡片；首列身份和末列操作通栏 |
+| 身份 / 时间 / 操作 | 后台复用 `components/admin/table-presentation.tsx` 的 TableIdentity、TableTime、RowActions；TooltipProvider 由 AdminLayout 提供 |
 | 涨跌列 | `changeClass(value)`（`frontend/src/lib/format.ts`），红涨绿跌 |
 | 行内操作 | 图标按钮 + `aria-label` + `Tooltip`，最多 **3 个**，多的进 `DropdownMenu` |
 | 分页 | 用 `components/ui/pagination.tsx` 的 `Pagination`（页码，`:92`）或 `CursorPagination`（游标，`:25`），**不要自己写「上一页/下一页」**；游标只显示总数和前后翻页，不显示页码，游标栈由业务组件维护 |

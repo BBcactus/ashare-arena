@@ -2,13 +2,22 @@
 @tailwind components;
 @tailwind utilities;
 
-/* 全站表头居中、数据统一右对齐，覆盖页面遗留的左/中对齐。 */
+/* 表头统一居中；正文按列语义对齐，不覆盖数值列的 text-right。 */
 thead th {
   text-align: center !important;
 }
-td,
-td :where(.text-left, .text-center) {
-  text-align: right !important;
+
+/* 管理列表在窄屏保留所有字段，转为双列记录卡片。 */
+@media (max-width: 639px) {
+  table[data-mobile-layout="cards"] { display: block; min-width: 0; table-layout: auto; }
+  table[data-mobile-layout="cards"] thead { display: none; }
+  table[data-mobile-layout="cards"] tbody { @apply grid gap-3; }
+  table[data-mobile-layout="cards"] tbody > tr { @apply grid grid-cols-2 rounded-lg border; }
+  table[data-mobile-layout="cards"] tbody > tr:last-child { @apply border; }
+  table[data-mobile-layout="cards"] td { @apply block h-auto min-w-0 w-auto px-3 py-2 text-left; }
+  table[data-mobile-layout="cards"] td:first-child { @apply col-span-2 border-b py-3; }
+  table[data-mobile-layout="cards"] td:last-child { @apply col-span-2 border-t text-right; }
+  table[data-mobile-layout="cards"] td[data-label]::before { content: attr(data-label); @apply mb-1 block text-xs font-normal text-muted-foreground; }
 }
 
 @layer base {

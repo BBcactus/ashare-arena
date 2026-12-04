@@ -611,3 +611,157 @@ async def test_transition_with_prompt_starts_contest(api_client, admin_auth) -> 
         assert resp.json()["data"]["previous_status"] == ContestStatus.APPLYING.value
     finally:
         await _cleanup(contest_id)
+
+
+async def test_managed_presets_crud_conflict_and_audit(api_client, admin_auth) -> None:
+    from sqlalchemy import select
+
+    from app.competition.infrastructure.models import ContestPromptPreset
+    from app.shared.infra.db import session_scope
+    from app.shared.infra.models import AuditLog
+
+    created = await api_client.post("/api/v1/admin/contests/prompt-presets", headers=_headers(), json={
+        "name": "模板管理测试", "text": "# 初版规则\n测试正文", "expected_version": 0,
+    })
+    assert created.status_code == 200, created.text
+    data = created.json()["data"]
+    key = data["key"]
+    path = f"/api/v1/admin/contests/prompt-presets/{key}"
+    try:
+        assert data["version"] == 1 and data["builtin"] is False
+        listed = await api_client.get("/api/v1/admin/contests/prompt-presets", headers=_headers())
+        assert any(item["key"] == key and item["text"] == data["text"] for item in listed.json()["data"])
+        changed = await api_client.put(path, headers=_headers(), json={
+            "name": "模板管理测试改名", "text": "# 新版", "expected_version": 1,
+        })
+        assert changed.status_code == 200, changed.text
+        assert changed.json()["data"]["version"] == 2
+        stale = await api_client.put(path, headers=_headers(), json={
+            "name": "过期修改", "text": "不能覆盖", "expected_version": 1,
+        })
+        assert stale.status_code == 409
+        stale_delete = await api_client.request("DELETE", path, headers=_headers(), json={"expected_version": 1})
+        assert stale_delete.status_code == 409
+        empty = await api_client.put(path, headers=_headers(), json={
+            "name": " ", "text": "正文", "expected_version": 2,
+        })
+        assert empty.status_code == 422
+        removed = await api_client.request("DELETE", path, headers=_headers(), json={"expected_version": 2})
+        assert removed.status_code == 200, removed.text
+        listed = await api_client.get("/api/v1/admin/contests/prompt-presets", headers=_headers())
+        assert not any(item["key"] == key for item in listed.json()["data"])
+        async with session_scope() as session:
+            logs = (await session.scalars(select(AuditLog).where(
+                AuditLog.subject_type == "contest_prompt_preset", AuditLog.subject_id == key,
+            ))).all()
+            assert [row.action for row in logs] == [
+                "admin.contest.preset_save", "admin.contest.preset_save", "admin.contest.preset_delete",
+            ]
+    finally:
+        async with session_scope() as session:
+            await session.execute(delete(ContestPromptPreset).where(ContestPromptPreset.key == key))
+            await session.execute(delete(AuditLog).where(AuditLog.subject_type == "contest_prompt_preset", AuditLog.subject_id == key))
+
+
+async def test_preset_and_notification_writes_require_write_permission(api_client, monkeypatch) -> None:
+    from dataclasses import replace
+
+    from app.identity.api import admin_deps
+
+    principal = replace(_admin_principal(), permissions=("contest:contest:read",))
+    monkeypatch.setattr(admin_deps, "SqlAdminRepository", lambda session: object())
+    monkeypatch.setattr(admin_deps, "AuthenticateAdminSession", _FakeAuth(principal))
+    for method, path, body in [
+        ("POST", "/api/v1/admin/contests/prompt-presets", {"name": "未授权", "text": "正文"}),
+        ("PUT", "/api/v1/admin/contests/prompt-presets/1w", {"name": "未授权", "text": "正文"}),
+        ("DELETE", "/api/v1/admin/contests/prompt-presets/1w", {"expected_version": 1}),
+        ("POST", "/api/v1/admin/contests/1/announcements", {"request_id": "33333333-3333-3333-3333-333333333333"}),
+    ]:
+        response = await api_client.request(method, path, headers=_headers(), json=body)
+        assert response.status_code == 403, response.text
+
+
+async def test_manual_notification_is_transactional_and_gates_phase() -> None:
+    from app.competition.application.contests import PushContestAnnouncement
+
+    repo = FakeRepo(_contest(start_date=TODAY, status=ContestStatus.RUNNING, prompt_text="# 自定义赛制", prompt_version=3))
+    repo.entries = [ContestEntry(id=1, contest_id=1, agent_id=AGENT_ID, account_id=ACCOUNT_ID, status=EntryStatus.ACTIVE)]
+    request_id = UUID("33333333-3333-3333-3333-333333333333")
+    result = await PushContestAnnouncement(repo).execute(contest_id=1, request_id=request_id, message="  补充说明  ")
+    assert result["created"] == 1
+    assert repo.commits == 0  # 路由统一提交事件和审计；用例不能提前提交。
+    assert repo.emitted[0].payload["message"] == "补充说明"
+    assert repo.emitted[0].payload["prompt"] == "# 自定义赛制"
+    assert repo.emitted[0].dedupe_key.endswith(str(request_id))
+    repo.contest.status = ContestStatus.CANCELLED
+    with pytest.raises(Conflict):
+        await PushContestAnnouncement(repo).execute(contest_id=1, request_id=request_id)
+
+
+async def test_restore_builtin_keeps_version_monotonic() -> None:
+    from app.competition.application.prompt_presets import (
+        DeletePromptPreset,
+        ListPromptPresets,
+        SavePromptPreset,
+    )
+
+    class PresetRepo:
+        def __init__(self):
+            self.items = {}
+
+        async def list(self):
+            return list(self.items.values())
+
+        async def save(self, preset, expected_version):
+            previous = self.items.get(preset.key)
+            if (previous.version if previous else 0) != expected_version:
+                return False
+            self.items[preset.key] = preset
+            return True
+
+    repo = PresetRepo()
+    await SavePromptPreset(repo).execute(key="1w", name="新版周赛", text="# 新版", expected_version=0)
+    await DeletePromptPreset(repo).execute(key="1w", expected_version=1)
+    restored = (await ListPromptPresets(repo).execute())[0]
+    assert restored["version"] == 2
+    assert restored["customized"] is False
+    assert restored["text"] == CONTEST_PROMPT_PRESETS["1w"]["text"]
+    with pytest.raises(Conflict):
+        await SavePromptPreset(repo).execute(key="1w", name="过期页面", text="# 不能覆盖", expected_version=1)
+
+
+async def test_admin_push_route_records_audit_and_dedupes(api_client, admin_auth) -> None:
+    from uuid import uuid4
+
+    from sqlalchemy import select
+
+    from app.shared.infra.db import session_scope
+    from app.shared.infra.models import AuditLog
+    from tests.test_contest_announcements_api import _cleanup as cleanup_announcements
+    from tests.test_contest_announcements_api import _seed
+
+    contest_id = await _seed(started=True)
+    request_id = str(uuid4())
+    path = f"/api/v1/admin/contests/{contest_id}/announcements"
+    try:
+        body = {"request_id": request_id, "message": "接口主动推送测试"}
+        response = await api_client.post(path, headers=_headers(), json=body)
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["created"] == 2
+        retry = await api_client.post(path, headers=_headers(), json=body)
+        assert retry.status_code == 200
+        assert retry.json()["data"]["created"] == 0
+        status = await api_client.get(path, headers=_headers())
+        assert status.json()["data"]["announced_count"] == 2
+        async with session_scope() as session:
+            audits = (await session.scalars(select(AuditLog).where(
+                AuditLog.action == "admin.contest.announce", AuditLog.subject_id == str(contest_id),
+            ))).all()
+            assert len(audits) == 2
+            assert {row.detail["created"] for row in audits} == {0, 2}
+    finally:
+        await cleanup_announcements([contest_id])
+        async with session_scope() as session:
+            await session.execute(delete(AuditLog).where(
+                AuditLog.action == "admin.contest.announce", AuditLog.subject_id == str(contest_id),
+            ))

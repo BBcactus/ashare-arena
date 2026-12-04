@@ -2547,6 +2547,16 @@ export function getAdminPromptDiff(left: number, right: number) {
  * `total` / `delta` 是**最新一轮**的上下文总量与本会话增量，不是求和；`samples` 是
  * 有多少轮报了 token。任何一项为 `null` 都表示没上报，页面显示 `—` 而不是 0。
  */
+/** 实测 Token 分项；input 不含缓存，未上报显示空值。 */
+export interface ContextTokenUsage {
+  input?: number | null;
+  output?: number | null;
+  cache_read?: number | null;
+  cache_write?: number | null;
+  measured?: boolean | null;
+  measured_runs?: number;
+}
+
 export interface AdminContextTokenSummary {
   total: number | null;
   delta: number | null;
@@ -2575,6 +2585,7 @@ export interface AdminContextSessionItem {
   last_at: string | null;
   duration_seconds: number | null;
   tokens: AdminContextTokenSummary;
+  usage?: ContextTokenUsage;
   /** 唤醒来源 → 轮数（键是原始 `origin`）。 */
   origins: Record<string, number>;
   load_failed: number;
@@ -2622,6 +2633,7 @@ export interface AdminContextTurn {
   unused_full: number;
   verdict: string | null;
   total_tokens: number | null;
+  usage?: ContextTokenUsage | null;
   load_failed: boolean;
   tool_calls: number | null;
 }
@@ -2723,7 +2735,7 @@ export interface AdminContextRunInfo {
   access: string | null;
   started_at: string | null;
   ended_at: string | null;
-  tokens: Record<string, number | string | null>;
+  tokens: ContextTokenUsage & Record<string, number | string | boolean | null>;
 }
 
 export interface AdminContextRunContext {
@@ -2831,4 +2843,8 @@ export function listAdminRunEvents(
     "GET",
     `/admin/runs/${runId}/events${query ? `?${query}` : ""}`
   );
+}
+
+export function getAdminContextSection(runId: number, promptId: number, sectionIndex: number) {
+  return adminRequest<AdminContextSection>("GET", `/admin/runs/${runId}/prompts/${promptId}/sections/${sectionIndex}`);
 }

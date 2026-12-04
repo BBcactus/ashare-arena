@@ -15,6 +15,7 @@ export function CopyButton({
   variant = "outline",
   size = "sm",
   onCopied,
+  iconOnly = false,
 }: {
   value: string;
   label?: string;
@@ -22,6 +23,7 @@ export function CopyButton({
   variant?: "default" | "outline" | "ghost" | "secondary";
   size?: "default" | "sm" | "lg" | "icon";
   onCopied?: () => void;
+  iconOnly?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
 
@@ -42,10 +44,11 @@ export function CopyButton({
       variant={variant}
       size={size}
       className={className}
+      aria-label={copied ? "已复制" : label || "复制"}
       onClick={copy}
     >
       {copied ? <Check /> : <Copy />}
-      {copied ? "已复制" : label}
+      {iconOnly ? null : copied ? "已复制" : label}
     </Button>
   );
 }

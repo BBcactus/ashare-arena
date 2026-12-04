@@ -427,7 +427,7 @@ class GetAnnouncementStatus:
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
         entries = await self.repo.list_entries(contest_id)
-        # 同场同人只该有一条事件（dedupe_key），真出现重复时取最后一条，不重复出行。
+        # 开赛自动下发每人一次；管理员可按批次主动推送。按事件 id 取最近一次，不重复出行。
         by_agent = {item.agent_id: item for item in await self.repo.list_announcements(contest_id)}
         items = []
         for entry in entries:
@@ -994,7 +994,8 @@ class AnnounceContest:
     不新造通道、不直接写唤醒队列。
 
     幂等：每人一条，`dedupe_key = contest:{id}:announce:{agent_id}`；
-    重复触发（管理员重试 / 晚报名补发）只命中已存在事件，不再入队。
+    自动触发与晚报名补发只命中已存在事件，不再入队。管理员主动推送追加
+    dispatch_id：同一请求重试去重，新批次可重新入队。
     """
 
     EVENT_TYPE = CONTEST_ANNOUNCED_EVENT
@@ -1002,7 +1003,10 @@ class AnnounceContest:
     def __init__(self, repo: ContestRepositoryPort) -> None:
         self.repo = repo
 
-    async def execute(self, *, contest_id: int, commit: bool = True) -> dict:
+    async def execute(
+        self, *, contest_id: int, commit: bool = True,
+        dispatch_id: UUID | None = None, message: str = "",
+    ) -> dict:
         contest = await self.repo.get_contest(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
@@ -1053,8 +1057,10 @@ class AnnounceContest:
                         "rules": rules,
                         "prompt_version": contest.prompt_version,
                         "prompt": contest.prompt_text,
+                        **({"message": message, "dispatch_id": str(dispatch_id)} if dispatch_id else {}),
                     },
-                    dedupe_key=f"contest:{contest_id}:announce:{entry.agent_id}",
+                    dedupe_key=(f"contest:{contest_id}:announce:{entry.agent_id}"
+                                + (f":{dispatch_id}" if dispatch_id else "")),
                     origin="rule",
                     as_of=now_cn(),
                 )
@@ -1066,13 +1072,32 @@ class AnnounceContest:
                     "created": created,
                 }
             )
-        await self.repo.commit()
+        if commit:
+            await self.repo.commit()
         return {
             "contest_id": contest_id,
             "prompt_version": contest.prompt_version,
             "announced": announced,
             "created": sum(1 for item in announced if item["created"]),
         }
+
+
+class PushContestAnnouncement:
+    """管理员主动推送本场规则，仅面向进行中的有效参赛者。"""
+
+    def __init__(self, repo: ContestRepositoryPort):
+        self.repo = repo
+
+    async def execute(self, *, contest_id: int, request_id: UUID, message: str = "") -> dict:
+        contest = await self.repo.get_contest(contest_id)
+        if contest is None:
+            raise NotFound("赛事不存在", code="contest.not_found")
+        if contest.settled_at or contest.phase(trade_date_of(now_cn())) is not ContestStatus.RUNNING:
+            raise Conflict("仅进行中的赛事可以推送比赛通知", code="contest.not_running")
+        _ensure_prompt_ready_to_start(contest)
+        return await AnnounceContest(self.repo).execute(
+            contest_id=contest_id, dispatch_id=request_id, message=message.strip(), commit=False,
+        )
 
 
 class TransitionContest:

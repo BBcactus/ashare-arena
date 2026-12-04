@@ -1,5 +1,9 @@
+import { hasAdminPermission } from "@/lib/admin-permissions";
+import { CONFIG_GROUP_LABEL, CONFIG_VALUE_TYPE_LABEL, labelOf } from "@/lib/labels";
+import { TableTime } from "@/components/admin/table-presentation";
+import { SegmentedControl } from "@/components/ui/segmented-control";
 import { PageHeader } from "@/components/layout/page-header";
-import { EmptyState } from "@/components/market/data-state";
+import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Lock } from "lucide-react";
@@ -53,6 +57,23 @@ const VALUE_TYPES: ConfigValueType[] = [
   "dict",
   "json",
 ];
+
+const CONFIG_LABELS: Record<string, { name: string; description: string }> = {
+  "agent.allow_web": { name: "允许联网搜索", description: "控制 Agent 是否可以使用联网搜索。" },
+  "agent.local_tools_allowed": { name: "允许本机工具", description: "控制执行端读写文件、执行命令和联网；不影响 MCP 工具。" },
+  "risk.default.max_daily_loss_pct": { name: "默认单日亏损上限", description: "触及亏损线后，当日仅可平仓。" },
+  "risk.default.max_gross_pct": { name: "默认总仓位上限", description: "持仓市值占账户净值的最高比例。" },
+  "risk.default.max_position_pct": { name: "默认单票仓位上限", description: "单只股票占账户净值的最高比例。" },
+  "risk.default.max_trades_per_day": { name: "默认每日交易笔数", description: "单个交易日允许的最大交易笔数。" },
+  "risk.kill_switch": { name: "紧急停止开关", description: "由风控与运维统一管理。" },
+};
+function displayConfigValue(entry: AdminConfigEntry) {
+  if (typeof entry.value === "boolean") return entry.value ? "已开启" : "已关闭";
+  if (entry.key.endsWith("_pct") && Number.isFinite(Number(entry.value))) return `${Number(entry.value) * 100}%`;
+  if (entry.key.endsWith("max_trades_per_day")) return `${entry.value} 笔`;
+  return formatValue(entry.value);
+}
+function scopeLabel(scope: string) { return scope === "global" ? "全局" : scope === "role" ? "角色" : scope === "env" ? "环境" : scope; }
 
 type ParseResult =
   | { ok: true; value: unknown }
@@ -111,12 +132,7 @@ export function AdminConfigPage() {
   const [rollbackReason, setRollbackReason] = useState("");
 
   const me = useQuery(adminMeQueryOptions);
-  const can = (permission: string) =>
-    Boolean(
-      me.data &&
-        (me.data.permissions.includes("*") ||
-          me.data.permissions.includes(permission))
-    );
+  const can = (permission: string) => hasAdminPermission(me.data?.permissions, permission);
   const canWrite = can("config:param:write");
   const canRollback = can("config:param:rollback");
 
@@ -197,18 +213,7 @@ export function AdminConfigPage() {
     <div className="space-y-4">
       <PageHeader title="配置中心" />
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1">
-          {groups.map((value) => (
-            <Button
-              key={value || "all"}
-              size="sm"
-              variant={group === value ? "secondary" : "ghost"}
-              onClick={() => setGroup(value)}
-            >
-              {value || "全部"}
-            </Button>
-          ))}
-        </div>
+        <SegmentedControl value={group} onValueChange={setGroup} options={groups.map((value) => ({ value, label: value ? labelOf(CONFIG_GROUP_LABEL, value) : "全部" }))} />
         <Button
           size="sm"
           variant="outline"
@@ -232,38 +237,31 @@ export function AdminConfigPage() {
         </CardHeader>
         <CardContent><div className="-mx-4 -mb-4">
           {config.isLoading ? (
-            <div className="p-4">
-              <Skeleton className="h-40 w-full" />
-            </div>
-          ) : config.error ? (
-            <p className="p-4 text-sm text-destructive">
-              {(config.error as Error).message}
-            </p>
+            <TableSkeleton rows={6} />
+          ) : config.isError ? (
+            <ErrorState message={config.error.message} onRetry={() => void config.refetch()} />
           ) : items.length === 0 ? (
-            <p className="p-4 text-sm text-muted-foreground">
-              {group
-                ? "该分组下没有配置项"
-                : "还没有可调参数，模块接入配置服务后会自动出现"}
-            </p>
+            <EmptyState message="没有符合条件的配置" />
           ) : (
-            <Table>
+            <Table mobileLayout="cards" className="table-fixed min-w-[850px]">
               <TableHeader>
                 <TableRow>
-                  <TableHead>键</TableHead>
-                  <TableHead>值</TableHead>
-                  <TableHead>类型</TableHead>
+                  <TableHead className="w-[27%]">参数</TableHead>
+                  <TableHead className="w-[90px]">当前值</TableHead>
+                  <TableHead className="w-[80px]">类型</TableHead>
                   <TableHead>说明</TableHead>
-                  <TableHead>更新</TableHead>
-                  <TableHead className="text-right tabular-nums">操作</TableHead>
+                  <TableHead className="w-[130px]">最近更新</TableHead>
+                  <TableHead className="w-[110px]">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {items.map((entry) => (
                   <TableRow key={`${entry.key}@${entry.scope}`}>
                     <TableCell className="align-top">
-                      <div className="font-mono text-xs">{entry.key}</div>
+                      <div className="font-medium text-sm">{CONFIG_LABELS[entry.key]?.name ?? entry.key}</div>
+                      <div className="mt-1 truncate font-mono text-[10px] text-muted-foreground" title={entry.key}>{entry.key}</div>
                       <div className="mt-0.5 flex items-center gap-1 text-[11px] text-muted-foreground">
-                        <span>{entry.scope}</span>
+                        <span>{scopeLabel(entry.scope)}</span>
                         {entry.editable ? null : (
                           <span className="inline-flex items-center gap-0.5">
                             <Lock className="h-3 w-3" />
@@ -272,30 +270,28 @@ export function AdminConfigPage() {
                         )}
                       </div>
                     </TableCell>
-                    <TableCell className="align-top">
+                    <TableCell label="当前值" className={typeof entry.value === "number" ? "text-right tabular-nums" : undefined}>
                       <code
                         className="block max-w-[260px] truncate text-xs"
                         title={formatValue(entry.value)}
                       >
-                        {formatValue(entry.value)}
+                        {displayConfigValue(entry)}
                       </code>
                     </TableCell>
-                    <TableCell className="align-top">
+                    <TableCell label="类型">
                       <Badge
                         variant="outline"
                         className="text-[10px] font-normal"
                       >
-                        {entry.value_type}
+                        {labelOf(CONFIG_VALUE_TYPE_LABEL, entry.value_type)}
                       </Badge>
                     </TableCell>
-                    <TableCell className="max-w-[240px] align-top text-xs text-muted-foreground">
-                      {entry.description || "—"}
+                    <TableCell label="说明" className="text-xs text-muted-foreground">
+                      {CONFIG_LABELS[entry.key]?.description ?? entry.description ?? "—"}
                     </TableCell>
-                    <TableCell className="align-top text-xs text-muted-foreground">
-                      <div>{entry.updated_by ?? "—"}</div>
-                      <div className="tabular-nums">
-                        {entry.updated_at ? formatBeijingTime(entry.updated_at) : ""}
-                      </div>
+                    <TableCell label="最近更新">
+                      <TableTime value={entry.updated_at} />
+                      <div className="mt-1 truncate text-xs text-muted-foreground">{entry.updated_by === "system" ? "系统" : entry.updated_by?.replace(/^admin:/, "管理员：") ?? "—"}</div>
                     </TableCell>
                     <TableCell className="text-right tabular-nums align-top">
                       <div className="flex justify-end gap-1">
@@ -329,7 +325,7 @@ export function AdminConfigPage() {
 
       <Card>
         <CardHeader>
-          <CardTitle className="text-sm">写死配置（只读）</CardTitle>
+          <CardTitle className="text-sm">固定规则（只读）</CardTitle>
         </CardHeader>
         <CardContent className="grid gap-4 sm:grid-cols-2">
           {hardcoded.map((item) => (
@@ -353,10 +349,10 @@ export function AdminConfigPage() {
         <DialogContent className="max-w-2xl">
           <DialogHeader>
             <DialogTitle className="font-mono text-base">
-              {editing?.key}
+              {CONFIG_LABELS[editing?.key ?? ""]?.name ?? editing?.key}
             </DialogTitle>
             <DialogDescription>
-              scope={editing?.scope} · 保存即热更新并写审计
+              作用范围：{editing ? scopeLabel(editing.scope) : ""} · 保存即热更新并写审计
             </DialogDescription>
           </DialogHeader>
 
@@ -385,7 +381,7 @@ export function AdminConfigPage() {
             </p>
           ) : !typeOk ? (
             <p className="text-xs text-destructive">
-              值与类型 {draftType} 不匹配
+              值与类型「{labelOf(CONFIG_VALUE_TYPE_LABEL, draftType)}」不匹配
             </p>
           ) : null}
 
@@ -400,7 +396,7 @@ export function AdminConfigPage() {
                   variant={draftType === type ? "secondary" : "ghost"}
                   onClick={() => setDraftType(type)}
                 >
-                  {type}
+                  {labelOf(CONFIG_VALUE_TYPE_LABEL, type)}
                 </Button>
               ))}
             </div>
@@ -453,7 +449,7 @@ export function AdminConfigPage() {
         <DialogContent className="max-w-2xl">
           <DialogHeader>
             <DialogTitle className="font-mono text-base">
-              {historyEntry?.key}
+              {CONFIG_LABELS[historyEntry?.key ?? ""]?.name ?? historyEntry?.key}
             </DialogTitle>
             <DialogDescription>
               版本历史（新的在前）· 回滚同样写审计，不删除历史
@@ -487,7 +483,7 @@ export function AdminConfigPage() {
                         {formatBeijingTime(version.created_at)}
                       </span>
                       <span>
-                        · {version.actor_type} {version.actor_id}
+                        · {version.actor_type === "admin" ? "管理员" : version.actor_type === "system" ? "系统" : version.actor_type} {version.actor_id}
                       </span>
                       {version.rollback_from ? (
                         <Badge

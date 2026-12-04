@@ -1,12 +1,13 @@
-import { CopyButton } from "@/components/ui/copy-button";
+import { TableIdentity, TableTime } from "@/components/admin/table-presentation";
+import { SegmentedControl } from "@/components/ui/segmented-control";
 import { isIdentityId } from "@/lib/identity-ids";
 import type { AgentId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bot, Check, ChevronsUpDown, Link2, Power, RefreshCw } from "lucide-react";
-import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Check, ChevronsUpDown, Link2, Power, RefreshCw } from "lucide-react";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
 import { Markdown } from "@/components/ui/markdown";
@@ -436,21 +437,17 @@ function AgentTable({
   onDisable: (agent: AdminAgentRow) => void;
 }) {
   return (
-    <Table>
+    <Table mobileLayout="cards" className="table-fixed min-w-[900px]">
       <TableHeader>
         <TableRow>
-          <TableHead>Agent</TableHead>
-          <TableHead>角色</TableHead>
-          <TableHead>打法</TableHead>
-          <TableHead>归属</TableHead>
-          <TableHead>存活</TableHead>
-          <TableHead>自动档</TableHead>
-          <TableHead className="text-right tabular-nums">总资产</TableHead>
-          <TableHead className="text-right tabular-nums">今日盈亏</TableHead>
-          <TableHead>最后唤醒</TableHead>
-          <TableHead className="text-right tabular-nums">待处理</TableHead>
-          <TableHead>在赛</TableHead>
-          <TableHead className="text-right tabular-nums">操作</TableHead>
+          <TableHead className="w-[23%]">Agent</TableHead>
+          <TableHead className="w-[17%]">角色 / 打法</TableHead>
+          <TableHead className="w-[110px]">状态</TableHead>
+          <TableHead className="w-[110px]">资产 / 今日盈亏</TableHead>
+          <TableHead className="w-[125px]">最后唤醒</TableHead>
+          <TableHead className="w-[70px]">待处理</TableHead>
+          <TableHead className="w-[100px]">在赛</TableHead>
+          <TableHead className="w-[80px]">操作</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -461,27 +458,14 @@ function AgentTable({
             onClick={() => onSelect(agent.id)}
           >
             <TableCell>
-              <div className="flex items-center gap-2">
-                <Bot className="size-4 text-muted-foreground" />
-                <span className="font-medium">{agent.name}</span>
-                <span onClick={(event) => event.stopPropagation()}>
-                  <CopyButton value={agent.id} label="复制 Agent ID" variant="ghost" className="h-6 px-1 text-xs" />
-                </span>
-              </div>
+              <TableIdentity name={<Link to={`/admin/agents/${agent.id}`} onClick={(event) => event.stopPropagation()} title={agent.name}>{agent.name}</Link>} id={agent.id} subtitle={agent.owner_username ?? "平台"} />
             </TableCell>
-            <TableCell className="whitespace-nowrap text-sm">
-              {agent.role || "—"}
+            <TableCell label="角色 / 打法">
+              <div className="truncate font-medium" title={agent.role}>{agent.role || "—"}</div>
+              <div className="mt-1 truncate text-xs text-muted-foreground">{agent.playbook_id != null ? playbookName.get(agent.playbook_id) ?? `#${agent.playbook_id}` : "未绑定打法"}</div>
             </TableCell>
-            <TableCell className="whitespace-nowrap text-sm text-muted-foreground">
-              {agent.playbook_id != null
-                ? playbookName.get(agent.playbook_id) ?? `#${agent.playbook_id}`
-                : "—"}
-            </TableCell>
-            <TableCell className="text-muted-foreground">
-              {agent.owner_username ?? "平台"}
-            </TableCell>
-            <TableCell>
-              <div className="flex items-center gap-1">
+            <TableCell label="状态">
+              <div className="flex flex-wrap items-center gap-1">
                 <LivenessBadge value={agent.liveness} />
                 {agent.status !== "active" ? (
                   <StatusBadge value={agent.status} />
@@ -496,35 +480,31 @@ function AgentTable({
                   </Badge>
                 ) : null}
               </div>
+              <div className="mt-1 text-xs text-muted-foreground">{agent.auto_level}</div>
             </TableCell>
-            <TableCell className="text-muted-foreground">{agent.auto_level}</TableCell>
-            <TableCell className="text-right tabular-nums">
+            <TableCell label="资产 / 今日盈亏" className="whitespace-nowrap text-right tabular-nums">
               {agent.account ? formatAmount(agent.account.equity) : "—"}
               {agent.account && agent.account.unpriced > 0 ? (
                 <span className="ml-1 text-xs text-muted-foreground">
                   {agent.account.unpriced} 只缺价
                 </span>
               ) : null}
-            </TableCell>
-            <TableCell
-              className={`text-right tabular-nums ${
-                agent.account?.day_pnl != null ? changeClass(agent.account.day_pnl) : ""
-              }`}
-            >
+              <div className={`mt-1 text-xs ${agent.account?.day_pnl != null ? changeClass(agent.account.day_pnl) : "text-muted-foreground"}`}>
               {agent.account?.day_pnl != null
                 ? formatSignedAmount(agent.account.day_pnl)
                 : "—"}
+              </div>
             </TableCell>
-            <TableCell className="text-muted-foreground">
-              {agent.last_wake_at ? formatBeijingTime(agent.last_wake_at, { date: true }) : "从未"}
+            <TableCell label="最后唤醒">
+              <TableTime value={agent.last_wake_at} />
             </TableCell>
-            <TableCell className="text-right tabular-nums">
+            <TableCell label="待处理" className="text-right tabular-nums">
               {agent.pending_events}
               {agent.dead_events > 0 ? (
-                <span className="ml-1 text-xs text-down">{agent.dead_events} 死信</span>
+                <span className="mt-1 block whitespace-nowrap text-xs text-destructive">{agent.dead_events} 死信</span>
               ) : null}
             </TableCell>
-            <TableCell className="text-muted-foreground">
+            <TableCell label="在赛" className="truncate text-muted-foreground" title={agent.contest?.name}>
               {agent.contest ? agent.contest.name : "—"}
             </TableCell>
             <TableCell className="text-right tabular-nums">
@@ -1271,11 +1251,12 @@ export function AdminAgentsPage() {
   const items = agents.data?.items ?? [];
 
   return (
-    <Card>
+    <div className="space-y-4">
       <PageHeader title="Agent 管理" />
+      <Card>
       <CardHeaderRow>
-        <CardTitle className="text-base">Agent 管理</CardTitle>
-        <div className="flex items-center gap-2">
+        <CardTitle className="text-sm">Agent <span className="ml-1 font-normal text-muted-foreground">{agents.data?.pagination?.total ?? items.length}</span></CardTitle>
+        <div className="flex flex-wrap items-center gap-2">
           <SearchInput
             value={keyword}
             onChange={(event) => {
@@ -1285,26 +1266,9 @@ export function AdminAgentsPage() {
             placeholder="名称 / 角色 / UUID"
             aria-label="搜索 agent 名称、角色或 UUID"
           />
-          <div className="flex items-center gap-1">
-            {[
-              { value: "", label: "全部" },
-              { value: "online", label: "在线" },
-              { value: "idle", label: "空闲" },
-              { value: "offline", label: "离线" },
-            ].map((option) => (
-              <Button
-                key={option.value}
-                size="sm"
-                variant={status === option.value ? "secondary" : "ghost"}
-                onClick={() => {
-                  setStatus(option.value);
-                  setPage(1);
-                }}
-              >
-                {option.label}
-              </Button>
-            ))}
-          </div>
+          <SegmentedControl value={status} onValueChange={(value) => { setStatus(value); setPage(1); }} options={[
+            { value: "", label: "全部" }, { value: "online", label: "在线" }, { value: "idle", label: "空闲" }, { value: "offline", label: "离线" },
+          ]} />
           <Button
             size="icon"
             variant="ghost"
@@ -1335,6 +1299,7 @@ export function AdminAgentsPage() {
         )}
         <Pagination pagination={agents.data?.pagination} onChange={setPage} unit="个" />
       </CardContent>
+      </Card>
       <BindingDialog
         key={binding?.id ?? "closed"}
         agent={binding}
@@ -1352,6 +1317,6 @@ export function AdminAgentsPage() {
           setStatusError(null);
         }}
       />
-    </Card>
+    </div>
   );
 }

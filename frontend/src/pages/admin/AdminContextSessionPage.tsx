@@ -8,13 +8,13 @@ import { EmptyState, ErrorState } from "@/components/market/data-state";
  * 信息架构见 `docs/design/agent-context-management.md` §6.3 / §6.4：
  *
  * - 顶部是**会话头**（完整 session id、端口、时长、static 段变更次数、最近 verdict）；
- * - 中间是**轮次表**，点一行把这一轮展开在下面，`↑`/`↓` 直接换轮；
+ * - 中间是**轮次表**，点一行在独立滚动的抽屉查看，保留列表位置；
  * - 单轮按实际发送的 prompt、静态段、工具时间线、消息和原始事件排列。
  *
  * 大字段（prompt 正文、tool_result）**默认不拉**：`include=content` 只在用户点开时
  * 才发，一份 prompt 可能几十 KB，进页面就拉会把接口拖垮。
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useParams, useSearchParams } from "react-router-dom";
 import { ChevronDown, ChevronUp, GitCompare, Inbox, ShieldAlert, Wrench } from "lucide-react";
@@ -23,12 +23,14 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import { CopyButton } from "@/components/ui/copy-button";
+import { ContextTokenStats } from "@/components/agents/context-token-stats";
 import { Markdown } from "@/components/ui/markdown";
 import { Separator } from "@/components/ui/separator";
 import {
   Sheet,
   SheetContent,
   SheetHeader,
+  SheetDescription,
   SheetTitle,
 } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -44,6 +46,8 @@ import {
   AdminApiError,
   adminMeQueryOptions,
   getAdminContextSession,
+  getAdminContextSection,
+  getAdminPrompt,
   getAdminRunContext,
   listAdminRunEvents,
   type AdminContextPrompt,
@@ -59,11 +63,9 @@ import {
   labelOf,
 } from "@/lib/labels";
 import {
-  buildPromptBlocks,
   canReadPrompts,
   formatChars,
   formatSectionShare,
-  type PromptBlock,
 } from "@/lib/prompt-audit";
 import {
   STATIC_SECTION_KEYS,
@@ -72,11 +74,9 @@ import {
   contextTurnRow,
   countStaticHashRebuilds,
   eventKindLabel,
-  formatContextSectionSpan,
   formatDurationMs,
   pickAdjacentTurnPair,
   staticSections,
-  toPromptSections,
   toolResultLabel,
   truncateText,
   type ContextEmptyState,
@@ -141,202 +141,64 @@ function SectionBlock({
   );
 }
 
-/** 分段表：段 / 来源 / 字数 / 占比。静态段与动态段都走这里。 */
-function SectionTable({
-  sections,
-  totalChars,
-}: {
-  sections: AdminContextSection[];
-  totalChars: number;
-}) {
-  if (!sections.length) {
-    return <p className="text-xs text-muted-foreground">没有上报分段。</p>;
-  }
-  return (
-    <Table>
-      <TableHeader>
-        <TableRow>
-          <TableHead>段</TableHead>
-          <TableHead>类型</TableHead>
-          <TableHead>来源</TableHead>
-          <TableHead className="text-right tabular-nums">字数</TableHead>
-          <TableHead className="text-right tabular-nums">占比</TableHead>
-          <TableHead className="text-right tabular-nums">区间</TableHead>
-        </TableRow>
-      </TableHeader>
-      <TableBody>
-        {sections.map((section) => (
-          <TableRow key={`${section.key}-${section.start ?? "x"}`}>
-            <TableCell className="text-xs">{section.title || section.key}</TableCell>
-            <TableCell>
-              <Badge
-                variant={section.segment === "static" ? "default" : "outline"}
-                className="font-normal"
-              >
-                {section.segment === "static" ? "静态" : "动态"}
-              </Badge>
-            </TableCell>
-            <TableCell className="text-xs text-muted-foreground">
-              {labelOf(PROMPT_SECTION_SOURCE_LABEL, section.source) || "—"}
-            </TableCell>
-            <TableCell className="text-right text-xs tabular-nums">
-              {formatChars(section.chars)}
-            </TableCell>
-            <TableCell className="text-right text-xs tabular-nums">
-              {formatSectionShare(section.chars, totalChars)}
-            </TableCell>
-            <TableCell className="text-right tabular-nums font-mono text-xs text-muted-foreground">
-              {formatContextSectionSpan(section)}
-            </TableCell>
-          </TableRow>
-        ))}
-      </TableBody>
-    </Table>
-  );
-}
-
-/** 折叠前每组最多展示的段数；按各自组内计，不跨组。 */
-const BLOCK_LIMIT = 5;
-
-/** 一组正文块：逐块渲染 + 「展开其余 N 段」折叠（折叠状态按组独立）。 */
-function PromptBlockList({ blocks }: { blocks: PromptBlock[] }) {
-  const [showAll, setShowAll] = useState(false);
-  const visible = showAll ? blocks : blocks.slice(0, BLOCK_LIMIT);
-  const hidden = blocks.length - visible.length;
-
-  return (
-    <div className="space-y-2">
-      {visible.map((block) => (
-        <div key={block.key} className="rounded-md border-l-2 border-transparent px-3 py-2">
-          {block.title && block.title !== "（无归属）" ? (
-            <div className="mb-1 text-xs text-muted-foreground">
-              <span className="font-medium text-foreground">{block.title}</span>{" "}
-              {labelOf(PROMPT_SECTION_SOURCE_LABEL, block.source)}
-            </div>
-          ) : null}
-          <Markdown className="text-xs">{block.text}</Markdown>
-        </div>
-      ))}
-      {hidden > 0 ? (
-        <Button size="sm" variant="outline" onClick={() => setShowAll(true)}>
-          <ChevronDown />
-          展开其余 {hidden} 段
+/** 每行独立加载、独立折叠；正文保持 Markdown 的完整结构。 */
+function PromptSectionRow({ section, index, prompt, runId }: { section: AdminContextSection; index: number; prompt: AdminContextPrompt; runId: number }) {
+  const [open, setOpen] = useState(false);
+  const content = useQuery({
+    queryKey: ["admin", "run", runId, "prompt", prompt.id, "section", index],
+    queryFn: () => getAdminContextSection(runId, prompt.id, index),
+    enabled: open,
+    staleTime: Infinity,
+  });
+  const title = (section.title || section.key).replace(/^#{1,6}\s+/, "");
+  return <>
+    <TableRow>
+      <TableCell className="text-xs">
+        <Button variant="ghost" size="sm" className="h-auto w-full justify-start whitespace-normal px-0 text-left text-xs" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {open ? <ChevronUp className="shrink-0" /> : <ChevronDown className="shrink-0" />}<span>{title}</span>
         </Button>
-      ) : blocks.length > BLOCK_LIMIT ? (
-        <Button size="sm" variant="ghost" onClick={() => setShowAll(false)}>
-          <ChevronUp />
-          收起
-        </Button>
-      ) : null}
-    </div>
-  );
-}
-
-/**
- * 带标题的正文组：静态段（system_prompt）与动态段（用户 prompt）各一组，
- * 一眼看清哪些是系统注入、哪些是本轮动态内容。
- */
-function PromptBlockGroup({
-  title,
-  tone,
-  blocks,
-}: {
-  title: string;
-  tone: "default" | "outline";
-  blocks: PromptBlock[];
-}) {
-  return (
-    <div className="space-y-2 rounded-md border bg-muted/40 p-3">
-      <Badge variant={tone} className="text-xs font-normal">
-        {title}
-      </Badge>
-      <PromptBlockList blocks={blocks} />
-    </div>
-  );
-}
-
-/** 一条 prompt 的正文；没拉正文时只给一个「加载正文」按钮。 */
-function PromptBody({
-  prompt,
-  withContent,
-  onLoad,
-}: {
-  prompt: AdminContextPrompt;
-  withContent: boolean;
-  onLoad: () => void;
-}) {
-  const { blocks, sectioned } = useMemo(
-    () => buildPromptBlocks(prompt.content ?? "", toPromptSections(prompt.sections ?? [])),
-    [prompt]
-  );
-
-  if (!withContent) {
-    return (
-      <div className="flex items-center gap-2">
-        <span className="text-xs text-muted-foreground">
-          正文 {formatChars(prompt.content_chars)} 字未加载
-        </span>
-        <Button size="sm" variant="outline" onClick={onLoad}>
-          加载正文
-        </Button>
+      </TableCell>
+      <TableCell><Badge variant={section.segment === "static" ? "secondary" : "outline"} className="whitespace-nowrap font-normal">{section.segment === "static" ? "静态" : "动态"}</Badge></TableCell>
+      <TableCell className="text-xs text-muted-foreground">{labelOf(PROMPT_SECTION_SOURCE_LABEL, section.source) || "—"}</TableCell>
+      <TableCell className="text-right text-xs tabular-nums">{formatChars(section.chars)}</TableCell>
+      <TableCell className="text-right text-xs tabular-nums">{formatSectionShare(section.chars, prompt.content_chars)}</TableCell>
+    </TableRow>
+    {open ? <TableRow className="hover:bg-transparent"><TableCell colSpan={5} className="bg-muted/20 p-3">
+      <div className="max-h-[28rem] overflow-auto overscroll-contain">
+        {content.isLoading ? <Skeleton className="h-20" /> : content.isError ? <ErrorState message={content.error.message} onRetry={() => void content.refetch()} /> : <>
+          {content.data?.text ? <Markdown className="text-xs">{content.data.text}</Markdown> : <span className="text-xs text-muted-foreground">正文为空</span>}
+          {content.data?.truncated ? <Badge variant="outline">正文已截断</Badge> : null}
+        </>}
       </div>
-    );
-  }
+      <Button variant="ghost" size="sm" className="mt-2" onClick={() => setOpen(false)}><ChevronUp />收起本段</Button>
+    </TableCell></TableRow> : null}
+  </>;
+}
 
-  if (!prompt.content) {
-    return <p className="text-xs text-muted-foreground">正文为空。</p>;
-  }
+function PromptSections({ prompt, runId }: { prompt: AdminContextPrompt; runId: number }) {
+  return <Table className="min-w-[540px] table-fixed">
+    <TableHeader><TableRow>
+      <TableHead className="w-[47%]">分段</TableHead><TableHead className="w-[12%]">类型</TableHead><TableHead className="w-[17%]">来源</TableHead><TableHead className="w-[13%] text-right">字数</TableHead><TableHead className="w-[11%] text-right">占比</TableHead>
+    </TableRow></TableHeader>
+    <TableBody>{prompt.sections.map((section, index) => <PromptSectionRow key={`${index}-${section.key}`} section={section} index={index} prompt={prompt} runId={runId} />)}</TableBody>
+  </Table>;
+}
 
-  // 静态段 = system_prompt；其余（动态段 + 无归属 gap）归到用户 prompt。
-  // 退化分块（sectioned=false）没有静态/动态信息，保持平铺，别硬分。
-  const staticBlocks = blocks.filter((block) => block.segment === "static");
-  const dynamicBlocks = blocks.filter((block) => block.segment !== "static");
-  const grouped = sectioned && (staticBlocks.length > 0 || dynamicBlocks.length > 0);
-
-  return (
-    <div className="space-y-2">
-      {!sectioned ? (
-        <Badge variant="outline" className="font-normal">
-          分段区间不可用
-        </Badge>
-      ) : null}
-      {prompt.content_truncated ? (
-        <Badge variant="destructive" className="font-normal">
-          正文已截断
-        </Badge>
-      ) : null}
-      {grouped ? (
-        <>
-          {staticBlocks.length ? (
-            <PromptBlockGroup
-              title="System prompt · 静态段"
-              tone="default"
-              blocks={staticBlocks}
-            />
-          ) : null}
-          {dynamicBlocks.length ? (
-            <PromptBlockGroup
-              title="用户 prompt · 动态段"
-              tone="outline"
-              blocks={dynamicBlocks}
-            />
-          ) : null}
-        </>
-      ) : (
-        <PromptBlockList blocks={blocks} />
-      )}
-    </div>
-  );
+function UnsectionedPrompt({ prompt }: { prompt: AdminContextPrompt }) {
+  const [open, setOpen] = useState(false);
+  const content = useQuery({ queryKey: ["admin", "prompt", prompt.id], queryFn: () => getAdminPrompt(prompt.id), enabled: open });
+  return <div className="space-y-2">
+    <Button variant="outline" size="sm" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? "收起正文" : "加载正文"}</Button>
+    {open ? content.isLoading ? <Skeleton className="h-20" /> : content.isError ? <ErrorState message={content.error.message} onRetry={() => void content.refetch()} /> : <Markdown>{content.data?.content || "正文为空"}</Markdown> : null}
+  </div>;
 }
 
 function SentPromptCard({
   prompt,
-  withContent,
-  onLoad,
+  runId,
 }: {
   prompt: AdminContextPrompt;
-  withContent: boolean;
-  onLoad: () => void;
+  runId: number;
 }) {
   return (
     <Card>
@@ -369,136 +231,66 @@ function SentPromptCard({
         </div>
       </CardHeader>
       <CardContent className="space-y-3">
-        <SectionTable sections={prompt.sections ?? []} totalChars={prompt.content_chars} />
-        <PromptBody prompt={prompt} withContent={withContent} onLoad={onLoad} />
+        {prompt.sections?.length ? <PromptSections prompt={prompt} runId={runId} /> : <UnsectionedPrompt prompt={prompt} />}
       </CardContent>
     </Card>
   );
 }
 
-/** 工具结果正文：默认只显示「状态 · 字数」；点开才显示预览，再点才拉全文。 */
-function ToolResultBody({
-  runId,
-  pair,
-  withContent,
-  onLoad,
-}: {
-  runId: number;
-  pair: AdminContextToolPair;
-  withContent: boolean;
-  onLoad: () => void;
-}) {
-  const [open, setOpen] = useState(false);
+function ToolResultBody({ runId, pair }: { runId: number; pair: AdminContextToolPair }) {
+  const [loadFull, setLoadFull] = useState(false);
   const full = useQuery({
-    queryKey: ["admin", "run", runId, "events", "tool_result", pair.call_id],
-    queryFn: () =>
-      listAdminRunEvents(runId, { kind: "tool_result", include: "content", limit: 20 }),
-    enabled: open && withContent && Boolean(pair.result?.truncated),
+    queryKey: ["admin", "run", runId, "tool-result", pair.call_id],
+    queryFn: async () => {
+      let cursor: number | undefined;
+      do {
+        const page = await listAdminRunEvents(runId, { kind: "tool_result", include: "content", limit: 20, cursor });
+        const event = page.items.find((item) => item.call_id === pair.call_id);
+        if (event) return event;
+        if (!page.has_more || page.next_cursor == null || page.next_cursor === cursor) break;
+        cursor = page.next_cursor;
+      } while (true);
+      throw new Error("没有找到该工具结果");
+    },
+    enabled: loadFull,
   });
-
-  if (!pair.result) {
-    return <span className="text-xs text-muted-foreground">无结果事件</span>;
-  }
-  if (pair.result.unreported) {
-    return <span className="text-xs text-muted-foreground">结果未上报</span>;
-  }
-
-  const content =
-    pair.result.content ||
-    full.data?.items.find((event) => event.call_id === pair.call_id)?.content ||
-    "";
-
-  return (
-    <div className="space-y-1">
-      <div className="flex items-center gap-2">
-        <span className="text-xs text-muted-foreground">
-          {toolResultLabel(pair.result)}
-        </span>
-        <Button size="sm" variant="ghost" onClick={() => setOpen((value) => !value)}>
-          {open ? <ChevronUp /> : <ChevronDown />}
-          {open ? "收起结果" : "展开结果"}
-        </Button>
-      </div>
-      {open ? (
-        content ? (
-          <pre className="max-h-64 overflow-auto rounded-md border p-2 font-mono text-xs whitespace-pre-wrap">
-            {content}
-          </pre>
-        ) : pair.result.truncated ? (
-          <Button size="sm" variant="outline" onClick={onLoad} disabled={full.isFetching}>
-            加载全文（{formatChars(pair.result.chars)} 字）
-          </Button>
-        ) : (
-          <span className="text-xs text-muted-foreground">结果为空。</span>
-        )
-      ) : null}
+  const content = full.data?.content ?? pair.result?.content ?? "";
+  let json: string | null = null;
+  try { json = JSON.stringify(JSON.parse(content), null, 2); } catch { /* 非 JSON 按 Markdown 渲染 */ }
+  return <div className="space-y-2">
+    {full.isError ? <ErrorState message={full.error.message} onRetry={() => void full.refetch()} /> : null}
+    <div className="max-h-80 overflow-auto overscroll-contain rounded-md border bg-background p-3">
+      {json ? <pre className="whitespace-pre-wrap break-all font-mono text-xs">{json}</pre> : <Markdown className="text-xs">{content || "结果为空"}</Markdown>}
     </div>
-  );
+    {pair.result?.truncated && !full.data ? <Button size="sm" variant="outline" disabled={full.isFetching} onClick={() => setLoadFull(true)}>{full.isFetching ? "加载中…" : "加载完整结果"}</Button> : null}
+    {full.data?.content_truncated ? <Badge variant="outline">结果已达显示上限</Badge> : null}
+  </div>;
 }
 
-function ToolTimeline({
-  runId,
-  tools,
-  withContent,
-  onLoad,
-}: {
-  runId: number;
-  tools: AdminContextRunContext["tools"];
-  withContent: boolean;
-  onLoad: () => void;
-}) {
-  if (!tools.items.length) {
-    return <p className="text-xs text-muted-foreground">这一轮没有工具调用。</p>;
-  }
-  return (
-    <div className="space-y-2">
-      <Table>
-        <TableHeader>
+function ToolTimeline({ runId, tools }: { runId: number; tools: AdminContextRunContext["tools"] }) {
+  const [expanded, setExpanded] = useState<string[]>([]);
+  if (!tools.items.length) return <p className="text-xs text-muted-foreground">这一轮没有工具调用。</p>;
+  return <div className="space-y-2">
+    <Table className="min-w-[600px] table-fixed">
+      <TableHeader><TableRow><TableHead className="w-[44%]">工具</TableHead><TableHead className="w-[16%]">状态</TableHead><TableHead className="w-[12%] text-right">耗时</TableHead><TableHead className="w-[28%]">结果</TableHead></TableRow></TableHeader>
+      <TableBody>{tools.items.map((pair) => {
+        const open = expanded.includes(pair.call_id);
+        return <Fragment key={pair.call_id}>
           <TableRow>
-            <TableHead>工具</TableHead>
-            <TableHead>状态</TableHead>
-            <TableHead className="text-right tabular-nums">耗时</TableHead>
-            <TableHead>结果</TableHead>
+            <TableCell className="text-xs"><div className="flex min-w-0 items-center gap-1 font-mono" title={pair.name || pair.title || pair.call_id}><Wrench className="size-3 shrink-0 text-muted-foreground" /><span className="truncate">{pair.name || pair.title || pair.call_id}</span></div></TableCell>
+            <TableCell className="text-xs">{pair.status || "—"}</TableCell>
+            <TableCell className="text-right text-xs tabular-nums">{formatDurationMs(pair.duration_ms)}</TableCell>
+            <TableCell className="text-xs">
+              <div className="text-xs text-muted-foreground">{toolResultLabel(pair.result)}</div>
+              {pair.result && !pair.result.unreported ? <Button size="sm" variant="ghost" className="h-6 px-0 text-xs" aria-expanded={open} onClick={() => setExpanded((prev) => open ? prev.filter(id => id !== pair.call_id) : [...prev, pair.call_id])}>{open ? <ChevronUp /> : <ChevronDown />}{open ? "收起结果" : "展开结果"}</Button> : null}
+            </TableCell>
           </TableRow>
-        </TableHeader>
-        <TableBody>
-          {tools.items.map((pair) => (
-            <TableRow key={pair.call_id}>
-              <TableCell className="text-xs">
-                <div className="flex items-center gap-1 font-mono">
-                  <Wrench className="h-3 w-3 text-muted-foreground" />
-                  {pair.name || pair.title || pair.call_id}
-                </div>
-                {pair.input_truncated ? (
-                  <div className="text-muted-foreground">入参已截断</div>
-                ) : null}
-              </TableCell>
-              <TableCell className="text-xs">
-                {pair.status || "—"}
-                {pair.events > 1 ? ` · ${pair.events} 事件` : ""}
-              </TableCell>
-              <TableCell className="text-right text-xs tabular-nums">
-                {formatDurationMs(pair.duration_ms)}
-              </TableCell>
-              <TableCell className="text-xs">
-                <ToolResultBody
-                  runId={runId}
-                  pair={pair}
-                  withContent={withContent}
-                  onLoad={onLoad}
-                />
-              </TableCell>
-            </TableRow>
-          ))}
-        </TableBody>
-      </Table>
-      {tools.truncated ? (
-        <p className="text-xs text-muted-foreground">
-          {tools.page_note || `仅显示前 ${tools.items.length} 次调用`}
-        </p>
-      ) : null}
-    </div>
-  );
+          {open ? <TableRow className="hover:bg-transparent"><TableCell colSpan={4} className="bg-muted/20 p-3"><ToolResultBody runId={runId} pair={pair} /></TableCell></TableRow> : null}
+        </Fragment>;
+      })}</TableBody>
+    </Table>
+    {tools.truncated ? <p className="text-xs text-muted-foreground">{tools.page_note || `仅显示前 ${tools.items.length} 次调用`}</p> : null}
+  </div>;
 }
 
 /** 原始事件：默认折叠，点开才拉（带 `include=content` 时每页 20 条）。 */
@@ -537,20 +329,15 @@ function RawEvents({ runId }: { runId: number }) {
 }
 
 function TurnDetail({ runId, turn }: { runId: number; turn: AdminContextTurn }) {
-  const [withContent, setWithContent] = useState(false);
   const context = useQuery({
-    queryKey: ["admin", "run", runId, "context", withContent ? "content" : "summary"],
+    queryKey: ["admin", "run", runId, "context", "summary"],
     queryFn: () =>
       getAdminRunContext(runId, {
-        include: withContent ? "content" : undefined,
         tool_page: 1,
         tool_page_size: 50,
       }),
-    // 拉正文是一次显式动作，切回来时保留上一份摘要，不闪骨架屏。
-    placeholderData: (previous) => previous,
   });
 
-  const loadContent = () => setWithContent(true);
   const view = contextTurnRow(turn, timeLabel);
 
   if (context.isLoading && !context.data) return <Skeleton className="h-64 w-full" />;
@@ -583,7 +370,7 @@ function TurnDetail({ runId, turn }: { runId: number; turn: AdminContextTurn }) 
         </span>
         <span className="text-xs text-muted-foreground">{view.at}</span>
         <span className="text-xs text-muted-foreground">
-          {view.state} · {view.tokens} token · 工具 {view.tools}
+          {view.state} · 工具 {view.tools}
         </span>
         {turn.load_failed ? (
           <Badge variant="destructive" className="font-normal">
@@ -592,6 +379,7 @@ function TurnDetail({ runId, turn }: { runId: number; turn: AdminContextTurn }) 
         ) : null}
       </div>
 
+      <ContextTokenStats usage={data.run?.tokens} />
       {data.gap ? (
         <p className="text-xs text-muted-foreground">{data.gap}</p>
       ) : null}
@@ -606,8 +394,7 @@ function TurnDetail({ runId, turn }: { runId: number; turn: AdminContextTurn }) 
               <SentPromptCard
                 key={prompt.id ?? `sent-${index}`}
                 prompt={prompt}
-                withContent={withContent}
-                onLoad={loadContent}
+                runId={runId}
               />
             ))}
           </div>
@@ -666,8 +453,6 @@ function TurnDetail({ runId, turn }: { runId: number; turn: AdminContextTurn }) 
         <ToolTimeline
           runId={runId}
           tools={data.tools}
-          withContent={withContent}
-          onLoad={loadContent}
         />
       </SectionBlock>
 
@@ -688,7 +473,7 @@ function TurnDetail({ runId, turn }: { runId: number; turn: AdminContextTurn }) 
                   <span>{formatChars(message.chars)} 字</span>
                   {message.recalled ? <span>已撤回</span> : null}
                 </div>
-                <p className="text-sm whitespace-pre-wrap">{message.content || "—"}</p>
+                <Markdown>{message.content || "—"}</Markdown>
               </div>
             ))}
           </div>
@@ -796,8 +581,8 @@ export function AdminContextSessionPage() {
 
   useEffect(() => {
     if (turnRunId == null) return;
-    detailRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-    detailRef.current?.focus({ preventScroll: true });
+    // 换轮只重置抽屉正文，列表保持原来的滚动位置。
+    detailRef.current?.scrollTo({ top: 0 });
   }, [turnRunId]);
 
   const defaultPair = pickAdjacentTurnPair(turns);
@@ -858,64 +643,63 @@ export function AdminContextSessionPage() {
     <div className="space-y-4">
       <PageHeader title="上下文会话" back={{ to: `/admin/agents/${agentId}?tab=context` }} />
 
-      <Card className="overflow-hidden">
-        <CardHeader>
-          <div className="flex flex-wrap items-center gap-2">
-            <CardTitle className="font-mono text-sm break-all">
+      <Card>
+        <CardHeaderRow>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <CardTitle className="break-all font-mono text-xs">
               {view.copyValue ?? view.sessionKey}
             </CardTitle>
             {view.copyValue ? (
-              <CopyButton value={view.copyValue} label="复制会话 id" variant="ghost" />
+              <CopyButton value={view.copyValue} label="复制会话 id" variant="ghost" className="h-7 text-xs" />
             ) : null}
-            <span
-              className={cn(
-                "text-xs",
-                view.environmentMuted ? "text-muted-foreground" : "text-foreground"
-              )}
-            >
-              {view.environment}
-            </span>
           </div>
-        </CardHeader>
-        <CardContent className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border bg-border sm:grid-cols-3 xl:grid-cols-4">
-          <div>
-            <div className="h-full bg-card p-3">
-              <div className="mb-1 text-xs text-muted-foreground">会话时间</div>
-              <div className="text-sm font-medium">{view.range}</div>
-              <div className="mt-1 text-xs text-muted-foreground">持续 {view.duration}</div>
-            </div>
-          </div>
-          <div>
-            <div className="h-full bg-card p-3">
+          <Badge variant="outline" className={cn("whitespace-nowrap font-normal", view.environmentMuted && "text-muted-foreground")}>
+            {view.environment}
+          </Badge>
+        </CardHeaderRow>
+        <CardContent className="space-y-4">
+          <div className="grid grid-cols-2 gap-x-6 gap-y-4 pt-2 sm:grid-cols-4">
+            <div>
               <div className="mb-1 text-xs text-muted-foreground">轮次</div>
-              <div className="text-lg font-semibold tabular-nums">{view.turns}</div>
+              <div className="text-xl font-semibold tabular-nums">{view.turns}</div>
               {detail.turns_total !== turns.length ? <div className="mt-1 text-xs text-muted-foreground">当前显示 {turns.length} 轮</div> : null}
             </div>
-          </div>
-          <div>
-            <div className="h-full bg-card p-3"><div className="mb-1 text-xs text-muted-foreground">Prompt 注入</div><div className="text-sm font-medium">{view.injection}</div></div>
-          </div>
-          <div>
-            <div className="h-full bg-card p-3"><div className="mb-1 text-xs text-muted-foreground">静态段变更</div><div className="text-sm font-medium">{staticRebuilds} 次</div></div>
-          </div>
-          <div>
-            <div className="h-full bg-card p-3"><div className="mb-1 text-xs text-muted-foreground">Token</div><div className="text-sm font-medium tabular-nums">{view.tokenTotal}</div><div className="mt-1 text-xs text-muted-foreground">{view.tokenDelta}</div></div>
-          </div>
-          <div>
-            <div className="h-full bg-card p-3">
-              <div className="mb-1 text-xs text-muted-foreground">最近结论</div>
-              <div className="text-sm" title={view.verdictFull ?? undefined}>{truncateText(view.verdictFull, 72) || "—"}</div>
+            <div>
+              <div className="mb-1 text-xs text-muted-foreground">持续时间</div>
+              <div className="text-sm font-medium tabular-nums">{view.duration}</div>
+            </div>
+            <div>
+              <div className="mb-1 text-xs text-muted-foreground">Prompt 注入</div>
+              <div className="text-sm font-medium tabular-nums">新会话 {formatChars(detail.session.full_used)}</div>
+              <div className="mt-1 text-xs tabular-nums text-muted-foreground">续用 {formatChars(detail.session.resume_used)}</div>
+            </div>
+            <div>
+              <div className="mb-1 text-xs text-muted-foreground">静态段变更</div>
+              <div className="text-xl font-semibold tabular-nums">{staticRebuilds}<span className="ml-1 text-xs font-normal text-muted-foreground">次</span></div>
             </div>
           </div>
-          <div>
-            <div className="h-full bg-card p-3"><div className="mb-1 text-xs text-muted-foreground">Listener</div><div className="font-mono text-xs">{view.listenerVersion}</div></div>
+          <Separator />
+          <ContextTokenStats usage={detail.session.usage} />
+          <Separator />
+          <div className="flex flex-wrap justify-between gap-x-6 gap-y-3 text-xs">
+            <div className="space-y-1">
+              <div className="flex flex-wrap gap-x-2 gap-y-1 tabular-nums">
+                <span>{timeLabel(detail.session.first_at)}</span>
+                <span className="text-muted-foreground">→ {timeLabel(detail.session.last_at)}</span>
+              </div>
+              <div className="text-muted-foreground">持续 {view.duration}</div>
+            </div>
+            <div className="max-w-full space-y-1 sm:max-w-[45%]">
+              <div className="text-muted-foreground">最近结论</div>
+              <div className="break-words" title={view.verdictFull ?? undefined}>{truncateText(view.verdictFull, 72) || "—"}</div>
+            </div>
           </div>
         </CardContent>
       </Card>
 
       <Card>
         <CardHeaderRow>
-          <CardTitle className="text-sm">轮次（最近一轮在前）</CardTitle>
+          <CardTitle className="text-sm">轮次 <span className="ml-1 font-normal text-muted-foreground">{formatChars(detail.turns_total)}</span></CardTitle>
           <div className="flex items-center gap-2">
             <Button
               size="sm"
@@ -935,16 +719,16 @@ export function AdminContextSessionPage() {
         </CardHeaderRow>
         <CardContent>
           {turns.length ? (
-            <Table>
-              <TableHeader>
+            <Table className="min-w-[680px] table-fixed">
+              <TableHeader className="bg-muted/40 [&_th]:whitespace-nowrap">
                 <TableRow>
-                  <TableHead className="w-8" />
-                  <TableHead>时间</TableHead>
-                  <TableHead>run</TableHead>
-                  <TableHead>变体</TableHead>
-                  <TableHead>来源</TableHead>
-                  <TableHead className="text-right tabular-nums">token</TableHead>
-                  <TableHead className="text-right tabular-nums">工具</TableHead>
+                  <TableHead className="w-10"><span className="sr-only">选择对比</span></TableHead>
+                  <TableHead className="w-32">时间</TableHead>
+                  <TableHead className="w-20">Run</TableHead>
+                  <TableHead className="w-16">变体</TableHead>
+                  <TableHead className="w-24">来源</TableHead>
+                  <TableHead className="w-36">Token 用量</TableHead>
+                  <TableHead className="w-14 text-right tabular-nums">工具</TableHead>
                   <TableHead>结论</TableHead>
                 </TableRow>
               </TableHeader>
@@ -979,13 +763,17 @@ export function AdminContextSessionPage() {
                           </Button>
                         ) : null}
                       </TableCell>
-                      <TableCell className="text-xs text-muted-foreground">{row.at}</TableCell>
-                      <TableCell className="font-mono text-xs">{row.runId}</TableCell>
+                      <TableCell className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">{row.at}</TableCell>
+                      <TableCell className="font-mono text-xs">
+                        <Button variant="link" size="sm" className="h-auto p-0 font-mono text-xs" disabled={turn.run_id == null} aria-label={`查看轮次 ${row.runId}`} onClick={(event) => { event.stopPropagation(); selectTurn(turn.run_id); }}>
+                          {row.runId}
+                        </Button>
+                      </TableCell>
                       <TableCell>
                         {row.variant ? (
                           <Badge
                             variant={VARIANT_BADGE_VARIANT[row.variant.tone] ?? "outline"}
-                            className="font-normal"
+                            className="whitespace-nowrap font-normal"
                             title={row.variant.hint}
                           >
                             {row.variant.label}
@@ -995,16 +783,14 @@ export function AdminContextSessionPage() {
                         )}
                       </TableCell>
                       <TableCell className="text-xs" title={turn.origin}>
-                        {row.origin}
+                        <div className="truncate">{row.origin}</div>
                       </TableCell>
-                      <TableCell className="text-right text-xs tabular-nums">
-                        {row.tokens}
-                      </TableCell>
+                      <TableCell><ContextTokenStats usage={turn.usage} compact /></TableCell>
                       <TableCell className="text-right text-xs tabular-nums">
                         {row.tools}
                       </TableCell>
                       <TableCell className="max-w-[18rem] text-xs">
-                        <span title={turn.verdict ?? undefined}>{row.verdict}</span>
+                        <span className="line-clamp-2 break-all" title={turn.verdict ?? undefined}>{row.verdict}</span>
                       </TableCell>
                     </TableRow>
                   );
@@ -1017,57 +803,40 @@ export function AdminContextSessionPage() {
         </CardContent>
       </Card>
 
-      <div
-        ref={detailRef}
-        tabIndex={-1}
-        className="outline-none"
-        onKeyDown={(event) => {
-          if (event.key === "ArrowDown") {
-            event.preventDefault();
-            stepTurn(1);
-          } else if (event.key === "ArrowUp") {
-            event.preventDefault();
-            stepTurn(-1);
-          }
-        }}
-      >
-        {activeTurn && activeTurn.run_id != null ? (
-          <Card>
-            <CardHeader>
-              <div className="flex items-center justify-between gap-2">
-                <CardTitle className="text-sm">第 {activeIndex + 1} 轮详情</CardTitle>
-                <div className="flex items-center gap-1">
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    aria-label="上一轮"
-                    disabled={turns.slice(0, activeIndex).every((turn) => turn.run_id == null)}
-                    onClick={() => stepTurn(-1)}
-                  >
-                    <ChevronUp />
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    aria-label="下一轮"
-                    disabled={turns
-                      .slice(activeIndex + 1)
-                      .every((turn) => turn.run_id == null)}
-                    onClick={() => stepTurn(1)}
-                  >
-                    <ChevronDown />
-                  </Button>
-                </div>
+      <Sheet open={activeTurn?.run_id != null} onOpenChange={(open) => { if (!open) selectTurn(null); }}>
+        <SheetContent
+          side="right"
+          className="flex w-full flex-col gap-0 p-0 sm:max-w-3xl"
+          onKeyDown={(event) => {
+            if ((event.target as HTMLElement).closest("input, textarea, select, [contenteditable=true]")) return;
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+              event.preventDefault();
+              stepTurn(event.key === "ArrowDown" ? 1 : -1);
+            }
+          }}
+        >
+          <SheetHeader className="shrink-0 border-b px-5 py-4 pr-12 text-left">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <SheetTitle className="text-base">轮次详情 <span className="ml-1 font-mono text-sm text-muted-foreground">#{activeTurn?.run_id}</span></SheetTitle>
+              <div className="flex items-center gap-1">
+                <span className="mr-2 text-xs tabular-nums text-muted-foreground">{activeIndex + 1} / {turns.length}</span>
+                <Button size="sm" variant="outline" aria-label="上一轮" disabled={activeIndex <= 0 || turns.slice(0, activeIndex).every((turn) => turn.run_id == null)} onClick={() => stepTurn(-1)}>
+                  <ChevronUp />上一轮
+                </Button>
+                <Button size="sm" variant="outline" aria-label="下一轮" disabled={activeIndex < 0 || turns.slice(activeIndex + 1).every((turn) => turn.run_id == null)} onClick={() => stepTurn(1)}>
+                  <ChevronDown />下一轮
+                </Button>
               </div>
-            </CardHeader>
-            <CardContent>
-              <TurnDetail runId={activeTurn.run_id} turn={activeTurn} />
-            </CardContent>
-          </Card>
-        ) : (
-          <EmptyCard state={{ title: "选一轮看详情", hint: "点上面任意一行，或用 ↑ ↓ 换轮。" }} />
-        )}
-      </div>
+            </div>
+            <SheetDescription className="text-xs">{activeTurn ? timeLabel(activeTurn.at ?? activeTurn.started_at) : ""} · 最近一轮在前</SheetDescription>
+          </SheetHeader>
+          <div ref={detailRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-5">
+            {activeTurn?.run_id != null ? (
+              <TurnDetail key={activeTurn.run_id} runId={activeTurn.run_id} turn={activeTurn} />
+            ) : null}
+          </div>
+        </SheetContent>
+      </Sheet>
 
       <Sheet open={diffOpen} onOpenChange={setDiffOpen}>
         <SheetContent side="right" className="w-full sm:max-w-4xl">

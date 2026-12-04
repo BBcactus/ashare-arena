@@ -101,7 +101,7 @@ class ContestAnnouncement:
     """一条已下发的比赛通知（从事件记录读出的只读快照）。
 
     事实来源是事件中枢而不是 `contest` 行：`contest.announced` 事件落库即
-    「该 agent 已收到本场提示词」，`dedupe_key` 保证同场同人只有一条。
+    「该 agent 已下发本场提示词」；自动开赛通知同场同人去重，管理员主动推送按请求批次去重。
     """
 
     agent_id: UUID
@@ -128,7 +128,7 @@ class ContestRepositoryPort(Protocol):
     async def save_entry(self, entry: ContestEntry) -> None: ...
 
     async def list_announcements(self, contest_id: int) -> list[ContestAnnouncement]:
-        """本场已下发的通知（`contest.announced` 事件），每人一条，按下发先后。"""
+        """本场已下发的通知（`contest.announced` 事件），按下发先后；同人可有多个主动推送批次。"""
         ...
 
     async def save_agent_records(self, records: list[AgentRecord]) -> int: ...

@@ -6,6 +6,7 @@ import { ADMIN_NAV, findAdminNav } from "@/components/admin/admin-nav";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ErrorBoundary } from "@/components/ui/error-boundary";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import {
   adminMeQueryOptions,
   logoutAdmin,
@@ -143,8 +144,8 @@ export function AdminLayout() {
 
         <main className="min-w-0 flex-1 p-4 md:overflow-y-auto">
           <div className="mx-auto w-full max-w-[1200px]">
-            <ErrorBoundary key={location.pathname + location.search}>
-              <Outlet />
+            <ErrorBoundary key={location.pathname}>
+              <TooltipProvider delayDuration={300}><Outlet /></TooltipProvider>
             </ErrorBoundary>
           </div>
         </main>

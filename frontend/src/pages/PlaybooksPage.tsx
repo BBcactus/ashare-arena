@@ -270,9 +270,9 @@ export function PlaybooksPage() {
                       <TableCell className="text-xs text-muted-foreground">
                         {labelOf(STRATEGY_STATUS_LABEL, playbook.status)}
                       </TableCell>
-                      <TableCell className="text-right tabular-nums">
+                      <TableCell>
                         {mine ? (
-                          <div className="flex justify-end gap-1">
+                          <div className="flex justify-start gap-1">
                             <Button
                               size="sm"
                               variant="ghost"

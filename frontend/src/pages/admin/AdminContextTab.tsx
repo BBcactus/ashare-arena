@@ -3,7 +3,7 @@ import { EmptyState, ErrorState } from "@/components/market/data-state";
 /**
  * Agent 详情 · 上下文管理 tab（item 243 S3）。
  *
- * 一行一个 **CLI 会话**（不是一轮）：会话 id / 起止 / 轮数 / 注入计数 / 换会话原因 /
+ * 一行一个 **CLI 会话**（不是一轮）：会话 id 与轮数 / 起止 / 注入计数 / 换会话原因 /
  * token / 来源 / 端口。点行进 session 详情（`/admin/agents/:id/context/:sessionKey`）。
  * 契约来源 `docs/design/agent-context-management.md` §6.2，字段逐字对齐
  * `app/agent/application/context_audit.py` 的 `session_item`。
@@ -12,19 +12,22 @@ import { EmptyState, ErrorState } from "@/components/market/data-state";
  */
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import {
   Inbox,
   RefreshCw,
   ShieldAlert,
 } from "lucide-react";
 
+import { ContextTokenStats } from "@/components/agents/context-token-stats";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { CopyButton } from "@/components/ui/copy-button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { SegmentedControl } from "@/components/ui/segmented-control";
 import { CursorPagination } from "@/components/ui/pagination";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
@@ -105,26 +108,59 @@ function EmptyCard({
   );
 }
 
-function SessionCell({ item }: { item: AdminContextSessionItem }) {
+function SessionCell({ item, href }: { item: AdminContextSessionItem; href: string }) {
   const view = contextSessionRow(item, (iso) =>
     formatBeijingTime(iso, { date: true, fallback: "—" })
   );
   return (
     <div className="min-w-0 space-y-0.5">
       <div className="flex items-center gap-1">
-        <span className="font-mono text-xs" title={view.copyValue ?? view.sessionId}>
+        <Link to={href} className="font-mono text-xs font-medium underline-offset-4 hover:underline focus-visible:underline" title={view.copyValue ?? view.sessionId} onClick={(event) => event.stopPropagation()}>
           {view.sessionId}
-        </span>
+        </Link>
         {view.copyValue ? (
-          <CopyButton
-            value={view.copyValue}
-            label="复制会话 id"
-            variant="ghost"
-            className="h-6 px-1 text-xs"
-          />
+          <span title="复制会话 id" aria-label="复制会话 id" onClick={(event) => event.stopPropagation()}>
+            <CopyButton
+              value={view.copyValue}
+              label=""
+              variant="ghost"
+              className="h-5 w-5 p-1 [&_svg]:size-3"
+            />
+          </span>
         ) : null}
       </div>
       <div className="text-xs text-muted-foreground">{view.turns} 轮</div>
+    </div>
+  );
+}
+
+/** 长来源只在展开层展示，避免 UUID 撑开整张表。 */
+function SessionOrigins({ origins }: { origins: ReturnType<typeof contextSessionRow>["origins"] }) {
+  if (!origins.length) return <span className="text-muted-foreground">—</span>;
+  return (
+    <div className="flex flex-wrap items-center gap-1">
+      {origins.slice(0, 2).map((origin) => (
+        <Badge key={origin.origin} variant="secondary" className="max-w-full gap-1 whitespace-nowrap font-normal" title={`${origin.label} · ${origin.count}`}>
+          <span className="max-w-16 truncate">{origin.label}</span>
+          <span className="tabular-nums text-muted-foreground">{origin.count}</span>
+        </Badge>
+      ))}
+      <Popover>
+        <PopoverTrigger asChild>
+          <Button variant="ghost" size="sm" className="h-6 px-1 text-xs text-muted-foreground" aria-label="查看全部来源" onClick={(event) => event.stopPropagation()}>
+            {origins.length > 2 ? `+${origins.length - 2}` : "详情"}
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent align="end" className="w-80 max-w-[calc(100vw-2rem)] space-y-2" onClick={(event) => event.stopPropagation()}>
+          <div className="text-xs font-medium">来源</div>
+          {origins.map((origin) => (
+            <div key={origin.origin} className="flex items-start justify-between gap-3 text-xs">
+              <span className="min-w-0 break-all" title={origin.origin}>{origin.label}</span>
+              <span className="shrink-0 tabular-nums text-muted-foreground">{origin.count} 轮</span>
+            </div>
+          ))}
+        </PopoverContent>
+      </Popover>
     </div>
   );
 }
@@ -211,10 +247,10 @@ export function ContextTab({ agentId }: { agentId: AgentId }) {
 
   return (
     <div className="space-y-3">
-      <div className="flex flex-wrap items-end gap-2">
+      <div className="flex flex-wrap items-end gap-x-3 gap-y-2">
         <div className="space-y-1">
           <Label htmlFor="context-from" className="text-xs">
-            从
+            开始时间
           </Label>
           <Input
             id="context-from"
@@ -229,7 +265,7 @@ export function ContextTab({ agentId }: { agentId: AgentId }) {
         </div>
         <div className="space-y-1">
           <Label htmlFor="context-to" className="text-xs">
-            到
+            结束时间
           </Label>
           <Input
             id="context-to"
@@ -257,24 +293,12 @@ export function ContextTab({ agentId }: { agentId: AgentId }) {
             }}
           />
         </div>
-        <div className="flex items-center gap-1">
-          {TRANSPORT_OPTIONS.map((option) => (
-            <Button
-              key={option.value || "all"}
-              size="sm"
-              variant={filters.transport === option.value ? "default" : "outline"}
-              onClick={() => {
-                setFilters((previous) => ({
-                  ...previous,
-                  transport: option.value,
-                }));
-                resetPage();
-              }}
-            >
-              {option.label}
-            </Button>
-          ))}
-        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-3">
+        <SegmentedControl options={TRANSPORT_OPTIONS} value={filters.transport} onValueChange={(transport) => {
+          setFilters((previous) => ({ ...previous, transport }));
+          resetPage();
+        }} />
         <div className="flex items-center gap-2">
           <Switch
             id="context-only-new"
@@ -313,17 +337,16 @@ export function ContextTab({ agentId }: { agentId: AgentId }) {
         />
       ) : (
         <>
-          <Table>
-            <TableHeader>
+          <Table className="min-w-[760px] table-fixed [&_td]:py-3">
+            <TableHeader className="bg-muted/40 [&_th]:whitespace-nowrap">
               <TableRow>
-                <TableHead>会话</TableHead>
-                <TableHead>起止 / 时长</TableHead>
-                <TableHead className="text-right tabular-nums">轮数</TableHead>
-                <TableHead>注入</TableHead>
-                <TableHead>换会话原因</TableHead>
-                <TableHead className="text-right tabular-nums">token</TableHead>
-                <TableHead>来源</TableHead>
-                <TableHead>端口</TableHead>
+                <TableHead className="w-[13%]">会话 / 轮数</TableHead>
+                <TableHead className="w-[19%]">起止 / 时长</TableHead>
+                <TableHead className="w-[10%]">注入</TableHead>
+                <TableHead className="w-[18%]">换会话原因</TableHead>
+                <TableHead className="w-[14%] text-right tabular-nums">Token</TableHead>
+                <TableHead className="w-[15%]">来源</TableHead>
+                <TableHead className="w-[11%]">端口</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -338,44 +361,25 @@ export function ContextTab({ agentId }: { agentId: AgentId }) {
                     onClick={() => openSession(item)}
                   >
                     <TableCell>
-                      <SessionCell item={item} />
+                      <SessionCell item={item} href={`/admin/agents/${agentId}/context/${encodeURIComponent(item.session_key)}`} />
                     </TableCell>
-                    <TableCell className="text-xs text-muted-foreground">
-                      <div>{view.range}</div>
-                      <div>{view.duration}</div>
+                    <TableCell className="whitespace-nowrap text-xs tabular-nums" title={view.range}>
+                      <div>{formatBeijingTime(item.first_at, { date: true, fallback: "—" })}</div>
+                      <div className="text-muted-foreground">→ {formatBeijingTime(item.last_at, { date: true, fallback: "—" })}</div>
+                      <div className="mt-1 text-muted-foreground">{view.duration}</div>
                     </TableCell>
-                    <TableCell className="text-right tabular-nums">
-                      {view.turns}
+                    <TableCell className="whitespace-nowrap text-xs" title={view.injection}>
+                      <div>新会话 <span className="tabular-nums">{item.full_used}</span></div>
+                      <div className="mt-1 text-muted-foreground">续用 <span className="tabular-nums">{item.resume_used}</span></div>
                     </TableCell>
-                    <TableCell className="text-xs">
-                      <div>{view.injection}</div>
-                    </TableCell>
-                    <TableCell className="max-w-[16rem] text-xs">
-                      <span title={view.verdictFull ?? undefined}>
+                    <TableCell className="text-xs leading-relaxed">
+                      <span className="line-clamp-2 break-all" title={view.verdictFull ?? undefined}>
                         {view.verdict}
                       </span>
                     </TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">
-                      <div>{view.tokenTotal}</div>
-                      <div className="text-muted-foreground">{view.tokenDelta}</div>
-                    </TableCell>
+                    <TableCell><ContextTokenStats usage={item.usage} compact /></TableCell>
                     <TableCell>
-                      <div className="flex flex-wrap gap-1">
-                        {view.origins.length ? (
-                          view.origins.map((origin) => (
-                            <Badge
-                              key={origin.origin}
-                              variant="outline"
-                              className="font-normal"
-                              title={origin.origin}
-                            >
-                              {origin.label} {origin.count}
-                            </Badge>
-                          ))
-                        ) : (
-                          <span className="text-xs text-muted-foreground">—</span>
-                        )}
-                      </div>
+                      <SessionOrigins origins={view.origins} />
                     </TableCell>
                     <TableCell className="text-xs">
                       <div
@@ -383,7 +387,8 @@ export function ContextTab({ agentId }: { agentId: AgentId }) {
                           view.environmentMuted && "text-muted-foreground"
                         )}
                       >
-                        {view.environment}
+                        <div className="truncate" title={view.environment}>{[item.transport.toUpperCase(), item.cli].filter(Boolean).join(" · ") || "—"}</div>
+                        <div className="mt-1 truncate text-muted-foreground" title={view.listenerVersion}>{view.listenerVersion}</div>
                       </div>
                       {item.load_failed > 0 ? (
                         <div className="text-destructive">

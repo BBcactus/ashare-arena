@@ -1,4 +1,7 @@
-import { CopyButton } from "@/components/ui/copy-button";
+import { RowActions, TableIdentity } from "@/components/admin/table-presentation";
+import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
+import { SegmentedControl } from "@/components/ui/segmented-control";
+import { SearchInput } from "@/components/ui/search-input";
 import type { AgentId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { useMemo, useState } from "react";
@@ -23,7 +26,6 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
   TableBody,
@@ -65,6 +67,7 @@ function accountKind(account: AdminAccount) {
 
 export function AdminAccountsPage() {
   const queryClient = useQueryClient();
+  const [keyword, setKeyword] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [createOpen, setCreateOpen] = useState(false);
   const [removeTarget, setRemoveTarget] = useState<AdminAccount | null>(null);
@@ -97,7 +100,7 @@ export function AdminAccountsPage() {
       map.set(user.principal_id, user.username);
     }
     for (const agent of agents.data?.items ?? []) {
-      map.set(agent.principal_id, `agent ${agent.agent_id} · ${agent.name}`);
+      map.set(agent.principal_id, agent.name);
     }
     return map;
   }, [users.data, agents.data]);
@@ -151,6 +154,8 @@ export function AdminAccountsPage() {
   });
 
   const items = (accounts.data?.items ?? []).filter((account) => {
+    const key = keyword.trim().toLowerCase();
+    if (key && ![account.name, account.account_id, owners.get(account.principal_id) ?? "", ...account.bound_agent_ids].some((value) => value.toLowerCase().includes(key))) return false;
     if (filter === "archived") return account.archived;
     if (account.archived) return false;
     if (filter === "contest") return account.contest_id !== null;
@@ -162,101 +167,65 @@ export function AdminAccountsPage() {
     <div className="space-y-4">
       <PageHeader title="账户管理" />
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1">
-          {FILTERS.map((item) => (
-            <Button
-              key={item.value}
-              size="sm"
-              variant={filter === item.value ? "secondary" : "ghost"}
-              onClick={() => setFilter(item.value)}
-            >
-              {item.label}
-            </Button>
-          ))}
-        </div>
+        <SegmentedControl options={FILTERS} value={filter} onValueChange={setFilter} />
+        <div className="flex flex-wrap items-center gap-2">
+          <SearchInput value={keyword} onChange={(event) => setKeyword(event.target.value)} placeholder="搜索账户 / 归属 / ID" aria-label="搜索账户" />
         <Button size="sm" onClick={() => setCreateOpen(true)}>
           <Plus />
           新建账户
         </Button>
+        </div>
       </div>
 
       <Card>
         <CardHeader>
-          <CardTitle className="text-sm">账户</CardTitle>
+          <CardTitle className="text-sm">账户 <span className="ml-1 font-normal text-muted-foreground">{items.length}</span></CardTitle>
         </CardHeader>
         <CardContent><div className="-mx-4 -mb-4">
           {accounts.isLoading ? (
-            <div className="p-4">
-              <Skeleton className="h-24 w-full" />
-            </div>
+            <TableSkeleton rows={6} />
+          ) : accounts.isError ? (
+            <ErrorState message={accounts.error.message} onRetry={() => void accounts.refetch()} />
           ) : items.length === 0 ? (
-            <p className="p-4 text-sm text-muted-foreground">没有账户</p>
+            <EmptyState message="没有符合条件的账户" />
           ) : (
-            <Table>
+            <Table mobileLayout="cards" className="table-fixed min-w-[850px]">
               <TableHeader>
                 <TableRow>
-                  <TableHead>账户</TableHead>
-                  <TableHead>归属</TableHead>
-                  <TableHead className="text-right tabular-nums">初始本金</TableHead>
-                  <TableHead className="text-right tabular-nums">现金</TableHead>
-                  <TableHead className="text-right tabular-nums">可用</TableHead>
-                  <TableHead className="text-right tabular-nums">操作</TableHead>
+                  <TableHead className="w-[32%]">账户</TableHead>
+                  <TableHead className="w-[18%]">归属</TableHead>
+                  <TableHead className="w-[100px]">初始本金</TableHead>
+                  <TableHead className="w-[100px]">现金</TableHead>
+                  <TableHead className="w-[100px]">可用</TableHead>
+                  <TableHead className="w-[150px]">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {items.map((account) => (
                   <TableRow key={account.account_id}>
                     <TableCell>
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-sm">{account.name}</span>
-                        {account.archived ? (
-                          <Badge
-                            variant="outline"
-                            className="text-[10px] font-normal"
-                          >
-                            已归档
-                          </Badge>
-                        ) : null}
-                        {account.contest_id !== null ? (
-                          <Badge
-                            variant="secondary"
-                            className="text-[10px] font-normal"
-                          >
-                            比赛 #{account.contest_id}
-                          </Badge>
-                        ) : null}
-                      </div>
-                      <div className="text-[11px] text-muted-foreground">
-                        <CopyButton value={account.account_id} label="复制账户 ID" variant="ghost" className="h-6 px-1 text-xs" />
-                        {account.bound_agent_ids.length
-                          ? ` · agent ${account.bound_agent_ids.join(", ")}`
-                          : ""}
-                      </div>
-                    </TableCell>
-                    <TableCell className="text-sm">
-                      <div className="flex items-center gap-1">
-                        <span>{accountKind(account)}</span>
-                        <span className="text-muted-foreground">·</span>
-                        <span
-                          className="max-w-[180px] truncate"
-                          title={owners.get(account.principal_id)}
-                        >
-                          {owners.get(account.principal_id) ??
-                            `#${account.principal_id}`}
+                      <TableIdentity name={account.name} id={account.account_id} subtitle={
+                        <span className="flex items-center gap-1.5">
+                          <Badge variant="secondary" className="text-[10px] font-normal">{accountKind(account)}{account.contest_id !== null ? ` #${account.contest_id}` : ""}</Badge>
+                          {account.archived ? <Badge variant="outline" className="text-[10px] font-normal">已归档</Badge> : null}
+                          <span className="truncate">{account.bound_agent_ids.map((id) => agents.data?.items.find((agent) => agent.agent_id === id)?.name ?? id.slice(0, 8)).join("、") || "未绑定 Agent"}</span>
                         </span>
-                      </div>
+                      } />
                     </TableCell>
-                    <TableCell className="text-right tabular-nums">
+                    <TableCell label="归属" className="truncate" title={account.principal_id}>
+                      {owners.get(account.principal_id) ?? `#${account.principal_id.slice(0, 8)}`}
+                    </TableCell>
+                    <TableCell label="初始本金" className="whitespace-nowrap text-right tabular-nums">
                       ¥{formatAmount(account.initial_capital)}
                     </TableCell>
-                    <TableCell className="text-right tabular-nums">
+                    <TableCell label="现金" className="whitespace-nowrap text-right tabular-nums">
                       ¥{formatAmount(account.cash)}
                     </TableCell>
-                    <TableCell className="text-right tabular-nums">
+                    <TableCell label="可用资金" className="whitespace-nowrap text-right tabular-nums">
                       ¥{formatAmount(account.available_cash)}
                     </TableCell>
                     <TableCell className="text-right tabular-nums">
-                      <div className="flex flex-wrap justify-end gap-1">
+                      <div className="flex items-center justify-end gap-0.5">
                         <BindButton
                           account={account}
                           agents={agents.data?.items ?? []}
@@ -265,19 +234,6 @@ export function AdminAccountsPage() {
                             bind.mutate({ id: account.account_id, agentId })
                           }
                         />
-                        {account.bound_agent_ids.map((agentId) => (
-                          <Button
-                            key={agentId}
-                            size="sm"
-                            variant="ghost"
-                            disabled={unbind.isPending}
-                            onClick={() =>
-                              unbind.mutate({ id: account.account_id, agentId })
-                            }
-                          >
-                            解绑
-                          </Button>
-                        ))}
                         <RenameButton
                           account={account}
                           pending={rename.isPending}
@@ -285,37 +241,11 @@ export function AdminAccountsPage() {
                             rename.mutate({ id: account.account_id, value })
                           }
                         />
-                        {account.archived ? (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            disabled={restore.isPending}
-                            onClick={() => restore.mutate(account.account_id)}
-                          >
-                            恢复
-                          </Button>
-                        ) : (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            disabled={archive.isPending}
-                            onClick={() => archive.mutate(account.account_id)}
-                          >
-                            归档
-                          </Button>
-                        )}
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="text-destructive"
-                          disabled={remove.isPending}
-                          onClick={() => {
-                            remove.reset();
-                            setRemoveTarget(account);
-                          }}
-                        >
-                          删除
-                        </Button>
+                        <RowActions label={account.name} actions={[
+                          ...account.bound_agent_ids.map((agentId) => ({ label: `解绑 ${agents.data?.items.find((agent) => agent.agent_id === agentId)?.name ?? agentId.slice(0, 8)}`, disabled: unbind.isPending, onSelect: () => unbind.mutate({ id: account.account_id, agentId }) })),
+                          { label: account.archived ? "恢复" : "归档", disabled: archive.isPending || restore.isPending, onSelect: () => account.archived ? restore.mutate(account.account_id) : archive.mutate(account.account_id) },
+                          { label: "删除", destructive: true, disabled: remove.isPending, onSelect: () => { remove.reset(); setRemoveTarget(account); } },
+                        ]} />
                       </div>
                     </TableCell>
                   </TableRow>

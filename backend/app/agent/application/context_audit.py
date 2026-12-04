@@ -10,6 +10,7 @@
 为什么放 application 而不是 api：这些是前端契约的语义（分段分类、摘要口径、游标），
 不是路由参数解析；放这里才能用纯函数用例守住「未发送的备选不许冒充实际发送」。
 """
+
 from __future__ import annotations
 
 import base64
@@ -20,7 +21,7 @@ from typing import Any
 
 from app.agent.application.prompt_audit import list_item
 from app.agent.listener.prompt import STATIC_SECTION_KEYS
-from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pagination import page_fact
 from app.shared.kernel.time import to_beijing_iso, to_utc
 
@@ -144,6 +145,7 @@ def session_item(aggregate: dict[str, Any]) -> dict[str, Any]:
             "delta": delta,
             "samples": int(aggregate.get("token_samples") or 0),
         },
+        "usage": aggregate.get("usage") or {},
         "origins": aggregate.get("origins") or {},
         "load_failed": int(aggregate.get("load_failed") or 0),
         # 最近一次「实际发送的全量」的 verdict；全是续用则 null（不猜）
@@ -227,6 +229,7 @@ def turn_items(
                 ),
                 "verdict": info.get("verdict") or None,
                 "total_tokens": info.get("total_tokens"),
+                "usage": (run_payload(run) or {}).get("tokens"),
                 "load_failed": bool(info.get("load_failed")),
                 "tool_calls": tool_counts.get(batch_id),
             }
@@ -247,11 +250,7 @@ def turn_items(
 def _section_text(row: Any, section: dict[str, Any]) -> str:
     content = getattr(row, "content", "") or ""
     start, end = section.get("start"), section.get("end")
-    if (
-        isinstance(start, int)
-        and isinstance(end, int)
-        and 0 <= start < end <= len(content)
-    ):
+    if isinstance(start, int) and isinstance(end, int) and 0 <= start < end <= len(content):
         return content[start:end]
     return ""
 
@@ -277,6 +276,7 @@ def _sections(row: Any, *, include_content: bool) -> list[dict[str, Any]]:
         if include_content:
             text = _section_text(row, raw)
             item["text"] = text[:MAX_HARD_TEXT_CHARS]
+            item["truncated"] = item["truncated"] or len(text) > MAX_HARD_TEXT_CHARS
         out.append(item)
     return out
 
@@ -292,18 +292,12 @@ def prompt_context(row: Any, *, include_content: bool) -> dict[str, Any]:
         "sent": bool(getattr(row, "used", False)),
         "sections": sections,
         "segment_totals": {
-            "static_chars": sum(
-                item["chars"] for item in sections if item["segment"] == "static"
-            ),
+            "static_chars": sum(item["chars"] for item in sections if item["segment"] == "static"),
             "dynamic_chars": sum(
                 item["chars"] for item in sections if item["segment"] == "dynamic"
             ),
-            "static_sections": sum(
-                1 for item in sections if item["segment"] == "static"
-            ),
-            "dynamic_sections": sum(
-                1 for item in sections if item["segment"] == "dynamic"
-            ),
+            "static_sections": sum(1 for item in sections if item["segment"] == "static"),
+            "dynamic_sections": sum(1 for item in sections if item["segment"] == "dynamic"),
         },
     }
     if include_content:
@@ -314,6 +308,14 @@ def prompt_context(row: Any, *, include_content: bool) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------- 消息 / 事件
+
+
+def prompt_section(row: Any, index: int) -> dict[str, Any]:
+    """按段返回正文；区间在 Python 按 Unicode 码点切片，避免浏览器 UTF-16 偏移。"""
+    sections = _sections(row, include_content=True)
+    if index < 0 or index >= len(sections):
+        raise NotFound("分段不存在")
+    return sections[index]
 
 
 def message_item(row: Any, *, include_content: bool) -> dict[str, Any]:
@@ -359,17 +361,13 @@ def _clip_json(value: Any, *, include_content: bool) -> tuple[Any, bool]:
         text = json.dumps(value, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         text = str(value)
-    limit = (
-        MAX_HARD_TEXT_CHARS if include_content else MAX_TOOL_INPUT_PREVIEW_CHARS
-    )
+    limit = MAX_HARD_TEXT_CHARS if include_content else MAX_TOOL_INPUT_PREVIEW_CHARS
     if len(text) <= limit:
         return value, False
     return text[:limit], True
 
 
-def pair_tool_events(
-    events: list[Any], *, include_content: bool
-) -> list[dict[str, Any]]:
+def pair_tool_events(events: list[Any], *, include_content: bool) -> list[dict[str, Any]]:
     """`tool_call` + `tool_result` 按 call_id 配对；缺结果/缺调用都保留成一条，不丢。"""
     pairs: dict[str, dict[str, Any]] = {}
     order: list[str] = []
@@ -576,9 +574,7 @@ def run_context_payload(
     alternates = [row for row in prompts if not bool(getattr(row, "used", False))]
     batch_ids = sorted({str(getattr(row, "batch_id", "") or "") for row in prompts} - {""})
     user_messages = [row for row in messages if getattr(row, "role", "") == "user"]
-    assistant_messages = [
-        row for row in messages if getattr(row, "role", "") == "agent"
-    ]
+    assistant_messages = [row for row in messages if getattr(row, "role", "") == "agent"]
 
     gaps: list[str] = []
     if not sent:
@@ -592,14 +588,11 @@ def run_context_payload(
         "run": run_payload(run),
         "batch_ids": batch_ids,
         "sent": [prompt_context(row, include_content=include_content) for row in sent],
-        "alternates": [
-            prompt_context(row, include_content=include_content) for row in alternates
-        ],
+        "alternates": [prompt_context(row, include_content=include_content) for row in alternates],
         "messages": {
             "user": [message_item(row, include_content=include_content) for row in user_messages],
             "assistant": [
-                message_item(row, include_content=include_content)
-                for row in assistant_messages
+                message_item(row, include_content=include_content) for row in assistant_messages
             ],
         },
         "tools": tool_payload(

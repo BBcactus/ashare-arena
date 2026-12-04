@@ -235,7 +235,7 @@ class SqlContestRepository:
         return [_entry(row) for row in rows]
 
     async def list_announcements(self, contest_id: int) -> list[ContestAnnouncement]:
-        """读回 `contest.announced` 事件：每人一条，事件 id 升序即下发先后。
+        """读回 `contest.announced` 事件：事件 id 升序，下发状态由用例按人取最近一次。
 
         `subject_id` 是文本列，用 `str(contest_id)` 命中 `(subject_type, subject_id)` 索引。
         """

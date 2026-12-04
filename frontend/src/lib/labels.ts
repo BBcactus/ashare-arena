@@ -806,3 +806,11 @@ export const PROMPT_DIFF_STATUS_LABEL: Record<string, string> = {
   changed: "有变化",
   missing: "段缺失",
 };
+
+
+export const CONFIG_GROUP_LABEL: Record<string, string> = {
+  agent: "Agent 设置", risk: "风控设置", system: "系统设置", contest: "比赛设置",
+};
+export const CONFIG_VALUE_TYPE_LABEL: Record<string, string> = {
+  int: "整数", float: "小数", bool: "开关", str: "文本", list: "列表", dict: "对象", json: "结构化数据",
+};

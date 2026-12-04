@@ -13,6 +13,17 @@ from app.shared.infra.columns import AMOUNT, ID, PCT, RATIO, TEXT, TZ
 from app.shared.infra.db import Base
 
 
+class ContestPromptPreset(Base):
+    __tablename__ = "contest_prompt_preset"
+
+    key: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    text: Mapped[str] = mapped_column(TEXT, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
 class Contest(Base):
     __tablename__ = "contest"
     __table_args__ = (Index("ix_contest_status_start", "status", "start_date"),)

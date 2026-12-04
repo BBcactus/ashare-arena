@@ -331,7 +331,7 @@ owner 发言（origin=human:N → access=full）
 
 - Header：完整 session id（复制）、cli/transport、首末时间、轮数、token 曲线（可选迷你折线）、static hash 变更次数、最近 verdict、listener_version。
 - 轮次表：时间 / run / 来源+access / used 变体（全量/续用）/ 字数 / tool 调用数 / 状态（state/outcome）/ 查看。
-- 点击行进入单轮详情；支持键盘上下切换（观察连续行为时不用来回点）。
+- 点击行打开右侧单轮详情抽屉；抽屉标题和前后轮按钮固定，正文独立滚动，关闭保留轮次列表位置。支持键盘上下切换，`?turn=<run_id>` 深链直接打开抽屉；换轮重置正文及按需加载状态，避免沿用上一轮内容。
 
 ### 6.4 单轮详情
 
@@ -428,3 +428,12 @@ owner 发言（origin=human:N → access=full）
 4. **S4 的行为影响未知**：删掉 memory/recent 后 agent 是否仍会稳定调用 `desk_get`/`event_list`，需要 A/B；本文不给「一定更好」的结论。
 5. **数据只覆盖 2 个 agent、约 2 天**，38.5% 的全量占比不能直接外推到 10 agent 的稳定态；S1a 上线后应重新测同一口径。
 6. **事件表增速未测**：只确认了没有清理任务和大致的 payload 形状，没有算每天的字节数；S5 前应先跑一周统计。
+
+
+### 2026-12-03 · 分段浏览与实测用量
+
+- 参考本机 `dsh-context` 的分层浏览：轮次 → Prompt → 分段正文。分段行显示来源、字数及占比，按行读取并独立收起，标题去掉 Markdown 标记，正文由统一 Markdown 组件渲染。分段占比是字符占比，不能冒充 Token 占比。
+- 新增 `GET /api/v1/admin/runs/{run_id}/prompts/{prompt_id}/sections/{section_index}`：权限仍为 `agent:prompt:read`，校验 prompt 属于该 run；正文在服务端按 Unicode 区间切片，仅返回所选段并记录只读审计。无分段的老数据保留全文展开/收起。
+- 会话 `usage` 与轮次 `usage` 来自运行账实测字段。会话按 `(context_session_id, run_id)` 去重后累计输入、输出、缓存读取、缓存写入，排除未计量 run。SQL SUM 的 Decimal 显式转成整数，避免 envelope 序列化为字符串。原 `tokens.total/delta` 保留兼容。
+- UI 的“缓存”指缓存读取，写入数在悬浮说明中；缓存命中率复用 `cacheHitRate`：读取 ÷（输入 + 读取 + 写入），无实测或分母为零显示 `—`。
+- 后台 ErrorBoundary 的重建 key 仅含 pathname，查询参数变化不再销毁整页。换轮保留抽屉实例，仅重置正文组件；工具结果在通栏展开行渲染，固定摘要列宽。

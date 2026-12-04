@@ -1,5 +1,9 @@
+import { AdminContestPromptPresetsDialog } from "./AdminContestPromptPresetsDialog";
+import { AdminContestAnnouncementCard } from "./AdminContestAnnouncementCard";
+import { TableIdentity, TableTime } from "@/components/admin/table-presentation";
+import { Markdown } from "@/components/ui/markdown";
 import { PageHeader } from "@/components/layout/page-header";
-import { EmptyState } from "@/components/market/data-state";
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
@@ -69,7 +73,6 @@ import {
 } from "@/lib/contest-board-rules";
 import { formatAmount } from "@/lib/format";
 import { CONTEST_STATUS_LABEL, ENTRY_STATUS_LABEL, labelOf } from "@/lib/labels";
-import { formatBeijingTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
 /* 状态中文名统一用 `lib/labels.ts` 的 `CONTEST_STATUS_LABEL`，本页不再复制一份。 */
@@ -511,7 +514,9 @@ function ContestPromptCard({ contestId }: { contestId: number }) {
                 }}
               />
             )}
-            {currentText.trim() ? (
+            {currentText.trim() && !prompt.data?.editable ? (
+              <div className="max-h-80 overflow-y-auto rounded-md border bg-muted/20 p-4"><Markdown>{currentText}</Markdown></div>
+            ) : currentText.trim() ? (
               <Textarea
                 value={currentText}
                 onChange={(event) => setText(event.target.value)}
@@ -669,13 +674,15 @@ function EntriesCard({ contestId }: { contestId: number }) {
       <CardContent>
         {query.isLoading ? (
           <Skeleton className="h-16 w-full" />
+        ) : query.isError ? (
+          <ErrorState message={query.error.message} onRetry={() => void query.refetch()} />
         ) : items.length === 0 ? (
           <EmptyState message="还没有报名" />
         ) : (
-          <Table>
+          <Table mobileLayout="cards" className="table-fixed min-w-[500px]">
             <TableHeader>
               <TableRow>
-                <TableHead>agent</TableHead>
+                <TableHead>Agent</TableHead>
                 <TableHead>账户</TableHead>
                 <TableHead>状态</TableHead>
                 <TableHead>报名时间</TableHead>
@@ -685,15 +692,15 @@ function EntriesCard({ contestId }: { contestId: number }) {
             <TableBody>
               {items.map((entry) => (
                 <TableRow key={entry.id}>
-                  <TableCell>#{entry.agent_id}</TableCell>
-                  <TableCell>{entry.account_id ?? "—"}</TableCell>
-                  <TableCell>
+                  <TableCell><TableIdentity name={`Agent ${entry.agent_id.slice(0, 8)}`} id={entry.agent_id} /></TableCell>
+                  <TableCell label="账户">{entry.account_id ? <TableIdentity name={`#${entry.account_id.slice(0, 8)}`} id={entry.account_id} /> : "—"}</TableCell>
+                  <TableCell label="状态">
                     <Badge variant="outline" title={entry.status}>
                       {labelOf(ENTRY_STATUS_LABEL, entry.status)}
                     </Badge>
                   </TableCell>
-                  <TableCell className="text-muted-foreground">
-                    {formatBeijingTime(entry.joined_at, { date: true })}
+                  <TableCell label="报名时间">
+                    <TableTime value={entry.joined_at} />
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
                     {entry.status === "pending" ? (
@@ -805,15 +812,9 @@ export function AdminContestsPage() {
     <div className="space-y-4">
       <PageHeader
         title={<>比赛管理</>}
-        description={
-          <>
-            <p className="text-xs text-muted-foreground">
-              建赛、结算、取消都在这里；参赛者端只能报名、取消报名、退赛。
-            </p>
-          </>
-        }
         actions={
           <>
+            <AdminContestPromptPresetsDialog />
             <CreateContestDialog
               onCreated={() => {
                 setSelectedId(null);
@@ -827,22 +828,24 @@ export function AdminContestsPage() {
       {list.isLoading ? (
         <Skeleton className="h-40 w-full" />
       ) : list.error ? (
-        <p className="text-sm text-destructive">{(list.error as Error).message}</p>
+        <ErrorState message={list.error.message} onRetry={() => void list.refetch()} />
       ) : items.length === 0 ? (
         <Card>
           <CardContent><EmptyState message="还没有赛事" /></CardContent>
         </Card>
       ) : (
-        <div className="grid gap-4 lg:grid-cols-[320px_1fr]">
+        <div className="grid gap-4 lg:grid-cols-[240px_minmax(0,1fr)]">
           <Card className="overflow-hidden">
             <CardContent><div className="-mx-4 -mb-4">
               {items.map((contest) => (
-                <button
+                <Button
                   key={contest.id}
                   type="button"
+                  variant="ghost"
+                  aria-pressed={contest.id === selected?.id}
                   onClick={() => setSelectedId(contest.id)}
                   className={cn(
-                    "flex w-full flex-col gap-1 border-b px-3 py-2.5 text-left text-sm last:border-b-0",
+                    "h-auto w-full flex-col items-stretch gap-1 whitespace-normal rounded-none border-b px-4 py-3 text-left text-sm font-normal last:border-b-0",
                     contest.id === selected?.id ? "bg-primary/5" : "hover:bg-muted/60"
                   )}
                 >
@@ -859,7 +862,7 @@ export function AdminContestsPage() {
                     {contest.start_date} → {contest.end_date} ·{" "}
                     {contest.entries ?? 0} 人
                   </span>
-                </button>
+                </Button>
               ))}
             </div></CardContent>
           </Card>
@@ -887,7 +890,7 @@ export function AdminContestsPage() {
                         进入{STATUS_LABEL[NEXT_STATUS[selected.status]!]}
                       </Button>
                     ) : null}
-                    <EditContestDialog contest={selected} />
+                    <EditContestDialog key={selected.id} contest={selected} />
                     {selected.status !== "cancelled" &&
                     selected.status !== "finished" ? (
                       <Button
@@ -927,7 +930,8 @@ export function AdminContestsPage() {
                 </CardContent>
               </Card>
 
-              <ContestPromptCard contestId={selected.id} />
+              <ContestPromptCard key={selected.id} contestId={selected.id} />
+              <AdminContestAnnouncementCard key={`notice-${selected.id}`} contest={selected} />
               <EntriesCard contestId={selected.id} />
             </div>
           ) : null}

@@ -2233,3 +2233,19 @@ UNIQUE INDEX ix_notification_dedupe (recipient_user_id, dedupe_key) WHERE dedupe
 > `backend/app/notification/infrastructure/repository.py` 的同一份仓储。
 > 管理端（全站检索 / 统计 / 通道状态 / 发测试消息）见 `notification.md` §5.1，
 > 只读同一张表，不新增表与列。
+
+
+### contest_prompt_preset（比赛提示词模板）
+
+`contest_prompt_preset` 保存内置模板的管理员覆盖与自定义模板（迁移 `20261270_contest_prompt_presets`）。内置默认文案仍由 `competition/domain/contest_prompt.py` 提供。套用模板时将正文复制到赛事 `prompt_text`，之后模板编辑不改变本场规则。
+
+| 字段 | 类型 | 约束 / 含义 |
+|---|---|---|
+| key | text | 主键；内置 `1w/1m/1q` 或自动生成 `custom-<UUID>` |
+| name | text | 非空；接口限制 64 字符 |
+| text | text | 非空正文；接口限制 100000 字符 |
+| version | integer | 版本从 1 起；更新按 expected_version 原子匹配 |
+| created_at | timestamptz | 首次保存时点 |
+| updated_at | timestamptz | 最近保存时点；API 转为北京时间 ISO |
+
+内置模板尚未覆盖时响应版本为 0；恢复默认时保存默认正文并递增版本，避免旧编辑页的版本号再次命中。模板保存/删除都写 append-only 审计，正文不复制进审计，仅记录名称、版本和字符数。

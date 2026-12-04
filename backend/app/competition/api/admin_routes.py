@@ -7,32 +7,40 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 from typing import Annotated
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, Field
 
 from app.competition.application.contests import (
     ApproveEntry,
     CancelContest,
     CreateContest,
+    GetAnnouncementStatus,
     GetContest,
     GetContestPrompt,
     ListContests,
     ListEntries,
+    PushContestAnnouncement,
     RejectEntry,
     SetContestPrompt,
     SettleContest,
     TransitionContest,
     UpdateContest,
 )
+from app.competition.application.prompt_presets import (
+    DeletePromptPreset,
+    ListPromptPresets,
+    SavePromptPreset,
+)
 from app.competition.domain.contest_params import (
     DEFAULT_PARAMS,
     board_options,
     contest_account_rules,
 )
-from app.competition.domain.contest_prompt import preset_list
 from app.competition.domain.models import ContestStatus, Duration, Eligibility
 from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAccountAdapter
+from app.competition.infrastructure.prompt_presets import SqlPromptPresetRepository
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
 from app.identity.api.admin_deps import require_admin
@@ -85,6 +93,21 @@ class PromptBody(BaseModel):
     """提示词正文。空白的判定在用例层（返回统一 `contest.prompt_empty` 信封）。"""
 
     prompt_text: str
+
+
+class PresetBody(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    text: str = Field(min_length=1, max_length=100_000)
+    expected_version: int = Field(0, ge=0, le=2_147_483_646)
+
+
+class PresetDeleteBody(BaseModel):
+    expected_version: int = Field(ge=1, le=2_147_483_646)
+
+
+class AnnouncementBody(BaseModel):
+    request_id: UUID
+    message: str = Field("", max_length=2000)
 
 
 class ReasonBody(BaseModel):
@@ -168,7 +191,73 @@ async def admin_list_prompt_presets(admin: AdminDep):
 
     必须声明在 `/contests/{contest_id}` 之前：动态段是 int，先匹配到它会 422。
     """
-    return api_ok(preset_list())
+    async with session_scope() as session:
+        items = await ListPromptPresets(SqlPromptPresetRepository(session)).execute()
+    return api_ok(items)
+
+
+async def _save_preset(key: str, body: PresetBody, admin: AdminPrincipal):
+    async with session_scope() as session:
+        result = await SavePromptPreset(SqlPromptPresetRepository(session)).execute(
+            key=key, name=body.name, text=body.text, expected_version=body.expected_version,
+        )
+        await audit_record(session, AuditRecord(
+            actor_type="admin", actor_id=admin.user.id, action="admin.contest.preset_save",
+            subject_type="contest_prompt_preset", subject_id=key, result="success",
+            detail={"name": result["name"], "version": result["version"], "chars": len(body.text)},
+        ))
+    return api_ok(result)
+
+
+@router.post("/contests/prompt-presets")
+async def admin_create_prompt_preset(body: PresetBody, admin: AdminWriteDep):
+    return await _save_preset(f"custom-{uuid4()}", body.model_copy(update={"expected_version": 0}), admin)
+
+
+@router.put("/contests/prompt-presets/{key}")
+async def admin_save_prompt_preset(
+    key: Annotated[str, Path(pattern=r"^[a-z0-9][a-z0-9_-]{0,79}$")],
+    body: PresetBody, admin: AdminWriteDep,
+):
+    return await _save_preset(key, body, admin)
+
+
+@router.delete("/contests/prompt-presets/{key}")
+async def admin_delete_prompt_preset(
+    key: Annotated[str, Path(pattern=r"^[a-z0-9][a-z0-9_-]{0,79}$")],
+    body: PresetDeleteBody, admin: AdminWriteDep,
+):
+    async with session_scope() as session:
+        result = await DeletePromptPreset(SqlPromptPresetRepository(session)).execute(
+            key=key, expected_version=body.expected_version,
+        )
+        await audit_record(session, AuditRecord(
+            actor_type="admin", actor_id=admin.user.id, action="admin.contest.preset_delete",
+            subject_type="contest_prompt_preset", subject_id=key, result="success", detail=result,
+        ))
+    return api_ok(result)
+
+
+@router.get("/contests/{contest_id}/announcements")
+async def admin_contest_announcements(contest_id: int, admin: AdminDep):
+    async with session_scope() as session:
+        result = await GetAnnouncementStatus(SqlContestRepository(session)).execute(contest_id=contest_id)
+    return api_ok(result)
+
+
+@router.post("/contests/{contest_id}/announcements")
+async def admin_push_contest_announcement(contest_id: int, body: AnnouncementBody, admin: AdminWriteDep):
+    async with session_scope() as session:
+        result = await PushContestAnnouncement(SqlContestRepository(session)).execute(
+            contest_id=contest_id, request_id=body.request_id, message=body.message,
+        )
+        await audit_record(session, AuditRecord(
+            actor_type="admin", actor_id=admin.user.id, action="admin.contest.announce",
+            subject_type="contest", subject_id=str(contest_id), result="success",
+            detail={"request_id": str(body.request_id), "created": result["created"],
+                    "recipients": len(result["announced"]), "message": body.message},
+        ))
+    return api_ok(result)
 
 
 @router.get("/contests/{contest_id}/prompt")

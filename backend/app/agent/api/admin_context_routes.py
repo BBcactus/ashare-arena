@@ -15,6 +15,7 @@
 这里的主键是「一个 CLI 会话」和「一轮（run）」；混在一个模块里，权限测试和文档都会
 跟着糊。tag 分开也让 openapi 里两组端点分得清。
 """
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -29,6 +30,7 @@ from app.agent.application.context_audit import (
     encode_session_cursor,
     event_item,
     parse_session_key,
+    prompt_section,
     run_context_payload,
     session_item,
     turn_items,
@@ -157,9 +159,7 @@ async def list_context_sessions(
     items = [session_item(row) for row in rows]
     next_cursor = None
     if has_more and rows:
-        next_cursor = encode_session_cursor(
-            rows[-1]["last_at"], rows[-1]["context_session_id"]
-        )
+        next_cursor = encode_session_cursor(rows[-1]["last_at"], rows[-1]["context_session_id"])
     return api_ok(
         {
             "items": items,
@@ -285,6 +285,30 @@ async def get_run_context(
     )
 
 
+@router.get("/runs/{run_id}/prompts/{prompt_id}/sections/{section_index}")
+async def get_prompt_section(
+    run_id: int,
+    prompt_id: int,
+    section_index: int,
+    admin: _ReadDep,
+) -> dict[str, Any]:
+    async with session_scope() as session:
+        reader = SqlContextReader(session)
+        prompts = await reader.prompts_for_run(run_id)
+        row = next((row for row in prompts if row.id == prompt_id), None)
+        if row is None:
+            raise NotFound("本轮没有这个 prompt")
+        section = prompt_section(row, section_index)
+        await _audit_view(
+            session,
+            admin,
+            action="admin.context.run.read",
+            agent_id=row.agent_id,
+            detail={"run_id": run_id, "prompt_id": prompt_id, "section_index": section_index},
+        )
+    return api_ok(section)
+
+
 @router.get("/runs/{run_id}/events")
 async def list_run_events(
     run_id: int,
@@ -336,9 +360,7 @@ async def list_run_events(
         )
     return api_ok(
         {
-            "items": [
-                event_item(row, include_content=include_content) for row in rows
-            ],
+            "items": [event_item(row, include_content=include_content) for row in rows],
             "next_cursor": rows[-1].sequence if has_more and rows else None,
             "has_more": has_more,
             "total": total,

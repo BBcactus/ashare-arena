@@ -1,6 +1,7 @@
-import { CopyButton } from "@/components/ui/copy-button";
+import { RowActions, TableIdentity, TableTime } from "@/components/admin/table-presentation";
+import { SearchInput } from "@/components/ui/search-input";
 import { PageHeader } from "@/components/layout/page-header";
-import { ErrorState, EmptyState } from "@/components/market/data-state";
+import { ErrorState, EmptyState, TableSkeleton } from "@/components/market/data-state";
 import { useState } from "react";
 import { Plus } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -18,7 +19,6 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
   TableBody,
@@ -35,12 +35,6 @@ import {
   updatePlatformUser,
   type PlatformUser,
 } from "@/lib/admin-api";
-import { formatBeijingTime } from "@/lib/time";
-
-/** 后端时间戳是 UTC ISO，按北京时间显示。 */
-function formatLocal(iso: string | null) {
-  return formatBeijingTime(iso, { date: true });
-}
 
 interface Credential {
   username: string;
@@ -153,12 +147,13 @@ export function AdminUsersPage() {
       <PageHeader title="用户管理" />
       <Card>
         <CardHeaderRow>
-          <CardTitle>用户</CardTitle>
-          <div className="flex items-center gap-2">
-            <Input
+          <CardTitle className="text-sm">用户 <span className="ml-1 text-muted-foreground font-normal">{items.length}</span></CardTitle>
+          <div className="flex flex-wrap items-center gap-2">
+            <SearchInput
               value={keyword}
               onChange={(event) => setKeyword(event.target.value)}
-              placeholder="用户名 / 显示名 / UUID"
+              placeholder="搜索用户名 / 显示名 / ID"
+              aria-label="搜索用户"
               className="h-8 w-48"
             />
             <Button size="sm" onClick={() => setCreateOpen(true)}>
@@ -169,104 +164,55 @@ export function AdminUsersPage() {
         </CardHeaderRow>
         <CardContent>
           {users.isPending ? (
-            <div className="space-y-2">
-              {Array.from({ length: 5 }).map((_, index) => (
-                <Skeleton key={index} className="h-10 w-full" />
-              ))}
-            </div>
+            <TableSkeleton rows={6} />
           ) : users.isError ? (
             <ErrorState message={(users.error as Error).message} onRetry={() => void users.refetch()} />
           ) : items.length === 0 ? (
             <EmptyState message="没有匹配的用户" />
           ) : (
-            <Table>
+            <Table mobileLayout="cards" className="table-fixed min-w-[740px]">
               <TableHeader>
                 <TableRow>
-                  <TableHead>用户</TableHead>
-                  <TableHead>状态</TableHead>
-                  <TableHead className="text-right tabular-nums">Agent</TableHead>
-                  <TableHead className="text-right tabular-nums">账户</TableHead>
-                  <TableHead>最近登录</TableHead>
-                  <TableHead>注册</TableHead>
-                  <TableHead className="text-right tabular-nums">操作</TableHead>
+                  <TableHead className="w-[28%]">用户</TableHead>
+                  <TableHead className="w-[80px]">状态</TableHead>
+                  <TableHead className="w-[65px]">Agent</TableHead>
+                  <TableHead className="w-[65px]">账户</TableHead>
+                  <TableHead className="w-[135px]">最近登录</TableHead>
+                  <TableHead className="w-[135px]">注册</TableHead>
+                  <TableHead className="w-[64px]">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {items.map((user) => (
                   <TableRow key={user.id}>
                     <TableCell>
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-medium">{user.username}</span>
-                        <CopyButton value={user.id} label="复制用户 ID" variant="ghost" className="h-6 px-1 text-xs" />
-                      </div>
-                      {user.display_name && user.display_name !== user.username ? (
-                        <div className="text-[11px] text-muted-foreground">
-                          {user.display_name}
-                        </div>
-                      ) : null}
+                      <TableIdentity name={user.username} id={user.id} subtitle={user.display_name !== user.username ? user.display_name : undefined} />
                     </TableCell>
-                    <TableCell>
+                    <TableCell label="状态">
                       <Badge
                         variant={user.status === "active" ? "secondary" : "outline"}
                       >
                         {user.status === "active" ? "正常" : "已停用"}
                       </Badge>
                     </TableCell>
-                    <TableCell className="text-right tabular-nums">
+                    <TableCell label="Agent" className="text-right tabular-nums">
                       {user.agent_count}
                     </TableCell>
-                    <TableCell className="text-right tabular-nums">
+                    <TableCell label="账户" className="text-right tabular-nums">
                       {user.account_count}
                     </TableCell>
-                    <TableCell className="text-sm text-muted-foreground">
-                      {formatLocal(user.last_login_at)}
+                    <TableCell label="最近登录">
+                      <TableTime value={user.last_login_at} />
                     </TableCell>
-                    <TableCell className="text-sm text-muted-foreground">
-                      {formatLocal(user.created_at)}
+                    <TableCell label="注册时间">
+                      <TableTime value={user.created_at} />
                     </TableCell>
                     <TableCell className="text-right tabular-nums">
-                      <div className="flex flex-wrap justify-end gap-1">
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          disabled={reset.isPending}
-                          onClick={() => {
-                            reset.reset();
-                            setCustomPassword("");
-                            setPasswordMode("auto");
-                            setPasswordTarget(user);
-                          }}
-                        >
-                          修改密码
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className={
-                            user.status === "active" ? "text-destructive" : undefined
-                          }
-                          disabled={toggleStatus.isPending}
-                          onClick={() => toggleStatus.mutate(user)}
-                        >
-                          {user.status === "active" ? "停用" : "启用"}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="text-destructive"
-                          disabled={!user.deletable || remove.isPending}
-                          title={
-                            user.deletable ? undefined : `有${blocker(user)}，只能停用`
-                          }
-                          onClick={() => {
-                            remove.reset();
-                            setConfirmName("");
-                            setDeleteTarget(user);
-                          }}
-                        >
-                          删除
-                        </Button>
-                      </div>
+                      <RowActions label={user.username} actions={[
+                        { label: "修改密码", disabled: reset.isPending, onSelect: () => { reset.reset(); setCustomPassword(""); setPasswordMode("auto"); setPasswordTarget(user); } },
+                        { label: user.status === "active" ? "停用" : "启用", destructive: user.status === "active", disabled: toggleStatus.isPending, onSelect: () => toggleStatus.mutate(user) },
+                        { label: "删除", destructive: true, disabled: !user.deletable || remove.isPending, title: user.deletable ? undefined : `有${blocker(user)}，只能停用`, onSelect: () => { remove.reset(); setConfirmName(""); setDeleteTarget(user); } },
+                      ]} />
                     </TableCell>
                   </TableRow>
                 ))}

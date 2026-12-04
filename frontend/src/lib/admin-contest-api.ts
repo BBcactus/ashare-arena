@@ -1,9 +1,14 @@
+import type { ContestAnnouncementFact } from "@/lib/competition-types";
 import { API_PREFIX } from "@/lib/api";
 
 export interface AdminContestPromptPreset {
   key: "1w" | "1m" | "1q" | string;
   name: string;
   text: string;
+  version: number;
+  builtin: boolean;
+  customized: boolean;
+  updated_at: string | null;
 }
 
 export interface AdminContestPrompt {
@@ -20,7 +25,7 @@ interface ApiEnvelope<T> {
   data: T;
 }
 
-async function request<T>(method: "GET" | "PUT", path: string, body?: unknown) {
+async function request<T>(method: "GET" | "PUT" | "POST" | "DELETE", path: string, body?: unknown) {
   const response = await fetch(`${API_PREFIX}${path}`, {
     method,
     credentials: "include",
@@ -53,4 +58,18 @@ export function updateAdminContestPrompt(contestId: number, prompt_text: string)
   return request<AdminContestPrompt>("PUT", `/admin/contests/${contestId}/prompt`, {
     prompt_text,
   });
+}
+
+export function saveAdminContestPromptPreset(preset: { key?: string; name: string; text: string; expected_version: number }) {
+  const { key, ...body } = preset;
+  return request<AdminContestPromptPreset>(key ? "PUT" : "POST", `/admin/contests/prompt-presets${key ? `/${encodeURIComponent(key)}` : ""}`, body);
+}
+export function deleteAdminContestPromptPreset(preset: AdminContestPromptPreset) {
+  return request<{ key: string; restored_default: boolean }>("DELETE", `/admin/contests/prompt-presets/${encodeURIComponent(preset.key)}`, { expected_version: preset.version });
+}
+export function getAdminContestAnnouncements(contestId: number) {
+  return request<ContestAnnouncementFact>("GET", `/admin/contests/${contestId}/announcements`);
+}
+export function pushAdminContestAnnouncement(contestId: number, request_id: string, message: string) {
+  return request<{ created: number; announced: { agent_id: string; created: boolean }[] }>("POST", `/admin/contests/${contestId}/announcements`, { request_id, message });
 }
