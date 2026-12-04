@@ -270,7 +270,14 @@ def dedupe_lhb_details(details: list[LhbDetail]) -> list[LhbDetail]:
 
 
 class SyncLhb:
-    """同步龙虎榜（榜单 + 买卖五席位），按日先删后插。"""
+    """同步龙虎榜（榜单 + 买卖五席位）。
+
+    只有 `target` 是本批**完整覆盖**的交易日（`get_lhb_detail(target)` 按日取数），
+    raw 明细与派生统计都只对它整日先删后插；明细里混进来的其它交易日按主键精确替换、
+    不整日删。删除口径由仓储层实现（`replace_lhb` / `replace_lhb_derived`），本用例只负责
+    声明目标日，判断不散在两处。本批没有目标日明细时 raw 层跳过整日删并记
+    `no_target_rows` warning（派生层仍按目标日重写，见 docs/roadmap.md 三·六第 5 项）。
+    """
 
     def __init__(self, port: MarketSnapshotPort, repo: SyncRepository) -> None:
         self._port = port

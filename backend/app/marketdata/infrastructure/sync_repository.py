@@ -25,6 +25,7 @@ from sqlalchemy import (
     select,
     text,
     true,
+    tuple_,
     update,
 )
 from sqlalchemy.dialects.postgresql import distinct_on, insert
@@ -146,7 +147,7 @@ _SEAL_UPDATE_COLUMNS = (
 )
 
 
-def _chunks(rows: list[dict], size: int = _CHUNK):
+def _chunks[T](rows: list[T], size: int = _CHUNK):
     for start in range(0, len(rows), size):
         yield rows[start : start + size]
 
@@ -177,6 +178,15 @@ def _dedupe_by(seq: Sequence, key, *, label: str) -> list:
             len(unique),
         )
     return unique
+
+
+def _lhb_record_key(detail) -> str:
+    """`lhb_record` / `lhb_seat` 主键的 `trade_id` 段：上游没给 TRADE_ID 时退化为 `code:reason`。
+
+    去重、写入、精确删除三处必须用同一个口径——「按 `(trade_date, trade_id)` 精确删」
+    一旦和写入键算得不一样，就会删不到要替换的那行、转头撞主键。
+    """
+    return detail.trade_id or f"{detail.code}:{detail.reason}"
 
 
 def _rowcount_or(chunk: int, result) -> int:
@@ -305,6 +315,21 @@ class SqlSyncRepository:
         current = self._transaction_token()
         if current[0] is not token[0] or current[1] is not token[1]:
             raise RuntimeError(f"{label}: 写入期间外层事务被回滚，本次写入放弃")
+
+    def _assert_or_adopt_transaction(
+        self, token: tuple[object | None, object | None], *, label: str
+    ) -> tuple[object | None, object | None]:
+        """校验事务身份；`token` 还没绑定事务时采纳当前身份作为本段基准。
+
+        `token[0] is None` 表示进入本段前一句写都没发过（新 session 首写由 SQL 自己
+        autobegin），首写之后拿到的身份不是「被换掉」，而是本段该钉住的新基准，直接
+        采纳。这就是 `replace_sector_members`「DELETE 之后才取 token」的同一条规则，
+        区别只是删除段有多条语句、基准要逐句推进。已有基准时只校验、不换基准。
+        """
+        if token[0] is None:
+            return self._transaction_token()
+        self._assert_transaction_unchanged(token, label=label)
+        return token
 
     async def upsert_pools(
         self,
@@ -1066,6 +1091,22 @@ class SqlSyncRepository:
         ingested_at: datetime,
         source: str | None = None,
     ) -> tuple[int, int]:
+        """写入一批龙虎榜明细，返回 `(榜单行数, 席位行数)`。
+
+        **删除口径**：`trade_date` 是本批**完整覆盖**的交易日（`SyncLhb` 用
+        `get_lhb_detail(target)` 按日取数，所以只有它有这个保证），整日 DELETE 再插——
+        整日删才能带走上游已下榜的旧行。明细里其余交易日是上游混入 / 重试带出的零散记录，
+        本批并不覆盖它们那一天，因此只按本批出现的 `(trade_date, trade_id)` 精确删再 upsert，
+        **不整日删除**。宁可为顺带日留下少量过期行，也不能静默删掉那些日子库里既有的榜单行。
+        口径与派生层 `replace_lhb_derived` 一致，见 `docs/collection-schedule.md`、
+        `docs/roadmap.md` 三·六。
+
+        **目标日守卫**：只有本批确实包含目标日的明细，才整日删目标日。批次里没有任何
+        目标日明细（全顺带日 / 空批）说明输入异常（上游混源、重试或调用方传错日期）——
+        整日删会把目标日清空且一行都补不回来，所以跳过整日删、记 `no_target_rows`
+        warning 并保留既有行。正常生产链路不会触发：东财适配器按 `TRADE_DATE` 单日取数、
+        每条明细按请求日盖章，这是对上游异常与未来调用方的契约守卫。
+        """
         src = resolve_source(source)
         # 主键是 (trade_date, trade_id)：同一条多行 INSERT 里出现两个相同冲突键会撞
         # 唯一约束，整批失败。去重键必须与用例层 `dedupe_lhb_details` 一致，带上
@@ -1074,28 +1115,70 @@ class SqlSyncRepository:
         # 同一只股票不同上榜原因仍是不同 trade_id，不能按 code 去重（金额不可跨记录相加）。
         details = _dedupe_by(
             details,
-            lambda detail: (
-                detail.trade_date,
-                detail.trade_id or f"{detail.code}:{detail.reason}",
-            ),
+            lambda detail: (detail.trade_date, _lhb_record_key(detail)),
             label=f"lhb:{trade_date}",
         )
-        # 先删后插覆盖本批明细实际涉及的交易日；正常调用只有目标日，混合输入时
-        # 每个日期整块替换，避免重跑与库内旧行撞主键。
-        target_dates = {trade_date} | {detail.trade_date for detail in details}
-        entry_transaction = self._transaction_token()
-        await self._session.execute(
-            delete(LhbRecord).where(LhbRecord.trade_date.in_(target_dates))
+        # 顺带日期 = 本批明细里除目标日之外的交易日；它们只以本批出现的主键参与替换。
+        stray_keys = sorted(
+            {
+                (detail.trade_date, _lhb_record_key(detail))
+                for detail in details
+                if detail.trade_date != trade_date
+            }
         )
-        await self._session.execute(
-            delete(LhbSeatRow).where(LhbSeatRow.trade_date.in_(target_dates))
-        )
+        # 目标日守卫：只有本批确实包含目标日明细才整日删。没有目标日行的批次（全顺带日 /
+        # 空批）不是「完整覆盖」，整日删会清空目标日且没有一行补回来——跳过并点名。
+        transaction = self._transaction_token()
+        has_target_rows = any(detail.trade_date == trade_date for detail in details)
+        if has_target_rows:
+            await self._session.execute(
+                delete(LhbRecord).where(LhbRecord.trade_date == trade_date)
+            )
+            transaction = self._assert_or_adopt_transaction(transaction, label="lhb")
+            await self._session.execute(
+                delete(LhbSeatRow).where(LhbSeatRow.trade_date == trade_date)
+            )
+            transaction = self._assert_or_adopt_transaction(transaction, label="lhb")
+        else:
+            logger.warning(
+                "lhb：本批不含目标交易日 %s 的任何明细（no_target_rows），跳过该日整日删除、"
+                "保留库里既有行；请核对上游返回与调用方传入的 trade_date",
+                trade_date,
+            )
+        # 按主键精确删顺带日（分块，避免单条语句参数超限，与下面的分块写同一理由）。
+        # 每条 DELETE 前后都校验事务身份（与 `replace_sector_members`、`_write_lhb_rows`
+        # 同款）：兄弟协程在两条语句之间回滚并 autobegin 新事务时，不校验就会把剩余删除
+        # 与整批 INSERT 写进新事务，破坏先删后插的原子性。
+        for chunk in _chunks(stray_keys):
+            transaction = self._assert_or_adopt_transaction(transaction, label="lhb")
+            await self._session.execute(
+                delete(LhbRecord).where(
+                    tuple_(LhbRecord.trade_date, LhbRecord.trade_id).in_(chunk)
+                )
+            )
+            transaction = self._assert_or_adopt_transaction(transaction, label="lhb")
+            await self._session.execute(
+                delete(LhbSeatRow).where(
+                    tuple_(LhbSeatRow.trade_date, LhbSeatRow.trade_id).in_(chunk)
+                )
+            )
+            transaction = self._assert_or_adopt_transaction(transaction, label="lhb")
+        if stray_keys:
+            counts: dict[date, int] = defaultdict(int)
+            for day, _trade_id in stray_keys:
+                counts[day] += 1
+            logger.warning(
+                "lhb：本批混入非目标交易日（%s）的明细，raw 层只按 (trade_date, trade_id) "
+                "精确替换这些行、未整日删除，避免带走这些日期库里既有的榜单行；"
+                "它们当日未被本批覆盖的部分可能是过期数据，要等各自交易日的完整同步才刷新",
+                "、".join(f"{day}：{count} 条" for day, count in sorted(counts.items())),
+            )
         if not details:
             return 0, 0
         records = [
             {
                 "trade_date": detail.trade_date,
-                "trade_id": detail.trade_id or f"{detail.code}:{detail.reason}",
+                "trade_id": _lhb_record_key(detail),
                 "code": detail.code,
                 "name": detail.name,
                 "trade_market": detail.trade_market,
@@ -1122,7 +1205,7 @@ class SqlSyncRepository:
                     seats.append(
                         {
                             "trade_date": detail.trade_date,
-                            "trade_id": detail.trade_id or f"{detail.code}:{detail.reason}",
+                            "trade_id": _lhb_record_key(detail),
                             "code": detail.code,
                             "side": side,
                             "rank": rank,
@@ -1138,36 +1221,76 @@ class SqlSyncRepository:
                             "ingested_at": ingested_at,
                         }
                     )
-        # 分块写与 `replace_sector_members` 同款事务身份断言：共享 session 与调用方同源，
-        # 兄弟协程在 chunk 之间回滚时会把事务换掉；若不在写下一块前发现并抛错，就会往新
-        # 事务里插半批（records 写了一半、seats 写进另一事务），破坏先删后插的原子性。
-        transaction = self._transaction_token()
-        if entry_transaction[0] is not None:
-            self._assert_transaction_unchanged(entry_transaction, label="lhb")
-        self._assert_transaction_unchanged(transaction, label="lhb")
-        for chunk in _chunks(records):
+        # 事务身份已由上面的删除段钉住（每条 DELETE 前后校验），分块写继续用同一组身份：
+        # 共享 session 与调用方同源，兄弟协程在 chunk 之间回滚时会把事务换掉；若不在写
+        # 下一块前发现并抛错，就会往新事务里插半批（records 写了一半、seats 写进另一
+        # 事务），破坏先删后插的原子性。
+        # 两段写，与上面的两段删一一对应：目标日刚被整日删空，普通 INSERT 就够（单日正常
+        # 链路只走这一段，逐字段等价于基线）；顺带日只删了本批的主键，改成 ON CONFLICT DO
+        # UPDATE，让并发写撞同一主键时不至于整批失败，且本批那些键以本批的值为准。
+        await self._write_lhb_rows(
+            LhbRecord,
+            [row for row in records if row["trade_date"] == trade_date],
+            transaction=transaction,
+        )
+        await self._write_lhb_rows(
+            LhbRecord,
+            [row for row in records if row["trade_date"] != trade_date],
+            transaction=transaction,
+            conflict_columns=("trade_date", "trade_id"),
+        )
+        # 座位主键 (trade_date, trade_id, side, rank)；上游同一席位重复返回时
+        # （或 detail 重复的兜底）同样不能出现在同一条多行 INSERT 里。
+        unique_seats = _dedupe_by(
+            seats,
+            lambda seat: (
+                seat["trade_date"],
+                seat["trade_id"],
+                seat["side"],
+                seat["rank"],
+            ),
+            label=f"lhb_seat:{trade_date}",
+        )
+        await self._write_lhb_rows(
+            LhbSeatRow,
+            [row for row in unique_seats if row["trade_date"] == trade_date],
+            transaction=transaction,
+        )
+        await self._write_lhb_rows(
+            LhbSeatRow,
+            [row for row in unique_seats if row["trade_date"] != trade_date],
+            transaction=transaction,
+            conflict_columns=("trade_date", "trade_id", "side", "rank"),
+        )
+        return len(records), len(unique_seats)
+
+    async def _write_lhb_rows(
+        self,
+        table,
+        rows: list[dict],
+        *,
+        transaction: tuple[object | None, object | None],
+        conflict_columns: tuple[str, ...] | None = None,
+    ) -> None:
+        """分块写 `lhb_record` / `lhb_seat`，每块前后校验事务身份（`replace_lhb` 专用）。
+
+        `conflict_columns` 给出主键列时走 `ON CONFLICT DO UPDATE`（顺带日期：只以本批出现
+        的键覆盖旧行）；为 None 时是普通 INSERT（目标日期：整日刚删过，本就不该冲突）。
+        """
+        for chunk in _chunks(rows):
             self._assert_transaction_unchanged(transaction, label="lhb")
-            await self._session.execute(insert(LhbRecord).values(chunk))
+            stmt = insert(table).values(chunk)
+            if conflict_columns is not None:
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=list(conflict_columns),
+                    set_={
+                        col: getattr(stmt.excluded, col)
+                        for col in chunk[0]
+                        if col not in conflict_columns
+                    },
+                )
+            await self._session.execute(stmt)
             self._assert_transaction_unchanged(transaction, label="lhb")
-        if seats:
-            # 座位主键 (trade_date, trade_id, side, rank)；上游同一席位重复返回时
-            # （或 detail 重复的兜底）同样不能出现在同一条多行 INSERT 里。
-            unique_seats = _dedupe_by(
-                seats,
-                lambda seat: (
-                    seat["trade_date"],
-                    seat["trade_id"],
-                    seat["side"],
-                    seat["rank"],
-                ),
-                label=f"lhb_seat:{trade_date}",
-            )
-            for chunk in _chunks(unique_seats):
-                self._assert_transaction_unchanged(transaction, label="lhb")
-                await self._session.execute(insert(LhbSeatRow).values(chunk))
-                self._assert_transaction_unchanged(transaction, label="lhb")
-            return len(records), len(unique_seats)
-        return len(records), 0
 
     async def upsert_zt_reasons(
         self, rows, *, ingested_at: datetime, source: str | None = None

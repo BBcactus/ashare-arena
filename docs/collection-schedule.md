@@ -39,7 +39,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:45 | `sector-flow-recon` 本地板块资金 vs 上游影子对拍（只读三张表 + 写摘要） | `sector_flow_recon` |
 | 16:00（**每周一次，本周未成功时补跑**） | `members` 板块成分股 | `sector_member` |
 | 17:00–20:00（每 5 分钟） | `lhb` 龙虎榜 + 席位 + 派生统计（当天落库即停） | `lhb_record` / `lhb_seat` / `lhb_org` / `lhb_*_stat` |
-| 龙虎榜混合日期输入（2026-12-04 P7 / 复审收尾） | 明细的 `trade_date` 决定派生归属：`derive_lhb_by_day` 按日分组保证目标日统计不吸收其它日净额/席位；raw 明细层 `replace_lhb` 的 DELETE 覆盖本批全部交易日，但**派生表 `replace_lhb_derived` 只重写本批完整覆盖的目标日**，非目标日跳过并记 warning（不整日删其既有派生行）；records/seats 去重后分块 INSERT，分块写带事务身份断言 | 目标日统计不被其它日拉高、非目标日既有派生行不被静默删除、多日批次不因单条语句参数过多失败 |
+| 龙虎榜混合日期输入（2026-12-04 P7 / 复审收尾 / P8 / P8 复审） | 明细的 `trade_date` 决定归属，**只有本批完整覆盖的目标日整日先删后插**。raw 明细层 `replace_lhb`：目标日要求本批确实含该日明细，否则跳过整日删并记 `no_target_rows` warning（正常生产不可达的契约守卫）；非目标日按 `(trade_date, trade_id)` 精确删再 upsert，并记 warning **按日期点名条数**。派生层 `replace_lhb_derived`：只重写目标日，非目标日跳过（不整日删其既有派生行），由用例层 `SyncLhb.execute` 另记 warning **按日期点名、不计数**。`derive_lhb_by_day` 按日分组保证目标日统计不吸收其它日净额/席位；records/seats 去重后分块写，删除段与写入段都带事务身份断言 | 目标日统计不被其它日拉高、非目标日既有明细与派生行不被静默删除、多日批次不因单条语句参数过多失败；代价是顺带日期当日未被本批覆盖的行会留残（等各自交易日完整同步刷新，raw warning 可见） |
 | 16:15 | `pool-flow` 池内资金流（读同日已落库的池子/成分/资金流聚合，不打上游） | `pool_flow` |
 | 16:20（**含非交易日**） | `overseas` 外盘指数日线（10 条，按 `(secid, us_date)` 幂等） | `overseas_kline` |
 | 04:20 | `gap-purge` 清理已解决且超过保留期的采集缺口（`MARKETDATA_GAP_RETENTION_DAYS`，默认 30；只删 `resolved_at IS NOT NULL` 且超期行，未解决缺口永不自动删） | `market_data_gap` |
