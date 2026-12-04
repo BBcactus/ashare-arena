@@ -17,6 +17,7 @@ from datetime import UTC, date, datetime, timedelta
 from datetime import time as dt_time
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -345,6 +346,14 @@ def secid_for_index(index: str) -> str:
     if c.startswith("000"):
         return f"1.{c}"
     raise InvalidArgument(f"未知指数: {index}")
+
+
+def _host_of(url: str) -> str:
+    """从请求 URL 里取 host；解析失败返回空串（上报失败不该反过来搞挂请求）。"""
+    try:
+        return urlsplit(url).hostname or ""
+    except ValueError:
+        return ""
 
 
 class EastmoneyAdapter:
@@ -1684,6 +1693,11 @@ class EastmoneyAdapter:
                 break
             except (httpx.HTTPError, ValueError) as exc:
                 last_error = exc
+                if isinstance(
+                    exc, (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError)
+                ):
+                    # 连上了但被上游/边缘断掉：把当前钉子判坏，下一次重试换下一台
+                    edge.report_failure(_host_of(url))
                 logger.warning(
                     "eastmoney request failed endpoint=%s attempt=%s err=%s",
                     endpoint,

@@ -22,6 +22,12 @@
   值为 `null` = 回落默认钉子，值为 `[]` = **关闭该域名的钉子**（走正常 DNS）；
 - `em_edge_probe_ttl`：一台边缘好不好，多久内不重复探（默认 600s）。
 
+2026-12-04：补丁只覆盖 `socket.getaddrinfo`，而 uvicorn 默认选 uvloop——uvloop 的
+`getaddrinfo` 走 libc，被补丁的 Python 函数根本不会被调用，钉子在生产上一直是空转。
+现在连接层的钉子由 `marketdata/infrastructure/pinned_backend.py` 承担（与事件循环
+无关）；socket 补丁保留，兜住同步调用（探活自检、urllib）。请求层断连时调用
+`report_failure(host)` 把当前钉子判坏、换下一台（见 eastmoney `_get_json`）。
+
 自检：`python -m app.shared.net.edge`
 """
 from __future__ import annotations
@@ -120,6 +126,9 @@ _state: dict[str, tuple[bool, float]] = {}
 _state_ip: dict[str, str | None] = {}
 #: 每个域名各自缓存的 DoH 探测结果；`datacenter-web` 不能复用 push2 的候选。
 _seed_state: dict[str, tuple[bool, float, tuple[str, ...]]] = {}
+#: 请求层判坏的钉子：`f"{host}|{ip}" -> 冷却截止时间`，期内不再尝试这台。
+#: 探活能过但发完请求就断的边缘（2026-11-12 / 11-19 事故形态）只能靠这条兜。
+_bad_edges: dict[str, float] = {}
 
 
 def configure(*, enabled: bool = True, pins: str | dict | None = None, probe_ttl: float = 600.0) -> None:
@@ -344,7 +353,15 @@ def host_ip(host: str) -> str | None:
     for ip in _discover(host):
         if ip not in cands:
             cands.append(ip)
+    now = time.time()
     for ip in cands[: MAX_CANDIDATES + len(table.get(host) or ())]:
+        with _lock:
+            until = _bad_edges.get(f"{host}|{ip}", 0.0)
+        if until > now:
+            logger.debug(
+                "跳过已判坏的边缘 %s -> %s（%.0fs 后重试）", host, ip, until - now
+            )
+            continue
         ok = _probe(host, ip)
         with _lock:
             _state[host] = (ok, time.time())
@@ -354,6 +371,31 @@ def host_ip(host: str) -> str | None:
             return ip
     logger.warning("东财边缘全部探不通，退回正常 DNS：%s", host)
     return None
+
+
+def enabled() -> bool:
+    """钉子功能总开关（`em_edge_enabled`）。"""
+    return _enabled
+
+
+def report_failure(host: str) -> None:
+    """调用方在「连上了但请求被断」时上报，把当前钉子判坏、下次换下一台。
+
+    探活只发一个最小请求：能握手、能过业务判据，仍然可能发完就断。只在探活层判死
+    拦不住这种边缘，必须让拿到现场失败的调用方把结论喂回来。
+    """
+    if not host:
+        return
+    with _lock:
+        ip = _state_ip.get(host)
+        if ip:
+            _bad_edges[f"{host}|{ip}"] = time.time() + _probe_ttl
+        _state.pop(host, None)
+        _state_ip.pop(host, None)
+    if ip:
+        logger.warning(
+            "东财边缘上报失败 %s -> %s（%.0fs 内不再尝试）", host, ip, _probe_ttl
+        )
 
 
 def _patched_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):

@@ -220,6 +220,7 @@ AUDIT_SUBJECT_TYPE_LABELS: dict[str, str] = {
     "contest_entry": "报名记录",
     "datasource_endpoint": "数据源端点",
     "event": "事件",
+    "market_source": "行情数据源",
     "note": "笔记",
     "order": "订单",
     "plan": "交易计划",

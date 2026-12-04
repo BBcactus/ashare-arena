@@ -83,6 +83,7 @@ export type AuditSubjectType =
   | "note"
   | "order"
   | "order_trigger"
+  | "market_source"
   | "plan"
   | "stock"
   | "system"
@@ -283,6 +284,7 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
   note: "笔记",
   order: "订单",
   order_trigger: "触发单",
+  market_source: "行情数据源",
   plan: "交易计划",
   stock: "股票",
   system: "系统",

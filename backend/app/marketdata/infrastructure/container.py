@@ -110,6 +110,7 @@ from app.marketdata.infrastructure.legacy_failover import (
     LegacyQuoteFailover,
 )
 from app.marketdata.infrastructure.listing import ListingAwareQuotePort, ListingIndexResolver
+from app.marketdata.infrastructure.pinned_backend import PinnedNetworkBackend
 from app.marketdata.infrastructure.provenance import SourceTaggedPort
 from app.marketdata.infrastructure.ratelimit import HostRateLimiter
 from app.marketdata.infrastructure.routed_ports import (
@@ -466,6 +467,8 @@ class MarketDataContainer:
             timeout=s.http_timeout,
             breaker=self.breaker,
             limiter=self.rate_limiter,
+            # 钉边缘 IP 放在连接层：uvloop 会绕过 socket 补丁，见 pinned_backend.py
+            network_backend=PinnedNetworkBackend() if s.em_edge_enabled else None,
         )
         self._ctx = registry.SourceContext(
             client=self._client,
