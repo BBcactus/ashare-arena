@@ -305,6 +305,49 @@ async def test_empty_batch_touches_nothing():
 
 
 @pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_stray_segment_on_conflict_updates_existing_same_pk_row():
+    """顺带日写入段在真库上把同主键旧行更新掉（`ON CONFLICT DO UPDATE` 的真实语义）。
+
+    正常路径先按 `(trade_date, trade_id)` 精确删再写，单线程下永远造不出冲突；冲突
+    只在并发写同一主键时出现。这里绕过删除段，直接调用仓储的写入段
+    （`_write_lhb_rows`，`replace_lhb` 专用的分块写入口，带事务身份断言）：预置同
+    主键旧行后写新值，断言「只有一行、字段被本批覆盖」，而不是报错或留下重复。
+
+    补强型用例：P8 之前的顺带日段是普通 INSERT，同一场景会抛
+    `UniqueViolationError`；旧实现没有 `conflict_columns` 参数，无法让这条用例直接
+    在旧代码上跑，故不声称「旧实现红」。
+    """
+    await _require_db()
+    await _cleanup()
+    try:
+        await _seed(_row(STRAY, "S1", "顺带日旧行"))
+
+        async with session_scope() as session:
+            repo = SqlSyncRepository(session)
+            await session.execute(select(1))  # 先 autobegin，让写入段拿到可比的事务身份
+            await repo._write_lhb_rows(
+                orm.LhbRecord,
+                [
+                    {
+                        "trade_date": STRAY,
+                        "trade_id": "S1",
+                        "code": CODE,
+                        "name": "顺带日新行",
+                        "ingested_at": NOW,
+                    }
+                ],
+                transaction=repo._transaction_token(),
+                conflict_columns=("trade_date", "trade_id"),
+            )
+            await session.commit()
+
+        records, _ = await _snapshot()
+        assert records == {(STRAY, "S1"): "顺带日新行"}
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
 async def test_stray_trade_date_is_logged_as_warning(caplog: pytest.LogCaptureFixture):
     """顺带日期必须点名（哪一天、多少条），不能静默按新口径处理。
 

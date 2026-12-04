@@ -115,22 +115,36 @@ code_anchor: []
 > 字段口径（营业部行数 → 0/1 标记）显式披露；同日的 P8 片把**raw 明细层** `replace_lhb`
 > 收到同一口径（非目标日只按 `(trade_date, trade_id)` 精确替换），P8 复审修复片又给 raw 层
 > 补了目标日守卫（批次不含目标日明细时不整日删、记 `no_target_rows`）与精确删除段的事务
-> 身份断言。删除口径两层已对称；目标日守卫只在 raw 层（不对称点见第 5 项）。
-> 证据见 `docs/changelog.md` 的 P7 / P7 复审收尾 / P8 / P8 复审修复条目、
+> 身份断言。P9 片把同一守卫补到派生层（`SyncLhb` 无目标日明细时跳过派生重写），并给
+> `is_primary` 条数异常与「席位行为 0」加可见性（warning + fact）、补顺带日 `ON CONFLICT`
+> 真库用例。P9 复审修复片又把 `primary_anomalies` 的计数键改为归一 code（与
+> `replace_lhb_derived` 去重键一致）、把两层目标日判据统一为 `target_day_details`，
+> 并按实际行为校正顺带日 warning、fact 字段口径与「席位行为 0」的成因描述。
+> P9 收口轮再校正 `landed` / `market` 字段口径、≥2 primary 的营业部/家数说法与两处
+> 测试/warning 文案，并把 Protocol 声明缺口登记进第 5 项。
+> 删除口径与目标日守卫两层均已对称。
+> 证据见 `docs/changelog.md` 的 P7 / P7 复审收尾 / P8 / P8 复审修复 / P9 条目、
 > `tests/test_lhb_sync_window.py`、`tests/test_upsert_dedupe_multirow.py`、
-> `tests/test_lhb_replace_delete_scope.py`。
+> `tests/test_lhb_replace_delete_scope.py`、`tests/test_lhb_derived_guard.py`。
 > 以下为仍然成立的遗留项。
 
-1. **快照派生类「按日整删」的覆盖口径（`replace_pool_flow` / `replace_theme_daily`）**：这两张表按整日 DELETE，再写本批行；批次不覆盖整日时会删掉同日未包含的既有行。真实场景：`sync_daily_tables` 的池内资金流派生自**当前** `sector_member` 快照，板块成分调整后重跑会写入当天的部分板块，整日 DELETE 会丢掉同日其它板块的旧资金流行；此时「舍弃旧口径」恰好是预期行为（旧成分已不存在），而按本批 code 精确删会把陈旧行留下。改语义要产品定口径：快照派生类应否把历史同日行当失效数据。**LHB 已从本项移出**：`replace_lhb`（`lhb_record` / `lhb_seat`）在 P8 收窄为「只整日替换本批完整覆盖的目标日，顺带日期按 `(trade_date, trade_id)` 精确删再 upsert」，与派生层 `replace_lhb_derived` 同口径。**显式代价（方案 a 的取舍）**：顺带日期当日**未被本批覆盖**的行不会被删，若上游已在该日下榜某条记录，它会一直是过期数据、直到该交易日被完整同步刷新（raw 层 warning 按日期点名条数）。触发前提是输入混入非目标交易日——正常生产链路不会发生（东财适配器按 `TRADE_DATE` 单日取数、每条明细按请求日盖章），属上游异常/重试混源/未来调用方的防护。口径与守卫见 changelog P8 / P8 复审修复与 `docs/collection-schedule.md` 的「龙虎榜混合日期输入」行。
+1. **快照派生类「按日整删」的覆盖口径（`replace_pool_flow` / `rebuild_theme_daily`）**：P9 调查结论——**保持现状**；原描述需修正两处（`replace_theme_daily` 不在生产路径；`replace_pool_flow` 的覆盖收缩只来自成分快照）。
+   - `replace_pool_flow`：唯一调用方 `SyncPoolFlow.execute`（16:15），行由同日已落库的三池 × **当前** `sector_member` 快照 × 同日板块/个股资金流聚合，单次调用只写 `trade_date` 一天。批次**可能**不覆盖整日，但两种成因都不丢「当前口径下仍有效」的行：① 板块成分调整后重算历史日，旧成分下的板块行不再生成——整日 DELETE 掉它们正是预期（旧口径已失效；改成按本批 code 精确删会让这些陈旧行永久留在同日）；② 某类池子当天无成分（未采集 / 确实没有）时该 kind 无行——但 `upsert_pools` 只增不删、`pool_codes` 读的当日池行不会凭空收缩，且整批为空时 `SyncPoolFlow` 提前返回 missing、不发 DELETE，不存在「先删后补不回」的路径。结论：保持整日 DELETE；代价是若未来出现会收缩当日池行的写入方，要重新评估。
+   - `replace_theme_daily`：**不在生产路径**（只有测试调用）。`SyncStockThemes.execute` 走的是 `rebuild_theme_daily`——同一事务里 `DELETE ... WHERE trade_date` + `INSERT ... SELECT` 从当日 `stock_theme ∩ zt_pool` 整日重算；批次按构造覆盖整日（= 当日本地两张表的全部交集行），且两源表都只 upsert、不回退，重算只会看到同一份或更全的当日数据，不会删掉「用其它数据算出」的行。结论：保持现状；`replace_theme_daily` 列为 dead code 清理候选（本片不删）。
+   - **LHB 已从本项移出**：raw 明细层 `replace_lhb`（`lhb_record` / `lhb_seat`）只整日替换本批完整覆盖的目标日，顺带日只按 `(trade_date, trade_id)` 精确删再 upsert；派生层 `replace_lhb_derived` 只重写目标日，顺带日**整体跳过、不写不删**（既有派生行原样保留）；无目标日明细时两层都跳过并记 `no_target_rows`（判据共用 `target_day_details`）。**显式代价**：顺带日期当日**未被本批覆盖**的 raw 行不会被删、派生行也不会被重写，若上游已在该日下榜某条记录或订正统计，它会一直是过期数据、直到该交易日被完整同步刷新（raw 层 warning 按日期点名条数）。触发前提是输入混入非目标交易日——正常生产链路不会发生（东财适配器按 `TRADE_DATE` 单日取数、每条明细按请求日盖章），属上游异常 / 重试混源 / 未来调用方的防护。口径与守卫见 changelog P8 / P8 复审修复 / P9 与 `docs/collection-schedule.md` 的「龙虎榜混合日期输入」行。
 2. **check-layering 的 4 条基线违规（非本片引入）**：`python .claude/skills/arena-backend/scripts/check-layering.py` 报 4 条 `baseline.txt` 存量——`identity/application/skill_package.py` → `strategy.infrastructure.seed`、`strategy/application/backtest.py` → `marketdata.infrastructure.models`、`system/application/data_repair.py` → `analysis.infrastructure.repository`、`system/application/scheduler.py` → `marketdata.infrastructure.container`；本次另报 4 条 NEW（agent/identity 的 prompt 组合根），对应文件同样不在本片 diff 里。影响：application 层跨域 import 对端 infrastructure，违反四层单向依赖，边界会随时间变模糊。未修原因：均非本片引入；按 `.claude/skills/README.md` 的基线约定，清掉一条要在 PR 里说明理由，留给后续重构。
 3. **竞价归一键隐含「跨市场 code 唯一」前提（P3，复审收尾片有意不改）**：`CollectAuction.execute` 的去重键与 `upsert_auction` 都用 `normalize_code` 归一后的 code（如 `600000`）。归一会剥掉交易所前缀/后缀，隐含「归一后的裸 6 位码在全市场唯一」的前提——A 股代码目前确实唯一（沪 60/68、深 00/30、京 4/8/920 不重叠），但如果将来出现跨市场同号或非 A 股标的混入 `auction_daily`，裸码去重会把不同标的误并成一条。未修原因：当前两个竞价适配器（东财 `parse_auction_row`、新浪 `parse_auction_line`）都只产出 A 股 6 位码，正常链路不触发；把去重键改成「归一 code + 交易所」要连带动 `auction_daily` 主键与读路径，收益低于风险，先登记口径。
 4. **测试直调私有方法（P3，复审收尾片有意不改）**：`tests/test_collect_auction.py::test_apply_listing_limits_skips_invalid_code_directly` 直接调 `CollectAuction._apply_listing_limits`（私有方法）覆盖非法 code 分支——因为该分支经适配器路径不可达（适配器已过滤脏 code），公开入口测不到。未修原因：这是覆盖防御分支的唯一手段，把它改成公开入口需要人造一个会吐脏 code 的适配器（更重且仍非真实链路）；私有方法重命名会红这条测试，是「有意为之」的可测性取舍，不是缺陷。
-5. **LHB raw/派生层的剩余口径前提（P8 复审登记，均未修）**：
-   - **目标日守卫只收窄 raw 层**：`no_target_rows` 批次（全顺带日）下 `replace_lhb` 保留目标日明细，但 `SyncLhb.execute` 仍会用 `derive_lhb_by_day` 的空组调用 `replace_lhb_derived`，清掉目标日派生行——两层在异常输入下不对称。正常生产不可达（适配器按请求日盖章）；要统一得让用例层在无目标日明细时跳过派生重写，属行为改动，先登记。
-   - **`ON CONFLICT DO UPDATE` 的真实冲突语义没有真库用例**：正常流程先精确删再写，冲突只在并发写同一主键时发生，无法确定性构造；现在只有语句形态单测（`test_replace_lhb_stray_segment_uses_on_conflict_update`）加 P8 的手工真库验证（未被删除的同主键行确实被更新）。
-   - **`is_primary` 恰好一条的前提**：派生层 `stock_stats` / `market_stat` 假设每只票恰好一条 primary；0 条会让该票无统计、市场统计返回 None，2 条会被 `replace_lhb_derived` 的 code 去重静默吞掉多出的行。东财适配器正常产出满足该前提（按 code 的 |净额| 最大者标记），读库/历史数据不保证，未加校验。
-   - **席位报表为空按「无席位」处理**：东财三张报表独立发布，明细有行而买卖席位报表为空时，写入的明细没有席位，且库里旧席位会随 `replace_lhb` 的整日/按主键删除被带走，不产生 gap。是否把「有明细、无席位」升级成 gap/告警要产品定口径。
-   - **`ports.py` 的删除口径是注释式契约**：`replace_lhb` 的「目标日整日删 / 顺带日精确替换」只写在 Protocol 注释与实现文档里，签名表达不了；方案 c（加参数）已在 P8 否掉，接受此限制。
+5. **LHB raw/派生层的剩余口径前提（P8 复审登记，P9 收口大部分，P9 复审补剩余）**：
+   - ~~目标日守卫只收窄 raw 层~~（P9 已修）：`SyncLhb.execute` 在本批不含目标日明细时跳过 `replace_lhb_derived`，保留目标日既有派生行并记 `no_target_rows` warning（与 raw 层同一原因串、点名目标日）；单日与「目标日有行」的多日路径行为不变。两层判据共用 domain 的 `target_day_details`（P9 复审修复），`derive_lhb_by_day` 不再预置目标日空组。用例：`tests/test_lhb_sync_window.py::test_all_stray_batch_skips_derived_rewrite_and_keeps_target_derived`、`tests/test_lhb_derived_guard.py`（真库，含行为等价锁）。
+   - ~~`ON CONFLICT DO UPDATE` 的真实冲突语义没有真库用例~~（P9 补强）：`tests/test_lhb_replace_delete_scope.py::test_stray_segment_on_conflict_updates_existing_same_pk_row` 绕过「先精确删」直接调写入段 `_write_lhb_rows`，预置同主键旧行后断言被更新且只有一行。正常路径（单线程先删后写）仍无法确定性构造冲突，并发冲突本身仍无自动化用例。
+   - ~~`is_primary` 恰好一条的前提~~（P9 加可见性，前提本身不变）：`SyncLhb` 派生前用 `lhb_stats.primary_count_anomalies` 按**归一 code**统计目标日明细的 primary 数（P9 复审修复；`sh600000` / `600000` 记为同一票，与 `replace_lhb_derived` 去重键一致），0 / ≥2 记 warning 点名 `code×条数`，fact 新增 `primary_anomalies`；派生结果不改（0 条仍无该票统计，≥2 条仍按归一 code 去重只留第一条个股统计；营业部统计按归一 `(code, 席位)` 去重、混写时后一桶金额不计，全市场金额按每条 primary 求和、家数按未归一 code 集合计）。
+   - **未写入席位行按「无席位」处理**（P9 加可见性；升级 gap/error 仍待产品口径）：明细非空且席位行数 0 时 warning 按日期点名明细条数，fact 新增 `seats_empty` 0/1 标记；warning 只报「本批未写入任何席位行」这一事实，不归因于报表为空（席位缺名被丢弃、`TRADE_ID` 归属不上同样会造成 0 行）。**没有**升级成 gap/error——是否升级要产品定口径（与第 1 项同类的「缺数据算不算缺口」问题）。
+   - **`ports.py` 的删除口径是注释式契约**：维持现状（加参数方案 c 已在 P8 否掉），签名表达不了「目标日整日删 / 顺带日精确替换」，接受此限制。
+   - **`SyncRepository` Protocol 缺 `replace_lhb_derived` 声明（P9 复审登记，本次不改）**：`sync.py` 的 `SyncLhb` 直接调用实现类方法，`ports.py` 的 Protocol 只声明了 `replace_lhb`；补声明要动签名与 `template.py` stub 面，收益低于风险，登记待后续统一。
+   - **顺带日残留语义（P9 复审登记，本次不改）**：派生层对顺带日不写不删、raw 层只精确替换本批出现的主键；顺带日当日未被本批覆盖的行会留残，等该交易日完整同步才刷新。是否要「按日声明覆盖度 / 主动清理残行」是口径决定（涉及扩大删除面），本次不动。
+   - **原始 code 归一口径（P9 复审 P2 只改了计数）**：`primary_count_anomalies` 已按 `normalize_code` 计数，但落库仍是混合口径——raw 层 `lhb_record` / `lhb_seat` 写 `detail.code` 原样，派生层写归一 code。同一票的不同写法在 raw 表仍是多行；是否在 raw 入口统一归一是后续口径决定，本次不改。
+   - **多日 × 真库组合补测（P9 复审登记）**：真库用例只覆盖「目标日单日」与「全顺带日」；「目标日有行 + 顺带日混入」目前只有假 repo 用例（`tests/test_lhb_sync_window.py::test_mixed_trade_dates_rewrites_only_target_day_derived`），真库组合仍缺。
 
 ## 四、尚未梳理（❌ 文档缺口）
 

@@ -48,6 +48,7 @@ from app.marketdata.domain.models import (
     ZbStock,
     ZtStock,
     margin_amounts_look_yuan,
+    target_day_details,
 )
 from app.marketdata.domain.sentiment import normalize_premium_ratio
 from app.marketdata.domain.turnover import turnover_rate
@@ -1128,8 +1129,9 @@ class SqlSyncRepository:
         )
         # 目标日守卫：只有本批确实包含目标日明细才整日删。没有目标日行的批次（全顺带日 /
         # 空批）不是「完整覆盖」，整日删会清空目标日且没有一行补回来——跳过并点名。
+        # 判据与用例层 `SyncLhb` 共用 `target_day_details`，两层不能各自解释。
         transaction = self._transaction_token()
-        has_target_rows = any(detail.trade_date == trade_date for detail in details)
+        has_target_rows = bool(target_day_details(details, trade_date))
         if has_target_rows:
             await self._session.execute(
                 delete(LhbRecord).where(LhbRecord.trade_date == trade_date)

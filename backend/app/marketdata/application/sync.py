@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import defaultdict
 from collections.abc import Coroutine
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -22,6 +23,7 @@ from app.marketdata.domain.models import (
     SectorFlow,
     ZbStock,
     ZtStock,
+    target_day_details,
 )
 from app.marketdata.domain.ports import (
     KlinePort,
@@ -275,8 +277,8 @@ class SyncLhb:
     只有 `target` 是本批**完整覆盖**的交易日（`get_lhb_detail(target)` 按日取数），
     raw 明细与派生统计都只对它整日先删后插；明细里混进来的其它交易日按主键精确替换、
     不整日删。删除口径由仓储层实现（`replace_lhb` / `replace_lhb_derived`），本用例只负责
-    声明目标日，判断不散在两处。本批没有目标日明细时 raw 层跳过整日删并记
-    `no_target_rows` warning（派生层仍按目标日重写，见 docs/roadmap.md 三·六第 5 项）。
+    声明目标日，判断不散在两处。本批没有目标日明细时 raw 层与派生层都跳过目标日整日替换、
+    记 `no_target_rows` warning 并保留既有行（P9 起两层对称）。
     """
 
     def __init__(self, port: MarketSnapshotPort, repo: SyncRepository) -> None:
@@ -314,31 +316,96 @@ class SyncLhb:
         records, seats = await self._repo.replace_lhb(
             target, details, ingested_at=ingested_at
         )
-        from app.marketdata.application.lhb_stats import derive_lhb_by_day
-
-        # 派生统计按明细各自的交易日分组，保证目标日的 record_count / net_amt / 机构
-        # 金额只数目标日的记录，不被上游混入的其它交易日拉高；目标日无明细时保留空组，
-        # 仍能清掉库里旧的目标日派生行。
-        derived_by_day = derive_lhb_by_day(details, target)
-        stats, market, orgs = derived_by_day[target]
-        # 只有目标日是本批「完整覆盖」的交易日（`get_lhb_detail(target)` 按日取数）；
-        # 其余交易日是上游混入的零散记录，据其整日重删派生表会静默扩大删除面
-        # （删掉这些日子库里既有、不在本批的派生行）。保守起见只重写目标日，其余跳过并
-        # 记 warning——口径与遗留项见 docs/roadmap.md 三·六、docs/collection-schedule.md。
-        await self._repo.replace_lhb_derived(
-            target,
-            stock_stats=stats,
-            market_stat=market,
-            orgs=orgs,
-            ingested_at=ingested_at,
+        from app.marketdata.application.lhb_stats import (
+            derive_lhb_by_day,
+            primary_count_anomalies,
         )
-        stray_days = sorted(day for day in derived_by_day if day != target)
-        if stray_days:
+
+        # 派生统计只重写目标日。目标日**一条明细都没有**（全顺带日 / 输入异常）时跳过
+        # 重写：raw 层已跳过整日删，派生层若照旧拿 `derive_lhb_by_day` 的空组替换，就会
+        # 把目标日既有派生行删空且不补——两层在异常输入下不对称。守卫与 raw 层同一原因串
+        # （no_target_rows），正常生产不可达（适配器按请求日盖章），是契约防护。
+        target_details = target_day_details(details, target)
+        if target_details:
+            derived_by_day = derive_lhb_by_day(details)
+            stats, market, orgs = derived_by_day[target]
+            # `stock_stats` / `market_stat` 假设每票恰好一条 primary：0 条让该票无统计、
+            # 市场家数少算，≥2 条会被 `replace_lhb_derived` 按归一 code 去重吞掉多出的
+            # 个股统计行（营业部统计按归一 (code, 席位) 去重、混写时后一桶金额不计；
+            # 全市场金额按每条 primary 求和、家数按未归一 code 集合计）。派生结果
+            # 不改，只在写库前把异常点名（warning + fact），不因此判整批失败。
+            primary_anomalies = primary_count_anomalies(target_details)
+            if primary_anomalies:
+                logger.warning(
+                    "lhb：目标交易日 %s 有 %d 只票的 is_primary 记录数不为 1"
+                    "（0 条=该票无个股统计、市场家数少算；≥2 条=个股统计按归一 code "
+                    "去重只留第一条，营业部统计按归一 (code, 席位) 去重、混写时后一桶"
+                    "金额不计；全市场金额按每条 primary 求和、家数按未归一 code 集合"
+                    "计）：%s",
+                    target.isoformat(),
+                    len(primary_anomalies),
+                    "、".join(
+                        f"{code}×{count}" for code, count in primary_anomalies.items()
+                    ),
+                )
+            # 只有目标日是本批「完整覆盖」的交易日（`get_lhb_detail(target)` 按日取数）；
+            # 其余交易日是上游混入的零散记录，据其整日重删派生表会静默扩大删除面
+            # （删掉这些日子库里既有、不在本批的派生行）。保守起见只重写目标日。
+            await self._repo.replace_lhb_derived(
+                target,
+                stock_stats=stats,
+                market_stat=market,
+                orgs=orgs,
+                ingested_at=ingested_at,
+            )
+        else:
+            stats, market, orgs = [], None, []
+            primary_anomalies = {}
             logger.warning(
-                "lhb：本批混入非目标交易日 %s 的明细，仅重写目标日 %s 的派生统计，"
-                "未整日覆盖这些日期（避免删掉它们库里既有的派生行）",
-                [day.isoformat() for day in stray_days],
-                target.isoformat(),
+                "lhb：本批不含目标交易日 %s 的任何明细（no_target_rows），跳过派生统计"
+                "重写、保留库里既有的目标日派生行；请核对上游返回与调用方传入的 "
+                "trade_date",
+                target,
+            )
+        stray_days = sorted(
+            {detail.trade_date for detail in details if detail.trade_date != target}
+        )
+        if stray_days:
+            # 两种情况的派生行为不同，文案必须跟着实际走：目标日有明细时只重写目标日；
+            # 全顺带日时上面已跳过整个派生重写，不能说成「只重写目标日」（那是误称）。
+            if target_details:
+                logger.warning(
+                    "lhb：本批混入非目标交易日 %s 的明细，派生统计只重写目标日 %s，"
+                    "未整日覆盖这些日期（避免删掉它们库里既有的派生行）",
+                    [day.isoformat() for day in stray_days],
+                    target.isoformat(),
+                )
+            else:
+                logger.warning(
+                    "lhb：本批混入非目标交易日 %s 的明细，且本批不含目标日 %s 的任何"
+                    "明细，派生统计整体跳过、未重写任何日期（目标日既有派生行保留；"
+                    "raw 层仍会按主键精确替换本批顺带日行）",
+                    [day.isoformat() for day in stray_days],
+                    target.isoformat(),
+                )
+        # 席位行可见性：明细有行而写出的席位行为 0 时按「无席位」写入（不升级
+        # gap/error，是否升级待产品口径，见 docs/roadmap.md 三·六），但必须点名日期
+        # 与明细条数——别让「没有席位行」静默变成「这些票没有席位」。席位行为 0 不等于
+        # 上游席位报表为空：席位缺名被丢弃、TRADE_ID 归属不上也会如此，这里只报事实。
+        seats_empty = bool(details) and seats == 0
+        if seats_empty:
+            counts: dict[date, int] = defaultdict(int)
+            for detail in details:
+                counts[detail.trade_date] += 1
+            logger.warning(
+                "lhb：本批 %d 条明细未写入任何席位行（seats=0），按「无席位」"
+                "写入；成因可能是东财席位报表为空 / 未发布、席位缺名被丢弃或 "
+                "TRADE_ID 归属不上（不区分）。日期：%s",
+                len(details),
+                "、".join(
+                    f"{day.isoformat()}：{count} 条"
+                    for day, count in sorted(counts.items())
+                ),
             )
         await self._repo.commit()
         return ok(
@@ -346,12 +413,23 @@ class SyncLhb:
                 "trade_date": target.isoformat(),
                 "records": records,
                 "seats": seats,
-                # fact 口径（2026-12-04 P7 起）：均只统计目标日。`stats` = 个股统计行数、
-                # `orgs` = 营业部/席位统计行数，`market` = 当日全市场统计是否落库（1/0 标记，
-                # 旧含义是营业部行数，见 docs/mcp-tools.md 的采集结果说明与 changelog P7 条目）。
+                # fact 口径：`stats` / `orgs` / `market` / `primary_anomalies` 只统计
+                # 目标日；`records` / `seats` / `seats_empty` 是本批口径。
+                # `stats` = 个股统计行数、`orgs` = 营业部/席位统计行数，`market` = 本批
+                # 是否写出目标日全市场统计（1/0 标记，旧含义是营业部行数；0 = 本批未写，
+                # 其中 no_target_rows 分支里库里既有行仍保留）。目标日无明细时派生重写
+                # 被跳过（P9 守卫），三个字段均为 0、库里既有派生行保留。
                 "stats": len(stats),
                 "market": 1 if market is not None else 0,
                 "orgs": len(orgs),
+                # P9 可见性（审计/排障用，不改变写入与派生结果）：`primary_anomalies`
+                # = 目标日 is_primary 条数不为 1 的票（键为归一 code）→ 条数。
+                # 空对象在正常路径 = 全部正常；`no_target_rows` 跳过分支 = 未经校验
+                # （本批没有目标日明细），消费方不要读成「全部正常」。`seats_empty`
+                # = 本批明细非空但未写入任何席位行的 0/1 标记（成因不区分：报表为空 /
+                # 席位缺名 / TRADE_ID 归属不上）。见 docs/mcp-tools.md §9.5。
+                "primary_anomalies": primary_anomalies,
+                "seats_empty": 1 if seats_empty else 0,
             },
             evidence=f"东财 datacenter 龙虎榜 3 报表；source={current_source() or 'eastmoney'}",
             as_of=ingested_at,

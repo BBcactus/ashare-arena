@@ -6,7 +6,7 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
@@ -564,6 +564,16 @@ class LhbDetail:
             "ingested_at": to_beijing_iso(self.ingested_at),
             "source": self.source,
         }
+
+
+def target_day_details(details: Sequence[LhbDetail], trade_date: date) -> list[LhbDetail]:
+    """本批落在 `trade_date` 的明细——raw 层与派生层共用的目标日判据。
+
+    只有本批「完整覆盖」的交易日（`get_lhb_detail(target)` 按日取数）才能整日替换；
+    其余交易日是上游混入的零散记录，只做精确替换或整体跳过。两层必须用同一判据：
+    一层整日删、另一层跳过时，异常输入（全顺带日 / 空批）会把某一天的既有行删空。
+    """
+    return [detail for detail in details if detail.trade_date == trade_date]
 
 
 @dataclass(frozen=True, slots=True)
