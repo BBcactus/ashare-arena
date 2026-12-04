@@ -53,13 +53,16 @@ def _quote(
     )
 
 
-def _book(bid: str = "9.99", ask: str = "10.01", *, code: str = "600000") -> BookView:
+def _book(
+    bid: str = "9.99", ask: str = "10.01", *, code: str = "600000", ts: datetime | None = None
+) -> BookView:
+    stamp = ts or _now()
     return BookView(
         code=code,
         bids=(BookLevel(price=Decimal(bid), qty=1000),),
         asks=(BookLevel(price=Decimal(ask), qty=1000),),
-        ts=_now(),
-        ingested_at=_now(),
+        ts=stamp,
+        ingested_at=stamp,
         trade_date=DAY,
         source="test",
     )
@@ -127,6 +130,22 @@ def test_quote_from_yesterday_blocks():
     ctx = _ctx(quote=_quote(trade_date=date(2026, 11, 18)))
     decision = evaluate({"type": "price", "op": "lte", "value": "9.5"}, ctx)
     assert decision.reason == "quote.not_today"
+
+
+def test_auction_quote_and_book_with_matching_timestamps_can_fire():
+    auction = _now(9, 26)
+    ctx = _ctx(quote=_quote("9.50", as_of=auction), book=_book(ts=auction), now=auction)
+    decision = evaluate({"type": "price", "op": "lte", "value": "9.50"}, ctx)
+    assert decision.action is Decision.FIRE
+
+
+def test_auction_book_from_another_request_blocks_trigger():
+    """竞价窗口里价格与盘口时间戳差 >2s：宁可这一轮不触发，也不按拼出来的行情下单。"""
+    auction = _now(9, 26)
+    ctx = _ctx(quote=_quote("9.50", as_of=auction), book=_book(ts=_now(9, 30)), now=auction)
+    decision = evaluate({"type": "price", "op": "lte", "value": "9.50"}, ctx)
+    assert decision.action is Decision.NO_DATA
+    assert decision.reason == "quote.book_skew"
 
 
 def test_session_closed_blocks():

@@ -579,7 +579,7 @@ ISO 时间列表）、`retry_wait_seconds`（本周未成功时的退避冷却�
 状态机：`pending_fill`（等父买单成交）→ `armed`（可评估）→ `firing`（已认领）→ `child_live`（子卖单在场）→ `filled` / 回 `armed`（子单撤废且还有余仓，`retry_count` ≤ 3）/ `rejected`；`paused` 只出现在 OCO 兄弟腿执行期间；人工撤单或持仓清零 → `cancelled`。只有 `armed` 会被评估。
 
 触发评估的**阻断原因**（写进 `last_block_reason`，不拒单、不成交，下一轮再评估）：
-`t1.unsellable`（T+1 当天不可卖，`roll_t1` 解锁后自动继续）、`session.closed`（只在 09:30–11:30 / 13:00–14:57 触发）、`quote.stale` / `quote.not_today` / `quote.missing` / `book.missing`、`price_band.unavailable`（算不出有效区间，绝不报 0 价）。
+`t1.unsellable`（T+1 当天不可卖，`roll_t1` 解锁后自动继续）、`session.closed`（只在 09:30–11:30 / 13:00–14:57 触发）、`quote.stale` / `quote.not_today` / `quote.missing` / `book.missing` / `quote.book_skew`（09:15–09:30 内价格与盘口时间戳差 > 2s，两次独立取数拼出来的行情）、`price_band.unavailable`（算不出有效区间，绝不报 0 价）。
 
 保护子单（`origin=risk_trigger`）的闸门：**跳过** agent 权限 / 比赛 / held / 账户规则 / 额度 / anomaly / daily_loss / mandate（否则关掉 autoexec 会让已有保护失效），但 kill_switch、申报单位、价格笼子、行情新鲜度、资金持仓**照常校验**。保护预留只记 `oms_order_trigger.reserved_qty`（账本校验与展示），**不写 `position.frozen_qty`**；人工卖出可以抢占，由 `reconcile_position` 按剩余持仓重算兜底。
 

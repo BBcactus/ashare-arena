@@ -279,6 +279,7 @@ class TriggerEngine:
             side=Side.SELL,
             can_fire=True,
             quote_max_age=self._settings.risk_quote_max_age_seconds,
+            book_skew_max_seconds=self._settings.auction_quote_book_max_skew_seconds,
         )
         decision = evaluate(trigger.trigger_spec, ctx)
         if decision.action is Decision.WAIT:

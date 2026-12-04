@@ -68,6 +68,7 @@ from app.trading.domain.models import (
     money,
 )
 from app.trading.domain.ports import MarketReadPort, TradingRepository
+from app.trading.domain.quote_consistency import auction_quote_book_skew_gap
 
 logger = logging.getLogger(__name__)
 
@@ -388,6 +389,17 @@ class OrderMatcher:
         )
         if gap:
             summary.skip(f"{order.code}:{gap}")
+            return
+        # 开盘竞价窗口：quote 与五档来自两次独立请求，时间戳对不上就不撮。
+        # 事故（09:26）里价格和盘口分属两只股票，这条闸把它变成「本轮跳过」。
+        skew_gap = auction_quote_book_skew_gap(
+            quote_as_of=quote.as_of,
+            book=book,
+            now=now,
+            max_skew_seconds=self._settings.auction_quote_book_max_skew_seconds,
+        )
+        if skew_gap:
+            summary.skip(f"{order.code}:{skew_gap}")
             return
 
         async with self._repo_scope() as repo:

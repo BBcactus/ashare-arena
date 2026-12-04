@@ -6,7 +6,16 @@ from decimal import Decimal
 
 from app.shared.kernel.time import CN_TZ
 from app.shared.kernel.trading_rules import Side, calc_fee
-from app.trading.domain.matching import book_gap, check_price, plan_fills
+from app.trading.domain.matching import (
+    FillPlan,
+    MatchPlan,
+    QueueMatchPlan,
+    QueueState,
+    _guard_out_of_band,
+    book_gap,
+    check_price,
+    plan_fills,
+)
 from app.trading.domain.models import BookLevel, BookView, money
 
 NOW = datetime(2026, 11, 19, 10, 0, 0, tzinfo=CN_TZ)
@@ -168,6 +177,113 @@ def test_star_board_price_cage():
         limit_down=Decimal("80.00"),
         book=_book(),
     )
+
+
+# ---------------------------------------------------------------- 撮合兜底：板外价不成交
+
+
+def test_buy_skips_ask_above_limit_up():
+    """涨停 11.00 的股票出现 12.00 卖档：上游/涨跌停算错，跳过该档，不按板外价成交。"""
+    book = _book(asks=[("10.00", 500), ("12.00", 500)])
+    plan = plan_fills(
+        side=Side.BUY,
+        limit_price=Decimal("12.00"),
+        remaining_qty=1000,
+        book=book,
+        limit_up=Decimal("11.00"),
+        limit_down=Decimal("9.00"),
+    )
+    assert [fill.price for fill in plan.fills] == [Decimal("10.00")]
+    assert "book.out_of_band" in plan.gaps
+
+
+def test_sell_skips_bid_below_limit_down():
+    book = _book(bids=[("9.00", 500), ("7.00", 500)])
+    plan = plan_fills(
+        side=Side.SELL,
+        limit_price=Decimal("7.00"),
+        remaining_qty=1000,
+        book=book,
+        limit_up=Decimal("11.00"),
+        limit_down=Decimal("9.00"),
+    )
+    assert [fill.price for fill in plan.fills] == [Decimal("9.00")]
+    assert "book.out_of_band" in plan.gaps
+
+
+def test_all_levels_out_of_band_fills_nothing():
+    """宁可漏撮：整侧盘口都在板外时一笔都不成交，只留 gap 说明原因。"""
+    book = _book(asks=[("12.00", 500)])
+    plan = plan_fills(
+        side=Side.BUY,
+        limit_price=Decimal("13.00"),
+        remaining_qty=500,
+        book=book,
+        limit_up=Decimal("11.00"),
+        limit_down=Decimal("9.00"),
+    )
+    assert plan.fills == ()
+    assert plan.gaps == ("book.limit_up", "book.out_of_band")
+
+
+def test_match_exit_guard_drops_out_of_band_fills():
+    """撮合出口再兜一层：即使上游给了板外成交，也在这里丢弃并记 gap。"""
+    inside = FillPlan(
+        price=Decimal("15.00"),
+        qty=100,
+        amount=money(Decimal("1500.00")),
+        fee=calc_fee(Side.SELL, Decimal("1500.00")),
+        level=0,
+    )
+    outside = FillPlan(
+        price=Decimal("9.99"),
+        qty=600,
+        amount=money(Decimal("5994.00")),
+        fee=calc_fee(Side.SELL, Decimal("5994.00")),
+        level=1,
+    )
+    outcome = QueueMatchPlan(
+        plan=MatchPlan(
+            fills=(inside, outside),
+            benchmark=Decimal("15.00"),
+            avg_price=Decimal("15.00"),
+            slippage=Decimal("0.00"),
+        ),
+        state=QueueState(),
+        sealed=False,
+        queued=False,
+    )
+
+    guarded = _guard_out_of_band(
+        outcome, side=Side.SELL, limit_up=Decimal("17.11"), limit_down=Decimal("14.00")
+    )
+
+    assert [fill.price for fill in guarded.plan.fills] == [Decimal("15.00")]
+    assert guarded.plan.avg_price == Decimal("15.00")
+    assert "book.out_of_band" in guarded.plan.gaps
+
+
+def test_match_exit_guard_gaps_when_every_fill_is_out_of_band():
+    outside = FillPlan(
+        price=Decimal("9.99"),
+        qty=600,
+        amount=money(Decimal("5994.00")),
+        fee=calc_fee(Side.SELL, Decimal("5994.00")),
+        level=0,
+    )
+    outcome = QueueMatchPlan(
+        plan=MatchPlan(fills=(outside,), avg_price=Decimal("9.99")),
+        state=QueueState(),
+        sealed=True,
+        queued=True,
+    )
+
+    guarded = _guard_out_of_band(
+        outcome, side=Side.SELL, limit_up=Decimal("17.11"), limit_down=Decimal("14.00")
+    )
+
+    assert guarded.plan.fills == ()
+    assert guarded.plan.gaps == ("book.out_of_band",)
 
 
 def test_split_stale_orders_stops_overnight_orders_from_matching():

@@ -12,6 +12,7 @@ from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.time import trade_date_of
 from app.shared.kernel.trading_rules import ListingPosition, limit_prices
 from app.trading.domain.models import BookLevel, BookView, QuoteView
+from app.trading.infrastructure.quote_identity import QuoteIdentityGuard
 
 
 class MarketDataMarketAdapter:
@@ -20,17 +21,26 @@ class MarketDataMarketAdapter:
         container: MarketDataContainer,
         *,
         depth_port: DepthPort | None = None,
+        quote_guard: QuoteIdentityGuard | None = None,
     ) -> None:
         self._container = container
         # 五档源由 marketdata 容器按 `marketdata_depth_source` 选好后注入；
         # trading 不自己决定从哪家取盘口，也不直接访问容器的数据源属性。
         self._depth_port = depth_port
+        # 行情身份护栏（2026-12-04 600459 串号事故）。None = 不校验，只给测试 /
+        # 诊断脚本用；生产装配在 `TradingContainer.build`，那里会注入带库内收盘
+        # 锚点的护栏。护栏不通过时这里拿到的是异常，不会把坏行情传给定价链路。
+        self._quote_guard = quote_guard
 
     async def quote(self, code: str) -> QuoteView:
         port = self._container.quote_port or self._container.eastmoney
         if port is None:
             raise DataUnavailable("行情适配器尚未启动")
         quote = await port.get_quote(code)
+        # 身份 / 昨收锚点先于价格校验：拿到别的股票的行情时，价格和涨跌停都可能
+        # 自洽，只有「code 对不上」和「昨收对不上库内收盘」能戳穿。
+        if self._quote_guard is not None:
+            await self._quote_guard.verify(code, quote)
         if quote.price <= 0:
             raise DataUnavailable(f"{code} 最新价为 0（停牌 / 未开盘 / 数据源异常）")
         if quote.prev_close <= 0:
@@ -62,6 +72,10 @@ class MarketDataMarketAdapter:
         if port is None or not codes:
             return {}
         raw = await port.get_quotes(codes)
+        if self._quote_guard is not None:
+            # 批量源用「返回的 code」当字典键（东财 ulist / 腾讯逐行解析），
+            # 请求 A 拿到 B 时键会直接变成 B；这里把不在请求集合内的条目整条剔除。
+            raw = await self._quote_guard.filter_batch(codes, raw)
         result: dict[str, QuoteView] = {}
         resolved = [q for q in raw.values() if q.price > 0 and q.prev_close > 0]
         positions = await self._positions(resolved)
@@ -118,6 +132,9 @@ class MarketDataMarketAdapter:
         if self._depth_port is None:
             raise DataUnavailable("五档适配器尚未启动")
         depth = await self._depth_port.get_depth(code)
+        if self._quote_guard is not None:
+            # 五档同样要证明身份：事故里的 9.99 成交价就是另一只股票的买一。
+            self._quote_guard.verify_book(code, depth.code)
         bids = tuple(
             BookLevel(price=level.price, qty=level.qty)
             for level in sorted(depth.bids, key=lambda x: x.price, reverse=True)

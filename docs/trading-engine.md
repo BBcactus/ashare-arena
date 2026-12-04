@@ -168,8 +168,31 @@ sequenceDiagram
 | 盘口是今天 | `book.not_today` | `trade_date != 今天` |
 | 盘口新鲜 | `book.stale` | 盘口年龄 > **10 秒** |
 | 贴板 | `book.limit_up` / `book.limit_down` / `book.limit_up_queued` / `book.limit_down_queued` / `book.empty_asks` / `book.empty_bids` | 买侧全贴涨停 / 卖侧全贴跌停（在队列中见 §5.1） / 一侧五档空 |
+| 拟成交价在板内 | `book.out_of_band` | 任一档成交价落在 `[limit_down, limit_up]` 外 → 跳过该档；整侧都在板外则一笔不成交（宁可漏撮） |
+| 竞价窗口同批 | `quote.book_skew` | 09:15–09:30 内 `quote.as_of` 与五档 `ts` 差 > 2s（两次独立请求拼出来的行情） |
 
 > 铁律：**缺盘口只跳过、不成交，绝不拿「现价」兜底**。停牌/涨停封死时一侧五档为空 → 按「无对手盘」返回，**不拿 0 当价格**。
+
+#### 行情身份护栏（2026-12-04 600459 串号事故的治本闸）
+
+竞价时段单只行情曾经把 600459 的委托按 600601 的昨收算板、按 600601 的买一成交。
+错价是「自洽」的（落在 600601 的涨跌停内），板内校验拦不住，所以在**取价处**
+（`app/trading/infrastructure/quote_identity.py`，`MarketDataMarketAdapter` 调用）加两道外部事实校验：
+
+| 校验 | 拒绝码 | 口径 |
+|---|---|---|
+| 身份断言 | `quote.identity_mismatch` / `book.identity_mismatch` | 返回行情的 `code` 必须等于请求 `code` |
+| 批量不多不少 | `quote.identity_extra` | 批量返回的代码必须都在请求集合内（逐条剔除 + warning） |
+| 昨收锚点 | `quote.anchor_missing` / `quote.anchor_deviation` | `prev_close` 与库内 `kline_daily` 该 code 最近一根（`trade_date < 行情交易日`）`close` 的相对偏离 ≤ `quote_identity_max_prev_close_deviation`（默认 20%） |
+
+> 拿不到锚点（新上市、长期停牌复牌、库内缺日线、锚点库故障）**一律拒绝本次行情**：
+> 代价是这一轮漏撮，错价的代价是一笔不可撤销的坏单。开关 `quote_identity_enabled`
+> 默认开；关掉后退回事故前的裸取价（仅应急）。
+
+竞价窗口的 quote 与五档来自两次独立请求（quote 走 DB 优先 → 上游，book 直连五档源），
+做不到同批时以 `auction_quote_book_max_skew_seconds`（默认 2s）卡时间戳一致性：
+触发引擎（`quote.book_skew`）和撮合循环（`summary.skipped`）用的是同一个纯函数
+`auction_quote_book_skew_gap()`。
 
 ### 4.1 触发引擎（服务端保护单，S1）
 
@@ -339,6 +362,11 @@ mid = (买一价 + 卖一价) / 2
 | `book.limit_up` / `book.limit_down` | book | 贴板但**无法入队**（拿不到封单量 / `MATCH_QUEUE_ENABLED=false`）→ 不成交 |
 | `book.limit_up_queued` / `book.limit_down_queued` | book | 贴板在队列中（`summary.queue_progress` 带 `queue_ahead`、本轮推进量、封单量、`fill_probability` 与 `fill_gated`） |
 | `book.no_fill_in_limit` | book | 限价内无成交（info 级） |
+| `book.out_of_band` | book | 拟成交价落在涨跌停区间外（上游行情或板价算错）→ 该档跳过，整侧都在板外则整笔不成交 |
+| `quote.identity_mismatch` / `book.identity_mismatch` | quote | 取价返回的代码与请求不一致（串号）→ 本轮不撮 |
+| `quote.identity_extra` | quote | 批量取价返回了没请求的代码（逐条剔除） |
+| `quote.anchor_missing` / `quote.anchor_deviation` | quote | 昨收对不上库内收盘（或拿不到库内收盘）→ 拒绝本次行情 |
+| `quote.book_skew` | quote | 竞价窗口内 quote 与五档时间戳差 > 2s |
 | `risk.cash` | risk | 撮合时现金不足 |
 | `risk.available` | risk | 撮合时可卖不足 |
 | `slippage` | slippage | 滑点 > 0.2% |

@@ -11,6 +11,53 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：行情串号防护（身份断言 + 收盘锚点 + 撮合兜底 + 竞价同批）（2026-12-04 报）
+
+- **为什么**：2026-12-04 09:26，600459 贵研铂业一笔卖出保护单以 **9.99** 成交，但当日
+  600459 涨停 17.11 / 跌停 14.00——9.99 根本不在板内。根因是**行情串号**：触发/撮合
+  拿到的「600459 行情」其实是 600601 方正科技（委托价 9.00 = 600601 昨收 10.00 × 0.9，
+  成交价 9.99 = 600601 竞价买一）。9.00 和 9.99 都落在 600601 的涨跌停 8.98~10.98 内，
+  所以下单校验 `price_band.check_price` 与撮合都判「合法」。**用错行情算出来的涨跌停
+  必然自洽，只校验板内永远拦不住**；上游腾讯原始报文（600459=15.69、600601=10.05/9.98）
+  是干净的，串号发生在应用内部单只行情路径（竞价时段）。
+- **治本三道闸**（本片只做 trading 域，可观测性 / 数据告警 / 飞书审计留后续片）：
+  1. **行情身份护栏**（新 `app/trading/infrastructure/quote_identity.py`，`MarketDataMarketAdapter`
+     在取价处调用）：单只 `quote()` 断言返回 `code` 等于请求 `code`；`prev_close` 与库内
+     `kline_daily` 该 code 最近一根（`trade_date < 行情交易日`）`close` 的相对偏离 >
+     `quote_identity_max_prev_close_deviation`（默认 20%）即拒绝——事故里 10.00 vs 15.55
+     偏离 35%；`quotes()` 批量要求返回代码都在请求集合内（逐条剔除 + warning）；
+     五档同样断言 `depth.code`。拿不到锚点（新上市 / 长期停牌复牌 / 库内缺日线 /
+     锚点库故障）**一律拒绝本次行情，不取价**（fail-closed）。开关 `quote_identity_enabled`
+     默认开；拒绝只记 `logger.warning` + 抛带稳定 code 的 `DataUnavailable`，撮合轮次
+     落进既有 `MatchSummary.skipped`（`{code}:{reason}`），不另造指标设施。
+  2. **撮合兜底**：`plan_fills` 逐档校验成交价落在 `[limit_down, limit_up]` 内，出板档
+     跳过并记新 gap `book.out_of_band`；`plan_order_fills` 出口再加一层
+     `_guard_out_of_band`（贴板队列 / 未来新增成交来源都过这道闸）。整侧板外 → 一笔
+     不成交：**宁可漏撮，不能错撮**。
+  3. **竞价时段加固**：quote 与五档在 09:15–09:30 来自两次独立请求（quote 走 DB 优先
+     → 上游，book 直连五档源），做不到同批就以时间戳一致性兜底——新纯函数
+     `auction_quote_book_skew_gap()`（`app/trading/domain/quote_consistency.py`），
+     `quote.as_of` 与五档 `ts` 差 > `auction_quote_book_max_skew_seconds`（默认 2s）时：
+     触发引擎回 `quote.book_skew`（不触发），撮合循环 `summary.skipped` 跳过本轮。
+     `is_opening_auction_window()` 覆盖 09:15–09:30（含 09:25–09:30 的
+     `AUCTION_SETTLED`，事故时点 09:26 正在其中）。
+- **改动落点**：`backend/app/trading/infrastructure/{quote_identity.py(新),market_adapter.py,container.py}`、
+  `backend/app/trading/domain/{matching.py,price_band.py,quote_consistency.py(新),trigger.py}`、
+  `backend/app/trading/application/{matching.py,trigger_engine.py}`、
+  `backend/app/shared/kernel/time.py`、`backend/app/core/config.py`、`backend/.env.example`；
+  新测试 `backend/tests/{test_trading_quote_identity.py,test_trading_quote_consistency.py}`，
+  扩 `test_trading_market_adapter.py` / `test_trading_matching.py` /
+  `test_trading_queue_matching.py` / `test_trigger_domain.py`。
+- **验证**：`ruff check app/ tests/` → All checks passed；`mypy <11 个改动文件>` 无新增
+  错误（存量错误不归本片）；trading 相关 16 个测试文件 → **326 passed / 15 skipped**
+  （含新增身份 / 锚点 / 板外 / 竞价 skew 用例）；`test_migrations.py` +
+  `test_alembic_roundtrip_smoke.py` → 26 passed / 2 skipped；`scripts/check_docs.py`
+  0 error 0 warning；`alembic heads` 仍单头 `20261270_contest_prompt_presets`（本片无迁移）。
+- **未做（后续片）**：可观测性迁移（第 2 条，护栏拒绝进指标/告警）、数据侧串号告警
+  （第 5 条）、飞书审计（第 6 条）；600459 那笔坏单的持仓/资金回滚等 owner 确认，本片
+  不动。已知取舍：除权除息日大比例送转可能让真实昨收与未复权日线收盘偏离超阈值而
+  误拒（方向安全，漏撮），必要时调大阈值或临时关开关。
+
 ### ✅ 已落地：P6 发布前收尾（LHB 去重键 / auction 脏行可见 / Protocol 与兜底测试）（2026-12-04 报）
 
 - **为什么**：P5 复审又发现几处「写入层改了、语义层/契约层没跟上」：LHB 用例层按

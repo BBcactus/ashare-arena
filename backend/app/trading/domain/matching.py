@@ -16,7 +16,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -33,6 +33,7 @@ from app.trading.domain.price_band import (
 )
 from app.trading.domain.price_band import (
     effective_band,
+    in_limit_band,
 )
 
 
@@ -231,10 +232,17 @@ def plan_fills(
     fills: list[FillPlan] = []
     cash_short = False
     qty_short = False
+    out_of_band = False
 
     for index, level in enumerate(eligible):
         if remaining <= 0:
             break
+        # 撮合兜底：任何一档成交价都必须落在涨跌停区间内。盘口价格永远在板内，
+        # 出板说明上游行情或涨跌停算错了（2026-12-04 600459 串号事故：拿错行情
+        # 算出的板内价「自洽」，只有外部锚点 / 身份校验能戳穿，这里是最后一道闸）。
+        if not in_limit_band(level.price, limit_up=limit_up, limit_down=limit_down):
+            out_of_band = True
+            continue
         take = min(remaining, level.qty, budget_qty)
         if take <= 0:
             qty_short = True
@@ -265,6 +273,9 @@ def plan_fills(
         budget_qty -= take
         if cash_short:
             break
+
+    if out_of_band:
+        gaps.append("book.out_of_band")
 
     if not fills:
         if cash_short:
@@ -605,6 +616,55 @@ def plan_seal_queue(
     )
 
 
+def _guard_out_of_band(
+    outcome: QueueMatchPlan,
+    *,
+    side: Side,
+    limit_up: Decimal | None,
+    limit_down: Decimal | None,
+) -> QueueMatchPlan:
+    """撮合出口兜底：拟成交价出板就丢弃，并记 `book.out_of_band`。
+
+    五档吃单在 `plan_fills` 里已经逐档校验；贴板排队固定按板价成交。这里再兜一层
+    是防未来新增成交来源绕过前面的闸：**宁可漏撮，也不能按板外价成交**。
+    兜底只保证价格不错，不为被丢弃的成交补账（正常链路不会走到这里）。
+    """
+    bad = [
+        fill
+        for fill in outcome.plan.fills
+        if not in_limit_band(fill.price, limit_up=limit_up, limit_down=limit_down)
+    ]
+    if not bad:
+        return outcome
+
+    kept = tuple(
+        fill
+        for fill in outcome.plan.fills
+        if in_limit_band(fill.price, limit_up=limit_up, limit_down=limit_down)
+    )
+    plan = outcome.plan
+    gaps = tuple(dict.fromkeys((*plan.gaps, "book.out_of_band")))
+    if not kept:
+        return replace(outcome, plan=MatchPlan(gaps=gaps))
+    total_qty = sum(fill.qty for fill in kept)
+    total_amount = sum((fill.amount for fill in kept), Decimal("0.00"))
+    avg_price = money(total_amount / Decimal(total_qty))
+    slippage = plan.slippage
+    if plan.benchmark and plan.benchmark > 0:
+        raw = (avg_price - plan.benchmark) / plan.benchmark
+        slippage = raw if side is Side.BUY else -raw
+    return replace(
+        outcome,
+        plan=MatchPlan(
+            fills=kept,
+            gaps=gaps,
+            benchmark=plan.benchmark,
+            avg_price=avg_price,
+            slippage=slippage,
+        ),
+    )
+
+
 def plan_order_fills(
     *,
     side: Side,
@@ -638,22 +698,27 @@ def plan_order_fills(
         )
     )
     if use_queue:
-        return plan_seal_queue(
+        return _guard_out_of_band(
+            plan_seal_queue(
+                side=side,
+                limit_price=limit_price,
+                remaining_qty=remaining_qty,
+                book=book,
+                limit_up=limit_up,
+                limit_down=limit_down,
+                state=state,
+                let_ratio=let_ratio,
+                volume_now=volume_now,
+                prior_amount=prior_amount,
+                cash_for_order=cash_for_order,
+                qty_for_order=qty_for_order,
+                fill_probability=fill_probability,
+                order_key=order_key,
+                now=now,
+            ),
             side=side,
-            limit_price=limit_price,
-            remaining_qty=remaining_qty,
-            book=book,
             limit_up=limit_up,
             limit_down=limit_down,
-            state=state,
-            let_ratio=let_ratio,
-            volume_now=volume_now,
-            prior_amount=prior_amount,
-            cash_for_order=cash_for_order,
-            qty_for_order=qty_for_order,
-            fill_probability=fill_probability,
-            order_key=order_key,
-            now=now,
         )
 
     gaps: list[str] = []
@@ -668,19 +733,24 @@ def plan_order_fills(
             queued=False,
         )
 
-    return QueueMatchPlan(
-        plan=plan_fills(
-            side=side,
-            limit_price=limit_price,
-            remaining_qty=remaining_qty,
-            book=book,
-            prior_amount=prior_amount,
-            cash_for_order=cash_for_order,
-            qty_for_order=qty_for_order,
-            limit_up=limit_up,
-            limit_down=limit_down,
+    return _guard_out_of_band(
+        QueueMatchPlan(
+            plan=plan_fills(
+                side=side,
+                limit_price=limit_price,
+                remaining_qty=remaining_qty,
+                book=book,
+                prior_amount=prior_amount,
+                cash_for_order=cash_for_order,
+                qty_for_order=qty_for_order,
+                limit_up=limit_up,
+                limit_down=limit_down,
+            ),
+            state=QueueState(),
+            sealed=False,
+            queued=False,
         ),
-        state=QueueState(),
-        sealed=False,
-        queued=False,
+        side=side,
+        limit_up=limit_up,
+        limit_down=limit_down,
     )

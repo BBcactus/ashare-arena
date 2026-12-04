@@ -139,6 +139,19 @@ def effective_band(
     )
 
 
+def in_limit_band(
+    price: Decimal, *, limit_up: Decimal | None, limit_down: Decimal | None
+) -> bool:
+    """成交价是否落在涨跌停区间内（缺一侧时该侧不做约束，但仍记缺失）。
+
+    撮合兜底用：盘口档位价永远在板内，出板只可能是上游行情错或涨跌停算错，
+    宁可漏撮也不能按板外价成交（2026-12-04 600459 事故）。
+    """
+    if limit_up is not None and price > limit_up:
+        return False
+    return not (limit_down is not None and price < limit_down)
+
+
 def check_price(
     code: str,
     side: Side,

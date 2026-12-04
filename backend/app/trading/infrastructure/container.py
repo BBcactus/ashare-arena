@@ -4,14 +4,21 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from decimal import Decimal
 
 from app.core.config import Settings
 from app.marketdata.infrastructure.container import MarketDataContainer
+from app.shared.infra.db import session_scope
 from app.shared.kernel.task_run import TaskRunWriterPort
 from app.trading.application.matching import OrderMatcher
 from app.trading.application.trigger_engine import TriggerEngine
 from app.trading.infrastructure.identity_adapter import SqlAgentProfileAdapter
 from app.trading.infrastructure.market_adapter import MarketDataMarketAdapter
+from app.trading.infrastructure.quote_identity import (
+    QuoteIdentityGuard,
+    QuoteIdentityPolicy,
+    SqlCloseAnchor,
+)
 from app.trading.infrastructure.sql_repository import (
     SqlTradingRepository,
     trading_repo_scope,
@@ -36,7 +43,20 @@ class TradingContainer:
         matcher_task_enabled: bool = True,
         task_run_history: TaskRunWriterPort | None = None,
     ) -> TradingContainer:
-        market = MarketDataMarketAdapter(marketdata, depth_port=marketdata.depth_port)
+        quote_guard = QuoteIdentityGuard(
+            policy=QuoteIdentityPolicy(
+                enabled=settings.quote_identity_enabled,
+                max_prev_close_deviation=Decimal(
+                    str(settings.quote_identity_max_prev_close_deviation)
+                ),
+            ),
+            anchor=SqlCloseAnchor(session_scope),
+        )
+        market = MarketDataMarketAdapter(
+            marketdata,
+            depth_port=marketdata.depth_port,
+            quote_guard=quote_guard,
+        )
         trigger_engine = TriggerEngine(
             trading_repo_scope,
             market,

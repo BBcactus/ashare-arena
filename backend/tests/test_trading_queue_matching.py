@@ -370,3 +370,19 @@ def test_queue_state_is_frozen_and_immutable():
     state = _queued(1000, ref_volume=1, ref_seal=2)
     with pytest.raises(AttributeError):
         state.queue_ahead = 0  # type: ignore[misc]
+
+
+def test_open_book_level_outside_limit_band_is_skipped():
+    """开板后吃单也守板：涨停 10.00 的票出现 10.50 卖档，跳过该档而不是照价成交。"""
+    book = _book(asks=[("9.99", 500), ("10.50", 500)], bids=[("9.98", 500)])
+    out = plan_order_fills(
+        side=Side.BUY,
+        limit_price=Decimal("10.50"),
+        remaining_qty=1000,
+        book=book,
+        limit_up=LIMIT_UP,
+        limit_down=LIMIT_DOWN,
+        now=NOW,
+    )
+    assert [fill.price for fill in out.plan.fills] == [Decimal("9.99")]
+    assert "book.out_of_band" in out.plan.gaps

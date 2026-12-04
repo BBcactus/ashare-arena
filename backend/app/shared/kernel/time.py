@@ -148,6 +148,21 @@ def is_open_auction(dt: datetime | None = None) -> bool:
     )
 
 
+def is_opening_auction_window(dt: datetime | None = None) -> bool:
+    """开盘集合竞价全窗口（09:15–09:30，含 09:25 后的定价冻结段）。
+
+    与 `is_open_auction` 的区别：后者只覆盖可撤单/不可撤单两个撮合前阶段
+    （09:15–09:25），`AUCTION_SETTLED`（09:25–09:30）不算。但行情身份校验关心
+    的是「开盘价已经定了、连续竞价还没开始」这段：09:26 正是 600459 串号事故
+    的发生时刻，所以加固窗口必须把定价冻结段一起包进来。
+    """
+    return market_phase(dt) in (
+        MarketPhase.CALL_AUCTION_OPEN,
+        MarketPhase.CALL_AUCTION_LOCKED,
+        MarketPhase.AUCTION_SETTLED,
+    )
+
+
 def parse_hhmmss(raw: str | int) -> time:
     """解析东财 `093000` / `92500` 形式的 HHMMSS 时刻。"""
     text = str(raw).strip().zfill(6)

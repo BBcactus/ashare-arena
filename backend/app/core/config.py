@@ -145,6 +145,16 @@ class Settings(BaseSettings):
     # 关掉 = 纯确定性队列（排到就成交）。特征缺失时自动退化成确定性队列。
     match_fill_probability_enabled: bool = True
     risk_quote_max_age_seconds: float = 60.0
+    # 行情身份护栏（2026-12-04 600459 串号事故）：交易侧取价时校验「返回的 code
+    # 就是请求的 code」，并用库内最近一根日线收盘价做外部锚点，昨收偏离超过阈值
+    # 即拒绝本次行情。用法见 app/trading/infrastructure/quote_identity.py。
+    # 关掉 = 回到事故前的裸取价；只在明确知道上游干净、且库内日线不可用时临时关。
+    quote_identity_enabled: bool = True
+    quote_identity_max_prev_close_deviation: float = 0.20  # 昨收 vs 库内收盘价相对偏离上限
+    # 开盘竞价窗口（09:15–09:30）内，同一只股票的 quote.as_of 与五档 ts 允许的
+    # 最大时差；超过即拒绝触发/撮合。两路行情来自不同适配器（DB 快照 vs 五档源），
+    # 竞价段价格不动，时差过大只可能是拿到了不同批次/不同标的的数据。
+    auction_quote_book_max_skew_seconds: float = 2.0
 
     # 行情数据定时采集（system 域）
     scheduler_enabled: bool = True

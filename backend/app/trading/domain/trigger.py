@@ -20,6 +20,7 @@ from uuid import UUID
 from app.shared.kernel.trading_rules import Side, round_price
 from app.trading.domain.models import BookView
 from app.trading.domain.price_band import QuoteLike, effective_band
+from app.trading.domain.quote_consistency import auction_quote_book_skew_gap
 
 #: 条件 DSL（价格/封单量/时间等，PR-3 解析）
 TriggerSpec = dict[str, Any]
@@ -129,6 +130,8 @@ class TriggerContext:
     #: 是否处于可 fire 的连续竞价时段（09:30–11:30 / 13:00–14:57）
     can_fire: bool = True
     quote_max_age: float = 60.0
+    #: 开盘竞价窗口内 quote.as_of 与五档 ts 的最大允许差（秒）；超过不触发。
+    book_skew_max_seconds: float = 2.0
 
 
 class Decision(StrEnum):
@@ -213,6 +216,17 @@ def evaluate(spec: TriggerSpec, ctx: TriggerContext) -> TriggerDecision:
     if ctx.side is Side.SELL and ctx.sellable_qty < ctx.qty:
         # T+1：当日买入不可卖。不拒单、不成交，roll_t1 后下一轮重新评估。
         return _block("t1.unsellable")
+
+    # 开盘竞价窗口：价格与盘口来自两次独立取数，时间戳对不上就不触发。
+    # 事故里 600459 的价格与 600601 的盘口被拼在一起，成交价才落在板外。
+    skew_gap = auction_quote_book_skew_gap(
+        quote_as_of=quote.as_of,
+        book=ctx.book,
+        now=ctx.now,
+        max_skew_seconds=ctx.book_skew_max_seconds,
+    )
+    if skew_gap is not None:
+        return _no_data(skew_gap)
 
     kind = str(spec.get("type") or "")
 
