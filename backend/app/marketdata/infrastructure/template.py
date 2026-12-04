@@ -527,6 +527,12 @@ class TemplateAdapter:
         """写涨停原因。返回写入行数；按 (trade_date, code) 幂等。"""
         raise _todo("upsert_zt_reasons")
 
+    async def rebuild_stock_themes_from_reasons(
+        self, trade_date: date, *, ingested_at: datetime
+    ) -> int:
+        """用当日涨停原因（`zt_reason.tags`）重建个股题材标签。返回写入行数。"""
+        raise _todo("rebuild_stock_themes_from_reasons")
+
     async def rebuild_theme_daily(
         self, trade_date: date, *, ingested_at: datetime
     ) -> int:

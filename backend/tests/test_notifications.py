@@ -433,6 +433,42 @@ async def test_operator_alert_dedupes_per_trade_date_and_owner() -> None:
     assert len(repo.rows) == 2
 
 
+def _daily_health_event(dedupe_key: str = "daily_health:2026-12-04") -> EventRecord:
+    return _event(
+        "system.data_gap",
+        subject_type="system",
+        subject_id="data-health-daily",
+        payload={
+            "scope": "daily_health",
+            "trade_date": "2026-12-04",
+            "anomaly_count": 2,
+            "alert_count": 2,
+            "fail_count": 1,
+            "tables": ["task_run"],
+            "first_alert": {
+                "kind": "anomaly",
+                "table": "task_run",
+                "severity": "fail",
+                "message": "后台任务 matcher 近 24h 报错 9 次",
+            },
+        },
+        dedupe_key=dedupe_key,
+        severity=2,
+    )
+
+
+async def test_daily_health_alert_also_notifies_platform_owners() -> None:
+    repo = FakeNotificationRepo()
+    repo.active_users = [user_uuid(7)]
+    event = _daily_health_event()
+
+    created = await dispatch.notify_operators(None, event, repo=repo)  # type: ignore[arg-type]
+
+    assert [row.recipient_user_id for row in created] == [user_uuid(7)]
+    assert "每日健康巡检未通过" in repo.rows[0].title
+    assert "matcher" in repo.rows[0].body
+
+
 async def test_operator_alert_ignores_plain_gap_events() -> None:
     """缺口记录器的单缺口事件（没有 scope=freshness）不给人发信，避免刷屏。"""
     repo = FakeNotificationRepo()

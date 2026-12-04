@@ -1888,6 +1888,44 @@ class SqlSyncRepository:
             await self._session.execute(stmt)
         return len(values)
 
+    async def rebuild_stock_themes_from_reasons(
+        self, trade_date, *, ingested_at: datetime
+    ) -> int:
+        """用同花顺涨停原因（`zt_reason.tags`）重建当日个股题材标签。
+
+        东财 `stock/get`（f129 概念串）被封或单次不可用时兜底：题材榜本来只统计
+        当日涨停股（见 `rebuild_theme_daily` 的口径），而涨停原因正是同一批股票
+        「为什么涨停」的标签，比个股全量题材更窄也更贴题，不会引入非涨停股票的噪声。
+        同一天重复跑按主键覆盖，`source` 记 `ths_reason` 以便区分来源。
+        """
+        result = await self._session.execute(
+            text(
+                """
+                insert into stock_theme
+                    (code, trade_date, name, industry, region, themes, source, ingested_at)
+                select r.code,
+                       :day,
+                       nullif(r.name, ''),
+                       null,
+                       null,
+                       r.tags,
+                       'ths_reason',
+                       :ingested_at
+                  from zt_reason r
+                 where r.trade_date = :day
+                   and jsonb_typeof(r.tags) = 'array'
+                   and jsonb_array_length(r.tags) > 0
+                on conflict (code, trade_date) do update
+                   set name = excluded.name,
+                       themes = excluded.themes,
+                       source = excluded.source,
+                       ingested_at = excluded.ingested_at
+                """
+            ),
+            {"day": trade_date, "ingested_at": ingested_at},
+        )
+        return result.rowcount or 0
+
     async def rebuild_theme_daily(self, trade_date, *, ingested_at: datetime) -> int:
         """按「当日涨停池 ∩ 个股题材标签」重算题材榜。
 

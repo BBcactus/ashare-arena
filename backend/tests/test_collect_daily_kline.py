@@ -599,7 +599,8 @@ def test_commit_every_one_commits_after_each_batch():
     result = _run(use_case)
 
     assert result.inserted == 6
-    assert repo.commits == 3  # commit_every=1 → 提交次数 = 批次数
+    # +1：读阶段（universe/latest）结束先提交一次，之后才进上游 I/O
+    assert repo.commits == 4  # commit_every=1 → 批次数 + 读阶段一次
     assert repo.durable_rows == 6
     assert repo.pending_rows == 0
 
@@ -613,7 +614,8 @@ def test_commit_every_three_groups_batches():
     result = _run(use_case)
 
     assert result.inserted == 7
-    assert repo.commits == 2  # ceil(4/3)：第 3 批一次 + 收尾零头批一次
+    # ceil(4/3)：第 3 批一次 + 收尾零头批一次；+1 读阶段
+    assert repo.commits == 3
     assert repo.durable_rows == 7  # 收尾批也必须落盘
 
 
@@ -626,7 +628,7 @@ def test_default_commit_every_commits_every_batch():
 
     assert use_case._commit_every == 1
     assert result.inserted == 4
-    assert repo.commits == 4
+    assert repo.commits == 5  # 4 批 + 读阶段一次
 
 
 class _SourceTaggingSource(FakeSource):
@@ -717,7 +719,7 @@ def test_committed_batches_survive_a_kill():
     with pytest.raises(asyncio.CancelledError):
         _run(use_case)
 
-    assert repo.commits == 1
+    assert repo.commits == 2  # 读阶段一次 + 第 2 批一次
     assert repo.durable_rows == 2  # 已提交的两批不回滚
     assert repo.rolled_back_rows == 1  # 事务里没提交的那批随回滚消失
 
@@ -1118,3 +1120,49 @@ def test_bootstrap_history_defaults_to_force_and_no_force_is_available(monkeypat
     asyncio.run(bootstrap._run(bootstrap._parse_args(["--years", "1", "--codes", "600000"])))
 
     assert captured["force"] is True
+
+
+# ---------------------------------------------------------------- 事务保活（2026-12-04 现场）
+
+
+class _AlwaysDeadSource:
+    """一只都取不到：东财整段限流时逐只循环会空转完整轮。"""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def get_daily_kline(self, code: str, beg: date, end: date):
+        self.calls += 1
+        raise DataUnavailable("kline/get（eastmoney 冷却中）")
+
+
+def test_read_phase_commits_before_upstream_io():
+    """上游 I/O 前必须先把读事务提交掉：否则源一挂就是十几分钟 idle in transaction。"""
+    repo = FakeRepo(universe=["600000", "000001"])
+    commits_at_fetch: list[int] = []
+
+    class _ProbeSource(_AlwaysDeadSource):
+        async def get_daily_kline(self, code, beg, end):
+            commits_at_fetch.append(repo.commits)
+            return await super().get_daily_kline(code, beg, end)
+
+    use_case = CollectDailyKline(_ProbeSource(), repo.scope, throttle=0)
+    _run(use_case)
+
+    assert commits_at_fetch and commits_at_fetch[0] >= 1
+
+
+def test_keepalive_commits_when_source_returns_nothing(monkeypatch):
+    """一只都写不出（上游全挂）时，也要按墙钟保活提交，不能把事务挂满整轮。"""
+    ticks = iter(range(0, 100000, 30))  # 每次推进 30s
+    monkeypatch.setattr(
+        "app.marketdata.application.collect_daily_kline.time_module.monotonic",
+        lambda: next(ticks),
+    )
+    repo = FakeRepo(universe=[f"{i:06d}" for i in range(1, 6)])
+
+    use_case = CollectDailyKline(_AlwaysDeadSource(), repo.scope, throttle=0)
+    result = _run(use_case)
+
+    assert result.inserted == 0
+    assert repo.commits >= 2  # 读阶段 1 次 + 保活提交

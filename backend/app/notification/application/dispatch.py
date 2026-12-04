@@ -122,15 +122,19 @@ async def notify_operators(
 ) -> list[Notification]:
     """运营告警 → 平台 owner/管理员站内信；不涉及 agent，也不入 wake_queue。
 
-    目前只认 `system.data_gap` 且 `payload.scope == "freshness"`（日终新鲜度汇总，
-    见 `CheckDataFreshness`）。这类事件没有 agent/account 语义，`notify_owner` 解析
+    目前认 `system.data_gap` 且 `payload.scope in {"freshness", "daily_health"}` 两类
+    平台汇总（16:30 盘后新鲜度 `CheckDataFreshness` / 20:30 每日健康巡检
+    `RunDailyDataHealth`）。这类事件没有 agent/account 语义，`notify_owner` 解析
     不出收件人，所以收件人口径是「全部 active 的 user_account」而非某个 agent 的 owner。
 
     与 `notify_owner` 共用 `event.dedupe_key`：同一交易日重复发布/重启重跑，按收件人
     幂等，不会刷屏。
     """
     payload = event.payload or {}
-    if event.type != "system.data_gap" or payload.get("scope") != "freshness":
+    if event.type != "system.data_gap" or payload.get("scope") not in {
+        "freshness",
+        "daily_health",
+    }:
         return []
     repo = repo or SqlNotificationRepository(session)
     recipients = await repo.active_user_ids()

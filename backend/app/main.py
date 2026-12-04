@@ -147,6 +147,7 @@ from app.system.api.admin_data_health_routes import router as admin_data_health_
 from app.system.api.admin_datasource_routes import router as admin_datasource_router
 from app.system.api.admin_tasks_routes import router as admin_tasks_router
 from app.system.api.routes import router as system_router
+from app.system.application.daily_data_health import RunDailyDataHealth
 from app.system.application.data_freshness import CheckDataFreshness
 from app.system.application.data_health import GetDataHealth
 from app.system.application.datasources import CollectionSwitch
@@ -158,6 +159,7 @@ from app.system.domain.task import CONFIG_GROUP as TASK_CONFIG_GROUP
 from app.system.domain.task import MATCHER_TASK_NAME
 from app.system.infrastructure.config_repository import SqlConfigRepository
 from app.system.infrastructure.data_health_repository import SqlDataHealthRepository
+from app.system.infrastructure.ops_probe import SqlOpsProbe
 from app.system.infrastructure.task_run_repository import (
     SqlTaskRunRecorder,
     orphan_run_after_for,
@@ -431,6 +433,30 @@ async def lifespan(app: FastAPI):
             ).execute()
 
     scheduler.add_daily_job("data-freshness", time(16, 30), _check_data_freshness)
+
+    # 每日数据健康巡检（20:30，周末也跑）：收盘采集 + 龙虎榜轮询（到 20:00）之后跑一遍全量看板，
+    # 额外带运维探针（后台任务报错 / idle in transaction / 唤醒积压 / 未收口缺口），
+    # 写一份 logs/data-health/<交易日>.md 日报；只有 fail 才发按日去重的汇总事件
+    # （system.data_gap + scope=daily_health），warn 只进日报与 task_run，避免和 16:30 守卫重复。
+    async def _check_daily_health() -> dict:
+        async with session_scope() as session:
+            return await RunDailyDataHealth(
+                GetDataHealth(
+                    SqlDataHealthRepository(session),
+                    marketdata.calendar,
+                    schedule_at=datasource_switch.job_at,
+                    schedule_enabled=lambda name: (
+                        datasource_switch.job_enabled(name) and task_switch.enabled(name)
+                    ),
+                    kline_drop_ratio=settings.kline_daily_drop_ratio,
+                ),
+                SqlOpsProbe(session),
+                PublishEvent(SqlEventStore(session)),
+            ).execute()
+
+    scheduler.add_daily_job(
+        "data-health-daily", time(20, 30), _check_daily_health, trading_day_only=False
+    )
 
     # 源级健康探活（P2.2）：只探「目录声明 + DB 启用」的 (源, 能力)，按 probe_tier
     # 分频；结果写内存健康存储，由下面的 flush 任务批量落库（写放大护栏，设计稿 R4）。

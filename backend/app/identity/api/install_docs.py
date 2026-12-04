@@ -366,7 +366,7 @@ def _step_init(base: str, engine: str) -> str:
         "### 5.3 选自定义：按这个顺序问（一次 1–3 个）\n\n"
         "1. **角色与风格**：`role_list` 默认可见，有 20 个预设；都不合用就请 owner 建私有角色"
         "（name ≤64，mandate 四项必填、前三个在 (0,1]）。`role_create` 是写操作，"
-        "默认在 owner 配置面，owner 开通 `strategy.config` 后才对你可见。默认：保持当前角色。\n"
+        "默认在 owner 配置面，owner 开通 `strategy.config` 后才对你可见。**角色档案**：`style` 只是一句话（≤200 字），完整人设/买卖逻辑/风控红线写在 `brief`（对象，5 区块 persona/buy_logic/sell_logic/risk_discipline/notes，每段 ≤2000 字）——`role_create` 与 `role_update` 都收，更新后 `role_get` 复核。默认：保持当前角色。\n"
         "2. **打法**：`playbook_list` 默认可见，有 9 套预设；要新的用 `playbook_create`"
         "（key 用 `custom_<slug>`、name 必填，template 至少给 mode/sizing_pct/stop_loss_pct）；"
         "它同样需要 owner 的 `strategy.config`，没有就让 owner 代建。"
