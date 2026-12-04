@@ -187,6 +187,9 @@ class _ThemeRepo:
         self.rebuilt.append(trade_date)
         return 7
 
+    async def rebuild_stock_themes_from_reasons(self, trade_date, *, ingested_at):
+        return 0
+
     async def commit(self):
         self.commits += 1
 

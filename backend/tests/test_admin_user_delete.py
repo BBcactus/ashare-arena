@@ -132,6 +132,22 @@ def test_purge_deletes_account_children_before_account():
         assert sql.index(f"delete from {child}") < account_delete, f"{child} 必须在账户之前删"
 
 
+def test_purge_deletes_user_capital_before_principal():
+    """user_capital 没有外键，删 principal 前必须显式清掉，否则留下孤儿资金行。
+
+    2026-12-04 数据健康看板 fail：5 行 user_capital 的 principal_id 在 principal
+    表已不存在（同一条管理端删号路径跑出来的），根因就是这里漏了一句 delete。
+    """
+    from app.identity.infrastructure.user_purge import _PURGE_SQL
+
+    sql = "\n".join(_PURGE_SQL).lower()
+    assert "delete from user_capital" in sql
+    # 注意 principal_session 也以 "delete from principal" 开头，按带空格的整词匹配
+    principal_delete = sql.find("delete from principal ")
+    assert principal_delete != -1
+    assert sql.index("delete from user_capital") < principal_delete
+
+
 def test_footprint_deletable_needs_every_ledger_table_clean():
     clean = UserFootprint(agents=3, accounts=2, orders=4)
     assert clean.deletable and clean.blockers() == []

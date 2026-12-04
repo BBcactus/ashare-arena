@@ -93,6 +93,9 @@ _PURGE_SQL: tuple[str, ...] = (
     f"delete from account_equity_daily where account_id in ({_ACCOUNTS})",
     f"delete from apikey where principal_id in {_PRINCIPALS}",
     f"delete from capital_account where principal_id in {_PRINCIPALS}",
+    # 2026-12-04 现场：user_capital 没有 FK，删 principal 时漏掉它就会留下孤儿行
+    # （数据健康看板 fail：5 行 principal_id 在 principal 表不存在）。
+    f"delete from user_capital where principal_id in {_PRINCIPALS}",
     "delete from principal where id in (select principal_id from agent where owner_user_id = :uid)",
     "delete from agent where owner_user_id = :uid",
     "delete from user_account where id = :uid",

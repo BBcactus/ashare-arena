@@ -219,10 +219,14 @@ class SyncStockThemes:
         try:
             rows = await self._port.get_stock_themes(wanted, concurrency=concurrency)
         except (DataUnavailable, InvalidArgument) as exc:
-            logger.warning("sync:themes 取数失败：%s", exc)
-            return missing(f"题材标签取数失败：{exc}", as_of=ingested_at)
+            logger.warning("sync:themes 取数失败，改用本地涨停原因兜底：%s", exc)
+            return await self._fallback_from_reasons(
+                target, ingested_at=ingested_at, reason=str(exc)
+            )
         if not rows:
-            return missing("题材标签全部取数失败", as_of=ingested_at)
+            return await self._fallback_from_reasons(
+                target, ingested_at=ingested_at, reason="题材标签全部取数失败"
+            )
         written = await self._repo.upsert_stock_themes(
             target, list(rows.values()), ingested_at=ingested_at
         )
@@ -243,6 +247,40 @@ class SyncStockThemes:
                 "东财 stock/get（f57/f58/f100/f128/f129）；"
                 f"source={current_source() or 'eastmoney'}"
             ),
+            as_of=ingested_at,
+        )
+
+    async def _fallback_from_reasons(
+        self, target: date, *, ingested_at, reason: str
+    ) -> ToolResult:
+        """东财题材不可用时，用当天已落库的涨停原因（同花顺）重建题材榜。
+
+        题材榜的口径本来就是「当日涨停股各自挂什么题材」，涨停原因就是这个问题的
+        现成答案；东财封禁期间（2026-11-27 起 intermittently all_sources_failed）
+        题材页整片空白，就是这个兜底要解决的问题。本地也没有涨停原因（盘前/数据未采）
+        时仍然按缺数上报，不假装成功。
+        """
+        try:
+            written = await self._repo.rebuild_stock_themes_from_reasons(
+                target, ingested_at=ingested_at
+            )
+        except Exception as exc:  # noqa: BLE001 - 兜底失败仍按缺数上报
+            logger.warning("sync:themes 涨停原因兜底失败：%s", exc)
+            return missing(f"题材标签取数失败：{reason}", as_of=ingested_at)
+        if not written:
+            return missing(f"题材标签取数失败：{reason}", as_of=ingested_at)
+        themes_written = await self._repo.rebuild_theme_daily(
+            target, ingested_at=ingested_at
+        )
+        await self._repo.commit()
+        return ok(
+            {
+                "trade_date": target.isoformat(),
+                "written": written,
+                "themes": themes_written,
+                "fallback": "ths_reason",
+            },
+            evidence=f"同花顺涨停原因（zt_reason.tags）兜底；东财题材不可用：{reason}",
             as_of=ingested_at,
         )
 
