@@ -287,7 +287,13 @@ class SyncRepository(Protocol):
 
     async def replace_lhb(
         self, trade_date, details, *, ingested_at, source: str | None = None
-    ) -> tuple[int, int]: ...
+    ) -> tuple[int, int]:
+        """只 `trade_date` 整日先删后插；明细里其余交易日按 (trade_date, trade_id) 精确替换，不整日删。
+
+        本批没有目标日明细时跳过整日删并记 `no_target_rows` warning（仅 raw 层；派生层仍按
+        目标日重写，见 docs/roadmap.md 三·六第 5 项）。
+        """
+        ...
 
     async def lhb_landed(self, trade_date: date) -> bool: ...  # 该交易日是否已有榜单行（窗口轮询据此停手）
 

@@ -2,7 +2,7 @@
 title: MCP 工具清单
 aliases: [MCP Tools, 工具清单]
 status: stable
-updated: 2026-12-03
+updated: 2026-12-04
 tags: [doc/spec, domain/agent]
 code_anchor: [backend/app/agent/api/mcp_server.py]
 ---
@@ -479,7 +479,10 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 > 其 `ToolResult.fact` 只作为 JSON 落 `task_run` 审计（`run_sync` 与调度器只判 `fact` 是否非空，
 > 不按字段名读）。这里记口径是为复审与后续读审计的人。**2026-12-04 P7 复审起，`SyncLhb` fact 各字段只统计目标日**：
 
-- `records` / `seats`：本批写入的龙虎榜明细行数 / 席位行数（raw `lhb_record` / `lhb_seat`，先删后插覆盖本批全部交易日）。
+- `records` / `seats`：本批写入的龙虎榜明细行数 / 席位行数（raw `lhb_record` / `lhb_seat`）。
+  **2026-12-04 P8 起删除面收窄**：只有目标交易日整日先删后插，批次里混入的其它交易日按
+  `(trade_date, trade_id)` 精确替换、不整日删；批次不含目标日明细时跳过目标日整日删
+  （`no_target_rows`，正常生产不可达的守卫）。`records`/`seats` 仍是本批全量计数，不按日拆。
 - `stats`：目标日**个股统计行数**（`lhb_stock_stat`，= 写入前的个股统计条数）。
 - `orgs`：目标日**营业部/席位统计行数**（`lhb_org`）。
 - `market`：**当日全市场统计（`lhb_market_stat`）是否落库的 0/1 标记**（`1` 有 / `0` 无，等价于当日是否有主记录）。

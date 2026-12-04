@@ -11,6 +11,130 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：P8 复审修复（目标日守卫 / 精确删除事务断言 / 分段写入断言 / 文档事实）（2026-12-04 报）
+
+- **为什么**：P8 复审（对抗复审）上报了 1 个 P2 + 若干 P3：
+  ①（P2）批次里**没有任何目标日明细**（全顺带日）时，实现仍先整日 DELETE 目标日、再只写顺带日，
+  目标日被删空且没有一行补回来，日志也不点名——契约没有守卫；②（P3-2）目标日整日删有 P7 留下的
+  事务身份断言，但顺带日按 `(trade_date, trade_id)` 精确删这一段没有同款断言，事务在分块 DELETE
+  之间被换掉时不会在写下一句前止损；③（P3-4）既有用例把写入顺序断言改成全集合 `sorted(...)` 比较，
+  确实放松了；④ 文档两处（changelog 的触发前提 / collection-schedule 的 warning 计数）与代码事实
+  不符；⑤ 本轮改动新增 1 个 mypy 错误（`_chunks` 收到 `list[tuple[...]]`）。
+- **改了什么**：
+  - **P2 目标日守卫**：`replace_lhb` 只在 `any(detail.trade_date == trade_date)` 时整日删目标日；
+    否则跳过整日删并记 `no_target_rows` warning（点名目标日）；空批次同样不删。正常生产链路
+    不可达（`SyncLhb` 用 `get_lhb_detail(target)` 按日取数、适配器按请求日盖章），是对上游异常 /
+    重试混源 / 未来调用方的契约守卫。**顺带日行为不变**（仍按本批主键精确删 + upsert），代价是
+    不在本批的旧行可能过期到该交易日完整同步（见下条 P8 段「残留风险」）。
+  - **P3-2 精确删除段事务断言**：`transaction` 基准提前到删除段起点，每条 DELETE 前后
+    `_assert_transaction_unchanged`；新增 `_assert_or_adopt_transaction` 处理「新 session 首写
+    autobegin」——首写之后才采纳可比身份，与 `replace_sector_members`「DELETE 之后才取 token」
+    是同一条规则，只是删除段有多条语句、基准逐句推进。分块写沿用删除段钉住的身份。
+  - **P3-4 分段断言**：`test_replace_lhb_keeps_same_trade_id_on_different_trade_dates` 改为按
+    `session.inserts` 分段断言——目标日段保持 `(DAY,T1),(DAY,T2)`，顺带日段 `(DAY2,T1)`，
+    不再用全集合 sorted 掩盖写入顺序。去重键的断言（两条同 TRADE_ID 都保留）不变。
+  - **P3-1/P3-3 文档事实**：changelog P8 段改为「正常生产链路不会触发混合日期，这是上游异常
+    防护」；collection-schedule 把 raw（精确删 + warning 点名日期与条数）与派生（跳过 + 用例层
+    warning 点名日期、不计数）分开写；roadmap 三·六写明顺带日残留是方案 a 的显式代价，并登记
+    本轮不修的前提项（第 5 项）。
+  - **mypy**：`_chunks` 改为泛型 `def _chunks[T](rows: list[T], ...)`，修掉本轮新增的 `arg-type`
+    错误；对本次改动文件与 HEAD 抽取副本逐条比对**无新增错误**（命令见下「验证」段）。
+  - **低成本项（复审列出，能补则补）**：新增
+    `test_replace_lhb_stray_segment_uses_on_conflict_update` 钉住两段写的语句形态（顺带日段必须
+    `ON CONFLICT ... DO UPDATE`、目标日段必须普通 INSERT）；假 session 的 DELETE 记录改为「按值
+    类型挑标量日期」，不再耦合 SQLAlchemy 生成的参数名（`trade_date_1`）；`_snapshot` 的席位键补
+    上 `side`（主键四列）；东财适配器补注释说明「席位报表为空按无席位处理」的前提、
+    `stock_stats` 补注释说明 `is_primary` 恰好一条的前提（两条都登记进 roadmap 三·六第 5 项）。
+- **测试红→绿**（先写会红的）：
+  - `test_replace_lhb_stops_stray_deletes_after_transaction_swapped`（新，假 session）：第 4 条
+    DELETE（目标日 2 条 + 第一个顺带块 2 条）之后换事务 → 修复前 `DID NOT RAISE`（会把整批 INSERT
+    写进新事务）；修复后抛 `RuntimeError`，第 2 个顺带块一句 DELETE 都不发、INSERT 为空。
+  - `test_all_stray_batch_keeps_target_day_rows_and_logs_no_target_rows`（改，真库）：守卫前红——
+    目标日 `A1` 与其席位被整日 DELETE 带走；修复后保留，并出现 `no_target_rows` warning。
+  - `test_empty_batch_touches_nothing`（改，真库）：守卫前红——目标日 `A1` 被删；修复后两日旧行
+    原样、`written == (0, 0)`。
+- **验证**：见 `/tmp/p8-fix.md`。全量 `ARENA_TEST_ALLOW_EMPTY_DB=1 pytest tests -q` 与
+  `/tmp/p8-report.md` 的基线（13 failed / 5260 passed / 15 skipped）逐条比对，失败名单只减不增；
+  `ruff check app tests`、`scripts/check_docs.py`、`check_changelog_monotonic`、`git diff --check`
+  全过；mypy 对本次改动文件无新增错误——实际执行
+  `cd backend && mypy app/marketdata/application/lhb_stats.py app/marketdata/application/sync.py app/marketdata/domain/ports.py app/marketdata/infrastructure/eastmoney.py app/marketdata/infrastructure/sync_repository.py app/marketdata/infrastructure/template.py`，
+  输出与 HEAD 抽取副本（`/tmp/p8-base`）的同一命令逐条 diff 无新增；总条数随 mypy 版本与文件集
+  变化，不记具体数字。
+
+### ✅ 已落地：P8（raw 明细层 `replace_lhb` 混合日期删除收窄到目标日）（2026-12-04 报）
+
+- **为什么**：P7 复审收尾把**派生表** `replace_lhb_derived` 的混合日期整删收窄成「只重写完整
+  覆盖的目标日」，但 raw 明细层 `replace_lhb` 仍是旧语义——`DELETE ... WHERE trade_date IN
+  (本批全部明细的 trade_date)` 后整批 INSERT。**正常生产链路不会触发混合日期**：东财适配器按
+  `TRADE_DATE='目标日'` 单日取数，每条明细都按请求日盖章。这里是防护而不是既有故障——当上游
+  异常、重试混源或未来别的适配器/调用方把另一个交易日的明细混进同一批时，那个「顺带日期」当天
+  库里**不在本批**的其余榜单行会被整日删掉，数据静默变少，要等下一次完整同步才补回。
+  roadmap 三·六第 1 项登记的 raw／派生不对称即此。
+- **方案选择（三选一，取 a）**：
+  - **a（采用）**：只有 `trade_date`（本批唯一完整覆盖的交易日）整日删再插；顺带日期改为按本批
+    出现的 `(trade_date, trade_id)` 精确删 + `ON CONFLICT DO UPDATE`，不删本批外的行。
+  - b（否）：顺带日期完全不删、只 upsert——一条明细带的是它自己的**完整席位列表**，不先删就没法
+    把上游订正后变短的席位（5 席 → 1 席）收敛，`lhb_seat` 会留下 rank 2..5 的陈旧席位；既然仍要
+    按主键删席位，就等于 a，只是 records 少了一道保险。
+  - c（否）：把「本批是否完整覆盖某日」从调用方传进来——**这个信息已经在契约里**：`SyncLhb` 用
+    `get_lhb_detail(target)` 按日取数，`trade_date` 参数就是「完整覆盖日」，其余日期按构造必然是
+    混入的零散记录。再开一个参数只增加 port / template / 假仓储三处签名改动，拿不到任何新信息。
+  - 取舍原则：**宁可给顺带日期留少量过期行，也不能误删当日其它行**。改动可解释（与派生层同一
+    条规则）；单日正常路径的行为不变（整日删 → 普通 INSERT，写入字段与基线一致），混合分支
+    独立成「按主键精确删 + upsert」两段，出问题只需还原这两段。
+- **改动（`sync_repository.py` / `sync.py` / `ports.py` / `template.py`）**：
+  - `replace_lhb` 拆成「两段删 + 两段写」：目标日整日 DELETE → 普通 INSERT（正常链路只走这一段，
+    写入字段等价于基线）；顺带日期按 `(trade_date, trade_id)` 精确 DELETE
+    （分块，理由同分块写：避免单条语句参数超限）→ `ON CONFLICT DO UPDATE` upsert。目标日的整日删
+    仍是**有意**的：只有整日删才带得走上游已下榜的旧行，这是「当日完整刷新」的语义。
+  - **目标日守卫（P8 复审补）**：只有本批确实包含目标日明细时才整日删目标日；批次里没有任何
+    目标日行（全顺带日 / 空批）说明输入异常，跳过整日删并记 `no_target_rows` warning、保留库里
+    既有行——否则目标日会被删空且一行都补不回来。正常生产链路不可达（适配器按请求日盖章），
+    这是对上游异常与未来调用方的契约守卫。
+  - 抽出 `_lhb_record_key(detail)`：`trade_id` 缺失时退化为 `code:reason`，**去重键、写入主键、
+    精确删除键三处共用同一个口径**——此前该表达式在 `replace_lhb` 里写了三份，任何一份改动都会让
+    「按主键精确删」删不到要替换的行、转头撞主键。
+  - 新增 `_write_lhb_rows()`：分块写 + 每块前后 `_assert_transaction_unchanged`，把
+    `replace_lhb` 里 records/seats 两段重复的「分块 + 事务身份断言」收成一处
+    （`replace_lhb_derived` 的 stock/org 两段不在本次收拢范围）。
+  - 顺带日期不再静默处理：raw 层记一条 **warning**，按日期点名「哪一天、多少条」，并写明那些日期
+    未被本批覆盖的部分可能是过期数据、要等各自交易日的完整同步才刷新。派生路径的 warning 保留
+    （在用例层 `SyncLhb.execute` 里，说的是另一件事：只重写目标日派生统计，按日期点名、不计数）。
+  - 语义判断只放一处：用例层负责**声明**目标日（原本就传 `target`），仓储层负责**实现**删除口径；
+    口径同时写进 `SyncLhb` 类文档、`SyncRepository.replace_lhb` 协议注释、`template.py` 桩文档，
+    避免读代码的人按「一律整日替换」理解。
+- **测试（先写会红的，全部落真库）**：`tests/test_lhb_replace_delete_scope.py`（新增，5 例，
+  2099 年探针日期，用例结束清理）。「删了什么」假 session 看不见——它记不住「库里原本有、本批没有」
+  的行，所以用真 `AsyncSession`。注入点与基线红绿：
+  - `test_mixed_batch_keeps_stray_day_rows_outside_the_batch` —— 预置目标日 A1/A2 与顺带日 S1/S2
+    及各自营席；喂 `[A1, S1]`。断言 A2 被整日刷掉、**S2 与其席位仍在**、S1 的 2 条旧席位收成 1 条。
+    基线红（S2 被整日 DELETE 带走）。
+  - `test_all_stray_batch_keeps_target_day_rows_and_logs_no_target_rows` —— 批次全是顺带日期：
+    目标日**不**被清空（`no_target_rows` 守卫），顺带日 S3 留下。守卫前基线红。
+  - `test_stray_trade_date_is_logged_as_warning` —— 断言 warning 点名 `2099-01-07：2 条`。基线红
+    （旧实现区分不出目标日／顺带日，根本没有这条日志）。
+  - `test_single_day_batch_still_whole_day_replaces_target` —— 防修过头的反向锁：单日批次里本批没有
+    的旧行必须被删。基线绿（锁的是既有语义）。
+  - `test_empty_batch_touches_nothing` —— 空批次一句 DELETE 都不发（没有目标日明细），两日旧行
+    原样。守卫前基线红（旧实现整日删目标日）。
+  - 另改 `tests/test_upsert_dedupe_multirow.py::test_replace_lhb_keeps_same_trade_id_on_different_trade_dates`：
+    它原先断言「DELETE 必须覆盖本批全部 trade_date」——正是 P8 要改掉的旧契约；改为断言**整日
+    DELETE 只允许命中目标日**（基线红），并把写入内容的断言改成**分段断言**：目标日一段保持原
+    输入顺序（`(DAY,T1),(DAY,T2)`），顺带日单独一段（`(DAY2,T1)`），不再用全集合 sorted 掩盖
+    写入顺序（复审 P3-4：sorted 比较把「顺序」这条契约放松掉了）。
+- **残留风险（明说）**：顺带日期的行只按本批主键替换，那些日子**不在本批**的旧行会留下，若上游
+  已在该日下榜某条记录，它会一直过期到该交易日被完整同步为止（方案 a 的显式代价）。触发前提是
+  输入里混入非目标交易日——正常生产链路不会发生（适配器按 `TRADE_DATE` 单日取数）；一旦发生，
+  raw 层与用例层各记 warning 点名，不再静默。另一处不对称：`no_target_rows` 守卫只收窄 raw 层，
+  派生层 `replace_lhb_derived` 仍会按 `derive_lhb_by_day` 的空组语义清掉目标日派生行（生产
+  不可达，见 roadmap 三·六第 5 项）。
+- **验证**：见本轮报告 `/tmp/p8-report.md`。全量 `ARENA_TEST_ALLOW_EMPTY_DB=1 pytest tests -q`
+  = **13 failed / 5260 passed / 15 skipped**，失败名单与 P7 合并后基线 `/tmp/p7-postmerge.txt`
+  （13 failed / 5255 passed）逐条 diff 为空（只减不增），新增 5 例全绿、skipped 数不变（说明真库
+  用例确实跑了而不是跳过）。`ruff check app tests`、`scripts/check_docs.py`、
+  `check_changelog_monotonic`、`alembic heads`、`git diff --check` 全过。未改前端、未加迁移、
+  未动 `pool_flow` / `theme_daily` 语义。
+
 ### ✅ 已落地：P7 复审收尾（market 字段口径披露 / 派生按日整删收窄 / LHB 分块事务断言）（2026-12-04 报）
 
 - **为什么**：P7 优化片复审发现 2 个 P2 + 3 条廉价 P3——都是「写了但没披露 / 静默扩大

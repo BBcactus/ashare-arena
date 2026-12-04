@@ -95,7 +95,13 @@ def _ratio(numerator: Decimal | None, denominator: Decimal | None) -> Decimal | 
 
 
 def stock_stats(details: list[LhbDetail]) -> list[LhbStockStatRow]:
-    """每只上榜股票一行（取主记录）。"""
+    """每只上榜股票一行（取主记录）。
+
+    前提（P8 复审登记）：每只票恰好一条 `is_primary` 记录——东财适配器按 code 的
+    |净额| 最大者标记，但若一批里同一票出现 0 条或 2 条 primary（前者让该票无统计、
+    `market_stat` 也返回 None；后者会在 `replace_lhb_derived` 按 code 去重时静默吞掉
+    多出的行），本函数不校验。见 docs/roadmap.md 三·六。
+    """
     rows: list[LhbStockStatRow] = []
     for detail in details:
         if not detail.is_primary:

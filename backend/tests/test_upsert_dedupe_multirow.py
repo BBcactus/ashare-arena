@@ -60,11 +60,12 @@ def _rows_from_params(params: dict) -> list[dict]:
 
 
 class _RecordingSession:
-    """只记录 INSERT 参数；DELETE 只记表名。"""
+    """只记录 INSERT 参数与语句文本；DELETE 记录表名与按标量绑定的日期。"""
 
     def __init__(self) -> None:
         self.inserts: list[tuple[str, list[dict]]] = []
-        self.deletes: list[tuple[str, object]] = []
+        self.insert_sql: list[tuple[str, str]] = []
+        self.deletes: list[tuple[str, list[date]]] = []
         self._transaction: object | None = None
 
     def get_transaction(self):
@@ -79,14 +80,21 @@ class _RecordingSession:
     async def execute(self, stmt):
         if self._transaction is None:
             self._transaction = object()
+        compiled = stmt.compile(dialect=postgresql.dialect())
         if stmt.is_delete:
-            params = stmt.compile(dialect=postgresql.dialect()).params
+            # 按值类型挑标量日期，不依赖 SQLAlchemy 生成的参数名（`trade_date_1` 会随
+            # 语句形状变）；按 (trade_date, trade_id) 主键删时绑的是 tuple 列表，
+            # 不产生标量日期——整日 DELETE 与精确 DELETE 因此可以区分。
             self.deletes.append(
-                (stmt.table.name, params.get("trade_date_1") or params.get("trade_date"))
+                (
+                    stmt.table.name,
+                    [value for value in compiled.params.values() if type(value) is date],
+                )
             )
             return _Result()
-        rows = _rows_from_params(stmt.compile(dialect=postgresql.dialect()).params)
+        rows = _rows_from_params(compiled.params)
         self.inserts.append((stmt.table.name, rows))
+        self.insert_sql.append((stmt.table.name, str(compiled)))
         return _Result(len(rows))
 
     def rows_for(self, table: str) -> list[dict]:
@@ -112,6 +120,27 @@ class _SwappingTransactionSession(_RecordingSession):
         if not stmt.is_delete and stmt.table.name == self.swap_table:
             self.hits += 1
             if self.hits == self.swap_after:
+                self._transaction = object()  # 事务身份被换掉
+        return result
+
+
+class _SwappingDeleteSession(_RecordingSession):
+    """在第 N 条 DELETE 之后换事务身份（模拟兄弟协程回滚 + autobegin）。
+
+    用来验证 `replace_lhb` **精确删除段**的事务身份断言：换掉事务后，下一句 DELETE
+    之前就该抛错，不再把剩余删除与整批 INSERT 写进新事务。
+    """
+
+    def __init__(self, swap_after_deletes: int) -> None:
+        super().__init__()
+        self.swap_after_deletes = swap_after_deletes
+        self.delete_hits = 0
+
+    async def execute(self, stmt):
+        result = await super().execute(stmt)
+        if stmt.is_delete:
+            self.delete_hits += 1
+            if self.delete_hits == self.swap_after_deletes:
                 self._transaction = object()  # 事务身份被换掉
         return result
 
@@ -292,6 +321,61 @@ def test_replace_lhb_stops_writing_next_chunk_after_transaction_swapped(monkeypa
     assert seat_inserts == []  # 座位阶段未触及
 
 
+def test_replace_lhb_stops_stray_deletes_after_transaction_swapped(monkeypatch) -> None:
+    """精确删除段（顺带日期）分块：事务在 DELETE 之间被换掉时，下一句之前就抛错（P3-2）。
+
+    注入点：目标日整日删 2 条 + 第 1 个顺带块删 2 条之后换掉事务（第 4 条 DELETE）。
+    修复前的实现把身份校验拖到全部删除之后，且新 session 首写时入口身份是 None 会被
+    跳过——这条会删完两个顺带块并把整批 INSERT 写进新事务。修复后第 2 个顺带块一句
+    DELETE 都不发，INSERT 也为空。
+    """
+    _chunks_of(monkeypatch, 2)
+    session = _SwappingDeleteSession(swap_after_deletes=4)
+    repo = SqlSyncRepository(session)  # type: ignore[arg-type]
+    details = [
+        _lhb("A1", day=DAY),  # 目标日有行：走整日删（P2 守卫之外）
+        _lhb("S1", day=DAY2),
+        _lhb("S2", day=DAY2),
+        _lhb("S3", day=DAY2),  # 顺带日 3 个主键 → 2 块
+    ]
+
+    with pytest.raises(RuntimeError, match="外层事务被回滚"):
+        asyncio.run(repo.replace_lhb(DAY, details, ingested_at=NOW))
+
+    # 目标日 2 条 + 第 1 个顺带块 2 条；第 2 个顺带块的 records/seats 删除都没发。
+    assert session.delete_hits == 4
+    assert session.inserts == []
+
+
+def test_replace_lhb_stray_segment_uses_on_conflict_update() -> None:
+    """顺带日的写入走 `ON CONFLICT (...) DO UPDATE`，目标日仍是普通 INSERT。
+
+    目标日刚整日删空，普通 INSERT 就够；顺带日只按本批主键精确删过，upsert 让并发写
+    撞同一主键时不至于整批失败，且本批那些键以本批的值为准。真实冲突语义由 Postgres
+    保证，这里钉的是语句形态（目标日段一旦误加 ON CONFLICT、或顺带日段退回普通 INSERT，
+    都说明两段写的契约被改掉了）。
+    """
+    session = _RecordingSession()
+    repo = SqlSyncRepository(session)  # type: ignore[arg-type]
+    seat = LhbSeat(name="某营业部", side="buy", buy=Decimal(1), sell=Decimal(0), net=Decimal(1))
+    details = [
+        _lhb("A1", day=DAY, seats_buy=[seat]),
+        _lhb("S1", day=DAY2, seats_buy=[seat]),
+    ]
+
+    asyncio.run(repo.replace_lhb(DAY, details, ingested_at=NOW))
+
+    record_sql = [sql for table, sql in session.insert_sql if table == "lhb_record"]
+    assert len(record_sql) == 2
+    assert "ON CONFLICT" not in record_sql[0]  # 目标日：普通 INSERT
+    assert "ON CONFLICT (trade_date, trade_id) DO UPDATE" in record_sql[1]
+    assert "code = excluded.code" in record_sql[1]
+    seat_sql = [sql for table, sql in session.insert_sql if table == "lhb_seat"]
+    assert len(seat_sql) == 2
+    assert "ON CONFLICT" not in seat_sql[0]
+    assert "ON CONFLICT (trade_date, trade_id, side, rank) DO UPDATE" in seat_sql[1]
+
+
 def test_replace_lhb_derived_stops_writing_after_transaction_swapped(monkeypatch) -> None:
     """派生表 stock/org 分块写同样受事务身份断言保护（P3-2，与 records 一致）。"""
     _chunks_of(monkeypatch, 2)
@@ -326,8 +410,9 @@ def test_replace_lhb_keeps_same_trade_id_on_different_trade_dates() -> None:
     上游混源/重试可能带出同一 TRADE_ID 的两条不同交易日记录；用例层
     `dedupe_lhb_details` 会都保留（derive 据此计数），仓储层若只按 trade_id 去重
     就会少写一行，导致 `lhb_market_stat.record_count` 与库内行数对不上。
-    座位同理，键是 `(trade_date, trade_id, side, rank)`。DELETE 也必须覆盖本批
-    全部 `trade_date`（不只是目标日），否则重跑混合批次时另一天的旧行会撞主键。
+    座位同理，键是 `(trade_date, trade_id, side, rank)`。
+    删除面另说：P8 起只有目标日整日 DELETE，顺带日按本批主键精确删
+    （行为断言见 `tests/test_lhb_replace_delete_scope.py`）。
     """
     session = _RecordingSession()
     repo = SqlSyncRepository(session)  # type: ignore[arg-type]
@@ -347,23 +432,25 @@ def test_replace_lhb_keeps_same_trade_id_on_different_trade_dates() -> None:
     records, seats = asyncio.run(repo.replace_lhb(DAY, details, ingested_at=NOW))
 
     assert (records, seats) == (3, 2)
-    written_records = session.rows_for("lhb_record")
-    assert [(row["trade_date"], row["trade_id"]) for row in written_records] == [
-        (DAY, "T1"),
-        (DAY2, "T1"),
-        (DAY, "T2"),
-    ]
+    # 两段写：目标日一段、顺带日一段。**分段**断言，不做全集合 sorted——目标日那一段
+    # 必须保持原输入顺序（T1、T2），顺带日单独一段（DAY2 的 T1）；顺序在这里是分段
+    # 契约的一部分（去重键才是全集合层面的契约，见上）。
+    record_inserts = [rows for table, rows in session.inserts if table == "lhb_record"]
     assert [
-        (row["trade_date"], row["trade_id"], row["side"], row["rank"])
-        for row in session.rows_for("lhb_seat")
-    ] == [
-        (DAY, "T1", "buy", 1),
-        (DAY2, "T1", "buy", 1),
-    ]
-    expected_dates = {DAY, DAY2}
+        [(row["trade_date"], row["trade_id"]) for row in chunk]
+        for chunk in record_inserts
+    ] == [[(DAY, "T1"), (DAY, "T2")], [(DAY2, "T1")]]
+    seat_inserts = [rows for table, rows in session.inserts if table == "lhb_seat"]
+    assert [
+        [(row["trade_date"], row["trade_id"], row["side"], row["rank"]) for row in chunk]
+        for chunk in seat_inserts
+    ] == [[(DAY, "T1", "buy", 1)], [(DAY2, "T1", "buy", 1)]]
+    # 整日 DELETE 只允许命中目标日：`deletes` 记的是 DELETE 里按标量绑定的日期
+    # （按 `(trade_date, trade_id)` 主键删时绑的是 tuple 列表，不产生标量日期）。
+    # 顺带日出现在这里就说明它被整日删了——正是 P8 修掉的 bug。
     for table in ("lhb_record", "lhb_seat"):
-        deletes = [set(param) for name, param in session.deletes if name == table]
-        assert expected_dates in deletes
+        whole_day = [day for name, days in session.deletes if name == table for day in days]
+        assert whole_day == [DAY], f"{table} 出现了目标日之外的整日 DELETE：{whole_day}"
 
 
 # ---------------------------------------------------------------- 其余 ON CONFLICT 多行写
