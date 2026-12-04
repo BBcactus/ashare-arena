@@ -2461,7 +2461,7 @@ async def role_list(
     description="读单个角色模板的全部字段（含 mandate 与 allowed_playbooks）。"
     "何时用：role_list 之后看细节；查看开户模板和风格；实际交易限制见目标账户 account_query(account_id).fact.rules。"
     "参数：name 是角色中文名（如 稳健打板手），不是 id。"
-    "返回：fact.role（mandate/allowed_playbooks/forbidden/style/horizon/tags/source/agent_id/status）。"
+    "返回：fact.role（mandate/allowed_playbooks/forbidden/style/horizon/brief/tags/source/agent_id/status）。"
     "失败：strategy.role.not_found 先 role_list，不要猜名字重试。"
 )
 async def role_get(
@@ -2478,7 +2478,10 @@ async def role_get(
     "何时用：预设角色都不合用时；只定边界，具体打什么由你自己判断。"
     "参数：mandate 必填且四个字段都要给——max_position_pct/max_gross_pct/"
     "max_daily_loss_pct 在 (0,1]（小数，0.2=20%）、max_trades_per_day>=0；"
-    "allowed_playbooks 是打法 key 数组，空=不限；forbidden 如 [ST,次新]；style/horizon 是说明性文字；"
+    "allowed_playbooks 是打法 key 数组，空=不限；forbidden 如 [ST,次新]；"
+    "style 是一句话（≤200 字，长一点会 422），horizon 是时间视野；"
+    "brief 是角色长文本档案：对象，固定 5 区块 persona/buy_logic/sell_logic/"
+    "risk_discipline/notes（每段 ≤2000 字，人设细节都写这里，未知键丢弃）；"
     "tags 是展示用分类标签（如 [游资,短线]），空=无标签；"
     "preset_subscriptions 选这个角色时建议订阅的事件（3–6 条，如 [market.limit_up]），"
     "空=不带出。"
@@ -2500,6 +2503,14 @@ async def role_create(
     forbidden: Annotated[list[str] | None, Field(description="禁买标签，如 [ST,次新]")] = None,
     style: Annotated[str | None, Field(description="风格一句话")] = None,
     horizon: Annotated[str | None, Field(description="时间视野，如 1d/5d/20d")] = None,
+    brief: Annotated[
+        dict[str, str] | None,
+        Field(
+            description="角色长文本档案（固定 5 区块，每段 ≤2000 字）："
+            "persona 人设/说话与决策风格、buy_logic 买入逻辑、sell_logic 卖出逻辑、"
+            "risk_discipline 风控红线、notes 补充；未知键丢弃，空段自动剔除"
+        ),
+    ] = None,
     tags: Annotated[
         list[str] | None, Field(description="展示用分类标签，如 [游资,短线]，空=无标签")
     ] = None,
@@ -2515,6 +2526,8 @@ async def role_create(
         payload["forbidden"] = forbidden
     if style is not None:
         payload["style"] = style
+    if brief is not None:
+        payload["brief"] = brief
     if horizon is not None:
         payload["horizon"] = horizon
     if tags is not None:
@@ -2598,7 +2611,8 @@ async def playbook_create(
     description="更新你自己创建的角色（source=agent 且归属是你）。预设/他人的角色不可改。"
     "何时用：调整角色风格或开户默认值。存量账户的规则由 owner 在账户配置中调整。"
     "参数：name 是要改的角色名；其余字段省略=不改。mandate 若给必须四个字段给全；"
-    "name 字段是改名（可空）。"
+    "name 字段是改名（可空）。brief 是整段替换（5 区块 persona/buy_logic/"
+    "sell_logic/risk_discipline/notes，每段 ≤2000 字），传 {} 清空；style 一句话 ≤200 字。"
     "返回：fact.role（更新后的全量）+ fact.warnings（allowed_playbooks 软校验）。"
     "失败：strategy.role.not_found 先 role_list；forbidden 说明不是你创建的角色，不要绕过。"
 )
@@ -2617,6 +2631,13 @@ async def role_update(
     forbidden: Annotated[list[str] | None, Field(description="禁买标签，省略=不改")] = None,
     style: Annotated[str | None, Field(description="风格一句话，省略=不改")] = None,
     horizon: Annotated[str | None, Field(description="时间视野，如 1d/5d/20d", max_length=32)] = None,
+    brief: Annotated[
+        dict[str, str] | None,
+        Field(
+            description="角色长文本档案，整段替换（5 区块，每段 ≤2000 字）；"
+            "省略=不改，传 {} 清空"
+        ),
+    ] = None,
     tags: Annotated[
         list[str] | None, Field(description="展示用分类标签，省略=不改；传 [] 清空")
     ] = None,
@@ -2634,6 +2655,7 @@ async def role_update(
         "forbidden": forbidden,
         "style": style,
         "horizon": horizon,
+        "brief": brief,
         "tags": tags,
         "preset_subscriptions": preset_subscriptions,
         "status": status,
