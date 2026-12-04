@@ -244,38 +244,63 @@ async def test_limit_up_dates_marks_complete_not_truncated(api_client) -> None:
     assert fact["complete"] is True and fact["truncated"] is False
 
 
+async def _auction_sample_date(min_rows: int = 1000) -> tuple[str, int]:
+    """从真库挑一个「集合竞价数据足够满」的交易日，避免把某一天写死。"""
+    async with get_engine().connect() as conn:
+        row = (
+            await conn.execute(
+                text(
+                    """
+                    SELECT trade_date::text AS d, count(*) AS n
+                    FROM auction_daily
+                    GROUP BY trade_date
+                    HAVING count(*) >= :min_rows
+                    ORDER BY trade_date DESC
+                    LIMIT 1
+                    """
+                ),
+                {"min_rows": min_rows},
+            )
+        ).first()
+    assert row is not None, "真库没有足够满的集合竞价日（需要先跑一次竞价采集）"
+    return row.d, int(row.n)
+
+
 @module_loop
 @env_data
 async def test_auction_pages_through_all_quotes(api_client) -> None:
-    """集合竞价：单日 5523 条，旧 limit=50/200 只给头部且没有 total。"""
+    """集合竞价：整日一次给全（旧 limit=50/200 只给头部且没有 total）。"""
+    trade_date, total = await _auction_sample_date()
     first = _fact(
         await api_client.get(
-            "/api/v1/market/auction", params={"trade_date": "2026-11-20"}
+            "/api/v1/market/auction", params={"trade_date": trade_date}
         )
     )
-    assert first["pagination"]["total"] == 5523
+    assert first["pagination"]["total"] == total
     _assert_envelope(
-        first, alias="rows", page=1, page_size=50, total=5523
+        first, alias="rows", page=1, page_size=50, total=total
     )
 
     second = _fact(
         await api_client.get(
             "/api/v1/market/auction",
-            params={"trade_date": "2026-11-20", "page": 2, "page_size": 100},
+            params={"trade_date": trade_date, "page": 2, "page_size": 100},
         )
     )
     assert len(second["items"]) == 100
-    _assert_envelope(second, alias="rows", page=2, page_size=100, total=5523)
+    _assert_envelope(second, alias="rows", page=2, page_size=100, total=total)
 
     # 页码越界收敛到末页（不是「当日没数据」的 gap）
     last = _fact(
         await api_client.get(
             "/api/v1/market/auction",
-            params={"trade_date": "2026-11-20", "page": 999, "page_size": 50},
+            params={"trade_date": trade_date, "page": 999, "page_size": 50},
         )
     )
-    assert last["pagination"]["page"] == last["pagination"]["total_pages"] == 111
-    assert len(last["items"]) == 23
+    expected_pages = max(1, -(-total // 50))
+    expected_tail = total - (expected_pages - 1) * 50
+    assert last["pagination"]["page"] == last["pagination"]["total_pages"] == expected_pages
+    assert len(last["items"]) == expected_tail
 
     # 没有竞价数据的日子是 gap（数据没到），不是「截断成 0 条」
     empty = await api_client.get(

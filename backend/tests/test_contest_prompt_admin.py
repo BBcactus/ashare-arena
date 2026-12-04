@@ -620,6 +620,11 @@ async def test_managed_presets_crud_conflict_and_audit(api_client, admin_auth) -
     from app.shared.infra.db import session_scope
     from app.shared.infra.models import AuditLog
 
+    # 共享真库里可能残留历史跑的同 key 审计行（按名字生成 key），先记基线，只核对本次新增。
+    from sqlalchemy import func as _func
+
+    async with session_scope() as session:
+        baseline_id = int((await session.scalar(select(_func.max(AuditLog.id)))) or 0)
     created = await api_client.post("/api/v1/admin/contests/prompt-presets", headers=_headers(), json={
         "name": "模板管理测试", "text": "# 初版规则\n测试正文", "expected_version": 0,
     })
@@ -653,7 +658,8 @@ async def test_managed_presets_crud_conflict_and_audit(api_client, admin_auth) -
         async with session_scope() as session:
             logs = (await session.scalars(select(AuditLog).where(
                 AuditLog.subject_type == "contest_prompt_preset", AuditLog.subject_id == key,
-            ))).all()
+                AuditLog.id > baseline_id,
+            ).order_by(AuditLog.id))).all()
             assert [row.action for row in logs] == [
                 "admin.contest.preset_save", "admin.contest.preset_save", "admin.contest.preset_delete",
             ]

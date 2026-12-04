@@ -145,6 +145,69 @@ def _load_migration() -> Any:
     return module
 
 
+def _parents() -> dict[str, list[str]]:
+    """revision → down_revision 列表（合并点可能不止一个父）。"""
+    graph: dict[str, list[str]] = {}
+    for path in sorted(VERSIONS.glob("*.py")):
+        data = _assignments(path)
+        rev = data.get("revision")
+        if not isinstance(rev, str):
+            continue
+        down = data.get("down_revision")
+        if isinstance(down, str):
+            graph[rev] = [down]
+        elif isinstance(down, list | tuple):
+            graph[rev] = [d for d in down if isinstance(d, str)]
+        else:
+            graph[rev] = []
+    return graph
+
+
+def _chain_after(revision: str) -> list[pathlib.Path]:
+    """`revision` 之后（沿任意父链）的迁移文件，按 BFS 升级顺序返回。"""
+    graph = _parents()
+    by_rev: dict[str, pathlib.Path] = {}
+    for path in sorted(VERSIONS.glob("*.py")):
+        rev = _assignments(path).get("revision")
+        if isinstance(rev, str):
+            by_rev[rev] = path
+    children: dict[str, list[str]] = {}
+    for rev, downs in graph.items():
+        for down in downs:
+            children.setdefault(down, []).append(rev)
+    seen = {revision}
+    queue = [revision]
+    order: list[str] = []
+    while queue:
+        current = queue.pop(0)
+        for child in children.get(current, []):
+            if child not in seen:
+                seen.add(child)
+                order.append(child)
+                queue.append(child)
+    return [by_rev[rev] for rev in order if rev in by_rev]
+
+
+def _later_table_migrations() -> list[pathlib.Path]:
+    """本用例比对的两张表，后续迁移若还在加列，就必须一起升级再比对。"""
+    watched = ("oms_order_trigger", "oms_order_reject")
+    return [
+        path
+        for path in _chain_after(REVISION)
+        if any(name in path.read_text(encoding="utf-8") for name in watched)
+    ]
+
+
+def _load(path: pathlib.Path) -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _run(conn: sa.Connection, fn: Any) -> None:
     """在给定连接上执行迁移函数（Alembic 的 op 代理指向临时 schema 连接）。
 
@@ -215,6 +278,13 @@ async def test_upgrade_downgrade_roundtrip() -> None:
     async with _temp_schema() as (engine, schema), _scoped(engine, schema) as conn:
         await conn.run_sync(_prerequisites)
         await conn.run_sync(lambda sync_conn: _run(sync_conn, module.upgrade))
+        # 本片之后仍有迁移给这两张表加列（如 20261271 的行情身份三列），
+        # 不补跑就会把正常演进误报成「ORM 比迁移多列」的漂移。
+        for later in _later_table_migrations():
+            later_module = _load(later)
+            await conn.run_sync(
+                lambda sync_conn, m=later_module: _run(sync_conn, m.upgrade)
+            )
 
         trigger_columns = await _columns(conn, "oms_order_trigger")
         assert "child_idempotency_key" in trigger_columns

@@ -134,6 +134,7 @@ EXPECTED_TABLES = {
     # competition（竞技）
     "contest",
     "contest_entry",
+    "contest_prompt_preset",
     "agent_record",
     "leaderboard_snapshot",
     # notification（人侧站内信）
@@ -157,6 +158,8 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "wake_queue",
     "run_record",
     "run_prompt",
+    # 比赛模板是配置态（管理员维护），不是行情时序
+    "contest_prompt_preset",
     # 源目录与源级健康是配置态/运行态（updated_at 即采集时点），不是行情时序
     "market_source",
     "market_source_capability",

@@ -524,10 +524,19 @@ async def test_notification_binding_query_requires_user_notify_and_enabled() -> 
 # -- 真库：ON CONFLICT DO NOTHING --------------------------------------------
 
 
+@pytest.mark.asyncio(loop_scope="session")
 async def test_add_deliveries_is_idempotent_in_postgres() -> None:
     """唯一键 `(event_id, consumer_kind, consumer_id, mode)` 冲突时静默跳过。"""
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    from app.core.config import settings
     from app.shared.events.infrastructure.sql_store import SqlEventStore
-    from app.shared.infra.db import session_scope
+
+    # 全局池可能被别的用例建在另一个 event loop 上（asyncpg 会抛
+    # 「attached to a different loop」），这里自建 NullPool 引擎，用完即释放。
+    engine = create_async_engine(settings.database_url, poolclass=NullPool)
+    session_scope = async_sessionmaker(engine, expire_on_commit=False)
 
     dedupe = f"test-event-delivery:{uuid.uuid4().hex}"
     try:
@@ -572,5 +581,7 @@ async def test_add_deliveries_is_idempotent_in_postgres() -> None:
         pytest.skip("本地库缺 event_delivery（需 alembic upgrade head）")
     except DBAPIError:
         pytest.skip("本地无可用 PG（与其他 *_db 用例同口径）")
+    finally:
+        await engine.dispose()
 
     assert (first, second, count) == (1, 0, 1)

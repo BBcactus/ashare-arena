@@ -42,6 +42,7 @@ def test_subscription_events_are_subscription_mode() -> None:
 # -- 真库：入队即写账本 + 状态推进 -------------------------------------------
 
 
+@pytest.mark.asyncio(loop_scope="session")
 async def test_wake_mirrors_into_agent_delivery_rows() -> None:
     """入队写 delivered 行（payload 带 wake_id）→ 认领 claimed → 收尾 acked。"""
     from app.shared.events.infrastructure.sql_store import SqlEventStore
