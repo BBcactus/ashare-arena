@@ -109,12 +109,27 @@ code_anchor: []
 
 ## 三·六、已知 P3（未在本片处理）
 
-> P3–P6 未提交改动复审后的收尾盘点。以下问题在本片范围内**有意未修**，登记事实、影响与未修原因，避免下次复审重复发现。
+> 2026-12-04 P7 片已处理原 1–3 项（derive_lhb 跨日折叠、竞价 code 归一、
+> 混合日期批量 DELETE 覆盖），复审收尾片（同日报道）又把**派生表** `replace_lhb_derived`
+> 的混合日期整删收窄到「只重写完整覆盖的目标日」，并把 `SyncLhb` fact 的 `market`
+> 字段口径（营业部行数 → 0/1 标记）显式披露；证据见 `docs/changelog.md` 的 P7 条目与
+> 「P7 复审收尾」段、`tests/test_lhb_sync_window.py`、`tests/test_upsert_dedupe_multirow.py`。
+> 以下为仍然成立的遗留项。
 
-1. **`derive_lhb` 跨日折叠**：`SyncLhb.execute` 把整批明细交给 `derive_lhb(details, target)`，`market_stat` / `replace_lhb_derived` 都按目标日聚合与写入，明细自己的 `trade_date` 不参与派生（`record_count=len(details)`）。影响：上游若混入另一交易日的明细，那天的记录会被计入目标日的上榜家数/净额/机构金额，目标日偏高、真实日期缺统计。未修原因：按日分组重算要改 `derive_lhb` 的输入契约与 `replace_lhb_derived` 的写入范围，且属上游不该出现的输入；本片只统一了去重键。
-2. **用例层按原始 code 去重 vs 仓储层按归一 code**：`CollectAuction.execute` 的 `seen` 用 `row.code` 原值，`upsert_auction` 先 `normalize_code` 再按归一 code 去重。影响：同一只票同时以 `600000` / `sh600000` 出现时，用例算 2 行、仓储写 1 行（`written < len(valid)`，不会写脏数据）。未修原因：两个竞价适配器（东财 `parse_auction_row`、新浪 `parse_auction_line`）当前都只产出 6 位归一 code，正常链路不触发；改用例层归一还要连带处理 `_apply_listing_limits` 的 code 匹配，收益低。
-3. **混合日期批量 DELETE 的覆盖边界**：`replace_lhb` 先删后插的 DELETE 是 `trade_date.in_(target_dates)`，`target_dates` 含本批每条明细的 `trade_date`，混入其它日期时按「整日」清空再插入本批行。影响：若上游混入另一交易日的少量明细，该日库内不在本批的其余龙虎榜行会被删掉（当日数据变少），要等下一次完整同步才补回。未修原因：正常上游按 `trade_date` 查询只返回单日；改成按 `(trade_date, trade_id)` 精确删除要额外维护键集合与空 id 退化口径，本片先保证混源/重试不撞主键。
-4. **check-layering 的 4 条基线违规（非本片引入）**：`python .claude/skills/arena-backend/scripts/check-layering.py` 报 4 条 `baseline.txt` 存量——`identity/application/skill_package.py` → `strategy.infrastructure.seed`、`strategy/application/backtest.py` → `marketdata.infrastructure.models`、`system/application/data_repair.py` → `analysis.infrastructure.repository`、`system/application/scheduler.py` → `marketdata.infrastructure.container`；本次另报 4 条 NEW（agent/identity 的 prompt 组合根），对应文件同样不在本片 diff 里。影响：application 层跨域 import 对端 infrastructure，违反四层单向依赖，边界会随时间变模糊。未修原因：均非本片引入；按 `.claude/skills/README.md` 的基线约定，清掉一条要在 PR 里说明理由，留给后续重构。
+1. **raw 明细「按日整删」覆盖口径（`replace_*`）**：`replace_lhb`（`lhb_record` / `lhb_seat`）
+   / `replace_pool_flow` / `replace_theme_daily` 按整日 DELETE，再写本批行；批次不覆盖整日时
+   会删掉同日未包含的既有行。**注意与派生表的区别**：`replace_lhb_derived`（`lhb_stock_stat` /
+   `lhb_market_stat` / `lhb_org`）在复审收尾后已收窄为**只重写完整覆盖的目标日**，非目标日
+   不被整日删除（见 `SyncLhb.execute`）；但 raw 明细层 `replace_lhb` 仍覆盖本批全部交易日，
+   两层口径因此不完全对称（详见 changelog P7 复审收尾）。真实场景：`sync_daily_tables` 的池内
+   资金流派生自**当前** `sector_member` 快照，板块成分调整后重跑会写入当天的部分板块，整日
+   DELETE 会丢掉同日其它板块的旧资金流行；此时「舍弃旧口径」恰好是预期行为（旧成分已不存在），
+   而按本批 code 精确删会把陈旧行留下。改语义要产品定口径：快照派生类（pool_flow/theme_daily）
+   应否把历史同日行当失效数据，以及 LHB **raw 明细** 混合日期输入是否按 `(trade_date, trade_id)`
+   精确删。本片不改 raw 明细语义，保持既有整日替换。
+2. **check-layering 的 4 条基线违规（非本片引入）**：`python .claude/skills/arena-backend/scripts/check-layering.py` 报 4 条 `baseline.txt` 存量——`identity/application/skill_package.py` → `strategy.infrastructure.seed`、`strategy/application/backtest.py` → `marketdata.infrastructure.models`、`system/application/data_repair.py` → `analysis.infrastructure.repository`、`system/application/scheduler.py` → `marketdata.infrastructure.container`；本次另报 4 条 NEW（agent/identity 的 prompt 组合根），对应文件同样不在本片 diff 里。影响：application 层跨域 import 对端 infrastructure，违反四层单向依赖，边界会随时间变模糊。未修原因：均非本片引入；按 `.claude/skills/README.md` 的基线约定，清掉一条要在 PR 里说明理由，留给后续重构。
+3. **竞价归一键隐含「跨市场 code 唯一」前提（P3，复审收尾片有意不改）**：`CollectAuction.execute` 的去重键与 `upsert_auction` 都用 `normalize_code` 归一后的 code（如 `600000`）。归一会剥掉交易所前缀/后缀，隐含「归一后的裸 6 位码在全市场唯一」的前提——A 股代码目前确实唯一（沪 60/68、深 00/30、京 4/8/920 不重叠），但如果将来出现跨市场同号或非 A 股标的混入 `auction_daily`，裸码去重会把不同标的误并成一条。未修原因：当前两个竞价适配器（东财 `parse_auction_row`、新浪 `parse_auction_line`）都只产出 A 股 6 位码，正常链路不触发；把去重键改成「归一 code + 交易所」要连带动 `auction_daily` 主键与读路径，收益低于风险，先登记口径。
+4. **测试直调私有方法（P3，复审收尾片有意不改）**：`tests/test_collect_auction.py::test_apply_listing_limits_skips_invalid_code_directly` 直接调 `CollectAuction._apply_listing_limits`（私有方法）覆盖非法 code 分支——因为该分支经适配器路径不可达（适配器已过滤脏 code），公开入口测不到。未修原因：这是覆盖防御分支的唯一手段，把它改成公开入口需要人造一个会吐脏 code 的适配器（更重且仍非真实链路）；私有方法重命名会红这条测试，是「有意为之」的可测性取舍，不是缺陷。
 
 ## 四、尚未梳理（❌ 文档缺口）
 

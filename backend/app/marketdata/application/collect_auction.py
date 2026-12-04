@@ -144,21 +144,24 @@ class CollectAuction:
         suspect = 0
         invalid_rows = 0
         for row in rows:
+            # 先归一 + 校验合法，再按归一 code 去重：`seen` 若先标记，同一 code
+            # 的脏行（price=0）会把后面的合法行挡掉；用例层与仓储层也必须用
+            # 同一个归一 code 键，否则 `written < len(valid)`。
             try:
-                normalize_code(row.code)
+                code = normalize_code(row.code)
             except InvalidArgument:
                 # 防御性，正常路径不可达：东财 `parse_auction_row` 只放 6 位数字、新浪
                 # `_LINE_RE` 只匹配 `sh|sz|bj` + 6 位，两个适配器当前都已过滤脏 code。
                 # 保留是为了适配器将来变更时别把脏 code 送到写的环节。
                 invalid_rows += 1
                 continue
-            if row.code in seen:
-                continue
-            seen.add(row.code)
             if row.auction_price <= 0:
                 # 价格缺失/为 0 的行不能当 0 写进库；记数后跳过，最后按 gap 报出来。
                 invalid_rows += 1
                 continue
+            if code in seen:
+                continue
+            seen.add(code)
             if is_volume_unit_suspect(
                 row.auction_volume, row.auction_price, row.auction_amount
             ):
@@ -184,7 +187,16 @@ class CollectAuction:
             )
         if not valid:
             reason = "invalid_rows" if invalid_rows else "empty"
-            return self._skipped(reason, as_of, trade_date, gaps)
+            return AuctionCollectResult(
+                ran=False,
+                skipped=reason,
+                trade_date=trade_date,
+                # 抓回的条数是现场证据：全批脏行不能伪报「没抓到」（fetched=0）。
+                fetched=len(rows),
+                written=0,
+                gaps=tuple(gaps),
+                as_of=as_of,
+            )
 
         written = await self._repository.upsert_auction(
             valid,

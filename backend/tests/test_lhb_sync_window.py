@@ -7,9 +7,12 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
+
+import pytest
 
 from app.marketdata.application.sync import SyncLhb
 from app.marketdata.domain.models import LhbDetail, LhbSeat
@@ -67,6 +70,8 @@ class _Repo:
         self.commits = 0
         self.details: list[LhbDetail] = []
         self.derived: dict = {}
+        self.by_day: dict = {}
+        self.derived_dates: list[date] = []
 
     async def lhb_landed(self, trade_date: date) -> bool:
         return self.landed
@@ -76,9 +81,17 @@ class _Repo:
         self.details = list(details)
         return len(details), sum(len(d.seats_buy) + len(d.seats_sell) for d in details)
 
-    async def replace_lhb_derived(self, trade_date, **kwargs):
-        self.derived = kwargs
-        return 1, 1
+    async def replace_lhb_derived(self, trade_date, *, stock_stats, market_stat, orgs, ingested_at):
+        self.derived_dates.append(trade_date)
+        # 保留单日视图，兼容既有断言；按日视图供混合日期用例断言。
+        if trade_date == DAY:
+            self.derived = {
+                "market_stat": market_stat,
+                "orgs": orgs,
+                "stock_stats": stock_stats,
+            }
+        self.by_day[trade_date] = (stock_stats, market_stat, orgs)
+        return len(stock_stats), 1 if market_stat is not None else 0
 
     async def commit(self) -> None:
         self.commits += 1
@@ -118,6 +131,97 @@ async def test_manual_rerun_still_replaces_even_when_landed():
     assert repo.replaced == [DAY]
     assert repo.commits == 1
     assert result.fact is not None and result.fact["records"] == 1
+
+
+async def test_mixed_trade_dates_rewrites_only_target_day_derived(
+    caplog: pytest.LogCaptureFixture,
+):
+    """明细混入两个交易日时，只重写目标日的派生统计，非目标日派生行不被整日删重。
+
+    注入点（P2-2）：`SyncLhb` 对 `derive_lhb_by_day` 的每个交易日各调一次
+    `replace_lhb_derived` 会把非目标日的派生表整日 DELETE 再写——比基线的删除面更大。
+    修正后只重写「本批完整覆盖」的目标日（`get_lhb_detail` 按日取数），其余日跳过并
+    记 warning。断言 `replace_lhb_derived` 只对目标日调用，即非目标日既有派生行不被删。
+    """
+    other_day = date(2026, 11, 24)
+    other = replace(
+        _detail(),
+        trade_date=other_day,
+        trade_id="T2",
+        net_buy=Decimal(2000000),
+        buy_inst=Decimal(0),
+        seats_buy=(),
+    )
+    port, repo = _Port([_detail(), other]), _Repo(landed=False)
+
+    with caplog.at_level(logging.WARNING):
+        result = await SyncLhb(port, repo).execute(trade_date=DAY)
+
+    assert result.fact is not None and result.fact["records"] == 2
+    # 目标日派生只数目标日的记录，另一日的净额不被折进来。
+    target_market = repo.derived["market_stat"]
+    assert target_market is not None
+    assert target_market.trade_date == DAY
+    assert target_market.record_count == 1
+    assert target_market.net_amt == Decimal(6000000)
+    # 关键不变式：派生表只对目标日整日替换，非目标日一次都没被调用（其旧派生行保留）。
+    assert repo.derived_dates == [DAY]
+    assert other_day not in repo.by_day
+    # 混入非目标日的明细必须可见（不静默丢弃）。
+    assert any(
+        "非目标交易日" in record.getMessage() and other_day.isoformat() in record.getMessage()
+        for record in caplog.records
+    )
+
+
+async def test_sync_lhb_fact_reports_target_day_counts_and_market_flag():
+    """SyncLhb 的 fact 只报目标日：`stats`/`orgs` 是计数，`market` 是当日全市场统计
+    是否落库的 0/1 标记。
+
+    P2-1 口径锁（2026-12-04 起）：`market` 旧含义是「营业部/席位行数」（与 `orgs` 同为
+    计数），本片改为 0/1 标记。这里让 `orgs > 1` 而 `market == 1`，若把 `market` 改回
+    「行数」本断言即红。
+    """
+    seat_inst = LhbSeat(
+        name="机构专用", side="buy", buy=Decimal(5000000), sell=Decimal(0),
+        net=Decimal(5000000), seat_type="inst", seat_code="I1",
+    )
+    seat_north = LhbSeat(
+        name="沪股通专用", side="sell", buy=Decimal(0), sell=Decimal(1000000),
+        net=Decimal(-1000000), seat_type="north", seat_code="N1",
+    )
+    first = _detail()  # 600000，一条机构买入席位
+    second = replace(
+        _detail(), code="600001", trade_id="T2",
+        seats_buy=(seat_inst,), seats_sell=(seat_north,),
+    )
+    port, repo = _Port([first, second]), _Repo(landed=False)
+
+    result = await SyncLhb(port, repo).execute(trade_date=DAY)
+
+    fact = result.fact
+    assert fact is not None
+    assert fact["trade_date"] == DAY.isoformat()
+    assert fact["records"] == 2
+    assert fact["stats"] == 2       # 两只股票各一条个股统计
+    assert fact["orgs"] == 3        # (600000,机构) (600001,机构) (600001,北向)
+    assert fact["market"] == 1      # 有当日全市场统计 → 1，而不是营业部行数 3
+    assert fact["market"] != fact["orgs"]
+
+
+async def test_sync_lhb_fact_market_flag_is_zero_without_primary_record():
+    """无主记录 → 当日全市场统计不落库 → `fact["market"] == 0`（锁住 0/1 语义的下界）。"""
+    non_primary = replace(_detail(), is_primary=False)
+    port, repo = _Port([non_primary]), _Repo(landed=False)
+
+    result = await SyncLhb(port, repo).execute(trade_date=DAY)
+
+    fact = result.fact
+    assert fact is not None
+    assert fact["records"] == 1
+    assert fact["market"] == 0
+    assert fact["stats"] == 0
+    assert fact["orgs"] == 0
 
 
 async def test_duplicate_trade_id_is_deduped_before_write_and_derivation():
