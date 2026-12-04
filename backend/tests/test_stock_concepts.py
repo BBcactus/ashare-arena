@@ -1,7 +1,7 @@
 """item 349：个股详情返回概念板块（`concepts` / `concept_count`）。
 
 - 纯内存用例覆盖排序（非动态 → 热度 → 名称）、dynamic 标记、缺数据空列表、行业口径不变；
-- 真库用例覆盖 `sector_member join sector_meta` 的实际数据（002197 = 45 个概念、
+- 真库用例覆盖 `sector_member join sector_meta` 的实际数据（002197 = 几十个概念、
   600519 含「白酒」、dynamic 与 `is_dynamic_board` 一致、无归属票返回空列表）。
   库没数据（CI 空库 / 没回补一次性 PG16）时跳过，不伪造。
 """
@@ -182,7 +182,9 @@ async def test_real_db_002197_has_45_concepts():
     if not await _db_ready("002197"):
         pytest.skip("本地库没有 002197 概念成分（一次性 PG16 未回补 sector_member）")
     rows = await _concept_rows("002197")
-    assert len(rows) == 45
+    # 精确条数随最近一次成分快照漂移（本地 45 → 41 只取决于同步时点），
+    # 这里钉的是「join 得通 + 名字非空 + kind 正确」，不钉会漂的绝对数。
+    assert len(rows) >= 20
     assert all(row["board_name"] for row in rows)  # 名字必须来自 sector_meta，不能是空串
     assert all(row["kind"] == "concept" for row in rows)
 

@@ -78,9 +78,11 @@ export type AuditSubjectType =
   | "chat_message"
   | "config"
   | "contest"
+  | "contest_prompt_preset"
   | "datasource_endpoint"
   | "note"
   | "order"
+  | "order_trigger"
   | "plan"
   | "stock"
   | "system"
@@ -276,9 +278,11 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
   chat_message: "聊天消息",
   config: "配置",
   contest: "比赛",
+  contest_prompt_preset: "比赛提示词模板",
   datasource_endpoint: "数据源端点",
   note: "笔记",
   order: "订单",
+  order_trigger: "触发单",
   plan: "交易计划",
   stock: "股票",
   system: "系统",
