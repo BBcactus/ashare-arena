@@ -2381,6 +2381,19 @@ class SqlSyncRepository:
             for row in rows
         ]
 
+    async def overseas_ingested_at(self) -> dict[str, datetime]:
+        """每个外盘标的最近一次入库时刻（判「这一根收盘后是否已经采过」）。
+
+        用 `ingested_at` 而不是 `us_date`：各市场的 `us_date` 语义不同（美股是当地
+        交易日、港股是北京日），拿它跟收盘时刻比会错位；入库时刻是物理时间，只跟
+        「上游这根线什么时候定格」有关。
+        """
+        stmt = select(
+            OverseasKline.secid, func.max(OverseasKline.ingested_at)
+        ).group_by(OverseasKline.secid)
+        rows = (await self._session.execute(stmt)).all()
+        return {secid: moment for secid, moment in rows if moment is not None}
+
     async def recent_overseas(self, *, days: int = 2) -> list[dict]:
         stmt = select(OverseasKline).order_by(OverseasKline.us_date.desc()).limit(days * 12)
         rows = (await self._session.execute(stmt)).scalars().all()

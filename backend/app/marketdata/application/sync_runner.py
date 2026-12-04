@@ -179,6 +179,7 @@ async def run_sync(
     seal_slot: str | None = None,
     skip_if_landed: tuple[str, ...] = (),
     margin_days: int = 5,
+    only_due: tuple[str, ...] = (),
     now: datetime | None = None,
 ) -> dict[str, dict]:
     """按 `what` 跑采集，返回 {任务名: 结果 payload}。调用方负责 container 生命周期。
@@ -303,9 +304,16 @@ async def run_sync(
                 await SyncSectorMembers(snapshot_port, repo).execute(board_codes=boards),
             ))
         if "overseas" in what:
-            # 外盘 9 条指数：近 520 根日线 upsert，重跑只更新（幂等由 (secid, us_date) 主键保证）
+            # 外盘日线：近 520 根 upsert（幂等由 (secid, us_date) 主键保证）。
+            # 调度器按各市场收盘时点跑，`only_due` 时只采这一拍到期的标的；
+            # CLI 手动跑不带它，全量补历史。
             tasks.append(
-                ("overseas", await SyncOverseasKline(overseas_port, repo).execute())
+                (
+                    "overseas",
+                    await SyncOverseasKline(overseas_port, repo).execute(
+                        only_due="overseas" in only_due, now=moment
+                    ),
+                )
             )
         if "margin" in what:
             tasks.append(

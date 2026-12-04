@@ -572,6 +572,10 @@ class TemplateAdapter:
         """整体替换某日池内资金流。返回写入行数；先删后插，同日重跑不留残行。"""
         raise _todo("replace_pool_flow")
 
+    async def overseas_ingested_at(self) -> dict[str, datetime]:
+        """每个外盘标的最近一次入库时刻。"""
+        raise _todo("overseas_ingested_at")
+
     async def upsert_overseas_kline(
         self, secid: str, bars: Sequence, *, ingested_at: datetime
     ) -> int:

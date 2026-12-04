@@ -440,10 +440,24 @@ def test_new_daily_jobs_are_registered_in_scheduler_and_registry() -> None:
 
     scheduler = DataScheduler(_Settings(), _Market())  # type: ignore[arg-type]
     jobs = {job.name: job for job in scheduler._jobs}
-    for name in ("pool-flow", "overseas", "margin"):
+    # 吃 A 股收盘后数据的日任务：必须排在 15:00 之后
+    for name in ("pool-flow", "margin"):
         assert name in jobs, f"调度器缺少 {name}"
         assert endpoint_for_job(name) is not None, f"端点注册表缺少 {name}"
         assert jobs[name].at > dt(2026, 11, 20, 15, 0).time()
+
+    # 外盘跟的是各市场自己的收盘（2026-12-04 拆分）：五个任务都得注册，
+    # 且不受 A 股交易日历约束，因此不能用「15:00 之后」来衡量。
+    for name in (
+        "overseas:eu",
+        "overseas:us",
+        "overseas:asia",
+        "overseas:hk",
+        "overseas:catchup",
+    ):
+        assert name in jobs, f"调度器缺少 {name}"
+        assert endpoint_for_job(name) is not None, f"端点注册表缺少 {name}"
+        assert jobs[name].trading_day_only is False
 
 
 async def test_margin_all_failed_keeps_partial_flag() -> None:

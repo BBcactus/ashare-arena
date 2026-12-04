@@ -1107,8 +1107,11 @@ class DataScheduler:
         async def _pool_flow() -> dict:
             return await self._sync("pool-flow", market, "pool-flow")
 
-        async def _overseas() -> dict:
-            return await self._sync("overseas", market, "overseas")
+        async def _overseas_due() -> dict:
+            """外盘日线：只采「自己市场收盘后还没采过」的标的。"""
+            return await self._sync(
+                "overseas", market, "overseas", only_due=("overseas",)
+            )
 
         async def _margin() -> dict:
             return await self._sync("margin", market, "margin")
@@ -1150,11 +1153,22 @@ class DataScheduler:
             Job("seat-stats", time(20, 5), _seat_stats),
             # 池内资金流：吃当天已落库的池子(15:05)/个股资金流(15:20)/板块资金流(15:40)/成分(16:00)
             Job("pool-flow", time(16, 15), _pool_flow),
-            # 外盘日线：美股收盘后任意时点都能拿到最近一根已收盘的日线，排在 A 股采集之后。
-            # 跟的是美/亚/欧的日历，不受 A 股交易日历限制（`trading_day_only=False`）：
-            # 美股周五（半日市）收盘在北京 11-28 02:00，周末不跑就得到下周一 16:20 才入库，
-            # 整个周末「外盘」卡片停在 11-25（实测：美股三只 11-25，亚欧七只已是 11-27）。
-            Job("overseas", time(16, 20), _overseas, trading_day_only=False),
+            # 外盘不能统一在 16:20 一把采：恒指 16:00 收、日经 14:00、韩指 14:30、
+            # 台指 13:30，而欧美要到北京次日 00:30 / 05:00 才收。时间点凑在一起，
+            # 要么亚盘晚采半天（日经 14:00 的收盘 16:20 才入库），要么欧美永远停在
+            # 上一交易日（16:20 采不到当天 05:00 才收的美股）。改为各市场收盘后各跑
+            # 一次，每次只采 `index_catalog.due_overseas_secids` 判定到期的标的：
+            #   overseas:eu   00:40  德DAX/英FTSE（00:30 收）
+            #   overseas:us   05:30  道指/纳指/标普/美元指数/离岸人民币/期货（03:30–05:15 收）
+            #   overseas:asia 14:40  日经/韩国/台湾（13:30–14:30 收）
+            #   overseas:hk   16:40  恒指系/富时A50（16:00–16:30 收）
+            #   catchup       09:05  兜重启/失败漏掉的（到期才采，已采过不重复打上游）
+            # 都跟各市场自己的日历，不受 A 股交易日历限制（`trading_day_only=False`）。
+            Job("overseas:eu", time(0, 40), _overseas_due, trading_day_only=False),
+            Job("overseas:us", time(5, 30), _overseas_due, trading_day_only=False),
+            Job("overseas:asia", time(14, 40), _overseas_due, trading_day_only=False),
+            Job("overseas:hk", time(16, 40), _overseas_due, trading_day_only=False),
+            Job("overseas:catchup", time(9, 5), _overseas_due, trading_day_only=False),
             # 两融 T+1 发布：16:25 取到的「最新一行」就是昨天（或上一交易日）那行（并回写窗口内多行）；
             # 排在 16:30 的 data-freshness 只读守卫之前，让守卫读到的是已完成的两融写入（同点触发顺序不确定）
             Job("margin", time(16, 25), _margin),
@@ -1169,6 +1183,7 @@ class DataScheduler:
         *,
         slot: str | None = None,
         skip_if_landed: bool = False,
+        only_due: tuple[str, ...] = (),
     ) -> dict:
         """复用 CLI 的任务表：一条 session 内串行跑该 what 对应的用例。
 
@@ -1186,6 +1201,7 @@ class DataScheduler:
                 indexes=DEFAULT_INDEXES,
                 seal_slot=slot,
                 skip_if_landed=(what,) if skip_if_landed else (),
+                only_due=only_due,
             )
         except Exception as exc:
             # P3.3：抛到调度器的异常同样要落缺口，否则「全源失败」只剩 task_run 里一行。

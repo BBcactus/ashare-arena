@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, tzinfo
 from zoneinfo import ZoneInfo
@@ -285,6 +286,52 @@ def is_final(defn: IndexDef, trade_date: date, now: datetime) -> bool:
     """该交易日的日线是否已定格。没有收盘判定的标的一律 False（不冒充 final）。"""
     moment = close_moment(defn, trade_date)
     return moment is not None and now >= moment
+
+
+def last_close_moment(defn: IndexDef, now: datetime) -> datetime | None:
+    """该标的最接近此刻的「已过收盘时刻」（北京时间）。
+
+    `close_moment` 是「某交易日的收盘」，这里反过来找：从今天往前退到第一个
+    `<= now` 的收盘时刻。周末/节假日不扣（多采一次无害，少采一次才是数据错）。
+    """
+    if defn.close_at is None:
+        return None
+    offset, close_at = defn.close_at
+    moment = combine_cn(now.date() + timedelta(days=offset), close_at)
+    while moment > now:
+        moment -= timedelta(days=1)
+    return moment
+
+
+def due_overseas_secids(
+    secids: Sequence[tuple[str, str]],
+    ingested: Mapping[str, datetime],
+    now: datetime,
+) -> tuple[tuple[str, str], ...]:
+    """外盘里「这一根收盘后还没采过」的标的。
+
+    外盘不能统一按北京时间 16:20 一把采：恒指 16:00 收、日经 14:00、韩指 14:30、
+    台指 13:30，而欧美要到北京次日 00:30 / 05:00 才收——时间点凑在一个，要么亚盘
+    晚采半天，要么欧美永远停在上一交易日。改为各市场本地收盘后各跑一次，每次只采
+    「收盘时刻已过、且库里最近一次入库早于该收盘时刻」的标的。
+
+    连续交易的期货/汇率同样按 `close_at`（日盘+夜盘后的定格时刻）判定，不做盘中
+    反复拉取——盘中报价走快照链路，日线只需要每天一根最终值。
+    """
+    defs = {item.secid: item for item in overseas_defs()}
+    due: list[tuple[str, str]] = []
+    for secid, name in secids:
+        item = defs.get(secid)
+        last = ingested.get(secid)
+        close = last_close_moment(item, now) if item is not None else None
+        if close is None:
+            # 没有收盘判定的标的：8 小时内没采过就算到期，避免每次节律都打上游
+            if last is None or (now - last) >= timedelta(hours=8):
+                due.append((secid, name))
+            continue
+        if last is None or last < close:
+            due.append((secid, name))
+    return tuple(due)
 
 
 def session_spec(defn: IndexDef) -> MarketSession:

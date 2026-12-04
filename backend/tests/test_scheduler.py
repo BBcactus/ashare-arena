@@ -637,7 +637,14 @@ def test_static_data_jobs_are_weekly_but_daily_jobs_are_not():
     assert status["sector"]["weekly"] is False
     # 外盘跟的是别人的日历：状态里必须带 trading_day_only=False，展示层据此不套
     # 「下一个 A 股交易日」规则。
-    assert status["overseas"]["trading_day_only"] is False
+    for name in (
+        "overseas:eu",
+        "overseas:us",
+        "overseas:asia",
+        "overseas:hk",
+        "overseas:catchup",
+    ):
+        assert status[name]["trading_day_only"] is False
     assert status["sector"]["trading_day_only"] is True
 
 

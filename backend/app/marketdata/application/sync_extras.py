@@ -478,11 +478,36 @@ class SyncOverseasKline:
         self._repo = repo
 
     async def execute(
-        self, secids: Sequence[tuple[str, str]] = OVERSEAS_SECIDS, *, count: int = 520
+        self,
+        secids: Sequence[tuple[str, str]] = OVERSEAS_SECIDS,
+        *,
+        count: int = 520,
+        only_due: bool = False,
+        now: datetime | None = None,
     ) -> ToolResult:
+        """采外盘日线。
+
+        `only_due=True` 时只采「自己市场收盘后还没采过」的标的（调度器按 00:40 /
+        05:30 / 14:40 / 16:40 / 09:05 五个时点各跑一次，每个市场只命中自己那一拍）；
+        CLI 手动跑默认全量，方便补历史。
+        """
         ingested_at = now_utc()
         written: dict[str, int] = {}
         gaps: list[str] = []
+        if only_due:
+            ingested = await self._repo.overseas_ingested_at()
+            secids = index_catalog.due_overseas_secids(
+                secids, ingested, now or now_cn()
+            )
+            if not secids:
+                return ok(
+                    {"written": {}, "skipped": "各市场收盘后均已采过"},
+                    evidence=(
+                        "外盘日线按各市场本地收盘采集；"
+                        f"source={current_source() or 'unknown'}"
+                    ),
+                    as_of=ingested_at,
+                )
         for secid, _name in secids:
             try:
                 bars = await self._port.get_overseas_kline(secid, count=count)

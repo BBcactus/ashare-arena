@@ -433,14 +433,25 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "overseas",
         "eastmoney",
         "外盘指数日线",
-        time(16, 20),
+        time(0, 40),
         "overseas",
         capability=DataCapability.OVERSEAS_KLINE,
-        description="10 条外盘指数日线 upsert，落 overseas_kline",
+        description="21 条外盘指数/期货/汇率日线 upsert，落 overseas_kline",
         url="https://push2his.eastmoney.com/api/qt/stock/kline/get",
-        at_min=time(16, 20),
-        job_names=("overseas",),
-        note="日线日期是美股当地交易日（us_date），A 股收盘后取到的是最近一根已收盘日线",
+        at_min=time(0, 40),
+        job_names=(
+            "overseas:eu",
+            "overseas:us",
+            "overseas:asia",
+            "overseas:hk",
+            "overseas:catchup",
+        ),
+        note=(
+            "日线日期是各市场当地交易日（us_date）。不能统一在 A 股收盘后一把采："
+            "恒指 16:00 收、日经 14:00、韩指 14:30、台指 13:30，欧美要到北京次日 "
+            "00:30/05:00 才收。调度器按各市场本地收盘时刻（index_catalog.close_at）"
+            "排了五个时点，每次只采「已收盘且还没采过」的标的"
+        ),
     ),
     _daily(
         "margin",
