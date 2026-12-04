@@ -80,6 +80,10 @@ class SqlChannelRepository:
         部分唯一索引 `ux_channel_binding_active_outbound(target_kind,target_id)`
         保证至多一行；这里仍 `order_by(id).limit(1)`，让索引缺失时的脏数据不会
         把投递规划炸掉（取最早的一条，控制台能看到异常配置）。
+
+        `target_id` 是文本列（跨域不建外键），UUID 统一 `str()` 比较——与
+        `notification_binding` 同一口径。直接拿 UUID 对象比文本列时 asyncpg 会报
+        `operator does not exist: text = uuid`（事故里飞书出站每 4 个请求挂 1 个）。
         """
         row = (
             await self.session.execute(
@@ -87,7 +91,7 @@ class SqlChannelRepository:
                 .where(
                     ChannelBindingRow.channel == channel,
                     ChannelBindingRow.target_kind == target_kind,
-                    ChannelBindingRow.target_id == target_id,
+                    ChannelBindingRow.target_id == str(target_id),
                     ChannelBindingRow.enabled.is_(True),
                     ChannelBindingRow.direction.in_(("outbound", "both")),
                 )

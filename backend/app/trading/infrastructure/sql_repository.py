@@ -273,6 +273,9 @@ def _trigger(row: OmsOrderTrigger) -> OrderTrigger:
         last_observed_price=row.last_observed_price,
         last_seal_volume=row.last_seal_volume,
         last_quote_as_of=row.last_quote_as_of,
+        last_quote_code=row.last_quote_code,
+        last_quote_source=row.last_quote_source,
+        last_quote_prev_close=row.last_quote_prev_close,
         armed_at=row.armed_at,
         triggered_at=row.triggered_at,
         firing_since=row.firing_since,
@@ -865,6 +868,9 @@ class SqlTradingRepository:
             last_observed_price=trigger.last_observed_price,
             last_seal_volume=trigger.last_seal_volume,
             last_quote_as_of=trigger.last_quote_as_of,
+            last_quote_code=trigger.last_quote_code,
+            last_quote_source=trigger.last_quote_source,
+            last_quote_prev_close=trigger.last_quote_prev_close,
             armed_at=trigger.armed_at,
             triggered_at=trigger.triggered_at,
             firing_since=trigger.firing_since,
@@ -912,6 +918,9 @@ class SqlTradingRepository:
         row.last_observed_price = trigger.last_observed_price
         row.last_seal_volume = trigger.last_seal_volume
         row.last_quote_as_of = trigger.last_quote_as_of
+        row.last_quote_code = trigger.last_quote_code
+        row.last_quote_source = trigger.last_quote_source
+        row.last_quote_prev_close = trigger.last_quote_prev_close
         row.armed_at = trigger.armed_at
         row.triggered_at = trigger.triggered_at
         row.firing_since = trigger.firing_since

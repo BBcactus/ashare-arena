@@ -423,6 +423,9 @@ async def lifespan(app: FastAPI):
                     schedule_enabled=lambda name: (
                         datasource_switch.job_enabled(name) and task_switch.enabled(name)
                     ),
+                    # 当日日线腰斩阈值（默认 0.9）：缺整天行时表只是 stale(warn)，
+                    # 靠这条判 fail 才会通知。
+                    kline_drop_ratio=settings.kline_daily_drop_ratio,
                 ),
                 PublishEvent(event_store),
             ).execute()

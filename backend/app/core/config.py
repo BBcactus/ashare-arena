@@ -89,6 +89,9 @@ class Settings(BaseSettings):
     marketdata_provenance_enabled: bool = True
     # market_data_gap 已解决行的保留天数；每日 04:20 清理，未解决行不删。
     marketdata_gap_retention_days: int = 30
+    # 盘后新鲜度守卫：当日 kline_daily 入库条数低于前一交易日的这个比例即判缺口。
+    # 12-03 全市场缺 0 行那次表状态只是 stale(warn)、没有通知；调低更严格，调高更宽松。
+    kline_daily_drop_ratio: float = Field(default=0.9, gt=0.0, le=1.0)
 
     # 采集 / 缓存
     raw_store_dir: str = "data/raw"

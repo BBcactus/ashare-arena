@@ -520,6 +520,7 @@ class OrderMatcher:
                 account=account,
                 position=position,
                 plan=plan,
+                quote=quote,
                 now=now,
                 summary=summary,
             )
@@ -533,10 +534,15 @@ class OrderMatcher:
         account: Account,
         position: Position | None,
         plan: MatchPlan,
+        quote: QuoteView,
         now: datetime,
         summary: MatchSummary,
     ) -> None:
-        """同事务落成交：每档一笔 trade、两条流水、一次持仓变更。"""
+        """同事务落成交：每档一笔 trade、两条流水、一次持仓变更。
+
+        `quote`（本轮喂给撮合的那条行情）透传下来只为一件事：成交事件里记下
+        「按哪条行情成交的」——2026-12-04 串号事故里，成交无法追回行情身份。
+        """
         is_buy = order.side is Side.BUY
         if is_buy and position is None:
             position = Position(
@@ -664,7 +670,7 @@ class OrderMatcher:
                 )
 
         # 成交事实回灌事件中枢（与成交同事务：不会出现「有成交没事件」）
-        event = order_event(order, as_of=now, trade=last_trade)
+        event = order_event(order, as_of=now, trade=last_trade, quote=quote)
         if event is not None:
             await repo.emit(event)
 

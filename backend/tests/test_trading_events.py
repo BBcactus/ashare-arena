@@ -163,7 +163,7 @@ def test_rejected_event_correlates_trigger_and_rejection() -> None:
     )["detail"] == {"available": 0}
 
 
-def _quote(price: str = "9.49", prev_close: str = "10.00") -> QuoteView:
+def _quote(price: str = "9.49", prev_close: str = "10.00", *, source: str = "tencent") -> QuoteView:
     return QuoteView(
         code="600000",
         name="浦发银行",
@@ -174,6 +174,7 @@ def _quote(price: str = "9.49", prev_close: str = "10.00") -> QuoteView:
         as_of=NOW,
         ingested_at=NOW,
         trade_date=NOW.date(),
+        source=source,
     )
 
 
@@ -321,3 +322,79 @@ def test_default_subscription_covers_order_triggered() -> None:
 
     assert "trading.order_triggered" in DEFAULT_SUBSCRIPTIONS
     assert "trading.order_filled" in DEFAULT_SUBSCRIPTIONS
+
+
+# ------------------------------------------------- 行情身份（2026-12-04 串号事故）
+
+
+def test_order_event_records_quote_identity() -> None:
+    """成交事件必须能追回「按哪条行情成交的」，否则事后只剩一个价格。"""
+    filled = order_event(
+        _order(status=OrderStatus.FILLED, filled_qty=1000, filled_amount=Decimal(10000)),
+        as_of=NOW,
+        quote=_quote(),
+    )
+    plain = order_event(
+        _order(status=OrderStatus.CANCELLED),
+        as_of=NOW,
+    )
+
+    assert filled is not None and plain is not None
+    assert filled.payload["quote"] == {
+        "code": "600000",
+        "source": "tencent",
+        "as_of": NOW.isoformat(),
+        "price": "9.49",
+        "prev_close": "10.00",
+    }
+    assert "quote" not in plain.payload  # 没行情就不编
+
+
+def test_triggered_event_records_quote_identity() -> None:
+    """触发事件写喂给引擎的那条行情；崩溃恢复没有 quote 时退回触发单上次观测值。"""
+    action = ActionPrice(price=Decimal("9.49"), requested=Decimal("9.49"), clamped=False)
+    live = triggered_event(
+        trigger=_trigger(),
+        as_of=NOW,
+        child_order_id=901,
+        child_status="submitted",
+        action=action,
+        quote=_quote(),
+        book=_book(),
+        position_qty=1000,
+        sellable_qty=1000,
+    )
+    recovered = triggered_event(
+        trigger=_trigger(
+            last_quote_code="600000",
+            last_quote_source="tencent",
+            last_quote_as_of=NOW,
+            last_observed_price=Decimal("9.49"),
+            last_quote_prev_close=Decimal("10.00"),
+        ),
+        as_of=NOW,
+        child_order_id=901,
+        child_status="submitted",
+    )
+    blind = triggered_event(
+        trigger=_trigger(),
+        as_of=NOW,
+        child_order_id=901,
+        child_status="submitted",
+    )
+
+    assert live.payload["quote"] == {
+        "code": "600000",
+        "source": "tencent",
+        "as_of": NOW.isoformat(),
+        "price": "9.49",
+        "prev_close": "10.00",
+    }
+    assert recovered.payload["quote"] == {
+        "code": "600000",
+        "source": "tencent",
+        "as_of": NOW.isoformat(),
+        "price": "9.49",
+        "prev_close": "10.00",
+    }
+    assert blind.payload["quote"] is None  # 没有观测就不假装有

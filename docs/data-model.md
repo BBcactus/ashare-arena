@@ -1812,6 +1812,9 @@ fire_seq          int         -- 触发序号，默认 0
 last_observed_price Decimal(10,3) NULL
 last_seal_volume  bigint NULL
 last_quote_as_of  timestamptz NULL
+last_quote_code   text NULL    -- 上次观测用的行情属于哪只 code（迁移 20261271）
+last_quote_source text NULL    -- 那条行情是哪个源给的（eastmoney/tencent/sina…）
+last_quote_prev_close Decimal(10,3) NULL -- 那条行情的昨收（复盘串号时的锚点）
 armed_at          timestamptz NULL
 triggered_at      timestamptz NULL
 firing_since      timestamptz NULL
@@ -1836,6 +1839,12 @@ INDEX (parent_order_id)
 > PR-2 只落表与仓储 CRUD；触发判定、认领、`reserved_qty` 重算、状态流转在 PR-3。
 > 价格列沿用项目 `Decimal(10,3)`，与 `oms_order.price` 一致（设计 §4.1 写的是
 > `NUMERIC(12,2)`，以代码口径为准，偏差记 changelog）。
+>
+> `last_quote_as_of / last_quote_code / last_quote_source / last_quote_prev_close` 四列是
+> 「这条触发单最近一次是按哪条行情判的」：2026-12-04 串号事故里只有 `as_of`，答不出
+> 「9.99 是谁的行情」，当日又没 `quote_tick` 落库，无法复原。写入只走
+> `domain.trigger.record_quote_observation()`（引擎观察点与认领点共用），无行情时保留
+> 上一次身份而不是抹成 NULL。
 
 ### oms_order_reject（拒单回执，append-only，PR-2 建表）
 ```

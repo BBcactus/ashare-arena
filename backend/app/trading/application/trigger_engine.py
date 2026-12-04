@@ -37,10 +37,12 @@ from app.trading.domain.trigger import (
     ActionPrice,
     Decision,
     OrderTrigger,
+    QuoteObservation,
     TriggerContext,
     TriggerStatus,
     action_price,
     evaluate,
+    record_quote_observation,
 )
 
 logger = logging.getLogger(__name__)
@@ -330,7 +332,7 @@ class TriggerEngine:
         *,
         block: str | None,
     ) -> None:
-        """记录本轮观察到的价格/封单量和阻断原因（不改状态）。"""
+        """记录本轮观察到的行情身份/价格/封单量和阻断原因（不改状态）。"""
         if trigger.id is None:
             return
         async with self._repo_scope() as repo:
@@ -338,8 +340,8 @@ class TriggerEngine:
             if fresh is None or fresh.status is not TriggerStatus.ARMED:
                 await repo.commit()
                 return
-            fresh.last_observed_price = quote.price if quote else fresh.last_observed_price
-            fresh.last_quote_as_of = quote.as_of if quote else fresh.last_quote_as_of
+            if quote is not None:
+                record_quote_observation(fresh, QuoteObservation.of(quote))
             fresh.last_block_reason = block
             fresh.last_block_at = now if block else None
             fresh.updated_at = now
@@ -365,8 +367,8 @@ class TriggerEngine:
             fresh.triggered_at = now
             fresh.firing_since = now
             fresh.child_idempotency_key = f"protect:{fresh.id}:{fresh.fire_seq}"
-            fresh.last_observed_price = quote.price
-            fresh.last_quote_as_of = quote.as_of
+            # 认领与观察同一口径：触发单上留的是「这条子单是按哪条行情认领的」。
+            record_quote_observation(fresh, QuoteObservation.of(quote))
             fresh.last_block_reason = None
             fresh.last_block_at = None
             fresh.updated_at = now

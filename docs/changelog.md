@@ -11,6 +11,53 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：串号事故收尾（行情身份可复盘 + 日终腰斩告警 + 飞书 UUID 文本比较）（2026-12-04 报）
+
+- **为什么**：2026-12-04 09:26 那笔错价的「为什么不拦」已由上一片三道闸解决；这一片补的是
+  「**事后答不出来**」和「**数据没进来却没人喊**」：
+  1. 09:24–09:28 没有任何 `quote_tick` 落库，`oms_order_trigger` 只存了 `last_quote_as_of`，
+     事后无法说清「喂给引擎的是谁的行情的哪一条」；
+  2. 12-03 `kline_daily` 全市场缺 0 行（11-30/12-01/12-02 都齐），日终任务疑似失败——
+     表状态只到 `stale`（warn），新鲜度汇总只发 fail，于是「整天没采到」没有任何通知；
+  3. 飞书出站 `POST /api/v1/turns/*/events` 每 4 个请求挂 1 个：`outbound_binding` 用
+     UUID 对象直接比 `channel_binding.target_id`（TEXT）列，asyncpg 报
+     `operator does not exist: text = uuid`。
+- **改了什么**：
+  - **行情身份**（`app/trading/`）：`QuoteView` 增 `source`（适配器两处透传）；`OrderTrigger`
+    增 `last_quote_code / last_quote_source / last_quote_prev_close`（迁移
+    `20261271_oms_trigger_quote_id`）；新增 `domain/trigger.py:QuoteObservation` +
+    `record_quote_observation()` 作为「价格 / 时点 / 身份一次写」的唯一入口，触发引擎的
+    观察点（`_touch_observation`）与认领点（`_claim`）都调它（拿不到行情时保留上一次身份，
+    不抹成 NULL）；`events.py` 新增 `quote_identity()`，`trading.order_triggered` 与
+    **成交**事件（`order_event` 在 `matching._settle` 里透传 `quote`）都带
+    `quote{code, source, as_of, price, prev_close}`，没有实时行情的事件不带该段。
+  - **日终腰斩告警**（`app/system/`）：`domain/data_health.py` 新增
+    `DayDropGap / evaluate_day_drop / should_check_day_drop / day_drop_message /
+    day_drop_anomalies`，`DataHealthReport.day_drops` 进 payload；只在 16:00（`DAY_DROP_AFTER`）
+    后或次日判，阈值 `kline_daily_drop_ratio`（`app/core/config.py`，默认 0.9，`gt=0 < <=1`），
+    前一交易日 0 行时跳过；`CheckDataFreshness` 把 `day_drops` 折成 `kind=day_drop` 的
+    **fail** 告警，于是进既有 `system.data_gap`（`scope=freshness`）→ `notify_operators`
+    站内信，没有新通道。
+  - **UUID / 文本列**（`app/notification/`）：`channel_repository.outbound_binding` 的
+    `target_id` 比较改 `str(target_id)`，与 `notification_binding` 对齐；全仓按 metadata
+    扫「TEXT 且以 `_id` 结尾」的列 + UUID 形参逐个核对，只有 `channel_binding.target_id`
+    一条会把 UUID 对象传进文本列，其余（事件 `subject_id`、审计 `actor_id/subject_id`、
+    会话 `session_id/batch_id`、`event_delivery.consumer_id`、`plan.plan_id` 等）已是 str
+    或显式 `str()`。
+- **验证**：`ruff check app/ tests/` → All checks passed；mypy 对 14 个改动文件 0 error
+  （仓内存量 188 errors 不归本片）；`pytest tests/test_trading_settle_quote.py
+  tests/test_trigger_engine_observation.py tests/test_trading_events.py
+  tests/test_trigger_domain.py tests/test_channel_repository.py tests/test_data_freshness.py
+  tests/test_admin_data_health.py tests/test_migrations.py
+  tests/test_migrations_execution_chain.py` → 全部绿（133+1）；`alembic heads` 单头
+  `20261271_oms_trigger_quote_id`，离线 `--sql` 渲染确认三条 `ALTER TABLE`；真库 DB 用例
+  本地 skip（未应用迁移，按约定不在共享库跑 `upgrade head`）。回归实证：把
+  `outbound_binding` 改回 `== target_id` → 新用例 2 failed，说明旧测试（只断 literal SQL）
+  本来就照不到绑定参数类型。
+- **未做 / 取舍**：600459 那笔坏单的持仓与资金回滚仍等 owner 确认，本片一律不动；
+  `kind=day_drop` 只覆盖 `kline_daily` 一张表（其余表用同一模式可加，阈值按表调）；
+  `QuoteObservation` 只记身份与价格，不落原始报文（原始报文在 `data/raw`，缺的是身份）。
+
 ### ✅ 已落地：行情串号防护（身份断言 + 收盘锚点 + 撮合兜底 + 竞价同批）（2026-12-04 报）
 
 - **为什么**：2026-12-04 09:26，600459 贵研铂业一笔卖出保护单以 **9.99** 成交，但当日

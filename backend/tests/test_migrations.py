@@ -118,7 +118,11 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261270_contest_prompt_presets"], heads
+    assert heads == ["20261271_oms_trigger_quote_id"], heads
+    assert (
+        revisions["20261271_oms_trigger_quote_id"]
+        == "20261270_contest_prompt_presets"
+    )
     assert revisions["20261270_contest_prompt_presets"] == "20261269_channel_binding"
     assert revisions["20261269_channel_binding"] == "20261268_event_delivery"
     assert (
@@ -297,3 +301,12 @@ def test_drift_align_sits_on_sysprompt() -> None:
     """item 230：两列 user_id 升 BigInteger + 两块比例收窄到 Numeric(7,4)，挂在链尾（只改类型）。"""
     revisions, _ = _chain()
     assert revisions["20261236_driftalign01"] == "20261235_sysprompt01"
+
+
+def test_trigger_quote_identity_sits_on_contest_prompt_presets() -> None:
+    """串号事故复盘：oms_order_trigger 补 last_quote_code/source/prev_close 三列。"""
+    revisions, _ = _chain()
+    assert (
+        revisions["20261271_oms_trigger_quote_id"]
+        == "20261270_contest_prompt_presets"
+    )

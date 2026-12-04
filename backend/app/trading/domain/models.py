@@ -439,6 +439,9 @@ class QuoteView:
     # 当日累计成交量（股）：贴板排队用「本轮累计量 − 上轮累计量」推算区间成交。
     # 数据源没给就是 None（不当 0——那会让队列原地不动还看不出原因）。
     volume: int | None = None
+    #: 这条行情是哪个数据源给的（eastmoney/tencent/sina…）。事故复盘要能回答
+    #: 「当时喂给引擎的是谁的哪条数据」——只记 as_of 复不原串号。
+    source: str = ""
 
 
 @dataclass(frozen=True, slots=True)

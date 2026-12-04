@@ -12,9 +12,12 @@ from app.shared.kernel.time import CN_TZ
 from app.system.application.data_freshness import CheckDataFreshness
 from app.system.domain.data_health import (
     DataHealthReport,
+    DayDropGap,
     ScheduleCheck,
     SourceGap,
     TableFreshness,
+    evaluate_day_drop,
+    should_check_day_drop,
     source_gap_anomalies,
 )
 
@@ -367,3 +370,102 @@ async def test_transient_source_gaps_keep_warn_severity(error_type: str):
     assert alert["status"] == error_type
     assert alert["severity"] == "warn"
     assert source_gap_anomalies((gap,))[0].severity == "warn"
+
+
+# -- 第 5 条：当日 kline 入库腰斩 ---------------------------------------------
+
+
+def _day_drop(*, rows: int = 0, previous_rows: int = 5200, threshold: float = 0.9) -> DayDropGap:
+    gap = evaluate_day_drop(
+        "kline_daily",
+        trade_date=_EXPECTED,
+        previous_trade_date=date(2026, 11, 20),
+        rows=rows,
+        previous_rows=previous_rows,
+        threshold=threshold,
+    )
+    assert gap is not None
+    return gap
+
+
+@pytest.mark.asyncio
+async def test_kline_day_drop_is_fail_alert_and_publishes_summary():
+    """12-03 事故口径：当日 0 行 → kind=day_drop 的 fail 告警，并进 16:30 汇总事件。"""
+    report = DataHealthReport(
+        as_of=datetime(2026, 11, 23, 16, 30, tzinfo=CN_TZ),
+        latest_trade_date=_EXPECTED,
+        tables=(_table("kline_daily", status="stale", latest=date(2026, 11, 20), lag_days=1),),
+        orphans={},
+        anomalies=(),
+        day_drops=(_day_drop(),),
+    )
+    store = _DedupeStore()
+
+    result = await CheckDataFreshness(_Health(report), PublishEvent(store)).execute()  # type: ignore[arg-type]
+
+    day_alert = next(alert for alert in result["alerts"] if alert["kind"] == "day_drop")
+    assert day_alert["severity"] == "fail"
+    assert day_alert["table"] == "kline_daily"
+    assert day_alert["latest"] == "2026-11-23"
+    assert day_alert["expected"] == "2026-11-20"
+    assert "只入库 0 行" in day_alert["message"]
+    assert "不足前一交易日 2026-11-20 5200 行的 90%" in day_alert["message"]
+    # fail 排第一，事件按交易日去重，表名带上 kline_daily
+    assert result["alerts"][0]["kind"] == "day_drop"
+    assert store.events[0].payload["tables"] == ["kline_daily"]
+    assert store.events[0].dedupe_key == "freshness:2026-11-23"
+
+
+def test_day_drop_threshold_is_a_ratio_not_a_rounding_rule():
+    """恰好 90% 不算腰斩；跌破才算；前一日无数据时没有可比基线（不误报）。"""
+    assert (
+        evaluate_day_drop(
+            "kline_daily",
+            trade_date=_EXPECTED,
+            previous_trade_date=date(2026, 11, 20),
+            rows=4500,
+            previous_rows=5000,
+            threshold=0.9,
+        )
+        is None
+    )
+    gap = evaluate_day_drop(
+        "kline_daily",
+        trade_date=_EXPECTED,
+        previous_trade_date=date(2026, 11, 20),
+        rows=4499,
+        previous_rows=5000,
+        threshold=0.9,
+    )
+    assert gap is not None
+    assert gap.ratio == pytest.approx(0.8998)
+    assert gap.to_payload()["threshold"] == 0.9
+    assert (
+        evaluate_day_drop(
+            "kline_daily",
+            trade_date=_EXPECTED,
+            previous_trade_date=date(2026, 11, 20),
+            rows=0,
+            previous_rows=0,
+            threshold=0.9,
+        )
+        is None
+    )
+
+
+def test_day_drop_waits_until_after_close_collection():
+    """kline-daily 15:10 才跑：白天不判腰斩，16:00 后或次日才判。"""
+    expected = date(2026, 11, 23)
+    assert not should_check_day_drop(
+        expected=expected, now=datetime(2026, 11, 23, 10, 0, tzinfo=CN_TZ)
+    )
+    assert should_check_day_drop(
+        expected=expected, now=datetime(2026, 11, 23, 16, 0, tzinfo=CN_TZ)
+    )
+    assert should_check_day_drop(
+        expected=expected, now=datetime(2026, 11, 23, 16, 30, tzinfo=CN_TZ)
+    )
+    # 次日仍在缺：必须继续报，不能因为过了零点就放行
+    assert should_check_day_drop(
+        expected=date(2026, 11, 20), now=datetime(2026, 11, 23, 10, 0, tzinfo=CN_TZ)
+    )

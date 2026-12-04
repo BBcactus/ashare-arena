@@ -14,6 +14,7 @@ from app.shared.infra.calendar import TradingCalendar
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.time import now_cn
 from app.system.domain.data_health import (
+    DAY_DROP_RATIO,
     MEDIAN_BASELINE_TABLES,
     ORPHAN_CHECKS,
     ORPHAN_DETAIL_LIMIT,
@@ -21,6 +22,7 @@ from app.system.domain.data_health import (
     SCHEDULE_CHECKS,
     TABLE_SPECS,
     DataHealthReport,
+    DayDropGap,
     OrphanAccountRef,
     ScheduleCheck,
     SectorFlowReconSnapshot,
@@ -31,11 +33,14 @@ from app.system.domain.data_health import (
     TaskRunSnapshot,
     build_anomalies,
     classify_status,
+    day_drop_anomalies,
+    evaluate_day_drop,
     evaluate_schedule,
     median_baseline,
     recent_trading_days,
     schedule_anomalies,
     sector_flow_recon_anomalies,
+    should_check_day_drop,
     source_gap_anomalies,
     trading_lag,
     waits_for_publish,
@@ -105,6 +110,7 @@ class GetDataHealth:
         *,
         schedule_at: Callable[[str, time], time] | None = None,
         schedule_enabled: Callable[[str], bool] | None = None,
+        kline_drop_ratio: float = DAY_DROP_RATIO,
     ) -> None:
         self._store = store
         self._calendar = calendar
@@ -113,6 +119,8 @@ class GetDataHealth:
         # 硬编码 16:25 会在配置变更后误报 missing。调用方注入真实配置源；不注入则用默认表。
         self._schedule_at = schedule_at
         self._schedule_enabled = schedule_enabled
+        # 当日日线入库条数相对前一交易日的告警阈值（默认 0.9，后台可调）。
+        self._kline_drop_ratio = kline_drop_ratio
 
     async def execute(self) -> DataHealthReport:
         as_of = self._clock()
@@ -215,6 +223,9 @@ class GetDataHealth:
         # 或进程不在直到次日才补跑时，当天的缺口次日及以后仍要可见（不可补数据尤其如此）。
         since = self._source_gap_since(expected, trading_calendar)
         gaps = await self._store.open_source_gaps(since=since, until=expected)
+        # 当日日线入库条数 vs 前一交易日：整天缺行（12-03 事故）在表上只是 stale(warn)，
+        # 这里单独判 fail 才能进 16:30 的通知。
+        day_drops = await self._day_drop_gaps(expected, trading_calendar, as_of)
         # 时点任务的问题也进同一条 anomalies 流（看板/告警只认这一处），fail 排前面。
         anomalies = tuple(
             sorted(
@@ -223,6 +234,7 @@ class GetDataHealth:
                     *schedule_anomalies(schedule),
                     *sector_flow_recon_anomalies(recon),
                     *source_gap_anomalies(gaps),
+                    *day_drop_anomalies(day_drops),
                 ),
                 key=lambda item: 0 if item.severity == "fail" else 1,
             )
@@ -235,7 +247,35 @@ class GetDataHealth:
             anomalies=anomalies,
             schedule=schedule,
             source_gaps=tuple(gaps),
+            day_drops=day_drops,
         )
+
+    async def _day_drop_gaps(
+        self,
+        expected: date,
+        trading_calendar: TradingCalendar,
+        as_of: datetime,
+    ) -> tuple[DayDropGap, ...]:
+        """当日日线入库条数相对前一交易日腰斩 → 一条缺口。
+
+        只在收盘采集时点之后（或已经是次日）才判：白天 `kline-daily`（15:10）还没跑，
+        拿 0 行比前一日只会误报。前一交易日也没有数据时没有可比基线，安静跳过。
+        """
+        if not should_check_day_drop(expected=expected, now=as_of):
+            return ()
+        previous = recent_trading_days(trading_calendar.days, expected, 1)
+        if not previous:
+            return ()
+        spec = TableSpec(table="kline_daily", date_column="trade_date")
+        gap = evaluate_day_drop(
+            "kline_daily",
+            trade_date=expected,
+            previous_trade_date=previous[0],
+            rows=await self._store.count_on(spec, expected),
+            previous_rows=await self._store.count_on(spec, previous[0]),
+            threshold=self._kline_drop_ratio,
+        )
+        return () if gap is None else (gap,)
 
     async def _schedule_checks(
         self, as_of: datetime, trading_calendar: TradingCalendar

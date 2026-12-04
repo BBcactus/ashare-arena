@@ -34,6 +34,7 @@ from app.shared.kernel.time import CN_TZ
 from app.system.api import admin_data_health_routes
 from app.system.application.data_health import GetDataHealth
 from app.system.domain.data_health import (
+    DAY_DROP_RATIO,
     SCHEDULE_CHECKS,
     TABLE_SPECS,
     TRADE_DATE_TABLES,
@@ -188,6 +189,7 @@ async def _run(
     *,
     schedule_at=None,
     schedule_enabled=None,
+    kline_drop_ratio=DAY_DROP_RATIO,
 ):
     store = SqlDataHealthRepository(_SyncSession(session))
     use_case = GetDataHealth(
@@ -196,6 +198,7 @@ async def _run(
         clock=lambda: now or NOW,
         schedule_at=schedule_at,
         schedule_enabled=schedule_enabled,
+        kline_drop_ratio=kline_drop_ratio,
     )
     return await use_case.execute()
 
@@ -364,6 +367,65 @@ async def test_dashboard_is_read_only(db):
     }
 
     assert before == after
+
+
+# ---------------------------------------------------------------------------
+# 7b. 当日 kline 入库腰斩（12-03 全市场缺 0 行的事故口径）
+# ---------------------------------------------------------------------------
+
+
+async def test_kline_daily_day_drop_is_reported_when_today_has_no_rows(db):
+    metadata, session = db
+    # 前一日 11-19 齐、当日 11-20 一行没有：新鲜度只落 stale(warn)，day_drops 才是 fail
+    _insert_dates(session, metadata, "kline_daily", "trade_date", [date(2026, 11, 19)] * 100)
+    session.commit()
+
+    report = await _run(session)
+
+    assert len(report.day_drops) == 1
+    gap = report.day_drops[0]
+    assert gap.table == "kline_daily"
+    assert gap.trade_date == EXPECTED_TRADE_DATE
+    assert gap.previous_trade_date == date(2026, 11, 19)
+    assert gap.rows == 0
+    assert gap.previous_rows == 100
+    assert any(
+        "kline_daily 2026-11-20 只入库 0 行，不足前一交易日 2026-11-19 100 行的 90%"
+        in item.message
+        and item.severity == "fail"
+        for item in report.anomalies
+    )
+    assert report.to_payload()["day_drops"][0]["rows"] == 0
+
+
+async def test_kline_daily_day_drop_skips_without_previous_baseline(db):
+    metadata, session = db
+    # 只有当日、前一日没数据：没有可比基线，安静跳过（首次回补期间不误报）
+    _insert_dates(
+        session, metadata, "kline_daily", "trade_date", [EXPECTED_TRADE_DATE] * 3
+    )
+    session.commit()
+
+    report = await _run(session)
+
+    assert report.day_drops == ()
+    assert not any("只入库" in item.message for item in report.anomalies)
+
+
+async def test_kline_daily_day_drop_respects_configured_threshold(db):
+    metadata, session = db
+    # 60/100 = 60%：默认 0.9 会报，配置成 0.5 就不报（阈值可调）
+    _insert_dates(session, metadata, "kline_daily", "trade_date", [date(2026, 11, 19)] * 100)
+    _insert_dates(
+        session, metadata, "kline_daily", "trade_date", [EXPECTED_TRADE_DATE] * 60
+    )
+    session.commit()
+
+    default_report = await _run(session)
+    relaxed_report = await _run(session, kline_drop_ratio=0.5)
+
+    assert len(default_report.day_drops) == 1
+    assert relaxed_report.day_drops == ()
 
 
 # ---------------------------------------------------------------------------

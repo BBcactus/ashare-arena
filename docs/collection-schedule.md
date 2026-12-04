@@ -139,6 +139,12 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 - **为什么需要它**：看板是「人打开才看」的页面。任务每日记 `ok`、库里却没进新数据时，只有主动跑一遍新鲜度检查才会把问题顶到日志和任务页（2026-11-23 板块资金流停在 11-20 就是这样暴露的）。
 - **口径不做白名单**：`pool_flow` / `market_intraday` / `margin_trade_daily` / `securities` 也照查——`securities` 与 `sector_member` 现在是**每周一次（本周未成功时补跑）**，新鲜度按 10 个交易日宽限（`allowed_lag_days=10`：周更成功后本周不再写，本身跨 5 个交易日，另留 5 个交易日给周内重试/调休），一周内停在周一/上周五不误报。
 - 复用而非另造：判定（`trading_lag` / `classify_status`）与文案（`freshness_message`）都在 `system/domain/data_health.py`，守卫只负责「什么时候跑、怎么留痕」。
+- **当日腰斩告警（`kind=day_drop`，2026-12-04 加）**：`kline_daily` 当日入库条数 < 前一交易日的
+  `kline_daily_drop_ratio`（默认 0.9，配置项在 `app/core/config.py`）即判 **fail** 并进
+  `system.data_gap`（`scope=freshness`）→ `notify_operators` 站内信。12-03 全市场缺 0 行那次，
+  表状态只是 `stale`（warn，不通知），所以「整天没采到」在告警面上等于没发生。判定只在
+  16:00（`DAY_DROP_AFTER`，`kline-daily` 15:10 之后）或次日跑，避免盘中拿半天的行数误报；
+  前一交易日 0 行时跳过（没有可比基线）。
 
 ### 铁律：同步用例只连上游，不读本库
 

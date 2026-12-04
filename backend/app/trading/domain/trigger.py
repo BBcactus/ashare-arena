@@ -18,7 +18,7 @@ from typing import Any
 from uuid import UUID
 
 from app.shared.kernel.trading_rules import Side, round_price
-from app.trading.domain.models import BookView
+from app.trading.domain.models import BookView, QuoteView
 from app.trading.domain.price_band import QuoteLike, effective_band
 from app.trading.domain.quote_consistency import auction_quote_book_skew_gap
 
@@ -86,6 +86,11 @@ class OrderTrigger:
     last_observed_price: Decimal | None = None
     last_seal_volume: int | None = None
     last_quote_as_of: datetime | None = None
+    #: 上一轮观测用的那条行情是谁的、谁给的、昨收多少——串号事故后复盘的口径。
+    #: 只有 as_of 时说不出「这是 600601 的行情」，正是 2026-12-04 那次查不下去的原因。
+    last_quote_code: str | None = None
+    last_quote_source: str | None = None
+    last_quote_prev_close: Decimal | None = None
     armed_at: datetime | None = None
     triggered_at: datetime | None = None
     firing_since: datetime | None = None
@@ -98,6 +103,54 @@ class OrderTrigger:
     trace_id: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+
+# --------------------------------------------------------------------------- 行情身份
+#
+# 2026-12-04 09:26 的事故：拿 600601 的行情当 600459 用，按 9.99 成交。事后查
+# `oms_order_trigger` 只有 `last_quote_as_of`——知道「哪一刻的行情」，说不出
+# 「谁的、谁给的行情」，09:24–09:28 又没有 quote_tick 落库，等于无法复原。
+# 观测口径统一由这里写：价格 / 时点 / 身份三样同一次落，避免只落一半。
+
+
+@dataclass(frozen=True, slots=True)
+class QuoteObservation:
+    """一次评估真正用到的那条行情的身份与关键价格。"""
+
+    code: str
+    source: str
+    price: Decimal
+    prev_close: Decimal
+    as_of: datetime
+
+    @classmethod
+    def of(cls, quote: QuoteView) -> QuoteObservation:
+        return cls(
+            code=quote.code,
+            source=quote.source,
+            price=quote.price,
+            prev_close=quote.prev_close,
+            as_of=quote.as_of,
+        )
+
+    def to_payload(self) -> dict[str, str]:
+        """事件里的 `quote` 段：口径固定为 (code, source, as_of) + 价格锚点。"""
+        return {
+            "code": self.code,
+            "source": self.source,
+            "as_of": self.as_of.isoformat(),
+            "price": str(self.price),
+            "prev_close": str(self.prev_close),
+        }
+
+
+def record_quote_observation(trigger: OrderTrigger, quote: QuoteObservation) -> None:
+    """把「本轮用的是哪条行情」写进触发单（观察与认领共用，只此一处赋值）。"""
+    trigger.last_observed_price = quote.price
+    trigger.last_quote_as_of = quote.as_of
+    trigger.last_quote_code = quote.code
+    trigger.last_quote_source = quote.source
+    trigger.last_quote_prev_close = quote.prev_close
 
 
 # --------------------------------------------------------------------------- 条件判定

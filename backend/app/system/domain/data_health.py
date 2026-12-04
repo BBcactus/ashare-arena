@@ -48,6 +48,17 @@ MEDIAN_BASELINE_TABLES = frozenset({"sector_daily"})
 #: 取多少个交易日算中位数（不含被检查的那一天）。
 BASELINE_WINDOW = 5
 
+# ------------------------------------------------------------ 当日 vs 前一交易日腰斩
+# 为什么要单独一条：上面的「完整性」只看最新交易日相对基线，最新交易日**整天缺行**
+# 时表状态是 `stale`（warn），既不发通知也不显眼。2026-12-03 全市场 `kline_daily`
+# 缺 0 行（11-30 / 12-01 / 12-02 都齐）就是这样悄悄发生的：日终采集没入库，第二天
+# 才发现，事故复盘时无法确认当时库里的行情停在哪天。这里按「当日条数 vs 前一交易日」
+# 判 fail，16:30 守卫直接通知 owner/管理员。
+#: 当日条数低于前一交易日的这个比例即判腰斩；后台可调（`Settings.kline_daily_drop_ratio`）。
+DAY_DROP_RATIO = 0.9
+#: 早于这个时点，当天的日线本来就还没采（`kline-daily` 15:10 跑），不判腰斩。
+DAY_DROP_AFTER = time(16, 0)
+
 STATUS_SEVERITY: Mapping[DataHealthStatus, HealthSeverity] = {
     "ok": "ok",
     "stale": "warn",
@@ -841,6 +852,87 @@ def source_gap_anomalies(gaps: Sequence[SourceGap]) -> tuple[Anomaly, ...]:
 
 
 @dataclass(frozen=True, slots=True)
+class DayDropGap:
+    """当日入库条数不足前一交易日阈值（`kline_daily` 整天缺行的事故口径）。"""
+
+    table: str
+    trade_date: date
+    previous_trade_date: date
+    rows: int
+    previous_rows: int
+    ratio: float
+    threshold: float
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "table": self.table,
+            "trade_date": self.trade_date.isoformat(),
+            "previous_trade_date": self.previous_trade_date.isoformat(),
+            "rows": self.rows,
+            "previous_rows": self.previous_rows,
+            "ratio": round(self.ratio, 4),
+            "threshold": self.threshold,
+        }
+
+
+def should_check_day_drop(*, expected: date, now: datetime) -> bool:
+    """现在是否该判「当日 vs 前一日」。
+
+    当天还没到 `DAY_DROP_AFTER` 时当天的日线本来就没入库，拿 0 行去比只会误报；
+    过了时点、或已经是次日（`expected < today`，缺行没人补就持续可见）都该判。
+    """
+    moment = now.astimezone(CN_TZ)
+    return expected < moment.date() or moment.timetz().replace(tzinfo=None) >= DAY_DROP_AFTER
+
+
+def evaluate_day_drop(
+    table: str,
+    *,
+    trade_date: date,
+    previous_trade_date: date,
+    rows: int,
+    previous_rows: int,
+    threshold: float,
+) -> DayDropGap | None:
+    """当日条数跌破前一交易日 `threshold` 即返回缺口；前一日没有可比基线返回 None。"""
+    if previous_rows <= 0:
+        return None
+    ratio = rows / previous_rows
+    if ratio >= threshold:
+        return None
+    return DayDropGap(
+        table=table,
+        trade_date=trade_date,
+        previous_trade_date=previous_trade_date,
+        rows=rows,
+        previous_rows=previous_rows,
+        ratio=ratio,
+        threshold=threshold,
+    )
+
+
+def day_drop_message(gap: DayDropGap) -> str:
+    return (
+        f"{gap.table} {gap.trade_date} 只入库 {gap.rows} 行，"
+        f"不足前一交易日 {gap.previous_trade_date} {gap.previous_rows} 行的 "
+        f"{gap.threshold:.0%}（当日采集疑似失败）"
+    )
+
+
+def day_drop_anomalies(gaps: Sequence[DayDropGap]) -> tuple[Anomaly, ...]:
+    """当日腰斩一律 fail：日线缺整天会让回测/风情/榜单全部读到旧数据。"""
+    return tuple(
+        Anomaly(
+            severity="fail",
+            message=day_drop_message(gap),
+            repair=table_repair_advice(gap.table),
+            table=gap.table,
+        )
+        for gap in gaps
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class DataHealthReport:
     as_of: datetime
     latest_trade_date: date
@@ -849,6 +941,7 @@ class DataHealthReport:
     anomalies: tuple[Anomaly, ...]
     schedule: tuple[ScheduleCheck, ...] = ()
     source_gaps: tuple[SourceGap, ...] = ()
+    day_drops: tuple[DayDropGap, ...] = ()
 
     @property
     def summary(self) -> dict[str, int]:
@@ -868,6 +961,7 @@ class DataHealthReport:
             "anomalies": [anomaly.to_payload() for anomaly in self.anomalies],
             "schedule": [check.to_payload() for check in self.schedule],
             "source_gaps": [gap.to_payload() for gap in self.source_gaps],
+            "day_drops": [gap.to_payload() for gap in self.day_drops],
         }
 
 
@@ -1161,6 +1255,8 @@ def _money(value: Decimal | None) -> str:
 
 __all__ = [
     "BASELINE_WINDOW",
+    "DAY_DROP_AFTER",
+    "DAY_DROP_RATIO",
     "INCOMPLETE_THRESHOLD",
     "INGESTED_AT_TABLES",
     "LHB_PUBLISH_AFTER",
@@ -1187,6 +1283,7 @@ __all__ = [
     "Anomaly",
     "DataHealthReport",
     "DataHealthStatus",
+    "DayDropGap",
     "HealthSeverity",
     "OrphanAccountRef",
     "RepairAdvice",
@@ -1202,12 +1299,16 @@ __all__ = [
     "TaskRunSnapshot",
     "build_anomalies",
     "classify_status",
+    "day_drop_anomalies",
+    "day_drop_message",
+    "evaluate_day_drop",
     "evaluate_schedule",
     "freshness_message",
     "median_baseline",
     "plan_orphan_archive",
     "recent_trading_days",
     "schedule_anomalies",
+    "should_check_day_drop",
     "trading_lag",
     "waits_for_publish",
 ]

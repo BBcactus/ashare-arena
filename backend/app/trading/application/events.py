@@ -18,7 +18,7 @@ from app.shared.events.domain.models import NewEvent
 from app.trading.domain.matching import is_sealed, seal_volume
 from app.trading.domain.models import BookView, Order, OrderStatus, QuoteView, Trade
 from app.trading.domain.rejections import scope_of
-from app.trading.domain.trigger import ActionPrice, OrderTrigger
+from app.trading.domain.trigger import ActionPrice, OrderTrigger, QuoteObservation
 
 #: 订单状态 → 事件类型（`submitted` 不发：那只是排队，没有新事实）
 _STATUS_EVENTS = {
@@ -49,6 +49,38 @@ def rejection_payload(
     return payload
 
 
+def quote_identity(
+    quote: QuoteView | None,
+    *,
+    fallback: OrderTrigger | None = None,
+) -> dict[str, str] | None:
+    """事件里的 `quote` 段：喂给引擎的那条行情的身份（code / source / as_of）。
+
+    口径固定为这三个键 + 价格锚点，触发与成交共用同一份，不各造同义词。
+    有实时行情就用它；崩溃恢复 / 撤单路径没有 quote 时退回触发单上最后一次
+    观测口径（`last_quote_*`），事后复盘仍然答得出「当时是哪条行情」。
+    """
+    if quote is not None:
+        return QuoteObservation.of(quote).to_payload()
+    if fallback is None or fallback.last_quote_as_of is None:
+        return None
+    return {
+        "code": fallback.last_quote_code,
+        "source": fallback.last_quote_source,
+        "as_of": fallback.last_quote_as_of.isoformat(),
+        "price": (
+            str(fallback.last_observed_price)
+            if fallback.last_observed_price is not None
+            else None
+        ),
+        "prev_close": (
+            str(fallback.last_quote_prev_close)
+            if fallback.last_quote_prev_close is not None
+            else None
+        ),
+    }
+
+
 def order_event(
     order: Order,
     *,
@@ -56,6 +88,7 @@ def order_event(
     trade: Trade | None = None,
     reason: str | None = None,
     replaced_by_order_id: int | None = None,
+    quote: QuoteView | None = None,
 ) -> NewEvent | None:
     """把一次订单状态变化翻译成事件；不该发（未成交的排队/待撮合）返回 `None`。
 
@@ -98,6 +131,9 @@ def order_event(
         }
     if reason:
         payload["note"] = reason
+    if quote is not None:
+        # 成交事实必须能追回「按哪条行情成交的」（2026-12-04 串号事故）
+        payload["quote"] = quote_identity(quote)
 
     return NewEvent(
         type=event_type,
@@ -285,6 +321,7 @@ def triggered_event(
         "oco_role": str(trigger.oco_role) if trigger.oco_role else None,
         "trigger_spec": dict(trigger.trigger_spec or {}),
         "trigger_snapshot": _trigger_snapshot(trigger, quote, book),
+        "quote": quote_identity(quote, fallback=trigger),
         "action": _action_payload(trigger, action),
         "qty": trigger.reserved_qty or trigger.qty,
         "child_order_id": child_order_id,

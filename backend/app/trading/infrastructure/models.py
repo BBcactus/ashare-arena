@@ -215,6 +215,10 @@ class OmsOrderTrigger(Base):
     last_observed_price: Mapped[Decimal | None] = mapped_column(PRICE)
     last_seal_volume: Mapped[int | None] = mapped_column(BigInteger)
     last_quote_as_of: Mapped[datetime | None] = mapped_column(TZ)
+    # 事故复盘口径（2026-12-04 串号）：上一轮用的是谁的、谁给的行情 + 昨收锚点
+    last_quote_code: Mapped[str | None] = mapped_column(TEXT)
+    last_quote_source: Mapped[str | None] = mapped_column(TEXT)
+    last_quote_prev_close: Mapped[Decimal | None] = mapped_column(PRICE)
     armed_at: Mapped[datetime | None] = mapped_column(TZ)
     triggered_at: Mapped[datetime | None] = mapped_column(TZ)
     firing_since: Mapped[datetime | None] = mapped_column(TZ)

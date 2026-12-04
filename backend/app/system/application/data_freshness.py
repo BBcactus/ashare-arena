@@ -25,6 +25,7 @@ from app.system.domain.data_health import (
     STATUS_SEVERITY,
     DataHealthReport,
     HealthSeverity,
+    day_drop_message,
     freshness_message,
 )
 
@@ -153,6 +154,21 @@ class CheckDataFreshness:
                         lag_days=table.lag_days,
                         date_column=table.date_column,
                     ),
+                )
+            )
+        # 当日日线整日缺行（12-03 事故）：表上只落 stale(warn) 不进通知，这里按
+        # 「当天 vs 前一交易日」判 fail，16:30 守卫直接通知 owner/管理员。
+        for gap in report.day_drops:
+            alerts.append(
+                FreshnessAlert(
+                    kind="day_drop",
+                    table=gap.table,
+                    status="day_drop",
+                    severity="fail",
+                    latest=gap.trade_date.isoformat(),
+                    expected=gap.previous_trade_date.isoformat(),
+                    lag_days=None,
+                    message=day_drop_message(gap),
                 )
             )
         # 时点任务（108 片的到点检查）：表新鲜度看不出「任务跑了但 0 行」，

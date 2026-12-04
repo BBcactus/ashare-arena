@@ -68,6 +68,7 @@ class FakeMarket:
             as_of=now_cn(),
             ingested_at=now_cn(),
             trade_date=TODAY,
+            source="eastmoney",
         )
 
     async def quotes(self, codes: list[str]) -> dict[str, QuoteView]:
@@ -831,3 +832,50 @@ async def test_liquidation_cancels_active_triggers_before_flat():
             await repo.commit()
         assert again is not None
         assert again.cancelled_triggers == 0
+
+
+# --------------------------------------- 场景 8：行情身份可复盘（2026-12-04 串号）
+
+
+async def test_trigger_and_fill_record_quote_identity():
+    """触发单落库「用的是谁的哪条行情」，成交事件同样带 quote 身份。
+
+    事故里只有 `last_quote_as_of` 且当日无 quote_tick 落库，事后无法复原
+    09:24–09:28 喂给引擎的是什么——这条用例钉住三列 + 事件 quote 段。
+    """
+    async with _ctx() as ctx:
+        ctx.market.set("10.00", bid1="9.99", ask1="10.00")
+        result = await ctx.buy(protect={"stop_loss_price": "9.50"})
+        await _fill_buy(ctx, result=result)
+        await _roll_t1(ctx)
+
+        # 行情仍在 10.00：本轮只观察，不触发——观察点也要记身份
+        await ctx.matcher.run_once()
+        observed = (await ctx.triggers())[0]
+        assert observed.status is TriggerStatus.ARMED
+        assert observed.last_quote_code == CODE
+        assert observed.last_quote_source == "eastmoney"
+        assert observed.last_quote_prev_close == Decimal("10.00")
+        assert observed.last_quote_as_of is not None
+
+        # 跌破止损：认领时同样记下「按哪条行情下的子单」
+        ctx.market.set("9.49", bid1="9.49", ask1="9.50")
+        await ctx.matcher.run_once()
+        fired = (await ctx.triggers())[0]
+        assert fired.status is TriggerStatus.FILLED
+        assert fired.last_quote_code == CODE
+        assert fired.last_quote_source == "eastmoney"
+        assert fired.last_quote_prev_close == Decimal("10.00")
+
+        async with ctx.factory() as session:
+            payload = (
+                await session.execute(
+                    text(
+                        "select payload from event where type = 'trading.order_filled' "
+                        "and payload->>'account_id' = :aid order by id asc limit 1"
+                    ),
+                    {"aid": str(ctx.account_id)},
+                )
+            ).scalar_one()
+        assert payload["quote"]["code"] == CODE
+        assert payload["quote"]["source"] == "eastmoney"

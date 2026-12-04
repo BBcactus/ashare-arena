@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from app.shared.kernel.trading_rules import Side
@@ -16,9 +17,14 @@ from app.trading.domain.price_band import effective_band
 from app.trading.domain.trigger import (
     ActionPrice,
     Decision,
+    OrderTrigger,
+    QuoteObservation,
     TriggerContext,
+    TriggerKind,
+    TriggerStatus,
     action_price,
     evaluate,
+    record_quote_observation,
 )
 
 CN = ZoneInfo("Asia/Shanghai")
@@ -356,3 +362,42 @@ def test_action_price_unknown_action():
     result = action_price({"type": "wat"}, Side.SELL, "600000", quote, book)
     assert result.price is None
     assert result.block_reason == "trigger.invalid_action"
+
+
+def test_record_quote_observation_keeps_identity_with_price():
+    """串号事故复盘口径：价格 / 时点 / code / source / 昨收必须同一次落。
+
+    只落 `last_observed_price` 的先例让 2026-12-04 那次查不出「9.99 是谁的行情」。
+    """
+    trigger = OrderTrigger(
+        account_id=uuid4(),
+        code="600459",
+        side=Side.SELL,
+        kind=TriggerKind.STOP_LOSS,
+        status=TriggerStatus.ARMED,
+        qty=100,
+        trigger_spec={"type": "price", "op": "lte", "value": "10.00"},
+        action_spec={"type": "market"},
+    )
+    quote = _quote("9.99", prev_close="11.10", code="600601")
+
+    record_quote_observation(trigger, QuoteObservation.of(quote))
+
+    assert trigger.last_observed_price == Decimal("9.99")
+    assert trigger.last_quote_as_of == quote.as_of
+    assert trigger.last_quote_code == "600601"  # 事故里真正被撮的是这只
+    assert trigger.last_quote_source == ""
+    assert trigger.last_quote_prev_close == Decimal("11.10")
+
+
+def test_quote_observation_payload_is_code_source_as_of():
+    """事件里的 quote 段口径固定，不各造同义词（docs/event-catalog.md）。"""
+    payload = QuoteObservation.of(_quote("9.99", prev_close="11.10")).to_payload()
+
+    assert payload == {
+        "code": "600000",
+        "source": "",
+        "as_of": _now().isoformat(),
+        "price": "9.99",
+        "prev_close": "11.10",
+    }
