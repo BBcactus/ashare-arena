@@ -95,6 +95,7 @@ from app.marketdata.infrastructure.models import (
     LhbSeat as LhbSeatRow,
 )
 from app.marketdata.infrastructure.provenance import resolve_source
+from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.pagination import page_meta
 from app.shared.kernel.time import now_utc, to_cn
 from app.shared.kernel.trading_rules import normalize_code
@@ -272,20 +273,33 @@ class SqlSyncRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    def _assert_transaction_unchanged(self, transaction: object) -> None:
-        """共享 session 仍必须是 `transaction` 这**一个**事务。
+    def _transaction_token(self) -> tuple[object | None, object | None]:
+        """当前 `(根事务, savepoint)` 身份。
+
+        `get_transaction()` 只反映最外层事务：兄弟协程在 savepoint 内 `rollback()` 时
+        根事务身份不变，只看它会漏报；`get_nested_transaction()` 返回当前 savepoint
+        （没有则 None）。假 session（单测）没有这个方法时按「无 savepoint」处理。
+        """
+        get_nested = getattr(self._session, "get_nested_transaction", None)
+        nested = get_nested() if callable(get_nested) else None
+        return self._session.get_transaction(), nested
+
+    def _assert_transaction_unchanged(self, token: tuple[object | None, object | None]) -> None:
+        """共享 session 仍必须是 `token` 描述的那**一组**事务（根 + savepoint）。
 
         不能用 `in_transaction()` 判断「有没有被回滚」：`execute` 会 autobegin，
         rollback 之后的下一条 SQL 又会开一个新事务，`in_transaction()` 恒为 True。
-        只能比较 `get_transaction()` 的身份——被兄弟协程回滚后身份必变（或变 None），
-        这时后续 chunk 一个都不许再写，让外层收尾整体重来。
+        只能比较事务身份——被兄弟协程回滚后身份必变（或变 None）。
+        嵌套场景同理：savepoint 回滚/新建时根事务不变，必须同时比较
+        `get_nested_transaction()`，否则 `begin_nested()` 下的回滚会漏报。
 
         入口**不要求**已有事务：调用方在新 session 上首写时，由 DELETE 自己 autobegin。
         也**不会拒绝**「进入函数前外层已被回滚」的情况——DELETE 会 autobegin 一个新事务，
         这一步在函数内无法与正常首写区分；安全性依赖写串行（同一个共享 session 不并发
         使用，调用方 `SyncSectorMembers` 串行写库），回滚只会发生在 chunk 之间。
         """
-        if self._session.get_transaction() is not transaction:
+        current = self._transaction_token()
+        if current[0] is not token[0] or current[1] is not token[1]:
             raise RuntimeError(
                 "sector_member: 写入期间外层事务被回滚，本次成分替换放弃"
             )
@@ -496,10 +510,16 @@ class SqlSyncRepository:
         if not bars:
             return 0
         src = resolve_source(source)
-        ordered = sorted(bars, key=lambda bar: bar.trade_date)
+        # 冲突键是 (code=index, trade_date)：index 对本次调用恒定，按日期去重即可。
+        # 丢弃重复日期，保留排序后的第一条（change_pct 的 prev_close 也按去重后序列算）。
+        unique_bars = _dedupe_by(
+            sorted(bars, key=lambda bar: bar.trade_date),
+            lambda bar: bar.trade_date,
+            label=f"index_kline:{index}",
+        )
         rows = []
         prev_close: Decimal | None = None
-        for bar in ordered:
+        for bar in unique_bars:
             change_pct = (
                 ((bar.close - prev_close) / prev_close).quantize(Decimal("0.0001"))
                 if prev_close and prev_close > 0
@@ -637,13 +657,14 @@ class SqlSyncRepository:
         # 入口不要求已有事务（新 session 首写会自动开）；只在 DELETE / 每个 INSERT
         # chunk 之后确认事务身份没变（见 `_assert_transaction_unchanged`）。
         # 入口可能还没有事务（新 session 首写时 DELETE 会 autobegin）；有事务时记下身份，
-        # DELETE 之后必须还是同一个，否则说明 DELETE 期间被兄弟协程回滚了。
-        entry_transaction = self._session.get_transaction()
+        # DELETE 之后必须还是同一个（根事务 + savepoint），否则说明 DELETE 期间被兄弟
+        # 协程回滚了。
+        entry_transaction = self._transaction_token()
         await self._session.execute(
             delete(SectorMember).where(SectorMember.board_code == board_code)
         )
-        transaction = self._session.get_transaction()
-        if entry_transaction is not None:
+        transaction = self._transaction_token()
+        if entry_transaction[0] is not None:
             self._assert_transaction_unchanged(entry_transaction)
         self._assert_transaction_unchanged(transaction)
         for chunk in _chunks(rows):
@@ -669,10 +690,12 @@ class SqlSyncRepository:
         )
         return len(rows)
 
-    def _assert_snapshot_transaction(self, transaction: object | None) -> None:
-        """快照段与成员段共用同一个外层事务；`None` 表示调用方未要求校验。"""
-        if transaction is not None:
-            self._assert_transaction_unchanged(transaction)
+    def _assert_snapshot_transaction(
+        self, token: tuple[object | None, object | None] | None
+    ) -> None:
+        """快照段与成员段共用同一组事务（根 + savepoint）；None 表示调用方未要求校验。"""
+        if token is not None:
+            self._assert_transaction_unchanged(token)
 
     async def snapshot_sector_members(
         self,
@@ -681,14 +704,14 @@ class SqlSyncRepository:
         *,
         as_of: datetime,
         source: str,
-        expect_transaction: object | None = None,
+        expect_transaction: tuple[object | None, object | None] | None = None,
     ) -> None:
         """只归档真实观测日期；不从当前成分制造过去的名单。
 
         `expect_transaction` 由 `replace_sector_members` 传入：快照的三段写（batch
-        upsert / 明细 DELETE / 明细 INSERT）必须仍在同一个外层事务里。否则兄弟协程
-        rollback 后，快照的下一句 SQL 会 autobegin 新事务，跟着外层收尾单独提交，
-        留下「成员没写、快照写了」的中间态。
+        upsert / 明细 DELETE / 明细 INSERT）必须仍在同一组事务（根 + savepoint）里。
+        否则兄弟协程 rollback 后，快照的下一句 SQL 会 autobegin 新事务，跟着外层收尾
+        单独提交，留下「成员没写、快照写了」的中间态。
         """
         snapshot_date = to_cn(as_of).date()
         ingested_at = now_utc()
@@ -1042,13 +1065,33 @@ class SqlSyncRepository:
         source: str | None = None,
     ) -> tuple[int, int]:
         src = resolve_source(source)
-        await self._session.execute(delete(LhbRecord).where(LhbRecord.trade_date == trade_date))
-        await self._session.execute(delete(LhbSeatRow).where(LhbSeatRow.trade_date == trade_date))
+        # 主键是 (trade_date, trade_id)：同一条多行 INSERT 里出现两个相同冲突键会撞
+        # 唯一约束，整批失败。去重键必须与用例层 `dedupe_lhb_details` 一致，带上
+        # `detail.trade_date`——混源/重试带出同一 TRADE_ID 的不同交易日记录时，两条
+        # 都要保留，否则派生统计（吃用例层的去重结果）会比库内行数多计。
+        # 同一只股票不同上榜原因仍是不同 trade_id，不能按 code 去重（金额不可跨记录相加）。
+        details = _dedupe_by(
+            details,
+            lambda detail: (
+                detail.trade_date,
+                detail.trade_id or f"{detail.code}:{detail.reason}",
+            ),
+            label=f"lhb:{trade_date}",
+        )
+        # 先删后插覆盖本批明细实际涉及的交易日；正常调用只有目标日，混合输入时
+        # 每个日期整块替换，避免重跑与库内旧行撞主键。
+        target_dates = {trade_date} | {detail.trade_date for detail in details}
+        await self._session.execute(
+            delete(LhbRecord).where(LhbRecord.trade_date.in_(target_dates))
+        )
+        await self._session.execute(
+            delete(LhbSeatRow).where(LhbSeatRow.trade_date.in_(target_dates))
+        )
         if not details:
             return 0, 0
         records = [
             {
-                "trade_date": trade_date,
+                "trade_date": detail.trade_date,
                 "trade_id": detail.trade_id or f"{detail.code}:{detail.reason}",
                 "code": detail.code,
                 "name": detail.name,
@@ -1075,7 +1118,7 @@ class SqlSyncRepository:
                 for rank, seat in enumerate(side_seats, start=1):
                     seats.append(
                         {
-                            "trade_date": trade_date,
+                            "trade_date": detail.trade_date,
                             "trade_id": detail.trade_id or f"{detail.code}:{detail.reason}",
                             "code": detail.code,
                             "side": side,
@@ -1094,8 +1137,21 @@ class SqlSyncRepository:
                     )
         await self._session.execute(insert(LhbRecord).values(records))
         if seats:
-            await self._session.execute(insert(LhbSeatRow).values(seats))
-        return len(records), len(seats)
+            # 座位主键 (trade_date, trade_id, side, rank)；上游同一席位重复返回时
+            # （或 detail 重复的兜底）同样不能出现在同一条多行 INSERT 里。
+            unique_seats = _dedupe_by(
+                seats,
+                lambda seat: (
+                    seat["trade_date"],
+                    seat["trade_id"],
+                    seat["side"],
+                    seat["rank"],
+                ),
+                label=f"lhb_seat:{trade_date}",
+            )
+            await self._session.execute(insert(LhbSeatRow).values(unique_seats))
+            return len(records), len(unique_seats)
+        return len(records), 0
 
     async def upsert_zt_reasons(
         self, rows, *, ingested_at: datetime, source: str | None = None
@@ -1105,6 +1161,12 @@ class SqlSyncRepository:
             return 0
         src = resolve_source(source)
         table = ZtReason
+        # 冲突键 (trade_date, code)；上游重复返回同一只票时先归一，保留第一条。
+        unique_rows = _dedupe_by(
+            rows,
+            lambda row: (row.trade_date, row.code),
+            label="zt_reason",
+        )
         values = [
             {
                 "trade_date": row.trade_date,
@@ -1119,7 +1181,7 @@ class SqlSyncRepository:
                 "ingested_at": ingested_at,
                 "updated_at": ingested_at,
             }
-            for row in rows
+            for row in unique_rows
         ]
         for chunk in _chunks(values):
             stmt = insert(table).values(chunk)
@@ -1238,6 +1300,13 @@ class SqlSyncRepository:
             bars = [bar for bar in bars if not is_volume_unit_suspect(bar.volume, bar.close, bar.amount)]
         if not bars:
             return 0
+        # 冲突键 (code, trade_date)：混源/重试可能把同一天同一只票送两次，先归一，
+        # 避免同一条 ON CONFLICT DO UPDATE 里重复键触发 CardinalityViolationError。
+        bars = _dedupe_by(
+            bars,
+            lambda bar: (normalize_code(bar.code), bar.trade_date),
+            label="kline_daily",
+        )
         src = resolve_source(source)
         rows = [
             {
@@ -1446,6 +1515,13 @@ class SqlSyncRepository:
         )
         if not bars:
             return 0
+        # 主键 (code, bar_time, klt)：code/trade_date 本轮恒定，按 (bar_time, klt) 去重；
+        # 同一多行 INSERT 里重复主键会让整批撞唯一约束。
+        unique_bars = _dedupe_by(
+            bars,
+            lambda bar: (bar.bar_time, bar.klt),
+            label=f"kline_minute:{code}:{trade_date}",
+        )
         rows = [
             {
                 "code": code,
@@ -1461,7 +1537,7 @@ class SqlSyncRepository:
                 "source": src or bar.source,
                 "ingested_at": ingested_at,
             }
-            for bar in bars
+            for bar in unique_bars
         ]
         for chunk in _chunks(rows):
             await self._session.execute(insert(KlineMinute).values(chunk))
@@ -1500,6 +1576,11 @@ class SqlSyncRepository:
             return 0
         src = resolve_source(source)
         table = StockFlow
+        unique_rows = _dedupe_by(
+            rows,
+            lambda row: (normalize_code(row.code), trade_date),
+            label="stock_flow",
+        )
         values = [
             {
                 "code": normalize_code(row.code),
@@ -1515,7 +1596,7 @@ class SqlSyncRepository:
                 "source": src,
                 "ingested_at": ingested_at,
             }
-            for row in rows
+            for row in unique_rows
         ]
         for chunk in _chunks(values):
             stmt = insert(table).values(chunk)
@@ -1537,6 +1618,12 @@ class SqlSyncRepository:
         await self._session.execute(delete(PoolFlow).where(PoolFlow.trade_date == trade_date))
         if not rows:
             return 0
+        # 主键 (trade_date, kind, board_code)：trade_date 本轮恒定，按 (kind, board_code) 去重。
+        unique_rows = _dedupe_by(
+            rows,
+            lambda row: (row.kind, row.board_code),
+            label=f"pool_flow:{trade_date}",
+        )
         values = [
             {
                 "trade_date": trade_date,
@@ -1548,7 +1635,7 @@ class SqlSyncRepository:
                 "source": src,
                 "ingested_at": ingested_at,
             }
-            for row in rows
+            for row in unique_rows
         ]
         for chunk in _chunks(values):
             await self._session.execute(insert(PoolFlow).values(chunk))
@@ -1593,6 +1680,34 @@ class SqlSyncRepository:
         await self._session.execute(stmt)
         return 1
 
+    async def has_trade_data(self, data_point: str, trade_date: date) -> bool:
+        """该数据点在 `trade_date` 是否已有可用的落库行。
+
+        给 `sync_runner._record_gaps` 用：某日期被单位守卫拒收、但库里本来就有有效
+        行时，不应再新记一条永远消解不了的未解决缺口。**只有登记在这里的数据点**
+        才做检查；未登记的按「没有数据」保守处理（宁可多记缺口，不静默吞掉）。
+        目前只有 `margin` 会产出 `rejected_dates`，所以只登记它。
+        """
+        if data_point == "margin":
+            row = (
+                await self._session.execute(
+                    select(
+                        MarginTradeDaily.margin_balance,
+                        MarginTradeDaily.margin_finance,
+                        MarginTradeDaily.margin_securities,
+                    ).where(MarginTradeDaily.trade_date == trade_date)
+                )
+            ).first()
+            if row is None:
+                return False
+            amounts = tuple(row)
+            # 与写入口单位守卫同口径：全 NULL 占位行、0 值行、亿元量级脏行都不算
+            # 「有效行」——否则这些行会永久压掉本应可见的缺口。
+            return any(value is not None for value in amounts) and margin_amounts_look_yuan(
+                *amounts
+            )
+        return False
+
     # -------------------------------------------------------------- 题材
     async def upsert_stock_themes(
         self, trade_date, rows, *, ingested_at: datetime, source: str | None = None
@@ -1601,6 +1716,11 @@ class SqlSyncRepository:
             return 0
         src = resolve_source(source)
         table = StockTheme
+        unique_rows = _dedupe_by(
+            rows,
+            lambda row: (normalize_code(row.code), trade_date),
+            label="stock_theme",
+        )
         values = [
             {
                 "code": normalize_code(row.code),
@@ -1612,7 +1732,7 @@ class SqlSyncRepository:
                 "source": src,
                 "ingested_at": ingested_at,
             }
-            for row in rows
+            for row in unique_rows
         ]
         for chunk in _chunks(values):
             stmt = insert(table).values(chunk)
@@ -1673,6 +1793,12 @@ class SqlSyncRepository:
         await self._session.execute(delete(ThemeDaily).where(ThemeDaily.trade_date == trade_date))
         if not rows:
             return 0
+        # 主键 (trade_date, theme)：trade_date 本轮恒定，按 theme 去重（保留第一条）。
+        unique_rows = _dedupe_by(
+            rows,
+            lambda row: row.theme,
+            label=f"theme_daily:{trade_date}",
+        )
         values = [
             {
                 "trade_date": trade_date,
@@ -1683,7 +1809,7 @@ class SqlSyncRepository:
                 "codes": list(row.codes),
                 "ingested_at": ingested_at,
             }
-            for row in rows
+            for row in unique_rows
         ]
         for chunk in _chunks(values):
             await self._session.execute(insert(ThemeDaily).values(chunk))
@@ -1707,6 +1833,12 @@ class SqlSyncRepository:
         抛 `UniqueViolationError` 整轮失败（2026-11-23 15:05:54 现场）。
         upsert 先行、再按本轮代码集精确删除，重复跑同一槽结果一致，并发也不丢数据。
         """
+        # 主键 (trade_date, slot, code) 中前两段恒定，按归一后的 code 去重。
+        rows = _dedupe_by(
+            rows,
+            lambda row: normalize_code(row.code),
+            label=f"seal_snapshot:{trade_date}:{slot}",
+        )
         values = [
             {
                 "trade_date": trade_date,
@@ -1788,6 +1920,8 @@ class SqlSyncRepository:
         if not rows:
             return 0
         table = IndexMeta
+        # 冲突键 (code)：指数目录/上游重复返回同一 code 时先归一，保留第一条。
+        unique_rows = _dedupe_by(rows, lambda row: row.code, label="index_meta")
         values = [
             {
                 "code": row.code,
@@ -1796,7 +1930,7 @@ class SqlSyncRepository:
                 "kind": row.kind,
                 "ingested_at": ingested_at,
             }
-            for row in rows
+            for row in unique_rows
         ]
         stmt = insert(table).values(values)
         stmt = stmt.on_conflict_do_update(
@@ -1813,6 +1947,12 @@ class SqlSyncRepository:
             return 0
         src = resolve_source(source)
         table = OverseasKline
+        # 冲突键 (secid, us_date)：secid 恒定，按美股交易日去重（保留第一条）。
+        unique_bars = _dedupe_by(
+            bars,
+            lambda bar: bar.trade_date,
+            label=f"overseas_kline:{secid}",
+        )
         values = [
             {
                 "secid": secid,
@@ -1827,7 +1967,7 @@ class SqlSyncRepository:
                 "source": src,
                 "ingested_at": ingested_at,
             }
-            for bar in bars
+            for bar in unique_bars
         ]
         for chunk in _chunks(values):
             stmt = insert(table).values(chunk)
@@ -1858,6 +1998,18 @@ class SqlSyncRepository:
         await self._session.execute(delete(LhbOrg).where(LhbOrg.trade_date == trade_date))
         await self._session.execute(
             delete(LhbMarketStat).where(LhbMarketStat.trade_date == trade_date)
+        )
+        # 先删后插同样不能带重复主键：stock 按 (trade_date, code)，org 按
+        # (trade_date, code, explanation)，trade_date 本轮恒定。
+        stock_stats = _dedupe_by(
+            stock_stats,
+            lambda row: normalize_code(row.code),
+            label=f"lhb_stock_stat:{trade_date}",
+        )
+        orgs = _dedupe_by(
+            orgs,
+            lambda row: (normalize_code(row.code), row.explanation),
+            label=f"lhb_org:{trade_date}",
         )
         stock_rows = [
             {
@@ -1921,6 +2073,11 @@ class SqlSyncRepository:
         if not rows:
             return 0
         table = LhbSeatStats
+        unique_rows = _dedupe_by(
+            rows,
+            lambda row: (row.seat_code, row.as_of_date),
+            label="lhb_seat_stats",
+        )
         values = [
             {
                 "seat_code": row.seat_code,
@@ -1941,7 +2098,7 @@ class SqlSyncRepository:
                 "tags": list(row.tags),
                 "ingested_at": ingested_at,
             }
-            for row in rows
+            for row in unique_rows
         ]
         for chunk in _chunks(values):
             stmt = insert(table).values(chunk)
@@ -3521,9 +3678,34 @@ class SqlSyncRepository:
         if not rows:
             return 0
         src = resolve_source(source)
+        # 冲突键 (code, trade_date)：trade_date 恒定，按归一后的 code 去重。
+        # 逐行归一/校验：单个非法 code 只跳过该行并 warning，不能让整批竞价落库失败
+        # （P4 的 `normalize_code(row.code)` 会因单个脏 code 抛 InvalidArgument 整批失败；
+        #   基线 `d1cddcee` 则不归一、脏 code 原样写库）。
+        normalized: list[tuple[str, AuctionTick]] = []
+        invalid = 0
+        for row in rows:
+            try:
+                normalized.append((normalize_code(row.code), row))
+            except InvalidArgument:
+                invalid += 1
+        if invalid:
+            logger.warning(
+                "auction:%s：跳过 %d 行非法证券代码（其余 %d 行照常写入）",
+                trade_date,
+                invalid,
+                len(normalized),
+            )
+        if not normalized:
+            return 0
+        unique_rows = _dedupe_by(
+            normalized,
+            lambda item: item[0],
+            label=f"auction:{trade_date}",
+        )
         values = [
             {
-                "code": row.code,
+                "code": code,
                 "trade_date": trade_date,
                 "auction_price": row.auction_price,
                 "prev_close": row.prev_close,
@@ -3537,7 +3719,7 @@ class SqlSyncRepository:
                 "source": src,
                 "ingested_at": ingested_at,
             }
-            for row in rows
+            for code, row in unique_rows
         ]
         total = 0
         for chunk in _chunks(values):

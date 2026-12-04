@@ -48,10 +48,11 @@ DEFAULT_INDEXES = index_catalog.default_index_keys()
 ERROR_TEXT_LIMIT = 500
 
 #: 任务自己声明「本轮没干完、下一 tick 接着来」的跳过原因。
-#: 只有**瞬时**原因才续跑：上游还没出数（`empty`）、请求失败（`fetch_failed`）。
+#: 只有**瞬时**原因才续跑：上游还没出数（`empty`）、请求失败（`fetch_failed`）、
+#: 本轮抓到的全是脏行（`invalid_rows`，竞价窗口内下一轮可能就正常了）。
 #: 窗口外（`outside_auction_window`）与节假日（`non_trading_day`）是确定性的，
 #: 重试只会空转，不算没干完。
-RETRYABLE_SKIPS = frozenset({"empty", "fetch_failed"})
+RETRYABLE_SKIPS = frozenset({"empty", "fetch_failed", "invalid_rows"})
 
 #: 孤儿 running 行的兜底扫描间隔。启动时已经不看年龄全收一遍，这里的周期扫描只对付
 #: 「进程没死、任务却被静默取消（没走收尾）」的行——那种行只有年龄阈值能判出来。
@@ -452,6 +453,8 @@ class DataScheduler:
                     "name": job.name,
                     "at": self._effective_at(job).strftime("%H:%M"),
                     "weekly": job.weekly,
+                    # 展示层据此决定 next_run 是否套 A 股交易日历（外盘 = False）。
+                    "trading_day_only": job.trading_day_only,
                     "week_done": (
                         job.weekly and self._week_done.get(job.name) == week
                     ),

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 
@@ -64,15 +65,19 @@ class _Repo:
         self.landed = landed
         self.replaced: list[date] = []
         self.commits = 0
+        self.details: list[LhbDetail] = []
+        self.derived: dict = {}
 
     async def lhb_landed(self, trade_date: date) -> bool:
         return self.landed
 
     async def replace_lhb(self, trade_date, details, *, ingested_at):
         self.replaced.append(trade_date)
+        self.details = list(details)
         return len(details), sum(len(d.seats_buy) + len(d.seats_sell) for d in details)
 
     async def replace_lhb_derived(self, trade_date, **kwargs):
+        self.derived = kwargs
         return 1, 1
 
     async def commit(self) -> None:
@@ -113,3 +118,42 @@ async def test_manual_rerun_still_replaces_even_when_landed():
     assert repo.replaced == [DAY]
     assert repo.commits == 1
     assert result.fact is not None and result.fact["records"] == 1
+
+
+async def test_duplicate_trade_id_is_deduped_before_write_and_derivation():
+    """重复 TRADE_ID 必须在用例入口去重，落库与派生统计吃同一份列表。
+
+    仓储层的兜底去重只保证 `lhb_record` 不撞主键；派生统计若吃原始列表，
+    `lhb_market_stat.record_count` / `net_amt` 与 `lhb_org` 金额会按重复条数翻倍。
+    """
+    original = _detail()
+    duplicate = replace(
+        _detail(),
+        net_buy=Decimal(12000000),
+        buy_inst=Decimal(12000000),
+        seats_buy=(
+            LhbSeat(
+                name="机构专用",
+                side="buy",
+                buy=Decimal(12000000),
+                sell=Decimal(0),
+                net=Decimal(12000000),
+                seat_type="inst",
+                seat_code="I1",
+            ),
+        ),
+    )
+    port, repo = _Port([original, duplicate]), _Repo(landed=False)
+
+    result = await SyncLhb(port, repo).execute(trade_date=DAY)
+
+    assert result.fact is not None and result.fact["records"] == 1
+    assert repo.details == [original]  # 用例层保留第一条；仓储兜底去重仍在，只是这份输入不再需要它
+
+    market = repo.derived["market_stat"]
+    assert market is not None
+    assert market.record_count == 1
+    assert market.net_amt == Decimal(6000000)  # 不能是 6m + 12m
+
+    assert len(repo.derived["orgs"]) == 1
+    assert repo.derived["orgs"][0].buy_amt == Decimal(6000000)

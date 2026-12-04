@@ -6,6 +6,9 @@
 - **幂等**：按 `(code, trade_date)` 落库；同一窗口重复跑只在价格/量额变化时更新。
 - **缺数据写 gap 不崩**：单页失败在适配器里跳过，整轮失败记 gap 等下一轮；
   节假日 / 窗口外直接 skipped，不伪造数据。
+- **脏行不静默**：全批价格 ≤0 / 代码非法时返回 `skipped="invalid_rows"` 并带
+  `auction:invalid_rows:<n>`（属可重试态，窗口内下一轮再试）；部分非法时合法行照常
+  落库，gap 仍记被跳过的条数。
 - **窗口关后失败必须可见**：窗口内每 20s 重试，单次失败只让调度器续跑，不刷事件；
   到了 09:31 仍没有当天数据，才置 `failure`（调度器把 task_run 标 error）并落
   `market_data_gap`（`data_point="auction"`，触发 `system.data_gap`）。
@@ -21,6 +24,7 @@ from typing import TYPE_CHECKING
 
 from app.marketdata.domain.source_health import current_source
 from app.marketdata.domain.volume_unit import is_volume_unit_suspect, volume_unit_gap
+from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.time import now_cn, to_beijing_iso, to_cn, trade_date_of
 from app.shared.kernel.trading_rules import ListingPosition, limit_prices, normalize_code
 
@@ -138,10 +142,23 @@ class CollectAuction:
         valid: list[AuctionTick] = []
         seen: set[str] = set()
         suspect = 0
+        invalid_rows = 0
         for row in rows:
-            if row.code in seen or row.auction_price <= 0:
+            try:
+                normalize_code(row.code)
+            except InvalidArgument:
+                # 防御性，正常路径不可达：东财 `parse_auction_row` 只放 6 位数字、新浪
+                # `_LINE_RE` 只匹配 `sh|sz|bj` + 6 位，两个适配器当前都已过滤脏 code。
+                # 保留是为了适配器将来变更时别把脏 code 送到写的环节。
+                invalid_rows += 1
+                continue
+            if row.code in seen:
                 continue
             seen.add(row.code)
+            if row.auction_price <= 0:
+                # 价格缺失/为 0 的行不能当 0 写进库；记数后跳过，最后按 gap 报出来。
+                invalid_rows += 1
+                continue
             if is_volume_unit_suspect(
                 row.auction_volume, row.auction_price, row.auction_amount
             ):
@@ -154,10 +171,20 @@ class CollectAuction:
             gaps.append(
                 volume_unit_gap(suspect, "auction_daily", len(rows), action="量已置空")
             )
-        if not valid:
-            return self._skipped("empty", as_of, trade_date, gaps)
 
-        valid = await self._apply_listing_limits(valid, trade_date)
+        valid, invalid_codes = await self._apply_listing_limits(valid, trade_date)
+        invalid_rows += invalid_codes
+        if invalid_rows:
+            # 全批脏行/非法 code 不能静默写成 written=0：调度器与 task_run 都要能看出原因。
+            gaps.append(f"auction:invalid_rows:{invalid_rows}")
+            logger.warning(
+                "集合竞价：%d 行价格<=0 或代码非法，已跳过（其余 %d 行照常写入）",
+                invalid_rows,
+                len(valid),
+            )
+        if not valid:
+            reason = "invalid_rows" if invalid_rows else "empty"
+            return self._skipped(reason, as_of, trade_date, gaps)
 
         written = await self._repository.upsert_auction(
             valid,
@@ -178,28 +205,38 @@ class CollectAuction:
 
     async def _apply_listing_limits(
         self, rows: list[AuctionTick], trade_date: date
-    ) -> list[AuctionTick]:
+    ) -> tuple[list[AuctionTick], int]:
         """按上市位置重算涨跌停价：上市初期无涨跌幅的标的一律 `limit_up=None`。
 
         解析器（`parse_auction_row`）拿不到上市日，只能按板块比例算；这里用上市日
         覆盖。解析器算的普通股票结果与这里完全一致，所以老股一行都不会变。
+
+        非法证券代码逐行跳过并 warning（上游偶发脏行时不能让整批竞价落库失败；
+        防御性：入口已先逐行 `normalize_code` 校验，正常路径不可达）；
+        返回 `(保留行, 跳过行数)`，跳过数由调用方计入 gap。
         """
         if self._listing is None:
-            return rows
+            return rows, 0
         positions = await self._listing.positions([row.code for row in rows], trade_date)
         out: list[AuctionTick] = []
+        skipped = 0
         for row in rows:
-            position = positions.get(normalize_code(row.code), ListingPosition())
-            if row.prev_close is None or row.prev_close <= 0:
-                out.append(row)
+            try:
+                position = positions.get(normalize_code(row.code), ListingPosition())
+                if row.prev_close is None or row.prev_close <= 0:
+                    out.append(row)
+                    continue
+                limits = limit_prices(
+                    row.prev_close,
+                    row.code,
+                    row.name,
+                    listing_trade_index=position.trade_index,
+                    listed_date=position.listed_date,
+                )
+            except InvalidArgument:
+                skipped += 1
+                logger.warning("集合竞价：跳过非法证券代码 %r", row.code)
                 continue
-            limits = limit_prices(
-                row.prev_close,
-                row.code,
-                row.name,
-                listing_trade_index=position.trade_index,
-                listed_date=position.listed_date,
-            )
             out.append(
                 replace(
                     row,
@@ -209,7 +246,7 @@ class CollectAuction:
                     ),
                 )
             )
-        return out
+        return out, skipped
 
     async def _is_trading_day(self, as_of: datetime, gaps: list[str]) -> bool:
         if self._calendar is None:

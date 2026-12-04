@@ -258,3 +258,71 @@ async def test_chunk_boundary_rollback_is_detected_on_real_session(monkeypatch):
         assert await _members() == {"600000"}
     finally:
         await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_savepoint_rollback_between_chunks_is_detected_on_real_session(monkeypatch):
+    """真 `AsyncSession`：savepoint 回滚时根事务身份不变，守卫也要能识别。
+
+    兄弟协程在 `begin_nested()` 的 savepoint 里回滚时，`get_transaction()` 仍返回
+    同一个根事务；只看根身份会漏报，后续 chunk 会继续写进一个新事务。这里在第 1 个
+    chunk 后真的回滚 savepoint，断言守卫按 `get_nested_transaction()` 身份止损。
+    """
+    try:
+        async with session_scope() as session:
+            await session.execute(text("select 1"))
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"需要真库（backend/.env 的 DATABASE_URL）：{exc}")
+
+    await _cleanup()
+    try:
+        async with session_scope() as session:
+            session.add(
+                SectorMember(
+                    board_code=BOARD,
+                    code="600000",
+                    board_name="测试板块",
+                    source="test",
+                    ingested_at=NOW,
+                )
+            )
+            await session.commit()
+
+        monkeypatch.setattr(
+            sync_repository,
+            "_chunks",
+            lambda rows, size=1: (rows[i : i + 1] for i in range(0, len(rows), 1)),
+        )
+
+        async with session_scope() as session:
+            repo = SqlSyncRepository(session)
+            await session.execute(text("select 1"))
+            nested = await session.begin_nested()
+            real_execute = session.execute
+            member_inserts = 0
+
+            async def execute(stmt, *args, **kwargs):
+                nonlocal member_inserts
+                result = await real_execute(stmt, *args, **kwargs)
+                if not stmt.is_delete and getattr(stmt.table, "name", "") == "sector_member":
+                    member_inserts += 1
+                    if member_inserts == 1:
+                        # 只回滚 savepoint：根事务身份不变，旧守卫会漏报。
+                        await nested.rollback()
+                return result
+
+            monkeypatch.setattr(session, "execute", execute)
+
+            with pytest.raises(RuntimeError, match="外层事务被回滚"):
+                await repo.replace_sector_members(
+                    BOARD, "测试板块", ["000002", "000003"], ingested_at=NOW
+                )
+            # 根事务确实没被换掉：这正是旧守卫漏报的前提。
+            assert session.get_transaction() is not None
+            assert session.get_nested_transaction() is None
+            await session.rollback()
+
+        assert member_inserts == 1
+        assert await _members() == {"600000"}
+    finally:
+        await _cleanup()

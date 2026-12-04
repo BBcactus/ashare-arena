@@ -469,6 +469,10 @@ class TemplateAdapter:
         """该交易日是否已有龙虎榜（采集窗口 17:00–20:00 轮询据此停手）。"""
         raise _todo("lhb_landed")
 
+    async def has_trade_data(self, data_point: str, trade_date: date) -> bool:
+        """该数据点在 `trade_date` 是否已有有效落库行（缺口收口用）。"""
+        raise _todo("has_trade_data")
+
     async def replace_lhb(
         self, trade_date: date, details: Sequence, *, ingested_at: datetime
     ) -> tuple[int, int]:

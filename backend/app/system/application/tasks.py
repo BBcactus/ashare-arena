@@ -201,6 +201,7 @@ class ListTasks:
             at = _parse_time(job.get("at"))
             weekly = bool(job.get("weekly"))
             week_done = bool(job.get("week_done"))
+            trading_day_only = bool(job.get("trading_day_only", True))
             # 启动恢复完成前调度器报 false：此时尝试账本还不可信，next_run 不能按
             # 「今天一次没试过」算出一个错误时点（页面显示「—」）。
             weekly_ready = job.get("weekly_history_ready")
@@ -221,6 +222,7 @@ class ListTasks:
                     weekly=weekly,
                     week_done=week_done,
                     weekly_attempts=attempts,
+                    trading_day_only=trading_day_only,
                 )
             )
             items.append(
@@ -232,6 +234,7 @@ class ListTasks:
                     running=name in running,
                     next_run=next_run,
                     weekly_history_ready=(weekly_ready if weekly else None),
+                    trading_day_only=trading_day_only,
                     last=last,
                 ).to_payload()
             )

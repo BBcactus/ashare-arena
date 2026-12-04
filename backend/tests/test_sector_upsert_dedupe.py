@@ -395,6 +395,97 @@ def test_replace_sector_members_raises_when_transaction_lost_mid_inserts(monkeyp
     assert [row["code"] for row in session.rows_for("sector_member")] == ["600000"]
 
 
+# ---------------------------------------------------------------- 事务守卫的 savepoint 层
+
+class _NestedSession(_RecordingSession):
+    """带 savepoint 身份的假 session：复刻 `get_nested_transaction()`。
+
+    `on_delete` / `on_insert(session, n)` 用来模拟兄弟协程在 DELETE 后或第 n 个成员
+    chunk 后回滚/新建 savepoint——根事务身份不变，只有 nested 身份变化。
+    """
+
+    def __init__(self, *, nested=None, on_delete=None, on_insert=None) -> None:
+        super().__init__()
+        self._nested = nested
+        self._on_delete = on_delete
+        self._on_insert = on_insert
+        self._inserts_seen = 0
+
+    def get_nested_transaction(self):
+        return self._nested
+
+    async def execute(self, stmt):
+        result = await super().execute(stmt)
+        if stmt.is_delete:
+            if self._on_delete is not None:
+                self._on_delete(self)
+        elif not stmt.table.name.endswith("_snapshot"):
+            self._inserts_seen += 1
+            if self._on_insert is not None:
+                self._on_insert(self, self._inserts_seen)
+        return result
+
+
+def test_savepoint_rollback_after_delete_is_detected() -> None:
+    """savepoint 被回滚但根事务不变：只比较 get_transaction() 会漏报。"""
+    session = _NestedSession(
+        nested=object(),
+        on_delete=lambda s: setattr(s, "_nested", None),
+    )
+    session._transaction = object()  # 调用方已在外层事务里（savepoint 的根）
+    repo = SqlSyncRepository(session)  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError, match="外层事务被回滚"):
+        asyncio.run(
+            repo.replace_sector_members("BK1", "银行", ["600000"], ingested_at=NOW)
+        )
+
+    assert session.rows_for("sector_member") == []
+
+
+def test_savepoint_rollback_between_chunks_is_detected(monkeypatch) -> None:
+    """chunk 之间 savepoint 被回滚：根事务身份不变，守卫必须看 nested 身份。"""
+    _chunks_of_one(monkeypatch)
+    session = _NestedSession(
+        nested=object(),
+        on_insert=lambda s, n: setattr(s, "_nested", None) if n == 1 else None,
+    )
+    session._transaction = object()
+    repo = SqlSyncRepository(session)  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError, match="外层事务被回滚"):
+        asyncio.run(
+            repo.replace_sector_members(
+                "BK1", "银行", ["600000", "000001"], ingested_at=NOW
+            )
+        )
+
+    assert [row["code"] for row in session.rows_for("sector_member")] == ["600000"]
+    snapshot_tables = {
+        name for name, _ in session.inserts if name.startswith("sector_member_snapshot")
+    }
+    assert snapshot_tables == set()
+
+
+def test_savepoint_opened_between_chunks_is_detected(monkeypatch) -> None:
+    """兄弟协程在 chunk 之间新开 savepoint：后续写会落进别人的 savepoint，必须止损。"""
+    _chunks_of_one(monkeypatch)
+    session = _NestedSession(
+        on_insert=lambda s, n: setattr(s, "_nested", object()) if n == 1 else None,
+    )
+    session._transaction = object()
+    repo = SqlSyncRepository(session)  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError, match="外层事务被回滚"):
+        asyncio.run(
+            repo.replace_sector_members(
+                "BK1", "银行", ["600000", "000001"], ingested_at=NOW
+            )
+        )
+
+    assert [row["code"] for row in session.rows_for("sector_member")] == ["600000"]
+
+
 def test_replace_sector_members_empty_codes_does_not_delete() -> None:
     """空成分早退：不能先删光旧成员再写 0 行（P3）。"""
     session = _RecordingSession()

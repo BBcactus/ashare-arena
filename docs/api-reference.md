@@ -494,6 +494,12 @@ ISO 时间列表）、`retry_wait_seconds`（本周未成功时的退避冷却�
 （`ListTasks`）据此把该任务的 `next_run` 置 `null`（页面显示「—」），不要拿空账本当
 「今天还没试过」算出一个假时点；恢复完成后三个字段回到真实值。
 
+每个任务项（`daily` / `interval` / `matcher`）都带 `trading_day_only`（`bool`，默认
+`true`）：`false` 表示不跟 A 股交易日历（目前只有外盘 `overseas`），A 股休市日照常
+运行。该标志只影响 `daily` 的 `next_run` 计算——`false` 时显示当天/下一自然日的 `at`，
+不再套「下一个 A 股交易日」；`interval` / `matcher` 与交易日历无关，字段恒为 `true`。
+前端如需自行解释 `next_run` 必须先看这个字段，不要无条件按 A 股日历推。
+
 巡检每 `pulse_interval_seconds`（默认 300s）在连续竞价时段自动跑：**持仓止损止盈**（浮亏 ≤ -7% → `risk.stop_loss` P0，浮盈 ≥ +10% → `risk.take_profit` P1）、**涨停池** → `market.limit_up`、**炸板池** → `market.break_board`（P1）、**板块涨幅 ≥ 3%** → `market.sector_surge`（一轮最多 3 个，按主力净流入取前）。事件 `origin=rule` → 被唤醒会话 `access=held`（连续竞价内可限量自主下单，受 mandate + 每日笔数；竞价与非交易时段不能下单）。同一天同一标的同一类异动只投一次（`dedupe_key=pulse:{type}:{date}:{code}`），P1/P2 同类事件在队列里自动合并成一条待认领唤醒，P0 不合并。
 
 ### 持仓/交易（trading，前端「我的→持仓」）

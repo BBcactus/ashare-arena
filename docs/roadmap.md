@@ -2,7 +2,7 @@
 title: 路线图与缺口
 aliases: [Roadmap, 路线图]
 status: living
-updated: 2026-11-27
+updated: 2026-12-04
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -106,6 +106,15 @@ code_anchor: []
 | 7 | 自成交保护 | 代码零实现 | design §11 | S6 熔断枚举 | 待实现（P2） |
 
 **建议排期**：保命最小集 PR-1/2/3/4 ≈ 7–8 人日；全量 9 片 ≈ 16–20 人日（design §13）。
+
+## 三·六、已知 P3（未在本片处理）
+
+> P3–P6 未提交改动复审后的收尾盘点。以下问题在本片范围内**有意未修**，登记事实、影响与未修原因，避免下次复审重复发现。
+
+1. **`derive_lhb` 跨日折叠**：`SyncLhb.execute` 把整批明细交给 `derive_lhb(details, target)`，`market_stat` / `replace_lhb_derived` 都按目标日聚合与写入，明细自己的 `trade_date` 不参与派生（`record_count=len(details)`）。影响：上游若混入另一交易日的明细，那天的记录会被计入目标日的上榜家数/净额/机构金额，目标日偏高、真实日期缺统计。未修原因：按日分组重算要改 `derive_lhb` 的输入契约与 `replace_lhb_derived` 的写入范围，且属上游不该出现的输入；本片只统一了去重键。
+2. **用例层按原始 code 去重 vs 仓储层按归一 code**：`CollectAuction.execute` 的 `seen` 用 `row.code` 原值，`upsert_auction` 先 `normalize_code` 再按归一 code 去重。影响：同一只票同时以 `600000` / `sh600000` 出现时，用例算 2 行、仓储写 1 行（`written < len(valid)`，不会写脏数据）。未修原因：两个竞价适配器（东财 `parse_auction_row`、新浪 `parse_auction_line`）当前都只产出 6 位归一 code，正常链路不触发；改用例层归一还要连带处理 `_apply_listing_limits` 的 code 匹配，收益低。
+3. **混合日期批量 DELETE 的覆盖边界**：`replace_lhb` 先删后插的 DELETE 是 `trade_date.in_(target_dates)`，`target_dates` 含本批每条明细的 `trade_date`，混入其它日期时按「整日」清空再插入本批行。影响：若上游混入另一交易日的少量明细，该日库内不在本批的其余龙虎榜行会被删掉（当日数据变少），要等下一次完整同步才补回。未修原因：正常上游按 `trade_date` 查询只返回单日；改成按 `(trade_date, trade_id)` 精确删除要额外维护键集合与空 id 退化口径，本片先保证混源/重试不撞主键。
+4. **check-layering 的 4 条基线违规（非本片引入）**：`python .claude/skills/arena-backend/scripts/check-layering.py` 报 4 条 `baseline.txt` 存量——`identity/application/skill_package.py` → `strategy.infrastructure.seed`、`strategy/application/backtest.py` → `marketdata.infrastructure.models`、`system/application/data_repair.py` → `analysis.infrastructure.repository`、`system/application/scheduler.py` → `marketdata.infrastructure.container`；本次另报 4 条 NEW（agent/identity 的 prompt 组合根），对应文件同样不在本片 diff 里。影响：application 层跨域 import 对端 infrastructure，违反四层单向依赖，边界会随时间变模糊。未修原因：均非本片引入；按 `.claude/skills/README.md` 的基线约定，清掉一条要在 PR 里说明理由，留给后续重构。
 
 ## 四、尚未梳理（❌ 文档缺口）
 

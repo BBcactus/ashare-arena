@@ -291,6 +291,8 @@ class SyncRepository(Protocol):
 
     async def lhb_landed(self, trade_date: date) -> bool: ...  # 该交易日是否已有榜单行（窗口轮询据此停手）
 
+    async def has_trade_data(self, data_point: str, trade_date: date) -> bool: ...  # 该数据点当天是否已有有效落库行（缺口收口用）
+
     async def upsert_zt_reasons(
         self, rows, *, ingested_at, source: str | None = None
     ) -> int: ...
