@@ -30,6 +30,7 @@ from typing import Protocol
 
 from app.marketdata.domain.models import FlowTick, MarketFlowTickBatch, SectorFlow
 from app.marketdata.domain.trading_days import is_trading_day
+from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.result import ToolResult, jsonable
 from app.shared.kernel.time import CN_TZ, now_cn, to_cn, trade_date_of
 
@@ -517,7 +518,17 @@ class PollSectorFlow:
             )
 
         started = _time.perf_counter()
-        batch = await self._port.fetch_ticks(reference.codes, trade_date=today)
+        try:
+            batch = await self._port.fetch_ticks(reference.codes, trade_date=today)
+        except DataUnavailable as exc:
+            # 上游整批不可用（限流/熔断/整批空响应）是「这一拍没数据」，不是程序错误：
+            # 返回 skipped 让调度器记一条干净的结果，别把 interval job 打成 traceback
+            # （2026-12-04 现场：每 5 分钟一条 DataUnavailable 刷屏）。
+            return PollResult(
+                ran=False,
+                skipped=f"上游资金流不可用，本拍跳过：{exc}",
+                trade_date=today,
+            )
         elapsed = _time.perf_counter() - started
 
         boards = aggregate_sector_flow(

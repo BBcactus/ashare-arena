@@ -708,6 +708,12 @@ async def roll_t1(
 
     results: list[dict] = []
     for account in await repo.list_accounts():
+        # 并发删账户（/me/accounts 删除、退赛本金回流、测试数据清理）会让列表里的
+        # Account 变成孤儿：接着插 oms_roll 撞 fk_oms_roll_account_id_capital_account，
+        # 整轮撮合被记成 failed（2026-12-04 现场）。写入前确认账户还在，不在就跳过。
+        if await repo.get_account(account.id) is None:
+            logger.warning("t1 roll: 账户 %s 已不存在，跳过", account.id)
+            continue
         if await repo.get_roll(account.id, today) is not None:
             continue
         buys = await repo.count_trades(account.id, today, side=Side.BUY)
