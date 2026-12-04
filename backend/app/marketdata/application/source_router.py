@@ -77,6 +77,13 @@ class RouteSelector:
         # capability -> (source, priority, switched_at)
         self._switched: dict[DataCapability, tuple[str, int, datetime]] = {}
 
+    @property
+    def enabled_capabilities(self) -> list[str]:
+        """参与自动换源的能力（空列表 = 未配置路由能力，全部能力都走单源直连）。"""
+        if self._enabled is None:
+            return []
+        return sorted(cap.value for cap in self._enabled)
+
     # ---- 顺序
     def invalidate(self, capability: DataCapability | None = None) -> None:
         if capability is None:

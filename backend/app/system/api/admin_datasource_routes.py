@@ -274,7 +274,7 @@ async def admin_set_routing(
         ROUTING_MODE_KEY,
         scope="global",
         value=body.mode,
-        value_type="string",
+        value_type="str",
         description="数据源路由模式（legacy / routed），后台切换即时生效",
         old_value=current.value if current is not None else None,
         reason=body.reason,
