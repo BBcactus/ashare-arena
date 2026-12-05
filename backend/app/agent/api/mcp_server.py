@@ -2187,7 +2187,10 @@ async def subscribe_list() -> dict[str, Any]:
     description="改自己的事件订阅，只改传了的字段，没传的保持原值。何时用：被 market.* 这类通配"
     "频繁唤醒时，缩小 on 或收紧预算；改完用 subscribe_list 确认。"
     "参数：on 事件类型数组（每项取 subscribe_list 的 available_types.type，或 `域.*`，至少 1 个）；"
-    "where payload 过滤对象；priority 0/1/2；budget 可含 max_wakes_per_day/max_tokens_per_day"
+    "where payload 过滤对象：等值 / `{\"in\": [...]}` / `{\"gte\": ...}` 等数值比较，"
+    "文本字段可用 `{\"regex\": \"停牌|立案\"}`（re.search 部分匹配，只对字符串字段生效，"
+    "≤256 字符）或 `{\"contains\": \"停牌\"}`（子串匹配，免转义），加 `\"ignorecase\": true` "
+    "忽略大小写（英文关键词用，中文无影响）；priority 0/1/2；budget 可含 max_wakes_per_day/max_tokens_per_day"
     "（正整数）、quiet_hours（[开始,结束]，0–23）、coalesce_ms（>=0）、"
     "max_severity（事件级别上限 0/1/2；数值越小越紧急，设 1 保留 P0+P1、丢 P2，"
     "设 0 只留 P0，缺省不过滤；P0 永远保留，超上限的事件照旧落库，只是不叫醒你）。"
@@ -2195,14 +2198,19 @@ async def subscribe_list() -> dict[str, Any]:
     "0 关闭冷却）。传 budget 会替换整个预算对象，建议先用 subscribe_list 读取后修改。"
     "返回 fact：改后的 on/where/priority/budget。"
     "失败：agent.subscription_empty = on 空了（不想被唤醒请让 owner 停用 agent）；"
-    "agent.subscription_invalid = 类型/优先级/预算不合法，按 gap 提示改，不要原样重试。"
+    "agent.subscription_invalid = 类型/优先级/预算/where 正则不合法，按 gap 提示改，不要原样重试。"
 )
 async def subscribe_update(
     on: Annotated[
         list[str] | None, Field(description="事件类型或 `域.*` 通配，至少 1 个")
     ] = None,
     where: Annotated[
-        dict[str, Any] | None, Field(description='payload 过滤对象，如 {"code": "600000"}')
+        dict[str, Any] | None,
+        Field(
+            description='payload 过滤对象，如 {"code": "600000"}；文本字段可 '
+            '{"title": {"regex": "停牌|立案"}} / {"title": {"contains": "停牌"}}，'
+            '加 "ignorecase": true 忽略大小写'
+        ),
     ] = None,
     priority: Annotated[
         int | None, Field(description="唤醒优先级 0=P0 / 1=P1 / 2=P2")

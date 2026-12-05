@@ -186,7 +186,8 @@ def test_workspace_agents_md_guides_proactive_exploration(tmp_path) -> None:
     # 建议方向：平台没有、需要本地抓的外部信息源。
     for source in ("雪球", "淘股吧", "金十", "美股 / 港股 / 期货"):
         assert source in text, source
-    # 先检索再过滤：新闻入口 + 订阅收窄，且不承诺 `where` 支持正则。
+    # 先检索再过滤：新闻入口 + 订阅收窄（含 `where` 正则能力）。
     assert "news_get" in text
     assert "subscribe_list" in text and "subscribe_update" in text
-    assert "`where` 没有正则" in text
+    assert "`regex`" in text and "`contains`" in text
+    assert "没有正则" not in text

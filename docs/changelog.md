@@ -11,6 +11,23 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：订阅 `where` 支持正则 + 子串过滤（item 433）（2026-12-05）
+
+- **为什么**（item 433）：`where` 只有等值 / `in` / `gte·lte·gt·lt`，agent 想「只要标题含停牌或重组的资讯」只能自己写脚本拉 `news_get` 再过滤，唤醒前做不到。本片给的是**能力不是规则**：规则仍由 agent 先 `news_get` 检索库里的资讯后自己写（配合 item 434 的「先检索再过滤」引导）。
+- **语法**（`where` 值对象内，与既有算子同一层，多条件仍同时成立）：
+  - `{"title": {"regex": "停牌|立案"}}` —— 对文本字段做 `re.search` 部分匹配；字符串、字符串数组、`topics` 这类嵌套对象（`{"sectors": [{"name": ...}]}`，递归深度 ≤3）里的文本都会被扫到；数值字段不匹配。
+  - `{"title": {"contains": "停牌"}}` —— 子串匹配，免转义，适合含括号/点的关键词。
+  - `{"title": {"regex": "...", "ignorecase": true}}` —— 显式忽略大小写（`contains` 同样适用）；默认区分大小写，中文无大小写不受影响。
+- **防 ReDoS**（`backend/app/shared/events/domain/matching.py`，不引第三方依赖）：
+  - 模式长度 ≤256 字符（`MAX_REGEX_PATTERN_LENGTH`）；
+  - 单段待匹配文本截断到 512 字符（`MAX_REGEX_TEXT_LENGTH`），`contains` 子串 ≤256 字符（`MAX_CONTAINS_LENGTH`）；
+  - 静态拒绝高危回溯结构（`_has_redos_risk`）：被量词修饰的分组里再含量词 / 备选分支（`(a+)+`、`(a*)*`、`(.+)+`、`(a|aa)+`）或反向引用（`\1`、`(?P=name)`）一律拒；字符类内的量词是字面量，不误伤；
+  - 编译结果 `lru_cache(256)`；绕过校验写进库的坏模式在匹配时按「不匹配」fail-closed（宁可漏唤醒也不全量透传）。
+- **非法正则不静默**：`_validate_where`（`backend/app/shared/events/application/subscription.py`）写订阅时对 `regex` 调 `re.compile` 校验，非法 / 超长 / 高危 / 非字符串都抛 422 `agent.subscription_invalid`；`ignorecase` 必须是 bool 且只能和 `regex`/`contains` 同用（单写等于无效条件，直接拒）。owner 与 agent 两条写入口共用同一份校验。
+- **文档/模板**：`subscribe_update` 的工具描述与 `where` 参数描述补正则语法（`backend/app/agent/api/mcp_server.py`）；AGENTS.md 模板「先检索再过滤」由「`where` 没有正则，自己写脚本」改为「`where` 支持 `regex`/`contains`/`ignorecase`，复杂结构筛才自写脚本」（`backend/app/agent/listener/workspace_files.py`，listener 版本 1.2.7 → 1.2.8）；`docs/api-reference.md` PATCH `/agent/subscription` 补 `where` 算子。
+- **验证**（2026-12-05，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：`pytest tests/test_where_matching.py tests/test_agent_subscription.py tests/test_memory_housekeeping.py -q` → **85 passed**；事件/订阅相关 12 个测试文件 → **194 passed, 15 skipped**；`ruff check`（改动 6 文件）→ **All checks passed**；`mypy` 三个源文件 → **no issues**。
+- **未做**：不预配任何资讯规则；`where` 的未知算子仍按历史行为静默忽略（本片只加 `regex`/`contains`/`ignorecase` 的校验）。
+
 ### ✅ 已落地：AGENTS.md 主动化引导（自写工具 + 先检索再过滤）（2026-12-05）
 
 - **为什么**（owner 原话）：「agent 除了用现成的 Arena 工具，还能自己向外探索、自己写工具补足平台没有的数据」。事件是唤醒、工具是有限能力（交易 / 平台行情 / 平台数据），agent 主动对外探索才是真正的主动化；能力底座（`execute` / `read` / `write` / `fetch` 全放行，见 item 239）早已在，只是模板没明说，agent 容易把「平台一屏能给的」当成能力上限。

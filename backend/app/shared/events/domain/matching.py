@@ -8,10 +8,12 @@
 """
 from __future__ import annotations
 
-from collections.abc import Iterable
+import re
+from collections.abc import Iterable, Iterator
 from dataclasses import replace
 from datetime import datetime
 from enum import StrEnum
+from functools import lru_cache
 from typing import Any
 from uuid import UUID
 
@@ -29,6 +31,169 @@ PROBE_ORIGIN = "admin:subscription-probe"
 #: 订阅预算里的严重度上限键（`wake_policy.budget.max_severity`，0–2，缺省 = 不过滤）。
 SEVERITY_CAP_KEY = "max_severity"
 
+# --- `where` 正则的防 ReDoS 上限 --------------------------------------------------
+# 发布链路是同步的：一条回溯爆炸的正则会把整个事件匹配/发布卡死，所以正则能力
+# 必须带硬上限。标准库 `re` 没有 timeout，这里用「模式长度 + 文本截断 + 危险结构
+# 静态拒绝」三重限制（判定是保守近似，见 `_has_redos_risk`）。
+#: 正则模式长度上限（字符）。
+MAX_REGEX_PATTERN_LENGTH = 256
+#: 单段待匹配文本的截断长度（字符）：资讯 payload 的正文摘要本身就截到 200 字，
+#: 512 足够覆盖标题/摘要/来源，又不会让回溯在有界文本上跑太久。
+MAX_REGEX_TEXT_LENGTH = 512
+#: `contains` 子串长度上限（字符）：再长的子串几乎不可能命中，直接拒。
+MAX_CONTAINS_LENGTH = 256
+#: 文本字段递归展开的最大深度（`topics` 是 `{"sectors": [{"name": ...}]}` 这种嵌套结构）。
+_TEXT_WALK_DEPTH = 3
+
+
+def _has_redos_risk(pattern: str) -> bool:
+    """静态识别回溯爆炸的高危结构：被量词修饰的分组里还有量词 / 备选分支 / 反向引用。
+
+    `(a+)+` / `(a*)*` / `(.+)+` / `(a|aa)+` 都会指数回溯。正则语言的「回溯次数」
+    本身不可静态判定，这里做保守的语法近似：宁可拒绝一个能用但可疑的模式，也不让
+    发布链路卡死。字符类里的量词是字面量，跳过；转义字符不参与结构判断。
+    """
+    stack: list[tuple[bool, bool]] = []  # 每层分组：(组内顶层有量词, 组内顶层有备选)
+    i, n = 0, len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            nxt = pattern[i + 1] if i + 1 < n else ""
+            if nxt in "123456789":  # 反向引用可以和量词组合出超线性回溯，直接拒
+                return True
+            i += 2
+            continue
+        if ch == "[":
+            i += 1
+            if i < n and pattern[i] == "^":
+                i += 1
+            if i < n and pattern[i] == "]":  # `[]]` 里的 `]` 是字面量
+                i += 1
+            while i < n and pattern[i] != "]":
+                if pattern[i] == "\\":
+                    i += 1
+                i += 1
+            i += 1
+            continue
+        if ch == "(":
+            i += 1
+            if i < n and pattern[i] == "?":
+                i += 1
+                if i < n and pattern[i] == "P":
+                    if i + 1 < n and pattern[i + 1] == "=":  # `(?P=name)` 命名反向引用
+                        return True
+                    close = pattern.find(">", i)
+                    i = n if close == -1 else close + 1
+                elif i < n and pattern[i] == "<":
+                    i += 1
+                    if i < n and pattern[i] in "=!":
+                        i += 1  # 定长后顾 `(?<=` / `(?<!`
+                    else:
+                        close = pattern.find(">", i)  # `(?<name>` 命名分组
+                        i = n if close == -1 else close + 1
+                elif i < n and pattern[i] in "=!:>":
+                    i += 1
+            stack.append((False, False))
+            continue
+        if ch == "|":
+            if stack:
+                stack[-1] = (stack[-1][0], True)
+            i += 1
+            continue
+        if ch == ")":
+            inner_quant, inner_alt = stack.pop() if stack else (False, False)
+            quantified = i + 1 < n and pattern[i + 1] in "*+?{"
+            if quantified and (inner_quant or inner_alt):
+                return True
+            if stack:
+                parent_quant, parent_alt = stack[-1]
+                stack[-1] = (
+                    parent_quant or inner_quant or quantified,
+                    parent_alt or inner_alt,
+                )
+            i += 1
+            continue
+        if ch in "*+?":
+            if stack:
+                stack[-1] = (True, stack[-1][1])
+            i += 1
+            continue
+        if ch == "{":
+            # 不是所有 `{` 都是量词（非法量词会被 re.compile 拒），这里一律当量词偏保守。
+            if stack:
+                stack[-1] = (True, stack[-1][1])
+            i += 1
+            continue
+        i += 1
+    return False
+
+
+@lru_cache(maxsize=256)
+def _compile_where_regex(pattern: str, ignorecase: bool) -> re.Pattern[str]:
+    """编译 `where` 正则；超长 / 高危结构 / 语法错误统一抛 `ValueError`。
+
+    校验入口（`check_where_regex`）与匹配入口共用这一份，保证「校验通过 = 匹配可用」。
+    """
+    if len(pattern) > MAX_REGEX_PATTERN_LENGTH:
+        raise ValueError(f"where 正则不能超过 {MAX_REGEX_PATTERN_LENGTH} 字符")
+    if _has_redos_risk(pattern):
+        raise ValueError(
+            "where 正则含高危结构（嵌套量词 / 量词修饰的备选分支 / 反向引用），"
+            "可能回溯爆炸，请拆开改写"
+        )
+    try:
+        return re.compile(pattern, re.IGNORECASE if ignorecase else 0)
+    except re.error as exc:
+        raise ValueError(f"where 正则非法：{exc}") from exc
+
+
+def check_where_regex(pattern: str) -> None:
+    """写订阅时的正则校验：超长 / 高危 / 编译失败都抛 `ValueError`。
+
+    **必须拒绝而不是静默降级**——降级成「不过滤」会让用户以为过滤生效、实际全量
+    透传，比报错危险得多。类型检查在调用方（payload 里可能不是字符串）。
+    """
+    _compile_where_regex(pattern, False)
+
+
+def _iter_text_values(value: Any, depth: int = 0) -> Iterator[str]:
+    """递归取 payload 字段里的文本值：字符串本身、字符串数组、`topics` 这类嵌套对象。"""
+    if isinstance(value, str):
+        yield value
+    elif depth >= _TEXT_WALK_DEPTH:
+        return
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_text_values(item, depth + 1)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _iter_text_values(item, depth + 1)
+
+
+def _regex_matches(actual: Any, pattern: Any, ignorecase: bool) -> bool:
+    """对文本字段做 `re.search` 部分匹配；非字符串字段 / 坏模式一律不匹配（fail-closed）。"""
+    if not isinstance(pattern, str):
+        return False
+    try:
+        compiled = _compile_where_regex(pattern, ignorecase)
+    except ValueError:
+        # 校验在前；走到这里说明订阅行绕过校验写进了库（手工改库），宁可漏唤醒也不透传。
+        return False
+    return any(
+        compiled.search(text[:MAX_REGEX_TEXT_LENGTH])
+        for text in _iter_text_values(actual)
+    )
+
+
+def _contains_matches(actual: Any, needle: Any, ignorecase: bool) -> bool:
+    """子串匹配；`ignorecase` 用 `casefold` 比较（中文本无大小写，主要给英文关键词）。"""
+    if not isinstance(needle, str):
+        return False
+    if ignorecase:
+        folded = needle.casefold()
+        return any(folded in text.casefold() for text in _iter_text_values(actual))
+    return any(needle in text for text in _iter_text_values(actual))
+
 
 class MatchOutcome(StrEnum):
     """一次订阅匹配的结论。拆开「不匹配」的原因，后台重放要能说清为什么没投。"""
@@ -41,23 +206,48 @@ class MatchOutcome(StrEnum):
 
 
 def where_matches(payload: dict[str, Any], where: dict[str, Any]) -> bool:
-    """`where` 过滤：支持等值、`{"in": [...]}`、`{"gte"/"lte"/"gt"/"lt": 值}`。"""
+    """`where` 过滤。
+
+    值语法（同一字段的多个条件同时成立，与历史行为一致）：
+
+    - 等值：`{"code": "600000"}`
+    - `{"in": [...]}`：值在集合内
+    - `{"gte"/"lte"/"gt"/"lt": 值}`：数值/时间范围比较
+    - `{"regex": "..."}`：对文本字段做 `re.search` 部分匹配（字符串、字符串数组、
+      `topics` 这类嵌套对象里的文本；数值字段不匹配）。默认区分大小写。
+    - `{"contains": "..."}`：子串匹配，免转义；`ignorecase` 同样适用。
+    - `{"regex"/"contains": "...", "ignorecase": true}`：显式忽略大小写（英文关键词
+      用；中文无大小写，默认行为不受影响）。
+
+    `regex` 的防护见 `_compile_where_regex`：模式 ≤256 字、文本截断到 512 字、
+    静态拒绝高危回溯结构；`contains` 是线性扫描，只限子串 ≤256 字。坏模式（绕过
+    校验写进库）按「不匹配」处理，宁可漏唤醒也不全量透传。
+    """
     for key, expected in where.items():
         actual = payload.get(key)
         if isinstance(expected, dict):
             if "in" in expected and actual not in expected["in"]:
                 return False
+            ignorecase = expected.get("ignorecase") is True
             for op, bound in expected.items():
-                if op == "in":
+                if op in ("in", "ignorecase"):
+                    continue
+                if op == "regex":
+                    if not _regex_matches(actual, bound, ignorecase):
+                        return False
+                    continue
+                if op == "contains":
+                    if not _contains_matches(actual, bound, ignorecase):
+                        return False
                     continue
                 try:
-                    if op == "gte" and not actual >= bound:  # type: ignore[operator]
+                    if op == "gte" and not actual >= bound:
                         return False
-                    if op == "lte" and not actual <= bound:  # type: ignore[operator]
+                    if op == "lte" and not actual <= bound:
                         return False
-                    if op == "gt" and not actual > bound:  # type: ignore[operator]
+                    if op == "gt" and not actual > bound:
                         return False
-                    if op == "lt" and not actual < bound:  # type: ignore[operator]
+                    if op == "lt" and not actual < bound:
                         return False
                 except TypeError:
                     return False
