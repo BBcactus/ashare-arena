@@ -3,7 +3,9 @@
 跨域（`agent` / `chat_room` / `chat_room_member`）一律用只读 `table()` 投影，
 不 import 别人的 ORM 模型——同 `repository.py` 与 `shared/events/infrastructure` 的口径。
 
-只读：S2 不提供绑定配置接口（S3/S4 才有管理端），这里只需要「查得到」。
+读方法给入站 / 投递 / 管理端只读列表用；写方法只有 S3 的 per-agent 绑定配置
+（`/admin/agents/{id}/channels`）会调，其余链路仍只读。写方法不在这里做业务校验
+（provider 是否配置、reply_mode 是否合法），只负责落库与「开新关旧」的原子更新。
 """
 from __future__ import annotations
 
@@ -11,7 +13,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import column, func, select, table
+from sqlalchemy import column, func, select, table, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.notification.domain.channels import ChannelBinding, ChannelIdentity
@@ -194,6 +196,17 @@ class SqlChannelRepository:
         ).first()
         return row[0] if row is not None else None
 
+    async def agent_exists(self, agent_id: UUID) -> bool:
+        """agent 是否活着（`agent_owner` 分不清「不存在」与「平台公共 agent」）。"""
+        row = (
+            await self.session.execute(
+                select(_AGENT.c.id).where(
+                    _AGENT.c.id == agent_id, _AGENT.c.deleted_at.is_(None)
+                )
+            )
+        ).first()
+        return row is not None
+
     async def room_owner(self, room_id: int) -> UUID | None:
         row = (
             await self.session.execute(
@@ -339,6 +352,134 @@ class SqlChannelRepository:
         stmt = select(func.max(touched)).where(_EVENT_DELIVERY.c.consumer_kind == channel)
         value = (await self.session.execute(stmt)).scalar()
         return value if isinstance(value, datetime) else None
+
+    # -- 绑定写面（S3：/admin/agents/{id}/channels）-------------------------
+    #
+    # 只落库，不判断业务规则。`ux_channel_binding_active_outbound` 是最后一道
+    # 兜底：同一 target 并发写两条启用出站绑定会在 flush 时 IntegrityError，
+    # 由用例层翻成 `ChannelBindingConflict`（409），不在这里吞掉。
+
+    async def binding(self, binding_id: int) -> ChannelBinding | None:
+        row = await self.session.get(ChannelBindingRow, binding_id)
+        return _binding(row) if row is not None else None
+
+    async def enabled_external_binding(
+        self,
+        *,
+        channel: str,
+        external_type: str,
+        external_id: str,
+        exclude_id: int | None = None,
+    ) -> ChannelBinding | None:
+        """该外部会话（open_id / chat_id）当前启用中的绑定。
+
+        设计 §4.4：一个外部会话同一时刻只喂一个目标；冲突时用例层回 409，
+        页面提示先解绑。数据库没有 (channel, external_type, external_id) 的
+        部分唯一索引，所以这条要**先查**——并发下靠 `uq_channel_binding_target`
+        兜同一 target 的重复，跨 target 的竞态留给运维排查（张级配置，不追求强一致）。
+        """
+        conditions = [
+            ChannelBindingRow.channel == channel,
+            ChannelBindingRow.external_type == external_type,
+            ChannelBindingRow.external_id == external_id,
+            ChannelBindingRow.enabled.is_(True),
+        ]
+        if exclude_id is not None:
+            conditions.append(ChannelBindingRow.id != exclude_id)
+        row = (
+            await self.session.execute(
+                select(ChannelBindingRow)
+                .where(*conditions)
+                .order_by(ChannelBindingRow.id)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        return _binding(row) if row is not None else None
+
+    async def deactivate_outbound(
+        self,
+        *,
+        target_kind: str,
+        target_id: str,
+        exclude_id: int | None = None,
+    ) -> int:
+        """休眠该目标的其它启用出站绑定（「多 IM 单选」：开新关旧）。
+
+        返回被关掉的条数，供审计记录。`target_id` 一律按文本比较（见模块 lib
+        的 UUID 口径），调用方传 `str(agent_id)`。
+        """
+        conditions = [
+            ChannelBindingRow.target_kind == target_kind,
+            ChannelBindingRow.target_id == target_id,
+            ChannelBindingRow.enabled.is_(True),
+            ChannelBindingRow.direction.in_(("outbound", "both")),
+        ]
+        if exclude_id is not None:
+            conditions.append(ChannelBindingRow.id != exclude_id)
+        result = await self.session.execute(
+            update(ChannelBindingRow)
+            .where(*conditions)
+            .values(enabled=False, updated_at=func.now())
+            .returning(ChannelBindingRow.id)
+        )
+        return len(result.scalars().all())
+
+    async def create_binding(
+        self,
+        *,
+        owner_user_id: UUID,
+        channel: str,
+        external_type: str,
+        external_id: str,
+        external_name: str | None,
+        target_kind: str,
+        target_id: str,
+        direction: str,
+        reply_mode: str,
+        enabled: bool,
+        created_by: str,
+        source: str = "manual",
+    ) -> ChannelBinding:
+        row = ChannelBindingRow(
+            owner_user_id=owner_user_id,
+            channel=channel,
+            external_type=external_type,
+            external_id=external_id,
+            external_name=external_name,
+            target_kind=target_kind,
+            target_id=target_id,
+            direction=direction,
+            reply_mode=reply_mode,
+            enabled=enabled,
+            created_by=created_by,
+            source=source,
+        )
+        self.session.add(row)
+        await self.session.flush()
+        return _binding(row)
+
+    async def update_binding(
+        self,
+        binding_id: int,
+        *,
+        reply_mode: str,
+        enabled: bool,
+        external_name: str | None,
+    ) -> ChannelBinding | None:
+        row = (
+            await self.session.execute(
+                update(ChannelBindingRow)
+                .where(ChannelBindingRow.id == binding_id)
+                .values(
+                    reply_mode=reply_mode,
+                    enabled=enabled,
+                    external_name=external_name,
+                    updated_at=func.now(),
+                )
+                .returning(ChannelBindingRow)
+            )
+        ).scalar_one_or_none()
+        return _binding(row) if row is not None else None
 
 
 def _binding_conditions(

@@ -38,6 +38,7 @@ __all__ = [
     "CHANNEL_APP_STATE_UNCONFIGURED",
     "CHANNEL_BINDING_DIRECTIONS",
     "CHANNEL_PROVIDERS",
+    "CHANNEL_TARGET_TYPES",
     "FEISHU_CHANNEL",
     "FEISHU_ORIGIN_PREFIX",
     "FEISHU_PROVIDER_SPEC",
@@ -45,6 +46,8 @@ __all__ = [
     "INBOUND_ACTION_IGNORE",
     "INBOUND_ACTION_ROOM",
     "PROVIDER_SPECS",
+    "TARGET_TYPE_GROUP",
+    "TARGET_TYPE_USER",
     "TEXT_MESSAGE_TYPE",
     "WECOM_CHANNEL",
     "WECOM_PROVIDER_SPEC",
@@ -54,6 +57,7 @@ __all__ = [
     "ChannelBindingConflict",
     "ChannelIdentity",
     "ChannelNotConfigured",
+    "ChannelProviderUnconfigured",
     "ChannelSignatureRejected",
     "CredentialField",
     "InboundAction",
@@ -62,8 +66,10 @@ __all__ = [
     "InboundPlan",
     "InboundRejected",
     "ProviderSpec",
+    "external_type_for_target",
     "feishu_origin",
     "provider_spec",
+    "target_type_for_external",
 ]
 
 #: 渠道标识（`chat_message.meta.channel` / 事件 payload 的 `channel` 同口径）
@@ -104,6 +110,27 @@ CAPABILITY_NOTIFY = "notify"
 
 #: 绑定方向：入站 / 出站 / 双向（设计 §4.6）
 CHANNEL_BINDING_DIRECTIONS = ("inbound", "outbound", "both")
+
+#: agent 管理页「绑哪个目标」的两类选择：私聊用户 / 群会话（设计 §4.2）。
+#: 存库仍是 `external_type`（user|chat），`target_type` 只是配置面的叫法——
+#: 「群」对用户是 group，对飞书载荷是 chat，别让两套词在代码里混着走。
+TARGET_TYPE_USER = "user"
+TARGET_TYPE_GROUP = "group"
+CHANNEL_TARGET_TYPES = (TARGET_TYPE_USER, TARGET_TYPE_GROUP)
+_EXTERNAL_TYPE_BY_TARGET = {TARGET_TYPE_USER: "user", TARGET_TYPE_GROUP: "chat"}
+
+
+def external_type_for_target(target_type: str) -> str:
+    """配置面的 target_type → 存库的 external_type；未知值直接报错，不猜。"""
+    try:
+        return _EXTERNAL_TYPE_BY_TARGET[target_type]
+    except KeyError as exc:
+        raise ValueError(f"未知绑定目标类型: {target_type}") from exc
+
+
+def target_type_for_external(external_type: str) -> str:
+    """存库的 external_type → 配置面的 target_type（列表回显用）。"""
+    return TARGET_TYPE_USER if external_type == "user" else TARGET_TYPE_GROUP
 
 #: 入站消息类型：Phase 1 只收文本（设计 §3.5）
 TEXT_MESSAGE_TYPE = "text"
@@ -390,4 +417,16 @@ class ChannelBindingConflict(DomainError):
     """同一外部会话在同方向已有启用中的绑定（部分唯一索引兜底，S3 用它回 409）。"""
 
     code = "channel.binding_conflict"
+    http_status = 409
+
+
+class ChannelProviderUnconfigured(DomainError):
+    """该 provider 的应用凭据没配全，绑定不可写（S3 写前校验）。
+
+    和 `ChannelNotConfigured` 的区别：那是**入站处理**时发现凭据缺失（503，
+    上游暂时不可用），这里是**配置动作**本身不成立（409，先把凭据配好再来绑）。
+    前端据此把「新增绑定」置灰并链到 `/admin/channels`。
+    """
+
+    code = "channel.provider_unconfigured"
     http_status = 409

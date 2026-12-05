@@ -582,10 +582,10 @@ POST /api/v1/admin/auth/login  {username, password}
 | POST | `/admin/channels/apps/{provider}/import-env` | `notification:*`（env → DB 的一次性迁移） |
 | POST | `/admin/channels/apps/{provider}/test` | `notification:*`（换 token 探活，不写库） |
 | GET | `/admin/channels/bindings?provider=&target_kind=&target_id=&user_id=&enabled=` | `notification:notification:read` |
-| GET | `/admin/agents/{agent_id}/channels` | `notification:notification:read`（该 agent 的绑定 + 可用 provider + 身份，S3） |
+| GET | `/admin/agents/{agent_id}/channels` | `notification:notification:read`（该 agent 的绑定（外部 id 掩码）+ 可用 provider 状态 + 可选枚举，S3） |
 | POST | `/admin/agents/{agent_id}/channels/bindings` | `notification:notification:write`（管理员代配 `external_id`，S3） |
 | PATCH/DELETE | `/admin/agents/{agent_id}/channels/bindings/{binding_id}` | `notification:notification:write`（改策略 / 软解绑，S3） |
-| POST | `/admin/agents/{agent_id}/channels/link-codes` | `notification:notification:write`（生成配对码，S3） |
+| POST | `/admin/agents/{agent_id}/channels/link-codes` | `notification:notification:write`（生成配对码，S5） |
 | GET | `/admin/channels/identities?provider=&user_id=&trusted=` | `notification:notification:read` |
 | PATCH | `/admin/channels/identities/{id}` | `notification:notification:write`（`trusted` / `display_name`） |
 | DELETE | `/admin/channels/identities/{id}` | `notification:notification:write` |
@@ -597,7 +597,7 @@ POST /api/v1/admin/auth/login  {username, password}
 
 **写凭据请求体**：`{app_id?, agent_id?, secret?, verification_token?, encrypt_key?, encoding_aes_key?, token?, enabled?, callback_override?, clear_secrets?: ["app_secret"]}`——**缺省字段保留原值**，只有列进 `clear_secrets` 的密钥字段才清空（名字必须是该 provider 的密钥字段，否则 422 `channel.unknown_credential`）；env 已提供**不再 409**，写库成功后以库为准。
 
-**管理员代配绑定请求体**：`{provider, owner_user_id, external_type, external_id, external_name?, target_kind, target_id, direction?, reply_mode?, notify?}`；`direction` 默认 `both`、`reply_mode` 默认 `mirror`。owner **不开放按 `external_id` 直接建绑定**——owner 只能走配对码（见 [api-reference](api-reference.md) `/me/channels/*`），管理员代配是唯一按 `external_id` 建口的入口。
+**管理员代配绑定请求体（S3）**：`{provider, target_type: user|group, target_id, reply_mode?, enabled?, external_name?}`。`agent_id` 只从路径取，`target_kind="agent"`、`owner_user_id`、`external_type(user|chat)`、`direction` 全由后端推导——请求体不接受，跨 agent 的越权只能靠路径 + 归属校验兜。**写前校验**：该 provider 的 `channel_app` 没配全 → 409 `channel.provider_unconfigured`（页面把「新增绑定」置灰并链到本页）；同一外部会话已有启用绑定 → 409 `channel.binding_conflict`；同一 agent 已有启用出站绑定时**开新关旧**（`ux_channel_binding_active_outbound`，多 IM 单选）。响应只回 `external_id_masked`，审计 `channel.bind` 的 detail 不含外部 id。owner **不开放按 `external_id` 直接建绑定**——owner 只能走配对码（见 [api-reference](api-reference.md) `/me/agents/{id}/channels/*`），管理员代配是唯一按 `external_id` 建口的入口。
 
 ### 审计 / 管理员 / 总览
 

@@ -658,6 +658,7 @@ ProviderSpec(
 - 前端：`AdminAgentDetailPage` 增加「渠道」tab（已绑定列表、连接 Dialog、编辑 Dialog、解绑）；`/admin/channels` 绑定表行加「去配置」跳转，去掉「新建绑定」。
 - 门禁：并发建同会话绑定只成功一条（唯一索引）、同一 agent 只能有一条启用出站绑定、越权 404、审计断言、`npm run typecheck`。
 - 依赖：S2（凭据没配时「发测试消息」置灰，但建绑定不阻塞）。
+- **已落地（2026-12-06）**：`notification/application/channel_bindings.py`（四个用例 + `binding_item` 掩码）、`notification/api/channel_agent_routes.py`（GET / POST /bindings / PATCH /bindings/{id} / DELETE /bindings/{id}）、`channel_repository.py` 追加 `binding` / `enabled_external_binding` / `deactivate_outbound` / `create_binding` / `update_binding` / `agent_exists`；前端 `AdminAgentChannelsTab.tsx` + agent 详情「渠道」tab + 平台绑定表「去配置」；审计 `channel.bind` / `channel.unbind` / `channel.binding.update`。**两处与本节原口径的偏离**：① 凭据没配全时**建绑定直接 409** `channel.provider_unconfigured`（原写「不阻塞」，但那样会配出一条永远收不到消息的绑定；页面同时置灰并链到 `/admin/channels`）；② 请求体用 `target_type(user/group)`，`external_type`（user/chat）、`target_kind`、`owner_user_id`、`direction` 由后端推导，不接受前端传入（方向按 provider 能力：企微无 `room_inbound`，群绑定落 `outbound`）。`/test` 未实现（出站归 S6）。
 
 ### S4 · owner 自助配对
 

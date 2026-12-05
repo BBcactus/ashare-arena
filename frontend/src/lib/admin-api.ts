@@ -3223,3 +3223,98 @@ export function fetchAdminChannelIdentities(query: AdminChannelIdentityQuery = {
 export function fetchAdminChannelStatus() {
   return adminRequest<AdminChannelStatus>("GET", "/admin/channels/status");
 }
+
+/* ---------------- agent 渠道绑定写面（/admin/agents/{id}/channels，S3） ---------------- */
+
+export type ChannelTargetType = "user" | "group";
+export type ChannelReplyMode = "mirror" | "mention_only" | "off";
+
+/**
+ * per-agent 绑定。**外部 id 只有掩码**（`ou_1…cdef`）：后端 detail/列表都不回原文，
+ * 页面不需要整段 open_id 也能确认绑的是谁。
+ */
+export interface AdminAgentChannelBinding {
+  id: number;
+  provider: string;
+  target_type: ChannelTargetType;
+  external_type: string;
+  external_id_masked: string;
+  external_name: string | null;
+  target_kind: string;
+  target_id: string;
+  direction: string;
+  reply_mode: string;
+  notify: boolean;
+  enabled: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface AdminAgentChannelProvider {
+  provider: string;
+  label: string;
+  state: ChannelAppState;
+  configured: boolean;
+  enabled: boolean;
+  source: ChannelAppSource;
+  missing: string[];
+  capabilities: string[];
+}
+
+export interface AdminAgentChannels {
+  agent_id: string;
+  bindings: AdminAgentChannelBinding[];
+  providers: AdminAgentChannelProvider[];
+  reply_modes: ChannelReplyMode[];
+  target_types: ChannelTargetType[];
+  as_of: string | null;
+}
+
+export interface AdminAgentChannelBindingInput {
+  provider: string;
+  target_type: ChannelTargetType;
+  target_id: string;
+  reply_mode: ChannelReplyMode;
+  enabled: boolean;
+  external_name?: string | null;
+}
+
+export interface AdminAgentChannelBindingPatch {
+  reply_mode?: ChannelReplyMode;
+  enabled?: boolean;
+  external_name?: string | null;
+}
+
+export function fetchAdminAgentChannels(agentId: string) {
+  return adminRequest<AdminAgentChannels>("GET", `/admin/agents/${agentId}/channels`);
+}
+
+export function createAdminAgentChannelBinding(
+  agentId: string,
+  input: AdminAgentChannelBindingInput
+) {
+  return adminRequest<{ binding: AdminAgentChannelBinding; deactivated_bindings: number }>(
+    "POST",
+    `/admin/agents/${agentId}/channels/bindings`,
+    input
+  );
+}
+
+export function updateAdminAgentChannelBinding(
+  agentId: string,
+  bindingId: number,
+  patch: AdminAgentChannelBindingPatch
+) {
+  return adminRequest<{ binding: AdminAgentChannelBinding }>(
+    "PATCH",
+    `/admin/agents/${agentId}/channels/bindings/${bindingId}`,
+    patch
+  );
+}
+
+export function deleteAdminAgentChannelBinding(agentId: string, bindingId: number) {
+  return adminRequest<{ binding: AdminAgentChannelBinding }>(
+    "DELETE",
+    `/admin/agents/${agentId}/channels/bindings/${bindingId}`
+  );
+}

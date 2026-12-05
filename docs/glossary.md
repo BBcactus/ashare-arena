@@ -207,7 +207,7 @@ code_anchor: []
 |---|---|---|
 | **渠道（channel）** | 外部 IM 平台的接入标识（`feishu` / `wecom`），即 `channel_binding.channel` / `channel_identity.channel` 列的取值（与 provider 同值）；一个渠道可有多个绑定、多个身份 | 通道、IM 平台（指代 `channel` 列时统一说「渠道」） |
 | **渠道应用（channel app）** | 平台在某 IM 上的**应用级**凭据与开关，一行一个 provider（`channel_app` 表：`app_id` / 加解密密钥 / 回调覆盖 / `enabled`）。入站验签与出站换 token 都读它；凭据**加密入库为主、env 兜底**（DB 优先），写接口在 admin `/admin/channels`，env 存在不阻塞写库 | 渠道配置、应用配置 |
-| **渠道绑定（channel binding）** | 外部 IM 会话（群 / 单聊）↔ 平台目标（agent / 房间 / 用户）的路由（`channel_binding` 表）：决定消息投给谁、按镜像策略回不回、要不要 notify。一对外部会话对一个目标只能有一条启用中的入站绑定（`ux_channel_binding_active_inbound`）；**per-agent 配置**，写入口在 agent 详情页「渠道」tab（管理端 / owner 端复用同一组件），不在 `/admin/channels` 平台页 | 会话绑定、通道绑定 |
+| **渠道绑定（channel binding）** | 外部 IM 会话（群 / 单聊）↔ 平台目标（agent / 房间 / 用户）的路由（`channel_binding` 表）：决定消息投给谁、按镜像策略回不回、要不要 notify。同一外部会话只能有一条启用中的绑定（`uq_channel_binding_target`），同一目标（agent）同时只能有一条启用出站绑定（`ux_channel_binding_active_outbound`，多 IM 单选、开新关旧）；**per-agent 配置**，写入口在 agent 详情页「渠道」tab（管理端 `POST/PATCH/DELETE /admin/agents/{id}/channels/bindings`，owner 端走配对码），不在 `/admin/channels` 平台页 | 会话绑定、通道绑定 |
 | **渠道身份（channel identity）** | 外部 IM 用户 ↔ 平台用户的映射（`channel_identity` 表，飞书 `open_id` 等）：入站靠它把「是谁发的」映射成平台用户，查不到即拒（`identity_unknown`）；`trusted` 控制是否允许该用户驱动 agent 执行 | 外部身份、IM 用户 |
 | **镜像策略（reply_mode）** | `channel_binding.reply_mode` 三档：`mirror`（镜像，agent 回复原样投回外部会话）/ `mention_only`（仅被 @ 时回）/ `off`（不回）。**与房间的「房间回复模式」（`mention` / `digest`）同名不同义**，API 与 UI 一律叫「镜像策略」 | 回复模式、回复策略 |
 | **配对码（link code）** | owner 在自己账号下生成、10 分钟有效的短期口令（`channel_link_code` 表，12 位去 `0O1I` 的大写串），在外部 IM 里发给 bot 完成「外部会话 ↔ 平台目标」绑定再次确认；是 bearer secret，**只在创建时回显一次**、不落日志、不进列表 | 绑定码、验证码、link code |
