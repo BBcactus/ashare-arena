@@ -66,6 +66,34 @@ code_anchor: []
   顺带日残留清理语义、`org_stats` 卖出桶累加 `seat.buy` 的既有口径 bug（已登记 roadmap，
   待后续片）——均不在本片。
 
+### ✅ 已落地：工具全放开 · S8 比赛账户 owner_user_id 回填（2026-12-06）
+
+- **为什么**：S6 的跨 agent 只读（`scope=owner`）只认 `agent_account_binding.owner_user_id` 这一列
+  （走 `ix_agent_account_binding_owner`，不 join `agent` 表），而比赛报名自动建账户/绑定的
+  `_ensure_binding` 从来不写它——存量比赛账户在 `scope=owner` 下永远读不到，S7 报告把这条列为遗留风险。
+- **改了什么**：
+  - **端口**（`backend/app/trading/domain/ports.py`）：`TradingRepository` 新增
+    `agent_owner_user_id(agent_id)`——绑定写面要拿归属用户，但不该让 competition 适配器去碰 identity 仓储。
+  - **SQL 实现**（`backend/app/trading/infrastructure/sql_repository.py`）：`select(AgentRow.owner_user_id)`，
+    agent 不存在或无 owner 返回 `None`。
+  - **写路径**（`backend/app/competition/infrastructure/adapters.py`）：`_ensure_binding` 建绑定时写
+    `owner_user_id=await repo.agent_owner_user_id(agent_id)`；agent 无 owner 保持 NULL，与用户手工绑定同口径。
+  - **迁移**（`backend/alembic/versions/20261276_binding_owner_backfill.py`）：`UPDATE ... FROM agent` 回填
+    存量 `owner_user_id IS NULL` 行；agent 已删/无 owner 的行留 NULL（不放大可见性）。纯数据修正，`downgrade` 为 no-op
+    （无法区分「迁移写进去的」与「本来就有」的归属，反向清空会误伤）。抽出纯函数 `backfill_binding_owner(conn)`
+    供测试直接调用，避免在共享库上真跑 `upgrade`。
+  - **门禁**（`backend/tests/test_migrations.py`、`backend/tests/test_migrations_execution_chain.py`）：单头断言
+    从 `20261274_trade_rule` 前推到 `20261276_binding_owner_backfill`，并补 `20261275 → 20261274` 这一环
+    （渠道配置面 S2 加迁移时漏更，develop 上一直红）。
+  - **测试**（`backend/tests/test_binding_owner_backfill.py`）：真库覆盖「报名自动绑定写 owner_user_id 且
+    `list_bindings_by_owner` 能命中」「无 owner 的 agent 保持 NULL」；临时表覆盖迁移回填（4 行造出 1 行回填、
+    agent 已删/无 owner/原本非空的行不动、重复执行 0 行）。
+- **验证**（`backend/`，2026-12-06）：`ruff check` 改动文件全绿；`mypy` 改动文件零新增（剩余告警都在未改行，
+  已按 diff 行号核对）；`pytest` 相关 10 个文件 **98 passed**；`scripts/check_docs.py` 0 error / 0 warning；
+  `alembic heads` 单头 `20261276_binding_owner_backfill`；`check_changelog_monotonic` OK。
+- **剩余风险**：共享开发库未跑 `alembic upgrade head`（按规范），存量回填要等 develop 合入后按正常发布流程执行；
+  迁移在 agent 表被物理删除的历史行上留 NULL，这类账户在 `scope=owner` 下仍读不到（符合「不放大可见性」口径）。
+
 ### ✅ 已落地：工具全放开 · S7 跨 agent 读前端 lib 层（2026-12-06）
 
 - **为什么**：S6 后端把 `scope`（`self`/`owner`）加到了读接口，前端要能透传它；但用户侧唯一调用

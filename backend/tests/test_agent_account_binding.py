@@ -88,6 +88,10 @@ class FakeRepo:
                 return b
         return None
 
+    async def agent_owner_user_id(self, agent_id: int) -> int | None:
+        """假仓储不连 identity 表：归属回填的真库口径见 test_binding_owner_backfill。"""
+        return None
+
     async def add_binding(self, binding: AccountBinding) -> AccountBinding:
         created = AccountBinding(
             id=self._next(),

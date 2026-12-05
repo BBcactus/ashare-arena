@@ -186,6 +186,15 @@ class TradingRepository(Protocol):
         self, agent_id: UUID, account_id: UUID, *, active_only: bool = True
     ) -> AccountBinding | None: ...
 
+    async def agent_owner_user_id(self, agent_id: UUID) -> UUID | None:
+        """agent 的归属用户（`agent.owner_user_id`），建绑定时写进绑定（S8）。
+
+        比赛报名自动建户必须走这里拿 owner：`agent_account_binding.owner_user_id`
+        是跨 agent 只读（`scope=owner`）的唯一索引，缺了它比赛账户永远查不到。
+        agent 不存在或无归属（平台公共 agent / 历史数据）返回 `None`。
+        """
+        ...
+
     async def add_binding(self, binding: AccountBinding) -> AccountBinding: ...
 
     async def save_binding(self, binding: AccountBinding) -> None: ...
