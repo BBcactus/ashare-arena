@@ -330,13 +330,21 @@ async def _my_agent_id() -> UUID:
     return agent_id
 
 
-def _account_params(account_id: UUID | None) -> dict[str, UUID] | None:
+def _account_params(account_id: UUID | None, scope: str = "self") -> dict[str, Any] | None:
     """多账户维度（item 159）：不传就**不塞这个参数**，让后端走个人默认账户。
 
     FastAPI 会把 `?account_id=None` 当字符串校验失败（422），所以 None 必须省掉，
     不能写成 `{"account_id": None}`。
+
+    读路径范围 `scope`（S6）同理：`self`（默认）不塞，保持现行为；`owner` 才塞，
+    让后端放行同 owner 下其他 agent 的账户（只读）。写路径永远不认它。
     """
-    return None if account_id is None else {"account_id": account_id}
+    params: dict[str, Any] = {}
+    if account_id is not None:
+        params["account_id"] = account_id
+    if scope and scope != "self":
+        params["scope"] = scope
+    return params or None
 
 
 #: 账户类工具共用的 account_id 参数说明（口径统一，别每个工具各写一套）。
@@ -345,6 +353,18 @@ AccountId = Annotated[
     Field(
         description="账户 id；不传只兜底到**个人默认账户**（比赛账户永远不会被自动兜底，"
         "操作比赛户必须显式传）。先用不带 id 的 account_query 看有哪些户"
+    ),
+]
+
+#: 读路径范围（S6）：`self`（默认，只本 agent 绑定的账户）/ `owner`（读取同 owner 下
+#: 其他 agent 的数据，只读，写操作不受影响；跨 agent 读会落 `account.cross_agent_read` 审计）。
+ReadScopeParam = Annotated[
+    Literal["self", "owner"],
+    Field(
+        description=(
+            "读取范围：self（默认，只本 agent 绑定的账户）/ "
+            "owner（读取同 owner 下其他 agent 的数据，只读，写操作不受影响）"
+        )
     ),
 ]
 
@@ -410,14 +430,20 @@ async def agent_whoami() -> dict[str, Any]:
     "只有个人账户能是默认，全是比赛户时所有项都是 false，每个操作都要显式给 account_id。"
     "失败：account.not_bound 表示还没绑户（或该 account_id 没绑过），找 owner 授权，不要重试下单；"
     "account.not_found 是 id 不对，去掉 account_id 看全部可选值。"
+    "参数：scope 可选，默认 self（只本 agent 绑定的账户）；owner=读取同 owner 下其他 agent 的数据，只读。"
 )
 async def account_query(
     account_id: AccountId = None,
+    scope: ReadScopeParam = "self",
 ) -> dict[str, Any]:
     try:
         if account_id is None:
-            return await _request("GET", "/api/v1/portfolio/accounts")
-        return await _request("GET", "/api/v1/portfolio/account", params=_account_params(account_id))
+            return await _request(
+                "GET", "/api/v1/portfolio/accounts", params=_account_params(None, scope)
+            )
+        return await _request(
+            "GET", "/api/v1/portfolio/account", params=_account_params(account_id, scope)
+        )
     except ArenaError as exc:
         return _gap(exc)
 
@@ -461,12 +487,16 @@ async def account_playbook_bind(
     "reserved_qty/last_block_reason）；另回显 account_id/account_name/source。T+1 买入当天 "
     "qty_available=0。"
     "失败：quote.missing 表示该行估值用最近价，不影响可卖数量。"
+    "参数：scope 可选，默认 self（只本 agent 绑定的账户）；owner=读取同 owner 下其他 agent 的数据，只读。"
 )
 async def position_query(
     account_id: AccountId = None,
+    scope: ReadScopeParam = "self",
 ) -> dict[str, Any]:
     try:
-        return await _request("GET", "/api/v1/portfolio/position", params=_account_params(account_id))
+        return await _request(
+            "GET", "/api/v1/portfolio/position", params=_account_params(account_id, scope)
+        )
     except ArenaError as exc:
         return _gap(exc)
 
@@ -578,6 +608,7 @@ async def order_cancel(
     "解锁后自动再评估）；传 trigger_id 查单条。触发结果也会以 trading.order_triggered 事件"
     "主动推送（child_status=submitted/rejected），默认订阅的 agent 不必轮询；"
     "没订到或要补看历史时再查本工具。"
+    "参数：scope 可选，默认 self（只本 agent 绑定的账户）；owner=读取同 owner 下其他 agent 的数据，只读。"
 )
 async def order_query(
     kind: Annotated[
@@ -587,27 +618,19 @@ async def order_query(
     order_id: Annotated[int | None, Field(description="委托 id（整数）；省略则查当日全部", ge=1)] = None,
     trigger_id: Annotated[int | None, Field(description="保护单 id（kind=triggers 时查单条）", ge=1)] = None,
     account_id: AccountId = None,
+    scope: ReadScopeParam = "self",
 ) -> dict[str, Any]:
+    params = _account_params(account_id, scope)
     try:
         if kind == "triggers":
             if trigger_id is not None:
-                return await _request(
-                    "GET", f"/api/v1/trigger/{trigger_id}", params=_account_params(account_id)
-                )
-            return await _request(
-                "GET", "/api/v1/portfolio/trigger", params=_account_params(account_id)
-            )
+                return await _request("GET", f"/api/v1/trigger/{trigger_id}", params=params)
+            return await _request("GET", "/api/v1/portfolio/trigger", params=params)
         if kind == "trades":
-            return await _request(
-                "GET", "/api/v1/portfolio/trade", params=_account_params(account_id)
-            )
+            return await _request("GET", "/api/v1/portfolio/trade", params=params)
         if order_id is not None:
-            return await _request(
-                "GET", f"/api/v1/order/{order_id}", params=_account_params(account_id)
-            )
-        return await _request(
-            "GET", "/api/v1/portfolio/order", params=_account_params(account_id)
-        )
+            return await _request("GET", f"/api/v1/order/{order_id}", params=params)
+        return await _request("GET", "/api/v1/portfolio/order", params=params)
     except ArenaError as exc:
         return _gap(exc)
 
@@ -615,15 +638,20 @@ async def order_query(
 @server.tool(
     description="资金流水：每笔现金变动（买入/卖出/费用/进出），按时间倒序。"
     "何时用：复盘「钱怎么没的」、核对账户现金变动；成交明细看 order_query(kind=trades)，本工具看的是钱。"
-    "参数：limit 默认 100、上限 500。"
+    "参数：limit 默认 100、上限 500；account_id 可选（多账户时显式指定，不传走个人默认账户）。"
     "返回：fact.entries[]（trade_date/type/delta_cash/delta_qty/balance_after/ref_id/note）。"
     "失败：空 entries 表示该账户还没有流水，不是接口错误。"
+    "scope 可选，默认 self（只本 agent 绑定的账户）；owner=读取同 owner 下其他 agent 的数据，只读。"
 )
 async def ledger_get(
     limit: Annotated[int, Field(description="最多几条，默认 100，上限 500", ge=1, le=500)] = 100,
+    account_id: AccountId = None,
+    scope: ReadScopeParam = "self",
 ) -> dict[str, Any]:
     try:
-        return await _request("GET", "/api/v1/portfolio/ledger", params={"limit": limit})
+        params = _account_params(account_id, scope) or {}
+        params["limit"] = limit
+        return await _request("GET", "/api/v1/portfolio/ledger", params=params)
     except ArenaError as exc:
         return _gap(exc)
 
@@ -640,6 +668,8 @@ async def ledger_get(
     "agent_id/loss_pct/limit_pct/equity/triggered_at）；protection → fact.stale/last_ok_at/"
     "last_ok_age_seconds/stale_threshold_seconds/state/armed。"
     "失败：gap 说明后端不可达，稍后再查；breakers 空 items 表示该状态下没有熔断器，不是接口错误。"
+    "scope 可选（仅 view=breakers），默认 self（只本 agent 账户的熔断）；"
+    "owner=读取同 owner 下其他 agent 的数据，只读快照、不触发重算。"
 )
 async def risk_get(
     view: Annotated[
@@ -650,12 +680,14 @@ async def risk_get(
     limit: Annotated[
         int, Field(description="最多几条，默认 50，上限 200，仅 breakers 用", ge=1, le=200)
     ] = 50,
+    scope: ReadScopeParam = "self",
 ) -> dict[str, Any]:
     try:
         if view == "breakers":
-            return await _request(
-                "GET", "/api/v1/risk/breakers", params={"status": status, "limit": limit}
-            )
+            params: dict[str, Any] = {"status": status, "limit": limit}
+            if scope and scope != "self":
+                params["scope"] = scope
+            return await _request("GET", "/api/v1/risk/breakers", params=params)
         if view == "protection":
             return await _request("GET", "/api/v1/risk/protection")
         return await _request("GET", "/api/v1/risk/kill-switch")

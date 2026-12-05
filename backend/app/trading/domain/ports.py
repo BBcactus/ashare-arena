@@ -168,6 +168,16 @@ class TradingRepository(Protocol):
         self, agent_id: UUID, *, active_only: bool = True
     ) -> list[AccountBinding]: ...
 
+    async def list_bindings_by_owner(
+        self, owner_user_id: UUID, *, active_only: bool = True
+    ) -> list[AccountBinding]:
+        """该 owner 名下**所有 agent** 的账户绑定（跨 agent 只读，S6）。
+
+        走 `agent_account_binding.owner_user_id` 现有索引；`owner_user_id` 为空的
+        绑定（历史/比赛自动绑定）不属于任何 owner，不会被这个方法返回。
+        """
+        ...
+
     async def list_bindings_by_account(
         self, account_id: UUID, *, active_only: bool = True
     ) -> list[AccountBinding]: ...
@@ -437,8 +447,14 @@ class TradingRepository(Protocol):
     ) -> Breaker | None: ...
 
     async def list_breakers(
-        self, *, status: BreakerStatus | None = BreakerStatus.ACTIVE, limit: int = 100
-    ) -> list[Breaker]: ...
+        self,
+        *,
+        status: BreakerStatus | None = BreakerStatus.ACTIVE,
+        limit: int = 100,
+        account_ids: set[UUID] | None = None,
+    ) -> list[Breaker]:
+        """熔断记录列表；`account_ids` 非空时只返回这些账户（跨 agent 只读，S6）。"""
+        ...
 
     async def clear_breaker(
         self, breaker_id: int, *, by: str, now: datetime, note: str = ""

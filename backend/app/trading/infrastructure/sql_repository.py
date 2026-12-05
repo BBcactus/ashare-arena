@@ -554,6 +554,23 @@ class SqlTradingRepository:
         rows = (await self.session.execute(stmt)).scalars().all()
         return [_binding(r) for r in rows]
 
+    async def list_bindings_by_owner(
+        self, owner_user_id: UUID, *, active_only: bool = True
+    ) -> list[AccountBinding]:
+        """该 owner 名下所有 agent 的绑定（跨 agent 只读，S6；走 `ix_..._owner`）。"""
+        stmt = select(AgentAccountBinding).where(
+            AgentAccountBinding.owner_user_id == owner_user_id
+        )
+        if active_only:
+            stmt = stmt.where(AgentAccountBinding.revoked_at.is_(None))
+        stmt = stmt.order_by(
+            AgentAccountBinding.is_default.desc(),
+            AgentAccountBinding.created_at.desc(),
+            AgentAccountBinding.id.desc(),
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return [_binding(r) for r in rows]
+
     async def list_bindings_by_account(
         self, account_id: UUID, *, active_only: bool = True
     ) -> list[AccountBinding]:
@@ -1576,11 +1593,17 @@ class SqlTradingRepository:
         return _breaker(row) if row is not None else None
 
     async def list_breakers(
-        self, *, status: BreakerStatus | None = BreakerStatus.ACTIVE, limit: int = 100
+        self,
+        *,
+        status: BreakerStatus | None = BreakerStatus.ACTIVE,
+        limit: int = 100,
+        account_ids: set[UUID] | None = None,
     ) -> list[Breaker]:
         stmt = select(RiskBreaker).order_by(RiskBreaker.id.desc()).limit(limit)
         if status is not None:
             stmt = stmt.where(RiskBreaker.status == str(status))
+        if account_ids is not None:
+            stmt = stmt.where(RiskBreaker.account_id.in_(account_ids))
         rows = (await self.session.execute(stmt)).scalars().all()
         return [_breaker(row) for row in rows]
 

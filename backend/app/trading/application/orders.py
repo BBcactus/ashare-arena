@@ -82,6 +82,7 @@ from app.trading.domain.models import (
 from app.trading.domain.ports import MarketReadPort, TradingRepository
 from app.trading.domain.price_band import check_price
 from app.trading.domain.rejections import scope_of
+from app.trading.domain.scope import READ_SCOPE_OWNER, ReadScope
 
 #: 角色闸门拒单码（item 111 / S2）：角色没开交易，开仓被最外层拒。
 #: **撤单与平仓不走这条**——见 `place_order` 里的判据与 `docs/role-kinds.md` §闸门。
@@ -245,6 +246,143 @@ async def can_access_account(
     if principal_id is not None:
         account = await repo.get_account(account_id)
         return account is not None and account.principal_id == principal_id
+    return True
+
+
+#: 跨 agent 只读审计动作名（S6）：谁（reader）读了同一 owner 下谁的哪个账户、用哪个工具。
+ACTION_CROSS_AGENT_READ = "account.cross_agent_read"
+
+
+async def _owner_binding_for_account(
+    repo: TradingRepository,
+    account_id: UUID,
+    *,
+    agent_id: UUID | None,
+    owner_user_id: UUID | None,
+) -> AccountBinding | None:
+    """`account_id` 是否**同 owner 下其他 agent** 的账户；是则返回那条绑定。
+
+    返回 `None` 的两种情况都落回普通读口径：自己的账户（`get_binding` 命中，不算跨
+    agent，也允许共用账户），或身份里没有 owner（平台公共 agent，不放大范围）。
+    """
+    if agent_id is None or owner_user_id is None:
+        return None
+    if await repo.get_binding(agent_id, account_id) is not None:
+        return None
+    bindings = await repo.list_bindings_by_owner(owner_user_id)
+    return next((b for b in bindings if b.account_id == account_id), None)
+
+
+async def audit_cross_agent_read(
+    repo: TradingRepository,
+    *,
+    reader_agent_id: UUID,
+    target_agent_id: UUID,
+    account_id: UUID,
+    tool: str,
+) -> None:
+    """跨 agent 只读落审计（append-only）：只读、不影响主流程。
+
+    `tool` 是 MCP 工具名（account_query / position_query / order_query / ledger_get /
+    risk_get），读方与工具名一起进 `detail`，事后可追「谁借只读越过了 agent 边界」。
+    """
+    await repo.add_audit(
+        AuditRecord(
+            actor_type="agent",
+            actor_id=str(reader_agent_id),
+            action=ACTION_CROSS_AGENT_READ,
+            result="success",
+            subject_type="account",
+            subject_id=str(account_id),
+            trace_id=ensure_trace_id(),
+            detail={
+                "reader_agent_id": str(reader_agent_id),
+                "target_agent_id": str(target_agent_id),
+                "account_id": str(account_id),
+                "tool": tool,
+            },
+        )
+    )
+
+
+async def resolve_read_account(
+    repo: TradingRepository,
+    settings: Settings,
+    principal_id: UUID | None = None,
+    *,
+    agent_id: UUID | None = None,
+    account_id: UUID | None = None,
+    scope: ReadScope = "self",
+    owner_user_id: UUID | None = None,
+    tool: str = "",
+) -> Account:
+    """**读路径**账户解析（S6 跨 agent 只读）。
+
+    `scope=self`（默认）与 `resolve_account` 完全一致，行为不变；`scope=owner` 时，
+    若 `account_id` 是**同一个 owner 名下其他 agent** 的账户，放行读取并落
+    `account.cross_agent_read` 审计。
+
+    写路径（下单 / 撤单 / 转账 / 调仓）只调 `resolve_account`，**永远不认 scope**：
+    `scope=owner` 不可能带出任何写操作。
+    """
+    if scope != READ_SCOPE_OWNER or account_id is None or agent_id is None or owner_user_id is None:
+        return await resolve_account(
+            repo, settings, principal_id, agent_id=agent_id, account_id=account_id
+        )
+    cross = await _owner_binding_for_account(
+        repo, account_id, agent_id=agent_id, owner_user_id=owner_user_id
+    )
+    if cross is None:
+        # 自己的账户 / 不同 owner：落回原口径（未绑定依旧是 404 account.not_found）。
+        return await resolve_account(
+            repo, settings, principal_id, agent_id=agent_id, account_id=account_id
+        )
+    account = await repo.get_account(account_id)
+    if account is None:
+        raise NotFound("账户不存在", code="account.not_found")
+    await audit_cross_agent_read(
+        repo,
+        reader_agent_id=agent_id,
+        target_agent_id=cross.agent_id,
+        account_id=account_id,
+        tool=tool,
+    )
+    return account
+
+
+async def can_read_account(
+    repo: TradingRepository,
+    account_id: UUID,
+    *,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
+    scope: ReadScope = "self",
+    owner_user_id: UUID | None = None,
+    tool: str = "",
+) -> bool:
+    """**读路径**归属校验（S6）：按单号/触发单号反查账户时用。
+
+    `scope=self` 与 `can_access_account` 一致；`scope=owner` 时同 owner 下其他 agent
+    的账户也放行，并落跨 agent 只读审计。
+    """
+    if scope != READ_SCOPE_OWNER or agent_id is None or owner_user_id is None:
+        return await can_access_account(
+            repo, account_id, principal_id=principal_id, agent_id=agent_id
+        )
+    cross = await _owner_binding_for_account(
+        repo, account_id, agent_id=agent_id, owner_user_id=owner_user_id
+    )
+    if cross is None:
+        return await can_access_account(
+            repo, account_id, principal_id=principal_id, agent_id=agent_id
+        )
+    await audit_cross_agent_read(
+        repo,
+        reader_agent_id=agent_id,
+        target_agent_id=cross.agent_id,
+        account_id=account_id,
+        tool=tool,
+    )
     return True
 
 

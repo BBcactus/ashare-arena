@@ -14,14 +14,17 @@ from app.shared.kernel.errors import DataUnavailable, NotFound
 from app.shared.kernel.result import ToolResult, ok
 from app.shared.kernel.time import now_cn
 from app.trading.application.orders import (
-    can_access_account,
+    audit_cross_agent_read,
+    can_read_account,
     default_account_for_agent,
     resolve_account,
+    resolve_read_account,
 )
 from app.trading.application.protection import trigger_payload
 from app.trading.domain.models import Account, Order, Position, QuoteView
 from app.trading.domain.ports import MarketReadPort, TradingRepository
 from app.trading.domain.position_metrics import position_metrics
+from app.trading.domain.scope import READ_SCOPE_OWNER, ReadScope
 from app.trading.domain.trigger import OrderTrigger, TriggerStatus
 
 
@@ -178,6 +181,9 @@ async def list_accounts(
     *,
     principal_id: UUID | None = None,
     agent_id: UUID | None = None,
+    scope: ReadScope = "self",
+    owner_user_id: UUID | None = None,
+    tool: str = "",
 ) -> ToolResult:
     """该 agent **全部未撤销绑定**的账户（多账户维度，item 159）。
 
@@ -185,24 +191,49 @@ async def list_accounts(
     比赛户带 `contest_id`。`is_default` 标出「不传 `account_id` 时命中的那个户」
     （只可能是个人户，见 `orders.resolve_account`）；没有个人户时所有项都是
     `is_default=false`，agent 每笔委托前先看它、并显式传 `account_id`。
+
+    `scope=owner` 时列出**同一个 `owner_user_id` 名下所有 agent** 的账户（S6 跨 agent
+    只读），并对读到的他人账户落 `account.cross_agent_read` 审计。
     """
     if agent_id is None:
         # 无 agent 身份（命令行/ dev 兜底）：只有一个 principal 账户，口径同 resolve_account。
         default = await resolve_account(repo, settings, principal_id)
         accounts = [default]
     else:
-        bindings = await repo.list_bindings_by_agent(agent_id)
+        if scope == READ_SCOPE_OWNER and owner_user_id is not None:
+            owner_scope = True
+            bindings = await repo.list_bindings_by_owner(owner_user_id)
+        else:
+            owner_scope = False
+            bindings = await repo.list_bindings_by_agent(agent_id)
         if not bindings:
             # 空列表会被 agent 当成「没有资金」，这里明确说「没绑户」（口径同 resolve_account）。
             raise NotFound("agent 尚未绑定任何证券账户，请先在「我的」页授权账户", code="account.not_bound")
         # 不能用 resolve_account 求默认户：没有个人户时它会按设计报 account.required，
         # 而列表接口恰恰要列出全部比赛户让 agent 自己选。
         default = await default_account_for_agent(repo, agent_id)
+        own_account_ids = (
+            {b.account_id for b in bindings if b.agent_id == agent_id} if owner_scope else set()
+        )
         accounts = []
+        seen_account_ids: set[UUID] = set()
         for binding in bindings:
+            # 共用账户在 owner 范围里有多条绑定，列表只出现一次。
+            if binding.account_id in seen_account_ids:
+                continue
+            seen_account_ids.add(binding.account_id)
             account = await repo.get_account(binding.account_id)
-            if account is not None:
-                accounts.append(account)
+            if account is None:
+                continue
+            accounts.append(account)
+            if owner_scope and binding.account_id not in own_account_ids:
+                await audit_cross_agent_read(
+                    repo,
+                    reader_agent_id=agent_id,
+                    target_agent_id=binding.agent_id,
+                    account_id=binding.account_id,
+                    tool=tool,
+                )
     items: list[dict] = []
     gaps: list[str] = []
     for account in accounts:
@@ -243,9 +274,19 @@ async def get_account(
     principal_id: UUID | None = None,
     agent_id: UUID | None = None,
     account_id: UUID | None = None,
+    scope: ReadScope = "self",
+    owner_user_id: UUID | None = None,
+    tool: str = "",
 ) -> ToolResult:
-    account = await resolve_account(
-        repo, settings, principal_id, agent_id=agent_id, account_id=account_id
+    account = await resolve_read_account(
+        repo,
+        settings,
+        principal_id,
+        agent_id=agent_id,
+        account_id=account_id,
+        scope=scope,
+        owner_user_id=owner_user_id,
+        tool=tool,
     )
     rows, gaps, market_value = await _positions_with_price(repo, market, account)
     fact = _account_payload(account, market_value)
@@ -262,9 +303,19 @@ async def list_positions(
     principal_id: UUID | None = None,
     agent_id: UUID | None = None,
     account_id: UUID | None = None,
+    scope: ReadScope = "self",
+    owner_user_id: UUID | None = None,
+    tool: str = "",
 ) -> ToolResult:
-    account = await resolve_account(
-        repo, settings, principal_id, agent_id=agent_id, account_id=account_id
+    account = await resolve_read_account(
+        repo,
+        settings,
+        principal_id,
+        agent_id=agent_id,
+        account_id=account_id,
+        scope=scope,
+        owner_user_id=owner_user_id,
+        tool=tool,
     )
     rows, gaps, _ = await _positions_with_price(repo, market, account, details=True)
     triggers = await repo.list_triggers_by_account(
@@ -302,10 +353,20 @@ async def list_triggers(
     principal_id: UUID | None = None,
     agent_id: UUID | None = None,
     account_id: UUID | None = None,
+    scope: ReadScope = "self",
+    owner_user_id: UUID | None = None,
+    tool: str = "",
 ) -> ToolResult:
     """服务端保护单查询（`order_query(kind="triggers")` 的读侧）。"""
-    account = await resolve_account(
-        repo, settings, principal_id, agent_id=agent_id, account_id=account_id
+    account = await resolve_read_account(
+        repo,
+        settings,
+        principal_id,
+        agent_id=agent_id,
+        account_id=account_id,
+        scope=scope,
+        owner_user_id=owner_user_id,
+        tool=tool,
     )
     parsed = [TriggerStatus(s) for s in statuses] if statuses else None
     triggers = await repo.list_triggers_by_account(
@@ -330,10 +391,19 @@ async def get_trigger(
     principal_id: UUID | None = None,
     agent_id: UUID | None = None,
     account_id: UUID | None = None,
+    scope: ReadScope = "self",
+    owner_user_id: UUID | None = None,
+    tool: str = "",
 ) -> ToolResult:
     trigger = await repo.get_trigger(trigger_id)
-    if trigger is None or not await can_access_account(
-        repo, trigger.account_id, principal_id=principal_id, agent_id=agent_id
+    if trigger is None or not await can_read_account(
+        repo,
+        trigger.account_id,
+        principal_id=principal_id,
+        agent_id=agent_id,
+        scope=scope,
+        owner_user_id=owner_user_id,
+        tool=tool,
     ):
         raise NotFound(f"触发单不存在: {trigger_id}", code="trigger.not_found")
     if account_id is not None and trigger.account_id != account_id:
@@ -357,11 +427,21 @@ async def list_orders(
     principal_id: UUID | None = None,
     agent_id: UUID | None = None,
     account_id: UUID | None = None,
+    scope: ReadScope = "self",
+    owner_user_id: UUID | None = None,
+    tool: str = "",
 ) -> ToolResult:
     from app.trading.domain.models import OrderStatus
 
-    account = await resolve_account(
-        repo, settings, principal_id, agent_id=agent_id, account_id=account_id
+    account = await resolve_read_account(
+        repo,
+        settings,
+        principal_id,
+        agent_id=agent_id,
+        account_id=account_id,
+        scope=scope,
+        owner_user_id=owner_user_id,
+        tool=tool,
     )
     parsed = [OrderStatus(s) for s in statuses] if statuses else None
     orders = await repo.list_orders(account.id, statuses=parsed, limit=limit)
@@ -384,9 +464,19 @@ async def list_trades(
     principal_id: UUID | None = None,
     agent_id: UUID | None = None,
     account_id: UUID | None = None,
+    scope: ReadScope = "self",
+    owner_user_id: UUID | None = None,
+    tool: str = "",
 ) -> ToolResult:
-    account = await resolve_account(
-        repo, settings, principal_id, agent_id=agent_id, account_id=account_id
+    account = await resolve_read_account(
+        repo,
+        settings,
+        principal_id,
+        agent_id=agent_id,
+        account_id=account_id,
+        scope=scope,
+        owner_user_id=owner_user_id,
+        tool=tool,
     )
     trades = await repo.list_trades(account.id, limit=limit)
     return ok(
@@ -408,11 +498,20 @@ async def get_order(
     principal_id: UUID | None = None,
     agent_id: UUID | None = None,
     account_id: UUID | None = None,
+    scope: ReadScope = "self",
+    owner_user_id: UUID | None = None,
+    tool: str = "",
 ) -> ToolResult:
     order = await repo.get_order(order_id)
     # 别人的单一律「不存在」：不暴露「单号存在但你没权限」（防枚举）
-    if order is None or not await can_access_account(
-        repo, order.account_id, principal_id=principal_id, agent_id=agent_id
+    if order is None or not await can_read_account(
+        repo,
+        order.account_id,
+        principal_id=principal_id,
+        agent_id=agent_id,
+        scope=scope,
+        owner_user_id=owner_user_id,
+        tool=tool,
     ):
         raise NotFound(f"委托不存在: {order_id}", code="order.not_found")
     # 传了 account_id 就是「我在这个户上查这笔单」：单子不在这户也一律「不存在」，

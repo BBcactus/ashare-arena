@@ -539,24 +539,31 @@ ISO 时间列表）、`retry_wait_seconds`（本周未成功时的退避冷却�
 > 不能取「界面当前停在哪」（item 157 已删掉全局选中 agent 这个兜底）。
 > 账户没绑定 agent 时 `accountTradeScope()` 返回 `null`：查询不发、下单禁用，**不退化成不带 header**（否则后端按 principal 的默认账户解析，返回另一个账户的数据）。
 
+> **跨 agent 只读（S6，owner 2026-12-06 定案）**：上面这些读接口都接受可选 `scope`（`self` 默认 / `owner`）。
+> `scope=owner` 时按请求方 agent 的 `owner_user_id` 扩大范围，能读到**同一个 owner 名下其他 agent**
+> 绑定的账户、持仓、委托、成交、流水与风控快照；读了他人账户会落审计事件
+> `account.cross_agent_read`（`actor_type=agent`，detail 带读方/被读方 agent 与账户、工具名），只读、不影响主流程。
+> **跨 owner 一律 404**（`account.not_found`）；写路径（下单/撤单/转账/调仓）**不认 scope**，仍只作用于自己绑定的账户，
+> 两道既有闸门（非交易角色拒开仓、操作他人账户被拒）不动。
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/portfolio/accounts` | **账户维度列表**（item 159）：只列自己绑的未撤销账户，每项 `account_id/name/source/contest_id/cash/equity/position_count/is_default/rules/playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null）；`is_default` 只可能标在个人账户上，只有比赛户时全为 `false`（item 376）；没绑过返回 404 `account.not_bound` |
-| GET | `/portfolio/account?account_id=` | 资金三态（cash/frozen/available/withdrawable/equity），回显 `account_id/account_name/source` + 账户生效打法 `playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null） |
+| GET | `/portfolio/accounts?scope=` | **账户维度列表**（item 159）：只列自己绑的未撤销账户，每项 `account_id/name/source/contest_id/cash/equity/position_count/is_default/rules/playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null）；`is_default` 只可能标在个人账户上，只有比赛户时全为 `false`（item 376）；没绑过返回 404 `account.not_bound` |
+| GET | `/portfolio/account?account_id=&scope=` | 资金三态（cash/frozen/available/withdrawable/equity），回显 `account_id/account_name/source` + 账户生效打法 `playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null） |
 | PUT | `/agent/accounts/{account_id}/playbook` | **agent 通道**设/清账户主打法（MCP `account_playbook_bind`）：body 同 owner 口；只能改**自己 active 绑定的账户**（否则 404 `account.not_found`），且打法必须在该账户白名单内；返回与 owner 口一致 |
-| GET | `/portfolio/position?account_id=` | 持仓列表，fact 带 `account_id/account_name/source/contest_id`；每行另有 `protected_qty`（服务端保护单逻辑预留，按 OCO 组去重）/`unprotected_qty`/`protection[]`（`trigger_id/kind/status/qty/reserved_qty/oco_group/stop_price/take_profit_price/last_block_reason`） |
-| GET | `/portfolio/trigger?status=&limit=&account_id=` | 触发单（保护单）列表：`status` 可多值（`pending_fill/armed/paused/firing/child_live/filled/cancelled/expired/rejected`），默认全部；fact 回显 `account_id/account_name/source` + `items[]` |
-| GET | `/trigger/{id}?account_id=` | 单条触发单；不属于自己 → 404 `trigger.not_found` |
+| GET | `/portfolio/position?account_id=&scope=` | 持仓列表，fact 带 `account_id/account_name/source/contest_id`；每行另有 `protected_qty`（服务端保护单逻辑预留，按 OCO 组去重）/`unprotected_qty`/`protection[]`（`trigger_id/kind/status/qty/reserved_qty/oco_group/stop_price/take_profit_price/last_block_reason`） |
+| GET | `/portfolio/trigger?status=&limit=&account_id=&scope=` | 触发单（保护单）列表：`status` 可多值（`pending_fill/armed/paused/firing/child_live/filled/cancelled/expired/rejected`），默认全部；fact 回显 `account_id/account_name/source` + `items[]` |
+| GET | `/trigger/{id}?account_id=&scope=` | 单条触发单；不属于自己 → 404 `trigger.not_found` |
 | POST | `/trigger/{id}/cancel` | 撤保护单：body `{oco=true?, reason?, account_id?}`；`oco=true`（默认）整组撤、`false` 只撤该腿；只能撤 `pending_fill/armed/paused`，`firing/child_live` 起来后 409 `trigger.not_cancellable` |
-| GET | `/portfolio/order?status=&date=&account_id=` | 当日委托，同上回显 |
-| GET | `/portfolio/trade?date=&account_id=` | 当日成交，同上回显 |
-| GET | `/portfolio/order/{id}?account_id=` | 单笔委托（`account_id` 与委托账户不一致 → 404 `order.not_found`） |
+| GET | `/portfolio/order?status=&date=&account_id=&scope=` | 当日委托，同上回显 |
+| GET | `/portfolio/trade?date=&account_id=&scope=` | 当日成交，同上回显 |
+| GET | `/portfolio/order/{id}?account_id=&scope=` | 单笔委托（`account_id` 与委托账户不一致 → 404 `order.not_found`） |
 | POST | `/order` | 下单（body 可选 `account_id`：不传只兜底到个人默认账户，比赛账户必须显式传，否则 422 `account.required`；走风控前置：角色闸门 → 比赛账户闸门 → kill_switch → 时段/auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → 账户规则（板块/打法，只拦 BUY）→ **agent 自设规则**（`rule.max_position_pct` / `rule.no_buy_after_limit_up` / `rule.forbid_board_buy` / `rule.stop_loss` / `rule.max_orders_per_day`，只拦 BUY）→ mandate，返回已入队；带 protect 时 fact 多一个 `protection` 块：`oco_group/trigger_ids/status/stop_price/take_profit_price`） |
 | POST | `/order/{id}/cancel` | 撤单（异步受理；body 可选 `account_id`，与委托账户不一致 → 404 `order.not_found`） |
 | GET | `/rules` | **agent 通道**列出自己的交易规则（含停用）+ `supported_types` 参数目录；规则归 apikey 对应 agent，看不到别人的（MCP `rule_list`） |
 | POST | `/rules` | **agent 通道**新增一条规则：body `{rule_type, params?, note?}`，参数按类型严格校验（未知键 422 `rule.invalid_params`）；同类型已存在 409 `rule.duplicate`，每 agent 最多 20 条 `rule.limit`；写审计 `rule_add`（MCP `rule_add`） |
 | DELETE | `/rules/{rule_id}` | **agent 通道**删除自己的一条规则；不存在或非本人 404 `rule.not_found`；写审计 `rule_remove`（MCP `rule_remove`） |
-| GET | `/risk/breakers?status=active\|cleared\|all&limit=` | 熔断列表（默认只看生效中的） |
+| GET | `/risk/breakers?status=active\|cleared\|all&limit=&scope=` | 熔断列表（默认只看生效中的；`scope=owner` 时按 owner 名下账户过滤） |
 | GET | `/risk/protection` | 触发引擎健康（`state/last_ok_at/last_ok_age_seconds/stale/stale_threshold_seconds/armed/fired/blocked/errors/last_error`）；`stale=true` 表示连续 >2 个撮合周期没成功，带 `protect` 的新 BUY 会被拒 `risk.protection_unavailable` |
 
 | GET | `/risk/kill-switch` | 全局紧急停止状态（`enabled/by/reason/since`，前端横幅用） |

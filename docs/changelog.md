@@ -11,6 +11,35 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：工具全放开 · S6 跨 agent 只读（2026-12-06）
+
+- **为什么**：S1 把所有 MCP 工具对全部 agent 放开后，agent 能「看见」别人的账户 id 却查不到数——读用例只认
+  「本 agent 自己绑定的账户」。owner 2026-12-06 定案：跨 agent 数据访问 = **同 owner 下互相只读**，
+  边界只留 `owner_user_id`（同一 owner 名下 agent 可读彼此账户/持仓/委托/成交/流水/风控快照，跨 owner 一律 404），
+  写路径完全不动（非交易角色拒开仓、操作他人账户被拒两道闸门原样保留）。
+- **改了什么**：
+  - **端口**（`backend/app/trading/domain/ports.py`）：`TradingRepository` 新增
+    `list_bindings_by_owner(owner_user_id, *, active_only=True)`，复用 `agent_account_binding` 的
+    `ix_agent_account_binding_owner` 索引；`list_breakers` 加 `account_ids` 过滤参数。
+  - **SQL 实现**（`backend/app/trading/infrastructure/sql_repository.py`）：按 `owner_user_id` 查全部未撤销绑定；
+    `list_breakers` 按账户集合过滤。
+  - **读用例**（`backend/app/trading/application/portfolio.py` + `orders.py`）：账户列表/资金/持仓/触发单/委托/成交/
+    流水都接受 `scope: "self" | "owner"`（默认 `self`），`owner` 时用 `list_bindings_by_owner` 扩范围；
+    命中他人账户时落审计事件 `account.cross_agent_read`（`actor_type=agent`，detail 带读方/被读方 agent 与账户、工具名），
+    只读、不影响主流程。新增 `domain/scope.py` 定义 `ReadScope`。
+  - **写路径不动**：`resolve_account` / `can_access_account` 一行未改，`scope` 不进入下单/撤单链路。
+  - **REST**（`backend/app/trading/api/routes.py`）：各读路由加 `scope` 查询参数（默认 `self`）；
+    `/risk/breakers` 也支持 `scope=owner`（只读快照，不触发重算）。
+  - **MCP**（`backend/app/agent/api/mcp_server.py`）：`account_query` / `position_query` / `order_query` /
+    `ledger_get` / `risk_get` 加 `scope` 参数并在 description 写明「owner=读取同 owner 下其他 agent 的数据，只读」。
+  - **测试**（`backend/tests/test_cross_agent_read.py`）：self 默认不变、owner 读他人账户成功、跨 owner 404、
+    写路径不受 scope 影响、审计落账、列表去重。
+- **验证**：`ruff check` 全绿；`pytest` 相关 216 passed（含新增 6 例）；`mypy` 改动文件零新增错误
+  （仅剩 `Account.id: UUID | None` 等预存在告警，已用 `git show HEAD` 对比确认）；`scripts/check_docs.py` 0/0；
+  `alembic heads` 单头（本片无 schema 变更，不加迁移）。
+- **剩余风险**：比赛自动绑定 `_ensure_binding`（`backend/app/competition/infrastructure/adapters.py`）创建绑定时不写
+  `owner_user_id`（NULL），故比赛账户在 `scope=owner` 下读不到，需后续片补回填。
+
 ### ✅ 已落地：工具全放开 · S4 用户工具页 + S5 admin 工具页与交易开关（2026-12-06）
 
 - **为什么**：S1 已把工具清单改成全量（每项 `visible=true`、`counts.hidden/locked` 恒 0），但前端仍按
