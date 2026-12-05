@@ -57,6 +57,10 @@ _DYNAMIC_SITES: dict[str, str] = {
         "触发事件统一出口：类型固定，但 severity 按触发 kind 覆盖（oco_stop/stop_loss=P0，"
         "其余 P1，执行链 §8.2）"
     ),
+    "app/marketdata/application/collect_news.py:CollectNews._publish_flash": (
+        "资讯分级：severity 取 `classify_news_severity` 按标题/正文算出的 item.severity，"
+        "由 test_news_severity 守；目录只兜底，不该覆盖分级结果"
+    ),
 }
 
 

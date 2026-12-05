@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：交易复盘事件（片 A · 自主进化 Phase 1）（2026-12-05）
+
+- **为什么**：`schedule.reflect` 只是 agent 自己声明的时点，payload 里没有任何成绩，agent 复盘只能写「我觉得还行」。要让「交易越做越准」可训练，第一步是复盘时有账本数字可依：当日收益（剔除出入金）、回撤、逐笔成交盈亏、当前持仓、比赛名次、沪深 300 基准与超额。本片只做「复盘有数据」，规则硬约束留片 B。
+- **改了什么**：
+  - **事件登记**（`backend/app/shared/events/domain/catalog.py`）：新增 `schedule.trading_review`（P2，`origin=scheduler`，中文名「交易复盘」）。`SCHEDULE_TYPES` 自动收录，`wake_schedule(event_type=...)` 可自排（自排只有议程 payload，没有成绩包，prompt 明确提示用读工具自查）。
+  - **投递口径**（`backend/app/agent/application/trading_review.py` + `backend/app/main.py`）：新日终任务 `trading-review`，交易日 **15:45**（排在 `equity-close` 15:40 之后，收益要相邻两天快照才成立），只投给**当日有成交**的在册 agent（无成交不必复盘，省注意力预算，也不逼 agent 对空账本编结论）。按「类型 + agent + 上海日期」去重；单个 agent 投递失败只告警不拖垮整批；非交易日直接 0。复盘不要求 agent 回复，`wake_done outcome=noop` 是合法收尾。
+  - **成绩包组装**（`backend/app/agent/infrastructure/trading_review_repository.py`，端口 `TradingReviewPort` 在 `app/agent/domain/ports.py`）：全部从现有表只读组装，不落新表——收益/回撤取 `account_equity_daily`（相邻交易日，`pnl_measures` 剔除出入金），逐笔成交取 `oms_trade`（含费移动加权成本算卖出实现盈亏，**逐笔**而非日历的按代码合并），持仓取 `oms_position` + 当日不复权收盘价，名次取 `leaderboard_snapshot`（`table()` 投影跨域只读），基准取 `index_kline` 的 `hs300` 最近两根日线。缺快照/缺收盘价/缺榜单都写 `gaps`，字段留 `null` 不用 0 冒充；成交 >200 笔、持仓 >60 只截断并记 gap、指到 `trade_list` / `position_query`。
+  - **prompt 层**（`backend/app/agent/listener/prompt.py`）：新增动态段「本轮任务：复盘今天的交易」（与 `schedule.housekeeping` 同机制，全量与续用两条路径都补，静态 system 不出现），渲染当日成绩、逐笔成交、持仓、缺口；指令要求先看亏的那几笔并归因（方向错 / 买卖点差 / 仓位过大 / 纯运气），赢的也区分判断与运气，提炼 1–2 条能照着做的规则，落长期记忆（若已有 `rule_add` 则落可硬约束规则），最后 `wake_done` 收尾。`EVENT_PLAYBOOKS` 加精确键，`_directive_lines` 加分支只给一句指引、不再把整段 payload 按 dict repr 贴一遍。
+  - **工具描述**（`backend/app/agent/api/mcp_server.py`）：`wake_schedule` 的 `event_type` 列举补 `schedule.trading_review`，并说明平台自动投递与自排不带成绩包的区别。
+  - **测试**：`backend/tests/test_trading_review.py`（9 个用例：只投有成交者 / 非交易日不发 / 无成交不发 / 同日重跑同 dedupe / 只计新建事件 / catalog 登记 / 逐笔含费盈亏 / prompt 带成绩与指令且静态段不含 / 缺口显示 `—` 不补 0）。另在 `tests/test_event_catalog.py` 的动态构造点登记簿补 `CollectNews._publish_flash`（severity 由资讯分级规则算，属真实动态点，原先漏登记导致该门禁在 develop 上就红）。
+- **验证**（2026-12-05，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：`pytest tests/test_trading_review.py tests/test_schedule_events.py tests/test_event_catalog.py tests/test_event_render.py tests/test_scheduler.py tests/test_memory_housekeeping.py tests/test_listener.py tests/test_news_severity.py -q` → **204 passed**；`ruff check` 改动 8 文件 → **All checks passed**；`mypy` 新增两文件 → 自身 0 错误（导入链上 `domain/models.py` 与 `publish.py` 的 4 条既有基线错误不属本改动）；`python scripts/check_docs.py` → **0 error 0 warning**。
+- **未做**：教训「硬约束」（`rule_add` 等规则落点）属片 B；agent 自排的 `schedule.trading_review` 不带成绩包（只提示自查）；回撤取「最差账户近 60 交易日高点回撤」，没有组合级资金加权回撤；未回填历史复盘事件。
+
 ### ✅ 已落地：记忆检索工具 `memory_search`（自主进化 Phase 3 · 片 C）（2026-12-05）
 
 - **为什么**：agent 的记忆已经是 `MEMORY.md` 索引 + `memory/<topic>.md` 主题文件（item 435 结构化），但做决定前只能整目录 Read/Grep，翻不全、也容易只看到最近改过的那份；缺一个「按关键词 / 标签 / 状态」的确定性检索入口，让 agent 先接上自己记过的结论（风控口径、踩过的坑、某只票的判断）再决策。

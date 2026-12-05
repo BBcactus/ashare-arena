@@ -742,3 +742,25 @@ class CalendarPortfolioPort(Protocol):
     """日历按所选日读取账户权益及历史持仓。"""
 
     async def portfolio_for_day(self, agent_ids: list[UUID], day: date) -> dict: ...
+
+
+class TradingReviewPort(Protocol):
+    """交易复盘的只读聚合端口：成交 → 成绩 + 持仓 + 名次 + 基准。
+
+    为什么单独一个端口：复盘要跨 trading / competition / marketdata 三张表，
+    但 agent 应用层只该拿「已经组装好的当日事实」，不该知道哪张表在哪一层。
+    读失败必须转成 `gaps`（缺数据不当 0），不能抛到调度器。
+    """
+
+    async def agents_with_trades(
+        self, day: date, agent_ids: list[UUID]
+    ) -> list[UUID]:
+        """在 `agent_ids` 中筛出当日（北京时间日界）有成交的 agent。"""
+        ...
+
+    async def review_for_agents(
+        self, agent_ids: list[UUID], day: date
+    ) -> list[dict]:
+        """每个 agent 一条复盘事实包；`agent_id` 键是字符串，便于直接进 payload。"""
+        ...
+

@@ -19,6 +19,12 @@ AGENT_REPLY_TYPE = "agent.reply"
 #: 也会被叫醒整理一次；agent 仍可用 `wake_schedule` 自己加时点。
 HOUSEKEEPING_EVENT_TYPE = "schedule.housekeeping"
 
+#: 平台排定的「交易复盘」节律（片 A · 自主进化 Phase 1）。与 `schedule.reflect`
+#: 的区别：`reflect` 是 agent 自己声明的时点、payload 只有议程信息；这一条由平台在
+#: 日终权益快照之后投递，payload 带当日客观成绩（收益/回撤/成交/持仓/名次/基准），
+#: 让复盘有数据可依，而不是「我觉得还行」。只投给当日有成交的 active agent。
+TRADING_REVIEW_EVENT_TYPE = "schedule.trading_review"
+
 # type -> 默认 severity（0=P0 1=P1 2=P2）
 EVENT_SEVERITY: dict[str, int] = {
     # market（行情）
@@ -76,6 +82,9 @@ EVENT_SEVERITY: dict[str, int] = {
     # 记忆整理：平台每天收盘后兜底投递（P2，不抢盘后复盘/研究的通道；只投给
     # 对应 agent，撞预算闸就等下一次）。agent 也可以自己用 wake_schedule 加时点。
     "schedule.housekeeping": int(Severity.P2),
+    # 交易复盘：平台在日终权益快照之后（15:45）投给当日有成交的 agent。P2 与
+    # housekeeping 同档：它是「收盘后该做的事」，不抢 P0/P1 的风控与行情通道。
+    "schedule.trading_review": int(Severity.P2),
     # system（系统）
     "system.kill_switch": int(Severity.P0),
     # 执行端失联（item 204）：listener 心跳停超阈值由后台巡检产出，定向给该 agent 并
@@ -221,6 +230,10 @@ EVENT_LABELS: dict[str, EventLabel] = {
         "记忆整理",
         "平台排定的长期记忆整理时点到了（收盘后每天一次，去噪/归档过期/合并矛盾）",
     ),
+    "schedule.trading_review": EventLabel(
+        "交易复盘",
+        "收盘后平台推送当日客观成绩（收益/回撤/成交/持仓/名次/基准），只投给当日有成交的 agent",
+    ),
     # system（系统）
     "system.kill_switch": EventLabel("熔断开关", "kill switch 置位或解除"),
     "system.listener_lost": EventLabel(
@@ -333,6 +346,7 @@ EVENT_ORIGINS: dict[str, str] = {
     "schedule.reflect": "scheduler",
     "schedule.research": "scheduler",
     "schedule.housekeeping": "scheduler",
+    "schedule.trading_review": "scheduler",
     # system（系统）——人工翻开关 / 平台巡检
     "system.kill_switch": "human",
     "system.listener_lost": "rule",

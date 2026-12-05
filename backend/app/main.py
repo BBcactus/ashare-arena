@@ -39,6 +39,7 @@ from app.agent.api.routes import router as agent_router
 from app.agent.api.tasks_routes import router as tasks_router
 from app.agent.application.context_cleanup import PurgeAgentContext
 from app.agent.application.housekeeping import DispatchMemoryHousekeeping
+from app.agent.application.trading_review import DispatchTradingReview
 from app.agent.application.wake import AgendaDispatcher, ExpirePlans
 from app.agent.application.watch_evaluator import EvaluateWatches
 from app.agent.infrastructure.context_cleanup_repository import (
@@ -46,6 +47,9 @@ from app.agent.infrastructure.context_cleanup_repository import (
 )
 from app.agent.infrastructure.local_tools import ensure_local_tools_entry
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
+from app.agent.infrastructure.trading_review_repository import (
+    SqlTradingReviewRepository,
+)
 from app.agent.infrastructure.watch_quotes import MarketWatchQuoteAdapter
 from app.agent.infrastructure.watch_subjects import (
     MarketWatchBreadthAdapter,
@@ -852,6 +856,22 @@ async def lifespan(app: FastAPI):
             return await SnapshotDailyEquity(repo, trading.market).execute()
 
     scheduler.add_daily_job("equity-close", time(15, 40), _snapshot_daily_equity)
+
+    # 交易复盘（片 A）：日终权益快照（15:40）落定后 5 分钟，把当日成绩投给**当日有成交**
+    # 的 active agent。收益要相邻两个交易日快照才成立，所以不能排在 equity-close 之前；
+    # 没有成交不投——复盘要有数据，不为空账本编结论。
+    async def _dispatch_trading_review() -> dict:
+        async with session_scope() as session:
+            events = SqlEventStore(session)
+            sent = await DispatchTradingReview(
+                SqlIdentityRepository(session),
+                SqlTradingReviewRepository(session),
+                events,
+                PublishEvent(events),  # schedule.* 带 payload.target_agent_id → 只投对应 agent
+            ).execute()
+        return {"agents": sent}
+
+    scheduler.add_daily_job("trading-review", time(15, 45), _dispatch_trading_review)
 
     # 记忆整理（owner 2026-12-05）：平台每天收盘后兜底给每个在册 agent 投一条
     # `schedule.housekeeping`，保证「整理长期记忆」不依赖 agent 自己记得排议程。

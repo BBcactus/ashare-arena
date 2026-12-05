@@ -40,7 +40,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.agent.listener.market_bulletin import batch_lines, market_lines
-from app.shared.events.domain.catalog import HOUSEKEEPING_EVENT_TYPE
+from app.shared.events.domain.catalog import (
+    HOUSEKEEPING_EVENT_TYPE,
+    TRADING_REVIEW_EVENT_TYPE,
+)
 from app.shared.events.domain.config_diff import CONFIG_FIELDS
 from app.shared.kernel.capabilities import CAP_ALL, can_trade
 from app.shared.kernel.trading_rules import MARKET_LABELS, Board
@@ -194,6 +197,11 @@ EVENT_PLAYBOOKS: dict[str, str] = {
         "定时节律唤醒：这是你自己排的检查点，没有外部事件。\n"
         "- 按这个时间点该做的事走（盘前定调 / 盘中巡检 / 盘后复盘），做完排下一次唤醒。\n"
         "- 该时点没有值得动的，直接收尾。"
+    ),
+    "schedule.trading_review": (
+        "收盘复盘轮：平台把今天的成交、收益、回撤、持仓、名次一起送来了，任务在下方「本轮任务」段。\n"
+        "- 这一轮不交易：收盘后下单没有意义，只做归因与教训沉淀。\n"
+        "- 自排的 `schedule.trading_review` 不带成绩包，先用读工具把当天事实查出来再复盘。"
     ),
     "default": (
         "按你的角色与计划处理这一轮：先看事实（读工具），再判断要不要动作。\n"
@@ -1667,6 +1675,9 @@ def _directive_lines(ctx: WakeContext) -> list[str]:
         # 配置/资金事件已经渲染成结构化增量块（`config_delta` / `capital_delta`）：
         # 再把原始 payload 按 dict repr 贴一遍，既是重复又是机器话（§5.5 / §5.8.4）。
         return ["- 本次变更的细节见下方增量块（不要照抄字段名，读结论）。"]
+    if ctx.event_type == TRADING_REVIEW_EVENT_TYPE:
+        # 成绩包很长、且已渲染成「本轮任务」段：这里只给一句指引，不贴 dict repr。
+        return ["- 今天有成交，平台带了当日成绩包；复盘任务见下方「本轮任务：复盘今天的交易」段。"]
     if ctx.event_payload:
         return [f"- 事件内容：`{ctx.event_payload}`"]
     return []
@@ -1900,6 +1911,135 @@ def _memory_housekeeping(ctx: WakeContext) -> str:
         "「删除 N 条 / 合并 N 条 / 归档 N 个主题」；检查过但没需要动的，"
         "`outcome=noop` 并说明看了哪些文件。"
     )
+
+
+#: 收盘复盘轮（片 A，owner 2026-12-05）。同 housekeeping：**必须走动态段**。平台推送的
+#: `schedule.trading_review` 多半落在已存在的会话上（`--resume` 只发动态段），写进静态
+#: playbook 只在建会话时生效一次；playbook 里只留一句「任务在下方」。
+TRADING_REVIEW_TITLE = "## 本轮任务：复盘今天的交易"
+
+
+def _trading_review(ctx: WakeContext) -> str:
+    """`schedule.trading_review` 当轮的复盘指令 + 平台算好的成绩包。
+
+    成绩全部由 `DispatchTradingReview` 从账本/榜单/指数日线算出（见
+    `app/agent/infrastructure/trading_review_repository.py`）。这里只做展示，不改数：
+    缺的字段写「—」，并在「缺口」里说明为什么算不出来——复盘宁可少一个数字，
+    也不要让 agent 拿 0 去推原因。
+    """
+    if ctx.event_type != TRADING_REVIEW_EVENT_TYPE:
+        return ""
+    payload = ctx.event_payload if isinstance(ctx.event_payload, dict) else {}
+    performance = payload.get("performance") if isinstance(payload.get("performance"), dict) else {}
+    drawdown = payload.get("drawdown") if isinstance(payload.get("drawdown"), dict) else {}
+    benchmark = payload.get("benchmark") if isinstance(payload.get("benchmark"), dict) else {}
+    accounts = payload.get("accounts") if isinstance(payload.get("accounts"), list) else []
+    trades = payload.get("trades") if isinstance(payload.get("trades"), list) else []
+    positions = payload.get("positions") if isinstance(payload.get("positions"), list) else []
+    ranks = payload.get("ranks") if isinstance(payload.get("ranks"), list) else []
+    gaps = payload.get("gaps") if isinstance(payload.get("gaps"), list) else []
+
+    lines = [
+        f"{TRADING_REVIEW_TITLE}\n",
+        (
+            "平台把今天收盘后的客观成绩放在下面（账本口径，收益已剔除出入金）。"
+            "数字算不出来的写在「缺口」里——缺口就是缺口，不要自己补 0 再归因。"
+            "这一轮不交易，只做复盘与教训沉淀。\n"
+        ),
+        "### 当日成绩",
+        (
+            f"- 收益：{_fmt_pct(performance.get('return_pct'))}"
+            f"（剔除出入金）｜权益 {_fmt_amount(performance.get('equity_close'))}"
+        ),
+        (
+            f"- 基准：{benchmark.get('name') or '沪深300'} {_fmt_pct(benchmark.get('change_pct'))}"
+            f"｜超额 {_fmt_pct(payload.get('excess_pct'))}"
+            "（超额 = 你的收益 − 基准涨跌；跑输不代表策略错，跑赢也不代表策略对）"
+        ),
+        f"- 回撤：{_fmt_pct(drawdown.get('pct'))}"
+        + (f"（最差账户 {drawdown.get('account_name')}）" if drawdown.get("account_name") else ""),
+    ]
+    if ranks:
+        for rank in ranks:
+            if not isinstance(rank, dict):
+                continue
+            lines.append(
+                f"- 名次：{rank.get('contest_name') or '比赛'} 第 {rank.get('rank')}"
+                f"/{rank.get('total_entries') if rank.get('total_entries') is not None else '—'}"
+                f"（累计收益 {_fmt_pct(rank.get('return_pct'))}）"
+            )
+    else:
+        lines.append("- 名次：今天没有赛事榜单（未参赛或榜单未写入）")
+    if len(accounts) > 1:
+        lines.append("- 分账户：")
+        for account in accounts:
+            if not isinstance(account, dict):
+                continue
+            pnl = account.get("pnl") if isinstance(account.get("pnl"), dict) else {}
+            lines.append(
+                f"  - {account.get('name') or account.get('account_id')}："
+                f"{_fmt_pct(pnl.get('return_pct'))}｜权益 {_fmt_amount(account.get('equity_close'))}"
+            )
+
+    lines.append("\n### 逐笔成交")
+    if trades:
+        for trade in trades:
+            if not isinstance(trade, dict):
+                continue
+            realized = trade.get("realized_pnl")
+            result = (
+                "建仓/加仓，卖出时才知道这笔的盈亏"
+                if not trade.get("side") or str(trade.get("side")).lower() in {"buy", "买", "买入"}
+                else f"实现盈亏 {_fmt_amount(realized, signed=True)}（{_fmt_pct(trade.get('realized_pct'))}）"
+                if realized is not None
+                else "实现盈亏算不出来（成本依据缺失）"
+            )
+            lines.append(
+                f"- {_fmt_clock(trade.get('traded_at'))} "
+                f"{'买入' if str(trade.get('side')).lower() in {'buy', '买', '买入'} else '卖出'} "
+                f"{trade.get('code')} {trade.get('name') or ''} {trade.get('qty')} 股 "
+                f"@{trade.get('price')}｜金额 {_fmt_amount(trade.get('amount'))}"
+                f"｜费用 {_fmt_amount(trade.get('fee'))}｜{result}"
+            )
+    else:
+        lines.append("- 今天没有成交（无成交不投这条复盘；若你收到了，说明是自排的）")
+
+    lines.append("\n### 当前持仓")
+    if positions:
+        for position in positions:
+            if not isinstance(position, dict):
+                continue
+            lines.append(
+                f"- {position.get('code')} {position.get('name') or ''} "
+                f"{position.get('qty')} 股（可卖 {position.get('available_qty')}）"
+                f"｜成本 {position.get('cost_price')}｜收盘 {position.get('close_price') or '—'}"
+                f"｜市值 {_fmt_amount(position.get('market_value'))}"
+                f"｜浮动盈亏 {_fmt_amount(position.get('unrealized_pnl'), signed=True)}"
+                f"（{_fmt_pct(position.get('unrealized_pct'))}）"
+            )
+    else:
+        lines.append("- 空仓")
+
+    if gaps:
+        lines.append("\n### 缺口（这些数字本轮算不出来，别猜）")
+        lines.extend(f"- {gap}" for gap in gaps[:8])
+
+    lines.append(
+        "\n### 怎么复盘（按顺序做完再收尾）\n"
+        "1. **先看亏的那几笔**：对照上面的成交价与当日指数/板块涨跌，判断亏损属于哪一类——"
+        "方向错（看空却买、追高）、买点/卖点差（同方向但进晚/出早）、仓位过大（判断对但亏得多）、"
+        "还是纯运气（大盘/板块整体反向）。不要写「行情不好」这种放之四海皆准的结论。\n"
+        "2. **赢的也看一遍**：赚的是判断对，还是运气（指数普涨/板块跟风）？只有能复述"
+        "「我当时依据什么、下次同样依据还成立吗」的，才算可复制的经验。\n"
+        "3. **提炼 1–2 条能照着做的规则**：写成「什么条件下做什么/不做什么」，"
+        "带今天的成交或数据作证据；空泛的「要谨慎」不算教训。\n"
+        "4. **落教训**：把结论写进你的长期记忆（主题文件 + `MEMORY.md` 索引）；"
+        "如果工具清单里有 `rule_add`（可硬约束的规则），把能机械执行的写成规则，没有就只落记忆。\n"
+        "5. **收尾**：用 `wake_done` 收尾。复盘有产出用 `outcome=acted`，summary 写"
+        "「今日 N 笔、收益 X%、提炼 K 条教训」；看了一遍但今天确实没有值得总结的，"
+        "`outcome=noop` 也可以——复盘不强迫你写结论，但不要为了交差编一条。"
+    )
+    return "\n".join(lines)
 
 
 def _daily_label(items: list[dict[str, Any]]) -> str:
@@ -2539,6 +2679,17 @@ def build_resume_sections(
                 text=housekeeping_text,
             )
         )
+    # 收盘复盘（片 A）：与 housekeeping 同理，续用轮只发动态段，成绩包必须在这里补。
+    review_text = _trading_review(ctx)
+    if review_text:
+        sections.append(
+            PromptSection(
+                key="trading_review",
+                title=TRADING_REVIEW_TITLE,
+                source="wake.claim",
+                text=review_text,
+            )
+        )
     # 静默期资讯摘要（owner 2026-11-30）：续用轮同样要补——上一轮会话里没有这段历史，
     # 而它只在窗口结束后第一次唤醒出现，不能因为走 resume 就丢掉。
     quiet_news_text = _quiet_news_text(ctx)
@@ -2769,6 +2920,18 @@ def build_prompt_sections(
                 MEMORY_HOUSEKEEPING_TITLE,
                 "wake.claim",
                 housekeeping_text,
+            )
+        )
+    # 收盘复盘（片 A）：只在这一轮是 `schedule.trading_review` 时出现，
+    # 同样不受 `prompt_profile.sections` 门控。
+    review_text = _trading_review(ctx)
+    if review_text:
+        sections.append(
+            PromptSection(
+                "trading_review",
+                TRADING_REVIEW_TITLE,
+                "wake.claim",
+                review_text,
             )
         )
     # 静默期资讯摘要（owner 2026-11-30）：静默窗口结束后第一次唤醒才有内容，没有待补
