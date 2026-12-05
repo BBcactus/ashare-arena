@@ -95,21 +95,44 @@ def _ratio(numerator: Decimal | None, denominator: Decimal | None) -> Decimal | 
     return (numerator / denominator).quantize(_RATIO, rounding=ROUND_HALF_UP)
 
 
-def stock_stats(details: list[LhbDetail]) -> list[LhbStockStatRow]:
-    """每只上榜股票一行（取主记录）。
+def _primary_details(details: Sequence[LhbDetail]) -> list[LhbDetail]:
+    """按**归一 code** 去重的 primary 明细（保留第一条，批内顺序）。
 
-    前提（P8 复审登记）：每只票恰好一条 `is_primary` 记录——东财适配器按 code 的
-    |净额| 最大者标记，但若一批里同一票出现 0 条或 2 条 primary，本函数不校验、也不改
-    结果：0 条让该票无个股统计、市场家数少算（只有**整批**都没有 primary 时
-    `market_stat` 才返回 None）；≥2 条会在 `replace_lhb_derived` 按归一 code 去重时
-    吞掉多出的个股统计行（营业部统计按归一 `(code, 席位)` 去重、混写时后一桶金额不计；
-    全市场金额按每条 primary 求和，家数却按未归一 code 集合计）。可见性由用例层在调用前
-    用 `primary_count_anomalies` 点名（P9）。见 docs/roadmap.md 三·六。
+    一只票恰好一条 `is_primary` 是上游前提（东财按 code 的 |净额| 最大者标记）；
+    ≥2 条（含 `sh600000` / `600000` 混写）是异常，三个派生函数统一按归一 code
+    留第一条：与 `replace_lhb_derived` 的去重键一致，个股统计不再出现同一票两行、
+    市场家数与金额、营业部桶也不按混写重复计。0 条 primary 的票仍无统计（由
+    `primary_count_anomalies` 在用例层点名）。见 docs/roadmap.md 三·六。
+
+    **入参必须是单日明细**：三个派生函数只在 `derive_lhb` / `derive_lhb_by_day`
+    的按日分组上调用；若把跨日的同 code 明细混在一批传入，会被当成同一票折叠
+    （旧实现不会折叠跨日）。`SyncLhb` 自 P10 起只传目标日明细。
     """
-    rows: list[LhbStockStatRow] = []
+    seen: set[str] = set()
+    primaries: list[LhbDetail] = []
     for detail in details:
         if not detail.is_primary:
             continue
+        code = normalize_code(detail.code)
+        if code in seen:
+            continue
+        seen.add(code)
+        primaries.append(detail)
+    return primaries
+
+
+def stock_stats(details: list[LhbDetail]) -> list[LhbStockStatRow]:
+    """每只上榜股票一行（取主记录，键为 `normalize_code` 后的 6 位码）。
+
+    前提（P8 复审登记）：每只票恰好一条 `is_primary` 记录——东财适配器按 code 的
+    |净额| 最大者标记。0 条让该票无个股统计、市场家数少算（只有**整批**都没有 primary
+    时 `market_stat` 才返回 None）；≥2 条（含 `sh600000` / `600000` 混写）按归一 code
+    去重、只留第一条，与 `replace_lhb_derived` 的仓储去重键一致——个股统计不会再以
+    同一票两行进入仓储被静默吞掉。异常本身由用例层在调用前用
+    `primary_count_anomalies` 点名（P9）。见 docs/roadmap.md 三·六。
+    """
+    rows: list[LhbStockStatRow] = []
+    for detail in _primary_details(details):
         seats = list(detail.seats_buy) + list(detail.seats_sell)
         inst_net = _sum(seat.net for seat in seats if seat.seat_type == "inst")
         north_net = _sum(seat.net for seat in seats if seat.seat_type == "north")
@@ -127,7 +150,7 @@ def stock_stats(details: list[LhbDetail]) -> list[LhbStockStatRow]:
             gap = (detail.buy_inst - seat_inst).copy_abs()
         rows.append(
             LhbStockStatRow(
-                code=detail.code,
+                code=normalize_code(detail.code),
                 primary_trade_id=detail.trade_id,
                 inst_net_amt=inst_net,
                 inst_gap=gap,
@@ -144,8 +167,13 @@ def stock_stats(details: list[LhbDetail]) -> list[LhbStockStatRow]:
 
 
 def market_stat(details: list[LhbDetail], trade_date: date) -> LhbMarketStatRow | None:
-    """全市场龙虎榜资金面（上榜家数、净买入、机构净额、资金状态）。"""
-    primaries = [detail for detail in details if detail.is_primary]
+    """全市场龙虎榜资金面（上榜家数、净买入、机构净额、资金状态）。
+
+    聚合用按归一 code 去重的 primary（留第一条）：`lhb_count` 是上榜**家数**，
+    混写（`sh600000` / `600000`）算一家，金额不按重复记录重复计。`record_count` /
+    `metrics` 仍是原始输入计数（含非 primary 与重复记录），用于排障对照。
+    """
+    primaries = _primary_details(details)
     if not primaries:
         return None
     net_total = _sum(detail.net_buy for detail in primaries)
@@ -171,7 +199,7 @@ def market_stat(details: list[LhbDetail], trade_date: date) -> LhbMarketStatRow 
     )[:10]
     return LhbMarketStatRow(
         trade_date=trade_date,
-        lhb_count=len({detail.code for detail in primaries}),
+        lhb_count=len(primaries),
         record_count=len(details),
         net_amt=net_total,
         inst_net_amt=inst_total,
@@ -180,7 +208,7 @@ def market_stat(details: list[LhbDetail], trade_date: date) -> LhbMarketStatRow 
         capital_state=state,
         top_net=tuple(
             {
-                "code": detail.code,
+                "code": normalize_code(detail.code),
                 "name": detail.name,
                 "net_buy": str(detail.net_buy) if detail.net_buy is not None else None,
                 "reason": detail.reason,
@@ -188,7 +216,7 @@ def market_stat(details: list[LhbDetail], trade_date: date) -> LhbMarketStatRow 
             for detail in top
         ),
         metrics={
-            "primary": len(primaries),
+            "primary": sum(1 for detail in details if detail.is_primary),
             "records": len(details),
             "seats": sum(len(detail.seats_buy) + len(detail.seats_sell) for detail in details),
         },
@@ -196,18 +224,22 @@ def market_stat(details: list[LhbDetail], trade_date: date) -> LhbMarketStatRow 
 
 
 def org_stats(details: list[LhbDetail]) -> list[LhbOrgRow]:
-    """机构/北向营业部按席位名聚合（买卖次数、净额、占该股成交比留空）。"""
+    """机构/北向营业部按归一 `(code, 席位名)` 聚合（买卖次数、净额、占该股成交比留空）。
+
+    只统计按归一 code 去重后的 primary（留第一条），桶键与 `replace_lhb_derived`
+    的去重键一致：混写 `sh600000` / `600000` 不会出现同一票两桶、后一桶被仓储
+    静默吞掉或金额重复计。普通营业部（`normal`）不进本表。
+    """
     buckets: dict[tuple[str, str], dict] = defaultdict(
         lambda: {"buy": Decimal(0), "sell": Decimal(0), "buy_times": 0, "sell_times": 0}
     )
-    for detail in details:
-        if not detail.is_primary:
-            continue
+    for detail in _primary_details(details):
+        code = normalize_code(detail.code)
         for side, seats in (("buy", detail.seats_buy), ("sell", detail.seats_sell)):
             for seat in seats:
                 if seat.seat_type not in ("inst", "north"):
                     continue
-                key = (detail.code, seat.name)
+                key = (code, seat.name)
                 bucket = buckets[key]
                 bucket[side] += seat.buy if seat.buy is not None else Decimal(0)
                 bucket[f"{side}_times"] += 1
@@ -250,13 +282,10 @@ def primary_count_anomalies(details: Sequence[LhbDetail]) -> dict[str, int]:
     primary 的非法 code 即使没有这道检查也会在派生写入（归一 / 去重）时失败；非 primary
     的非法 code 以前不进派生层，现在会更早失败。别读成「所有脏码都被静默处理」。
 
-    `stock_stats` / `market_stat` 假设每票恰好一条 primary：0 条让该票无个股统计、
-    市场家数少算；≥2 条会被 `replace_lhb_derived` 按归一 code 去重吞掉多出的个股
-    统计行（营业部统计按归一 `(code, 席位)` 去重、混写时后一桶金额不计；全市场金额按
-    每条 primary 求和、家数按未归一 code 集合计）。东财适配器正常产出满足该前提
-    （按 code 的 |净额| 最大者标记），但读库 / 历史数据 / 未来适配器不保证。本函数不改
-    派生结果，只让用例层在写库前把异常点名（warning + 返回 fact），不因此把整批判失败。
-    空输入返回空对象。
+    `stock_stats` / `market_stat` / `org_stats` 假设每票恰好一条 primary：0 条让该票
+    无个股统计、市场家数少算；≥2 条按归一 code 去重、只留第一条（三个派生函数统一，
+    见 `_primary_details`），不会重复计家数/金额。本函数不改派生结果，只让用例层在写库前
+    把异常点名（warning + 返回 fact），不因此把整批判失败。空输入返回空对象。
     """
     counts = Counter(
         normalize_code(detail.code) for detail in details if detail.is_primary
@@ -274,6 +303,11 @@ def derive_lhb_by_day(
     `SyncLhb` 直接跳过派生重写（保留既有行，与 raw 层同一 `no_target_rows` 守卫），
     不再预置目标日空组——空组曾可被误用来「整日删掉目标日派生行」，去掉后键不存在，
     误用会 `KeyError` 而不是静默清空。目标日判据统一由 `target_day_details` 表达。
+
+    `SyncLhb` 自 P10 起只派生目标日（`derive_lhb(target_details, target)`），不再调用
+    本函数——顺带日不进入派生计算，其脏 code 不影响本批。本函数当前没有生产调用方，
+    保留为逐日派生入口：每行必须落在自己的 `trade_date`（同 code 跨日各成一行，
+    不折叠），调用方按需从返回的字典取组。
     """
     groups: dict[date, list[LhbDetail]] = {}
     for detail in details:

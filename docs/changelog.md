@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-05
+updated: 2026-12-06
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,61 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：P10（LHB 派生统计 code 归一 / `SyncRepository.replace_lhb_derived` 声明 / 多日 × 真库组合矩阵）（2026-12-06 报）
+
+- **为什么**：收口 `docs/roadmap.md` 三·六第 5 项剩余三条——① P9 复审只把 `primary_count_anomalies`
+  的计数键改成归一 code，落库仍是混合口径：`stock_stats` / `market_stat` 的个股键与「家数」
+  按明细原始 `code`，`org_stats` 的桶键也是原始 `(code, 席位)`，而 `replace_lhb_derived`
+  的去重键是归一 code——同一票混写 `sh600000` / `600000` 时家数多计、个股统计出现同一票
+  两行后被仓储静默吞掉、营业部第二桶金额被静默丢弃；② `SyncRepository` Protocol 只声明了
+  `replace_lhb`，`SyncLhb` 直接调实现类方法，契约失真；③ 「目标日有行 + 顺带日混入」只有
+  假 repo 用例，真库组合缺失。
+- **改了什么**：
+  - **派生统计 code 归一（行为修复，`lhb_stats.py`）**：新增 `_primary_details`——按
+    `normalize_code` 对 primary 明细去重、保留第一条；`stock_stats` / `market_stat` /
+    `org_stats` 统一用它建键与聚合：个股统计一行、`lhb_count` 是归一后的上榜家数、全市场
+    金额/机构净额/top_net 不按重复记录重复计、营业部桶键为归一 `(code, 席位名)`。
+    `record_count` / `metrics` 仍是原始输入计数（排障对照）。**raw 层不做归一**：
+    `lhb_record` / `lhb_seat` 按 `LhbDetail.code` 原样写；东财适配器解析时已
+    `normalize_code`（`eastmoney.py:1412`），正常采集链路 raw 也是 6 位，混写只可能来自
+    非东财导入 / `db_snapshot` 回放 / 未来适配器——派生层归一是**防御性契约**，不是修复
+    线上可观测的混写（见 `docs/data-model.md` / `docs/collection-schedule.md`）。
+  - **派生只做目标日（`sync.py`）**：`SyncLhb` 用 `derive_lhb(target_details, target)`
+    替换 `derive_lhb_by_day(details)[target]`——顺带日不进入派生计算，其 primary 的非法
+    code 不再让整批（raw 已写、未 commit）回滚；`derive_lhb_by_day` 当前无生产调用方，
+    保留为逐日派生入口（每行落在自己的交易日，调用方按需取组）。
+  - **可见性文案（`sync.py`）**：`primary_anomalies` 的 warning 与注释按新口径改写
+    （≥2 条 = 派生统计去重留第一条、家数/金额不重复计），不再描述「仓储去重吞掉」。
+  - **Protocol 与 stub**：`ports.py` 的 `SyncRepository` 补 `replace_lhb_derived` 声明
+    （签名与 `SqlSyncRepository` 一致），`template.py` 补同款 `_todo` stub；新增契约测试
+    `test_datasource_registry.py::test_sync_repository_declares_replace_lhb_derived_and_template_stubs_it`
+    （Protocol 方法面 + `isinstance` + `NotImplementedError` + 三方签名逐参数对比）。
+  - **测试**：`test_lhb_stats.py` 新增 `TestDerivedStatsNormalizedCode` 3 条（混写折叠为
+    1 行/1 家/不重复计、非 primary 同票不翻倍、正常单写法逐字段等价）与 `TestDeriveLhbByDay`
+    1 条（多日混批按日分组：返回键恰两日、每日 `market_stat.trade_date` 正确、同 code 跨日
+    各一行不折叠、空批返回 `{}`）；`test_lhb_sync_window.py`
+    的 `test_duplicate_primary_records_are_named_in_warning_and_fact` 按新契约把 `stats`
+    断言 3 → 2（旧契约「用例层不改派生结果」被本片取代，库内行数不变）；真库矩阵 5 条
+    （`test_lhb_replace_delete_scope.py`：混合 + 批内重复键、>1000 行跨块重复键；
+    `test_lhb_derived_guard.py`：混合 + 重复键下只重写目标日派生、全顺带日两层跳过且顺带日
+    只精确替换本批键、空批不触碰任何行），另加 1 条「顺带日 primary 脏 code 不拖垮整批」
+    真库回归（修复前红：`InvalidArgument` 让整批回滚）。
+- **旧实现对照**：混写用例在 980ccaed 上红（个股统计 2 行、家数 2、净额 7,000,000），
+  修复后绿；正常单写法 characterization 用例在旧实现上同样绿（逐字段等价的基线锚点）。
+  真库矩阵中「混合 + 顺带日派生保留」在 P2-2 前红、「全顺带日目标日保留」在 P8 前 / P9 前红，
+  「跨块重复键」「空批」为锁行为用例（更早的实现在去重/提前返回引入前才会红）。
+- **验证**（2026-12-06，本 worktree，venv 用主 checkout `backend/.venv`，真库 127.0.0.1:15432）：
+  `pytest tests -q` 改动前基线（干净 51299c8e）**16 failed / 5384 passed / 14 skipped**，
+  改动后 **16 failed / 5396 passed / 14 skipped**——失败集合与基线逐条一致（全部为
+  eastmoney 分页 / pagination envelope 等网络依赖用例），无新增失败；passed +12 = 本片新增
+  用例（A 3 + B 1 + C 5 + 复审修复轮 F1/F3 各 1 + P3 收尾 1）；
+  `ruff check app tests` 仅剩仓库既有 `test_routing_switch.py` B018（干净 51299c8e 同样报，
+  未引入新错）；`python scripts/check_docs.py` 0 error 0 warning；`alembic heads` 单头；
+  `git diff --check` 通过。
+- **未做**：raw 入口统一 code 归一（口径决定，仍登记在 roadmap 三·六）、空席位升级 gap、
+  顺带日残留清理语义、`org_stats` 卖出桶累加 `seat.buy` 的既有口径 bug（已登记 roadmap，
+  待后续片）——均不在本片。
 
 ### ✅ 已落地：记忆文件结构化 + AGENTS.md 随模板版本更新（item 435）（2026-12-05）
 

@@ -317,31 +317,31 @@ class SyncLhb:
             target, details, ingested_at=ingested_at
         )
         from app.marketdata.application.lhb_stats import (
-            derive_lhb_by_day,
+            derive_lhb,
             primary_count_anomalies,
         )
 
-        # 派生统计只重写目标日。目标日**一条明细都没有**（全顺带日 / 输入异常）时跳过
-        # 重写：raw 层已跳过整日删，派生层若照旧拿 `derive_lhb_by_day` 的空组替换，就会
-        # 把目标日既有派生行删空且不补——两层在异常输入下不对称。守卫与 raw 层同一原因串
-        # （no_target_rows），正常生产不可达（适配器按请求日盖章），是契约防护。
+        # 派生统计只重写目标日，因此也只派生 `target_details`：顺带日不进入派生计算——
+        # 它们只是上游混入的零散记录（本批并不完整覆盖它们那天），`derive_lhb_by_day`
+        # 会把它们也派一遍，顺带日任一 primary 的非法 code 都会让整批（raw 已写、未
+        # commit）回滚。目标日**一条明细都没有**（全顺带日 / 输入异常）时跳过重写：
+        # raw 层已跳过整日删，派生层若照旧拿空组替换，就会把目标日既有派生行删空且
+        # 不补——两层在异常输入下不对称。守卫与 raw 层同一原因串（no_target_rows），
+        # 正常生产不可达（适配器按请求日盖章），是契约防护。
         target_details = target_day_details(details, target)
         if target_details:
-            derived_by_day = derive_lhb_by_day(details)
-            stats, market, orgs = derived_by_day[target]
-            # `stock_stats` / `market_stat` 假设每票恰好一条 primary：0 条让该票无统计、
-            # 市场家数少算，≥2 条会被 `replace_lhb_derived` 按归一 code 去重吞掉多出的
-            # 个股统计行（营业部统计按归一 (code, 席位) 去重、混写时后一桶金额不计；
-            # 全市场金额按每条 primary 求和、家数按未归一 code 集合计）。派生结果
-            # 不改，只在写库前把异常点名（warning + fact），不因此判整批失败。
+            stats, market, orgs = derive_lhb(target_details, target)
+            # `stock_stats` / `market_stat` / `org_stats` 假设每票恰好一条 primary：
+            # 0 条让该票无统计、市场家数少算，≥2 条（含 sh600000 / 600000 混写）按归一
+            # code 去重只留第一条——三个派生函数与仓储去重键一致，不会再出现同一票两行
+            # 被仓储静默吞掉、家数/金额/营业部桶重复计。派生结果本身不因异常校验改变，
+            # 只在写库前把异常点名（warning + fact），不因此判整批失败。
             primary_anomalies = primary_count_anomalies(target_details)
             if primary_anomalies:
                 logger.warning(
                     "lhb：目标交易日 %s 有 %d 只票的 is_primary 记录数不为 1"
-                    "（0 条=该票无个股统计、市场家数少算；≥2 条=个股统计按归一 code "
-                    "去重只留第一条，营业部统计按归一 (code, 席位) 去重、混写时后一桶"
-                    "金额不计；全市场金额按每条 primary 求和、家数按未归一 code 集合"
-                    "计）：%s",
+                    "（0 条=该票无个股统计、市场家数少算；≥2 条=派生统计按归一 code "
+                    "去重只留第一条，家数/金额不重复计）：%s",
                     target.isoformat(),
                     len(primary_anomalies),
                     "、".join(

@@ -485,6 +485,23 @@ class TemplateAdapter:
         """
         raise _todo("replace_lhb")
 
+    async def replace_lhb_derived(
+        self,
+        trade_date: date,
+        *,
+        stock_stats: Sequence,
+        market_stat: Any,
+        orgs: Sequence,
+        ingested_at: datetime,
+    ) -> tuple[int, int]:
+        """只重写 `trade_date` 的派生统计（个股 / 市场 / 营业部），返回 (个股统计行数, 营业部行数)。
+
+        与 `replace_lhb` 同一目标日口径：调用方（`SyncLhb`）只对本批完整覆盖的目标日
+        调用，顺带日不写不删。`stock_stats` 按归一 code、`orgs` 按归一 `(code, 席位名)`
+        去重后分块写；`market_stat` 为 None 时不写市场行。
+        """
+        raise _todo("replace_lhb_derived")
+
     async def latest_lhb_trade_date(self) -> date | None:
         """最近一个有龙虎榜的交易日；没有数据返回 None。"""
         raise _todo("latest_lhb_trade_date")
