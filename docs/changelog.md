@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：AGENTS.md 主动化引导（自写工具 + 先检索再过滤）（2026-12-05）
+
+- **为什么**（owner 原话）：「agent 除了用现成的 Arena 工具，还能自己向外探索、自己写工具补足平台没有的数据」。事件是唤醒、工具是有限能力（交易 / 平台行情 / 平台数据），agent 主动对外探索才是真正的主动化；能力底座（`execute` / `read` / `write` / `fetch` 全放行，见 item 239）早已在，只是模板没明说，agent 容易把「平台一屏能给的」当成能力上限。
+- **改了什么**（`backend/app/agent/listener/workspace_files.py` 的 AGENTS.md 模板）：在「记忆整理」与「工具」之间新增 `## 主动化` 一节，四条：
+  - **自己写工具**：`tools/` 下写脚本，python 或 js 自选；python 优先用 listener 那套解释器（分发安装的 venv 在 `~/.arena/listener/agent-<id>/venv`，装了 `httpx`），找不到或用系统 python 也行，先 import 验证依赖；动手前先问「现成 Arena 工具真做不了、又值得做吗」。
+  - **边界**：可重复执行（幂等）；失败把错误 / 请求地址 / 状态码写清楚，不静默返回空；凭据不进脚本、日志、输出；`tools/` 只放自己的东西，不动 `AGENTS.md` / `SOUL.md` / `MEMORY.md` / `runs/` / `api-key`；`tools/` **只在本机、不同步服务端**（记忆同步口径只覆盖 `WORKSPACE_SYNC_ROOT_PATHS` + `memory/**`）。
+  - **建议方向**：雪球、淘股吧的散户情绪与讨论；金十等专业资讯；美股 / 港股 / 期货等外围行情——服务端可能漏采，本地抓取补足。
+  - **先检索再过滤**：推送太吵时先 `news_get` 翻几页看库里有什么、按什么节奏进来，再 `subscribe_list` 看现有订阅，用 `subscribe_update` 调 `on` / `budget`（冷却、`max_severity`）或 `where` 收窄。
+- **与 owner 原稿的一处偏差（口径纠正）**：原稿写「`subscribe_update` 配 `where` 正则过滤」，但 `where` 现实现（`backend/app/shared/events/domain/matching.py` 的 `where_matches`）只有等值、`in`、`gte/lte/gt/lt`，**没有正则**；`news_get` 也只暴露 `limit`/`page`（REST `/market/news` 有 `q`/`source`/`topic`/`days`，MCP 没透出）。模板按真实能力写：`where` 用字段等值 / `in` / 范围，按关键词、题材筛就自己在 `tools/` 写脚本取 `news_get` 结果再过滤——正好是本节自写工具的示范。要让 `where` 支持正则，或给 `news_get` 补检索参数，需另开一片（未做）。
+- **不改的部分**：`initialize_workspace_files` 的创建/覆盖逻辑一字未动（`_create_file` 仍是 `"x"` 模式，已存在文件不覆盖）；「非用户对话不主动提问」等既有工作准则原样保留；模板 f-string 无新增花括号字面量，无需转义。
+- **测试**：`backend/tests/test_memory_housekeeping.py` 新增 `test_workspace_agents_md_guides_proactive_exploration`——断言渲染后标题带显示名、全文无残留 `{}`（挡住 f-string 转义写坏）、`## 主动化` 与 `tools/` / 幂等 / 凭据 / 「不会同步到服务端」/ 三类建议方向 / `news_get` + `subscribe_list` + `subscribe_update` 均在场，且写死「`where` 没有正则」这个真实约束。
+- **验证**（2026-12-05，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：模板渲染脚本 → `{name}` 正确替换、无残留花括号；`pytest tests/test_memory_housekeeping.py tests/test_memory_files.py -q` → **58 passed**；`ruff check`（改动 3 文件）→ **All checks passed**；`mypy` 两个 listener 文件 → **no issues**；`check_listener_version_bump` → **OK**；`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**。
+- **运行包**：`backend/app/agent/listener/__init__.py` 的 `__version__` 1.2.6 → 1.2.7（listener 包内有改动，门禁要求 bump）。
+- **未做 / 注意**：模板只在新建 workdir 时生效，**存量 agent 的 AGENTS.md 不会被覆盖**，要拿到「主动化」一节需重装/重建工作区（与 item 431 同一口径：不用平台文本覆盖 agent 自己改过的文件）。
+
 ### ✅ 已落地：记忆整理事件 + AGENTS.md 初始化内容（2026-12-05）
 
 - **为什么**（owner 原话）：「agent 光记忆不整理，记忆文件容易产生噪音，有些历史记忆可能过期了，还继续保留」。本地会话有 billion-context 自动压缩，但其他用户未必安装；长期记忆文件（`MEMORY.md` + `memory/*.md`）只增不减，需要平台定期叫醒 agent 自己整理。同时把 owner 给的两段抖音提示词去技能化（去掉 `/reframe`、`/sharpen` 等本仓库不存在的技能依赖），收敛成交易 agent 的工作准则写进 AGENTS.md。

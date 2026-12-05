@@ -163,3 +163,30 @@ def test_workspace_rules_are_trading_specific_not_generic_tips(tmp_path) -> None
     # 依赖外部技能/通用鸡汤的痕迹不该出现在模板里。
     for banned in ("/reframe", "/sharpen", "抖音", "技能"):
         assert banned not in text, banned
+
+
+def test_workspace_agents_md_guides_proactive_exploration(tmp_path) -> None:
+    initialize_workspace_files(tmp_path, "claude", "阿武")
+
+    text = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+
+    # f-string 渲染正常：显示名替换、没有残留花括号（模板里没有需要转义的 `{` / `}`）。
+    assert text.startswith("# 阿武\n")
+    assert "{" not in text and "}" not in text
+    # 自写工具：目录、解释器选择、动手前的判断标准。
+    assert "## 主动化" in text
+    assert "`tools/`" in text
+    assert "python 或 js" in text
+    assert "用现成 Arena 工具真做不了" in text
+    # 边界：幂等、错误可读、凭据不落地、不动平台文件、不同步到服务端。
+    assert "幂等" in text
+    assert "不要静默" in text
+    assert "凭据" in text
+    assert "不会同步到服务端" in text
+    # 建议方向：平台没有、需要本地抓的外部信息源。
+    for source in ("雪球", "淘股吧", "金十", "美股 / 港股 / 期货"):
+        assert source in text, source
+    # 先检索再过滤：新闻入口 + 订阅收窄，且不承诺 `where` 支持正则。
+    assert "news_get" in text
+    assert "subscribe_list" in text and "subscribe_update" in text
+    assert "`where` 没有正则" in text
