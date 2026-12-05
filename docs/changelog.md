@@ -25,6 +25,23 @@ code_anchor: []
 - **验证**（2026-12-05，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：模板渲染脚本 → `{name}` 正确替换、无残留花括号；`pytest tests/test_memory_housekeeping.py tests/test_memory_files.py -q` → **58 passed**；`ruff check`（改动 3 文件）→ **All checks passed**；`mypy` 两个 listener 文件 → **no issues**；`check_listener_version_bump` → **OK**；`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**。
 - **运行包**：`backend/app/agent/listener/__init__.py` 的 `__version__` 1.2.6 → 1.2.7（listener 包内有改动，门禁要求 bump）。
 - **未做 / 注意**：模板只在新建 workdir 时生效，**存量 agent 的 AGENTS.md 不会被覆盖**，要拿到「主动化」一节需重装/重建工作区（与 item 431 同一口径：不用平台文本覆盖 agent 自己改过的文件）。
+### ✅ 已落地：资讯 url 落库 + `news_get` 关键词搜索 + 资讯分级推送（2026-12-05）
+
+- **为什么**（item 432）：资讯是三源采集的，但 ①原文链接在 parse 阶段就被丢了，agent 收到 `market.news_flash` 只能看 200 字摘要，想核对原文得自己搜；②`news_get` 只能按时间倒序翻，agent 没法主动查某个题材/个股的消息面（`q` 参数在 REST 与仓储里都有，只差 MCP 工具没暴露）；③所有资讯一律进 15 分钟资讯批，停牌、立案、重组这类「必须立刻知道」的消息跟普通快讯一起排队。分级只决定**提醒强度**不决定对错，判错了 agent 醒来自己看原文，所以规则一律往「宁可打高不漏」调。
+- **三源 url 实抓结论（2026-12-05 真机请求 + curl 验证）**：
+  - 财联社：源 item **没有** url 字段，只有 `shareurl`（`https://api3.cls.cn/share/article/{id}?…` 分享页）。详情页 `https://www.cls.cn/detail/{id}` 实测 200，稳定可拼 → 落它。
+  - 同花顺：源 item 直接带 `url`（`https://news.10jqka.com.cn/20261205/c682578422.shtml`，实测 200）→ 直接用。
+  - 华尔街见闻：源 item 带 `uri`，值是**完整绝对地址**（`https://wallstreetcn.com/livenews/3211005`，实测 200），不是相对路径 → 直接取 `uri`，不按 id 拼模板。
+- **改了什么**：
+  - `NewsItem`（`backend/app/marketdata/domain/models.py`）新增 `url: str | None = None`、`severity: Severity = Severity.P2`；`news` 表新增 `url text`、`severity smallint NOT NULL DEFAULT 2`（迁移 `20261272_news_url_severity`，26 字符，`down_revision=20261271_oms_trigger_quote_id`）。存量行按 2 回填（历史资讯没有升级依据）。
+  - 三源 parse 落 link：`parse_cls_news` 用 `CLS_DETAIL_URL + id`；`parse_ths_news` / `parse_wscn_news` 走 `_http_url()` 只收 `http(s)` 绝对地址，缺了留 `None`（不拼假链接）。
+  - 分级规则模块 `backend/app/marketdata/domain/news_severity.py`：`NewsSeverityRule(severity, keywords)` + `DEFAULT_NEWS_SEVERITY_RULES`（P0 硬事件：停牌/复牌/退市风险/立案/重大资产重组/控制权变更/借壳/重大合同/爆雷/债务违约/商誉减值/破产重整/被st/国家队/汇金/平准基金/印花税…；P1 常见事件：利好利空/增减持/回购/中标/涨跌停/降准降息/关税制裁/出口管制/业绩预告/问询函…），`classify_news_severity()` 同时扫标题与正文、多条命中取最紧急、无命中回落 P2，`parse_news_severity_rules()` 解析 `Settings.news_severity_rules`（JSON，整体覆盖默认；空/非法/全无效条目回落默认，不让写错的配置把 P0 整段关掉）。
+  - `CollectNews` 去重同一步落分级（`dataclasses.replace`），payload 增加 `url`、`severity`；`_publish_flash` 只对 P0 显式传 `severity=Severity.P0`——`PublishEvent` 对 `severity==0` 本来就跳过资讯批合并、静默期、唤醒冷却与笔数闸，因此 P0 天然实时投递，**P1/P2 一行没改**，仍走 900 秒资讯批。
+  - `news_get` 增加 `q`（仅非空才带到 REST，避免 `q=""` 被当空搜索词），描述补 `q` / `url` / `severity` 语义与「分级只决定提醒强度」的判读提示。
+- **默认订阅不用改**：`DEFAULT_SUBSCRIPTIONS` 已含 `market.*`（`market.news_flash` 在其中），新 agent 本来就默认订阅资讯；P0 只是把这条已有订阅的投递路径从「组批」换成「立即唤醒」，没有新增订阅语义、也没动 `severity==0 全订` 的既有口径。
+- **测试**：新增 `backend/tests/test_news_severity.py` 8 例（默认规则分桶、标题/正文命中、P1/P2 回落、多命中取重、自定义规则覆盖、大小写归一、JSON 解析、非法配置回落默认）；`test_collect_news.py` 增 4 例（三源 url 映射与缺失留 None、P0 事件 severity=0 且不进 `batches`、规则可注入、普通资讯 payload severity），并改掉 `test_collect_publishes_news_flash_for_new_items` 的标题（原「国家队出手稳市」现在会判 P0，测试的是 P1/P2 组批路径，改成中性标题）；`FakeEventStore` 补 `enqueue_wake`（P0 即时通道）；`test_mcp_tools_inventory.py` 增 `q` 传参断言；`test_migrations.py` / `test_migrations_execution_chain.py` 的单头断言推进到新 head。
+- **验证**（2026-12-05，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：`pytest tests/test_news_severity.py tests/test_collect_news.py tests/test_news_api.py tests/test_news_merge.py tests/test_quiet_news_accumulation.py tests/test_quiet_news_digest.py tests/test_mcp_tools_inventory.py tests/test_migrations.py` → **221 passed / 9 skipped**；周边事件测试（`test_agent_subscription` / `test_market_feed` / `test_subscription_delivery_history` / `test_wake_untried` / `test_listener_prompt`）→ **74 passed / 8 skipped**；迁移结构 + 往返冒烟 → **28 passed / 3 skipped**；`ruff check`（改动 10 文件 + 5 测试文件）→ **All checks passed**；`mypy` 改动文件零新增（报错都在 `main.py` 既有行）；`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**；`alembic heads` → `20261272_news_url_severity` 单头。
+- **未做 / 注意**：①共享开发库**没有跑** `alembic upgrade head`（会把库打到 develop 还没有的 revision），迁移只在结构/往返门禁与临时 schema 里验证过，真库上线时再升；②expand 前的存量 `news` 行 `url` 为 NULL（不回溯补采，源站历史翻页不保证）；③分级只看关键词子串，同名误伤（如「解禁」出现在非本意语境）会有，属于可接受的「打高」代价，agent 收到后自己核对原文。
 
 ### ✅ 已落地：记忆整理事件 + AGENTS.md 初始化内容（2026-12-05）
 

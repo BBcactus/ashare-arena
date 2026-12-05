@@ -1249,22 +1249,32 @@ async def sector_flow_get(
     description="快讯：最近落库的新闻，按发布先后。"
     "来源：财联社（A股+题材）/ 华尔街见闻（海外宏观）/ 同花顺（国内公司）三源并发采集，"
     "同一条被多源报到时只展示一条（主源 cls>wscn>ths，库里原始记录仍保留）。"
-    "参数：limit 是每页条数（默认 20、上限 100）；page 从 1 开始，可翻页。"
-    "返回：fact.count/items[]（title/published_at/source；news 是同页别名）+ pagination。"
+    "参数：limit 是每页条数（默认 20、上限 100）；page 从 1 开始，可翻页；"
+    "q 是关键词（标题/正文/题材命中任一即可），用来主动查某个题材或个股的消息面，"
+    "不传则按时间倒序翻全部。"
+    "返回：fact.count/items[]（title/published_at/source/url/severity；news 是同页别名）"
+    "+ pagination。url 是原文链接，拿不到时为 null（不要当失败）；"
+    "severity 是平台分级（0=P0 重大/已实时推过、1=P1、2=P2 普通），"
+    "分级只决定提醒强度不代表对错，重大判断仍要看原文。"
     "分页信封：count 是去重后的总条数（=pagination.total），本页条数是 len(items) 而不是 count；"
     "fact.truncated=true 表示还有更早的资讯没在本页（按 total_pages 翻页），"
     "fact.complete=true 表示本页就是全部；fact.page_note 给可读提示。"
     "fact.scan_truncated=true 表示库大到顶到本地扫描上限（6 万条），此时 total 只是下界。"
-    "失败：空列表表示采集还没写入，不是没有新闻；稍后再取。"
+    "失败：空列表表示采集还没写入或 q 没命中，不是没有新闻；换个关键词或稍后再取。"
 )
 async def news_get(
     limit: Annotated[int, Field(description="每页几条，默认 20", ge=1, le=100)] = 20,
     page: Annotated[int, Field(description="页码，默认 1", ge=1)] = 1,
+    q: Annotated[
+        str | None,
+        Field(description="关键词，标题/正文/题材命中任一即可，如「半导体」「停牌」"),
+    ] = None,
 ) -> dict[str, Any]:
+    params: dict[str, Any] = {"limit": limit, "page": page}
+    if q:
+        params["q"] = q
     try:
-        return await _request(
-            "GET", "/api/v1/market/news", params={"limit": limit, "page": page}
-        )
+        return await _request("GET", "/api/v1/market/news", params=params)
     except ArenaError as exc:
         return _gap(exc)
 

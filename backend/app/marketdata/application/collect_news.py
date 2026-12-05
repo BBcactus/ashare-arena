@@ -24,12 +24,17 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING
 
+from app.marketdata.domain.news_severity import (
+    DEFAULT_NEWS_SEVERITY_RULES,
+    NewsSeverityRule,
+    classify_news_severity,
+)
 from app.shared.events.application.publish import PublishEvent
-from app.shared.events.domain.models import NewEvent
+from app.shared.events.domain.models import NewEvent, Severity
 from app.shared.kernel.time import now_cn, to_beijing_iso
 
 if TYPE_CHECKING:
@@ -63,6 +68,9 @@ def _news_flash_payload(item: NewsItem) -> dict:
         "source": item.source,
         "published_at": to_beijing_iso(item.published_at),
         "summary": (item.content or "").strip()[:_NEWS_FLASH_SUMMARY_CHARS],
+        "url": item.url,
+        # 平台分级（0=P0 实时 / 1=P1 / 2=P2 进资讯批）；agent 可以据此决定要不要立刻看全文
+        "severity": int(item.severity),
     }
 
 
@@ -100,6 +108,9 @@ class CollectNews:
     `events` 是事件中枢端口（可选）：给了就在落库后逐条发 `market.news_flash`，
     不给则只落库（单测、离线补数据场景）。`wake_cooldown_seconds` 透传给
     `PublishEvent`，作为订阅者未配置汇总周期时的默认秒数。
+    `severity_rules` 是资讯分级规则（默认取 `DEFAULT_NEWS_SEVERITY_RULES`）；命中的资讯
+    以 P0 事件（`severity=0`）实时投递，其余仍走资讯批。规则只决定提醒强度，判错由 agent
+    自己看原文纠正。
     """
 
     def __init__(
@@ -111,6 +122,7 @@ class CollectNews:
         events: EventStorePort | None = None,
         wake_cooldown_seconds: int = 0,
         market_feed_open: bool = False,
+        severity_rules: Sequence[NewsSeverityRule] | None = None,
     ) -> None:
         self._sources = [source for source in sources if source is not None]
         self._repository = repository
@@ -118,6 +130,11 @@ class CollectNews:
         self._events = events
         self._market_feed_open = market_feed_open
         self._wake_cooldown_seconds = int(wake_cooldown_seconds)
+        self._severity_rules = (
+            tuple(severity_rules)
+            if severity_rules is not None
+            else DEFAULT_NEWS_SEVERITY_RULES
+        )
 
     async def execute(self, *, now: datetime | None = None) -> NewsCollectResult:
         as_of = now or now_cn()
@@ -143,8 +160,15 @@ class CollectNews:
         if succeeded == 0:
             return self._skipped("fetch_failed", as_of, gaps)
 
-        # 用例内按 id 去重：同一次返回里不该有重复，防御上游串页
-        unique = {item.id: item for item in items}
+        # 用例内按 id 去重：同一次返回里不该有重复，防御上游串页。
+        # 去重同一步落分级：同一条资讯只算一次，规则改了下轮会按新规则重判（upsert 覆盖）。
+        unique = {
+            item.id: replace(
+                item,
+                severity=classify_news_severity(item.title, item.content, self._severity_rules),
+            )
+            for item in items
+        }
         if not unique:
             return self._skipped("empty", as_of, gaps)
 
@@ -198,6 +222,10 @@ class CollectNews:
                     dedupe_key=f"news:{item.id}",
                     origin="rule",
                     as_of=item.published_at,
+                    # 只有 P0 显式给 severity：PublishEvent 对 severity==0 跳过资讯批合并、
+                    # 静默期、唤醒冷却与笔数闸，直接实时唤醒。其余留 None 走 catalog 默认 P1，
+                    # 继续按订阅者的汇总周期进资讯批。
+                    severity=Severity.P0 if item.severity == Severity.P0 else None,
                 ),
                 now=as_of,
                 commit=False,

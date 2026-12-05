@@ -207,6 +207,10 @@ class Settings(BaseSettings):
     news_enabled: bool = True
     news_interval_seconds: float = 180.0  # 3 分钟：单页 50 条只够 2 小时，间隔越大挤掉越多
     news_page_size: int = 50  # 上游单页上限 50
+    # 资讯分级规则（JSON：`[{"severity": 0, "keywords": ["停牌", ...]}, ...]`）。
+    # 空字符串 = 用内置默认规则（`app/marketdata/domain/news_severity.py`）；
+    # 0=P0 实时投递 / 1=P1 / 2=P2 进资讯批。规则判错由 agent 自己看原文纠正。
+    news_severity_rules: str = ""
     # 资讯汇总周期。每个 Agent 的一批只占一次唤醒额度，0 表示逐采集轮次投递。
     news_wake_cooldown_seconds: float = 900.0
     # 静默期资讯摘要（owner 2026-11-30）：静默窗口结束后第一次唤醒附前 N 条（按重要度），

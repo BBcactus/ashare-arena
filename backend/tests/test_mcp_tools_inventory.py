@@ -307,6 +307,11 @@ async def test_default_params(calls: _Recorder) -> None:
     assert calls.calls[-1]["params"] == {"limit": 20, "page": 1}
     await mcp_server.news_get(limit=5, page=2)
     assert calls.calls[-1]["params"] == {"limit": 5, "page": 2}
+    # q 只在真的传了才带上：空串当没传，别把 `q=""` 发给后端当「搜索空词」
+    await mcp_server.news_get(q="停牌")
+    assert calls.calls[-1]["params"] == {"limit": 20, "page": 1, "q": "停牌"}
+    await mcp_server.news_get(q="")
+    assert calls.calls[-1]["params"] == {"limit": 20, "page": 1}
     await mcp_server.plan_list()
     assert calls.calls[-1]["params"] == {"limit": 50}
     await mcp_server.note_list()

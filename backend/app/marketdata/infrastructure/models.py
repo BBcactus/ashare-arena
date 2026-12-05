@@ -24,6 +24,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    SmallInteger,
     UniqueConstraint,
     func,
     text,
@@ -489,6 +490,12 @@ class News(Base):
     content: Mapped[str | None] = mapped_column(TEXT)
     topics: Mapped[list] = mapped_column(
         JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    #: 原文链接；源站给不出稳定地址时 NULL（不拼假链接）
+    url: Mapped[str | None] = mapped_column(TEXT)
+    #: 平台分级 0=P0 / 1=P1 / 2=P2（`news_severity`，与 `topics.level` 的源站重要度无关）
+    severity: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, server_default=text("2")
     )
     published_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

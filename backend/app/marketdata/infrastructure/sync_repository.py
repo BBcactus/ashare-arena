@@ -3532,6 +3532,8 @@ class SqlSyncRepository:
                 "title": row.title,
                 "content": row.content,
                 "topics": row.topics or [],
+                "url": row.url,
+                "severity": row.severity,
                 "published_at": row.published_at,
             }
             for row in rows
@@ -3599,6 +3601,8 @@ class SqlSyncRepository:
                 "title": row.title,
                 "content": row.content,
                 "topics": row.topics or [],
+                "url": row.url,
+                "severity": row.severity,
                 "published_at": row.published_at,
             }
             for row in rows
@@ -3658,6 +3662,8 @@ class SqlSyncRepository:
                 News.title,
                 News.content,
                 News.topics,
+                News.url,
+                News.severity,
                 News.published_at,
             )
             .join(picked, picked.c.id == News.id)
@@ -3673,6 +3679,8 @@ class SqlSyncRepository:
                 "title": row.title,
                 "content": row.content,
                 "topics": row.topics or [],
+                "url": row.url,
+                "severity": row.severity,
                 "published_at": row.published_at,
             }
             for row in rows
@@ -3842,6 +3850,8 @@ class SqlSyncRepository:
                 "title": item.title,
                 "content": item.content,
                 "topics": item.topics,
+                "url": item.url,
+                "severity": int(item.severity),
                 "published_at": item.published_at,
                 "ingested_at": ingested_at,
             }

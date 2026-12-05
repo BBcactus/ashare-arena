@@ -90,6 +90,7 @@ from app.marketdata.application.purge_sector_flow_ticks import PurgeSectorFlowTi
 from app.marketdata.application.sector_history import RebuildLocalSectorHistory
 from app.marketdata.application.source_health import ProbeSourceHealth
 from app.marketdata.application.sync_daily_tables import SyncMarketIntraday
+from app.marketdata.domain.news_severity import parse_news_severity_rules
 from app.marketdata.domain.snapshot import (
     SCOPE_ACTIVE,
     SCOPE_ORDER,
@@ -721,6 +722,8 @@ async def lifespan(app: FastAPI):
                     # 订阅了该事件的 agent 永远收不到资讯推送。
                     events=SqlEventStore(session),
                     wake_cooldown_seconds=int(settings.news_wake_cooldown_seconds),
+                    # 分级规则走配置（空 = 内置默认）；P0 实时投递，其余进资讯批
+                    severity_rules=parse_news_severity_rules(settings.news_severity_rules),
                 ).execute(now=now)
             ).to_payload()
 

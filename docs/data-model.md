@@ -329,10 +329,16 @@ id              text PK     -- 前缀 cls-/wscn-/ths-/em-
 title           text
 content         text
 source          text
-topics          jsonb       -- 题材标签
+topics          jsonb       -- 题材标签 + 源站重要度（topics.level）
+url             text        -- 原文链接；源站给不出稳定地址时 NULL，不拼假链接
+severity        smallint    -- 平台分级 0=P0 实时推 / 1=P1 / 2=P2 进资讯批，默认 2
 published_at    timestamptz
 ingested_at     timestamptz
 ```
+
+`severity` 是平台自己的规则（`app/marketdata/domain/news_severity.py`，可用
+`NEWS_SEVERITY_RULES` 覆盖关键词），与 `topics.level` 的源站重要度无关：命中的资讯发
+`market.news_flash` 时带 `severity=0` 走实时唤醒，其余仍进资讯批。存量行按 2 回填。
 
 ### auction_daily（集合竞价）
 ```

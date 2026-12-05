@@ -106,7 +106,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 15 | `sector_water_get` | kind=industry（选股/找主线优先 `concept`）, limit=8 | kind/boards[]（name/amount_share/rank_pct/change_pct/crowd） |
 | 16 | `emotion_get` | trade_date? | trade_date/zt_count/zb_count/dt_count/max_board/sentiment/ladder[]/metrics/weather[] |
 | 17 | `auction_get` | trade_date?, limit=50, page=1, page_size?, code? | 列表：rows[]/items[]（按竞价额倒序，09:25 定盘）+ count + pagination/truncated/complete/page_note（`count` 是当日总数，真库约 5500）；给 `code` 则只回该票一条（fact.code/rows[]）。**数据来自本地 `auction_daily`，09:25 采集一次**；09:31 窗口结束后照样能读当日已落库结果（不会抓连续竞价价）；该票当日无记录返回 gap `auction.empty:<code>`，不报错 |
-| 18 | `news_get` | limit=20, page=1 | count/items[]（title/published_at/source/url；`news` 是同页别名）+ total + pagination/truncated/complete/page_note/scan_truncated |
+| 18 | `news_get` | limit=20, page=1, q?（关键词） | count/items[]（title/published_at/source/url/severity；`news` 是同页别名）+ total + pagination/truncated/complete/page_note/scan_truncated |
 | 19 | `overseas_get` | symbols? | items[]（symbol/name/trade_date/close/pct_chg/prev_close/as_of/is_final/stale/synced_at/source）+ summary |
 | 20 | `depth_get` | code | bids[]/asks[]（买五卖五，price/qty 股数）、ts/source；空档是空数组不是 0 |
 | 21 | `speed_get` | code, window_seconds=60 | speed_pct（比例）/speed_per_min_pct/price/base_price/window_seconds（实际跨度）/bar_time；1 分钟线本地算、不落库 |
@@ -138,7 +138,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `sector_water_get`：`kind` 只有 `industry`（默认）/`concept`，选股优先 `concept`；`limit` 1–60。`rank_pct`≥80 高位、≤20 低位，要配涨跌幅读。盘中（item 270）`source=local`、`data_source=sector_flow_tick`、`as_of`=最新一拍；`crowd` 历史不足给 null+`crowd_gap`，动态板块在 `falling[]` 标 `sector_water.dynamic_members`；无新鲜快照回落最近收盘定格 + `live_gap`；收盘后切回 `sector_daily`（15:25）。全部读本地库。
 - `emotion_get`：`trade_date` 省略=最近交易日；涨停池空则整卡 missing。`warnings` 里的「炸板池/跌停池为空」可能是真没有、也可能是上游缺数据，别当 0。
 - `auction_get`：`limit` 1–200 默认 50（旧语义=每页条数），`page` 翻页，`page_size` 给了就覆盖 `limit`；给 `code` 只查该票（忽略分页）。`count`/`pagination.total` 是当日全部竞价记录。数据只在 09:25 采集一次并落 `auction_daily`：**窗口外读当日已落库结果**（不抓连续竞价价），该日/该票无记录走 `gap`，不是截断成 0。
-- `news_get`：`limit` 1–100 默认 20（每页条数），`page` ≥1 可翻页；`count`/`total` 是去重后的总条数。`scan_truncated=true` 表示库大到顶到本地 6 万条扫描上限（此时 total 只是下界）；2026-11-24 前上限 2 万、真库 20296 行已实际少算 296 条。
+- `news_get`：`limit` 1–100 默认 20（每页条数），`page` ≥1 可翻页；`q` 是关键词（标题/正文/题材命中任一），用来主动查某题材或个股的消息面。`count`/`total` 是去重后的总条数。`items[].url` 是原文链接（拿不到为 `null`）；`items[].severity` 是平台分级 0=P0/1=P1/2=P2，**只表示提醒强度不代表对错**，重大判断仍看原文。`scan_truncated=true` 表示库大到顶到本地 6 万条扫描上限（此时 total 只是下界）；2026-11-24 前上限 2 万、真库 20296 行已实际少算 296 条。
 - `overseas_get`：**收盘/日线级**外盘（道指/纳指100/标普500/恒生/日经225/德国DAX/英国富时100，有 VIX 才给）。
   盘前看隔夜方向用，**不用它定价 A 股**（外盘只取方向、不取点位；盘中实时点位不保证，也不要拿它替代竞价强度与 A 股指数这两个 gate）。
   `pct_chg` 是 **ratio**（0.0203 = +2.03%），不要再乘 100。数据只读库 `overseas_kline`，库里没有的标的给 `null` + `fact.gaps`。

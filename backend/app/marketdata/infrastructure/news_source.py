@@ -40,6 +40,9 @@ THS_NEWS_HEADERS = {
 }
 
 CLS_NEWS_URL = "https://www.cls.cn/v1/roll/get_roll_list"
+#: 财联社电报详情页（源 item 没有 url，只有 api3 分享页；详情页是稳定模板，
+#: 2026-12-05 实抓 `https://www.cls.cn/detail/{id}` 返回 200，优先落它）
+CLS_DETAIL_URL = "https://www.cls.cn/detail/"
 CLS_NEWS_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -108,6 +111,12 @@ def _ts(raw: Any) -> int:
         return int(raw or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def _http_url(raw: Any) -> str | None:
+    """只接受源站给的绝对 http(s) 地址；空值/相对路径一律 None（不拼假链接）。"""
+    text = str(raw or "").strip()
+    return text if text.startswith(("http://", "https://")) else None
 
 
 def _inline_title(text: str) -> str:
@@ -179,6 +188,8 @@ def parse_ths_news(item: dict) -> NewsItem:
         content=digest or title or None,
         topics={"sectors": sectors, "stocks": stocks, "level": str(item.get("color") or "")},
         published_at=datetime.fromtimestamp(ctime, tz=CN_TZ),
+        # 同花顺 item 直接给完整 url（实测 2026-12-05 可访问）；缺了留 None，不用 seq 硬拼
+        url=_http_url(item.get("url")),
     )
 
 
@@ -268,6 +279,9 @@ def parse_cls_news(item: dict) -> NewsItem:
         content=content or title or None,
         topics={"sectors": sectors, "stocks": stocks, "level": level},
         published_at=datetime.fromtimestamp(ctime, tz=CN_TZ),
+        # 源站 item 只有 shareurl（api3 分享页）；电报详情页 /detail/{id} 是稳定模板，
+        # 实测可访问（2026-12-05 200），比 shareurl 更适合落库当原文入口。
+        url=f"{CLS_DETAIL_URL}{raw_id}",
     )
 
 
@@ -363,6 +377,8 @@ def parse_wscn_news(item: dict) -> NewsItem:
         content=text or title or None,
         topics={"sectors": sectors, "stocks": stocks, "level": str(score)},
         published_at=datetime.fromtimestamp(display_time, tz=CN_TZ),
+        # 源站 `uri` 已是绝对地址（https://wallstreetcn.com/livenews/{id}），实测 2026-12-05 可访问
+        url=_http_url(item.get("uri")),
     )
 
 

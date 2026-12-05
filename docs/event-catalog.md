@@ -37,7 +37,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | `market.lhb_publish` | 龙虎榜公布 | P2 | **仅登记**。`lhb` 作业盘后轮询并落行情表，未找到落库后发布此事件的调用 | 由显式发布者提供 | 订阅者 | 由显式发布者指定 |
 | `market.zt_pool_final` | 涨停池定版 | P2 | **仅登记**。`pools` 作业默认 15:05 落三池快照，未找到定版后发布此事件的调用 | 由显式发布者提供 | 订阅者 | 由显式发布者指定 |
 | `market.minute` | 实时行情 | P2 | 交易日竞价、上午、下午按每 Agent 的分钟周期触发 | `target_agent_id, modules`，每组有独立数据时点 | 显式订阅者 | `market-minute:{agent_id}:{slot}` |
-| `market.news_flash` | 资讯快讯 | P1 | `news-collect` 默认每 3 分钟采集 cls/wscn/ths，各来源按新闻 ID 去重，本轮新增的每条独立发布 | `news_id, title, topics, source, published_at, summary`（摘要最多 200 字） | 订阅者，按 Agent 分批唤醒 | `news:{news_id}` |
+| `market.news_flash` | 资讯快讯 | P1（命中 P0 规则时按 P0 发） | `news-collect` 默认每 3 分钟采集 cls/wscn/ths，各来源按新闻 ID 去重，本轮新增的每条独立发布；关键词命中 P0 规则的资讯以 `severity=0` 发，实时唤醒、不进资讯批 | `news_id, title, topics, source, published_at, summary, url, severity`（摘要最多 200 字；`url` 拿不到为 null；`severity` 是平台分级 0/1/2） | 订阅者；P0 立即唤醒，其余按 Agent 分批唤醒 | `news:{news_id}` |
 
 观察评估默认要求交易日且在连续竞价时段。观察条目过期后停止评估，`on_trigger=once` 命中后把 `expires_at` 置为命中时刻。`subject_kind=stock/index/breadth` 区分个股、指数与全市场广度。指数和广度需要显式阈值；个股报价超过 300 秒、指数快照标记 stale 或无法取得广度时跳过相应判定。`conditions` 和 `metrics` 保留触发时的条件与指标快照。指数短键 `sh`、`sz`、`cyb`、`kc50`、`bj50`、`hs300` 支持 `price` 和 `change_pct`；`market`（别名 `breadth`）支持上涨、下跌、涨停、跌停和炸板家数。
 

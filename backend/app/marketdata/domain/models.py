@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 
+from app.shared.events.domain.models import Severity
 from app.shared.kernel.time import to_beijing_iso
 
 PRICE = Decimal
@@ -713,6 +714,10 @@ class NewsItem:
 
     `topics` 统一存 `{"sectors": [...], "stocks": [...], "level": ...}`，
     与历史数据口径一致（`news.topics` 是 JSONB 对象）。
+
+    `url` 是原文链接（源站给不出稳定地址时留 `None`，不拼假链接）；
+    `severity` 是**平台**分级（0=P0 / 1=P1 / 2=P2），由 `CollectNews` 按关键词规则判定，
+    与 `topics.level`（源站自己的重要度）不是一回事。
     """
 
     id: str
@@ -721,6 +726,8 @@ class NewsItem:
     content: str | None
     topics: dict
     published_at: datetime
+    url: str | None = None
+    severity: Severity = Severity.P2
 
 
 @dataclass(frozen=True, slots=True)
