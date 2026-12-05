@@ -47,7 +47,6 @@ from app.agent.application.autonomy import (
 )
 from app.agent.application.memory_files import ReadMemoryFile
 from app.agent.application.memory_graph import GetMemoryGraph
-from app.agent.domain.tool_capabilities import split_tools
 from app.agent.domain.tool_capabilities import tool_item as _tool_item
 from app.agent.infrastructure.admin_agent_repository import SqlAdminAgentRepository
 from app.agent.infrastructure.admin_binding_repository import SqlAgentBindingRepository
@@ -86,11 +85,9 @@ from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import AuditLog
 from app.shared.kernel.capabilities import (
-    CAP_STRATEGY_CONFIG,
     CAP_STRATEGY_WRITE,
     effective_capabilities,
     has_capability,
-    has_explicit_capability,
 )
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
@@ -541,14 +538,12 @@ async def admin_update_agent_binding(
 
 @router.get("/agents/{agent_id}/tools")
 async def admin_agent_tools(admin: _AdminDep, agent_id: UUID):
-    """这个 agent 的可见工具清单（item 274 片5）。
+    """这个 agent 的工具清单（工具全放开 · S1）。
 
-    口径与 MCP `tools/list` 完全一致（`visible_tool_names` + 同一份有效能力），只是
-    这里把「没看见的」也列出来，并按原因分成两类给后台两栏展示：
-
-    - `locked`：owner 配置面（`strategy.config`）没开——后台的开关就是给这一栏用的；
-    - `hidden`：其它不可见（非交易角色的下单工具、缺 `strategy.*` 的策略工具），
-      属于角色配置问题，不在本页改。
+    口径与 MCP `tools/list` 一致：**全部已注册工具都可见**，不再按角色能力过滤。
+    `counts.hidden`/`locked` 恒为 0、`strategy_config_enabled` 恒为 true——字段保留只为
+    前端旧版本照常渲染（S5 再删）。「看得见」不等于「放得开」：非交易角色开仓仍被
+    `role.trading_disabled` 拒、账户归属仍在 trading 用例里判。
 
     不调 MCP 的 `/agent/me`：后台要的是「按库里当前状态算」，不是「按某个 apikey 算」。
     """
@@ -571,11 +566,7 @@ async def admin_agent_tools(admin: _AdminDep, agent_id: UUID):
     role_capabilities = list(gate.capabilities) if gate is not None else ["*"]
     trading_enabled = gate.trading_enabled if gate is not None else True
     capabilities = effective_capabilities(tuple(role_capabilities), override)
-    tools = [_tool_item(tool) for tool in registered_tools()]
-    groups = split_tools(tools, list(capabilities), trading_enabled)
-    visible = groups["visible"]
-    locked = groups["locked"]
-    hidden = groups["hidden"]
+    tools = [{**_tool_item(tool), "visible": True} for tool in registered_tools()]
     return api_ok(
         {
             "agent_id": agent_id,
@@ -585,18 +576,17 @@ async def admin_agent_tools(admin: _AdminDep, agent_id: UUID):
             "capabilities": list(capabilities),
             "capabilities_source": "agent" if override is not None else "role",
             "capabilities_override": override,
-            "strategy_config_enabled": has_explicit_capability(
-                list(capabilities), CAP_STRATEGY_CONFIG
-            ),
+            "strategy_config_enabled": True,
             "counts": {
                 "registered": len(tools),
-                "visible": len(visible),
-                "locked": len(locked),
-                "hidden": len(hidden),
+                "visible": len(tools),
+                "locked": 0,
+                "hidden": 0,
             },
-            "visible": visible,
-            "locked": locked,
-            "hidden": hidden,
+            "tools": tools,
+            "visible": tools,
+            "locked": [],
+            "hidden": [],
         }
     )
 

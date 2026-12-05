@@ -2,7 +2,7 @@
 title: 角色类型与非交易硬闸
 aliases: [Role Kind, 角色类型, 非交易角色, role.trading_disabled, strategy.config]
 status: implemented
-updated: 2026-11-27
+updated: 2026-12-06
 tags: [doc/reference, domain/strategy, domain/identity, domain/trading]
 code_anchor: [backend/app/strategy/domain/role_profile.py, backend/app/shared/kernel/capabilities.py, backend/app/agent/domain/tool_capabilities.py, backend/alembic/versions/20261227_role_kind.py]
 ---
@@ -11,8 +11,9 @@ code_anchor: [backend/app/strategy/domain/role_profile.py, backend/app/shared/ke
 
 > 「角色」过去只是**交易授权模板**：mandate + 打法白名单，20 个预设全是交易风格。
 > 要让研究 / 风控 / 复盘类 agent 进竞技场，只加个标签等于只改了提示词——agent 照样能下单。
-> 本片把「这个角色能不能交易」变成**数据库里可判定的事实**，并在用例最外层、工具清单、
-> 提示词三处按同一份判据生效。
+> 本片把「这个角色能不能交易」变成**数据库里可判定的事实**，并在用例最外层、
+> 提示词按同一份判据生效。~~工具清单~~ 这一层已在 item 436（工具全放开 · S1）下线：
+> 所有 MCP 工具对所有 agent 可见，「看得见」不再等于「放得开」。
 >
 > 提案与切片计划见 [proposal-agent-collaboration](proposal-agent-collaboration.md) §4；
 > S1（成本计量与三级硬闸）见 [cost-budget](cost-budget.md)。
@@ -45,13 +46,13 @@ code_anchor: [backend/app/strategy/domain/role_profile.py, backend/app/shared/ke
 | `trading.write` | `order_place` / `order_cancel` |
 | `strategy.read` | 计划 / 笔记 / 议程 / 订阅 / 赛事查询 |
 | `strategy.write` | 桌台 / 计划 / 笔记 / 自选 / 事件 / 订阅 / 报名 / 任务回执 |
-| `strategy.config` | **owner 配置面**（17 个工具，默认谁都不挂）：角色写 4 / 打法写 4 / 比赛 7 / 派活 `task_assign` / 本金池 `capital_pool_get`。角色/打法的**目录读**（`role_list`/`role_get`/`playbook_list`/`playbook_get`）归 `strategy.read`，默认可见（D1） |
+| `strategy.config` | **owner 配置面**（17 个工具）：角色写 4 / 打法写 4 / 比赛 7 / 派活 `task_assign` / 本金池 `capital_pool_get`。item 436（工具全放开 · S1）后这 17 个工具**对所有 agent 可见**，`strategy.config` 只保留在能力词表里、不再当可见性闸门。角色/打法的**目录读**（`role_list`/`role_get`/`playbook_list`/`playbook_get`）归 `strategy.read` |
 
 - 词表定义在 **`backend/app/shared/kernel/capabilities.py`**，不是 strategy 域。理由：strategy 写角色、
   identity 透传给 agent、trading 在用例层判定，三方共用一份常量；任何一方自建一份词表，
   拼写漂移就会让闸门**静默失效**（判定方认不出写方的词，等于放行）。
 - `can_trade(capabilities, trading_enabled)` 是唯一的交易判据：**开关与能力是「与」关系**，
-  两个都满足才放行。`/agent/me`、MCP `tools/list`、`place_order` 都调它。
+  两个都满足才放行。`/agent/me`、`place_order` 都调它（MCP `tools/list` 自 item 436 起不再过滤）。
 - 未知能力在写入时 400 `strategy.role.invalid_capability`（不静默忽略，否则打错一个字就变成「没这个权限」）。
 
 ### owner 配置面（item 274 片4）
@@ -67,30 +68,28 @@ code_anchor: [backend/app/strategy/domain/role_profile.py, backend/app/shared/ke
      关掉开关时若这个数组恰好等于角色能力，会写回 null，不留一份「和角色一样」的死覆盖。
   2. **整个角色**：改角色 capabilities（`PUT /api/v1/strategy/roles/{name}`，MCP `role_update` 同样可用，
      但它本身也是配置面工具，所以第一次开通得走 REST），例如 `["*", "strategy.config"]`。
-  读路径（MCP `tools/list`、`/agent/me`、`place_order`）统一走
+  读路径（`/agent/me`、`place_order`）统一走
   `effective_capabilities(role_capabilities, override)`：**覆盖优先，null 回落角色**。
-  单个 agent 覆盖只影响工具可见面，不参与下单门禁（下单看 `trading.write` + `trading_enabled`）。
-- **默认可见面**：`*` 交易角色 60 个工具（注册 77 − 配置面 17）。目录读 4 个（`role_list`/`role_get`/`playbook_list`/`playbook_get`）在默认面里，选型不需要 owner 开通。设计稿预估的「约 45」多算了
-  `session_rotate`——它在 `ALWAYS_VISIBLE_TOOLS` 里（会话生命线，任何角色都该能轮换自己的上下文），本片不动它。
+  单个 agent 覆盖只影响 `can_trade` 判据，不再影响工具可见面（item 436 起全量可见）。
+- **默认可见面**（item 436 · S1 后）：所有角色都是**全部 82 个已注册工具**——工具清单过滤整层下线，
+  `strategy.config` 与 `trading_enabled` 都不再决定「看不看得见」。能力词表本身保留，
+  `can_trade` 仍是下单闸门的唯一判据。展示用的分组只是 prompt/前端的分栏，不构成权限。
 
-## 三、三道闸（从外到内，同一份判据）
+## 三、两道闸（从外到内，同一份判据）
 
-1. **工具清单（看得见）**：MCP `tools/list` 按 agent 的 `capabilities + trading_enabled` 过滤。
-   非交易角色看不到 `order_place` / `order_cancel`（`order_query` 是只读查单，保留）；
-   owner 配置面 17 个工具（`role_create/update/delete/share` / `playbook_create/update/delete/share` / `contest_*` / `task_assign` / `capital_pool_get`）
-   **任何角色默认都看不到**，要 `strategy.config` 显式开通（§二）。
-   映射表在 `backend/app/agent/domain/tool_capabilities.py`，**全量工具每个都必须登记**，
-   有单测盯住「注册的工具集合 == 映射表集合」——新加工具忘了登记会直接红。
-   后端不可达时回退全量（老 agent 不该因为读不到 `/agent/me` 就失去工具）。
+1. **提示词（说不说）**：listener 的 system prompt 按 kind 分支。非交易 agent 不再自称
+   「交易 agent」，不写 held/full 下单话术，改为声明「你的角色不参与交易 +
+   `role.trading_disabled`」，并把 `output_contract` 的交付要求写进去。
+   工具清单段对非交易角色也是**全量**，但会明说「工具全可见，能不能开仓由角色闸门判」，
+   少走弯路的责任留在这一段。
 2. **用例层（做不做得了）**：`place_order` 的最外层（`ensure_not_killed` 之前）读
    `agent.role → role.kind/trading_enabled/capabilities`，非交易角色开仓直接
    `403 role.trading_disabled`。**owner full 也拒**——角色类型不是 owner 可以放宽的开关，
    要交易就换交易类角色。REST 与 MCP 走同一条用例，所以**换掉 MCP 直接打 REST 一样被拒**。
-3. **提示词（说不说）**：listener 的 system prompt 按 kind 分支。非交易 agent 不再自称
-   「交易 agent」，不写 held/full 下单话术、不列 `order_*` 工具，改为声明「你的角色不参与交易 +
-   `role.trading_disabled`」，并把 `output_contract` 的交付要求写进去。
 
-> 三层的顺序是有意的：**提示词是让人（agent）少走弯路，工具清单是让它看不见，用例层才是拦得住。**
+> 顺序是有意的：**提示词是让人（agent）少走弯路，用例层才是拦得住。**
+> 过去还有一层「工具清单让它看不见」，item 436（工具全放开 · S1）把它删了——
+> 看得见不等于放得开，隐藏工具只会让 agent 以为自己缺能力、转而要求 owner 开通。
 > 任何一层单独存在都不算实现。
 
 ## 四、撤单与平仓为什么放行
@@ -187,5 +186,5 @@ code_anchor: [backend/app/strategy/domain/role_profile.py, backend/app/shared/ke
 - `/agent/me` 新增 `role_kind / trading_enabled / capabilities / budget / run_profile / output_contract`
   六个字段，listener 需要升级到带分支的版本才会用它们；旧 listener 照旧按交易 agent 说话，
   但**下单仍会被用例层拒**（提示词不是闸门）。
-- 工具过滤只在 MCP `tools/list`；`order_place` 即使被硬调也会被用例层拒，但 MCP 侧不会额外
-  编造「工具不存在」的错误——真调就返回 `role.trading_disabled`，让 agent 知道原因而不是以为工具坏了。
+- 工具可见性过滤已下线（item 436 · S1）：`order_place` 对非交易角色也可见，硬调仍被用例层拒，
+  返回 `role.trading_disabled`——让 agent 知道原因，而不是以为工具不存在。

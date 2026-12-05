@@ -20,13 +20,7 @@ from typing import Any
 import pytest
 
 from app.agent.api import mcp_server
-from app.agent.domain.tool_capabilities import (
-    CATALOG_READ_TOOLS,
-    OWNER_CONFIG_TOOLS,
-    TOOL_CAPABILITIES,
-)
 from app.identity.application.skill_package import build_skill_zip
-from app.shared.kernel.capabilities import CAP_STRATEGY_READ
 from tests.identity_fixtures import agent_uuid
 
 BACKEND = Path(__file__).resolve().parents[1]
@@ -192,21 +186,10 @@ async def test_tool_count_matches_source() -> None:
     assert source.count("@server.tool(") == EXPECTED_TOOL_COUNT
 
 
-async def test_catalog_read_tools_registered_and_default_visible() -> None:
-    """D1：角色/打法目录读 4 个在注册表里、归 `strategy.read`、不属于 owner 配置面。
-
-    只改可见性不改工具数（D2 后注册为 77），`*` 默认面随之 +4。
-    """
+async def test_catalog_read_tools_still_registered() -> None:
+    """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
-    assert CATALOG_READ_TOOLS == {
-        "role_list",
-        "role_get",
-        "playbook_list",
-        "playbook_get",
-    }
-    assert CATALOG_READ_TOOLS <= names
-    assert all(TOOL_CAPABILITIES[name] == CAP_STRATEGY_READ for name in CATALOG_READ_TOOLS)
-    assert CATALOG_READ_TOOLS & OWNER_CONFIG_TOOLS == set()
+    assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
     assert EXPECTED_TOOL_COUNT == 85
 
 

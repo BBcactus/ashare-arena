@@ -332,7 +332,9 @@ def static_fingerprint(static_text: str) -> str:
 #: 并把配置段里错误的 `watch_list` 改成 `watchlist_get` —— 文本变了，存量会话要重建一次。
 #: v6（room_system_prompt）：新增条件静态段 `room`（群聊成员 + @ 规则），且指纹
 #: payload 多一个 `room` 键 —— 所有存量会话都要重建一次（room 语境只注入到群聊轮）。
-PROMPT_BUILD_VERSION = 6
+#: v7（工具全放开 · S1）：tools 段改为全量渲染（不再按角色能力过滤）、能力段补
+#: 「工具全可见，能不能开仓由角色闸门判」—— 文本变了，存量会话要重建一次。
+PROMPT_BUILD_VERSION = 7
 
 
 def rebuild_fingerprint(
@@ -893,7 +895,7 @@ def _capabilities(ctx: WakeContext) -> str:
     if is_trader(ctx):
         lines.append("- 交易：可下单，受 mandate 与当次授权约束。")
     else:
-        lines.append("- 交易：只读，不能下单。")
+        lines.append("- 交易：只读，不能下单（工具全可见，能不能开仓由角色闸门判）。")
     lines.append(
         "- 本机：可读写工作区、执行命令。"
         if ctx.local_tools_allowed
@@ -2503,77 +2505,161 @@ def _capital_delta_text(ctx: WakeContext) -> str:
     return "\n".join(lines)
 
 
-def _non_trader_tools() -> str:
-    """非交易角色的工具段：只列读/记/排，并明说没有 order_*。"""
-    return _registered_tools_text(trading_enabled=False, capabilities=())
+#: 工具段的展示分组：只影响 prompt 里的排列，不再决定可见性。
+#: 工具全放开（S1）后所有已注册工具都渲染；保留分组是为了让长清单可扫读。
+_TOOL_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
+    (
+        "行情与研究",
+        frozenset(
+            {
+                "quote_get",
+                "depth_get",
+                "speed_get",
+                "sector_speed_get",
+                "overseas_get",
+                "kline_get",
+                "minute_get",
+                "pool_get",
+                "dragon_tiger_get",
+                "sector_flow_get",
+                "news_get",
+                "emotion_get",
+                "limit_up_ladder_get",
+                "auction_get",
+                "sector_water_get",
+                "stock_get",
+                "ranking_get",
+                "index_snapshot_get",
+                "sector_board_get",
+                "sector_pool_get",
+                "zt_reasons_get",
+                "sector_members_get",
+                "seal_snapshot_get",
+                "candidate_get",
+            }
+        ),
+    ),
+    (
+        "账户与交易",
+        frozenset(
+            {
+                "agent_whoami",
+                "account_query",
+                "position_query",
+                "order_query",
+                "ledger_get",
+                "risk_get",
+                "order_place",
+                "order_cancel",
+            }
+        ),
+    ),
+    (
+        "订阅、唤醒与记忆",
+        frozenset(
+            {
+                "desk_get",
+                "agenda_list",
+                "plan_list",
+                "note_list",
+                "output_list",
+                "output_read",
+                "watchlist_get",
+                "subscribe_list",
+                "event_list",
+                "task_list",
+                "memory_search",
+                "desk_set",
+                "agenda_add",
+                "agenda_done",
+                "note_add",
+                "output_write",
+                "plan_create",
+                "plan_update",
+                "watch_create",
+                "watch_cancel",
+                "wake_schedule",
+                "wake_done",
+                "room_noop",
+                "task_update",
+                "event_create",
+                "session_rotate",
+                "subscribe_update",
+                "account_playbook_bind",
+                "agent_config_request",
+                "rule_add",
+                "rule_list",
+                "rule_remove",
+            }
+        ),
+    ),
+    # 角色/打法目录与配置面同组：都是「我的配置」入口。
+    (
+        "角色、打法与账户配置",
+        frozenset(
+            {
+                "role_list",
+                "role_get",
+                "playbook_list",
+                "playbook_get",
+                "role_create",
+                "role_update",
+                "role_delete",
+                "role_share",
+                "playbook_create",
+                "playbook_update",
+                "playbook_delete",
+                "playbook_share",
+                "contest_list",
+                "contest_get",
+                "contest_me",
+                "contest_leaderboard",
+                "contest_join",
+                "contest_cancel",
+                "contest_withdraw",
+                "task_assign",
+                "capital_pool_get",
+            }
+        ),
+    ),
+)
+
+#: 没有注册目录可依时的兜底全集（本地渲染 golden / 离线 prompt）。
+_ALL_TOOLS: frozenset[str] = frozenset().union(*(members for _, members in _TOOL_GROUPS))
 
 
 def _tools(ctx: WakeContext) -> str:
-    """交易角色的工具段。
+    """工具段（static 通道）。
 
-    **这一段属于 static（走 system 通道），内容必须与 `ctx.access` 无关**：`access`
-    随唤醒来源在 full / held 之间翻，任何一处跟着它变都会让 `static_fingerprint`
-    每轮抖动，续用判定「system 段变更」→ 每两轮丢一次会话、重发全量（item 243 S1a）。
-    与授权相关的话写在 `_situation`（dynamic）里。
+    **内容必须与 `ctx.access` 无关**：`access` 随唤醒来源在 full / held 之间翻，任何
+    跟着它变的文字都会让 `static_fingerprint` 每轮抖动，续用判定「system 段变更」→
+    每两轮丢一次会话、重发全量（item 243 S1a）。与授权相关的话写在 `_situation`
+    （dynamic）里。
+
+    全量渲染（工具全放开 · S1）：不按角色能力过滤——非交易角色也看得见 `order_*`，
+    真下单由 trading 用例的 `role.trading_disabled` 拒。
     """
-    return _registered_tools_text(
-        trading_enabled=ctx.trading_enabled,
-        capabilities=list(ctx.capabilities),
-        catalog=ctx.registered_tools,
-        with_descriptions=False,
-    )
+    return _registered_tools_text(catalog=ctx.registered_tools, with_descriptions=False)
 
 
 def _registered_tools_text(
     *,
-    trading_enabled: bool,
-    capabilities: Sequence[str],
     catalog: dict[str, str] | None = None,
     with_descriptions: bool = False,
 ) -> str:
     """从轻量能力目录生成工具清单，避免 listener 导入服务端 MCP/FastAPI 栈。
 
-    默认只渲染「分类 + 工具名」（item 368 片 1）：78 个工具的完整描述合计约 3 万字符，
+    默认只渲染「分类 + 工具名」（item 368 片 1）：全量工具的完整描述合计约 3 万字符，
     放常驻 system 是 static 段最大的一笔噪声；详细用法在 skill 的
-    `references/tools-index.md`（按场景路由到 `tools-*.md`）。`catalog` 仍按
-    `name → description` 传入，因为重建签名要用它区分「描述改过」；
+    `references/tools-index.md`（按场景路由到 `tools-*.md`）。`catalog` 按
+    `name → description` 传入，重建签名要用它区分「描述改过」；
     `with_descriptions=True` 只留给诊断/比对，不进生产提示词。
     """
-    from app.agent.domain.tool_capabilities import (
-        ACCOUNT_READ_TOOLS,
-        CATALOG_READ_TOOLS,
-        MARKET_READ_TOOLS,
-        OWNER_CONFIG_TOOLS,
-        STRATEGY_READ_TOOLS,
-        STRATEGY_WRITE_TOOLS,
-        TRADING_WRITE_TOOLS,
-        visible_tool_names,
-    )
-
-    category_sets = (
-        ("行情与研究", MARKET_READ_TOOLS),
-        ("账户与交易", ACCOUNT_READ_TOOLS | TRADING_WRITE_TOOLS),
-        ("订阅、唤醒与记忆", STRATEGY_READ_TOOLS | STRATEGY_WRITE_TOOLS),
-        # 目录读（role_list 等）与 owner 配置面放同组：都是「我的配置」入口，
-        # 前者默认可见、后者需 strategy.config（D1）。
-        ("角色、打法与账户配置", CATALOG_READ_TOOLS | OWNER_CONFIG_TOOLS),
-    )
-    names = sorted(catalog) if catalog is not None else sorted(
-        MARKET_READ_TOOLS
-        | ACCOUNT_READ_TOOLS
-        | TRADING_WRITE_TOOLS
-        | STRATEGY_READ_TOOLS
-        | STRATEGY_WRITE_TOOLS
-        | CATALOG_READ_TOOLS
-        | OWNER_CONFIG_TOOLS
-    )
-    visible = set(visible_tool_names(names, capabilities, trading_enabled))
-    categories: dict[str, list[tuple[str, str]]] = {label: [] for label, _ in category_sets}
+    names = sorted(catalog) if catalog is not None else sorted(_ALL_TOOLS)
+    categories: dict[str, list[tuple[str, str]]] = {label: [] for label, _ in _TOOL_GROUPS}
     categories["其它"] = []
     for name in names:
-        if name not in visible:
-            continue
-        for label, members in category_sets:
+        for label, members in _TOOL_GROUPS:
             if name in members:
                 categories[label].append((name, (catalog or {}).get(name, "")))
                 break
@@ -2583,10 +2669,11 @@ def _registered_tools_text(
     lines = [
         "## 你能用什么工具",
         "",
-        "以下清单按本服务的工具能力目录生成，并已按你的角色能力过滤。工具返回统一",
+        "以下清单是本服务的全部已注册工具，对你全部可见；能不能执行由角色闸门",
+        "（非交易角色不能开仓）与账户归属判。工具返回统一",
         "`{fact, gap, evidence, as_of}`；数字以 `fact` 为准，`gap` 表示缺失或限制，不代表 0。",
     ]
-    for label, _ in category_sets:
+    for label, _ in _TOOL_GROUPS:
         if categories[label]:
             lines.extend(["", f"### {label}"])
             for name, description in categories[label]:

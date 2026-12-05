@@ -11,6 +11,43 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：工具全放开 · S1 后端可见性收口（2026-12-06）
+
+- **为什么**：`tool_capabilities.py` 把 82 个 MCP 工具按角色能力分了三栏（可见 / owner 配置面 / 隐藏），
+  agent 看不到 `order_*`、`contest_*`、`role_*` 时会以为自己缺能力，转而向 owner 要授权；能力配置
+  和工具可见性耦合在一起，也让 agent 的「自主」多绕一道。owner 2026-12-06 定案
+  （设计稿见 S0 交付的「工具全放开与跨 agent 接入」）：所有工具对所有 agent 可见、开箱即用，
+  边界只留两道代码闸门——角色闸门（非交易角色不能开仓）与账户归属。
+- **改了什么**：
+  - **能力映射层下线**（`backend/app/agent/domain/tool_capabilities.py`）：删 `TOOL_CAPABILITIES`、
+    `ACCOUNT_READ_TOOLS` / `TRADING_WRITE_TOOLS` / `STRATEGY_WRITE_TOOLS` / `STRATEGY_READ_TOOLS` /
+    `CATALOG_READ_TOOLS` / `OWNER_CONFIG_TOOLS` / `ALWAYS_VISIBLE_TOOLS` / `MARKET_READ_TOOLS`、
+    `capability_of` / `tool_visible` / `visible_tool_names` / `hidden_tool_names` / `split_tools`；
+    只留 `first_line` + `tool_item`。`tool_item` 的 `capability` **键保留、值固定空串**——前端旧版本
+    按它渲染，删键会白屏；`capabilities` 字段本身不动（`can_trade` 还靠它）。
+  - **MCP `tools/list` 直通**（`backend/app/agent/api/mcp_server.py`）：删 `ArenaMCPServer.list_tools`
+    与 `_role_gate`（不再读 `/agent/me` 过滤），继承父类；`registered_tools()` 保留。server instructions
+    里「owner 配置面默认不在工具清单」改成「全部可见、直接可用；下单仍受角色闸门与账户归属」。
+  - **后台工具清单**（`backend/app/agent/api/admin_agent_routes.py`）：`GET /admin/agents/{id}/tools`
+    回全量 `tools`（每项 `visible=true`）、`visible=全量`、`locked=[]`、`hidden=[]`，
+    `counts={registered,visible,locked:0,hidden:0}`；`strategy_config_enabled` 恒 `true`（字段留着兼容旧前端）。
+  - **用户工具清单**（`backend/app/identity/api/user_routes.py`）：`GET /my/agents/{id}/tools` 同样全量、
+    每项 `visible=true`、`counts.hidden=0`；`strategy_config_granted` 恒 `true`。
+  - **prompt 同步**（`backend/app/agent/listener/prompt.py` + `prompt_snapshot.py`）：工具清单段不再按能力过滤，
+    分类分组集合本地化成展示用常量（`_TOOL_GROUPS`），非交易角色也列全量并明说「能不能开仓由角色闸门判」；
+    删死函数 `_non_trader_tools`；`PROMPT_BUILD_VERSION` 6→7、重生成 `backend/tests/prompt_golden.json`
+    （存量会话需重建一次）。设计文档把 prompt 改动划给 S2，但 S1 删掉映射后旧过滤已无法成立，
+    不一起改会出现「tools/list 全量、prompt 却说按角色过滤」的矛盾，故本片一并收口，S2 只留函数合并与文案收尾。
+  - **提权面**：`role_create` 与 `role_update` 同口径，agent 凭证建角色带 `capabilities` / `kind` /
+    `trading_enabled` 直接 403 `strategy.role.agent_profile_forbidden`（本片核对，拦截早已在位并有单测）。
+- **验证**（2026-12-06，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：
+  `pytest -k "role_gate or mcp_tools or admin_agent or strategy" -q` → **371 passed, 4 skipped**（DB 集成用例本机无库）；
+  `pytest tests/test_agent_prompt_audit.py tests/test_prompt_system_channel.py tests/test_server_prompt_snapshot.py -q`
+  → **65 passed, 4 skipped**（golden 字节一致）；`ruff check` 改动 12 文件 → **All checks passed**；
+  `mypy` 改动文件 → 改动行零新增（全仓 613 条既有基线错误均在未触碰行）；`python scripts/check_docs.py` → 见提交说明。
+- **剩余风险 / 未做**：`GET /admin/runs/{run_id}/context` 等日志页仍存历史 `capability` 空串（纯展示）；
+  前端「工具」tab 的 locked/hidden 分栏在 S4/S5 之前会恒空（字段还在，不影响编译）；
+  `strategy.config` 已不决定可见性，但仍是能力词表里的合法值，配置面工具的**越权写**由各用例自校验（本片未改）。
 ### ✅ 已落地：渠道配置面 · S1 只读状态面（2026-12-06）
 
 - **为什么**：S0 定了契约但飞书凭据仍只活在 `.env`，管理员在后台看不到「应用配没配、回调地址是什么、谁绑到了哪个 agent」。S1 先把**事实**露出来（应用状态 / 绑定 / 身份 / 健康），让人能凭页面排查「飞书不回消息」是凭据没配、回调地址不通，还是绑定没建。本片纯只读：不建表、不写凭据、不改入站出站链路。

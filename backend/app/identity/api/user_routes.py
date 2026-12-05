@@ -31,7 +31,7 @@ from app.agent.application.workspace import (
     WriteNote,
 )
 from app.agent.domain.models import AgendaStatus
-from app.agent.domain.tool_capabilities import split_tools, tool_item
+from app.agent.domain.tool_capabilities import tool_item
 from app.agent.infrastructure.feed_repository import (
     SqlAgentActionRepository,
     SqlAgentEventRepository,
@@ -95,9 +95,7 @@ from app.shared.infra.db import session_scope
 from app.shared.kernel.agent_naming import mcp_server_name
 from app.shared.kernel.base_url import public_base
 from app.shared.kernel.capabilities import (
-    CAP_STRATEGY_CONFIG,
     effective_capabilities,
-    has_explicit_capability,
 )
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
@@ -356,12 +354,11 @@ async def get_my_agent(user: UserDep, agent_id: UUID):
 
 @router.get("/my/agents/{agent_id}/tools")
 async def my_agent_tools(user: UserDep, agent_id: UUID):
-    """我这个 agent 的 MCP 工具清单（只读，item 286）。
+    """我这个 agent 的 MCP 工具清单（只读，工具全放开 · S1）。
 
-    口径与 MCP `tools/list` 完全一致（`visible_tool_names` + 同一份有效能力），
-    全部已注册工具都列出并标 `visible`；`strategy_config_granted` 回答 owner 配置面
-    （`strategy.config`）是否已显式开通。用户作用域不提供写入口——改可见性仍是 admin 的
-    `PATCH /agents/{id}/capabilities`。
+    口径与 MCP `tools/list` 一致：全部已注册工具都列出、每项 `visible=true`，不再按
+    角色能力过滤。`strategy_config_granted` 恒为 true（字段保留给前端旧版本，S4 再删）。
+    看到不等于放开：下单仍受角色闸门与账户归属两道代码检查。
     """
     # 延迟导入：mcp_server 会拉起全部工具模块，模块级导入会和 api 层成环。
     from app.agent.api.mcp_server import registered_tools
@@ -380,12 +377,7 @@ async def my_agent_tools(user: UserDep, agent_id: UUID):
         else None
     )
     capabilities = effective_capabilities(tuple(role_capabilities), override)
-    items = [tool_item(tool) for tool in registered_tools()]
-    groups = split_tools(items, list(capabilities), trading_enabled)
-    visible_names = {item["name"] for item in groups["visible"]}
-    tools = [
-        {**item, "visible": item["name"] in visible_names} for item in items
-    ]
+    tools = [{**tool_item(tool), "visible": True} for tool in registered_tools()]
     return api_ok(
         {
             "agent_id": agent_id,
@@ -393,13 +385,11 @@ async def my_agent_tools(user: UserDep, agent_id: UUID):
             "trading_enabled": trading_enabled,
             "capabilities": list(capabilities),
             "capabilities_source": "agent" if override is not None else "role",
-            "strategy_config_granted": has_explicit_capability(
-                list(capabilities), CAP_STRATEGY_CONFIG
-            ),
+            "strategy_config_granted": True,
             "counts": {
-                "registered": len(items),
-                "visible": len(groups["visible"]),
-                "hidden": len(groups["locked"]) + len(groups["hidden"]),
+                "registered": len(tools),
+                "visible": len(tools),
+                "hidden": 0,
             },
             "tools": tools,
         }

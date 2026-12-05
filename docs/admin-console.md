@@ -477,7 +477,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | GET | `/admin/agents` | `agent:agent:read` |
 | GET | `/admin/agents/{id}` | `agent:agent:read` |
 | PATCH | `/admin/agents/{id}` | `agent:agent:write`（body `{role?, playbook_id?}`，`role` 只改不删、`playbook_id: null` 解绑） |
-| GET | `/admin/agents/{id}/tools` | `agent:agent:read`（可见工具清单：`visible` / `locked`(只差 `strategy.config`) / `hidden`(角色限制) + counts + 当前有效能力与来源；口径同 MCP `tools/list`） |
+| GET | `/admin/agents/{id}/tools` | `agent:agent:read`（工具清单：item 436 · S1 起全量直通，`tools` 每项 `visible=true`、`capability` 空串，`locked`/`hidden` 恒空、`strategy_config_enabled` 恒 true；`capabilities` 仍回显给下单闸门；字段留在原地兼容旧前端） |
 | PATCH | `/admin/agents/{id}/capabilities` | `agent:agent:write`（body 必须显式带 `capabilities_override: string[] \| null`；数组=整份替换、`null`=跟随角色；未知能力 400 `agent.capabilities_invalid`；审计 `admin.agent.capabilities`） |
 | GET | `/admin/agents/{id}/subscriptions` | `agent:agent:read`（唤醒订阅结构化：`items[{pattern, source: role\|playbook\|manual, default}]` + `on/where/priority/budget` + 预设来源；与 owner 端订阅同一份 `DescribeAgentPresets` 口径） |
 | PATCH | `/admin/agents/{id}/status` | `agent:agent:freeze`（body `{status: active\|paused\|disabled}`；`disabled` 终态，再改 409 `agent.status_terminal`） |

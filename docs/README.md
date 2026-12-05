@@ -90,7 +90,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | 文档 | 内容 |
 |---|---|
 | [agent-cycle-and-arena](agent-cycle-and-arena.md) | 创建-订阅-唤醒循环 / 四循环 / 赛制 |
-| [role-kinds](role-kinds.md) | 角色类型（trading/research/risk/review）/ 能力词表 / 三道闸（工具清单·用例·提示词）/ 撤单平仓放行 / run_profile 档案 |
+| [role-kinds](role-kinds.md) | 角色类型（trading/research/risk/review）/ 能力词表 / 两道闸（用例·提示词；工具清单过滤已于 item 436 下线）/ 撤单平仓放行 / run_profile 档案 |
 | [agent-bridge](agent-bridge.md) | 桥接接口 / 会话生命周期 / 容错契约 |
 | [agent-wake-flow](agent-wake-flow.md) | 唤醒流转（事件→队列→claim→CLI→收尾）/ 四种会话 / prompt 拼接 |
 | [prompt-management](prompt-management.md) | prompt 管理与审计设计（draft）：分段结构化 / 每轮上报入库 / 后台按轮查看与 diff / 模板分期 |

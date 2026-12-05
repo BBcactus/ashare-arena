@@ -11,7 +11,7 @@ from sqlalchemy.orm import undefer
 
 from app.agent.application.chat import ListMessages
 from app.agent.application.prompt_report import ReportPrompt
-from app.agent.domain.tool_capabilities import split_tools, tool_item
+from app.agent.domain.tool_capabilities import tool_item
 from app.agent.infrastructure.models import RunPrompt
 from app.agent.infrastructure.prompt_repository import SqlPromptStore
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
@@ -96,9 +96,9 @@ async def issue_prompt(
         session_label=market.label,
         is_trading_day=market.is_trading_day,
     )
-    catalog = split_tools(
-        [tool_item(tool) for tool in registered_tools()], me["capabilities"], me["trading_enabled"]
-    )["visible"]
+    # 工具全放开（S1）：所有已注册工具对所有角色可见，不再按 capabilities 过滤；
+    # `descriptions` 仍是「全量描述」——描述变了说明工具契约变了，会话要重建。
+    catalog = [tool_item(tool) for tool in registered_tools()]
     descriptions = {tool["name"]: tool["description"] for tool in catalog}
     signature = competition_signature(await contest_rows(session, agent_id=agent.id))
     environment_key = await prompt_environment_signature(session, agent_id=agent.id)

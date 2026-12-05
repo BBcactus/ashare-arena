@@ -6,8 +6,8 @@
 1. 整份替换：传数组 = 该 agent 的完整能力集；传 `null` = 删除覆盖、回到跟随角色；
 2. 值相同不写库（幂等，`changed=False`）；
 3. 未知能力 / 非数组 = 400 `agent.capabilities_invalid`，不静默丢弃；
-4. 与角色能力同一份合并口径（`effective_capabilities`），工具可见性与下单闸门共用；
-5. 后台「工具」页三栏切分：visible / owner 配置面未开（locked）/ 其它不可见（hidden）。
+4. 与角色能力同一份合并口径（`effective_capabilities`），下单闸门仍用它判 `can_trade`；
+5. 工具清单投影 `tool_item` 保留 `capability` 键但值为空串（可见性分层已下线 · S1）。
 """
 
 from __future__ import annotations
@@ -19,7 +19,6 @@ from typing import Any
 import pytest
 
 from app.agent.api import admin_agent_routes
-from app.agent.api.admin_agent_routes import split_tools
 from app.agent.application.admin_agent_ops import (
     AgentAdminState,
     UpdateAgentCapabilities,
@@ -160,50 +159,24 @@ def test_effective_capabilities_empty_list_is_explicit_empty():
     assert effective_capabilities(("market.read",), []) == ()
 
 
-# ---------------- 工具三栏 ----------------
+# ---------------- 工具清单投影（S1） ----------------
 
 
-def _tools(*names: str) -> list[dict[str, str]]:
-    from app.agent.api.admin_agent_routes import _tool_item
+def test_tool_item_keeps_capability_key_but_blank():
+    """`capability` 键保留（前端旧版本按它渲染），值随可见性分层下线变空串。"""
+    from app.agent.domain.tool_capabilities import first_line, tool_item
 
     class _Named:
-        def __init__(self, name: str) -> None:
-            self.name = name
-            self.description = ""
+        name = "order_place"
+        description = "\n  下单（入队）\n第二行"
 
-    return [_tool_item(_Named(name)) for name in names]
-
-
-def test_split_tools_three_buckets():
-    """D1 后目录读（role_list）归 strategy.read：没这能力是「其它不可见」，不是 locked。
-
-    locked 只留给 owner 配置面（写操作/比赛/派活/本金池），因为它可以靠 owner 开通。
-    """
-    groups = split_tools(
-        _tools("agent_whoami", "quote_get", "role_list", "role_create", "order_place"),
-        ["market.read", "account.read"],
-        False,
-    )
-
-    assert [tool["name"] for tool in groups["visible"]] == ["agent_whoami", "quote_get"]
-    assert [tool["name"] for tool in groups["locked"]] == ["role_create"]
-    assert [tool["name"] for tool in groups["hidden"]] == ["role_list", "order_place"]
-
-
-def test_split_tools_strategy_config_moves_locked_to_visible():
-    tools = _tools("agent_whoami", "role_list", "role_create", "contest_join")
-
-    groups = split_tools(tools, ["market.read", CAP_STRATEGY_CONFIG], True)
-
-    # strategy.config 只解锁 owner 配置面；目录读要 strategy.read（D1 前后一致的口径：
-    # 写权限不隐含读权限，读靠默认面/显式 strategy.read）
-    assert {tool["name"] for tool in groups["visible"]} == {
-        "agent_whoami",
-        "role_create",
-        "contest_join",
+    item = tool_item(_Named())
+    assert item == {
+        "name": "order_place",
+        "description": "下单（入队）",
+        "capability": "",
     }
-    assert groups["locked"] == []
-    assert [tool["name"] for tool in groups["hidden"]] == ["role_list"]
+    assert first_line(None) == ""
 
 
 # ---------------- 权限 ----------------

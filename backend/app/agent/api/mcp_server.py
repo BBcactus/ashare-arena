@@ -34,7 +34,6 @@ from app.agent.api.mcp_arguments import (
     check_arguments,
     invalid_argument_result,
 )
-from app.agent.domain.tool_capabilities import visible_tool_names
 from app.core.config import settings
 from app.shared.kernel.uuid_values import optional_uuid
 
@@ -104,43 +103,12 @@ class CheckedMCPServer(MCPServer):
 
 
 class ArenaMCPServer(CheckedMCPServer):
-    async def list_tools(self) -> list[Any]:
-        """按角色能力过滤工具清单（item 111 / S2）。
+    """全部已注册工具对所有 agent 可见（工具全放开 · S1）。
 
-        非交易角色的 `tools/list` 里不出现 `order_*`：看不见就不会去规划一个调不通的
-        动作。判定口径只有一份（`app/agent/domain/tool_capabilities.py`），REST 侧的执行
-        闸门在 trading 用例最外层——这一层只是「少给选项」，不是安全边界。
-
-        失败时**不过滤**（返回全量）：后端短暂不可达 / 老版本没有这几个字段时，把工具
-        全藏掉会让 agent 连 agent_whoami 都调不了；真下单仍会被用例层拒。
-        """
-        tools = await super().list_tools()
-        gate = await self._role_gate()
-        if gate is None:
-            return tools
-        capabilities, trading_enabled = gate
-        keep = set(
-            visible_tool_names(
-                [tool.name for tool in tools], capabilities, trading_enabled
-            )
-        )
-        return [tool for tool in tools if tool.name in keep]
-
-    async def _role_gate(self) -> tuple[list[str], bool] | None:
-        """读 `/api/v1/agent/me` 的闸门字段；拿不到返回 `None`（按「不过滤」处理）。"""
-        try:
-            payload = await _request("GET", "/api/v1/agent/me")
-        except Exception:  # noqa: BLE001 - 探测失败不该让 tools/list 整个失败
-            return None
-        fact = payload.get("fact")
-        if not isinstance(fact, dict):
-            return None
-        capabilities = fact.get("capabilities")
-        trading_enabled = fact.get("trading_enabled")
-        if not isinstance(capabilities, list) or not isinstance(trading_enabled, bool):
-            return None  # 老后端：没有闸门字段 → 保持全量
-        return [str(item) for item in capabilities], trading_enabled
-
+    这里不再按角色能力过滤 `tools/list`：「看得见」和「放得开」是两件事，边界只在
+    trading 用例的两道代码闸门——非交易角色开仓拒 `role.trading_disabled`、账户归属
+    （`can_access_account`）。能力字段仍用于闸门判定，只是不再决定清单长度。
+    """
 
 
 server = ArenaMCPServer(
@@ -166,10 +134,11 @@ server = ArenaMCPServer(
         "没开则下单拒 risk.autoexec_disabled（不要重试，让 owner 去 agent 详情打开）；"
         "集合竞价（09:15–09:25 / 14:57–15:00）与非交易时段不能下单；"
         "撤单任何时候都可以。owner 直接指令（full）不受总开关与每日自主笔数限制。\n"
-        "比赛/角色/打法/派活（contest_* / role_* / playbook_* / task_assign）是 owner 配置面，"
-        "默认不在你的工具清单里（目标账户的硬边界见 account_query(account_id).fact.rules）；"
-        "开通后：contest_list 看赛 → contest_me 看报名 → contest_join，role_list/playbook_get 读，"
-        "create/update 只动自己建的。需要就先请 owner 在这个角色的 capabilities 里加 strategy.config。\n"
+        "比赛/角色/打法/派活（contest_* / role_* / playbook_* / task_assign）对你全部可见、"
+        "直接可用（目标账户的硬边界见 account_query(account_id).fact.rules）："
+        "contest_list 看赛 → contest_me 看报名 → contest_join，role_list/playbook_get 读，"
+        "create/update 只动自己建的。看到不等于放得开：下单仍受角色闸门（非交易角色拒 "
+        "role.trading_disabled）与账户归属两道代码检查。\n"
         "拿不到数据看 gap（含错误码与下一步），不要当成 0，也不要原样重试。\n"
         "工具详细用法见 skill 的 `references/tools-index.md`（或对应 `tools-*.md`），"
         "不要凭印象猜参数。\n"
@@ -182,12 +151,7 @@ server = ArenaMCPServer(
 
 
 def registered_tools() -> list[Any]:
-    """注册工具全集（不按身份过滤）。
-
-    后台「工具」页要展示「这个 agent 能看见哪些 / owner 配置面还差哪些」，需要先拿到
-    全集再按能力切分；`tools/list` 本身是按调用者身份过滤过的，不能拿来当全集。
-    测试也用它直读（避免再摸 `server._tool_manager` 的私有属性）。
-    """
+    """注册工具全集（`tools/list` 与后台/用户工具清单用的是同一份）。"""
     return server._tool_manager.list_tools()
 
 
