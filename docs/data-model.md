@@ -918,8 +918,8 @@ failed`、`skipped`/`discarded → skipped`、`coalesced → consumed`）。唤�
 ### channel_app（平台级 IM 应用凭据与开关）
 
 一个 provider 一行：入站验签（verification token / encrypt key / encoding aes key）与出站换
-token（app_id / secret）都读它。凭据「**env 优先 + 加密入库**」：`*_enc` 列是 Fernet 加密后的
-密文（`v1:` 前缀），env 存在时以 env 为准、写接口 409 `channel.app_managed_by_env`；密钥只写
+token（app_id / secret）都读它。凭据「**加密入库为主 + env 兜底**」：`*_enc` 列是 Fernet 加密后的
+密文（`v1:` 前缀），`resolve()` 先查库、库里没有该 provider 的行才读 env（DB 优先，env 不阻塞写库）；密钥只写
 不回读，读接口只回掩码与 `*_hint` 末 4 位。`enabled=false` 时入站 404、出站 skipped。
 
 ```

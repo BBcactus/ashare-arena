@@ -87,6 +87,36 @@ code_anchor: []
   `npm test` → **343 passed, 0 failed**；`npm run build` 构建成功（chunk 体积告警为存量）。
 - **剩余风险 / 未做**：跨 agent 读前端（scope 勾选）是 S7，本片未做；`AdminAgentTool.capability`
   后端仍回空串，纯展示无影响。
+### ✅ 已落地：渠道配置面 · S2 建表 + 凭据写面（2026-12-06）
+
+- **为什么**：B 口径下平台级凭据的主存储必须是 `channel_app`（admin 页闭环配置、加密入库），而不是 `.env`；
+  同时 `main.py` 按「env 是否有 app_id/app_secret」隐式挂载投递任务，凭据不齐时投递行会停在 `delivered`
+  永远不发。本片把凭据写面、resolver DB 分支与挂载条件一次落齐。
+- **改了什么**：
+  - **迁移 `20261275_channel_config_surface`**（down_revision `20261274_trade_rule`）：新建 `channel_app`
+    （凭据 Fernet 密文列 `*_enc`、`enabled`、`callback_override`、`metadata`、`updated_by`）与 `channel_link_code`
+    （配对码，10 分钟过期 + 一次性消费）；`channel_binding` 加 `created_by`/`source` 与
+    `ix_channel_binding_channel_target`、部分唯一 `ux_channel_binding_active_inbound`；`channel_identity` 加 `source`。
+  - **`infrastructure/secret_box.py`**（新）：Fernet 加解密，密文带 `v1:` 前缀；主密钥 `CHANNEL_SECRET_KEY`
+    只进 env（44 位 base64 直用，否则 SHA-256 派生），缺失时抛 `channel.secret_key_missing`，**拒绝写入、不降级明文**。
+  - **`channel_app_repository.py`**（新）+ `application/channel_apps.py`：`resolve()` 改为 **database 优先、env 兜底**
+    （库里有该 provider 的行就完全不读 env）；新增 `UpsertChannelApp`（密钥缺省/空串保留旧密文，`clear_secrets` 才清空）、
+    `ImportEnvCredentials`（env 非空字段一次性加密入库，env 全空 422）、`TestChannelApp`（飞书/企微换 token 探活）。
+    删除 `ChannelAppManagedByEnv`（env 存在不再 409）。
+  - **`api/channel_admin_routes.py`**：新增 `PUT /apps/{provider}`、`POST /apps/{provider}/import-env`、
+    `POST /apps/{provider}/test`，写权限 `notification:*`，响应只有掩码 + `Cache-Control: no-store`；
+    审计 `channel.app.update/import_env/test`，`detail` 只含字段名，不含密钥。
+  - **入站/出站/挂载统一走 resolver**：`channel_routes._adapter()`、`feishu_outbound._client_or_raise()`
+    改 async 解析当前生效凭据（改页面凭据后下一次请求/投递即生效）；`main.py` 的 delivery-dispatch
+    改为「resolver 解析出 configured 才挂」。`ChannelStatus.dispatch.mounted` 同口径。
+  - **契约文档同步 B 口径**：`docs/admin-console.md`（DB 优先、不再 409、`clear_secrets` 数组、绑定写入口移到
+    `/admin/agents/{id}/channels`、权限 `notification:*`）、`docs/api-reference.md`（owner 面改
+    `/me/agents/{id}/channels`）、`docs/config-and-decoupling.md`（密钥例外改「加密入库为主 + env 兜底」）、
+    `docs/glossary.md` 与 `docs/data-model.md` 同步措辞。
+- **验证**：`ruff check` 改动文件全绿；`mypy` 本片改动文件零新增错误（全项目既有 492 条不在本片范围）；
+  `pytest tests/test_channel_app_write.py tests/test_admin_channels.py` 34 passed（加密/解密、缺主密钥拒写、
+  DB 优先、PUT 保留旧密文、import-env、test 换 token、mounted 口径、掩码与审计）；`python scripts/check_docs.py` 0/0；
+  `alembic heads` 单头。
 
 ### ✅ 已落地：渠道配置面 · 方向修订为 B 口径（2026-12-06）
 

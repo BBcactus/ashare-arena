@@ -113,6 +113,14 @@ class ChannelBindingRow(Base):
     metadata_: Mapped[dict[str, Any]] = mapped_column(
         "metadata", JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
+    #: 谁建的（`admin:{username}` / `owner:{user_id}`）；空串 = 迁移前的历史行
+    created_by: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("''")
+    )
+    #: 来源：manual（页面配置）/ code（配对码）/ inbound（入站自动建）
+    source: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'manual'")
+    )
     created_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now()
     )
@@ -144,9 +152,98 @@ class ChannelIdentityRow(Base):
     trusted: Mapped[bool] = mapped_column(
         BOOLEAN, nullable=False, server_default=text("false")
     )
+    #: 来源：manual / code；迁移前的历史行一律 manual
+    source: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'manual'")
+    )
     created_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now()
     )
     updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+
+
+class ChannelAppRow(Base):
+    """平台在某 IM 上的应用级凭据（`channel_app`，设计 §3.1）。
+
+    B 口径下这是凭据的**主存储**：admin 页面写入、Fernet 密文（`v1:` 前缀）落库，
+    `resolve()` 先读本表、没有该 provider 的行才回落到 `.env`。密文列一律 `*_enc`，
+    明文只在进程内解密使用，不回显、不落日志、不进审计。
+
+    `provider` 直接做主键（一行一个 provider）：凭据字段按 provider 固定，不需要
+    再做 key/value 表。
+    """
+
+    __tablename__ = "channel_app"
+
+    provider: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    app_id: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    #: 企微自建应用的 AgentId（飞书不用；留空）
+    agent_id: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("''")
+    )
+    secret_enc: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("''")
+    )
+    verification_token_enc: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("''")
+    )
+    encrypt_key_enc: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("''")
+    )
+    encoding_aes_key_enc: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("''")
+    )
+    token_enc: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("''")
+    )
+    enabled: Mapped[bool] = mapped_column(
+        BOOLEAN, nullable=False, server_default=text("true")
+    )
+    #: 回调地址覆盖（留空 = 用 `{public_base}{provider_spec.callback_path}`）
+    callback_override: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("''")
+    )
+    metadata_: Mapped[dict[str, Any]] = mapped_column(
+        "metadata", JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    #: `admin:{username}`；写库的人，审计之外的冗余便于列表展示
+    updated_by: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("''")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+
+
+class ChannelLinkCodeRow(Base):
+    """一次性配对码（`channel_link_code`，设计 §3.2）。
+
+    码本身是 bearer secret：只在创建响应里明文返回一次，库里存明文码（要按码查行），
+    但不进日志、不进列表、不进审计 detail。`consumed_at` 非空即已用；
+    过期与已用都靠服务端判，不靠前端倒计时。
+    """
+
+    __tablename__ = "channel_link_code"
+    __table_args__ = (
+        Index("ix_channel_link_code_provider_expires", "provider", "expires_at"),
+        Index("ix_channel_link_code_user_created", "user_id", "created_at"),
+    )
+
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    provider: Mapped[str] = mapped_column(TEXT, nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    target_kind: Mapped[str] = mapped_column(TEXT, nullable=False)
+    target_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    external_type: Mapped[str] = mapped_column(TEXT, nullable=False)
+    #: 兑换后生成的绑定行；未兑换为空
+    binding_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now()
     )

@@ -81,11 +81,11 @@ agent → { trading, marketdata, analysis, strategy, competition }
 
 > 判断一个值属于哪类，问一句：**「这是规则还是策略？」** 规则（交易所定的）写死；策略（平台定的）可配。
 
-#### 密钥例外：渠道凭据允许「env 优先 + 加密入库」
+#### 密钥例外：渠道凭据允许「加密入库为主 + env 兜底」
 
 ① 类「密钥只进 `.env`、不入库」是默认口径，但有**一个明确例外**：外部 IM 渠道的应用凭据
 （飞书 `app_secret` / `verification_token` / `encrypt_key`，企微 `secret` / `encoding_aes_key`）
-允许**「env 优先 + 加密入库」**——`channel_app` 表存 Fernet 密文（`v1:` 前缀），主密钥
+允许**「加密入库为主 + env 兜底」**——`channel_app` 表存 Fernet 密文（`v1:` 前缀），主密钥
 `CHANNEL_SECRET_KEY` 仍只进 env。设计见 [channel-config-surface.md](design/channel-config-surface.md) §3、§5。
 
 - **为什么破例**：这类凭据是 **owner 自己的租户配置**（每个部署、每个 provider 不同），要在管理端 / owner 端
@@ -94,8 +94,10 @@ agent → { trading, marketdata, analysis, strategy, competition }
 - **边界（例外只到这一层）**：
   - 只有 `channel_app` 的 `*_enc` 列破例；**数据库连接串、JWT 签名密钥、`CHANNEL_SECRET_KEY` 主密钥本身**等
     其余 ① 类密钥**仍只进 env**，不入库。
-  - **env 优先**：env 里存在对应凭据时以 env 为准，写接口直接 **409 `channel.app_managed_by_env`**（不静默覆盖），
-    并提供 `import-env` 把 env 值加密落库、平滑迁移。
+  - **DB 优先、env 兜底**：`resolve()` 先查 `channel_app`，库里没有该 provider 的行才读 env；
+    因此 env 存在**不阻塞写库**，写成功后以库为准（env 残留不会静默覆盖页面配置）。
+    `import-env` 把 env 里的非空值一次性加密落库，用于从 env 平滑迁移；
+    主密钥 `CHANNEL_SECRET_KEY` 缺失时**拒绝写入**（503 `channel.secret_key_missing`），绝不降级明文。
   - **只写不回读**：密钥写入后任何接口都不回明文（`app_id` 前 6 后 4 掩码，secret 只给末 4 位 `secret_hint`），
     响应统一 `Cache-Control: no-store`，**没有「查看密钥」接口**。
   - **可审计**：写入 / 导入 / 测试 / 解绑全部落 `channel.*` 审计动作，`detail` 不含密钥；渠道配置**不走事件**（REST + 审计）。

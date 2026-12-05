@@ -143,6 +143,9 @@ EXPECTED_TABLES = {
     "event_delivery",
     "channel_binding",
     "channel_identity",
+    # 渠道配置面（B 口径）：应用凭据加密入库 + owner 配对码
+    "channel_app",
+    "channel_link_code",
     # agent 自设交易规则（片 B）
     "trade_rule",
 }
@@ -230,6 +233,8 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "event_delivery",
     "channel_binding",
     "channel_identity",
+    "channel_app",
+    "channel_link_code",
     # agent 自设交易规则（片 B）：创建/更新时间即写入时间，无采集口径
     "trade_rule",
 }

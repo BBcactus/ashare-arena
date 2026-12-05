@@ -4,7 +4,7 @@
 调用方向：`application/outbound.py` 的 dispatcher → 本模块的 `FeishuReplySender`，
 且一定发生在业务事务提交之后（dispatcher 负责事务分段）。
 
-凭证只从 `settings` 读，不进数据库、不进日志。token 进程内短缓存：飞书
+凭证经 `resolve()` 解析（database 优先、env 兜底），不进日志。token 进程内短缓存：飞书
 `expire` 是秒级有效期，提前 5 分钟刷新，避免边界过期。多进程部署时每个进程
 各自持有 token（飞书允许同一 app 多 token），不引入 Redis 依赖。
 
@@ -25,6 +25,7 @@ from urllib.parse import urljoin
 import httpx
 
 from app.core.config import settings
+from app.notification.application.channel_apps import resolve
 from app.notification.application.outbound import (
     DeliveryResult,
     register_delivery_handler,
@@ -32,6 +33,7 @@ from app.notification.application.outbound import (
 from app.notification.domain.channels import FEISHU_CHANNEL
 from app.notification.domain.delivery import build_reply_card, card_fallback_text
 from app.shared.events.domain.models import DeliveryItem
+from app.shared.infra.db import session_scope
 from app.shared.kernel.time import now_utc
 
 logger = logging.getLogger(__name__)
@@ -230,20 +232,28 @@ class FeishuReplySender:
     ) -> None:
         self._client = client
         self._clock = clock
+        #: 按 (app_id, secret) 缓存客户端：凭据没变就复用 tenant token，
+        #: 页面改凭据后下一次投递自动换新客户端。
+        self._cached_client: FeishuClient | None = None
+        self._cached_key: tuple[str, str] | None = None
 
-    def _client_or_raise(self) -> FeishuClient:
-        if self._client is None:
-            if not settings.feishu_app_id or not settings.feishu_app_secret:
-                raise FeishuNotConfigured(
-                    "飞书出站未配置 feishu_app_id / feishu_app_secret"
-                )
-            self._client = FeishuClient(
-                app_id=settings.feishu_app_id,
-                app_secret=settings.feishu_app_secret,
+    async def _client_or_raise(self) -> FeishuClient:
+        if self._client is not None:
+            return self._client
+        async with session_scope() as session:
+            app = await resolve(session, FEISHU_CHANNEL, config=settings)
+        if not app.configured or not app.enabled:
+            raise FeishuNotConfigured("飞书出站凭据未配置或未启用")
+        key = (app.app_id, app.secret)
+        if self._cached_client is None or self._cached_key != key:
+            self._cached_client = FeishuClient(
+                app_id=app.app_id,
+                app_secret=app.secret,
                 base_url=settings.feishu_api_base,
                 clock=self._clock,
             )
-        return self._client
+            self._cached_key = key
+        return self._cached_client
 
     async def __call__(self, item: DeliveryItem) -> DeliveryResult:
         payload = item.payload or {}
@@ -259,7 +269,7 @@ class FeishuReplySender:
         self, item: DeliveryItem, payload: dict[str, Any], text: str
     ) -> DeliveryResult:
         """通知文本：失败直接回 `failure`，退避重试由 dispatcher 统一处理。"""
-        client = self._client_or_raise()
+        client = await self._client_or_raise()
         receive_id_type = str(payload.get("receive_id_type") or "open_id")
         try:
             message_id = await client.send_text(
@@ -277,7 +287,7 @@ class FeishuReplySender:
         """agent 回复卡片：被拒（schema 不兼容）时降级纯文本。"""
         receive_id_type = str(payload.get("receive_id_type") or "chat_id")
         receive_id = item.consumer_id
-        client = self._client_or_raise()
+        client = await self._client_or_raise()
 
         try:
             message_id = await client.send_card(
