@@ -1,0 +1,364 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { AlertTriangle, RefreshCw } from "lucide-react";
+import { useState } from "react";
+
+import { PageHeader } from "@/components/layout/page-header";
+import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeaderRow, CardTitle } from "@/components/ui/card";
+import { CopyButton } from "@/components/ui/copy-button";
+import { Pagination } from "@/components/ui/pagination";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import {
+  fetchAdminChannelApps,
+  fetchAdminChannelBindings,
+  fetchAdminChannelIdentities,
+  fetchAdminChannelStatus,
+  type AdminChannelApp,
+  type ChannelAppSource,
+  type ChannelAppState,
+} from "@/lib/admin-api";
+import { formatBeijingTime } from "@/lib/time";
+
+const SOURCE_LABEL: Record<ChannelAppSource, string> = {
+  env: "来自 .env",
+  database: "已入库",
+  none: "未配置",
+};
+
+const STATE_LABEL: Record<ChannelAppState, string> = {
+  unconfigured: "未配置",
+  configured: "已配置",
+  enabled: "已启用",
+};
+
+const TARGET_KIND_LABEL: Record<string, string> = {
+  agent: "Agent",
+  room: "群房间",
+  user: "用户",
+};
+
+const DIRECTION_LABEL: Record<string, string> = {
+  inbound: "只接收",
+  outbound: "只发送",
+  both: "双向",
+};
+
+const REPLY_MODE_LABEL: Record<string, string> = {
+  mirror: "镜像回复",
+  mention_only: "仅被 @ 时",
+  off: "不回复",
+};
+
+function shortId(value: string, length = 8): string {
+  return value.length > length ? value.slice(0, length) : value;
+}
+
+function stateVariant(state: ChannelAppState) {
+  if (state === "enabled") return "default" as const;
+  if (state === "configured") return "secondary" as const;
+  return "outline" as const;
+}
+
+function ProviderCard({ app }: { app: AdminChannelApp }) {
+  const missing = app.credential_fields
+    .filter((field) => field.required && !field.present)
+    .map((field) => field.label);
+
+  return (
+    <Card>
+      <CardHeaderRow>
+        <CardTitle className="flex flex-wrap items-center gap-1.5 text-sm">
+          {app.label}
+          <Badge variant="outline" className="text-[10px] font-normal">
+            {SOURCE_LABEL[app.source]}
+          </Badge>
+          <Badge variant={stateVariant(app.state)} className="text-[10px] font-normal">
+            {STATE_LABEL[app.state]}
+          </Badge>
+        </CardTitle>
+      </CardHeaderRow>
+      <CardContent>
+        <div className="space-y-2 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-muted-foreground">App ID</span>
+            <span className="font-mono">{app.app_id || "—"}</span>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-muted-foreground">密钥</span>
+            <span className="font-mono">{app.secret_hint ?? "—"}</span>
+          </div>
+          <div className="flex items-start justify-between gap-2">
+            <span className="shrink-0 text-muted-foreground">回调 URL</span>
+            <span className="flex min-w-0 items-center gap-1">
+              <code className="break-all font-mono text-[11px]">{app.callback_url}</code>
+              <CopyButton value={app.callback_url} iconOnly label="复制回调 URL" />
+            </span>
+          </div>
+          {app.callback_url_is_internal ? (
+            <p className="flex items-center gap-1 text-amber-600">
+              <AlertTriangle className="size-3.5 shrink-0" />
+              内网地址，IM 平台回调不进来；先配 PUBLIC_BASE_URL
+            </p>
+          ) : null}
+          {missing.length > 0 ? (
+            <p className="text-muted-foreground">缺 {missing.join("、")}</p>
+          ) : null}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+export function AdminChannelsPage() {
+  const queryClient = useQueryClient();
+  const [tab, setTab] = useState("bindings");
+  const [bindingPage, setBindingPage] = useState(1);
+  const [bindingSize, setBindingSize] = useState(20);
+  const [identityPage, setIdentityPage] = useState(1);
+  const [identitySize, setIdentitySize] = useState(20);
+
+  const apps = useQuery({
+    queryKey: ["admin", "channels", "apps"],
+    queryFn: fetchAdminChannelApps,
+  });
+  const status = useQuery({
+    queryKey: ["admin", "channels", "status"],
+    queryFn: fetchAdminChannelStatus,
+  });
+  const bindings = useQuery({
+    queryKey: ["admin", "channels", "bindings", bindingPage, bindingSize],
+    queryFn: () => fetchAdminChannelBindings({ page: bindingPage, page_size: bindingSize }),
+  });
+  const identities = useQuery({
+    queryKey: ["admin", "channels", "identities", identityPage, identitySize],
+    queryFn: () => fetchAdminChannelIdentities({ page: identityPage, page_size: identitySize }),
+  });
+
+  const refreshing = apps.isFetching || status.isFetching;
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ["admin", "channels"] });
+  };
+
+  return (
+    <div className="space-y-4">
+      <PageHeader
+        title="渠道连接"
+        actions={
+          <Button size="sm" variant="outline" onClick={refresh} disabled={refreshing}>
+            <RefreshCw className="mr-1 h-3.5 w-3.5" />
+            刷新
+          </Button>
+        }
+      />
+
+      {apps.error ? (
+        <ErrorState
+          message={(apps.error as Error).message}
+          onRetry={() => void apps.refetch()}
+        />
+      ) : apps.isLoading ? (
+        <TableSkeleton rows={2} />
+      ) : (
+        <div className="grid gap-3 md:grid-cols-2">
+          {(apps.data?.items ?? []).map((app) => (
+            <ProviderCard key={app.provider} app={app} />
+          ))}
+        </div>
+      )}
+
+      {status.data ? (
+        <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+          <Badge
+            variant={status.data.dispatch.mounted ? "secondary" : "outline"}
+            className="text-[10px] font-normal"
+          >
+            {status.data.dispatch.mounted ? "投递任务已挂载" : "投递任务未挂载"}
+          </Badge>
+          <span>
+            最近投递{" "}
+            <b className="tabular-nums text-foreground">
+              {formatBeijingTime(status.data.last_delivery_at, { date: true })}
+            </b>
+          </span>
+          <span>
+            绑定 <b className="tabular-nums text-foreground">{status.data.counts.bindings}</b>
+          </span>
+          <span>
+            身份 <b className="tabular-nums text-foreground">{status.data.counts.identities}</b>
+          </span>
+        </div>
+      ) : null}
+
+      <Tabs value={tab} onValueChange={setTab}>
+        <TabsList>
+          <TabsTrigger value="bindings">会话绑定</TabsTrigger>
+          <TabsTrigger value="identities">外部身份</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="bindings">
+          <Card>
+            <CardContent>
+              <div className="-mx-4 -mb-4">
+                {bindings.isLoading ? (
+                  <div className="p-4">
+                    <TableSkeleton rows={6} />
+                  </div>
+                ) : bindings.error ? (
+                  <ErrorState
+                    message={(bindings.error as Error).message}
+                    onRetry={() => void bindings.refetch()}
+                  />
+                ) : (bindings.data?.items.length ?? 0) === 0 ? (
+                  <EmptyState message="还没有会话绑定" />
+                ) : (
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>外部会话</TableHead>
+                        <TableHead>渠道</TableHead>
+                        <TableHead>归属</TableHead>
+                        <TableHead>目标</TableHead>
+                        <TableHead>方向</TableHead>
+                        <TableHead>回复</TableHead>
+                        <TableHead>状态</TableHead>
+                        <TableHead>创建时间</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {bindings.data?.items.map((row) => (
+                        <TableRow key={row.id}>
+                          <TableCell className="max-w-[200px] truncate text-xs">
+                            {row.external_name || row.external_id}
+                          </TableCell>
+                          <TableCell className="text-xs text-muted-foreground">
+                            {row.provider}
+                          </TableCell>
+                          <TableCell className="text-xs">
+                            {row.owner_username ?? shortId(row.owner_user_id)}
+                          </TableCell>
+                          <TableCell className="text-xs">
+                            {TARGET_KIND_LABEL[row.target_kind] ?? row.target_kind}
+                            <span
+                              className="ml-1 font-mono text-[11px] text-muted-foreground"
+                              title={row.target_id}
+                            >
+                              {shortId(row.target_id)}
+                            </span>
+                          </TableCell>
+                          <TableCell className="text-xs text-muted-foreground">
+                            {DIRECTION_LABEL[row.direction] ?? row.direction}
+                          </TableCell>
+                          <TableCell className="text-xs text-muted-foreground">
+                            {REPLY_MODE_LABEL[row.reply_mode] ?? row.reply_mode}
+                          </TableCell>
+                          <TableCell>
+                            <Badge
+                              variant={row.enabled ? "secondary" : "outline"}
+                              className="text-[10px] font-normal"
+                            >
+                              {row.enabled ? "启用" : "停用"}
+                            </Badge>
+                          </TableCell>
+                          <TableCell className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">
+                            {formatBeijingTime(row.created_at, { date: true })}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                )}
+                <Pagination
+                  pagination={bindings.data?.pagination}
+                  onChange={setBindingPage}
+                  onPageSizeChange={(size) => {
+                    setBindingSize(size);
+                    setBindingPage(1);
+                  }}
+                  pageSizeOptions={[20, 50, 100]}
+                />
+              </div>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="identities">
+          <Card>
+            <CardContent>
+              <div className="-mx-4 -mb-4">
+                {identities.isLoading ? (
+                  <div className="p-4">
+                    <TableSkeleton rows={6} />
+                  </div>
+                ) : identities.error ? (
+                  <ErrorState
+                    message={(identities.error as Error).message}
+                    onRetry={() => void identities.refetch()}
+                  />
+                ) : (identities.data?.items.length ?? 0) === 0 ? (
+                  <EmptyState message="还没有外部身份" />
+                ) : (
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>外部用户</TableHead>
+                        <TableHead>渠道</TableHead>
+                        <TableHead>平台账号</TableHead>
+                        <TableHead>信任</TableHead>
+                        <TableHead>绑定时间</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {identities.data?.items.map((row) => (
+                        <TableRow key={row.id}>
+                          <TableCell className="max-w-[220px] truncate text-xs">
+                            {row.external_name || row.external_user_id}
+                          </TableCell>
+                          <TableCell className="text-xs text-muted-foreground">
+                            {row.provider}
+                          </TableCell>
+                          <TableCell className="text-xs">
+                            {row.username ?? shortId(row.user_id)}
+                          </TableCell>
+                          <TableCell>
+                            <Badge
+                              variant={row.trusted ? "secondary" : "outline"}
+                              className="text-[10px] font-normal"
+                            >
+                              {row.trusted ? "可信" : "未信任"}
+                            </Badge>
+                          </TableCell>
+                          <TableCell className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">
+                            {formatBeijingTime(row.created_at, { date: true })}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                )}
+                <Pagination
+                  pagination={identities.data?.pagination}
+                  onChange={setIdentityPage}
+                  onPageSizeChange={(size) => {
+                    setIdentitySize(size);
+                    setIdentityPage(1);
+                  }}
+                  pageSizeOptions={[20, 50, 100]}
+                />
+              </div>
+            </CardContent>
+          </Card>
+        </TabsContent>
+      </Tabs>
+    </div>
+  );
+}

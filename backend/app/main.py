@@ -111,6 +111,9 @@ from app.marketdata.infrastructure.snapshot_scope import CompositeSnapshotScope
 from app.marketdata.infrastructure.source_catalog_seed import seed_source_catalog
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.notification.api.admin_routes import router as admin_notification_router
+from app.notification.api.channel_admin_routes import (
+    router as admin_channel_router,
+)
 from app.notification.api.channel_routes import router as channel_router
 from app.notification.api.routes import router as notification_router
 
@@ -1000,6 +1003,7 @@ app.include_router(notification_router)
 app.include_router(channel_router)
 # 后台通知通道（全站检索/统计/发测试消息/通道状态），见 docs/admin-console.md §3.4
 app.include_router(admin_notification_router)
+app.include_router(admin_channel_router)
 # 远程 MCP（Streamable HTTP）：https://host/mcp，接入方无需本地代码
 app.mount("/mcp/account", account_mcp_app)
 app.mount("/mcp", mcp_app)

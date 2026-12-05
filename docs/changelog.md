@@ -11,6 +11,26 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：渠道配置面 · S1 只读状态面（2026-12-06）
+
+- **为什么**：S0 定了契约但飞书凭据仍只活在 `.env`，管理员在后台看不到「应用配没配、回调地址是什么、谁绑到了哪个 agent」。S1 先把**事实**露出来（应用状态 / 绑定 / 身份 / 健康），让人能凭页面排查「飞书不回消息」是凭据没配、回调地址不通，还是绑定没建。本片纯只读：不建表、不写凭据、不改入站出站链路。
+- **改了什么**：
+  - **`backend/app/notification/domain/channels.py`**（+170 行）：新增 `CredentialField`（name/label/secret/required）与 `ProviderSpec`（provider/label/callback_path/credential_fields/supports），落地 `FEISHU_PROVIDER_SPEC`（app_id、app_secret、verification_token、encrypt_key；能力含 `room_inbound`）与 `WECOM_PROVIDER_SPEC`（corp_id、agent_id、secret、token、encoding_aes_key；**不含 `room_inbound`**——自建应用回调不覆盖群消息）；`provider_spec()` 未知 provider 抛 `ValueError`；新错误 `ChannelAppManagedByEnv`（409 `channel.app_managed_by_env`）、`ChannelBindingConflict`（409 `channel.binding_conflict`，S2/S3 用）。`ChannelBinding` 补 `external_name/owner_username/created_at/updated_at`，`ChannelIdentity` 补 `id/channel/username/created_at`。
+  - **`backend/app/notification/application/channel_apps.py`**（新）：`ResolvedApp`（frozen/slots，明文只在进程内）+ `resolve(session, provider, *, config)`——S1 **只实现 env 分支**（企微无 env 凭据，恒 `none`），`source ∈ env|none`、`missing` 只记必填缺失、`state ∈ unconfigured|configured|enabled`；`mask_app_id`（前 6 + `…` + 后 4，≤10 位全星）、`secret_hint`（末 4，≤8 位全占位）、`describe_app()` 生成**无明文**的展示结构。
+  - **`backend/app/notification/application/channel_admin.py`**（新）：`ListChannelApps` / `ListChannelBindings` / `ListChannelIdentities` / `ChannelStatus` 四个只读用例（分页走 `attach_pagination`；`status` 给出 provider 状态、dispatcher 是否挂载（同 `main.py` 的 `feishu_app_id && feishu_app_secret` 条件）、绑定/身份计数、最近投递时间，`last_inbound_at` 明确写 `gap` 而不填 0）。
+  - **`backend/app/notification/infrastructure/channel_repository.py`**（+168 行）：只读补 `list_bindings/count_bindings/list_identities/count_identities`（join `user_account` 取 `owner_username/username`）与 `last_delivery_at(channel)`（`event_delivery` 的 `acked_at → consumed_at → delivered_at` 取最大）；既有方法签名未动。
+  - **`backend/app/notification/api/channel_admin_routes.py`**（新）：`/api/v1/admin/channels` 下 `GET /apps|/bindings|/identities|/status`，权限 `notification:notification:read`（复用 `require_admin`，越权 403、未登录 401），未知 provider 422 `channel.unknown_provider`，四个端点统一 `Cache-Control: no-store`（响应里含掩码与回调地址）。
+  - **回调 URL 推导**：`shared/kernel/base_url.py` 新增 `is_internal_base()`，`public_base()` 未配 `PUBLIC_BASE_URL` 时把回退出来的地址标 `callback_url_is_internal: true`（设计 §10 风险 3）。
+  - **`backend/app/main.py`**：注册 `admin_channel_router`；**未动** delivery-dispatch 挂载条件、`channel_routes._adapter()`、`feishu_outbound` 凭据读取。
+  - **前端**：新增 `frontend/src/pages/admin/AdminChannelsPage.tsx`（provider 卡片：来源徽章 / 掩码 App ID / 密钥末 4 / 回调 URL + 复制 / 内网地址 warning / 缺失字段；绑定与身份两个只读 tab + 分页，**无写按钮**），`lib/admin-api.ts` 追加类型与四个 fetch，`App.tsx` 加 `/admin/channels` 路由，`admin-nav.ts` 运营组加「渠道连接」。
+- **验证**（2026-12-06，本 worktree，后端 venv 用 `D:/projects/ashare-arena/backend/.venv`）：
+  - `pytest tests/test_admin_channels.py -q` → **17 passed**（resolver 三态：env 齐全 `enabled` / 缺 `verification_token` 时 `missing=("verification_token",)` 且仍 `configured` / 全空 `source=none` 且 `missing` 三项；企微五字段全缺；未知 provider `ValueError`；`describe_app` 断言明文不出现在序列化里；四端点形状与 `no-store`；内网回调标记；未知 provider 422；四路径 403 + 匿名 401）。
+  - `pytest tests -q -k "channel or notification or admin"` → **555 passed, 12 skipped**，另有 5 errors + 1 failed 全在 `tests/test_token_budget_admin_db.py`：`asyncpg.exceptions.InvalidPasswordError: password authentication failed for user "postgres"`——本 worktree 无 `backend/.env`，需真库的用例回落到默认口令，**与本片改动无关**。
+  - `ruff check` 7 个文件 → All checks passed；`python -c "import app.main"` → import ok。
+  - 前端：`npm run typecheck`（`tsc -b`）通过；`npm run lint` → 时间出口 0 违规、UI 标准「存量 12，新增 0」。
+  - 手工 `curl`（最小 app 挂 `channel_admin_routes.router`、假会话与假仓储，uvicorn 127.0.0.1:8799）：`/apps` 200 且 `cache-control: no-store`、`app_id: "cli_a1…g7h8"`、`secret_hint: "…alue"`、`callback_url_is_internal: true`、wecom 无 `room_inbound`；`/bindings` 200 带 `pagination` + `page_note`；`/identities` 200 带 `trusted`；`/status` 200 带 `dispatch.mounted` 与 `gap`；匿名 `/apps` → 401。**没有在真库真登录下跑过**（本 worktree 无 admin 凭据）。
+  - `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`python -m scripts.check_changelog_monotonic` → `[OK]`。
+- **未做 / 剩余风险**：resolver 的 database 分支、写入端点、配对码、软解绑、投递账本均在 S2/S3/S5；企微目前**只有 ProviderSpec 没有 env 凭据**，页面会一直显示「未配置」直到 S2 入库；`last_inbound_at` 恒 null（无独立账本，已用 `gap` 说明）；回调 URL 是否公网可达只看「是不是内网地址」，不做真实连通性测试；回调 URL 的推导依赖请求 Host（反代场景要靠 `TRUST_PROXY_HEADERS` + `X-Forwarded-*` 或显式 `PUBLIC_BASE_URL`）。
 ### ✅ 已落地：Agent「自主活动」时间线 + 禁用入口（2026-12-06）
 
 - **为什么**：agent 现在会自己写记忆、改计划、复盘、联网检索、接派活，但这些都是「它醒来之后干的事」，散在审计表、事件表、记忆快照三处，owner 在管理页只能看到「被叫醒过几次」（运行账），看不到「它到底自己写了什么」。本片把这层聚合出来，并给一个能当场收手的入口。

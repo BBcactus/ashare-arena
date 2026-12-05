@@ -3079,3 +3079,153 @@ export function listAdminRunEvents(
 export function getAdminContextSection(runId: number, promptId: number, sectionIndex: number) {
   return adminRequest<AdminContextSection>("GET", `/admin/runs/${runId}/prompts/${promptId}/sections/${sectionIndex}`);
 }
+
+/* ---------------- 渠道连接（/admin/channels，见 docs/design/channel-config-surface.md §9 S1） ---------------- */
+
+export type ChannelAppSource = "env" | "database" | "none";
+export type ChannelAppState = "unconfigured" | "configured" | "enabled";
+
+export interface ChannelCredentialField {
+  name: string;
+  label: string;
+  secret: boolean;
+  required: boolean;
+  present: boolean;
+}
+
+/**
+ * 一个 provider 的应用状态。**没有明文凭据**：`app_id` 已掩码，`secret_hint`
+ * 只是末 4 位；`has_*` 是后端按 credential_fields 生成的布尔位。
+ */
+export interface AdminChannelApp {
+  provider: string;
+  label: string;
+  app_id: string | null;
+  secret_hint: string | null;
+  source: ChannelAppSource;
+  state: ChannelAppState;
+  enabled: boolean;
+  configured: boolean;
+  missing: string[];
+  callback_path: string;
+  callback_url: string;
+  /** true = 当前 base URL 是内网地址，填到 IM 后台回调永远不来。 */
+  callback_url_is_internal: boolean;
+  capabilities: string[];
+  credential_fields: ChannelCredentialField[];
+  [presenceKey: `has_${string}`]: boolean;
+}
+
+export interface AdminChannelAppList {
+  items: AdminChannelApp[];
+  count: number;
+  callback_base: string;
+  callback_base_is_internal: boolean;
+}
+
+export interface AdminChannelBinding {
+  id: number;
+  provider: string;
+  owner_user_id: string;
+  owner_username: string | null;
+  external_type: string;
+  external_id: string;
+  external_name: string | null;
+  target_kind: string;
+  target_id: string;
+  direction: string;
+  reply_mode: string;
+  notify: boolean;
+  enabled: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface AdminChannelIdentity {
+  id: number;
+  provider: string;
+  external_user_id: string;
+  external_name: string | null;
+  user_id: string;
+  username: string | null;
+  trusted: boolean;
+  created_at: string | null;
+}
+
+export interface AdminChannelBindingQuery {
+  provider?: string;
+  target_kind?: string;
+  target_id?: string;
+  user_id?: string;
+  enabled?: boolean;
+  page?: number;
+  page_size?: number;
+}
+
+export interface AdminChannelIdentityQuery {
+  provider?: string;
+  user_id?: string;
+  trusted?: boolean;
+  page?: number;
+  page_size?: number;
+}
+
+interface ChannelPage<T> {
+  items: T[];
+  pagination: { page: number; page_size: number; total: number; total_pages: number };
+  count: number;
+  truncated: boolean;
+}
+
+export interface AdminChannelStatus {
+  providers: AdminChannelApp[];
+  dispatch: {
+    consumer: string;
+    mounted: boolean;
+    interval_seconds: number;
+    batch_size: number;
+  };
+  counts: { bindings: number; identities: number };
+  last_inbound_at: string | null;
+  last_delivery_at: string | null;
+  gap: string;
+  as_of: string | null;
+}
+
+export function fetchAdminChannelApps() {
+  return adminRequest<AdminChannelAppList>("GET", "/admin/channels/apps");
+}
+
+export function fetchAdminChannelBindings(query: AdminChannelBindingQuery = {}) {
+  const search = new URLSearchParams();
+  if (query.provider) search.set("provider", query.provider);
+  if (query.target_kind) search.set("target_kind", query.target_kind);
+  if (query.target_id) search.set("target_id", query.target_id);
+  if (query.user_id) search.set("user_id", query.user_id);
+  if (query.enabled !== undefined) search.set("enabled", String(query.enabled));
+  if (query.page != null) search.set("page", String(query.page));
+  if (query.page_size != null) search.set("page_size", String(query.page_size));
+  const suffix = search.toString();
+  return adminRequest<ChannelPage<AdminChannelBinding>>(
+    "GET",
+    `/admin/channels/bindings${suffix ? `?${suffix}` : ""}`
+  );
+}
+
+export function fetchAdminChannelIdentities(query: AdminChannelIdentityQuery = {}) {
+  const search = new URLSearchParams();
+  if (query.provider) search.set("provider", query.provider);
+  if (query.user_id) search.set("user_id", query.user_id);
+  if (query.trusted !== undefined) search.set("trusted", String(query.trusted));
+  if (query.page != null) search.set("page", String(query.page));
+  if (query.page_size != null) search.set("page_size", String(query.page_size));
+  const suffix = search.toString();
+  return adminRequest<ChannelPage<AdminChannelIdentity>>(
+    "GET",
+    `/admin/channels/identities${suffix ? `?${suffix}` : ""}`
+  );
+}
+
+export function fetchAdminChannelStatus() {
+  return adminRequest<AdminChannelStatus>("GET", "/admin/channels/status");
+}
