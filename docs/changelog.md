@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：记忆文件结构化 + AGENTS.md 随模板版本更新（item 435）（2026-12-05）
+
+- **为什么**（item 435）：记忆文件是纯文本堆，agent 只能顺序翻，不能按主题检索、看不出主题之间的关联；同时 `AGENTS.md` 只在首次连接下发，listener 升级后存量 workdir 一直用老模板（旧模板甚至还在教「每天全量整理」），agent 每天把全部主题翻一遍，over-maintenance。
+- **改了什么**：
+  - **结构化记忆**（`backend/app/agent/listener/workspace_files.py` 模板 + `prompt.py` 整理指令）：`MEMORY.md` 是索引，一行一条 `- [[topic-slug|主题名]] YYYY-MM-DD — 一句话描述`；每个主题一份 `memory/<topic>.md`，开头固定 5 字段 frontmatter——`tags` / `description` / `status`（active·archived·outdated）/ `updated`（YYYY-MM-DD，每次改正文都更新）/ `related`（`[[slug]]` 列表，可空）。正文用 `[[topic-slug]]` 互引、`[[topic-slug|别名]]` 带别名。初始 `MEMORY.md` 模板同步改成分层索引格式。
+  - **增量整理**：不再「收盘后全量翻」，判据是每个主题 frontmatter 的 `updated` / `status`——最近刚更新、内容仍成立的跳过；久未更新或 `status: active` 但可能过时的才细看；`archived` / `outdated` 不再当现行结论。处置落点为维护 frontmatter（过期 → `status: outdated` + 写明替代结论；归档 → `status: archived` + 移 `memory/archive/`）和维护链接（删主题清 `[[link]]`，合并时旧 slug 链接重定向）。`schedule.housekeeping` 的 prompt 六步同步改写。
+  - **AGENTS.md 随版本刷新**（`workspace_files.py`）：新增 `AGENTS_TEMPLATE_VERSION = 2`，模板版本变化时重写 `AGENTS.md`。下发记录写进 `.arena-meta.json` 的 `templates.AGENTS.md`（`{version, sha256}`，`load_meta` 保持未知键），与 `files.*` 的服务端快照版本分开，不新造版本体系。刷新前用「当前文件 sha256 ≠ 上次下发 sha256」判断是否被 agent/owner 改过：改过就先备份到 `memory/archive/AGENTS.md.bak-YYYYMMDD.md`（同日冲突追加 `-2`、`-3`，写进 `memory/` 所以也会随记忆同步到服务端，不只在本地），再原子写新模板；没改过直接覆盖。同版本不动文件（保留本地修改），本地模板版本高于当前 listener 不回退覆盖。`SOUL.md` / `MEMORY.md` 仍只缺失时创建，永不覆盖。
+  - **模板措辞**：`AGENTS.md` 顶部写明「平台模板，随 listener 自动更新；改过会先备份；长期职责写 SOUL.md、事实写 MEMORY.md / memory/」。
+- **验证**（2026-12-05，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：`pytest tests/test_memory_files.py tests/test_memory_housekeeping.py tests/test_listener_distribution.py -q` → **79 passed**（含新增 7 个 AGENTS 模板刷新/备份用例）；`ruff check` 改动文件 → **All checks passed**；`mypy` → **no issues**；`python scripts/check_docs.py` → **0 error 0 warning**。
+- **未做**：不迁移存量 workdir 的旧格式 `MEMORY.md`（首次刷新只换 AGENTS.md，旧索引由 agent 在整理时自行改写成新格式）；备份文件没有自动清理策略。
+
 ### ✅ 已落地：listener 分发修复——运行包带数据文件 + 退避指数夹住（2026-12-05）
 
 - **为什么**（listener 分发侧两个线上 bug，2026-12-05 实测）：

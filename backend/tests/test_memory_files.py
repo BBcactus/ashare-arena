@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
@@ -19,6 +19,7 @@ from app.agent.domain.memory_files import (
     normalize_memory_path,
     sha256_of,
 )
+from app.agent.listener import workspace_files
 from app.agent.listener.client import MemoryFileConflict
 from app.agent.listener.memory_files import (
     MEMORY_INDEX_MAX_CHARS,
@@ -33,7 +34,10 @@ from app.agent.listener.memory_files import (
     upload_to_server,
 )
 from app.agent.listener.prompt import WakeContext, build_prompt_sections, render
-from app.agent.listener.workspace_files import initialize_workspace_files
+from app.agent.listener.workspace_files import (
+    AGENTS_TEMPLATE_VERSION,
+    initialize_workspace_files,
+)
 from app.shared.kernel.errors import Conflict, InvalidArgument
 from tests.identity_fixtures import agent_uuid
 
@@ -550,3 +554,125 @@ async def test_nested_topic_upload_is_listed_and_readable_on_server(tmp_path: Pa
         assert detail["path"] == path and detail["content"] == content
         assert detail["version"] == 1 and detail["sha256"] == sha256_of(content)
         assert detail["size"] == byte_size(content)
+
+
+# ------------------------------------------------- AGENTS.md 模板更新（item 435）
+#
+# AGENTS.md 是平台模板：listener 升级（模板版本变高）时刷新；被改过的先备份再覆盖；
+# SOUL.md / MEMORY.md 归 agent 自己维护，任何情况下都不动。
+
+
+def _bump_template_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(workspace_files, "AGENTS_TEMPLATE_VERSION", AGENTS_TEMPLATE_VERSION + 1)
+
+
+def _backup_paths(agent_dir: Path) -> list[Path]:
+    archive = agent_dir / "memory" / "archive"
+    return sorted(archive.glob("AGENTS.md.bak-*.md")) if archive.is_dir() else []
+
+
+def test_agents_template_written_on_first_connect(tmp_path: Path) -> None:
+    initialize_workspace_files(tmp_path, "claude", "grunt")
+    text = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+    assert "## 长期记忆" in text and "## 记忆整理" in text
+    assert "status: outdated" in text
+    assert "由 listener 随版本自动更新" in text
+    meta = load_meta(tmp_path)
+    assert meta["templates"]["AGENTS.md"]["version"] == AGENTS_TEMPLATE_VERSION
+    assert meta["templates"]["AGENTS.md"]["sha256"] == sha256_of(text)
+    assert _backup_paths(tmp_path) == []
+
+
+def test_agents_template_same_version_keeps_agent_edits(tmp_path: Path) -> None:
+    initialize_workspace_files(tmp_path, "codex", "grunt")
+    edited = (tmp_path / "AGENTS.md").read_text(encoding="utf-8") + "\n我加的本地备注\n"
+    (tmp_path / "AGENTS.md").write_text(edited, encoding="utf-8")
+
+    initialize_workspace_files(tmp_path, "codex", "grunt")
+
+    assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == edited
+    assert _backup_paths(tmp_path) == []
+
+
+def test_agents_template_refresh_keeps_untouched_file_without_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    initialize_workspace_files(tmp_path, "claude", "grunt")
+    before = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+
+    _bump_template_version(monkeypatch)
+    initialize_workspace_files(tmp_path, "claude", "grunt")
+
+    meta = load_meta(tmp_path)
+    assert meta["templates"]["AGENTS.md"]["version"] == AGENTS_TEMPLATE_VERSION + 1
+    # 内容没变：模板原样重写即可，没有「被改过」就没有备份
+    assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == before
+    assert _backup_paths(tmp_path) == []
+
+
+def test_agents_template_refresh_backs_up_edited_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    initialize_workspace_files(tmp_path, "claude", "grunt")
+    edited = "# grunt\n\nowner 手改的约定：只做主板\n"
+    (tmp_path / "AGENTS.md").write_text(edited, encoding="utf-8")
+
+    _bump_template_version(monkeypatch)
+    initialize_workspace_files(tmp_path, "claude", "grunt")
+
+    backups = _backup_paths(tmp_path)
+    assert len(backups) == 1
+    assert backups[0].name == f"AGENTS.md.bak-{date.today():%Y%m%d}.md"
+    assert backups[0].read_text(encoding="utf-8") == edited  # 改过的内容一字不丢
+    refreshed = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+    assert "## 记忆整理" in refreshed and "owner 手改的约定" not in refreshed
+    assert _backup_paths(tmp_path) == backups  # 再启动一次不再重复备份
+
+    initialize_workspace_files(tmp_path, "claude", "grunt")
+    assert _backup_paths(tmp_path) == backups
+
+
+def test_agents_template_backup_does_not_overwrite_same_day_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    initialize_workspace_files(tmp_path, "claude", "grunt")
+    (tmp_path / "AGENTS.md").write_text("第一次手改\n", encoding="utf-8")
+    _bump_template_version(monkeypatch)
+    initialize_workspace_files(tmp_path, "claude", "grunt")
+    (tmp_path / "AGENTS.md").write_text("第二次手改\n", encoding="utf-8")
+    monkeypatch.setattr(workspace_files, "AGENTS_TEMPLATE_VERSION", AGENTS_TEMPLATE_VERSION + 2)
+    initialize_workspace_files(tmp_path, "claude", "grunt")
+
+    texts = [path.read_text(encoding="utf-8") for path in _backup_paths(tmp_path)]
+    assert set(texts) == {"第一次手改\n", "第二次手改\n"}
+
+
+def test_agents_template_does_not_downgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    initialize_workspace_files(tmp_path, "claude", "grunt")
+    monkeypatch.setattr(workspace_files, "AGENTS_TEMPLATE_VERSION", AGENTS_TEMPLATE_VERSION + 1)
+    initialize_workspace_files(tmp_path, "claude", "grunt")
+    newer = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+    # 旧版 listener 再启动：本地模板比它新，不往回覆盖
+    monkeypatch.setattr(workspace_files, "AGENTS_TEMPLATE_VERSION", AGENTS_TEMPLATE_VERSION)
+    initialize_workspace_files(tmp_path, "claude", "grunt")
+    assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == newer
+
+
+def test_agents_template_refresh_leaves_soul_and_memory_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    initialize_workspace_files(tmp_path, "claude", "grunt")
+    soul = (tmp_path / "SOUL.md").read_text(encoding="utf-8") + "\n只做低吸\n"
+    memory = "# 长期记忆\n\n- [[risk-rules|风控规则]] 2026-12-05 — 单票不超两成\n"
+    (tmp_path / "SOUL.md").write_text(soul, encoding="utf-8")
+    (tmp_path / "MEMORY.md").write_text(memory, encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text("手改模板\n", encoding="utf-8")
+
+    _bump_template_version(monkeypatch)
+    initialize_workspace_files(tmp_path, "claude", "grunt")
+
+    assert (tmp_path / "SOUL.md").read_text(encoding="utf-8") == soul
+    assert (tmp_path / "MEMORY.md").read_text(encoding="utf-8") == memory
+    assert "## 记忆整理" in (tmp_path / "AGENTS.md").read_text(encoding="utf-8")

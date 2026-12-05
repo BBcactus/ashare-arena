@@ -95,15 +95,19 @@ def load_meta(agent_dir: Path) -> dict[str, Any]:
     try:
         raw = json.loads(meta_path(agent_dir).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"version": 1, "files": {}, "conflicts": {}}
+        return {"version": 1, "files": {}, "conflicts": {}, "templates": {}}
     if not isinstance(raw, dict):
-        return {"version": 1, "files": {}, "conflicts": {}}
+        return {"version": 1, "files": {}, "conflicts": {}, "templates": {}}
     files = raw.get("files")
     conflicts = raw.get("conflicts")
+    #: 平台模板的下发记录（`AGENTS.md` 的模板版本 + 写入 sha），与 `files` 的服务端快照
+    #: 版本是两套：前者判「要不要刷新模板」，后者是上传的 `base_version`。
+    templates = raw.get("templates")
     return {
         "version": 1,
         "files": files if isinstance(files, dict) else {},
         "conflicts": conflicts if isinstance(conflicts, dict) else {},
+        "templates": templates if isinstance(templates, dict) else {},
     }
 
 

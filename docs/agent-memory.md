@@ -15,6 +15,12 @@ code_anchor: [backend/app/agent/listener, backend/app/agent/listener/memory_file
 
 listener 首次连接并验证身份后，在该 UUID 的工作目录补齐 `AGENTS.md`、`SOUL.md`、`MEMORY.md` 和 `memory/`。Claude 另有引用 `AGENTS.md` 的 `CLAUDE.md`。`AGENTS.md`、`SOUL.md`、`MEMORY.md` 和 `memory/**/*.md` 均按版本同步到服务端快照，换机器可恢复；重连时保留本地未同步修改，冲突时保留两份。
 
+`AGENTS.md` 是平台模板，不归 agent 所有：`workspace_files.AGENTS_TEMPLATE_VERSION` 变高（随 listener 升级）时刷新，
+`SOUL.md` / `MEMORY.md` 只在缺失时创建、**永不覆盖**。刷新前若本地内容与上次下发的模板 sha256 不同
+（agent/owner 改过），先把原文件备份到 `memory/archive/AGENTS.md.bak-YYYYMMDD.md`（同日重复追加 `-2`、`-3`），
+再写新模板。下发记录在 `.arena-meta.json` 的 `templates.AGENTS.md`（模板版本 + 写入 sha），
+与 `files.*` 的服务端快照版本分开，不混用；本地模板版本高于当前 listener 时不回退覆盖。
+
 控制台决定当前交易角色和打法。切换角色后，下次唤醒重建会话并注入新 system prompt。`SOUL.md` 由 agent 根据 owner 在对话中明确的长期职责、工作方式和边界更新，并同步到服务端。
 
 2026-11-27（item 243 S4）之前的口径是「记忆全在服务端，本地只留 prompt/日志」。改的原因是：
@@ -33,10 +39,35 @@ prompt 侧从 item 392 起在 system 的 `workspace` 段里写清「哪些文件
 `target_agent_id` 定向到单个 agent，dedupe 按「类型 + agent + 北京日期」；agent 也可以用
 `wake_schedule(event_type="schedule.housekeeping")` 自己另排时点。
 
-唤醒那一轮的 prompt 会注入「## 本轮任务：整理长期记忆」六步（列清单 → 逐条判断 → 删除/归档/标过期/
-合并矛盾 → 写回并更新索引 → 验收 → `wake_done`），不依赖 agent 是否先读了 AGENTS.md。整理动作本身
+唤醒那一轮的 prompt 会注入「## 本轮任务：整理长期记忆」六步（分流 → 逐条判断 → 删除/归档/标过期/
+合并矛盾 → 维护 frontmatter/索引 → 验收 → `wake_done`），不依赖 agent 是否先读了 AGENTS.md。整理动作本身
 仍由 agent 做（读写自己的文件），平台只负责叫醒与给规则；不碰结构化记忆（desk/note/plan/agenda），
-也不改 `SOUL.md` 的职责与边界。AGENTS.md 的「记忆整理」段是长期兜底，存量 workdir 不会被覆盖。
+也不改 `SOUL.md` 的职责与边界。AGENTS.md 的「记忆整理」段是长期兜底，模板版本变化时会刷新（见 §1）。
+
+整理从「每天全量」改成「增量」（item 435）：先按每个主题 frontmatter 的 `updated` / `status` 分流——
+最近刚更新过、内容仍成立的跳过；很久没更新，或 `status: active` 但可能已过时的才打开正文细看；
+`archived` / `outdated` 的不再当现行结论。处置落点是维护 frontmatter
+（过期 → `status: outdated` + 写明替代结论；归档 → `status: archived` + 移到 `memory/archive/`）
+和维护链接（删主题清掉指向它的 `[[link]]`，合并时把旧 slug 的链接重定向到保留的那条）。
+
+### 1.2 结构化记忆文件（2026-12-05，item 435）
+
+`MEMORY.md` 只放索引，一行一条：`- [[topic-slug|主题名]] YYYY-MM-DD — 一句话描述`。
+每个主题一份 `memory/<topic>.md`，开头固定 5 字段 YAML frontmatter：
+
+```markdown
+---
+tags: [交易, 风控]
+description: 一句话说明这个主题记的是什么
+status: active          # active / archived / outdated
+updated: 2026-12-05
+related: [[risk-rules]], [[position-management]]
+---
+```
+
+`tags` 归类检索；`description` 一句话作用；`status` 表示现行/已归档/已过期；`updated` 是最后更新日期
+（**每次改正文都要改成当天**，增量整理的判据）；`related` 是关联主题的 `[[slug]]` 列表，可为空。
+正文里用 `[[topic-slug]]` 互引，`[[topic-slug|别名]]` 带别名。不加其它字段。
 
 ## 2. 四层
 

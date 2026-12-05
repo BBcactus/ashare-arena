@@ -126,7 +126,9 @@ def test_wake_prompt_carries_housekeeping_instructions() -> None:
     for prompt in (full, resume):
         assert MEMORY_HOUSEKEEPING_TITLE in prompt
         assert "memory/archive" in prompt
-        assert "已过期（YYYY-MM-DD）" in prompt
+        assert "`updated`" in prompt and "`status`" in prompt
+        assert "status: outdated" in prompt
+        assert "不要每天全量翻" in prompt
         assert "`wake_done`" in prompt
     # 普通唤醒不带这一段，避免每轮都让 agent 去整理记忆。
     assert MEMORY_HOUSEKEEPING_TITLE not in build_prompt(_ctx())
@@ -144,7 +146,9 @@ def test_workspace_agents_md_has_housekeeping_rules(tmp_path) -> None:
     assert "## 记忆整理" in text
     assert "`schedule.housekeeping`" in text
     assert "memory/archive/<topic>.md" in text
-    assert "已过期（YYYY-MM-DD）" in text
+    assert "`updated`" in text and "`status`" in text
+    assert "status: outdated" in text
+    assert "不用每天全量翻" in text
     assert (tmp_path / "CLAUDE.md").read_text(encoding="utf-8") == "@AGENTS.md\n"
 
 

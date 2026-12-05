@@ -1,9 +1,35 @@
-"""listener 首次连接时，按已验证的服务端身份补齐工作区文件。"""
+"""listener 启动时补齐工作区文件；`AGENTS.md` 是平台模板，模板版本变化时刷新。
 
+`SOUL.md` / `MEMORY.md` 归 agent 自己维护，只在缺失时创建、**永不覆盖**。
+`AGENTS.md` 例外：它由平台随 listener 下发，模板内容变化（`AGENTS_TEMPLATE_VERSION`
+变高）时刷新——刷新前若发现文件被 agent/owner 改过，先把原内容备份到
+`memory/archive/AGENTS.md.bak-YYYYMMDD.md`，保证不丢内容。
+
+版本判定复用 `.arena-meta.json`：`meta["templates"]["AGENTS.md"]` 记「上次下发到本机
+的模板版本 + 当时写入的 sha256」；`meta["files"]["AGENTS.md"]` 仍只记服务端快照的
+`version` / `sha256`，两种版本互不混用。
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import date
 from pathlib import Path
 
 from app.agent.domain.memory_files import MEMORY_ROOT_PATH, sha256_of
 from app.agent.listener.memory_files import load_meta, save_meta
+
+#: AGENTS.md 平台模板版本。模板内容有实质变化时 +1；存量 workdir 靠它判断要不要刷新。
+AGENTS_TEMPLATE_VERSION = 2
+#: 模板被改过时的备份目录（在 `memory/` 下，会按普通记忆文件同步到服务端，备份不会只留在本机）。
+AGENTS_BACKUP_DIR = "memory/archive"
+#: 记忆主索引的初始模板（结构化格式见 AGENTS.md「长期记忆」一节）。
+MEMORY_TEMPLATE = (
+    "# 长期记忆\n\n"
+    "格式：一行一条 `- [[topic-slug|主题名]] YYYY-MM-DD — 一句话描述`；"
+    "正文与 frontmatter 在 `memory/<topic>.md`。\n\n"
+    "- 暂无主题。\n"
+)
 
 
 def _create_file(path: Path, content: str) -> bool:
@@ -16,10 +42,36 @@ def _create_file(path: Path, content: str) -> bool:
     return True
 
 
-def initialize_workspace_files(agent_dir: Path, cli: str, name: str) -> None:
-    (agent_dir / "memory").mkdir(parents=True, exist_ok=True)
-    agents = (
+def _write_file(path: Path, content: str) -> None:
+    """先写同目录临时文件再 `os.replace`：agent 随时可能在 Read，不能看到半截文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    tmp.write_text(content, encoding="utf-8", newline="\n")
+    os.replace(tmp, path)
+
+
+def _backup_agents_file(agent_dir: Path, content: str) -> Path:
+    """把被改过的 AGENTS.md 另存到 `memory/archive/AGENTS.md.bak-YYYYMMDD.md`。
+
+    同一天多次升级时追加 `-2` / `-3`，不覆盖上一次备份。
+    """
+    archive = agent_dir / AGENTS_BACKUP_DIR
+    archive.mkdir(parents=True, exist_ok=True)
+    stamp = date.today().strftime("%Y%m%d")
+    target = archive / f"AGENTS.md.bak-{stamp}.md"
+    index = 2
+    while target.exists():
+        target = archive / f"AGENTS.md.bak-{stamp}-{index}.md"
+        index += 1
+    _write_file(target, content)
+    return target
+
+
+def _agents_template(name: str) -> str:
+    return (
         f"# {name}\n\n你是 {name}，这里是你在 Arena 的长期工作区。\n\n"
+        "> 本文件是平台模板，由 listener 随版本自动更新；若你手动改过，更新前平台会先备份原内容。"
+        "长期职责写 `SOUL.md`，事实与主题资料写 `MEMORY.md` / `memory/`，不要写在这里。\n\n"
         "## 工作准则\n\n"
         "- **不敷衍、不偷懒**：每次唤醒都尽量一次做到位。复盘、研究、下单前把该看的"
         "数据看完，不留半成品结论。\n"
@@ -43,25 +95,45 @@ def initialize_workspace_files(agent_dir: Path, cli: str, name: str) -> None:
         "工作方式或边界时，主动更新该文件。交易角色、打法和权限由平台配置，"
         "以本轮 system prompt 为准，请勿抄入 SOUL.md。\n\n"
         "## 长期记忆\n\n"
-        "在 `MEMORY.md` 中每行记一个事实，注明日期；详情放在 `memory/<topic>.md`，"
-        "在入口文件中留下索引。不要记录密钥、下单/成交流水或很快过期的盘口数字。\n\n"
+        "长期记忆是结构化的主题文件，不是一锅纯文本：\n\n"
+        "- `MEMORY.md` 只放索引，一行一条：`- [[topic-slug|主题名]] YYYY-MM-DD — 一句话描述`。\n"
+        "- 每个主题一份 `memory/<topic>.md`，正文开头是固定字段的 frontmatter：\n\n"
+        "```markdown\n"
+        "---\n"
+        "tags: [交易, 风控]\n"
+        "description: 一句话说明这个主题记的是什么\n"
+        "status: active\n"
+        "updated: 2026-12-05\n"
+        "related: [[risk-rules]], [[position-management]]\n"
+        "---\n"
+        "```\n\n"
+        "- `tags`：标签列表，用于归类检索；`description`：一句话作用。\n"
+        "- `status`：`active`（现行）/ `archived`（已归档）/ `outdated`（已过期）。\n"
+        "- `updated`：最后更新日期 `YYYY-MM-DD`，**每次修改正文都要改成当天**。\n"
+        "- `related`：关联主题的 `[[slug]]` 列表，可为空；等价于正文里的互引。\n"
+        "- 正文里用 `[[topic-slug]]` 关联其它主题，需要显示别名就写 `[[topic-slug|别名]]`。\n"
+        "- 不要记录密钥、下单/成交流水或很快过期的盘口数字。\n\n"
         "## 记忆整理\n\n"
-        "长期记忆不整理就会变成噪音：过期的结论、重复的条目、互相矛盾的说法，"
-        "都会让后来的你判断错误。每个交易日收盘后整理一次；平台会在收盘后给你排一次 "
-        "`schedule.housekeeping` 唤醒，收到就按这一节做。\n\n"
-        "整理对象：`MEMORY.md` 索引和 `memory/*.md` 主题文件。\n\n"
-        "- **删**：已失效、已被证伪、只对当天有效的条目。\n"
-        "- **归档**：不再活跃的主题移到 `memory/archive/<topic>.md`，索引里留一行注明"
-        "「已归档」；归档文件不再当作现行结论引用。\n"
-        "- **标注**：暂时没空重写但已知过期的条目，改成「已过期（YYYY-MM-DD）」，"
-        "并写明替代结论在哪。\n"
-        "- **合并**：同一事实的多条同义记录合并成一条；互相矛盾的条目查清后只留正确的一条，"
-        "在原处注明依据与日期。\n"
-        "- **对齐**：`MEMORY.md` 只留索引（一行一条带日期），正文在 `memory/<topic>.md`；"
-        "删主题文件时同步删索引，加主题文件时同步加索引。\n"
+        "长期记忆不整理就会变成噪音，但也不用每天全量翻。平台会在收盘后给你排一次 "
+        "`schedule.housekeeping` 唤醒；收到后做**增量**整理：先按 frontmatter 分流，只细看该整理的。\n\n"
+        "- **先分流**：打开 `MEMORY.md` 索引，看每个主题 frontmatter 的 `updated` 和 `status`。\n"
+        "  - 最近刚更新过、且内容仍然成立的，跳过，不要重复 review。\n"
+        "  - 很久没更新，或 `status: active` 但内容可能已过时的，才打开正文细看。\n"
+        "  - `status: outdated` / `archived` 的，除非要恢复，不要当现行结论引用。\n"
+        "- **后处置**（只针对需要整理的主题）：\n"
+        "  - **删**：已失效、已被证伪、只对当天有效的条目，连同 `MEMORY.md` 的索引行一起删。\n"
+        "  - **归档**：不再活跃的主题移到 `memory/archive/<topic>.md`，`status: archived`，"
+        "索引标注「已归档」；归档文件不再当作现行结论引用。\n"
+        "  - **标过期**：暂时没空重写但已知过期的，`status: outdated`，并在正文写明替代结论在哪。\n"
+        "  - **合并**：同一事实的多条同义记录合并成一条；互相矛盾的查清后只留正确的一条，"
+        "注明依据与日期，并把指向旧 slug 的 `[[link]]` 重定向到保留的那条。\n"
+        "  - **清链接**：删掉主题时，清掉其它文件里指向它的 `[[link]]`。\n"
+        "- **维护 frontmatter / 索引**：动过正文的主题把 `updated` 改成当天；`related` 与正文"
+        "互引保持一致；`MEMORY.md` 一行一条、删主题同步删索引、加主题同步加索引。\n"
         "- **边界**：不改 SOUL.md 里的职责与权限边界；密钥、交易流水、盘口快照仍不写进记忆。\n\n"
-        "验收：每个索引都能打开对应文件，每个主题文件都能在索引里找到一行；"
-        "没有「已过期」却仍以现在时陈述的结论。\n\n"
+        "验收：每个索引都能打开对应文件；每个主题文件都在索引里有一行；frontmatter 五个字段"
+        "齐全（`related` 可空）；正文与 `related` 里的 `[[link]]` 都能对上现存主题，或明确标注"
+        "已归档 / 已过期；没有 `status: active` 却明显过时的结论。\n\n"
         "## 主动化\n\n"
         "现成工具是你的下限，不是上限。能用工具查的先用工具；工具没覆盖、但值得看的东西，"
         "自己出去拿——这是主动化，不是等平台喂。\n\n"
@@ -90,21 +162,77 @@ def initialize_workspace_files(agent_dir: Path, cli: str, name: str) -> None:
         "通过 Arena 工具查询立场（`desk_get`）、日记（`note_list`）、"
         "计划（`plan_list`）和议程（`agenda_list`）。\n"
     )
+
+
+def _refresh_agents_template(agent_dir: Path, template: str, meta: dict) -> bool:
+    """按模板版本刷新 `AGENTS.md`；返回 meta 是否变化。
+
+    - 模板版本没变：不碰文件（agent 自己改过的内容也要保留）。
+    - 文件被改过（当前 sha 与上次下发的不同）或没有下发记录：先备份再覆盖。
+    - 本地模板版本比当前 listener 新（降级运行）：不往回覆盖。
+    """
+    path = agent_dir / "AGENTS.md"
+    new_sha = sha256_of(template)
+    templates = meta["templates"]
+    entry = templates.get("AGENTS.md")
+    entry = entry if isinstance(entry, dict) else None
+    try:
+        stored_version = int(entry.get("version") or 0) if entry else 0
+    except (TypeError, ValueError):
+        stored_version = 0
+
+    if path.is_file():
+        try:
+            current = path.read_text(encoding="utf-8")
+        except OSError:
+            return False  # 读不到就不覆盖，宁可留着旧文件也不冒丢内容的风险
+    else:
+        current = None
+
+    if current is None:
+        _write_file(path, template)
+        meta["files"].setdefault("AGENTS.md", {"version": 0, "sha256": new_sha})
+        templates["AGENTS.md"] = {"version": AGENTS_TEMPLATE_VERSION, "sha256": new_sha}
+        return True
+
+    if stored_version == AGENTS_TEMPLATE_VERSION:
+        return False
+    if stored_version > AGENTS_TEMPLATE_VERSION:
+        return False
+
+    current_sha = sha256_of(current)
+    if entry is None:
+        # 老 workdir 没有下发记录：无法判断改没改过，只要内容不同就先备份。
+        modified = current_sha != new_sha
+    else:
+        modified = current_sha != str(entry.get("sha256") or "")
+    if modified and current_sha != new_sha:
+        _backup_agents_file(agent_dir, current)
+    _write_file(path, template)
+    templates["AGENTS.md"] = {"version": AGENTS_TEMPLATE_VERSION, "sha256": new_sha}
+    return True
+
+
+def initialize_workspace_files(agent_dir: Path, cli: str, name: str) -> None:
+    (agent_dir / "memory").mkdir(parents=True, exist_ok=True)
     if cli == "claude":
         _create_file(agent_dir / "CLAUDE.md", "@AGENTS.md\n")
 
     seeds = {
-        "AGENTS.md": agents,
         "SOUL.md": f"# {name}\n\n## 长期职责\n\n## 工作方式\n\n## 与 owner 约定的边界\n",
-        MEMORY_ROOT_PATH: "# 长期记忆\n",
+        MEMORY_ROOT_PATH: MEMORY_TEMPLATE,
     }
-    # 仅本次新建的文件可作为干净模板，被首次下发覆盖。
+    # 仅本次新建的文件可作为干净模板，记录初版；已存在的一律不覆盖。
     created = {
         path: {"version": 0, "sha256": sha256_of(content)}
         for path, content in seeds.items()
         if _create_file(agent_dir / path, content)
     }
+    meta = load_meta(agent_dir)
+    dirty = bool(created)
     if created:
-        meta = load_meta(agent_dir)
         meta["files"].update(created)
+    if _refresh_agents_template(agent_dir, _agents_template(name), meta):
+        dirty = True
+    if dirty:
         save_meta(agent_dir, meta)
