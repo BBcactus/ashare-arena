@@ -253,7 +253,7 @@ agent.reply / agent 消息事件
 所有新接口归 `notification` 领域（绑定挂在 agent 路径下，但用例与仓储都在 notification，不反向 import agent 领域）：
 
 - 平台面：`backend/app/notification/api/channel_admin_routes.py`（S1 已有，S2 起扩展）
-- per-agent 面：`backend/app/notification/api/channel_agent_routes.py`（新；管理端 `/admin/agents/{id}/channels` 与 owner 端 `/me/agents/{id}/channels` 共用用例，用两个 router 分别挂权限）
+- per-agent 面：`backend/app/notification/api/channel_agent_routes.py`（新；管理端 `/admin/agents/{id}/channels` 与 owner 端 `/my/agents/{id}/channels` 共用用例，用两个 router 分别挂权限）
 - 入站回调保持 `channel_routes.py`，只改凭据解析。
 
 ### 4.1 凭据解析器
@@ -343,7 +343,7 @@ async def resolve(session, provider) -> ResolvedApp
 
 ### 4.3 owner 端端点
 
-前缀 `/api/v1/me/agents/{agent_id}/channels`，`UserDep`，全部做归属校验（`_owned_agent` 定义在 `identity/api/user_routes.py:1067`，`PUT /my/agents/{id}/web-access` 是同类 owner 写接口的现成范式，见 `:858-886`）：
+前缀 `/api/v1/my/agents/{agent_id}/channels`，`UserDep`，全部做归属校验（`_owned_agent` 定义在 `identity/api/user_routes.py:1067`，`PUT /my/agents/{id}/web-access` 是同类 owner 写接口的现成范式，见 `:858-886`）：
 
 | 方法 | 路径 | 用途 | 分片 |
 |---|---|---|---|
@@ -361,7 +361,7 @@ async def resolve(session, provider) -> ResolvedApp
 
 ```
 owner 在 /me/agents/:id「渠道」tab 点「连接飞书」
-  → POST /me/agents/{agent_id}/channels/link-codes  {provider, external_type}
+  → POST /my/agents/{agent_id}/channels/link-codes  {provider, external_type}
   ← {code: "K7M4QP", expires_at, deep_link}
   → 页面显示码 + 「在飞书中打开」按钮
   → owner 在飞书里把码发给 bot（单聊或目标群）
@@ -398,7 +398,7 @@ owner 在 /me/agents/:id「渠道」tab 点「连接飞书」
 | infrastructure | `notification/infrastructure/channel_repository.py` | 追加写方法（保持现有读方法签名不变） |
 | infrastructure | `notification/infrastructure/secret_box.py`（新，S2） | Fernet 封装、`v1:` 版本前缀、密钥缺失报错 |
 | api | `notification/api/channel_admin_routes.py` | S1 已有 4 个只读端点，保留；S2 追加 app 写与 test |
-| api | `notification/api/channel_agent_routes.py`（新，S3/S4） | `/admin/agents/{agent_id}/channels/*` 与 `/me/agents/{agent_id}/channels/*` 两组 router，共用用例 |
+| api | `notification/api/channel_agent_routes.py`（新，S3/S4） | `/admin/agents/{agent_id}/channels/*` 与 `/my/agents/{agent_id}/channels/*` 两组 router，共用用例 |
 | api | `notification/api/channel_routes.py` | `_adapter()` 改用 resolver；新增 `/channels/wecom/events`（S6） |
 | api | `notification/api/admin_routes.py` | 保留 `GET /notifications/channels`（legacy 四通道），不混入新渠道 |
 | 前端 | `frontend/src/pages/admin/AdminAgentsPage.tsx` | `AdminAgentDetailPage` 的 Tabs 增加「渠道」，S3 写绑定、S5 出配对码 |
@@ -635,7 +635,7 @@ ProviderSpec(
 ### S0 · 契约与术语（已落地，需按 B 口径修订）
 
 - 已落地（a7fbf6bc）：`docs/glossary.md`、`docs/data-model.md`、`docs/admin-console.md`、`docs/api-reference.md`、`docs/event-catalog.md`、`docs/config-and-decoupling.md`、`docs/changelog.md`。
-- **待修订**（不单独开片，随 S2/S3 同步）：`docs/config-and-decoupling.md` 密钥例外改成「渠道 app 凭据入库是显式例外」而不是「env 优先」；`docs/admin-console.md` 的绑定写接口从 `/admin/channels/bindings` 改到 `/admin/agents/{id}/channels/bindings`；`docs/api-reference.md` 的 owner 路径从 `/me/channels/*` 改到 `/me/agents/{id}/channels/*`；术语「渠道绑定」补一句「per-agent 配置」。
+- **待修订**（不单独开片，随 S2/S3 同步）：`docs/config-and-decoupling.md` 密钥例外改成「渠道 app 凭据入库是显式例外」而不是「env 优先」；`docs/admin-console.md` 的绑定写接口从 `/admin/channels/bindings` 改到 `/admin/agents/{id}/channels/bindings`；`docs/api-reference.md` 的 owner 路径从 `/me/channels/*` 改到 `/my/agents/{id}/channels/*`；术语「渠道绑定」补一句「per-agent 配置」。
 - 门禁：`python scripts/check_docs.py`；`(cd backend && python -m scripts.check_changelog_monotonic)`。
 
 ### S1 · 只读状态面（已落地，保留复用）
@@ -662,7 +662,7 @@ ProviderSpec(
 
 ### S4 · owner 自助配对
 
-- 后端：`/api/v1/me/agents/{agent_id}/channels` 的 GET、`POST /link-codes`、`DELETE /link-codes/{code}`、`PATCH/DELETE /bindings/{binding_id}`；归属校验复用 `_owned_agent`；owner 不接受 external_id。
+- 后端：`/api/v1/my/agents/{agent_id}/channels` 的 GET、`POST /link-codes`、`DELETE /link-codes/{code}`、`PATCH/DELETE /bindings/{binding_id}`；归属校验复用 `_owned_agent`；owner 不接受 external_id。
 - 前端：`AgentDetailPage`「渠道」卡片、配对码 Dialog（大字 + 复制 + `deep_link` + 倒计时）、已连接列表、解绑确认。
 - 门禁：未归属 agent 403/404、owner 传 external_id 被拒、`npm run build`。
 - 依赖：S3。

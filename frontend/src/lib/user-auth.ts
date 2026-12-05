@@ -191,12 +191,11 @@ export function setAgentWebAccess(agentId: AgentId, allowWeb: boolean) {
   });
 }
 
-// -- 渠道绑定（`/me/agents/{id}/channels`，S4） -----------------------------
+// -- 渠道绑定（`/my/agents/{id}/channels`，S4） ----------------------------
 //
 // owner 只能改已有绑定，**没有建绑定接口**：原始 external_id 只由管理员代配，
 // owner 的入口是配对码（S5）。外部 id 一律只回掩码（`ou_1…cdef`）。
-// 路径前缀是 `me` 不是其余 owner 接口的 `my`——渠道面在设计文档里单独定过，
-// 别顺手改成 `my`，后端 `channel_agent_routes.py` 的 `owner_router` 只挂这个前缀。
+// 前缀与其余 owner 接口一致都是 `my`（`/api/v1/my/agents/...`）。
 
 export type MyAgentChannelReplyMode = "mirror" | "mention_only" | "off";
 
@@ -252,7 +251,7 @@ export interface MyAgentChannelBindingPatch {
 }
 
 export function fetchMyAgentChannels(agentId: AgentId) {
-  return apiGet<MyAgentChannels>(`/me/agents/${agentId}/channels`);
+  return apiGet<MyAgentChannels>(`/my/agents/${agentId}/channels`);
 }
 
 export function updateMyAgentChannelBinding(
@@ -261,14 +260,14 @@ export function updateMyAgentChannelBinding(
   patch: MyAgentChannelBindingPatch
 ) {
   return apiPatch<{ binding: MyAgentChannelBinding }>(
-    `/me/agents/${agentId}/channels/bindings/${bindingId}`,
+    `/my/agents/${agentId}/channels/bindings/${bindingId}`,
     patch
   );
 }
 
 export function deleteMyAgentChannelBinding(agentId: AgentId, bindingId: number) {
   return apiDelete<{ binding: MyAgentChannelBinding }>(
-    `/me/agents/${agentId}/channels/bindings/${bindingId}`
+    `/my/agents/${agentId}/channels/bindings/${bindingId}`
   );
 }
 

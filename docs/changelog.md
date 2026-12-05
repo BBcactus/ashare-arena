@@ -11,6 +11,27 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 修正：渠道 owner 路由前缀 `/me/agents` → `/my/agents`（2026-12-06）
+
+- **为什么**：S4 的 owner 渠道 router 沿 `docs/design/channel-config-surface.md` §4.3 的笔误写成
+  `/api/v1/me/agents/{agent_id}/channels`，与全仓 owner API 统一前缀 `/api/v1/my/agents`（`user_routes.py` 的
+  `/my/agents`、`/my/agents/{id}`、`/my/agents/{id}/tools` 等）不一致；`/me/agents` 只应是**前端页面路由**
+  （`App.tsx` 的 `/me/agents/:agentId`、`install_docs.py` 的 `{base}/me/agents/<id>?tab=manage`）。前端调用、测试断言、
+  文档都已钉死错前缀，继续沿用它会把 owner 渠道面固化成全仓唯一例外。
+- **改了什么**：
+  - 后端 `backend/app/notification/api/channel_agent_routes.py`：`owner_router` prefix 改为
+    `/api/v1/my/agents/{agent_id}/channels`，模块 docstring 与段落注释同步；用例逻辑 / 归属校验 / 掩码 / 审计未动。
+  - 前端 `frontend/src/lib/user-auth.ts`：`fetchMyAgentChannels` / `updateMyAgentChannelBinding` /
+    `deleteMyAgentChannelBinding` 三个调用改走 `/my/agents/...`；`agent-channel-bindings-api.test.ts` 的路径钉桩同步。
+  - 文档：`docs/api-reference.md`（用户通道段）、`docs/admin-console.md`（owner 配对码入口链接）、
+    `docs/design/channel-config-surface.md` §4.3 / 模块表 / 验收清单里的 **API 路径**统一为 `/my/agents/...`；
+    前端页面路由 `/me/agents/:id` 保持不动。
+- **验证**：`python -m pytest tests/test_channel_binding_owner.py -q` 8 passed；
+  `pytest -k "channel_binding_owner or channel" -q` 131 passed；改动文件 ruff 全绿；`mypy channel_agent_routes.py`
+  在改动文件内零新增（存量 30 条均在 `identity` / `shared` 的既有文件）；`scripts/check_docs.py` 0 error 0 warning；
+  `check_changelog_monotonic` OK；前端 `npm run typecheck` / `npm run lint`（新增 0）/ `npm test`（349 passed）/
+  `npm run build` 全绿。
+
 ### ✅ 已落地：渠道配置面 · S4 owner 端绑定面（2026-12-06）
 
 - **为什么**：S3 只给管理员开了 per-agent 绑定写面，owner 在自己 agent 详情页看不到、也改不了「这个 agent 绑哪个会话」。

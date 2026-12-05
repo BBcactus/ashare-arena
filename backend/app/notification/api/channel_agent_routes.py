@@ -5,7 +5,7 @@
 - `router`：`/api/v1/admin/agents/{agent_id}/channels`（管理员，S3）。绑定是
   **per-agent 配置**，写入口跟 agent 详情页走；`/admin/channels` 只保留只读总览与
   平台级凭据。GET / POST /bindings / PATCH /bindings/{id} / DELETE /bindings/{id}。
-- `owner_router`：`/api/v1/me/agents/{agent_id}/channels`（owner，S4）。GET /
+- `owner_router`：`/api/v1/my/agents/{agent_id}/channels`（owner，S4）。GET /
   PATCH /bindings/{id} / DELETE /bindings/{id}，**没有 POST**——owner 的建绑定入口
   是配对码（S5），原始 `external_id` 只由管理员代配。
 
@@ -227,7 +227,7 @@ async def delete_agent_channel_binding(
     return api_ok({"binding": binding_item(binding)})
 
 
-# -- S4 owner 面：`/api/v1/me/agents/{agent_id}/channels` ---------------------
+# -- S4 owner 面：`/api/v1/my/agents/{agent_id}/channels` ---------------------
 #
 # 与 admin 面共用同一套用例，差别只有两点（设计 §4.3）：
 # 1. **归属校验按 agent 主人**：不是自己的 agent 一律 404（`agent.not_owned`），
@@ -238,7 +238,7 @@ async def delete_agent_channel_binding(
 # 审计 `actor_type=owner`、`actor_id=用户名`；detail 不含外部 id 明文。
 
 owner_router = APIRouter(
-    prefix="/api/v1/me/agents/{agent_id}/channels",
+    prefix="/api/v1/my/agents/{agent_id}/channels",
     tags=["me-agent-channels"],
     dependencies=[Depends(reject_unknown_query_params)],
 )

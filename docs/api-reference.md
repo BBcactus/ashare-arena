@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-12-05
+updated: 2026-12-06
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
@@ -148,19 +148,19 @@ code_anchor: [backend/app]
 
 错误口径：provider 未知 / `target_type` / `reply_mode` 非法 / `target_id` 空 → **422**（`channel.unknown_provider` / `channel.unknown_target_type` / `channel.unknown_reply_mode` / `channel.external_id_empty`）；该 provider 应用凭据没配全 → **409 `channel.provider_unconfigured`**（页面置灰并链到 `/admin/channels`）；同一外部会话已有启用绑定、或并发写撞唯一索引 → **409 `channel.binding_conflict`**（detail 带 `existing_binding_id`）；agent 不存在、或 `binding_id` 不属于该 agent → **404 `not_found`**（不确认存在性）。
 
-### 用户通道（agent 渠道配置，/me/agents/{agent_id}/channels）
+### 用户通道（agent 渠道配置，/my/agents/{agent_id}/channels）
 
 > Owner 自助配置外部 IM（飞书 / 企微）接入：设计见 [`design/channel-config-surface.md`](design/channel-config-surface.md) §4.3，表结构见 [data-model](data-model.md) §2。全部 JWT + **归属校验**（只动自己名下 agent 的绑定 / 身份，别人的一律 404），**不新增权限点**。
 > **平台级应用凭据不在 owner 面**：`channel_app`（`app_secret` / `verification_token` / `encrypt_key` 等）由管理员在 `/admin/channels` 写入并加密入库（DB 优先、env 兜底），owner 只看得到该 agent 可用 provider 的 `configured/enabled`。
-> **绑定是 per-agent 配置**：页面入口在 agent 详情页「渠道」tab，管理端 `/admin/agents/{id}/channels` 与 owner 端 `/me/agents/{id}/channels` 复用同一套用例；`/admin/channels` 平台页只保留全量绑定的只读总览。Owner **唯一建绑定入口是配对码**，不开放按 `external_id` 直接建绑定（管理员代配才有）。
+> **绑定是 per-agent 配置**：页面入口在 agent 详情页「渠道」tab，管理端 `/admin/agents/{id}/channels` 与 owner 端 `/my/agents/{id}/channels` 复用同一套用例；`/admin/channels` 平台页只保留全量绑定的只读总览。Owner **唯一建绑定入口是配对码**，不开放按 `external_id` 直接建绑定（管理员代配才有）。
 
 | 方法 | 路径 | 说明 | 分片 |
 |---|---|---|---|
-| GET | `/me/agents/{agent_id}/channels` | 该 agent 的渠道：`bindings[]`（`{id, provider, target_type, external_type, external_id_masked, external_name, target_kind, target_id, direction, reply_mode, notify, enabled, created_at, updated_at}`，只有掩码）+ 可用 `providers[]`（`{provider, label, state, configured, enabled, source, missing[], capabilities[]}`）+ 我的身份状态 `identities[]`（`{provider, external_user_id_masked, display_name, trusted}`）。agent 不是自己的 → 404 `agent.not_owned`（不确认存在性） | S4 |
-| POST | `/me/agents/{agent_id}/channels/link-codes` | 生成配对码：body `{provider, external_type}` → `{code, expires_at, deep_link}`。**10 分钟有效**、12 位去 `0O1I` 大写串；**明文只在创建时返回这一次**，不进列表、不落日志 | S5 |
-| DELETE | `/me/agents/{agent_id}/channels/link-codes/{code}` | 撤销**未使用**的配对码（已用或不存在 → 404 `channel.link_code_not_found`） | S5 |
-| PATCH | `/me/agents/{agent_id}/channels/bindings/{binding_id}` | 改镜像策略 / notify / 启用：body `{reply_mode?, notify?, enabled?}`（`reply_mode` ∈ `mirror/mention_only/off`）。agent 不是自己的 → 404 `agent.not_owned`；`binding_id` 不属于该 agent → 404 `not_found`（与 admin 同口径，不确认存在性） | S4 |
-| DELETE | `/me/agents/{agent_id}/channels/bindings/{binding_id}` | **软解绑**：`enabled=false`，不物删（历史与审计保留）；越权口径同上（404 `agent.not_owned` / `not_found`） | S4 |
+| GET | `/my/agents/{agent_id}/channels` | 该 agent 的渠道：`bindings[]`（`{id, provider, target_type, external_type, external_id_masked, external_name, target_kind, target_id, direction, reply_mode, notify, enabled, created_at, updated_at}`，只有掩码）+ 可用 `providers[]`（`{provider, label, state, configured, enabled, source, missing[], capabilities[]}`）+ 我的身份状态 `identities[]`（`{provider, external_user_id_masked, display_name, trusted}`）。agent 不是自己的 → 404 `agent.not_owned`（不确认存在性） | S4 |
+| POST | `/my/agents/{agent_id}/channels/link-codes` | 生成配对码：body `{provider, external_type}` → `{code, expires_at, deep_link}`。**10 分钟有效**、12 位去 `0O1I` 大写串；**明文只在创建时返回这一次**，不进列表、不落日志 | S5 |
+| DELETE | `/my/agents/{agent_id}/channels/link-codes/{code}` | 撤销**未使用**的配对码（已用或不存在 → 404 `channel.link_code_not_found`） | S5 |
+| PATCH | `/my/agents/{agent_id}/channels/bindings/{binding_id}` | 改镜像策略 / notify / 启用：body `{reply_mode?, notify?, enabled?}`（`reply_mode` ∈ `mirror/mention_only/off`）。agent 不是自己的 → 404 `agent.not_owned`；`binding_id` 不属于该 agent → 404 `not_found`（与 admin 同口径，不确认存在性） | S4 |
+| DELETE | `/my/agents/{agent_id}/channels/bindings/{binding_id}` | **软解绑**：`enabled=false`，不物删（历史与审计保留）；越权口径同上（404 `agent.not_owned` / `not_found`） | S4 |
 
 > 镜像策略（`reply_mode`）三档 `mirror` / `mention_only` / `off`，**与房间的「房间回复模式」不是一回事**（见 [glossary](glossary.md) §十）。
 

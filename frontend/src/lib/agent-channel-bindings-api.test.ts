@@ -1,9 +1,9 @@
 /**
- * owner 端渠道绑定的写入口径：`/me/agents/{id}/channels/*`（S4）。
+ * owner 端渠道绑定的写入口径：`/my/agents/{id}/channels/*`（S4）。
  *
  * 钉住三件事：
- * 1. 前缀是 **`me`** 不是其余 owner 接口的 `my`——后端 `channel_agent_routes.py`
- *    的 `owner_router` 只挂 `/api/v1/me/agents/...`，改成 `my` 会 404（typecheck 抓不到）；
+ * 1. 前缀是 **`my`**，与其余 owner 接口一致——后端 `channel_agent_routes.py`
+ *    的 `owner_router` 只挂 `/api/v1/my/agents/...`，写成 `me` 会 404（typecheck 抓不到）；
  * 2. PATCH 只发改动的字段（`reply_mode` / `notify` / `enabled` 三选一也能工作）；
  * 3. DELETE 是软解绑：没有 body，后端把 `enabled` 置 false。
  */
@@ -53,7 +53,7 @@ function mockFetch(payload: unknown = {}) {
   };
 }
 
-test("GET 打到 /me/agents/{id}/channels", async () => {
+test("GET 打到 /my/agents/{id}/channels", async () => {
   const mock = mockFetch({ agent_id: AGENT, bindings: [] });
   try {
     await fetchMyAgentChannels(AGENT);
@@ -61,11 +61,11 @@ test("GET 打到 /me/agents/{id}/channels", async () => {
     mock.restore();
   }
   assert.equal(mock.calls.length, 1);
-  assert.equal(mock.calls[0].url, `/api/v1/me/agents/${AGENT}/channels`);
+  assert.equal(mock.calls[0].url, `/api/v1/my/agents/${AGENT}/channels`);
   assert.equal(mock.calls[0].init?.method, "GET");
 });
 
-test("PATCH /me/agents/{id}/channels/bindings/{binding_id} 只发改动字段", async () => {
+test("PATCH /my/agents/{id}/channels/bindings/{binding_id} 只发改动字段", async () => {
   const mock = mockFetch({ binding: { id: BINDING } });
   try {
     await updateMyAgentChannelBinding(AGENT, BINDING, {
@@ -78,7 +78,7 @@ test("PATCH /me/agents/{id}/channels/bindings/{binding_id} 只发改动字段", 
   assert.equal(mock.calls.length, 1);
   assert.equal(
     mock.calls[0].url,
-    `/api/v1/me/agents/${AGENT}/channels/bindings/${BINDING}`
+    `/api/v1/my/agents/${AGENT}/channels/bindings/${BINDING}`
   );
   assert.equal(mock.calls[0].init?.method, "PATCH");
   assert.deepEqual(JSON.parse(String(mock.calls[0].init?.body)), {
@@ -97,7 +97,7 @@ test("DELETE 走软解绑路由，不带 body", async () => {
   assert.equal(mock.calls.length, 1);
   assert.equal(
     mock.calls[0].url,
-    `/api/v1/me/agents/${AGENT}/channels/bindings/${BINDING}`
+    `/api/v1/my/agents/${AGENT}/channels/bindings/${BINDING}`
   );
   assert.equal(mock.calls[0].init?.method, "DELETE");
   assert.equal(mock.calls[0].init?.body, undefined);

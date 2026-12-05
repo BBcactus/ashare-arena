@@ -1,4 +1,4 @@
-"""owner 端渠道绑定（S4）：GET/PATCH/DELETE /me/agents/{id}/channels。
+"""owner 端渠道绑定（S4）：GET/PATCH/DELETE /my/agents/{id}/channels。
 
 与 admin 面共用同一套用例（`channel_bindings.py`），本片只钉住 owner 面的差异：
 
@@ -39,7 +39,7 @@ OWNER_ID = UUID("6f1f9d0e-0000-4000-8000-000000000002")
 OTHER_OWNER = UUID("6f1f9d0e-0000-4000-8000-000000000003")
 NOW = datetime(2026, 12, 6, 2, 0, tzinfo=UTC)
 
-BASE = f"/api/v1/me/agents/{AGENT_ID}/channels"
+BASE = f"/api/v1/my/agents/{AGENT_ID}/channels"
 
 
 def _user(user_id: UUID = OWNER_ID) -> UserContext:
