@@ -59,7 +59,7 @@ const VALUE_TYPES: ConfigValueType[] = [
 ];
 
 const CONFIG_LABELS: Record<string, { name: string; description: string }> = {
-  "agent.allow_web": { name: "允许联网搜索", description: "控制 Agent 是否可以使用联网搜索。" },
+  "agent.allow_web": { name: "允许联网搜索", description: "按 agent 独立配置（scope=agent id，缺行=开）；日常在「我的 Agent → 设置 → 联网」改，这里只做兜底。" },
   "agent.local_tools_allowed": { name: "允许本机工具", description: "控制执行端读写文件、执行命令和联网；不影响 MCP 工具。" },
   "risk.default.max_daily_loss_pct": { name: "默认单日亏损上限", description: "触及亏损线后，当日仅可平仓。" },
   "risk.default.max_gross_pct": { name: "默认总仓位上限", description: "持仓市值占账户净值的最高比例。" },

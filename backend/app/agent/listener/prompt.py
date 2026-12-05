@@ -546,9 +546,9 @@ class WakeContext:
     #: 本机本地工具总闸（item 242）：服务端 `/agent/me` 的 `local_tools_allowed`。
     #: 默认 True = 放行；老服务端不回这个键也按放行（升级 listener 不会把能力关掉）。
     local_tools_allowed: bool = True
-    #: 出网总闸（S3）：服务端 `/agent/me` 的 `allow_web`。默认 **False** — 与本地工具
-    #: 闸相反，因为 web 是唯一能把 workspace 内容送出去的通道；老服务端不回这个键也按
-    #: 关闭（升级 listener 不会把出网打开）。
+    #: 出网开关（片 D）：服务端 `/agent/me` 的 `allow_web`，来自**这个 agent 自己**的
+    #: 配置行（scope=agent id，缺行=开）。默认 **False** 只作为「老服务端不回这个键」
+    #: 的兜底（升级 listener 不会把出网打开）；新服务端总会回。
     allow_web: bool = False
     #: 角色长文本描述（软指导身份，来自 `/agent/me` 的 brief/style/horizon/
     #: allowed_playbooks/forbidden）。全部给空默认：老服务端不回这些键时 prompt 只少

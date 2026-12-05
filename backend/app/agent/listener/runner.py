@@ -146,7 +146,7 @@ def disallowed_claude_tools(*, trim_tools: bool, allow_web: bool) -> tuple[str, 
     两条独立的闸叠在一起，顺序稳定（便于单测与读日志）：
 
     1. `trim_tools`：对话轮裁掉整批内置工具（item 242 的本地工具总闸，含 web）；
-    2. `allow_web=False`：只关 web（`agent.allow_web`，默认关）。本地工具照常，
+    2. `allow_web=False`：只关 web（这个 agent 自己的出网开关，缺行=开）。本地工具照常，
        所以不能复用 `trim_tools` —— 那会把 read/edit/execute 一起关掉。
     """
     names: list[str] = list(CHAT_DISALLOWED_TOOLS) if trim_tools else []
@@ -203,8 +203,9 @@ def codex_web_args(allow_web: bool) -> tuple[str, ...]:
     """codex 的 web_search 开关（`-c tools.web_search=...`）。
 
     打开也只给 `"cached"`（用 codex 自带的缓存索引），不给 `"live"`：live 会实时
-    抓任意 URL，绕过 WebFetch 的 SSRF 检查。关闭时显式写 `"disabled"`，因为用户
-    本机 `~/.codex/config.toml` 里可能已经开了。
+    抓任意 URL，绕过 WebFetch 的 SSRF 检查——开关下放到 agent 后这条更关键，owner
+    打开的是「能不能查资料」，不是「能不能打内网」。关闭时显式写 `"disabled"`，因为
+    用户本机 `~/.codex/config.toml` 里可能已经开了。
     """
     value = '"cached"' if allow_web else '"disabled"'
     return ("-c", f"tools.web_search={value}")

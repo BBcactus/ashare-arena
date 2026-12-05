@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from app.agent.application.activity import ListMyActivity
 from app.agent.application.feed import (
@@ -37,7 +37,7 @@ from app.agent.infrastructure.feed_repository import (
 )
 from app.agent.infrastructure.history_repository import SqlAgentHistoryRepository
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
-from app.agent.infrastructure.web_gate import is_web_allowed
+from app.agent.infrastructure.web_gate import is_web_allowed, set_web_allowed
 from app.competition.application.agent_exit import ReleaseContestAccountsOnAgentExit
 from app.competition.infrastructure.adapters import TradingAccountAdapter
 from app.competition.infrastructure.sql_repository import SqlContestRepository
@@ -339,9 +339,9 @@ async def get_my_agent(user: UserDep, agent_id: UUID):
             actor_id=str(agent.id),
             since=combine_cn(trade_date_of(now_cn()), time.min),
         )
-        # 出网总闸是全局配置（`agent.allow_web`，见 agent/domain/web_gate.py），
-        # 不是 per-agent 能力：这里只读来给设置面板显示「开/关由管理员决定」。
-        allow_web = await is_web_allowed(session)
+        # 出网开关（片 D）：每个 agent 一行配置（scope=agent id），缺行=开。
+        # 写入口是下面的 `PUT /my/agents/{id}/web-access`。
+        allow_web = await is_web_allowed(session, agent.id)
     payload = agent_payload(agent)
     payload.update(presence.get(agent.id, {"online": False, "last_seen_at": None}))
     payload["held_orders_today"] = held_orders_today
@@ -844,6 +844,47 @@ async def update_my_agent(user: UserDep, agent_id: UUID, body: UpdateMyAgentBody
     if preset is not None:
         payload["subscription_preset"] = preset
     return api_ok(payload)
+
+
+class SetMyAgentWebAccessBody(BaseModel):
+    """这个 agent 的联网开关（片 D）。
+
+    `StrictBool`：不接受 `"true"` / `1` —— 开关猜错方向比多一次 422 代价大。
+    """
+
+    allow_web: StrictBool
+
+
+@router.put("/my/agents/{agent_id}/web-access")
+async def set_my_agent_web_access(
+    user: UserDep, agent_id: UUID, body: SetMyAgentWebAccessBody
+):
+    """逐 agent 开/关出网（WebSearch / WebFetch / codex web_search）。
+
+    owner 拍板的下放：每个 agent 自己一行配置（`config` 表 scope=agent id），默认开；
+    listener 每轮拉 `/agent/me`，下一轮唤醒即生效。**只动开关**：出网调用仍过目标级
+    SSRF 检查（内网 / 云元数据一律拒）并逐条落审计，打开这个开关不会放宽它们。
+    """
+    async with session_scope() as session:
+        agent = await _owned_agent(session, user, agent_id)
+        before = await is_web_allowed(session, agent.id)
+        await set_web_allowed(
+            session, agent.id, body.allow_web, updated_by=f"owner:{user.username}"
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=user.username,
+                action="my.agent.web_access",
+                subject_type="agent",
+                subject_id=str(agent.id),
+                result="success",
+                detail={"before": before, "after": body.allow_web},
+            ),
+        )
+        await session.commit()
+    return api_ok({"agent_id": str(agent.id), "allow_web": body.allow_web})
 
 
 class RejectConfigRequestBody(BaseModel):

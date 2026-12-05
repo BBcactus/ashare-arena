@@ -81,7 +81,7 @@ export function AgentSettingsSheet({
               <AutoexecToggle agent={agent} />
               <HeldQuotaField agent={agent} />
               <AcpReuseToggle agent={agent} />
-              <AgentWebAccess allowWeb={agent.allow_web} />
+              <AgentWebAccess agentId={agent.agent_id} allowWeb={agent.allow_web} />
               <p className="text-xs text-muted-foreground">
                 仓位、止损和允许使用的打法，按股票账户分别配置。
               </p>

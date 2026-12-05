@@ -51,7 +51,6 @@ from app.agent.infrastructure.watch_subjects import (
     MarketWatchBreadthAdapter,
     MarketWatchIndexAdapter,
 )
-from app.agent.infrastructure.web_gate import ensure_web_entry
 from app.analysis.api.routes import router as analysis_router
 from app.analysis.application.scoring import RefreshCandidates
 from app.analysis.infrastructure.repository import (
@@ -281,13 +280,9 @@ async def lifespan(app: FastAPI):
             await ensure_local_tools_entry(session)
     except Exception:  # 数据库未起 / 迁移没跑：按代码默认（放行）跑，别拖垮后台启动
         logger.warning("本地工具开关默认行写入失败，按默认值（放行）运行", exc_info=True)
-    # 出网总闸（S3）：补一行默认值（关闭）。关闭时本机读写/命令照常，只断 WebSearch /
-    # WebFetch / codex web_search；管理员在配置中心打开后下一轮唤醒生效。
-    try:
-        async with session_scope() as session:
-            await ensure_web_entry(session)
-    except Exception:  # 同上：按代码默认（关闭）跑，别拖垮后台启动
-        logger.warning("出网开关默认行写入失败，按默认值（关闭）运行", exc_info=True)
+    # 出网总闸（片 D）：已下放到每个 agent（`config` 表 scope=<agent id>，缺行=开），
+    # 启动时不需要再补全局默认行；存量逐 agent 的初始值由迁移
+    # `20261273_agent_web_scope` 从原全局行一次性拷过去。
     marketdata = MarketDataContainer(settings)
     await marketdata.start()
     # 路由模式：后台切换过的值（config 表）优先，没写过就用 env 默认。

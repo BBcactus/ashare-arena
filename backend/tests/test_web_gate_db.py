@@ -1,10 +1,10 @@
-"""`/agent/me` 下发出网总闸（S3）：真库链路。
+"""联网开关（片 D）：每 agent 一行配置的真库链路。
 
-为什么必须真库：`allow_web` 读的是 `config` 表里 `(key='agent.allow_web', scope='global')`
-那一行，缺行回落 false。假 session 验不了列名 / scope 取值 / 唯一约束这些会静默失效的
-地方（本地工具闸那次就是靠真库才发现列没进 ORM）。
+为什么必须真库：`allow_web` 读的是 `config` 表 `(key='agent.allow_web', scope=<agent id>)`
+那一行，缺行回落 **true**。假 session 验不了列名 / scope 取值 / 唯一约束 / 审计落库
+这些会静默失效的地方。
 
-用例自带临时 agent，配置行改完**恢复原值**（共享 PG 上不能留下别人的数据）。
+用例自带临时 agent，配置行改完**按这个 agent 的 scope 删掉**（共享 PG 上不能留下脏数据）。
 """
 from __future__ import annotations
 
@@ -24,50 +24,47 @@ pytestmark = pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
 CONFIG_KEY = "agent.allow_web"
 
 
-async def _read_row() -> str | None:
+async def _read_row(scope: str) -> str | None:
     async with session_scope() as session:
         row = (
             await session.execute(
-                text("SELECT value::text FROM config WHERE key = :k AND scope = 'global'"),
-                {"k": CONFIG_KEY},
+                text("SELECT value::text FROM config WHERE key = :k AND scope = :s"),
+                {"k": CONFIG_KEY, "s": scope},
             )
         ).scalar_one_or_none()
     return row
 
 
-async def _write_row(value: str) -> None:
+async def _write_row(scope: str, value: str) -> None:
     async with session_scope() as session:
         await session.execute(
             text(
                 "INSERT INTO config (key, scope, value, value_type, description, updated_by) "
-                "VALUES (:k, 'global', CAST(:v AS jsonb), 'bool', 'test', 'test') "
+                "VALUES (:k, :s, CAST(:v AS jsonb), 'bool', 'test', 'test') "
                 "ON CONFLICT (key, scope) DO UPDATE SET value = CAST(:v AS jsonb)"
             ),
-            {"k": CONFIG_KEY, "v": value},
+            {"k": CONFIG_KEY, "s": scope, "v": value},
         )
         await session.commit()
 
 
-async def _restore_row(previous: str | None) -> None:
-    if previous is None:
-        async with session_scope() as session:
-            await session.execute(
-                text("DELETE FROM config WHERE key = :k AND scope = 'global'"),
-                {"k": CONFIG_KEY},
-            )
-            await session.commit()
-        return
-    await _write_row(previous)
+async def _delete_row(scope: str) -> None:
+    async with session_scope() as session:
+        await session.execute(
+            text("DELETE FROM config WHERE key = :k AND scope = :s"),
+            {"k": CONFIG_KEY, "s": scope},
+        )
+        await session.commit()
 
 
 @pytest_asyncio.fixture(loop_scope=LOOP_SCOPE)
 async def gated_agent(api_client: AsyncClient) -> AsyncIterator[GateFixture]:
     created = await _create("webgate", kind="trading")
-    previous = await _read_row()
+    scope = str(created.agent_id)
     try:
         yield created
     finally:
-        await _restore_row(previous)
+        await _delete_row(scope)
         await _drop(created)
 
 
@@ -77,40 +74,41 @@ async def _me(client: AsyncClient, fixture: GateFixture) -> dict:
     return response.json()["data"]
 
 
-async def test_agent_me_exposes_allow_web_denied_by_default(
+async def test_agent_me_allows_when_row_missing(
     api_client: AsyncClient, gated_agent: GateFixture
 ) -> None:
-    await _write_row("false")
+    """新 agent 没有配置行 = 开（片 D 的默认值）。"""
+    assert (await _me(api_client, gated_agent))["allow_web"] is True
+
+
+async def test_agent_me_reflects_this_agents_row(
+    api_client: AsyncClient, gated_agent: GateFixture
+) -> None:
+    scope = str(gated_agent.agent_id)
+    await _write_row(scope, "false")
     assert (await _me(api_client, gated_agent))["allow_web"] is False
 
-
-async def test_agent_me_reflects_config_center_flip(
-    api_client: AsyncClient, gated_agent: GateFixture
-) -> None:
-    """配置中心打开后，listener 下一轮拉到 true（不需要重启服务）。"""
-    await _write_row("true")
+    await _write_row(scope, "true")
     data = await _me(api_client, gated_agent)
     assert data["allow_web"] is True
     # 出网与本机能力是两个开关：打开 web 不影响本地工具闸
     assert data["local_tools_allowed"] is True
 
 
-async def test_agent_me_allow_web_false_when_row_missing(
+async def test_other_agents_row_does_not_leak(
     api_client: AsyncClient, gated_agent: GateFixture
 ) -> None:
-    """缺行 = 关闭（不是「老服务端的放行」口径）。"""
-    async with session_scope() as session:
-        await session.execute(
-            text("DELETE FROM config WHERE key = :k AND scope = 'global'"),
-            {"k": CONFIG_KEY},
-        )
-        await session.commit()
-    assert (await _me(api_client, gated_agent))["allow_web"] is False
+    """别人的 scope 写了 false 也不该把本 agent 关掉。"""
+    await _write_row("someone-else", "false")
+    try:
+        assert (await _me(api_client, gated_agent))["allow_web"] is True
+    finally:
+        await _delete_row("someone-else")
 
 
 @pytest_asyncio.fixture(loop_scope=LOOP_SCOPE)
 async def owner_client(gated_agent: GateFixture) -> AsyncIterator[AsyncClient]:
-    """以这个临时 agent 的**属主**身份访问用户通道（设置面板读的是 `/my/agents/{id}`）。"""
+    """以这个临时 agent 的**属主**身份访问用户通道（设置面板读/写的是 `/my/agents/{id}`）。"""
     from app.identity.api.deps import require_user
     from app.identity.application.users import UserContext
     from app.identity.domain.models import UserAccount as DomainUser
@@ -140,15 +138,57 @@ async def owner_client(gated_agent: GateFixture) -> AsyncIterator[AsyncClient]:
 async def test_my_agent_detail_exposes_allow_web(
     owner_client: AsyncClient, gated_agent: GateFixture
 ) -> None:
-    """设置面板要显示「出网开/关」：详情接口带 `allow_web`，跟配置中心同一口径。
-
-    只读：这里是全局开关（`agent/domain/web_gate.py`），用户端没有写入口。
-    """
-    await _write_row("false")
+    """设置面板要显示「联网开/关」：详情接口带 `allow_web`，跟 `/agent/me` 同一口径。"""
+    scope = str(gated_agent.agent_id)
+    await _write_row(scope, "false")
     detail = await owner_client.get(f"/api/v1/my/agents/{gated_agent.agent_id}")
     assert detail.status_code == 200, detail.text
     assert detail.json()["data"]["allow_web"] is False
 
-    await _write_row("true")
+    await _write_row(scope, "true")
     flipped = await owner_client.get(f"/api/v1/my/agents/{gated_agent.agent_id}")
     assert flipped.json()["data"]["allow_web"] is True
+
+
+async def test_owner_can_flip_web_access_and_it_is_audited(
+    owner_client: AsyncClient, gated_agent: GateFixture
+) -> None:
+    """写入口：PUT /my/agents/{id}/web-access → config 行 + 审计，`/agent/me` 立刻变。"""
+    agent_id = str(gated_agent.agent_id)
+
+    off = await owner_client.put(
+        f"/api/v1/my/agents/{agent_id}/web-access", json={"allow_web": False}
+    )
+    assert off.status_code == 200, off.text
+    assert off.json()["data"]["allow_web"] is False
+    assert await _read_row(agent_id) == "false"
+
+    async with session_scope() as session:
+        audited = (
+            await session.execute(
+                text(
+                    "SELECT detail FROM audit_log "
+                    "WHERE action = 'my.agent.web_access' AND subject_id = :s"
+                ),
+                {"s": agent_id},
+            )
+        ).scalar_one_or_none()
+    assert audited is not None
+    assert audited["before"] is True
+    assert audited["after"] is False
+
+    on = await owner_client.put(
+        f"/api/v1/my/agents/{agent_id}/web-access", json={"allow_web": True}
+    )
+    assert on.status_code == 200, on.text
+    assert await _read_row(agent_id) == "true"
+
+
+async def test_web_access_write_rejects_bad_body(
+    owner_client: AsyncClient, gated_agent: GateFixture
+) -> None:
+    response = await owner_client.put(
+        f"/api/v1/my/agents/{gated_agent.agent_id}/web-access",
+        json={"allow_web": "true"},
+    )
+    assert response.status_code == 422

@@ -30,6 +30,7 @@ import {
   issueMyKey,
   issuePairingCode,
   revokeMyKey,
+  setAgentWebAccess,
   setMyAgentStatus,
   unbindMyAgent,
   updateMyAgent,
@@ -329,6 +330,27 @@ function useInvalidateAgents() {
     void qc.invalidateQueries({ queryKey: ["user", "me"] });
     void qc.invalidateQueries({ queryKey: ["user", "apikeys"] });
   };
+}
+
+/** 逐 agent 开/关联网（片 D）。开关值在详情里，所以只失效列表与详情。 */
+export function useSetAgentWebAccess() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      agentId,
+      allowWeb,
+    }: {
+      agentId: AgentId;
+      allowWeb: boolean;
+    }) => setAgentWebAccess(agentId, allowWeb),
+    onSuccess: (_data, { agentId }) => {
+      void qc.invalidateQueries({ queryKey: ["user", "agents"] });
+      void qc.invalidateQueries({
+        queryKey: ["user", "agent", agentId],
+        exact: true,
+      });
+    },
+  });
 }
 
 /** 改名 / 改 mandate：只改传了的字段，记忆与历史不动。 */

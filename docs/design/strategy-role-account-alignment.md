@@ -2,7 +2,7 @@
 title: 打法 / 角色 / 账户绑定 / 订阅 与安装引导对齐调研
 aliases: [strategy-role-account-alignment, 打法绑定, 账户打法, 角色选择, 安装引导对齐, item 276]
 status: draft
-updated: 2026-11-30
+updated: 2026-12-05
 tags: [domain/strategy, domain/identity, domain/trading, domain/agent, doc/design, doc/research]
 code_anchor: [backend/app/strategy/domain/models.py, backend/app/strategy/infrastructure/models.py, backend/app/identity/domain/models.py, backend/app/identity/infrastructure/models.py, backend/app/identity/application/agents.py, backend/app/identity/api/user_routes.py, backend/app/identity/api/install_docs.py, backend/app/identity/application/onboarding.py, backend/app/trading/domain/models.py, backend/app/trading/domain/account_rules.py, backend/app/trading/infrastructure/models.py, backend/app/trading/infrastructure/sql_repository.py, backend/app/trading/application/orders.py, backend/app/trading/api/capital_routes.py, backend/app/trading/api/binding_routes.py, backend/app/agent/api/mcp_server.py, backend/app/agent/api/account_mcp.py, backend/app/agent/domain/tool_capabilities.py, backend/alembic/versions/20261243_rules01_account_rules.py]
 ---
@@ -60,7 +60,7 @@ erDiagram
 | 账户板块权限 | `capital_account.allowed_boards` | 下单闸门（`orders.py:432-448`） | 同上 |
 | 账户打法白名单 | `capital_account.allowed_playbooks` | 绑定 agent 打法时校验（`agents.py:576`）；下单再校验 | 同上 |
 | 订阅 / 唤醒预算 | `wake_policy`（agent 一行） | 事件中枢 / dispatcher | agent `subscribe_update`；owner `PUT /my/agents/{id}/subscription` |
-| web 出网 | 配置中心 `agent.allow_web`（全局） | listener ACP 工具闸 | 管理员配置中心，无 per-agent 开关 |
+| web 出网 | 配置中心 `agent.allow_web`（**片 D 后：每 agent 一行，`scope=<agent id>`**） | listener ACP 工具闸 | owner 在 `/me/agents/<id>` 设置抽屉开关（片 D 前是管理员全局，无 per-agent 开关） |
 | 记忆命名空间 | `agent.memory_namespace` | listener / prompt | 只有 admin `POST /agents` 可传（`identity/api/routes.py:63-74`） |
 
 ### A.3 Q1：打法与角色的关系
@@ -198,7 +198,7 @@ violation = check_account_rules(account_rules, side=side, code=code, playbook=pl
 | auto_level | ❌ | 只有创建时 `CreateAgentBody.auto_level`（默认 L2，admin 路由） | admin（无编辑入口） |
 | autoexec_enabled | ❌ | 设置抽屉 / `PATCH /my/agents/{id}` | owner |
 | 每日自主下单上限 | ❌ | 设置抽屉 / `PATCH /my/agents/{id}` | owner |
-| web 出网 | ❌ | 配置中心全局 `agent.allow_web`（`agent/domain/web_gate.py:17`） | 管理员（无 per-agent 开关） |
+| web 出网 | ❌ | 配置中心 `agent.allow_web`（**片 D 后 `scope=<agent id>`，缺行=开**；`agent/domain/web_gate.py`） | owner（`PUT /my/agents/{id}/web-access`；片 D 前只有管理员全局开关） |
 | 记忆命名空间 | ❌ | 只有 admin `POST /agents` 可传（`identity/api/routes.py:63-74`） | admin |
 | 引擎/ACP 绑定 | ⚠️ 第 4 步讲安装，不讲怎么换 | 设置抽屉「绑定/换引擎」 | owner |
 
@@ -375,7 +375,7 @@ effective_playbook_id = account.playbook_id or agent.playbook_id
    - 账户打法：`account_playbook_bind`（C.1）；
    - 订阅：事件类型 + 预算 + 静默 + 合并窗口 + 冷却，明确「预设订阅只在订阅为空时应用」；
    - 执行：auto_level（创建时定，暂无编辑入口 → 明确写）、autoexec、每日自主额度；
-   - 出网：`agent.allow_web` 是**服务端全局总闸**，不是 per-agent；
+   - 出网：`agent.allow_web` 在本文写成时是**服务端全局总闸**；片 D（2026-12-05）已下放为**每个 agent 一行**、默认开，owner 在设置抽屉开关；
    - 记忆：`memory_namespace` 创建时由 admin 设定；
    - 引擎：listener 绑定/换引擎入口。
 3. **`onboarding_prompt` 加第 6 步**：`config_options_get` → 按 `set_by` 分派：
@@ -442,7 +442,7 @@ D2 是 owner 核心诉求，单独可合；D4 涉及权限，必须在 D1 的安
 | 3 | agent 换角色方式 | **申请-批准（`agent_config_request` + `agent.config_requested`）** | 避免自提权；备选「owner 预授权角色清单」实现更快但没有审批轨迹；「完全放开」不可取 |
 | 4 | 角色引用模型 | **本期保留 `role` 名字 + 改名同步/删除检查/闸门 fail-closed；下期再迁 `role_id` FK** | 迁 FK 要动 agent 主键区与全部读取点，风险大于收益 |
 | 5 | 开户入口 | **用户自助（`POST /my/accounts` 已有能力，补前端 UI）** | 代码已支持，文档/install 落后；备选「维持管理员专属」只需改文档，但用户体验差 |
-| 6 | web / 记忆 / auto_level | **先文档写清「谁能设」，暂不做 per-agent 开关** | `agent.allow_web` 是全局安全闸，拆 per-agent 需要新配置模型；auto_level 无编辑入口，先暴露只读 |
+| 6 | web / 记忆 / auto_level | **先文档写清「谁能设」；web 已由片 D 拆成 per-agent，记忆与 auto_level 暂无编辑入口** | 当时判断「拆 per-agent 需要新配置模型」，实际配置中心本来就支持任意 scope，片 D 只加了 per-agent 读写与 owner 写入口；SSRF 与审计仍是平台底线 |
 | 7 | 新事件类型 | **只加 `agent.config_requested`；账户打法变更先只审计** | 账户打法没有独立消费者，加事件会增加订阅面；若 owner 要即时提醒再加 `account.playbook_bound` |
 | 8 | 预设订阅语义 | **保持「订阅为空才应用」**，在 install/UI 明说 | 避免覆盖用户已有选择；备选「总是合并 suggested」会制造重复订阅 |
 

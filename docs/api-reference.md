@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-12-04
+updated: 2026-12-05
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
@@ -91,7 +91,8 @@ code_anchor: [backend/app]
 | GET | `/auth/me` | 当前用户 + `agent_count`（需 Bearer JWT） |
 | GET | `/my/agents?page=&page_size=&include_deleted=` | 我的 agent 列表（**后端分页**：`fact.pagination` 的 `total` 来自 `count(*)`；严格 `owner_user_id` 过滤，他人的 agent 不在任何一页）。默认只列没删的（`deleted_at IS NULL`）；`include_deleted=true` 连软删的一起列，每项带 `deleted_at` |
 | POST | `/my/agents` | 在我的号下建 agent（归属当前用户）。body: `name` / `role`（**必填，必须是 `role` 表里存在的角色**，否则 409 `agent.role_not_found`）/ `playbook_id`（可选，不存在 409 `agent.playbook_not_found`）/ 四个比例（可选）。比例解析顺序：**显式值 → 角色的 `mandate` → `settings.default_*`**（角色 mandate 里写 0 视同没写） |
-| GET | `/my/agents/{agent_id}` | 我的 agent 详情（含 `history_summary{total, latest_at}`、`held_orders_today`、`allow_web`）；不是自己的返回 **404**（防枚举）。`allow_web` 是**出网总闸的当前值**（全局配置 `agent.allow_web`，只读；用户端没有写入口，改它走管理端配置中心，口径见 `agent/domain/web_gate.py`） |
+| GET | `/my/agents/{agent_id}` | 我的 agent 详情（含 `history_summary{total, latest_at}`、`held_orders_today`、`allow_web`）；不是自己的返回 **404**（防枚举）。`allow_web` 是**这个 agent 自己的**联网开关（`config` 表 `scope=<agent id>`，缺行=开；写入口见下一行，口径见 `agent/domain/web_gate.py`） |
+| PUT | `/my/agents/{agent_id}/web-access` | 逐 agent 开关联网，body `{"allow_web": bool}`；写 `config` 行 + 审计 `my.agent.web_access`（detail `{before, after}`），下一次唤醒/对话轮生效（listener 每轮读 `/agent/me`）。**只动开关**：WebFetch 仍过目标级 SSRF 检查、每次出网仍落审计。别人的 agent **404** `agent.not_owned` |
 | GET | `/my/agents/{agent_id}/history?page=&page_size=` | 历史时间线：`run_record` ∪ 相关 `event`（`UNION ALL` 在 SQL 里排序分页，时间倒序）；别人的 agent **404**。口径见 `my-agent.md` §3 |
 | GET | `/my/agents/{agent_id}/tools` | 我的 agent 的 MCP 工具清单（**只读**，item 286b）：全部已注册工具每项 `{name, description(首行), capability, visible}`，`visible` 与 MCP `tools/list` 同口径（能力 + `trading_enabled`）；`strategy_config_granted` 表示 owner 配置面（`strategy.config`）是否显式开通（`*` 不覆盖）；`counts{registered,visible,hidden}`。写入口仍在 admin 的 `PATCH /agents/{id}/capabilities`。别人的 agent **404** `agent.not_owned` |
 | PATCH | `/my/agents/{agent_id}` | 改名字 / 角色 / 打法 / mandate 五项 / `autoexec_enabled` / `max_held_orders_per_day`（局部更新，只改传了的字段）；别人的 agent **404**。`autoexec_enabled=false`（默认）时平台唤醒（held）下单拒 `risk.autoexec_disabled`，owner 直接指令与撤单放行。`max_held_orders_per_day` 是 **1..50 的整数**（越界 422，错误信息里带 1/50 两个边界；要禁止自主下单请关 `autoexec_enabled`），口径 = 当天 held 成功受理（含未成交）的委托笔数，撤单不计；改它写审计 `my.agent.update` 且 `detail.max_held_orders_per_day={before, after}`。带了 `role` 或 `playbook_id` 时按预设带出事件订阅：**订阅为空**就写入「角色 ∪ 打法 ∪ P0 安全底线」并在响应里回`subscription_preset.applied`（已按角色订阅 N 条）；**已有订阅不覆盖**，只在 `subscription_preset.suggested` 里给建议（见 [event-catalog](event-catalog.md) 预设订阅）。**打法白名单硬拦（item 275-S4 / D3）**：改主打法 / 附加打法时 `playbook.key` 必须在该 agent **每一个「跟随账户」**（`playbook_id IS NULL`，即没有自设打法、会回退到 agent 主打法的账户）的 `allowed_playbooks` 里（空=不限），任一账户不放行就 403 `risk.mandate.playbook`（detail 带 `account_id` / `playbook` / `playbook_id` / `allowed_playbooks`，错误信息说明是哪个账户、哪套打法、怎么修）。已自设账户打法的账户不受影响（它按自己的打法跑）；无账户绑定时跳过 |
