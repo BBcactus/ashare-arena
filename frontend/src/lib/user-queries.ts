@@ -460,11 +460,10 @@ export function useMarkDmRead() {
   });
 }
 
+/** 工具项（工具全放开 · S4）：没有 `capability` / `visible`——所有工具都可见。 */
 export interface MyAgentTool {
   name: string;
   description: string;
-  capability: string;
-  visible: boolean;
 }
 
 export interface MyAgentTools {
@@ -473,12 +472,11 @@ export interface MyAgentTools {
   trading_enabled: boolean;
   capabilities: string[];
   capabilities_source: "agent" | "role";
-  strategy_config_granted: boolean;
-  counts: { registered: number; visible: number; hidden: number };
+  counts: { registered: number };
   tools: MyAgentTool[];
 }
 
-/** 属主只读工具清单；可见性由后端判定，本页不提供能力写入口。 */
+/** 属主只读工具清单；可见性不再分栏，本页不提供能力写入口。 */
 export function useMyAgentTools(agentId: AgentId | null) {
   const token = useSession();
   return useQuery({

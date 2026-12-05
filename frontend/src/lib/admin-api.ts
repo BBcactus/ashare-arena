@@ -944,11 +944,15 @@ export function revokeAdminAgentApiKey(agentId: AgentId, keyId: number) {
 
 /* ---------------- Agent 能力可见性（工具 / 订阅） ---------------- */
 
-/** 工具项：`capability` 是这条工具要求的闸门（如 `strategy.config`），不是当前权限。 */
+/**
+ * 工具项（工具全放开 · S5）：只有名称与说明。
+ *
+ * 后端 `tool_item` 仍回 `capability` 空串（兼容旧前端），但「工具 → 能力 → 可见性」
+ * 这层映射已下线，本类型不再接它——所有工具都可见，别在前端重建分栏。
+ */
 export interface AdminAgentTool {
   name: string;
   description: string;
-  capability: string;
 }
 
 export interface AdminAgentTools {
@@ -960,19 +964,9 @@ export interface AdminAgentTools {
   capabilities: string[];
   capabilities_source: "agent" | "role";
   capabilities_override: string[] | null;
-  strategy_config_enabled: boolean;
-  counts: {
-    registered: number;
-    visible: number;
-    locked: number;
-    hidden: number;
-  };
-  /** MCP `tools/list` 会返回的。 */
-  visible: AdminAgentTool[];
-  /** 只差 `strategy.config`，开通即进 visible——工具页开关作用在这一栏。 */
-  locked: AdminAgentTool[];
-  /** 其它不可见（下单工具对非交易角色、策略工具缺 capability），页面上只做计数/折叠展示。 */
-  hidden: AdminAgentTool[];
+  counts: { registered: number };
+  /** 全部已注册工具（`tools/list` 会返回的全量）。 */
+  tools: AdminAgentTool[];
 }
 
 export function getAdminAgentTools(agentId: AgentId) {

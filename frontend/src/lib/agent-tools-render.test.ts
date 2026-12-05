@@ -44,27 +44,43 @@ function render(query: { data?: MyAgentTools; isLoading?: boolean; isError?: boo
 const data: MyAgentTools = {
   agent_id: fixtureId(42), role: "trader", trading_enabled: true,
   capabilities: ["market.read"], capabilities_source: "role",
-  strategy_config_granted: false,
-  counts: { registered: 2, visible: 1, hidden: 1 },
+  counts: { registered: 2 },
   tools: [
-    { name: "market_quote", description: "查看市场行情", capability: "market.read", visible: true },
-    { name: "config_update", description: "更新配置", capability: "strategy.config", visible: false },
+    { name: "market_quote", description: "查看市场行情" },
+    { name: "config_update", description: "更新配置" },
   ],
 };
 
-test("工具清单逐行展示可见和隐藏工具、说明、能力及服务端汇总，保持只读", () => {
+test("工具清单逐行展示全部工具与说明，不再有隐藏/锁定分栏", () => {
   const html = render({ data });
   assert.equal((html.match(/<li\b/g) ?? []).length, 2);
   for (const tool of data.tools) {
     const row = html.split("<li ").find((item) => item.includes(tool.name));
     assert.ok(row);
-    for (const text of [tool.description, tool.capability, tool.visible ? "可见" : "隐藏"]) {
-      assert.ok(row.includes(text), text);
-    }
+    assert.ok(row.includes(tool.description), tool.description);
   }
-  for (const text of ["未授予", "已注册 2", "可见 1", "隐藏 1"]) assert.ok(html.includes(text), text);
+  // 工具全放开：没有「隐藏 / 锁定 / 待开通」这类按可见性分栏的文案。
+  assert.doesNotMatch(html, /隐藏|锁定|待开通/);
+  assert.match(html, /全部 2 个工具可见/);
+  assert.match(html, /能不能执行由角色闸门与账户归属判定/);
   assert.doesNotMatch(html, /<button|<input|role="switch"/);
-  assert.ok(render({ data: { ...data, strategy_config_granted: true } }).includes("已授予"));
+});
+
+test("能不能交易按有效能力算：有 trading.write 或通配才算可交易", () => {
+  assert.match(render({ data }), /不可交易/);
+  assert.match(
+    render({ data: { ...data, capabilities: ["*"] } }),
+    /可交易/
+  );
+  assert.match(
+    render({ data: { ...data, capabilities: ["trading.write"] } }),
+    /可交易/
+  );
+  // 角色闸门关着时，哪怕能力集里有 trading.write 也按不可交易（fail closed）。
+  assert.match(
+    render({ data: { ...data, trading_enabled: false, capabilities: ["*"] } }),
+    /不可交易/
+  );
 });
 
 test("工具面板复用加载、错误重试和空态", () => {

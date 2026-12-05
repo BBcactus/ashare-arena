@@ -11,6 +11,33 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：工具全放开 · S4 用户工具页 + S5 admin 工具页与交易开关（2026-12-06）
+
+- **为什么**：S1 已把工具清单改成全量（每项 `visible=true`、`counts.hidden/locked` 恒 0），但前端仍按
+  「可用 / 待开通 / 角色限制」三栏渲染，还会显示「隐藏 0 个」这种自相矛盾的计数；admin「工具」tab 的
+  「策略配置权限」开关也失去意义（`strategy.config` 已不决定可见性）。前端要跟后端契约对齐，并给出新的
+  写入口——**交易开关**。
+- **改了什么**：
+  - **用户工具页**（`frontend/src/components/agents/agent-tools-panel.tsx`）：删每行「可见 / 隐藏」徽章
+    与「隐藏 N 个」计数，改成「全部 N 个工具可见」+ 可交易状态，并补一句口径说明（能不能执行由角色闸门
+    与账户归属判）。
+  - **admin 工具页**（`frontend/src/pages/admin/AdminAgentToolsTab.tsx`）：删「可用 / 待开通 / 角色限制」
+    三栏与「策略配置权限」开关，改成单一全量工具目录。
+  - **交易开关**（新 `frontend/src/lib/capabilities.ts`）：`canTrade` / `expandCapabilities` /
+    `planTradingOverride` 与后端 `shared/kernel/capabilities.py`、`autonomy.plan_strategy_write` 同口径
+    ——开=可交易（覆盖里写回 `trading.write`）、关=不可交易（整份覆盖里去掉它）、与角色能力等价时回
+    `null` 跟随角色；非交易角色（`trading_enabled=false`）开关只读，点也开不出后端不给的权限（fail closed）。
+  - **类型收口**（`frontend/src/lib/admin-api.ts` / `frontend/src/lib/user-queries.ts`）：删
+    `strategy_config_granted` / `strategy_config_enabled` / `counts.hidden` / `counts.locked` /
+    `visible` / `locked` / `hidden` / `AdminAgentTool.capability`——后端字段保留兼容旧前端，新前端不再接。
+  - **测试**：`frontend/src/lib/agent-tools-render.test.ts` 重写（钉「无隐藏/锁定分栏」与 `canTrade`
+    三态）；新增 `frontend/src/lib/agent-tools-admin-render.test.ts`（钉单列表、交易开关
+    checked/disabled、覆盖值优先）。
+- **验证**（`frontend/`，2026-12-06）：`npm run typecheck` 通过；`npm run lint` **新增 0**（12 处存量）；
+  `npm test` → **343 passed, 0 failed**；`npm run build` 构建成功（chunk 体积告警为存量）。
+- **剩余风险 / 未做**：跨 agent 读前端（scope 勾选）是 S7，本片未做；`AdminAgentTool.capability`
+  后端仍回空串，纯展示无影响。
+
 ### ✅ 已落地：渠道配置面 · 方向修订为 B 口径（2026-12-06）
 
 - **为什么**：owner 2026-12-06 纠正渠道配置面方向——渠道是平台级事件消费者，一套 app 凭据配在 admin 页；
@@ -23,7 +50,6 @@ code_anchor: []
   迁移号从与 `20261274_trade_rule` 冲突的 `20261274` 改为 `20261275_channel_config_surface`。
   `docs/README.md` 索引同步 B 口径一行。
 - **验证**：`python scripts/check_docs.py` 0 error 0 warning；`git diff` 仅 docs（设计文档 + README + 本文件）。
-
 ### ✅ 已落地：工具全放开 · S2 合并工具段函数 + 旧可见性文案收口（2026-12-06）
 
 - **为什么**：S1 把「按能力隐藏工具」整层删了，但 prompt / 技能包 / 文档里还留着「`order_*` 不在你的工具清单里」
