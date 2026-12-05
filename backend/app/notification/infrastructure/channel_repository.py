@@ -465,17 +465,22 @@ class SqlChannelRepository:
         reply_mode: str,
         enabled: bool,
         external_name: str | None,
+        notify: bool | None = None,
     ) -> ChannelBinding | None:
+        """改绑定行；`notify=None` 表示保留旧值（S3 调用方不传）。"""
+        values: dict[str, object] = {
+            "reply_mode": reply_mode,
+            "enabled": enabled,
+            "external_name": external_name,
+            "updated_at": func.now(),
+        }
+        if notify is not None:
+            values["notify"] = notify
         row = (
             await self.session.execute(
                 update(ChannelBindingRow)
                 .where(ChannelBindingRow.id == binding_id)
-                .values(
-                    reply_mode=reply_mode,
-                    enabled=enabled,
-                    external_name=external_name,
-                    updated_at=func.now(),
-                )
+                .values(**values)
                 .returning(ChannelBindingRow)
             )
         ).scalar_one_or_none()

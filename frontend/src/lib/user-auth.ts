@@ -191,6 +191,87 @@ export function setAgentWebAccess(agentId: AgentId, allowWeb: boolean) {
   });
 }
 
+// -- 渠道绑定（`/me/agents/{id}/channels`，S4） -----------------------------
+//
+// owner 只能改已有绑定，**没有建绑定接口**：原始 external_id 只由管理员代配，
+// owner 的入口是配对码（S5）。外部 id 一律只回掩码（`ou_1…cdef`）。
+// 路径前缀是 `me` 不是其余 owner 接口的 `my`——渠道面在设计文档里单独定过，
+// 别顺手改成 `my`，后端 `channel_agent_routes.py` 的 `owner_router` 只挂这个前缀。
+
+export type MyAgentChannelReplyMode = "mirror" | "mention_only" | "off";
+
+export interface MyAgentChannelBinding {
+  id: number;
+  provider: string;
+  target_type: string;
+  external_type: string;
+  external_id_masked: string;
+  external_name: string | null;
+  target_kind: string;
+  target_id: string;
+  direction: string;
+  reply_mode: string;
+  notify: boolean;
+  enabled: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface MyAgentChannelProvider {
+  provider: string;
+  label: string;
+  state: string;
+  configured: boolean;
+  enabled: boolean;
+  source: string;
+  missing: string[];
+  capabilities: string[];
+}
+
+export interface MyAgentChannelIdentity {
+  provider: string;
+  external_user_id_masked: string;
+  display_name: string | null;
+  trusted: boolean;
+}
+
+export interface MyAgentChannels {
+  agent_id: string;
+  bindings: MyAgentChannelBinding[];
+  identities: MyAgentChannelIdentity[];
+  providers: MyAgentChannelProvider[];
+  reply_modes: MyAgentChannelReplyMode[];
+  target_types: string[];
+  as_of: string | null;
+}
+
+export interface MyAgentChannelBindingPatch {
+  reply_mode?: MyAgentChannelReplyMode;
+  notify?: boolean;
+  enabled?: boolean;
+}
+
+export function fetchMyAgentChannels(agentId: AgentId) {
+  return apiGet<MyAgentChannels>(`/me/agents/${agentId}/channels`);
+}
+
+export function updateMyAgentChannelBinding(
+  agentId: AgentId,
+  bindingId: number,
+  patch: MyAgentChannelBindingPatch
+) {
+  return apiPatch<{ binding: MyAgentChannelBinding }>(
+    `/me/agents/${agentId}/channels/bindings/${bindingId}`,
+    patch
+  );
+}
+
+export function deleteMyAgentChannelBinding(agentId: AgentId, bindingId: number) {
+  return apiDelete<{ binding: MyAgentChannelBinding }>(
+    `/me/agents/${agentId}/channels/bindings/${bindingId}`
+  );
+}
+
 // -- 历史数据（`/my/agents/{id}/history`） ----------------------------------
 
 /** `run` = 一轮唤醒/执行；`event` = 关于它的事件（下单、风控、比赛状态…）。 */

@@ -141,9 +141,9 @@ code_anchor: [backend/app]
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/admin/agents/{agent_id}/channels` | `{agent_id, bindings[], providers[], reply_modes[], target_types[], as_of}`。`bindings[]`：`{id, provider, target_type(user/group), external_type(user/chat), external_id_masked, external_name, target_kind, target_id, direction, reply_mode, notify, enabled, created_at, updated_at}`；`providers[]`：`{provider, label, state(unconfigured/configured/enabled), configured, enabled, source, missing[], capabilities[]}`。权限 `notification:notification:read` |
+| GET | `/admin/agents/{agent_id}/channels` | `{agent_id, bindings[], providers[], identities[], reply_modes[], target_types[], as_of}`。`bindings[]`：`{id, provider, target_type(user/group), external_type(user/chat), external_id_masked, external_name, target_kind, target_id, direction, reply_mode, notify, enabled, created_at, updated_at}`；`providers[]`：`{provider, label, state(unconfigured/configured/enabled), configured, enabled, source, missing[], capabilities[]}`；`identities[]`（S4 起，与 owner 面同源）：`{provider, external_user_id_masked, display_name, trusted}`。权限 `notification:notification:read` |
 | POST | `/admin/agents/{agent_id}/channels/bindings` | body `{provider, target_type(user/group), target_id, reply_mode?, enabled?, external_name?}`。`target_id` 是 open_id / chat_id；`target_type=group` 存成 `external_type=chat`。**启用时先休眠该 agent 其它启用出站绑定**（多 IM 单选，开新关旧），返回 `{binding, deactivated_bindings}`。权限 `notification:notification:write`；审计 `channel.bind` |
-| PATCH | `/admin/agents/{agent_id}/channels/bindings/{binding_id}` | body `{reply_mode?, enabled?, external_name?}`，只改传了的字段；从停用切启用同样先休眠其它出站绑定。审计 `channel.binding.update` |
+| PATCH | `/admin/agents/{agent_id}/channels/bindings/{binding_id}` | body `{reply_mode?, notify?, enabled?, external_name?}`，只改传了的字段；从停用切启用同样先休眠其它出站绑定。审计 `channel.binding.update` |
 | DELETE | `/admin/agents/{agent_id}/channels/bindings/{binding_id}` | **软解绑**：`enabled=false`，不物删（历史与审计保留）；已停用幂等。审计 `channel.unbind` |
 
 错误口径：provider 未知 / `target_type` / `reply_mode` 非法 / `target_id` 空 → **422**（`channel.unknown_provider` / `channel.unknown_target_type` / `channel.unknown_reply_mode` / `channel.external_id_empty`）；该 provider 应用凭据没配全 → **409 `channel.provider_unconfigured`**（页面置灰并链到 `/admin/channels`）；同一外部会话已有启用绑定、或并发写撞唯一索引 → **409 `channel.binding_conflict`**（detail 带 `existing_binding_id`）；agent 不存在、或 `binding_id` 不属于该 agent → **404 `not_found`**（不确认存在性）。
@@ -156,11 +156,11 @@ code_anchor: [backend/app]
 
 | 方法 | 路径 | 说明 | 分片 |
 |---|---|---|---|
-| GET | `/me/agents/{agent_id}/channels` | 该 agent 的渠道：`bindings[]`（`id/provider/external_type/external_id/external_name/target_kind/target_id/direction/reply_mode/notify/enabled`）+ 可用 `providers[]`（`{provider,label,configured,enabled}`）+ 我的身份状态 `identities[]`（`provider/external_user_id/display_name/trusted`） | S4 |
+| GET | `/me/agents/{agent_id}/channels` | 该 agent 的渠道：`bindings[]`（`{id, provider, target_type, external_type, external_id_masked, external_name, target_kind, target_id, direction, reply_mode, notify, enabled, created_at, updated_at}`，只有掩码）+ 可用 `providers[]`（`{provider, label, state, configured, enabled, source, missing[], capabilities[]}`）+ 我的身份状态 `identities[]`（`{provider, external_user_id_masked, display_name, trusted}`）。agent 不是自己的 → 404 `agent.not_owned`（不确认存在性） | S4 |
 | POST | `/me/agents/{agent_id}/channels/link-codes` | 生成配对码：body `{provider, external_type}` → `{code, expires_at, deep_link}`。**10 分钟有效**、12 位去 `0O1I` 大写串；**明文只在创建时返回这一次**，不进列表、不落日志 | S5 |
 | DELETE | `/me/agents/{agent_id}/channels/link-codes/{code}` | 撤销**未使用**的配对码（已用或不存在 → 404 `channel.link_code_not_found`） | S5 |
-| PATCH | `/me/agents/{agent_id}/channels/bindings/{binding_id}` | 改镜像策略 / notify / 启用：body `{reply_mode?, notify?, enabled?}`（`reply_mode` ∈ `mirror/mention_only/off`）；不是自己的 404 `channel.binding_not_found` | S4 |
-| DELETE | `/me/agents/{agent_id}/channels/bindings/{binding_id}` | **软解绑**：`enabled=false`，不物删（历史与审计保留）；不是自己的 404 `channel.binding_not_found` | S4 |
+| PATCH | `/me/agents/{agent_id}/channels/bindings/{binding_id}` | 改镜像策略 / notify / 启用：body `{reply_mode?, notify?, enabled?}`（`reply_mode` ∈ `mirror/mention_only/off`）。agent 不是自己的 → 404 `agent.not_owned`；`binding_id` 不属于该 agent → 404 `not_found`（与 admin 同口径，不确认存在性） | S4 |
+| DELETE | `/me/agents/{agent_id}/channels/bindings/{binding_id}` | **软解绑**：`enabled=false`，不物删（历史与审计保留）；越权口径同上（404 `agent.not_owned` / `not_found`） | S4 |
 
 > 镜像策略（`reply_mode`）三档 `mirror` / `mention_only` / `off`，**与房间的「房间回复模式」不是一回事**（见 [glossary](glossary.md) §十）。
 

@@ -11,6 +11,7 @@ export const AGENT_TABS = [
   { value: "dynamic", label: "动态" },
   { value: "subscription", label: "订阅" },
   { value: "tools", label: "工具" },
+  { value: "channels", label: "渠道" },
   { value: "memory", label: "记忆" },
   { value: "tasks", label: "任务" },
   { value: "outputs", label: "产出" },

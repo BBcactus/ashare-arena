@@ -10,6 +10,7 @@ import {
 } from "react-router-dom";
 
 import { AgentDynamic } from "@/components/agents/agent-dynamic";
+import { AgentChannelsTab } from "@/components/agents/agent-channels-tab";
 import { AgentOverview } from "@/components/agents/agent-overview";
 import { AgentSettingsSheet } from "@/components/agents/agent-settings-sheet";
 import { AgentMemory } from "@/components/agents/agent-feed";
@@ -289,6 +290,10 @@ export function AgentDetailPage() {
 
         <TabsContent value="tools">
           <AgentToolsPanel agentId={id} />
+        </TabsContent>
+
+        <TabsContent value="channels">
+          <AgentChannelsTab agentId={id} />
         </TabsContent>
 
         <TabsContent value="memory">

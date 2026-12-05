@@ -33,6 +33,7 @@ from app.notification.domain.channels import (
     CHANNEL_TARGET_TYPES,
     ChannelBinding,
     ChannelBindingConflict,
+    ChannelIdentity,
     ChannelProviderUnconfigured,
     external_type_for_target,
     provider_spec,
@@ -84,6 +85,16 @@ def binding_item(binding: ChannelBinding) -> dict[str, Any]:
         "enabled": binding.enabled,
         "created_at": to_beijing_iso(binding.created_at),
         "updated_at": to_beijing_iso(binding.updated_at),
+    }
+
+
+def identity_item(identity: ChannelIdentity) -> dict[str, Any]:
+    """「我的身份」只回掩码：open_id 能定位到人，不需要整段外泄给前端。"""
+    return {
+        "provider": identity.channel,
+        "external_user_id_masked": mask_external_id(identity.external_user_id),
+        "display_name": identity.display_name,
+        "trusted": identity.trusted,
     }
 
 
@@ -214,12 +225,19 @@ class ListAgentBindings:
 
     async def execute(self, agent_id: UUID) -> dict[str, Any]:
         repository = SqlChannelRepository(self.session)
-        await _ensure_agent(repository, agent_id)
+        owner = await _ensure_agent(repository, agent_id)
 
         bindings = await repository.list_bindings(
             target_kind=TARGET_KIND_AGENT,
             target_id=str(agent_id),
             limit=200,
+        )
+        # 「我的身份」：agent 归属用户的 channel_identity（只读；写入口在 S5 配对码）。
+        # 平台公共 agent 没有归属用户，返回空列表而不是猜一个。
+        identities = (
+            await repository.list_identities(user_id=owner, limit=200)
+            if owner is not None
+            else []
         )
         providers = []
         for provider in CHANNEL_PROVIDERS:
@@ -241,6 +259,7 @@ class ListAgentBindings:
         return {
             "agent_id": str(agent_id),
             "bindings": [binding_item(binding) for binding in bindings],
+            "identities": [identity_item(identity) for identity in identities],
             "providers": providers,
             "reply_modes": list(REPLY_MODES),
             "target_types": list(CHANNEL_TARGET_TYPES),
@@ -346,6 +365,7 @@ class UpdateBinding:
         *,
         reply_mode: str | None = None,
         enabled: bool | None = None,
+        notify: bool | None = None,
         update_name: bool = False,
         external_name: str | None = None,
     ) -> tuple[ChannelBinding, int]:
@@ -356,6 +376,7 @@ class UpdateBinding:
             current.reply_mode if reply_mode is None else _checked_reply_mode(reply_mode)
         )
         next_enabled = current.enabled if enabled is None else enabled
+        next_notify = current.notify if notify is None else notify
         next_name = (
             _checked_external_name(external_name)
             if update_name
@@ -392,6 +413,7 @@ class UpdateBinding:
                 reply_mode=checked_reply_mode,
                 enabled=next_enabled,
                 external_name=next_name,
+                notify=next_notify,
             )
         except IntegrityError as exc:
             raise ChannelBindingConflict(

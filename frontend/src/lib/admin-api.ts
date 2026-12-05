@@ -3261,9 +3261,18 @@ export interface AdminAgentChannelProvider {
   capabilities: string[];
 }
 
+export interface AdminAgentChannelIdentity {
+  provider: string;
+  external_user_id_masked: string;
+  display_name: string | null;
+  trusted: boolean;
+}
+
 export interface AdminAgentChannels {
   agent_id: string;
   bindings: AdminAgentChannelBinding[];
+  /** S4 起与 owner 面同源（只读；写入口在配对码 S5）。 */
+  identities: AdminAgentChannelIdentity[];
   providers: AdminAgentChannelProvider[];
   reply_modes: ChannelReplyMode[];
   target_types: ChannelTargetType[];
@@ -3281,6 +3290,7 @@ export interface AdminAgentChannelBindingInput {
 
 export interface AdminAgentChannelBindingPatch {
   reply_mode?: ChannelReplyMode;
+  notify?: boolean;
   enabled?: boolean;
   external_name?: string | null;
 }

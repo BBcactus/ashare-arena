@@ -1,16 +1,17 @@
-"""agent 渠道绑定写面（`docs/design/channel-config-surface.md` §4.2 / §9 S3）。
+"""agent 渠道绑定写面（`docs/design/channel-config-surface.md` §4.2 / §4.3 / §9 S3-S4）。
 
-路径挂在 agent 下：`/api/v1/admin/agents/{agent_id}/channels`。绑定是 **per-agent
-配置**，写入口跟 agent 详情页走；`/admin/channels` 只保留只读总览与平台级凭据。
+两个 router 共用同一套用例，按调用方身份分开挂权限：
 
-- `GET  ""`：该 agent 的绑定（外部 id 掩码）+ 各 provider 配置状态 + 可选枚举；
-- `POST "/bindings"`：新建绑定；同 agent 已有启用出站绑定时先休眠旧的（多 IM 单选）；
-- `PATCH "/bindings/{binding_id}"`：改 reply_mode / 启停 / 展示名；
-- `DELETE "/bindings/{binding_id}"`：软解绑（`enabled=false`，历史行保留）。
+- `router`：`/api/v1/admin/agents/{agent_id}/channels`（管理员，S3）。绑定是
+  **per-agent 配置**，写入口跟 agent 详情页走；`/admin/channels` 只保留只读总览与
+  平台级凭据。GET / POST /bindings / PATCH /bindings/{id} / DELETE /bindings/{id}。
+- `owner_router`：`/api/v1/me/agents/{agent_id}/channels`（owner，S4）。GET /
+  PATCH /bindings/{id} / DELETE /bindings/{id}，**没有 POST**——owner 的建绑定入口
+  是配对码（S5），原始 `external_id` 只由管理员代配。
 
 权限复用通知域：读 `notification:notification:read`，写 `notification:notification:write`
-（绑定不是平台密钥，不要求 `notification:*`）。密钥永远不出现在响应里，响应带
-`Cache-Control: no-store`。
+（绑定不是平台密钥，不要求 `notification:*`）。owner 面走 JWT + agent 归属校验
+（越权 404）。密钥永远不出现在响应里，响应带 `Cache-Control: no-store`。
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.identity.api.admin_deps import require_admin
+from app.identity.api.deps import UserDep
 from app.identity.domain.admin import AdminPrincipal
 from app.notification.application.channel_bindings import (
     CreateBinding,
@@ -31,10 +33,12 @@ from app.notification.application.channel_bindings import (
     binding_item,
 )
 from app.notification.domain.channels import target_type_for_external
+from app.notification.infrastructure.channel_repository import SqlChannelRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.errors import NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 
 router = APIRouter(
@@ -71,6 +75,8 @@ class BindingUpdateBody(BaseModel):
 
     reply_mode: str | None = Field(default=None, max_length=32)
     enabled: bool | None = None
+    #: 是否把该会话也作为通知通道（设计 §4.2「改镜像策略 / notify / 启用」）
+    notify: bool | None = None
     external_name: str | None = Field(default=None, max_length=255)
 
 
@@ -160,6 +166,7 @@ async def update_agent_channel_binding(
             binding_id,
             reply_mode=body.reply_mode if "reply_mode" in fields else None,
             enabled=body.enabled if "enabled" in fields else None,
+            notify=body.notify if "notify" in fields else None,
             update_name="external_name" in fields,
             external_name=body.external_name,
         )
@@ -178,6 +185,7 @@ async def update_agent_channel_binding(
                     "after": {
                         "reply_mode": binding.reply_mode,
                         "enabled": binding.enabled,
+                        "notify": binding.notify,
                         "external_name": binding.external_name,
                     },
                     "deactivated_bindings": deactivated,
@@ -203,6 +211,133 @@ async def delete_agent_channel_binding(
             AuditRecord(
                 actor_type="admin",
                 actor_id=admin.user.id,
+                action="channel.unbind",
+                subject_type="channel_binding",
+                subject_id=str(binding.id),
+                result="success",
+                detail={
+                    "agent_id": str(agent_id),
+                    "binding_id": binding.id,
+                    "provider": binding.channel,
+                    "external_type": binding.external_type,
+                    "target_kind": binding.target_kind,
+                },
+            ),
+        )
+    return api_ok({"binding": binding_item(binding)})
+
+
+# -- S4 owner 面：`/api/v1/me/agents/{agent_id}/channels` ---------------------
+#
+# 与 admin 面共用同一套用例，差别只有两点（设计 §4.3）：
+# 1. **归属校验按 agent 主人**：不是自己的 agent 一律 404（`agent.not_owned`），
+#    不确认存在性；绑定是不是这个 agent 的由用例层再查一次。
+# 2. **没有 `POST /bindings`**：owner 的建绑定入口是配对码（S5）。按原始
+#    `external_id` 直接建绑定只保留给管理员代配——否则 owner 能填别人的 chat_id。
+#
+# 审计 `actor_type=owner`、`actor_id=用户名`；detail 不含外部 id 明文。
+
+owner_router = APIRouter(
+    prefix="/api/v1/me/agents/{agent_id}/channels",
+    tags=["me-agent-channels"],
+    dependencies=[Depends(reject_unknown_query_params)],
+)
+
+_OwnerDep = UserDep
+
+
+class OwnerBindingUpdateBody(BaseModel):
+    """owner 能改的三项：镜像策略 / 通知开关 / 启停；不给改外部 id 与展示名。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reply_mode: str | None = Field(default=None, max_length=32)
+    notify: bool | None = None
+    enabled: bool | None = None
+
+
+async def _require_own_agent(session, user, agent_id: UUID) -> None:
+    """路径里的 agent 必须归当前用户；平台公共 agent（owner 为空）同样 404。"""
+    owner = await SqlChannelRepository(session).agent_owner(agent_id)
+    if owner is None or owner != user.user.id:
+        raise NotFound("agent 不存在", code="agent.not_owned")
+
+
+@owner_router.get("")
+async def my_agent_channel_bindings(
+    agent_id: UUID,
+    response: Response,
+    user: _OwnerDep,
+):
+    """我的 agent 的渠道绑定（外部 id 掩码）+ 可用 provider + 我的身份状态。"""
+    _no_store(response)
+    async with session_scope() as session:
+        await _require_own_agent(session, user, agent_id)
+        data = await ListAgentBindings(session).execute(agent_id)
+    return api_ok(data)
+
+
+@owner_router.patch("/bindings/{binding_id}")
+async def update_my_agent_channel_binding(
+    agent_id: UUID,
+    binding_id: int,
+    body: OwnerBindingUpdateBody,
+    response: Response,
+    user: _OwnerDep,
+):
+    """改镜像策略 / 通知 / 启停；启用时同样「开新关旧」。"""
+    _no_store(response)
+    fields = body.model_fields_set
+    async with session_scope() as session:
+        await _require_own_agent(session, user, agent_id)
+        binding, deactivated = await UpdateBinding(session).execute(
+            agent_id,
+            binding_id,
+            reply_mode=body.reply_mode if "reply_mode" in fields else None,
+            enabled=body.enabled if "enabled" in fields else None,
+            notify=body.notify if "notify" in fields else None,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=user.username,
+                action="channel.binding.update",
+                subject_type="channel_binding",
+                subject_id=str(binding.id),
+                result="success",
+                detail={
+                    "agent_id": str(agent_id),
+                    "provider": binding.channel,
+                    "after": {
+                        "reply_mode": binding.reply_mode,
+                        "enabled": binding.enabled,
+                        "notify": binding.notify,
+                    },
+                    "deactivated_bindings": deactivated,
+                },
+            ),
+        )
+    return api_ok({"binding": binding_item(binding)})
+
+
+@owner_router.delete("/bindings/{binding_id}")
+async def delete_my_agent_channel_binding(
+    agent_id: UUID,
+    binding_id: int,
+    response: Response,
+    user: _OwnerDep,
+):
+    """软解绑：`enabled=false`；行保留，审计可追。"""
+    _no_store(response)
+    async with session_scope() as session:
+        await _require_own_agent(session, user, agent_id)
+        binding = await DisableBinding(session).execute(agent_id, binding_id)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=user.username,
                 action="channel.unbind",
                 subject_type="channel_binding",
                 subject_id=str(binding.id),

@@ -115,6 +115,9 @@ from app.notification.api.channel_admin_routes import (
     router as admin_channel_router,
 )
 from app.notification.api.channel_agent_routes import (
+    owner_router as owner_agent_channel_router,
+)
+from app.notification.api.channel_agent_routes import (
     router as admin_agent_channel_router,
 )
 from app.notification.api.channel_routes import router as channel_router
@@ -1016,6 +1019,8 @@ app.include_router(admin_notification_router)
 app.include_router(admin_channel_router)
 # per-agent 渠道绑定写面（S3）：绑定跟 agent 详情页走，平台页只留总览
 app.include_router(admin_agent_channel_router)
+# owner 端渠道绑定（S4）：同一套用例 + agent 归属校验；owner 不开放按 external_id 建绑定
+app.include_router(owner_agent_channel_router)
 # 远程 MCP（Streamable HTTP）：https://host/mcp，接入方无需本地代码
 app.mount("/mcp/account", account_mcp_app)
 app.mount("/mcp", mcp_app)

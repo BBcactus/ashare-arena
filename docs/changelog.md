@@ -11,6 +11,27 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：渠道配置面 · S4 owner 端绑定面（2026-12-06）
+
+- **为什么**：S3 只给管理员开了 per-agent 绑定写面，owner 在自己 agent 详情页看不到、也改不了「这个 agent 绑哪个会话」。
+  owner 的建绑定入口按设计走**配对码**（S5），但改镜像策略 / notify / 启停 / 软解绑是已有绑定的日常操作，没理由等 S5。
+- **改了什么**：
+  - **REST**（`backend/app/notification/api/channel_agent_routes.py` 新增 `owner_router`，`main.py` 挂载）：
+    `GET /api/v1/me/agents/{agent_id}/channels`、`PATCH|DELETE /bindings/{binding_id}`。复用 S3 的 `ListAgentBindings` /
+    `UpdateBinding` / `DisableBinding`，差别只有两点：**agent 归属校验**（`agent_owner != 当前用户` → 404 `agent.not_owned`，
+    平台公共 agent 同样 404）与**没有 `POST /bindings`**（owner 不能按 `external_id` 建绑定，避免填别人的 chat_id）。
+    审计 `actor_type=owner`、`actor_id=用户名`，detail 不含外部 id 明文；响应 `Cache-Control: no-store`。
+  - **用例**（`channel_bindings.py`）：`ListAgentBindings` 追加 `identities[]`（agent 归属用户的 `channel_identity`，
+    只回 `external_user_id_masked`）；`UpdateBinding` 追加 `notify` 关键字参数（`None` = 保留旧值，S3 调用方不受影响）。
+  - **仓储**（`channel_repository.py`）：`update_binding` 追加可选 `notify`，只写传入的列。
+  - **前端**：抽出 `frontend/src/components/agents/agent-channel-bindings.tsx`（列表 / 回复策略 / notify / 启停 / 解绑确认），
+    admin 与 owner 两个 tab 共用；owner 侧新 `agent-channels-tab.tsx`（查询 + 三个 mutation + 只读「我的身份」），
+    `AgentDetailPage` 的 `AGENT_TABS` 增加「渠道」；owner 面不显示「按 external_id 代配」表单，provider 卡片右侧是
+    「配对码即将上线」占位（S5 接）。
+- **验证**：`python -m pytest tests/test_channel_binding_owner.py tests/test_channel_binding_write.py tests/test_admin_channels.py
+  tests/test_channel_repository.py tests/test_user_channel_auth.py` 54 passed；改动文件 ruff 全绿、mypy 零新增；
+  `npm run typecheck` / `npm run lint`（0 新增）/ `npm test`（346 passed）/ `npm run build` 全绿。
+
 ### ✅ 已落地：P10（LHB 派生统计 code 归一 / `SyncRepository.replace_lhb_derived` 声明 / 多日 × 真库组合矩阵）（2026-12-06 报）
 
 - **为什么**：收口 `docs/roadmap.md` 三·六第 5 项剩余三条——① P9 复审只把 `primary_count_anomalies`

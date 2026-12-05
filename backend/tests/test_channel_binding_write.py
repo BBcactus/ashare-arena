@@ -144,6 +144,11 @@ class FakeRepo:
         self.calls.append({"list_bindings": kwargs})
         return list(self.rows.values())
 
+    async def list_identities(self, **kwargs):
+        # S4：owner 端 GET 附带「我的身份状态」；S3 用例的假仓储没有身份行，回空。
+        self.calls.append({"list_identities": kwargs})
+        return []
+
     async def enabled_external_binding(self, **kwargs):
         self.calls.append({"enabled_external_binding": kwargs})
         return self.active_external
