@@ -590,8 +590,8 @@ POST /api/v1/admin/auth/login  {username, password}
 | GET | `/admin/channels/identities?provider=&user_id=&trusted=` | `notification:notification:read` |
 | PATCH | `/admin/channels/identities/{id}` | `notification:notification:write`（`trusted` / `display_name`） |
 | DELETE | `/admin/channels/identities/{id}` | `notification:notification:write` |
-| GET | `/admin/channels/deliveries` | `notification:notification:read`（S5 投递账本只读） |
-| POST | `/admin/channels/deliveries/{id}/retry` | `notification:notification:write`（S5） |
+| GET | `/admin/channels/deliveries?provider=&status=&event_id=&page=&page_size=` | `notification:notification:read`（投递账本按行分页，`created_at` 倒序，S6a） |
+| POST | `/admin/channels/deliveries/{id}/retry` | `notification:notification:write`（仅 `failed`/`skipped` 行可重投，S6a） |
 | GET | `/admin/channels/rooms` | `notification:notification:read`（绑定目标下拉的房间只读投影） |
 
 **应用回显 `data`**：`{provider, app_id, has_secret, secret_hint, has_verification_token, has_encrypt_key, source: env|database|none, enabled, configured, callback_url, missing[]}`，响应头 `Cache-Control: no-store`。`app_id` 前 6 后 4 掩码，`secret_hint` 只给末 4 位，**无明文回读接口**。
@@ -600,7 +600,12 @@ POST /api/v1/admin/auth/login  {username, password}
 
 **管理员代配绑定请求体（S3）**：`{provider, target_type: user|group, target_id, reply_mode?, enabled?, external_name?}`。`agent_id` 只从路径取，`target_kind="agent"`、`owner_user_id`、`external_type(user|chat)`、`direction` 全由后端推导——请求体不接受，跨 agent 的越权只能靠路径 + 归属校验兜。**写前校验**：该 provider 的 `channel_app` 没配全 → 409 `channel.provider_unconfigured`（页面把「新增绑定」置灰并链到本页）；同一外部会话已有启用绑定 → 409 `channel.binding_conflict`；同一 agent 已有启用出站绑定时**开新关旧**（`ux_channel_binding_active_outbound`，多 IM 单选）。响应只回 `external_id_masked`，审计 `channel.bind` 的 detail 不含外部 id。owner **不开放按 `external_id` 直接建绑定**——owner 只能走配对码（见 [api-reference](api-reference.md) `/my/agents/{id}/channels/*`），管理员代配是唯一按 `external_id` 建口的入口。
 
+**投递账本列表（S6a）**：`event_delivery` 一行一条投递，五态 `produced → delivered → claimed → consumed → acked`，另有两条终态 `skipped`（出站闸门拒绝，`gate` 记原因）与 `failed`（退避耗尽 `max_attempts`）。`items[]` 每项 `{id, event_id, event_type, subject_type, subject_id, provider(=consumer_kind), consumer_kind, consumer_id, mode, status, gate, outcome, attempts, max_attempts, next_attempt_at, external_ref, last_error, delivered_at, claimed_at, consumed_at, acked_at, created_at, updated_at, retryable}`，**不下发 `payload`**（可能含 agent 回复全文）。`provider` 只收 `feishu`/`wecom`/`user`/`room`/`notification`（`channel.unknown_consumer`），`status` 只收五态 + `skipped`/`failed`（`channel.unknown_delivery_status`），非法值 422 而不是空列表。**`consumer_id` 掩码口径**：只有 `provider=feishu` 的 open_id/chat_id 走前 4 后 4（与绑定/身份同一函数），平台内部消费者（user/room/notification 的 id）原样返回。
+
+**手动重投（S6a）**：只允许 `status ∈ {failed, skipped}` 的行，重置为 `delivered`、`attempts=0`、`next_attempt_at`/`lease_until`/`outcome` 清空，`gate` 与 `last_error` 留作历史；下一轮 dispatcher 认领时再 `attempts+1`。**重投只重置账本行，不绕过出站闸门与绑定校验**——绑定仍停用时下一轮仍会被 `binding_disabled` 跳过（漏出的行能重复出现，但不会真发出去）。其余状态（`acked`/`delivered`/`claimed`/`consumed`/`produced`）返回 **409 `delivery_not_retryable`**（防把已成功的重复推送）；`id` 不存在返回 **404 `delivery_not_found`**；查与改之间被 dispatcher 认领走同样按 409 处理。审计 `channel.delivery.retry`（`actor_type=admin`，detail 含 `previous_status` / `gate` / `event_id`，不含外部 id）。
+
 ### 审计 / 管理员 / 总览
+
 
 | 方法 | 路径 | 权限 |
 |---|---|---|

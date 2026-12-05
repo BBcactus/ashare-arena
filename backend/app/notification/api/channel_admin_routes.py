@@ -24,6 +24,8 @@ from app.notification.application.channel_admin import (
     ListChannelApps,
     ListChannelBindings,
     ListChannelIdentities,
+    ListDeliveries,
+    RetryDelivery,
 )
 from app.notification.application.channel_apps import (
     ImportEnvCredentials,
@@ -54,11 +56,17 @@ router = APIRouter(
 )
 
 READ_PERMISSION = "notification:notification:read"
+#: 段级写权限：身份写与投递重投共用。平台级凭据写另见 `WRITE_PERMISSION`
+#: （`notification:*`，段级通配），两者不是一回事。
 IDENTITY_WRITE_PERMISSION = "notification:notification:write"
+DELIVERY_WRITE_PERMISSION = IDENTITY_WRITE_PERMISSION
 
 _ReadDep = Annotated[AdminPrincipal, Depends(require_admin(READ_PERMISSION))]
 _IdentityWriteDep = Annotated[
     AdminPrincipal, Depends(require_admin(IDENTITY_WRITE_PERMISSION))
+]
+_DeliveryWriteDep = Annotated[
+    AdminPrincipal, Depends(require_admin(DELIVERY_WRITE_PERMISSION))
 ]
 
 
@@ -246,6 +254,75 @@ async def channel_status(request: Request, response: Response, admin: _ReadDep):
             dispatch_batch_size=settings.delivery_dispatch_batch_size,
             config=settings,
         ).execute()
+    return api_ok(data)
+
+
+# -- S6a 投递账本：列表 + 手动重投 -----------------------------------------
+
+
+@router.get("/deliveries")
+async def list_channel_deliveries(
+    response: Response,
+    admin: _ReadDep,
+    provider: str | None = None,
+    status: str | None = None,
+    event_id: int | None = None,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 50,
+):
+    """投递账本分页列表（五态 + 闸门原因）。`provider` 即 `consumer_kind`。"""
+    _ = admin
+    _no_store(response)
+    async with session_scope() as session:
+        data = await ListDeliveries(
+            session,
+            provider=provider,
+            status=status,
+            event_id=event_id,
+            page=page,
+            page_size=page_size,
+        ).execute()
+    return api_ok(data)
+
+
+@router.post("/deliveries/{delivery_id}/retry")
+async def retry_channel_delivery(
+    delivery_id: int,
+    response: Response,
+    admin: _DeliveryWriteDep,
+):
+    """把失败 / 跳过的投递行放回待投队列（下一轮 dispatcher 重发）。
+
+    只重置账本行，不直接发送：出站闸门、绑定校验与发送协议仍走 dispatcher。
+    """
+    _no_store(response)
+    async with session_scope() as session:
+        before, delivery = await RetryDelivery(session).execute(delivery_id)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="channel.delivery.retry",
+                subject_type="event_delivery",
+                subject_id=str(delivery_id),
+                result="success",
+                detail={
+                    "provider": delivery.consumer_kind,
+                    "event_id": delivery.event_id,
+                    "previous_status": before.status,
+                    "gate": before.gate,
+                },
+            ),
+        )
+        data = {
+            "id": delivery.id,
+            "event_id": delivery.event_id,
+            "provider": delivery.consumer_kind,
+            "status": delivery.status,
+            "attempts": delivery.attempts,
+            "retryable": delivery.retryable,
+        }
     return api_ok(data)
 
 

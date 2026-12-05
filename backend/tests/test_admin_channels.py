@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
@@ -33,8 +34,13 @@ from app.notification.application.channel_admin import (
 )
 from app.notification.application.channel_apps import describe_app, resolve
 from app.notification.domain.channels import ChannelBinding, ChannelIdentity
+from app.notification.domain.delivery_ledger import (
+    RETRY_RESET_STATUS,
+    RETRYABLE_STATUSES,
+    ChannelDelivery,
+)
 from app.shared.kernel.envelope import api_error
-from app.shared.kernel.errors import DomainError, InvalidArgument
+from app.shared.kernel.errors import Conflict, DomainError, InvalidArgument, NotFound
 
 READ_PERMISSION = "notification:notification:read"
 NOW = datetime(2026, 12, 6, 2, 0, tzinfo=UTC)
@@ -515,3 +521,225 @@ async def test_put_app_returns_mask_and_audits_without_secret(monkeypatch):
     assert records[0].action == "channel.app.update"
     assert set(records[0].detail["changed_fields"]) >= {"app_id", "app_secret"}
     assert "put-secret-value" not in json.dumps(records[0].detail, default=str)
+
+
+# ---------------- S6a 投递账本：列表 + 手动重投 ----------------
+
+DELIVERY_WRITE_PERMISSION = "notification:notification:write"
+
+
+class DeliveryRepo:
+    """内存版投递账本仓储：只要过滤、分页与「重置一行」的口径。"""
+
+    def __init__(self, deliveries: list[ChannelDelivery] | None = None) -> None:
+        self.deliveries = {row.id: row for row in (deliveries or [])}
+        self.calls: list[dict] = []
+
+    async def list_deliveries(self, **kwargs):
+        self.calls.append({"list_deliveries": kwargs})
+        rows = sorted(
+            self.deliveries.values(),
+            key=lambda row: (row.created_at or NOW, row.id),
+            reverse=True,
+        )
+        offset, limit = kwargs["offset"], kwargs["limit"]
+        return rows[offset : offset + limit]
+
+    async def count_deliveries(self, **kwargs):
+        self.calls.append({"count_deliveries": kwargs})
+        return len(self.deliveries)
+
+    async def get_delivery(self, delivery_id: int):
+        return self.deliveries.get(delivery_id)
+
+    async def reset_delivery_for_retry(self, delivery_id: int, *, now: datetime) -> bool:
+        row = self.deliveries.get(delivery_id)
+        if row is None or row.status not in RETRYABLE_STATUSES:
+            return False
+        self.deliveries[delivery_id] = replace(
+            row,
+            status=RETRY_RESET_STATUS,
+            attempts=0,
+            next_attempt_at=None,
+            outcome=None,
+            delivered_at=now,
+            updated_at=now,
+        )
+        return True
+
+
+def _delivery_row(
+    row_id: int = 1,
+    *,
+    status: str = "failed",
+    consumer_kind: str = "feishu",
+    consumer_id: str = "ou_abcdefghijklmnop",
+    gate: str | None = None,
+) -> ChannelDelivery:
+    return ChannelDelivery(
+        id=row_id,
+        event_id=42,
+        consumer_kind=consumer_kind,
+        consumer_id=consumer_id,
+        mode="targeted",
+        status=status,
+        attempts=5,
+        max_attempts=5,
+        event_type="agent.reply",
+        subject_type="agent",
+        subject_id="agent-1",
+        gate=gate,
+        outcome="expired" if status == "failed" else None,
+        last_error="feishu 502" if status == "failed" else None,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+
+
+async def test_deliveries_endpoint_masks_feishu_consumer_and_forwards_filters(monkeypatch):
+    repo = DeliveryRepo([_delivery_row(1), _delivery_row(2)])
+    monkeypatch.setattr(channel_admin, "SqlChannelRepository", lambda session: repo)
+    monkeypatch.setattr(channel_admin_routes, "session_scope", _fake_scope)
+
+    body = await channel_admin_routes.list_channel_deliveries(
+        channel_admin_routes.Response(),
+        _principal("operator", (READ_PERMISSION,)),
+        provider="feishu",
+        status="failed",
+        event_id=42,
+        page=1,
+        page_size=1,
+    )
+    data = body["data"]
+
+    assert data["items"][0]["provider"] == "feishu"
+    # 飞书 open_id/chat_id 与绑定/身份同一套掩码：前 4 后 4。
+    assert data["items"][0]["consumer_id"] == "ou_a…mnop"
+    assert "ou_abcdefghijklmnop" not in json.dumps(data, ensure_ascii=False)
+    assert data["items"][0]["retryable"] is True
+    assert data["items"][0]["last_error"] == "feishu 502"
+    assert data["pagination"] == {
+        "page": 1,
+        "page_size": 1,
+        "total": 2,
+        "total_pages": 2,
+    }
+    assert repo.calls[0]["list_deliveries"]["channel"] == "feishu"
+    assert repo.calls[0]["list_deliveries"]["status"] == "failed"
+    assert repo.calls[0]["list_deliveries"]["event_id"] == 42
+
+
+async def test_deliveries_internal_consumer_id_is_not_masked(monkeypatch):
+    repo = DeliveryRepo([_delivery_row(1, consumer_kind="notification", consumer_id="42")])
+    monkeypatch.setattr(channel_admin, "SqlChannelRepository", lambda session: repo)
+    monkeypatch.setattr(channel_admin_routes, "session_scope", _fake_scope)
+
+    body = await channel_admin_routes.list_channel_deliveries(
+        channel_admin_routes.Response(),
+        _principal("operator", (READ_PERMISSION,)),
+        provider=None,
+        status=None,
+        event_id=None,
+        page=1,
+        page_size=50,
+    )
+
+    # 平台内部消费者 id 不是秘密，短值也不该被压成「…」。
+    assert body["data"]["items"][0]["consumer_id"] == "42"
+
+
+@pytest.mark.parametrize(
+    ("provider", "status", "code"),
+    [
+        ("slack", None, "channel.unknown_consumer"),
+        (None, "bogus", "channel.unknown_delivery_status"),
+    ],
+)
+async def test_deliveries_rejects_unknown_filters(monkeypatch, provider, status, code):
+    monkeypatch.setattr(channel_admin_routes, "session_scope", _fake_scope)
+
+    with pytest.raises(InvalidArgument) as exc:
+        await channel_admin_routes.list_channel_deliveries(
+            channel_admin_routes.Response(),
+            _principal("operator", (READ_PERMISSION,)),
+            provider=provider,
+            status=status,
+            event_id=None,
+            page=1,
+            page_size=50,
+        )
+
+    assert exc.value.http_status == 422
+    assert exc.value.code == code
+
+
+async def test_retry_delivery_resets_failed_row_and_audits(monkeypatch):
+    repo = DeliveryRepo([_delivery_row(1, status="failed")])
+    monkeypatch.setattr(channel_admin, "SqlChannelRepository", lambda session: repo)
+    monkeypatch.setattr(channel_admin_routes, "session_scope", _fake_scope)
+    records: list = []
+
+    async def _audit(session, record):
+        records.append(record)
+
+    monkeypatch.setattr(channel_admin_routes, "audit_record", _audit)
+    response = channel_admin_routes.Response()
+
+    payload = await channel_admin_routes.retry_channel_delivery(
+        1,
+        response,
+        _principal("ops", (DELIVERY_WRITE_PERMISSION,)),
+    )
+    data = payload["data"]
+
+    assert response.headers["cache-control"] == "no-store"
+    assert data["status"] == "delivered"
+    assert data["attempts"] == 0
+    assert data["retryable"] is False
+    # 重置只动账本行：无需经过 dispatcher 的认领 / 发送。
+    assert records[0].action == "channel.delivery.retry"
+    assert records[0].actor_type == "admin"
+    assert records[0].detail["previous_status"] == "failed"
+
+
+async def test_retry_delivery_rejects_already_delivered_row(monkeypatch):
+    repo = DeliveryRepo([_delivery_row(1, status="acked")])
+    monkeypatch.setattr(channel_admin, "SqlChannelRepository", lambda session: repo)
+    monkeypatch.setattr(channel_admin_routes, "session_scope", _fake_scope)
+
+    with pytest.raises(Conflict) as exc:
+        await channel_admin_routes.retry_channel_delivery(
+            1,
+            channel_admin_routes.Response(),
+            _principal("ops", (DELIVERY_WRITE_PERMISSION,)),
+        )
+
+    assert exc.value.http_status == 409
+    assert exc.value.code == "delivery_not_retryable"
+    assert exc.value.detail["status"] == "acked"
+
+
+async def test_retry_delivery_missing_row_is_404(monkeypatch):
+    repo = DeliveryRepo([])
+    monkeypatch.setattr(channel_admin, "SqlChannelRepository", lambda session: repo)
+    monkeypatch.setattr(channel_admin_routes, "session_scope", _fake_scope)
+
+    with pytest.raises(NotFound) as exc:
+        await channel_admin_routes.retry_channel_delivery(
+            99,
+            channel_admin_routes.Response(),
+            _principal("ops", (DELIVERY_WRITE_PERMISSION,)),
+        )
+
+    assert exc.value.http_status == 404
+    assert exc.value.code == "delivery_not_found"
+
+
+def test_viewer_cannot_retry_delivery(client: TestClient):
+    response = client.post(
+        "/api/v1/admin/channels/deliveries/1/retry",
+        headers={"cookie": f"{settings.admin_cookie_name}=tok"},
+    )
+
+    assert response.status_code == 403
+    assert response.json()["data"]["code"] == "forbidden"

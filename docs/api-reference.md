@@ -150,6 +150,15 @@ code_anchor: [backend/app]
 
 错误口径：provider 未知 / `target_type` / `reply_mode` 非法 / `target_id` 空 → **422**（`channel.unknown_provider` / `channel.unknown_target_type` / `channel.unknown_reply_mode` / `channel.external_id_empty`）；该 provider 应用凭据没配全 → **409 `channel.provider_unconfigured`**（页面置灰并链到 `/admin/channels`）；同一外部会话已有启用绑定、或并发写撞唯一索引 → **409 `channel.binding_conflict`**（detail 带 `existing_binding_id`）；agent 不存在、或 `binding_id` 不属于该 agent → **404 `not_found`**（不确认存在性）。
 
+### 渠道投递账本（管理端，/admin/channels/deliveries）
+
+> S6a 落地：`event_delivery` 五态账本（`produced → delivered → claimed → consumed → acked`，另有终态 `skipped`/`failed`）的只读列表 + 单行重投。用于回答「这条事件投给了谁、卡在哪一态、为什么跳过/失败」。按 event 聚合的视图仍走 `/admin/events/{event_id}/delivery`，两者不重复。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/admin/channels/deliveries?provider=&status=&event_id=&page=&page_size=` | `created_at` 倒序分页 `{items[], pagination{page,page_size,total,total_pages}, count, truncated}`。`items[]`：`{id, event_id, event_type, subject_type, subject_id, provider, consumer_kind, consumer_id, mode, status, gate, outcome, attempts, max_attempts, next_attempt_at, external_ref, last_error, delivered_at, claimed_at, consumed_at, acked_at, created_at, updated_at, retryable}`。**`consumer_id` 对飞书是掩码（前 4 后 4）**，平台内部消费者（user/room/notification）原样；**`payload` 不下发**。`provider` ∈ `feishu/wecom/user/room/notification`（否则 422 `channel.unknown_consumer`），`status` ∈ 五态 + `skipped`/`failed`（否则 422 `channel.unknown_delivery_status`）。权限 `notification:notification:read`，`Cache-Control: no-store` |
+| POST | `/admin/channels/deliveries/{id}/retry` | 只允许 `status ∈ {failed, skipped}` 的行：重置为 `delivered`、`attempts=0`、清 `next_attempt_at`/`lease_until`/`outcome`，交给下一轮 dispatcher 认领（`gate`/`last_error` 留作历史）。返回 `{id, event_id, provider, status, attempts, retryable}`。其余状态 → **409 `delivery_not_retryable`**（幂等保护）；不存在 → **404 `delivery_not_found`**。**只重置账本行，不绕过出站闸门与绑定校验**。权限 `notification:notification:write`，审计 `channel.delivery.retry` |
+
 ### 用户通道（agent 渠道配置，/my/agents/{agent_id}/channels）
 
 > Owner 自助配置外部 IM（飞书 / 企微）接入：设计见 [`design/channel-config-surface.md`](design/channel-config-surface.md) §4.3，表结构见 [data-model](data-model.md) §2。全部 JWT + **归属校验**（只动自己名下 agent 的绑定 / 身份，别人的一律 404），**不新增权限点**。

@@ -3253,6 +3253,88 @@ export function deleteAdminChannelIdentity(id: number) {
   return adminRequest<{ deleted: number }>("DELETE", `/admin/channels/identities/${id}`);
 }
 
+// -- 投递账本（S6a）--------------------------------------------------------
+
+export type ChannelDeliveryStatus =
+  | "produced"
+  | "delivered"
+  | "claimed"
+  | "consumed"
+  | "acked"
+  | "skipped"
+  | "failed";
+
+/**
+ * `event_delivery` 一行。`consumer_id` 对飞书是掩码后的 open_id/chat_id，
+ * 平台内部消费者（user/room/notification）原样返回。`payload` 不下发。
+ */
+export interface AdminChannelDelivery {
+  id: number;
+  event_id: number;
+  event_type: string | null;
+  subject_type: string | null;
+  subject_id: string | null;
+  provider: string;
+  consumer_kind: string;
+  consumer_id: string;
+  mode: string;
+  status: ChannelDeliveryStatus;
+  gate: string | null;
+  outcome: string | null;
+  attempts: number;
+  max_attempts: number;
+  next_attempt_at: string | null;
+  external_ref: string | null;
+  last_error: string | null;
+  delivered_at: string | null;
+  claimed_at: string | null;
+  consumed_at: string | null;
+  acked_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  /** 只有 failed / skipped 可重投。 */
+  retryable: boolean;
+}
+
+export interface AdminChannelDeliveryQuery {
+  provider?: string;
+  status?: string;
+  event_id?: number;
+  page?: number;
+  page_size?: number;
+}
+
+export function fetchAdminChannelDeliveries(query: AdminChannelDeliveryQuery = {}) {
+  const search = new URLSearchParams();
+  if (query.provider) search.set("provider", query.provider);
+  if (query.status) search.set("status", query.status);
+  if (query.event_id != null) search.set("event_id", String(query.event_id));
+  if (query.page != null) search.set("page", String(query.page));
+  if (query.page_size != null) search.set("page_size", String(query.page_size));
+  const suffix = search.toString();
+  return adminRequest<ChannelPage<AdminChannelDelivery>>(
+    "GET",
+    `/admin/channels/deliveries${suffix ? `?${suffix}` : ""}`
+  );
+}
+
+/** 重投回显：只重置账本行，实际发送由 dispatcher 下一轮捡起。 */
+export interface AdminChannelDeliveryRetry {
+  id: number;
+  event_id: number;
+  provider: string;
+  status: ChannelDeliveryStatus;
+  attempts: number;
+  retryable: boolean;
+}
+
+export function retryAdminChannelDelivery(id: number) {
+  return adminRequest<AdminChannelDeliveryRetry>(
+    "POST",
+    `/admin/channels/deliveries/${id}/retry`
+  );
+}
+
 /* ---------------- agent 渠道绑定写面（/admin/agents/{id}/channels，S3） ---------------- */
 
 export type ChannelTargetType = "user" | "group";

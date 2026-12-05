@@ -21,6 +21,11 @@ from app.notification.domain.channels import (
     ChannelIdentity,
     ChannelLinkCode,
 )
+from app.notification.domain.delivery_ledger import (
+    RETRY_RESET_STATUS,
+    RETRYABLE_STATUSES,
+    ChannelDelivery,
+)
 from app.notification.infrastructure.models import (
     ChannelBindingRow,
     ChannelIdentityRow,
@@ -35,13 +40,37 @@ _ROOM = table("chat_room", column("id"), column("owner_user_id"), column("archiv
 _ROOM_MEMBER = table("chat_room_member", column("room_id"), column("agent_id"))
 # 管理端列表要显示主人是谁，不显示裸 UUID
 _USER = table("user_account", column("id"), column("username"), column("display_name"))
-# 投递账本（shared/events 域）：状态页要「最近一次投递」
+# 投递账本（shared/events 域）：状态页要「最近一次投递」，管理面要整行快照
 _EVENT_DELIVERY = table(
     "event_delivery",
+    column("id"),
+    column("event_id"),
     column("consumer_kind"),
+    column("consumer_id"),
+    column("mode"),
+    column("status"),
+    column("gate"),
+    column("outcome"),
+    column("attempts"),
+    column("max_attempts"),
+    column("next_attempt_at"),
+    column("lease_until"),
+    column("external_ref"),
+    column("last_error"),
     column("delivered_at"),
+    column("claimed_at"),
     column("consumed_at"),
     column("acked_at"),
+    column("created_at"),
+    column("updated_at"),
+)
+# 事件本身（shared/events 域）：投递列表要显示「这是哪条事件」，左连接带出
+_EVENT = table(
+    "event",
+    column("id"),
+    column("type"),
+    column("subject_type"),
+    column("subject_id"),
 )
 
 
@@ -95,6 +124,37 @@ def _link_code(row: ChannelLinkCodeRow) -> ChannelLinkCode:
         binding_id=row.binding_id,
         consumed_at=row.consumed_at,
         created_at=row.created_at,
+    )
+
+
+def _delivery(row, *, event_type: str | None = None, subject_type: str | None = None, subject_id: str | None = None) -> ChannelDelivery:
+    """`event_delivery` 行 + 左连接的 `event` 列 → 只读快照。
+
+    `table()` 投影的行是 `Row`，按列名取值；`event` 左连接不到时 type/subject 为 None。
+    """
+    return ChannelDelivery(
+        id=row.id,
+        event_id=row.event_id,
+        consumer_kind=row.consumer_kind,
+        consumer_id=row.consumer_id,
+        mode=row.mode,
+        status=row.status,
+        attempts=row.attempts,
+        max_attempts=row.max_attempts,
+        event_type=event_type,
+        subject_type=subject_type,
+        subject_id=subject_id,
+        gate=row.gate,
+        outcome=row.outcome,
+        next_attempt_at=row.next_attempt_at,
+        external_ref=row.external_ref,
+        last_error=row.last_error,
+        delivered_at=row.delivered_at,
+        claimed_at=row.claimed_at,
+        consumed_at=row.consumed_at,
+        acked_at=row.acked_at,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
     )
 
 
@@ -390,6 +450,119 @@ class SqlChannelRepository:
         stmt = select(func.max(touched)).where(_EVENT_DELIVERY.c.consumer_kind == channel)
         value = (await self.session.execute(stmt)).scalar()
         return value if isinstance(value, datetime) else None
+
+    # -- 投递账本管理面（S6a：列表 + 单行重投）-------------------------------
+    #
+    # `event_delivery` 属 shared/events 域，这里按跨域只读 / 最小写口径操作：
+    # 读是整行快照 + 左连接 `event` 带出类型与主体；写只有「重置一行回到
+    # delivered」，不复制 dispatcher 的认领 / 回执协议（认领时 attempts 自增
+    # 仍在 `SqlEventStore.claim_deliveries`）。
+
+    async def list_deliveries(
+        self,
+        *,
+        channel: str | None = None,
+        status: str | None = None,
+        event_id: int | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ChannelDelivery]:
+        conditions = _delivery_conditions(channel=channel, status=status, event_id=event_id)
+        stmt = (
+            select(
+                _EVENT_DELIVERY,
+                _EVENT.c.type,
+                _EVENT.c.subject_type,
+                _EVENT.c.subject_id,
+            )
+            .select_from(
+                _EVENT_DELIVERY.outerjoin(
+                    _EVENT, _EVENT.c.id == _EVENT_DELIVERY.c.event_id
+                )
+            )
+            .where(*conditions)
+            .order_by(
+                _EVENT_DELIVERY.c.created_at.desc(), _EVENT_DELIVERY.c.id.desc()
+            )
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = (await self.session.execute(stmt)).all()
+        return [
+            _delivery(
+                row,
+                event_type=row.type,
+                subject_type=row.subject_type,
+                subject_id=row.subject_id,
+            )
+            for row in rows
+        ]
+
+    async def count_deliveries(
+        self,
+        *,
+        channel: str | None = None,
+        status: str | None = None,
+        event_id: int | None = None,
+    ) -> int:
+        conditions = _delivery_conditions(channel=channel, status=status, event_id=event_id)
+        stmt = select(func.count()).select_from(_EVENT_DELIVERY).where(*conditions)
+        return int((await self.session.execute(stmt)).scalar() or 0)
+
+    async def get_delivery(self, delivery_id: int) -> ChannelDelivery | None:
+        stmt = (
+            select(
+                _EVENT_DELIVERY,
+                _EVENT.c.type,
+                _EVENT.c.subject_type,
+                _EVENT.c.subject_id,
+            )
+            .select_from(
+                _EVENT_DELIVERY.outerjoin(
+                    _EVENT, _EVENT.c.id == _EVENT_DELIVERY.c.event_id
+                )
+            )
+            .where(_EVENT_DELIVERY.c.id == delivery_id)
+        )
+        row = (await self.session.execute(stmt)).first()
+        if row is None:
+            return None
+        return _delivery(
+            row,
+            event_type=row.type,
+            subject_type=row.subject_type,
+            subject_id=row.subject_id,
+        )
+
+    async def reset_delivery_for_retry(self, delivery_id: int, *, now: datetime) -> bool:
+        """把失败 / 跳过的行放回 `delivered`，让下一轮 dispatcher 捡起。
+
+        - `status` 回到 `delivered` 且 `next_attempt_at` / `lease_until` 置空：
+          `claim_deliveries` 的 due 条件只认「delivered 且未到期」；
+        - `attempts` 清零：认领时会再 +1，等于给这条行一份完整重试预算；
+        - `outcome` 清空（`expired` 是上一轮的结论），`last_error` 保留作失败原因；
+        - `delivered_at` 刷新为本次重投时间（它是「进入待投」的时间）。
+        """
+        stmt = (
+            update(_EVENT_DELIVERY)
+            .where(
+                _EVENT_DELIVERY.c.id == delivery_id,
+                _EVENT_DELIVERY.c.status.in_(tuple(RETRYABLE_STATUSES)),
+            )
+            .values(
+                status=RETRY_RESET_STATUS,
+                attempts=0,
+                next_attempt_at=None,
+                lease_until=None,
+                outcome=None,
+                delivered_at=now,
+                updated_at=now,
+            )
+        )
+        result = await self.session.execute(stmt)
+        # UPDATE 的受影响行数只在驱动层 CursorResult 上；getattr 兼顾类型与
+        # 「驱动不给 rowcount」的退化情况（退化为「没改到」）。
+        return (getattr(result, "rowcount", 0) or 0) == 1
 
     # -- 绑定写面（S3：/admin/agents/{id}/channels）-------------------------
     #
@@ -730,3 +903,17 @@ def _identity_conditions(
     if trusted is not None:
         conditions.append(ChannelIdentityRow.trusted == trusted)
     return conditions
+
+
+def _delivery_conditions(
+    *, channel: str | None, status: str | None, event_id: int | None
+) -> list:
+    conditions = []
+    if channel:
+        conditions.append(_EVENT_DELIVERY.c.consumer_kind == channel)
+    if status:
+        conditions.append(_EVENT_DELIVERY.c.status == status)
+    if event_id is not None:
+        conditions.append(_EVENT_DELIVERY.c.event_id == event_id)
+    return conditions
+

@@ -18,6 +18,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Pagination } from "@/components/ui/pagination";
+import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Table,
@@ -31,13 +32,17 @@ import {
   deleteAdminChannelIdentity,
   fetchAdminChannelApps,
   fetchAdminChannelBindings,
+  fetchAdminChannelDeliveries,
   fetchAdminChannelIdentities,
   fetchAdminChannelStatus,
+  retryAdminChannelDelivery,
   updateAdminChannelIdentity,
   type AdminChannelApp,
+  type AdminChannelDelivery,
   type AdminChannelIdentity,
   type ChannelAppSource,
   type ChannelAppState,
+  type ChannelDeliveryStatus,
 } from "@/lib/admin-api";
 import { formatBeijingTime } from "@/lib/time";
 
@@ -76,6 +81,49 @@ const IDENTITY_SOURCE_LABEL: Record<string, string> = {
   code: "配对码",
   inbound: "入站",
 };
+
+const DELIVERY_STATUS_LABEL: Record<ChannelDeliveryStatus, string> = {
+  produced: "待调度",
+  delivered: "待投递",
+  claimed: "投递中",
+  consumed: "已消费",
+  acked: "已送达",
+  skipped: "已跳过",
+  failed: "失败",
+};
+
+const GATE_LABEL: Record<string, string> = {
+  binding_disabled: "绑定停用",
+  binding_off: "不回复",
+  mention_only: "未被 @",
+};
+
+const DELIVERY_PROVIDER_OPTIONS = [
+  { value: "", label: "全部渠道" },
+  { value: "feishu", label: "飞书" },
+  { value: "wecom", label: "企微" },
+];
+
+const DELIVERY_STATUS_OPTIONS = [
+  { value: "", label: "全部状态" },
+  { value: "delivered", label: "待投递" },
+  { value: "acked", label: "已送达" },
+  { value: "skipped", label: "已跳过" },
+  { value: "failed", label: "失败" },
+];
+
+function deliveryStatusVariant(status: ChannelDeliveryStatus) {
+  if (status === "failed") return "destructive" as const;
+  if (status === "acked") return "default" as const;
+  if (status === "skipped") return "outline" as const;
+  return "secondary" as const;
+}
+
+/** 闸门原因（skipped）与最后一次失败原因，二者只可能有一个有值。 */
+function deliveryReason(row: AdminChannelDelivery): string | null {
+  if (row.gate) return GATE_LABEL[row.gate] ?? row.gate;
+  return row.last_error;
+}
 
 function shortId(value: string, length = 8): string {
   return value.length > length ? value.slice(0, length) : value;
@@ -144,6 +192,10 @@ export function AdminChannelsPage() {
   const [bindingSize, setBindingSize] = useState(20);
   const [identityPage, setIdentityPage] = useState(1);
   const [identitySize, setIdentitySize] = useState(20);
+  const [deliveryPage, setDeliveryPage] = useState(1);
+  const [deliverySize, setDeliverySize] = useState(20);
+  const [deliveryProvider, setDeliveryProvider] = useState("");
+  const [deliveryStatus, setDeliveryStatus] = useState("");
   const [pendingUnlink, setPendingUnlink] = useState<AdminChannelIdentity | null>(null);
 
   const apps = useQuery({
@@ -161,6 +213,24 @@ export function AdminChannelsPage() {
   const identities = useQuery({
     queryKey: ["admin", "channels", "identities", identityPage, identitySize],
     queryFn: () => fetchAdminChannelIdentities({ page: identityPage, page_size: identitySize }),
+  });
+  const deliveries = useQuery({
+    queryKey: [
+      "admin",
+      "channels",
+      "deliveries",
+      deliveryProvider,
+      deliveryStatus,
+      deliveryPage,
+      deliverySize,
+    ],
+    queryFn: () =>
+      fetchAdminChannelDeliveries({
+        provider: deliveryProvider || undefined,
+        status: deliveryStatus || undefined,
+        page: deliveryPage,
+        page_size: deliverySize,
+      }),
   });
 
   const refreshing = apps.isFetching || status.isFetching;
@@ -180,6 +250,11 @@ export function AdminChannelsPage() {
       setPendingUnlink(null);
       refresh();
     },
+  });
+
+  const retryDelivery = useMutation({
+    mutationFn: (id: number) => retryAdminChannelDelivery(id),
+    onSuccess: refresh,
   });
 
   return (
@@ -236,6 +311,7 @@ export function AdminChannelsPage() {
         <TabsList>
           <TabsTrigger value="bindings">会话绑定</TabsTrigger>
           <TabsTrigger value="identities">外部身份</TabsTrigger>
+          <TabsTrigger value="deliveries">投递</TabsTrigger>
         </TabsList>
 
         <TabsContent value="bindings">
@@ -422,6 +498,120 @@ export function AdminChannelsPage() {
                   onPageSizeChange={(size) => {
                     setIdentitySize(size);
                     setIdentityPage(1);
+                  }}
+                  pageSizeOptions={[20, 50, 100]}
+                />
+              </div>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="deliveries">
+          <Card>
+            <CardContent>
+              <div className="-mx-4 -mb-4">
+                <div className="flex flex-wrap items-center gap-2 px-4 pb-3">
+                  <SegmentedControl
+                    options={DELIVERY_PROVIDER_OPTIONS}
+                    value={deliveryProvider}
+                    onValueChange={(value) => {
+                      setDeliveryProvider(value);
+                      setDeliveryPage(1);
+                    }}
+                  />
+                  <SegmentedControl
+                    options={DELIVERY_STATUS_OPTIONS}
+                    value={deliveryStatus}
+                    onValueChange={(value) => {
+                      setDeliveryStatus(value);
+                      setDeliveryPage(1);
+                    }}
+                  />
+                </div>
+                {deliveries.isLoading ? (
+                  <div className="p-4">
+                    <TableSkeleton rows={6} />
+                  </div>
+                ) : deliveries.error ? (
+                  <ErrorState
+                    message={(deliveries.error as Error).message}
+                    onRetry={() => void deliveries.refetch()}
+                  />
+                ) : (deliveries.data?.items.length ?? 0) === 0 ? (
+                  <EmptyState message="还没有投递记录" />
+                ) : (
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>事件</TableHead>
+                        <TableHead>消费者</TableHead>
+                        <TableHead>状态</TableHead>
+                        <TableHead>原因</TableHead>
+                        <TableHead>尝试</TableHead>
+                        <TableHead>时间</TableHead>
+                        <TableHead className="w-[72px]" />
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {deliveries.data?.items.map((row) => (
+                        <TableRow key={row.id}>
+                          <TableCell className="max-w-[200px] text-xs">
+                            <div className="truncate">{row.event_type ?? "—"}</div>
+                            <span className="font-mono text-[11px] text-muted-foreground">
+                              #{row.event_id}
+                            </span>
+                          </TableCell>
+                          <TableCell className="max-w-[220px] text-xs">
+                            <div className="text-muted-foreground">{row.provider}</div>
+                            <span className="truncate font-mono" title={row.consumer_id}>
+                              {row.consumer_id}
+                            </span>
+                          </TableCell>
+                          <TableCell>
+                            <Badge
+                              variant={deliveryStatusVariant(row.status)}
+                              className="text-[10px] font-normal"
+                            >
+                              {DELIVERY_STATUS_LABEL[row.status] ?? row.status}
+                            </Badge>
+                          </TableCell>
+                          <TableCell className="max-w-[200px] truncate text-xs text-muted-foreground">
+                            {deliveryReason(row) ?? "—"}
+                          </TableCell>
+                          <TableCell className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">
+                            {row.attempts}/{row.max_attempts}
+                          </TableCell>
+                          <TableCell className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">
+                            {formatBeijingTime(row.created_at, { date: true, seconds: true })}
+                          </TableCell>
+                          <TableCell className="text-right">
+                            {row.retryable ? (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={retryDelivery.isPending}
+                                onClick={() => retryDelivery.mutate(row.id)}
+                              >
+                                重投
+                              </Button>
+                            ) : null}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                )}
+                {retryDelivery.error ? (
+                  <p className="px-4 py-2 text-xs text-destructive">
+                    {(retryDelivery.error as Error).message}
+                  </p>
+                ) : null}
+                <Pagination
+                  pagination={deliveries.data?.pagination}
+                  onChange={setDeliveryPage}
+                  onPageSizeChange={(size) => {
+                    setDeliverySize(size);
+                    setDeliveryPage(1);
                   }}
                   pageSizeOptions={[20, 50, 100]}
                 />

@@ -11,6 +11,46 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：渠道配置面 · S6a 投递列表 + 手动重投（2026-12-06）
+
+- **为什么**：`event_delivery` 从 item 419 起就是渠道出站的账本，dispatcher 每轮按 `status=delivered` 认领、`_finish` 回执
+  `acked`/`failed`，但**管理面只有按 event 聚合的只读视图**（`/admin/events/{event_id}/delivery`，item 418）。运维想知道
+  「这条投递到底给了谁、卡在哪一态、为什么跳过/失败」，只能一条条事件点进去看；退避耗尽成 `failed` 的行也**没有任何补救入口**，
+  只能等事件重放。这一片补上按行分页的投递列表 + 单行重投，收口飞书渠道闭环的可观测性（企微 adapter 另立 S6b）。
+- **改了什么**：
+  - **domain**（新增 `backend/app/notification/domain/delivery_ledger.py`）：`DELIVERY_STATUSES`（五态 + `skipped`/`failed`）、
+    `RETRYABLE_STATUSES={failed,skipped}`、`RETRY_RESET_STATUS="delivered"`、`DELIVERY_CONSUMER_KINDS`；`ChannelDelivery`
+    实体（含 `retryable` property）。纯 domain，零框架依赖。
+  - **仓储**（`infrastructure/channel_repository.py`）：`_EVENT_DELIVERY` 投影扩到全部列 + 新增 `_EVENT` 投影；
+    `list_deliveries`（`created_at desc, id desc` 稳定分页，左连接 event 取 `type/subject_*`）、`count_deliveries`、
+    `get_delivery`、`reset_delivery_for_retry`（`UPDATE ... WHERE status IN (failed,skipped)`，行状态即幂等锁）。
+  - **用例**（`application/channel_admin.py`）：`ListDeliveries`（`provider`/`status`/`event_id` 过滤 + `clamp`/`attach_pagination`）、
+    `RetryDelivery`（返回 `(before, after)`，审计要记「从哪个状态放回来」；并发被认领走按 409 处理）；`_delivery_item` 只对
+    `provider=feishu` 的 `consumer_id` 走 `mask_external_id`（与绑定/身份同一函数），**`payload` 不下发**；非法
+    `provider`/`status` 抛 422（`channel.unknown_consumer` / `channel.unknown_delivery_status`）。
+  - **REST**（`api/channel_admin_routes.py`）：`GET /api/v1/admin/channels/deliveries`（`notification:notification:read`）、
+    `POST /api/v1/admin/channels/deliveries/{id}/retry`（`notification:notification:write`），`Cache-Control: no-store`，
+    重投审计 `channel.delivery.retry`（`actor_type=admin`，detail 含 `previous_status`/`gate`/`event_id`，不含外部 id）。
+  - **前端**：`admin-api.ts` 补 `AdminChannelDelivery`/`ChannelDeliveryStatus` 类型与 `fetchAdminChannelDeliveries`/
+    `retryAdminChannelDelivery`；`AdminChannelsPage.tsx` 加「投递」tab——渠道/状态两个 `SegmentedControl` 过滤 + 五态着色徽章 +
+    `retryable` 行「重投」按钮 + 分页。
+  - **文档**：`api-reference`（渠道投递账本一节）、`admin-console`（投递列表 / 手动重投两段契约）、本文件。
+- **口径与偏离**：重投**只重置账本行**（`status=delivered`、`attempts=0`、清 `next_attempt_at`/`lease_until`/`outcome`，
+  `gate`/`last_error` 留作历史），实际发送仍走 dispatcher 既有链路——**不重发 secret、不绕过出站闸门与绑定校验**（绑定仍停用时
+  下一轮仍被 `binding_disabled` 跳过）；`attempts` 清零而不是 +1，因为 dispatcher 认领时会再 +1，清零才能给满 `max_attempts`
+  重试预算。`consumer_id` 只对飞书掩码，平台内部消费者（user/room/notification 的 id）原样返回——把 `"42"` 压成 `"…"` 反而
+  丢了可点性。未做 cursor 分页，与其它 admin 列表统一用 offset。
+- **验证**：后端 `pytest tests/test_admin_channels.py -q` → **27 passed**；`pytest -k "delivery or channel" -q` →
+  **195 passed, 4 skipped, 1 failed**（`test_channel_link_code.py::test_issue_link_code_returns_12_chars_and_10_minutes`
+  是时间敏感存量 flake，隔离复跑通过，与本片无关）；改动 5 文件 `ruff check` 全绿；`mypy` 改动 4 文件零新增（全仓 2 条存量
+  均在未改动的 `notification/domain/models.py`、`identity/infrastructure/admin_repository.py`）；`scripts/check_docs.py`
+  **0 error 0 warning**；`check_changelog_monotonic` OK；`alembic heads` 单头 `20261276_binding_owner_backfill`（本片无迁移）。
+  前端 `npm run typecheck` / `npm run lint`（存量 12，**新增 0**）/ `npm test`（**349 passed**）/ `npm run build` 全绿。
+- **未做 / 边界**：只做飞书/企微共用账本的管理面，**企微 adapter 另立 S6b**；重投不提供批量操作、不改 `max_attempts`；
+  进程内无并发压测（重投与 dispatcher 认领的竞争靠 `WHERE status IN (...)` 的行锁兜底，未做显式锁测试）。
+
+
+
 ### ✅ 已落地：渠道配置面 · S5 配对码 + 身份写（2026-12-06）
 
 - **为什么**：S2 建了 `channel_link_code`，S3/S4 建了绑定写面，但 owner 建绑定的唯一入口——「不知道 open_id 也能连」

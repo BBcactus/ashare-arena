@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.notification.application.channel_apps import describe_app, resolve
+from app.notification.application.channel_bindings import mask_external_id
 from app.notification.domain.channels import (
     CHANNEL_PROVIDERS,
     FEISHU_CHANNEL,
@@ -28,15 +29,50 @@ from app.notification.domain.channels import (
     ProviderSpec,
     provider_spec,
 )
+from app.notification.domain.delivery_ledger import (
+    DELIVERY_CONSUMER_KINDS,
+    DELIVERY_STATUSES,
+    ChannelDelivery,
+)
 from app.notification.infrastructure.channel_repository import SqlChannelRepository
+from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.pagination import attach_pagination, clamp
+from app.shared.kernel.time import now_utc
 
 __all__ = [
     "ChannelStatus",
     "ListChannelApps",
     "ListChannelBindings",
     "ListChannelIdentities",
+    "ListDeliveries",
+    "RetryDelivery",
 ]
+
+
+def _consumer_kind_filter(consumer_kind: str | None) -> str | None:
+    """投递列表按 `provider`（= `consumer_kind`）过滤；未知值 422 而非返回空页。"""
+    if consumer_kind is None or consumer_kind == "":
+        return None
+    if consumer_kind not in DELIVERY_CONSUMER_KINDS:
+        raise InvalidArgument(
+            f"未知投递消费者: {consumer_kind}",
+            code="channel.unknown_consumer",
+            detail={"consumer_kind": consumer_kind},
+        )
+    return consumer_kind
+
+
+def _status_filter(status: str | None) -> str | None:
+    """状态过滤只接受状态机里出现过的值；拼错就是 422，不静默返回空页。"""
+    if status is None or status == "":
+        return None
+    if status not in DELIVERY_STATUSES:
+        raise InvalidArgument(
+            f"未知投递状态: {status}",
+            code="channel.unknown_delivery_status",
+            detail={"status": status},
+        )
+    return status
 
 
 def _provider_filter(provider: str | None) -> str | None:
@@ -169,6 +205,121 @@ class ListChannelIdentities:
         )
         fact: dict[str, Any] = {"items": [_identity_item(item) for item in items]}
         return attach_pagination(fact, key="items", page=page, page_size=page_size, total=total)
+
+
+def _delivery_item(delivery: ChannelDelivery) -> dict[str, Any]:
+    """投递行对外快照。
+
+    `consumer_id` 是外部会话标识（飞书 `open_id` / `chat_id`），与绑定 / 身份
+    列表同一套掩码（前 4 后 4）；平台内部消费者（`user` / `room` /
+    `notification`）的 id 不是秘密，原样返回。`payload` 不回——它含卡片正文，
+    管理面要的是「投给谁、什么状态、为什么没到」，不是消息内容。
+    """
+    consumer_id = delivery.consumer_id
+    if delivery.consumer_kind == FEISHU_CHANNEL:
+        consumer_id = mask_external_id(consumer_id)
+    return {
+        "id": delivery.id,
+        "event_id": delivery.event_id,
+        "event_type": delivery.event_type,
+        "subject_type": delivery.subject_type,
+        "subject_id": delivery.subject_id,
+        "provider": delivery.consumer_kind,
+        "consumer_kind": delivery.consumer_kind,
+        "consumer_id": consumer_id,
+        "mode": delivery.mode,
+        "status": delivery.status,
+        "gate": delivery.gate,
+        "outcome": delivery.outcome,
+        "attempts": delivery.attempts,
+        "max_attempts": delivery.max_attempts,
+        "next_attempt_at": delivery.next_attempt_at,
+        "external_ref": delivery.external_ref,
+        "last_error": delivery.last_error,
+        "delivered_at": delivery.delivered_at,
+        "claimed_at": delivery.claimed_at,
+        "consumed_at": delivery.consumed_at,
+        "acked_at": delivery.acked_at,
+        "created_at": delivery.created_at,
+        "updated_at": delivery.updated_at,
+        "retryable": delivery.retryable,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class ListDeliveries:
+    """投递账本只读分页列表（设计 §6.1 投递 tab）。
+
+    过滤 `provider`（= `consumer_kind`）/ `status` / `event_id`，按创建时间倒序。
+    这是**按行**的账本视图；按事件聚合的视图在事件中心
+    （`GET /admin/events/{event_id}/delivery`），两者不重复。
+    """
+
+    session: AsyncSession
+    provider: str | None = None
+    status: str | None = None
+    event_id: int | None = None
+    page: int = 1
+    page_size: int = 50
+
+    async def execute(self) -> dict[str, Any]:
+        page, page_size = clamp(self.page, self.page_size)
+        channel = _consumer_kind_filter(self.provider)
+        delivery_status = _status_filter(self.status)
+        repo = SqlChannelRepository(self.session)
+        items = await repo.list_deliveries(
+            channel=channel,
+            status=delivery_status,
+            event_id=self.event_id,
+            limit=page_size,
+            offset=(page - 1) * page_size,
+        )
+        total = await repo.count_deliveries(
+            channel=channel, status=delivery_status, event_id=self.event_id
+        )
+        fact: dict[str, Any] = {"items": [_delivery_item(item) for item in items]}
+        return attach_pagination(fact, key="items", page=page, page_size=page_size, total=total)
+
+
+@dataclass(frozen=True, slots=True)
+class RetryDelivery:
+    """把失败 / 跳过的投递行放回待投队列，由下一轮 dispatcher 重发。
+
+    只重置账本行状态，**不直接发送**：安全校验（绑定是否仍启用、凭据是否齐）
+    与发送协议都还走 dispatcher 既有链路，所以重投不会绕过出站闸门。
+    已成功（`acked` / `consumed` / `claimed` / `delivered`）的行重投 409，
+    避免把已经送达的消息重复推送。
+    """
+
+    session: AsyncSession
+
+    async def execute(self, delivery_id: int) -> tuple[ChannelDelivery, ChannelDelivery]:
+        """返回 (重投前, 重投后)，审计要记下「从哪个状态放回来的」。"""
+        repo = SqlChannelRepository(self.session)
+        delivery = await repo.get_delivery(delivery_id)
+        if delivery is None:
+            raise NotFound(
+                "投递记录不存在",
+                code="delivery_not_found",
+                detail={"delivery_id": delivery_id},
+            )
+        if not delivery.retryable:
+            raise Conflict(
+                "该投递已成功或仍在进行中，不能重投",
+                code="delivery_not_retryable",
+                detail={"delivery_id": delivery_id, "status": delivery.status},
+            )
+        reset = await repo.reset_delivery_for_retry(delivery_id, now=now_utc())
+        if not reset:
+            # 查与改之间被 dispatcher 认领走了：按「不可重投」处理，不吞并发。
+            raise Conflict(
+                "投递状态已变化，不能重投",
+                code="delivery_not_retryable",
+                detail={"delivery_id": delivery_id},
+            )
+        after = await repo.get_delivery(delivery_id)
+        assert after is not None
+        return delivery, after
 
 
 @dataclass(frozen=True, slots=True)
