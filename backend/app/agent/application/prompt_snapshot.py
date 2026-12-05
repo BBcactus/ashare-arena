@@ -103,7 +103,7 @@ async def issue_prompt(
     signature = competition_signature(await contest_rows(session, agent_id=agent.id))
     environment_key = await prompt_environment_signature(session, agent_id=agent.id)
     # 签名用**完整描述**：描述变了说明工具契约变了，必须重建会话；而渲染时
-    # `_registered_tools_text(with_descriptions=False)` 只输出工具名（item 368 片 1）。
+    # `_tool_list` 只输出工具名（item 368 片 1）。
     # 两者刻意分开——省的是常驻 token，不是重建判定。
     registry_key = json.dumps(descriptions, ensure_ascii=False, sort_keys=True)
     # room 段在静态层：换房间 / 成员变了要换会话，签名和本地 daemon 用同一个派生函数

@@ -1,7 +1,7 @@
 """后台 agent 级能力覆盖（item 274 片5）。
 
-片4 之后 owner 配置面（`strategy.config`）只能按角色开——想给一个 agent 开，同角色
-其它 agent 会一起开。这里测的是「单个 agent 覆盖」这条新写路径的口径：
+片4 之后 owner 配置面（`strategy.config`）按角色开——想只给一个 agent 开，用它下面这条
+单 agent 覆盖路径（item 436 之后工具已全可见，这条覆盖只剩 `can_trade` 等执行判据）。这里测口径：
 
 1. 整份替换：传数组 = 该 agent 的完整能力集；传 `null` = 删除覆盖、回到跟随角色；
 2. 值相同不写库（幂等，`changed=False`）；

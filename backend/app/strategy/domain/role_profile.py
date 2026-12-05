@@ -201,7 +201,8 @@ def default_capabilities(kind: str) -> list[str]:
 
     **默认不含 `strategy.config`**（owner 配置面：角色/打法/比赛/派活/本金池工具）：
     交易角色默认 `*`，而 `*` 也不覆盖它——owner 要开就在角色 capabilities 里显式写
-    `strategy.config`。见 `docs/role-kinds.md` §二与 `agent/domain/tool_capabilities.py`。
+    `strategy.config`。item 436（工具全放开）后它不再决定工具可见性，只是能力词表里的
+    兼容值；见 `docs/role-kinds.md` §二。
     """
     return [CAP_ALL] if kind == KIND_TRADING else list(READ_CAPABILITIES) + [CAP_STRATEGY_WRITE]
 

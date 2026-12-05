@@ -334,7 +334,9 @@ def static_fingerprint(static_text: str) -> str:
 #: payload 多一个 `room` 键 —— 所有存量会话都要重建一次（room 语境只注入到群聊轮）。
 #: v7（工具全放开 · S1）：tools 段改为全量渲染（不再按角色能力过滤）、能力段补
 #: 「工具全可见，能不能开仓由角色闸门判」—— 文本变了，存量会话要重建一次。
-PROMPT_BUILD_VERSION = 7
+#: v8（工具全放开 · S2）：清掉「order_* 不在工具清单里」「工具清单里没有就直接用」这类
+#: 旧可见性文案，统一成「看得见、但执行被闸门拒」；工具段函数合并成 `_tool_list`。
+PROMPT_BUILD_VERSION = 8
 
 
 def rebuild_fingerprint(
@@ -848,8 +850,8 @@ def _who_non_trader(ctx: WakeContext) -> str:
             + "。"
         )
     lines.append(
-        "**你没有下单权限**：`order_place` / `order_cancel` 不在你的工具清单里，"
-        "平台在用例层也会拒 `role.trading_disabled`——不要尝试绕过，也不要把「建议买入」写成已执行。"
+        "**你没有下单权限**：`order_place` / `order_cancel` 对你照样可见（工具全放开），"
+        "但平台在用例层会拒 `role.trading_disabled`——不要尝试绕过，也不要把「建议买入」写成已执行。"
     )
     lines.append(
         "接入平台后先用 `agent_whoami` 核对 `agent_id` 与名字；和你记录或 owner 说的不一致，"
@@ -2048,7 +2050,7 @@ def _trading_review(ctx: WakeContext) -> str:
         "3. **提炼 1–2 条能照着做的规则**：写成「什么条件下做什么/不做什么」，"
         "带今天的成交或数据作证据；空泛的「要谨慎」不算教训。\n"
         "4. **落教训**：把结论写进你的长期记忆（主题文件 + `MEMORY.md` 索引）；"
-        "如果工具清单里有 `rule_add`（可硬约束的规则），把能机械执行的写成规则，没有就只落记忆。\n"
+        "如果 write 进记忆不够硬，把能机械执行的判据用 `rule_add` 写成规则。\n"
         "5. **收尾**：用 `wake_done` 收尾。复盘有产出用 `outcome=acted`，summary 写"
         "「今日 N 笔、收益 X%、提炼 K 条教训」；看了一遍但今天确实没有值得总结的，"
         "`outcome=noop` 也可以——复盘不强迫你写结论，但不要为了交差编一条。"
@@ -2628,43 +2630,30 @@ _TOOL_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
 _ALL_TOOLS: frozenset[str] = frozenset().union(*(members for _, members in _TOOL_GROUPS))
 
 
-def _tools(ctx: WakeContext) -> str:
-    """工具段（static 通道）。
+def _tool_list(catalog: dict[str, str] | None = None) -> str:
+    """工具段：把已注册工具按展示分组列成清单。
 
     **内容必须与 `ctx.access` 无关**：`access` 随唤醒来源在 full / held 之间翻，任何
     跟着它变的文字都会让 `static_fingerprint` 每轮抖动，续用判定「system 段变更」→
     每两轮丢一次会话、重发全量（item 243 S1a）。与授权相关的话写在 `_situation`
     （dynamic）里。
 
-    全量渲染（工具全放开 · S1）：不按角色能力过滤——非交易角色也看得见 `order_*`，
-    真下单由 trading 用例的 `role.trading_disabled` 拒。
-    """
-    return _registered_tools_text(catalog=ctx.registered_tools, with_descriptions=False)
-
-
-def _registered_tools_text(
-    *,
-    catalog: dict[str, str] | None = None,
-    with_descriptions: bool = False,
-) -> str:
-    """从轻量能力目录生成工具清单，避免 listener 导入服务端 MCP/FastAPI 栈。
-
-    默认只渲染「分类 + 工具名」（item 368 片 1）：全量工具的完整描述合计约 3 万字符，
-    放常驻 system 是 static 段最大的一笔噪声；详细用法在 skill 的
-    `references/tools-index.md`（按场景路由到 `tools-*.md`）。`catalog` 按
-    `name → description` 传入，重建签名要用它区分「描述改过」；
-    `with_descriptions=True` 只留给诊断/比对，不进生产提示词。
+    全量渲染（工具全放开 · S1/S2）：没有可见性过滤——非交易角色也看得见 `order_*`，
+    真下单由 trading 用例的 `role.trading_disabled` 拒。默认只渲染「分类 + 工具名」
+    （item 368 片 1）：全量工具的完整描述合计约 3 万字符，放常驻 system 是 static 段
+    最大的一笔噪声；详细用法在 skill 的 `references/tools-index.md`。`catalog` 按
+    `name → description` 传入，重建签名要用它区分「描述改过」，描述本身不进正文。
     """
     names = sorted(catalog) if catalog is not None else sorted(_ALL_TOOLS)
-    categories: dict[str, list[tuple[str, str]]] = {label: [] for label, _ in _TOOL_GROUPS}
+    categories: dict[str, list[str]] = {label: [] for label, _ in _TOOL_GROUPS}
     categories["其它"] = []
     for name in names:
         for label, members in _TOOL_GROUPS:
             if name in members:
-                categories[label].append((name, (catalog or {}).get(name, "")))
+                categories[label].append(name)
                 break
         else:
-            categories["其它"].append((name, (catalog or {}).get(name, "")))
+            categories["其它"].append(name)
 
     lines = [
         "## 你能用什么工具",
@@ -2673,17 +2662,10 @@ def _registered_tools_text(
         "（非交易角色不能开仓）与账户归属判。工具返回统一",
         "`{fact, gap, evidence, as_of}`；数字以 `fact` 为准，`gap` 表示缺失或限制，不代表 0。",
     ]
-    for label, _ in _TOOL_GROUPS:
-        if categories[label]:
+    for label, names_in_group in categories.items():
+        if names_in_group:
             lines.extend(["", f"### {label}"])
-            for name, description in categories[label]:
-                summary = f" — {description}" if with_descriptions and description else ""
-                lines.append(f"- `{name}`{summary}")
-    if categories["其它"]:
-        lines.extend(["", "### 其它"])
-        for name, description in categories["其它"]:
-            summary = f" — {description}" if with_descriptions and description else ""
-            lines.append(f"- `{name}`{summary}")
+            lines.extend(f"- `{name}`" for name in names_in_group)
     return "\n".join(lines)
 
 
@@ -2759,8 +2741,8 @@ def build_resume_sections(
         delta_lines.append("- **当次授权：full**（按 mandate 全权，仍受风控前置检查）")
     if not is_trader(ctx):
         delta_lines.append(
-            f"- **角色：{_kind_label(ctx.role_kind)}（不交易）**——`order_*` 不在工具清单里，"
-            "下单会被拒 `role.trading_disabled`；这轮只读数据、写结论。"
+            f"- **角色：{_kind_label(ctx.role_kind)}（不交易）**——`order_*` 工具可见，"
+            "但下单会被拒 `role.trading_disabled`；这轮只读数据、写结论。"
         )
     sections = [
         PromptSection(
@@ -2996,7 +2978,9 @@ def build_prompt_sections(
         )
     if "tools" in wanted:
         source = "mcp.registry" if ctx.registered_tools is not None else "static.prompt"
-        sections.append(PromptSection("tools", "## 你能用什么工具", source, _tools(ctx)))
+        sections.append(
+            PromptSection("tools", "## 你能用什么工具", source, _tool_list(ctx.registered_tools))
+        )
     if "subscriptions" in wanted:
         sections.append(
             PromptSection(

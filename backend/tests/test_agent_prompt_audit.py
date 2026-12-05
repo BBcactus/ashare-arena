@@ -86,6 +86,8 @@ def _ctx(**overrides) -> WakeContext:
 #: 多这 1 行；`resume` 与非交易角色同样没变。
 #: 片 B（自主进化 Phase 2）再重生成一次：新增 `rule_add` / `rule_list` / `rule_remove`，
 #: 默认交易角色工具清单多这 3 行；`resume` 不变。
+#: 工具全放开 S1/S2 再重生成一次：工具段改为全量（不再按角色能力裁）、非交易角色也能看到
+#: `order_*`，`resume` 里「不在工具清单里」的说法改成「看得见、执行被闸门拒」。
 CASES = {
     "trading_held_full_context": (
         _ctx(),

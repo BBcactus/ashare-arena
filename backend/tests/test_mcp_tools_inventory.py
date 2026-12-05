@@ -167,10 +167,9 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> _Recorder:
 async def _tool_names() -> list[str]:
     """**注册**的工具名（不过角色闸门）。
 
-    这里测的是注册完整性（工具数、文档/技能包覆盖），不是可见性——`tools/list` 的输出
-    依赖 `/api/v1/agent/me`，本机起了后端时会真的读到角色能力（item 274 片4 之后普通
-    角色看不到 owner 配置面工具），计数会随环境变。可见性由 `tests/test_role_gate.py`
-    覆盖。
+    这里测的是注册完整性（工具数、文档/技能包覆盖），不是可见性——item 436（工具全放开）
+    起 `tools/list` 就是这份全集，不再依赖 `/api/v1/agent/me`（`tests/test_role_gate.py`
+    覆盖「直通、不读角色」这半）。
     """
     return [tool.name for tool in mcp_server.server._tool_manager.list_tools()]
 

@@ -310,7 +310,8 @@ def test_rebuild_fingerprint_includes_competition_signature() -> None:
     me = _me()
     assert rebuild_fingerprint(me, "sig-a") != rebuild_fingerprint(me, "sig-b")
     # v7（工具全放开 · S1）：tools 段改为全量渲染，存量会话要重建一次
-    assert PROMPT_BUILD_VERSION == 7
+    # v8（工具全放开 · S2）：清掉「不在工具清单里」的旧可见性文案，同样要重建
+    assert PROMPT_BUILD_VERSION == 8
 
 
 def test_rebuild_fingerprint_tracks_role_and_playbook_prompt_content() -> None:

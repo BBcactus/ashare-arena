@@ -11,6 +11,32 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：工具全放开 · S2 合并工具段函数 + 旧可见性文案收口（2026-12-06）
+
+- **为什么**：S1 把「按能力隐藏工具」整层删了，但 prompt / 技能包 / 文档里还留着「`order_*` 不在你的工具清单里」
+  「要 owner 开 `strategy.config` 才在清单里」「创建/修改/删除/分享角色需要显式开通」这类旧可见性说法。
+  工具已经全可见，agent 读到这些话会去要一个不存在的开关，或者干脆以为某类操作自己做不了。本片只清口径，不改行为。
+- **改了什么**：
+  - **合并工具段函数**（`backend/app/agent/listener/prompt.py`）：`_tools(ctx)` 与 `_registered_tools_text(...)` 合成
+    一个 `_tool_list(catalog=None)`——S1 之后 `capabilities` 参数已无人传、`with_descriptions` 全仓无调用方
+    （详细描述只进会话重建签名，不进正文），留着只会让下一个人以为还有第二条渲染路径。分组仍走 `_TOOL_GROUPS`，
+    未知工具落「其它」，行为与合并前逐字节一致。
+  - **旧可见性文案**：非交易角色的「`order_place` / `order_cancel` 不在你的工具清单里」改成「对你照样可见（工具全放开），
+    但用例层会拒 `role.trading_disabled`」；resume 的「`order_*` 不在工具清单里」改成「`order_*` 工具可见，但下单会被拒」；
+    复盘节律第 4 条去掉「如果工具清单里有 `rule_add`」，改成直接用；技能包 `references/playbooks.md` 里
+    「角色/打法类是 owner 配置面，默认不在工具清单里」「`playbook_create` 要 owner 开 `strategy.config` 才在清单里」改成
+    「全部可见、开箱即用；能不能落地由角色闸门、mandate 与账户归属判」。
+  - **文档**：`docs/glossary.md`（能力定义 / role kind 两行）、`docs/role-kinds.md`（`has_explicit_capability` 已无闸门读它、
+    `role_update` 直接可调、默认可见面 82→85）、`docs/agent-onboarding.md`（角色/打法「谁能设」一段）、
+    `docs/mcp-tools.md`（§七点五 82→85）同步。
+  - **`PROMPT_BUILD_VERSION` 7→8** 并重生成 `backend/tests/prompt_golden.json`（文本变了，存量会话要重建一次）。
+- **验证**（2026-12-06，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：
+  `pytest -k "prompt or role_gate or mcp_tools or admin_agent or strategy or skill_package or rule" -q`
+  → **819 passed, 24 skipped, 2 failed**（两条均为 `tests/test_contest_account_rules.py` 的 `password authentication failed for user "postgres"`，本机无库）；
+  `ruff check` 改动 7 文件 → **All checks passed**；`python scripts/check_docs.py` → 0 error 0 warning。
+- **剩余风险**：golden 重生成会让所有存量 agent 会话重建一次（预期行为，版本号已 +1）；
+  `docs/changelog.md` 历史条目里「默认不可见」等描述按 append-only 原则不回改，读历史时要按当时的 item 语境理解。
+
 ### ✅ 已落地：工具全放开 · S1 后端可见性收口（2026-12-06）
 
 - **为什么**：`tool_capabilities.py` 把 82 个 MCP 工具按角色能力分了三栏（可见 / owner 配置面 / 隐藏），
