@@ -2,7 +2,7 @@
 title: 事件类型目录
 aliases: [Event Catalog, 事件目录]
 status: stable
-updated: 2026-12-04
+updated: 2026-12-06
 tags: [doc/spec, domain/shared, domain/events]
 code_anchor: [backend/app/shared/events/domain/catalog.py]
 ---
@@ -12,6 +12,8 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 > 当前工作树在 `EVENT_SEVERITY` 登记了 **62 类**事件。各表列出默认级别、内置生产路径、可用于过滤的主要 payload 字段和事实去重键。订阅匹配、预算、认领和消费时序见[事件订阅与消费全流程](event-subscription-flow.md)。
 
 此前审计按当时的 58 类统计，随后迁移清除了 9 个旧类型的显式订阅；历史审计与现行注册表应按对应版本查阅。[目录清理迁移](../backend/alembic/versions/20261246_catclean01_event_catalog_cleanup.py)
+
+> **渠道配置不走事件**：渠道应用凭据 / 绑定 / 身份（`channel_app` / `channel_binding` / `channel_identity`）的增删改一律走 REST（管理员 `/api/v1/admin/channels/*`、owner `/api/v1/me/channels/*`）+ 审计（`channel.*` 动作），**本目录不新增渠道配置类事件类型**。外部消息的入站 / 出站仍走既有 `feishu` 投递账本（见下「出站投递账本」），设计见 [channel-config-surface.md](design/channel-config-surface.md) §4.6。
 
 ## 如何读这份目录
 

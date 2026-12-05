@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：渠道配置面 · S0 契约与术语文档（2026-12-06）
+
+- **为什么**：渠道连接配置面设计（[channel-config-surface.md](design/channel-config-surface.md)）已定稿，owner 拍板凭据走「env 优先 + 加密入库」（`secret_box` 加密、只写不回读）。后续实现片（S1 只读状态面 / S2 凭据写入 / S3 绑定写接口…）需要一份统一的契约与术语口径，否则各片会各自发明字段名、端点与词义。本片**只定契约**，不写实现。
+- **改了什么**（7 份契约文档 + 1 处门禁登记，无业务代码）：
+  - **`docs/glossary.md`**：新增「十、渠道域（notification）」，登记 6 个术语——渠道 / 渠道应用（channel app）/ 渠道绑定（channel binding）/ 渠道身份（channel identity）/ 镜像策略（reply_mode）/ 配对码（link code），并明确镜像策略与「房间回复模式」同名不同义、渠道配置走 REST + 审计不走事件。
+  - **`docs/data-model.md`** §2 事件中枢：新增 `channel_app`（provider PK、`*_enc` 密文列、`enabled`、`callback_override`、`updated_by`，三态 unconfigured/configured/enabled）与 `channel_link_code`（12 位去 `0O1I` 大写码 PK、`expires_at` 默认 +10 分钟、`consumed_at`、`binding_id`，两条索引）；`channel_binding` 增量 `created_by` / `source` 与入站部分唯一索引 `ux_channel_binding_active_inbound`、索引 `ix_channel_binding_channel_target`；`channel_identity` 增量 `source`。
+  - **`docs/admin-console.md`**：§1.3 权限点补「渠道」行（复用 `notification:notification:read/write`，不新增权限点）；§二 路由树加 `/admin/channels`；新增 §3.4a 模块设计（应用状态 / 写入凭据 / import-env / 测试 / 绑定 / 身份 / 投递账本 / 房间投影 + 掩码·软解绑·审计口径）；§四 新增「渠道」契约表（`/api/v1/admin/channels/*` 15 个端点 + 回显字段 + 请求体）。
+  - **`docs/api-reference.md`**：新增「用户通道（渠道配置，/me/channels）」段，6 个 owner 端点（总览 / 生成·撤销配对码 / 改绑定 / 软解绑 / 解除身份），明确 owner **只能走配对码建绑定**、不开放按 `external_id` 直建。
+  - **`docs/event-catalog.md`**：补「渠道配置不走事件（走 REST + 审计）」一句，**不新增事件类型**。
+  - **`docs/config-and-decoupling.md`**：新增「密钥例外」小节——渠道凭据（飞书 app_secret/verification_token/encrypt_key、企微 secret/encoding_aes_key）允许「env 优先 + 加密入库」，写清原因（owner 前端闭环配置）与边界（只有 `channel_app.*_enc` 破例，DB 连接串 / `CHANNEL_SECRET_KEY` 主密钥等仍只进 env；env 优先 409；只写不回读）。
+  - **`scripts/check_docs.py`**：`PLANNED_TABLES` 登记 `channel_app` / `channel_link_code`（两张表仍是规划表，尚未建表）。
+  - **`docs/changelog.md`**：本段。
+- **验证**：`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`(cd backend && python -m scripts.check_changelog_monotonic)` → 通过。
+- **未做 / 剩余风险**：本片只定契约，**实现全部后置**（S1–S6）；设计文档里的迁移号 `20261274_channel_config_surface.py` 与已落地的 `20261274_trade_rule` 同号，实现片必须先改号再接单头；`/admin/channels` 页面与 `/me/channels` 前端均未建。
+
 ### ✅ 已落地：记忆图谱多 tab 前端（2026-12-06）
 
 - **为什么**：item 435 把记忆文件结构化做进了后端与模板（frontmatter 五字段 + 正文 `[[link]]` 互引 + `MEMORY.md` 索引 + 增量整理），但前端记忆页还是老的列表式，owner 反馈「记忆页没有改变」——结构化成果在页面上看不见。

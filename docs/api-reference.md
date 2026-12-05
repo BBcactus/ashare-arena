@@ -132,6 +132,22 @@ code_anchor: [backend/app]
 | POST | `/my/notifications/{id}/read` | 单条已读，返回 `{id, read_at}`。**幂等**：已读再点返回原 `read_at`，不报错 |
 | POST | `/my/notifications/read-all` | 全部已读，返回 `{updated}`；只影响自己的行 |
 
+### 用户通道（渠道配置，/me/channels）
+
+> Owner 自助配置外部 IM（飞书 / 企微）接入：设计见 [`design/channel-config-surface.md`](design/channel-config-surface.md) §4.3，表结构见 [data-model](data-model.md) §2。全部 JWT + **归属校验**（只动自己名下的绑定 / 身份，别人的一律 404），**不新增权限点**。
+> Owner **唯一建绑定入口是配对码**——不开放按 `external_id` 直接建绑定（那是管理员代配面的能力，见 [admin-console](admin-console.md) §四 渠道）。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/me/channels` | 我的渠道总览：`bindings[]`（我名下的绑定：`id/provider/external_type/external_id/external_name/target_kind/target_id/direction/reply_mode/notify/enabled`）+ 可用 `providers[]`（`{provider,label,configured,enabled}`）+ 我的身份状态 `identities[]`（`provider/external_user_id/display_name/trusted`） |
+| POST | `/me/channels/link-codes` | 生成配对码：body `{provider, target_kind, target_id, external_type}`（`target_kind` ∈ `agent/room`，`target_id` 必须是自己的 agent / 房间）→ `{code, expires_at, deep_link}`。**10 分钟有效**、12 位去 `0O1I` 大写串；**明文只在创建时返回这一次**，不进列表、不落日志 |
+| DELETE | `/me/channels/link-codes/{code}` | 撤销**未使用**的配对码（已用或不存在 → 404 `channel.link_code_not_found`） |
+| PATCH | `/me/channels/bindings/{id}` | 改镜像策略 / notify / 启用：body `{reply_mode?, notify?, enabled?}`（`reply_mode` ∈ `mirror/mention_only/off`）；不是自己的 404 `channel.binding_not_found` |
+| DELETE | `/me/channels/bindings/{id}` | **软解绑**：`enabled=false`，不物删（历史与审计保留）；不是自己的 404 `channel.binding_not_found` |
+| POST | `/me/channels/identity/unlink` | 解除**自己**的外部身份映射（body `{provider}`）；没有映射 → 404 `channel.identity_not_found`。解绑后入站按 `identity_unknown` 拒绝，需重新配对 |
+
+> 镜像策略（`reply_mode`）三档 `mirror` / `mention_only` / `off`，**与房间的「房间回复模式」不是一回事**（见 [glossary](glossary.md) §十）。
+
 ### 管理端通知（/admin/notifications）
 
 > 全站视角（`notification.md` §5.1）：管理后台检索、统计、通道状态与链路自检。

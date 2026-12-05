@@ -2,7 +2,7 @@
 title: 术语表
 aliases: [Glossary, 术语]
 status: stable
-updated: 2026-12-02
+updated: 2026-12-06
 tags: [doc/reference, domain/shared]
 code_anchor: []
 ---
@@ -198,3 +198,16 @@ code_anchor: []
 | **有效价格区间** | 涨跌停 ∩ 价格笼子的可申报区间，由 `effective_band()` 唯一计算 | 笼子（笼子只是其中一部分） |
 | **自成交** | 同一 principal 下不同账户在时间窗口内反向下单/成交；本平台不是撮合内对敲 | 洗售、wash trade（合规语境可用） |
 | **拒因（rejection）** | 前置拒单的结构化回执：`code/scope/message/price_band/counters/facts/resume/reject_id` | 拒单原因、错误信息（口语可用） |
+
+## 十、渠道域（notification）
+
+> 外部 IM（飞书 / 企微）接入的术语。设计见 [`design/channel-config-surface.md`](design/channel-config-surface.md)。**渠道配置走 REST + 审计，不走事件中枢。**
+
+| 术语 | 定义 | 禁止别名 |
+|---|---|---|
+| **渠道（channel）** | 外部 IM 平台的接入标识（`feishu` / `wecom`），即 `channel_binding.channel` / `channel_identity.channel` 列的取值（与 provider 同值）；一个渠道可有多个绑定、多个身份 | 通道、IM 平台（指代 `channel` 列时统一说「渠道」） |
+| **渠道应用（channel app）** | 平台在某 IM 上的**应用级**凭据与开关，一行一个 provider（`channel_app` 表：`app_id` / 加解密密钥 / 回调覆盖 / `enabled`）。入站验签与出站换 token 都读它；凭据「env 优先 + 加密入库」，写接口在 env 存在时 409 `channel.app_managed_by_env` | 渠道配置、应用配置 |
+| **渠道绑定（channel binding）** | 外部 IM 会话（群 / 单聊）↔ 平台目标（agent / 房间 / 用户）的路由（`channel_binding` 表）：决定消息投给谁、按镜像策略回不回、要不要 notify。一对外部会话对一个目标只能有一条启用中的入站绑定（`ux_channel_binding_active_inbound`） | 会话绑定、通道绑定 |
+| **渠道身份（channel identity）** | 外部 IM 用户 ↔ 平台用户的映射（`channel_identity` 表，飞书 `open_id` 等）：入站靠它把「是谁发的」映射成平台用户，查不到即拒（`identity_unknown`）；`trusted` 控制是否允许该用户驱动 agent 执行 | 外部身份、IM 用户 |
+| **镜像策略（reply_mode）** | `channel_binding.reply_mode` 三档：`mirror`（镜像，agent 回复原样投回外部会话）/ `mention_only`（仅被 @ 时回）/ `off`（不回）。**与房间的「房间回复模式」（`mention` / `digest`）同名不同义**，API 与 UI 一律叫「镜像策略」 | 回复模式、回复策略 |
+| **配对码（link code）** | owner 在自己账号下生成、10 分钟有效的短期口令（`channel_link_code` 表，12 位去 `0O1I` 的大写串），在外部 IM 里发给 bot 完成「外部会话 ↔ 平台目标」绑定再次确认；是 bearer secret，**只在创建时回显一次**、不落日志、不进列表 | 绑定码、验证码、link code |
