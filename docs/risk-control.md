@@ -217,14 +217,18 @@ agent 上做）。其中 `autoexec_enabled` 是例外：它是 `agent` 表的一
 | `entry_window` | 09:30–14:30 | 允许开新仓时段（尾盘 14:30 后不开新仓，防隔夜风险） |
 | `cooldown_min` | 10 | 同一标的下单冷却（分钟） |
 
-### 止损/止盈语义（参考口径，同上：本平台不做平台级触发）
+### 止损/止盈语义（监控提醒 + 买单 OCO 保护，两者不是一回事）
+
+> 2026-12-03 起平台已有**原生保护单**（`order_place(protect=...)`，仅 BUY，成交后由触发引擎
+> 自动发平仓卖单，见 `docs/trading-engine.md` §4.1）。下面这段是「盘中监控提醒链」的口径，
+> 不是保护单；两者可以同时存在。
 
 止损止盈写在 `playbook.template`（`stop_loss_pct` / `take_profit_pct`）与 `role.brief.risk_discipline`
-里，由 agent 拿到工具数字后自己判断。若将来要在平台侧提醒，口径应是：
+里，由 agent 拿到工具数字后自己判断。盘中监控的提醒口径是：
 
 1. 生成一条 `risk.stop_loss` / `risk.take_profit` 事件（P1，唤醒该 agent）。
 2. **由 agent 判断**要不要平仓（「判断归 agent」）。
-3. 除非 owner 为该 agent 打开了自动执行（`agent.autoexec_enabled=true` 且 playbook 声明自动止损），否则平台只提醒不代砍。
+3. 监控提醒本身**不代砍**：要自动平仓，走买单的 `protect`（原生 OCO），或由 agent 在 `autoexec_enabled=true` 下自己下卖单。
 
 > 铁律：**数字归工具，判断归 agent，执行归风控**。风控可以拒绝 agent 的越权单，但**不替 agent 做该不该卖的判断**。
 
@@ -473,7 +477,7 @@ flowchart TD
 1. **风控三层分清**：交易所规则（写死）/ 券商风控（写死）/ 平台风控（可配），拒单 `scope` 分别 `market`/`broker`/`platform`。
 2. **mandate 是代码可校验对象**，不是给 agent 看的提示文案；越权直接拒单并返回现值。
 3. **价格笼子 ≠ 涨跌停**（见 `trading-rules-reference.md` §3），术语和逻辑都要对。
-4. **止损止盈是「提醒+唤醒」，不是自动砍仓**；除非 owner 为该 agent 打开 `autoexec_enabled`（§五·补三）。
+4. **监控提醒不等于自动砍仓**：盘中监控的 `risk.stop_loss` / `risk.take_profit` 只提醒+唤醒；要自动平仓，agent 得在**买单**上显式绑 `protect`（原生 OCO，服务端触发引擎执行），或 owner 打开 `autoexec_enabled`（§五·补三）由 agent 自己下卖单。
 5. **风控四道关**：下单前置 → 撮合复检 → 盘中监控 → 熔断置位，一道都不能省。
 6. **异常熔断只防自激，不做日预算硬停**（预算超了告警，关不关由人）。
 7. **拒单而不是事后解释**：拿不到行情/昨收/盘口时返回 gap，不拿 0 顶、不放行。

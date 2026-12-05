@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：非交易日显式进 prompt + agent 侧同步欠账盘点（2026-12-06）
+
+- **为什么**：前端补完资讯跳转后，owner 追加要求排查「后端能力在 agent 侧（prompt / skill / mcp）没体现」的欠账，点名「节假日/交易日有没有进 prompt」。排查发现两处真实脱节：非交易日 prompt 只有「（休市）」两个字，要 agent 自己推断不能下单；12-03 已上线的原生保护单（OCO）在 prompt / install_docs / SKILL 里仍写着「平台没有条件单」，会把 agent 教成不敢用。
+- **改了什么**：
+  - **交易日状态显式化**（`backend/app/agent/listener/prompt.py`）：`WakeContext` 新增 `is_trading_day`，`wake_context(...)` 透传；`_now_text` 在 `is_trading_day is False` 时渲染「（休市·非交易日，不能下单）」，交易日与老调用方（`None`）文案不变。`backend/app/agent/listener/daemon.py` 与 `backend/app/agent/application/prompt_snapshot.py` 都从 `market_session(now)` 传 `session.label` + `session.is_trading_day`，本地唤醒与服务端快照两条路径一致。
+  - **条件单文案纠正**（`prompt.py`、`backend/app/identity/api/install_docs.py`、`backend/app/identity/api/SKILL.md`）：「没有条件单」改为「买单可 `order_place(protect=...)` 绑服务端止损/止盈 OCO，成交后触发引擎自动发平仓卖单，一腿触发另一腿撤，`order_query(kind="triggers")` 看状态；SELL 不能挂」，并把 7%/10% 监控提醒链单独说明为「另一件事，不等于自动平仓」。
+  - **文档口径**：`docs/risk-control.md` 的止损语义标题、提醒口径第 3 条与铁律第 4 条按「监控提醒 vs 原生 OCO」拆开；根 `CLAUDE.md` 风控速查行同步。新增 `docs/plan/agent-side-sync-debt-2026-12-06.md`（11 项清单：能力 | 落点 file:line | agent 侧现状 | 是否要补 | 优先级）。
+  - **测试**：`backend/tests/test_prompt_session_label.py` 新增休市 / 节日休市 / 交易日三例；`backend/tests/prompt_golden.json` 的 6 个 case 按新句更新文本与 `full_sha256`（`resume` 不受影响）；listener `__version__` 1.2.9 → 1.2.10。
+- **验证**（2026-12-06，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：`pytest tests/test_prompt_session_label.py tests/test_agent_prompt_audit.py tests/test_listener.py -q` → **103 passed**；`pytest tests/test_server_prompt_snapshot.py tests/test_wake_replay_loop.py -q` → **7 passed, 4 skipped**；`ruff check` 改动 5 文件 → `All checks passed!`；`mypy` 改动文件 → 本改动 0 新增错误（`prompt_snapshot.py` 的 92/148/151/177/180/181/227 与 `install_docs.py:541` 是改动前既有基线）；`python scripts/check_listener_version_bump.py` → `[OK]`（1.2.9 → 1.2.10）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`python -m scripts.check_changelog_monotonic` → `[OK]`。
+- **未做 / 剩余风险**：旧 listener（< 1.2.10）的本地唤醒仍只有「休市」；平台事件唤醒走 `prompt_snapshot`，不受影响。SKILL 场景速查补 `speed_get` / `sector_speed_get`、订阅 `where` 支持事件清单列进欠账表（P2），本片未做。
+
 ### ✅ 已落地：资讯原文跳转 + 前端同步欠账盘点（2026-12-06）
 
 - **为什么**：资讯 url 从 2026-12-05 起已随读模型出到 `GET /news`，但资讯页只渲染标题文本，owner 点不到原文；同类「后端已出、前端没接」的字段/事件也缺一份可交付清单，导致每次都要重新翻后端才知道哪里没同步。

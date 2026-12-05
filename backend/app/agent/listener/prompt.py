@@ -624,10 +624,20 @@ class WakeContext:
     #: 盘后 / 休市 / xx休市。调用方用纯函数 `market_session()` 本地算好传入（不走 HTTP
     #: 端点）；空 = 没算/算不出来，只保留时间文本。
     session_label: str = ""
+    #: 今天是否交易日（`market_session().is_trading_day`）：False 时「现在」行显式写
+    #: 「非交易日，不能下单」，agent 不用把「休市」再翻译成能不能交易。None = 老调用方
+    #: 没传，按原来的「只带时段」渲染（升级 listener 前后都能跑）。
+    is_trading_day: bool | None = None
 
 
 def wake_context(
-    item: dict, me: dict, env: dict, *, now_text: str, session_label: str = ""
+    item: dict,
+    me: dict,
+    env: dict,
+    *,
+    now_text: str,
+    session_label: str = "",
+    is_trading_day: bool | None = None,
 ) -> WakeContext:
     owner = env.get("owner") or {}
     return WakeContext(
@@ -681,6 +691,7 @@ def wake_context(
         watch_count=env.get("watch_count"),
         wake_budget=me.get("budget") or {},
         session_label=session_label,
+        is_trading_day=is_trading_day,
     )
 
 
@@ -870,12 +881,13 @@ def _capabilities(ctx: WakeContext) -> str:
         "- 记：笔记、桌面状态、计划、议程、产出文件。",
         "- 排：给自己排下一次唤醒，给 owner 留消息。",
         (
-            "- 主动：把「等」和「记」交给机制，不要空转。平台没有条件单，也不会替你自动下单"
-            "或砍仓：等明确的行情条件（价位、涨跌幅、涨跌停、板块广度）就设盯盘条件，触发只是"
-            "唤醒你，判断变了就撤掉；止损和失效是你写的判断线，条件到了由你决定执行。等一个"
-            "时点就在议程里写清到时要回答什么，只想到点叫醒就排下一次唤醒；动手前把设想写进"
-            "计划（触发 / 仓位 / 止损 / 失效）。owner 开了「自动执行」时，平台事件唤醒可在连续"
-            "竞价按额度自主下单（总开关在 owner 手上）；被拒就提醒 owner，不要重试。"
+            "- 主动：把「等」和「记」交给机制，不要空转。行情条件（价位、涨跌幅、涨跌停、"
+            "板块广度）先设盯盘，触发只是唤醒你，判断变了就撤掉；买单可以在 `order_place` 里"
+            "带 `protect` 绑服务端止损/止盈 OCO（成交后由触发引擎自动发平仓卖单，不靠唤醒；"
+            "`order_query(kind=\"triggers\")` 看状态）。其余止损和失效仍是你写的判断线，条件到了"
+            "由你决定执行。等一个时点就在议程里写清到时要回答什么，只想到点叫醒就排下一次唤醒；"
+            "动手前把设想写进计划（触发 / 仓位 / 止损 / 失效）。owner 开了「自动执行」时，平台"
+            "事件唤醒可在连续竞价按额度自主下单（总开关在 owner 手上）；被拒就提醒 owner，不要重试。"
         ),
     ]
     if is_trader(ctx):
@@ -2236,10 +2248,17 @@ def _now_text(ctx: WakeContext, *, fallback: str) -> str:
     语境（盘前 / 集合竞价 / 早盘 / 午休 / 午盘 / 收盘集合竞价 / 盘后 / 休市 / xx休市）
     由调用方用纯函数 `market_session()` 本地算好传入（不打 `/market/session` 端点、不依赖
     网络）；没有语境时只保留时间文本，一个字都不多。
+
+    非交易日额外写明「非交易日，不能下单」：只给「休市」两个字时，agent 还得自己把
+    休市翻译成能不能交易；节假日名（「国庆休市」）本身也不含「今天不能交易」这层结论。
     """
     text = ctx.now_text or fallback
     session_label = ctx.session_label.strip()
-    return f"{text}（{session_label}）" if session_label else text
+    if not session_label:
+        return text
+    if ctx.is_trading_day is False:
+        return f"{text}（{session_label}·非交易日，不能下单）"
+    return f"{text}（{session_label}）"
 
 
 def _session_memory(ctx: WakeContext, memory_index: str) -> PromptSection:

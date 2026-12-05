@@ -87,12 +87,14 @@ async def issue_prompt(
         await environment_snapshot(session, agent_id=agent.id, owner_user_id=agent.owner_user_id)
     )
     now = now_cn()
+    market = market_session(now)
     ctx = wake_context(
         run.prompt_claim,
         me,
         env,
         now_text=now.strftime("%Y-%m-%d %H:%M:%S"),
-        session_label=market_session(now).label,
+        session_label=market.label,
+        is_trading_day=market.is_trading_day,
     )
     catalog = split_tools(
         [tool_item(tool) for tool in registered_tools()], me["capabilities"], me["trading_enabled"]
