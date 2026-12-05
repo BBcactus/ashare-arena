@@ -313,9 +313,11 @@ class Settings(BaseSettings):
     admin_bootstrap_username: str = ""
     admin_bootstrap_password: str = ""
 
-    # 飞书接入（docs/design/event-driven-channels-feishu.md）S2 只用于**入站**验签：
-    # 全部留空 = 未接入（`/channels/feishu/events` 回 503，不是回 401 假装验签过）。
-    # 凭证只从环境读，不进数据库、不进日志（设计 §3.2 第 1 条）。
+    # 渠道应用凭据（B 口径，docs/design/channel-config-surface.md §5.2）：
+    # 主路径是 admin 页面写入 `channel_app`（Fernet 密文）；下面几项只在库里
+    # 没有该 provider 的行时兜底（本地开发 / 未迁移的旧部署）。
+    # `CHANNEL_SECRET_KEY` 是加密主密钥，只进 env、缺失时拒绝写入，不降级明文。
+    channel_secret_key: str = ""
     feishu_app_id: str = ""
     feishu_app_secret: str = ""
     feishu_verification_token: str = ""
@@ -324,6 +326,8 @@ class Settings(BaseSettings):
     feishu_signature_tolerance_seconds: int = 300
     # 出站 OpenAPI 基址（测试可指向 mock；私有化部署换域名）
     feishu_api_base: str = "https://open.feishu.cn"
+    # 企微 gettoken / 发送 API 基址（S2 只用于凭据校验）
+    wecom_api_base: str = "https://qyapi.weixin.qq.com"
     # 出站投递 dispatcher 的轮询间隔（秒）与单轮认领上限（设计 §4.5）
     delivery_dispatch_interval_seconds: float = 3.0
     delivery_dispatch_batch_size: int = 50

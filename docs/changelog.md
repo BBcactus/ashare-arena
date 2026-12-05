@@ -66,6 +66,27 @@ code_anchor: []
   顺带日残留清理语义、`org_stats` 卖出桶累加 `seat.buy` 的既有口径 bug（已登记 roadmap，
   待后续片）——均不在本片。
 
+### ✅ 已落地：工具全放开 · S7 跨 agent 读前端 lib 层（2026-12-06）
+
+- **为什么**：S6 后端把 `scope`（`self`/`owner`）加到了读接口，前端要能透传它；但用户侧唯一调用
+  `/portfolio/*` 的 `/me/accounts/:id` 读方就是账户自己的 `bound_agent_id`，`scope=owner` 与 `self` 返回完全相同
+  （后端 `_owner_binding_for_account` 先查本 agent 绑定，命中即落回普通口径），在那里挂开关就是假开关。
+  真正能有差别的「跨 agent 总览」在账户列表页（扇出 + 归属列 + 接口选型），单独立项，不做进本片。
+- **改了什么**（只改 `frontend/`）：
+  - 新增 `frontend/src/lib/read-scope.ts`：`ReadScope = "self" | "owner"`、`READ_SCOPE_SELF/OWNER/DEFAULT`、
+    `readScopeParams()`——`self` 一律**省略**参数（S6 之前的老后端不认它），`owner` 才显式带；
+    注释写明「`account_id` 是别人的账户（同 owner）时才有差别」。
+  - `frontend/src/lib/trading-queries.ts`：`useAccount` / `usePositions` / `useOrders` / `useTrades` 加 `readScope` 入参
+    并摊进 `queryKey`（换 scope 不复用缓存），参数走 `readScopeParams`；新增 `useAccounts(agentId, readScope)`
+    → `GET /portfolio/accounts?scope=`（agent 通道账户清单，`enabled: agentId !== null`）。
+  - `frontend/src/lib/types.ts`：新增 `PortfolioAccountItem`（`/portfolio/accounts` 一行，金额是字符串 Decimal）。
+  - 测试：新增 `frontend/src/lib/read-scope.test.ts`（默认 self、self 不进参数、owner 显式带）。
+  - `admin-api.ts` 未动：S6 只给 `/portfolio/*` 与 `/risk/breakers` 加了 `scope`，`/admin/*` 读路由没有这个参数。
+- **验证**（`frontend/`，2026-12-06）：`npm run typecheck` 通过；`npm run lint` 存量 12、**新增 0**；
+  `npm test` → **345 passed, 0 failed**；`npm run build` 成功（chunk 体积告警为存量）。
+- **剩余风险 / 未做**：UI 开关（账户列表页跨 agent 总览：接口选型、扇出策略、归属列）未做，等单独立项；
+  比赛账户绑定 `owner_user_id` 为空，`scope=owner` 读不到（S8 回填）。
+
 ### ✅ 已落地：工具全放开 · S6 跨 agent 只读（2026-12-06）
 
 - **为什么**：S1 把所有 MCP 工具对全部 agent 放开后，agent 能「看见」别人的账户 id 却查不到数——读用例只认
@@ -121,6 +142,36 @@ code_anchor: []
   `npm test` → **343 passed, 0 failed**；`npm run build` 构建成功（chunk 体积告警为存量）。
 - **剩余风险 / 未做**：跨 agent 读前端（scope 勾选）是 S7，本片未做；`AdminAgentTool.capability`
   后端仍回空串，纯展示无影响。
+### ✅ 已落地：渠道配置面 · S2 建表 + 凭据写面（2026-12-06）
+
+- **为什么**：B 口径下平台级凭据的主存储必须是 `channel_app`（admin 页闭环配置、加密入库），而不是 `.env`；
+  同时 `main.py` 按「env 是否有 app_id/app_secret」隐式挂载投递任务，凭据不齐时投递行会停在 `delivered`
+  永远不发。本片把凭据写面、resolver DB 分支与挂载条件一次落齐。
+- **改了什么**：
+  - **迁移 `20261275_channel_config_surface`**（down_revision `20261274_trade_rule`）：新建 `channel_app`
+    （凭据 Fernet 密文列 `*_enc`、`enabled`、`callback_override`、`metadata`、`updated_by`）与 `channel_link_code`
+    （配对码，10 分钟过期 + 一次性消费）；`channel_binding` 加 `created_by`/`source` 与
+    `ix_channel_binding_channel_target`、部分唯一 `ux_channel_binding_active_inbound`；`channel_identity` 加 `source`。
+  - **`infrastructure/secret_box.py`**（新）：Fernet 加解密，密文带 `v1:` 前缀；主密钥 `CHANNEL_SECRET_KEY`
+    只进 env（44 位 base64 直用，否则 SHA-256 派生），缺失时抛 `channel.secret_key_missing`，**拒绝写入、不降级明文**。
+  - **`channel_app_repository.py`**（新）+ `application/channel_apps.py`：`resolve()` 改为 **database 优先、env 兜底**
+    （库里有该 provider 的行就完全不读 env）；新增 `UpsertChannelApp`（密钥缺省/空串保留旧密文，`clear_secrets` 才清空）、
+    `ImportEnvCredentials`（env 非空字段一次性加密入库，env 全空 422）、`TestChannelApp`（飞书/企微换 token 探活）。
+    删除 `ChannelAppManagedByEnv`（env 存在不再 409）。
+  - **`api/channel_admin_routes.py`**：新增 `PUT /apps/{provider}`、`POST /apps/{provider}/import-env`、
+    `POST /apps/{provider}/test`，写权限 `notification:*`，响应只有掩码 + `Cache-Control: no-store`；
+    审计 `channel.app.update/import_env/test`，`detail` 只含字段名，不含密钥。
+  - **入站/出站/挂载统一走 resolver**：`channel_routes._adapter()`、`feishu_outbound._client_or_raise()`
+    改 async 解析当前生效凭据（改页面凭据后下一次请求/投递即生效）；`main.py` 的 delivery-dispatch
+    改为「resolver 解析出 configured 才挂」。`ChannelStatus.dispatch.mounted` 同口径。
+  - **契约文档同步 B 口径**：`docs/admin-console.md`（DB 优先、不再 409、`clear_secrets` 数组、绑定写入口移到
+    `/admin/agents/{id}/channels`、权限 `notification:*`）、`docs/api-reference.md`（owner 面改
+    `/me/agents/{id}/channels`）、`docs/config-and-decoupling.md`（密钥例外改「加密入库为主 + env 兜底」）、
+    `docs/glossary.md` 与 `docs/data-model.md` 同步措辞。
+- **验证**：`ruff check` 改动文件全绿；`mypy` 本片改动文件零新增错误（全项目既有 492 条不在本片范围）；
+  `pytest tests/test_channel_app_write.py tests/test_admin_channels.py` 34 passed（加密/解密、缺主密钥拒写、
+  DB 优先、PUT 保留旧密文、import-env、test 换 token、mounted 口径、掩码与审计）；`python scripts/check_docs.py` 0/0；
+  `alembic heads` 单头。
 
 ### ✅ 已落地：渠道配置面 · 方向修订为 B 口径（2026-12-06）
 

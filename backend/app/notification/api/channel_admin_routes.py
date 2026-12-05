@@ -10,10 +10,11 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import settings
 from app.identity.api.admin_deps import require_admin
@@ -24,7 +25,17 @@ from app.notification.application.channel_admin import (
     ListChannelBindings,
     ListChannelIdentities,
 )
+from app.notification.application.channel_apps import (
+    ImportEnvCredentials,
+    ResolvedApp,
+    TestChannelApp,
+    UpsertChannelApp,
+    describe_app,
+    resolve,
+)
 from app.notification.domain.channels import provider_spec
+from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
 from app.shared.kernel.base_url import is_internal_base, public_base
 from app.shared.kernel.envelope import api_ok
@@ -151,3 +162,165 @@ async def channel_status(request: Request, response: Response, admin: _ReadDep):
             config=settings,
         ).execute()
     return api_ok(data)
+
+
+# -- S2 写面：应用凭据 -------------------------------------------------------
+
+#: 写凭据要求段级通配（设计 §11）：operator 的 `notification:notification:write`
+#: 不足以改平台级密钥；超管 `*` 与自建角色 `notification:*` 通过。
+WRITE_PERMISSION = "notification:*"
+
+_WriteDep = Annotated[AdminPrincipal, Depends(require_admin(WRITE_PERMISSION))]
+
+
+class ChannelAppWriteBody(BaseModel):
+    """`PUT /apps/{provider}`：只改传了的字段。
+
+    - 非密文字段：不传 = 保留旧值，传空串 = 清空；
+    - 密文字段：不传 / 空串 = 保留旧值，清空必须写进 `clear_secrets`；
+    - `clear_secrets` 里的字段必须是该 provider 的密钥字段，否则 422。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    app_id: str | None = Field(None, max_length=128)
+    corp_id: str | None = Field(None, max_length=128)
+    agent_id: str | None = Field(None, max_length=64)
+    app_secret: str | None = Field(None, max_length=512)
+    secret: str | None = Field(None, max_length=512)
+    verification_token: str | None = Field(None, max_length=512)
+    encrypt_key: str | None = Field(None, max_length=512)
+    encoding_aes_key: str | None = Field(None, max_length=512)
+    token: str | None = Field(None, max_length=512)
+    enabled: bool | None = None
+    callback_override: str | None = Field(None, max_length=255)
+    clear_secrets: list[str] = Field(default_factory=list)
+
+
+def _write_values(body: ChannelAppWriteBody, provider: str) -> dict[str, str | None]:
+    """只取显式传了的字段；同时校验 `clear_secrets` 是合法的密钥字段名。"""
+    spec = provider_spec(provider)
+    secret_fields = {field.name for field in spec.credential_fields if field.secret}
+    clear = set(body.clear_secrets)
+    unknown = sorted(clear - secret_fields)
+    if unknown:
+        raise InvalidArgument(
+            f"不能清空这些字段（不是 {provider} 的密钥字段）: {', '.join(unknown)}",
+            code="channel.unknown_credential",
+            detail={"provider": provider, "fields": unknown},
+        )
+    fields = body.model_fields_set - {"clear_secrets"}
+    return {name: getattr(body, name) for name in fields}
+
+
+def _describe(request: Request, app: ResolvedApp, response: Response) -> dict[str, Any]:
+    _no_store(response)
+    base, internal = _base(request)
+    spec = provider_spec(app.provider)
+    callback = app.callback_override.strip() or f"{base}{spec.callback_path}"
+    return describe_app(
+        app, callback_url=callback, callback_url_is_internal=internal
+    )
+
+
+@router.put("/apps/{provider}")
+async def put_channel_app(
+    provider: str,
+    body: ChannelAppWriteBody,
+    request: Request,
+    response: Response,
+    admin: _WriteDep,
+):
+    """保存平台级应用凭据（加密入库）；响应只有掩码，密钥不回读。"""
+    checked = _checked_provider(provider)
+    assert checked is not None
+    values = _write_values(body, checked)
+    actor = f"admin:{admin.user.username}"
+    async with session_scope() as session:
+        before = await resolve(session, checked, config=settings)
+        app, changed = await UpsertChannelApp(session, config=settings).execute(
+            checked,
+            actor=actor,
+            values=values,
+            enabled=body.enabled,
+            callback_override=body.callback_override,
+            clear_secrets=tuple(body.clear_secrets),
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="channel.app.update",
+                subject_type="channel_app",
+                subject_id=checked,
+                result="success",
+                detail={
+                    "changed_fields": list(changed),
+                    "before_source": before.source,
+                    "after_source": app.source,
+                    "enabled": app.enabled,
+                },
+            ),
+        )
+    return api_ok(_describe(request, app, response))
+
+
+@router.post("/apps/{provider}/import-env")
+async def import_channel_app_env(
+    provider: str,
+    request: Request,
+    response: Response,
+    admin: _WriteDep,
+):
+    """把当前 env 里有的凭据一次性加密入库（迁移工具，幂等）。"""
+    checked = _checked_provider(provider)
+    assert checked is not None
+    actor = f"admin:{admin.user.username}"
+    async with session_scope() as session:
+        app, imported = await ImportEnvCredentials(
+            session, config=settings
+        ).execute(checked, actor=actor)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="channel.app.import_env",
+                subject_type="channel_app",
+                subject_id=checked,
+                result="success",
+                detail={"fields": list(imported), "source": app.source},
+            ),
+        )
+    return api_ok(_describe(request, app, response))
+
+
+@router.post("/apps/{provider}/test")
+async def test_channel_app(
+    provider: str,
+    response: Response,
+    admin: _WriteDep,
+):
+    """用当前生效凭据换一次 token；不写库，只落一条不含密钥的审计。"""
+    checked = _checked_provider(provider)
+    assert checked is not None
+    async with session_scope() as session:
+        result = await TestChannelApp(session, config=settings).execute(checked)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="channel.app.test",
+                subject_type="channel_app",
+                subject_id=checked,
+                result="success" if result["ok"] else "failed",
+                detail={
+                    "ok": result["ok"],
+                    "error_code": result["error_code"],
+                },
+            ),
+        )
+    _no_store(response)
+    return api_ok(result)

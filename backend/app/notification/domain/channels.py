@@ -22,6 +22,7 @@ from uuid import UUID
 from app.shared.kernel.errors import DomainError, Forbidden, Unauthorized
 
 __all__ = [
+    "APP_SECRET_COLUMNS",
     "CAPABILITY_DIRECT_INBOUND",
     "CAPABILITY_DIRECT_OUTBOUND",
     "CAPABILITY_NOTIFY",
@@ -47,7 +48,8 @@ __all__ = [
     "TEXT_MESSAGE_TYPE",
     "WECOM_CHANNEL",
     "WECOM_PROVIDER_SPEC",
-    "ChannelAppManagedByEnv",
+    "ChannelApp",
+    "ChannelAppSecretMissing",
     "ChannelBinding",
     "ChannelBindingConflict",
     "ChannelIdentity",
@@ -73,7 +75,7 @@ WECOM_CHANNEL = "wecom"
 #: 配置面列出的 provider（顺序即页面卡片顺序）
 CHANNEL_PROVIDERS = (FEISHU_CHANNEL, WECOM_CHANNEL)
 
-#: 凭据来源：环境变量优先，加密入库兜底，未配置
+#: 凭据来源：加密入库为主（database），env 只在库里没有该 provider 时兜底
 CHANNEL_APP_SOURCE_ENV = "env"
 CHANNEL_APP_SOURCE_DATABASE = "database"
 CHANNEL_APP_SOURCE_NONE = "none"
@@ -201,6 +203,39 @@ class ChannelIdentity:
     created_at: datetime | None = None
     #: 平台用户登录名（管理端列表的 join 投影）
     username: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelApp:
+    """`channel_app` 行（设计 §3.1）：凭据**密文** + 启用状态。
+
+    密文只在 `channel_apps` 应用层经 `secret_box` 解密成 `ResolvedApp`；本 dataclass
+    不持有明文字段，避免它在日志/异常里被顺手打出来。
+    """
+
+    provider: str
+    app_id: str = ""
+    agent_id: str = ""
+    secret_enc: str = ""
+    verification_token_enc: str = ""
+    encrypt_key_enc: str = ""
+    encoding_aes_key_enc: str = ""
+    token_enc: str = ""
+    enabled: bool = True
+    callback_override: str = ""
+    updated_by: str = ""
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+#: 凭据字段（请求/响应名）→ `channel_app` 密文列
+APP_SECRET_COLUMNS: dict[str, str] = {
+    "app_secret": "secret_enc",
+    "verification_token": "verification_token_enc",
+    "encrypt_key": "encrypt_key_enc",
+    "encoding_aes_key": "encoding_aes_key_enc",
+    "token": "token_enc",
+}
 
 
 #: 入站消息的去向：投单聊 / 投群聊 / 不处理
@@ -340,14 +375,15 @@ class InboundRejected(Forbidden):
     http_status = 403
 
 
-class ChannelAppManagedByEnv(DomainError):
-    """凭据由 .env 接管时禁止写库（设计 §5.2 方案 C）。
+class ChannelAppSecretMissing(DomainError):
+    """`CHANNEL_SECRET_KEY` 未配置：渠道凭据不能加密/解密。
 
-    S1 只定义，S2 的 `PUT /apps/{provider}` 用它回 409：不能让界面改了却没生效。
+    B 口径下凭据主存储是 `channel_app` 的 Fernet 密文（设计 §5.2）。主密钥只进
+    env，缺失时**拒绝写入**、读取按未配置处理，绝不降级明文。
     """
 
-    code = "channel.app_managed_by_env"
-    http_status = 409
+    code = "channel.secret_key_missing"
+    http_status = 503
 
 
 class ChannelBindingConflict(DomainError):

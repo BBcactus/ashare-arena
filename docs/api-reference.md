@@ -132,19 +132,19 @@ code_anchor: [backend/app]
 | POST | `/my/notifications/{id}/read` | 单条已读，返回 `{id, read_at}`。**幂等**：已读再点返回原 `read_at`，不报错 |
 | POST | `/my/notifications/read-all` | 全部已读，返回 `{updated}`；只影响自己的行 |
 
-### 用户通道（渠道配置，/me/channels）
+### 用户通道（agent 渠道配置，/me/agents/{agent_id}/channels）
 
-> Owner 自助配置外部 IM（飞书 / 企微）接入：设计见 [`design/channel-config-surface.md`](design/channel-config-surface.md) §4.3，表结构见 [data-model](data-model.md) §2。全部 JWT + **归属校验**（只动自己名下的绑定 / 身份，别人的一律 404），**不新增权限点**。
-> Owner **唯一建绑定入口是配对码**——不开放按 `external_id` 直接建绑定（那是管理员代配面的能力，见 [admin-console](admin-console.md) §四 渠道）。
+> Owner 自助配置外部 IM（飞书 / 企微）接入：设计见 [`design/channel-config-surface.md`](design/channel-config-surface.md) §4.3，表结构见 [data-model](data-model.md) §2。全部 JWT + **归属校验**（只动自己名下 agent 的绑定 / 身份，别人的一律 404），**不新增权限点**。
+> **平台级应用凭据不在 owner 面**：`channel_app`（`app_secret` / `verification_token` / `encrypt_key` 等）由管理员在 `/admin/channels` 写入并加密入库（DB 优先、env 兜底），owner 只看得到该 agent 可用 provider 的 `configured/enabled`。
+> **绑定是 per-agent 配置**：页面入口在 agent 详情页「渠道」tab，管理端 `/admin/agents/{id}/channels` 与 owner 端 `/me/agents/{id}/channels` 复用同一套用例；`/admin/channels` 平台页只保留全量绑定的只读总览。Owner **唯一建绑定入口是配对码**，不开放按 `external_id` 直接建绑定（管理员代配才有）。
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/me/channels` | 我的渠道总览：`bindings[]`（我名下的绑定：`id/provider/external_type/external_id/external_name/target_kind/target_id/direction/reply_mode/notify/enabled`）+ 可用 `providers[]`（`{provider,label,configured,enabled}`）+ 我的身份状态 `identities[]`（`provider/external_user_id/display_name/trusted`） |
-| POST | `/me/channels/link-codes` | 生成配对码：body `{provider, target_kind, target_id, external_type}`（`target_kind` ∈ `agent/room`，`target_id` 必须是自己的 agent / 房间）→ `{code, expires_at, deep_link}`。**10 分钟有效**、12 位去 `0O1I` 大写串；**明文只在创建时返回这一次**，不进列表、不落日志 |
-| DELETE | `/me/channels/link-codes/{code}` | 撤销**未使用**的配对码（已用或不存在 → 404 `channel.link_code_not_found`） |
-| PATCH | `/me/channels/bindings/{id}` | 改镜像策略 / notify / 启用：body `{reply_mode?, notify?, enabled?}`（`reply_mode` ∈ `mirror/mention_only/off`）；不是自己的 404 `channel.binding_not_found` |
-| DELETE | `/me/channels/bindings/{id}` | **软解绑**：`enabled=false`，不物删（历史与审计保留）；不是自己的 404 `channel.binding_not_found` |
-| POST | `/me/channels/identity/unlink` | 解除**自己**的外部身份映射（body `{provider}`）；没有映射 → 404 `channel.identity_not_found`。解绑后入站按 `identity_unknown` 拒绝，需重新配对 |
+| 方法 | 路径 | 说明 | 分片 |
+|---|---|---|---|
+| GET | `/me/agents/{agent_id}/channels` | 该 agent 的渠道：`bindings[]`（`id/provider/external_type/external_id/external_name/target_kind/target_id/direction/reply_mode/notify/enabled`）+ 可用 `providers[]`（`{provider,label,configured,enabled}`）+ 我的身份状态 `identities[]`（`provider/external_user_id/display_name/trusted`） | S4 |
+| POST | `/me/agents/{agent_id}/channels/link-codes` | 生成配对码：body `{provider, external_type}` → `{code, expires_at, deep_link}`。**10 分钟有效**、12 位去 `0O1I` 大写串；**明文只在创建时返回这一次**，不进列表、不落日志 | S5 |
+| DELETE | `/me/agents/{agent_id}/channels/link-codes/{code}` | 撤销**未使用**的配对码（已用或不存在 → 404 `channel.link_code_not_found`） | S5 |
+| PATCH | `/me/agents/{agent_id}/channels/bindings/{binding_id}` | 改镜像策略 / notify / 启用：body `{reply_mode?, notify?, enabled?}`（`reply_mode` ∈ `mirror/mention_only/off`）；不是自己的 404 `channel.binding_not_found` | S4 |
+| DELETE | `/me/agents/{agent_id}/channels/bindings/{binding_id}` | **软解绑**：`enabled=false`，不物删（历史与审计保留）；不是自己的 404 `channel.binding_not_found` | S4 |
 
 > 镜像策略（`reply_mode`）三档 `mirror` / `mention_only` / `off`，**与房间的「房间回复模式」不是一回事**（见 [glossary](glossary.md) §十）。
 
@@ -169,7 +169,7 @@ code_anchor: [backend/app]
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/channels/feishu/events` | 飞书事件回调。`raw_body` 原文验签（`sha256(timestamp + nonce + encrypt_key + body)`），`encrypt_key` 开启时先 AES-256-CBC 解密。`type=url_verification` → 回 `{challenge}`（不落库）；`im.message.receive_v1` 且发送者是 `trusted` 用户且 `chat_id` 已绑定 → 复用 `SendDirective`（私聊）/ `SendRoomMessage`（群聊），回 `{status:"accepted", message_id, deduped, woken_agents}`；同一条飞书 `message_id` 重投按 `client_message_id=feishu:{message_id}` 幂等（`deduped=true`，不产生第二条消息）；bot / 非文本 / 空文本回 `{status:"ignored", reason}`；身份未映射、不可信、会话未绑定或 owner 不一致 → **403 `channel.inbound_rejected`**（detail 带 reason，落审计）。未配置 `FEISHU_VERIFICATION_TOKEN` / `FEISHU_ENCRYPT_KEY` → **503 `channel.not_configured`**；签名错 / 时间戳偏差超 `FEISHU_SIGNATURE_TOLERANCE_SECONDS` → **401 `channel.signature_invalid`** |
+| POST | `/channels/feishu/events` | 飞书事件回调。`raw_body` 原文验签（`sha256(timestamp + nonce + encrypt_key + body)`），`encrypt_key` 开启时先 AES-256-CBC 解密。`type=url_verification` → 回 `{challenge}`（不落库）；`im.message.receive_v1` 且发送者是 `trusted` 用户且 `chat_id` 已绑定 → 复用 `SendDirective`（私聊）/ `SendRoomMessage`（群聊），回 `{status:"accepted", message_id, deduped, woken_agents}`；同一条飞书 `message_id` 重投按 `client_message_id=feishu:{message_id}` 幂等（`deduped=true`，不产生第二条消息）；bot / 非文本 / 空文本回 `{status:"ignored", reason}`；身份未映射、不可信、会话未绑定或 owner 不一致 → **403 `channel.inbound_rejected`**（detail 带 reason，落审计）。凭据由 `resolve()` 解析（**database 优先、env 兜底**），当前应用未配置 / 未启用或 `CHANNEL_SECRET_KEY` 缺失（密文不可解）→ **503 `channel.not_configured`**；签名错 / 时间戳偏差超 `FEISHU_SIGNATURE_TOLERANCE_SECONDS` → **401 `channel.signature_invalid`** |
 
 ### 用户通道（群聊，S5 + chat-ui P0）
 

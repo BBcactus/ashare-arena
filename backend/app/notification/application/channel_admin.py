@@ -18,10 +18,11 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import Settings, settings
+from app.core.config import Settings
 from app.notification.application.channel_apps import describe_app, resolve
 from app.notification.domain.channels import (
     CHANNEL_PROVIDERS,
+    FEISHU_CHANNEL,
     ChannelBinding,
     ChannelIdentity,
     ProviderSpec,
@@ -173,8 +174,8 @@ class ListChannelIdentities:
 class ChannelStatus:
     """渠道健康聚合：**只报事实，缺的显式进 gap**。
 
-    - `dispatch.mounted` 与 `main.py` 的 delivery-dispatch 条件同口径
-      （`feishu_app_id and feishu_app_secret`）；S2 换 resolver 后两处一起改。
+    - `dispatch.mounted` 与 `main.py` 的 delivery-dispatch 条件同口径：
+      `resolve()` 解析出的飞书应用 `configured`（database 优先、env 兜底）。
     - `last_inbound_at` 目前没有独立账本（入站只落审计与消息表），S1 返回 None
       并在 `gap` 里说明；S5 的投递/审计面板再补。
     """
@@ -187,16 +188,17 @@ class ChannelStatus:
     config: Settings | None = None
 
     async def execute(self) -> dict[str, Any]:
-        config = self.config or settings
         repo = SqlChannelRepository(self.session)
         apps = []
         last_delivery: datetime | None = None
+        feishu_configured = False
         for provider in CHANNEL_PROVIDERS:
             spec = provider_spec(provider)
             app = await resolve(self.session, provider, config=self.config)
             delivered_at = await repo.last_delivery_at(channel=provider)
-            if provider == "feishu":
+            if provider == FEISHU_CHANNEL:
                 last_delivery = delivered_at
+                feishu_configured = app.configured
             apps.append(
                 describe_app(
                     app,
@@ -207,9 +209,9 @@ class ChannelStatus:
         return {
             "providers": apps,
             "dispatch": {
-                # 与 main.py:371 同口径（app_id + app_secret 齐全才挂 delivery-dispatch）
+                # 与 main.py 同口径：resolver 解析出 configured 才挂 delivery-dispatch
                 "consumer": "feishu",
-                "mounted": bool(config.feishu_app_id and config.feishu_app_secret),
+                "mounted": feishu_configured,
                 "interval_seconds": self.dispatch_interval_seconds,
                 "batch_size": self.dispatch_batch_size,
             },

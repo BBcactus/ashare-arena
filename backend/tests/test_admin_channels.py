@@ -27,7 +27,7 @@ from app.core.config import settings
 from app.identity.api import admin_deps
 from app.identity.domain.admin import AdminPrincipal, AdminRole, AdminStatus, AdminUser
 from app.notification.api import channel_admin_routes
-from app.notification.application import channel_admin
+from app.notification.application import channel_admin, channel_apps
 from app.notification.application.channel_admin import (
     ListChannelApps,
 )
@@ -94,6 +94,16 @@ def _principal(role_name: str, permissions: tuple[str, ...]) -> AdminPrincipal:
 @asynccontextmanager
 async def _fake_scope():
     yield object()
+
+
+class EmptyAppRepo:
+    """S2 起 resolver 会查 `channel_app`；不连库的用例让它恒返回「没有行」。"""
+
+    def __init__(self, session=None) -> None:
+        pass
+
+    async def get(self, provider: str, *, for_update: bool = False):
+        return None
 
 
 class FakeRepo:
@@ -256,6 +266,7 @@ async def test_describe_app_never_echoes_plaintext():
 async def test_apps_endpoint_masks_and_flags_internal_callback(monkeypatch):
     monkeypatch.setattr(channel_admin_routes, "settings", _config(**FULL_ENV))
     monkeypatch.setattr(channel_admin_routes, "session_scope", _fake_scope)
+    monkeypatch.setattr(channel_apps, "SqlChannelAppRepository", EmptyAppRepo)
 
     response = channel_admin_routes.Response()
     body = await channel_admin_routes.list_channel_apps(
@@ -355,6 +366,7 @@ async def test_status_reports_dispatch_mount_and_gap(monkeypatch):
     monkeypatch.setattr(channel_admin, "SqlChannelRepository", lambda session: repo)
     monkeypatch.setattr(channel_admin_routes, "settings", _config(**FULL_ENV))
     monkeypatch.setattr(channel_admin_routes, "session_scope", _fake_scope)
+    monkeypatch.setattr(channel_apps, "SqlChannelAppRepository", EmptyAppRepo)
 
     body = await channel_admin_routes.channel_status(
         _request("/api/v1/admin/channels/status"),
@@ -438,3 +450,68 @@ def test_anonymous_gets_401(client: TestClient):
     response = client.get("/api/v1/admin/channels/apps")
 
     assert response.status_code == 401
+
+
+# ---------------- S2 写面：PUT 只回掩码、审计不含密钥 ----------------
+
+def test_write_values_rejects_clearing_non_secret_field():
+    body = channel_admin_routes.ChannelAppWriteBody(clear_secrets=["app_id"])
+
+    with pytest.raises(InvalidArgument) as exc:
+        channel_admin_routes._write_values(body, "feishu")
+
+    assert exc.value.code == "channel.unknown_credential"
+
+
+class WriteAppRepo(EmptyAppRepo):
+    def __init__(self, session=None) -> None:
+        self.fields: dict = {}
+
+    async def upsert(self, provider, **fields):
+        from app.notification.domain.channels import ChannelApp
+
+        self.fields = {"provider": provider, **fields}
+        return ChannelApp(provider=provider, **fields)
+
+
+async def test_put_app_returns_mask_and_audits_without_secret(monkeypatch):
+    repo = WriteAppRepo()
+
+    monkeypatch.setattr(channel_apps, "SqlChannelAppRepository", lambda session: repo)
+    monkeypatch.setattr(channel_admin_routes, "settings", _config(channel_secret_key="unit-key"))
+    monkeypatch.setattr(channel_admin_routes, "session_scope", _fake_scope)
+    records: list = []
+
+    async def _audit(session, record):
+        records.append(record)
+
+    monkeypatch.setattr(channel_admin_routes, "audit_record", _audit)
+
+    body = channel_admin_routes.ChannelAppWriteBody(
+        app_id="cli_a1b2c3d4e5f6g7h8",
+        app_secret="put-secret-value",
+        verification_token="put-vtoken",
+    )
+    response = channel_admin_routes.Response()
+    payload = await channel_admin_routes.put_channel_app(
+        "feishu",
+        body,
+        _request("/api/v1/admin/channels/apps/feishu"),
+        response,
+        _principal("ops", ("notification:*",)),
+    )
+
+    feishu = payload["data"]
+    assert response.headers["cache-control"] == "no-store"
+    assert feishu["source"] == "database"
+    assert feishu["state"] == "enabled"
+    assert feishu["secret_hint"] == "…alue"
+    dumped = json.dumps(payload, ensure_ascii=False, default=str)
+    assert "put-secret-value" not in dumped
+    assert "put-vtoken" not in dumped
+
+    assert repo.fields["secret_enc"].startswith("v1:")
+    assert "put-secret-value" not in repo.fields["secret_enc"]
+    assert records[0].action == "channel.app.update"
+    assert set(records[0].detail["changed_fields"]) >= {"app_id", "app_secret"}
+    assert "put-secret-value" not in json.dumps(records[0].detail, default=str)

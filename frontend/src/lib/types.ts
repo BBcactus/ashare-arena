@@ -492,6 +492,28 @@ export interface OrderFact extends OrderItem {
   duplicate?: boolean;
 }
 
+/**
+ * `GET /portfolio/accounts` 的一行（agent 通道账户清单）。
+ *
+ * `scope=owner` 时同一 owner 名下**其他 agent** 的账户也会出现，条目本身不带归属 agent，
+ * 要区分来源得自己按 agent 的绑定集合做差集（后端只回账户维度）。
+ */
+export interface PortfolioAccountItem {
+  account_id: AccountId;
+  name: string;
+  source: string;
+  contest_id: number | null;
+  cash: string;
+  equity: string;
+  position_count: number;
+  /** 不传 `account_id` 时命中的那个户（只可能是个人户）。 */
+  is_default: boolean;
+  rules: Record<string, unknown>;
+  playbook_id: number | null;
+  playbook_key: string | null;
+  playbook_source: "account" | "agent_fallback" | null;
+}
+
 /** 个股详情附加字段（东财 ulist；腾讯/新浪没有这些列时整套为 null）。 */
 export interface StockExtras {
   code: string;

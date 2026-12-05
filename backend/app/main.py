@@ -120,7 +120,9 @@ from app.notification.api.routes import router as notification_router
 # 通知分发钩子在模块 import 时注册到事件中枢（见 notification/application/dispatch.py）
 from app.notification.application import channels as _notification_channels  # noqa: F401
 from app.notification.application import dispatch as _notification_dispatch  # noqa: F401
+from app.notification.application.channel_apps import resolve as resolve_channel_app
 from app.notification.application.outbound import DispatchDeliveries
+from app.notification.domain.channels import FEISHU_CHANNEL
 
 # 飞书出站 handler 在模块 import 时注册到 dispatcher（见 infrastructure/feishu_outbound.py）
 from app.notification.infrastructure import feishu_outbound as _feishu_outbound  # noqa: F401
@@ -369,9 +371,14 @@ async def lifespan(app: FastAPI):
             ).to_payload()
 
     # 飞书出站回写（S3）：规划阶段只写 `event_delivery` 行，真正的 HTTP 只在这里发。
-    # 未配置 app_id/app_secret 就不挂任务——绑定行会停在 `delivered`，运维能看见「没推」，
-    # 但不会每 3 秒刷一条必然失败的日志。凭证齐全时 handler 已在 import 时注册。
-    if settings.feishu_app_id and settings.feishu_app_secret:
+    # 挂载条件与 `/admin/channels/status` 同口径：resolver 解析出 configured 才挂
+    # （database 优先、env 兜底）。凭据不齐时不挂——绑定行会停在 `delivered`，运维
+    # 能看见「没推」，但不会每 3 秒刷一条必然失败的日志。
+    async with session_scope() as _channel_session:
+        _feishu_app = await resolve_channel_app(
+            _channel_session, FEISHU_CHANNEL, config=settings
+        )
+    if _feishu_app.configured:
         delivery_dispatcher = DispatchDeliveries(
             batch_size=settings.delivery_dispatch_batch_size
         )

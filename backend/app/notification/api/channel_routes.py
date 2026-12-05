@@ -24,11 +24,13 @@ from app.agent.infrastructure.sql_repository import (
     SqlConversationRepository,
 )
 from app.core.config import settings
+from app.notification.application.channel_apps import resolve
 from app.notification.application.feishu_inbound import HandleFeishuInbound
 from app.notification.domain.channels import (
     FEISHU_CHANNEL,
     INBOUND_ACTION_DIRECTIVE,
     INBOUND_ACTION_IGNORE,
+    ChannelNotConfigured,
     InboundMessage,
     InboundPlan,
     InboundRejected,
@@ -50,12 +52,21 @@ from app.shared.kernel.trace import new_trace_id
 
 router = APIRouter(prefix="/api/v1", tags=["channel"])
 
-def _adapter() -> FeishuCallbackAdapter:
+async def _adapter() -> FeishuCallbackAdapter:
+    """当前生效凭据（database 优先、env 兜底）→ 验签适配器。
+
+    每次回调都解析一次：页面改凭据后立即生效，不依赖重启。凭据不全（含主密钥
+    缺失）回 503 `channel.not_configured`，不接无法验签的请求。
+    """
+    async with session_scope() as session:
+        app = await resolve(session, FEISHU_CHANNEL, config=settings)
+    if not app.configured or not app.enabled:
+        raise ChannelNotConfigured("飞书回调凭据未配置或未启用")
     return FeishuCallbackAdapter(
         FeishuAppConfig(
-            app_id=settings.feishu_app_id,
-            verification_token=settings.feishu_verification_token,
-            encrypt_key=settings.feishu_encrypt_key,
+            app_id=app.app_id,
+            verification_token=app.verification_token,
+            encrypt_key=app.encrypt_key,
             signature_tolerance_seconds=settings.feishu_signature_tolerance_seconds,
         )
     )
@@ -72,7 +83,7 @@ async def feishu_events(request: Request):
     headers: Mapping[str, str] = request.headers
     trace_id = request.headers.get("x-trace-id") or new_trace_id()
 
-    decoded = _adapter().receive(raw_body=raw_body, headers=headers)
+    decoded = (await _adapter()).receive(raw_body=raw_body, headers=headers)
     if isinstance(decoded, FeishuChallenge):
         # 配置回调地址时的一次性握手：原样回，不落库、不发事件
         return JSONResponse({"challenge": decoded.challenge})

@@ -231,16 +231,16 @@ POST /api/v1/admin/auth/login  {username, password}
 
 | 功能 | 说明 |
 |---|---|
-| 应用状态 | 每个 provider 一行：`app_id`（**前 6 后 4 掩码**）/ `source`（env · database · none）/ `enabled` / `configured` / 回调 URL / 健康（`missing[]` 缺哪些凭据）。**无「查看密钥」**——密钥只写不回读 |
-| 写入凭据 | `app_id` + secret / verification_token / encrypt_key / encoding_aes_key 等；**缺省 = 保留原值**，`clear_secrets=true` 才显式清空。env 已提供时写接口 409 `channel.app_managed_by_env` |
-| 从 env 导入 | 把 env 里的凭据加密落库（`import-env`），用于从「env 优先」平滑迁到「DB 兜底」；**env 存在时仍以 env 为准** |
+| 应用状态 | 每个 provider 一行：`app_id`（**前 6 后 4 掩码**）/ `source`（database · env · none，**DB 优先、env 仅兜底**）/ `enabled` / `configured` / 回调 URL / 健康（`missing[]` 缺哪些凭据）。**无「查看密钥」**——密钥只写不回读 |
+| 写入凭据 | `app_id` + secret / verification_token / encrypt_key / encoding_aes_key 等；**缺省 = 保留原值**，`clear_secrets: ["app_secret"]` 才显式清空。credentials 经 `secret_box`（Fernet，`v1:` 前缀）加密入库；**env 存在不阻塞写库**，写后以库为准。`CHANNEL_SECRET_KEY` 缺失时写接口 503 `channel.secret_key_missing`（不降级明文） |
+| 从 env 导入 | 把 env 里**非空**的凭据加密落库（`import-env`），用于从「env 兜底」平滑迁到「DB 主路径」；导入后该 provider 以库为准，env 残留不再覆盖。env 全空 → 422 `channel.env_empty` |
 | 测试凭据 | 用当前凭据向 IM 换 token / 验签，返回延迟与错误，落审计 |
-| 绑定管理 | 列表（按 provider / target / owner 过滤）；管理员**代配**任意 owner 的绑定（`POST /bindings`）；改镜像策略 / notify / 启用；解绑是**软解绑**（`enabled=false`，不物删） |
+| 绑定管理 | 平台页**只读列表**（按 provider / target / owner 过滤）。绑定写入口已收敛到 **agent 详情页的渠道 tab**（S3/S4），平台页不代配、不改绑定；解绑仍是**软解绑**（`enabled=false`，不物删） |
 | 身份管理 | 列表（按 provider / user / trusted 过滤）；改 `trusted`（是否允许该外部用户驱动 agent）与 `display_name`；删除映射 |
 | 投递账本 | `event_delivery` 只读（`consumer_kind in feishu/wecom`）+ 单条重试（S5） |
 | 房间投影 | `GET /rooms` 供绑定目标下拉：管理员房间只读投影 `{id,name,owner_user_id,agent_count}`（隐藏前置缺口） |
 
-- **权限复用通知域**：全部 `/admin/channels/*` 走 `notification:notification:read` / `write`，**不新增权限点、不新增迁移**（凭据写入要求 principal 具备 `notification:*` 段级通配，超管 `*` 直通）。
+- **权限复用通知域**：读接口走 `notification:notification:read`；**凭据写接口要求 principal 具备 `notification:*` 段级通配**（超管 `*` 直通，operator 的 `notification:notification:write` 不自动包含段级通配）。**不新增权限点、不新增迁移**。
 - **镜像策略（reply_mode）**：`mirror`（镜像回复原样投回）/ `mention_only`（仅被 @ 时回）/ `off`（不回）。**与房间的「房间回复模式」（mention/digest）不是一回事**，页面与 API 一律叫「镜像策略」。
 - **绑定单选激活**：同一出站目标同一时刻只有一条启用中的出站绑定（`ux_channel_binding_active_outbound`）；同一外部会话同一时刻只有一条启用中的入站绑定（`ux_channel_binding_active_inbound`）。并发切换靠库挡住，前端冲突提示即可。
 - **审计**（`shared/audit/actions.py`，detail 不含密钥）：`channel.app.update` / `channel.app.import_env` / `channel.app.test` / `channel.bind` / `channel.unbind` / `channel.binding.update` / `channel.identity.link` / `channel.identity.trust`。
@@ -578,14 +578,14 @@ POST /api/v1/admin/auth/login  {username, password}
 | 方法 | 路径 | 权限 |
 |---|---|---|
 | GET | `/admin/channels/apps` | `notification:notification:read` |
-| PUT | `/admin/channels/apps/{provider}` | `notification:notification:write` |
-| POST | `/admin/channels/apps/{provider}/import-env` | `notification:notification:write` |
-| POST | `/admin/channels/apps/{provider}/test` | `notification:notification:write` |
+| PUT | `/admin/channels/apps/{provider}` | `notification:*`（写入/启用/清空密钥，缺省保留旧值） |
+| POST | `/admin/channels/apps/{provider}/import-env` | `notification:*`（env → DB 的一次性迁移） |
+| POST | `/admin/channels/apps/{provider}/test` | `notification:*`（换 token 探活，不写库） |
 | GET | `/admin/channels/bindings?provider=&target_kind=&target_id=&user_id=&enabled=` | `notification:notification:read` |
-| POST | `/admin/channels/bindings` | `notification:notification:write` |
-| PATCH | `/admin/channels/bindings/{id}` | `notification:notification:write` |
-| DELETE | `/admin/channels/bindings/{id}` | `notification:notification:write`（软解绑，`enabled=false`） |
-| POST | `/admin/channels/bindings/{id}/test` | `notification:notification:write`（向该会话发测试卡片） |
+| GET | `/admin/agents/{agent_id}/channels` | `notification:notification:read`（该 agent 的绑定 + 可用 provider + 身份，S3） |
+| POST | `/admin/agents/{agent_id}/channels/bindings` | `notification:notification:write`（管理员代配 `external_id`，S3） |
+| PATCH/DELETE | `/admin/agents/{agent_id}/channels/bindings/{binding_id}` | `notification:notification:write`（改策略 / 软解绑，S3） |
+| POST | `/admin/agents/{agent_id}/channels/link-codes` | `notification:notification:write`（生成配对码，S3） |
 | GET | `/admin/channels/identities?provider=&user_id=&trusted=` | `notification:notification:read` |
 | PATCH | `/admin/channels/identities/{id}` | `notification:notification:write`（`trusted` / `display_name`） |
 | DELETE | `/admin/channels/identities/{id}` | `notification:notification:write` |
@@ -595,7 +595,7 @@ POST /api/v1/admin/auth/login  {username, password}
 
 **应用回显 `data`**：`{provider, app_id, has_secret, secret_hint, has_verification_token, has_encrypt_key, source: env|database|none, enabled, configured, callback_url, missing[]}`，响应头 `Cache-Control: no-store`。`app_id` 前 6 后 4 掩码，`secret_hint` 只给末 4 位，**无明文回读接口**。
 
-**写凭据请求体**：`{app_id?, agent_id?, secret?, verification_token?, encrypt_key?, encoding_aes_key?, token?, enabled?, callback_override?, clear_secrets?}`——**缺省字段保留原值**，`clear_secrets=true` 才清空；env 已提供时 **409 `channel.app_managed_by_env`**。
+**写凭据请求体**：`{app_id?, agent_id?, secret?, verification_token?, encrypt_key?, encoding_aes_key?, token?, enabled?, callback_override?, clear_secrets?: ["app_secret"]}`——**缺省字段保留原值**，只有列进 `clear_secrets` 的密钥字段才清空（名字必须是该 provider 的密钥字段，否则 422 `channel.unknown_credential`）；env 已提供**不再 409**，写库成功后以库为准。
 
 **管理员代配绑定请求体**：`{provider, owner_user_id, external_type, external_id, external_name?, target_kind, target_id, direction?, reply_mode?, notify?}`；`direction` 默认 `both`、`reply_mode` 默认 `mirror`。owner **不开放按 `external_id` 直接建绑定**——owner 只能走配对码（见 [api-reference](api-reference.md) `/me/channels/*`），管理员代配是唯一按 `external_id` 建口的入口。
 
