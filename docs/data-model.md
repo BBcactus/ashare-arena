@@ -1759,6 +1759,25 @@ INDEX  (status, day)
 
 > 当日有效：`status='active' and day = 今天` 才算熔断中；跨日自动失效，不写库。
 
+### trade_rule（agent 自设交易规则，片 B）
+```
+id          bigint PK
+agent_id    uuid        -- 规则归属；不加跨域 FK（同 risk_breaker.agent_id 口径）
+rule_type   text        -- max_position_pct / no_buy_after_limit_up / forbid_board_buy / stop_loss / max_orders_per_day
+params      jsonb       -- 结构化参数，按 rule_type 严格校验（未知键直接拒）
+enabled     boolean     -- true=生效；预留给 owner 管理端停用（本轮仅字段与用例）
+source      text        -- agent（复盘沉淀）/ owner（管理端下发）
+note        text        -- agent 给自己写的备注（为什么加这条）
+created_at  timestamptz
+updated_at  timestamptz
+UNIQUE (agent_id, rule_type)   -- 同 agent 同类型一条，改参数先删再加
+INDEX  (agent_id, enabled)     -- 下单前只读启用中的规则
+```
+
+> 只做结构化规则（不做自然语言规则：LLM 判命中不可复现）；只拦 BUY，卖出永远放行。
+> 检查在 `place_order` 建委托之前（拒单不入队），不改撮合/账务；规则归 agent 自己，
+> 跨 agent 不可见。命中拒单码 `rule.max_position_pct` 等，见 `docs/risk-control.md`。
+
 ### oms_order（订单 = 委托队列）
 ```
 id              bigint PK

@@ -26,6 +26,9 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "cancel_order": "撤单",
     "cancel_trigger": "撤保护单",
     "expire_order": "日终废单",
+    "rule_add": "新增交易规则",
+    "my.agent.web_access": "修改 Agent 联网权限",
+    "rule_remove": "删除交易规则",
     # ---- 运维脚本：账户余额 ----
     # 孤儿比赛账户（归属本金池解不出）的余额清零，只由 backend/scripts 触发。
     "trading.account.balance_writeoff": "账户余额清零（运维脚本）",

@@ -549,3 +549,33 @@ class AccountEquityDaily(Base):
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
     )
+
+
+class TradeRule(Base):
+    """Agent 自己的交易规则（片 B · 自主进化 Phase 2，`docs/data-model.md` §trade_rule）。
+
+    规则归 agent（`agent_id`），不建跨域 FK（同 `risk_breaker.agent_id` 的口径）；
+    `(agent_id, rule_type)` 唯一——同一类型一条，避免同一个纪律写两遍互相打架。
+    `enabled` 预留给 owner 管理端：本轮只建表与读写入口，管理端展示放后续片。
+    """
+
+    __tablename__ = "trade_rule"
+    __table_args__ = (
+        UniqueConstraint("agent_id", "rule_type", name="uq_trade_rule_agent_type"),
+        Index("ix_trade_rule_agent_enabled", "agent_id", "enabled"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    rule_type: Mapped[str] = mapped_column(TEXT, nullable=False)
+    params: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    # agent（复盘沉淀）/ owner（管理端下发）：本轮只写 agent，字段先留给 owner 管理端。
+    source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'agent'"))
+    note: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )

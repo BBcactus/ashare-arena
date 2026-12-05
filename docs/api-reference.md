@@ -532,8 +532,11 @@ ISO 时间列表）、`retry_wait_seconds`（本周未成功时的退避冷却�
 | GET | `/portfolio/order?status=&date=&account_id=` | 当日委托，同上回显 |
 | GET | `/portfolio/trade?date=&account_id=` | 当日成交，同上回显 |
 | GET | `/portfolio/order/{id}?account_id=` | 单笔委托（`account_id` 与委托账户不一致 → 404 `order.not_found`） |
-| POST | `/order` | 下单（body 可选 `account_id`：不传只兜底到个人默认账户，比赛账户必须显式传，否则 422 `account.required`；走风控前置：角色闸门 → 比赛账户闸门 → kill_switch → 时段/auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → 账户规则（板块/打法，只拦 BUY）→ mandate，返回已入队；带 protect 时 fact 多一个 `protection` 块：`oco_group/trigger_ids/status/stop_price/take_profit_price`） |
+| POST | `/order` | 下单（body 可选 `account_id`：不传只兜底到个人默认账户，比赛账户必须显式传，否则 422 `account.required`；走风控前置：角色闸门 → 比赛账户闸门 → kill_switch → 时段/auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → 账户规则（板块/打法，只拦 BUY）→ **agent 自设规则**（`rule.max_position_pct` / `rule.no_buy_after_limit_up` / `rule.forbid_board_buy` / `rule.stop_loss` / `rule.max_orders_per_day`，只拦 BUY）→ mandate，返回已入队；带 protect 时 fact 多一个 `protection` 块：`oco_group/trigger_ids/status/stop_price/take_profit_price`） |
 | POST | `/order/{id}/cancel` | 撤单（异步受理；body 可选 `account_id`，与委托账户不一致 → 404 `order.not_found`） |
+| GET | `/rules` | **agent 通道**列出自己的交易规则（含停用）+ `supported_types` 参数目录；规则归 apikey 对应 agent，看不到别人的（MCP `rule_list`） |
+| POST | `/rules` | **agent 通道**新增一条规则：body `{rule_type, params?, note?}`，参数按类型严格校验（未知键 422 `rule.invalid_params`）；同类型已存在 409 `rule.duplicate`，每 agent 最多 20 条 `rule.limit`；写审计 `rule_add`（MCP `rule_add`） |
+| DELETE | `/rules/{rule_id}` | **agent 通道**删除自己的一条规则；不存在或非本人 404 `rule.not_found`；写审计 `rule_remove`（MCP `rule_remove`） |
 | GET | `/risk/breakers?status=active\|cleared\|all&limit=` | 熔断列表（默认只看生效中的） |
 | GET | `/risk/protection` | 触发引擎健康（`state/last_ok_at/last_ok_age_seconds/stale/stale_threshold_seconds/armed/fired/blocked/errors/last_error`）；`stale=true` 表示连续 >2 个撮合周期没成功，带 `protect` 的新 BUY 会被拒 `risk.protection_unavailable` |
 

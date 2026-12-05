@@ -39,7 +39,8 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-11-30 item 275 D4 新增换角色申请 agent_config_request：77 → 78。
 #: 2026-12-02 行情观测补齐 depth_get / speed_get / sector_speed_get：78 → 81。
 #: 2026-12-05 记忆检索 memory_search（自主进化 Phase 3 片 C）：81 → 82。
-EXPECTED_TOOL_COUNT = 82
+#: 2026-12-05 自主进化片 B 新增 agent 自设交易规则 rule_add / rule_list / rule_remove：82 → 85。
+EXPECTED_TOOL_COUNT = 85
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -53,6 +54,10 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "dragon_tiger_get": ("GET", "/api/v1/market/dragon-tiger"),
     "stock_get": ("GET", "/api/v1/market/stock/{code}/profile"),
     "task_update": ("POST", "/api/v1/agent/tasks/{task_id}/accept"),
+    # 片 B：agent 自设交易规则（归 agent 自己，agent_id 从身份取）
+    "rule_add": ("POST", "/api/v1/rules"),
+    "rule_list": ("GET", "/api/v1/rules"),
+    "rule_remove": ("DELETE", "/api/v1/rules/{rule_id}"),
     "emotion_get": ("GET", "/api/v1/market/emotion"),
     "limit_up_ladder_get": ("GET", "/api/v1/market/limit-up-ladder"),
     "auction_get": ("GET", "/api/v1/market/auction"),
@@ -132,6 +137,9 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
         "reason": "研究角色需要开仓权限",
     },
     "memory_search": {"q": "风控"},
+    # 片 B：agent 自设交易规则
+    "rule_add": {"rule_type": "max_position_pct", "params": {"max_pct": 20}, "note": "单票别押太重"},
+    "rule_remove": {"rule_id": 1},
 }
 
 
@@ -199,7 +207,7 @@ async def test_catalog_read_tools_registered_and_default_visible() -> None:
     assert CATALOG_READ_TOOLS <= names
     assert all(TOOL_CAPABILITIES[name] == CAP_STRATEGY_READ for name in CATALOG_READ_TOOLS)
     assert CATALOG_READ_TOOLS & OWNER_CONFIG_TOOLS == set()
-    assert EXPECTED_TOOL_COUNT == 82
+    assert EXPECTED_TOOL_COUNT == 85
 
 
 async def test_all_new_tools_registered() -> None:
@@ -237,6 +245,7 @@ async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder
         agent_id=agent_uuid(1),
         slug=required.get("slug"),
         account_id=required.get("account_id"),
+        rule_id=required.get("rule_id"),
     )
     assert calls.calls[-1]["method"] == method
     assert calls.calls[-1]["path"] == path

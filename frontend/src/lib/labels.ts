@@ -96,6 +96,7 @@ export type AuditSubjectType =
   | "role"
   | "room"
   | "task"
+  | "trade_rule"
   | "user_account"
   | "wake_queue";
 /** Agent 的在线度（管理端列表，由最近一次心跳合成）。 */
@@ -297,6 +298,7 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
   role: "角色",
   room: "群聊房间",
   task: "定时任务",
+  trade_rule: "交易规则",
   user_account: "用户账号",
   wake_queue: "唤醒队列",
 };

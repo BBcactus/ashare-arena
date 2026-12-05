@@ -422,6 +422,30 @@ owner 拍板接通成**真总开关**：关着时**平台触发的下单全部�
 - **测试**：`backend/tests/test_contest_account_lock.py`（下单链 + 放行边界）、
   `backend/tests/test_contest_trade_gate_db.py`（真库投影）。
 
+## 五·补五、agent 自设交易规则（2026-12-05 落地，片 B）
+
+**教训从软记忆变硬约束**：agent 复盘后可以给自己加一条结构化规则，服务器在下单前按规则算，
+命中直接拒单，不再依赖它「记得」。规则由 agent 自己用 `rule_add` / `rule_list` / `rule_remove`
+管理，归属来自 apikey，跨 agent 不可见。
+
+| rule_type | 参数 | 判据（只拦 BUY） | 拒码 |
+|---|---|---|---|
+| `max_position_pct` | `{"max_pct": 20}` | `(现有市值 + 本单限价金额) / 账户权益 ≤ max_pct%` 才过 | `rule.max_position_pct` |
+| `no_buy_after_limit_up` | `{}` | 现价 ≥ 当日涨停价即拒（不追板） | `rule.no_buy_after_limit_up` |
+| `forbid_board_buy` | `{"boards": ["gem","star"]}` | `board_of(code)` 命中即拒（中英文板块名都收） | `rule.forbid_board_buy` |
+| `stop_loss` | `{"pct": 8}` | 已有持仓且现价 ≤ 成本×(1−pct%) 时拒加仓 | `rule.stop_loss` |
+| `max_orders_per_day` | `{"max_orders": 10}` | 该 agent **当日全部账户**已入队委托数 ≥ N 即拒 | `rule.max_orders_per_day` |
+
+- **确定性**：只做预定义类型 + 严格参数校验（未知键 422 `rule.invalid_params`），不做自然语言规则
+  ——LLM 判命中不可复现，会破坏「硬约束」。
+- **只拦 BUY**：与角色闸门、比赛闸门同一口径；卖出永远放行，避免规则把仓位锁成裸仓无法处理。
+- **检查位置**：`backend/app/trading/application/orders.py::place_order`，在账户 mandate 的日亏损
+  熔断/权益闸门之后、`check_mandate` 之前；拒单发生在建委托之前，不入队、不动账务、不改撮合。
+  平台账户授权（板块/打法）仍先于 agent 规则判，agent 只能把自己的边界收得更紧，不能放宽平台边界。
+- **存储**：`trade_rule` 表（`agent_id + rule_type` 唯一，每 agent 最多 20 条）；`enabled` 字段留给
+  owner 管理端后续停用，本轮只落字段与 `set_rule_enabled` 用例，不开管理端页面。
+- **测试**：`backend/tests/test_trade_rules.py`（五类规则的通过/拒绝/边界、CRUD 归属、下单链拦截）。
+
 ## 六、四闸门（**不建设**，2026-11-22 决策）
 
 > **不建设。** 市场环境闸门（低开幅度、跌停家数、上涨占比…）是**策略判断**，不是平台风控：

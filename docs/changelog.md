@@ -32,6 +32,17 @@ code_anchor: []
   - **欠账清单**（`docs/plan/frontend-sync-debt-2026-12-06.md`）：按「后端落点 file:line | 前端现状 | 是否要补 | 优先级」列 16 项；已接的标 —，未接的留 P1/P2（相对强度页、个股涨速/板块涨速、订阅 `where` 编辑入口、复盘专门视图）。
 - **验证**：前端 `npm run typecheck` / `npm run lint` / `npm run test`（326 passed）/ `npm run build`（2853 modules）；`python scripts/check_docs.py` 0 error 0 warning。
 
+### ✅ 已落地：交易规则硬约束——教训沉淀成可执行规则（自主进化 Phase 2 · 片 B）（2026-12-05）
+
+- **为什么**：复盘结论此前只存在记忆/笔记里，agent 下次照样可能追高、超仓、逆着自己的教训下单——**软记忆不是约束**。本片把「教训」变成服务器确定性执行的规则：下单前算，命中就拒，且拒因明确到具体规则。只做结构化类型（类型 + 参数），不做自然语言规则，因为 LLM 判命中不可复现。
+- **改了什么**：
+  - **新表 `trade_rule`**（迁移 `20261274_trade_rule`）：`agent_id/rule_type/params jsonb/enabled/source/note/created_at/updated_at`；`UNIQUE(agent_id, rule_type)`（同类型一条，改参数先删再加）、`INDEX(agent_id, enabled)`；每 agent 最多 20 条。`enabled` 与 `source` 预留给 owner 管理端停用/下发，本轮不开页面。
+  - **五类规则**（`backend/app/trading/domain/trade_rule.py`）：`max_position_pct`（单票仓位上限）、`no_buy_after_limit_up`（涨停不追）、`forbid_board_buy`（板块禁买，与平台板块口径同源 `board_of`）、`stop_loss`（破止损禁加仓）、`max_orders_per_day`（当日委托笔数上限，跨账户）。参数严格校验，未知键/越界一律 422 `rule.invalid_params`；**只拦 BUY，卖出放行**。
+  - **下单前检查**（`backend/app/trading/application/orders.py::place_order`）：在账户日亏损熔断/权益闸门之后、`check_mandate` 之前跑该 agent 的启用规则；复用已有持仓快照与行情，命中 `raise Forbidden`（`rule.max_position_pct` 等），拒单发生在建委托之前——不入队、不动资金、不改撮合。
+  - **用例与接口**：`backend/app/trading/application/rules.py`（add/list/remove/set_enabled/check）；REST `GET/POST /api/v1/rules`、`DELETE /api/v1/rules/{rule_id}`（agent 通道，写操作审计 `rule_add` / `rule_remove`）；MCP 新工具 `rule_add` / `rule_list` / `rule_remove`（`strategy.write` / `strategy.read`，注册总数 82 → 85）。
+  - **文档**：`docs/data-model.md` 加 `trade_rule`、`docs/mcp-tools.md` 加 83–85 行与计数、`docs/api-reference.md` 加 3 条路由与 `/order` 检查顺序、`docs/risk-control.md` 加 §五·补五。
+- **验证**（2026-12-05，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`，DB 用主 checkout 的 `backend/.env`）：`pytest` 全量 → **5476 passed / 8 skipped**；其中 `tests/test_trade_rules.py` **30 passed**（五类规则通过/拒绝/边界、参数校验、CRUD 归属隔离、真实 `place_order` 拦截与卖出放行、停用不生效）；`ruff check` 改动文件 → **All checks passed**；`mypy` 改动文件 → **no issues**；`python scripts/check_docs.py` → **0 error 0 warning**；`alembic heads` → **单头 `20261274_trade_rule`**；`alembic upgrade head` 已在开发库执行，`trade_rule` 九列 + 唯一约束/索引反射一致（插入/读取/删除冒烟通过）；前端 `npm run typecheck` → 通过。顺带补齐本片新增 code 的门禁登记（审计动作中文名 `rule_add` / `rule_remove`、审计对象类型 `trade_rule`、schema 期望表、迁移单头测试），并补登了 develop 上已存在但漏登记的两处门禁：`CollectNews._publish_flash` 动态事件点、`my.agent.web_access` 审计动作中文名，以及前端事件目录缺的 `schedule.trading_review`，还有 3 处仍按旧「平台没有条件单」断言的 prompt/install/SKILL 测试（原生 OCO 上线后未同步）；片 D 的 `20261273_agent_web_scope` 与本片迁移同号，本片已改为 `20261274_trade_rule` 接在其后，保持单头。
+- **未做**：owner 管理端查看/停用规则的页面（本轮只留 `enabled` 字段与 `set_rule_enabled` 用例）；规则不参与回测/策略引擎的子单（保护单触发走 `origin="risk_trigger"` 路径，按设计不受自设规则拦）；不做自然语言规则。
 ### ✅ 已落地：交易复盘事件（片 A · 自主进化 Phase 1）（2026-12-05）
 
 - **为什么**：`schedule.reflect` 只是 agent 自己声明的时点，payload 里没有任何成绩，agent 复盘只能写「我觉得还行」。要让「交易越做越准」可训练，第一步是复盘时有账本数字可依：当日收益（剔除出入金）、回撤、逐笔成交盈亏、当前持仓、比赛名次、沪深 300 基准与超额。本片只做「复盘有数据」，规则硬约束留片 B。

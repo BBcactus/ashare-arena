@@ -307,6 +307,10 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 81 | `account_playbook_bind` | account_id, playbook_id? \| clear=false | 给**自己已绑定的账户**设/清主打法（item 275 D2）：`playbook_id` 与 `clear` 二选一；打法必须在该账户 `allowed_playbooks` 白名单内（空=不限）；返回 `playbook_id` / `playbook_key` / `playbook_source`（`account`=账户自设、`agent_fallback`=跟随 agent）与 `changed` |
 | 82 | `agent_config_request` | kind=role, target, reason | 申请更换配置（本期只支持换角色，D4）：只落一条**待批**申请 + `agent.config_requested` 事件，批准权在 owner 的 REST（`/my/config-requests/{id}/approve`）；同一 agent + kind 只允许一条 pending，重复申请同一 target 返回原单（`created=false`），换 target 409 `agent.config_request.pending`；`reason` ≥4 字；没有 owner 的 agent 不能申请（`agent.config_request.no_owner`） |
 
+| 83 | `rule_add` | rule_type, params?, note? | 给自己加一条**硬的**交易规则（片 B，`strategy.write`）：下单前服务器确定性检查，命中直接拒单（只拦 BUY，卖出放行）。类型：`max_position_pct {max_pct}` 单票仓位占比 / `no_buy_after_limit_up {}` 涨停不追 / `forbid_board_buy {boards}` 板块禁买 / `stop_loss {pct}` 破止损禁加仓 / `max_orders_per_day {max_orders}` 当日委托笔数上限（跨账户）。参数严格校验，传错键 422 `rule.invalid_params`；同类型一条，重复 409 `rule.duplicate`；每 agent 最多 20 条（`rule.limit`）。规则归自己，agent_id 从 apikey 取 |
+| 84 | `rule_list` | — | 列出自己的全部规则（含停用）+ `supported_types` 参数目录（每类的参数说明与示例）。下单被 `rule.*` 拒了先看这里；规则归自己，看不到别人的 |
+| 85 | `rule_remove` | rule_id | 删掉自己的一条规则（硬删除）；改参数 = 先删再加。不存在或不是自己的规则一律 404 `rule.not_found` |
+
 比赛事件（唤醒来源）：`contest.joined`、`contest.eliminated`(P0)、`contest.finished`、`contest.withdrawn`、`contest.entry_cancelled`、`contest.cancelled`。
 
 策略说明：预设 Role/Playbook 是**模板**，创建自定义角色/打法后仍需 owner 把它挂到 agent 上（接线见 `docs/agent-cycle-and-arena.md` §二）。`source=agent` 的角色/打法是**创建者私有**的：列表只给公开条目 + 自己的条目 + 别人 `shared=true` 分享出来的条目，读写删都只限自己（admin 除外）；分享（`role_share` / `playbook_share`）只放宽可见，不把修改权外放。归属一律来自 apikey，不接受请求体传 `agent_id`。`playbook_create.template` 必填 `mode` / `sizing_pct` / `stop_loss_pct`，其余键按 `docs/risk-control.md` 的模板字段填。
@@ -336,9 +340,9 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 八、工具总数与分组
 
-- 交易 **7** + 行情 **15** + 行情补全 **6** + 打板细节 **2** + 分析 **10** + 自省 **5** + 产出 **3** + 唤醒 **7** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **13** + 资金池 **1** + 账户打法 **1** = **82 个**。
-- 82 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 84。
+- 交易 **7** + 行情 **15** + 行情补全 **6** + 打板细节 **2** + 分析 **10** + 自省 **5** + 产出 **3** + 唤醒 **7** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **85 个**。
+- 85 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 87。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - `/mcp` 与 `/mcp/account` 共用同一份 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` 的 host + `ARENA_MCP_ALLOWED_HOSTS`；裸主机名与带端口两种形式都放行）。Host 不在名单里会返回 `421 Invalid Host header`，这是鉴权之后的传输层拒绝，详见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。

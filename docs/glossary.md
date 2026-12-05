@@ -54,6 +54,7 @@ code_anchor: []
 | **未成交委托** | 状态为 `submitted` 或 `partial` 的委托（还有剩余股数在队列里等撮合） | 挂单、在途单、活动委托 |
 | **账户维度** | 一笔资金/持仓/委托属于哪个**具体账户**（`account_id`）。一个 agent 可同时绑个人户与比赛户，仓位与日亏**按账户各自算不合并**；账户类工具都收可选 `account_id`，响应回显 `account_id/account_name/source` | 多账户、子账户（指代时统一说"账户维度"） |
 | **默认户** | 请求不传 `account_id` 时命中的账户：只可能是**个人账户**（`contest_id IS NULL`）——显式 `is_default` 的，否则最早绑定的。**比赛账户永不作为隐式兜底**（item 376）；只绑了比赛户时不传 `account_id` 返回 422 `account.required`。实现见 `backend/app/trading/application/orders.py:_default_binding_account` | 主账户、默认账户、个人默认账户 |
+| **交易规则（trade rule）** | agent **自己**沉淀的结构化硬约束（`trade_rule` 表，类型 + 参数 JSON，五类：单票仓位上限 / 涨停不追 / 板块禁买 / 破止损禁加仓 / 当日委托笔数上限），下单前由 `place_order` 确定性检查、命中拒单。**与「账户规则」（owner 授权的 `allowed_boards` / `allowed_playbooks` / mandate）不是一回事**：账户规则是平台边界、agent 只能收紧不能放宽；交易规则归 agent 自己，`rule_add` / `rule_list` / `rule_remove` 管理。禁止写成「策略规则」「风控规则」混指 | 自设规则、硬约束、agent 规则 |
 | **数据源** | 提供行情/资讯的**上游服务**（东财 / 腾讯 / 新浪 / 同花顺 / 财联社 / 华尔街见闻）。代码里叫 `source`，目录见 `backend/app/marketdata/domain/source_catalog.py` 的 `BUILTIN_SOURCES`；管理端可改的只有 `enabled` / `priority` | 数据接口、数据提供方、provider |
 | **数据能力** | 一个源「能提供哪一类数据」的声明（`DataCapability`：`quote` / `kline_stock` / `kline_index` / `depth` / `pool_snapshot` / `news`…共 25 个）。路由键是能力不是端点：同一能力下多个源可互为备份 | 接口能力、数据类型 |
 | **源目录** | 「哪些源、每个源提供哪些能力、用哪些 adapter 方法实现」的**代码事实源**（`source_catalog.py`）；DB 表 `market_source` / `market_source_capability` 只是它的物化（运行期开关与优先级） | 源注册表、数据源清单 |

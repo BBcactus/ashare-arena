@@ -84,6 +84,8 @@ def _ctx(**overrides) -> WakeContext:
 #: 工具清单多这 1 行；`resume` 与非交易角色一个字节没变（半稳段不进 resume）。
 #: 2026-12-05 又重生成一次：新增 `memory_search`（`strategy.read`），默认交易角色工具清单
 #: 多这 1 行；`resume` 与非交易角色同样没变。
+#: 片 B（自主进化 Phase 2）再重生成一次：新增 `rule_add` / `rule_list` / `rule_remove`，
+#: 默认交易角色工具清单多这 3 行；`resume` 不变。
 CASES = {
     "trading_held_full_context": (
         _ctx(),

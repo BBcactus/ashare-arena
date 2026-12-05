@@ -3022,6 +3022,79 @@ async def session_rotate(
         return _gap(exc)
 
 
+# ------------------------------------------------------------------- 交易规则 3
+
+
+@server.tool(
+    description="给自己加一条**硬的**交易规则：下单前由服务器确定性检查，命中直接拒单（不是提醒）。"
+    "何时用：复盘出「我又追高了」「单票又押太重」这类可量化的教训时，把它变成规则；"
+    "只有结构化类型，自然语言规则不支持——想记心得请写 note / plan。"
+    "只拦 BUY，卖出永远放行（避免规则把仓位锁死）。每个类型同时只能有一条，改参数先 rule_remove。"
+    "类型与参数："
+    "max_position_pct {max_pct: 0-100} 单票市值占比上限，按（本票持仓市值+本单金额）/账户权益；"
+    "no_buy_after_limit_up {} 现价已到涨停价时不买；"
+    "forbid_board_buy {boards: [gem/star/bse/main 或 创业板/科创板/北交所/主板]} 不买这些板块；"
+    "stop_loss {pct: 0-100} 持仓已跌破成本 pct% 时不许加仓；"
+    "max_orders_per_day {max_orders: 1-1000} 你当天最多入队多少笔委托（跨账户合计）。"
+    "返回：fact.id/rule_type/params/enabled/source/note/created_at。"
+    "失败：rule.duplicate 已有同类型规则（先 rule_remove）；rule.invalid_params 参数不对，按 gap 改；"
+    "rule.limit 最多 20 条；rule.unknown_type 类型名拼错。"
+)
+async def rule_add(
+    rule_type: Annotated[
+        str,
+        Field(
+            description="max_position_pct/no_buy_after_limit_up/forbid_board_buy/stop_loss/max_orders_per_day",
+            max_length=40,
+        ),
+    ],
+    params: Annotated[
+        dict[str, Any] | None,
+        Field(description="按类型传参数，如 {max_pct: 20}；无参数类型传 {}"),
+    ] = None,
+    note: Annotated[
+        str, Field(description="给自己看的备注（为什么加这条）", max_length=200)
+    ] = "",
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "POST",
+            "/api/v1/rules",
+            json={"rule_type": rule_type, "params": params or {}, "note": note},
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="列出你自己的交易规则（含停用的）和**支持的类型目录**。"
+    "何时用：下单被 rule.* 拒了先看这里；复盘时确认哪些约束在生效；加规则前看参数格式。"
+    "返回：fact.rules[]（id/rule_type/params/enabled/source/note/created_at）、count/enabled_count、"
+    "supported_types（每类的参数说明与示例）。规则归你自己，看不到别人的。"
+)
+async def rule_list() -> dict[str, Any]:
+    try:
+        return await _request("GET", "/api/v1/rules")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="删掉你自己的一条交易规则（硬删除，不能恢复；想临时停用请找 owner）。"
+    "何时用：规则太紧挡住正常决策、或教训已经不适用时；改参数 = 先删再加。"
+    "参数：rule_id 来自 rule_list 或 rule_add 的 fact.id。"
+    "返回：fact.rule_id/removed=true/rule_type。"
+    "失败：rule.not_found 不存在或不是你的规则（别人的规则一律 404，不要猜 id）。"
+)
+async def rule_remove(
+    rule_id: Annotated[int, Field(description="规则 id（来自 rule_list）", ge=1)],
+) -> dict[str, Any]:
+    try:
+        return await _request("DELETE", f"/api/v1/rules/{rule_id}")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
 def main(argv: list[str] | None = None) -> None:
     """stdio 启动（本机调试；Claude Code / Codex CLI 用的是远程 HTTP 传输）。
 

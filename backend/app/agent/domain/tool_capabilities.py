@@ -81,6 +81,10 @@ STRATEGY_WRITE_TOOLS: frozenset[str] = frozenset(
         # 归 strategy.write 而不是 OWNER_CONFIG_TOOLS：研究角色最需要用它申请开交易，
         # 挂到 owner 配置面等于「想要权限的角色反而看不到求权限的入口」。
         "agent_config_request",
+        # 自设交易规则（片 B）：只是给自己加约束（加完可能拒自己的单），不碰别人的
+        # 规则、不动账户；归 strategy.write，任何能交易的 agent 都该能约束自己。
+        "rule_add",
+        "rule_remove",
     }
 )
 
@@ -98,6 +102,7 @@ STRATEGY_READ_TOOLS: frozenset[str] = frozenset(
         "event_list",
         "task_list",
         "memory_search",
+        "rule_list",
     }
 )
 

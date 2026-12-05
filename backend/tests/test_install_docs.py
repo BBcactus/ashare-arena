@@ -159,7 +159,7 @@ def test_step_five_asks_owner_for_init_config() -> None:
 
 
 def test_step_five_covers_automation_boundaries() -> None:
-    """自动化交易边界必须写清：开法、单位、没有条件单、止损只是提醒。"""
+    """自动化交易边界必须写清：开法、单位、原生 OCO 只限买单、提醒链不等于自动平仓。"""
     text = render_install_md(BASE, "claude")
 
     assert "### 5.4 自动化交易" in text
@@ -167,8 +167,9 @@ def test_step_five_covers_automation_boundaries() -> None:
     assert "risk.autoexec_disabled" in text
     assert "autoexec_enabled" in text and "max_held_orders_per_day" in text
     assert "都是 **ratio**" in text and "`0.03` 就是 3%" in text
-    assert "没有条件单 / 服务端自动单" in text
-    assert "原生止损止盈是提醒链" in text
+    assert "原生 OCO" in text
+    assert "BUY** 可以带 `protect`" in text
+    assert "只唤醒 agent" in text and "不等于 `protect` 的自动平仓" in text
     assert "watch_create" in text and "30 秒" in text
 
 
@@ -191,8 +192,8 @@ def test_skill_md_documents_automation_boundaries() -> None:
     assert "## 自动化交易" in text
     assert "risk.autoexec_disabled" in text
     assert "0.03=3%" in text
-    assert "没有条件单" in text
-    assert "原生止损止盈是提醒" in text
+    assert "原生 OCO" in text
+    assert "不等于 `protect` 的自动平仓" in text
     assert "watch_create" in text
 
 

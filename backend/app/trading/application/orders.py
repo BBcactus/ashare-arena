@@ -56,6 +56,7 @@ from app.trading.application.protection import (
 from app.trading.application.protection import (
     cancel as cancel_trigger_legs,
 )
+from app.trading.application.rules import check_agent_rules
 from app.trading.application.session_window import CODE_HELD_QUOTA_EXCEEDED, ensure_held_window
 from app.trading.domain.account_rules import check_account_rules
 from app.trading.domain.anomaly import CODE_ANOMALY_PAUSE
@@ -657,6 +658,28 @@ async def place_order(
             await ensure_day_start_equity(
                 repo, account, equity=snapshot.equity, today=today
             )
+            # ---- agent 自设交易规则（片 B）：在平台熔断/权益闸门之后、委托入队之前 ----
+            # 只拦 BUY（SELL 放行，否则规则收紧会把裸仓锁死）；命中即拒单，拒绝审计走
+            # 下面统一 except 路径，与 mandate 同一套口径。
+            violation = await check_agent_rules(
+                repo,
+                agent_id=cmd.agent_id,
+                side=side,
+                code=code,
+                price=price,
+                qty=cmd.qty,
+                market_price=quote.price,
+                limit_up=quote.limit_up,
+                position=position,
+                equity=snapshot.equity,
+                today=today,
+            )
+            if violation is not None:
+                raise Forbidden(
+                    violation.message,
+                    code=violation.code,
+                    detail=violation.to_detail(),
+                )
             # 笔数按「已入队」算：当日 00:00 之后入库的委托，不分状态（拒单不入库故天然不计）
             orders_today = await repo.count_orders_since(
                 account.id, combine_cn(today, time.min)

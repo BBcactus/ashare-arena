@@ -64,6 +64,7 @@ from app.trading.domain.models import (
 )
 from app.trading.domain.ports import ContestTradeGate, RoleTradingGate
 from app.trading.domain.rejections import OrderRejection, RejectionScope
+from app.trading.domain.trade_rule import RuleType, TradeRule
 from app.trading.domain.trigger import OcoRole, OrderTrigger, TriggerKind, TriggerStatus
 from app.trading.infrastructure.models import (
     AccountEquityDaily,
@@ -82,11 +83,28 @@ from app.trading.infrastructure.models import (
     CapitalTransfer as CapitalTransferRow,
 )
 from app.trading.infrastructure.models import (
+    TradeRule as TradeRuleRow,
+)
+from app.trading.infrastructure.models import (
     UserCapital as UserCapitalRow,
 )
 
 # 咨询锁命名空间，避免和别的模块的 advisory lock 撞 key
 _LOCK_NS = 0x5452  # "TR"
+
+
+def _trade_rule(row: TradeRuleRow) -> TradeRule:
+    """行 → 领域规则。`params` 原样透出（写入口已校验，读路径不改写历史参数）。"""
+    return TradeRule(
+        id=row.id,
+        agent_id=row.agent_id,
+        rule_type=RuleType(row.rule_type),
+        params=dict(row.params or {}),
+        enabled=row.enabled,
+        source=row.source,
+        note=row.note,
+        created_at=row.created_at,
+    )
 
 
 def _breaker(row: RiskBreaker) -> Breaker:
@@ -1354,6 +1372,72 @@ class SqlTradingRepository:
         return await count_held_orders(
             self.session, actor_id=actor_id, since=to_utc(since)
         )
+
+    # ---- agent 交易规则（片 B）：按 agent 读写，检查路径只读启用中的行 ----
+
+    async def list_rules_by_agent(
+        self, agent_id: UUID, *, enabled_only: bool = True
+    ) -> list[TradeRule]:
+        stmt = select(TradeRuleRow).where(TradeRuleRow.agent_id == agent_id)
+        if enabled_only:
+            stmt = stmt.where(TradeRuleRow.enabled.is_(True))
+        rows = (await self.session.execute(stmt.order_by(TradeRuleRow.id))).scalars().all()
+        return [_trade_rule(row) for row in rows]
+
+    async def get_rule(self, rule_id: int) -> TradeRule | None:
+        row = await self.session.get(TradeRuleRow, rule_id)
+        return _trade_rule(row) if row is not None else None
+
+    async def get_rule_by_agent_type(
+        self, agent_id: UUID, rule_type: RuleType | str
+    ) -> TradeRule | None:
+        stmt = select(TradeRuleRow).where(
+            TradeRuleRow.agent_id == agent_id,
+            TradeRuleRow.rule_type == str(rule_type),
+        )
+        row = (await self.session.execute(stmt)).scalars().first()
+        return _trade_rule(row) if row is not None else None
+
+    async def add_rule(self, rule: TradeRule) -> TradeRule:
+        row = TradeRuleRow(
+            agent_id=rule.agent_id,
+            rule_type=rule.rule_type.value,
+            params=dict(rule.params),
+            enabled=rule.enabled,
+            source=rule.source,
+            note=rule.note,
+        )
+        self.session.add(row)
+        await self.session.flush()
+        # created_at 是 server default，读回来给调用方回显（同事务，不需要 commit）
+        await self.session.refresh(row)
+        return _trade_rule(row)
+
+    async def save_rule(self, rule: TradeRule) -> None:
+        if rule.id is None:
+            raise NotFound("规则没有 id，无法保存", code="rule.not_found")
+        row = await self.session.get(TradeRuleRow, rule.id)
+        if row is None:
+            raise NotFound(f"规则 {rule.id} 不存在", code="rule.not_found")
+        row.enabled = rule.enabled
+        row.note = rule.note
+        await self.session.flush()
+
+    async def delete_rule(self, rule_id: int) -> None:
+        await self.session.execute(delete(TradeRuleRow).where(TradeRuleRow.id == rule_id))
+        await self.session.flush()
+
+    async def count_agent_orders_since(
+        self, agent_id: UUID, since: datetime, *, until: datetime | None = None
+    ) -> int:
+        # 日频上限按 agent 跨账户计（同 count_orders_since 的「已入队、不分状态」口径）
+        stmt = select(func.count(OmsOrder.id)).where(
+            OmsOrder.agent_id == agent_id,
+            OmsOrder.submitted_at >= to_utc(since),
+        )
+        if until is not None:
+            stmt = stmt.where(OmsOrder.submitted_at < to_utc(until))
+        return int((await self.session.execute(stmt)).scalar() or 0)
 
     async def agent_autoexec_enabled(self, agent_id: UUID) -> bool | None:
         # 自动执行总开关（item 136）：只读 identity.agent 的一列，不绕过仓储直接摸表

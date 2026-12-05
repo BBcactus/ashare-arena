@@ -49,8 +49,8 @@ def test_workspace_section_says_where_memory_goes() -> None:
     ):
         assert tool in prompt, tool
     assert "笔记只能追加" in prompt
-    assert "平台没有条件单" in prompt
-    assert "止损和失效是你写的判断线" in prompt
+    assert "带 `protect` 绑服务端止损/止盈 OCO" in prompt
+    assert "其余止损和失效仍是你写的判断线" in prompt
 
 
 def test_workspace_section_degrades_when_local_tools_are_off() -> None:
