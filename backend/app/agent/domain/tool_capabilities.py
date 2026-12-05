@@ -97,6 +97,7 @@ STRATEGY_READ_TOOLS: frozenset[str] = frozenset(
         "subscribe_list",
         "event_list",
         "task_list",
+        "memory_search",
     }
 )
 

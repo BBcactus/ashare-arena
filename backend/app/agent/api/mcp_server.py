@@ -157,7 +157,8 @@ server = ArenaMCPServer(
         "盘前定调：emotion_get（情绪）+ pool_get(kind=zt)（涨停池）→ candidate_get（候选池列表）→ "
         "candidate_get(code)（为什么得分）；游资真进没进看 dragon_tiger_get(view=seats)，"
         "板块高低位看 sector_water_get。\n"
-        "自省先读再写：watchlist_get / plan_list / note_list / agenda_list，别重复创建。\n"
+        "自省先读再写：watchlist_get / plan_list / note_list / agenda_list，别重复创建；"
+        "做判断前 memory_search 查自己以前记过的结论（风控口径、踩过的坑）。\n"
         "下单纪律：account_query → position_query → order_place → 成交看 order_query(kind=trades)；"
         "撤单后 order_query(kind=orders) 看终态。一轮里不要重复调同一个读工具，同一 as_of 结果不变。\n"
         "被平台事件唤醒时权限是 held：owner 已开启「自动执行」时，连续竞价（09:30–11:30 / 13:00–14:57）"
@@ -2232,7 +2233,7 @@ async def subscribe_update(
         return _gap(exc)
 
 
-# --------------------------------------------------------------------- 自省 4
+# --------------------------------------------------------------------- 自省 5
 
 
 @server.tool(
@@ -2327,6 +2328,42 @@ async def agenda_list(
         fact = {k: v for k, v in fact.items() if k != "total"}
     items = items[:limit]
     return {**data, "fact": {**fact, "items": items, "count": len(items)}}
+
+
+@server.tool(
+    description="检索自己的主题记忆（`memory/**/*.md` 的 frontmatter + 正文）。"
+    "何时用：下单/立计划/复盘中要做判断前，先查自己以前记过什么（风控口径、踩过的坑、某只票的结论），"
+    "别把已经记过的事重新推一遍；只在**你自己**的记忆里搜，不跨 agent。"
+    "参数：q 必填，子串匹配标题/description/正文（不区分大小写，不做语义检索）；"
+    "tags 多标签 AND（如 tags=['风控','打板']）；status 默认 active（archived/outdated 是旧结论，"
+    "要回看旧账才显式传）；limit 默认 20、上限 100。"
+    "返回：fact.items[]（path/slug/title/description/tags/status/updated/related/snippet/score）"
+    "+ count + scanned + scope；snippet 是命中点上下文，不是全文。"
+    "失败：空 items 表示记忆里没记过这件事，不是接口错误；要全文用本地 Read <path>。只读，不改任何记忆文件。"
+    "配套：写记忆直接用本地 Write 改 `memory/<topic>.md`（格式见 AGENTS.md / MEMORY.md）。"
+)
+async def memory_search(
+    q: Annotated[
+        str, Field(description="关键词，子串匹配标题/描述/正文", min_length=1, max_length=200)
+    ],
+    tags: Annotated[list[str] | None, Field(description="标签筛选，多个 AND")] = None,
+    status: Annotated[
+        str | None, Field(description="active / archived / outdated；省略=active")
+    ] = None,
+    limit: Annotated[int, Field(description="最多几条，默认 20，上限 100", ge=1, le=100)] = 20,
+) -> dict[str, Any]:
+    try:
+        agent_id = await _my_agent_id()
+        params: dict[str, Any] = {"q": q, "limit": limit}
+        if tags:
+            params["tags"] = [tag for tag in tags if tag.strip()]
+        if status:
+            params["status"] = status
+        return await _request(
+            "GET", f"/api/v1/agents/{agent_id}/memory/search", params=params
+        )
+    except ArenaError as exc:
+        return _gap(exc)
 
 
 # --------------------------------------------------------------------- 比赛 7

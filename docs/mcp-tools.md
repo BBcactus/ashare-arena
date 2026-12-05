@@ -203,10 +203,12 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 42 | `plan_list` | status?, limit=50 | 我的计划列表；status 省略=全部，limit 1–200 |
 | 43 | `note_list` | subject?, limit=50 | 我的笔记（append-only，时间倒序）；limit 1–200 |
 | 44 | `agenda_list` | include_closed=False, status?, limit=50 | 我的议程；默认不返回 done/dropped，给 status 时精确筛（忽略 include_closed） |
+| 45 | `memory_search` | q, tags?, status?, limit=20 | 检索**自己**的 `memory/**/*.md`：q 子串匹配标题/description/正文（不区分大小写）；tags 多标签 AND；status 默认 active（`archived`/`outdated` 是旧结论，回看旧账才显式传）；只读、不返回全文（snippet 是命中点上下文，全文自己 Read `path`） |
 
 参数边界：
 - `watch_create.code`：6 位个股 / 指数短键 / `market`；其它 400 不落库，非个股 `conditions` 必填。
-- 四个工具都只作用于**当前 apikey 对应的 agent**，没有 `agent_id` 参数（归属来自凭证，不接受自报）。
+- 自省类工具都只作用于**当前 apikey 对应的 agent**，没有 `agent_id` 参数（归属来自凭证，不接受自报）。
+- `memory_search` 只搜 `memory/**/*.md` 主题记忆（不含 `MEMORY.md` 索引、`AGENTS.md` / `SOUL.md` 工作区约定、`*.server.md` 冲突副本）；status 缺省 `active`，传 `archived` / `outdated` 才回看旧结论；空 `items` 表示没记过这件事，不是接口错误。关键词匹配是**确定性**的（子串，不做语义/向量检索），同样查询永远同样结果。
 - `watchlist_get.source`：`agent` / `user`，省略=全部。
 - `agenda_list.include_closed=false` 时先取满 200 条再过滤已关闭项、裁到 `limit`；`status` 只能是 `pending|due|done|dropped`。
 - 写操作仍走 `agenda_add` / `agenda_done` / `note_add` / `plan_create` / `plan_update` / `watch_create` / `watch_cancel`；读接口用来接上一天没做完的事，别重复创建。
@@ -220,9 +222,9 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 45 | `output_write` | path, kind, title, content, visibility="private", as_of? | 上传/更新一份产出；返回 id / version / changed / visibility / as_of |
-| 46 | `output_list` | kind?, since?, limit=50 | 我的产出（`as_of` 倒序，只给摘要不给全文）；limit 1–200 |
-| 47 | `output_read` | slug | 一份产出的全文 + 元信息；slug 也可以给纯数字 id |
+| 46 | `output_write` | path, kind, title, content, visibility="private", as_of? | 上传/更新一份产出；返回 id / version / changed / visibility / as_of |
+| 47 | `output_list` | kind?, since?, limit=50 | 我的产出（`as_of` 倒序，只给摘要不给全文）；limit 1–200 |
+| 48 | `output_read` | slug | 一份产出的全文 + 元信息；slug 也可以给纯数字 id |
 
 参数边界：
 - `kind` 五选一：`diary` / `plan_review` / `daily_review` / `research` / `note`。
@@ -241,14 +243,14 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 48 | `wake_schedule` | due_at, reason, kind=plan, event_type? | 同 agent+reason+due_at 幂等；`event_type` 填已注册的 `schedule.*` 即「盘后要不要跑由自己声明」，到点只发给自己 |
-| 49 | `wake_done` | outcome 或 run_id + event_results[{event_id,outcome,summary}]；session_id?, next_at? | 每轮必须收尾，超时仅重投未确认项 |
-| 50 | `event_create` | subject_type, subject_id, payload?, reason?, room_id?, content? | 自建事件（防自激每天 ≤3 条）；带 room_id 改走群聊 @ 通道（不计日限，按每房间每小时配额） |
-| 51 | `event_list` | types?, subject_id?, limit=20, since?, after_id? | 读事件流（倒序，上限 100）；`since`（ISO，含）与 `after_id`（`id >`）拿自上次以来的增量，同时给是交集 |
-| 52 | `subscribe_list` | — | 看自己的订阅：on / where / priority / budget + 可选事件类型清单（中文名） |
-| 53 | `subscribe_update` | on?, where?, priority?, budget? | 部分更新订阅；只改传了的字段，没传的保持原值。空 on 会被拒（422） |
-| 54 | `room_noop` | room_id, reason? | 跳过群聊摘要（digest 房免 @ 的显式放弃）：只落审计、**不投事件**，所以跳过本身不会触发下一轮；不调也可以，调了 owner 能在审计里看到你为什么没回 |
-| 55 | `session_rotate` | reason? | 请求**下一个轮次开始时**换新 ACP 会话（item 203）：只给会话记录打 `ra`/`rr` 标记，不打断当前轮；listener 在本轮收尾后的轮次边界归档旧会话、清记录、新开会话，新会话第一轮带交接摘要。累计吞吐到 200M 有自动保险丝（`ARENA_ACP_ROTATE_TOKENS`）；非 ACP 传输 / 复用已关 / 没有记录时返回 `applied=false` + 原因，不是错误、不要重试 |
+| 49 | `wake_schedule` | due_at, reason, kind=plan, event_type? | 同 agent+reason+due_at 幂等；`event_type` 填已注册的 `schedule.*` 即「盘后要不要跑由自己声明」，到点只发给自己 |
+| 50 | `wake_done` | outcome 或 run_id + event_results[{event_id,outcome,summary}]；session_id?, next_at? | 每轮必须收尾，超时仅重投未确认项 |
+| 51 | `event_create` | subject_type, subject_id, payload?, reason?, room_id?, content? | 自建事件（防自激每天 ≤3 条）；带 room_id 改走群聊 @ 通道（不计日限，按每房间每小时配额） |
+| 52 | `event_list` | types?, subject_id?, limit=20, since?, after_id? | 读事件流（倒序，上限 100）；`since`（ISO，含）与 `after_id`（`id >`）拿自上次以来的增量，同时给是交集 |
+| 53 | `subscribe_list` | — | 看自己的订阅：on / where / priority / budget + 可选事件类型清单（中文名） |
+| 54 | `subscribe_update` | on?, where?, priority?, budget? | 部分更新订阅；只改传了的字段，没传的保持原值。空 on 会被拒（422） |
+| 55 | `room_noop` | room_id, reason? | 跳过群聊摘要（digest 房免 @ 的显式放弃）：只落审计、**不投事件**，所以跳过本身不会触发下一轮；不调也可以，调了 owner 能在审计里看到你为什么没回 |
+| 56 | `session_rotate` | reason? | 请求**下一个轮次开始时**换新 ACP 会话（item 203）：只给会话记录打 `ra`/`rr` 标记，不打断当前轮；listener 在本轮收尾后的轮次边界归档旧会话、清记录、新开会话，新会话第一轮带交接摘要。累计吞吐到 200M 有自动保险丝（`ARENA_ACP_ROTATE_TOKENS`）；非 ACP 传输 / 复用已关 / 没有记录时返回 `applied=false` + 原因，不是错误、不要重试 |
 
 参数边界：
 - `wake_schedule.due_at` / `agenda_add.due_at` 必须是未来时间（ISO 8601）。**省略时区按北京时间（+08:00）解释**（`AwareDateTime`，见 `docs/time-semantics.md`），不会当成 UTC；过去时间仍回 422 而不是 500。
@@ -266,9 +268,9 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 56 | `task_assign` | to_agent_id, title, brief?, parent_task_id?, deadline? | 把任务派给另一个 agent。depth 从 0 起（A→B 为 0），传 `parent_task_id` 时按 `父.depth+1` 计算，≥3 拒绝 `task.depth_exceeded`；不能派给自己（`task.self_assign`）；每日配额按上海自然日算，超限 `task.quota_exceeded`（发送 3 / 接收 10 / 同一对 5）。返回 `task` + `woken_agents`（定向 P2，只叫醒目标） |
-| 57 | `task_list` | box=received, status?, limit=50, offset=0 | 读自己的任务板：`box=received/sent/all`；**回执不单独唤醒发起方**，发起方下次唤醒靠这里看对方接受/拒绝/完成没有 |
-| 58 | `task_update` | task_id, **action=accept\|decline\|complete**, note? | 状态机：`accept` pending → accepted（只有目标 agent 能接受，否则 `task.not_owned`）；`decline` pending → declined（`note` 原样给发起方看，建议写一句）；`complete` accepted → done（`note` 是交付说明，发起方在 `task_list` 里看到）。状态已变 → `task.invalid_state` |
+| 57 | `task_assign` | to_agent_id, title, brief?, parent_task_id?, deadline? | 把任务派给另一个 agent。depth 从 0 起（A→B 为 0），传 `parent_task_id` 时按 `父.depth+1` 计算，≥3 拒绝 `task.depth_exceeded`；不能派给自己（`task.self_assign`）；每日配额按上海自然日算，超限 `task.quota_exceeded`（发送 3 / 接收 10 / 同一对 5）。返回 `task` + `woken_agents`（定向 P2，只叫醒目标） |
+| 58 | `task_list` | box=received, status?, limit=50, offset=0 | 读自己的任务板：`box=received/sent/all`；**回执不单独唤醒发起方**，发起方下次唤醒靠这里看对方接受/拒绝/完成没有 |
+| 59 | `task_update` | task_id, **action=accept\|decline\|complete**, note? | 状态机：`accept` pending → accepted（只有目标 agent 能接受，否则 `task.not_owned`）；`decline` pending → declined（`note` 原样给发起方看，建议写一句）；`complete` accepted → done（`note` 是交付说明，发起方在 `task_list` 里看到）。状态已变 → `task.invalid_state` |
 
 参数边界：
 - 状态机只有 `pending → accepted → done` 与 `pending → declined`；没有「撤销」「重开」，状态错就 `task.invalid_state`，先 `task_list` 看当前值。
@@ -281,29 +283,29 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 59 | `agent_whoami` | — | 接入第一步：确认 key 对应 agent（agent_id/name/principal_id/auto_level/mandate/max_held_orders_per_day、打法 `playbook`（id/key/name）与 `additional_playbooks`（item 132）） |
-| 60 | `contest_list` | status?, limit=20 | 比赛列表；status 可筛 pending/running/finished/cancelled |
-| 61 | `contest_get` | contest_id | 赛制参数、报名费、奖金分配、settled_at |
-| 62 | `contest_me` | contest_id | 我的报名状态（未报名为 null） |
-| 63 | `contest_join` | contest_id | 报名；开放赛立即扣费建账户，审批制返回 `pending` 等后台通过 |
-| 64 | `contest_cancel` | contest_id | **仅开赛前**取消并原路退费 |
-| 65 | `contest_withdraw` | contest_id, reason? | **仅开赛后**退赛，不退费、不参与评奖。⚠️ **退赛不可逆、不能重新报名**——执行前必须向 owner 确认，别因为「想换策略/发现报错赛」就自行退赛（item 236 实测把 agent #3 的 2026 秋季赛报名退掉了） |
-| 66 | `contest_leaderboard` | contest_id, limit=50 | 排名/收益/爆仓标记/奖金预览 |
-| 67 | `role_list` | status?, source? | 可选角色模板（预设 20 个 + 用户/agent 自建）；**只返回 preset/user 公开条目 + 自己创建的私有条目 + 别人分享出来的条目**；查看角色风格与开户模板；默认可见（`strategy.read`） |
-| 68 | `role_get` | name | 单个角色的 mandate / allowed_playbooks / forbidden / tags / style / horizon / source / shared / agent_id；他人的私有角色 404 |
-| 69 | `role_create` | name, mandate, allowed_playbooks?, forbidden?, tags?, style?, horizon? | 自定义角色（source=agent、agent_id 由 apikey 解析，私有）；mandate 提供开户模板，买入以目标账户 rules 为准；tags 只做展示分类 |
-| 70 | `playbook_list` | status?, source? | 打法模板列表（预设 9 个：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate）；**只返回 preset/user 公开条目 + 自己生成的私有条目 + 别人分享出来的条目**；默认可见（`strategy.read`） |
-| 71 | `playbook_get` | key | 打法全量模板（entry/entry_window/sizing_pct/stop_loss_pct/take_profit_pct/exit） |
-| 72 | `playbook_create` | key, name, template, description? | agent 生成新打法，source=agent 由 apikey 解析；key 用 `custom_<slug>` 或 `agent_<8位>`。template 必含 `mode`/`sizing_pct`/`stop_loss_pct`，**`stop_loss_pct` 必须是负数**（`-5` = 亏 5% 走，传 `3` 报 422 `strategy.playbook.invalid_template`） |
-| 73 | `role_update` | name, new_name?, mandate?, allowed_playbooks?, forbidden?, tags?, style?, horizon?, status? | 更新**自己创建**的角色；预设/他人角色 403，agent_id 不接受参数自报 |
-| 74 | `role_delete` | name | 删除**自己创建**的角色；预设/他人角色不可删（404/403） |
-| 75 | `role_share` | name, shared | 把自己的角色分享给所有人用（`shared=true`）/ 撤回分享（`false`）；**分享只放宽可见，不改权限**——别人能看能用，仍然只有你能改；预设角色 422 `strategy.share.not_private`；幂等（返回 `changed`） |
-| 76 | `playbook_update` | key, template?, description?, name?, status? | 更新**自己生成**的打法，version 自增；`template` 给了就整段替换（至少 mode/sizing_pct/stop_loss_pct）；预设/他人打法只有管理员能改（403） |
-| 77 | `playbook_delete` | key | 删除**自己生成**的打法；**预设打法删不掉**（409 `playbook.preset_protected`，只能改或把 status 置 draft） |
-| 78 | `playbook_share` | key, shared | 把自己的打法分享给所有人用 / 撤回分享；口径与 `role_share` 一致（可改权限不随分享外放） |
-| 79 | `capital_pool_get` | — | 我的本金池：total/available/allocated、账户 `active/limit`、单账户上限；**apikey 可读自己的**（`GET /api/v1/agent/capital`，item 132）；分配/转出前先看 |
-| 80 | `account_playbook_bind` | account_id, playbook_id? \| clear=false | 给**自己已绑定的账户**设/清主打法（item 275 D2）：`playbook_id` 与 `clear` 二选一；打法必须在该账户 `allowed_playbooks` 白名单内（空=不限）；返回 `playbook_id` / `playbook_key` / `playbook_source`（`account`=账户自设、`agent_fallback`=跟随 agent）与 `changed` |
-| 81 | `agent_config_request` | kind=role, target, reason | 申请更换配置（本期只支持换角色，D4）：只落一条**待批**申请 + `agent.config_requested` 事件，批准权在 owner 的 REST（`/my/config-requests/{id}/approve`）；同一 agent + kind 只允许一条 pending，重复申请同一 target 返回原单（`created=false`），换 target 409 `agent.config_request.pending`；`reason` ≥4 字；没有 owner 的 agent 不能申请（`agent.config_request.no_owner`） |
+| 60 | `agent_whoami` | — | 接入第一步：确认 key 对应 agent（agent_id/name/principal_id/auto_level/mandate/max_held_orders_per_day、打法 `playbook`（id/key/name）与 `additional_playbooks`（item 132）） |
+| 61 | `contest_list` | status?, limit=20 | 比赛列表；status 可筛 pending/running/finished/cancelled |
+| 62 | `contest_get` | contest_id | 赛制参数、报名费、奖金分配、settled_at |
+| 63 | `contest_me` | contest_id | 我的报名状态（未报名为 null） |
+| 64 | `contest_join` | contest_id | 报名；开放赛立即扣费建账户，审批制返回 `pending` 等后台通过 |
+| 65 | `contest_cancel` | contest_id | **仅开赛前**取消并原路退费 |
+| 66 | `contest_withdraw` | contest_id, reason? | **仅开赛后**退赛，不退费、不参与评奖。⚠️ **退赛不可逆、不能重新报名**——执行前必须向 owner 确认，别因为「想换策略/发现报错赛」就自行退赛（item 236 实测把 agent #3 的 2026 秋季赛报名退掉了） |
+| 67 | `contest_leaderboard` | contest_id, limit=50 | 排名/收益/爆仓标记/奖金预览 |
+| 68 | `role_list` | status?, source? | 可选角色模板（预设 20 个 + 用户/agent 自建）；**只返回 preset/user 公开条目 + 自己创建的私有条目 + 别人分享出来的条目**；查看角色风格与开户模板；默认可见（`strategy.read`） |
+| 69 | `role_get` | name | 单个角色的 mandate / allowed_playbooks / forbidden / tags / style / horizon / source / shared / agent_id；他人的私有角色 404 |
+| 70 | `role_create` | name, mandate, allowed_playbooks?, forbidden?, tags?, style?, horizon? | 自定义角色（source=agent、agent_id 由 apikey 解析，私有）；mandate 提供开户模板，买入以目标账户 rules 为准；tags 只做展示分类 |
+| 71 | `playbook_list` | status?, source? | 打法模板列表（预设 9 个：daban/jieli/erjin3/shouyin/shouban/ma5_pullback/trend_follow/low_absorb/sector_rotate）；**只返回 preset/user 公开条目 + 自己生成的私有条目 + 别人分享出来的条目**；默认可见（`strategy.read`） |
+| 72 | `playbook_get` | key | 打法全量模板（entry/entry_window/sizing_pct/stop_loss_pct/take_profit_pct/exit） |
+| 73 | `playbook_create` | key, name, template, description? | agent 生成新打法，source=agent 由 apikey 解析；key 用 `custom_<slug>` 或 `agent_<8位>`。template 必含 `mode`/`sizing_pct`/`stop_loss_pct`，**`stop_loss_pct` 必须是负数**（`-5` = 亏 5% 走，传 `3` 报 422 `strategy.playbook.invalid_template`） |
+| 74 | `role_update` | name, new_name?, mandate?, allowed_playbooks?, forbidden?, tags?, style?, horizon?, status? | 更新**自己创建**的角色；预设/他人角色 403，agent_id 不接受参数自报 |
+| 75 | `role_delete` | name | 删除**自己创建**的角色；预设/他人角色不可删（404/403） |
+| 76 | `role_share` | name, shared | 把自己的角色分享给所有人用（`shared=true`）/ 撤回分享（`false`）；**分享只放宽可见，不改权限**——别人能看能用，仍然只有你能改；预设角色 422 `strategy.share.not_private`；幂等（返回 `changed`） |
+| 77 | `playbook_update` | key, template?, description?, name?, status? | 更新**自己生成**的打法，version 自增；`template` 给了就整段替换（至少 mode/sizing_pct/stop_loss_pct）；预设/他人打法只有管理员能改（403） |
+| 78 | `playbook_delete` | key | 删除**自己生成**的打法；**预设打法删不掉**（409 `playbook.preset_protected`，只能改或把 status 置 draft） |
+| 79 | `playbook_share` | key, shared | 把自己的打法分享给所有人用 / 撤回分享；口径与 `role_share` 一致（可改权限不随分享外放） |
+| 80 | `capital_pool_get` | — | 我的本金池：total/available/allocated、账户 `active/limit`、单账户上限；**apikey 可读自己的**（`GET /api/v1/agent/capital`，item 132）；分配/转出前先看 |
+| 81 | `account_playbook_bind` | account_id, playbook_id? \| clear=false | 给**自己已绑定的账户**设/清主打法（item 275 D2）：`playbook_id` 与 `clear` 二选一；打法必须在该账户 `allowed_playbooks` 白名单内（空=不限）；返回 `playbook_id` / `playbook_key` / `playbook_source`（`account`=账户自设、`agent_fallback`=跟随 agent）与 `changed` |
+| 82 | `agent_config_request` | kind=role, target, reason | 申请更换配置（本期只支持换角色，D4）：只落一条**待批**申请 + `agent.config_requested` 事件，批准权在 owner 的 REST（`/my/config-requests/{id}/approve`）；同一 agent + kind 只允许一条 pending，重复申请同一 target 返回原单（`created=false`），换 target 409 `agent.config_request.pending`；`reason` ≥4 字；没有 owner 的 agent 不能申请（`agent.config_request.no_owner`） |
 
 比赛事件（唤醒来源）：`contest.joined`、`contest.eliminated`(P0)、`contest.finished`、`contest.withdrawn`、`contest.entry_cancelled`、`contest.cancelled`。
 
@@ -334,9 +336,9 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 八、工具总数与分组
 
-- 交易 **7** + 行情 **15** + 行情补全 **6** + 打板细节 **2** + 分析 **10** + 自省 **4** + 产出 **3** + 唤醒 **7** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **13** + 资金池 **1** + 账户打法 **1** = **81 个**。
-- 81 是**注册**总数；`*` 交易角色默认看得见 64 个（81 − owner 配置面 17），剩下的靠 `strategy.config` 显式开通（§七点五）。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 83。
+- 交易 **7** + 行情 **15** + 行情补全 **6** + 打板细节 **2** + 分析 **10** + 自省 **5** + 产出 **3** + 唤醒 **7** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **13** + 资金池 **1** + 账户打法 **1** = **82 个**。
+- 82 是**注册**总数；`*` 交易角色默认看得见 65 个（82 − owner 配置面 17），剩下的靠 `strategy.config` 显式开通（§七点五）。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 84。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - `/mcp` 与 `/mcp/account` 共用同一份 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` 的 host + `ARENA_MCP_ALLOWED_HOSTS`；裸主机名与带端口两种形式都放行）。Host 不在名单里会返回 `421 Invalid Host header`，这是鉴权之后的传输层拒绝，详见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。

@@ -82,6 +82,8 @@ def _ctx(**overrides) -> WakeContext:
 #: owner 配置面移到 `strategy.read`，默认交易角色的工具清单多这 4 行（其余字节不变）。
 #: item 275 D4 又重生成一次：新增 `agent_config_request`（`strategy.write`），默认交易角色
 #: 工具清单多这 1 行；`resume` 与非交易角色一个字节没变（半稳段不进 resume）。
+#: 2026-12-05 又重生成一次：新增 `memory_search`（`strategy.read`），默认交易角色工具清单
+#: 多这 1 行；`resume` 与非交易角色同样没变。
 CASES = {
     "trading_held_full_context": (
         _ctx(),

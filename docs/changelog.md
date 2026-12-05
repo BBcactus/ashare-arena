@@ -11,6 +11,18 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：记忆检索工具 `memory_search`（自主进化 Phase 3 · 片 C）（2026-12-05）
+
+- **为什么**：agent 的记忆已经是 `MEMORY.md` 索引 + `memory/<topic>.md` 主题文件（item 435 结构化），但做决定前只能整目录 Read/Grep，翻不全、也容易只看到最近改过的那份；缺一个「按关键词 / 标签 / 状态」的确定性检索入口，让 agent 先接上自己记过的结论（风控口径、踩过的坑、某只票的判断）再决策。
+- **改了什么**：
+  - **检索纯函数**（`backend/app/agent/domain/memory_search.py`，新）：自写轻量 frontmatter 解析（只认 `key: value` 单行，不引 PyYAML；未闭合 `---` 视为正文，宁可搜不到也不把说明当字段吃掉）+ `MEMORY.md` 索引导航（`[[slug|主题名]] YYYY-MM-DD — 描述` 兜底标题与 description，索引本身不参与检索）。匹配口径：关键词子串、不区分大小写（`re.IGNORECASE`，只扫标题 / description / 正文，不做分词与语义检索）；tags 多标签 **AND**、大小写不敏感；status 精确匹配，缺省 `active`，非法值抛 `InvalidArgument`（不静默返回空结果）；排序 score = 标题 5 + description 3 + 正文命中次数（封顶 10），同分按 path；`snippet` 取正文首个命中点前后各 40 字、折叠空白、上限 160 字，正文没命中回 description。
+  - **用例 `SearchMemoryFiles`**（`backend/app/agent/application/memory_search.py`，新）：只读 `list_memory_files(agent_id)`，归属只来自路径/凭据校验，**不跨 agent**；只搜 `memory/**/*.md`，排除 `MEMORY.md`（索引）、`AGENTS.md` / `SOUL.md`（工作区约定）、`*.server.md`（409 冲突副本，避免同一结论命中两次）。返回 `{query, tags, status, items[{path,slug,title,description,tags,status,updated,related,snippet,score}], count, scanned, scope}`，**不返回全文**——agent 按命中 `path` 自己 Read 本地文件（正文以本地为准，与记忆文件同步口径一致）。
+  - **REST**（`backend/app/agent/api/routes.py`）：`GET /api/v1/agents/{agent_id}/memory/search`，`q` 必填（1–200 字）、`tags` 重复查询参数、`status`、`limit` 1–100；`_require_own_agent` 越权 404（不泄露存在性），返回仍包 `{fact,gap,evidence,as_of}`。
+  - **MCP 工具**（`backend/app/agent/api/mcp_server.py`）：`memory_search(q, tags?, status?, limit=20)` 归「自省类」第 45 个；agent_id 从 `/api/v1/agent/me` 取（`_my_agent_id`，agent 不能自报），SERVER instructions 加一句「做判断前 `memory_search` 查自己以前记过的结论」。
+  - **注册面同步**：`app/agent/domain/tool_capabilities.py` 的 `STRATEGY_READ_TOOLS`（默认交易角色可见，不占 owner 配置面）；`docs/mcp-tools.md` §五加行并整体后移编号、总数 81→82（自省 4→5，默认可见 64→65，含账户 server 合计 84）；根 `CLAUDE.md` 工具数；`backend/tests/test_mcp_tools_inventory.py` 的 `EXPECTED_TOOL_COUNT` 与 `NEW_TOOLS` / `REQUIRED_ARGS`。
+- **验证**（2026-12-05，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：`pytest tests/test_memory_search.py tests/test_mcp_tools_inventory.py tests/test_role_gate.py tests/test_memory_files.py tests/test_my_memory_files.py -q` → **221 passed**（含新增 15 个检索用例：frontmatter 解析、关键词三处命中/大小写、tags AND、status 默认与显式、空结果、只读、REST 归属 404 与重复 `tags` 参数）；`ruff check` 改动文件 → **All checks passed**；`mypy` 两个新模块 → **no issues**；`python scripts/check_docs.py` → **0 error 0 warning**；`python -m scripts.check_changelog_monotonic` 通过。新增工具让默认交易角色的 prompt 工具清单多一行，按既有流程重生成 `backend/tests/prompt_golden.json`（只有 3 个交易 case 的 `full` 多 `- \`memory_search\`` 一行，`resume` 与非交易角色未变）。
+- **未做**：不上语义检索 / 向量库 / embedding（确定性关键词匹配，同样查询永远同样结果，便于复盘）；不搜 `MEMORY.md` 索引与工作区文件；`status` 一次只能查一档（要看旧账分别传 `archived` / `outdated`）；不做分页（命中上限 100，超了收窄关键词）。
+
 ### ✅ 已落地：记忆文件结构化 + AGENTS.md 随模板版本更新（item 435）（2026-12-05）
 
 - **为什么**（item 435）：记忆文件是纯文本堆，agent 只能顺序翻，不能按主题检索、看不出主题之间的关联；同时 `AGENTS.md` 只在首次连接下发，listener 升级后存量 workdir 一直用老模板（旧模板甚至还在教「每天全量整理」），agent 每天把全部主题翻一遍，over-maintenance。

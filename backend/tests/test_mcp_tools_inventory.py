@@ -38,7 +38,8 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 只读 capital_pool_get。2026-11-30 item 275 D2 新增账户级主打法绑定：76 → 77。
 #: 2026-11-30 item 275 D4 新增换角色申请 agent_config_request：77 → 78。
 #: 2026-12-02 行情观测补齐 depth_get / speed_get / sector_speed_get：78 → 81。
-EXPECTED_TOOL_COUNT = 81
+#: 2026-12-05 记忆检索 memory_search（自主进化 Phase 3 片 C）：81 → 82。
+EXPECTED_TOOL_COUNT = 82
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -93,6 +94,8 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "account_playbook_bind": ("PUT", "/api/v1/agent/accounts/{account_id}/playbook"),
     # item 275 D4：申请换角色（只提申请，批准权在 owner）
     "agent_config_request": ("POST", "/api/v1/agent/config-requests"),
+    # 自主进化 Phase 3 片 C：检索自己的主题记忆（只读）
+    "memory_search": ("GET", "/api/v1/agents/{agent_id}/memory/search"),
 }
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
@@ -128,6 +131,7 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
         "target": "稳健打板手",
         "reason": "研究角色需要开仓权限",
     },
+    "memory_search": {"q": "风控"},
 }
 
 
@@ -195,7 +199,7 @@ async def test_catalog_read_tools_registered_and_default_visible() -> None:
     assert CATALOG_READ_TOOLS <= names
     assert all(TOOL_CAPABILITIES[name] == CAP_STRATEGY_READ for name in CATALOG_READ_TOOLS)
     assert CATALOG_READ_TOOLS & OWNER_CONFIG_TOOLS == set()
-    assert EXPECTED_TOOL_COUNT == 81
+    assert EXPECTED_TOOL_COUNT == 82
 
 
 async def test_all_new_tools_registered() -> None:
