@@ -2,7 +2,7 @@
 title: MCP 工具清单
 aliases: [MCP Tools, 工具清单]
 status: stable
-updated: 2026-12-04
+updated: 2026-12-06
 tags: [doc/spec, domain/agent]
 code_anchor: [backend/app/agent/api/mcp_server.py]
 ---
@@ -506,10 +506,16 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
   `sh600000` / `600000` 算同一票）：`{"600000": 0}` = 该票 0 条主记录、`{"600000": 2}` = 2 条。
   **空对象有两种语义，消费方别混读**：正常路径 = 目标日每只票都恰好 1 条（全部正常）；
   `no_target_rows` 跳过分支（见下）= **未经校验**（本批没有目标日明细，无从统计）。
-  **不改变派生结果**：0 条仍让该票无个股统计、市场家数少算，≥2 条仍会在
-  `replace_lhb_derived` 按归一 code 去重时只留第一条个股统计（营业部统计按归一
-  `(code, 席位)` 去重、混写时后一桶金额不计；全市场金额按每条 primary 求和，家数按
-  未归一 code 集合计——同写法算一家、混写算两家）；同时记 warning 点名 `code×条数`。
+  **派生统计按归一 code 建键**（2026-12-06 P10）：`stock_stats` / `market_stat` /
+  `org_stats` 统一按归一 code 去重 primary、留第一条（与仓储去重键一致）——0 条仍让该票
+  无个股统计、市场家数少算；≥2 条 / 混写不再出现「同一票两行被仓储静默吞掉」，家数算
+  一家、金额与营业部桶不重复计，`stats` 是去重后的行数（正常重写时与库内目标日行数一致；
+  `no_target_rows` 分支 `stats=0` 且库内既有行保留）。**raw 层不做归一**：
+  `lhb_record.code` / `lhb_seat.code` 按 `LhbDetail.code` 原样写；但唯一在线适配器
+  `EastmoneyAdapter.parse_lhb_detail` 解析时已 `normalize_code`（`eastmoney.py:1412`），
+  正常采集链路 raw 也是 6 位，混写只可能来自非东财导入 / `db_snapshot` 回放 / 未来适配器——
+  派生层按归一 code 统计与去重是**防御性契约**，不是修复线上可观测的混写；异常同时记
+  warning 点名 `code×条数`。
 - `seats_empty`（P9 新增）：本批明细非空但**未写入任何席位行**的 0/1 标记（`1` = 本批
   `seats == 0`，明细按「无席位」写入；`0` = 有席位行）。**只报事实、不归因**：席位行为 0
   可能是东财席位报表为空 / 未发布，也可能是席位缺名被丢弃或 `TRADE_ID` 归属不上（见

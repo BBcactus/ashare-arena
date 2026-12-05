@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import inspect
-from datetime import date
+from datetime import date, datetime
 
 import pytest
 
@@ -136,6 +136,70 @@ def test_template_satisfies_runtime_protocols() -> None:
     template = TemplateAdapter()
     for proto in PROTOCOLS:
         assert isinstance(template, proto), f"TemplateAdapter 不是 {proto.__name__}"
+
+
+def test_sync_repository_declares_replace_lhb_derived_and_template_stubs_it() -> None:
+    """`SyncLhb` 调用的 `replace_lhb_derived` 必须在 Protocol 里声明、模板里有 stub。
+
+    P9 复审登记的缺口：`SyncRepository` 只声明了 `replace_lhb`，实现类多出的方法
+    让 `isinstance` 契约失真（`test_template_satisfies_runtime_protocols` 覆盖不到）。
+    这里锁三件事：Protocol 的方法面包含它、`TemplateAdapter` 通过 runtime_checkable
+    的 `isinstance`、stub 以 `NotImplementedError` 占位而不是静默返回空。**签名**
+    一致性由下一条用例锁（`isinstance` 只查方法名存在，不查参数）。
+    """
+    import asyncio
+
+    from app.marketdata.domain.ports import SyncRepository
+
+    assert "replace_lhb_derived" in _protocol_methods(SyncRepository)
+    template = TemplateAdapter()
+    assert isinstance(template, SyncRepository)  # runtime_checkable：方法齐备才算
+    with pytest.raises(NotImplementedError, match="replace_lhb_derived"):
+        asyncio.run(
+            template.replace_lhb_derived(
+                date(2026, 11, 25),
+                stock_stats=[],
+                market_stat=None,
+                orgs=[],
+                ingested_at=datetime(2026, 11, 25, 17, 0),
+            )
+        )
+
+
+def test_sync_repository_replace_lhb_derived_signatures_stay_in_sync() -> None:
+    """Protocol / 实现 / stub 的 `replace_lhb_derived` 签名必须一致。
+
+    runtime_checkable 的 `isinstance` 只查方法名存在，不查参数名、参数种类与默认值；
+    任一方的关键字参数改名/改序/去掉 KEYWORD_ONLY 都在这里红。比较 `self` 之后的
+    参数名序列、`inspect.Parameter.kind` 与默认值（三方都无默认值）。
+    """
+    from app.marketdata.domain.ports import SyncRepository
+    from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
+
+    def shape(method) -> list[tuple[str, object, object]]:
+        return [
+            (param.name, param.kind, param.default)
+            for param in inspect.signature(method).parameters.values()
+            if param.name != "self"
+        ]
+
+    protocol = shape(SyncRepository.replace_lhb_derived)
+    implementation = shape(SqlSyncRepository.replace_lhb_derived)
+    stub = shape(TemplateAdapter.replace_lhb_derived)
+    assert protocol == implementation == stub
+    assert [name for name, _, _ in protocol] == [
+        "trade_date",
+        "stock_stats",
+        "market_stat",
+        "orgs",
+        "ingested_at",
+    ]
+    assert {
+        name
+        for name, kind, _ in protocol
+        if kind is inspect.Parameter.KEYWORD_ONLY
+    } == {"stock_stats", "market_stat", "orgs", "ingested_at"}
+    assert all(default is inspect.Parameter.empty for _, _, default in protocol)
 
 
 @pytest.mark.asyncio

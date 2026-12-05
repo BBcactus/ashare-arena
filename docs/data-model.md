@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-04
+updated: 2026-12-06
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -629,7 +629,7 @@ ingested_at         timestamptz
 > **历史对比/回测**：现在整表都是元，直接用；不需要再 ×1e8。再出现亿元量级只可能是新写入
 > 绕过了上面两道守卫（例如用裸 SQL 的一次性 importer），跑一遍脚本的 dry-run 就能盘点出来。
 
-### lhb_record / lhb_seat / lhb_org（龙虎榜原始三表）
+### lhb_record / lhb_seat（龙虎榜原始两表）
 
 ```
 lhb_record        -- 每日龙虎榜：一股可能多条上榜记录
@@ -665,8 +665,10 @@ ingested_at     timestamptz
 ```
 > 席位当天身份是时点事实，按日快照存，**不按席位名归一后覆盖历史**——营业部会改名、会换席位号，覆盖会毁掉可回溯性。
 
+### lhb_org / lhb_stock_stat / lhb_market_stat / lhb_seat_stats / lhb_seat_alias / lhb_alias_seat / lhb_alias_profile（龙虎榜派生表）
+
 ```
-lhb_org           -- 机构专用席位的按原因汇总
+lhb_org           -- 机构专用席位的按原因汇总（派生表：`replace_lhb_derived` 整日删写）
 trade_date      date PK
 code            text PK
 explanation     text PK         -- 上榜原因
@@ -676,8 +678,6 @@ buy_times / sell_times          int
 is_primary      bool
 ingested_at     timestamptz
 ```
-
-### lhb_stock_stat / lhb_market_stat / lhb_seat_stats / lhb_seat_alias / lhb_alias_seat / lhb_alias_profile（龙虎榜派生六表）
 
 ```
 lhb_stock_stat    -- 个股维度派生（PK: trade_date, code）
@@ -734,7 +734,13 @@ last_active         date
 source / confidence text / Decimal(7,4)
 updated_at / ingested_at        timestamptz
 ```
-> 派生表都能从原始三表重算：**原始表不可改，派生表可重建**。派生逻辑改了就重跑，不改原始记录。
+> 派生表都能从原始两表重算：**原始表不可改，派生表可重建**。派生逻辑改了就重跑，不改原始记录。
+> **code 口径（2026-12-06 P10）**：raw 层不做归一，按 `LhbDetail.code` 原样写；但唯一在线
+> 适配器 `EastmoneyAdapter.parse_lhb_detail` 解析时已 `normalize_code`（`eastmoney.py:1412`），
+> 正常采集链路 raw 也是 6 位。混写只可能来自非东财导入 / `db_snapshot` 回放 / 未来适配器。
+> 派生表（`lhb_stock_stat` / `lhb_org`）的 `code` 与去重键统一按 `normalize_code`——同一票混写
+> `sh600000` / `600000` 在派生统计里算一家，家数 / 金额 / 营业部桶只留第一条 primary、不重复计；
+> 这是**防御性契约**，不是修复线上可观测的混写。
 
 `lhb_seat_stats` / `lhb_alias_profile` 的刷新口径（jobs `seat-stats`，每日 20:05；回填
 `backend/scripts/backfill_lhb_seat_stats.py`）：

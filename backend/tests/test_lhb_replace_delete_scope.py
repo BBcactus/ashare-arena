@@ -22,7 +22,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 
 from app.marketdata.domain.models import LhbDetail, LhbSeat
 from app.marketdata.infrastructure import models as orm
@@ -343,6 +343,85 @@ async def test_stray_segment_on_conflict_updates_existing_same_pk_row():
 
         records, _ = await _snapshot()
         assert records == {(STRAY, "S1"): "顺带日新行"}
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_mixed_batch_with_duplicate_keys_keeps_stray_outside_rows():
+    """目标日 + 顺带日混合且批内**重复主键**：目标日整日替换、顺带日仍只精确替换本批键。
+
+    P8/P9 组合锁：重复键先整体去重（保留第一条）再分「目标日整日删 + 顺带日精确删」，
+    两层删除面不因批内重复而扩大。旧实现（P8 前）按本批全部日期整日 DELETE，顺带日
+    `S2` 与其席位会被带走 → 红；去重前的实现还会在分块 INSERT 上撞主键。
+    """
+    await _require_db()
+    await _cleanup()
+    try:
+        await _seed(
+            _row(TARGET, "A1", "目标日旧行"),
+            _row(TARGET, "A2", "目标日仅库内"),
+            _row(STRAY, "S1", "顺带日旧行"),
+            _row(STRAY, "S2", "顺带日仅库内"),
+            _seat_row(TARGET, "A2", 1, "目标日仅库内席位"),
+            _seat_row(STRAY, "S2", 1, "顺带日仅库内席位"),
+        )
+
+        written = await _replace(
+            [
+                _detail("A1", name="目标日新行"),
+                _detail("A1", name="目标日重复行"),  # 同批重复主键：去重保留第一条
+                _detail("S1", day=STRAY, name="顺带日新行"),
+                _detail("S1", day=STRAY, name="顺带日重复行"),
+            ]
+        )
+
+        records, seats = await _snapshot()
+        assert records == {
+            (TARGET, "A1"): "目标日新行",
+            (STRAY, "S1"): "顺带日新行",
+            (STRAY, "S2"): "顺带日仅库内",
+        }
+        assert seats == {(STRAY, "S2", "buy", 1): "顺带日仅库内席位"}
+        assert written == (2, 0)  # 去重后：目标日 1 条 + 顺带日 1 条、无席位
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_cross_chunk_duplicate_keys_are_deduped_before_chunked_write():
+    """>1000 行（跨分块）重复主键：整体去重后再分块写，不撞主键、保留第一条。
+
+    目标日段是普通 INSERT（刚整日删空，无需 ON CONFLICT）；若去重发生在分块之后，
+    第 2 块里与第 1 块同键的行会抛 `UniqueViolationError`，整批失败。这里让重复键
+    **跨块**（第 0 行与第 1000 行同键）并再补一条同块重复，断言写入 1200 行、值取首条。
+
+    锁行为（非本片回归）：去重早于分块是既有实现（issue #241），P8/P9 之前也绿；
+    去重引入前的实现会红。
+    """
+    await _require_db()
+    await _cleanup()
+    try:
+        unique = 1200  # > _CHUNK(1000)：目标日写入至少跨两块
+        details = [_detail(f"T{index:04d}", name="首写") for index in range(unique)]
+        details.insert(1000, _detail("T0000", name="跨块重复"))  # 与第 1 块首行同键
+        details.append(_detail("T0001", name="同块重复"))
+
+        written = await _replace(details)
+
+        assert written == (unique, 0)  # 去重后 1200 条、无席位
+        async with session_scope() as session:
+            count = (
+                await session.execute(
+                    select(func.count())
+                    .select_from(orm.LhbRecord)
+                    .where(orm.LhbRecord.trade_date == TARGET)
+                )
+            ).scalar_one()
+        assert count == unique
+        records, _ = await _snapshot()
+        assert records[(TARGET, "T0000")] == "首写"  # 首条胜出，不是「跨块重复」
+        assert records[(TARGET, "T0001")] == "首写"
     finally:
         await _cleanup()
 

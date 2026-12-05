@@ -227,6 +227,191 @@ async def test_all_stray_batch_preserves_target_derived_rows(
 
 
 @pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_mixed_batch_rewrites_target_derived_and_preserves_stray_derived(
+    caplog: pytest.LogCaptureFixture,
+):
+    """目标日 + 顺带日混合（批内含重复主键）：派生只重写目标日，顺带日派生行原样保留。
+
+    真库版组合锁（假 repo 版见 `test_lhb_sync_window.py::
+    test_mixed_trade_dates_rewrites_only_target_day_derived`）：P2-2 之前 `SyncLhb`
+    按 `derive_lhb_by_day` 的每个交易日各调一次 `replace_lhb_derived`，把顺带日既有
+    派生行整日删掉重写——本用例在顺带日个股统计与 `record_count=7` 上红。raw 层同时
+    锁 P8 删除面：目标日整日替换、顺带日只精确替换本批键。
+    """
+    await _require_db()
+    await _cleanup()
+    try:
+        await _seed(
+            _raw_row(TARGET, "A1", "目标日旧行"),
+            _raw_row(STRAY, "S1", "顺带日旧行"),
+            _raw_row(STRAY, "S2", "顺带日仅库内"),
+            _stock_stat(TARGET, "600000", "A1"),
+            _stock_stat(STRAY, "600002", "S1"),
+            _org(TARGET, "600000"),
+            _org(STRAY, "600002"),
+            _market(TARGET, 99),
+            _market(STRAY, 7),
+        )
+
+        with caplog.at_level(logging.WARNING):
+            result = await _run(
+                [
+                    _detail("B1", code="600001", name="目标日新行"),
+                    _detail("B1", code="600001", name="目标日重复行"),  # 重复键：保留第一条
+                    _detail("S3", day=STRAY, code="600002", name="顺带日新行"),
+                ]
+            )
+
+        raw, stats, orgs, market = await _snapshot()
+        # raw：目标日整日替换（A1 被带走）；顺带日只精确替换本批键——S1 不在本批、留下，
+        # S3 新增；重复键在用例入口去重，B1 只写一条。
+        assert raw == {
+            (TARGET, "B1"): "目标日新行",
+            (STRAY, "S1"): "顺带日旧行",
+            (STRAY, "S2"): "顺带日仅库内",
+            (STRAY, "S3"): "顺带日新行",
+        }
+        # 派生：目标日整日重写（旧行被带走；本批无席位 → org 空）；顺带日不写不删。
+        assert stats == {(TARGET, "600001"): "B1", (STRAY, "600002"): "S1"}
+        assert orgs == {(STRAY, "600002", "机构专用"): Decimal(1)}
+        assert market == {TARGET: 1, STRAY: 7}
+        assert result.fact is not None
+        assert result.fact["records"] == 2  # 重复键已在用例入口去重（B1 + S3）
+        assert result.fact["stats"] == 1
+        assert result.fact["market"] == 1
+        messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        assert any(
+            "非目标交易日" in message and STRAY.isoformat() in message
+            for message in messages
+        ), f"未找到点名顺带日的 warning，实际日志：{messages}"
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_all_stray_batch_keeps_target_and_updates_only_batch_stray_rows(
+    caplog: pytest.LogCaptureFixture,
+):
+    """全顺带日组合锁：两层都跳过目标日；顺带日 raw 只精确替换本批键、派生一行不动。
+
+    旧实现（P8 前的 raw 层 / P9 前的派生层）会把目标日整日删空；P8 前的 raw 层还会
+    按本批全部日期整日 DELETE，顺带日不在本批的 `S2` 也会被带走 → 均红。
+    """
+    await _require_db()
+    await _cleanup()
+    try:
+        await _seed(
+            _raw_row(TARGET, "A1", "目标日旧行"),
+            _raw_row(STRAY, "S1", "顺带日旧行"),
+            _raw_row(STRAY, "S2", "顺带日仅库内"),
+            _stock_stat(TARGET, "600000", "A1"),
+            _stock_stat(STRAY, "600002", "S1"),
+            _org(TARGET, "600000"),
+            _org(STRAY, "600002"),
+            _market(TARGET, 99),
+            _market(STRAY, 7),
+        )
+
+        with caplog.at_level(logging.WARNING):
+            result = await _run([_detail("S1", day=STRAY, name="顺带日新行")])
+
+        raw, stats, orgs, market = await _snapshot()
+        assert raw == {
+            (TARGET, "A1"): "目标日旧行",  # 目标日守卫：不整日删
+            (STRAY, "S1"): "顺带日新行",  # 顺带日只精确替换本批键
+            (STRAY, "S2"): "顺带日仅库内",  # 不在本批 → 留下
+        }
+        # 派生层整体跳过：两天的既有派生行都原样保留。
+        assert stats == {(TARGET, "600000"): "A1", (STRAY, "600002"): "S1"}
+        assert orgs == {
+            (TARGET, "600000", "机构专用"): Decimal(1),
+            (STRAY, "600002", "机构专用"): Decimal(1),
+        }
+        assert market == {TARGET: 99, STRAY: 7}
+        assert result.fact is not None
+        assert result.fact["stats"] == 0
+        assert result.fact["market"] == 0
+        assert result.fact["orgs"] == 0
+        messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        assert any(
+            "no_target_rows" in message and TARGET.isoformat() in message
+            for message in messages
+        ), f"未找到点名目标日与 no_target_rows 的 warning，实际日志：{messages}"
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_empty_batch_keeps_target_raw_and_derived_rows():
+    """空批：`SyncLhb` 在上游返回空列表时提前返回，不触碰任何行。
+
+    锁行为（非本片回归）：提前返回（`missing`，「尚未发布」）在 P8/P9 之前就有，
+    旧实现同样绿；仓储层的空批守卫另见
+    `test_lhb_replace_delete_scope.py::test_empty_batch_touches_nothing`。
+    """
+    await _require_db()
+    await _cleanup()
+    try:
+        await _seed(
+            _raw_row(TARGET, "A1", "目标日旧行"),
+            _stock_stat(TARGET, "600000", "A1"),
+            _org(TARGET, "600000"),
+            _market(TARGET, 99),
+        )
+
+        result = await _run([])
+
+        raw, stats, orgs, market = await _snapshot()
+        assert raw == {(TARGET, "A1"): "目标日旧行"}
+        assert stats == {(TARGET, "600000"): "A1"}
+        assert orgs == {(TARGET, "600000", "机构专用"): Decimal(1)}
+        assert market == {TARGET: 99}
+        assert result.fact is None
+        assert result.gap is not None and "尚未发布" in result.gap
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_stray_day_dirty_primary_code_does_not_break_target_batch():
+    """顺带日 primary 脏 code 不拖垮整批：派生只做目标日，顺带日不进入派生计算。
+
+    P10 首版 `SyncLhb` 用 `derive_lhb_by_day(details)[target]`，会把批次里**所有**交易日
+    都派生一遍——顺带日某条 primary 的 code 非法时，`_primary_details` 的
+    `normalize_code` 抛 `InvalidArgument`，raw 已写但未 commit，整批回滚（基线不归一、
+    能落库）。修复后只派生 `target_details`：raw 目标日整日替换、顺带日按主键精确替换
+    （脏 code 原样落 raw），派生只写目标日，无异常。生产暂不可达（东财适配器先归一且按
+    请求日盖章），这是上游混源 / 回放 / 未来适配器的契约防护。
+    """
+    await _require_db()
+    await _cleanup()
+    try:
+        await _seed(_raw_row(TARGET, "A1", "目标日旧行"))
+
+        result = await _run(
+            [
+                _detail("B1", code="600001", name="目标日新行"),
+                _detail("S9", day=STRAY, code="bad!!code", name="顺带日脏行"),
+            ]
+        )
+
+        raw, stats, orgs, market = await _snapshot()
+        assert raw == {
+            (TARGET, "B1"): "目标日新行",
+            (STRAY, "S9"): "顺带日脏行",  # raw 不做归一：脏 code 原样落库
+        }
+        assert stats == {(TARGET, "600001"): "B1"}  # 派生只写目标日
+        assert orgs == {}
+        assert market == {TARGET: 1}
+        assert result.fact is not None
+        assert result.fact["records"] == 2
+        assert result.fact["stats"] == 1
+        assert result.fact["market"] == 1
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
 async def test_target_day_batch_still_rewrites_target_derived_rows():
     """目标日有明细时行为不变：整日替换目标日派生行，库里旧统计被带走。
 

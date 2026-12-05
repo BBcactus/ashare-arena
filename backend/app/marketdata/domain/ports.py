@@ -297,6 +297,17 @@ class SyncRepository(Protocol):
         """
         ...
 
+    async def replace_lhb_derived(
+        self, trade_date, *, stock_stats, market_stat, orgs, ingested_at: datetime
+    ) -> tuple[int, int]:
+        """只重写 `trade_date` 的派生统计（个股 / 市场 / 营业部），返回 (个股统计行数, 营业部行数)。
+
+        与 `replace_lhb` 同一目标日口径：调用方只对本批完整覆盖的目标日调用，顺带日
+        不写不删。`stock_stats` 按归一 code、`orgs` 按归一 `(code, 席位名)` 去重后分块写
+        （`_dedupe_by` 保留第一条），`market_stat` 为空时不写市场行。
+        """
+        ...
+
     async def lhb_landed(self, trade_date: date) -> bool: ...  # 该交易日是否已有榜单行（窗口轮询据此停手）
 
     async def has_trade_data(self, data_point: str, trade_date: date) -> bool: ...  # 该数据点当天是否已有有效落库行（缺口收口用）

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -20,12 +20,16 @@ from app.marketdata.application.lhb_stats import (
     alias_grade,
     alias_profile_tags,
     alias_profiles,
+    derive_lhb_by_day,
+    market_stat,
+    org_stats,
     seat_events_with_returns,
     seat_stats,
     seat_tags,
+    stock_stats,
 )
 from app.marketdata.application.refresh_seat_stats import RefreshLhbSeatStats
-from app.marketdata.domain.models import LhbSeatEvent, LhbSeatStatsRow
+from app.marketdata.domain.models import LhbDetail, LhbSeat, LhbSeatEvent, LhbSeatStatsRow
 from app.marketdata.infrastructure.container import market_repo_scope
 
 WRITE_DB = os.environ.get("ARENA_TEST_WRITE_DB") == "1"
@@ -54,6 +58,237 @@ def _bars(
 ) -> dict[str, list[tuple[date, Decimal | None, Decimal | None]]]:
     rows = [(day, D(close), D(close) if adj else None) for day, close in zip(days, closes)]
     return {"000001": rows}
+
+
+# --------------------------------------------------------------------------- #
+# 派生统计（stock_stats / market_stat / org_stats）：code 归一口径
+# --------------------------------------------------------------------------- #
+
+DERIVE_DAY = date(2026, 11, 25)
+_DERIVE_NOW = datetime(2026, 11, 25, 17, 0, tzinfo=UTC)
+
+
+def _detail(
+    code: str,
+    trade_id: str,
+    *,
+    trade_date: date = DERIVE_DAY,
+    net_buy: str = "6000000",
+    buy_inst: str = "6000000",
+    is_primary: bool = True,
+    seats_buy: tuple[LhbSeat, ...] = (),
+    seats_sell: tuple[LhbSeat, ...] = (),
+) -> LhbDetail:
+    return LhbDetail(
+        code=code,
+        name=f"测试{code}",
+        trade_date=trade_date,
+        close_price=D("10.00"),
+        change_pct=D("0.0500"),
+        turnover_rate=D("0.0100"),
+        accum_amount=D("100000000"),
+        net_buy=D(net_buy),
+        buy_inst=D(buy_inst),
+        sell_inst=D(0),
+        reason="日涨幅偏离值达 7%",
+        as_of=_DERIVE_NOW,
+        ingested_at=_DERIVE_NOW,
+        trade_id=trade_id,
+        is_primary=is_primary,
+        seats_buy=seats_buy,
+        seats_sell=seats_sell,
+    )
+
+
+def _inst_seat(amount: str, *, name: str = "机构专用") -> LhbSeat:
+    return LhbSeat(
+        name=name,
+        side="buy",
+        buy=D(amount),
+        sell=D(0),
+        net=D(amount),
+        seat_type="inst",
+        seat_code="I1",
+    )
+
+
+class TestDerivedStatsNormalizedCode:
+    """派生统计统一按 `normalize_code` 建键与计家数（与仓储去重键一致）。
+
+    同一只票写成 `sh600000` / `600000` 各一条 primary 时，旧实现按原始 code
+    建键：个股统计两行（被 `replace_lhb_derived` 静默吞掉一行）、市场家数算两家、
+    金额/营业部桶重复计。新口径按归一 code 留第一条 primary，三个派生函数一致。
+    """
+
+    def test_mixed_spelling_collapses_to_one_row_count_and_amount(self) -> None:
+        first = _detail("sh600000", "T1", seats_buy=(_inst_seat("6000000"),))
+        second = _detail(
+            "600000",
+            "T2",
+            net_buy="1000000",
+            buy_inst="1000000",
+            seats_buy=(_inst_seat("1000000"),),
+        )
+        details = [first, second]
+
+        stats = stock_stats(details)
+        # 旧实现 len(stats) == 2 → 红
+        assert len(stats) == 1
+        assert stats[0].code == "600000"  # 归一后的键
+        assert stats[0].primary_trade_id == "T1"  # 保留第一条
+        assert stats[0].inst_net_amt == D("6000000")  # 不是两条相加
+
+        market = market_stat(details, DERIVE_DAY)
+        assert market is not None
+        # 旧实现 lhb_count == 2（未归一 code 集合）→ 红
+        assert market.lhb_count == 1
+        # 旧实现按每条 primary 求和 → 7,000,000 → 红
+        assert market.net_amt == D("6000000")
+        assert market.inst_net_amt == D("6000000")
+        assert [item["code"] for item in market.top_net] == ["600000"]
+
+        orgs = org_stats(details)
+        # 旧实现两条 (code, 席位) 桶 → 红
+        assert len(orgs) == 1
+        assert orgs[0].code == "600000"
+        assert orgs[0].buy_amt == D("6000000")  # 不重复计
+        assert orgs[0].buy_times == 1
+
+    def test_mixed_spelling_with_non_primary_second_record_is_not_double_counted(self) -> None:
+        """第二条同票记录是非 primary：本身不参与统计，归一后结果与单条一致。"""
+        primary = _detail("sh600000", "T1", seats_buy=(_inst_seat("6000000"),))
+        other_reason = _detail(
+            "600000", "T2", net_buy="9000000", buy_inst="0", is_primary=False
+        )
+
+        stats = stock_stats([primary, other_reason])
+        assert [row.code for row in stats] == ["600000"]
+        market = market_stat([primary, other_reason], DERIVE_DAY)
+        assert market is not None
+        assert market.lhb_count == 1
+        assert market.net_amt == D("6000000")
+        assert market.record_count == 2  # record_count 仍是原始记录数
+        assert [row.code for row in org_stats([primary, other_reason])] == ["600000"]
+
+    def test_single_spelling_derived_fields_are_unchanged(self) -> None:
+        """正常单写法（裸 6 位码）逐字段等价：归一化不改变任何字段值。"""
+        inst = _inst_seat("3000000")
+        north = LhbSeat(
+            name="沪股通专用",
+            side="sell",
+            buy=D(0),
+            sell=D("1000000"),
+            net=D("-1000000"),
+            seat_type="north",
+            seat_code="N1",
+        )
+        normal = LhbSeat(
+            name="某营业部",
+            side="buy",
+            buy=D("2000000"),
+            sell=D(0),
+            net=D("2000000"),
+            seat_type="normal",
+            seat_code="S1",
+        )
+        detail = _detail(
+            "600000",
+            "T1",
+            net_buy="6000000",
+            buy_inst="3000000",
+            seats_buy=(inst, normal),
+            seats_sell=(north,),
+        )
+
+        [row] = stock_stats([detail])
+        assert row.code == "600000"
+        assert row.primary_trade_id == "T1"
+        assert row.inst_net_amt == D("3000000")  # 只算 seat_type=inst（北向单独一桶）
+        assert row.inst_gap == D("0")
+        assert row.seat_inst_net_amt == D("3000000")
+        assert row.north_net_amt == D("-1000000")
+        assert row.active_net_amt is None
+        assert row.normal_net_amt == D("2000000")
+        assert row.top_buy_seat == "机构专用"
+        assert row.concentration == D("1.0000")
+        assert row.seat_check == "ok"
+
+        market = market_stat([detail], DERIVE_DAY)
+        assert market is not None
+        assert market.trade_date == DERIVE_DAY
+        assert market.lhb_count == 1
+        assert market.record_count == 1
+        assert market.net_amt == D("6000000")
+        assert market.inst_net_amt == D("3000000")
+        assert market.active_net_amt is None
+        assert market.capital_score == D("0.5000")
+        assert market.capital_state == "机构主导"
+        assert market.top_net == (
+            {
+                "code": "600000",
+                "name": "测试600000",
+                "net_buy": "6000000",
+                "reason": "日涨幅偏离值达 7%",
+            },
+        )
+        assert market.metrics == {"primary": 1, "records": 1, "seats": 3}
+
+        # 营业部统计只收机构 / 北向席位（普通营业部不进 `lhb_org`）。
+        orgs = {row.explanation: row for row in org_stats([detail])}
+        assert set(orgs) == {"机构专用", "沪股通专用"}
+        inst_org = orgs["机构专用"]
+        assert inst_org.code == "600000"
+        assert inst_org.buy_amt == D("3000000")
+        assert inst_org.sell_amt == D(0)
+        assert inst_org.net_amt == D("3000000")
+        assert inst_org.ratio is None
+        assert inst_org.buy_times == 1
+        assert inst_org.sell_times == 0
+        north_org = orgs["沪股通专用"]
+        assert north_org.code == "600000"
+        assert north_org.buy_amt == D(0)
+        assert north_org.buy_times == 0
+        assert north_org.sell_times == 1
+
+
+class TestDeriveLhbByDay:
+    """`derive_lhb_by_day` 按明细各自的 `trade_date` 分组派生（纯函数，无 DB）。
+
+    该函数当前没有生产调用方（`SyncLhb` 自 P10 起只派生目标日，走
+    `derive_lhb(target_details, target)`），保留为逐日派生入口，本类锁它的分组契约。
+    """
+
+    def test_multi_day_batch_groups_each_row_into_its_own_trade_date(self) -> None:
+        first_day = date(2026, 11, 25)
+        second_day = date(2026, 11, 26)
+        same_code_first = _detail("600000", "T1", trade_date=first_day)
+        same_code_second = _detail("600000", "T2", trade_date=second_day)
+        other_code_second = _detail("000001", "T3", trade_date=second_day)
+
+        by_day = derive_lhb_by_day([same_code_first, same_code_second, other_code_second])
+
+        # 返回键恰为本批实际出现的两个交易日（按日期升序），没有预置的空组。
+        assert list(by_day) == [first_day, second_day]
+        first_stats, first_market, _ = by_day[first_day]
+        second_stats, second_market, _ = by_day[second_day]
+        assert first_market is not None
+        assert second_market is not None
+
+        # 每日市场统计的 trade_date 是自己的交易日，不是整批的某一天。
+        assert first_market.trade_date == first_day
+        assert second_market.trade_date == second_day
+
+        # 各日个股行只含本日 primary：第一日不混入第二日的 000001。
+        assert [row.code for row in first_stats] == ["600000"]
+        assert [row.primary_trade_id for row in first_stats] == ["T1"]
+        assert [row.code for row in second_stats] == ["600000", "000001"]
+        assert [row.primary_trade_id for row in second_stats] == ["T2", "T3"]
+
+        # 同 code 跨日不折叠：600000 两日各一行，各来自自己的 trade_id。
+        assert first_market.lhb_count == 1
+        assert second_market.lhb_count == 2
+        # 空批返回空字典，不预置任何日期组。
+        assert derive_lhb_by_day([]) == {}
 
 
 class TestSeatEventsWithReturns:

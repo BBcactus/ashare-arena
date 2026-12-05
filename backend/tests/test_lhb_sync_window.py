@@ -339,12 +339,12 @@ async def test_duplicate_primary_records_are_named_in_warning_and_fact(
 
     assert result.fact is not None
     assert result.fact["primary_anomalies"] == {"600000": 2}  # 旧实现无此键 → 红
-    # 派生结果不变：本层照常产出 3 条（600000 两条），仓储层再按归一 code 去重留第一条。
-    # `stats == 3` 是**写入前计数**（`len(stats)`，见 docs/mcp-tools.md §9.5）——真仓储下
-    # fact 仍是 3，只是 `replace_lhb_derived` 落库的个股统计只有 2 行（600000 留第一条 +
-    # 600001）。本断言锁「用例层不改派生结果」，不要把 3 读成库内行数。
-    assert result.fact["stats"] == 3
+    # P10 起派生统计统一按归一 code 建键：≥2 条 primary 在**派生层**就只留第一条
+    # （此前靠仓储去重静默吞掉），`stats` 是写入前行数、与库内行数一致——旧口径 3 → 红。
+    # 正常票 600001 的统计不受影响。
+    assert result.fact["stats"] == 2
     assert any(row.code == "600001" for row in repo.derived["stock_stats"])
+    assert [row.code for row in repo.derived["stock_stats"]].count("600000") == 1
     messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert any(
         "600000×2" in message and "is_primary" in message for message in messages
