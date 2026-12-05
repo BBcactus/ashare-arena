@@ -38,6 +38,7 @@ EASTMONEY_DAILY = (
 )
 EASTMONEY_CALENDAR = "app.marketdata.infrastructure.eastmoney:EastmoneyCalendarAdapter"
 TENCENT = "app.marketdata.infrastructure.tencent:TencentAdapter"
+ZZSHARE = "app.marketdata.infrastructure.zzshare_source:ZzshareAdapter"
 TENCENT_OVERSEAS = "app.marketdata.infrastructure.tencent_overseas:TencentOverseasAdapter"
 SINA_SECTOR = "app.marketdata.infrastructure.sina:SinaSectorAdapter"
 SINA_KLINE = "app.marketdata.infrastructure.sina:SinaKlineAdapter"
@@ -423,6 +424,35 @@ BUILTIN_SOURCES: tuple[SourceSpec, ...] = (
                     "东财 BKxxxx 需经板块映射表按名称对齐",
                 ),
                 probe_method="members",
+            ),
+        ),
+    ),
+    SourceSpec(
+        name="zzshare",
+        label="自在量化",
+        adapter=ZZSHARE,
+        priority=50,
+        capabilities=(
+            SourceCapabilitySpec(
+                DataCapability.DAILY_KLINE,
+                ("get_daily_kline",),
+                equivalence="partial",
+                limitations=(
+                    "第三方聚合站：单股区间单页 1000 根、最长 1500 自然日",
+                    "只有不复权原价（candle_mode=0），无 qfq/hfq 派生列",
+                ),
+                probe_method="kline",
+            ),
+            SourceCapabilitySpec(
+                DataCapability.DAILY_SNAPSHOT,
+                ("get_daily_snapshot",),
+                equivalence="partial",
+                limitations=(
+                    "第三方聚合站：匿名 30 次/分钟，适配器内部按 2s 节流",
+                    "只有日频数据，不提供盘中实时（实时接口要 token）",
+                ),
+                min_rows=1000,
+                probe_tier="slow",
             ),
         ),
     ),

@@ -37,7 +37,7 @@ def test_capability_round_trips_from_string() -> None:
 
 def test_builtin_sources_are_unique() -> None:
     names = [spec.name for spec in BUILTIN_SOURCES]
-    assert names == ["eastmoney", "tencent", "sina", "ths", "cls", "wscn"]
+    assert names == ["eastmoney", "tencent", "sina", "ths", "zzshare", "cls", "wscn"]
     for spec in BUILTIN_SOURCES:
         capabilities = [item.capability for item in spec.capabilities]
         assert len(capabilities) == len(set(capabilities)), f"{spec.name} 能力重复"
@@ -98,7 +98,7 @@ def test_tencent_declares_partial_daily_kline() -> None:
     assert declared.equivalence == "partial"
     assert any("amount" in item for item in declared.limitations)
     assert any("640" in item for item in declared.limitations)
-    assert sources_for(DataCapability.DAILY_KLINE) == ["eastmoney", "tencent"]
+    assert sources_for(DataCapability.DAILY_KLINE) == ["eastmoney", "tencent", "zzshare"]
 
 
 def test_same_source_uses_capability_level_adapters() -> None:
