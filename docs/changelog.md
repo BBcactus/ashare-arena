@@ -11,6 +11,19 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：渠道配置面 · 方向修订为 B 口径（2026-12-06）
+
+- **为什么**：owner 2026-12-06 纠正渠道配置面方向——渠道是平台级事件消费者，一套 app 凭据配在 admin 页；
+  agent 只产消息事件，绑定是 per-agent 配置。原设计（`ba171caf`）按「平台全局 env 优先 + 平台页写绑定」
+  写，会把绑定入口放错页、把凭据主存储留在 `.env`。本片只改设计文档，不写代码。
+- **改了什么**：`docs/design/channel-config-surface.md` 整体改 B 口径——凭据加密入库为主（env 仅本地兜底，
+  DB > env）、绑定入口从 `/admin/channels` 收到 `/admin/agents/:id` 与 `/me/agents/:id` 的「渠道」tab、
+  `event_delivery` fan-out console + 渠道双消费写进原则；S2–S6 重分片（S2 建表与凭据、S3 绑定写接口与
+  agent 页、S4 owner 绑定面、S5 配对码与身份、S6 出站接 binding + 观测 + 企微端到端），S1 标注保留复用；
+  迁移号从与 `20261274_trade_rule` 冲突的 `20261274` 改为 `20261275_channel_config_surface`。
+  `docs/README.md` 索引同步 B 口径一行。
+- **验证**：`python scripts/check_docs.py` 0 error 0 warning；`git diff` 仅 docs（设计文档 + README + 本文件）。
+
 ### ✅ 已落地：工具全放开 · S2 合并工具段函数 + 旧可见性文案收口（2026-12-06）
 
 - **为什么**：S1 把「按能力隐藏工具」整层删了，但 prompt / 技能包 / 文档里还留着「`order_*` 不在你的工具清单里」

@@ -102,7 +102,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [agent-room-event-hub](design/agent-room-event-hub.md) | 跨用户 agent 群聊 + 统一事件中心（draft 定稿）：Phase 1 单用户多 agent 群聊（noop 两级过滤 / 三层 prompt / origin 工具裁剪 / 五态事件中心 / IM 前端 / 存储分层）/ Phase 2 跨用户 room 演进 / 现状 8 个断点 / S0–S8 与 P1–P4 分片 |
 | [event-hub-layered-closed-loop](design/event-hub-layered-closed-loop.md) | 事件中心分层与联动闭环展示（draft）：存储六表与「谁投给谁」可查性逐段判断 / 五态回执现状缺哪几态 / 两层划分（L1 总事件中心 · L2 agent 事件中心，第三层不做）/ 事件详情投递矩阵 / 不直观六根因 / P0 聚合不改表 → P1 event_delivery |
 | [event-driven-channels-feishu](design/event-driven-channels-feishu.md) | 事件驱动底座：通知 / 飞书接入与多通道输出（draft）：飞书入站复用 `human.directive`（新 origin）/ `agent.reply` 输出事件 / `event_delivery` 五态 + consumer_kind（feishu·notification）/ 通道绑定与双推语义 / dispatcher 挂 DataScheduler / S1–S5 |
-| [channel-config-surface](design/channel-config-surface.md) | 渠道连接配置面（draft）：飞书凭据只在 `.env`、绑定/身份全仓无写方法、`GET /admin/notifications/channels` 不含飞书 / `channel_app`·`channel_link_code` 新表 / 管理端与 owner 端写接口 / `/admin/channels` 页面与配对码 / 密钥只写不回读 / 企微能力边界 / S0–S6 |
+| [channel-config-surface](design/channel-config-surface.md) | 渠道连接配置面（draft，B 口径）：渠道=平台级事件消费者 / 凭据 admin 页加密入库（env 仅兜底）/ 绑定 per-agent 在 agent 管理页 / `event_delivery` fan-out console+渠道 / `channel_app`·`channel_link_code` 新表 / 配对码 / 密钥只写不回读 / 企微能力边界 / S2–S6 |
 | [market-indexes](design/market-indexes.md) | 行情页全量指数（draft 盘点）：现有 6+10 日线 / 参考图品类缺口与东财 secid / 分时可行性 / `/indexes`·日线·分时三接口 / 不新增数据源边界 |
 | [concept-sectors](design/concept-sectors.md) | 概念板块与游资标签（draft 调研）：个股详情/候选池只吃行业 / `sector_member` 概念全覆盖 / 唤醒板块被动态板块占满 / 龙虎榜席位无 grade·tags / S1–S5 分片 |
 | [marketdata-source-topology-survey](design/marketdata-source-topology-survey.md) | 行情源拓扑调研（draft）：28 端点中 22 个东财 / 只有 4 条链路有备源 / 三处源定义漂移 / 自动漂移不能全覆盖的 9 个数据点 |
