@@ -132,6 +132,22 @@ code_anchor: [backend/app]
 | POST | `/my/notifications/{id}/read` | 单条已读，返回 `{id, read_at}`。**幂等**：已读再点返回原 `read_at`，不报错 |
 | POST | `/my/notifications/read-all` | 全部已读，返回 `{updated}`；只影响自己的行 |
 
+### agent 渠道绑定（管理端 per-agent，/admin/agents/{agent_id}/channels）
+
+> S3 落地：管理员在 agent 详情页「渠道」tab 给**这一个 agent** 配绑哪个飞书/企微会话 + 镜像策略。
+> 绑定是 per-agent 配置，`agent_id` 只从路径取；`target_kind` 固定 `agent`、`owner` 取 agent 归属用户，
+> 都不接受请求体传入（平台公共 agent 落配置它的管理员）。**响应只回 `external_id_masked`（前 4 后 4），
+> 渠道密钥不在这里出现**（归 `channel_app`，见 `/admin/channels/apps`）。响应头 `Cache-Control: no-store`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/admin/agents/{agent_id}/channels` | `{agent_id, bindings[], providers[], reply_modes[], target_types[], as_of}`。`bindings[]`：`{id, provider, target_type(user/group), external_type(user/chat), external_id_masked, external_name, target_kind, target_id, direction, reply_mode, notify, enabled, created_at, updated_at}`；`providers[]`：`{provider, label, state(unconfigured/configured/enabled), configured, enabled, source, missing[], capabilities[]}`。权限 `notification:notification:read` |
+| POST | `/admin/agents/{agent_id}/channels/bindings` | body `{provider, target_type(user/group), target_id, reply_mode?, enabled?, external_name?}`。`target_id` 是 open_id / chat_id；`target_type=group` 存成 `external_type=chat`。**启用时先休眠该 agent 其它启用出站绑定**（多 IM 单选，开新关旧），返回 `{binding, deactivated_bindings}`。权限 `notification:notification:write`；审计 `channel.bind` |
+| PATCH | `/admin/agents/{agent_id}/channels/bindings/{binding_id}` | body `{reply_mode?, enabled?, external_name?}`，只改传了的字段；从停用切启用同样先休眠其它出站绑定。审计 `channel.binding.update` |
+| DELETE | `/admin/agents/{agent_id}/channels/bindings/{binding_id}` | **软解绑**：`enabled=false`，不物删（历史与审计保留）；已停用幂等。审计 `channel.unbind` |
+
+错误口径：provider 未知 / `target_type` / `reply_mode` 非法 / `target_id` 空 → **422**（`channel.unknown_provider` / `channel.unknown_target_type` / `channel.unknown_reply_mode` / `channel.external_id_empty`）；该 provider 应用凭据没配全 → **409 `channel.provider_unconfigured`**（页面置灰并链到 `/admin/channels`）；同一外部会话已有启用绑定、或并发写撞唯一索引 → **409 `channel.binding_conflict`**（detail 带 `existing_binding_id`）；agent 不存在、或 `binding_id` 不属于该 agent → **404 `not_found`**（不确认存在性）。
+
 ### 用户通道（agent 渠道配置，/me/agents/{agent_id}/channels）
 
 > Owner 自助配置外部 IM（飞书 / 企微）接入：设计见 [`design/channel-config-surface.md`](design/channel-config-surface.md) §4.3，表结构见 [data-model](data-model.md) §2。全部 JWT + **归属校验**（只动自己名下 agent 的绑定 / 身份，别人的一律 404），**不新增权限点**。

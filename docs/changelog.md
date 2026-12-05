@@ -11,6 +11,38 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：渠道配置面 · S3 绑定写接口 + agent 管理页渠道 tab（2026-12-06）
+
+- **为什么**：S2 只补了平台级凭据（`channel_app`），`channel_binding` 仍是只读——owner/管理员没有入口给**某一个 agent**
+  配「绑哪个飞书/企微用户或群 + 镜像策略」。绑定是 per-agent 配置，写入口必须跟 agent 详情页走；`/admin/channels`
+  只保留全量只读总览（排障用），否则每次操作都要先在平台页选 agent，归属与越权只能靠请求体参数兜。
+- **改了什么**：
+  - **用例**（新 `backend/app/notification/application/channel_bindings.py`）：`ListAgentBindings` / `CreateBinding` /
+    `UpdateBinding` / `DisableBinding`；写前校验 provider 合法、`channel_app` 凭据配全（否则 409
+    `channel.provider_unconfigured`）、`target_type`/`reply_mode` 枚举、`target_id` 非空；`target_type(user/group)` →
+    `external_type(user/chat)`；方向按 provider 能力推导（企微无 `room_inbound`，群绑定落 `outbound`）；同一外部会话已有启用
+    绑定 → 409 `channel.binding_conflict`；启用时 `deactivate_outbound` 先休眠该 agent 其它启用出站绑定（多 IM 单选、开新关旧）；
+    列表/详情只回 `external_id_masked`（前 4 后 4），审计 detail 不含外部 id。
+  - **仓储**（`backend/app/notification/infrastructure/channel_repository.py`）：追加 `agent_exists` / `binding` /
+    `enabled_external_binding` / `deactivate_outbound` / `create_binding` / `update_binding`，只读方法签名不变。
+  - **REST**（新 `backend/app/notification/api/channel_agent_routes.py`，`main.py` 挂载）：`GET/POST/PATCH/DELETE
+    /api/v1/admin/agents/{agent_id}/channels[/bindings/{id}]`；读 `notification:notification:read`、写
+    `notification:notification:write`；审计 `channel.bind` / `channel.binding.update` / `channel.unbind`；
+    响应 `Cache-Control: no-store`。
+  - **前端**：新 `frontend/src/pages/admin/AdminAgentChannelsTab.tsx`（provider 状态卡 + 新增绑定 Dialog + 列表内改镜像策略 /
+    启停 / 解绑确认；provider 未配置时按钮换成「去配置」链到 `/admin/channels`）；`AdminAgentsPage.tsx` 详情 tab 加「渠道」；
+    `/admin/channels` 绑定表行加「去配置」跳 `/admin/agents/{id}?tab=channels`；`admin-api.ts` 加四个请求函数与类型；
+    `labels.ts` 补 `channel_app` / `channel_binding` 审计标签（后端 `shared/audit/actions.py` 同步）。
+  - 文档：`docs/api-reference.md` 新增管理端 per-agent 渠道段；`docs/admin-console.md` 更新代配请求体与端点口径；
+    `docs/design/channel-config-surface.md` §9 S3 补落地记录与两处偏离；`docs/glossary.md` 修正「渠道绑定」索引名。
+- **验证**（本机，2026-12-06）：`pytest tests/test_channel_binding_write.py tests/test_channel_app_write.py
+  tests/test_admin_channels.py tests/test_channel_repository.py tests/test_audit_enums.py` → **63 passed, 3 skipped**（新增 20 例）；
+  `ruff check` 改动文件 All checks passed；`mypy` 改动文件仅剩既有 `admin_repository.py:300 rowcount`（非本片）；
+  `npm run typecheck` / `lint`（存量 12、新增 0）/ `test`（345 passed）/ `build` 全绿。
+- **剩余风险 / 未做**：`POST .../test`（发测试消息）归 S6，未实现；owner 端配对码 S4/S5 未做；`/admin/channels` 平台绑定表仍回
+  `external_id` 原文（S1 只读排障口径，本片未改）；`channel_binding.owner_user_id` 对平台公共 agent 落管理员 id（占位，
+  授权仍按 agent 归属判）。
+
 ### ✅ 已落地：工具全放开 · S8 比赛账户 owner_user_id 回填（2026-12-06）
 
 - **为什么**：S6 的跨 agent 只读（`scope=owner`）只认 `agent_account_binding.owner_user_id` 这一列
@@ -38,7 +70,6 @@ code_anchor: []
   `alembic heads` 单头 `20261276_binding_owner_backfill`；`check_changelog_monotonic` OK。
 - **剩余风险**：共享开发库未跑 `alembic upgrade head`（按规范），存量回填要等 develop 合入后按正常发布流程执行；
   迁移在 agent 表被物理删除的历史行上留 NULL，这类账户在 `scope=owner` 下仍读不到（符合「不放大可见性」口径）。
-
 ### ✅ 已落地：工具全放开 · S7 跨 agent 读前端 lib 层（2026-12-06）
 
 - **为什么**：S6 后端把 `scope`（`self`/`owner`）加到了读接口，前端要能透传它；但用户侧唯一调用

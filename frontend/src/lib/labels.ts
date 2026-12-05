@@ -76,6 +76,8 @@ export type AuditSubjectType =
   | "binding"
   | "breaker"
   | "chat_message"
+  | "channel_app"
+  | "channel_binding"
   | "config"
   | "contest"
   | "contest_prompt_preset"
@@ -278,6 +280,8 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
   binding: "账户绑定",
   breaker: "熔断器",
   chat_message: "聊天消息",
+  channel_app: "渠道应用凭据",
+  channel_binding: "渠道绑定",
   config: "配置",
   contest: "比赛",
   contest_prompt_preset: "比赛提示词模板",

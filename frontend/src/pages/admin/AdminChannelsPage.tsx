@@ -1,4 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import { useState } from "react";
 
@@ -232,6 +233,7 @@ export function AdminChannelsPage() {
                         <TableHead>回复</TableHead>
                         <TableHead>状态</TableHead>
                         <TableHead>创建时间</TableHead>
+                        <TableHead className="w-[72px]" />
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -271,6 +273,13 @@ export function AdminChannelsPage() {
                           </TableCell>
                           <TableCell className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">
                             {formatBeijingTime(row.created_at, { date: true })}
+                          </TableCell>
+                          <TableCell className="text-right">
+                            {row.target_kind === "agent" ? (
+                              <Button size="sm" variant="ghost" asChild>
+                                <Link to={`/admin/agents/${row.target_id}?tab=channels`}>去配置</Link>
+                              </Button>
+                            ) : null}
                           </TableCell>
                         </TableRow>
                       ))}
