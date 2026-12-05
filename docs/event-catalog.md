@@ -100,9 +100,9 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 
 `level` 取 `agent_day` 或 `room_day`。同一 Agent 同一档每天最多产生一条此类事实。仅在发布阶段被预算拦下的事件，可以查订阅跳过记录；上述告知来自认领阶段。[认领与预算告知](../backend/app/shared/events/api/routes.py)
 
-### schedule（6 类）
+### schedule（7 类）
 
-Agent 用 `wake_schedule` 声明带 `event_type` 和 `due_at` 的议程，`agenda-dispatch` 默认每 30 秒扫到期项。一次声明对应一次派发，实际发出时刻取决于扫描。表中时刻是通常选择的北京时间；调度以议程记录的 `due_at` 为准。各类型的 `origin=scheduler`，payload 为 `agenda_id, agent_id, target_agent_id, kind, question, due_at, created_by, from_owner` 和可选 `body`，只投给声明者。下表 `minute` 表示到期时间的上海本地 `yyyyMMddTHHmm`。[议程派发](../backend/app/agent/application/wake.py)
+Agent 用 `wake_schedule` 声明带 `event_type` 和 `due_at` 的议程，`agenda-dispatch` 默认每 30 秒扫到期项。一次声明对应一次派发，实际发出时刻取决于扫描。表中时刻是通常选择的北京时间；调度以议程记录的 `due_at` 为准。除平台兜底的 `schedule.housekeeping` 外，各类型的 `origin=scheduler`，payload 为 `agenda_id, agent_id, target_agent_id, kind, question, due_at, created_by, from_owner` 和可选 `body`，只投给声明者。下表 `minute` 表示到期时间的上海本地 `yyyyMMddTHHmm`。[议程派发](../backend/app/agent/application/wake.py)
 
 | type | 中文名 | 级别 | 议程意图 / 时点示例 | dedupe_key |
 |---|---|---|---|---|
@@ -112,6 +112,9 @@ Agent 用 `wake_schedule` 声明带 `event_type` 和 `due_at` 的议程，`agend
 | `schedule.close` | 收盘 | P1 | 收盘记录，15:00 | `schedule.close:{agent}:{minute}` |
 | `schedule.reflect` | 复盘 | P1 | 盘后复盘，15:10 | `schedule.reflect:{agent}:{minute}` |
 | `schedule.research` | 研究 | P2 | 研判，20:00 | `schedule.research:{agent}:{minute}` |
+| `schedule.housekeeping` | 记忆整理 | P2 | 整理长期记忆（去噪 / 归档过期 / 合并矛盾），收盘后；平台每天 21:00 给每个在用 agent 兜底投一条，也可用 `wake_schedule` 自排 | 自排 `schedule.housekeeping:{agent}:{minute}`；平台 `schedule.housekeeping:{agent}:{上海日期}` |
+
+平台兜底由 `memory-housekeeping` 日终任务产出（`origin=scheduler`，payload `agent_id, target_agent_id, reason`，只投对应 agent）；按「类型 + agent + 当天」去重，任务当天重跑不会重复投递。[平台记忆整理](../backend/app/agent/application/housekeeping.py)
 
 ### system（5 类）
 
@@ -236,7 +239,7 @@ Agent 用 `wake_schedule` 声明带 `event_type` 和 `due_at` 的议程，`agend
 
 1. **角色 ∪ 打法，去重保序**：角色表达性格与仓位（表达层），打法补动作层（入场/离场的具体信号）。两者天然粒度不同、且角色本来就约束了 `allowed_playbooks`，所以**以角色为主、打法为辅**：角色选打法，打法只在动作层面补两三条。两边都有同一 pattern 时算角色（`sources.role`）。
 2. **带出时附 P0 安全底线**（`SAFETY_FLOOR = P0_SUBSCRIPTIONS`）：只吃「涨停/炸板」的 agent 会收不到 owner 指令（`human.directive`）、熔断（`system.kill_switch`）与亏损上限（`risk.daily_loss_limit`）。安全底线**不写进角色预设表**，由 `ApplyRolePresetSubscriptions` 统一附加——这样改角色预设不会误伤安全网。
-3. **`schedule.*` 不进预设**：节律事件只有 agent 自己 `wake_schedule` 声明 agenda 后才定向发出（item 110 的诊断结论），预设清单不替 Agent 创建定时议程。
+3. **`schedule.*` 不进预设**：节律事件只有 agent 自己 `wake_schedule` 声明 agenda 后才定向发出（item 110 的诊断结论），预设清单不替 Agent 创建定时议程。唯一例外是 `schedule.housekeeping`：平台每天 21:00 给每个在用 agent 兜底投一条（见 schedule 段），保证记忆整理不依赖 agent 自觉；agent 仍可自己再排。
 
 另：`agent.self_trigger` 这类由 Agent 自建的事件也不进预设（它描述 agent 自己的动作，不是市场或风控信号）。`agent.proactive_glance`（平台随机主动唤醒）同样**不进预设**：它是平台节律而不是角色/打法的信号，只写进 `DEFAULT_SUBSCRIPTIONS`（新 agent 默认订阅），存量由迁移回填。
 

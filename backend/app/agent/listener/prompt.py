@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.agent.listener.market_bulletin import batch_lines, market_lines
+from app.shared.events.domain.catalog import HOUSEKEEPING_EVENT_TYPE
 from app.shared.events.domain.config_diff import CONFIG_FIELDS
 from app.shared.kernel.capabilities import CAP_ALL, can_trade
 from app.shared.kernel.trading_rules import MARKET_LABELS, Board
@@ -1862,6 +1863,41 @@ def _quiet_news_text(ctx: WakeContext) -> str:
     return "\n".join(lines)
 
 
+#: 平台排定的记忆整理轮（owner 2026-12-05）。**必须走动态段**：`schedule.housekeeping`
+#: 多半落在已存在的会话上（`--resume` 只发动态段），而静态 playbook 只在建会话时注入
+#: 一次，续用轮不会再发——写进 `EVENT_PLAYBOOKS` 等于只在第一次整理时生效。
+MEMORY_HOUSEKEEPING_TITLE = "## 本轮任务：整理长期记忆"
+
+
+def _memory_housekeeping(ctx: WakeContext) -> str:
+    """`schedule.housekeeping` 当轮的整理指令：做什么、怎么改、怎么验收。
+
+    规则正文在 AGENTS.md 里长期兜底，但**不能只靠 AGENTS.md**：agent 可能不读就动手。
+    这一轮把动作和验收直接铺进 prompt，读完就能执行；AGENTS.md 只负责「下次也记得」。
+    """
+    if ctx.event_type != HOUSEKEEPING_EVENT_TYPE:
+        return ""
+    return (
+        f"{MEMORY_HOUSEKEEPING_TITLE}\n\n"
+        "这一轮不交易、不看盘：平台排定的记忆整理时点到了。按顺序做完再收尾。\n\n"
+        "1. **先列清单**：打开 `MEMORY.md`，再按索引逐个打开 `memory/` 下的主题文件"
+        "（含 `memory/archive/`）。不凭印象判断旧条目。\n"
+        "2. **逐条判断**：它现在还成立吗？是否已被后来的结论替代？是否与另一条矛盾？"
+        "是否只是当天行情、交易流水或临时猜测（这类内容不该留在长期记忆）？\n"
+        "3. **处置**：删除失效条目；把不再活跃的主题移到 `memory/archive/<topic>.md`，"
+        "并在索引标「已归档」；已知过期但暂时没法重写的，标「已过期（YYYY-MM-DD）」"
+        "并写明替代结论；同义条目合并，矛盾的只留经得起核对的一条，注明依据与日期。\n"
+        "4. **写回并更新索引**：`MEMORY.md` 一行一条带日期、只放索引；"
+        "新建/删除主题文件时同步增删索引。不要顺手改 SOUL.md 的职责与边界，"
+        "不要写密钥、下单/成交流水或盘口快照。\n"
+        "5. **验收**：每个索引都能打开对应文件，每个主题文件都能在索引里找到一行；"
+        "没有「已过期」却仍以现在时陈述的结论。\n"
+        "6. **收尾**：用 `wake_done` 收尾。有整理就 `outcome=acted`，summary 写"
+        "「删除 N 条 / 合并 N 条 / 归档 N 个主题」；检查过但没需要动的，"
+        "`outcome=noop` 并说明看了哪些文件。"
+    )
+
+
 def _daily_label(items: list[dict[str, Any]]) -> str:
     """日线类数据（板块）的时点：**全部同一个交易日**就只标一次。
 
@@ -2487,6 +2523,18 @@ def build_resume_sections(
             ),
         )
     ]
+    # 记忆整理（owner 2026-12-05）：续用轮必须补——这段不在上一轮会话里，
+    # 而它恰好只在这一类唤醒出现。放在 delta 之后、资讯摘要之前，先给任务再给背景。
+    housekeeping_text = _memory_housekeeping(ctx)
+    if housekeeping_text:
+        sections.append(
+            PromptSection(
+                key="housekeeping",
+                title=MEMORY_HOUSEKEEPING_TITLE,
+                source="wake.claim",
+                text=housekeeping_text,
+            )
+        )
     # 静默期资讯摘要（owner 2026-11-30）：续用轮同样要补——上一轮会话里没有这段历史，
     # 而它只在窗口结束后第一次唤醒出现，不能因为走 resume 就丢掉。
     quiet_news_text = _quiet_news_text(ctx)
@@ -2705,6 +2753,18 @@ def build_prompt_sections(
                 "## 现在什么情况",
                 "wake.claim",
                 _situation(ctx),
+            )
+        )
+    # 记忆整理（owner 2026-12-05）：只在这一轮是 `schedule.housekeeping` 时出现。
+    # 不受 `prompt_profile.sections` 门控——它是平台排定的当轮任务，不是可关的人设段。
+    housekeeping_text = _memory_housekeeping(ctx)
+    if housekeeping_text:
+        sections.append(
+            PromptSection(
+                "housekeeping",
+                MEMORY_HOUSEKEEPING_TITLE,
+                "wake.claim",
+                housekeeping_text,
             )
         )
     # 静默期资讯摘要（owner 2026-11-30）：静默窗口结束后第一次唤醒才有内容，没有待补

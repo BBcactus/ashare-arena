@@ -46,6 +46,16 @@ from app.agent.domain.watch import WatchQuote, WatchSubject
 BatchScope = Literal["owned", "foreign", "expired"]
 
 
+class AgentRosterPort(Protocol):
+    """平台节律用例要的只读名单：在用且未软删的 agent。
+
+    identity 域的 `SqlIdentityRepository.list_active_agents()` 结构化实现它；agent 域
+    不 import identity，只依赖这一句「谁还在用」。
+    """
+
+    async def list_active_agents(self) -> list[tuple[UUID, str]]: ...
+
+
 class AgentRepositoryPort(Protocol):
     # -- desk -------------------------------------------------------------
 

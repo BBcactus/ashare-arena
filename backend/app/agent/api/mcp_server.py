@@ -1897,9 +1897,9 @@ async def candidate_get(
     "何时用：只想到点叫醒自己、没有具体问题要回答；有事要惦记/要回答用 agenda_add。"
     "参数：due_at ISO 且必须晚于现在（省略时区按 +08:00 北京时间解释）；reason 写清到点干什么；"
     "kind=plan|risk|review。"
-    "event_type 可选，填 schedule.close / schedule.reflect / schedule.research 等已注册的"
-    "schedule.* 事件：到点发的是这条事件，只投给你（盘后要不要跑由你自己声明，系统不替所有"
-    "agent 排固定盘后任务）。"
+    "event_type 可选，填 schedule.close / schedule.reflect / schedule.research / "
+    "schedule.housekeeping 等已注册的 schedule.* 事件：到点发的是这条事件，只投给你"
+    "（盘后要不要跑由你自己声明；记忆整理例外，平台每天收盘后兜底叫醒一次）。"
     "幂等：同 agent+reason+due_at 只会排一次；同一 agent 同一天同一分钟的同名 schedule 事件只发一次。"
     "返回：fact.agenda_id/due_at/event_type。失败：due_at 已过/太近 422（必须给未来时间，"
     "注意 +08:00 时区），event_type 不在 catalog 422（改用已注册的 schedule.* 或省略）。"
@@ -1910,7 +1910,7 @@ async def wake_schedule(
     kind: Annotated[str, Field(description="plan|risk|review，默认 plan")] = "plan",
     event_type: Annotated[
         str | None,
-        Field(description="可选：schedule.open|pre_plan|auction|close|reflect|research"),
+        Field(description="可选：schedule.open|pre_plan|auction|close|reflect|research|housekeeping"),
     ] = None,
 ) -> dict[str, Any]:
     body = {"due_at": due_at, "reason": reason, "kind": kind}

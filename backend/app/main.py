@@ -38,6 +38,7 @@ from app.agent.api.rooms_routes import router as rooms_router
 from app.agent.api.routes import router as agent_router
 from app.agent.api.tasks_routes import router as tasks_router
 from app.agent.application.context_cleanup import PurgeAgentContext
+from app.agent.application.housekeeping import DispatchMemoryHousekeeping
 from app.agent.application.wake import AgendaDispatcher, ExpirePlans
 from app.agent.application.watch_evaluator import EvaluateWatches
 from app.agent.infrastructure.context_cleanup_repository import (
@@ -853,6 +854,24 @@ async def lifespan(app: FastAPI):
             return await SnapshotDailyEquity(repo, trading.market).execute()
 
     scheduler.add_daily_job("equity-close", time(15, 40), _snapshot_daily_equity)
+
+    # 记忆整理（owner 2026-12-05）：平台每天收盘后兜底给每个在册 agent 投一条
+    # `schedule.housekeeping`，保证「整理长期记忆」不依赖 agent 自己记得排议程。
+    # agent 用 `wake_schedule` 排的同类议程仍由 AgendaDispatcher 投递；平台这条按
+    #「类型 + agent + 当天」去重（定时任务当天重跑不重复），21:00 在复盘/研究之后。
+    async def _dispatch_memory_housekeeping() -> dict:
+        async with session_scope() as session:
+            events = SqlEventStore(session)
+            sent = await DispatchMemoryHousekeeping(
+                SqlIdentityRepository(session),
+                events,
+                PublishEvent(events),  # schedule.* 带 payload.target_agent_id → 只投对应 agent
+            ).execute()
+        return {"agents": sent}
+
+    scheduler.add_daily_job(
+        "memory-housekeeping", time(21, 0), _dispatch_memory_housekeeping
+    )
     try:
         async with mcp_lifespan(app):
             yield

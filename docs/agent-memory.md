@@ -2,9 +2,9 @@
 title: 记忆
 aliases: [agent-memory, 记忆分层, 记忆丢失边界, 记忆文件, 记忆快照]
 status: implemented
-updated: 2026-12-03
+updated: 2026-12-05
 tags: [domain/agent, doc/design]
-code_anchor: [backend/app/agent/listener, backend/app/agent/listener/memory_files.py, backend/app/agent/domain/memory_files.py, backend/app/agent/application/memory_files.py, backend/app/agent/infrastructure/models.py, backend/app/agent/api/routes.py, frontend/src/components/agents]
+code_anchor: [backend/app/agent/listener, backend/app/agent/listener/memory_files.py, backend/app/agent/domain/memory_files.py, backend/app/agent/application/memory_files.py, backend/app/agent/application/housekeeping.py, backend/app/agent/infrastructure/models.py, backend/app/agent/api/routes.py, frontend/src/components/agents]
 ---
 
 # 记忆
@@ -26,11 +26,23 @@ agent 改文件（Read/Write/Grep）比调工具顺手，长文本放进文件�
 prompt 侧从 item 392 起在 system 的 `workspace` 段里写清「哪些文件必读、哪些按需、什么时候读、
 什么记忆写哪里」；`memory` 动态段只放 `MEMORY.md` 的标题索引，全文仍由 agent 按需 Read。
 
+### 1.1 定期整理（2026-12-05）
+
+记忆文件只增不减会变成噪音，所以平台给每个 active agent 每天叫醒一次做整理：交易日 21:00 的
+`memory-housekeeping` 任务投 `schedule.housekeeping`（P2，`origin=scheduler`），payload 带
+`target_agent_id` 定向到单个 agent，dedupe 按「类型 + agent + 北京日期」；agent 也可以用
+`wake_schedule(event_type="schedule.housekeeping")` 自己另排时点。
+
+唤醒那一轮的 prompt 会注入「## 本轮任务：整理长期记忆」六步（列清单 → 逐条判断 → 删除/归档/标过期/
+合并矛盾 → 写回并更新索引 → 验收 → `wake_done`），不依赖 agent 是否先读了 AGENTS.md。整理动作本身
+仍由 agent 做（读写自己的文件），平台只负责叫醒与给规则；不碰结构化记忆（desk/note/plan/agenda），
+也不改 `SOUL.md` 的职责与边界。AGENTS.md 的「记忆整理」段是长期兜底，存量 workdir 不会被覆盖。
+
 ## 2. 四层
 
 | 层 | 存在哪 | 内容 | 谁写 | 谁读 | 什么时候失效 | 换机器 |
 |---|---|---|---|---|---|---|
-| **工作区长期文件**（为准） | agent workdir：`AGENTS.md`、`SOUL.md`、`MEMORY.md`、`memory/**/*.md` | 协作约定、长期职责、事实与主题资料 | agent 自己读写 | agent 自己（Read/Grep）、唤醒 prompt 的记忆索引 | 没有 TTL；`.arena-meta.json` 记 base version，删了下次唤醒会被服务端快照补回（§8） | 唤醒时自动下发，**不丢** |
+| **工作区长期文件**（为准） | agent workdir：`AGENTS.md`、`SOUL.md`、`MEMORY.md`、`memory/**/*.md` | 协作约定、工作准则、长期职责、事实与主题资料 | agent 自己读写 | agent 自己（Read/Grep）、唤醒 prompt 的记忆索引 | 没有 TTL；`.arena-meta.json` 记 base version，删了下次唤醒会被服务端快照补回（§8） | 唤醒时自动下发，**不丢** |
 | **快照** | 服务端 `agent_memory_file`（按 `agent_id` + `path` 唯一） | 上面每份文件的最近一次上传全文 | listener 轮末上传（带 `base_version`） | listener 唤醒时下发；管理端/排查 | agent 软删时保留；本地删了不会删服务端行（§8） | 在，能恢复 |
 | **结构化记忆** | 服务端 PG，按 `agent_id` 归属：`desk` / `note` / `plan` / `agenda_item` | 立场、判断、计划、惦记的事 | agent 自己，走 MCP（`desk_set` / `note_add` / `plan_create` / `plan_update` / `agenda_add` / `agenda_done`） | agent 自己走 `*_list`（**prompt 不再注入**，item 243 起按需拉）、前端「记忆 / 日记」tab | `desk` / `note` 永不过期；`plan` 到 `expiry` 自动 `expired`；`agenda_item` 到点转 `due`、收口转 `done`/`dropped`；agent 软删时原样保留 | 全在，一行不丢 |
 | **CLI 会话号** | 服务端 `agent_conversation.cli_sessions`（jsonb，按 CLI 名分键） | `{cli_name: session_id}`，只用于下一轮 `--resume` | listener，`PUT /api/v1/cli-session` | listener，`GET /api/v1/cli-session` | CLI 本地那份会话文本不在、或 cwd 变了就续不上；`agent.unbound` / 续用失败会清空该键 | 号还在，但**会话文本在 CLI 本地**，换机器 resume 不上 |

@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：记忆整理事件 + AGENTS.md 初始化内容（2026-12-05）
+
+- **为什么**（owner 原话）：「agent 光记忆不整理，记忆文件容易产生噪音，有些历史记忆可能过期了，还继续保留」。本地会话有 billion-context 自动压缩，但其他用户未必安装；长期记忆文件（`MEMORY.md` + `memory/*.md`）只增不减，需要平台定期叫醒 agent 自己整理。同时把 owner 给的两段抖音提示词去技能化（去掉 `/reframe`、`/sharpen` 等本仓库不存在的技能依赖），收敛成交易 agent 的工作准则写进 AGENTS.md。
+- **事件与触发**：新增 `schedule.housekeeping`（P2，`origin=scheduler`，中文名「记忆整理」），登记 `backend/app/shared/events/domain/catalog.py` 的 `EVENT_SEVERITY` / `EVENT_LABELS` / `EVENT_ORIGINS`。触发选 **方案 b（平台兜底）+ 方案 a 天然可用**：`backend/app/main.py` 新增日终任务 `memory-housekeeping`（交易日 21:00，`DispatchMemoryHousekeeping`），逐 active agent 投一条定向事件（payload `agent_id`/`target_agent_id`，dedupe `schedule.housekeeping:<agent>:<北京日期>`），不依赖 agent 自觉；agent 仍可用 `wake_schedule(event_type="schedule.housekeeping")` 自排，两条路共用同一事件类型。事件定向靠 `matching.py` 的 `payload.target_agent_id`，不会广播。
+- **唤醒当轮指令**（`backend/app/agent/listener/prompt.py`）：新增 `_memory_housekeeping(ctx)`，只在 `event_type == schedule.housekeeping` 时注入「## 本轮任务：整理长期记忆」，6 步：列清单 → 逐条判断（是否仍成立/被替代/矛盾/只是当日行情）→ 处置（删失效、归档 `memory/archive/<topic>.md`、标「已过期（YYYY-MM-DD）」、合并矛盾）→ 写回并更新索引 → 验收 → `wake_done`。全量 prompt 走 situation 之后，续用 prompt 走 delta 之后，**不依赖 prompt_profile**——续用轮不会因静态段冻结而丢掉当轮指令。
+- **AGENTS.md 模板**（`backend/app/agent/listener/workspace_files.py`）：新增 `## 工作准则`（先复述盘面问题、术语用涨停池/炸板/封板/换手/资金流、判断做深三问、分歧用回测/历史样本/数据说话、先朴素跑通再优化、目标可高但验收写死、非用户对话不主动提问）与 `## 记忆整理`（每个交易日收盘后一次；对象、动作、验收、禁区）。原 `SOUL.md` 协作约定、`MEMORY.md` 索引规则、工具入口保留；不写密钥/流水/盘口不变。存量 agent 的 AGENTS.md 不会被覆盖，靠唤醒当轮指令先驱动，模板只影响新初始化的 workdir。
+- **契约同步**：`docs/event-catalog.md` schedule 改 7 类并补平台兜底说明与预设订阅例外；`frontend/src/lib/event-catalog.ts` 同步新增一行（`test_labels_inventory` 校验前后端逐字一致）；`wake_schedule` 的 MCP 描述与 `event_type` 字段补新类型。
+- **测试**：新增 `backend/tests/test_memory_housekeeping.py` 7 例（catalog 注册、dedupe、定向 payload、created 计数、全量/续用 prompt、模板整理规则与交易化准则、禁止技能字眼）。
+- **验证**（2026-12-05，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：相关 8 个测试文件 → **170 passed / 1 skipped**；`ruff check`（改动 8 文件）→ **All checks passed**；`mypy` 改动文件零新增（`models.py` / `matching.py` / `publish.py` 的 8 条为既有）；`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**（EXIT=0）；`alembic heads` → `20261271_oms_trigger_quote_id` 单头。前端 typecheck 未跑：worktree 未装 `node_modules`（`tsc` 不存在）。
+- **未做 / 注意**：存量 agent 不会自动获得「自排议程」，但有平台每日兜底，不需要迁移；AGENTS.md 模板只在新建 workdir 时生效，存量靠唤醒指令驱动，若要让存量也拿到新准则需另做文件升级（本次未做，避免覆盖 agent 自己改过的内容）。
+
 ### ✅ 已落地：agent session 按自然日切换 + prompt 注入交易时段（2026-12-05）
 
 - **为什么**（owner 原话）：「我觉得每天至少换一次session，我记得以前有要求在提示词中带上，早盘，午盘，休市等描述，不然agent纯靠猜，不合理」。两处缺口：①ACP 复用闸只有开关 / workdir / rebuild_key / stop_reason / 空闲窗口，没有日期维度，一个 session 可以跨天乃至跨周续用；②`WakeContext.session_label` 与 `_now_text` 的「时间（时段）」拼接在 item 273-S3 就落了，但 `wake_context()` 不接收、`daemon._context` 与 `prompt_snapshot.issue_prompt` 两个调用点都没传，实际永远空 → agent 只看到时间文本，早盘/午休/休市全靠猜。
