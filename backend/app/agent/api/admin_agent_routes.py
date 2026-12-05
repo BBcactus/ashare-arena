@@ -18,8 +18,8 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from pydantic import BaseModel, Field, StrictBool
+from sqlalchemy import and_, func, select
 
 from app.agent.application.admin_agent_ops import (
     CapabilitiesChange,
@@ -29,6 +29,22 @@ from app.agent.application.admin_agent_ops import (
     UpdateAgentStatus,
 )
 from app.agent.application.admin_binding import KEEP, UpdateAgentBinding
+from app.agent.application.autonomy import (
+    AUDIT_ACTION_CATEGORY,
+    CATEGORY_LABELS,
+    CATEGORY_NOTES,
+    CATEGORY_SWITCH,
+    GAPS,
+    SCHEDULE_EVENT_CATEGORY,
+    SWITCHES,
+    SwitchKey,
+    category_of_action,
+    category_of_event,
+    normalize_category,
+    plan_strategy_write,
+    summarize_audit,
+    summarize_event,
+)
 from app.agent.application.memory_files import ReadMemoryFile
 from app.agent.application.memory_graph import GetMemoryGraph
 from app.agent.domain.tool_capabilities import split_tools
@@ -37,6 +53,7 @@ from app.agent.infrastructure.admin_agent_repository import SqlAdminAgentReposit
 from app.agent.infrastructure.admin_binding_repository import SqlAgentBindingRepository
 from app.agent.infrastructure.models import AgendaItem, Desk, Note, Plan
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
+from app.agent.infrastructure.web_gate import is_web_allowed, set_web_allowed
 from app.competition.infrastructure.models import Contest, ContestEntry
 from app.core.config import settings
 from app.identity.api.admin_deps import require_admin
@@ -50,11 +67,13 @@ from app.identity.infrastructure.models import AgentPlaybookLink as AgentPlayboo
 from app.identity.infrastructure.models import UserAccount as UserAccountRow
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+from app.shared.audit.actions import action_label
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import audit_where
 from app.shared.audit.store import record as audit_record
 from app.shared.events.application.subscription import available_event_types, with_covered_by
 from app.shared.events.domain.budget import BudgetLimits, day_start
+from app.shared.events.domain.catalog import EVENT_LABELS
 from app.shared.events.domain.usage import UsageSummary
 from app.shared.events.infrastructure.models import (
     Event,
@@ -68,12 +87,14 @@ from app.shared.infra.db import session_scope
 from app.shared.infra.models import AuditLog
 from app.shared.kernel.capabilities import (
     CAP_STRATEGY_CONFIG,
+    CAP_STRATEGY_WRITE,
     effective_capabilities,
+    has_capability,
     has_explicit_capability,
 )
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
-from app.shared.kernel.pagination import attach_pagination, page_fact
+from app.shared.kernel.pagination import attach_pagination, clamp, page_fact
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import now_utc, to_beijing_iso
 from app.trading.infrastructure.models import (
@@ -1308,6 +1329,364 @@ async def admin_agent_audit(
     fact = {"items": items, "count": len(items)}
     return api_ok(
         attach_pagination(fact, key="items", page=page, page_size=page_size, total=total or 0)
+    )
+
+
+# ------------------------------------------------------------ 自主活动时间线
+
+
+def _agent_audit_where(agent_id: UUID) -> Any:
+    """agent 身份维度的审计过滤条件。
+
+    `audit_where` 一个维度都没给时返回 `None`（全表）；这里 `actor_type` 和
+    `actor_id` 都给了，`None` 分支不可达——但类型上要收口，否则每个调用点都得
+    再判一次空。
+    """
+    where = audit_where(actor_type="agent", actor_id=str(agent_id))
+    assert where is not None  # 上面两个维度齐全，不可达
+    return where
+
+
+def _autonomy_audit_item(row: AuditLog) -> dict[str, Any]:
+    detail = dict(row.detail or {})
+    return {
+        "id": f"audit:{row.id}",
+        "source": "audit",
+        "at": _iso(row.created_at),
+        "category": category_of_action(row.action) or "",
+        "action": row.action,
+        "action_label": action_label(row.action),
+        "summary": summarize_audit(row.action, detail),
+        "result": row.result,
+        "trace_id": row.trace_id or "",
+        "detail": detail,
+    }
+
+
+def _autonomy_event_item(row: Event) -> dict[str, Any]:
+    payload = dict(row.payload or {})
+    label = EVENT_LABELS.get(row.type)
+    return {
+        "id": f"event:{row.id}",
+        "source": "event",
+        "at": _iso(row.created_at),
+        "category": category_of_event(row.type) or "",
+        "action": row.type,
+        "action_label": label.name if label is not None else row.type,
+        "summary": summarize_event(row.type, payload),
+        "result": "success",
+        "trace_id": row.trace_id or "",
+        "detail": payload,
+    }
+
+
+async def _autonomy_switches(
+    session: Any, agent: AgentRow
+) -> list[dict[str, Any]]:
+    """每个禁用开关当前是开还是关（值来自真正生效的那份配置）。"""
+    gate = await SqlRoleCatalog(session).role_gate(agent.role)
+    role_capabilities = list(gate.capabilities) if gate is not None else ["*"]
+    raw_override = agent.capabilities_override
+    override = (
+        [str(item) for item in raw_override] if isinstance(raw_override, list) else None
+    )
+    capabilities = list(effective_capabilities(tuple(role_capabilities), override))
+    web_allowed = await is_web_allowed(session, agent.id)
+    enabled = {
+        SwitchKey.WEB_ACCESS.value: web_allowed,
+        SwitchKey.STRATEGY_WRITE.value: has_capability(
+            capabilities, CAP_STRATEGY_WRITE
+        ),
+    }
+    return [
+        {
+            "key": spec.key,
+            "label": spec.label,
+            "scope": spec.scope,
+            "description": spec.description,
+            "categories": list(spec.categories),
+            "enabled": enabled[spec.key],
+        }
+        for spec in SWITCHES
+    ]
+
+
+@router.get("/agents/{agent_id}/autonomy")
+async def admin_agent_autonomy(
+    admin: _AuditDep,
+    agent_id: UUID,
+    category: str | None = Query(
+        None, description="memory / plan / rule / review / web / task / config；空=全部"
+    ),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200),
+):
+    """agent 的自主活动时间线：它自己写了什么、排了什么、查了什么。
+
+    **两个已有信号源合并，不新造上报通道**（`application/autonomy.py` 的模块文档
+    写了为什么）：
+
+    - `audit_log` 里 `actor_type="agent"` + `actor_id=<agent>` 的写操作
+      （记忆 / 笔记 / 产出 / 计划 / 交易台 / 议程 / 自选 / 节律 / 规则 / 派活 / 出网 /
+      配置申请）；
+    - 事件表里 `subject_type="agent"` + `subject_id=<agent>` 的节律事件
+      （`schedule.trading_review` 复盘 / `schedule.housekeeping` 整理记忆）。
+
+    `counts` 是全量分类计数（不是本页），筛选器的角标用它；`gaps` 是这条时间线
+    **覆盖不到**的自主活动——「没有」和「没记」必须能分清。
+    """
+    wanted = normalize_category(category)
+    if wanted is not None and wanted not in CATEGORY_LABELS:
+        raise InvalidArgument(
+            f"未知的活动分类 {category!r}；可选：{'/'.join(CATEGORY_LABELS)}",
+            code="autonomy.invalid_category",
+            detail={"categories": list(CATEGORY_LABELS)},
+        )
+    actions = [
+        action
+        for action, cat in AUDIT_ACTION_CATEGORY.items()
+        if wanted is None or cat == wanted
+    ]
+    event_types = [
+        event_type
+        for event_type, cat in SCHEDULE_EVENT_CATEGORY.items()
+        if wanted is None or cat == wanted
+    ]
+    safe_page, safe_size = clamp(page, page_size)
+    offset = (safe_page - 1) * safe_size
+    # 两个源各取前 offset+page_size 条再合并——只取一页会漏掉另一源更早的行。
+    window = offset + safe_size
+
+    async with session_scope() as session:
+        agent = await session.get(AgentRow, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        items: list[dict[str, Any]] = []
+        counts: dict[str, int] = {value: 0 for value in CATEGORY_LABELS}
+        if actions:
+            where = and_(
+                _agent_audit_where(agent_id),
+                AuditLog.action.in_(actions),
+            )
+            for action, count in (
+                await session.execute(
+                    select(AuditLog.action, func.count())
+                    .where(where)
+                    .group_by(AuditLog.action)
+                )
+            ).all():
+                cat = category_of_action(action)
+                if cat is not None:
+                    counts[cat] += int(count)
+            items.extend(
+                _autonomy_audit_item(row)
+                for row in (
+                    await session.execute(
+                        select(AuditLog).where(where).order_by(AuditLog.id.desc()).limit(window)
+                    )
+                ).scalars()
+            )
+        if event_types:
+            event_where = and_(
+                Event.subject_type == "agent",
+                Event.subject_id == str(agent_id),
+                Event.type.in_(event_types),
+            )
+            for event_type, count in (
+                await session.execute(
+                    select(Event.type, func.count())
+                    .where(event_where)
+                    .group_by(Event.type)
+                )
+            ).all():
+                cat = category_of_event(event_type)
+                if cat is not None:
+                    counts[cat] += int(count)
+            items.extend(
+                _autonomy_event_item(row)
+                for row in (
+                    await session.execute(
+                        select(Event).where(event_where).order_by(Event.id.desc()).limit(window)
+                    )
+                ).scalars()
+            )
+        switches = await _autonomy_switches(session, agent)
+
+    # 两个源按时间倒序合并；`at` 缺失的历史行排最后（不静默丢）。
+    items.sort(key=lambda item: item["at"] or "", reverse=True)
+    total = sum(counts.values())
+    fact: dict[str, Any] = {
+        "agent_id": str(agent_id),
+        "items": items[offset : offset + safe_size],
+        "category": wanted,
+        "counts": counts,
+        "categories": [
+            {
+                "value": value,
+                "label": label,
+                "note": CATEGORY_NOTES[value],
+                "switch_key": CATEGORY_SWITCH.get(value),
+                "count": counts[value],
+            }
+            for value, label in CATEGORY_LABELS.items()
+        ],
+        "switches": switches,
+        "gaps": list(GAPS),
+    }
+    return api_ok(
+        attach_pagination(
+            fact, key="items", page=safe_page, page_size=safe_size, total=total
+        )
+    )
+
+
+class AdminAutonomySwitchBody(BaseModel):
+    """禁用/恢复一个自主活动开关。
+
+    `enabled` 必须显式传：漏传当默认值会把一个 agent 的写能力静默关掉（或打开），
+    这类事故比多一个 422 难查得多。
+    """
+
+    key: Literal["web_access", "strategy_write"] = Field(
+        description="web_access=联网检索 / strategy_write=自主写操作"
+    )
+    enabled: bool = Field(description="true=恢复，false=禁用")
+
+
+class AdminAgentWebAccessBody(BaseModel):
+    """联网开关（与 owner 端 `PUT /my/agents/{id}/web-access` 同一份配置）。
+
+    `StrictBool`：不接受 `"true"` / `1` —— 开关猜错方向比多一次 422 代价大。
+    """
+
+    allow_web: StrictBool
+
+
+@router.put("/agents/{agent_id}/web-access")
+async def admin_agent_web_access(
+    agent_id: UUID, body: AdminAgentWebAccessBody, admin: _AdminWriteDep
+):
+    """管理端开关逐 agent 出网（`agent.allow_web`，默认开）。
+
+    与 owner 端同一个配置行、同一份校验；管理端多出来的只是**审计口径**
+    （`admin.agent.web_access`，能看出是管理员关的）。
+    """
+    async with session_scope() as session:
+        agent = await session.get(AgentRow, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        before = await is_web_allowed(session, agent.id)
+        await set_web_allowed(
+            session,
+            agent.id,
+            body.allow_web,
+            updated_by=f"admin:{admin.user.id}",
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.agent.web_access",
+                subject_type="agent",
+                subject_id=str(agent.id),
+                result="success",
+                detail={"before": before, "after": body.allow_web},
+            ),
+        )
+        await session.commit()
+    return api_ok({"agent_id": str(agent_id), "allow_web": body.allow_web})
+
+
+@router.patch("/agents/{agent_id}/autonomy/switch")
+async def admin_agent_autonomy_switch(
+    agent_id: UUID, body: AdminAutonomySwitchBody, admin: _AdminWriteDep
+):
+    """禁用 / 恢复一类自主活动（复用已有配置项，不新造权限模型）。
+
+    - `web_access` 走 `agent.allow_web`（配置中心，per-agent）；
+    - `strategy_write` 走角色能力覆盖（`capabilities_override`，per-agent）。
+
+    记忆 / 计划 / 协作三类**共用一个能力位**：关一个等于关三类，这是配置项本身的
+    粒度，不在这里假装能拆。
+    """
+    async with session_scope() as session:
+        agent = await session.get(AgentRow, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        if body.key == SwitchKey.WEB_ACCESS.value:
+            before = await is_web_allowed(session, agent.id)
+            await set_web_allowed(
+                session,
+                agent.id,
+                body.enabled,
+                updated_by=f"admin:{admin.user.id}",
+            )
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="admin",
+                    actor_id=admin.user.id,
+                    action="admin.agent.web_access",
+                    subject_type="agent",
+                    subject_id=str(agent.id),
+                    result="success",
+                    detail={"before": before, "after": body.enabled},
+                ),
+            )
+            await session.commit()
+            return api_ok(
+                {
+                    "agent_id": str(agent_id),
+                    "key": body.key,
+                    "enabled": body.enabled,
+                    "capabilities_override": (
+                        [str(item) for item in agent.capabilities_override]
+                        if isinstance(agent.capabilities_override, list)
+                        else None
+                    ),
+                }
+            )
+
+        gate = await SqlRoleCatalog(session).role_gate(agent.role)
+        role_capabilities = list(gate.capabilities) if gate is not None else ["*"]
+        raw_override = agent.capabilities_override
+        override = (
+            [str(item) for item in raw_override] if isinstance(raw_override, list) else None
+        )
+        planned = plan_strategy_write(
+            capabilities=effective_capabilities(tuple(role_capabilities), override),
+            role_capabilities=role_capabilities,
+            enabled=body.enabled,
+        )
+        change: CapabilitiesChange = await UpdateAgentCapabilities(
+            SqlAdminAgentRepository(session), SqlEventStore(session)
+        ).execute(agent_id, planned)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.agent.autonomy_switch",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                result="success",
+                detail={
+                    "key": body.key,
+                    "enabled": body.enabled,
+                    "before": change.before,
+                    "after": change.after,
+                },
+            ),
+        )
+    return api_ok(
+        {
+            "agent_id": str(agent_id),
+            "key": body.key,
+            "enabled": body.enabled,
+            "capabilities_override": change.after,
+            "changed": change.changed,
+        }
     )
 
 

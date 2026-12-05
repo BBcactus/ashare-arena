@@ -743,6 +743,115 @@ export function listAdminAgentAudit(agentId: AgentId, page = 1, pageSize = 20) {
 }
 
 /**
+ * 自主活动（agent 自己写下的东西）——记忆 / 计划 / 复盘 / 联网检索 / 协作 / 配置申请。
+ *
+ * 时间线由后端合并**两个已有信号源**（`audit_log` 的 agent 写操作 + 节律事件），
+ * 前端不做二次归类：分类口径、摘要文案、禁用开关全在
+ * `backend/app/agent/application/autonomy.py`，改口径只改一处。
+ */
+export type AdminAutonomyCategory =
+  | "memory"
+  | "plan"
+  | "rule"
+  | "review"
+  | "web"
+  | "task"
+  | "config";
+
+export interface AdminAutonomyItem {
+  /** `audit:<id>` / `event:<id>`——两个源的 id 会撞，必须带前缀。 */
+  id: string;
+  source: "audit" | "event";
+  at: string | null;
+  category: AdminAutonomyCategory | "";
+  action: string;
+  action_label: string;
+  summary: string;
+  result: string;
+  trace_id: string;
+  detail: Record<string, unknown>;
+}
+
+/** 一个禁用开关。`enabled` 是**当前真正生效**的值（角色能力 + 覆盖合并后的）。 */
+export interface AdminAutonomySwitch {
+  key: "web_access" | "strategy_write";
+  label: string;
+  scope: string;
+  description: string;
+  /** 这个开关管住哪些分类——记忆/计划/协作共用一个能力位，要能看出来。 */
+  categories: AdminAutonomyCategory[];
+  enabled: boolean;
+}
+
+export interface AdminAutonomyPage {
+  agent_id: AgentId;
+  items: AdminAutonomyItem[];
+  category: string | null;
+  /** **全量**分类计数（不是本页）；筛选器角标用它。 */
+  counts: Record<AdminAutonomyCategory, number>;
+  categories: AdminAutonomyCategoryRow[];
+  switches: AdminAutonomySwitch[];
+  /** 这条时间线覆盖不到的自主活动——「没有」和「没记」要能分清。 */
+  gaps: string[];
+  pagination: PaginationMeta;
+}
+
+export interface AdminAutonomyCategoryRow {
+  value: AdminAutonomyCategory;
+  label: string;
+  /** 这一类的禁用口径（怎么关、关不掉哪一半）。 */
+  note: string;
+  /** 管住它的开关；`null` = 没有可禁用项。 */
+  switch_key: AdminAutonomySwitch["key"] | null;
+  count: number;
+}
+
+export function getAdminAgentAutonomy(
+  agentId: AgentId,
+  params: { category?: string | null; page?: number; pageSize?: number } = {}
+) {
+  const search = new URLSearchParams();
+  if (params.category) search.set("category", params.category);
+  search.set("page", String(params.page ?? 1));
+  search.set("page_size", String(params.pageSize ?? 20));
+  return adminRequest<AdminAutonomyPage>(
+    "GET",
+    `/admin/agents/${agentId}/autonomy?${search.toString()}`
+  );
+}
+
+export interface AdminAutonomySwitchResult {
+  agent_id: AgentId;
+  key: AdminAutonomySwitch["key"];
+  enabled: boolean;
+  capabilities_override: string[] | null;
+  changed?: boolean;
+  allow_web?: boolean;
+}
+
+/** 禁用 / 恢复一类自主活动（复用 `agent.allow_web` 与 `strategy.write`）。 */
+export function setAdminAgentAutonomySwitch(
+  agentId: AgentId,
+  key: AdminAutonomySwitch["key"],
+  enabled: boolean
+) {
+  return adminRequest<AdminAutonomySwitchResult>(
+    "PATCH",
+    `/admin/agents/${agentId}/autonomy/switch`,
+    { key, enabled }
+  );
+}
+
+/** 管理端开关逐 agent 出网（与 owner 端同一条配置 `agent.allow_web`）。 */
+export function setAdminAgentWebAccess(agentId: AgentId, allowWeb: boolean) {
+  return adminRequest<{ agent_id: AgentId; allow_web: boolean }>(
+    "PUT",
+    `/admin/agents/${agentId}/web-access`,
+    { allow_web: allowWeb }
+  );
+}
+
+/**
  * agent 的「角色 + 打法」绑定，字段都可选，只改传了的：
  * `role` 不传=不动（角色不能置空）；`playbook_id` 不传=不动，传 `null`=清空。
  */

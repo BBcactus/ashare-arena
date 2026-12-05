@@ -27,7 +27,6 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "cancel_trigger": "撤保护单",
     "expire_order": "日终废单",
     "rule_add": "新增交易规则",
-    "my.agent.web_access": "修改 Agent 联网权限",
     "rule_remove": "删除交易规则",
     # ---- 运维脚本：账户余额 ----
     # 孤儿比赛账户（归属本金池解不出）的余额清零，只由 backend/scripts 触发。
@@ -62,6 +61,8 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     # ---- 管理端：Agent ----
     "admin.agent.update": "修改 Agent 绑定",
     "admin.agent.capabilities": "修改 Agent 能力覆盖",
+    "admin.agent.web_access": "开关 Agent 联网检索",
+    "admin.agent.autonomy_switch": "开关 Agent 自主写操作",
     "risk.mandate.updated": "修改 Agent 风控参数",
     "admin.apikey.revoke": "吊销 Agent API Key",
     "admin.prompt.read": "查看 Agent 唤醒 prompt",
@@ -146,6 +147,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "my.agent.config_request.reject": "用户拒绝 Agent 配置申请",
     "my.agent.delete": "用户删除 Agent",
     "my.agent.status": "用户启停 Agent",
+    "my.agent.web_access": "用户开关 Agent 联网检索",
     "my.agent.unbind": "用户解绑引擎",
     "my.agent.account.bind": "绑定股票账户",
     "account.rules.update": "更新股票账户交易规则",
