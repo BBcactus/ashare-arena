@@ -168,6 +168,23 @@ def test_packaged_account_instructions_match_owner_tools_and_risk_rules() -> Non
     assert "角色决定 mandate" not in _read("references/playbooks.md")
 
 
+def test_packaged_references_use_full_open_tool_wording() -> None:
+    """工具全放开（item 436）：技能包是 agent 的常驻说明书，不能再写「默认不可见」那套旧口径。
+
+    S1 删掉了「按角色能力裁剪工具清单」整层，S2 把 prompt 与技能包的旧口径收口成
+    「全部可见、开箱即用」。这条负向断言防止后续改文档/切片时把旧说法带回来——
+    agent 在 prompt 里看到全量工具、却在技能包里读到「不可见」会怀疑工具坏了。
+    """
+    index = _read("references/tools-index.md")
+    assert "默认可见" in index, "tools-index.md 应写明「85 个注册工具对所有 agent 默认可见」"
+
+    stale = ("默认不可见", "owner 配置面", "strategy.config", "不在你的工具清单")
+    for name in (*TOOL_REF_FILES, "references/playbooks.md"):
+        text = _read(name)
+        for phrase in stale:
+            assert phrase not in text, f"{name} 还残留旧可见性口径：{phrase}"
+
+
 def test_every_reference_stays_within_the_size_budget() -> None:
     for path in TOOL_REF_FILES + (
         "references/trading-discipline.md",

@@ -42,6 +42,28 @@ code_anchor: []
 - **剩余风险 / 未做**：`POST .../test`（发测试消息）归 S6，未实现；owner 端配对码 S4/S5 未做；`/admin/channels` 平台绑定表仍回
   `external_id` 原文（S1 只读排障口径，本片未改）；`channel_binding.owner_user_id` 对平台公共 agent 落管理员 id（占位，
   授权仍按 agent 归属判）。
+### ✅ 已落地：工具全放开 · S3 技能包同步（2026-12-06）
+
+- **为什么**：S2 已把 prompt 与技能包说明改成「全部工具默认可见、开箱即用」，但技能包是
+  agent 的**常驻说明书**——只要 `skill_package.py` 里还残留「默认不可见 / 需开通 / strategy.config」
+  这类旧口径，agent 在 prompt 里看到全量工具、在技能包里读到「不可见」就会怀疑工具坏了。
+  这片收口并加负向断言锁住，防止后续改文档/切片时把旧说法带回来。
+- **改了什么**：
+  - **验证结论**：`backend/app/identity/application/skill_package.py` 的旧可见性文案已由 S2
+    （commit `29a01e53`）清完——`_render_playbooks()` 现为「对你全部可见、开箱即用（工具全放开，
+    item 436）」，`backend/app/identity/api/SKILL.md` 也是新口径。本片不再改生产文案。
+  - **切片验证**：`_package_files(None)` 生成 18 文件，9 份 `tools-*.md` 全部 < `REFERENCE_SIZE_BUDGET=10240`
+    （最大 `tools-market.md` 10218B），内容与改后的 `docs/mcp-tools.md` 一致，无旧「不可见」口径。
+  - **回归断言**（`backend/tests/test_skill_package.py`）：新增
+    `test_packaged_references_use_full_open_tool_wording`——`references/tools-index.md` 必须含
+    「默认可见」，且所有 `tools-*.md` + `references/playbooks.md` 不得含
+    `默认不可见 / owner 配置面 / strategy.config / 不在你的工具清单`。
+- **验证**（`backend/`，2026-12-06）：`pytest -k "skill_package or skill_sync"` → **39 passed, 5550 deselected**；
+  `ruff check tests/test_skill_package.py` → All checks passed；`mypy` 该文件零新增（2 条既存告警在未改动的
+  `_walk_paths`）；`python scripts/check_docs.py` → 0 error 0 warning；`check_changelog_monotonic` OK。
+- **剩余风险**：`_render_memory()` 找的章节 `"3. 四张记忆表各自是什么"` 在 `docs/agent-memory.md` 已改名
+  `## 3. 结构化记忆的四张表 + 文件快照表`，导致 `references/memory.md` 静默漏掉 §3；修 heading 会把该文件
+  从 5268B 涨到约 12532B 超预算，需重切切片，本片不动，记入缺口。
 
 ### ✅ 已落地：工具全放开 · S8 比赛账户 owner_user_id 回填（2026-12-06）
 
