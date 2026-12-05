@@ -723,15 +723,17 @@ adapter 与 CLI 共用同一份凭据与上游，认证被拒时降级只是把�
 | 回复里夹着 `> **Warning:** We're changing auto mode …` | CLI 自己往 assistant 文本流里插的公告（不是 agent 写的），见 §13.9 | 已在事件层剥掉；历史上落库的旧事件不会追溯清洗 |
 | 每轮一句 `[codex-acp] MCP server ashare-arena was not started, because the Codex config already defines an MCP server with this name.` | codex 配置里已有同名 MCP，codex 整轮丢掉我们这份，见 §13.10 | 已改名避让（`ashare-arena-agent` 照传）；红的工具卡也不再出现 |
 
-#### 13.8.1 跨轮会话复用（一个 agent 一个会话，长期续用）
+#### 13.8.1 跨轮会话复用（一个 agent 一个会话，按自然日切换）
 
 ACP 每轮都能 `session/new`，但那样跨轮没有会话级记忆、每轮重灌全量上下文。现在与 CLI 传输
-对齐：**每个 agent 的每个 CLI 只记一个会话号，默认一直复用**，只有明确的失效信号才重开。
+对齐：**每个 agent 的每个 CLI 只记一个会话号，默认一直复用，但跨北京自然日必换新**，其余只有
+明确的失效信号才重开。按自然日（不是交易日）切，是因为 owner 要「每天至少换一次 session」：
+跨交易日必然跨自然日，自然日判据不依赖 `holidays.json`、可预测、可单测。
 
 | 开关 | 默认 | 语义 |
 |---|---|---|
 | `ARENA_ACP_REUSE` | 开 | `0` / `false` / `off` / `no` 关闭复用（下一轮 `session/new`）。关开关**不清**已存记录，重开还能接上 |
-| `ARENA_ACP_REUSE_MINUTES` | `0` | `0`＝不设空闲窗口（长期复用）；显式 `>0` 才按「距上轮结束超过 N 分钟就重开」执行 |
+| `ARENA_ACP_REUSE_MINUTES` | `0` | `0`＝不设空闲窗口（同日长期复用）；显式 `>0` 才按「距上轮结束超过 N 分钟就重开」执行。**跨自然日闸不受它影响**，关不掉 |
 | `ARENA_ACP_ROTATE_TOKENS` | `200000000` | 自动轮换阈值（累计吞吐，含缓存输入）。`0` 关闭**自动**轮换，agent 主动请求仍生效；配错按默认，不拆保险丝 |
 | `ARENA_ACP_HANDOFF_TURNS` | `8` | 轮换时交接摘要带几条最近对话（`0`＝不带对话，超过服务端上限 200 按 200 截断） |
 
@@ -769,7 +771,7 @@ room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影
 |---|---|---|
 | `s` | session_id | `session/load` 的 `sessionId` |
 | `d` | workdir 摘要 | 复用闸之一（同 agent、同工作目录）；`os.path.normcase(abspath())` 后 sha1，大小写/斜杠不同也算同一个目录 |
-| `t` | 结束时间（epoch 秒） | 空闲窗口判定 |
+| `t` | 结束时间（epoch 秒） | 空闲窗口判定；跨自然日判定（`Asia/Shanghai` 日期，与 `now` 不同日即不复用） |
 | `r` | 结束原因 | 只有 `end_turn` 可复用；`error` / `cancel` / `timeout`（含被取消）以及将来的客户端主动切换（`switched`）都写各自的 reason，读到就不复用并清记录 |
 | `n` | 已跑轮数 | 命中时继承上一轮的值 +1，新开会话从 1 重新数 |
 | `u` | 最近一次 usage 的上下文用量 | 取本轮 `TokenUsage.total`（ACP `usage_update` 的 `totalTokens` 与平台 usage payload 的 `total_tokens` 是同一个量），换成新会话就跟着归零、不从旧会话继承 |
@@ -818,7 +820,7 @@ room 线落在 `acp:claude:room:12:history`，与 `acp:claude:history` 互不影
 
 **复用闸**（`backend/app/agent/listener/acp/session_reuse.py` 的 `reuse_verdict`，不满足的原因
 都会进日志与 `turn.timing`）：复用总开关打开 → 有记录 → 同 workdir → 上轮 `end_turn` →
-（可选的）空闲窗口未超。命中后：
+未跨北京自然日 →（可选的）空闲窗口未超。命中后：
 
 1. `session/load`（参数 `{sessionId, cwd, mcpServers}`，以 adapter 协议定义为准）在读到的
    `agentCapabilities.loadSession === true` 时才发；未声明就跳过，直接 `session/new`。
@@ -1680,4 +1682,4 @@ ACP 的 JSON-RPC 走管道，CLI 的 prompt 也走管道，语义不变
 
 ### 2026-12-03 运行包版本门禁
 
-`python -m scripts.check_listener_version_bump` 比较基线与工作区（`--staged` 比较暂存区）。`backend/app/agent/listener/**` 内任一纳入版本控制的文件变化都要求 `__version__` 提升，包括资源、注释、docstring 和删除文件；Python 缓存除外。AST 分类只解释差异，不提供豁免。CI 已调用该门禁。运行包版本为 1.2.4。
+`python -m scripts.check_listener_version_bump` 比较基线与工作区（`--staged` 比较暂存区）。`backend/app/agent/listener/**` 内任一纳入版本控制的文件变化都要求 `__version__` 提升，包括资源、注释、docstring 和删除文件；Python 缓存除外。AST 分类只解释差异，不提供豁免。CI 已调用该门禁。运行包版本为 1.2.5。

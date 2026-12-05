@@ -612,11 +612,14 @@ class WakeContext:
     #: 没有笔记文件）→ 按「必发」处理。
     notes_hash: str = ""
     #: 市场时段语境（item 273-S3）：盘前 / 集合竞价 / 早盘 / 午休 / 午盘 / 收盘集合竞价 /
-    #: 盘后 / 休市 / xx休市。空 = 服务端没下发（listener 不额外打端点），只保留时间文本。
+    #: 盘后 / 休市 / xx休市。调用方用纯函数 `market_session()` 本地算好传入（不走 HTTP
+    #: 端点）；空 = 没算/算不出来，只保留时间文本。
     session_label: str = ""
 
 
-def wake_context(item: dict, me: dict, env: dict, *, now_text: str) -> WakeContext:
+def wake_context(
+    item: dict, me: dict, env: dict, *, now_text: str, session_label: str = ""
+) -> WakeContext:
     owner = env.get("owner") or {}
     return WakeContext(
         agent_id=str(item["agent_id"]),
@@ -668,6 +671,7 @@ def wake_context(item: dict, me: dict, env: dict, *, now_text: str) -> WakeConte
         can_write=me.get("can_write"),
         watch_count=env.get("watch_count"),
         wake_budget=me.get("budget") or {},
+        session_label=session_label,
     )
 
 
@@ -2050,8 +2054,8 @@ def _now_text(ctx: WakeContext, *, fallback: str) -> str:
     """「现在」那一行：时间 + 市场时段语境（item 273-S3）。
 
     语境（盘前 / 集合竞价 / 早盘 / 午休 / 午盘 / 收盘集合竞价 / 盘后 / 休市 / xx休市）
-    由服务端下发；listener 本片不额外打 `/market/session`（不依赖网络），没有语境时只保留
-    时间文本，一个字都不多。
+    由调用方用纯函数 `market_session()` 本地算好传入（不打 `/market/session` 端点、不依赖
+    网络）；没有语境时只保留时间文本，一个字都不多。
     """
     text = ctx.now_text or fallback
     session_label = ctx.session_label.strip()

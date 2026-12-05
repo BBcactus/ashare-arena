@@ -11,6 +11,7 @@ import os
 import string
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,7 @@ from app.agent.listener.acp.transport import run_acp_streaming
 from app.agent.listener.prompt import EventDelta
 from app.agent.listener.runner import RunResult
 from app.agent.listener.usage import TokenUsage
+from app.shared.kernel.time import CN_TZ
 from tests.listener_uuid_fixtures import AGENT_7
 from tests.test_listener import FakeTurnClient, _ctx
 
@@ -178,6 +180,76 @@ def test_reuse_verdict_rejects_only_real_blockers() -> None:
         minutes=0,
     )
     assert reuse_verdict(None, workdir=workdir, now=now, minutes=0) == "没有上一轮会话记录"
+
+
+def _at(year: int, month: int, day: int, hour: int, minute: int) -> float:
+    """北京墙钟 → epoch 秒（跨天判据用真实时区算，不手搓偏移）。"""
+    return datetime(year, month, day, hour, minute, tzinfo=CN_TZ).timestamp()
+
+
+def test_reuse_verdict_keeps_session_within_same_natural_day() -> None:
+    """同一天内跨分钟、跨小时都还复用：默认不设空闲窗口（CLI 长期续用语义）。"""
+    workdir = workdir_key("/tmp/agent-d51d9b8e-4a3b-4733-9f2c-000000000007")
+    ended = _at(2027, 1, 15, 9, 40)
+
+    # 跨 5 分钟 / 跨 5 小时，都在同一天
+    assert reuse_verdict(_record(workdir=workdir, ended_at=ended), workdir=workdir, now=_at(2027, 1, 15, 9, 45), minutes=0) == ""
+    assert reuse_verdict(_record(workdir=workdir, ended_at=ended), workdir=workdir, now=_at(2027, 1, 15, 14, 30), minutes=0) == ""
+
+
+def test_reuse_verdict_rolls_over_across_natural_day() -> None:
+    """跨自然日不复用（北京时区），哪怕只隔 2 分钟。"""
+    workdir = workdir_key("/tmp/agent-d51d9b8e-4a3b-4733-9f2c-000000000007")
+    ended = _at(2027, 1, 15, 23, 59)
+
+    verdict = reuse_verdict(
+        _record(workdir=workdir, ended_at=ended),
+        workdir=workdir,
+        now=_at(2027, 1, 16, 0, 1),
+        minutes=0,
+    )
+    assert verdict == "距上轮已跨自然日"
+    # 隔好几天同样按跨自然日处理
+    assert "跨自然日" in reuse_verdict(
+        _record(workdir=workdir, ended_at=ended),
+        workdir=workdir,
+        now=_at(2027, 1, 20, 9, 30),
+        minutes=0,
+    )
+
+
+def test_reuse_verdict_cross_day_uses_beijing_date_not_utc() -> None:
+    """23:59 北京 = 15:59 UTC，次日 00:30 北京 = 16:30 UTC 同一天：UTC 同日但北京跨日。"""
+    workdir = workdir_key("/tmp/agent-d51d9b8e-4a3b-4733-9f2c-000000000007")
+    ended = _at(2027, 1, 15, 23, 59)
+    now = _at(2027, 1, 16, 0, 30)
+
+    assert (
+        datetime.fromtimestamp(ended, tz=UTC).date()
+        == datetime.fromtimestamp(now, tz=UTC).date()
+    )  # UTC 同日，北京跨日
+    assert reuse_verdict(
+        _record(workdir=workdir, ended_at=ended), workdir=workdir, now=now, minutes=0
+    ) == "距上轮已跨自然日"
+
+
+def test_reuse_verdict_dirty_time_does_not_trigger_cross_day() -> None:
+    """时间脏（nan/inf）时跳过跨天判据：宁可继续用旧会话，也不因坏记录切掉。"""
+    workdir = workdir_key("/tmp/agent-d51d9b8e-4a3b-4733-9f2c-000000000007")
+    now = _at(2027, 1, 15, 10, 0)
+
+    assert reuse_verdict(
+        _record(workdir=workdir, ended_at=float("nan")), workdir=workdir, now=now, minutes=0
+    ) == ""
+    # inf 会被既有判据当成「未来时间」→ 时间异常，但绝不能落到跨天判据
+    inf_verdict = reuse_verdict(
+        _record(workdir=workdir, ended_at=float("inf")), workdir=workdir, now=now, minutes=0
+    )
+    assert "时间异常" in inf_verdict and "跨自然日" not in inf_verdict
+    # 未来时间仍走既有的「时间异常」判据，不被跨天覆盖
+    assert "时间异常" in reuse_verdict(
+        _record(workdir=workdir, ended_at=now + 3600), workdir=workdir, now=now, minutes=0
+    )
 
 
 # --- adapter 侧：session/load 命中、回放抑制、失败降级 -------------------------

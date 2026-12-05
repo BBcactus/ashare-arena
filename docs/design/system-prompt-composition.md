@@ -1422,7 +1422,7 @@ owner 拍板：**先行为后观测**。本期 silent 只改 prompt/playbook 的
 |---|---|
 | `prompt.py`（`EVENT_DELTA_TITLE` / `_event_delta_text`） | 事件增量从 `situation` 拎成独立顶层段 `## 事件增量`；`_event_hint` 的「没有新事件」分支改为**整段省略**，其余三态（未知 / 无游标 / 有新增，含「至少」变体）不变 |
 | `prompt.py`（`MARKET_STREAM_TITLE` / `_market_stream_text`） | 唤醒行情快照（原 `_quote_snapshot_lines`）拎成独立顶层段 `## 本轮行情流（增量）`，`situation` 不再重复；无条目整段省略；仍受 `QUOTE_SNAPSHOT_MAX_CHARS=1024` 上限 |
-| `prompt.py`（`_now_text`） | `situation` 的「现在」行追加市场时段语境（盘前 / 集合竞价 / 早盘 / 午休 / 午盘 / 收盘集合竞价 / 盘后 / 休市 / xx休市）；`WakeContext.session_label` 为空时只保留时间文本（listener 不额外打 `/market/session`） |
+| `prompt.py`（`_now_text`） | `situation` 的「现在」行追加市场时段语境（盘前 / 集合竞价 / 早盘 / 午休 / 午盘 / 收盘集合竞价 / 盘后 / 休市 / xx休市）；任一调用方传入 `session_label` 即生效（2026-12-05 起 `daemon._context` 与 `prompt_snapshot.issue_prompt` 用纯函数 `market_session()` 本地算好传入，listener 仍不额外打 `/market/session`）；为空时只保留时间文本 |
 | `prompt.py`（`build_resume_sections` / `WakeContext.notes_hash`） | `owner_notes` 哈希门控：`ctx.notes_hash` 与上一会话记录的 `notes_hash` 相同才省略；任一侧为空（老记录 / 无笔记文件）→ 按「必发」处理 |
 | `session_reuse.py`（`SessionRecord.notes_hash` + `encode_record`/`decode_record` 键 `"nh"`） | 会话记录存笔记哈希；老记录无 `"nh"` → 空 → 必发 |
 | `daemon.py`（`_context` 前算 `sha256[:12]` + `replace(ctx, notes_hash=...)`） | 笔记哈希随本轮上下文下发；ACP 复用命中时把记录里的 `notes_hash` 传给 `build_resume_sections`；落库写回 `notes_hash` |

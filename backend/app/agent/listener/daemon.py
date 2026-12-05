@@ -106,8 +106,9 @@ from app.agent.listener.transport import (
 from app.agent.listener.turn import TurnWriter
 from app.agent.listener.usage import TokenUsage
 from app.agent.listener.workspace_files import initialize_workspace_files
+from app.marketdata.domain.trading_days import market_session
 from app.shared.kernel.agent_naming import agent_slug, canonical_agent_id, mcp_server_name
-from app.shared.kernel.time import now_utc
+from app.shared.kernel.time import now_cn, now_utc
 
 logger = logging.getLogger(__name__)
 
@@ -1049,7 +1050,16 @@ class Listener:
                 str(rebuild.get("prompt_environment_signature") or ""),
             )
         )
-        ctx = wake_context({**item, "agent_id": self.config.agent_id}, me, env, now_text=time.strftime("%Y-%m-%d %H:%M:%S"))
+        # 时间与时段用同一个北京时钟：机器不在东八区时，本地时间会和 market_session()
+        # 的时段对不上（比如 UTC 机器 07:00 显示「早盘」）。
+        now = now_cn()
+        ctx = wake_context(
+            {**item, "agent_id": self.config.agent_id},
+            me,
+            env,
+            now_text=now.strftime("%Y-%m-%d %H:%M:%S"),
+            session_label=market_session(now).label,
+        )
         # room 段在静态层，房间/成员变了必须换会话（room_system_prompt §3.3）。
         room_sig = room_prompt_signature(item.get("event_payload"))
         return ctx, event_delta, rebuild_fingerprint(me, competition_sig, room_sig)

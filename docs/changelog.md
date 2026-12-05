@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-04
+updated: 2026-12-05
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,18 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：agent session 按自然日切换 + prompt 注入交易时段（2026-12-05）
+
+- **为什么**（owner 原话）：「我觉得每天至少换一次session，我记得以前有要求在提示词中带上，早盘，午盘，休市等描述，不然agent纯靠猜，不合理」。两处缺口：①ACP 复用闸只有开关 / workdir / rebuild_key / stop_reason / 空闲窗口，没有日期维度，一个 session 可以跨天乃至跨周续用；②`WakeContext.session_label` 与 `_now_text` 的「时间（时段）」拼接在 item 273-S3 就落了，但 `wake_context()` 不接收、`daemon._context` 与 `prompt_snapshot.issue_prompt` 两个调用点都没传，实际永远空 → agent 只看到时间文本，早盘/午休/休市全靠猜。
+- **session 按自然日切**（`backend/app/agent/listener/acp/session_reuse.py`）：新增 `_beijing_date(epoch)`（`datetime.fromtimestamp(epoch, tz=CN_TZ).date()`），`reuse_verdict` 在既有「时间异常」判据之后、可选空闲窗口之前加一条：`record.ended_at` 与 `now` 的北京日期不同 → 返回 `距上轮已跨自然日`。用**自然日不是交易日**（跨交易日必跨自然日，且不依赖 `holidays.json`、可预测可单测）。`nan`/`inf` 跳过本判据，脏记录语义不变；`session_key` / `cli_session_key` / `cli_rebuild_key` 结构一字未动——跨天第一次唤醒在同一 key 上覆盖新记录，等价于换新会话。
+- **prompt 注入交易时段**（`backend/app/agent/listener/prompt.py` + `daemon.py` + `backend/app/agent/application/prompt_snapshot.py`）：`wake_context(..., session_label: str = "")` 接收并填入 `WakeContext.session_label`；`daemon._context` 与 `prompt_snapshot.issue_prompt` 各自传 `market_session(now_cn()).label`。时段是每轮会变的东西，走 user prompt 的「现在」行（`_now_text` 已实现拼接），**不进 system 静态段**；listener 仍不打 `GET /market/session`，纯函数本地算。同时把本地 daemon 的「现在」时间文本从机器本地时间（`time.strftime`）改成 `now_cn()` 北京墙钟——否则机器不在东八区时会出现「07:00（早盘）」这种时间与时段不同源。
+- **跨域选择**：agent 域直接 `from app.marketdata.domain.trading_days import market_session`（纯函数、零 IO、读模块级已加载的休市表；`agent/application/calendar.py` 已有同向 import 先例）。没有把时段常量下沉 `shared/kernel`、也没有复制 `PHASE_LABELS`——避免两份映射。
+- **测试**：`backend/tests/test_acp_session_reuse.py` 新增 4 例——同日跨分钟/跨小时仍复用；北京 23:59 → 次日 00:01 返回「距上轮已跨自然日」（隔几天同样）；北京 23:59 → 次日 00:30（UTC 同一自然日）仍算跨日（钉住用北京日期不是 UTC）；`ended_at=nan` 复用、`inf` 命中既有「会话记录时间异常」且不落到跨天判据。新增 `backend/tests/test_prompt_session_label.py` 3 例——传「早盘」→ `- 现在：…（早盘）`、label 首尾空格被 strip、空 label 只时间文本不变。
+- **验证**（2026-12-05，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：`pytest tests/test_acp_session_reuse.py tests/test_prompt_session_label.py tests/test_prompt_rebuild_key.py -q` → **57 passed**；prompt/listener 相关 15 个文件 → **268 passed / 1 skipped**；`test_server_prompt_snapshot` + `test_agent_prompt_audit` + `test_prompt_report_db` → **15 passed / 6 skipped**（无库用例 skip）；`test_listener.py` → **82 passed**；`ruff check`（改动 6 文件）→ **All checks passed**；`mypy` 对 `session_reuse.py` / `prompt.py` 零报错（`daemon.py` / `prompt_snapshot.py` 的既有报错未新增，`prompt_snapshot.py` 的 `wake_context(dict|None)` 是改动前既有）；`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**；`python -m scripts.check_changelog_monotonic` → **[OK]**；本片无迁移，`alembic heads` 仍单头。
+- **文档**：`docs/agent-listener.md` §13.8.1（标题 / 开篇策略 / `ARENA_ACP_REUSE_MINUTES` 不受跨天闸影响 / `t` 字段 / 复用闸清单加「未跨北京自然日」）、`docs/design/system-prompt-composition.md` §S3 落地口径表（`session_label` 由调用方本地算好传入）、`docs/agent-wake-flow.md` §4.2 样例「现在」行加「（早盘）」。
+- **运行包**：`backend/app/agent/listener/__init__.py` 的 `__version__` 1.2.4 → 1.2.5（listener 包内有改动，`check_listener_version_bump` 门禁要求 bump）；已装旧包的 agent 要走更新流程才会拿到本片改动。
+- **未做 / 注意**：跨天换新走「新开会话 + 全量 prompt」，**不带交接摘要**（交接摘要只挂在 item 203 的 token/主动轮换）；跨天也不归档旧记录到 `acp:<cli>:history`。若之后希望每天第一轮也有交接，需要把跨天原因接进 `rotation` 分支（会多一次历史归档 + 交接摘要拉取）。
 
 ### ✅ 已落地：P9（LHB 派生层目标日守卫 / `is_primary` 与空席位可见性 / 顺带日 ON CONFLICT 真库用例 / 快照派生整删调查）（2026-12-04 报）
 

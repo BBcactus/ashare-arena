@@ -34,6 +34,7 @@ from app.identity.infrastructure.agent_environment import (
     environment_snapshot,
     prompt_environment_signature,
 )
+from app.marketdata.domain.trading_days import market_session
 from app.shared.events.infrastructure.models import RunRecord
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.kernel.errors import Conflict, Forbidden, NotFound
@@ -85,7 +86,14 @@ async def issue_prompt(
     env = jsonable(
         await environment_snapshot(session, agent_id=agent.id, owner_user_id=agent.owner_user_id)
     )
-    ctx = wake_context(run.prompt_claim, me, env, now_text=now_cn().strftime("%Y-%m-%d %H:%M:%S"))
+    now = now_cn()
+    ctx = wake_context(
+        run.prompt_claim,
+        me,
+        env,
+        now_text=now.strftime("%Y-%m-%d %H:%M:%S"),
+        session_label=market_session(now).label,
+    )
     catalog = split_tools(
         [tool_item(tool) for tool in registered_tools()], me["capabilities"], me["trading_enabled"]
     )["visible"]

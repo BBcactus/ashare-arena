@@ -3,19 +3,22 @@
 为什么要有这一层：ACP 每轮唤醒是一个独立进程，adapter 会话号只活在进程内；不复用
 就等于每轮重新灌全量上下文。
 
-**策略对齐 CLI 模式：一个 agent 一个 cli 长期续用，默认不过期。** 真实使用里没人
-频繁换会话，上下文压力由客户端压缩（owner 装了 billion-context），不靠「隔一会儿
-就新开」来控制。所以复用闸是：
+**策略：一个 agent 一个 cli 续用，但按自然日切换。** 真实使用里没人频繁换会话，
+上下文压力由客户端压缩（owner 装了 billion-context），不靠「隔一会儿就新开」来控制；
+而交易盘的语境每天都不一样，跨天还带着昨天的会话容易让 agent 拿旧判断当今天。所以复用闸是：
 
 1. **复用默认开**（`ARENA_ACP_REUSE=0` 才关，留给排查/降级用）；
 2. **同 agent、同 workdir**——adapter 的会话按 cwd 归档，换了目录 `session/load`
    也找不到（与 CLI `--resume` 同一个前提）；
 3. **上轮正常说完**（`stop_reason=end_turn`）——error / cancel / 超时的会话不复用，
    并且要把记录清掉，否则下一轮会拿一个半截会话当上下文；
-4. **空闲窗口是可选项**（`ARENA_ACP_REUSE_MINUTES`，默认 0 = 不设窗口 = 一直复用；
-   显式配 >0 才在空闲超时后重开）。
+4. **跨自然日不复用**（北京时区）——`ended_at` 与当轮 `now` 不在同一天就新开。
+   用自然日而不用交易日：owner 要的是「每天换一次」，跨交易日必然跨自然日，
+   自然日判据最简单可预测（不依赖 holidays.json）；
+5. **空闲窗口是可选项**（`ARENA_ACP_REUSE_MINUTES`，默认 0 = 不设窗口；显式配 >0
+   才在空闲超时后重开）。
 
-不复用的场景只剩：用户 `/new`、agent unbind/删除、上轮异常收尾、load 失败降级、
+不复用的场景只剩：用户 `/new`、agent unbind/删除、上轮异常收尾、跨自然日、load 失败降级、
 （若显式配了窗口）空闲超时。
 
 记录里除了会话号与复用闸要用的元数据，还带三样轮换用的字段：`turns`（已跑轮数）、
@@ -46,8 +49,11 @@ import math
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
+
+from app.shared.kernel.time import CN_TZ
 
 logger = logging.getLogger(__name__)
 
@@ -293,6 +299,11 @@ def reuse_minutes(env: Mapping[str, str] | None = None) -> int:
     return max(0, value)
 
 
+def _beijing_date(epoch: float) -> date:
+    """epoch 秒 → 北京时区下的自然日（跨天判据用）。"""
+    return datetime.fromtimestamp(epoch, tz=CN_TZ).date()
+
+
 def reuse_verdict(
     record: SessionRecord | None,
     *,
@@ -305,11 +316,15 @@ def reuse_verdict(
     """返回空串 = 可以复用；否则是**给人看的不复用原因**（进日志/进度）。
 
     判断顺序按「先排除不可能复用的」排，原因要具体到能排查（开关关了 vs 工作目录变了
-    vs system 段换了 vs 上轮没正常结束 vs 显式窗口过期）。`minutes<=0` = 不设窗口。
+    vs system 段换了 vs 上轮没正常结束 vs 跨自然日 vs 显式窗口过期）。`minutes<=0` =
+    不设窗口。
 
     `rebuild_key` 传了才校验重建指纹：system 段只在 `session/new` 注入一次，指纹变了
     必须换新会话才能生效（`docs/agent-listener.md` §18.1、item 273）。老记录没有指纹，
     按不一致处理——宁可换一次会话，也不要让旧会话带着过期契约继续跑。
+
+    跨自然日判断用北京时区（`CN_TZ`）比较 `ended_at` 与 `now` 的日期。时间不可信
+    （nan/inf）时跳过这条，保持「脏记录宁可继续用」的原有语义。
     """
     if not enabled:
         return f"{REUSE_ENABLED_ENV}=0（会话复用已关闭）"
@@ -326,6 +341,12 @@ def reuse_verdict(
     if age < -60:
         # 时钟回拨/记录被人改过：时间不可信，宁可不复用
         return "会话记录时间异常"
+    if (
+        math.isfinite(now)
+        and math.isfinite(record.ended_at)
+        and _beijing_date(record.ended_at) != _beijing_date(now)
+    ):
+        return "距上轮已跨自然日"
     if minutes > 0 and age > minutes * 60:
         return f"距上轮结束已 {age / 60:.0f} 分钟（上限 {minutes}）"
     return ""
