@@ -118,7 +118,12 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261274_trade_rule"], heads
+    assert heads == ["20261276_binding_owner_backfill"], heads
+    assert (
+        revisions["20261276_binding_owner_backfill"]
+        == "20261275_channel_config_surface"
+    )
+    assert revisions["20261275_channel_config_surface"] == "20261274_trade_rule"
     assert revisions["20261274_trade_rule"] == "20261273_agent_web_scope"
     assert revisions["20261273_agent_web_scope"] == "20261272_news_url_severity"
     assert revisions["20261272_news_url_severity"] == "20261271_oms_trigger_quote_id"

@@ -90,6 +90,10 @@ class FakeRepo:
                 continue
             self.bindings[index] = replace(binding, is_default=False)
 
+    async def agent_owner_user_id(self, agent_id: int) -> int | None:
+        """单测不连 identity 表：owner 回填的正确性由真库用例覆盖。"""
+        return None
+
     async def add_binding(self, binding: AccountBinding) -> AccountBinding:
         binding = replace(binding, id=len(self.bindings) + 1)
         self.bindings.append(binding)

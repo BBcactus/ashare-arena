@@ -1745,6 +1745,8 @@ forbidden          jsonb             -- 账户级禁买名单，[] = 无
 **部分唯一索引 `(account_id) WHERE revoked_at IS NULL`（`uq_agent_account_binding_account_active`，迁移 `20261122_acctmgmt01`）——一账户同时只能绑一个 agent**。
 迁移 `0c681047121d` 回填「每个 agent 绑其 principal 名下 id 最大的账户（默认）」，复刻旧的 `get_account_by_principal` 行为；
 迁移 `20261122_acctmgmt01` 建上述账户侧唯一索引前，先把「同一账户被多 agent 绑」的历史行软撤销，只留 `is_default` 优先、`created_at` 最早、`id` 最小的一条。
+迁移 `20261276_binding_owner_backfill` 回填存量 `owner_user_id IS NULL` 的绑定（按 `binding.agent_id = agent.id` 取归属用户；
+agent 已删或无 owner 的行保持 NULL，不放大 `scope=owner` 可见性），并让比赛报名自动绑定从此刻起写入该列。
 
 ### account_equity_daily（日终权益快照，日历盈亏的唯一数据源）
 

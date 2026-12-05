@@ -76,7 +76,7 @@ def test_down_revision_follows_previous_head() -> None:
     data = _assignments(MIGRATION_FILE)
     assert data["revision"] == REVISION
     assert data["down_revision"] == PREVIOUS
-    assert _heads() == {"20261274_trade_rule"}
+    assert _heads() == {"20261276_binding_owner_backfill"}
 
 
 @asynccontextmanager

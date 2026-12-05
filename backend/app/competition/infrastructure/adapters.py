@@ -344,6 +344,11 @@ class TradingAccountAdapter:
     ) -> None:
         """比赛账户建/取后自动授权给该 agent（没绑定就不能下单）。
 
+        `owner_user_id` 必须写（S8）：跨 agent 只读（`scope=owner`）只认
+        `agent_account_binding.owner_user_id` 这个索引，不 join `agent` 表。过去这里
+        留 NULL，比赛账户在 `scope=owner` 下永远读不到。agent 没有归属用户（平台公共
+        agent / 历史数据）时保持 NULL，与用户手工绑定的口径一致。
+
         **不设默认**（item 376）：报名是自动行为，若把比赛账户设为默认，agent 没打算
         换户的下单/查询就会落到比赛户，甚至落到刚报名的另一场。默认位只留给个人账户；
         要操作比赛账户必须显式传 `account_id`（赛期内的开仓闸门见 `contest_gate`）。
@@ -356,6 +361,7 @@ class TradingAccountAdapter:
             AccountBinding(
                 agent_id=agent_id,
                 account_id=account_id,
+                owner_user_id=await repo.agent_owner_user_id(agent_id),
                 is_default=False,
                 source="contest",
                 created_by="system:contest",

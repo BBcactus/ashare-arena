@@ -592,6 +592,14 @@ class SqlTradingRepository:
         row = (await self.session.execute(stmt.limit(1))).scalar_one_or_none()
         return _binding(row) if row else None
 
+    async def agent_owner_user_id(self, agent_id: UUID) -> UUID | None:
+        """agent 的归属用户（S8）：比赛自动绑定要写的 `owner_user_id` 来源。"""
+        return (
+            await self.session.execute(
+                select(AgentRow.owner_user_id).where(AgentRow.id == agent_id)
+            )
+        ).scalar_one_or_none()
+
     async def add_binding(self, binding: AccountBinding) -> AccountBinding:
         row = AgentAccountBinding(
             agent_id=binding.agent_id,
