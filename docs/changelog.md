@@ -33,7 +33,7 @@ code_anchor: []
   - 同花顺：源 item 直接带 `url`（`https://news.10jqka.com.cn/20261205/c682578422.shtml`，实测 200）→ 直接用。
   - 华尔街见闻：源 item 带 `uri`，值是**完整绝对地址**（`https://wallstreetcn.com/livenews/3211005`，实测 200），不是相对路径 → 直接取 `uri`，不按 id 拼模板。
 - **改了什么**：
-  - `NewsItem`（`backend/app/marketdata/domain/models.py`）新增 `url: str | None = None`、`severity: Severity = Severity.P2`；`news` 表新增 `url text`、`severity smallint NOT NULL DEFAULT 2`（迁移 `20261272_news_url_severity`，26 字符，`down_revision=20261271_oms_trigger_quote_id`）。存量行按 2 回填（历史资讯没有升级依据）。
+  - `NewsItem`（`backend/app/marketdata/domain/models.py`）新增 `url: str | None = None`、`severity: Severity = Severity.P2`（读模型 `News` 同步补两个字段与 `to_payload`）；`news` 表新增 `url text`、`severity smallint NOT NULL DEFAULT 2`（迁移 `20261272_news_url_severity`，26 字符，`down_revision=20261271_oms_trigger_quote_id`）。存量行按 2 回填（历史资讯没有升级依据）。
   - 三源 parse 落 link：`parse_cls_news` 用 `CLS_DETAIL_URL + id`；`parse_ths_news` / `parse_wscn_news` 走 `_http_url()` 只收 `http(s)` 绝对地址，缺了留 `None`（不拼假链接）。
   - 分级规则模块 `backend/app/marketdata/domain/news_severity.py`：`NewsSeverityRule(severity, keywords)` + `DEFAULT_NEWS_SEVERITY_RULES`（P0 硬事件：停牌/复牌/退市风险/立案/重大资产重组/控制权变更/借壳/重大合同/爆雷/债务违约/商誉减值/破产重整/被st/国家队/汇金/平准基金/印花税…；P1 常见事件：利好利空/增减持/回购/中标/涨跌停/降准降息/关税制裁/出口管制/业绩预告/问询函…），`classify_news_severity()` 同时扫标题与正文、多条命中取最紧急、无命中回落 P2，`parse_news_severity_rules()` 解析 `Settings.news_severity_rules`（JSON，整体覆盖默认；空/非法/全无效条目回落默认，不让写错的配置把 P0 整段关掉）。
   - `CollectNews` 去重同一步落分级（`dataclasses.replace`），payload 增加 `url`、`severity`；`_publish_flash` 只对 P0 显式传 `severity=Severity.P0`——`PublishEvent` 对 `severity==0` 本来就跳过资讯批合并、静默期、唤醒冷却与笔数闸，因此 P0 天然实时投递，**P1/P2 一行没改**，仍走 900 秒资讯批。
