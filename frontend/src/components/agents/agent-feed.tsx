@@ -22,6 +22,7 @@ import {
 } from "@/components/agents/agent-record-sheet";
 import { TimelineRow } from "@/components/agents/agent-history";
 import { MemoryFilesCard, MemoryFilePreviewContent, PlanDetailFields } from "@/components/agents/agent-memory-details";
+import { AgentMemoryGraphPanel } from "@/components/agents/agent-memory-graph";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -59,15 +60,24 @@ import {
 } from "@/lib/user-queries";
 import {
   AGENT_EVENT_CATEGORIES,
+  fetchAgentMemoryFile,
+  fetchAgentMemoryGraph,
   type AgentActionItem,
   type AgentHistoryItem,
   type AgentMemory as AgentMemoryFact,
   type AgentMemoryFile,
   type AgentNoteItem,
 } from "@/lib/user-auth";
+import type { MemoryGraphClient } from "@/lib/memory-graph";
 import type { PaginationMeta } from "@/lib/types";
 
 const PAGE_SIZE = 20;
+
+/** owner 侧取数：JWT 通道，与管理后台只差这一层。 */
+const ownerMemoryGraphClient: MemoryGraphClient = {
+  loadGraph: (agentId, status) => fetchAgentMemoryGraph(agentId, status),
+  loadFile: (agentId, path) => fetchAgentMemoryFile(agentId, path),
+};
 
 /** 卡片 + 时间线 + 分页：四块共用（加载 / 错误 / 空态一并收在这里）。 */
 function FeedSection<T>({
@@ -499,9 +509,8 @@ export function AgentMemory({ agentId }: { agentId: AgentId }) {
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3 text-sm">
-          {empty ? (
-            <p className="py-3 text-muted-foreground">还没留下任何东西。</p>
-          ) : (
+          <AgentMemoryGraphPanel agentId={agentId} client={ownerMemoryGraphClient} />
+          {empty ? null : (
             <>
               {desk.thesis ? <Markdown>{desk.thesis}</Markdown> : null}
               {desk.watchlist.length > 0 ? (

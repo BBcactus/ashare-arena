@@ -23,6 +23,7 @@ from app.agent.application.feed import (
 )
 from app.agent.application.history import GetAgentHistorySummary, ListAgentHistory
 from app.agent.application.memory_files import ListMemoryFiles, ReadMemoryFile
+from app.agent.application.memory_graph import GetMemoryGraph
 from app.agent.application.workspace import (
     AddOwnerAgenda,
     CloseAgenda,
@@ -547,6 +548,23 @@ async def my_agent_memory_file(user: UserDep, agent_id: UUID, path: str = Query(
         await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id)
         file = await ReadMemoryFile(SqlAgentRepository(session)).execute(agent_id, path)
     return api_ok({**file, "source": "server"})
+
+
+@router.get("/my/agents/{agent_id}/memory/graph")
+async def my_agent_memory_graph(
+    user: UserDep,
+    agent_id: UUID,
+    status: Literal["active", "archived", "outdated"] | None = Query(
+        None, description="按状态过滤；缺省全部"
+    ),
+):
+    """Owner 记忆图谱：主题节点 + `[[link]]`/related 互引边 + 标签聚合（只读，不含正文）。"""
+    async with session_scope() as session:
+        await GetMyAgent(SqlIdentityRepository(session)).execute(user.user.id, agent_id)
+        fact = await GetMemoryGraph(SqlAgentRepository(session)).execute(
+            agent_id, status=status
+        )
+    return api_ok(fact)
 
 
 class DoneMyAgendaBody(BaseModel):

@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：记忆图谱多 tab 前端（2026-12-06）
+
+- **为什么**：item 435 把记忆文件结构化做进了后端与模板（frontmatter 五字段 + 正文 `[[link]]` 互引 + `MEMORY.md` 索引 + 增量整理），但前端记忆页还是老的列表式，owner 反馈「记忆页没有改变」——结构化成果在页面上看不见。
+- **改了什么**：
+  - **后端只读聚合**（新增 `backend/app/agent/domain/memory_graph.py` + `backend/app/agent/application/memory_graph.py`）：`normalize_link_target` / `extract_memory_links` / `build_memory_graph` 把 `memory/**/*.md` 的 frontmatter（tags/status/updated/description/related）与正文 `[[link]]` 解析成 `nodes`（含 `links`/`backlinks`/`degree`）+ `edges` + `tags` 聚合；悬空引用与自引用不建边，标签按 casefold 聚合。解析复用 `memory_search.build_memory_document` / `parse_memory_index`（`_topic_files` / `_memory_index` 提为公开 `topic_memory_files` / `memory_index_of`），前端不重复解析 markdown。`GetMemoryGraph` 只读、不返回正文。
+  - **REST**：`GET /api/v1/admin/agents/{agent_id}/memory/graph|file`（`agent:agent:read`）与 `GET /api/v1/my/agents/{agent_id}/memory/graph`（Owner 归属校验）；`status` ∈ `active/archived/outdated`，非法值 422 `memory.graph.bad_status`。
+  - **前端**（`frontend/src/lib/memory-graph.ts` + `frontend/src/components/charts/MemoryGraphChart.tsx` + `frontend/src/components/agents/agent-memory-graph.tsx`）：`AdminAgentMemoryTab` 与 owner 侧 `AgentMemory` 都挂上「图谱 / 标签墙 / 列表 / 详情」四个 tab。图谱用仓库已有的 ECharts 力导向（`type:"graph"`，不引新依赖），节点=记忆主题、大小按互引度数、按 status 着色（active 绿 / outdated 红 / archived 灰，色值统一在 `components/charts/chart-theme.ts` 的 `MEMORY_STATUS_COLORS`）；标签墙点标签筛主题；列表补 status/tags/互引数/updated 列；详情渲染正文（`Markdown`）+「引用了它 / 它引用了」双向跳转。空态统一 `EmptyState`（「agent 还没写记忆」）。
+  - **文档**：`docs/api-reference.md`、`docs/my-agent.md`、`docs/agent-memory.md` 同步新端点与口径。
+- **验证**（2026-12-06，本 worktree，前端 node_modules 走主 checkout 的 junction、后端 venv 用 `D:/projects/ashare-arena/backend/.venv`）：后端 `pytest tests/test_memory_graph.py tests/test_memory_search.py tests/test_my_memory_files.py tests/test_memory_files.py -q` → **90 passed**；`ruff check` 改动 6 文件 → `All checks passed!`；`mypy` 三个新/改文件 → 0 新增错误（仓库基线另有 199 条存量）；前端 `npm run typecheck` 通过、`npm run lint` → 时间 0 违规 / UI 标准 12 处存量 0 新增、`npm test` → **332 passed**、`npm run build` → **2856 modules transformed**。
+- **未做 / 剩余风险**：图谱未做大数据量优化（>200 主题时力导向布局会慢，后续可换 `layout:"circular"` 或按标签分簇）；移动端图谱高度 320px，节点多时标签会重叠（`labelLayout.hideOverlap` 只保证不压字）；`MEMORY.md` 索引行里但文件尚未上传的 slug 不建节点（只看真实存在的主题文件）。
+
 ### ✅ 已落地：非交易日显式进 prompt + agent 侧同步欠账盘点（2026-12-06）
 
 - **为什么**：前端补完资讯跳转后，owner 追加要求排查「后端能力在 agent 侧（prompt / skill / mcp）没体现」的欠账，点名「节假日/交易日有没有进 prompt」。排查发现两处真实脱节：非交易日 prompt 只有「（休市）」两个字，要 agent 自己推断不能下单；12-03 已上线的原生保护单（OCO）在 prompt / install_docs / SKILL 里仍写着「平台没有条件单」，会把 agent 教成不敢用。

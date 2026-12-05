@@ -12,7 +12,9 @@ import type {
   ContestEligibility,
   ContestStatus,
 } from "@/lib/competition-types";
+import type { AgentMemoryGraph, MemoryStatus } from "@/lib/memory-graph";
 import type { PaginationMeta } from "@/lib/types";
+import type { AgentMemoryFileDetail } from "@/lib/user-auth";
 
 export class AdminApiError extends Error {
   status: number;
@@ -710,6 +712,26 @@ export function listAdminCostOverview(page = 1, pageSize = 50) {
 
 export function getAdminAgentMemory(agentId: AgentId) {
   return adminRequest<AdminAgentMemory>("GET", `/admin/agents/${agentId}/memory`);
+}
+
+/**
+ * 记忆图谱（只读聚合）：`memory/**\/*.md` 的 frontmatter 与正文 `[[link]]` 由服务端
+ * 解析成节点 + 互引边 + 标签聚合，前端不再重复解析 markdown。
+ */
+export function getAdminAgentMemoryGraph(agentId: AgentId, status?: MemoryStatus) {
+  const query = status ? `?status=${encodeURIComponent(status)}` : "";
+  return adminRequest<AgentMemoryGraph>(
+    "GET",
+    `/admin/agents/${agentId}/memory/graph${query}`,
+  );
+}
+
+/** 单个记忆主题的正文：详情 tab 的渲染源，正文可能很大，不随图谱一次返回。 */
+export function getAdminAgentMemoryFile(agentId: AgentId, path: string) {
+  return adminRequest<AgentMemoryFileDetail>(
+    "GET",
+    `/admin/agents/${agentId}/memory/file?path=${encodeURIComponent(path)}`,
+  );
 }
 
 export function listAdminAgentAudit(agentId: AgentId, page = 1, pageSize = 20) {

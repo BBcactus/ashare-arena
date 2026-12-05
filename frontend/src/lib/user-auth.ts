@@ -8,6 +8,7 @@ import type { AgentId, PrincipalId, UserId } from "@/lib/identity-ids";
  * 存储部分在 `lib/auth-storage.ts`（给 api.ts 复用，避免循环依赖）。
  */
 import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from "@/lib/api";
+import type { AgentMemoryGraph, MemoryStatus } from "@/lib/memory-graph";
 import type { PaginationMeta } from "@/lib/types";
 
 export { currentToken, useAuthStore } from "@/lib/auth-storage";
@@ -433,6 +434,11 @@ export function fetchAgentMemoryFiles(agentId: AgentId) {
 
 export function fetchAgentMemoryFile(agentId: AgentId, path: string) {
   return apiGet<AgentMemoryFileDetail>(`/my/agents/${agentId}/memory/file`, { path });
+}
+
+/** 记忆图谱（只读聚合）：节点 + 互引边 + 标签墙，`status` 由服务端过滤。 */
+export function fetchAgentMemoryGraph(agentId: AgentId, status?: MemoryStatus) {
+  return apiGet<AgentMemoryGraph>(`/my/agents/${agentId}/memory/graph`, { status });
 }
 
 /**

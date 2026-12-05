@@ -2,23 +2,53 @@ import type { AgentId } from "@/lib/identity-ids";
 import { EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { AgentMemoryGraphPanel } from "@/components/agents/agent-memory-graph";
 import { AgentRecordSheet, JsonBlock, RecordField, RecordRow, RecordSection, formatRecordTime } from "@/components/agents/agent-record-sheet";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import { Markdown } from "@/components/ui/markdown";
 import { Skeleton } from "@/components/ui/skeleton";
-import { getAdminAgentMemory, type AdminAgentMemory } from "@/lib/admin-api";
+import {
+  getAdminAgentMemory,
+  getAdminAgentMemoryFile,
+  getAdminAgentMemoryGraph,
+  type AdminAgentMemory,
+} from "@/lib/admin-api";
 import { PLAN_STATUS_LABEL, labelOf } from "@/lib/labels";
+import type { MemoryGraphClient } from "@/lib/memory-graph";
 import { formatRatioPct } from "@/lib/format";
 
 type Selection = { kind: "desk" } | { kind: "note"; item: AdminAgentMemory["notes"][number] }
   | { kind: "agenda"; item: AdminAgentMemory["agenda"][number] }
   | { kind: "plan"; item: AdminAgentMemory["plans"][number] };
 
+/** 管理后台的取数：Cookie 会话，和 owner 侧只差这一层。 */
+const adminMemoryGraphClient: MemoryGraphClient = {
+  loadGraph: (agentId, status) => getAdminAgentMemoryGraph(agentId, status),
+  loadFile: (agentId, path) => getAdminAgentMemoryFile(agentId, path),
+};
+
 function confidence(value: number) { return formatRatioPct(value, 0, false); }
 
+/** 记忆页：上半是记忆图谱（图谱/标签墙/列表/详情），下半是立场与计划的速览。 */
 export function AdminAgentMemoryTab({ agentId }: { agentId: AgentId }) {
+  return (
+    <div className="space-y-4 text-sm">
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-sm">记忆网络</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <AgentMemoryGraphPanel agentId={agentId} client={adminMemoryGraphClient} />
+        </CardContent>
+      </Card>
+      <DeskMemoryCards agentId={agentId} />
+    </div>
+  );
+}
+
+function DeskMemoryCards({ agentId }: { agentId: AgentId }) {
   const [selected, setSelected] = useState<Selection | null>(null);
   const memory = useQuery({
     queryKey: ["admin", "agent", agentId, "memory"],

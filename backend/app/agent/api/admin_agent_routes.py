@@ -29,11 +29,14 @@ from app.agent.application.admin_agent_ops import (
     UpdateAgentStatus,
 )
 from app.agent.application.admin_binding import KEEP, UpdateAgentBinding
+from app.agent.application.memory_files import ReadMemoryFile
+from app.agent.application.memory_graph import GetMemoryGraph
 from app.agent.domain.tool_capabilities import split_tools
 from app.agent.domain.tool_capabilities import tool_item as _tool_item
 from app.agent.infrastructure.admin_agent_repository import SqlAdminAgentRepository
 from app.agent.infrastructure.admin_binding_repository import SqlAgentBindingRepository
 from app.agent.infrastructure.models import AgendaItem, Desk, Note, Plan
+from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.competition.infrastructure.models import Contest, ContestEntry
 from app.core.config import settings
 from app.identity.api.admin_deps import require_admin
@@ -1227,6 +1230,42 @@ async def admin_agent_memory(
             ],
         }
     )
+
+
+@router.get("/agents/{agent_id}/memory/graph")
+async def admin_agent_memory_graph(
+    admin: _AdminDep,
+    agent_id: UUID,
+    status: Literal["active", "archived", "outdated"] | None = Query(
+        None, description="按状态过滤；缺省全部"
+    ),
+):
+    """记忆图谱只读：`memory/<topic>.md` 主题节点 + `[[link]]`/related 互引边 + 标签聚合。
+
+    解析走 `agent.domain.memory_graph`（与 `memory/search` 同一份 frontmatter 解析），
+    前端不重复实现；正文不在节点里，点详情按 `path` 走 `/memory/file` 另取。
+    """
+    async with session_scope() as session:
+        if await session.get(AgentRow, agent_id) is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        fact = await GetMemoryGraph(SqlAgentRepository(session)).execute(
+            agent_id, status=status
+        )
+    return api_ok(fact)
+
+
+@router.get("/agents/{agent_id}/memory/file")
+async def admin_agent_memory_file(
+    admin: _AdminDep,
+    agent_id: UUID,
+    path: str = Query(..., min_length=1, description="memory/**/*.md 等允许路径"),
+):
+    """记忆文件全文（图谱详情面板）；路径由 domain 归一，越界抛 `memory.invalid_path`。"""
+    async with session_scope() as session:
+        if await session.get(AgentRow, agent_id) is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        file = await ReadMemoryFile(SqlAgentRepository(session)).execute(agent_id, path)
+    return api_ok({**file, "source": "server"})
 
 
 @router.get("/agents/{agent_id}/audit")

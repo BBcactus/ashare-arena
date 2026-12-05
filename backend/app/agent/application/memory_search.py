@@ -22,6 +22,7 @@ from app.agent.domain.memory_files import (
     MemoryFile,
 )
 from app.agent.domain.memory_search import (
+    MemoryDocument,
     MemoryHit,
     MemoryIndexEntry,
     build_memory_document,
@@ -64,11 +65,7 @@ class SearchMemoryFiles:
         limit: int = 20,
     ) -> dict:
         files = await self.repo.list_memory_files(agent_id)
-        index = _memory_index(files)
-        documents = [
-            build_memory_document(file.path, file.content, index=index)
-            for file in _topic_files(files)
-        ]
+        documents = memory_documents(files)
         hits = search_memory_documents(
             documents, q=q, tags=tags, status=status, limit=limit
         )
@@ -83,7 +80,8 @@ class SearchMemoryFiles:
         }
 
 
-def _topic_files(files: Sequence[MemoryFile]) -> list[MemoryFile]:
+def topic_memory_files(files: Sequence[MemoryFile]) -> list[MemoryFile]:
+    """主题记忆文件：`memory/` 下的 `.md`，排除 `.server.md` 冲突副本。"""
     return [
         file
         for file in files
@@ -93,8 +91,19 @@ def _topic_files(files: Sequence[MemoryFile]) -> list[MemoryFile]:
     ]
 
 
-def _memory_index(files: Sequence[MemoryFile]) -> dict[str, MemoryIndexEntry]:
+def memory_index_of(files: Sequence[MemoryFile]) -> dict[str, MemoryIndexEntry]:
+    """取 `MEMORY.md` 索引（slug → 标题/描述）；没有索引文件就是空表。"""
     for file in files:
         if file.path == MEMORY_INDEX_PATH:
             return parse_memory_index(file.content)
     return {}
+
+
+def memory_documents(files: Sequence[MemoryFile]) -> list[MemoryDocument]:
+    """把主题文件解析成 `MemoryDocument`（索引只用来兜底标题与描述）。"""
+    index = memory_index_of(files)
+    return [
+        build_memory_document(file.path, file.content, index=index)
+        for file in topic_memory_files(files)
+    ]
+
