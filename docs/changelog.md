@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-05
+updated: 2026-12-06
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,16 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：资讯原文跳转 + 前端同步欠账盘点（2026-12-06）
+
+- **为什么**：资讯 url 从 2026-12-05 起已随读模型出到 `GET /news`，但资讯页只渲染标题文本，owner 点不到原文；同类「后端已出、前端没接」的字段/事件也缺一份可交付清单，导致每次都要重新翻后端才知道哪里没同步。
+- **改了什么**：
+  - **资讯跳转**（`frontend/src/pages/NewsPage.tsx` + `frontend/src/components/market/news-mini-card.tsx`）：`NewsItem` 补 `url`/`severity`；资讯页有 url 的标题改成新窗口外链（`target="_blank"` + `rel="noopener noreferrer"`），无 url 保持纯文本；行情页资讯小卡有 url 的整条打开原文，无 url 退回 `/market/news`。后端读模型本已带 `url`（`sync_repository.py:3604`/`:3682`），**未改后端**。
+  - **资讯分级**：只渲染 P0/P1 徽标（P2 是默认档，避免每条都挂标签），带 `title` 说明「平台分级，与源站 `topics.level` 不同」。
+  - **事件目录同步**（`frontend/src/lib/event-catalog.ts`）：补 `schedule.trading_review`（P2/节律/交易复盘），后端 `EVENT_SEVERITY` 64 条与前端 63 条的差集清零。
+  - **欠账清单**（`docs/plan/frontend-sync-debt-2026-12-06.md`）：按「后端落点 file:line | 前端现状 | 是否要补 | 优先级」列 16 项；已接的标 —，未接的留 P1/P2（相对强度页、个股涨速/板块涨速、订阅 `where` 编辑入口、复盘专门视图）。
+- **验证**：前端 `npm run typecheck` / `npm run lint` / `npm run test`（326 passed）/ `npm run build`（2853 modules）；`python scripts/check_docs.py` 0 error 0 warning。
 
 ### ✅ 已落地：交易复盘事件（片 A · 自主进化 Phase 1）（2026-12-05）
 
