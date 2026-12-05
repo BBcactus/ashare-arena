@@ -101,6 +101,13 @@ def _missing_app_imports(archive: zipfile.ZipFile) -> list[str]:
     return sorted(missing)
 
 
+def test_zip_ships_import_time_data_files() -> None:
+    # trading_days 在 import 期按 `__file__` 读 holidays.json；打包只收 *.py 时
+    # 1.2.6 的包解压后 `import daemon` 直接 FileNotFoundError，进程启动即崩。
+    names = _names(build_zip("http://arena.local"))
+    assert "app/marketdata/infrastructure/holidays.json" in names
+
+
 def test_zip_contains_full_import_closure() -> None:
     archive = zipfile.ZipFile(io.BytesIO(build_zip("http://arena.local")))
     assert _missing_app_imports(archive) == []
@@ -121,7 +128,7 @@ def test_extracted_package_imports_without_repo_sources(tmp_path: Path) -> None:
     code = (
         "import sys; sys.path.insert(0, '.'); "
         "import app.agent.listener.__main__, app.agent.listener.prompt, "
-        "app.shared.kernel.capabilities"
+        "app.shared.kernel.capabilities, app.agent.listener.daemon"
     )
     env = {key: value for key, value in os.environ.items() if key not in ("PYTHONPATH", "PYTHONHOME")}
     result = subprocess.run(

@@ -221,6 +221,31 @@ async def test_failed_flush_records_attempt_and_backs_off(tmp_path: Path) -> Non
     outbox.close()
 
 
+async def test_backoff_survives_absurd_attempt_count(tmp_path: Path) -> None:
+    """退避指数必须夹住：老批次 attempts 能累到几万。
+
+    退避只存在内存里，每次进程重启同一批立刻重试并 +1；服务端持续 500 时 attempts
+    会无限涨（2026-12-05 实测 68958）。`2 ** attempts` 转 float 抛 OverflowError，
+    抛在 except 分支里会让整轮补发每轮都死掉——退避设不上、别的批次也发不出去。
+    """
+    path = tmp_path / "outbox.db"
+    outbox = Outbox(path)
+    client = await _offline_turn(outbox)
+    await client.aclose()
+    conn = sqlite3.connect(str(path))
+    conn.execute("UPDATE outbox SET attempts = 68958")
+    conn.commit()
+    conn.close()
+
+    flusher = OutboxFlusher(outbox, _dead_client())
+    assert await flusher.flush_once() == 0  # 不抛 OverflowError
+    assert [row["attempts"] for row in _rows(path)] == [68959] * 4
+    # 退避照样生效：刚失败的一批不会在同一秒被重试
+    assert await flusher.flush_once() == 0
+    assert [row["attempts"] for row in _rows(path)] == [68959] * 4
+    outbox.close()
+
+
 # -- 上限与丢弃 ---------------------------------------------------------
 
 

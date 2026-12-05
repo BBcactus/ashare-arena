@@ -75,6 +75,11 @@ APP_DIR = pathlib.Path(__file__).resolve().parents[2]
 #: 整目录带上的共享内核：listener 与平台共用这套语义，不按当前 import 裁剪。
 ALWAYS_INCLUDE_DIRS = ("shared/kernel",)
 
+#: 运行包要带的非代码数据文件（相对 `app/`）：模块在 import 期按 `__file__` 相对路径直接读，
+#: 漏了就是进程启动即崩。`trading_days` 在 import 期读 `holidays.json`，
+#: 而打包只收 `*.py`，用户自更新到引入它之后的版本会立即 FileNotFoundError（2026-12-05 实测）。
+DATA_FILES = ("marketdata/infrastructure/holidays.json",)
+
 
 def _imported_modules(source: pathlib.Path) -> list[str]:
     """静态解析一个 .py 里的顶层 `app.*` 导入（含 `from pkg import name` 的 name）。"""
@@ -159,6 +164,12 @@ def build_zip(base_url: str) -> bytes:
         # 分发侧模块给个空壳：运行包里万一有 `import ...` 也不会断，但不带安装器实现
         zf.writestr("app/agent/listener/bundle.py", "# 分发侧模块，运行包内不需要\n")
         zf.writestr("app/agent/listener/install_scripts.py", "# 分发侧模块，运行包内不需要\n")
+        # 数据文件按 `__file__` 相对路径读，必须放在包内同一位置（见 DATA_FILES）
+        for rel in DATA_FILES:
+            path = APP_DIR / rel
+            if not path.is_file():
+                raise FileNotFoundError(f"运行包缺少数据文件：{path}")
+            zf.writestr(f"app/{rel}", path.read_bytes())
         zf.writestr("run_listener.py", BOOTSTRAP)
         zf.writestr("requirements.txt", REQUIREMENTS)
         zf.writestr("README.md", README.format(base=base_url, version=__version__))

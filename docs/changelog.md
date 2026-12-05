@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：listener 分发修复——运行包带数据文件 + 退避指数夹住（2026-12-05）
+
+- **为什么**（listener 分发侧两个线上 bug，2026-12-05 实测）：
+  - `trading_days` 在 import 期按 `__file__` 相对路径读 `holidays.json`，而 `bundle.py` 打包只收 `*.py`，1.2.6 的包解压后 `import daemon` 直接 `FileNotFoundError`、进程启动即崩（用户自更新到引入该依赖之后的版本必现）。
+  - `outbox.py` 的退避只存在内存里，进程重启后同一批会立刻重试并再次 +1，服务端持续 500 时 attempts 无限涨（实测 68958）；`2 ** attempts` 转 float 时抛 `OverflowError`，又抛在 `except` 分支里——整轮补发每轮都死在这一行，退避永远设不上、其余批次也发不出去。
+- **改了什么**：
+  - `backend/app/agent/listener/bundle.py`：加 `DATA_FILES = ("marketdata/infrastructure/holidays.json",)`，`build_zip` 时按 `__file__` 相对路径把数据文件写进包内同一位置（`app/{rel}`），缺文件直接 `FileNotFoundError` 显式报错，不再漏打包。
+  - `backend/app/agent/listener/outbox.py`：`_defer` 的退避改为 `2 ** min(rows[0].attempts, 16)`——指数夹到 16 已远超 `BACKOFF_MAX_SECONDS`，结果不变，只消除溢出路径。
+- **验证**（2026-12-05，主 checkout `D:/projects/ashare-arena/backend`）：`pytest tests/test_listener_distribution.py tests/test_listener_outbox.py -q` → **36 passed**（含新增 `test_zip_ships_import_time_data_files`、`test_backoff_survives_absurd_attempt_count`）；`ruff check` 改动 4 文件 → **All checks passed**；`mypy` 4 文件 → **no issues**。
+
 ### ✅ 已落地：订阅 `where` 支持正则 + 子串过滤（item 433）（2026-12-05）
 
 - **为什么**（item 433）：`where` 只有等值 / `in` / `gte·lte·gt·lt`，agent 想「只要标题含停牌或重组的资讯」只能自己写脚本拉 `news_get` 再过滤，唤醒前做不到。本片给的是**能力不是规则**：规则仍由 agent 先 `news_get` 检索库里的资讯后自己写（配合 item 434 的「先检索再过滤」引导）。
