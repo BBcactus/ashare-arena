@@ -130,6 +130,7 @@ related: [[risk-rules]], [[position-management]]
 - 真实列：`id` / `agent_id` / `path`(text，`AGENTS.md`、`SOUL.md`、`MEMORY.md` 或 `memory/**/*.md`) / `content`(text) / `sha256`(char 64) / `version`(int，默认 1) / `size`(int，UTF-8 字节) / `updated_at`。
 - 谁写：只有 listener 轮末上传（`POST /api/v1/agents/{id}/memory/files`），带 `base_version`；内容没变 `changed=false` 且版本不动。
 - 谁读：listener 唤醒时 `GET` 同一路径决定要不要下发。Owner 在“记忆”tab 通过只读清单 `GET /my/agents/{id}/memory/files` 查看元数据，打开单文件时再请求 `GET /my/agents/{id}/memory/file?path=...` 预览 Markdown/原文和复制全文。预览明确标记为服务端快照，不能代表本机未上传的改动。
+- 怎么串起来：`GET /my/agents/{id}/memory/graph`（管理后台 `/admin/agents/{id}/memory/graph` 同构）把 `memory/**/*.md` 的 frontmatter（tags/status/updated/description/related）与正文 `[[link]]` 在服务端解析成 `nodes` + `edges` + `tags` 聚合，**只带元数据不带正文**；悬空引用与自引用不建边，`backlinks` 由入边反推，标签按 casefold 聚合。前端记忆页（图谱 / 标签墙 / 列表 / 详情四个 tab）只做展示与筛选，不重复解析 markdown。
 - 限额：单文件 ≤256KB、单 agent 总量 ≤2MB，超了 422（`code=memory.too_large`）并提示拆分；路径不在白名单同样 422（`code=memory.invalid_path`）。
 - 失效：没有 TTL。**本地删文件不会删这里**（§8）。
 - 每次内容变化的写入都落一条审计：`action=memory.write`、`subject_type=agent_memory_file`。

@@ -11,7 +11,7 @@ from sqlalchemy.orm import undefer
 
 from app.agent.application.chat import ListMessages
 from app.agent.application.prompt_report import ReportPrompt
-from app.agent.domain.tool_capabilities import split_tools, tool_item
+from app.agent.domain.tool_capabilities import tool_item
 from app.agent.infrastructure.models import RunPrompt
 from app.agent.infrastructure.prompt_repository import SqlPromptStore
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
@@ -87,21 +87,23 @@ async def issue_prompt(
         await environment_snapshot(session, agent_id=agent.id, owner_user_id=agent.owner_user_id)
     )
     now = now_cn()
+    market = market_session(now)
     ctx = wake_context(
         run.prompt_claim,
         me,
         env,
         now_text=now.strftime("%Y-%m-%d %H:%M:%S"),
-        session_label=market_session(now).label,
+        session_label=market.label,
+        is_trading_day=market.is_trading_day,
     )
-    catalog = split_tools(
-        [tool_item(tool) for tool in registered_tools()], me["capabilities"], me["trading_enabled"]
-    )["visible"]
+    # 工具全放开（S1）：所有已注册工具对所有角色可见，不再按 capabilities 过滤；
+    # `descriptions` 仍是「全量描述」——描述变了说明工具契约变了，会话要重建。
+    catalog = [tool_item(tool) for tool in registered_tools()]
     descriptions = {tool["name"]: tool["description"] for tool in catalog}
     signature = competition_signature(await contest_rows(session, agent_id=agent.id))
     environment_key = await prompt_environment_signature(session, agent_id=agent.id)
     # 签名用**完整描述**：描述变了说明工具契约变了，必须重建会话；而渲染时
-    # `_registered_tools_text(with_descriptions=False)` 只输出工具名（item 368 片 1）。
+    # `_tool_list` 只输出工具名（item 368 片 1）。
     # 两者刻意分开——省的是常驻 token，不是重建判定。
     registry_key = json.dumps(descriptions, ensure_ascii=False, sort_keys=True)
     # room 段在静态层：换房间 / 成员变了要换会话，签名和本地 daemon 用同一个派生函数

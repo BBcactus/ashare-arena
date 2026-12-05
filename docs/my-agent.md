@@ -41,6 +41,7 @@ code_anchor: []
 | GET | `/api/v1/my/agents/{id}/memory` | — | 记忆快照（立场 / 活着的计划 / 待办议程 / 笔记数） |
 | GET | `/api/v1/my/agents/{id}/memory/files` | — | 归属校验后的记忆文件元数据（path/sha256/size/version/updated_at/source），不返回正文；source=server，本地实时列表需 listener 后续上报 |
 | GET | `/api/v1/my/agents/{id}/memory/file?path=MEMORY.md` | `path`（必填，相对路径） | 归属校验后的完整服务端快照：`path/content/sha256/size/version/updated_at/source=server`。支持 `SOUL.md`、`AGENTS.md`、`MEMORY.md` 与嵌套 `memory/**/*.md`；不存在 404，非法路径 422，无归属先返回 404 |
+| GET | `/api/v1/my/agents/{id}/memory/graph` | `status`（可选，`active`/`archived`/`outdated`） | 归属校验后的记忆图谱：`nodes`（slug/path/title/description/tags/status/updated/related/links/backlinks/degree）+ `edges` + `tags`（tag → slugs）+ `scanned/count/statuses/scope/index_path`。正文不随图谱返回，点开详情再走 `memory/file`；非法 `status` 422 |
 | GET | `/api/v1/my/agents/{id}/tasks` | `box`（`received`/`sent`/`all`，默认 `received`）、`status`（可选）、`limit`（1–200，默认 50）、`offset`（≥0） | `{agent_id, box, count, items[]}`，条目与 MCP `task_list` 同构（含双方名字、depth、decline_reason、result） |
 | GET | `/api/v1/my/activity` | `page`、`page_size`、`agent_id`（可选）、`category`（可选） | **跨 agent 活动流**：`{items, count, category, categories, agent_id, pagination}`，条目同 `GET /activity` 再带 `agent_id`/`agent_name`；`agent_id` 不在名下 → 404 `agent.not_owned`（防枚举） |
 

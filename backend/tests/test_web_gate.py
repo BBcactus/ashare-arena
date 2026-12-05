@@ -1,12 +1,16 @@
-"""出网总闸（S3）：默认关、SSRF 防护、CLI 参数收紧、出网审计提取。
+"""联网开关（片 D）：**每 agent 一行、默认开**、SSRF 防护、CLI 参数收紧、出网审计提取。
 
 不连库：配置读路径用最小 fake session（只实现 `execute(...).scalar_one_or_none()`）；
 SSRF 的 DNS 复核用 monkeypatch 掉 `socket.getaddrinfo`，测试不碰网络。
+
+这里同时钉住「下放只动开关」：SSRF / CLI deny / 审计提取的断言全部保留原样，
+改开关的 scope 不该让它们松动。
 """
 from __future__ import annotations
 
 import asyncio
 import socket
+from uuid import uuid4
 
 import pytest
 from sqlalchemy.dialects import postgresql
@@ -20,8 +24,9 @@ from app.agent.domain.web_gate import (
     WEB_TOOL_NAMES,
     is_web_tool_name,
     resolve_web_allowed,
+    web_config_scope,
 )
-from app.agent.infrastructure.web_gate import ensure_web_entry, is_web_allowed
+from app.agent.infrastructure.web_gate import is_web_allowed, set_web_allowed
 from app.agent.listener.acp.transport import (
     MISSING_WEB_URL_REASON,
     permission_outcome,
@@ -48,7 +53,7 @@ class _FakeResult:
 
 
 class _FakeSession:
-    """只够 `is_web_allowed` 用：`execute()` 直接回配置表的那一行。"""
+    """只够 `is_web_allowed` / `set_web_allowed` 用；记录执行过的语句。"""
 
     def __init__(self, value: object) -> None:
         self._value = value
@@ -75,17 +80,26 @@ def _options(*kinds: str) -> list[dict]:
 # ---------------------------------------------------------------- 默认值与配置读
 
 
-def test_default_is_deny_and_key_is_separate_from_local_tools() -> None:
-    assert WEB_CONFIG_DEFAULT is False
+def test_default_is_allow_and_key_is_separate_from_local_tools() -> None:
+    # 片 D：新 agent 默认开（owner 拍板）。出网与其他本机能力仍是两个键。
+    assert WEB_CONFIG_DEFAULT is True
     assert WEB_CONFIG_KEY == "agent.allow_web"
-    # 不要并进本地工具闸：语义不同（本地工具默认放行，出网默认关）
     assert WEB_CONFIG_KEY != LOCAL_TOOLS_CONFIG_KEY
     assert WEB_TOOL_NAMES == {"websearch", "webfetch"}
 
 
+def test_scope_is_the_agent_id() -> None:
+    agent_id = uuid4()
+    assert web_config_scope(agent_id) == str(agent_id)
+    assert web_config_scope(str(agent_id)) == str(agent_id)
+    # 每个 agent 一个 scope，改一个不影响别人
+    assert web_config_scope(uuid4()) != web_config_scope(uuid4())
+
+
 @pytest.mark.parametrize("value", ["true", "false", 1, 0, None, [], {}])
 def test_resolve_web_allowed_only_trusts_bool(value: object) -> None:
-    assert resolve_web_allowed(value) is False
+    """非布尔不猜：回落代码默认（片 D 起是「开」），由调用方记 warning。"""
+    assert resolve_web_allowed(value) is True
 
 
 @pytest.mark.parametrize("value,expected", [(True, True), (False, False)])
@@ -94,36 +108,71 @@ def test_resolve_web_allowed_passes_bool(value: bool, expected: bool) -> None:
 
 
 @pytest.mark.asyncio
-async def test_missing_row_means_deny() -> None:
-    assert await is_web_allowed(_FakeSession(None)) is False  # type: ignore[arg-type]
+async def test_missing_row_means_allow() -> None:
+    """缺行不是「没配过所以关」：新 agent 从来不会写默认行。"""
+    assert (
+        await is_web_allowed(_FakeSession(None), uuid4())  # type: ignore[arg-type]
+        is True
+    )
 
 
 @pytest.mark.asyncio
 async def test_explicit_true_allows() -> None:
-    assert await is_web_allowed(_FakeSession(True)) is True  # type: ignore[arg-type]
+    assert (
+        await is_web_allowed(_FakeSession(True), uuid4())  # type: ignore[arg-type]
+        is True
+    )
 
 
 @pytest.mark.asyncio
 async def test_explicit_false_denies() -> None:
-    assert await is_web_allowed(_FakeSession(False)) is False  # type: ignore[arg-type]
+    assert (
+        await is_web_allowed(_FakeSession(False), uuid4())  # type: ignore[arg-type]
+        is False
+    )
 
 
 @pytest.mark.asyncio
-async def test_non_bool_row_falls_back_to_deny_and_warns(caplog) -> None:
+async def test_non_bool_row_falls_back_to_default_and_warns(caplog) -> None:
     caplog.set_level("WARNING")
-    assert await is_web_allowed(_FakeSession("true")) is False  # type: ignore[arg-type]
+    assert (
+        await is_web_allowed(_FakeSession("true"), uuid4())  # type: ignore[arg-type]
+        is True
+    )
     assert any("不是布尔" in record.message for record in caplog.records)
 
 
 @pytest.mark.asyncio
-async def test_ensure_entry_inserts_deny_default_idempotently() -> None:
+async def test_read_filters_by_agent_scope() -> None:
+    agent_id = uuid4()
+    session = _FakeSession(True)
+    await is_web_allowed(session, agent_id)  # type: ignore[arg-type]
+    compiled = session.statements[0].compile(dialect=postgresql.dialect())
+    assert WEB_CONFIG_KEY in compiled.params.values()
+    assert str(agent_id) in compiled.params.values()
+
+
+@pytest.mark.asyncio
+async def test_set_web_allowed_upserts_agent_scope() -> None:
+    agent_id = uuid4()
     session = _FakeSession(None)
-    await ensure_web_entry(session)  # type: ignore[arg-type]
+    await set_web_allowed(
+        session, agent_id, False, updated_by="owner:tester"  # type: ignore[arg-type]
+    )
     compiled = session.statements[0].compile(dialect=postgresql.dialect())
     assert compiled.params["key"] == WEB_CONFIG_KEY
+    assert compiled.params["scope"] == str(agent_id)
     assert compiled.params["value"] is False
-    assert compiled.params["scope"] == "global"
+    assert compiled.params["updated_by"] == "owner:tester"
     assert "ON CONFLICT" in str(compiled).upper()
+
+
+@pytest.mark.asyncio
+async def test_set_web_allowed_rejects_non_bool() -> None:
+    with pytest.raises(TypeError, match="布尔"):
+        await set_web_allowed(
+            _FakeSession(None), uuid4(), "true", updated_by="owner:tester"  # type: ignore[arg-type]
+        )
 
 
 # ---------------------------------------------------------------- SSRF

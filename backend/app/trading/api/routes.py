@@ -27,6 +27,7 @@ from app.trading.application import orders as order_uc
 from app.trading.application import portfolio as portfolio_uc
 from app.trading.application.matching import roll_t1
 from app.trading.domain.breaker import BreakerStatus
+from app.trading.domain.scope import ReadScope
 from app.trading.infrastructure.container import TradingContainer
 
 router = APIRouter(
@@ -34,6 +35,18 @@ router = APIRouter(
     # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
     dependencies=[Depends(reject_unknown_query_params)],
 )
+
+#: 读路径的账户范围（S6）：`self` 只本 agent 绑定的账户；`owner` 额外可读同 owner 下
+#: 其他 agent 的账户（只读，写路径不认这个参数，见 `orders.resolve_account`）。
+ScopeParam = Annotated[
+    ReadScope,
+    Query(
+        description=(
+            "读取范围：self（默认，只本 agent 绑定的账户）/ "
+            "owner（读取同 owner 下其他 agent 的数据，只读，写操作不受影响）"
+        )
+    ),
+]
 
 def _as_items(result) -> dict:
     """统一口径：`fact` 一律 `{items, count}`（此前持仓/委托/成交返回裸数组）。"""
@@ -129,6 +142,7 @@ async def get_account(
     request: Request,
     identity: AgentIdentityDep,
     account_id: Annotated[UUID | None, Query(description="指定账户；不传走个人默认账户（比赛账户必须显式传）")] = None,
+    scope: ScopeParam = "self",
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -139,6 +153,9 @@ async def get_account(
             principal_id=identity.principal.id,
             agent_id=identity.agent.id,
             account_id=account_id,
+            scope=scope,
+            owner_user_id=identity.agent.owner_user_id,
+            tool="account_query",
         )
     return api_ok(result.to_dict())
 
@@ -147,11 +164,13 @@ async def get_account(
 async def list_accounts(
     request: Request,
     identity: AgentIdentityDep,
+    scope: ScopeParam = "self",
 ):
     """该 agent 全部未撤销绑定的账户（多账户维度，item 159）。
 
     只列自己绑过的：别人的账户**压根不出现**（不是 403）。`source` 区分
     personal / contest，`is_default` 标出「不传 `account_id` 时命中的户」。
+    `scope=owner` 时列出同一个 owner 名下所有 agent 的账户（只读，S6）。
     """
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -161,6 +180,9 @@ async def list_accounts(
             container.settings,
             principal_id=identity.principal.id,
             agent_id=identity.agent.id,
+            scope=scope,
+            owner_user_id=identity.agent.owner_user_id,
+            tool="account_query",
         )
     return api_ok(result.to_dict())
 
@@ -170,6 +192,7 @@ async def list_positions(
     request: Request,
     identity: AgentIdentityDep,
     account_id: Annotated[UUID | None, Query(description="指定账户；不传走个人默认账户（比赛账户必须显式传）")] = None,
+    scope: ScopeParam = "self",
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -180,6 +203,9 @@ async def list_positions(
             principal_id=identity.principal.id,
             agent_id=identity.agent.id,
             account_id=account_id,
+            scope=scope,
+            owner_user_id=identity.agent.owner_user_id,
+            tool="position_query",
         )
     return api_ok(_as_items(result))
 
@@ -193,6 +219,7 @@ async def list_orders(
     ] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
     account_id: Annotated[UUID | None, Query(description="指定账户；不传走个人默认账户（比赛账户必须显式传）")] = None,
+    scope: ScopeParam = "self",
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -204,6 +231,9 @@ async def list_orders(
             principal_id=identity.principal.id,
             agent_id=identity.agent.id,
             account_id=account_id,
+            scope=scope,
+            owner_user_id=identity.agent.owner_user_id,
+            tool="order_query",
         )
     return api_ok(_as_items(result))
 
@@ -214,6 +244,7 @@ async def list_trades(
     identity: AgentIdentityDep,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
     account_id: Annotated[UUID | None, Query(description="指定账户；不传走个人默认账户（比赛账户必须显式传）")] = None,
+    scope: ScopeParam = "self",
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -224,6 +255,9 @@ async def list_trades(
             principal_id=identity.principal.id,
             agent_id=identity.agent.id,
             account_id=account_id,
+            scope=scope,
+            owner_user_id=identity.agent.owner_user_id,
+            tool="ledger_get",
         )
     return api_ok(_as_items(result))
 
@@ -234,15 +268,19 @@ async def list_ledger(
     identity: AgentIdentityDep,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     account_id: Annotated[UUID | None, Query(description="指定账户；不传走个人默认账户（比赛账户必须显式传）")] = None,
+    scope: ScopeParam = "self",
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
-        account = await order_uc.resolve_account(
+        account = await order_uc.resolve_read_account(
             repo,
             container.settings,
             identity.principal.id,
             agent_id=identity.agent.id,
             account_id=account_id,
+            scope=scope,
+            owner_user_id=identity.agent.owner_user_id,
+            tool="ledger_get",
         )
         entries = await repo.list_ledger(account.id, limit=limit)
     return api_ok({"entries": [e.to_payload() for e in entries], "account_id": account.id})
@@ -254,6 +292,7 @@ async def get_order(
     order_id: int,
     identity: AgentIdentityDep,
     account_id: Annotated[UUID | None, Query(description="指定账户；不传走默认户")] = None,
+    scope: ScopeParam = "self",
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
@@ -264,6 +303,9 @@ async def get_order(
             principal_id=identity.principal.id,
             agent_id=identity.agent.id,
             account_id=account_id,
+            scope=scope,
+            owner_user_id=identity.agent.owner_user_id,
+            tool="order_query",
         )
     return api_ok(_as_items(result))
 
@@ -470,14 +512,40 @@ async def set_kill_switch(request: Request, body: KillSwitchBody, actor: OwnerDe
 @router.get("/risk/breakers")
 async def list_breakers(
     request: Request,
+    identity: AgentIdentityDep,
     status: Annotated[str | None, Query(description="active / cleared / all")] = "active",
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    scope: ScopeParam = "self",
 ):
-    """熔断列表（前端/运维看「今天谁被冻了」）。"""
+    """熔断列表（前端/运维看「今天谁被冻了」）。
+
+    `scope=owner` 时列出同一个 owner 名下所有 agent 的熔断（只读快照，S6），
+    并对读到的他人熔断落 `account.cross_agent_read` 审计。
+    """
     container = _container(request)
     wanted = None if status == "all" else BreakerStatus(status or "active")
     async with container.repo_scope() as repo:
-        rows = await repo.list_breakers(status=wanted, limit=limit)
+        account_ids: set[UUID] | None = None
+        own_account_ids: set[UUID] = set()
+        if scope == "owner" and identity.agent.owner_user_id is not None:
+            bindings = await repo.list_bindings_by_owner(identity.agent.owner_user_id)
+            account_ids = {b.account_id for b in bindings}
+            own_account_ids = {b.account_id for b in bindings if b.agent_id == identity.agent.id}
+        rows = await repo.list_breakers(status=wanted, limit=limit, account_ids=account_ids)
+        if account_ids is not None:
+            for row in rows:
+                if (
+                    row.account_id in account_ids
+                    and row.account_id not in own_account_ids
+                    and row.agent_id is not None
+                ):
+                    await order_uc.audit_cross_agent_read(
+                        repo,
+                        reader_agent_id=identity.agent.id,
+                        target_agent_id=row.agent_id,
+                        account_id=row.account_id,
+                        tool="risk_get",
+                    )
     return api_ok({"items": [row.to_payload() for row in rows], "count": len(rows)})
 
 

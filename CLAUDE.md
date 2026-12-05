@@ -74,7 +74,7 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 | 资金 | 冻结按限价算、成交按实际价算；`available_cash=cash−frozen_cash`；T+1 买入当天不可卖 |
 | 时间 | 涨停池15:05后最终、龙虎榜16:00后、竞价09:25定开盘价；"昨日"走交易日历不用`-1 day` |
 | 数据 | 缺数据写 gap 不当 0；东财不返回五档(走腾讯/新浪)；双时间戳 as_of+ingested_at；日线主存不复权原价，前复权只作 adj_* 派生列 |
-| 风控 | mandate 越权直接拒单；日亏损触及即熔断（当日只许平仓，人工解除）；止损止盈是提醒非自动砍仓；kill_switch 熔断 |
+| 风控 | mandate 越权直接拒单；日亏损触及即熔断（当日只许平仓，人工解除）；止损止盈监控只提醒，要自动平仓须在买单上显式绑 `protect`（原生 OCO）；kill_switch 熔断 |
 | 通信 | 事件中枢持久化(非进程内瞬时)；at-least-once + dedupe_key 幂等 |
 
 ## 3.1 前端对接与接口改动
@@ -103,7 +103,7 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 | `docs/account-ledger.md` | 账户资金模型（资金三态 / 四表 / T+1） |
 | `docs/collection-schedule.md` | 采集调度表（进程 / 时间轴 / 锁与租约） |
 | `docs/data-bootstrap.md` | 历史数据回补（自采口径 / bootstrap 脚本 / 日常增量 / 单位约定） |
-| `docs/mcp-tools.md` | MCP 工具清单（交易6对齐券商柜台 / 83 工具 = agent server 81 + 账户 server 2） |
+| `docs/mcp-tools.md` | MCP 工具清单（交易6对齐券商柜台 / 84 工具 = agent server 82 + 账户 server 2） |
 | `docs/tool-descriptions.md` | 工具描述规范（描述=prompt / 七段模板 / 逐条诊断 / 文档从代码生成） |
 | `docs/changelog.md` | 落地日志（append-only：每次交付一段，写清了什么、为什么、验证方式） |
 | `docs/prompt-protocol.md` | 提问协议（10 句防 AI prompt 的分层落地：常驻 5 条 / 8 个斜杠命令 / hooks 自动带出 / 与现有规则的冲突裁决） |

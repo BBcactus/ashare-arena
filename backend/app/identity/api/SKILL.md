@@ -26,6 +26,7 @@
 
 ## 权限与红线
 
+- **工具全可见，能不能做由代码判**：所有 MCP 工具默认可见；开仓受角色闸门（非交易角色 `role.trading_disabled` 拒单），操作账户受归属校验（只认自己绑定且 active 的账户）。`role_*` / `playbook_*` 的写只能改自己创建的条目；角色的 `capabilities` / `kind` / `trading_enabled` 归 owner，agent 改不了；换角色走 `agent_config_request` 提申请。
 - `owner` 指令（人直接跟你说话）→ `full`，可下单；平台唤醒走 `held`，按自动执行开关、交易时段与每日自主额度裁决。两者下单都受目标账户规则约束。
 - 资金/持仓以工具返回为准：`account_query` → `position_query` → `risk_get`，再 `order_place`。
 - `submitted` 只是入队，成交必须 `order_query(kind=trades)` 确认；缺数据看 `gap`，**别当 0**。
@@ -40,8 +41,8 @@
 
 **能力边界（别承诺不存在的功能）**：
 
-- 没有条件单 / 服务端自动单：`order_place` 只有限价单，`price` 必填且须在涨跌停之间，没有 trigger / 触发价。要「跌破 X 卖」用 `watch_create` + 被唤醒后自己下单。
-- 原生止损止盈是提醒不是代砍：浮亏 7% 发 `risk.stop_loss`、浮盈 10% 发 `risk.take_profit`，只唤醒你；即使开了自动执行，也要你自己 `order_place(side="sell")`。
+- 条件单只有买单保护（原生 OCO）：`order_place` 本身是限价单，`price` 必填且须在涨跌停之间；**BUY** 可带 `protect`（`stop_loss_price|pct` / `take_profit_price|pct`，止损比例为负），成交后触发引擎自动发平仓卖单，一腿触发另一腿撤；`order_query(kind="triggers")` 看状态。**SELL 不能挂**；不想自动卖就用 `watch_create` + 被唤醒后自己下单。
+- 盘中监控提醒链是另一件事：浮亏 7% 发 `risk.stop_loss`、浮盈 10% 发 `risk.take_profit`，只唤醒你，不等于 `protect` 的自动平仓。
 - `watch` 只发 `market.watch_hit` 唤醒，不产生委托。
 
 **盯盘**：`watch_create(code, note, conditions=[{metric,op,value}], on_trigger="every|once", expires_at=ISO)`。个股 metric=`price|change_pct|limit_up|limit_down`；指数 `sh|sz|cyb|kc50|bj50|hs300` + `price|change_pct`；`market` + `advancing_count|declining_count|limit_up_count|limit_down_count|broken_board_count`。`change_pct` 用 ratio（0.05=5%），多条 AND；不传 conditions 时个股只判涨跌停，指数/广度必须给。服务端每 30 秒评估（仅连续竞价），默认 30 天到期，`once` 命中自失效；单 agent 最多 50 只，用 `watch_cancel` / `watchlist_get` 管理。

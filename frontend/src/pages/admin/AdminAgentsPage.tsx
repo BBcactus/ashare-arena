@@ -12,6 +12,7 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom"
 import { Badge } from "@/components/ui/badge";
 import { Markdown } from "@/components/ui/markdown";
 import { AgentRecordSheet, RecordField, RecordSection, formatRecordTime, durationText } from "@/components/agents/agent-record-sheet";
+import { AdminAgentAutonomyTab } from "@/pages/admin/AdminAgentAutonomyTab";
 import { AdminAgentMemoryTab } from "@/pages/admin/AdminAgentMemoryTab";
 import { AdminAgentSubscriptionsTab } from "@/pages/admin/AdminAgentSubscriptionsTab";
 import { AdminAgentToolsTab } from "@/pages/admin/AdminAgentToolsTab";
@@ -1094,6 +1095,7 @@ const AGENT_DETAIL_TABS = [
   "cost",
   "context",
   "memory",
+  "autonomy",
   "audit",
 ] as const;
 
@@ -1166,6 +1168,7 @@ export function AdminAgentDetailPage() {
             <TabsTrigger value="cost">成本</TabsTrigger>
             <TabsTrigger value="context">上下文</TabsTrigger>
             <TabsTrigger value="memory">记忆</TabsTrigger>
+            <TabsTrigger value="autonomy">自主活动</TabsTrigger>
             <TabsTrigger value="audit">审计</TabsTrigger>
           </TabsList>
           <div className="min-w-0">
@@ -1195,6 +1198,9 @@ export function AdminAgentDetailPage() {
             </TabsContent>
             <TabsContent value="memory" className="mt-0">
               <MemoryTab agentId={detail.data.id} />
+            </TabsContent>
+            <TabsContent value="autonomy" className="mt-0">
+              <AdminAgentAutonomyTab agentId={detail.data.id} />
             </TabsContent>
             <TabsContent value="audit" className="mt-0">
               <AuditTab agentId={detail.data.id} />

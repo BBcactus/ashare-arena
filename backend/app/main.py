@@ -39,6 +39,7 @@ from app.agent.api.routes import router as agent_router
 from app.agent.api.tasks_routes import router as tasks_router
 from app.agent.application.context_cleanup import PurgeAgentContext
 from app.agent.application.housekeeping import DispatchMemoryHousekeeping
+from app.agent.application.trading_review import DispatchTradingReview
 from app.agent.application.wake import AgendaDispatcher, ExpirePlans
 from app.agent.application.watch_evaluator import EvaluateWatches
 from app.agent.infrastructure.context_cleanup_repository import (
@@ -46,12 +47,14 @@ from app.agent.infrastructure.context_cleanup_repository import (
 )
 from app.agent.infrastructure.local_tools import ensure_local_tools_entry
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
+from app.agent.infrastructure.trading_review_repository import (
+    SqlTradingReviewRepository,
+)
 from app.agent.infrastructure.watch_quotes import MarketWatchQuoteAdapter
 from app.agent.infrastructure.watch_subjects import (
     MarketWatchBreadthAdapter,
     MarketWatchIndexAdapter,
 )
-from app.agent.infrastructure.web_gate import ensure_web_entry
 from app.analysis.api.routes import router as analysis_router
 from app.analysis.application.scoring import RefreshCandidates
 from app.analysis.infrastructure.repository import (
@@ -108,6 +111,9 @@ from app.marketdata.infrastructure.snapshot_scope import CompositeSnapshotScope
 from app.marketdata.infrastructure.source_catalog_seed import seed_source_catalog
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.notification.api.admin_routes import router as admin_notification_router
+from app.notification.api.channel_admin_routes import (
+    router as admin_channel_router,
+)
 from app.notification.api.channel_routes import router as channel_router
 from app.notification.api.routes import router as notification_router
 
@@ -171,6 +177,7 @@ from app.trading.api.admin_risk_routes import router as admin_risk_router
 from app.trading.api.binding_routes import router as binding_router
 from app.trading.api.capital_routes import router as capital_router
 from app.trading.api.routes import router as trading_router
+from app.trading.api.rules_routes import router as rules_router
 from app.trading.application.equity_daily import SnapshotDailyEquity
 from app.trading.application.mandate import record_day_start_equity
 from app.trading.application.orders import expire_open_orders
@@ -281,13 +288,9 @@ async def lifespan(app: FastAPI):
             await ensure_local_tools_entry(session)
     except Exception:  # 数据库未起 / 迁移没跑：按代码默认（放行）跑，别拖垮后台启动
         logger.warning("本地工具开关默认行写入失败，按默认值（放行）运行", exc_info=True)
-    # 出网总闸（S3）：补一行默认值（关闭）。关闭时本机读写/命令照常，只断 WebSearch /
-    # WebFetch / codex web_search；管理员在配置中心打开后下一轮唤醒生效。
-    try:
-        async with session_scope() as session:
-            await ensure_web_entry(session)
-    except Exception:  # 同上：按代码默认（关闭）跑，别拖垮后台启动
-        logger.warning("出网开关默认行写入失败，按默认值（关闭）运行", exc_info=True)
+    # 出网总闸（片 D）：已下放到每个 agent（`config` 表 scope=<agent id>，缺行=开），
+    # 启动时不需要再补全局默认行；存量逐 agent 的初始值由迁移
+    # `20261273_agent_web_scope` 从原全局行一次性拷过去。
     marketdata = MarketDataContainer(settings)
     await marketdata.start()
     # 路由模式：后台切换过的值（config 表）优先，没写过就用 env 默认。
@@ -858,6 +861,22 @@ async def lifespan(app: FastAPI):
 
     scheduler.add_daily_job("equity-close", time(15, 40), _snapshot_daily_equity)
 
+    # 交易复盘（片 A）：日终权益快照（15:40）落定后 5 分钟，把当日成绩投给**当日有成交**
+    # 的 active agent。收益要相邻两个交易日快照才成立，所以不能排在 equity-close 之前；
+    # 没有成交不投——复盘要有数据，不为空账本编结论。
+    async def _dispatch_trading_review() -> dict:
+        async with session_scope() as session:
+            events = SqlEventStore(session)
+            sent = await DispatchTradingReview(
+                SqlIdentityRepository(session),
+                SqlTradingReviewRepository(session),
+                events,
+                PublishEvent(events),  # schedule.* 带 payload.target_agent_id → 只投对应 agent
+            ).execute()
+        return {"agents": sent}
+
+    scheduler.add_daily_job("trading-review", time(15, 45), _dispatch_trading_review)
+
     # 记忆整理（owner 2026-12-05）：平台每天收盘后兜底给每个在册 agent 投一条
     # `schedule.housekeeping`，保证「整理长期记忆」不依赖 agent 自己记得排议程。
     # agent 用 `wake_schedule` 排的同类议程仍由 AgendaDispatcher 投递；平台这条按
@@ -937,6 +956,8 @@ app.include_router(analysis_router)
 app.include_router(strategy_router)
 app.include_router(system_router)
 app.include_router(trading_router)
+# agent 自设交易规则（片 B）：rule_add / rule_list / rule_remove，下单前确定性检查
+app.include_router(rules_router)
 app.include_router(binding_router)
 # 用户本金池（池 → 账户分配 / 转出 / 归档回流 / 管理员充值），见 docs/account-ledger.md
 app.include_router(capital_router)
@@ -982,6 +1003,7 @@ app.include_router(notification_router)
 app.include_router(channel_router)
 # 后台通知通道（全站检索/统计/发测试消息/通道状态），见 docs/admin-console.md §3.4
 app.include_router(admin_notification_router)
+app.include_router(admin_channel_router)
 # 远程 MCP（Streamable HTTP）：https://host/mcp，接入方无需本地代码
 app.mount("/mcp/account", account_mcp_app)
 app.mount("/mcp", mcp_app)

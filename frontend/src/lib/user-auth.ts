@@ -7,7 +7,8 @@ import type { AgentId, PrincipalId, UserId } from "@/lib/identity-ids";
  * 不再有全局「当前选中的 agent」兜底；`/my/*` 只认 JWT。
  * 存储部分在 `lib/auth-storage.ts`（给 api.ts 复用，避免循环依赖）。
  */
-import { apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api";
+import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from "@/lib/api";
+import type { AgentMemoryGraph, MemoryStatus } from "@/lib/memory-graph";
 import type { PaginationMeta } from "@/lib/types";
 
 export { currentToken, useAuthStore } from "@/lib/auth-storage";
@@ -173,14 +174,21 @@ export function fetchAgentDeletePreview(agentId: AgentId) {
 export type MyAgentDetail = MyAgent & {
   history_summary: AgentHistorySummary;
   /**
-   * 出网总闸（`agent.allow_web`）当前值。**全局配置**，不是 per-agent 能力：
-   * 设置面板只读显示，改它要去管理端配置中心。
+   * 联网开关（`agent.allow_web`，片 D 下放）。**这个 agent 自己的值**，缺配置行=开；
+   * 写入口是 `setAgentWebAccess`（设置抽屉里的开关）。
    */
   allow_web?: boolean;
 };
 
 export function fetchMyAgent(agentId: AgentId) {
   return apiGet<MyAgentDetail>(`/my/agents/${agentId}`);
+}
+
+/** 逐 agent 开/关联网；服务端下一轮唤醒即生效（listener 每轮拉 `/agent/me`）。 */
+export function setAgentWebAccess(agentId: AgentId, allowWeb: boolean) {
+  return apiPut<unknown>(`/my/agents/${agentId}/web-access`, {
+    allow_web: allowWeb,
+  });
 }
 
 // -- 历史数据（`/my/agents/{id}/history`） ----------------------------------
@@ -426,6 +434,11 @@ export function fetchAgentMemoryFiles(agentId: AgentId) {
 
 export function fetchAgentMemoryFile(agentId: AgentId, path: string) {
   return apiGet<AgentMemoryFileDetail>(`/my/agents/${agentId}/memory/file`, { path });
+}
+
+/** 记忆图谱（只读聚合）：节点 + 互引边 + 标签墙，`status` 由服务端过滤。 */
+export function fetchAgentMemoryGraph(agentId: AgentId, status?: MemoryStatus) {
+  return apiGet<AgentMemoryGraph>(`/my/agents/${agentId}/memory/graph`, { status });
 }
 
 /**

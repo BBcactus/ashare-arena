@@ -20,13 +20,7 @@ from typing import Any
 import pytest
 
 from app.agent.api import mcp_server
-from app.agent.domain.tool_capabilities import (
-    CATALOG_READ_TOOLS,
-    OWNER_CONFIG_TOOLS,
-    TOOL_CAPABILITIES,
-)
 from app.identity.application.skill_package import build_skill_zip
-from app.shared.kernel.capabilities import CAP_STRATEGY_READ
 from tests.identity_fixtures import agent_uuid
 
 BACKEND = Path(__file__).resolve().parents[1]
@@ -38,7 +32,9 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 只读 capital_pool_get。2026-11-30 item 275 D2 新增账户级主打法绑定：76 → 77。
 #: 2026-11-30 item 275 D4 新增换角色申请 agent_config_request：77 → 78。
 #: 2026-12-02 行情观测补齐 depth_get / speed_get / sector_speed_get：78 → 81。
-EXPECTED_TOOL_COUNT = 81
+#: 2026-12-05 记忆检索 memory_search（自主进化 Phase 3 片 C）：81 → 82。
+#: 2026-12-05 自主进化片 B 新增 agent 自设交易规则 rule_add / rule_list / rule_remove：82 → 85。
+EXPECTED_TOOL_COUNT = 85
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -52,6 +48,10 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "dragon_tiger_get": ("GET", "/api/v1/market/dragon-tiger"),
     "stock_get": ("GET", "/api/v1/market/stock/{code}/profile"),
     "task_update": ("POST", "/api/v1/agent/tasks/{task_id}/accept"),
+    # 片 B：agent 自设交易规则（归 agent 自己，agent_id 从身份取）
+    "rule_add": ("POST", "/api/v1/rules"),
+    "rule_list": ("GET", "/api/v1/rules"),
+    "rule_remove": ("DELETE", "/api/v1/rules/{rule_id}"),
     "emotion_get": ("GET", "/api/v1/market/emotion"),
     "limit_up_ladder_get": ("GET", "/api/v1/market/limit-up-ladder"),
     "auction_get": ("GET", "/api/v1/market/auction"),
@@ -93,6 +93,8 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "account_playbook_bind": ("PUT", "/api/v1/agent/accounts/{account_id}/playbook"),
     # item 275 D4：申请换角色（只提申请，批准权在 owner）
     "agent_config_request": ("POST", "/api/v1/agent/config-requests"),
+    # 自主进化 Phase 3 片 C：检索自己的主题记忆（只读）
+    "memory_search": ("GET", "/api/v1/agents/{agent_id}/memory/search"),
 }
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
@@ -128,6 +130,10 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
         "target": "稳健打板手",
         "reason": "研究角色需要开仓权限",
     },
+    "memory_search": {"q": "风控"},
+    # 片 B：agent 自设交易规则
+    "rule_add": {"rule_type": "max_position_pct", "params": {"max_pct": 20}, "note": "单票别押太重"},
+    "rule_remove": {"rule_id": 1},
 }
 
 
@@ -161,10 +167,9 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> _Recorder:
 async def _tool_names() -> list[str]:
     """**注册**的工具名（不过角色闸门）。
 
-    这里测的是注册完整性（工具数、文档/技能包覆盖），不是可见性——`tools/list` 的输出
-    依赖 `/api/v1/agent/me`，本机起了后端时会真的读到角色能力（item 274 片4 之后普通
-    角色看不到 owner 配置面工具），计数会随环境变。可见性由 `tests/test_role_gate.py`
-    覆盖。
+    这里测的是注册完整性（工具数、文档/技能包覆盖），不是可见性——item 436（工具全放开）
+    起 `tools/list` 就是这份全集，不再依赖 `/api/v1/agent/me`（`tests/test_role_gate.py`
+    覆盖「直通、不读角色」这半）。
     """
     return [tool.name for tool in mcp_server.server._tool_manager.list_tools()]
 
@@ -180,22 +185,11 @@ async def test_tool_count_matches_source() -> None:
     assert source.count("@server.tool(") == EXPECTED_TOOL_COUNT
 
 
-async def test_catalog_read_tools_registered_and_default_visible() -> None:
-    """D1：角色/打法目录读 4 个在注册表里、归 `strategy.read`、不属于 owner 配置面。
-
-    只改可见性不改工具数（D2 后注册为 77），`*` 默认面随之 +4。
-    """
+async def test_catalog_read_tools_still_registered() -> None:
+    """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
-    assert CATALOG_READ_TOOLS == {
-        "role_list",
-        "role_get",
-        "playbook_list",
-        "playbook_get",
-    }
-    assert CATALOG_READ_TOOLS <= names
-    assert all(TOOL_CAPABILITIES[name] == CAP_STRATEGY_READ for name in CATALOG_READ_TOOLS)
-    assert CATALOG_READ_TOOLS & OWNER_CONFIG_TOOLS == set()
-    assert EXPECTED_TOOL_COUNT == 81
+    assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
+    assert EXPECTED_TOOL_COUNT == 85
 
 
 async def test_all_new_tools_registered() -> None:
@@ -233,6 +227,7 @@ async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder
         agent_id=agent_uuid(1),
         slug=required.get("slug"),
         account_id=required.get("account_id"),
+        rule_id=required.get("rule_id"),
     )
     assert calls.calls[-1]["method"] == method
     assert calls.calls[-1]["path"] == path

@@ -68,6 +68,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | Agent | `agent:agent:read` / `agent:agent:write` / `agent:agent:freeze` / `agent:credential:rotate` |
 | 配置 | `config:param:read` / `config:param:write` / `config:param:rollback` |
 | 风控 | `risk:killswitch:write` / `risk:param:write` / `risk:mandate:write` |
+| 渠道 | `notification:notification:read` / `notification:notification:write`（渠道配置**不新增权限点**，复用通知域已种子的两点） |
 | 数据接口 | `datasource:endpoint:read` / `datasource:endpoint:write` / `datasource:task:run` |
 | 事件 | `event:stream:read` / `event:stream:replay` / `event:dlq:write` |
 | 任务 | `task:job:read` / `task:job:run` / `task:job:pause` |
@@ -92,6 +93,7 @@ POST /api/v1/admin/auth/login  {username, password}
 ├─ /admin/data-health           数据健康（表新鲜度 / 完整性 / 孤儿）
 ├─ /admin/events                事件管理
 ├─ /admin/tasks                 任务管理
+├─ /admin/channels              渠道配置（应用凭据 / 绑定 / 身份 / 投递账本）
 ├─ /admin/audit                 审计日志
 ├─ /admin/admins                管理员账号（仅 super_admin）
 └─ /admin/403 · 404             无权限 / 不存在
@@ -222,6 +224,27 @@ POST /api/v1/admin/auth/login  {username, password}
 > - **`test` 是一个 kind，不是事件**：它不进 `NOTIFY_EVENT_TYPES`，只能由管理端手动写；否则任何同名事件都能伪造「通知链路自检」消息。测试正文带发送人与北京时间，收到即证明表可写、用户侧可读。
 > - **`channels` 不粉饰**：现在只有 `inbox` 的 `enabled` 为 true，`webhook` / `email` / `sms` 一律 false（`configured` 读 `Settings` 里对应键，键不存在就是 false）。接了通道要同时改页面断言与 `CHANNEL_SPECS`。
 > - **收件人用户名由 id 投影**：`admin_user` 与 `user_account` 之间没有外键，列表按 `user_account.id` 批量投影用户名，查不到留 null（不拿 id 冒充用户名）。
+
+### 3.4a 渠道配置（notification）
+
+> 外部 IM（飞书 / 企微）接入的配置面：**应用凭据**（`channel_app`，一行一个 provider）、**绑定**（`channel_binding`，外部会话 ↔ 平台目标）、**身份**（`channel_identity`，外部用户 ↔ 平台用户）、**投递账本**（`event_delivery`，S5 只读）。设计见 [`design/channel-config-surface.md`](design/channel-config-surface.md)，表结构见 [data-model](data-model.md) §2。**渠道配置不走事件（走 REST + 审计）**，本页不产生事件类型。
+
+| 功能 | 说明 |
+|---|---|
+| 应用状态 | 每个 provider 一行：`app_id`（**前 6 后 4 掩码**）/ `source`（env · database · none）/ `enabled` / `configured` / 回调 URL / 健康（`missing[]` 缺哪些凭据）。**无「查看密钥」**——密钥只写不回读 |
+| 写入凭据 | `app_id` + secret / verification_token / encrypt_key / encoding_aes_key 等；**缺省 = 保留原值**，`clear_secrets=true` 才显式清空。env 已提供时写接口 409 `channel.app_managed_by_env` |
+| 从 env 导入 | 把 env 里的凭据加密落库（`import-env`），用于从「env 优先」平滑迁到「DB 兜底」；**env 存在时仍以 env 为准** |
+| 测试凭据 | 用当前凭据向 IM 换 token / 验签，返回延迟与错误，落审计 |
+| 绑定管理 | 列表（按 provider / target / owner 过滤）；管理员**代配**任意 owner 的绑定（`POST /bindings`）；改镜像策略 / notify / 启用；解绑是**软解绑**（`enabled=false`，不物删） |
+| 身份管理 | 列表（按 provider / user / trusted 过滤）；改 `trusted`（是否允许该外部用户驱动 agent）与 `display_name`；删除映射 |
+| 投递账本 | `event_delivery` 只读（`consumer_kind in feishu/wecom`）+ 单条重试（S5） |
+| 房间投影 | `GET /rooms` 供绑定目标下拉：管理员房间只读投影 `{id,name,owner_user_id,agent_count}`（隐藏前置缺口） |
+
+- **权限复用通知域**：全部 `/admin/channels/*` 走 `notification:notification:read` / `write`，**不新增权限点、不新增迁移**（凭据写入要求 principal 具备 `notification:*` 段级通配，超管 `*` 直通）。
+- **镜像策略（reply_mode）**：`mirror`（镜像回复原样投回）/ `mention_only`（仅被 @ 时回）/ `off`（不回）。**与房间的「房间回复模式」（mention/digest）不是一回事**，页面与 API 一律叫「镜像策略」。
+- **绑定单选激活**：同一出站目标同一时刻只有一条启用中的出站绑定（`ux_channel_binding_active_outbound`）；同一外部会话同一时刻只有一条启用中的入站绑定（`ux_channel_binding_active_inbound`）。并发切换靠库挡住，前端冲突提示即可。
+- **审计**（`shared/audit/actions.py`，detail 不含密钥）：`channel.app.update` / `channel.app.import_env` / `channel.app.test` / `channel.bind` / `channel.unbind` / `channel.binding.update` / `channel.identity.link` / `channel.identity.trust`。
+- **回显一律 `Cache-Control: no-store`**：`app_id` 掩码、`secret_hint`（末 4 位）、各 `has_*` 布尔，绝不回明文。
 
 ### 3.5 数据接口管理（datasource）
 
@@ -454,7 +477,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | GET | `/admin/agents` | `agent:agent:read` |
 | GET | `/admin/agents/{id}` | `agent:agent:read` |
 | PATCH | `/admin/agents/{id}` | `agent:agent:write`（body `{role?, playbook_id?}`，`role` 只改不删、`playbook_id: null` 解绑） |
-| GET | `/admin/agents/{id}/tools` | `agent:agent:read`（可见工具清单：`visible` / `locked`(只差 `strategy.config`) / `hidden`(角色限制) + counts + 当前有效能力与来源；口径同 MCP `tools/list`） |
+| GET | `/admin/agents/{id}/tools` | `agent:agent:read`（工具清单：item 436 · S1 起全量直通，`tools` 每项 `visible=true`、`capability` 空串，`locked`/`hidden` 恒空、`strategy_config_enabled` 恒 true；`capabilities` 仍回显给下单闸门；字段留在原地兼容旧前端） |
 | PATCH | `/admin/agents/{id}/capabilities` | `agent:agent:write`（body 必须显式带 `capabilities_override: string[] \| null`；数组=整份替换、`null`=跟随角色；未知能力 400 `agent.capabilities_invalid`；审计 `admin.agent.capabilities`） |
 | GET | `/admin/agents/{id}/subscriptions` | `agent:agent:read`（唤醒订阅结构化：`items[{pattern, source: role\|playbook\|manual, default}]` + `on/where/priority/budget` + 预设来源；与 owner 端订阅同一份 `DescribeAgentPresets` 口径） |
 | PATCH | `/admin/agents/{id}/status` | `agent:agent:freeze`（body `{status: active\|paused\|disabled}`；`disabled` 终态，再改 409 `agent.status_terminal`） |
@@ -549,6 +572,32 @@ POST /api/v1/admin/auth/login  {username, password}
 | GET | `/admin/tasks/history?name=` | `task:job:read` |
 
 任务端点的 `name` 是调度器注册名（如 `pools` / `seal:10:00` / `matcher`），不是配置键；配置键由后端归一成 `task.<slug>.enabled`。
+
+### 渠道
+
+| 方法 | 路径 | 权限 |
+|---|---|---|
+| GET | `/admin/channels/apps` | `notification:notification:read` |
+| PUT | `/admin/channels/apps/{provider}` | `notification:notification:write` |
+| POST | `/admin/channels/apps/{provider}/import-env` | `notification:notification:write` |
+| POST | `/admin/channels/apps/{provider}/test` | `notification:notification:write` |
+| GET | `/admin/channels/bindings?provider=&target_kind=&target_id=&user_id=&enabled=` | `notification:notification:read` |
+| POST | `/admin/channels/bindings` | `notification:notification:write` |
+| PATCH | `/admin/channels/bindings/{id}` | `notification:notification:write` |
+| DELETE | `/admin/channels/bindings/{id}` | `notification:notification:write`（软解绑，`enabled=false`） |
+| POST | `/admin/channels/bindings/{id}/test` | `notification:notification:write`（向该会话发测试卡片） |
+| GET | `/admin/channels/identities?provider=&user_id=&trusted=` | `notification:notification:read` |
+| PATCH | `/admin/channels/identities/{id}` | `notification:notification:write`（`trusted` / `display_name`） |
+| DELETE | `/admin/channels/identities/{id}` | `notification:notification:write` |
+| GET | `/admin/channels/deliveries` | `notification:notification:read`（S5 投递账本只读） |
+| POST | `/admin/channels/deliveries/{id}/retry` | `notification:notification:write`（S5） |
+| GET | `/admin/channels/rooms` | `notification:notification:read`（绑定目标下拉的房间只读投影） |
+
+**应用回显 `data`**：`{provider, app_id, has_secret, secret_hint, has_verification_token, has_encrypt_key, source: env|database|none, enabled, configured, callback_url, missing[]}`，响应头 `Cache-Control: no-store`。`app_id` 前 6 后 4 掩码，`secret_hint` 只给末 4 位，**无明文回读接口**。
+
+**写凭据请求体**：`{app_id?, agent_id?, secret?, verification_token?, encrypt_key?, encoding_aes_key?, token?, enabled?, callback_override?, clear_secrets?}`——**缺省字段保留原值**，`clear_secrets=true` 才清空；env 已提供时 **409 `channel.app_managed_by_env`**。
+
+**管理员代配绑定请求体**：`{provider, owner_user_id, external_type, external_id, external_name?, target_kind, target_id, direction?, reply_mode?, notify?}`；`direction` 默认 `both`、`reply_mode` 默认 `mirror`。owner **不开放按 `external_id` 直接建绑定**——owner 只能走配对码（见 [api-reference](api-reference.md) `/me/channels/*`），管理员代配是唯一按 `external_id` 建口的入口。
 
 ### 审计 / 管理员 / 总览
 
@@ -653,7 +702,7 @@ admin_session(
 
 - 所有 `Table` 统一淡色表头、居中列头、单元格留白与行悬停。正文依列语义对齐；金额/数量右对齐，状态标签不拆字。用户、账户、Agent、配置与工具目录使用固定列宽；640px 以下通过 `mobileLayout="cards"` 转为带字段标签的记录卡片。
 - 用户/账户/Agent 身份复用 `table-presentation.tsx`；长名称截断并保留完整 title，复制按钮只复制完整 ID，次要操作收进菜单。Agent 的角色与打法、状态与自动档、资产与当日盈亏按组展示。
-- 工具目录支持名称/描述搜索、可用/待开通/角色限制及业务分类筛选；完整描述在抽屉中用共享 Markdown 渲染。恢复跟随角色真正删除单 Agent 的能力覆盖。
+- 工具目录全量列出（工具全放开 · S5）：看得见不等于放得开，能不能执行由角色闸门与账户归属判定，页面不再分「可用/待开通/角色限制」。支持名称/描述搜索与业务分类筛选；完整描述在抽屉中用共享 Markdown 渲染。唯一写入口是**交易开关**（写 `capabilities_override` 的 `trading.write`），「恢复跟随角色」真正删除单 Agent 的能力覆盖。
 - 配置中心中文显示参数名、分组、类型、开关和作用范围；原始键保留为次级文字，比例展示为百分数，编辑仍使用原始 JSON 值。
 - 比赛页「提示词模板」提供新建、编辑、预览、另存、删除及恢复内置默认；新建赛事与未开赛的提示词编辑共用该目录。写权限控制与后端一致，支持段级通配。
 - 「比赛通知」显示逐人最近下发状态；进行中的赛事可填补充说明，向有效参赛者推送本场提示词、规则和账户。请求 ID 让同次操作重试不重复投递；主动发起新一轮推送会使用新 ID。下发表示事件已入库，实际消费仍由现有唤醒流程决定。

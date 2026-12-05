@@ -40,7 +40,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.agent.listener.market_bulletin import batch_lines, market_lines
-from app.shared.events.domain.catalog import HOUSEKEEPING_EVENT_TYPE
+from app.shared.events.domain.catalog import (
+    HOUSEKEEPING_EVENT_TYPE,
+    TRADING_REVIEW_EVENT_TYPE,
+)
 from app.shared.events.domain.config_diff import CONFIG_FIELDS
 from app.shared.kernel.capabilities import CAP_ALL, can_trade
 from app.shared.kernel.trading_rules import MARKET_LABELS, Board
@@ -195,6 +198,11 @@ EVENT_PLAYBOOKS: dict[str, str] = {
         "- 按这个时间点该做的事走（盘前定调 / 盘中巡检 / 盘后复盘），做完排下一次唤醒。\n"
         "- 该时点没有值得动的，直接收尾。"
     ),
+    "schedule.trading_review": (
+        "收盘复盘轮：平台把今天的成交、收益、回撤、持仓、名次一起送来了，任务在下方「本轮任务」段。\n"
+        "- 这一轮不交易：收盘后下单没有意义，只做归因与教训沉淀。\n"
+        "- 自排的 `schedule.trading_review` 不带成绩包，先用读工具把当天事实查出来再复盘。"
+    ),
     "default": (
         "按你的角色与计划处理这一轮：先看事实（读工具），再判断要不要动作。\n"
         "- 没有新信息就不动作；有动作就按既有边界来。"
@@ -324,7 +332,11 @@ def static_fingerprint(static_text: str) -> str:
 #: 并把配置段里错误的 `watch_list` 改成 `watchlist_get` —— 文本变了，存量会话要重建一次。
 #: v6（room_system_prompt）：新增条件静态段 `room`（群聊成员 + @ 规则），且指纹
 #: payload 多一个 `room` 键 —— 所有存量会话都要重建一次（room 语境只注入到群聊轮）。
-PROMPT_BUILD_VERSION = 6
+#: v7（工具全放开 · S1）：tools 段改为全量渲染（不再按角色能力过滤）、能力段补
+#: 「工具全可见，能不能开仓由角色闸门判」—— 文本变了，存量会话要重建一次。
+#: v8（工具全放开 · S2）：清掉「order_* 不在工具清单里」「工具清单里没有就直接用」这类
+#: 旧可见性文案，统一成「看得见、但执行被闸门拒」；工具段函数合并成 `_tool_list`。
+PROMPT_BUILD_VERSION = 8
 
 
 def rebuild_fingerprint(
@@ -546,9 +558,9 @@ class WakeContext:
     #: 本机本地工具总闸（item 242）：服务端 `/agent/me` 的 `local_tools_allowed`。
     #: 默认 True = 放行；老服务端不回这个键也按放行（升级 listener 不会把能力关掉）。
     local_tools_allowed: bool = True
-    #: 出网总闸（S3）：服务端 `/agent/me` 的 `allow_web`。默认 **False** — 与本地工具
-    #: 闸相反，因为 web 是唯一能把 workspace 内容送出去的通道；老服务端不回这个键也按
-    #: 关闭（升级 listener 不会把出网打开）。
+    #: 出网开关（片 D）：服务端 `/agent/me` 的 `allow_web`，来自**这个 agent 自己**的
+    #: 配置行（scope=agent id，缺行=开）。默认 **False** 只作为「老服务端不回这个键」
+    #: 的兜底（升级 listener 不会把出网打开）；新服务端总会回。
     allow_web: bool = False
     #: 角色长文本描述（软指导身份，来自 `/agent/me` 的 brief/style/horizon/
     #: allowed_playbooks/forbidden）。全部给空默认：老服务端不回这些键时 prompt 只少
@@ -616,10 +628,20 @@ class WakeContext:
     #: 盘后 / 休市 / xx休市。调用方用纯函数 `market_session()` 本地算好传入（不走 HTTP
     #: 端点）；空 = 没算/算不出来，只保留时间文本。
     session_label: str = ""
+    #: 今天是否交易日（`market_session().is_trading_day`）：False 时「现在」行显式写
+    #: 「非交易日，不能下单」，agent 不用把「休市」再翻译成能不能交易。None = 老调用方
+    #: 没传，按原来的「只带时段」渲染（升级 listener 前后都能跑）。
+    is_trading_day: bool | None = None
 
 
 def wake_context(
-    item: dict, me: dict, env: dict, *, now_text: str, session_label: str = ""
+    item: dict,
+    me: dict,
+    env: dict,
+    *,
+    now_text: str,
+    session_label: str = "",
+    is_trading_day: bool | None = None,
 ) -> WakeContext:
     owner = env.get("owner") or {}
     return WakeContext(
@@ -673,6 +695,7 @@ def wake_context(
         watch_count=env.get("watch_count"),
         wake_budget=me.get("budget") or {},
         session_label=session_label,
+        is_trading_day=is_trading_day,
     )
 
 
@@ -827,8 +850,8 @@ def _who_non_trader(ctx: WakeContext) -> str:
             + "。"
         )
     lines.append(
-        "**你没有下单权限**：`order_place` / `order_cancel` 不在你的工具清单里，"
-        "平台在用例层也会拒 `role.trading_disabled`——不要尝试绕过，也不要把「建议买入」写成已执行。"
+        "**你没有下单权限**：`order_place` / `order_cancel` 对你照样可见（工具全放开），"
+        "但平台在用例层会拒 `role.trading_disabled`——不要尝试绕过，也不要把「建议买入」写成已执行。"
     )
     lines.append(
         "接入平台后先用 `agent_whoami` 核对 `agent_id` 与名字；和你记录或 owner 说的不一致，"
@@ -862,18 +885,19 @@ def _capabilities(ctx: WakeContext) -> str:
         "- 记：笔记、桌面状态、计划、议程、产出文件。",
         "- 排：给自己排下一次唤醒，给 owner 留消息。",
         (
-            "- 主动：把「等」和「记」交给机制，不要空转。平台没有条件单，也不会替你自动下单"
-            "或砍仓：等明确的行情条件（价位、涨跌幅、涨跌停、板块广度）就设盯盘条件，触发只是"
-            "唤醒你，判断变了就撤掉；止损和失效是你写的判断线，条件到了由你决定执行。等一个"
-            "时点就在议程里写清到时要回答什么，只想到点叫醒就排下一次唤醒；动手前把设想写进"
-            "计划（触发 / 仓位 / 止损 / 失效）。owner 开了「自动执行」时，平台事件唤醒可在连续"
-            "竞价按额度自主下单（总开关在 owner 手上）；被拒就提醒 owner，不要重试。"
+            "- 主动：把「等」和「记」交给机制，不要空转。行情条件（价位、涨跌幅、涨跌停、"
+            "板块广度）先设盯盘，触发只是唤醒你，判断变了就撤掉；买单可以在 `order_place` 里"
+            "带 `protect` 绑服务端止损/止盈 OCO（成交后由触发引擎自动发平仓卖单，不靠唤醒；"
+            "`order_query(kind=\"triggers\")` 看状态）。其余止损和失效仍是你写的判断线，条件到了"
+            "由你决定执行。等一个时点就在议程里写清到时要回答什么，只想到点叫醒就排下一次唤醒；"
+            "动手前把设想写进计划（触发 / 仓位 / 止损 / 失效）。owner 开了「自动执行」时，平台"
+            "事件唤醒可在连续竞价按额度自主下单（总开关在 owner 手上）；被拒就提醒 owner，不要重试。"
         ),
     ]
     if is_trader(ctx):
         lines.append("- 交易：可下单，受 mandate 与当次授权约束。")
     else:
-        lines.append("- 交易：只读，不能下单。")
+        lines.append("- 交易：只读，不能下单（工具全可见，能不能开仓由角色闸门判）。")
     lines.append(
         "- 本机：可读写工作区、执行命令。"
         if ctx.local_tools_allowed
@@ -1667,6 +1691,9 @@ def _directive_lines(ctx: WakeContext) -> list[str]:
         # 配置/资金事件已经渲染成结构化增量块（`config_delta` / `capital_delta`）：
         # 再把原始 payload 按 dict repr 贴一遍，既是重复又是机器话（§5.5 / §5.8.4）。
         return ["- 本次变更的细节见下方增量块（不要照抄字段名，读结论）。"]
+    if ctx.event_type == TRADING_REVIEW_EVENT_TYPE:
+        # 成绩包很长、且已渲染成「本轮任务」段：这里只给一句指引，不贴 dict repr。
+        return ["- 今天有成交，平台带了当日成绩包；复盘任务见下方「本轮任务：复盘今天的交易」段。"]
     if ctx.event_payload:
         return [f"- 事件内容：`{ctx.event_payload}`"]
     return []
@@ -1902,6 +1929,135 @@ def _memory_housekeeping(ctx: WakeContext) -> str:
     )
 
 
+#: 收盘复盘轮（片 A，owner 2026-12-05）。同 housekeeping：**必须走动态段**。平台推送的
+#: `schedule.trading_review` 多半落在已存在的会话上（`--resume` 只发动态段），写进静态
+#: playbook 只在建会话时生效一次；playbook 里只留一句「任务在下方」。
+TRADING_REVIEW_TITLE = "## 本轮任务：复盘今天的交易"
+
+
+def _trading_review(ctx: WakeContext) -> str:
+    """`schedule.trading_review` 当轮的复盘指令 + 平台算好的成绩包。
+
+    成绩全部由 `DispatchTradingReview` 从账本/榜单/指数日线算出（见
+    `app/agent/infrastructure/trading_review_repository.py`）。这里只做展示，不改数：
+    缺的字段写「—」，并在「缺口」里说明为什么算不出来——复盘宁可少一个数字，
+    也不要让 agent 拿 0 去推原因。
+    """
+    if ctx.event_type != TRADING_REVIEW_EVENT_TYPE:
+        return ""
+    payload = ctx.event_payload if isinstance(ctx.event_payload, dict) else {}
+    performance = payload.get("performance") if isinstance(payload.get("performance"), dict) else {}
+    drawdown = payload.get("drawdown") if isinstance(payload.get("drawdown"), dict) else {}
+    benchmark = payload.get("benchmark") if isinstance(payload.get("benchmark"), dict) else {}
+    accounts = payload.get("accounts") if isinstance(payload.get("accounts"), list) else []
+    trades = payload.get("trades") if isinstance(payload.get("trades"), list) else []
+    positions = payload.get("positions") if isinstance(payload.get("positions"), list) else []
+    ranks = payload.get("ranks") if isinstance(payload.get("ranks"), list) else []
+    gaps = payload.get("gaps") if isinstance(payload.get("gaps"), list) else []
+
+    lines = [
+        f"{TRADING_REVIEW_TITLE}\n",
+        (
+            "平台把今天收盘后的客观成绩放在下面（账本口径，收益已剔除出入金）。"
+            "数字算不出来的写在「缺口」里——缺口就是缺口，不要自己补 0 再归因。"
+            "这一轮不交易，只做复盘与教训沉淀。\n"
+        ),
+        "### 当日成绩",
+        (
+            f"- 收益：{_fmt_pct(performance.get('return_pct'))}"
+            f"（剔除出入金）｜权益 {_fmt_amount(performance.get('equity_close'))}"
+        ),
+        (
+            f"- 基准：{benchmark.get('name') or '沪深300'} {_fmt_pct(benchmark.get('change_pct'))}"
+            f"｜超额 {_fmt_pct(payload.get('excess_pct'))}"
+            "（超额 = 你的收益 − 基准涨跌；跑输不代表策略错，跑赢也不代表策略对）"
+        ),
+        f"- 回撤：{_fmt_pct(drawdown.get('pct'))}"
+        + (f"（最差账户 {drawdown.get('account_name')}）" if drawdown.get("account_name") else ""),
+    ]
+    if ranks:
+        for rank in ranks:
+            if not isinstance(rank, dict):
+                continue
+            lines.append(
+                f"- 名次：{rank.get('contest_name') or '比赛'} 第 {rank.get('rank')}"
+                f"/{rank.get('total_entries') if rank.get('total_entries') is not None else '—'}"
+                f"（累计收益 {_fmt_pct(rank.get('return_pct'))}）"
+            )
+    else:
+        lines.append("- 名次：今天没有赛事榜单（未参赛或榜单未写入）")
+    if len(accounts) > 1:
+        lines.append("- 分账户：")
+        for account in accounts:
+            if not isinstance(account, dict):
+                continue
+            pnl = account.get("pnl") if isinstance(account.get("pnl"), dict) else {}
+            lines.append(
+                f"  - {account.get('name') or account.get('account_id')}："
+                f"{_fmt_pct(pnl.get('return_pct'))}｜权益 {_fmt_amount(account.get('equity_close'))}"
+            )
+
+    lines.append("\n### 逐笔成交")
+    if trades:
+        for trade in trades:
+            if not isinstance(trade, dict):
+                continue
+            realized = trade.get("realized_pnl")
+            result = (
+                "建仓/加仓，卖出时才知道这笔的盈亏"
+                if not trade.get("side") or str(trade.get("side")).lower() in {"buy", "买", "买入"}
+                else f"实现盈亏 {_fmt_amount(realized, signed=True)}（{_fmt_pct(trade.get('realized_pct'))}）"
+                if realized is not None
+                else "实现盈亏算不出来（成本依据缺失）"
+            )
+            lines.append(
+                f"- {_fmt_clock(trade.get('traded_at'))} "
+                f"{'买入' if str(trade.get('side')).lower() in {'buy', '买', '买入'} else '卖出'} "
+                f"{trade.get('code')} {trade.get('name') or ''} {trade.get('qty')} 股 "
+                f"@{trade.get('price')}｜金额 {_fmt_amount(trade.get('amount'))}"
+                f"｜费用 {_fmt_amount(trade.get('fee'))}｜{result}"
+            )
+    else:
+        lines.append("- 今天没有成交（无成交不投这条复盘；若你收到了，说明是自排的）")
+
+    lines.append("\n### 当前持仓")
+    if positions:
+        for position in positions:
+            if not isinstance(position, dict):
+                continue
+            lines.append(
+                f"- {position.get('code')} {position.get('name') or ''} "
+                f"{position.get('qty')} 股（可卖 {position.get('available_qty')}）"
+                f"｜成本 {position.get('cost_price')}｜收盘 {position.get('close_price') or '—'}"
+                f"｜市值 {_fmt_amount(position.get('market_value'))}"
+                f"｜浮动盈亏 {_fmt_amount(position.get('unrealized_pnl'), signed=True)}"
+                f"（{_fmt_pct(position.get('unrealized_pct'))}）"
+            )
+    else:
+        lines.append("- 空仓")
+
+    if gaps:
+        lines.append("\n### 缺口（这些数字本轮算不出来，别猜）")
+        lines.extend(f"- {gap}" for gap in gaps[:8])
+
+    lines.append(
+        "\n### 怎么复盘（按顺序做完再收尾）\n"
+        "1. **先看亏的那几笔**：对照上面的成交价与当日指数/板块涨跌，判断亏损属于哪一类——"
+        "方向错（看空却买、追高）、买点/卖点差（同方向但进晚/出早）、仓位过大（判断对但亏得多）、"
+        "还是纯运气（大盘/板块整体反向）。不要写「行情不好」这种放之四海皆准的结论。\n"
+        "2. **赢的也看一遍**：赚的是判断对，还是运气（指数普涨/板块跟风）？只有能复述"
+        "「我当时依据什么、下次同样依据还成立吗」的，才算可复制的经验。\n"
+        "3. **提炼 1–2 条能照着做的规则**：写成「什么条件下做什么/不做什么」，"
+        "带今天的成交或数据作证据；空泛的「要谨慎」不算教训。\n"
+        "4. **落教训**：把结论写进你的长期记忆（主题文件 + `MEMORY.md` 索引）；"
+        "如果 write 进记忆不够硬，把能机械执行的判据用 `rule_add` 写成规则。\n"
+        "5. **收尾**：用 `wake_done` 收尾。复盘有产出用 `outcome=acted`，summary 写"
+        "「今日 N 笔、收益 X%、提炼 K 条教训」；看了一遍但今天确实没有值得总结的，"
+        "`outcome=noop` 也可以——复盘不强迫你写结论，但不要为了交差编一条。"
+    )
+    return "\n".join(lines)
+
+
 def _daily_label(items: list[dict[str, Any]]) -> str:
     """日线类数据（板块）的时点：**全部同一个交易日**就只标一次。
 
@@ -2096,10 +2252,17 @@ def _now_text(ctx: WakeContext, *, fallback: str) -> str:
     语境（盘前 / 集合竞价 / 早盘 / 午休 / 午盘 / 收盘集合竞价 / 盘后 / 休市 / xx休市）
     由调用方用纯函数 `market_session()` 本地算好传入（不打 `/market/session` 端点、不依赖
     网络）；没有语境时只保留时间文本，一个字都不多。
+
+    非交易日额外写明「非交易日，不能下单」：只给「休市」两个字时，agent 还得自己把
+    休市翻译成能不能交易；节假日名（「国庆休市」）本身也不含「今天不能交易」这层结论。
     """
     text = ctx.now_text or fallback
     session_label = ctx.session_label.strip()
-    return f"{text}（{session_label}）" if session_label else text
+    if not session_label:
+        return text
+    if ctx.is_trading_day is False:
+        return f"{text}（{session_label}·非交易日，不能下单）"
+    return f"{text}（{session_label}）"
 
 
 def _session_memory(ctx: WakeContext, memory_index: str) -> PromptSection:
@@ -2344,100 +2507,165 @@ def _capital_delta_text(ctx: WakeContext) -> str:
     return "\n".join(lines)
 
 
-def _non_trader_tools() -> str:
-    """非交易角色的工具段：只列读/记/排，并明说没有 order_*。"""
-    return _registered_tools_text(trading_enabled=False, capabilities=())
+#: 工具段的展示分组：只影响 prompt 里的排列，不再决定可见性。
+#: 工具全放开（S1）后所有已注册工具都渲染；保留分组是为了让长清单可扫读。
+_TOOL_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
+    (
+        "行情与研究",
+        frozenset(
+            {
+                "quote_get",
+                "depth_get",
+                "speed_get",
+                "sector_speed_get",
+                "overseas_get",
+                "kline_get",
+                "minute_get",
+                "pool_get",
+                "dragon_tiger_get",
+                "sector_flow_get",
+                "news_get",
+                "emotion_get",
+                "limit_up_ladder_get",
+                "auction_get",
+                "sector_water_get",
+                "stock_get",
+                "ranking_get",
+                "index_snapshot_get",
+                "sector_board_get",
+                "sector_pool_get",
+                "zt_reasons_get",
+                "sector_members_get",
+                "seal_snapshot_get",
+                "candidate_get",
+            }
+        ),
+    ),
+    (
+        "账户与交易",
+        frozenset(
+            {
+                "agent_whoami",
+                "account_query",
+                "position_query",
+                "order_query",
+                "ledger_get",
+                "risk_get",
+                "order_place",
+                "order_cancel",
+            }
+        ),
+    ),
+    (
+        "订阅、唤醒与记忆",
+        frozenset(
+            {
+                "desk_get",
+                "agenda_list",
+                "plan_list",
+                "note_list",
+                "output_list",
+                "output_read",
+                "watchlist_get",
+                "subscribe_list",
+                "event_list",
+                "task_list",
+                "memory_search",
+                "desk_set",
+                "agenda_add",
+                "agenda_done",
+                "note_add",
+                "output_write",
+                "plan_create",
+                "plan_update",
+                "watch_create",
+                "watch_cancel",
+                "wake_schedule",
+                "wake_done",
+                "room_noop",
+                "task_update",
+                "event_create",
+                "session_rotate",
+                "subscribe_update",
+                "account_playbook_bind",
+                "agent_config_request",
+                "rule_add",
+                "rule_list",
+                "rule_remove",
+            }
+        ),
+    ),
+    # 角色/打法目录与配置面同组：都是「我的配置」入口。
+    (
+        "角色、打法与账户配置",
+        frozenset(
+            {
+                "role_list",
+                "role_get",
+                "playbook_list",
+                "playbook_get",
+                "role_create",
+                "role_update",
+                "role_delete",
+                "role_share",
+                "playbook_create",
+                "playbook_update",
+                "playbook_delete",
+                "playbook_share",
+                "contest_list",
+                "contest_get",
+                "contest_me",
+                "contest_leaderboard",
+                "contest_join",
+                "contest_cancel",
+                "contest_withdraw",
+                "task_assign",
+                "capital_pool_get",
+            }
+        ),
+    ),
+)
+
+#: 没有注册目录可依时的兜底全集（本地渲染 golden / 离线 prompt）。
+_ALL_TOOLS: frozenset[str] = frozenset().union(*(members for _, members in _TOOL_GROUPS))
 
 
-def _tools(ctx: WakeContext) -> str:
-    """交易角色的工具段。
+def _tool_list(catalog: dict[str, str] | None = None) -> str:
+    """工具段：把已注册工具按展示分组列成清单。
 
-    **这一段属于 static（走 system 通道），内容必须与 `ctx.access` 无关**：`access`
-    随唤醒来源在 full / held 之间翻，任何一处跟着它变都会让 `static_fingerprint`
-    每轮抖动，续用判定「system 段变更」→ 每两轮丢一次会话、重发全量（item 243 S1a）。
-    与授权相关的话写在 `_situation`（dynamic）里。
+    **内容必须与 `ctx.access` 无关**：`access` 随唤醒来源在 full / held 之间翻，任何
+    跟着它变的文字都会让 `static_fingerprint` 每轮抖动，续用判定「system 段变更」→
+    每两轮丢一次会话、重发全量（item 243 S1a）。与授权相关的话写在 `_situation`
+    （dynamic）里。
+
+    全量渲染（工具全放开 · S1/S2）：没有可见性过滤——非交易角色也看得见 `order_*`，
+    真下单由 trading 用例的 `role.trading_disabled` 拒。默认只渲染「分类 + 工具名」
+    （item 368 片 1）：全量工具的完整描述合计约 3 万字符，放常驻 system 是 static 段
+    最大的一笔噪声；详细用法在 skill 的 `references/tools-index.md`。`catalog` 按
+    `name → description` 传入，重建签名要用它区分「描述改过」，描述本身不进正文。
     """
-    return _registered_tools_text(
-        trading_enabled=ctx.trading_enabled,
-        capabilities=list(ctx.capabilities),
-        catalog=ctx.registered_tools,
-        with_descriptions=False,
-    )
-
-
-def _registered_tools_text(
-    *,
-    trading_enabled: bool,
-    capabilities: Sequence[str],
-    catalog: dict[str, str] | None = None,
-    with_descriptions: bool = False,
-) -> str:
-    """从轻量能力目录生成工具清单，避免 listener 导入服务端 MCP/FastAPI 栈。
-
-    默认只渲染「分类 + 工具名」（item 368 片 1）：78 个工具的完整描述合计约 3 万字符，
-    放常驻 system 是 static 段最大的一笔噪声；详细用法在 skill 的
-    `references/tools-index.md`（按场景路由到 `tools-*.md`）。`catalog` 仍按
-    `name → description` 传入，因为重建签名要用它区分「描述改过」；
-    `with_descriptions=True` 只留给诊断/比对，不进生产提示词。
-    """
-    from app.agent.domain.tool_capabilities import (
-        ACCOUNT_READ_TOOLS,
-        CATALOG_READ_TOOLS,
-        MARKET_READ_TOOLS,
-        OWNER_CONFIG_TOOLS,
-        STRATEGY_READ_TOOLS,
-        STRATEGY_WRITE_TOOLS,
-        TRADING_WRITE_TOOLS,
-        visible_tool_names,
-    )
-
-    category_sets = (
-        ("行情与研究", MARKET_READ_TOOLS),
-        ("账户与交易", ACCOUNT_READ_TOOLS | TRADING_WRITE_TOOLS),
-        ("订阅、唤醒与记忆", STRATEGY_READ_TOOLS | STRATEGY_WRITE_TOOLS),
-        # 目录读（role_list 等）与 owner 配置面放同组：都是「我的配置」入口，
-        # 前者默认可见、后者需 strategy.config（D1）。
-        ("角色、打法与账户配置", CATALOG_READ_TOOLS | OWNER_CONFIG_TOOLS),
-    )
-    names = sorted(catalog) if catalog is not None else sorted(
-        MARKET_READ_TOOLS
-        | ACCOUNT_READ_TOOLS
-        | TRADING_WRITE_TOOLS
-        | STRATEGY_READ_TOOLS
-        | STRATEGY_WRITE_TOOLS
-        | CATALOG_READ_TOOLS
-        | OWNER_CONFIG_TOOLS
-    )
-    visible = set(visible_tool_names(names, capabilities, trading_enabled))
-    categories: dict[str, list[tuple[str, str]]] = {label: [] for label, _ in category_sets}
+    names = sorted(catalog) if catalog is not None else sorted(_ALL_TOOLS)
+    categories: dict[str, list[str]] = {label: [] for label, _ in _TOOL_GROUPS}
     categories["其它"] = []
     for name in names:
-        if name not in visible:
-            continue
-        for label, members in category_sets:
+        for label, members in _TOOL_GROUPS:
             if name in members:
-                categories[label].append((name, (catalog or {}).get(name, "")))
+                categories[label].append(name)
                 break
         else:
-            categories["其它"].append((name, (catalog or {}).get(name, "")))
+            categories["其它"].append(name)
 
     lines = [
         "## 你能用什么工具",
         "",
-        "以下清单按本服务的工具能力目录生成，并已按你的角色能力过滤。工具返回统一",
+        "以下清单是本服务的全部已注册工具，对你全部可见；能不能执行由角色闸门",
+        "（非交易角色不能开仓）与账户归属判。工具返回统一",
         "`{fact, gap, evidence, as_of}`；数字以 `fact` 为准，`gap` 表示缺失或限制，不代表 0。",
     ]
-    for label, _ in category_sets:
-        if categories[label]:
+    for label, names_in_group in categories.items():
+        if names_in_group:
             lines.extend(["", f"### {label}"])
-            for name, description in categories[label]:
-                summary = f" — {description}" if with_descriptions and description else ""
-                lines.append(f"- `{name}`{summary}")
-    if categories["其它"]:
-        lines.extend(["", "### 其它"])
-        for name, description in categories["其它"]:
-            summary = f" — {description}" if with_descriptions and description else ""
-            lines.append(f"- `{name}`{summary}")
+            lines.extend(f"- `{name}`" for name in names_in_group)
     return "\n".join(lines)
 
 
@@ -2513,8 +2741,8 @@ def build_resume_sections(
         delta_lines.append("- **当次授权：full**（按 mandate 全权，仍受风控前置检查）")
     if not is_trader(ctx):
         delta_lines.append(
-            f"- **角色：{_kind_label(ctx.role_kind)}（不交易）**——`order_*` 不在工具清单里，"
-            "下单会被拒 `role.trading_disabled`；这轮只读数据、写结论。"
+            f"- **角色：{_kind_label(ctx.role_kind)}（不交易）**——`order_*` 工具可见，"
+            "但下单会被拒 `role.trading_disabled`；这轮只读数据、写结论。"
         )
     sections = [
         PromptSection(
@@ -2537,6 +2765,17 @@ def build_resume_sections(
                 title=MEMORY_HOUSEKEEPING_TITLE,
                 source="wake.claim",
                 text=housekeeping_text,
+            )
+        )
+    # 收盘复盘（片 A）：与 housekeeping 同理，续用轮只发动态段，成绩包必须在这里补。
+    review_text = _trading_review(ctx)
+    if review_text:
+        sections.append(
+            PromptSection(
+                key="trading_review",
+                title=TRADING_REVIEW_TITLE,
+                source="wake.claim",
+                text=review_text,
             )
         )
     # 静默期资讯摘要（owner 2026-11-30）：续用轮同样要补——上一轮会话里没有这段历史，
@@ -2739,7 +2978,9 @@ def build_prompt_sections(
         )
     if "tools" in wanted:
         source = "mcp.registry" if ctx.registered_tools is not None else "static.prompt"
-        sections.append(PromptSection("tools", "## 你能用什么工具", source, _tools(ctx)))
+        sections.append(
+            PromptSection("tools", "## 你能用什么工具", source, _tool_list(ctx.registered_tools))
+        )
     if "subscriptions" in wanted:
         sections.append(
             PromptSection(
@@ -2769,6 +3010,18 @@ def build_prompt_sections(
                 MEMORY_HOUSEKEEPING_TITLE,
                 "wake.claim",
                 housekeeping_text,
+            )
+        )
+    # 收盘复盘（片 A）：只在这一轮是 `schedule.trading_review` 时出现，
+    # 同样不受 `prompt_profile.sections` 门控。
+    review_text = _trading_review(ctx)
+    if review_text:
+        sections.append(
+            PromptSection(
+                "trading_review",
+                TRADING_REVIEW_TITLE,
+                "wake.claim",
+                review_text,
             )
         )
     # 静默期资讯摘要（owner 2026-11-30）：静默窗口结束后第一次唤醒才有内容，没有待补

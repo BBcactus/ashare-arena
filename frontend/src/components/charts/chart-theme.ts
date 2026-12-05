@@ -19,6 +19,16 @@ export const MA_COLORS = {
   ma20: "#a855f7",
 } as const;
 
+/**
+ * 记忆主题状态（图谱节点着色 / 图例）：现行绿、过时红、归档灰。
+ * 绿红复用涨跌 token 是因为语义同向（现行=可用、过时=该废弃），不是价格涨跌。
+ */
+export const MEMORY_STATUS_COLORS = {
+  active: DOWN_COLOR,
+  archived: "#8a8f98",
+  outdated: UP_COLOR,
+} as const;
+
 interface ChartTokens {
   text: string;
   muted: string;

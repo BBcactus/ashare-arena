@@ -143,6 +143,8 @@ EXPECTED_TABLES = {
     "event_delivery",
     "channel_binding",
     "channel_identity",
+    # agent 自设交易规则（片 B）
+    "trade_rule",
 }
 
 # 每一张行情表都必须带 ingested_at（双时间戳铁律，docs/time-semantics.md）
@@ -228,6 +230,8 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "event_delivery",
     "channel_binding",
     "channel_identity",
+    # agent 自设交易规则（片 B）：创建/更新时间即写入时间，无采集口径
+    "trade_rule",
 }
 
 

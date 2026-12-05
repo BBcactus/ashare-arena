@@ -36,6 +36,7 @@ from app.agent.application.chat import (
 )
 from app.agent.application.content_guard import ensure_plain_text
 from app.agent.application.memory_files import ListMemoryFiles, WriteMemoryFile
+from app.agent.application.memory_search import SearchMemoryFiles
 from app.agent.application.outputs import (
     DEFAULT_OUTPUT_LIMIT,
     MAX_OUTPUT_LIMIT,
@@ -1170,6 +1171,29 @@ async def list_memory_files(agent_id: UUID, identity: AgentIdentityDep):
     async with session_scope() as session:
         fact = await ListMemoryFiles(SqlAgentRepository(session)).execute(agent_id)
     return ok(fact=fact, evidence="agent_memory_file（服务端快照；正文以本地文件为准）")
+
+
+@router.get("/agents/{agent_id}/memory/search")
+async def search_memory_files(
+    agent_id: UUID,
+    identity: AgentIdentityDep,
+    q: Annotated[str, Query(min_length=1, max_length=200, description="关键词，子串匹配")],
+    tags: Annotated[list[str] | None, Query(description="标签筛选，多个 AND")] = None,
+    status: Annotated[
+        str | None, Query(description="active / archived / outdated，缺省 active")
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+):
+    """按关键词/标签/状态检索该 agent 自己的 `memory/**/*.md`（只读，不返回全文）。"""
+    _require_own_agent(identity, agent_id)
+    async with session_scope() as session:
+        fact = await SearchMemoryFiles(SqlAgentRepository(session)).execute(
+            agent_id, q=q, tags=tags or (), status=status, limit=limit
+        )
+    return ok(
+        fact=fact,
+        evidence="agent_memory_file 服务端快照；只搜 memory/**/*.md（不含 MEMORY.md/AGENTS.md/SOUL.md/*.server.md）",
+    )
 
 
 @router.post("/agents/{agent_id}/memory/files")

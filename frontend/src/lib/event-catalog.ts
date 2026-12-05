@@ -57,6 +57,7 @@ export const EVENT_TYPES: EventTypeOption[] = [
   { type: "schedule.reflect", severity: 1, group: "节律", label: "复盘", description: "agent 自己声明的复盘时点到了（通常 15:10）" },
   { type: "schedule.research", severity: 2, group: "节律", label: "研究", description: "agent 自己声明的研判时点到了（通常 20:00）" },
   { type: "schedule.housekeeping", severity: 2, group: "节律", label: "记忆整理", description: "平台排定的长期记忆整理时点到了（收盘后每天一次，去噪/归档过期/合并矛盾）" },
+  { type: "schedule.trading_review", severity: 2, group: "节律", label: "交易复盘", description: "收盘后平台推送当日客观成绩（收益/回撤/成交/持仓/名次/基准），只投给当日有成交的 agent" },
   { type: "system.kill_switch", severity: 0, group: "系统", label: "熔断开关", description: "kill switch 置位或解除" },
   { type: "system.listener_lost", severity: 1, group: "系统", label: "执行端失联", description: "listener 心跳停超阈值（默认 5 分钟），本机没有进程在跑" },
   { type: "system.source_degraded", severity: 2, group: "系统", label: "数据源降级", description: "某源的某条能力连续失败进入冷却，路由已漂移到备源" },

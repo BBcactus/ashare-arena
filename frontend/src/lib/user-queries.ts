@@ -30,6 +30,7 @@ import {
   issueMyKey,
   issuePairingCode,
   revokeMyKey,
+  setAgentWebAccess,
   setMyAgentStatus,
   unbindMyAgent,
   updateMyAgent,
@@ -331,6 +332,27 @@ function useInvalidateAgents() {
   };
 }
 
+/** 逐 agent 开/关联网（片 D）。开关值在详情里，所以只失效列表与详情。 */
+export function useSetAgentWebAccess() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      agentId,
+      allowWeb,
+    }: {
+      agentId: AgentId;
+      allowWeb: boolean;
+    }) => setAgentWebAccess(agentId, allowWeb),
+    onSuccess: (_data, { agentId }) => {
+      void qc.invalidateQueries({ queryKey: ["user", "agents"] });
+      void qc.invalidateQueries({
+        queryKey: ["user", "agent", agentId],
+        exact: true,
+      });
+    },
+  });
+}
+
 /** 改名 / 改 mandate：只改传了的字段，记忆与历史不动。 */
 export function useUpdateMyAgent() {
   const qc = useQueryClient();
@@ -438,11 +460,10 @@ export function useMarkDmRead() {
   });
 }
 
+/** 工具项（工具全放开 · S4）：没有 `capability` / `visible`——所有工具都可见。 */
 export interface MyAgentTool {
   name: string;
   description: string;
-  capability: string;
-  visible: boolean;
 }
 
 export interface MyAgentTools {
@@ -451,12 +472,11 @@ export interface MyAgentTools {
   trading_enabled: boolean;
   capabilities: string[];
   capabilities_source: "agent" | "role";
-  strategy_config_granted: boolean;
-  counts: { registered: number; visible: number; hidden: number };
+  counts: { registered: number };
   tools: MyAgentTool[];
 }
 
-/** 属主只读工具清单；可见性由后端判定，本页不提供能力写入口。 */
+/** 属主只读工具清单；可见性不再分栏，本页不提供能力写入口。 */
 export function useMyAgentTools(agentId: AgentId | null) {
   const token = useSession();
   return useQuery({

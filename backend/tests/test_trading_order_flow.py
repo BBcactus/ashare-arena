@@ -82,6 +82,8 @@ class FakeRepo:
         # item 361：contest_id → 赛期闸门投影；缺省 = 比赛行不存在（fail-closed）
         self.contest_gates: dict[int, object] = {}
         self.securities = {"600000": Security("600000", "浦发银行", "SH", "main", False, "listed")}
+        # 片 B：agent 交易规则（id → 规则）；下单前检查从这里读
+        self.rules: dict[int, object] = {}
         self._next_order_id = 1
         self.commits = 0
 
@@ -261,6 +263,50 @@ class FakeRepo:
             and a.result == "success"
             and a.actor_id == actor_id
             and (a.detail or {}).get("access") == "held"
+        )
+
+    # ---- agent 交易规则（片 B）：假仓储按 agent 存取，enabled_only 过滤同 SQL ----
+
+    async def list_rules_by_agent(self, agent_id: UUID, *, enabled_only: bool = True):
+        rows = [
+            rule
+            for rule in self.rules.values()
+            if rule.agent_id == agent_id and (rule.enabled or not enabled_only)
+        ]
+        return sorted(rows, key=lambda rule: rule.id or 0)
+
+    async def get_rule(self, rule_id: int):
+        return self.rules.get(rule_id)
+
+    async def get_rule_by_agent_type(self, agent_id: UUID, rule_type):
+        return next(
+            (
+                rule
+                for rule in self.rules.values()
+                if rule.agent_id == agent_id and rule.rule_type == rule_type
+            ),
+            None,
+        )
+
+    async def add_rule(self, rule):
+        rule = replace(rule, id=len(self.rules) + 1)
+        self.rules[rule.id] = rule
+        return rule
+
+    async def save_rule(self, rule) -> None:
+        self.rules[rule.id] = rule
+
+    async def delete_rule(self, rule_id: int) -> None:
+        self.rules.pop(rule_id, None)
+
+    async def count_agent_orders_since(self, agent_id: UUID, since, *, until=None) -> int:
+        return sum(
+            1
+            for order in self.orders.values()
+            if order.agent_id == agent_id
+            and order.submitted_at is not None
+            and order.submitted_at >= since
+            and (until is None or order.submitted_at < until)
         )
 
     async def add_breaker(self, breaker):

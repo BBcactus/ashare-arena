@@ -8,9 +8,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import column, select, table
+from sqlalchemy import column, func, select, table
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.notification.domain.channels import ChannelBinding, ChannelIdentity
@@ -20,9 +21,21 @@ from app.notification.infrastructure.models import ChannelBindingRow, ChannelIde
 _AGENT = table("agent", column("id"), column("owner_user_id"), column("deleted_at"))
 _ROOM = table("chat_room", column("id"), column("owner_user_id"), column("archived_at"))
 _ROOM_MEMBER = table("chat_room_member", column("room_id"), column("agent_id"))
+# 管理端列表要显示主人是谁，不显示裸 UUID
+_USER = table("user_account", column("id"), column("username"), column("display_name"))
+# 投递账本（shared/events 域）：状态页要「最近一次投递」
+_EVENT_DELIVERY = table(
+    "event_delivery",
+    column("consumer_kind"),
+    column("delivered_at"),
+    column("consumed_at"),
+    column("acked_at"),
+)
 
 
-def _binding(row: ChannelBindingRow) -> ChannelBinding:
+def _binding(
+    row: ChannelBindingRow, *, owner_username: str | None = None
+) -> ChannelBinding:
     return ChannelBinding(
         id=row.id,
         owner_user_id=row.owner_user_id,
@@ -36,15 +49,23 @@ def _binding(row: ChannelBindingRow) -> ChannelBinding:
         reply_mode=row.reply_mode or "mirror",
         notify=bool(row.notify),
         metadata=dict(row.metadata_ or {}),
+        external_name=row.external_name,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+        owner_username=owner_username,
     )
 
 
-def _identity(row: ChannelIdentityRow) -> ChannelIdentity:
+def _identity(row: ChannelIdentityRow, *, username: str | None = None) -> ChannelIdentity:
     return ChannelIdentity(
         external_user_id=row.external_user_id,
         user_id=row.user_id,
         trusted=bool(row.trusted),
         display_name=row.display_name,
+        id=row.id,
+        channel=row.channel,
+        created_at=row.created_at,
+        username=username,
     )
 
 
@@ -212,3 +233,144 @@ class SqlChannelRepository:
             )
         ).scalars()
         return list(rows)
+
+    # -- 管理端只读列表（S1：/admin/channels/bindings | identities | status）--
+    #
+    # 只查不改：S1 没有写接口，这些方法也不返回明文凭据。分页用 limit/offset，
+    # 因为管理端按创建时间倒序翻页，绑定总数是「张」级，不是「万」级。
+
+    async def list_bindings(
+        self,
+        *,
+        channel: str | None = None,
+        target_kind: str | None = None,
+        target_id: str | None = None,
+        owner_user_id: UUID | None = None,
+        enabled: bool | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ChannelBinding]:
+        stmt = (
+            select(ChannelBindingRow, _USER.c.username)
+            .outerjoin(_USER, _USER.c.id == ChannelBindingRow.owner_user_id)
+            .where(
+                *_binding_conditions(
+                    channel=channel,
+                    target_kind=target_kind,
+                    target_id=target_id,
+                    owner_user_id=owner_user_id,
+                    enabled=enabled,
+                )
+            )
+            .order_by(ChannelBindingRow.created_at.desc(), ChannelBindingRow.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = (await self.session.execute(stmt)).all()
+        return [_binding(row, owner_username=username) for row, username in rows]
+
+    async def count_bindings(
+        self,
+        *,
+        channel: str | None = None,
+        target_kind: str | None = None,
+        target_id: str | None = None,
+        owner_user_id: UUID | None = None,
+        enabled: bool | None = None,
+    ) -> int:
+        stmt = (
+            select(func.count())
+            .select_from(ChannelBindingRow)
+            .where(
+                *_binding_conditions(
+                    channel=channel,
+                    target_kind=target_kind,
+                    target_id=target_id,
+                    owner_user_id=owner_user_id,
+                    enabled=enabled,
+                )
+            )
+        )
+        return int((await self.session.execute(stmt)).scalar() or 0)
+
+    async def list_identities(
+        self,
+        *,
+        channel: str | None = None,
+        user_id: UUID | None = None,
+        trusted: bool | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ChannelIdentity]:
+        stmt = (
+            select(ChannelIdentityRow, _USER.c.username)
+            .outerjoin(_USER, _USER.c.id == ChannelIdentityRow.user_id)
+            .where(*_identity_conditions(channel=channel, user_id=user_id, trusted=trusted))
+            .order_by(ChannelIdentityRow.created_at.desc(), ChannelIdentityRow.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = (await self.session.execute(stmt)).all()
+        return [_identity(row, username=username) for row, username in rows]
+
+    async def count_identities(
+        self,
+        *,
+        channel: str | None = None,
+        user_id: UUID | None = None,
+        trusted: bool | None = None,
+    ) -> int:
+        stmt = select(func.count()).select_from(ChannelIdentityRow).where(
+            *_identity_conditions(channel=channel, user_id=user_id, trusted=trusted)
+        )
+        return int((await self.session.execute(stmt)).scalar() or 0)
+
+    async def last_delivery_at(self, *, channel: str) -> datetime | None:
+        """该 provider 最近一次外部投递走到终态（acked → consumed → delivered）的时间。
+
+        `event_delivery` 属 shared/events 域，按跨域只读口径用 table() 投影。
+        没有记录返回 None——不拿当前时间冒充「刚投递过」。
+        """
+        touched = func.coalesce(
+            _EVENT_DELIVERY.c.acked_at,
+            _EVENT_DELIVERY.c.consumed_at,
+            _EVENT_DELIVERY.c.delivered_at,
+        )
+        stmt = select(func.max(touched)).where(_EVENT_DELIVERY.c.consumer_kind == channel)
+        value = (await self.session.execute(stmt)).scalar()
+        return value if isinstance(value, datetime) else None
+
+
+def _binding_conditions(
+    *,
+    channel: str | None,
+    target_kind: str | None,
+    target_id: str | None,
+    owner_user_id: UUID | None,
+    enabled: bool | None,
+) -> list:
+    conditions = []
+    if channel:
+        conditions.append(ChannelBindingRow.channel == channel)
+    if target_kind:
+        conditions.append(ChannelBindingRow.target_kind == target_kind)
+    if target_id:
+        conditions.append(ChannelBindingRow.target_id == target_id)
+    if owner_user_id is not None:
+        conditions.append(ChannelBindingRow.owner_user_id == owner_user_id)
+    if enabled is not None:
+        conditions.append(ChannelBindingRow.enabled == enabled)
+    return conditions
+
+
+def _identity_conditions(
+    *, channel: str | None, user_id: UUID | None, trusted: bool | None
+) -> list:
+    conditions = []
+    if channel:
+        conditions.append(ChannelIdentityRow.channel == channel)
+    if user_id is not None:
+        conditions.append(ChannelIdentityRow.user_id == user_id)
+    if trusted is not None:
+        conditions.append(ChannelIdentityRow.trusted == trusted)
+    return conditions

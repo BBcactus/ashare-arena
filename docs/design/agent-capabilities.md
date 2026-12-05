@@ -2,7 +2,7 @@
 title: 放开 agent 本地能力（调研）
 aliases: [agent-capabilities, 本地工具放开, 工作区沙箱, agent 产出]
 status: draft
-updated: 2026-11-26
+updated: 2026-12-05
 tags: [domain/agent, doc/design, doc/research]
 code_anchor: [backend/app/agent/listener/acp/transport.py, backend/app/agent/listener/runner.py, backend/app/agent/listener/daemon.py, backend/app/agent/domain/local_tools.py, backend/app/agent/infrastructure/local_tools.py, backend/app/agent/domain/feed.py, backend/app/identity/infrastructure/models.py, backend/app/competition/domain/models.py, docs/agent-memory.md, docs/agent-listener.md]
 ---
@@ -21,7 +21,7 @@ owner 2026-11-26 15:51 拍板：
 - 默认行为：ACP 的 `session/request_permission` 对本地工具（read/edit/execute/search/fetch/delete/move）一律放行；CLI 路径 human 轮也不再拼 `--disallowedTools`；codex 走它自己的 `danger-full-access`，listener 不套 `workspace-write`。
 - 唯一总闸在服务端：配置中心 `agent.local_tools_allowed`（`scope=global`，JSON 布尔，缺行 = `true`）。设为 `false` 时回到旧的「本地工具全禁、MCP 工具照常」行为，一行配置即可收回，见 `docs/agent-listener.md` §6。
 - 为什么是全局而不是 per-agent：见 §2.5 的结论与 `backend/app/agent/domain/local_tools.py` 的注释——「能不能用本机能力」是**部署/安全边界**，不是角色能力；per-agent 会让同一台机器上的权限模型分裂成 N 份，且群聊场景全是同一 owner 的 agent，个体差异没有意义。
-- **出网单独一把闸（S3 已落地，2026-11-26）**：web 是唯一能把 workspace 内容送出去的通道，所以 `agent.allow_web` 与本地工具闸**分开**，且**默认 `false`**；打开后 WebSearch/WebFetch/codex web_search 才可用，每次出网都落审计（query/URL 脱敏），WebFetch 另加 SSRF 判定。详见 §3.5 与 `docs/agent-listener.md` §6.2。
+- **出网单独一把闸（S3 已落地，片 D 下放到 agent）**：web 是唯一能把 workspace 内容送出去的通道，所以 `agent.allow_web` 与本地工具闸**分开**。S3 时它是全局开关、**默认 `false`**；片 D（2026-12-05 owner 拍板）改为**每个 agent 一行**（`scope=<agent id>`）、**新 agent 默认 `true`**，owner 在 `/me/agents/<id>` 设置抽屉里逐 agent 开关。打开后 WebSearch/WebFetch/codex web_search 才可用；**目标级 SSRF 检查与逐次出网审计不随开关放宽**。详见 §3.5 与 `docs/agent-listener.md` §6.2。
 
 > 以下 §1–§4 是 item 239 的原始调研，事实与数据仍然有效，**结论已被上面的决策取代**。
 
@@ -252,13 +252,14 @@ Windows 上 `blockWrites/blockReads` 的判定是**先解析真实路径再比�
   - listener 日志记录 `toolCall.name/rawInput/run_id`，排障时有据可查。
 - 尝试过 `permission_outcome` 返回 `cancelled` / 自定义 message：adapter 不读，反而可能触发 §2.6 的 `TypeError` 路径；**不要走**。
 
-### 3.5 websearch / fetch 放开（✅ 已落地：`agent.allow_web`，默认关）
+### 3.5 websearch / fetch 放开（✅ 已落地：`agent.allow_web`，每 agent 一行，默认开）
 
-> 下面的表格是 item 239 的调研口径，**实现已按「服务端总闸」收敛**：不再依赖各 CLI 的
-> `permissions.deny` 配置，而是由配置中心一行 `agent.allow_web` 下发（`scope=global`，
-> 缺行 = `false`），listener 每轮从 `/agent/me` 拉一次。
+> 下面的表格是 item 239 的调研口径，**实现已按「服务端开关 + 目标级 SSRF + 审计」收敛**：
+> 不再依赖各 CLI 的 `permissions.deny` 配置。S3 时是全局一行（`scope=global`，缺行=`false`）；
+> **片 D（2026-12-05）下放到每个 agent**：`config` 表 `scope=<agent id>`，缺行=`true`，owner 在
+> agent 设置抽屉里开关，listener 每轮从 `/agent/me` 拉一次。SSRF 与审计两层**不随开关放宽**。
 
-| 能力 | 实现（已落地） | 打开（`allow_web=true`） | 关闭（默认 `false`） | 风险 |
+| 能力 | 实现（已落地） | 打开（`allow_web=true`） | 关闭（`allow_web=false`） | 风险 |
 |---|---|---|---|---|
 | claude WebSearch | ACP 权限闸 + CLI `--disallowedTools` | 不拼 deny，工具可用 | ACP 回 `reject_once`；CLI 拼进 `--disallowedTools` | 搜索词出网，可能带 workspace 片段 |
 | claude WebFetch | 同上 + SSRF 判定 | 同上，且目标通过 SSRF 检查才放行 | 同上 | 整页内容进模型；可访问内网/云元数据；URL 参数可带出信息 |
@@ -267,8 +268,10 @@ Windows 上 `blockWrites/blockReads` 的判定是**先解析真实路径再比�
 
 关键实现点：
 
-- 配置读写：`backend/app/agent/infrastructure/web_gate.py`（`is_web_allowed` / `ensure_web_entry`），
-  领域常量在 `backend/app/agent/domain/web_gate.py`（键名/默认值/工具名/拒绝文案唯一来源）。
+- 配置读写：`backend/app/agent/infrastructure/web_gate.py`（`is_web_allowed(session, agent_id)` /
+  `set_web_allowed(...)`），领域常量在 `backend/app/agent/domain/web_gate.py`（键名/默认值/scope 构造/工具名/拒绝文案唯一来源）。
+  写入口 `PUT /api/v1/my/agents/{agent_id}/web-access`（owner，写审计 `my.agent.web_access`）。
+  存量由迁移 `20261273_agent_web_scope` 从原全局行一次性拷贝。
 - 下发链路：`/api/v1/agent/me` 返回 `allow_web` → `WakeContext.allow_web` → `TurnRequest.allow_web` →
   ACP `tool_allowed` / `permission_outcome` 与 CLI 参数。
 - **两条闸正交**：`allow_web=false` 只断出网，read/edit/execute/search 照常放行；
@@ -504,7 +507,7 @@ except ValueError:      # 不同盘符 / UNC 与本地路径混用
 > 下面 12 条是 item 239 当时列的开放问题；owner 2026-11-26 的答复是「直接全放行，能在服务端配置权限最好」。因此第 1/2/3/7/11 条按「放行」处理，其余涉及未来模块（记忆双端、产出、比赛冻结）仍待各自条目决策，与本次放开不冲突。
 
 1. **Windows 上的 exec**：接受「claude 不放开、要 exec 用 codex 或 WSL2」（推荐），还是投入「低权用户 + ACL / `windows.sandbox=elevated`」的安装器改造？（后者要管理员权限，且每个 agent 机器都要预置）
-2. **`allow_web` 默认值**：默认关、安装时显式开（推荐）；还是默认开、比赛关？
+2. **`allow_web` 默认值**（已答：片 D 改为**每个 agent 自己的开关，默认开**，存量跟随原全局值迁移一次；SSRF 与审计保留）。
 3. **WebFetch 策略**：默认关（推荐）/ 域名白名单 / 统一代理。若选代理，是否接受多一个常驻进程？
 4. **记忆的权威端**：文件为准 + 服务端快照（推荐）；还是服务端为准、每次唤醒注入？冲突时「保留两份 + 提示」是否可接受？
 5. **产出存 PG 还是对象存储**：v1 正文 PG（≤256KB）+ 大附件本地盘（推荐）；还是直接上 S3/MinIO？

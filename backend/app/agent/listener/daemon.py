@@ -1053,12 +1053,14 @@ class Listener:
         # 时间与时段用同一个北京时钟：机器不在东八区时，本地时间会和 market_session()
         # 的时段对不上（比如 UTC 机器 07:00 显示「早盘」）。
         now = now_cn()
+        market = market_session(now)
         ctx = wake_context(
             {**item, "agent_id": self.config.agent_id},
             me,
             env,
             now_text=now.strftime("%Y-%m-%d %H:%M:%S"),
-            session_label=market_session(now).label,
+            session_label=market.label,
+            is_trading_day=market.is_trading_day,
         )
         # room 段在静态层，房间/成员变了必须换会话（room_system_prompt §3.3）。
         room_sig = room_prompt_signature(item.get("event_payload"))

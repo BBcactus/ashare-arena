@@ -27,7 +27,14 @@ REQUIRED = ("title", "status", "updated", "tags")
 STATUSES = {"stable", "living", "implemented", "draft", "deprecated"}
 
 # data-model 中尚未建表的规划表（文档已注明「仍是规划表」，见 §6 引言）
-PLANNED_TABLES = {"contest_application", "leaderboard_snapshot", "violation", "prize_payout"}
+PLANNED_TABLES = {
+    "contest_application",
+    "leaderboard_snapshot",
+    "violation",
+    "prize_payout",
+    "channel_app",
+    "channel_link_code",
+}
 
 # 文档中作为反例出现的伪事件，不属于注册表
 PSEUDO_EVENTS = {"schedule.tick"}

@@ -217,14 +217,18 @@ agent 上做）。其中 `autoexec_enabled` 是例外：它是 `agent` 表的一
 | `entry_window` | 09:30–14:30 | 允许开新仓时段（尾盘 14:30 后不开新仓，防隔夜风险） |
 | `cooldown_min` | 10 | 同一标的下单冷却（分钟） |
 
-### 止损/止盈语义（参考口径，同上：本平台不做平台级触发）
+### 止损/止盈语义（监控提醒 + 买单 OCO 保护，两者不是一回事）
+
+> 2026-12-03 起平台已有**原生保护单**（`order_place(protect=...)`，仅 BUY，成交后由触发引擎
+> 自动发平仓卖单，见 `docs/trading-engine.md` §4.1）。下面这段是「盘中监控提醒链」的口径，
+> 不是保护单；两者可以同时存在。
 
 止损止盈写在 `playbook.template`（`stop_loss_pct` / `take_profit_pct`）与 `role.brief.risk_discipline`
-里，由 agent 拿到工具数字后自己判断。若将来要在平台侧提醒，口径应是：
+里，由 agent 拿到工具数字后自己判断。盘中监控的提醒口径是：
 
 1. 生成一条 `risk.stop_loss` / `risk.take_profit` 事件（P1，唤醒该 agent）。
 2. **由 agent 判断**要不要平仓（「判断归 agent」）。
-3. 除非 owner 为该 agent 打开了自动执行（`agent.autoexec_enabled=true` 且 playbook 声明自动止损），否则平台只提醒不代砍。
+3. 监控提醒本身**不代砍**：要自动平仓，走买单的 `protect`（原生 OCO），或由 agent 在 `autoexec_enabled=true` 下自己下卖单。
 
 > 铁律：**数字归工具，判断归 agent，执行归风控**。风控可以拒绝 agent 的越权单，但**不替 agent 做该不该卖的判断**。
 
@@ -418,6 +422,30 @@ owner 拍板接通成**真总开关**：关着时**平台触发的下单全部�
 - **测试**：`backend/tests/test_contest_account_lock.py`（下单链 + 放行边界）、
   `backend/tests/test_contest_trade_gate_db.py`（真库投影）。
 
+## 五·补五、agent 自设交易规则（2026-12-05 落地，片 B）
+
+**教训从软记忆变硬约束**：agent 复盘后可以给自己加一条结构化规则，服务器在下单前按规则算，
+命中直接拒单，不再依赖它「记得」。规则由 agent 自己用 `rule_add` / `rule_list` / `rule_remove`
+管理，归属来自 apikey，跨 agent 不可见。
+
+| rule_type | 参数 | 判据（只拦 BUY） | 拒码 |
+|---|---|---|---|
+| `max_position_pct` | `{"max_pct": 20}` | `(现有市值 + 本单限价金额) / 账户权益 ≤ max_pct%` 才过 | `rule.max_position_pct` |
+| `no_buy_after_limit_up` | `{}` | 现价 ≥ 当日涨停价即拒（不追板） | `rule.no_buy_after_limit_up` |
+| `forbid_board_buy` | `{"boards": ["gem","star"]}` | `board_of(code)` 命中即拒（中英文板块名都收） | `rule.forbid_board_buy` |
+| `stop_loss` | `{"pct": 8}` | 已有持仓且现价 ≤ 成本×(1−pct%) 时拒加仓 | `rule.stop_loss` |
+| `max_orders_per_day` | `{"max_orders": 10}` | 该 agent **当日全部账户**已入队委托数 ≥ N 即拒 | `rule.max_orders_per_day` |
+
+- **确定性**：只做预定义类型 + 严格参数校验（未知键 422 `rule.invalid_params`），不做自然语言规则
+  ——LLM 判命中不可复现，会破坏「硬约束」。
+- **只拦 BUY**：与角色闸门、比赛闸门同一口径；卖出永远放行，避免规则把仓位锁成裸仓无法处理。
+- **检查位置**：`backend/app/trading/application/orders.py::place_order`，在账户 mandate 的日亏损
+  熔断/权益闸门之后、`check_mandate` 之前；拒单发生在建委托之前，不入队、不动账务、不改撮合。
+  平台账户授权（板块/打法）仍先于 agent 规则判，agent 只能把自己的边界收得更紧，不能放宽平台边界。
+- **存储**：`trade_rule` 表（`agent_id + rule_type` 唯一，每 agent 最多 20 条）；`enabled` 字段留给
+  owner 管理端后续停用，本轮只落字段与 `set_rule_enabled` 用例，不开管理端页面。
+- **测试**：`backend/tests/test_trade_rules.py`（五类规则的通过/拒绝/边界、CRUD 归属、下单链拦截）。
+
 ## 六、四闸门（**不建设**，2026-11-22 决策）
 
 > **不建设。** 市场环境闸门（低开幅度、跌停家数、上涨占比…）是**策略判断**，不是平台风控：
@@ -473,7 +501,7 @@ flowchart TD
 1. **风控三层分清**：交易所规则（写死）/ 券商风控（写死）/ 平台风控（可配），拒单 `scope` 分别 `market`/`broker`/`platform`。
 2. **mandate 是代码可校验对象**，不是给 agent 看的提示文案；越权直接拒单并返回现值。
 3. **价格笼子 ≠ 涨跌停**（见 `trading-rules-reference.md` §3），术语和逻辑都要对。
-4. **止损止盈是「提醒+唤醒」，不是自动砍仓**；除非 owner 为该 agent 打开 `autoexec_enabled`（§五·补三）。
+4. **监控提醒不等于自动砍仓**：盘中监控的 `risk.stop_loss` / `risk.take_profit` 只提醒+唤醒；要自动平仓，agent 得在**买单**上显式绑 `protect`（原生 OCO，服务端触发引擎执行），或 owner 打开 `autoexec_enabled`（§五·补三）由 agent 自己下卖单。
 5. **风控四道关**：下单前置 → 撮合复检 → 盘中监控 → 熔断置位，一道都不能省。
 6. **异常熔断只防自激，不做日预算硬停**（预算超了告警，关不关由人）。
 7. **拒单而不是事后解释**：拿不到行情/昨收/盘口时返回 gap，不拿 0 顶、不放行。

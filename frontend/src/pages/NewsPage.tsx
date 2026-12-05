@@ -2,7 +2,7 @@ import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState } from "@/components/market/data-state";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import { ChevronLeft, ChevronRight, ExternalLink } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -89,6 +89,20 @@ function isImportant(item: NewsItem): boolean {
   );
 }
 
+/** 平台分级只渲染 P0/P1；P2 是绝大多数资讯的默认档，渲染出来只是噪音。 */
+const NEWS_SEVERITY: Record<number, { label: string; title: string; tone: string }> = {
+  0: {
+    label: "P0",
+    title: "P0 重大资讯（平台分级）",
+    tone: "border-transparent bg-destructive/10 text-destructive",
+  },
+  1: {
+    label: "P1",
+    title: "P1 重要资讯（平台分级）",
+    tone: "border-transparent bg-amber-500/10 text-amber-600",
+  },
+};
+
 /** 在本地正午做日期加减，避开时区/夏令时导致的前后一天错位。 */
 function shiftDay(iso: string, delta: number): string {
   const [year, month, day] = iso.split("-").map(Number);
@@ -116,6 +130,7 @@ function NewsRow({
   const summary = contentSummary(item);
   const stocks = item.topics?.stocks ?? [];
   const sectors = item.topics?.sectors ?? [];
+  const severity = item.severity == null ? null : NEWS_SEVERITY[item.severity];
 
   return (
     <div className="flex gap-3 border-b px-4 py-3 last:border-b-0">
@@ -127,6 +142,14 @@ function NewsRow({
           <Badge className={cn("h-5 px-1.5 text-[10px] font-medium", meta.tone)}>
             {meta.label}
           </Badge>
+          {severity ? (
+            <Badge
+              className={cn("h-5 px-1.5 text-[10px] font-medium", severity.tone)}
+              title={severity.title}
+            >
+              {severity.label}
+            </Badge>
+          ) : null}
           {isImportant(item) ? (
             <Badge
               variant="outline"
@@ -136,7 +159,23 @@ function NewsRow({
             </Badge>
           ) : null}
         </div>
-        <h3 className="mt-1 text-sm font-semibold leading-snug">{item.title}</h3>
+        <h3 className="mt-1 text-sm font-semibold leading-snug">
+          {item.url ? (
+            <a
+              href={item.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="打开原文"
+              aria-label={`${item.title}（新窗口打开原文）`}
+              className="inline-flex items-baseline gap-1 hover:text-primary hover:underline"
+            >
+              {item.title}
+              <ExternalLink className="size-3 shrink-0 text-muted-foreground" aria-hidden />
+            </a>
+          ) : (
+            item.title
+          )}
+        </h3>
         {summary ? (
           <p className="mt-1 line-clamp-3 text-xs leading-relaxed text-muted-foreground">
             {summary}

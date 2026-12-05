@@ -82,6 +82,12 @@ def _ctx(**overrides) -> WakeContext:
 #: owner 配置面移到 `strategy.read`，默认交易角色的工具清单多这 4 行（其余字节不变）。
 #: item 275 D4 又重生成一次：新增 `agent_config_request`（`strategy.write`），默认交易角色
 #: 工具清单多这 1 行；`resume` 与非交易角色一个字节没变（半稳段不进 resume）。
+#: 2026-12-05 又重生成一次：新增 `memory_search`（`strategy.read`），默认交易角色工具清单
+#: 多这 1 行；`resume` 与非交易角色同样没变。
+#: 片 B（自主进化 Phase 2）再重生成一次：新增 `rule_add` / `rule_list` / `rule_remove`，
+#: 默认交易角色工具清单多这 3 行；`resume` 不变。
+#: 工具全放开 S1/S2 再重生成一次：工具段改为全量（不再按角色能力裁）、非交易角色也能看到
+#: `order_*`，`resume` 里「不在工具清单里」的说法改成「看得见、执行被闸门拒」。
 CASES = {
     "trading_held_full_context": (
         _ctx(),

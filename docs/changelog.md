@@ -66,6 +66,265 @@ code_anchor: []
   顺带日残留清理语义、`org_stats` 卖出桶累加 `seat.buy` 的既有口径 bug（已登记 roadmap，
   待后续片）——均不在本片。
 
+### ✅ 已落地：工具全放开 · S6 跨 agent 只读（2026-12-06）
+
+- **为什么**：S1 把所有 MCP 工具对全部 agent 放开后，agent 能「看见」别人的账户 id 却查不到数——读用例只认
+  「本 agent 自己绑定的账户」。owner 2026-12-06 定案：跨 agent 数据访问 = **同 owner 下互相只读**，
+  边界只留 `owner_user_id`（同一 owner 名下 agent 可读彼此账户/持仓/委托/成交/流水/风控快照，跨 owner 一律 404），
+  写路径完全不动（非交易角色拒开仓、操作他人账户被拒两道闸门原样保留）。
+- **改了什么**：
+  - **端口**（`backend/app/trading/domain/ports.py`）：`TradingRepository` 新增
+    `list_bindings_by_owner(owner_user_id, *, active_only=True)`，复用 `agent_account_binding` 的
+    `ix_agent_account_binding_owner` 索引；`list_breakers` 加 `account_ids` 过滤参数。
+  - **SQL 实现**（`backend/app/trading/infrastructure/sql_repository.py`）：按 `owner_user_id` 查全部未撤销绑定；
+    `list_breakers` 按账户集合过滤。
+  - **读用例**（`backend/app/trading/application/portfolio.py` + `orders.py`）：账户列表/资金/持仓/触发单/委托/成交/
+    流水都接受 `scope: "self" | "owner"`（默认 `self`），`owner` 时用 `list_bindings_by_owner` 扩范围；
+    命中他人账户时落审计事件 `account.cross_agent_read`（`actor_type=agent`，detail 带读方/被读方 agent 与账户、工具名），
+    只读、不影响主流程。新增 `domain/scope.py` 定义 `ReadScope`。
+  - **写路径不动**：`resolve_account` / `can_access_account` 一行未改，`scope` 不进入下单/撤单链路。
+  - **REST**（`backend/app/trading/api/routes.py`）：各读路由加 `scope` 查询参数（默认 `self`）；
+    `/risk/breakers` 也支持 `scope=owner`（只读快照，不触发重算）。
+  - **MCP**（`backend/app/agent/api/mcp_server.py`）：`account_query` / `position_query` / `order_query` /
+    `ledger_get` / `risk_get` 加 `scope` 参数并在 description 写明「owner=读取同 owner 下其他 agent 的数据，只读」。
+  - **测试**（`backend/tests/test_cross_agent_read.py`）：self 默认不变、owner 读他人账户成功、跨 owner 404、
+    写路径不受 scope 影响、审计落账、列表去重。
+- **验证**：`ruff check` 全绿；`pytest` 相关 216 passed（含新增 6 例）；`mypy` 改动文件零新增错误
+  （仅剩 `Account.id: UUID | None` 等预存在告警，已用 `git show HEAD` 对比确认）；`scripts/check_docs.py` 0/0；
+  `alembic heads` 单头（本片无 schema 变更，不加迁移）。
+- **剩余风险**：比赛自动绑定 `_ensure_binding`（`backend/app/competition/infrastructure/adapters.py`）创建绑定时不写
+  `owner_user_id`（NULL），故比赛账户在 `scope=owner` 下读不到，需后续片补回填。
+
+### ✅ 已落地：工具全放开 · S4 用户工具页 + S5 admin 工具页与交易开关（2026-12-06）
+
+- **为什么**：S1 已把工具清单改成全量（每项 `visible=true`、`counts.hidden/locked` 恒 0），但前端仍按
+  「可用 / 待开通 / 角色限制」三栏渲染，还会显示「隐藏 0 个」这种自相矛盾的计数；admin「工具」tab 的
+  「策略配置权限」开关也失去意义（`strategy.config` 已不决定可见性）。前端要跟后端契约对齐，并给出新的
+  写入口——**交易开关**。
+- **改了什么**：
+  - **用户工具页**（`frontend/src/components/agents/agent-tools-panel.tsx`）：删每行「可见 / 隐藏」徽章
+    与「隐藏 N 个」计数，改成「全部 N 个工具可见」+ 可交易状态，并补一句口径说明（能不能执行由角色闸门
+    与账户归属判）。
+  - **admin 工具页**（`frontend/src/pages/admin/AdminAgentToolsTab.tsx`）：删「可用 / 待开通 / 角色限制」
+    三栏与「策略配置权限」开关，改成单一全量工具目录。
+  - **交易开关**（新 `frontend/src/lib/capabilities.ts`）：`canTrade` / `expandCapabilities` /
+    `planTradingOverride` 与后端 `shared/kernel/capabilities.py`、`autonomy.plan_strategy_write` 同口径
+    ——开=可交易（覆盖里写回 `trading.write`）、关=不可交易（整份覆盖里去掉它）、与角色能力等价时回
+    `null` 跟随角色；非交易角色（`trading_enabled=false`）开关只读，点也开不出后端不给的权限（fail closed）。
+  - **类型收口**（`frontend/src/lib/admin-api.ts` / `frontend/src/lib/user-queries.ts`）：删
+    `strategy_config_granted` / `strategy_config_enabled` / `counts.hidden` / `counts.locked` /
+    `visible` / `locked` / `hidden` / `AdminAgentTool.capability`——后端字段保留兼容旧前端，新前端不再接。
+  - **测试**：`frontend/src/lib/agent-tools-render.test.ts` 重写（钉「无隐藏/锁定分栏」与 `canTrade`
+    三态）；新增 `frontend/src/lib/agent-tools-admin-render.test.ts`（钉单列表、交易开关
+    checked/disabled、覆盖值优先）。
+- **验证**（`frontend/`，2026-12-06）：`npm run typecheck` 通过；`npm run lint` **新增 0**（12 处存量）；
+  `npm test` → **343 passed, 0 failed**；`npm run build` 构建成功（chunk 体积告警为存量）。
+- **剩余风险 / 未做**：跨 agent 读前端（scope 勾选）是 S7，本片未做；`AdminAgentTool.capability`
+  后端仍回空串，纯展示无影响。
+
+### ✅ 已落地：渠道配置面 · 方向修订为 B 口径（2026-12-06）
+
+- **为什么**：owner 2026-12-06 纠正渠道配置面方向——渠道是平台级事件消费者，一套 app 凭据配在 admin 页；
+  agent 只产消息事件，绑定是 per-agent 配置。原设计（`ba171caf`）按「平台全局 env 优先 + 平台页写绑定」
+  写，会把绑定入口放错页、把凭据主存储留在 `.env`。本片只改设计文档，不写代码。
+- **改了什么**：`docs/design/channel-config-surface.md` 整体改 B 口径——凭据加密入库为主（env 仅本地兜底，
+  DB > env）、绑定入口从 `/admin/channels` 收到 `/admin/agents/:id` 与 `/me/agents/:id` 的「渠道」tab、
+  `event_delivery` fan-out console + 渠道双消费写进原则；S2–S6 重分片（S2 建表与凭据、S3 绑定写接口与
+  agent 页、S4 owner 绑定面、S5 配对码与身份、S6 出站接 binding + 观测 + 企微端到端），S1 标注保留复用；
+  迁移号从与 `20261274_trade_rule` 冲突的 `20261274` 改为 `20261275_channel_config_surface`。
+  `docs/README.md` 索引同步 B 口径一行。
+- **验证**：`python scripts/check_docs.py` 0 error 0 warning；`git diff` 仅 docs（设计文档 + README + 本文件）。
+### ✅ 已落地：工具全放开 · S2 合并工具段函数 + 旧可见性文案收口（2026-12-06）
+
+- **为什么**：S1 把「按能力隐藏工具」整层删了，但 prompt / 技能包 / 文档里还留着「`order_*` 不在你的工具清单里」
+  「要 owner 开 `strategy.config` 才在清单里」「创建/修改/删除/分享角色需要显式开通」这类旧可见性说法。
+  工具已经全可见，agent 读到这些话会去要一个不存在的开关，或者干脆以为某类操作自己做不了。本片只清口径，不改行为。
+- **改了什么**：
+  - **合并工具段函数**（`backend/app/agent/listener/prompt.py`）：`_tools(ctx)` 与 `_registered_tools_text(...)` 合成
+    一个 `_tool_list(catalog=None)`——S1 之后 `capabilities` 参数已无人传、`with_descriptions` 全仓无调用方
+    （详细描述只进会话重建签名，不进正文），留着只会让下一个人以为还有第二条渲染路径。分组仍走 `_TOOL_GROUPS`，
+    未知工具落「其它」，行为与合并前逐字节一致。
+  - **旧可见性文案**：非交易角色的「`order_place` / `order_cancel` 不在你的工具清单里」改成「对你照样可见（工具全放开），
+    但用例层会拒 `role.trading_disabled`」；resume 的「`order_*` 不在工具清单里」改成「`order_*` 工具可见，但下单会被拒」；
+    复盘节律第 4 条去掉「如果工具清单里有 `rule_add`」，改成直接用；技能包 `references/playbooks.md` 里
+    「角色/打法类是 owner 配置面，默认不在工具清单里」「`playbook_create` 要 owner 开 `strategy.config` 才在清单里」改成
+    「全部可见、开箱即用；能不能落地由角色闸门、mandate 与账户归属判」。
+  - **文档**：`docs/glossary.md`（能力定义 / role kind 两行）、`docs/role-kinds.md`（`has_explicit_capability` 已无闸门读它、
+    `role_update` 直接可调、默认可见面 82→85）、`docs/agent-onboarding.md`（角色/打法「谁能设」一段）、
+    `docs/mcp-tools.md`（§七点五 82→85）同步。
+  - **`PROMPT_BUILD_VERSION` 7→8** 并重生成 `backend/tests/prompt_golden.json`（文本变了，存量会话要重建一次）。
+- **验证**（2026-12-06，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：
+  `pytest -k "prompt or role_gate or mcp_tools or admin_agent or strategy or skill_package or rule" -q`
+  → **819 passed, 24 skipped, 2 failed**（两条均为 `tests/test_contest_account_rules.py` 的 `password authentication failed for user "postgres"`，本机无库）；
+  `ruff check` 改动 7 文件 → **All checks passed**；`python scripts/check_docs.py` → 0 error 0 warning。
+- **剩余风险**：golden 重生成会让所有存量 agent 会话重建一次（预期行为，版本号已 +1）；
+  `docs/changelog.md` 历史条目里「默认不可见」等描述按 append-only 原则不回改，读历史时要按当时的 item 语境理解。
+
+### ✅ 已落地：工具全放开 · S1 后端可见性收口（2026-12-06）
+
+- **为什么**：`tool_capabilities.py` 把 82 个 MCP 工具按角色能力分了三栏（可见 / owner 配置面 / 隐藏），
+  agent 看不到 `order_*`、`contest_*`、`role_*` 时会以为自己缺能力，转而向 owner 要授权；能力配置
+  和工具可见性耦合在一起，也让 agent 的「自主」多绕一道。owner 2026-12-06 定案
+  （设计稿见 S0 交付的「工具全放开与跨 agent 接入」）：所有工具对所有 agent 可见、开箱即用，
+  边界只留两道代码闸门——角色闸门（非交易角色不能开仓）与账户归属。
+- **改了什么**：
+  - **能力映射层下线**（`backend/app/agent/domain/tool_capabilities.py`）：删 `TOOL_CAPABILITIES`、
+    `ACCOUNT_READ_TOOLS` / `TRADING_WRITE_TOOLS` / `STRATEGY_WRITE_TOOLS` / `STRATEGY_READ_TOOLS` /
+    `CATALOG_READ_TOOLS` / `OWNER_CONFIG_TOOLS` / `ALWAYS_VISIBLE_TOOLS` / `MARKET_READ_TOOLS`、
+    `capability_of` / `tool_visible` / `visible_tool_names` / `hidden_tool_names` / `split_tools`；
+    只留 `first_line` + `tool_item`。`tool_item` 的 `capability` **键保留、值固定空串**——前端旧版本
+    按它渲染，删键会白屏；`capabilities` 字段本身不动（`can_trade` 还靠它）。
+  - **MCP `tools/list` 直通**（`backend/app/agent/api/mcp_server.py`）：删 `ArenaMCPServer.list_tools`
+    与 `_role_gate`（不再读 `/agent/me` 过滤），继承父类；`registered_tools()` 保留。server instructions
+    里「owner 配置面默认不在工具清单」改成「全部可见、直接可用；下单仍受角色闸门与账户归属」。
+  - **后台工具清单**（`backend/app/agent/api/admin_agent_routes.py`）：`GET /admin/agents/{id}/tools`
+    回全量 `tools`（每项 `visible=true`）、`visible=全量`、`locked=[]`、`hidden=[]`，
+    `counts={registered,visible,locked:0,hidden:0}`；`strategy_config_enabled` 恒 `true`（字段留着兼容旧前端）。
+  - **用户工具清单**（`backend/app/identity/api/user_routes.py`）：`GET /my/agents/{id}/tools` 同样全量、
+    每项 `visible=true`、`counts.hidden=0`；`strategy_config_granted` 恒 `true`。
+  - **prompt 同步**（`backend/app/agent/listener/prompt.py` + `prompt_snapshot.py`）：工具清单段不再按能力过滤，
+    分类分组集合本地化成展示用常量（`_TOOL_GROUPS`），非交易角色也列全量并明说「能不能开仓由角色闸门判」；
+    删死函数 `_non_trader_tools`；`PROMPT_BUILD_VERSION` 6→7、重生成 `backend/tests/prompt_golden.json`
+    （存量会话需重建一次）。设计文档把 prompt 改动划给 S2，但 S1 删掉映射后旧过滤已无法成立，
+    不一起改会出现「tools/list 全量、prompt 却说按角色过滤」的矛盾，故本片一并收口，S2 只留函数合并与文案收尾。
+  - **提权面**：`role_create` 与 `role_update` 同口径，agent 凭证建角色带 `capabilities` / `kind` /
+    `trading_enabled` 直接 403 `strategy.role.agent_profile_forbidden`（本片核对，拦截早已在位并有单测）。
+- **验证**（2026-12-06，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：
+  `pytest -k "role_gate or mcp_tools or admin_agent or strategy" -q` → **371 passed, 4 skipped**（DB 集成用例本机无库）；
+  `pytest tests/test_agent_prompt_audit.py tests/test_prompt_system_channel.py tests/test_server_prompt_snapshot.py -q`
+  → **65 passed, 4 skipped**（golden 字节一致）；`ruff check` 改动 12 文件 → **All checks passed**；
+  `mypy` 改动文件 → 改动行零新增（全仓 613 条既有基线错误均在未触碰行）；`python scripts/check_docs.py` → 见提交说明。
+- **剩余风险 / 未做**：`GET /admin/runs/{run_id}/context` 等日志页仍存历史 `capability` 空串（纯展示）；
+  前端「工具」tab 的 locked/hidden 分栏在 S4/S5 之前会恒空（字段还在，不影响编译）；
+  `strategy.config` 已不决定可见性，但仍是能力词表里的合法值，配置面工具的**越权写**由各用例自校验（本片未改）。
+### ✅ 已落地：渠道配置面 · S1 只读状态面（2026-12-06）
+
+- **为什么**：S0 定了契约但飞书凭据仍只活在 `.env`，管理员在后台看不到「应用配没配、回调地址是什么、谁绑到了哪个 agent」。S1 先把**事实**露出来（应用状态 / 绑定 / 身份 / 健康），让人能凭页面排查「飞书不回消息」是凭据没配、回调地址不通，还是绑定没建。本片纯只读：不建表、不写凭据、不改入站出站链路。
+- **改了什么**：
+  - **`backend/app/notification/domain/channels.py`**（+170 行）：新增 `CredentialField`（name/label/secret/required）与 `ProviderSpec`（provider/label/callback_path/credential_fields/supports），落地 `FEISHU_PROVIDER_SPEC`（app_id、app_secret、verification_token、encrypt_key；能力含 `room_inbound`）与 `WECOM_PROVIDER_SPEC`（corp_id、agent_id、secret、token、encoding_aes_key；**不含 `room_inbound`**——自建应用回调不覆盖群消息）；`provider_spec()` 未知 provider 抛 `ValueError`；新错误 `ChannelAppManagedByEnv`（409 `channel.app_managed_by_env`）、`ChannelBindingConflict`（409 `channel.binding_conflict`，S2/S3 用）。`ChannelBinding` 补 `external_name/owner_username/created_at/updated_at`，`ChannelIdentity` 补 `id/channel/username/created_at`。
+  - **`backend/app/notification/application/channel_apps.py`**（新）：`ResolvedApp`（frozen/slots，明文只在进程内）+ `resolve(session, provider, *, config)`——S1 **只实现 env 分支**（企微无 env 凭据，恒 `none`），`source ∈ env|none`、`missing` 只记必填缺失、`state ∈ unconfigured|configured|enabled`；`mask_app_id`（前 6 + `…` + 后 4，≤10 位全星）、`secret_hint`（末 4，≤8 位全占位）、`describe_app()` 生成**无明文**的展示结构。
+  - **`backend/app/notification/application/channel_admin.py`**（新）：`ListChannelApps` / `ListChannelBindings` / `ListChannelIdentities` / `ChannelStatus` 四个只读用例（分页走 `attach_pagination`；`status` 给出 provider 状态、dispatcher 是否挂载（同 `main.py` 的 `feishu_app_id && feishu_app_secret` 条件）、绑定/身份计数、最近投递时间，`last_inbound_at` 明确写 `gap` 而不填 0）。
+  - **`backend/app/notification/infrastructure/channel_repository.py`**（+168 行）：只读补 `list_bindings/count_bindings/list_identities/count_identities`（join `user_account` 取 `owner_username/username`）与 `last_delivery_at(channel)`（`event_delivery` 的 `acked_at → consumed_at → delivered_at` 取最大）；既有方法签名未动。
+  - **`backend/app/notification/api/channel_admin_routes.py`**（新）：`/api/v1/admin/channels` 下 `GET /apps|/bindings|/identities|/status`，权限 `notification:notification:read`（复用 `require_admin`，越权 403、未登录 401），未知 provider 422 `channel.unknown_provider`，四个端点统一 `Cache-Control: no-store`（响应里含掩码与回调地址）。
+  - **回调 URL 推导**：`shared/kernel/base_url.py` 新增 `is_internal_base()`，`public_base()` 未配 `PUBLIC_BASE_URL` 时把回退出来的地址标 `callback_url_is_internal: true`（设计 §10 风险 3）。
+  - **`backend/app/main.py`**：注册 `admin_channel_router`；**未动** delivery-dispatch 挂载条件、`channel_routes._adapter()`、`feishu_outbound` 凭据读取。
+  - **前端**：新增 `frontend/src/pages/admin/AdminChannelsPage.tsx`（provider 卡片：来源徽章 / 掩码 App ID / 密钥末 4 / 回调 URL + 复制 / 内网地址 warning / 缺失字段；绑定与身份两个只读 tab + 分页，**无写按钮**），`lib/admin-api.ts` 追加类型与四个 fetch，`App.tsx` 加 `/admin/channels` 路由，`admin-nav.ts` 运营组加「渠道连接」。
+- **验证**（2026-12-06，本 worktree，后端 venv 用 `D:/projects/ashare-arena/backend/.venv`）：
+  - `pytest tests/test_admin_channels.py -q` → **17 passed**（resolver 三态：env 齐全 `enabled` / 缺 `verification_token` 时 `missing=("verification_token",)` 且仍 `configured` / 全空 `source=none` 且 `missing` 三项；企微五字段全缺；未知 provider `ValueError`；`describe_app` 断言明文不出现在序列化里；四端点形状与 `no-store`；内网回调标记；未知 provider 422；四路径 403 + 匿名 401）。
+  - `pytest tests -q -k "channel or notification or admin"` → **555 passed, 12 skipped**，另有 5 errors + 1 failed 全在 `tests/test_token_budget_admin_db.py`：`asyncpg.exceptions.InvalidPasswordError: password authentication failed for user "postgres"`——本 worktree 无 `backend/.env`，需真库的用例回落到默认口令，**与本片改动无关**。
+  - `ruff check` 7 个文件 → All checks passed；`python -c "import app.main"` → import ok。
+  - 前端：`npm run typecheck`（`tsc -b`）通过；`npm run lint` → 时间出口 0 违规、UI 标准「存量 12，新增 0」。
+  - 手工 `curl`（最小 app 挂 `channel_admin_routes.router`、假会话与假仓储，uvicorn 127.0.0.1:8799）：`/apps` 200 且 `cache-control: no-store`、`app_id: "cli_a1…g7h8"`、`secret_hint: "…alue"`、`callback_url_is_internal: true`、wecom 无 `room_inbound`；`/bindings` 200 带 `pagination` + `page_note`；`/identities` 200 带 `trusted`；`/status` 200 带 `dispatch.mounted` 与 `gap`；匿名 `/apps` → 401。**没有在真库真登录下跑过**（本 worktree 无 admin 凭据）。
+  - `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`python -m scripts.check_changelog_monotonic` → `[OK]`。
+- **未做 / 剩余风险**：resolver 的 database 分支、写入端点、配对码、软解绑、投递账本均在 S2/S3/S5；企微目前**只有 ProviderSpec 没有 env 凭据**，页面会一直显示「未配置」直到 S2 入库；`last_inbound_at` 恒 null（无独立账本，已用 `gap` 说明）；回调 URL 是否公网可达只看「是不是内网地址」，不做真实连通性测试；回调 URL 的推导依赖请求 Host（反代场景要靠 `TRUST_PROXY_HEADERS` + `X-Forwarded-*` 或显式 `PUBLIC_BASE_URL`）。
+### ✅ 已落地：Agent「自主活动」时间线 + 禁用入口（2026-12-06）
+
+- **为什么**：agent 现在会自己写记忆、改计划、复盘、联网检索、接派活，但这些都是「它醒来之后干的事」，散在审计表、事件表、记忆快照三处，owner 在管理页只能看到「被叫醒过几次」（运行账），看不到「它到底自己写了什么」。本片把这层聚合出来，并给一个能当场收手的入口。
+- **调研结论（不新造上报协议）**：能稳定识别的自主活动只有两条**已有**记录——① 审计（`audit_log`，`actor_type="agent"` + `actor_id=<agent_id>`，`backend/app/shared/audit/store.py` 的 `audit_where`/`record`/`audit_row_dict`）；② 节律事件（`schedule.trading_review` / `schedule.housekeeping`，`subject_type="agent"` + `subject_id=<agent_id>`，`backend/app/agent/application/trading_review.py:167`、`housekeeping.py:65`）。工具调用与「写工具/skill」**没有**服务端记录：记忆同步白名单只有 `AGENTS.md`/`SOUL.md`/`MEMORY.md` + `memory/**.md`（`backend/app/agent/domain/memory_files.py`），workdir 的 `tools/`、`skills/` 不同步；skill 包是平台下发的客户端产物（`backend/app/identity/application/skill_package.py`），不是 agent 的动作。这些缺口在接口里以 `gaps` 字段如实返回，前端列在时间线下方，不编假数据。（原调研时 `rule_add` 还只是 prompt 里一句话，开工后 `develop` 落了片 B 硬约束（`20261274_trade_rule`），本片随之把它收进「规则」分类。）
+- **改了什么**：
+  - **分类口径**（`backend/app/agent/application/autonomy.py`，新文件）：`AutonomyCategory` 七类 = 记忆 / 计划 / 规则 / 复盘 / 联网检索 / 协作 / 配置申请；`AUDIT_ACTION_CATEGORY` 把 18 个审计动作映射到分类（`memory.write`/`note.write`/`output.*`→记忆，`plan.*`/`desk.set`/`agenda.*`/`watch.*`/`wake.schedule`/`event.create`→计划，`rule_add`/`rule_remove`→规则，`task.*`→协作，`agent.config.request`→配置申请，`agent.web.*`→联网检索），`SCHEDULE_EVENT_CATEGORY` 管节律事件。摘要一律从 `detail` 里取键写人话（`summarize_audit` / `summarize_event`），规则类型经 `RULE_LABELS` 转中文名，不拼 JSON。
+  - **只读聚合接口**（`backend/app/agent/api/admin_agent_routes.py`）：`GET /admin/agents/{id}/autonomy?category=&page=&page_size=`，两源各按分类 `group_by` 出全量计数、各取 `offset+page_size` 条（只取一页会漏另一源更早的行），合并按 `at` 倒序，返回 `{items, counts, categories[含 note 与 switch_key], switches, gaps}` + 统一分页。
+  - **禁用入口复用现有开关**（不新造权限模型）：`PUT /admin/agents/{id}/web-access` 直接写 `agent.allow_web`（`backend/app/agent/infrastructure/web_gate.py` 的 `set_web_allowed`，与用户端 `PUT /my/agents/{id}/web-access` 同一份配置）；`PATCH /admin/agents/{id}/autonomy/switch` 的 `strategy_write` 走 `capabilities_override`（`plan_strategy_write` 按 `CAPABILITIES` 顺序整份替换，关掉等于回到角色默认），复用 `UpdateAgentCapabilities` 用例。界面上写明「记忆 / 计划 / 规则 / 协作四类共用一个能力位」，避免 owner 以为能只关计划。
+  - **审计 label**（`backend/app/shared/audit/actions.py`）：新增 `admin.agent.web_access` / `admin.agent.autonomy_switch`；顺手把片 B 误插在「交易」段的 `my.agent.web_access` 挪回 `my.agent.*` 块（原来和本片新增的那条重复，dict 字面量重复键静默覆盖）。
+  - **前端**（`frontend/src/pages/admin/AdminAgentAutonomyTab.tsx` 新 tab「自主活动」，注册在 `AdminAgentsPage.tsx` 的 `AGENT_DETAIL_TABS`）：上「禁用入口」两张开关 + 管住哪几类、下「时间线」按类型筛选（角标是全量计数，翻页不变），行点开 `Sheet` 看 `detail` 全量；底部列 `gaps`。`frontend/src/lib/admin-api.ts` 加 `getAdminAgentAutonomy` / `setAdminAgentAutonomySwitch` / `setAdminAgentWebAccess`。
+  - **文档**：`docs/api-reference.md` 补三条 admin 路由。
+- **验证**（2026-12-06，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：`ruff check` 改动 4 文件 → `All checks passed!`；`mypy` 改动文件 → 本改动 0 新增（剩余 6 条在 `admin_agent_routes.py` 改动前的既有行）；`pytest tests/test_agent_autonomy.py -q` → **56 passed**（新增，纯函数）；`pytest tests/test_labels_inventory.py tests/test_admin_agent_capabilities.py tests/test_admin_agent_write.py tests/test_admin_agent_binding.py tests/test_admin_agent_liveness.py -q` → **145 passed, 1 skipped**；`pytest tests -q -k "admin or web_gate or web_access or audit"` → **544 passed, 24 skipped**（1 failed + 5 errors 全在 `tests/test_token_budget_admin_db.py`，原因是本 worktree 缺 `backend/.env` 导致 `asyncpg InvalidPasswordError`，与本改动无关）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`。前端 `npm run typecheck` / `npm run lint`（存量 12，新增 0）/ `npm run test`（**333 passed**，新增 `src/lib/agent-autonomy-render.test.ts` 7 例）/ `npm run build`（`✓ built in 9.50s`）。
+- **未做 / 剩余风险**：agent 自建 skill 与 `tools/` 的写入都没有服务端记录，时间线覆盖不到；本机工具只有全局开关 `agent.local_tools_allowed`（无 per-agent、无逐次记录），禁用会波及全平台，所以没放进这一页的开关；普通问答 `chat.reply` 不算自主活动，未纳入；复盘/配置申请两类没有可禁用项（复盘靠订阅唤醒、换角色是提案），界面上写清原因而不是给个假开关；「规则」只记新增/删除，**规则真的拦下一单**（`rule.*` 拒单）目前不落审计，时间线上看不到「这条规则生效了几次」。
+
+### ✅ 已落地：渠道配置面 · S0 契约与术语文档（2026-12-06）
+
+- **为什么**：渠道连接配置面设计（[channel-config-surface.md](design/channel-config-surface.md)）已定稿，owner 拍板凭据走「env 优先 + 加密入库」（`secret_box` 加密、只写不回读）。后续实现片（S1 只读状态面 / S2 凭据写入 / S3 绑定写接口…）需要一份统一的契约与术语口径，否则各片会各自发明字段名、端点与词义。本片**只定契约**，不写实现。
+- **改了什么**（7 份契约文档 + 1 处门禁登记，无业务代码）：
+  - **`docs/glossary.md`**：新增「十、渠道域（notification）」，登记 6 个术语——渠道 / 渠道应用（channel app）/ 渠道绑定（channel binding）/ 渠道身份（channel identity）/ 镜像策略（reply_mode）/ 配对码（link code），并明确镜像策略与「房间回复模式」同名不同义、渠道配置走 REST + 审计不走事件。
+  - **`docs/data-model.md`** §2 事件中枢：新增 `channel_app`（provider PK、`*_enc` 密文列、`enabled`、`callback_override`、`updated_by`，三态 unconfigured/configured/enabled）与 `channel_link_code`（12 位去 `0O1I` 大写码 PK、`expires_at` 默认 +10 分钟、`consumed_at`、`binding_id`，两条索引）；`channel_binding` 增量 `created_by` / `source` 与入站部分唯一索引 `ux_channel_binding_active_inbound`、索引 `ix_channel_binding_channel_target`；`channel_identity` 增量 `source`。
+  - **`docs/admin-console.md`**：§1.3 权限点补「渠道」行（复用 `notification:notification:read/write`，不新增权限点）；§二 路由树加 `/admin/channels`；新增 §3.4a 模块设计（应用状态 / 写入凭据 / import-env / 测试 / 绑定 / 身份 / 投递账本 / 房间投影 + 掩码·软解绑·审计口径）；§四 新增「渠道」契约表（`/api/v1/admin/channels/*` 15 个端点 + 回显字段 + 请求体）。
+  - **`docs/api-reference.md`**：新增「用户通道（渠道配置，/me/channels）」段，6 个 owner 端点（总览 / 生成·撤销配对码 / 改绑定 / 软解绑 / 解除身份），明确 owner **只能走配对码建绑定**、不开放按 `external_id` 直建。
+  - **`docs/event-catalog.md`**：补「渠道配置不走事件（走 REST + 审计）」一句，**不新增事件类型**。
+  - **`docs/config-and-decoupling.md`**：新增「密钥例外」小节——渠道凭据（飞书 app_secret/verification_token/encrypt_key、企微 secret/encoding_aes_key）允许「env 优先 + 加密入库」，写清原因（owner 前端闭环配置）与边界（只有 `channel_app.*_enc` 破例，DB 连接串 / `CHANNEL_SECRET_KEY` 主密钥等仍只进 env；env 优先 409；只写不回读）。
+  - **`scripts/check_docs.py`**：`PLANNED_TABLES` 登记 `channel_app` / `channel_link_code`（两张表仍是规划表，尚未建表）。
+  - **`docs/changelog.md`**：本段。
+- **验证**：`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`(cd backend && python -m scripts.check_changelog_monotonic)` → 通过。
+- **未做 / 剩余风险**：本片只定契约，**实现全部后置**（S1–S6）；设计文档里的迁移号 `20261274_channel_config_surface.py` 与已落地的 `20261274_trade_rule` 同号，实现片必须先改号再接单头；`/admin/channels` 页面与 `/me/channels` 前端均未建。
+
+### ✅ 已落地：记忆图谱多 tab 前端（2026-12-06）
+
+- **为什么**：item 435 把记忆文件结构化做进了后端与模板（frontmatter 五字段 + 正文 `[[link]]` 互引 + `MEMORY.md` 索引 + 增量整理），但前端记忆页还是老的列表式，owner 反馈「记忆页没有改变」——结构化成果在页面上看不见。
+- **改了什么**：
+  - **后端只读聚合**（新增 `backend/app/agent/domain/memory_graph.py` + `backend/app/agent/application/memory_graph.py`）：`normalize_link_target` / `extract_memory_links` / `build_memory_graph` 把 `memory/**/*.md` 的 frontmatter（tags/status/updated/description/related）与正文 `[[link]]` 解析成 `nodes`（含 `links`/`backlinks`/`degree`）+ `edges` + `tags` 聚合；悬空引用与自引用不建边，标签按 casefold 聚合。解析复用 `memory_search.build_memory_document` / `parse_memory_index`（`_topic_files` / `_memory_index` 提为公开 `topic_memory_files` / `memory_index_of`），前端不重复解析 markdown。`GetMemoryGraph` 只读、不返回正文。
+  - **REST**：`GET /api/v1/admin/agents/{agent_id}/memory/graph|file`（`agent:agent:read`）与 `GET /api/v1/my/agents/{agent_id}/memory/graph`（Owner 归属校验）；`status` ∈ `active/archived/outdated`，非法值 422 `memory.graph.bad_status`。
+  - **前端**（`frontend/src/lib/memory-graph.ts` + `frontend/src/components/charts/MemoryGraphChart.tsx` + `frontend/src/components/agents/agent-memory-graph.tsx`）：`AdminAgentMemoryTab` 与 owner 侧 `AgentMemory` 都挂上「图谱 / 标签墙 / 列表 / 详情」四个 tab。图谱用仓库已有的 ECharts 力导向（`type:"graph"`，不引新依赖），节点=记忆主题、大小按互引度数、按 status 着色（active 绿 / outdated 红 / archived 灰，色值统一在 `components/charts/chart-theme.ts` 的 `MEMORY_STATUS_COLORS`）；标签墙点标签筛主题；列表补 status/tags/互引数/updated 列；详情渲染正文（`Markdown`）+「引用了它 / 它引用了」双向跳转。空态统一 `EmptyState`（「agent 还没写记忆」）。
+  - **文档**：`docs/api-reference.md`、`docs/my-agent.md`、`docs/agent-memory.md` 同步新端点与口径。
+- **验证**（2026-12-06，本 worktree，前端 node_modules 走主 checkout 的 junction、后端 venv 用 `D:/projects/ashare-arena/backend/.venv`）：后端 `pytest tests/test_memory_graph.py tests/test_memory_search.py tests/test_my_memory_files.py tests/test_memory_files.py -q` → **90 passed**；`ruff check` 改动 6 文件 → `All checks passed!`；`mypy` 三个新/改文件 → 0 新增错误（仓库基线另有 199 条存量）；前端 `npm run typecheck` 通过、`npm run lint` → 时间 0 违规 / UI 标准 12 处存量 0 新增、`npm test` → **332 passed**、`npm run build` → **2856 modules transformed**。
+- **未做 / 剩余风险**：图谱未做大数据量优化（>200 主题时力导向布局会慢，后续可换 `layout:"circular"` 或按标签分簇）；移动端图谱高度 320px，节点多时标签会重叠（`labelLayout.hideOverlap` 只保证不压字）；`MEMORY.md` 索引行里但文件尚未上传的 slug 不建节点（只看真实存在的主题文件）。
+
+### ✅ 已落地：非交易日显式进 prompt + agent 侧同步欠账盘点（2026-12-06）
+
+- **为什么**：前端补完资讯跳转后，owner 追加要求排查「后端能力在 agent 侧（prompt / skill / mcp）没体现」的欠账，点名「节假日/交易日有没有进 prompt」。排查发现两处真实脱节：非交易日 prompt 只有「（休市）」两个字，要 agent 自己推断不能下单；12-03 已上线的原生保护单（OCO）在 prompt / install_docs / SKILL 里仍写着「平台没有条件单」，会把 agent 教成不敢用。
+- **改了什么**：
+  - **交易日状态显式化**（`backend/app/agent/listener/prompt.py`）：`WakeContext` 新增 `is_trading_day`，`wake_context(...)` 透传；`_now_text` 在 `is_trading_day is False` 时渲染「（休市·非交易日，不能下单）」，交易日与老调用方（`None`）文案不变。`backend/app/agent/listener/daemon.py` 与 `backend/app/agent/application/prompt_snapshot.py` 都从 `market_session(now)` 传 `session.label` + `session.is_trading_day`，本地唤醒与服务端快照两条路径一致。
+  - **条件单文案纠正**（`prompt.py`、`backend/app/identity/api/install_docs.py`、`backend/app/identity/api/SKILL.md`）：「没有条件单」改为「买单可 `order_place(protect=...)` 绑服务端止损/止盈 OCO，成交后触发引擎自动发平仓卖单，一腿触发另一腿撤，`order_query(kind="triggers")` 看状态；SELL 不能挂」，并把 7%/10% 监控提醒链单独说明为「另一件事，不等于自动平仓」。
+  - **文档口径**：`docs/risk-control.md` 的止损语义标题、提醒口径第 3 条与铁律第 4 条按「监控提醒 vs 原生 OCO」拆开；根 `CLAUDE.md` 风控速查行同步。新增 `docs/plan/agent-side-sync-debt-2026-12-06.md`（11 项清单：能力 | 落点 file:line | agent 侧现状 | 是否要补 | 优先级）。
+  - **测试**：`backend/tests/test_prompt_session_label.py` 新增休市 / 节日休市 / 交易日三例；`backend/tests/prompt_golden.json` 的 6 个 case 按新句更新文本与 `full_sha256`（`resume` 不受影响）；listener `__version__` 1.2.9 → 1.2.10。
+- **验证**（2026-12-06，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：`pytest tests/test_prompt_session_label.py tests/test_agent_prompt_audit.py tests/test_listener.py -q` → **103 passed**；`pytest tests/test_server_prompt_snapshot.py tests/test_wake_replay_loop.py -q` → **7 passed, 4 skipped**；`ruff check` 改动 5 文件 → `All checks passed!`；`mypy` 改动文件 → 本改动 0 新增错误（`prompt_snapshot.py` 的 92/148/151/177/180/181/227 与 `install_docs.py:541` 是改动前既有基线）；`python scripts/check_listener_version_bump.py` → `[OK]`（1.2.9 → 1.2.10）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`python -m scripts.check_changelog_monotonic` → `[OK]`。
+- **未做 / 剩余风险**：旧 listener（< 1.2.10）的本地唤醒仍只有「休市」；平台事件唤醒走 `prompt_snapshot`，不受影响。SKILL 场景速查补 `speed_get` / `sector_speed_get`、订阅 `where` 支持事件清单列进欠账表（P2），本片未做。
+
+### ✅ 已落地：资讯原文跳转 + 前端同步欠账盘点（2026-12-06）
+
+- **为什么**：资讯 url 从 2026-12-05 起已随读模型出到 `GET /news`，但资讯页只渲染标题文本，owner 点不到原文；同类「后端已出、前端没接」的字段/事件也缺一份可交付清单，导致每次都要重新翻后端才知道哪里没同步。
+- **改了什么**：
+  - **资讯跳转**（`frontend/src/pages/NewsPage.tsx` + `frontend/src/components/market/news-mini-card.tsx`）：`NewsItem` 补 `url`/`severity`；资讯页有 url 的标题改成新窗口外链（`target="_blank"` + `rel="noopener noreferrer"`），无 url 保持纯文本；行情页资讯小卡有 url 的整条打开原文，无 url 退回 `/market/news`。后端读模型本已带 `url`（`sync_repository.py:3604`/`:3682`），**未改后端**。
+  - **资讯分级**：只渲染 P0/P1 徽标（P2 是默认档，避免每条都挂标签），带 `title` 说明「平台分级，与源站 `topics.level` 不同」。
+  - **事件目录同步**（`frontend/src/lib/event-catalog.ts`）：补 `schedule.trading_review`（P2/节律/交易复盘），后端 `EVENT_SEVERITY` 64 条与前端 63 条的差集清零。
+  - **欠账清单**（`docs/plan/frontend-sync-debt-2026-12-06.md`）：按「后端落点 file:line | 前端现状 | 是否要补 | 优先级」列 16 项；已接的标 —，未接的留 P1/P2（相对强度页、个股涨速/板块涨速、订阅 `where` 编辑入口、复盘专门视图）。
+- **验证**：前端 `npm run typecheck` / `npm run lint` / `npm run test`（326 passed）/ `npm run build`（2853 modules）；`python scripts/check_docs.py` 0 error 0 warning。
+
+### ✅ 已落地：交易规则硬约束——教训沉淀成可执行规则（自主进化 Phase 2 · 片 B）（2026-12-05）
+
+- **为什么**：复盘结论此前只存在记忆/笔记里，agent 下次照样可能追高、超仓、逆着自己的教训下单——**软记忆不是约束**。本片把「教训」变成服务器确定性执行的规则：下单前算，命中就拒，且拒因明确到具体规则。只做结构化类型（类型 + 参数），不做自然语言规则，因为 LLM 判命中不可复现。
+- **改了什么**：
+  - **新表 `trade_rule`**（迁移 `20261274_trade_rule`）：`agent_id/rule_type/params jsonb/enabled/source/note/created_at/updated_at`；`UNIQUE(agent_id, rule_type)`（同类型一条，改参数先删再加）、`INDEX(agent_id, enabled)`；每 agent 最多 20 条。`enabled` 与 `source` 预留给 owner 管理端停用/下发，本轮不开页面。
+  - **五类规则**（`backend/app/trading/domain/trade_rule.py`）：`max_position_pct`（单票仓位上限）、`no_buy_after_limit_up`（涨停不追）、`forbid_board_buy`（板块禁买，与平台板块口径同源 `board_of`）、`stop_loss`（破止损禁加仓）、`max_orders_per_day`（当日委托笔数上限，跨账户）。参数严格校验，未知键/越界一律 422 `rule.invalid_params`；**只拦 BUY，卖出放行**。
+  - **下单前检查**（`backend/app/trading/application/orders.py::place_order`）：在账户日亏损熔断/权益闸门之后、`check_mandate` 之前跑该 agent 的启用规则；复用已有持仓快照与行情，命中 `raise Forbidden`（`rule.max_position_pct` 等），拒单发生在建委托之前——不入队、不动资金、不改撮合。
+  - **用例与接口**：`backend/app/trading/application/rules.py`（add/list/remove/set_enabled/check）；REST `GET/POST /api/v1/rules`、`DELETE /api/v1/rules/{rule_id}`（agent 通道，写操作审计 `rule_add` / `rule_remove`）；MCP 新工具 `rule_add` / `rule_list` / `rule_remove`（`strategy.write` / `strategy.read`，注册总数 82 → 85）。
+  - **文档**：`docs/data-model.md` 加 `trade_rule`、`docs/mcp-tools.md` 加 83–85 行与计数、`docs/api-reference.md` 加 3 条路由与 `/order` 检查顺序、`docs/risk-control.md` 加 §五·补五。
+- **验证**（2026-12-05，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`，DB 用主 checkout 的 `backend/.env`）：`pytest` 全量 → **5476 passed / 8 skipped**；其中 `tests/test_trade_rules.py` **30 passed**（五类规则通过/拒绝/边界、参数校验、CRUD 归属隔离、真实 `place_order` 拦截与卖出放行、停用不生效）；`ruff check` 改动文件 → **All checks passed**；`mypy` 改动文件 → **no issues**；`python scripts/check_docs.py` → **0 error 0 warning**；`alembic heads` → **单头 `20261274_trade_rule`**；`alembic upgrade head` 已在开发库执行，`trade_rule` 九列 + 唯一约束/索引反射一致（插入/读取/删除冒烟通过）；前端 `npm run typecheck` → 通过。顺带补齐本片新增 code 的门禁登记（审计动作中文名 `rule_add` / `rule_remove`、审计对象类型 `trade_rule`、schema 期望表、迁移单头测试），并补登了 develop 上已存在但漏登记的两处门禁：`CollectNews._publish_flash` 动态事件点、`my.agent.web_access` 审计动作中文名，以及前端事件目录缺的 `schedule.trading_review`，还有 3 处仍按旧「平台没有条件单」断言的 prompt/install/SKILL 测试（原生 OCO 上线后未同步）；片 D 的 `20261273_agent_web_scope` 与本片迁移同号，本片已改为 `20261274_trade_rule` 接在其后，保持单头。
+- **未做**：owner 管理端查看/停用规则的页面（本轮只留 `enabled` 字段与 `set_rule_enabled` 用例）；规则不参与回测/策略引擎的子单（保护单触发走 `origin="risk_trigger"` 路径，按设计不受自设规则拦）；不做自然语言规则。
+### ✅ 已落地：交易复盘事件（片 A · 自主进化 Phase 1）（2026-12-05）
+
+- **为什么**：`schedule.reflect` 只是 agent 自己声明的时点，payload 里没有任何成绩，agent 复盘只能写「我觉得还行」。要让「交易越做越准」可训练，第一步是复盘时有账本数字可依：当日收益（剔除出入金）、回撤、逐笔成交盈亏、当前持仓、比赛名次、沪深 300 基准与超额。本片只做「复盘有数据」，规则硬约束留片 B。
+- **改了什么**：
+  - **事件登记**（`backend/app/shared/events/domain/catalog.py`）：新增 `schedule.trading_review`（P2，`origin=scheduler`，中文名「交易复盘」）。`SCHEDULE_TYPES` 自动收录，`wake_schedule(event_type=...)` 可自排（自排只有议程 payload，没有成绩包，prompt 明确提示用读工具自查）。
+  - **投递口径**（`backend/app/agent/application/trading_review.py` + `backend/app/main.py`）：新日终任务 `trading-review`，交易日 **15:45**（排在 `equity-close` 15:40 之后，收益要相邻两天快照才成立），只投给**当日有成交**的在册 agent（无成交不必复盘，省注意力预算，也不逼 agent 对空账本编结论）。按「类型 + agent + 上海日期」去重；单个 agent 投递失败只告警不拖垮整批；非交易日直接 0。复盘不要求 agent 回复，`wake_done outcome=noop` 是合法收尾。
+  - **成绩包组装**（`backend/app/agent/infrastructure/trading_review_repository.py`，端口 `TradingReviewPort` 在 `app/agent/domain/ports.py`）：全部从现有表只读组装，不落新表——收益/回撤取 `account_equity_daily`（相邻交易日，`pnl_measures` 剔除出入金），逐笔成交取 `oms_trade`（含费移动加权成本算卖出实现盈亏，**逐笔**而非日历的按代码合并），持仓取 `oms_position` + 当日不复权收盘价，名次取 `leaderboard_snapshot`（`table()` 投影跨域只读），基准取 `index_kline` 的 `hs300` 最近两根日线。缺快照/缺收盘价/缺榜单都写 `gaps`，字段留 `null` 不用 0 冒充；成交 >200 笔、持仓 >60 只截断并记 gap、指到 `trade_list` / `position_query`。
+  - **prompt 层**（`backend/app/agent/listener/prompt.py`）：新增动态段「本轮任务：复盘今天的交易」（与 `schedule.housekeeping` 同机制，全量与续用两条路径都补，静态 system 不出现），渲染当日成绩、逐笔成交、持仓、缺口；指令要求先看亏的那几笔并归因（方向错 / 买卖点差 / 仓位过大 / 纯运气），赢的也区分判断与运气，提炼 1–2 条能照着做的规则，落长期记忆（若已有 `rule_add` 则落可硬约束规则），最后 `wake_done` 收尾。`EVENT_PLAYBOOKS` 加精确键，`_directive_lines` 加分支只给一句指引、不再把整段 payload 按 dict repr 贴一遍。
+  - **工具描述**（`backend/app/agent/api/mcp_server.py`）：`wake_schedule` 的 `event_type` 列举补 `schedule.trading_review`，并说明平台自动投递与自排不带成绩包的区别。
+  - **测试**：`backend/tests/test_trading_review.py`（9 个用例：只投有成交者 / 非交易日不发 / 无成交不发 / 同日重跑同 dedupe / 只计新建事件 / catalog 登记 / 逐笔含费盈亏 / prompt 带成绩与指令且静态段不含 / 缺口显示 `—` 不补 0）。另在 `tests/test_event_catalog.py` 的动态构造点登记簿补 `CollectNews._publish_flash`（severity 由资讯分级规则算，属真实动态点，原先漏登记导致该门禁在 develop 上就红）。
+- **验证**（2026-12-05，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：`pytest tests/test_trading_review.py tests/test_schedule_events.py tests/test_event_catalog.py tests/test_event_render.py tests/test_scheduler.py tests/test_memory_housekeeping.py tests/test_listener.py tests/test_news_severity.py -q` → **204 passed**；`ruff check` 改动 8 文件 → **All checks passed**；`mypy` 新增两文件 → 自身 0 错误（导入链上 `domain/models.py` 与 `publish.py` 的 4 条既有基线错误不属本改动）；`python scripts/check_docs.py` → **0 error 0 warning**。
+- **未做**：教训「硬约束」（`rule_add` 等规则落点）属片 B；agent 自排的 `schedule.trading_review` 不带成绩包（只提示自查）；回撤取「最差账户近 60 交易日高点回撤」，没有组合级资金加权回撤；未回填历史复盘事件。
+
+### ✅ 已落地：记忆检索工具 `memory_search`（自主进化 Phase 3 · 片 C）（2026-12-05）
+
+- **为什么**：agent 的记忆已经是 `MEMORY.md` 索引 + `memory/<topic>.md` 主题文件（item 435 结构化），但做决定前只能整目录 Read/Grep，翻不全、也容易只看到最近改过的那份；缺一个「按关键词 / 标签 / 状态」的确定性检索入口，让 agent 先接上自己记过的结论（风控口径、踩过的坑、某只票的判断）再决策。
+- **改了什么**：
+  - **检索纯函数**（`backend/app/agent/domain/memory_search.py`，新）：自写轻量 frontmatter 解析（只认 `key: value` 单行，不引 PyYAML；未闭合 `---` 视为正文，宁可搜不到也不把说明当字段吃掉）+ `MEMORY.md` 索引导航（`[[slug|主题名]] YYYY-MM-DD — 描述` 兜底标题与 description，索引本身不参与检索）。匹配口径：关键词子串、不区分大小写（`re.IGNORECASE`，只扫标题 / description / 正文，不做分词与语义检索）；tags 多标签 **AND**、大小写不敏感；status 精确匹配，缺省 `active`，非法值抛 `InvalidArgument`（不静默返回空结果）；排序 score = 标题 5 + description 3 + 正文命中次数（封顶 10），同分按 path；`snippet` 取正文首个命中点前后各 40 字、折叠空白、上限 160 字，正文没命中回 description。
+  - **用例 `SearchMemoryFiles`**（`backend/app/agent/application/memory_search.py`，新）：只读 `list_memory_files(agent_id)`，归属只来自路径/凭据校验，**不跨 agent**；只搜 `memory/**/*.md`，排除 `MEMORY.md`（索引）、`AGENTS.md` / `SOUL.md`（工作区约定）、`*.server.md`（409 冲突副本，避免同一结论命中两次）。返回 `{query, tags, status, items[{path,slug,title,description,tags,status,updated,related,snippet,score}], count, scanned, scope}`，**不返回全文**——agent 按命中 `path` 自己 Read 本地文件（正文以本地为准，与记忆文件同步口径一致）。
+  - **REST**（`backend/app/agent/api/routes.py`）：`GET /api/v1/agents/{agent_id}/memory/search`，`q` 必填（1–200 字）、`tags` 重复查询参数、`status`、`limit` 1–100；`_require_own_agent` 越权 404（不泄露存在性），返回仍包 `{fact,gap,evidence,as_of}`。
+  - **MCP 工具**（`backend/app/agent/api/mcp_server.py`）：`memory_search(q, tags?, status?, limit=20)` 归「自省类」第 45 个；agent_id 从 `/api/v1/agent/me` 取（`_my_agent_id`，agent 不能自报），SERVER instructions 加一句「做判断前 `memory_search` 查自己以前记过的结论」。
+  - **注册面同步**：`app/agent/domain/tool_capabilities.py` 的 `STRATEGY_READ_TOOLS`（默认交易角色可见，不占 owner 配置面）；`docs/mcp-tools.md` §五加行并整体后移编号、总数 81→82（自省 4→5，默认可见 64→65，含账户 server 合计 84）；根 `CLAUDE.md` 工具数；`backend/tests/test_mcp_tools_inventory.py` 的 `EXPECTED_TOOL_COUNT` 与 `NEW_TOOLS` / `REQUIRED_ARGS`。
+- **验证**（2026-12-05，本 worktree，venv 用主 checkout `D:/projects/ashare-arena/backend/.venv`）：`pytest tests/test_memory_search.py tests/test_mcp_tools_inventory.py tests/test_role_gate.py tests/test_memory_files.py tests/test_my_memory_files.py -q` → **221 passed**（含新增 15 个检索用例：frontmatter 解析、关键词三处命中/大小写、tags AND、status 默认与显式、空结果、只读、REST 归属 404 与重复 `tags` 参数）；`ruff check` 改动文件 → **All checks passed**；`mypy` 两个新模块 → **no issues**；`python scripts/check_docs.py` → **0 error 0 warning**；`python -m scripts.check_changelog_monotonic` 通过。新增工具让默认交易角色的 prompt 工具清单多一行，按既有流程重生成 `backend/tests/prompt_golden.json`（只有 3 个交易 case 的 `full` 多 `- \`memory_search\`` 一行，`resume` 与非交易角色未变）。
+- **未做**：不上语义检索 / 向量库 / embedding（确定性关键词匹配，同样查询永远同样结果，便于复盘）；不搜 `MEMORY.md` 索引与工作区文件；`status` 一次只能查一档（要看旧账分别传 `archived` / `outdated`）；不做分页（命中上限 100，超了收窄关键词）。
+
+### ✅ 已落地：联网管理下放到 agent（片 D · 出网开关 global→per-agent，默认开）（2026-12-05）
+
+- **为什么**（片 D，owner 拍板）：出网原来是一行 `scope='global'` 的 `agent.allow_web`（S3，默认关），一个 agent 要联网得让管理员打开全局开关、所有 agent 一起放开。实际上「这个 agent 该不该联网」是每个 agent 的用法差异——owner 比平台清楚。所以把开关下放成**每个 agent 一行**、**新 agent 默认开**，平台只保住不随开关放宽的两层：目标级 SSRF 检查与逐次出网审计。
+- **scope 怎么迁移**（`backend/alembic/versions/20261273_agent_web_scope.py`，`revision=20261273_agent_web_scope`，`down_revision=20261272_news_url_severity`）：upgrade 读迁移时的全局行 `value::text`，**只有 `'true'` 算开**（与旧 `resolve_web_allowed` 只认 JSON 布尔同口径），缺行/非布尔按旧的「缺行=关」取 `false`；然后 `INSERT INTO config ... SELECT a.id::text FROM agent` 给每个已存在的 agent 插一行（`ON CONFLICT (key, scope) DO NOTHING`），最后**删掉全局行**（新代码不再读它，留着会变成改了没效果的开关）。downgrade 把逐 agent 值并回一行全局（任一开=开）再删 per-agent 行，只用于回滚。迁移后每个 agent 各自独立；新 agent 不写行，缺行=开。
+- **默认值与读写**（`backend/app/agent/domain/web_gate.py` / `infrastructure/web_gate.py`）：`WEB_CONFIG_DEFAULT = True`；`web_config_scope(agent_id)` 用 UUID 字符串（符合 `validate_scope`）；`is_web_allowed(session, agent_id)` 只读该 scope 的行、缺行=True、非布尔 warning 后回落默认；`set_web_allowed(session, agent_id, bool, *, updated_by)` 幂等 upsert，非布尔抛 `TypeError`。删掉全局 `ensure_web_entry` 与 `main.py` 启动补行（不再制造全局行）。
+- **下发与写入**：`/agent/me`（`identity/application/prompt_identity.py`）与 `GET /my/agents/{id}`（`identity/api/user_routes.py`）都改成读该 agent 的值。新增 `PUT /api/v1/my/agents/{agent_id}/web-access`（`SetMyAgentWebAccessBody.allow_web: StrictBool`，拒 `"true"`/`1`），归属校验 `_owned_agent`（非本人 404），写 `config` 行 + 审计 `my.agent.web_access`（detail `{before, after}`）；listener 每轮拉 `/agent/me`，下一轮唤醒生效。
+- **前端**：`components/agents/agent-web-access.tsx` 从只读 badge 改成受控 `Switch`（本地草稿立即反馈、失败回滚、`useSetAgentWebAccess` 成功后失效详情与列表）；设置抽屉传 `agentId`。文案只写口径必需的一句——「只放行公网地址；内网与云元数据由服务端拦截，每次出网留审计」——不暗示打开即无限制。管理端配置中心的标签改为「按 agent 独立配置，日常在 agent 设置里改」。
+- **确认没动**：`listener/acp/transport.py` 的目标级 SSRF 检查（内网 / `169.254.169.254` / DNS 复核）与 `application/turns.py` 的 `is_web_tool_name` 出网审计逻辑一行未改，只改了注释口径；`test_web_gate.py` 的 SSRF / CLI deny / 审计提取断言原样保留并通过。
+- **验证**（2026-12-05，本 worktree，`DATABASE_URL` 指向共享 PG）：`pytest tests/test_web_gate.py` → **61 passed**；`pytest tests/test_web_gate_db.py`（真库）→ **6 passed**（缺行=开、per-agent 行 false/true、别人的 scope 不串、详情回显、PUT 写入 + 审计 before/after、`"true"` body 422）；`pytest tests/test_prompt_layering.py tests/test_prompt_rebuild_key.py tests/test_prompt_environment_sections.py tests/test_account_rules_read_path.py tests/test_install_docs.py tests/test_web_gate.py tests/test_web_gate_db.py` → **179 passed**；`ruff check` 改动文件 → **All checks passed**；`mypy` 改动文件 → 新增行 0 error（存量 482 条历史告警未变）；迁移在本机共享库上用 **事务内执行后 rollback** 验证：74 个 agent → 74 行、值跟随全局 `true`、回滚后 0 行残留；`alembic heads` → 单头 `20261273_agent_web_scope`。
+- **未做**：没有对共享开发库真正 `alembic upgrade head`（会删全局行、影响其它 worktree 里跑的旧代码），迁移留给部署/本机升级时执行；管理端配置中心没有做 per-agent 的专门编辑页（现有 `PUT /admin/config/{key}` 带 `scope` 已能兜底）。
+
 ### ✅ 已落地：记忆文件结构化 + AGENTS.md 随模板版本更新（item 435）（2026-12-05）
 
 - **为什么**（item 435）：记忆文件是纯文本堆，agent 只能顺序翻，不能按主题检索、看不出主题之间的关联；同时 `AGENTS.md` 只在首次连接下发，listener 升级后存量 workdir 一直用老模板（旧模板甚至还在教「每天全量整理」），agent 每天把全部主题翻一遍，over-maintenance。

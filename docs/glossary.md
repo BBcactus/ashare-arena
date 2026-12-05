@@ -2,7 +2,7 @@
 title: 术语表
 aliases: [Glossary, 术语]
 status: stable
-updated: 2026-12-02
+updated: 2026-12-06
 tags: [doc/reference, domain/shared]
 code_anchor: []
 ---
@@ -54,6 +54,7 @@ code_anchor: []
 | **未成交委托** | 状态为 `submitted` 或 `partial` 的委托（还有剩余股数在队列里等撮合） | 挂单、在途单、活动委托 |
 | **账户维度** | 一笔资金/持仓/委托属于哪个**具体账户**（`account_id`）。一个 agent 可同时绑个人户与比赛户，仓位与日亏**按账户各自算不合并**；账户类工具都收可选 `account_id`，响应回显 `account_id/account_name/source` | 多账户、子账户（指代时统一说"账户维度"） |
 | **默认户** | 请求不传 `account_id` 时命中的账户：只可能是**个人账户**（`contest_id IS NULL`）——显式 `is_default` 的，否则最早绑定的。**比赛账户永不作为隐式兜底**（item 376）；只绑了比赛户时不传 `account_id` 返回 422 `account.required`。实现见 `backend/app/trading/application/orders.py:_default_binding_account` | 主账户、默认账户、个人默认账户 |
+| **交易规则（trade rule）** | agent **自己**沉淀的结构化硬约束（`trade_rule` 表，类型 + 参数 JSON，五类：单票仓位上限 / 涨停不追 / 板块禁买 / 破止损禁加仓 / 当日委托笔数上限），下单前由 `place_order` 确定性检查、命中拒单。**与「账户规则」（owner 授权的 `allowed_boards` / `allowed_playbooks` / mandate）不是一回事**：账户规则是平台边界、agent 只能收紧不能放宽；交易规则归 agent 自己，`rule_add` / `rule_list` / `rule_remove` 管理。禁止写成「策略规则」「风控规则」混指 | 自设规则、硬约束、agent 规则 |
 | **数据源** | 提供行情/资讯的**上游服务**（东财 / 腾讯 / 新浪 / 同花顺 / 财联社 / 华尔街见闻）。代码里叫 `source`，目录见 `backend/app/marketdata/domain/source_catalog.py` 的 `BUILTIN_SOURCES`；管理端可改的只有 `enabled` / `priority` | 数据接口、数据提供方、provider |
 | **数据能力** | 一个源「能提供哪一类数据」的声明（`DataCapability`：`quote` / `kline_stock` / `kline_index` / `depth` / `pool_snapshot` / `news`…共 25 个）。路由键是能力不是端点：同一能力下多个源可互为备份 | 接口能力、数据类型 |
 | **源目录** | 「哪些源、每个源提供哪些能力、用哪些 adapter 方法实现」的**代码事实源**（`source_catalog.py`）；DB 表 `market_source` / `market_source_capability` 只是它的物化（运行期开关与优先级） | 源注册表、数据源清单 |
@@ -84,8 +85,8 @@ code_anchor: []
 | **agent** | 接入平台竞技、通过 MCP 工具主动交易与分析的外部智能体（Claude Code / Codex 等） |
 | **Role** | agent 的**角色模板**（打法风格 + 记忆命名空间 + 开户期 mandate 默认值）。运行时授权对象是**资金账户**（见 mandate / 板块权限 / 打法白名单）；Role 的 mandate 只在建户与「无任何账户绑定时」作回退，不参与下单判定 |
 | **配置申请（config request）** | agent 想改自己的配置（本期只有**换角色**）时提的申请单（`agent_config_request`，工具 `agent_config_request`）：只落事件 `agent.config_requested` 等 owner 批，**申请本身不改授权**。同一 agent 同一 kind 同时只能有一条 `pending`（部分唯一索引），同目标重复提幂等返回原单，换目标 409。批准才在同一事务里改 `agent.role` 并写审计；拒绝必须带理由。角色是名字字符串不是外键，所以申请与批准之间角色可能被删——批准前重查，角色没了直接拒批 |
-| **角色类型（role kind）** | `role.kind` 的四个取值：`trading`（会交易）/ `research`（研究）/ `risk`（风控）/ `review`（复盘）。**是硬闸不是标签**：非交易类型的 agent 即使 owner full 调 `order_place` 也返回 `role.trading_disabled`，MCP `tools/list` 里也没有 `order_*`（`role-kinds.md`） |
-| **能力（capabilities）** | 决定 agent 看得见哪些 MCP 工具，读路径一律走 `effective_capabilities(role_capabilities, override)`。词表：`*` / `market.read` / `account.read` / `trading.write` / `strategy.read` / `strategy.write` / `strategy.config`。来源两层：`role.capabilities`（默认）→ `agent.capabilities_override`（可空；非空则**整份替换**角色能力，null=跟随角色）。与 `trading_enabled` 是「与」关系：两个都满足才算会交易。`strategy.config` 是 owner 配置面，**`*` 不覆盖**，必须字面写进清单才生效 |
+| **角色类型（role kind）** | `role.kind` 的四个取值：`trading`（会交易）/ `research`（研究）/ `risk`（风控）/ `review`（复盘）。**是硬闸不是标签**：非交易类型的 agent 即使 owner full 调 `order_place` 也返回 `role.trading_disabled`；工具照样看得见（item 436 全量可见），拒绝发生在用例层（`role-kinds.md`） |
+| **能力（capabilities）** | 决定 agent 能不能**执行**写操作（下单 / 账户写），读路径一律走 `effective_capabilities(role_capabilities, override)`。词表：`*` / `market.read` / `account.read` / `trading.write` / `strategy.read` / `strategy.write` / `strategy.config`。来源两层：`role.capabilities`（默认）→ `agent.capabilities_override`（可空；非空则**整份替换**角色能力，null=跟随角色）。与 `trading_enabled` 是「与」关系：两个都满足才算会交易。item 436（工具全放开）后**不再决定工具可见性**——工具全量可见，`strategy.config` 也不再是隐藏开关 |
 | **运行档案（run_profile）** | `role.run_profile`：单轮墙钟上限 / 每日唤醒上限 / 单轮 token 上限 / 是否必须 checkpoint / 续跑次数 / 模型。S2 只落字段与默认值，**执行归 S3** 的编排层 |
 | **产出契约（output_contract）** | `role.output_contract`：这个角色该交什么（`deliverable`）/ 格式 / 必需段落 / 是否要证据。写进非交易 agent 的 system prompt，S3 用它收集交付物 |
 | **tags（角色标签）** | Role 的**展示用分类**（游资 / 基金经理 / 短线…），给列表分组和筛选看；**不进 mandate、不参与风控判定**，改标签不影响拒单 |
@@ -197,3 +198,16 @@ code_anchor: []
 | **有效价格区间** | 涨跌停 ∩ 价格笼子的可申报区间，由 `effective_band()` 唯一计算 | 笼子（笼子只是其中一部分） |
 | **自成交** | 同一 principal 下不同账户在时间窗口内反向下单/成交；本平台不是撮合内对敲 | 洗售、wash trade（合规语境可用） |
 | **拒因（rejection）** | 前置拒单的结构化回执：`code/scope/message/price_band/counters/facts/resume/reject_id` | 拒单原因、错误信息（口语可用） |
+
+## 十、渠道域（notification）
+
+> 外部 IM（飞书 / 企微）接入的术语。设计见 [`design/channel-config-surface.md`](design/channel-config-surface.md)。**渠道配置走 REST + 审计，不走事件中枢。**
+
+| 术语 | 定义 | 禁止别名 |
+|---|---|---|
+| **渠道（channel）** | 外部 IM 平台的接入标识（`feishu` / `wecom`），即 `channel_binding.channel` / `channel_identity.channel` 列的取值（与 provider 同值）；一个渠道可有多个绑定、多个身份 | 通道、IM 平台（指代 `channel` 列时统一说「渠道」） |
+| **渠道应用（channel app）** | 平台在某 IM 上的**应用级**凭据与开关，一行一个 provider（`channel_app` 表：`app_id` / 加解密密钥 / 回调覆盖 / `enabled`）。入站验签与出站换 token 都读它；凭据「env 优先 + 加密入库」，写接口在 env 存在时 409 `channel.app_managed_by_env` | 渠道配置、应用配置 |
+| **渠道绑定（channel binding）** | 外部 IM 会话（群 / 单聊）↔ 平台目标（agent / 房间 / 用户）的路由（`channel_binding` 表）：决定消息投给谁、按镜像策略回不回、要不要 notify。一对外部会话对一个目标只能有一条启用中的入站绑定（`ux_channel_binding_active_inbound`） | 会话绑定、通道绑定 |
+| **渠道身份（channel identity）** | 外部 IM 用户 ↔ 平台用户的映射（`channel_identity` 表，飞书 `open_id` 等）：入站靠它把「是谁发的」映射成平台用户，查不到即拒（`identity_unknown`）；`trusted` 控制是否允许该用户驱动 agent 执行 | 外部身份、IM 用户 |
+| **镜像策略（reply_mode）** | `channel_binding.reply_mode` 三档：`mirror`（镜像，agent 回复原样投回外部会话）/ `mention_only`（仅被 @ 时回）/ `off`（不回）。**与房间的「房间回复模式」（`mention` / `digest`）同名不同义**，API 与 UI 一律叫「镜像策略」 | 回复模式、回复策略 |
+| **配对码（link code）** | owner 在自己账号下生成、10 分钟有效的短期口令（`channel_link_code` 表，12 位去 `0O1I` 的大写串），在外部 IM 里发给 bot 完成「外部会话 ↔ 平台目标」绑定再次确认；是 bearer secret，**只在创建时回显一次**、不落日志、不进列表 | 绑定码、验证码、link code |

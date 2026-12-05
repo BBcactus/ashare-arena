@@ -3,7 +3,6 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { ChevronRight, Wrench } from "lucide-react";
 import { SearchInput } from "@/components/ui/search-input";
-import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Markdown } from "@/components/ui/markdown";
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "@/components/ui/sheet";
 import { Table, TableHeader, TableHead, TableRow, TableBody, TableCell } from "@/components/ui/table";
@@ -26,15 +25,7 @@ import {
   updateAdminAgentCapabilities,
   type AdminAgentTool,
 } from "@/lib/admin-api";
-
-const STRATEGY_CONFIG = "strategy.config";
-
-/** 能力集比较：顺序无所谓，只比成员。 */
-function sameSet(left: string[], right: string[]) {
-  if (left.length !== right.length) return false;
-  const set = new Set(left);
-  return right.every((item) => set.has(item));
-}
+import { CAP_TRADING_WRITE, canTrade, planTradingOverride } from "@/lib/capabilities";
 
 function toolGroup(name: string): string {
   if (/^(order|position|account|ledger|capital|trade)_/.test(name)) return "交易与账户";
@@ -46,15 +37,15 @@ function toolGroup(name: string): string {
 }
 
 /**
- * 「工具」页：这个 agent 的 MCP 工具可见面。
+ * 「工具」页：这个 agent 的 MCP 工具可见面 + 交易开关（工具全放开 · S5）。
  *
- * 判定口径与 MCP `tools/list` 一致，后台只是把没看见的也列出来：右栏是「只差
- * strategy.config」，开关直接给**这一个 agent** 写能力覆盖（`capabilities_override`），
- * 不动同角色的其它 agent。左栏之外的「其它不可见」是角色配置问题，这里只报数。
+ * 口径与 MCP `tools/list` 一致：**全部已注册工具都可见**，没有「隐藏 / 待开通」分栏。
+ * 「看得见」不等于「放得开」——能不能执行由角色闸门与账户归属判，所以这一页只剩一个
+ * 真正的写入口：**交易开关**（写 `capabilities_override` 里的 `trading.write`，
+ * 只影响这一个 agent，不动同角色的其它 agent）。
  */
 export function AdminAgentToolsTab({ agentId }: { agentId: AgentId }) {
   const [keyword, setKeyword] = useState("");
-  const [visibility, setVisibility] = useState("visible");
   const [group, setGroup] = useState("");
   const [selected, setSelected] = useState<AdminAgentTool | null>(null);
   const queryClient = useQueryClient();
@@ -68,19 +59,10 @@ export function AdminAgentToolsTab({ agentId }: { agentId: AgentId }) {
       const data = tools.data;
       if (!data) throw new Error("工具清单还没加载完");
       if (enabled === null) return updateAdminAgentCapabilities(agentId, null);
-      const without = data.capabilities.filter((item) => item !== STRATEGY_CONFIG);
-      if (!enabled) {
-        // 关掉后若与角色能力一致，就删掉覆盖回到跟随角色，
-        // 免得留一份「和角色一样」的覆盖，以后角色变了这里不跟着变。
-        return updateAdminAgentCapabilities(
-          agentId,
-          sameSet(without, data.role_capabilities) ? null : without
-        );
-      }
-      return updateAdminAgentCapabilities(agentId, [
-        ...without,
-        STRATEGY_CONFIG,
-      ]);
+      return updateAdminAgentCapabilities(
+        agentId,
+        planTradingOverride(data.capabilities, data.role_capabilities, enabled)
+      );
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["admin", "agent"] });
@@ -91,10 +73,10 @@ export function AdminAgentToolsTab({ agentId }: { agentId: AgentId }) {
   if (tools.isError) return <ErrorState message={tools.error.message} onRetry={() => void tools.refetch()} />;
   const data = tools.data;
   if (!data) return null;
-  const roleAlreadyHas = data.role_capabilities.includes(STRATEGY_CONFIG);
-  const source = visibility === "visible" ? data.visible : visibility === "locked" ? data.locked : data.hidden;
-  const groups = Array.from(new Set(source.map((tool) => toolGroup(tool.name))));
-  const items = source.filter((tool) => (!group || toolGroup(tool.name) === group) && `${tool.name} ${tool.description} ${tool.capability}`.toLowerCase().includes(keyword.trim().toLowerCase()));
+  // 角色 kind 不是交易角色时，`trading_enabled` 恒假——开关只能读，点了也开不出交易权限。
+  const trading = canTrade(data.trading_enabled, data.capabilities);
+  const groups = Array.from(new Set(data.tools.map((tool) => toolGroup(tool.name))));
+  const items = data.tools.filter((tool) => (!group || toolGroup(tool.name) === group) && `${tool.name} ${tool.description}`.toLowerCase().includes(keyword.trim().toLowerCase()));
 
   return (
     <div className="space-y-4 text-sm">
@@ -102,17 +84,17 @@ export function AdminAgentToolsTab({ agentId }: { agentId: AgentId }) {
         <CardContent className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <Switch
-              id="agent-strategy-config"
-              checked={data.strategy_config_enabled}
-              disabled={save.isPending || roleAlreadyHas}
+              id="agent-trading"
+              checked={trading}
+              disabled={save.isPending || !data.trading_enabled}
               onCheckedChange={(checked) => save.mutate(checked)}
             />
             <div className="space-y-1">
-              <Label htmlFor="agent-strategy-config">策略配置权限</Label>
+              <Label htmlFor="agent-trading">交易开关</Label>
               <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-                <span className="font-mono">{STRATEGY_CONFIG}</span>
-                {roleAlreadyHas ? (
-                  <Badge variant="secondary" className="font-normal">角色已开通</Badge>
+                <span className="font-mono">{CAP_TRADING_WRITE}</span>
+                {!data.trading_enabled ? (
+                  <Badge variant="outline" className="font-normal">非交易角色</Badge>
                 ) : data.capabilities_source === "agent" ? (
                   <Badge variant="outline" className="font-normal">独立配置</Badge>
                 ) : (
@@ -133,24 +115,18 @@ export function AdminAgentToolsTab({ agentId }: { agentId: AgentId }) {
               </Button>
             ) : null}
             <span className="text-xs text-muted-foreground tabular-nums">
-              可见 {data.counts.visible} / {data.counts.registered}
+              全部 {data.counts.registered} 个工具可见
             </span>
           </div>
         </CardContent>
         <Separator />
-        <CardContent className="space-y-2 pt-3">
-          <div className="flex flex-wrap gap-1.5">
-            {data.capabilities.map((capability) => (
-              <Badge key={capability} variant="secondary" className="font-mono text-[10px] font-normal">
-                {capability}
-              </Badge>
-            ))}
-          </div>
-          <p className="text-xs text-muted-foreground">
-            {data.trading_enabled ? "可下单" : "不可下单（只读）"}
-            {data.counts.hidden
-              ? ` · 另有 ${data.counts.hidden} 个工具被角色限制，不在本页开`
-              : ""}
+        <CardContent className="space-y-1 text-xs text-muted-foreground">
+          <p>所有 MCP 工具对所有 agent 可见；能不能执行由角色闸门与账户归属判定，不在工具维度开权限。</p>
+          <p>
+            {trading ? "可交易" : "不可交易"}
+            {data.trading_enabled
+              ? " · 交易角色默认可交易，关掉后这个 agent 不能下单 / 撤单。"
+              : " · 角色 kind 不是交易角色，开关只读。"}
           </p>
         </CardContent>
       </Card>
@@ -165,11 +141,6 @@ export function AdminAgentToolsTab({ agentId }: { agentId: AgentId }) {
           <SearchInput value={keyword} onChange={(event) => setKeyword(event.target.value)} onClear={() => setKeyword("")} placeholder="搜索工具名称 / 描述" aria-label="搜索工具" className="w-full sm:w-64" />
         </CardHeaderRow>
         <CardContent className="space-y-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <SegmentedControl value={visibility} onValueChange={(value) => { setVisibility(value); setGroup(""); }} options={[
-              { value: "visible", label: `可用 ${data.visible.length}` }, { value: "locked", label: `待开通 ${data.locked.length}` }, { value: "hidden", label: `角色限制 ${data.hidden.length}` },
-            ]} />
-          </div>
           <div className="flex flex-wrap gap-1">
             {["", ...groups].map((value) => <Button key={value} size="sm" variant={group === value ? "secondary" : "ghost"} onClick={() => setGroup(value)}>{value || "全部分类"}</Button>)}
           </div>
@@ -186,7 +157,7 @@ export function AdminAgentToolsTab({ agentId }: { agentId: AgentId }) {
       </Card>
       <Sheet open={selected !== null} onOpenChange={(open) => !open && setSelected(null)}>
         <SheetContent className="flex w-full flex-col sm:max-w-2xl">
-          <SheetHeader><SheetTitle className="break-all font-mono pr-6">{selected?.name}</SheetTitle><SheetDescription>{selected ? toolGroup(selected.name) : ""} · {selected?.capability}</SheetDescription></SheetHeader>
+          <SheetHeader><SheetTitle className="break-all font-mono pr-6">{selected?.name}</SheetTitle><SheetDescription>{selected ? toolGroup(selected.name) : ""}</SheetDescription></SheetHeader>
           <div className="min-h-0 flex-1 overflow-y-auto py-4">{selected ? <Markdown>{selected.description || "暂无说明"}</Markdown> : null}</div>
         </SheetContent>
       </Sheet>

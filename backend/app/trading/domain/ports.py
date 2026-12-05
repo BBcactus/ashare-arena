@@ -41,6 +41,7 @@ from app.trading.domain.models import (
 )
 from app.trading.domain.rejections import OrderRejection
 from app.trading.domain.selfcheck import CheckResult
+from app.trading.domain.trade_rule import RuleType, TradeRule
 from app.trading.domain.trigger import OrderTrigger, TriggerStatus
 
 
@@ -166,6 +167,16 @@ class TradingRepository(Protocol):
     async def list_bindings_by_agent(
         self, agent_id: UUID, *, active_only: bool = True
     ) -> list[AccountBinding]: ...
+
+    async def list_bindings_by_owner(
+        self, owner_user_id: UUID, *, active_only: bool = True
+    ) -> list[AccountBinding]:
+        """该 owner 名下**所有 agent** 的账户绑定（跨 agent 只读，S6）。
+
+        走 `agent_account_binding.owner_user_id` 现有索引；`owner_user_id` 为空的
+        绑定（历史/比赛自动绑定）不属于任何 owner，不会被这个方法返回。
+        """
+        ...
 
     async def list_bindings_by_account(
         self, account_id: UUID, *, active_only: bool = True
@@ -354,6 +365,40 @@ class TradingRepository(Protocol):
         """
         ...
 
+    # ---- agent 交易规则（片 B）：规则归 agent 自己，下单前按 `enabled` 逐条判 ----
+
+    async def list_rules_by_agent(
+        self, agent_id: UUID, *, enabled_only: bool = True
+    ) -> list[TradeRule]:
+        """某 agent 的规则，按 id 升序（检查顺序固定，命中结果可复现）。"""
+        ...
+
+    async def get_rule(self, rule_id: int) -> TradeRule | None: ...
+
+    async def get_rule_by_agent_type(
+        self, agent_id: UUID, rule_type: RuleType | str
+    ) -> TradeRule | None:
+        """同 agent 同类型是否已有规则（`(agent_id, rule_type)` 唯一，add 前查重）。"""
+        ...
+
+    async def add_rule(self, rule: TradeRule) -> TradeRule: ...
+
+    async def save_rule(self, rule: TradeRule) -> None:
+        """改 `enabled` / `note` 用；`params` / `rule_type` 改了不重新校验，调用方保证。"""
+        ...
+
+    async def delete_rule(self, rule_id: int) -> None: ...
+
+    async def count_agent_orders_since(
+        self, agent_id: UUID, since: datetime, *, until: datetime | None = None
+    ) -> int:
+        """统计该 agent `[since, until)` 的委托数（**跨账户**、不分状态）。
+
+        `max_orders_per_day` 的日频是「这个 agent 今天下了多少笔」，与账户无关；
+        与 `count_orders_since`（按账户）故意分开，避免一个 agent 多账户时绕开自设上限。
+        """
+        ...
+
     async def agent_autoexec_enabled(self, agent_id: UUID) -> bool | None:
         """agent 的自动执行总开关（`agent.autoexec_enabled`，item 136）。
 
@@ -402,8 +447,14 @@ class TradingRepository(Protocol):
     ) -> Breaker | None: ...
 
     async def list_breakers(
-        self, *, status: BreakerStatus | None = BreakerStatus.ACTIVE, limit: int = 100
-    ) -> list[Breaker]: ...
+        self,
+        *,
+        status: BreakerStatus | None = BreakerStatus.ACTIVE,
+        limit: int = 100,
+        account_ids: set[UUID] | None = None,
+    ) -> list[Breaker]:
+        """熔断记录列表；`account_ids` 非空时只返回这些账户（跨 agent 只读，S6）。"""
+        ...
 
     async def clear_breaker(
         self, breaker_id: int, *, by: str, now: datetime, note: str = ""

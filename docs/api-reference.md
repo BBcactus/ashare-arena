@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-12-04
+updated: 2026-12-05
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
@@ -91,9 +91,10 @@ code_anchor: [backend/app]
 | GET | `/auth/me` | 当前用户 + `agent_count`（需 Bearer JWT） |
 | GET | `/my/agents?page=&page_size=&include_deleted=` | 我的 agent 列表（**后端分页**：`fact.pagination` 的 `total` 来自 `count(*)`；严格 `owner_user_id` 过滤，他人的 agent 不在任何一页）。默认只列没删的（`deleted_at IS NULL`）；`include_deleted=true` 连软删的一起列，每项带 `deleted_at` |
 | POST | `/my/agents` | 在我的号下建 agent（归属当前用户）。body: `name` / `role`（**必填，必须是 `role` 表里存在的角色**，否则 409 `agent.role_not_found`）/ `playbook_id`（可选，不存在 409 `agent.playbook_not_found`）/ 四个比例（可选）。比例解析顺序：**显式值 → 角色的 `mandate` → `settings.default_*`**（角色 mandate 里写 0 视同没写） |
-| GET | `/my/agents/{agent_id}` | 我的 agent 详情（含 `history_summary{total, latest_at}`、`held_orders_today`、`allow_web`）；不是自己的返回 **404**（防枚举）。`allow_web` 是**出网总闸的当前值**（全局配置 `agent.allow_web`，只读；用户端没有写入口，改它走管理端配置中心，口径见 `agent/domain/web_gate.py`） |
+| GET | `/my/agents/{agent_id}` | 我的 agent 详情（含 `history_summary{total, latest_at}`、`held_orders_today`、`allow_web`）；不是自己的返回 **404**（防枚举）。`allow_web` 是**这个 agent 自己的**联网开关（`config` 表 `scope=<agent id>`，缺行=开；写入口见下一行，口径见 `agent/domain/web_gate.py`） |
+| PUT | `/my/agents/{agent_id}/web-access` | 逐 agent 开关联网，body `{"allow_web": bool}`；写 `config` 行 + 审计 `my.agent.web_access`（detail `{before, after}`），下一次唤醒/对话轮生效（listener 每轮读 `/agent/me`）。**只动开关**：WebFetch 仍过目标级 SSRF 检查、每次出网仍落审计。别人的 agent **404** `agent.not_owned` |
 | GET | `/my/agents/{agent_id}/history?page=&page_size=` | 历史时间线：`run_record` ∪ 相关 `event`（`UNION ALL` 在 SQL 里排序分页，时间倒序）；别人的 agent **404**。口径见 `my-agent.md` §3 |
-| GET | `/my/agents/{agent_id}/tools` | 我的 agent 的 MCP 工具清单（**只读**，item 286b）：全部已注册工具每项 `{name, description(首行), capability, visible}`，`visible` 与 MCP `tools/list` 同口径（能力 + `trading_enabled`）；`strategy_config_granted` 表示 owner 配置面（`strategy.config`）是否显式开通（`*` 不覆盖）；`counts{registered,visible,hidden}`。写入口仍在 admin 的 `PATCH /agents/{id}/capabilities`。别人的 agent **404** `agent.not_owned` |
+| GET | `/my/agents/{agent_id}/tools` | 我的 agent 的 MCP 工具清单（**只读**，item 286b）：全部已注册工具每项 `{name, description(首行), capability, visible}`；工具全放开（item 436 · S1）后不再按能力过滤——`visible` 恒 `true`、`capability` 恒空串（键保留给旧前端），与 MCP `tools/list` 同一份全集；`capabilities`/`capabilities_source` 仍回显（下单闸门用），`strategy_config_granted` 字段保留但恒 `true`；`counts{registered,visible,hidden}` 且 `hidden` 恒 0。写入口仍在 admin 的 `PATCH /agents/{id}/capabilities`。别人的 agent **404** `agent.not_owned` |
 | PATCH | `/my/agents/{agent_id}` | 改名字 / 角色 / 打法 / mandate 五项 / `autoexec_enabled` / `max_held_orders_per_day`（局部更新，只改传了的字段）；别人的 agent **404**。`autoexec_enabled=false`（默认）时平台唤醒（held）下单拒 `risk.autoexec_disabled`，owner 直接指令与撤单放行。`max_held_orders_per_day` 是 **1..50 的整数**（越界 422，错误信息里带 1/50 两个边界；要禁止自主下单请关 `autoexec_enabled`），口径 = 当天 held 成功受理（含未成交）的委托笔数，撤单不计；改它写审计 `my.agent.update` 且 `detail.max_held_orders_per_day={before, after}`。带了 `role` 或 `playbook_id` 时按预设带出事件订阅：**订阅为空**就写入「角色 ∪ 打法 ∪ P0 安全底线」并在响应里回`subscription_preset.applied`（已按角色订阅 N 条）；**已有订阅不覆盖**，只在 `subscription_preset.suggested` 里给建议（见 [event-catalog](event-catalog.md) 预设订阅）。**打法白名单硬拦（item 275-S4 / D3）**：改主打法 / 附加打法时 `playbook.key` 必须在该 agent **每一个「跟随账户」**（`playbook_id IS NULL`，即没有自设打法、会回退到 agent 主打法的账户）的 `allowed_playbooks` 里（空=不限），任一账户不放行就 403 `risk.mandate.playbook`（detail 带 `account_id` / `playbook` / `playbook_id` / `allowed_playbooks`，错误信息说明是哪个账户、哪套打法、怎么修）。已自设账户打法的账户不受影响（它按自己的打法跑）；无账户绑定时跳过 |
 | GET | `/my/config-requests?status=&agent_id=&limit=` | 待批 / 历史配置申请（owner 视角，`status` ∈ `pending/approved/rejected`，严格按 `owner_user_id` 过滤）。审批页入口就是 `status=pending` |
 | POST | `/my/config-requests/{request_id}/approve` | 批准：**同一事务**改 `agent.role` + 按新角色带出预设订阅 + 标 `approved` + 写审计 `my.agent.config_request.approve`。批准后下单闸门立即按新角色判（`agent_role_gate` 实时读角色行）。目标角色在申请后被删 → 409 `agent.config_request.role_not_found`；不是 pending → 409 `agent.config_request.not_pending`；别人的申请 → 404 |
@@ -107,6 +108,7 @@ code_anchor: [backend/app]
 | GET | `/my/agents/{agent_id}/memory` | 记忆快照：`desk` + 活着的 `plan` + `agenda_item`（待办在前、最近收尾的在后，带结论摘要）+ `agenda_totals`（`{open: pending+due, closed: done}`，**独立 `count(*)` 全量数**，列表本身按 10 条截断，别拿 `agenda.length` 当总数）+ `notes.count`（空 agent 返回空值，不编造） |
 | GET | `/my/agents/{agent_id}/memory/files` | Owner 只读记忆文件清单（`items/count/total_size`），条目为 `path/sha256/size/version/updated_at/source=server`，不含正文 |
 | GET | `/my/agents/{agent_id}/memory/file?path=` | Owner 只读单文件完整服务端快照，`path` 必填；返回 `path/content/sha256/size/version/updated_at/source=server`。先验证 agent 归属；合法根文件与嵌套 `memory/**/*.md`，非法路径 422 `memory.invalid_path`，未上传 404 `memory.not_found`。不读本机文件、不写入、不共享到产出 |
+| GET | `/my/agents/{agent_id}/memory/graph?status=` | Owner 只读记忆图谱：`memory/**/*.md` 的 frontmatter（tags/status/updated/description/related）与正文 `[[link]]` 由服务端解析成 `nodes`（slug/path/title/description/tags/status/updated/related/links/backlinks/degree）+ `edges`（source→target）+ `tags`（tag → slugs）+ `scanned/count/statuses/scope/index_path`。`status` ∈ `active/archived/outdated`，不传不过滤、原样回显；非法值 422 `memory.graph.bad_status`。**不返回正文**，正文走上面的 `memory/file`。先验证 agent 归属（别人的 agent 404） |
 | GET | `/my/agents/{agent_id}/connect` | 接入总览：`base_url`、`urls{install_md, skill_md, stream}`、`mcp_config`（apikey 占位）、`onboarding_prompt` |
 | POST | `/my/agents/{agent_id}/pairing-code` | 签发一次性配对码（默认 24h），同时返回可直接粘给 agent 的 `onboarding_prompt` |
 | POST | `/my/agents/{agent_id}/apikeys` | 直接签发 apikey（跳过配对码）；**明文只返回这一次**，库里存 sha256 |
@@ -129,6 +131,22 @@ code_anchor: [backend/app]
 | GET | `/my/notifications/unread-count` | `{total, by_severity: {"0": 2, "1": 8, "2": 0}}`——三个严重度都给，0 表示确实没有；前端铃铛有 P0 未读时红点用 `destructive` |
 | POST | `/my/notifications/{id}/read` | 单条已读，返回 `{id, read_at}`。**幂等**：已读再点返回原 `read_at`，不报错 |
 | POST | `/my/notifications/read-all` | 全部已读，返回 `{updated}`；只影响自己的行 |
+
+### 用户通道（渠道配置，/me/channels）
+
+> Owner 自助配置外部 IM（飞书 / 企微）接入：设计见 [`design/channel-config-surface.md`](design/channel-config-surface.md) §4.3，表结构见 [data-model](data-model.md) §2。全部 JWT + **归属校验**（只动自己名下的绑定 / 身份，别人的一律 404），**不新增权限点**。
+> Owner **唯一建绑定入口是配对码**——不开放按 `external_id` 直接建绑定（那是管理员代配面的能力，见 [admin-console](admin-console.md) §四 渠道）。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/me/channels` | 我的渠道总览：`bindings[]`（我名下的绑定：`id/provider/external_type/external_id/external_name/target_kind/target_id/direction/reply_mode/notify/enabled`）+ 可用 `providers[]`（`{provider,label,configured,enabled}`）+ 我的身份状态 `identities[]`（`provider/external_user_id/display_name/trusted`） |
+| POST | `/me/channels/link-codes` | 生成配对码：body `{provider, target_kind, target_id, external_type}`（`target_kind` ∈ `agent/room`，`target_id` 必须是自己的 agent / 房间）→ `{code, expires_at, deep_link}`。**10 分钟有效**、12 位去 `0O1I` 大写串；**明文只在创建时返回这一次**，不进列表、不落日志 |
+| DELETE | `/me/channels/link-codes/{code}` | 撤销**未使用**的配对码（已用或不存在 → 404 `channel.link_code_not_found`） |
+| PATCH | `/me/channels/bindings/{id}` | 改镜像策略 / notify / 启用：body `{reply_mode?, notify?, enabled?}`（`reply_mode` ∈ `mirror/mention_only/off`）；不是自己的 404 `channel.binding_not_found` |
+| DELETE | `/me/channels/bindings/{id}` | **软解绑**：`enabled=false`，不物删（历史与审计保留）；不是自己的 404 `channel.binding_not_found` |
+| POST | `/me/channels/identity/unlink` | 解除**自己**的外部身份映射（body `{provider}`）；没有映射 → 404 `channel.identity_not_found`。解绑后入站按 `identity_unknown` 拒绝，需重新配对 |
+
+> 镜像策略（`reply_mode`）三档 `mirror` / `mention_only` / `off`，**与房间的「房间回复模式」不是一回事**（见 [glossary](glossary.md) §十）。
 
 ### 管理端通知（/admin/notifications）
 
@@ -449,6 +467,8 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 |---|---|---|
 | GET | `/agents/{agent_id}/memory/files` | 列全部记忆快照（含正文），每条带 `version` / `sha256` / `size`；listener 唤醒时拉它决定要不要下发 |
 | POST | `/agents/{agent_id}/memory/files` | 上传一份快照 `{path, content, base_version}`；`base_version` 对不上返回 **409**，`data.detail.current` 带服务端当前那份（含正文），调用方另存成本地 `*.server.md`，两边都不覆盖 |
+| GET | `/admin/agents/{agent_id}/memory/graph?status=` | 管理后台只读记忆图谱（与 `/my/...` 同构，`agent:agent:read`）：节点 + 互引边 + 标签聚合，不返回正文 |
+| GET | `/admin/agents/{agent_id}/memory/file?path=` | 管理后台只读单文件快照（与 `/my/...` 同构，`agent:agent:read`），返回 `path/content/sha256/size/version/updated_at/source=server` |
 
 - 路径只允许 `MEMORY.md` 或 `memory/**/*.md`（`400/422`，`code=memory.invalid_path`）；单文件 ≤256KB、单 agent 总量 ≤2MB（`422`，`code=memory.too_large`）。
 - 内容没变返回 `changed=false` 且版本不动；每次**内容变化** `version+1`。
@@ -519,21 +539,31 @@ ISO 时间列表）、`retry_wait_seconds`（本周未成功时的退避冷却�
 > 不能取「界面当前停在哪」（item 157 已删掉全局选中 agent 这个兜底）。
 > 账户没绑定 agent 时 `accountTradeScope()` 返回 `null`：查询不发、下单禁用，**不退化成不带 header**（否则后端按 principal 的默认账户解析，返回另一个账户的数据）。
 
+> **跨 agent 只读（S6，owner 2026-12-06 定案）**：上面这些读接口都接受可选 `scope`（`self` 默认 / `owner`）。
+> `scope=owner` 时按请求方 agent 的 `owner_user_id` 扩大范围，能读到**同一个 owner 名下其他 agent**
+> 绑定的账户、持仓、委托、成交、流水与风控快照；读了他人账户会落审计事件
+> `account.cross_agent_read`（`actor_type=agent`，detail 带读方/被读方 agent 与账户、工具名），只读、不影响主流程。
+> **跨 owner 一律 404**（`account.not_found`）；写路径（下单/撤单/转账/调仓）**不认 scope**，仍只作用于自己绑定的账户，
+> 两道既有闸门（非交易角色拒开仓、操作他人账户被拒）不动。
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/portfolio/accounts` | **账户维度列表**（item 159）：只列自己绑的未撤销账户，每项 `account_id/name/source/contest_id/cash/equity/position_count/is_default/rules/playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null）；`is_default` 只可能标在个人账户上，只有比赛户时全为 `false`（item 376）；没绑过返回 404 `account.not_bound` |
-| GET | `/portfolio/account?account_id=` | 资金三态（cash/frozen/available/withdrawable/equity），回显 `account_id/account_name/source` + 账户生效打法 `playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null） |
+| GET | `/portfolio/accounts?scope=` | **账户维度列表**（item 159）：只列自己绑的未撤销账户，每项 `account_id/name/source/contest_id/cash/equity/position_count/is_default/rules/playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null）；`is_default` 只可能标在个人账户上，只有比赛户时全为 `false`（item 376）；没绑过返回 404 `account.not_bound` |
+| GET | `/portfolio/account?account_id=&scope=` | 资金三态（cash/frozen/available/withdrawable/equity），回显 `account_id/account_name/source` + 账户生效打法 `playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null） |
 | PUT | `/agent/accounts/{account_id}/playbook` | **agent 通道**设/清账户主打法（MCP `account_playbook_bind`）：body 同 owner 口；只能改**自己 active 绑定的账户**（否则 404 `account.not_found`），且打法必须在该账户白名单内；返回与 owner 口一致 |
-| GET | `/portfolio/position?account_id=` | 持仓列表，fact 带 `account_id/account_name/source/contest_id`；每行另有 `protected_qty`（服务端保护单逻辑预留，按 OCO 组去重）/`unprotected_qty`/`protection[]`（`trigger_id/kind/status/qty/reserved_qty/oco_group/stop_price/take_profit_price/last_block_reason`） |
-| GET | `/portfolio/trigger?status=&limit=&account_id=` | 触发单（保护单）列表：`status` 可多值（`pending_fill/armed/paused/firing/child_live/filled/cancelled/expired/rejected`），默认全部；fact 回显 `account_id/account_name/source` + `items[]` |
-| GET | `/trigger/{id}?account_id=` | 单条触发单；不属于自己 → 404 `trigger.not_found` |
+| GET | `/portfolio/position?account_id=&scope=` | 持仓列表，fact 带 `account_id/account_name/source/contest_id`；每行另有 `protected_qty`（服务端保护单逻辑预留，按 OCO 组去重）/`unprotected_qty`/`protection[]`（`trigger_id/kind/status/qty/reserved_qty/oco_group/stop_price/take_profit_price/last_block_reason`） |
+| GET | `/portfolio/trigger?status=&limit=&account_id=&scope=` | 触发单（保护单）列表：`status` 可多值（`pending_fill/armed/paused/firing/child_live/filled/cancelled/expired/rejected`），默认全部；fact 回显 `account_id/account_name/source` + `items[]` |
+| GET | `/trigger/{id}?account_id=&scope=` | 单条触发单；不属于自己 → 404 `trigger.not_found` |
 | POST | `/trigger/{id}/cancel` | 撤保护单：body `{oco=true?, reason?, account_id?}`；`oco=true`（默认）整组撤、`false` 只撤该腿；只能撤 `pending_fill/armed/paused`，`firing/child_live` 起来后 409 `trigger.not_cancellable` |
-| GET | `/portfolio/order?status=&date=&account_id=` | 当日委托，同上回显 |
-| GET | `/portfolio/trade?date=&account_id=` | 当日成交，同上回显 |
-| GET | `/portfolio/order/{id}?account_id=` | 单笔委托（`account_id` 与委托账户不一致 → 404 `order.not_found`） |
-| POST | `/order` | 下单（body 可选 `account_id`：不传只兜底到个人默认账户，比赛账户必须显式传，否则 422 `account.required`；走风控前置：角色闸门 → 比赛账户闸门 → kill_switch → 时段/auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → 账户规则（板块/打法，只拦 BUY）→ mandate，返回已入队；带 protect 时 fact 多一个 `protection` 块：`oco_group/trigger_ids/status/stop_price/take_profit_price`） |
+| GET | `/portfolio/order?status=&date=&account_id=&scope=` | 当日委托，同上回显 |
+| GET | `/portfolio/trade?date=&account_id=&scope=` | 当日成交，同上回显 |
+| GET | `/portfolio/order/{id}?account_id=&scope=` | 单笔委托（`account_id` 与委托账户不一致 → 404 `order.not_found`） |
+| POST | `/order` | 下单（body 可选 `account_id`：不传只兜底到个人默认账户，比赛账户必须显式传，否则 422 `account.required`；走风控前置：角色闸门 → 比赛账户闸门 → kill_switch → 时段/auto_level → 行情/资金 → held 每日自主笔数 N → 异常暂停 → 仓位/日亏损熔断 → 账户规则（板块/打法，只拦 BUY）→ **agent 自设规则**（`rule.max_position_pct` / `rule.no_buy_after_limit_up` / `rule.forbid_board_buy` / `rule.stop_loss` / `rule.max_orders_per_day`，只拦 BUY）→ mandate，返回已入队；带 protect 时 fact 多一个 `protection` 块：`oco_group/trigger_ids/status/stop_price/take_profit_price`） |
 | POST | `/order/{id}/cancel` | 撤单（异步受理；body 可选 `account_id`，与委托账户不一致 → 404 `order.not_found`） |
-| GET | `/risk/breakers?status=active\|cleared\|all&limit=` | 熔断列表（默认只看生效中的） |
+| GET | `/rules` | **agent 通道**列出自己的交易规则（含停用）+ `supported_types` 参数目录；规则归 apikey 对应 agent，看不到别人的（MCP `rule_list`） |
+| POST | `/rules` | **agent 通道**新增一条规则：body `{rule_type, params?, note?}`，参数按类型严格校验（未知键 422 `rule.invalid_params`）；同类型已存在 409 `rule.duplicate`，每 agent 最多 20 条 `rule.limit`；写审计 `rule_add`（MCP `rule_add`） |
+| DELETE | `/rules/{rule_id}` | **agent 通道**删除自己的一条规则；不存在或非本人 404 `rule.not_found`；写审计 `rule_remove`（MCP `rule_remove`） |
+| GET | `/risk/breakers?status=active\|cleared\|all&limit=&scope=` | 熔断列表（默认只看生效中的；`scope=owner` 时按 owner 名下账户过滤） |
 | GET | `/risk/protection` | 触发引擎健康（`state/last_ok_at/last_ok_age_seconds/stale/stale_threshold_seconds/armed/fired/blocked/errors/last_error`）；`stale=true` 表示连续 >2 个撮合周期没成功，带 `protect` 的新 BUY 会被拒 `risk.protection_unavailable` |
 
 | GET | `/risk/kill-switch` | 全局紧急停止状态（`enabled/by/reason/since`，前端横幅用） |
@@ -738,12 +768,15 @@ allowed_playbooks:[], forbidden:[]}`（四档是字符串小数/整数；`allowe
 | GET | `/admin/audit/trace/{trace_id}` | 一条业务链路的全貌，`audit:log:read`。返回 `{trace_id, audit[], events[], summary}`：两段各按 `id` 升序；`summary` = `{audit_count, event_count, actions[], first_at, last_at, duration_ms, truncated}`（审计上限 500、事件上限 200，超了 `truncated=true`）。`audit` 为空 → 404 `audit.trace_not_found`；`events` 为空是正常情况（200，`event_count=0`） |
 | GET | `/admin/audit/export` | 导出，`audit:log:export`。`format=csv`（默认）\|`jsonl` + 与检索相同的过滤参数（`page`/`page_size` 不生效）。同步流式返回文件：CSV 带 UTF-8 BOM、12 列（含 `client_ip`/`user_agent`，`detail` 为 JSON 字符串）、**表头与枚举列全中文**（`操作者类型`/`动作`/`对象类型`/`结果` 走 `shared/audit/actions.py` 的映射）、以 `=` `+` `-` `@` 开头的单元格前缀 `'` 防公式注入；JSONL 一行一个对象且**保持原始 code**（机器读，不翻译）。硬上限 50 000 行，超了 400 `audit.export_too_large`（`detail: {matched, limit}`） |
 | GET | `/admin/agents/{id}/audit` | 单个 agent 的审计流水（`subject_type='agent'`），返回 `{items,count,pagination}` |
-| GET | `/admin/agents/{id}/tools` | 可见工具清单（item 274 片5），`agent:agent:read`。返回 `{agent_id, role, trading_enabled, role_capabilities, capabilities, capabilities_source(agent\|role), capabilities_override, strategy_config_enabled, counts{registered,visible,locked,hidden}, visible[], locked[], hidden[]}`，工具项 `{name, description, capability}`。判定与 MCP `tools/list` 同一份 `visible_tool_names`；`locked` = 只差 `strategy.config`，`hidden` = 角色限制（非交易角色下单工具等） |
+| GET | `/admin/agents/{id}/tools` | 工具清单（item 274 片5，item 436 · S1 改全量），`agent:agent:read`。返回 `{agent_id, role, trading_enabled, role_capabilities, capabilities, capabilities_source(agent\|role), capabilities_override, strategy_config_enabled, counts{registered,visible,locked,hidden}, tools[], visible[], locked[], hidden[]}`，工具项 `{name, description, capability, visible}`。工具全放开后 `tools`/`visible` 都是全部已注册工具、每项 `visible=true`、`capability` 为空串，`locked`/`hidden` 恒空、`counts.hidden=counts.locked=0`、`strategy_config_enabled` 恒 `true`（字段保留兼容旧前端）。`capabilities` 仍回显，但只用于下单角色闸门，不再决定可见性 |
 | PATCH | `/admin/agents/{id}/capabilities` | 单 agent 能力覆盖，`agent:agent:write`。body 必须显式带 `capabilities_override: string[] \| null`（漏传 400 `agent.capabilities_required`）；数组=整份替换角色能力，`null`=删除覆盖跟随角色；未知能力 / 非数组 400 `agent.capabilities_invalid`。返回 `{agent_id, capabilities_override, changed}`，审计 `admin.agent.capabilities` |
 | GET | `/admin/agents/{id}/subscriptions` | 结构化唤醒订阅，`agent:agent:read`。返回 `{agent_id, role, playbook_id, on[], where, priority, budget, items[{pattern, source(role\|playbook\|manual), default}], default_subscriptions[], role_preset[], playbook_preset[], suggested_subscriptions[]}`。来源判定与 owner 端订阅同一份 `DescribeAgentPresets` |
 | GET | `/admin/agents/{id}/runs?page=1&page_size=20` | 运行账分页，返回状态/结果/来源/授权/Token 明细与 `event_type`；`event_type` 通过 `session_id=wake:{id}` 关联原事件，非 wake 会话为空 |
 | GET | `/admin/agents/{id}/cost?days=7` | 成本视图，`agent:agent:read`。返回 `{agent_id, agent_name, day, today{runs, measured_runs, measured_tokens, unmeasured_runs, unmeasured_tokens, total_tokens, measured, skipped_wakes}, limits{max_run_tokens, max_agent_tokens_per_day, max_room_tokens_per_day, unmeasured_run_tokens, agent_day_source}, remaining{agent_day, run}, days[{date, runs, measured_runs, total_tokens}]}`；`today` 分实测与估算两栏，`measured=false` 表示当天含估算值。`today` 和 `days[]` 追加实测分项 `token_input/token_output/token_cache_read/token_cache_write`，按运行开始日归集。口径见 [cost-budget](cost-budget.md) |
 | GET | `/admin/cost?page=&page_size=` | 全平台当日成本总览，`agent:agent:read`。按 `total_tokens` 倒序分页，`items[{agent_id, agent_name, status, runs, measured_runs, measured_tokens, unmeasured_runs, unmeasured_tokens, total_tokens, measured, skipped_wakes, limit, remaining}]` |
+| GET | `/admin/agents/{id}/autonomy?category=&page=&page_size=` | 自主活动时间线，`audit:log:read`。**两个已有信号源合并，不新造上报通道**：`audit_log` 里 `actor_type='agent'` + `actor_id=<agent>` 的写操作（记忆 / 笔记 / 产出 / 计划 / 交易台 / 议程 / 自选 / 节律 / 派活 / 出网 / 配置申请），与事件表里 `subject_type='agent'` + `subject_id=<agent>` 的节律事件（`schedule.trading_review` / `schedule.housekeeping`）。返回 `{agent_id, items[{id, source(audit\|event), at, category, action, action_label, summary, result, trace_id, detail}], category, counts{memory,plan,rule,review,web,task,config}, categories[{value,label,count}], switches[{key,label,scope,description,categories,enabled}], gaps[]}` + `pagination`。`counts` 是**全量**分类计数（不是本页），筛选器角标用它；`category` 传 `all`/空=不筛，未知值 422 `autonomy.invalid_category`；`gaps` 是这条线**覆盖不到**的自主活动（「没有」和「没记」要能分清） |
+| PUT | `/admin/agents/{id}/web-access` | 管理端开关逐 agent 出网，`agent:agent:write`。body `{allow_web: bool}`（`StrictBool`，不接受 `"true"`/`1`）。与 owner 端 `PUT /my/agents/{id}/web-access` 同一条配置（`agent.allow_web`，默认开），差别只在审计口径（`admin.agent.web_access`，能看出是管理员关的）。返回 `{agent_id, allow_web}` |
+| PATCH | `/admin/agents/{id}/autonomy/switch` | 禁用 / 恢复一类自主活动，`agent:agent:write`。body `{key: "web_access"\|"strategy_write", enabled: bool}`（漏传 `enabled` 422——默认值会静默关掉写能力）。`web_access` 落 `agent.allow_web`；`strategy_write` 落 `capabilities_override`（记忆 / 计划 / 规则 / 协作**共用一个能力位**，关一个等于关四类）。与角色能力语义等价时删覆盖行（返回 `capabilities_override=null`）。返回 `{agent_id, key, enabled, capabilities_override, changed}`，审计 `admin.agent.autonomy_switch` |
 
 `GET /admin/audit` 的 `data` 是**扁平分页**：`{total, items[], page, page_size, total_pages}`（不是 `pagination` 对象——这条端点是新契约，前端 `listAdminAudit` 直接消费）。`items[]` 每项 `{id, actor_type, actor_id, action, subject_type, subject_id, result, trace_id, client_ip, user_agent, detail, created_at}`：`detail` 是 jsonb 原样，`created_at` 是 ISO 字符串，`client_ip`/`user_agent` 对无 HTTP 请求的审计为 `null`；`total` 与数据页同一条 where，`page` 越界收敛到最后一页。
 

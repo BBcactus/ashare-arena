@@ -15,35 +15,90 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
 from app.shared.kernel.errors import DomainError, Forbidden, Unauthorized
 
 __all__ = [
+    "CAPABILITY_DIRECT_INBOUND",
+    "CAPABILITY_DIRECT_OUTBOUND",
+    "CAPABILITY_NOTIFY",
+    "CAPABILITY_ROOM_INBOUND",
+    "CAPABILITY_ROOM_OUTBOUND",
+    "CHANNEL_APP_SOURCES",
+    "CHANNEL_APP_SOURCE_DATABASE",
+    "CHANNEL_APP_SOURCE_ENV",
+    "CHANNEL_APP_SOURCE_NONE",
+    "CHANNEL_APP_STATES",
+    "CHANNEL_APP_STATE_CONFIGURED",
+    "CHANNEL_APP_STATE_ENABLED",
+    "CHANNEL_APP_STATE_UNCONFIGURED",
     "CHANNEL_BINDING_DIRECTIONS",
+    "CHANNEL_PROVIDERS",
     "FEISHU_CHANNEL",
     "FEISHU_ORIGIN_PREFIX",
+    "FEISHU_PROVIDER_SPEC",
     "INBOUND_ACTION_DIRECTIVE",
     "INBOUND_ACTION_IGNORE",
     "INBOUND_ACTION_ROOM",
+    "PROVIDER_SPECS",
     "TEXT_MESSAGE_TYPE",
+    "WECOM_CHANNEL",
+    "WECOM_PROVIDER_SPEC",
+    "ChannelAppManagedByEnv",
     "ChannelBinding",
+    "ChannelBindingConflict",
     "ChannelIdentity",
     "ChannelNotConfigured",
     "ChannelSignatureRejected",
+    "CredentialField",
     "InboundAction",
     "InboundMention",
     "InboundMessage",
     "InboundPlan",
     "InboundRejected",
+    "ProviderSpec",
     "feishu_origin",
+    "provider_spec",
 ]
 
 #: 渠道标识（`chat_message.meta.channel` / 事件 payload 的 `channel` 同口径）
 FEISHU_CHANNEL = "feishu"
 #: 事件 origin 前缀（`shared/events/domain/models.py` 的 FULL 前缀之一）
 FEISHU_ORIGIN_PREFIX = f"{FEISHU_CHANNEL}:"
+#: 企微（S6 接入消息链路；S1 只出现在配置面）
+WECOM_CHANNEL = "wecom"
+#: 配置面列出的 provider（顺序即页面卡片顺序）
+CHANNEL_PROVIDERS = (FEISHU_CHANNEL, WECOM_CHANNEL)
+
+#: 凭据来源：环境变量优先，加密入库兜底，未配置
+CHANNEL_APP_SOURCE_ENV = "env"
+CHANNEL_APP_SOURCE_DATABASE = "database"
+CHANNEL_APP_SOURCE_NONE = "none"
+CHANNEL_APP_SOURCES = (
+    CHANNEL_APP_SOURCE_ENV,
+    CHANNEL_APP_SOURCE_DATABASE,
+    CHANNEL_APP_SOURCE_NONE,
+)
+
+#: 应用三态（设计 §2）：凭据不全 = unconfigured；齐全未启用 = configured；启用 = enabled
+CHANNEL_APP_STATE_UNCONFIGURED = "unconfigured"
+CHANNEL_APP_STATE_CONFIGURED = "configured"
+CHANNEL_APP_STATE_ENABLED = "enabled"
+CHANNEL_APP_STATES = (
+    CHANNEL_APP_STATE_UNCONFIGURED,
+    CHANNEL_APP_STATE_CONFIGURED,
+    CHANNEL_APP_STATE_ENABLED,
+)
+
+#: 能力位：前端据此禁用不支持的绑定组合（设计 §8.3）
+CAPABILITY_DIRECT_INBOUND = "direct_inbound"
+CAPABILITY_DIRECT_OUTBOUND = "direct_outbound"
+CAPABILITY_ROOM_INBOUND = "room_inbound"
+CAPABILITY_ROOM_OUTBOUND = "room_outbound"
+CAPABILITY_NOTIFY = "notify"
 
 #: 绑定方向：入站 / 出站 / 双向（设计 §4.6）
 CHANNEL_BINDING_DIRECTIONS = ("inbound", "outbound", "both")
@@ -111,6 +166,12 @@ class ChannelBinding:
     #: 是否把通知类事件也推到该通道（S4 使用；本片只读不写）
     notify: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
+    #: 外部会话展示名（管理端只读列表用；入站判定不看它）
+    external_name: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    #: 绑定主人的登录名（管理端列表的 join 投影；入站判定用 owner_user_id）
+    owner_username: str | None = None
 
     @property
     def accepts_inbound(self) -> bool:
@@ -134,6 +195,12 @@ class ChannelIdentity:
     user_id: UUID
     trusted: bool
     display_name: str | None = None
+    #: 行 id 与渠道：入站判定用不到，管理端只读列表要展示与定位
+    id: int | None = None
+    channel: str = ""
+    created_at: datetime | None = None
+    #: 平台用户登录名（管理端列表的 join 投影）
+    username: str | None = None
 
 
 #: 入站消息的去向：投单聊 / 投群聊 / 不处理
@@ -166,6 +233,92 @@ class InboundPlan:
     reason: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class CredentialField:
+    """一个应用凭据字段：前端表单由它驱动，后端按 `name` 读 env / 解密列。
+
+    `name` 是契约名（飞书 `app_id` / 企微 `corp_id`），不是 env 变量名——
+    env 映射在应用层（`application/channel_apps.py`），领域层不认识 Settings。
+    """
+
+    name: str
+    label: str
+    secret: bool = False
+    required: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderSpec:
+    """一个 IM provider 的静态声明：凭据字段、回调路径、能力位（设计 §8.3）。
+
+    差异（验签算法、消息格式、token 获取、群能力）由 adapter 实现；配置面
+    只认 `spec`，企微因此是第二个 adapter，不是第二套页面。
+    """
+
+    provider: str
+    label: str
+    callback_path: str
+    credential_fields: tuple[CredentialField, ...]
+    #: 能力位：direct_inbound / direct_outbound / room_inbound / room_outbound / notify
+    supports: frozenset[str]
+
+
+FEISHU_PROVIDER_SPEC = ProviderSpec(
+    provider=FEISHU_CHANNEL,
+    label="飞书",
+    callback_path=f"/api/v1/channels/{FEISHU_CHANNEL}/events",
+    credential_fields=(
+        CredentialField("app_id", "App ID"),
+        CredentialField("app_secret", "App Secret", secret=True),
+        CredentialField("verification_token", "Verification Token", secret=True),
+        # encrypt_key 缺省时飞书回调不加密（验签仍走 verification_token），不是必填
+        CredentialField("encrypt_key", "Encrypt Key", secret=True, required=False),
+    ),
+    supports=frozenset(
+        {
+            CAPABILITY_DIRECT_INBOUND,
+            CAPABILITY_DIRECT_OUTBOUND,
+            CAPABILITY_ROOM_INBOUND,
+            CAPABILITY_ROOM_OUTBOUND,
+            CAPABILITY_NOTIFY,
+        }
+    ),
+)
+
+WECOM_PROVIDER_SPEC = ProviderSpec(
+    provider=WECOM_CHANNEL,
+    label="企业微信",
+    callback_path=f"/api/v1/channels/{WECOM_CHANNEL}/events",
+    credential_fields=(
+        CredentialField("corp_id", "Corp ID"),
+        CredentialField("agent_id", "Agent ID"),
+        CredentialField("secret", "Secret", secret=True),
+        CredentialField("token", "Token", secret=True),
+        CredentialField("encoding_aes_key", "EncodingAESKey", secret=True),
+    ),
+    # 自建应用回调不覆盖群消息：没有 room_inbound（设计 §8.2）
+    supports=frozenset(
+        {
+            CAPABILITY_DIRECT_INBOUND,
+            CAPABILITY_DIRECT_OUTBOUND,
+            CAPABILITY_ROOM_OUTBOUND,
+            CAPABILITY_NOTIFY,
+        }
+    ),
+)
+
+PROVIDER_SPECS = (FEISHU_PROVIDER_SPEC, WECOM_PROVIDER_SPEC)
+_PROVIDER_SPECS_BY_NAME = {spec.provider: spec for spec in PROVIDER_SPECS}
+
+
+def provider_spec(provider: str) -> ProviderSpec:
+    """按 provider 取 spec；未知 provider 由 api 层转 422（不猜一个默认 spec）。"""
+    spec = _PROVIDER_SPECS_BY_NAME.get(provider)
+    if spec is None:
+        raise ValueError(f"未知渠道 provider: {provider!r}")
+    return spec
+
+
 class ChannelNotConfigured(DomainError):
     """飞书回调未配置凭证：宁可 503，也不接受无法验签的请求。"""
 
@@ -185,3 +338,20 @@ class InboundRejected(Forbidden):
 
     code = "channel.inbound_rejected"
     http_status = 403
+
+
+class ChannelAppManagedByEnv(DomainError):
+    """凭据由 .env 接管时禁止写库（设计 §5.2 方案 C）。
+
+    S1 只定义，S2 的 `PUT /apps/{provider}` 用它回 409：不能让界面改了却没生效。
+    """
+
+    code = "channel.app_managed_by_env"
+    http_status = 409
+
+
+class ChannelBindingConflict(DomainError):
+    """同一外部会话在同方向已有启用中的绑定（部分唯一索引兜底，S3 用它回 409）。"""
+
+    code = "channel.binding_conflict"
+    http_status = 409

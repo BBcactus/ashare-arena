@@ -989,6 +989,10 @@ export interface NewsItem {
   title: string;
   content?: string | null;
   topics?: NewsTopics | null;
+  /** 原文链接；源站给不出稳定地址时为 null（后端不拼假链接）。 */
+  url?: string | null;
+  /** 平台分级 0=P0 / 1=P1 / 2=P2，与 `topics.level` 的源站重要度不是一回事。 */
+  severity?: number | null;
   published_at: string;
 }
 

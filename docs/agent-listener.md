@@ -2,7 +2,7 @@
 title: Agent Listener 本地监听
 aliases: [Agent Listener, 监听进程]
 status: stable
-updated: 2026-12-03
+updated: 2026-12-05
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent/listener]
 ---
@@ -183,20 +183,25 @@ owner 2026-11-26 拍板「直接全放行」，因此默认行为：
 - **拒绝时的文案**：`LOCAL_TOOLS_DISABLED_HINT`（“本地工具已被服务端关闭（配置中心 agent.local_tools_allowed=false）…”）作为 progress 事件推到对话页；同时 listener 日志打一条 debug（工具名/kind/rawInput 类型），不再出现 `工具 read 调用失败：input must be a string`。
 - **风险**：放行等于把 listener 进程的 OS 权限交给 agent——它能读写该用户能读写的一切（含 `~/.ssh`、其它 agent 目录）。这是 owner 明确接受的取舍；要收紧就关总闸，不要回到改代码。
 
-### 6.2 出网总闸：`agent.allow_web`，默认关（S3）
+### 6.2 联网开关：`agent.allow_web`，每 agent 一行、默认开（片 D）
 
-本地能力放行**不包括出网**：web 是唯一能把 workspace 内容送出去的通道，所以单独一把闸、默认关。
+本地能力放行**不包括出网**：web 是唯一能把 workspace 内容送出去的通道，所以单独一把闸。
+**片 D（2026-12-05）把闸从全局下放到每个 agent**：`config` 表一行 `(key='agent.allow_web', scope=<agent id>)`，
+owner 在 `/me/agents/<id>` 设置抽屉里逐 agent 开关；新 agent 默认 `true`。
 
-| key | 默认 | 作用 |
+| key / scope | 默认 | 作用 |
 |---|---|---|
-| `agent.allow_web` | `false` | `true` = WebSearch / WebFetch / codex web_search 可用；`false` = 三者全拒（ACP 回 `reject_once`，CLI 把 `WebSearch`/`WebFetch` 拼进 `--disallowedTools`，codex 传 `-c tools.web_search="disabled"`）。**不影响**本地工具与 MCP 工具 |
+| `agent.allow_web` / `<agent id>` | `true`（缺行即开） | `true` = WebSearch / WebFetch / codex web_search 可用；`false` = 三者全拒（ACP 回 `reject_once`，CLI 把 `WebSearch`/`WebFetch` 拼进 `--disallowedTools`，codex 传 `-c tools.web_search="disabled"`）。**不影响**本地工具与 MCP 工具 |
 
+- **为什么下放**：出网能带出哪类内容（公开检索 vs 内网资源）是每个 agent 的用法差异，owner 比平台更清楚；平台保住的是**目标级 SSRF 检查与出网审计**这两条不随开关放宽的底线。
 - **两条闸正交**：`allow_web=false` 只断出网，read/edit/execute/search 照常放行；`local_tools_allowed=false` 是更强的「本机工具全禁」，web 也一并关。
-- **读取链路**：`/agent/me` 回 `allow_web`（缺行=关闭）→ `WakeContext.allow_web` → `TurnRequest.allow_web` → `run_acp_streaming(allow_web=…)` / `disallowed_claude_tools()` / `codex_command()`。老服务端不回该字段时按**关闭**处理（与本地工具闸的「缺省放行」相反）。
+- **读取链路**：`/agent/me` 回**这个 agent 的** `allow_web`（scope = agent id，缺行=开）→ `WakeContext.allow_web` → `TurnRequest.allow_web` → `run_acp_streaming(allow_web=…)` / `disallowed_claude_tools()` / `codex_command()`。老服务端不回该字段时按**关闭**处理（宁可不出网）。
+- **写入入口**：`PUT /api/v1/my/agents/{agent_id}/web-access`，body `{"allow_web": bool}`；归属校验走 `_owned_agent`（非本人 404），写 `config` 行 + 审计 `my.agent.web_access`（带 before/after）。管理端配置中心也能按 scope 改同一行（`PUT /api/v1/admin/config/agent.allow_web` + `scope`）。
+- **存量**：迁移 `20261273_agent_web_scope` 把原全局行的值一次性拷给每个已存在的 agent，然后删掉全局行——迁移后每个 agent 各自独立，改一个不影响别人。
 - **改了配置何时生效**：下一次唤醒/对话轮（不缓存；`backend/app/agent/infrastructure/web_gate.py` 每次读配置表）。
-- **SSRF**：WebFetch 的目标 URL 在 gate 里过 `backend/app/shared/net/ssrf.py`——拒 `localhost` / 单标签主机 / 内网后缀 / 私有网段 / link-local / 云元数据地址，并做 DNS 复核（解析到内网同样拒，解析失败按拒）。`198.18.0.0/15`（Clash/TUN fake-IP）**不**当内网。
-- **审计**：每次出网 `tool_call` 在 `POST /agent/turns/{batch_id}/events` 落一条 `agent.web.fetch` / `agent.web.search`，带 `tool`、脱敏后的 `target`、`call_id`、`status`、`trace_id`；`detail.note` 写明「出网是安全事件，不是业务读」（纯读也记审计的唯一例外）。
-- **拒绝时的文案**：`WEB_DISABLED_HINT`（“出网能力已被服务端关闭（配置中心 agent.allow_web=false）…”）/ `MISSING_WEB_URL_REASON` / `WebFetch 目标被拒绝：…`，都作为 progress 事件推到对话页。
+- **SSRF（不随开关放宽）**：WebFetch 的目标 URL 在 gate 里过 `backend/app/shared/net/ssrf.py`——拒 `localhost` / 单标签主机 / 内网后缀 / 私有网段 / link-local / 云元数据地址，并做 DNS 复核（解析到内网同样拒，解析失败按拒）。`198.18.0.0/15`（Clash/TUN fake-IP）**不**当内网。
+- **审计（不随开关放宽）**：每次出网 `tool_call` 在 `POST /agent/turns/{batch_id}/events` 落一条 `agent.web.fetch` / `agent.web.search`，带 `tool`、脱敏后的 `target`、`call_id`、`status`、`trace_id`；`detail.note` 写明「出网是安全事件，不是业务读」（纯读也记审计的唯一例外）。
+- **拒绝时的文案**：`WEB_DISABLED_HINT`（“这个 agent 的联网已被 owner 关闭（agent.allow_web=false）…”）/ `MISSING_WEB_URL_REASON` / `WebFetch 目标被拒绝：…`，都作为 progress 事件推到对话页。
 - **风险**：CLI 回退路径只靠 `--disallowedTools` 让工具消失（没有运行时拦截）；WebFetch 的重定向是否被复查**未验证**，按「不复查」设计。
 
 

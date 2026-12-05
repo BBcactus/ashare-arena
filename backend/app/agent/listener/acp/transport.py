@@ -355,8 +355,10 @@ async def web_call_block_reason(
 ) -> str:
     """web 调用该不该拒；返回空串表示放行。
 
-    三层：总闸（`agent.allow_web`）→ 目标级 SSRF 检查（只对 WebFetch）→ 放行。
-    与本地工具策略正交：本地工具关掉时 web 也关，但 web 关掉不影响本机读写。
+    三层：这个 agent 的出网开关（`agent.allow_web`，缺行=开）→ 目标级 SSRF 检查
+    （只对 WebFetch）→ 放行。开关是 owner 逐 agent 的下放，但**打开它不放宽下面
+    两层**：内网 / 云元数据地址一律拒。与本地工具策略正交：本地工具关掉时 web 也关，
+    但 web 关掉不影响本机读写。
     """
     if not is_web_call(call):
         return ""
@@ -397,8 +399,9 @@ def tool_allowed(
 ) -> bool:
     """这一个工具调用是否允许：MCP 工具始终放行，内置工具按本轮策略判定。
 
-    web 是独立于本地工具的总闸（`agent.allow_web`，默认关）：关闭时 WebSearch /
-    WebFetch 直接拒；打开时再走本地工具策略（本地工具关掉时 web 也一并关）。
+    web 是这个 agent 自己的开关（`agent.allow_web`，片 D 下放，缺行=开）：关闭时
+    WebSearch / WebFetch 直接拒；打开时仍走目标级 SSRF 检查（见 `web_call_block_reason`），
+    再叠加本地工具策略（本地工具关掉时 web 也一并关）。
     """
     name = tool_name_of(call)
     if name.lower().startswith("mcp__"):

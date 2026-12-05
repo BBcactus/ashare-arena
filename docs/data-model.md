@@ -921,6 +921,56 @@ failed`、`skipped`/`discarded → skipped`、`coalesced → consumed`）。唤�
 只改账本的 `wake_id` 指向根唤醒，不删行——账本是事实。镜像写入包 `SAVEPOINT`，失败只告警，
 不回滚也不阻塞唤醒（唤醒是主链路，账本是观测面）。
 
+### channel_app（平台级 IM 应用凭据与开关）
+
+一个 provider 一行：入站验签（verification token / encrypt key / encoding aes key）与出站换
+token（app_id / secret）都读它。凭据「**env 优先 + 加密入库**」：`*_enc` 列是 Fernet 加密后的
+密文（`v1:` 前缀），env 存在时以 env 为准、写接口 409 `channel.app_managed_by_env`；密钥只写
+不回读，读接口只回掩码与 `*_hint` 末 4 位。`enabled=false` 时入站 404、出站 skipped。
+
+```
+provider               varchar(32) PK   -- feishu / wecom
+app_id                 varchar(128) NOT NULL DEFAULT ''
+agent_id               varchar(64)  DEFAULT ''  -- 飞书自建应用 AgentId（可选）
+secret_enc             text         DEFAULT ''  -- app_secret 密文
+verification_token_enc text         DEFAULT ''  -- 飞书事件订阅 verification token 密文
+encrypt_key_enc        text         DEFAULT ''  -- 飞书事件加密 key 密文
+encoding_aes_key_enc   text         DEFAULT ''  -- 企微回调 AES key 密文
+token_enc              text         DEFAULT ''  -- 企微回调 token 密文
+enabled                boolean      NOT NULL DEFAULT true
+callback_override      varchar(255) DEFAULT ''  -- 覆盖推导的回调 URL（反代 / 多环境）
+metadata               jsonb        DEFAULT '{}'
+created_at             timestamptz
+updated_at             timestamptz
+updated_by             varchar(64)  -- 最后修改人 principal（审计可追）
+```
+
+状态三态：`unconfigured`（无凭据）/ `configured`（有凭据未启用）/ `enabled`（已启用）。
+回调 URL 由 `public_base()` + provider 固定路径推导，`callback_override` 非空时优先。
+设计见 `docs/design/channel-config-surface.md` §3.1。
+
+### channel_link_code（配对码）
+
+owner 生成、10 分钟有效的短期口令：在外部 IM 里发给 bot，完成「外部会话 ↔ 平台目标」绑定。
+`code` 为 12 位去易混字符（`0O1I`）的大写串；**是 bearer secret**，只在创建时回显一次，
+不落日志、不进列表。`consumed_at` 非空即已用，`binding_id` 回指绑定结果。
+
+```
+code          varchar(12) PK    -- 去 0O1I 的 12 位大写串
+provider      varchar(32)
+user_id       uuid           NOT NULL  -- 生成者（owner）
+target_kind   varchar(16)    -- agent / room
+target_id     varchar(64)
+external_type varchar(16)    -- chat / user
+binding_id    bigint         NULL      -- 绑定完成后回指 channel_binding.id
+expires_at    timestamptz    NOT NULL  -- 默认创建时刻 + 10 分钟
+consumed_at   timestamptz    NULL      -- 非空即已用
+created_at    timestamptz
+```
+
+索引：`ix_channel_link_code_expiry(provider, expires_at)`、`ix_channel_link_code_user(user_id, created_at DESC)`。
+设计见 `docs/design/channel-config-surface.md` §3.2。
+
 ### channel_binding（外部 IM 会话 ↔ 平台目标的绑定）
 
 飞书会话（`chat_id` / `open_id`）指向哪个 agent / 房间。入站靠它路由
@@ -941,14 +991,19 @@ reply_mode      text        -- mirror/mention_only/off，默认 mirror
 notify          boolean     -- 是否走通知通道，默认 false
 enabled         boolean     -- 默认 true
 metadata        jsonb       -- allow_all_mention 等开关，默认 {}
+created_by      varchar(64) NOT NULL DEFAULT ''  -- 绑定发起人 principal（审计可追）
+source          varchar(16) NOT NULL DEFAULT 'manual'  -- manual / code / inbound
 created_at      timestamptz
 updated_at      timestamptz
 ```
 
 约束：`UNIQUE (channel, external_type, external_id, target_kind, target_id)`（同一会话同一目标只一条）；
 部分唯一索引 `ux_channel_binding_active_outbound (target_kind, target_id) WHERE enabled AND direction IN ('outbound','both')`
-——同一 target 同一时刻只允许一条启用的出站绑定（「单选激活」，并发切换靠库挡住）。
-索引：`ix_channel_binding_owner(owner_user_id)`、`ix_channel_binding_external(channel, external_type, external_id)`。
+——同一 target 同一时刻只允许一条启用的出站绑定（「单选激活」，并发切换靠库挡住）；
+部分唯一索引 `ux_channel_binding_active_inbound (channel, external_type, external_id) WHERE enabled AND direction IN ('inbound','both')`
+——同一外部会话同一时刻只允许一条启用的入站绑定（`direction` 默认 `both`，所以默认也受它约束）。
+索引：`ix_channel_binding_owner(owner_user_id)`、`ix_channel_binding_external(channel, external_type, external_id)`、
+`ix_channel_binding_channel_target(channel, target_kind, target_id)`。
 
 ### channel_identity（外部 IM 用户 → 平台用户）
 
@@ -962,6 +1017,7 @@ external_user_id  text      -- 飞书 open_id
 user_id           uuid      -- user_account.id
 display_name      text      -- 可空
 trusted           boolean   -- 默认 false
+source            varchar(16) NOT NULL DEFAULT 'manual'  -- manual / code / inbound
 created_at        timestamptz
 updated_at        timestamptz
 ```
@@ -1764,6 +1820,25 @@ INDEX  (status, day)
 ```
 
 > 当日有效：`status='active' and day = 今天` 才算熔断中；跨日自动失效，不写库。
+
+### trade_rule（agent 自设交易规则，片 B）
+```
+id          bigint PK
+agent_id    uuid        -- 规则归属；不加跨域 FK（同 risk_breaker.agent_id 口径）
+rule_type   text        -- max_position_pct / no_buy_after_limit_up / forbid_board_buy / stop_loss / max_orders_per_day
+params      jsonb       -- 结构化参数，按 rule_type 严格校验（未知键直接拒）
+enabled     boolean     -- true=生效；预留给 owner 管理端停用（本轮仅字段与用例）
+source      text        -- agent（复盘沉淀）/ owner（管理端下发）
+note        text        -- agent 给自己写的备注（为什么加这条）
+created_at  timestamptz
+updated_at  timestamptz
+UNIQUE (agent_id, rule_type)   -- 同 agent 同类型一条，改参数先删再加
+INDEX  (agent_id, enabled)     -- 下单前只读启用中的规则
+```
+
+> 只做结构化规则（不做自然语言规则：LLM 判命中不可复现）；只拦 BUY，卖出永远放行。
+> 检查在 `place_order` 建委托之前（拒单不入队），不改撮合/账务；规则归 agent 自己，
+> 跨 agent 不可见。命中拒单码 `rule.max_position_pct` 等，见 `docs/risk-control.md`。
 
 ### oms_order（订单 = 委托队列）
 ```

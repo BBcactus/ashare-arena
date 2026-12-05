@@ -34,7 +34,6 @@ from app.agent.api.mcp_arguments import (
     check_arguments,
     invalid_argument_result,
 )
-from app.agent.domain.tool_capabilities import visible_tool_names
 from app.core.config import settings
 from app.shared.kernel.uuid_values import optional_uuid
 
@@ -104,43 +103,12 @@ class CheckedMCPServer(MCPServer):
 
 
 class ArenaMCPServer(CheckedMCPServer):
-    async def list_tools(self) -> list[Any]:
-        """按角色能力过滤工具清单（item 111 / S2）。
+    """全部已注册工具对所有 agent 可见（工具全放开 · S1）。
 
-        非交易角色的 `tools/list` 里不出现 `order_*`：看不见就不会去规划一个调不通的
-        动作。判定口径只有一份（`app/agent/domain/tool_capabilities.py`），REST 侧的执行
-        闸门在 trading 用例最外层——这一层只是「少给选项」，不是安全边界。
-
-        失败时**不过滤**（返回全量）：后端短暂不可达 / 老版本没有这几个字段时，把工具
-        全藏掉会让 agent 连 agent_whoami 都调不了；真下单仍会被用例层拒。
-        """
-        tools = await super().list_tools()
-        gate = await self._role_gate()
-        if gate is None:
-            return tools
-        capabilities, trading_enabled = gate
-        keep = set(
-            visible_tool_names(
-                [tool.name for tool in tools], capabilities, trading_enabled
-            )
-        )
-        return [tool for tool in tools if tool.name in keep]
-
-    async def _role_gate(self) -> tuple[list[str], bool] | None:
-        """读 `/api/v1/agent/me` 的闸门字段；拿不到返回 `None`（按「不过滤」处理）。"""
-        try:
-            payload = await _request("GET", "/api/v1/agent/me")
-        except Exception:  # noqa: BLE001 - 探测失败不该让 tools/list 整个失败
-            return None
-        fact = payload.get("fact")
-        if not isinstance(fact, dict):
-            return None
-        capabilities = fact.get("capabilities")
-        trading_enabled = fact.get("trading_enabled")
-        if not isinstance(capabilities, list) or not isinstance(trading_enabled, bool):
-            return None  # 老后端：没有闸门字段 → 保持全量
-        return [str(item) for item in capabilities], trading_enabled
-
+    这里不再按角色能力过滤 `tools/list`：「看得见」和「放得开」是两件事，边界只在
+    trading 用例的两道代码闸门——非交易角色开仓拒 `role.trading_disabled`、账户归属
+    （`can_access_account`）。能力字段仍用于闸门判定，只是不再决定清单长度。
+    """
 
 
 server = ArenaMCPServer(
@@ -157,7 +125,8 @@ server = ArenaMCPServer(
         "盘前定调：emotion_get（情绪）+ pool_get(kind=zt)（涨停池）→ candidate_get（候选池列表）→ "
         "candidate_get(code)（为什么得分）；游资真进没进看 dragon_tiger_get(view=seats)，"
         "板块高低位看 sector_water_get。\n"
-        "自省先读再写：watchlist_get / plan_list / note_list / agenda_list，别重复创建。\n"
+        "自省先读再写：watchlist_get / plan_list / note_list / agenda_list，别重复创建；"
+        "做判断前 memory_search 查自己以前记过的结论（风控口径、踩过的坑）。\n"
         "下单纪律：account_query → position_query → order_place → 成交看 order_query(kind=trades)；"
         "撤单后 order_query(kind=orders) 看终态。一轮里不要重复调同一个读工具，同一 as_of 结果不变。\n"
         "被平台事件唤醒时权限是 held：owner 已开启「自动执行」时，连续竞价（09:30–11:30 / 13:00–14:57）"
@@ -165,10 +134,11 @@ server = ArenaMCPServer(
         "没开则下单拒 risk.autoexec_disabled（不要重试，让 owner 去 agent 详情打开）；"
         "集合竞价（09:15–09:25 / 14:57–15:00）与非交易时段不能下单；"
         "撤单任何时候都可以。owner 直接指令（full）不受总开关与每日自主笔数限制。\n"
-        "比赛/角色/打法/派活（contest_* / role_* / playbook_* / task_assign）是 owner 配置面，"
-        "默认不在你的工具清单里（目标账户的硬边界见 account_query(account_id).fact.rules）；"
-        "开通后：contest_list 看赛 → contest_me 看报名 → contest_join，role_list/playbook_get 读，"
-        "create/update 只动自己建的。需要就先请 owner 在这个角色的 capabilities 里加 strategy.config。\n"
+        "比赛/角色/打法/派活（contest_* / role_* / playbook_* / task_assign）对你全部可见、"
+        "直接可用（目标账户的硬边界见 account_query(account_id).fact.rules）："
+        "contest_list 看赛 → contest_me 看报名 → contest_join，role_list/playbook_get 读，"
+        "create/update 只动自己建的。看到不等于放得开：下单仍受角色闸门（非交易角色拒 "
+        "role.trading_disabled）与账户归属两道代码检查。\n"
         "拿不到数据看 gap（含错误码与下一步），不要当成 0，也不要原样重试。\n"
         "工具详细用法见 skill 的 `references/tools-index.md`（或对应 `tools-*.md`），"
         "不要凭印象猜参数。\n"
@@ -181,12 +151,7 @@ server = ArenaMCPServer(
 
 
 def registered_tools() -> list[Any]:
-    """注册工具全集（不按身份过滤）。
-
-    后台「工具」页要展示「这个 agent 能看见哪些 / owner 配置面还差哪些」，需要先拿到
-    全集再按能力切分；`tools/list` 本身是按调用者身份过滤过的，不能拿来当全集。
-    测试也用它直读（避免再摸 `server._tool_manager` 的私有属性）。
-    """
+    """注册工具全集（`tools/list` 与后台/用户工具清单用的是同一份）。"""
     return server._tool_manager.list_tools()
 
 
@@ -365,13 +330,21 @@ async def _my_agent_id() -> UUID:
     return agent_id
 
 
-def _account_params(account_id: UUID | None) -> dict[str, UUID] | None:
+def _account_params(account_id: UUID | None, scope: str = "self") -> dict[str, Any] | None:
     """多账户维度（item 159）：不传就**不塞这个参数**，让后端走个人默认账户。
 
     FastAPI 会把 `?account_id=None` 当字符串校验失败（422），所以 None 必须省掉，
     不能写成 `{"account_id": None}`。
+
+    读路径范围 `scope`（S6）同理：`self`（默认）不塞，保持现行为；`owner` 才塞，
+    让后端放行同 owner 下其他 agent 的账户（只读）。写路径永远不认它。
     """
-    return None if account_id is None else {"account_id": account_id}
+    params: dict[str, Any] = {}
+    if account_id is not None:
+        params["account_id"] = account_id
+    if scope and scope != "self":
+        params["scope"] = scope
+    return params or None
 
 
 #: 账户类工具共用的 account_id 参数说明（口径统一，别每个工具各写一套）。
@@ -380,6 +353,18 @@ AccountId = Annotated[
     Field(
         description="账户 id；不传只兜底到**个人默认账户**（比赛账户永远不会被自动兜底，"
         "操作比赛户必须显式传）。先用不带 id 的 account_query 看有哪些户"
+    ),
+]
+
+#: 读路径范围（S6）：`self`（默认，只本 agent 绑定的账户）/ `owner`（读取同 owner 下
+#: 其他 agent 的数据，只读，写操作不受影响；跨 agent 读会落 `account.cross_agent_read` 审计）。
+ReadScopeParam = Annotated[
+    Literal["self", "owner"],
+    Field(
+        description=(
+            "读取范围：self（默认，只本 agent 绑定的账户）/ "
+            "owner（读取同 owner 下其他 agent 的数据，只读，写操作不受影响）"
+        )
     ),
 ]
 
@@ -445,14 +430,20 @@ async def agent_whoami() -> dict[str, Any]:
     "只有个人账户能是默认，全是比赛户时所有项都是 false，每个操作都要显式给 account_id。"
     "失败：account.not_bound 表示还没绑户（或该 account_id 没绑过），找 owner 授权，不要重试下单；"
     "account.not_found 是 id 不对，去掉 account_id 看全部可选值。"
+    "参数：scope 可选，默认 self（只本 agent 绑定的账户）；owner=读取同 owner 下其他 agent 的数据，只读。"
 )
 async def account_query(
     account_id: AccountId = None,
+    scope: ReadScopeParam = "self",
 ) -> dict[str, Any]:
     try:
         if account_id is None:
-            return await _request("GET", "/api/v1/portfolio/accounts")
-        return await _request("GET", "/api/v1/portfolio/account", params=_account_params(account_id))
+            return await _request(
+                "GET", "/api/v1/portfolio/accounts", params=_account_params(None, scope)
+            )
+        return await _request(
+            "GET", "/api/v1/portfolio/account", params=_account_params(account_id, scope)
+        )
     except ArenaError as exc:
         return _gap(exc)
 
@@ -496,12 +487,16 @@ async def account_playbook_bind(
     "reserved_qty/last_block_reason）；另回显 account_id/account_name/source。T+1 买入当天 "
     "qty_available=0。"
     "失败：quote.missing 表示该行估值用最近价，不影响可卖数量。"
+    "参数：scope 可选，默认 self（只本 agent 绑定的账户）；owner=读取同 owner 下其他 agent 的数据，只读。"
 )
 async def position_query(
     account_id: AccountId = None,
+    scope: ReadScopeParam = "self",
 ) -> dict[str, Any]:
     try:
-        return await _request("GET", "/api/v1/portfolio/position", params=_account_params(account_id))
+        return await _request(
+            "GET", "/api/v1/portfolio/position", params=_account_params(account_id, scope)
+        )
     except ArenaError as exc:
         return _gap(exc)
 
@@ -613,6 +608,7 @@ async def order_cancel(
     "解锁后自动再评估）；传 trigger_id 查单条。触发结果也会以 trading.order_triggered 事件"
     "主动推送（child_status=submitted/rejected），默认订阅的 agent 不必轮询；"
     "没订到或要补看历史时再查本工具。"
+    "参数：scope 可选，默认 self（只本 agent 绑定的账户）；owner=读取同 owner 下其他 agent 的数据，只读。"
 )
 async def order_query(
     kind: Annotated[
@@ -622,27 +618,19 @@ async def order_query(
     order_id: Annotated[int | None, Field(description="委托 id（整数）；省略则查当日全部", ge=1)] = None,
     trigger_id: Annotated[int | None, Field(description="保护单 id（kind=triggers 时查单条）", ge=1)] = None,
     account_id: AccountId = None,
+    scope: ReadScopeParam = "self",
 ) -> dict[str, Any]:
+    params = _account_params(account_id, scope)
     try:
         if kind == "triggers":
             if trigger_id is not None:
-                return await _request(
-                    "GET", f"/api/v1/trigger/{trigger_id}", params=_account_params(account_id)
-                )
-            return await _request(
-                "GET", "/api/v1/portfolio/trigger", params=_account_params(account_id)
-            )
+                return await _request("GET", f"/api/v1/trigger/{trigger_id}", params=params)
+            return await _request("GET", "/api/v1/portfolio/trigger", params=params)
         if kind == "trades":
-            return await _request(
-                "GET", "/api/v1/portfolio/trade", params=_account_params(account_id)
-            )
+            return await _request("GET", "/api/v1/portfolio/trade", params=params)
         if order_id is not None:
-            return await _request(
-                "GET", f"/api/v1/order/{order_id}", params=_account_params(account_id)
-            )
-        return await _request(
-            "GET", "/api/v1/portfolio/order", params=_account_params(account_id)
-        )
+            return await _request("GET", f"/api/v1/order/{order_id}", params=params)
+        return await _request("GET", "/api/v1/portfolio/order", params=params)
     except ArenaError as exc:
         return _gap(exc)
 
@@ -650,15 +638,20 @@ async def order_query(
 @server.tool(
     description="资金流水：每笔现金变动（买入/卖出/费用/进出），按时间倒序。"
     "何时用：复盘「钱怎么没的」、核对账户现金变动；成交明细看 order_query(kind=trades)，本工具看的是钱。"
-    "参数：limit 默认 100、上限 500。"
+    "参数：limit 默认 100、上限 500；account_id 可选（多账户时显式指定，不传走个人默认账户）。"
     "返回：fact.entries[]（trade_date/type/delta_cash/delta_qty/balance_after/ref_id/note）。"
     "失败：空 entries 表示该账户还没有流水，不是接口错误。"
+    "scope 可选，默认 self（只本 agent 绑定的账户）；owner=读取同 owner 下其他 agent 的数据，只读。"
 )
 async def ledger_get(
     limit: Annotated[int, Field(description="最多几条，默认 100，上限 500", ge=1, le=500)] = 100,
+    account_id: AccountId = None,
+    scope: ReadScopeParam = "self",
 ) -> dict[str, Any]:
     try:
-        return await _request("GET", "/api/v1/portfolio/ledger", params={"limit": limit})
+        params = _account_params(account_id, scope) or {}
+        params["limit"] = limit
+        return await _request("GET", "/api/v1/portfolio/ledger", params=params)
     except ArenaError as exc:
         return _gap(exc)
 
@@ -675,6 +668,8 @@ async def ledger_get(
     "agent_id/loss_pct/limit_pct/equity/triggered_at）；protection → fact.stale/last_ok_at/"
     "last_ok_age_seconds/stale_threshold_seconds/state/armed。"
     "失败：gap 说明后端不可达，稍后再查；breakers 空 items 表示该状态下没有熔断器，不是接口错误。"
+    "scope 可选（仅 view=breakers），默认 self（只本 agent 账户的熔断）；"
+    "owner=读取同 owner 下其他 agent 的数据，只读快照、不触发重算。"
 )
 async def risk_get(
     view: Annotated[
@@ -685,12 +680,14 @@ async def risk_get(
     limit: Annotated[
         int, Field(description="最多几条，默认 50，上限 200，仅 breakers 用", ge=1, le=200)
     ] = 50,
+    scope: ReadScopeParam = "self",
 ) -> dict[str, Any]:
     try:
         if view == "breakers":
-            return await _request(
-                "GET", "/api/v1/risk/breakers", params={"status": status, "limit": limit}
-            )
+            params: dict[str, Any] = {"status": status, "limit": limit}
+            if scope and scope != "self":
+                params["scope"] = scope
+            return await _request("GET", "/api/v1/risk/breakers", params=params)
         if view == "protection":
             return await _request("GET", "/api/v1/risk/protection")
         return await _request("GET", "/api/v1/risk/kill-switch")
@@ -1908,8 +1905,9 @@ async def candidate_get(
     "参数：due_at ISO 且必须晚于现在（省略时区按 +08:00 北京时间解释）；reason 写清到点干什么；"
     "kind=plan|risk|review。"
     "event_type 可选，填 schedule.close / schedule.reflect / schedule.research / "
-    "schedule.housekeeping 等已注册的 schedule.* 事件：到点发的是这条事件，只投给你"
-    "（盘后要不要跑由你自己声明；记忆整理例外，平台每天收盘后兜底叫醒一次）。"
+    "schedule.housekeeping / schedule.trading_review 等已注册的 schedule.* 事件：到点发的是这条事件，只投给你"
+    "（盘后要不要跑由你自己声明；记忆整理例外，平台每天收盘后兜底叫醒一次；"
+    "交易复盘由平台在交易日 15:45 自动投给当日有成交的 agent，自排的复盘轮不带成绩包）。"
     "幂等：同 agent+reason+due_at 只会排一次；同一 agent 同一天同一分钟的同名 schedule 事件只发一次。"
     "返回：fact.agenda_id/due_at/event_type。失败：due_at 已过/太近 422（必须给未来时间，"
     "注意 +08:00 时区），event_type 不在 catalog 422（改用已注册的 schedule.* 或省略）。"
@@ -1920,7 +1918,7 @@ async def wake_schedule(
     kind: Annotated[str, Field(description="plan|risk|review，默认 plan")] = "plan",
     event_type: Annotated[
         str | None,
-        Field(description="可选：schedule.open|pre_plan|auction|close|reflect|research|housekeeping"),
+        Field(description="可选：schedule.open|pre_plan|auction|close|reflect|research|housekeeping|trading_review"),
     ] = None,
 ) -> dict[str, Any]:
     body = {"due_at": due_at, "reason": reason, "kind": kind}
@@ -2232,7 +2230,7 @@ async def subscribe_update(
         return _gap(exc)
 
 
-# --------------------------------------------------------------------- 自省 4
+# --------------------------------------------------------------------- 自省 5
 
 
 @server.tool(
@@ -2327,6 +2325,42 @@ async def agenda_list(
         fact = {k: v for k, v in fact.items() if k != "total"}
     items = items[:limit]
     return {**data, "fact": {**fact, "items": items, "count": len(items)}}
+
+
+@server.tool(
+    description="检索自己的主题记忆（`memory/**/*.md` 的 frontmatter + 正文）。"
+    "何时用：下单/立计划/复盘中要做判断前，先查自己以前记过什么（风控口径、踩过的坑、某只票的结论），"
+    "别把已经记过的事重新推一遍；只在**你自己**的记忆里搜，不跨 agent。"
+    "参数：q 必填，子串匹配标题/description/正文（不区分大小写，不做语义检索）；"
+    "tags 多标签 AND（如 tags=['风控','打板']）；status 默认 active（archived/outdated 是旧结论，"
+    "要回看旧账才显式传）；limit 默认 20、上限 100。"
+    "返回：fact.items[]（path/slug/title/description/tags/status/updated/related/snippet/score）"
+    "+ count + scanned + scope；snippet 是命中点上下文，不是全文。"
+    "失败：空 items 表示记忆里没记过这件事，不是接口错误；要全文用本地 Read <path>。只读，不改任何记忆文件。"
+    "配套：写记忆直接用本地 Write 改 `memory/<topic>.md`（格式见 AGENTS.md / MEMORY.md）。"
+)
+async def memory_search(
+    q: Annotated[
+        str, Field(description="关键词，子串匹配标题/描述/正文", min_length=1, max_length=200)
+    ],
+    tags: Annotated[list[str] | None, Field(description="标签筛选，多个 AND")] = None,
+    status: Annotated[
+        str | None, Field(description="active / archived / outdated；省略=active")
+    ] = None,
+    limit: Annotated[int, Field(description="最多几条，默认 20，上限 100", ge=1, le=100)] = 20,
+) -> dict[str, Any]:
+    try:
+        agent_id = await _my_agent_id()
+        params: dict[str, Any] = {"q": q, "limit": limit}
+        if tags:
+            params["tags"] = [tag for tag in tags if tag.strip()]
+        if status:
+            params["status"] = status
+        return await _request(
+            "GET", f"/api/v1/agents/{agent_id}/memory/search", params=params
+        )
+    except ArenaError as exc:
+        return _gap(exc)
 
 
 # --------------------------------------------------------------------- 比赛 7
@@ -2980,6 +3014,79 @@ async def session_rotate(
         return await _request(
             "POST", "/api/v1/agent/session/rotate", json={"reason": reason}
         )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+# ------------------------------------------------------------------- 交易规则 3
+
+
+@server.tool(
+    description="给自己加一条**硬的**交易规则：下单前由服务器确定性检查，命中直接拒单（不是提醒）。"
+    "何时用：复盘出「我又追高了」「单票又押太重」这类可量化的教训时，把它变成规则；"
+    "只有结构化类型，自然语言规则不支持——想记心得请写 note / plan。"
+    "只拦 BUY，卖出永远放行（避免规则把仓位锁死）。每个类型同时只能有一条，改参数先 rule_remove。"
+    "类型与参数："
+    "max_position_pct {max_pct: 0-100} 单票市值占比上限，按（本票持仓市值+本单金额）/账户权益；"
+    "no_buy_after_limit_up {} 现价已到涨停价时不买；"
+    "forbid_board_buy {boards: [gem/star/bse/main 或 创业板/科创板/北交所/主板]} 不买这些板块；"
+    "stop_loss {pct: 0-100} 持仓已跌破成本 pct% 时不许加仓；"
+    "max_orders_per_day {max_orders: 1-1000} 你当天最多入队多少笔委托（跨账户合计）。"
+    "返回：fact.id/rule_type/params/enabled/source/note/created_at。"
+    "失败：rule.duplicate 已有同类型规则（先 rule_remove）；rule.invalid_params 参数不对，按 gap 改；"
+    "rule.limit 最多 20 条；rule.unknown_type 类型名拼错。"
+)
+async def rule_add(
+    rule_type: Annotated[
+        str,
+        Field(
+            description="max_position_pct/no_buy_after_limit_up/forbid_board_buy/stop_loss/max_orders_per_day",
+            max_length=40,
+        ),
+    ],
+    params: Annotated[
+        dict[str, Any] | None,
+        Field(description="按类型传参数，如 {max_pct: 20}；无参数类型传 {}"),
+    ] = None,
+    note: Annotated[
+        str, Field(description="给自己看的备注（为什么加这条）", max_length=200)
+    ] = "",
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "POST",
+            "/api/v1/rules",
+            json={"rule_type": rule_type, "params": params or {}, "note": note},
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="列出你自己的交易规则（含停用的）和**支持的类型目录**。"
+    "何时用：下单被 rule.* 拒了先看这里；复盘时确认哪些约束在生效；加规则前看参数格式。"
+    "返回：fact.rules[]（id/rule_type/params/enabled/source/note/created_at）、count/enabled_count、"
+    "supported_types（每类的参数说明与示例）。规则归你自己，看不到别人的。"
+)
+async def rule_list() -> dict[str, Any]:
+    try:
+        return await _request("GET", "/api/v1/rules")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="删掉你自己的一条交易规则（硬删除，不能恢复；想临时停用请找 owner）。"
+    "何时用：规则太紧挡住正常决策、或教训已经不适用时；改参数 = 先删再加。"
+    "参数：rule_id 来自 rule_list 或 rule_add 的 fact.id。"
+    "返回：fact.rule_id/removed=true/rule_type。"
+    "失败：rule.not_found 不存在或不是你的规则（别人的规则一律 404，不要猜 id）。"
+)
+async def rule_remove(
+    rule_id: Annotated[int, Field(description="规则 id（来自 rule_list）", ge=1)],
+) -> dict[str, Any]:
+    try:
+        return await _request("DELETE", f"/api/v1/rules/{rule_id}")
     except ArenaError as exc:
         return _gap(exc)
 

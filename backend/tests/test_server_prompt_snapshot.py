@@ -105,7 +105,8 @@ async def test_claim_issue_replay_deliver_close(monkeypatch):
         import re
 
         assert set(re.findall(r"^- `([^`]+)`", rendered, re.MULTILINE)) == listed
-        assert "order_place" not in listed
+        # 工具全放开（S1）：prompt 工具段也是全量，不再按角色能力藏 order_*
+        assert "order_place" in listed
         assert "趋势跟随" in snapshot["system"]
         assert "本轮测试指令" in snapshot["full"]["user"]
         assert "你记得的事" in snapshot["full"]["user"]

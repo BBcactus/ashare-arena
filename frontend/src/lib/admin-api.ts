@@ -12,7 +12,9 @@ import type {
   ContestEligibility,
   ContestStatus,
 } from "@/lib/competition-types";
+import type { AgentMemoryGraph, MemoryStatus } from "@/lib/memory-graph";
 import type { PaginationMeta } from "@/lib/types";
+import type { AgentMemoryFileDetail } from "@/lib/user-auth";
 
 export class AdminApiError extends Error {
   status: number;
@@ -712,12 +714,141 @@ export function getAdminAgentMemory(agentId: AgentId) {
   return adminRequest<AdminAgentMemory>("GET", `/admin/agents/${agentId}/memory`);
 }
 
+/**
+ * 记忆图谱（只读聚合）：`memory/**\/*.md` 的 frontmatter 与正文 `[[link]]` 由服务端
+ * 解析成节点 + 互引边 + 标签聚合，前端不再重复解析 markdown。
+ */
+export function getAdminAgentMemoryGraph(agentId: AgentId, status?: MemoryStatus) {
+  const query = status ? `?status=${encodeURIComponent(status)}` : "";
+  return adminRequest<AgentMemoryGraph>(
+    "GET",
+    `/admin/agents/${agentId}/memory/graph${query}`,
+  );
+}
+
+/** 单个记忆主题的正文：详情 tab 的渲染源，正文可能很大，不随图谱一次返回。 */
+export function getAdminAgentMemoryFile(agentId: AgentId, path: string) {
+  return adminRequest<AgentMemoryFileDetail>(
+    "GET",
+    `/admin/agents/${agentId}/memory/file?path=${encodeURIComponent(path)}`,
+  );
+}
+
 export function listAdminAgentAudit(agentId: AgentId, page = 1, pageSize = 20) {
   return adminRequest<{
     items: AdminAuditRow[];
     count: number;
     pagination: PaginationMeta;
   }>("GET", `/admin/agents/${agentId}/audit?page=${page}&page_size=${pageSize}`);
+}
+
+/**
+ * 自主活动（agent 自己写下的东西）——记忆 / 计划 / 复盘 / 联网检索 / 协作 / 配置申请。
+ *
+ * 时间线由后端合并**两个已有信号源**（`audit_log` 的 agent 写操作 + 节律事件），
+ * 前端不做二次归类：分类口径、摘要文案、禁用开关全在
+ * `backend/app/agent/application/autonomy.py`，改口径只改一处。
+ */
+export type AdminAutonomyCategory =
+  | "memory"
+  | "plan"
+  | "rule"
+  | "review"
+  | "web"
+  | "task"
+  | "config";
+
+export interface AdminAutonomyItem {
+  /** `audit:<id>` / `event:<id>`——两个源的 id 会撞，必须带前缀。 */
+  id: string;
+  source: "audit" | "event";
+  at: string | null;
+  category: AdminAutonomyCategory | "";
+  action: string;
+  action_label: string;
+  summary: string;
+  result: string;
+  trace_id: string;
+  detail: Record<string, unknown>;
+}
+
+/** 一个禁用开关。`enabled` 是**当前真正生效**的值（角色能力 + 覆盖合并后的）。 */
+export interface AdminAutonomySwitch {
+  key: "web_access" | "strategy_write";
+  label: string;
+  scope: string;
+  description: string;
+  /** 这个开关管住哪些分类——记忆/计划/协作共用一个能力位，要能看出来。 */
+  categories: AdminAutonomyCategory[];
+  enabled: boolean;
+}
+
+export interface AdminAutonomyPage {
+  agent_id: AgentId;
+  items: AdminAutonomyItem[];
+  category: string | null;
+  /** **全量**分类计数（不是本页）；筛选器角标用它。 */
+  counts: Record<AdminAutonomyCategory, number>;
+  categories: AdminAutonomyCategoryRow[];
+  switches: AdminAutonomySwitch[];
+  /** 这条时间线覆盖不到的自主活动——「没有」和「没记」要能分清。 */
+  gaps: string[];
+  pagination: PaginationMeta;
+}
+
+export interface AdminAutonomyCategoryRow {
+  value: AdminAutonomyCategory;
+  label: string;
+  /** 这一类的禁用口径（怎么关、关不掉哪一半）。 */
+  note: string;
+  /** 管住它的开关；`null` = 没有可禁用项。 */
+  switch_key: AdminAutonomySwitch["key"] | null;
+  count: number;
+}
+
+export function getAdminAgentAutonomy(
+  agentId: AgentId,
+  params: { category?: string | null; page?: number; pageSize?: number } = {}
+) {
+  const search = new URLSearchParams();
+  if (params.category) search.set("category", params.category);
+  search.set("page", String(params.page ?? 1));
+  search.set("page_size", String(params.pageSize ?? 20));
+  return adminRequest<AdminAutonomyPage>(
+    "GET",
+    `/admin/agents/${agentId}/autonomy?${search.toString()}`
+  );
+}
+
+export interface AdminAutonomySwitchResult {
+  agent_id: AgentId;
+  key: AdminAutonomySwitch["key"];
+  enabled: boolean;
+  capabilities_override: string[] | null;
+  changed?: boolean;
+  allow_web?: boolean;
+}
+
+/** 禁用 / 恢复一类自主活动（复用 `agent.allow_web` 与 `strategy.write`）。 */
+export function setAdminAgentAutonomySwitch(
+  agentId: AgentId,
+  key: AdminAutonomySwitch["key"],
+  enabled: boolean
+) {
+  return adminRequest<AdminAutonomySwitchResult>(
+    "PATCH",
+    `/admin/agents/${agentId}/autonomy/switch`,
+    { key, enabled }
+  );
+}
+
+/** 管理端开关逐 agent 出网（与 owner 端同一条配置 `agent.allow_web`）。 */
+export function setAdminAgentWebAccess(agentId: AgentId, allowWeb: boolean) {
+  return adminRequest<{ agent_id: AgentId; allow_web: boolean }>(
+    "PUT",
+    `/admin/agents/${agentId}/web-access`,
+    { allow_web: allowWeb }
+  );
 }
 
 /**
@@ -813,11 +944,15 @@ export function revokeAdminAgentApiKey(agentId: AgentId, keyId: number) {
 
 /* ---------------- Agent 能力可见性（工具 / 订阅） ---------------- */
 
-/** 工具项：`capability` 是这条工具要求的闸门（如 `strategy.config`），不是当前权限。 */
+/**
+ * 工具项（工具全放开 · S5）：只有名称与说明。
+ *
+ * 后端 `tool_item` 仍回 `capability` 空串（兼容旧前端），但「工具 → 能力 → 可见性」
+ * 这层映射已下线，本类型不再接它——所有工具都可见，别在前端重建分栏。
+ */
 export interface AdminAgentTool {
   name: string;
   description: string;
-  capability: string;
 }
 
 export interface AdminAgentTools {
@@ -829,19 +964,9 @@ export interface AdminAgentTools {
   capabilities: string[];
   capabilities_source: "agent" | "role";
   capabilities_override: string[] | null;
-  strategy_config_enabled: boolean;
-  counts: {
-    registered: number;
-    visible: number;
-    locked: number;
-    hidden: number;
-  };
-  /** MCP `tools/list` 会返回的。 */
-  visible: AdminAgentTool[];
-  /** 只差 `strategy.config`，开通即进 visible——工具页开关作用在这一栏。 */
-  locked: AdminAgentTool[];
-  /** 其它不可见（下单工具对非交易角色、策略工具缺 capability），页面上只做计数/折叠展示。 */
-  hidden: AdminAgentTool[];
+  counts: { registered: number };
+  /** 全部已注册工具（`tools/list` 会返回的全量）。 */
+  tools: AdminAgentTool[];
 }
 
 export function getAdminAgentTools(agentId: AgentId) {
@@ -2947,4 +3072,154 @@ export function listAdminRunEvents(
 
 export function getAdminContextSection(runId: number, promptId: number, sectionIndex: number) {
   return adminRequest<AdminContextSection>("GET", `/admin/runs/${runId}/prompts/${promptId}/sections/${sectionIndex}`);
+}
+
+/* ---------------- 渠道连接（/admin/channels，见 docs/design/channel-config-surface.md §9 S1） ---------------- */
+
+export type ChannelAppSource = "env" | "database" | "none";
+export type ChannelAppState = "unconfigured" | "configured" | "enabled";
+
+export interface ChannelCredentialField {
+  name: string;
+  label: string;
+  secret: boolean;
+  required: boolean;
+  present: boolean;
+}
+
+/**
+ * 一个 provider 的应用状态。**没有明文凭据**：`app_id` 已掩码，`secret_hint`
+ * 只是末 4 位；`has_*` 是后端按 credential_fields 生成的布尔位。
+ */
+export interface AdminChannelApp {
+  provider: string;
+  label: string;
+  app_id: string | null;
+  secret_hint: string | null;
+  source: ChannelAppSource;
+  state: ChannelAppState;
+  enabled: boolean;
+  configured: boolean;
+  missing: string[];
+  callback_path: string;
+  callback_url: string;
+  /** true = 当前 base URL 是内网地址，填到 IM 后台回调永远不来。 */
+  callback_url_is_internal: boolean;
+  capabilities: string[];
+  credential_fields: ChannelCredentialField[];
+  [presenceKey: `has_${string}`]: boolean;
+}
+
+export interface AdminChannelAppList {
+  items: AdminChannelApp[];
+  count: number;
+  callback_base: string;
+  callback_base_is_internal: boolean;
+}
+
+export interface AdminChannelBinding {
+  id: number;
+  provider: string;
+  owner_user_id: string;
+  owner_username: string | null;
+  external_type: string;
+  external_id: string;
+  external_name: string | null;
+  target_kind: string;
+  target_id: string;
+  direction: string;
+  reply_mode: string;
+  notify: boolean;
+  enabled: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface AdminChannelIdentity {
+  id: number;
+  provider: string;
+  external_user_id: string;
+  external_name: string | null;
+  user_id: string;
+  username: string | null;
+  trusted: boolean;
+  created_at: string | null;
+}
+
+export interface AdminChannelBindingQuery {
+  provider?: string;
+  target_kind?: string;
+  target_id?: string;
+  user_id?: string;
+  enabled?: boolean;
+  page?: number;
+  page_size?: number;
+}
+
+export interface AdminChannelIdentityQuery {
+  provider?: string;
+  user_id?: string;
+  trusted?: boolean;
+  page?: number;
+  page_size?: number;
+}
+
+interface ChannelPage<T> {
+  items: T[];
+  pagination: { page: number; page_size: number; total: number; total_pages: number };
+  count: number;
+  truncated: boolean;
+}
+
+export interface AdminChannelStatus {
+  providers: AdminChannelApp[];
+  dispatch: {
+    consumer: string;
+    mounted: boolean;
+    interval_seconds: number;
+    batch_size: number;
+  };
+  counts: { bindings: number; identities: number };
+  last_inbound_at: string | null;
+  last_delivery_at: string | null;
+  gap: string;
+  as_of: string | null;
+}
+
+export function fetchAdminChannelApps() {
+  return adminRequest<AdminChannelAppList>("GET", "/admin/channels/apps");
+}
+
+export function fetchAdminChannelBindings(query: AdminChannelBindingQuery = {}) {
+  const search = new URLSearchParams();
+  if (query.provider) search.set("provider", query.provider);
+  if (query.target_kind) search.set("target_kind", query.target_kind);
+  if (query.target_id) search.set("target_id", query.target_id);
+  if (query.user_id) search.set("user_id", query.user_id);
+  if (query.enabled !== undefined) search.set("enabled", String(query.enabled));
+  if (query.page != null) search.set("page", String(query.page));
+  if (query.page_size != null) search.set("page_size", String(query.page_size));
+  const suffix = search.toString();
+  return adminRequest<ChannelPage<AdminChannelBinding>>(
+    "GET",
+    `/admin/channels/bindings${suffix ? `?${suffix}` : ""}`
+  );
+}
+
+export function fetchAdminChannelIdentities(query: AdminChannelIdentityQuery = {}) {
+  const search = new URLSearchParams();
+  if (query.provider) search.set("provider", query.provider);
+  if (query.user_id) search.set("user_id", query.user_id);
+  if (query.trusted !== undefined) search.set("trusted", String(query.trusted));
+  if (query.page != null) search.set("page", String(query.page));
+  if (query.page_size != null) search.set("page_size", String(query.page_size));
+  const suffix = search.toString();
+  return adminRequest<ChannelPage<AdminChannelIdentity>>(
+    "GET",
+    `/admin/channels/identities${suffix ? `?${suffix}` : ""}`
+  );
+}
+
+export function fetchAdminChannelStatus() {
+  return adminRequest<AdminChannelStatus>("GET", "/admin/channels/status");
 }
