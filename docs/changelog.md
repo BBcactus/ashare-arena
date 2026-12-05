@@ -19,7 +19,7 @@ code_anchor: []
 - **改了什么**：
   - **domain**（`backend/app/notification/domain/channels.py`）：`CHANNEL_LINK_CODE_ALPHABET/LENGTH/TTL_MINUTES`、
     `normalize_link_code()`；`ChannelLinkCode` 实体 + `is_usable()`；`ChannelBinding/ChannelIdentity` 加 `source`；
-    错误 `ChannelLinkCodeInvalid` / `ChannelIdentityConflict` / `ChannelIdentityInUse`。
+    错误 `ChannelLinkCodeInvalid` / `ChannelIdentityInUse`（身份被占用走入站 `InboundRejected` 的 `identity_conflict` reason）。
   - **端口**（`domain/ports.py`）：新增 `ChannelPairingPort`（配对码消费、身份 upsert、建绑定），与只读 `ChannelPort` 分开，
     让入站只读接口在类型上仍然成立。
   - **仓储**（`infrastructure/channel_repository.py`）：`create/link/revoke/consume_link_code`（消费是单条
