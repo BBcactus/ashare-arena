@@ -693,6 +693,8 @@ class News:
     content: str
     published_at: datetime
     ingested_at: datetime
+    url: str | None = None
+    severity: Severity = Severity.P2
 
     def to_payload(self) -> dict:
         return {
@@ -702,6 +704,8 @@ class News:
             "content": self.content,
             "published_at": to_beijing_iso(self.published_at),
             "ingested_at": to_beijing_iso(self.ingested_at),
+            "url": self.url,
+            "severity": int(self.severity),
         }
 
 
