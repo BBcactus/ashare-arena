@@ -11,6 +11,27 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：工具全放开 · S7 跨 agent 读前端 lib 层（2026-12-06）
+
+- **为什么**：S6 后端把 `scope`（`self`/`owner`）加到了读接口，前端要能透传它；但用户侧唯一调用
+  `/portfolio/*` 的 `/me/accounts/:id` 读方就是账户自己的 `bound_agent_id`，`scope=owner` 与 `self` 返回完全相同
+  （后端 `_owner_binding_for_account` 先查本 agent 绑定，命中即落回普通口径），在那里挂开关就是假开关。
+  真正能有差别的「跨 agent 总览」在账户列表页（扇出 + 归属列 + 接口选型），单独立项，不做进本片。
+- **改了什么**（只改 `frontend/`）：
+  - 新增 `frontend/src/lib/read-scope.ts`：`ReadScope = "self" | "owner"`、`READ_SCOPE_SELF/OWNER/DEFAULT`、
+    `readScopeParams()`——`self` 一律**省略**参数（S6 之前的老后端不认它），`owner` 才显式带；
+    注释写明「`account_id` 是别人的账户（同 owner）时才有差别」。
+  - `frontend/src/lib/trading-queries.ts`：`useAccount` / `usePositions` / `useOrders` / `useTrades` 加 `readScope` 入参
+    并摊进 `queryKey`（换 scope 不复用缓存），参数走 `readScopeParams`；新增 `useAccounts(agentId, readScope)`
+    → `GET /portfolio/accounts?scope=`（agent 通道账户清单，`enabled: agentId !== null`）。
+  - `frontend/src/lib/types.ts`：新增 `PortfolioAccountItem`（`/portfolio/accounts` 一行，金额是字符串 Decimal）。
+  - 测试：新增 `frontend/src/lib/read-scope.test.ts`（默认 self、self 不进参数、owner 显式带）。
+  - `admin-api.ts` 未动：S6 只给 `/portfolio/*` 与 `/risk/breakers` 加了 `scope`，`/admin/*` 读路由没有这个参数。
+- **验证**（`frontend/`，2026-12-06）：`npm run typecheck` 通过；`npm run lint` 存量 12、**新增 0**；
+  `npm test` → **345 passed, 0 failed**；`npm run build` 成功（chunk 体积告警为存量）。
+- **剩余风险 / 未做**：UI 开关（账户列表页跨 agent 总览：接口选型、扇出策略、归属列）未做，等单独立项；
+  比赛账户绑定 `owner_user_id` 为空，`scope=owner` 读不到（S8 回填）。
+
 ### ✅ 已落地：工具全放开 · S6 跨 agent 只读（2026-12-06）
 
 - **为什么**：S1 把所有 MCP 工具对全部 agent 放开后，agent 能「看见」别人的账户 id 却查不到数——读用例只认
