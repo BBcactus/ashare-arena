@@ -10,7 +10,11 @@ from datetime import datetime
 from typing import Any, Protocol
 from uuid import UUID
 
-from app.notification.domain.channels import ChannelBinding, ChannelIdentity
+from app.notification.domain.channels import (
+    ChannelBinding,
+    ChannelIdentity,
+    ChannelLinkCode,
+)
 from app.notification.domain.models import AgentContact, Notification
 
 
@@ -163,3 +167,59 @@ class ChannelPort(Protocol):
         self, *, room_id: int, user_ids: Sequence[UUID]
     ) -> list[UUID]:
         """这些用户拥有、且在房间里的 agent（群聊 @ 某人的 agent 时用）。"""
+
+
+class ChannelPairingPort(ChannelPort, Protocol):
+    """入站配对码分支需要的读写能力（S5，设计 §4.4）。
+
+    独立于只读 `ChannelPort`：普通入站判定永远不写库，只有"消息本身是配对码"
+    这一条分支能建身份/绑定。把写方法放在这里，而不是并进 `ChannelPort`，是为了
+    让「入站只读」这条不变量在类型上成立。
+    """
+
+    async def link_code(self, code: str) -> ChannelLinkCode | None:
+        """按主键取码；不存在返回 `None`（单表查询，不联表）。"""
+
+    async def consume_link_code(
+        self, *, code: str, provider: str, now: datetime
+    ) -> ChannelLinkCode | None:
+        """原子消费（未过期、未消费）；并发下只有一个调用能拿到行。"""
+
+    async def set_link_code_binding(self, *, code: str, binding_id: int) -> None:
+        """回填配对成功建立的绑定 id。"""
+
+    async def agent_name(self, agent_id: UUID) -> str | None:
+        """agent 显示名（配对成功回执用）；不存在返回 `None`。"""
+
+    async def enabled_external_binding(
+        self, *, channel: str, external_type: str, external_id: str
+    ) -> ChannelBinding | None:
+        """该外部会话当前启用中的绑定（一个会话只能喂一个目标）。"""
+
+    async def outbound_binding(
+        self, *, channel: str, target_kind: str, target_id: UUID
+    ) -> ChannelBinding | None:
+        """该 agent 当前的启用出站绑定（多 IM 单选）。"""
+
+    async def trust_identity(
+        self, *, channel: str, external_user_id: str, user_id: UUID, source: str
+    ) -> ChannelIdentity:
+        """把外部账号映射到 `user_id` 并置 trusted（已存在则改源改信任）。"""
+
+    async def create_binding(
+        self,
+        *,
+        owner_user_id: UUID,
+        channel: str,
+        external_type: str,
+        external_id: str,
+        external_name: str | None,
+        target_kind: str,
+        target_id: str,
+        direction: str,
+        reply_mode: str,
+        enabled: bool,
+        created_by: str,
+        source: str = "manual",
+    ) -> ChannelBinding:
+        """落一条绑定行（业务校验在 application）。"""

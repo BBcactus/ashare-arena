@@ -11,6 +11,45 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：渠道配置面 · S5 配对码 + 身份写（2026-12-06）
+
+- **为什么**：S2 建了 `channel_link_code`，S3/S4 建了绑定写面，但 owner 建绑定的唯一入口——「不知道 open_id 也能连」
+  ——一直缺；身份表也只有只读列表，管理员看到未信任的外部用户却点不了「信任」。这一片把配对码的生成/撤销、入站配对自动
+  建身份+绑定、身份写（trusted / display_name / 解除）补齐，让「消息从哪个会话发来就绑哪个会话」真正可用。
+- **改了什么**：
+  - **domain**（`backend/app/notification/domain/channels.py`）：`CHANNEL_LINK_CODE_ALPHABET/LENGTH/TTL_MINUTES`、
+    `normalize_link_code()`；`ChannelLinkCode` 实体 + `is_usable()`；`ChannelBinding/ChannelIdentity` 加 `source`；
+    错误 `ChannelLinkCodeInvalid` / `ChannelIdentityConflict` / `ChannelIdentityInUse`。
+  - **端口**（`domain/ports.py`）：新增 `ChannelPairingPort`（配对码消费、身份 upsert、建绑定），与只读 `ChannelPort` 分开，
+    让入站只读接口在类型上仍然成立。
+  - **仓储**（`infrastructure/channel_repository.py`）：`create/link/revoke/consume_link_code`（消费是单条
+    `UPDATE ... WHERE consumed_at IS NULL AND expires_at > now() RETURNING`，并发只成功一次）、`identity/update_identity/
+    delete_identity/create_identity/trust_identity`、`active_user_bindings_count`、`agent_name`。
+  - **用例**（新增 `application/channel_identities.py`）：`IssueLinkCode`（12 位、10 分钟、owner 归属校验、码冲突重试）、
+    `RevokeLinkCode`、`PairByLinkCode`（识别排在身份判定之前；固定拒绝文案 + 进程内 5 次/分钟限流；归属/chat_type/
+    已有绑定/已有身份逐项校验）、`SetIdentity`、`DeleteIdentity`（有启用中的单聊绑定 → 409 `channel.identity_in_use`）。
+  - **入站**（`application/feishu_inbound.py`）：`HandleFeishuInbound(pairing=...)`，空文本之后、`identity_unknown` 之前配对；
+    p2p 消息追加一次 `bindings_for(external_type="user", open_id)` 合并（修 S4 单聊绑定查不到的老缺口）。
+  - **REST**：`channel_agent_routes.py` 加 admin/owner 的 `POST|DELETE .../link-codes`（owner 路径带 `_require_own_agent`，
+    审计 `channel.link_code.create/revoke`，detail 不含码）；`channel_admin_routes.py` 加 `PATCH|DELETE
+    /admin/channels/identities/{id}`（权限 `notification:notification:write`，审计 `channel.identity.trust/unlink`）；
+    `channel_routes.py` 配对成功落审计 `channel.identity.link`（不含码）、事务提交后尽力回执「已连接：<agent 名>」。
+  - **前端**：新 `agent-channel-link-code-dialog.tsx`（单聊/群 → 生成 → 大字码 + 复制 + deep_link + 倒计时，关闭即撤销未用码）；
+    `agent-channels-tab.tsx` 的禁用占位换成「配对码」入口；`AdminChannelsPage.tsx` 身份表加来源列 + 信任/取消信任/解除
+    （解除有确认框）；`user-auth.ts` / `admin-api.ts` 补对应函数与类型。
+  - **文档**：`api-reference`（admin link-codes 两行）、`admin-console`（身份写 + 配对码管理 + 审计清单一节）、
+    `data-model`（配对码索引名对齐模型）、`design/channel-config-surface.md` 新增 §12 落地记录、`roadmap` 新增渠道已知边界。
+- **口径与偏离（均在 §12 写明理由）**：码用 `secrets.choice` 从去 `0O1I` 大写字母表取 12 位，**不用 `secrets.token_urlsafe`**
+  （其字母表含 `-/_` 且大小写敏感，与 glossary 冲突）；配对成功 `trusted=true`（设计 §4.4；任务书正文的 `false` 以设计为准）；
+  配对路径的拒绝统一走 `InboundRejected`（403）而不是 REST 的 409，避免 IM 平台把 409 当故障重试。
+- **验证**：后端 `pytest tests/test_{feishu_inbound,channel_binding_owner,channel_binding_write,admin_channels,
+  channel_link_code,channel_repository,channel_app_write,schema}.py -q` → **124 passed**；改动文件 `ruff` 全绿；
+  `mypy` 改动 10 文件零报错（全仓 58 条存量均在无关文件）；`scripts/check_docs.py` **0 error 0 warning**；
+  `check_changelog_monotonic` OK；`alembic heads` 单头 `20261276_binding_owner_backfill`（S5 无新迁移）。
+  前端 `npm run typecheck` / `npm run lint`（新增 0）/ `npm test`（**349 passed**）/ `npm run build` 全绿。
+- **未做 / 边界**：限流是进程内的（多 worker 放大，已登记 roadmap 三·七）；配对回执失败只记 warning、不重试；
+  企微入站配对未接（企微入站本身未落地）；管理员「以 owner 身份生成」仍走 admin 路由，未做代登录。
+
 ### ✅ 修正：渠道 owner 路由前缀 `/me/agents` → `/my/agents`（2026-12-06）
 
 - **为什么**：S4 的 owner 渠道 router 沿 `docs/design/channel-config-surface.md` §4.3 的笔误写成

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
+from app.notification.application.channel_identities import PairByLinkCode
 from app.notification.domain.channels import (
     FEISHU_CHANNEL,
     INBOUND_ACTION_DIRECTIVE,
@@ -65,8 +66,11 @@ def _reject(message: InboundMessage, reason: str, *, detail: str) -> InboundReje
 class HandleFeishuInbound:
     """一条入站消息 → `InboundPlan`（纯编排，单测里用 Fake ChannelPort 跑）。"""
 
-    def __init__(self, repo: ChannelPort) -> None:
+    def __init__(
+        self, repo: ChannelPort, *, pairing: PairByLinkCode | None = None
+    ) -> None:
         self.repo = repo
+        self.pairing = pairing
 
     async def execute(self, message: InboundMessage) -> InboundPlan:
         client_message_id = f"{CLIENT_MESSAGE_PREFIX}{message.external_message_id}"
@@ -107,6 +111,21 @@ class HandleFeishuInbound:
         if not text:
             return plan(INBOUND_ACTION_IGNORE, reason="empty_text")
 
+        # ①.5 配对：整条消息就是一个配对码。必须排在身份判定之前——新用户第一
+        # 次发码时还没有 channel_identity，先判身份会被 identity_unknown 拒掉。
+        # 这条分支是入站唯一的写路径（建身份 + 建绑定，见设计 §4.4）。
+        if self.pairing is not None and self.pairing.looks_like_code(text):
+            paired = await self.pairing.attempt(message)
+            if paired is not None:
+                return plan(
+                    INBOUND_ACTION_IGNORE,
+                    reason="paired",
+                    content=paired.agent_name,
+                    agent_id=paired.agent_id,
+                    owner_user_id=paired.user_id,
+                    user_id=paired.user_id,
+                )
+
         # ② 身份：必须是已映射、且被 owner 信任的人
         identity = await self.repo.identity_for(
             channel=message.channel, external_user_id=message.sender_external_id
@@ -116,10 +135,20 @@ class HandleFeishuInbound:
         if not identity.trusted:
             raise _reject(message, "identity_untrusted", detail="该飞书用户未被授予指令权限")
 
-        # ③ 绑定：这个会话（chat_id）指向哪个 agent / 房间
-        bindings = await self.repo.bindings_for(
-            channel=message.channel, external_type="chat", external_id=message.chat_id
+        # ③ 绑定：这个会话（chat_id）指向哪个 agent / 房间。单聊另查一次
+        # `external_type="user"`：S4 的单聊绑定按 open_id 存（不用 session chat_id，
+        # 会话续接后会变），两种口径都要认。
+        bindings = list(
+            await self.repo.bindings_for(
+                channel=message.channel, external_type="chat", external_id=message.chat_id
+            )
         )
+        if message.chat_type == "p2p":
+            bindings += await self.repo.bindings_for(
+                channel=message.channel,
+                external_type="user",
+                external_id=message.sender_external_id,
+            )
         active = [b for b in bindings if b.accepts_inbound]
         if not active:
             raise _reject(message, "chat_unbound", detail="这个飞书会话还没有绑定平台目标")

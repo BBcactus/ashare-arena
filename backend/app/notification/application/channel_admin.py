@@ -75,6 +75,7 @@ def _identity_item(identity: ChannelIdentity) -> dict[str, Any]:
         "user_id": str(identity.user_id),
         "username": identity.username,
         "trusted": identity.trusted,
+        "source": identity.source,
         "created_at": identity.created_at,
     }
 

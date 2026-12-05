@@ -1,7 +1,9 @@
 import type { AgentId } from "@/lib/identity-ids";
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { AgentChannelBindings } from "@/components/agents/agent-channel-bindings";
+import { AgentChannelLinkCodeDialog } from "@/components/agents/agent-channel-link-code-dialog";
 import { ErrorState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -14,16 +16,16 @@ import {
 } from "@/lib/user-auth";
 
 /**
- * owner 端「渠道」tab（`/me/agents/:id`，S4）。
+ * owner 端「渠道」tab（`/me/agents/:id`，S4/S5）。
  *
  * 与 admin 面共用 `AgentChannelBindings` 的列表与交互，差别只有建绑定入口：
- * owner 没有「按 external_id 建绑定」——原始 open_id/chat_id 只能由管理员代配，
- * owner 走配对码（S5）。所以 provider 卡片右侧是禁用占位，不给表单。
- * 身份（`channel_identity`）只读展示，写入口同样在 S5。
+ * owner 不填 external_id（填错或填别人的 chat_id 都不该有路径），只生成配对码，
+ * 消息从哪个会话发来就绑哪个会话。身份只读展示，信任/解除在 admin 面。
  */
 export function AgentChannelsTab({ agentId }: { agentId: AgentId }) {
   const queryClient = useQueryClient();
   const queryKey = ["user", "agent", agentId, "channels"];
+  const [linkCode, setLinkCode] = useState<{ provider: string; label: string } | null>(null);
   const channels = useQuery({
     queryKey,
     queryFn: () => fetchMyAgentChannels(agentId),
@@ -72,8 +74,12 @@ export function AgentChannelsTab({ agentId }: { agentId: AgentId }) {
         emptyHint="还没绑渠道"
         renderProviderAction={(provider) =>
           provider.configured ? (
-            <Button size="sm" variant="outline" disabled title="配对码即将上线">
-              配对码即将上线
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setLinkCode({ provider: provider.provider, label: provider.label })}
+            >
+              配对码
             </Button>
           ) : null
         }
@@ -112,6 +118,17 @@ export function AgentChannelsTab({ agentId }: { agentId: AgentId }) {
           </CardContent>
         </Card>
       ) : null}
+
+      <AgentChannelLinkCodeDialog
+        agentId={agentId}
+        provider={linkCode?.provider ?? ""}
+        providerLabel={linkCode?.label ?? ""}
+        open={linkCode !== null}
+        onOpenChange={(open) => {
+          if (!open) setLinkCode(null);
+        }}
+        onClosed={refresh}
+      />
     </div>
   );
 }

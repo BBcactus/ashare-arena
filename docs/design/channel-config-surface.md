@@ -1,7 +1,7 @@
 ---
 title: 渠道连接配置面（飞书 / 企微）：B 口径——平台凭据入 admin，per-agent 绑定入 agent 管理页
 aliases: [channel-config-surface, 渠道配置面, 渠道配置面B口径, 飞书配置, 企微接入, 渠道应用, 渠道绑定管理, 配对码, channel_app]
-status: draft
+status: implemented
 updated: 2026-12-06
 tags: [domain/notification, domain/agent, doc/design]
 code_anchor: [backend/app/notification/domain/channels.py, backend/app/notification/infrastructure/channel_repository.py, backend/app/notification/infrastructure/models.py, backend/app/notification/application/admin.py, backend/app/notification/application/feishu_inbound.py, backend/app/notification/application/channels.py, backend/app/notification/application/dispatch.py, backend/app/notification/api/admin_routes.py, backend/app/notification/api/channel_routes.py, backend/app/notification/infrastructure/feishu_outbound.py, backend/app/notification/infrastructure/feishu_callback.py, backend/app/core/config.py, backend/app/identity/api/user_routes.py, backend/app/agent/api/rooms_routes.py, backend/app/main.py, frontend/src/pages/admin/AdminNotificationsPage.tsx, frontend/src/lib/admin-api.ts, frontend/src/components/admin/admin-nav.ts]
@@ -718,3 +718,27 @@ S0 ── S1 ── S2 ── S3 ── S4 ── S5 ── S6
 - [ ] 所有接口响应、页面网络面板、日志、审计 detail 中都不出现 `app_secret` / `verification_token` / `encrypt_key` / `encoding_aes_key` / 配对码明文。
 - [ ] 每次凭据/绑定/身份变更都能在审计日志按 `channel.*` 查到，detail 不含密钥。
 - [ ] `python scripts/check_docs.py` 0 error 0 warning；`backend` pytest、`frontend` typecheck/build 通过。
+
+---
+
+## 12. 落地记录（S5，2026-12-06）
+
+S5 按本文 §3.2 / §4.2–§4.6 落地，实现时定下三处与正文措辞不同、但符合本文约束的选择：
+
+1. **码生成用 `secrets.choice`，不用 `secrets.token_urlsafe`。** §3.2 与 `docs/glossary.md` 要求「12 位、去 `0O1I`、统一大写」；
+   `token_urlsafe` 的字母表含 `-`/`_` 且大小写敏感，两者不可能同时满足。改从
+   `23456789ABCDEFGHJKLMNPQRSTUVWXYZ` 取 12 位（`channel_identities._generate_code`），熵约 59 bit，
+   10 分钟窗口 + 5 次/分钟限流下足够。**不要为了「看起来更随机」改回 token_urlsafe**，那会让用户在 IM 里输入小写码时对不上。
+2. **配对路径的拒绝一律走 `InboundRejected`（403），不回 409。** §4.4 写「已有绑定 → ChannelBindingConflict」，但这条路径的调用方是 IM 平台，
+   409 会被当成「平台故障」触发重试；改成入站拒收（detail.reason 区分 `chat_bound_elsewhere` / `target_already_bound` / `identity_conflict`），
+   飞书端不回执、不重试。REST 写面（S3/S4）仍用 409。
+3. **单聊绑定按 `external_type=user` + `open_id` 存，入站查询补了 user 分支。** S4 建的单聊绑定就是 user/open_id，但 `HandleFeishuInbound`
+   只按 `chat_id` 查，导致单聊消息永远 `chat_unbound`。S5 在 p2p 消息上追加一次 `bindings_for("user", sender_open_id)` 合并，
+   是修缺口不是新增能力；配对码建的单聊绑定也走同一口径。
+
+另外两条已知边界（不是缺陷，写进 `docs/roadmap.md` 缺口表）：
+
+- **限流是进程内的**（`_PAIRING_FAILURES`，Redis 未接）：多 worker 部署时每个进程各自计数，最坏放大 N 倍；单进程部署（当前默认）不受影响。
+- **配对成功回执是尽力而为**：`FeishuClient.send_text` 失败只记 warning，不影响配对结果；用户侧下一次发消息即可看到 agent 回复。
+
+一次性消费靠单条 `UPDATE ... WHERE consumed_at IS NULL AND expires_at > now() RETURNING`，并发下只有一个请求能拿到行（`test_channel_link_code.py` 钉住 SQL 形状）。

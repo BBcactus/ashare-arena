@@ -153,6 +153,11 @@ code_anchor: []
    - **`org_stats` 卖出桶累加 `seat.buy`（P10 复审登记，本片不改）**：`lhb_stats.py` 的 `org_stats` 对 sell 侧席位累加的是 `seat.buy` 而不是 `seat.sell`，卖出席位（buy=0）的 `lhb_org.sell_amt` / `net_amt` 恒为 0（2026-11-19 起的既有口径 bug，P10 未引入、未改变）。修复要改口径并对历史派生行重算/回填（`replace_lhb_derived` 可整日重写，历史日需回补），单列后续片；P10 的 characterization 用例已移除对错误值的固化断言、只保留正确字段。
    - ~~多日 × 真库组合补测~~（P10 已补）：`tests/test_lhb_derived_guard.py` 新增「目标日 + 顺带日混合（含重复键）」「全顺带日组合」「空批」真库用例，`tests/test_lhb_replace_delete_scope.py` 新增「混合 + 重复键」与「>1000 行跨块重复键」真库用例；假 repo 版仍保留在 `tests/test_lhb_sync_window.py`。
 
+## 三·七、渠道配置面已知边界（P3，S5 登记）
+
+1. **配对码失败限流是进程内的**（`notification/application/channel_identities.py` 的 `_PAIRING_FAILURES`）：Redis 未接，多 worker 部署时每个进程各自计数，同一 open_id 的实际失败上限会被放大到 `5 × worker 数`。单进程（当前默认部署）不受影响。修法是接 Redis 计数（与 token 缓存同一批工作），不是把阈值调小。
+2. **配对成功回执是尽力而为**：`FeishuClient.send_text` 失败只记 warning，不影响配对结果（码已消费、绑定已建）；用户下一次发消息能看到 agent 回复。若要求「必须回执」，需要在 `channel_routes` 加重试/死信，本片不做。
+
 ## 四、尚未梳理（❌ 文档缺口）
 
 （暂无 —— A~M 已全部梳理完成）

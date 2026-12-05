@@ -13,14 +13,24 @@ from collections.abc import Sequence
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import column, func, select, table, update
+from sqlalchemy import column, delete, func, select, table, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.notification.domain.channels import ChannelBinding, ChannelIdentity
-from app.notification.infrastructure.models import ChannelBindingRow, ChannelIdentityRow
+from app.notification.domain.channels import (
+    ChannelBinding,
+    ChannelIdentity,
+    ChannelLinkCode,
+)
+from app.notification.infrastructure.models import (
+    ChannelBindingRow,
+    ChannelIdentityRow,
+    ChannelLinkCodeRow,
+)
 
 # 只读投影：入站只关心「主人是谁」「在不在房间里」
-_AGENT = table("agent", column("id"), column("owner_user_id"), column("deleted_at"))
+_AGENT = table(
+    "agent", column("id"), column("owner_user_id"), column("name"), column("deleted_at")
+)
 _ROOM = table("chat_room", column("id"), column("owner_user_id"), column("archived_at"))
 _ROOM_MEMBER = table("chat_room_member", column("room_id"), column("agent_id"))
 # 管理端列表要显示主人是谁，不显示裸 UUID
@@ -55,6 +65,7 @@ def _binding(
         created_at=row.created_at,
         updated_at=row.updated_at,
         owner_username=owner_username,
+        source=row.source or "manual",
     )
 
 
@@ -68,6 +79,22 @@ def _identity(row: ChannelIdentityRow, *, username: str | None = None) -> Channe
         channel=row.channel,
         created_at=row.created_at,
         username=username,
+        source=row.source or "manual",
+    )
+
+
+def _link_code(row: ChannelLinkCodeRow) -> ChannelLinkCode:
+    return ChannelLinkCode(
+        code=row.code,
+        provider=row.provider,
+        user_id=row.user_id,
+        target_kind=row.target_kind,
+        target_id=row.target_id,
+        external_type=row.external_type,
+        expires_at=row.expires_at,
+        binding_id=row.binding_id,
+        consumed_at=row.consumed_at,
+        created_at=row.created_at,
     )
 
 
@@ -190,6 +217,17 @@ class SqlChannelRepository:
         row = (
             await self.session.execute(
                 select(_AGENT.c.owner_user_id).where(
+                    _AGENT.c.id == agent_id, _AGENT.c.deleted_at.is_(None)
+                )
+            )
+        ).first()
+        return row[0] if row is not None else None
+
+    async def agent_name(self, agent_id: UUID) -> str | None:
+        """配对成功后回「已连接：<agent 名>」用；不存在返回 `None`。"""
+        row = (
+            await self.session.execute(
+                select(_AGENT.c.name).where(
                     _AGENT.c.id == agent_id, _AGENT.c.deleted_at.is_(None)
                 )
             )
@@ -485,6 +523,178 @@ class SqlChannelRepository:
             )
         ).scalar_one_or_none()
         return _binding(row) if row is not None else None
+
+
+    # -- 配对码 / 身份写（S5：/channels/link-codes + /admin/channels/identities）--
+    #
+    # 配对码是 bearer secret：这里只做落库与原子消费，不打印、不返回列表。
+    # 消费用单条 UPDATE ... RETURNING，并发下只有一个请求能拿到行（设计 §4.4）。
+
+    async def create_link_code(
+        self,
+        *,
+        code: str,
+        provider: str,
+        user_id: UUID,
+        target_kind: str,
+        target_id: str,
+        external_type: str,
+        expires_at: datetime,
+    ) -> ChannelLinkCode:
+        row = ChannelLinkCodeRow(
+            code=code,
+            provider=provider,
+            user_id=user_id,
+            target_kind=target_kind,
+            target_id=target_id,
+            external_type=external_type,
+            expires_at=expires_at,
+        )
+        self.session.add(row)
+        await self.session.flush()
+        return _link_code(row)
+
+    async def link_code(self, code: str) -> ChannelLinkCode | None:
+        """按主键取码（不联表：飞书回调 3 秒预算，设计 §4.4）。"""
+        row = await self.session.get(ChannelLinkCodeRow, code)
+        return _link_code(row) if row is not None else None
+
+    async def revoke_link_code(self, *, code: str, user_id: UUID) -> bool:
+        """撤销未使用的码：直接删行。已消费/已过期/别人的码都返回 False。"""
+        removed = (
+            await self.session.execute(
+                delete(ChannelLinkCodeRow)
+                .where(
+                    ChannelLinkCodeRow.code == code,
+                    ChannelLinkCodeRow.user_id == user_id,
+                    ChannelLinkCodeRow.consumed_at.is_(None),
+                )
+                .returning(ChannelLinkCodeRow.code)
+            )
+        ).scalar_one_or_none()
+        return removed is not None
+
+    async def consume_link_code(
+        self, *, code: str, provider: str, now: datetime
+    ) -> ChannelLinkCode | None:
+        """原子消费：`consumed_at IS NULL AND expires_at > now` 影响 1 行才算成功。"""
+        row = (
+            await self.session.execute(
+                update(ChannelLinkCodeRow)
+                .where(
+                    ChannelLinkCodeRow.code == code,
+                    ChannelLinkCodeRow.provider == provider,
+                    ChannelLinkCodeRow.consumed_at.is_(None),
+                    ChannelLinkCodeRow.expires_at > now,
+                )
+                .values(consumed_at=func.now())
+                .returning(ChannelLinkCodeRow)
+            )
+        ).scalar_one_or_none()
+        return _link_code(row) if row is not None else None
+
+    async def set_link_code_binding(self, *, code: str, binding_id: int) -> None:
+        """配对成功后回填 binding_id，便于按码撤销/排障（设计 §3.2）。"""
+        await self.session.execute(
+            update(ChannelLinkCodeRow)
+            .where(ChannelLinkCodeRow.code == code)
+            .values(binding_id=binding_id)
+        )
+
+    async def identity(self, identity_id: int) -> ChannelIdentity | None:
+        row = await self.session.get(ChannelIdentityRow, identity_id)
+        return _identity(row) if row is not None else None
+
+    async def update_identity(
+        self,
+        identity_id: int,
+        *,
+        trusted: bool | None = None,
+        display_name: str | None = None,
+        update_name: bool = False,
+    ) -> ChannelIdentity | None:
+        values: dict[str, object] = {"updated_at": func.now()}
+        if trusted is not None:
+            values["trusted"] = trusted
+        if update_name:
+            values["display_name"] = display_name
+        row = (
+            await self.session.execute(
+                update(ChannelIdentityRow)
+                .where(ChannelIdentityRow.id == identity_id)
+                .values(**values)
+                .returning(ChannelIdentityRow)
+            )
+        ).scalar_one_or_none()
+        return _identity(row) if row is not None else None
+
+    async def delete_identity(self, identity_id: int) -> bool:
+        removed = (
+            await self.session.execute(
+                delete(ChannelIdentityRow)
+                .where(ChannelIdentityRow.id == identity_id)
+                .returning(ChannelIdentityRow.id)
+            )
+        ).scalar_one_or_none()
+        return removed is not None
+
+    async def create_identity(
+        self,
+        *,
+        channel: str,
+        external_user_id: str,
+        user_id: UUID,
+        trusted: bool,
+        display_name: str | None,
+        source: str,
+    ) -> ChannelIdentity:
+        row = ChannelIdentityRow(
+            channel=channel,
+            external_user_id=external_user_id,
+            user_id=user_id,
+            trusted=trusted,
+            display_name=display_name,
+            source=source,
+        )
+        self.session.add(row)
+        await self.session.flush()
+        return _identity(row)
+
+    async def trust_identity(
+        self, *, channel: str, external_user_id: str, user_id: UUID, source: str
+    ) -> ChannelIdentity:
+        """配对成功：把已有身份改成可信并改源；调用方已确认 user_id 一致。"""
+        row = (
+            await self.session.execute(
+                update(ChannelIdentityRow)
+                .where(
+                    ChannelIdentityRow.channel == channel,
+                    ChannelIdentityRow.external_user_id == external_user_id,
+                )
+                .values(trusted=True, source=source, updated_at=func.now())
+                .returning(ChannelIdentityRow)
+            )
+        ).scalar_one_or_none()
+        if row is not None:
+            return _identity(row)
+        return await self.create_identity(
+            channel=channel,
+            external_user_id=external_user_id,
+            user_id=user_id,
+            trusted=True,
+            display_name=None,
+            source=source,
+        )
+
+    async def active_user_bindings_count(self, *, channel: str, external_id: str) -> int:
+        """解除身份前的引用检查：启用中的「单聊」绑定仍引用这个 open_id 吗。"""
+        stmt = select(func.count()).select_from(ChannelBindingRow).where(
+            ChannelBindingRow.channel == channel,
+            ChannelBindingRow.external_type == "user",
+            ChannelBindingRow.external_id == external_id,
+            ChannelBindingRow.enabled.is_(True),
+        )
+        return int((await self.session.execute(stmt)).scalar() or 0)
 
 
 def _binding_conditions(

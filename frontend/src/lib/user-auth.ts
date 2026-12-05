@@ -271,6 +271,33 @@ export function deleteMyAgentChannelBinding(agentId: AgentId, bindingId: number)
   );
 }
 
+/** 配对码（S5）：短期 bearer secret，只在创建响应里回一次，列表永不回。 */
+export type MyAgentChannelExternalType = "user" | "chat";
+
+export interface MyAgentChannelLinkCode {
+  code: string;
+  provider: string;
+  external_type: MyAgentChannelExternalType;
+  expires_at: string | null;
+  deep_link: string | null;
+}
+
+export function createMyAgentChannelLinkCode(
+  agentId: AgentId,
+  input: { provider: string; external_type: MyAgentChannelExternalType }
+) {
+  return apiPost<{ link_code: MyAgentChannelLinkCode }>(
+    `/my/agents/${agentId}/channels/link-codes`,
+    input
+  );
+}
+
+export function deleteMyAgentChannelLinkCode(agentId: AgentId, code: string) {
+  return apiDelete<{ revoked: boolean }>(
+    `/my/agents/${agentId}/channels/link-codes/${encodeURIComponent(code)}`
+  );
+}
+
 // -- 历史数据（`/my/agents/{id}/history`） ----------------------------------
 
 /** `run` = 一轮唤醒/执行；`event` = 关于它的事件（下单、风控、比赛状态…）。 */

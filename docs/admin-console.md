@@ -236,14 +236,15 @@ POST /api/v1/admin/auth/login  {username, password}
 | 从 env 导入 | 把 env 里**非空**的凭据加密落库（`import-env`），用于从「env 兜底」平滑迁到「DB 主路径」；导入后该 provider 以库为准，env 残留不再覆盖。env 全空 → 422 `channel.env_empty` |
 | 测试凭据 | 用当前凭据向 IM 换 token / 验签，返回延迟与错误，落审计 |
 | 绑定管理 | 平台页**只读列表**（按 provider / target / owner 过滤）。绑定写入口已收敛到 **agent 详情页的渠道 tab**（S3/S4），平台页不代配、不改绑定；解绑仍是**软解绑**（`enabled=false`，不物删） |
-| 身份管理 | 列表（按 provider / user / trusted 过滤）；改 `trusted`（是否允许该外部用户驱动 agent）与 `display_name`；删除映射 |
+| 身份管理 | 列表（按 provider / user / trusted 过滤，显示来源 manual/code/inbound）；`PATCH /admin/channels/identities/{id}` 改 `trusted`（是否允许该外部用户驱动 agent）与 `display_name`，`DELETE` 解除映射。**还有启用中的单聊绑定时解除 → 409 `channel.identity_in_use`**（先解绑会话，避免留下指不到人的绑定） |
+| 配对码管理 | 管理员替 owner 生成：`POST /admin/agents/{id}/channels/link-codes`（10 分钟、一次性、明文只回一次）；`DELETE .../link-codes/{code}` 撤销未使用的码。owner 自己生成走 `/my/agents/{id}/channels/link-codes` |
 | 投递账本 | `event_delivery` 只读（`consumer_kind in feishu/wecom`）+ 单条重试（S5） |
 | 房间投影 | `GET /rooms` 供绑定目标下拉：管理员房间只读投影 `{id,name,owner_user_id,agent_count}`（隐藏前置缺口） |
 
-- **权限复用通知域**：读接口走 `notification:notification:read`；**凭据写接口要求 principal 具备 `notification:*` 段级通配**（超管 `*` 直通，operator 的 `notification:notification:write` 不自动包含段级通配）。**不新增权限点、不新增迁移**。
+- **权限复用通知域**：读接口走 `notification:notification:read`；**凭据写接口要求 principal 具备 `notification:*` 段级通配**（超管 `*` 直通，operator 的 `notification:notification:write` 不自动包含段级通配）；**身份写（trusted / 解除映射）走 `notification:notification:write`**，不要求段级通配——它改的是映射关系，不碰平台密钥。**不新增权限点、不新增迁移**。
 - **镜像策略（reply_mode）**：`mirror`（镜像回复原样投回）/ `mention_only`（仅被 @ 时回）/ `off`（不回）。**与房间的「房间回复模式」（mention/digest）不是一回事**，页面与 API 一律叫「镜像策略」。
 - **绑定单选激活**：同一出站目标同一时刻只有一条启用中的出站绑定（`ux_channel_binding_active_outbound`）；同一外部会话同一时刻只有一条启用中的入站绑定（`ux_channel_binding_active_inbound`）。并发切换靠库挡住，前端冲突提示即可。
-- **审计**（`shared/audit/actions.py`，detail 不含密钥）：`channel.app.update` / `channel.app.import_env` / `channel.app.test` / `channel.bind` / `channel.unbind` / `channel.binding.update` / `channel.identity.link` / `channel.identity.trust`。
+- **审计**（`shared/audit/actions.py`，detail 不含密钥）：`channel.app.update` / `channel.app.import_env` / `channel.app.test` / `channel.bind` / `channel.unbind` / `channel.binding.update` / `channel.identity.link` / `channel.identity.trust` / `channel.identity.unlink` / `channel.link_code.create` / `channel.link_code.revoke`。**配对码本身（code）绝不进审计 detail**。
 - **回显一律 `Cache-Control: no-store`**：`app_id` 掩码、`secret_hint`（末 4 位）、各 `has_*` 布尔，绝不回明文。
 
 ### 3.5 数据接口管理（datasource）

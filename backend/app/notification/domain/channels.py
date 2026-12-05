@@ -37,6 +37,9 @@ __all__ = [
     "CHANNEL_APP_STATE_ENABLED",
     "CHANNEL_APP_STATE_UNCONFIGURED",
     "CHANNEL_BINDING_DIRECTIONS",
+    "CHANNEL_LINK_CODE_ALPHABET",
+    "CHANNEL_LINK_CODE_LENGTH",
+    "CHANNEL_LINK_CODE_TTL_MINUTES",
     "CHANNEL_PROVIDERS",
     "CHANNEL_TARGET_TYPES",
     "FEISHU_CHANNEL",
@@ -56,6 +59,9 @@ __all__ = [
     "ChannelBinding",
     "ChannelBindingConflict",
     "ChannelIdentity",
+    "ChannelIdentityInUse",
+    "ChannelLinkCode",
+    "ChannelLinkCodeInvalid",
     "ChannelNotConfigured",
     "ChannelProviderUnconfigured",
     "ChannelSignatureRejected",
@@ -68,6 +74,7 @@ __all__ = [
     "ProviderSpec",
     "external_type_for_target",
     "feishu_origin",
+    "normalize_link_code",
     "provider_spec",
     "target_type_for_external",
 ]
@@ -118,6 +125,27 @@ TARGET_TYPE_USER = "user"
 TARGET_TYPE_GROUP = "group"
 CHANNEL_TARGET_TYPES = (TARGET_TYPE_USER, TARGET_TYPE_GROUP)
 _EXTERNAL_TYPE_BY_TARGET = {TARGET_TYPE_USER: "user", TARGET_TYPE_GROUP: "chat"}
+
+#: 配对码字母表：去掉易混的 `0/O/1/I`，统一大写（设计 §3.2 / glossary「配对码」）。
+#: 32 字符 × 12 位 ≈ 60 bit，10 分钟有效期内不可暴力猜中。
+CHANNEL_LINK_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+CHANNEL_LINK_CODE_LENGTH = 12
+#: 短期 bearer secret；过期不续，撤销即删行（设计 §3.2）
+CHANNEL_LINK_CODE_TTL_MINUTES = 10
+
+
+def normalize_link_code(text: str) -> str | None:
+    """把一条消息文本识别成配对码；不像码就返回 `None`（走普通入站判定）。
+
+    只认「整条消息就是码」——不做前缀解析：任何更宽松的匹配都会让正常聊天里
+    恰好出现的字母串被当成 bearer secret 消费掉。
+    """
+    candidate = (text or "").strip().upper()
+    if len(candidate) != CHANNEL_LINK_CODE_LENGTH:
+        return None
+    if any(char not in CHANNEL_LINK_CODE_ALPHABET for char in candidate):
+        return None
+    return candidate
 
 
 def external_type_for_target(target_type: str) -> str:
@@ -201,6 +229,8 @@ class ChannelBinding:
     updated_at: datetime | None = None
     #: 绑定主人的登录名（管理端列表的 join 投影；入站判定用 owner_user_id）
     owner_username: str | None = None
+    #: 配置来源：manual（管理员代配）/ code（配对码）/ inbound（入站自动建）
+    source: str = "manual"
 
     @property
     def accepts_inbound(self) -> bool:
@@ -230,6 +260,36 @@ class ChannelIdentity:
     created_at: datetime | None = None
     #: 平台用户登录名（管理端列表的 join 投影）
     username: str | None = None
+    #: manual（管理员代配）/ code（配对码）/ inbound（入站自动建）
+    source: str = "manual"
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelLinkCode:
+    """一次性配对码（`channel_link_code` 行，设计 §3.2）。
+
+    码本身就是 bearer secret：创建时回显一次，之后任何列表/详情/审计都不出现。
+    这里保留明文是因为消费时要按主键查行（库里也是明文码）——每次查询都走
+    `code` 主键，不联表（飞书回调 3 秒预算）。
+    """
+
+    code: str
+    provider: str
+    user_id: UUID
+    target_kind: str
+    target_id: str
+    external_type: str  # chat（群）| user（单聊）
+    expires_at: datetime
+    binding_id: int | None = None
+    consumed_at: datetime | None = None
+    created_at: datetime | None = None
+
+    def is_usable(self, *, provider: str, now: datetime) -> bool:
+        return (
+            self.provider == provider
+            and self.consumed_at is None
+            and self.expires_at > now
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -429,4 +489,22 @@ class ChannelProviderUnconfigured(DomainError):
     """
 
     code = "channel.provider_unconfigured"
+    http_status = 409
+
+
+class ChannelLinkCodeInvalid(DomainError):
+    """配对码不存在 / 已过期 / 已消费 / provider 不匹配：一律按无效处理。
+
+    入站链路把它翻成固定文案的拒收，不区分具体原因——区分了等于给暴力猜测
+    一个免费的口径探测器。
+    """
+
+    code = "channel.link_code_invalid"
+    http_status = 404
+
+
+class ChannelIdentityInUse(DomainError):
+    """身份还挂着启用中的「单聊」绑定，先解绑再解除映射。"""
+
+    code = "channel.identity_in_use"
     http_status = 409

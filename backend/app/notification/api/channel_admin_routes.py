@@ -33,6 +33,11 @@ from app.notification.application.channel_apps import (
     describe_app,
     resolve,
 )
+from app.notification.application.channel_identities import (
+    DeleteIdentity,
+    SetIdentity,
+    identity_write_item,
+)
 from app.notification.domain.channels import provider_spec
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
@@ -49,8 +54,21 @@ router = APIRouter(
 )
 
 READ_PERMISSION = "notification:notification:read"
+IDENTITY_WRITE_PERMISSION = "notification:notification:write"
 
 _ReadDep = Annotated[AdminPrincipal, Depends(require_admin(READ_PERMISSION))]
+_IdentityWriteDep = Annotated[
+    AdminPrincipal, Depends(require_admin(IDENTITY_WRITE_PERMISSION))
+]
+
+
+class IdentityUpdateBody(BaseModel):
+    """只改传了的字段（设计 §4.2 身份写：trusted / display_name）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    trusted: bool | None = None
+    display_name: str | None = Field(default=None, max_length=255)
 
 
 def _checked_provider(provider: str | None) -> str | None:
@@ -144,6 +162,73 @@ async def list_channel_identities(
             page_size=page_size,
         ).execute()
     return api_ok(data)
+
+
+@router.patch("/identities/{identity_id}")
+async def update_channel_identity(
+    identity_id: int,
+    body: IdentityUpdateBody,
+    response: Response,
+    admin: _IdentityWriteDep,
+):
+    """改信任状态 / 展示名。信任 = 允许这个外部账号驱动 owner 的 agent。"""
+    _no_store(response)
+    fields = body.model_fields_set
+    async with session_scope() as session:
+        before, after = await SetIdentity(session).execute(
+            identity_id,
+            trusted=body.trusted if "trusted" in fields else None,
+            update_name="display_name" in fields,
+            display_name=body.display_name,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="channel.identity.trust",
+                subject_type="channel_identity",
+                subject_id=str(identity_id),
+                result="success",
+                detail={
+                    "provider": after.channel,
+                    "before": {
+                        "trusted": before.trusted,
+                        "display_name": before.display_name,
+                    },
+                    "after": {
+                        "trusted": after.trusted,
+                        "display_name": after.display_name,
+                    },
+                },
+            ),
+        )
+    return api_ok({"identity": identity_write_item(after)})
+
+
+@router.delete("/identities/{identity_id}")
+async def delete_channel_identity(
+    identity_id: int,
+    response: Response,
+    admin: _IdentityWriteDep,
+):
+    """解除身份映射；还挂着启用中的单聊绑定则 409（先解绑，避免留下半截授权）。"""
+    _no_store(response)
+    async with session_scope() as session:
+        identity = await DeleteIdentity(session).execute(identity_id)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="channel.identity.unlink",
+                subject_type="channel_identity",
+                subject_id=str(identity_id),
+                result="success",
+                detail={"provider": identity.channel, "user_id": str(identity.user_id)},
+            ),
+        )
+    return api_ok({"deleted": identity_id})
 
 
 @router.get("/status")

@@ -968,7 +968,7 @@ consumed_at   timestamptz    NULL      -- 非空即已用
 created_at    timestamptz
 ```
 
-索引：`ix_channel_link_code_expiry(provider, expires_at)`、`ix_channel_link_code_user(user_id, created_at DESC)`。
+索引：`ix_channel_link_code_provider_expires(provider, expires_at)`、`ix_channel_link_code_user_created(user_id, created_at)`。
 设计见 `docs/design/channel-config-surface.md` §3.2。
 
 ### channel_binding（外部 IM 会话 ↔ 平台目标的绑定）

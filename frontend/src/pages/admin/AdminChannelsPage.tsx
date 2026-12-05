@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import { useState } from "react";
@@ -9,6 +9,14 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeaderRow, CardTitle } from "@/components/ui/card";
 import { CopyButton } from "@/components/ui/copy-button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Pagination } from "@/components/ui/pagination";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
@@ -20,11 +28,14 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import {
+  deleteAdminChannelIdentity,
   fetchAdminChannelApps,
   fetchAdminChannelBindings,
   fetchAdminChannelIdentities,
   fetchAdminChannelStatus,
+  updateAdminChannelIdentity,
   type AdminChannelApp,
+  type AdminChannelIdentity,
   type ChannelAppSource,
   type ChannelAppState,
 } from "@/lib/admin-api";
@@ -58,6 +69,12 @@ const REPLY_MODE_LABEL: Record<string, string> = {
   mirror: "镜像回复",
   mention_only: "仅被 @ 时",
   off: "不回复",
+};
+
+const IDENTITY_SOURCE_LABEL: Record<string, string> = {
+  manual: "手工",
+  code: "配对码",
+  inbound: "入站",
 };
 
 function shortId(value: string, length = 8): string {
@@ -127,6 +144,7 @@ export function AdminChannelsPage() {
   const [bindingSize, setBindingSize] = useState(20);
   const [identityPage, setIdentityPage] = useState(1);
   const [identitySize, setIdentitySize] = useState(20);
+  const [pendingUnlink, setPendingUnlink] = useState<AdminChannelIdentity | null>(null);
 
   const apps = useQuery({
     queryKey: ["admin", "channels", "apps"],
@@ -149,6 +167,20 @@ export function AdminChannelsPage() {
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ["admin", "channels"] });
   };
+
+  const trust = useMutation({
+    mutationFn: (row: AdminChannelIdentity) =>
+      updateAdminChannelIdentity(row.id, { trusted: !row.trusted }),
+    onSuccess: refresh,
+  });
+
+  const unlink = useMutation({
+    mutationFn: (id: number) => deleteAdminChannelIdentity(id),
+    onSuccess: () => {
+      setPendingUnlink(null);
+      refresh();
+    },
+  });
 
   return (
     <div className="space-y-4">
@@ -322,8 +354,10 @@ export function AdminChannelsPage() {
                         <TableHead>外部用户</TableHead>
                         <TableHead>渠道</TableHead>
                         <TableHead>平台账号</TableHead>
+                        <TableHead>来源</TableHead>
                         <TableHead>信任</TableHead>
                         <TableHead>绑定时间</TableHead>
+                        <TableHead className="w-[132px]" />
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -338,6 +372,9 @@ export function AdminChannelsPage() {
                           <TableCell className="text-xs">
                             {row.username ?? shortId(row.user_id)}
                           </TableCell>
+                          <TableCell className="text-xs text-muted-foreground">
+                            {IDENTITY_SOURCE_LABEL[row.source] ?? row.source}
+                          </TableCell>
                           <TableCell>
                             <Badge
                               variant={row.trusted ? "secondary" : "outline"}
@@ -349,11 +386,36 @@ export function AdminChannelsPage() {
                           <TableCell className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">
                             {formatBeijingTime(row.created_at, { date: true })}
                           </TableCell>
+                          <TableCell className="text-right">
+                            <div className="flex justify-end gap-1">
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={trust.isPending}
+                                onClick={() => trust.mutate(row)}
+                              >
+                                {row.trusted ? "取消信任" : "信任"}
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                className="text-destructive"
+                                onClick={() => setPendingUnlink(row)}
+                              >
+                                解除
+                              </Button>
+                            </div>
+                          </TableCell>
                         </TableRow>
                       ))}
                     </TableBody>
                   </Table>
                 )}
+                {(trust.error as Error | null) || (unlink.error as Error | null) ? (
+                  <p className="px-4 py-2 text-xs text-destructive">
+                    {((trust.error ?? unlink.error) as Error).message}
+                  </p>
+                ) : null}
                 <Pagination
                   pagination={identities.data?.pagination}
                   onChange={setIdentityPage}
@@ -368,6 +430,31 @@ export function AdminChannelsPage() {
           </Card>
         </TabsContent>
       </Tabs>
+
+      <Dialog open={pendingUnlink !== null} onOpenChange={(open) => !open && setPendingUnlink(null)}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle>解除身份映射</DialogTitle>
+            <DialogDescription>
+              {pendingUnlink
+                ? `${pendingUnlink.external_name || pendingUnlink.external_user_id} 之后发的消息会被拒收，直到重新配对。会话绑定不受影响。`
+                : null}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setPendingUnlink(null)}>
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={unlink.isPending}
+              onClick={() => pendingUnlink && unlink.mutate(pendingUnlink.id)}
+            >
+              解除
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

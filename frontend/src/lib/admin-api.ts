@@ -3143,6 +3143,7 @@ export interface AdminChannelIdentity {
   user_id: string;
   username: string | null;
   trusted: boolean;
+  source: string;
   created_at: string | null;
 }
 
@@ -3222,6 +3223,34 @@ export function fetchAdminChannelIdentities(query: AdminChannelIdentityQuery = {
 
 export function fetchAdminChannelStatus() {
   return adminRequest<AdminChannelStatus>("GET", "/admin/channels/status");
+}
+
+/** 身份写回显（后端 S5 `identity_write_item`）：外部 id 只有掩码。 */
+export interface AdminChannelIdentityWrite {
+  id: number;
+  provider: string;
+  external_user_id_masked: string;
+  display_name: string | null;
+  trusted: boolean;
+  source: string;
+  user_id: string;
+  username: string | null;
+  created_at: string | null;
+}
+
+export function updateAdminChannelIdentity(
+  id: number,
+  patch: { trusted?: boolean; display_name?: string | null }
+) {
+  return adminRequest<{ identity: AdminChannelIdentityWrite }>(
+    "PATCH",
+    `/admin/channels/identities/${id}`,
+    patch
+  );
+}
+
+export function deleteAdminChannelIdentity(id: number) {
+  return adminRequest<{ deleted: number }>("DELETE", `/admin/channels/identities/${id}`);
 }
 
 /* ---------------- agent 渠道绑定写面（/admin/agents/{id}/channels，S3） ---------------- */

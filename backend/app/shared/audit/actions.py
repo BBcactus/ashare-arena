@@ -139,6 +139,12 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "channel.bind": "给 Agent 新增渠道绑定（多 IM 单选：开新关旧）",
     "channel.unbind": "解绑 Agent 的渠道绑定（软解绑，行保留）",
     "channel.binding.update": "修改渠道绑定（镜像策略 / 启停 / 展示名）",
+    # ---- 配对码与身份写（S5，design/channel-config-surface.md §4.6）----
+    "channel.link_code.create": "生成渠道配对码（码本身不进审计）",
+    "channel.link_code.revoke": "撤销未使用的渠道配对码",
+    "channel.identity.link": "入站配对码建立外部身份映射",
+    "channel.identity.trust": "修改外部身份的可信状态 / 展示名",
+    "channel.identity.unlink": "解除外部身份映射（绑定行保留）",
     "room.noop": "Agent 跳过群聊摘要（显式不回）",
     "room.reply_mode": "修改群聊唤醒口径",
     "turn.cancel": "撤销唤醒回合",

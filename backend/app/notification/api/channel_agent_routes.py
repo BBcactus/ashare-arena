@@ -32,6 +32,11 @@ from app.notification.application.channel_bindings import (
     UpdateBinding,
     binding_item,
 )
+from app.notification.application.channel_identities import (
+    IssueLinkCode,
+    LinkCodeIssued,
+    RevokeLinkCode,
+)
 from app.notification.domain.channels import target_type_for_external
 from app.notification.infrastructure.channel_repository import SqlChannelRepository
 from app.shared.audit.records import AuditRecord
@@ -40,6 +45,7 @@ from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import NotFound
 from app.shared.kernel.query import reject_unknown_query_params
+from app.shared.kernel.time import to_beijing_iso
 
 router = APIRouter(
     prefix="/api/v1/admin/agents/{agent_id}/channels",
@@ -352,3 +358,155 @@ async def delete_my_agent_channel_binding(
             ),
         )
     return api_ok({"binding": binding_item(binding)})
+
+
+class LinkCodeCreateBody(BaseModel):
+    """生成配对码：只定渠道和会话类型，外部 id 由「消息从哪来」决定。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = Field(min_length=1, max_length=32)
+    #: user = 单聊（open_id）/ chat = 群（chat_id），与绑定表的 external_type 同口径
+    external_type: str = Field(min_length=1, max_length=16)
+
+
+def _link_code_item(issued: LinkCodeIssued) -> dict:
+    """配对码是 bearer secret：只在这里（创建响应）回一次原文，列表永不回。"""
+    return {
+        "code": issued.code,
+        "provider": issued.provider,
+        "external_type": issued.external_type,
+        "expires_at": to_beijing_iso(issued.expires_at),
+        "deep_link": issued.deep_link,
+    }
+
+
+@router.post("/link-codes")
+async def create_agent_link_code(
+    agent_id: UUID,
+    body: LinkCodeCreateBody,
+    response: Response,
+    admin: _WriteDep,
+):
+    """管理员替 owner 生成一次性配对码（把码发到目标会话即可完成绑定）。"""
+    _no_store(response)
+    async with session_scope() as session:
+        issued = await IssueLinkCode(session).execute(
+            agent_id,
+            provider=body.provider,
+            external_type=body.external_type,
+            actor_id=admin.user.id,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="channel.link_code.create",
+                subject_type="channel_link_code",
+                # 配对码本身绝不进审计（bearer secret），只记归属与用途
+                subject_id=str(agent_id),
+                result="success",
+                detail={
+                    "agent_id": str(agent_id),
+                    "provider": issued.provider,
+                    "external_type": issued.external_type,
+                    "expires_at": to_beijing_iso(issued.expires_at),
+                },
+            ),
+        )
+    return api_ok({"link_code": _link_code_item(issued)})
+
+
+@router.delete("/link-codes/{code}")
+async def revoke_agent_link_code(
+    agent_id: UUID,
+    code: str,
+    response: Response,
+    admin: _WriteDep,
+):
+    """撤销未使用的配对码；已消费/已过期/不存在都回同一个 404。"""
+    _no_store(response)
+    async with session_scope() as session:
+        owner = await SqlChannelRepository(session).agent_owner(agent_id)
+        if owner is None:
+            raise NotFound("agent 不存在", code="agent.not_owned")
+        await RevokeLinkCode(session).execute(agent_id, code, user_id=owner)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="channel.link_code.revoke",
+                subject_type="channel_link_code",
+                subject_id=str(agent_id),
+                result="success",
+                detail={"agent_id": str(agent_id)},
+            ),
+        )
+    return api_ok({"revoked": True})
+
+
+@owner_router.post("/link-codes")
+async def create_my_agent_link_code(
+    agent_id: UUID,
+    body: LinkCodeCreateBody,
+    response: Response,
+    user: _OwnerDep,
+):
+    """owner 自己生成配对码：不知道 open_id 也能把当前会话连到自己的 agent。"""
+    _no_store(response)
+    async with session_scope() as session:
+        await _require_own_agent(session, user, agent_id)
+        issued = await IssueLinkCode(session).execute(
+            agent_id,
+            provider=body.provider,
+            external_type=body.external_type,
+            actor_id=user.user.id,
+            owner_only_user_id=user.user.id,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=user.username,
+                action="channel.link_code.create",
+                subject_type="channel_link_code",
+                subject_id=str(agent_id),
+                result="success",
+                detail={
+                    "agent_id": str(agent_id),
+                    "provider": issued.provider,
+                    "external_type": issued.external_type,
+                    "expires_at": to_beijing_iso(issued.expires_at),
+                },
+            ),
+        )
+    return api_ok({"link_code": _link_code_item(issued)})
+
+
+@owner_router.delete("/link-codes/{code}")
+async def revoke_my_agent_link_code(
+    agent_id: UUID,
+    code: str,
+    response: Response,
+    user: _OwnerDep,
+):
+    """撤销自己的、未使用的配对码。"""
+    _no_store(response)
+    async with session_scope() as session:
+        await _require_own_agent(session, user, agent_id)
+        await RevokeLinkCode(session).execute(agent_id, code, user_id=user.user.id)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=user.username,
+                action="channel.link_code.revoke",
+                subject_type="channel_link_code",
+                subject_id=str(agent_id),
+                result="success",
+                detail={"agent_id": str(agent_id)},
+            ),
+        )
+    return api_ok({"revoked": True})

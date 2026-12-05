@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 
 from fastapi import APIRouter, Request
@@ -24,7 +25,8 @@ from app.agent.infrastructure.sql_repository import (
     SqlConversationRepository,
 )
 from app.core.config import settings
-from app.notification.application.channel_apps import resolve
+from app.notification.application.channel_apps import ResolvedApp, resolve
+from app.notification.application.channel_identities import PairByLinkCode
 from app.notification.application.feishu_inbound import HandleFeishuInbound
 from app.notification.domain.channels import (
     FEISHU_CHANNEL,
@@ -42,6 +44,7 @@ from app.notification.infrastructure.feishu_callback import (
     FeishuChallenge,
     FeishuIgnored,
 )
+from app.notification.infrastructure.feishu_outbound import FeishuClient
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.application.publish import PublishEvent
@@ -52,16 +55,24 @@ from app.shared.kernel.trace import new_trace_id
 
 router = APIRouter(prefix="/api/v1", tags=["channel"])
 
-async def _adapter() -> FeishuCallbackAdapter:
-    """当前生效凭据（database 优先、env 兜底）→ 验签适配器。
+logger = logging.getLogger(__name__)
 
-    每次回调都解析一次：页面改凭据后立即生效，不依赖重启。凭据不全（含主密钥
-    缺失）回 503 `channel.not_configured`，不接无法验签的请求。
-    """
+async def _resolve_app():
+    """当前生效凭据（database 优先、env 兜底）；不完整/未启用 → 503。"""
     async with session_scope() as session:
         app = await resolve(session, FEISHU_CHANNEL, config=settings)
     if not app.configured or not app.enabled:
         raise ChannelNotConfigured("飞书回调凭据未配置或未启用")
+    return app
+
+
+async def _adapter() -> FeishuCallbackAdapter:
+    """当前生效凭据 → 验签适配器。
+
+    每次回调都解析一次：页面改凭据后立即生效，不依赖重启。凭据不全（含主密钥
+    缺失）回 503 `channel.not_configured`，不接无法验签的请求。
+    """
+    app = await _resolve_app()
     return FeishuCallbackAdapter(
         FeishuAppConfig(
             app_id=app.app_id,
@@ -83,7 +94,15 @@ async def feishu_events(request: Request):
     headers: Mapping[str, str] = request.headers
     trace_id = request.headers.get("x-trace-id") or new_trace_id()
 
-    decoded = (await _adapter()).receive(raw_body=raw_body, headers=headers)
+    app = await _resolve_app()
+    decoded = FeishuCallbackAdapter(
+        FeishuAppConfig(
+            app_id=app.app_id,
+            verification_token=app.verification_token,
+            encrypt_key=app.encrypt_key,
+            signature_tolerance_seconds=settings.feishu_signature_tolerance_seconds,
+        )
+    ).receive(raw_body=raw_body, headers=headers)
     if isinstance(decoded, FeishuChallenge):
         # 配置回调地址时的一次性握手：原样回，不落库、不发事件
         return JSONResponse({"challenge": decoded.challenge})
@@ -105,14 +124,18 @@ async def feishu_events(request: Request):
                 )
         return api_ok({"status": "ignored", "reason": decoded.reason})
 
-    return await _dispatch(decoded, trace_id=trace_id)
+    return await _dispatch(decoded, trace_id=trace_id, app=app)
 
 
-async def _dispatch(message: InboundMessage, *, trace_id: str):
+async def _dispatch(message: InboundMessage, *, trace_id: str, app: ResolvedApp | None = None):
+    paired_agent_name: str | None = None
+    paired_agent_id: str | None = None
+    fact: dict = {}
     async with session_scope() as session:
+        repository = SqlChannelRepository(session)
         try:
             plan = await HandleFeishuInbound(
-                SqlChannelRepository(session)
+                repository, pairing=PairByLinkCode(repository)
             ).execute(message)
         except InboundRejected as exc:
             # session_scope 遇异常会 rollback；审计要留下，所以先提交再抛
@@ -132,34 +155,70 @@ async def _dispatch(message: InboundMessage, *, trace_id: str):
             await session.commit()
             raise
 
-        if plan.action == INBOUND_ACTION_IGNORE:
+        if plan.action == INBOUND_ACTION_IGNORE and plan.reason == "paired":
+            # 配对成功：审计只记「谁连上了哪个 agent」，配对码本身绝不进 detail
+            # （bearer secret）。回执尽力发，失败不影响已建立的绑定。
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="owner",
+                    actor_id=str(plan.user_id),
+                    action="channel.identity.link",
+                    result="success",
+                    subject_type="channel_identity",
+                    subject_id=message.sender_external_id,
+                    trace_id=trace_id,
+                    detail={
+                        "channel": message.channel,
+                        "chat_id": message.chat_id,
+                        "chat_type": message.chat_type,
+                        "agent_id": str(plan.agent_id) if plan.agent_id else None,
+                    },
+                ),
+            )
+            # 回执在事务提交后再发：发送耗时不占着数据库连接，也避免飞书超时
+            # 重投时第二个请求看到「码已消费」而误报无效。
+            paired_agent_name = plan.content
+            paired_agent_id = str(plan.agent_id) if plan.agent_id else None
+
+        elif plan.action == INBOUND_ACTION_IGNORE:
             # 归一化后仍不构成指令（bot 已在上层丢；这里是空文本一类）
             return api_ok({"status": "ignored", "reason": plan.reason})
 
-        fact = await _deliver(plan, message, trace_id=trace_id, session=session)
-        await audit_record(
-            session,
-            AuditRecord(
-                actor_type="owner",
-                actor_id=str(plan.user_id),
-                action="channel.inbound",
-                result="success",
-                subject_type="chat_message",
-                subject_id=str(fact["message_id"]),
-                trace_id=trace_id,
-                detail={
-                    "channel": message.channel,
-                    "chat_id": message.chat_id,
-                    "external_message_id": message.external_message_id,
-                    "origin": plan.origin,
-                    "agent_id": str(plan.agent_id) if plan.agent_id else None,
-                    "room_id": plan.room_id,
-                    "targets": [str(a) for a in (fact["targets"] or [])],
-                    "deduped": fact["deduped"],
-                },
-            ),
+        else:
+            fact = await _deliver(plan, message, trace_id=trace_id, session=session)
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="owner",
+                    actor_id=str(plan.user_id),
+                    action="channel.inbound",
+                    result="success",
+                    subject_type="chat_message",
+                    subject_id=str(fact["message_id"]),
+                    trace_id=trace_id,
+                    detail={
+                        "channel": message.channel,
+                        "chat_id": message.chat_id,
+                        "external_message_id": message.external_message_id,
+                        "origin": plan.origin,
+                        "agent_id": str(plan.agent_id) if plan.agent_id else None,
+                        "room_id": plan.room_id,
+                        "targets": [str(a) for a in (fact["targets"] or [])],
+                        "deduped": fact["deduped"],
+                    },
+                ),
+            )
+    # 事务已提交（session_scope 正常退出）再发回执 / 组装响应
+    if paired_agent_name is not None:
+        await _send_paired_receipt(message, agent_name=paired_agent_name, app=app)
+        return api_ok(
+            {
+                "status": "paired",
+                "agent_id": paired_agent_id,
+                "agent_name": paired_agent_name,
+            }
         )
-    # 事务已提交（session_scope 正常退出）再组装响应
     return api_ok(
         {
             "status": "accepted",
@@ -168,6 +227,29 @@ async def _dispatch(message: InboundMessage, *, trace_id: str):
             "woken_agents": fact["woken_agents"],
         }
     )
+
+
+async def _send_paired_receipt(
+    message: InboundMessage, *, agent_name: str, app: ResolvedApp | None
+) -> None:
+    """回「已连接：<agent 名>」；这是配对链路唯一的出站消息，不经过 dispatcher。"""
+    if app is None or not app.secret:
+        return
+    client = FeishuClient(
+        app_id=app.app_id,
+        app_secret=app.secret,
+        base_url=settings.feishu_api_base,
+    )
+    try:
+        await client.send_text(
+            receive_id=message.chat_id,
+            receive_id_type="chat_id",
+            text=f"已连接：{agent_name}",
+        )
+    except Exception:  # noqa: BLE001 — 回执失败不回滚绑定，也不暴露凭据
+        logger.warning("feishu paired receipt failed chat_id=%s", message.chat_id)
+    finally:
+        await client.aclose()
 
 
 async def _deliver(plan: InboundPlan, message: InboundMessage, *, trace_id: str, session) -> dict:
