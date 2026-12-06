@@ -14,6 +14,7 @@ from __future__ import annotations
 import io
 import re
 import zipfile
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +37,9 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-05 自主进化片 B 新增 agent 自设交易规则 rule_add / rule_list / rule_remove：82 → 85。
 #: 2026-12-07 审计缺口 #1 新增「为什么没叫醒我」查询 wake_skip_list：85 → 86。
 #: 2026-12-07 审计缺口 #12 新增相对强度 relative_strength_get（单票 + 榜单）：86 → 87。
-EXPECTED_TOOL_COUNT = 87
+#: 2026-12-07 审计缺口 #14 新增板块概况 / 板块资金历史：87 → 89
+#: （#11 指数 K 线/分时扩展进已有 kline_get / minute_get，不增工具）。
+EXPECTED_TOOL_COUNT = 89
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -101,6 +104,9 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "agent_config_request": ("POST", "/api/v1/agent/config-requests"),
     # 自主进化 Phase 3 片 C：检索自己的主题记忆（只读）
     "memory_search": ("GET", "/api/v1/agents/{agent_id}/memory/search"),
+    # 审计缺口 #14：板块概况 + 板块资金历史（#11 指数 K 线/分时复用 kline_get/minute_get）
+    "sector_profile_get": ("GET", "/api/v1/market/sector/{sector_code}/profile"),
+    "sector_flow_history_get": ("GET", "/api/v1/market/sector/{sector_code}/flow-history"),
 }
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
@@ -114,6 +120,8 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "stock_get": {"code": "600519"},
     "relative_strength_get": {"code": "600519"},
     "sector_members_get": {"code": "BK0475"},
+    "sector_profile_get": {"code": "BK0475"},
+    "sector_flow_history_get": {"code": "BK0475"},
     "seal_snapshot_get": {"code": "002199"},
     "agenda_done": {"agenda_id": 1},
     "note_add": {"claim": "缩量回踩", "evidence": "stub", "confidence": 0.5},
@@ -196,7 +204,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 87
+    assert EXPECTED_TOOL_COUNT == 89
 
 
 async def test_all_new_tools_registered() -> None:
@@ -545,6 +553,93 @@ async def test_quote_get_market_qualified_stock_still_quotes(calls: _Recorder) -
     assert result["fact"]["name"] == "平安银行"
     assert result["gap"] is None
     assert calls.calls[-1]["params"] == {"codes": "000001"}
+
+
+# --------------------------------------------- 指数 K 线 / 分时（审计缺口 #11）
+
+
+@pytest.mark.parametrize(
+    ("code", "key"),
+    [
+        ("sh", "sh"),
+        ("hs300", "hs300"),
+        ("上证指数", "sh"),
+        ("sh000001", "sh"),
+        ("000001.SH", "sh"),
+        ("399001.SZ", "sz"),
+        ("100.HSI", "100.HSI"),
+    ],
+)
+async def test_kline_get_index_aliases_route_to_index_endpoint(
+    calls: _Recorder, code: str, key: str
+) -> None:
+    await mcp_server.kline_get(code=code, period="1w", count=30)
+    assert calls.calls[-1]["path"] == f"/api/v1/market/index/{key}/kline"
+    # 指数不复权，不把 adjust 透给上游
+    assert calls.calls[-1]["params"] == {"period": "1w", "count": 30}
+
+
+async def test_kline_get_bare_six_digit_stays_stock(calls: _Recorder) -> None:
+    """裸 000001 是同码个股平安银行，不能被指数别名抢走。"""
+    await mcp_server.kline_get(code="000001")
+    assert calls.calls[-1]["path"] == "/api/v1/market/kline/000001"
+    assert calls.calls[-1]["params"] == {"period": "1d", "count": 100, "adjust": "qfq"}
+
+
+async def test_minute_get_index_passes_granularity_and_window(calls: _Recorder) -> None:
+    await mcp_server.minute_get(
+        code="hs300", granularity=5, count=200, trade_date=date(2026, 12, 4)
+    )
+    assert calls.calls[-1]["path"] == "/api/v1/market/index/hs300/minute"
+    assert calls.calls[-1]["params"] == {
+        "granularity": "5",
+        "trade_date": "2026-12-04",
+        "count": 200,
+    }
+
+
+async def test_minute_get_index_one_minute_omits_optional_params(calls: _Recorder) -> None:
+    await mcp_server.minute_get(code="sh")
+    assert calls.calls[-1]["path"] == "/api/v1/market/index/sh/minute"
+    assert calls.calls[-1]["params"] == {"granularity": "1"}
+
+
+@pytest.mark.parametrize("granularity", [2, 3, 4])
+async def test_minute_get_rejects_unsupported_granularity(
+    calls: _Recorder, granularity: int
+) -> None:
+    result = await mcp_server.minute_get(code="sh", granularity=granularity)
+    assert calls.calls == []
+    assert "[invalid_argument.unsupported]" in result["gap"]
+
+
+async def test_minute_get_stock_rejects_five_minute(calls: _Recorder) -> None:
+    """个股只有 1 分钟分时；5 分钟是指数专属，别静默换成别的口径。"""
+    result = await mcp_server.minute_get(code="600519", granularity=5)
+    assert calls.calls == []
+    assert "[invalid_argument.unsupported]" in result["gap"]
+    assert "指数" in result["gap"]
+
+
+async def test_minute_get_stock_rejects_count(calls: _Recorder) -> None:
+    result = await mcp_server.minute_get(code="600519", count=10)
+    assert calls.calls == []
+    assert "[invalid_argument.unsupported]" in result["gap"]
+
+
+# --------------------------------------- 板块概况 / 资金历史（审计缺口 #14）
+
+
+async def test_sector_profile_defaults_to_60_days(calls: _Recorder) -> None:
+    await mcp_server.sector_profile_get(code="BK0475")
+    assert calls.calls[-1]["path"] == "/api/v1/market/sector/BK0475/profile"
+    assert calls.calls[-1]["params"] == {"days": 60}
+
+
+async def test_sector_flow_history_passes_days(calls: _Recorder) -> None:
+    await mcp_server.sector_flow_history_get(code="BK0475", days=30)
+    assert calls.calls[-1]["path"] == "/api/v1/market/sector/BK0475/flow-history"
+    assert calls.calls[-1]["params"] == {"days": 30}
 
 
 

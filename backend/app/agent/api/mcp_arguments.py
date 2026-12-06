@@ -63,6 +63,11 @@ TOOL_ARGUMENT_ALIASES: dict[str, dict[str, str]] = {
     },
     # 板块涨速同理：参数是板块代码，agent 会写 board_code/sector_code。
     "sector_speed_get": {"board_code": "code", "sector_code": "code"},
+    # 板块概况 / 资金历史：同一套板块代码叫法。
+    "sector_profile_get": {"board_code": "code", "sector_code": "code"},
+    "sector_flow_history_get": {"board_code": "code", "sector_code": "code"},
+    # 分时周期 agent 会写 interval/klt；对外参数名是 granularity。
+    "minute_get": {"interval": "granularity", "klt": "granularity"},
     # 唤醒时间参数 agent 会写 at，事由会写 question/prompt（§4 第 8 条）。
     "wake_schedule": {"at": "due_at", "question": "reason", "prompt": "reason"},
     # 策略/角色/盯盘的主键叫法不统一（§4 第 12/13 条）。

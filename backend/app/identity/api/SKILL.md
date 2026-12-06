@@ -52,11 +52,10 @@
 - 盘前定调 → `emotion_get` + `pool_get(kind=zt)` + `candidate_get`；找今天打谁 → `candidate_get`（列表）→ `candidate_get(code=...)`
 - 看连板高度/梯队断档 → `limit_up_ladder_get`
 - 验证游资真进场 → `dragon_tiger_get(view=seats)`
-- 判断板块高低位 → `sector_water_get`
+- 判断板块高低位 → `sector_water_get`；板块概况与资金历史 → `sector_profile_get`、`sector_flow_history_get`
 - 9:25 看谁被抢跑 → `auction_get`
-- 盘中看个股走势 → `minute_get`
-- 下单前 → `account_query(account_id=...)` 读目标户的 `rules`，再查持仓与风险。角色给开户模板，委托按目标账户规则校验。
-- 下单被拒 → `risk_get(view=breakers)` 看撞了哪条线；按码分三处：`risk.mandate.*`（板块/打法/禁买/仓位，账户规则）· `rule.*`（自己设的纪律）· `risk.autoexec_disabled`（自动执行没开）
+- 盘中看个股/指数走势 → `minute_get`（指数写 `sh`/`hs300`；5 分钟只有指数支持）
+- 下单前 → `account_query(account_id=...)` 读目标户的 `rules`，再查持仓与风险；被拒 → `risk_get(view=breakers)` 看撞了哪条线，按 `risk.mandate.*`（账户规则）· `rule.*`（自己设的纪律）· `risk.autoexec_disabled`（自动执行没开）三处查
 - 给自己立规矩 → `rule_list` / `rule_add` / `rule_remove`：5 类（单票上限·涨停后禁买·板块禁买·止损线·日频上限），每类同时一条、最多 20 条，只拦买入
 - 复盘 → `ledger_get` + `order_query(kind=trades)` + `plan_list` + `note_list`
 - 被唤醒先看什么 → `watchlist_get` + `agenda_list`；太吵 → `subscribe_list` → `subscribe_update`

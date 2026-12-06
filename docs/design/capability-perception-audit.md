@@ -15,7 +15,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 
 **读法**：✅ 有；⚠️ 部分（有但不全 / 只有一种入口）；❌ 无。带「缺口」列的是要补的，带「—」的是有意不做（并在备注里写清理由）。
 
-**审计口径**：能力清单从 `backend/app/*/api/` 的 REST 路由 + `backend/app/agent/api/mcp_server.py`（85 工具 + account server 2 工具）+ `docs/event-catalog.md` 事件类型三处取并集；感知点用代码位置核对（路由 → 前端调用方 → 页面渲染），不按文档承诺判断。
+**审计口径**：能力清单从 `backend/app/*/api/` 的 REST 路由 + `backend/app/agent/api/mcp_server.py`（88 工具 + account server 2 工具）+ `docs/event-catalog.md` 事件类型三处取并集；感知点用代码位置核对（路由 → 前端调用方 → 页面渲染），不按文档承诺判断。
 
 ---
 
@@ -103,10 +103,10 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 |---|---|---|---|---|---|
 | 实时行情 / 批量 / 五档 | `/quote`、`/quotes`、`/depth` | ✅ | — | ✅ `quote_get` / `depth_get` | 无 |
 | 个股 K 线 / 分时 | `/kline`、`/minute` | ✅ | — | ✅ `kline_get` / `minute_get` | 无 |
-| 指数 K 线 / 分时 / 快照 | `/index/{index}/kline|minute`、`/index-snapshot` | ✅ 指数页 | — | ⚠️ 只有 `index_snapshot_get`，工具描述明写「指数代码请用 index_snapshot_get」 | **❌ agent 拿不到指数 K 线 / 分时** |
+| 指数 K 线 / 分时 / 快照 | `/index/{index}/kline|minute`、`/index-snapshot` | ✅ 指数页 | — | ✅ `index_snapshot_get` + `kline_get`/`minute_get` 收指数 key（`sh`/`hs300`/`000001.SH`） | ~~❌ agent 拿不到指数 K 线 / 分时~~ **已关闭（2026-12-07）** |
 | 涨停池 / 梯队 / 炸板 / 跌停 / 冲刺池 / 封单 / 竞价 | `/limit-up-pool` 等 | ✅ 行情页 + 涨停页 + 竞价页 | — | ✅ `pool_get` / `limit_up_ladder_get` / `seal_snapshot_get` / `auction_get` | 无 |
 | 龙虎榜（榜单 / 席位 / 营业部画像 / 日期） | `/dragon-tiger`、`/lhb/*` | ✅ 龙虎榜页三 tab | — | ⚠️ `dragon_tiger_get(view=seats)` 有；`/lhb/dates`、`/lhb/profiles` 无工具 | ⚠️ agent 缺营业部画像与历史日期 |
-| 板块（资金 / 概览 / 成分 / 水位 / 排行 / 资金历史） | `/sector-*` | ✅ 板块页 + 板块详情 | — | ⚠️ 有 `sector_flow_get` / `sector_board_get` / `sector_pool_get` / `sector_water_get` / `sector_members_get`；**无 `/sector/{code}/profile`、`/sector/{code}/flow-history` 工具** | ⚠️ agent 看不到板块概况与资金历史 |
+| 板块（资金 / 概览 / 成分 / 水位 / 排行 / 资金历史） | `/sector-*` | ✅ 板块页 + 板块详情 | — | ✅ `sector_flow_get` / `sector_board_get` / `sector_pool_get` / `sector_water_get` / `sector_members_get` + `sector_profile_get` / `sector_flow_history_get` | ~~⚠️ agent 看不到板块概况与资金历史~~ **已关闭（2026-12-07）** |
 | 相对强度排行 / 单股 | `/relative-strength*` | ✅ 行情页「相对强度」+ 个股详情卡 | — | ✅ `relative_strength_get`（单票 + 榜单） | 无 |
 | 情绪 / 涨停原因 / 新闻 / 外盘 | `/emotion`、`/zt-reasons`、`/news`、`/overseas` | ✅（外盘在指数总览卡） | — | ✅ | 无 |
 | 交易日历 | `/calendar`、`/calendar/portfolio` | ✅ 日历页 | ❌ | ⚠️ 无工具，只能靠返回里的 `meta.effective.trade_date` | ⚠️ agent 无「查日历」能力 |
@@ -140,7 +140,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 
 ## 10. 缺口汇总
 
-**明确缺口（❌，13 处）**
+**明确缺口（❌，11 处）**
 
 1. ~~事件 L2：agent 查不到「为什么没叫醒我」（无 `subscription_skip` 查询工具）~~ —— **已关闭（2026-12-07）**：`wake_skip_list`
 2. admin 无任务板视图（agent 间派活 / 回执 / 中止）
@@ -152,10 +152,10 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 8. ~~渠道绑定 agent 侧感知点：prompt / SKILL 不提「你有 IM 身份、回复会同步」~~ —— **已关闭（2026-12-07）**：prompt 渠道行 + open_id 口径，SKILL 权限条目补一句
 9. admin 本金池：看不到每人余额、不能 `grant`
 10. admin 无排行榜 / 战绩视图
-11. 指数 K 线 / 分时：agent 无工具（只能拿快照）
+11. ~~指数 K 线 / 分时：agent 无工具（只能拿快照）~~ —— **已关闭（2026-12-07）**：`kline_get` / `minute_get` 收指数 key（`sh`/`hs300`/`000001.SH`），指数分时支持 `granularity=5`
 12. ~~相对强度：前端无页面、agent 无工具（后端 `/market/relative-strength*` 已落地）~~ —— **已关闭（2026-12-07）**：行情页「相对强度」榜单（窗口/基准/方向/分页）+ 个股详情相对强度卡；agent 侧 `relative_strength_get`（单票或榜单，一工具两粒度）
 13. 跨 agent 总览：`scope=owner` 串好了但无 UI
-14. 板块概况 / 板块资金历史：agent 无工具
+14. ~~板块概况 / 板块资金历史：agent 无工具~~ —— **已关闭（2026-12-07）**：新增 `sector_profile_get` / `sector_flow_history_get`
 
 **部分缺口（⚠️，11 处）**：admin 代建 agent / 代发配对码、admin 删除 agent、admin 账户→agent 反向清单、admin 代发渠道配对码、风控拒单原因无集中视图、admin 不能改账户交易规则、agent 龙虎榜营业部画像与历史日期、agent 无交易日历工具、`/admin/datasources/gaps` 未接、`prompt-sessions` 未接、admin 群聊不可见（R-3）。
 
@@ -180,8 +180,8 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 **P2 — 交易与行情的可见性**
 9. ~~条件单 / 保护单管理页（用户端 + admin 只读）~~ —— **已完成（2026-12-07）**：账户详情「条件单」tab + admin 账户明细只读 tab
 10. ~~相对强度：行情页加 tab（数据已有）+ `relative_strength_get` 工具~~ —— **已完成（2026-12-07）**
-11. 指数 K 线 / 分时工具（`kline_get` / `minute_get` 支持指数代码，别让 agent 绕 `index_snapshot_get`）
-12. 板块概况 / 资金历史工具（`sector_profile_get` / `sector_flow_history_get`）
+11. ~~指数 K 线 / 分时工具（`kline_get` / `minute_get` 支持指数代码，别让 agent 绕 `index_snapshot_get`）~~ —— **已完成（2026-12-07）**
+12. ~~板块概况 / 资金历史工具（`sector_profile_get` / `sector_flow_history_get`）~~ —— **已完成（2026-12-07）**
 
 **P3 — 口径与完整性**
 13. 跨 agent 总览 UI（`readScope` 已在 lib，缺扇出与归属列）
