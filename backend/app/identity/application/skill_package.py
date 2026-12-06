@@ -440,15 +440,25 @@ def _render_memory(root: Path | None) -> str:
 
 
 def _render_memory_flow(root: Path | None) -> str:
-    """记忆流动与丢失边界：一次唤醒里写读顺序、换机器/换 agent 丢什么。"""
+    """记忆流动与丢失边界：一轮唤醒里读写什么、换机器/换客户端/换 agent 丢什么、冲突怎么保留。
+
+    `SKILL.md` 对这份的承诺是「一轮里记忆怎么流动、客户端丢了什么」，所以 §5（换机器/换客户端/
+    换 agent 会丢什么，含 listener 重装、换 agent、一用户多 agent、换 CLI 四小节）与 §7（冲突
+    保留两份）必须摘进来——只摘 §4/§6 会让承诺与内容对不上。
+    """
     memory = _read_doc(root, "agent-memory.md")
     parts = [
         "# 记忆流动与丢失边界",
         "",
-        "> 摘自 `docs/agent-memory.md` §4/§6；四张表各存什么见 `references/memory.md`。",
+        "> 摘自 `docs/agent-memory.md` §4/§5/§6/§7；四张表各存什么见 `references/memory.md`。",
         "",
     ]
-    for heading in ("4. 一轮唤醒里记忆怎么流动", "6. 记忆的边界"):
+    for heading in (
+        "4. 一轮唤醒里记忆怎么流动",
+        "5. 换机器、换客户端、换 agent 会丢什么",
+        "6. 记忆的边界",
+        "7. 冲突：保留两份，谁也不覆盖",
+    ):
         section = _section(memory, heading) if memory else ""
         if section:
             parts += [section, ""]
