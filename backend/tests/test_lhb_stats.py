@@ -251,6 +251,259 @@ class TestDerivedStatsNormalizedCode:
         assert north_org.sell_times == 1
 
 
+class TestSeatNetCrossListDedupe:
+    """同一席位同时进买榜、卖榜时 `seat.net` 只计一次（P12 修复的既有双计）。
+
+    东财席位行同时出现在买榜、卖榜时发的是同一份 `(buy, sell, net)`；旧实现
+    `stock_stats` / `market_stat` 把 `seats_buy + seats_sell` 的 `seat.net`
+    直接相加，这类席位的净额被计两次。真库 5 个交易日（2026-11-30~12-04，
+    primary 明细）完全重复席位 425 个，双计毛差 ¥10,181,892,094.10。
+
+    判据（真库逐席位手工重建验证，north 210 / normal 389 条记录 0 差异）：
+    - 完全相同行（名 + 代码 + buy + sell + net）只计一次；
+    - 互补行（买榜 sell=0、卖榜 buy=0）相加恰为 买 − 卖，不合并也不重复；
+    - 同名同代码但金额不同是不同席位（「机构专用」全部同名、seat_code 恒为 0），
+      必须都计，不能按名字合并；
+    - 良构记录（买榜行 sell=0、卖榜行 buy=0、无重复行）新旧口径结果一致。
+
+    用例分工：前 5 例里只有 `test_identical_row_on_both_lists_counts_once` 与
+    `test_duplicate_rows_plus_sell_only_seat` 在旧口径下真红（8M≠4M、7M≠2M）；
+    `test_well_formed_record_matches_old_direct_sum` /
+    `test_complementary_rows_on_both_lists_net_buy_minus_sell` /
+    `test_same_name_different_amounts_are_different_seats` 在旧实现下本来就绿，
+    锁的是「不该变的语义」。后 4 例锁去重键与边界：`seat_code` 分量（键漏掉它
+    会误并 → 红）、`net=None` 行不计入且不回退 `buy − sell`、全 None → None
+    （不静默当 0）、同侧同额重复行合并（防御性边界，现库同侧同额重复 0 例，
+    见 `_seat_type_net` docstring）。
+    """
+
+    def test_well_formed_record_matches_old_direct_sum(self) -> None:
+        inst = LhbSeat(
+            name="机构专用", side="buy", buy=D("6000000"), sell=D(0),
+            net=D("6000000"), seat_type="inst", seat_code="I1",
+        )
+        north = LhbSeat(
+            name="沪股通专用", side="sell", buy=D(0), sell=D("1000000"),
+            net=D("-1000000"), seat_type="north", seat_code="N1",
+        )
+        normal_buy = LhbSeat(
+            name="某营业部", side="buy", buy=D("2000000"), sell=D(0),
+            net=D("2000000"), seat_type="normal", seat_code="S1",
+        )
+        normal_sell = LhbSeat(
+            name="另一营业部", side="sell", buy=D(0), sell=D("500000"),
+            net=D("-500000"), seat_type="normal", seat_code="S2",
+        )
+        detail = _detail(
+            "600000",
+            "T1",
+            buy_inst="6000000",
+            seats_buy=(inst, normal_buy),
+            seats_sell=(north, normal_sell),
+        )
+
+        def old_style(seat_type: str) -> Decimal | None:
+            nets = [
+                seat.net
+                for seat in (*detail.seats_buy, *detail.seats_sell)
+                if seat.seat_type == seat_type and seat.net is not None
+            ]
+            return sum(nets, D(0)) if nets else None
+
+        [row] = stock_stats([detail])
+        # 良构记录：没有重复行，新旧口径同值
+        assert row.inst_net_amt == old_style("inst") == D("6000000")
+        assert row.north_net_amt == old_style("north") == D("-1000000")
+        assert row.normal_net_amt == old_style("normal") == D("1500000")
+
+        market = market_stat([detail], DERIVE_DAY)
+        assert market is not None
+        assert market.inst_net_amt == old_style("inst") == D("6000000")
+
+    def test_identical_row_on_both_lists_counts_once(self) -> None:
+        """同一席位两榜完全重复：新口径只计一次，旧实现两榜相加 → 红。"""
+        buy_seat = LhbSeat(
+            name="机构专用", side="buy", buy=D("6000000"), sell=D("2000000"),
+            net=D("4000000"), seat_type="inst", seat_code="I1",
+        )
+        sell_seat = LhbSeat(
+            name="机构专用", side="sell", buy=D("6000000"), sell=D("2000000"),
+            net=D("4000000"), seat_type="inst", seat_code="I1",
+        )
+        detail = _detail(
+            "600000", "T1", buy_inst="6000000",
+            seats_buy=(buy_seat,), seats_sell=(sell_seat,),
+        )
+
+        [row] = stock_stats([detail])
+        # 旧实现 = 4,000,000 + 4,000,000 = 8,000,000 → 红
+        assert row.inst_net_amt == D("4000000")
+        assert row.seat_inst_net_amt == D("4000000")
+
+        market = market_stat([detail], DERIVE_DAY)
+        assert market is not None
+        # 旧实现 = 8,000,000 → 红
+        assert market.inst_net_amt == D("4000000")
+
+    def test_complementary_rows_on_both_lists_net_buy_minus_sell(self) -> None:
+        """同一营业部买卖同现且互补：净额 = 买 − 卖，两行都保留、不合并成一行。"""
+        buy_seat = LhbSeat(
+            name="某营业部", side="buy", buy=D("5000000"), sell=D(0),
+            net=D("5000000"), seat_type="normal", seat_code="S1",
+        )
+        sell_seat = LhbSeat(
+            name="某营业部", side="sell", buy=D(0), sell=D("2000000"),
+            net=D("-2000000"), seat_type="normal", seat_code="S1",
+        )
+        detail = _detail(
+            "600000", "T1", seats_buy=(buy_seat,), seats_sell=(sell_seat,)
+        )
+
+        [row] = stock_stats([detail])
+        assert row.normal_net_amt == D("3000000")
+        assert row.inst_net_amt is None
+        assert row.north_net_amt is None
+
+    def test_same_name_different_amounts_are_different_seats(self) -> None:
+        """两个「机构专用」同名同代码不同金额：是不同席位，两侧都计、不误合并。"""
+        buy_seat = LhbSeat(
+            name="机构专用", side="buy", buy=D("3000000"), sell=D(0),
+            net=D("3000000"), seat_type="inst", seat_code="0",
+        )
+        sell_seat = LhbSeat(
+            name="机构专用", side="sell", buy=D("1000000"), sell=D("2000000"),
+            net=D("-1000000"), seat_type="inst", seat_code="0",
+        )
+        detail = _detail(
+            "600000", "T1", buy_inst="3000000",
+            seats_buy=(buy_seat,), seats_sell=(sell_seat,),
+        )
+
+        [row] = stock_stats([detail])
+        # 按名字合并会得 3,000,000 或 -1,000,000 → 红；两席都计 = 2,000,000
+        assert row.inst_net_amt == D("2000000")
+
+    def test_duplicate_rows_plus_sell_only_seat(self) -> None:
+        """真实形态复现：4 条重复行（2 席 × 两榜）+ 1 条只出现在卖榜的席位。"""
+        buy_a = LhbSeat(
+            name="机构专用", side="buy", buy=D("5000000"), sell=D("3000000"),
+            net=D("2000000"), seat_type="inst", seat_code="0",
+        )
+        buy_b = LhbSeat(
+            name="机构专用", side="buy", buy=D("4000000"), sell=D("1000000"),
+            net=D("3000000"), seat_type="inst", seat_code="0",
+        )
+        sell_a = LhbSeat(
+            name="机构专用", side="sell", buy=D("5000000"), sell=D("3000000"),
+            net=D("2000000"), seat_type="inst", seat_code="0",
+        )
+        sell_b = LhbSeat(
+            name="机构专用", side="sell", buy=D("4000000"), sell=D("1000000"),
+            net=D("3000000"), seat_type="inst", seat_code="0",
+        )
+        sell_only = LhbSeat(
+            name="机构专用", side="sell", buy=D("1000000"), sell=D("4000000"),
+            net=D("-3000000"), seat_type="inst", seat_code="0",
+        )
+        detail = _detail(
+            "600000", "T1", buy_inst="9000000",
+            seats_buy=(buy_a, buy_b),
+            seats_sell=(sell_a, sell_b, sell_only),
+        )
+
+        [row] = stock_stats([detail])
+        # 2,000,000 + 3,000,000 − 3,000,000；旧实现 = 2+3+2+3−3 = 7,000,000 → 红
+        assert row.inst_net_amt == D("2000000")
+
+    def test_seat_code_is_part_of_dedupe_key(self) -> None:
+        """同名同金额但 seat_code 不同（None vs "1234"）：不是同一席位，两行都计。
+
+        去重键漏掉 `seat_code` 时这两行会被并成一份（得 3,000,000 → 红）。
+        """
+        buy_seat = LhbSeat(
+            name="机构专用", side="buy", buy=D("3000000"), sell=D(0),
+            net=D("3000000"), seat_type="inst", seat_code=None,
+        )
+        sell_seat = LhbSeat(
+            name="机构专用", side="sell", buy=D("3000000"), sell=D(0),
+            net=D("3000000"), seat_type="inst", seat_code="1234",
+        )
+        detail = _detail(
+            "600000", "T1", buy_inst="3000000",
+            seats_buy=(buy_seat,), seats_sell=(sell_seat,),
+        )
+
+        [row] = stock_stats([detail])
+        assert row.inst_net_amt == D("6000000")
+
+    def test_net_none_row_is_skipped_not_fatal(self) -> None:
+        """net=None 的行不计入净额、不抛错，也不回退成 `buy − sell`。
+
+        锁三件事：①`net=None` 且买列有值的行（buy=5,000,000、sell=0，
+        `buy − sell = 5,000,000 ≠ 0`）不计入——实现若回退为 `buy − sell`
+        会得 5,000,000 − 2,000,000 = 3,000,000 → 红；②净额只由 net 有值的
+        另一行贡献（−2,000,000）；③不抛错。
+        """
+        missing_net = LhbSeat(
+            name="机构专用", side="buy", buy=D("5000000"), sell=D(0),
+            net=None, seat_type="inst", seat_code="0",
+        )
+        sell_seat = LhbSeat(
+            name="机构专用", side="sell", buy=D(0), sell=D("2000000"),
+            net=D("-2000000"), seat_type="inst", seat_code="0",
+        )
+        detail = _detail(
+            "600000", "T1", buy_inst="5000000",
+            seats_buy=(missing_net,), seats_sell=(sell_seat,),
+        )
+
+        [row] = stock_stats([detail])
+        assert row.inst_net_amt == D("-2000000")
+
+    def test_all_seats_net_none_returns_none(self) -> None:
+        """该类型所有席位 net 都是 None → 净额 None，不静默当 0。
+
+        个股统计与市场统计两处都要保持 None（`_seat_type_net` 返回 None、
+        `market_stat` 的 `_sum` 跳过 None）；写成 0 会让「缺数据」被读成
+        「净额为零」。
+        """
+        buy_seat = LhbSeat(
+            name="机构专用", side="buy", buy=D("2000000"), sell=D(0),
+            net=None, seat_type="inst", seat_code="0",
+        )
+        sell_seat = LhbSeat(
+            name="机构专用", side="sell", buy=D(0), sell=D("1000000"),
+            net=None, seat_type="inst", seat_code="1",
+        )
+        detail = _detail(
+            "600000", "T1", buy_inst="2000000",
+            seats_buy=(buy_seat,), seats_sell=(sell_seat,),
+        )
+
+        [row] = stock_stats([detail])
+        assert row.inst_net_amt is None
+        market = market_stat([detail], DERIVE_DAY)
+        assert market is not None
+        assert market.inst_net_amt is None
+
+    def test_same_side_identical_rows_merge(self) -> None:
+        """同一侧内两行完全相同：按「同一行重复发布」合并（防御性边界，现库 0 例）。
+
+        去重键不含 `side` / `rank`，这是 `_seat_type_net` 的有意行为；旧实现
+        （直接求和）会得 4,000,000 → 红。
+        """
+        seat = LhbSeat(
+            name="机构专用", side="buy", buy=D("2000000"), sell=D(0),
+            net=D("2000000"), seat_type="inst", seat_code="0",
+        )
+        detail = _detail(
+            "600000", "T1", buy_inst="4000000", seats_buy=(seat, seat)
+        )
+
+        [row] = stock_stats([detail])
+        assert row.inst_net_amt == D("2000000")
+
+
 class TestOrgStatsSellBucket:
     """`org_stats` 卖出桶累加 `seat.sell`（P11 修复）。
 
