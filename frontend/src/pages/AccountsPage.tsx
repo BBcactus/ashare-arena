@@ -8,12 +8,14 @@ import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-
 import { AccountAgentBindingDialog } from "@/components/agents/account-agent-binding-dialog";
 import { AccountLifecycleActions } from "@/components/portfolio/account-lifecycle-actions";
 import { AccountBreakerBanner } from "@/components/portfolio/account-breaker-banner";
+import { CrossAgentAccounts } from "@/components/portfolio/cross-agent-accounts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
 } from "@/components/ui/card";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useMyAccounts } from "@/lib/account-queries";
 import { useCapitalPool } from "@/lib/capital-queries";
 import { formatAmount } from "@/lib/format";
@@ -82,8 +84,9 @@ function AccountRow({
 
 export function AccountsPage() {
   const [includeArchived, setIncludeArchived] = useState(false);
+  const [tab, setTab] = useState("mine");
   const accountsQuery = useMyAccounts(includeArchived);
-  const agentsQuery = useMyAgents();
+  const agentsQuery = useMyAgents(1, 200);
   const playbooksQuery = useStrategyPlaybooks();
   const poolQuery = useCapitalPool();
   const items = accountsQuery.data?.items ?? [];
@@ -115,54 +118,70 @@ export function AccountsPage() {
         }
       />
 
-      <div className="flex items-center gap-2">
-        <Button
-          type="button"
-          size="sm"
-          variant={includeArchived ? "secondary" : "outline"}
-          className="h-7 px-2.5 text-xs"
-          onClick={() => setIncludeArchived((v) => !v)}
-        >
-          {includeArchived ? "含已归档" : "只看可用"}
-        </Button>
-        <span className="text-[11px] text-muted-foreground">
-          共 {accountsQuery.isError ? "—" : (accountsQuery.data?.count ?? 0)} 个
-        </span>
-      </div>
-
-      {accountsQuery.isLoading ? (
-        <TableSkeleton rows={2} />
-      ) : accountsQuery.isError ? (
-        <Card>
-          <CardContent>
-            <ErrorState
-              message={`读不到账户列表：${(accountsQuery.error as Error).message}`}
-              onRetry={() => void accountsQuery.refetch()}
-            />
-          </CardContent>
-        </Card>
-      ) : items.length === 0 ? (
-        <Card>
-          <CardContent className="flex flex-col items-center gap-3 text-center">
-            <Wallet className="size-6 text-muted-foreground" />
-            <EmptyState
-              message="还没有账户"
-              action={<Button asChild size="sm" variant="outline"><Link to="/capital">前往资金池创建账户</Link></Button>}
-            />
-          </CardContent>
-        </Card>
-      ) : (
-        <div className="space-y-2">
-          {items.map((account) => (
-            <AccountRow
-              key={account.account_id}
-              account={account}
-              agentName={agentName(account.bound_agent_id)}
-              playbook={formatAccountPlaybook(account.playbook_key, account.playbook_source, playbookOptions)}
-            />
-          ))}
+      <Tabs value={tab} onValueChange={setTab} className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <TabsList>
+            <TabsTrigger value="mine">我的账户</TabsTrigger>
+            <TabsTrigger value="cross">跨 agent 总览</TabsTrigger>
+          </TabsList>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant={includeArchived ? "secondary" : "outline"}
+              className="h-7 px-2.5 text-xs"
+              onClick={() => setIncludeArchived((v) => !v)}
+            >
+              {includeArchived ? "含已归档" : "只看可用"}
+            </Button>
+            {tab === "mine" ? (
+              <span className="text-[11px] text-muted-foreground">
+                共 {accountsQuery.isError ? "—" : (accountsQuery.data?.count ?? 0)} 个
+              </span>
+            ) : null}
+          </div>
         </div>
-      )}
+
+        <TabsContent value="mine" className="mt-0">
+          {accountsQuery.isLoading ? (
+            <TableSkeleton rows={2} />
+          ) : accountsQuery.isError ? (
+            <Card>
+              <CardContent>
+                <ErrorState
+                  message={`读不到账户列表：${(accountsQuery.error as Error).message}`}
+                  onRetry={() => void accountsQuery.refetch()}
+                />
+              </CardContent>
+            </Card>
+          ) : items.length === 0 ? (
+            <Card>
+              <CardContent className="flex flex-col items-center gap-3 text-center">
+                <Wallet className="size-6 text-muted-foreground" />
+                <EmptyState
+                  message="还没有账户"
+                  action={<Button asChild size="sm" variant="outline"><Link to="/capital">前往资金池创建账户</Link></Button>}
+                />
+              </CardContent>
+            </Card>
+          ) : (
+            <div className="space-y-2">
+              {items.map((account) => (
+                <AccountRow
+                  key={account.account_id}
+                  account={account}
+                  agentName={agentName(account.bound_agent_id)}
+                  playbook={formatAccountPlaybook(account.playbook_key, account.playbook_source, playbookOptions)}
+                />
+              ))}
+            </div>
+          )}
+        </TabsContent>
+
+        <TabsContent value="cross" className="mt-0">
+          <CrossAgentAccounts includeArchived={includeArchived} />
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }

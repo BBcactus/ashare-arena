@@ -218,6 +218,15 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "`kline_get` `minute_get` `index_snapshot_get`",
     ),
     (
+        "tools-calendar.md",
+        "交易日历与龙虎榜画像",
+        (
+            "查某天/某段日期开不开市、算下一交易日；看龙虎榜营业部与游资画像、"
+            "挑有龙虎榜数据的历史日期（dragon_tiger_get 的 profiles / dates 两个 view）"
+        ),
+        "`calendar_get` `dragon_tiger_get`",
+    ),
+    (
         "tools-account-config.md",
         "股票账户配置",
         "账户所有者查询或修改指定股票账户的买入板块、仓位、日亏、笔数与打法白名单",
@@ -296,6 +305,12 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "指数 K 线与分时工具",
         "指数代码怎么写、指数 K 线为什么不复权、1/5 分钟分时各能回多少根。",
         ("三之六、指数 K 线与分时",),
+    ),
+    (
+        "tools-calendar.md",
+        "交易日历与龙虎榜画像工具",
+        "交易日历（某日/区间开不开市、前后交易日、预估年份口径）；龙虎榜营业部/游资画像与历史榜单日。",
+        ("三之七、龙虎榜画像/历史日期与交易日历",),
     ),
     (
         "tools-account-config.md", "账户所有者配置工具", "连接账户配置 MCP 时阅读。",

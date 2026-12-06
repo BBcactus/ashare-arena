@@ -55,6 +55,12 @@ _CTX_AGENT_ID: ContextVar[UUID | None] = ContextVar("arena_agent_id", default=No
 #: 交易日参数：省略 = 最近交易日；各工具的描述里写清自己的时点口径。
 TradeDate = Annotated[date | None, Field(description="交易日 YYYY-MM-DD；省略=最近交易日")]
 
+#: 日历查询的单日参数：与 TradeDate 不同，省略 = 今天，且允许未来日期（问「明天开不开市」）。
+CalendarDate = Annotated[
+    date | None,
+    Field(description="查单日 YYYY-MM-DD（可为未来日期，`date` 是别名）；省略=今天，与 start/end 互斥"),
+]
+
 
 @contextmanager
 def bind_request(
@@ -1232,36 +1238,91 @@ async def pool_get(
 
 @server.tool(
     description="龙虎榜，view 选看哪个切面：view=board（默认）看当日榜单（每只上榜股的买卖额与上榜原因）；"
-    "view=seats 看席位明细（每只股的买入/卖出营业部与金额，谁买谁卖——验证游资是否真进场）。"
-    "参数：trade_date 交易日（`date` 也接受，是历史别名），省略取最近交易日；"
-    "view=seats 时 code 可选，给 6 位代码只看这一只。"
+    "view=seats 看席位明细（每只股的买入/卖出营业部与金额，谁买谁卖——验证游资是否真进场）；"
+    "view=profiles 看营业部/游资别名画像（是谁、评级、胜率、打法标签、活跃窗口——判断这个席位靠不靠谱）；"
+    "view=dates 看有龙虎榜数据的历史交易日（用来选 trade_date，新→旧）。"
+    "参数：trade_date 交易日（`date` 也接受，是历史别名），省略取最近交易日（view=dates 忽略、"
+    "view=profiles 不接受）；"
+    "view=seats 时 code 可选，给 6 位代码只看这一只；view=profiles 时 alias_type 可选"
+    "（按别名类型过滤，如 游资/机构）；view=profiles / view=dates 支持 page/page_size 分页"
+    "（默认一次取全 200 条，page_size 上限 200）。"
     "时点：盘后当晚才陆续发布（通常 19:20 后才稳定），没落库前别据此下结论；is_final=false 是盘中快照。"
-    "返回：view=board 时 fact.trade_date/count/items[]（code/name/reason/buy_amount/sell_amount/"
-    "net_amount；rows 是同页别名）+ pagination；view=seats 时 fact.stocks[]（code/name/net_buy/"
+    "返回：view=board → fact.trade_date/count/items[]（code/name/reason/buy_amount/sell_amount/"
+    "net_amount；rows 是同页别名）+ pagination；view=seats → fact.stocks[]（code/name/net_buy/"
     "buy_amt/sell_amt/reason/seats_buy[]/seats_sell[]），每个席位带 alias（游资名号）、"
     "grade（S/A/B/观察池，无画像为 null）、tags（打法标签，如 打板/高胜率；无画像为 []），"
-    "另带机构/北向/活跃/普通净额与买一卖一 top_buy/top_sell。"
-    "分页信封：count 是当日上榜总家数（=pagination.total），本工具不带分页参数，按 REST 默认取前 200 条"
-    "（MAX_PAGE_SIZE）；count>200 时 truncated=true，要看全需按 REST 的 page 翻页。"
+    "另带机构/北向/活跃/普通净额与买一卖一 top_buy/top_sell；"
+    "view=profiles → fact.count/profiles[]（alias/alias_type/style/description/seat_count/window_days/"
+    "n_buy/n_sell/n_days/n_codes/buy_sum/sell_sum/net_sum/ret1_mean/ret3_mean/win1/lianban_hit/"
+    "activity_rank/score/grade/tags[]/top_seats[]/top_codes[]/last_active；金额是字符串，"
+    "ret1_mean/win1 等是 ratio）；view=dates → fact.count/dates[]（trade_date/net_amt/inst_net_amt/"
+    "lhb_count/capital_state）。"
+    "分页信封：count 是当日上榜总家数（=pagination.total，profiles/dates 是总条数）；"
+    "board 不带分页参数，按 REST 默认取前 200 条（MAX_PAGE_SIZE）；count>200 时 truncated=true。"
     "失败：空 items 且 count=0 表示该日无榜单（非交易日或未发布），换个日期；"
-    "view=seats 给了 code 但该股当日没上榜 → gap 说明。"
+    "view=seats 给了 code 但该股当日没上榜 → gap 说明；profiles/dates 为空 → gap="
+    "本地库还没有龙虎榜历史，先回补数据，不是 0 条。"
 )
 async def dragon_tiger_get(
     trade_date: TradeDate = None,
     view: Annotated[
-        Literal["board", "seats"], Field(description="board 榜单（默认）/ seats 席位明细")
+        Literal["board", "seats", "profiles", "dates"],
+        Field(description="board 榜单（默认）/ seats 席位明细 / profiles 营业部画像 / dates 历史日期"),
     ] = "board",
     code: Annotated[
         str | None,
         Field(description="view=seats 时可选，6 位股票代码只看这一只；省略=全榜", pattern=r"^\d{6}$"),
     ] = None,
+    alias_type: Annotated[
+        str | None, Field(description="view=profiles 时可选，按别名类型过滤（如 游资 / 机构）")
+    ] = None,
+    page: Annotated[int, Field(description="profiles/dates 页码，默认 1", ge=1)] = 1,
+    page_size: Annotated[
+        int | None, Field(description="profiles/dates 每页几条，默认取全（200）", ge=1, le=200)
+    ] = None,
 ) -> dict[str, Any]:
     params: dict[str, Any] = {}
-    if trade_date:
+    if code and view != "seats":
+        return {
+            "fact": None,
+            "gap": "code 只在 view=seats 时生效｜下一步：看全榜去掉 code，或改 view=seats",
+            "evidence": "MCP 参数校验",
+            "as_of": None,
+        }
+    if alias_type and view != "profiles":
+        return {
+            "fact": None,
+            "gap": "alias_type 只在 view=profiles 时生效｜下一步：去掉 alias_type，或改 view=profiles",
+            "evidence": "MCP 参数校验",
+            "as_of": None,
+        }
+    if trade_date and view == "profiles":
+        return {
+            "fact": None,
+            "gap": "view=profiles 是按窗口汇总的画像，不接受 trade_date｜下一步：去掉 trade_date 看全窗口",
+            "evidence": "MCP 参数校验",
+            "as_of": None,
+        }
+    if trade_date and view != "dates":
         params["trade_date"] = trade_date.isoformat()
     if view == "board":
         try:
             return await _request("GET", "/api/v1/market/dragon-tiger", params=params)
+        except ArenaError as exc:
+            return _gap(exc)
+    if view == "profiles" or view == "dates":
+        params["page"] = page
+        if page_size is not None:
+            params["page_size"] = page_size
+        if view == "profiles" and alias_type:
+            params["alias_type"] = alias_type
+        path = (
+            "/api/v1/market/lhb/profiles"
+            if view == "profiles"
+            else "/api/v1/market/lhb/dates"
+        )
+        try:
+            return await _request("GET", path, params=params)
         except ArenaError as exc:
             return _gap(exc)
     try:
@@ -1280,6 +1341,40 @@ async def dragon_tiger_get(
             "as_of": data.get("as_of"),
         }
     return {**data, "fact": {**fact, "stocks": stocks, "count": len(stocks)}}
+
+
+@server.tool(
+    description="交易日历：查某一天是不是交易日，或看一段日期的开市/休市安排（含节日名）。"
+    "何时用：算「下一交易日」「现在算不算节前最后一天」「持仓过不过周末」、盘前确认今天开不开市；"
+    "不要从别的工具返回的 meta.effective.trade_date 反推，也不要按「减一天」猜。"
+    "参数：trade_date（`date` 也是别名）查单日，可以是未来日期；start/end 查区间（含两端，最多 62 天）；"
+    "都不传=今天。trade_date 与 start/end 不能同时传。"
+    "返回：fact.today/start/end/span_days/trading_day_count/days[]"
+    "（date/weekday/weekday_label/is_trading_day/estimated/holiday）+ previous_trading_day + "
+    "next_trading_day；查单日时另有顶层 date/is_trading_day/holiday/estimated。"
+    "口径：工作日排除 holidays.json 休市日，周末休市；2027 起休市表是预估的，"
+    "days[].estimated=true 或 gap=trading_calendar.estimated 表示「是否开市」只是估算，不是权威。"
+    "失败：end 早于 start、区间超过 62 天、trade_date 与 start/end 同时传 → [invalid_argument] 的 gap，"
+    "调整参数重试。"
+)
+async def calendar_get(
+    trade_date: CalendarDate = None,
+    start: Annotated[
+        date | None, Field(description="区间起（含），YYYY-MM-DD；与 end 搭配，最多 62 天")
+    ] = None,
+    end: Annotated[date | None, Field(description="区间止（含），YYYY-MM-DD")] = None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {}
+    if trade_date:
+        params["trade_date"] = trade_date.isoformat()
+    if start:
+        params["start"] = start.isoformat()
+    if end:
+        params["end"] = end.isoformat()
+    try:
+        return await _request("GET", "/api/v1/market/calendar", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
 
 
 @server.tool(

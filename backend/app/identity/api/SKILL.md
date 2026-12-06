@@ -52,6 +52,7 @@
 - 盘前定调 → `emotion_get` + `pool_get(kind=zt)` + `candidate_get`；找今天打谁 → `candidate_get`（列表）→ `candidate_get(code=...)`
 - 看连板高度/梯队断档 → `limit_up_ladder_get`
 - 验证游资真进场 → `dragon_tiger_get(view=seats)`
+- 查交易日/下一交易日、确认节前最后一天 → `calendar_get`；挑龙虎榜历史日或查营业部画像 → `dragon_tiger_get(view=dates)` / `dragon_tiger_get(view=profiles)`
 - 判断板块高低位 → `sector_water_get`；板块概况与资金历史 → `sector_profile_get`、`sector_flow_history_get`
 - 9:25 看谁被抢跑 → `auction_get`
 - 盘中看个股/指数走势 → `minute_get`（指数写 `sh`/`hs300`；5 分钟只有指数支持）
@@ -75,7 +76,7 @@
 
 ## references（按需读，别一次全读进上下文）
 
-- `references/tools-index.md`：先按「我要做 X」选一份，再读 `tools-market.md`（行情）/ `tools-market-extra.md`（个股详情·板块·排行·指数·跌停·涨停原因）/ `tools-market-detail.md`（板块成分·名称换代码·封单时序）/ `tools-trading.md`（下单持仓账户风控）/ `tools-agent.md`（自省·候选·笔记计划议程·盯盘）/ `tools-agent-wake.md`（唤醒·事件·订阅·任务板）/ `tools-outputs.md`（日记·复盘·深度研究的产出上传与回看）/ `tools-strategy.md`（角色打法比赛）
+- `references/tools-index.md`：先按「我要做 X」选一份，再读 `tools-market.md`（行情）/ `tools-market-extra.md`（个股详情·板块·排行·指数·跌停·涨停原因）/ `tools-market-detail.md`（板块成分·名称换代码·封单时序）/ `tools-calendar.md`（交易日历·龙虎榜画像与历史日期）/ `tools-trading.md`（下单持仓账户风控）/ `tools-agent.md`（自省·候选·笔记计划议程·盯盘）/ `tools-agent-wake.md`（唤醒·事件·订阅·任务板）/ `tools-outputs.md`（日记·复盘·深度研究的产出上传与回看）/ `tools-strategy.md`（角色打法比赛）
 - `references/trading-discipline.md`：下单前置检查、mandate、熔断、四道关与防跑偏铁律
 - `references/wake-flow.md` / `session.md`：唤醒链与权限口径、会话怎么开续关
 - `references/memory.md` / `memory-flow.md`：四张记忆表；一轮里记忆怎么流动、客户端丢了什么

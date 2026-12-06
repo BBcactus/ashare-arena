@@ -26,12 +26,16 @@ import {
   listAdminAccountPositions,
   listAdminAccountTrades,
   listAdminAccountTriggers,
+  listAdminAgents,
+  listPlatformUsers,
   type AdminAccount,
+  type AdminAgentOption,
   type AdminLedgerEntry,
 } from "@/lib/admin-api";
 import { triggerConditionText } from "@/components/portfolio/triggers-table";
 import { changeClass, formatAmount, formatTime, formatTradeTime, sideClass } from "@/lib/format";
 import {
+  AGENT_STATUS_LABEL,
   LEDGER_TYPE_LABEL,
   ORDER_SIDE_LABEL,
   ORDER_STATUS_LABEL,
@@ -40,9 +44,10 @@ import {
   labelOf,
   type LedgerType,
 } from "@/lib/labels";
+import type { AgentId } from "@/lib/identity-ids";
 import type { OrderItem, PositionItem, TradeItem, TriggerItem } from "@/lib/types";
 
-type TradeTab = "positions" | "orders" | "triggers" | "trades" | "ledger";
+type TradeTab = "positions" | "orders" | "triggers" | "trades" | "ledger" | "bindings";
 
 /**
  * 后台账户交易明细：任一账户的持仓 / 委托 / 条件单 / 成交 / 资金流水，只读。
@@ -85,6 +90,26 @@ export function AdminAccountTradeSheet({
     queryFn: () => listAdminAccountLedger(accountId as AdminAccount["account_id"]),
     enabled: accountId !== null && tab === "ledger",
   });
+  // 反向清单：账户只回 bound_agent_ids，agent 的名字/状态/主体用已在缓存里的
+  // 管理端 agent 与平台用户列表做客户端 join，不新增后端接口。
+  const agents = useQuery({
+    queryKey: ["admin", "agents"],
+    queryFn: () => listAdminAgents(),
+    enabled: accountId !== null && tab === "bindings",
+  });
+  const users = useQuery({
+    queryKey: ["admin", "users"],
+    queryFn: listPlatformUsers,
+    enabled: accountId !== null && tab === "bindings",
+  });
+  const boundAgentIds = account?.bound_agent_ids ?? [];
+  const agentList = agents.data?.items ?? [];
+  const userNames = new Map(
+    (users.data?.items ?? []).map((user) => [user.principal_id, user.username]),
+  );
+  const boundAgents = boundAgentIds.map(
+    (agentId) => agentList.find((agent) => agent.agent_id === agentId) ?? null,
+  );
 
   return (
     <Sheet
@@ -139,6 +164,7 @@ export function AdminAccountTradeSheet({
               <TabsTrigger value="triggers">条件单</TabsTrigger>
               <TabsTrigger value="trades">成交</TabsTrigger>
               <TabsTrigger value="ledger">资金流水</TabsTrigger>
+              <TabsTrigger value="bindings">绑定 agent</TabsTrigger>
             </TabsList>
           </div>
 
@@ -196,6 +222,24 @@ export function AdminAccountTradeSheet({
                 empty={ledger.data?.entries.length === 0}
               >
                 <LedgerTable rows={ledger.data?.entries ?? []} />
+              </Branch>
+            </TabsContent>
+            <TabsContent value="bindings" className="px-5 py-4">
+              <Branch
+                loading={agents.isLoading || users.isLoading}
+                error={agents.error ?? users.error}
+                label="绑定 agent"
+                onRetry={() => {
+                  void agents.refetch();
+                  void users.refetch();
+                }}
+                empty={boundAgentIds.length === 0}
+              >
+                <BoundAgentsTable
+                  rows={boundAgents}
+                  agentIds={boundAgentIds}
+                  userNames={userNames}
+                />
               </Branch>
             </TabsContent>
           </ScrollArea>
@@ -472,6 +516,56 @@ function LedgerTable({ rows }: { rows: AdminLedgerEntry[] }) {
             </TableCell>
           </TableRow>
         ))}
+      </TableBody>
+    </Table>
+  );
+}
+
+function BoundAgentsTable({
+  rows,
+  agentIds,
+  userNames,
+}: {
+  rows: Array<AdminAgentOption | null>;
+  agentIds: AgentId[];
+  userNames: Map<string, string>;
+}) {
+  return (
+    <Table mobileLayout="cards">
+      <TableHeader>
+        <TableRow>
+          <TableHead>Agent</TableHead>
+          <TableHead>状态</TableHead>
+          <TableHead>主体</TableHead>
+          <TableHead>Agent ID</TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {rows.map((agent, index) => {
+          const agentId = agentIds[index];
+          return (
+            <TableRow key={agentId}>
+              <TableCell label="Agent">
+                {agent?.name ?? "已不存在的 agent"}
+              </TableCell>
+              <TableCell label="状态">
+                {agent ? labelOf(AGENT_STATUS_LABEL, agent.status) : "—"}
+              </TableCell>
+              <TableCell label="主体" className="truncate">
+                {agent
+                  ? (userNames.get(agent.principal_id) ??
+                    `#${agent.principal_id.slice(0, 8)}`)
+                  : "—"}
+              </TableCell>
+              <TableCell
+                label="Agent ID"
+                className="truncate font-mono text-[11px] text-muted-foreground"
+              >
+                #{agentId}
+              </TableCell>
+            </TableRow>
+          );
+        })}
       </TableBody>
     </Table>
   );

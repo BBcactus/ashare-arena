@@ -73,6 +73,42 @@ code_anchor: []
   - REST 龙虎榜明细页（`lhb_view.py`）仍按自己的展示口径（inst 用
     `buy_inst - sell_inst`、north 直接把两榜 net 相加），本次未动，与派生表数字
     可能不一致。
+### ✅ 已落地：用户端收口——跨 agent 总览 / 风控拒单集中视图 / admin 绑定 agent 反向清单（2026-12-07）
+
+- **为什么**：审计 `docs/design/capability-perception-audit.md` 的三处 owner 视角缺口——#13 跨 agent 总览
+  （`readScope` 串好了但全仓无页面传 `owner`）、风控拒单原因散在动态流文案里（§5）、admin 账户明细
+  只能看到绑定 agent 的名字串（§10 部分缺口）。三处都只缺前端：后端只读路由（`/portfolio/*?scope=`）
+  与 `/my/activity`、`/admin/accounts`、`/admin/agents` 均已存在，本片不新增后端路由。
+- **跨 agent 总览**：账户页拆成「我的账户 / 跨 agent 总览」两个 tab（`AccountsPage.tsx`）。总览用
+  `CrossAgentAccounts`（`components/portfolio/cross-agent-accounts.tsx`）以可选 viewer agent 发
+  `useAccounts(viewer, READ_SCOPE_OWNER)`，归属列取 `/my/accounts` 的 `bound_agent_id`（同一份账户数据，
+  不额外扇出请求）；顶部按 agent 筛选条做扇出，账户数 / 可用 / 权益汇总随筛选变化。viewer 默认选
+  「已绑过账户」的第一个 agent——`scope=owner` 是相对 viewer 的 owner 解析的，没绑户的 agent 会直接
+  `account.not_bound`，所以切换器里保留全部 agent 但默认跳过空户。`account.not_bound` 与「一个 agent 都没有」
+  各有空态；比赛户只要绑定上写了 `owner_user_id`（比赛报名自动建户已写，见
+  `competition/infrastructure/adapters.py::_ensure_binding`）就会出现。
+- **风控拒单集中视图**：新增 `/me/rejections`（`pages/RejectionsPage.tsx`）+ 我的页入口卡。数据源是
+  `/my/activity?category=trade`（用户通道、跨 agent 聚合、带 `agent_id`/`agent_name`），前端按
+  `event_type="trading.order_rejected"` 抽出 payload 的 `reason_code`/`scope`/`message`/委托信息
+  （`lib/rejection-feed.ts`，兼容老事件的 `payload.rejection` 兼容段）。列表按 agent 与
+  platform（平台未授权）/ broker（券商未接受）/ market（市场不可成交）过滤，层级计数、拒因码等宽展示，
+  账户名链回账户详情。**没有走 `oms_order_reject`**：该表与 `add_rejection`/`list_rejections`
+  端口都在，但全仓没有任何写入调用（表实际为空），也没有读取路由；这条债记进 `docs/roadmap.md` §三。
+- **admin 账户→agent 反向清单**：账户明细抽屉（`components/admin/admin-account-trade-sheet.tsx`）
+  加「绑定 agent」tab——按 `account.bound_agent_ids` join 管理端 agent 列表与用户列表，显示 agent 名 /
+  状态 / 主体 / agent ID；已删除的 agent 保留 ID 并标注，不再只剩一串名字。
+- **收缩与统一**：账户页 agent 查询改成 `useMyAgents(1, 200)`（选择器要完整）；拒单页复用现有
+  `SegmentedControl` / `Table` / `Badge` / `EmptyState` 口径，未引入新组件库，未新增裸样式。
+- **验证**（`frontend/`）：
+  - `npm run typecheck` → `tsc -b`，EXIT=0
+  - `npm run lint` → 时间出口 0 处违规；UI 标准「11 处命中（存量 11，新增 0）」，EXIT=0
+  - `npm test` → `tests 366 / pass 366 / fail 0`，其中 `src/lib/rejection-feed.test.ts` 新增 6 条
+  - `npm run build` → `tsc -b && vite build`，EXIT=0（rebase 到 origin/develop 后复跑，`dist/assets/index-*.js` 2,738.20 kB，
+    仍只有仓库既有的 chunk > 500 kB 警告）
+- **没做/风险**：拒单视图与动态流同源，依赖 `wake_queue`（agent 退订或 severity cap 过滤掉
+  `trading.order_rejected` 时，该 agent 的拒单不会进 `/my/activity`）；单次只取最近 200 条交易唤醒，
+  更早的要在动态流翻。跨 agent 总览只覆盖「绑定上有 owner」的账户——平台公共 agent 与 S8 之前的历史
+  绑定仍不可见。admin 反向清单是前端 join，agent 被硬删除后只剩 ID（不做后端补名）。
 ### ✅ 已落地：admin 前端收口——排行榜/战绩只读页 + prompt-sessions + 采集缺口 + 账户规则核实（审计缺口 #10 等，2026-12-07）
 
 - **为什么**：审计 `docs/design/capability-perception-audit.md` 记了四个 admin 侧缺口：admin 看不到排行榜/战绩（#10）、
@@ -103,6 +139,35 @@ code_anchor: []
   `best_rank`、`avg_return_pct` 等沿用公开接口字段，比赛户 `owner_user_id` 为空的边界未在本片验证；`.test.ts` 未新增用例——
   本片是页面装配，价值在类型与 lint 门禁，不再为纯展示组件补假 DOM 测试。
 
+### ✅ 已落地：agent 侧补齐龙虎榜画像/历史日期与交易日历（审计缺口，2026-12-07）
+
+- **为什么**：审计 `docs/design/capability-perception-audit.md` §7/§10 还剩两个 agent 感知缺口——
+  龙虎榜有 `dragon_tiger_get(view=seats)`，但 `/lhb/profiles`（营业部/游资画像）与 `/lhb/dates`
+  （历史榜单日）没有工具；交易日历完全没有工具，agent 只能从别的返回里 `meta.effective.trade_date`
+  反推，遇到节假日就会按「减一天」猜错。后端数据与路由早已在库，缺的是 agent 入口。
+- **龙虎榜**：不新增工具，扩展 `dragon_tiger_get` 为四视图（board / seats / profiles / dates）。
+  `view=profiles` 接 `/market/lhb/profiles`（`alias_type` 过滤，`page`/`page_size`），给营业部/游资
+  画像（风格、窗口、买卖次数、金额、次日/3 日收益、胜率、连板命中、评级、打法标签、top 席位/标的）；
+  `view=dates` 接 `/market/lhb/dates`（`page`/`page_size`），给有龙虎榜数据的交易日（新→旧）。
+  未给 `trade_date` 时 board/seats 维持原口径；profiles/dates 空返回说明「本地没回补」，不当 0 条。
+- **交易日历**：新增只读用例 `GetTradingCalendar`（`backend/app/marketdata/application/trading_calendar.py`）
+  与 REST `GET /api/v1/market/calendar`，复用 `/market/session`、用户端 `/calendar` 同一份休市表
+  （`trading_days.day_flags` + `holidays.json`），不新造数据源、不碰用户端 JWT 聚合。支持单日
+  （`trade_date`/`date` 别名，可为未来日期）、区间（`start`/`end`，含两端，最多 62 天）、
+  都不传=今天；返回逐日 `is_trading_day/estimated/holiday/weekday` 与前后交易日，单日查询结论提到顶层。
+  2027 起休市表是预估：`estimated=true` 的日期按铁律回 `gap=trading_calendar.estimated`，HTTP 仍 200。
+  MCP 新增 `calendar_get`（编号 90），参数互斥、反向区间、超 62 天都在后端转 `[invalid_argument]` gap。
+- **工具与文档**：MCP 工具 89→90；`docs/mcp-tools.md` 新增 §三之七（龙虎榜两视图口径 + `calendar_get` 表），
+  §三/§八 计数同步；skill 包 references 新增 `tools-calendar.md` 并登记 `_TOOL_REF_PLAN`/`TOOL_REF_ROUTES`，
+  `SKILL.md` 场景速查与 references、`prompt.py` 行情分组同步；审计文档两条 ⚠️ 标记关闭，部分缺口 11→9。
+- **验证**：`ruff check app tests` → `All checks passed!`；`pytest tests/test_skill_package.py
+  tests/test_trading_calendar.py tests/test_mcp_tools_inventory.py -q` → `182 passed`；
+  `pytest tests/test_market_session.py tests/test_calendar_view.py -q` → `35 passed`；
+  `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；
+  `python -m scripts.check_changelog_monotonic` → `[OK] 原有段落一段不少`。
+- **没做/风险**：`/market/lhb/seats` 仍只有 REST（席位明细已由 seats 视图覆盖，暂不重复造工具）；
+  日历没有做「N 个交易日后」的偏移参数（需要时由 agent 传区间自己数）；预估年份的休市安排仍靠
+  `holidays.json` 每年维护，未接官方公告源。
 
 ### ✅ 已落地：agent 侧补齐指数 K 线/分时与板块概况/资金历史（审计缺口 #11、#14，2026-12-07）
 

@@ -55,6 +55,7 @@ import { AgentMemoryTopicPage } from "@/pages/AgentMemoryTopicPage";
 import { AccountsPage } from "@/pages/AccountsPage";
 import { CapitalPage } from "@/pages/CapitalPage";
 import { AccountDetailPage } from "@/pages/AccountDetailPage";
+import { RejectionsPage } from "@/pages/RejectionsPage";
 import { WatchlistPage } from "@/pages/WatchlistPage";
 import { ConfigRequestsPage } from "@/pages/ConfigRequestsPage";
 
@@ -133,6 +134,7 @@ export default function App() {
             element={<AgentMemoryTopicPage />}
           />
           <Route path="/me/accounts" element={<AccountsPage />} />
+          <Route path="/me/rejections" element={<RejectionsPage />} />
           <Route path="/capital" element={<CapitalPage />} />
           <Route path="/me/accounts/:accountId" element={<AccountDetailPage />} />
         </Route>
