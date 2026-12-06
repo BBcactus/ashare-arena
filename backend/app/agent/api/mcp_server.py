@@ -1417,6 +1417,67 @@ async def stock_get(
 
 
 @server.tool(
+    description="相对强度 RS：个股相对大盘/所属行业的超额收益，或不传 code 看全市场/板块 RS 榜单。"
+    "何时用：判断一只票是「本身强」还是只是跟涨——RS=个股窗口收益−基准收益（百分点差），正数=跑赢；"
+    "找持续走强的票用榜单（不传 code）；只看当日涨跌用 ranking_get，别把 RS 当涨跌幅。"
+    "参数：code 6 位个股代码（省略=榜单，给了=单票）；window=交易日数 1–250，默认 20；"
+    "benchmark=hs300（默认）/sh/sz/cyb/kc50/bj50/sector（所属行业成分等权）；"
+    "sector=BKxxxx 指定板块基准（个股必须属于该板块，否则 422）；"
+    "榜单另支持 direction=desc（强→弱，默认）/asc、page、page_size（默认 50，上限 200）。"
+    "返回：单票 fact 含 rs/rs_percentile（0–1）/rank/population/stock_return/benchmark_return/"
+    "benchmark_label/sector_code/sector_name/stale；榜单 fact.items[] 同结构 + "
+    "valid_count/missing_count/universe_count + pagination。"
+    "**rs 与两个 return 都是 ratio（0.05=+5 个百分点）**；stale=true 表示停牌股按自己最后交易日算，"
+    "此时 rank/rs_percentile 为 null；rs=null 是窗口内日线不足或无行业归属，不是 0。"
+    "失败：gap=relative_strength.insufficient_history 表示本地交易日历不足该窗口，换小 window；"
+    "gap=relative_strength.no_data 表示该股无日线；gap=relative_strength.empty 表示该口径没有可比样本。"
+)
+async def relative_strength_get(
+    code: Annotated[
+        str | None, Field(description="6 位股票代码，如 600519；省略=返回 RS 榜单")
+    ] = None,
+    window: Annotated[
+        int, Field(description="窗口交易日数，默认 20，范围 1–250", ge=1, le=250)
+    ] = 20,
+    benchmark: Annotated[
+        str,
+        Field(description="hs300（默认）/sh/sz/cyb/kc50/bj50/sector（所属行业成分等权）"),
+    ] = "hs300",
+    sector: Annotated[
+        str | None,
+        Field(description="指定板块代码 BKxxxx 作基准（如 BK0475）；给了它个股必须属于该板块"),
+    ] = None,
+    direction: Annotated[
+        str, Field(description="榜单排序：desc 强→弱（默认）/ asc 弱→强")
+    ] = "desc",
+    page: Annotated[int, Field(description="榜单页码，默认 1", ge=1)] = 1,
+    page_size: Annotated[
+        int, Field(description="榜单每页条数，默认 50，上限 200", ge=1, le=200)
+    ] = 50,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"window": window, "benchmark": benchmark}
+    if sector:
+        params["sector"] = sector
+    try:
+        if code:
+            return await _request(
+                "GET", f"/api/v1/market/relative-strength/{code}", params=params
+            )
+        return await _request(
+            "GET",
+            "/api/v1/market/relative-strength-ranking",
+            params={
+                **params,
+                "direction": direction,
+                "page": page,
+                "page_size": page_size,
+            },
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
     description="全市场排行：按涨跌幅/成交额/换手率排全部 A 股，找最强、最活跃、最弱。"
     "何时用：先缩小范围再逐只看——涨停池/强势池看情绪，排行看全市场（含没涨停的）。"
     "参数：sort=change_pct（默认）/volume/amount/turnover_rate；direction=desc（默认）/asc；"

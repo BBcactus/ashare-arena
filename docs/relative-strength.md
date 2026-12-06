@@ -4,7 +4,7 @@ aliases: [RS, 相对强度, Relative Strength, 相对强度榜]
 status: living
 updated: 2026-11-24
 tags: [doc/reference, domain/marketdata]
-code_anchor: [backend/app/marketdata/domain/relative_strength.py, backend/app/marketdata/application/relative_strength.py, backend/app/marketdata/infrastructure/db_relative_strength.py, backend/app/marketdata/api/routes.py, backend/tests/test_relative_strength.py]
+code_anchor: [backend/app/marketdata/domain/relative_strength.py, backend/app/marketdata/application/relative_strength.py, backend/app/marketdata/infrastructure/db_relative_strength.py, backend/app/marketdata/api/routes.py, backend/app/agent/api/mcp_server.py, backend/tests/test_relative_strength.py, frontend/src/pages/RelativeStrengthPage.tsx, frontend/src/components/market/relative-strength-card.tsx]
 ---
 
 # 个股相对强度 RS
@@ -72,6 +72,16 @@ RS 的参考价值要打折，agent 自己判断。
 榜单 `fact` 另有：`universe_count`（参与排名的票数）/`valid_count`（有 RS 的票数）/
 `missing_count`（无 RS 沉底）/`direction`/`count`/`pagination`/`truncated`/`page_note`。
 `count == pagination.total == universe_count`。
+
+## 3.1 谁在用：前端两面 + agent 工具
+
+| 面 | 入口 | 行为 |
+|---|---|---|
+| 用户端榜单 | `/market/relative-strength`（行情页导航「相对强度」） | 窗口 20/60、基准 7 档、方向强→弱/弱→强、服务端分页；行点击进个股详情。列不做本地排序——排序方向走 `direction`，分位/位次始终相对全市场，不把一页 50 只当全市场。 |
+| 用户端个股 | 个股详情「相对强度」卡 | 窗口/基准可切；显示 RS、位次、分位、个股/基准收益与所属行业。停牌显示「停牌」且位次写「不参与」，不补 0。 |
+| agent | MCP `relative_strength_get`（`docs/mcp-tools.md` §三之四） | **一工具两粒度**：给 `code` 看单票，省略 `code` 看榜单；参数与 REST 一一对应。 |
+
+前端的 RS 一律显示成 `+9.80pp`（百分点），不写成 `%`——后端口径是百分点差，写成百分比会被读成涨幅。
 
 ## 4. 边界（都返回 `null` + `gap`，不填 0）
 
@@ -146,6 +156,8 @@ left join a0 using (code) left join a1 using (code) join securities s on s.code 
 
 ## 8. 落地与测试
 
+- 前端：`frontend/src/pages/RelativeStrengthPage.tsx`（榜单）+ `frontend/src/components/market/relative-strength-card.tsx`（个股卡，含 `formatRelativeStrength` 的 `pp` 口径）。
+- MCP：`backend/app/agent/api/mcp_server.py` 的 `relative_strength_get`，分支测试在 `backend/tests/test_mcp_tools_inventory.py::test_relative_strength_get_branches`。
 - 纯函数：`backend/app/marketdata/domain/relative_strength.py`（收益/等权/超额/分位/位次/一级行业判定）
 - 用例：`backend/app/marketdata/application/relative_strength.py`（`GetRelativeStrength` / `GetRelativeStrengthRanking`）
 - 仓储：`backend/app/marketdata/infrastructure/db_relative_strength.py`（实现 `RelativeStrengthPort`）

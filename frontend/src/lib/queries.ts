@@ -41,6 +41,9 @@ import type {
   Quote,
   RankingFact,
   RankingSort,
+  RelativeStrengthBenchmark,
+  RelativeStrengthFact,
+  RelativeStrengthRankingFact,
   SectorFlowFact,
   ToolResult,
   ZtPoolFact,
@@ -74,6 +77,63 @@ export function useRanking(sort: RankingSort, page = 1, pageSize = 20, direction
     refetchInterval: live ? 3000 : false,
     // 领涨卡与个股表用同一个 key，2s 内重挂载不再重复拉
     staleTime: live ? 2000 : 60_000,
+    placeholderData: keepPreviousData,
+  });
+}
+
+/**
+ * 单只个股相对强度：RS 由日线收盘算出，收盘后才变，盘中 60s 一轮足够。
+ * 停牌股后端用自己最后一根日线，`stale=true` 时 rank/rs_percentile 为 null。
+ */
+export function useRelativeStrength(
+  code: string | null,
+  window = 20,
+  benchmark: RelativeStrengthBenchmark = "hs300"
+) {
+  const live = useMarketLive();
+  return useQuery({
+    queryKey: ["market", "relative-strength", code, window, benchmark],
+    queryFn: () => {
+      if (!code) throw new Error("缺少股票代码");
+      return apiGet<ToolResult<RelativeStrengthFact>>(
+        `/market/relative-strength/${code}`,
+        { window, benchmark }
+      );
+    },
+    enabled: Boolean(code),
+    refetchInterval: live ? 60_000 : false,
+    staleTime: 30_000,
+    placeholderData: (previous, query) =>
+      query?.queryKey[2] === code ? previous : undefined,
+  });
+}
+
+/** 相对强度榜：全市场按 RS 排序，服务端分页。 */
+export function useRelativeStrengthRanking(
+  window = 20,
+  benchmark: RelativeStrengthBenchmark = "hs300",
+  direction: "asc" | "desc" = "desc",
+  page = 1,
+  pageSize = 50
+) {
+  const live = useMarketLive();
+  return useQuery({
+    queryKey: [
+      "market",
+      "relative-strength-ranking",
+      window,
+      benchmark,
+      direction,
+      page,
+      pageSize,
+    ],
+    queryFn: () =>
+      apiGet<ToolResult<RelativeStrengthRankingFact>>(
+        "/market/relative-strength-ranking",
+        { window, benchmark, direction, page, page_size: pageSize }
+      ),
+    refetchInterval: live ? 60_000 : false,
+    staleTime: 30_000,
     placeholderData: keepPreviousData,
   });
 }

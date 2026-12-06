@@ -11,6 +11,39 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：相对强度两面补齐——前端榜单/个股卡 + agent 工具（2026-12-07）
+
+- **为什么**：审计（`docs/design/capability-perception-audit.md` §10 缺口 #12）指出，相对强度后端
+  （`/market/relative-strength*`）早已落地、口径与真库测试都齐，但前端无页面、agent 无工具，三侧
+  只通了后端一侧。用户看不到「哪只票在跑赢」，agent 也没法把 RS 当选股/复盘依据。
+- **改了什么**：
+  - 用户端行情页新增「相对强度」榜单（`frontend/src/pages/RelativeStrengthPage.tsx`）：窗口 20/60、
+    基准 7 档（沪深300/行业/上证/深证/创业板/科创50/北证50）、方向强→弱/弱→强、服务端分页；
+    各列不做本地排序，方向只走 `direction`，分位/位次始终相对全市场，行点击进个股详情。
+  - 个股详情新增「相对强度」卡（`frontend/src/components/market/relative-strength-card.tsx`）：
+    窗口/基准可切，显示 RS、位次/分位、个股/基准收益与所属行业；RS 写成 `+9.80pp`（百分点差，
+    不写 `%` 冒充涨幅）；停牌 `stale=true` 显示「停牌」且位次「不参与」，`rs=null` 显示 `gap`
+    而不是 0。数据层新增 `useRelativeStrength` / `useRelativeStrengthRanking`（`lib/queries.ts`）
+    与对应类型（`lib/types.ts`）。
+  - agent 侧新增只读 MCP 工具 `relative_strength_get`（`backend/app/agent/api/mcp_server.py`）：
+    **一工具两粒度**，给 `code` 走单票、省略走榜单；`window`/`benchmark`/`sector`/`direction`/
+    `page`/`page_size` 与 REST 一一对应，榜单分页参数不带到单票分支；异常统一转 `_gap`。
+  - 文档/技能包：`docs/mcp-tools.md` 新增 §三之四 + 工具计数 86 → 87（账户 server 合计 88）；
+    `skill_package.py` 新增 `references/tools-relative-strength.md` 切片（§三之四单独成一份，避免
+    `tools-market.md` 超 10KB）并进 `tools-index` 路由；`docs/relative-strength.md`
+    补 §3.1「谁在用：前端两面 + agent 工具」与 code_anchor；审计缺口 #12 与 P2 第 10 条标已关闭；
+    `docs/plan/frontend-sync-debt-2026-12-06.md` 第 9 项标已完成；`agent-listener.md` / `role-kinds.md`
+    的旧计数同步为 87。顺带把 `SKILL.md` 场景速查 13 条合并为 12 条（上游 rules 条目加了第 13 条，
+    触发既有 8–12 条上限），不删内容。
+- **验证（真实退出码）**：`ruff check backend/app backend/tests` → All checks passed；`pytest tests -k
+  "relative or strength" -q` → 23 passed, 4 skipped；`pytest tests/test_relative_strength.py -q` →
+  20 passed, 4 skipped；新增 `test_relative_strength_get_branches` 覆盖单票/榜单/板块三个分支；
+  `npm run build` → tsc + vite 成功（10.11s，仅既有 chunk 体积提示）；`npm test` → 360 pass / 0 fail；
+  `npm run lint` → 新增 0 处（11 处为存量）；`pytest -k "relative or strength or mcp_tools_inventory or
+  skill_package"` → 165 passed, 4 skipped（含技能包 10KB 预算与工具编号连续性）；`check_docs.py` → 0 error 0 warning。
+- **没做**：未新增写接口/迁移；未做板块限定榜单的 UI 入口（后端支持 `sector`，前端暂只给全市场）；
+  未在真实浏览器逐屏回归（本 worktree 无 node_modules，已用主 checkout 依赖链接完成构建）。
+
 ### ✅ 已落地：硬约束规则 rules 三面补齐（2026-12-07）
 
 - **为什么**：审计（`docs/design/capability-perception-audit.md` §10 缺口 #6）指出，agent 自设的

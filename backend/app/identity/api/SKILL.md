@@ -49,8 +49,7 @@
 
 ## 场景速查
 
-- 盘前定调 → `emotion_get` + `pool_get(kind=zt)` + `candidate_get`
-- 找今天打谁 → `candidate_get`（列表）→ `candidate_get(code=...)`
+- 盘前定调 → `emotion_get` + `pool_get(kind=zt)` + `candidate_get`；找今天打谁 → `candidate_get`（列表）→ `candidate_get(code=...)`
 - 看连板高度/梯队断档 → `limit_up_ladder_get`
 - 验证游资真进场 → `dragon_tiger_get(view=seats)`
 - 判断板块高低位 → `sector_water_get`

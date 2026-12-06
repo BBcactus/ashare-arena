@@ -6,7 +6,7 @@
 description，agent 不会主动用它。
 
 四条构建约束：
-- **正文要瘦**：`SKILL.md` 每次加载都进上下文，86 个工具的全量说明放 `references/`；
+- **正文要瘦**：`SKILL.md` 每次加载都进上下文，87 个工具的全量说明放 `references/`；
 - **references 按场景拆**：单份不超过 `REFERENCE_SIZE_BUDGET`（10KB ≈ 3k token），
   agent 按 `tools-index.md` 的路由只读需要的那一份，不把全量工具书塞进上下文；
 - **构建期现取**：references 读 `docs/`、打法与角色读种子数据、安装脚本读 listener 模块，
@@ -197,6 +197,12 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "`sector_members_get` `stock_get` `seal_snapshot_get`",
     ),
     (
+        "tools-relative-strength.md",
+        "相对强度",
+        "看个股相对大盘/板块的强弱、分位与位次；判断是「真强」还是跟涨",
+        "`relative_strength_get`",
+    ),
+    (
         "tools-account-config.md",
         "股票账户配置",
         "账户所有者查询或修改指定股票账户的买入板块、仓位、日亏、笔数与打法白名单",
@@ -257,6 +263,12 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "打板细节工具（板块成分 / 名称解析 / 封单时序）",
         "板块成分股、名称→代码、单票封单时序。",
         ("三之三、打板细节",),
+    ),
+    (
+        "tools-relative-strength.md",
+        "相对强度工具",
+        "个股相对大盘/行业板块的强弱、分位与位次。",
+        ("三之四、相对强度",),
     ),
     (
         "tools-account-config.md", "账户所有者配置工具", "连接账户配置 MCP 时阅读。",

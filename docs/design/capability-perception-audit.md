@@ -107,7 +107,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 | 涨停池 / 梯队 / 炸板 / 跌停 / 冲刺池 / 封单 / 竞价 | `/limit-up-pool` 等 | ✅ 行情页 + 涨停页 + 竞价页 | — | ✅ `pool_get` / `limit_up_ladder_get` / `seal_snapshot_get` / `auction_get` | 无 |
 | 龙虎榜（榜单 / 席位 / 营业部画像 / 日期） | `/dragon-tiger`、`/lhb/*` | ✅ 龙虎榜页三 tab | — | ⚠️ `dragon_tiger_get(view=seats)` 有；`/lhb/dates`、`/lhb/profiles` 无工具 | ⚠️ agent 缺营业部画像与历史日期 |
 | 板块（资金 / 概览 / 成分 / 水位 / 排行 / 资金历史） | `/sector-*` | ✅ 板块页 + 板块详情 | — | ⚠️ 有 `sector_flow_get` / `sector_board_get` / `sector_pool_get` / `sector_water_get` / `sector_members_get`；**无 `/sector/{code}/profile`、`/sector/{code}/flow-history` 工具** | ⚠️ agent 看不到板块概况与资金历史 |
-| 相对强度排行 / 单股 | `/relative-strength*` | **❌ 无页面** | — | **❌ 无工具** | **❌ 三侧全缺（后端已落地）** |
+| 相对强度排行 / 单股 | `/relative-strength*` | ✅ 行情页「相对强度」+ 个股详情卡 | — | ✅ `relative_strength_get`（单票 + 榜单） | 无 |
 | 情绪 / 涨停原因 / 新闻 / 外盘 | `/emotion`、`/zt-reasons`、`/news`、`/overseas` | ✅（外盘在指数总览卡） | — | ✅ | 无 |
 | 交易日历 | `/calendar`、`/calendar/portfolio` | ✅ 日历页 | ❌ | ⚠️ 无工具，只能靠返回里的 `meta.effective.trade_date` | ⚠️ agent 无「查日历」能力 |
 | 多源路由 / 数据健康 / 缺口 | `/admin/datasources/*`、`/admin/data-health*` | — | ✅（`/datasources/gaps` 前端未接） | ✅ 工具 `evidence` 回显 source | ⚠️ gaps 接口未接 |
@@ -153,7 +153,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 9. admin 本金池：看不到每人余额、不能 `grant`
 10. admin 无排行榜 / 战绩视图
 11. 指数 K 线 / 分时：agent 无工具（只能拿快照）
-12. 相对强度：前端无页面、agent 无工具（后端 `/market/relative-strength*` 已落地）
+12. ~~相对强度：前端无页面、agent 无工具（后端 `/market/relative-strength*` 已落地）~~ —— **已关闭（2026-12-07）**：行情页「相对强度」榜单（窗口/基准/方向/分页）+ 个股详情相对强度卡；agent 侧 `relative_strength_get`（单票或榜单，一工具两粒度）
 13. 跨 agent 总览：`scope=owner` 串好了但无 UI
 14. 板块概况 / 板块资金历史：agent 无工具
 
@@ -179,7 +179,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 
 **P2 — 交易与行情的可见性**
 9. 条件单 / 保护单管理页（用户端 + admin 只读）
-10. 相对强度：行情页加 tab（数据已有）+ `relative_strength_get` 工具
+10. ~~相对强度：行情页加 tab（数据已有）+ `relative_strength_get` 工具~~ —— **已完成（2026-12-07）**
 11. 指数 K 线 / 分时工具（`kline_get` / `minute_get` 支持指数代码，别让 agent 绕 `index_snapshot_get`）
 12. 板块概况 / 资金历史工具（`sector_profile_get` / `sector_flow_history_get`）
 

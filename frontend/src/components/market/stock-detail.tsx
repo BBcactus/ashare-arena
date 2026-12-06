@@ -8,6 +8,7 @@ import { DepthChart } from "@/components/charts/DepthChart";
 import { KlineChart } from "@/components/charts/KlineChart";
 import { MinuteChart } from "@/components/charts/MinuteChart";
 import { LhbSeatProfileInline } from "@/components/market/lhb-seat-profile";
+import { RelativeStrengthCard } from "@/components/market/relative-strength-card";
 import { StockConcepts } from "@/components/market/stock-concepts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -623,6 +624,7 @@ export function StockDetailContent({ code }: { code: string }) {
           concepts={concepts}
           conceptCount={conceptCount}
         />
+        <RelativeStrengthCard code={code} />
         {fact?.limit_up ? <LimitUpCard stock={fact.limit_up} /> : null}
         {fact?.zt_reason ? <ReasonCard row={fact.zt_reason} /> : null}
         {fact?.lhb ? <LhbCard lhb={fact.lhb} /> : null}

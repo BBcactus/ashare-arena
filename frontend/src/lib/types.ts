@@ -44,6 +44,85 @@ export interface RankingFact {
   items: RankingItem[];
 }
 
+/* -------------------- 相对强度 RS（单位：百分点差，0.05 = 跑赢 5pp） -------------------- */
+
+export type RelativeStrengthBenchmark =
+  | "hs300"
+  | "sh"
+  | "sz"
+  | "cyb"
+  | "kc50"
+  | "bj50"
+  | "sector";
+
+/** 单只个股相对强度：收益 + 基准 + RS + 分位/位次。 */
+export interface RelativeStrengthFact {
+  code: string;
+  name: string | null;
+  window: number;
+  trade_date: string;
+  anchor_date: string;
+  close: string;
+  anchor_close: string | null;
+  /** 个股窗口收益（比例，0.0768 = +7.68%）。 */
+  stock_return: string | null;
+  benchmark: RelativeStrengthBenchmark;
+  benchmark_label: string;
+  /** 基准窗口收益（比例）；指数缺数据或板块无有效成分时为 null。 */
+  benchmark_return: string | null;
+  benchmark_sample?: number | null;
+  benchmark_missing?: number | null;
+  sector_code: string | null;
+  sector_name: string | null;
+  /** 超额收益（比例，0.0980 = 跑赢 9.80 个百分点）。 */
+  rs: string | null;
+  /** 同窗口同基准有效样本的经验 CDF（0.9377 = 跑赢 93.77%）。 */
+  rs_percentile: string | null;
+  rank: number | null;
+  population: number;
+  /** 停牌股按自己最后交易日算，不参与分位/位次。 */
+  stale: boolean;
+  benchmark_trade_date?: string | null;
+  benchmark_anchor_date?: string | null;
+}
+
+/** 榜单一行（字段比单票少，没有 trade_date/stale）。 */
+export interface RelativeStrengthRankingItem {
+  code: string;
+  name: string | null;
+  sector_code: string | null;
+  sector_name: string | null;
+  close: string;
+  anchor_close: string | null;
+  stock_return: string | null;
+  benchmark_return: string | null;
+  rs: string | null;
+  rs_percentile: string | null;
+  rank: number | null;
+}
+
+export interface RelativeStrengthRankingFact {
+  window: number;
+  benchmark: RelativeStrengthBenchmark;
+  benchmark_label: string;
+  sector_code: string | null;
+  sector_name: string | null;
+  trade_date: string;
+  anchor_date: string;
+  universe_count: number;
+  valid_count: number;
+  missing_count: number;
+  population: number;
+  direction: "asc" | "desc";
+  items: RelativeStrengthRankingItem[];
+  count?: number;
+  pagination?: PaginationMeta;
+  truncated?: boolean;
+  page_note?: string | null;
+  benchmark_trade_date?: string | null;
+  benchmark_anchor_date?: string | null;
+}
+
 /** 实时行情（change_pct 是比例，0.2 = +20%）。 */
 export interface Quote {
   code: string;

@@ -38,7 +38,7 @@ code_anchor: [frontend/src/pages/NewsPage.tsx, frontend/src/lib/event-catalog.ts
 | 6 | agent 级联网开关 | `backend/app/identity/api/user_routes.py:858`（PUT 路由） | `frontend/src/components/agents/agent-web-access.tsx` 已有开关 | 否（已接） | — |
 | 7 | 订阅 `where` 正则 / 子串过滤 | `backend/app/shared/events/application/subscription.py:406`–`:435`、`backend/app/shared/events/domain/matching.py:132` | 订阅详情只读展示 `where` JSON（`frontend/src/components/agents/subscription-detail.tsx:183`），编辑面板刻意只改 `on` 与预算 | 是（编辑入口） | P2 |
 | 8 | 个股涨速 `GET /market/speed/{code}` | `backend/app/marketdata/api/routes.py:123` | 前端无调用；个股详情指标网格没这一项 | 是（详情页加一格） | P2 |
-| 9 | 相对强度 `GET /market/relative-strength/{code}` + 榜单 | `backend/app/marketdata/api/routes.py:492`、`:513` | 前端无页面、无字段 | 是（新页面 + 个股详情一块） | P1 |
+| 9 | 相对强度 `GET /market/relative-strength/{code}` + 榜单 | `backend/app/marketdata/api/routes.py:492`、`:513` | 已补：行情页「相对强度」榜单 + 个股详情相对强度卡（2026-12-07） | 已完成 | P1 |
 | 10 | 板块涨速 `GET /market/sector-speed/{code}` | `backend/app/marketdata/api/routes.py:134` | 前端无调用，板块详情只有资金流/成分 | 是 | P2 |
 | 11 | 涨停原因 `GET /market/zt-reasons` | `backend/app/marketdata/api/routes.py:288` | 涨停池卡片已展示 `reason`（`frontend/src/components/market/limit-up-board.tsx:94`、`:321`） | 否（已接） | — |
 | 12 | 交易复盘成绩包 | `backend/app/agent/application/trading_review.py` | 事件详情能看到 payload JSON，但没有「复盘」专门视图 | 观察（先看 agent 用不用） | P2 |

@@ -40,6 +40,7 @@ import { NotificationsPage } from "@/pages/NotificationsPage";
 import { RecordsPage } from "@/pages/RecordsPage";
 import { CalendarPage } from "@/pages/CalendarPage";
 import { SectorsPage } from "@/pages/SectorsPage";
+import { RelativeStrengthPage } from "@/pages/RelativeStrengthPage";
 import { IndexDetailPage } from "@/pages/IndexDetailPage";
 import { StockDetailPage } from "@/pages/StockDetailPage";
 import { StocksPage } from "@/pages/StocksPage";
@@ -106,6 +107,7 @@ export default function App() {
         <Route path="/market/candidates" element={<CandidatesPage />} />
         <Route path="/market/dragon-tiger" element={<DragonTigerPage />} />
         <Route path="/market/sectors" element={<SectorsPage />} />
+        <Route path="/market/relative-strength" element={<RelativeStrengthPage />} />
         <Route path="/market/auction" element={<AuctionPage />} />
         <Route path="/market/news" element={<NewsPage />} />
         <Route element={<RequireUser />}>

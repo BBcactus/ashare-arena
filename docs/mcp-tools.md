@@ -174,6 +174,18 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `sector_members_get`：`code` 是**板块代码**（`BK0475`），不是股票代码也不是板块名——名字先用 `stock_get(q=...)` 换成代码；`kind=industry/concept` **只校验不筛选**（板块代码本身唯一；给了 kind 就拿本地 `sector_meta` 对一下，对不上报 `invalid_argument.sector_kind_mismatch`，防止拿错代码看到别的板块）。**item 174 起读本地库**：成分来自 `sector_member`，行情来自 `kline_daily` 中每只股票**自己的最后一根日线**——盘中也是最近一根日线（通常上一交易日收盘），不是实时价；`stale=true` 可能是停牌，也可能是 `kline-daily` 尚未采到（roadmap #9），不能据此断停牌；无日线时 `price/change_pct/amount=null` + `quote_missing=true`，不填 0；`turnover_pct` = 该股最后一根日线的成交量 ÷ 最新流通股本（`domain/turnover.py` 的 `turnover_rate`，比例 4 位，item 172），缺股本或当日无成交为 `null` 并计入 `turnover_missing_count`，不要当 0。价格是原价（不复权），`change_pct` 是比例。封单额、连板数、首封时间、流通市值与权重固定出现在 `fact.gap_fields` 并写明该去哪个工具取（`pool_get(kind=zt)` / `seal_snapshot_get` / `stock_get(code)` / 板块详情），不要以为是漏字段。分页是**服务端切已取到的全量**（本地按板块一次查完），`page_size` 上限 200。
 - `seal_snapshot_get`：数据来自 `seal_snapshot`（10:00/11:00/14:30/15:00 四个时点采集），**只有当日进过涨停池的票才有行**；没有记录返回空 + `gap`（`seal_series.empty`），不是封单为 0。给 `trade_date` 只看那一天；不给则取最近 `days` 个**有记录**的交易日。`seal_ratio` 是 ratio（0.052=5.2%，封单额/流通市值）；`late=true` 表示该时点是补采的。
 
+## 三之四、相对强度（RS）
+
+| # | MCP 工具 | 参数 | 返回 |
+|---|---|---|---|
+| 87 | `relative_strength_get` | **code?（省略=榜单）**, window=20, benchmark=hs300, sector?, direction=desc, page=1, page_size=50 | 单票：code/name/window/trade_date/anchor_date/close/anchor_close/stock_return/benchmark/benchmark_label/benchmark_return/benchmark_sample/benchmark_missing/sector_code/sector_name/rs/rs_percentile/rank/population/stale；榜单：items[]（code/name/sector_code/sector_name/close/anchor_close/stock_return/benchmark_return/rs/rs_percentile/rank）+ universe_count/valid_count/missing_count/direction + pagination/truncated/page_note |
+
+§三之四的参数边界：
+- `relative_strength_get`：`rs` 是**百分点差**（`stock_return − benchmark_return`，0.098 = 跑赢 9.80 个百分点），不是涨幅比例；`stock_return`/`benchmark_return` 是 ratio（0.0768 = +7.68%）。`window` 是**交易日数** 1–250，常用 20/60；`benchmark=hs300`（默认）/`sh`/`sz`/`cyb`/`kc50`/`bj50`/`sector`（所属行业成分等权）。`sector=BKxxxx` 指定板块基准时，单票必须属于该板块否则 422。
+- 分位/位次相对**当次响应里的全市场有效样本**：`rs_percentile` 0–1（0.9377 = 跑赢 93.77%），`rank` 降序名次（1=最强），`population` 有效样本数。停牌股按自己最后一根日线算，`stale=true` 且 `rank`/`rs_percentile=null`，**不参与排名**，不是 0。
+- `rs=null` + `gap` 是窗口内日线不足（`relative_strength.insufficient_history`）、无行业归属（`relative_strength.no_benchmark`）或本地无日线（`relative_strength.no_data`）；榜单无可比样本是 `relative_strength.empty`。都别当 0 或「跑输」。
+- 榜单 `valid_count/missing_count/universe_count` 说明样本底盘；`page_size` 默认 50、上限 200，服务端分页，`count==pagination.total==universe_count`，别拿单页当全市场。
+
 ## 四、分析类（打分 + 记）
 
 | # | MCP 工具 | 参数 | 说明 |
@@ -318,7 +330,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 七点五、可见性：全部工具默认可见，边界只靠代码闸门
 
-`tools/list` 不再按角色能力过滤——**86 个注册工具对所有 agent 默认可见、开箱即用**；
+`tools/list` 不再按角色能力过滤——**87 个注册工具对所有 agent 默认可见、开箱即用**；
 角色只决定「能不能做」，不决定「看不看得见」。
 
 真正的边界是两道**代码闸门**（不靠隐藏工具）：
@@ -341,9 +353,9 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 八、工具总数与分组
 
-- 交易 **7** + 行情 **15** + 行情补全 **6** + 打板细节 **2** + 分析 **10** + 自省 **5** + 产出 **3** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **86 个**。
-- 86 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 87。
+- 交易 **7** + 行情 **15** + 行情补全 **7** + 打板细节 **2** + 分析 **10** + 自省 **5** + 产出 **3** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **87 个**。
+- 87 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 88。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - `/mcp` 与 `/mcp/account` 共用同一份 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` 的 host + `ARENA_MCP_ALLOWED_HOSTS`；裸主机名与带端口两种形式都放行）。Host 不在名单里会返回 `421 Invalid Host header`，这是鉴权之后的传输层拒绝，详见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。
