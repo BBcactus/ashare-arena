@@ -11,6 +11,37 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：admin 前端收口——排行榜/战绩只读页 + prompt-sessions + 采集缺口 + 账户规则核实（审计缺口 #10 等，2026-12-07）
+
+- **为什么**：审计 `docs/design/capability-perception-audit.md` 记了四个 admin 侧缺口：admin 看不到排行榜/战绩（#10）、
+  `/admin/agents/{id}/prompt-sessions` 后端有用例但前端没调用、`/admin/datasources/gaps` 前端没接、admin 不能改账户规则。
+  前三项确实是感知点缺失；第四项是审计表滞后——写路由与编辑入口早在 11 月就已落地。本片按「先 grep 再动手」逐条核实后补齐前三项。
+- **排行榜 / 战绩（#10）**：新增只读页 `/admin/leaderboard`（`AdminLeaderboardPage.tsx`，nav「运营」组，icon Medal）。
+  **不新增 admin 聚合接口**：直接复用用户端两条公开路由——`GET /contests/{id}/leaderboard`（10s 轮询，`visibility.others_positions_visible`
+  决定是否出持仓明细）与 `GET /agent-records`（跨场战绩，胜率降序、20/页）。数字口径只有一份，admin 不重算、不缓存副本；页内无写操作。
+  比赛下拉从 `AdminAgentsPage` 抽出公共 `OptionPicker`（Popover+Command；项目没有 `ui/select`，不为此引入新组件库）。
+- **prompt-sessions**：`AdminContextTab.tsx` 拆成外层 `ContextTab`（两档 SegmentedControl：「CLI 会话」/「提示词注入」）+ 内层
+  `CliSessions`，新视图 `AgentPromptSessions` 调 `GET /admin/agents/{id}/prompt-sessions`，按 `run_record` 一行展示
+  会话 / 提示词快照（份数、变体、分段、截断、listener 版本）/ 新会话或续用 / `/new`·`/resume` 命令审计 / 权限档 / 结果。
+  **没有复活已退役的 `AdminPromptTab`**（全仓无引用），避免与上下文 tab 两份口径；权限点仍 `agent:prompt:read`，无权限给说明卡不白屏。
+- **datasources/gaps**：`AdminDataHealthPage.tsx` 新增「采集缺口（近 7 日）」卡，调 `GET /admin/datasources/gaps`，列
+  交易日 / 数据点+代码 / 来源 / 错误类型 / 尝试次数 / 最近一次；`all_sources_failed` 标红，来源为空表示全部候选源都失败。
+  空态写「近 7 日没有未解决的采集缺口」，不把「没有缺口」当新数据正常的证据。
+- **账户规则编辑（缺口 #4）**：核实为已存在——`frontend/src/components/admin/admin-account-rules-dialog.tsx` +
+  `AdminAccountsPage` 行内「规则」入口 + 后端 `PATCH /admin/accounts/{account_id}/rules`，可改板块/打法白名单、禁买、
+  单票/总仓/日亏上限与每日笔数。**未改代码**，只把审计表与 `admin-console.md` 的口径改正。
+- **文档**：`docs/admin-console.md` 补路由树、§3.1 leaderboard 说明、§3.1b 账户规则编辑、§3.2 Prompt 注入视图、§3.5a 采集缺口；
+  审计文档 #10 标关闭、gaps/prompt-sessions 两行转 ✅、部分缺口 11→8 并注明原第 4 条是误记。
+- **验证**：worktree 无 `node_modules`，用 junction 指向主 checkout（`frontend/node_modules` → `D:/projects/ashare-arena/frontend/node_modules`）；
+  `npm run typecheck`（`tsc -b`）→ exit 0；`npm run lint` → 时间出口「0 处违规」，UI 标准「11 处命中（存量 11，新增 0）」exit 0
+  （首次曾因缺口卡空态写裸 `<p>` 报 1 条新增，已改 `EmptyState`/`ErrorState`）；`npm test` → `tests 360 / pass 360 / fail 0` exit 0；
+  `npm run build` → 成功（存量 chunk 体积告警），exit 0；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；
+  `python -m scripts.check_changelog_monotonic` → `[OK] 原有段落一次不少`，exit 0。
+- **没做/风险**：跨场战绩只给排行榜页视角，admin 没有「单 agent 逐场战绩」页（用户端 `RecordsPage` 有；agent 详情页也没接）；
+  `best_rank`、`avg_return_pct` 等沿用公开接口字段，比赛户 `owner_user_id` 为空的边界未在本片验证；`.test.ts` 未新增用例——
+  本片是页面装配，价值在类型与 lint 门禁，不再为纯展示组件补假 DOM 测试。
+
+
 ### ✅ 已落地：agent 侧补齐指数 K 线/分时与板块概况/资金历史（审计缺口 #11、#14，2026-12-07）
 
 - **为什么**：审计 `docs/design/capability-perception-audit.md` §10 指出两个感知缺口——agent 只能拿

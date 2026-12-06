@@ -17,6 +17,7 @@ import { AdminAdminsPage } from "@/pages/admin/AdminAdminsPage";
 import { AdminUsersPage } from "@/pages/admin/AdminUsersPage";
 import { AdminDashboardPage } from "@/pages/admin/AdminDashboardPage";
 import { AdminForbiddenPage } from "@/pages/admin/AdminForbiddenPage";
+import { AdminLeaderboardPage } from "@/pages/admin/AdminLeaderboardPage";
 import { AdminLoginPage } from "@/pages/admin/AdminLoginPage";
 import { AdminChannelsPage } from "@/pages/admin/AdminChannelsPage";
 import { AdminNotificationsPage } from "@/pages/admin/AdminNotificationsPage";
@@ -67,6 +68,7 @@ export default function App() {
           <Route path="accounts" element={<AdminAccountsPage />} />
           <Route path="capital" element={<AdminCapitalPage />} />
           <Route path="contests" element={<AdminContestsPage />} />
+          <Route path="leaderboard" element={<AdminLeaderboardPage />} />
           <Route path="users" element={<AdminUsersPage />} />
           <Route path="agents" element={<AdminAgentsPage />} />
           <Route path="agents/:agentId" element={<AdminAgentDetailPage />} />

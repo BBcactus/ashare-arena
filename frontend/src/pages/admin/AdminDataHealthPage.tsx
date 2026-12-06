@@ -1,5 +1,6 @@
 import type { AccountId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -34,6 +35,7 @@ import {
 import {
   archiveOrphanAccount,
   getAdminDataHealth,
+  getAdminDatasourceGaps,
   repairAllDataHealth,
   repairDataHealth,
   type AdminArchiveResult,
@@ -573,6 +575,8 @@ export function AdminDataHealthPage() {
         </div>
       ) : null}
 
+      <SourceGapsCard />
+
       <Dialog
         open={dialog !== null}
         onOpenChange={(open) => {
@@ -707,5 +711,105 @@ function ArchiveRow({ label, value }: { label: string; value: string }) {
       <span className="text-xs text-muted-foreground">{label}</span>
       <span className="text-sm tabular-nums">{value}</span>
     </div>
+  );
+}
+
+/**
+ * 近 7 日未解决的采集缺口（`market_data_gap`）：哪个数据点、哪只、哪个源失败了几次。
+ * 采集成功后后端把行置为已解决，这里自然消失，不需要人工清理。
+ */
+function SourceGapsCard() {
+  const gaps = useQuery({
+    queryKey: ["admin", "datasource-gaps"],
+    queryFn: () => getAdminDatasourceGaps(),
+  });
+  const rows = gaps.data?.gaps ?? [];
+
+  return (
+    <Card>
+      <CardHeaderRow>
+        <CardTitle className="text-sm">采集缺口 · 近 7 日</CardTitle>
+        <div className="flex items-center gap-2">
+          <span className="text-[11px] tabular-nums text-muted-foreground">
+            {gaps.data ? `${gaps.data.count} 条未解决` : ""}
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            className="gap-1.5"
+            disabled={gaps.isFetching}
+            onClick={() => void gaps.refetch()}
+          >
+            <RefreshCw className={cn("size-3.5", gaps.isFetching && "animate-spin")} />
+            刷新
+          </Button>
+        </div>
+      </CardHeaderRow>
+      <CardContent>
+        {gaps.isLoading ? (
+          <Skeleton className="h-16 w-full" />
+        ) : gaps.isError ? (
+          <ErrorState
+            message={(gaps.error as Error).message}
+            onRetry={() => void gaps.refetch()}
+          />
+        ) : rows.length === 0 ? (
+          <EmptyState message="近 7 日没有未解决的采集缺口" />
+        ) : (
+          <div className="max-h-80 overflow-y-auto">
+            <Table>
+              <TableHeader className="bg-muted/40 [&_th]:whitespace-nowrap">
+                <TableRow>
+                  <TableHead>交易日</TableHead>
+                  <TableHead>数据点</TableHead>
+                  <TableHead>来源</TableHead>
+                  <TableHead>错误</TableHead>
+                  <TableHead className="text-right tabular-nums">尝试</TableHead>
+                  <TableHead className="whitespace-nowrap">最近一次</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rows.map((gap) => {
+                  const allFailed = gap.error_type === "all_sources_failed";
+                  return (
+                    <TableRow key={`${gap.trade_date}-${gap.data_point}-${gap.code}-${gap.source}`}>
+                      <TableCell className="whitespace-nowrap text-xs tabular-nums">
+                        {gap.trade_date}
+                      </TableCell>
+                      <TableCell className="text-xs">
+                        <span className="font-mono">{gap.data_point}</span>
+                        {gap.code ? (
+                          <span className="text-muted-foreground"> · {gap.code}</span>
+                        ) : null}
+                      </TableCell>
+                      <TableCell className="text-xs">
+                        {gap.source || <span className="text-muted-foreground">全部候选源</span>}
+                      </TableCell>
+                      <TableCell className="text-xs">
+                        <Badge
+                          variant="outline"
+                          className={cn(
+                            "font-normal",
+                            allFailed && "border-destructive/50 text-destructive"
+                          )}
+                        >
+                          {gap.error_type}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-right text-xs tabular-nums">
+                        {gap.attempts}
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">
+                        {formatBeijingTime(gap.last_seen_at, { date: true, seconds: true, fallback: "—" })}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+      </CardContent>
+    </Card>
   );
 }

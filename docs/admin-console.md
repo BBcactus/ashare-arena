@@ -2,7 +2,7 @@
 title: 管理后台
 aliases: [Admin Console, 后台管理]
 status: stable
-updated: 2026-12-06
+updated: 2026-12-07
 tags: [doc/spec, domain/system, domain/frontend]
 code_anchor: []
 ---
@@ -85,6 +85,7 @@ POST /api/v1/admin/auth/login  {username, password}
 │   ├─ /admin/contests/new      创建比赛（7 组参数表单）
 │   └─ /admin/contests/:id      比赛详情（参数 / 报名审批 / 排行 / 结算）
 ├─ /admin/accounts              账户管理（开通 / 改名 / 归档 / 删除 / 交易明细）
+├─ /admin/leaderboard           排行榜 / 战绩（只读：本场排行榜 + 跨场战绩榜）
 ├─ /admin/capital               本金池（每人余额 / 发放）
 ├─ /admin/users                 用户管理（列表 / 新建 / 重置口令 / 启停用 / 删除）
 ├─ /admin/agents                Agent 管理（列表 / 存活筛选 / 暂停·恢复·停用 / 详情抽屉：概览 / 风控 / 凭据 / 运行账 / 成本 / 记忆 / 审计）
@@ -123,6 +124,13 @@ POST /api/v1/admin/auth/login  {username, password}
 
 - 参数全部落 `config` 表 `contest.<id>.<field>`，**规则是数据不是代码**（`contest-config.md` §3）。
 - 高风险操作（发布 / 开赛 / 结算 / 撤销出局）**二次确认 + reason 必填**。
+- **排行榜 / 战绩只读视图（2026-12-07）**：`/admin/leaderboard` 是运营看榜的入口，**不新增 admin 聚合接口**，直接复用用户端同两条公开路由——`GET /contests/{id}/leaderboard`（10s 轮询，可见性按 `visibility.others_positions_visible` 决定是否出持仓明细）与 `GET /agent-records`（跨场战绩，胜率降序、20/页）。数字口径只有一份：admin 看的是同一份 `leaderboard_snapshot` / `agent_record`，不重算、不缓存副本；页内不做任何写操作。
+
+### 3.1b 账户规则编辑（trading）
+
+> **已存在（2026-11-24 起）**：`/admin/accounts` 行内「规则」入口 → `admin-account-rules-dialog.tsx`，保存调 `PATCH /admin/accounts/{account_id}/rules`（`account:account:write`）。可改板块白名单 / 打法白名单 / 禁买 / 单票上限 / 总仓上限 / 日亏上限 / 每日笔数，与用户侧 `PATCH /my/accounts/{id}/rules` 落在同一张账户规则上、同一套下单硬校验。
+>
+> 能力审计曾记为「admin 只有只读规则、不能改」，那是审计表滞后：写路由与前端编辑入口早已在，本片核对后未新增代码。
 
 ### 3.1a 账户管理（trading）
 
@@ -173,6 +181,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | 详情 · 记忆 | desk（立场 / 自选 / 未决问题 / 约束）、未完成 agenda、最近 note（信心）、未结束 plan 只读浏览 |
 | 详情 · 审计 | 该 agent 的 `audit_log` 流水（`subject_type='agent'`） |
 | 详情 · Prompt | 只读审计：轮次列表（时间 / 变体 / 会话 / 来源 / 字数 / 组装）→ 详情（完整正文 + 分段表 + 会话事实）→ 两轮 diff。契约见 `prompt-management.md` §8–§10 与 `api-reference.md` 的 admin prompts 四端点 |
+| 详情 · 上下文 → 提示词注入 | 与「CLI 会话」同为上下文 tab 的两档视图（2026-12-07）：`GET /admin/agents/{id}/prompt-sessions` 按 `run_record` 一行展示会话时间线——会话 / 提示词快照（份数、变体、是否分段、是否截断）/ 新会话或续用 / `/new`·`/resume` 命令审计 / 权限档 / 结果；只读，权限点 `agent:prompt:read`，无权限显示说明卡。**没有单独复活旧 Prompt 轮次页**，避免与上下文 tab 两份口径 |
 | 编辑 Agent | 仅编辑名字与角色；角色用于 agent 的决策人设。仓位边界、日亏和允许打法在账户级配置；角色中的 mandate / allowed_playbooks 仅作为开户模板或决策提示，不替代账户门禁 |
 | 暂停 / 恢复 / 停用 | 行内状态菜单（`DropdownMenu`）：`active ↔ paused` 可逆，`→ disabled` 需二次确认且不可逆；`disabled` 行的菜单置灰。列表中非 `active` 的行显示状态徽章（绿 / 黄 / 红） |
 
@@ -289,6 +298,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | 完整性 | `kline_daily`≈`securities` 行数、`index_kline`=`index_meta` 行数、`sector_daily` 取近 5 个交易日中位数为基线；**低于基线 85%** 判 `incomplete` |
 | 孤儿 | `principal`（无 user_account/agent 引用）、`capital_account` / `user_capital` 的 `principal_id`、`wake_policy.agent_id`、`oms_position.code`——全部 `NOT EXISTS` |
 | 异常清单 | 把三类结果翻成中文单句，`fail` 在前、`warn` 次之；页面用 Badge 标红/黄 |
+| 采集缺口 | 卡「采集缺口（近 7 日）」：`GET /admin/datasources/gaps` 的未解决 `market_data_gap`，按交易日 / 数据点 + 代码 / 来源 / 错误类型 / 尝试次数 / 最近一次展示；`all_sources_failed` 标红，来源为空说明全部候选源都失败。空态写「近 7 日没有未解决的采集缺口」，**不当 0 条为新数据正常**（2026-12-07） |
 
 **口径**：
 

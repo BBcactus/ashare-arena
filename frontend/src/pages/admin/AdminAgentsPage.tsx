@@ -1,4 +1,5 @@
 import { TableIdentity, TableTime } from "@/components/admin/table-presentation";
+import { OptionPicker, type PickerOption } from "@/components/admin/option-picker";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { isIdentityId } from "@/lib/identity-ids";
 import type { AgentId } from "@/lib/identity-ids";
@@ -6,7 +7,7 @@ import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, ChevronsUpDown, Link2, Power, RefreshCw } from "lucide-react";
+import { Link2, Power, RefreshCw } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
@@ -22,14 +23,6 @@ import { AdminAgentToolsTab } from "@/pages/admin/AdminAgentToolsTab";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
 import {
-  Command,
-  CommandEmpty,
-  CommandGroup,
-  CommandInput,
-  CommandItem,
-  CommandList,
-} from "@/components/ui/command";
-import {
   Dialog,
   DialogContent,
   DialogFooter,
@@ -42,7 +35,6 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Input } from "@/components/ui/input";
 import { SearchInput } from "@/components/ui/search-input";
 import { Label } from "@/components/ui/label";
@@ -179,82 +171,6 @@ function useStrategyOptions() {
         .map((playbook) => [playbook.id, playbook.name])
     ),
   };
-}
-
-interface PickerOption {
-  value: string;
-  label: string;
-  /** 分组名（角色按 tags 分）；空串归到「其他」。 */
-  group: string;
-}
-
-function OptionPicker({
-  value,
-  placeholder,
-  searchPlaceholder,
-  options,
-  onSelect,
-}: {
-  value: string;
-  placeholder: string;
-  searchPlaceholder: string;
-  options: PickerOption[];
-  onSelect: (value: string) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const groups = new Map<string, PickerOption[]>();
-  for (const option of options) {
-    const key = option.group || "其他";
-    groups.set(key, [...(groups.get(key) ?? []), option]);
-  }
-  const selected = options.find((option) => option.value === value);
-  return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <Button
-          variant="outline"
-          role="combobox"
-          aria-expanded={open}
-          className="w-full justify-between font-normal"
-        >
-          <span className="truncate">{selected?.label ?? placeholder}</span>
-          <ChevronsUpDown className="ml-2 size-4 shrink-0 opacity-50" />
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent
-        className="w-[--radix-popover-trigger-width] p-0"
-        align="start"
-      >
-        <Command>
-          <CommandInput placeholder={searchPlaceholder} />
-          <CommandList>
-            <CommandEmpty>没有匹配项</CommandEmpty>
-            {Array.from(groups).map(([group, items]) => (
-              <CommandGroup key={group} heading={group}>
-                {items.map((option) => (
-                  <CommandItem
-                    key={option.value}
-                    value={`${option.label} ${option.value}`}
-                    onSelect={() => {
-                      onSelect(option.value);
-                      setOpen(false);
-                    }}
-                  >
-                    <Check
-                      className={`mr-2 size-4 ${
-                        option.value === value ? "opacity-100" : "opacity-0"
-                      }`}
-                    />
-                    <span className="truncate">{option.label}</span>
-                  </CommandItem>
-                ))}
-              </CommandGroup>
-            ))}
-          </CommandList>
-        </Command>
-      </PopoverContent>
-    </Popover>
-  );
 }
 
 const PERSONA_LIMIT = 80;

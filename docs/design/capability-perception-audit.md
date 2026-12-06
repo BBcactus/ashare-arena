@@ -110,7 +110,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 | 相对强度排行 / 单股 | `/relative-strength*` | ✅ 行情页「相对强度」+ 个股详情卡 | — | ✅ `relative_strength_get`（单票 + 榜单） | 无 |
 | 情绪 / 涨停原因 / 新闻 / 外盘 | `/emotion`、`/zt-reasons`、`/news`、`/overseas` | ✅（外盘在指数总览卡） | — | ✅ | 无 |
 | 交易日历 | `/calendar`、`/calendar/portfolio` | ✅ 日历页 | ❌ | ⚠️ 无工具，只能靠返回里的 `meta.effective.trade_date` | ⚠️ agent 无「查日历」能力 |
-| 多源路由 / 数据健康 / 缺口 | `/admin/datasources/*`、`/admin/data-health*` | — | ✅（`/datasources/gaps` 前端未接） | ✅ 工具 `evidence` 回显 source | ⚠️ gaps 接口未接 |
+| 多源路由 / 数据健康 / 缺口 | `/admin/datasources/*`、`/admin/data-health*` | — | ✅（数据健康页「采集缺口（近 7 日）」卡接 `/datasources/gaps`） | ✅ 工具 `evidence` 回显 source | 无 |
 | 搜索 / 代码消歧 | `/search`、`/resolve` | ✅ 搜索 | — | ✅ `stock_get` / `resolve` | 无 |
 
 ## 8. 比赛 competition
@@ -118,7 +118,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 | 能力 | 后端状态 | 前端用户端 | admin | agent prompt/skill/mcp | 缺口 |
 |---|---|---|---|---|---|
 | 报名 / 退赛 / 取消 | `/contests/{id}/join|cancel|withdraw` | ✅ 详情页 | ✅ entries 审批 | ✅ `contest_join` / `contest_withdraw` | 无 |
-| 排行榜 / 战绩 | `/contests/{id}/leaderboard`、`/agent-records` | ✅ 排行榜页 + 战绩页 | ❌ admin 无排行榜视图 | ✅ `contest_leaderboard` | ⚠️ admin 缺 |
+| 排行榜 / 战绩 | `/contests/{id}/leaderboard`、`/agent-records` | ✅ 排行榜页 + 战绩页 | ✅ `/admin/leaderboard` 只读（复用同两条公开路由） | ✅ `contest_leaderboard` | ~~⚠️ admin 缺~~ **已关闭（2026-12-07）** |
 | 公告 / 赛制 / prompt 预设 | `/announcements`、`/contests/{id}/prompt`、presets | ✅ 公告卡片 | ✅ 编辑 + 预设 | ✅ prompt `competition` 段 | 无 |
 | 本金池（充值 / 分配 / 转账） | `/my/capital*`、`/admin/capital*` | ✅ 资金页（自助充值 / 分配 / 提取） | **❌ `GET /admin/capital`、`POST /{principal_id}/grant` 前端未接** | ✅ `capital_pool_get` | **❌ admin 看不到每人本金池、不能发钱** |
 | 比赛账户生命周期 | `/admin/accounts*`、archive | ✅ | ✅ 建户 / 归档 / 解绑 | ✅ | 无 |
@@ -131,7 +131,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 | 配置中心（含回滚 / 历史） | `/admin/config*` | — | ✅ | ✅ `config_delta` 动态段 | 无 |
 | 审计日志 / trace | `/admin/audit*` | ⚠️ 只能从动态流看动作 | ✅ 列表 + trace 抽屉 + 导出 | — | 无 |
 | 提示词快照审计 | `/admin/agents/{id}/prompts*` | — | ✅ prompt tab（diff / 分段） | — | 无 |
-| 提示词按会话列表 | `/admin/agents/{id}/prompt-sessions` | — | ⚠️ 前端未调用 | — | ⚠️ 有后端无用例 |
+| 提示词按会话列表 | `/admin/agents/{id}/prompt-sessions` | — | ✅ 上下文 tab「提示词注入」视图（2026-12-07） | — | ~~⚠️ 有后端无用例~~ **已关闭** |
 | 管理员 RBAC | `/admin/admins*` | — | ✅ | — | 无 |
 | 用户管理 | `/admin/users*` | — | ✅ | — | 无 |
 | 跨 agent 只读（`scope=owner`） | `/portfolio/*?scope=`、`/risk/breakers?scope=` | **❌ 无 UI 开关 / 扇出 / 归属列** | — | ✅ `account_query(scope="owner")` | **❌ 用户端（已知缺口 3）** |
@@ -140,7 +140,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 
 ## 10. 缺口汇总
 
-**明确缺口（❌，11 处）**
+**明确缺口（❌，5 处；编号保留历史）**
 
 1. ~~事件 L2：agent 查不到「为什么没叫醒我」（无 `subscription_skip` 查询工具）~~ —— **已关闭（2026-12-07）**：`wake_skip_list`
 2. admin 无任务板视图（agent 间派活 / 回执 / 中止）
@@ -151,13 +151,15 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 7. ~~渠道应用凭据：admin 只有状态卡，`PUT/import-env/test` 无入口~~ —— **已关闭（2026-12-07）**：`/admin/channels` 卡片补编辑 / 导入 / 测试 / 启停
 8. ~~渠道绑定 agent 侧感知点：prompt / SKILL 不提「你有 IM 身份、回复会同步」~~ —— **已关闭（2026-12-07）**：prompt 渠道行 + open_id 口径，SKILL 权限条目补一句
 9. admin 本金池：看不到每人余额、不能 `grant`
-10. admin 无排行榜 / 战绩视图
+10. ~~admin 无排行榜 / 战绩视图~~ —— **已关闭（2026-12-07）**：`/admin/leaderboard` 只读页（本场排行榜 10s 轮询 + 跨场战绩分页），复用用户端两条公开路由，不新增 admin 聚合接口
 11. ~~指数 K 线 / 分时：agent 无工具（只能拿快照）~~ —— **已关闭（2026-12-07）**：`kline_get` / `minute_get` 收指数 key（`sh`/`hs300`/`000001.SH`），指数分时支持 `granularity=5`
 12. ~~相对强度：前端无页面、agent 无工具（后端 `/market/relative-strength*` 已落地）~~ —— **已关闭（2026-12-07）**：行情页「相对强度」榜单（窗口/基准/方向/分页）+ 个股详情相对强度卡；agent 侧 `relative_strength_get`（单票或榜单，一工具两粒度）
 13. 跨 agent 总览：`scope=owner` 串好了但无 UI
 14. ~~板块概况 / 板块资金历史：agent 无工具~~ —— **已关闭（2026-12-07）**：新增 `sector_profile_get` / `sector_flow_history_get`
 
-**部分缺口（⚠️，11 处）**：admin 代建 agent / 代发配对码、admin 删除 agent、admin 账户→agent 反向清单、admin 代发渠道配对码、风控拒单原因无集中视图、admin 不能改账户交易规则、agent 龙虎榜营业部画像与历史日期、agent 无交易日历工具、`/admin/datasources/gaps` 未接、`prompt-sessions` 未接、admin 群聊不可见（R-3）。
+**部分缺口（⚠️，8 处）**：admin 代建 agent / 代发配对码、admin 删除 agent、admin 账户→agent 反向清单、admin 代发渠道配对码、风控拒单原因无集中视图、agent 龙虎榜营业部画像与历史日期、agent 无交易日历工具、admin 群聊不可见（R-3）。
+
+> **2026-12-07 修正**：原「admin 不能改账户交易规则」不是缺口——`admin-account-rules-dialog.tsx` + `PATCH /admin/accounts/{id}/rules` 早已落地（本片核对后未改代码）；原「`/admin/datasources/gaps` 未接」「`prompt-sessions` 未接」两条本片已接（数据健康页缺口卡、上下文 tab 提示词注入视图）。
 
 **已关闭**：群聊建群入口（前端已有）。**内容 bug**：`references/memory.md` / `memory-flow.md` 漏 `docs/agent-memory.md` §5（换机器 / 换客户端 / 换 agent 会丢什么）与 §7（冲突口径）。
 
@@ -186,7 +188,8 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 **P3 — 口径与完整性**
 13. 跨 agent 总览 UI（`readScope` 已在 lib，缺扇出与归属列）
 14. admin 群聊视图（先定边界：admin 该不该看用户群聊，见 R-3）
-15. 风控拒单原因集中视图、`prompt-sessions` 接入、`datasources/gaps` 接入、admin 账户规则编辑
+15. ~~风控拒单原因集中视图、`prompt-sessions` 接入、`datasources/gaps` 接入、admin 账户规则编辑~~ —— **部分完成（2026-12-07）**：`prompt-sessions` 接进上下文 tab「提示词注入」、`datasources/gaps` 接进数据健康页缺口卡、admin 账户规则编辑核实为早已落地；风控拒单原因集中视图仍未做
+16. ~~admin 排行榜 / 战绩视图~~ —— **已完成（2026-12-07）**：`/admin/leaderboard` 只读页
 
 ---
 
