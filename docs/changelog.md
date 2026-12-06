@@ -11,6 +11,42 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：群聊 room 实时显示被 @ agent 的思考 / 工具流（2026-12-06）
+
+- **为什么**：群聊里 `@` 一个 agent 后，它思考、调工具的过程只出现在单聊窗口，
+  群聊窗口要等 turn 结束、回复物化才看得到一行最终文字。同一套 turn 事件流单聊
+  已经能实时渲染，群聊缺的只是「怎么拿到这一轮的 `batch_id`」。
+- **改了什么**（纯前端，后端零改动）：
+  - `frontend/src/lib/room-turn-targets.ts`（新）：`roomTurnBatchId(room_id, client_message_id, agent_id)`
+    逐字对齐后端 `room_batch_id`；`liveRoomTurnTargets`（只给响应里 `targets` 显式 `@` 到的
+    agent 拼 cmid 口径，digest 唤醒的成员是 `room{id}-digest{window}-{agent}`，拼出来等不到
+    事件，不能算进来）；`historyRoomTurnTargets`（回放最近 8 条已物化 agent 回复自带的
+    `batch_id`）；`materializedBatchIds` / `roomTurnPlaceholders` / `roomTurnSignature` 三个
+    交棒与滚动纯函数。
+  - `frontend/src/lib/room-turn-stream.ts`（新）：`useRoomTurnStreams(scopeKey, targets)`
+    对每条目标 batch 用 `streamTurnEvents` 起 SSE（`Authorization` + `X-Arena-Agent`），
+    `applyTurnEvent` 归约；`done`/`error`/`end` 收尾；换房 abort 全部；90s 无事件判
+    「agent 没有响应（可能已离线）」。
+  - `components/chat/room-view.tsx`：发送成功时用 `fact.targets` 拼 live 目标；agent 回复
+    落库后从 live 目标里剪掉（流状态仍留给消息行）；给 `RoomThread` 传
+    `turnStates/turnAgents`。
+  - `components/chat/room-thread.tsx`：`MessageRow` 对 agent 消息按 `message.batch_id`
+    渲染折叠的思考块 + 工具卡 + `BlockCards`/`UnknownEventRows`/`UsageLine`（复用
+    `message-blocks.tsx`，`showThinking`/`showTools` 照旧）；还没落库的轮次用
+    `RoomTurnBubble` 占位/流式展示，`data-turn-live` 便于定位；只在内容变化且用户
+    在底部时滚底。交棒看数据（`materializedBatchIds`），不看状态，避免思考块出现两次。
+  - `docs/chat-ui.md` §3.1 补一行现状。
+- **验证**（`frontend/`，2026-12-06）：`npm run typecheck` → 通过；`npm test` → **357 passed /
+  0 failed**（新增 `src/lib/room-turn-targets.test.ts` 8 例）；`npm run lint` → 时间出口 0 违规、
+  UI 标准新增 0（存量 11）；`npm run build` → 2868 modules transformed。后端鉴权真机验证：
+  `GET /api/v1/turns/{batch_id}/events` 带用户 JWT + 自己的 `X-Arena-Agent` → **200 text/event-stream**；
+  带别人的 agent → **404 agent.not_owned**（越权拦截生效）。
+- **剩余风险**：本机 `chat_room_message` 还没有 `batch_id` 列（main checkout 的库没跑最新迁移），
+  所以没做「真 room 发消息 → agent 回复」的端到端 UI 复验；迁移跑完后按人工路径
+  「owner 在 room `@` alpha → 实时思考块 + 工具卡 → 结束折叠为『思考（N 字）』+ 最终回复」
+  再走一遍。历史回放上限 8 条是拍的（怕占满 HTTP/1.1 六连接把 3s 轮询堵住），
+  真出现「旧轮次没思考」再按需调。
+
 ### ✅ 已落地：修技能包 references 漏摘记忆 §3 + 按场景拆 memory-flow（2026-12-06）
 
 - **为什么**：`docs/agent-memory.md` 的 §3 在 item 435 记忆结构化时改名为

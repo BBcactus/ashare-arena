@@ -16,12 +16,28 @@ import { Button } from "@/components/ui/button";
 import { AttachmentList } from "@/components/chat/attachments";
 import { CollapsibleContent } from "@/components/chat/collapsible-content";
 import { AgentMessageContent } from "@/components/chat/agent-message-content";
+import { useChatDisplay } from "@/components/chat/chat-display";
+import {
+  BlockCards,
+  splitBlocks,
+  ThinkingBlock,
+  ToolCards,
+  UnknownEventRows,
+  UsageLine,
+} from "@/components/chat/message-blocks";
 import { PartialMessageMarker } from "@/components/chat/partial-message-marker";
 import { canRecallMessage } from "@/lib/chat-recall";
 import { formatMessageTime } from "@/lib/conversation-types";
+import {
+  materializedBatchIds,
+  roomTurnPlaceholders,
+  roomTurnSignature,
+} from "@/lib/room-turn-targets";
 import { formatBeijingTime } from "@/lib/time";
+import type { AgentId } from "@/lib/identity-ids";
 import type { ReplySnapshot, RoomMessageItem } from "@/lib/room-types";
 import { ROOM_DIGEST_ACTIVITY, ROOM_NOOP_ACTIVITY } from "@/lib/room-types";
+import type { TurnStreamState } from "@/lib/turn-events";
 import { cn } from "@/lib/utils";
 
 export interface RoomThreadProps {
@@ -41,7 +57,17 @@ export interface RoomThreadProps {
   recallingId?: number | null;
   /** 本轮发言被唤醒的 agent（顶部显示「{n} 个 agent 已接收」） */
   woken?: string[];
+  /**
+   * `batch_id → 轮次状态`：agent 回复的思考/工具/用量（进行中的轮次还会画流式占位气泡）。
+   * 与单聊共用 turn 事件流，见 `lib/room-turn-stream.ts`。
+   */
+  turnStates?: ReadonlyMap<string, TurnStreamState>;
+  /** `batch_id → agent_id`：进行中轮次的作者（占位气泡显示头像与名字） */
+  turnAgents?: ReadonlyMap<string, AgentId>;
 }
+
+const EMPTY_TURN_STATES: ReadonlyMap<string, TurnStreamState> = new Map();
+const EMPTY_TURN_AGENTS: ReadonlyMap<string, AgentId> = new Map();
 
 function initials(label: string): string {
   return (label || "?").slice(0, 1);
@@ -222,6 +248,7 @@ function MessageRow({
   onRecall,
   recalling,
   onJumpTo,
+  turnState,
 }: {
   message: RoomMessageItem;
   names: Map<string, string>;
@@ -233,6 +260,8 @@ function MessageRow({
   onRecall?: (message: RoomMessageItem) => void;
   recalling?: boolean;
   onJumpTo: (messageId: number) => void;
+  /** 这一轮的 turn 事件回放（思考 / 工具 / 用量）；没回放完或没有时为 undefined */
+  turnState?: TurnStreamState;
 }) {
   const isUser = message.sender === "user";
   const isSystem = message.sender === "system";
@@ -245,6 +274,13 @@ function MessageRow({
     message.sender === "user"
       ? "我"
       : (message.sender_id && names.get(message.sender_id)) ?? `agent#${message.sender_id}`;
+  // 这一轮的思考/工具流（turn 事件回放）。撤回的不展示，user 消息没有。
+  const showTurn = !isUser && !recalled && turnState !== undefined;
+  const turnCards = showTurn && turnState ? splitBlocks(turnState.blocks).cards : [];
+  const turnThinking = showTurn ? (turnState?.thinking ?? "") : "";
+  const turnThinkingRedacted = showTurn && turnState?.thinkingRedacted === true;
+  const turnRunning =
+    turnState?.status === "streaming" || turnState?.status === "cancelling";
 
   if (isSystem) {
     if (message.meta.kind === ROOM_DIGEST_ACTIVITY) {
@@ -333,6 +369,19 @@ function MessageRow({
           </div>
         ) : null}
 
+        {showTurn ? (
+          <div className="mt-1 flex w-full min-w-0 flex-col gap-1.5">
+            {turnThinking || turnThinkingRedacted ? (
+              <ThinkingBlock
+                text={turnThinking}
+                streaming={turnRunning}
+                redacted={turnThinkingRedacted}
+              />
+            ) : null}
+            <ToolCards tools={turnState?.tools ?? []} />
+          </div>
+        ) : null}
+
         {recalled || showText ? (
           <div
             className={cn(
@@ -363,6 +412,14 @@ function MessageRow({
             items={message.attachments ?? []}
             className={cn("mt-1", isUser && "justify-end")}
           />
+        ) : null}
+
+        {showTurn ? (
+          <div className="mt-1 flex w-full min-w-0 flex-col gap-1">
+            <BlockCards blocks={turnCards} />
+            <UnknownEventRows events={turnState?.unknown ?? []} />
+            <UsageLine usage={turnState?.usage ?? null} />
+          </div>
         ) : null}
 
         {!recalled ? (
@@ -406,6 +463,105 @@ function MessageRow({
   );
 }
 
+/**
+ * 进行中的轮次：还没物化成消息的思考/工具/流式正文。
+ *
+ * 与 `MessageRow` 同一套视觉（头像 + 作者 + 气泡），但正文走 `AgentMessageContent`
+ * 的流式模式；轮次 `done` 且消息落库后，这里退场，改由消息行渲染折叠的思考块。
+ */
+function RoomTurnBubble({
+  name,
+  stream,
+}: {
+  name: string;
+  stream: TurnStreamState;
+}) {
+  const { showTools } = useChatDisplay();
+  const { cards } = splitBlocks(stream.blocks);
+  const running = stream.status === "streaming" || stream.status === "cancelling";
+  const failed = stream.status === "error";
+  const hasText = stream.text.trim().length > 0;
+  const hasThinking = stream.thinking.trim().length > 0 || stream.thinkingRedacted;
+  const visibleTools = showTools ? stream.tools.length : 0;
+  const statusLabel =
+    stream.status === "cancelling" ? "正在中断…" : (stream.progress ?? "正在处理…");
+
+  return (
+    <div className="flex gap-2.5 rounded-lg px-2 py-1.5" data-turn-live={stream.batchId ?? undefined}>
+      <Avatar className="mt-0.5 size-7 shrink-0">
+        <AvatarFallback className="bg-muted text-[11px] text-muted-foreground">
+          {initials(name)}
+        </AvatarFallback>
+      </Avatar>
+
+      <div className="flex min-w-0 max-w-[min(680px,84%)] flex-col items-start gap-1">
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+          <span className="font-medium text-foreground/80">{name}</span>
+          {running ? (
+            <span
+              className={cn(
+                "flex items-center gap-1",
+                stream.status === "cancelling" ? "text-amber-600" : "text-emerald-600",
+              )}
+            >
+              <span className="size-1.5 animate-pulse rounded-full bg-current" />
+              {statusLabel}
+            </span>
+          ) : null}
+          {failed ? (
+            <span className="text-destructive">
+              {stream.cancelled ? "已中断" : "失败"}
+            </span>
+          ) : null}
+        </div>
+
+        {hasThinking ? (
+          <div className="w-full min-w-0">
+            <ThinkingBlock
+              text={stream.thinking}
+              streaming={running}
+              redacted={stream.thinkingRedacted}
+            />
+          </div>
+        ) : null}
+        <div className="w-full min-w-0">
+          <ToolCards tools={stream.tools} />
+        </div>
+
+        {hasText ? (
+          <div className="mt-0.5 w-full rounded-xl bg-muted/70 px-3 py-2 text-sm leading-relaxed text-foreground">
+            <AgentMessageContent
+              content={stream.text}
+              collapse={false}
+              fadeClassName="from-muted/70"
+            />
+            {stream.status === "streaming" ? (
+              <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-emerald-500 align-middle" />
+            ) : null}
+          </div>
+        ) : failed ? (
+          <div className="mt-0.5 w-full rounded-xl border border-destructive/40 bg-muted/40 px-3 py-2 text-xs text-destructive [overflow-wrap:anywhere]">
+            {stream.error ?? "执行失败"}
+          </div>
+        ) : running && !hasThinking && visibleTools === 0 ? (
+          <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+            <span className="size-1.5 animate-pulse rounded-full bg-emerald-500" />
+            <span>思考中…</span>
+          </div>
+        ) : null}
+
+        {cards.length > 0 ? (
+          <div className="w-full min-w-0">
+            <BlockCards blocks={cards} />
+          </div>
+        ) : null}
+        <UnknownEventRows events={stream.unknown} />
+        <UsageLine usage={stream.usage} />
+      </div>
+    </div>
+  );
+}
+
 /** 群聊消息流（`docs/chat-ui.md` §3.3）：新消息分隔线、引用块、撤回、悬停操作条。 */
 export function RoomThread({
   messages,
@@ -419,6 +575,8 @@ export function RoomThread({
   onRecall,
   recallingId,
   woken = [],
+  turnStates = EMPTY_TURN_STATES,
+  turnAgents = EMPTY_TURN_AGENTS,
 }: RoomThreadProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
@@ -433,11 +591,25 @@ export function RoomThread({
     () => new Map(messages.map((message) => [message.id, message])),
     [messages],
   );
+  // 进行中的轮次：还没物化成消息（否则由消息行渲染，避免思考块重复出现）
+  const materialized = useMemo(() => materializedBatchIds(messages), [messages]);
+  const placeholders = useMemo(
+    () => roomTurnPlaceholders(turnStates, materialized, turnAgents),
+    [turnStates, materialized, turnAgents],
+  );
+  const streamSignature = useMemo(() => roomTurnSignature(turnStates), [turnStates]);
+  const atBottomRef = useRef(true);
 
   useEffect(() => {
     const el = bottomRef.current;
     if (el) el.scrollIntoView({ block: "end" });
   }, [messages.length]);
+
+  // 流式内容变化时只在「用户本来就在底部」跟着滚，往回翻历史时不抢滚动位置
+  useEffect(() => {
+    if (!streamSignature || !atBottomRef.current) return;
+    bottomRef.current?.scrollIntoView({ block: "end" });
+  }, [streamSignature]);
 
   const jumpTo = (messageId: number) => {
     const el = document.getElementById(`msg-${messageId}`);
@@ -470,7 +642,15 @@ export function RoomThread({
   }
 
   return (
-    <div ref={scrollerRef} className="flex-1 overflow-y-auto px-2 py-3 sm:px-4" data-chat-scroller>
+    <div
+      ref={scrollerRef}
+      className="flex-1 overflow-y-auto px-2 py-3 sm:px-4"
+      data-chat-scroller
+      onScroll={(event) => {
+        const el = event.currentTarget;
+        atBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+      }}
+    >
       {woken.length > 0 ? (
         <div className="mb-2 flex justify-center">
           <span className={cn("rounded-full bg-primary/10 text-primary", chipClass)}>
@@ -499,8 +679,20 @@ export function RoomThread({
               onRecall={onRecall}
               recalling={recallingId === message.id}
               onJumpTo={jumpTo}
+              turnState={
+                message.sender === "agent" && message.batch_id
+                  ? turnStates.get(message.batch_id)
+                  : undefined
+              }
             />
           </div>
+        ))}
+        {placeholders.map(({ batchId, agentId, stream }) => (
+          <RoomTurnBubble
+            key={batchId}
+            name={agentId ? (names.get(agentId) ?? `agent#${agentId}`) : "agent"}
+            stream={stream}
+          />
         ))}
       </div>
       <div ref={bottomRef} className="h-1" />

@@ -115,6 +115,7 @@ code_anchor: [frontend]
 | 群聊房间（建群 / 切房间 / 消息 / `@` 唤醒） | `components/chat/room-panel.tsx`、`lib/room-queries.ts` |
 | 房间三表 + `@` 解析 + 幂等回灌 | `app/agent/application/rooms.py`、`app/agent/infrastructure/room_repository.py` |
 | 群聊 3s 轮询 | `lib/room-queries.ts` |
+| 群聊实时思考/工具流（被 `@` 的 agent 边跑边显示，落库后折叠进消息） | `lib/room-turn-targets.ts`、`lib/room-turn-stream.ts`、`components/chat/room-thread.tsx` |
 | 活动流（唤醒/事件分类 + trace 详情） | `components/chat/activity-panel.tsx` |
 | 活动流的筛选/归属纯函数（分类 + agent 双维度、agent 名回落） | `lib/activity-feed.ts` |
 | 跨 agent 活动流（群聊/空会话时 `/my/activity`，带 agent 下拉） | `pages/ChatPage.tsx`、`useMyActivity`（`lib/user-queries.ts`） |

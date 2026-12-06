@@ -55,6 +55,13 @@ import {
   useUploadRoomAttachment,
 } from "@/lib/room-queries";
 import type { UploadedAttachment } from "@/lib/room-types";
+import {
+  historyRoomTurnTargets,
+  liveRoomTurnTargets,
+  mergeRoomTurnTargets,
+} from "@/lib/room-turn-targets";
+import type { RoomTurnTarget } from "@/lib/room-turn-targets";
+import { useRoomTurnStreams } from "@/lib/room-turn-stream";
 import type { MyAgent } from "@/lib/user-auth";
 import { engineLabel } from "@/lib/user-auth";
 
@@ -117,6 +124,8 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [replyTo, setReplyTo] = useState<ReplyTarget | null>(null);
   const [woken, setWoken] = useState<string[]>([]);
+  // 本次会话里「刚 @ 出去、还在跑」的轮次（点对点拼 batch_id，见 lib/room-turn-targets.ts）
+  const [liveTurns, setLiveTurns] = useState<RoomTurnTarget[]>([]);
   const [manageOpen, setManageOpen] = useState(false);
   const [addMemberOpen, setAddMemberOpen] = useState(false);
   const [dissolveOpen, setDissolveOpen] = useState(false);
@@ -133,6 +142,7 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
     }
     setReplyTo(null);
     setWoken([]);
+    setLiveTurns([]);
     setPendingFiles([]);
     setUploadError(null);
   }, [draftKey]);
@@ -168,6 +178,34 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
     readSentFor.current = token;
     markRead.mutate({ roomId, lastReadId: latest.id });
   }, [items, lastReadSeq, markRead, roomId]);
+
+  // 群聊里的思考/工具流：历史回复按消息自带的 batch_id 回放，刚发出的一轮按
+  // `room{room_id}-{client_message_id}-{agent_id}` 拼（与后端 room_batch_id 同口径）。
+  const historyTurns = useMemo(() => historyRoomTurnTargets(items), [items]);
+  const turnTargets = useMemo(
+    () => mergeRoomTurnTargets(liveTurns, historyTurns),
+    [liveTurns, historyTurns],
+  );
+  const turnStates = useRoomTurnStreams(roomId, turnTargets);
+  const turnAgents = useMemo(
+    () => new Map(turnTargets.map((target) => [target.batchId, target.agentId])),
+    [turnTargets],
+  );
+
+  // 回复落库后就不再需要占位气泡（流状态留着给消息行渲染折叠的思考块）
+  useEffect(() => {
+    const done = new Set(
+      items
+        .filter((message) => message.sender === "agent" && message.batch_id)
+        .map((message) => message.batch_id as string),
+    );
+    if (done.size === 0) return;
+    setLiveTurns((prev) =>
+      prev.some((target) => done.has(target.batchId))
+        ? prev.filter((target) => !done.has(target.batchId))
+        : prev,
+    );
+  }, [items]);
 
   // 附件两步式第一步：逐个上传拿 storage_key（串行避免打爆；失败只提示不阻断）
   const pickFiles = (files: FileList) => {
@@ -209,16 +247,25 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
   const submit = () => {
     const text = draft.trim();
     if ((!text && pendingFiles.length === 0) || send.isPending || uploading > 0) return;
+    const clientMessageId = newClientMessageId();
     send.mutate(
       {
         content: text,
-        client_message_id: newClientMessageId(),
+        client_message_id: clientMessageId,
         reply_to_id: replyTo?.id ?? null,
         attachments: pendingFiles,
       },
       {
         onSuccess: (fact) => {
           setWoken(fact.woken_agents);
+          // 只给「显式 @ 到」的 agent 拼 cmid 口径的 batch；digest 唤醒的成员是
+          // `room{id}-digest{window}-{agent}`，拼出来是一条永远等不到事件的流。
+          setLiveTurns((prev) =>
+            mergeRoomTurnTargets(
+              prev,
+              liveRoomTurnTargets(roomId, clientMessageId, fact.targets),
+            ),
+          );
           setDraft("");
           setReplyTo(null);
           setPendingFiles([]);
@@ -352,6 +399,8 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
         onRecall={(message) => recall.mutate(message.id)}
         recallingId={recall.isPending ? (recall.variables ?? null) : null}
         woken={woken}
+        turnStates={turnStates}
+        turnAgents={turnAgents}
       />
 
       <RoomComposer
