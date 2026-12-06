@@ -11,6 +11,35 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：渠道配置两处补齐（admin 凭据 UI + agent 侧 IM 身份）（2026-12-07）
+
+- **为什么**：能力体现审计（`docs/design/capability-perception-audit.md` §10 缺口 #7、#8）。
+  后端 `PUT /admin/channels/apps/{provider}`、`import-env`、`test` 早已实现，管理页却只有状态卡——
+  配凭据只能靠 curl（缺口 #7）；agent 的 prompt / SKILL 从不提自己有 IM 身份，被飞书叫醒也不知道
+  回复会同步回原会话、`open_id` 怎么归并（缺口 #8）。
+- **改了什么**：
+  - **#7 前端**（`AdminChannelsPage.tsx`、`admin-api.ts`）：provider 卡片从只读变可写——「编辑凭据」
+    Dialog 由 `credential_fields` 生成（secret 用 password、无「显示」按钮、已设置字段 placeholder
+    「留空不修改」，只提交非空字段）；`source=env` 时多「导入到界面」；「测试连接」toast 报延迟或
+    上游错误；右上启用 Switch 只在 `source=database` 时可用（只带 `enabled` 写库会在无凭据时建行，
+    把 env 来源打回未配置）。`source=env` 且必填项没填全时禁用保存——库里没有旧值，少填会写出一行
+    缺凭据的库记录把 env 顶掉。新增 `updateAdminChannelApp` / `importAdminChannelAppEnv` /
+    `testAdminChannelApp` 与写体/测试结果类型。**密钥仍只写不回读**，响应只有掩码。
+  - **#8 后端**：`/agent/environment` 新增 `channels` 块（`{providers:[{provider, app_id, bindings[]}],
+    owner_linked}`，DB 优先、env 回落，owner_linked 查 trusted 身份），并入
+    `prompt_environment_signature`（换绑/换应用 → 会话重建）；`WakeContext` 加 `channels` /
+    `owner_channel_linked`，`_capabilities` 末尾注入「渠道：飞书（应用 `cli_x`）接了你，会话：投研群
+    （镜像回复）」与「渠道身份口径」（唤醒来源是 `feishu:<外部 id>`、按 owner 指令 full、
+    `open_id`/`chat_id` 是应用维度、平台按「渠道 + open_id」映射）。`SOURCE_LABELS` 补
+    `feishu` / `wecom`，不再落「未知来源」。`PROMPT_BUILD_VERSION` 8 → 9。
+  - **SKILL**：不新增章节（正文行预算 60 由测试守住），在「权限与红线」条目里补一句 IM 身份与
+    绑定归 owner/管理员；`docs/agent-wake-flow.md` §1.3 补 `feishu:` 前缀（原文只写 human:/owner/chat:，
+    与 `access_for_origin` 漂移），该节会被技能包抽成 `references/wake-flow.md`。
+- **验证**：见本次提交门禁输出（ruff / pytest -k "channel or credential or feishu or prompt" /
+  `npm run build` / `scripts/check_docs.py`）。
+- **没做 / 差异**：设计 §6.5 的 `clear_secrets` 显式清空没做 UI（API 支持，页面上「清空」语义要配合
+  确认框，留待需要时补）；设计 §6.1 的 provider 卡片「状态点」用现有 Badge 表达；`wecom` 仍无 env
+  凭据项，只能手填。渠道连接层（长连接）不在本片范围（见 `channel-redesign-feishu-long-connection.md`）。
 ### ✅ 已落地：agent 查得到「为什么没叫醒我」（2026-12-07）
 
 - **为什么**：能力感知审计（`docs/design/capability-perception-audit.md` §10 缺口 #1）里，

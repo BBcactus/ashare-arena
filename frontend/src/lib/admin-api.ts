@@ -3221,6 +3221,34 @@ export interface AdminChannelAppList {
   callback_base_is_internal: boolean;
 }
 
+/**
+ * `PUT /admin/channels/apps/{provider}` 的写体（设计 §4.2）。只传要改的字段：
+ * 非密文字段缺省=保留、空串=清空；密文字段缺省或空串=保留旧密文，清空走 `clear_secrets`。
+ */
+export interface AdminChannelAppWriteBody {
+  app_id?: string;
+  corp_id?: string;
+  agent_id?: string;
+  app_secret?: string;
+  secret?: string;
+  verification_token?: string;
+  encrypt_key?: string;
+  encoding_aes_key?: string;
+  token?: string;
+  enabled?: boolean;
+  callback_override?: string;
+  clear_secrets?: string[];
+}
+
+/** `POST /admin/channels/apps/{provider}/test` 的结果：只换 token，不写库。 */
+export interface AdminChannelAppTestResult {
+  provider: string;
+  ok: boolean;
+  error_code: string | null;
+  message: string;
+  latency_ms: number | null;
+}
+
 export interface AdminChannelBinding {
   id: number;
   provider: string;
@@ -3293,6 +3321,24 @@ export interface AdminChannelStatus {
 
 export function fetchAdminChannelApps() {
   return adminRequest<AdminChannelAppList>("GET", "/admin/channels/apps");
+}
+
+/** 写凭据 / 启停（只传改动字段；secret 留空=保留，不回显明文）。 */
+export function updateAdminChannelApp(provider: string, body: AdminChannelAppWriteBody) {
+  return adminRequest<AdminChannelApp>("PUT", `/admin/channels/apps/${provider}`, body);
+}
+
+/** 把 .env 里的凭据一次性加密入库（幂等）；之后以库为准。 */
+export function importAdminChannelAppEnv(provider: string) {
+  return adminRequest<AdminChannelApp>("POST", `/admin/channels/apps/${provider}/import-env`);
+}
+
+/** 拿凭据去换一次 token，验证配置是否可用（不写库）。 */
+export function testAdminChannelApp(provider: string) {
+  return adminRequest<AdminChannelAppTestResult>(
+    "POST",
+    `/admin/channels/apps/${provider}/test`
+  );
 }
 
 export function fetchAdminChannelBindings(query: AdminChannelBindingQuery = {}) {

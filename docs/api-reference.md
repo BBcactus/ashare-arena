@@ -132,6 +132,26 @@ code_anchor: [backend/app]
 | POST | `/my/notifications/{id}/read` | 单条已读，返回 `{id, read_at}`。**幂等**：已读再点返回原 `read_at`，不报错 |
 | POST | `/my/notifications/read-all` | 全部已读，返回 `{updated}`；只影响自己的行 |
 
+### 平台渠道应用凭据（管理端，/admin/channels/apps）
+
+> 平台级 IM 应用（飞书 / 企微）：一行一个 provider，一个平台应用可服务多个 agent 的绑定。
+> **密钥只写不回读**：`app_id` 前 6 后 4 掩码，secret 只给末 4 位提示；写接口要求
+> principal 具备 `notification:*` 段级通配（operator 的 `notification:notification:write` 不够，
+> 超管 `*` 与自建角色 `notification:*` 通过）。响应头 `Cache-Control: no-store`。
+> 管理端页面 `/admin/channels` 由这份接口驱动（编辑凭据 / 导入 .env / 测试连接 / 启停）。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/admin/channels/apps` | `{items[], count, callback_base, callback_base_is_internal}`。每项：`{provider, label, app_id(掩码), secret_hint(末4位), source(database/env/none), state(unconfigured/configured/enabled), enabled, configured, missing[], callback_path, callback_url, callback_url_is_internal, capabilities[], credential_fields[{name,label,secret,required,present}], has_<字段>}`。**没有「查看密钥」接口**；`source=database` 时以库为准（env 残留不覆盖），`source=env` 只回落到 `Settings` 里的飞书四项 |
+| PUT | `/admin/channels/apps/{provider}` | body `{app_id?, corp_id?, agent_id?, app_secret?, secret?, verification_token?, encrypt_key?, encoding_aes_key?, token?, enabled?, callback_override?, clear_secrets?[]}`，`extra=forbid`。**非密文字段**：不传=保留、空串=清空；**密文字段**：不传/空串=保留旧密文，清空必须写 `clear_secrets:["app_secret"]`（不是该 provider 的密钥字段 → 422 `channel.unknown_credential`）。写库经 `secret_box`（Fernet）加密；返回与 GET 同构的单 provider 描述。未知 provider → 422 `channel.unknown_provider`；`CHANNEL_SECRET_KEY` 缺失 → 503 `channel.secret_key_missing`（不降级明文）。审计 `channel.app.update` |
+| POST | `/admin/channels/apps/{provider}/import-env` | 把 `.env` 里**非空**的凭据一次性加密入库，用于从「env 兜底」迁到「DB 主路径」；幂等，env 全空 → 422 `channel.env_empty`。返回同 GET 的单 provider 描述。审计 `channel.app.import_env` |
+| POST | `/admin/channels/apps/{provider}/test` | 用当前凭据真换一次 token（飞书 `tenant_access_token/internal` / 企微 `gettoken`），**不写库**：`{provider, ok, error_code, message, latency_ms}`。未配置 → `ok=false, error_code="channel.not_configured"`；网络不通 `channel.test_unreachable`；上游拒绝 `channel.test_rejected`。审计 `channel.app.test`（成功/失败都记） |
+
+> **平台页只读绑定**：绑定写入口在 agent 详情页「渠道」tab（per-agent，见下一节）；`/admin/channels`
+> 只给全量绑定只读总览。「导入到界面」只在 `source=env` 时出现；只有凭据已入库（`source=database`）
+> 才允许启停——只带 `enabled` 写库会在无凭据时凭空建行，把 `env` 来源打回未配置。同理 `source=env`
+> 时页面要求必填项填全才允许保存（库里没有旧值可「保留」，部分写入会顶掉 env 里的另一半）。
+
 ### agent 渠道绑定（管理端 per-agent，/admin/agents/{agent_id}/channels）
 
 > S3 落地：管理员在 agent 详情页「渠道」tab 给**这一个 agent** 配绑哪个飞书/企微会话 + 镜像策略。

@@ -448,7 +448,9 @@ async def agent_environment_rebuild_key(identity: AgentIdentityDep):
     async with session_scope() as session:
         rows = await contest_rows(session, agent_id=identity.agent.id)
         prompt_signature = await prompt_environment_signature(
-            session, agent_id=identity.agent.id
+            session,
+            agent_id=identity.agent.id,
+            owner_user_id=identity.agent.owner_user_id,
         )
     return api_ok(
         {

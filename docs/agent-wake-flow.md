@@ -66,7 +66,7 @@ sequenceDiagram
 
 普通项的 `run_after` 是发布时间加 `budget.coalesce_ms`。采集资讯按窗口末端再加该延迟（§1.7）。入队优先级按**队列刻度**取 `2 - min(policy.priority, event.severity)`，**值越大越先被选中**；`human.directive` 用最高档 2。SSE、listener 忙闲和认领预算都会影响实际开跑时间。
 
-认领用触发事件的 `origin` 决定 `run_record.access`。以 `human:`、`owner` 或 `chat:` 开头的是 `full`，其余为 `held`，两者还受账户与角色授权限制。回执另带单 run token 上限、角色允许的墙钟时间、续跑次数与断点要求，配置允许时还附行情快照。[access_for_origin](../backend/app/shared/events/domain/models.py) · [认领与执行档位](../backend/app/shared/events/api/routes.py)
+认领用触发事件的 `origin` 决定 `run_record.access`。以 `human:`、`owner`、`chat:` 或 `feishu:` 开头的是 `full`，其余为 `held`，两者还受账户与角色授权限制。`feishu:` 是 IM 入站（飞书把 owner 的消息翻成事件，未映射身份或未授予指令权限的用户在入站就被拒收）；agent 的渠道身份（应用 `app_id`、哪些会话、回复模式）由 `/agent/environment` 的 `channels` 块给出，回复按绑定投递回原会话。回执另带单 run token 上限、角色允许的墙钟时间、续跑次数与断点要求，配置允许时还附行情快照。[access_for_origin](../backend/app/shared/events/domain/models.py) · [认领与执行档位](../backend/app/shared/events/api/routes.py)
 
 listener 默认每 30 秒向 `POST /agent/heartbeat` 上报正在执行的 `active_runs` 和 `run_tokens`。服务端据此刷新对应 run 的 `last_heartbeat_at`、`token_live`。业务收尾用 `POST /agent/wake/done`，带凭证时校验 run 所属 Agent。`acted/noop/blocked/partial` 都是有效的 `outcome`，首次收尾使 run 成为 `ok`，wake 成为 `done`。轮内 MCP `wake_done` 与轮末 listener 回调走同一路径；已关账时实测用量可补写一次（§1.8.1）。
 

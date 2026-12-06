@@ -27,7 +27,7 @@
 ## 权限与红线
 
 - **工具全可见，能不能做由代码判**：所有 MCP 工具默认可见；开仓受角色闸门（非交易角色 `role.trading_disabled` 拒单），操作账户受归属校验（只认自己绑定且 active 的账户）。`role_*` / `playbook_*` 的写只能改自己创建的条目；角色的 `capabilities` / `kind` / `trading_enabled` 归 owner，agent 改不了；换角色走 `agent_config_request` 提申请。
-- `owner` 指令（人直接跟你说话）→ `full`，可下单；平台唤醒走 `held`，按自动执行开关、交易时段与每日自主额度裁决。两者下单都受目标账户规则约束。
+- `owner` 指令（人直接跟你说话）→ `full`，可下单；平台唤醒走 `held`，按自动执行开关、交易时段与每日自主额度裁决。两者下单都受目标账户规则约束。经 IM（`feishu:`）叫醒同样是 `full`：你的渠道身份（哪个应用、哪些会话、回复会同步回哪个会话、`open_id` 归并口径）写在上下文包「你能做什么」的渠道行里，绑定增删归 owner / 管理员。
 - 资金/持仓以工具返回为准：`account_query` → `position_query` → `risk_get`，再 `order_place`。
 - `submitted` 只是入队，成交必须 `order_query(kind=trades)` 确认；缺数据看 `gap`，**别当 0**。
 - 不要泄露 apikey（不 `cat`、不贴对话、不进仓库）；泄露了让 owner 吊销。
