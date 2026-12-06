@@ -528,6 +528,64 @@ export interface PositionProtection {
   last_block_reason?: string | null;
 }
 
+/** 触发单种类（`trading/domain/trigger.py` 的 `TriggerKind`）。 */
+export type TriggerKind =
+  | "stop_loss"
+  | "take_profit"
+  | "oco_stop"
+  | "oco_profit"
+  | "conditional";
+
+/** 触发单状态（`TriggerStatus`）；子单状态看 `child_order_id`，不是 `OrderStatus`。 */
+export type TriggerItemStatus =
+  | "pending_fill"
+  | "armed"
+  | "paused"
+  | "firing"
+  | "child_live"
+  | "filled"
+  | "cancelled"
+  | "expired"
+  | "rejected";
+
+/**
+ * 触发单一行（`GET /portfolio/trigger`，后端 `protection.trigger_payload`）。
+ *
+ * `stop_price` / `take_profit_price` 是同一个 `trigger_spec.value` 按比较方向拆出来的
+ * 两个字段（`lte` → stop，`gte` → take_profit），两者都可能为 null。
+ */
+export interface TriggerItem {
+  trigger_id: number;
+  account_id: AccountId;
+  agent_id: string | null;
+  code: string;
+  name?: string | null;
+  side: OrderSide;
+  kind: TriggerKind;
+  status: TriggerItemStatus;
+  qty: number;
+  reserved_qty: number;
+  oco_group: string | null;
+  oco_role: "stop" | "profit" | null;
+  parent_order_id: number | null;
+  child_order_id: number | null;
+  fire_seq: number;
+  retry_count: number;
+  stop_price: string | null;
+  take_profit_price: string | null;
+  trigger_price: string | null;
+  action: Record<string, unknown>;
+  last_block_reason: string | null;
+  last_block_at: string | null;
+  armed_at: string | null;
+  triggered_at: string | null;
+  valid_until: string | null;
+  expires_reason: string | null;
+  reason: string;
+  created_at: string;
+}
+
+
 export interface OrderItem {
   name?: string | null;
   id: number;

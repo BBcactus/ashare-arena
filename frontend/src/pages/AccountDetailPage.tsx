@@ -22,6 +22,7 @@ import { AccountBreakerBanner } from "@/components/portfolio/account-breaker-ban
 import { OrdersTable } from "@/components/portfolio/orders-table";
 import { PositionsTable } from "@/components/portfolio/positions-table";
 import { TradesTable } from "@/components/portfolio/trades-table";
+import { TriggersTable } from "@/components/portfolio/triggers-table";
 import {
   ErrorState,
   TableSkeleton,
@@ -37,7 +38,7 @@ import { useAccountDetail, useRenameAccount } from "@/lib/account-queries";
 import { accountTradeScope } from "@/lib/account-scope";
 import { changeClass, formatAmount, formatSignedAmount } from "@/lib/format";
 import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
-import { useOrders, usePositions, useTrades } from "@/lib/trading-queries";
+import { useOrders, usePositions, useTrades, useTriggers } from "@/lib/trading-queries";
 import type { PositionItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useMyAgents } from "@/lib/user-queries";
@@ -87,6 +88,7 @@ export function AccountDetailPage() {
   const positions = usePositions(scope);
   const orders = useOrders(50, scope);
   const trades = useTrades(50, scope);
+  const triggers = useTriggers(100, scope);
   const [preset, setPreset] = useState<{
     code: string;
     price: string;
@@ -415,10 +417,11 @@ export function AccountDetailPage() {
               />
             ) : (
               <Tabs defaultValue="positions">
-                <TabsList className="grid w-full grid-cols-3">
+                <TabsList className="grid w-full grid-cols-4">
                   <TabsTrigger value="positions">持仓</TabsTrigger>
                   <TabsTrigger value="orders">委托</TabsTrigger>
                   <TabsTrigger value="trades">成交</TabsTrigger>
+                  <TabsTrigger value="triggers">条件单</TabsTrigger>
                 </TabsList>
                 <TabsContent value="positions" className="mt-4">
                   <DataBranch
@@ -462,6 +465,23 @@ export function AccountDetailPage() {
                     onRetry={() => void trades.refetch()}
                   >
                     <TradesTable trades={trades.data?.fact ?? []} />
+                  </DataBranch>
+                </TabsContent>
+                <TabsContent value="triggers" className="mt-4">
+                  <DataBranch
+                    loading={triggers.isLoading}
+                    error={
+                      triggers.isError
+                        ? (triggers.error as Error).message
+                        : null
+                    }
+                    label="条件单"
+                    onRetry={() => void triggers.refetch()}
+                  >
+                    <TriggersTable
+                      triggers={triggers.data?.fact ?? []}
+                      scope={scope}
+                    />
                   </DataBranch>
                 </TabsContent>
               </Tabs>

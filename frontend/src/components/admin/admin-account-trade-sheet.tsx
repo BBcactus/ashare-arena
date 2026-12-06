@@ -25,23 +25,27 @@ import {
   listAdminAccountOrders,
   listAdminAccountPositions,
   listAdminAccountTrades,
+  listAdminAccountTriggers,
   type AdminAccount,
   type AdminLedgerEntry,
 } from "@/lib/admin-api";
-import { changeClass, formatAmount, formatTime, sideClass } from "@/lib/format";
+import { triggerConditionText } from "@/components/portfolio/triggers-table";
+import { changeClass, formatAmount, formatTime, formatTradeTime, sideClass } from "@/lib/format";
 import {
   LEDGER_TYPE_LABEL,
   ORDER_SIDE_LABEL,
   ORDER_STATUS_LABEL,
+  TRIGGER_KIND_LABEL,
+  TRIGGER_STATUS_LABEL,
   labelOf,
   type LedgerType,
 } from "@/lib/labels";
-import type { OrderItem, PositionItem, TradeItem } from "@/lib/types";
+import type { OrderItem, PositionItem, TradeItem, TriggerItem } from "@/lib/types";
 
-type TradeTab = "positions" | "orders" | "trades" | "ledger";
+type TradeTab = "positions" | "orders" | "triggers" | "trades" | "ledger";
 
 /**
- * 后台账户交易明细：任一账户的持仓 / 委托 / 成交 / 资金流水，只读。
+ * 后台账户交易明细：任一账户的持仓 / 委托 / 条件单 / 成交 / 资金流水，只读。
  *
  * 不复用用户侧那几张表——那边的表带买卖/撤单按钮并依赖 agent 通道；这里只做
  * 后台核对，字段更全、没有操作入口。
@@ -70,6 +74,11 @@ export function AdminAccountTradeSheet({
     queryKey: ["admin", "accounts", accountId, "trades"],
     queryFn: () => listAdminAccountTrades(accountId as AdminAccount["account_id"]),
     enabled: accountId !== null && tab === "trades",
+  });
+  const triggers = useQuery({
+    queryKey: ["admin", "accounts", accountId, "triggers"],
+    queryFn: () => listAdminAccountTriggers(accountId as AdminAccount["account_id"]),
+    enabled: accountId !== null && tab === "triggers",
   });
   const ledger = useQuery({
     queryKey: ["admin", "accounts", accountId, "ledger"],
@@ -127,6 +136,7 @@ export function AdminAccountTradeSheet({
             <TabsList>
               <TabsTrigger value="positions">持仓</TabsTrigger>
               <TabsTrigger value="orders">委托</TabsTrigger>
+              <TabsTrigger value="triggers">条件单</TabsTrigger>
               <TabsTrigger value="trades">成交</TabsTrigger>
               <TabsTrigger value="ledger">资金流水</TabsTrigger>
             </TabsList>
@@ -153,6 +163,17 @@ export function AdminAccountTradeSheet({
                 empty={orders.data?.fact.items.length === 0}
               >
                 <OrdersTable rows={orders.data?.fact.items ?? []} />
+              </Branch>
+            </TabsContent>
+            <TabsContent value="triggers" className="px-5 py-4">
+              <Branch
+                loading={triggers.isLoading}
+                error={triggers.error}
+                label="条件单"
+                onRetry={() => void triggers.refetch()}
+                empty={triggers.data?.fact.items.length === 0}
+              >
+                <TriggersTable rows={triggers.data?.fact.items ?? []} />
               </Branch>
             </TabsContent>
             <TabsContent value="trades" className="px-5 py-4">
@@ -300,6 +321,66 @@ function OrdersTable({ rows }: { rows: OrderItem[] }) {
             </TableCell>
             <TableCell label="状态">
               {labelOf(ORDER_STATUS_LABEL, row.status)}
+            </TableCell>
+          </TableRow>
+        ))}
+      </TableBody>
+    </Table>
+  );
+}
+
+function TriggersTable({ rows }: { rows: TriggerItem[] }) {
+  return (
+    <Table mobileLayout="cards">
+      <TableHeader>
+        <TableRow>
+          <TableHead>创建</TableHead>
+          <TableHead>证券</TableHead>
+          <TableHead>方向</TableHead>
+          <TableHead>类型</TableHead>
+          <TableHead className="text-right">触发条件</TableHead>
+          <TableHead className="text-right">数量</TableHead>
+          <TableHead>状态</TableHead>
+          <TableHead>到期</TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {rows.map((row) => (
+          <TableRow key={row.trigger_id}>
+            <TableCell label="创建" className="whitespace-nowrap text-xs text-muted-foreground">
+              {formatTradeTime(row.created_at)}
+            </TableCell>
+            <TableCell label="证券">
+              <span className="font-mono">{row.code}</span>
+            </TableCell>
+            <TableCell label="方向">
+              <SideBadge side={row.side} />
+            </TableCell>
+            <TableCell label="类型">
+              {labelOf(TRIGGER_KIND_LABEL, row.kind)}
+            </TableCell>
+            <TableCell label="触发条件" className="text-right tabular-nums">
+              {triggerConditionText(row)}
+            </TableCell>
+            <TableCell label="数量" className="text-right tabular-nums">
+              {row.reserved_qty}
+              {row.reserved_qty !== row.qty ? (
+                <span className="text-xs text-muted-foreground">/{row.qty}</span>
+              ) : null}
+            </TableCell>
+            <TableCell label="状态">
+              {labelOf(TRIGGER_STATUS_LABEL, row.status)}
+              {row.last_block_reason ? (
+                <div
+                  className="max-w-[200px] truncate text-[11px] text-muted-foreground"
+                  title={row.last_block_reason}
+                >
+                  {row.last_block_reason}
+                </div>
+              ) : null}
+            </TableCell>
+            <TableCell label="到期" className="whitespace-nowrap text-xs text-muted-foreground">
+              {row.valid_until ? formatTradeTime(row.valid_until) : "当日"}
             </TableCell>
           </TableRow>
         ))}

@@ -88,7 +88,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 |---|---|---|---|---|---|
 | 下单（含限价 / 涨跌停 / 申报单位） | `POST /order` + 风控前置 | ✅ 下单面板 | — | ✅ `order_place` + SKILL 交易硬约束 | 无 |
 | 持仓 / 委托 / 成交 / 资金流水 | `/portfolio/*` | ✅ 我的账户 / 交易记录 | **❌ admin 无任一账户的持仓、成交、委托明细页** | ✅ `position_query` / `order_query` / `ledger_get` | **❌ admin 无法从任一账户反查交易** |
-| 条件单 / 保护单（OCO `protect`） | `trigger_engine`、`/portfolio/trigger`、`/trigger/{id}/cancel`、`/risk/protection` | ⚠️ 只在持仓行显示保护腿，**无触发单列表、无撤单入口** | ❌ | ✅ `order_place` 带 `protect` + `order_query(kind="triggers")` | **❌ 用户端与 admin 都无触发单管理** |
+| 条件单 / 保护单（OCO `protect`） | `trigger_engine`、`/portfolio/trigger`、`/trigger/{id}/cancel`、`/risk/protection`、`GET /admin/accounts/{id}/triggers` | **✅ 已关闭（2026-12-07）**：账户详情「条件单」tab（状态 / 触发条件 / 数量 / 到期 / 撤单，`pending_fill/armed/paused` 可撤，OCO 组一起撤） | **✅ 已关闭（2026-12-07）**：账户明细抽屉「条件单」只读 tab | ✅ `order_place` 带 `protect` + `order_query(kind="triggers")` | **✅ 已关闭** |
 | 撤单 | `POST /order/{id}/cancel` | ✅ | — | ✅ `order_cancel` | 无 |
 | 熔断（角色 / 全局 / kill switch） | `/risk/*`、`/admin/risk/*` | ✅ 账户熔断条 + 人工解除 | ✅ 风控页 kill-switch / breaker | ✅ `risk_get` | 无 |
 | 风控拒单原因 | 四闸门 + `risk.mandate.*` 错误码 | ⚠️ 散落在动态流文案 | ✅ 风控页 checks | ✅ `risk_get` + 工具描述 | ⚠️ 用户端无集中视图 |
@@ -146,7 +146,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 2. admin 无任务板视图（agent 间派活 / 回执 / 中止）
 3. admin 无 agent 产出（日记 / 复盘 / 研报）查看
 4. admin 无任一账户的持仓 / 委托 / 成交 / 资金明细
-5. 条件单 / 保护单：用户端与 admin 均无列表与撤单（agent 侧齐）
+5. ~~条件单 / 保护单：用户端与 admin 均无列表与撤单（agent 侧齐）~~ —— **已关闭（2026-12-07）**：用户端账户详情「条件单」tab（列表 + 撤单，OCO 组一起撤）+ admin 账户明细「条件单」只读 tab（`GET /admin/accounts/{id}/triggers`）
 6. ~~硬约束规则 `rules`：用户端 ❌、admin ❌、SKILL 正文 ⚠️（只有 references）~~ —— **已关闭（2026-12-07）**：user/admin 两个只读路由 + 用户端「交易规则」「执行边界」卡 + admin「可买板块」列与规则对话框；SKILL 正文补场景速查两行、mandate 段落写板块/打法/禁买与 ST 口径
 7. ~~渠道应用凭据：admin 只有状态卡，`PUT/import-env/test` 无入口~~ —— **已关闭（2026-12-07）**：`/admin/channels` 卡片补编辑 / 导入 / 测试 / 启停
 8. ~~渠道绑定 agent 侧感知点：prompt / SKILL 不提「你有 IM 身份、回复会同步」~~ —— **已关闭（2026-12-07）**：prompt 渠道行 + open_id 口径，SKILL 权限条目补一句
@@ -178,7 +178,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 8. `references/memory.md` 补 §5 摘录（skill 包 bug，改 `skill_package._render_memory_flow` 并加断言测试）
 
 **P2 — 交易与行情的可见性**
-9. 条件单 / 保护单管理页（用户端 + admin 只读）
+9. ~~条件单 / 保护单管理页（用户端 + admin 只读）~~ —— **已完成（2026-12-07）**：账户详情「条件单」tab + admin 账户明细只读 tab
 10. ~~相对强度：行情页加 tab（数据已有）+ `relative_strength_get` 工具~~ —— **已完成（2026-12-07）**
 11. 指数 K 线 / 分时工具（`kline_get` / `minute_get` 支持指数代码，别让 agent 绕 `index_snapshot_get`）
 12. 板块概况 / 资金历史工具（`sector_profile_get` / `sector_flow_history_get`）

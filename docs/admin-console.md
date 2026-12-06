@@ -136,7 +136,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | 归档 / 恢复 | 有交易记录的账户只能归档；恢复后可继续使用 |
 | 绑定 / 解绑 agent | 一个账户同时只能绑一个 agent，第一个绑定自动成为默认；技能端不再提供绑定入口 |
 | 删除 | 仅无任何交易/持仓记录的空账户；有记录请归档 |
-| 交易明细 | 行内「明细」抽屉：持仓 / 委托 / 成交 / 资金流水四个 tab，只读；后端 `GET /admin/accounts/{id}/positions·orders·trades·ledger`，按账户 id 直接取户、不经 agent 绑定 |
+| 交易明细 | 行内「明细」抽屉：持仓 / 委托 / 条件单 / 成交 / 资金流水五个 tab，只读；后端 `GET /admin/accounts/{id}/positions·orders·triggers·trades·ledger`，按账户 id 直接取户、不经 agent 绑定。条件单 tab 只用来核对（状态 / 触发条件 / 数量 / 到期 / 最近阻断原因），**后台不做代撤**，撤销仍由账户所属 agent 走 `/trigger/{id}/cancel` |
 | 本金池 | `/admin/capital` 列出每人本金池总本金 / 池中可用 / 已分配 / 活跃账户，行内「发放」调 `POST /admin/capital/{principal_id}/grant`；发放进池，到账户仍需用户 `/my/accounts/{id}/allocate` |
 
 **归属人**：`GET /api/v1/admin/principals` 只列非 agent 的人类主体。账户归属在 `capital_account.principal_id`，绑定关系回答「谁在用」（`account-ledger.md`）。

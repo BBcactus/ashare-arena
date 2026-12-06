@@ -11,6 +11,31 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：条件单 / 保护单管理页（用户端 + admin 只读）（2026-12-07）
+
+- **为什么**：`docs/design/capability-perception-audit.md` §10 缺口 #5——触发单（止损 / 止盈 /
+  价格条件）后端早就在跑（`/portfolio/trigger`、`/trigger/{id}/cancel`），agent 也能 `order_query`
+  查；但用户端只在持仓行看到保护腿，看不到「我挂了哪些条件单、为什么没触发、到期没到期」，更没
+  撤单入口；admin 连看都看不到。挂了单却管不了，是「能力存在、感知缺失」的典型。
+- **改了什么**：
+  - 后端**不新增用户写路由**（撤销沿用 `/trigger/{id}/cancel`，鉴权仍走 `resolve_account`）：
+    `portfolio.list_triggers` 补 `account=` 直通参数（与 `list_orders`/`list_trades` 同一 `_read_account`
+    口径，只给服务端已校验归属的 admin 只读入口用）；新增 `GET /admin/accounts/{id}/triggers`
+    （`account:account:read`，`status` 多值 + `limit` 1–500，非法状态 422 `trigger.status_invalid`，
+    账户不存在 404 `account.not_found`，只读、不做代撤）。
+  - 用户端：账户详情新增「条件单」tab（`components/portfolio/triggers-table.tsx`）：创建时间、股票、
+    方向、类型、触发条件（止损 `≤` / 止盈 `≥` / 条件单「触及」）、有效数量/计划数量、状态、到期、
+    最近阻断原因；撤单按钮只对 `pending_fill/armed/paused` 出现，OCO 组默认 `oco=true` 连另一条腿
+    一起撤，避免留裸腿。查询 5s 刷新（`useTriggers`），撤销后失效 `["portfolio"]` 缓存。
+  - admin：账户明细抽屉新增「条件单」只读 tab（同 `AdminAccountTradeSheet` 口径，无操作列）。
+  - `types.ts` 补 `TriggerItem` / `TriggerKind`，`labels.ts` 补 `TRIGGER_KIND_LABEL` 与
+    `TRIGGER_STATUS_CANCELLABLE`（中文名与 MCP 侧同一份字典）。
+- **验证**：见下方门禁输出：ruff 通过；`pytest -k "conditional or protection or order"` 165 passed
+  （3 个 DB 用例因本机 PG 口令失败，与本次改动无关）；新增 `tests/test_admin_account_triggers.py`
+  5 例全绿；`npm run build`（tsc -b + vite）通过；`scripts/check_docs.py` 0 error。
+- **没做**：admin 不做代撤（owner 明确边界：后台只看）；没有人工「暂停 / 恢复」入口——`paused` 目前
+  只由 OCO 兄弟腿进入 firing/child_live 时自动写入（`pause_siblings`），不是给人按的开关。
+
 ### ✅ 已落地：相对强度两面补齐——前端榜单/个股卡 + agent 工具（2026-12-07）
 
 - **为什么**：审计（`docs/design/capability-perception-audit.md` §10 缺口 #12）指出，相对强度后端

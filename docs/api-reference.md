@@ -295,7 +295,7 @@ agent 删除/退赛收口都走 `by_system`，照常解绑并归档，不留孤�
 | POST | `/admin/accounts/{id}/bind` | 绑定 agent `{agent_id, is_default?}`；一账户一 agent；同样先校验目标账户存量主打法（D3，与 `/my/agents/{id}/accounts` 同一口径） |
 | DELETE | `/admin/accounts/{id}/bind?agent_id=` | 解绑（管理员强制处置：比赛账户赛期内也放行，`by_system` 通道，item 378） |
 | DELETE | `/admin/accounts/{id}` | 删除零记录账户 |
-| GET | `/admin/accounts/{id}/positions` · `/orders` · `/trades` · `/ledger` | 任一账户的交易明细（只读）：持仓（实时行情重估 + 触发单保护数量）/ 委托 / 成交 / 资金流水；`orders` 支持 `status` 多值与 `limit`，其余支持 `limit`（1–500）。四段式返回，`fact` 带账户回显 + `items`/`count`（`ledger` 为 `entries`）。admin 按账户 id 直接取户，不经过 agent 绑定校验 |
+| GET | `/admin/accounts/{id}/positions` · `/orders` · `/triggers` · `/trades` · `/ledger` | 任一账户的交易明细（只读）：持仓（实时行情重估 + 触发单保护数量）/ 委托 / 条件单·保护单 / 成交 / 资金流水；`orders`、`triggers` 支持 `status` 多值与 `limit`，其余支持 `limit`（1–500）。四段式返回，`fact` 带账户回显 + `items`/`count`（`ledger` 为 `entries`）。admin 按账户 id 直接取户，不经过 agent 绑定校验；`triggers` 状态白名单外 → 422 `trigger.status_invalid`，只读（撤销仍走 agent 通道） |
 | GET | `/admin/capital?q=` | 全部用户本金池：`principal_id` / `display_name` / `total_capital` / `available_capital` / `allocated_capital` / `active_accounts` |
 | POST | `/admin/capital/{principal_id}/grant` | 给本金池发放 `{amount, note}`（`amount` > 0、`note` 必填）；审计 `admin.capital.grant`（`account:account:write`）。钱进池，要到账户还需用户 `/my/accounts/{id}/allocate` |
 
@@ -605,7 +605,7 @@ ISO 时间列表）、`retry_wait_seconds`（本周未成功时的退避冷却�
 | GET | `/portfolio/account?account_id=&scope=` | 资金三态（cash/frozen/available/withdrawable/equity），回显 `account_id/account_name/source` + 账户生效打法 `playbook_id/playbook_key/playbook_source`（账户无自设且 agent 无主打法时 key/source 为 null） |
 | PUT | `/agent/accounts/{account_id}/playbook` | **agent 通道**设/清账户主打法（MCP `account_playbook_bind`）：body 同 owner 口；只能改**自己 active 绑定的账户**（否则 404 `account.not_found`），且打法必须在该账户白名单内；返回与 owner 口一致 |
 | GET | `/portfolio/position?account_id=&scope=` | 持仓列表，fact 带 `account_id/account_name/source/contest_id`；每行另有 `protected_qty`（服务端保护单逻辑预留，按 OCO 组去重）/`unprotected_qty`/`protection[]`（`trigger_id/kind/status/qty/reserved_qty/oco_group/stop_price/take_profit_price/last_block_reason`） |
-| GET | `/portfolio/trigger?status=&limit=&account_id=&scope=` | 触发单（保护单）列表：`status` 可多值（`pending_fill/armed/paused/firing/child_live/filled/cancelled/expired/rejected`），默认全部；fact 回显 `account_id/account_name/source` + `items[]` |
+| GET | `/portfolio/trigger?status=&limit=&account_id=&scope=` | 触发单（条件单/保护单）列表：`status` 可多值（`pending_fill/armed/paused/firing/child_live/filled/cancelled/expired/rejected`），默认全部；fact 回显 `account_id/account_name/source` + `items[]`。用户端账户详情「条件单」tab 用它列列表（撤单按钮只对 `pending_fill/armed/paused` 出现） |
 | GET | `/trigger/{id}?account_id=&scope=` | 单条触发单；不属于自己 → 404 `trigger.not_found` |
 | POST | `/trigger/{id}/cancel` | 撤保护单：body `{oco=true?, reason?, account_id?}`；`oco=true`（默认）整组撤、`false` 只撤该腿；只能撤 `pending_fill/armed/paused`，`firing/child_live` 起来后 409 `trigger.not_cancellable` |
 | GET | `/portfolio/order?status=&date=&account_id=&scope=` | 当日委托，同上回显 |

@@ -413,6 +413,42 @@ async def admin_account_orders(
     return api_ok(result.to_dict())
 
 
+@router.get("/accounts/{account_id}/triggers")
+async def admin_account_triggers(
+    request: Request,
+    account_id: UUID,
+    admin: _AdminDep,
+    status: Annotated[
+        list[str] | None,
+        Query(
+            description="pending_fill/armed/paused/firing/child_live/filled/cancelled/expired/rejected"
+        ),
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+):
+    """任一账户的条件单/保护单，只读（撤销走 agent 通道，后台不做代撤）。"""
+    from app.trading.domain.trigger import TriggerStatus
+
+    unknown = [s for s in status or [] if s not in {item.value for item in TriggerStatus}]
+    if unknown:
+        raise InvalidArgument(
+            f"未知触发单状态：{', '.join(unknown)}",
+            code="trigger.status_invalid",
+            detail={"allowed": [item.value for item in TriggerStatus]},
+        )
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        account = await _admin_target_account(repo, account_id)
+        result = await portfolio_uc.list_triggers(
+            repo,
+            container.settings,
+            account=account,
+            statuses=status,
+            limit=limit,
+        )
+    return api_ok(result.to_dict())
+
+
 @router.get("/accounts/{account_id}/trades")
 async def admin_account_trades(
     request: Request,

@@ -386,6 +386,7 @@ async def list_triggers(
     *,
     statuses: list[str] | None = None,
     limit: int = 100,
+    account: Account | None = None,
     principal_id: UUID | None = None,
     agent_id: UUID | None = None,
     account_id: UUID | None = None,
@@ -394,10 +395,11 @@ async def list_triggers(
     tool: str = "",
 ) -> ToolResult:
     """服务端保护单查询（`order_query(kind="triggers")` 的读侧）。"""
-    account = await resolve_read_account(
+    account = await _read_account(
         repo,
         settings,
-        principal_id,
+        account=account,
+        principal_id=principal_id,
         agent_id=agent_id,
         account_id=account_id,
         scope=scope,

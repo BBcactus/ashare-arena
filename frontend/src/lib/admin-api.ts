@@ -21,7 +21,13 @@ import type {
   OutputKind,
 } from "@/lib/agent-types";
 import type { AgentTaskItem } from "@/lib/user-queries";
-import type { OrderItem, PaginationMeta, PositionItem, TradeItem } from "@/lib/types";
+import type {
+  OrderItem,
+  PaginationMeta,
+  PositionItem,
+  TradeItem,
+  TriggerItem,
+} from "@/lib/types";
 import type { AgentMemoryFileDetail } from "@/lib/user-auth";
 
 export class AdminApiError extends Error {
@@ -349,6 +355,20 @@ export function listAdminAccountOrders(
   return adminRequest<AdminTradeFact<OrderItem>>(
     "GET",
     `/admin/accounts/${accountId}/orders?${params.toString()}`
+  );
+}
+
+/** 任一账户的条件单/保护单（只读；撤销走 agent 通道，后台不做代撤）。 */
+export function listAdminAccountTriggers(
+  accountId: AccountId,
+  options: { status?: string[]; limit?: number } = {}
+) {
+  const params = new URLSearchParams();
+  for (const status of options.status ?? []) params.append("status", status);
+  params.set("limit", String(options.limit ?? 100));
+  return adminRequest<AdminTradeFact<TriggerItem>>(
+    "GET",
+    `/admin/accounts/${accountId}/triggers?${params.toString()}`
   );
 }
 
