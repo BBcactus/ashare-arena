@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 
 import { ContextTokenStats } from "@/components/agents/context-token-stats";
+import { AgentPromptSessions } from "@/components/admin/agent-prompt-sessions";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -165,13 +166,45 @@ function SessionOrigins({ origins }: { origins: ReturnType<typeof contextSession
   );
 }
 
+type ContextView = "cli" | "prompt";
+
+const VIEW_OPTIONS: { value: ContextView; label: string }[] = [
+  { value: "cli", label: "CLI 会话" },
+  { value: "prompt", label: "提示词注入" },
+];
+
 export function ContextTab({ agentId }: { agentId: AgentId }) {
-  const navigate = useNavigate();
   const me = useQuery(adminMeQueryOptions);
   const canRead = canReadPrompts(
     me.data?.permissions,
     me.data?.role.name === "super_admin"
   );
+  const [view, setView] = useState<ContextView>("cli");
+
+  if (me.isLoading) return <Skeleton className="h-40 w-full" />;
+  if (!canRead) {
+    return <EmptyCard state={contextEmptyState("permission")} icon={ShieldAlert} />;
+  }
+
+  return (
+    <div className="space-y-3">
+      <SegmentedControl
+        options={VIEW_OPTIONS}
+        value={view}
+        onValueChange={(next) => setView(next === "prompt" ? "prompt" : "cli")}
+      />
+      {view === "cli" ? (
+        <CliSessions agentId={agentId} />
+      ) : (
+        <AgentPromptSessions agentId={agentId} />
+      )}
+    </div>
+  );
+}
+
+/** 按 CLI 会话聚合：轮数、起止、注入、换会话原因、Token。 */
+function CliSessions({ agentId }: { agentId: AgentId }) {
+  const navigate = useNavigate();
 
   const [filters, setFilters] = useState<ContextFilters>(EMPTY_FILTERS);
   /** 游标栈：`cursors[i]` 是第 i 页的起始游标，`null` = 第一页。 */
@@ -190,7 +223,6 @@ export function ContextTab({ agentId }: { agentId: AgentId }) {
   const list = useQuery({
     queryKey: ["admin", "agent", agentId, "context-sessions", params],
     queryFn: () => listAdminContextSessions(agentId, params),
-    enabled: canRead,
     // 翻页/改过滤时保留上一页，避免整块闪成骨架屏。
     placeholderData: (previous) => previous,
   });
@@ -205,7 +237,7 @@ export function ContextTab({ agentId }: { agentId: AgentId }) {
   const listener = useQuery({
     queryKey: ["admin", "agent", agentId, "prompts", "listener-probe"],
     queryFn: () => listAdminAgentPrompts(agentId, { page: 1, page_size: 1 }),
-    enabled: canRead && empty && !list.isLoading && !filtered,
+    enabled: empty && !list.isLoading && !filtered,
   });
 
   const resetPage = () => {
@@ -230,11 +262,6 @@ export function ContextTab({ agentId }: { agentId: AgentId }) {
       `/admin/agents/${agentId}/context/${encodeURIComponent(item.session_key)}`
     );
   };
-
-  if (me.isLoading) return <Skeleton className="h-40 w-full" />;
-  if (!canRead) {
-    return <EmptyCard state={contextEmptyState("permission")} icon={ShieldAlert} />;
-  }
 
   if (list.isError) {
     const status = list.error instanceof AdminApiError ? list.error.status : 0;

@@ -8,6 +8,7 @@ import {
   HeartPulse,
   LayoutDashboard,
   Link2,
+  Medal,
   Radio,
   ScrollText,
   ShieldAlert,
@@ -76,6 +77,14 @@ export const ADMIN_NAV: AdminNavGroup[] = [
         icon: Trophy,
         slice: "D",
         description: "赛事全生命周期：草稿、发布、报名审核、结算与归档。",
+        plans: [],
+      },
+      {
+        to: "/admin/leaderboard",
+        label: "排行榜 / 战绩",
+        icon: Medal,
+        slice: "D",
+        description: "只读：本场排行榜与跨场战绩榜，口径与用户端一致。",
         plans: [],
       },
       {

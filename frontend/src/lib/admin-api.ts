@@ -3697,3 +3697,103 @@ export function listAdminAgentTasks(query: {
     `/admin/agent-tasks${suffix ? `?${suffix}` : ""}`
   );
 }
+
+/* ---------------- 采集缺口（/admin/datasources/gaps） ---------------- */
+
+/**
+ * 一条未解决的采集缺口（`market_data_gap` 一行）。
+ * 时间字段后端已转北京时间 ISO；`source` 为空表示所有候选源都失败。
+ */
+export interface AdminSourceGap {
+  trade_date: string;
+  data_point: string;
+  code: string;
+  source: string;
+  error_type: string;
+  attempts: number;
+  first_seen_at: string;
+  last_seen_at: string;
+}
+
+export interface AdminSourceGapReport {
+  /** 统计窗口的截止日（今天）。 */
+  trade_date: string;
+  count: number;
+  as_of: string;
+  gaps: AdminSourceGap[];
+}
+
+/** 近 7 个自然日内未解决的采集缺口；成功采集后由后端 resolve，这里自然消失。 */
+export function getAdminDatasourceGaps(dataPoint?: string) {
+  const suffix = dataPoint
+    ? `?data_point=${encodeURIComponent(dataPoint)}`
+    : "";
+  return adminRequest<AdminSourceGapReport>(
+    "GET",
+    `/admin/datasources/gaps${suffix}`
+  );
+}
+
+/* ---------------- 提示词注入（按会话，/admin/agents/{id}/prompt-sessions） ---------------- */
+
+/** 这一轮上报的快照事实；`reported=false` 表示老 listener 没上报，不是「没发提示词」。 */
+export interface AdminPromptSessionPrompt {
+  reported: boolean;
+  count: number;
+  variants: string[];
+  /** 没有快照时后端给空串（不是 null）。 */
+  used_variant: string;
+  prompt_id: number | null;
+  has_sections: boolean;
+  truncated: boolean;
+  listener_version: string;
+}
+
+/** 会话期间的 `/new` `/resume` 记录（来自审计，command 是原始命令行）。 */
+export interface AdminPromptSessionCommand {
+  action: string;
+  command: string;
+  arg: string;
+  at: string;
+}
+
+/** 一行 = 一次 CLI 唤起（run），不是一轮对话。 */
+export interface AdminPromptSessionRow {
+  run_id: number;
+  session_id: string;
+  origin: string;
+  access: string;
+  state: string;
+  outcome: string | null;
+  failure_reason: string | null;
+  started_at: string;
+  ended_at: string | null;
+  prompt: AdminPromptSessionPrompt;
+  /** 老 listener 没上报会话前缀时为 null，不猜。 */
+  reuse_hit: boolean | null;
+  new_session: boolean | null;
+  commands: AdminPromptSessionCommand[];
+}
+
+export interface AdminPromptSessionListParams {
+  page?: number;
+  page_size?: number;
+  from?: string;
+  to?: string;
+}
+
+export function listAdminPromptSessions(
+  agentId: AgentId,
+  params: AdminPromptSessionListParams = {}
+) {
+  const search = new URLSearchParams();
+  search.set("page", String(params.page ?? 1));
+  search.set("page_size", String(params.page_size ?? 20));
+  if (params.from) search.set("from", params.from);
+  if (params.to) search.set("to", params.to);
+  return adminRequest<{
+    items: AdminPromptSessionRow[];
+    listener: AdminPromptListener;
+    pagination: PaginationMeta;
+  }>("GET", `/admin/agents/${agentId}/prompt-sessions?${search.toString()}`);
+}
