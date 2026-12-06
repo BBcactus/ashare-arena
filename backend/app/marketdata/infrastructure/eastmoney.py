@@ -41,6 +41,7 @@ from app.marketdata.domain.models import (
     RankingPage,
     SectorFlow,
     SectorFlowPoint,
+    SectorKlinePoint,
     SectorMember,
     SecurityMaster,
     SprintStock,
@@ -1607,6 +1608,59 @@ class EastmoneyAdapter:
             )
         if not points:
             raise DataUnavailable(f"{sector_code} 无板块资金流历史")
+        return points
+
+
+    async def get_sector_kline_history(
+        self, sector_code: str, days: int = 90
+    ) -> list[SectorKlinePoint]:
+        """板块日 K 历史（成交额/收盘/涨跌幅）。
+
+        与 `get_sector_flow_history` 的分工：资金流走 `fflow/daykline`，成交额只能走
+        `kline/get`（fflow 没有成交额字段）。secid 前缀固定 `90.`，与资金流一致。
+        """
+        code = sector_code.upper().strip()
+        if not code.startswith("BK"):
+            raise InvalidArgument(f"板块代码应为 BKxxxx: {sector_code}")
+        limit = max(1, min(int(days), 250))
+        payload = await self._get_json(
+            f"{self._his}/api/qt/stock/kline/get",
+            {
+                "secid": f"90.{code}",
+                "klt": "101",
+                "fqt": "1",
+                "lmt": str(limit),
+                "end": "20500101",
+                "fields1": "f1,f2,f3,f4,f5,f6",
+                "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
+                "ut": "fa5fd1943c7b386f172d6893dbfba10b",
+            },
+            endpoint="kline/get(sector)",
+        )
+        data = (payload or {}).get("data") or {}
+        points: list[SectorKlinePoint] = []
+        for line in data.get("klines") or []:
+            parts = str(line).split(",")
+            if len(parts) < 10:
+                continue
+            try:
+                trade_date = date.fromisoformat(parts[0])
+            except ValueError:
+                continue
+            amount = _dec(parts[6])
+            close = _dec(parts[2])
+            if amount is None or close is None:
+                continue
+            points.append(
+                SectorKlinePoint(
+                    trade_date=trade_date,
+                    amount=amount,
+                    close=close,
+                    change_pct=_ratio(parts[8]),
+                )
+            )
+        if not points:
+            raise DataUnavailable(f"{sector_code} 无板块日K历史")
         return points
 
     # ------------------------------------------------------------- 两融北向
