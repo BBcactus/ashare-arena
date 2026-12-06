@@ -63,11 +63,11 @@ $git = (Get-Command git -ErrorAction SilentlyContinue)
 if ($git) {
     Push-Location $root
     try {
-        $before = & git rev-parse --short HEAD 2>$null
-        & git fetch origin develop 2>&1 | Out-Null
-        & git pull --ff-only origin develop 2>&1 | Out-Null
+        $before = & git rev-parse --short HEAD
+        & git fetch --quiet origin develop
+        & git pull --quiet --ff-only origin develop
         if ($LASTEXITCODE -eq 0) {
-            $after = & git rev-parse --short HEAD 2>$null
+            $after = & git rev-parse --short HEAD
             if ($before -ne $after) {
                 Write-Host "      已更新到 $after" -ForegroundColor Green
             } else {
