@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -72,6 +73,18 @@ class AgentActionPort(Protocol):
         self, agent_id: UUID, *, offset: int, limit: int
     ) -> tuple[list[ActionEntry], int]: ...
 
-    async def page_skips(self, agent_id: UUID, *, limit: int) -> list[SkipEntry]:
-        """没叫醒这个 agent 的事件（`subscription_skip` 里落表的原因）。"""
+    async def page_skips(
+        self,
+        agent_id: UUID,
+        *,
+        limit: int,
+        event_type: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> list[SkipEntry]:
+        """没叫醒这个 agent 的事件（`subscription_skip` 里落表的原因）。
+
+        `event_type` 支持精确类型或 `域.*` 前缀；`since` / `until` 是左闭右闭区间，
+        按事件的**发布时刻**（`event.created_at`，即跳过发生的时刻）过滤，不是 `as_of`。
+        """
         ...

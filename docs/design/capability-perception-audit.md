@@ -23,7 +23,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 
 | 已知缺口 | 核实 | 结论 |
 |---|---|---|
-| 事件中心 L2（agent 侧感知点） | L1 投递矩阵（`GET /api/v1/admin/events/{event_id}/delivery`）、P1 未投递原因重算、P0.5「未叫醒并入动态流」（`agent-dynamic.tsx` SkipRow 读 `subscription_skip`）、`event_delivery` 五态账本均已落地 | **仍未关**：缺的是 **agent 自己**查不到「为什么没叫醒我」——`event_list` 只读已投递事件，MCP 无任何 `subscription_skip` 查询工具 |
+| 事件中心 L2（agent 侧感知点） | L1 投递矩阵（`GET /api/v1/admin/events/{event_id}/delivery`）、P1 未投递原因重算、P0.5「未叫醒并入动态流」（`agent-dynamic.tsx` SkipRow 读 `subscription_skip`）、`event_delivery` 五态账本均已落地 | **已关闭（2026-12-07）**：新增 agent 凭证只读工具 `wake_skip_list`（`GET /api/v1/agent/wake-skips`，按发布时刻倒序 + 订阅类型/时间窗过滤，空结果给 gap 边界） |
 | 群聊建群入口（前端） | `conversation-list.tsx` 底部「建群」→ `create-room-dialog.tsx` → `useCreateRoom` → `POST /rooms` | **已关闭**；残留的是 admin 侧没有群聊视图（见 R-3） |
 | 跨 agent 总览账户列表页（S7 遗留） | `read-scope.ts` / `trading-queries.ts` 的 `readScope` 已打通，但**全仓无页面传 `owner`**；`AccountsPage` 用的是 `/my/accounts`（用户全量账户 + 归属徽章），不是 agent 视角的跨 agent 总览 | **仍未关**：缺 UI 开关 / 扇出策略 / 归属列 |
 | `references/memory.md` 漏一节（skill 包） | `skill_package.py` 只摘 `docs/agent-memory.md` §3 生成 `memory.md`、§4+§6 生成 `memory-flow.md`；**§5「换机器/换客户端/换 agent 会丢什么」（含 listener 重装、换 agent、一用户多 agent、换 CLI 四小节）与 §7「冲突：保留两份」都没摘** | **确认漏的是 §5**，而 `SKILL.md` 对 memory-flow 的承诺正是「一轮里记忆怎么流动、**客户端丢了什么**」——承诺与内容对不上 |
@@ -66,7 +66,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 |---|---|---|---|---|---|
 | 事件检索 / 详情 | `GET /events*`、`/admin/events*` | ✅ activity / 动态流 | ✅ 事件页（列表 / 死信 / 订阅三 tab） | ✅ `event_list` | 无 |
 | 投递矩阵（L1） | `GET /admin/events/{id}/delivery` | — | ✅ 事件详情投递矩阵 | — | 无 |
-| 未叫醒原因（L2） | `subscription_skip` + 重算 | ✅ 动态流 SkipRow | ✅ 矩阵 gate.reason | **❌ agent 无工具可查** | **❌ agent 侧感知点（已知缺口 1）** |
+| 未叫醒原因（L2） | `subscription_skip` + 重算 + `GET /agent/wake-skips` | ✅ 动态流 SkipRow | ✅ 矩阵 gate.reason | ✅ `wake_skip_list` | 无 |
 | 死信 / 重放 | `/admin/events/dead-letters*`、`/{id}/replay` | — | ✅ 死信 tab | ❌（有意不给 agent） | — 运维面 |
 | 订阅预算 / 静默时段 | `subscription/budget`、`/types/{type}` | ✅ 订阅页 | ✅ 矩阵 + 订阅卡 | ✅ `subscribe_update` | 无 |
 | 自助发事件（`event_create` / self-trigger） | `POST /events`、`/events/self-trigger` | ✅ 动态流可见 | ✅ 事件页可见 | ✅ `event_create` | 无 |
@@ -140,9 +140,9 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 
 ## 10. 缺口汇总
 
-**明确缺口（❌，14 处）**
+**明确缺口（❌，13 处）**
 
-1. 事件 L2：agent 查不到「为什么没叫醒我」（无 `subscription_skip` 查询工具）
+1. ~~事件 L2：agent 查不到「为什么没叫醒我」（无 `subscription_skip` 查询工具）~~ —— **已关闭（2026-12-07）**：`wake_skip_list`
 2. admin 无任务板视图（agent 间派活 / 回执 / 中止）
 3. admin 无 agent 产出（日记 / 复盘 / 研报）查看
 4. admin 无任一账户的持仓 / 委托 / 成交 / 资金明细
@@ -172,7 +172,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 4. admin 本金池（`GET /admin/capital` + `grant` 表单）——发钱是运营动作，现在只能靠自助充值
 
 **P1 — agent 侧「看不见自己的能力」**
-5. 事件 L2：给 agent 一个 `subscription_skip` 查询工具（如 `wake_misses`），或在 `subscribe_list` 回执里带最近 N 条未叫醒原因
+5. ~~事件 L2：给 agent 一个 `subscription_skip` 查询工具（如 `wake_misses`），或在 `subscribe_list` 回执里带最近 N 条未叫醒原因~~ —— **已完成（2026-12-07）**：`wake_skip_list`
 6. `rules` 三处补齐：用户端 agent 详情加「规则」只读区（复用 settings sheet），admin 只读，SKILL「场景速查」加一行
 7. 渠道 agent 侧：prompt `capabilities` 加一句「你在飞书/企微有身份，回复会同步给 owner」；渠道配置 UI（凭据编辑 / 导入 / 测试）
 8. `references/memory.md` 补 §5 摘录（skill 包 bug，改 `skill_package._render_memory_flow` 并加断言测试）

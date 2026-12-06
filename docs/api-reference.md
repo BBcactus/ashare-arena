@@ -464,6 +464,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | POST | `/wakes/reap` | 超时代关（`timeout_seconds`，默认 300s）+ 超租约（120s）回队 + 孤儿行清理；响应 `{reaped, requeued, orphans, runs, wakes}`，`orphans` 按表分组 `{wake_queue, wake_policy, run_record, total}`，判据是 agent 行已不存在（不是软删） |
 | GET | `/agent/subscription` | agent 读自己的订阅（契约同 `/my/agents/{id}/subscription`，含 `locked_event_types`），MCP `subscribe_list` 走这条 |
 | PATCH | `/agent/subscription` | **部分更新**：body 只带要改的 `on` / `where` / `priority` / `budget`，缺省字段保持原值；没有策略行时 `on` 必填。`where` 值支持等值、`{"in": [...]}`、`{"gte"/"lte"/"gt"/"lt": 值}`，文本字段另支持 `{"regex": "..."}`（`re.search` 部分匹配，模式 ≤256 字符）与 `{"contains": "..."}`（子串，≤256 字符），可加 `"ignorecase": true`；正则非法 / 超长 / 高危回溯结构 → 422 `agent.subscription_invalid`（不静默降级）。写审计 `agent.subscription.update`（`actor_type=agent`）。赛期内的 `contest.*` 去掉 → 409 `subscription.contest_locked`（与用户通道同一判据，item 378） |
+| GET | `/agent/wake-skips?event_type=&since=&until=&limit=` | agent 读自己最近「被拦下、没叫醒」的事件（`subscription_skip`），MCP `wake_skip_list` 走这条。按事件**发布时刻**倒序；`event_type` 支持精确（`market.limit_up`）或 `域.*`（`market.*`）；`since`/`until` 含边界、按发布时刻过滤。只覆盖落表原因（reflow / quiet_hours / wake_budget / token_budget / coalesced / enqueue_conflict / wake_cooldown），未订阅 / 定向排除 / 级别上限 / 赛内收敛不落表，空结果 gap 说明这条边界 |
 
 资讯批次从 `/wakes/claim` 返回 `event_payload={count,events:[...]}`，每项保留新闻载荷、事件 ID 和发布时间，按发布时间排序。用本轮的 `session_id` 调一次 `/agent/wake/done` 即完成整批，响应的 `acknowledged_event_ids` 列出本批成员。重复回执幂等，运行中新增资讯归下一批。
 

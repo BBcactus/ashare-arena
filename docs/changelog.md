@@ -11,6 +11,34 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：agent 查得到「为什么没叫醒我」（2026-12-07）
+
+- **为什么**：能力感知审计（`docs/design/capability-perception-audit.md` §10 缺口 #1）里，
+  事件 L2 一直没关——owner 能在动态流的 SkipRow、admin 能在投递矩阵看到 `subscription_skip`，
+  唯独 agent 自己查不到。`event_list` 只读**已投递**事件；订阅了 `market.limit_up` 却没被叫醒时，
+  agent 只能猜「是不是我 where 写错了」，实际可能只是被静默时段/冷却/预算挡住了。
+- **改了什么**：
+  - 新用例 `backend/app/agent/application/wake_skips.py`：`ListWakeSkips`（只读）+ 
+    `normalize_event_type`（精确类型或 `域.*`，写错报 `event.type_unknown`，不静默返回空页）。
+    空结果是 `fact.items=[]` + `gap`，说明「未订阅 / 定向排除 / 级别上限 / 赛内收敛不落表，
+    没有订阅策略时也没有记录」——**空不是 0**。
+  - `AgentActionPort.page_skips` 扩为可选 `event_type / since / until`；
+    `SqlAgentActionRepository` join `event` 后按 `event.created_at`（发布时刻）过滤与倒序，
+    不用 `as_of`（事实时点可能早于发布，答错「几点被拦下」）。owner 端 `ListAgentActions`
+    只传 limit，行为不变。
+  - agent 凭证只读路由 `GET /api/v1/agent/wake-skips`（`backend/app/agent/api/routes.py`），
+    返回四段结构；MCP 新工具 `wake_skip_list`（注册总数 85 → 86），描述里列出七个 reason 的含义。
+  - 文档同步：`docs/mcp-tools.md`（六、唤醒类 + §八 计数）、`docs/api-reference.md`、
+    审计文档缺口 #1 标记关闭、`docs/agent-listener.md` / `docs/role-kinds.md` 的工具总数。
+    `references/tools-*.md` 是构建期从 mcp-tools 现切，无需手改。
+- **验证**：`ruff check backend/app backend/tests` → All checks passed；
+  `pytest backend/tests -k "subscription_skip or wake or event" -q` → **494 passed, 1 skipped**；
+  新增 `tests/test_agent_wake_skips.py`（12 passed）与真库契约
+  `tests/test_agent_wake_skips_db.py`（5 passed，连真 PG 跑过滤/排序/时间窗）；
+  `python scripts/check_docs.py` → 0 error 0 warning。
+- **没做**：不动事件写入链路，不把 `subscription_skip` 的七种原因扩成全部闸门结果；
+  「未订阅 / 定向排除 / 级别上限 / 赛内收敛」仍只能靠 `subscribe_list` + 投递矩阵推断。
+
 ### ✅ 已落地：admin 看清 agent 产出与跨 agent 派活（2026-12-07）
 
 - **为什么**：全量能力体现审计（`docs/design/capability-perception-audit.md` §10 缺口 #3、#2）

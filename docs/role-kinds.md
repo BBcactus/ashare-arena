@@ -72,7 +72,7 @@ code_anchor: [backend/app/strategy/domain/role_profile.py, backend/app/shared/ke
   读路径（`/agent/me`、`place_order`）统一走
   `effective_capabilities(role_capabilities, override)`：**覆盖优先，null 回落角色**。
   单个 agent 覆盖只影响 `can_trade` 判据，不再影响工具可见面（item 436 起全量可见）。
-- **默认可见面**（item 436 · S1 后）：所有角色都是**全部 85 个已注册工具**——工具清单过滤整层下线，
+- **默认可见面**（item 436 · S1 后）：所有角色都是**全部 86 个已注册工具**——工具清单过滤整层下线，
   `strategy.config` 与 `trading_enabled` 都不再决定「看不看得见」。能力词表本身保留，
   `can_trade` 仍是下单闸门的唯一判据。展示用的分组只是 prompt/前端的分栏，不构成权限。
 

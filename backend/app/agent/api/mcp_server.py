@@ -2076,6 +2076,45 @@ async def event_list(
 
 
 @server.tool(
+    description="查「为什么没叫醒我」：读发布时被闸门拦下、没进唤醒队列的事件（subscription_skip）。"
+    "何时用：订阅了某类事件却没被叫醒、怀疑被预算/静默/冷却/合并挡住时；"
+    "event_list 只读已投递事件，看不到这些被拦下的。"
+    "参数：event_type 订阅类型，精确（market.limit_up）或 `域.*`（market.*），省略=全部；"
+    "since/until 是 ISO 时间（含边界），按事件**发布时刻**过滤，不是事件的事实时点 as_of；"
+    "limit 默认 20、上限 100。"
+    "返回 fact.items[] 按发布时刻倒序：event_id/type/title/severity/subject/as_of/created_at/reason；"
+    "count 与 filters（回显实际生效的过滤条件）。"
+    "reason 取值：reflow=同订阅的唤醒已排队被合并；quiet_hours=静默时段；"
+    "wake_budget=当日唤醒次数用尽；token_budget=当日 token 预算用尽；coalesced=P2 合并窗口；"
+    "enqueue_conflict=该事件已有唤醒记录；wake_cooldown=同类型冷却中。"
+    "失败：空结果 gap 表示「最近没有被落表的跳过」，不是接口坏了——"
+    "未订阅 / 定向排除 / 级别上限 / 赛内收敛四类不落表，没有订阅策略时也不会有记录；"
+    "要确认哪些事件会叫醒你，用 subscribe_list 看 on/where。"
+)
+async def wake_skip_list(
+    event_type: Annotated[
+        str, Field(description="订阅类型，如 market.limit_up 或 market.*；空=全部")
+    ] = "",
+    since: Annotated[
+        str, Field(description="发布时刻 >= 该 ISO 时间（含），如 2026-11-26T09:30:00+08:00")
+    ] = "",
+    until: Annotated[str, Field(description="发布时刻 <= 该 ISO 时间（含）")] = "",
+    limit: Annotated[int, Field(description="最多几条，默认 20，上限 100", ge=1, le=100)] = 20,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"limit": limit}
+    if event_type:
+        params["event_type"] = event_type
+    if since:
+        params["since"] = since
+    if until:
+        params["until"] = until
+    try:
+        return await _request("GET", "/api/v1/agent/wake-skips", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
     description="给另一个 agent 派一条任务（有地址、有回执、有深度上限）。何时用：需要别的 agent"
     "帮忙做一件具体的活（调研某个板块、复核一笔交易）时；publish_event 是喇叭，这个才是派活。"
     "参数：to_agent_id 目标；title 一句话；brief 具体要求；parent_task_id 只有在你把收到的任务"
