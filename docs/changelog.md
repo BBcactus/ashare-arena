@@ -11,6 +11,34 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：硬约束规则 rules 三面补齐（2026-12-07）
+
+- **为什么**：审计（`docs/design/capability-perception-audit.md` §10 缺口 #6）指出，agent 自设的
+  硬约束规则（`trade_rule`）后端早已生效——下单被拒 `rule.*`——但三个感知点都缺：用户端看不到
+  agent 给自己立了什么规矩、后台看不到、SKILL 正文只在 references 里提。结果「为什么被拒」只有
+  agent 自己知道，owner 和后台都读不出来。
+- **改了什么**：
+  - 后端新增两个**只读**路由（不新增写路由）：`GET /my/agents/{id}/rules`（归属校验 404）与
+    `GET /admin/agents/{id}/rules`（`agent:agent:read`）；三端（MCP `rule_list`、owner、admin）
+    共用新抽的 `rules_payload()`（`backend/app/trading/application/rules.py`），字段/中文名/类型目录
+    同一份。写入口仍只有 agent 自己的 `rule_add` / `rule_remove`。
+  - 用户端：agent 概览新增「交易规则」只读卡（类型中文名 + 参数读数 + agent 的备注 + 停用标记）；
+    账户详情新增「执行边界」只读卡（单票/总仓/日亏/笔数/可买板块/允许打法/禁买，右上角「调整」
+    跳设置抽屉里的原有编辑卡）——此前这些值只在设置抽屉里，页面上看不到。
+  - admin：账户表新增「可买板块」列 + 行内「规则」按钮打开 `AdminAccountRulesDialog`，接已有
+    `PATCH /admin/accounts/{id}/rules`（四个百分比按百分数收、提交前除以 100；`[]` 是显式清空）。
+    板块回填事故后「一键放开存量账户板块」终于有了界面入口，不用改库。
+  - SKILL 正文（`backend/app/identity/api/SKILL.md`，正文仍守 60 行预算）：场景速查补「给自己立规矩」
+    与「拒单码分三处」；mandate 段补 `allowed_boards/allowed_playbooks/forbidden` 与「中英文板块名、
+    **ST 是戴帽状态不是板块**」。`references/trading-discipline.md` 的生成源加摘
+    `五·补五、agent 自设交易规则` 整节。
+- **验证**：`ruff check backend/app backend/tests` 通过；`pytest -k "rule or account"` 见下方门禁输出；
+  `npm run typecheck` / `npm run build` / `npm run lint`（新增 0 处）/ `node --test src/lib/*.test.ts` 通过；
+  `scripts/check_docs.py` 0 error。后端新增用例 `backend/tests/test_agent_trade_rules_read.py`（5 例）、
+  前端新增 `frontend/src/lib/trade-rule-format.test.ts`（3 例）。
+- **没做**：agent 级规则的启停/删除仍只给 agent（`set_rule_enabled` 留了用例但不开管理端）；账户级
+  `forbidden` 仍只按打法 key 判，标的（个股/ST/次新）禁买池没实现。
+
 ### ✅ 已落地：渠道配置两处补齐（admin 凭据 UI + agent 侧 IM 身份）（2026-12-07）
 
 - **为什么**：能力体现审计（`docs/design/capability-perception-audit.md` §10 缺口 #7、#8）。

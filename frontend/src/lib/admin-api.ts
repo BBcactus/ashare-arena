@@ -6,6 +6,7 @@ import {
   type ContextSessionListParams,
 } from "@/lib/context-audit";
 import { promptListSearch, type AdminPromptListParams } from "@/lib/prompt-audit";
+import type { AccountRules } from "@/lib/account-types";
 import type {
   Contest,
   ContestDuration,
@@ -189,6 +190,8 @@ export interface AdminAccount {
   bound_agent_ids: AgentId[];
   contest_id: number | null;
   owner_agent_id: AgentId | null;
+  /** 账户硬约束（板块 / 仓位 / 打法 / 禁买），后端列表已返回。 */
+  rules: AccountRules;
 }
 
 export interface AdminPrincipalOption {
@@ -223,6 +226,28 @@ export function renameAdminAccount(accountId: AccountId, name: string) {
   return adminRequest<AdminAccount>("PATCH", `/admin/accounts/${accountId}`, {
     name,
   });
+}
+
+/** 账户硬约束的补丁：只传要改的字段，`[]` 是显式清空。 */
+export interface AdminAccountRulesInput {
+  max_position_pct?: number;
+  max_gross_pct?: number;
+  max_daily_loss_pct?: number;
+  max_trades_per_day?: number;
+  allowed_boards?: string[];
+  allowed_playbooks?: string[];
+  forbidden?: string[];
+}
+
+export function updateAdminAccountRules(
+  accountId: AccountId,
+  input: AdminAccountRulesInput
+) {
+  return adminRequest<AdminAccount>(
+    "PATCH",
+    `/admin/accounts/${accountId}/rules`,
+    input
+  );
 }
 
 export function archiveAdminAccount(accountId: AccountId) {

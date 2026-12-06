@@ -15,6 +15,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { OrderPanel } from "@/components/portfolio/order-panel";
 import { AccountAgentBindingDialog } from "@/components/agents/account-agent-binding-dialog";
 import { AccountRulesCard } from "@/components/portfolio/account-rules-card";
+import { AccountRulesSummary } from "@/components/portfolio/account-rules-summary";
 import { AccountPlaybookCard } from "@/components/portfolio/account-playbook-card";
 import { AccountLifecycleActions } from "@/components/portfolio/account-lifecycle-actions";
 import { AccountBreakerBanner } from "@/components/portfolio/account-breaker-banner";
@@ -309,6 +310,11 @@ export function AccountDetailPage() {
             </div>
           </CardContent>
         </Card>
+
+        <AccountRulesSummary
+          rules={account.rules}
+          onAdjust={() => setSettingsOpen(true)}
+        />
 
         <Sheet open={settingsOpen} onOpenChange={setSettingsOpen}>
           <SheetContent className="w-full overflow-y-auto sm:max-w-xl">

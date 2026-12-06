@@ -444,6 +444,15 @@ owner 拍板接通成**真总开关**：关着时**平台触发的下单全部�
   平台账户授权（板块/打法）仍先于 agent 规则判，agent 只能把自己的边界收得更紧，不能放宽平台边界。
 - **存储**：`trade_rule` 表（`agent_id + rule_type` 唯一，每 agent 最多 20 条）；`enabled` 字段留给
   owner 管理端后续停用，本轮只落字段与 `set_rule_enabled` 用例，不开管理端页面。
+- **感知面（2026-12-07 补齐，审计缺口 #6）**：规则以前只有 agent 自己看得到——被拒的人（owner）
+  和后台都不知道撞了 agent 哪条纪律。现在三处都能看见，写入口仍只有 agent 自己的
+  `rule_add` / `rule_remove`（owner 替 agent 改纪律会让「复盘出来的约束」失去意义）：
+  - agent：`rule_list`（工具返回 `{rules, count, enabled_count, supported_types}`）；
+  - owner：`GET /api/v1/my/agents/{agent_id}/rules`（归属校验，非本人 404），用户端 agent 概览「交易规则」卡；
+  - admin：`GET /api/v1/admin/agents/{agent_id}/rules`（权限点 `agent:agent:read`），后台 agent 详情的「规则」页。
+  三处共用 `rules_payload()`（`backend/app/trading/application/rules.py`），字段、中文名、类型目录同一份，
+  否则「为什么被拒」会对不上。账户级 `AccountRules`（板块 / 打法 / 禁买）另有感知面：用户端账户详情
+  「执行边界」只读卡、admin 账户明细读写（`PATCH /admin/accounts/{id}/rules`）。
 - **测试**：`backend/tests/test_trade_rules.py`（五类规则的通过/拒绝/边界、CRUD 归属、下单链拦截）。
 
 ## 六、四闸门（**不建设**，2026-11-22 决策）

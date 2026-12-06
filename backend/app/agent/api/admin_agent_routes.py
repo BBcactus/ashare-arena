@@ -100,11 +100,13 @@ from app.shared.kernel.pagination import attach_pagination, clamp, page_fact
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import ok as _tool_ok
 from app.shared.kernel.time import now_utc, to_beijing_iso
+from app.trading.application import rules as rules_uc
 from app.trading.infrastructure.models import (
     AgentAccountBinding,
     CapitalAccount,
     OmsPosition,
 )
+from app.trading.infrastructure.sql_repository import trading_repo_scope
 
 router = APIRouter(
     prefix="/api/v1/admin", tags=["admin-agent"],
@@ -487,6 +489,24 @@ async def admin_agent_detail(admin: _AdminDep, agent_id: UUID):
         }
     )
     return api_ok(payload)
+
+
+@router.get("/agents/{agent_id}/rules")
+async def admin_agent_rules(admin: _AdminDep, agent_id: UUID):
+    """agent 自设的交易规则（只读）。
+
+    规则归 agent 自己：写入口只有 agent 的 `rule_add` / `rule_remove`，后台不提供
+    改/删——owner 替 agent 改纪律会让「复盘出来的约束」失去意义。这里只做感知：
+    账户被拒单（`rule.*`）时，后台能看到到底撞了 agent 自己哪条规则。
+    """
+    async with session_scope() as session:
+        agent = await session.get(AgentRow, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        agent_uuid = agent.id
+    async with trading_repo_scope() as repo:
+        rules = await rules_uc.list_rules(repo, agent_id=agent_uuid)
+    return api_ok({"agent_id": agent_uuid, **rules_uc.rules_payload(rules)})
 
 
 class AdminAgentBindingBody(BaseModel):

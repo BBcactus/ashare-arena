@@ -1,0 +1,73 @@
+/**
+ * agent 自设交易规则的**纯展示口径**（后端 `trade_rule`）。
+ *
+ * 与抓取分离：这里不 import react/query，node --test 可以直测。参数是 `Record<string,
+ * unknown>`，界面不能直接把 JSON 摊给用户看——每种规则有自己的读法，集中在这里，
+ * 免得用户端、后台、文档三处各写一遍再对不上。
+ */
+
+export const RULE_TYPE_LABEL: Record<string, string> = {
+  max_position_pct: "单票仓位上限",
+  no_buy_after_limit_up: "涨停后禁买",
+  forbid_board_buy: "板块禁买",
+  stop_loss: "止损线",
+  max_orders_per_day: "日频上限",
+};
+
+/** 板块按代码判（`shared/kernel/trading_rules.board_of`）；ST 是戴帽状态，不在这里。 */
+export const BOARD_LABEL: Record<string, string> = {
+  main: "主板",
+  gem: "创业板",
+  star: "科创板",
+  bse: "北交所",
+};
+
+export interface TradeRule {
+  id: number | null;
+  agent_id: string;
+  rule_type: string;
+  label: string;
+  params: Record<string, unknown>;
+  enabled: boolean;
+  source: string;
+  note: string;
+  created_at: string | null;
+}
+
+export interface SupportedRuleType {
+  rule_type: string;
+  label: string;
+  params: Record<string, string>;
+  example: Record<string, unknown>;
+  semantics: string;
+}
+
+export interface TradeRulesPayload {
+  agent_id: string;
+  rules: TradeRule[];
+  count: number;
+  enabled_count: number;
+  supported_types: SupportedRuleType[];
+}
+
+/** 一条规则的中文读数：`{score: 20}` 这类参数翻成人话。 */
+export function describeRule(rule: TradeRule): string {
+  const p = rule.params ?? {};
+  switch (rule.rule_type) {
+    case "max_position_pct":
+      return `单票不超过权益 ${Number(p.max_pct ?? 0)}%`;
+    case "no_buy_after_limit_up":
+      return "到涨停价不再买入";
+    case "forbid_board_buy": {
+      const boards = Array.isArray(p.boards) ? p.boards : [];
+      const names = boards.map((key) => BOARD_LABEL[String(key)] ?? String(key));
+      return names.length ? `不买 ${names.join("、")}` : "不买指定板块";
+    }
+    case "stop_loss":
+      return `持仓跌破成本 ${Number(p.pct ?? 0)}% 不再加仓`;
+    case "max_orders_per_day":
+      return `当日最多 ${Number(p.max_orders ?? 0)} 笔委托（全部账户合计）`;
+    default:
+      return JSON.stringify(p);
+  }
+}

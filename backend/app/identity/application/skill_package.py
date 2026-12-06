@@ -152,13 +152,20 @@ def _render_trading_discipline(root: Path | None) -> str:
         "二、下单前置 7 项",
         "三、账户 mandate",
         "五·补、auto_level 授权档位",
+        "五·补五、agent 自设交易规则（2026-12-05 落地，片 B）",
         "七、风控四道关",
         "八、防跑偏铁律",
     ):
         section = _section(risk, heading) if risk else ""
         if section:
             # 账户章节后半是服务端实现沿革，技能只需字段表及拒单口径。
-            parts += [section.split("\n### ", 1)[0] if heading == "三、账户 mandate" else section, ""]
+            if heading == "三、账户 mandate":
+                section = section.split("\n### ", 1)[0]
+            # 规则章节的「检查位置/存储/测试」是服务端实现细节：agent 只需要规则表与
+            # 「只拦 BUY、只能收紧」，多两行会把 references 顶出 10KB 预算。
+            if heading.startswith("五·补五"):
+                section = section.split("\n- **检查位置**", 1)[0]
+            parts += [section, ""]
     if len(parts) <= 4:
         logger.warning("skill package: trading-discipline.md 没摘到任何章节")
         parts.append("见 `docs/risk-control.md`。\n")

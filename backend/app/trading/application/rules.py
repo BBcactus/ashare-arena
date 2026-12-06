@@ -11,8 +11,10 @@
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import date, time
 from decimal import Decimal
+from typing import Any
 from uuid import UUID
 
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
@@ -29,6 +31,7 @@ from app.trading.domain.trade_rule import (
     TradeRule,
     evaluate_rules,
     parse_rule_params,
+    rule_catalog,
 )
 
 CODE_DUPLICATE = "rule.duplicate"
@@ -92,6 +95,22 @@ async def add_rule(
 
 async def list_rules(repo: TradingRepository, *, agent_id: UUID) -> list[TradeRule]:
     return await repo.list_rules_by_agent(agent_id, enabled_only=False)
+
+
+def rules_payload(rules: Sequence[TradeRule]) -> dict[str, Any]:
+    """规则清单的对外形状。
+
+    agent 自己的 `GET /rules`、owner 的 `/my/agents/{id}/rules`、admin 的
+    `/admin/agents/{id}/rules` 共用这一份：三处字段必须一致，否则同一条规则在
+    三个界面上看起来不一样。`supported_types` 一并返回，读的人不用再翻工具文档。
+    """
+    items = [rule.to_payload() for rule in rules]
+    return {
+        "rules": items,
+        "count": len(items),
+        "enabled_count": sum(1 for rule in rules if rule.enabled),
+        "supported_types": rule_catalog(),
+    }
 
 
 async def remove_rule(repo: TradingRepository, *, agent_id: UUID, rule_id: int) -> TradeRule:
