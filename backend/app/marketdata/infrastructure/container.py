@@ -78,6 +78,7 @@ from app.marketdata.application.source_router import (
     RouteSelector,
     SourceRouter,
 )
+from app.marketdata.application.trading_calendar import GetTradingCalendar
 from app.marketdata.domain import index_catalog
 from app.marketdata.domain.ports import AuctionSourcePort, DailySnapshotPort, NewsSourcePort
 from app.marketdata.domain.source_health import (
@@ -222,6 +223,7 @@ class MarketDataContainer:
         self.daily_snapshot_source: DailySnapshotPort | None = None
         self.get_quote: GetQuote | None = None
         self.get_market_session: GetMarketSession | None = None
+        self.get_trading_calendar: GetTradingCalendar | None = None
         self.get_quotes: GetQuotes | None = None
         self.get_depth: GetDepth | None = None
         # 这两个用例只依赖必装端口（主源 / 仓储），装配完成前不会被路由访问，
@@ -656,6 +658,8 @@ class MarketDataContainer:
         self.get_quote = GetQuote(self.quote_port)
         # 顶栏/agent 时间语境：纯函数（market_phase + 休市表），不依赖任何 adapter
         self.get_market_session = GetMarketSession()
+        # 交易日历（agent 查某日/区间）：与 /session、用户端 /calendar 同一份休市表
+        self.get_trading_calendar = GetTradingCalendar()
         self.get_quotes = GetQuotes(self.quote_port)
         self.get_depth = GetDepth(self.depth_port)
         self.get_kline = GetKline(self.kline_port, history_port=DbKlineAdapter(session_scope))

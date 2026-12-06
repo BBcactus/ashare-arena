@@ -15,7 +15,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 
 **读法**：✅ 有；⚠️ 部分（有但不全 / 只有一种入口）；❌ 无。带「缺口」列的是要补的，带「—」的是有意不做（并在备注里写清理由）。
 
-**审计口径**：能力清单从 `backend/app/*/api/` 的 REST 路由 + `backend/app/agent/api/mcp_server.py`（88 工具 + account server 2 工具）+ `docs/event-catalog.md` 事件类型三处取并集；感知点用代码位置核对（路由 → 前端调用方 → 页面渲染），不按文档承诺判断。
+**审计口径**：能力清单从 `backend/app/*/api/` 的 REST 路由 + `backend/app/agent/api/mcp_server.py`（90 工具 + account server 2 工具）+ `docs/event-catalog.md` 事件类型三处取并集；感知点用代码位置核对（路由 → 前端调用方 → 页面渲染），不按文档承诺判断。
 
 ---
 
@@ -105,11 +105,11 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 | 个股 K 线 / 分时 | `/kline`、`/minute` | ✅ | — | ✅ `kline_get` / `minute_get` | 无 |
 | 指数 K 线 / 分时 / 快照 | `/index/{index}/kline|minute`、`/index-snapshot` | ✅ 指数页 | — | ✅ `index_snapshot_get` + `kline_get`/`minute_get` 收指数 key（`sh`/`hs300`/`000001.SH`） | ~~❌ agent 拿不到指数 K 线 / 分时~~ **已关闭（2026-12-07）** |
 | 涨停池 / 梯队 / 炸板 / 跌停 / 冲刺池 / 封单 / 竞价 | `/limit-up-pool` 等 | ✅ 行情页 + 涨停页 + 竞价页 | — | ✅ `pool_get` / `limit_up_ladder_get` / `seal_snapshot_get` / `auction_get` | 无 |
-| 龙虎榜（榜单 / 席位 / 营业部画像 / 日期） | `/dragon-tiger`、`/lhb/*` | ✅ 龙虎榜页三 tab | — | ⚠️ `dragon_tiger_get(view=seats)` 有；`/lhb/dates`、`/lhb/profiles` 无工具 | ⚠️ agent 缺营业部画像与历史日期 |
+| 龙虎榜（榜单 / 席位 / 营业部画像 / 日期） | `/dragon-tiger`、`/lhb/*` | ✅ 龙虎榜页三 tab | — | ✅ `dragon_tiger_get` 四视图（board / seats / profiles / dates） | ~~⚠️ agent 缺营业部画像与历史日期~~ **已关闭（2026-12-07）** |
 | 板块（资金 / 概览 / 成分 / 水位 / 排行 / 资金历史） | `/sector-*` | ✅ 板块页 + 板块详情 | — | ✅ `sector_flow_get` / `sector_board_get` / `sector_pool_get` / `sector_water_get` / `sector_members_get` + `sector_profile_get` / `sector_flow_history_get` | ~~⚠️ agent 看不到板块概况与资金历史~~ **已关闭（2026-12-07）** |
 | 相对强度排行 / 单股 | `/relative-strength*` | ✅ 行情页「相对强度」+ 个股详情卡 | — | ✅ `relative_strength_get`（单票 + 榜单） | 无 |
 | 情绪 / 涨停原因 / 新闻 / 外盘 | `/emotion`、`/zt-reasons`、`/news`、`/overseas` | ✅（外盘在指数总览卡） | — | ✅ | 无 |
-| 交易日历 | `/calendar`、`/calendar/portfolio` | ✅ 日历页 | ❌ | ⚠️ 无工具，只能靠返回里的 `meta.effective.trade_date` | ⚠️ agent 无「查日历」能力 |
+| 交易日历 | `/calendar`、`/calendar/portfolio` | ✅ 日历页 | ✅ 工具 `calendar_get`（复用同一休市表；用户端聚合仍是 JWT 页面） | ✅ `calendar_get`（单日 / 区间 / 前后交易日 / 预估年份 gap） | ~~⚠️ agent 无「查日历」能力~~ **已关闭（2026-12-07）** |
 | 多源路由 / 数据健康 / 缺口 | `/admin/datasources/*`、`/admin/data-health*` | — | ✅（数据健康页「采集缺口（近 7 日）」卡接 `/datasources/gaps`） | ✅ 工具 `evidence` 回显 source | 无 |
 | 搜索 / 代码消歧 | `/search`、`/resolve` | ✅ 搜索 | — | ✅ `stock_get` / `resolve` | 无 |
 
@@ -157,9 +157,11 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 13. 跨 agent 总览：`scope=owner` 串好了但无 UI
 14. ~~板块概况 / 板块资金历史：agent 无工具~~ —— **已关闭（2026-12-07）**：新增 `sector_profile_get` / `sector_flow_history_get`
 
-**部分缺口（⚠️，8 处）**：admin 代建 agent / 代发配对码、admin 删除 agent、admin 账户→agent 反向清单、admin 代发渠道配对码、风控拒单原因无集中视图、agent 龙虎榜营业部画像与历史日期、agent 无交易日历工具、admin 群聊不可见（R-3）。
+**部分缺口（⚠️，6 处）**：admin 代建 agent / 代发配对码、admin 删除 agent、admin 账户→agent 反向清单、admin 代发渠道配对码、风控拒单原因无集中视图、admin 群聊不可见（R-3）。
 
 > **2026-12-07 修正**：原「admin 不能改账户交易规则」不是缺口——`admin-account-rules-dialog.tsx` + `PATCH /admin/accounts/{id}/rules` 早已落地（本片核对后未改代码）；原「`/admin/datasources/gaps` 未接」「`prompt-sessions` 未接」两条本片已接（数据健康页缺口卡、上下文 tab 提示词注入视图）。
+
+**已关闭（agent 侧，2026-12-07）**：龙虎榜营业部画像与历史日期 → `dragon_tiger_get(view=profiles|dates)`；交易日历 → `calendar_get`。
 
 **已关闭**：群聊建群入口（前端已有）。**内容 bug**：`references/memory.md` / `memory-flow.md` 漏 `docs/agent-memory.md` §5（换机器 / 换客户端 / 换 agent 会丢什么）与 §7（冲突口径）。
 

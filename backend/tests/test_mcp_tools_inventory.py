@@ -39,7 +39,9 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-07 审计缺口 #12 新增相对强度 relative_strength_get（单票 + 榜单）：86 → 87。
 #: 2026-12-07 审计缺口 #14 新增板块概况 / 板块资金历史：87 → 89
 #: （#11 指数 K 线/分时扩展进已有 kline_get / minute_get，不增工具）。
-EXPECTED_TOOL_COUNT = 89
+#: 2026-12-07 P3 agent 能力补全：交易日历 calendar_get：89 → 90
+#: （龙虎榜营业部画像 / 历史日期扩展进已有 dragon_tiger_get 的 view，不增工具）。
+EXPECTED_TOOL_COUNT = 90
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -51,6 +53,8 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "pool_get": ("GET", "/api/v1/market/limit-up-pool"),
     "risk_get": ("GET", "/api/v1/risk/kill-switch"),
     "dragon_tiger_get": ("GET", "/api/v1/market/dragon-tiger"),
+    # P3：交易日历（龙虎榜 profiles/dates 扩展进 dragon_tiger_get，不新增工具）
+    "calendar_get": ("GET", "/api/v1/market/calendar"),
     "stock_get": ("GET", "/api/v1/market/stock/{code}/profile"),
     "task_update": ("POST", "/api/v1/agent/tasks/{task_id}/accept"),
     # 片 B：agent 自设交易规则（归 agent 自己，agent_id 从身份取）
@@ -204,7 +208,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 89
+    assert EXPECTED_TOOL_COUNT == 90
 
 
 async def test_all_new_tools_registered() -> None:
@@ -725,3 +729,82 @@ def test_skill_has_scenario_cheatsheet() -> None:
     section = text[text.index("## 场景速查") : text.index("## 工具怎么读")]
     bullets = [line for line in section.splitlines() if line.startswith("- ")]
     assert 8 <= len(bullets) <= 12
+
+
+# ----------------------------- P3：龙虎榜营业部画像/历史日期 + 交易日历（审计缺口）
+
+
+async def test_dragon_tiger_profiles_view_passes_filters(
+    calls: _Recorder,
+) -> None:
+    """view=profiles → /lhb/profiles，并透传 alias_type / 分页（不混进 trade_date）。"""
+    result = await mcp_server.dragon_tiger_get(
+        view="profiles", alias_type="游资", page=2, page_size=50
+    )
+    assert calls.calls[-1]["method"] == "GET"
+    assert calls.calls[-1]["path"] == "/api/v1/market/lhb/profiles"
+    assert calls.calls[-1]["params"] == {"page": 2, "page_size": 50, "alias_type": "游资"}
+    assert result["gap"] is None
+
+
+async def test_dragon_tiger_profiles_defaults_to_full_page(calls: _Recorder) -> None:
+    """默认一次取全：page=1，page_size 不传（REST 回落 200）。"""
+    await mcp_server.dragon_tiger_get(view="profiles")
+    assert calls.calls[-1]["params"] == {"page": 1}
+
+
+async def test_dragon_tiger_dates_view_ignores_trade_date(calls: _Recorder) -> None:
+    """view=dates → /lhb/dates；日期维度查询本身不需要 trade_date。"""
+    result = await mcp_server.dragon_tiger_get(
+        view="dates", trade_date=date(2026, 12, 4), page=1, page_size=100
+    )
+    assert calls.calls[-1]["path"] == "/api/v1/market/lhb/dates"
+    assert calls.calls[-1]["params"] == {"page": 1, "page_size": 100}
+    assert result["gap"] is None
+
+
+async def test_calendar_get_no_params_asks_today(calls: _Recorder) -> None:
+    """不带参数=今天：一个参数都不传，让后端按今天算。"""
+    result = await mcp_server.calendar_get()
+    assert calls.calls[-1]["method"] == "GET"
+    assert calls.calls[-1]["path"] == "/api/v1/market/calendar"
+    assert calls.calls[-1]["params"] == {}
+    assert result["gap"] is None
+
+
+async def test_calendar_get_single_day_and_range_params(calls: _Recorder) -> None:
+    await mcp_server.calendar_get(trade_date=date(2026, 12, 7))
+    assert calls.calls[-1]["params"] == {"trade_date": "2026-12-07"}
+    await mcp_server.calendar_get(start=date(2026, 12, 7), end=date(2026, 12, 11))
+    assert calls.calls[-1]["params"] == {"start": "2026-12-07", "end": "2026-12-11"}
+
+
+async def test_calendar_get_backend_error_becomes_gap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """区间反向/超 62 天由后端 422 抛出，工具转成 gap 而不是炸掉本轮。"""
+
+    async def boom(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        raise mcp_server.ArenaError(
+            "HTTP 422: end 不能早于 start", code="invalid_argument"
+        )
+
+    monkeypatch.setattr(mcp_server, "_request", boom)
+    result = await mcp_server.calendar_get(start=date(2026, 12, 11), end=date(2026, 12, 7))
+    assert result["fact"] is None
+    assert "invalid_argument" in result["gap"]
+    assert "end 不能早于 start" in result["gap"]
+
+
+async def test_dragon_tiger_view_param_misuse_returns_gap(calls: _Recorder) -> None:
+    """只在某个 view 生效的参数，给错 view 直接 gap，不静默忽略（也不发请求）。"""
+    cases = [
+        {"view": "profiles", "code": "600519"},
+        {"view": "board", "alias_type": "游资"},
+        {"view": "profiles", "trade_date": date(2026, 12, 4)},
+    ]
+    for kwargs in cases:
+        result = await mcp_server.dragon_tiger_get(**kwargs)
+        assert result["fact"] is None
+        assert "只在" in result["gap"] or "不接受" in result["gap"]
+    assert calls.calls == []

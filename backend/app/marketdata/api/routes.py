@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+from datetime import date
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -88,6 +89,27 @@ async def get_market_session(request: Request):
     `gap=trading_calendar.estimated`，HTTP 仍 200。
     """
     result = await _container(request).get_market_session.execute()
+    return api_ok(result.to_dict())
+
+
+@router.get("/calendar")
+async def get_trading_calendar(
+    request: Request,
+    trade_date: DateQuery = None,
+    start: date | None = None,
+    end: date | None = None,
+):
+    """交易日历：某日是否交易日 / 区间内的开市与休市安排。
+
+    `trade_date`（`date` 是历史别名）查单日，可为未来日期；`start`/`end` 查区间
+    （含两端，最多 62 天）；都不传=今天。`trade_date` 与 `start`/`end` 不能同时传。
+    `fact.days[]` 逐日给 `is_trading_day`/`estimated`/`holiday`；单日查询另有顶层
+    `date`/`is_trading_day`/`holiday`/`estimated`。休市表是预估年份时
+    `gap=trading_calendar.estimated`，HTTP 仍 200。
+    """
+    result = await _container(request).get_trading_calendar.execute(
+        trade_date=trade_date, start=start, end=end
+    )
     return api_ok(result.to_dict())
 
 

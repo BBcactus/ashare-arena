@@ -2606,6 +2606,7 @@ _TOOL_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
                 "minute_get",
                 "pool_get",
                 "dragon_tiger_get",
+                "calendar_get",
                 "sector_flow_get",
                 "news_get",
                 "emotion_get",

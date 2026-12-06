@@ -41,6 +41,35 @@ code_anchor: []
   `best_rank`、`avg_return_pct` 等沿用公开接口字段，比赛户 `owner_user_id` 为空的边界未在本片验证；`.test.ts` 未新增用例——
   本片是页面装配，价值在类型与 lint 门禁，不再为纯展示组件补假 DOM 测试。
 
+### ✅ 已落地：agent 侧补齐龙虎榜画像/历史日期与交易日历（审计缺口，2026-12-07）
+
+- **为什么**：审计 `docs/design/capability-perception-audit.md` §7/§10 还剩两个 agent 感知缺口——
+  龙虎榜有 `dragon_tiger_get(view=seats)`，但 `/lhb/profiles`（营业部/游资画像）与 `/lhb/dates`
+  （历史榜单日）没有工具；交易日历完全没有工具，agent 只能从别的返回里 `meta.effective.trade_date`
+  反推，遇到节假日就会按「减一天」猜错。后端数据与路由早已在库，缺的是 agent 入口。
+- **龙虎榜**：不新增工具，扩展 `dragon_tiger_get` 为四视图（board / seats / profiles / dates）。
+  `view=profiles` 接 `/market/lhb/profiles`（`alias_type` 过滤，`page`/`page_size`），给营业部/游资
+  画像（风格、窗口、买卖次数、金额、次日/3 日收益、胜率、连板命中、评级、打法标签、top 席位/标的）；
+  `view=dates` 接 `/market/lhb/dates`（`page`/`page_size`），给有龙虎榜数据的交易日（新→旧）。
+  未给 `trade_date` 时 board/seats 维持原口径；profiles/dates 空返回说明「本地没回补」，不当 0 条。
+- **交易日历**：新增只读用例 `GetTradingCalendar`（`backend/app/marketdata/application/trading_calendar.py`）
+  与 REST `GET /api/v1/market/calendar`，复用 `/market/session`、用户端 `/calendar` 同一份休市表
+  （`trading_days.day_flags` + `holidays.json`），不新造数据源、不碰用户端 JWT 聚合。支持单日
+  （`trade_date`/`date` 别名，可为未来日期）、区间（`start`/`end`，含两端，最多 62 天）、
+  都不传=今天；返回逐日 `is_trading_day/estimated/holiday/weekday` 与前后交易日，单日查询结论提到顶层。
+  2027 起休市表是预估：`estimated=true` 的日期按铁律回 `gap=trading_calendar.estimated`，HTTP 仍 200。
+  MCP 新增 `calendar_get`（编号 90），参数互斥、反向区间、超 62 天都在后端转 `[invalid_argument]` gap。
+- **工具与文档**：MCP 工具 89→90；`docs/mcp-tools.md` 新增 §三之七（龙虎榜两视图口径 + `calendar_get` 表），
+  §三/§八 计数同步；skill 包 references 新增 `tools-calendar.md` 并登记 `_TOOL_REF_PLAN`/`TOOL_REF_ROUTES`，
+  `SKILL.md` 场景速查与 references、`prompt.py` 行情分组同步；审计文档两条 ⚠️ 标记关闭，部分缺口 11→9。
+- **验证**：`ruff check app tests` → `All checks passed!`；`pytest tests/test_skill_package.py
+  tests/test_trading_calendar.py tests/test_mcp_tools_inventory.py -q` → `182 passed`；
+  `pytest tests/test_market_session.py tests/test_calendar_view.py -q` → `35 passed`；
+  `python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；
+  `python -m scripts.check_changelog_monotonic` → `[OK] 原有段落一段不少`。
+- **没做/风险**：`/market/lhb/seats` 仍只有 REST（席位明细已由 seats 视图覆盖，暂不重复造工具）；
+  日历没有做「N 个交易日后」的偏移参数（需要时由 agent 传区间自己数）；预估年份的休市安排仍靠
+  `holidays.json` 每年维护，未接官方公告源。
 
 ### ✅ 已落地：agent 侧补齐指数 K 线/分时与板块概况/资金历史（审计缺口 #11、#14，2026-12-07）
 

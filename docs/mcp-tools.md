@@ -101,7 +101,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 10 | `minute_get` | code, trade_date?, granularity=1, count? | 个股：trade_date/klt/bars[]（bar_time/open/high/low/close/volume/amount）/prev_close/bar_limit/truncated；指数：index/name/granularity/klt/trade_date/first_date/last_date/count/prev_close/bars[] |
 | 11 | `pool_get` | **kind=zt\|dt\|broken\|sprint**, trade_date?, page=1, page_size=200 | date/count/items[]（code/name/board/streak 等，以库为准；`stocks` 是同页别名）+ pagination/truncated/page_note（sprint 不认 trade_date，只支持当日） |
 | 12 | `limit_up_ladder_get` | trade_date? | trade_date/is_final/count/max_days/ladder[]（days/label/count/stocks[]） |
-| 13 | `dragon_tiger_get` | **view=board（默认）\|seats**；trade_date?；seats 时 code? | board：trade_date/count/items[]（code/name/reason/buy_amount/sell_amount/net_amount；`rows` 是同页别名）+ pagination；seats：stocks[]（code/name/net_buy/buy_amt/sell_amt/reason/seats_buy[]/seats_sell[]，每席位带 `alias` 游资名号 / `grade` S·A·B·观察池（无画像为 `null`）/ `tags` 打法标签（无画像为 `[]`）） |
+| 13 | `dragon_tiger_get` | **view=board（默认）\|seats\|profiles\|dates**；trade_date?；seats 时 code?；profiles 时 alias_type?；profiles/dates 支持 page/page_size | board：trade_date/count/items[]（code/name/reason/buy_amount/sell_amount/net_amount；`rows` 是同页别名）+ pagination；seats：stocks[]（code/name/net_buy/buy_amt/sell_amt/reason/seats_buy[]/seats_sell[]，每席位带 `alias`/`grade`/`tags`，无画像为 null/[]）；profiles/dates：见 §三之七 |
 | 14 | `sector_flow_get` | kind=industry（选股/找主线优先 `concept`）, page=1, page_size=200 | fact.kind/trade_date/count/items[]（name/change_pct/net_inflow/main_inflow；`sectors` 是同页别名）+ notes[] + pagination/truncated/page_note |
 | 15 | `sector_water_get` | kind=industry（选股/找主线优先 `concept`）, limit=8 | kind/boards[]（name/amount_share/rank_pct/change_pct/crowd） |
 | 16 | `emotion_get` | trade_date? | trade_date/zt_count/zb_count/dt_count/max_board/sentiment/ladder[]/metrics/weather[] |
@@ -113,13 +113,10 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 22 | `sector_speed_get` | code（BKxxxx）, window_seconds=120 | name/change_pct/base_change_pct/speed_pct/window_seconds/captured_at/member_count；成分股涨跌幅均值两拍差、不落库 |
 
 >
-> 以下列表接口**没有** MCP 工具，agent 目前只能走 REST：`/market/lhb/dates`（榜单日 1239）、
-> `/market/lhb/seats`（活跃席位 184）、`/market/lhb/profiles`（资金画像 93）。
-> 都按统一信封返回 `items` + `count` + `truncated`/`page_note`。
+> `/market/lhb/seats`（活跃席位 184）仍只有 REST；席位明细走 `dragon_tiger_get(view=seats)`。
 >
-> 行情补全（个股详情 / 板块榜 / 资金池 / 排行 / 指数快照 / 涨停原因）见 §三之二，编号 23–28；
-> 打板细节（板块成分 / 封单时序）见 §三之三，编号 29–30；
-> 板块概况 / 资金历史见 §三之五，编号 88–89。
+> 行情补全 23–28 见 §三之二；打板细节 29–30 见 §三之三；板块概况 88–89 见 §三之五；
+> 龙虎榜画像/历史日期（view=profiles|dates，13）与交易日历（90）见 §三之七。
 
 参数边界：
 - `kline_get`：period 只有 `1d|1w|1m`（默认 `1d`）；count 1–2000（默认 100）；adjust `qfq`（默认）/`hfq`/`none`——**默认复权价**，对账原始价必须显式传 `none`；`fact.adjust` 回显实际口径。
@@ -136,7 +133,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `limit_up_ladder_get`：与 `pool_get(kind=zt)` 分工——那个是平铺池（含封单/换手），这个按连板数分层；`is_final=false` 是盘中快照。`trade_date` 省略=最近交易日。
 - **列表类工具统一分页信封**（`pool_get`/`dragon_tiger_get`/`sector_flow_get`/`auction_get`/`news_get`）：`fact.items` 是当页，`count`= `pagination.total`（**总条数**），本页条数看 `len(items)`；旧键（stocks/rows/sectors/news）是同页别名。`truncated`/`complete` 反义，`page_note` 给可读提示。
 - 分页参数的默认值：`pool_get` / `sector_flow_get` 默认 `page_size=200`（`MAX_PAGE_SIZE`，一次取全），超过 200 条时 `truncated=true`，按 `pagination.page/total_pages` 翻页。
-- `dragon_tiger_get`：当日榜盘后（约 19:20）才落库，此前看上一交易日；`view=board` 回 `items[]`，`view=seats` 回 `stocks[]`（给 `code` 只看单只，未上榜 gap）。`count` 是当日上榜总家数。
+- `dragon_tiger_get`：当日榜盘后（约 19:20）才落库，此前看上一交易日；`view=board` 回 `items[]`，`view=seats` 回 `stocks[]`（给 `code` 只看单只，未上榜 gap）。`count` 是当日上榜总家数。`view=profiles`（营业部/游资画像）与 `view=dates`（历史榜单日）见 §三之七。
 - `sector_flow_get`：`kind` 只有 `industry`（默认）/`concept`，**要概念必须显式传**；返回 `fact.kind/trade_date/items[]`，`page_size` 默认 200，超过按 `pagination.total` 翻页；`stale=true` 表示库里还没有当日数据，别当当日资金流。
 - `sector_water_get`：`kind` 只有 `industry`（默认）/`concept`，选股优先 `concept`；`limit` 1–60。`rank_pct`≥80 高位、≤20 低位，要配涨跌幅读。盘中 `source=local`/`as_of`=最新一拍；`crowd` 历史不足给 null+`crowd_gap`，动态板块在 `falling[]` 标 `sector_water.dynamic_members`；无新鲜快照回落最近收盘定格 + `live_gap`；收盘后切回 `sector_daily`（15:25）。全部读本地库。
 - `emotion_get`：`trade_date` 省略=最近交易日；涨停池空则整卡 missing。`warnings` 里的「炸板池/跌停池为空」可能是真没有、也可能是上游缺数据，别当 0。
@@ -209,6 +206,42 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - **指数 K 线**：走 `/market/index/{key}/kline`，period/count 同个股，**不复权**（`adjust` 被忽略）；返回 `fact.index/name/series/period/count/bars[]`。指数点位/开高低仍可用 `index_snapshot_get` 快照，但历史序列用本工具，不要拿快照凑。
 - **指数分时**：`granularity` 只收 `1`（默认）/`5`，`5` 仅指数支持（约 21 个交易日），`count` 1–1000（省略=1 分钟 240 根 / 5 分钟 1000 根）；返回 `fact.index/name/granularity/klt/trade_date/first_date/last_date/count/prev_close/bars[]`。个股传 `granularity=5` 或 `count` 返回 `[invalid_argument.unsupported]`，不会静默换口径。
 - **时点**：指数分时**只读上游、不落库**——1 分钟仅最近一个交易日，更早日期回 gap；`prev_close=null` 是缺昨收，不是 0。上游没有该窗口数据时返回空 `bars` + `gap`，换周期/日期或改用快照，不要原样重试。
+
+## 三之七、龙虎榜画像/历史日期与交易日历
+
+> `dragon_tiger_get` 扩展 view 不新增编号（仍是 13）；交易日历 `calendar_get` 是 2026-12-07 补的 90 号。
+
+### 龙虎榜营业部画像 / 历史日期（`dragon_tiger_get`）
+
+- **view=profiles**：回 `fact.count` + `profiles[]`。一行是一个**营业部/游资别名画像**：`alias`（名号）、
+  `alias_type`（游资/机构…）、`style`/`description`（打法描述）、`seat_count`/`window_days`（统计窗口）、
+  `n_buy`/`n_sell`/`n_days`/`n_codes`（出现次数/天数/标的数）、`buy_sum`/`sell_sum`/`net_sum`（金额，**字符串**）、
+  `ret1_mean`/`ret3_mean`/`win1`/`lianban_hit`（次日/3 日平均收益、胜率、连板命中率，**ratio**）、
+  `activity_rank`/`score`/`grade`（S/A/B/观察池）、`tags[]`（打法标签）、`top_seats[]`/`top_codes[]`/`last_active`。
+  给 `alias_type` 可按类型过滤（如 `游资`）。**无画像的席位在 seats 里 alias/grade 为 null、tags 为 []**，
+  不要把「没画像」当成「没上榜」；画像先看 `window_days`，不同窗口的胜率不可直接比。
+- **view=dates**：回 `fact.count` + `dates[]`（`trade_date`/`net_amt`/`inst_net_amt`/`lhb_count`/`capital_state`），
+  按日期**新→旧**。用来挑 `trade_date` 查历史榜；新环境库空时返回 gap `lhb.dates_empty`（先回补，
+  不是「历史上从没有龙虎榜」）。`view=dates` 忽略 `trade_date` 参数。
+- 两个 view 都支持 `page`/`page_size`（`page_size` 上限 200，默认取全）；`count` 是总条数，
+  本页条数看 `len(profiles/dates)`，别拿单页当全部。
+
+### 交易日历（`calendar_get`，编号 90）
+
+| # | MCP 工具 | 参数 | 返回 |
+|---|---|---|---|
+| 90 | `calendar_get` | trade_date?（`date` 别名，可未来日期）**或** start?+end?（≤62 天）；都不传=今天 | fact.today/start/end/span_days/trading_day_count/days[]（date/weekday/weekday_label/is_trading_day/estimated/holiday）+ previous_trading_day/next_trading_day；单日另有顶层 date/is_trading_day/holiday/estimated |
+
+§三之七的参数边界：
+- `calendar_get` 是「今天/某天开不开市」的**唯一入口**：不要从别的工具返回的 `meta.effective.trade_date`
+  反推，也不要按「减一天」算上一交易日（节假日会错）。分时/K 线要历史日期时，先用本工具挑交易日。
+- `trade_date`（`date` 别名）查单日，**允许未来日期**（问「下周一开不开市」）；`start`/`end` 查区间（含两端，
+  最多 62 天）。`trade_date` 与 `start`/`end` 不能同时传；`end` 早于 `start`、区间超过 62 天都回
+  `[invalid_argument]` gap（HTTP 422），调整参数重试。
+- 口径与 `/market/session`、用户端 `/calendar` 同一份休市表（`holidays.json`：工作日排除休市日，周末休市）。
+- **2027 起休市表是预估的**：`days[].estimated=true` 或 `gap=trading_calendar.estimated` 表示「是否开市」
+  只是按工作日估算，不是权威安排；跨年排计划时要在计划里写明这个不确定性。
+- `holiday` 是节日名（`holidays.json` 的 `_names`，拿不到为 `null`）；`weekday` 1=周一…7=周日。
 
 ## 四、分析类（打分 + 记）
 
@@ -354,7 +387,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 七点五、可见性：全部工具默认可见，边界只靠代码闸门
 
-`tools/list` 不再按角色能力过滤——**89 个注册工具对所有 agent 默认可见、开箱即用**；
+`tools/list` 不再按角色能力过滤——**90 个注册工具对所有 agent 默认可见、开箱即用**；
 角色只决定「能不能做」，不决定「看不看得见」。
 
 真正的边界是两道**代码闸门**（不靠隐藏工具）：
@@ -377,9 +410,9 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 八、工具总数与分组
 
-- 交易 **7** + 行情 **15** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 分析 **10** + 自省 **5** + 产出 **3** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **89 个**。
-- 89 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 90。
+- 交易 **7** + 行情 **16** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 分析 **10** + 自省 **5** + 产出 **3** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **90 个**。
+- 90 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 92。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - `/mcp` 与 `/mcp/account` 共用同一份 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` 的 host + `ARENA_MCP_ALLOWED_HOSTS`；裸主机名与带端口两种形式都放行）。Host 不在名单里会返回 `421 Invalid Host header`，这是鉴权之后的传输层拒绝，详见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。
