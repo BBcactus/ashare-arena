@@ -260,12 +260,15 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
           setWoken(fact.woken_agents);
           // 只给「显式 @ 到」的 agent 拼 cmid 口径的 batch；digest 唤醒的成员是
           // `room{id}-digest{window}-{agent}`，拼出来是一条永远等不到事件的流。
-          setLiveTurns((prev) =>
-            mergeRoomTurnTargets(
-              prev,
-              liveRoomTurnTargets(roomId, clientMessageId, fact.targets),
-            ),
-          );
+          // 幂等命中（同一 cmid 重发）时这一轮早就跑过了，别再挂新的流。
+          if (!fact.deduped) {
+            setLiveTurns((prev) =>
+              mergeRoomTurnTargets(
+                prev,
+                liveRoomTurnTargets(roomId, clientMessageId, fact.targets),
+              ),
+            );
+          }
           setDraft("");
           setReplyTo(null);
           setPendingFiles([]);
