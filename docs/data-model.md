@@ -668,14 +668,18 @@ ingested_at     timestamptz
 ### lhb_org / lhb_stock_stat / lhb_market_stat / lhb_seat_stats / lhb_seat_alias / lhb_alias_seat / lhb_alias_profile（龙虎榜派生表）
 
 ```
-lhb_org           -- 机构专用席位的按原因汇总（派生表：`replace_lhb_derived` 整日删写）
+lhb_org           -- 机构/北向营业部按归一 (code, 席位名) 统计（派生表：`replace_lhb_derived` 整日删写）
 trade_date      date PK
-code            text PK
-explanation     text PK         -- 上榜原因
+code            text PK         -- normalize_code 后的 6 位码
+explanation     text PK         -- 席位名（`org_stats` 按 `(code, 席位名)` 建桶，非上榜原因；普通营业部不进本表）
 buy_amt / sell_amt / net_amt    Decimal(18,2)
-ratio           Decimal(7,4)
+                                -- buy_amt 累加买入侧席位的 buy，sell_amt 累加卖出侧席位的 sell（P11 修复口径）；
+                                -- net_amt = buy_amt - sell_amt 是**桶内买卖金额差**，不是该营业部
+                                -- 各席位 seat.net 之和（后者用于 lhb_stock_stat / lhb_market_stat，
+                                -- 两套口径本库 281/431 组不相等；只在单侧出现的席位另一侧金额不进桶）
+ratio           Decimal(7,4)    -- 恒为 NULL：占该股成交比留空，未实装
 buy_times / sell_times          int
-is_primary      bool
+is_primary      bool            -- 恒为 true：`org_stats` 不写该字段，走默认值
 ingested_at     timestamptz
 ```
 
@@ -735,6 +739,11 @@ source / confidence text / Decimal(7,4)
 updated_at / ingested_at        timestamptz
 ```
 > 派生表都能从原始两表重算：**原始表不可改，派生表可重建**。派生逻辑改了就重跑，不改原始记录。
+> 「重跑」不会自动作用到历史日：每日 `lhb` job 只同步当天（`skip_if_landed` 已落库的日期连同步都跳过），
+> 改派生口径后重算 `lhb_stock_stat` / `lhb_org` / `lhb_market_stat` 三表用
+> `backend/scripts/backfill_lhb_derived.py`（按交易日从 `lhb_record` + `lhb_seat` 重建明细 →
+> `derive_lhb` → `replace_lhb_derived` 整日重写，默认 dry-run），席位画像/别名画像用
+> `backfill_lhb_seat_stats.py`。
 > **code 口径（2026-12-06 P10）**：raw 层不做归一，按 `LhbDetail.code` 原样写；但唯一在线
 > 适配器 `EastmoneyAdapter.parse_lhb_detail` 解析时已 `normalize_code`（`eastmoney.py:1412`），
 > 正常采集链路 raw 也是 6 位。混写只可能来自非东财导入 / `db_snapshot` 回放 / 未来适配器。

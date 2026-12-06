@@ -128,7 +128,8 @@ python -m scripts.bootstrap_history --years 3 --throttle 1.2
 | `kline_daily` | ✅ 本项目自己采（本文） |
 | `zt_pool` / `zb_pool` / `dt_pool` / `lhb_record` / `lhb_seat` / `sector_daily` / `index_kline` … | ✅ `sync_marketdata.py` 对应 `--what` |
 | `lhb_seat_alias` / `lhb_alias_seat` / `lhb_alias_profile` | ❌ 人工维护的游资别名/画像，上游不提供、无代码路径重建。随仓库 `backend/app/marketdata/infrastructure/lhb_seed.json` 在启动时幂等灌入（`main.py` → `seed_lhb_reference()`，`ON CONFLICT DO NOTHING`，不覆盖控制台人工改动）；别名有新增后重跑 `python -m scripts.export_lhb_seed` 再提交文件 |
-| `lhb_seat_stats` / `lhb_stock_stat` / `lhb_market_stat` / `lhb_org` | ⚠️ 由 `lhb_record` + `lhb_seat` 重算（`backfill_lhb_seat_stats.py`）；新环境另有导出时最新一批 `lhb_seat_stats` 随上面的 seed 一起灌入，供采集/重算跑起来之前先有 `grade` 可读 |
+| `lhb_stock_stat` / `lhb_market_stat` / `lhb_org` | ⚠️ 由 `lhb_record` + `lhb_seat` 重算（`backfill_lhb_derived.py`，P11；默认 dry-run、`--apply` 写库，只动派生表；重算与采集**数值等价**——jsonb 金额字面量按 `numeric(18,2)` 归一标度，如 `x.0`→`x.00`；`--apply` 刷新该日派生行 `ingested_at`；record 有行而席位缺失的日期跳过并 warning，候选日全跳过或**任一日失败**时退出码非 0）|
+| `lhb_seat_stats` | ⚠️ 由 `lhb_record` + `lhb_seat` 重算（`backfill_lhb_seat_stats.py`）；新环境另有导出时最新一批 `lhb_seat_stats` 随上面的 seed 一起灌入，供采集/重算跑起来之前先有 `grade` 可读 |
 | `auction_daily` / `market_intraday` / `news` | ❌ 时点快照，上游不提供历史，缺就写 gap |
 | `margin_trade_daily` | ⚠️ `margin` 任务每轮写**默认最近 5 个交易日**的行（窗口内漏采下一轮自愈）；5 是本项目的默认选择而非上游上限——上游按 `pageSize` 分页（上限 30）。窗口外历史回补用 CLI：`python -m scripts.sync_marketdata --what margin --margin-days 30`（`--margin-days` 取值 1–30，越界在起容器前拒绝；一次补不回更早的历史需多次/翻页，当前 CLI 只暴露 `pageSize`） |
 | `pool_flow` / `overseas_kline` | ⚠️ 有日更生产者（`pool-flow` / `overseas`，见 `docs/collection-schedule.md`），但**不做历史回补**：`overseas` 每次带近 520 根可自愈近期缺口，`pool-flow` 只能按「已落库的池子×成分×资金流」重算当日 |

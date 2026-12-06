@@ -251,6 +251,74 @@ class TestDerivedStatsNormalizedCode:
         assert north_org.sell_times == 1
 
 
+class TestOrgStatsSellBucket:
+    """`org_stats` 卖出桶累加 `seat.sell`（P11 修复）。
+
+    旧实现两侧都累加 `seat.buy`（lhb_stats.py 旧 :244 `bucket[side] += seat.buy`）：
+    卖出桶装的是卖侧行的买列金额——该列为 0 时表现为 `sell_amt=0`（开发库 sell-only
+    桶 67 个中 33 个），非 0 时是错误非零值（其余 34 个，最大 ¥200,425,363.11）。
+    修复后 sell 桶吃 `seat.sell`，buy 桶不变，`net_amt = buy_amt - sell_amt` 公式不变。
+    """
+
+    def test_sell_only_inst_seat_reports_sell_amount(self) -> None:
+        """机构席位只出现在卖方（sell=200 万、buy=0）：sell_amt 必须是卖出金额本身。
+
+        旧实现 sell 桶累加 `seat.buy`=0 → `sell_amt == 0`、`net_amt == 0` → 前两条断言红。
+        """
+        sell_seat = LhbSeat(
+            name="机构专用",
+            side="sell",
+            buy=D(0),
+            sell=D("2000000"),
+            net=D("-2000000"),
+            seat_type="inst",
+            seat_code="I1",
+        )
+        detail = _detail("600000", "T1", seats_sell=(sell_seat,))
+
+        [row] = org_stats([detail])
+        assert row.code == "600000"
+        assert row.explanation == "机构专用"
+        assert row.buy_amt == D(0)
+        assert row.sell_amt == D("2000000")  # 旧实现 == 0 → 红
+        assert row.net_amt == D("-2000000")  # 旧实现 == 0 → 红
+        assert row.buy_times == 0
+        assert row.sell_times == 1
+
+    def test_seat_on_both_sides_keeps_each_bucket_own_amount(self) -> None:
+        """同名席位买卖同现：buy 桶取 buy 侧的 `seat.buy`，sell 桶取 sell 侧的 `seat.sell`。
+
+        卖方那条自带的 `buy=150 万`（东财席位行买卖两列都有值）不能进 sell 桶——
+        旧实现 sell_amt 会算成 150 万而非 200 万 → `sell_amt`、`net_amt` 断言红。
+        """
+        buy_seat = LhbSeat(
+            name="机构专用",
+            side="buy",
+            buy=D("5000000"),
+            sell=D(0),
+            net=D("5000000"),
+            seat_type="inst",
+            seat_code="I1",
+        )
+        sell_seat = LhbSeat(
+            name="机构专用",
+            side="sell",
+            buy=D("1500000"),
+            sell=D("2000000"),
+            net=D("-500000"),
+            seat_type="inst",
+            seat_code="I1",
+        )
+        detail = _detail("600000", "T1", seats_buy=(buy_seat,), seats_sell=(sell_seat,))
+
+        [row] = org_stats([detail])
+        assert row.buy_amt == D("5000000")
+        assert row.sell_amt == D("2000000")  # 旧实现 == 1500000 → 红
+        assert row.net_amt == D("3000000")  # 旧实现 == 3500000 → 红
+        assert row.buy_times == 1
+        assert row.sell_times == 1
+
+
 class TestDeriveLhbByDay:
     """`derive_lhb_by_day` 按明细各自的 `trade_date` 分组派生（纯函数，无 DB）。
 

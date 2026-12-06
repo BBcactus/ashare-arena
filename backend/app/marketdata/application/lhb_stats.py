@@ -226,6 +226,10 @@ def market_stat(details: list[LhbDetail], trade_date: date) -> LhbMarketStatRow 
 def org_stats(details: list[LhbDetail]) -> list[LhbOrgRow]:
     """机构/北向营业部按归一 `(code, 席位名)` 聚合（买卖次数、净额、占该股成交比留空）。
 
+    金额口径：buy 桶累加买入侧席位的 `seat.buy`，sell 桶累加卖出侧席位的 `seat.sell`
+    （P11 修复：旧实现两侧都累加 `seat.buy`，卖出桶装的是买列金额——该列为 0 时表现为
+    `sell_amt=0`，非 0 时是错误非零值）；`net_amt = buy_amt - sell_amt`。
+
     只统计按归一 code 去重后的 primary（留第一条），桶键与 `replace_lhb_derived`
     的去重键一致：混写 `sh600000` / `600000` 不会出现同一票两桶、后一桶被仓储
     静默吞掉或金额重复计。普通营业部（`normal`）不进本表。
@@ -241,7 +245,10 @@ def org_stats(details: list[LhbDetail]) -> list[LhbOrgRow]:
                     continue
                 key = (code, seat.name)
                 bucket = buckets[key]
-                bucket[side] += seat.buy if seat.buy is not None else Decimal(0)
+                # sell 桶吃 sell 侧席位的卖出金额：东财席位行买卖两列都有值，
+                # 两侧都累加 `seat.buy` 会让卖出桶装进买列金额（常为 0、也可错误非零）。
+                amount = seat.buy if side == "buy" else seat.sell
+                bucket[side] += amount if amount is not None else Decimal(0)
                 bucket[f"{side}_times"] += 1
     rows: list[LhbOrgRow] = []
     for (code, seat_name), bucket in buckets.items():
