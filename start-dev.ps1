@@ -55,13 +55,41 @@ function Split-UrlEndpoint {
 
 Write-Host "== A股竞技场 开发环境 ==" -ForegroundColor Cyan
 
-# 1. 中间件检查（PG16 / Redis7 地址从 backend\.env 读；PG 是硬依赖，Redis 当前代码不连只警告）
+# 1. 拉取最新代码（develop）
+# 主 checkout 不 pull 会导致重启跑旧代码（前端/后端改动都不生效），所以每次启动前先同步。
+# --ff-only 保证不产生合并提交；有未提交改动/冲突时 pull 失败，只警告不退出（owner 自行处理）。
+Write-Host "[1/6] 拉取最新代码 (git pull)..." -ForegroundColor Cyan
+$git = (Get-Command git -ErrorAction SilentlyContinue)
+if ($git) {
+    Push-Location $root
+    try {
+        $before = & git rev-parse --short HEAD 2>$null
+        & git fetch origin develop 2>&1 | Out-Null
+        & git pull --ff-only origin develop 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $after = & git rev-parse --short HEAD 2>$null
+            if ($before -ne $after) {
+                Write-Host "      已更新到 $after" -ForegroundColor Green
+            } else {
+                Write-Host "      已是最新 ($after)" -ForegroundColor Green
+            }
+        } else {
+            Write-Warning "git pull 失败（可能有未提交改动或冲突），继续用当前代码启动；先 git status 看情况"
+        }
+    } finally {
+        Pop-Location
+    }
+} else {
+    Write-Warning "找不到 git，跳过拉取（用当前代码启动）"
+}
+
+# 2. 中间件检查（PG16 / Redis7 地址从 backend\.env 读；PG 是硬依赖，Redis 当前代码不连只警告）
 $pg = Split-UrlEndpoint (Get-DotEnvValue "DATABASE_URL") 5432
 $redis = Split-UrlEndpoint (Get-DotEnvValue "REDIS_URL") 6379
 if ($SkipMiddlewareCheck) {
-    Write-Host "[1/5] 跳过中间件检查（-SkipMiddlewareCheck）" -ForegroundColor Cyan
+    Write-Host "[2/6] 跳过中间件检查（-SkipMiddlewareCheck）" -ForegroundColor Cyan
 } else {
-    Write-Host "[1/5] 检查中间件 (backend\.env: PG $($pg.Host):$($pg.Port) / Redis $($redis.Host):$($redis.Port))..." -ForegroundColor Cyan
+    Write-Host "[2/6] 检查中间件 (backend\.env: PG $($pg.Host):$($pg.Port) / Redis $($redis.Host):$($redis.Port))..." -ForegroundColor Cyan
     if (-not (Test-Port -hostName $pg.Host -port $pg.Port)) {
         Write-Warning "PostgreSQL $($pg.Host):$($pg.Port) 不可达 —— 先起 PG（WSL / 原生 / docker），或核对 backend\.env 的 DATABASE_URL；见 docs/deploy-local.md"
         exit 1
@@ -77,7 +105,7 @@ if ($SkipMiddlewareCheck) {
 # 幂等：库已是最新时 alembic 直接通过、不产生变更，所以每次启动跑一遍没副作用。
 # 迁移失败必须停止启动——带病起来的服务只会在请求时才炸，比直接失败更难查。
 # 放在清理旧进程之前：迁移失败时不会先杀掉还在正常服务的旧后端，脚本直接退出即可。
-Write-Host "[2/5] 执行数据库迁移 (alembic upgrade head)..." -ForegroundColor Cyan
+Write-Host "[3/6] 执行数据库迁移 (alembic upgrade head)..." -ForegroundColor Cyan
 $py = Join-Path $root "backend\.venv\Scripts\python.exe"
 if (-not (Test-Path $py)) {
     Write-Warning "找不到 $py —— 先在 backend 下建 venv：python -m venv .venv; .\.venv\Scripts\activate; pip install -e '.[dev]'（本脚本只用 venv 里的 python，不会退回系统 python）"
@@ -101,7 +129,7 @@ Write-Host "      迁移 OK（已是最新或已升级到 head）" -ForegroundCo
 # 与 `npm run dev` 的 predev 共用同一份检查（frontend\scripts\ensure-deps.mjs）：
 # 依赖没装或 node_modules 残缺（有包目录、缺 .bin 链接）时，npm run dev 报的是
 # 「'vite' 不是内部或外部命令」。这里先补依赖再启动，失败就不往下走。
-Write-Host "[3/5] 检查前端依赖..." -ForegroundColor Cyan
+Write-Host "[4/6] 检查前端依赖..." -ForegroundColor Cyan
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
     Write-Warning "找不到 node —— 请先安装 Node.js LTS（https://nodejs.org/），再重试"
     exit 1
@@ -172,7 +200,7 @@ Stop-PortOwner -port 8700 -name backend
 # 所以起之前同样要按 pid 文件 + 端口清干净。
 Stop-PortOwner -port 5173 -name frontend
 
-Write-Host "[4/5] 启动后端 http://localhost:8700 ..." -ForegroundColor Cyan
+Write-Host "[5/6] 启动后端 http://localhost:8700 ..." -ForegroundColor Cyan
 $backendWin = Start-Process powershell -ArgumentList @(
     "-NoExit", "-Command",
     "cd '$root\backend'; .\.venv\Scripts\python.exe run.py"
@@ -180,7 +208,7 @@ $backendWin = Start-Process powershell -ArgumentList @(
 $backendWin.Id | Set-Content -Path (Join-Path $root ".dev-backend.pid") -Encoding ascii
 
 # 5. 前端
-Write-Host "[5/5] 启动前端 http://localhost:5173 ..." -ForegroundColor Cyan
+Write-Host "[6/6] 启动前端 http://localhost:5173 ..." -ForegroundColor Cyan
 $frontendWin = Start-Process powershell -ArgumentList @(
     "-NoExit", "-Command",
     "cd '$root\frontend'; npm run dev"
