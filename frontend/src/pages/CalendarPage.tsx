@@ -179,7 +179,7 @@ export function CalendarPage({ agentId }: CalendarPageProps) {
         </div>
       </div>
 
-      <div className="grid gap-3 xl:grid-cols-[minmax(0,400px)_minmax(0,1fr)] xl:items-start">
+      <div className="grid gap-3 lg:grid-cols-[minmax(0,560px)_minmax(0,1fr)] lg:items-start 2xl:grid-cols-[minmax(0,640px)_minmax(0,1fr)]">
         <Card>
           <CardContent>
             {calendar.isLoading ? (

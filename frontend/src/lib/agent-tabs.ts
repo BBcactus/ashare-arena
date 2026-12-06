@@ -34,6 +34,24 @@ export const DYNAMIC_FILTERS = [
 
 export type DynamicFilter = (typeof DYNAMIC_FILTERS)[number]["value"];
 
+/** 「记忆」tab 内层视图：记忆文件（原文）/ 图谱（互引网络 + 标签墙 + 列表）。 */
+export const MEMORY_VIEWS = ["files", "graph"] as const;
+export type MemoryView = (typeof MEMORY_VIEWS)[number];
+
+export function resolveMemoryView(raw: string | null | undefined): MemoryView {
+  return raw === "graph" ? "graph" : "files";
+}
+
+/** 图谱的状态筛选进 URL，点开主题再返回时能还原。 */
+export const MEMORY_STATUS_VALUES = ["active", "archived", "outdated"] as const;
+export type MemoryStatusFilter = (typeof MEMORY_STATUS_VALUES)[number];
+
+export function resolveMemoryStatus(
+  raw: string | null | undefined
+): MemoryStatusFilter | null {
+  return MEMORY_STATUS_VALUES.find((value) => value === raw) ?? null;
+}
+
 export const DYNAMIC_VIEWS = ["list", "calendar"] as const;
 export type DynamicView = (typeof DYNAMIC_VIEWS)[number];
 

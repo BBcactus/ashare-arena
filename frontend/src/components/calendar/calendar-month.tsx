@@ -76,7 +76,7 @@ export function CalendarMonth({
               variant={selected === cell.date ? "secondary" : "ghost"}
               onClick={() => onSelect(cell.date)}
               className={cn(
-                "h-auto min-h-14 flex-col items-stretch justify-start gap-1 rounded-md border p-1.5 text-left font-normal sm:min-h-16",
+                "h-auto min-h-16 flex-col items-stretch justify-start gap-1 rounded-md border p-1.5 text-left font-normal sm:min-h-20",
                 (closed || weekend) && "bg-muted/40 text-muted-foreground",
                 !cell.inMonth && "opacity-40",
                 selected === cell.date && "border-primary",
@@ -106,7 +106,7 @@ export function CalendarMonth({
               (day.pnl || (day.is_trading_day && cell.date <= today)) ? (
                 <span
                   className={cn(
-                    "block min-w-0 max-w-full truncate text-[10px] font-medium tabular-nums",
+                    "block min-w-0 text-[10px] font-medium leading-tight tabular-nums sm:text-[11px]",
                     changeClass(pnl),
                   )}
                   title={

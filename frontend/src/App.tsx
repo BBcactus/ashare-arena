@@ -47,6 +47,7 @@ import { PlaybooksPage } from "@/pages/PlaybooksPage";
 import { AgentsPage } from "@/pages/AgentsPage";
 import { SubscriptionsPage } from "@/pages/SubscriptionsPage";
 import { AgentDetailPage } from "@/pages/AgentDetailPage";
+import { AgentMemoryTopicPage } from "@/pages/AgentMemoryTopicPage";
 import { AccountsPage } from "@/pages/AccountsPage";
 import { CapitalPage } from "@/pages/CapitalPage";
 import { AccountDetailPage } from "@/pages/AccountDetailPage";
@@ -65,6 +66,10 @@ export default function App() {
           <Route path="users" element={<AdminUsersPage />} />
           <Route path="agents" element={<AdminAgentsPage />} />
           <Route path="agents/:agentId" element={<AdminAgentDetailPage />} />
+          <Route
+            path="agents/:agentId/memory/topic/:slug"
+            element={<AgentMemoryTopicPage />}
+          />
           <Route
             path="agents/:agentId/context/:sessionKey"
             element={<AdminContextSessionPage />}
@@ -115,6 +120,10 @@ export default function App() {
           <Route path="/me/subscriptions" element={<SubscriptionsPage />} />
           <Route path="/me/config-requests" element={<ConfigRequestsPage />} />
           <Route path="/me/agents/:agentId" element={<AgentDetailPage />} />
+          <Route
+            path="/me/agents/:agentId/memory/topic/:slug"
+            element={<AgentMemoryTopicPage />}
+          />
           <Route path="/me/accounts" element={<AccountsPage />} />
           <Route path="/capital" element={<CapitalPage />} />
           <Route path="/me/accounts/:accountId" element={<AccountDetailPage />} />

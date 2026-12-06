@@ -13,7 +13,7 @@ import { AgentDynamic } from "@/components/agents/agent-dynamic";
 import { AgentChannelsTab } from "@/components/agents/agent-channels-tab";
 import { AgentOverview } from "@/components/agents/agent-overview";
 import { AgentSettingsSheet } from "@/components/agents/agent-settings-sheet";
-import { AgentMemory } from "@/components/agents/agent-feed";
+import { AgentMemoryTab } from "@/components/agents/agent-memory-tab";
 import { AgentTasks } from "@/components/agents/agent-tasks";
 import { AgentOutputs } from "@/components/agents/outputs-tab";
 import {
@@ -104,6 +104,7 @@ export function AgentDetailPage() {
     const next = new URLSearchParams(searchParams);
     next.delete("view");
     next.delete("filter");
+    next.delete("status");
     if (value === "overview") next.delete("tab");
     else next.set("tab", value);
     setSearchParams(next, { replace: true });
@@ -297,7 +298,7 @@ export function AgentDetailPage() {
         </TabsContent>
 
         <TabsContent value="memory">
-          <AgentMemory agentId={id} />
+          <AgentMemoryTab agentId={id} />
         </TabsContent>
 
         <TabsContent value="tasks">
