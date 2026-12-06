@@ -6,7 +6,7 @@ import type { AgentId } from "@/lib/identity-ids";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { apiGet, apiPatch, apiPost, apiPut } from "@/lib/api";
-import type { ActivityFact } from "@/lib/agent-types";
+import type { ActivityCategory, ActivityFact } from "@/lib/agent-types";
 import { useAuthStore } from "@/lib/auth-storage";
 import type { PaginationMeta } from "@/lib/types";
 import {
@@ -148,15 +148,17 @@ export function useMyActivity(
   page = 1,
   pageSize = 50,
   enabled = true,
+  category: ActivityCategory | null = null,
 ) {
   const token = useSession();
   return useQuery({
-    queryKey: ["user", "activity", agentId, page, pageSize],
+    queryKey: ["user", "activity", agentId, page, pageSize, category],
     queryFn: () =>
       apiGet<MyActivityFact>("/my/activity", {
         page,
         page_size: pageSize,
         agent_id: agentId,
+        category,
       }),
     enabled: Boolean(token) && enabled,
     retry: false,

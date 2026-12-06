@@ -5,6 +5,7 @@ import {
   CalendarDays,
   ChevronRight,
   Coins,
+  ShieldAlert,
   Users,
   Wallet,
 } from "lucide-react";
@@ -24,6 +25,8 @@ import { monthOf, monthRange } from "@/lib/calendar-month";
 import { useCalendar } from "@/lib/calendar-queries";
 import { useCapitalPool } from "@/lib/capital-queries";
 import type { CapitalPool } from "@/lib/capital-types";
+import { filterRejections } from "@/lib/rejection-feed";
+import { useMyActivity } from "@/lib/user-queries";
 import { listPlaybooks, listRoles } from "@/lib/strategy-api";
 import { isOwnStrategy } from "@/lib/strategy-ownership";
 import {
@@ -167,6 +170,16 @@ export function MePage() {
     (day) => day.is_trading_day,
   ).length;
   const calendarPending = calendar.isLoading ? "—" : null;
+  // 卡片上的拒单统计跟拒单页同口径：最近一段交易唤醒里筛 trading.order_rejected。
+  const rejectionActivity = useMyActivity(null, 1, 50, true, "trade");
+  const rejections = filterRejections(rejectionActivity.data?.items ?? []);
+  const platformRejections = rejections.filter(
+    (row) => row.scope === "platform",
+  ).length;
+  const rejectionAgents = new Set(
+    rejections.map((row) => row.agentId).filter((id) => id !== null),
+  ).size;
+  const rejectionPending = rejectionActivity.isLoading ? "—" : null;
   const data = overview.data;
 
   if (overview.isLoading) {
@@ -275,6 +288,16 @@ export function MePage() {
           ]}
         />
         <CapitalPoolCard pool={capital.data} />
+        <EntryCard
+          to="/me/rejections"
+          icon={<ShieldAlert className="size-4" />}
+          title="风控拒单"
+          stats={[
+            { label: "最近拒单", value: rejectionPending ?? String(rejections.length) },
+            { label: "平台未授权", value: rejectionPending ?? String(platformRejections) },
+            { label: "涉及 agent", value: rejectionPending ?? String(rejectionAgents) },
+          ]}
+        />
         <EntryCard
           to="/calendar"
           icon={<CalendarDays className="size-4" />}

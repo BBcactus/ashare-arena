@@ -2,7 +2,7 @@
 title: 路线图与缺口
 aliases: [Roadmap, 路线图]
 status: living
-updated: 2026-12-06
+updated: 2026-12-07
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -89,6 +89,7 @@ code_anchor: []
 | 16 | **`auction_daily.auction_volume` 两天历史行仍是「手」** | ✅ 已处理（2026-11-24，item 181 收尾）：owner 批准后，`scripts/fix_volume_unit.py` 补 `auction_daily` 分支（`--what kline\|auction\|all`），`--what all --apply` 把 `auction_daily` 2026-11-20（5523 行）+ 2026-11-24（5560 行）共 11083 行、`kline_daily` 7 个交易日 5701 行全部 ×100 归成股；复跑 dry-run `nothing to fix`。读侧兜底（`normalize_volume` / `volume_unit_fixed_bars`）已删。1994 年 3 行 ratio 0.001 不自动改，留人工 | 完成 |
 | 17 | **盘口缺失/过期时订单静默挂着** | 缺口（item 207 排查副产物）：撮合每轮对拿不到或超过 10s 的盘口只在本轮 summary 里记 `book.missing` / `book.stale` 就跳过，订单本身仍是 `submitted`，agent 侧只看到「未成交」，看不出是「价格没到拦截线」还是「撮合根本没数据可用」。订单不废是对的（下一轮再看，见 `docs/trading-engine.md`），缺的是可见性 | 未排期：候选①在委托列表/详情返回「本轮跳过原因 + 最近一次撮合尝试时间」（要落列或从 `task_run.result` 反查）；②连续 N 轮因数据跳过时投一条通知/事件。收盘后另开一片 |
 | 18 | **没有会话号的 run 在后台上下文页不可见** | 缺口（item 243 后续，PR #73 的 review 指出）：`context_session_id IS NULL` 的行（老 listener、**CLI 新开会话的首轮快照**——快照在 spawn 前上报，那时还没有会话号、按设计不回填、会话无关运行）默认不进会话列表，`__ungrouped__` 详情也已 404。这些行不是历史垃圾，但后台没有入口：只能 `GET /api/v1/admin/runs/{run_id}/context` 按 run 查，Prompt 审计 tab 虽然列着 `run_id` 却没有「看上下文」的链接 | 未排期：候选①Prompt 审计 tab 每轮加「看上下文」入口（接口已有，只缺 UI，最省事）；②会话列表把 NULL 行按 run 逐条展示（聚合桶的替代，要定分页口径）；③CLI 传输在拿到会话号后异步回填（要动「审计先于执行」的时序，风险最大） |
+| 19 | **`oms_order_reject` 是一张死表（有表有端口，没有写入方也没有读取方）** | 缺口（2026-12-07 拒单集中视图切片发现）：`trading/infrastructure/models.py::OmsOrderReject`、`domain/ports.py` 的 `add_rejection`/`list_rejections`、`infrastructure/sql_repository.py` 的实现都在，但全仓 `add_rejection(` 除定义外**零调用**——下单被拒只投 `trading.order_rejected` 事件，不写这张表；`list_rejections` 也没有 REST/MCP 入口（只能按单账户在代码里调）。后果：想按账户/时间/拒因码稳定回查拒单没有持久化来源，用户端拒单视图只能读 `/my/activity`，而它依赖 `wake_queue`（agent 退订或 `severity_cap` 过滤掉 P1 就看不见）。**建议二选一**：① 在 `orders.py` 的 `DomainError` 分支同时 `add_rejection`（与事件同事务），再加用户端（按 owner 扇出）与 admin 的只读列表——能脱开唤醒队列；② 认定事件流是唯一事实来源，删表、删端口、删仓储方法，别留半套。选 ① 要补迁移回归与去重口径（同一 as_of 重试） | 未排期（二选一，需先定口径；当前视图已用事件流兜住用户端） |
 **其它已识别（未排期）**：后台 `/admin/{datasources,events,tasks,admins}` 仍占位（`config` 配置中心、`agents` 只读、`audit` 只读检索已做）；`analysis` 已落龙头候选池（切片 1，见 `changelog.md`），尚缺盘后定时打分与前端候选池页；`strategy` 已落 Role/Playbook 两张表 + 6 个 MCP 工具（切片 2，见 `changelog.md`），尚缺挂到 agent 的接线、风控按 `allowed_playbooks` 拒单、前端选择页与 Plan 状态机；**角色与打法都已改为用户私有 + private/public 可见性**（`role.user_id`/`role.visibility` 见迁移 `20261123_role_owner`，`playbook.user_id`/`playbook.visibility` 见 `20261124_playbook_owner`）：同一用户名下所有 agent 共用，他人 public 只读，`shared` 保留为与 `visibility` 同步的兼容列。
 
 ## 三·五、执行链待实现（设计已出，未排期）

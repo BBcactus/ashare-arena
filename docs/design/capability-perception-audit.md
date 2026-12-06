@@ -25,7 +25,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 |---|---|---|
 | 事件中心 L2（agent 侧感知点） | L1 投递矩阵（`GET /api/v1/admin/events/{event_id}/delivery`）、P1 未投递原因重算、P0.5「未叫醒并入动态流」（`agent-dynamic.tsx` SkipRow 读 `subscription_skip`）、`event_delivery` 五态账本均已落地 | **已关闭（2026-12-07）**：新增 agent 凭证只读工具 `wake_skip_list`（`GET /api/v1/agent/wake-skips`，按发布时刻倒序 + 订阅类型/时间窗过滤，空结果给 gap 边界） |
 | 群聊建群入口（前端） | `conversation-list.tsx` 底部「建群」→ `create-room-dialog.tsx` → `useCreateRoom` → `POST /rooms` | **已关闭**；残留的是 admin 侧没有群聊视图（见 R-3） |
-| 跨 agent 总览账户列表页（S7 遗留） | `read-scope.ts` / `trading-queries.ts` 的 `readScope` 已打通，但**全仓无页面传 `owner`**；`AccountsPage` 用的是 `/my/accounts`（用户全量账户 + 归属徽章），不是 agent 视角的跨 agent 总览 | **仍未关**：缺 UI 开关 / 扇出策略 / 归属列 |
+| 跨 agent 总览账户列表页（S7 遗留） | `read-scope.ts` / `trading-queries.ts` 的 `readScope` 已打通，但**全仓无页面传 `owner`**；`AccountsPage` 用的是 `/my/accounts`（用户全量账户 + 归属徽章），不是 agent 视角的跨 agent 总览 | **已关闭（2026-12-07）**：账户页加「跨 agent 总览」tab——以可选 viewer agent 发 `scope=owner`，按 `/my/accounts` 的 `bound_agent_id` 补归属列，顶部 agent 筛选条做扇出；比赛户是否出现取决于绑定上的 `owner_user_id`（见 §12 口径） |
 | `references/memory.md` 漏一节（skill 包） | `skill_package.py` 只摘 `docs/agent-memory.md` §3 生成 `memory.md`、§4+§6 生成 `memory-flow.md`；**§5「换机器/换客户端/换 agent 会丢什么」（含 listener 重装、换 agent、一用户多 agent、换 CLI 四小节）与 §7「冲突：保留两份」都没摘** | **确认漏的是 §5**，而 `SKILL.md` 对 memory-flow 的承诺正是「一轮里记忆怎么流动、**客户端丢了什么**」——承诺与内容对不上 |
 
 ---
@@ -91,7 +91,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 | 条件单 / 保护单（OCO `protect`） | `trigger_engine`、`/portfolio/trigger`、`/trigger/{id}/cancel`、`/risk/protection`、`GET /admin/accounts/{id}/triggers` | **✅ 已关闭（2026-12-07）**：账户详情「条件单」tab（状态 / 触发条件 / 数量 / 到期 / 撤单，`pending_fill/armed/paused` 可撤，OCO 组一起撤） | **✅ 已关闭（2026-12-07）**：账户明细抽屉「条件单」只读 tab | ✅ `order_place` 带 `protect` + `order_query(kind="triggers")` | **✅ 已关闭** |
 | 撤单 | `POST /order/{id}/cancel` | ✅ | — | ✅ `order_cancel` | 无 |
 | 熔断（角色 / 全局 / kill switch） | `/risk/*`、`/admin/risk/*` | ✅ 账户熔断条 + 人工解除 | ✅ 风控页 kill-switch / breaker | ✅ `risk_get` | 无 |
-| 风控拒单原因 | 四闸门 + `risk.mandate.*` 错误码 | ⚠️ 散落在动态流文案 | ✅ 风控页 checks | ✅ `risk_get` + 工具描述 | ⚠️ 用户端无集中视图 |
+| 风控拒单原因 | 四闸门 + `risk.mandate.*` 错误码 | **✅ 已关闭（2026-12-07）**：`/me/rejections` 集中视图（时间 / agent / 账户 / 委托 / 层级 / 拒因码 + 文案 / 来源，按 agent 与 platform·broker·market 过滤；数据取 `/my/activity` 的 `trading.order_rejected`） | ✅ 风控页 checks | ✅ `risk_get` + 工具描述 | ✅ |
 | 硬约束规则 `rules`（单票上限 / 涨停不追 / 板块禁买 / 止损禁加仓 / 日委托上限） | `/rules` + `rule_add/list/remove`（每 agent 上限 20 条）+ 只读 `/my/agents/{id}/rules`、`/admin/agents/{id}/rules` | **✅ 已关闭（2026-12-07）**：agent 概览「交易规则」只读卡 | **✅ 已关闭（2026-12-07）**：agent 详情「规则」tab | **✅ 已关闭（2026-12-07）**：SKILL 场景速查补 `rule_list/rule_add/rule_remove` 与「拒单码分三处」，`references/trading-discipline.md` 摘「五·补五」 | ✅ |
 | 账户级规则（mandate / 板块 / 打法白名单 / 禁买） | `PATCH /my/accounts/{id}/rules`、`PATCH /admin/accounts/{id}/rules` + owner MCP | ✅ 账户详情「执行边界」只读卡 + 设置抽屉可改 | **✅ 已关闭（2026-12-07）**：账户表「可买板块」列 + 「规则」对话框接该 PATCH | ✅ `account_rules_get/update`（/mcp/account） | ✅ |
 | 比赛账户闸门 / 账户分配 | contest gate + `/my/accounts/{id}/allocate` | ✅ | ✅ 建户 + 归档 | ✅ `account_query` 回显 `source` | 无 |
@@ -134,7 +134,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 | 提示词按会话列表 | `/admin/agents/{id}/prompt-sessions` | — | ✅ 上下文 tab「提示词注入」视图（2026-12-07） | — | ~~⚠️ 有后端无用例~~ **已关闭** |
 | 管理员 RBAC | `/admin/admins*` | — | ✅ | — | 无 |
 | 用户管理 | `/admin/users*` | — | ✅ | — | 无 |
-| 跨 agent 只读（`scope=owner`） | `/portfolio/*?scope=`、`/risk/breakers?scope=` | **❌ 无 UI 开关 / 扇出 / 归属列** | — | ✅ `account_query(scope="owner")` | **❌ 用户端（已知缺口 3）** |
+| 跨 agent 只读（`scope=owner`） | `/portfolio/*?scope=`、`/risk/breakers?scope=` | **✅ 已关闭（2026-12-07）**：账户页「跨 agent 总览」tab 以 viewer agent 发 `scope=owner`，归属列 + 按 agent 扇出（`/risk/breakers` 仍无 UI，未在本次范围内） | — | ✅ `account_query(scope="owner")` | ✅ |
 
 ---
 
@@ -154,14 +154,10 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 10. ~~admin 无排行榜 / 战绩视图~~ —— **已关闭（2026-12-07）**：`/admin/leaderboard` 只读页（本场排行榜 10s 轮询 + 跨场战绩分页），复用用户端两条公开路由，不新增 admin 聚合接口
 11. ~~指数 K 线 / 分时：agent 无工具（只能拿快照）~~ —— **已关闭（2026-12-07）**：`kline_get` / `minute_get` 收指数 key（`sh`/`hs300`/`000001.SH`），指数分时支持 `granularity=5`
 12. ~~相对强度：前端无页面、agent 无工具（后端 `/market/relative-strength*` 已落地）~~ —— **已关闭（2026-12-07）**：行情页「相对强度」榜单（窗口/基准/方向/分页）+ 个股详情相对强度卡；agent 侧 `relative_strength_get`（单票或榜单，一工具两粒度）
-13. 跨 agent 总览：`scope=owner` 串好了但无 UI
+13. ~~跨 agent 总览：`scope=owner` 串好了但无 UI~~ —— **已关闭（2026-12-07）**：账户页「跨 agent 总览」tab（viewer agent 切换 + 归属列 + 按 agent 扇出筛选）
 14. ~~板块概况 / 板块资金历史：agent 无工具~~ —— **已关闭（2026-12-07）**：新增 `sector_profile_get` / `sector_flow_history_get`
 
-**部分缺口（⚠️，6 处）**：admin 代建 agent / 代发配对码、admin 删除 agent、admin 账户→agent 反向清单、admin 代发渠道配对码、风控拒单原因无集中视图、admin 群聊不可见（R-3）。
-
-> **2026-12-07 修正**：原「admin 不能改账户交易规则」不是缺口——`admin-account-rules-dialog.tsx` + `PATCH /admin/accounts/{id}/rules` 早已落地（本片核对后未改代码）；原「`/admin/datasources/gaps` 未接」「`prompt-sessions` 未接」两条本片已接（数据健康页缺口卡、上下文 tab 提示词注入视图）。
-
-**已关闭（agent 侧，2026-12-07）**：龙虎榜营业部画像与历史日期 → `dragon_tiger_get(view=profiles|dates)`；交易日历 → `calendar_get`。
+**部分缺口（⚠️，4 处）**：admin 代建 agent / 代发配对码、admin 删除 agent、admin 代发渠道配对码、admin 不能改账户交易规则、agent 龙虎榜营业部画像与历史日期、agent 无交易日历工具、`/admin/datasources/gaps` 未接、`prompt-sessions` 未接、admin 群聊不可见（R-3）。
 
 **已关闭**：群聊建群入口（前端已有）。**内容 bug**：`references/memory.md` / `memory-flow.md` 漏 `docs/agent-memory.md` §5（换机器 / 换客户端 / 换 agent 会丢什么）与 §7（冲突口径）。
 
@@ -188,10 +184,11 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 12. ~~板块概况 / 资金历史工具（`sector_profile_get` / `sector_flow_history_get`）~~ —— **已完成（2026-12-07）**
 
 **P3 — 口径与完整性**
-13. 跨 agent 总览 UI（`readScope` 已在 lib，缺扇出与归属列）
+13. ~~跨 agent 总览 UI（`readScope` 已在 lib，缺扇出与归属列）~~ —— **已完成（2026-12-07）**：账户页「跨 agent 总览」tab（viewer agent 切换 + 归属列 + 按 agent 扇出筛选），归属来自 `/my/accounts` 的 `bound_agent_id`
 14. admin 群聊视图（先定边界：admin 该不该看用户群聊，见 R-3）
-15. ~~风控拒单原因集中视图、`prompt-sessions` 接入、`datasources/gaps` 接入、admin 账户规则编辑~~ —— **部分完成（2026-12-07）**：`prompt-sessions` 接进上下文 tab「提示词注入」、`datasources/gaps` 接进数据健康页缺口卡、admin 账户规则编辑核实为早已落地；风控拒单原因集中视图仍未做
-16. ~~admin 排行榜 / 战绩视图~~ —— **已完成（2026-12-07）**：`/admin/leaderboard` 只读页
+15. ~~风控拒单原因集中视图、`prompt-sessions` 接入、`datasources/gaps` 接入、admin 账户规则编辑~~ —— **已完成（2026-12-07）**：`/me/rejections`（`trading.order_rejected` 按 agent / platform·broker·market 过滤 + 我的页入口卡）；`prompt-sessions` 接进上下文 tab「提示词注入」、`datasources/gaps` 接进数据健康页缺口卡、admin 账户规则编辑核实为早已落地
+16. ~~admin 账户→agent 反向清单~~ —— **已完成（2026-12-07）**：账户明细「绑定 agent」tab（名字 / 状态 / 主体 / agent ID，客户端 join agent 与用户列表）
+17. ~~admin 排行榜 / 战绩视图~~ —— **已完成（2026-12-07）**：`/admin/leaderboard` 只读页
 
 ---
 
@@ -201,5 +198,5 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 - **R-2 渠道凭据 UI**：涉及 secret 落库与回显，`app_id` 已掩码、`secret_hint` 只给提示；做编辑要定「改一次就写库 + 掩码回显」，不能明文回填。设计依据在 `docs/design/channel-config-surface.md`。
 - **R-3 admin 群聊视图**：群聊含 owner 私域内容，默认不可见可能是有意的；本审计按「无」记录，不做结论。
 - **未验证（静态审计）**：所有 ✅/⚠️/❌ 来自代码路径核对，未逐个在浏览器点过；`AccountsPage` 之外的 `bound_agent_ids` 扇出行为、`/admin/accounts` 返回字段是否够做明细页，需在动手切时用真实数据再确认。
-- **口径风险**：本表「后端状态」只记「有路由 / 有工具」，不评估该能力是否只在部分环境生效（如 Redis 未接、`scope=owner` 对比赛户无效——比赛户 `owner_user_id` 为空）。
+- **口径风险**：本表「后端状态」只记「有路由 / 有工具」，不评估该能力是否只在部分环境生效（如 Redis 未接）。`scope=owner` 只认 `agent_account_binding.owner_user_id` 索引：比赛报名自动建户会写 owner（`competition/infrastructure/adapters.py` 的 `_ensure_binding`），因此比赛户**能**出现在用户的跨 agent 总览里；真正缺席的是没有 owner 的绑定（平台公共 agent、S8 之前的历史绑定）。
 - **时效**：审计基于 2026-12-07 的 `develop` 线；`docs/changelog.md` 仍在快速追加，动手前先 grep 一遍路由与工具名，别照本表盲补。
