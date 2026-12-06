@@ -2,7 +2,7 @@
 title: 测试规范
 aliases: [Testing, 测试]
 status: stable
-updated: 2026-12-03
+updated: 2026-12-07
 tags: [doc/reference, domain/shared, domain/testing]
 code_anchor: [backend/tests]
 ---
@@ -71,6 +71,24 @@ backend/tests/
 - fixture 约定：mock 数据源用 `respx`/`httpx` mock，DB 用测试库 + 事务回滚，交易日历用固定日期表。
 - 参数化测试：`@pytest.mark.parametrize` 覆盖边界。
 - CI 跑单测 + 集成，回测对拍单独一个 job（数据大）。
+
+### 事件循环：整个会话共用一个（`asyncio_default_*_loop_scope = session`）
+
+`app.shared.infra.db` 的 engine 是**进程内单例**，连接池里的 asyncpg 连接绑在创建它的
+事件循环上。pytest-asyncio 默认给每个用例/夹具开一个 function 级循环，跑完就关；只要某个
+用例在这个循环里摸过真库，连接回到池里就成了「死连接」，下一个在会话循环里跑的用例复用它
+直接抛 `Event loop is closed`（`RuntimeError: ... attached to a different loop` 同理）。
+
+- 配置在 `backend/pyproject.toml`：`asyncio_default_test_loop_scope = "session"` +
+  `asyncio_default_fixture_loop_scope = "session"`，让用例和夹具都跑在会话循环上。
+- 自建 engine 的夹具必须显式 `@pytest_asyncio.fixture(loop_scope="session")`
+  （`test_event_store_conformance.py` 的 `harness`、`test_sector_history.py` 的 `history_db`），
+  否则夹具在别的循环里建 engine，用例在会话循环里用它——一样是跨循环。
+- 症状长这样：`pytest -rs` 里出现几条 `SKIPPED ... Event loop is closed`，单独跑那几条
+  却是 passed。**不要**当作环境问题把探活 skip 保留下来——它是池里死连接，会随执行顺序漂移，
+  2026-12-07 全量 5684 passed / 8 skipped 里就有两条是这样被静默摘掉的。
+- 需要独立循环的用例（真的测并发/取消）自己标 `pytest.mark.asyncio(loop_scope="function")`，
+  且不要碰全局 engine。
 
 ### 真库数据依赖：`@pytest.mark.env_data`
 

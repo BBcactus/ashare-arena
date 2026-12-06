@@ -54,7 +54,11 @@ target-version = "py312"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-asyncio_default_fixture_loop_scope = "function"
+# 测试和夹具都用会话循环：`app.shared.infra.db` 的 engine 是进程内单例，连接池
+# 绑定创建它的循环。function 级循环跑完就关，池里会留下「死连接」，后面任何真库
+# 用例复用时抛 `Event loop is closed`（表现为莫名其妙的 skip / 偶发红）。
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
 testpaths = ["tests"]
 markers = [
     # 依赖真库行情数据（某几个交易日的涨停池/龙虎榜/日线）的契约用例。

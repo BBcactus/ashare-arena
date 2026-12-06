@@ -11,6 +11,36 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：测试统一会话事件循环，修掉「真库用例被 Event loop is closed 静默 skip」（2026-12-07）
+
+- **为什么**：全量 `pytest` 里 `test_equity_daily.py::test_save_equity_daily_upserts_on_conflict`
+  与 `test_identity_agent_events.py::test_profile_update_dispatches_wake` 稳定被 skip，单独跑却
+  passed；`-rs` 显示的 reason 是 `Event loop is closed`。根因不是环境：`app.shared.infra.db`
+  的 engine 是进程级单例，连接池绑在创建它的事件循环上；`asyncio_mode=auto` +
+  `asyncio_default_fixture_loop_scope="function"` 让每个用例/夹具各开一个 function 级循环，
+  这些循环里创建的 asyncpg 连接回到池里就成了死连接，后面 session 循环的用例复用时直接抛错
+  （探活 `select 1` 被 catch 成 skip）。用临时诊断插件（读 SQLAlchemy 池内连接的
+  `driver_connection._loop`）实测：`test_data_quality_fixes.py` 等一批用例各自在独立 function
+  循环里摸真库，equity 用例开始前池里连接的 loop 已 `is_closed()=True`。执行顺序一变，
+  被摘掉的用例就跟着变，等于真库门禁在静默漏跑。
+- **改了什么**（只动测试配置与两个自建 engine 的夹具，业务代码零改动）：
+  - `backend/pyproject.toml`：`asyncio_default_test_loop_scope = "session"`，并把
+    `asyncio_default_fixture_loop_scope` 从 `function` 改为 `session`（与 `tests/conftest.py`
+    早已写明的「整个测试会话共用一个事件循环」一致）。
+  - `backend/tests/test_event_store_conformance.py`：`harness` 夹具补 `loop_scope="session"`。
+  - `backend/tests/test_sector_history.py`：`history_db` 夹具从 `@pytest.fixture` 改为
+    `@pytest_asyncio.fixture(loop_scope="session")`（它自建 engine，必须和用例同循环）。
+  - `docs/testing.md` §六新增「事件循环：整个会话共用一个」，写明症状（`-rs` 里的
+    `Event loop is closed` skip）、配置位置和自建 engine 夹具的写法。
+- **验证**（`backend/`，2026-12-07，WSL PG 5432 真库有行情数据）：
+  - 修复前全量：**5684 passed / 8 skipped / 0 failed，145.77s**（两次复跑一致，skip 里含上述两条）。
+  - 修复后全量：**5686 passed / 6 skipped / 0 failed，144.13s**（`pytest -q -rs`）；剩 6 条是
+    固有 skip：lhb 写入需一次性库 1 条、Windows 无 POSIX ACL 1 条、server_prompt_snapshot
+    需一次性迁移库 4 条。
+  - 污染复现组合（`test_data_health_db` + `test_data_quality_fixes` +
+    `test_datasource_registry` + `test_equity_daily`）：修复前 1 skipped，修复后 91 passed。
+  - `python -m scripts.check_changelog_monotonic`、`python scripts/check_docs.py` 见提交前门禁输出。
+
 ### ✅ 已落地：群聊 room 实时显示被 @ agent 的思考 / 工具流（2026-12-06）
 
 - **为什么**：群聊里 `@` 一个 agent 后，它思考、调工具的过程只出现在单聊窗口，
