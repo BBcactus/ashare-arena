@@ -92,8 +92,8 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 | 撤单 | `POST /order/{id}/cancel` | ✅ | — | ✅ `order_cancel` | 无 |
 | 熔断（角色 / 全局 / kill switch） | `/risk/*`、`/admin/risk/*` | ✅ 账户熔断条 + 人工解除 | ✅ 风控页 kill-switch / breaker | ✅ `risk_get` | 无 |
 | 风控拒单原因 | 四闸门 + `risk.mandate.*` 错误码 | ⚠️ 散落在动态流文案 | ✅ 风控页 checks | ✅ `risk_get` + 工具描述 | ⚠️ 用户端无集中视图 |
-| 硬约束规则 `rules`（单票上限 / 涨停不追 / 板块禁买 / 止损禁加仓 / 日委托上限） | `/rules` + `rule_add/list/remove`（每 agent 上限 20 条） | **❌ 无** | **❌ 无** | ⚠️ 工具有、`references` 有，**SKILL 正文与场景速查未提** | **❌ 用户端 / admin / prompt 三处** |
-| 账户级规则（mandate / 板块 / 打法白名单 / 禁买） | `PATCH /my/accounts/{id}/rules`、`PATCH /admin/accounts/{id}/rules` + owner MCP | ✅ 账户详情可改 | ⚠️ 前端未调用该 PATCH | ✅ `account_rules_get/update`（/mcp/account） | ⚠️ admin 不能改账户规则 |
+| 硬约束规则 `rules`（单票上限 / 涨停不追 / 板块禁买 / 止损禁加仓 / 日委托上限） | `/rules` + `rule_add/list/remove`（每 agent 上限 20 条）+ 只读 `/my/agents/{id}/rules`、`/admin/agents/{id}/rules` | **✅ 已关闭（2026-12-07）**：agent 概览「交易规则」只读卡 | **✅ 已关闭（2026-12-07）**：agent 详情「规则」tab | **✅ 已关闭（2026-12-07）**：SKILL 场景速查补 `rule_list/rule_add/rule_remove` 与「拒单码分三处」，`references/trading-discipline.md` 摘「五·补五」 | ✅ |
+| 账户级规则（mandate / 板块 / 打法白名单 / 禁买） | `PATCH /my/accounts/{id}/rules`、`PATCH /admin/accounts/{id}/rules` + owner MCP | ✅ 账户详情「执行边界」只读卡 + 设置抽屉可改 | **✅ 已关闭（2026-12-07）**：账户表「可买板块」列 + 「规则」对话框接该 PATCH | ✅ `account_rules_get/update`（/mcp/account） | ✅ |
 | 比赛账户闸门 / 账户分配 | contest gate + `/my/accounts/{id}/allocate` | ✅ | ✅ 建户 + 归档 | ✅ `account_query` 回显 `source` | 无 |
 | T+1 清算 / roll | `POST /trading/roll-t1` | — | ❌ | — | — 运维面 |
 
@@ -147,7 +147,7 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 3. admin 无 agent 产出（日记 / 复盘 / 研报）查看
 4. admin 无任一账户的持仓 / 委托 / 成交 / 资金明细
 5. 条件单 / 保护单：用户端与 admin 均无列表与撤单（agent 侧齐）
-6. 硬约束规则 `rules`：用户端 ❌、admin ❌、SKILL 正文 ⚠️（只有 references）
+6. ~~硬约束规则 `rules`：用户端 ❌、admin ❌、SKILL 正文 ⚠️（只有 references）~~ —— **已关闭（2026-12-07）**：user/admin 两个只读路由 + 用户端「交易规则」「执行边界」卡 + admin「可买板块」列与规则对话框；SKILL 正文补场景速查两行、mandate 段落写板块/打法/禁买与 ST 口径
 7. ~~渠道应用凭据：admin 只有状态卡，`PUT/import-env/test` 无入口~~ —— **已关闭（2026-12-07）**：`/admin/channels` 卡片补编辑 / 导入 / 测试 / 启停
 8. ~~渠道绑定 agent 侧感知点：prompt / SKILL 不提「你有 IM 身份、回复会同步」~~ —— **已关闭（2026-12-07）**：prompt 渠道行 + open_id 口径，SKILL 权限条目补一句
 9. admin 本金池：看不到每人余额、不能 `grant`

@@ -25,7 +25,8 @@ code_anchor: []
   - 用户端：agent 概览新增「交易规则」只读卡（类型中文名 + 参数读数 + agent 的备注 + 停用标记）；
     账户详情新增「执行边界」只读卡（单票/总仓/日亏/笔数/可买板块/允许打法/禁买，右上角「调整」
     跳设置抽屉里的原有编辑卡）——此前这些值只在设置抽屉里，页面上看不到。
-  - admin：账户表新增「可买板块」列 + 行内「规则」按钮打开 `AdminAccountRulesDialog`，接已有
+  - admin：agent 详情新增「规则」tab（只读，`AdminAgentRulesTab`：类型/读数/备注/生效状态）；
+    账户表新增「可买板块」列 + 行内「规则」按钮打开 `AdminAccountRulesDialog`，接已有
     `PATCH /admin/accounts/{id}/rules`（四个百分比按百分数收、提交前除以 100；`[]` 是显式清空）。
     板块回填事故后「一键放开存量账户板块」终于有了界面入口，不用改库。
   - SKILL 正文（`backend/app/identity/api/SKILL.md`，正文仍守 60 行预算）：场景速查补「给自己立规矩」
