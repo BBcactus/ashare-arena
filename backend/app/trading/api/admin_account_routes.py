@@ -22,6 +22,7 @@ from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.trading.api.binding_routes import _account_payload, _container, role_template_of
+from app.trading.application import portfolio as portfolio_uc
 from app.trading.application.binding import (
     ArchiveAccount,
     BindAccount,
@@ -354,6 +355,136 @@ async def admin_unbind_account(
         )
         await repo.commit()
     return api_ok({"account_id": account_id, "agent_id": agent_id, "unbound": True})
+
+
+# ------------------------------------------------------------------ 账户交易明细
+
+
+async def _admin_target_account(repo, account_id: UUID):
+    """后台按账户 id 直接取户：admin 不受绑定关系约束，只看账户是否存在。"""
+    account = await repo.get_account(account_id)
+    if account is None:
+        raise NotFound("账户不存在", code="account.not_found")
+    return account
+
+
+@router.get("/accounts/{account_id}/positions")
+async def admin_account_positions(request: Request, account_id: UUID, admin: _AdminDep):
+    """任一账户的持仓（实时行情重估 + 触发单保护数量），只读。"""
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        account = await _admin_target_account(repo, account_id)
+        result = await portfolio_uc.list_positions(
+            repo, container.market, container.settings, account=account
+        )
+    return api_ok(result.to_dict())
+
+
+@router.get("/accounts/{account_id}/orders")
+async def admin_account_orders(
+    request: Request,
+    account_id: UUID,
+    admin: _AdminDep,
+    status: Annotated[
+        list[str] | None, Query(description="submitted/partial/filled/cancelled/expired")
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+):
+    """任一账户的委托，只读。"""
+    from app.trading.domain.models import OrderStatus
+
+    unknown = [s for s in status or [] if s not in {item.value for item in OrderStatus}]
+    if unknown:
+        raise InvalidArgument(
+            f"未知委托状态：{', '.join(unknown)}",
+            code="order.status_invalid",
+            detail={"allowed": [item.value for item in OrderStatus]},
+        )
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        account = await _admin_target_account(repo, account_id)
+        result = await portfolio_uc.list_orders(
+            repo,
+            container.settings,
+            account=account,
+            statuses=status,
+            limit=limit,
+        )
+    return api_ok(result.to_dict())
+
+
+@router.get("/accounts/{account_id}/triggers")
+async def admin_account_triggers(
+    request: Request,
+    account_id: UUID,
+    admin: _AdminDep,
+    status: Annotated[
+        list[str] | None,
+        Query(
+            description="pending_fill/armed/paused/firing/child_live/filled/cancelled/expired/rejected"
+        ),
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+):
+    """任一账户的条件单/保护单，只读（撤销走 agent 通道，后台不做代撤）。"""
+    from app.trading.domain.trigger import TriggerStatus
+
+    unknown = [s for s in status or [] if s not in {item.value for item in TriggerStatus}]
+    if unknown:
+        raise InvalidArgument(
+            f"未知触发单状态：{', '.join(unknown)}",
+            code="trigger.status_invalid",
+            detail={"allowed": [item.value for item in TriggerStatus]},
+        )
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        account = await _admin_target_account(repo, account_id)
+        result = await portfolio_uc.list_triggers(
+            repo,
+            container.settings,
+            account=account,
+            statuses=status,
+            limit=limit,
+        )
+    return api_ok(result.to_dict())
+
+
+@router.get("/accounts/{account_id}/trades")
+async def admin_account_trades(
+    request: Request,
+    account_id: UUID,
+    admin: _AdminDep,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+):
+    """任一账户的成交，只读。"""
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        account = await _admin_target_account(repo, account_id)
+        result = await portfolio_uc.list_trades(
+            repo, container.settings, account=account, limit=limit
+        )
+    return api_ok(result.to_dict())
+
+
+@router.get("/accounts/{account_id}/ledger")
+async def admin_account_ledger(
+    request: Request,
+    account_id: UUID,
+    admin: _AdminDep,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+):
+    """任一账户的资金流水，只读（与 `/portfolio/ledger` 同口径）。"""
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        account = await _admin_target_account(repo, account_id)
+        entries = await repo.list_ledger(account.id, limit=limit)
+    return api_ok(
+        {
+            "entries": [e.to_payload() for e in entries],
+            "account_id": account.id,
+            "account_name": account.name,
+        }
+    )
 
 
 # ------------------------------------------------------------------ 用户本金池

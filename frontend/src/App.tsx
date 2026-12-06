@@ -4,6 +4,7 @@ import { RequireAdmin } from "@/components/admin/require-admin";
 import { RequireUser } from "@/components/auth/require-user";
 import { AppLayout } from "@/components/layout/app-layout";
 import { AdminAccountsPage } from "@/pages/admin/AdminAccountsPage";
+import { AdminCapitalPage } from "@/pages/admin/AdminCapitalPage";
 import { AdminAgentDetailPage, AdminAgentsPage } from "@/pages/admin/AdminAgentsPage";
 import { AdminContextSessionPage } from "@/pages/admin/AdminContextSessionPage";
 import { AdminAuditPage } from "@/pages/admin/AdminAuditPage";
@@ -21,6 +22,7 @@ import { AdminChannelsPage } from "@/pages/admin/AdminChannelsPage";
 import { AdminNotificationsPage } from "@/pages/admin/AdminNotificationsPage";
 import { AdminRiskPage } from "@/pages/admin/AdminRiskPage";
 import { AdminStrategyPage } from "@/pages/admin/AdminStrategyPage";
+import { AdminAgentTasksPage } from "@/pages/admin/AdminAgentTasksPage";
 import { AdminTasksPage } from "@/pages/admin/AdminTasksPage";
 import { AuctionPage } from "@/pages/AuctionPage"
 import { ContestDetailPage } from "@/pages/ContestDetailPage";
@@ -38,6 +40,7 @@ import { NotificationsPage } from "@/pages/NotificationsPage";
 import { RecordsPage } from "@/pages/RecordsPage";
 import { CalendarPage } from "@/pages/CalendarPage";
 import { SectorsPage } from "@/pages/SectorsPage";
+import { RelativeStrengthPage } from "@/pages/RelativeStrengthPage";
 import { IndexDetailPage } from "@/pages/IndexDetailPage";
 import { StockDetailPage } from "@/pages/StockDetailPage";
 import { StocksPage } from "@/pages/StocksPage";
@@ -62,6 +65,7 @@ export default function App() {
         <Route element={<AdminLayout />}>
           <Route index element={<AdminDashboardPage />} />
           <Route path="accounts" element={<AdminAccountsPage />} />
+          <Route path="capital" element={<AdminCapitalPage />} />
           <Route path="contests" element={<AdminContestsPage />} />
           <Route path="users" element={<AdminUsersPage />} />
           <Route path="agents" element={<AdminAgentsPage />} />
@@ -83,6 +87,7 @@ export default function App() {
           <Route path="channels" element={<AdminChannelsPage />} />
           <Route path="notifications" element={<AdminNotificationsPage />} />
           <Route path="tasks" element={<AdminTasksPage />} />
+          <Route path="agent-tasks" element={<AdminAgentTasksPage />} />
           <Route path="audit" element={<AdminAuditPage />} />
           <Route path="admins" element={<AdminAdminsPage />} />
           <Route path="403" element={<AdminForbiddenPage />} />
@@ -102,6 +107,7 @@ export default function App() {
         <Route path="/market/candidates" element={<CandidatesPage />} />
         <Route path="/market/dragon-tiger" element={<DragonTigerPage />} />
         <Route path="/market/sectors" element={<SectorsPage />} />
+        <Route path="/market/relative-strength" element={<RelativeStrengthPage />} />
         <Route path="/market/auction" element={<AuctionPage />} />
         <Route path="/market/news" element={<NewsPage />} />
         <Route element={<RequireUser />}>

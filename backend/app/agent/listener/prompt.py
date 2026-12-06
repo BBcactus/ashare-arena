@@ -70,6 +70,27 @@ SOURCE_LABELS: dict[str, str] = {
     "contest": "赛事事件",
     "rule": "平台规则触发（采集/巡检）",
     "api": "人工经 API 发布",
+    "feishu": "飞书消息",
+    "wecom": "企业微信消息",
+}
+
+#: IM 渠道 → 人话（与 `notification/domain/channels.py` 的 ProviderSpec.label 同字面量）
+CHANNEL_LABELS: dict[str, str] = {
+    "feishu": "飞书",
+    "wecom": "企业微信",
+}
+
+#: `channel_binding.external_type` → 会话形态
+CHANNEL_TARGET_LABELS: dict[str, str] = {
+    "chat": "群",
+    "user": "私聊",
+}
+
+#: `channel_binding.reply_mode` → 人话（与 admin 渠道页同一套词）
+CHANNEL_REPLY_LABELS: dict[str, str] = {
+    "mirror": "镜像回复",
+    "mention_only": "仅被 @ 时回复",
+    "off": "不回复",
 }
 
 #: 平台段（system 首段，`docs/design/system-prompt-composition.md` §3.1）：只写「这个场子
@@ -336,7 +357,9 @@ def static_fingerprint(static_text: str) -> str:
 #: 「工具全可见，能不能开仓由角色闸门判」—— 文本变了，存量会话要重建一次。
 #: v8（工具全放开 · S2）：清掉「order_* 不在工具清单里」「工具清单里没有就直接用」这类
 #: 旧可见性文案，统一成「看得见、但执行被闸门拒」；工具段函数合并成 `_tool_list`。
-PROMPT_BUILD_VERSION = 8
+#: v9（渠道身份 · 审计缺口 #8）：能力段补「你的 IM 身份」（哪个应用 / 哪些会话 /
+#: open_id 归并口径），唤醒来源多认 `feishu:` —— 文本变了，存量会话要重建一次。
+PROMPT_BUILD_VERSION = 9
 
 
 def rebuild_fingerprint(
@@ -608,6 +631,11 @@ class WakeContext:
     contests: list[dict[str, Any]] = field(default_factory=list)
     #: `{on: [...], where: {...}, priority: 2}`（`wake_policy` 的只读快照）
     subscriptions: dict[str, Any] = field(default_factory=dict)
+    #: IM 渠道身份（审计缺口 #8）：`[{provider, app_id, bindings: [{external_type,
+    #: external_name, direction, reply_mode, enabled}]}]`；空 = 没接渠道（老服务端不传）
+    channels: list[dict[str, Any]] = field(default_factory=list)
+    #: owner 是否已在某个渠道里认过身份（`channel_identity.trusted`）
+    owner_channel_linked: bool = False
     #: 角色 / 打法名（`/agent/me` 的 role + playbook.name / additional_playbooks[].name）
     role: str = ""
     playbook_name: str = ""
@@ -644,6 +672,7 @@ def wake_context(
     is_trading_day: bool | None = None,
 ) -> WakeContext:
     owner = env.get("owner") or {}
+    channel_profile = env.get("channels") or {}
     return WakeContext(
         agent_id=str(item["agent_id"]),
         agent_name=str(me.get("name") or ""),
@@ -682,6 +711,12 @@ def wake_context(
         capital=env.get("capital") or {},
         contests=[c for c in (env.get("contests") or []) if isinstance(c, dict)],
         subscriptions=env.get("subscriptions") or {},
+        channels=[
+            item
+            for item in (channel_profile.get("providers") or [])
+            if isinstance(item, dict) and item.get("provider")
+        ],
+        owner_channel_linked=channel_profile.get("owner_linked") is True,
         role=str(me.get("role") or ""),
         playbook_name=str((me.get("playbook") or {}).get("name") or ""),
         additional_playbooks=[
@@ -872,6 +907,53 @@ def _role_section(ctx: WakeContext) -> str:
     return "\n".join([ROLE_SECTION_TITLE, "", *items])
 
 
+def _channel_lines(ctx: WakeContext) -> list[str]:
+    """能力段的渠道身份（审计缺口 #8）：哪个 IM 应用、哪些会话、open_id 归并口径。
+
+    只写 agent 自己认得出的事实：应用 app_id（公开标识，非密钥）、会话名与回复模式。
+    没接渠道时整段消失——不给「你没有渠道」这种占位噪声。
+    """
+    blocks = [item for item in ctx.channels if item.get("bindings") or item.get("app_id")]
+    if not blocks:
+        return []
+    parts: list[str] = []
+    for block in blocks:
+        provider = str(block.get("provider") or "")
+        label = CHANNEL_LABELS.get(provider, provider)
+        app_id = str(block.get("app_id") or "").strip()
+        head = f"{label}（应用 `{app_id}`）" if app_id else f"{label}（应用未登记 app_id）"
+        bindings = [item for item in (block.get("bindings") or []) if isinstance(item, dict)]
+        active = [item for item in bindings if item.get("enabled") is not False]
+        if not bindings:
+            parts.append(f"{head}已配置，还没有会话绑定：消息进不来，回复也无处可去。")
+        elif not active:
+            parts.append(f"{head}的绑定都已停用：现在收不到也发不出。")
+        else:
+            names = "、".join(_channel_binding_label(item) for item in active[:4])
+            if len(active) > 4:
+                names += f" 等 {len(active)} 个会话"
+            parts.append(f"{head}接了你，会话：{names}。")
+    lines = [f"- 渠道：{'；'.join(parts)}"]
+    lines.append(
+        "- 渠道身份口径：从 IM 叫醒时唤醒来源是 `<渠道>:<外部 id>`，按 owner 指令（full）处理，"
+        "你的回复会同步回那个会话。open_id / chat_id 是**应用维度**的外部 id（同一个人在不同"
+        "飞书应用里 open_id 不同）；认人由平台按「渠道 + open_id」映射到平台账号，别把它们"
+        "当平台 user_id，也别跨渠道假设是同一人。"
+    )
+    return lines
+
+
+def _channel_binding_label(binding: dict[str, Any]) -> str:
+    """一个绑定的展示名：优先人工起的名，回落到「私聊 / 群」+ 回复模式。"""
+    name = str(binding.get("external_name") or "").strip()
+    target = CHANNEL_TARGET_LABELS.get(str(binding.get("external_type") or ""), "会话")
+    reply = CHANNEL_REPLY_LABELS.get(str(binding.get("reply_mode") or ""), "")
+    direction = "只发送" if str(binding.get("direction") or "") == "outbound" else ""
+    label = name or target
+    pieces = [p for p in (direction, reply) if p]
+    return f"{label}（{'·'.join(pieces)}）" if pieces else label
+
+
 def _capabilities(ctx: WakeContext) -> str:
     """能力清单段（system）：能不能交易 / 本机 / 出网 + 技能包入口 + 主动用机制。
 
@@ -908,6 +990,7 @@ def _capabilities(ctx: WakeContext) -> str:
         "- 技能包 `ashare-arena` 已安装（`~/.claude/skills/ashare-arena/`）："
         "先读 SKILL.md 的场景速查，按需再读 `references/`，不要一次全读。"
     )
+    lines.extend(_channel_lines(ctx))
     return "\n".join(lines)
 
 

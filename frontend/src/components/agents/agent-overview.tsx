@@ -1,4 +1,5 @@
 import { accountDisplayName } from "@/lib/account-name";
+import { TradeRulesCard } from "@/components/agents/trade-rules-card";
 import type { AgentId } from "@/lib/identity-ids";
 import { EmptyState } from "@/components/market/data-state";
 /**
@@ -72,6 +73,7 @@ export function AgentOverview({
       />
       <RecentCard agentId={agent.agent_id} onOpenAll={onOpenDynamic} />
       <ConnectCard agent={agent} />
+      <TradeRulesCard agentId={agent.agent_id} />
     </div>
   );
 }

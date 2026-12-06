@@ -1,7 +1,9 @@
 import {
+  ArrowRight,
   Bell,
   Bot,
   CalendarClock,
+  Coins,
   Database,
   HeartPulse,
   LayoutDashboard,
@@ -58,6 +60,14 @@ export const ADMIN_NAV: AdminNavGroup[] = [
         icon: Wallet,
         slice: "D",
         description: "统一开通、改名、归档与删除资本账户；用户侧只读。",
+        plans: [],
+      },
+      {
+        to: "/admin/capital",
+        label: "本金池",
+        icon: Coins,
+        slice: "D",
+        description: "每人本金池的总本金、可用与已分配；按本金池发放资金。",
         plans: [],
       },
       {
@@ -165,6 +175,14 @@ export const ADMIN_NAV: AdminNavGroup[] = [
         slice: "E",
         description: "调度任务清单、锁与租约、重跑与历史。",
         plans: ["任务清单与状态", "立即执行 / 重跑", "任务历史"],
+      },
+      {
+        to: "/admin/agent-tasks",
+        label: "任务板",
+        icon: ArrowRight,
+        slice: "B",
+        description: "agent 之间的派活与回执：谁派给谁、状态与拒绝/完成理由。",
+        plans: [],
       },
       {
         to: "/admin/audit",

@@ -44,6 +44,85 @@ export interface RankingFact {
   items: RankingItem[];
 }
 
+/* -------------------- 相对强度 RS（单位：百分点差，0.05 = 跑赢 5pp） -------------------- */
+
+export type RelativeStrengthBenchmark =
+  | "hs300"
+  | "sh"
+  | "sz"
+  | "cyb"
+  | "kc50"
+  | "bj50"
+  | "sector";
+
+/** 单只个股相对强度：收益 + 基准 + RS + 分位/位次。 */
+export interface RelativeStrengthFact {
+  code: string;
+  name: string | null;
+  window: number;
+  trade_date: string;
+  anchor_date: string;
+  close: string;
+  anchor_close: string | null;
+  /** 个股窗口收益（比例，0.0768 = +7.68%）。 */
+  stock_return: string | null;
+  benchmark: RelativeStrengthBenchmark;
+  benchmark_label: string;
+  /** 基准窗口收益（比例）；指数缺数据或板块无有效成分时为 null。 */
+  benchmark_return: string | null;
+  benchmark_sample?: number | null;
+  benchmark_missing?: number | null;
+  sector_code: string | null;
+  sector_name: string | null;
+  /** 超额收益（比例，0.0980 = 跑赢 9.80 个百分点）。 */
+  rs: string | null;
+  /** 同窗口同基准有效样本的经验 CDF（0.9377 = 跑赢 93.77%）。 */
+  rs_percentile: string | null;
+  rank: number | null;
+  population: number;
+  /** 停牌股按自己最后交易日算，不参与分位/位次。 */
+  stale: boolean;
+  benchmark_trade_date?: string | null;
+  benchmark_anchor_date?: string | null;
+}
+
+/** 榜单一行（字段比单票少，没有 trade_date/stale）。 */
+export interface RelativeStrengthRankingItem {
+  code: string;
+  name: string | null;
+  sector_code: string | null;
+  sector_name: string | null;
+  close: string;
+  anchor_close: string | null;
+  stock_return: string | null;
+  benchmark_return: string | null;
+  rs: string | null;
+  rs_percentile: string | null;
+  rank: number | null;
+}
+
+export interface RelativeStrengthRankingFact {
+  window: number;
+  benchmark: RelativeStrengthBenchmark;
+  benchmark_label: string;
+  sector_code: string | null;
+  sector_name: string | null;
+  trade_date: string;
+  anchor_date: string;
+  universe_count: number;
+  valid_count: number;
+  missing_count: number;
+  population: number;
+  direction: "asc" | "desc";
+  items: RelativeStrengthRankingItem[];
+  count?: number;
+  pagination?: PaginationMeta;
+  truncated?: boolean;
+  page_note?: string | null;
+  benchmark_trade_date?: string | null;
+  benchmark_anchor_date?: string | null;
+}
+
 /** 实时行情（change_pct 是比例，0.2 = +20%）。 */
 export interface Quote {
   code: string;
@@ -448,6 +527,64 @@ export interface PositionProtection {
   take_profit_price: string | number | null;
   last_block_reason?: string | null;
 }
+
+/** 触发单种类（`trading/domain/trigger.py` 的 `TriggerKind`）。 */
+export type TriggerKind =
+  | "stop_loss"
+  | "take_profit"
+  | "oco_stop"
+  | "oco_profit"
+  | "conditional";
+
+/** 触发单状态（`TriggerStatus`）；子单状态看 `child_order_id`，不是 `OrderStatus`。 */
+export type TriggerItemStatus =
+  | "pending_fill"
+  | "armed"
+  | "paused"
+  | "firing"
+  | "child_live"
+  | "filled"
+  | "cancelled"
+  | "expired"
+  | "rejected";
+
+/**
+ * 触发单一行（`GET /portfolio/trigger`，后端 `protection.trigger_payload`）。
+ *
+ * `stop_price` / `take_profit_price` 是同一个 `trigger_spec.value` 按比较方向拆出来的
+ * 两个字段（`lte` → stop，`gte` → take_profit），两者都可能为 null。
+ */
+export interface TriggerItem {
+  trigger_id: number;
+  account_id: AccountId;
+  agent_id: string | null;
+  code: string;
+  name?: string | null;
+  side: OrderSide;
+  kind: TriggerKind;
+  status: TriggerItemStatus;
+  qty: number;
+  reserved_qty: number;
+  oco_group: string | null;
+  oco_role: "stop" | "profit" | null;
+  parent_order_id: number | null;
+  child_order_id: number | null;
+  fire_seq: number;
+  retry_count: number;
+  stop_price: string | null;
+  take_profit_price: string | null;
+  trigger_price: string | null;
+  action: Record<string, unknown>;
+  last_block_reason: string | null;
+  last_block_at: string | null;
+  armed_at: string | null;
+  triggered_at: string | null;
+  valid_until: string | null;
+  expires_reason: string | null;
+  reason: string;
+  created_at: string;
+}
+
 
 export interface OrderItem {
   name?: string | null;

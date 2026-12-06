@@ -175,6 +175,15 @@ class SyncSectorDaily:
 
     async def execute(self, kinds: tuple[str, ...] = ("industry", "concept"), *, trade_date: date | None = None) -> ToolResult:
         target = trade_date or trade_date_of(now_cn())
+        # clist 快照永远只有「此刻」这一份：传历史日期会把今天的数据盖上昨天的日期
+        # （2026-12-04 实证：--date 12-03 写出 1063 行 12-04 的成交额，与 12-04 逐字相同）。
+        # 历史成交额/占比走板块日 K 回补脚本，不从这里补。
+        today = trade_date_of(now_cn())
+        if target != today:
+            raise InvalidArgument(
+                f"板块快照只有当日 clist（今天是 {today}），不能写历史日 {target}；"
+                "历史成交额/占比请用 scripts.backfill_sector_daily_history"
+            )
         ingested_at = now_utc()
         written: dict[str, int] = {}
         gaps: list[str] = []

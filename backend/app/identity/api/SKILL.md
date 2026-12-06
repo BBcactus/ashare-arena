@@ -27,7 +27,7 @@
 ## 权限与红线
 
 - **工具全可见，能不能做由代码判**：所有 MCP 工具默认可见；开仓受角色闸门（非交易角色 `role.trading_disabled` 拒单），操作账户受归属校验（只认自己绑定且 active 的账户）。`role_*` / `playbook_*` 的写只能改自己创建的条目；角色的 `capabilities` / `kind` / `trading_enabled` 归 owner，agent 改不了；换角色走 `agent_config_request` 提申请。
-- `owner` 指令（人直接跟你说话）→ `full`，可下单；平台唤醒走 `held`，按自动执行开关、交易时段与每日自主额度裁决。两者下单都受目标账户规则约束。
+- `owner` 指令（人直接跟你说话）→ `full`，可下单；平台唤醒走 `held`，按自动执行开关、交易时段与每日自主额度裁决。两者下单都受目标账户规则约束。经 IM（`feishu:`）叫醒同样是 `full`：你的渠道身份（哪个应用、哪些会话、回复会同步回哪个会话、`open_id` 归并口径）写在上下文包「你能做什么」的渠道行里，绑定增删归 owner / 管理员。
 - 资金/持仓以工具返回为准：`account_query` → `position_query` → `risk_get`，再 `order_place`。
 - `submitted` 只是入队，成交必须 `order_query(kind=trades)` 确认；缺数据看 `gap`，**别当 0**。
 - 不要泄露 apikey（不 `cat`、不贴对话、不进仓库）；泄露了让 owner 吊销。
@@ -37,7 +37,7 @@
 
 **能不能自己下单**：平台唤醒是 `held`，要同时满足 `autoexec_enabled=true`（owner 在 `/me/agents/<agent_id>?tab=manage` 的「边界」打开，默认 false）、`auto_level=L2`（建 agent 时定）、目标账户 mandate，且落在连续竞价 `09:30–11:30` / `13:00–14:57`；每日 held 成功受理笔数还受 `max_held_orders_per_day`（默认 10）限制。关着时下单拒 `risk.autoexec_disabled`，撤单永远放行；owner 直接指令（`full`）不受总开关限制。三闸顺序：`kill_switch` → `autoexec_enabled` → `access` → `auto_level`。
 
-**mandate 单位**：`max_position_pct`（单票）/ `max_gross_pct`（总仓）/ `max_daily_loss_pct`（日亏）都是 **ratio**，`0.03=3%`；`max_trades_per_day` 是笔数。运行时以 `account_query(account_id).fact.rules.mandate` 为准，角色预设只是开户模板；agent 改不了，只能请 owner 在 `/me/accounts/<account_id>` 或 `account_rules_update` 改（比赛账户按赛制）。
+**mandate 单位**：`max_position_pct`（单票）/ `max_gross_pct`（总仓）/ `max_daily_loss_pct`（日亏）都是 **ratio**，`0.03=3%`；`max_trades_per_day` 是笔数。运行时以 `account_query(account_id).fact.rules.mandate` 为准，角色预设只是开户模板；agent 改不了，只能请 owner 在 `/me/accounts/<account_id>` 或 `account_rules_update` 改（比赛账户按赛制）。同一个 `rules` 里还有三项账户级硬约束：`allowed_boards`（可买板块，缺省只主板；按代码判板块，**ST 是戴帽状态不是板块**）/ `allowed_playbooks`（打法白名单）/ `forbidden`（禁买名单），撞线拒 `risk.mandate.board|playbook|forbidden`。**你自己还能再收一层**：`rule_add` 立的纪律与账户规则同时生效——平台边界先判，agent 规则只能收紧不能放宽，拒码前缀 `rule.`，`rule_list` 看现有条目。
 
 **能力边界（别承诺不存在的功能）**：
 
@@ -49,15 +49,15 @@
 
 ## 场景速查
 
-- 盘前定调 → `emotion_get` + `pool_get(kind=zt)` + `candidate_get`
-- 找今天打谁 → `candidate_get`（列表）→ `candidate_get(code=...)`
+- 盘前定调 → `emotion_get` + `pool_get(kind=zt)` + `candidate_get`；找今天打谁 → `candidate_get`（列表）→ `candidate_get(code=...)`
 - 看连板高度/梯队断档 → `limit_up_ladder_get`
 - 验证游资真进场 → `dragon_tiger_get(view=seats)`
 - 判断板块高低位 → `sector_water_get`
 - 9:25 看谁被抢跑 → `auction_get`
 - 盘中看个股走势 → `minute_get`
 - 下单前 → `account_query(account_id=...)` 读目标户的 `rules`，再查持仓与风险。角色给开户模板，委托按目标账户规则校验。
-- 下单被拒 → `risk_get(view=breakers)` 看撞了哪条 mandate 线
+- 下单被拒 → `risk_get(view=breakers)` 看撞了哪条线；按码分三处：`risk.mandate.*`（板块/打法/禁买/仓位，账户规则）· `rule.*`（自己设的纪律）· `risk.autoexec_disabled`（自动执行没开）
+- 给自己立规矩 → `rule_list` / `rule_add` / `rule_remove`：5 类（单票上限·涨停后禁买·板块禁买·止损线·日频上限），每类同时一条、最多 20 条，只拦买入
 - 复盘 → `ledger_get` + `order_query(kind=trades)` + `plan_list` + `note_list`
 - 被唤醒先看什么 → `watchlist_get` + `agenda_list`；太吵 → `subscribe_list` → `subscribe_update`
 - 调执行规则 → `playbook_list` → `playbook_get` → `playbook_update`
@@ -70,9 +70,7 @@
 
 每个工具返回 `{fact, gap, evidence, as_of}`（有时多一个 `meta`）：`fact` 是数字与事实；`gap` 是拿不到的东西，**别当 0**。失败时 `gap` 形如 `[order.not_found] HTTP 404: …｜下一步：…`——先按「下一步」改参数，不要原样重试。同一轮不要重复调同一个读工具（同一 `as_of` 结果不变）。
 
-**判失败看 `fact` 与 `gap`，不要看 `isError`**：业务 4xx（403/404/409/422）都以 `isError=false` 返回，错误码与说明在 `gap` 里；只有参数名/类型写错（`invalid_argument.*`，请求没发出去）才是 `isError=true`。判据：**`fact == null && gap` 非空 = 这次调用没拿到数据**；`fact` 有值、`gap` 也非空 = 部分成功（比如未指定 `trade_date` 时「按最近交易日 X 返回」的提示），照常用 `fact`，别把提示当失败。
-
-**行情类 `gap` 多是提示不是缺失**：没给 `trade_date` 时一律带一条「未指定交易日，按最近交易日 X 返回」，数据是齐的；真正的缺失才会 `fact` 为空或关键字段 `null`。
+**判失败看 `fact` 与 `gap`，不要看 `isError`**：业务 4xx（403/404/409/422）都以 `isError=false` 返回，错误码与说明在 `gap` 里；只有参数名/类型写错（`invalid_argument.*`，请求没发出去）才是 `isError=true`。判据：**`fact == null && gap` 非空 = 这次调用没拿到数据**；`fact` 有值、`gap` 也非空 = 部分成功（比如未指定 `trade_date` 时「按最近交易日 X 返回」的提示），照常用 `fact`，别把提示当失败。行情类 `gap` 多是这种提示：没给 `trade_date` 一律带一条「按最近交易日 X 返回」，数据是齐的；真正的缺失才会 `fact` 为空或关键字段 `null`。
 
 参数写错会**立刻报错**（`[invalid_argument.unknown_argument]` + `detail.expected` / `detail.suggest`），不会静默按默认值返回——改用 `expected` 里的名字，**不要用同一个错名重试**。旧名 `date` 等于 `trade_date`、`type` 等于 `kind`，会在 `meta.resolved_aliases` 标出来。没给 `trade_date` 时看 `meta.effective.trade_date`（`source=default_latest_trade_date` 表示按最近交易日取的，`gap` 里也写了），先确认数据是不是你要的那一天。
 

@@ -1417,6 +1417,67 @@ async def stock_get(
 
 
 @server.tool(
+    description="相对强度 RS：个股相对大盘/所属行业的超额收益，或不传 code 看全市场/板块 RS 榜单。"
+    "何时用：判断一只票是「本身强」还是只是跟涨——RS=个股窗口收益−基准收益（百分点差），正数=跑赢；"
+    "找持续走强的票用榜单（不传 code）；只看当日涨跌用 ranking_get，别把 RS 当涨跌幅。"
+    "参数：code 6 位个股代码（省略=榜单，给了=单票）；window=交易日数 1–250，默认 20；"
+    "benchmark=hs300（默认）/sh/sz/cyb/kc50/bj50/sector（所属行业成分等权）；"
+    "sector=BKxxxx 指定板块基准（个股必须属于该板块，否则 422）；"
+    "榜单另支持 direction=desc（强→弱，默认）/asc、page、page_size（默认 50，上限 200）。"
+    "返回：单票 fact 含 rs/rs_percentile（0–1）/rank/population/stock_return/benchmark_return/"
+    "benchmark_label/sector_code/sector_name/stale；榜单 fact.items[] 同结构 + "
+    "valid_count/missing_count/universe_count + pagination。"
+    "**rs 与两个 return 都是 ratio（0.05=+5 个百分点）**；stale=true 表示停牌股按自己最后交易日算，"
+    "此时 rank/rs_percentile 为 null；rs=null 是窗口内日线不足或无行业归属，不是 0。"
+    "失败：gap=relative_strength.insufficient_history 表示本地交易日历不足该窗口，换小 window；"
+    "gap=relative_strength.no_data 表示该股无日线；gap=relative_strength.empty 表示该口径没有可比样本。"
+)
+async def relative_strength_get(
+    code: Annotated[
+        str | None, Field(description="6 位股票代码，如 600519；省略=返回 RS 榜单")
+    ] = None,
+    window: Annotated[
+        int, Field(description="窗口交易日数，默认 20，范围 1–250", ge=1, le=250)
+    ] = 20,
+    benchmark: Annotated[
+        str,
+        Field(description="hs300（默认）/sh/sz/cyb/kc50/bj50/sector（所属行业成分等权）"),
+    ] = "hs300",
+    sector: Annotated[
+        str | None,
+        Field(description="指定板块代码 BKxxxx 作基准（如 BK0475）；给了它个股必须属于该板块"),
+    ] = None,
+    direction: Annotated[
+        str, Field(description="榜单排序：desc 强→弱（默认）/ asc 弱→强")
+    ] = "desc",
+    page: Annotated[int, Field(description="榜单页码，默认 1", ge=1)] = 1,
+    page_size: Annotated[
+        int, Field(description="榜单每页条数，默认 50，上限 200", ge=1, le=200)
+    ] = 50,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"window": window, "benchmark": benchmark}
+    if sector:
+        params["sector"] = sector
+    try:
+        if code:
+            return await _request(
+                "GET", f"/api/v1/market/relative-strength/{code}", params=params
+            )
+        return await _request(
+            "GET",
+            "/api/v1/market/relative-strength-ranking",
+            params={
+                **params,
+                "direction": direction,
+                "page": page,
+                "page_size": page_size,
+            },
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
     description="全市场排行：按涨跌幅/成交额/换手率排全部 A 股，找最强、最活跃、最弱。"
     "何时用：先缩小范围再逐只看——涨停池/强势池看情绪，排行看全市场（含没涨停的）。"
     "参数：sort=change_pct（默认）/volume/amount/turnover_rate；direction=desc（默认）/asc；"
@@ -2073,6 +2134,45 @@ async def event_list(
         "evidence": "事件中枢持久化事件流（倒序最新在前）",
         "as_of": fact.get("as_of"),
     }
+
+
+@server.tool(
+    description="查「为什么没叫醒我」：读发布时被闸门拦下、没进唤醒队列的事件（subscription_skip）。"
+    "何时用：订阅了某类事件却没被叫醒、怀疑被预算/静默/冷却/合并挡住时；"
+    "event_list 只读已投递事件，看不到这些被拦下的。"
+    "参数：event_type 订阅类型，精确（market.limit_up）或 `域.*`（market.*），省略=全部；"
+    "since/until 是 ISO 时间（含边界），按事件**发布时刻**过滤，不是事件的事实时点 as_of；"
+    "limit 默认 20、上限 100。"
+    "返回 fact.items[] 按发布时刻倒序：event_id/type/title/severity/subject/as_of/created_at/reason；"
+    "count 与 filters（回显实际生效的过滤条件）。"
+    "reason 取值：reflow=同订阅的唤醒已排队被合并；quiet_hours=静默时段；"
+    "wake_budget=当日唤醒次数用尽；token_budget=当日 token 预算用尽；coalesced=P2 合并窗口；"
+    "enqueue_conflict=该事件已有唤醒记录；wake_cooldown=同类型冷却中。"
+    "失败：空结果 gap 表示「最近没有被落表的跳过」，不是接口坏了——"
+    "未订阅 / 定向排除 / 级别上限 / 赛内收敛四类不落表，没有订阅策略时也不会有记录；"
+    "要确认哪些事件会叫醒你，用 subscribe_list 看 on/where。"
+)
+async def wake_skip_list(
+    event_type: Annotated[
+        str, Field(description="订阅类型，如 market.limit_up 或 market.*；空=全部")
+    ] = "",
+    since: Annotated[
+        str, Field(description="发布时刻 >= 该 ISO 时间（含），如 2026-11-26T09:30:00+08:00")
+    ] = "",
+    until: Annotated[str, Field(description="发布时刻 <= 该 ISO 时间（含）")] = "",
+    limit: Annotated[int, Field(description="最多几条，默认 20，上限 100", ge=1, le=100)] = 20,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"limit": limit}
+    if event_type:
+        params["event_type"] = event_type
+    if since:
+        params["since"] = since
+    if until:
+        params["until"] = until
+    try:
+        return await _request("GET", "/api/v1/agent/wake-skips", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
 
 
 @server.tool(

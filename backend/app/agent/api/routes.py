@@ -59,6 +59,15 @@ from app.agent.application.turns import (
     web_egress_calls,
 )
 from app.agent.application.wake import CreateSelfTrigger, ExpirePlans, ScheduleWake
+from app.agent.application.wake_skips import (
+    DEFAULT_LIMIT as DEFAULT_SKIP_LIMIT,
+)
+from app.agent.application.wake_skips import (
+    MAX_LIMIT as MAX_SKIP_LIMIT,
+)
+from app.agent.application.wake_skips import (
+    ListWakeSkips,
+)
 from app.agent.application.watchlist import (
     AddWatch,
     ListWatch,
@@ -88,6 +97,7 @@ from app.agent.domain.models import (
     WatchSource,
 )
 from app.agent.domain.outputs import MAX_OUTPUT_TITLE_CHARS, OUTPUT_KINDS, OUTPUT_VISIBILITIES
+from app.agent.infrastructure.feed_repository import SqlAgentActionRepository
 from app.agent.infrastructure.output_store import OutputFileStore
 from app.agent.infrastructure.prompt_repository import SqlPromptStore
 from app.agent.infrastructure.room_repository import SqlRoomRepository
@@ -1899,3 +1909,32 @@ async def delete_owner_watch(item_id: int, user: UserDep):
         await _watch_owner_audit(session, user, "watch.remove", item_id)
         await session.commit()
     return ok(fact={"removed": 1}, evidence="自选已删除")
+
+
+# ---------------------------------------------------------- 没叫醒我的事件（L2）
+
+
+@router.get("/agent/wake-skips")
+async def list_wake_skips(
+    identity: AgentIdentityDep,
+    event_type: Annotated[
+        str | None, Query(description="订阅类型，精确（market.limit_up）或 `域.*`（market.*）")
+    ] = None,
+    since: Annotated[AwareDateTime | None, Query(description="只取发布时刻 >= since 的（含）")] = None,
+    until: Annotated[AwareDateTime | None, Query(description="只取发布时刻 <= until 的（含）")] = None,
+    limit: Annotated[int, Query(ge=1, le=MAX_SKIP_LIMIT)] = DEFAULT_SKIP_LIMIT,
+):
+    """我最近「有资格、但没被叫醒」的事件（`subscription_skip`）。
+
+    只覆盖发布时落表的跳过原因；未订阅 / 定向排除 / 级别上限 / 赛内收敛不落表，
+    空结果是 gap 而不是「一次都没跳过」（见用例的 `EMPTY_GAP`）。
+    """
+    async with session_scope() as session:
+        result = await ListWakeSkips(SqlAgentActionRepository(session)).execute(
+            identity.agent.id,
+            limit=limit,
+            event_type=event_type,
+            since=since,
+            until=until,
+        )
+    return api_ok(result.to_dict())

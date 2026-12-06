@@ -73,6 +73,226 @@ code_anchor: []
   - REST 龙虎榜明细页（`lhb_view.py`）仍按自己的展示口径（inst 用
     `buy_inst - sell_inst`、north 直接把两榜 net 相加），本次未动，与派生表数字
     可能不一致。
+### ✅ 已落地：条件单 / 保护单管理页（用户端 + admin 只读）（2026-12-07）
+
+- **为什么**：`docs/design/capability-perception-audit.md` §10 缺口 #5——触发单（止损 / 止盈 /
+  价格条件）后端早就在跑（`/portfolio/trigger`、`/trigger/{id}/cancel`），agent 也能 `order_query`
+  查；但用户端只在持仓行看到保护腿，看不到「我挂了哪些条件单、为什么没触发、到期没到期」，更没
+  撤单入口；admin 连看都看不到。挂了单却管不了，是「能力存在、感知缺失」的典型。
+- **改了什么**：
+  - 后端**不新增用户写路由**（撤销沿用 `/trigger/{id}/cancel`，鉴权仍走 `resolve_account`）：
+    `portfolio.list_triggers` 补 `account=` 直通参数（与 `list_orders`/`list_trades` 同一 `_read_account`
+    口径，只给服务端已校验归属的 admin 只读入口用）；新增 `GET /admin/accounts/{id}/triggers`
+    （`account:account:read`，`status` 多值 + `limit` 1–500，非法状态 422 `trigger.status_invalid`，
+    账户不存在 404 `account.not_found`，只读、不做代撤）。
+  - 用户端：账户详情新增「条件单」tab（`components/portfolio/triggers-table.tsx`）：创建时间、股票、
+    方向、类型、触发条件（止损 `≤` / 止盈 `≥` / 条件单「触及」）、有效数量/计划数量、状态、到期、
+    最近阻断原因；撤单按钮只对 `pending_fill/armed/paused` 出现，OCO 组默认 `oco=true` 连另一条腿
+    一起撤，避免留裸腿。查询 5s 刷新（`useTriggers`），撤销后失效 `["portfolio"]` 缓存。
+  - admin：账户明细抽屉新增「条件单」只读 tab（同 `AdminAccountTradeSheet` 口径，无操作列）。
+  - `types.ts` 补 `TriggerItem` / `TriggerKind`，`labels.ts` 补 `TRIGGER_KIND_LABEL` 与
+    `TRIGGER_STATUS_CANCELLABLE`（中文名与 MCP 侧同一份字典）。
+- **验证**：见下方门禁输出：ruff 通过；`pytest -k "conditional or protection or order"` 165 passed
+  （3 个 DB 用例因本机 PG 口令失败，与本次改动无关）；新增 `tests/test_admin_account_triggers.py`
+  5 例全绿；`npm run build`（tsc -b + vite）通过；`scripts/check_docs.py` 0 error。
+- **没做**：admin 不做代撤（owner 明确边界：后台只看）；没有人工「暂停 / 恢复」入口——`paused` 目前
+  只由 OCO 兄弟腿进入 firing/child_live 时自动写入（`pause_siblings`），不是给人按的开关。
+
+### ✅ 已落地：相对强度两面补齐——前端榜单/个股卡 + agent 工具（2026-12-07）
+
+- **为什么**：审计（`docs/design/capability-perception-audit.md` §10 缺口 #12）指出，相对强度后端
+  （`/market/relative-strength*`）早已落地、口径与真库测试都齐，但前端无页面、agent 无工具，三侧
+  只通了后端一侧。用户看不到「哪只票在跑赢」，agent 也没法把 RS 当选股/复盘依据。
+- **改了什么**：
+  - 用户端行情页新增「相对强度」榜单（`frontend/src/pages/RelativeStrengthPage.tsx`）：窗口 20/60、
+    基准 7 档（沪深300/行业/上证/深证/创业板/科创50/北证50）、方向强→弱/弱→强、服务端分页；
+    各列不做本地排序，方向只走 `direction`，分位/位次始终相对全市场，行点击进个股详情。
+  - 个股详情新增「相对强度」卡（`frontend/src/components/market/relative-strength-card.tsx`）：
+    窗口/基准可切，显示 RS、位次/分位、个股/基准收益与所属行业；RS 写成 `+9.80pp`（百分点差，
+    不写 `%` 冒充涨幅）；停牌 `stale=true` 显示「停牌」且位次「不参与」，`rs=null` 显示 `gap`
+    而不是 0。数据层新增 `useRelativeStrength` / `useRelativeStrengthRanking`（`lib/queries.ts`）
+    与对应类型（`lib/types.ts`）。
+  - agent 侧新增只读 MCP 工具 `relative_strength_get`（`backend/app/agent/api/mcp_server.py`）：
+    **一工具两粒度**，给 `code` 走单票、省略走榜单；`window`/`benchmark`/`sector`/`direction`/
+    `page`/`page_size` 与 REST 一一对应，榜单分页参数不带到单票分支；异常统一转 `_gap`。
+  - 文档/技能包：`docs/mcp-tools.md` 新增 §三之四 + 工具计数 86 → 87（账户 server 合计 88）；
+    `skill_package.py` 新增 `references/tools-relative-strength.md` 切片（§三之四单独成一份，避免
+    `tools-market.md` 超 10KB）并进 `tools-index` 路由；`docs/relative-strength.md`
+    补 §3.1「谁在用：前端两面 + agent 工具」与 code_anchor；审计缺口 #12 与 P2 第 10 条标已关闭；
+    `docs/plan/frontend-sync-debt-2026-12-06.md` 第 9 项标已完成；`agent-listener.md` / `role-kinds.md`
+    的旧计数同步为 87。顺带把 `SKILL.md` 场景速查 13 条合并为 12 条（上游 rules 条目加了第 13 条，
+    触发既有 8–12 条上限），不删内容。
+- **验证（真实退出码）**：`ruff check backend/app backend/tests` → All checks passed；`pytest tests -k
+  "relative or strength" -q` → 23 passed, 4 skipped；`pytest tests/test_relative_strength.py -q` →
+  20 passed, 4 skipped；新增 `test_relative_strength_get_branches` 覆盖单票/榜单/板块三个分支；
+  `npm run build` → tsc + vite 成功（10.11s，仅既有 chunk 体积提示）；`npm test` → 360 pass / 0 fail；
+  `npm run lint` → 新增 0 处（11 处为存量）；`pytest -k "relative or strength or mcp_tools_inventory or
+  skill_package"` → 165 passed, 4 skipped（含技能包 10KB 预算与工具编号连续性）；`check_docs.py` → 0 error 0 warning。
+- **没做**：未新增写接口/迁移；未做板块限定榜单的 UI 入口（后端支持 `sector`，前端暂只给全市场）；
+  未在真实浏览器逐屏回归（本 worktree 无 node_modules，已用主 checkout 依赖链接完成构建）。
+
+### ✅ 已落地：硬约束规则 rules 三面补齐（2026-12-07）
+
+- **为什么**：审计（`docs/design/capability-perception-audit.md` §10 缺口 #6）指出，agent 自设的
+  硬约束规则（`trade_rule`）后端早已生效——下单被拒 `rule.*`——但三个感知点都缺：用户端看不到
+  agent 给自己立了什么规矩、后台看不到、SKILL 正文只在 references 里提。结果「为什么被拒」只有
+  agent 自己知道，owner 和后台都读不出来。
+- **改了什么**：
+  - 后端新增两个**只读**路由（不新增写路由）：`GET /my/agents/{id}/rules`（归属校验 404）与
+    `GET /admin/agents/{id}/rules`（`agent:agent:read`）；三端（MCP `rule_list`、owner、admin）
+    共用新抽的 `rules_payload()`（`backend/app/trading/application/rules.py`），字段/中文名/类型目录
+    同一份。写入口仍只有 agent 自己的 `rule_add` / `rule_remove`。
+  - 用户端：agent 概览新增「交易规则」只读卡（类型中文名 + 参数读数 + agent 的备注 + 停用标记）；
+    账户详情新增「执行边界」只读卡（单票/总仓/日亏/笔数/可买板块/允许打法/禁买，右上角「调整」
+    跳设置抽屉里的原有编辑卡）——此前这些值只在设置抽屉里，页面上看不到。
+  - admin：agent 详情新增「规则」tab（只读，`AdminAgentRulesTab`：类型/读数/备注/生效状态）；
+    账户表新增「可买板块」列 + 行内「规则」按钮打开 `AdminAccountRulesDialog`，接已有
+    `PATCH /admin/accounts/{id}/rules`（四个百分比按百分数收、提交前除以 100；`[]` 是显式清空）。
+    板块回填事故后「一键放开存量账户板块」终于有了界面入口，不用改库。
+  - SKILL 正文（`backend/app/identity/api/SKILL.md`，正文仍守 60 行预算）：场景速查补「给自己立规矩」
+    与「拒单码分三处」；mandate 段补 `allowed_boards/allowed_playbooks/forbidden` 与「中英文板块名、
+    **ST 是戴帽状态不是板块**」。`references/trading-discipline.md` 的生成源加摘
+    `五·补五、agent 自设交易规则` 整节。
+- **验证**：`ruff check backend/app backend/tests` 通过；`pytest -k "rule or account"` 见下方门禁输出；
+  `npm run typecheck` / `npm run build` / `npm run lint`（新增 0 处）/ `node --test src/lib/*.test.ts` 通过；
+  `scripts/check_docs.py` 0 error。后端新增用例 `backend/tests/test_agent_trade_rules_read.py`（5 例）、
+  前端新增 `frontend/src/lib/trade-rule-format.test.ts`（3 例）。
+- **没做**：agent 级规则的启停/删除仍只给 agent（`set_rule_enabled` 留了用例但不开管理端）；账户级
+  `forbidden` 仍只按打法 key 判，标的（个股/ST/次新）禁买池没实现。
+
+### ✅ 已落地：渠道配置两处补齐（admin 凭据 UI + agent 侧 IM 身份）（2026-12-07）
+
+- **为什么**：能力体现审计（`docs/design/capability-perception-audit.md` §10 缺口 #7、#8）。
+  后端 `PUT /admin/channels/apps/{provider}`、`import-env`、`test` 早已实现，管理页却只有状态卡——
+  配凭据只能靠 curl（缺口 #7）；agent 的 prompt / SKILL 从不提自己有 IM 身份，被飞书叫醒也不知道
+  回复会同步回原会话、`open_id` 怎么归并（缺口 #8）。
+- **改了什么**：
+  - **#7 前端**（`AdminChannelsPage.tsx`、`admin-api.ts`）：provider 卡片从只读变可写——「编辑凭据」
+    Dialog 由 `credential_fields` 生成（secret 用 password、无「显示」按钮、已设置字段 placeholder
+    「留空不修改」，只提交非空字段）；`source=env` 时多「导入到界面」；「测试连接」toast 报延迟或
+    上游错误；右上启用 Switch 只在 `source=database` 时可用（只带 `enabled` 写库会在无凭据时建行，
+    把 env 来源打回未配置）。`source=env` 且必填项没填全时禁用保存——库里没有旧值，少填会写出一行
+    缺凭据的库记录把 env 顶掉。新增 `updateAdminChannelApp` / `importAdminChannelAppEnv` /
+    `testAdminChannelApp` 与写体/测试结果类型。**密钥仍只写不回读**，响应只有掩码。
+  - **#8 后端**：`/agent/environment` 新增 `channels` 块（`{providers:[{provider, app_id, bindings[]}],
+    owner_linked}`，DB 优先、env 回落，owner_linked 查 trusted 身份），并入
+    `prompt_environment_signature`（换绑/换应用 → 会话重建）；`WakeContext` 加 `channels` /
+    `owner_channel_linked`，`_capabilities` 末尾注入「渠道：飞书（应用 `cli_x`）接了你，会话：投研群
+    （镜像回复）」与「渠道身份口径」（唤醒来源是 `feishu:<外部 id>`、按 owner 指令 full、
+    `open_id`/`chat_id` 是应用维度、平台按「渠道 + open_id」映射）。`SOURCE_LABELS` 补
+    `feishu` / `wecom`，不再落「未知来源」。`PROMPT_BUILD_VERSION` 8 → 9。
+  - **SKILL**：不新增章节（正文行预算 60 由测试守住），在「权限与红线」条目里补一句 IM 身份与
+    绑定归 owner/管理员；`docs/agent-wake-flow.md` §1.3 补 `feishu:` 前缀（原文只写 human:/owner/chat:，
+    与 `access_for_origin` 漂移），该节会被技能包抽成 `references/wake-flow.md`。
+- **验证**：见本次提交门禁输出（ruff / pytest -k "channel or credential or feishu or prompt" /
+  `npm run build` / `scripts/check_docs.py`）。
+- **没做 / 差异**：设计 §6.5 的 `clear_secrets` 显式清空没做 UI（API 支持，页面上「清空」语义要配合
+  确认框，留待需要时补）；设计 §6.1 的 provider 卡片「状态点」用现有 Badge 表达；`wecom` 仍无 env
+  凭据项，只能手填。渠道连接层（长连接）不在本片范围（见 `channel-redesign-feishu-long-connection.md`）。
+### ✅ 已落地：agent 查得到「为什么没叫醒我」（2026-12-07）
+
+- **为什么**：能力感知审计（`docs/design/capability-perception-audit.md` §10 缺口 #1）里，
+  事件 L2 一直没关——owner 能在动态流的 SkipRow、admin 能在投递矩阵看到 `subscription_skip`，
+  唯独 agent 自己查不到。`event_list` 只读**已投递**事件；订阅了 `market.limit_up` 却没被叫醒时，
+  agent 只能猜「是不是我 where 写错了」，实际可能只是被静默时段/冷却/预算挡住了。
+- **改了什么**：
+  - 新用例 `backend/app/agent/application/wake_skips.py`：`ListWakeSkips`（只读）+ 
+    `normalize_event_type`（精确类型或 `域.*`，写错报 `event.type_unknown`，不静默返回空页）。
+    空结果是 `fact.items=[]` + `gap`，说明「未订阅 / 定向排除 / 级别上限 / 赛内收敛不落表，
+    没有订阅策略时也没有记录」——**空不是 0**。
+  - `AgentActionPort.page_skips` 扩为可选 `event_type / since / until`；
+    `SqlAgentActionRepository` join `event` 后按 `event.created_at`（发布时刻）过滤与倒序，
+    不用 `as_of`（事实时点可能早于发布，答错「几点被拦下」）。owner 端 `ListAgentActions`
+    只传 limit，行为不变。
+  - agent 凭证只读路由 `GET /api/v1/agent/wake-skips`（`backend/app/agent/api/routes.py`），
+    返回四段结构；MCP 新工具 `wake_skip_list`（注册总数 85 → 86），描述里列出七个 reason 的含义。
+  - 文档同步：`docs/mcp-tools.md`（六、唤醒类 + §八 计数）、`docs/api-reference.md`、
+    审计文档缺口 #1 标记关闭、`docs/agent-listener.md` / `docs/role-kinds.md` 的工具总数。
+    `references/tools-*.md` 是构建期从 mcp-tools 现切，无需手改。
+- **验证**：`ruff check backend/app backend/tests` → All checks passed；
+  `pytest backend/tests -k "subscription_skip or wake or event" -q` → **494 passed, 1 skipped**；
+  新增 `tests/test_agent_wake_skips.py`（12 passed）与真库契约
+  `tests/test_agent_wake_skips_db.py`（5 passed，连真 PG 跑过滤/排序/时间窗）；
+  `python scripts/check_docs.py` → 0 error 0 warning。
+- **没做**：不动事件写入链路，不把 `subscription_skip` 的七种原因扩成全部闸门结果；
+  「未订阅 / 定向排除 / 级别上限 / 赛内收敛」仍只能靠 `subscribe_list` + 投递矩阵推断。
+
+### ✅ 已落地：admin 看清 agent 产出与跨 agent 派活（2026-12-07）
+
+- **为什么**：全量能力体现审计（`docs/design/capability-perception-audit.md` §10 缺口 #3、#2）
+  指出，用户侧 `/agents/{id}/outputs*` 与任务面板已完整，管理后台却看不到——管理员能冻结
+  agent、改 mandate，却无法回答「这个 agent 写了什么复盘」「平台里谁派给谁、卡在哪一步」。
+- **改了什么**：
+  - 后端只读路由（挂在既有 `admin_agent_routes.py`，不动 `main.py`，权限统一
+    `agent:agent:read`）：`GET /admin/agents/{id}/outputs`、`GET /admin/agents/{id}/outputs/{slug}`
+    复用 `ListOutputs` / `ReadOutput`；`GET /admin/agent-tasks` 复用任务 payload，新增
+    `AgentTaskRepositoryPort.list_all_tasks` 与用例 `ListAllTasks`（**与 `ListTasks` 分开**：
+    收/发件箱的 box 语义在全量视图里没有意义，混在一个方法里会让漏传 agent_id 静默退化成全表）。
+  - 前端：agent 详情页新增「产出」tab（`AdminAgentOutputsTab`，只读：列表 + 类型筛选 + 搜索 +
+    Markdown 详情 + 下载/复制，没有新建/删除/改可见性）；新增 `/admin/agent-tasks`「任务板」页
+    （状态筛选、关键词、分页，回执栏分开展示拒绝理由/完成结果）；`admin-nav.ts` 观测组与
+    `App.tsx` 路由各追加一条。
+- **验证**：`ruff check` 通过；`pytest tests -k "output or task"` 138 passed / 6 skipped（真库用例
+  本机无 PG 自动 skip）；`npm run typecheck`、`npm run build`、`npm test`（357 passed）、
+  `npm run lint`（新增 0 处违规）通过；`python scripts/check_docs.py` 0 error。
+- **没做**：admin 侧没有产出写操作与任务处置（只读是本次刻意边界）；`/admin/agent-tasks`
+  不做按 agent/时间过滤，需要时再加参数。
+### ✅ 已落地：admin 账户交易明细 + 本金池发放（2026-12-07）
+
+- **为什么**：全量能力体现审计（`docs/design/capability-perception-audit.md` §10）
+  点出 admin 侧两个盲区——后台只能看账户现金，看不到这个账户买了什么、成交了哪些、
+  钱怎么进的出（缺口 #4）；本金池后端早已有 `GET /admin/capital` 与 grant，但后台没有
+  任何感知点，管理员只能靠接口手工发钱（缺口 #9）。
+- **改了什么**：
+  - `backend/app/trading/application/portfolio.py`：`get_account` / `list_positions` /
+    `list_orders` / `list_trades` 增加可选 `account: Account | None`，非空时跳过
+    `resolve_read_account`。只给服务端已校验权限的只读入口用；agent / 用户侧仍走原
+    身份解析，不能靠传账户绕过绑定校验。
+  - `backend/app/trading/api/admin_account_routes.py`：新增
+    `GET /admin/accounts/{id}/positions|orders|trades|ledger`（`account:account:read`），
+    按账户 id 直接取户，不存在 404 `account.not_found`；四段式返回，委托支持
+    `status` / `limit`，其余支持 `limit`。
+  - `frontend/src/lib/admin-api.ts`：接上四条明细接口 + `listAdminCapital` /
+    `grantAdminCapital`（`X-Admin-Request` 由 `adminRequest` 统一带，grant 天然过 CSRF）。
+  - `frontend/src/components/admin/admin-account-trade-sheet.tsx`（新）：账户行「明细」
+    抽屉，持仓 / 委托 / 成交 / 资金流水四 tab，只读、按 tab 懒加载。
+  - `frontend/src/pages/admin/AdminCapitalPage.tsx`（新）+ `/admin/capital` 路由 +
+    nav「本金池」：列表显示总本金 / 池中可用 / 已分配 / 活跃账户，行内「发放」弹窗
+    （金额 + 备注，备注默认「管理员发放」）。
+- **验证**：`ruff check` 0；`pytest -k "portfolio or capital or admin"` 563 passed；
+  `npm run build` 通过；`scripts/check_docs.py` 0 error 0 warning。
+- **口径提醒**：grant 只加到本金池（`available_capital`），要到某个账户还需用户
+  `/my/accounts/{id}/allocate`；后台明细是只读核对，不提供下单/撤单入口。
+
+### ✅ 已落地：测试统一会话事件循环，修掉「真库用例被 Event loop is closed 静默 skip」（2026-12-07）
+
+- **为什么**：全量 `pytest` 里 `test_equity_daily.py::test_save_equity_daily_upserts_on_conflict`
+  与 `test_identity_agent_events.py::test_profile_update_dispatches_wake` 稳定被 skip，单独跑却
+  passed；`-rs` 显示的 reason 是 `Event loop is closed`。根因不是环境：`app.shared.infra.db`
+  的 engine 是进程级单例，连接池绑在创建它的事件循环上；`asyncio_mode=auto` +
+  `asyncio_default_fixture_loop_scope="function"` 让每个用例/夹具各开一个 function 级循环，
+  这些循环里创建的 asyncpg 连接回到池里就成了死连接，后面 session 循环的用例复用时直接抛错
+  （探活 `select 1` 被 catch 成 skip）。用临时诊断插件（读 SQLAlchemy 池内连接的
+  `driver_connection._loop`）实测：`test_data_quality_fixes.py` 等一批用例各自在独立 function
+  循环里摸真库，equity 用例开始前池里连接的 loop 已 `is_closed()=True`。执行顺序一变，
+  被摘掉的用例就跟着变，等于真库门禁在静默漏跑。
+- **改了什么**（只动测试配置与两个自建 engine 的夹具，业务代码零改动）：
+  - `backend/pyproject.toml`：`asyncio_default_test_loop_scope = "session"`，并把
+    `asyncio_default_fixture_loop_scope` 从 `function` 改为 `session`（与 `tests/conftest.py`
+    早已写明的「整个测试会话共用一个事件循环」一致）。
+  - `backend/tests/test_event_store_conformance.py`：`harness` 夹具补 `loop_scope="session"`。
+  - `backend/tests/test_sector_history.py`：`history_db` 夹具从 `@pytest.fixture` 改为
+    `@pytest_asyncio.fixture(loop_scope="session")`（它自建 engine，必须和用例同循环）。
+  - `docs/testing.md` §六新增「事件循环：整个会话共用一个」，写明症状（`-rs` 里的
+    `Event loop is closed` skip）、配置位置和自建 engine 夹具的写法。
+- **验证**（`backend/`，2026-12-07，WSL PG 5432 真库有行情数据）：
+  - 修复前全量：**5684 passed / 8 skipped / 0 failed，145.77s**（两次复跑一致，skip 里含上述两条）。
+  - 修复后全量：**5686 passed / 6 skipped / 0 failed，144.13s**（`pytest -q -rs`）；剩 6 条是
+    固有 skip：lhb 写入需一次性库 1 条、Windows 无 POSIX ACL 1 条、server_prompt_snapshot
+    需一次性迁移库 4 条。
+  - 污染复现组合（`test_data_health_db` + `test_data_quality_fixes` +
+    `test_datasource_registry` + `test_equity_daily`）：修复前 1 skipped，修复后 91 passed。
+  - `python -m scripts.check_changelog_monotonic`、`python scripts/check_docs.py` 见提交前门禁输出。
 
 ### ✅ 已落地：群聊 room 实时显示被 @ agent 的思考 / 工具流（2026-12-06）
 

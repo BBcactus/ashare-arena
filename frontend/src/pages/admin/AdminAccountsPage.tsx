@@ -1,4 +1,6 @@
 import { RowActions, TableIdentity } from "@/components/admin/table-presentation";
+import { AdminAccountTradeSheet } from "@/components/admin/admin-account-trade-sheet";
+import { AdminAccountRulesDialog } from "@/components/admin/admin-account-rules-dialog";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { SearchInput } from "@/components/ui/search-input";
@@ -49,6 +51,7 @@ import {
   type AdminAccount,
 } from "@/lib/admin-api";
 import { formatAmount } from "@/lib/format";
+import { BOARD_LABEL } from "@/lib/trade-rule-format";
 import { AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { cn } from "@/lib/utils";
 
@@ -65,12 +68,21 @@ function accountKind(account: AdminAccount) {
   return account.contest_id !== null ? "比赛" : "个人";
 }
 
+/** 板块列表压成一行：全开/全禁比列四个更好读，部分放开才逐项列。 */
+function boardsText(boards: string[]) {
+  if (boards.length === 0) return "禁止买入";
+  if (boards.length === 4) return "全部";
+  return boards.map((key) => BOARD_LABEL[key] ?? key).join("、");
+}
+
 export function AdminAccountsPage() {
   const queryClient = useQueryClient();
   const [keyword, setKeyword] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [createOpen, setCreateOpen] = useState(false);
   const [removeTarget, setRemoveTarget] = useState<AdminAccount | null>(null);
+  const [tradeTarget, setTradeTarget] = useState<AdminAccount | null>(null);
+  const [rulesTarget, setRulesTarget] = useState<AdminAccount | null>(null);
   const [principalId, setPrincipalId] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [capital, setCapital] = useState("1000000");
@@ -189,15 +201,16 @@ export function AdminAccountsPage() {
           ) : items.length === 0 ? (
             <EmptyState message="没有符合条件的账户" />
           ) : (
-            <Table mobileLayout="cards" className="table-fixed min-w-[850px]">
+            <Table mobileLayout="cards" className="table-fixed min-w-[950px]">
               <TableHeader>
                 <TableRow>
                   <TableHead className="w-[32%]">账户</TableHead>
                   <TableHead className="w-[18%]">归属</TableHead>
+                  <TableHead className="w-[104px]">可买板块</TableHead>
                   <TableHead className="w-[100px]">初始本金</TableHead>
                   <TableHead className="w-[100px]">现金</TableHead>
                   <TableHead className="w-[100px]">可用</TableHead>
-                  <TableHead className="w-[150px]">操作</TableHead>
+                  <TableHead className="w-[190px]">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -215,6 +228,9 @@ export function AdminAccountsPage() {
                     <TableCell label="归属" className="truncate" title={account.principal_id}>
                       {owners.get(account.principal_id) ?? `#${account.principal_id.slice(0, 8)}`}
                     </TableCell>
+                    <TableCell label="可买板块" className="truncate">
+                      {boardsText(account.rules.allowed_boards)}
+                    </TableCell>
                     <TableCell label="初始本金" className="whitespace-nowrap text-right tabular-nums">
                       ¥{formatAmount(account.initial_capital)}
                     </TableCell>
@@ -226,6 +242,20 @@ export function AdminAccountsPage() {
                     </TableCell>
                     <TableCell className="text-right tabular-nums">
                       <div className="flex items-center justify-end gap-0.5">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => setTradeTarget(account)}
+                        >
+                          明细
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => setRulesTarget(account)}
+                        >
+                          规则
+                        </Button>
                         <BindButton
                           account={account}
                           agents={agents.data?.items ?? []}
@@ -362,6 +392,17 @@ export function AdminAccountsPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <AdminAccountTradeSheet
+        account={tradeTarget}
+        onClose={() => setTradeTarget(null)}
+      />
+
+      <AdminAccountRulesDialog
+        account={rulesTarget}
+        onClose={() => setRulesTarget(null)}
+        onSaved={() => void refresh()}
+      />
     </div>
   );
 }

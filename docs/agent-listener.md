@@ -169,7 +169,7 @@ owner 2026-11-26 拍板「直接全放行」，因此默认行为：
 | ACP（默认，探测到 adapter） | **全放行** | `permission_outcome()` 对 `session/request_permission` 选 `allow_once`；不再按工具 kind 拒绝 |
 | CLI 回退（claude） | **全放行** | human 轮不再拼 `--disallowedTools`；只有总闸关掉时才拼（`claude_trim_tools()`） |
 | codex | **full access** | codex 用自己 `~/.codex/config.toml` 的 `sandbox_mode = "danger-full-access"`；listener **不**加 `-s workspace-write` |
-| MCP 平台工具 | 始终放行 | 总闸只关本机能力，不影响平台自己的 85 个工具 |
+| MCP 平台工具 | 始终放行 | 总闸只关本机能力，不影响平台自己的 87 个工具 |
 
 总闸（服务端配置中心，`scope=global`，JSON 布尔）：
 

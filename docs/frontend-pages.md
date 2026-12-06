@@ -54,7 +54,7 @@ code_anchor: [frontend]
 | 页面 | 数据主体 | agent 从哪来 | 口径 |
 |---|---|---|---|
 | `/me/accounts` 账户列表 | 用户 | 不带（`/my/accounts`）；`bound_agent_id` 只是展示字段 | A |
-| `/me/accounts/:id` 持仓 / 委托 / 成交 | 账户 | `accountTradeScope()` = 账户 + 它绑定的 agent；未绑定就明说查不了 | A + 明示绑定关系 |
+| `/me/accounts/:id` 持仓 / 委托 / 成交 / 条件单 | 账户 | `accountTradeScope()` = 账户 + 它绑定的 agent；未绑定就明说查不了 | A + 明示绑定关系 |
 | `/me/roles` 角色 | 用户 | 不带（`/strategy/roles`，后端按 JWT 落 `user_id`）；归属只看 `can_edit` | A |
 | `/me/playbooks` 打法 | 用户 | 不带（`/strategy/playbooks`）；口径同角色 | A |
 | `/capital` 本金池 / 资金流水 | 用户 | 不带（`/my/capital*`）；账户与流水都按用户聚合 | A |
@@ -187,7 +187,7 @@ AccountDetailPage (/me/accounts/:accountId)
 ├─ 账户概览四格          # 总权益＋本金 / 累计盈亏（涨红跌绿）/ 可用＋冻结 / 持仓市值＋只数
 ├─ 绑定的 agent 区       # 有则链接到 /me/agents/{id}；无则显示「未绑定」；名字读不到回落 agent #id
 ├─ OrderPanel            # 归档账户不渲染
-└─ Tabs 持仓 / 委托 / 成交 # 按账户绑定的 agent 查（accountTradeScope）；未绑定明说查不了，读失败显示错误不是空表
+└─ Tabs 持仓 / 委托 / 成交 / 条件单 # 按账户绑定的 agent 查（accountTradeScope）；未绑定明说查不了，读失败显示错误不是空表
 ```
 
 **为什么这样分**：一个账户同一时刻只能绑一个 agent，而一个 agent 能绑多个账户 —— 两侧都得能从自己这边看到关系，所以 agent 详情页和账户详情页都带「对方是谁」并能就地解绑/绑定。订单与持仓挂账户不挂 agent（钱在账户里），因此下单面板只在账户详情页出现。

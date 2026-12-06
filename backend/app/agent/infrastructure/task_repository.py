@@ -159,6 +159,50 @@ class SqlAgentTaskRepository:
         rows = (await self.session.execute(stmt)).all()
         return [_task(row[0], row[1], row[2]) for row in rows], total
 
+    async def list_all_tasks(
+        self,
+        *,
+        status: AgentTaskStatus | str | None = None,
+        q: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[AgentTask], int]:
+        """跨 agent 全量任务（管理后台任务板）。
+
+        与 `list_tasks` 分开而不是加 `agent_id=None`：收件箱/发件箱的 box 语义在
+        全量视图里没有意义，混在一个方法里会让「box=received 但没传 agent_id」
+        这种调用静默退化成全表，读错范围比报错更难发现。
+        """
+        sender = aliased(AgentRow)
+        receiver = aliased(AgentRow)
+        conditions = []
+        if status is not None:
+            value = status.value if isinstance(status, AgentTaskStatus) else str(status)
+            conditions.append(TaskRow.status == value)
+        needle = (q or "").strip()
+        if needle:
+            pattern = f"%{needle}%"
+            conditions.append(
+                TaskRow.title.ilike(pattern)
+                | func.coalesce(TaskRow.brief, "").ilike(pattern)
+            )
+        count_stmt = select(func.count()).select_from(TaskRow)
+        for condition in conditions:
+            count_stmt = count_stmt.where(condition)
+        total = int((await self.session.execute(count_stmt)).scalar() or 0)
+
+        stmt = (
+            select(TaskRow, sender.name, receiver.name)
+            .outerjoin(sender, sender.id == TaskRow.from_agent_id)
+            .outerjoin(receiver, receiver.id == TaskRow.to_agent_id)
+        )
+        for condition in conditions:
+            stmt = stmt.where(condition)
+        stmt = stmt.order_by(TaskRow.created_at.desc(), TaskRow.id.desc())
+        stmt = stmt.limit(max(1, min(int(limit), 200))).offset(max(0, int(offset)))
+        rows = (await self.session.execute(stmt)).all()
+        return [_task(row[0], row[1], row[2]) for row in rows], total
+
     async def count_out_since(self, *, from_agent_id: UUID, since: datetime) -> int:
         return await self._count(
             TaskRow.from_agent_id == from_agent_id, TaskRow.created_at >= since

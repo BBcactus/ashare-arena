@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+import pytest_asyncio
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import insert, inspect, select, text
@@ -59,7 +60,7 @@ def test_complete_universe_and_missing_data_are_distinct():
     assert local_sector_water([]) == []
 
 
-@pytest.fixture
+@pytest_asyncio.fixture(loop_scope="session")
 async def history_db():
     engine = create_async_engine(get_settings().database_url)
     schema = "test_sector_history_" + uuid4().hex[:12]

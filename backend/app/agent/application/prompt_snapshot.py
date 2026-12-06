@@ -101,7 +101,9 @@ async def issue_prompt(
     catalog = [tool_item(tool) for tool in registered_tools()]
     descriptions = {tool["name"]: tool["description"] for tool in catalog}
     signature = competition_signature(await contest_rows(session, agent_id=agent.id))
-    environment_key = await prompt_environment_signature(session, agent_id=agent.id)
+    environment_key = await prompt_environment_signature(
+        session, agent_id=agent.id, owner_user_id=agent.owner_user_id
+    )
     # 签名用**完整描述**：描述变了说明工具契约变了，必须重建会话；而渲染时
     # `_tool_list` 只输出工具名（item 368 片 1）。
     # 两者刻意分开——省的是常驻 token，不是重建判定。

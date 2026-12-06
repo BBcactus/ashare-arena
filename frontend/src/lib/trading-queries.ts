@@ -26,6 +26,7 @@ import type {
   PositionItem,
   ToolResult,
   TradeItem,
+  TriggerItem,
 } from "@/lib/types";
 
 export interface PlaceOrderInput {
@@ -155,6 +156,47 @@ export function useTrades(
       ),
     refetchInterval: 5000,
     enabled: scope !== null,
+  });
+}
+
+/** 触发单（条件单/保护单）：5s 刷新（触发引擎判定快，状态跳变要跟手）。 */
+export function useTriggers(
+  limit = 100,
+  scope: TradeScope | null = null,
+  readScope: ReadScope = READ_SCOPE_DEFAULT,
+) {
+  return useQuery({
+    queryKey: ["portfolio", "triggers", ...scopeKey(scope), limit, readScope],
+    queryFn: async () =>
+      itemsOf<TriggerItem>(
+        await apiGet<ToolResult<{ items: TriggerItem[]; count: number }>>(
+          "/portfolio/trigger",
+          { limit, account_id: scope?.accountId, ...readScopeParams(readScope) },
+          { agentId: scope?.agentId ?? null },
+        ),
+      ),
+    refetchInterval: 5000,
+    enabled: scope !== null,
+  });
+}
+
+/**
+ * 撤触发单（`POST /trigger/{id}/cancel`）。
+ *
+ * `oco=true`（默认）连同一 OCO 组的另一条腿一起撤——只撤一条会留下裸腿。
+ */
+export function useCancelTrigger(scope: TradeScope | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ triggerId, oco = true }: { triggerId: number; oco?: boolean }) =>
+      apiPost<ToolResult<{ trigger_ids: number[] }>>(
+        `/trigger/${triggerId}/cancel`,
+        { oco, account_id: scope?.accountId },
+        { agentId: scope?.agentId ?? null },
+      ),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["portfolio"] });
+    },
   });
 }
 

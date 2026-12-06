@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import { useState } from "react";
+import { toast } from "sonner";
 
 import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
@@ -17,8 +18,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Pagination } from "@/components/ui/pagination";
 import { SegmentedControl } from "@/components/ui/segmented-control";
+import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Table,
@@ -35,9 +39,13 @@ import {
   fetchAdminChannelDeliveries,
   fetchAdminChannelIdentities,
   fetchAdminChannelStatus,
+  importAdminChannelAppEnv,
   retryAdminChannelDelivery,
+  testAdminChannelApp,
+  updateAdminChannelApp,
   updateAdminChannelIdentity,
   type AdminChannelApp,
+  type AdminChannelAppWriteBody,
   type AdminChannelDelivery,
   type AdminChannelIdentity,
   type ChannelAppSource,
@@ -136,9 +144,69 @@ function stateVariant(state: ChannelAppState) {
 }
 
 function ProviderCard({ app }: { app: AdminChannelApp }) {
+  const queryClient = useQueryClient();
+  const [editOpen, setEditOpen] = useState(false);
+  const [draft, setDraft] = useState<Record<string, string>>({});
   const missing = app.credential_fields
     .filter((field) => field.required && !field.present)
     .map((field) => field.label);
+
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ["admin", "channels"] });
+  };
+
+  const save = useMutation({
+    mutationFn: (body: AdminChannelAppWriteBody) => updateAdminChannelApp(app.provider, body),
+    onSuccess: () => {
+      refresh();
+      setEditOpen(false);
+      toast.success(`${app.label}凭据已保存`);
+    },
+    onError: (cause) => toast.error((cause as Error).message),
+  });
+
+  const importEnv = useMutation({
+    mutationFn: () => importAdminChannelAppEnv(app.provider),
+    onSuccess: () => {
+      refresh();
+      toast.success(`${app.label}凭据已从 .env 导入`);
+    },
+    onError: (cause) => toast.error((cause as Error).message),
+  });
+
+  const test = useMutation({
+    mutationFn: () => testAdminChannelApp(app.provider),
+    onSuccess: (result) => {
+      if (result.ok) {
+        toast.success(
+          `${app.label}连接正常${result.latency_ms == null ? "" : ` · ${result.latency_ms} ms`}`
+        );
+      } else {
+        toast.error(result.message || "连接失败");
+      }
+    },
+    onError: (cause) => toast.error((cause as Error).message),
+  });
+
+  const toggle = useMutation({
+    mutationFn: (enabled: boolean) => updateAdminChannelApp(app.provider, { enabled }),
+    onSuccess: refresh,
+    onError: (cause) => toast.error((cause as Error).message),
+  });
+
+  // 只提交用户真填了的字段：留空 = 不修改（后端对密文缺省/空串都是保留旧值）
+  const changes: AdminChannelAppWriteBody = {};
+  for (const [name, value] of Object.entries(draft)) {
+    if (value.trim()) {
+      Object.assign(changes, { [name]: value.trim() });
+    }
+  }
+  // env 来源时库里没有旧值，少填必填项会写出一行缺凭据的库记录、把 env 顶掉
+  const envIncomplete =
+    app.source === "env" &&
+    app.credential_fields
+      .filter((field) => field.required)
+      .some((field) => !(draft[field.name] ?? "").trim());
 
   return (
     <Card>
@@ -152,6 +220,22 @@ function ProviderCard({ app }: { app: AdminChannelApp }) {
             {STATE_LABEL[app.state]}
           </Badge>
         </CardTitle>
+        <div className="flex items-center gap-2">
+          <Label htmlFor={`channel-enabled-${app.provider}`} className="text-xs text-muted-foreground">
+            启用
+          </Label>
+          <Switch
+            id={`channel-enabled-${app.provider}`}
+            checked={app.enabled}
+            disabled={app.source !== "database" || toggle.isPending}
+            title={
+              app.source === "database"
+                ? undefined
+                : "凭据入库后才能启停（先把 .env 导入或直接编辑凭据）"
+            }
+            onCheckedChange={(enabled) => toggle.mutate(enabled)}
+          />
+        </div>
       </CardHeaderRow>
       <CardContent>
         <div className="space-y-2 text-xs">
@@ -179,8 +263,95 @@ function ProviderCard({ app }: { app: AdminChannelApp }) {
           {missing.length > 0 ? (
             <p className="text-muted-foreground">缺 {missing.join("、")}</p>
           ) : null}
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                save.reset();
+                setDraft({});
+                setEditOpen(true);
+              }}
+            >
+              编辑凭据
+            </Button>
+            {app.source === "env" ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={importEnv.isPending}
+                onClick={() => importEnv.mutate()}
+              >
+                导入到界面
+              </Button>
+            ) : null}
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={!app.configured || test.isPending}
+              onClick={() => test.mutate()}
+            >
+              {test.isPending ? "测试中…" : "测试连接"}
+            </Button>
+          </div>
         </div>
       </CardContent>
+
+      <Dialog open={editOpen} onOpenChange={(open) => (open ? null : setEditOpen(false))}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>编辑 {app.label} 凭据</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4">
+            {app.credential_fields.map((field) => (
+              <div key={field.name} className="space-y-1.5">
+                <Label htmlFor={`channel-cred-${app.provider}-${field.name}`}>
+                  {field.label}
+                  {field.required ? null : (
+                    <span className="text-muted-foreground">（可选）</span>
+                  )}
+                </Label>
+                <Input
+                  id={`channel-cred-${app.provider}-${field.name}`}
+                  type={field.secret ? "password" : "text"}
+                  autoComplete="off"
+                  value={draft[field.name] ?? ""}
+                  placeholder={
+                    field.present
+                      ? field.secret
+                        ? "已设置，留空不修改"
+                        : app.source === "database"
+                          ? "留空不修改（当前值已掩码）"
+                          : "填写以覆盖 .env 里的值"
+                      : `填写 ${field.label}`
+                  }
+                  onChange={(event) =>
+                    setDraft((current) => ({ ...current, [field.name]: event.target.value }))
+                  }
+                />
+              </div>
+            ))}
+            {envIncomplete ? (
+              <p className="text-xs text-amber-600">
+                当前凭据来自 .env，写库后以库为准：必填项要一起填全，或点「导入到界面」整体迁移
+              </p>
+            ) : null}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditOpen(false)}>
+              取消
+            </Button>
+            <Button
+              disabled={
+                Object.keys(changes).length === 0 || envIncomplete || save.isPending
+              }
+              onClick={() => save.mutate(changes)}
+            >
+              {save.isPending ? "保存中…" : "保存"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </Card>
   );
 }

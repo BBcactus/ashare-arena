@@ -654,6 +654,21 @@ class SectorMember:
 
 
 @dataclass(frozen=True, slots=True)
+class SectorKlinePoint:
+    """板块日 K（东财 `90.BKxxxx` kline/get）。
+
+    `fflow/daykline` 只有资金流没有成交额；板块历史成交额只在 kline/get 的 f57
+    （2026-12-07 实测 BK0475 可回溯 70 个交易日、单位元）。回补 `sector_daily`
+    历史 share 需要它。
+    """
+
+    trade_date: date
+    amount: AMOUNT
+    close: PRICE
+    change_pct: RATIO | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class SectorFlowPoint:
     """板块资金流历史（fflow/daykline）。`source="db"` 表示来自 `sector_flow_daily`。"""
 

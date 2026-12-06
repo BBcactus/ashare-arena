@@ -60,6 +60,7 @@ export function MarketPage() {
           ["竞价", "/market/auction"],
           ["涨停天梯", "/market/limit-up"],
           ["板块", "/market/sectors"],
+          ["相对强度", "/market/relative-strength"],
           ["龙虎榜", "/market/dragon-tiger"],
           ["资讯", "/market/news"],
         ].map(([label, to]) => (

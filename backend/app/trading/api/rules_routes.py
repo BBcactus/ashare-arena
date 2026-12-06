@@ -17,7 +17,7 @@ from app.shared.audit.store import record as audit_record
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.query import reject_unknown_query_params
 from app.trading.application import rules as rules_uc
-from app.trading.domain.trade_rule import TradeRule, rule_catalog
+from app.trading.domain.trade_rule import TradeRule
 
 router = APIRouter(
     prefix="/api/v1",
@@ -49,16 +49,7 @@ async def list_rules(request: Request, identity: AgentIdentityDep):
     container = _container(request)
     async with container.repo_scope() as repo:
         rules = await rules_uc.list_rules(repo, agent_id=identity.agent.id)
-    items = [_rule_payload(rule) for rule in rules]
-    return api_ok(
-        {
-            "rules": items,
-            "count": len(items),
-            "enabled_count": sum(1 for rule in rules if rule.enabled),
-            "supported_types": rule_catalog(),
-        }
-    )
-
+    return api_ok(rules_uc.rules_payload(rules))
 
 @router.post("/rules")
 async def add_rule(request: Request, body: RuleAddBody, identity: AgentIdentityDep):

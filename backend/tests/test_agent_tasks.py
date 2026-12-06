@@ -63,6 +63,22 @@ class FakeTaskRepo:
         items.sort(key=lambda row: row.id, reverse=True)
         return items[offset : offset + limit], len(items)
 
+    async def list_all_tasks(self, *, status=None, q=None, limit=50, offset=0):
+        items = list(self.rows.values())
+        if status is not None:
+            want = status.value if isinstance(status, AgentTaskStatus) else status
+            items = [row for row in items if row.status.value == want]
+        needle = (q or "").strip().lower()
+        if needle:
+            items = [
+                row
+                for row in items
+                if needle in row.title.lower()
+                or needle in (row.brief or "").lower()
+            ]
+        items.sort(key=lambda row: row.id, reverse=True)
+        return items[offset : offset + limit], len(items)
+
     async def claim_status(
         self, *, task_id, expected, target, decline_reason=None, result=None
     ):
@@ -285,3 +301,54 @@ async def test_task_notification_is_held_and_autoexec_still_blocks() -> None:
 
     # 任务本身也不写任何 access 字段——用例只碰 agent_task 与事件
     assert all(row.to_agent_id == 2 for row in repo.rows.values())
+
+
+# ---------------- 后台任务板（跨 agent 只读列表） ----------------
+
+
+@pytest.mark.asyncio
+async def test_admin_board_sees_every_pair_with_receipt() -> None:
+    """任务板不分收/发件箱：两条无关的派活都要在，回执理由跟着回来。"""
+    repo = FakeTaskRepo()
+    first = await _assign(repo).execute(from_agent_id=1, to_agent_id=2, title="研究白酒")
+    await _assign(repo).execute(from_agent_id=3, to_agent_id=4, title="复盘半导体")
+    await task_uc.DeclineTask(repo).execute(
+        agent_id=2, task_id=first["task"]["id"], reason="超出我的 mandate"
+    )
+
+    board = await task_uc.ListAllTasks(repo).execute()
+
+    assert board["total"] == 2
+    assert [item["title"] for item in board["items"]] == ["复盘半导体", "研究白酒"]
+    declined = board["items"][1]
+    assert declined["status"] == "declined"
+    assert declined["decline_reason"] == "超出我的 mandate"
+    assert (declined["from_agent_id"], declined["to_agent_id"]) == (1, 2)
+
+
+@pytest.mark.asyncio
+async def test_admin_board_filters_status_and_keyword() -> None:
+    repo = FakeTaskRepo()
+    kept = await _assign(repo).execute(
+        from_agent_id=1, to_agent_id=2, title="研究白酒", brief="只看高端"
+    )
+    await _assign(repo).execute(from_agent_id=3, to_agent_id=4, title="复盘半导体")
+    await task_uc.AcceptTask(repo).execute(agent_id=2, task_id=kept["task"]["id"])
+
+    by_status = await task_uc.ListAllTasks(repo).execute(status="accepted")
+    assert [item["id"] for item in by_status["items"]] == [kept["task"]["id"]]
+
+    by_title = await task_uc.ListAllTasks(repo).execute(q="半导体")
+    assert [item["title"] for item in by_title["items"]] == ["复盘半导体"]
+
+    # brief 也参与搜索，否则后台按「高端」找不到只看高端的活
+    by_brief = await task_uc.ListAllTasks(repo).execute(q="高端")
+    assert [item["id"] for item in by_brief["items"]] == [kept["task"]["id"]]
+
+
+@pytest.mark.asyncio
+async def test_admin_board_rejects_unknown_status() -> None:
+    with pytest.raises(InvalidArgument) as exc:
+        await task_uc.ListAllTasks(FakeTaskRepo()).execute(status="archive")
+
+    assert exc.value.code == "task.invalid_status"

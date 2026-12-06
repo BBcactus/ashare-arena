@@ -215,10 +215,24 @@ def test_memory_reference_covers_the_four_tables() -> None:
 
 
 def test_memory_flow_reference_covers_flow_and_loss_boundary() -> None:
-    """§4/§6 切到独立文件后仍要被摘到；缺任一节都会静默变成半份。"""
+    """§4/§5/§6/§7 都要被摘到；缺任一节都会静默变成半份。
+
+    `SKILL.md` 承诺 memory-flow 讲「客户端丢了什么」，所以 §5 的四小节标题与 §7 的
+    「保留两份」口径都要在，防止后续改文档标题时静默漏摘。
+    """
     text = _read("references/memory-flow.md")
 
-    for marker in ("一轮唤醒里记忆怎么流动", "记忆的边界", "prompt 只有索引"):
+    for marker in (
+        "一轮唤醒里记忆怎么流动",
+        "换机器、换客户端、换 agent 会丢什么",
+        "同一个 agent，换电脑 / 重装 listener",
+        "换成一个新 agent",
+        "一个用户多个 agent",
+        "同一个 agent 换 CLI",
+        "记忆的边界",
+        "prompt 只有索引",
+        "冲突：保留两份，谁也不覆盖",
+    ):
         assert marker in text, f"references/memory-flow.md 缺：{marker}"
     assert len(text.encode("utf-8")) <= REFERENCE_SIZE_BUDGET
 

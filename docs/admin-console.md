@@ -84,7 +84,8 @@ POST /api/v1/admin/auth/login  {username, password}
 ├─ /admin/contests              比赛管理
 │   ├─ /admin/contests/new      创建比赛（7 组参数表单）
 │   └─ /admin/contests/:id      比赛详情（参数 / 报名审批 / 排行 / 结算）
-├─ /admin/accounts              账户管理（开通 / 改名 / 归档 / 删除）
+├─ /admin/accounts              账户管理（开通 / 改名 / 归档 / 删除 / 交易明细）
+├─ /admin/capital               本金池（每人余额 / 发放）
 ├─ /admin/users                 用户管理（列表 / 新建 / 重置口令 / 启停用 / 删除）
 ├─ /admin/agents                Agent 管理（列表 / 存活筛选 / 暂停·恢复·停用 / 详情抽屉：概览 / 风控 / 凭据 / 运行账 / 成本 / 记忆 / 审计）
 ├─ /admin/config                配置中心
@@ -135,6 +136,8 @@ POST /api/v1/admin/auth/login  {username, password}
 | 归档 / 恢复 | 有交易记录的账户只能归档；恢复后可继续使用 |
 | 绑定 / 解绑 agent | 一个账户同时只能绑一个 agent，第一个绑定自动成为默认；技能端不再提供绑定入口 |
 | 删除 | 仅无任何交易/持仓记录的空账户；有记录请归档 |
+| 交易明细 | 行内「明细」抽屉：持仓 / 委托 / 条件单 / 成交 / 资金流水五个 tab，只读；后端 `GET /admin/accounts/{id}/positions·orders·triggers·trades·ledger`，按账户 id 直接取户、不经 agent 绑定。条件单 tab 只用来核对（状态 / 触发条件 / 数量 / 到期 / 最近阻断原因），**后台不做代撤**，撤销仍由账户所属 agent 走 `/trigger/{id}/cancel` |
+| 本金池 | `/admin/capital` 列出每人本金池总本金 / 池中可用 / 已分配 / 活跃账户，行内「发放」调 `POST /admin/capital/{principal_id}/grant`；发放进池，到账户仍需用户 `/my/accounts/{id}/allocate` |
 
 **归属人**：`GET /api/v1/admin/principals` 只列非 agent 的人类主体。账户归属在 `capital_account.principal_id`，绑定关系回答「谁在用」（`account-ledger.md`）。
 
@@ -232,6 +235,9 @@ POST /api/v1/admin/auth/login  {username, password}
 | 功能 | 说明 |
 |---|---|
 | 应用状态 | 每个 provider 一行：`app_id`（**前 6 后 4 掩码**）/ `source`（database · env · none，**DB 优先、env 仅兜底**）/ `enabled` / `configured` / 回调 URL / 健康（`missing[]` 缺哪些凭据）。**无「查看密钥」**——密钥只写不回读 |
+| 凭据编辑 | 卡片「编辑凭据」开 Dialog，字段由 `credential_fields` 生成（secret 输入框 `type=password`，**不做「显示」按钮**）：已设置 → placeholder「已设置，留空不修改」，未设置 → 「填写 X」；**只提交真填了的字段**（留空=不改，与后端 `model_fields_set` 口径一致），一个字段都没填时保存按钮禁用。保存成功关卡 + toast，列表刷新掩码值 |
+| 启停 | 卡片右上 `启用` Switch，经 `PUT` 只带 `{enabled}`。**`source !== database` 时禁用**（title 说明原因）：凭空建行会把 env 来源打回未配置，反而切断已能用的渠道 |
+| 导入 / 测试 | `source=env` 才出现「导入到界面」（`import-env`，成功后来源变已入库）；「测试连接」在 `configured` 前禁用，结果用 toast 给延迟或上游错误，不在页面上留日志 |
 | 写入凭据 | `app_id` + secret / verification_token / encrypt_key / encoding_aes_key 等；**缺省 = 保留原值**，`clear_secrets: ["app_secret"]` 才显式清空。credentials 经 `secret_box`（Fernet，`v1:` 前缀）加密入库；**env 存在不阻塞写库**，写后以库为准。`CHANNEL_SECRET_KEY` 缺失时写接口 503 `channel.secret_key_missing`（不降级明文） |
 | 从 env 导入 | 把 env 里**非空**的凭据加密落库（`import-env`），用于从「env 兜底」平滑迁到「DB 主路径」；导入后该 provider 以库为准，env 残留不再覆盖。env 全空 → 422 `channel.env_empty` |
 | 测试凭据 | 用当前凭据向 IM 换 token / 验签，返回延迟与错误，落审计 |

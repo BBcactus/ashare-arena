@@ -102,6 +102,8 @@ from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import combine_cn, now_cn, now_utc, to_beijing_iso, trade_date_of
+from app.trading.application import rules as rules_uc
+from app.trading.infrastructure.sql_repository import trading_repo_scope
 
 router = APIRouter(
     prefix="/api/v1", tags=["auth"],
@@ -394,6 +396,24 @@ async def my_agent_tools(user: UserDep, agent_id: UUID):
             "tools": tools,
         }
     )
+
+
+@router.get("/my/agents/{agent_id}/rules")
+async def my_agent_rules(user: UserDep, agent_id: UUID):
+    """这个 agent 自己设的交易规则（`rule_add` 那套下单前硬约束）。
+
+    与账户规则（`/my/accounts/{id}/rules`，owner 可改）分工不同：这里读的是 agent
+    复盘出来的纪律，owner 只看不改——改由 agent 自己 `rule_add` / `rule_remove`，
+    否则「谁定的纪律谁负责」会被 owner 的鼠标冲掉。不是自己的 agent 一律 404。
+    """
+    async with session_scope() as session:
+        # 归属校验在 SQL 里：不是自己的 id 直接 404，不泄露存在性
+        agent = await GetMyAgent(SqlIdentityRepository(session)).execute(
+            user.user.id, agent_id
+        )
+    async with trading_repo_scope() as repo:
+        rules = await rules_uc.list_rules(repo, agent_id=agent.id)
+    return api_ok({"agent_id": agent.id, **rules_uc.rules_payload(rules)})
 
 
 @router.get("/my/agents/{agent_id}/history")

@@ -387,6 +387,29 @@ export const TRIGGER_STATUS_LABEL: Record<TriggerStatus, string> = {
   rejected: "已拒绝",
 };
 
+/** 触发单种类（`TriggerKind`）：OCO 两腿是同一组止盈止损的左/右腿。 */
+export type TriggerKind =
+  | "stop_loss"
+  | "take_profit"
+  | "oco_stop"
+  | "oco_profit"
+  | "conditional";
+
+export const TRIGGER_KIND_LABEL: Record<TriggerKind, string> = {
+  stop_loss: "止损",
+  take_profit: "止盈",
+  oco_stop: "止损腿",
+  oco_profit: "止盈腿",
+  conditional: "价格条件",
+};
+
+/** 可以手动撤销的状态（`cancel_trigger` 只收这几个；`firing` 之后要等子单）。 */
+export const TRIGGER_STATUS_CANCELLABLE: readonly TriggerStatus[] = [
+  "pending_fill",
+  "armed",
+  "paused",
+];
+
 /** 买卖方向（`trading/domain/models.py` 的委托 `side`）。 */
 export type OrderSide = "buy" | "sell";
 

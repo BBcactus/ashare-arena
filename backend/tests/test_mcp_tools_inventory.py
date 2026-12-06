@@ -34,7 +34,9 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-02 行情观测补齐 depth_get / speed_get / sector_speed_get：78 → 81。
 #: 2026-12-05 记忆检索 memory_search（自主进化 Phase 3 片 C）：81 → 82。
 #: 2026-12-05 自主进化片 B 新增 agent 自设交易规则 rule_add / rule_list / rule_remove：82 → 85。
-EXPECTED_TOOL_COUNT = 85
+#: 2026-12-07 审计缺口 #1 新增「为什么没叫醒我」查询 wake_skip_list：85 → 86。
+#: 2026-12-07 审计缺口 #12 新增相对强度 relative_strength_get（单票 + 榜单）：86 → 87。
+EXPECTED_TOOL_COUNT = 87
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -52,6 +54,10 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "rule_add": ("POST", "/api/v1/rules"),
     "rule_list": ("GET", "/api/v1/rules"),
     "rule_remove": ("DELETE", "/api/v1/rules/{rule_id}"),
+    # 审计缺口 #1：agent 自己查 subscription_skip（为什么没叫醒我）
+    "wake_skip_list": ("GET", "/api/v1/agent/wake-skips"),
+    # 审计缺口 #12：相对强度（个股 + 榜单同一工具的个股分支）
+    "relative_strength_get": ("GET", "/api/v1/market/relative-strength/{code}"),
     "emotion_get": ("GET", "/api/v1/market/emotion"),
     "limit_up_ladder_get": ("GET", "/api/v1/market/limit-up-ladder"),
     "auction_get": ("GET", "/api/v1/market/auction"),
@@ -106,6 +112,7 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "speed_get": {"code": "600519"},
     "sector_speed_get": {"code": "BK0475"},
     "stock_get": {"code": "600519"},
+    "relative_strength_get": {"code": "600519"},
     "sector_members_get": {"code": "BK0475"},
     "seal_snapshot_get": {"code": "002199"},
     "agenda_done": {"agenda_id": 1},
@@ -189,7 +196,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 85
+    assert EXPECTED_TOOL_COUNT == 87
 
 
 async def test_all_new_tools_registered() -> None:
@@ -313,6 +320,34 @@ async def test_default_params(calls: _Recorder) -> None:
     assert calls.calls[-1]["params"] == {"limit": 50}
     await mcp_server.watchlist_get()
     assert calls.calls[-1]["params"] == {}
+
+
+async def test_relative_strength_get_branches(calls: _Recorder) -> None:
+    """一工具两粒度：给 code 走单票、不给走榜单；分页参数只属于榜单分支。"""
+    await mcp_server.relative_strength_get(code="600519")
+    assert calls.calls[-1]["path"] == "/api/v1/market/relative-strength/600519"
+    assert calls.calls[-1]["params"] == {"window": 20, "benchmark": "hs300"}
+
+    await mcp_server.relative_strength_get(
+        code="600519", window=60, benchmark="sector", sector="BK0475"
+    )
+    assert calls.calls[-1]["params"] == {
+        "window": 60,
+        "benchmark": "sector",
+        "sector": "BK0475",
+    }
+
+    await mcp_server.relative_strength_get(
+        window=20, benchmark="sh", direction="asc", page=2, page_size=50
+    )
+    assert calls.calls[-1]["path"] == "/api/v1/market/relative-strength-ranking"
+    assert calls.calls[-1]["params"] == {
+        "window": 20,
+        "benchmark": "sh",
+        "direction": "asc",
+        "page": 2,
+        "page_size": 50,
+    }
 
 
 async def test_ranking_keeps_rest_pagination_envelope(calls: _Recorder) -> None:

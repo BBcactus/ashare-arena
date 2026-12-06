@@ -14,8 +14,10 @@ import { Markdown } from "@/components/ui/markdown";
 import { AgentRecordSheet, RecordField, RecordSection, formatRecordTime, durationText } from "@/components/agents/agent-record-sheet";
 import { AdminAgentAutonomyTab } from "@/pages/admin/AdminAgentAutonomyTab";
 import { AdminAgentChannelsTab } from "@/pages/admin/AdminAgentChannelsTab";
+import { AdminAgentOutputsTab } from "@/pages/admin/AdminAgentOutputsTab";
 import { AdminAgentMemoryTab } from "@/pages/admin/AdminAgentMemoryTab";
 import { AdminAgentSubscriptionsTab } from "@/pages/admin/AdminAgentSubscriptionsTab";
+import { AdminAgentRulesTab } from "@/pages/admin/AdminAgentRulesTab";
 import { AdminAgentToolsTab } from "@/pages/admin/AdminAgentToolsTab";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
@@ -1091,6 +1093,7 @@ const AGENT_DETAIL_TABS = [
   "mandate",
   "tools",
   "subscriptions",
+  "outputs",
   "channels",
   "apikeys",
   "runs",
@@ -1165,6 +1168,8 @@ export function AdminAgentDetailPage() {
             <TabsTrigger value="mandate">风控</TabsTrigger>
             <TabsTrigger value="tools">工具</TabsTrigger>
             <TabsTrigger value="subscriptions">订阅</TabsTrigger>
+            <TabsTrigger value="outputs">产出</TabsTrigger>
+            <TabsTrigger value="rules">规则</TabsTrigger>
             <TabsTrigger value="channels">渠道</TabsTrigger>
             <TabsTrigger value="apikeys">凭据</TabsTrigger>
             <TabsTrigger value="runs">运行账</TabsTrigger>
@@ -1186,6 +1191,12 @@ export function AdminAgentDetailPage() {
             </TabsContent>
             <TabsContent value="subscriptions" className="mt-0">
               <AdminAgentSubscriptionsTab agentId={detail.data.id} />
+            </TabsContent>
+            <TabsContent value="outputs" className="mt-0">
+              <AdminAgentOutputsTab agentId={detail.data.id} />
+            </TabsContent>
+            <TabsContent value="rules" className="mt-0">
+              <AdminAgentRulesTab agentId={detail.data.id} />
             </TabsContent>
             <TabsContent value="channels" className="mt-0">
               <AdminAgentChannelsTab agentId={detail.data.id} />

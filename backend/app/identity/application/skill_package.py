@@ -6,7 +6,7 @@
 description，agent 不会主动用它。
 
 四条构建约束：
-- **正文要瘦**：`SKILL.md` 每次加载都进上下文，85 个工具的全量说明放 `references/`；
+- **正文要瘦**：`SKILL.md` 每次加载都进上下文，87 个工具的全量说明放 `references/`；
 - **references 按场景拆**：单份不超过 `REFERENCE_SIZE_BUDGET`（10KB ≈ 3k token），
   agent 按 `tools-index.md` 的路由只读需要的那一份，不把全量工具书塞进上下文；
 - **构建期现取**：references 读 `docs/`、打法与角色读种子数据、安装脚本读 listener 模块，
@@ -152,13 +152,20 @@ def _render_trading_discipline(root: Path | None) -> str:
         "二、下单前置 7 项",
         "三、账户 mandate",
         "五·补、auto_level 授权档位",
+        "五·补五、agent 自设交易规则（2026-12-05 落地，片 B）",
         "七、风控四道关",
         "八、防跑偏铁律",
     ):
         section = _section(risk, heading) if risk else ""
         if section:
             # 账户章节后半是服务端实现沿革，技能只需字段表及拒单口径。
-            parts += [section.split("\n### ", 1)[0] if heading == "三、账户 mandate" else section, ""]
+            if heading == "三、账户 mandate":
+                section = section.split("\n### ", 1)[0]
+            # 规则章节的「检查位置/存储/测试」是服务端实现细节：agent 只需要规则表与
+            # 「只拦 BUY、只能收紧」，多两行会把 references 顶出 10KB 预算。
+            if heading.startswith("五·补五"):
+                section = section.split("\n- **检查位置**", 1)[0]
+            parts += [section, ""]
     if len(parts) <= 4:
         logger.warning("skill package: trading-discipline.md 没摘到任何章节")
         parts.append("见 `docs/risk-control.md`。\n")
@@ -188,6 +195,12 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "打板细节、板块成分与名称解析",
         "板块成分股（谁还没涨）、把名称换成代码、看单票封单是变厚还是变薄（打板质量）",
         "`sector_members_get` `stock_get` `seal_snapshot_get`",
+    ),
+    (
+        "tools-relative-strength.md",
+        "相对强度",
+        "看个股相对大盘/板块的强弱、分位与位次；判断是「真强」还是跟涨",
+        "`relative_strength_get`",
     ),
     (
         "tools-account-config.md",
@@ -250,6 +263,12 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "打板细节工具（板块成分 / 名称解析 / 封单时序）",
         "板块成分股、名称→代码、单票封单时序。",
         ("三之三、打板细节",),
+    ),
+    (
+        "tools-relative-strength.md",
+        "相对强度工具",
+        "个股相对大盘/行业板块的强弱、分位与位次。",
+        ("三之四、相对强度",),
     ),
     (
         "tools-account-config.md", "账户所有者配置工具", "连接账户配置 MCP 时阅读。",
@@ -440,15 +459,25 @@ def _render_memory(root: Path | None) -> str:
 
 
 def _render_memory_flow(root: Path | None) -> str:
-    """记忆流动与丢失边界：一次唤醒里写读顺序、换机器/换 agent 丢什么。"""
+    """记忆流动与丢失边界：一轮唤醒里读写什么、换机器/换客户端/换 agent 丢什么、冲突怎么保留。
+
+    `SKILL.md` 对这份的承诺是「一轮里记忆怎么流动、客户端丢了什么」，所以 §5（换机器/换客户端/
+    换 agent 会丢什么，含 listener 重装、换 agent、一用户多 agent、换 CLI 四小节）与 §7（冲突
+    保留两份）必须摘进来——只摘 §4/§6 会让承诺与内容对不上。
+    """
     memory = _read_doc(root, "agent-memory.md")
     parts = [
         "# 记忆流动与丢失边界",
         "",
-        "> 摘自 `docs/agent-memory.md` §4/§6；四张表各存什么见 `references/memory.md`。",
+        "> 摘自 `docs/agent-memory.md` §4/§5/§6/§7；四张表各存什么见 `references/memory.md`。",
         "",
     ]
-    for heading in ("4. 一轮唤醒里记忆怎么流动", "6. 记忆的边界"):
+    for heading in (
+        "4. 一轮唤醒里记忆怎么流动",
+        "5. 换机器、换客户端、换 agent 会丢什么",
+        "6. 记忆的边界",
+        "7. 冲突：保留两份，谁也不覆盖",
+    ):
         section = _section(memory, heading) if memory else ""
         if section:
             parts += [section, ""]

@@ -6,6 +6,8 @@ import {
   type ContextSessionListParams,
 } from "@/lib/context-audit";
 import { promptListSearch, type AdminPromptListParams } from "@/lib/prompt-audit";
+import type { AccountRules } from "@/lib/account-types";
+import type { TradeRulesPayload } from "@/lib/trade-rule-format";
 import type {
   Contest,
   ContestDuration,
@@ -13,7 +15,19 @@ import type {
   ContestStatus,
 } from "@/lib/competition-types";
 import type { AgentMemoryGraph, MemoryStatus } from "@/lib/memory-graph";
-import type { PaginationMeta } from "@/lib/types";
+import type {
+  AgentOutputDetail,
+  AgentOutputsFact,
+  OutputKind,
+} from "@/lib/agent-types";
+import type { AgentTaskItem } from "@/lib/user-queries";
+import type {
+  OrderItem,
+  PaginationMeta,
+  PositionItem,
+  TradeItem,
+  TriggerItem,
+} from "@/lib/types";
 import type { AgentMemoryFileDetail } from "@/lib/user-auth";
 
 export class AdminApiError extends Error {
@@ -183,6 +197,8 @@ export interface AdminAccount {
   bound_agent_ids: AgentId[];
   contest_id: number | null;
   owner_agent_id: AgentId | null;
+  /** 账户硬约束（板块 / 仓位 / 打法 / 禁买），后端列表已返回。 */
+  rules: AccountRules;
 }
 
 export interface AdminPrincipalOption {
@@ -217,6 +233,33 @@ export function renameAdminAccount(accountId: AccountId, name: string) {
   return adminRequest<AdminAccount>("PATCH", `/admin/accounts/${accountId}`, {
     name,
   });
+}
+
+/** 账户硬约束的补丁：只传要改的字段，`[]` 是显式清空。 */
+export interface AdminAccountRulesInput {
+  max_position_pct?: number;
+  max_gross_pct?: number;
+  max_daily_loss_pct?: number;
+  max_trades_per_day?: number;
+  allowed_boards?: string[];
+  allowed_playbooks?: string[];
+  forbidden?: string[];
+}
+
+export function updateAdminAccountRules(
+  accountId: AccountId,
+  input: AdminAccountRulesInput
+) {
+  return adminRequest<AdminAccount>(
+    "PATCH",
+    `/admin/accounts/${accountId}/rules`,
+    input
+  );
+}
+
+/** agent 自设交易规则（后台只读）：后台解释「为什么被 agent 自己的纪律拒了」。 */
+export function listAdminAgentRules(agentId: AgentId) {
+  return adminRequest<TradeRulesPayload>("GET", `/admin/agents/${agentId}/rules`);
 }
 
 export function archiveAdminAccount(accountId: AccountId) {
@@ -265,6 +308,118 @@ export function deleteAdminAccount(accountId: AccountId) {
     "DELETE",
     `/admin/accounts/${accountId}`
   );
+}
+
+/* ---------------- 账户交易明细（只读，/admin/accounts/{id}/*） ---------------- */
+
+/** 读接口的统一四段外壳；`fact.items` 是列表，其余是账户回显。 */
+export interface AdminTradeFact<T> {
+  fact: {
+    items: T[];
+    count: number;
+    account_id: AccountId;
+    account_name: string;
+    source?: string;
+    contest_id?: number | null;
+  };
+  gap: string | null;
+  evidence: string | null;
+  as_of: string | null;
+}
+
+export interface AdminLedgerEntry {
+  id: number;
+  trade_date: string;
+  type: string;
+  delta_cash: string;
+  delta_qty: number;
+  balance_after: string;
+  ref_id: number | null;
+  note: string;
+}
+
+export function listAdminAccountPositions(accountId: AccountId) {
+  return adminRequest<AdminTradeFact<PositionItem>>(
+    "GET",
+    `/admin/accounts/${accountId}/positions`
+  );
+}
+
+export function listAdminAccountOrders(
+  accountId: AccountId,
+  options: { status?: string[]; limit?: number } = {}
+) {
+  const params = new URLSearchParams();
+  for (const status of options.status ?? []) params.append("status", status);
+  params.set("limit", String(options.limit ?? 100));
+  return adminRequest<AdminTradeFact<OrderItem>>(
+    "GET",
+    `/admin/accounts/${accountId}/orders?${params.toString()}`
+  );
+}
+
+/** 任一账户的条件单/保护单（只读；撤销走 agent 通道，后台不做代撤）。 */
+export function listAdminAccountTriggers(
+  accountId: AccountId,
+  options: { status?: string[]; limit?: number } = {}
+) {
+  const params = new URLSearchParams();
+  for (const status of options.status ?? []) params.append("status", status);
+  params.set("limit", String(options.limit ?? 100));
+  return adminRequest<AdminTradeFact<TriggerItem>>(
+    "GET",
+    `/admin/accounts/${accountId}/triggers?${params.toString()}`
+  );
+}
+
+export function listAdminAccountTrades(accountId: AccountId, limit = 100) {
+  return adminRequest<AdminTradeFact<TradeItem>>(
+    "GET",
+    `/admin/accounts/${accountId}/trades?limit=${limit}`
+  );
+}
+
+export function listAdminAccountLedger(accountId: AccountId, limit = 100) {
+  return adminRequest<{
+    entries: AdminLedgerEntry[];
+    account_id: AccountId;
+    account_name: string;
+  }>("GET", `/admin/accounts/${accountId}/ledger?limit=${limit}`);
+}
+
+/* ---------------- 用户本金池（/admin/capital） ---------------- */
+
+export interface AdminCapitalRow {
+  principal_id: PrincipalId;
+  display_name: string;
+  total_capital: number;
+  available_capital: number;
+  allocated_capital: number;
+  active_accounts: number;
+}
+
+export function listAdminCapital(q = "") {
+  const query = q ? `?q=${encodeURIComponent(q)}` : "";
+  return adminRequest<{ items: AdminCapitalRow[]; count: number }>(
+    "GET",
+    `/admin/capital${query}`
+  );
+}
+
+export function grantAdminCapital(input: {
+  principal_id: PrincipalId;
+  amount: number;
+  note: string;
+}) {
+  return adminRequest<{
+    principal_id: PrincipalId;
+    total_capital: number;
+    available_capital: number;
+    transfer_id: number;
+  }>("POST", `/admin/capital/${input.principal_id}/grant`, {
+    amount: input.amount,
+    note: input.note,
+  });
 }
 
 /* ---------------- 用户管理（/admin/users） ---------------- */
@@ -3117,6 +3272,34 @@ export interface AdminChannelAppList {
   callback_base_is_internal: boolean;
 }
 
+/**
+ * `PUT /admin/channels/apps/{provider}` 的写体（设计 §4.2）。只传要改的字段：
+ * 非密文字段缺省=保留、空串=清空；密文字段缺省或空串=保留旧密文，清空走 `clear_secrets`。
+ */
+export interface AdminChannelAppWriteBody {
+  app_id?: string;
+  corp_id?: string;
+  agent_id?: string;
+  app_secret?: string;
+  secret?: string;
+  verification_token?: string;
+  encrypt_key?: string;
+  encoding_aes_key?: string;
+  token?: string;
+  enabled?: boolean;
+  callback_override?: string;
+  clear_secrets?: string[];
+}
+
+/** `POST /admin/channels/apps/{provider}/test` 的结果：只换 token，不写库。 */
+export interface AdminChannelAppTestResult {
+  provider: string;
+  ok: boolean;
+  error_code: string | null;
+  message: string;
+  latency_ms: number | null;
+}
+
 export interface AdminChannelBinding {
   id: number;
   provider: string;
@@ -3189,6 +3372,24 @@ export interface AdminChannelStatus {
 
 export function fetchAdminChannelApps() {
   return adminRequest<AdminChannelAppList>("GET", "/admin/channels/apps");
+}
+
+/** 写凭据 / 启停（只传改动字段；secret 留空=保留，不回显明文）。 */
+export function updateAdminChannelApp(provider: string, body: AdminChannelAppWriteBody) {
+  return adminRequest<AdminChannelApp>("PUT", `/admin/channels/apps/${provider}`, body);
+}
+
+/** 把 .env 里的凭据一次性加密入库（幂等）；之后以库为准。 */
+export function importAdminChannelAppEnv(provider: string) {
+  return adminRequest<AdminChannelApp>("POST", `/admin/channels/apps/${provider}/import-env`);
+}
+
+/** 拿凭据去换一次 token，验证配置是否可用（不写库）。 */
+export function testAdminChannelApp(provider: string) {
+  return adminRequest<AdminChannelAppTestResult>(
+    "POST",
+    `/admin/channels/apps/${provider}/test`
+  );
 }
 
 export function fetchAdminChannelBindings(query: AdminChannelBindingQuery = {}) {
@@ -3437,5 +3638,62 @@ export function deleteAdminAgentChannelBinding(agentId: string, bindingId: numbe
   return adminRequest<{ binding: AdminAgentChannelBinding }>(
     "DELETE",
     `/admin/agents/${agentId}/channels/bindings/${bindingId}`
+  );
+}
+
+// ------------------------------------------------------------ agent 产出 / 任务板（只读）
+//
+// 后台这两个视角是「看别人干了什么」，不做归属校验、不带写入口；数据源与用户侧
+// 同一套用例，只是换了 admin 鉴权与 `/admin` 前缀。类型直接复用领域 payload，
+// 避免 admin 再维护一份会漂移的影子接口。
+
+/** 任一 agent 的产出索引（不含正文，带 160 字摘要）。 */
+export function fetchAdminAgentOutputs(
+  agentId: string,
+  query: { kind?: OutputKind; q?: string; limit?: number } = {}
+) {
+  const search = new URLSearchParams();
+  if (query.kind) search.set("kind", query.kind);
+  if (query.q) search.set("q", query.q);
+  if (query.limit != null) search.set("limit", String(query.limit));
+  const suffix = search.toString();
+  return adminRequest<{ fact: AgentOutputsFact | null; gap: string | null }>(
+    "GET",
+    `/admin/agents/${agentId}/outputs${suffix ? `?${suffix}` : ""}`
+  );
+}
+
+/** 产出详情（带正文）。纯数字 slug 由后端按 id 取。 */
+export function fetchAdminAgentOutput(agentId: string, slug: string) {
+  return adminRequest<{ fact: AgentOutputDetail | null; gap: string | null }>(
+    "GET",
+    `/admin/agents/${agentId}/outputs/${encodeURIComponent(slug)}`
+  );
+}
+
+export interface AdminAgentTaskBoard {
+  items: AgentTaskItem[];
+  count: number;
+  total: number;
+  status: string | null;
+  pagination?: PaginationMeta;
+}
+
+/** 跨 agent 派活与回执（全平台一张板，按创建时间倒序）。 */
+export function listAdminAgentTasks(query: {
+  status?: string;
+  q?: string;
+  page?: number;
+  page_size?: number;
+} = {}) {
+  const search = new URLSearchParams();
+  if (query.status) search.set("status", query.status);
+  if (query.q) search.set("q", query.q);
+  if (query.page != null) search.set("page", String(query.page));
+  if (query.page_size != null) search.set("page_size", String(query.page_size));
+  const suffix = search.toString();
+  return adminRequest<{ fact: AdminAgentTaskBoard | null; gap: string | null }>(
+    "GET",
+    `/admin/agent-tasks${suffix ? `?${suffix}` : ""}`
   );
 }
