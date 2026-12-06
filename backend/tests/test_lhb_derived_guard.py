@@ -22,8 +22,11 @@ from sqlalchemy import delete, select
 from app.marketdata.application.sync import SyncLhb
 from app.marketdata.domain.models import LhbDetail
 from app.marketdata.infrastructure import models as orm
+from app.marketdata.infrastructure.container import market_repo_scope
+from app.marketdata.infrastructure.db_snapshot import DbSnapshotAdapter
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.shared.infra.db import session_scope
+from scripts.backfill_lhb_derived import recompute_day
 
 LOOP_SCOPE = "session"
 
@@ -440,3 +443,139 @@ async def test_target_day_batch_still_rewrites_target_derived_rows():
         assert result.fact["market"] == 1
     finally:
         await _cleanup()
+
+
+# --------------------------------------------------------------------------- #
+# 重算脚本（backfill_lhb_derived）的席位缺失守卫（P11 复审 P2-1，真库）
+# --------------------------------------------------------------------------- #
+
+SEATLESS_DAY = date(2099, 3, 5)  # 独立探针日，不与上面 PROBE_DAYS 相撞
+
+
+async def _seatless_cleanup() -> None:
+    for model in (
+        orm.LhbRecord,
+        orm.LhbSeat,
+        orm.LhbStockStat,
+        orm.LhbOrg,
+        orm.LhbMarketStat,
+    ):
+        async with session_scope() as session:
+            await session.execute(delete(model).where(model.trade_date == SEATLESS_DAY))
+            await session.commit()
+
+
+async def _probe_org_rows() -> list[tuple[str, Decimal]]:
+    async with session_scope() as session:
+        return list(
+            (
+                await session.execute(
+                    select(orm.LhbOrg.code, orm.LhbOrg.buy_amt).where(
+                        orm.LhbOrg.trade_date == SEATLESS_DAY
+                    )
+                )
+            ).all()
+        )
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_backfill_skips_seat_missing_day_instead_of_clearing_it():
+    """record 有行、lhb_seat 无行的日期：重算必须跳过，既有派生行原样保留。
+
+    复现（P11 复审对抗报告 §2.3）：旧守卫只看「派生三元组全空」——这种日 primary 存在、
+    `stats` 非空但 `orgs=[]`，`--apply` 会把该日 `lhb_org` 整日删空（样例 74→0 行）、
+    stock/market 金额列抹成 NULL，还打印成功、退出码 0。本用例断言派生行保留 +
+    skip 原因点名「席位缺失」，旧实现必红（org 行被删、skipped 为 None）。
+
+    守卫在写库 scope 打开之前（结构不变）：跳过时不可能已经动过任何表。
+    """
+    await _require_db()
+    await _seatless_cleanup()
+    try:
+        await _seed(
+            orm.LhbRecord(
+                trade_date=SEATLESS_DAY,
+                trade_id="P1",
+                code=CODE,
+                name="席位缺失探针票",
+                is_primary=True,
+                net_buy=Decimal(1000),
+                buy_inst=Decimal(0),
+                sell_inst=Decimal(0),
+                reason="测试原因",
+                ingested_at=NOW,
+            ),
+            orm.LhbSeat(
+                trade_date=SEATLESS_DAY,
+                trade_id="P1",
+                side="sell",
+                rank=1,
+                code=CODE,
+                seat_name="机构专用",
+                seat_type="inst",
+                buy=Decimal(0),
+                sell=Decimal(777),
+                net=Decimal(-777),
+                ingested_at=NOW,
+            ),
+            _stock_stat(SEATLESS_DAY, CODE, "P1"),
+            orm.LhbOrg(
+                trade_date=SEATLESS_DAY,
+                code=CODE,
+                explanation="机构专用",
+                buy_amt=Decimal(999),  # 特征值：若被整日重写/删空，这行不会原样回来
+                sell_amt=Decimal(0),
+                net_amt=Decimal(999),
+                buy_times=1,
+                sell_times=0,
+                ingested_at=NOW,
+            ),
+            _market(SEATLESS_DAY, 1),
+        )
+        # 模拟「席位采集不完整」：删掉该日 raw 席位行，只留 record。
+        async with session_scope() as session:
+            await session.execute(
+                delete(orm.LhbSeat).where(orm.LhbSeat.trade_date == SEATLESS_DAY)
+            )
+            await session.commit()
+
+        outcome = await recompute_day(
+            SEATLESS_DAY,
+            details_for=DbSnapshotAdapter(session_scope).get_lhb_detail,
+            open_repo=market_repo_scope,
+            apply=True,
+            ingested_at=NOW,
+        )
+
+        assert outcome.skipped is not None, f"席位缺失日不允许直接重写（旧实现会清空），got {outcome}"
+        assert "席位缺失" in outcome.skipped
+        assert "record 1" in outcome.skipped  # 点名 record 条数，供人判断采集缺口
+        assert not outcome.written
+        # 派生行原样保留：特征 org 行仍在且值未变，stock/market 也没被抹。
+        assert await _probe_org_rows() == [(CODE, Decimal(999))]
+        async with session_scope() as session:
+            stock = (
+                await session.execute(
+                    select(orm.LhbStockStat.trade_date).where(
+                        orm.LhbStockStat.trade_date == SEATLESS_DAY
+                    )
+                )
+            ).all()
+            market = (
+                await session.execute(
+                    select(orm.LhbMarketStat.trade_date).where(
+                        orm.LhbMarketStat.trade_date == SEATLESS_DAY
+                    )
+                )
+            ).all()
+            rec = (
+                await session.execute(
+                    select(orm.LhbRecord.trade_id).where(
+                        orm.LhbRecord.trade_date == SEATLESS_DAY
+                    )
+                )
+            ).scalars().all()
+        assert stock and market, "守卫跳过时三张派生表都必须原样保留"
+        assert list(rec) == ["P1"], "raw 不许被动"
+    finally:
+        await _seatless_cleanup()

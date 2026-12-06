@@ -11,6 +11,73 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：org_stats 卖出桶口径修复 + 派生表重算入口（2026-12-06）
+
+- **为什么**：P10 复审登记在 `docs/roadmap.md` 三·六的口径 bug——`lhb_stats.py` 的 `org_stats`
+  对 sell 侧席位累加 `seat.buy` 而非 `seat.sell`，卖出桶装的是卖侧行的买列金额：该列为 0 时
+  表现为 `sell_amt=0`，非 0 时是错误非零值（开发库 sell-only 桶 67 个：33 个为 0、34 个错误
+  非零，最大 ¥200,425,363.11；反例 2026-12-01 `000530`/机构专用 旧值 1,094,391.00）。开工前
+  核实：`lhb_org` 全仓**无读取方**（`app/` / `scripts/` /
+  `frontend/src` / MCP 工具面只有 `replace_lhb_derived` 写路径与测试引用），修复不动任何现查询；
+  `market_stat.inst_net_amt` 直接累加 `seat.net`、`lhb_seat_stats` 走 `repo.lhb_seat_events`
+  （raw `lhb_seat` 行），都不经 `org_stats` 的桶，改口径不影响它们。
+- **改了什么**：
+  - `backend/app/marketdata/application/lhb_stats.py`：`org_stats` sell 桶改累加 `seat.sell`
+    （None 当 0），buy 桶与 `net_amt = buy_amt - sell_amt` 公式不变；docstring 写明两侧金额口径。
+  - `backend/tests/test_lhb_stats.py`：新增 `TestOrgStatsSellBucket` 两条——只出现在卖方的机构席位
+    （`sell=D("2000000")`、`buy=0`）断言 `sell_amt=2000000 / buy_amt=0 / net_amt=-2000000 /
+    sell_times=1`；买卖同现断言两桶各取各的金额（卖方行自带 `buy=150 万` 不能进 sell 桶）。
+    修复前两条先红（`sell_amt` 实际 0 与 1500000）。既有断言无一依赖旧口径：
+    `inst_org.sell_amt==D(0)` 那条席位只在买方列表里，修复后仍成立，未改任何旧断言。
+  - `backend/scripts/backfill_lhb_derived.py`（新增）：从 raw 重算三张日派生表的入口，形态照
+    `backfill_lhb_seat_stats.py`（argparse / `--since/--until` 闭区间 / 默认 dry-run / `--apply`
+    才写库 / 逐日行数与失败点名）。重建复用 agent 工具面同一条读库链路
+    `DbSnapshotAdapter.get_lhb_detail`——`lhb_record` 存了 `is_primary` 与全部标量列、
+    `lhb_seat` 存了 side/rank/buy/sell/net，`is_primary`/side/金额均从列还原（**数值等价**：
+    金额按 `numeric(18,2)` 标度读回，jsonb 里的金额字面量可能 `x.0`→`x.00`，数值相等）；
+    派生 `derive_lhb` 后走 `replace_lhb_derived` 整日重写，raw 两表绝不写。空明细 / 零 primary /
+    重建抛 `DataUnavailable` / **record 有行但重建明细席位总数为 0（席位缺失，采集可能不完整）**
+    的日期跳过并打印原因（同 `SyncLhb` 的 `no_target_rows`/`seats_empty` 可见性，不静默删空）；
+    候选日全部被跳过、或窗口内任一日失败（部分成功也算失败，不是「全失败才算红」）时退出码
+    非 0。dry-run 逐日打印「将写行数 vs 库内既有行数」的计数差，
+    幂等（差 0）可直接观察。`--apply` 会刷新该日派生行的 `ingested_at`（= 重算时刻，预期行为）。
+  - `backend/tests/test_backfill_lhb_derived.py`（新增 18 条纯单测，不连库）：窗口过滤闭区间且升序、
+    dry-run 假 repo 记录到零次写（把写库挪出 `apply` 判断会红）、`--apply` 单日恰好一次
+    `replace_lhb_derived` 且 org 行带修复后金额、四类跳过分支均不写库（含席位缺失）、
+    计数差文案与退出码判据（全跳过必非 0、任一日失败必非 0、部分成功不红、空窗口为 0）。
+  - `backend/tests/test_lhb_derived_guard.py`（真库，2099 探针日）：新增席位缺失守卫用例——
+    record 有行、删掉该日 `lhb_seat` 后 `--apply`，既有派生行必须原样保留并点名「席位缺失」；
+    守卫关掉（旧实现）时该日被整日重写清空 → 红。
+  - 文档：`docs/data-model.md` 修 `lhb_org` 字段口径（`explanation` 实为席位名而非上榜原因、
+    买卖桶金额、`ratio`/`is_primary` 恒空/恒真现状）并写明「每日同步只重写当天、派生口径改动
+    不会自动作用到历史日，重算入口是 backfill_lhb_derived.py」；`docs/roadmap.md` 三·六该条
+    改「已修 + 重算方案」。
+- **历史重算（开发库实操）**：先 `pg_dump` 备份三表到 `/tmp/p11-derived-backup.sql`。dry-run
+  列出 5 个交易日（2026-11-30~12-04，开发库 raw 全覆盖），逐日个股/营业部/市场统计行数与库里
+  既有派生行数一致（桶键不变，验证重建口径）；`--apply` 后 `lhb_org` 总行数 431 不变、
+  `sell_amt` 非零行 256→386（余 45 行 = 44 只在买入侧 + 1 真库 sell=0），逐日非零行数
+  43/59/51/50/53 → 70/93/68/72/83。样例（数字出自真库查询、与 `lhb_seat` 逐字对账）：
+  2026-12-01 `601869`/沪股通专用 `sell_amt` 0.00→705,401,025.52、`net_amt`
+  951,064,233.22→245,663,207.70；2026-12-02 `002436`/深股通专用 `sell_amt`
+  1,322,213,489.15→886,148,846.16。`lhb_stock_stat`（393 行）/`lhb_market_stat`（5 行）行数不变。
+  复核勘误（复审逐列对账）：「不变」指行数与标量列；`lhb_market_stat.top_net[].net_buy` 的
+  jsonb 字面量在 3 个交易日共 8 处发生 `x.0`→`x.00` 的标度变化（数值相等，源于重建经
+  `numeric(18,2)` 读回）；派生三表全部行的 `ingested_at` 刷新为重算时刻（预期行为，raw 采集
+  时点仍在 raw 表）。按响应文本做相等比对的对照需改为按数值比较。
+  幂等实测：对 2026-12-02 再跑一次 `--apply`，行数、非零计数与样例金额逐字不变；
+  写库事务按日独立（每天一个 `market_repo_scope`），已写进脚本 docstring。
+- **验证**：定向 `pytest tests/test_lhb_stats.py tests/test_lhb_derived_guard.py
+  tests/test_lhb_replace_delete_scope.py tests/test_upsert_dedupe_multirow.py
+  tests/test_backfill_lhb_derived.py -q`（真库）→ 96 passed, 1 skipped；全量
+  `ARENA_TEST_ALLOW_EMPTY_DB=1 pytest tests -q` 基线 `cd5a7915` 为 13 failed / 5637 passed，
+  改后 13 failed / 5658 passed（+21 即本片新增用例），失败清单逐条一致、只减不增（13 条均为
+  `test_eastmoney_pool_paging` / `test_pagination_envelope` / `test_sector_flow_paging`
+  既有环境失败，与本片无关）；`ruff check app tests scripts` 仅剩基线既有 6 条
+  （5× EXE001 + 1× B018，均不在本片改动文件），本片文件零新增；
+  `python ../scripts/check_docs.py` 0 error 0 warning；changelog 单调以脚本同一判据
+  （`origin/develop` 提交文本 vs 工作区文件）核对 0 段丢失；`alembic heads` 单头；
+  `git diff --check` 干净。
+
 ### ✅ 已落地：管理后台竞价探活也改窄拉（2026-12-06）
 
 - **为什么**：上一片只收窄了能力探活（`marketdata/infrastructure/probe.py`），管理后台「手动探活」的旧包装
