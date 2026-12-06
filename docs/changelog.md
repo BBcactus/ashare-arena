@@ -11,6 +11,25 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：竞价探活改窄拉（2026-12-06）
+
+- **为什么**：源健康探活在探 `AUCTION` 能力时调 `SinaAuctionAdapter.fetch_auction()` 全市场拉取（约 5400 只 → 约 45 个
+  `hq.sinajs.cn/list=` 请求），而该探活只需验证「源通 + 能返回竞价数据」；其余能力探活（`_probe_daily_kline`/`_probe_minute`）
+  都固定 1 只样例。休市日与每次探活都白拉全市场。
+- **改了什么**：
+  - `backend/app/marketdata/infrastructure/sina_auction.py`：`fetch_auction(codes: Sequence[str] | None = None)`——
+    `None` 仍走 `_resolve_codes()`（全市场，行为不变），传了就只拉这几只，沿用既有分批/解析/失败聚合。
+  - `backend/app/marketdata/infrastructure/probe.py`：`_probe_auction` 先看 `fetch_auction` 是否接受 `codes`（`inspect.signature`），
+    支持窄探的源（新浪）只拉 `AUCTION_PROBE_CODES = ("600519", "300750")`；东财 `clist` 是全市场快照、没有该参数，仍按整市场探，
+    返回串与行为都不变。窄探返回 `竞价快照 N 条（样例 600519/300750）`。
+  - `backend/tests/test_sina_auction_contract.py`：新增「传 codes 只发 1 个请求」与「probe 对两类源分别窄探/整市场探」两条用例。
+  - **不动**：采集路径 `collect_auction.py` 仍全市场、交易日判断不变；端口协议 `AuctionSourcePort` 与 `EastmoneyAuctionAdapter` 无改动
+    （`codes` 可选参数向后兼容）。管理后台旧探活包装 `system/infrastructure/datasource_probe.py` 仍是整市场（手动单次探活
+    非定时问题的源头），未在本片范围内。
+- **验证**：`pytest tests/test_sina_auction_contract.py tests/test_collect_auction.py tests/test_adapter_conformance.py
+  tests/test_source_router.py tests/test_batch_routed_ports.py tests/test_volume_unit_guard.py` 全通过；
+  `ruff check` / `mypy`（改动文件零新增）/ `scripts/check_docs.py` 0 error 0 warning。
+
 ### ✅ 已落地：渠道配置面 · S6a 投递列表 + 手动重投（2026-12-06）
 
 - **为什么**：`event_delivery` 从 item 419 起就是渠道出站的账本，dispatcher 每轮按 `status=delivered` 认领、`_finish` 回执

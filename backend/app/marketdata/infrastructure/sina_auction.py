@@ -220,12 +220,19 @@ class SinaAuctionAdapter:
             response.raise_for_status()
         return parse_auction_text(response.content.decode("gbk", "replace"))
 
-    async def fetch_auction(self) -> list[AuctionTick]:
-        """全市场集合竞价快照（约 45 个请求，并发 ≤ 6）。"""
-        codes = await self._resolve_codes()
-        if not codes:
+    async def fetch_auction(self, codes: Sequence[str] | None = None) -> list[AuctionTick]:
+        """集合竞价快照。
+
+        `codes` 为 None 时拉全市场（约 45 个请求，并发 ≤ 6）；传了只拉这几只
+        （探活用的窄接口，避免休市日或每次探活都全市场白拉）。
+        """
+        if codes is None:
+            resolved = await self._resolve_codes()
+        else:
+            resolved = [normalize_code(code) for code in codes]
+        if not resolved:
             raise DataUnavailable("新浪竞价没有可查询的代码（securities 表为空？）")
-        batches = self._batches(codes)
+        batches = self._batches(resolved)
         started = now_utc()
         results = await asyncio.gather(
             *(self._fetch_batch(batch) for batch in batches), return_exceptions=True

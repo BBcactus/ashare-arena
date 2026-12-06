@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from collections.abc import Awaitable, Callable
 from datetime import date, timedelta
@@ -23,6 +24,8 @@ from app.shared.kernel.errors import DomainError
 from app.shared.kernel.time import now_cn
 
 PROBE_CODES = ("600519", "000001", "300750")
+#: 竞价探活只验证「源通 + 能返回竞价数据」，不拉全市场（见 `_probe_auction`）。
+AUCTION_PROBE_CODES = ("600519", "300750")
 NEWS_PROBE_LIMIT = 5
 DAILY_KLINE_LOOKBACK_DAYS = 30
 
@@ -103,8 +106,21 @@ async def _probe_index_minute(adapter: Any, today: date) -> str:
     return f"上证指数分钟线 {_count(rows)} 根"
 
 
+def _accepts_codes(fetch: Callable[..., Any]) -> bool:
+    """`fetch_auction` 是否接受 `codes` 参数（源之间能窄探的粒度不同）。"""
+    try:
+        return "codes" in inspect.signature(fetch).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 async def _probe_auction(adapter: Any, today: date) -> str:
-    rows = await adapter.fetch_auction()
+    # 新浪能按代码窄探；东财 clist 是全市场快照，没有 codes 参数，只能整市场拉。
+    fetch = adapter.fetch_auction
+    if _accepts_codes(fetch):
+        rows = await fetch(codes=list(AUCTION_PROBE_CODES))
+        return f"竞价快照 {_count(rows)} 条（样例 {'/'.join(AUCTION_PROBE_CODES)}）"
+    rows = await fetch()
     return f"竞价快照 {_count(rows)} 条（源站整市场一次拉取）"
 
 
@@ -264,6 +280,7 @@ class MarketSourceProber:
 
 
 __all__ = [
+    "AUCTION_PROBE_CODES",
     "DAILY_KLINE_LOOKBACK_DAYS",
     "NEWS_PROBE_LIMIT",
     "PROBE_CODES",

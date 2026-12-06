@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 from decimal import Decimal
 
 import httpx
@@ -19,6 +20,7 @@ import pytest
 from app.marketdata.application.source_router import RouteSelector, SourceRouter
 from app.marketdata.domain.source_catalog import BuiltinSourceCatalog, supports_capability
 from app.marketdata.domain.source_health import InMemorySourceHealthStore
+from app.marketdata.infrastructure.probe import _probe_auction
 from app.marketdata.infrastructure.sina_auction import (
     BATCH_SIZE,
     MAX_CONCURRENCY,
@@ -194,6 +196,48 @@ async def test_empty_codes_raises_unavailable() -> None:
 
     with pytest.raises(DataUnavailable):
         await adapter.fetch_auction()
+
+
+@pytest.mark.asyncio
+async def test_fetch_auction_codes_arg_only_fetches_those() -> None:
+    """探活窄探：传 codes 只发 1 个请求，不碰适配器里配的全市场代码。"""
+    seen: list[list[str]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        symbols = request.url.path.rsplit("/list=", 1)[-1].split(",")
+        seen.append(symbols)
+        return httpx.Response(200, content="\n".join(_line_for(s) for s in symbols).encode("gbk"))
+
+    adapter = SinaAuctionAdapter(_client(handler), codes=[f"60{i:04d}" for i in range(300)])
+
+    ticks = await adapter.fetch_auction(codes=["600519", "300750"])
+
+    assert seen == [["sh600519", "sz300750"]]
+    assert [tick.code for tick in ticks] == ["300750", "600519"]
+
+
+@pytest.mark.asyncio
+async def test_probe_auction_narrows_sina_and_keeps_full_market_sources() -> None:
+    """能力探活：新浪能窄探就只拉 2 只；没有 codes 参数的源仍按整市场探（行为不变）。"""
+    seen: list[list[str]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        symbols = request.url.path.rsplit("/list=", 1)[-1].split(",")
+        seen.append(symbols)
+        return httpx.Response(200, content="\n".join(_line_for(s) for s in symbols).encode("gbk"))
+
+    sina = SinaAuctionAdapter(_client(handler), codes=[f"60{i:04d}" for i in range(300)])
+
+    sample = await _probe_auction(sina, date(2026, 12, 2))
+    assert seen == [["sh600519", "sz300750"]]
+    assert sample.startswith("竞价快照 2 条")
+
+    class _FullMarketAuction:
+        async def fetch_auction(self) -> list:
+            return [object()]
+
+    sample = await _probe_auction(_FullMarketAuction(), date(2026, 12, 2))
+    assert sample == "竞价快照 1 条（源站整市场一次拉取）"
 
 
 @pytest.mark.asyncio
