@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-06
+updated: 2026-12-07
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,69 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：龙虎榜分桶净额跨买卖两榜去重（P12，2026-12-07）
+
+- **为什么**：`stock_stats` / `market_stat` 旧实现把同一 primary 明细的
+  `seats_buy + seats_sell` 的 `seat.net` 直接相加。东财同一席位同时进买榜、卖榜时，
+  两榜发的是同一份 `(buy, sell, net)` 行——这类席位的净额被计两次（真库 5 个交易日
+  完全重复席位 425 个、双计毛差 ¥10,181,892,094.10），如 2026-12-02 `002436` 兴森科技
+  `north_net_amt` 旧值 872,129,285.98、实际 436,064,642.99（恰好翻倍）。
+- **判据（先定后改）**：逐票比较三种口径——R0 现状、R1 完全相同行去重后 Σnet、
+  R2 买榜取买/卖榜取卖。**R1 胜出**：与逐席位手工重建在 north 210 / normal 389 条
+  primary 记录上 0 差异；169 条良构记录（买榜行 sell=0、卖榜行 buy=0）上 R0/R1/R2
+  三口径全等。**R2 被否**：它等于 `buy_inst - sell_inst`，但丢掉只在单榜出现的席位行
+  上的对侧金额（5 日 north ¥76,001,090.71 / normal ¥1,014,005,508.68 / inst
+  ¥373,476,142.72）；如 2026-12-04 `002026` 山东威达 `sell_inst=230,933,544.50`，而
+  卖榜席位行自带 2.0 亿买单、真实席位净额 −30,508,181.39。inst 的「同名值冲突」经
+  `rank/total_buy_rio/rise_prob_3d/金额` 核查是不同席位（`机构专用` 全部同名
+  `seat_code=0`；primary 内 479 个冲突对 0 个共享买列或卖列；`rise_prob_3d` 是记录内
+  常量、`total_buy_rio` 随金额派生，都不是席位指纹），去重键必须含金额。实测完全重复
+  席位 425 个（inst 168 / normal 156 / north 101）。
+- **改了什么**：
+  - `backend/app/marketdata/application/lhb_stats.py`：新增共享 helper `_seat_type_net`
+    （跨两榜按 `seat_name + seat_code + buy + sell + net` 去重后求和；无该类型席位或
+    net 全 None 返回 None）；`stock_stats` 三桶与 `market_stat.inst_net_amt` 改走它，
+    同一口径；`org_stats` 不动（P11 已定）。`inst_gap` / `seat_check` 仍是自证校验
+    （`buy_inst` 与 `seat_inst` 是同一个和），未改。
+  - `docs/data-model.md`：补三列口径、`seat_check` 自证说明、与
+    `buy_inst - sell_inst` / `lhb_org` 的口径差；`docs/roadmap.md` 三·六条目改为
+    「已修 + 判据 + 影响数字」。
+- **验证**：
+  - 单测先红后绿（`tests/test_lhb_stats.py::TestSeatNetCrossListDedupe` 9 例）：
+    旧口径下 3 例真红——完全重复行（旧 8,000,000 → 新 4,000,000）、真实形态
+    重复+单侧行（旧 7,000,000 → 新 2,000,000）、同侧同额重复行（防御边界，旧
+    4,000,000 → 新 2,000,000）；其余 6 例锁不应变的语义与去重键分量（良构等价、
+    互补行 = 买 − 卖、同名不同金额两席都计、`seat_code` 分量、`net=None` 行
+    不计入且不回退 `buy − sell`、全 None → None 不静默当 0）。
+    定向 `pytest tests/test_lhb_stats.py tests/test_backfill_lhb_derived.py
+    tests/test_lhb_derived_guard.py -q` → 69 passed / 1 skipped。
+  - 真库重算（`backfill_lhb_derived --since 2026-11-30 --until 2026-12-04`，先
+    `pg_dump` 备份三张派生表到 `/tmp/p12-derived-backup.sql`，dry-run 5/5 日行数差
+    +0）：`--apply` 后复算值与库内 **390 行可比记录 0 差异**（`lhb_stock_stat`
+    共 393 行，另 3 行 2026-12-01 北交票完全没有席位、三列保持 NULL，不参与比对）；
+    `inst_net_amt` 变 110 行、
+    `north_net_amt` 100 行、`normal_net_amt` 93 行（`seat_inst_net_amt` 随 inst 同步，
+    差额最大 002222 福晶科技 901,228,769.01→483,428,171.53）；`lhb_market_stat` 5 日
+    `inst_net_amt` 全部更新，2026-12-01 `capital_state` 机构主导→分歧，其余日档位
+    不变；候选源 163 条有 lhb 块的涨停票中 65 条数值变化（`LHB_BONUS_ENABLED=False`，
+    候选分不变）。`lhb_org` 431 行与备份逐行比对值完全相同（只刷新 `ingested_at`）。
+    第二次 `--apply` 三张表**业务列逐行相同**（幂等；`ingested_at` 每次重算都会
+    刷新，`lhb_stock_stat` 393 / `lhb_org` 431 / `lhb_market_stat` 5 行整行值不同
+    属既定行为）。
+  - 全量对比：干净基线 `ARENA_TEST_ALLOW_EMPTY_DB=1 pytest tests -q` 与改后各跑一次，
+    失败集合一致（13 个基线失败，均为东财分页/真库数据量类：如
+    `test_lhb_dates_total_is_history_not_page` 断言 total>200 而库内只有 5 个交易日）。
+  - 门禁：`ruff check app tests scripts`（scripts 既有 EXE001 基线）、`check_docs.py`、
+    `check_changelog_monotonic`、`alembic heads`、`git diff --check` 全过。
+- **剩余风险**：
+  - 特殊榜单（上榜原因「严重异常期间…」，本窗口 1 条：2026-11-30 `300044` *ST赛为）
+    发的是投资者分类行（自然人/中小投资者/机构投资者/深股通投资者），类别相互重叠，
+    席位级求和口径对它本来就不成立（该记录 `buy_amt`=9.7 亿而 5 行买列合计 19.1 亿）。
+    去重只解决重复行翻倍，不解决类别重叠；是否单独识别这类记录待产品定口径。
+  - REST 龙虎榜明细页（`lhb_view.py`）仍按自己的展示口径（inst 用
+    `buy_inst - sell_inst`、north 直接把两榜 net 相加），本次未动，与派生表数字
+    可能不一致。
 
 ### ✅ 已落地：群聊 room 实时显示被 @ agent 的思考 / 工具流（2026-12-06）
 

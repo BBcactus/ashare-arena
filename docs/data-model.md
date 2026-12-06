@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-06
+updated: 2026-12-07
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -675,8 +675,11 @@ explanation     text PK         -- 席位名（`org_stats` 按 `(code, 席位名
 buy_amt / sell_amt / net_amt    Decimal(18,2)
                                 -- buy_amt 累加买入侧席位的 buy，sell_amt 累加卖出侧席位的 sell（P11 修复口径）；
                                 -- net_amt = buy_amt - sell_amt 是**桶内买卖金额差**，不是该营业部
-                                -- 各席位 seat.net 之和（后者用于 lhb_stock_stat / lhb_market_stat，
-                                -- 两套口径本库 281/431 组不相等；只在单侧出现的席位另一侧金额不进桶）
+                                -- 各席位 seat.net 之和（后者是 lhb_stock_stat / lhb_market_stat 的
+                                -- 输入口径，P12 起为跨两榜完全相同行去重后的和）。按桶比对（桶净额 vs
+                                -- 同桶席位 net 之和，只进 primary）：本库 147/431 组不相等、284 组
+                                -- 相等、0 组 NULL/不可比（P12 去重前朴素求和口径为 281/431 不等）；
+                                -- 不等主要来自「只在单侧出现的席位另一侧金额不进桶」
 ratio           Decimal(7,4)    -- 恒为 NULL：占该股成交比留空，未实装
 buy_times / sell_times          int
 is_primary      bool            -- 恒为 true：`org_stats` 不写该字段，走默认值
@@ -688,20 +691,29 @@ lhb_stock_stat    -- 个股维度派生（PK: trade_date, code）
 primary_trade_id    text
 inst_net_amt / inst_gap / seat_inst_net_amt / north_net_amt
 active_net_amt / normal_net_amt               Decimal(18,2)
+                                -- inst/north/normal = 该类型席位跨买、卖两榜按「完全相同行」
+                                -- （名 + 代码 + buy + sell + net）去重后的 seat.net 之和（P12
+                                -- 口径：同一席位两榜同现只计一次；互补行恒为 买 − 卖；同名
+                                -- 同代码不同金额是不同席位、都计）。只统计 primary 明细。
 top_buy_seat        text
 concentration       Decimal(7,4)  -- 前 5 买入席位集中度
-seat_check          text          -- 席位数据一致性校验结论
+seat_check          text          -- gap 为 0 或 NULL 时记 ok（自证校验，见下方说明）
 ingested_at         timestamptz
 
 lhb_market_stat   -- 全市场维度派生（PK: trade_date）
 lhb_count / record_count        int
 net_amt / inst_net_amt / active_net_amt   Decimal(18,2)
+                                -- inst_net_amt 与 lhb_stock_stat 同一口径（去重 net 之和，
+                                -- primary 明细）；capital_score = inst_net_amt / net_amt
 capital_score       Decimal(7,4)  -- 资金温度分
 capital_state       text          -- 温度档位
 top_net             jsonb         -- 净买入前列个股
 metrics             jsonb
 ingested_at         timestamptz
+```
+> 分桶净额口径（P12）：`inst_net_amt` / `north_net_amt` / `normal_net_amt` 是**席位净额之和**——同一席位同时进买榜、卖榜时东财发的是同一份 `(buy, sell, net)` 行，跨两榜按该键去重后每个席位只计一次；互补行（买榜 sell=0、卖榜 buy=0）相加恰为买 − 卖；同名同代码不同金额（「机构专用」全是同名 `seat_code=0`）是不同席位、都计。去重键不含 `side`/`rank`：同一侧内 `(名, 代码, buy, sell, net)` 完全相同的两行也会合并（防御性行为；现库同侧同额重复 0 例，每个完全重复三元组恰好 1 买 1 卖两行）。**不是** `buy_inst - sell_inst`：后者是买榜、卖榜毛额之差，会丢掉只出现在单榜的席位行上带的另一列金额（2026-12-04 全市场 inst：净额口径 −89,801,185.56 vs 毛额差 −744,882,432.32，差 6.55 亿）。`inst_gap` / `seat_check` 是**自证**：`buy_inst` 在采集侧就是买榜 inst 席位的 `buy` 之和，与 `seat_inst` 是同一个和的两次计算，不构成独立的数据质量校验。`inst_gap` 只在「买榜有 inst 席位」时计算，没有买榜 inst 席位（或 `buy_inst` 缺失）时留 NULL 不写 0：真库 393 行中 169 行 0.00、**224 行 NULL**、0 行非零；`seat_check` 对 NULL 与 0 都记 ok（393 行全 ok）。它唯一能抓的是 `lhb_seat` 在采集后被单独改动（正常链路不会），抓不到上游口径错误。`lhb_org` 的桶金额是第三套口径（买侧取 `buy`、卖侧取 `sell` 的桶内差，只进 primary）。与上面三列比对：按桶（桶净额 vs 同票同席位的 `seat.net` 之和，P12 起为去重后的和）本库 147/431 组不相等、284 组相等、0 组 NULL/不可比（P12 去重前朴素求和口径 281/431 不等）；本库每票每类型至多一个桶，故与「逐桶对同票对应类型列」的比对结果一致。不相等是预期，主要来自「只在单侧出现的席位另一侧金额不进桶」。比对时席位侧分类一律取 `lhb_seat.seat_type`（inst/north/normal 由适配器按名称判定后固化）；不要用席位名枚举（如 `LIKE '%股通%'`）自行分类——名称规则与库内分类不完全等价，会引入比对口径差。
 
+```
 lhb_seat_stats    -- 席位画像（PK: seat_code, as_of_date）
 seat_name           text
 window_days         int default 90
