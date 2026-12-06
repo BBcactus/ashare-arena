@@ -2,7 +2,7 @@
 title: 对话页结构
 aliases: [Chat UI, 对话页]
 status: stable
-updated: 2026-11-30
+updated: 2026-12-06
 tags: [doc/spec, domain/frontend]
 code_anchor: [frontend]
 ---
@@ -228,6 +228,7 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 - 目标已撤回时 `recalled=true` 且 `content` 下发**空串**（库里原文不动，只是不下发）：payload 是前端 / agent / 第三方脚本直接消费的面，带着原文等于没撤。
 - 点击引用块：滚动到原消息（找不到则 `toast`「原消息不在已加载范围」）→ 高亮 1.5s。
 - 引用已撤回/不存在的消息：`400 room.reply_not_found`，前端清掉引用条并提示。
+- **agent 回复自动引用唤醒它的源消息**：人 `@agent` / `agentA @ agentB` 时，回复消息的 `reply_to_id` 由服务端从 `batch_id` 解析（`client_message_id` → `room-user:{cmid}`；`mention{message_id}` → 该消息 id）；digest 唤醒没有单一源消息，不引用。源消息找不到就不引用、回帖照常落库（`AppendRoomAgentReply`，两条回灌入口口径一致）。
 
 #### 撤回（P1，2026-11-24 补齐范围）
 

@@ -47,6 +47,29 @@ code_anchor: []
   再走一遍。历史回放上限 8 条是拍的（怕占满 HTTP/1.1 六连接把 3s 轮询堵住），
   真出现「旧轮次没思考」再按需调。
 
+### ✅ 已落地：群聊 agent 回复自动引用唤醒它的源消息（2026-12-06）
+
+- **为什么**：`AppendRoomAgentReply` 落 `chat_room_message(agent)` 时从不传 `reply_to_id`，
+  owner `@agent` / `agentA @ agentB` 后 agent 的回复是孤立一条，看不出在回答谁；前端
+  `room-thread.tsx` 的 `QuoteBlock` 早已支持渲染，缺的只是后端的引用 id。
+- **改了什么**：
+  - `backend/app/agent/application/rooms.py`：抽出 `_split_room_batch_id` 与
+    `room_batch_source`（`parse_room_batch_id` 复用同一拆解口径），`AppendRoomAgentReply.execute`
+    新增可空 `reply_to_id` 入参，未显式给时在用例内按 batch 解析——`mention{message_id}` 直接
+    取该消息 id（校验在房内），否则按 `room-user:{client_message_id}` 查源消息，digest 唤醒
+    不引用；源消息找不到就不引用、回帖照常落库。落库后回填引用快照供回执直接渲染。
+  - `backend/app/agent/application/turns.py`：turn 物化的回执 `message` 带上 `reply_to_id` /
+    `reply_to`，与 `agent.reply` 事件同一口径。
+  - `backend/tests/test_room_turn_routing.py`：新增 `room_batch_source` 与四条用例（人 @ agent
+    带引用、agentA @ agentB 带引用、digest 不引用、源消息不存在不引用不崩）。
+  - `backend/tests/test_routing_switch.py`：修 B018 历史 lint（`port.missing` 裸表达式）。
+  - `docs/chat-ui.md` §引用回复：记录「agent 回复自动引用唤醒源消息」的口径。
+- **验证**（`backend/`，2026-12-06）：`pytest tests/test_room_turn_routing.py tests/test_rooms.py
+  tests/test_room_mention.py tests/test_room_digest.py -q` → **61 passed**；`ruff check app tests`
+  → All checks passed；`python scripts/check_docs.py` → 0 error(s), 0 warning(s)。
+- **剩余风险**：digest 模式没有单一源消息，回复仍不带引用（设计如此）；老 batch 的源消息
+  若已不存在只退化为无引用。
+
 ### ✅ 已落地：修技能包 references 漏摘记忆 §3 + 按场景拆 memory-flow（2026-12-06）
 
 - **为什么**：`docs/agent-memory.md` 的 §3 在 item 435 记忆结构化时改名为

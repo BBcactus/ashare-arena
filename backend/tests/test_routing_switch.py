@@ -62,4 +62,4 @@ async def test_switchable_port_without_routed_side_always_legacy() -> None:
     port = SwitchablePort("minute", switch, legacy, None)
     assert await port.ping() == "legacy:0"
     with pytest.raises(AttributeError):
-        port.missing  # type: ignore[attr-defined]
+        _ = port.missing

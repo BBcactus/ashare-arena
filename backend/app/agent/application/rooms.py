@@ -221,13 +221,18 @@ def is_all_mention(text: str) -> bool:
 #: 群聊轮 batch_id 的前缀（`room_batch_id` 生成），服务端据此把回复写回房间
 ROOM_BATCH_PREFIX = "room"
 
+#: batch 中间段的结构化前缀：`mention{message_id}`（agentA @ agentB）、
+#: `digest{window}`（摘要唤醒）。不带这两种前缀的中间段就是前端生成的
+#: `client_message_id`（人 @ agent）。
+MENTION_BATCH_PREFIX = "mention"
+DIGEST_BATCH_PREFIX = "digest"
 
-def parse_room_batch_id(batch_id: str) -> tuple[int, UUID] | None:
-    """从 `room{room_id}-{client_message_id}-{agent_id}` 里解析 `(room_id, agent_id)`。
 
-    `client_message_id` 由前端生成，可能自带 `-`，所以房间号只取开头的数字、
-    agent_id 只取末尾一段，中间整段原样还给 client_message_id（不需要它）。
-    不是群聊轮（如单聊 `turn-{cmid}`）返回 `None`。
+def _split_room_batch_id(batch_id: str) -> tuple[int, str, UUID] | None:
+    """把 `room{room_id}-{middle}-{agent_id}` 拆成 `(room_id, middle, agent_id)`。
+
+    房间号只取开头的数字、agent_id 只取末尾 UUID，中间整段原样返回（可能自带 `-`）。
+    `parse_room_batch_id` 与回复引用解析共用这一个拆解口径，避免两处漂移。
     """
     raw = (batch_id or "").strip()
     if not raw.startswith(ROOM_BATCH_PREFIX):
@@ -239,7 +244,48 @@ def parse_room_batch_id(batch_id: str) -> tuple[int, UUID] | None:
     agent_part = optional_uuid(tail[-36:])
     if len(tail) < 37 or tail[-37] != "-" or agent_part is None:
         return None
-    return int(head), agent_part
+    return int(head), tail[:-37], agent_part
+
+
+def parse_room_batch_id(batch_id: str) -> tuple[int, UUID] | None:
+    """从 `room{room_id}-{client_message_id}-{agent_id}` 里解析 `(room_id, agent_id)`。
+
+    `client_message_id` 由前端生成，可能自带 `-`，所以房间号只取开头的数字、
+    agent_id 只取末尾一段，中间整段原样还给 client_message_id（不需要它）。
+    不是群聊轮（如单聊 `turn-{cmid}`）返回 `None`。
+    """
+    parsed = _split_room_batch_id(batch_id)
+    if parsed is None:
+        return None
+    room_id, _middle, agent_id = parsed
+    return room_id, agent_id
+
+
+def room_batch_source(batch_id: str) -> tuple[str, int | str] | None:
+    """batch 的唤醒来源：`("mention", message_id)` 或 `("client", client_message_id)`。
+
+    用于 agent 回复自动引用唤醒它的那条源消息：
+    - agentA @ agentB：`room{room_id}-mention{message_id}-{agentB_id}`，源消息 id 直接编码；
+    - 人 @ agent：`room{room_id}-{client_message_id}-{agent_id}`，源消息的 dedupe_key
+      是 `room-user:{client_message_id}`；
+    - digest 唤醒没有单一源消息 → `None`（不引用）。
+    无效 batch、空中间段同样返回 `None`。
+    """
+    parsed = _split_room_batch_id(batch_id)
+    if parsed is None:
+        return None
+    _room_id, middle, _agent_id = parsed
+    if not middle:
+        return None
+    if middle.startswith(MENTION_BATCH_PREFIX):
+        suffix = middle[len(MENTION_BATCH_PREFIX) :]
+        if suffix.isdigit():
+            return "mention", int(suffix)
+    if middle.startswith(DIGEST_BATCH_PREFIX):
+        suffix = middle[len(DIGEST_BATCH_PREFIX) :]
+        if suffix.isdigit():
+            return None
+    return "client", middle
 
 
 def _resolve_targets(
@@ -940,6 +986,10 @@ class AppendRoomAgentReply:
     - 没 @ → 一条 `room.message`（P1），**只落库不唤醒**：房间每说一句都叫醒全体
       成员的广播成本不可控（设计 §6.1）。
 
+    回复自动引用唤醒它的那条源消息（`reply_to_id`）：人 @ agent / agentA @ agentB
+    在 `batch_id` 里都编码了源消息（见 `room_batch_source`），digest 唤醒没有单一
+    源消息，不引用。源消息找不到就不引用，回帖本身照常落库。
+
     `events` / `directory` 缺省为 `None`：老调用点（测试、只回灌文本的场景）行为不变，
     不产事件。幂等命中（同一 batch 重投）不产事件——否则 listener 的重试会双投。
     """
@@ -962,6 +1012,7 @@ class AppendRoomAgentReply:
         content: str,
         batch_id: str | None = None,
         meta: dict | None = None,
+        reply_to_id: int | None = None,
         now: datetime | None = None,
         commit: bool = True,
     ) -> dict:
@@ -985,6 +1036,9 @@ class AppendRoomAgentReply:
             )
             if existing is not None:
                 return {"message": existing.to_payload(), "deduped": True}
+        # 引用目标统一在用例内解析：listener 回灌、turn 物化两条入口口径一致
+        if reply_to_id is None:
+            reply_to_id = await self._resolve_reply_to(room_id=room_id, batch_id=batch_id)
         # 同一份 @ 目标同时用于落库（消息的 mentions）和投递：解析两次可能不一致，
         # 而且多查一次目录。不产事件的老路径保持 `mentions=None`（与改动前一致）。
         # 目录查询顺带把成员显示名带出来，供 `room.mention` 的 room 语境使用
@@ -1002,11 +1056,17 @@ class AppendRoomAgentReply:
             # 超时中断标记（`partial` / `timed_out`）与单聊同源，写进消息 meta 供前端标注
             meta=meta,
             dedupe_key=dedupe_key,
+            reply_to_id=reply_to_id,
             mentions=targets,
         )
         await self.repo.touch_room(
             room_id=room_id, message_id=message.id, preview=_preview(text)
         )
+        if reply_to_id is not None:
+            # 引用快照立刻回填，回执里就能看到引用块（与 `SendRoomMessage` 一致）
+            message = (
+                await self.repo.get_message(room_id=room_id, message_id=message.id)
+            ) or message
         fact: dict = {"message": message.to_payload(), "deduped": False}
         if self.events is None:
             return fact
@@ -1020,6 +1080,28 @@ class AppendRoomAgentReply:
             )
         )
         return fact
+
+    async def _resolve_reply_to(
+        self, *, room_id: int, batch_id: str | None
+    ) -> int | None:
+        """把 batch 还原成唤醒它的那条源消息 id（找不到就 `None`，不抛错）。
+
+        - agentA @ agentB：`mention{message_id}` 直接给 id（校验在房内）；
+        - 人 @ agent：`client_message_id` 对应源消息的 dedupe_key 是
+          `room-user:{client_message_id}`；
+        - digest 唤醒没有单一源消息，不引用。
+        """
+        source = room_batch_source(batch_id) if batch_id else None
+        if source is None:
+            return None
+        kind, value = source
+        if kind == "mention":
+            found = await self.repo.get_message(room_id=room_id, message_id=int(value))
+        else:
+            found = await self.repo.find_message_by_dedupe(
+                room_id=room_id, dedupe_key=f"room-user:{value}"
+            )
+        return found.id if found is not None else None
 
     async def _mention_targets(
         self, room: ChatRoom, text: str, *, agent_id: UUID

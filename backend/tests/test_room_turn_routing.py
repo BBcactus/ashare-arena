@@ -12,9 +12,11 @@ from app.agent.application.rooms import (
     AppendRoomAgentReply,
     parse_room_batch_id,
     room_batch_id,
+    room_batch_source,
+    room_digest_batch_id,
 )
 from app.agent.application.turns import AppendTurnEvents
-from app.agent.domain.models import ConversationEventKind
+from app.agent.domain.models import ConversationEventKind, RoomSender
 from tests.identity_fixtures import agent_uuid
 from tests.test_rooms import FakeRoomRepo
 from tests.test_turn_stream import FakeChatRepo, FakeConversationRepo
@@ -31,6 +33,17 @@ def test_parse_room_batch_id() -> None:
     assert parse_room_batch_id("room-abc") is None
     assert parse_room_batch_id("room3-abc") is None
     assert parse_room_batch_id("") is None
+
+
+def test_room_batch_source() -> None:
+    """唤醒来源：人 @ agent → client_message_id；agentA @ agentB → mention 消息 id；digest 不引用。"""
+    agent = agent_uuid(7)
+    assert room_batch_source(room_batch_id(3, agent, "c1")) == ("client", "c1")
+    assert room_batch_source(room_batch_id(3, agent, "mention42")) == ("mention", 42)
+    assert room_batch_source(room_digest_batch_id(3, agent, 12345)) is None
+    assert room_batch_source(room_batch_id(3, agent, "")) is None
+    assert room_batch_source("turn-c1") is None
+    assert room_batch_source("") is None
 
 
 async def test_group_turn_reply_goes_to_its_room_not_dm() -> None:
@@ -189,3 +202,104 @@ async def test_group_turn_falls_back_to_dm_when_room_dissolved() -> None:
 
     assert rooms.messages == []
     assert [m.content for m in chat.chat] == ["我看好银行"]
+
+
+async def test_agent_reply_quotes_the_user_message_it_was_mentioned_in() -> None:
+    """人 @ agent：batch 里编码 client_message_id，回复自动引用那条用户消息。"""
+    rooms = FakeRoomRepo()
+    conversations = FakeConversationRepo()
+    chat = FakeChatRepo()
+    agent = agent_uuid(1)
+    room = await rooms.create_room(owner_user_id=7, name="早盘", agent_ids=[agent])
+    source = await rooms.append_message(
+        room_id=room.id,
+        sender=RoomSender.USER,
+        sender_id=7,
+        content="@阿戊 今天怎么看银行？",
+        dedupe_key="room-user:c1",
+        mentions=[agent],
+    )
+
+    fact = await AppendTurnEvents(conversations, chat, rooms).execute(  # type: ignore[arg-type]
+        agent_id=agent,
+        batch_id=room_batch_id(room.id, agent, "c1"),
+        events=[(DONE, {"text": "看多银行"}, "e1")],
+    )
+
+    assert fact["message"]["reply_to_id"] == source.id
+    assert fact["message"]["reply_to"]["content"] == "@阿戊 今天怎么看银行？"
+    assert chat.chat == []
+
+
+async def test_agent_reply_quotes_peer_agent_mention() -> None:
+    """agentA @ agentB：源消息 id 直接编码在 batch 的 `mention{id}` 段里。"""
+    rooms = FakeRoomRepo()
+    alpha, beta = agent_uuid(1), agent_uuid(2)
+    room = await rooms.create_room(owner_user_id=7, name="早盘", agent_ids=[alpha, beta])
+    peer = await rooms.append_message(
+        room_id=room.id,
+        sender=RoomSender.AGENT,
+        sender_id=alpha,
+        content="@beta 你怎么看银行？",
+    )
+
+    fact = await AppendRoomAgentReply(rooms).execute(  # type: ignore[arg-type]
+        room_id=room.id,
+        agent_id=beta,
+        content="看多",
+        batch_id=room_batch_id(room.id, beta, f"mention{peer.id}"),
+    )
+
+    assert fact["message"]["reply_to_id"] == peer.id
+    assert fact["message"]["reply_to"]["sender_id"] == alpha
+
+
+async def test_digest_wake_does_not_quote_any_message() -> None:
+    """digest 唤醒没有单一源消息：即使房里有人发过言，回复也不带引用。"""
+    rooms = FakeRoomRepo()
+    agent = agent_uuid(1)
+    room = await rooms.create_room(owner_user_id=7, name="早盘", agent_ids=[agent])
+    await rooms.append_message(
+        room_id=room.id,
+        sender=RoomSender.USER,
+        sender_id=7,
+        content="随便聊聊",
+        dedupe_key="room-user:c1",
+    )
+
+    fact = await AppendRoomAgentReply(rooms).execute(  # type: ignore[arg-type]
+        room_id=room.id,
+        agent_id=agent,
+        content="摘要回复",
+        batch_id=room_digest_batch_id(room.id, agent, 12345),
+    )
+
+    assert fact["message"]["reply_to_id"] is None
+
+
+async def test_agent_reply_without_source_message_quotes_nothing() -> None:
+    """源消息找不到（消息被删 / 旧 batch / 跨房间）：不引用、不崩，回复照常落库。"""
+    rooms = FakeRoomRepo()
+    agent = agent_uuid(1)
+    room = await rooms.create_room(owner_user_id=7, name="早盘", agent_ids=[agent])
+
+    mention = await AppendRoomAgentReply(rooms).execute(  # type: ignore[arg-type]
+        room_id=room.id,
+        agent_id=agent,
+        content="回给一条不存在的消息",
+        batch_id=room_batch_id(room.id, agent, "mention999"),
+    )
+    client = await AppendRoomAgentReply(rooms).execute(  # type: ignore[arg-type]
+        room_id=room.id,
+        agent_id=agent,
+        content="回给一条没有源消息的 client id",
+        batch_id=room_batch_id(room.id, agent, "c404"),
+    )
+
+    assert mention["message"]["reply_to_id"] is None
+    assert mention["message"]["reply_to"] is None
+    assert client["message"]["reply_to_id"] is None
+    assert [m.content for m in rooms.messages] == [
+        "回给一条不存在的消息",
+        "回给一条没有源消息的 client id",
+    ]

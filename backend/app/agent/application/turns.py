@@ -232,6 +232,9 @@ class AppendTurnEvents:
                         "blocks": [],
                         "meta": room_message.get("meta") or {},
                         "created_at": room_message.get("created_at"),
+                        # 回复自动引用唤醒它的源消息（人 @ / agentA @）：回执与事件同一口径
+                        "reply_to_id": room_message.get("reply_to_id"),
+                        "reply_to": room_message.get("reply_to"),
                         **marks,
                     }
                 else:
