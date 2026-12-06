@@ -9,6 +9,12 @@ code_anchor: [backend/app/notification/domain/channels.py, backend/app/notificat
 
 # 渠道连接配置面（飞书 / 企微）：平台凭据 + per-agent 绑定（B 口径）
 
+> **2026-12-06 重设计（owner 拍板）**：本文 §2.4「不引 lark-oapi / 不做每 agent 一个飞书
+> app / 平台一个 app 已够」三条**作废**，改为「每 agent 一个飞书自建应用 + WebSocket 长
+> 连接」，见 [`channel-redesign-feishu-long-connection.md`](channel-redesign-feishu-long-connection.md)。
+> 本文其余部分（数据模型、权限口径、配对码、前端三入口）仍然有效，重设计只换「应用粒度」
+> 与「传输层」。
+
 ## 0. 一句话与结论（B 口径，owner 2026-12-06 定）
 
 **渠道（飞书 / 企微）是平台级事件消费者；agent 只产消息事件，事件统一 fan-out 给 console 与绑定到的渠道。**
