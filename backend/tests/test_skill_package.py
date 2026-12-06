@@ -93,6 +93,7 @@ def test_package_top_level_is_the_skill_directory() -> None:
         "references/wake-flow.md",
         "references/session.md",
         "references/memory.md",
+        "references/memory-flow.md",
         "references/playbooks.md",
         "scripts/install-listener.ps1",
         "scripts/install-listener.sh",
@@ -191,10 +192,35 @@ def test_every_reference_stays_within_the_size_budget() -> None:
         "references/wake-flow.md",
         "references/session.md",
         "references/memory.md",
+        "references/memory-flow.md",
         "references/playbooks.md",
     ):
         size = len(_read(path).encode("utf-8"))
         assert size <= REFERENCE_SIZE_BUDGET, f"{path} {size} 字节，超 10KB 预算"
+
+
+def test_memory_reference_covers_the_four_tables() -> None:
+    """§3 的四张表是 agent 自省的前提；docs 改标题时不能让它静默漏掉。"""
+    text = _read("references/memory.md")
+
+    for marker in (
+        "desk（工作台）",
+        "note（笔记）",
+        "plan（计划）",
+        "agenda_item（议程）",
+        "agent_memory_file（文件快照）",
+    ):
+        assert marker in text, f"references/memory.md 缺 §3 的表：{marker}"
+    assert len(text.encode("utf-8")) <= REFERENCE_SIZE_BUDGET
+
+
+def test_memory_flow_reference_covers_flow_and_loss_boundary() -> None:
+    """§4/§6 切到独立文件后仍要被摘到；缺任一节都会静默变成半份。"""
+    text = _read("references/memory-flow.md")
+
+    for marker in ("一轮唤醒里记忆怎么流动", "记忆的边界", "prompt 只有索引"):
+        assert marker in text, f"references/memory-flow.md 缺：{marker}"
+    assert len(text.encode("utf-8")) <= REFERENCE_SIZE_BUDGET
 
 
 def test_references_are_not_empty() -> None:
@@ -203,6 +229,7 @@ def test_references_are_not_empty() -> None:
         "wake-flow.md",
         "session.md",
         "memory.md",
+        "memory-flow.md",
         "playbooks.md",
     ):
         assert len(_read(f"references/{name}").strip()) > 500, name

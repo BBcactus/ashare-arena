@@ -421,20 +421,39 @@ def _render_session(root: Path | None) -> str:
 
 
 def _render_memory(root: Path | None) -> str:
-    """记忆：四张表各存什么、一轮里怎么流动、客户端丢了什么。"""
+    """记忆四张表：每张存什么、谁能写、什么时候失效。"""
     memory = _read_doc(root, "agent-memory.md")
     parts = [
-        "# 记忆四张表与丢失边界",
+        "# 记忆四张表与文件快照",
         "",
-        "> 摘自 `docs/agent-memory.md` §3/§4/§6；记忆以服务端为准，笔记要自己写。",
+        "> 摘自 `docs/agent-memory.md` §3；记忆以服务端为准，笔记要自己写。",
+        "> 一轮里怎么流动、换机器会丢什么，见 `references/memory-flow.md`。",
         "",
     ]
-    for heading in ("3. 四张记忆表各自是什么", "4. 一轮唤醒里记忆怎么流动", "6. 记忆的边界"):
+    section = _section(memory, "3. 结构化记忆的四张表 + 文件快照表") if memory else ""
+    if section:
+        parts += [section, ""]
+    if len(parts) <= 5:
+        logger.warning("skill package: memory.md 没摘到任何章节")
+        parts.append("见 `docs/agent-memory.md`。\n")
+    return "\n".join(parts).rstrip() + "\n"
+
+
+def _render_memory_flow(root: Path | None) -> str:
+    """记忆流动与丢失边界：一次唤醒里写读顺序、换机器/换 agent 丢什么。"""
+    memory = _read_doc(root, "agent-memory.md")
+    parts = [
+        "# 记忆流动与丢失边界",
+        "",
+        "> 摘自 `docs/agent-memory.md` §4/§6；四张表各存什么见 `references/memory.md`。",
+        "",
+    ]
+    for heading in ("4. 一轮唤醒里记忆怎么流动", "6. 记忆的边界"):
         section = _section(memory, heading) if memory else ""
         if section:
             parts += [section, ""]
-    if len(parts) <= 5:
-        logger.warning("skill package: memory.md 没摘到任何章节")
+    if len(parts) <= 4:
+        logger.warning("skill package: memory-flow.md 没摘到任何章节")
         parts.append("见 `docs/agent-memory.md`。\n")
     return "\n".join(parts).rstrip() + "\n"
 
@@ -555,6 +574,7 @@ def _package_files(base_url: str | None) -> dict[str, str]:
         "references/wake-flow.md": _render_wake_flow(root),
         "references/session.md": _render_session(root),
         "references/memory.md": _render_memory(root),
+        "references/memory-flow.md": _render_memory_flow(root),
         "references/playbooks.md": _render_playbooks(),
     }
     files.update(_render_tool_refs(root))

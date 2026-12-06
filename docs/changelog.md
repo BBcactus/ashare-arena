@@ -11,6 +11,35 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：修技能包 references 漏摘记忆 §3 + 按场景拆 memory-flow（2026-12-06）
+
+- **为什么**：`docs/agent-memory.md` 的 §3 在 item 435 记忆结构化时改名为
+  `## 3. 结构化记忆的四张表 + 文件快照表`，但 `skill_package.py` 的 `_render_memory()` 仍按旧标题
+  「3. 四张记忆表各自是什么」摘章节，`_section()` 找不到就打 warning 返回空串——技能包
+  `references/memory.md` 静默漏掉四张表，agent 看不到 desk/note/plan/agenda_item/agent_memory_file
+  各存什么（S3 已在 changelog 记为缺口）。修 heading 后 §3 有 7.2KB，与 §4/§6 合起来 12.5KB 超
+  `REFERENCE_SIZE_BUDGET`（10KB），所以按现有「references 按场景拆」机制一并重切。
+- **改了什么**：
+  - `backend/app/identity/application/skill_package.py`：`_render_memory()` 的 heading 对齐为
+    `"3. 结构化记忆的四张表 + 文件快照表"`，只生成四张表；新增 `_render_memory_flow()` 生成
+    `references/memory-flow.md`（§4 一轮唤醒里记忆怎么流动 + §6 记忆的边界）；`_package_files()`
+    增加该文件。
+  - `backend/app/identity/api/SKILL.md`：references 路由补 `memory-flow.md`（一行内分号分开）。
+  - 全文核对 `_section()` 调用点与 docs 实际标题：`risk-control.md`、`mcp-tools.md`、
+    `agent-wake-flow.md` 的其余 heading 全部命中，只有 memory §3 一处漂移；改后构建无任何
+    「找不到章节」warning。
+  - `backend/tests/test_skill_package.py`：新增 `test_memory_reference_covers_the_four_tables`
+    （memory.md 必须含五张表的标题、不超预算）与 `test_memory_flow_reference_covers_flow_and_loss_boundary`；
+    目录结构 / 预算 / 非空三处清单补 `references/memory-flow.md`。
+- **验证**（`backend/`，2026-12-06）：`pytest tests/test_skill_package.py -q` → **17 passed**；
+  `_package_files(None)` 量得 `references/memory.md` 7473B、`references/memory-flow.md` 5263B，均 <10240B；
+  `ruff check app/identity/application/skill_package.py tests/test_skill_package.py` → All checks passed；
+  `pytest tests/test_skill_package.py tests/test_skill_sync.py tests/test_listener_skill_sync.py -q` →
+  **40 passed**；`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**；
+  `check_changelog_monotonic` → OK（448 → 449 段，纯新增）。
+- **剩余风险**：`tools-market.md` 10218B 仍贴着 10KB 预算（余 22B），`docs/mcp-tools.md` §三
+  再加字就会变红；本次未动。
+
 ### ✅ 已落地：记忆页信息架构重构 · 立场/计划/议程拆出 + 月历放大（2026-12-06）
 
 - **为什么**：记忆 tab 把两类东西混在一页——「立场 / 活着的计划 / 惦记的事」是**当前状态**，
