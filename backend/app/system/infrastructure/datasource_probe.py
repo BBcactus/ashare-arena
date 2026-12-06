@@ -7,13 +7,19 @@
 - 不 import `app.marketdata.infrastructure.container`：system 域的 infrastructure 只依赖
   `shared` + 自己的 domain，跨上下文的具体适配器由 `main.py` 在启动时注入（鸭子类型 + Protocol）；
 - 用「同一适配器的一次轻量请求」代表端点，而不是重放整个采集用例：探活是运维按钮，
-  不该跑出 20 秒的全市场翻页；`auction` 例外（源站只有整市场一次拉取，见 note）；
+  不该跑出 20 秒的全市场翻页；`auction` 按源能力分派——`fetch_auction` 接受 `codes`
+  就只打 2 只样例，不接受（东财 clist 是全市场快照）才整市场拉，见 `_probe_auction`；
+  **注意**：生产里 `market.auction_source` 是 `SwitchablePort`，它的代理函数签名是
+  `(*args, **kwargs)`，签名分派看不到 `codes`，所以后台手动探活线上仍走整市场（单次、
+  非定时，可接受）；定时源健康探活已在 `marketdata/infrastructure/probe.py` 按源窄探生效，
+  两处判断逻辑保持同构，等 `SwitchablePort` 能透出活动委托签名后再自动收窄；
 - 超时取端点当前生效的 `timeout_ms`（后台可调），比它更松的 httpx 客户端超时不会被等到；
 - 空结果不算错误：非交易日/盘中早于公布时点时上游本来就没有数据，如实打印「0 条」。
 """
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from datetime import date
 from typing import Any, Protocol
@@ -23,6 +29,10 @@ from app.shared.kernel.time import now_cn
 from app.system.domain.datasource import EndpointSpec, ProbeOutcome
 
 PROBE_CODES = ("600519", "000001", "300750")
+#: 竞价探活只验证「源通 + 能返回竞价数据」，不拉全市场。
+#: 与 `marketdata/infrastructure/probe.py` 同名常量同构——system 域 infrastructure
+#: 不 import marketdata 的实现（见模块 docstring），所以这里单独写一份。
+AUCTION_PROBE_CODES = ("600519", "300750")
 NEWS_PROBE_LIMIT = 5
 
 
@@ -91,7 +101,15 @@ class MarketDatasourceProber:
     # -- 各端点探活 -------------------------------------------------------
 
     async def _probe_auction(self, market: MarketProbeTarget, today: date) -> str:
-        rows = await market.auction_source.fetch_auction()
+        # 新浪能按代码窄探；东财 clist 是全市场快照，没有 codes 参数，只能整市场拉。
+        # 生产里 auction_source 是 SwitchablePort（代理签名 (*args, **kwargs)），这里会
+        # 判成「不接受 codes」→ 整市场；这是当前装配下的正确行为，不是漏判。
+        fetch = market.auction_source.fetch_auction
+        if _accepts_codes(fetch):
+            rows = await fetch(codes=list(AUCTION_PROBE_CODES))
+            codes = "/".join(AUCTION_PROBE_CODES)
+            return f"竞价快照 {_count(rows)} 条（样例 {codes}）"
+        rows = await fetch()
         return f"竞价快照 {_count(rows)} 条（源站整市场一次拉取）"
 
     async def _probe_quotes(self, market: MarketProbeTarget, today: date) -> str:
@@ -217,6 +235,14 @@ class MarketDatasourceProber:
         if not ok:
             raise RuntimeError("三个资讯源全部失败：" + "；".join(parts))
         return " / ".join(parts)
+
+
+def _accepts_codes(fetch: Any) -> bool:
+    """`fetch_auction` 是否接受 `codes` 参数（源之间能窄探的粒度不同）。"""
+    try:
+        return "codes" in inspect.signature(fetch).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _first_sector_code(boards: Any) -> str | None:

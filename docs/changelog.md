@@ -11,6 +11,32 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：管理后台竞价探活也改窄拉（2026-12-06）
+
+- **为什么**：上一片只收窄了能力探活（`marketdata/infrastructure/probe.py`），管理后台「手动探活」的旧包装
+  `system/infrastructure/datasource_probe.py::_probe_auction` 仍对竞价端点整市场拉取；运维点一次「探活」还是白打
+  约 45 个上游请求。这一片把同一判断复用到旧包装，两处手动/健康探活口径一致。
+- **已知边界（重要）**：生产里 `market.auction_source` 是 `SwitchablePort`，其 `__getattr__` 返回的代理函数签名是
+  `(*args, **kwargs)`（实测），`inspect.signature` 看不到 `codes`；因此**线上后台手动探活仍走整市场**，窄探只在
+  直连适配器 / 单测时生效。这是当前装配下的正确行为（单次非定时，整市场可接受），不是漏判。要让线上也窄探需改
+  `SwitchablePort`/`RoutedAuctionPort` 透出活动委托签名，还会给 routed 链里的东财引入 `TypeError` 风险，性价比低，
+  **本片不做**；定时源健康探活（source-health）已在上一片按源窄探生效，休市日不会再全市场拉。
+- **改了什么**：
+  - `backend/app/system/infrastructure/datasource_probe.py`：`_probe_auction` 用 `inspect.signature` 判断
+    `fetch_auction` 是否接受 `codes`——接受（新浪）就只探 `AUCTION_PROBE_CODES = ("600519", "300750")`，返回
+    `竞价快照 N 条（样例 600519/300750）`；不接受（东财 `clist` 全市场快照）仍整市场拉，返回串与行为不变。
+    模块 docstring 与 `_probe_auction` 注释都写清了 `SwitchablePort` 边界。
+  - **为什么不 import**：`system` 域 infrastructure 按既有约定只依赖 `shared` + 自己的 domain（模块 docstring 首段），
+    跨上下文的具体适配器由 `main.py` 注入；因此常量与 `_accepts_codes` 按同构逻辑本地实现，不引入
+    `system → marketdata.infrastructure` 的跨域反向依赖。
+  - `backend/tests/test_system_datasource_probe.py`（新增）：用 `SinaAuctionAdapter` + `MockTransport` 断言只打
+    `sh600519,sz300750` 一个请求；无 `codes` 参数的整市场源仍恰好调用一次、返回旧文案；另有一条锁住
+    「`(*args, **kwargs)` 代理下仍整市场」的已知边界用例。
+  - **不动**：采集路径 `collect_auction.py`、`AuctionSourcePort` 协议、`EastmoneyAuctionAdapter`、
+    `SwitchablePort` / `RoutedAuctionPort` 装配均无改动。
+- **验证**：`pytest tests/test_system_datasource_probe.py tests/test_sina_auction_contract.py tests/test_admin_datasources.py`
+  46 passed；`ruff check` / `mypy` 改动文件零新增；`scripts/check_docs.py` 0 error 0 warning；changelog 单调检查通过。
+
 ### ✅ 已落地：竞价探活改窄拉（2026-12-06）
 
 - **为什么**：源健康探活在探 `AUCTION` 能力时调 `SinaAuctionAdapter.fetch_auction()` 全市场拉取（约 5400 只 → 约 45 个
