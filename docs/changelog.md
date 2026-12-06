@@ -11,6 +11,36 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：记忆页信息架构重构 · 立场/计划/议程拆出 + 月历放大（2026-12-06）
+
+- **为什么**：记忆 tab 把两类东西混在一页——「立场 / 活着的计划 / 惦记的事」是**当前状态**，
+  「记忆文件 / 记忆图谱」是**知识资产**。前者随状态机关闭、要天天看，后者是查阅型内容，混在一起
+  导致记忆页又长又杂，动态与月历反而看不到 agent 现在在想什么。另外月历在 `xl` 断点固定 400px，
+  7 列每格约 50px，`-12.34%` 用 10px 字号约 42px，收益被 `truncate` 截掉。设计见
+  `docs/design/agent-memory-page-resplit.md`（5b557526）。
+- **改了什么**（只改 `frontend/`，后端零改动）：
+  - 步 C 月历放大：`frontend/src/pages/CalendarPage.tsx` 栅格 `xl 400px` → `lg 560px / 2xl 640px`；
+    `frontend/src/components/calendar/calendar-month.tsx` 格子 `min-h-14/16` → `min-h-16/20`，收益
+    `text-[10px]` → `text-[10px] sm:text-[11px]`，加 `leading-tight` + `tabular-nums` 并去掉 `truncate`。
+  - 步 A 当前状态抽出：新增 `frontend/src/components/agents/agent-state-cards.tsx`
+    （`AgentCurrentStateCards`：立场 / 活着的计划 / 惦记的事三卡 + 详情抽屉 + 「标记完成」对话框）；
+    `frontend/src/components/agents/agent-dynamic.tsx` 在动态列表顶部渲染完整版、月历上方渲染
+    `compact` 版（每类前 3 条 + 「查看全部动态」切回列表）；`frontend/src/components/agents/agent-feed.tsx`
+    删掉旧三卡与 `AgentMemory` 外壳。
+  - 步 B 记忆页拆分：新增 `frontend/src/components/agents/agent-memory-tab.tsx`（内层「记忆文件 /
+    图谱」两个 tab，`?tab=memory&view=files|graph&status=`）、`frontend/src/lib/memory-graph-client.ts`
+    （owner/admin 共用取数接口）；`frontend/src/components/agents/agent-memory-graph.tsx` 去掉 detail tab、
+    改 `onOpenTopic` 回调 + 三视图按钮；新增 `frontend/src/pages/AgentMemoryTopicPage.tsx` 独立详情页；
+    `frontend/src/App.tsx` 加 `/me/agents/:agentId/memory/topic/:slug` 与 admin 同名路由；
+    `frontend/src/pages/AgentDetailPage.tsx` 换用 `AgentMemoryTab` 并在切 tab 时清 `status`；
+    `frontend/src/pages/admin/AdminAgentMemoryTab.tsx` 复用同一 client 与跳转。
+- **验证**（`frontend/`，2026-12-06）：`npm run typecheck` 通过；`npm run lint` 存量 11、**新增 0**；
+  `npm test` → **349 passed, 0 failed**；`npm run build` 成功（chunk 体积告警为存量）；
+  `python scripts/check_docs.py` → **0 error(s), 0 warning(s)**。
+- **剩余风险 / 未做**：移动端 320px 未做逐像素回归——月历 7 列每格约 36px，`-12.34%` 去掉 `truncate`
+  后改为溢出可见，窄屏可能压到相邻列，需真机确认；`>200` 主题的力导向图谱未做性能压测/降采样；
+  管理后台 `AdminAgentMemoryTab` 未拆「记忆文件 / 图谱」内层 tab（本次只拆 owner 侧）。
+
 ### ✅ 已落地：org_stats 卖出桶口径修复 + 派生表重算入口（2026-12-06）
 
 - **为什么**：P10 复审登记在 `docs/roadmap.md` 三·六的口径 bug——`lhb_stats.py` 的 `org_stats`
