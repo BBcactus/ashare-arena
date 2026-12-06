@@ -84,7 +84,8 @@ POST /api/v1/admin/auth/login  {username, password}
 ├─ /admin/contests              比赛管理
 │   ├─ /admin/contests/new      创建比赛（7 组参数表单）
 │   └─ /admin/contests/:id      比赛详情（参数 / 报名审批 / 排行 / 结算）
-├─ /admin/accounts              账户管理（开通 / 改名 / 归档 / 删除）
+├─ /admin/accounts              账户管理（开通 / 改名 / 归档 / 删除 / 交易明细）
+├─ /admin/capital               本金池（每人余额 / 发放）
 ├─ /admin/users                 用户管理（列表 / 新建 / 重置口令 / 启停用 / 删除）
 ├─ /admin/agents                Agent 管理（列表 / 存活筛选 / 暂停·恢复·停用 / 详情抽屉：概览 / 风控 / 凭据 / 运行账 / 成本 / 记忆 / 审计）
 ├─ /admin/config                配置中心
@@ -135,6 +136,8 @@ POST /api/v1/admin/auth/login  {username, password}
 | 归档 / 恢复 | 有交易记录的账户只能归档；恢复后可继续使用 |
 | 绑定 / 解绑 agent | 一个账户同时只能绑一个 agent，第一个绑定自动成为默认；技能端不再提供绑定入口 |
 | 删除 | 仅无任何交易/持仓记录的空账户；有记录请归档 |
+| 交易明细 | 行内「明细」抽屉：持仓 / 委托 / 成交 / 资金流水四个 tab，只读；后端 `GET /admin/accounts/{id}/positions·orders·trades·ledger`，按账户 id 直接取户、不经 agent 绑定 |
+| 本金池 | `/admin/capital` 列出每人本金池总本金 / 池中可用 / 已分配 / 活跃账户，行内「发放」调 `POST /admin/capital/{principal_id}/grant`；发放进池，到账户仍需用户 `/my/accounts/{id}/allocate` |
 
 **归属人**：`GET /api/v1/admin/principals` 只列非 agent 的人类主体。账户归属在 `capital_account.principal_id`，绑定关系回答「谁在用」（`account-ledger.md`）。
 

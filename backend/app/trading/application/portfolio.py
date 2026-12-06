@@ -266,11 +266,44 @@ async def list_accounts(
     )
 
 
+async def _read_account(
+    repo: TradingRepository,
+    settings: Settings,
+    *,
+    account: Account | None = None,
+    principal_id: UUID | None = None,
+    agent_id: UUID | None = None,
+    account_id: UUID | None = None,
+    scope: ReadScope = "self",
+    owner_user_id: UUID | None = None,
+    tool: str = "",
+) -> Account:
+    """读路径的目标账户：调用方已按后台权限定好账户时直接用它，否则走常规身份解析。
+
+    `account` 只给 admin 后台这类「服务端已校验过归属」的只读入口用（见
+    `trading/api/admin_account_routes.py`）；agent / 用户侧仍必须走
+    `resolve_read_account`，不能靠外部传入账户绕过绑定校验。
+    """
+    if account is not None:
+        return account
+    return await resolve_read_account(
+        repo,
+        settings,
+        principal_id,
+        agent_id=agent_id,
+        account_id=account_id,
+        scope=scope,
+        owner_user_id=owner_user_id,
+        tool=tool,
+    )
+
+
 async def get_account(
     repo: TradingRepository,
     market: MarketReadPort,
     settings: Settings,
     *,
+    account: Account | None = None,
     principal_id: UUID | None = None,
     agent_id: UUID | None = None,
     account_id: UUID | None = None,
@@ -278,10 +311,11 @@ async def get_account(
     owner_user_id: UUID | None = None,
     tool: str = "",
 ) -> ToolResult:
-    account = await resolve_read_account(
+    account = await _read_account(
         repo,
         settings,
-        principal_id,
+        account=account,
+        principal_id=principal_id,
         agent_id=agent_id,
         account_id=account_id,
         scope=scope,
@@ -300,6 +334,7 @@ async def list_positions(
     market: MarketReadPort,
     settings: Settings,
     *,
+    account: Account | None = None,
     principal_id: UUID | None = None,
     agent_id: UUID | None = None,
     account_id: UUID | None = None,
@@ -307,10 +342,11 @@ async def list_positions(
     owner_user_id: UUID | None = None,
     tool: str = "",
 ) -> ToolResult:
-    account = await resolve_read_account(
+    account = await _read_account(
         repo,
         settings,
-        principal_id,
+        account=account,
+        principal_id=principal_id,
         agent_id=agent_id,
         account_id=account_id,
         scope=scope,
@@ -422,6 +458,7 @@ async def list_orders(
     repo: TradingRepository,
     settings: Settings,
     *,
+    account: Account | None = None,
     statuses: list[str] | None = None,
     limit: int = 100,
     principal_id: UUID | None = None,
@@ -433,10 +470,11 @@ async def list_orders(
 ) -> ToolResult:
     from app.trading.domain.models import OrderStatus
 
-    account = await resolve_read_account(
+    account = await _read_account(
         repo,
         settings,
-        principal_id,
+        account=account,
+        principal_id=principal_id,
         agent_id=agent_id,
         account_id=account_id,
         scope=scope,
@@ -460,6 +498,7 @@ async def list_trades(
     repo: TradingRepository,
     settings: Settings,
     *,
+    account: Account | None = None,
     limit: int = 100,
     principal_id: UUID | None = None,
     agent_id: UUID | None = None,
@@ -468,10 +507,11 @@ async def list_trades(
     owner_user_id: UUID | None = None,
     tool: str = "",
 ) -> ToolResult:
-    account = await resolve_read_account(
+    account = await _read_account(
         repo,
         settings,
-        principal_id,
+        account=account,
+        principal_id=principal_id,
         agent_id=agent_id,
         account_id=account_id,
         scope=scope,

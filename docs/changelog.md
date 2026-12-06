@@ -31,6 +31,32 @@ code_anchor: []
   `npm run lint`（新增 0 处违规）通过；`python scripts/check_docs.py` 0 error。
 - **没做**：admin 侧没有产出写操作与任务处置（只读是本次刻意边界）；`/admin/agent-tasks`
   不做按 agent/时间过滤，需要时再加参数。
+### ✅ 已落地：admin 账户交易明细 + 本金池发放（2026-12-07）
+
+- **为什么**：全量能力体现审计（`docs/design/capability-perception-audit.md` §10）
+  点出 admin 侧两个盲区——后台只能看账户现金，看不到这个账户买了什么、成交了哪些、
+  钱怎么进的出（缺口 #4）；本金池后端早已有 `GET /admin/capital` 与 grant，但后台没有
+  任何感知点，管理员只能靠接口手工发钱（缺口 #9）。
+- **改了什么**：
+  - `backend/app/trading/application/portfolio.py`：`get_account` / `list_positions` /
+    `list_orders` / `list_trades` 增加可选 `account: Account | None`，非空时跳过
+    `resolve_read_account`。只给服务端已校验权限的只读入口用；agent / 用户侧仍走原
+    身份解析，不能靠传账户绕过绑定校验。
+  - `backend/app/trading/api/admin_account_routes.py`：新增
+    `GET /admin/accounts/{id}/positions|orders|trades|ledger`（`account:account:read`），
+    按账户 id 直接取户，不存在 404 `account.not_found`；四段式返回，委托支持
+    `status` / `limit`，其余支持 `limit`。
+  - `frontend/src/lib/admin-api.ts`：接上四条明细接口 + `listAdminCapital` /
+    `grantAdminCapital`（`X-Admin-Request` 由 `adminRequest` 统一带，grant 天然过 CSRF）。
+  - `frontend/src/components/admin/admin-account-trade-sheet.tsx`（新）：账户行「明细」
+    抽屉，持仓 / 委托 / 成交 / 资金流水四 tab，只读、按 tab 懒加载。
+  - `frontend/src/pages/admin/AdminCapitalPage.tsx`（新）+ `/admin/capital` 路由 +
+    nav「本金池」：列表显示总本金 / 池中可用 / 已分配 / 活跃账户，行内「发放」弹窗
+    （金额 + 备注，备注默认「管理员发放」）。
+- **验证**：`ruff check` 0；`pytest -k "portfolio or capital or admin"` 563 passed；
+  `npm run build` 通过；`scripts/check_docs.py` 0 error 0 warning。
+- **口径提醒**：grant 只加到本金池（`available_capital`），要到某个账户还需用户
+  `/my/accounts/{id}/allocate`；后台明细是只读核对，不提供下单/撤单入口。
 
 ### ✅ 已落地：测试统一会话事件循环，修掉「真库用例被 Event loop is closed 静默 skip」（2026-12-07）
 

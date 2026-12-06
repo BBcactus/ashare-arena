@@ -274,6 +274,9 @@ agent 删除/退赛收口都走 `by_system`，照常解绑并归档，不留孤�
 | POST | `/admin/accounts/{id}/bind` | 绑定 agent `{agent_id, is_default?}`；一账户一 agent；同样先校验目标账户存量主打法（D3，与 `/my/agents/{id}/accounts` 同一口径） |
 | DELETE | `/admin/accounts/{id}/bind?agent_id=` | 解绑（管理员强制处置：比赛账户赛期内也放行，`by_system` 通道，item 378） |
 | DELETE | `/admin/accounts/{id}` | 删除零记录账户 |
+| GET | `/admin/accounts/{id}/positions` · `/orders` · `/trades` · `/ledger` | 任一账户的交易明细（只读）：持仓（实时行情重估 + 触发单保护数量）/ 委托 / 成交 / 资金流水；`orders` 支持 `status` 多值与 `limit`，其余支持 `limit`（1–500）。四段式返回，`fact` 带账户回显 + `items`/`count`（`ledger` 为 `entries`）。admin 按账户 id 直接取户，不经过 agent 绑定校验 |
+| GET | `/admin/capital?q=` | 全部用户本金池：`principal_id` / `display_name` / `total_capital` / `available_capital` / `allocated_capital` / `active_accounts` |
+| POST | `/admin/capital/{principal_id}/grant` | 给本金池发放 `{amount, note}`（`amount` > 0、`note` 必填）；审计 `admin.capital.grant`（`account:account:write`）。钱进池，要到账户还需用户 `/my/accounts/{id}/allocate` |
 
 #### 本金池（模拟盘额度）
 

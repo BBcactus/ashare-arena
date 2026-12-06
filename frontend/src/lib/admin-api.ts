@@ -19,7 +19,7 @@ import type {
   OutputKind,
 } from "@/lib/agent-types";
 import type { AgentTaskItem } from "@/lib/user-queries";
-import type { PaginationMeta } from "@/lib/types";
+import type { OrderItem, PaginationMeta, PositionItem, TradeItem } from "@/lib/types";
 import type { AgentMemoryFileDetail } from "@/lib/user-auth";
 
 export class AdminApiError extends Error {
@@ -271,6 +271,104 @@ export function deleteAdminAccount(accountId: AccountId) {
     "DELETE",
     `/admin/accounts/${accountId}`
   );
+}
+
+/* ---------------- 账户交易明细（只读，/admin/accounts/{id}/*） ---------------- */
+
+/** 读接口的统一四段外壳；`fact.items` 是列表，其余是账户回显。 */
+export interface AdminTradeFact<T> {
+  fact: {
+    items: T[];
+    count: number;
+    account_id: AccountId;
+    account_name: string;
+    source?: string;
+    contest_id?: number | null;
+  };
+  gap: string | null;
+  evidence: string | null;
+  as_of: string | null;
+}
+
+export interface AdminLedgerEntry {
+  id: number;
+  trade_date: string;
+  type: string;
+  delta_cash: string;
+  delta_qty: number;
+  balance_after: string;
+  ref_id: number | null;
+  note: string;
+}
+
+export function listAdminAccountPositions(accountId: AccountId) {
+  return adminRequest<AdminTradeFact<PositionItem>>(
+    "GET",
+    `/admin/accounts/${accountId}/positions`
+  );
+}
+
+export function listAdminAccountOrders(
+  accountId: AccountId,
+  options: { status?: string[]; limit?: number } = {}
+) {
+  const params = new URLSearchParams();
+  for (const status of options.status ?? []) params.append("status", status);
+  params.set("limit", String(options.limit ?? 100));
+  return adminRequest<AdminTradeFact<OrderItem>>(
+    "GET",
+    `/admin/accounts/${accountId}/orders?${params.toString()}`
+  );
+}
+
+export function listAdminAccountTrades(accountId: AccountId, limit = 100) {
+  return adminRequest<AdminTradeFact<TradeItem>>(
+    "GET",
+    `/admin/accounts/${accountId}/trades?limit=${limit}`
+  );
+}
+
+export function listAdminAccountLedger(accountId: AccountId, limit = 100) {
+  return adminRequest<{
+    entries: AdminLedgerEntry[];
+    account_id: AccountId;
+    account_name: string;
+  }>("GET", `/admin/accounts/${accountId}/ledger?limit=${limit}`);
+}
+
+/* ---------------- 用户本金池（/admin/capital） ---------------- */
+
+export interface AdminCapitalRow {
+  principal_id: PrincipalId;
+  display_name: string;
+  total_capital: number;
+  available_capital: number;
+  allocated_capital: number;
+  active_accounts: number;
+}
+
+export function listAdminCapital(q = "") {
+  const query = q ? `?q=${encodeURIComponent(q)}` : "";
+  return adminRequest<{ items: AdminCapitalRow[]; count: number }>(
+    "GET",
+    `/admin/capital${query}`
+  );
+}
+
+export function grantAdminCapital(input: {
+  principal_id: PrincipalId;
+  amount: number;
+  note: string;
+}) {
+  return adminRequest<{
+    principal_id: PrincipalId;
+    total_capital: number;
+    available_capital: number;
+    transfer_id: number;
+  }>("POST", `/admin/capital/${input.principal_id}/grant`, {
+    amount: input.amount,
+    note: input.note,
+  });
 }
 
 /* ---------------- 用户管理（/admin/users） ---------------- */

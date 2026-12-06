@@ -1,4 +1,5 @@
 import { RowActions, TableIdentity } from "@/components/admin/table-presentation";
+import { AdminAccountTradeSheet } from "@/components/admin/admin-account-trade-sheet";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { SearchInput } from "@/components/ui/search-input";
@@ -71,6 +72,7 @@ export function AdminAccountsPage() {
   const [filter, setFilter] = useState<Filter>("all");
   const [createOpen, setCreateOpen] = useState(false);
   const [removeTarget, setRemoveTarget] = useState<AdminAccount | null>(null);
+  const [tradeTarget, setTradeTarget] = useState<AdminAccount | null>(null);
   const [principalId, setPrincipalId] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [capital, setCapital] = useState("1000000");
@@ -197,7 +199,7 @@ export function AdminAccountsPage() {
                   <TableHead className="w-[100px]">初始本金</TableHead>
                   <TableHead className="w-[100px]">现金</TableHead>
                   <TableHead className="w-[100px]">可用</TableHead>
-                  <TableHead className="w-[150px]">操作</TableHead>
+                  <TableHead className="w-[190px]">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -226,6 +228,13 @@ export function AdminAccountsPage() {
                     </TableCell>
                     <TableCell className="text-right tabular-nums">
                       <div className="flex items-center justify-end gap-0.5">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => setTradeTarget(account)}
+                        >
+                          明细
+                        </Button>
                         <BindButton
                           account={account}
                           agents={agents.data?.items ?? []}
@@ -362,6 +371,11 @@ export function AdminAccountsPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <AdminAccountTradeSheet
+        account={tradeTarget}
+        onClose={() => setTradeTarget(null)}
+      />
     </div>
   );
 }

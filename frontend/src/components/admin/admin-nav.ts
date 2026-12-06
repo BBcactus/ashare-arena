@@ -3,6 +3,7 @@ import {
   Bell,
   Bot,
   CalendarClock,
+  Coins,
   Database,
   HeartPulse,
   LayoutDashboard,
@@ -59,6 +60,14 @@ export const ADMIN_NAV: AdminNavGroup[] = [
         icon: Wallet,
         slice: "D",
         description: "统一开通、改名、归档与删除资本账户；用户侧只读。",
+        plans: [],
+      },
+      {
+        to: "/admin/capital",
+        label: "本金池",
+        icon: Coins,
+        slice: "D",
+        description: "每人本金池的总本金、可用与已分配；按本金池发放资金。",
         plans: [],
       },
       {
