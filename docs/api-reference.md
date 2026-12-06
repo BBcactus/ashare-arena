@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-12-06
+updated: 2026-12-07
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
@@ -806,6 +806,19 @@ allowed_playbooks:[], forbidden:[]}`（四档是字符串小数/整数；`allowe
 | PATCH | `/admin/agents/{id}/autonomy/switch` | 禁用 / 恢复一类自主活动，`agent:agent:write`。body `{key: "web_access"\|"strategy_write", enabled: bool}`（漏传 `enabled` 422——默认值会静默关掉写能力）。`web_access` 落 `agent.allow_web`；`strategy_write` 落 `capabilities_override`（记忆 / 计划 / 规则 / 协作**共用一个能力位**，关一个等于关四类）。与角色能力语义等价时删覆盖行（返回 `capabilities_override=null`）。返回 `{agent_id, key, enabled, capabilities_override, changed}`，审计 `admin.agent.autonomy_switch` |
 
 `GET /admin/audit` 的 `data` 是**扁平分页**：`{total, items[], page, page_size, total_pages}`（不是 `pagination` 对象——这条端点是新契约，前端 `listAdminAudit` 直接消费）。`items[]` 每项 `{id, actor_type, actor_id, action, subject_type, subject_id, result, trace_id, client_ip, user_agent, detail, created_at}`：`detail` 是 jsonb 原样，`created_at` 是 ISO 字符串，`client_ip`/`user_agent` 对无 HTTP 请求的审计为 `null`；`total` 与数据页同一条 where，`page` 越界收敛到最后一页。
+
+### 管理端 agent 产出与任务板（只读，管理后台）
+
+> 补 admin 的两个感知盲区：看得见任一 agent 的产出、看得见跨 agent 的派活与回执。
+> **都只读**：产出没有写/删/改可见性端点，任务板没有指派/接受/拒绝端点（写操作仍在
+> agent 自己的 `/agent/tasks*` 与 owner 侧面板）。数据源与用户侧同一套用例，只换策略与
+> 前缀；权限统一 `agent:agent:read`（没有单独的 output/task 权限点）。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/admin/agents/{agent_id}/outputs?kind=&q=&limit=` | 任一 agent 的产出索引（不含正文，带 160 字摘要），与 `/agents/{id}/outputs` 同构 `{items, count, limit}`；`kind` 非法 422 `output.invalid_kind`；agent 不存在 404 `agent.not_found` |
+| GET | `/admin/agents/{agent_id}/outputs/{slug}` | 产出详情（带 `content_md`）；`slug` 是纯数字时按 `id` 取，找不到 404 `output.not_found` |
+| GET | `/admin/agent-tasks?status=&q=&page=&page_size=` | 跨 agent 派活与回执，`created_at` 倒序分页 `{items[], count, total, status, pagination{...}}`。`status` ∈ `pending/accepted/declined/done/failed`（其它值 422 `task.invalid_status`）；`q` 搜标题与简报。`items[]` 与 agent 侧 `task_list` 同一份 payload（`from/to_agent_id`+`name`、`title/brief/status/depth/parent_task_id/decline_reason/result`、`created_at/updated_at`），回执内容看 `decline_reason` / `result` |
 
 ### 策略（strategy，用户侧 `/me/roles`、`/me/playbooks`）
 

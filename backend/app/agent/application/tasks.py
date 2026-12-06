@@ -313,6 +313,39 @@ class ListTasks:
 
 
 @dataclass(slots=True)
+class ListAllTasks:
+    """管理后台任务板：跨 agent 读全部任务（只读，不做归属校验）。
+
+    与 `ListTasks` 分开：那个按 agent 的收/发箱读，是 agent 自己的视角；
+    后台要的是「平台里谁派给谁、回执到哪一步」，没有 box 概念。
+    """
+
+    repo: AgentTaskRepositoryPort
+
+    async def execute(
+        self,
+        *,
+        status: AgentTaskStatus | str | None = None,
+        q: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict:
+        clean_status = _check_status(status)
+        items, total = await self.repo.list_all_tasks(
+            status=clean_status,
+            q=(q or "").strip() or None,
+            limit=limit,
+            offset=offset,
+        )
+        return {
+            "items": [item.to_payload() for item in items],
+            "count": len(items),
+            "total": total,
+            "status": clean_status.value if clean_status else None,
+        }
+
+
+@dataclass(slots=True)
 class _ReceiptAction:
     """accept / decline / complete 的公共骨架：归属校验 → 状态机 → CAS → 回执。"""
 

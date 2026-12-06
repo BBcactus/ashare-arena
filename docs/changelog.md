@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-06
+updated: 2026-12-07
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,27 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：admin 看清 agent 产出与跨 agent 派活（2026-12-07）
+
+- **为什么**：全量能力体现审计（`docs/design/capability-perception-audit.md` §10 缺口 #3、#2）
+  指出，用户侧 `/agents/{id}/outputs*` 与任务面板已完整，管理后台却看不到——管理员能冻结
+  agent、改 mandate，却无法回答「这个 agent 写了什么复盘」「平台里谁派给谁、卡在哪一步」。
+- **改了什么**：
+  - 后端只读路由（挂在既有 `admin_agent_routes.py`，不动 `main.py`，权限统一
+    `agent:agent:read`）：`GET /admin/agents/{id}/outputs`、`GET /admin/agents/{id}/outputs/{slug}`
+    复用 `ListOutputs` / `ReadOutput`；`GET /admin/agent-tasks` 复用任务 payload，新增
+    `AgentTaskRepositoryPort.list_all_tasks` 与用例 `ListAllTasks`（**与 `ListTasks` 分开**：
+    收/发件箱的 box 语义在全量视图里没有意义，混在一个方法里会让漏传 agent_id 静默退化成全表）。
+  - 前端：agent 详情页新增「产出」tab（`AdminAgentOutputsTab`，只读：列表 + 类型筛选 + 搜索 +
+    Markdown 详情 + 下载/复制，没有新建/删除/改可见性）；新增 `/admin/agent-tasks`「任务板」页
+    （状态筛选、关键词、分页，回执栏分开展示拒绝理由/完成结果）；`admin-nav.ts` 观测组与
+    `App.tsx` 路由各追加一条。
+- **验证**：`ruff check` 通过；`pytest tests -k "output or task"` 138 passed / 6 skipped（真库用例
+  本机无 PG 自动 skip）；`npm run typecheck`、`npm run build`、`npm test`（357 passed）、
+  `npm run lint`（新增 0 处违规）通过；`python scripts/check_docs.py` 0 error。
+- **没做**：admin 侧没有产出写操作与任务处置（只读是本次刻意边界）；`/admin/agent-tasks`
+  不做按 agent/时间过滤，需要时再加参数。
 
 ### ✅ 已落地：群聊 room 实时显示被 @ agent 的思考 / 工具流（2026-12-06）
 

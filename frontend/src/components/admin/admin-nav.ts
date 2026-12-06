@@ -1,4 +1,5 @@
 import {
+  ArrowRight,
   Bell,
   Bot,
   CalendarClock,
@@ -165,6 +166,14 @@ export const ADMIN_NAV: AdminNavGroup[] = [
         slice: "E",
         description: "调度任务清单、锁与租约、重跑与历史。",
         plans: ["任务清单与状态", "立即执行 / 重跑", "任务历史"],
+      },
+      {
+        to: "/admin/agent-tasks",
+        label: "任务板",
+        icon: ArrowRight,
+        slice: "B",
+        description: "agent 之间的派活与回执：谁派给谁、状态与拒绝/完成理由。",
+        plans: [],
       },
       {
         to: "/admin/audit",

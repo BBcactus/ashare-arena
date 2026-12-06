@@ -21,6 +21,7 @@ import { AdminChannelsPage } from "@/pages/admin/AdminChannelsPage";
 import { AdminNotificationsPage } from "@/pages/admin/AdminNotificationsPage";
 import { AdminRiskPage } from "@/pages/admin/AdminRiskPage";
 import { AdminStrategyPage } from "@/pages/admin/AdminStrategyPage";
+import { AdminAgentTasksPage } from "@/pages/admin/AdminAgentTasksPage";
 import { AdminTasksPage } from "@/pages/admin/AdminTasksPage";
 import { AuctionPage } from "@/pages/AuctionPage"
 import { ContestDetailPage } from "@/pages/ContestDetailPage";
@@ -83,6 +84,7 @@ export default function App() {
           <Route path="channels" element={<AdminChannelsPage />} />
           <Route path="notifications" element={<AdminNotificationsPage />} />
           <Route path="tasks" element={<AdminTasksPage />} />
+          <Route path="agent-tasks" element={<AdminAgentTasksPage />} />
           <Route path="audit" element={<AdminAuditPage />} />
           <Route path="admins" element={<AdminAdminsPage />} />
           <Route path="403" element={<AdminForbiddenPage />} />

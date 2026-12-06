@@ -707,6 +707,17 @@ class AgentTaskRepositoryPort(Protocol):
         """`box` = received（to_agent_id）/ sent（from_agent_id）/ all（两边）。返回 (items,total)。"""
         ...
 
+    async def list_all_tasks(
+        self,
+        *,
+        status: AgentTaskStatus | str | None = None,
+        q: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[AgentTask], int]:
+        """跨 agent 全量任务（管理后台任务板，只读）。`q` 搜标题/简报。返回 (items,total)。"""
+        ...
+
     async def claim_status(
         self,
         *,

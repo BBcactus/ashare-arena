@@ -47,11 +47,16 @@ from app.agent.application.autonomy import (
 )
 from app.agent.application.memory_files import ReadMemoryFile
 from app.agent.application.memory_graph import GetMemoryGraph
+from app.agent.application.outputs import ListOutputs, ReadOutput
+from app.agent.application.tasks import ListAllTasks
+from app.agent.domain.outputs import OUTPUT_KINDS
 from app.agent.domain.tool_capabilities import tool_item as _tool_item
 from app.agent.infrastructure.admin_agent_repository import SqlAdminAgentRepository
 from app.agent.infrastructure.admin_binding_repository import SqlAgentBindingRepository
 from app.agent.infrastructure.models import AgendaItem, Desk, Note, Plan
+from app.agent.infrastructure.output_store import OutputFileStore
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
+from app.agent.infrastructure.task_repository import SqlAgentTaskRepository
 from app.agent.infrastructure.web_gate import is_web_allowed, set_web_allowed
 from app.competition.infrastructure.models import Contest, ContestEntry
 from app.core.config import settings
@@ -93,6 +98,7 @@ from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.pagination import attach_pagination, clamp, page_fact
 from app.shared.kernel.query import reject_unknown_query_params
+from app.shared.kernel.result import ok as _tool_ok
 from app.shared.kernel.time import now_utc, to_beijing_iso
 from app.trading.infrastructure.models import (
     AgentAccountBinding,
@@ -1677,6 +1683,87 @@ async def admin_agent_autonomy_switch(
             "capabilities_override": change.after,
             "changed": change.changed,
         }
+    )
+
+
+# ------------------------------------------------------------ 产出（只读）
+
+
+@router.get("/agents/{agent_id}/outputs")
+async def admin_agent_outputs(
+    admin: _AdminDep,
+    agent_id: UUID,
+    kind: str | None = Query(None, description="按产出类型过滤"),
+    q: str | None = Query(None, description="标题/行内正文关键词"),
+    limit: int = Query(50, ge=1, le=200),
+):
+    """任一 agent 的产出索引（日记/复盘/研报），只读；不含正文，带摘要。"""
+    if kind is not None and kind not in OUTPUT_KINDS:
+        raise InvalidArgument(
+            f"kind 只能是 {'/'.join(OUTPUT_KINDS)}", code="output.invalid_kind"
+        )
+    async with session_scope() as session:
+        if await session.get(AgentRow, agent_id) is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        fact = await ListOutputs(SqlAgentRepository(session)).execute(
+            agent_id=agent_id, kind=kind, q=q, limit=limit
+        )
+    return api_ok(
+        _tool_ok(
+            fact,
+            gap="q 只搜标题与行内正文；>256KB 的产出只按标题命中" if q else None,
+            evidence="agent_output 表（按 as_of 倒序；软删除的不返回）",
+        ).to_dict()
+    )
+
+
+@router.get("/agents/{agent_id}/outputs/{slug}")
+async def admin_agent_output(admin: _AdminDep, agent_id: UUID, slug: str):
+    """任一 agent 的产出详情（带正文）。`slug` 是纯数字时按 id 取。"""
+    async with session_scope() as session:
+        if await session.get(AgentRow, agent_id) is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        fact = await ReadOutput(
+            SqlAgentRepository(session), OutputFileStore()
+        ).execute(agent_id=agent_id, ref=slug)
+    return api_ok(
+        _tool_ok(fact, evidence="agent_output 表 + 盘上大正文（>256KB）").to_dict()
+    )
+
+
+# ------------------------------------------------------------ 任务板（跨 agent）
+
+
+@router.get("/agent-tasks")
+async def admin_agent_tasks(
+    admin: _AdminDep,
+    status: str | None = Query(
+        None, description="pending / accepted / declined / done / failed"
+    ),
+    q: str | None = Query(None, description="标题/简报关键词"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200),
+):
+    """跨 agent 派活与回执：谁派给谁、状态、拒绝理由与完成结果，只读。"""
+    async with session_scope() as session:
+        fact = await ListAllTasks(SqlAgentTaskRepository(session)).execute(
+            status=status,
+            q=q,
+            limit=page_size,
+            offset=(page - 1) * page_size,
+        )
+    fact = attach_pagination(
+        fact,
+        key="items",
+        page=page,
+        page_size=page_size,
+        total=int(fact.get("total") or 0),
+    )
+    return api_ok(
+        _tool_ok(
+            fact,
+            evidence="agent_task 表（按 created_at 倒序；agent 任务板，非调度任务）",
+        ).to_dict()
     )
 
 

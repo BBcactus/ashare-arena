@@ -13,6 +13,12 @@ import type {
   ContestStatus,
 } from "@/lib/competition-types";
 import type { AgentMemoryGraph, MemoryStatus } from "@/lib/memory-graph";
+import type {
+  AgentOutputDetail,
+  AgentOutputsFact,
+  OutputKind,
+} from "@/lib/agent-types";
+import type { AgentTaskItem } from "@/lib/user-queries";
 import type { PaginationMeta } from "@/lib/types";
 import type { AgentMemoryFileDetail } from "@/lib/user-auth";
 
@@ -3437,5 +3443,62 @@ export function deleteAdminAgentChannelBinding(agentId: string, bindingId: numbe
   return adminRequest<{ binding: AdminAgentChannelBinding }>(
     "DELETE",
     `/admin/agents/${agentId}/channels/bindings/${bindingId}`
+  );
+}
+
+// ------------------------------------------------------------ agent 产出 / 任务板（只读）
+//
+// 后台这两个视角是「看别人干了什么」，不做归属校验、不带写入口；数据源与用户侧
+// 同一套用例，只是换了 admin 鉴权与 `/admin` 前缀。类型直接复用领域 payload，
+// 避免 admin 再维护一份会漂移的影子接口。
+
+/** 任一 agent 的产出索引（不含正文，带 160 字摘要）。 */
+export function fetchAdminAgentOutputs(
+  agentId: string,
+  query: { kind?: OutputKind; q?: string; limit?: number } = {}
+) {
+  const search = new URLSearchParams();
+  if (query.kind) search.set("kind", query.kind);
+  if (query.q) search.set("q", query.q);
+  if (query.limit != null) search.set("limit", String(query.limit));
+  const suffix = search.toString();
+  return adminRequest<{ fact: AgentOutputsFact | null; gap: string | null }>(
+    "GET",
+    `/admin/agents/${agentId}/outputs${suffix ? `?${suffix}` : ""}`
+  );
+}
+
+/** 产出详情（带正文）。纯数字 slug 由后端按 id 取。 */
+export function fetchAdminAgentOutput(agentId: string, slug: string) {
+  return adminRequest<{ fact: AgentOutputDetail | null; gap: string | null }>(
+    "GET",
+    `/admin/agents/${agentId}/outputs/${encodeURIComponent(slug)}`
+  );
+}
+
+export interface AdminAgentTaskBoard {
+  items: AgentTaskItem[];
+  count: number;
+  total: number;
+  status: string | null;
+  pagination?: PaginationMeta;
+}
+
+/** 跨 agent 派活与回执（全平台一张板，按创建时间倒序）。 */
+export function listAdminAgentTasks(query: {
+  status?: string;
+  q?: string;
+  page?: number;
+  page_size?: number;
+} = {}) {
+  const search = new URLSearchParams();
+  if (query.status) search.set("status", query.status);
+  if (query.q) search.set("q", query.q);
+  if (query.page != null) search.set("page", String(query.page));
+  if (query.page_size != null) search.set("page_size", String(query.page_size));
+  const suffix = search.toString();
+  return adminRequest<{ fact: AdminAgentTaskBoard | null; gap: string | null }>(
+    "GET",
+    `/admin/agent-tasks${suffix ? `?${suffix}` : ""}`
   );
 }
