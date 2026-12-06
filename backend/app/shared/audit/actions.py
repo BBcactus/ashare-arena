@@ -145,6 +145,8 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "channel.identity.link": "入站配对码建立外部身份映射",
     "channel.identity.trust": "修改外部身份的可信状态 / 展示名",
     "channel.identity.unlink": "解除外部身份映射（绑定行保留）",
+    # ---- 投递列表 / 手动重投（S6a，design/channel-config-surface.md §4.6）----
+    "channel.delivery.retry": "手动重投一条事件投递（成功/失败都留痕）",
     "room.noop": "Agent 跳过群聊摘要（显式不回）",
     "room.reply_mode": "修改群聊唤醒口径",
     "turn.cancel": "撤销唤醒回合",
@@ -235,6 +237,9 @@ AUDIT_SUBJECT_TYPE_LABELS: dict[str, str] = {
     "chat_message": "聊天消息",
     "channel_app": "渠道应用凭据",
     "channel_binding": "渠道绑定",
+    "channel_identity": "渠道身份映射",
+    "channel_link_code": "渠道配对码",
+    "event_delivery": "事件投递",
     "config": "配置",
     "contest": "比赛",
     "contest_entry": "报名记录",

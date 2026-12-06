@@ -459,6 +459,7 @@ async def test_issue_link_code_returns_12_chars_and_10_minutes(monkeypatch):
     monkeypatch.setattr(channel_identities, "_ensure_configured", _ensure_configured)
     monkeypatch.setattr(channel_identities, "resolve", _fake_resolve)
 
+    started = now_utc()  # 模块级 NOW 是导入时刻，全量跑时已漂移，必须现取
     issued = await IssueLinkCode(object()).execute(
         AGENT_ID,
         provider="feishu",
@@ -469,8 +470,8 @@ async def test_issue_link_code_returns_12_chars_and_10_minutes(monkeypatch):
 
     assert len(issued.code) == 12
     assert all(ch in "23456789ABCDEFGHJKLMNPQRSTUVWXYZ" for ch in issued.code)
-    assert issued.expires_at - NOW > timedelta(minutes=9)
-    assert issued.expires_at - NOW <= timedelta(minutes=10, seconds=1)
+    assert issued.expires_at - started > timedelta(minutes=9)
+    assert issued.expires_at - started <= timedelta(minutes=10, seconds=1)
     assert issued.deep_link and "applink.feishu.cn" in issued.deep_link
     assert repo.created[0]["user_id"] == OWNER_ID
     assert repo.created[0]["target_id"] == str(AGENT_ID)

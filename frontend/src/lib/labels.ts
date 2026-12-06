@@ -78,6 +78,8 @@ export type AuditSubjectType =
   | "chat_message"
   | "channel_app"
   | "channel_binding"
+  | "channel_identity"
+  | "channel_link_code"
   | "config"
   | "contest"
   | "contest_prompt_preset"
@@ -93,6 +95,7 @@ export type AuditSubjectType =
   | "watch_item"
   | "contest_entry"
   | "event"
+  | "event_delivery"
   | "playbook"
   | "principal"
   | "role"
@@ -282,6 +285,9 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
   chat_message: "聊天消息",
   channel_app: "渠道应用凭据",
   channel_binding: "渠道绑定",
+  channel_identity: "渠道身份映射",
+  channel_link_code: "渠道配对码",
+  event_delivery: "事件投递",
   config: "配置",
   contest: "比赛",
   contest_prompt_preset: "比赛提示词模板",
