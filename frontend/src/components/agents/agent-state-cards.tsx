@@ -78,6 +78,7 @@ function AgendaStatusBadge({ status }: { status: string }) {
 }
 
 interface AgentCurrentStateCardsProps {
+  positionOnly?: boolean;
   agentId: AgentId;
   /** 月历上方用的精简版：每类最多 3 条、隐藏长正文与观察面。 */
   compact?: boolean;
@@ -88,6 +89,7 @@ interface AgentCurrentStateCardsProps {
 /** 当前状态三张卡：立场 / 活着的计划 / 惦记的事。 */
 export function AgentCurrentStateCards({
   agentId,
+  positionOnly = false,
   compact = false,
   onOpenList,
 }: AgentCurrentStateCardsProps) {
@@ -126,7 +128,7 @@ export function AgentCurrentStateCards({
         a.completed_at ?? a.due_at ?? ""
       )
     );
-  const empty =
+  const empty = positionOnly ? !desk.thesis && desk.watchlist.length === 0 && desk.open_questions.length === 0 && plans.length === 0 :
     !desk.thesis &&
     desk.watchlist.length === 0 &&
     desk.open_questions.length === 0 &&
@@ -187,7 +189,7 @@ export function AgentCurrentStateCards({
               onOpen={(plan) => setSelected({ kind: "plan", plan })}
             />
           ) : null}
-          {openAgenda.length > 0 || (!compact && closedAgenda.length > 0) ? (
+          {!positionOnly && (openAgenda.length > 0 || (!compact && closedAgenda.length > 0)) ? (
             <AgendaCard
               openAgenda={openAgenda}
               closedAgenda={closedAgenda}

@@ -30,7 +30,6 @@ import {
   formatRecordTime,
 } from "@/components/agents/agent-record-sheet";
 import { CalendarPage } from "@/pages/CalendarPage";
-import { AgentCurrentStateCards } from "@/components/agents/agent-state-cards";
 import { Badge, chipSmClass } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -128,17 +127,9 @@ export function AgentDynamic({
       </div>
 
       {view === "calendar" ? (
-        <div className="space-y-3">
-          <AgentCurrentStateCards
-            agentId={agentId}
-            compact
-            onOpenList={() => onViewChange("list")}
-          />
-          <CalendarPage agentId={agentId} />
-        </div>
+        <CalendarPage agentId={agentId} />
       ) : (
         <div className="space-y-3">
-          <AgentCurrentStateCards agentId={agentId} />
           {/* filter 变化时重挂，展开状态与已加载条数一起归零。 */}
           <AgentDynamicList key={filter} agentId={agentId} filter={filter} />
         </div>

@@ -9,6 +9,7 @@
 export const AGENT_TABS = [
   { value: "overview", label: "概览" },
   { value: "dynamic", label: "动态" },
+  { value: "position", label: "立场" },
   { value: "subscription", label: "订阅" },
   { value: "tools", label: "工具" },
   { value: "channels", label: "渠道" },

@@ -10,6 +10,7 @@ import {
 } from "react-router-dom";
 
 import { AgentDynamic } from "@/components/agents/agent-dynamic";
+import { AgentCurrentStateCards } from "@/components/agents/agent-state-cards";
 import { AgentChannelsTab } from "@/components/agents/agent-channels-tab";
 import { AgentOverview } from "@/components/agents/agent-overview";
 import { AgentSettingsSheet } from "@/components/agents/agent-settings-sheet";
@@ -283,6 +284,10 @@ export function AgentDetailPage() {
             onViewChange={changeView}
             onFilterChange={changeFilter}
           />
+        </TabsContent>
+
+        <TabsContent value="position">
+          <AgentCurrentStateCards agentId={id} positionOnly />
         </TabsContent>
 
         <TabsContent value="subscription">

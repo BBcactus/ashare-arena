@@ -26,6 +26,7 @@ export function AgentChannelsTab({ agentId }: { agentId: AgentId }) {
   const queryClient = useQueryClient();
   const queryKey = ["user", "agent", agentId, "channels"];
   const [linkCode, setLinkCode] = useState<{ provider: string; label: string } | null>(null);
+  const [providerChoice, setProviderChoice] = useState("");
   const channels = useQuery({
     queryKey,
     queryFn: () => fetchMyAgentChannels(agentId),
@@ -58,6 +59,7 @@ export function AgentChannelsTab({ agentId }: { agentId: AgentId }) {
   const providerLabel = (provider: string) =>
     data.providers.find((item) => item.provider === provider)?.label ?? provider;
   const busy = update.isPending || remove.isPending;
+  const unbound = data.bindings.length === 0;
 
   return (
     <div className="space-y-4">
@@ -72,17 +74,7 @@ export function AgentChannelsTab({ agentId }: { agentId: AgentId }) {
         }
         unbindPending={remove.isPending}
         emptyHint="还没绑渠道"
-        renderProviderAction={(provider) =>
-          provider.configured ? (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => setLinkCode({ provider: provider.provider, label: provider.label })}
-            >
-              配对码
-            </Button>
-          ) : null
-        }
+        hideProviderCards
         onPatch={(bindingId, patch) => {
           update.reset();
           update.mutate({ bindingId, patch });
@@ -92,6 +84,22 @@ export function AgentChannelsTab({ agentId }: { agentId: AgentId }) {
           remove.mutate(bindingId);
         }}
       />
+
+      {unbound ? (
+        <div className="flex items-center gap-2">
+          <select className="h-9 rounded-md border bg-background px-3 text-sm" value={providerChoice}
+            onChange={(event) => setProviderChoice(event.target.value)} aria-label="选择绑定渠道">
+            <option value="">选择渠道</option>
+            {data.providers.filter((provider) => provider.configured).map((provider) => (
+              <option key={provider.provider} value={provider.provider}>{provider.label}</option>
+            ))}
+          </select>
+          <Button variant="outline" disabled={!providerChoice} onClick={() => {
+            const provider = data.providers.find((item) => item.provider === providerChoice);
+            if (provider) setLinkCode({ provider: provider.provider, label: provider.label });
+          }}>添加绑定</Button>
+        </div>
+      ) : null}
 
       {data.identities.length ? (
         <Card>

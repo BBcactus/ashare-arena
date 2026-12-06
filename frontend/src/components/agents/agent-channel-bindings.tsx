@@ -96,6 +96,7 @@ interface AgentChannelBindingsProps {
   emptyHint?: string;
   /** provider 卡片右侧动作：admin 给「新增绑定 / 去配置」，owner 给配对码占位。 */
   renderProviderAction?: (provider: AgentChannelProviderView) => ReactNode;
+  hideProviderCards?: boolean;
   onPatch: (bindingId: number, patch: AgentChannelPatch) => void;
   onUnbind: (bindingId: number) => void;
 }
@@ -116,6 +117,7 @@ export function AgentChannelBindings({
   unbindPending = false,
   emptyHint = "还没绑渠道。",
   renderProviderAction,
+  hideProviderCards = false,
   onPatch,
   onUnbind,
 }: AgentChannelBindingsProps) {
@@ -126,7 +128,7 @@ export function AgentChannelBindings({
 
   return (
     <div className="space-y-4 text-sm">
-      <div className="grid gap-3 sm:grid-cols-2">
+      {!hideProviderCards ? <div className="grid gap-3 sm:grid-cols-2">
         {providers.map((provider) => (
           <Card key={provider.provider}>
             <CardContent className="flex flex-wrap items-center justify-between gap-3">
@@ -140,7 +142,7 @@ export function AgentChannelBindings({
             </CardContent>
           </Card>
         ))}
-      </div>
+      </div> : null}
 
       <Card>
         <CardHeaderRow>

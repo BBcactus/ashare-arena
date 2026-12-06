@@ -132,7 +132,7 @@ export function MemoryFilesCard({ items = [], loading, error, onRetry, onPreview
   const memory = items.filter((file) => file.path.startsWith("memory/")).sort((a, b) => a.path.localeCompare(b.path));
   return (
     <Card>
-      <details>
+      <details open>
         <summary className="cursor-pointer px-4 py-3 text-sm font-medium">记忆文件（{items.length}）</summary>
         <CardContent className="space-y-3">
           <p className="text-xs text-muted-foreground">

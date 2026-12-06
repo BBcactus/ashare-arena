@@ -20,7 +20,7 @@ import {
 test("内容 tab 包含订阅并位于动态之后", () => {
   assert.deepEqual(
     AGENT_TABS.map((tab) => tab.value),
-    ["overview", "dynamic", "subscription", "tools", "channels", "memory", "tasks", "outputs"]
+    ["overview", "dynamic", "position", "subscription", "tools", "channels", "memory", "tasks", "outputs"]
   );
 });
 
@@ -31,6 +31,7 @@ test("渠道 tab 直达，和工具同层", () => {
 
 test("新 tab 原样返回，缺省/未知回概览", () => {
   assert.equal(resolveAgentTab("dynamic"), "dynamic");
+  assert.equal(resolveAgentTab("position"), "position");
   assert.equal(resolveAgentTab("subscription"), "subscription");
   assert.equal(resolveAgentTab("tools"), "tools");
   assert.equal(resolveAgentTab("memory"), "memory");

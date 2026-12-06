@@ -66,7 +66,7 @@ test("工作区文件按用途分组，主题目录保留完整路径并提供�
   assert.ok(html.indexOf("SOUL.md") < html.indexOf("AGENTS.md"));
   assert.ok(html.indexOf("AGENTS.md") < html.indexOf("MEMORY.md"));
   assert.equal((html.match(/role="button"/g) ?? []).length, 4);
-  assert.ok(!html.includes("<details open"), "清单保持默认折叠");
+  assert.ok(html.includes("<details open"), "清单默认展开");
 });
 
 test("服务端预览渲染完整 Markdown 与版本，原文保持完整且 HTML 不执行", () => {
