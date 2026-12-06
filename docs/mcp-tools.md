@@ -97,15 +97,15 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | # | MCP 工具 | 参数 | 返回 |
 |---|---|---|---|
 | 8 | `quote_get` | code? 或 codes? | price/name/limit_up/limit_down/change_pct/volume/amount/as_of；批量回 fact.items[]+count（**个股**；指数见 `index_snapshot_get`）。**不含五档盘口**，盘口用 `depth_get` |
-| 9 | `kline_get` | code, period=1d, count=100, adjust=qfq | fact.code/period/adjust/count/bars[]（trade_date/open/high/low/close/volume/amount） |
-| 10 | `minute_get` | code, trade_date? | trade_date/klt/bars[]（bar_time/open/high/low/close/volume/amount）/prev_close/bar_limit/truncated |
+| 9 | `kline_get` | code, period=1d, count=100, adjust=qfq | 个股：fact.code/period/adjust/count/bars[]（trade_date/open/high/low/close/volume/amount）；指数：fact.index/name/series/period/count/bars[]（指数不复权，adjust 无效） |
+| 10 | `minute_get` | code, trade_date?, granularity=1, count? | 个股：trade_date/klt/bars[]（bar_time/open/high/low/close/volume/amount）/prev_close/bar_limit/truncated；指数：index/name/granularity/klt/trade_date/first_date/last_date/count/prev_close/bars[] |
 | 11 | `pool_get` | **kind=zt\|dt\|broken\|sprint**, trade_date?, page=1, page_size=200 | date/count/items[]（code/name/board/streak 等，以库为准；`stocks` 是同页别名）+ pagination/truncated/page_note（sprint 不认 trade_date，只支持当日） |
 | 12 | `limit_up_ladder_get` | trade_date? | trade_date/is_final/count/max_days/ladder[]（days/label/count/stocks[]） |
 | 13 | `dragon_tiger_get` | **view=board（默认）\|seats**；trade_date?；seats 时 code? | board：trade_date/count/items[]（code/name/reason/buy_amount/sell_amount/net_amount；`rows` 是同页别名）+ pagination；seats：stocks[]（code/name/net_buy/buy_amt/sell_amt/reason/seats_buy[]/seats_sell[]，每席位带 `alias` 游资名号 / `grade` S·A·B·观察池（无画像为 `null`）/ `tags` 打法标签（无画像为 `[]`）） |
 | 14 | `sector_flow_get` | kind=industry（选股/找主线优先 `concept`）, page=1, page_size=200 | fact.kind/trade_date/count/items[]（name/change_pct/net_inflow/main_inflow；`sectors` 是同页别名）+ notes[] + pagination/truncated/page_note |
 | 15 | `sector_water_get` | kind=industry（选股/找主线优先 `concept`）, limit=8 | kind/boards[]（name/amount_share/rank_pct/change_pct/crowd） |
 | 16 | `emotion_get` | trade_date? | trade_date/zt_count/zb_count/dt_count/max_board/sentiment/ladder[]/metrics/weather[] |
-| 17 | `auction_get` | trade_date?, limit=50, page=1, page_size?, code? | 列表：rows[]/items[]（按竞价额倒序，09:25 定盘）+ count + pagination/truncated/complete/page_note（`count` 是当日总数，真库约 5500）；给 `code` 则只回该票一条（fact.code/rows[]）。**数据来自本地 `auction_daily`，09:25 采集一次**；09:31 窗口结束后照样能读当日已落库结果（不会抓连续竞价价）；该票当日无记录返回 gap `auction.empty:<code>`，不报错 |
+| 17 | `auction_get` | trade_date?, limit=50, page=1, page_size?, code? | 列表：rows[]/items[]（按竞价额倒序，09:25 定盘）+ count + pagination/truncated/complete/page_note（`count` 是当日总数，真库约 5500）；给 `code` 则只回该票一条（fact.code/rows[]）。**本地 `auction_daily`，09:25 采集一次**，窗口外读当日已落库结果 |
 | 18 | `news_get` | limit=20, page=1, q?（关键词） | count/items[]（title/published_at/source/url/severity；`news` 是同页别名）+ total + pagination/truncated/complete/page_note/scan_truncated |
 | 19 | `overseas_get` | symbols? | items[]（symbol/name/trade_date/close/pct_chg/prev_close/as_of/is_final/stale/synced_at/source）+ summary |
 | 20 | `depth_get` | code | bids[]/asks[]（买五卖五，price/qty 股数）、ts/source；空档是空数组不是 0 |
@@ -115,27 +115,30 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 >
 > 以下列表接口**没有** MCP 工具，agent 目前只能走 REST：`/market/lhb/dates`（榜单日 1239）、
 > `/market/lhb/seats`（活跃席位 184）、`/market/lhb/profiles`（资金画像 93）。
-> 它们都已按统一信封返回 `items` + `count`/`pagination.total` + `truncated`/`complete`/`page_note`。
+> 都按统一信封返回 `items` + `count` + `truncated`/`page_note`。
 >
 > 行情补全（个股详情 / 板块榜 / 资金池 / 排行 / 指数快照 / 涨停原因）见 §三之二，编号 23–28；
-> 打板细节（板块成分 / 封单时序）见 §三之三，编号 29–30。
+> 打板细节（板块成分 / 封单时序）见 §三之三，编号 29–30；
+> 板块概况 / 资金历史见 §三之五，编号 88–89。
 
 参数边界：
 - `kline_get`：period 只有 `1d|1w|1m`（默认 `1d`）；count 1–2000（默认 100）；adjust `qfq`（默认）/`hfq`/`none`——**默认复权价**，对账原始价必须显式传 `none`；`fact.adjust` 回显实际口径。
+  - **code 也收指数**（`sh`/`hs300`/`000001.SH`）：裸 6 位数字按个股（`000001`=平安银行）；指数 K 线不复权、`adjust` 被忽略。详见 §三之六。
 - `quote_get`：单只 `code`，多只 `codes`；批量回 `fact.items[]`+`count`，单只回该只对象。
 - `depth_get`：`fact.bids`/`asks` 各 5 档（price/qty 股数，买一→五/卖一→五）；停牌/竞价前为空数组或 gap，不是 0。
-- `speed_get` / `sector_speed_get`：`window_seconds` 30–600；`speed_pct` 是比例（个股）或百分点差（板块），`window_seconds` 回显**实际跨度**；都不落库。个股 `gap=speed.stale` 表示最新线不是今天；板块 `dynamic_members`/`empty`/`stale` 分别表示动态板块/无快照/过期，都不是 0。
+- `speed_get` / `sector_speed_get`：`window_seconds` 30–600，回显**实际跨度**；`speed_pct` 是比例/百分点差；都不落库。`speed.stale`（最新线不是今天）、`dynamic_members`/`empty`/`stale` 都是 gap，不是 0。
 - `minute_get`：`trade_date` 省略=最近交易日走当日实时（1 分钟线，241 根覆盖 9:30–11:30 + 13:00–15:00）；给了历史日则读 `kline_minute` 本地库（`fact.klt=5` 就是库里只有 5 分钟线，不是 bug），库里没有该日会实时补取一次并在 `evidence` 写明。`prev_close`（昨收）取不到是 `null`，不是 0——分时图的基准线不能编。旧名 `date` 仍可用，但会在 `meta.resolved_aliases` 标记。
   - **响应上限**：一次最多 `bar_limit`=241 根（一个交易日的分钟槽数），超了按时间留前 241 根、`truncated=true`，`evidence` 里写明原有点数。单次响应稳定在 30KB 以内。
   - **上游失败不断连**（item 140）：东财被 reset / 超时 / 返回体解析失败，一律变成 `gap`（`evidence` 里带异常类型），进程和连接都还在；`gap` 里出现「后端不可达」是后端重启窗口（本机开发期改 `.py` 会触发），等几秒重试一次，不是数据缺失。
+  - **指数分时**：`granularity=5` 仅指数支持，个股传 5 或 `count` 报 `[invalid_argument.unsupported]`。详见 §三之六。
 - `pool_get(kind=zt)`：15:05 前返回上一交易日最终版；盘中不要当今日数据。
-  - **默认取全、裁剪必须自报**（item 145）：`page_size` 默认 200（=上限），2026-11-23 实际 147 只涨停；`count` 是当日涨停总家数（`=pagination.total`），本页条数看 `len(items)`。涨停超过 200 只时 `fact.truncated=true`（本页不是全部），`fact.page_note` 给「本页 N 条 / 共 M 条」；agent 绝不能拿单页长度当涨停家数。
+  - **默认取全、裁剪必须自报**（item 145）：`page_size` 默认 200（=上限），`count` 是当日涨停总家数；超过 200 只时 `truncated=true` + `page_note`，agent 绝不能拿单页长度当涨停家数。
 - `limit_up_ladder_get`：与 `pool_get(kind=zt)` 分工——那个是平铺池（含封单/换手），这个按连板数分层；`is_final=false` 是盘中快照。`trade_date` 省略=最近交易日。
 - **列表类工具统一分页信封**（`pool_get`/`dragon_tiger_get`/`sector_flow_get`/`auction_get`/`news_get`）：`fact.items` 是当页，`count`= `pagination.total`（**总条数**），本页条数看 `len(items)`；旧键（stocks/rows/sectors/news）是同页别名。`truncated`/`complete` 反义，`page_note` 给可读提示。
 - 分页参数的默认值：`pool_get` / `sector_flow_get` 默认 `page_size=200`（`MAX_PAGE_SIZE`，一次取全），超过 200 条时 `truncated=true`，按 `pagination.page/total_pages` 翻页。
-- `dragon_tiger_get`：当日榜盘后（约 19:20）才落库，此前看上一交易日；`view=board` 回 `items[]`，`view=seats` 回 `stocks[]`（给 `code` 只看单只，未上榜 gap）。旧名 `date` 仍收（`meta.resolved_aliases` 标记）；无分页参数（路由默认 200 一次取全），`count` 是当日上榜总家数。
+- `dragon_tiger_get`：当日榜盘后（约 19:20）才落库，此前看上一交易日；`view=board` 回 `items[]`，`view=seats` 回 `stocks[]`（给 `code` 只看单只，未上榜 gap）。`count` 是当日上榜总家数。
 - `sector_flow_get`：`kind` 只有 `industry`（默认）/`concept`，**要概念必须显式传**；返回 `fact.kind/trade_date/items[]`，`page_size` 默认 200，超过按 `pagination.total` 翻页；`stale=true` 表示库里还没有当日数据，别当当日资金流。
-- `sector_water_get`：`kind` 只有 `industry`（默认）/`concept`，选股优先 `concept`；`limit` 1–60。`rank_pct`≥80 高位、≤20 低位，要配涨跌幅读。盘中（item 270）`source=local`、`data_source=sector_flow_tick`、`as_of`=最新一拍；`crowd` 历史不足给 null+`crowd_gap`，动态板块在 `falling[]` 标 `sector_water.dynamic_members`；无新鲜快照回落最近收盘定格 + `live_gap`；收盘后切回 `sector_daily`（15:25）。全部读本地库。
+- `sector_water_get`：`kind` 只有 `industry`（默认）/`concept`，选股优先 `concept`；`limit` 1–60。`rank_pct`≥80 高位、≤20 低位，要配涨跌幅读。盘中 `source=local`/`as_of`=最新一拍；`crowd` 历史不足给 null+`crowd_gap`，动态板块在 `falling[]` 标 `sector_water.dynamic_members`；无新鲜快照回落最近收盘定格 + `live_gap`；收盘后切回 `sector_daily`（15:25）。全部读本地库。
 - `emotion_get`：`trade_date` 省略=最近交易日；涨停池空则整卡 missing。`warnings` 里的「炸板池/跌停池为空」可能是真没有、也可能是上游缺数据，别当 0。
 - `auction_get`：`limit` 1–200 默认 50（旧语义=每页条数），`page` 翻页，`page_size` 给了就覆盖 `limit`；给 `code` 只查该票（忽略分页）。`count`/`pagination.total` 是当日全部竞价记录。数据只在 09:25 采集一次并落 `auction_daily`：**窗口外读当日已落库结果**（不抓连续竞价价），该日/该票无记录走 `gap`，不是截断成 0。
 - `news_get`：`limit` 1–100 默认 20（每页条数），`page` ≥1 可翻页；`q` 是关键词（标题/正文/题材命中任一），用来主动查某题材或个股的消息面。`count`/`total` 是去重后的总条数。`items[].url` 是原文链接（拿不到为 `null`）；`items[].severity` 是平台分级 0=P0/1=P1/2=P2，**只表示提醒强度不代表对错**，重大判断仍看原文。`scan_truncated=true` 表示库大到顶到本地 6 万条扫描上限（此时 total 只是下界）；2026-11-24 前上限 2 万、真库 20296 行已实际少算 296 条。
@@ -185,6 +188,27 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - 分位/位次相对**当次响应里的全市场有效样本**：`rs_percentile` 0–1（0.9377 = 跑赢 93.77%），`rank` 降序名次（1=最强），`population` 有效样本数。停牌股按自己最后一根日线算，`stale=true` 且 `rank`/`rs_percentile=null`，**不参与排名**，不是 0。
 - `rs=null` + `gap` 是窗口内日线不足（`relative_strength.insufficient_history`）、无行业归属（`relative_strength.no_benchmark`）或本地无日线（`relative_strength.no_data`）；榜单无可比样本是 `relative_strength.empty`。都别当 0 或「跑输」。
 - 榜单 `valid_count/missing_count/universe_count` 说明样本底盘；`page_size` 默认 50、上限 200，服务端分页，`count==pagination.total==universe_count`，别拿单页当全市场。
+## 三之五、板块概况与资金历史（审计缺口 #14）
+
+> 编号接在末尾 88–89：这两项能力 2026-12-07 才补，插进 8–30 会让全表重排，故单开一节。
+
+| # | MCP 工具 | 参数 | 返回 |
+|---|---|---|---|
+| 88 | `sector_profile_get` | code（BKxxxx）, days=60（5–260） | board（最新快照）/history（官方板块日线占比、资金）/local_history（同日成分聚合补算）/history_source/share_window/flow/members[]/member_count/member_trade_date/member_missing_quote_count/member_stale_count/member_turnover_missing_count/notes[] |
+| 89 | `sector_flow_history_get` | code（BKxxxx）, days=90（1–260） | sector_code/count/points[]（trade_date/main_net/main_pct/small_net/mid_net/big_net/super_net/close/change_pct/source） |
+
+§三之五的参数边界：
+- `sector_profile_get`：`code` 是**板块代码**（`BK0475`），不是股票代码也不是板块名；名字先用 `sector_board_get` 或 `stock_get(q=...)` 换成代码。`days` 回看交易日数，夹到 5–260。读本地库，**盘中也是最近一根日线，不是实时**；`board.snapshot_missing` / `board.flow_missing` 表示缺数据，`main_net` / `change_pct` 为 `null`（**不是 0**）；成分股无日线时 `price=null` 并计入 `member_missing_quote_count`；`notes[]` 写明口径与缺口，先读再下结论。板块榜用 `sector_board_get`、当日资金榜用 `sector_pool_get`、逐日资金历史用 `sector_flow_history_get`，别重复取。
+- `sector_flow_history_get`：历史日读 `sector_flow_daily`（15:40 采集，终值），库空不回源；`points[]` 为空或 `gap` 表示本地没有该板块资金历史，**不是 0 流入**。金额是字符串数字；`main_pct`/`change_pct` 是 ratio（`0.012`=+1.2%），不要再乘 100；`as_of` 是最后一根日线 15:00，不是当前时刻。
+
+## 三之六、指数 K 线与分时（审计缺口 #11）
+
+> 不新增工具：指数复用 `kline_get` / `minute_get`（编号 9/10），这里只写指数专属口径。
+
+- **指数代码怎么写**：key（`sh`/`sz`/`cyb`/`kc50`/`bj50`/`hs300`/`sh50`/`zz500`/`zz1000`…）、中文名（`上证指数`）、带市场的写法（`000001.SH`/`sh000001`）都认；**裸 6 位数字一律按个股**（`000001`=平安银行），上证指数必须写 `sh` 或 `000001.SH`。外盘指数写 secid（`100.HSI`/`124.HSTECH` 等），只有日线。
+- **指数 K 线**：走 `/market/index/{key}/kline`，period/count 同个股，**不复权**（`adjust` 被忽略）；返回 `fact.index/name/series/period/count/bars[]`。指数点位/开高低仍可用 `index_snapshot_get` 快照，但历史序列用本工具，不要拿快照凑。
+- **指数分时**：`granularity` 只收 `1`（默认）/`5`，`5` 仅指数支持（约 21 个交易日），`count` 1–1000（省略=1 分钟 240 根 / 5 分钟 1000 根）；返回 `fact.index/name/granularity/klt/trade_date/first_date/last_date/count/prev_close/bars[]`。个股传 `granularity=5` 或 `count` 返回 `[invalid_argument.unsupported]`，不会静默换口径。
+- **时点**：指数分时**只读上游、不落库**——1 分钟仅最近一个交易日，更早日期回 gap；`prev_close=null` 是缺昨收，不是 0。上游没有该窗口数据时返回空 `bars` + `gap`，换周期/日期或改用快照，不要原样重试。
 
 ## 四、分析类（打分 + 记）
 
@@ -330,7 +354,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 七点五、可见性：全部工具默认可见，边界只靠代码闸门
 
-`tools/list` 不再按角色能力过滤——**87 个注册工具对所有 agent 默认可见、开箱即用**；
+`tools/list` 不再按角色能力过滤——**89 个注册工具对所有 agent 默认可见、开箱即用**；
 角色只决定「能不能做」，不决定「看不看得见」。
 
 真正的边界是两道**代码闸门**（不靠隐藏工具）：
@@ -353,9 +377,9 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 八、工具总数与分组
 
-- 交易 **7** + 行情 **15** + 行情补全 **7** + 打板细节 **2** + 分析 **10** + 自省 **5** + 产出 **3** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **87 个**。
-- 87 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 88。
+- 交易 **7** + 行情 **15** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 分析 **10** + 自省 **5** + 产出 **3** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **89 个**。
+- 89 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 90。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - `/mcp` 与 `/mcp/account` 共用同一份 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` 的 host + `ARENA_MCP_ALLOWED_HOSTS`；裸主机名与带端口两种形式都放行）。Host 不在名单里会返回 `421 Invalid Host header`，这是鉴权之后的传输层拒绝，详见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。
@@ -463,7 +487,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 // 传了不存在的参数（is_error=true；没有发出任何上游请求）
 // minute_get {"code": "600000", "date": "2026-11-23"} —— date 是别名，可用 ↓
 { "gap": "[invalid_argument.unknown_argument] 未知参数：date；本工具接受：code, trade_date（date 是 trade_date 的别名）｜下一步：把 date 改成 trade_date。参数错了会报错，不要用同一个错名重试",
-  "detail": { "unknown": ["date"], "expected": ["code", "trade_date"], "suggest": "trade_date" } }
+  "detail": { "unknown": ["date"], "expected": ["code", "trade_date", "granularity", "count"], "suggest": "trade_date" } }
 ```
 
 ```json

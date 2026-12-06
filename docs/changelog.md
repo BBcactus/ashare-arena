@@ -73,6 +73,35 @@ code_anchor: []
   - REST 龙虎榜明细页（`lhb_view.py`）仍按自己的展示口径（inst 用
     `buy_inst - sell_inst`、north 直接把两榜 net 相加），本次未动，与派生表数字
     可能不一致。
+### ✅ 已落地：agent 侧补齐指数 K 线/分时与板块概况/资金历史（审计缺口 #11、#14，2026-12-07）
+
+- **为什么**：审计 `docs/design/capability-perception-audit.md` §10 指出两个感知缺口——agent 只能拿
+  指数快照、看不到指数历史 K 线与分时（#11）；agent 有板块资金流/板块榜/成分股，却看不到
+  `/sector/{code}/profile` 与 `/sector/{code}/flow-history`（#14）。后端与前端早已有这两块能力，
+  缺的只是 agent 侧入口。
+- **#11 指数 K 线/分时**：不新增工具，扩展 `kline_get` / `minute_get`（审计原建议）。`code` 现在同时接受
+  指数 key（`sh`/`hs300`/`cyb`…）、中文名与 `000001.SH`/`sh000001`，命中指数走
+  `/api/v1/market/index/{key}/kline|minute`；**裸 6 位数字仍按个股**，避免 `000001` 从平安银行变成上证指数。
+  指数 K 线不复权（`adjust` 忽略，外盘指数只有日线）；`minute_get` 新增 `granularity=1|5` 与 `count`
+  （1–1000），5 分钟仅指数支持，个股传 5 或 `count` 明确返回 `[invalid_argument.unsupported]`，
+  不静默换口径。分时仍只读上游、不落库，拿不到回 `gap` 不当 0。
+- **#14 板块概况/资金历史**：新增两个只读工具 `sector_profile_get(code, days=60)` 与
+  `sector_flow_history_get(code, days=90)`，分别接 `/market/sector/{code}/profile` 与
+  `/market/sector/{code}/flow-history`；参数名与 `sector_members_get` 一致用 `code`，并收
+  `board_code`/`sector_code` 别名。资金历史读 `sector_flow_daily`（15:40 终值），库空不回源，
+  `points[]` 为空/gap 表示没有历史而不是 0 流入；金额为字符串、比率为 ratio。
+- **工具与文档**：MCP 工具 87→89，`docs/mcp-tools.md` 新增 §三之五（板块概况 88–89）与 §三之六
+  （指数口径），§三 保持 10KB 预算；skill 包 references 新增 `tools-sector.md`、`tools-index-kline.md`，
+  `tools-index.md` 路由与 `SKILL.md` 场景速查同步；`prompt.py` 行情分组加入两个新工具；
+  审计文档 #11/#14 标记关闭，明确缺口计数 13→11。
+- **验证**：`ruff check backend/app backend/tests` → `All checks passed!`；
+  `pytest tests -k "index or sector or kline or fund_flow" -q` → `510 passed, 15 skipped, 1 error`，
+  唯一 error 是 `tests/test_sector_history.py` 连真库 `password authentication failed for user "postgres"`
+  （本机环境，不是本次改动）；`pytest tests/test_mcp_tools_inventory.py` → `148 passed`；
+  `pytest tests/test_skill_package.py` → `17 passed`；`scripts/check_docs.py` → `0 error(s), 0 warning(s)`。
+- **没做/风险**：指数分时仍是上游直读，1 分钟只能回最近一个交易日、5 分钟约 21 个交易日；板块资金历史
+  依赖 15:40 落库，盘中查当日会缺（返回 gap）。未新增缓存，未改任何写路径与迁移。
+
 ### ✅ 已落地：条件单 / 保护单管理页（用户端 + admin 只读）（2026-12-07）
 
 - **为什么**：`docs/design/capability-perception-audit.md` §10 缺口 #5——触发单（止损 / 止盈 /

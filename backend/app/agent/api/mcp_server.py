@@ -35,6 +35,7 @@ from app.agent.api.mcp_arguments import (
     invalid_argument_result,
 )
 from app.core.config import settings
+from app.marketdata.domain import index_catalog
 from app.shared.kernel.uuid_values import optional_uuid
 
 BASE_URL = (settings.public_base_url or "http://127.0.0.1:8700").rstrip("/")
@@ -216,6 +217,8 @@ CODE_HINT: dict[str, str] = {
     "trigger.not_cancellable": "该保护单已经触发或在途，撤不了；看 order_query(kind=orders) 等子单终态",
     "trigger.disabled": "服务端保护当前被管理员关闭；去掉 protect 重新下单，或让 owner 联系管理员",
     "risk.protection_unavailable": "服务端保护不可用（触发引擎异常），暂不能开新仓；先平仓/等待，不要重试",
+    "invalid_argument.unsupported": "检查参数组合：个股分时只有 1 分钟；5 分钟分时与 "
+    "count 仅指数支持，且 granularity 只能是 1 或 5。",
     "quote.missing": "行情源暂时没有该代码；换个代码或稍后再取，不要当成停牌",
     "quote.stale": "盘口超过 10 秒未更新，撮合不会成交；稍后重试",
     "quote.no_prev_close": "缺昨收，无法算涨跌停；当日不要交易该代码",
@@ -751,6 +754,26 @@ def _split_market_code(raw: str) -> tuple[str, str | None]:
     return text.zfill(6), market
 
 
+def _resolve_index(code: str) -> index_catalog.IndexDef | None:
+    """把指数 key / 名称 / 带市场的指数代码解析成目录项；**纯 6 位数字按个股**。
+
+    `000001` 既是上证指数别名又是平安银行代码（item 238 的同码问题）：这里只认
+    `sh` / `hs300` / `上证` / `100.HSI` 这类显式指数写法，以及 `000001.SH` /
+    `sh000001` 这种带市场的写法；裸 `000001` 继续走个股，绝不被指数别名抢走。
+    """
+    token = (code or "").strip()
+    if not token or token.isdigit():
+        return None
+    defn = index_catalog.find_index(token)
+    if defn is not None:
+        return defn
+    digits, market = _split_market_code(token)
+    if market is None or not digits:
+        return None
+    key = _INDEX_SNAPSHOT_KEYS.get(f"{digits}.{market}")
+    return index_catalog.find_index(key) if key else None
+
+
 def _index_code_gap(stock_name: str | None, index_name: str, index_code: str) -> dict[str, Any]:
     """指数代码打到 quote_get：成功信封 fact=null + gap 指路，绝不回同码个股。"""
     key = _INDEX_SNAPSHOT_KEYS.get(index_code)
@@ -994,27 +1017,44 @@ async def overseas_get(
 
 
 @server.tool(
-    description="K 线。period 只接受 1d/1w/1m（默认 1d，day/week/month 之类不认），"
+    description="K 线（个股或指数）。period 只接受 1d/1w/1m（默认 1d，day/week/month 之类不认），"
     "count 默认 100、上限 2000（超出按 2000 截断）。"
     "**adjust 决定价格口径，默认 qfq（前复权）**：要原始不复权收盘价必须显式传 "
-    "adjust=none（回测/算涨跌停用这个），hfq=后复权。返回 fact.code/period/adjust/count/"
-    "bars[]（time/open/high/low/close/volume/amount，价格已按 adjust 处理），"
-    "响应里的 adjust 就是实际用的口径。code 只收个股/指数代码；板块（BK….）查成分股用 "
-    "sector_members_get。空 bars 表示该周期无数据，"
-    "换周期或减少 count，不要换代码硬试。"
+    "adjust=none（回测/算涨跌停用这个），hfq=后复权。"
+    "code 收个股 6 位代码（600000）或指数 key（sh/sz/cyb/kc50/bj50/hs300…，也认 "
+    "000001.SH 这种带市场的写法）；**裸 6 位数字一律按个股**，000001 是平安银行，"
+    "上证指数要写 sh 或 000001.SH。指数 K 线不复权，adjust 对指数无效（按不复权返回）；"
+    "外盘指数只有日线。返回 fact.code/period/adjust/count/bars[]"
+    "（trade_date/time/open/high/low/close/volume/amount，价格已按 adjust 处理）；"
+    "指数返回 fact.index/name/series/period/count/bars[]。响应里的 adjust 就是实际用的口径。"
+    "空 bars 表示该周期无数据，换周期或减少 count，不要换代码硬试。"
+    "板块（BK….）查成分股用 sector_members_get。"
 )
 async def kline_get(
-    code: Annotated[str, Field(description="6 位股票代码，如 600000；指数代码请用 index_snapshot_get")],
+    code: Annotated[
+        str,
+        Field(
+            description="6 位股票代码（600000）或指数 key（sh/hs300/100.HSI）；"
+            "裸 6 位数字按个股，指数写 sh 或 000001.SH"
+        ),
+    ],
     period: Annotated[
         str, Field(description="1d 日线 / 1w 周线 / 1m 月线，默认 1d")
     ] = "1d",
     count: Annotated[int, Field(description="最多几根，默认 100", ge=1, le=2000)] = 100,
     adjust: Annotated[
         str,
-        Field(description="qfq 前复权（默认）/ hfq 后复权 / none 不复权原价"),
+        Field(description="qfq 前复权（默认）/ hfq 后复权 / none 不复权原价；指数忽略此项"),
     ] = "qfq",
 ) -> dict[str, Any]:
     try:
+        defn = _resolve_index(code)
+        if defn is not None:
+            return await _request(
+                "GET",
+                f"/api/v1/market/index/{defn.key}/kline",
+                params={"period": period, "count": count},
+            )
         return await _request(
             "GET",
             f"/api/v1/market/kline/{code}",
@@ -1025,23 +1065,65 @@ async def kline_get(
 
 
 @server.tool(
-    description="个股分时（1 分钟 K 线）：当日实时，历史交易日读本地库（klt=5）。"
-    "何时用：看单只股票当天走势强弱（价格线 + 均价线 + 成交量）；多日 K 线用 kline_get，别混用。"
-    "返回：fact.code/trade_date/klt/bars[]（bar_time/open/high/low/close/volume/amount）"
-    "/prev_close/source/bar_limit（单次上限 241 根，超了按时间截断，fact.truncated=true）。"
+    description="个股/指数分时（1 或 5 分钟 K 线）。个股只有 1 分钟当日（历史交易日读本地库 klt=5）；"
+    "指数用 key（sh/sz/cyb/kc50/bj50/hs300…，也认 000001.SH）支持 granularity=5（约 21 个交易日）"
+    "与 count（1..1000），5 分钟分时是看指数多日节奏的唯一入口。"
+    "何时用：看单只股票/指数当天走势强弱（价格线 + 均价线 + 成交量）；多日 K 线用 kline_get，别混用。"
+    "返回：个股 fact.code/trade_date/klt/bars[]（bar_time/open/high/low/close/volume/amount）"
+    "/prev_close/source/bar_limit（单次上限 241 根，超了按时间截断，fact.truncated=true）；"
+    "指数 fact.index/name/granularity/klt/trade_date/first_date/last_date/count/prev_close/bars[]。"
     "prev_close 为 null 表示取不到昨收（停牌 / 库内无日线），不要当 0 画基准线。"
     "横轴固定 9:30–11:30 + 13:00–15:00 共 241 个 1 分钟槽，没有 bar 的分钟是空档不是 0。"
-    "失败：gap 说明该交易日无分时数据（非交易日 / 该股未采集），换日期或换工具，不要原样重试。"
-    "gap=后端不可达 是后端重启窗口（本机开发），等几秒重试一次即可，不是数据缺失。"
+    "分时只读上游、不落库：1 分钟仅最近一个交易日，5 分钟约 21 个交易日；更早日期指数分时会回 gap。"
+    "失败：gap 说明该交易日无分时数据（非交易日 / 该股未采集 / 外盘只有日线），换日期或换工具，"
+    "不要原样重试。gap=后端不可达 是后端重启窗口（本机开发），等几秒重试一次即可，不是数据缺失。"
 )
 async def minute_get(
-    code: Annotated[str, Field(description="6 位股票代码，如 600000；指数代码请用 index_snapshot_get")],
+    code: Annotated[
+        str,
+        Field(
+            description="6 位股票代码（600000）或指数 key（sh/hs300/100.HSI）；"
+            "裸 6 位数字按个股，指数写 sh 或 000001.SH"
+        ),
+    ],
     trade_date: Annotated[
         date | None,
         Field(description="交易日 YYYY-MM-DD；省略=今日（非交易日按最近交易日）"),
     ] = None,
+    granularity: Annotated[
+        int,
+        Field(description="1 分钟（默认）/ 5 分钟；5 分钟仅指数支持", ge=1, le=5),
+    ] = 1,
+    count: Annotated[
+        int | None,
+        Field(
+            description="指数分时最多几根，1..1000；省略=1 分钟 240 根 / 5 分钟 1000 根",
+            ge=1,
+            le=1000,
+        ),
+    ] = None,
 ) -> dict[str, Any]:
     try:
+        if granularity not in (1, 5):
+            raise ArenaError(
+                "granularity 只接受 1（1 分钟）或 5（5 分钟）",
+                code="invalid_argument.unsupported",
+            )
+        defn = _resolve_index(code)
+        if defn is not None:
+            params: dict[str, Any] = {"granularity": str(granularity)}
+            if trade_date:
+                params["trade_date"] = trade_date.isoformat()
+            if count is not None:
+                params["count"] = count
+            return await _request(
+                "GET", f"/api/v1/market/index/{defn.key}/minute", params=params
+            )
+        if granularity != 1 or count is not None:
+            raise ArenaError(
+                "个股分时只提供 1 分钟；5 分钟分时与 count 仅指数支持",
+                code="invalid_argument.unsupported",
+            )
         params = {"trade_date": trade_date.isoformat()} if trade_date else {}
         return await _request("GET", f"/api/v1/market/minute/{code}", params=params)
     except ArenaError as exc:
@@ -1633,6 +1715,61 @@ async def sector_members_get(
         params["kind"] = kind
     try:
         return await _request("GET", f"/api/v1/market/sector/{code}/members", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="板块概况：某行业/概念板块的最新一日快照 + 近 N 日成交额占比曲线 + 资金曲线 + 成分股。"
+    "何时用：判断板块位置与资金持续性、看领涨成分；板块榜用 sector_board_get、当日资金榜用 "
+    "sector_pool_get、逐日资金历史用 sector_flow_history_get，别重复取。"
+    "参数：code=板块代码（如 BK0475，**不是** 6 位股票代码，也不是板块名——名字先用 "
+    "sector_board_get 或 stock_get(q=...) 换成代码）；days 回看交易日数，默认 60，夹到 5..260。"
+    "返回：fact.board（最新快照）/history（官方板块日线占比、资金）/local_history（按同日成分聚合的补算）"
+    "/history_source（sector_daily 或 local_members_daily）/share_window/flow/members[]"
+    "/member_count/member_trade_date/member_missing_quote_count/member_stale_count/"
+    "member_turnover_missing_count/notes[]。"
+    "口径：读本地库，**盘中也是最近一根日线，不是实时**；`board.snapshot_missing` / `board.flow_missing` "
+    "表示缺数据，`main_net` / `change_pct` 为 null（不是 0）；成分股无日线时 `price=null` 并计入 "
+    "missing_quote_count；`notes[]` 写明口径与缺口，先读再下结论。"
+    "失败：gap=板块无本地数据；核对板块代码，不要拿股票代码或名字硬试。"
+)
+async def sector_profile_get(
+    code: Annotated[str, Field(description="板块代码，如 BK0475")],
+    days: Annotated[
+        int, Field(description="占比/资金曲线回看交易日数，默认 60，范围 5..260", ge=5, le=260)
+    ] = 60,
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "GET", f"/api/v1/market/sector/{code}/profile", params={"days": days}
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="板块资金流历史：某板块最近 N 个交易日的主力/超大单/大单/中单/小单净流入、收盘与涨跌幅。"
+    "何时用：看资金是否连续流入、板块行情有没有持续性；当日资金榜用 sector_pool_get，"
+    "板块概况用 sector_profile_get。"
+    "参数：code=板块代码（如 BK0475，**不是** 6 位股票代码；名字先换成代码）；days 默认 90，范围 1..260。"
+    "返回：fact.sector_code/count/points[]（trade_date/main_net/main_pct/small_net/mid_net/big_net/"
+    "super_net/close/change_pct/source）。金额是字符串数字；main_pct/change_pct 是 ratio（0.012=+1.2%），"
+    "不要再乘 100。"
+    "口径：历史日读本地 `sector_flow_daily`（15:40 采集，终值），库空不回源；points 为空或 gap 表示"
+    "本地没有该板块资金历史，**不是 0 流入**；as_of 是最后一根日线 15:00，不是当前时刻。"
+    "失败：gap 给出缺数据原因；核对板块代码，不要用股票代码重试。"
+)
+async def sector_flow_history_get(
+    code: Annotated[str, Field(description="板块代码，如 BK0475")],
+    days: Annotated[
+        int, Field(description="回看交易日数，默认 90，范围 1..260", ge=1, le=260)
+    ] = 90,
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "GET", f"/api/v1/market/sector/{code}/flow-history", params={"days": days}
+        )
     except ArenaError as exc:
         return _gap(exc)
 

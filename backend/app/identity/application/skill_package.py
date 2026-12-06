@@ -203,6 +203,21 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "`relative_strength_get`",
     ),
     (
+        "tools-sector.md",
+        "板块概况与资金历史",
+        (
+            "看某板块的最新快照、近 N 日成交额占比/资金曲线、成分股与领涨；"
+            "判断板块资金是否连续流入、行情有没有持续性"
+        ),
+        "`sector_profile_get` `sector_flow_history_get` `sector_board_get` `sector_members_get`",
+    ),
+    (
+        "tools-index-kline.md",
+        "指数 K 线与分时",
+        "查上证/深成/创业板/沪深300 等指数的历史 K 线与 1/5 分钟分时；指数代码怎么写、分时窗口有多长",
+        "`kline_get` `minute_get` `index_snapshot_get`",
+    ),
+    (
         "tools-account-config.md",
         "股票账户配置",
         "账户所有者查询或修改指定股票账户的买入板块、仓位、日亏、笔数与打法白名单",
@@ -269,6 +284,18 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "相对强度工具",
         "个股相对大盘/行业板块的强弱、分位与位次。",
         ("三之四、相对强度",),
+    ),
+    (
+        "tools-sector.md",
+        "板块概况与资金历史工具",
+        "板块最新快照 + 近 N 日成交额占比/资金曲线 + 成分股；逐日资金流历史。",
+        ("三之五、板块概况与资金历史",),
+    ),
+    (
+        "tools-index-kline.md",
+        "指数 K 线与分时工具",
+        "指数代码怎么写、指数 K 线为什么不复权、1/5 分钟分时各能回多少根。",
+        ("三之六、指数 K 线与分时",),
     ),
     (
         "tools-account-config.md", "账户所有者配置工具", "连接账户配置 MCP 时阅读。",

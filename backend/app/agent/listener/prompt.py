@@ -2619,6 +2619,8 @@ _TOOL_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
                 "sector_pool_get",
                 "zt_reasons_get",
                 "sector_members_get",
+                "sector_profile_get",
+                "sector_flow_history_get",
                 "seal_snapshot_get",
                 "candidate_get",
             }
