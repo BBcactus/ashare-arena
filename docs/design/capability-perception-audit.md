@@ -76,8 +76,8 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 | 能力 | 后端状态 | 前端用户端 | admin | agent prompt/skill/mcp | 缺口 |
 |---|---|---|---|---|---|
 | 站内通知 | `/my/notifications*`、`/admin/notifications*` | ✅ 通知页 + 未读徽章 | ✅ 通知页 + 测试发送 | ❌（agent 通过事件感知，合理） | — |
-| 渠道绑定（飞书 / 企微） | `/my/agents/{id}/channels*`、`/admin/agents/{id}/channels/bindings` | ✅ 渠道 tab + 配对码 | ✅ bindings / identities 读写 | **❌ prompt 完全不提「你有 IM 身份、你的回复会同步出去」** | **❌ agent 侧感知点** |
-| 渠道应用凭据（app_id / secret） | `PUT /admin/channels/apps/{provider}`、`import-env`、`test` | — | **❌ 只有状态卡（GET），无编辑 / 导入 / 测试入口** | — | **❌ admin 配置入口** |
+| 渠道绑定（飞书 / 企微） | `/my/agents/{id}/channels*`、`/admin/agents/{id}/channels/bindings` | ✅ 渠道 tab + 配对码 | ✅ bindings / identities 读写 | **✅ 已关闭（2026-12-07）**：`/agent/environment` 出 `channels` 块，prompt「你能做什么」渲染渠道行（应用 / 会话 / 回复模式）与 open_id 归并口径；`feishu:` 唤醒来源有标签 | ✅ |
+| 渠道应用凭据（app_id / secret） | `PUT /admin/channels/apps/{provider}`、`import-env`、`test` | — | **✅ 已关闭（2026-12-07）**：卡片可编辑凭据（掩码回显、留空=不改）/ 导入 .env / 测试连接 / 启停 | — | ✅ |
 | 代发配对码 | `POST/DELETE /admin/agents/{id}/channels/link-codes` | ✅ 用户侧有 | ❌ 前端未调用 | ✅ SKILL 渠道段 | ⚠️ admin 不能代发 |
 | 投递记录 / 重试 | `GET /admin/channels/deliveries`、`POST /{id}/retry` | — | ✅ | — | 无 |
 | 入站消息（飞书 webhook → room） | `POST /channels/feishu/events` | ✅ 群里可见 | ✅ 可见 | ✅ room 段 | 无 |
@@ -148,8 +148,8 @@ code_anchor: [backend/app/main.py, backend/app/agent/api/mcp_server.py, backend/
 4. admin 无任一账户的持仓 / 委托 / 成交 / 资金明细
 5. 条件单 / 保护单：用户端与 admin 均无列表与撤单（agent 侧齐）
 6. 硬约束规则 `rules`：用户端 ❌、admin ❌、SKILL 正文 ⚠️（只有 references）
-7. 渠道应用凭据：admin 只有状态卡，`PUT/import-env/test` 无入口
-8. 渠道绑定 agent 侧感知点：prompt / SKILL 不提「你有 IM 身份、回复会同步」
+7. ~~渠道应用凭据：admin 只有状态卡，`PUT/import-env/test` 无入口~~ —— **已关闭（2026-12-07）**：`/admin/channels` 卡片补编辑 / 导入 / 测试 / 启停
+8. ~~渠道绑定 agent 侧感知点：prompt / SKILL 不提「你有 IM 身份、回复会同步」~~ —— **已关闭（2026-12-07）**：prompt 渠道行 + open_id 口径，SKILL 权限条目补一句
 9. admin 本金池：看不到每人余额、不能 `grant`
 10. admin 无排行榜 / 战绩视图
 11. 指数 K 线 / 分时：agent 无工具（只能拿快照）
