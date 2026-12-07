@@ -287,7 +287,8 @@ UNKNOWN_CASES = [
     ("minute_get", {"code": "600000", "trade_day": "2026-11-23"}, "trade_day", "trade_date"),
     ("kline_get", {"code": "600000", "trade_date": "2026-11-23"}, "trade_date", None),
     ("sector_flow_get", {"kind": "industry", "trade_date": "2026-11-23"}, "trade_date", None),
-    ("dragon_tiger_get", {"trade_date": "2026-11-23", "page": 2}, "page", None),
+    # page 自 #277（龙虎榜历史日期）起是合法参数，换一个真正不存在的键
+    ("dragon_tiger_get", {"trade_date": "2026-11-23", "page_num": 2}, "page_num", "page"),
     ("ranking_get", {"page_no": 2}, "page_no", "page"),
     ("sector_board_get", {"zzz": 1}, "zzz", None),
 ]
