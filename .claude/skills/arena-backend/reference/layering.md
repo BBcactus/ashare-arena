@@ -34,6 +34,12 @@ stmt = select(
 
 为什么：import 对方 `models` 会把对方的 SQLAlchemy 元数据拖进来，跨域耦合 + 循环 import。
 
+守卫示例：`backend/tests/test_analysis_import_hygiene.py` 扫描 analysis 包，静态 import 与
+`importlib.import_module` / `__import__` 的动态目标指向 `app.marketdata.infrastructure.*`
+即红；其它域可照此加守卫。投影列建议显式声明类型：这是**契约与方言无关性**的要求
+（Postgres/asyncpg 运行时不依赖它——不声明类型的列同样返回 Decimal/date/反序列化后的
+JSON 对象），不是运行时正确性的前提。
+
 ### 写：只发事件
 
 ```python

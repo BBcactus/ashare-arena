@@ -4,26 +4,80 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import Date, Integer, column, delete, func, select, table
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analysis.application.scoring import CandidateSource
 from app.analysis.domain.scoring import is_scoring_concept
 from app.analysis.infrastructure.models import CandidateRow
-from app.marketdata.infrastructure.models import (
-    EmotionDaily,
-    LhbStockStat,
-    SectorMember,
-    SectorMeta,
-    StockFlow,
-    StockTheme,
-    ZtPool,
-)
+from app.shared.infra.columns import AMOUNT, RATIO, TEXT, TZ
 from app.shared.kernel.time import to_cn
 
 #: 概念成员上限：超过它的概念是「选股标签」而不是题材（专精特新 1253 只、
 #: 央国企改革 1451 只、新能源车 726 只仍算题材），不参与主线共振计分。
 CONCEPT_MAX_MEMBERS = 900
+
+# -- 跨域只读投影（analysis → marketdata）：列名与对端表一致，不 import 对端 ORM -------
+# 跨域只读的约定是 `table()` + 最小列投影（layering.md「跨域怎么办·只读」）：
+# import 对端 models 会把对方的 SQLAlchemy 元数据拖进来。本文件只用「装配 CandidateSource」
+# 需要的列；类型逐列对齐 marketdata 模型（`app/shared/infra/columns.py` 的共享精度别名：
+# 金额 Numeric(18,2) / 比例 Numeric(7,4) / 文本 Text / 时间 timestamptz）。
+# 类型声明用于契约与方言无关性（Postgres/asyncpg 运行时不依赖它）；`column()`（TableClause）
+# 不承载 nullable，可空性以对端模型为准（本文件只读投影，不建表）。
+_EMOTION_DAILY = table(
+    "emotion_daily",
+    column("trade_date", Date),
+    column("max_board", Integer),
+)
+_ZT_POOL = table(
+    "zt_pool",
+    column("code", TEXT),
+    column("trade_date", Date),
+    column("name", TEXT),
+    column("limit_days", Integer),
+    column("first_limit_time", TZ),
+    column("seal_amount", AMOUNT),
+    column("seal_ratio", RATIO),
+    column("float_cap", AMOUNT),
+    column("break_count", Integer),
+    column("turnover_pct", RATIO),
+    column("sector", TEXT),
+)
+_STOCK_FLOW = table(
+    "stock_flow",
+    column("code", TEXT),
+    column("trade_date", Date),
+    column("main_pct", RATIO),
+    column("main_net", AMOUNT),
+)
+_STOCK_THEME = table(
+    "stock_theme",
+    column("code", TEXT),
+    column("trade_date", Date),
+    column("industry", TEXT),
+    column("themes", JSONB),
+)
+_LHB_STOCK_STAT = table(
+    "lhb_stock_stat",
+    column("trade_date", Date),
+    column("code", TEXT),
+    column("inst_net_amt", AMOUNT),
+    column("north_net_amt", AMOUNT),
+    column("active_net_amt", AMOUNT),
+    column("normal_net_amt", AMOUNT),
+)
+_SECTOR_MEMBER = table(
+    "sector_member",
+    column("board_code", TEXT),
+    column("code", TEXT),
+)
+_SECTOR_META = table(
+    "sector_meta",
+    column("board_code", TEXT),
+    column("kind", TEXT),
+    column("board_name", TEXT),
+)
 
 
 def _time_of(value: Any):
@@ -39,14 +93,16 @@ class SqlCandidateSource:
 
     async def load(self, trade_date: date) -> CandidateSource | None:
         max_board = await self._session.scalar(
-            select(EmotionDaily.max_board).where(EmotionDaily.trade_date == trade_date)
+            select(_EMOTION_DAILY.c.max_board).where(_EMOTION_DAILY.c.trade_date == trade_date)
         )
         if max_board is None:
             return None
 
         pool = (
-            await self._session.execute(select(ZtPool).where(ZtPool.trade_date == trade_date))
-        ).scalars().all()
+            await self._session.execute(
+                select(_ZT_POOL).where(_ZT_POOL.c.trade_date == trade_date)
+            )
+        ).all()
         if not pool:
             return None
 
@@ -54,25 +110,25 @@ class SqlCandidateSource:
             row.code: row
             for row in (
                 await self._session.execute(
-                    select(StockFlow).where(StockFlow.trade_date == trade_date)
+                    select(_STOCK_FLOW).where(_STOCK_FLOW.c.trade_date == trade_date)
                 )
-            ).scalars()
+            ).all()
         }
         themes = {
             row.code: row
             for row in (
                 await self._session.execute(
-                    select(StockTheme).where(StockTheme.trade_date == trade_date)
+                    select(_STOCK_THEME).where(_STOCK_THEME.c.trade_date == trade_date)
                 )
-            ).scalars()
+            ).all()
         }
         lhbs = {
             row.code: row
             for row in (
                 await self._session.execute(
-                    select(LhbStockStat).where(LhbStockStat.trade_date == trade_date)
+                    select(_LHB_STOCK_STAT).where(_LHB_STOCK_STAT.c.trade_date == trade_date)
                 )
-            ).scalars()
+            ).all()
         }
 
         rows: list[dict[str, Any]] = []
@@ -137,9 +193,13 @@ class SqlCandidateSource:
         """
         members = (
             await self._session.execute(
-                select(SectorMember.board_code, SectorMember.code, SectorMeta.board_name)
-                .join(SectorMeta, SectorMeta.board_code == SectorMember.board_code)
-                .where(SectorMeta.kind == "concept")
+                select(
+                    _SECTOR_MEMBER.c.board_code,
+                    _SECTOR_MEMBER.c.code,
+                    _SECTOR_META.c.board_name,
+                )
+                .join(_SECTOR_META, _SECTOR_META.c.board_code == _SECTOR_MEMBER.c.board_code)
+                .where(_SECTOR_META.c.kind == "concept")
             )
         ).all()
 
