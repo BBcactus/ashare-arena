@@ -4,13 +4,14 @@
 - **一条 TRADE_ID 一条记录，金额不可跨记录相加**：个股统计只看该股的主记录
   （`is_primary`），多日/多榜原因并存时其余记录只保留原样；
 - 机构、北向、普通席位分桶净额各自求和（跨买卖两榜按**完全相同行**去重，同一
-  席位两榜同现只计一次 net，见 `_seat_type_net`），不互相抵消；
+  席位两榜同现只计一次 net，见 `seat_type_net`），不互相抵消；
 - 拿不到的分桶留 None，不写 0。
 """
 from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -91,8 +92,37 @@ def _sum(values) -> Decimal | None:
     return total if seen else None
 
 
-def _seat_type_net(
-    buy_seats: Sequence[LhbSeat], sell_seats: Sequence[LhbSeat], seat_type: str
+#: 东财「严重异常波动」榜（上榜原因含「严重异常期间」）不发行营业部席位，而是
+#: 投资者分类行：2026-11-30 300044 *ST赛为的 5 类同时出现，且
+#: 自然人 = 中小投资者 + 其他自然人（net −5,042,929.00 = 150,575,405.06 +
+#: (−155,618,334.06)）——逐行求和会把同一笔钱计两次。这些行不是席位，净额与
+#: 席位统计整行跳过。
+#: 判据以**稳定标识 seat_code** 为准：该记录 10 行的 `OPERATEDEPT_CODE` 全部是
+#: `10000128629`（全库唯一一例；真实营业部 code 在同一记录里从不多名共用，跨
+#: 记录最多两个改名变体）。普通榜的真实席位即使名字恰好叫「自然人」，只要
+#: code 是正常营业部代码就不会被剔。名称枚举只做**无 code 时的兜底**（上游若
+#: 丢 `OPERATEDEPT_CODE`）：仅当 seat_code 缺失且名字精确命中分类名才跳过，不
+#: 单独决定剔除。剩余风险：判据依赖 `seat_code=10000128629` 这个上游取值——东财
+#: 若给分类行换了新 code（名称不变也会漏：有 code 时只认 code），剔除即失效；
+#: 名称兜底只在 code 缺失时生效，救不了有新 code 的行。见 docs/roadmap.md 三·六。
+_INVESTOR_CATEGORY_SEAT_CODES = frozenset({"10000128629"})
+_INVESTOR_CATEGORY_SEAT_NAMES = frozenset(
+    {"自然人", "中小投资者", "其他自然人", "机构投资者", "沪股通投资者", "深股通投资者"}
+)
+
+
+def is_investor_category_seat(seat_code: str | None, seat_name: str | None) -> bool:
+    """是不是「严重异常波动」榜的投资者分类伪席位（判据以 `seat_code` 为准，名称仅兜底）。"""
+    if seat_code:
+        return seat_code in _INVESTOR_CATEGORY_SEAT_CODES
+    return (seat_name or "") in _INVESTOR_CATEGORY_SEAT_NAMES
+
+
+def seat_type_net(
+    buy_seats: Sequence[LhbSeat],
+    sell_seats: Sequence[LhbSeat],
+    seat_type: str | None = None,
+    active: AbstractSet[str] | None = None,
 ) -> Decimal | None:
     """某个席位类型在一条明细里的净额：跨买卖两榜按**完全相同行**去重后求和。
 
@@ -108,15 +138,25 @@ def _seat_type_net(
     行为（现库同侧同额重复 0 例，425 个完全重复三元组每个恰好 1 买 1 卖两行）；
     若上游将来在同一榜发两行同额同席位，会被并成一份，按「同一行重复发布」处理。
 
-    真库逐席位手工重建验证：north 210 / normal 389 条 primary 记录与该函数的
-    结果 0 差异（互补行合成 买 − 卖、重复行取一份）。
+    `seat_type` / `active` 是两个可选过滤：`seat_type="inst"` 只看该类型席位；
+    `active={seat_code,…}` 只看活跃席位集合内的行（不按 seat_type 过滤——活跃
+    席位池是从 normal 席位画像里选出来的）；两者同时给时取交集。投资者分类行
+    （`is_investor_category_seat`，严重异常波动榜的伪席位）先于去重被跳过：类别
+    相互重叠（自然人 = 中小 + 其他自然人），求和口径对它们不成立。
+
+    真库逐席位手工重建验证（P12，不含投资者分类行）：north 210 / normal 389 条
+    primary 记录与该函数的结果 0 差异（互补行合成 买 − 卖、重复行取一份）。
     """
     seen: set[
         tuple[str, str | None, Decimal | None, Decimal | None, Decimal | None]
     ] = set()
     nets: list[Decimal] = []
     for seat in list(buy_seats) + list(sell_seats):
-        if seat.seat_type != seat_type:
+        if seat_type is not None and seat.seat_type != seat_type:
+            continue
+        if active is not None and seat.seat_code not in active:
+            continue
+        if is_investor_category_seat(seat.seat_code, seat.name):
             continue
         key = (seat.name, seat.seat_code, seat.buy, seat.sell, seat.net)
         if key in seen:
@@ -170,24 +210,36 @@ def stock_stats(details: list[LhbDetail]) -> list[LhbStockStatRow]:
     `primary_count_anomalies` 点名（P9）。见 docs/roadmap.md 三·六。
 
     分桶净额口径（P12）：`inst/north/normal` 各自 = 该类型席位跨买、卖两榜按
-    「完全相同行」去重后的 `net` 之和（`_seat_type_net`）。同一席位两榜同现时
+    「完全相同行」去重后的 `net` 之和（`seat_type_net`）。同一席位两榜同现时
     只计一次；互补行（买榜 sell=0、卖榜 buy=0）相加恰为 买 − 卖；同名同代码但
     金额不同是不同席位、都计。`inst_gap` / `seat_check` 是**自证**：`buy_inst`
     在采集侧就是买榜 inst 席位的 `seat.buy` 之和，与 `seat_inst` 是同一个和的
     两侧，不构成独立校验；没有买榜 inst 席位时 gap 留 NULL（真库 169 行 0.00 /
     224 行 NULL / 0 行非零），`seat_check` 对 NULL 与 0 都记 ok（见 docs/data-model.md）。
+    自证按**原始席位行**算（不剔投资者分类行）——它校验的是「落库的席位行没被
+    单独改动」，不是净额口径。
+
+    `top_buy_seat` / `concentration`（P13 复审）：只统计真实席位，投资者分类行
+    （`is_investor_category_seat`）与净额用同一判据跳过——严重异常波动榜的
+    「自然人」等分类行不会再成为买一或把集中度算成 100%；没有真实买席时两列
+    都留 NULL。
     """
     rows: list[LhbStockStatRow] = []
     for detail in _primary_details(details):
-        inst_net = _seat_type_net(detail.seats_buy, detail.seats_sell, "inst")
-        north_net = _seat_type_net(detail.seats_buy, detail.seats_sell, "north")
-        normal_net = _seat_type_net(detail.seats_buy, detail.seats_sell, "normal")
+        inst_net = seat_type_net(detail.seats_buy, detail.seats_sell, "inst")
+        north_net = seat_type_net(detail.seats_buy, detail.seats_sell, "north")
+        normal_net = seat_type_net(detail.seats_buy, detail.seats_sell, "normal")
+        buy_seats = [
+            seat
+            for seat in detail.seats_buy
+            if not is_investor_category_seat(seat.seat_code, seat.name)
+        ]
         buys = sorted(
-            (seat for seat in detail.seats_buy if seat.buy is not None),
+            (seat for seat in buy_seats if seat.buy is not None),
             key=lambda seat: seat.buy or Decimal(0),
             reverse=True,
         )
-        total_buy = _sum(seat.buy for seat in detail.seats_buy)
+        total_buy = _sum(seat.buy for seat in buy_seats)
         top5_buy = _sum(seat.buy for seat in buys[:5])
         seat_inst = _sum(seat.buy for seat in detail.seats_buy if seat.seat_type == "inst")
         gap = None
@@ -217,7 +269,7 @@ def market_stat(details: list[LhbDetail], trade_date: date) -> LhbMarketStatRow 
     聚合用按归一 code 去重的 primary（留第一条）：`lhb_count` 是上榜**家数**，
     混写（`sh600000` / `600000`）算一家，金额不按重复记录重复计。`record_count` /
     `metrics` 仍是原始输入计数（含非 primary 与重复记录），用于排障对照。
-    `inst_net_amt` 与 `stock_stats` 同一口径（`_seat_type_net`：跨两榜按完全相同
+    `inst_net_amt` 与 `stock_stats` 同一口径（`seat_type_net`：跨两榜按完全相同
     行去重后的 net 之和），不是 `buy_inst - sell_inst`（后者是买榜、卖榜毛额之差，
     会丢掉单侧席位行上的对侧金额，见 docs/data-model.md）。
     """
@@ -226,7 +278,7 @@ def market_stat(details: list[LhbDetail], trade_date: date) -> LhbMarketStatRow 
         return None
     net_total = _sum(detail.net_buy for detail in primaries)
     inst_total = _sum(
-        _seat_type_net(detail.seats_buy, detail.seats_sell, "inst")
+        seat_type_net(detail.seats_buy, detail.seats_sell, "inst")
         for detail in primaries
     )
     score = _ratio(inst_total, net_total)

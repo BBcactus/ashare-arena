@@ -11,6 +11,109 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：龙虎榜展示层四净额对齐派生口径 + 投资者分类行剔除（P13，2026-12-07）
+
+- **为什么**：P12 已把 `lhb_stock_stat` / `lhb_market_stat` 的 inst/north/normal 净额统一为
+  `_seat_type_net`（跨榜完全相同行去重），但 REST 明细页 `lhb_view.enrich_lhb_rows` 仍是旧口径：
+  inst 用 `buy_inst - sell_inst`（`buy_inst`/`sell_inst` 是适配器按买榜 inst.buy / 卖榜
+  inst.sell 求和——`eastmoney.py:1431-1432`，**不是** docstring 写的「官方统计」；相减丢掉
+  单榜席位行对侧金额）、north/active 把两榜 `seat.net` 直接相加（完全重复行双计）、normal
+  用残差。真库 5 个交易日（2026-11-30~12-04）393 条 primary 记录：inst **135 票**、
+  north **100 票**、normal **321 票**与派生表不同（|差| 合计 inst ¥3,237,102,343.76 /
+  north ¥5,726,351,179.07 / normal ¥20,153,988,780.51；最大 2026-11-30 `600183` 生益科技
+  normal 旧 −501,737,813.89 vs 新 44,755,578.59）。`buy_inst`/`sell_inst` 来源与含义已核实：
+  适配器按侧求和，逐 primary 与库内两列 0 条不一致，docstring「官方统计」删除。
+- **normal 定口径（用数据选，不拍脑袋）**：残差差额 393/393 可分解为
+  `cur_normal − new_normal = 不可归因金额 + inst R2 对侧 + north 双计 − active 扣除`
+  （恒等式逐票成立）。其中「净买额 − 全部席位去重净额」（不可归因金额：实测就是没有
+  任何席位行的记录，差额即记录级净买额，不是没进前五的金额）只有
+  **4/393 条非零、合计 ¥34,062,992.80**（过滤前口径、含分类行；按 P13 剔除分类行后为 3 条 / ¥29,020,063.80，最大 920309 菊乐股份 ¥17,464,153.55）；残差其余
+  部分全是口径缺陷（逐票 |分量| 合计：active 扣除 ¥14.95B、north 双计 ¥5.73B、inst R2
+  对侧 ¥3.24B，主导分量的票数 209/55/53/4），没有额外信息量。选**直接求和**：
+  normal = 全部 normal 席位去重净额和（含活跃席位），393/393 与
+  `lhb_stock_stat.normal_net_amt` 一致；代价是四列不再构成「机构+北向+游资+普通=净买额」
+  的拆分（普通含游资；逐行净额和与 net_buy 只在上述记录上不等——3 条（过滤前 4 条）
+  都是没有席位行的记录、差额即记录级 net_buy，过滤前第 4 条 300044 是分类行重叠伪影）。
+- **300044 投资者分类行（P12 登记，本片处理）**：2026-11-30 `300044` *ST赛为的上榜原因是
+  「严重异常期间日收盘价格跌幅偏离值累计达到50%」，东财不发行营业部席位，而是 5 类投资者
+  分类行（深股通投资者/其他自然人/中小投资者/自然人/机构投资者，买卖两榜各一份、完全
+  重复），且 **自然人 = 中小投资者 + 其他自然人**（net −5,042,929.00 = 150,575,405.06 +
+  (−155,618,334.06)）——类别重叠，席位级求和口径不成立；全库仅此 1 条记录（10 行）。
+  `seat_type_net` 整行跳过，判据以**稳定标识 `seat_code=10000128629`** 为准（复审轮 F1：该记录
+  10 行全部同码、全库唯一一例；普通榜真实席位即使同名、只要 code 是正常营业部代码就不剔），
+  名称枚举只在 code 缺失时兜底；该记录 north 0.00 / normal −5,042,929.00 改为 NULL。复审轮 F3
+  把 `stock_stats.top_buy_seat` / `concentration` 与展示层 `top_buy`/`top_sell` 也纳入同一判据，
+  该记录这两列同样变 NULL；`lhb_org` 仍按原始行计算（派表层，记 roadmap 三·六）。
+- **改了什么**：
+  - `lhb_stats.py`：`_seat_type_net` → 公开 `seat_type_net(buy_seats, sell_seats,
+    seat_type=None, active=None)`（原「完全重复行去重 / None 跳过 / 全 None→None」语义不变，
+    新增类型 + 活跃集合过滤、投资者分类行剔除）；`stock_stats` 三桶、`market_stat`、
+    `lhb_view` 共用。
+  - `lhb_view.py`：四个净额改走 `seat_type_net`（payload dict → domain `LhbSeat` 再聚合）；
+    `net_ratio`、`top_buy`/`top_sell`、席位 alias/grade/tags 不变；无对应席位输出 null
+    （不写 0）；模块 docstring 按新口径重写。`active_net` 是活跃席位（S/A/B）子集的同口径
+    去重净额，派生表 `active_net_amt` 列存在但恒为 NULL。
+  - `frontend/src/lib/types.ts`：`LhbDetailRow` 四字段注释按新口径重写（字段名不变）。
+  - `docs/data-model.md`：补「展示层同口径（P13）」「投资者分类行（P13）」两段；
+    `docs/api-reference.md` 的 `/market/lhb/detail` 行补同一口径与 null 语义；
+    `docs/roadmap.md` 三·六 P12 条「遗留」改为已修、新增 P13 条目与分类行剩余缺口。
+- **验证**：
+  - 单测先红后绿（`tests/test_lhb_view.py` 新建 8 例；`tests/test_lhb_payload.py` /
+    `tests/test_lhb_stats.py` 更新 2 例 + 新增 2 例）：用 `git show a23bb810:…` 换回旧实现
+    跑同一批 **11 红**（重复行翻倍、R2 忽略、残差 vs 直接求和、None 行、300044 分类行各有
+    用例）；新实现 `pytest tests/test_lhb_view.py tests/test_lhb_payload.py
+    tests/test_lhb_stats.py tests/test_lhb_seat_tags.py -q` → **61 passed / 1 skipped**。
+  - 真库（改后走 `MarketDataContainer.get_lhb_detail`，与 `/market/lhb/detail` 同一用例 +
+    装饰器；另用 ASGI 直打 HTTP 抽查 2026-11-30）：5 个交易日 393 条 primary 的
+    inst/north/normal 与 `lhb_stock_stat` **0 项不一致**，active 独立重算 0 项不一致；
+    normal 为 null 5 票（3 票 2026-12-01 北交无席位、002436 无 normal 席位、300044 分类行）。
+    HTTP 层 200 / 94 条（2026-11-30）、300044 四净额均为 JSON null、未知查询参数仍 422。
+  - 派生重算：先 `pg_dump` 备份三张派生表（`/tmp/p13/p13-derived-backup.sql`），
+    `backfill_lhb_derived --since 2026-11-30 --until 2026-11-30 --apply`（dry-run 行数差 +0）：
+    本轮业务列只变 2 项（300044 north 0.00→NULL、normal −5,042,929.00→NULL），
+    `lhb_market_stat` / `lhb_org` 与其余 78 行 `lhb_stock_stat` 值不变（`ingested_at` 按
+    脚本既定行为整日刷新）。复审轮 F3 又 `--apply` 一次（同样先 `pg_dump` 备份
+    `/tmp/p13fix/p13fix-derived-backup.sql`，再变 `top_buy_seat` / `concentration` 2 格）——
+    **两批合计业务列变 4 格**，全部在 `(2026-11-30, 300044)` 同一行；行数 / 键集 /
+    `lhb_market_stat` / `lhb_org` 不变。
+  - 全量：干净基线 `a23bb810` `ARENA_TEST_ALLOW_EMPTY_DB=1 pytest tests -q` →
+    20 failed / 5756 passed / 12 skipped；改后同窗 → 20 failed / **5766 passed** / 12 skipped，
+    失败集合与基线**逐条相同**（无新增，+10 为新增用例）。基线失败均为既有环境类
+    （东财分页/真库数据量/`sector_kline_history` 的 ImportError）。
+  - 门禁：`ruff check app tests scripts` 恰为基线 5 条 EXE001（0 新增）、`check_docs.py`
+    0 error 0 warning、`check_changelog_monotonic` 通过、`alembic heads` 单头
+    （`20261276_binding_owner_backfill`）、`git diff --check` 干净。
+- **复审修复轮（P13 review fixes，2026-12-07）**：
+  - F1（codex P2）判据收紧：分类行识别从「全局名称枚举」改为「`seat_code` 稳定标识优先」
+    （`is_investor_category_seat`）；名称枚举只在 code 缺失时兜底，不再单独决定剔除。
+    数据核实：`seat_code=10000128629` 全库只出现在 2026-11-30 300044 的 10 行分类行上，
+    无其它分类 code（同记录多名共用 code 的组合仅此一例），无 NULL/空白 code。
+  - F2（正确性 P2）数字口径：`lhb_view` docstring 与 `docs/data-model.md` 的「不可归因金额」
+    由过滤前口径 4 条 / ¥34,062,992.80 改为 P13 最终口径 **3 条 / ¥29,020,063.80**
+    （第 4 条 300044 的 +¥5,042,929.00 是分类行伪影）；历史论证处标注「过滤前口径」。
+  - F3（正确性 P2）自相矛盾：投资者分类行不再参与 `top_buy`/`top_sell`（展示层）与
+    `top_buy_seat`/`concentration`（`stock_stats`），300044 这四列由「自然人」/1.0000 变 NULL；
+    真库重算 11-30（`pg_dump` 备份 `/tmp/p13fix/p13fix-derived-backup.sql` 先行）本轮
+    业务列只变这 2 格；与 round-1 的 north/normal 两格合计 4 格（同一行），`lhb_org` 保持现状。
+  - F4 文档类 P3：`docs/glossary.md` 补「龙虎榜四净额」「投资者分类行」词条；MCP
+    `dragon_tiger_get` 描述补「无对应席位为 null、不是 0；普通含活跃、四列不可相加」；
+    `docs/api-reference.md` 把「四净额同算法」改为「inst/north/normal 同算法、active 另有
+    集合规则」；data-model 修正「inst 因此为 NULL」措辞并登记 `inst_gap` 自证按原始行。
+  - 验证：新用例对 round-1 名称枚举实现 **6 红**（同名真实席位被误剔、分类行改名漏剔、
+    top_buy/买一集中度仍取分类行），修复后定向 `test_lhb_view + test_lhb_payload +
+    test_lhb_stats` **61 passed / 1 skipped**；真实容器链路 5 日 393 条 primary 与
+    `lhb_stock_stat` 0 不一致、`top_buy` 不再取到分类行、300044 四净额与买一/卖一全 null；
+    HTTP 抽查 2026-11-30 同上。
+- **剩余风险**：
+  - 分类行剔除以 `seat_code=10000128629` 为准、名称仅在 code 缺失时兜底（上游格式约定）：
+    判据依赖这个上游取值——东财若给分类行换了新 code（名称不变也会漏：有 code 时只认
+    code），剔除即失效；`lhb_org` 仍会把分类行当席位
+    （`(300044, 深股通投资者)` 0/0 桶保留）；`inst_gap` 自证按原始行（落库一致性校验）。
+  - 展示层无对应席位时由 "0" 变 null（页面显示「—」）：仓库内消费方（`SignedAmount`）已按
+    null 渲染，但任何按字符串 "0" 解析该接口的外部脚本会看到 null。
+  - 共享开发库的 LHB 数据只有 2026-11-30~12-04 五天，「全库仅 1 条分类记录」的结论按这份
+    库成立；上游若在其他日期发过同类榜单，需要真实数据才能量化。
+
 ### ✅ 已落地：龙虎榜分桶净额跨买卖两榜去重（P12，2026-12-07）
 
 - **为什么**：`stock_stats` / `market_stat` 旧实现把同一 primary 明细的

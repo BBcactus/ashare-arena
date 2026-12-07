@@ -274,7 +274,7 @@ class TestSeatNetCrossListDedupe:
     锁的是「不该变的语义」。后 4 例锁去重键与边界：`seat_code` 分量（键漏掉它
     会误并 → 红）、`net=None` 行不计入且不回退 `buy − sell`、全 None → None
     （不静默当 0）、同侧同额重复行合并（防御性边界，现库同侧同额重复 0 例，
-    见 `_seat_type_net` docstring）。
+    见 `seat_type_net` docstring）。
     """
 
     def test_well_formed_record_matches_old_direct_sum(self) -> None:
@@ -463,7 +463,7 @@ class TestSeatNetCrossListDedupe:
     def test_all_seats_net_none_returns_none(self) -> None:
         """该类型所有席位 net 都是 None → 净额 None，不静默当 0。
 
-        个股统计与市场统计两处都要保持 None（`_seat_type_net` 返回 None、
+        个股统计与市场统计两处都要保持 None（`seat_type_net` 返回 None、
         `market_stat` 的 `_sum` 跳过 None）；写成 0 会让「缺数据」被读成
         「净额为零」。
         """
@@ -489,7 +489,7 @@ class TestSeatNetCrossListDedupe:
     def test_same_side_identical_rows_merge(self) -> None:
         """同一侧内两行完全相同：按「同一行重复发布」合并（防御性边界，现库 0 例）。
 
-        去重键不含 `side` / `rank`，这是 `_seat_type_net` 的有意行为；旧实现
+        去重键不含 `side` / `rank`，这是 `seat_type_net` 的有意行为；旧实现
         （直接求和）会得 4,000,000 → 红。
         """
         seat = LhbSeat(
@@ -502,6 +502,81 @@ class TestSeatNetCrossListDedupe:
 
         [row] = stock_stats([detail])
         assert row.inst_net_amt == D("2000000")
+
+
+class TestInvestorCategoryRows:
+    """严重异常波动榜的「投资者分类」行不是席位，净额/席位统计整行跳过（P13）。
+
+    2026-11-30 300044 *ST赛为（真库唯一一例，全库 1 条记录 / 10 行）：东财不发营业部
+    席位，而是 深股通投资者 / 其他自然人 / 中小投资者 / 自然人 / 机构投资者 五类，
+    且 **自然人 = 中小投资者 + 其他自然人**（net −5,042,929.00 = 150,575,405.06 +
+    (−155,618,334.06)）——类别相互重叠，逐行求和会把同一笔钱计两次。P12 的去重只解决
+    「同一行两榜翻倍」，不解决类别重叠。P13 判据以 `seat_code=10000128629` 为准
+    （名称枚举只在 code 缺失时兜底，P13 复审 F1），四个净额与 top_buy_seat /
+    concentration 都留 None。
+    """
+
+    def _category_detail(self) -> LhbDetail:
+        categories = (
+            ("深股通投资者", "0.00", "0.00", "0.00", "north"),
+            ("其他自然人", "254283874.93", "409902208.99", "-155618334.06", "normal"),
+            ("中小投资者", "688424791.34", "537849386.28", "150575405.06", "normal"),
+            ("自然人", "942708666.27", "947751595.27", "-5042929.00", "normal"),
+            ("机构投资者", "28194715.60", "23151786.60", "5042929.00", "normal"),
+        )
+        seats_buy = tuple(
+            LhbSeat(
+                name=name, side="buy", buy=D(buy), sell=D(sell), net=D(net),
+                seat_type=seat_type, seat_code="10000128629",
+            )
+            for name, buy, sell, net, seat_type in categories
+        )
+        seats_sell = tuple(
+            LhbSeat(
+                name=name, side="sell", buy=D(buy), sell=D(sell), net=D(net),
+                seat_type=seat_type, seat_code="10000128629",
+            )
+            for name, buy, sell, net, seat_type in categories
+        )
+        return _detail(
+            "300044", "100454292", net_buy="0.00", buy_inst="0.00",
+            seats_buy=seats_buy, seats_sell=seats_sell,
+        )
+
+    def test_category_rows_do_not_enter_type_nets(self) -> None:
+        """不跳过会得 north 0.00、normal −5,042,929.00（旧派生值）→ 红。"""
+        [row] = stock_stats([self._category_detail()])
+        assert row.inst_net_amt is None
+        assert row.north_net_amt is None
+        assert row.normal_net_amt is None
+        # 买一/集中度同样不把分类行当席位（P13 复审 F3；旧实现「自然人」/1.0000 → 红）
+        assert row.top_buy_seat is None
+        assert row.concentration is None
+
+    def test_category_rows_do_not_pollute_other_seats(self) -> None:
+        """分类行被跳过时，同记录里的真实营业部席位照常计入（含买一/集中度）。"""
+        real = LhbSeat(
+            name="某营业部", side="buy", buy=D("1000000"), sell=D(0),
+            net=D("1000000"), seat_type="normal", seat_code="S1",
+        )
+        detail = _detail(
+            "300044", "T2", seats_buy=(real, *self._category_detail().seats_buy)
+        )
+        [row] = stock_stats([detail])
+        assert row.normal_net_amt == D("1000000")
+        assert row.north_net_amt is None
+        assert row.top_buy_seat == "某营业部"
+        assert row.concentration == D("1.0000")
+
+    def test_same_name_normal_code_seat_is_a_real_seat(self) -> None:
+        """名字叫「自然人」但 seat_code 是正常营业部 → 真实席位，不剔（旧名称枚举 → 红）。"""
+        seat = LhbSeat(
+            name="自然人", side="buy", buy=D("500"), sell=D(0),
+            net=D("500"), seat_type="normal", seat_code="10678762",
+        )
+        [row] = stock_stats([_detail("600000", "T3", seats_buy=(seat,))])
+        assert row.normal_net_amt == D("500")
+        assert row.top_buy_seat == "自然人"
 
 
 class TestOrgStatsSellBucket:
