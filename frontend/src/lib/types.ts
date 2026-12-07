@@ -691,7 +691,7 @@ export interface LhbTopSeat {
   amount: string;
 }
 
-/** 龙虎榜明细（个股详情页用）。 */
+/** 龙虎榜明细基础字段（`/market/lhb/detail` 每条记录；个股详情页拿到的是装饰后的 `LhbDetailRow`）。 */
 export interface LhbDetail {
   code: string;
   name: string;
@@ -818,7 +818,8 @@ export interface StockProfileFact {
   concepts?: StockProfileConcept[];
   concept_count?: number | null;
   limit_up: (ZtStock & { trade_date?: string }) | null;
-  lhb: (LhbDetail & { trade_date?: string }) | null;
+  // 详情接口走与 /market/lhb/detail 同一条装饰链路，返回的是带四净额/top 的行。
+  lhb: (LhbDetailRow & { trade_date?: string }) | null;
   zt_reason: (ZtReasonRow & { trade_date?: string }) | null;
   notes: string[];
 }

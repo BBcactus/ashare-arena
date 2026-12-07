@@ -43,7 +43,7 @@ import {
 import { DATA_SOURCE_LABEL, labelOf } from "@/lib/labels";
 import { beijingToday, formatBeijingTime, formatBeijingDate } from "@/lib/time";
 import type {
-  LhbDetail,
+  LhbDetailRow,
   Quote,
   StockExtras,
   StockProfileConcept,
@@ -266,7 +266,7 @@ function SeatList({
   seats,
 }: {
   title: string;
-  seats: LhbDetail["seats_buy"];
+  seats: LhbDetailRow["seats_buy"];
 }) {
   if (seats.length === 0) return null;
   return (
@@ -299,7 +299,10 @@ function SeatList({
   );
 }
 
-function LhbCard({ lhb }: { lhb: LhbDetail & { trade_date?: string } }) {
+export function LhbCard({ lhb }: { lhb: LhbDetailRow & { trade_date?: string } }) {
+  // 两侧都为空时席位区块整体不可见（P14 分类行过滤后可能出现）；只留原因与金额会
+  // 读成「没有席位数据」，这里明说。单侧为空仍只隐藏该侧。
+  const noSeats = lhb.seats_buy.length === 0 && lhb.seats_sell.length === 0;
   return (
     <Card>
       <CardHeader>
@@ -319,8 +322,14 @@ function LhbCard({ lhb }: { lhb: LhbDetail & { trade_date?: string } }) {
           <Field label="机构买" value={formatAmount(lhb.buy_inst)} />
           <Field label="机构卖" value={formatAmount(lhb.sell_inst)} />
         </div>
-        <SeatList title="买入席位" seats={lhb.seats_buy} />
-        <SeatList title="卖出席位" seats={lhb.seats_sell} />
+        {noSeats ? (
+          <EmptyState message="暂无可展示席位" />
+        ) : (
+          <>
+            <SeatList title="买入席位" seats={lhb.seats_buy} />
+            <SeatList title="卖出席位" seats={lhb.seats_sell} />
+          </>
+        )}
       </CardContent>
     </Card>
   );
