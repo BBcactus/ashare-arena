@@ -102,7 +102,7 @@ function DatesBar({
   );
 }
 
-function StocksTable({
+export function StocksTable({
   rows,
   isLoading,
 }: {
@@ -117,6 +117,9 @@ function StocksTable({
   }
   return (
     <div className="min-h-0 flex-1 overflow-auto">
+      <p className="px-1 pb-1 text-[11px] text-muted-foreground">
+        普通含活跃席位（游资），四列不可相加
+      </p>
       <MobileDataCards
         onSelect={selectStock}
         rows={rows.map((row) => ({

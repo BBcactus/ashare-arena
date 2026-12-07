@@ -247,7 +247,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
-| 31 | `candidate_get` | **code?（省略=列表）**, trade_date?, role? | 龙头候选池，一个入口两种粒度：省略 `code` 返回列表（按 score 降序，`role` 七档：真龙/空间板/卡位/跟风/补涨/伪龙头/观察）；给 `code` 返回单只完整打分（8 维：概念/行业/封单/时间/高度/封板/换手/市值 + 资金流附加 + 龙虎榜修正）。每条含 `code/name/score/role/dims/reasons` + `sector`/`sector_zt`（行业名与同行业涨停家数）+ `concept`/`concept_zt`（当日最强概念名与同概念涨停家数，无归属为 `null`/`0`）+ `concepts[]`（`{board_code,board_name,hits}`，按 hits 降序最多 3 个）。v5 起板块分拆：概念按**占当日最强概念的比例**分档（≥0.90/0.70/0.50/0.30/0.12 → 14/11/8/5/2 分），行业按**绝对家数**分档（≥11/8/5/3/2 家 → 8/6/4/2/1 分）。`trade_date` 缺省=最近一个已打分的交易日。404 表示**该日没进候选池**（不是股票不存在） |
+| 31 | `candidate_get` | **code?（省略=列表）**, trade_date?, role? | 龙头候选池，一个入口两种粒度：省略 `code` 返回列表（按 score 降序，`role` 七档：真龙/空间板/卡位/跟风/补涨/伪龙头/观察）；给 `code` 返回单只完整打分（8 维：概念/行业/封单/时间/高度/封板/换手/市值 + 资金流附加 + 龙虎榜修正；**龙虎榜修正为预留维度**：`score_lhb` 未实现，当前恒 0、未参与计分）。每条含 `code/name/score/role/dims/reasons` + `sector`/`sector_zt`（行业名与同行业涨停家数）+ `concept`/`concept_zt`（当日最强概念名与同概念涨停家数，无归属为 `null`/`0`）+ `concepts[]`（`{board_code,board_name,hits}`，按 hits 降序最多 3 个）。v5 起板块分拆：概念按**占当日最强概念的比例**分档（≥0.90/0.70/0.50/0.30/0.12 → 14/11/8/5/2 分），行业按**绝对家数**分档（≥11/8/5/3/2 家 → 8/6/4/2/1 分）。`trade_date` 缺省=最近一个已打分的交易日。404 表示**该日没进候选池**（不是股票不存在） |
 | 32 | `desk_get` | — | 工作台：thesis/watchlist/open_questions/constraints |
 | 33 | `desk_set` | thesis?, watchlist?, open_questions?, constraints? | 部分更新，只传要改的字段 |
 | 34 | `agenda_add` | question, due_at, kind=plan, priority=2 | 到点生成 `agent.agenda_due` 唤醒自己 |

@@ -11,6 +11,7 @@ from contextlib import AbstractAsyncContextManager
 from datetime import date, datetime, time
 from typing import ClassVar
 
+from app.marketdata.application.lhb_view import enrich_lhb_rows
 from app.marketdata.application.sector_flow_local import (
     KINDS as SECTOR_LOCAL_KINDS,
 )
@@ -694,19 +695,25 @@ class GetLhbDetail:
                 evidence="东财 datacenter 龙虎榜 3 报表",
                 as_of=as_of,
             )
-        rows = [detail.to_payload() for detail in details]
+        # P15：分类行过滤 + 纯派生（四净额/净占比/买一卖一）不依赖外部 I/O，先做；
+        # 之后任何画像装饰（alias/grade/tags、活跃席位集合）失败都回退到这份已过滤、
+        # 已派生的 rows——不把含分类行、无派生列的原始 payload 漏给调用方。
+        # 纯派生刻意放在 try 之外：它是本地确定性计算，出错说明代码或数据契约坏了，
+        # 必须让请求失败暴露问题，不能像画像装饰那样静默降级回原始 payload。
+        rows = enrich_lhb_rows([detail.to_payload() for detail in details])
+        notes = list(resolved.notes)
         if self._decorator is not None:
             try:
                 rows = await self._decorator(rows)
-            except Exception:  # noqa: BLE001 - 派生列失败不影响原始榜单
-                rows = [detail.to_payload() for detail in details]
+            except Exception as exc:  # noqa: BLE001 - 画像装饰失败降级，纯派生行仍可用
+                notes.append(f"席位画像装饰失败：{exc}（alias/grade/tags 与 active_net 缺省）")
         return ok(
             {
                 "trade_date": resolved.trade_date.isoformat(),
                 "is_final": resolved.is_final,
                 "count": len(details),
                 "stocks": rows,
-                "notes": list(resolved.notes),
+                "notes": notes,
             },
             evidence=(
                 "东财 datacenter RPT_DAILYBILLBOARD_DETAILSNEW + "

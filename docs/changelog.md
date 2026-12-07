@@ -11,6 +11,68 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：LHB 展示收口——详情页主榜优先 / 装饰失败回退 / 前端口径提示与空态（P15，2026-12-07）
+
+- **为什么**：item 49 三路只读评审（peer / correctness / codex，基线 `997c3f72`）在 LHB
+  展示面确认四件事：① 个股详情 `GetStockProfile._find` 按 code 取首条、不看 `is_primary`，
+  真库 2026-11-30~12-04 有 **18 个 code-day** 详情页展示非主榜记录（例 2026-12-02 `002436`
+  非主榜净买额 −147,558,090.85 与主榜 +470,813,428.62 符号相反）；② `GetLhbDetail`
+  在画像装饰抛错时回退原始 payload——P14 已剔除的投资者分类行随 `seats_buy`/`seats_sell`
+  泄漏、四净额/买一卖一等派生列全部消失；③ 龙虎榜页四净额没有「普通含活跃、不可相加」
+  的口径提示，详情页两侧席位为空时整块静默消失；④ 候选工具文档把预留中的 LHB 修正写成
+  已参与计分，`roadmap` 未登记 cross-domain ORM、计分桩与校验列无读取方三条遗留。
+- **改了什么**：
+  - `marketdata/application/get_profile.py::_find`：同 code 多行时优先 `is_primary`
+    （按 payload 有无该键判断，涨停池 / 涨停原因不受影响）；多行但无 primary（异常数据）
+    回退首条并在 `notes` 标注「无 primary 记录」；单行行为不变。
+  - `marketdata/application/get_snapshot.py::GetLhbDetail.execute`：把「分类行过滤 +
+    纯派生」（`lhb_view.enrich_lhb_rows`，无外部 I/O）放到画像装饰之前；装饰抛错时保留
+    这份已过滤、已派生的 rows，`alias`/`grade`/`tags` 与 `active_net` 缺省，`notes` 记
+    「席位画像装饰失败：<exc>」。装饰成功路径仍由 `container._decorate_lhb` 带画像数据
+    二次 enrich（对已过滤席位幂等，输出与旧链路逐字段一致）。
+  - 前端：`DragonTigerPage.tsx` 四净额表上方加常驻提示「普通含活跃席位（游资），
+    四列不可相加」；`stock-detail.tsx` 两侧席位都为空时在席位区块显示
+    `EmptyState`「暂无可展示席位」（单侧为空仍只隐藏该侧）；`types.ts` 的
+    `StockProfileFact.lhb` 从基础 `LhbDetail` 放宽为 `LhbDetailRow`（含四净额 / top，可空）。
+  - 文档：`mcp-tools.md` 候选项 LHB 修正改为「预留维度，`score_lhb` 未实现、恒 0 未计分」；
+    `api-reference.md` 两条龙虎榜详情接口补装饰失败回退的例外语义；`roadmap.md` 三·六
+    登记三条审计遗留（analysis 跨域 import marketdata ORM、LHB 计分未实现、
+    `seat_check`/`inst_gap` 无读取方且判别力有限）。
+  - 修复轮（1 P2 + 6 P3 + codex 2 项）：`_find` 命中 usecase 时把其 `fact.notes` 按区段
+    前缀（「龙虎榜：」「涨停池：」「涨停原因：」）并入 profile `notes`——T2 的「席位画像
+    装饰失败」标注因此能到个股详情/前端，未命中的 usecase 不混入；同 code ≥2 条
+    `is_primary`（异常数据）改为按 `trade_id` 升序确定性取行并在 notes 点名「同 code
+    多条 primary（数据异常）」；`candidate_get` 工具描述（`mcp_server.py`）与 `glossary.md`
+    候选池词条的 LHB 修正同步改为「预留维度、恒 0 不计入满分」；roadmap 第 6/7 条按事实
+    校正行号与 `data_repair` 触发方式（管理端手动，非定时）；`GetLhbDetail` 纯派生刻意
+    留在 try 外（代码注释写明「派生错必须响，不能静默回退」）。
+- **验证**：
+  - 单测先红后绿：`tests/test_profile_lhb_primary.py`（8 个函数 / 9 个用例，含修复轮补的
+    notes 并入 ×2、未命中不混入、多条 primary）与 `tests/test_lhb_detail_decorator_fallback.py`
+    （3 个用例）。旧实现下首轮 **3 红 5 绿**（主榜优先、无 primary 标注、装饰回退泄漏
+    分类行/派生列消失），修复轮对 round-1 实现 **3 红 6 绿**（notes 并入 ×2、多条
+    primary）；改后全部绿，连同 LHB 回归 6 文件与 `test_stock_concepts` 共
+    **108 passed / 1 skipped**。
+  - 真库只读（`DbSnapshotAdapter` + 真实 `GetLhbDetail` 链路，未写库）：复现 5 个交易日
+    multi_code 14/13/13/9/9 共 58 个 code-day、首条非 primary 2/5/5/2/4 共 **18** 个；
+    `002436` 12-02 新逻辑取主榜 `trade_id=100456582` / +470,813,428.62；`300044` 11-30
+    装饰抛错回退后两侧席位各 0 行、四净额 None、`net_ratio=0.0000`、notes 有标注；
+    正常路径 A/B（真实 alias/画像数据）5 个交易日共 **454 条记录**（94/104/86/84/86）
+    新旧输出逐字段相等。
+  - 前端：`npm run typecheck`、`npm run build` 通过；`npm run lint` 11 处命中全为存量
+    （新增 0）；`npm run test` **369 passed**，含新增 `src/lib/lhb-display.test.ts` 3 个
+    组件级 SSR 渲染用例（四列提示、两侧空态、单侧空不渲染空态；临时回退两分支 **2 红**，
+    恢复后 3 绿）。
+  - 全量对拍（`ARENA_TEST_ALLOW_EMPTY_DB=1 pytest tests -q`，与基线 `997c3f72` 同窗串行）：
+    本片 **19 failed / 5790 passed / 12 skipped**，基线 **19 failed / 5778 passed /
+    12 skipped**，失败集合逐条一致（diff 为空；+12 passed 即本片新增用例）。19 条失败
+    均为存量环境依赖：12 条 SOCKS 代理下缺 `socksio` 的 httpx ImportError、6 条
+    `test_pagination_envelope` 依赖库内 2026-11-23 数据 / 席位表不足 100 行、
+    1 条 `test_execution_chain_repo` 共享库序号漂移（双方一致）。
+  - 门禁：`ruff check app tests scripts` 仅基线 5 条 EXE001；`scripts/check_docs.py`
+    0 error 0 warning；`check_changelog_monotonic` 通过；`alembic heads` 单头；
+    `git diff --check` 干净；无迁移。
+
 ### ✅ 已落地：严重异常波动榜投资者分类行收口——lhb_org 剔除 + seats 数组过滤（P14，2026-12-07）
 
 - **为什么**：P13 把分类行从 `seat_type_net`、`stock_stats.top_buy_seat` / `concentration`、
