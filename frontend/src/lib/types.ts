@@ -711,7 +711,14 @@ export interface LhbDetail {
   source: string;
 }
 
-/** 龙虎榜记录 + 派生列（后端 enrich_lhb_rows 输出）。 */
+/** 龙虎榜记录 + 派生列（后端 enrich_lhb_rows 输出）。
+ *
+ * 四个净额都是**前五席位口径**，与派生表 `lhb_stock_stat` 同算法（跨买卖两榜按
+ * 「完全相同行」去重）：`inst_net`/`north_net` 按席位类型求和；`active_net` 是活跃
+ * 席位（评级 S/A/B）子集的同口径净额；`normal_net` 是**全部普通营业部席位（含活跃
+ * 席位）直接求和**，不再是「净买额 − 机构 − 北向 − 游资」的残差——四列不构成净买额
+ * 的拆分。没有对应席位时后端返回 `null`（页面显示「—」），不是 0。
+ */
 export interface LhbDetailRow extends LhbDetail {
   trade_id?: string;
   trade_market?: string | null;
