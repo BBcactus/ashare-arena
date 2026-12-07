@@ -513,7 +513,7 @@ class TestInvestorCategoryRows:
     (−155,618,334.06)）——类别相互重叠，逐行求和会把同一笔钱计两次。P12 的去重只解决
     「同一行两榜翻倍」，不解决类别重叠。P13 判据以 `seat_code=10000128629` 为准
     （名称枚举只在 code 缺失时兜底，P13 复审 F1），四个净额与 top_buy_seat /
-    concentration 都留 None。
+    concentration 都留 None。P14 起 `org_stats` 也不为分类行建营业部桶。
     """
 
     def _category_detail(self) -> LhbDetail:
@@ -577,6 +577,69 @@ class TestInvestorCategoryRows:
         [row] = stock_stats([_detail("600000", "T3", seats_buy=(seat,))])
         assert row.normal_net_amt == D("500")
         assert row.top_buy_seat == "自然人"
+
+    def test_category_rows_do_not_create_org_buckets(self) -> None:
+        """分类行不是营业部：`org_stats` 不为它们建桶（P14）。
+
+        旧实现按原始行聚合：`深股通投资者` 的 seat_type 是 north，会留下
+        `(300044, 深股通投资者)` 0/0 桶（真库 2026-11-30 `lhb_org` 81 行里的那行）
+        → 本断言红。
+        """
+        assert org_stats([self._category_detail()]) == []
+
+    def test_org_buckets_keep_real_seats_only(self) -> None:
+        """同记录的真实机构/北向桶原样保留：分类行不改变金额/次数，也不新增桶。"""
+        category = self._category_detail()
+        real_inst = LhbSeat(
+            name="机构专用", side="buy", buy=D("1000000"), sell=D(0),
+            net=D("1000000"), seat_type="inst", seat_code="0",
+        )
+        real_north = LhbSeat(
+            name="沪股通专用", side="sell", buy=D(0), sell=D("2000000"),
+            net=D("-2000000"), seat_type="north", seat_code="10634757",
+        )
+        detail = _detail(
+            "300044",
+            "T2",
+            seats_buy=(real_inst, *category.seats_buy),
+            seats_sell=(real_north, *category.seats_sell),
+        )
+        orgs = {row.explanation: row for row in org_stats([detail])}
+        # 旧实现多出「深股通投资者」桶 → 集合断言红
+        assert set(orgs) == {"机构专用", "沪股通专用"}
+        assert orgs["机构专用"].buy_amt == D("1000000")
+        assert orgs["机构专用"].buy_times == 1
+        assert orgs["沪股通专用"].sell_amt == D("2000000")
+        assert orgs["沪股通专用"].sell_times == 1
+
+    def test_same_name_real_inst_north_seats_keep_org_buckets(self) -> None:
+        """真实 inst/north 席位与分类行**同名**、但 code 正常 → 桶必须保留（P14 复审 P2-1）。
+
+        org 只收 inst/north 席位，正好撞上分类名称枚举：若判据退化成「按名称剔」，
+        名为 `机构投资者` 的真实 inst 席位与名为 `深股通投资者` 的真实 north 席位会
+        被静默误剔。判据以 `seat_code` 为准，这两类真实席位必须仍在桶里、金额/次数不变。
+        """
+        real_inst = LhbSeat(
+            name="机构投资者", side="buy", buy=D("1000000"), sell=D(0),
+            net=D("1000000"), seat_type="inst", seat_code="10678762",
+        )
+        real_north = LhbSeat(
+            name="深股通投资者", side="sell", buy=D(0), sell=D("2000000"),
+            net=D("-2000000"), seat_type="north", seat_code="10634757",
+        )
+        detail = _detail(
+            "300044",
+            "T4",
+            seats_buy=(real_inst, *self._category_detail().seats_buy),
+            seats_sell=(real_north, *self._category_detail().seats_sell),
+        )
+        orgs = {row.explanation: row for row in org_stats([detail])}
+        # 按名称剔的注入实现会让这里只剩分类行的桶被剔后的空集 → 红
+        assert set(orgs) == {"机构投资者", "深股通投资者"}
+        assert orgs["机构投资者"].buy_amt == D("1000000")
+        assert orgs["机构投资者"].buy_times == 1
+        assert orgs["深股通投资者"].sell_amt == D("2000000")
+        assert orgs["深股通投资者"].sell_times == 1
 
 
 class TestOrgStatsSellBucket:
@@ -856,6 +919,59 @@ class TestSeatStats:
             for i in range(10)
         ]
         assert seat_stats(events, as_of=date(2026, 11, 13)) == []
+
+    def test_investor_category_rows_do_not_form_a_fake_seat(self) -> None:
+        """投资者分类行不是席位：不产生 `10000128629` 的席位统计行（P14 复审 P2-2）。
+
+        五类分类行共用 `seat_code=10000128629`，`seat_stats` 按 code 分组会把它们
+        拼成一个不存在的「营业部」（名字来自一类、金额来自另一类）。旧实现
+        （未跳过分类行）在 `min_buy=0`（别名画像成员口径）下产出
+        `n_buy=1, n_sell=1, net=−5,042,929.00, buy_sum=¥942,708,666.27` 的伪席位 → 红。
+        真库分类行（2026-11-30 300044，买卖两榜各 5 行、金额为原值）。
+        """
+        day = date(2026, 11, 2)
+        next_day = day + timedelta(days=1)
+
+        def category_event(name: str, side: str, buy: str, sell: str, net: str,
+                           seat_type: str = "normal", when: date = day) -> LhbSeatEvent:
+            return LhbSeatEvent(
+                trade_date=when,
+                code="300044",
+                seat_code="10000128629",
+                seat_name=name,
+                side=side,
+                buy=D(buy),
+                sell=D(sell),
+                net=D(net),
+                seat_type=seat_type,
+            )
+
+        rows = (
+            ("深股通投资者", "0.00", "0.00", "0.00", "north"),
+            ("其他自然人", "254283874.93", "409902208.99", "-155618334.06", "normal"),
+            ("中小投资者", "688424791.34", "537849386.28", "150575405.06", "normal"),
+            ("自然人", "942708666.27", "947751595.27", "-5042929.00", "normal"),
+            ("机构投资者", "28194715.60", "23151786.60", "5042929.00", "normal"),
+        )
+        events = [
+            category_event(name, side, buy, sell, net, seat_type)
+            for name, buy, sell, net, seat_type in rows
+            for side in ("buy", "sell")
+        ]
+        # 同窗口的真实普通席位照常统计
+        events.append(_event(day=day, seat="T9001", buy="2000000"))
+        events.append(
+            _event(day=next_day, seat="T9001", side="sell", buy=None, sell="300000")
+        )
+
+        stats = seat_stats(events, as_of=date(2026, 11, 13), min_buy=0)
+        codes = [row.seat_code for row in stats]
+        # 旧实现会多出 10000128629 的伪席位行 → 红
+        assert codes == ["T9001"]
+        [real] = stats
+        assert real.n_buy == 1
+        assert real.n_sell == 1
+        assert real.net_sum == D("2000000") - D("300000")
 
 
 class TestAliasProfileTags:

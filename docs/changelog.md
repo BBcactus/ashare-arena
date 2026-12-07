@@ -11,6 +11,73 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：严重异常波动榜投资者分类行收口——lhb_org 剔除 + seats 数组过滤（P14，2026-12-07）
+
+- **为什么**：P13 把分类行从 `seat_type_net`、`stock_stats.top_buy_seat` / `concentration`、
+  展示层四净额与 `top_buy` / `top_sell` 剔除后，复审登记了两处「仍留」：① `lhb_stats.org_stats`
+  仍按原始行聚合，2026-11-30 `300044` 的 `深股通投资者`（seat_type=north）留下
+  `(300044, 深股通投资者)` 0/0 桶，`lhb_org` 因此多一行（11-30 81 行）；② `lhb_view.enrich_lhb_rows`
+  的 `seats_buy[]` / `seats_sell[]` 仍原样返回分类行，文档要求调用方自行过滤（D5 caveat）。
+- **改了什么**：
+  - `lhb_stats.org_stats`：聚合前整行跳过分类行，判据复用 P13 的 `is_investor_category_seat`
+    （`seat_code=10000128629` 优先、名称仅在 code 缺失时兜底），不复制第二份判据。org 是
+    营业部维度表，分类行没有营业部归属，剔除即正确；schema/键不变。
+  - `lhb_view.enrich_lhb_rows`：先按同一判据过滤 `seats_buy` / `seats_sell`，再派生
+    alias/grade/tags 与 `top_buy` / `top_sell`（原先 top 池单独过滤的代码并入同一处）；
+    其余席位保持原顺序，四净额、`top`、`net_ratio` 等字段语义不变。
+  - 修复轮（复审 2 P2 + 6 P3）：`lhb_stats.seat_stats` 聚合入口按同一判据跳过分类行
+    （五类共用 `seat_code=10000128629`，按 code 分组会拼出一个名字来自一类、金额来自
+    另一类的伪营业部；含 `min_buy=0` 的别名成员口径）；`container._decorate_lhb` 取
+    alias/画像 code 前先剔除分类行（输出逐字段不变，仅少一个必被剔的查询键）；补
+    「同名真实 inst/north 席位不得被剔」边界用例（判据退化成按名称剔时必须变红）。
+    口径说明：剔除分类行后 `_composite_score` 的池内百分位少一个数据点——`min_buy=0`
+    （别名成员口径）下真实席位 `score` 可微移（实测 736/751 席、最大 Δ0.12）、`grade`
+    0 翻转、别名画像 0 字段差异；写库口径（`min_buy=8`）逐字段不变。
+  - 文档：`docs/data-model.md`（org 维度补「分类行按同一判据剔除」、展示层段改「已过滤」、
+    席位画像补第四处剔除点、桶比对数字按现库重算为 147/430 不相等、283 相等）、
+    `docs/api-reference.md`（`/market/lhb/detail` 去掉「调用方需自行过滤」，`/market/dragon-tiger/detail`
+    注明与 `/lhb/detail` 同源同数组语义）、`docs/glossary.md`（分类行词条补 `lhb_org`、
+    席位画像与 seats 数组）、`docs/roadmap.md` 三·六（`lhb_org`、seats 数组与席位画像标为
+    已修；`inst_gap` / `seat_check` 自证与 code 换码风险保持登记）、`docs/mcp-tools.md`
+    与 `mcp_server.py` 的 `dragon_tiger_get` 描述补「数组已剔除分类行、无需自行过滤」
+    （`docs/mcp-tools.md` 切片 `references/tools-market.md` 余 8 字节预算，后续改行情类
+    文案需先腾挪）。
+    `frontend/src/lib/types.ts` 无「数组仍含分类行」注释，无需改。
+- **验证**：
+  - 单测先红后绿（4 条新用例）：`tests/test_lhb_stats.py::TestInvestorCategoryRows` 新增
+    `test_category_rows_do_not_create_org_buckets` / `test_org_buckets_keep_real_seats_only`；
+    `tests/test_lhb_view.py` 新增 `test_category_rows_not_returned_in_seat_arrays` /
+    `test_seat_arrays_filter_category_rows_and_keep_real_order`。故障注入：仅回退 `org_stats`
+    的排除两行 → 2 条 org 用例红；仅回退 `lhb_view` 的数组过滤 → 2 条 view 用例红；全部回退
+    → 4 红；恢复 → 18 passed（窄选择：`TestInvestorCategoryRows` + `test_lhb_view.py`；
+    修复轮加用例后该选择为 20 passed）。修复轮再加 3 条：`test_same_name_real_inst_north_seats_keep_org_buckets`
+    （org）/ `test_same_name_real_inst_north_seats_stay_in_arrays`（view）/
+    `test_investor_category_rows_do_not_form_a_fake_seat`（seat_stats，先红后绿：旧实现产出
+    `10000128629` 伪席位）。注入验证：「按名称剔」注入 `/tmp` 副本后 org 注入 1 红、view 注入
+    3 红（新用例 + 2 条既有 top_buy 用例），恢复后 65 passed / 1 skipped。
+  - 真库只读（修复不改既有已落库行）：`lhb_seat_stats` / `lhb_alias_profile` /
+    `lhb_alias_seat` / `lhb_seat_alias` 里 `seat_code=10000128629` 均 0 行。
+  - 真库：`--apply` 前 `pg_dump` 三张派生表到 `/tmp/p14/`（972 行文件 / 829 行数据，另导出
+    业务列 CSV 供逐行 diff）。
+    11-30 重算（`backfill_lhb_derived --since 2026-11-30 --until 2026-11-30 --apply`）：
+    `lhb_org` 81→80 行，逐行 diff 仅少 `(2026-11-30, 300044, 深股通投资者, 0/0/0, 1/1)` 一行；
+    `lhb_stock_stat`（393 行）与 `lhb_market_stat`（5 行）业务列 0 差异；`ingested_at` 仅
+    11-30 三表按 `--apply` 设计刷新。5 日 dry-run（11-30~12-04）：全部 +0，11-30 营业部
+    80（库内 80）。
+  - 展示链路：真实 `GetLhbDetail` + `_decorate_lhb` 链路跑 5 日 393 条 primary——四净额与
+    `lhb_stock_stat` 0 项不一致、active 独立重算 0 项不一致、席位数组里分类行 0 行、
+    300044 的 seats 两数组为空且四净额与买一/卖一全 null。
+  - 回归（6 个文件：`test_lhb_stats.py` / `test_lhb_view.py` / `test_lhb_payload.py` /
+    `test_lhb_derived_guard.py` / `test_backfill_lhb_derived.py` / `test_lhb_seat_tags.py`）：
+    **97 passed / 1 skipped**。
+  - 全量：`ARENA_TEST_ALLOW_EMPTY_DB=1 pytest tests -q`，基线 d8676f96 与本支同窗口串行
+    （均在 15:06 墙钟敏感点之前）：基线 **19 failed / 5770 passed / 13 skipped**，本支
+    **19 failed / 5777 passed / 13 skipped**（多出的 7 passed = 本片 4 条 + 修复轮 3 条新用例），
+    失败集合逐条一致（19 条均为既有环境/数据问题：SOCKS 代理缺 socksio、开发库缺
+    2026-11-23 等历史日数据、真库共享下订单触发器测试顺序噪音）。
+    ruff `app tests` 全绿、`scripts` 仅基线既有 5 条 EXE001；
+    `check_docs.py` 0 error 0 warning；changelog 单调；`git diff --check` 干净；无迁移变更。
+
 ### ✅ 已落地：龙虎榜展示层四净额对齐派生口径 + 投资者分类行剔除（P13，2026-12-07）
 
 - **为什么**：P12 已把 `lhb_stock_stat` / `lhb_market_stat` 的 inst/north/normal 净额统一为

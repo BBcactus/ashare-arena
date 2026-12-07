@@ -16,7 +16,9 @@ inst 135 票、north 100 票、normal 321 票不同（normal |差| 合计 ¥20,1
 - 完全重复行不翻倍（旧实现红）；
 - active 在「活跃席位集合过滤」之上同样去重；
 - net 缺失跳过、全缺返回 null（不回退 0、不回退 buy − sell）；
-- 严重异常波动榜的投资者分类行（2026-11-30 300044）不是席位，不参与净额聚合。
+- 严重异常波动榜的投资者分类行（2026-11-30 300044）不是席位，不参与净额聚合；
+- P14：分类行也不出现在 `seats_buy[]` / `seats_sell[]`（与净额同一判据过滤，
+  其余席位保持原序）。
 """
 from __future__ import annotations
 
@@ -273,3 +275,64 @@ def test_category_row_without_code_falls_back_to_name() -> None:
     seat = _seat("自然人", "buy", "500", "0", "500", "normal", None)
     detail = _detail(seats_buy=(seat,))
     assert _row(detail)["normal_net"] is None
+
+
+def test_category_rows_not_returned_in_seat_arrays() -> None:
+    """P14：分类行不再出现在 `seats_buy[]` / `seats_sell[]`（旧实现原样返回 5 行 → 红）。
+
+    调用方（页面 / agent 遍历席位数组）不必再自行过滤；四净额、top_buy/top_sell
+    的 null 语义不变。
+    """
+    row = _row(_investor_category_detail(), active={"10000128629"})
+    assert row["seats_buy"] == []
+    assert row["seats_sell"] == []
+    assert row["inst_net"] is None
+    assert row["top_buy"] is None
+
+
+def test_seat_arrays_filter_category_rows_and_keep_real_order() -> None:
+    """分类行夹在真实席位中间：剔除后其余席位原样保留、顺序不变。
+
+    旧实现原样返回（`10678762`, `10000128629`, `0`）→ 顺序断言红。
+    """
+    real_a = _seat("营业部甲", "buy", "100", "0", "100", "normal", "10678762")
+    category = _seat("自然人", "buy", "500", "0", "500", "normal", "10000128629")
+    real_b = _seat("机构专用", "buy", "300", "0", "300", "inst", "0")
+    sell_real = _seat("营业部乙", "sell", "0", "50", "-50", "normal", "2002")
+    detail = _detail(
+        seats_buy=(real_a, category, real_b),
+        seats_sell=(sell_real, _seat("深股通投资者", "sell", "0", "0", "0", "north", "10000128629")),
+    )
+    row = _row(detail)
+    assert [seat["seat_code"] for seat in row["seats_buy"]] == ["10678762", "0"]
+    assert [seat["seat_code"] for seat in row["seats_sell"]] == ["2002"]
+    # 保留席位的派生字段（alias/grade/tags）照常附带
+    assert row["seats_buy"][0]["alias"] is None
+    assert row["seats_buy"][0]["tags"] == []
+    # 四净额只按真实席位算：normal = 100（营业部甲）+ (−50)（营业部乙），inst = 300
+    assert row["normal_net"] == "50"
+    assert row["inst_net"] == "300"
+
+
+def test_same_name_real_inst_north_seats_stay_in_arrays() -> None:
+    """真实 inst/north 席位与分类行**同名**、但 code 正常 → 必须仍在数组里（P14 复审 P2-1）。
+
+    数组过滤若退化成「按名称剔」，名为 `机构投资者` 的真实 inst 席位与名为
+    `深股通投资者` 的真实 north 席位会被静默剔掉；判据须以 `seat_code` 为准，
+    分类行（同名的 `10000128629`）才剔。
+    """
+    real_inst = _seat("机构投资者", "buy", "100", "0", "100", "inst", "10678762")
+    category = _seat("自然人", "buy", "500", "0", "500", "normal", "10000128629")
+    real_north = _seat("深股通投资者", "sell", "0", "50", "-50", "north", "10634757")
+    category_north = _seat("深股通投资者", "sell", "0", "0", "0", "north", "10000128629")
+    detail = _detail(
+        seats_buy=(real_inst, category),
+        seats_sell=(real_north, category_north),
+    )
+    row = _row(detail)
+    # 按名称剔的注入实现会让两个数组都变空 → 红
+    assert [seat["seat_code"] for seat in row["seats_buy"]] == ["10678762"]
+    assert [seat["seat_code"] for seat in row["seats_sell"]] == ["10634757"]
+    # 四净额同时只按真实席位：inst=100、north=−50；分类行不参与
+    assert row["inst_net"] == "100"
+    assert row["north_net"] == "-50"
