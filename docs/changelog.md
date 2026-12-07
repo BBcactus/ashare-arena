@@ -11,6 +11,71 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：analysis 跨域 ORM 收敛——table() 列投影 + 导入卫生守卫（P16，2026-12-07）
+
+- **为什么**：item 49 三路评审（codex P2）确认 `backend/app/analysis/infrastructure/repository.py:13-21`
+  直接 `from app.marketdata.infrastructure.models import ...` 7 个模型；同包
+  `pattern_repository.py:20` 还 import 了 `KlineDaily` / `Security` / `ZtPool`。违反「跨域只读用
+  `table()` 列投影、不 import 对方 ORM」（`arena-backend/reference/layering.md`）：对端
+  SQLAlchemy 元数据被拖进 analysis 上下文，模型迁移 / 导入关系互相牵连，还有循环 import 风险。
+- **改了什么**：
+  - `analysis/infrastructure/repository.py`：7 张 marketdata 表改本域 `table()` + 最小列投影
+    （`emotion_daily` / `zt_pool` / `stock_flow` / `stock_theme` / `lhb_stock_stat` /
+    `sector_member` / `sector_meta`），查询结果直接映射既有 `CandidateSource`，过滤 / join /
+    排序不变。
+  - `analysis/infrastructure/pattern_repository.py`：`kline_daily` / `securities` / `zt_pool`
+    同样改投影，映射既有 `PatternUniverse`。
+  - 两个适配器的投影列**逐列显式声明类型**（对齐 marketdata 模型：Date / Integer / Text /
+    Numeric(18,2) 金额 / Numeric(7,4) 比例 / Numeric(10,3) 价格 / BigInteger 成交量 /
+    timestamptz + JSONB），共 **49 列**；`column()`（TableClause）不承载 nullable，可空性以
+    对端模型为准并在文件注释说明。类型声明用于契约与方言无关性，Postgres/asyncpg 运行时
+    不依赖它（不声明类型同样返回 Decimal/date/反序列化后的 JSON 对象）。
+  - 新增 `tests/test_analysis_import_hygiene.py`：扫描 `app/analysis/**`——静态 import
+    （含相对 import）指向 `app.marketdata.infrastructure.*` 即红；动态
+    `importlib.import_module` / `__import__` 的常量目标（含 f-string / 字符串拼接、模块别名
+    与 `from ... import ... as` 函数别名）同判，无法静态解析的动态 import 走保守策略
+    （默认违规，可登记 `ALLOWED_DYNAMIC_IMPORTS`），含完整 `marketdata.infrastructure`
+    路径的字符串常量也报；callee 运行时二次派发（函数对象转存变量、`getattr` 拼函数名）
+    属静态扫描固有限制，注释里如实声明边界。
+  - 新增 `tests/test_analysis_projection_types.py`：程序化对比两处投影的列类型签名（类型
+    类名 + 渲染串 + Numeric precision/scale + DateTime timezone）与 marketdata 模型，防模型
+    改类型/精度而投影不跟；同时锁投影列总数 49（防投影悄悄缩列）。
+  - 文档：`roadmap.md` 三·六第 6 项标已修；`layering.md`「只读：table() 投影」补守卫示例。
+- **验证**：
+  - 真库只读 A/B（旧实现 dd3401f3 vs 新实现，2026-12-01/02/03/04/07 五个交易日）：
+    `CandidateSource` 逐字段（含类型）+ `score_rows` 输出逐字段 **diff=0**（51/37/88/85/70
+    只涨停票，47/32/74/73/63 条打分）；`PatternUniverse`（lookback=20 / limit_up_lookback=5）
+    逐字段 **diff=0**（5578/5578/5576/5575/5573 只，111445/111441/111400/111391/111365 根）。
+    显式类型补齐后重跑同对拍仍 **diff=0**（输出 sha 与无类型版本一致）；编译 SQL 去掉
+    SELECT 列清单后 6 条语句骨架仍全等（同过滤 / join / 排序）。
+  - 真库同参数 candidates/patterns 与运行中的 8700（主 checkout dd3401f3）字节级对比：
+    **10/10 组** status + 响应体完全一致（candidates 列表 3 组 / 详情 2 组 / 默认 1 组 /
+    patterns 4 组，sha256 相同）。
+  - 导入卫生守卫先红后绿：旧实现 **12 条命中 / 2 个文件**（`repository.py` 8 条：模块名 1
+    + 类名 7；`pattern_repository.py` 4 条：模块名 1 + 类名 3，按守卫 AST 展开计）；改后绿；
+    把 `from app.marketdata.infrastructure.models import ZtPool` 注入回 `repository.py` 再红
+    （2 条命中），移除后绿。动态形式防回归：/tmp 副本注入
+    `importlib.import_module("app.marketdata.infrastructure.models")`、
+    `__import__("app.marketdata." + "infrastructure.models")`、变量参数 `import_module(name)`
+    各一条，守卫红（3 个动态点 + 1 条可疑字符串，共 4 条命中）；恢复后绿。别名绕过修复：
+    旧守卫对 `from importlib import import_module as im; im(_TARGET)` 与
+    `from builtins import __import__ as imp; imp(_TARGET)`（`_TARGET` 由拆分的字面量运行时
+    拼接，字符串扫描也抓不到）为绿（绕过成立），新守卫红（2 条命中，保守判违规），恢复后绿。
+  - 投影类型同步守卫：/tmp 副本把 `zt_pool.seal_amount` 从 AMOUNT 改为 RATIO → 红 1 条
+    （precision/scale 均报 7,4 vs 18,2）；恢复后绿。
+  - 全量对拍（`ARENA_TEST_ALLOW_EMPTY_DB=1 pytest tests -q --ignore=tests/test_matcher_protection.py`，
+    与基线 dd3401f3 同窗串行）：本片 **19 failed / 5777 passed / 12 skipped**，基线
+    **19 failed / 5774 passed / 12 skipped**，失败集合逐条一致（diff 为空；+3 passed 即本片
+    三个守卫用例）。19 条失败均为存量环境依赖：12 条 SOCKS 代理缺 `socksio` 的 httpx
+    ImportError、6 条 `test_pagination_envelope`、1 条 `test_execution_chain_repo` 共享库
+    序号漂移。matcher 保护用例双方同口径 `--ignore`（运行时 00:25–00:29 CST 非盘中，忽略只为让
+    两侧集合同口径）。
+  - 门禁：`ruff check app tests scripts` 仅基线 5 条 EXE001；`scripts/check_docs.py`
+    0 error 0 warning；`check_changelog_monotonic` 通过；`alembic heads` 单头
+    （`20261276_binding_owner_backfill`）；`git diff --check` 干净；无迁移；check-layering
+    前后输出逐字一致（4 NEW / 4 known，均为存量，本片未新增；该脚本只扫 application 层
+    跨域 infra，infrastructure 层的本文件原本就不在 baseline）。
+
 ### ✅ 已落地：LHB 展示收口——详情页主榜优先 / 装饰失败回退 / 前端口径提示与空态（P15，2026-12-07）
 
 - **为什么**：item 49 三路只读评审（peer / correctness / codex，基线 `997c3f72`）在 LHB
