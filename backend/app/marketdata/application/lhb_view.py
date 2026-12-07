@@ -23,7 +23,9 @@
   `lhb_seat` 里没有任何席位行（北交无席位数据），差额即记录级净买额本身；剔除前
   含分类行为 4 条 / ¥34,062,992.80（第 4 条 300044 是分类行类别重叠伪影）；
 - 投资者分类行（严重异常波动榜的伪席位）不参与四个净额，也不参与
-  `top_buy` / `top_sell`——这类记录可能四净额与买一/卖一全为 null；
+  `top_buy` / `top_sell`——这类记录可能四净额与买一/卖一全为 null；P14 起
+  `seats_buy[]` / `seats_sell[]` 也按同一判据（`is_investor_category_seat`）整行
+  剔除后再返回，调用方不再需要自行过滤；
 - 净占比 = 净额 / 当日成交额，成交额缺失或 ≤0 时留空（不当 0）；
 - 每个席位除 `alias` 外带 `grade`（S/A/B/观察池）与 `tags`（打法标签），来自
   `lhb_seat_stats` 最新一版；没有画像的席位是「未知」，给 `grade=null, tags=[]`，
@@ -123,8 +125,19 @@ def enrich_lhb_rows(
     profiles = profiles or {}
     result: list[dict] = []
     for row in rows:
-        buy_seats = list(row.get("seats_buy") or [])
-        sell_seats = list(row.get("seats_sell") or [])
+        # 投资者分类行不是席位（P14）：与四净额/买一卖一同一条判据，先整行剔出
+        # seats 数组（页面 / agent 遍历席位数组不再需要自行过滤），其余席位保持原顺序。
+        # 必须剔：否则 300044 会出现「四净额 null、买一=自然人」的自相矛盾。
+        buy_seats = [
+            seat
+            for seat in (row.get("seats_buy") or [])
+            if not is_investor_category_seat(seat.get("seat_code"), seat.get("name"))
+        ]
+        sell_seats = [
+            seat
+            for seat in (row.get("seats_sell") or [])
+            if not is_investor_category_seat(seat.get("seat_code"), seat.get("name"))
+        ]
         # 净额聚合用 domain 席位口径（与派生表同一条 `seat_type_net`），
         # 展示列（alias/grade/tags、top_buy/top_sell）仍用原 payload dict。
         domain_buy = [_seat_from_payload(seat) for seat in buy_seats]
@@ -136,18 +149,6 @@ def enrich_lhb_rows(
         normal = seat_type_net(domain_buy, domain_sell, "normal")
         accum = _dec(row.get("accum_amount"))
         ratio = (net / accum).quantize(Decimal("0.0001")) if accum > 0 else None
-        # 买一/卖一与四净额同一判据：投资者分类行不是席位，不参与 top_buy/top_sell
-        # （否则 300044 会出现「四净额 null、买一=自然人」的自相矛盾）。
-        top_buy_pool = [
-            seat
-            for seat in buy_seats
-            if not is_investor_category_seat(seat.get("seat_code"), seat.get("name"))
-        ]
-        top_sell_pool = [
-            seat
-            for seat in sell_seats
-            if not is_investor_category_seat(seat.get("seat_code"), seat.get("name"))
-        ]
         seats_buy = [
             {**seat, "alias": aliases.get(seat.get("seat_code") or ""), **_profile_fields(profiles, seat)}
             for seat in buy_seats
@@ -167,10 +168,10 @@ def enrich_lhb_rows(
                 "normal_net": None if normal is None else str(normal),
                 "net_ratio": str(ratio) if ratio is not None else None,
                 "top_buy": _top_seat(
-                    top_buy_pool, field="buy", aliases=aliases, profiles=profiles
+                    buy_seats, field="buy", aliases=aliases, profiles=profiles
                 ),
                 "top_sell": _top_seat(
-                    top_sell_pool, field="sell", aliases=aliases, profiles=profiles
+                    sell_seats, field="sell", aliases=aliases, profiles=profiles
                 ),
             }
         )

@@ -331,6 +331,10 @@ def org_stats(details: list[LhbDetail]) -> list[LhbOrgRow]:
     只统计按归一 code 去重后的 primary（留第一条），桶键与 `replace_lhb_derived`
     的去重键一致：混写 `sh600000` / `600000` 不会出现同一票两桶、后一桶被仓储
     静默吞掉或金额重复计。普通营业部（`normal`）不进本表。
+
+    投资者分类行（`is_investor_category_seat`，P14）：本表是**营业部**维度，分类行
+    不是营业部、也没有归属营业部，与净额用同一判据整行跳过——2026-11-30 300044 的
+    `深股通投资者`（seat_type=north）不再留下 `(300044, 深股通投资者)` 0/0 桶。
     """
     buckets: dict[tuple[str, str], dict] = defaultdict(
         lambda: {"buy": Decimal(0), "sell": Decimal(0), "buy_times": 0, "sell_times": 0}
@@ -340,6 +344,8 @@ def org_stats(details: list[LhbDetail]) -> list[LhbOrgRow]:
         for side, seats in (("buy", detail.seats_buy), ("sell", detail.seats_sell)):
             for seat in seats:
                 if seat.seat_type not in ("inst", "north"):
+                    continue
+                if is_investor_category_seat(seat.seat_code, seat.name):
                     continue
                 key = (code, seat.name)
                 bucket = buckets[key]
@@ -632,6 +638,10 @@ def seat_stats(
     """按席位聚合窗口内的龙虎榜行为，给 score/grade/tags。
 
     - 只统计 `seat_type == "normal"` 的席位（机构/北向另有画像，不能混进游资活跃度）；
+    - **投资者分类行不算席位**（`is_investor_category_seat`，P14 复审 P2-2）：五类分类行
+      共用 `seat_code=10000128629`，按 code 分组会拼出一个不存在的「营业部」（名字来自
+      一类、金额来自另一类）；与净额/营业部统计/展示层同一条判据整行跳过。`min_buy=0`
+      的别名成员口径（`refresh_seat_stats`）同样生效；
     - `min_buy` 是写入门槛（默认 8，见 `_MIN_ACTIVE_BUY`）；别名画像要拿全量成员，
       传 0 即可，避免活跃度不够的成员被误判成「无近期交易」；
     - 同一 `(trade_date, code)` 视为一次事件：同侧多榜单只取金额最大的一行，
@@ -646,6 +656,7 @@ def seat_stats(
         if event.seat_code
         and (event.seat_type or "").lower() == "normal"
         and window_start <= event.trade_date <= as_of
+        and not is_investor_category_seat(event.seat_code, event.seat_name)
     ]
     inst_keys = {
         (event.trade_date, event.code)

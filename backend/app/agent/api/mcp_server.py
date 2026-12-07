@@ -1253,7 +1253,7 @@ async def pool_get(
     "grade（S/A/B/观察池，无画像为 null）、tags（打法标签，如 打板/高胜率；无画像为 []），"
     "另带机构/北向/活跃/普通净额与买一卖一 top_buy/top_sell（前五席位口径：无对应席位为 null、"
     "不是 0；普通含活跃、四列不可相加；严重异常波动榜的投资者分类伪席位不参与，这类记录的净额与"
-    "买一/卖一可能全为 null）；"
+    "买一/卖一可能全为 null，seats_buy[]/seats_sell[] 也已预先剔除分类行（P14）、无需再自行过滤）；"
     "view=profiles → fact.count/profiles[]（alias/alias_type/style/description/seat_count/window_days/"
     "n_buy/n_sell/n_days/n_codes/buy_sum/sell_sum/net_sum/ret1_mean/ret3_mean/win1/lianban_hit/"
     "activity_rank/score/grade/tags[]/top_seats[]/top_codes[]/last_active；金额是字符串，"

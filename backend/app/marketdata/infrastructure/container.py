@@ -60,6 +60,7 @@ from app.marketdata.application.lhb_history import (
     GetLhbProfiles,
     GetLhbSeats,
 )
+from app.marketdata.application.lhb_stats import is_investor_category_seat
 from app.marketdata.application.lhb_view import enrich_lhb_rows
 from app.marketdata.application.market_session import GetMarketSession
 from app.marketdata.application.refresh_seat_stats import RefreshLhbSeatStats
@@ -854,11 +855,14 @@ class MarketDataContainer:
 
     async def _decorate_lhb(self, rows: list[dict]) -> list[dict]:
         """补龙虎榜派生列：机构/北向/活跃/普通净额 + 席位 alias/grade/tags。"""
+        # 投资者分类行不参与任何派生列（P14 复审 P3-4）：取码时就按同一判据剔除，
+        # 不给必然被剔的 seat_code 白查别名/画像（输出与过滤前完全一致）。
         codes = {
             seat.get("seat_code")
             for row in rows
             for seat in (row.get("seats_buy") or []) + (row.get("seats_sell") or [])
             if seat.get("seat_code")
+            and not is_investor_category_seat(seat.get("seat_code"), seat.get("name"))
         }
         async with market_repo_scope() as repo:
             aliases = await repo.seat_alias_map(sorted(codes))
