@@ -59,6 +59,9 @@ def _guard_against_prod_db() -> None:
     test_url = os.environ.get(TEST_DB_ENV, "").strip()
     if test_url:
         settings.database_url = test_url
+        # 有的用例自己 Settings() 重新实例化（pydantic 会重读 env），
+        # 只改单例挡不住它；env 也一起改。
+        os.environ["DATABASE_URL"] = test_url
         return
     name = _db_name(settings.database_url)
     if name != PROD_DB_NAME:
