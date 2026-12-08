@@ -89,6 +89,23 @@ marketdata/
 6. 迁移：`cd backend && alembic revision --autogenerate`，**只加不改**历史迁移。
 7. 跑 `pytest` + `mypy`，说"已落地"前先验证。
 
+### 测试库（必读）
+
+测试会写 `oms_order` / `oms_trade` / `oms_ledger` / `oms_position` 等交易表，
+**不许连生产库**（2026-12-08 事故：在生产库上跑全量 pytest，假行情 + `matcher_force_session`
+撮合出了真实账户的止损成交）。`tests/conftest.py` 导入期会拦：目标库名是 `ashare_arena`
+且没显式放行时，整个会话直接 exit(3)。
+
+```bash
+export ARENA_TEST_DATABASE_URL=postgresql+asyncpg://ashare_arena_app:***@127.0.0.1:5432/ashare_arena_test
+createdb -O ashare_arena_app ashare_arena_test        # 首次
+DATABASE_URL=$ARENA_TEST_DATABASE_URL alembic upgrade head
+pytest -m "not env_data"                              # 测试库天然空库，env_data 自动 skip
+
+# 只读自检确需生产库：
+ARENA_TEST_ALLOW_PROD_DB=1 pytest tests/test_xxx.py
+```
+
 ## 9. 技术栈约定
 
 - Python 3.12 + FastAPI + SQLAlchemy 2.0(async) + Alembic + PostgreSQL(asyncpg) + pydantic v2 + apscheduler + httpx + pandas + mcp。

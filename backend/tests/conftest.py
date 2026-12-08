@@ -34,6 +34,51 @@ LOOP_SCOPE = "session"
 ALLOW_EMPTY_DB_ENV = "ARENA_TEST_ALLOW_EMPTY_DB"
 #: 标记名：依赖真库行情数据的契约用例；空库时被 skip。
 ENV_DATA_MARKER = "env_data"
+#: 测试库 URL（推荐）：设了就把 `settings.database_url` 指过去，绝不用生产库。
+TEST_DB_ENV = "ARENA_TEST_DATABASE_URL"
+#: 显式允许对生产库跑测试（只读自检时用；默认禁止）。
+ALLOW_PROD_DB_ENV = "ARENA_TEST_ALLOW_PROD_DB"
+#: 生产库名：测试会写 oms_order / oms_trade / oms_ledger / oms_position，
+#: 连到它就必须显式放行。2026-12-08 那次误成交就是栽在这里。
+PROD_DB_NAME = "ashare_arena"
+
+
+def _db_name(url: str) -> str:
+    tail = url.rsplit("/", 1)[-1]
+    return tail.split("?", 1)[0].strip()
+
+
+def _guard_against_prod_db() -> None:
+    """导入期定音：要么用测试库，要么显式放行生产库，否则整个会话退出。
+
+    必须在导入 `app.shared.infra.db` 之前改 `settings.database_url`——
+    engine 是懒创建的，改完 settings 再建就连到测试库。
+    """
+    from app.core.config import settings
+
+    test_url = os.environ.get(TEST_DB_ENV, "").strip()
+    if test_url:
+        settings.database_url = test_url
+        return
+    name = _db_name(settings.database_url)
+    if name != PROD_DB_NAME:
+        return
+    if (
+        os.environ.get(ALLOW_PROD_DB_ENV, "").strip() == "1"
+        or os.environ.get(ALLOW_EMPTY_DB_ENV, "").strip() == "1"
+        or os.environ.get("CI", "").strip()
+    ):
+        return
+    pytest.exit(
+        "拒绝对生产库跑测试：测试会写 oms_order/oms_trade/oms_ledger/oms_position。\n"
+        f"  推荐：export {TEST_DB_ENV}=postgresql+asyncpg://ashare:...@127.0.0.1:5432/ashare_arena_test\n"
+        "        （建库：createdb ashare_arena_test && alembic upgrade head）\n"
+        f"  只读自检确需生产库：export {ALLOW_PROD_DB_ENV}=1",
+        returncode=3,
+    )
+
+
+_guard_against_prod_db()
 
 @pytest.fixture(autouse=True)
 def _hermetic_acp_detection(monkeypatch):
@@ -100,7 +145,8 @@ def pytest_collection_modifyitems(
     config: pytest.Config, items: list[pytest.Item]
 ) -> None:
     """CI 空库时，只 skip 标了 `env_data` 的用例（不无差别 skip 所有 api_client 用例）。"""
-    if os.environ.get(ALLOW_EMPTY_DB_ENV) != "1":
+    # 用测试库时天然是空库（只跑过 alembic），与 CI 同口径：env_data 用例 skip。
+    if os.environ.get(ALLOW_EMPTY_DB_ENV) != "1" and not os.environ.get(TEST_DB_ENV):
         return
     if _db_is_empty() is not True:
         return
