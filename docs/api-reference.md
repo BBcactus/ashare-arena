@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-12-07
+updated: 2026-12-08
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
@@ -394,8 +394,8 @@ agent 删除/退赛收口都走 `by_system`，照常解绑并归档，不留孤�
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/analysis/candidates?trade_date=&role=` | 候选池，按 `score` 降序。`trade_date` 缺省取最近一个已打分的交易日；`role` ∈ 真龙/空间板/卡位/跟风/补涨/伪龙头/观察（其它值 422）。返回 `{trade_date,role,count,items}`，每条含 `dims`/`reasons` + 板块归属 `sector`/`sector_zt`（行业名与同行业涨停家数）、`concept`/`concept_zt`（当日最强概念名与同概念涨停家数，无归属为 `null`/`0`）、`concepts[]`（`{board_code,board_name,hits}`，按 hits 降序最多 3 个）。v5 起板块拆概念 14 + 行业 8：概念按占当日最强概念的比例分档，行业按绝对家数分档 |
-| GET | `/analysis/candidates/{code}?trade_date=` | 单只候选详情（同上字段）；当日无此代码 → 404 |
+| GET | `/analysis/candidates?trade_date=&role=` | 候选池，按 `score` 降序。`trade_date` 缺省取最近一个已打分的交易日；`role` ∈ 真龙/空间板/卡位/跟风/补涨/伪龙头/观察（其它值 422）。返回 `{trade_date,role,count,scored_at,items}`，`scored_at` 是该日候选实际写库时刻（北京时间 ISO：15:35 首评、20:30 龙虎榜重评分后更新）；响应的 `as_of` 仍是**事实快照时点**（当日 15:05，`ZT_POOL_READY`），不随写库时刻变。每条含 `dims`/`reasons` + 板块归属 `sector`/`sector_zt`（行业名与同行业涨停家数）、`concept`/`concept_zt`（当日最强概念名与同概念涨停家数，无归属为 `null`/`0`）、`concepts[]`（`{board_code,board_name,hits}`，按 hits 降序最多 3 个）。v5 起板块拆概念 14 + 行业 8：概念按占当日最强概念的比例分档，行业按绝对家数分档。v6 起 `dims.lhb` ≤10：净买占上榜成交额 ≥5% 且净买为正加满，净卖不扣分；三态看 `reasons`——未发布（15:35 首评）给「龙虎榜未发布」说明、未上榜无说明、已上榜给比值说明 |
+| GET | `/analysis/candidates/{code}?trade_date=` | 单只候选详情（同上字段；`as_of` 口径同列表）；当日无此代码 → 404 |
 
 > 数据来自 `candidates` 派生表，由 `RefreshCandidates` 用例在盘后（`zt_pool` 15:05 完整后）覆盖式重算；未生成时 `gap` 明说，不返回空数组冒充「没有龙头」。注意本域日期参数名是 `trade_date`（与 `/market/*` 的 `date` 不同）。
 

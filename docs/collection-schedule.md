@@ -2,7 +2,7 @@
 title: 采集调度表
 aliases: [Collection Schedule, 采集调度]
 status: stable
-updated: 2026-12-06
+updated: 2026-12-08
 tags: [doc/spec, domain/marketdata, domain/system]
 code_anchor: [backend/app/system, backend/app/marketdata]
 ---
@@ -39,6 +39,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:45 | `sector-flow-recon` 本地板块资金 vs 上游影子对拍（只读三张表 + 写摘要） | `sector_flow_recon` |
 | 16:00（**每周一次，本周未成功时补跑**） | `members` 板块成分股 | `sector_member` |
 | 17:00–20:00（每 5 分钟） | `lhb` 龙虎榜 + 席位 + 派生统计（当天落库即停） | `lhb_record` / `lhb_seat` / `lhb_org` / `lhb_*_stat` |
+| 20:30 | `candidate-rescore` 候选池龙虎榜重评分（analysis）：先查当日 LHB 是否落库（`lhb_landed`），为真才覆盖重算、把 LHB 附加分纳入；未落库则跳过并留一行日志（保留 15:35 首评，晚到日不写坏数据） | `candidates` |
 | 龙虎榜混合日期输入（2026-12-04 P7 / 复审收尾 / P8 / P8 复审 / P9 / P9 复审 / P10） | 明细的 `trade_date` 决定归属，**只有本批完整覆盖的目标日整日先删后插**。raw 明细层 `replace_lhb`：目标日要求本批确实含该日明细，否则跳过整日删并记 `no_target_rows` warning（正常生产不可达的契约守卫）；非目标日按 `(trade_date, trade_id)` 精确删再 upsert，并记 warning **按日期点名条数**。派生层 `replace_lhb_derived`：只重写目标日，非目标日整体跳过（**不写不删**，既有派生行原样保留）；**本批没有目标日明细时 `SyncLhb` 也跳过派生重写**（与 raw 层同一 `no_target_rows` 守卫，保留目标日既有派生行，两层判据共用 `target_day_details`），由用例层另记 warning **按日期点名、不计数**。`derive_lhb_by_day` 按日分组保证目标日统计不吸收其它日净额/席位（不再预置目标日空组）；**P10 起 `SyncLhb` 只对目标日明细派生**（`derive_lhb(target_details, target)`），顺带日不进入派生计算、其脏 code 不影响本批（`derive_lhb_by_day` 当前无生产调用方，保留为逐日派生入口，每行落在自己的交易日）；records/seats 去重后分块写，删除段与写入段都带事务身份断言。P9 起派生前按**归一 code** 校验目标日明细的 `is_primary` 条数（0 / ≥2 记 warning 点名 `code×条数` + fact `primary_anomalies`）；**P10 起派生统计的键口径统一为归一 code**（`stock_stats` / `market_stat` / `org_stats` 按归一 code 去重 primary、留第一条，家数 / 金额 / 营业部桶不按混写重复计），**raw 层不做归一**（按 `LhbDetail.code` 原样写；东财适配器解析时已归一，正常采集链路 raw 也是 6 位，混写只可能来自非东财导入 / 回放 / 未来适配器）。本批明细非空而**未写入任何席位行**时 warning 按日期点名条数 + fact `seats_empty`（只报事实、不归因；仅可见性，不升级 gap） | 目标日统计不被其它日拉高、非目标日既有明细与派生行不被静默删除、多日批次不因单条语句参数过多失败；代价是顺带日期当日未被本批覆盖的行会留残（raw 行与派生行都不会被本批刷新，等各自交易日完整同步，raw warning 可见） |
 | 16:15 | `pool-flow` 池内资金流（读同日已落库的池子/成分/资金流聚合，不打上游） | `pool_flow` |
 | 16:20（**含非交易日**） | `overseas` 外盘指数日线（10 条，按 `(secid, us_date)` 幂等） | `overseas_kline` |

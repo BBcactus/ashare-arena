@@ -38,7 +38,7 @@ def _item(code: str, score: float, role: str = "跟风", board: int = 2) -> dict
         "uniboard": False,
         "dims": {"concept": 14.0, "industry": 4.0},
         "reasons": ["测试"],
-        "engine_version": "v5",
+        "engine_version": "v6",
     }
 
 
@@ -53,10 +53,11 @@ class FakeSource:
 
 
 class FakeRepository:
-    def __init__(self, items: list[dict[str, Any]] | None = None) -> None:
+    def __init__(self, items: list[dict[str, Any]] | None = None, scored_at=None) -> None:
         self.items = items or []
         self.replaced: list[tuple[date, list[dict[str, Any]]]] = []
         self.committed = 0
+        self._scored_at = scored_at
 
     async def replace(self, trade_date: date, items: list[dict[str, Any]]) -> int:
         self.replaced.append((trade_date, items))
@@ -72,6 +73,9 @@ class FakeRepository:
 
     async def latest_trade_date(self) -> date | None:
         return DAY if self.items else None
+
+    async def scored_at(self, trade_date: date):
+        return self._scored_at
 
     async def commit(self) -> None:
         self.committed += 1
@@ -134,7 +138,7 @@ async def test_refresh_scores_and_replaces_day():
     assert day == DAY
     assert items[0]["code"] == "600001"
     assert items[0]["role"] == "真龙"
-    assert items[0]["engine_version"] == "v5"
+    assert items[0]["engine_version"] == "v6"
 
 
 @pytest.mark.asyncio

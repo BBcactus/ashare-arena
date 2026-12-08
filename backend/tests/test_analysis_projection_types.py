@@ -24,6 +24,7 @@ PROJECTIONS = [
     (repository._STOCK_FLOW, models.StockFlow),
     (repository._STOCK_THEME, models.StockTheme),
     (repository._LHB_STOCK_STAT, models.LhbStockStat),
+    (repository._LHB_RECORD, models.LhbRecord),
     (repository._SECTOR_MEMBER, models.SectorMember),
     (repository._SECTOR_META, models.SectorMeta),
     (pattern_repository._KLINE_DAILY, models.KlineDaily),
@@ -31,9 +32,11 @@ PROJECTIONS = [
     (pattern_repository._ZT_POOL, models.ZtPool),
 ]
 
-#: 当前投影列总数（repository 32 + pattern 17）。列数变化时同步更新——防止投影悄悄
-#: 缩列/漏登记后本用例静默变空转。
-EXPECTED_PROJECTED_COLUMNS = 49
+#: 当前投影列总数（repository 34 + pattern 17）。列数变化时同步更新——防止投影悄悄
+#: 缩列/漏登记后本用例静默变空转。P17 龙虎榜计分新增 `_LHB_RECORD`（6 列，含 ORDER BY 用的
+#: `trade_id`）；P17 修复轮把 `_LHB_STOCK_STAT` 从 6 列缩到 2 列（四净额无消费方，
+#: 只留存在性判据）：49 → 54 → 51。
+EXPECTED_PROJECTED_COLUMNS = 51
 
 
 def _type_signature(type_: Any) -> tuple[str, str, int | None, int | None, bool | None]:

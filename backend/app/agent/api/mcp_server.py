@@ -2154,19 +2154,23 @@ async def watch_cancel(
 
 @server.tool(
     description="龙头候选池，code 省略时看列表、给了 code 看单只完整打分（8 维：概念/行业/封单/时间/"
-    "高度/封板/换手/市值 + 资金流附加；龙虎榜修正为预留维度，score_lhb 未实现、当前恒 0 "
-    "且不计入满分，满分 100）。"
+    "高度/封板/换手/市值 + 资金流附加（≤6）+ 龙虎榜附加（≤10），维度满分合计 100 + 附加；"
+    "龙虎榜 v6 起启用：净买额/上榜区间成交额 ≥5% 且净买为正加满 10 分、净卖不扣分；"
+    "它是**排序信号不是下单规则**，当日榜 20:30 重评分后才纳入（15:35 首评该维为 0，reasons 会写「未发布」）。"
     "何时用：盘后选股、决定明天打谁的第一入口；列表里挑中某只后带 code 看它为什么得分、哪一维拖后腿。"
     "参数：code 可选，6 位代码；省略=列表（可按 role 七档筛选：真龙/空间板/卡位/跟风/补涨/伪龙头/观察，"
     "写别的值会被拒）；trade_date 省略=最近一个已打分的交易日。"
-    "返回：列表 fact.trade_date/role/count/items[]；单只 fact.item。每条含 code/name/score/role/"
-    "dims/reasons（dims 是 10 个维度的得分）+ 板块归属 sector/sector_zt（行业名与同行业涨停家数）、"
+    "返回：列表 fact.trade_date/role/count/scored_at/items[]（scored_at=该日候选实际写库时刻，"
+    "20:30 重评分后会晚于 15:35；响应的 as_of 是事实快照时点=当日 15:05，两者别混）；"
+    "单只 fact 即该条打分本身（不再包一层 item）。每条含 code/name/score/role/"
+    "dims/reasons（dims 是 10 个维度的得分；LHB 三态看 reasons：未发布=gap 说明、未上榜=无说明、"
+    "已上榜=比值说明）+ 板块归属 sector/sector_zt（行业名与同行业涨停家数）、"
     "concept/concept_zt（当日最强概念名与同概念涨停家数）、concepts[]（{board_code,board_name,hits}，"
     "按 hits 降序最多 3 个）。v5 起板块分拆成两维：概念按**占当日最强概念的比例**分档"
     "（≥0.90/0.70/0.50/0.30/0.12 → 14/11/8/5/2 分），行业按**绝对家数**分档"
     "（≥11/8/5/3/2 家 → 8/6/4/2/1 分）；讲「为什么得分」时两维都要说，别只看行业。"
     "无概念归属时 concept=null、concept_zt=0、concepts=[]。"
-    "失败：列表空 items 表示该日没打分（盘后才有），先看 gap 里的日期；"
+    "失败：该日没打分（盘后才有）时 fact=null + gap（不是空 items），先看 gap 里的说明；"
     "单只 404 表示该日没进候选池（不是不存在这只股票），先不带 code 确认日期。"
 )
 async def candidate_get(
