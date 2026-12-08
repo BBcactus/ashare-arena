@@ -31,8 +31,13 @@
 **不可降级 revision**：少数迁移有意写成不可原地回滚（例如 `20261250_identity_uuid`
 削掉 UUID 前必须恢复快照并回退应用版本）。这种迁移只能显式登记在
 `NON_DOWNGRADABLE_REVISIONS` 里，脚本对它跳过 downgrade 并标注
-`skipped (non-downgradable, registered)`，其余 revision 仍然严格往返。白名单只认精确
+`skipped: non-downgradable, registered: ...`，其余 revision 仍然严格往返。白名单只认精确
 revision id：未登记的 downgrade 抛异常仍然判失败，不会被这里兜住。
+
+**merge revision 与分支**：降级按「每支从 merge 点降到共同祖先」的顺序遍历；共享
+共同祖先的两支在 Alembic 里一次 downgrade 会一起降掉，脚本对已被连带降掉的
+revision 只登记 `skipped`（该迁移的 downgrade 已在同一条命令里执行过），不会对
+已不存在的 revision 再发命令（item 68）。
 """
 from __future__ import annotations
 
@@ -261,6 +266,80 @@ def _segments(interval: list[Any]) -> list[list[Any]]:
     return segments
 
 
+def _downgrade_plan(segment: list[Any]) -> list[Any]:
+    """把一个段内的 revision 排成「按支完整遍历」的降级顺序。
+
+    合法降级要求：一条 revision 只有在它在本段内的子 revision 全部降掉后才能降。
+    否则 Alembic 一次 `downgrade(共同祖先)` 会把它下面的整棵子树一起降掉，之后
+    再对已不存在的 revision 发命令就报 `not a valid downgrade target`（item 68 P2）。
+
+    用栈做 Kahn 反向拓扑：merge 点之后先沿一支一路降到共同祖先，再走下一支——
+    对应「每支从 merge 点降到共同祖先」，每条 revision 恰好出现一次。
+    """
+    by_id = {rev.revision: rev for rev in segment}
+    children: dict[str, list[str]] = {rev.revision: [] for rev in segment}
+    for rev in segment:
+        for parent in _parents(rev):
+            if parent in by_id:
+                children[parent].append(rev.revision)
+
+    remaining = {rev_id: len(kids) for rev_id, kids in children.items()}
+    stack = [rev.revision for rev in segment if remaining[rev.revision] == 0]
+    plan: list[Any] = []
+    while stack:
+        rev_id = stack.pop()
+        plan.append(by_id[rev_id])
+        for parent in _parents(by_id[rev_id]):
+            if parent not in remaining:
+                continue
+            remaining[parent] -= 1
+            if remaining[parent] == 0:
+                stack.append(parent)
+    return plan
+
+
+def _parents(rev: Any) -> tuple[str, ...]:
+    """revision 的父（merge revision 的 `down_revision` 是 tuple）。"""
+    down = rev.down_revision
+    if down is None:
+        return ()
+    if isinstance(down, str):
+        return (down,)
+    return tuple(down)
+
+
+def _downgrade_target(rev: Any) -> str:
+    """一次 downgrade 命令的目标 revision（Alembic 只收单个字符串）。
+
+    merge revision 的 `down_revision` 是 tuple，直接 `str()` 会得到
+    `"('a', 'b')"`，Alembic 报 `Can't locate revision`（item 68）。而
+    `command.downgrade` 的目标必须是字符串（1.20 里 assert isinstance(target, str)），
+    传 tuple 也不行。指向**任意一个**父 revision 即可：Alembic 对 merge 点走
+    unmerge——撤掉 merge 本身，并把其余父 revision 一并写回版本表，不会丢分支。
+    """
+    parent = rev.down_revision
+    if isinstance(parent, tuple):
+        parent = parent[0]
+    return "base" if parent is None else str(parent)
+
+
+def _is_revision_applied(script: Any, revision: str, heads: set[str]) -> bool:
+    """revision 是否仍被应用：它是某个当前 head 的祖先（或自身）。"""
+    stack = list(heads)
+    seen: set[str] = set()
+    while stack:
+        rev_id = stack.pop()
+        if rev_id == revision:
+            return True
+        if rev_id in seen:
+            continue
+        seen.add(rev_id)
+        rev = script.get_revision(rev_id)
+        if rev is not None:
+            stack.extend(_parents(rev))
+    return False
+
+
 def _format_location(exc: BaseException, versions_dir: Path) -> str:
     """从 traceback 里找最后一个落在 `alembic/versions/` 的帧，给出文件:行 + 源码。"""
     tb = exc.__traceback__
@@ -309,6 +388,16 @@ async def _current_revision(engine: Any, schema: str) -> str | None:
     if not exists:
         return None
     return await _scalar(engine, schema, "SELECT version_num FROM alembic_version")
+
+
+async def _current_versions(engine: Any, schema: str) -> set[str]:
+    """当前版本表的全部行：merge 点降级后会同时存在多个 head。"""
+    from sqlalchemy import text as sa_text
+
+    async with engine.connect() as conn:
+        await conn.execute(sa_text(f"SET search_path TO {_q(schema)}, pg_catalog"))
+        result = await conn.execute(sa_text("SELECT version_num FROM alembic_version"))
+        return {row[0] for row in result}
 
 
 async def _public_version(engine: Any) -> str | None:
@@ -483,9 +572,13 @@ async def run_smoke(
             if not upgrade_ok:
                 break
 
-            # 2) 逐条 downgrade 回段首；登记过的 revision 跳过并标注原因。
-            downgraded: list[Any] = []
-            for rev in reversed(segment):
+            # 2) 按支完整遍历降回段首：每条 revision 恰好降一次。
+            #    共享共同祖先的分支，先降的一支会把另一支整段连带降掉（Alembic 一次
+            #    downgrade 会 drop 目标下的整棵子树）；被连带降掉的 revision 不再发
+            #    命令（否则报 `not a valid downgrade target`），只登记 skipped。
+            heads = await _current_versions(engine, schema)
+            plan = _downgrade_plan(segment)
+            for rev in plan:
                 reason = NON_DOWNGRADABLE_REVISIONS.get(rev.revision)
                 if reason is not None:
                     report.add(
@@ -493,12 +586,24 @@ async def run_smoke(
                             direction="downgrade",
                             revision=rev.revision,
                             status="skipped",
-                            reason=reason,
+                            reason=f"non-downgradable, registered: {reason}",
                         )
                     )
                     break
-                parent = rev.down_revision
-                target = "base" if parent is None else str(parent)
+                if not _is_revision_applied(script, rev.revision, heads):
+                    report.add(
+                        Step(
+                            direction="downgrade",
+                            revision=rev.revision,
+                            status="skipped",
+                            reason=(
+                                "已由前一步连带降掉"
+                                "（与其它分支共享共同祖先，Alembic 一次会降整棵子树）"
+                            ),
+                        )
+                    )
+                    continue
+                target = _downgrade_target(rev)
                 step = await _run_one(
                     engine,
                     cfg,
@@ -513,11 +618,15 @@ async def run_smoke(
                 if step.status != "ok":
                     upgrade_ok = False
                     break
-                downgraded.append(rev)
+                heads = await _current_versions(engine, schema)
 
-            # 3) 只 upgrade 回真正降过的步骤。降级腿失败时仍做恢复，
-            #    保留失败记录与退出码，便于 --keep-schema 排障。
-            for rev in reversed(downgraded):
+            # 3) 恢复：按降级计划的逆序（祖先先升）把已不在版本表里的 revision 逐条
+            #    升回——连带降掉的也在计划里，显式恢复，不依赖 Alembic 隐式补祖先。
+            #    降级腿失败时仍做恢复，保留失败记录与退出码，便于 --keep-schema 排障。
+            heads = await _current_versions(engine, schema)
+            for rev in reversed(plan):
+                if _is_revision_applied(script, rev.revision, heads):
+                    continue
                 step = await _run_one(
                     engine,
                     cfg,
@@ -532,6 +641,7 @@ async def run_smoke(
                 if step.status != "ok":
                     upgrade_ok = False
                     break
+                heads = await _current_versions(engine, schema)
             if not upgrade_ok:
                 break
 
@@ -591,10 +701,7 @@ def _print_report(report: Report, verbose: bool) -> None:
                     for line in step.traceback.rstrip().splitlines():
                         print(f"      | {line}")
             elif step.status == "skipped":
-                print(
-                    "      skipped (non-downgradable, registered): "
-                    f"{step.reason}"
-                )
+                print(f"      skipped: {step.reason}")
             elif verbose and step.log_tail:
                 for line in step.log_tail.rstrip().splitlines():
                     print(f"      | {line}")

@@ -11,6 +11,37 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：迁移降级冒烟支持 merge revision（item 68，2026-12-08）
+
+- **问题（两处，同一类盲区）**：CI「迁移降级冒烟（全链往返）」在干净基线必红。
+  ① `20261265_watch_execution_merge` 是 merge revision，`down_revision` 是 tuple，
+  脚本把它 `str()` 成元组字面量传给 `command.downgrade`，Alembic 报
+  `CommandError: Can't locate revision identified by '('20261264_execution_chain', '20261264_personal_watchlist')'`；
+  ② 两支深度 ≥2 时，全局逆序降级会在第一支降到共同祖先时把另一支整段连带降掉，
+  随后再对已不存在的 revision 发命令，报
+  `Destination ... is not a valid downgrade target from current head(s)` 假失败
+  （当前真实链两支各 1 条，暂未触发）。
+- **修法（只改脚本 + 测试，无迁移）**：`_downgrade_plan()` 用栈做 Kahn 反向拓扑，
+  把段内 revision 排成「每支从 merge 点降到共同祖先」的合法降级顺序；merge
+  revision 的降级目标收敛为单个父 revision（Alembic 对 merge 点走 unmerge：
+  撤 merge、其余父写回版本表，不丢分支）。每步前读隔离 schema 的
+  `alembic_version` 判断该 revision 是否仍被应用——已被连带降掉的只登记
+  `skipped`（其 downgrade 已随同一条命令执行过），不再发命令；恢复腿按计划逆序
+  把降过的 revision（含连带降掉的）逐条显式升回。
+- **验证**：新增「两支深度 ≥2 菱形图」用例，每条假迁移把 upgrade/downgrade 执行
+  写入临时 schema 的 trace 表，断言每条 revision 恰好降一次、升两次；先红
+  （修复前 `not a valid downgrade target`，失败在 `fake2002b2`）后绿；深度 1 与
+  既有坏降级/好降级用例保留。全新临时库从零 `alembic upgrade head` → 全链往返
+  **365 步 exit 0**（merge 的 upgrade/downgrade/recover 全 ok，`public.alembic_version`
+  未改动）→ `python -m alembic check` 无待生成操作；`pytest tests -q -rs`
+  （`ARENA_TEST_ALLOW_EMPTY_DB=1`，去代理）**5806 passed / 66 skipped / 0 failed**，
+  与干净基线同窗同环境对比失败集一致（基线 `39b81d51` 为 5803 passed，差额即本次
+  3 条新用例）；`ruff check app tests`、`scripts/check_docs.py`、
+  `check_changelog_monotonic`、`.claude/skills/arena-backend/scripts/check-migration.py`、
+  `git diff --check` 全绿。
+- **未做 / 注意**：无。本片不改迁移链、不影响 schema；`skipped` 现在有两种原因
+  （non-downgradable 登记 / 已被连带降掉），报告里都带原因文本。
+
 ### ✅ 已落地：修复 alembic 漂移——`channel_binding` 两条索引补模型声明（item 66，2026-12-08）
 
 - **根因（模型漏声明，不是废弃索引）**：`ix_channel_binding_channel_target`、
