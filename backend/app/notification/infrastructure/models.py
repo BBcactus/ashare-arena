@@ -60,8 +60,9 @@ class ChannelBindingRow(Base):
 
     `external_id` 是飞书 `chat_id`（`external_type=chat`）或 `open_id`（`user`）；
     `target_id` 存文本（agent UUID / room 自增 id / user UUID），跨域不建外键。
-    同一 target 同一时刻至多一条 `enabled` 出站绑定（`ux_channel_binding_active_outbound`），
-    并发切换靠这条部分唯一索引兜底，不靠应用层「先查再写」。
+    同一 target 同一时刻至多一条 `enabled` 出站绑定（`ux_channel_binding_active_outbound`）；
+    同一外部会话同一时刻至多一条 `enabled` 入站绑定（`ux_channel_binding_active_inbound`）。
+    并发切换靠这两条部分唯一索引兜底，不靠应用层「先查再写」。
     """
 
     __tablename__ = "channel_binding"
@@ -80,6 +81,22 @@ class ChannelBindingRow(Base):
             "channel",
             "external_type",
             "external_id",
+        ),
+        # 管理端按目标反查绑定
+        Index(
+            "ix_channel_binding_channel_target",
+            "channel",
+            "target_kind",
+            "target_id",
+        ),
+        # 部分唯一：同一外部会话至多一条启用中的入站绑定，与 outbound 条对称
+        Index(
+            "ux_channel_binding_active_inbound",
+            "channel",
+            "external_type",
+            "external_id",
+            unique=True,
+            postgresql_where=text("enabled AND direction IN ('inbound', 'both')"),
         ),
         Index(
             "ux_channel_binding_active_outbound",
