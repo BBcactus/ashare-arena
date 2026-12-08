@@ -2,7 +2,7 @@
 title: 前后端接口契约（语义对照）
 aliases: [API Contract, 接口契约, 语义对照表]
 status: stable
-updated: 2026-11-24
+updated: 2026-12-08
 tags: [doc/reference, domain/frontend, doc/standards]
 code_anchor: [backend/app/marketdata/api/routes.py, backend/app/analysis/api/routes.py, backend/app/shared/kernel, frontend/src/lib]
 ---
@@ -378,6 +378,8 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 | `engine_version` | `engine_version` | `string` | 打分引擎版本 |
 
 > **这张表就是 `e282b2e` 的事故现场**：5 个 Decimal 字段（`score`/`seal_pct`/`seal_amount`/`turnover`/`float_cap`）在 `types.ts` 里曾写 `number`，运行时拿到 `"82.20"`，`toFixed` 直接 `TypeError` 白屏。**不是后端错了，是类型声明撒谎**。修法两选一（`string` 或 `string | number`）都对，但**必须有一个地方写死**——详见 §4。
+>
+> **列表 fact 级新增 `scored_at`（P17，2026-12-08）**：`GET /analysis/candidates` 的 `fact` 除 `trade_date/role/count/items` 外新增 `scored_at`（`string | null`，北京时间 ISO）= 该日候选**实际写库时刻**（`max(ingested_at)`）：15:35 首评后等于 15:35，20:30 龙虎榜重评分后更新——它回答「这批分是什么时候算的」。**响应的 `as_of` 不随它变**：仍是事实快照时点（`snapshot_as_of(day, ZT_POOL_READY)` = 当日 15:05，与同域 `pattern_screen` 同口径）。不要把 `scored_at` 当 `trade_date` 或 `as_of` 用——历史重算（backfill/data_repair）会把写库时刻漂移到重算日，这正是 `as_of` 不能用写库时刻的原因（见 §4 时间总则：`as_of` 是数据描述的时刻，`ingested_at` 是这行什么时候写的）。
 
 ### 3.12 zt_pool（涨停池）
 

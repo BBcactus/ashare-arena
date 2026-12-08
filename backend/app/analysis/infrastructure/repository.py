@@ -1,10 +1,10 @@
 """analysis 域仓储：读 marketdata 事实 + 读写 `candidates`。"""
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import Date, Integer, column, delete, func, select, table
+from sqlalchemy import Boolean, Date, Integer, column, delete, func, select, table
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -58,14 +58,28 @@ _STOCK_THEME = table(
     column("industry", TEXT),
     column("themes", JSONB),
 )
+# 派生统计只在「primary 记录缺失但派生行存在」时用作「该票确实上过榜」的存在性判据；
+# 四净额（inst/north/active/normal）**不投影**——评分不用它（active 恒 NULL、normal 含 active，
+# 相加即双计），装配进 `row["lhb"]` 也没有任何消费方（2026-12-08 P17 修复轮核实删除，
+# 要四净额走 `lhb_stock_stat` 直查或 `dragon_tiger_get`）。
 _LHB_STOCK_STAT = table(
     "lhb_stock_stat",
     column("trade_date", Date),
     column("code", TEXT),
-    column("inst_net_amt", AMOUNT),
-    column("north_net_amt", AMOUNT),
-    column("active_net_amt", AMOUNT),
-    column("normal_net_amt", AMOUNT),
+)
+# 龙虎榜计分信号（v6）：只取 primary 记录。同一 (trade_date, code) 可能有「日涨幅偏离」
+# 「连续三日」等多条记录，金额**不可跨 trade_id 相加**（见 marketdata 的 LhbRecord 注释），
+# primary 保证每票每日一条；`trade_id` 只用于 ORDER BY（primary 异常日 ≥2 条时取最后一条，
+# 即最大 trade_id，顺序确定、可复现——异常由派生层 warning 点名，见 roadmap）。多日榜的 net_buy / accum_amount
+# 是同一条记录的区间累计（区间天数 1/2/3 不等），比值同窗可比。
+_LHB_RECORD = table(
+    "lhb_record",
+    column("trade_date", Date),
+    column("trade_id", TEXT),
+    column("code", TEXT),
+    column("net_buy", AMOUNT),
+    column("accum_amount", AMOUNT),
+    column("is_primary", Boolean),
 )
 _SECTOR_MEMBER = table(
     "sector_member",
@@ -83,6 +97,26 @@ _SECTOR_META = table(
 def _time_of(value: Any):
     """timestamptz → 北京时间 `time`；None 保留 None。"""
     return to_cn(value).time() if value is not None else None
+
+
+def _lhb_block(record: Any, stat: Any, *, published: bool) -> dict[str, Any] | None:
+    """装配单票 LHB 块，三态与 ``score_lhb`` 的契约一致（不 import 对方 ORM，只碰投影行）。
+
+    - 榜单未发布：``{"published": False}``——全池一致，评分侧据此写 gap 理由；
+    - 已发布、该票未上榜：``None``——真 0；
+    - 已上榜（primary 记录或派生统计任一存在）：只带计分字段 ``net_buy`` / ``accum_amount``
+      （取 primary 记录；派生行只在记录缺失时作存在性判据，此时两量为 None → gap 理由）。
+      四净额不装配（无消费方，见投影处注释）。
+    """
+    if not published:
+        return {"published": False}
+    if record is None and stat is None:
+        return None
+    return {
+        "published": True,
+        "net_buy": record.net_buy if record is not None else None,
+        "accum_amount": record.accum_amount if record is not None else None,
+    }
 
 
 class SqlCandidateSource:
@@ -130,6 +164,34 @@ class SqlCandidateSource:
                 )
             ).all()
         }
+        lhb_records = {
+            row.code: row
+            for row in (
+                await self._session.execute(
+                    select(
+                        _LHB_RECORD.c.code,
+                        _LHB_RECORD.c.net_buy,
+                        _LHB_RECORD.c.accum_amount,
+                    )
+                    .where(
+                        _LHB_RECORD.c.trade_date == trade_date,
+                        _LHB_RECORD.c.is_primary.is_(True),
+                    )
+                    # primary 异常日（每 (trade_date, code) ≥2 条）下面的 dict 折叠会取最后一条
+                    # （= 最大 trade_id，因升序排序）；排序键固定，同一份数据重算结果可复现。
+                    # 正常链路每票每日恰一条（异常由派生层 warning 点名）。
+                    .order_by(_LHB_RECORD.c.trade_id)
+                )
+            ).all()
+        }
+        # 「当日榜单是否已发布」：一条 primary 记录都没有 = 还没落库（采集窗口 17:00–20:00）。
+        # 必须与「已发布但该票未上榜」分开传给评分（score_lhb 三态），否则 15:35 的
+        # 「还没落库」会被写成「没上榜所以 0 分」的无声 0（违反「缺数据不当 0」）。
+        # **假设当日一次整日落库**：采集侧 `_lhb_rows` 只取 pageSize=500 第一页、不读上游
+        # total / 不翻页（eastmoney.py），上游若分次发布或单日明细 >500 行，这里会把
+        # 「部分落库」误判成「已完整发布」，缺的票按未上榜记真 0。采集侧完整性缺口登记在
+        # docs/roadmap.md（P17 已知限制），本片不改采集链路。
+        lhb_published = bool(lhb_records)
 
         rows: list[dict[str, Any]] = []
         sector_counts: dict[str, int] = {}
@@ -142,7 +204,8 @@ class SqlCandidateSource:
                 sector_counts[sector] = sector_counts.get(sector, 0) + 1
 
             flow = flows.get(stock.code)
-            lhb = lhbs.get(stock.code)
+            stat = lhbs.get(stock.code)
+            record = lhb_records.get(stock.code)
             rows.append(
                 {
                     "code": stock.code,
@@ -159,14 +222,7 @@ class SqlCandidateSource:
                     "themes": list(theme.themes or []) if theme else [],
                     "main_pct": flow.main_pct if flow else None,
                     "main_net": flow.main_net if flow else None,
-                    "lhb": None
-                    if lhb is None
-                    else {
-                        "inst_net_amt": lhb.inst_net_amt,
-                        "north_net_amt": lhb.north_net_amt,
-                        "active_net_amt": lhb.active_net_amt,
-                        "normal_net_amt": lhb.normal_net_amt,
-                    },
+                    "lhb": _lhb_block(record, stat, published=lhb_published),
                 }
             )
 
@@ -176,6 +232,7 @@ class SqlCandidateSource:
             sector_counts=sector_counts,
             rows=rows,
             concept_counts=concept_counts,
+            lhb_published=lhb_published,
         )
 
     async def _load_concepts(
@@ -266,6 +323,19 @@ class SqlCandidateRepository:
 
     async def latest_trade_date(self) -> date | None:
         return await self._session.scalar(select(func.max(CandidateRow.trade_date)))
+
+    async def scored_at(self, trade_date: date) -> datetime | None:
+        """该日候选的实际写库时刻（= 最近一次打分/重评分的 ``ingested_at``）。
+
+        15:35 首评与 20:30 LHB 重评分写的是同一批行，取 max 即最后一次重算时间。
+        供用例填写 ``fact.scored_at``（表达「这份结果是什么时候算的」）；``as_of`` 仍是
+        事实快照时点 ``snapshot_as_of(day, ZT_POOL_READY)``，两者不可互相冒充。
+        """
+        return await self._session.scalar(
+            select(func.max(CandidateRow.ingested_at)).where(
+                CandidateRow.trade_date == trade_date
+            )
+        )
 
     async def commit(self) -> None:
         await self._session.commit()

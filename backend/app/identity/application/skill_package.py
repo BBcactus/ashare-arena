@@ -182,6 +182,12 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "`quote_get` `kline_get` `overseas_get` `pool_get` `dragon_tiger_get` `sector_flow_get` `news_get`",
     ),
     (
+        "tools-market-notes.md",
+        "行情参数边界",
+        "查行情工具的参数上下限、分页/截断口径、别名与 gap 语义时",
+        "`kline_get` `minute_get` `pool_get` `auction_get` `news_get` 的参数边界",
+    ),
+    (
         "tools-market-extra.md",
         "个股详情、板块与排行",
         (
@@ -275,6 +281,12 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "行情与市场数据工具",
         "看盘、涨停池、龙虎榜、板块资金流、竞价、新闻、外盘日线。",
         ("三、行情类",),
+    ),
+    (
+        "tools-market-notes.md",
+        "行情类参数边界（读法 / 上限 / 别名）",
+        "各行情工具的参数上下限、分页信封、别名与 gap 语义；先读工具条目再按需查这里。",
+        ("三之一、行情类参数边界",),
     ),
     (
         "tools-market-extra.md",

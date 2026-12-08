@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-07
+updated: 2026-12-08
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -2216,7 +2216,7 @@ trade_date      date PK          -- 交易日
 code            text PK          -- 6 位代码（只收主板 60/00、非 ST）
 name            text
 role            text NOT NULL    -- 真龙/空间板/卡位/跟风/补涨/伪龙头/观察（CHECK ck_candidates_role）
-score           numeric(6,2)     -- 8 维总分 0~100 + 资金流附加分，伪龙头已 ×0.8
+score           numeric(6,2)     -- 8 维总分 0~100 + 资金流附加(≤6) + 龙虎榜附加(≤10)，伪龙头已 ×0.8
 board_count     int              -- 连板数（取自 zt_pool.limit_days）
 sector          text             -- 行业（zt_pool.sector，缺失时用 stock_theme.industry 兜底）
 sector_zt       int              -- 同行业当日涨停家数（全市场口径，含非主板/ST）
@@ -2243,6 +2243,8 @@ INDEX ix_candidates_date_role  (trade_date, role)
 > **板块分（v5，2026-11-30 起）**：原来的 `sector` 22 分拆成**概念 14 + 行业 8**（概念 > 行业，因为「炒的是信息」）。行业沿用绝对阶梯（同行业涨停 ≥11/≥8/≥5/≥3/≥2 → 8/6/4/2/1）；概念按**占当日最强概念的比例**阶梯（≥0.90/≥0.70/≥0.50/≥0.30/≥0.12 → 14/11/8/5/2），因为涨停池总量在天与天之间差 20 倍，绝对家数会让清淡日全线低分。概念归属取 `sector_member`（`sector_meta.kind='concept'`），并过滤动态板块、宽基/资金/事件类板块与成分 > `CONCEPT_MAX_MEMBERS`(900) 的「选股标签」概念（专精特新、央国企改革）。`judge_role` 仍按「同伙涨停家数」判身份，概念档位折算成行业等效家数后与行业家数取 max（14→11、11→8、8→5、5→3、2→2），阈值不变。
 >
 > **单位（2026-12-11 起）**：`seal_pct` / `turnover` 与 marketdata 的 `seal_ratio` / `turnover_pct` **同口径（ratio）**，直接透传、不换算。迁移 `20261211_candidates_ratio` 把历史行的百分数 ÷100 拉到 ratio，回填脚本 `backend/scripts/backfill_candidates_ratio.py` 可重算；`engine_version` 同步升到 `v3`。**旧库（`numeric(9,2)` 百分数）不要直接读**——先用迁移或回填脚本拉平。
+>
+> **龙虎榜计分（v6，2026-12-08 起）**：`dims.lhb` ≤10。信号取 `lhb_record` 的 **primary** 记录（每票每日一条；「连续三日」等多日榜的 `net_buy` 与 `accum_amount` 是同一条记录的区间累计——区间天数实测 1/2/3 天不等——比值同窗可比）：`net_buy > 0` 且 `net_buy / accum_amount ≥ 5%`（**Decimal 精确比较**）→ +10（满分上限、不做线性），净卖**不扣分**（`LHB_BONUS_MIN=-8` 保留未启用）。评分不读 `lhb_stock_stat` 四净额（`active_net_amt` 恒 NULL、`normal_net_amt` 含 active，相加即双计），候选装配也不再携带四净额（无消费方；要四净额走 `lhb_stock_stat` 直查或 `dragon_tiger_get`）。**三态语义**（`reasons` 可辨）：当日榜未发布（15:35 首评必为此时态）→ 0 分 + 「龙虎榜未发布（截至评分时点）」说明；已发布未上榜 → 真 0、无说明；已上榜 → 比值说明（命中带「加分 +10」；低于阈值的比值**向下截断**到 2 位小数，不会出现「5.00% 未达 5%」）。`accum_amount` 缺失/≤0 按 gap 计 0 并说明（adapter 缺额写 0，不得当 0 分母）；`net_buy`/`accum_amount` 为非有限值（NaN/±Infinity 脏数据）时同样按缺失处理走 gap 理由，不得抛异常打挂整轮评分。每日 15:35 `candidate-score` 首评、20:30 `candidate-rescore` 在 `lhb_landed` 为真时覆盖重评分（`LHB_BONUS_ENABLED=False` 紧急止血时跳过）；列表接口的响应 `as_of` 是事实快照时点（当日 15:05），**写库时刻**由 `fact.scored_at`（该日 `max(ingested_at)`）表达，两者分开。
 
 ## 9. 策略（strategy，Role 授权对象 / Playbook 打法模板）
 

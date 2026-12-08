@@ -1209,7 +1209,8 @@ export type CandidateRole =
   | "观察";
 
 /** 各维度得分；`concept` 概念共振 14 分、`industry` 行业共振 8 分（v5 起拆开）；
- * `flow` 是资金流附加分，`lhb` 为龙虎榜附加（当前关闭恒为 0）。 */
+ * `flow` 是资金流附加分；`lhb` 为龙虎榜附加分（v6 起启用，≤10：净买占上榜成交额 ≥5% 加满，
+ * 当日榜 20:30 重评分后才纳入，15:35 首评为 0）。 */
 export interface CandidateDims {
   concept?: number;
   industry?: number;
@@ -1271,5 +1272,7 @@ export interface CandidatesFact {
   trade_date: string;
   role: CandidateRole | null;
   count: number;
+  /** 该日候选的实际写库时刻（北京时间 ISO）：15:35 首评，20:30 龙虎榜重评分后更新。 */
+  scored_at: string | null;
   items: Candidate[];
 }

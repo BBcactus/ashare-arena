@@ -298,6 +298,12 @@ class TableSpec:
 LHB_PUBLISH_AFTER = time(20, 0)
 LHB_TABLES = frozenset({"lhb_record", "lhb_stock_stat"})
 
+# LHB 的评分侧下游 `candidate-rescore`（20:30，见 `app/main.py`）会在榜单落库后覆盖重算
+# `candidates`：同一天两次写库只改 `ingested_at`、不改 `trade_date`，所以 `candidates` 的
+# spec 保持「按交易日判新鲜度、无发布时点门槛」，15:35~20:30 之间不会因这次重写误报。
+# 若有人把它改成 `ingested_at` 口径或加 `publish_after`，
+# `tests/test_analysis_lhb_scoring.py::test_candidates_health_spec_stays_date_based` 会红。
+
 
 def _trade_date_spec(name: str) -> TableSpec:
     return TableSpec(

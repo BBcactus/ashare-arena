@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-07
+updated: 2026-12-08
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,142 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：P17 修复轮 2——装配行为钉 trade_date + 非有限值按缺失（2026-12-08）
+
+- **必修 1（装配测试钉不住 trade_date）**：`tests/test_analysis_lhb_assembly.py` 重写——
+  假 session 改为按语句**编译出的 `trade_date` 绑定值过滤**罐装行，并新增三条行为用例：
+  同 code 在被评分日与另一日各一条 primary，只许用被评分日的 net_buy / accum_amount；
+  只有另一日记录时仍判「未发布」；另一日的 `lhb_stock_stat` 派生行不得把票标成已上榜。
+  对 SQL 文本的断言改为**表达式树结构断言**（whereclause 里 `is_primary`-true 谓词 /
+  selected_columns / order_by 子句），`is_(True)` → `== True` 等价改写不再误红。
+  注入「去掉 lhb_record 的 trade_date 谓词」→ **3 红**（此前对谓词无感，5/5 全绿）、
+  「去掉 lhb_stock_stat 的谓词」→ **1 红**、「`== True` 等价改写」→ 8 全绿。
+- **必修 2（NaN/±Infinity 脏值打挂整轮评分）**：`_dec` 增加 `is_finite()` 兜底——非有限值
+  按缺失处理走 gap 理由（0 分、不按未上榜），不再让 `Decimal('NaN') >= …` 抛
+  `InvalidOperation` 使 15:35/20:30 打分整批失败并被调度每 20s 重试。补 7 组参数化用例
+  （`Decimal('NaN')` / `±Infinity`、字符串 `'NaN'` / `'Infinity'`、float nan/inf，净买与
+  成交额两侧各测）；注入「去掉 is_finite 守卫」→ **7 红**（InvalidOperation）。
+- **P3 顺手修**：5% 阈值单一来源 `LHB_NET_RATIO_MIN`（判定用 Decimal 与理由文案的「5%」
+  都从它派生）；装配注释纠正为「primary 异常日取**最后一条**（最大 `trade_id`，由 dict
+  折叠决定）」；`scored_at` docstring 去掉「用作 as_of」的旧口径；旧 P17 条目改正
+  （投影 6 列含 `trade_id`、四净额**不进装配**、未发布理由带「截至评分时点」）；
+  roadmap：ⓐ 的「primary ~104 行」纠正为**明细** ≤104、primary ≤90（2026-11-30~12-07
+  只读实测），ⓒ 的手动路径改为 `scripts.backfill_candidates_ratio --apply --from/--to`
+  （data_repair 的 candidates 重算只作用于健康检查判缺行的日），新增 ⓗ：
+  `LHB_BONUS_ENABLED=False` 只是止血（前端 DIM_MAX / ENGINE_VERSION / MCP 文案不变，
+  真回滚须整片 revert）；前端 SSR 用例理由对齐截断口径（8.30%）；数据字典补非有限值口径。
+- **验证**：指定 bundle 214 绿；全量 pytest 与本片基线（`3553c2ea` 干净检出）同窗串行——
+  分支 **5849 passed / 7 failed**、基线 **5804 passed / 7 failed**，**FAILED 集合逐条一致**
+  （均为已知环境型：`test_execution_chain_repo` + `test_pagination_envelope` 6 条；多出的
+  45 passed = 两个新增 LHB 测试文件）；ruff / layering 与基线逐条一致（无新增）；check_docs
+  0/0、changelog 段落单调性工作区 504→508 段无缺失、alembic 单 head、git diff --check 干净；
+  前端 `node --test` 372 绿 + typecheck + build 过；隔离 8732/4204 冒烟（临时库
+  `ashare_arena_p17fix2`，开发库全程只读）：三阶段——未发布 32 行全 0 且 32 行带「未发布」
+  理由 → LHB 落库后 12 行 +10 → `net_buy='NaN'::numeric` 脏值行重评分**不报错**、该票降级
+  为「净买额缺失」0 分；API `as_of=2026-12-04T15:05:00+08:00`（快照）与
+  `fact.scored_at=2026-12-08T11:53:08+08:00`（写库时刻）分离；4204 经 Vite 代理取到同一
+  响应。冒烟后杀自建进程、DROP 临时库、删 node_modules 软链。
+
+### ✅ 已落地：P17 修复轮 1——按三路评审修 P1/P2/P3（2026-12-08）
+
+- **F1（P1，`as_of` 语义）**：`GetCandidates`/`GetCandidateDetail` 的 `as_of` 回退
+  `snapshot_as_of(day, ZT_POOL_READY)`（**事实快照时点** = 当日 15:05，与同域
+  `pattern_screen` 同口径）；上一片新增的 `fact.scored_at`（写库时刻 `max(ingested_at)`）
+  保留并成为唯一的新鲜度信号。`docs/standards/api-contract.md` 的口径段改为
+  「`as_of` 不随 `scored_at` 变」——历史重算会把写库时刻漂移到重算日，不能冒充事实时点。
+- **对抗 P2-1（理由自相矛盾）**：阈值判定改 **Decimal 精确比较**（`net >= amount × 0.05`），
+  理由里的比值**向下截断**到 2 位小数——真库 000066@2026-12-04 的 4.9539% 曾被 `.1%`
+  四舍五入显示成「5.0%，未达 5% 加分线」。补边界用例：4.9999% / 5.0000% / 5.0001% /
+  非二进制精确的恰好 5%（`Decimal('225523.56')/Decimal('4510471.2')`，float 除法会漏判）/
+  000066 实值。
+- **对抗 P2-2（装配层无覆盖）**：新增 `tests/test_analysis_lhb_assembly.py`（假 session 按
+  语句目标表分发罐装行，不连库不写库）：`lhb_record` 查询必须带 `is_primary` 过滤 +
+  `ORDER BY trade_id`；primary 为空 → 全池未发布；stat-only 行 → 已上榜但两量缺失；
+  `replace` 必须先 DELETE 当日再插入。故障注入（去 `is_primary` / `lhb_published` 恒 True /
+  去 delete）逐条先红后绿。
+- **F2（部分落库判成已发布）**：`lhb_published` 判据处注明「假设当日一次整日落库」与采集侧
+  `_lhb_rows` 只取 `pageSize=500` 第一页、不读 total 的完整性缺口；primary 收敛查询加
+  `ORDER BY trade_id`（异常日取值确定可复现）。风险逐条登记 `docs/roadmap.md`（本片不改采集侧）。
+- **F4（回滚闸不完整）**：`candidate-rescore` 在 `LHB_BONUS_ENABLED=False` 时直接跳过
+  （`skipped=lhb_bonus_disabled`，不重写当日行、连 `lhb_landed` 查询都不发）；常量注释改为
+  「仅紧急止血，真正回滚须整片 revert（含 `ENGINE_VERSION`/前端刻度/MCP 文案）」；补
+  「开关关闭 × 未发布态 / 命中票」与「守卫跳过」单测。
+- **F5（skill 包预算只剩 8B）**：`docs/mcp-tools.md` 的「三、行情类」参数边界拆出
+  `## 三之一、行情类参数边界（读法 / 上限 / 别名）`，`_TOOL_REF_PLAN`/`TOOL_REF_ROUTES`
+  各加一条 → 新参考件 `references/tools-market-notes.md`；`tools-market.md`
+  10232B → **4268B**（预算余 ~5.9KB），`test_skill_package.py` 17 绿。
+- **F6（MCP 文案存量错句）**：`candidate_get` 改正两处——单只 `fact` 即该条打分本身
+  （无 `item` 包裹）；未打分时 `fact=null + gap`（不是空 `items`）。
+- **F7（文档数字）**：存量行口径写明「2026-12-01 为 **v3**、其余 v5」——「top10 换入 11」是对
+  存量行的混合效应，纯 LHB 隔离口径为 10；ratio 中位数分口径：候选池内 primary 102 条
+  5.92% / 全量 387 条 0.75%；多日榜 primary 实测 **131/387（33.9%）**（`LIKE '%连续%'`；
+  旧实施报告的 66/17% 是前缀匹配漏算，只影响报告不进文档）。
+- **F8（四净额死数据）**：grep 确认 `row["lhb"]` 的四净额**无任何消费方**（`score_lhb` 不读、
+  `score_row` 输出不含、`candidates` 不存），删除装配；`_LHB_STOCK_STAT` 投影缩到 2 列
+  （只留「该票上过榜」的存在性判据），投影列数 54 → 51。
+- **F9/F10/P3**：F10（gap 路径 as_of 不一致）随 F1 消失；已知限制 ⓐ–ⓖ（部分落库、
+  `lhb_landed` 与 published 口径差、20:30 不重试、`scored_at=None` 不可达、并发 PK 竞态、
+  区间天数 1/2/3 不等 + 600130 反例、未发布理由为时点快照）逐条登记 `docs/roadmap.md`；
+  `LHB_NOT_PUBLISHED_REASON` 加「（截至评分时点）」括注。
+- **验证**：见 `/tmp/p17-fix-report.md`（全量失败集与干净基线同窗串行逐条一致；
+  ruff/layering/check_docs/changelog/alembic/diff-check/前端三件套全过；故障注入 4 条先红后绿；
+  隔离 8732/4204 冒烟：`as_of`=15:05 快照、`scored_at`=写库时刻、两阶段分数与 reasons 正确）。
+
+### ✅ 已落地：LHB 计分启用——同窗净买 + 20:30 重评分（P17，2026-12-08）
+
+- **为什么**：item 49 审计登记的「LHB 计分未实现」是候选池打分卡最后一块缺口——
+  `score_lhb` 恒 0、`DIM_MAX["lhb"]` 为 0，龙虎榜资金对排序完全没有影响。数据层其实早已具备：
+  `lhb_record` 的 primary 记录有 `net_buy` / `accum_amount`（同窗，多日榜两量同为区间累计），
+  难的是**时点**（15:35 打分早于 LHB 17:00–20:00 采集）与**缺数据语义**（未发布 ≠ 未上榜）。
+- **改了什么**：
+  - `analysis/domain/scoring.py`：`score_lhb` 从关闭桩改为真实规则——`net_buy > 0` 且
+    `net_buy/accum_amount ≥ 5%` → `+LHB_BONUS_MAX`（10，满分上限、不做线性），净卖不扣分
+    （`LHB_BONUS_MIN=-8` 保留未启用：近 5 日强卖样本仅 4 条，扣分对排序几乎无影响）。
+    `LHB_BONUS_ENABLED=True`、`DIM_MAX["lhb"]=10`、`ENGINE_VERSION` v5→v6。
+    **三态语义**：未发布（15:35 首评）→ 0 分 +「龙虎榜未发布（截至评分时点），LHB 修正未纳入」；已发布未上榜
+    → 真 0 无说明；已上榜 → 比值说明（命中带「加分 +10」）。`accum_amount` 缺失/≤0
+    （adapter `_dec(...) or Decimal(0)` 会把缺额写成 0）按 gap 计 0 并说明，不当 0 分母。
+  - `analysis/infrastructure/repository.py`：按 P16 风格新增 `lhb_record` 跨域只读投影
+    （`trade_date/trade_id/code/net_buy/accum_amount/is_primary` 6 列含 ORDER BY 用的
+    `trade_id`，不 import 对端 ORM），
+    只取 `is_primary=true` 按 code 建映射；每行 `lhb` 块只带 `net_buy`/`accum_amount`
+    与 `published` 标记。不用 `lhb_stock_stat` 四净额计分：`active_net_amt` 实测 387/387 恒
+    NULL，且语义上是 `normal` 的子集（P13 派生口径），相加即双计；四净额**不进装配**
+    （无消费方；要四净额走 `lhb_stock_stat` 直查或 `dragon_tiger_get`，修复轮 1 已删除投影）。
+  - `main.py`：新增每日任务 `candidate-rescore`（20:30）——先查 `lhb_landed(今天)`（复用
+    marketdata 的既有端口），为真才 `RefreshCandidates` 覆盖重算；为假跳过并留一行可查日志
+    （保留 15:35 结果，不写坏数据）。15:35 `candidate-score` 不动（当日必为未发布态）。
+  - `analysis/application/scoring.py`：列表响应新增 `fact.scored_at`（该日候选实际写库时刻
+    `max(ingested_at)`，新增仓储端口方法 `scored_at`），20:30 重评分后据此可见新鲜度；
+    `as_of` 保持事实快照时点（15:05）——修复轮 1 按评审 F1 纠正了此处最初的「as_of 用写库
+    时刻」改动（历史重算会漂移），以修复轮条目为准。
+  - 前端：`CandidatesPage` 的 `DIM_MAX.lhb` 0→10、`DIM_ORDER` 补 lhb（进度条与理由可见）、
+    文案补「龙虎榜 20:30 后纳入」；`types.ts` 注释与 `CandidatesFact.scored_at` 同步。
+  - MCP `candidate_get` 描述、`docs/`（glossary / api-reference / mcp-tools / data-model /
+    collection-schedule / roadmap）同步为「启用、+10、20:30 后纳入、排序信号非下单规则」。
+- **影响面（开发库只读重放，2026-12-01/02/03/04/07 五个交易日；样本窗口=当前 LHB 全部历史
+  2026-11-30~12-07）**：289 行候选中 **57 行 +10 分**（每日 12/10/12/12/11），候选集合不变；
+  top10 每日换入 1/2/3/2/3 只（5 日共 11），top20 每日换入 3/3/3/3/4 只；全体位次平均移动
+  8.3/9.7/4.0/3.3/4.6 位、最大 41 位。全量 primary 记录 5 日 387 条中 5% 规则命中 102 条。
+  注意：**历史候选默认不回填**（存量行保留原分：2026-12-01 为 v3、其余 v5），本片合并后从下一交易日起 20:30 自动生效。
+- **验证**：单测见下条「P17 验证记录」；未对开发库 `candidates` 做任何写操作（影响面用
+  `SqlCandidateSource.load` 只读 + `score_rows` 纯函数离线重放，`SET TRANSACTION READ ONLY`）。
+
+### ✅ P17 验证记录（2026-12-08）
+
+- 新增 `backend/tests/test_analysis_lhb_scoring.py` **23 例**：5% 阈值边界（含恰好 5% 与
+  Decimal 原值）、三态可区分、缺额 gap（None/0/负数/净买缺失）、净卖不扣分、回滚闸、
+  `DIM_MAX`/版本常量、伪龙头 ×0.8 对 +10 的作用位置、`_lhb_block` 三态装配、未发布/已发布
+  两种数据下 `RefreshCandidates` 的分数/理由/engine_version、20:30 landed 守卫两条路径
+  （跳过时不改写 15:35 行）、`scored_at` 新鲜度回退、`candidates` 健康 spec 锁语义。
+- 改动既有测试：`test_analysis_candidates.py` engine_version 字面量 v5→v6 且 Fake 补
+  `scored_at`；`test_analysis_projection_types.py` 登记 `_LHB_RECORD` 投影、列数 49→54。
+- 前端新增 `src/lib/candidates-lhb-render.test.ts`（3 例，SSR）：`DIM_MAX.lhb==10`、
+  命中候选渲染 10/10 与加分理由、未发布态渲染 gap 理由。
+- 故障注入（先红后绿）：把 5% 改成 50% → 边界命中用例 **4 红**；把缺额当 0 无声返回 0 →
+  缺额 gap 用例 **4 红**；前端 `DIM_MAX.lhb` 改回 0 → 前端 **2 例红**。恢复后全绿。
+- 门禁与全量对比、隔离端口冒烟：见 P17 实施报告（`/tmp/p17-impl-report.md`）。
 
 ### ✅ 已落地：analysis 跨域 ORM 收敛——table() 列投影 + 导入卫生守卫（P16，2026-12-07）
 

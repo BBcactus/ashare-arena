@@ -43,8 +43,10 @@ const ROLE_VARIANT: Record<CandidateRole, "default" | "secondary" | "outline"> =
   观察: "outline",
 };
 
-/** 各维度满分，与 `backend/app/analysis/domain/scoring.py` 的 DIM_MAX 对齐（只用于画条）。 */
-const DIM_MAX: Record<keyof CandidateDims, number> = {
+/** 各维度满分，与 `backend/app/analysis/domain/scoring.py` 的 DIM_MAX 对齐（只用于画条）。
+ * v6 起龙虎榜附加分启用（≤10）：15:35 首评时当日榜未发布，该维为 0；
+ * 20:30 `candidate-rescore` 重评分后才有分。 */
+export const DIM_MAX: Record<keyof CandidateDims, number> = {
   concept: 14,
   industry: 8,
   seal: 22,
@@ -54,7 +56,7 @@ const DIM_MAX: Record<keyof CandidateDims, number> = {
   turnover: 8,
   cap: 8,
   flow: 6,
-  lhb: 0,
+  lhb: 10,
 };
 
 const DIM_ORDER: (keyof CandidateDims)[] = [
@@ -67,6 +69,7 @@ const DIM_ORDER: (keyof CandidateDims)[] = [
   "turnover",
   "cap",
   "flow",
+  "lhb",
 ];
 
 const DIM_LABEL: Record<keyof CandidateDims, string> = {
@@ -118,7 +121,7 @@ function ScoreBar({ label, value, max }: { label: string; value: number; max: nu
   );
 }
 
-function CandidateDetail({ item }: { item: Candidate | null }) {
+export function CandidateDetail({ item }: { item: Candidate | null }) {
   if (!item) {
     return (
       <Card className="h-full">
@@ -218,8 +221,9 @@ function CandidateDetail({ item }: { item: Candidate | null }) {
 /**
  * 龙头识别打分卡（只读）。
  *
- * 盘后 15:05 打分，未生成时后端返回 `fact=null` + `gap`，这里当空态渲染，不报错。
- * 日期走 URL `?date=`（空 = 最近交易日），角色过滤走 `?role=`。
+ * 盘后打分：15:35 首评（当日龙虎榜尚未发布，LHB 维为 0 并在理由里注明），
+ * 20:30 榜单落库后覆盖重评分、纳入 LHB 附加分。未生成时后端返回 `fact=null` + `gap`，
+ * 这里当空态渲染，不报错。日期走 URL `?date=`（空 = 最近交易日），角色过滤走 `?role=`。
  */
 export function CandidatesPage() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -268,7 +272,7 @@ export function CandidatesPage() {
             <CardDescription>
               {fact
                 ? `${fact.trade_date} · ${fact.count} 只${roleParam ? ` · ${roleParam}` : ""}`
-                : "盘后 15:05 打分"}
+                : "盘后 15:35 打分，龙虎榜 20:30 后纳入"}
             </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-1">

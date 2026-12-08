@@ -13,9 +13,27 @@
    ``candidates.seal_pct`` / ``candidates.turnover``（这两列自 2026-12 迁移起也是 ratio，
    列名带 ``_pct`` 是历史包袱，语义按 §5.1 统一）。
 
-打分=8 维、满分 100，外加资金流附加分（最多 +6）；龙虎榜修正默认关闭
-（ashare-arena 的 ``lhb_stock_stat`` 缺 ``net_amt``/``amount``，无法完整复现）。
+打分=8 维、满分 100，外加资金流附加分（最多 +6）与龙虎榜附加分（最多 +10）。
 改口径只改常量 + ``ENGINE_VERSION``，下游表里每行都带版本号，可追溯。
+
+**v6 龙虎榜计分启用**（2026-12-08，P17）：信号取 ``lhb_record`` 的 primary 记录
+（每票每日一条；多日榜的 ``net_buy`` / ``accum_amount`` 同为多日累计，**同窗**可比），
+``net_buy > 0 且 net_buy / accum_amount ≥ 5%`` → ``+LHB_BONUS_MAX``（10，满分上限，不做线性）。
+三处口径决策：
+
+1. **同窗**——分母只用 primary 记录的 ``accum_amount``，不换当日成交额（多日榜净买配当日额会虚高命中）；
+   也不用 ``lhb_stock_stat`` 四净额（``active_net_amt`` 恒 NULL、``normal_net_amt`` 含 active，相加即双计）。
+2. **多日榜**——「连续三个交易日内…」等记录的净买/成交额是同一条上游记录的区间累计，比值语义自洽、
+   不拆单日；但**区间长度实测 1/2/3 天不等**（同是「连续三日」原因，有的只覆盖 2 个交易日），
+   阈值比较的是同一记录内的两个量，窗口长度不入公式。已知口径敏感点：多日累计净买会盖住「当日净卖」
+   （600130@2026-12-02 日榜 −0.84% / 连续榜 +8.41%，primary 取后者 → 加分），属产品口径，
+   见 docs/roadmap.md。
+3. **仅加分**——净卖出不扣分（``LHB_BONUS_MIN`` 保留但未启用：近 5 日强卖样本仅 4 条，扣分对排序
+   几乎无影响、解释成本却高，留常量备后续评估）。
+
+**三态语义**（与「缺数据不当 0」铁律对应）：榜单未发布（行内 ``lhb["published"]=False``）→ 0 分 + gap
+说明；已发布且该股未上榜（``lhb=None``）→ 真 0、无说明；已上榜 → 按上式计分并给出比值说明。
+15:35 打分时当日榜必未发布（LHB 采集窗口 17:00–20:00），20:30 ``candidate-rescore`` 才纳入。
 
 **v5 板块分拆**（2026-11-30，设计见 ``docs/design/concept-sectors.md`` §4 S2）：
 「炒股炒的是信息」，板块 22 分拆成**概念 14 + 行业 8**，概念权重更高。
@@ -26,9 +44,10 @@
 from __future__ import annotations
 
 from datetime import time
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from typing import Any
 
-ENGINE_VERSION = "v5"
+ENGINE_VERSION = "v6"
 
 # 只给主板打分（60=沪主板，00=深主板）；创业板/科创板/北交所不参与龙头排序。
 MAIN_BOARD_PREFIXES: tuple[str, ...] = ("60", "00")
@@ -36,9 +55,25 @@ EXCLUDED_PREFIXES: tuple[str, ...] = ("30", "68", "8", "4", "92")
 
 UNIBOARD_BEFORE = time(9, 25, 45)
 FLOW_BONUS_MAX = 6.0
-LHB_BONUS_ENABLED = False  # 缺 net_amt/amount，默认关；打开前先补数据。
+#: 龙虎榜附加分开关：**仅紧急止血**——置 False 只会让该维恒 0（15:35 首评会给全池多一条
+#: 「未启用」说明、20:30 重评分任务跳过），`ENGINE_VERSION`/前端 `DIM_MAX`/MCP 文案都不随动。
+#: 真正回滚须整片 revert（含版本号、前端刻度与文档），不是翻这个常量。
+LHB_BONUS_ENABLED = True
+#: 净卖惩罚（参考实现口径 −8）：**本片未启用**，见模块 docstring「仅加分」。
 LHB_BONUS_MIN = -8.0
 LHB_BONUS_MAX = 10.0
+#: 加分阈值：净买额 / 上榜区间成交额 ≥ 5%。**唯一数字来源**——判定用的 Decimal 与
+#: 理由文案里的百分数都从它派生，改阈值只改这一处。
+LHB_NET_RATIO_MIN = 0.05
+#: 判定用的 Decimal 精确值（`Decimal('225523.56')/Decimal('4510471.2')` 这类十进制上恰好
+#: 5% 的输入，float 除法可能在边界误判）。
+_LHB_NET_RATIO_MIN_DEC = Decimal(str(LHB_NET_RATIO_MIN))
+#: 理由文案里的阈值文本（如 "5%"），同样由上面的常量派生，防止判定与文案漂移。
+_LHB_NET_RATIO_MIN_TEXT = f"{_LHB_NET_RATIO_MIN_DEC:.0%}"
+#: 榜单未发布时的说明——必须与「已发布但未上榜」的无声 0 区分（否则「还没落库」会被读成「没上榜」）。
+#: 前缀「龙虎榜未发布」后括注时点：这条理由是**评分当时**的事实快照，晚到日不会被自动重评
+#: （已知限制见 docs/roadmap.md），事后读 reasons 时以行内 `scored_at` 对照。
+LHB_NOT_PUBLISHED_REASON = "龙虎榜未发布（截至评分时点），LHB 修正未纳入"
 
 ROLES: tuple[str, ...] = ("真龙", "空间板", "卡位", "跟风", "补涨", "伪龙头", "观察")
 
@@ -376,19 +411,75 @@ def score_flow(main_pct: float | None) -> tuple[float, str | None]:
     return 0.0, f"主力净占比{main_pct:.1f}%，小幅流出"
 
 
-def score_lhb(lhb: dict[str, Any] | None) -> tuple[float, list[str]]:
-    """龙虎榜修正（默认关，返回 0 分 + 可读说明）。
+def _dec(value: Any) -> Decimal | None:
+    """转 Decimal（保留十进制原值）；None / 空串 / 不可转换 / **非有限值** → None。
 
-    ashare-arena 的 ``lhb_stock_stat`` 只有机构/北向/游资/普通净额，没有 ``net_amt``
-    和 ``amount``，无法复现参考实现的「净买额/成交额 ≥5%」与「净买>0」两条规则；
-    需要时先补列，再把 ``LHB_BONUS_ENABLED`` 打开并补全规则。
+    LHB 阈值判定不能先转 float：``Decimal('225523.56') / Decimal('4510471.2')`` 在十进制上
+    恰好是 5%，但 float 除法落在 0.05 的下侧，会漏判边界命中。
+
+    NaN / ±Infinity 按缺失处理（返回 None → 走 gap 理由）：PG ``numeric`` 允许存这些值
+    （外部导入/手工修数可达，``json.loads`` 也接受 ``NaN`` 字面量），若放行，后续 Decimal
+    比较与 ``quantize`` 会抛 ``InvalidOperation``，让当日整批评分任务失败并由调度器反复重试。
     """
-    if not LHB_BONUS_ENABLED:
-        if lhb is None:
-            return 0.0, []
-        return 0.0, ["龙虎榜修正未启用（缺 net_amt/amount）"]
-    # 预留：字段补齐后在此实现参考实现的最小/最大夹取。
-    return 0.0, []
+    if value is None or value == "":
+        return None
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return dec if dec.is_finite() else None
+
+
+def _lhb_ratio_text(net: Decimal, amount: Decimal) -> str:
+    """净买占成交额的百分数文本：**向下截断**到 2 位小数（不四舍五入）。
+
+    截断是为了避免「5.0%，未达 5% 加分线」式自相矛盾——真库 000066@2026-12-04 的比值是
+    4.9539%，``.1%`` 会四舍五入成 5.0%。命中行显示 5.00% 与 ≥5% 一致，无歧义；
+    负值按绝对值截断（-0.849% → -0.84%），符号保留。
+    """
+    pct = (net / amount * 100).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    return f"{pct:.2f}%"
+
+
+def score_lhb(lhb: dict[str, Any] | None) -> tuple[float, list[str]]:
+    """龙虎榜附加分（最多 +10）：净买为正且占上榜区间成交额 ≥5% 时加满分，否则 0。
+
+    ``lhb`` 的三态由仓储装配（见 ``analysis/infrastructure/repository.py``）：
+    ``None`` = 当日榜已发布、该股未上榜（真 0，无说明）；``{"published": False, ...}`` =
+    当日榜尚未发布（0 分 + gap 说明）；其余 dict = 已上榜，用 ``net_buy`` / ``accum_amount`` 计分。
+
+    ``accum_amount`` 缺失或 ≤0 计 0 分并说明：采集 adapter 用 ``_dec(...) or Decimal(0)``
+    把缺额写成 0（``marketdata/.../eastmoney.py``），评分侧不得把缺数据当 0 分母或无声 0 分。
+    **NaN / ±Infinity 脏值同样按缺失处理**（PG ``numeric`` 可存，见 ``_dec``）——走同一 gap
+    分支，绝不让单条脏行抛异常打挂当日整批评分。
+    阈值比较走 Decimal 精确算术（``net >= amount × 0.05``），理由里的百分数向下截断到 2 位，
+    低于阈值的值不会显示成「5.00%」。净卖 / 未达阈值同样 0 分，但给一条如实说明，
+    让「已上榜」在 reasons 里可辨认。
+    """
+    if not LHB_BONUS_ENABLED:  # 紧急止血闸，正常走不到；回滚语义见常量注释
+        return 0.0, [] if lhb is None else ["龙虎榜修正未启用"]
+    if lhb is None:
+        return 0.0, []
+    if not lhb.get("published", True):
+        return 0.0, [LHB_NOT_PUBLISHED_REASON]
+
+    net = _dec(lhb.get("net_buy"))
+    amount = _dec(lhb.get("accum_amount"))
+    if net is None:
+        return 0.0, ["龙虎榜净买额缺失，LHB 修正按缺口计 0（不按未上榜处理）"]
+    if amount is None or amount <= 0:
+        return 0.0, ["龙虎榜上榜区间成交额缺失或为 0，LHB 修正按缺口计 0"]
+    if net > 0 and net >= amount * _LHB_NET_RATIO_MIN_DEC:
+        ratio_text = _lhb_ratio_text(net, amount)
+        return LHB_BONUS_MAX, [
+            f"龙虎榜净买占成交额 {ratio_text}（≥{_LHB_NET_RATIO_MIN_TEXT}），加分 +{LHB_BONUS_MAX:.0f}"
+        ]
+    ratio_text = _lhb_ratio_text(net, amount)
+    if net < 0:
+        return 0.0, [f"龙虎榜净买占成交额 {ratio_text}，净卖出不扣分（本引擎只加分）"]
+    if net == 0:
+        return 0.0, ["龙虎榜净买为 0，未达加分线"]
+    return 0.0, [f"龙虎榜净买占成交额 {ratio_text}，未达 {_LHB_NET_RATIO_MIN_TEXT} 加分线"]
 
 
 # ---------------------------------------------------------------- 身份判定
@@ -541,7 +632,7 @@ def score_rows(
     """批量打分并按 score 降序返回。
 
     ``rows`` 每行的键：code/name/board_count/first_seal/seal_amount/seal_ratio/
-    float_cap/break_count/turnover_pct/sector/main_pct/concepts/（可选 lhb）。
+    float_cap/break_count/turnover_pct/sector/main_pct/concepts/（可选 lhb，三态见 ``score_lhb``）。
     ``sector_n`` 是**全市场**当日各行业涨停家数（含非主板/ST），口径与参考实现一致；
     ``concept_n`` 是**全市场**当日各概念涨停家数（board_code → 家数），用来算当日
     最强概念。两者不传则按 rows 自行统计（会低估，生产调用必须显式传入）。
