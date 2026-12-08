@@ -11,6 +11,32 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：修复 alembic 漂移——`channel_binding` 两条索引补模型声明（item 66，2026-12-08）
+
+- **根因（模型漏声明，不是废弃索引）**：`ix_channel_binding_channel_target`、
+  `ux_channel_binding_active_inbound` 由迁移 `20261275_channel_config_surface.py:135-146`
+  建立（commit `96092f8c`，渠道配置面 S2）；`docs/data-model.md` §channel_binding 与
+  `docs/design/channel-config-surface.md` §1.3/§3.3 均把这两条索引列为目标 schema。但 ORM 模型
+  `ChannelBindingRow`（`app/notification/infrastructure/models.py`）自始至终没声明它们
+  （`git log -S … -- models.py` 为空），`python -m alembic check` 在任何 `upgrade head` 的库上
+  都报两条 `remove_index`，CI backend job 红。
+- **改动**：只在模型 `__table_args__` 补两条 `Index`（列 / `unique` / `postgresql_where` 与迁移
+  逐字对齐），docstring 补入站唯一约束说明；不改历史迁移、不新增迁移——索引本就存在于迁移产物，
+  库行为零变化。
+- **验证**：临时库 `ashare_arena_ci_drift`（从零 `alembic upgrade head`）→ `python -m alembic check`
+  → `No new upgrade operations detected.`（exit 0；修复前逐字复现 CI 报的两条 `remove_index`）；
+  `alembic heads` 单头 `20261276_binding_owner_backfill`；`pytest tests -q -rs`
+  （`ARENA_TEST_ALLOW_EMPTY_DB=1`，去代理的 CI 口径）→ **5803 passed / 66 skipped / 0 failed**；
+  与干净基线 `dbfd41c6` 同窗同环境对比失败集逐条一致（12 条，全部是 httpx 读 `ALL_PROXY`
+  构造客户端失败的环境型，与代码无关）；`ruff check app tests`、`scripts/check_docs.py`、
+  `check_changelog_monotonic`、`check-migration.py`、`git diff --check` 全绿。
+- **未做 / 注意**：`scripts/alembic_roundtrip_smoke` 在干净基线上同样失败——
+  `20261265_watch_execution_merge` 的 tuple `down_revision` 被 `str()` 成元组字面量传给
+  `command.downgrade`（`backend/scripts/alembic_roundtrip_smoke.py:500-501`），脚本不支持 merge
+  revision，自 `20261265` 进入 develop（12-03）起该门禁必红；本片未动，修完 item 66 后 CI 会在
+  该步继续红。`check-layering.py` 的 4 条 NEW 同为基线存量（`prompt_*.py` 跨域 infra import），
+  与本片无关。
+
 ### ✅ 已落地：P17 修复轮 2——装配行为钉 trade_date + 非有限值按缺失（2026-12-08）
 
 - **必修 1（装配测试钉不住 trade_date）**：`tests/test_analysis_lhb_assembly.py` 重写——
