@@ -539,8 +539,9 @@ async def test_auction_settle_skips_archived_account() -> None:
 
     归档闸门正常挡住「有在途委托的账户」；这里模拟历史残留/归档竞态，
     结算入口必须自守（PR #292 对抗评审 P2-1）。同一用例钉住结算台账落库：
-    迁移建的 `oms_auction_settlement.id` 是 Uuid 无默认值，模型此前写 BigInteger
-    自增，Core insert 不带 id 会炸 NotNullViolation（对抗评审 P1-1 存量缺陷）。
+    `oms_auction_settlement.id` 是 bigint 自增（迁移 `20261283_auction_settlement_id`
+    把建表时的 uuid 无默认值对齐到模型，item 94 / PR #293），仓储 upsert 不带 id
+    依赖序列默认值——旧 schema 上这里会 NotNullViolation。
     """
     principal_id = uuid.uuid4()
     security_inserted = await _seed_security()
@@ -585,14 +586,33 @@ async def test_auction_settle_skips_archived_account() -> None:
             ledger = (
                 await session.execute(
                     text(
-                        "select status from oms_auction_settlement "
+                        "select id, status, source, filled_orders, filled_qty, "
+                        "auction_price from oms_auction_settlement "
                         "where trade_date = :d and code = :code"
                     ),
                     {"d": TODAY, "code": CODE},
                 )
+            ).one_or_none()
+            settled_event = (
+                await session.execute(
+                    text(
+                        "select payload from event where type = 'trading.auction_settled' "
+                        "and payload->>'account_id' = :sid"
+                    ),
+                    {"sid": str(account_id)},
+                )
             ).scalar_one_or_none()
         assert trades == 0, "归档账户不能在竞价结算中成交"
-        assert ledger == "settled", "结算台账必须落库（id 列 Uuid + 默认值）"
+        assert ledger is not None, "结算台账必须落库（id 列 bigint 自增）"
+        ledger_id, status, source, filled_orders, filled_qty, auction_price = ledger
+        assert isinstance(ledger_id, int), "台账主键是 bigint 自增（item 94 口径）"
+        assert (status, source) == ("settled", "quote")
+        assert (filled_orders, filled_qty) == (0, 0), "归档单不成交，台账计数为 0"
+        assert auction_price == Decimal("10.000")
+        assert settled_event is not None, "trading.auction_settled 事件必须发出"
+        assert settled_event["status"] == "settled"
+        assert settled_event["filled_orders"] == 0
+        assert settled_event["code"] == CODE
     finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
 
