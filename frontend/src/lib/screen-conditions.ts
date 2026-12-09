@@ -175,9 +175,10 @@ export function conditionText(
   return `${label} ${opText} ${formatConditionValue(spec, condition.value)}`;
 }
 
-/** 字段能否被选来组条件：`null` = 可选；否则是人读原因（P1/P2 未上线、不可筛选）。 */
+/** 字段能否被选来组条件：`null` = 可选；否则是人读原因（P2 未上线、不可筛选）。 */
 export function fieldUnavailableReason(spec: ScreenFieldSpec): string | null {
-  if (spec.phase !== "P0") return `${spec.phase} 暂不可用`;
+  // P1 字段（S8 指标 / S9 板块 / S10 龙虎榜）已上线且可查询，只有 P2 与不可筛选才置灰。
+  if (spec.phase === "P2") return "P2 暂不可用";
   if (!spec.queryable) return "不可筛选";
   return null;
 }
@@ -188,7 +189,7 @@ export function conditionIssue(
   condition: ScreenCondition,
 ): string | null {
   if (!spec) return `目录里没有字段 ${condition.field}`;
-  if (spec.phase !== "P0" || !spec.queryable) return `${spec.label} 暂不可筛选`;
+  if (fieldUnavailableReason(spec) !== null) return `${spec.label} 暂不可筛选`;
   if (!spec.ops.includes(condition.op)) return `${spec.label} 不支持算子 ${condition.op}`;
   const value = condition.value;
   if (value === null || value === undefined) return `${spec.label} 缺少参数`;
@@ -222,8 +223,29 @@ export function conditionsToLeaves(conditions: ScreenCondition[]): ScreenLeaf[] 
 }
 
 /** 修改后的条件重建 `where`（design §6.5：不直接改 agent 返回的 query）。 */
-export function conditionsToWhere(conditions: ScreenCondition[]): ScreenNode {
-  return { and: conditionsToLeaves(conditions) };
+export function conditionsToWhere(
+  conditions: ScreenCondition[],
+  logic: "and" | "or" = "and",
+): ScreenNode {
+  const leaves = conditionsToLeaves(conditions);
+  // 空组仍发 `and: []`：DSL 里空数组是合法恒真条件，`or: []` 的语义容易变。
+  if (logic === "or") return { or: leaves };
+  return { and: leaves };
+}
+
+/** 条件排序：把第 `index` 行上/下移一位；越界返回原数组（React 侧不用再判边界）。 */
+export function moveCondition(
+  conditions: ScreenCondition[],
+  index: number,
+  delta: -1 | 1,
+): ScreenCondition[] {
+  const target = index + delta;
+  if (index < 0 || index >= conditions.length || target < 0 || target >= conditions.length) {
+    return conditions;
+  }
+  const next = [...conditions];
+  [next[index], next[target]] = [next[target], next[index]];
+  return next;
 }
 
 /**
@@ -233,10 +255,18 @@ export function conditionsToWhere(conditions: ScreenCondition[]): ScreenNode {
 export function buildScreenQuery(
   base: ScreenQueryDsl | null | undefined,
   conditions: ScreenCondition[],
+  logic: "and" | "or" = "and",
+  sectorKind?: "concept" | "industry",
 ): ScreenQueryDsl {
   const rest: ScreenQueryDsl = { ...(base ?? {}) };
   delete rest.where;
-  return { ...rest, limit: rest.limit ?? 50, where: conditionsToWhere(conditions) };
+  delete rest.sector_kind;
+  return {
+    ...rest,
+    limit: rest.limit ?? 50,
+    where: conditionsToWhere(conditions, logic),
+    ...(sectorKind ? { sector_kind: sectorKind } : {}),
+  };
 }
 
 /** 结果表当前排序（只看首条 `order_by`；多键排序留给 S11 的排序编辑）。 */
@@ -275,4 +305,39 @@ export function emptyReasonText(reason: string | null | undefined): string {
     default:
       return `没有命中的股票（${reason}）`;
   }
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * `screen.explain` 的放宽建议是引擎拼的英文串（`放宽 volume_ratio：当前 volume_ratio >= 3 …`）。
+ * 展示前把字段名换成目录里的中文 label、算子换成符号；目录里没有的名字原样保留（比瞎猜好）。
+ *
+ * 边界用 `(?<![A-Za-z0-9_])`：避免 `vol_mult_5` 误伤 `vol_mult_20`、`close` 误伤 `pre_close`。
+ */
+export function localizeRelaxation(
+  text: string,
+  specs: Iterable<ScreenFieldSpec>,
+): string {
+  let localized = text;
+  const ordered = [...specs].sort((left, right) => right.name.length - left.name.length);
+  for (const spec of ordered) {
+    if (!spec.name || spec.name === spec.label) continue;
+    const pattern = new RegExp(
+      `(?<![A-Za-z0-9_])${escapeRegExp(spec.name)}(?![A-Za-z0-9_])`,
+      "g",
+    );
+    localized = localized.replace(pattern, spec.label);
+  }
+  return localized
+    .replace(/\s*(?:>=|<=|!=|==)\s*/g, (operator) => {
+      const token = operator.trim();
+      const key = token === "==" ? "=" : token;
+      return ` ${OP_LABEL[key] ?? token} `;
+    })
+    .replace(/\s*=(?!=)\s*/g, " = ")
+    .replace(/ {2,}/g, " ")
+    .trim();
 }

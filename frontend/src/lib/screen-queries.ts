@@ -21,10 +21,37 @@ import { newUuid } from "@/lib/uuid";
 /** 请求状态轮询间隔；design §7.2：1s，最长到 `expires_at`（服务端也会兜底置 expired）。 */
 const SCREEN_REQUEST_POLL_MS = 1000;
 
+/** 字段目录的后端分页口径：`phase` 缺省只返回 P0，必须显式分三次拉全。 */
+const FIELD_PHASES = ["P0", "P1", "P2"] as const;
+
+/**
+ * 字段目录：P0/P1/P2 三次拉取后合并（S11 起 manual 模式要能看到 S8/S9/S10 的 P1 字段）。
+ * 后端默认只给 45 个 P0，单拉一次会让 59 个 P1 字段在目录里「不存在」。
+ */
 export function useScreenFields() {
   return useQuery({
     queryKey: ["screen", "fields"],
-    queryFn: () => apiGet<ScreenFieldsResult>("/analysis/screen/fields"),
+    queryFn: async (): Promise<ScreenFieldsResult> => {
+      const pages = await Promise.all(
+        FIELD_PHASES.map((phase) =>
+          apiGet<ScreenFieldsResult>("/analysis/screen/fields", { phase }),
+        ),
+      );
+      const seen = new Set<string>();
+      const fields = pages
+        .flatMap((page) => page.fact?.fields ?? [])
+        .filter((field) => {
+          if (seen.has(field.name)) return false;
+          seen.add(field.name);
+          return true;
+        });
+      return {
+        fact: { phase: "all", count: fields.length, fields },
+        gap: pages.find((page) => page.gap)?.gap ?? null,
+        evidence: pages[0]?.evidence ?? null,
+        as_of: pages[0]?.as_of ?? null,
+      };
+    },
     // 字段目录是编译期常量（`FIELD_SPECS`），5 分钟内不必重复拉。
     staleTime: 5 * 60_000,
   });

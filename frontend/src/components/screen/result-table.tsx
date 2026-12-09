@@ -30,6 +30,7 @@ import {
   formatConditionValue,
 } from "@/lib/screen-conditions";
 import { useScreenExplain, useScreenResult } from "@/lib/screen-queries";
+import { relaxationHints } from "@/lib/screen-explain";
 import type {
   ScreenFieldSpec,
   ScreenItem,
@@ -66,6 +67,12 @@ export function ScreenResultView({
   const queryKey = JSON.stringify(query);
   const fact = result.data?.fact;
   const isEmpty = Boolean(fact && fact.items.length === 0);
+  // explain 是异步的：只有「解释的就是当前这条查询」时才展示，避免改条件后贴出上一条的建议。
+  const explainedFact =
+    explain.data?.fact && JSON.stringify(explain.variables) === queryKey
+      ? explain.data.fact
+      : null;
+  const hints = explainedFact ? relaxationHints(explainedFact, query, fields) : [];
 
   useEffect(() => {
     // 同一条查询只解释一次：空结果时补「放宽建议」，用户改条件后换 key 再解释。
@@ -113,11 +120,14 @@ export function ScreenResultView({
 
       {isEmpty ? (
         <div className="flex flex-col gap-2 rounded-lg border px-3 py-4">
-          <EmptyState inline message={emptyReasonText(fact.empty_reason)} />
-          {explain.data?.fact?.suggested_relaxations?.length ? (
+          <EmptyState inline message={emptyReasonText(fact.empty_reason)} action={false} />
+          {explain.isPending ? (
+            <span className="text-xs text-muted-foreground">正在分析放宽建议…</span>
+          ) : null}
+          {hints.length > 0 ? (
             <ul className="list-disc space-y-1 pl-5 text-xs text-muted-foreground">
-              {explain.data.fact.suggested_relaxations.map((suggestion) => (
-                <li key={suggestion}>{suggestion}</li>
+              {hints.map((hint) => (
+                <li key={hint}>{hint}</li>
               ))}
             </ul>
           ) : null}

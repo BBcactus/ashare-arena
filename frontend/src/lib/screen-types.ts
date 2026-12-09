@@ -43,7 +43,18 @@ export interface ScreenFieldWindow {
 
 /** 字段参数形态：`window`（N 日窗口）、`multiple`（多选值）、`enum`（枚举值表）。 */
 export interface ScreenFieldParams {
-  window?: ScreenFieldWindow | null;
+  /** P1 窗口字段直接给数字（如 `20`），P0 可调窗口给 `{default,max}`。 */
+  window?: ScreenFieldWindow | number | null;
+  min_bars?: number | null;
+  null_policy?: string | null;
+  indicator_type?: string | null;
+  /** 板块字段的查询级锁定口径（`sector_kind` + `sector_name`）。 */
+  sector?: {
+    kind_default?: string;
+    kind_enum?: string[];
+    lock_keys?: string[];
+    pick?: string;
+  } | null;
   multiple?: boolean;
   enum?: string[] | null;
 }
@@ -122,6 +133,8 @@ export type ScreenOrderBy = [string, "asc" | "desc"][];
 export interface ScreenQueryDsl {
   trade_date?: string | null;
   where?: ScreenNode;
+  /** 板块聚合字段（sector_*）的作用域：概念 / 行业；只在用到这类字段时有意义。 */
+  sector_kind?: "concept" | "industry";
   order_by?: ScreenOrderBy;
   group_by?: string[];
   limit?: number;
@@ -242,5 +255,7 @@ export interface ScreenGroup {
   agent_name: string | null;
   conditions: ScreenCondition[];
   query: ScreenQueryDsl;
+  /** 手工条件的组内关系；老数据没这个键时按 `and` 处理。 */
+  logic?: "and" | "or";
   created_at: string;
 }

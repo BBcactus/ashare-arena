@@ -11,6 +11,23 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：S11 前端指标选股 manual 模式（字段目录 + 条件编辑器 + explain 中文化，2026-12-10）
+
+- **背景**：S5 的「指标选股」tab 只有最小可用（条件只能从 `AddConditionPicker` 一个个加、列表与查询用 P0 目录），S8/S9/S10 把字段扩到 104 个后，前端既看不到 P1 字段，空结果也直接把 `screen.explain` 的英文字段名甩给用户。本片只改 `frontend/`，把 manual 模式补成设计文档 §7.3/§7.5 要求的完整形态。
+- **字段目录**：`useScreenFields` 原来只请求 `GET /screen/fields` 一次，后端缺省只回 P0（45 个）；改为 `P0/P1/P2` 三次并集去重（仍是 5 分钟 stale）。新增 `components/screen/field-catalog.tsx`：搜索框（label/name/分类/描述）、阶段段控（全部/基础/扩展/规划）、按中文分类分组、P2 与不可筛选置灰并给原因、点行加条件，计数显示「104 个字段」。
+- **条件编辑器**：`ConditionEditor` 增加上移/下移（`moveCondition`），`conditionIssue` 与置灰判据统一走 `fieldUnavailableReason`——P1 放行，只有 P2/`queryable=false` 才禁用（S5 把所有非 P0 都置灰，是 S11 修掉的根因）。manual 弹窗顶部用段控在「条件/字段目录」间切换，并支持「全部满足/任一满足」（`logic`），`conditionsToWhere`/`buildScreenQuery` 产出 `and`/`or`。板块字段出现时额外渲染 `SectorKindControl`（概念板块/行业板块），值写进查询顶层 `sector_kind`；没有板块字段时不污染查询。
+- **持久化与就地编辑**：`ScreenGroup` 增 `logic`/`sector_kind`；`useScreenGroups` 增 `updateGroup`（老 localStorage 数据读出时把 `logic` 归一为 and）。组卡片加铅笔按钮 → `ManualGroupEditor` 就地改条件/逻辑/板块类型，保存后重建 `where`，React Query 以 `JSON.stringify(query)` 为 key 自动重查，刷新页面组定义仍在。
+- **explain 中文化**：新增 `lib/screen-explain.ts`，优先用 `explain.per_condition`（含 passed/universe）+ 原叶子条件拼 `放宽 {中文label}：当前 {条件文本} 只通过 X/Y`；拿不到时退回 `suggested_relaxations` 并把英文字段名按词边界替换成中文 label、`>=`→`≥`。`ScreenResultView` 只在 explain 结果对应当前 query 时展示建议，分析中显示「正在分析放宽建议…」，最多 5 条。
+- **代码落点**：`frontend/src/lib/screen-{types,conditions,groups,catalog,explain}.ts`、`frontend/src/components/screen/{field-catalog,condition-editor,manual-group-editor,screen-dialog,screen-tab,result-table}.tsx`、对应单测 `screen-{conditions,catalog,explain}.test.ts`。无后端改动、无迁移、不 bump listener。
+- **验证（真实链路，headless Chrome + 5188 前端 + 8700 后端 + 真库 2026-12-09）**：
+  - `npm test` → 402 pass / 0 fail；`npm run typecheck` 通过；`npm run lint` → UI 标准存量 11 处命中、新增 0；`npm run build` 通过（2,773.96 kB，仅体积告警）。
+  - 375px（`Emulation.setDeviceMetricsOverride`）：`innerWidth=375`、`documentElement/body/dialog scrollWidth` 全 375 → 无横向滚动；Sheet 单列卡片，截图目视正常。
+  - 目录 104 字段可见可加；搜索「龙虎」回 5 条 P1 字段；加「量比」「换手率」→ 上移换序 → 删除，行序与列表同步。
+  - 手改「量比 ≥ 3」→ 命中 51 / 5931；改 99 → 空态 + `放宽 量比：当前 量比 ≥ 99 倍 只通过 0/5931`（无英文 `volume_ratio`）。
+  - 「板块当日涨幅 < -2%」（concept）→ 0 条 + `放宽 板块当日涨幅：当前 板块当日涨幅 < -2% 只通过 0/5931`；localStorage 查询含 `sector_kind:"concept"`。
+  - 「20日机构席位净额 > 0」→ 命中 158 / 5931（深物业A、神州数码、常山北明…），查询字段为 `lhb_inst_net_20d`。
+- **未做 / 风险**：① 当前真库字段目录 **没有 P2 字段**（104 = 45 P0 + 59 P1），「P2 置灰」只有单测覆盖，UI 无真实 P2 可点；将来加 P2 时可直接受益。② 与 S9 相同：板块字段默认「命中概念里当日涨幅最高」，后果是 `sector_change_pct < -0.02` 这类「板块整体弱于 -2%」条件在普涨日天然为 0（空态已带中文解释）；要表达「所属概念全部弱于」需等 S12 的聚合口径。③ explain 在 5931 只全市场上约 5–8 秒，前端只做了进行中文案，未做轮询/降级。④ `near_miss[].name` 在共享真库有历史乱码，不是本片引入。
+
 ### ✅ 已落地：S10 龙虎榜聚合字段 P1 后端（`screen_query` 近 N 日净买/机构/游资/上榜天数，2026-12-10）
 
 - **背景**：按 `docs/design/stock-screener-design.md` §8.2 S10，把「个股近 N 日龙虎榜」做成 `screen_query` 普通字段。窗口 5/10/20 写进字段名（默认 20），共 12 个 P1 字段：`lhb_net_amt_{n}d`（净买额，元）、`lhb_inst_net_{n}d`（机构专用席位净额，元）、`lhb_active_net_{n}d`（S/A/B 活跃游资席位净额，元）、`lhb_on_board_days_{n}`（上榜天数，日）。不新增指标引擎类型：`screen_fields` 里独立 `source_kind="lhb_agg"`，读侧按窗口一次性聚合，不做物化。

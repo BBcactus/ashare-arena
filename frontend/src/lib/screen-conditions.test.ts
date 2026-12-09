@@ -17,6 +17,8 @@ import {
   emptyReasonText,
   fieldUnavailableReason,
   formatConditionValue,
+  localizeRelaxation,
+  moveCondition,
   numberFromEditable,
   toggleSort,
 } from "./screen-conditions.ts";
@@ -122,6 +124,14 @@ test("buildScreenQuery：保留 agent 的 trade_date/order_by，替换 where、l
   });
 });
 
+test("buildScreenQuery：板块字段带上 sector_kind，不选板块字段时不污染查询", () => {
+  const conditions = [{ field: "sector_change_pct", op: "<", value: -0.02 }];
+  const withKind = buildScreenQuery(null, conditions, "and", "industry");
+  assert.equal(withKind.sector_kind, "industry");
+  const withoutKind = buildScreenQuery({ sector_kind: "concept" }, conditions);
+  assert.equal("sector_kind" in withoutKind, false);
+});
+
 test("conditionIssue 拒绝目录外/P2/空值字段，合法条件放行", () => {
   assert.equal(conditionIssue(ratioSpec, { field: "change_pct_1d", op: "<", value: 0.05 }), null);
   assert.equal(conditionIssue(undefined, { field: "macd_dif", op: ">", value: 0 }), "目录里没有字段 macd_dif");
@@ -158,8 +168,85 @@ test("空结果文案：错误码映射成人话，不出现「0 只」", () => 
 test("字段可用性：P1/P2 与不可筛选字段被拒，原因可读", () => {
   assert.equal(fieldUnavailableReason(spec({})), null);
   assert.equal(fieldUnavailableReason(spec({ phase: "P2" })), "P2 暂不可用");
-  assert.equal(fieldUnavailableReason(spec({ phase: "P1" })), "P1 暂不可用");
+  // S8/S9/S10 的 P1 字段已可查询：只有 P2 与不可筛选才置灰。
+  assert.equal(fieldUnavailableReason(spec({ phase: "P1" })), null);
   assert.equal(fieldUnavailableReason(spec({ queryable: false })), "不可筛选");
   // P2 优先报阶段，用户先知道「没上线」而不是「不能筛」。
   assert.equal(fieldUnavailableReason(spec({ phase: "P2", queryable: false })), "P2 暂不可用");
+});
+
+test("P1 字段可组条件：conditionIssue 放行 phase=P1", () => {
+  const p1 = spec({
+    name: "lhb_inst_net_20",
+    label: "近 20 日龙虎榜机构净买",
+    phase: "P1",
+    type: "money",
+    unit: "yuan",
+  });
+  assert.equal(
+    conditionIssue(p1, { field: "lhb_inst_net_20", op: ">", value: 0 }),
+    null,
+  );
+});
+
+test("多条件 and/or：or 直接换组键，空组仍是 and", () => {
+  const conditions = [
+    { field: "volume_ratio", op: ">=", value: 2 },
+    { field: "change_pct_1d", op: "<", value: 0.05 },
+  ];
+  assert.deepEqual(conditionsToWhere(conditions, "or"), {
+    or: [
+      { field: "volume_ratio", op: ">=", value: 2 },
+      { field: "change_pct_1d", op: "<", value: 0.05 },
+    ],
+  });
+  assert.deepEqual(conditionsToWhere([], "or"), { or: [] });
+  assert.deepEqual(
+    buildScreenQuery({ trade_date: "2026-12-09" }, conditions, "or"),
+    {
+      trade_date: "2026-12-09",
+      limit: 50,
+      where: {
+        or: [
+          { field: "volume_ratio", op: ">=", value: 2 },
+          { field: "change_pct_1d", op: "<", value: 0.05 },
+        ],
+      },
+    },
+  );
+});
+
+test("moveCondition 上移/下移；越界返回原数组（不产生空洞）", () => {
+  const conditions: ScreenCondition[] = [
+    { field: "volume_ratio", op: ">=", value: 2 },
+    { field: "change_pct_1d", op: "<", value: 0.05 },
+    { field: "turnover_rate", op: ">", value: 0.03 },
+  ];
+  assert.deepEqual(
+    moveCondition(conditions, 1, -1).map((condition) => condition.field),
+    ["change_pct_1d", "volume_ratio", "turnover_rate"],
+  );
+  assert.deepEqual(
+    moveCondition(conditions, 0, 1).map((condition) => condition.field),
+    ["change_pct_1d", "volume_ratio", "turnover_rate"],
+  );
+  assert.equal(moveCondition(conditions, 0, -1), conditions);
+  assert.equal(moveCondition(conditions, 2, 1), conditions);
+});
+
+test("localizeRelaxation：英文字段名换中文 label，算子换符号，边界不误伤", () => {
+  const specs = [
+    spec({}),
+    spec({ name: "volume_ratio_ma", label: "量比均线" }),
+  ];
+  assert.equal(
+    localizeRelaxation("放宽 volume_ratio：当前 volume_ratio >= 3 只通过 12/5931", specs),
+    "放宽 量比：当前 量比 ≥ 3 只通过 12/5931",
+  );
+  assert.equal(
+    localizeRelaxation("放宽 volume_ratio：当前 volume_ratio <= 3", specs),
+    "放宽 量比：当前 量比 ≤ 3",
+  );
+  // 长字段名优先 + 词边界：`volume_ratio_ma` 不会被拆成「量比_ma」。
+  assert.equal(localizeRelaxation("当前 volume_ratio_ma > 1", specs), "当前 量比均线 > 1");
 });

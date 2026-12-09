@@ -18,6 +18,11 @@ interface ScreenGroupsState {
   add: (input: Omit<ScreenGroup, "id" | "created_at">) => ScreenGroup;
   remove: (id: string) => void;
   updateQuery: (id: string, query: ScreenQueryDsl) => void;
+  /** 就地改一组手工条件（条件 / 逻辑 / 标题 / 查询一起换，结果按新 query 重查）。 */
+  updateGroup: (
+    id: string,
+    patch: Partial<Pick<ScreenGroup, "conditions" | "query" | "logic" | "title">>,
+  ) => void;
   clear: () => void;
 }
 
@@ -35,6 +40,11 @@ function readStored(): ScreenGroup[] {
           typeof (group as ScreenGroup).title === "string" &&
           Boolean((group as ScreenGroup).query),
       )
+      .map((group): ScreenGroup => ({
+        ...group,
+        // S5 存的老组没有 logic：按 AND 读回，不改写用户设备上的原数据。
+        logic: group.logic === "or" ? "or" : "and",
+      }))
       .slice(0, MAX_GROUPS);
   } catch {
     /* 隐私模式 / 脏数据：退化成空列表，不影响当次使用 */
@@ -74,6 +84,13 @@ export const useScreenGroups = create<ScreenGroupsState>((set, get) => ({
   updateQuery: (id, query) => {
     const groups = get().groups.map((group) =>
       group.id === id ? { ...group, query } : group,
+    );
+    writeStored(groups);
+    set({ groups });
+  },
+  updateGroup: (id, patch) => {
+    const groups = get().groups.map((group) =>
+      group.id === id ? { ...group, ...patch } : group,
     );
     writeStored(groups);
     set({ groups });

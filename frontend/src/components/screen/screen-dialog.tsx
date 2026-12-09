@@ -20,6 +20,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { SegmentedControl } from "@/components/ui/segmented-control";
 import {
   Sheet,
   SheetContent,
@@ -28,12 +29,20 @@ import {
 } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
-import { AddConditionPicker, ConditionEditor, defaultCondition } from "@/components/screen/condition-editor";
+import {
+  AddConditionPicker,
+  ConditionEditor,
+  SectorKindControl,
+  defaultCondition,
+  usesSectorFields,
+} from "@/components/screen/condition-editor";
 import { AgentPicker } from "@/components/screen/agent-picker";
+import { FieldCatalog } from "@/components/screen/field-catalog";
 import {
   buildScreenQuery,
   conditionIssue,
   conditionText,
+  moveCondition,
 } from "@/lib/screen-conditions";
 import {
   useCreateScreenRequest,
@@ -50,6 +59,15 @@ import type {
 import { useAgentMe } from "@/lib/agent-queries";
 import { useMediaQuery } from "@/lib/use-media-query";
 
+const LOGIC_OPTIONS = [
+  { value: "and" as const, label: "全部满足" },
+  { value: "or" as const, label: "任一满足" },
+];
+const VIEW_OPTIONS = [
+  { value: "conditions" as const, label: "条件" },
+  { value: "catalog" as const, label: "字段目录" },
+];
+
 export interface SavedScreen {
   mode: "ask" | "manual";
   title: string;
@@ -58,6 +76,7 @@ export interface SavedScreen {
   agentName: string | null;
   conditions: ScreenCondition[];
   query: ScreenQueryDsl;
+  logic: "and" | "or";
 }
 
 export function ScreenDialog({
@@ -83,6 +102,9 @@ export function ScreenDialog({
   const [requestId, setRequestId] = useState<string | null>(null);
   const [draft, setDraft] = useState<ScreenCondition[]>([]);
   const [manual, setManual] = useState<ScreenCondition[]>([]);
+  const [logic, setLogic] = useState<"and" | "or">("and");
+  const [view, setView] = useState<"conditions" | "catalog">("conditions");
+  const [sectorKind, setSectorKind] = useState<"concept" | "industry">("concept");
   const [localError, setLocalError] = useState<string | null>(null);
   const syncedRequest = useRef<string | null>(null);
 
@@ -99,6 +121,9 @@ export function ScreenDialog({
     setRequestId(null);
     setDraft([]);
     setManual([]);
+    setLogic("and");
+    setView("conditions");
+    setSectorKind("concept");
     setLocalError(null);
     syncedRequest.current = null;
   }, [open]);
@@ -156,7 +181,9 @@ export function ScreenDialog({
   const submit = () => {
     if (!canQuery) return;
     const base = mode === "ask" ? fact?.query ?? null : null;
-    const query = buildScreenQuery(base, conditions);
+    const groupLogic = mode === "ask" ? "and" : logic;
+    const usesSector = mode === "manual" && usesSectorFields(conditions, fieldMap);
+    const query = buildScreenQuery(base, conditions, groupLogic, usesSector ? sectorKind : undefined);
     const title =
       mode === "ask"
         ? question.trim() || conditions.map((condition) => conditionText(fieldMap.get(condition.field), condition)).join(" · ")
@@ -169,6 +196,7 @@ export function ScreenDialog({
       agentName: mode === "ask" ? selectedAgent?.name ?? fact?.agent_name ?? null : null,
       conditions,
       query,
+      logic: groupLogic,
     });
     onOpenChange(false);
   };
@@ -221,22 +249,66 @@ export function ScreenDialog({
           ) : null}
         </>
       ) : (
-        <div className="flex flex-col gap-2">
-          {manual.length === 0 ? (
-            <EmptyState inline message="还没有条件" />
-          ) : (
-            <ConditionEditor
-              conditions={manual}
-              fields={fieldMap}
-              onChange={(index, next) =>
-                setManual((prev) => prev.map((item, i) => (i === index ? next : item)))
-              }
-              onRemove={(index) => setManual((prev) => prev.filter((_, i) => i !== index))}
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <SegmentedControl
+              options={VIEW_OPTIONS}
+              value={view}
+              onValueChange={(next) => setView(next)}
             />
+            {view === "conditions" ? (
+              <>
+                <SegmentedControl
+                  options={LOGIC_OPTIONS}
+                  value={logic}
+                  onValueChange={(next) => setLogic(next)}
+                />
+                <SectorKindControl
+                  conditions={manual}
+                  fields={fieldMap}
+                  value={sectorKind}
+                  onChange={setSectorKind}
+                />
+              </>
+            ) : null}
+            <span className="ml-auto text-[11px] text-muted-foreground">
+              {fields.length} 个字段
+            </span>
+          </div>
+          {view === "catalog" ? (
+            <FieldCatalog
+              fields={fields}
+              selected={new Set(manual.map((condition) => condition.field))}
+              onAdd={(spec) =>
+                setManual((prev) =>
+                  prev.some((condition) => condition.field === spec.name)
+                    ? prev
+                    : [...prev, defaultCondition(spec)],
+                )
+              }
+            />
+          ) : (
+            <div className="flex flex-col gap-2">
+              {manual.length === 0 ? (
+                <EmptyState inline message="还没有条件" action={false} />
+              ) : (
+                <ConditionEditor
+                  conditions={manual}
+                  fields={fieldMap}
+                  onChange={(index, next) =>
+                    setManual((prev) => prev.map((item, i) => (i === index ? next : item)))
+                  }
+                  onRemove={(index) => setManual((prev) => prev.filter((_, i) => i !== index))}
+                  onMove={(index, delta) =>
+                    setManual((prev) => moveCondition(prev, index, delta))
+                  }
+                />
+              )}
+              {issues.length > 0 ? (
+                <span className="text-xs text-destructive">{issues[0]}</span>
+              ) : null}
+            </div>
           )}
-          {issues.length > 0 ? (
-            <span className="text-xs text-destructive">{issues[0]}</span>
-          ) : null}
         </div>
       )}
     </div>
@@ -255,6 +327,10 @@ export function ScreenDialog({
           }}
           disabled={Boolean(requestId)}
         />
+      ) : view === "catalog" ? (
+        <Button variant="outline" onClick={() => setView("conditions")}>
+          返回条件
+        </Button>
       ) : (
         <AddConditionPicker
           fields={fields}

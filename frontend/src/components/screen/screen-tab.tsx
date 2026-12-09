@@ -6,7 +6,7 @@
  * 排序、改条件后的重查都走引擎（`buildScreenQuery`），不在前端排序。
  */
 import { useState } from "react";
-import { Plus, Trash2 } from "lucide-react";
+import { Pencil, Plus, Trash2 } from "lucide-react";
 
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Button } from "@/components/ui/button";
@@ -14,19 +14,22 @@ import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ScreenDialog, type SavedScreen } from "@/components/screen/screen-dialog";
 import { ScreenResultView } from "@/components/screen/result-table";
+import { ManualGroupEditor } from "@/components/screen/manual-group-editor";
 import { useScreenFields } from "@/lib/screen-queries";
 import { useScreenGroups } from "@/lib/screen-groups";
-import { conditionText, toggleSort } from "@/lib/screen-conditions";
+import { buildScreenQuery, conditionText, toggleSort } from "@/lib/screen-conditions";
 import type { MyAgent } from "@/lib/user-auth";
 import { formatBeijingTime } from "@/lib/time";
 
 export function ScreenTab({ mode, agents }: { mode: "ask" | "manual"; agents: MyAgent[] }) {
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const fields = useScreenFields();
   const groups = useScreenGroups((state) => state.groups);
   const addGroup = useScreenGroups((state) => state.add);
   const removeGroup = useScreenGroups((state) => state.remove);
   const updateQuery = useScreenGroups((state) => state.updateQuery);
+  const updateGroup = useScreenGroups((state) => state.updateGroup);
 
   const modeGroups = groups.filter((group) => group.mode === mode);
   const fieldMap = new Map((fields.data?.fact?.fields ?? []).map((field) => [field.name, field]));
@@ -52,6 +55,7 @@ export function ScreenTab({ mode, agents }: { mode: "ask" | "manual"; agents: My
       agent_name: saved.agentName,
       conditions: saved.conditions,
       query: saved.query,
+      logic: saved.logic,
     });
   };
 
@@ -85,29 +89,71 @@ export function ScreenTab({ mode, agents }: { mode: "ask" | "manual"; agents: My
               <div className="text-xs text-muted-foreground">
                 {group.conditions.length} 条条件 · {formatBeijingTime(group.created_at)}
                 {group.agent_name ? ` · ${group.agent_name}` : ""}
+                {group.logic === "or" ? " · 任一满足" : ""}
               </div>
             </div>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="size-7 shrink-0"
-              aria-label={`删除选股 ${group.title}`}
-              onClick={() => removeGroup(group.id)}
-            >
-              <Trash2 className="size-3.5" />
-            </Button>
+            <div className="flex shrink-0 items-center gap-0.5">
+              {mode === "manual" && editingId !== group.id ? (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-7"
+                  aria-label={`修改条件 ${group.title}`}
+                  onClick={() => setEditingId(group.id)}
+                >
+                  <Pencil className="size-3.5" />
+                </Button>
+              ) : null}
+              <Button
+                variant="ghost"
+                size="icon"
+                className="size-7"
+                aria-label={`删除选股 ${group.title}`}
+                onClick={() => removeGroup(group.id)}
+              >
+                <Trash2 className="size-3.5" />
+              </Button>
+            </div>
           </div>
 
-          <div className="flex flex-wrap gap-1.5">
-            {group.conditions.map((condition, index) => (
-              <span
-                key={`${condition.field}-${index}`}
-                className="rounded-md border px-1.5 py-0.5 text-xs text-muted-foreground"
-              >
-                {conditionText(fieldMap.get(condition.field), condition)}
-              </span>
-            ))}
-          </div>
+          {editingId === group.id ? (
+            <ManualGroupEditor
+              key={group.id}
+              conditions={group.conditions}
+              logic={group.logic ?? "and"}
+              sectorKind={group.query.sector_kind}
+              fields={fieldMap}
+              onCancel={() => setEditingId(null)}
+              onSave={(conditions, logic, sectorKind) => {
+                const usesSector = conditions.some(
+                  (condition) => fieldMap.get(condition.field)?.params?.sector,
+                );
+                const query = buildScreenQuery(
+                  group.query,
+                  conditions,
+                  logic,
+                  usesSector ? sectorKind : undefined,
+                );
+                const title =
+                  conditions
+                    .map((condition) => conditionText(fieldMap.get(condition.field), condition))
+                    .join(" · ") || "手工条件";
+                updateGroup(group.id, { conditions, query, logic, title });
+                setEditingId(null);
+              }}
+            />
+          ) : (
+            <div className="flex flex-wrap gap-1.5">
+              {group.conditions.map((condition, index) => (
+                <span
+                  key={`${condition.field}-${index}`}
+                  className="rounded-md border px-1.5 py-0.5 text-xs text-muted-foreground"
+                >
+                  {conditionText(fieldMap.get(condition.field), condition)}
+                </span>
+              ))}
+            </div>
+          )}
 
           <ScreenResultView
             query={group.query}

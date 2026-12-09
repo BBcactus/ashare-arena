@@ -6,7 +6,7 @@
  * - `ratio` 用百分数编辑、`multiple` 保持倍数、金额按亿——换算只有 `screen-conditions` 一份实现。
  */
 import { useEffect, useState } from "react";
-import { ChevronDown, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronDown, X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -18,6 +18,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { SegmentedControl } from "@/components/ui/segmented-control";
 import {
   conditionIssue,
   editableNumber,
@@ -28,7 +29,46 @@ import {
   OP_LABEL,
   unitSuffix,
 } from "@/lib/screen-conditions";
+import { fieldMetaLabel } from "@/lib/screen-catalog";
 import type { ScreenCondition, ScreenFieldSpec } from "@/lib/screen-types";
+
+const SECTOR_KIND_OPTIONS = [
+  { value: "concept" as const, label: "概念板块" },
+  { value: "industry" as const, label: "行业板块" },
+];
+
+/** 条件里是否用到了板块聚合字段（`sector_*`）——只有这时才需要选概念/行业作用域。 */
+export function usesSectorFields(
+  conditions: ScreenCondition[],
+  fields: Map<string, ScreenFieldSpec>,
+): boolean {
+  return conditions.some((condition) => {
+    const sector = fields.get(condition.field)?.params?.sector;
+    return Boolean(sector && (sector.kind_enum?.length ?? 0) > 0);
+  });
+}
+
+/** 板块字段的作用域（概念/行业）。没有板块条件时什么都不渲染。 */
+export function SectorKindControl({
+  conditions,
+  fields,
+  value,
+  onChange,
+}: {
+  conditions: ScreenCondition[];
+  fields: Map<string, ScreenFieldSpec>;
+  value: "concept" | "industry";
+  onChange: (kind: "concept" | "industry") => void;
+}) {
+  if (!usesSectorFields(conditions, fields)) return null;
+  return (
+    <SegmentedControl
+      options={SECTOR_KIND_OPTIONS}
+      value={value}
+      onValueChange={onChange}
+    />
+  );
+}
 
 /** 一行条件。`spec` 缺失 = 目录里没有（老字段/P2/拼错），整行置灰。 */
 export function ConditionEditor({
@@ -36,20 +76,25 @@ export function ConditionEditor({
   fields,
   onChange,
   onRemove,
+  onMove,
   readOnly = false,
 }: {
   conditions: ScreenCondition[];
   fields: Map<string, ScreenFieldSpec>;
   onChange: (index: number, condition: ScreenCondition) => void;
   onRemove: (index: number) => void;
+  /** 上/下移（-1/+1）；不传则不渲染排序按钮（只读展示、结果摘要）。 */
+  onMove?: (index: number, delta: -1 | 1) => void;
   readOnly?: boolean;
 }) {
   return (
     <div className="flex flex-wrap gap-2">
       {conditions.map((condition, index) => {
         const spec = fields.get(condition.field);
-        const disabled = readOnly || !spec || spec.phase !== "P0" || !spec.queryable;
+        const unavailable = spec ? fieldUnavailableReason(spec) : null;
+        const disabled = readOnly || !spec || unavailable !== null;
         const issue = conditionIssue(spec, condition);
+        const label = spec?.label ?? condition.label ?? condition.field;
         return (
           <div
             key={`${condition.field}-${index}`}
@@ -59,9 +104,7 @@ export function ConditionEditor({
             }
             title={spec?.description || condition.field}
           >
-            <span className="max-w-28 truncate font-medium">
-              {spec?.label ?? condition.label ?? condition.field}
-            </span>
+            <span className="max-w-28 truncate font-medium">{label}</span>
             <OpPicker
               spec={spec}
               value={condition.op}
@@ -74,12 +117,36 @@ export function ConditionEditor({
               disabled={disabled}
               onChange={(value) => onChange(index, { ...condition, value })}
             />
+            {!readOnly && onMove && conditions.length > 1 ? (
+              <span className="flex items-center">
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-6"
+                  disabled={index === 0}
+                  aria-label={`上移条件 ${label}`}
+                  onClick={() => onMove(index, -1)}
+                >
+                  <ArrowUp className="size-3" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-6"
+                  disabled={index === conditions.length - 1}
+                  aria-label={`下移条件 ${label}`}
+                  onClick={() => onMove(index, 1)}
+                >
+                  <ArrowDown className="size-3" />
+                </Button>
+              </span>
+            ) : null}
             {!readOnly ? (
               <Button
                 variant="ghost"
                 size="icon"
                 className="size-6"
-                aria-label={`删除条件 ${spec?.label ?? condition.field}`}
+                aria-label={`删除条件 ${label}`}
                 onClick={() => onRemove(index)}
               >
                 <X className="size-3.5" />
@@ -369,8 +436,8 @@ export function AddConditionPicker({
                   className="justify-between gap-2"
                 >
                   <span className="truncate">{spec.label}</span>
-                  <span className="text-[11px] text-muted-foreground">
-                    {unavailable ?? (unitSuffix(spec) || spec.type)}
+                  <span className="shrink-0 text-[11px] text-muted-foreground">
+                    {unavailable ?? fieldMetaLabel(spec)}
                   </span>
                 </DropdownMenuItem>
               );
