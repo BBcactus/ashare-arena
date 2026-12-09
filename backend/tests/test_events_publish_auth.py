@@ -10,7 +10,9 @@
 - `origin` 由服务端按凭证推导：agent → `agent:{id}`，owner → `human:owner:main`；
   请求体里的 `origin` 只用于发现伪造尝试（打 warning），不落库；
 - 成功发布在同一事务写 `audit_log`（`action=event.publish`）；401/403 在依赖层拦截，
-  不落审计。
+  不落审计；
+- 同 `dedupe_key` 重复发布不新建事件（响应 `deduped=true`、审计 `detail.created=false`），
+  响应 `origin` 仍是**本次调用方**的推导值，不回显首次发布者的 origin。
 """
 from __future__ import annotations
 
@@ -239,6 +241,7 @@ async def test_successful_publish_writes_audit_row(
         "event_id": response.json()["data"]["event_id"],
         "type": "agent.self_trigger",
         "origin": f"agent:{agent.agent_id}",
+        "created": True,
     }
 
 
@@ -254,6 +257,45 @@ async def test_agent_cannot_forge_human_origin(
 
     assert response.status_code == 200, response.text
     assert response.json()["data"]["origin"] == f"agent:{agent.agent_id}"
+    assert await _stored_origin(body["dedupe_key"]) == f"agent:{agent.agent_id}"
+
+
+async def test_dedupe_hit_marks_created_false_and_returns_publisher_origin(
+    api_client: AsyncClient, agent: AgentFixture, monkeypatch
+) -> None:
+    """同 dedupe_key 重复发布：事件不新建，响应 origin 仍是本次调用方的推导值。
+
+    第二次用 owner key 发同一个 key（跨凭证才会暴露「回显首次发布者 origin」的
+    缺陷）：`event` 行归首次的 agent，但响应里的 origin 描述的是本次调用方。
+    """
+    monkeypatch.setattr(settings, "zt_owner_key", OWNER_KEY)
+    body = _body(agent, origin=None)
+
+    first = await api_client.post(
+        "/api/v1/events", json=body, headers=_key_headers(agent)
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["data"]["deduped"] is False
+
+    second_body = dict(body, trace_id=f"{DEDUPE_PREFIX}trace-{uuid.uuid4().hex}")
+    second = await api_client.post(
+        "/api/v1/events", json=second_body, headers={"X-ZT-Key": OWNER_KEY}
+    )
+
+    assert second.status_code == 200, second.text
+    data = second.json()["data"]
+    assert data["deduped"] is True
+    assert data["event_id"] == first.json()["data"]["event_id"]
+    assert data["origin"] == OWNER_ORIGIN
+    rows = await _audit_rows(second_body["trace_id"])
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["actor_type"] == "owner"
+    assert row["actor_id"] == "owner:main"
+    assert row["detail"]["created"] is False
+    assert row["detail"]["event_id"] == data["event_id"]
+    assert row["detail"]["origin"] == OWNER_ORIGIN
+    # 事件事实本身不变：落库 origin 仍是首次发布者，响应不改变已发生的事实。
     assert await _stored_origin(body["dedupe_key"]) == f"agent:{agent.agent_id}"
 
 

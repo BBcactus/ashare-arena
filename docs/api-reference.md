@@ -504,7 +504,7 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/events` | 发布事件（未注册 type 报 422；agent 不能发 `schedule.*`）。**写通道必须显式凭证**：agent apikey（`Authorization: Bearer zt_...`）或 owner key（`X-ZT-Key`），匿名 401（`api_auth_required=false` 也一样）；`origin` 由服务端推导（agent → `agent:{id}`，owner key → `human:owner:main`），请求体 `origin` 忽略；响应含推导后的 `origin` |
+| POST | `/events` | 发布事件（未注册 type 报 422；agent 不能发 `schedule.*`）。**写通道必须显式凭证**：agent apikey（`Authorization: Bearer zt_...`）或 owner key（`X-ZT-Key`），匿名 401（`api_auth_required=false` 也一样）；`origin` 由服务端推导（agent → `agent:{id}`，owner key → `human:owner:main`），请求体 `origin` 忽略；响应含推导后的 `origin`。同 `dedupe_key` 重复发布返回 `deduped=true`（事件不新建、不重复入队），`event_id` 指向首次事件，响应 `origin` 仍是**本次调用方**的推导值；审计 `detail.created` 标记本次是否新建 |
 | GET | `/events?types=&subject_type=&subject_id=&since=&limit=` | 事件流查询（可重放、可审计）。**按 agent 身份读时只返回「与自己有关」的事件**：`subject_type='agent'` 是别人、或 `payload.agent_id` 点名的不是自己 → 不返回；市场/交易/风控等公共事件照常返回 |
 | GET | `/events/{event_id}?trace_limit=50` | 单条事件详情 + 同 `trace_id` 上下游链路 `{event, chain, agent_id}`（活动流详情面板用） |
 | GET | `/agent/events/stream?agent_id=` | SSE 唤醒推送（listener 长连接，2s 心跳） |

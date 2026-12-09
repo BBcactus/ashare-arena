@@ -174,7 +174,9 @@ async def publish_event(body: PublishEventBody, publisher: EventPublisherDep):
 
     匿名一律 401，**与 `api_auth_required` 无关**——读接口的 dev 回落不扩到写通道。
     agent apikey → `agent:{id}`；owner key → `human:owner:main`。请求体里的 `origin`
-    只用来发现伪造尝试（打 warning），不参与落库。
+    只用来发现伪造尝试（打 warning），不参与落库。同 `dedupe_key` 重复发布不新建事件
+    （响应 `deduped=true`、审计 `detail.created=false`），响应 `origin` 仍是本次调用方
+    的推导值；审计 `detail.created` 标记本次是否真的新建。
     """
     if body.origin is not None and body.origin != publisher.origin:
         logger.warning(
@@ -216,6 +218,9 @@ async def publish_event(body: PublishEventBody, publisher: EventPublisherDep):
                     "event_id": receipt.event.id,
                     "type": body.type,
                     "origin": publisher.origin,
+                    # 去重命中时事件不新建：与 admin 发布审计同口径，调用方可据此区分
+                    # 「真的产生了事件」和「被已有 dedupe_key 幂等吸收」。
+                    "created": receipt.created,
                 },
             ),
         )
@@ -225,7 +230,9 @@ async def publish_event(body: PublishEventBody, publisher: EventPublisherDep):
             "type": receipt.event.type,
             "severity": receipt.event.severity,
             "dedupe_key": receipt.event.dedupe_key,
-            "origin": receipt.event.origin,
+            # origin 描述「本次调用方是谁」而非事件归属：去重命中时 event 行属于首次
+            # 发布者，回显它的 origin 会让本次调用方看到别人的身份。
+            "origin": publisher.origin,
             "deduped": not receipt.created,
             "woken_agents": receipt.woken_agents,
             "batched_agents": receipt.batched_agents,
