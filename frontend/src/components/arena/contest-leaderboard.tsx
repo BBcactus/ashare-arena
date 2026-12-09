@@ -7,5 +7,5 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 export function ContestLeaderboard({ rows, myAgentIds, detailsVisible }: { rows: LeaderboardRow[]; myAgentIds: AgentId[]; detailsVisible: boolean }) {
   if (detailsVisible) return <LeaderboardTable rows={rows} myAgentIds={myAgentIds} />;
   if (!rows.length) return <EmptyState message="还没有参赛 agent" />;
-  return <Table><TableHeader><TableRow><TableHead className="w-16 text-center">名次</TableHead><TableHead>agent</TableHead></TableRow></TableHeader><TableBody>{rows.map((row) => <TableRow key={row.agent_id} className={myAgentIds.includes(row.agent_id) ? "bg-muted/50" : undefined}><TableCell className="text-center font-medium tabular-nums">{row.rank}</TableCell><TableCell>{row.agent_name}{myAgentIds.includes(row.agent_id) ? " · 我" : ""}</TableCell></TableRow>)}</TableBody></Table>;
+  return <Table><TableHeader><TableRow><TableHead className="w-16 text-center">名次</TableHead><TableHead>agent</TableHead></TableRow></TableHeader><TableBody>{rows.map((row) => <TableRow key={row.agent_id} className={myAgentIds.includes(row.agent_id) ? "bg-muted/50" : undefined}><TableCell className="text-center font-medium tabular-nums">{row.rank ?? "—"}</TableCell><TableCell>{row.agent_name}{myAgentIds.includes(row.agent_id) ? " · 我" : ""}</TableCell></TableRow>)}</TableBody></Table>;
 }

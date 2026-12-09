@@ -2830,6 +2830,8 @@ async def contest_withdraw(
     "返回：fact.items[]（agent_id/rank/return_pct/equity/bust/prize/positions/positions_detail）、"
     "fact.visibility（可见性口径）。盘中按实时收益排名，别人持仓只给 positions 数量、"
     "positions_detail 为 null；收盘后（或赛事已定格）才给明细。自己的持仓用 position_query 看，实时可见。"
+    "已结算/已结束/已取消的赛事读赛末冻结快照（leaderboard_snapshot）：名次/收益/净值定格，"
+    "不再随行情变化；没有快照的报名不占名次、不给奖金（rank/prize 为 null），已淘汰者不因账户回升复活。"
     "失败：空榜单表示还没有有效账户快照，不是没选手。"
 )
 async def contest_leaderboard(
