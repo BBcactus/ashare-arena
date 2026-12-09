@@ -1,4 +1,6 @@
-"""S8 选股性能基准：5931 只 × 10 条件 × `order_by vol_mult_20 desc`。
+"""选股性能基准：5931 只 × 10 条件 × `order_by vol_mult_20 desc`。
+
+`--sector` 追加一条板块聚合条件（S9），验证板块字段进查询后 P95 仍 <3s。
 
 门禁：P95 < 3s（10 次实测）。基准走和线上完全相同的链路（`ScreenQuery` +
 `SqlScreenMarket`），不是裸 SQL；每次执行都重新装载一次横截面，含物化表读与
@@ -7,6 +9,7 @@
 用法（在 `backend/` 下）：
     .venv/Scripts/python.exe -m scripts.bench_screen
     .venv/Scripts/python.exe -m scripts.bench_screen --runs 10 --limit 50
+    .venv/Scripts/python.exe -m scripts.bench_screen --sector
 """
 from __future__ import annotations
 
@@ -43,18 +46,27 @@ CONDITIONS = {
     ]
 }
 
+#: S9 板块聚合条件：所属概念当日跌幅不超过 5%（null 不命中，与线上三值语义一致）。
+SECTOR_CONDITION = {"field": "sector_change_pct", "op": ">=", "value": -0.05}
+SECTOR_INCLUDE = ["sector_change_pct", "sector_rank", "sector_crowd"]
+
 
 def _p95(values: list[float]) -> float:
     ordered = sorted(values)
     return ordered[max(0, math.ceil(0.95 * len(ordered)) - 1)]
 
 
-async def _run(*, trade_date: date | None, runs: int, limit: int) -> int:
+async def _run(*, trade_date: date | None, runs: int, limit: int, sector: bool) -> int:
+    where = CONDITIONS
+    include = ["vol_mult_20", "box_amp_20", "box_days_20", "rank_vol_mult_20"]
+    if sector:
+        where = {"and": [*CONDITIONS["and"], SECTOR_CONDITION]}
+        include = [*include, *SECTOR_INCLUDE]
     payload = {
         "trade_date": trade_date.isoformat() if trade_date else None,
-        "where": CONDITIONS,
+        "where": where,
         "order_by": [{"field": "vol_mult_20", "dir": "desc"}],
-        "include": ["vol_mult_20", "box_amp_20", "box_days_20", "rank_vol_mult_20"],
+        "include": include,
         "limit": limit,
     }
     async with session_scope() as session:
@@ -62,6 +74,7 @@ async def _run(*, trade_date: date | None, runs: int, limit: int) -> int:
         warmup = await query.execute(payload)
         print(
             f"universe={warmup.fact['universe_count']} "
+            f"conditions={len(where['and'])} "
             f"matched={warmup.fact['matched_count']} "
             f"trade_date={warmup.fact['trade_date']}"
         )
@@ -91,8 +104,20 @@ def main() -> int:
         default=None,
         help="扫描日（缺省=最新交易日）",
     )
+    parser.add_argument(
+        "--sector",
+        action="store_true",
+        help="追加板块聚合条件（S9），共 11 个条件",
+    )
     args = parser.parse_args()
-    return asyncio.run(_run(trade_date=args.date, runs=args.runs, limit=args.limit))
+    return asyncio.run(
+        _run(
+            trade_date=args.date,
+            runs=args.runs,
+            limit=args.limit,
+            sector=args.sector,
+        )
+    )
 
 
 if __name__ == "__main__":

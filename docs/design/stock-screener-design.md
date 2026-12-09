@@ -1339,6 +1339,8 @@ flowchart TD
 
 > **S8 落地记录（2026-12-10）**：已按 §8.2 做「配置驱动指标注册表 + 时序/排名求值 + 物化 `fact_indicator_daily` + screen 集成」，45→87 字段，`scripts/bench_screen.py` 实测 5931 只 / 10 条件 / P95 1527ms。两处与本表原验收口径的差异：① 本片未开放 `expr`（自由表达式），因此「放量突破箱体上沿」这类**字段对字段比较**只能写成近似条件，`screen_dsl` 的函数式表达式仍待后续片；② 验收写「250 日窗口 P95 ≤3s」，注册表窗口当前到 60 日，250 日窗口未注册（`indicator.window_not_registered`）。详见 `docs/changelog.md` S8 段。
 
+> **S9 落地记录（2026-12-10）**：已按 §8.2 把「个股所属板块的行情」做成 `screen_query` 的普通字段。① 5 个字段 `sector_change_pct` / `sector_zt_count` / `sector_main_net` / `sector_crowd` / `sector_rank` 是 `sector_agg` 类型注册项，默认取**命中概念里当日涨幅最高**的板块（找发酵），查询级参数 `sector_kind`+`sector_name` 可锁定；显式名字不存在回 `indicator.sector_ambiguous`。② 成分按扫描日快照（`sector_member_snapshot` 中 ≤ trade_date 的最新一批）算，无快照才回落当前名单并在 `missing` 标 `sector.membership_as_of_today`；pytest 覆盖「加入板块前不命中」。③ `sector_crowd` 读侧用 `sector_daily.share / 近 5 日均值` 现算（上游 `crowd` 列恒 NULL）、`sector_zt_count` 用 `zt_pool ∩ 成分` 现算（`sector_daily.zt_count` 恒 NULL）、`sector_main_net` 取 `sector_flow_daily`。④ 迁移从原计划的 `20261283_screen_join_idx` 收成 `20261282_sector_member_code_idx`（`sector_daily`/`sector_flow_daily` 的日期索引早已存在）。⑤ `bench_screen.py --sector` 实测 5931 只 / 11 条件 / P95 1794.9ms；000888 复算见 changelog。⑥ 本片未做 S10 与 `rank_{field}_in_sector`（留 S12）。
+
 ### 8.3 门禁（每片交付前本机跑）
 
 ```bash

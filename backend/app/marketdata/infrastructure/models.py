@@ -384,6 +384,7 @@ class SectorMember(Base):
     """板块成分股（概念板块是重叠标签，一只股票可属多个板块）。"""
 
     __tablename__ = "sector_member"
+    __table_args__ = (Index("ix_sector_member_code", "code"),)
     source: Mapped[str | None] = mapped_column(TEXT)  # P3 来源标记：旧行为 NULL
 
     board_code: Mapped[str] = mapped_column(TEXT, primary_key=True)

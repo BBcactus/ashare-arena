@@ -12,22 +12,31 @@
   `dim_stock_status_history` 覆盖 trade_date 的区间，缺历史时退回 `securities.is_st`。
 - 行业取「成员数最多的那个行业板块」（并列按 board_code 升序）；概念保留全部，
   `in_dynamic_sector` 按 `DYNAMIC_SECTOR_KEYWORDS` 判断。
+- 板块聚合（`sector_*`）：默认取命中概念板块里当日涨幅最高的那个（找发酵）；
+  `sector_kind` / `sector_name` 可锁定具体板块。历史日期用
+  `sector_member_snapshot` 里 <= trade_date 的最新一批成分算，避免用今天的成分
+  回溯（未来函数）；完全没有快照的早期日期才回落当前名单并打 fallback 标记。
 """
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import date
 from typing import Any
 
 from sqlalchemy import Date, Integer, column, func, select, table
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.analysis.application.screen_query import ScreenUniverse
-from app.analysis.domain.indicators import MATERIALIZED_SPECS, compute_cross_ranks
+from app.analysis.application.screen_query import ScreenUniverse, SectorScope
+from app.analysis.domain.indicators import (
+    MATERIALIZED_SPECS,
+    compute_cross_ranks,
+    rank_values,
+)
 from app.analysis.domain.screen_fields import DYNAMIC_SECTOR_KEYWORDS
 from app.analysis.infrastructure.indicator_table import FACT_INDICATOR as _FACT_INDICATOR
 from app.shared.infra.columns import AMOUNT, ID, PRICE, RATIO, TEXT, TZ
+from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.time import to_cn
 from app.shared.kernel.trading_rules import board_of, limit_pct
 
@@ -35,6 +44,8 @@ from app.shared.kernel.trading_rules import board_of, limit_pct
 _MIN_LOOKBACK = 6
 # 涨跌幅比较容差：Numeric(7,4) 落库四舍五入后与理论涨跌停比例可能差一点。
 _LIMIT_TOL = 0.0005
+# 板块拥挤度 = 当日成交占比 / 近 N 日均值；与采集口径（sector_daily.crowd）一致。
+_CROWD_WINDOW = 5
 
 _KLINE = table(
     "kline_daily",
@@ -120,6 +131,27 @@ _SECTOR_META = table(
     column("kind", TEXT),
     column("board_name", TEXT),
 )
+_SECTOR_DAILY = table(
+    "sector_daily",
+    column("board_code", TEXT),
+    column("trade_date", Date),
+    column("share", RATIO),
+    column("crowd", RATIO),
+    column("main_net", AMOUNT),
+)
+_SECTOR_FLOW = table(
+    "sector_flow_daily",
+    column("board_code", TEXT),
+    column("trade_date", Date),
+    column("change_pct", RATIO),
+    column("main_net", AMOUNT),
+)
+_SECTOR_SNAPSHOT = table(
+    "sector_member_snapshot",
+    column("board_code", TEXT),
+    column("snapshot_date", Date),
+    column("code", TEXT),
+)
 #: 可选数据源的表名探测：迁移没升到位的库缺表时按「数据源未接入」降级，
 #: 不把 `relation ... does not exist` 抛成 500（字段目录里对应字段直接不可用）。
 _PG_CLASS = table("pg_class", column("relname", TEXT))
@@ -133,6 +165,9 @@ _OPTIONAL_TABLES: tuple[str, ...] = (
     "dim_stock_status_history",
     "sector_member",
     "sector_meta",
+    "sector_daily",
+    "sector_flow_daily",
+    "sector_member_snapshot",
     "fact_indicator_daily",
 )
 
@@ -175,7 +210,13 @@ class SqlScreenMarket:
         )
         return set(found.scalars().all())
 
-    async def load(self, trade_date: date, *, is_exact_date: bool) -> ScreenUniverse | None:
+    async def load(
+        self,
+        trade_date: date,
+        *,
+        is_exact_date: bool,
+        sector: SectorScope | None = None,
+    ) -> ScreenUniverse | None:
         dates = list(
             (
                 await self._session.execute(
@@ -410,6 +451,14 @@ class SqlScreenMarket:
         ]
         # 截面排名（rank_*/pct_rank_*）依赖当日全市场，查询时算，不落库。
         compute_cross_ranks(rows)
+        sector_fallback = False
+        if sector is not None:
+            sector_values, sector_fallback = await self._load_sector(
+                trade_date, sector, existing
+            )
+            blanks = _sector_blanks(sector.kind)
+            for built in rows:
+                built.update(sector_values.get(built["code"], blanks))
         availability = {
             "securities": True,
             "kline_daily": market_has_bar,
@@ -421,6 +470,8 @@ class SqlScreenMarket:
             "zb_pool": zb_ready,
             "dt_pool": "dt_pool" in existing,
             "sector_member": {"sector_member", "sector_meta"} <= existing,
+            "sector_daily": "sector_daily" in existing,
+            "sector_flow_daily": "sector_flow_daily" in existing,
             # 表在 = 字段目录可用；当日有没有物化行由 indicators_ready 单独表达。
             "fact_indicator_daily": "fact_indicator_daily" in existing,
         }
@@ -431,7 +482,258 @@ class SqlScreenMarket:
             availability=availability,
             data_version=_version(trade_date, rows),
             indicators_ready=bool(indicators),
+            sector_membership_fallback=sector_fallback,
         )
+
+    async def _load_sector(
+        self, trade_date: date, sector: SectorScope, existing: set[str]
+    ) -> tuple[dict[str, dict[str, Any]], bool]:
+        """每只股票「所属板块」的聚合字段（`sector_*`）。
+
+        - 多概念默认取当日涨幅最高的板块（找发酵）；显式 `sector_name` 锁定时只算
+          那一个板块，锁定的名字在对应 kind 下不存在 → `indicator.sector_ambiguous`。
+        - 成分按扫描日的快照算（见 `_sector_membership`），返回值第二项表示是否
+          回落到了「当前名单」（是则应用层会打 `sector.membership_as_of_today`）。
+        - 板块行情全空时字段为 None（应用层记 `sector_missing` 进 missing），不补 0。
+        """
+        if not {"sector_member", "sector_meta", "sector_flow_daily"} <= existing:
+            return {}, False
+        names = {
+            row.board_code: row.board_name
+            for row in (
+                await self._session.execute(
+                    select(_SECTOR_META.c.board_code, _SECTOR_META.c.board_name).where(
+                        _SECTOR_META.c.kind == sector.kind
+                    )
+                )
+            ).all()
+        }
+        if sector.name is not None:
+            names = {code: name for code, name in names.items() if name == sector.name}
+            if not names:
+                found = sorted(
+                    {
+                        row
+                        for row in (
+                            await self._session.execute(
+                                select(_SECTOR_META.c.kind)
+                                .where(_SECTOR_META.c.board_name == sector.name)
+                                .distinct()
+                            )
+                        )
+                        .scalars()
+                        .all()
+                        if row
+                    }
+                )
+                raise InvalidArgument(
+                    f"板块 {sector.name!r} 在 kind={sector.kind} 下不存在"
+                    "（indicator.sector_ambiguous）",
+                    code="indicator.sector_ambiguous",
+                    detail={
+                        "sector_name": sector.name,
+                        "sector_kind": sector.kind,
+                        "found_kinds": found,
+                    },
+                )
+        boards = set(names)
+        if not boards:
+            return {}, False
+
+        membership, fallback = await self._sector_membership(trade_date, boards, existing)
+        metrics = await self._sector_board_metrics(trade_date, sector.kind, existing)
+        boards_by_code: dict[str, set[str]] = {}
+        for member in membership:
+            boards_by_code.setdefault(member.code, set()).add(member.board_code)
+
+        # 涨停家数 = zt_pool ∩ 当日成分现算（sector_daily.zt_count 上游恒 NULL）。
+        if "zt_pool" in existing:
+            zt_codes = set(
+                (
+                    await self._session.execute(
+                        select(_ZT_POOL.c.code).where(_ZT_POOL.c.trade_date == trade_date)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for code, member_boards in boards_by_code.items():
+                if code not in zt_codes:
+                    continue
+                for board_code in member_boards:
+                    item = metrics.setdefault(board_code, _board_metrics())
+                    item["zt_count"] = (item["zt_count"] or 0) + 1
+            for board_code in boards:
+                item = metrics.setdefault(board_code, _board_metrics())
+                item["zt_count"] = item["zt_count"] or 0
+
+        values: dict[str, dict[str, Any]] = {}
+        for code, member_boards in boards_by_code.items():
+            chosen = _pick_sector(sorted(member_boards), metrics)
+            item = metrics.get(chosen, _board_metrics()) if chosen else _board_metrics()
+            board_name = names.get(chosen) if chosen else None
+            values[code] = {
+                "sector_change_pct": item["change_pct"],
+                "sector_zt_count": item["zt_count"],
+                "sector_main_net": item["main_net"],
+                "sector_crowd": item["crowd"],
+                "sector_rank": item["rank"],
+                "_sector_kind": sector.kind,
+                "_sector_name": board_name,
+                "_sector_dynamic": _is_dynamic_sector(board_name),
+            }
+        return values, fallback
+
+    async def _sector_membership(
+        self, trade_date: date, boards: set[str], existing: set[str]
+    ) -> tuple[list[Any], bool]:
+        """扫描日的板块成分：`sector_member_snapshot` 里 <= trade_date 的最新一批。
+
+        没有快照的早期日期才回落 `sector_member`（当前名单）并返回 `fallback=True`
+        ——历史成分不可知时必须显式告诉调用方，而不是静默假装名单没变。
+        """
+        if "sector_member_snapshot" in existing:
+            latest = await self._session.scalar(
+                select(func.max(_SECTOR_SNAPSHOT.c.snapshot_date)).where(
+                    _SECTOR_SNAPSHOT.c.snapshot_date <= trade_date
+                )
+            )
+            if latest is not None:
+                rows = (
+                    await self._session.execute(
+                        select(_SECTOR_SNAPSHOT.c.board_code, _SECTOR_SNAPSHOT.c.code).where(
+                            _SECTOR_SNAPSHOT.c.snapshot_date == latest,
+                            _SECTOR_SNAPSHOT.c.board_code.in_(boards),
+                        )
+                    )
+                ).all()
+                return list(rows), False
+        rows = (
+            await self._session.execute(
+                select(_SECTOR_MEMBER.c.board_code, _SECTOR_MEMBER.c.code).where(
+                    _SECTOR_MEMBER.c.board_code.in_(boards)
+                )
+            )
+        ).all()
+        return list(rows), True
+
+    async def _sector_board_metrics(
+        self, trade_date: date, kind: str, existing: set[str]
+    ) -> dict[str, dict[str, Any]]:
+        """同 kind 全部板块当日的行情：涨幅 / 主力净额 / 拥挤度 / 涨幅名次。"""
+        metrics: dict[str, dict[str, Any]] = {}
+
+        def slot(board_code: str) -> dict[str, Any]:
+            return metrics.setdefault(board_code, _board_metrics())
+
+        if "sector_flow_daily" in existing:
+            for row in (
+                await self._session.execute(
+                    select(
+                        _SECTOR_FLOW.c.board_code,
+                        _SECTOR_FLOW.c.change_pct,
+                        _SECTOR_FLOW.c.main_net,
+                    )
+                    .select_from(
+                        _SECTOR_FLOW.join(
+                            _SECTOR_META,
+                            _SECTOR_META.c.board_code == _SECTOR_FLOW.c.board_code,
+                        )
+                    )
+                    .where(
+                        _SECTOR_FLOW.c.trade_date == trade_date,
+                        _SECTOR_META.c.kind == kind,
+                    )
+                )
+            ).all():
+                item = slot(row.board_code)
+                item["change_pct"] = _as_float(row.change_pct)
+                item["main_net"] = _as_float(row.main_net)
+        if "sector_daily" in existing:
+            for row in (
+                await self._session.execute(
+                    select(
+                        _SECTOR_DAILY.c.board_code,
+                        _SECTOR_DAILY.c.crowd,
+                        _SECTOR_DAILY.c.main_net,
+                    )
+                    .select_from(
+                        _SECTOR_DAILY.join(
+                            _SECTOR_META,
+                            _SECTOR_META.c.board_code == _SECTOR_DAILY.c.board_code,
+                        )
+                    )
+                    .where(
+                        _SECTOR_DAILY.c.trade_date == trade_date,
+                        _SECTOR_META.c.kind == kind,
+                    )
+                )
+            ).all():
+                item = slot(row.board_code)
+                if item["main_net"] is None:
+                    item["main_net"] = _as_float(row.main_net)
+                item["crowd"] = _as_float(row.crowd)
+            await self._fill_crowd_from_share(trade_date, kind, slot)
+
+        for board_code, rank in rank_values(
+            {
+                board_code: item["change_pct"]
+                for board_code, item in metrics.items()
+                if item["change_pct"] is not None
+            }
+        ).items():
+            metrics[board_code]["rank"] = rank
+        return metrics
+
+    async def _fill_crowd_from_share(
+        self, trade_date: date, kind: str, slot: Callable[[str], dict[str, Any]]
+    ) -> None:
+        """`sector_daily.crowd` 上游恒 NULL，按 share / 近 5 日均值现算同一口径。"""
+        dates = list(
+            (
+                await self._session.execute(
+                    select(_SECTOR_DAILY.c.trade_date)
+                    .distinct()
+                    .where(_SECTOR_DAILY.c.trade_date <= trade_date)
+                    .order_by(_SECTOR_DAILY.c.trade_date.desc())
+                    .limit(_CROWD_WINDOW)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if len(dates) < _CROWD_WINDOW or dates[0] != trade_date:
+            return
+        shares: dict[str, dict[date, float]] = {}
+        for row in (
+            await self._session.execute(
+                select(
+                    _SECTOR_DAILY.c.board_code,
+                    _SECTOR_DAILY.c.trade_date,
+                    _SECTOR_DAILY.c.share,
+                )
+                .select_from(
+                    _SECTOR_DAILY.join(
+                        _SECTOR_META,
+                        _SECTOR_META.c.board_code == _SECTOR_DAILY.c.board_code,
+                    )
+                )
+                .where(
+                    _SECTOR_DAILY.c.trade_date.in_(dates),
+                    _SECTOR_META.c.kind == kind,
+                )
+            )
+        ).all():
+            share = _as_float(row.share)
+            if share is not None:
+                shares.setdefault(row.board_code, {})[row.trade_date] = share
+        for board_code, by_date in shares.items():
+            if len(by_date) < _CROWD_WINDOW:
+                continue
+            mean = sum(by_date.values()) / _CROWD_WINDOW
+            today_share = by_date.get(trade_date)
+            if mean > 0 and today_share is not None:
+                slot(board_code)["crowd"] = today_share / mean
 
     def _build_row(
         self,
@@ -558,6 +860,46 @@ class SqlScreenMarket:
             raw = getattr(indicator, spec.id) if indicator is not None else None
             row[spec.id] = _as_int(raw) if spec.dtype == "int" else _as_float(raw)
         return row
+
+
+def _board_metrics() -> dict[str, Any]:
+    return {
+        "change_pct": None,
+        "zt_count": None,
+        "main_net": None,
+        "crowd": None,
+        "rank": None,
+    }
+
+
+def _pick_sector(boards: Sequence[str], metrics: dict[str, dict[str, Any]]) -> str | None:
+    """命中板块里取当日涨幅最高的一个；都没有行情时取 board_code 最小的。"""
+    if not boards:
+        return None
+    quoted = [code for code in boards if metrics.get(code, {}).get("change_pct") is not None]
+    if not quoted:
+        return boards[0]
+    return min(quoted, key=lambda code: (-metrics[code]["change_pct"], code))
+
+
+def _is_dynamic_sector(name: str | None) -> bool:
+    if name is None:
+        return False
+    return any(keyword in name for keyword in DYNAMIC_SECTOR_KEYWORDS)
+
+
+def _sector_blanks(kind: str) -> dict[str, Any]:
+    """没命中任何板块的股票的板块字段（null 而不是 0）。"""
+    return {
+        "sector_change_pct": None,
+        "sector_zt_count": None,
+        "sector_main_net": None,
+        "sector_crowd": None,
+        "sector_rank": None,
+        "_sector_kind": kind,
+        "_sector_name": None,
+        "_sector_dynamic": False,
+    }
 
 
 def _primary_industry(rows: Sequence[Any]) -> dict[str, str]:

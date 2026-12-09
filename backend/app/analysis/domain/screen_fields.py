@@ -14,9 +14,10 @@
   行业/概念走 `industry` / `concept` 字段。
 
 P0 只登记 column 源。P1 由 `analysis/domain/indicators.py` 的注册表生成
-（时序窗口 / 截面排名），`source.kind` 为 `materialized`（读 `fact_indicator_daily`）
-或 `cross_section`（当日全市场排名，查询时算），`params` 带 `window/min_bars/null_policy`。
-`expr`（自由表达式）与 `sector_agg`（板块聚合）仍分别归 S9/S10。
+（时序窗口 / 截面排名 / 板块聚合），`source.kind` 为 `materialized`（读
+`fact_indicator_daily`）、`cross_section`（当日全市场排名，查询时算）或
+`sector_agg`（板块联表，查询时装配），`params` 带 `window/min_bars/null_policy`。
+`expr`（自由表达式）仍归后续切片。
 """
 from __future__ import annotations
 
@@ -198,6 +199,14 @@ class FieldSpec:
             params["null_policy"] = self.null_policy
         if self.indicator_type:
             params["indicator_type"] = self.indicator_type
+        if self.source_kind == "sector_agg":
+            # 板块字段共用一套板块选择口径：默认概念，可用查询级参数锁定具体板块。
+            params["sector"] = {
+                "kind_default": "concept",
+                "kind_enum": ["concept", "industry"],
+                "lock_keys": ["sector_kind", "sector_name"],
+                "pick": "max_change_pct",
+            }
         if self.multiple:
             params["multiple"] = True
         if self.enum:
@@ -374,11 +383,26 @@ P0_FIELD_SPECS: Final[tuple[FieldSpec, ...]] = (
 )
 
 #: P1：由指标注册表生成（顺序即注册表顺序）。新增指标只改 indicators.py。
-_INDICATOR_TYPES: Final[dict[str, str]] = {"number": "number", "ratio": "ratio", "int": "int"}
+_INDICATOR_TYPES: Final[dict[str, str]] = {
+    "number": "number",
+    "ratio": "ratio",
+    "int": "int",
+    "money": "money",
+}
 
 
 def _indicator_field(spec: IndicatorSpec) -> FieldSpec:
     derived = spec.type == "cross_rank"
+    sector = spec.type == "sector_agg"
+    if sector:
+        source_table = "sector_flow_daily"
+        source_kind = "sector_agg"
+    elif derived:
+        source_table = spec.source_tables[0]
+        source_kind = "cross_section"
+    else:
+        source_table = "fact_indicator_daily"
+        source_kind = "materialized"
     return FieldSpec(
         name=spec.id,
         label=spec.label,
@@ -386,21 +410,21 @@ def _indicator_field(spec: IndicatorSpec) -> FieldSpec:
         type=_INDICATOR_TYPES[spec.dtype],
         unit=spec.unit,
         # 物化指标从 fact_indicator_daily 读（源表清单在 source_tables 里留档）；
-        # 截面排名只要当日行，按基字段的来源表判可用。
-        source_table="fact_indicator_daily" if not derived else spec.source_tables[0],
-        source_column=None if derived else spec.id,
+        # 截面排名只要当日行，按基字段的来源表判可用；板块聚合查时联表，无物理列。
+        source_table=source_table,
+        source_column=None if (derived or sector) else spec.id,
         phase="P1",
         queryable=True,
         sortable=True,
         groupable=False,
-        multiple=spec.id.startswith("vol_mult_"),
+        multiple=spec.unit == "multiple" or spec.id.startswith("vol_mult_"),
         description=spec.description,
         window=spec.window,
-        min_bars=None if derived else spec.min_bars,
+        min_bars=None if (derived or sector) else spec.min_bars,
         null_policy=spec.null_policy,
         source_tables=spec.source_tables,
         indicator_type=spec.type,
-        source_kind="cross_section" if derived else "materialized",
+        source_kind=source_kind,
     )
 
 

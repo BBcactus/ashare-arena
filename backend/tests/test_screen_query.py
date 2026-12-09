@@ -11,6 +11,7 @@ from app.analysis.application.screen_query import (
     ScreenMarketPort,
     ScreenQuery,
     ScreenUniverse,
+    SectorScope,
     fields_catalog,
 )
 from app.shared.kernel.errors import InvalidArgument
@@ -59,9 +60,11 @@ class FakeMarket(ScreenMarketPort):
         *,
         resolved: date | None = DAY,
         availability: dict[str, bool] | None = None,
+        sector_fallback: bool = False,
     ) -> None:
         self.rows = rows
         self.resolved = resolved
+        self.sector_fallback = sector_fallback
         self.availability = availability or {
             "kline_daily": True,
             "stock_flow": True,
@@ -69,14 +72,24 @@ class FakeMarket(ScreenMarketPort):
             "zt_pool": True,
             "securities": True,
             "sector_member": True,
+            "sector_flow_daily": True,
+            "sector_daily": True,
         }
         self.loaded: list[tuple[date, bool]] = []
+        self.sectors: list[SectorScope | None] = []
 
     async def resolve_trade_date(self, requested: date | None) -> date | None:
         return self.resolved
 
-    async def load(self, trade_date: date, *, is_exact_date: bool) -> ScreenUniverse | None:
+    async def load(
+        self,
+        trade_date: date,
+        *,
+        is_exact_date: bool,
+        sector: SectorScope | None = None,
+    ) -> ScreenUniverse | None:
         self.loaded.append((trade_date, is_exact_date))
+        self.sectors.append(sector)
         if self.resolved is None:
             return None
         return ScreenUniverse(
@@ -85,6 +98,7 @@ class FakeMarket(ScreenMarketPort):
             rows=list(self.rows),
             availability=dict(self.availability),
             data_version="abc123",
+            sector_membership_fallback=self.sector_fallback,
         )
 
 
@@ -339,3 +353,105 @@ async def test_rest_query_validates_before_touching_db(api_client: AsyncClient) 
     body = response.json()
     assert body["data"]["code"] == "screen.invalid_field"
     assert body["data"]["detail"]["expected"]
+
+
+# ---------------------------------------------------------------------------
+# 板块聚合（S9）：查询级参数、锁定板块、动态标记、缺数据不补 0
+# ---------------------------------------------------------------------------
+
+
+async def test_sector_scope_is_parsed_and_forwarded_to_loader() -> None:
+    market = FakeMarket([_row("600001", sector_change_pct=0.02)])
+    await _execute(
+        market,
+        {
+            "sector_kind": "industry",
+            "sector_name": "银行",
+            "where": {"field": "sector_change_pct", "op": ">=", "value": 0.01},
+        },
+    )
+    assert market.sectors[-1] == SectorScope(kind="industry", name="银行")
+
+
+async def test_sector_fields_do_not_load_sector_data_when_unused() -> None:
+    market = FakeMarket([_row("600001")])
+    await _execute(market, {"where": {"field": "is_st", "op": "=", "value": False}})
+    assert market.sectors[-1] is None
+
+
+async def test_sector_kind_must_be_concept_or_industry() -> None:
+    with pytest.raises(InvalidArgument) as excinfo:
+        await _execute(FakeMarket([_row("600001")]), {"sector_kind": "theme"})
+    assert excinfo.value.code == "screen.type_mismatch"
+
+
+async def test_sector_fields_render_picked_board_and_dynamic_flag() -> None:
+    market = FakeMarket(
+        [
+            _row(
+                "600001",
+                sector_change_pct=0.014,
+                sector_zt_count=3,
+                sector_main_net=1.2e8,
+                sector_crowd=1.4,
+                sector_rank=5,
+                _sector_kind="concept",
+                _sector_name="昨日涨停",
+                _sector_dynamic=True,
+            )
+        ]
+    )
+    fact = await _execute(
+        market,
+        {
+            "include": [
+                "sector_change_pct",
+                "sector_zt_count",
+                "sector_main_net",
+                "sector_crowd",
+                "sector_rank",
+            ]
+        },
+    )
+    item = fact["items"][0]
+    assert item["sector_change_pct"] == pytest.approx(0.014)
+    assert item["sector_rank"] == 5
+    meta = item["indicators"]["sector_change_pct"]
+    assert meta["value"] == pytest.approx(0.014)
+    assert meta["window"] is None
+    assert meta["as_of"].startswith(DAY.isoformat())
+    assert meta["sector_kind"] == "concept"
+    assert meta["sector_name"] == "昨日涨停"
+    assert meta["dynamic"] is True
+
+
+async def test_null_sector_value_is_missing_not_zero() -> None:
+    market = FakeMarket([_row("600001", sector_change_pct=None)])
+    fact = await _execute(
+        market,
+        {
+            "where": {"field": "sector_change_pct", "op": ">=", "value": 0},
+            "include": ["sector_change_pct"],
+        },
+    )
+    assert fact["matched_count"] == 0
+    assert fact["items"] == []
+    assert fact["empty_reason"] == "data.not_ready"
+
+
+async def test_sector_fallback_marks_membership_as_of_today() -> None:
+    market = FakeMarket([_row("600001", sector_change_pct=0.02)], sector_fallback=True)
+    fact = await _execute(
+        market,
+        {
+            "include": ["sector_change_pct"],
+            "where": {"field": "sector_change_pct", "op": ">=", "value": 0.01},
+        },
+    )
+    assert "sector.membership_as_of_today" in fact["items"][0]["missing"]
+
+
+async def test_fallback_marker_not_added_without_sector_fields() -> None:
+    market = FakeMarket([_row("600001")], sector_fallback=True)
+    fact = await _execute(market, {"where": {"field": "is_st", "op": "=", "value": False}})
+    assert fact["items"][0]["missing"] == []

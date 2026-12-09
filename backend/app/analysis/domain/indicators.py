@@ -37,14 +37,21 @@ MAX_SHIFT: Final = 250
 VALID_TYPES: Final[frozenset[str]] = frozenset(
     {"window_stat", "window_ratio", "window_range", "rolling_rule", "cross_rank", "expr", "sector_agg"}
 )
+#: 会物化进 `fact_indicator_daily` 的类型：每只票按自己的日线算，与当日全市场无关。
+#: `cross_rank`（查询时算）、`sector_agg`（联表 serving）、`expr`（未开放）都不物化。
+MATERIALIZED_TYPES: Final[frozenset[str]] = frozenset(
+    {"window_stat", "window_ratio", "window_range", "rolling_rule"}
+)
 VALID_AGG: Final[frozenset[str]] = frozenset({"mean", "sum", "max", "min", "std", "last", "ema"})
 
-#: null_policy：数据不足（次新/上市不满窗口） / 当日无 bar（停牌） / 截面无值。
+#: null_policy：数据不足（次新/上市不满窗口） / 当日无 bar（停牌） / 截面无值 /
+#: 板块无归属或板块当日无行情（`sector_agg`）。
 NULL_INSUFFICIENT: Final = "insufficient_history"
 NULL_NO_BAR: Final = "no_bar"
 NULL_NOT_RANKED: Final = "not_ranked"
+NULL_SECTOR_MISSING: Final = "sector_missing"
 VALID_NULL_POLICIES: Final[frozenset[str]] = frozenset(
-    {NULL_INSUFFICIENT, NULL_NO_BAR, NULL_NOT_RANKED}
+    {NULL_INSUFFICIENT, NULL_NO_BAR, NULL_NOT_RANKED, NULL_SECTOR_MISSING}
 )
 
 BOX_DAYS_DEFAULT_AMP_CAP: Final = 0.15
@@ -98,8 +105,8 @@ class IndicatorSpec:
 
     @property
     def materialized(self) -> bool:
-        """是否落 `fact_indicator_daily`（截面排名依赖全市场，查询时算）。"""
-        return self.type != "cross_rank"
+        """是否落 `fact_indicator_daily`（截面排名/板块聚合在查询时算）。"""
+        return self.type in MATERIALIZED_TYPES
 
     def to_registry(self) -> dict[str, Any]:
         """按需求文档 §5.0 的注册项形状序列化（接口预留，便于以后外置配置）。"""
@@ -264,6 +271,57 @@ for _base, _label, _category, _source in _RANK_BASES:
              description=f"{_base} 的当日分位（0..1，1=最大）")
     )
 
+#: sector_agg：板块聚合（S9）。引擎只登记口径与字段目录，取数在
+#: `screen_repository._load_sector`（联 sector_member/snapshot + flow + daily + zt_pool）。
+#: 口径（owner 裁定）：默认 kind=concept；多概念取「命中板块里当日涨幅最高者」；
+#: 可用 `sector_kind` / `sector_name` 锁定；历史日期按当日及之前最近的成分快照。
+_SECTOR_AGG_REQUIRED_TABLES: Final[tuple[str, ...]] = (
+    "sector_member",
+    "sector_member_snapshot",
+    "sector_meta",
+    "sector_flow_daily",
+    "sector_daily",
+    "zt_pool",
+)
+_SECTOR_AGG_CONFIGS: Final[tuple[dict[str, Any], ...]] = (
+    _cfg(
+        "sector_change_pct", "板块当日涨幅", "sector_agg", "sector.change_pct", None,
+        dtype="ratio", unit="ratio", min_bars=0, null_policy=NULL_SECTOR_MISSING,
+        source=_SECTOR_AGG_REQUIRED_TABLES, category="sector",
+        params={"kind_default": "concept"},
+        description="所属板块当日涨幅（默认概念；多概念取涨幅最高者）；小数 0.02=2%",
+    ),
+    _cfg(
+        "sector_zt_count", "板块涨停家数", "sector_agg", "sector.zt_count", None,
+        dtype="int", unit="count", min_bars=0, null_policy=NULL_SECTOR_MISSING,
+        source=_SECTOR_AGG_REQUIRED_TABLES, category="sector",
+        params={"kind_default": "concept"},
+        description="所属板块当日涨停家数（zt_pool ∩ 板块成分，现算不读上游合计）",
+    ),
+    _cfg(
+        "sector_main_net", "板块主力净额", "sector_agg", "sector.main_net", None,
+        dtype="money", unit="yuan", min_bars=0, null_policy=NULL_SECTOR_MISSING,
+        source=_SECTOR_AGG_REQUIRED_TABLES, category="sector",
+        params={"kind_default": "concept"},
+        description="所属板块当日主力净流入，元；正=净买入",
+    ),
+    _cfg(
+        "sector_crowd", "板块拥挤度", "sector_agg", "sector.crowd", None,
+        dtype="ratio", unit="multiple", min_bars=0, null_policy=NULL_SECTOR_MISSING,
+        source=_SECTOR_AGG_REQUIRED_TABLES, category="sector",
+        params={"kind_default": "concept", "window_days": 5},
+        description="板块成交额占比 ÷ 近 5 日均值（>1 放量）；口径同 sector_daily.crowd",
+    ),
+    _cfg(
+        "sector_rank", "板块涨幅排名", "sector_agg", "sector.rank", None,
+        dtype="int", unit="rank", min_bars=0, null_policy=NULL_SECTOR_MISSING,
+        source=_SECTOR_AGG_REQUIRED_TABLES, category="sector",
+        params={"kind_default": "concept"},
+        description="所属板块当日涨幅在同 kind 板块中的降序名次（1=最强，并列取最小名次）",
+    ),
+)
+_CONFIGS.extend(_SECTOR_AGG_CONFIGS)
+
 INDICATOR_SPECS: Final[tuple[IndicatorSpec, ...]] = tuple(IndicatorSpec(**cfg) for cfg in _CONFIGS)
 INDICATOR_BY_NAME: Final[dict[str, IndicatorSpec]] = {s.id: s for s in INDICATOR_SPECS}
 MATERIALIZED_SPECS: Final[tuple[IndicatorSpec, ...]] = tuple(
@@ -271,6 +329,10 @@ MATERIALIZED_SPECS: Final[tuple[IndicatorSpec, ...]] = tuple(
 )
 MATERIALIZED_COLUMNS: Final[tuple[str, ...]] = tuple(s.id for s in MATERIALIZED_SPECS)
 RANK_SPECS: Final[tuple[IndicatorSpec, ...]] = tuple(s for s in INDICATOR_SPECS if s.type == "cross_rank")
+#: 板块聚合字段（S9）：不物化，查询时由 `screen_repository` 联表装配。
+SECTOR_AGG_SPECS: Final[tuple[IndicatorSpec, ...]] = tuple(
+    s for s in INDICATOR_SPECS if s.type == "sector_agg"
+)
 
 _OVERLAP = set(INDICATOR_BY_NAME) & {
     "close", "volume", "change_pct_1d", "change_pct_3d", "change_pct_5d", "turnover_rate",
@@ -400,7 +462,7 @@ def compute_indicators(
     return {spec.id: _compute(spec, bars) for spec in specs}
 
 
-def _rank_values(values: Mapping[str, float | None]) -> dict[str, int | None]:
+def rank_values(values: Mapping[str, float | None]) -> dict[str, int | None]:
     """降序并列名次（competition ranking：并列取最小名次，后继跳号）。"""
     present = sorted(
         ((v, k) for k, v in values.items() if v is not None), key=lambda kv: (-kv[0], kv[1])
@@ -432,7 +494,7 @@ def compute_cross_ranks(rows: Iterable[dict[str, Any]]) -> None:
     materialized = list(rows)
     for base, _label, _category, _source in _RANK_BASES:
         values = {str(row.get("code")): _as_float(row.get(base)) for row in materialized}
-        ranks = _rank_values(values)
+        ranks = rank_values(values)
         pcts = _pct_rank(values, ranks)
         for row in materialized:
             code = str(row.get("code"))

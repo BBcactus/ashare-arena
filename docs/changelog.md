@@ -11,6 +11,20 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：S9 板块聚合字段（`sector_agg` 注册项 + PIT 成分快照 + screen 两种锁定方式，2026-12-10）
+
+- **背景**：`screen_query` 有 92 个字段但没有「个股所属板块怎么样」这类字段，agent 筛不出「板块是否发酵」「所属概念弱于 2%」。本片按 `docs/design/stock-screener-design.md` §8.2 S9 落地板块聚合，不做 S10 龙虎榜、不做 `rank_{field}_in_sector`（留 S12）。
+- **5 个字段（`sector_agg` 类型注册项，`analysis/domain/indicators.py` 的 `_SECTOR_AGG_CONFIGS`）**：`sector_change_pct`（板块当日涨幅，小数）、`sector_zt_count`（板块当日涨停家数）、`sector_main_net`（板块主力净额，元）、`sector_crowd`（拥挤度 = 板块成交占比 ÷ 近 5 日均值）、`sector_rank`（同 kind 板块内涨幅名次，1=最高）。`sector_agg` 不物化（`MATERIALIZED_TYPES` 不含它），也不参与 P1 物化门禁；`rank_values` 从 `_rank_values` 提为公开函数给板块排名复用。
+- **口径（owner 已拍板）**：① 默认取**命中概念里当日涨幅最高**的板块（找启动/发酵），查询级参数 `sector_kind`（`concept` 缺省 / `industry`）+ `sector_name`（板块名）锁定具体板块，名字在该 kind 下不存在回 `indicator.sector_ambiguous`；② 历史 `trade_date` 用 `sector_member_snapshot` 中 ≤ trade_date 的最新一批成分，不用今天名单回溯——pytest 用「600953 在 2026-01-03 尚未加入概念乙」验证不命中；早期无任何快照才回落当前 `sector_member` 并在 `missing` 标 `sector.membership_as_of_today`；③ 动态板块（昨日涨停/高换手…）默认参与，`items[].indicators.<field>` 带 `dynamic: true`；④ 无板块归属/板块当日无行情 → null 进 `missing`，不返回 0。
+- **数据源取舍（探测结论）**：`sector_daily.crowd` / `main_net` / `zt_count` / `rank_pct` 在真库**全为 NULL**，所以 `sector_crowd` 用 `share / 近 5 日均值`（不足 5 日才回落 `crowd`）、`sector_main_net` 取 `sector_flow_daily.main_net`（回落 `sector_daily.main_net`）、`sector_zt_count` 用 `zt_pool` 当日代码 ∩ 成分现算；`sector_rank` 只用当日有行情的同 kind 板块。
+- **代码落点**：`indicators.py`（注册项 + `MATERIALIZED_TYPES` + `NULL_SECTOR_MISSING`）、`screen_fields.py`（`source_kind="sector_agg"`，`params.sector` 暴露 kind 枚举/锁定键/挑选规则）、`screen_dsl.py`（顶层键 `sector_kind`/`sector_name`，非法 kind → `screen.type_mismatch`）、`screen_query.py`（`SectorScope` 值对象、`ScreenMarketPort.load(..., sector=...)`、按需装载、fallback 标记）、`screen_repository.py`（`_load_sector` / `_sector_membership` / `_sector_board_metrics` / `_fill_crowd_from_share` + `_pick_sector` 等助手）。
+- **索引/迁移**：`20261282_sector_member_code_idx`（down_revision `20261210_indicator_daily`）只加 `sector_member(code)`——原设计草案里的 `sector_daily(trade_date)` / `sector_flow_daily(trade_date)` 已有单列索引。`SectorMember` ORM 同步 `Index("ix_sector_member_code","code")`。
+- **验证**：
+  - `pytest tests/test_screen_query.py tests/test_screen_dsl.py -q` → 58 passed；`pytest tests/test_screen_repository.py -q` → 8 passed（含 PIT 未来函数、锁定板块、`indicator.sector_ambiguous`、fallback 标记）。参数透传/空值/动态标记在 FakeMarket 单测覆盖。
+  - `python -m scripts.bench_screen --runs 10` → universe 5931 / 10 条件 / median 1404.0ms / P95 1592.6ms；加 `--sector`（11 条件）→ median 1724.5ms / **P95 1794.9ms**（gate <3000ms PASS）。
+  - 000888 复算（2026-12-09，PIT 快照 2026-12-07，12 个概念）：默认 concept 取最高涨幅 → 旅游酒店 `sector_change_pct=0.014`、`sector_zt_count=4`、`sector_main_net=151599440`、`sector_crowd=1.4286`、`sector_rank=11`；锁 `sector_name=冰雪经济` → `-0.0097` / 2 家 / `-202846800` / 1.25 / rank 233；锁 `sector_kind=industry, sector_name=自然景区` → `0.0286` / 2 家 / `165457072` / 2.1875 / rank 1。
+  - `alembic upgrade head` 后 `alembic current` = `20261282_sector_member_code_idx (head)`；ruff 通过；`mypy app/analysis` 新增代码 0 error。
+- **文档同步**：`docs/mcp-tools.md` 字段目录 87→92（P0 45 + P1 47）+ S9 板块聚合段 + `indicator.sector_ambiguous` + P1 短语「所属概念弱于 2%」；`docs/api-reference.md` query 行加 `sector_kind`/`sector_name`；MCP `screen_query` 工具描述补板块参数与错误码；设计文档 §8.2 加 S9 落地记录。
 ### ✅ 已落地：S8 通用选股指标层 P1 后端（指标注册表 + 时序统计 + 物化 `fact_indicator_daily` + screen 集成，2026-12-10）
 
 - **背景**：`screen_query` 的 P0 45 字段全是「单列 vs 常量」，DSL 只有 `and/or/not`，`expr` 直接拒绝（`screen.expr.invalid`）。需求文档 §5.0/§5.1 要的「20 日箱体均量倍数、箱体天数、N 日涨幅」这类条件根本写不出来。本片按 `docs/design/stock-screener-design.md` §8.2 的 S8 落地 P1：**配置驱动的指标注册表 + 时序/排名求值引擎 + 物化表 + screen 集成**，不碰 S9（板块聚合）/S10（龙虎榜）/`expr`。

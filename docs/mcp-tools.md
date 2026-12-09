@@ -277,8 +277,8 @@ DSL 形状（`query` 的内容）：
 
 §三之八的参数边界：
 - **先读 `screen_fields` 再构造 query**：字段名、算子集合、单位都以它为准；`ratio` 一律小数
-  （`0.05` = 5%），`multiple` 是倍数（量比 2.34），`money` 是元。字段目录 87 项
-  （P0 45 + P1 42；`phase` 参数过滤，缺省只返回 P0）。
+  （`0.05` = 5%），`multiple` 是倍数（量比 2.34），`money` 是元。字段目录 92 项
+  （P0 45 + P1 47；`phase` 参数过滤，缺省只返回 P0）。
 - **P1 指标字段（S8）**：时序窗口与截面排名已注册成普通字段，直接写进 `where`/`order_by`：
   `ma{n}` / `ema{n}` / `vol_ma{n}`、`vol_mult{n}` / `change_pct_{n}d` / `up_from_low{n}` /
   `drawdown_from_high{n}`、`box_high{n}` / `box_low{n}` / `box_amp{n}`、`box_days{n}`、
@@ -288,6 +288,17 @@ DSL 形状（`query` 的内容）：
   箱体同理（`box_*` 是「之前横盘」）；`change_pct_{n}d` = `close[t]/close[t-n]-1`，与 `change_pct_1d` 同口径。
   `volume_ratio` 仍是 **5 日口径**（不动）。`rank_*` = 当日全市场降序并列名次（1=最大，并列同名次），
   `pct_rank_*` 是 0..1 分位。
+- **P1 板块聚合字段（S9）**：`sector_change_pct`（所属板块当日涨幅）/ `sector_zt_count`
+  （所属板块当日涨停家数）/ `sector_main_net`（板块主力净额，元）/ `sector_crowd`
+  （拥挤度 = 板块成交占比 ÷ 近 5 日均值）/ `sector_rank`（同 kind 板块内涨幅名次）。
+  默认取**命中概念板块里当日涨幅最高的那个**（找发酵）；查询级参数 `sector_kind`
+  （`concept` 缺省 / `industry`）与 `sector_name`（板块名，如 `冰雪经济`）可锁定具体板块——
+  锁定时 `sector_name` 在对应 kind 下不存在回 `indicator.sector_ambiguous`。
+  板块成分按**扫描日快照**算（`sector_member_snapshot` 中 ≤ trade_date 的最新一批），
+  不用今天的名单回溯；早期日期没有任何快照才回落当前名单，此时每条结果 `missing` 带
+  `sector.membership_as_of_today`。动态板块（昨日涨停/高换手…）默认参与，但
+  `items[].indicators.<field>` 里返回 `dynamic: true`（前端可过滤）。无板块归属/板块当日无行情
+  → 字段 null 进 `missing`，不返回 0。
 - **P1 的空值也是三值逻辑**：历史不足 `min_bars`、停牌/次新当日无 bar → 字段为 null 并进 `missing`，
   不会当 0 命中；`box_days_*` 只有「窗口内没有一段振幅达标」才是 0。当日物化没跑时整批 P1 字段
   返回 `indicator.not_ready`（跑 `python -m scripts.backfill_indicators --apply` 或等 15:32 调度）。
@@ -311,7 +322,8 @@ DSL 形状（`query` 的内容）：
   `screen.expr.invalid` / `screen.where.too_large` /
   `screen.limit.out_of_range` / `screen.group_by.invalid` / `screen.trade_date.not_trading` /
   `indicator.not_ready`（当日 P1 物化未跑）/ `indicator.window_out_of_range`（n 越界 [1,250]）/
-  `indicator.window_not_registered`（n 合法但该族没物化这个窗口，detail 里列可用窗口）。
+  `indicator.window_not_registered`（n 合法但该族没物化这个窗口，detail 里列可用窗口）/
+  `indicator.sector_ambiguous`（显式 `sector_name` 在该 `sector_kind` 下不存在）。
   P0 字段没有窗口参数，所以不存在 `screen.window.out_of_range`（设计文档里的占位已由
   `indicator.window_out_of_range` 承接）。
 
@@ -334,6 +346,7 @@ P1 常见短语 → 条件（窗口口径见上）：
 | 横盘 20 天（振幅 <15%） | `box_amp_20 < 0.15` **且** `box_days_20 >= 20` |
 | 缩量回踩 MA5 | `close` 贴近 `ma5`（±2%）**且** `volume <= vol_ma5 * 0.6`（同上，需 `expr`） |
 | 20 日涨幅 > 10% 且量能排名前 100 | `change_pct_20d > 0.10` **且** `rank_vol_mult_20 <= 100` |
+| 所属概念弱于 2% | `{"field":"sector_change_pct","op":"<","value":0.02}`（默认取涨幅最高的概念；锁具体板块传 `sector_kind`/`sector_name`） |
 
 ## 四、分析类（打分 + 记）
 

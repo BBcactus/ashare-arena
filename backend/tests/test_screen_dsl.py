@@ -78,8 +78,8 @@ def test_every_field_declares_readable_source() -> None:
         assert isinstance(spec, FieldSpec)
         assert spec.source_table and spec.label and spec.description
         assert spec.ops, f"{spec.name} 没有可用算子"
-        if spec.source_kind == "cross_section":
-            assert not spec.source_column, f"{spec.name} 是截面计算，不该有物理列"
+        if spec.source_kind in ("cross_section", "sector_agg"):
+            assert not spec.source_column, f"{spec.name} 不是单一物理列，不该声明 source_column"
             assert spec.source_tables, f"{spec.name} 没声明来源表"
         else:
             assert spec.source_column, f"{spec.name} 缺物理列"

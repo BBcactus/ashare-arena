@@ -13,12 +13,16 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import delete, func, select
 
-from app.analysis.application.screen_query import ScreenQuery
+from app.analysis.application.screen_query import ScreenQuery, SectorScope
 from app.analysis.infrastructure.screen_repository import SqlScreenMarket
 from app.marketdata.infrastructure.models import (
     FactValuation,
     KlineDaily,
+    SectorDaily,
+    SectorFlowDaily,
     SectorMember,
+    SectorMemberSnapshot,
+    SectorMemberSnapshotBatch,
     SectorMeta,
     Security,
     StockFlow,
@@ -236,3 +240,270 @@ async def test_missing_source_tables_degrade_to_unavailable(market_rows: None) -
             assert caught.value.code == "screen.field_unavailable"
     finally:
         SqlScreenMarket._existing_tables = original  # type: ignore[method-assign]
+
+
+# ---------------------------------------------------------------------------
+# S9 板块聚合：快照成分（未来函数）、多板块取涨幅最高、锁定板块、错误码
+# ---------------------------------------------------------------------------
+
+SECTOR_TODAY = date(2019, 1, 4)
+SNAP_OLD = date(2019, 1, 3)
+SNAPSHOT_FLOOR = date(2018, 12, 31)
+C = "600953"
+BOARD_A = "880101"  # 概念甲：C 一直在
+BOARD_B = "880102"  # 概念乙：C 从 SNAP_NEW 起才加入
+BOARD_DYN = "880103"  # 昨日涨停（动态板块）
+BOARD_IND = "801020"
+_SECTOR_BOARDS = (BOARD_A, BOARD_B, BOARD_DYN, BOARD_IND)
+_CROWD_DAYS = [SECTOR_TODAY - timedelta(days=offset) for offset in range(4, -1, -1)]
+
+
+@pytest.fixture
+async def sector_rows() -> AsyncIterator[None]:
+    """自己造一条 PIT 时间线：C 在 SNAP_OLD 只属概念甲，SNAP_NEW 起才加入概念乙。"""
+    async with session_scope() as session:
+        latest = await session.scalar(select(func.max(KlineDaily.trade_date)))
+        if latest is not None and latest > SECTOR_TODAY:
+            pytest.skip("测试库里已有更新的行情数据，跨日断言会失真")
+        latest_sector = await session.scalar(select(func.max(SectorDaily.trade_date)))
+        if latest_sector is not None and latest_sector > SECTOR_TODAY:
+            pytest.skip("测试库里已有更新的板块水位数据，拥挤度窗口会失真")
+        await _insert_sector(session)
+    try:
+        yield
+    finally:
+        async with session_scope() as session:
+            await _cleanup_sector(session)
+
+
+async def _insert_sector(session) -> None:
+    as_of = datetime(2019, 1, 4, 16, 0, tzinfo=_CN)
+    session.add_all(
+        [
+            Security(
+                code=C,
+                name="板块测试",
+                market="主板",
+                is_st=False,
+                listed_date=date(2010, 1, 4),
+                float_shares=500_000_000,
+            ),
+            KlineDaily(
+                code=C,
+                trade_date=SECTOR_TODAY,
+                open=Decimal(10),
+                high=Decimal("10.5"),
+                low=Decimal("9.9"),
+                close=Decimal("10.2"),
+                volume=300_000,
+                amount=Decimal(3000000),
+                change_pct=Decimal("0.03"),
+            ),
+            ZtPool(code=C, trade_date=SECTOR_TODAY, limit_days=1, zt_stat="1连板"),
+            SectorMeta(board_code=BOARD_A, board_name="概念甲", kind="concept"),
+            SectorMeta(board_code=BOARD_B, board_name="概念乙", kind="concept"),
+            SectorMeta(board_code=BOARD_DYN, board_name="昨日涨停", kind="concept"),
+            SectorMeta(board_code=BOARD_IND, board_name="行业甲", kind="industry"),
+            # 当前名单（fallback 日期用）：C 同时属于两个概念
+            SectorMember(board_code=BOARD_A, code=C),
+            SectorMember(board_code=BOARD_B, code=C),
+            SectorMember(board_code=BOARD_DYN, code=C),
+            *[
+                SectorFlowDaily(
+                    board_code=board,
+                    trade_date=day,
+                    change_pct=change,
+                    main_net=Decimal(main_net),
+                    source="test",
+                )
+                for day in (SNAP_OLD, SECTOR_TODAY)
+                for board, change, main_net in (
+                    (BOARD_A, Decimal("0.014"), 100_000_000),
+                    (BOARD_B, Decimal("0.030"), 200_000_000),
+                )
+            ],
+            *[
+                SectorFlowDaily(
+                    board_code=board,
+                    trade_date=SECTOR_TODAY,
+                    change_pct=change,
+                    source="test",
+                )
+                for board, change in (
+                    (BOARD_DYN, Decimal("0.001")),
+                    (BOARD_IND, Decimal("0.020")),
+                )
+            ],
+            # 拥挤度：概念甲 share 前四天 0.01、当日 0.02 → crowd = 0.02 / 0.012 = 5/3
+            *[
+                SectorDaily(
+                    board_code=BOARD_A,
+                    kind="concept",
+                    trade_date=day,
+                    board_name="概念甲",
+                    share=Decimal("0.02") if day == SECTOR_TODAY else Decimal("0.01"),
+                )
+                for day in _CROWD_DAYS
+            ],
+            # PIT 快照：SNAP_OLD 只有概念甲；SNAP_NEW 两个概念都有
+            *[
+                SectorMemberSnapshotBatch(
+                    board_code=board,
+                    snapshot_date=day,
+                    board_name=name,
+                    kind="concept",
+                    member_count=1,
+                    expected_boards=1,
+                    as_of=as_of,
+                    ingested_at=as_of,
+                    source="test",
+                )
+                for day, board, name in (
+                    (SNAP_OLD, BOARD_A, "概念甲"),
+                    (SECTOR_TODAY, BOARD_A, "概念甲"),
+                    (SECTOR_TODAY, BOARD_B, "概念乙"),
+                    (SECTOR_TODAY, BOARD_DYN, "昨日涨停"),
+                )
+            ],
+        ]
+    )
+    # 批次表没有 relationship，显式 flush 保证先落父行再落快照（FK）
+    await session.flush()
+    session.add_all(
+        [
+            SectorMemberSnapshot(
+                board_code=board,
+                snapshot_date=day,
+                code=C,
+                as_of=as_of,
+                ingested_at=as_of,
+            )
+            for day, board in (
+                (SNAP_OLD, BOARD_A),
+                (SECTOR_TODAY, BOARD_A),
+                (SECTOR_TODAY, BOARD_B),
+                (SECTOR_TODAY, BOARD_DYN),
+            )
+        ]
+    )
+
+
+async def _cleanup_sector(session) -> None:
+    await session.execute(
+        delete(SectorMemberSnapshotBatch).where(
+            SectorMemberSnapshotBatch.board_code.in_(_SECTOR_BOARDS)
+        )
+    )
+    await session.execute(
+        delete(SectorFlowDaily).where(SectorFlowDaily.board_code.in_(_SECTOR_BOARDS))
+    )
+    await session.execute(delete(SectorDaily).where(SectorDaily.board_code.in_(_SECTOR_BOARDS)))
+    await session.execute(delete(SectorMember).where(SectorMember.code == C))
+    await session.execute(
+        delete(SectorMeta).where(SectorMeta.board_code.in_(_SECTOR_BOARDS))
+    )
+    for model in (ZtPool, KlineDaily):
+        await session.execute(delete(model).where(model.code == C))
+    await session.execute(delete(Security).where(Security.code == C))
+
+
+async def test_sector_pick_uses_highest_change_board(sector_rows: None) -> None:
+    async with session_scope() as session:
+        result = await ScreenQuery(SqlScreenMarket(session)).execute(
+            {
+                "trade_date": SECTOR_TODAY.isoformat(),
+                "where": {"field": "sector_change_pct", "op": ">=", "value": 0.0},
+                "include": [
+                    "sector_change_pct",
+                    "sector_zt_count",
+                    "sector_main_net",
+                    "sector_crowd",
+                    "sector_rank",
+                ],
+            }
+        )
+    item = result.to_dict()["fact"]["items"][0]
+    # 概念甲 0.014 vs 概念乙 0.030（动态板块 0.05 不在 C 名下）→ 取概念乙
+    assert item["sector_change_pct"] == pytest.approx(0.030)
+    assert item["sector_main_net"] == pytest.approx(200_000_000.0)
+    assert item["sector_zt_count"] == 1
+    # 概念乙没有 sector_daily → 拥挤度 null，不补 0
+    assert item["sector_crowd"] is None
+    meta = item["indicators"]["sector_change_pct"]
+    assert meta["sector_name"] == "概念乙"
+    assert meta["dynamic"] is False
+    # 排名按同 kind 涨幅降序：概念乙（0.03）在概念甲（0.014）之前
+    async with session_scope() as session:
+        market = SqlScreenMarket(session)
+        existing = await market._existing_tables()
+        values, _fallback = await market._load_sector(
+            SECTOR_TODAY, SectorScope(name="概念甲"), existing
+        )
+    assert values[C]["sector_crowd"] == pytest.approx(5 / 3)
+    assert values[C]["sector_rank"] is not None
+
+
+async def test_sector_name_locks_specific_board(sector_rows: None) -> None:
+    async with session_scope() as session:
+        market = SqlScreenMarket(session)
+        existing = await market._existing_tables()
+        locked, _ = await market._load_sector(
+            SECTOR_TODAY, SectorScope(name="概念甲"), existing
+        )
+        dynamic, _ = await market._load_sector(
+            SECTOR_TODAY, SectorScope(name="昨日涨停"), existing
+        )
+        industry, _ = await market._load_sector(
+            SECTOR_TODAY, SectorScope(kind="industry", name="行业甲"), existing
+        )
+    assert locked[C]["sector_change_pct"] == pytest.approx(0.014)
+    assert locked[C]["_sector_name"] == "概念甲"
+    assert dynamic[C]["_sector_dynamic"] is True
+    # C 不属于行业甲 → 无板块数据（不会被概念字段串味）
+    assert industry.get(C) is None
+
+
+async def test_unknown_sector_name_raises_ambiguous(sector_rows: None) -> None:
+    async with session_scope() as session:
+        with pytest.raises(InvalidArgument) as caught:
+            await ScreenQuery(SqlScreenMarket(session)).execute(
+                {
+                    "trade_date": SECTOR_TODAY.isoformat(),
+                    "sector_name": "不存在的板块",
+                    "where": {"field": "sector_change_pct", "op": ">=", "value": 0},
+                }
+            )
+    assert caught.value.code == "indicator.sector_ambiguous"
+
+
+async def test_membership_is_point_in_time(sector_rows: None) -> None:
+    """C 在 SNAP_OLD 尚未加入概念乙：那天的板块聚合不得命中概念乙（未来函数）。"""
+    async with session_scope() as session:
+        market = SqlScreenMarket(session)
+        existing = await market._existing_tables()
+        before, fallback_before = await market._load_sector(
+            SNAP_OLD, SectorScope(), existing
+        )
+        after, fallback_after = await market._load_sector(
+            SECTOR_TODAY, SectorScope(), existing
+        )
+        members, _ = await market._sector_membership(
+            SNAP_OLD, {BOARD_A, BOARD_B}, existing
+        )
+    assert fallback_before is False and fallback_after is False
+    assert before[C]["_sector_name"] == "概念甲"
+    assert before[C]["sector_change_pct"] == pytest.approx(0.014)
+    assert after[C]["_sector_name"] == "概念乙"
+    assert (BOARD_B, C) not in {(row.board_code, row.code) for row in members}
+
+
+async def test_missing_snapshot_falls_back_to_current_roster(sector_rows: None) -> None:
+    async with session_scope() as session:
+        market = SqlScreenMarket(session)
+        existing = await market._existing_tables()
+        values, fallback = await market._load_sector(
+            SNAPSHOT_FLOOR, SectorScope(), existing
+        )
+    # 早期日期没有任何快照 → 用当前名单，并显式标记 fallback
+    assert fallback is True
+    assert values[C]["_sector_name"] == "概念甲"  # 当日无行情 → 取 board_code 最小的

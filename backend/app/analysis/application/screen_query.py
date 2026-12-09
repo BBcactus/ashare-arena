@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import date, time
 from typing import Any, Protocol
 
+from app.analysis.domain.indicators import MATERIALIZED_TYPES
 from app.analysis.domain.screen_dsl import (
     Condition,
     ParsedQuery,
@@ -39,10 +40,24 @@ from app.shared.kernel.time import KLINE_READY, snapshot_as_of
 EVIDENCE = (
     "选股引擎 analysis/screen：kline_daily（不复权）+ stock_flow + fact_valuation + "
     "fact_indicator_daily（P1 指标物化，截面排名查询时算） + zt/zb/dt_pool + "
-    "securities/dim_stock_status_history + sector_member/sector_meta；"
+    "securities/dim_stock_status_history + sector_member/sector_member_snapshot/sector_meta + "
+    "sector_flow_daily（板块涨幅/主力净额）+ sector_daily（占比水位）+ zt_pool；"
+    "板块字段默认概念、多概念取涨幅最高者，历史日期用当日及之前最近的成分快照；"
     "空值不命中、排序空值恒最后"
 )
 NEAR_MISS_LIMIT = 20
+
+
+@dataclass(frozen=True, slots=True)
+class SectorScope:
+    """板块聚合的查询级锁定口径（不是 where 条件）。
+
+    `kind` 缺省 concept；`name` 非空时只在这些板块内选股。名字是否存在由读适配器
+    查 `sector_meta` 判定，未命中回 `indicator.sector_ambiguous`。
+    """
+
+    kind: str = "concept"
+    name: str | None = None
 
 
 @dataclass
@@ -56,6 +71,9 @@ class ScreenUniverse:
     data_version: str
     #: 当日 `fact_indicator_daily` 是否已物化；P1 字段依赖它（未跑 → indicator.not_ready）。
     indicators_ready: bool = True
+    #: 板块成分是否退回了「今天的名单」（当日及之前没有快照）；是则标
+    #: `sector.membership_as_of_today`，提示历史查询可能含未来函数。
+    sector_membership_fallback: bool = False
 
 
 class ScreenMarketPort(Protocol):
@@ -64,7 +82,13 @@ class ScreenMarketPort(Protocol):
     async def resolve_trade_date(self, requested: date | None) -> date | None:
         """返回 <= requested 的最近有日线的交易日；无数据返回 None。"""
 
-    async def load(self, trade_date: date, *, is_exact_date: bool) -> ScreenUniverse | None:
+    async def load(
+        self,
+        trade_date: date,
+        *,
+        is_exact_date: bool,
+        sector: SectorScope | None = None,
+    ) -> ScreenUniverse | None:
         """装齐当日横截面；当日无任何日线时返回 None。"""
 
 
@@ -155,6 +179,7 @@ class ScreenQuery:
         universe = await self._market.load(
             resolved,
             is_exact_date=parsed.trade_date is None or parsed.trade_date == resolved,
+            sector=_sector_scope(parsed),
         )
         if universe is None:
             raise _no_data(resolved)
@@ -194,14 +219,13 @@ class ScreenQuery:
                 if row.get(name) is None and key not in missing:
                     missing.append(key)
             item["missing"] = missing
+            if run.universe.sector_membership_fallback and _needs_sector(parsed):
+                marker = "sector.membership_as_of_today"
+                if marker not in missing:
+                    missing.append(marker)
             if p1_display:
                 item["indicators"] = {
-                    name: {
-                        "value": _out(row.get(name)),
-                        "window": FIELD_BY_NAME[name].window,
-                        "as_of": snapshot,
-                    }
-                    for name in p1_display
+                    name: _indicator_meta(name, row, snapshot) for name in p1_display
                 }
             item["matched"] = [
                 {
@@ -354,32 +378,80 @@ def _relaxations(per_condition: list[dict[str, Any]], universe_count: int) -> li
     return hints[:5]
 
 
+def _query_fields(parsed: ParsedQuery) -> set[str]:
+    """一次查询会碰到的全部字段名（条件 / 排序 / 分组 / 展示）。"""
+    return (
+        set(parsed.used_fields)
+        | set(parsed.include)
+        | {name for name, _direction in parsed.order_by}
+        | set(parsed.group_by)
+    )
+
+
+def _needs_sector(parsed: ParsedQuery) -> bool:
+    """只要用到板块字段、或显式锁定了板块，就需要装板块聚合数据。"""
+    if parsed.sector_name is not None:
+        return True
+    return any(
+        FIELD_BY_NAME[name].source_kind == "sector_agg"
+        for name in _query_fields(parsed)
+        if name in FIELD_BY_NAME
+    )
+
+
+def _sector_scope(parsed: ParsedQuery) -> SectorScope | None:
+    if not _needs_sector(parsed):
+        return None
+    return SectorScope(kind=parsed.sector_kind, name=parsed.sector_name)
+
+
+def _indicator_meta(name: str, row: Values, snapshot: str) -> dict[str, Any]:
+    """P1 字段的展示元数据；板块字段额外带选中板块与动态标记（S3 convention）。"""
+    spec = FIELD_BY_NAME[name]
+    meta: dict[str, Any] = {
+        "value": _out(row.get(name)),
+        "window": spec.window,
+        "as_of": snapshot,
+    }
+    if spec.source_kind == "sector_agg":
+        meta["sector_kind"] = row.get("_sector_kind")
+        meta["sector_name"] = row.get("_sector_name")
+        meta["dynamic"] = bool(row.get("_sector_dynamic"))
+    return meta
+
+
 def _ensure_fields_available(parsed: ParsedQuery, universe: ScreenUniverse) -> None:
     for name in sorted(parsed.used_fields):
         spec = FIELD_BY_NAME[name]
-        available = universe.availability.get(spec.source_table, True)
-        if not available:
+        tables = (
+            ("sector_member", "sector_flow_daily")
+            if spec.source_kind == "sector_agg"
+            else (spec.source_table,)
+        )
+        for source_table in tables:
+            if universe.availability.get(source_table, True):
+                continue
             raise InvalidArgument(
-                f"字段 {name} 依赖的 {spec.source_table} 在 "
+                f"字段 {name} 依赖的 {source_table} 在 "
                 f"{universe.trade_date.isoformat()} 没有数据（field_unavailable）",
                 code="screen.field_unavailable",
-                detail={"field": name, "table": spec.source_table},
+                detail={"field": name, "table": source_table},
             )
 
 
 def _ensure_indicators_ready(parsed: ParsedQuery, universe: ScreenUniverse) -> None:
-    """P1 字段要等当日物化（15:32 任务）；未跑时明确报 `indicator.not_ready`。
+    """P1 物化字段要等当日物化（15:32 任务）；未跑时明确报 `indicator.not_ready`。
 
     物化表存在但没有当日行时 `availability` 会说「表在」，所以这里单独看
-    `indicators_ready`，避免误报成 `screen.field_unavailable`。
+    `indicators_ready`，避免误报成 `screen.field_unavailable`。板块聚合与截面
+    排名查时现算，不依赖物化表，不在这里拦。
     """
-    needed = set(parsed.used_fields) | set(parsed.include) | {
-        name for name, _direction in parsed.order_by
-    }
+    needed = _query_fields(parsed)
     p1 = sorted(
         name
         for name in needed
-        if (spec := FIELD_BY_NAME.get(name)) is not None and spec.indicator_type
+        if (spec := FIELD_BY_NAME.get(name)) is not None
+        and spec.indicator_type in MATERIALIZED_TYPES
     )
     if not p1 or universe.indicators_ready:
         return
@@ -414,5 +486,6 @@ __all__ = [
     "ScreenMarketPort",
     "ScreenQuery",
     "ScreenUniverse",
+    "SectorScope",
     "fields_catalog",
 ]

@@ -3459,13 +3459,17 @@ async def rule_remove(
     description="结构化选股：按字段条件扫全市场，返回个股列表（不是自然语言，条件要自己拆成 DSL）。"
     "何时用：想从 5000+ 只票里按「量比>2、涨幅<5%、非 ST、主板」这类硬条件缩小范围时。"
     "先调 screen_fields 拿字段名/类型/算子（别凭记忆猜），ratio 一律小数（0.05=5%）。"
-    "参数 query：{where, order_by:[{field,dir}], group_by, limit(默认50,最大200), offset(默认0), include}；"
+    "参数 query：{where, order_by:[{field,dir}], group_by, limit(默认50,最大200), offset(默认0), include,"
+    " sector_kind(concept/industry), sector_name(锁定板块)}；"
     "where 节点是 {and|or|not:[...]} 或 {field,op,value}，op 取 = != > >= < <= in not_in between contains。"
+    "板块字段 sector_* 指所属板块：默认取命中的概念里当日涨幅最高的那个，可按 kind+name 锁定具体板块；"
+    "历史日期按当时的成分快照算，无板块归属/当日无行情是 null 不是 0。"
     "字段为 null 时任何算子都不命中，会记进 items[].missing（不静默当 false）。"
     "返回：fact.items[]（code/name/board/is_st + 默认展示字段 + matched[] 命中理由 + missing[]）、"
     "universe_count/matched_count/pagination/empty_reason/data_version。"
     "失败：screen.invalid_field 字段名错（看 screen_fields）、screen.invalid_op 算子不适用、"
     "screen.type_mismatch 类型不符、screen.field_unavailable 该字段当日无数据、"
+    "indicator.sector_ambiguous 锁定的板块名不存在、"
     "screen.trade_date.not_trading 无日线。条件太严返回空列表时先 screen_explain 看哪条卡住。"
 )
 async def screen_query(

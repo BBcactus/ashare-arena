@@ -22,6 +22,9 @@ from app.analysis.domain.screen_fields import FIELD_BY_NAME, FieldSpec, resolve_
 from app.shared.kernel.errors import InvalidArgument
 
 TRADE_DATE_FIELD: Final = "trade_date"
+#: 板块聚合字段的查询级锁定参数（不是条件字段）：kind 缺省 concept。
+SECTOR_KINDS: Final = ("concept", "industry")
+DEFAULT_SECTOR_KIND: Final = "concept"
 MAX_DEPTH: Final = 8
 MAX_NODES: Final = 200
 MAX_ORDER_BY: Final = 5
@@ -34,7 +37,17 @@ MAX_OFFSET_SPAN: Final = 6000
 
 _GROUP_KEYS: Final = frozenset({"and", "or", "not"})
 _QUERY_KEYS: Final = frozenset(
-    {"trade_date", "where", "order_by", "group_by", "limit", "offset", "include"}
+    {
+        "trade_date",
+        "where",
+        "order_by",
+        "group_by",
+        "limit",
+        "offset",
+        "include",
+        "sector_kind",
+        "sector_name",
+    }
 )
 _CONDITION_KEYS: Final = frozenset({"field", "expr", "op", "value"})
 _DIRECTIONS: Final = frozenset({"asc", "desc"})
@@ -81,6 +94,9 @@ class ParsedQuery:
     offset: int
     include: tuple[str, ...]
     conditions: tuple[Condition, ...]
+    #: 板块聚合的板块锁定口径（只对 `sector_*` 字段生效；不是 where 条件）。
+    sector_kind: str = DEFAULT_SECTOR_KIND
+    sector_name: str | None = None
 
     @property
     def used_fields(self) -> set[str]:
@@ -118,6 +134,8 @@ def parse(payload: Any) -> ParsedQuery:
     order_by = _parse_order_by(body.get("order_by"))
     group_by = _parse_group_by(body.get("group_by"))
     include = _parse_include(body.get("include"))
+    sector_kind = _parse_sector_kind(body.get("sector_kind"))
+    sector_name = _parse_sector_name(body.get("sector_name"))
     limit = _parse_limit(body.get("limit"))
     offset = _parse_offset(body.get("offset"), limit)
 
@@ -130,6 +148,8 @@ def parse(payload: Any) -> ParsedQuery:
         offset=offset,
         include=include,
         conditions=tuple(conditions),
+        sector_kind=sector_kind,
+        sector_name=sector_name,
     )
 
 
@@ -157,6 +177,33 @@ def _parse_trade_date(raw: Any) -> date | None:
         expected="date",
         actual=type(raw).__name__,
     )
+
+
+def _parse_sector_kind(raw: Any) -> str:
+    """板块聚合的 kind：只开放概念/行业（申万等其它口径留后续）。"""
+    if raw is None:
+        return DEFAULT_SECTOR_KIND
+    if not isinstance(raw, str) or raw not in SECTOR_KINDS:
+        _fail(
+            "screen.type_mismatch",
+            f"sector_kind 只能是 {' / '.join(SECTOR_KINDS)}，收到 {raw!r}",
+            expected=list(SECTOR_KINDS),
+        )
+    return raw
+
+
+def _parse_sector_name(raw: Any) -> str | None:
+    """锁定具体板块名；不校验是否存在（是否存在由读适配器查库后回 `indicator.sector_ambiguous`）。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > MAX_TEXT_LENGTH:
+        _fail(
+            "screen.type_mismatch",
+            f"sector_name 需要 1..{MAX_TEXT_LENGTH} 字符的板块名",
+            expected="string",
+            actual=type(raw).__name__,
+        )
+    return raw.strip()
 
 
 def _parse_where(raw: Any, state: _ParseState, *, depth: int) -> Node:

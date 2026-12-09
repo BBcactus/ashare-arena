@@ -411,9 +411,9 @@ agent 删除/退赛收口都走 `by_system`，照常解绑并归档，不留孤�
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/analysis/screen/query` | 结构化选股（DSL）。body 即 DSL 对象：`trade_date`?、`where`（`and`/`or`/`not` 嵌套 + `{field,op,value}`）、`order_by`、`group_by`、`limit`(默认 50，上限 200)、`offset`、`include`。返回 `fact.{trade_date,is_exact_date,data_version,universe_count,matched_count,items[],pagination,empty_reason}`，每条含 identity + 字段 + `matched[]` + `missing[]` |
+| POST | `/analysis/screen/query` | 结构化选股（DSL）。body 即 DSL 对象：`trade_date`?、`where`（`and`/`or`/`not` 嵌套 + `{field,op,value}`）、`order_by`、`group_by`、`limit`(默认 50，上限 200)、`offset`、`include`、`sector_kind`?（`concept`/`industry`，缺省 `concept`）、`sector_name`?（锁定板块名，未命中回 `indicator.sector_ambiguous`）。返回 `fact.{trade_date,is_exact_date,data_version,universe_count,matched_count,items[],pagination,empty_reason}`，每条含 identity + 字段 + `matched[]` + `missing[]` |
 | POST | `/analysis/screen/explain` | 同一份 DSL，解释命中情况：`fact.{per_condition[],near_miss[],suggested_relaxations[],universe_count,matched_count,empty_reason}`（不返回个股列表） |
-| GET | `/analysis/screen/fields?category=&phase=` | 字段目录（87 项 = P0 45 + P1 42；`phase` 缺省只返回 P0）：`{name,label,category,type,unit,ops,params,source:{table,column},phase,queryable,sortable,groupable,description}`；`category` ∈ `quote`/`flow`/`valuation`/`sector`/`profile`，`phase` ∈ `P0`/`P1`/`P2` |
+| GET | `/analysis/screen/fields?category=&phase=` | 字段目录（92 项 = P0 45 + P1 47；`phase` 缺省只返回 P0）：`{name,label,category,type,unit,ops,params,source:{table,column},phase,queryable,sortable,groupable,description}`；`category` ∈ `quote`/`flow`/`valuation`/`sector`/`profile`，`phase` ∈ `P0`/`P1`/`P2` |
 
 > 参数名、算子、单位与空值语义见 [mcp-tools](mcp-tools.md) §三之八；`ratio` 一律小数（`0.05` = 5%），字段为 `null` 时任何条件都不命中并记进 `items[].missing`。错误码统一 `screen.*`（HTTP 422，走 `data.code`）。MCP 的 `screen_query`/`screen_explain`/`screen_fields` 只转这三个端点。
 
