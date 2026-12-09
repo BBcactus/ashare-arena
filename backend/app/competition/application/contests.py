@@ -33,6 +33,7 @@ from app.competition.domain.models import (
     AgentRecord,
     Contest,
     ContestEntry,
+    ContestRankRecord,
     ContestStatus,
     Duration,
     Eligibility,
@@ -50,7 +51,7 @@ from app.competition.domain.visibility import contest_visibility
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.result import ok
-from app.shared.kernel.time import now_cn, to_beijing_iso, trade_date_of
+from app.shared.kernel.time import CN_TZ, REFLECT_AT, now_cn, to_beijing_iso, trade_date_of
 from app.trading.domain.account_rules import MANDATE_FIELDS
 
 MAX_CONTESTS_PER_LIST = 200
@@ -285,7 +286,8 @@ class CancelContest:
         self.trading = trading
 
     async def execute(self, *, contest_id: int, reason: str = "") -> dict:
-        contest = await self.repo.get_contest(contest_id)
+        # 与结算抢同一把行锁：取消与结算只能有一个先完成，另一个看到已变更的状态。
+        contest = await self.repo.get_contest_for_update(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
         if contest.settled_at is not None or contest.status is ContestStatus.FINISHED:
@@ -457,6 +459,23 @@ class GetAnnouncementStatus:
         }
 
 
+def _ensure_joinable(contest: Contest) -> ContestStatus:
+    """报名闸门：已结算/已结束/已取消/未发布一律拒，返回当前 phase。
+
+    单独成函数是因为报名要在拿到行锁时与最终 commit 前各校验一次（审计 P1-04）。
+    """
+    if contest.settled_at is not None:
+        raise Conflict("赛事已结算，无法报名", code="contest.settled")
+    phase = contest.phase(trade_date_of(now_cn()))
+    if phase is ContestStatus.CANCELLED:
+        raise Conflict("赛事已取消", code="contest.cancelled")
+    if phase in (ContestStatus.FINISHED, ContestStatus.SETTLING, ContestStatus.ARCHIVED):
+        raise Conflict("赛事已结束，无法报名", code="contest.finished")
+    if phase is ContestStatus.DRAFT:
+        raise Conflict("赛事尚未发布", code="contest.not_published")
+    return phase
+
+
 async def _fund_contest_account(
     trading: TradingAccountPort, *, agent: AgentBrief, contest: Contest
 ) -> tuple[UUID, UUID]:
@@ -551,17 +570,13 @@ class JoinContest:
         self.trading = trading
 
     async def execute(self, *, contest_id: int, agent_id: UUID) -> dict:
-        contest = await self.repo.get_contest(contest_id)
+        # 报名与结算/取消/并发报名抢同一把赛事行锁（持有到 commit）：结算要么看到
+        # 本次报名已提交，要么本次报名看到已结算，不留中间窗口（审计 P1-04）。
+        contest = await self.repo.get_contest_for_update(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
 
-        phase = contest.phase(trade_date_of(now_cn()))
-        if phase is ContestStatus.CANCELLED:
-            raise Conflict("赛事已取消", code="contest.cancelled")
-        if phase in (ContestStatus.FINISHED, ContestStatus.SETTLING, ContestStatus.ARCHIVED):
-            raise Conflict("赛事已结束，无法报名", code="contest.finished")
-        if phase is ContestStatus.DRAFT:
-            raise Conflict("赛事尚未发布", code="contest.not_published")
+        phase = _ensure_joinable(contest)
         if contest.eligibility is Eligibility.INVITE:
             raise Forbidden("该赛事为邀请制", code="contest.invite_only")
 
@@ -661,6 +676,12 @@ class JoinContest:
             # 开赛后才报名的，错过开赛那一刻的下发：这里补发；dedupe 保证老参赛者不重复收。
             # 与报名同事务：补发失败则报名一并回滚，客户端重试即可，不会留下「报了名却没收到规则」。
             await AnnounceContest(self.repo).execute(contest_id=contest_id, commit=False)
+        # 最终 commit 前二次校验：行锁仍在本事务手里（结算不可能在这之间提交），
+        # 重读一次把「已结算 / 状态已流转」挡在 commit 之前——防御未来把锁改短持有的改动。
+        locked = await self.repo.get_contest_for_update(contest_id)
+        if locked is None:
+            raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
+        _ensure_joinable(locked)
         await self.repo.commit()
         return entry.to_payload()
 
@@ -838,7 +859,9 @@ class ApproveEntry:
         self.trading = trading
 
     async def execute(self, *, contest_id: int, entry_id: int) -> dict:
-        contest = await self.repo.get_contest(contest_id)
+        # 审批与结算/取消抢同一把行锁（持有到 commit）：审批通过要么在结算看到之前
+        # 提交，要么被结算后的状态挡住；奖金池累加也因此不会丢更新（审计 P1-04）。
+        contest = await self.repo.get_contest_for_update(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
         entry = await self.repo.get_entry_by_id(entry_id)
@@ -1162,14 +1185,57 @@ class TransitionContest:
         return {**contest.to_payload(today), "previous_status": current.value}
 
 
+def _bust_threshold(contest: Contest) -> Decimal:
+    return Decimal(str(contest.params.get("bust_threshold", -0.90)))
+
+
 def _bust_metrics(contest: Contest, snapshot) -> tuple[Decimal, bool]:
     """收益率与爆仓判定（榜单与巡检共用同一口径）。"""
     base = snapshot.initial_capital or contest.initial_capital
     return_pct = (
         ((snapshot.equity - base) / base).quantize(Decimal("0.000001")) if base > 0 else Decimal(0)
     )
-    threshold = Decimal(str(contest.params.get("bust_threshold", -0.90)))
-    return return_pct, return_pct <= threshold
+    return return_pct, return_pct <= _bust_threshold(contest)
+
+
+#: 已定格的赛事状态：账户已归档/收口清零，榜单不能再按实时行情重估（审计 P1-01）。
+_FROZEN_STATUSES: frozenset[ContestStatus] = frozenset(
+    {ContestStatus.FINISHED, ContestStatus.ARCHIVED, ContestStatus.CANCELLED}
+)
+
+
+def _leaderboard_frozen(contest: Contest) -> bool:
+    """榜单是否读冻结快照：已结算（含赛后归档）或已取消（账户已收口）。"""
+    return contest.settled_at is not None or contest.status in _FROZEN_STATUSES
+
+
+def _frozen_ranks(
+    entries: list[ContestEntry], frozen: dict[UUID, ContestRankRecord]
+) -> tuple[dict[UUID, int], date | None]:
+    """赛末冻结名次：只排「最后一个快照交易日」有快照的在册报名。
+
+    同收益率保持报名顺序（稳定排序，与实时榜单一致）；退赛/取消/拒绝/待审批
+    没有比赛资格，不进排名。返回 (agent_id → 名次, 冻结日)。
+    """
+    final_date = max((record.trade_date for record in frozen.values()), default=None)
+    if final_date is None:
+        return {}, None
+    candidates = [
+        frozen[entry.agent_id]
+        for entry in entries
+        if entry.status in (EntryStatus.ACTIVE, EntryStatus.ELIMINATED)
+        and entry.agent_id in frozen
+        and frozen[entry.agent_id].trade_date == final_date
+    ]
+    ordered = sorted(candidates, key=lambda record: -record.return_pct)
+    return {
+        record.agent_id: index for index, record in enumerate(ordered, start=1)
+    }, final_date
+
+
+def _frozen_as_of(final_date: date) -> datetime:
+    """冻结快照的事实时点：快照由 15:10 收盘作业写入，不是调用时刻。"""
+    return datetime.combine(final_date, REFLECT_AT, tzinfo=CN_TZ)
 
 
 class GetLeaderboard:
@@ -1178,6 +1244,11 @@ class GetLeaderboard:
     可见性（item 375）：盘中按实时收益排名，别人持仓只给**数量**；收盘后
     （或赛事已定格）同一行补 `positions_detail`。判定在 `visibility.contest_visibility`，
     这里只按结果裁剪，REST 与 MCP 走同一条路径。
+
+    已结算/已取消的赛事（审计 P1-01）读**冻结快照**（`leaderboard_snapshot`），
+    不读已归档清零的账户，名次/收益/净值保留赛末值；没有快照的报名不占名次、
+    不参与奖金预览，只记 gap（审计 P1-03）。已淘汰者即使账户回升也显示爆仓、
+    不展示奖金（审计 P1-02）。
     """
 
     def __init__(
@@ -1200,6 +1271,8 @@ class GetLeaderboard:
             raise InvalidArgument("limit 必须在 1..200")
 
         moment = now or now_cn()
+        if _leaderboard_frozen(contest):
+            return await self._frozen(contest_id, contest, limit=limit, moment=moment)
         entries = await self.repo.list_entries(contest_id)
         today = trade_date_of(moment)
         visibility = contest_visibility(contest, moment)
@@ -1236,12 +1309,16 @@ class GetLeaderboard:
                 continue
             base = snapshot.initial_capital or contest.initial_capital
             return_pct, bust = _bust_metrics(contest, snapshot)
+            # 已淘汰者不因账户回升「复活」：状态与爆仓标记以报名状态为准（审计 P1-02）。
+            eliminated = bust or entry.status is EntryStatus.ELIMINATED
             rows.append(
                 {
                     "agent_id": entry.agent_id,
                     "agent_name": agent.name,
                     "role": agent.role,
-                    "status": (EntryStatus.ELIMINATED.value if bust else entry.status.value),
+                    "status": (
+                        EntryStatus.ELIMINATED.value if eliminated else entry.status.value
+                    ),
                     "equity": str(snapshot.equity),
                     "initial_capital": str(base),
                     "cash": str(snapshot.cash),
@@ -1255,7 +1332,7 @@ class GetLeaderboard:
                         else None
                     ),
                     "trades_today": snapshot.trades,
-                    "bust": bust,
+                    "bust": eliminated,
                 }
             )
             gaps.extend(snapshot.gaps)
@@ -1267,9 +1344,18 @@ class GetLeaderboard:
                 -Decimal(row["return_pct"]) if row["return_pct"] else Decimal(0),
             ),
         )[:limit]
-        for index, row in enumerate(ranked, start=1):
-            row["rank"] = index
-            row["prize"] = str(contest.prize_for(index, contest.prize_pool))
+        rank = 0
+        for row in ranked:
+            if row["return_pct"] is None:
+                # 没有净值的行不占名次、不参与奖金分配（审计 P1-03），只留 gap。
+                row["rank"] = None
+                row["prize"] = None
+                continue
+            rank += 1
+            row["rank"] = rank
+            row["prize"] = (
+                "0.00" if row["bust"] else str(contest.prize_for(rank, contest.prize_pool))
+            )
 
         return ok(
             {
@@ -1285,6 +1371,107 @@ class GetLeaderboard:
                 "盘中他人持仓只给数量，收盘后给明细"
             ),
             as_of=moment,
+        )
+
+    async def _frozen(
+        self,
+        contest_id: int,
+        contest: Contest,
+        *,
+        limit: int,
+        moment: datetime,
+    ) -> dict:
+        """已定格赛事的榜单：只读赛末冻结快照（归档账户已经清零，不能再重估）。"""
+        entries = await self.repo.list_entries(contest_id)
+        frozen = await self.repo.get_settlement_snapshots(contest_id, contest.end_date)
+        ranks, final_date = _frozen_ranks(entries, frozen)
+        threshold = _bust_threshold(contest)
+        gaps: list[str] = []
+        rows: list[dict] = []
+        for entry in entries:
+            record = frozen.get(entry.agent_id)
+            if record is None and entry.status not in (
+                EntryStatus.ACTIVE,
+                EntryStatus.ELIMINATED,
+            ):
+                # 没快照且已不在赛里（退赛/取消/拒绝/待审批）：不出行。
+                continue
+            if record is not None and entry.status is EntryStatus.WITHDRAWN:
+                continue  # 主动退赛不上最终榜单（与实时榜单口径一致）
+            agent = await self.directory.agent(entry.agent_id)
+            if agent is None:
+                gaps.append(f"agent:{entry.agent_id}.missing")
+                continue
+            if record is None:
+                gaps.append(f"agent:{entry.agent_id}.snapshot.missing")
+                rows.append(
+                    {
+                        "agent_id": entry.agent_id,
+                        "agent_name": agent.name,
+                        "role": agent.role,
+                        "status": entry.status.value,
+                        "equity": None,
+                        "initial_capital": None,
+                        "cash": None,
+                        "market_value": None,
+                        "return_pct": None,
+                        "positions": None,
+                        "positions_detail": None,
+                        "trades_today": None,
+                        "bust": entry.status is EntryStatus.ELIMINATED,
+                        "rank": None,
+                        "prize": None,
+                    }
+                )
+                continue
+            return_pct = record.return_pct.quantize(Decimal("0.000001"))
+            eliminated = entry.status is EntryStatus.ELIMINATED or return_pct <= threshold
+            rank = ranks.get(entry.agent_id)
+            rows.append(
+                {
+                    "agent_id": entry.agent_id,
+                    "agent_name": agent.name,
+                    "role": agent.role,
+                    "status": (
+                        EntryStatus.ELIMINATED.value if eliminated else entry.status.value
+                    ),
+                    "equity": str(record.equity),
+                    "initial_capital": str(contest.initial_capital),
+                    # 冻结快照只存名次/收益/净值：现金与持仓明细不可回放。
+                    "cash": None,
+                    "market_value": None,
+                    "return_pct": str(return_pct),
+                    "positions": None,
+                    "positions_detail": None,
+                    "trades_today": None,
+                    "bust": eliminated,
+                    "rank": rank,
+                    "prize": (
+                        "0.00"
+                        if eliminated
+                        else str(contest.prize_for(rank, contest.prize_pool))
+                    )
+                    if rank is not None
+                    else None,
+                }
+            )
+        rows.sort(key=lambda row: (row["rank"] is None, row["rank"] or 0))
+        rows = rows[:limit]
+        as_of = _frozen_as_of(final_date) if final_date is not None else moment
+        return ok(
+            {
+                "contest": contest.to_payload(trade_date_of(moment)),
+                "items": rows,
+                "count": len(rows),
+                "visibility": contest_visibility(contest, moment).to_payload(),
+                "updated_at": as_of.isoformat(),
+                "gaps": gaps,
+            },
+            evidence=(
+                "赛末冻结快照（leaderboard_snapshot，15:10 收盘作业写入）："
+                "名次/收益/净值不再按归档账户实时重估；现金与持仓明细不可回放"
+            ),
+            as_of=as_of,
         )
 
 
@@ -1385,7 +1572,22 @@ class GetAgentRecords:
 
 
 class SettleContest:
-    """结算：按最终榜单发奖入账、标淘汰、赛事置 finished（幂等）。"""
+    """结算：按赛末冻结快照发奖、标淘汰、赛事置 finished（幂等、可补收口）。
+
+    排名与净值只读 `leaderboard_snapshot` 在 `end_date` 前最后一个快照交易日的冻结行
+    （15:10 收盘作业写入）：赛后的价格波动不能改写名次与奖金（审计 P1-07）。
+    仍有在册报名却没有快照时结算失败（`settlement.snapshot_missing`），绝不回落到
+    实时行情；没有在册报名（全员退赛/取消）时照常结算，只收口账户。
+
+    并发（审计 P1-04/08）：入口 `SELECT ... FOR UPDATE` 锁赛事行领取结算权，
+    `JoinContest` / `ApproveEntry` 报名时对同一行持 `FOR SHARE` 到提交——结算看得到
+    所有已提交的报名，报名看得到已落库的 `settled_at`。重放/重复调用走
+    `already_settled` 分支做幂等补收口（逐个 release 账户），不重复发奖
+    （奖金 dedupe `contest:{id}:prize:{agent}`，战绩 `UNIQUE(contest_id, agent_id)`）。
+
+    已淘汰者不复活（审计 P1-02）：发奖与战绩只认报名状态与冻结快照，不按结算时点
+    净值重新判爆仓；`bust_rate` 由 `entry.status` 推导。
+    """
 
     def __init__(
         self,
@@ -1399,22 +1601,13 @@ class SettleContest:
 
     async def execute(self, *, contest_id: int, now: datetime | None = None) -> dict:
         at = now or now_cn()
-        stored = await self.repo.get_contest(contest_id)
+        # 结算权：行锁 + settled_at 判定在同一事务里，两个并发结算只有一个能进来。
+        stored = await self.repo.get_contest_for_update(contest_id)
         if stored is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
-        # 幂等锚点：settled_at 非空即已发过奖，直接返回上次结果，绝不二次 credit。
+        # 幂等锚点：settled_at 非空即已发过奖；这里只补收口，绝不二次 credit。
         if stored.settled_at is not None:
-            return {
-                "contest_id": contest_id,
-                "status": ContestStatus.FINISHED.value,
-                "paid": [],
-                "eliminated": [],
-                "released": [],
-                "gaps": [],
-                "settled_at": to_beijing_iso(stored.settled_at),
-                "already_settled": True,
-                "as_of": to_beijing_iso(at),
-            }
+            return await self._complete_after_settled(stored, at)
         # 赛末才结算（contest-config §4）：提前结算会冻结奖金，且 settled_at 不可逆。
         if stored.phase(trade_date_of(at)) not in (
             ContestStatus.SETTLING,
@@ -1425,92 +1618,119 @@ class SettleContest:
                 code="contest.not_finished",
             )
 
-        board = await GetLeaderboard(self.repo, self.directory, self.trading).execute(
-            contest_id=contest_id, limit=MAX_LEADERBOARD_ROWS
-        )
-        fact = board.fact or {}
-        contest = fact["contest"]
-        items = fact["items"]
+        entries = await self.repo.list_entries(contest_id)
+        frozen = await self.repo.get_settlement_snapshots(contest_id, stored.end_date)
+        ranks, final_date = _frozen_ranks(entries, frozen)
+        active = [entry for entry in entries if entry.status is EntryStatus.ACTIVE]
+        if active and final_date is None:
+            # 冻结快照缺失就是结算条件不成立：按实时行情发奖正是 P1-07 的根因。
+            raise Conflict(
+                "赛末冻结快照缺失（leaderboard_snapshot），不能按实时行情结算",
+                code="settlement.snapshot_missing",
+                detail={
+                    "contest_id": contest_id,
+                    "end_date": stored.end_date.isoformat(),
+                    "entries": len(active),
+                },
+            )
+
+        threshold = _bust_threshold(stored)
+        gaps: list[str] = []
         paid: list[dict] = []
         eliminated: list[dict] = []
-        #: account_id → agent_id：归档时要按 agent 生成逐票折算的幂等键。
-        # item 379：取「全部报名」而不是榜单——榜单跳过 WITHDRAWN，旧代码退赛
-        # 没归档的账户只能在这里兜住，否则结算后它仍 active、本金一直占着池子。
-        released_accounts: dict[UUID, UUID] = {}
-        for settlement_entry in await self.repo.list_entries(contest_id):
-            if settlement_entry.account_id is not None:
-                released_accounts[settlement_entry.account_id] = settlement_entry.agent_id
-        gaps = list(fact.get("gaps") or [])
 
-        for row in items:
-            entry = await self.repo.get_entry(contest_id, row["agent_id"])
-            if entry is None:
+        # 1) 爆仓判定与淘汰：只认冻结快照（最后一次快照）与报名状态；
+        #    已淘汰的报名不会因为账户回升而「复活」。
+        for entry in entries:
+            if entry.status is not EntryStatus.ACTIVE:
                 continue
-            if row.get("bust") and entry.status is EntryStatus.ACTIVE:
-                entry.status = EntryStatus.ELIMINATED
-                entry.eliminated_at = at
-                entry.reason = "爆仓线（bust_threshold）"
-                await self.repo.save_entry(entry)
-                eliminated.append({"agent_id": row["agent_id"], "reason": entry.reason})
-            if row.get("bust"):
-                continue  # 爆仓不计奖（榜单仍显示名次，但不发钱）
-            prize = Decimal(str(row.get("prize") or 0))
+            record = frozen.get(entry.agent_id)
+            if record is None or record.trade_date != final_date:
+                gaps.append(f"agent:{entry.agent_id}.snapshot.missing")
+                continue
+            if record.return_pct > threshold:
+                continue
+            entry.status = EntryStatus.ELIMINATED
+            entry.eliminated_at = at
+            entry.reason = "爆仓线（bust_threshold）"
+            await self.repo.save_entry(entry)
+            eliminated.append({"agent_id": entry.agent_id, "reason": entry.reason})
+
+        # 2) 发奖：只给「在册 + 冻结名次 + 未爆仓」的报名；奖金进个人账户
+        #    （比赛账户赛后归档，钱留在里面等于拿不到）。
+        for entry in entries:
+            if entry.status is not EntryStatus.ACTIVE:
+                continue
+            record = frozen.get(entry.agent_id)
+            if record is None or record.trade_date != final_date:
+                continue
+            rank = ranks.get(entry.agent_id)
+            if rank is None:
+                continue
+            prize = stored.prize_for(rank, stored.prize_pool)
             if prize <= 0 or entry.account_id is None:
                 continue
-            agent = await self.directory.agent(row["agent_id"])
+            agent = await self.directory.agent(entry.agent_id)
             if agent is None:
-                gaps.append(f"agent:{row['agent_id']}.missing")
+                gaps.append(f"agent:{entry.agent_id}.missing")
                 continue
-            # 奖金进个人账户：比赛账户赛后归档，钱留在里面等于拿不到。
             target_account = await self.trading.ensure_personal_account(agent.principal_id)
             if await self.trading.credit(
                 target_account,
                 prize,
                 note=f"contest:{contest_id}:prize",
-                dedupe_key=f"contest:{contest_id}:prize:{row['agent_id']}",
+                dedupe_key=f"contest:{contest_id}:prize:{entry.agent_id}",
                 ledger_type="contest_prize",
             ):
-                paid.append({"agent_id": row["agent_id"], "prize": str(prize)})
+                paid.append({"agent_id": entry.agent_id, "prize": str(prize)})
             else:
-                gaps.append(f"agent:{row['agent_id']}.account.missing")
+                gaps.append(f"agent:{entry.agent_id}.account.missing")
 
         stored.settled_at = at
         stored.status = ContestStatus.FINISHED
         await self.repo.save_contest(stored)
 
-        # 单场战绩：与 settled_at 同一事务写入；无快照的 agent 不写（不把「没数据」混进胜率分母）。
-        scored = [row for row in items if row.get("return_pct") is not None]
-        records = [
-            AgentRecord(
-                agent_id=row["agent_id"],
-                contest_id=contest_id,
-                return_pct=Decimal(str(row["return_pct"])),
-                rank=index,
-                win_rate=(
-                    Decimal("1.0000") if Decimal(str(row["return_pct"])) > 0 else Decimal("0.0000")
-                ),
-                bust_rate=(Decimal("1.0000") if row.get("bust") else Decimal("0.0000")),
+        # 3) 单场战绩：与 settled_at 同一事务写入；无快照的报名不写行
+        #    （不把「没数据」混进胜率分母）。淘汰者的名次取最后一次快照，
+        #    bust_rate 由报名状态推导，不按结算瞬间净值重算（审计 P1-02）。
+        records: list[AgentRecord] = []
+        for entry in entries:
+            if entry.status not in (EntryStatus.ACTIVE, EntryStatus.ELIMINATED):
+                continue
+            record = frozen.get(entry.agent_id)
+            if record is None:
+                gaps.append(f"agent:{entry.agent_id}.snapshot.missing")
+                continue
+            if entry.status is EntryStatus.ACTIVE and record.trade_date != final_date:
+                # 在册选手的最后一条快照不在赛末冻结日：没有赛末名次，不写战绩。
+                gaps.append(f"agent:{entry.agent_id}.snapshot.stale")
+                continue
+            records.append(
+                AgentRecord(
+                    agent_id=entry.agent_id,
+                    contest_id=contest_id,
+                    return_pct=record.return_pct,
+                    rank=ranks.get(entry.agent_id, record.rank),
+                    win_rate=(
+                        Decimal("1.0000")
+                        if record.return_pct > 0
+                        else Decimal("0.0000")
+                    ),
+                    bust_rate=(
+                        Decimal("1.0000")
+                        if entry.status is EntryStatus.ELIMINATED
+                        else Decimal("0.0000")
+                    ),
+                )
             )
-            for index, row in enumerate(scored, start=1)
-        ]
         await self.repo.save_agent_records(records)
 
-        # 赛后归档比赛账户（硬隔离收口）：撤在途委托、持仓按最新价折现、撤绑定、
-        # 现金全额回流本金池。只 archive 不折算的话，持仓市值就永远留在一个不再交易的
-        # 账户里——榜单算得出这份净值，用户却拿不回去（item 373 一并收口）。
-        released: list[dict] = []
-        for account_id, agent_id in sorted(released_accounts.items()):
-            result = await self.trading.release_contest_account(
-                account_id,
-                note=f"contest:{contest_id}:settle",
-                dedupe_prefix=f"contest:{contest_id}:settle:{agent_id}",
-            )
-            if result is None:
-                gaps.append(f"agent:{agent_id}.account.missing")
-                continue
-            released.append({"agent_id": agent_id, "refunded": str(result.refunded)})
+        # 4) 赛后归档比赛账户（硬隔离收口）：撤在途委托、持仓按最新价折现、撤绑定、
+        #    现金全额回流本金池。取「全部报名」而不是榜单——榜单跳过 WITHDRAWN，
+        #    旧代码退赛没归档的账户只能在这里兜住（item 379）。
+        released = await self._release_all(contest_id, entries, gaps)
 
-        # 结算事件落事件中枢：淘汰是 P0（要立刻叫醒 owner），结束是 P1。
+        # 5) 结算事件落事件中枢：淘汰是 P0（要立刻叫醒 owner），结束是 P1。
         for item in eliminated:
             await self.repo.emit(
                 NewEvent(
@@ -1536,7 +1756,7 @@ class SettleContest:
                     "contest_id": contest_id,
                     "paid": len(paid),
                     "eliminated": len(eliminated),
-                    "prize_pool": contest.get("prize_pool"),
+                    "prize_pool": str(stored.prize_pool),
                 },
                 dedupe_key=f"contest:{contest_id}:finished",
                 origin="rule",
@@ -1550,11 +1770,78 @@ class SettleContest:
             "paid": paid,
             "eliminated": eliminated,
             "released": released,
-            "gaps": gaps,
+            # 同一条缺失会在判定与战绩两段各记一次：出口去重，回执保持可读。
+            "gaps": list(dict.fromkeys(gaps)),
             "settled_at": to_beijing_iso(at),
             "already_settled": False,
             "as_of": to_beijing_iso(at),
         }
+
+    async def _complete_after_settled(self, stored: Contest, at: datetime) -> dict:
+        """已结算：幂等补收口（账户归档 + 结束事件），不重复发奖、不改战绩。
+
+        覆盖两种形态：并发/重放时后到的结算请求，以及历史数据里
+        「`settled_at` 已写、账户却没归档」的报名（审计 P1-04）。释放本身幂等，
+        重复调用不会二次回流本金。状态若与 `settled_at` 不一致（历史半途数据），
+        这里顺手修回 finished。
+        """
+        contest_id = stored.id
+        assert contest_id is not None  # 从库里读出的赛事必有主键
+        entries = await self.repo.list_entries(contest_id)
+        gaps: list[str] = []
+        released = await self._release_all(contest_id, entries, gaps)
+        if stored.status is not ContestStatus.FINISHED:
+            stored.status = ContestStatus.FINISHED
+            await self.repo.save_contest(stored)
+        await self.repo.emit(
+            NewEvent(
+                type="contest.finished",
+                subject_type="contest",
+                subject_id=str(contest_id),
+                payload={
+                    "contest_id": contest_id,
+                    "paid": 0,
+                    "eliminated": 0,
+                    "prize_pool": str(stored.prize_pool),
+                },
+                dedupe_key=f"contest:{contest_id}:finished",
+                origin="rule",
+                as_of=at,
+            )
+        )
+        await self.repo.commit()
+        return {
+            "contest_id": contest_id,
+            "status": ContestStatus.FINISHED.value,
+            "paid": [],
+            "eliminated": [],
+            "released": released,
+            "gaps": list(dict.fromkeys(gaps)),
+            "settled_at": to_beijing_iso(stored.settled_at),
+            "already_settled": True,
+            "as_of": to_beijing_iso(at),
+        }
+
+    async def _release_all(
+        self, contest_id: int, entries: list[ContestEntry], gaps: list[str]
+    ) -> list[dict]:
+        """收口全部带账户的报名（幂等：已归档账户 adapter 早退，refunded=0）。"""
+        accounts: dict[UUID, UUID] = {}
+        for entry in entries:
+            if entry.account_id is not None:
+                accounts[entry.account_id] = entry.agent_id
+        released: list[dict] = []
+        for account_id, agent_id in sorted(accounts.items()):
+            result = await self.trading.release_contest_account(
+                account_id,
+                note=f"contest:{contest_id}:settle",
+                dedupe_prefix=f"contest:{contest_id}:settle:{agent_id}",
+            )
+            if result is None:
+                gaps.append(f"agent:{agent_id}.account.missing")
+                continue
+            released.append({"agent_id": agent_id, "refunded": str(result.refunded)})
+        return released
 
 
 class ScanContestBusts:

@@ -112,6 +112,17 @@ class ContestAnnouncement:
 class ContestRepositoryPort(Protocol):
     async def create_contest(self, contest: Contest) -> Contest: ...
     async def get_contest(self, contest_id: int) -> Contest | None: ...
+
+    async def get_contest_for_update(self, contest_id: int) -> Contest | None:
+        """锁读赛事行（`SELECT ... FOR UPDATE`），锁持有到事务提交。
+
+        结算/取消/报名/审批都用这一把行锁串行化：结算看不到「锁释放后才提交」的
+        报名，报名也看不到「锁释放后才落库」的 `settled_at`。报名/审批还会改
+        `prize_pool`，所以同样用独占锁（`FOR SHARE` 会让并发报名的奖金池丢更新）。
+        实现必须绕过身份映射读库值。
+        """
+        ...
+
     async def list_contests(
         self, status: ContestStatus | str | None = None, limit: int = 50
     ) -> list[Contest]: ...
@@ -169,6 +180,16 @@ class ContestRepositoryPort(Protocol):
         self, contest_id: int, agent_ids: list[UUID]
     ) -> dict[UUID, ContestRankRecord]:
         """每个 agent 最近一次名次快照（跨所有交易日），首日或从未落过快照的 agent 不在结果里。"""
+        ...
+
+    async def get_settlement_snapshots(
+        self, contest_id: int, end_date: date
+    ) -> dict[UUID, ContestRankRecord]:
+        """每个 agent 在 `trade_date <= end_date` 的最后一条名次快照（结算冻结排名用）。
+
+        结算只认这份快照：`end_date` 前最后一个有快照的交易日就是「赛末冻结日」，
+        发奖与战绩都不再按结算时点的实时行情重估（审计 P1-07）。
+        """
         ...
 
 
