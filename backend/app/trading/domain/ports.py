@@ -178,6 +178,16 @@ class TradingRepository(Protocol):
 
     async def save_account(self, account: Account) -> None: ...
 
+    async def update_account_archived_at(
+        self, account_id: UUID, archived_at: datetime
+    ) -> None:
+        """只写归档时间一列（`archived_at`），不碰资金/规则列。
+
+        归档路径专用（PR #292 对抗评审 P2-2）：`save_account` 是整行绝对写，
+        会把并发成交/出入金改过的 `cash/frozen_cash` 按旧值写回（净造钱）。
+        """
+        ...
+
     async def save_day_start_equity(
         self,
         account_id: UUID,

@@ -724,6 +724,31 @@ async def test_roll_t1_skips_when_buy_before_unlock():
     assert repo.rolls[(PERSONAL_ACCOUNT_ID, TODAY)].skip_reason == "t1.missed"
 
 
+@pytest.mark.asyncio
+async def test_roll_t1_unlocks_via_targeted_update_not_row_write():
+    """调用点级保护（PR #292 评审 P2-2）：T+1 解锁必须走定向 `update_position_available`。
+
+    回归到整行 `save_position` 时这里直接 AssertionError：解锁读到的持仓在「读 → 写」
+    之间可能已被竞价结算改过 qty_total，整行回写会把当日买入抹成可卖（T+1 破）。
+    """
+
+    class _NoRowWriteRepo(FakeRepo):
+        async def save_position(self, position: Position) -> None:
+            raise AssertionError(
+                "T+1 解锁必须走 update_position_available，禁止整行 save_position"
+            )
+
+    repo = _NoRowWriteRepo()
+    repo.add_account(Account(id=None, principal_id=OWNER_PRINCIPAL_ID))
+    repo.positions[(PERSONAL_ACCOUNT_ID, "600000")] = Position(
+        account_id=PERSONAL_ACCOUNT_ID, code="600000", qty_total=500, qty_available=0
+    )
+    morning = datetime(2026, 11, 19, 9, 16, tzinfo=CN_TZ)
+    results = await roll_t1(repo, calendar=None, now=morning, force_session=True)
+    assert results == [{"account_id": PERSONAL_ACCOUNT_ID, "status": "done"}]
+    assert repo.positions[(PERSONAL_ACCOUNT_ID, "600000")].qty_available == 500
+
+
 # --------------------------------------------------------------------- mandate 前置风控
 # 口径见 docs/risk-control.md §三：只拦买入；笔数按「已入队订单」；日亏损用基准权益列。
 

@@ -5,7 +5,9 @@ P1-1：T+1 解锁不再被开盘竞价窗口挡住——09:15 起的解锁必须
 P1-2：退赛/收口撤单分页撤到没有在途委托（>200 张也全撤、冻结清零）；matcher 对
       已归档账户的残留委托只解冻作废，不再成交。
 P1-3：统一交易窗口闸门——盘前/收盘后/非交易日拒单（order.session_closed），午休
-      收单排队（可挂可撤）；撤单收盘后拒（order.cancel_closed），午休允许。
+      收单排队（可挂可撤）；撤单收盘后/非交易日拒（order.cancel_closed），午休允许。
+      午休/收盘竞价排队单的行情新鲜度闸门放宽（行情源停在上一段连续竞价，PR #292
+      评审 P1-1）：用最近可得行情作参考价，涨跌停/价格笼子照常校验。
 P1-4：盯市与 T+1 解锁走定向列更新，不再整行回写覆盖并发成交的 qty_total/cost_price。
 P1-5：归档前置闸门收进 `ArchiveAccount`，管理员路径与 owner 自助路径同一条：
       有持仓/在途委托 → 409 account.has_open_exposure，不退款、不归档。
@@ -22,7 +24,7 @@ from __future__ import annotations
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
@@ -34,6 +36,7 @@ from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Conflict
 from app.shared.kernel.time import CN_TZ
 from app.shared.kernel.trading_rules import Side
+from app.trading.application.auction import SettleOpenAuction
 from app.trading.application.binding import ArchiveAccount
 from app.trading.application.liquidation import LiquidateAccountAtMarket
 from app.trading.application.matching import OrderMatcher, roll_t1
@@ -63,6 +66,11 @@ AFTER_AUCTION = datetime(2026, 11, 19, 9, 30, tzinfo=CN_TZ)
 LATE_ROLL = datetime(2026, 11, 19, 10, 30, tzinfo=CN_TZ)
 PRE_OPEN = datetime(2026, 11, 19, 8, 0, tzinfo=CN_TZ)
 LUNCH = datetime(2026, 11, 19, 12, 0, tzinfo=CN_TZ)
+#: 午休期间生产可得的最新行情时点：东财 f86 停在 11:30（最后成交），采集器午休不采。
+LUNCH_QUOTE = datetime(2026, 11, 19, 11, 30, tzinfo=CN_TZ)
+CLOSING_AUCTION = datetime(2026, 11, 19, 14, 59, 30, tzinfo=CN_TZ)
+#: 收盘竞价期间生产可得的最新行情时点：连续竞价 14:57 收尾。
+CLOSING_QUOTE = datetime(2026, 11, 19, 14, 57, tzinfo=CN_TZ)
 AFTER_CLOSE = datetime(2026, 11, 19, 15, 1, tzinfo=CN_TZ)
 SATURDAY = datetime(2026, 11, 21, 10, 0, tzinfo=CN_TZ)
 #: 100 股 @10.00 的冻结 = 1000.00 + 最低佣金 5.00 + 过户费 0.01
@@ -105,6 +113,22 @@ async def _seed_account(principal_id: UUID, *, cash: str = "100000.00") -> UUID:
         )
         assert account.id is not None
         return account.id
+
+
+async def _seed_principal(principal_id: UUID) -> None:
+    """归属用户：归档退款要求 `principal.kind='user'`（`resolve_user_principal`）。
+
+    不建 principal 行时退款会被跳过（`refunded=0`），并发退款的用例必须建。
+    """
+    async with session_scope() as session:
+        await session.execute(
+            text(
+                "insert into principal (id, kind, display_name) "
+                "values (:pid, 'user', 'item88-test') "
+                "on conflict (id) do nothing"
+            ),
+            {"pid": principal_id},
+        )
 
 
 async def _seed_position(
@@ -221,6 +245,15 @@ async def _cleanup(
         )
         await session.execute(
             text("delete from capital_account where id = :aid"), {"aid": account_id}
+        )
+        # 竞价结算台账（唯一键 trade_date+code）与测试 principal 也要清，
+        # 否则同一临时库重跑会命中「已结算」短路、principal 行残留。
+        await session.execute(
+            text("delete from oms_auction_settlement where code = :code"),
+            {"code": CODE},
+        )
+        await session.execute(
+            text("delete from principal where id = :pid"), {"pid": principal_id}
         )
         if security_inserted:
             await session.execute(
@@ -491,6 +524,79 @@ async def test_matcher_terminates_orders_of_archived_account() -> None:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
 
 
+class _AuctionMarket:
+    """`SettleOpenAuction` 的开盘价兜底源：只实现 `auction_quote`。"""
+
+    def __init__(self, price: Decimal, as_of: datetime) -> None:
+        self._quote = replace(_quote(), price=price, as_of=as_of)
+
+    async def auction_quote(self, code: str):
+        return self._quote
+
+
+async def test_auction_settle_skips_archived_account() -> None:
+    """09:16 竞价挂单 → 账户归档 → 09:25 结算不成交：解冻作废，冻结归零。
+
+    归档闸门正常挡住「有在途委托的账户」；这里模拟历史残留/归档竞态，
+    结算入口必须自守（PR #292 对抗评审 P2-1）。同一用例钉住结算台账落库：
+    迁移建的 `oms_auction_settlement.id` 是 Uuid 无默认值，模型此前写 BigInteger
+    自增，Core insert 不带 id 会炸 NotNullViolation（对抗评审 P1-1 存量缺陷）。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        market = FakeMarket(replace(_quote(), as_of=AUCTION_UNLOCK), _book())
+        placed = await _place(principal_id, now=AUCTION_UNLOCK, market=market)
+        assert placed.ok, placed
+        order_id = placed.fact["id"]
+        assert placed.fact["auction_pending"] is True
+
+        # 模拟历史残留/竞态：账户带着在途竞价单被归档
+        async with session_scope() as session:
+            await session.execute(
+                text("update capital_account set archived_at = now() where id = :aid"),
+                {"aid": account_id},
+            )
+
+        async with session_scope() as session:
+            summary = await SettleOpenAuction(
+                SqlTradingRepository(session),
+                _AuctionMarket(Decimal("10.00"), AUCTION_SETTLE),
+                _settings(),
+            ).execute(now=AUCTION_SETTLE)
+
+        assert summary.filled_orders == 0
+        assert summary.skipped == 1
+        order = await _order_row(order_id)
+        account = await _account_row(account_id)
+        assert order.status == "cancelled"
+        assert "归档" in order.reason
+        assert account.frozen_cash == Decimal("0.00"), "作废必须解冻，否则钱锁死在归档户"
+        assert account.cash == Decimal("100000.00")
+        async with session_scope() as session:
+            trades = (
+                await session.execute(
+                    select(func.count())
+                    .select_from(OmsTrade)
+                    .where(OmsTrade.account_id == account_id)
+                )
+            ).scalar_one()
+            ledger = (
+                await session.execute(
+                    text(
+                        "select status from oms_auction_settlement "
+                        "where trade_date = :d and code = :code"
+                    ),
+                    {"d": TODAY, "code": CODE},
+                )
+            ).scalar_one_or_none()
+        assert trades == 0, "归档账户不能在竞价结算中成交"
+        assert ledger == "settled", "结算台账必须落库（id 列 Uuid + 默认值）"
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
 # ---------------------------------------------------------------- P1-3 交易窗口闸门
 
 
@@ -518,19 +624,60 @@ async def test_place_rejected_before_open() -> None:
 
 
 async def test_place_at_lunch_is_accepted_and_queued() -> None:
-    """午休 11:30–13:00 收单排队：委托入队 + 冻结，13:00 起参与连续竞价。"""
+    """午休 12:00 用 11:30 的最新行情可下单（收单排队）：委托入队 + 冻结。
+
+    行情 as_of 用生产真实口径（东财 f86 停在 11:30），不是 12:00——旧实现按
+    60s 新鲜度闸门会把午休下单全量拒成 quote.stale（PR #292 评审 P1-1）。
+    """
     principal_id = uuid.uuid4()
     security_inserted = await _seed_security()
     account_id = await _seed_account(principal_id)
     try:
-        market = FakeMarket(replace(_quote(), as_of=LUNCH), _book())
+        market = FakeMarket(replace(_quote(), as_of=LUNCH_QUOTE), _book())
         result = await _place(principal_id, now=LUNCH, market=market)
 
         assert result.ok, result
         assert result.fact["status"] == "submitted"
         assert result.fact["auction_pending"] is False
+        # 参考价时点透出给调用方（age≈1800s）
+        assert "age≈1800s" in result.evidence
         account = await _account_row(account_id)
         assert account.frozen_cash == FROZEN
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_place_at_closing_auction_uses_last_quote() -> None:
+    """14:59 用 14:57 的最新行情可下单（收盘竞价占位）：排队不撮合，但收单成立。"""
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        market = FakeMarket(replace(_quote(), as_of=CLOSING_QUOTE), _book())
+        result = await _place(principal_id, now=CLOSING_AUCTION, market=market)
+
+        assert result.ok, result
+        assert result.fact["status"] == "submitted"
+        account = await _account_row(account_id)
+        assert account.frozen_cash == FROZEN
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_place_in_continuous_session_rejects_stale_quote() -> None:
+    """放宽只给排队阶段：连续竞价 10:00 用 09:55 的行情仍然 quote.stale。"""
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        market = FakeMarket(
+            replace(_quote(), as_of=NOW - timedelta(minutes=5)), _book()
+        )
+        with pytest.raises(Conflict) as exc:
+            await _place(principal_id, now=NOW, market=market)
+        assert exc.value.code == "quote.stale"
+        account = await _account_row(account_id)
+        assert account.frozen_cash == Decimal("0.00")
     finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
 
@@ -600,6 +747,36 @@ async def test_cancel_allowed_at_lunch() -> None:
         account = await _account_row(account_id)
         assert order.status == "cancelled"
         assert account.frozen_cash == Decimal("0.00")
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_cancel_rejected_on_weekend() -> None:
+    """非交易日撤单与 place 的日历闸对齐：周六 10:00 拒（order.cancel_closed）。
+
+    order_window 只看墙钟，周六 10:00 的 phase 仍是 MORNING、can_cancel=True；
+    旧实现不查交易日历，会在交易所不营业的日子立即改单状态/解冻资金
+    （PR #292 评审 P2-1）。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        placed = await _place(principal_id)
+        assert placed.ok, placed
+        order_id = placed.fact["id"]
+
+        async with session_scope() as session:
+            with pytest.raises(Conflict) as exc:
+                await cancel_order(
+                    SqlTradingRepository(session), _settings(), order_id, now=SATURDAY
+                )
+        assert exc.value.code == "order.cancel_closed"
+        assert exc.value.detail["trade_date"] == "2026-11-21"
+        order = await _order_row(order_id)
+        account = await _account_row(account_id)
+        assert order.status == "submitted"
+        assert account.frozen_cash == FROZEN
     finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
 
@@ -763,5 +940,110 @@ async def test_archive_empty_account_succeeds() -> None:
             )
         assert account.archived_at is not None
         assert (await _account_row(account_id)).archived_at is not None
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+class _LockHookRepo(SqlTradingRepository):
+    """在归档拿账户咨询锁之前，注入一个已提交的并发事务（模拟闸门竞态）。
+
+    PR #292 对抗评审 P2-2：旧实现归档不拿账户锁，闸门查询通过后并发下单/成交
+    仍能提交；这里把并发事务钉在「归档即将拿锁」的时点，确定性复现窗口。
+    """
+
+    def __init__(self, session, hook) -> None:
+        super().__init__(session)
+        self._hook = hook
+        self.fired = False
+
+    async def try_lock_account(self, account_id: UUID) -> bool:
+        if not self.fired:
+            self.fired = True
+            await self._hook()
+        return await super().try_lock_account(account_id)
+
+
+async def test_archive_serializes_with_concurrent_place() -> None:
+    """闸门检查在账户锁内：并发下单先提交 → 归档看到在途委托 → 409。
+
+    旧实现闸门通过后并发单照样入队，归档按陈旧整行写把冻结的钱一起退走
+    （账户已归档 + 委托在途 + 多退 1005.01）。修复后：不归档、不退款、冻结保持。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_principal(principal_id)
+    try:
+        async def inject() -> None:
+            placed = await _place(principal_id)  # 完整真实 place_order，独立事务提交
+            assert placed.ok, placed
+
+        async with session_scope() as session:
+            repo = _LockHookRepo(session, inject)
+            with pytest.raises(Conflict) as exc:
+                await ArchiveAccount(repo).execute(account_id=account_id)
+        assert exc.value.code == "account.has_open_exposure"
+        assert exc.value.detail == {"positions": 0, "open_orders": 1}
+
+        account = await _account_row(account_id)
+        assert account.archived_at is None, "并发下单后不能再归档"
+        assert account.frozen_cash == FROZEN
+        assert account.cash == Decimal("100000.00")
+        async with session_scope() as session:
+            transfers = (
+                await session.execute(
+                    text(
+                        "select count(*) from capital_transfer where account_id = :aid"
+                    ),
+                    {"aid": account_id},
+                )
+            ).scalar_one()
+        assert transfers == 0, "被拒的归档不能退款"
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_archive_refund_reads_fresh_cash_under_lock() -> None:
+    """退款按锁内重读的现金算：并发卖单成交（持仓清零、回款 +1000）不被抹掉。
+
+    旧实现用锁前读到的账户对象退款（cash=100000），并发成交的回款 1000 被
+    整行回写抹掉 = 少退；修复后按库里的 101000 退，账户清零。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_principal(principal_id)
+    try:
+        await _seed_position(
+            account_id, qty_total=100, qty_available=100, cost_price="10.0000"
+        )
+
+        async def inject() -> None:
+            # 并发卖单全部成交：持仓清零、回款 +1000（独立事务已提交）
+            async with session_scope() as s:
+                await s.execute(
+                    text(
+                        "update capital_account set cash = cash + 1000 "
+                        "where id = :aid"
+                    ),
+                    {"aid": account_id},
+                )
+                await s.execute(
+                    text(
+                        "update oms_position set qty_total = 0, qty_available = 0, "
+                        "cost_price = 0 where account_id = :aid and code = :code"
+                    ),
+                    {"aid": account_id, "code": CODE},
+                )
+
+        async with session_scope() as session:
+            repo = _LockHookRepo(session, inject)
+            outcome = await ArchiveAccount(repo).archive(account_id=account_id)
+
+        assert outcome.refunded == Decimal("101000.00"), "退款必须按锁内重读的现金算"
+        account = await _account_row(account_id)
+        assert account.archived_at is not None
+        assert account.cash == Decimal("0.00")
+        assert account.initial_capital == Decimal("0.00")
     finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)

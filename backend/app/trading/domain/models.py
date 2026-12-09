@@ -418,7 +418,8 @@ class AuctionSettlement:
     filled_orders: int = 0
     filled_qty: int = 0
     gap: str = ""
-    id: int | None = None
+    #: 台账主键（Uuid，与迁移 `20261279_auction_matching` 对齐）
+    id: UUID | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 

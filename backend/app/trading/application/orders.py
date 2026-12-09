@@ -642,7 +642,13 @@ async def place_order(
                     f"{code} 行情不是今天的（as_of={quote.as_of.isoformat()}）",
                     code="quote.stale",
                 )
-            if age > settings.risk_quote_max_age_seconds:
+            # 排队阶段（午休 / 收盘竞价占位）放宽年龄闸（PR #292 评审 P1-1）：
+            # 交易所已停止连续撮合，行情源停在上一段连续竞价的最后成交时点
+            # （东财 f86；采集器午休不采），12:00 的行情 age≈1800s，按 60s 闸门
+            # 「收单排队」会被全量误拒成 quote.stale、新功能形同虚设。
+            # 放宽不等于不校验：仍要求行情是今天的（上面的日期闸），涨跌停/价格
+            # 笼子照常按 prev_close 与最新价校验，`quote_age` 透出到证据/拒因 detail。
+            if not window.is_queued and age > settings.risk_quote_max_age_seconds:
                 raise Conflict(
                     f"{code} 行情已过期 {age:.0f}s > "
                     f"{settings.risk_quote_max_age_seconds:.0f}s",
@@ -672,7 +678,13 @@ async def place_order(
             # 上市初期无涨跌幅：此时唯一的拦截来源是价格笼子，提示里不能说「跌停 None」
             if quote.limit_up is None or quote.limit_down is None:
                 message = f"{code} 申报价 {price} 超出价格笼子（当日无涨跌幅，上市初期）"
-                detail = {"price": str(price), "limit_up": None, "limit_down": None}
+                detail = {
+                    "price": str(price),
+                    "limit_up": None,
+                    "limit_down": None,
+                    # 排队阶段参考价可能停在上一段竞价（见上面的新鲜度放宽）
+                    "quote_age": round(age, 1),
+                }
             else:
                 message = (
                     f"{code} 申报价 {price} 超出有效区间"
@@ -682,6 +694,7 @@ async def place_order(
                     "price": str(price),
                     "limit_up": str(quote.limit_up),
                     "limit_down": str(quote.limit_down),
+                    "quote_age": round(age, 1),
                 }
             raise InvalidArgument(message, code="risk.price_out_of_cage", detail=detail)
 
@@ -1008,6 +1021,13 @@ async def place_order(
         )
         if book_gap:
             evidence += f"；{book_gap}，价格笼子按最新价兜底"
+        if window.is_queued:
+            # 排队阶段的参考价必然落后墙钟（行情源停在上一段竞价），把年龄透出，
+            # 让 agent 知道涨跌停/笼子是按哪个时点的行情算的。
+            evidence += (
+                f"；{window.phase.value} 排队单：参考价用最近可得行情"
+                f"（as_of={quote.as_of.isoformat()}，age≈{age:.0f}s）"
+            )
         return ok(
             _order_fact(
                 order,
@@ -1127,6 +1147,20 @@ async def cancel_order(
     # 其余时段按统一窗口判 `can_cancel`：盘前 / 收盘后拒绝（order.cancel_closed），
     # 午休按「收单排队」口径允许（item 88 P1-3）。
     window = order_window(now)
+    # 非交易日与 place 的日历闸对齐（PR #292 评审 P2-1）：order_window 只看墙钟，
+    # 周六 10:00 的 phase 仍是 MORNING、can_cancel=True，不补这道闸就会在交易所
+    # 不营业的日子立即改单状态/解冻资金。放在竞价锁检查之前：周末撞上锁定时段，
+    # 理由应是「非交易日」而不是「竞价锁」。`matcher_force_session` 演示开关整组放行。
+    if not settings.matcher_force_session and not is_trading_day(trade_date_of(now)):
+        raise Conflict(
+            "非交易日不接受撤单",
+            code="order.cancel_closed",
+            detail={
+                "phase": window.phase.value,
+                "trade_date": trade_date_of(now).isoformat(),
+                "as_of": now.isoformat(),
+            },
+        )
     if window.open_cancel_locked:
         raise Conflict(
             "09:20–09:25 为开盘集合竞价撤单锁定期，交易所不接受撤单",
@@ -1142,7 +1176,7 @@ async def cancel_order(
     if not settings.matcher_force_session and not window.can_cancel:
         raise Conflict(
             "当前时段不接受撤单：盘前 09:15 前、收盘 15:00 后暂停受理；"
-            "午休 11:30–13:00 可撤（排队，13:00 生效）",
+            "午休 11:30–13:00 可撤（立即生效，不排队）",
             code="order.cancel_closed",
             detail={"phase": window.phase.value, "as_of": now.isoformat()},
         )

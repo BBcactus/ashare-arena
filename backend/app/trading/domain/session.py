@@ -41,6 +41,10 @@ _OPENING_AUCTION_PHASES = frozenset(
 #: 连续竞价阶段。
 _CONTINUOUS_PHASES = frozenset({MarketPhase.MORNING, MarketPhase.AFTERNOON})
 
+#: 「收单排队」阶段：交易所已停止连续撮合，行情源停在上一段连续竞价的最后成交
+#: 时点（东财 f86），平台的行情新鲜度闸门对这些阶段必须放宽（见 `OrderWindow.is_queued`）。
+_QUEUED_PHASES = frozenset({MarketPhase.LUNCH_BREAK, MarketPhase.CLOSING_AUCTION})
+
 
 @dataclass(frozen=True, slots=True)
 class OrderWindow:
@@ -61,6 +65,16 @@ class OrderWindow:
     @property
     def is_continuous(self) -> bool:
         return self.phase in _CONTINUOUS_PHASES
+
+    @property
+    def is_queued(self) -> bool:
+        """收单排队阶段（午休 / 收盘竞价占位）：可挂、不撮合、行情停在上一段竞价。
+
+        这些阶段行情源的 `as_of` 必然落后墙钟（午休停在 11:30、收盘竞价停在 14:57），
+        行情新鲜度闸门要按 `is_queued` 放宽，否则「收单排队」在真实行情口径下被
+        `quote.stale` 全量拒掉（PR #292 评审 P1-1）。
+        """
+        return self.phase in _QUEUED_PHASES
 
 
 def order_window(now: datetime) -> OrderWindow:
@@ -108,7 +122,8 @@ def order_window(now: datetime) -> OrderWindow:
             )
         case MarketPhase.LUNCH_BREAK:
             # 午间休市：交易所不收申报，平台按「收单排队」口径先收下（可挂可撤），
-            # 13:00 起参与连续竞价。撤单同样只是排队，13:00 前不会真正撤掉。
+            # 13:00 起参与连续竞价。撤单是**立即生效**的（改状态、解冻、发事件，
+            # matcher 不参与撤单）；「排队」只描述委托要等 13:00 才会被撮合。
             return OrderWindow(
                 phase=phase,
                 can_place=True,

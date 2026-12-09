@@ -201,7 +201,8 @@ CODE_HINT: dict[str, str] = {
     "risk.insufficient_cash": "先 account_query 看 available_cash；减 qty 或等卖出资金到账",
     "risk.insufficient_position": "先 position_query 看 sellable_qty；T+1 当天买入不可卖",
     "risk.held_session_forbidden": "现在不在连续竞价时段（09:30–11:30 / 13:00–14:57）"
-    "或不是交易日；held 会话只在连续竞价能自主下单，撤单随时可做",
+    "或不是交易日；held 会话只在连续竞价能自主下单；撤单也看时段：竞价锁定期与"
+    "盘前/收盘后/非交易日不受理，午休可撤",
     "risk.held_auction_forbidden": "集合竞价窗口 held 会话不自主下单（价格未定）；"
     "要参与竞价请让 owner 用直接指令（full），09:20–09:25 不可撤，等 09:30 后连续竞价也可",
     "risk.held_order_quota_exceeded": "今日自主下单笔数已达上限（消息里有 已用/上限）；"
@@ -216,6 +217,10 @@ CODE_HINT: dict[str, str] = {
     "9:25 会按开盘价一次性撮合，未成交的单 9:30 后可撤，不要重试",
     "order.closing_auction_cancel_locked": "现在是 14:57–15:00 收盘竞价撤单锁，交易所不受理撤单；"
     "等 15:00 收盘后按废单/终态处理，不要重试",
+    "order.session_closed": "当前不在可申报时段：盘前 09:15 前、收盘 15:00 后与非交易日"
+    "不接单；午休 11:30–13:00 可下单（排队，13:00 起参与连续竞价）。到点再试，别改参数重试",
+    "order.cancel_closed": "当前不接受撤单：盘前 09:15 前、收盘 15:00 后与非交易日暂停受理；"
+    "午休 11:30–13:00 可撤（立即生效）。等开市再撤",
     "order.idempotency_conflict": "同一 idempotency_key 已被其他账户使用，换一个 key",
     # 执行链 S1：服务端保护单
     "trigger.protect_requires_buy": "只有买单能绑定止损/止盈；卖出平仓请直接 order_place(side=sell)",
@@ -581,7 +586,8 @@ async def order_place(
     "受理是异步的，终态用 order_query 确认。"
     "时段：09:20–09:25 开盘竞价撤单锁、14:57–15:00 收盘竞价撤单锁，这两个窗口调用返回 "
     "order.auction_cancel_locked / order.closing_auction_cancel_locked；"
-    "09:15–09:20、09:25–09:30 与连续竞价可撤。"
+    "盘前 09:15 前、收盘 15:00 后与非交易日不受理（order.cancel_closed）；"
+    "09:15–09:20、09:25–09:30、午休 11:30–13:00 与连续竞价可撤（午休撤单立即生效，不排队）。"
     "参数：order_id 或 trigger_id 二选一（trigger_id 来自 order_place 的 protection 或 "
     "order_query(kind=triggers)）；撤保护单时 oco=true（默认）整组撤、false 只撤该腿；"
     "多账户时用 account_id 指定户，不传走个人默认账户（比赛账户要显式传）。"

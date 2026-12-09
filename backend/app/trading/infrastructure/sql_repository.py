@@ -454,9 +454,9 @@ class SqlTradingRepository:
     async def get_account(self, account_id: UUID, *, for_update: bool = False) -> Account | None:
         stmt = select(CapitalAccount).where(CapitalAccount.id == account_id)
         if for_update:
-            # 不加 populate_existing（item 85 P2-1 评估）：归档→退款
-            # （capital.refund_archived_account）依赖身份映射里未提交的 archived_at，
-            # 刷新会把归档丢掉。需要「锁内一定读库值」的路径用 get_account_for_update。
+            # 保持身份映射语义（不加 populate_existing）：命中会话对象时返回会话里的
+            # 值，调用方在本事务内先读后改的顺序依赖这一点。需要「锁内一定读库值」
+            # 的路径（下单/撤单/竞价结算/归档退款）用 get_account_for_update。
             stmt = stmt.with_for_update()
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return _account(row) if row else None
@@ -465,8 +465,8 @@ class SqlTradingRepository:
         """锁内重读账户：直接读列值（`SELECT ... FOR UPDATE`），绕过 session 身份映射。
 
         为什么不能复用 `get_account(..., for_update=True)`：后者命中身份映射时返回的是
-        会话里的旧对象（归档→退款流程依赖这一点，见 `capital.refund_archived_account`），
-        拿它做资金校验或整行回写会覆盖并发提交的成交/出入金（item 85 P0-2）。
+        会话里的旧对象，拿它做资金校验或整行回写会覆盖并发提交的成交/出入金
+        （item 85 P0-2；归档退款同理，PR #292 对抗评审 P2-2）。
         """
         stmt = (
             select(CapitalAccount.__table__)
@@ -717,6 +717,20 @@ class SqlTradingRepository:
         row.allowed_boards = rules.board_values()
         row.allowed_playbooks = list(rules.allowed_playbooks)
         row.forbidden = list(rules.forbidden)
+
+    async def update_account_archived_at(
+        self, account_id: UUID, archived_at: datetime
+    ) -> None:
+        """归档只写 `archived_at` 一列（PR #292 对抗评审 P2-2）。
+
+        整行 `save_account` 会把调用方读到的现金/冻结按旧值写回，抹掉并发成交的
+        扣款（退款按旧余额算 = 净造钱）。归档只改归档状态，资金列一概不碰。
+        """
+        await self.session.execute(
+            update(CapitalAccount)
+            .where(CapitalAccount.id == account_id)
+            .values(archived_at=archived_at)
+        )
 
     async def save_day_start_equity(
         self,

@@ -419,9 +419,27 @@ class ArchiveAccount:
             raise NotFound("账户不存在", code="account.not_found")
         if account.archived:
             return ArchiveOutcome(account=account, refunded=Decimal(0))
+        # 与 place_order / matcher 同序（PR #292 对抗评审 P2-2）：先拿账户咨询锁，
+        # 再把「闸门检查 + 退款读额 + 归档写」全部放在同一把锁内。不锁的话，闸门
+        # 查询（list_positions/list_orders）通过后并发下单/成交仍能提交，归档随后
+        # 按锁前读到的陈旧整行回写，会把成交扣款抹掉、把刚冻结的保证金一起退走
+        # （净造钱）。try 失败按账户忙碌处理，与下单/撮合同一口径。
+        if not await self.repo.try_lock_account(account_id):
+            raise Conflict(
+                "账户正在记账（撮合结算中），请稍后重试", code="account.busy"
+            )
+        # 锁内重读账户列值（绕过身份映射）：闸门与退款都必须基于库里的现金/冻结，
+        # 不能用锁前读到的对象——它可能早于锁等待期间提交的成交/出入金。
+        account = await self.repo.get_account_for_update(account_id)
+        if account is None:
+            raise NotFound("账户不存在", code="account.not_found")
+        if account.archived:
+            # 等锁期间另一个归档先提交了：幂等返回，不重复退款（此时可用现金已为 0）
+            return ArchiveOutcome(account=account, refunded=Decimal(0))
         # 前置闸门（item 88 P1-5）：`refund_archived_account` 只退可用现金，持仓市值
         # 和在途冻结会留在归档账户里再也出不来；残留委托还会被 matcher 继续撮合。
-        # 管理员归档与 owner 自助归档共用这一道闸，不允许绕过。
+        # 管理员归档与 owner 自助归档共用这一道闸，不允许绕过。检查在咨询锁内，
+        # 并发下单/成交拿不到锁，闸门看到的就是归档这一刻的确定状态。
         positions = await self.repo.list_positions(account_id)
         open_orders = await self.repo.list_orders(
             account_id,
@@ -451,9 +469,14 @@ class ArchiveAccount:
                     revoked_at=now_utc(),
                 )
             )
+        # 归档写只动 archived_at 一列：整行 `save_account` 会把并发改过的
+        # cash/frozen_cash 按旧值写回（同一把锁内虽已串行，但定向写让「归档只改
+        # 归档状态」这件事在代码上显式，不会顺手覆盖资金列）。
         account.archived_at = now_utc()
-        await self.repo.save_account(account)
-        # 销户即退钱：可用现金全额退回用户本金池（找不到归属用户则跳过）
+        await self.repo.update_account_archived_at(account_id, account.archived_at)
+        # 销户即退钱：可用现金全额退回用户本金池（找不到归属用户则跳过）。
+        # 退款在锁内重读账户（refund_archived_account 内部 get_account_for_update），
+        # 金额按库里的最新可用现金算，不会多退。
         transfer = await refund_archived_account(self.repo, account)
         # 归档是 agent 必须知道的事（§5.8.4：不要再用它下单），钱已退回、余额为 0
         await announce_capital_change(

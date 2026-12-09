@@ -31,7 +31,7 @@ from app.shared.kernel.errors import DataUnavailable, DomainError
 from app.shared.kernel.time import combine_cn, now_cn, trade_date_of
 from app.shared.kernel.trading_rules import Fee, Side
 from app.trading.application.events import auction_settled_event
-from app.trading.application.matching import settle_fills
+from app.trading.application.matching import settle_fills, terminate_archived_order
 from app.trading.domain.matching import FillPlan, MatchPlan
 from app.trading.domain.models import (
     AuctionSettlement,
@@ -341,6 +341,22 @@ class SettleOpenAuction:
             if account is None:
                 summary.gaps.append(f"{fresh.code}:account.not_found:{fresh.id}")
                 await self._repo.rollback()
+                return False
+            if account.archived:
+                # 归档账户不参与任何撮合（PR #292 对抗评审 P2-1）：归档闸门正常会
+                # 挡住「有在途委托的账户」，这里兜底两类可达路径——闸门上线前的
+                # 历史残留，以及「闸门通过 → 并发落竞价单 → 归档提交」的竞态。
+                # 与 matcher 同一套账务：解冻 → cancelled → 事件，不产生成交。
+                fresh.auction_pending = False
+                await terminate_archived_order(
+                    self._repo,
+                    fresh,
+                    account,
+                    now=now,
+                    summary=MatchSummary(),
+                )
+                await self._repo.commit()
+                summary.skipped += 1
                 return False
             position = await self._repo.get_position(
                 fresh.account_id, fresh.code, for_update=True

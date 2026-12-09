@@ -669,8 +669,8 @@ ISO 时间列表）、`retry_wait_seconds`（本周未成功时的退避冷却�
 | `risk.breaker.anomaly_pause` | platform | 当日已异常暂停（单笔 > 20 万 / 每小时 ≥ 20 笔 / 当日 ≥ 100 笔），只许平仓，人工解除同一入口 |
 | `risk.protection_unavailable` | platform | 触发引擎连续 >2 个撮合周期没成功（`GET /risk/protection` 的 `stale=true`），armed 的止损/止盈不再可信，**带 `protect` 的新 BUY** 被拒；不带 `protect` 的 BUY 与所有 SELL 不受影响（`detail` 给 `last_ok_at/last_ok_age_seconds/stale_threshold_seconds/engine_state/last_error`）。非交易时段与 `protection_enabled=false` 不触发 |
 | `risk.held_session_forbidden` | platform | 平台自动唤醒（`X-Arena-Session` 的 access=held）在非交易时段下单（`detail.phase` 给当时时段） |
-| `order.session_closed` | market | 统一交易窗口闸（item 88 P1-3）：盘前（<09:15）/ 收盘后（>=15:00）/ 非交易日不接受申报，`detail` 给 `phase/trade_date/as_of`。午休 11:30–13:00 **收单排队不拒**（委托入队，13:00 起参与连续竞价）；`matcher_force_session` 演示开关开着时不拦 |
-| `order.cancel_closed` | market | 撤单窗口闸（item 88 P1-3）：盘前 / 收盘后 / 非交易日暂停受理，`detail` 给 `phase/as_of`；午休可撤（排队，13:00 生效）。集合竞价锁定期另有两码：`order.auction_cancel_locked`（09:20–09:25）/ `order.closing_auction_cancel_locked`（14:57–15:00） |
+| `order.session_closed` | market | 统一交易窗口闸（item 88 P1-3）：盘前（<09:15）/ 收盘后（>=15:00）/ 非交易日不接受申报，`detail` 给 `phase/trade_date/as_of`。午休 11:30–13:00 与收盘竞价 14:57–15:00 **收单排队不拒**（午休单入队、13:00 起参与连续竞价；收盘竞价单本片不撮合，15:05 日终废单）；排队阶段行情新鲜度闸放宽——用最近可得行情作参考价（`detail.quote_age` 给年龄，成功回执 `evidence` 也带），涨跌停/价格笼子仍按 `prev_close` 与最新价校验（PR #292 评审 P1-1）；`matcher_force_session` 演示开关开着时不拦 |
+| `order.cancel_closed` | market | 撤单窗口闸（item 88 P1-3）：盘前 / 收盘后 / 非交易日暂停受理，`detail` 给 `phase/trade_date/as_of`；午休可撤（**立即生效，不排队**）。集合竞价锁定期另有两码：`order.auction_cancel_locked`（09:20–09:25）/ `order.closing_auction_cancel_locked`（14:57–15:00） |
 | `risk.held_auction_forbidden` | platform | held 会话在集合竞价（09:15–09:25 / 14:57–15:00）下单——价格未定，不自主 |
 | `risk.held_order_quota_exceeded` | platform | held 会话今日自主下单已达 `agent.max_held_orders_per_day`（消息带「今日已用 N/M」，`detail` 给 `used/quota/day`） |
 | `contest.not_started` | platform | 比赛账户所属比赛未开赛（`applying`/`published`/`draft`），报名期锁定开仓；`detail` 给 `contest_id/contest/status/phase/start_date` |

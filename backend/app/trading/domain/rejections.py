@@ -26,8 +26,17 @@ class RejectionScope(StrEnum):
     PLATFORM = "platform"  # 平台风控（可配）：mandate 越权、限额、熔断
 
 
-#: 交易所层拒单码（`docs/risk-control.md` §二 第 4、6 项）
-_MARKET_CODES = frozenset({"risk.bad_qty", "risk.price_out_of_cage"})
+#: 交易所层拒单码（`docs/risk-control.md` §二 第 4、6 项）。
+#: 时段闸（`order.session_closed` / `order.cancel_closed`）由交易所营业时间决定，
+#: 同属「市场不接」：换参数重试没用，要换时间（PR #292 评审 P3-1）。
+_MARKET_CODES = frozenset(
+    {
+        "risk.bad_qty",
+        "risk.price_out_of_cage",
+        "order.session_closed",
+        "order.cancel_closed",
+    }
+)
 
 #: 平台层拒单码前缀（mandate / 熔断 / 会话降权）
 #: `risk.held_` 覆盖 held 会话三道闸：held_session_forbidden（非交易时段）/

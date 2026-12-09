@@ -137,7 +137,12 @@ class FakeRepo:
         return self._positions
 
     async def save_position(self, position) -> None:
-        pass
+        # 盯市/解锁禁止整行回写（item 88 P1-4）：读到的持仓在「读 → 写」之间可能已被
+        # 撮合改过 qty_total/cost_price，整行写会抹掉成交。调用点必须走定向列更新，
+        # 这里抛错把「回归到 save_position」变成红灯（PR #292 评审 P2-2）。
+        raise AssertionError(
+            "pulse 盯市必须走 update_position_last_price，禁止整行 save_position"
+        )
 
     async def update_position_last_price(self, account_id, code, price) -> None:
         # 定向更新：只改 last_price，其余字段不动（与 SQL 实现同口径）

@@ -248,6 +248,22 @@ async def _load_task_switch() -> TaskSwitch:
     return TaskSwitch.from_entries(entries)
 
 
+def register_t1_roll_job(scheduler: DataScheduler, trading, marketdata) -> None:
+    """注册 T+1 解锁日任务：交易日 09:15，必须早于 09:25 开盘竞价结算。
+
+    独立 daily 任务而不是 matcher 兼任（item 88 P1-1）：09:15–09:30 matcher 不撮合，
+    不能兼任日初作业；`roll_t1` 按 (账户, 交易日) 幂等，matcher 09:30 的兜底调用与
+    手工补跑都不会重复。抽成模块级函数是为了装配测试能直接断言「jobs 含 t1-roll@09:15」。
+    """
+
+    async def _roll_t1_job() -> dict:
+        async with trading.repo_scope() as repo:
+            results = await roll_t1(repo, calendar=marketdata.calendar)
+        return {"results": results}
+
+    scheduler.add_daily_job("t1-roll", time(9, 15), _roll_t1_job)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logging.basicConfig(
@@ -829,12 +845,7 @@ async def lifespan(app: FastAPI):
     # 放开可卖（item 88 P1-1）。放在独立 daily 任务而不是 matcher 里，是因为
     # 09:15–09:30 matcher 不撮合、不能兼任日初作业；roll_t1 按 (账户, 交易日) 幂等，
     # matcher 09:30 的兜底调用与手工补跑都不重复。
-    async def _roll_t1_job() -> dict:
-        async with trading.repo_scope() as repo:
-            results = await roll_t1(repo, calendar=marketdata.calendar)
-        return {"results": results}
-
-    scheduler.add_daily_job("t1-roll", time(9, 15), _roll_t1_job)
+    register_t1_roll_job(scheduler, trading, marketdata)
 
     # mandate 单日亏损的基准权益：每交易日 09:20 记一次（首次买入还会惰性补齐）
     async def _record_mandate_baseline() -> dict:

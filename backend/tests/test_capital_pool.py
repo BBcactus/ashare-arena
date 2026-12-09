@@ -109,6 +109,18 @@ class FakeRepo:
     async def list_orders(self, account_id, *, statuses=None, limit=100):
         return []
 
+    # ---- 归档锁（PR #292 对抗评审 P2-2）：假仓储单线程，锁恒成功
+    async def try_lock_account(self, account_id) -> bool:
+        return True
+
+    async def get_account_for_update(self, account_id):
+        return self.accounts.get(account_id)
+
+    async def update_account_archived_at(self, account_id, archived_at) -> None:
+        account = self.accounts.get(account_id)
+        if account is not None:
+            account.archived_at = archived_at
+
     async def list_user_capitals(self, search=""):
         return [
             CapitalPoolRow(

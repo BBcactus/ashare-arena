@@ -341,10 +341,14 @@ class OmsAuctionSettlement(Base):
         UniqueConstraint(
             "trade_date", "code", name="uq_oms_auction_settlement_date_code"
         ),
-        Index("ix_oms_auction_settlement_status", "status"),
+        Index("ix_oms_auction_settlement_status", "trade_date", "status"),
     )
 
-    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    # 与迁移 `20261279_auction_matching` 对齐：id 是 Uuid 且无 server default
+    # （PR #292 对抗评审 P1-1 存量缺陷）。此前模型写 BigInteger 自增，`pg_insert`
+    # 不给 id，迁移建库的环境里每次 09:25 结算都炸 NotNullViolation、台账与事件链
+    # 全天断裂。Python 侧默认值让 Core insert 自动补 uuid。
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     trade_date: Mapped[date] = mapped_column(Date, nullable=False)
     code: Mapped[str] = mapped_column(TEXT, nullable=False)
     auction_price: Mapped[Decimal | None] = mapped_column(PRICE)

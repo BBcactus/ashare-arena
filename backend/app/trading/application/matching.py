@@ -473,7 +473,7 @@ class OrderMatcher:
                 # 归档账户不参与任何撮合（item 88 P1-2/P1-5）：收口/退赛后残留的
                 # 委托若继续成交，钱和持仓会写进一个用户已经看不到的账户。
                 # 在账户行锁内解冻并转 cancelled，与 liquidation/撤单同一套账务。
-                await self._terminate_archived_order(
+                await terminate_archived_order(
                     repo, fresh, account, now=now, summary=summary
                 )
                 await repo.commit()
@@ -592,43 +592,6 @@ class OrderMatcher:
                 match_type="continuous",
             )
             await repo.commit()
-
-    async def _terminate_archived_order(
-        self,
-        repo: TradingRepository,
-        order: Order,
-        account: Account,
-        *,
-        now: datetime,
-        summary: MatchSummary,
-    ) -> None:
-        """归档账户的残留委托：解冻 → `cancelled`，并回灌事件（不撮合）。
-
-        调用方已持有账户行锁与咨询锁；账务与 `liquidation._cancel_open_orders`
-        一致：买解冻资金、卖解冻数量。
-        """
-        if order.side is Side.BUY:
-            account.frozen_cash = money(
-                max(Decimal("0.00"), account.frozen_cash - order.frozen_remaining())
-            )
-            account.sync_withdrawable()
-            await repo.save_account(account)
-        else:
-            position = await repo.get_position(
-                order.account_id, order.code, for_update=True
-            )
-            if position is not None:
-                position.frozen_qty = max(0, position.frozen_qty - order.remaining_qty)
-                await repo.save_position(position)
-        reason = "账户已归档，委托作废"
-        order.status = OrderStatus.CANCELLED
-        order.cancelled_at = now
-        order.reason = f"{order.reason} | {reason}" if order.reason else reason
-        await repo.save_order(order)
-        event = order_event(order, as_of=now, reason=reason)
-        if event is not None:
-            await repo.emit(event)
-        summary.skip(f"{order.code}:account.archived")
 
     @staticmethod
     async def settle_fills(
@@ -808,6 +771,45 @@ class OrderMatcher:
 settle_fills = OrderMatcher.settle_fills
 
 
+async def terminate_archived_order(
+    repo: TradingRepository,
+    order: Order,
+    account: Account,
+    *,
+    now: datetime,
+    summary: MatchSummary,
+) -> None:
+    """归档账户的残留委托：解冻 → `cancelled`，并回灌事件（不撮合）。
+
+    连续竞价（matcher `_apply`）与 09:25 开盘竞价结算（`SettleOpenAuction`）
+    共用这一段账务：归档账户不该在任何撮合路径产生成交，收口/退赛后残留的
+    委托只能解冻作废。调用方已持有账户行锁与咨询锁；账务与
+    `liquidation._cancel_open_orders` 一致：买解冻资金、卖解冻数量。
+    """
+    if order.side is Side.BUY:
+        account.frozen_cash = money(
+            max(Decimal("0.00"), account.frozen_cash - order.frozen_remaining())
+        )
+        account.sync_withdrawable()
+        await repo.save_account(account)
+    else:
+        position = await repo.get_position(
+            order.account_id, order.code, for_update=True
+        )
+        if position is not None:
+            position.frozen_qty = max(0, position.frozen_qty - order.remaining_qty)
+            await repo.save_position(position)
+    reason = "账户已归档，委托作废"
+    order.status = OrderStatus.CANCELLED
+    order.cancelled_at = now
+    order.reason = f"{order.reason} | {reason}" if order.reason else reason
+    await repo.save_order(order)
+    event = order_event(order, as_of=now, reason=reason)
+    if event is not None:
+        await repo.emit(event)
+    summary.skip(f"{order.code}:account.archived")
+
+
 #: T+1 解锁的计划时点：交易日 09:15（开盘集合竞价开始，09:25 竞价结算之前）。
 T1_UNLOCK_TIME = time(9, 15)
 
@@ -855,6 +857,11 @@ async def roll_t1(
         # 拿不到说明账户正在记账，本轮跳过，下一轮/09:30 撮合轮次再补。
         if not await repo.try_lock_account(account.id):
             logger.info("t1 roll: 账户 %s 正在记账，本轮跳过", account.id)
+            continue
+        # 锁内重查判重（PR #292 评审 P3-4）：09:15 调度任务与 matcher 兜底轮次并发时，
+        # 两个入口都能在锁外通过上面的判重；先拿到锁的那个提交后，后来者不重查就会
+        # 撞 `oms_roll (account_id, trade_date)` 唯一约束，把整轮 roll 记成 failed。
+        if await repo.get_roll(account.id, today) is not None:
             continue
         buys_before_unlock = await repo.count_trades(
             account.id, today, side=Side.BUY, before=unlock_cutoff

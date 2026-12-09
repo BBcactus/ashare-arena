@@ -11,6 +11,21 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：item 88 交易时段闸门 + T+1 解锁 + 归档收口 —— 两路评审补强（PR #292 跟进，2026-12-10）
+
+- **背景**：PR #292 经两路独立评审（正确性 / 对抗），五项能力在常规路径被确认成立，但有 1 条 P1 与 4 条 P2 需在本 PR 内补掉、P3 顺手修。本段只记录这轮补强；原 item 88 五项见下一段。
+- **P1-1（正确性）午休「收单排队」被 60s 行情闸误拒**：东财 f86 停在 11:30、采集器午休不采，12:00 下单 `age≈1800s`，被 `quote.stale` 全量拒掉，新功能形同虚设。修法：`OrderWindow.is_queued`（LUNCH_BREAK / CLOSING_AUCTION）放宽年龄闸——**交易日闸保留**（防隔日行情），涨跌停/价格笼子照常按 `prev_close` 与最新价校验，`quote_age` 透出到拒因 detail 与成功回执 evidence。午休/收盘竞价两个时点的真实口径单测（`test_place_at_lunch_is_accepted_and_queued` 改用 11:30 行情、`test_place_at_closing_auction_uses_last_quote` 新增）+ 连续竞价仍 409 的反向对照。
+- **P2-1（正确性）撤单闸漏交易日判断**：`order_window()` 只看墙钟，周六 10:00 撤单仍放行。`cancel_order` 增加 `is_trading_day` 闸（在竞价锁检查之前，`matcher_force_session` 演示开关整组放行不变），非交易日拒 `order.cancel_closed`；周末撤单 DB 用例。
+- **P2-2（正确性）P1-4 定向更新无调用点保护**：pulse 盯市与 T+1 解锁各补一条调用点级用例——FakeRepo `save_position` 直接 `AssertionError`（`test_pulse_marks_positions_to_market` / 新增 `test_roll_t1_unlocks_via_targeted_update_not_row_write`），回归到整行写即红。
+- **P2-3（正确性）`_should_run` 与 `t1-roll` 注册无测试**：补 4 条 `_should_run` 单测（09:16 未解锁→True、解锁后→False、09:10→False、10:00→True）+ 装配测试 `test_t1_roll_job_registered_at_0915`（`register_t1_roll_job` 抽成模块级函数便于直断言 jobs 表含 `t1-roll@09:15`、`trading_day_only=True`）。
+- **P2-1（对抗）归档账户仍会在 09:25 竞价结算成交**：`SettleOpenAuction._settle_order` 在账户行锁内新增归档检查，复用 matcher 同一套解冻/作废账务（抽出模块级 `terminate_archived_order`，`MatchSummary` 计 skip），不产生成交；新用例 `test_auction_settle_skips_archived_account`（09:16 竞价挂单 → 直接置归档 → 09:25 结算：0 成交、order cancelled、冻结归零、台账落 `settled`）。
+- **P2-2（对抗）归档闸门 TOCTOU + 陈旧整行写可净造钱**：`ArchiveAccount.archive` 改为与 place_order/matcher 同序——先 `try_lock_account`（拿不到 → 409 `account.busy`），闸门检查、退款取额、归档写全部在锁内；账户列读用 `get_account_for_update`（绕过身份映射），退款只用锁内读数；归档写改定向 `update_account_archived_at`（`save_account` 整行写不再触碰归档路径）。新用例（注入并发）：① `test_archive_serializes_with_concurrent_place`——闸门查询返回前注入完整真实 `place_order`，归档 409 `account.has_open_exposure`、不归档、不退款、冻结不动；② `test_archive_refund_reads_fresh_cash_under_lock`——注入并发「成交回款 +1000」（100000→101000），归档退款 = 101000 且账户清零。
+- **P1-1 顺带根治（对抗评审 P1，存量缺陷）**：`oms_auction_settlement.id` 迁移建表为 `Uuid` 无默认值，而模型写 `BigInteger autoincrement`——迁移建库的环境里每次 09:25 结算 `pg_insert` 不给 id 直接 `NotNullViolation`，台账+事件链整天断裂（此前无测试走真插入，故全绿）。模型改 `Uuid + default=uuid.uuid4()`，并补台账落库断言；`AuctionSettlement.id` 领域类型同步 `UUID | None`。**无需迁移**（迁移本来就是 Uuid，只是模型与之对齐）。
+- **P3 顺手**：① 午休撤单文案与代码对齐——撤单**立即生效**（不是排队），`trading-rules-reference.md` / `api-reference.md` 两处文档同步修正；② 新码 scope：`order.session_closed` / `order.cancel_closed` 入 `_MARKET_CODES`（`market`，与「交易所不受理」语义一致，api-reference 原本就标 market）；③ MCP 工具描述：`held_session_forbidden` hint 去掉「撤单随时可做」，`order.session_closed`/`order.cancel_closed` 补 CODE_HINT，`order_cancel` 描述补时段口径（午休可撤立即生效、非交易日拒）;④ `roll_t1` 判重 `get_roll` 挪进咨询锁内重查（09:15 调度与 matcher 兜底并发撞 `oms_roll` 唯一约束的窄窗口随之关闭）。
+- **故障注入红→绿（每条都实测）**：撤掉午休放宽 → 午休/收盘价测试 2 red；撤掉非交易日撤单闸 → 周末撤单 red；pulse 盯市回退 `save_position` → `test_pulse_marks_positions_to_market` red；T+1 解锁回退 `save_position` → 新用例 red；`_in_roll_window` 恒 False → 09:16 用例 red；`register_t1_roll_job` 不注册 → 装配用例 red；竞价结算归档检查 `False and` 短路 → 归档结算用例 red；归档锁内重读移除 + `save_account` 回退整行写 → 退款断言 red（退 100000 而非 101000，且 `archived_at` 被旧对象写回成 NULL）；模型回退 BigInteger → `NotNullViolation` red；还原后全部 green。
+- **未做 / 风险**：① 归档锁序仍是「账户锁 → 池锁」（与 Allocate/Withdraw 的「池 → 账户」相反），属存量 ABBA 面，未在本片引入也未扩大，登记待后续专项；② `save_account`/`get_account(for_update=True)` 的身份映射语义未全局改（被 `liquidation`/`refund` 路径依赖），只在归档链路改用列读；③ `oms_auction_settlement.id` 属**超出本片范围的存量缺陷**，因 09:25 结算整条链当天即不可用被强制纳入，迁移未动（模型对齐即可）；④ matcher 与 `t1-roll` 调度器仍靠咨询锁+唯一约束双保险，跨进程部署下 09:15 双跑时后者会静默跳过（幂等，无账务影响）。
+
+
 ### ✅ 已落地：item 88 交易时段闸门 + T+1 解锁 + 归档收口（item 88 P1-1 ~ P1-5，2026-12-10）
 
 - **背景**：审计 P1 五连：① 下单/撤单不看墙钟，08:00 可下单、15:30 可撤单；② 午休「收单排队」没有统一口径，各闸门各写各的；③ T+1 解锁只挂在连续竞价里，09:15–09:30 撮合不跑 → 09:30 首次 roll 看到竞价买入，整账户记 `t1.missed` 跳过，隔夜持仓全天不可卖；④ 退赛收口只撤 `list_orders` 默认 100 张，第 101 张起留在队列继续被 matcher 撮合；⑤ 归档账户残留委托仍会被撮合成交；⑥ pulse 盯市整行回写覆盖并发成交；⑦ 管理员归档（`ArchiveAccount`）没有敞口闸门，钱和仓位留在用户看不到的账户里。
