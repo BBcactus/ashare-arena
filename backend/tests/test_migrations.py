@@ -118,7 +118,8 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261277_lhb_drop_selfcheck"], heads
+    assert heads == ["20261278_sec_refresh01"], heads
+    assert revisions["20261278_sec_refresh01"] == "20261277_lhb_drop_selfcheck"
     assert (
         revisions["20261277_lhb_drop_selfcheck"]
         == "20261276_binding_owner_backfill"

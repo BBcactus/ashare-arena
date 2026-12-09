@@ -51,9 +51,13 @@ from app.marketdata.domain.models import (
     SectorFlowPoint,
     SectorMember,
     SecurityMaster,
+    SecurityStatusSnapshot,
+    SecurityStatusSyncResult,
     SecuritySyncResult,
     SprintStock,
     StockExtras,
+    StockStatusHistoryResult,
+    StockStatusObservation,
     ZbStock,
     ZtReason,
     ZtStock,
@@ -71,6 +75,7 @@ from app.marketdata.domain.ports import (
     QuotePort,
     RankingPort,
     SecurityMasterPort,
+    SecurityStatusPort,
     StockProfilePort,
     SyncRepository,
     TradingCalendarPort,
@@ -85,6 +90,7 @@ PROTOCOLS = (
     StockProfilePort,
     RankingPort,
     SecurityMasterPort,
+    SecurityStatusPort,
     DepthPort,
     DepthBatchPort,
     KlinePort,
@@ -197,6 +203,17 @@ class TemplateAdapter:
         不实现：`securities` 无写入源 → 换手率分母与新股上市日都拿不到。
         """
         raise _todo("get_security_master")
+
+    # ---- SecurityStatusPort：盘前 ST 快照 ------------------------------------
+
+    async def get_security_status(self) -> SecurityStatusSnapshot:
+        """风险警示板 ST 快照（`fs=m:0+f:4,m:1+f:4`，~100–200 只）。
+
+        返回：`rows` 是命中票；`complete` 只在 `tc` 与返回条数一致时为 True。
+        口径：ST 判断看名称含 ST/*ST，不看板块；`complete=False` 时上层只置 true、不清 false。
+        不实现：盘前 ST 变更只能在 15:06 全量 refresh 时生效。
+        """
+        raise _todo("get_security_status")
 
     # ---- DepthPort / DepthBatchPort：五档盘口 --------------------------------
 
@@ -570,6 +587,38 @@ class TemplateAdapter:
         不实现：换手率分母拿不到 → `/market/ranking` 的 `turnover_rate` 为 null。
         """
         raise _todo("sync_security_master")
+
+    async def sync_security_status(
+        self,
+        rows: Sequence[SecurityMaster],
+        *,
+        complete: bool,
+        as_of_date: date,
+        ingested_at: datetime,
+    ) -> SecurityStatusSyncResult:
+        """盘前 ST 快照：命中置 true；**仅完整列表**才把未出现的 ST 票置 false。
+
+        口径：只动 `name / is_st`，`market/board/status` 留给 15:06 全量。
+        不实现：盘前 ST 变更不生效，选股可能把当天戴帽票当非 ST。
+        """
+        raise _todo("sync_security_status")
+
+    async def apply_stock_status_history(
+        self,
+        observations: Sequence[StockStatusObservation],
+        *,
+        trade_date: date,
+        previous_trade_date: date,
+        source: str,
+        observed_at: datetime,
+        ingested_at: datetime,
+    ) -> StockStatusHistoryResult:
+        """合并 ST 历史区间：变化先关旧开放区间（end=上一交易日）再开新区间。
+
+        口径：同一观测日重复观测原地纠正；状态/名称不变只刷新观测时刻、不新增行。
+        不实现：历史 ST 区间永远只有当前状态，按日期点查会回落当前值并标 gap。
+        """
+        raise _todo("apply_stock_status_history")
 
     async def upsert_market_intraday(self, row, *, ingested_at: datetime) -> int:
         """写一行盘中情绪快照。返回写入行数；按 (trade_date, captured_at) 幂等。"""

@@ -909,6 +909,8 @@ class SecuritySyncResult:
     - `skipped_no_date`：上游是新代码但没给上市日（多为待上市/申购中），本次不入库
     - `float_updated`：本轮写入流通股本的行数（已有行 UPDATE + 新 INSERT 行都算）；
       它是覆盖率分子，空库首次全量不能因为「全是 INSERT」算成 0
+    - `changed_name / changed_market / changed_board / changed_st`：已有行的维度刷新计数
+      （`name` 变化同时重算拼音）；只数真正变了的值，重跑同一份上游数据全是 0
     """
 
     upstream: int = 0
@@ -918,6 +920,66 @@ class SecuritySyncResult:
     listed_conflicts: tuple[tuple[str, date, date], ...] = ()
     skipped_no_date: tuple[str, ...] = ()
     listed_null_before: int = 0  # 同步前 securities.listed_date 的空值行数（对比用）
+    changed_name: int = 0
+    changed_market: int = 0
+    changed_board: int = 0
+    changed_st: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class SecurityStatusSnapshot:
+    """风险警示板（或退回全市场）的 ST 状态快照。
+
+    `complete` 只在「上游 total 与返回条数一致」时为 True：只有完整列表才能把
+    「库里已是 ST、本次没出现」的票置 false；列表被截断/上游失败时只置 true，
+    不批量洗掉 ST（否则一次抖动会把全市场 ST 静默漏排）。`upstream_total` 是上游
+    自报的 `tc`，缺失时是 None。
+    """
+
+    rows: tuple[SecurityMaster, ...] = ()
+    complete: bool = False
+    upstream_total: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SecurityStatusSyncResult:
+    """盘前 ST 快照落库结果。
+
+    - `updated`：`securities` 真正改动的行数（名称/ST 变化）
+    - `st_set_true`：由非 ST 置为 ST 的数量
+    - `st_cleared`：完整列表下由 ST 置回非 ST 的数量
+    - `observations`：交给历史区间写入的观测（命中行 + 被清掉的行，用库内名称兜底）
+    - `skipped_unknown`：库里没有或非 active 的代码
+    """
+
+    upstream: int = 0
+    complete: bool = False
+    updated: int = 0
+    st_set_true: int = 0
+    st_cleared: int = 0
+    observations: tuple[StockStatusObservation, ...] = ()
+    skipped_unknown: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class StockStatusObservation:
+    """某只票在某个观测日的名称 + ST 状态（历史区间的原料）。"""
+
+    code: str
+    name: str
+    is_st: bool
+
+
+@dataclass(frozen=True, slots=True)
+class StockStatusHistoryResult:
+    """一次 ST 历史区间落库的结果（仓储只报数，fact/gap 由用例翻译）。"""
+
+    bootstrapped: int = 0  # 首次观测、从部署日起开区间
+    opened: int = 0  # 状态/名称变化新开区间
+    closed: int = 0  # 变化前关掉的旧开放区间
+    updated: int = 0  # 同一观测日内的纠正（08:30 先观测、15:06 全量修正名称）
+    unchanged: int = 0  # 状态与名称都没变（只刷新观测时刻，供健康检查）
+    skipped_unknown: tuple[str, ...] = ()  # 库里没有或非 active 的代码
 
 
 @dataclass(frozen=True, slots=True)

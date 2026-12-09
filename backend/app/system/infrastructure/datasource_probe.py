@@ -197,6 +197,15 @@ class MarketDatasourceProber:
         bars = await market.eastmoney.get_overseas_kline("100.NDX", count=5)
         return f"纳指日线 {_count(bars)} 根（日线日期是美股当地交易日）"
 
+    async def _probe_share_capital(self, market: MarketProbeTarget, today: date) -> str:
+        rows = await market.eastmoney.get_security_master()
+        return f"全市场证券主数据 {_count(rows)} 只（含上市日/流通股本）"
+
+    async def _probe_security_status(self, market: MarketProbeTarget, today: date) -> str:
+        snapshot = await market.eastmoney.get_security_status()
+        suffix = "完整" if snapshot.complete else "不完整（只置 true、不清 false）"
+        return f"风险警示板 ST {_count(snapshot.rows)} 只（列表{suffix}）"
+
     async def _probe_margin(self, market: MarketProbeTarget, today: date) -> str:
         rows = await market.eastmoney.get_margin_trades(days=5)
         if not rows:

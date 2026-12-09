@@ -26,6 +26,7 @@ EXPECTED_TABLES = {
     "run_prompt",
     # marketdata
     "securities",
+    "dim_stock_status_history",
     "kline_daily",
     "index_kline",
     "quote_tick",

@@ -44,6 +44,7 @@ from app.marketdata.domain.models import (
     SectorKlinePoint,
     SectorMember,
     SecurityMaster,
+    SecurityStatusSnapshot,
     SprintStock,
     StockExtras,
     StockFlowRow,
@@ -145,6 +146,12 @@ _PERIOD_TO_KLT = {"1d": "101", "1w": "102", "1m": "103"}
 # 全市场排行：沪深京 A 股过滤条件与排序字段映射（docs/data-source-inventory.md §1.1）
 ALL_A_SHARE_FS = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"
 RANKING_PAGE_SIZE = 100  # 上游 clist 每页硬上限，pz 调大也无效
+
+#: 风险警示板（ST/*ST）过滤条件：盘前只取这一批，避免每天 08:30 拉全市场 59 页。
+#: 设计 §4.2 的实测项：若上游不认这个 fs 而返回全市场，`complete` 会按「非 ST 行数
+#: 非常多」的兜底判定——结果仍是安全的（全市场完整列表），只是贵一点。
+RISK_WARNING_FS = "m:0+f:4,m:1+f:4"
+SECURITY_STATUS_FIELDS = "f12,f14"
 
 RANKING_SORT_FID = {
     "change_pct": "f3",
@@ -965,6 +972,63 @@ class EastmoneyAdapter:
         if not out:
             raise DataUnavailable("全市场证券主数据无数据")
         return out
+
+    async def get_security_status(self) -> SecurityStatusSnapshot:
+        """风险警示板 ST 快照（盘前 08:30 用，约 1–2 页）。
+
+        `complete=True` 必须同时满足：上游自报 `total` 存在且与返回条数一致；并且
+        返回行**要么全是 ST**（`fs` 生效），要么多到像全市场（`fs` 被忽略但列表完整）。
+        中间态（少量非 ST + total 对得上）说明 `fs` 语义可疑，标 `complete=False`，
+        上层宁可只置 true、不清 false。ST 判断看名称含 ST/*ST，不看板块。
+        """
+        as_of = now_utc()
+        out: list[SecurityMaster] = []
+        total_value: int | None = None
+        pn = 1
+        while True:
+            payload = await self._get_json(
+                f"{self._base}/api/qt/clist/get",
+                {
+                    "pn": str(pn),
+                    "pz": str(RANKING_PAGE_SIZE),
+                    "po": "0",
+                    "np": "1",
+                    "fltt": "2",
+                    "invt": "2",
+                    "fid": "f12",  # 按代码排序：固定顺序才翻得动页
+                    "fs": RISK_WARNING_FS,
+                    "fields": SECURITY_STATUS_FIELDS,
+                },
+                endpoint="clist/get/security-status",
+            )
+            data = (payload or {}).get("data") or {}
+            diff = data.get("diff") or []
+            if isinstance(diff, dict):  # 有的接口返回 { "0": {...} }
+                diff = list(diff.values())
+            for row in diff:
+                parsed = parse_security_master(row, as_of=as_of)
+                if parsed is not None:
+                    out.append(parsed)
+            total = data.get("total")
+            if isinstance(total, (int, float)) and total > 0:
+                total_value = int(total)
+            if not diff or (total_value is not None and pn * RANKING_PAGE_SIZE >= total_value):
+                break
+            pn += 1
+            await asyncio.sleep(0.9)
+        if not out:
+            raise DataUnavailable("风险警示板 ST 快照无数据")
+        non_st = sum(1 for row in out if not row.is_st)
+        complete = (
+            total_value is not None
+            and len(out) == total_value
+            # 全是 ST = 风险警示板过滤生效；全市场量级 = 过滤被忽略但列表完整，
+            # 两种都能安全清 false。少量非 ST 的中间态不确认，避免误清。
+            and (non_st == 0 or total_value >= 3000)
+        )
+        return SecurityStatusSnapshot(
+            rows=tuple(out), complete=complete, upstream_total=total_value
+        )
 
     # ------------------------------------------------------------------ 五档
     async def get_depth(self, code: str) -> Depth:  # 东财不提供五档 → 明确拒绝

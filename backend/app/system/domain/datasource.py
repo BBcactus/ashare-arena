@@ -225,6 +225,27 @@ def _daily(
 # 顺序 = 后台表格顺序 = 交易日时间轴顺序
 ENDPOINTS: tuple[EndpointSpec, ...] = (
     _daily(
+        "security_status",
+        "eastmoney",
+        "风险警示板 ST",
+        time(8, 30),
+        "security_status",
+        capability=DataCapability.SECURITY_MASTER,
+        description=(
+            "盘前取东财风险警示板（fs=m:0+f:4,m:1+f:4，约 1–2 页），"
+            "把新戴帽的票 is_st 翻正；完整列表才清 false"
+        ),
+        url="https://push2.eastmoney.com/api/qt/clist/get",
+        at_min=time(8, 0),
+        at_max=time(9, 15),
+        job_names=("security-status",),
+        note=(
+            "盘前只需要 ST 正确，不需要全市场 59 页；名称/板块/股本留给 15:06 的全量。"
+            "列表被截断或上游失败时只置 true、不清 false（一次抖动把全市场 ST 洗成非 ST 是"
+            "静默漏排，比漏更新更严重）；命中/变更同时写 dim_stock_status_history。"
+        ),
+    ),
+    _daily(
         "auction",
         "eastmoney",
         "集合竞价快照",
@@ -321,22 +342,24 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "float_shares",
         "eastmoney",
         "全市场流通股本",
-        time(15, 15),
+        time(15, 6),
         "share_capital",
         capability=DataCapability.SECURITY_MASTER,
         description=(
             "clist 的 f26 上市日 + f21÷f2 流通股本：新股拿到真实上市日才插入，"
-            "已有行只补 NULL 上市日、刷股本"
+            "已有行刷新 name/market/board/is_st、只补 NULL 上市日、刷股本"
         ),
         url="https://push2.eastmoney.com/api/qt/clist/get",
-        at_min=time(15, 10),
+        at_min=time(15, 5),
         at_max=time(15, 30),
         job_names=("float-shares",),
-        weekly=True,
+        weekly=False,
         note=(
-            "排行的换手率分母。**每周成功一次即可**（本周未成功时按交易日补跑）："
+            "排行的换手率分母。选股 S1 起改成**日更 15:06**（原 15:15 周更）："
             "必须早于 15:30 的日线定格（KLINE_READY），否则会出现「日线有了、分母还没有」"
-            "的空窗；停牌/无价只让股本保持 NULL，上市日照写；已有非空 listed_date 一律不覆盖"
+            "的空窗；`float_shares_as_of` 每天准确才能修掉「历史回放用最新股本快照」的偏差。"
+            "停牌/无价只让股本保持 NULL，上市日照写；已有非空 listed_date 一律不覆盖；"
+            "同一次请求还合并 ST 历史区间（dim_stock_status_history）。"
         ),
     ),
     _daily(

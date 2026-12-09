@@ -38,14 +38,21 @@ float_shares        bigint NULL  -- 流通股本（股）；停牌/无价时 NUL
 float_shares_as_of  date   NULL  -- 该股本值的快照日（= 采集时的最新交易日，不是除权日）
 ```
 
-> **上市日写入（2026-11-24，item 193）**：`listed_date` 由 15:15 的 `float-shares` **周更**任务（CLI 别名 `securities`；
-> 每个自然周成功一次后不再跑，本周未成功时按 30m→1h→2h→4h 退避重试、每天最多 4 次）
+> **上市日写入（2026-11-24，item 193）**：`listed_date` 由 15:06 的 `float-shares` **日更**任务（CLI 别名 `securities`；
+> S1 起从周更改成日更，见 `docs/collection-schedule.md`）
 > 从东财 `clist/get` 的 `f26`（YYYYMMDD）写入：新代码**拿到真实上市日才 INSERT**；已有行只在 `listed_date IS NULL`
 > 时补，已有非空值一律不覆盖（与上游不一致只 warning，不改库）。**上市日由主数据同步写入，兜底顺序不变**：
 > `securities.listed_date` → `kline_daily` 最早日 → 东财 F10 `LISTING_DATE`（`infrastructure/listing.py`）。
 > 上游没给（待上市/申购中，`f26` 为 `-`）就留 NULL，绝不用 kline 首日或「今天」顶替。
 >
-> **流通股本与换手率（2026-11-24，item 172）**：`float_shares` 由 15:15 的 `float-shares` **周更**任务刷新，
+> **维度刷新（选股 S1）**：15:06 的全量任务还会刷新已有行的 `name / name_pinyin / name_initials /
+> market / board / is_st`——只对真正变化的行发 UPDATE，重跑同一份上游数据是干净的 0 行；
+> **不碰 `status`、不覆盖已有非空 `listed_date`、上游 `board` 为 NULL 时保留旧值**。改名会重算拼音，
+> 否则搜索索引会失真。08:30 另有 `security-status` 只取东财风险警示板（`fs=m:0+f:4,m:1+f:4`，约 1–2 页）
+> 把新戴帽的票 `is_st` 翻正；**列表被截断/上游失败时只置 true、不清 false**，只有完整列表才把
+> 「库里是 ST、本次没出现」的票清回非 ST（否则一次抖动会把全市场 ST 洗成非 ST）。
+>
+> **流通股本与换手率（2026-11-24，item 172）**：`float_shares` 由 15:06 的 `float-shares` **日更**任务刷新，
 > 来源是东财 `clist/get` 的 `f21`（流通市值）÷ `f2`（最新价），逐只与 `stock/get` 的 `f85` 核对一致（平安银行 19,405,684,991）。
 > **换手率不在库里存列，读出时算**：`turnover_rate = 当日 volume(股) / float_shares(股)`，
 > 返回 RATIO（0.0150 = 1.50%），量化到小数点后 4 位；任一侧缺失或 ≤0 → **NULL**（不是 0）。
@@ -57,6 +64,37 @@ float_shares_as_of  date   NULL  -- 该股本值的快照日（= 采集时的最
 > 覆盖率实测（2026-11-24）：全市场 `clist` 返回 5578 只有值，与库内 `securities` 交集 5577 只；
 > 当日 `kline_daily` 截面 5575 只**全部**有流通股本 → 当日可交易股票的换手率 100% 可算。
 > 库里 5927 只中约 350 只（多为长期停牌/退市整理）没有值，它们的日线通常也没有，排行里不出现。
+
+### dim_stock_status_history（历史 ST 状态区间）
+```
+code          text        -- 6 位代码
+start_date    date        -- 区间首日（含）
+end_date      date NULL   -- 最后生效日（含）；NULL = 仍在生效
+is_st         bool
+name          text        -- 该区间内的证券名称（PIT 名称过滤用）
+source        text        -- observed / bootstrap / manual
+observed_at   timestamptz -- 本次观测时点
+ingested_at   timestamptz
+PK(code, start_date)
+CHECK (end_date IS NULL OR end_date >= start_date)
+UNIQUE INDEX ux_status_history_open (code) WHERE end_date IS NULL
+INDEX ix_status_history_code_range (code, start_date, end_date)
+```
+
+> **为什么按区间存、不按日存（选股 S1）**：ST 变化是稀疏事件（一年几百次），按日存会变成第二张
+> `securities × 交易日` 的大表；区间表只记变更点。点查用设计 §4.3 的
+> `:trade_date BETWEEN start_date AND COALESCE(end_date, '9999-12-31')`，**两端都含**——
+> 所以变更日旧区间 `end_date = 上一交易日`、新区间 `start_date = 变更日`，首尾相接，不会在变更日命中两行。
+>
+> **写入规则**：每次 08:30 `security-status` / 15:06 `security-master` 拿到 `(name, is_st)` 后与当前开放区间比较；
+> 名称或 ST 任一变化就「先关旧（end=上一交易日，按交易日历回溯）再开新（start=变更日）」。
+> 同一观测日重复观测（08:30 先记、15:06 纠正脱帽票名称）原地更新，不新增行；状态与名称都没变只刷新
+> `observed_at/ingested_at`（健康检查据此判任务是否停了），不新增行。首次观测从部署日起插
+> `source='bootstrap'`，**不把当前状态回溯到上市日**。
+>
+> **无区间怎么办**：查询回落 `securities.is_st` 并标 `st.history_unknown` gap——历史 ST 没有完整回溯源，
+> 只能从上线日观测 + 人工补录；补录入口 `backend/scripts/backfill_st_history.py --file <csv>`（默认 dry-run，
+> 写 `source='manual'`），与已有区间重叠的行会被跳过。**脱帽写新区间，不改旧区间**。
 
 ### kline_daily（个股日线，原价 + 前复权派生）
 ```

@@ -65,6 +65,50 @@ class Security(Base):
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 
+class StockStatusHistory(Base):
+    """个股 ST 状态区间：`[start_date, end_date]` 内 `is_st` 是否为真（**两端都含**）。
+
+    为什么 end_date 是「最后生效日」而不是右开端点：设计 §4.3 的点查是
+    `:trade_date BETWEEN start_date AND COALESCE(end_date, '9999-12-31')`（BETWEEN 含端点）。
+    变更当天旧区间 `end_date = 上一交易日`、新区间 `start_date = 变更日`，区间首尾相接，
+    不会在变更日命中原有/新两条。若把 end 当开区间，旧区间会漏掉「上一交易日」那一天。
+
+    为什么不按日存一行：ST 变化是稀疏事件（一年几百次），按日存会变成第二张
+    `securities × 交易日` 的大表；区间表只记变更点。
+
+    NULL = 仍在生效，由部分唯一索引保证每只票最多一个开放区间。
+
+    无区间时查询回落 `securities.is_st` 并标 `st.history_unknown` gap——历史 ST 没有
+    完整回溯源（只能从上线日观测 + 人工补录），不把当前状态伪装成历史事实。
+    """
+
+    __tablename__ = "dim_stock_status_history"
+    __table_args__ = (
+        CheckConstraint(
+            "end_date IS NULL OR end_date >= start_date",
+            name="status_history_range",
+        ),
+        # 点对点查询最怕同票同日命中两行、is_st 一真一假；开放区间唯一是写入侧
+        # 「先关旧再开新」之外最便宜的防重。不用 EXCLUDE USING gist，避免 btree_gist 依赖。
+        Index(
+            "ux_status_history_open",
+            "code",
+            unique=True,
+            postgresql_where=text("end_date IS NULL"),
+        ),
+        Index("ix_status_history_code_range", "code", "start_date", "end_date"),
+    )
+
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    start_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    end_date: Mapped[date | None] = mapped_column(Date)
+    is_st: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    source: Mapped[str] = mapped_column(TEXT, nullable=False)  # observed / bootstrap / manual
+    observed_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
 class KlineDaily(Base):
     """个股日线。主键 `(code, trade_date)`：单票取序列、全断面取截面都靠它。
 

@@ -32,9 +32,13 @@ from app.marketdata.domain.models import (
     SectorFlowPoint,
     SectorMember,
     SecurityMaster,
+    SecurityStatusSnapshot,
+    SecurityStatusSyncResult,
     SecuritySyncResult,
     SprintStock,
     StockExtras,
+    StockStatusHistoryResult,
+    StockStatusObservation,
     ZbStock,
     ZtReason,
     ZtStock,
@@ -111,6 +115,17 @@ class SecurityMasterPort(Protocol):
     """
 
     async def get_security_master(self) -> list[SecurityMaster]: ...
+
+
+@runtime_checkable
+class SecurityStatusPort(Protocol):
+    """开盘前的风险警示板 ST 快照（只取 `fs` 风险警示板，~100–200 只）。
+
+    与 `SecurityMasterPort` 分开：盘前只需要 `(code, name, is_st)`，不需要全市场 59 页；
+    但必须把「列表是否完整」一起返回——调用方据此决定能不能把未出现的票置 false。
+    """
+
+    async def get_security_status(self) -> SecurityStatusSnapshot: ...
 
 
 @runtime_checkable
@@ -322,7 +337,27 @@ class SyncRepository(Protocol):
 
     async def sync_security_master(
         self, rows: Sequence[SecurityMaster], *, as_of_date: date, ingested_at: datetime
-    ) -> SecuritySyncResult: ...  # 新代码拿到上市日才插；已有行只补 NULL 上市日 + 刷股本
+    ) -> SecuritySyncResult: ...  # 新代码拿到上市日才插；已有行刷新维度 + 只补 NULL 上市日 + 刷股本
+
+    async def sync_security_status(
+        self,
+        rows: Sequence[SecurityMaster],
+        *,
+        complete: bool,
+        as_of_date: date,
+        ingested_at: datetime,
+    ) -> SecurityStatusSyncResult: ...  # 盘前 ST 快照：命中置 true；仅完整列表才清 false
+
+    async def apply_stock_status_history(
+        self,
+        observations: Sequence[StockStatusObservation],
+        *,
+        trade_date: date,
+        previous_trade_date: date,
+        source: str,
+        observed_at: datetime,
+        ingested_at: datetime,
+    ) -> StockStatusHistoryResult: ...  # 先关旧开放区间再开新区间；同一观测日原地纠正
 
     # -- 龙虎榜席位画像（每日刷新 / 回填） ---------------------------------
     async def latest_lhb_trade_date(self) -> date | None: ...

@@ -11,6 +11,47 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：选股 S1（P0 数据底座）——`securities` 维度刷新 + 历史 ST 区间（2026-12-09）
+
+- **`securities` 存量刷新**：`sync_security_master` 的 update 分支从「只补 NULL 上市日 + 刷股本」扩到
+  **刷新 `name / name_pinyin / name_initials / market / board / is_st`**（改名重算拼音）；只对真正变化的行
+  `UPDATE`，重跑同一份上游数据是 0 行；不碰 `status`、不覆盖已有非空 `listed_date`、上游 `board` 为 NULL
+  时保留旧值。结果新增 `changed_name/changed_market/changed_board/changed_st` 计数进 `ToolResult.fact`。
+  15:06 全量任务同步合并 ST 历史区间，15:15 周更改成日更（避开 15:05 三池）。
+- **盘前 ST 刷新**：新增 `SyncSecurityStatus`（08:30 调度 `security-status`）：东财风险警示板
+  `fs=m:0+f:4,m:1+f:4`（约 1–2 页）命中置 `is_st=true`；**列表不完整（上游 `total` 与返回条数不一致）时
+  只置 true、不清 false**，完整列表才把库里 ST、本次未出现的票清回非 ST。ST 判断仍走 `is_st(name)`
+  （名称含 ST/*ST），不看板块。
+- **新表 `dim_stock_status_history`**：迁移 `20261278_sec_refresh01`（22 字符，单头，父
+  `20261277_lhb_drop_selfcheck`）。`(code, start_date)` 主键；`end_date=NULL` 表示仍在生效；部分唯一索引
+  `ux_status_history_open (code) WHERE end_date IS NULL` 保证每票最多一个开放区间；
+  `CHECK end_date IS NULL OR end_date >= start_date`；`(code,start_date,end_date)` 普通索引。
+  写入规则：名称或 ST 任一变化 → 旧开放区间 `end_date=上一交易日`（交易日历回溯）、新区间
+  `start_date=变更日`；同一观测日重复观测原地纠正；状态/名称不变只刷新 `observed_at/ingested_at`
+  （健康检查心跳），不新增行；首次观测从部署日起 `source='bootstrap'`，不回溯上市日。
+  **`end_date` 是最后生效日（两端都含）**，与设计 §4.3 的 `BETWEEN` 点查一致；先关后开保证变更日
+  不命中两行、也不留缺口。
+- **回填脚本**：`backend/scripts/backfill_st_history.py --file <csv>`（列
+  `code,start_date,end_date,is_st,name,source`），**默认 dry-run**，`--apply` 才写、`source='manual'`；
+  与库内/CSV 内已有区间重叠的行跳过并退出码 1（同一 `(code,start_date)` 视为更正、允许覆盖）。
+- **注册/文档**：`TableSpec(table="dim_stock_status_history", date_column="ingested_at", allowed_lag_days=10)`
+  + 不可自动修复原因（只能人工补录）；后台数据源注册 `security_status`（08:30）并把 `float_shares` 改为
+  15:06 日更；`docs/data-model.md`、`docs/collection-schedule.md`、`docs/roadmap.md` 同步。
+- **验证**：`ruff check app tests` 全绿；`mypy app` **544 errors / 120 files**（干净基线 `HEAD` 547 / 120，
+  本片新增文件 0 error，差额是顺手修掉被 `cast(Table)` 收窄的 3 条旧 `.update` 报错）；
+  `pytest -q -m "not env_data"` **5842 passed / 33 skipped / 31 deselected**（隔离 schema
+  `screener_s1_test` @ `arena_untried_1130`，`ARENA_TEST_DATABASE_URL` 指向测试库；ACP/listener 子进程
+  用例需本机放宽命名管道限制，按最终全绿输出记录）；`alembic current == alembic heads ==
+  20261278_sec_refresh01`；`alembic check` → `No new upgrade operations detected.`；
+  `python scripts/check_docs.py` → 0 error 0 warning。
+- **未做 / 风险**：① 历史 ST 无完整回溯源——只能从上线日观测 + 人工 CSV 补关键区间，无区间时查询回落
+  `securities.is_st` 并应标 `st.history_unknown` gap（读侧 S3 接）；② 东财 `fs=m:0+f:4,m:1+f:4` 的
+  「只返回风险警示板」本机网络不可达，**未实测**；代码按「全 ST 或全市场量级才确认完整」的保守兜底，
+  若上游语义不对，08:30 最多只置 true、不清 false，不会洗掉 ST，但脱帽要等 15:06 全量；③ 08:30 完整
+  列表把脱帽票清 false 时 ST-only 接口不返回新名称，名称保留旧值到 15:06 同日纠正（同一 `start_date`
+  原地更新）；④ 迁移必须先于新代码上线（旧库缺表会让 15:06 主数据同步整体回滚）；⑤ 15:06 每天全量
+  59 页、股本月更转日更，上游成本从「每周 60 页」变成「每天 60 页」，未做实测频控。
+
 ### ✅ 已落地：item 60 评审后修复轮——巡检窗口加上界 + 文案/文档补漏（2026-12-09）
 
 - **P2（对抗评审）：巡检窗口没有「≤ 最近交易日」上界**：`investor_category_seat_statement` 以 `lhb_record` 的 max(trade_date) 为锚，一条未来日期的脏行（如 2027-01-01）会把 20 日窗口整体锚到未来，窗口内真实的严重异常记录被挤出 → 巡检静默不报。修法：`GetDataHealth` 把已算好的 `expected`（最近交易日）作为 `until` 传进 statement，窗口子查询加 `trade_date <= :until`；`expected` 来自交易日历 `latest_on_or_before`（日历空/过界先抛 `NoTradingDayError` → `DataUnavailable`），生产路径恒有具体值，签名按必填处理，docstring 写明「若将来放宽为可空，必须选择跳过巡检、不得退回无上限」。**红→绿**：新增用例构造「严重异常（旧 code）在 11-01 + 19 个正常 LHB 日 + 2027-01-01 未来脏行」，修复前巡检安静（`ValueError: not enough values to unpack (expected 1, got 0)`，红），修复后 warn（绿）。

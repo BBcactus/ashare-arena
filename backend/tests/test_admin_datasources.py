@@ -331,13 +331,21 @@ def test_seal_has_no_at_param() -> None:
 
 def test_weekly_datasource_items_show_weekly_label() -> None:
     """周更端点的展示文案不能再说「每日时点」：列表/详情按每周一次解释。"""
-    for endpoint_id in ("float_shares", "members"):
+    for endpoint_id in ("members",):
         item = build_item(
             endpoint(endpoint_id), overrides={}, health={}, scheduler_up=False
         )
         assert item["weekly"] is True
         assert item["schedule_label"] == "每周时点"
-        assert item["at"] in {"15:15", "16:00"}
+        assert item["at"] == "16:00"
+
+    # 选股 S1 起 float-shares 是日更（15:06），不能再说「每周时点」
+    float_shares = build_item(
+        endpoint("float_shares"), overrides={}, health={}, scheduler_up=False
+    )
+    assert float_shares["weekly"] is False
+    assert float_shares["schedule_label"] != "每周时点"
+    assert float_shares["at"] == "15:06"
 
     daily = build_item(endpoint("pools"), overrides={}, health={}, scheduler_up=False)
     assert daily["weekly"] is False

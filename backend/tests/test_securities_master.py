@@ -265,6 +265,11 @@ class _Repo:
         self.calls.append((list(rows), as_of_date, ingested_at))
         return self.result
 
+    async def apply_stock_status_history(self, observations, **kwargs):
+        from app.marketdata.domain.models import StockStatusHistoryResult
+
+        return StockStatusHistoryResult()
+
     async def commit(self) -> None:
         self.commits += 1
 
@@ -392,7 +397,7 @@ class LiveSchema:
         from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
         from app.core.config import settings
-        from app.marketdata.infrastructure.models import Security
+        from app.marketdata.infrastructure.models import Security, StockStatusHistory
         from app.shared.infra.db import Base
 
         self.engine = create_async_engine(settings.database_url)
@@ -408,7 +413,8 @@ class LiveSchema:
             await conn.execute(text(f"SET search_path TO {SCHEMA}"))
             await conn.run_sync(
                 lambda sync_conn: Base.metadata.create_all(
-                    sync_conn, tables=[Security.__table__]
+                    sync_conn,
+                    tables=[Security.__table__, StockStatusHistory.__table__],
                 )
             )
         self.session = AsyncSession(self.engine)
@@ -434,6 +440,9 @@ class _LiveRepo:
         return await self._repo.sync_security_master(
             rows, as_of_date=as_of_date, ingested_at=ingested_at
         )
+
+    async def apply_stock_status_history(self, observations, **kwargs):
+        return await self._repo.apply_stock_status_history(observations, **kwargs)
 
     async def commit(self) -> None:
         await self._repo.commit()

@@ -2,7 +2,7 @@
 title: 采集调度表
 aliases: [Collection Schedule, 采集调度]
 status: stable
-updated: 2026-12-08
+updated: 2026-12-09
 tags: [doc/spec, domain/marketdata, domain/system]
 code_anchor: [backend/app/system, backend/app/marketdata]
 ---
@@ -23,14 +23,15 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 时点 | 任务 | 落库表 |
 |---|---|---|
 | 04:10 | `agent-context-cleanup` 清理 30 天前的 `run_prompt` 正文与 `tool_result` 大字段（保留期 `AGENT_CONTEXT_RETENTION_DAYS`；`AGENT_CONTEXT_CLEANUP_DRY_RUN` 默认开，只统计不改数；只清大字段**不删行**，重跑幂等） | `run_prompt` / `agent_conversation_events` |
+| 08:30 | `security-status` 盘前 ST 刷新（东财风险警示板 `fs=m:0+f:4,m:1+f:4`，约 1–2 页；命中置 `is_st=true`，完整列表才清 false；写入 ST 历史区间） | `securities` / `dim_stock_status_history` |
 | 10:00 / 11:00 / 14:30 / 15:00 | `seal` 封单快照 | `seal_snapshot` |
 | 15:05 | `pools` 涨停/炸板/跌停池 | `zt_pool` / `zb_pool` / `dt_pool` |
 | 15:06 | `sprint-pool` 强势股池定格 | `sprint_pool` |
 | 15:06 | `reasons` 涨停原因（同花顺） | `zt_reason` |
+| 15:06 | `float-shares` 证券主数据 + 流通股本（每日全量；`clist` 的 `f26` 上市日、`f21`÷`f2` 股本；新代码拿到上市日才 INSERT，已有行刷新 name/market/board/is_st、只补 NULL 上市日 + 刷股本；写入 ST 历史区间） | `securities` / `dim_stock_status_history` |
 | 15:07 | `emotion` 盘面情绪日表 | `emotion_daily` |
 | 15:10 | `minute` 5 分钟线（池子并集） | `kline_minute` |
 | 15:10 | `kline-daily` 个股日线回补（收盘后当日截面走 `clist` 批量快照，历史缺口逐只只补缺，见下节） | `kline_daily` |
-| 15:15（**每周一次，本周未成功时补跑**） | `float-shares` 证券主数据 + 流通股本（`clist` 的 `f26` 上市日、`f21`÷`f2` 股本；新代码拿到上市日才 INSERT，已有行只补 NULL 上市日 + 刷股本） | `securities` |
 | 15:20 / 15:21 | `flows` 个股资金流（**全市场**：当日 `kline_daily` 全体代码）/ `themes` 题材标签 | `stock_flow` / `stock_theme` / `theme_daily` |
 | 15:25 | `sector` 板块榜 | `sector_daily` |
 | 15:30 | `index` 指数日线（6 条，增量 upsert） | `index_kline` |
@@ -118,6 +119,17 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 > 409 `weekly_daily_cap`，不再空跑一次耗尽上游）。
 > **CLI 不在该账本内**：`scripts/sync_marketdata.py` 直接调用 `run_sync`，不经过调度器、也不写
 > `task_run`，所以 CLI 成功既不写本周完成标记，失败也不占当天的尝试次数与退避档位。
+>
+> **选股 S1（2026-12-09，本片覆盖上面的周更结论）**：`float-shares` 从「每周一次」改回**每交易日 15:06**
+> （原 15:15 → 15:06，避开 15:05 三池），并新增 **08:30 的 `security-status`**：盘前只取东财风险警示板
+> （`fs=m:0+f:4,m:1+f:4`，约 1–2 页）把新戴帽的票 `is_st` 翻正；15:06 全量刷新名称/市场/板块/ST/上市日/股本。
+> 两次观测都写 `dim_stock_status_history`（名称或 ST 任一变化先关旧区间再开新；同一观测日原地纠正）。
+> **08:30 的安全规则**：返回列表不完整（上游 `total` 与条数不一致）时只置 true、不清 false，
+> 只有完整列表才把「库里 ST、本次没出现」清回非 ST——否则一次上游抖动会把全市场 ST 静默洗掉。
+> 为什么改回日更：`float_shares_as_of` 每天准确才能修掉「历史回放用最新股本快照」的一阶偏差，
+> 且 15:05 全量 sweep 本来就每天跑池子，不新增上游请求；`members`（16:00）仍保持周更。
+> `securities` / `dim_stock_status_history` 的数据健康滞后仍按 10 个交易日（15:06 每天刷 `ingested_at`，
+> 10 个交易日没刷新说明任务停了）。
 
 - 配置：`SCHEDULER_ENABLED`（默认 true）、`SCHEDULER_INTERVAL_SECONDS`（默认 20）、`SCHEDULER_FORCE_SESSION`（默认 false；只允许 `/admin/datasources` 的「立即采集」跳过 daily 时点，**不影响启动补跑与自动调度**。2026-11-23 前的旧语义会把它当成「启动即跑全部」，重启一次打出上千次上游请求，已移除）、`WEEKLY_MANUAL_BYPASS_CAP`（默认 true；周更任务手动触发的每日上限语义见上）。
 - **后台可调参数**（`collection.*` 配置项，页面 `/admin/datasources`）：`collection.<端点>.enabled` 关掉某端点后 tick / 周期循环按任务名跳过它；`collection.<端点>.interval_seconds` 覆盖周期任务间隔（冷却按新值算，`status()` 也按新值回显）。env var 仍是总闸——env 关掉的任务不会注册，页面再打开也不会有任务跑。时点默认值是代码事实（交易所规则 + 文档铁律），但后台页面可通过 `collection.<端点>.at` 在铁律窗口（`at_min`/`at_max`）内调整；数据健康守卫按生效时点判定，不会误报。

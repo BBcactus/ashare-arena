@@ -14,6 +14,8 @@ from __future__ import annotations
 import logging
 from datetime import date
 
+from app.marketdata.application.sync_stock_status_history import SyncStockStatusHistory
+from app.marketdata.domain.models import StockStatusObservation
 from app.marketdata.domain.ports import SecurityMasterPort, SyncRepository
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.result import ToolResult, missing
@@ -29,11 +31,17 @@ LISTED_SOURCE = "eastmoney.clist.f26"
 
 
 class SyncSecurities:
-    """全市场证券主数据 → `securities`（新代码 INSERT；已有行只补 NULL + 刷股本）。"""
+    """全市场证券主数据 → `securities`（新代码 INSERT；已有行刷新维度 + 只补 NULL + 刷股本）。"""
 
-    def __init__(self, port: SecurityMasterPort, repo: SyncRepository) -> None:
+    def __init__(
+        self,
+        port: SecurityMasterPort,
+        repo: SyncRepository,
+        history: SyncStockStatusHistory | None = None,
+    ) -> None:
         self._port = port
         self._repo = repo
+        self._history = history or SyncStockStatusHistory(repo)
 
     async def execute(self, *, trade_date: date | None = None) -> ToolResult:
         target = trade_date or trade_date_of(now_cn())
@@ -47,6 +55,15 @@ class SyncSecurities:
 
         result = await self._repo.sync_security_master(
             rows, as_of_date=target, ingested_at=ingested_at
+        )
+        history = await self._history.execute(
+            tuple(
+                StockStatusObservation(code=row.code, name=row.name, is_st=bool(row.is_st))
+                for row in rows
+            ),
+            trade_date=target,
+            observed_at=ingested_at,
+            ingested_at=ingested_at,
         )
         await self._repo.commit()
 
@@ -98,6 +115,19 @@ class SyncSecurities:
                 "listed_null_after": null_after,
                 "listed_conflicts": [code for code, _, _ in result.listed_conflicts][:20],
                 "skipped_no_date": list(result.skipped_no_date)[:20],
+                # 维度刷新计数：改名/市场/板块/ST 真正变化了几行（重跑同一份上游数据应全是 0）
+                "changed_name": result.changed_name,
+                "changed_market": result.changed_market,
+                "changed_board": result.changed_board,
+                "changed_st": result.changed_st,
+                "history": {
+                    "bootstrapped": history.bootstrapped,
+                    "opened": history.opened,
+                    "closed": history.closed,
+                    "updated": history.updated,
+                    "unchanged": history.unchanged,
+                    "skipped_unknown": list(history.skipped_unknown)[:20],
+                },
                 # 周更调度据此判断「本轮是否完整」：**只有覆盖不足算未完成**（这是真实失败，
                 # 本周内该重试）；`skipped_no_date`（待上市/申购中）是上游的常态，几乎每周都会
                 # 有几只，把它当 partial 会把整周每个交易日都拖进全量重拉。上市日冲突是

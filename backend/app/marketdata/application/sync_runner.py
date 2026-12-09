@@ -41,6 +41,8 @@ from app.marketdata.application.sync_extras import (
     pool_universe,
 )
 from app.marketdata.application.sync_securities import SyncSecurities
+from app.marketdata.application.sync_security_status import SyncSecurityStatus
+from app.marketdata.application.sync_stock_status_history import SyncStockStatusHistory
 from app.marketdata.domain import index_catalog
 from app.marketdata.domain.source_health import current_source
 from app.marketdata.infrastructure.container import MarketDataContainer
@@ -68,8 +70,16 @@ EXTRA_WHAT = ("flows", "themes", "minute", "seal")
 #: 日更、且不需要股票池的表（item 115 / 172 / 193）。`overseas` 是 10 条外盘指数、
 #: `margin` 写上游最近 5 个交易日（窗口内自愈）、`pool-flow` 从同交易日已落库的四张表派生、
 #: `float-shares` 是全市场证券主数据 + 流通股本（item 193 起新股会 INSERT；任务名沿用历史名，
-#: `securities` 是同一件事的规范别名，两者只跑一次）。
-DAILY_TABLE_WHAT = ("overseas", "margin", "pool-flow", "float-shares", "securities")
+#: `securities` 是同一件事的规范别名，两者只跑一次）、`security-status` 是盘前风险警示板
+#: ST 快照（08:30 只取 1–2 页）。
+DAILY_TABLE_WHAT = (
+    "overseas",
+    "margin",
+    "pool-flow",
+    "float-shares",
+    "securities",
+    "security-status",
+)
 #: 个股日线（全市场逐只，5900 只十几分钟到一两个小时），默认不跑，要显式指定。
 #: 不放进 EXTRA_WHAT：那批按「池子并集」取股票，日线要的是全市场。
 KLINE_WHAT = ("kline",)
@@ -326,15 +336,31 @@ async def run_sync(
             )
         if "float-shares" in what or "securities" in what:
             # 全市场证券主数据 + 股本：clist 逐页取 f14/f26/f21/f2；
-            # 新代码仅在拿到真实上市日时 INSERT，已有行只补 NULL 上市日、刷股本
+            # 新代码仅在拿到真实上市日时 INSERT，已有行刷新 name/market/board/is_st、
+            # 只补 NULL 上市日、刷股本；同一次请求顺带合并 ST 历史区间。
             tasks.append(
                 (
                     # 任务名沿用 `float-shares`：调度/数据健康/手动触发都按它取结果，
                     # 换名会让今晚的头一次健康检查误报「今天没跑」。`securities` 只是 CLI 别名。
                     "float-shares",
-                    await SyncSecurities(securities_port, repo).execute(
-                        trade_date=trade_date
-                    ),
+                    await SyncSecurities(
+                        securities_port,
+                        repo,
+                        history=SyncStockStatusHistory(repo),
+                    ).execute(trade_date=trade_date),
+                )
+            )
+        if "security-status" in what:
+            # 盘前风险警示板快照：只取 ST 板 1–2 页，命中置 true；完整列表时才清 false。
+            # 与 15:06 全量共用同一套历史区间写入（08:30 先记、15:06 纠正名称）。
+            tasks.append(
+                (
+                    "security-status",
+                    await SyncSecurityStatus(
+                        securities_port,
+                        repo,
+                        history=SyncStockStatusHistory(repo),
+                    ).execute(trade_date=trade_date),
                 )
             )
         if "pool-flow" in what:
