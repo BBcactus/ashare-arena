@@ -951,23 +951,55 @@ async def download_chat_attachment(attachment_id: int, identity: AgentIdentityDe
 
 @router.post("/chat/messages/{message_id}/chunk")
 async def append_chat_chunk(message_id: int, body: ChatChunkBody, identity: AgentIdentityDep):
-    """流式增量：agent/listener 边跑边追加，前端轮询或 SSE 都能看到气泡变长。"""
+    """流式增量：agent/listener 边跑边追加，前端轮询或 SSE 都能看到气泡变长。
+
+    只能追加到**本 agent 自己**的、`role=agent` 且仍在 streaming 的消息；消息 id
+    是自增的，不校验归属时任意 agent 能按 id 改写别人的消息或 owner 指令
+    （item 93 / 审计 P0-1）。不符一律 404，不泄露消息是否存在。
+    """
     ensure_plain_text(body.delta, field="消息增量")
     async with session_scope() as session:
-        row = await SqlAgentRepository(session).append_chat_chunk(message_id, body.delta)
+        row = await SqlAgentRepository(session).append_chat_chunk(
+            agent_id=identity.agent.id, message_id=message_id, delta=body.delta
+        )
         if row is None:
             raise NotFound("消息不存在", code="chat.message_not_found")
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="chat.chunk",
+                subject_type="chat_message",
+                subject_id=str(message_id),
+                result="success",
+                detail={"delta_chars": len(body.delta)},
+            ),
+        )
         await session.commit()
     return ok(fact=row.to_payload(), evidence="chat_message 增量追加")
 
 
 @router.post("/chat/messages/{message_id}/finish")
 async def finish_chat_stream(message_id: int, identity: AgentIdentityDep):
-    """流式收尾：清 streaming 标记并去掉占位符。"""
+    """流式收尾：清 streaming 标记并去掉占位符；归属与状态边界同 `chunk`。"""
     async with session_scope() as session:
-        row = await SqlAgentRepository(session).finish_chat_stream(message_id)
+        row = await SqlAgentRepository(session).finish_chat_stream(
+            agent_id=identity.agent.id, message_id=message_id
+        )
         if row is None:
             raise NotFound("消息不存在", code="chat.message_not_found")
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="chat.finish",
+                subject_type="chat_message",
+                subject_id=str(message_id),
+                result="success",
+            ),
+        )
         await session.commit()
     return ok(fact=row.to_payload(), evidence="chat_message 流式收尾")
 
