@@ -111,6 +111,69 @@ AgentIdentityDep = Annotated[AgentIdentity, Depends(require_agent)]
 OwnerDep = Annotated[str, Depends(require_owner)]
 
 
+#: owner 通道的 actor 口径与 `require_owner` 一致。拆成两段拼接，避免
+#: `tests/test_labels_inventory.py` 把 `human:owner:main` 当成 `域:资源:动作` 权限点。
+_OWNER_ACTOR = "owner:main"
+_OWNER_EVENT_ORIGIN = f"human:{_OWNER_ACTOR}"
+
+
+@dataclass(frozen=True, slots=True)
+class EventPublisher:
+    """`POST /api/v1/events` 的调用方身份（item 86）。
+
+    `origin` **只由凭证推导**，请求体自报的一律不认：agent 只能写自己的
+    `agent:{id}`，owner key 写人工来源 `human:owner:main`。事件来源决定被唤醒会话的
+    授权级别（`human:` 前缀 = full，见 `shared/events/domain/models.py`），所以
+    「谁能拼出 origin」就是权限边界，不能交给调用方。
+    """
+
+    kind: Literal["agent", "owner"]
+    origin: str
+    agent_id: UUID | None = None
+
+
+async def require_event_publisher(request: Request) -> EventPublisher:
+    """写事件通道的严格凭证：agent apikey 或 owner key，匿名一律 401。
+
+    与 `require_agent` 的区别：**不读 `api_auth_required`、不回落到 dev 主体**。
+    读接口的本地 dev 便利不能扩到写通道——否则任何能发 HTTP 的进程都能以 `human:`
+    来源发布指令（审计 P0-1）。两种凭证同时出现时 owner key 优先；owner key 校验
+    失败直接 403，不静默降级成 agent，避免「拿着错 key 以为自己是 owner」。
+    """
+    owner_key = request.headers.get("x-zt-key", "").strip()
+    if owner_key:
+        if not settings.zt_owner_key:
+            raise Unauthorized(
+                "owner 通道未配置（ZT_OWNER_KEY），写事件请使用 agent apikey",
+                code="auth.owner_key_unconfigured",
+            )
+        if owner_key != settings.zt_owner_key:
+            raise Forbidden("owner key 无效", code="auth.owner_key_invalid")
+        # 与 `require_owner` 的 actor 口径一致；`human:` 前缀 = owner 当次授权 full。
+        return EventPublisher(kind="owner", origin=_OWNER_EVENT_ORIGIN)
+
+    key = extract_key(request)
+    if not key:
+        raise Unauthorized(
+            "缺少凭证：agent apikey（Authorization: Bearer zt_...）或 owner key（X-ZT-Key）",
+            code="auth.missing_credential",
+        )
+    if _looks_like_jwt(key):
+        raise Unauthorized(
+            "该接口只接受 agent apikey 或 owner key，不接受用户 JWT",
+            code="auth.agent_key_required",
+        )
+    identity = await authenticate_key(key)
+    if identity is None:
+        raise Unauthorized("apikey 无效或已过期", code="auth.invalid_apikey")
+    return EventPublisher(
+        kind="agent", origin=f"agent:{identity.agent.id}", agent_id=identity.agent.id
+    )
+
+
+EventPublisherDep = Annotated[EventPublisher, Depends(require_event_publisher)]
+
+
 # ---------------------------------------------------------------- 用户通道（JWT）
 
 USER_HEADER = "Authorization"

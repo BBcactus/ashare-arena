@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 
 from app.agent.application.prompt_claim import freeze_prompt_claim
 from app.core.config import settings
-from app.identity.api.deps import AgentIdentityDep, extract_key
+from app.identity.api.deps import AgentIdentityDep, EventPublisherDep, extract_key
 from app.identity.application.presence import (
     listener_capability_gap,
     note_claim_listener,
@@ -104,7 +104,13 @@ class PublishEventBody(BaseModel):
     subject_id: str
     payload: dict[str, Any] = Field(default_factory=dict)
     dedupe_key: str | None = Field(None, max_length=200)
-    origin: str = Field("rule", description="rule / agent:{id} / human / scheduler")
+    #: 已废弃：origin 由写通道凭证推导（agent → `agent:{id}`；owner key →
+    #: `human:owner:main`）。字段保留只为兼容旧调用方；传了也不落库，与推导值不同
+    #: 时打 warning 留痕。origin 决定被唤醒会话的授权级别，不能由调用方自报（item 86）。
+    origin: str | None = Field(
+        None,
+        description="已废弃：由服务端按凭证推导（agent → agent:{id}；owner → human:owner:main）",
+    )
     severity: int | None = Field(None, ge=0, le=2)
     trace_id: str = ""
     as_of: datetime | None = None
@@ -161,7 +167,20 @@ class WakeDoneBody(BaseModel):
 
 
 @router.post("/events")
-async def publish_event(body: PublishEventBody):
+async def publish_event(body: PublishEventBody, publisher: EventPublisherDep):
+    """发布事件（写通道，item 86）：必须显式凭证，origin 由凭证推导。
+
+    匿名一律 401，**与 `api_auth_required` 无关**——读接口的 dev 回落不扩到写通道。
+    agent apikey → `agent:{id}`；owner key → `human:owner:main`。请求体里的 `origin`
+    只用来发现伪造尝试（打 warning），不参与落库。
+    """
+    if body.origin is not None and body.origin != publisher.origin:
+        logger.warning(
+            "POST /events 忽略调用方自报 origin=%r，按凭证推导为 %r（kind=%s）",
+            body.origin,
+            publisher.origin,
+            publisher.kind,
+        )
     async with session_scope() as session:
         receipt = await PublishEvent(
             SqlEventStore(session), audience=SqlAccountAudience(session)
@@ -172,7 +191,7 @@ async def publish_event(body: PublishEventBody):
                 subject_id=body.subject_id,
                 payload=body.payload,
                 dedupe_key=body.dedupe_key or "",
-                origin=body.origin,
+                origin=publisher.origin,
                 # 不传就按事件类型查目录定级（risk.* 是 P0），别把 P0 降成 P2
                 severity=body.severity,
                 trace_id=body.trace_id,
@@ -185,6 +204,7 @@ async def publish_event(body: PublishEventBody):
             "type": receipt.event.type,
             "severity": receipt.event.severity,
             "dedupe_key": receipt.event.dedupe_key,
+            "origin": receipt.event.origin,
             "deduped": not receipt.created,
             "woken_agents": receipt.woken_agents,
             "batched_agents": receipt.batched_agents,

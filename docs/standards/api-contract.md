@@ -2,7 +2,7 @@
 title: 前后端接口契约（语义对照）
 aliases: [API Contract, 接口契约, 语义对照表]
 status: stable
-updated: 2026-12-08
+updated: 2026-12-10
 tags: [doc/reference, domain/frontend, doc/standards]
 code_anchor: [backend/app/marketdata/api/routes.py, backend/app/analysis/api/routes.py, backend/app/shared/kernel, frontend/src/lib]
 ---
@@ -451,10 +451,12 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 | `subject_type` + `subject_id` | `subject: {type, id}` | `{type: string; id: string}` | **嵌套**，不是两个平铺字段 |
 | `payload` | `payload` | `Record<string, unknown>` | JSONB |
 | `dedupe_key` | `dedupe_key` | `string` | 幂等 |
-| `origin` | `origin` | `string` | 来源 |
+| `origin` | `origin` | `string` | 来源；**写接口由凭证推导**（agent → `agent:{id}`，owner key → `human:owner:main`） |
 | `trace_id` | `trace_id` | `string` | — |
 | `as_of` | `as_of` | `string` | **业务时点**（数据是什么时候的） |
 | `created_at` | `created_at` | `string` | **入库时点**。与 `as_of` 不是一回事，见 [time](time.md) |
+
+**`POST /api/v1/events` 的写通道（item 86）**：必须显式凭证——agent apikey（`Authorization: Bearer zt_...`）或 owner key（`X-ZT-Key`）；匿名一律 401，**与 `api_auth_required` 无关**（读接口的 dev 回落不扩到写通道）。`origin` 由服务端按凭证推导：agent → `agent:{id}`，owner key → `human:owner:main`；请求体的 `origin` 保留字段但被忽略（仅在与推导值不同时打 warning）。响应新增 `origin`（推导结果），其余字段不变。
 
 ### 3.17 其它常用实体
 
