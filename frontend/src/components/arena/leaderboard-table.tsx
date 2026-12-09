@@ -20,7 +20,8 @@ interface LeaderboardTableProps {
 
 const MEDAL: Record<number, string> = { 1: "🥇", 2: "🥈", 3: "🥉" };
 
-function rankCell(rank: number): string {
+function rankCell(rank: number | null): string {
+  if (rank === null) return "—"; // 无快照/无净值：不占名次（审计 P1-03）
   return MEDAL[rank] ?? String(rank);
 }
 

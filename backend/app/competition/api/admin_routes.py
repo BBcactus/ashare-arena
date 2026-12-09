@@ -350,7 +350,7 @@ async def admin_list_entries(contest_id: int, admin: AdminDep):
 async def admin_cancel_contest(
     contest_id: int,
     request: Request,
-    admin: AdminDep,
+    admin: AdminWriteDep,
     body: ReasonBody | None = None,
 ):
     reason = body.reason if body else ""
@@ -403,9 +403,9 @@ async def admin_transition_contest(
     contest_id: int, body: TransitionBody, request: Request, admin: AdminWriteDep
 ):
     async with session_scope() as session:
-        result = await TransitionContest(SqlContestRepository(session)).execute(
-            contest_id=contest_id, target=body.status, reason=body.reason
-        )
+        result = await TransitionContest(
+            SqlContestRepository(session), _trading(request)
+        ).execute(contest_id=contest_id, target=body.status, reason=body.reason)
         await audit_record(
             session,
             AuditRecord(

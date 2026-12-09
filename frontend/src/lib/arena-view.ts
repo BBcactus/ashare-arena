@@ -44,8 +44,11 @@ export function contestRank(
   rows: LeaderboardRow[],
   myAgentIds: AgentId[],
 ): number | null {
-  const mine = rows.filter((row) => myAgentIds.includes(row.agent_id));
-  return mine.length ? Math.min(...mine.map((row) => row.rank)) : null;
+  const ranks = rows
+    .filter((row) => myAgentIds.includes(row.agent_id))
+    .map((row) => row.rank)
+    .filter((rank): rank is number => rank !== null);
+  return ranks.length ? Math.min(...ranks) : null;
 }
 
 export function contestEntryAction(
