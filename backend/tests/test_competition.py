@@ -235,6 +235,8 @@ class FakeTrading:
         # item 371：报名费从本金池扣 / 退回池（不经过比赛账户）
         self.pool_fees: list[tuple[int, Decimal, str]] = []
         self.pool_refunds: list[tuple[int, Decimal, str]] = []
+        #: 业务键 → 报名费净额（正 = 已扣未退），item 87 P1-06 的净额幂等
+        self.pool_fee_net: dict[str, Decimal] = {}
         # item 275 S3：报名建户时传入的赛制规则快照
         self.rules_specs: list[dict | None] = []
         self.names: list[str] = []
@@ -294,16 +296,19 @@ class FakeTrading:
     ) -> bool:
         if amount <= 0:
             return True
-        if dedupe_key and dedupe_key in self._seen:
+        # 与真 adapter 同口径：按业务键算净额（FEE 正 / REFUND 负），退款后重试要重新扣。
+        net = self.pool_fee_net.get(dedupe_key, Decimal("0.00")) if dedupe_key else Decimal(0)
+        if dedupe_key and net >= amount:
             return True
+        move = amount - max(net, Decimal(0))
         available = self.pools.setdefault(principal_id, Decimal("1000000.00"))
-        if available < amount:
+        if available < move:
             return False
-        self.pools[principal_id] = available - amount
+        self.pools[principal_id] = available - move
         self.pool_fees.append((principal_id, amount, note))
         self.moved.append({"kind": "charge_pool_fee", "dedupe_key": dedupe_key, "type": "fee"})
         if dedupe_key:
-            self._seen.add(dedupe_key)
+            self.pool_fee_net[dedupe_key] = net + move
         return True
 
     async def refund_pool_fee(
@@ -316,14 +321,16 @@ class FakeTrading:
     ) -> bool:
         if amount <= 0:
             return True
-        if dedupe_key and dedupe_key in self._seen:
+        net = self.pool_fee_net.get(dedupe_key, Decimal("0.00")) if dedupe_key else Decimal(0)
+        if dedupe_key and net <= 0:
             return True
+        move = net if dedupe_key else amount
         available = self.pools.setdefault(principal_id, Decimal("1000000.00"))
-        self.pools[principal_id] = available + amount
+        self.pools[principal_id] = available + move
         self.pool_refunds.append((principal_id, amount, note))
         self.moved.append({"kind": "refund_pool_fee", "dedupe_key": dedupe_key, "type": "refund"})
         if dedupe_key:
-            self._seen.add(dedupe_key)
+            self.pool_fee_net[dedupe_key] = Decimal("0.00")
         return True
 
     async def charge(
@@ -1326,7 +1333,7 @@ async def test_transition_only_forward_and_date_gated() -> None:
     repo = FakeContestRepo()
     created = await _make_contest(repo)  # start=today → 展示 running，库存 applying
     cid = created["id"]
-    transition = TransitionContest(repo)
+    transition = TransitionContest(repo, FakeTrading())
     out = await transition.execute(contest_id=cid, target=ContestStatus.RUNNING)
     assert out["status"] == ContestStatus.RUNNING.value
     assert out["previous_status"] == ContestStatus.APPLYING.value
@@ -1341,6 +1348,33 @@ async def test_transition_only_forward_and_date_gated() -> None:
     assert cancelled["status"] == ContestStatus.CANCELLED.value
     with pytest.raises(Conflict, match="不允许"):
         await transition.execute(contest_id=cid, target=ContestStatus.RUNNING)
+
+
+async def test_transition_to_cancelled_delegates_to_cancel_contest() -> None:
+    """transition→cancelled 必须走 CancelContest：退报名费、清奖金池、发事件（审计 P1-05）。"""
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("2000.00"))
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+    assert repo.contests[cid].prize_pool == Decimal("2000.00")
+    repo.emitted.clear()
+
+    out = await TransitionContest(repo, trading).execute(
+        contest_id=cid, target=ContestStatus.CANCELLED, reason="人数不足"
+    )
+
+    assert out["status"] == ContestStatus.CANCELLED.value
+    assert out["previous_status"] == ContestStatus.APPLYING.value
+    assert out["refunded"] == 1
+    assert trading.pool_refunds == [(11, Decimal("2000.00"), f"contest:{cid}:entry:refund")]
+    assert repo.contests[cid].prize_pool == Decimal("0.00")
+    assert [event.type for event in repo.emitted] == [
+        "contest.status_changed",
+        "contest.cancelled",
+    ]
+    entry = next(iter(repo.entries.values()))
+    assert entry.status is EntryStatus.CANCELLED
 
 
 async def test_create_contest_binds_prompt_and_detail_returns_it() -> None:
@@ -1371,7 +1405,9 @@ async def test_starting_contest_announces_once_per_participant() -> None:
     )
     repo.emitted.clear()
 
-    await TransitionContest(repo).execute(contest_id=cid, target=ContestStatus.RUNNING)
+    await TransitionContest(repo, FakeTrading()).execute(
+        contest_id=cid, target=ContestStatus.RUNNING
+    )
 
     notices = [event for event in repo.emitted if event.type == "contest.announced"]
     assert len(notices) == 2

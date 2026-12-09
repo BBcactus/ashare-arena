@@ -314,7 +314,8 @@ class CancelContest:
                     principal_id,
                     contest.entry_fee,
                     note=f"contest:{contest_id}:entry:refund",
-                    dedupe_key=f"contest:{contest_id}:entry:refund:{entry.agent_id}",
+                    # 扣费/退款共用业务键：退款后重试必须重新扣费（审计 P1-06）
+                    dedupe_key=f"contest:{contest_id}:entry:{entry.agent_id}",
                 )
                 if not paid:
                     raise Conflict(
@@ -646,7 +647,8 @@ class JoinContest:
                         principal_id,
                         fee,
                         note=f"contest:{contest_id}:entry:refund",
-                        dedupe_key=f"contest:{contest_id}:entry:refund:{agent_id}",
+                        # 与扣费同一个业务键：adapter 按净额判重，重试会重新扣费（P1-06）
+                        dedupe_key=f"contest:{contest_id}:entry:{agent_id}",
                     )
                 except Exception:  # pragma: no cover - 退款是尽力而为，原异常优先
                     logger.exception(
@@ -741,7 +743,8 @@ class CancelEntry:
                     principal_id,
                     fee,
                     note=f"contest:{contest_id}:entry:refund",
-                    dedupe_key=f"contest:{contest_id}:entry:refund:{agent_id}",
+                    # 扣费/退款共用业务键：adapter 按净额判重（审计 P1-06）
+                    dedupe_key=f"contest:{contest_id}:entry:{agent_id}",
                 )
                 if not refunded:
                     raise Conflict("报名费退款失败，取消未生效", code="contest.refund_failed")
@@ -1124,15 +1127,22 @@ class PushContestAnnouncement:
 
 
 class TransitionContest:
-    """管理员状态流转：只允许顺向 + 取消；日期闸门挡住提前开赛/结算。"""
+    """管理员状态流转：只允许顺向 + 取消；日期闸门挡住提前开赛/结算。
 
-    def __init__(self, repo: ContestRepositoryPort) -> None:
+    取消**委托给 `CancelContest`**（审计 P1-05）：退报名费、回流本金、归档账户、
+    清空奖金池、发 `contest.cancelled` 都在那里；这里只保留入口与错误语义，
+    避免出现「状态已取消但钱没退、账户还活着」的脏数据。
+    """
+
+    def __init__(self, repo: ContestRepositoryPort, trading: TradingAccountPort) -> None:
         self.repo = repo
+        self.trading = trading
 
     async def execute(
         self, *, contest_id: int, target: ContestStatus | str, reason: str = ""
     ) -> dict:
-        contest = await self.repo.get_contest(contest_id)
+        # 行锁与结算/报名串行化：状态流转不能覆盖已结算的 FINISHED（审计 P1-04）。
+        contest = await self.repo.get_contest_for_update(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
         to = ContestStatus(target)
@@ -1142,6 +1152,28 @@ class TransitionContest:
                 raise Conflict(
                     "已结束/已归档/已取消的赛事不能取消", code="contest.invalid_transition"
                 )
+            # 保留旧事件的兼容性：状态确实从 current 变成了 cancelled，
+            # `contest.cancelled` 是取消语义的专用事件，两者并存、各有订阅者。
+            await self.repo.emit(
+                NewEvent(
+                    type="contest.status_changed",
+                    subject_type="contest",
+                    subject_id=str(contest_id),
+                    payload={
+                        "contest_id": contest_id,
+                        "from": current.value,
+                        "to": to.value,
+                        "reason": reason,
+                    },
+                    dedupe_key=f"contest:{contest_id}:status:{to.value}",
+                    origin="admin",
+                    as_of=now_cn(),
+                )
+            )
+            result = await CancelContest(self.repo, self.trading).execute(
+                contest_id=contest_id, reason=reason
+            )
+            return {**result, "previous_status": current.value}
         elif to not in ALLOWED_TRANSITIONS.get(current, set()):
             raise Conflict(
                 f"不允许从 {current.value} 流转到 {to.value}",

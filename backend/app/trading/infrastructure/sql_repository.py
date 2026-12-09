@@ -12,7 +12,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import column, delete, func, select, table, text, update
+from sqlalchemy import column, delete, func, or_, select, table, text, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1932,6 +1932,35 @@ class SqlTradingRepository:
             )
         ).scalar_one_or_none()
         return _capital_transfer(row) if row else None
+
+    async def list_capital_transfers_by_dedupe_prefix(
+        self, principal_id: UUID, prefixes: list[str]
+    ) -> list[CapitalTransferRecord]:
+        """按去重键前缀取本金池流水（报名费净额判定用，item 87 P1-06）。
+
+        匹配 `dedupe_key` 恰等于某个前缀，或以 `前缀:` 开头（代际键
+        `{业务键}:charge:{n}` / `{业务键}:refund:{n}`）；前缀里的 `%` / `_`
+        按字面量处理，不当通配符。按 id 升序返回，调用方据此算净额与下一代键。
+        """
+        if not prefixes:
+            return []
+        matches = []
+        for prefix in prefixes:
+            matches.append(CapitalTransferRow.dedupe_key == prefix)
+            matches.append(
+                CapitalTransferRow.dedupe_key.startswith(prefix + ":", autoescape=True)
+            )
+        rows = (
+            await self.session.execute(
+                select(CapitalTransferRow)
+                .where(
+                    CapitalTransferRow.principal_id == principal_id,
+                    or_(*matches),
+                )
+                .order_by(CapitalTransferRow.id)
+            )
+        ).scalars().all()
+        return [_capital_transfer(row) for row in rows]
 
     async def list_capital_transfers(
         self, principal_id: UUID, *, limit: int = 50

@@ -39,7 +39,9 @@ from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import now_cn
 from tests.test_contest_entry_fee_pool import (
+    FEE,
     INITIAL,
+    POOL,
     Seeded,
     _account_archived,
     _drop,
@@ -47,6 +49,7 @@ from tests.test_contest_entry_fee_pool import (
     _pool_state,
     _seed_agent,
     _trading,
+    _transfers,
 )
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
@@ -229,6 +232,16 @@ async def _settled_at(contest_id: int):
         ).scalar_one()
 
 
+async def _contest_prize_pool(contest_id: int) -> Decimal:
+    async with session_scope() as session:
+        return (
+            await session.execute(
+                text("SELECT prize_pool FROM contest WHERE id = :cid"),
+                {"cid": contest_id},
+            )
+        ).scalar_one()
+
+
 @pytest_asyncio.fixture(loop_scope="session")
 async def seeded() -> Seeded:
     created = await _seed_agent(pool_available=INITIAL)
@@ -247,6 +260,16 @@ async def seeded_pair():
     finally:
         await _drop([], first)
         await _drop([], second)
+
+
+@pytest_asyncio.fixture(loop_scope="session")
+async def seeded_fee():
+    """多给一份初始资金做余量：重试时的验资只看池子，不知道本金已在账户里。"""
+    created = await _seed_agent(pool_available=POOL + INITIAL)
+    try:
+        yield created
+    finally:
+        await _drop([], created)
 
 
 # ---------------------------------------------------------------- P1-01
@@ -498,6 +521,68 @@ async def test_settlement_replay_does_not_pay_different_agents(
     finally:
         await _drop([contest_id], first)
         await _drop([contest_id], second)
+
+
+# ---------------------------------------------------------------- P1-06
+
+
+class _FailFirstEntry(SqlContestRepository):
+    """第一次 create_entry 失败：复现「扣了费但报名没落库 → 补偿退款 → 重试」。"""
+
+    def __init__(self, session) -> None:
+        super().__init__(session)
+        self.failed = False
+
+    async def create_entry(self, entry):
+        if not self.failed:
+            self.failed = True
+            raise RuntimeError("simulated entry write failure")
+        return await super().create_entry(entry)
+
+
+async def test_retry_after_failed_entry_charges_fee_again(seeded_fee: Seeded) -> None:
+    """报名失败→退款→重试：重试必须重新扣费，奖金池与本金池账实一致（审计 P1-06）。"""
+    seeded = seeded_fee
+    contest_id = await _create_running_contest(entry_fee=FEE)
+    try:
+        before_total, before_available = await _pool_state(seeded.owner_principal_id)
+        with pytest.raises(RuntimeError, match="simulated entry write failure"):
+            async with session_scope() as session:
+                await JoinContest(
+                    _FailFirstEntry(session), SqlAgentDirectory(), _trading()
+                ).execute(contest_id=contest_id, agent_id=seeded.agent_id)
+
+        # 第一次失败后：报名没落库，报名费已补偿退回（total 不变），本金已分配进
+        # 比赛账户（available 少一份 INITIAL）。
+        assert await _entry(contest_id) is None
+        assert await _pool_state(seeded.owner_principal_id) == (
+            before_total,
+            before_available - INITIAL,
+        )
+
+        async with session_scope() as session:
+            await JoinContest(
+                SqlContestRepository(session), SqlAgentDirectory(), _trading()
+            ).execute(contest_id=contest_id, agent_id=seeded.agent_id)
+
+        # 重试：本金分配幂等不再动，报名费必须重新扣（total 与 available 同减 FEE）。
+        assert await _pool_state(seeded.owner_principal_id) == (
+            before_total - FEE,
+            before_available - INITIAL - FEE,
+        )
+        prize_pool = await _contest_prize_pool(contest_id)
+        assert prize_pool == FEE
+        rows = await _transfers(seeded.owner_principal_id)
+        assert [row[0] for row in rows] == ["allocate", "fee", "refund", "fee"]
+        assert [row[1] for row in rows] == [INITIAL, FEE, FEE, FEE]
+        # 流水净额（fee − refund）必须等于奖金池：不能出现「钱退了、奖金池还在」。
+        net = sum(
+            row[1] if row[0] == "fee" else -row[1] if row[0] == "refund" else Decimal(0)
+            for row in rows
+        )
+        assert net == prize_pool
+    finally:
+        await _drop([contest_id], seeded)
 
 
 # ---------------------------------------------------------------- P1-04
