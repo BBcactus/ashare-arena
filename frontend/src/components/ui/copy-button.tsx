@@ -1,3 +1,4 @@
+import { copyText } from "@/lib/clipboard";
 import { useState } from "react";
 import { Check, Copy } from "lucide-react";
 
@@ -29,7 +30,7 @@ export function CopyButton({
 
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(value);
+      await copyText(value);
       setCopied(true);
       onCopied?.();
       window.setTimeout(() => setCopied(false), 1500);

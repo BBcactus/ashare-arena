@@ -14,12 +14,13 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { adminMeQueryOptions } from "@/lib/admin-api";
 import { getAdminContestAnnouncements, pushAdminContestAnnouncement } from "@/lib/admin-contest-api";
+import { newUuid } from "@/lib/uuid";
 import type { Contest } from "@/lib/competition-types";
 
 export function AdminContestAnnouncementCard({ contest }: { contest: Contest }) {
   const [open, setOpen] = useState(false);
   const [message, setMessage] = useState("");
-  const [requestId, setRequestId] = useState(() => crypto.randomUUID());
+  const [requestId, setRequestId] = useState(() => newUuid());
   const queryClient = useQueryClient();
   const query = useQuery({ queryKey: ["admin", "contest-announcements", contest.id], queryFn: () => getAdminContestAnnouncements(contest.id) });
   const me = useQuery(adminMeQueryOptions);
@@ -29,7 +30,7 @@ export function AdminContestAnnouncementCard({ contest }: { contest: Contest }) 
   const canPush = contest.status === "running" && !contest.settled_at && eligible.length > 0 && canWrite;
   const push = useMutation({
     mutationFn: () => pushAdminContestAnnouncement(contest.id, requestId, message),
-    onSuccess: (result) => { toast.success(`已下发 ${result.created} 条比赛通知`); setOpen(false); setMessage(""); setRequestId(crypto.randomUUID()); void queryClient.invalidateQueries({ queryKey: ["admin", "contest-announcements", contest.id] }); },
+    onSuccess: (result) => { toast.success(`已下发 ${result.created} 条比赛通知`); setOpen(false); setMessage(""); setRequestId(newUuid()); void queryClient.invalidateQueries({ queryKey: ["admin", "contest-announcements", contest.id] }); },
   });
   return <Card><CardHeaderRow><CardTitle className="text-sm">比赛通知 <span className="ml-1 text-muted-foreground font-normal">已下发 {query.data?.announced_count ?? "—"} / {query.data?.count ?? "—"}</span></CardTitle>
     {canWrite ? <Button size="sm" variant="outline" disabled={!canPush || query.isFetching} title={contest.status !== "running" ? "仅进行中的赛事可推送" : eligible.length === 0 ? "暂无有效参赛者" : undefined} onClick={() => { push.reset(); setOpen(true); }}><Send />推送比赛通知</Button> : null}

@@ -1,3 +1,4 @@
+import { newUuid } from "@/lib/uuid";
 import type { MyWatchItem } from "@/lib/agent-types";
 import type { AgentId } from "@/lib/identity-ids";
 /**
@@ -151,12 +152,9 @@ export function useUploadChatAttachment(agentId?: AgentId | null) {
   });
 }
 
-/** 前端幂等键（老浏览器 / 非 https 环境没有 randomUUID）。 */
+/** 前端幂等键（老浏览器 / 非 https 环境没有 randomUUID，见 `lib/uuid.ts`）。 */
 export function newClientMessageId(): string {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-    return crypto.randomUUID();
-  }
-  return `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return newUuid();
 }
 
 /**

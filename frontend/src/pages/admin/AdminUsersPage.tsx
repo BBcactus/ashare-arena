@@ -1,3 +1,4 @@
+import { copyText } from "@/lib/clipboard";
 import { RowActions, TableIdentity, TableTime } from "@/components/admin/table-presentation";
 import { SearchInput } from "@/components/ui/search-input";
 import { PageHeader } from "@/components/layout/page-header";
@@ -376,7 +377,7 @@ export function AdminUsersPage() {
             <Button
               variant="outline"
               onClick={() => {
-                if (credential) void navigator.clipboard.writeText(credential.password);
+                if (credential) void copyText(credential.password);
               }}
             >
               复制

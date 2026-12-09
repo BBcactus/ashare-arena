@@ -1,3 +1,4 @@
+import { copyText } from "@/lib/clipboard";
 import { PageHeader } from "@/components/layout/page-header";
 import { ErrorState, EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
@@ -573,7 +574,7 @@ export function AdminAdminsPage() {
               variant="outline"
               onClick={() => {
                 if (credential)
-                  void navigator.clipboard.writeText(credential.password);
+                  void copyText(credential.password);
               }}
             >
               复制
