@@ -458,6 +458,21 @@ class SqlTradingRepository:
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return _account(row) if row else None
 
+    async def get_account_for_update(self, account_id: UUID) -> Account | None:
+        """锁内重读账户：直接读列值（`SELECT ... FOR UPDATE`），绕过 session 身份映射。
+
+        为什么不能复用 `get_account(..., for_update=True)`：后者命中身份映射时返回的是
+        会话里的旧对象（归档→退款流程依赖这一点，见 `capital.refund_archived_account`），
+        拿它做资金校验或整行回写会覆盖并发提交的成交/出入金（item 85 P0-2）。
+        """
+        stmt = (
+            select(CapitalAccount.__table__)
+            .where(CapitalAccount.id == account_id)
+            .with_for_update()
+        )
+        row = (await self.session.execute(stmt)).first()
+        return _account(row) if row else None
+
     async def get_account_by_principal(
         self, principal_id: UUID, *, for_update: bool = False
     ) -> Account | None:
@@ -699,6 +714,20 @@ class SqlTradingRepository:
         row.allowed_boards = rules.board_values()
         row.allowed_playbooks = list(rules.allowed_playbooks)
         row.forbidden = list(rules.forbidden)
+
+    async def save_day_start_equity(
+        self,
+        account_id: UUID,
+        *,
+        equity: Decimal | None,
+        trade_date: date | None,
+    ) -> None:
+        """只写日初基准两列，不碰现金/冻结（item 85 P0-2：禁止陈旧整行回写）。"""
+        await self.session.execute(
+            update(CapitalAccount)
+            .where(CapitalAccount.id == account_id)
+            .values(day_start_equity=equity, day_start_date=trade_date)
+        )
 
     async def add_account(self, account: Account) -> Account:
         rules = account.rules

@@ -1,0 +1,574 @@
+"""真库回归（item 85）：下单原子性与账户并发写。
+
+P0-1：protect 校验失败 / `protection_enabled=false` 时，订单不得入队、资金不得冻结，
+      但 `trading.order_rejected` 事件仍要发出。
+P0-2：下单与入金/成交并发时，不得用陈旧账户对象整行回写，覆盖对方已提交的变更。
+
+为什么必须真库：事务边界、SQLAlchemy identity map 刷新、advisory/行锁交错只有真
+Postgres 能复现；行情用假桩（价格完全可控），仓储与事务用真实
+`SqlTradingRepository` + 真实 `session_scope`。
+"""
+from __future__ import annotations
+
+import asyncio
+import uuid
+from datetime import date, datetime
+from decimal import Decimal
+from uuid import UUID
+
+import pytest
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.marketdata.infrastructure.models import Security as SecurityRow
+from app.shared.events.infrastructure.models import Event
+from app.shared.infra.db import session_scope
+from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.time import CN_TZ
+from app.shared.kernel.trading_rules import Side
+from app.trading.application.capital import AllocateCapital, EnsureUserCapital
+from app.trading.application.matching import OrderMatcher
+from app.trading.application.orders import (
+    PlaceOrderCommand,
+    cancel_order,
+    place_order,
+)
+from app.trading.domain.matching import plan_fills
+from app.trading.domain.models import (
+    Account,
+    MatchSummary,
+)
+from app.trading.infrastructure.models import (
+    CapitalAccount,
+    OmsOrder,
+    OmsOrderTrigger,
+    OmsPosition,
+    OmsTrade,
+)
+from app.trading.infrastructure.sql_repository import SqlTradingRepository
+from tests.test_trading_order_flow import FakeMarket, _book, _quote, _settings
+
+pytestmark = pytest.mark.asyncio(loop_scope="session")
+
+CODE = "600000"
+NOW = datetime(2026, 11, 19, 10, 0, 0, tzinfo=CN_TZ)
+TODAY = date(2026, 11, 19)
+#: 100 股 @10.00 的冻结 = 1000.00 + 最低佣金 5.00 + 过户费 0.01
+FROZEN = Decimal("1005.01")
+
+
+async def _seed_security() -> bool:
+    """确保 `securities` 有 600000；返回是否是本用例插入的（清理时只删自己插的）。"""
+    async with session_scope() as session:
+        exists = (
+            await session.execute(
+                text("select 1 from securities where code = :code"), {"code": CODE}
+            )
+        ).scalar_one_or_none()
+        if exists:
+            return False
+        session.add(SecurityRow(code=CODE, name="浦发银行", market="SH", board="main"))
+    return True
+
+
+async def _seed_account(principal_id: UUID, *, cash: str = "100000.00") -> UUID:
+    async with session_scope() as session:
+        account = await SqlTradingRepository(session).add_account(
+            Account(
+                id=None,
+                principal_id=principal_id,
+                initial_capital=Decimal(cash),
+                cash=Decimal(cash),
+                withdrawable_cash=Decimal(cash),
+            )
+        )
+        assert account.id is not None
+        return account.id
+
+
+async def _cleanup(
+    account_id: UUID, principal_id: UUID, *, security_inserted: bool
+) -> None:
+    async with session_scope() as session:
+        for table in (
+            "oms_trade",
+            "oms_ledger",
+            "oms_order_trigger",
+            "oms_order",
+            "oms_position",
+            "oms_roll",
+            "risk_breaker",
+        ):
+            await session.execute(
+                text(f"delete from {table} where account_id = :aid"), {"aid": account_id}
+            )
+        await session.execute(
+            text(
+                "delete from capital_transfer"
+                " where account_id = :aid or principal_id = :pid"
+            ),
+            {"aid": account_id, "pid": principal_id},
+        )
+        await session.execute(
+            text("delete from user_capital where principal_id = :pid"),
+            {"pid": principal_id},
+        )
+        await session.execute(
+            text("delete from audit_log where actor_id = :pid"),
+            {"pid": str(principal_id)},
+        )
+        await session.execute(
+            text("delete from event where payload->>'account_id' = :sid"),
+            {"sid": str(account_id)},
+        )
+        await session.execute(
+            text("delete from capital_account where id = :aid"), {"aid": account_id}
+        )
+        if security_inserted:
+            await session.execute(
+                text("delete from securities where code = :code"), {"code": CODE}
+            )
+
+
+async def _snapshot(account_id: UUID) -> dict:
+    async with session_scope() as session:
+        account = await session.get(CapitalAccount, account_id)
+        assert account is not None
+        orders = (
+            (
+                await session.execute(
+                    select(OmsOrder)
+                    .where(OmsOrder.account_id == account_id)
+                    .order_by(OmsOrder.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        triggers = (
+            (
+                await session.execute(
+                    select(OmsOrderTrigger).where(
+                        OmsOrderTrigger.account_id == account_id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        trades = (
+            (
+                await session.execute(
+                    select(OmsTrade).where(OmsTrade.account_id == account_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        positions = (
+            (
+                await session.execute(
+                    select(OmsPosition).where(OmsPosition.account_id == account_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        rejected = (
+            (
+                await session.execute(
+                    select(Event).where(
+                        Event.type == "trading.order_rejected",
+                        Event.payload["account_id"].astext == str(account_id),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return {
+            "cash": account.cash,
+            "frozen_cash": account.frozen_cash,
+            "withdrawable_cash": account.withdrawable_cash,
+            "orders": orders,
+            "triggers": triggers,
+            "trades": trades,
+            "positions": positions,
+            "rejected": rejected,
+        }
+
+
+async def _place(
+    principal_id: UUID,
+    *,
+    protect: dict | None = None,
+    settings=None,
+):
+    """独立事务里跑一次 place_order；异常原样抛出，拒单事件由用例自己看库。"""
+    async with session_scope() as session:
+        repo = SqlTradingRepository(session)
+        return await place_order(
+            repo,
+            FakeMarket(_quote(), _book()),
+            settings or _settings(),
+            PlaceOrderCommand(
+                code=CODE,
+                side="buy",
+                price=Decimal("10.00"),
+                qty=100,
+                protect=protect,
+            ),
+            principal_id=principal_id,
+            now=NOW,
+        )
+
+
+# ---------------------------------------------------------------- P0-1 拒单原子性
+
+
+async def test_rejected_protect_validation_leaves_no_order_and_no_freeze() -> None:
+    """protect 校验失败（止损价高于现价）→ 无订单行、无冻结、无触发单，拒单事件照发。"""
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        with pytest.raises(InvalidArgument) as exc:
+            await _place(
+                principal_id, protect={"stop_loss_price": "10.50"}
+            )
+        assert exc.value.code == "trigger.price_invalid"
+
+        snap = await _snapshot(account_id)
+        assert snap["orders"] == []
+        assert snap["triggers"] == []
+        assert snap["trades"] == []
+        assert snap["frozen_cash"] == Decimal("0.00")
+        assert snap["cash"] == Decimal("100000.00")
+        assert [e.payload["reason_code"] for e in snap["rejected"]] == [
+            "trigger.price_invalid"
+        ]
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_disabled_protection_rejects_before_persistence() -> None:
+    """`protection_enabled=false` 带 protect → 无订单行、无冻结，拒单事件照发。"""
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        settings = _settings()
+        settings.protection_enabled = False
+        with pytest.raises(InvalidArgument) as exc:
+            await _place(
+                principal_id,
+                protect={"stop_loss_price": "9.50"},
+                settings=settings,
+            )
+        assert exc.value.code == "trigger.disabled"
+
+        snap = await _snapshot(account_id)
+        assert snap["orders"] == []
+        assert snap["triggers"] == []
+        assert snap["frozen_cash"] == Decimal("0.00")
+        assert snap["cash"] == Decimal("100000.00")
+        assert [e.payload["reason_code"] for e in snap["rejected"]] == [
+            "trigger.disabled"
+        ]
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_protected_buy_persists_order_freeze_and_triggers() -> None:
+    """正常保护单：订单入队、冻结 1005.01、两条保护腿绑定到父单。"""
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        result = await _place(
+            principal_id,
+            protect={"stop_loss_price": "9.50", "take_profit_price": "11.00"},
+        )
+        assert result.ok, result
+
+        snap = await _snapshot(account_id)
+        assert len(snap["orders"]) == 1
+        order = snap["orders"][0]
+        assert order.status == "submitted"
+        assert snap["frozen_cash"] == FROZEN
+        assert len(snap["triggers"]) == 2
+        assert {t.status for t in snap["triggers"]} == {"pending_fill"}
+        assert {t.parent_order_id for t in snap["triggers"]} == {order.id}
+        assert result.fact["protection"]["trigger_ids"] == sorted(
+            t.id for t in snap["triggers"]
+        )
+        assert snap["rejected"] == []
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+# ---------------------------------------------------------------- P0-2 并发不丢更新
+
+
+class _PausingRepo(SqlTradingRepository):
+    """读到证券主数据后暂停，制造「账户已读、尚未写入」的并发窗口。"""
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        reached: asyncio.Event,
+        resume: asyncio.Event,
+    ) -> None:
+        super().__init__(session)
+        self._reached = reached
+        self._resume = resume
+
+    async def security(self, code: str):
+        result = await super().security(code)
+        self._reached.set()
+        await self._resume.wait()
+        return result
+
+
+async def _place_paused(
+    principal_id: UUID,
+    reached: asyncio.Event,
+    resume: asyncio.Event,
+    results: list,
+) -> None:
+    async with session_scope() as session:
+        repo = _PausingRepo(session, reached, resume)
+        results.append(
+            await place_order(
+                repo,
+                FakeMarket(_quote(), _book()),
+                _settings(),
+                PlaceOrderCommand(
+                    code=CODE,
+                    side="buy",
+                    price=Decimal("10.00"),
+                    qty=100,
+                ),
+                principal_id=principal_id,
+                now=NOW,
+            )
+        )
+
+
+async def test_concurrent_deposit_is_not_lost_by_stale_account_write() -> None:
+    """下单与入金并发：入金提交后，下单不得用陈旧对象把 cash 写回旧值。"""
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    reached, resume = asyncio.Event(), asyncio.Event()
+    results: list = []
+    task = asyncio.create_task(_place_paused(principal_id, reached, resume, results))
+    try:
+        await asyncio.wait_for(reached.wait(), timeout=10)
+        # T2：真实入金用例，独立会话/事务；此时 T1 已读账户、尚未加锁/写入
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            await EnsureUserCapital(repo).execute(principal_id)
+            await AllocateCapital(repo).execute(
+                principal_id=principal_id,
+                account_id=account_id,
+                amount=Decimal("50000.00"),
+            )
+        resume.set()
+        await asyncio.wait_for(task, timeout=10)
+
+        assert results and results[0].ok, results
+        snap = await _snapshot(account_id)
+        assert snap["cash"] == Decimal("150000.00"), "入金被下单的陈旧整行回写抹掉"
+        assert snap["frozen_cash"] == FROZEN
+        assert len(snap["orders"]) == 1
+    finally:
+        resume.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_concurrent_orders_freeze_is_additive() -> None:
+    """并发两笔买单：两笔都入队时冻结必须叠加，不能被后写者覆盖成一笔。
+
+    旧实现两笔都拿锁前读到的 `frozen_cash=0` 做加法再整行回写，后提交者把先提交
+    者的冻结覆盖掉——两笔委托只冻一笔的钱。修复后 T1 锁内重读看到 T2 已冻结的
+    1005.01，最终冻结 2010.02。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    reached, resume = asyncio.Event(), asyncio.Event()
+    results: list = []
+    task = asyncio.create_task(_place_paused(principal_id, reached, resume, results))
+    try:
+        await asyncio.wait_for(reached.wait(), timeout=10)
+        # T2：完整跑完一笔买单（加锁、重读、冻结、提交）
+        second = await _place(principal_id)
+        assert second.ok, second
+        resume.set()
+        await asyncio.wait_for(task, timeout=10)
+
+        assert results and results[0].ok, results
+        snap = await _snapshot(account_id)
+        assert len(snap["orders"]) == 2
+        assert snap["frozen_cash"] == FROZEN * 2, "冻结被陈旧对象的整行回写覆盖"
+        assert snap["cash"] == Decimal("100000.00")
+        assert snap["rejected"] == []
+    finally:
+        resume.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+class _PausingLockRepo(SqlTradingRepository):
+    """在 `try_lock_account` 前暂停：账户已按旧值读入身份映射，加锁重读必须绕过它。"""
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        reached: asyncio.Event,
+        resume: asyncio.Event,
+    ) -> None:
+        super().__init__(session)
+        self._reached = reached
+        self._resume = resume
+
+    async def try_lock_account(self, account_id: UUID) -> bool:
+        self._reached.set()
+        await self._resume.wait()
+        return await super().try_lock_account(account_id)
+
+
+async def _cancel_paused(
+    principal_id: UUID,
+    order_id: int,
+    reached: asyncio.Event,
+    resume: asyncio.Event,
+    results: list,
+) -> None:
+    async with session_scope() as session:
+        repo = _PausingLockRepo(session, reached, resume)
+        results.append(
+            await cancel_order(
+                repo, _settings(), order_id, principal_id=principal_id, now=NOW
+            )
+        )
+
+
+async def test_cancel_releases_freeze_and_rereads_cash_under_lock() -> None:
+    """撤单释放冻结，且锁内重读不能用锁前旧对象：暂停在加锁前时并发入金不得被抹掉。
+
+    旧实现：`cancel_order` 锁前读过账户（cash=100000），加锁后
+    `get_account(for_update=True)` 命中身份映射拿回旧对象，整行回写把并发入金
+    +50000 抹掉。修复后锁内重读拿到 150000，只解冻本单的 1005.01。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        placed = await _place(principal_id)
+        assert placed.ok, placed
+        order_id = placed.fact["id"]
+        assert (await _snapshot(account_id))["frozen_cash"] == FROZEN
+
+        reached, resume = asyncio.Event(), asyncio.Event()
+        results: list = []
+        task = asyncio.create_task(
+            _cancel_paused(principal_id, order_id, reached, resume, results)
+        )
+        try:
+            await asyncio.wait_for(reached.wait(), timeout=10)
+            # T2：真实入金 +50000，独立会话/事务；此时撤单已读账户、尚未加锁
+            async with session_scope() as session:
+                repo = SqlTradingRepository(session)
+                await EnsureUserCapital(repo).execute(principal_id)
+                await AllocateCapital(repo).execute(
+                    principal_id=principal_id,
+                    account_id=account_id,
+                    amount=Decimal("50000.00"),
+                )
+            resume.set()
+            await asyncio.wait_for(task, timeout=10)
+
+            assert results and results[0].ok, results
+            snap = await _snapshot(account_id)
+            assert snap["cash"] == Decimal("150000.00"), "入金被撤单的陈旧整行回写抹掉"
+            assert snap["frozen_cash"] == Decimal("0.00"), "撤单必须释放本单冻结"
+            assert snap["withdrawable_cash"] == Decimal("150000.00")
+            assert [o.status for o in snap["orders"]] == ["cancelled"]
+        finally:
+            resume.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_concurrent_fill_is_not_lost_by_stale_account_write() -> None:
+    """下单与成交回报并发：成交提交后，下单不得把 cash/frozen 写回旧值。"""
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        # 先挂一张买单：冻结 1005.01，并记下今日基准（day_start_equity）
+        first = await _place(principal_id)
+        assert first.ok, first
+        order_id = first.fact["id"]
+
+        reached, resume = asyncio.Event(), asyncio.Event()
+        results: list = []
+        task = asyncio.create_task(
+            _place_paused(principal_id, reached, resume, results)
+        )
+        try:
+            await asyncio.wait_for(reached.wait(), timeout=10)
+            # T2：真实成交结算（matcher 的 settle_fills），独立会话/事务
+            async with session_scope() as session:
+                repo = SqlTradingRepository(session)
+                order = await repo.get_order(order_id)
+                assert order is not None
+                account = await repo.get_account(account_id, for_update=True)
+                assert account is not None
+                plan = plan_fills(
+                    side=Side.BUY,
+                    limit_price=Decimal("10.00"),
+                    remaining_qty=order.remaining_qty,
+                    book=_book(),
+                )
+                assert plan.fills
+                await OrderMatcher.settle_fills(
+                    repo=repo,
+                    order=order,
+                    account=account,
+                    position=None,
+                    plan=plan,
+                    quote=_quote(),
+                    now=NOW,
+                    summary=MatchSummary(),
+                    protection_enabled=False,
+                    match_type="continuous",
+                )
+                await repo.commit()
+            resume.set()
+            await asyncio.wait_for(task, timeout=10)
+
+            assert results and results[0].ok, results
+            snap = await _snapshot(account_id)
+            # 成交扣款 1005.01 后 cash=98994.99；新单再冻结 1005.01
+            assert snap["cash"] == Decimal("98994.99"), "成交扣款被下单的陈旧整行回写抹掉"
+            assert snap["frozen_cash"] == FROZEN, "冻结被陈旧对象的整行回写覆盖"
+            assert [(p.code, p.qty_total) for p in snap["positions"]] == [(CODE, 100)]
+            assert len(snap["trades"]) == 1
+        finally:
+            resume.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)

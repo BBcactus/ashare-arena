@@ -45,14 +45,20 @@ async def ensure_day_start_equity(
 ) -> bool:
     """今日没有基准就现在补一个（幂等）。返回是否真的写了。
 
-    必须在可能抛 mandate 拒单**之前**调用并 `save_account`：`place_order` 的
+    必须在可能抛 mandate 拒单**之前**调用并落库：`place_order` 的
     `except DomainError` 分支会 commit，这样即使本单被拒，基准也已经落库。
+
+    只写基准两列（`save_day_start_equity`），不整行回写账户：调用方对象里的
+    现金/冻结可能已经过时，整行回写会覆盖并发成交/出入金（item 85 P0-2）。
     """
     if _has_baseline(account, today):
         return False
+    assert account.id is not None
     account.day_start_equity = money(equity)
     account.day_start_date = today
-    await repo.save_account(account)
+    await repo.save_day_start_equity(
+        account.id, equity=account.day_start_equity, trade_date=today
+    )
     return True
 
 
@@ -98,7 +104,9 @@ async def record_day_start_equity(
             # 保留旧基准 = 明天巡检拿 0 权益对昨天的基准，必然「亏 100%」
             account.day_start_equity = None
             account.day_start_date = None
-            await repo.save_account(account)
+            await repo.save_day_start_equity(
+                account.id, equity=None, trade_date=None
+            )
             rows.append(
                 {
                     "account_id": account.id,
@@ -110,7 +118,9 @@ async def record_day_start_equity(
             continue
         account.day_start_equity = snapshot.equity
         account.day_start_date = today
-        await repo.save_account(account)
+        await repo.save_day_start_equity(
+            account.id, equity=account.day_start_equity, trade_date=today
+        )
         rows.append(
             {"account_id": account.id, "status": "recorded", "equity": str(snapshot.equity)}
         )

@@ -145,6 +145,14 @@ class TradingRepository(Protocol):
         self, account_id: UUID, *, for_update: bool = False
     ) -> Account | None: ...
 
+    async def get_account_for_update(self, account_id: UUID) -> Account | None:
+        """锁内重读账户最新值（`SELECT ... FOR UPDATE`，绕过会话身份映射）。
+
+        资金校验与冻结必须用这个，不能用 `get_account(for_update=True)` 的会话对象：
+        后者命中身份映射时可能返回旧值，整行回写会覆盖并发成交/出入金（item 85 P0-2）。
+        """
+        ...
+
     async def get_account_by_principal(
         self, principal_id: UUID, *, for_update: bool = False
     ) -> Account | None:
@@ -169,6 +177,20 @@ class TradingRepository(Protocol):
     async def list_accounts(self) -> list[Account]: ...
 
     async def save_account(self, account: Account) -> None: ...
+
+    async def save_day_start_equity(
+        self,
+        account_id: UUID,
+        *,
+        equity: Decimal | None,
+        trade_date: date | None,
+    ) -> None:
+        """只更新日初基准两列（`day_start_equity` / `day_start_date`）。
+
+        `save_account` 是整行回写：基准写入若走它，会拿调用方对象里的现金/冻结覆盖
+        并发成交与出入金（item 85 P0-2）。基准本来就只该动这两列。
+        """
+        ...
 
     async def add_account(self, account: Account) -> Account: ...
 

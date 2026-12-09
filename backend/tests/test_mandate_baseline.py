@@ -36,6 +36,15 @@ class _FakeRepo:
         self.saved.append(account)
         return account
 
+    async def save_day_start_equity(
+        self, account_id, *, equity, trade_date
+    ) -> None:
+        account = next((a for a in self.accounts if a.id == account_id), None)
+        if account is not None:
+            account.day_start_equity = equity
+            account.day_start_date = trade_date
+            self.saved.append(account)
+
     async def commit(self) -> None:
         self.commits += 1
 

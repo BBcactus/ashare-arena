@@ -95,6 +95,9 @@ class FakeRepo:
     async def get_account(self, account_id: UUID, *, for_update: bool = False):
         return self.accounts.get(account_id)
 
+    async def get_account_for_update(self, account_id: UUID):
+        return self.accounts.get(account_id)
+
     async def get_account_by_principal(self, principal_id: UUID, *, for_update: bool = False):
         return next((a for a in self.accounts.values() if a.principal_id == principal_id), None)
 
@@ -103,6 +106,14 @@ class FakeRepo:
 
     async def save_account(self, account: Account) -> None:
         self.accounts[account.id] = account
+
+    async def save_day_start_equity(
+        self, account_id: UUID, *, equity, trade_date
+    ) -> None:
+        account = self.accounts.get(account_id)
+        if account is not None:
+            account.day_start_equity = equity
+            account.day_start_date = trade_date
 
     async def list_bindings_by_agent(self, agent_id: UUID, *, active_only: bool = True):
         rows = [
