@@ -6,8 +6,25 @@
 已有消息按幂等返回（SAVEPOINT 隔离，不污染外层事务）。
 
 存量数据：修复前已经可能落进重复行（这正是审计复现的场景），直接建唯一索引会
-失败。先把同 key 的第 2 条起改成 `{key}#dup-{id}`——内容/审计全保留，只让它们
-不再占用去重槽位；`find_message_by_dedupe` 取 id 最小的一条，语义与修复前一致。
+失败。先把同 key 的第 2 条起**摘掉** `meta.dedupe_key`——内容/审计全保留，只是
+让它们不再占用去重槽位；`find_message_by_dedupe` 取 id 最小的一条，语义与修复前
+一致。摘 key 而不是改写成 `{key}#dup-{id}`：改写出来的值可能与存量合法 key 撞车
+（对抗评审 F-2：同房间已有 `X#dup-2` 时再改写出一条 `X#dup-2`，建索引直接
+UniqueViolation、部署阻塞），摘 key 不产生任何新 key 值。
+
+只重排 `jsonb_typeof(meta->'dedupe_key') = 'string'` 的行：`{"dedupe_key": null}`
+（手工 / 第三方数据）在 `meta->>` 里是 SQL NULL，旧写法 `jsonb_set(..., to_jsonb(NULL))`
+会把整行 meta 置 NULL 触发 NOT NULL（对抗评审 F-3）；JSON null 在部分唯一索引里
+本来就是互不冲突的 NULL，不需要也不应该动。
+
+部署窗口（对抗评审 F-4）：迁移先跑重排 UPDATE（ROW EXCLUSIVE，不挡插入）再
+CREATE UNIQUE INDEX（ACCESS EXCLUSIVE）。升级期间**旧代码**若并发写入同 key 重复行，
+建索引会因 UniqueViolation 失败并整体回滚（数据不变、`alembic_version` 不动）；
+停写后重跑即可。非 CONCURRENTLY 建索引期间该表写入会被短暂阻塞，群聊消息表小、
+窗口很短，可接受。
+
+downgrade 只删索引、不恢复被摘掉的 key：恢复会让重复行重新违反唯一性，且这些行
+本来就该按幂等合并。
 
 Revision ID: 20261284_room_message_dedupe
 Revises: 20261283_auction_settlement_id
@@ -16,6 +33,7 @@ Revises: 20261283_auction_settlement_id
 from __future__ import annotations
 
 import sqlalchemy as sa
+
 from alembic import op
 
 revision = "20261284_room_message_dedupe"
@@ -25,31 +43,28 @@ depends_on = None
 
 INDEX_NAME = "ux_chat_room_message_dedupe"
 
+#: 同 `(room_id, dedupe_key)` 只留 id 最小的一行占槽位，其余行摘掉 key。
+#: `jsonb_typeof = 'string'` 过滤 JSON null / 非字符串值（它们不进唯一性冲突）。
+REKEY_SQL = """
+WITH ranked AS (
+    SELECT id,
+           row_number() OVER (
+               PARTITION BY room_id, meta ->> 'dedupe_key'
+               ORDER BY id
+           ) AS rn
+      FROM chat_room_message
+     WHERE jsonb_typeof(meta -> 'dedupe_key') = 'string'
+)
+UPDATE chat_room_message m
+   SET meta = m.meta - 'dedupe_key'
+  FROM ranked r
+ WHERE m.id = r.id
+   AND r.rn > 1
+"""
+
 
 def upgrade() -> None:
-    # 重复行重新打 key（不可逆：downgrade 不会改回来——改回来会重新违反唯一性）
-    op.execute(
-        """
-        WITH ranked AS (
-            SELECT id,
-                   row_number() OVER (
-                       PARTITION BY room_id, meta ->> 'dedupe_key'
-                       ORDER BY id
-                   ) AS rn
-              FROM chat_room_message
-             WHERE meta ? 'dedupe_key'
-        )
-        UPDATE chat_room_message m
-           SET meta = jsonb_set(
-                   m.meta,
-                   '{dedupe_key}',
-                   to_jsonb((m.meta ->> 'dedupe_key') || '#dup-' || m.id)
-               )
-          FROM ranked r
-         WHERE m.id = r.id
-           AND r.rn > 1
-        """
-    )
+    op.execute(REKEY_SQL)
     op.create_index(
         INDEX_NAME,
         "chat_room_message",

@@ -2401,8 +2401,8 @@ async def test_named_listener_checks_credential_before_opening_workspace(tmp_pat
         return {"agent_id": AGENT_4}
 
     monkeypatch.setattr(listener.client, "me", me)
-    with pytest.raises(ValueError, match="apikey"):
-        await listener.run()
+    # 身份不一致现在是 77 永久停（复审 P3-6）；关键不变：校验先于任何 workspace 落盘
+    assert await listener.run() == 77
     assert list(tmp_path.iterdir()) == []
 
 
@@ -2462,6 +2462,31 @@ async def test_network_error_during_identity_is_not_77(tmp_path) -> None:
     listener.client = _MeClient(httpx.ConnectError("connection refused"))
     with pytest.raises(httpx.ConnectError):
         await listener.run()
+
+
+class _MePayloadClient:
+    """me() 返回固定 payload：构造 apikey 归属与 --agent-id 不一致的场景。"""
+
+    def __init__(self, payload: dict) -> None:
+        self.payload = payload
+
+    async def me(self) -> dict:
+        return self.payload
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_agent_id_mismatch_exits_77_and_stops_retry(tmp_path) -> None:
+    """apikey 与 --agent-id 不一致是永久配置错误 → 77，不再 5 秒热循环（复审 P3-6）。"""
+    import uuid
+
+    from app.agent.listener.daemon import Listener, ListenerConfig
+
+    listener = Listener(ListenerConfig(agent_id=AGENT_3, workdir=tmp_path))
+    listener.client = _MePayloadClient({"agent_id": str(uuid.uuid4())})
+    assert await listener.run() == 77
 
 
 # ---------------------------------------------------------------------------

@@ -291,6 +291,14 @@ def clear_checkpoint(run_dir: Path) -> None:
         (run_dir / CHECKPOINT_NAME).unlink()
 
 
+class IdentityMismatchError(ValueError):
+    """apikey 归属的 agent 与 `--agent-id` 不一致：两份配置对不上，重试无意义。
+
+    映射为退出码 77（永久停，与 401/403 同口径）。不映射的话 supervisor 每 5 秒
+    重拉一次、每次都抛同一异常，日志被 traceback 刷爆（审计复审 P3-6）。
+    """
+
+
 @dataclass(slots=True)
 class ListenerConfig:
     base_url: str = "http://127.0.0.1:8700"
@@ -614,6 +622,16 @@ class Listener:
             # 反过来（先锁后身份）就退化成 apikey 指纹，重装换 key 又会出现双跑。
             try:
                 await self._resolve_identity()
+            except IdentityMismatchError as exc:
+                # apikey 与 --agent-id 是两份互不匹配的配置（审计复审 P3-6）：重试/重启
+                # 都只会每 5 秒热崩溃一次，映射 77 永久停，等用户重新安装对齐。
+                logger.error(
+                    "%s：重新安装 listener 并让 --agent-id 与 apikey 归属一致后才会恢复；"
+                    "本次以 77 退出（永久停，不再重试）",
+                    exc,
+                )
+                self._exit_code = 77
+                return self._exit_code
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code not in (401, 403):
                     raise
@@ -726,7 +744,9 @@ class Listener:
         me = await self.client.me()
         resolved = canonical_agent_id(me.get("agent_id"))
         if self.config.agent_id and self.config.agent_id != resolved:
-            raise ValueError("apikey 所属 agent 与 --agent-id 不一致")
+            raise IdentityMismatchError(
+                f"apikey 所属 agent {resolved} 与 --agent-id {self.config.agent_id} 不一致"
+            )
         self.config.agent_id = resolved
         self.config.agent_name = (
             self.config.agent_name or str(me.get("name") or f"agent-{self.config.agent_id}")

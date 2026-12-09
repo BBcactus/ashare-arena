@@ -11,6 +11,26 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：PR #294 两路评审修复（item 89 复审：F-1 + F-2~F-6 + P3-2/P3-4/P3-6，2026-12-10）
+
+- **背景**：PR #294（item 89）经对抗评审（`/tmp/review-294-adversarial.md`：P1=1 F-1 + P3×5 F-2..F-6）与正确性评审（P2=1 同 F-2 + P3×6，其中 P3-2/P3-4/P3-6 本片一并修）。本片修 F-1、F-2..F-6 与 P3-2/P3-4/P3-6；观察项与可移植性提示记为已知。
+- **F-1（P1）POSIX run.sh 真实布局起不了 listener**：运行包解压在 `pkg/<version>/`，入口 `run_listener.py` 只在版本目录里，而上一版 `run.sh` 仍 `cd "$ROOT"` 后跑入口——真机 `exit 2`（can't open file）而 2 是「永久停」；循环也不读 `current.txt`，自更新（75）永远切不到新版、`updater.locate()` 因 cwd 不是 `pkg/<ver>` 失效。改为与 `run.cmd` 同构：每轮 `version=$(cat current.txt)`（缺失/为空记日志 5 秒重试、**不退出**）→ `cd "$PKG_ROOT/$version"`（目录缺失同样记日志重试）→ 跑入口；每轮记一行版本/agent/目录到日志。sh 级测试新增真实布局用例（真 python + `pkg/<ver>/run_listener.py`）：1.0.0 写 `current.txt=1.0.1` 后 exit 75，循环必须从 1.0.1 目录重拉并以 0 结束；另有 current.txt 缺失重试用例。`docs/agent-listener.md` §15 与坑表按实际行为改写。
+- **F-2（正确性 P2 / 对抗 P3）迁移重排撞车**：旧方案把重复行改写成 `{key}#dup-{id}`，可与存量合法 key（如 `X#dup-2`）碰撞 → `CREATE UNIQUE INDEX` UniqueViolation、部署阻塞。改为**摘掉**多余行的 `meta.dedupe_key`（不产生任何新 key 值），canonical（id 最小）行保留 key，幂等语义不变；新增真 alembic downgrade→造数→upgrade 用例（lookalike key 精确等于旧方案会生成的值）。
+- **F-3（P3）JSON null 重复行**：`{"dedupe_key": null}` 在 `meta->>` 里是 SQL NULL，旧 `jsonb_set(..., to_jsonb(NULL))` 会把整行 `meta` 置 NULL → NotNullViolation。重排 SQL 只处理 `jsonb_typeof(meta->'dedupe_key') = 'string'` 的行；JSON null 在部分唯一索引里本就互不冲突，原样保留。同文件真库用例覆盖。
+- **F-4（P3）部署窗口说明**：迁移 docstring 注明升级期旧代码并发写可能让建索引 UniqueViolation（事务整体回滚、数据不变，停写后重跑即可）；非 CONCURRENTLY 建索引期间该表写入短暂阻塞。
+- **F-5（P3）安装器存活/在线判定**：`listener_alive` 改为「supervisor 活着（pidfile + `ps -ww` 命令行核对）**或** python 活着」任一即活，消除 5 秒重拉空窗误判死→回滚健康安装；POSIX `wait_online` 补 Windows 同款版本校验（`listener_version` 必须等于本次安装版本），防 90s TTL 的旧实例在线状态骗过验证。sh 级用例：supervisor-only 判活、版本不符判不在线。
+- **F-6（P3）契约同步**：`docs/data-model.md` 的 `chat_room_message` 补 `ux_chat_room_message_dedupe` 索引与 `meta.dedupe_key` 幂等语义。
+- **P3-2 changelog 数字**：item 89 段落「6119 passed / 66 skipped」「395 步」修正为实测 **6120 / 398**（并注明 `-m "not env_data"` 等价口径 6120/35/31）。
+- **P3-4 反证测试隔离**：反证用例开始先断言索引存在（坏了直接 fail 提示环境坏），会话级 autouse fixture 收尾兜底重建索引——进程被 SIGKILL/中断也不会留下「没有索引」的测试库。
+- **P3-6 agent-id 不一致热循环**：`_resolve_identity` 的 ValueError 改为专用 `IdentityMismatchError`，`run()` 捕获后打明确日志并以 **77** 退出（与 401/403 同口径），不再每 5 秒热崩溃；既有「校验先于 workspace 落盘」用例同步断言 77。
+- **红→绿**：
+  - F-1：基线 `05a1340d` 上按真实布局渲染旧 run.sh → `exit=2`、日志 `can't open file '<root>/run_listener.py'`、入口从未执行；新模板同布局 → `exit=0`、日志 `listener version 1.0.0 ... dir .../pkg/1.0.0`、入口 cwd = `pkg/1.0.0`。新测试文件在基线上 7 failed（含 harness 抽取新 SH 函数缺失），修复后 `tests/test_listener_posix_supervisor.py` 9/9 passed。
+  - F-2/F-3：新迁移测试在基线迁移上 2 failed——`UniqueViolationError: could not create unique index "ux_chat_room_message_dedupe"`、`NotNullViolationError: null value in column "meta"`；修复后 `tests/test_room_dedupe_migration_db.py` 2 passed。
+  - F-5：探针（旧→新）`listener_alive` supervisor-only `rc=1 → rc=0`；`wait_online` 版本不符 `rc=0 → rc=1`。
+  - P3-6：基线 `ValueError: apikey 所属 agent 与 --agent-id 不一致` 穿出 `run()`（1 failed）；修复后返回 77（passed）。
+- **验证**：`ruff check app tests` All checks passed；全量 `pytest tests -q -rs`（临时库 `ashare_arena_item89b`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、去代理、`ARENA_TEST_ALLOW_EMPTY_DB=1`；rebase 到含 #292 的 develop `b63e2523` 后）**6164 passed / 66 skipped / 0 failed**（175.89s）；`scripts.alembic_roundtrip_smoke` 全链 **398 步通过**；定向 `alembic downgrade 20261283_auction_settlement_id → upgrade head` 通过；`alembic heads` 单头 `20261284_room_message_dedupe`；`alembic check` 漂移清单与基线逐项一致（oms 索引/精度 + `fact_indicator_daily_*` 分区表为存量债，本片未新增）；`check_docs.py` 0 error 0 warning；`check_listener_version_bump` 1.2.12 → 1.2.14 [OK]；`check_changelog_monotonic` 绿（基线 501 段 → 503 段）。
+- **未做 / 已知**：观察项 1（超长不可压缩 key 触发 btree 2704B 上限，当前 API 不可达）、观察项 3（只杀 supervisor 不杀前台 python，属 pidfile 语义提醒）、观察项 4（`cd` 失败无限重试——现已记日志重试）；`ps -ww` / `-o command=` 的 macOS 可用性按 POSIX 惯例、未在 macOS 真机验证；基线红证据「单跑约 40% 会绿」属并发报告口径，不修。
+
 ### ✅ 已落地：S5 竞价过程查询 REST + MCP `auction_process_get`（2026-12-10）
 
 - **背景**：`docs/design/auction-process-capture.md` §4.6 与 §8.2 的 S5 行。S1–S4（`auction_frame` 表 / 新浪+腾讯源 / 09:15–09:25 逐帧采集 / 30 天清理）已合 `develop`，但数据只落库、没有读出口；本片补 REST + MCP，让 agent 与前端能按票读过程，**不动采集、清理与 `auction_daily` 链路，未 bump listener**。
@@ -21,7 +41,6 @@ code_anchor: []
 - **文档**：`docs/mcp-tools.md` §三 行情表加 `auction_process_get`（#95）、§三之一 补参数边界与 gap 语义、§八 行情 16→17 / 总数 94→95（账户 server 合计 97）；`docs/api-reference.md` 加路由行；`docs/collection-schedule.md` 周期任务表补 09:15–09:25 `auction-process` 行（与已有 04:12 `auction-frame-purge` 并列）；`docs/glossary.md` 新增「竞价过程帧」并与「竞价快照」区分；`docs/data-model.md` 的 `auction_frame` 已在 S1 落地，无需重复补。技能包 references 由构建期从 docs 现取，不用手抄。
 - **验证**：`tests/test_get_auction_process.py` 11 条全绿（frames/summary 手算对拍、空帧 gap、limit 截断、null 不估算、非交易日回最近交易日、非法参数、REST 同信封与 422）；`tests/test_mcp_tools_inventory.py` **170 passed**（工具数 95、编号连续、docs 表与注册名双向一致、新工具透传 REST 路径）；`ruff check`（改动 7 文件）0；`mypy` 新增用例文件 0 err（全量 mypy 仍有 16 条历史 error 在 `lhb_stats.py`/`sync.py`，与本片无关）；`check_docs.py` **0 error 0 warning**；`check_changelog_monotonic` OK（origin/develop 与 HEAD 均 504 段）。
 - **未做 / 风险**：① 本机没有可用测试库凭据（PG 5432 对 `postgres`/`ashare_arena_app` 均 `InvalidPasswordError`，仓库也没有 `.env`），**全量 `pytest -m "not env_data"` 与 `alembic current == heads` 未跑成**；本片 diff 不含迁移文件，单测用假仓储 + 临时 `ARENA_TEST_DATABASE_URL`（不建连接）绕过 conftest 生产库拦截。② 未在真库/真实盘中端到端验证过一次查询；首次上线后建议拿当天 `auction_frame` 抽查 `expected_frames` 与实际帧数。③ `auction_process_enabled` 仍默认关，关着时没有新帧可查（读接口会诚实回 `auction_process.empty`）。④ 前端未接（设计稿归 S6/P2），长期摘要表 `auction_frame_daily` 也未建。
-
 
 ### ✅ 已落地：S4 竞价过程帧保留策略 + `auction_process` gap 数据点可见（2026-12-10）
 
@@ -84,7 +103,7 @@ code_anchor: []
 ### ✅ 已落地：agent 审计 P1-1 / P1-2 / P2-1 + listener 文档口径（item 89，2026-12-10）
 
 - **背景**：agent 核心域审计（`/tmp/audit-agent.md`，基线 develop `84ab7a6e`）判出 P1-1（房间消息去重竞态）、P1-2（macOS 安装后自更新/崩溃即永久下线）、P2-1（apikey 失效热循环）、P2-6（文档与代码不一致，listener 部分）。本片修前三项 + listener 文档。
-- **P1-1 房间消息去重竞态**：`SqlRoomRepository.append_message` 原来是应用层 check-then-insert，`chat_room_message` 上没有 `(room_id, meta->>'dedupe_key')` 唯一约束——审计实测 20 并发同 key 落 19 条重复，且每条插入都发 mention/message 事件 → 重复唤醒。改法两层：① 迁移 `20261284_room_message_dedupe` 建部分唯一索引 `ux_chat_room_message_dedupe`（`WHERE meta ? 'dedupe_key'`；建索引前把存量同 key 的第 2 条起改 key 为 `{key}#dup-{id}`，内容/审计保留、迁移不因历史重复行失败）；② `append_message` 撞索引时用 SAVEPOINT 回滚本次插入、回查已有消息并返回 `deduped=True`（外层事务不进入 aborted），`SendRoomMessage` / `AppendRoomAgentReply` 命中时直接回幂等回执，不再 `touch_room` / 挂附件 / 发事件。`RoomMessage.deduped` 是瞬态标记，不落库、不进 payload。
+- **P1-1 房间消息去重竞态**：`SqlRoomRepository.append_message` 原来是应用层 check-then-insert，`chat_room_message` 上没有 `(room_id, meta->>'dedupe_key')` 唯一约束——审计实测 20 并发同 key 落 19 条重复，且每条插入都发 mention/message 事件 → 重复唤醒。改法两层：① 迁移 `20261284_room_message_dedupe` 建部分唯一索引 `ux_chat_room_message_dedupe`（`WHERE meta ? 'dedupe_key'`；建索引前把存量同 key 的第 2 条起**摘掉** `meta.dedupe_key`，内容/审计保留、迁移不因历史重复行失败；复审从 `#dup-{id}` 改写方案改为摘 key，原因见上方复审段落）；② `append_message` 撞索引时用 SAVEPOINT 回滚本次插入、回查已有消息并返回 `deduped=True`（外层事务不进入 aborted），`SendRoomMessage` / `AppendRoomAgentReply` 命中时直接回幂等回执，不再 `touch_room` / 挂附件 / 发事件。`RoomMessage.deduped` 是瞬态标记，不落库、不进 payload。
 - **P1-2 POSIX listener 自恢复**：分发侧 `install.sh` 的 `run.sh` 原来是 `exec` 单进程，没有 systemd 的 macOS 上自更新（75）/崩溃后无人拉起。改为守护循环，退出码与 Windows `run.cmd` 完全一致：`0/2/77` 停，其余（含 75）5 秒后重拉；supervisor 自身 PID 落 `run.pid`，`stop_listener` 先杀 supervisor 再按 pid pattern 杀 python（顺序反了会在 5 秒窗口被重新拉起），`ps` 用 `-ww` 防命令行截断导致匹配不上（sh 级测试实测踩到）；systemd 单元加 `RestartPreventExitStatus=0 2 77`（分发侧 + 仓库内安装器两处），与 run.cmd / run.sh 同口径。
 - **P2-1 失效 apikey 崩溃热循环**：`daemon.run()` 捕获 `/agent/me` 的 401/403，打明确日志（apikey 失效/被吊销，需重新安装）并以 77 退出（永久停）；其它 HTTP 错误（5xx）与网络错误照旧上抛，按临时故障由启动器重拉。与 P1-2 的退出码契约一致，文档补全 `0/2/75/77` 语义。
 - **P2-6（listener 部分）文档**：`docs/agent-listener.md` 删除「macOS 用 systemd `Restart=always`」的错误说法（改为：Linux 有 systemctl 走 systemd，macOS 由 `run.sh` 守护循环拉起）；发布版本 1.2.3 → 1.2.13（与 `__version__` 一致，本片改了 listener 包按门禁 bump 1.2.12 → 1.2.13）；§15 补退出码契约段落。
@@ -94,8 +113,8 @@ code_anchor: []
   - P1-1 反证：临时 drop 唯一索引后同并发测试重新产生重复行（`len(set(ids)) > 1`），证明索引是必要防线；测试结束重建索引并清行。
   - P1-2：新增 `tests/test_listener_posix_supervisor.py`，在基线 `05aefd80` 上 5/5 **红**（无循环、无 pidfile、无 `RestartPreventExitStatus`、75 不重启、stop 后循环仍在）；修复后 5/5 **绿**。sh 级集成用 stub python 真跑生成的 `run.sh`：75 → 重拉一次后 77 停；崩溃循环下 `stop_listener` 后 6 秒内无新进程、supervisor 以 0 退出、pidfile 清理。
   - P2-1：新增 3 条用例（401/403 → 77；500/503 与 `ConnectError` 不映射 77），基线 `05aefd80` 上 401/403 两条 **红**（`HTTPStatusError` 穿出 `run()`）；修复后 5/5 **绿**。
-- **验证**：`ruff check app tests` All checks passed；全量 `pytest tests -q -rs`（临时库 `ashare_arena_item89`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、去代理、`ARENA_TEST_ALLOW_EMPTY_DB=1`）**6119 passed / 66 skipped**；迁移 `alembic upgrade → downgrade 20261283 → upgrade` 实测往返，`scripts.alembic_roundtrip_smoke` 全链 **395 步通过**；`alembic heads` 单头 `20261284_room_message_dedupe`（`down_revision=20261283_auction_settlement_id`）；`alembic check` 的漂移清单与基线逐项一致（`fact_indicator_daily` 分区表 / oms 精度与索引为存量问题，item 94 迁移注释已记录，本片未新增）；`check_docs.py` 0 error 0 warning；`check_listener_version_bump` 1.2.12 → 1.2.13 [OK]；`check_changelog_monotonic` 绿。
-- **未做 / 已知**：① 审计 P2-2..P2-5、P3-1..P3-4 不在本片（属其它 item）；② 迁移的重复行改 key 不可逆（downgrade 只删索引），生产回滚后重复行仍保留 `#dup-` 后缀；③ 本片未在 macOS 真机验证（sh 级集成在 Linux dash 上真跑，macOS 行为依赖同 POSIX 语义）；④ `alembic check` 存量漂移未在本片处理。
+- **验证**：`ruff check app tests` All checks passed；全量 `pytest tests -q -rs`（临时库 `ashare_arena_item89`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、去代理、`ARENA_TEST_ALLOW_EMPTY_DB=1`）**6120 passed / 66 skipped / 0 failed**（等价 `-m "not env_data"` 口径：6120 passed / 35 skipped / 31 deselected）；迁移 `alembic upgrade → downgrade 20261283 → upgrade` 实测往返，`scripts.alembic_roundtrip_smoke` 全链 **398 步通过**；`alembic heads` 单头 `20261284_room_message_dedupe`（`down_revision=20261283_auction_settlement_id`）；`alembic check` 的漂移清单与基线逐项一致（`fact_indicator_daily` 分区表 / oms 精度与索引为存量问题，item 94 迁移注释已记录，本片未新增）；`check_docs.py` 0 error 0 warning；`check_listener_version_bump` 1.2.12 → 1.2.13 [OK]；`check_changelog_monotonic` 绿。
+- **未做 / 已知**：① 审计 P2-2..P2-5、P3-1..P3-4 不在本片（属其它 item）；② 迁移摘掉的多余行 key 不可逆（downgrade 只删索引）；③ 本片未在 macOS 真机验证（sh 级集成在 Linux dash 上真跑，macOS 行为依赖同 POSIX 语义）；④ `alembic check` 存量漂移未在本片处理。
 ### ✅ 已落地：oms_auction_settlement 主键对齐模型（item 94，2026-12-10）
 
 - **问题（存量 P1，非本片引入）**：迁移 `20261279_auction_matching` 把 `oms_auction_settlement.id` 建成 `uuid NOT NULL` 且无默认值，而 ORM 模型是 `BigInteger` 自增（`docs/data-model.md`、设计文档与 domain `AuctionSettlement.id: int | None` 同为 bigint）。仓储 `upsert_auction_settlement` 的 INSERT 不带 id，任何由迁移建库的环境上 09:25 开盘竞价结算写台账直接 `NotNullViolation`——成交已由 `settle_fills` 提交、台账行与 `trading.auction_settled` 事件缺失，异常冒到 `SettleOpenAuction` 任务层，且每个交易日都会发生（来源：`/tmp/review-292-adversarial.md` P1-1、roadmap #20⑥；不一致来自 base `de0e6fb7`）。item 85 的并发用例当时用 no-op 桩绕开台账写入；PR #292 的归档结算用例（`test_auction_settle_skips_archived_account`）断言台账落库，在本修复前的 schema 上会红。

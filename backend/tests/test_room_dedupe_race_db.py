@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
 from collections.abc import AsyncIterator
 
@@ -35,6 +36,40 @@ from app.shared.infra.db import session_scope
 LOOP_SCOPE = "session"
 INDEX_NAME = "ux_chat_room_message_dedupe"
 CONCURRENCY = 20
+
+#: 反证用例临时 drop 索引后的恢复语句（与迁移里的定义一致）
+RECREATE_INDEX_SQL = (
+    f"create unique index if not exists {INDEX_NAME} "
+    "on chat_room_message (room_id, (meta ->> 'dedupe_key')) "
+    "where meta ? 'dedupe_key'"
+)
+
+
+@pytest_asyncio.fixture(scope="session", loop_scope=LOOP_SCOPE, autouse=True)
+async def _dedupe_index_guard() -> AsyncIterator[None]:
+    """反证用例会临时 drop 全局唯一索引（审计复审 P3-4）：用例被 SIGKILL/中断
+    打断时 finally 不执行，测试库可能留下「没有索引」的坏状态。会话开始先断言
+    索引在（坏了直接 fail 提示环境问题，而不是让反证用例误绿），会话结束兜底
+    建回 —— 即使某个用例异常退出，下一次会话也不会带着坏库跑。"""
+    try:
+        async with session_scope() as session:
+            table = await session.scalar(text("select to_regclass('chat_room_message')"))
+            index = await session.scalar(
+                text("select to_regclass(:name)"), {"name": INDEX_NAME}
+            )
+    except Exception:  # noqa: BLE001 - 没库时各用例自己 skip，这里不拦
+        yield
+        return
+    if table is not None and index is None:
+        pytest.fail(
+            f"测试库缺少 {INDEX_NAME}（上次反证用例被强杀留下的？）："
+            "先 `alembic upgrade head` 或手工重建索引再跑"
+        )
+    yield
+    # 收尾尽力而为（库已断开时不必再抛），不掩盖主用例结果
+    with contextlib.suppress(Exception):
+        async with session_scope() as session:
+            await session.execute(text(RECREATE_INDEX_SQL))
 
 
 async def _require_db() -> None:
@@ -222,6 +257,12 @@ async def test_unique_index_is_the_real_defense(db_ready: None) -> None:
     room_id, owner = await _make_room([agent])
     dedupe_key = f"race-noidx:{uuid.uuid4().hex}"
     async with session_scope() as session:
+        exists = await session.scalar(
+            text("select to_regclass(:name)"), {"name": INDEX_NAME}
+        )
+        assert exists is not None, (
+            f"测试库缺少 {INDEX_NAME}，反证用例拒绝在坏环境上跑（先 alembic upgrade head）"
+        )
         await session.execute(text(f"drop index if exists {INDEX_NAME}"))
     try:
         ids = await asyncio.gather(
@@ -242,11 +283,5 @@ async def test_unique_index_is_the_real_defense(db_ready: None) -> None:
                 text("delete from chat_room_message where room_id = :rid"),
                 {"rid": room_id},
             )
-            await session.execute(
-                text(
-                    f"create unique index if not exists {INDEX_NAME} "
-                    "on chat_room_message (room_id, (meta ->> 'dedupe_key')) "
-                    "where meta ? 'dedupe_key'"
-                )
-            )
+            await session.execute(text(RECREATE_INDEX_SQL))
         await _cleanup_room(room_id)

@@ -1216,7 +1216,7 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 
 - 版本只有一个真相：`backend/app/agent/listener/__init__.py` 的 `__version__`；能力清单是同一文件的
   `CAPABILITIES`。运行包、`/listener/version`、心跳上报全部从这里取，不重复写。
-  当前发布版本 **1.2.13**。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
+  当前发布版本 **1.2.14**。注意区分两类版本：README / 安装文档里的「要求 listener ≥ 1.2.0」是
   **能力下限**，不是发布版本，不要把下限常量跟着一起 bump。`tests/test_listener_distribution.py::
   test_release_version_has_single_source` 会扫描 `backend/app/**/*.py`，发布版本串只允许出现在
   `listener/__init__.py`，防止哪天又在接口或脚本里写死第二处。扫描按版本号 token 匹配
@@ -1246,8 +1246,9 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
     - `2` 已有实例在跑（单实例锁被占）——再拉也只会抢锁失败，不重拉；
     - `75` 自更新：运行包已切到新版本，退出等启动器拉起新版——**必须重拉**；
     - `77` 永久停：apikey 文件缺失/读不到、apikey 失效或被吊销（`/agent/me` 返回
-      401/403，`daemon.py` 捕获后直接映射 77）、agent 已退役——重试无意义，等用户
-      重新安装 / 换 key；
+      401/403，`daemon.py` 捕获后直接映射 77）、apikey 归属的 agent 与 `--agent-id`
+      不一致（`IdentityMismatchError`，同为配置对不上、重试无意义）、agent 已退役——
+      重试无意义，等用户重新安装 / 换 key；
     - 其余非零（崩溃 / 网络 / 5xx）——临时故障，重拉：POSIX `run.sh` 与 Windows
       `run.cmd` 的守护循环 5 秒后重试，systemd 单元 `Restart=always` + `RestartSec=10`。
     落地位置：`run.cmd` / `run.sh` 循环显式判断 `0|2|77` 停、其余重拉；systemd 单元
@@ -1255,8 +1256,11 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 - **谁来拉起新进程**：Windows 用 `run.cmd` 里的守护循环（计划任务的 `RestartCount` 对普通进程退出
   不生效）；Linux 有 `systemctl` 时用 systemd 单元（`Restart=always` + `RestartPreventExitStatus=0 2 77`）；
   macOS 没有 systemd，由 `run.sh` 自己的守护循环兜底（0/2/77 停，其余含 75 每 5 秒重拉）。
-  循环**每一轮都重读 `current.txt`**，这是自更新能
-  真正生效的关键（`cd` 写在循环外，同一个 cmd 进程会一直跑安装时那一版——实测踩过）。
+  两个循环**每一轮都重读 `current.txt` 并 `cd` 进 `pkg/<version>`**，再执行版本目录里的
+  `run_listener.py`——入口只在版本目录里，在 `$ROOT` 下跑会 `exit 2`（can't open file，
+  而 2 又是「永久停」），自更新也只改 `current.txt`；`cd` 写在循环外或循环不读指针，同一
+  进程就会永远跑安装时那一版（2026-12-10 对抗评审 F-1 实测：POSIX 侧原先正是如此，已按
+  `run.cmd` 同构修复）。`current.txt` 缺失/为空时记日志并 5 秒后重试，**不退出**。
 - 老 listener 兼容：心跳 body 可选，没带 version 的按「未知版本」处理，不会因此被判为可更新而误催。
 - **技能包同步（skill_sync）**：`skill_sync.py` 正常换装是「旧目录改名 `.prev` → 临时目录改名正式名」。
   Windows 上目标目录里任一文件被别的进程打开（杀软扫描 / 编辑器 / 正在跑的子进程）时改名会报
@@ -1276,6 +1280,7 @@ Linux 同理：`systemctl --user disable --now arena-listener.service` 停旧单
 | 首次安装就中断在 `schtasks` | `$ErrorActionPreference="Stop"` 把「查不到任务」的 stderr 当致命错 | 改 `Continue`，关键处显式 `throw` |
 | `Invalid syntax. Mandatory option 'sc' is missing.` | `schtasks /TR "cmd.exe /c \"...\""` 嵌套引号被 PowerShell 吃掉 | 改用 `New-ScheduledTaskAction -Argument "/c `"<run.cmd>`""` + `Register-ScheduledTask` |
 | `can't open file '...\listener\run_listener.py'` | 包解压在 `pkg/<ver>/`，`cd $Root` 后再跑找不到入口 | `run.cmd` 从 `current.txt` 读版本后 `cd pkg/<ver>` |
+| POSIX 真机安装后 listener `exit 2`、日志 `can't open file '<root>/run_listener.py'` | `run.sh` 同样在 `$ROOT` 下跑入口，且循环不读 `current.txt`：自更新永远切不到新版，`updater.locate()` 也因 cwd 不是 `pkg/<ver>` 失效（2026-12-10 对抗评审 F-1，存量根因） | `run.sh` 与 `run.cmd` 同构：每轮读 `current.txt`、`cd pkg/<ver>` 再跑；缺指针/目录记日志 5 秒后重试，不退出 |
 | `No pyvenv.cfg file` | 只判 `Scripts\python.exe` 存在，把上次残留的半成品当好的 | 判 `pyvenv.cfg`，缺失则整目录删掉重建 |
 | 首装/重装时文件被占用 | 旧 listener 还活着，占着 venv 与日志 | `Invoke-Install` 一开始就 `Stop-Listener` |
 | `update` 报「缺少 apikey」 | 旧版 `setx` 只对新进程生效，当前会话及子进程仍是旧环境 | 已改为 key 文件（§13.3）：update 直接读 `api-key`，不再依赖环境变量 |

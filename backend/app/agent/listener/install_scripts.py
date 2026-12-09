@@ -609,6 +609,15 @@ except (AttributeError, KeyError, TypeError, ValueError):
     sys.exit(1)'
 }
 
+json_listener_version() {
+  "$PYTHON" -c 'import json, sys
+try:
+    payload = json.load(sys.stdin)
+    print((payload.get("data") or {}).get("listener_version") or "")
+except (AttributeError, ValueError):
+    print("")'
+}
+
 installed_agent_ids() {
   # 只扫新布局；老布局（共享目录）没有 agent_id，不能猜。
   for cfg in "$HOME"/.arena/listener/agent-*/install.json; do
@@ -738,6 +747,17 @@ assert_package_imports() {
 }
 
 listener_alive() {
+  # 守护循环 5 秒重拉空窗里 python 会短暂消失（审计复审 F-5）：supervisor 还活着就
+  # 算活，否则更新/重装时 wait_online 一过、listener_alive 恰好落在空窗就会把健康
+  # 安装误判为死并回滚。pidfile 的 PID 先核对命令行，陈旧 pid 不误判。
+  if [ -f "$SUPERVISOR_PID_FILE" ]; then
+    supervisor_pid=$(cat "$SUPERVISOR_PID_FILE" 2>/dev/null || true)
+    if [ -n "$supervisor_pid" ] && kill -0 "$supervisor_pid" 2>/dev/null; then
+      case "$(ps -p "$supervisor_pid" -ww -o command= 2>/dev/null || true)" in
+        *"$RUN_SCRIPT"*) return 0 ;;
+      esac
+    fi
+  fi
   command -v pgrep >/dev/null 2>&1 || return 0
   pgrep -f "$(listener_pid_pattern)" >/dev/null 2>&1
 }
@@ -756,6 +776,10 @@ PID_FILE="$SUPERVISOR_PID_FILE"
 # 主动停（正常停止 / 已有实例占锁 / 凭据失效），不再拉起；其余（含 75 自更新、
 # 崩溃）等 5 秒重拉。之前这里是 exec 单进程：没有 systemd 的 macOS 上自更新
 # 或崩溃一次就永久离线。
+# 运行包解压在 pkg/<version>/ 下，run_listener.py 只在版本目录里：每轮都重读
+# current.txt 再 cd 进去（与 run.cmd 同构）。在 $ROOT 下直接跑入口会 exit 2
+# （can't open file）而 2 又是「永久停」；自更新只改 current.txt，循环不读指针
+# 就永远切不到新版（updater.locate 也要求 cwd 是 pkg/<version>）。对抗评审 F-1。
 echo \$\$ > "\$PID_FILE"
 trap 'rm -f "\$PID_FILE"' EXIT
 trap 'exit 0' INT TERM
@@ -765,7 +789,20 @@ while :; do
     echo "找不到 apikey 文件：\$KEY_FILE" >> "$LOG_FILE" 2>&1
     exit 77
   fi
-  cd "$ROOT" || { sleep 5; continue; }
+  # current.txt 由安装器 / 自更新（updater.switch_current）原子改写；读不到就等下一轮
+  version=\$(cat "$ROOT/current.txt" 2>/dev/null || true)
+  if [ -z "\$version" ]; then
+    echo "\$(date '+%Y-%m-%d %H:%M:%S') 读不到 $ROOT/current.txt（或为空），5 秒后重试" >> "$LOG_FILE" 2>&1
+    sleep 5
+    continue
+  fi
+  cd "$PKG_ROOT/\$version" || {
+    echo "\$(date '+%Y-%m-%d %H:%M:%S') 运行包目录不存在：$PKG_ROOT/\$version（current.txt 指向的版本没装完？），5 秒后重试" >> "$LOG_FILE" 2>&1
+    sleep 5
+    continue
+  }
+  # 每次拉起记一行版本、agent 与目录：更新完还在跑旧版，日志能直接定位
+  echo "\$(date '+%Y-%m-%d %H:%M:%S') listener version \$version agent "$AGENT_ID" dir \$(pwd)" >> "$LOG_FILE" 2>&1
   "$VENV/bin/python" run_listener.py --base-url "$BASE_URL" --cli "$CLI" --api-key-file "\$KEY_FILE" --agent-id "$AGENT_ID"$notes_arg --run-timeout "$RUN_TIMEOUT" --workdir "$WORK_ROOT" >> "$LOG_FILE" 2>&1
   rc=\$?
   case "\$rc" in
@@ -778,11 +815,15 @@ EOF
 }
 
 wait_online() {
+  # 必须同时满足版本（对齐 Windows Wait-Online）：上一个实例的在线状态有 90 秒 TTL，
+  # 只看 online 会把旧实例当成新版本连上了，更新/重装后误回滚健康安装（审计复审 F-5）。
+  expect="$1"
   i=0
   while [ "$i" -lt 20 ]; do
     response=$(curl -fsSL -H "Authorization: Bearer $API_KEY" "$BASE_URL/api/v1/listener/status" 2>/dev/null) || response=""
     if printf '%s' "$response" | grep -q '"online": *true' && \
-       [ "$(printf '%s' "$response" | json_agent_id)" = "$AGENT_ID" ]; then
+       [ "$(printf '%s' "$response" | json_agent_id)" = "$AGENT_ID" ] && \
+       [ "$(printf '%s' "$response" | json_listener_version)" = "$expect" ]; then
       return 0
     fi
     sleep 3; i=$((i + 1))
@@ -835,7 +876,7 @@ EOF
     nohup "$RUN_SCRIPT" >/dev/null 2>&1 &
   fi
   section "验证"
-  if wait_online; then
+  if wait_online "$pkg_version"; then
     if ! listener_alive; then
       stop_listener
       say "进程起来后立刻退出了，已回滚。日志：$LOG_FILE" "Red"; tail -20 "$LOG_FILE" 2>/dev/null || true
