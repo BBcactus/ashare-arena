@@ -109,7 +109,11 @@ class LiquidateAccountAtMarket:
         # 行情在拿锁之前取：网络请求不能压在账户行锁里等
         prices, gaps = await self._prices(account_id)
 
-        locked = await self.repo.get_account(account_id, for_update=True)
+        # 锁内重读最新值（item 85 P2-2）：上面的 `get_account` 是在行情获取前做的
+        # 归档预检，身份映射里留有旧对象；`get_account(for_update=True)` 会命中它并
+        # 返回旧值，折算入账后整行回写会抹掉并发的成交/出入金。此处无挂起改动，
+        # 用绕过身份映射的锁内重读。
+        locked = await self.repo.get_account_for_update(account_id)
         if locked is None:
             return None
 

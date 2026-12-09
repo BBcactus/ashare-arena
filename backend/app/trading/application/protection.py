@@ -19,7 +19,7 @@ OCO 两腿共享同一份预留，查询时按组去重，不叠加。
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -99,24 +99,45 @@ def _action_for(raw: dict[str, Any] | None, *, default: ActionSpec) -> ActionSpe
     return action
 
 
-def bind_protection(
-    order: Order,
+@dataclass(frozen=True, slots=True)
+class ProtectSpec:
+    """`validate_protect` 的产物：校验通过的保护参数（纯数据，不落库）。
+
+    `place_order` 必须在**任何持久化之前**先跑校验（item 85 P0-1：拒单路径会
+    commit 拒单事件/审计，已入队/已冻结的业务写不能被一起提交）；入队拿到
+    `order.id` 后再用 `build_protection_triggers` 构造触发单。
+    """
+
+    has_stop: bool
+    has_take: bool
+    stop_level: Decimal | None
+    stop_ratio: Decimal | None
+    take_level: Decimal | None
+    take_ratio: Decimal | None
+    qty: int
+    oco_group: UUID | None
+    stop_action: ActionSpec
+    take_action: ActionSpec
+
+
+def validate_protect(
     protect: dict[str, Any],
     *,
+    side: Side,
+    qty: int,
     current_price: Decimal | None,
-    now: datetime,
-) -> list[OrderTrigger]:
-    """把 `protect` 参数解析成保护触发单（尚未落库）。
+) -> ProtectSpec:
+    """校验 protect 参数（纯函数，不落库；错误码与 `bind_protection` 同源）。
 
     只接受买单；价格/百分比每腿二选一；止损必须低于现价、止盈必须高于现价
-    （§5.2）。两条腿都给时生成 OCO 组，否则是单腿保护。
+    （§5.2）。
     """
     if current_price is None or current_price <= 0:
         # 没现价就没法判「止损低于现价 / 止盈高于现价」，宁可拒单也不绑一个错价
         raise InvalidArgument(
             "当前行情价缺失，无法绑定止损/止盈", code="quote.missing"
         )
-    if order.side is not Side.BUY:
+    if side is not Side.BUY:
         raise InvalidArgument(
             "protect 只能绑定在买入委托上（卖单本身就是退出动作）",
             code="trigger.protect_requires_buy",
@@ -184,33 +205,49 @@ def bind_protection(
 
     qty_raw = protect.get("qty")
     if qty_raw is None:
-        qty = order.qty
+        protect_qty = qty
     else:
         try:
-            qty = int(qty_raw)
+            protect_qty = int(qty_raw)
         except (TypeError, ValueError) as exc:
             raise InvalidArgument("protect.qty 必须是整数", code="trigger.invalid_qty") from exc
-    if qty <= 0 or qty > order.qty:
+    if protect_qty <= 0 or protect_qty > qty:
         raise InvalidArgument(
-            f"保护数量必须在 1..{order.qty} 之间",
+            f"保护数量必须在 1..{qty} 之间",
             code="trigger.invalid_qty",
-            detail={"qty": qty, "order_qty": order.qty},
+            detail={"qty": protect_qty, "order_qty": qty},
         )
 
     oco_group = uuid4() if (has_stop and has_take) else None
-    stop_action = _action_for(
-        protect.get("stop_action"), default={"type": "far_limit"}
+    return ProtectSpec(
+        has_stop=has_stop,
+        has_take=has_take,
+        stop_level=stop_level,
+        stop_ratio=stop_ratio,
+        take_level=take_level,
+        take_ratio=take_ratio,
+        qty=protect_qty,
+        oco_group=oco_group,
+        stop_action=_action_for(
+            protect.get("stop_action"), default={"type": "far_limit"}
+        ),
+        take_action=_action_for(
+            protect.get("take_action"),
+            default={"type": "opposite_best", "buffer_bps": "0"},
+        ),
     )
-    take_action = _action_for(
-        protect.get("take_action"),
-        default={"type": "opposite_best", "buffer_bps": "0"},
-    )
+
+
+def build_protection_triggers(
+    order: Order, spec: ProtectSpec, *, now: datetime
+) -> list[OrderTrigger]:
+    """按已校验的 spec 构造保护触发单（尚未落库；`order.id` 必须已存在）。"""
 
     def _make(
         *,
         kind: TriggerKind,
         role: OcoRole | None,
-        spec: TriggerSpec,
+        trigger_spec: TriggerSpec,
         action: ActionSpec,
     ) -> OrderTrigger:
         return OrderTrigger(
@@ -220,11 +257,11 @@ def bind_protection(
             side=Side.SELL,
             kind=kind,
             status=TriggerStatus.PENDING_FILL,
-            qty=qty,
+            qty=spec.qty,
             reserved_qty=0,
-            trigger_spec=spec,
+            trigger_spec=trigger_spec,
             action_spec=action,
-            oco_group=oco_group,
+            oco_group=spec.oco_group,
             oco_role=role,
             parent_order_id=order.id,
             reason=order.reason,
@@ -233,25 +270,47 @@ def bind_protection(
         )
 
     triggers: list[OrderTrigger] = []
-    if has_stop:
+    if spec.has_stop:
         triggers.append(
             _make(
-                kind=TriggerKind.OCO_STOP if oco_group else TriggerKind.STOP_LOSS,
-                role=OcoRole.STOP if oco_group else None,
-                spec=_spec_for(stop_level, stop_ratio, op="lte"),
-                action=stop_action,
+                kind=TriggerKind.OCO_STOP if spec.oco_group else TriggerKind.STOP_LOSS,
+                role=OcoRole.STOP if spec.oco_group else None,
+                trigger_spec=_spec_for(spec.stop_level, spec.stop_ratio, op="lte"),
+                action=spec.stop_action,
             )
         )
-    if has_take:
+    if spec.has_take:
         triggers.append(
             _make(
-                kind=TriggerKind.OCO_PROFIT if oco_group else TriggerKind.TAKE_PROFIT,
-                role=OcoRole.PROFIT if oco_group else None,
-                spec=_spec_for(take_level, take_ratio, op="gte"),
-                action=take_action,
+                kind=TriggerKind.OCO_PROFIT if spec.oco_group else TriggerKind.TAKE_PROFIT,
+                role=OcoRole.PROFIT if spec.oco_group else None,
+                trigger_spec=_spec_for(spec.take_level, spec.take_ratio, op="gte"),
+                action=spec.take_action,
             )
         )
     return triggers
+
+
+def bind_protection(
+    order: Order,
+    protect: dict[str, Any],
+    *,
+    current_price: Decimal | None,
+    now: datetime,
+) -> list[OrderTrigger]:
+    """把 `protect` 参数解析成保护触发单（尚未落库）。
+
+    校验与构造拆成两步：`place_order` 先调 `validate_protect` 做前置校验，
+    入队后再调本函数（需要 `order.id` 回填 `parent_order_id`）。
+
+    **应用代码已不再调用**（`place_order` 直接走 `validate_protect` +
+    `build_protection_triggers`）；仅保留给测试与既有调用方的兼容包装，
+    新代码请直接用两步式。
+    """
+    spec = validate_protect(
+        protect, side=order.side, qty=order.qty, current_price=current_price
+    )
+    return build_protection_triggers(order, spec, now=now)
 
 
 def resolved_stop_price(spec: TriggerSpec) -> Decimal | None:

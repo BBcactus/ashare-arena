@@ -47,11 +47,12 @@ from app.trading.application.events import order_event, rejected_event
 from app.trading.application.kill_switch import ensure_not_killed
 from app.trading.application.mandate import ensure_day_start_equity
 from app.trading.application.protection import (
-    bind_protection,
+    build_protection_triggers,
     on_child_terminal,
     on_parent_terminal,
     protection_summary,
     trigger_payload,
+    validate_protect,
 )
 from app.trading.application.protection import (
     cancel as cancel_trigger_legs,
@@ -660,10 +661,37 @@ async def place_order(
                 }
             raise InvalidArgument(message, code="risk.price_out_of_cage", detail=detail)
 
+        # ---- protect 静态校验（§5.2）：必须在任何持久化之前 ----
+        # 拒单路径（`except DomainError`）要 commit 拒单事件/审计；若 protect 校验
+        # 发生在 `add_order` / 冻结之后，这次 commit 会把已入队订单和冻结一起提交
+        # （item 85 P0-1）。入队拿到 order.id 后再用同一份 spec 构造触发单。
+        protection_spec = None
+        if cmd.protect is not None:
+            if not settings.protection_enabled:
+                raise InvalidArgument(
+                    "服务端保护（protect）当前已关闭，请用 protect=null 或联系管理员",
+                    code="trigger.disabled",
+                )
+            protection_spec = validate_protect(
+                cmd.protect, side=side, qty=cmd.qty, current_price=quote.price
+            )
+
         # ---- 资金 / 持仓 ----
         amount = money(price * cmd.qty)
         est_fee = calc_fee(Side.BUY, amount).total if side is Side.BUY else Decimal("0.00")
         if side is Side.BUY:
+            # 账户行锁 + 锁内重读（item 85 P0-2）：resolve_account 读到的对象在
+            # 入队/冻结之前可能已被撮合成交或出入金改过；不重读就会拿陈旧现金做
+            # 校验并把整行写回去，抹掉并发提交的变更。advisory 锁与 matcher 同序
+            # （先 advisory 后行锁），try 失败按账户忙碌处理。
+            if not await repo.try_lock_account(account.id):
+                raise Conflict(
+                    "账户正在记账（撮合结算中），请稍后重试", code="account.busy"
+                )
+            fresh = await repo.get_account_for_update(account.id)
+            if fresh is None:
+                raise NotFound("账户不存在", code="account.not_found")
+            account = fresh
             required = money(amount + est_fee)
             if account.available_cash < required:
                 raise Conflict(
@@ -921,14 +949,10 @@ async def place_order(
             await repo.save_position(position)
 
         # ---- OCO 绑定（§5.2）：与父单同一事务，状态 pending_fill 等成交激活 ----
+        # 参数已在入队前校验（见上），这里只构造触发单；parent_order_id 需要 order.id。
         protection: dict | None = None
-        if cmd.protect is not None:
-            if not settings.protection_enabled:
-                raise InvalidArgument(
-                    "服务端保护（protect）当前已关闭，请用 protect=null 或联系管理员",
-                    code="trigger.disabled",
-                )
-            triggers = bind_protection(order, cmd.protect, current_price=quote.price, now=now)
+        if protection_spec is not None:
+            triggers = build_protection_triggers(order, protection_spec, now=now)
             stored = [await repo.add_trigger(trigger) for trigger in triggers]
             protection = protection_summary(stored)
 
@@ -1096,7 +1120,9 @@ async def cancel_order(
     order = await repo.get_order_for_update(order_id)
     if order is None or order.status is not OrderStatus.SUBMITTED and order.status is not OrderStatus.PARTIAL:
         raise Conflict("委托状态已变化，请刷新后重试", code="order.state_changed")
-    account = await repo.get_account(account.id, for_update=True)
+    # 锁内重读最新值（item 85 P0-2）：本函数在锁前已 `get_account` 读过一次，
+    # 身份映射里的旧对象可能早于锁等待期间提交的成交/出入金；整行回写会抹掉它。
+    account = await repo.get_account_for_update(account.id)
     assert account is not None
 
     remaining = order.remaining_qty
@@ -1282,7 +1308,7 @@ async def expire_open_orders(
             fresh = await repo.get_order_for_update(order.id)
             if fresh is None or not fresh.status.is_open:
                 continue
-            account = await repo.get_account(order.account_id, for_update=True)
+            account = await repo.get_account_for_update(order.account_id)
             if account is None:
                 summary.skipped.append(f"{order.code}:account.not_found")
                 continue

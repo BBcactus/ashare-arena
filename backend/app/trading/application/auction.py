@@ -333,7 +333,11 @@ class SettleOpenAuction:
                 summary.skipped += 1
                 await self._repo.rollback()
                 return False
-            account = await self._repo.get_account(fresh.account_id, for_update=True)
+            # 锁内重读账户（评审二轮 P2）：`SettleOpenAuction` 全程一个会话、每单
+            # commit（`expire_on_commit=False`），`get_account(for_update=True)` 会命中
+            # 身份映射里上一单留下的旧对象，第二单按旧 cash 整行回写会抹掉期间提交的
+            # 入金/撤单解冻。此处无挂起改动，用列读绕过身份映射。
+            account = await self._repo.get_account_for_update(fresh.account_id)
             if account is None:
                 summary.gaps.append(f"{fresh.code}:account.not_found:{fresh.id}")
                 await self._repo.rollback()
