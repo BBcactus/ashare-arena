@@ -32,6 +32,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:07 | `emotion` 盘面情绪日表 | `emotion_daily` |
 | 15:10 | `minute` 5 分钟线（池子并集） | `kline_minute` |
 | 15:10 | `kline-daily` 个股日线回补（收盘后当日截面走 `clist` 批量快照，历史缺口逐只只补缺，见下节） | `kline_daily` |
+| 15:18 | `valuation-daily` 日频估值/量比/市值（全市场 `ulist` 56 批，universe=当日 `kline_daily`；覆盖率 <95% 记 `insufficient_rows` 缺口、<80% 记 `all_sources_failed`） | `fact_valuation` |
 | 15:20 / 15:21 | `flows` 个股资金流（**全市场**：当日 `kline_daily` 全体代码）/ `themes` 题材标签 | `stock_flow` / `stock_theme` / `theme_daily` |
 | 15:25 | `sector` 板块榜 | `sector_daily` |
 | 15:30 | `index` 指数日线（6 条，增量 upsert） | `index_kline` |

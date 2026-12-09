@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from datetime import time as dt_time
@@ -49,6 +49,8 @@ from app.marketdata.domain.models import (
     StockExtras,
     StockFlowRow,
     StockThemeRow,
+    ValuationBatch,
+    ValuationRow,
     ZbStock,
     ZtStock,
 )
@@ -120,6 +122,17 @@ INDEX_QUOTE_FIELDS = "f2,f3,f4,f6,f12,f13,f14,f15,f16,f17,f18,f124"
 INDEX_QUOTE_TTL = 10.0
 # 个股详情附加字段：换手率/市盈率/量比/总市值/流通市值/市净率/主力净流入/行业
 PROFILE_FIELDS = "f8,f9,f10,f12,f20,f21,f23,f62,f100"
+# 日频估值/量比/市值（S2，fact_valuation）：f9 市盈率(TTM) / f23 市净率 / f10 量比 /
+# f20 总市值(元) / f21 流通市值(元)；f2 现价 / f12 代码 / f13 市场 / f124 快照时点。
+# 2026-12-09 实测：单批 500 只仍 200（500 只里 6 只退市无返回），800 只 URL 过长 414；
+# 全市场 60 批 × 2.6s，连跑两轮无 429。
+VALUATION_FIELDS = "f2,f9,f10,f12,f13,f20,f21,f23,f124"
+#: 设计 §4.1 的批量口径：100 只/批；实测 300 只也稳定，但 100 留足余量。
+VALUATION_BATCH_SIZE = 100
+#: 单批失败后的重试间隔（设计 §4.1：5s / 30s / 2min）。
+VALUATION_RETRY_DELAYS: tuple[float, ...] = (5.0, 30.0, 120.0)
+#: 连续这么多批重试后仍失败就停手：上游整段不可用时，不能把 60 批 × 155s 全等完。
+VALUATION_MAX_CONSECUTIVE_FAILURES = 3
 QUOTE_FIELDS1 = "f1,f2,f3,f4,f5,f6"
 KLINE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
 # 日线回补只要主列 + 涨跌幅：f58 是**振幅**，f59 才是涨跌幅（11-23 实测），别取错。
@@ -575,6 +588,116 @@ class EastmoneyAdapter:
         if not out and failures:
             raise DataUnavailable("个股资金流整批缺失")
         return out
+
+    async def get_valuations(
+        self,
+        codes: Sequence[str],
+        *,
+        batch_size: int = VALUATION_BATCH_SIZE,
+        retry_delays: tuple[float, ...] = VALUATION_RETRY_DELAYS,
+    ) -> ValuationBatch:
+        """批量日频估值/量比/市值（`ulist.np/get`，S2）。
+
+        口径（2026-12-09 实测，见 docs/data-source-inventory.md）：
+
+        - `f9` 市盈率(TTM)、`f23` 市净率：可为负（亏损），停牌/退市返回 `"-"`；
+        - `f10` 量比（multiple，2.0 = 2 倍），非百分数；
+        - `f20` 总市值、`f21` 流通市值：单位元（建设银行 3.1 万亿 = 3107812531733）；
+        - `f12` 代码、`f124` 快照时间戳；`f2` 现价只用于核对。
+
+        失败语义：单批失败按 `retry_delays`（默认 5s/30s/2min）重试；重试后仍失败
+        的批次进入 `failed_batches/failed_codes`，由用例写 `market_data_gap`。
+        **一批都没拿到**才抛 `DataUnavailable`。连续多批重试后仍失败时提前收手，
+        避免上游整体不可用时把所有批次的退避时间叠加。
+        """
+        wanted = list(dict.fromkeys(normalize_code(c) for c in codes if str(c).strip()))
+        if not wanted:
+            return ValuationBatch(rows=(), requested=0)
+        chunks = [wanted[start : start + batch_size] for start in range(0, len(wanted), batch_size)]
+        rows: dict[str, ValuationRow] = {}
+        empty_codes: list[str] = []
+        pending = list(chunks)
+        consecutive_failures = 0
+
+        for attempt in range(len(retry_delays) + 1):
+            if attempt:
+                delay = retry_delays[attempt - 1]
+                if delay:
+                    await asyncio.sleep(delay)
+            retry_chunks: list[list[str]] = []
+            successes = 0
+            for chunk in pending:
+                try:
+                    payload = await self._get_json(
+                        f"{self._base}/api/qt/ulist.np/get",
+                        {
+                            "ut": PUSH2_UT,
+                            "fltt": "2",
+                            "invt": "2",
+                            "fields": VALUATION_FIELDS,
+                            "secids": ",".join(secid_for_code(c) for c in chunk),
+                        },
+                        endpoint="ulist.np/get",
+                    )
+                except DataUnavailable:
+                    retry_chunks.append(chunk)
+                    consecutive_failures += 1
+                    if consecutive_failures >= VALUATION_MAX_CONSECUTIVE_FAILURES and not successes:
+                        # 上游整段不可用：剩下的批次不再逐轮等退避，直接交给调用方记 gap。
+                        retry_chunks.extend(pending[pending.index(chunk) + 1 :])
+                        pending = retry_chunks
+                        return self._valuation_batch(
+                            rows, requested=len(wanted), empty_codes=empty_codes,
+                            failed_chunks=pending,
+                        )
+                    continue
+                successes += 1
+                consecutive_failures = 0
+                diff = (((payload or {}).get("data") or {}).get("diff")) or []
+                if isinstance(diff, dict):
+                    diff = list(diff.values())
+                returned: set[str] = set()
+                ingested = now_utc()
+                for item in diff:
+                    row = parse_valuation_row(item, ingested_at=ingested)
+                    if row is None:
+                        continue
+                    returned.add(row.code)
+                    if row.has_any_value():
+                        rows[row.code] = row
+                    else:
+                        empty_codes.append(row.code)
+                # 成功批次里没返回的代码是退市/停牌（实测 500 只里 6 只），不再重试。
+                missing = [c for c in chunk if c not in returned]
+                if missing:
+                    empty_codes.extend(missing)
+            pending = retry_chunks
+            if not pending:
+                break
+
+        if not rows and pending:
+            raise DataUnavailable("估值批量取数整批缺失")
+        return self._valuation_batch(
+            rows, requested=len(wanted), empty_codes=empty_codes, failed_chunks=pending
+        )
+
+    def _valuation_batch(
+        self,
+        rows: dict[str, ValuationRow],
+        *,
+        requested: int,
+        empty_codes: list[str],
+        failed_chunks: list[list[str]],
+    ) -> ValuationBatch:
+        failed_codes = tuple(code for chunk in failed_chunks for code in chunk)
+        return ValuationBatch(
+            rows=tuple(rows.values()),
+            requested=requested,
+            failed_batches=len(failed_chunks),
+            failed_codes=failed_codes,
+            # 去重：同一代码可能先空壳、后面批次又返回（不该发生，防御上游乱序）
+            empty_codes=tuple(dict.fromkeys(code for code in empty_codes if code not in rows)),
+        )
 
     async def get_market_flow_ticks(self, codes: list[str]) -> MarketFlowTickBatch:
         """盘中一拍：全市场逐只 `f62`（当日累计主力净额）+ `f6`（累计成交额）+ `f3`（涨跌幅）
@@ -2304,6 +2427,42 @@ class EastmoneyCalendarAdapter:
         ]
         boundary = next(moment for moment in boundaries if moment > current)
         return max((boundary - current).total_seconds(), self.MIN_TTL_SECONDS)
+
+
+def parse_valuation_row(
+    data: dict[str, Any], *, ingested_at: datetime
+) -> ValuationRow | None:
+    """解析 `ulist.np/get` 的一行估值字段（S2，字段见 `VALUATION_FIELDS`）。
+
+    口径（2026-12-09 实测）：
+    - 停牌/退市/无数据的字段是字符串 `"-"`，一律 `None`，**不填 0**；
+    - PE/PB 亏损可为负，原样保留（`-57.61` 是有效事实）；
+    - 量比、市值 <= 0 视为缺失（上游偶发壳行），不写 0；
+    - 缺代码的行返回 `None`（调用方跳过），不插无主键的行。
+    """
+    raw_code = str(data.get("f12") or "").strip()
+    if not raw_code.isdigit():
+        return None
+    pe_ttm = _dec(data.get("f9"))
+    pb = _dec(data.get("f23"))
+    volume_ratio = _dec(data.get("f10"))
+    total_cap = _dec(data.get("f20"))
+    float_cap = _dec(data.get("f21"))
+    if volume_ratio is not None and volume_ratio <= 0:
+        volume_ratio = None
+    if total_cap is not None and total_cap <= 0:
+        total_cap = None
+    if float_cap is not None and float_cap <= 0:
+        float_cap = None
+    return ValuationRow(
+        code=normalize_code(raw_code),
+        pe_ttm=pe_ttm,
+        pb=pb,
+        volume_ratio=volume_ratio,
+        total_cap=total_cap,
+        float_cap=float_cap,
+        as_of=_epoch_to_cn(data.get("f124")) or ingested_at,
+    )
 
 
 def parse_stock_extras(data: dict[str, Any]) -> StockExtras:

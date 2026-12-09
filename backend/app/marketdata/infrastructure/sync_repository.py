@@ -62,6 +62,7 @@ from app.marketdata.infrastructure.models import (
     AuctionDaily,
     DtPool,
     EmotionDaily,
+    FactValuation,
     IndexKline,
     IndexMeta,
     KlineDaily,
@@ -1753,6 +1754,65 @@ class SqlSyncRepository:
                     col: getattr(stmt.excluded, col)
                     for col in chunk[0]
                     if col not in ("code", "trade_date")
+                },
+            )
+            await self._session.execute(stmt)
+        return len(values)
+
+    async def upsert_valuations(
+        self, trade_date, rows, *, ingested_at: datetime, source: str | None = None
+    ) -> int:
+        """日频估值/量比/市值：同日重跑**只补 NULL**，已有值一律不覆盖。
+
+        口径来自设计 §4.1 的文字说明（不是它示例 SQL 的 COALESCE 顺序）：
+        「同日重跑只补 NULL，不用空值覆盖已有值」。因此写
+        `ON CONFLICT DO UPDATE SET x = COALESCE(x, excluded.x)`——已有非空值优先，
+        只有库里还是 NULL 时才用本次快照补上。这样 15:18 采到一次成功快照后，重跑
+        不会把同一交易日的值漂移到另一个时点。`ingested_at` 记最后一次成功写入；
+        `source` / `as_of` 跟随最近一次快照，`ps_ttm`（P1 财务回填列）不在这里碰。
+        """
+        if not rows:
+            return 0
+        src = resolve_source(source) or "eastmoney"
+        table = FactValuation
+        unique_rows = _dedupe_by(
+            rows,
+            lambda row: (normalize_code(row.code), trade_date),
+            label="fact_valuation",
+        )
+        values = [
+            {
+                "code": normalize_code(row.code),
+                "trade_date": trade_date,
+                "pe_ttm": row.pe_ttm,
+                "pb": row.pb,
+                "volume_ratio": row.volume_ratio,
+                "total_cap": row.total_cap,
+                "float_cap": row.float_cap,
+                "source": src,
+                "as_of": row.as_of or ingested_at,
+                "ingested_at": ingested_at,
+            }
+            for row in unique_rows
+        ]
+        for chunk in _chunks(values):
+            stmt = insert(table).values(chunk)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[table.code, table.trade_date],
+                set_={
+                    col: func.coalesce(getattr(table, col), getattr(stmt.excluded, col))
+                    for col in (
+                        "pe_ttm",
+                        "pb",
+                        "volume_ratio",
+                        "total_cap",
+                        "float_cap",
+                    )
+                }
+                | {
+                    "source": stmt.excluded.source,
+                    "as_of": stmt.excluded.as_of,
+                    "ingested_at": stmt.excluded.ingested_at,
                 },
             )
             await self._session.execute(stmt)

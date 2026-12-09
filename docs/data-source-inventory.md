@@ -132,6 +132,8 @@ code_anchor: [backend/app/marketdata]
 
 21. **`ulist.np` 的市场号 `f13` 会返回整数 `0`**：深市/北交/中证系列指数（`0.399001`、`0.899050`、`2.930050`）的 `f13` 是整数 `0`，沪市是 `1`、中证A50 是 `2`。解析时用 `data.get("f13") or ""` 判空会把 `0` 当缺失（整数 `0` 是 falsy），整行被跳过——2026-11-30 现场表现是「同一批请求只有沪市指数拿到盘中价，深市 6 个停在上一交易日」。判空要用 `is None`，并校验市场号是数字（停牌行会给 `"-"`）。`parse_index_quote` 已按此修，`tests/test_index_live.py` 锁住。
 
+22. **`ulist.np` 估值字段（S2 第 0 步 2026-12-09 实测，60 批全市场）**：字段 `f9`=PE(TTM) / `f23`=PB / `f10`=量比（multiple，2.0=2 倍）/ `f20`=总市值（元）/ `f21`=流通市值（元），`f12` 代码、`f13` 市场、`f124` 快照时点。单批 100/120/150/200/300/500 只都返回 200（500 只里 6 只退市无返回，`data.total=494`），800 只 `414 Request-URI Too Large`——**取 100 只/批**（56–60 批/日）。全市场 60 批、2.60s（中位 41ms，max 157ms），紧接着再跑一轮 60 批 2.62s，无 429/频控。空值形态是字符串 `"-"`（不是 null）：全市场 5935 只里 PE 缺 350、PB 缺 350、量比缺 354、总市值缺 349、流通市值缺 347；PE 可为负（1495 只，亏损），PB 也可为负（57 只），市值/量比不会为负。`stock/get` 即使请求 `f9/f23/f10/f20/f21` 也不返回这些字段（只回 `f2/f12/f14` 等），**估值只能走 ulist**。最新 `kline_daily` universe 5579 只实测 100% 覆盖（5 字段全非空），故 `fact_valuation` 单日覆盖率门槛取 95%。
+
 ### 采集入库（Sync）
 
 - CLI：`cd backend && .venv/Scripts/python -m scripts.sync_marketdata --what pools,lhb,sector,sector-flow,members,index [--date YYYY-MM-DD] [--board BK0475] [--index sh,sz,cyb,kc50,bj50,hs300]`

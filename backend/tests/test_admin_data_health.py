@@ -546,7 +546,7 @@ def test_calendar_is_the_source_of_expected_trade_date():
         "ingested_at",
         "us_date",
     }
-    assert len(TRADE_DATE_TABLES) == 19
+    assert len(TRADE_DATE_TABLES) == 20
 
 
 # ---------------------------------------------------------------------------

@@ -638,6 +638,20 @@ class TemplateAdapter:
         """整体替换某日池内资金流。返回写入行数；先删后插，同日重跑不留残行。"""
         raise _todo("replace_pool_flow")
 
+    async def upsert_valuations(
+        self, trade_date: date, rows: Sequence, *, ingested_at: datetime
+    ) -> int:
+        """写某日估值/量比/市值。返回写入行数；按 (code, trade_date) 幂等、只补 NULL。"""
+        raise _todo("upsert_valuations")
+
+    async def kline_codes_on(self, trade_date: date) -> list[str]:
+        """某交易日有日线的全部代码（估值 universe 的默认口径）。"""
+        raise _todo("kline_codes_on")
+
+    async def active_security_codes(self) -> list[str]:
+        """全部在市 A 股代码（日线缺失时的 universe 兜底）。"""
+        raise _todo("active_security_codes")
+
     async def overseas_ingested_at(self) -> dict[str, datetime]:
         """每个外盘标的最近一次入库时刻。"""
         raise _todo("overseas_ingested_at")

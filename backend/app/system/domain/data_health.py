@@ -314,7 +314,7 @@ def _trade_date_spec(name: str) -> TableSpec:
     )
 
 
-#: 有 `trade_date` 的 19 张表（`margin_trade_daily` 上游 T+1 发布，容一天滞后）。
+#: 有 `trade_date` 的 20 张表（`margin_trade_daily` 上游 T+1 发布，容一天滞后）。
 TRADE_DATE_TABLES: tuple[TableSpec, ...] = tuple(
     _trade_date_spec(name)
     for name in (
@@ -337,7 +337,12 @@ TRADE_DATE_TABLES: tuple[TableSpec, ...] = tuple(
         "stock_flow",
         "candidates",
     )
-) + (TableSpec(table="margin_trade_daily", date_column="trade_date", allowed_lag_days=1),)
+) + (
+    TableSpec(table="margin_trade_daily", date_column="trade_date", allowed_lag_days=1),
+    # 估值 15:18 才采：15:20 之前缺当日数据是正常的（同龙虎榜发布时点口径），
+    # 过了 15:20 或次日仍缺才落 stale；覆盖率 <95% 由采集器写 market_data_gap。
+    TableSpec(table="fact_valuation", date_column="trade_date", publish_after=time(15, 20)),
+)
 
 #: 只有入库时间、没有业务日期的 5 张表。
 #:
@@ -552,6 +557,11 @@ UNREPAIRABLE_REASON: Mapping[str, str] = {
     "market_intraday": (
         "盘中情绪脉冲只在当时提供，上游不提供历史；"
         "日更已接入（连续竞价每 3 分钟，intraday-snapshot），历史数据需回补，见 docs/data-bootstrap.md。"
+    ),
+    "fact_valuation": (
+        "估值（PE/PB/量比/市值）来自东财 ulist 的当日快照，上游不提供历史值；"
+        "当日漏采可手动跑 `python -m scripts.backfill_valuation --date <今天>` 重采，"
+        "更早只能从 raw 快照回放（若当天采集已落盘），见 docs/data-bootstrap.md。"
     ),
     "news": (
         "资讯上游只提供最新一页，历史缺口无法自动回补；"

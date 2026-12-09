@@ -349,7 +349,7 @@ async def test_kline_up_to_date_skips_collection(patched: list[Any]) -> None:
 
 @pytest.mark.parametrize(
     "table",
-    ["auction_daily", "margin_trade_daily", "market_intraday", "news"],
+    ["auction_daily", "margin_trade_daily", "market_intraday", "news", "fact_valuation"],
 )
 def test_historical_snapshots_point_to_bootstrap_doc(table: str) -> None:
     """时点快照补不了，原因必须指回 data-bootstrap，而不是留个空洞。"""

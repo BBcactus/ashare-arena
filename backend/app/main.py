@@ -96,6 +96,7 @@ from app.marketdata.application.purge_sector_flow_ticks import PurgeSectorFlowTi
 from app.marketdata.application.sector_history import RebuildLocalSectorHistory
 from app.marketdata.application.source_health import ProbeSourceHealth
 from app.marketdata.application.sync_daily_tables import SyncMarketIntraday
+from app.marketdata.application.sync_valuation import SyncValuation
 from app.marketdata.domain.news_severity import parse_news_severity_rules
 from app.marketdata.domain.snapshot import (
     SCOPE_ACTIVE,
@@ -860,6 +861,24 @@ async def lifespan(app: FastAPI):
         return result
 
     scheduler.add_daily_job("kline-daily", time(15, 10), _collect_daily_kline)
+
+    # 日频估值/量比/市值：15:18（收盘后、15:20 个股资金流前）。
+    # universe 取当日 kline_daily（15:10 已落库），所以必须排在 kline-daily 之后；
+    # 与 15:15 全量 sweep / 15:20 flows 各错开。上游 ulist 只有当日值，历史不可回补。
+    async def _sync_valuation() -> dict:
+        port = getattr(marketdata, "eastmoney", None)
+        if port is not None and not hasattr(port, "get_valuations"):
+            port = None
+        async with session_scope() as session:
+            return (
+                await SyncValuation(
+                    port,
+                    SqlSyncRepository(session),
+                    gap_recorder=marketdata.gap_recorder,
+                ).execute()
+            ).to_dict()
+
+    scheduler.add_daily_job("valuation-daily", time(15, 18), _sync_valuation)
 
     # 爆仓巡检：收盘后按榜单同一口径标出局并发 contest.eliminated（不强平、不禁单）
     async def _scan_contest_busts() -> dict:

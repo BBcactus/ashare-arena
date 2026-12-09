@@ -476,7 +476,7 @@ CREATE INDEX ix_fact_valuation_date
 | 批量 | 每批 100 只（`secids=1.600000,0.000001,...`），全市场约 56 批；复用现有 `eastmoney.py` 的 ulist 批量与源限速，不新开一套 httpx |
 | 频率 | 交易日 15:18（收盘后、15:20 `stock_flow` 前；避免与 15:15 全量 sweep 挤在同一分钟） |
 | universe | 当日 `kline_daily` 的代码集；首次/库空时取 `securities.status='active'` |
-| 幂等 | `INSERT ... ON CONFLICT (code, trade_date) DO UPDATE SET x = COALESCE(excluded.x, fact_valuation.x)`；同日重跑只补 NULL，不用空值覆盖已有值 |
+| 幂等 | `INSERT ... ON CONFLICT (code, trade_date) DO UPDATE SET x = COALESCE(fact_valuation.x, excluded.x)`；同日重跑只补 NULL，已有非空值不覆盖（**顺序必须是旧值在前**，写成 `COALESCE(excluded.x, x)` 会用新值覆盖，与「只补 NULL」矛盾） |
 | 失败 | 单批失败重试 3 次（5s/30s/2min）；仍失败写 `market_data_gap`（`data_point='valuation'`，`error_type='batch_failed'`），`ingested_at` 不更新，`gap` 报告「缺 N 只」 |
 | 回填 | **只能从上线日向前攒**（ulist 只有当日值）。历史 PE/PB 在 S6 后用 `close × 总股本 ÷ TTM 净利` 重算（`source='derived_finance'`），算不出的留 NULL + gap，不伪造 |
 | 数据健康 | 新 `TableSpec`：工作日 15:20 后最新 `trade_date` 应为当日；覆盖率 < 95% → `warn`，< 80% → `fail` |
@@ -1421,9 +1421,9 @@ npm run build
 
 ### 9.4 未验证清单（落地前必须回答）
 
-- [ ] 东财 `ulist` 的 `f9/f23/f10/f20/f21` 在 56 批/日下是否稳定、有无频控（S2 spike）。
+- [x] 东财 `ulist` 的 `f9/f23/f10/f20/f21` 在 56 批/日下是否稳定、有无频控（S2 spike）。**2026-12-09 实测**：100 只/批、60 批 2.60s，连跑两轮无 429；单批上限实测 500 只可用、800 只 414；空值形态 `"-"`，PE/PB 可为负。见 `docs/data-source-inventory.md` 第 22 条。
 - [ ] `RPT_LICO_FN_CPD` / `RPT_SHAREBONUS_DET` 的真实字段名与分页上限（S6/S7 spike）。
-- [ ] `fact_valuation` 上线首日覆盖率；`kline_daily` universe 与 `ulist` 返回的交集（S2）。
+- [x] `fact_valuation` 上线首日覆盖率；`kline_daily` universe 与 `ulist` 返回的交集（S2）。**2026-12-09 实测**：最新 `kline_daily` 5579 只，ulist 覆盖 5579/5579（100%），五字段全非空；`securities` 全量 5935 只的差集主要是退市/停牌壳行。
 - [ ] 250 根窗口全市场查询的真实 P95（S8 bench）。
 - [ ] `sector_member_snapshot` 的起始日期与 `sector_daily`/`sector_flow_daily` 的共同交易日覆盖（S9）。
 - [ ] 存量 agent 的 `wake_policy` 回填后，`human.screen_request` 是否会被静默/预算拦住（S4 联调）。

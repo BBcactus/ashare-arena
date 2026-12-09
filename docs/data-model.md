@@ -565,6 +565,24 @@ ingested_at     timestamptz
 ```
 > 东财 ulist `f62/f66/f72/f84` 口径；数据源给百分数，入库前 ÷100 存小数。
 
+### fact_valuation（日频估值/量比/市值，S2）
+```
+code            text PK
+trade_date      date PK
+pe_ttm          Decimal(12,4)  -- 市盈率(TTM) 倍数，亏损可为负，缺值 NULL
+pb              Decimal(12,4)  -- 市净率，亏损可为负
+ps_ttm          Decimal(12,4)  -- P1 起由 fact_finance 回填/现算，S2 不写
+volume_ratio    Decimal(12,4)  -- 量比 multiple（2.0 = 2 倍），不是百分数
+total_cap       Decimal(18,2)  -- 总市值，单位元
+float_cap       Decimal(18,2)  -- 流通市值，单位元
+source          text NOT NULL DEFAULT 'eastmoney'
+as_of           timestamptz     -- 上游快照时点（ulist f124），不是入库时间
+ingested_at     timestamptz
+```
+> 东财 `ulist.np/get` 的 `f9/f23/f10/f20/f21` 当日快照（`SyncValuation`，交易日 15:18）。
+> 主键 `(code, trade_date)`；同日重跑只补 NULL，已有值不覆盖。停牌/退市字段是字符串 `-`，一律 NULL，不填 0。
+> 索引 `ix_fact_valuation_date (trade_date) INCLUDE (pe_ttm,pb,volume_ratio,total_cap,float_cap)`。
+
 ### sector_meta（板块元数据 + 拼音检索）
 ```
 board_code      text PK      -- 板块代码

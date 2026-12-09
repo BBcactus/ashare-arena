@@ -24,6 +24,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    Numeric,
     SmallInteger,
     UniqueConstraint,
     func,
@@ -749,6 +750,41 @@ class StockFlow(Base):
     big_pct: Mapped[Decimal | None] = mapped_column(RATIO)
     small_net: Mapped[Decimal | None] = mapped_column(AMOUNT)
     small_pct: Mapped[Decimal | None] = mapped_column(RATIO)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class FactValuation(Base):
+    """日频估值/量比/市值（东财 `ulist` 当日快照，S2）。
+
+    为什么单独一张表：估值来自东财 `ulist` 的另一次采集，只有「当前时点」值；
+    OHLC 在 `kline_daily`、资金流在 `stock_flow`，三者的采集时点/失败模式/回补能力
+    都不同。混表会让「OHLC 有、估值没采到」变成整行缺。
+
+    - `pe_ttm` / `pb` 是倍数（亏损可为负），`volume_ratio` 是量比 multiple；
+    - `total_cap` / `float_cap` 单位元；
+    - 主键 `(code, trade_date)`：同日重跑只补 NULL，不覆盖已有值（见仓储 upsert）。
+    """
+
+    __tablename__ = "fact_valuation"
+    __table_args__ = (
+        Index(
+            "ix_fact_valuation_date",
+            "trade_date",
+            postgresql_include=["pe_ttm", "pb", "volume_ratio", "total_cap", "float_cap"],
+        ),
+    )
+
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    pe_ttm: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
+    pb: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
+    #: P1 起由 fact_finance 回填/现算；S2 采集器不写这一列。
+    ps_ttm: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
+    volume_ratio: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
+    total_cap: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))
+    float_cap: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))
+    source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default="eastmoney")
+    as_of: Mapped[datetime] = mapped_column(TZ, nullable=False)
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 

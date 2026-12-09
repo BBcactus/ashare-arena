@@ -825,6 +825,63 @@ class StockFlowRow:
 
 
 @dataclass(frozen=True, slots=True)
+class ValuationRow:
+    """一只个股在某个交易日的估值/量比/市值快照（东财 ulist，S2）。
+
+    - `pe_ttm` / `pb` 是倍数，**亏损时可以为负**，缺值留 `None`（不填 0）；
+    - `volume_ratio` 是量比，multiple（2.0 = 2 倍），不是百分数；
+    - `total_cap` / `float_cap` 单位元（上游 `f20`/`f21` 已是元，不是亿元）；
+    - `as_of` 是上游快照时点（`f124`），拿不到才回落采集时刻。
+    """
+
+    code: str
+    pe_ttm: Decimal | None = None
+    pb: Decimal | None = None
+    volume_ratio: Decimal | None = None
+    float_cap: Decimal | None = None
+    total_cap: Decimal | None = None
+    as_of: datetime | None = None
+
+    def has_any_value(self) -> bool:
+        """是否至少有一个估值字段——全空的「壳行」不写库、不计覆盖率。"""
+        return any(
+            value is not None
+            for value in (
+                self.pe_ttm,
+                self.pb,
+                self.volume_ratio,
+                self.float_cap,
+                self.total_cap,
+            )
+        )
+
+    def to_payload(self) -> dict:
+        return {
+            "code": self.code,
+            "pe_ttm": None if self.pe_ttm is None else str(self.pe_ttm),
+            "pb": None if self.pb is None else str(self.pb),
+            "volume_ratio": None if self.volume_ratio is None else str(self.volume_ratio),
+            "float_cap": None if self.float_cap is None else str(self.float_cap),
+            "total_cap": None if self.total_cap is None else str(self.total_cap),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ValuationBatch:
+    """一次全市场 ulist 批量采集的结果。
+
+    `failed_batches` / `failed_codes` 是**重试后仍失败**的批次与代码；上游正常
+    不返回（退市/停牌）的行不在这里，它们在 `empty_codes`（壳行，未写库）。
+    """
+
+    rows: tuple[ValuationRow, ...] = ()
+    requested: int = 0
+    failed_batches: int = 0
+    failed_codes: tuple[str, ...] = ()
+    empty_codes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class FlowTick:
     """一只个股在某一拍的资金流四件事（盘中 `ulist` f62 / f6 / f3 / f2）。
 

@@ -51,6 +51,45 @@ code_anchor: []
   列表把脱帽票清 false 时 ST-only 接口不返回新名称，名称保留旧值到 15:06 同日纠正（同一 `start_date`
   原地更新）；④ 迁移必须先于新代码上线（旧库缺表会让 15:06 主数据同步整体回滚）；⑤ 15:06 每天全量
   59 页、股本月更转日更，上游成本从「每周 60 页」变成「每天 60 页」，未做实测频控。
+### ✅ 已落地：选股 S2 `fact_valuation` 日频估值/量比/市值落库（2026-12-09）
+
+- **数据源 spike（第 0 步，真实退出码）**：东财 `ulist.np/get` 的 `f9`=PE(TTM) / `f23`=PB / `f10`=量比（multiple）/ `f20`=总市值（元）/ `f21`=流通市值（元），`f12` 代码、`f13` 市场、`f124` 快照时点。单批 100/120/150/200/300/500 只均 200（500 只里 6 只退市无返回），800 只 **414**，因此取 100 只/批（全市场 56–60 批）。全市场 60 批耗时 **2.60s**（中位 41ms、max 157ms）；紧接着再跑 60 批 **2.62s**，无 429/频控。空值是字符串 `"-"`（全市场 5935 只里各字段缺 347–354 只），PE/PB 可为负（1495 / 57 只）；`stock/get` 请求同一组字段不返回估值，**只能走 ulist**。以上写进 `docs/data-source-inventory.md` 第 22 条。
+- **表**：新增 `fact_valuation`（`code, trade_date` 主键 + `pe_ttm/pb/ps_ttm/volume_ratio/total_cap/float_cap/source/as_of/ingested_at`，`ix_fact_valuation_date` INCLUDE 五列），迁移 `20261278_fact_valuation`（≤32 字符），同步 `docs/data-model.md`。
+- **采集器**：`marketdata/application/sync_valuation.py` 的 `SyncValuation` + `EastmoneyAdapter.get_valuations`（100 只/批、单批 5s/30s/2min 重试、连续失败提前收手）；universe 取当日 `kline_daily`，空时退 `securities.status='active'`；同日重跑 `COALESCE(旧值, 新值)` 只补 NULL，已有值不覆盖；拒绝把今天快照写到历史交易日。
+- **缺口与健康**：单批重试后仍失败写 `market_data_gap`（`data_point='valuation'`，`error_type='batch_failed'`）；覆盖率 80–95% 记 `insufficient_rows`（warn），<80% 记 `all_sources_failed`（fail），干净一轮自动 resolve。`TABLE_SPECS` 加 `fact_valuation`（15:20 发布门槛），`UNREPAIRABLE_REASON` 说明上游只有当日值。调度：`valuation-daily` 15:18（`main.py`，排在 15:10 日线之后、15:20 资金流之前）。
+- **脚本与测试**：`scripts/backfill_valuation.py`（今天现场重采，历史从 raw 快照回放；默认 dry-run）；`tests/test_sync_valuation.py`（解析/覆盖度/缺口/历史拒写）与 `tests/test_sync_valuation_db.py`（真库幂等 + COALESCE 只补 NULL）。
+- **覆盖率实测**：最新 `kline_daily` universe 2026-12-08 共 **5579 只**，真实 ulist 全市场扫描覆盖 **5579/5579 = 100%**（PE/PB/量比/总市值/流通市值五列全非空，0 失败批次）；同链路写入一次性测试库后两轮均 **5579 行不重复**（`universe_source=kline_daily`, `requested=5579`, `written=5579`, `coverage=1.0`）。
+- **门禁**：见下方「门禁原文」小节（ruff / mypy / pytest / alembic current/heads/check / check_docs 原始输出）。
+- **剩余风险**：① 上游只有东财 `ulist` 一条源且仅当日值，历史 PE/PB 只能从上线日起逐日攒（S6 财务回填前）；② 覆盖率 95/80 的门槛目前由采集器写 `market_data_gap` 表达（看板 gap 的 warn/fail 语义），没有扩展 `GetDataHealth` 的 completeness 计算；③ 全市场 56 批在 15:18 一次跑完约 3s，若上游抖动触发 5s/30s/2min 重试会顺延，排在 15:20 资金流前仍需观察首周任务耗时。
+
+#### 门禁原文（S2，本机 2026-12-09）
+```
+# 一次性独立 PG（Windows 便携 PG16，127.0.0.1:55432，库 ashare_arena_s2_test），
+# 未连生产/共享库；跑完已停库。
+$ DATABASE_URL=...55432/ashare_arena_s2_test python -m alembic upgrade head   # EXIT 0
+$ python -m alembic current
+20261278_fact_valuation (head)
+$ python -m alembic heads
+20261278_fact_valuation (head)
+$ python -m alembic check
+No new upgrade operations detected.
+
+$ python -m ruff check app tests
+All checks passed!
+$ python -m ruff check scripts
+All checks passed!
+$ python -m mypy app
+Found 544 errors in 120 files (checked 545 source files)   # origin/develop 基线：544 errors / 120 files / 544 source；新增文件 0 error
+$ ARENA_TEST_DATABASE_URL=...55432/ashare_arena_s2_test ARENA_TEST_ALLOW_EMPTY_DB=1 \
+  python -m pytest -q -m "not env_data"
+5855 passed, 33 skipped, 31 deselected, 19 warnings in 106.29s
+$ python scripts/check_docs.py
+0 error(s), 0 warning(s)
+$ python -m scripts.check_changelog_monotonic
+[OK]
+```
+> 说明：同一套 pytest 在 DSH 文件沙箱里跑会因 `tmp_path` 无法在 `%TEMP%\dsh-*` 下建目录而报 384 个 `OSError`（不是代码失败）；上面是在 Orca 终端（非沙箱）用同一独立库复跑的绿结果。
+
 
 ### ✅ 已落地：item 60 评审后修复轮——巡检窗口加上界 + 文案/文档补漏（2026-12-09）
 

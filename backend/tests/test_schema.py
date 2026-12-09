@@ -68,6 +68,7 @@ EXPECTED_TABLES = {
     "stock_theme",
     "theme_daily",
     "stock_flow",
+    "fact_valuation",
     "margin_trade_daily",
     "pool_flow",
     "index_meta",
