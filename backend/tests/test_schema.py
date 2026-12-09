@@ -58,6 +58,7 @@ EXPECTED_TABLES = {
     "lhb_alias_seat",
     "lhb_alias_profile",
     "auction_daily",
+    "auction_frame",
     # marketdata · 合一源注册表 + 源级健康快照（P1 / P2，配置态与运行态，不带 ingested_at）
     "market_source",
     "market_source_capability",
@@ -308,6 +309,7 @@ NATURAL_PK = {
     "dt_pool": ("code", "trade_date"),
     "sprint_pool": ("code", "trade_date"),
     "auction_daily": ("code", "trade_date"),
+    "auction_frame": ("code", "trade_date", "captured_at"),
     "sector_daily": ("board_code", "kind", "trade_date"),
 }
 

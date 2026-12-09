@@ -575,6 +575,42 @@ class AuctionDaily(Base):
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 
+class AuctionFrame(Base):
+    """集合竞价过程帧（09:15–09:25 逐帧虚拟匹配状态）。
+
+    与 `auction_daily` 的区别：后者一天一行、只留 09:25 定盘结果；本表按
+    `(code, trade_date, captured_at)` 存过程，`captured_at` 是本地抓取时刻（截断到秒），
+    `source_ts` 是源端时间戳。**不被 matcher / 风控读取**（竞价撮合规则是最大成交量，
+    不是五档逐档吃单），只供复盘与 agent 查询。
+
+    缺数据不当 0：拿不到的字段留 NULL；`change_pct` 是比例（+9.99% → 0.0999）。
+    """
+
+    __tablename__ = "auction_frame"
+    __table_args__ = (
+        # 按「某日某时段全市场」扫帧（复盘/覆盖率）走这个索引；按单票取序列走 PK 前缀。
+        Index("ix_auction_frame_date_time", "trade_date", "captured_at"),
+    )
+
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    captured_at: Mapped[datetime] = mapped_column(TZ, primary_key=True)
+    source_ts: Mapped[datetime | None] = mapped_column(TZ)  # 源端时间戳（新浪[31]/腾讯[30]/东财 f86）
+    match_price: Mapped[Decimal | None] = mapped_column(PRICE)  # 虚拟匹配价；09:25 前≠开盘价
+    match_volume: Mapped[int | None] = mapped_column(ID)  # 股
+    match_amount: Mapped[Decimal | None] = mapped_column(AMOUNT)  # 元
+    unmatched_volume: Mapped[int | None] = mapped_column(ID)  # 股；推不出写 NULL
+    unmatched_side: Mapped[str | None] = mapped_column(TEXT)  # 'bid' | 'ask'
+    bid1_price: Mapped[Decimal | None] = mapped_column(PRICE)
+    bid1_volume: Mapped[int | None] = mapped_column(ID)
+    ask1_price: Mapped[Decimal | None] = mapped_column(PRICE)
+    ask1_volume: Mapped[int | None] = mapped_column(ID)
+    prev_close: Mapped[Decimal | None] = mapped_column(PRICE)
+    change_pct: Mapped[Decimal | None] = mapped_column(RATIO)
+    source: Mapped[str | None] = mapped_column(TEXT)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
 class LhbRecord(Base):
     """龙虎榜个股榜单（盘后当晚陆续发布）。
 

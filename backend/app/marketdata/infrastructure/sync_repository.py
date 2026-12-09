@@ -13,7 +13,7 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import cast
+from typing import Any, cast
 
 from sqlalchemy import (
     Table,
@@ -34,6 +34,7 @@ from sqlalchemy.dialects.postgresql import distinct_on, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.marketdata.domain.models import (
+    AuctionFrame,
     AuctionTick,
     DailyBar,
     DtStock,
@@ -99,6 +100,9 @@ from app.marketdata.infrastructure.models import (
     ZbPool,
     ZtPool,
     ZtReason,
+)
+from app.marketdata.infrastructure.models import (
+    AuctionFrame as AuctionFrameRow,
 )
 from app.marketdata.infrastructure.models import (
     LhbSeat as LhbSeatRow,
@@ -4023,6 +4027,119 @@ class SqlSyncRepository:
             )
             total += (await self._session.execute(stmt)).rowcount or 0
         return total
+
+    #: `auction_frame` 幂等更新时参与「是否变化」判定的业务列（PK 之外）。
+    #: `ingested_at` 不参与判定——只在业务列真的变了才刷新，重试同一帧不写库。
+    _AUCTION_FRAME_COLUMNS = (
+        "source_ts",
+        "match_price",
+        "match_volume",
+        "match_amount",
+        "unmatched_volume",
+        "unmatched_side",
+        "bid1_price",
+        "bid1_volume",
+        "ask1_price",
+        "ask1_volume",
+        "prev_close",
+        "change_pct",
+        "source",
+    )
+
+    async def upsert_frames(
+        self,
+        rows: Sequence[AuctionFrame],
+        *,
+        ingested_at: datetime,
+    ) -> int:
+        """竞价过程帧幂等落库：PK `(code, trade_date, captured_at)` 冲突即更新非 PK 列。
+
+        同一帧重复写（调度重试、手工补采）不新增行；业务列没变时只判不写，返回 0。
+        缺数据留 NULL（不写 0）。非法代码单行跳过并 warning，其余行照常写入。
+        """
+        if not rows:
+            return 0
+        normalized: list[tuple[str, AuctionFrame]] = []
+        invalid = 0
+        for row in rows:
+            try:
+                normalized.append((normalize_code(row.code), row))
+            except InvalidArgument:
+                invalid += 1
+        if invalid:
+            logger.warning(
+                "auction_frame:%s：跳过 %d 行非法证券代码（其余 %d 行照常写入）",
+                rows[0].trade_date,
+                invalid,
+                len(normalized),
+            )
+        if not normalized:
+            return 0
+        unique_rows = _dedupe_by(
+            normalized,
+            lambda item: (item[0], item[1].trade_date, item[1].captured_at),
+            label=f"auction_frame:{normalized[0][1].trade_date}",
+        )
+        values = [
+            {
+                "code": code,
+                "trade_date": row.trade_date,
+                "captured_at": row.captured_at,
+                **{column: getattr(row, column) for column in self._AUCTION_FRAME_COLUMNS},
+                "ingested_at": row.ingested_at or ingested_at,
+            }
+            for code, row in unique_rows
+        ]
+        total = 0
+        for chunk in _chunks(values):
+            stmt = insert(AuctionFrameRow).values(chunk)
+            excluded = stmt.excluded
+            changed = None
+            for column in self._AUCTION_FRAME_COLUMNS:
+                cond = getattr(AuctionFrameRow, column).is_distinct_from(getattr(excluded, column))
+                changed = cond if changed is None else changed | cond
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[
+                    AuctionFrameRow.code,
+                    AuctionFrameRow.trade_date,
+                    AuctionFrameRow.captured_at,
+                ],
+                set_={
+                    **{column: getattr(excluded, column) for column in self._AUCTION_FRAME_COLUMNS},
+                    "ingested_at": excluded.ingested_at,
+                },
+                where=changed,
+            )
+            total += int(cast(Any, await self._session.execute(stmt)).rowcount or 0)
+        return total
+
+    async def search_frames(
+        self,
+        *,
+        trade_date: date,
+        code: str | None = None,
+        start_at: datetime | None = None,
+        end_at: datetime | None = None,
+        limit: int = 200,
+    ) -> list[dict]:
+        """按 `code + trade_date` 或 `trade_date + captured_at` 时间范围取帧序列。
+
+        返回按 `captured_at` 升序的字典行。`code` 为空取当日全市场；时间范围两端都含。
+        只读，不落审计。
+        """
+        stmt = select(AuctionFrameRow).where(AuctionFrameRow.trade_date == trade_date)
+        if code is not None:
+            stmt = stmt.where(AuctionFrameRow.code == normalize_code(code))
+        if start_at is not None:
+            stmt = stmt.where(AuctionFrameRow.captured_at >= start_at)
+        if end_at is not None:
+            stmt = stmt.where(AuctionFrameRow.captured_at <= end_at)
+        stmt = stmt.order_by(AuctionFrameRow.captured_at).limit(limit)
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return [
+            {column.name: getattr(row, column.name) for column in AuctionFrameRow.__table__.columns}
+            for row in rows
+        ]
 
     # ------------------------------------------------------------------ 搜索与指数快照
     async def search_securities(self, q: str, limit: int = 20) -> list[dict]:

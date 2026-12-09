@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：竞价过程采集 S1——`auction_frame` 建表 + ORM + 仓储（item 468，2026-12-09）
+
+- **为什么现在做**：表结构不依赖探针结果（S0/S2 只决定用哪个源），先建表、明天直接写入。本片只做 S1，不做采集/适配器/调度。
+- **表**：`backend/alembic/versions/20261281_auction_frame.py`——`auction_frame(code, trade_date, captured_at, …)`，PK `(code, trade_date, captured_at)`，索引 `ix_auction_frame_date_time (trade_date, captured_at)`；列名/类型严格照 `docs/design/auction-process-capture.md` §4.1（价格 `numeric(10,3)`、数量 `bigint`、比例 `numeric(7,4)`、双时间戳）。`downgrade` 删索引 + 删表。
+- **ORM/领域**：`marketdata/infrastructure/models.py` 加 `AuctionFrame`（自然复合主键、不加 `id`）；`marketdata/domain/models.py` 加 frozen slots 实体 `AuctionFrame`；`marketdata/domain/ports.py` 加 `AuctionFrameRepositoryPort`（`upsert_frames` / `search_frames`）。
+- **仓储**：`SqlSyncRepository.upsert_frames` 按 PK 幂等，`ON CONFLICT DO UPDATE … WHERE 业务列 IS DISTINCT FROM`（业务列没变时不刷新 `ingested_at`）；`search_frames` 支持 `code + trade_date` 与 `trade_date + captured_at` 两端含的时间范围。缺值写 NULL 不写 0。
+- **只读**：`auction_frame` 不被 matcher / 风控读取，本片不动 `auction_daily` 链路、不碰 listener 包。
+- **测试**：`tests/test_auction_frame.py`（ORM 形状 + upsert 幂等 + 非 PK 列就地更新 + 缺口 NULL + 比例精度 + 按票序列 + 跨票时间范围 + 脏代码跳过），`tests/test_migrations.py::test_single_head` 头改为 `20261281_auction_frame`。
+- **文档**：`docs/data-model.md` 新增 `auction_frame` 章节。
+
 ### ✅ 已落地：沪深主板 ST 涨跌幅 5% → 10%（item 471，2026-12-09）
 
 - **口径变更**：2026-07-06 起沪深主板 ST/*ST 涨跌幅限制由 ±5% 调整为 ±10%，与普通主板同比例；owner 已拍板「直接改成 10%」，不做新旧口径切换、不留向后兼容开关。创业/科创 20%、北交所 30% 的判定顺序在 `is_st` 之前，未受影响。

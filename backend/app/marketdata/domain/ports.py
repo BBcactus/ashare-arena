@@ -11,6 +11,7 @@ from decimal import Decimal
 from typing import Protocol, runtime_checkable
 
 from app.marketdata.domain.models import (
+    AuctionFrame,
     AuctionTick,
     DailyBar,
     DailySnapshot,
@@ -445,6 +446,42 @@ class AuctionRepositoryPort(Protocol):
     async def has_auction(self, *, trade_date: date) -> bool:
         """当天是否已有竞价数据（窗口关后区分「已经采过」与「真缺一天」）。"""
         ...
+
+
+@runtime_checkable
+class AuctionFrameRepositoryPort(Protocol):
+    """竞价过程帧落库/查询：按 `(code, trade_date, captured_at)` 幂等。
+
+    `auction_frame` 只读：matcher / 风控不读它（竞价撮合规则是最大成交量，不是五档逐档
+    吃单），本 Port 只服务复盘与 agent 查询。
+    """
+
+    async def upsert_frames(
+        self,
+        rows: Sequence[AuctionFrame],
+        *,
+        ingested_at: datetime,
+    ) -> int:
+        """按 PK 幂等写帧，返回真正插入或更新的行数。
+
+        `trade_date` / `captured_at` 已在每个 `AuctionFrame` 上，不另传；重复写同一
+        `(code, trade_date, captured_at)` 只更新非 PK 列，不新增行。
+        """
+
+    async def search_frames(
+        self,
+        *,
+        trade_date: date,
+        code: str | None = None,
+        start_at: datetime | None = None,
+        end_at: datetime | None = None,
+        limit: int = 200,
+    ) -> list[dict]:
+        """按 `code + trade_date` 或 `trade_date + captured_at` 时间范围取帧序列。
+
+        返回按 `captured_at` 升序的字典行（字段与表列一一对应）。`code` 为空时取
+        当日全市场；时间范围两端都含（`captured_at >= start_at` 且 `<= end_at`）。
+        """
 
 
 @runtime_checkable

@@ -771,6 +771,39 @@ class AuctionTick:
 
 
 @dataclass(frozen=True, slots=True)
+class AuctionFrame:
+    """集合竞价过程的一帧（09:15–09:25 某一时刻的虚拟匹配状态）。
+
+    与 `AuctionTick`（09:25 定盘后的唯一快照）是两张表：本实体按
+    `(code, trade_date, captured_at)` 逐帧落库，`captured_at` 是**本地抓取时刻**
+    （截断到秒），`source_ts` 是源端时间戳——两者都要留，才能事后判断源是不是
+    「活的」（源时间戳不前进 = 这 5 分钟它没更新）。
+
+    **缺数据不当 0**：拿不到的字段一律 `None`（写库即 NULL）。`unmatched_volume` /
+    `unmatched_side` 推不出就留空，不写 0；`change_pct` 是比例（+9.99% → 0.0999），
+    与 `Quote` / `AuctionTick` 同口径。
+    """
+
+    code: str
+    trade_date: date
+    captured_at: datetime
+    source_ts: datetime | None = None
+    match_price: PRICE | None = None
+    match_volume: int | None = None
+    match_amount: AMOUNT | None = None
+    unmatched_volume: int | None = None
+    unmatched_side: str | None = None  # 'bid' | 'ask'
+    bid1_price: PRICE | None = None
+    bid1_volume: int | None = None
+    ask1_price: PRICE | None = None
+    ask1_volume: int | None = None
+    prev_close: PRICE | None = None
+    change_pct: RATIO | None = None
+    source: str | None = None
+    ingested_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class MinuteBar:
     """分钟 K 线；`bar_time` 是 K 线结束时刻，`klt=5` 表示 5 分钟。"""
 
