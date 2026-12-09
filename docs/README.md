@@ -72,6 +72,7 @@ code_anchor: [docs, scripts/check_docs.py]
 | [data-bootstrap](data-bootstrap.md) | 历史数据回补：数据从哪来 / 初次部署 / 日常增量 / 单位约定 |
 | [pattern-screening](pattern-screening.md) | 选股形态筛选：条件注册表 / 口径 / REST / 防未来函数 / 全市场实测 |
 | [relative-strength](relative-strength.md) | 个股相对强度 RS：窗口/锚点/基准（一级行业等权或指数）/超额公式 / 分位与位次 / 接口与实测耗时 |
+| [stock-screener-design](design/stock-screener-design.md) | 通用条件选股引擎设计（draft）：字段目录/DSL/横截面查询/数据底座（估值/ST 历史/财务/复权）/human 选股事件与结构化回调/前端弹窗/P0–P2 切片 |
 
 ### 交易、账务与风控
 
