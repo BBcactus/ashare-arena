@@ -204,14 +204,12 @@ class TestDerivedStatsNormalizedCode:
         assert row.code == "600000"
         assert row.primary_trade_id == "T1"
         assert row.inst_net_amt == D("3000000")  # 只算 seat_type=inst（北向单独一桶）
-        assert row.inst_gap == D("0")
         assert row.seat_inst_net_amt == D("3000000")
         assert row.north_net_amt == D("-1000000")
         assert row.active_net_amt is None
         assert row.normal_net_amt == D("2000000")
         assert row.top_buy_seat == "机构专用"
         assert row.concentration == D("1.0000")
-        assert row.seat_check == "ok"
 
         market = market_stat([detail], DERIVE_DAY)
         assert market is not None

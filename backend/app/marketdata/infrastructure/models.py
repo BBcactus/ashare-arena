@@ -814,14 +814,12 @@ class LhbStockStat(Base):
     code: Mapped[str] = mapped_column(TEXT, primary_key=True)
     primary_trade_id: Mapped[str | None] = mapped_column(TEXT)
     inst_net_amt: Mapped[Decimal | None] = mapped_column(AMOUNT)
-    inst_gap: Mapped[Decimal | None] = mapped_column(AMOUNT)
     seat_inst_net_amt: Mapped[Decimal | None] = mapped_column(AMOUNT)
     north_net_amt: Mapped[Decimal | None] = mapped_column(AMOUNT)
     active_net_amt: Mapped[Decimal | None] = mapped_column(AMOUNT)
     normal_net_amt: Mapped[Decimal | None] = mapped_column(AMOUNT)
     top_buy_seat: Mapped[str | None] = mapped_column(TEXT)
     concentration: Mapped[Decimal | None] = mapped_column(RATIO)
-    seat_check: Mapped[str | None] = mapped_column(TEXT)
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 

@@ -33,10 +33,16 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.selectable import TableClause
 
+from app.shared.kernel.lhb import (
+    INVESTOR_CATEGORY_BOARD_REASON_MARKER,
+    INVESTOR_CATEGORY_SEAT_CODES,
+    INVESTOR_CATEGORY_SEAT_NAMES,
+)
 from app.shared.kernel.time import CN_TZ, combine_cn
 from app.system.domain.data_health import (
     TABLE_SPECS,
     AccountArchiveFacts,
+    InvestorCategorySeatRecord,
     OrphanAccountRef,
     SectorFlowReconSnapshot,
     SourceGap,
@@ -197,6 +203,84 @@ def sector_flow_recon_statement(days: int) -> Select:
         )
         .where(_SECTOR_FLOW_RECON.c.trade_date.in_(recent))
         .order_by(_SECTOR_FLOW_RECON.c.trade_date.desc(), _SECTOR_FLOW_RECON.c.kind)
+    )
+
+
+# ---------------------------------------------------------------------------
+# LHB 投资者分类行 code 巡检：窗口内「严重异常」榜记录的席位里是否仍有已知分类 code
+# （表在 marketdata 域，这里只读判据相关的四列 + 席位两列，不 import 对端 ORM）。
+# ---------------------------------------------------------------------------
+
+_LHB_RECORD_HEALTH = table(
+    "lhb_record",
+    column("trade_date", Date),
+    column("trade_id", Text),
+    column("code", Text),
+    column("reason", Text),
+)
+_LHB_SEAT_HEALTH = table(
+    "lhb_seat",
+    column("trade_date", Date),
+    column("trade_id", Text),
+    column("seat_code", Text),
+    column("seat_name", Text),
+)
+
+
+def investor_category_seat_statement(lookback: int, *, until: date) -> Select:
+    """最近 `lookback` 个 LHB 交易日内「严重异常」榜记录的分类行核对（每条记录一行）。
+
+    窗口按 `lhb_record` 出现过的**交易日**倒序取（不是自然日）：LHB 不发榜的日期
+    不在窗口内，稀疏事件也能回看到最近 N 次发布。
+
+    `until` 是窗口的**上界**（调用方传最近交易日）：没有它，一条未来日期的脏行
+    （如误写 2027-01-01）会把 DISTINCT trade_date 的倒序前 N 个整体锚到未来，
+    窗口内真实的严重异常记录被挤出去、巡检静默不报（评审 P2，`tests/test_admin_data_health.py`
+    的 `future_dirty_row_does_not_anchor_window` 锁住）。`GetDataHealth` 的 `expected`
+    来自交易日历 `latest_on_or_before`，日历为空/过界会在取日历时抛 `NoTradingDayError`
+    并由用例层转 `DataUnavailable`——所以生产路径上 `until` 恒为具体交易日；若将来
+    把签名放宽为可空，**必须选择「跳过巡检」而不是退回无上限**，无上限就是本参数
+    修掉的那个 bug。
+
+    `reason` 用 LIKE 圈定严重异常榜——这类榜的席位按上游口径就是投资者分类行，
+    是「本该出现分类 code」的记录。席位计数用相关子查询（不 GROUP BY）：一条记录
+    在 `lhb_seat` 的 0 行 / 分类行数量都要如实返回，交给 domain 判。
+    """
+    record = _LHB_RECORD_HEALTH
+    seat = _LHB_SEAT_HEALTH
+    recent_days = (
+        select(record.c.trade_date)
+        .distinct()
+        .where(record.c.trade_date <= until)
+        .order_by(record.c.trade_date.desc())
+        .limit(max(int(lookback), 1))
+        .scalar_subquery()
+    )
+    same_record = (seat.c.trade_date == record.c.trade_date) & (
+        seat.c.trade_id == record.c.trade_id
+    )
+
+    def _seat_count(*conditions) -> Select:
+        return select(func.count()).select_from(seat).where(same_record, *conditions)
+
+    return (
+        select(
+            record.c.trade_date,
+            record.c.trade_id,
+            record.c.code,
+            _seat_count().scalar_subquery().label("seat_rows"),
+            _seat_count(
+                seat.c.seat_code.in_(tuple(INVESTOR_CATEGORY_SEAT_CODES))
+            ).scalar_subquery().label("category_code_rows"),
+            _seat_count(
+                seat.c.seat_name.in_(tuple(INVESTOR_CATEGORY_SEAT_NAMES))
+            ).scalar_subquery().label("category_name_rows"),
+        )
+        .where(
+            record.c.reason.contains(INVESTOR_CATEGORY_BOARD_REASON_MARKER),
+            record.c.trade_date.in_(recent_days),
+        )
+        .order_by(record.c.trade_date, record.c.trade_id)
     )
 
 
@@ -548,6 +632,29 @@ class SqlDataHealthRepository:
         )
 
 
+    async def investor_category_seat_records(
+        self, lookback: int, *, until: date
+    ) -> tuple[InvestorCategorySeatRecord, ...]:
+        """窗口内严重异常榜记录的席位分类行核对事实（只读，不写任何东西）。"""
+        rows = (
+            await self.session.execute(
+                investor_category_seat_statement(lookback, until=until)
+            )
+        ).all()
+        return tuple(
+            InvestorCategorySeatRecord(
+                trade_date=_as_date(row.trade_date),
+                trade_id=str(row.trade_id),
+                code=str(row.code),
+                seat_rows=int(row.seat_rows or 0),
+                category_code_rows=int(row.category_code_rows or 0),
+                category_name_rows=int(row.category_name_rows or 0),
+            )
+            for row in rows
+            if row.trade_date is not None
+        )
+
+
 def _as_date(value: object) -> date | None:
     """把驱动返回的 date / datetime / 字符串统一成 `date`（入库时间按北京时间取日）。"""
     if value is None:
@@ -573,6 +680,7 @@ __all__ = [
     "count_on_statement",
     "count_rows_statement",
     "health_table",
+    "investor_category_seat_statement",
     "oms_position_orphan_statement",
     "open_positions_statement",
     "principal_orphan_statement",

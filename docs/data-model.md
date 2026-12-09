@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-08
+updated: 2026-12-09
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -644,7 +644,8 @@ close_price     Decimal(10,3)
 change_pct / turnover_rate          Decimal(7,4)
 accum_amount    Decimal(18,2)
 buy_inst / sell_inst                Decimal(18,2)
-reason          text            -- 上榜原因
+reason          text            -- 上榜原因（analysis 评分理由按它标注「连续榜累计 / 单日榜」窗口，
+                                -- 判据见 `analysis/domain/scoring.py` 的 `lhb_window_text`；不参与计分）
 ingested_at     timestamptz
 ```
 > 主键是 `(trade_date, trade_id)`，**不能按 code 去重**——同一 TRADE_ID 会带多条上榜记录、同一只股票也可能同时因多个原因上榜，按 code 去重会丢记录。
@@ -690,7 +691,7 @@ ingested_at     timestamptz
 ```
 lhb_stock_stat    -- 个股维度派生（PK: trade_date, code）
 primary_trade_id    text
-inst_net_amt / inst_gap / seat_inst_net_amt / north_net_amt
+inst_net_amt / seat_inst_net_amt / north_net_amt
 active_net_amt / normal_net_amt               Decimal(18,2)
                                 -- inst/north/normal = 该类型席位跨买、卖两榜按「完全相同行」
                                 -- （名 + 代码 + buy + sell + net）去重后的 seat.net 之和（P12
@@ -698,7 +699,6 @@ active_net_amt / normal_net_amt               Decimal(18,2)
                                 -- 同代码不同金额是不同席位、都计）。只统计 primary 明细。
 top_buy_seat        text
 concentration       Decimal(7,4)  -- 前 5 买入席位集中度
-seat_check          text          -- gap 为 0 或 NULL 时记 ok（自证校验，见下方说明）
 ingested_at         timestamptz
 
 lhb_market_stat   -- 全市场维度派生（PK: trade_date）
@@ -712,9 +712,9 @@ top_net             jsonb         -- 净买入前列个股
 metrics             jsonb
 ingested_at         timestamptz
 ```
-> 分桶净额口径（P12）：`inst_net_amt` / `north_net_amt` / `normal_net_amt` 是**席位净额之和**——同一席位同时进买榜、卖榜时东财发的是同一份 `(buy, sell, net)` 行，跨两榜按该键去重后每个席位只计一次；互补行（买榜 sell=0、卖榜 buy=0）相加恰为买 − 卖；同名同代码不同金额（「机构专用」全是同名 `seat_code=0`）是不同席位、都计。去重键不含 `side`/`rank`：同一侧内 `(名, 代码, buy, sell, net)` 完全相同的两行也会合并（防御性行为；现库同侧同额重复 0 例，每个完全重复三元组恰好 1 买 1 卖两行）。**不是** `buy_inst - sell_inst`：后者是买榜、卖榜毛额之差，会丢掉只出现在单榜的席位行上带的另一列金额（2026-12-04 全市场 inst：净额口径 −89,801,185.56 vs 毛额差 −744,882,432.32，差 6.55 亿）。`inst_gap` / `seat_check` 是**自证**：`buy_inst` 在采集侧就是买榜 inst 席位的 `buy` 之和，与 `seat_inst` 是同一个和的两次计算，不构成独立的数据质量校验。`inst_gap` 只在「买榜有 inst 席位」时计算，没有买榜 inst 席位（或 `buy_inst` 缺失）时留 NULL 不写 0：真库 393 行中 169 行 0.00、**224 行 NULL**、0 行非零；`seat_check` 对 NULL 与 0 都记 ok（393 行全 ok）。它唯一能抓的是 `lhb_seat` 在采集后被单独改动（正常链路不会），抓不到上游口径错误。`lhb_org` 的桶金额是第三套口径（买侧取 `buy`、卖侧取 `sell` 的桶内差，只进 primary）；自 P14 起投资者分类行按同一判据整行跳过（org 是营业部维度，分类行没有营业部归属——2026-11-30 `(300044, 深股通投资者)` 的 0/0 桶不再产生）。与上面三列比对：按桶（桶净额 vs 同票同席位的 `seat.net` 之和，P12 起为去重后的和）本库（P14 剔除分类行、重算后 430 桶）147/430 组不相等、283 组相等、0 组 NULL/不可比（P12 去重前朴素求和口径 281/430 不等）；本库每票每类型至多一个桶，故与「逐桶对同票对应类型列」的比对结果一致。不相等是预期，主要来自「只在单侧出现的席位另一侧金额不进桶」。比对时席位侧分类一律取 `lhb_seat.seat_type`（inst/north/normal 由适配器按名称判定后固化）；不要用席位名枚举（如 `LIKE '%股通%'`）自行分类——名称规则与库内分类不完全等价，会引入比对口径差。`inst_gap` / `seat_check` 的自证按**原始席位行**计算、不剔投资者分类行——它校验的是「落库席位行与采集侧同一个和」，不是净额口径（P13 复审登记）。
+> 分桶净额口径（P12）：`inst_net_amt` / `north_net_amt` / `normal_net_amt` 是**席位净额之和**——同一席位同时进买榜、卖榜时东财发的是同一份 `(buy, sell, net)` 行，跨两榜按该键去重后每个席位只计一次；互补行（买榜 sell=0、卖榜 buy=0）相加恰为买 − 卖；同名同代码不同金额（「机构专用」全是同名 `seat_code=0`）是不同席位、都计。去重键不含 `side`/`rank`：同一侧内 `(名, 代码, buy, sell, net)` 完全相同的两行也会合并（防御性行为；现库同侧同额重复 0 例，每个完全重复三元组恰好 1 买 1 卖两行）。**不是** `buy_inst - sell_inst`：后者是买榜、卖榜毛额之差，会丢掉只出现在单榜的席位行上带的另一列金额（2026-12-04 全市场 inst：净额口径 −89,801,185.56 vs 毛额差 −744,882,432.32，差 6.55 亿）。`lhb_org` 的桶金额是第三套口径（买侧取 `buy`、卖侧取 `sell` 的桶内差，只进 primary）；自 P14 起投资者分类行按同一判据整行跳过（org 是营业部维度，分类行没有营业部归属——2026-11-30 `(300044, 深股通投资者)` 的 0/0 桶不再产生）。与上面三列比对：按桶（桶净额 vs 同票同席位的 `seat.net` 之和，P12 起为去重后的和）本库（P14 剔除分类行、重算后 430 桶）147/430 组不相等、283 组相等、0 组 NULL/不可比（P12 去重前朴素求和口径 281/430 不等）；本库每票每类型至多一个桶，故与「逐桶对同票对应类型列」的比对结果一致。不相等是预期，主要来自「只在单侧出现的席位另一侧金额不进桶」。比对时席位侧分类一律取 `lhb_seat.seat_type`（inst/north/normal 由适配器按名称判定后固化）；不要用席位名枚举（如 `LIKE '%股通%'`）自行分类——名称规则与库内分类不完全等价，会引入比对口径差。
 > 展示层同口径（P13）：REST `/market/lhb/detail`（`lhb_view.enrich_lhb_rows`）的 `inst_net` / `north_net` / `normal_net` 与上表走同一条 `seat_type_net`（同一去重/None 语义）——inst 不再用 `buy_inst - sell_inst`，north 不再两榜直接相加，normal 改为 normal 席位直接求和（不再是残差）；`active_net` 是活跃席位（`lhb_seat_stats` S/A/B）子集的同口径净额，派生表 `active_net_amt` 仍恒为 NULL。四列**不构成**「机构 + 北向 + 游资 + 普通 = 净买额」的拆分：普通含活跃席位；另有极少数记录逐行净额之和与记录净买额不等——按 P13 剔除投资者分类行后的口径，真库 5 个交易日 393 条 primary 里只有 **3 条**（2026-12-01 的 920309 / 920505 / 920807）、合计 **¥29,020,063.80**，这 3 条在 `lhb_seat` 里没有任何席位行（北交无席位数据），差额即记录级净买额本身（席位侧为 null/空）；剔除前含分类行为 4 条 / ¥34,062,992.80，第 4 条 300044 的 +¥5,042,929.00 是分类行类别重叠伪影，剔除后归零。上述「等于 `lhb_stock_stat.*`」只对 **primary 记录**成立：非 primary 记录同算法、按记录自身席位计算，与同票 primary 行数值不同。改前展示口径与派生表的差异：inst 135 票、north 100 票、normal 321 票（normal |差| 合计 ¥20,153,988,780.51）。
-> 投资者分类行（P13）：上榜原因「严重异常期间…」的榜单东财不发行营业部席位，而是 深股通投资者 / 其他自然人 / 中小投资者 / 自然人 / 机构投资者 五类投资者分类行，且 **自然人 = 中小投资者 + 其他自然人**（2026-11-30 `300044` *ST赛为：−5,042,929.00 = 150,575,405.06 + (−155,618,334.06)），逐行求和会把同一笔钱计两次。判据以**稳定标识 `seat_code=10000128629`** 为准（该记录 10 行全部同码，全库唯一一例；普通榜的真实席位即使名字恰好叫「自然人」，只要 code 是正常营业部代码就不会被剔），名称枚举只在 `seat_code` 缺失时兜底（P13 复审 F1）。`seat_type_net`、`stock_stats` 的 `top_buy_seat` / `concentration`、展示层 `top_buy` / `top_sell` 都整行跳过分类行——该记录的四个净额、买一/卖一、`top_buy_seat`、`concentration` 全为 NULL（north/normal 与买一/集中度是剔除分类行所致，`inst` 本来就没有该类型席位）。展示层 `seats_buy[]` / `seats_sell[]` 与 `lhb_org` 聚合自 P14 起也按同一判据整行剔除分类行——页面与 agent 遍历席位数组都不再看到分类行，`(300044, 深股通投资者)` 的 0/0 桶已随 2026-11-30 重算消失（分类行没有营业部归属）。席位画像统计（`seat_stats`，含 `min_buy=0` 的别名成员口径，P14 修复轮）同样整行跳过——否则五类分类行共用 `seat_code=10000128629`，按 code 分组会被拼成一个不存在的营业部（名字来自一类、金额来自另一类）。彻底处理需要识别榜单类型（见 `docs/roadmap.md` 三·六）。剩余风险：判据依赖 `seat_code=10000128629` 这个上游取值——东财若给分类行换了新 code（名称不变也会漏：有 code 时只认 code），剔除即失效；名称枚举只在 `seat_code` 缺失时兜底，救不了有新 code 的行。
+> 投资者分类行（P13）：上榜原因「严重异常期间…」的榜单东财不发行营业部席位，而是 深股通投资者 / 其他自然人 / 中小投资者 / 自然人 / 机构投资者 五类投资者分类行，且 **自然人 = 中小投资者 + 其他自然人**（2026-11-30 `300044` *ST赛为：−5,042,929.00 = 150,575,405.06 + (−155,618,334.06)），逐行求和会把同一笔钱计两次。判据以**稳定标识 `seat_code=10000128629`** 为准（该记录 10 行全部同码，全库唯一一例；普通榜的真实席位即使名字恰好叫「自然人」，只要 code 是正常营业部代码就不会被剔），名称枚举只在 `seat_code` 缺失时兜底（P13 复审 F1）。`seat_type_net`、`stock_stats` 的 `top_buy_seat` / `concentration`、展示层 `top_buy` / `top_sell` 都整行跳过分类行——该记录的四个净额、买一/卖一、`top_buy_seat`、`concentration` 全为 NULL（north/normal 与买一/集中度是剔除分类行所致，`inst` 本来就没有该类型席位）。展示层 `seats_buy[]` / `seats_sell[]` 与 `lhb_org` 聚合自 P14 起也按同一判据整行剔除分类行——页面与 agent 遍历席位数组都不再看到分类行，`(300044, 深股通投资者)` 的 0/0 桶已随 2026-11-30 重算消失（分类行没有营业部归属）。席位画像统计（`seat_stats`，含 `min_buy=0` 的别名成员口径，P14 修复轮）同样整行跳过——否则五类分类行共用 `seat_code=10000128629`，按 code 分组会被拼成一个不存在的营业部（名字来自一类、金额来自另一类）。彻底处理需要识别榜单类型（见 `docs/roadmap.md` 三·六）。剩余风险：判据依赖 `seat_code=10000128629` 这个上游取值——东财若给分类行换了新 code（名称不变也会漏：有 code 时只认 code），剔除即失效；名称枚举只在 `seat_code` 缺失时兜底，救不了有新 code 的行。数据健康看板自 item 60 起对这条判据做巡检：回看最近 20 个 LHB 交易日、逐条核对「严重异常」榜记录的席位行，看不到已知分类 code 即 `warn`（判定与窗口口径见 `docs/admin-console.md` §3.5a 的数据健康检查清单，换码/换文案的残余风险见 `docs/roadmap.md` 三·六 P14 条）。
 
 ```
 lhb_seat_stats    -- 席位画像（PK: seat_code, as_of_date）
@@ -2244,7 +2244,7 @@ INDEX ix_candidates_date_role  (trade_date, role)
 >
 > **单位（2026-12-11 起）**：`seal_pct` / `turnover` 与 marketdata 的 `seal_ratio` / `turnover_pct` **同口径（ratio）**，直接透传、不换算。迁移 `20261211_candidates_ratio` 把历史行的百分数 ÷100 拉到 ratio，回填脚本 `backend/scripts/backfill_candidates_ratio.py` 可重算；`engine_version` 同步升到 `v3`。**旧库（`numeric(9,2)` 百分数）不要直接读**——先用迁移或回填脚本拉平。
 >
-> **龙虎榜计分（v6，2026-12-08 起）**：`dims.lhb` ≤10。信号取 `lhb_record` 的 **primary** 记录（每票每日一条；「连续三日」等多日榜的 `net_buy` 与 `accum_amount` 是同一条记录的区间累计——区间天数实测 1/2/3 天不等——比值同窗可比）：`net_buy > 0` 且 `net_buy / accum_amount ≥ 5%`（**Decimal 精确比较**）→ +10（满分上限、不做线性），净卖**不扣分**（`LHB_BONUS_MIN=-8` 保留未启用）。评分不读 `lhb_stock_stat` 四净额（`active_net_amt` 恒 NULL、`normal_net_amt` 含 active，相加即双计），候选装配也不再携带四净额（无消费方；要四净额走 `lhb_stock_stat` 直查或 `dragon_tiger_get`）。**三态语义**（`reasons` 可辨）：当日榜未发布（15:35 首评必为此时态）→ 0 分 + 「龙虎榜未发布（截至评分时点）」说明；已发布未上榜 → 真 0、无说明；已上榜 → 比值说明（命中带「加分 +10」；低于阈值的比值**向下截断**到 2 位小数，不会出现「5.00% 未达 5%」）。`accum_amount` 缺失/≤0 按 gap 计 0 并说明（adapter 缺额写 0，不得当 0 分母）；`net_buy`/`accum_amount` 为非有限值（NaN/±Infinity 脏数据）时同样按缺失处理走 gap 理由，不得抛异常打挂整轮评分。每日 15:35 `candidate-score` 首评、20:30 `candidate-rescore` 在 `lhb_landed` 为真时覆盖重评分（`LHB_BONUS_ENABLED=False` 紧急止血时跳过）；列表接口的响应 `as_of` 是事实快照时点（当日 15:05），**写库时刻**由 `fact.scored_at`（该日 `max(ingested_at)`）表达，两者分开。
+> **龙虎榜计分（v6，2026-12-08 起）**：`dims.lhb` ≤10。信号取 `lhb_record` 的 **primary** 记录（每票每日一条；「连续三日」等多日榜的 `net_buy` 与 `accum_amount` 是同一条记录的区间累计——区间天数实测 1/2/3 天不等——比值同窗可比）：`net_buy > 0` 且 `net_buy / accum_amount ≥ 5%`（**Decimal 精确比较**）→ +10（满分上限、不做线性），净卖**不扣分**（`LHB_BONUS_MIN=-8` 保留未启用）。评分不读 `lhb_stock_stat` 四净额（`active_net_amt` 恒 NULL、`normal_net_amt` 含 active，相加即双计），候选装配也不再携带四净额（无消费方；要四净额走 `lhb_stock_stat` 直查或 `dragon_tiger_get`）。**三态语义**（`reasons` 可辨）：当日榜未发布（15:35 首评必为此时态）→ 0 分 + 「龙虎榜未发布（截至评分时点）」说明；已发布未上榜 → 真 0、无说明；已上榜 → 比值说明（命中带「加分 +10」；低于阈值的比值**向下截断**到 2 位小数，不会出现「5.00% 未达 5%」；理由按 `lhb_record.reason` 标注窗口——含「连续 / 累计 / 严重异常」的为「连续榜累计」，其余为「单日榜」，原因缺失时按单日处理并注明；只改文案，不改分数与 `ENGINE_VERSION`）。`accum_amount` 缺失/≤0 按 gap 计 0 并说明（adapter 缺额写 0，不得当 0 分母）；`net_buy`/`accum_amount` 为非有限值（NaN/±Infinity 脏数据）时同样按缺失处理走 gap 理由，不得抛异常打挂整轮评分。每日 15:35 `candidate-score` 首评、20:30 `candidate-rescore` 在 `lhb_landed` 为真时覆盖重评分（`LHB_BONUS_ENABLED=False` 紧急止血时跳过）；列表接口的响应 `as_of` 是事实快照时点（当日 15:05），**写库时刻**由 `fact.scored_at`（该日 `max(ingested_at)`）表达，两者分开。
 
 ## 9. 策略（strategy，Role 授权对象 / Playbook 打法模板）
 

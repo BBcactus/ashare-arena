@@ -2202,14 +2202,12 @@ class SqlSyncRepository:
                 "code": normalize_code(row.code),
                 "primary_trade_id": row.primary_trade_id,
                 "inst_net_amt": row.inst_net_amt,
-                "inst_gap": row.inst_gap,
                 "seat_inst_net_amt": row.seat_inst_net_amt,
                 "north_net_amt": row.north_net_amt,
                 "active_net_amt": row.active_net_amt,
                 "normal_net_amt": row.normal_net_amt,
                 "top_buy_seat": row.top_buy_seat,
                 "concentration": row.concentration,
-                "seat_check": row.seat_check,
                 "ingested_at": ingested_at,
             }
             for row in stock_stats
