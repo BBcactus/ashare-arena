@@ -156,7 +156,7 @@ def _settle(repo: AuctionRepo, market: FakeMarket, settings: Settings):
         (9, 25, 0, "auction_settled", True, False, True, False, False, False),
         (9, 29, 59, "auction_settled", True, False, True, False, False, False),
         (9, 30, 0, "morning", True, True, True, True, False, False),
-        (11, 30, 0, "lunch_break", False, False, False, False, False, False),
+        (11, 30, 0, "lunch_break", True, False, True, False, False, False),
         (14, 56, 59, "afternoon", True, True, True, True, False, False),
         (14, 57, 0, "closing_auction", True, False, False, False, False, True),
         (15, 0, 0, "closed", False, False, False, False, False, False),

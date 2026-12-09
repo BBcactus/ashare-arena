@@ -139,6 +139,12 @@ class FakeRepo:
     async def save_position(self, position) -> None:
         pass
 
+    async def update_position_last_price(self, account_id, code, price) -> None:
+        # 定向更新：只改 last_price，其余字段不动（与 SQL 实现同口径）
+        for position in self._positions:
+            if position.code == code:
+                position.last_price = price
+
     async def commit(self) -> None:
         pass
 
@@ -189,7 +195,7 @@ def test_pulse_publishes_and_dedupes_within_a_day():
         quotes=[{"code": "600000", "price": "9.0"}],
     )
     positions = [SimpleNamespace(
-        code="600000", qty_total=100, cost_price=Decimal(10), last_price=Decimal(10)
+        account_id=1, code="600000", qty_total=100, cost_price=Decimal(10), last_price=Decimal(10)
     )]
     engine = PulseEngine(
         market, FakeRepoScope(positions), publisher_factory=_factory(publisher)
@@ -217,10 +223,10 @@ def test_pulse_force_ignores_session_gate():
 def test_pulse_marks_positions_to_market() -> None:
     """巡检把当日行情写回 last_price；缺价的持仓不动（不拿 0 顶）。"""
     held = SimpleNamespace(
-        code="600000", qty_total=100, cost_price=Decimal(10), last_price=Decimal(10)
+        account_id=1, code="600000", qty_total=100, cost_price=Decimal(10), last_price=Decimal(10)
     )
     missing = SimpleNamespace(
-        code="000001", qty_total=200, cost_price=Decimal(12), last_price=Decimal(12)
+        account_id=1, code="000001", qty_total=200, cost_price=Decimal(12), last_price=Decimal(12)
     )
     engine = PulseEngine(
         _market(quotes=[{"code": "600000", "price": 10.87}]),

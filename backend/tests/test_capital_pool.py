@@ -102,6 +102,13 @@ class FakeRepo:
             and account.principal_id in (1, 2)
         )
 
+    # ---- 归档闸门（item 88 P1-5）：本文件账户没有持仓/在途委托，闸门直接放行
+    async def list_positions(self, account_id):
+        return []
+
+    async def list_orders(self, account_id, *, statuses=None, limit=100):
+        return []
+
     async def list_user_capitals(self, search=""):
         return [
             CapitalPoolRow(

@@ -197,6 +197,7 @@ from app.trading.api.rules_routes import router as rules_router
 from app.trading.application.auction import SettleOpenAuction
 from app.trading.application.equity_daily import SnapshotDailyEquity
 from app.trading.application.mandate import record_day_start_equity
+from app.trading.application.matching import roll_t1
 from app.trading.application.orders import expire_open_orders
 from app.trading.application.selfcheck import RunSelfCheck
 from app.trading.infrastructure.container import TradingContainer
@@ -823,6 +824,17 @@ async def lifespan(app: FastAPI):
         scheduler.add_daily_job(
             "open-auction-settle", time(9, 25, 10), _settle_open_auction
         )
+
+    # T+1 解锁：交易日 09:15（开盘集合竞价开始）在 09:25 竞价结算之前把隔夜持仓
+    # 放开可卖（item 88 P1-1）。放在独立 daily 任务而不是 matcher 里，是因为
+    # 09:15–09:30 matcher 不撮合、不能兼任日初作业；roll_t1 按 (账户, 交易日) 幂等，
+    # matcher 09:30 的兜底调用与手工补跑都不重复。
+    async def _roll_t1_job() -> dict:
+        async with trading.repo_scope() as repo:
+            results = await roll_t1(repo, calendar=marketdata.calendar)
+        return {"results": results}
+
+    scheduler.add_daily_job("t1-roll", time(9, 15), _roll_t1_job)
 
     # mandate 单日亏损的基准权益：每交易日 09:20 记一次（首次买入还会惰性补齐）
     async def _record_mandate_baseline() -> dict:

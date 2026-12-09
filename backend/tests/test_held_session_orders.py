@@ -6,7 +6,8 @@ owner 裁决：「交易时段内限量自主：受 mandate + 每日 N 单约束
 - 额度闸：mandate 三档（这里用日亏熔断代表）+ 每日自主笔数 N（`agent.max_held_orders_per_day`）。
 
 撤单不是例外：交易所的集合竞价撤单锁定期（09:20–09:25 / 14:57–15:00）一律拒，
-其余时段不拦（风控告警下的止损手段）。
+盘前 09:15 前、收盘 15:00 后也拒（item 88 P1-3：`order.cancel_closed`）；
+午休 11:30–13:00 按「收单排队」口径可撤（排队，13:00 生效）。
 """
 from __future__ import annotations
 
@@ -163,9 +164,9 @@ async def test_cancel_blocked_in_auction_locks(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("hh", "mm"), [(9, 19), (9, 25), (15, 30)])
+@pytest.mark.parametrize(("hh", "mm"), [(9, 19), (9, 25), (12, 0)])
 async def test_cancel_allowed_outside_auction_locks(hh: int, mm: int) -> None:
-    """锁定期外（含 09:25 定价后、收盘后）撤单照常——held 下的单也能撤。"""
+    """锁定期外（09:25 定价后、午休排队）撤单照常——held 下的单也能撤。"""
     repo, _ = _setup()
     placed_at = _at(10, 0)
     await place_order(repo, _market(placed_at), _settings(), _held(quota=10), now=placed_at)
@@ -180,6 +181,22 @@ async def test_cancel_allowed_outside_auction_locks(hh: int, mm: int) -> None:
         now=_at(hh, mm),
     )
     assert repo.orders[order.id].status.value == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_cancel_rejected_after_close() -> None:
+    """15:00 收盘后撤单关闭（item 88 P1-3：order.cancel_closed），委托保持原状。"""
+    repo, _ = _setup()
+    placed_at = _at(10, 0)
+    await place_order(repo, _market(placed_at), _settings(), _held(quota=10), now=placed_at)
+    order = next(iter(repo.orders.values()))
+
+    with pytest.raises(Conflict) as excinfo:
+        await cancel_order(
+            repo, _settings(), order.id, reason="收盘后补撤", agent_id=None, now=_at(15, 30)
+        )
+    assert excinfo.value.code == "order.cancel_closed"
+    assert repo.orders[order.id].status.value == "submitted"
 
 
 @pytest.mark.asyncio

@@ -210,35 +210,56 @@ class LiquidateAccountAtMarket:
         不撤的话账户归档后委托仍在队列里，matcher 照样能成交——钱已经退回本金池，
         成交会把 cash 打成负数。账务与 `orders.cancel_order` 同一套：买解冻资金、
         卖解冻数量。
+
+        **分页撤到没有在途委托为止**（item 88 P1-2）：`list_orders` 默认只返回
+        100 张，退赛账户挂单超过 100 张时，第 101 张起会留在队列里、归档后继续
+        被撮合。每批撤完再查下一批，直到查不到 `submitted/partial`。
         """
         cancelled = 0
-        for order in await self.repo.list_orders(
-            account.id, statuses=[OrderStatus.SUBMITTED, OrderStatus.PARTIAL]
-        ):
-            current = await self.repo.get_order_for_update(order.id)
-            if current is None or current.status not in (
-                OrderStatus.SUBMITTED,
-                OrderStatus.PARTIAL,
-            ):
-                continue
-            if current.side is Side.BUY:
-                account.frozen_cash = money(
-                    max(ZERO, account.frozen_cash - current.frozen_remaining())
+        while True:
+            batch = await self.repo.list_orders(
+                account.id,
+                statuses=[OrderStatus.SUBMITTED, OrderStatus.PARTIAL],
+                limit=200,
+            )
+            if not batch:
+                break
+            progressed = 0
+            for order in batch:
+                current = await self.repo.get_order_for_update(order.id)
+                if current is None or current.status not in (
+                    OrderStatus.SUBMITTED,
+                    OrderStatus.PARTIAL,
+                ):
+                    continue
+                if current.side is Side.BUY:
+                    account.frozen_cash = money(
+                        max(ZERO, account.frozen_cash - current.frozen_remaining())
+                    )
+                else:
+                    position = await self.repo.get_position(
+                        account.id, current.code, for_update=True
+                    )
+                    if position is not None:
+                        position.frozen_qty = max(
+                            0, position.frozen_qty - current.remaining_qty
+                        )
+                        await self.repo.save_position(position)
+                reason = f"{self.note or '账户收口'}：撤在途委托"
+                current.status = OrderStatus.CANCELLED
+                current.cancelled_at = at
+                current.reason = (
+                    f"{current.reason} | {reason}" if current.reason else reason
                 )
-            else:
-                position = await self.repo.get_position(account.id, current.code, for_update=True)
-                if position is not None:
-                    position.frozen_qty = max(0, position.frozen_qty - current.remaining_qty)
-                    await self.repo.save_position(position)
-            reason = f"{self.note or '账户收口'}：撤在途委托"
-            current.status = OrderStatus.CANCELLED
-            current.cancelled_at = at
-            current.reason = f"{current.reason} | {reason}" if current.reason else reason
-            await self.repo.save_order(current)
-            event = order_event(current, as_of=at, reason=reason)
-            if event is not None:
-                await self.repo.emit(event)
-            cancelled += 1
+                await self.repo.save_order(current)
+                event = order_event(current, as_of=at, reason=reason)
+                if event is not None:
+                    await self.repo.emit(event)
+                cancelled += 1
+                progressed += 1
+            # 一批里一张都没撤成（全部已被并发撤掉/状态变化）就没有下一批可撤了
+            if progressed == 0:
+                break
         return cancelled
 
 

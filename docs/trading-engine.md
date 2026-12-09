@@ -173,6 +173,8 @@ sequenceDiagram
 
 > 铁律：**缺盘口只跳过、不成交，绝不拿「现价」兜底**。停牌/涨停封死时一侧五档为空 → 按「无对手盘」返回，**不拿 0 当价格**。
 
+**归档账户不撮合**：`_apply` 在账户行锁内发现 `account.archived` → 按撤单同一套账务解冻（买解冻资金、卖解冻数量）并把委托置 `cancelled`（reason「账户已归档，委托作废」），不产生成交。归档前置闸门（有持仓/在途委托拒归档）挡的是新残留，这一层挡的是历史残留与竞态：钱已退回本金池，再成交会把 `cash` 打成负数。
+
 #### 行情身份护栏（2026-12-04 600459 串号事故的治本闸）
 
 竞价时段单只行情曾经把 600459 的委托按 600601 的昨收算板、按 600601 的买一成交。
@@ -196,7 +198,8 @@ sequenceDiagram
 
 ### 4.1 触发引擎（服务端保护单，S1）
 
-一轮 `_run_once` 的顺序是：`in_session → roll_t1 → TriggerEngine.run_once(now) → list_open_orders → 逐单 apply`。
+一轮 `_run_once` 的顺序是：`roll_t1 → in_session → TriggerEngine.run_once(now) → list_open_orders → 逐单 apply`。
+T+1 解锁是日初作业，不再与连续竞价共用同一道时段闸：09:15–09:30 不撮合，但解锁必须在 09:25 竞价结算之前完成（否则 09:30 首次 roll 看到竞价买入会整账户跳过，隔夜持仓全天不可卖）。`roll_t1` 自带「09:15 起 / 交易日 / 按日幂等」判断，`_run_once` 每轮无条件调用。
 触发引擎只做「评估 + 认领 + 下子单」，不碰撮合；子卖单和普通单一样入队，下一轮（或同一轮排在后面的队列）按五档成交。
 
 - **评估**：只扫 `status=armed` 的触发单，用 `quote.as_of` 判新鲜度（> `risk_quote_max_age_seconds` → `quote.stale`）、`trade_date` 判当日；条件成立才进入认领。
@@ -320,7 +323,7 @@ flowchart TD
 | 印花税 | 仅卖出 0.05% | `stamp_tax()` |
 | 过户费 | 双边 0.001% | `transfer_fee()` |
 | 金额取整 | 一律 `Decimal` 按「分」`ROUND_HALF_UP` | `money()` |
-| T+1 | 买入当天 `qty_available` 不变，隔日结算放开 | `roll_to_t1()` |
+| T+1 | 买入当天 `qty_available` 不变，隔日结算放开 | `roll_t1()` |
 | 均价 | `cost = (旧均价×旧量 + 价格×量 + 费用) / 新量` | `apply_buy()` |
 
 ### 成交对资金的净影响（`cash_delta`）

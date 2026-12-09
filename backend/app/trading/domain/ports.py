@@ -260,6 +260,27 @@ class TradingRepository(Protocol):
 
     async def save_position(self, position: Position) -> None: ...
 
+    async def update_position_last_price(
+        self, account_id: UUID, code: str, price: Decimal
+    ) -> None:
+        """只更新 `last_price` 一列（pulse mark-to-market 用）。
+
+        `save_position` 是整行绝对写：pulse 每 5 分钟拿「读到的旧持仓对象」整行
+        回写，会抹掉并发成交写入的 `qty_total/cost_price`（item 88 P1-4）。
+        盯市只该动 `last_price`，用定向 UPDATE。
+        """
+        ...
+
+    async def update_position_available(
+        self, account_id: UUID, code: str, qty_available: int
+    ) -> None:
+        """只更新 `qty_available` 一列（T+1 解锁用）。
+
+        `roll_t1` 同理：它只该放开可卖数量，整行回写会覆盖并发成交对
+        `qty_total/cost_price/frozen_qty` 的修改。
+        """
+        ...
+
     # 委托
     async def add_order(self, order: Order) -> Order: ...
 
@@ -414,8 +435,24 @@ class TradingRepository(Protocol):
     async def add_roll(self, roll: T1Roll) -> T1Roll: ...
 
     async def count_trades(
-        self, account_id: UUID, trade_date: date, *, side: Side | None = None
-    ) -> int: ...
+        self,
+        account_id: UUID,
+        trade_date: date,
+        *,
+        side: Side | None = None,
+        before: datetime | None = None,
+    ) -> int:
+        """当日成交笔数；`before` 只数该时刻之前的成交（T+1 漏跑判据用）。"""
+        ...
+
+    async def buy_qty_by_code(self, account_id: UUID, trade_date: date) -> dict[str, int]:
+        """当日买入成交数量按证券汇总（T+1 解锁用）。
+
+        当天买入的股票当天不可卖（T+1）。解锁必须按「总量 − 当日买入量」逐票放开，
+        不能直接 `qty_available = qty_total`——调度漏跑、解锁推迟到 09:25 竞价结算
+        之后时，竞价买入的部分也会被错误放成可卖。
+        """
+        ...
 
     async def count_orders_since(
         self, account_id: UUID, since: datetime, *, until: datetime | None = None

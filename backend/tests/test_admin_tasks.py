@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from typing import Any
@@ -935,10 +936,25 @@ def test_scheduler_writes_history_for_manual_and_scheduled_runs() -> None:
     assert "upstream timeout" in history.finished_calls[-1]["error"]
 
 
+class _EmptyRepo:
+    """收盘后的 run_once 只做 T+1 解锁兜底（item 88 P1-1）：无账户即无操作。"""
+
+    async def list_accounts(self):
+        return []
+
+    async def commit(self) -> None:
+        pass
+
+
+@asynccontextmanager
+async def _empty_repo_scope():
+    yield _EmptyRepo()
+
+
 def test_matcher_run_once_writes_history_and_conflicts_when_running() -> None:
     history = FakeHistory()
     matcher = OrderMatcher(
-        repo_scope=lambda: None,  # type: ignore[arg-type]  # 非交易时段用不到仓储
+        repo_scope=_empty_repo_scope,  # T+1 解锁会碰仓储，其余撮合路径不跑
         market=None,  # type: ignore[arg-type]
         settings=settings,
         history=history,

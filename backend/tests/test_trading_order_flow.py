@@ -161,6 +161,16 @@ class FakeRepo:
     async def save_position(self, position: Position) -> None:
         self.positions[(position.account_id, position.code)] = position
 
+    async def update_position_last_price(self, account_id, code, price) -> None:
+        position = self.positions.get((account_id, code))
+        if position is not None:
+            position.last_price = price
+
+    async def update_position_available(self, account_id, code, qty_available) -> None:
+        position = self.positions.get((account_id, code))
+        if position is not None:
+            position.qty_available = qty_available
+
     async def add_order(self, order: Order) -> Order:
         order.id = self._next_order_id
         self._next_order_id += 1
@@ -353,14 +363,26 @@ class FakeRepo:
         self.breakers[breaker_id] = cleared  # 假仓储也要真的落库，否则「解除后可再买」测不出来
         return cleared
 
-    async def count_trades(self, account_id: UUID, trade_date: date, *, side=None) -> int:
+    async def count_trades(self, account_id: UUID, trade_date: date, *, side=None, before=None) -> int:
         return sum(
             1
             for t in self.trades
             if t.account_id == account_id
             and (side is None or t.side is side)
+            and (before is None or t.traded_at < before)
             and t.traded_at.date() == trade_date
         )
+
+    async def buy_qty_by_code(self, account_id: UUID, trade_date: date) -> dict[str, int]:
+        bought: dict[str, int] = {}
+        for t in self.trades:
+            if (
+                t.account_id == account_id
+                and t.side is Side.BUY
+                and t.traded_at.date() == trade_date
+            ):
+                bought[t.code] = bought.get(t.code, 0) + t.qty
+        return bought
 
     async def add_audit(self, record) -> None:
         self.audits.append(record)
@@ -490,6 +512,60 @@ async def test_place_sell_freezes_position_qty():
     assert repo.positions[(PERSONAL_ACCOUNT_ID, "600000")].frozen_qty == 0
 
 
+# ------------------------------------------- 统一交易窗口闸门（item 88 P1-3）
+
+PRE_OPEN = datetime(2026, 11, 19, 8, 0, tzinfo=CN_TZ)
+LUNCH = datetime(2026, 11, 19, 12, 0, tzinfo=CN_TZ)
+AFTER_CLOSE = datetime(2026, 11, 19, 15, 1, tzinfo=CN_TZ)
+SATURDAY = datetime(2026, 11, 21, 10, 0, tzinfo=CN_TZ)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("moment", [PRE_OPEN, AFTER_CLOSE, SATURDAY])
+async def test_place_rejected_outside_trading_window(moment):
+    """盘前 / 收盘后 / 非交易日：统一拒单 `order.session_closed`，不入队不冻结。"""
+    repo, market = _setup()
+    with pytest.raises(Conflict) as exc:
+        await place_order(repo, market, _settings(), _buy(100), now=moment)
+    assert exc.value.code == "order.session_closed"
+    assert repo.orders == {}
+    assert repo.accounts[PERSONAL_ACCOUNT_ID].frozen_cash == Decimal("0.00")
+
+
+@pytest.mark.asyncio
+async def test_place_at_lunch_is_accepted_and_queued():
+    """午休 11:30–13:00 收单排队：委托入队并冻结，13:00 起参与连续竞价。"""
+    repo, _ = _setup()
+    market = FakeMarket(replace(_quote(), as_of=LUNCH))
+    result = await place_order(repo, market, _settings(), _buy(100), now=LUNCH)
+    assert result.fact["status"] == "submitted"
+    assert repo.orders[1].auction_pending is False
+    assert repo.accounts[PERSONAL_ACCOUNT_ID].frozen_cash > 0
+
+
+@pytest.mark.asyncio
+async def test_cancel_rejected_after_close_but_allowed_at_lunch():
+    repo, market = _setup()
+    await place_order(repo, market, _settings(), _buy(100), now=NOW)
+    with pytest.raises(Conflict) as exc:
+        await cancel_order(repo, _settings(), 1, now=AFTER_CLOSE)
+    assert exc.value.code == "order.cancel_closed"
+    assert repo.orders[1].status is OrderStatus.SUBMITTED
+
+    await cancel_order(repo, _settings(), 1, now=LUNCH)
+    assert repo.orders[1].status is OrderStatus.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_matcher_force_session_bypasses_window_gates():
+    """本地演示开关：撮合不看墙钟，下单/撤单也不看，否则演示模式下委托进不来。"""
+    repo, market = _setup()
+    settings = Settings(dev_principal_id=OWNER_PRINCIPAL_ID, matcher_force_session=True)
+    await place_order(repo, market, settings, _buy(100), now=PRE_OPEN)
+    await cancel_order(repo, settings, 1, now=AFTER_CLOSE)
+    assert repo.orders[1].status is OrderStatus.CANCELLED
+
+
 @pytest.mark.asyncio
 async def test_reject_when_cash_insufficient_and_audit_rejected():
     repo, market = _setup(cash="500.00")
@@ -598,7 +674,12 @@ async def test_roll_t1_unlocks_once_per_day():
 
 
 @pytest.mark.asyncio
-async def test_roll_t1_skips_when_buy_filled_today():
+async def test_roll_t1_late_run_unlocks_overnight_only():
+    """解锁时点后才补跑（如 10:30）：只放隔夜部分，当日买入继续锁（T+1 不破）。
+
+    item 88 P1-1：解锁口径是 `qty_available = qty_total − 当日买入数量`（逐票）。
+    500 股里 200 股是今天 10:00 买的，补跑只能放 300 股。
+    """
     repo = FakeRepo()
     repo.add_account(Account(id=None, principal_id=OWNER_PRINCIPAL_ID))
     repo.positions[(PERSONAL_ACCOUNT_ID, "600000")] = Position(
@@ -607,14 +688,40 @@ async def test_roll_t1_skips_when_buy_filled_today():
 
     class _Trade:
         account_id = PERSONAL_ACCOUNT_ID
+        code = "600000"
+        qty = 200
         side = Side.BUY
         traded_at = datetime(2026, 11, 19, 10, 0, tzinfo=CN_TZ)
 
     repo.trades.append(_Trade())
-    morning = datetime(2026, 11, 19, 10, 30, tzinfo=CN_TZ)
-    results = await roll_t1(repo, calendar=None, now=morning, force_session=True)
+    late = datetime(2026, 11, 19, 10, 30, tzinfo=CN_TZ)
+    results = await roll_t1(repo, calendar=None, now=late, force_session=True)
+    assert results == [{"account_id": PERSONAL_ACCOUNT_ID, "status": "done"}]
+    assert repo.positions[(PERSONAL_ACCOUNT_ID, "600000")].qty_available == 300
+
+
+@pytest.mark.asyncio
+async def test_roll_t1_skips_when_buy_before_unlock():
+    """09:15 解锁时点之前出现买入成交 = 成交时间异常：不冒险中途解锁，记 t1.missed。"""
+    repo = FakeRepo()
+    repo.add_account(Account(id=None, principal_id=OWNER_PRINCIPAL_ID))
+    repo.positions[(PERSONAL_ACCOUNT_ID, "600000")] = Position(
+        account_id=PERSONAL_ACCOUNT_ID, code="600000", qty_total=500, qty_available=0
+    )
+
+    class _Trade:
+        account_id = PERSONAL_ACCOUNT_ID
+        code = "600000"
+        qty = 100
+        side = Side.BUY
+        traded_at = datetime(2026, 11, 19, 9, 10, tzinfo=CN_TZ)
+
+    repo.trades.append(_Trade())
+    late = datetime(2026, 11, 19, 10, 30, tzinfo=CN_TZ)
+    results = await roll_t1(repo, calendar=None, now=late, force_session=True)
     assert results == [{"account_id": PERSONAL_ACCOUNT_ID, "status": "skipped"}]
     assert repo.positions[(PERSONAL_ACCOUNT_ID, "600000")].qty_available == 0
+    assert repo.rolls[(PERSONAL_ACCOUNT_ID, TODAY)].skip_reason == "t1.missed"
 
 
 # --------------------------------------------------------------------- mandate 前置风控
@@ -1277,7 +1384,7 @@ async def test_place_and_cancel_echo_account_dimension():
     assert result.fact["account"]["contest_id"] == 1
 
     cancelled = await cancel_order(
-        repo, _settings(), result.fact["id"], principal_id=OWNER_PRINCIPAL_ID, agent_id=TRADING_AGENT_ID, account_id=CONTEST_ACCOUNT_ID
+        repo, _settings(), result.fact["id"], principal_id=OWNER_PRINCIPAL_ID, agent_id=TRADING_AGENT_ID, account_id=CONTEST_ACCOUNT_ID, now=NOW
     )
     assert cancelled.fact["account_id"] == CONTEST_ACCOUNT_ID
     assert cancelled.fact["source"] == "contest"

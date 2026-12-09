@@ -419,6 +419,24 @@ class ArchiveAccount:
             raise NotFound("账户不存在", code="account.not_found")
         if account.archived:
             return ArchiveOutcome(account=account, refunded=Decimal(0))
+        # 前置闸门（item 88 P1-5）：`refund_archived_account` 只退可用现金，持仓市值
+        # 和在途冻结会留在归档账户里再也出不来；残留委托还会被 matcher 继续撮合。
+        # 管理员归档与 owner 自助归档共用这一道闸，不允许绕过。
+        positions = await self.repo.list_positions(account_id)
+        open_orders = await self.repo.list_orders(
+            account_id,
+            statuses=[OrderStatus.SUBMITTED, OrderStatus.PARTIAL],
+            limit=1,
+        )
+        if positions or open_orders:
+            raise Conflict(
+                "账户还有持仓或未成交委托，请先平仓、撤单后再归档",
+                code="account.has_open_exposure",
+                detail={
+                    "positions": len(positions),
+                    "open_orders": len(open_orders),
+                },
+            )
         for binding in await self.repo.list_bindings_by_account(account_id):
             await self.repo.save_binding(
                 AccountBinding(
@@ -491,14 +509,14 @@ class DeleteAccount:
 
 @dataclass(slots=True)
 class ArchivePersonalAccount:
-    """owner 自助归档：先收口再归档，钱按既有口径回本金池。
+    """owner 自助归档：比赛账户先拒，其余交给 `ArchiveAccount`（含敞口闸门）。
 
-    与管理员 `ArchiveAccount` 的差别只有前置闸门，不动资金口径：
+    与管理员 `ArchiveAccount` 的差别只有比赛闸门，不动资金口径：
 
     - **比赛账户一律拒绝**（`account.contest_locked`）：比赛还没结束就把本金抽走会
       让榜单与结算对不上，赛后由 `release_contest_account` 统一归档；
-    - **有持仓 / 在途委托一律拒绝**（`account.has_open_exposure`）：`refund_archived_account`
-      只退可用现金，持仓市值和在途冻结会凭空蒸发，所以要求先平仓、撤单；
+    - **有持仓 / 在途委托一律拒绝**（`account.has_open_exposure`）：这道闸门已收进
+      `ArchiveAccount.archive`，管理员归档走同一条路径（item 88 P1-5）；
     - 已归档直接返回（幂等），不重复退款（第二次可用现金已为 0）。
     """
 
@@ -513,23 +531,6 @@ class ArchivePersonalAccount:
                 "比赛账户不能在赛期内归档，赛后由系统统一处理",
                 code="account.contest_locked",
                 detail={"contest_id": str(account.contest_id)},
-            )
-        if account.archived:
-            return ArchiveOutcome(account=account, refunded=Decimal(0))
-        positions = await self.repo.list_positions(account_id)
-        open_orders = await self.repo.list_orders(
-            account_id,
-            statuses=[OrderStatus.SUBMITTED, OrderStatus.PARTIAL],
-            limit=100,
-        )
-        if positions or open_orders:
-            raise Conflict(
-                "账户还有持仓或未成交委托，请先平仓、撤单后再归档",
-                code="account.has_open_exposure",
-                detail={
-                    "positions": len(positions),
-                    "open_orders": len(open_orders),
-                },
             )
         return await ArchiveAccount(self.repo).archive(account_id=account_id)
 

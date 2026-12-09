@@ -331,6 +331,14 @@ async def test_matcher_never_matches_in_auction_even_when_forced(
     from app.trading.application.matching import OrderMatcher
 
     class _ExplodingRepo:
+        # T+1 解锁（item 88 P1-1）在竞价窗口里本来就该跑：允许它读账户列表并提交。
+        # 撮合相关的仓储调用（清竞价标记、读在途委托）仍必须是零次。
+        async def list_accounts(self):
+            return []
+
+        async def commit(self) -> None:
+            pass
+
         async def clear_auction_pending(self, **_kwargs):  # pragma: no cover
             raise AssertionError("竞价窗口不应触碰撮合仓储")
 

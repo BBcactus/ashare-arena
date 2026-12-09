@@ -16,6 +16,7 @@ from decimal import Decimal
 from uuid import UUID
 
 from app.core.config import Settings
+from app.marketdata.domain.trading_days import is_trading_day
 from app.shared.audit.records import FULL_ACCESS, HELD_ACCESS, ORDER_ACCESS_KEY, AuditRecord
 from app.shared.kernel.errors import (
     Conflict,
@@ -572,6 +573,29 @@ async def place_order(
         if not risk_trigger:
             check_auto_level(cmd.auto_level, side=cmd.side, confirmed=cmd.confirmed)
 
+        # ---- 统一交易窗口闸门（item 88 P1-3）----
+        # 口径（docs/trading-rules-reference.md §1）：盘前（<09:15）、收盘（>=15:00）、
+        # 非交易日不接受申报；午休（11:30–13:00）平台收单排队，13:00 起参与连续竞价；
+        # 竞价窗口（09:15–09:30 / 14:57–15:00）收单，由竞价/连续撮合各自处理。
+        # 位置在行情/风控判定之前：时段关着的时候，行情新不新鲜都不该给出「可下单」的错觉。
+        # 保护子单（risk_trigger）同样受这道闸门约束——它是市场事实闸，不是授权闸。
+        # `matcher_force_session` 是本地非交易时段演示开关（默认关）：开着时撮合都不看
+        # 墙钟，下单也要一起放行，否则演示模式下委托根本进不来。
+        if not settings.matcher_force_session and (
+            not window.can_place or not is_trading_day(today)
+        ):
+            raise Conflict(
+                f"当前时段不接受下单（{window.phase.value}）："
+                "盘前 09:15 前、收盘 15:00 后与非交易日暂停申报；"
+                "午休 11:30–13:00 收单排队，13:00 起参与连续竞价",
+                code="order.session_closed",
+                detail={
+                    "phase": window.phase.value,
+                    "trade_date": today.isoformat(),
+                    "as_of": now.isoformat(),
+                },
+            )
+
         if cmd.qty <= 0:
             raise InvalidArgument("申报数量必须为正", code="risk.bad_qty")
         if cmd.price <= 0:
@@ -1100,6 +1124,8 @@ async def cancel_order(
 
     # 撤单时段闸（研究报告 §5.4）：锁定期所有 origin 一律拒，不给 admin 后门。
     # 09:20–09:25 交易所撮合中，撤单不生效；14:57–15:00 收盘集合竞价同理。
+    # 其余时段按统一窗口判 `can_cancel`：盘前 / 收盘后拒绝（order.cancel_closed），
+    # 午休按「收单排队」口径允许（item 88 P1-3）。
     window = order_window(now)
     if window.open_cancel_locked:
         raise Conflict(
@@ -1111,6 +1137,13 @@ async def cancel_order(
         raise Conflict(
             "14:57–15:00 为收盘集合竞价，交易所不接受撤单",
             code="order.closing_auction_cancel_locked",
+            detail={"phase": window.phase.value, "as_of": now.isoformat()},
+        )
+    if not settings.matcher_force_session and not window.can_cancel:
+        raise Conflict(
+            "当前时段不接受撤单：盘前 09:15 前、收盘 15:00 后暂停受理；"
+            "午休 11:30–13:00 可撤（排队，13:00 生效）",
+            code="order.cancel_closed",
             detail={"phase": window.phase.value, "as_of": now.isoformat()},
         )
 

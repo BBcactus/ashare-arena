@@ -839,6 +839,26 @@ class SqlTradingRepository:
         row.cost_price = position.cost_price
         row.last_price = position.last_price
 
+    async def update_position_last_price(
+        self, account_id: UUID, code: str, price: Decimal
+    ) -> None:
+        """定向更新盯市价，不动数量/成本（pulse 并发安全的写入口，item 88 P1-4）。"""
+        await self.session.execute(
+            update(OmsPosition)
+            .where(OmsPosition.account_id == account_id, OmsPosition.code == code)
+            .values(last_price=price)
+        )
+
+    async def update_position_available(
+        self, account_id: UUID, code: str, qty_available: int
+    ) -> None:
+        """定向更新可卖数量，不动总量/成本（T+1 解锁并发安全的写入口，item 88 P1-4）。"""
+        await self.session.execute(
+            update(OmsPosition)
+            .where(OmsPosition.account_id == account_id, OmsPosition.code == code)
+            .values(qty_available=qty_available)
+        )
+
     # ------------------------------------------------------------------ 委托
 
     async def add_order(self, order: Order) -> Order:
@@ -928,6 +948,10 @@ class SqlTradingRepository:
         statuses: list[OrderStatus] | None = None,
         limit: int = 100,
     ) -> list[Order]:
+        # 会话是 autoflush=False：先 flush 本事务里挂起的 `save_order` 改动，再查。
+        # 分页撤销（liquidation._cancel_open_orders）依赖「查到的就是本事务的当前
+        # 视图」——不 flush 的话已撤的委托仍会按旧状态被查回来（item 88 P1-2）。
+        await self.session.flush()
         stmt = select(OmsOrder).where(OmsOrder.account_id == account_id)
         if statuses:
             stmt = stmt.where(OmsOrder.status.in_([str(s) for s in statuses]))
@@ -1525,7 +1549,12 @@ class SqlTradingRepository:
         return roll
 
     async def count_trades(
-        self, account_id: UUID, trade_date: date, *, side: Side | None = None
+        self,
+        account_id: UUID,
+        trade_date: date,
+        *,
+        side: Side | None = None,
+        before: datetime | None = None,
     ) -> int:
         start = to_utc(combine_cn(trade_date, time.min))
         end = to_utc(combine_cn(trade_date + timedelta(days=1), time.min))
@@ -1536,7 +1565,29 @@ class SqlTradingRepository:
         )
         if side is not None:
             stmt = stmt.where(OmsTrade.side == str(side))
+        if before is not None:
+            stmt = stmt.where(OmsTrade.traded_at < to_utc(before))
         return int((await self.session.execute(stmt)).scalar() or 0)
+
+    async def buy_qty_by_code(
+        self, account_id: UUID, trade_date: date
+    ) -> dict[str, int]:
+        """当日买入成交数量按证券汇总（T+1 解锁：当天买入的部分不能变可卖）。"""
+        start = to_utc(combine_cn(trade_date, time.min))
+        end = to_utc(combine_cn(trade_date + timedelta(days=1), time.min))
+        rows = (
+            await self.session.execute(
+                select(OmsTrade.code, func.coalesce(func.sum(OmsTrade.qty), 0))
+                .where(
+                    OmsTrade.account_id == account_id,
+                    OmsTrade.side == str(Side.BUY),
+                    OmsTrade.traded_at >= start,
+                    OmsTrade.traded_at < end,
+                )
+                .group_by(OmsTrade.code)
+            )
+        ).all()
+        return {str(code): int(qty or 0) for code, qty in rows}
 
     async def sum_turnover(self, account_id: UUID, trade_date: date) -> Decimal:
         """当日成交额合计（item 377：`contest.rival_action` 的大额调仓信号）。
