@@ -3430,9 +3430,10 @@ async def rule_remove(
         return _gap(exc)
 
 
-# ---------------------------------------------------------------- 选股 screen 3
-# 三个工具只把请求转给 REST `/api/v1/analysis/screen/*`，不直连数据库：字段口径、
+# ---------------------------------------------------------------- 选股 screen 4
+# 前三个工具只把请求转给 REST `/api/v1/analysis/screen/*`，不直连数据库：字段口径、
 # 空值语义、排序规则与前端完全一致（docs/design/stock-screener-design.md §2.2）。
+# 第四个 `screen_result_submit` 转 agent 侧 `/api/v1/agent/screen/requests/{id}/result`。
 
 
 @server.tool(
@@ -3510,6 +3511,72 @@ async def screen_fields(
     }
     try:
         return await _request("GET", "/api/v1/analysis/screen/fields", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="回传一条「一句话选股请求」的解析结果（human.screen_request 的唯一回传通道）。"
+    "何时用：被 human.screen_request 唤醒时，把 owner 的一句话拆成结构化条件后调用；"
+    "这不是聊天，不要用聊天正文回复，也不要直接返回个股列表（前端拿到 parsed 自己查引擎）。"
+    "先调 screen_fields 确认字段名/类型/算子（ratio 一律小数，0.05=5%），别凭记忆猜。"
+    "参数 request_id：事件 payload 里的 request_id；status：parsed / rejected / failed"
+    "（expired 只能服务端写）。"
+    "query：DSL {where, order_by, limit, …}，与 screen_query 相同；conditions：逐条"
+    "{text, field, op, value} 给人看的解释；unparsed：没识别出的原文片段。"
+    "硬约束：status=rejected 必须给 unparsed（否则 422 screen.unparsed_required）；"
+    "status=parsed 允许 unparsed 非空（部分识别）。禁止把没把握的片段猜成相近条件。"
+    "DSL 不合法会返回 screen.invalid_field/invalid_op/type_mismatch/expr.invalid，"
+    "不落结果不发事件，可改一次再提交。"
+    "重复提交：内容完全相同返回 deduped=true；内容不同返回 409 screen.request_already_parsed；"
+    "请求已过期返回 409 screen.request_expired。"
+)
+async def screen_result_submit(
+    request_id: Annotated[
+        str, Field(description="选股请求 id（human.screen_request payload 里的 request_id）")
+    ],
+    status: Annotated[
+        str,
+        Field(description="parsed / rejected / failed（expired 只能服务端写）"),
+    ],
+    query: Annotated[
+        dict[str, Any] | None,
+        Field(description="选股 DSL（where/order_by/limit），与 screen_query 相同"),
+    ] = None,
+    conditions: Annotated[
+        list[dict[str, Any]] | None,
+        Field(description="逐条条件解释 [{text,field,op,value}]"),
+    ] = None,
+    unparsed: Annotated[
+        list[str] | None,
+        Field(description="未识别片段原文；status=rejected 时必填"),
+    ] = None,
+    confidence: Annotated[
+        float | None,
+        Field(description="解析置信度 0–1", ge=0, le=1),
+    ] = None,
+    note: Annotated[
+        str | None, Field(description="补充说明（≤2000 字）", max_length=2000)
+    ] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "status": status,
+        "conditions": conditions or [],
+        "unparsed": unparsed or [],
+    }
+    for key, value in (
+        ("query", query),
+        ("confidence", confidence),
+        ("note", note),
+    ):
+        if value is not None:
+            body[key] = value
+    try:
+        return await _request(
+            "POST",
+            f"/api/v1/agent/screen/requests/{request_id}/result",
+            json=body,
+        )
     except ArenaError as exc:
         return _gap(exc)
 

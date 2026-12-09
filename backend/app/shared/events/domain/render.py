@@ -436,6 +436,45 @@ def _render_directive(payload: dict[str, Any]) -> tuple[str, str]:
     return title, clip(text, SUMMARY_MAX)
 
 
+_SCREEN_STATUS_LABELS: dict[str, str] = {
+    "pending": "待解析",
+    "parsed": "已解析",
+    "rejected": "未识别",
+    "failed": "解析失败",
+    "expired": "已超时",
+}
+
+
+def _render_screen_request(payload: dict[str, Any]) -> tuple[str, str]:
+    """选股请求：标题带用户原话，摘要写「等 agent 解析」——和聊天指令分开。"""
+    question = _text(payload, "question")
+    title = clip(
+        f"选股请求 · {first_sentence(question, TITLE_MAX - 6)}"
+        if question
+        else "选股请求",
+        TITLE_MAX,
+    )
+    return title, clip(question or "等待 agent 解析成选股条件", SUMMARY_MAX)
+
+
+def _render_screen_result(payload: dict[str, Any]) -> tuple[str, str]:
+    """选股结果：状态 + 条件数/未识别片段数，不展示 DSL 细节。"""
+    status = _text(payload, "status") or "pending"
+    label = _SCREEN_STATUS_LABELS.get(status, status)
+    conditions = payload.get("conditions")
+    unparsed = payload.get("unparsed")
+    detail: list[str] = []
+    if isinstance(conditions, list) and conditions:
+        detail.append(f"{len(conditions)} 条条件")
+    if isinstance(unparsed, list) and unparsed:
+        detail.append(f"未识别 {len(unparsed)} 段")
+    if not detail:
+        note = _text(payload, "note")
+        if note:
+            detail.append(first_sentence(note, SUMMARY_MAX // 2))
+    return clip(f"选股结果 · {label}", TITLE_MAX), clip(_join(*detail) or "—", SUMMARY_MAX)
+
+
 def _render_wake_done(payload: dict[str, Any]) -> tuple[str, str]:
     """一次唤醒的收尾：人指令 > 异常态 > 有产出 > 兜底（就是原 `_wake_title` 的规则）。"""
     origin, state, outcome = _text(payload, "origin"), _text(payload, "state"), _text(payload, "outcome")
@@ -506,6 +545,8 @@ _RENDERERS: dict[str, Renderer] = {
     "agent.agenda_due": _render_agenda_due,
     "agent.self_trigger": _render_self_trigger,
     "human.directive": _render_directive,
+    "human.screen_request": _render_screen_request,
+    "agent.screen_result": _render_screen_result,
     "system.kill_switch": _render_switch,
     "agent.status_changed": lambda p: _render_agent_lifecycle("agent.status_changed", p),
     "agent.unbound": lambda p: _render_agent_lifecycle("agent.unbound", p),

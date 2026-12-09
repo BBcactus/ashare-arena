@@ -11,6 +11,33 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：选股 S4 链路 A——一句话请求状态机 + 两事件 + 用户/agent REST + `screen_result_submit`（2026-12-09）
+
+- **状态机**：`agent/application/screen_requests.py` 实现 `pending → parsed / rejected / expired / failed`。
+  用户 `POST /api/v1/screen/requests` 落 `pending`（`expires_at=now+10min`）并发 `human.screen_request`
+  （P0、定向、`screen-request:{request_id}`）；agent 经 `screen_result_submit` 回传后状态改为
+  `parsed/rejected/failed` 并发 `agent.screen_result`（P2、`wake_agents=False`）。`expired` 只能服务端写：
+  `screen-request-expire` 每 5 分钟扫描过期的 `pending`，不删行。
+- **前端以 `screen_request` 状态为准**（设计 §6.3）：不写 `event_delivery`；事件只落 `event` 供控制台/审计。
+  `GET` 返回 `query/conditions/unparsed/confidence/note`，前端拿 `parsed` 自己调 `POST /analysis/screen/query`。
+- **硬约束**：`rejected` 必须带 `unparsed` 原文（否则 422 `screen.unparsed_required`），`parsed` 允许部分识别；
+  agent 不猜相近条件。`parsed` 成功路径先复用 `analysis` 的 DSL 校验（`screen.invalid_*` 422），不合法不落结果不发事件。
+- **幂等与限流**：`(user_id, client_request_id)` 重复提交返回原请求（`deduped=true`、不重复发事件）；
+  agent 完全相同的重复提交 200 + `deduped=true`，内容不同 409 `screen.request_already_parsed`；
+  每用户每 agent 同时 `pending ≤5`（429 `screen.too_many_pending`），question ≤200 字。
+- **权限**：用户侧校验 agent 属于当前用户名下且 active；agent 侧只能提交 `agent_id == 调用者`；
+  不存在/不属于自己一律 404 `screen.request_not_found`（防枚举）。
+- **表**：迁移 `20261279_screen_request` 建 `screen_request` + 三索引（client 幂等唯一、agent+created、pending 扫描）；
+  存量 `wake_policy.on` 只给仍在收 `human.directive` 的 active agent 回填 `human.screen_request`，不打扰已静默 agent。
+- **接线**：`EVENT_SEVERITY/EVENT_LABELS/EVENT_ORIGINS` 注册两事件（`human.screen_request` P0 自动进默认订阅）；
+  `render.py` 摘要；listener prompt 对 `human.screen_request` 追加固定指令（先 `screen_fields`，只能调
+  `screen_result_submit` 回传，不聊天正文回复）；前端事件目录加两中文标签；`docs/event-catalog.md` / `docs/data-model.md` 同步。
+- **MCP**：`screen_result_submit` 是第 94 个工具，只转 agent 侧 REST；`docs/mcp-tools.md` 与 inventory 同步 93→94。
+- **验证**：`pytest -q -m "not env_data"` 5939 passed / 29 skipped；新增 `tests/test_screen_requests_db.py` 16 例
+  （e2e、幂等、权限、422 参数化、过期扫描、限流、retry、审计）全过；`ruff` 0；`mypy app` 544（与基线同数，
+  新文件 0 error）；`alembic current == heads == 20261279_screen_request`、`alembic check` 无新操作；
+  `python scripts/check_docs.py` 0 error 0 warning；前端 `tsc -b` 通过。
+
 ### ✅ 已落地：选股 S3 引擎 P0——字段目录 / DSL / query / explain / fields（REST + MCP 双访问）（2026-12-09）
 
 - **字段目录**：`analysis/domain/screen_fields.py` 的 `FIELD_SPECS` 45 项（quote 14 / fund 8 / valuation 5 /

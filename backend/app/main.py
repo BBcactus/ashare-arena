@@ -38,9 +38,11 @@ from app.agent.api.mcp_http import app as mcp_app
 from app.agent.api.mcp_http import lifespan as mcp_lifespan
 from app.agent.api.rooms_routes import router as rooms_router
 from app.agent.api.routes import router as agent_router
+from app.agent.api.screen_routes import router as screen_router
 from app.agent.api.tasks_routes import router as tasks_router
 from app.agent.application.context_cleanup import PurgeAgentContext
 from app.agent.application.housekeeping import DispatchMemoryHousekeeping
+from app.agent.application.screen_requests import ExpireScreenRequests
 from app.agent.application.trading_review import DispatchTradingReview
 from app.agent.application.wake import AgendaDispatcher, ExpirePlans
 from app.agent.application.watch_evaluator import EvaluateWatches
@@ -48,6 +50,9 @@ from app.agent.infrastructure.context_cleanup_repository import (
     SqlContextCleanupRepository,
 )
 from app.agent.infrastructure.local_tools import ensure_local_tools_entry
+from app.agent.infrastructure.screen_request_repository import (
+    SqlScreenRequestRepository,
+)
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.agent.infrastructure.trading_review_repository import (
     SqlTradingReviewRepository,
@@ -401,6 +406,12 @@ async def lifespan(app: FastAPI):
         async with session_scope() as session:
             return await ExpirePlans(SqlAgentRepository(session)).execute()
 
+    async def _expire_screen_requests() -> int:
+        async with session_scope() as session:
+            return await ExpireScreenRequests(
+                SqlScreenRequestRepository(session)
+            ).execute()
+
     # watch 评估：观察池命中涨跌停 → market.watch_hit 定向唤醒 owner（只在连续竞价时段跑）
     async def _evaluate_watches() -> dict:
         async with session_scope() as session:
@@ -439,6 +450,8 @@ async def lifespan(app: FastAPI):
     scheduler.add_interval_job("agenda-dispatch", 30.0, _dispatch_agenda)
     scheduler.add_interval_job("wake-reap", 60.0, _reap_wakes)
     scheduler.add_interval_job("plan-expire", 300.0, _expire_plans)
+    # 选股请求 10 分钟 TTL：pending 过期置 expired（不删行），设计 §6.4
+    scheduler.add_interval_job("screen-request-expire", 300.0, _expire_screen_requests)
     if settings.watch_eval_enabled:
         scheduler.add_interval_job(
             "watch-evaluate", settings.watch_eval_interval_seconds, _evaluate_watches
@@ -1068,6 +1081,8 @@ app.include_router(calendar_router)
 app.include_router(rooms_router)
 # agent 任务板（派发/收件箱/接受/拒绝/完成 + owner 可见），见 docs/proposal-agent-collaboration.md §2.4
 app.include_router(tasks_router)
+# 选股请求（一句话 → 结构化条件），设计 design/stock-screener-design.md §6.5
+app.include_router(screen_router)
 app.include_router(listener_router)
 app.include_router(competition_router)
 app.include_router(admin_contest_router)

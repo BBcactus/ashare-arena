@@ -255,6 +255,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 91 | `screen_fields` | category?（quote/flow/valuation/sector/profile）、phase?（P0/P1/P2） | fact.fields[]（name/label/category/type/unit/ops/params/source.column/phase/queryable/sortable/groupable/description）+ count + value_notes |
 | 92 | `screen_query` | **query**（DSL 对象） | fact.trade_date/is_exact_date/data_version/universe_count/matched_count/items[]/pagination/empty_reason（+ group_by 时的 groups[]） |
 | 93 | `screen_explain` | **query**（同一份 DSL） | fact.per_condition[]（index/text/field/passed/missing）、near_miss[]（code/name/failed_condition/actual，≤20，仅顶层 and）、suggested_relaxations[]、universe_count/matched_count/empty_reason |
+| 94 | `screen_result_submit` | **request_id**、**status**（parsed/rejected/failed）、query?（DSL）、conditions?、unparsed?、confidence?、note? | 更新后的 `screen_request` 单条（status/query/conditions/unparsed/…）+ `deduped`；rejected 缺 unparsed 422，内容不同重复提交 409 |
 
 DSL 形状（`query` 的内容）：
 
@@ -474,9 +475,9 @@ P0 常见短语 → 条件（自然语言解析在 agent 侧，工具本身只�
 
 ## 八、工具总数与分组
 
-- 交易 **7** + 行情 **16** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **3** + 分析 **10** + 自省 **5** + 产出 **3** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **93 个**。
-- 93 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 95。
+- 交易 **7** + 行情 **16** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **4** + 分析 **10** + 自省 **5** + 产出 **3** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **94 个**。
+- 94 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 96。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - `/mcp` 与 `/mcp/account` 共用同一份 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` 的 host + `ARENA_MCP_ALLOWED_HOSTS`；裸主机名与带端口两种形式都放行）。Host 不在名单里会返回 `421 Invalid Host header`，这是鉴权之后的传输层拒绝，详见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。

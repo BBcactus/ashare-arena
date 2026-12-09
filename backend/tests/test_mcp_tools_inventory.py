@@ -43,7 +43,8 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: （龙虎榜营业部画像 / 历史日期扩展进已有 dragon_tiger_get 的 view，不增工具）。
 #: 2026-12-09 选股引擎 S3：screen_fields / screen_query / screen_explain：90 → 93
 #: （MCP 只转 REST /api/v1/analysis/screen/*，不直连数据库）。
-EXPECTED_TOOL_COUNT = 93
+#: 2026-12-09 选股 S4：screen_result_submit（human.screen_request 的唯一回传通道）：93 → 94。
+EXPECTED_TOOL_COUNT = 94
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -117,6 +118,8 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "screen_fields": ("GET", "/api/v1/analysis/screen/fields"),
     "screen_query": ("POST", "/api/v1/analysis/screen/query"),
     "screen_explain": ("POST", "/api/v1/analysis/screen/explain"),
+    # 选股 S4：agent 回传一句话请求的解析结果（只转 agent 侧 REST）
+    "screen_result_submit": ("POST", "/api/v1/agent/screen/requests/{request_id}/result"),
 }
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
@@ -132,6 +135,7 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "sector_members_get": {"code": "BK0475"},
     "sector_profile_get": {"code": "BK0475"},
     "sector_flow_history_get": {"code": "BK0475"},
+    "screen_result_submit": {"request_id": "test-request", "status": "parsed"},
     "seal_snapshot_get": {"code": "002199"},
     "agenda_done": {"agenda_id": 1},
     "note_add": {"claim": "缩量回踩", "evidence": "stub", "confidence": 0.5},
@@ -223,7 +227,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 93
+    assert EXPECTED_TOOL_COUNT == 94
 
 
 async def test_all_new_tools_registered() -> None:
@@ -262,6 +266,7 @@ async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder
         slug=required.get("slug"),
         account_id=required.get("account_id"),
         rule_id=required.get("rule_id"),
+        request_id=required.get("request_id"),
     )
     assert calls.calls[-1]["method"] == method
     assert calls.calls[-1]["path"] == path

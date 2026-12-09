@@ -1613,7 +1613,32 @@ updated_at      timestamptz
 ```
 > 状态机只有 `pending → accepted → done` 与 `pending → declined`；`failed` 由超时/异常收尾。状态变更用 CAS（`UPDATE … WHERE status = 期望值`）防并发重复接受。任务**不携带权限**：派发事件 `origin=agent:{from}`，目标会话仍是 `held`，交易仍按目标自己的 mandate 与 `agent.autoexec_enabled`。配额按上海自然日：发送 3 / 接收 10 / 同一对 5（`Settings.task_*_per_day`）。owner 通过 `/my/agents/{id}/tasks` 只读查看，不能代 agent 回执。
 
+### screen_request（一句话选股请求，S4）
+```
+screen_request      -- 人一句话 → agent 解析 → 结构化条件；前端以本表状态为准
+id                bigint PK
+request_id        uuid UNIQUE     -- 对外 id；dedupe `screen-request:{request_id}`
+user_id           uuid            -- 发起人
+agent_id          uuid            -- 目标 agent（必须属于该 user 且 active）
+question          text            -- 原文，≤200 字
+client_request_id text            -- 客户端幂等键，可空
+status            text default 'pending' -- pending / parsed / rejected / expired / failed
+parsed            jsonb           -- 解析结果 {query, conditions, unparsed, confidence, note}
+parse_error       jsonb           -- 422 详情（invalid_field / unparsed_required …）
+wake_id           bigint          -- 入队后的 wake_queue.id，可空
+event_id          bigint          -- human.screen_request 的 event.id
+created_at        timestamptz
+updated_at        timestamptz
+expires_at        timestamptz     -- POST 时 now()+10min
+索引 ux_screen_request_client (user_id, client_request_id) UNIQUE WHERE client_request_id IS NOT NULL
+索引 ix_screen_request_agent_created (agent_id, created_at DESC)
+索引 ix_screen_request_pending (status, expires_at) WHERE status = 'pending'
+检查 status ∈ 五态
+```
+> `expired` 只能服务端写：`screen-request-expire` 每 5 分钟把 `pending` 且过 `expires_at` 的行置 `expired`（不删行）。agent 只能提交 `parsed/rejected/failed`；`rejected` 必须带 `unparsed` 原文（否则 422），`parsed` 允许部分未识别。回传成功后发 `agent.screen_result`（P2，`wake_agents=False`），前端轮询本表而不是 `event_delivery`。
+
 ### chat_room_attachment / dm_attachment（附件）
+
 ```
 chat_room_attachment -- 群聊消息附件（P2）
 id              bigint PK

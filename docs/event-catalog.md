@@ -74,7 +74,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 
 归档先撤销绑定再发布 `kind=account_archived`；此时账户查询通常返回空集，事实仍保留。金额字符串以分为精度，`amount` 可为 null。[归档顺序](../backend/app/trading/application/binding.py) · [资金事件构造](../backend/app/shared/events/domain/capital_changed.py)
 
-### agent（11 类）
+### agent（12 类）
 
 | type | 中文名 | 级别 | 生产者与触发条件 | payload 主要字段 | 唤醒候选 | dedupe_key |
 |---|---|---|---|---|---|---|
@@ -88,6 +88,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py]
 | `agent.task_assigned` | 收到任务 | P2 | `AssignTask` 成功派单 | `agent_id, target_agent_id, task_id, from_agent_id, title, depth, deadline` | 接单 Agent，默认订阅 | `task-assigned:{task_id}` |
 | `agent.task_status` | 任务回执 | P2 | 接单方接受、拒绝或完成任务时发送状态回执 | `agent_id, target_agent_id, task_id, status, by_agent_id` | 发起方 Agent，默认未订阅 | `task-status:{task_id}:{status}` |
 | `agent.reply` | Agent 回复 | P2 | `AppendTurnEvents` 物化完一轮回复（单聊 `chat_message` / 群聊 `chat_room_message`）后，用同一个 session 发布；`wake_agents=False`，不唤醒任何 Agent | `agent_id, agent_name?, batch_id, message_id, room_id?, room_name?, content, content_format, mentions, reply_to?, truncated?, thinking_summary?, tool_summary?` | 无（`wake_agents=False`，只供投递账本与外部通道消费） | `reply:{agent_id}:{batch_id}` |
+| `agent.screen_result` | 选股结果 | P2 | `SubmitScreenResult` 收到 agent 对 `human.screen_request` 的结构化回传（`screen_result_submit`）；落 `screen_request.parsed` 后发布，`wake_agents=False`，前端以请求状态为准 | `request_id, agent_id, user_id, status, query, conditions, unparsed, confidence, note, responded_at` | 无（`wake_agents=False`，只落事件供控制台/审计；前端轮询 `screen_request`） | `screen-result:{request_id}` |
 | `agent.proactive_glance` | 主动看盘 | P2 | `ProactiveGlance` 在交易日 09:50–11:20、13:00–14:50 对 active Agent 抽签（右端不含）。默认每 60 秒一拍、均值 90 分钟，间隔 ≥ 30 分钟，当日最多 3 条（`PROACTIVE_GLANCE_DAILY_CAP` 可调，见 [配置](agent-wake-flow.md)），有待处理唤醒即跳过 | `agent_id, target_agent_id, kind, reason, as_of, daily_used, daily_cap, mean_interval_minutes` | 目标 Agent，默认订阅 | `proactive_glance:{agent}:{yyyyMMddTHHmmss}` |
 
 生命周期操作的 `origin` 为 `user:{owner_user_id}`，缺 owner 时为 `owner`。议程和主动看盘写 `scheduler`，自建/派单/回执/配置申请写 `agent:{发起动作的 Agent}`。`agent.config_changed` 是必订类型，`subscribe_update` 删除全部覆盖它的 pattern 触发必订校验错误。Listener 按 `rebuild_key` 决定会话复用，`rebuild_required` 记录本次变更属性。[生命周期与档案](../backend/app/identity/application/agents.py) · [订阅写入](../backend/app/shared/events/application/subscription.py) · [盯盘写入](../backend/app/agent/application/watchlist.py) · [后台配置](../backend/app/agent/application/admin_agent_ops.py) · [议程与自建](../backend/app/agent/application/wake.py) · [任务](../backend/app/agent/application/tasks.py) · [主动看盘](../backend/app/identity/application/proactive_glance.py) · [配置申请](../backend/app/identity/application/config_requests.py)
@@ -174,16 +175,17 @@ Agent 用 `wake_schedule` 声明带 `event_type` 和 `due_at` 的议程，`agend
 
 报名及开赛下发路径会把 `contest.joined`、`contest.entry_approved`、`contest.withdrawn`、`contest.eliminated`、`contest.finished`、`contest.cancelled` 以及赛事事件源四类（`session_open` / `session_close` / `rank_moved` / `rival_action`）补入有关 Agent 的订阅；下发规则时还补 `contest.announced`。实际投递仍按每种事件上表的受众与 `where` 过滤。赛事事件源四类每日由定时作业触发（开盘 09:15 / 收盘 15:10），`origin=scheduler`，走定向投递（`target_agent_id`）不广播。
 
-### human（1 类）/ room（3 类）
+### human（2 类）/ room（3 类）
 
 | type | 中文名 | 级别 | 触发条件 | payload 主要字段 | 唤醒候选 | dedupe_key |
 |---|---|---|---|---|---|---|
 | `human.directive` | 人工指令 | P0 | `SendDirective` 收到单聊指令；`SendRoomMessage` 在 mention 模式处理 `@名字` 或 `@all`，在 digest 模式处理显式单人点名 | 单聊 `target_agent_id, message_id, content, batch_id, client_message_id, attachments`；群聊带 `target_agent_id, message_id, content, batch_id, client_message_id, room_id, room_name, members, room_context` | 定向至收信 Agent。单聊同类已排队时合并；群聊 P0 逐个投递 | 单聊 `directive:{message_id}`；群聊 `room-directive:{message_id}:{agent}` |
+| `human.screen_request` | 选股请求 | P0 | `CreateScreenRequest` 收到用户在选股页的一句话请求（`POST /screen/requests`）；落 `screen_request(pending)` 后发布，10 分钟过期 | `request_id, agent_id, target_agent_id, user_id, question, hint_trade_date?, client_request_id?, reply_tool=screen_result_submit, field_catalog_tool=screen_fields, expires_at` | 定向至目标 Agent；必须用 `screen_result_submit` 回传，不用聊天正文 | `screen-request:{request_id}` |
 | `room.digest` | 群聊摘要 | P2 | digest 模式里人的消息，向未收到本条 P0 的成员生成摘要；`@all` 走摘要。Agent 的回帖不会触发摘要 | `target_agent_id, room_id, room_name, members, message_id, summary, room_context, batch_id, window, window_seconds, reply_expectation` | 定向至相应成员，仍须订阅 `room.digest` | `room-digest:{room_id}:{agent}:{window}` |
 | `room.message` | 群聊消息 | P1 | Agent 在房间里的回复（`AppendRoomAgentReply`），正文没有 `@` 房内其他成员 | `room_id, room_name, message_id, from_agent_id, content, batch_id` | **不唤醒**：发布时 `wake_agents=False`，只落库等对方下次醒来一起读 | `room-message:{message_id}` |
 | `room.mention` | 群聊 @ | P0 | Agent 的回复点了房内其他成员的名字，或 Agent 主动 `event_create`（带 `room_id` 与正文）经 `CreateRoomMention` 发起 | `target_agent_id, room_id, room_name, message_id, members, from_agent_id, from_agent_name, to_agent_ids, content, batch_id` | 定向至被 @ 的 Agent（发送者自己被 `targeted_away` 挡掉），仍须订阅 `room.mention` | `room-mention:{message_id}:{agent}` |
 
-单聊 `origin=human:{agent_id}`，`human.directive` 与 `room.digest` 写 `human:room`；`room.message` / `room.mention` 是 **agent 自己产的**，写 `agent:{发送者}`。摘要先按房间配置（10 分钟或 1 小时）查最近已收到摘要事件的 Agent，再按 `window = floor(epoch_seconds / window_seconds)` 生成幂等键。发布侧对同一 Agent 的已排队同类型摘要合并（即使来自其他房间），认领还会检查适用的日 token 限额。[单聊发布](../backend/app/agent/application/chat.py) · [群聊发布](../backend/app/agent/application/rooms.py)
+单聊 `origin=human:{agent_id}`，`human.directive` / `human.screen_request` / `room.digest` 写 `human:room`；`room.message` / `room.mention` 是 **agent 自己产的**，写 `agent:{发送者}`。摘要先按房间配置（10 分钟或 1 小时）查最近已收到摘要事件的 Agent，再按 `window = floor(epoch_seconds / window_seconds)` 生成幂等键。发布侧对同一 Agent 的已排队同类型摘要合并（即使来自其他房间），认领还会检查适用的日 token 限额。[单聊发布](../backend/app/agent/application/chat.py) · [群聊发布](../backend/app/agent/application/rooms.py)
 
 **群聊事件的两条口径**（`docs/design/agent-room-event-hub.md` §3.5 / S1）：
 
@@ -222,8 +224,8 @@ Agent 用 `wake_schedule` 声明带 `event_type` 和 `due_at` 的议程，`agend
 
 ## 订阅关系速查
 
-- **默认 P0** 包括 `risk.stop_loss`、`risk.anomaly_pause`、`risk.daily_loss_limit`、`agent.deleted`、`system.kill_switch`、`contest.eliminated`、`human.directive`、`room.mention`。这些类型在新 Agent 的通用默认策略中，写策略时强制保留的类型为 `agent.config_changed`。发布按该 Agent 当时实际保存的 policy 匹配。[默认策略](../backend/app/shared/events/domain/defaults.py)
-  **存量 Agent 注意**：`room.mention` 是后加进 `P0_SUBSCRIPTIONS` 的，已存在的 `wake_policy` 行不会自动补订；没订阅的 Agent 收不到 @（事件照常落库、回执里出现在 `skipped`，原因 `unsubscribed`）。查订阅用管理端订阅清单，补订走 `subscribe_update`。
+- **默认 P0** 包括 `risk.stop_loss`、`risk.anomaly_pause`、`risk.daily_loss_limit`、`agent.deleted`、`system.kill_switch`、`contest.eliminated`、`human.directive`、`human.screen_request`、`room.mention`。这些类型在新 Agent 的通用默认策略中，写策略时强制保留的类型为 `agent.config_changed`。发布按该 Agent 当时实际保存的 policy 匹配。[默认策略](../backend/app/shared/events/domain/defaults.py)
+  **存量 Agent 注意**：`room.mention` 是后加进 `P0_SUBSCRIPTIONS` 的，已存在的 `wake_policy` 行不会自动补订；没订阅的 Agent 收不到 @（事件照常落库、回执里出现在 `skipped`，原因 `unsubscribed`）。查订阅用管理端订阅清单，补订走 `subscribe_update`。`human.screen_request` 同理，迁移 `20261279_screen_request` 只给**仍在收 `human.directive` 的 active Agent** 补订，避免给已静默的 Agent 加噪。
 - **运行时合并**。普通 P1/P2 在同一 Agent 已有同类型 `queued` 唤醒时，只记新事实及该 Agent 的合并原因。普通 P0 逐条入队，单聊 `human.directive` 有上述合并例外，资讯按批次成员记账。发布预算与认领预算分别判定。[发布器](../backend/app/shared/events/application/publish.py) · [认领用例](../backend/app/shared/events/application/wake.py)
 - **读事件流**。`GET /api/v1/events` 有独立的读取过滤条件，读到事实不要求有入队记录。订阅跳过明细、Agent 读取与管理端读取的范围见[事件订阅与消费全流程](event-subscription-flow.md)。
 

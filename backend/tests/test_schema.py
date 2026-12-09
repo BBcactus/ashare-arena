@@ -24,6 +24,8 @@ EXPECTED_TABLES = {
     "wake_queue",
     "run_record",
     "run_prompt",
+    # agent 一句话选股请求（S4）
+    "screen_request",
     # marketdata
     "securities",
     "dim_stock_status_history",
@@ -165,6 +167,8 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "wake_queue",
     "run_record",
     "run_prompt",
+    # 一句话选股请求（业务状态表，不是行情时序）
+    "screen_request",
     # 比赛模板是配置态（管理员维护），不是行情时序
     "contest_prompt_preset",
     # 源目录与源级健康是配置态/运行态（updated_at 即采集时点），不是行情时序

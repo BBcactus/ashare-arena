@@ -156,6 +156,16 @@ EVENT_PLAYBOOKS: dict[str, str] = {
         "- 先用读工具把事实查清楚（行情 / 持仓 / 委托 / 账户），别凭上一轮的记忆回答。\n"
         "- 问题与动作无关时可以只回答不动手；做完用 `wake_done` 记下结论。"
     ),
+    "human.screen_request": (
+        "这是一条**选股请求**，不是聊天：owner 要你把一句话翻译成结构化选股条件。\n"
+        "- 先调 `screen_fields` 看字段名 / 类型 / 算子（别凭记忆猜）；`ratio` 一律小数（0.05 = 5%）。\n"
+        "- 把能识别的部分写成 DSL（`where` / `order_by` / `limit`）与逐条 `conditions`；"
+        "未识别片段必须原样放进 `unparsed`，禁止猜一个相近条件。\n"
+        "- 只能调用 `screen_result_submit`（payload 里的 `request_id`）回传："
+        "`status=parsed/rejected/failed`；不要用聊天正文回复，也不要直接返回个股列表。\n"
+        "- `status=rejected` 必须带 `unparsed`；DSL 校验失败（`screen.invalid_*`）可以改一次再提交。\n"
+        "- 不要下交易结论、不要下单；这一轮只做解析与回传。"
+    ),
     "market.watch_hit": (
         "你订阅的标的触发了异动：这是「去看一眼」的信号，不是「必须交易」的指令。\n"
         "- 先确认是哪个标的、哪条阈值触发，再看现在盘口是否仍然成立。\n"

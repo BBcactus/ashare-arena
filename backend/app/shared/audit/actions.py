@@ -190,6 +190,10 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "strategy.playbook.delete": "删除打法",
     "strategy.playbook.share": "分享/撤回打法",
     "strategy.playbook.ai_draft": "AI 生成打法草稿",
+    # ---- 选股（一句话请求 → agent 结构化回传，设计 §6）----
+    "screen.request.create": "发起一句话选股请求",
+    "screen.result.submit": "Agent 回传选股解析结果",
+    "screen.request.expire": "选股请求超时置为过期",
     # ---- 任务板（agent 之间派活）----
     "task.assign": "派发任务",
     "task.accept": "接受任务",
@@ -254,6 +258,7 @@ AUDIT_SUBJECT_TYPE_LABELS: dict[str, str] = {
     "prompt": "唤醒 prompt",
     "role": "角色",
     "room": "群聊房间",
+    "screen_request": "选股请求",
     "stock": "股票",
     "system": "系统",
     "task": "定时任务",
