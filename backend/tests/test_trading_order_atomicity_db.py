@@ -161,6 +161,19 @@ async def _cleanup(
             )
 
 
+async def _cleanup_settlements(codes: tuple[str, ...], *, trade_date: date = TODAY) -> None:
+    """删掉本用例写下的竞价结算台账行（表上没有 account_id，不能走 `_cleanup`）。"""
+    async with session_scope() as session:
+        for code in codes:
+            await session.execute(
+                text(
+                    "delete from oms_auction_settlement"
+                    " where trade_date = :d and code = :c"
+                ),
+                {"d": trade_date, "c": code},
+            )
+
+
 async def _snapshot(account_id: UUID) -> dict:
     async with session_scope() as session:
         account = await session.get(CapitalAccount, account_id)
@@ -846,11 +859,6 @@ class _PauseSecondAccountReadRepo(SqlTradingRepository):
         await self._before_account_read(account_id)
         return await super().get_account_for_update(account_id)
 
-    async def upsert_auction_settlement(self, settlement) -> None:
-        # 基线漂移（非本片）：全新库上 `oms_auction_settlement.id` 是 uuid 无默认值
-        # （迁移 20261279 与模型不一致，见 roadmap #20），与本用例无关，不落这张表。
-        return None
-
 
 async def test_auction_settle_second_order_rereads_account_under_lock() -> None:
     """同账户两只票的竞价单在同一结算会话里连续成交：第二单不得用旧账户对象回写。
@@ -929,3 +937,4 @@ async def test_auction_settle_second_order_rereads_account_under_lock() -> None:
             security_inserted=security_inserted,
             extra_security_codes=(CODE2,) if code2_inserted else (),
         )
+        await _cleanup_settlements((CODE, CODE2))

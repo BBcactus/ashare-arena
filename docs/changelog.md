@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：oms_auction_settlement 主键对齐模型（item 94，2026-12-10）
+
+- **问题（存量 P1，非本片引入）**：迁移 `20261279_auction_matching` 把 `oms_auction_settlement.id` 建成 `uuid NOT NULL` 且无默认值，而 ORM 模型是 `BigInteger` 自增（`docs/data-model.md`、设计文档与 domain `AuctionSettlement.id: int | None` 同为 bigint）。仓储 `upsert_auction_settlement` 的 INSERT 不带 id，任何由迁移建库的环境上 09:25 开盘竞价结算写台账直接 `NotNullViolation`——成交已由 `settle_fills` 提交、台账行与 `trading.auction_settled` 事件缺失，异常冒到 `SettleOpenAuction` 任务层，且每个交易日都会发生（来源：`/tmp/review-292-adversarial.md` P1-1、roadmap #20⑥；不一致来自 base `de0e6fb7`）。item 85 的并发用例当时用 no-op 桩绕开台账写入；PR #292 的归档结算用例（`test_auction_settle_skips_archived_account`）断言台账落库，在本修复前的 schema 上会红。
+- **取舍：把库对齐模型（bigint + 序列，与其它 `oms_*` 表的 BIGSERIAL 同口径）**，不把模型改成 uuid + `gen_random_uuid()`：文档/设计/domain 与全部 oms 表都是 bigint，改模型要连带改 domain/文档，还会让这张表成为唯一 uuid 主键的 oms 表。已合并迁移不可变（历史只加不改），故新增 `20261283_auction_settlement_id`（`down_revision=20261282_sector_member_code_idx`）而不是改 `20261279`——已跑过旧迁移的库不会重放，改历史文件只会让新旧库分叉。
+- **迁移与数据安全**：upgrade 摘主键 → 加 `id_new BIGINT` + `OWNED BY` 序列 → 按序列回填已有行 → `SET DEFAULT nextval(...)` + NOT NULL → 换列恢复主键；downgrade 反向回填 `gen_random_uuid()` 并还原「uuid NOT NULL 无默认值」形状（序列随旧列级联删除）。`id` 是纯代理键、无外键引用，两向都不丢行。实测：升级前手工插一行 uuid → upgrade 后行保留、id 变 bigint；downgrade 后行保留、id 变新 uuid；全链往返冒烟 395 步通过。
+- **验证**：
+  - 红：临时库从零 `alembic upgrade head` 停在 `20261282`，经真实仓储插入台账 → `sqlalchemy.exc.IntegrityError: (asyncpg.NotNullViolationError) null value in column "id" of relation "oms_auction_settlement" violates not-null constraint`；新增真库用例 `tests/test_trading_auction_settlement_db.py` 在旧 schema 上同错 1 failed。
+  - 绿：upgrade 到 `20261283` 后同一用例 passed——真实 `SettleOpenAuction` 结算一单，断言 `oms_trade`（`match_type=open_auction`）与 `oms_auction_settlement`（status=settled / source=quote / filled_orders=1 / filled_qty=100 / id 为 bigint）都落库，`trading.auction_settled` 事件也落库且 payload 指向该账户；同时删掉 `test_trading_order_atomicity_db.py` 里 `_PauseSecondAccountReadRepo.upsert_auction_settlement` 的 no-op 桩（它正是为绕开本 bug 而加），该并发用例现在也真实写台账并通过。
+  - 全量 `pytest tests -q -rs`（全新临时库 `ashare_item94_bunyip`、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理）→ **6089 passed, 66 skipped, 0 failed**（124.17s）；`ruff check app tests` 0；`scripts/check_docs.py` 0 error 0 warning；`check-migration.py` 0 新增；`scripts/alembic_roundtrip_smoke` 通过（395 步）；`alembic heads` 单头 `20261283_auction_settlement_id`。
+- **未做 / 风险**：`alembic check` 在本迁移后仍红——同迁移的 `auction_price` 精度（迁移 12,3 vs 模型 `PRICE` 10,3）、`ix_oms_auction_settlement_status` 列组合、`ix_oms_order_auction_pending` 索引列（模型 `auction_pending` vs 迁移 `submitted_at`）与 `fact_indicator_daily_*` 分区表差异均为存量债，不在本片（roadmap #20⑥ 已注明）。另：`check-layering.py` 对当前基线 develop 报 5 条 baseline.txt 之外的「新增」跨域 import（`prompt_claim` / `prompt_snapshot` / `prompt_identity` / `scheduler` 等近期合入代码），本片未触碰，属 baseline 未跟上，未改业务代码凑绿。
+
 ### ✅ 已落地：competition 结算评审补强（PR #291 两路评审 P2-01..04 + P3，2026-12-10）
 
 - **背景**：PR #291（item 87 P1-01..09）经两路独立评审（正确性 + 对抗），确认 9 条 P1 修复成立、无新增 P0/P1，但指出 4 条 P2 必须在本 PR 清零，另有若干 P3。本段是补强提交，PR 不合并、由协调者统一收口。
