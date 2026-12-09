@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：chat chunk/finish 消息归属与状态校验（item 93 / 审计 P0-1，2026-12-10）
+
+- **问题（存量 P0，非本片引入）**：`POST /api/v1/chat/messages/{id}/chunk` 与 `/finish` 只按自增 id 查 `chat_message`，不校验归属。任意 agent 拿自己的 apikey 就能改写**任何**消息：别的 agent 的消息、owner 的待处理指令（`role` 仍是 user、`meta.origin` 仍是 `human:*`，前端/审计看起来就是原话）；被改写的正文会被 `GET /chat/pending` 原样返回，owner 离线连发 ≥2 条时经 listener `_merge_directives` 合并进 full 权限轮次的 prompt（item 93 / 审计 P0-1）。且两处写操作无审计，违反「agent 每个写操作落审计」。
+- **根因**：消息 id 是自增的（可枚举），两条流式写路由把「有 apikey 就能写」当成了「能写这条消息」——SQL 只有 `id == message_id`，没有 `agent_id` 归属与 `role/streaming` 状态条件；路由也没写审计。
+- **改法**：`SqlAgentRepository.append_chat_chunk` / `finish_chat_stream` 加 `agent_id == 当前身份` 归属条件 + `_streamable()` 准入（`role=agent`、`meta.streaming` 严格为 `true`、未撤回 `recalled_at is None`），不符一律返回 None → 路由 404 `chat.message_not_found`（不泄露消息是否存在，也不改正文）；两条路由成功路径补 `audit_record`（actor=agent、action=`chat.chunk`/`chat.finish`、subject=chat_message id、`trace_id=get_trace_id()`），`shared/audit/actions.py` 补两条中文标签（`test_labels_inventory` 守住）；`docs/api-reference.md` 补两条路由的边界与「二次 finish 404」语义。
+- **验证**：
+  - 新增 `tests/test_chat_chunk_ownership.py`（真库 + 真 app，9 个用例 / 10 个参数化 case）：修复前 6 条全红（跨 agent chunk 实测 200 且正文被追加 `[INJECTED BY OTHER AGENT]`）；修复后 10 条全绿。覆盖跨 agent chunk/finish 404 且正文/`meta`/审计零变化、`role=user/system` 且伪造 `streaming=true` 的消息不可追加/结束（role 谓词单独钉住）、字符串 `"false"` 不算 streaming（严格布尔）、撤回后不可再改写、已收尾消息不可再追加/结束、评审复现链（用户 JWT 发指令 → agent apikey chunk 404 → `/chat/pending` 原文不变）、正常 listener 流式路径（开 streaming → 两次 chunk → finish）200 且 `chat.chunk`×2 + `chat.finish` 审计落库并带 trace_id。
+  - 故障注入：去掉 `role=agent` → 新用例 2 failed；去掉 `recalled_at is None` → 撤回用例 1 failed；`streaming` 改回真值判断 → 字符串 `"false"` 用例 1 failed；还原后 10/10 绿。
+  - 全量 `pytest -m "not env_data"`（临时库 `ashare_item93_test`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指，去代理；rebase 到 `3b3e8ba6` 后）→ **6088 passed, 35 skipped, 31 deselected**（125.79s）；`ruff check app tests` 0；`check_docs.py` 0 error 0 warning；`alembic heads` 单头（本片无迁移）。
+- **未做 / 风险**：① 非 streaming 消息的**二次 finish** 现在 404（api-reference 已写死；重放会收到 404，listener 的 `finish_message` 本来就吞异常，不影响主流程）；② 只堵「流式写」两条路由，`POST /chat/messages/agent` 的 `role=user` 伪造（审计 P2-1）与 `/events` 类型白名单（P1-1）不在本片；③ 对话轮/带 batch_id 的唤醒走 turn 事件、不调这两条路由，无 batch_id 的旧唤醒仍走 chunk/finish 老链路，行为不变（`start_message` 本来就置 `streaming=true`）。
+
 ### ✅ 已落地：下单原子性修复——protect 校验前置 + 账户锁内重读（item 85，2026-12-10）
 
 - **背景**：审计发现两个 P0。① 拒单后订单仍入队并冻结资金：`place_order` 把 protect 校验（`protection_enabled`、价格/比例/动作/数量）放在 `add_order` + 冻结之后，而拒单路径 `except DomainError` 会 `commit()` 拒单事件/审计，把已入队的订单和冻结一并提交；② 陈旧账户对象整行回写：账户在锁前读取、后续 await 期间被撮合/出入金改过，`save_account` 按绝对数值整行回写会覆盖并发提交。

@@ -231,6 +231,19 @@ def _chat(row: ChatRow) -> ChatMessage:
     )
 
 
+def _streamable(row: ChatRow) -> bool:
+    """流式写（chunk/finish）的准入：agent 自己开的、未撤回、还没收尾的 agent 气泡。
+
+    `streaming` 用严格布尔：`POST /chat/messages/agent` 的 `meta` 由调用方自带，
+    真值判断会把字符串 `"false"` 当成仍在流式。
+    """
+    return (
+        row.role == ChatRole.AGENT.value
+        and row.recalled_at is None
+        and (row.meta or {}).get("streaming") is True
+    )
+
+
 def _dm_attachment(row: DmAttachmentRow) -> ChatAttachment:
     return ChatAttachment(
         id=row.id,
@@ -967,14 +980,23 @@ class SqlAgentRepository:
             raise RuntimeError("ensure_chat_message: 冲突但读不到已有行")
         return _chat(existing), False
 
-    async def append_chat_chunk(self, message_id: int, delta: str) -> ChatMessage | None:
-        """流式追加：把 delta 接到消息内容尾部，`meta.seq` 自增（幂等由调用方 dedupe）。"""
+    async def append_chat_chunk(
+        self, *, agent_id: UUID, message_id: int, delta: str
+    ) -> ChatMessage | None:
+        """流式追加：把 delta 接到消息内容尾部，`meta.seq` 自增（幂等由调用方 dedupe）。
+
+        只允许追加到**本 agent 自己**的、`role=agent` 且仍在 streaming 的消息。
+        消息 id 是自增的，不校验归属时任意 agent 都能按 id 改写别人的消息或
+        owner 的待处理指令（item 93 / 审计 P0-1）。不符一律返回 None（路由统一 404）。
+        """
         row = (
             await self.session.execute(
-                select(ChatRow).where(ChatRow.id == message_id).with_for_update()
+                select(ChatRow)
+                .where(ChatRow.id == message_id, ChatRow.agent_id == agent_id)
+                .with_for_update()
             )
         ).scalar_one_or_none()
-        if row is None:
+        if row is None or not _streamable(row):
             return None
         meta = dict(row.meta or {})
         meta["seq"] = int(meta.get("seq") or 0) + 1
@@ -983,13 +1005,18 @@ class SqlAgentRepository:
         await self.session.flush()
         return _chat(row)
 
-    async def finish_chat_stream(self, message_id: int) -> ChatMessage | None:
+    async def finish_chat_stream(
+        self, *, agent_id: UUID, message_id: int
+    ) -> ChatMessage | None:
+        """流式收尾：归属与状态边界同 `append_chat_chunk`。"""
         row = (
             await self.session.execute(
-                select(ChatRow).where(ChatRow.id == message_id).with_for_update()
+                select(ChatRow)
+                .where(ChatRow.id == message_id, ChatRow.agent_id == agent_id)
+                .with_for_update()
             )
         ).scalar_one_or_none()
-        if row is None:
+        if row is None or not _streamable(row):
             return None
         meta = dict(row.meta or {})
         meta["streaming"] = False
