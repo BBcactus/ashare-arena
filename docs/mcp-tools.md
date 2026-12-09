@@ -277,8 +277,8 @@ DSL 形状（`query` 的内容）：
 
 §三之八的参数边界：
 - **先读 `screen_fields` 再构造 query**：字段名、算子集合、单位都以它为准；`ratio` 一律小数
-  （`0.05` = 5%），`multiple` 是倍数（量比 2.34），`money` 是元。字段目录 92 项
-  （P0 45 + P1 47；`phase` 参数过滤，缺省只返回 P0）。
+  （`0.05` = 5%），`multiple` 是倍数（量比 2.34），`money` 是元。字段目录 104 项
+  （P0 45 + P1 59；`phase` 参数过滤，缺省只返回 P0）。
 - **P1 指标字段（S8）**：时序窗口与截面排名已注册成普通字段，直接写进 `where`/`order_by`：
   `ma{n}` / `ema{n}` / `vol_ma{n}`、`vol_mult{n}` / `change_pct_{n}d` / `up_from_low{n}` /
   `drawdown_from_high{n}`、`box_high{n}` / `box_low{n}` / `box_amp{n}`、`box_days{n}`、
