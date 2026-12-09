@@ -106,7 +106,13 @@ from app.agent.infrastructure.sql_repository import (
     SqlConversationRepository,
 )
 from app.agent.infrastructure.watch_quotes import MarketWatchQuoteAdapter
-from app.identity.api.deps import AgentIdentityDep, AgentScope, AgentScopeDep, UserDep
+from app.identity.api.deps import (
+    AgentIdentityDep,
+    AgentScope,
+    AgentScopeDep,
+    OwnerIdentityDep,
+    UserDep,
+)
 from app.identity.application.users import ListMyAgents
 from app.identity.domain.models import AgentIdentity
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
@@ -864,8 +870,12 @@ async def list_pending_directives(
 
 
 @router.post("/chat/messages")
-async def send_directive(body: ChatBody, identity: AgentIdentityDep):
-    """用户指令：落库 + 投 `human.directive`（P0、定向）唤醒该 agent。"""
+async def send_directive(body: ChatBody, identity: OwnerIdentityDep):
+    """用户指令：落库 + 投 `human.directive`（P0、定向）唤醒该 agent。
+
+    只认人的凭证（用户 JWT / dev 兜底）；agent apikey 一律 403——这条路由决定
+    被唤醒会话的 `origin=human:*` → `access=full`，不能由 agent 自己触发（item 91）。
+    """
     async with session_scope() as session:
         agent_id = identity.agent.id
         fact = await SendDirective(
@@ -1663,8 +1673,12 @@ async def run_chat_command(body: ChatCommandBody, identity: AgentIdentityDep):
 
 
 @router.post("/messages")
-async def post_message(body: MessageBody, identity: AgentIdentityDep):
-    """用户发消息（幂等）：同一 `client_message_id` 重试不产生重复消息/重复唤醒。"""
+async def post_message(body: MessageBody, identity: OwnerIdentityDep):
+    """用户发消息（幂等）：同一 `client_message_id` 重试不产生重复消息/重复唤醒。
+
+    只认人的凭证（用户 JWT / dev 兜底）；agent apikey 一律 403（item 91，同
+    `/chat/messages`）。
+    """
     async with session_scope() as session:
         agent_id = identity.agent.id
         fact = await SendDirective(

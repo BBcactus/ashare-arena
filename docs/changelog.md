@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：用户发消息路由只认人的凭证（agent apikey 自提权 P0 修复，item 91 / 审计 P0-1，2026-12-10）
+
+- **问题（存量 P0，非本片引入）**：`POST /api/v1/chat/messages` 与 `POST /api/v1/messages` 只挂 `AgentIdentityDep`，agent 拿自己的 apikey 就能让服务端落一条 `meta.origin=human:{自己}` 的用户消息并投 `human.directive`（P0、定向）。真库实测（`API_AUTH_REQUIRED=true` + 临时库 + 真实 apikey）：两条路由均 200、`woken_agents=[自己]`；同一 apikey `POST /wakes/claim` 拿到的 wake `origin=human:{自己}`、`access=full`，`ensure_autoexec_allowed(enabled=False, session_access="full")` 不拦——`agent.autoexec_enabled=false` 与 held 的时段/每日笔数限制被整条绕过（item 86 依赖的「origin=权限边界」在存量旁路里不成立）。
+- **根因**：这两条是「用户发消息」入口，凭证类型决定被唤醒会话的授权级别（`human:` 前缀 → full），但路由接受任意 agent 身份（`require_agent` 对 apikey / 用户 JWT / dev 兜底一视同仁），没有区分「人」与「agent 自己」。
+- **改法**：`identity/api/deps.py` 新增 `require_owner_identity`（`OwnerIdentityDep`）——在 `require_agent` 之上按 `AgentIdentity.is_owner`（`api_key_id is None`，即用户 JWT 或 dev 无凭证兜底）判定，agent apikey 一律 403 `auth.forbidden`；`/chat/messages` 与 `/messages` 改挂该依赖，403 在依赖层拦截，不落 chat_message / event / wake_queue，也不写审计（与 item 86 写通道 401/403 口径一致）。dev 无凭证兜底（`api_auth_required=false`）与前端 JWT 路径不回归；listener 回灌 `POST /chat/messages/agent` 与 `GET /chat/messages` 读路径不动。
+- **验证**：
+  - 新增 `tests/test_chat_directive_auth.py`（真库 + 真 app，7 条）：修复前两条 apikey 用例红（实测 200 + `meta.origin=human:{自己}` + `human.directive` 落库 + wake 入队），修复后 7 条全绿；覆盖 apikey 两条路由 403 且零残留、用户 JWT 成功且认领 `access=full`、dev 兜底成功、listener 回灌 apikey 200、严格模式匿名 401。
+  - 修复前临时探针（未提交）复现完整利用链：apikey → `human.directive` → 认领 `access=full` → `autoexec_enabled=false` 不拦。
+  - 全量 `pytest -m "not env_data"`（临时库，去代理）→ **6066 passed, 35 skipped, 31 deselected**（126.23s）；`ruff check app tests` 0；`python scripts/check_docs.py` 0 error 0 warning；`alembic heads` 单头。
+- **未做 / 风险**：① 只堵「用户发消息」两条入口；群聊 `POST /rooms/{id}/messages` 本来只认用户 JWT（`UserDep`），未改；② 审计 P1-1（`directive:{message.id}` 可预测 dedupe 预占）不在本片，agent 仍可用 `POST /events` 预占 owner 指令 key；③ 存量 agent 若曾用 apikey 调这两条路由（非 listener 路径）现在会收到 403——这是修复目标本身；listener 只走 `/chat/messages/agent`，无需变更。
+
 ### ✅ 已落地：S11 前端指标选股 manual 模式（字段目录 + 条件编辑器 + explain 中文化，2026-12-10）
 
 - **背景**：S5 的「指标选股」tab 只有最小可用（条件只能从 `AddConditionPicker` 一个个加、列表与查询用 P0 目录），S8/S9/S10 把字段扩到 104 个后，前端既看不到 P1 字段，空结果也直接把 `screen.explain` 的英文字段名甩给用户。本片只改 `frontend/`，把 manual 模式补成设计文档 §7.3/§7.5 要求的完整形态。
