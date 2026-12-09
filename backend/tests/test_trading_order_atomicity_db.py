@@ -7,6 +7,9 @@ P0-2：下单与入金/成交并发时，不得用陈旧账户对象整行回写
 为什么必须真库：事务边界、SQLAlchemy identity map 刷新、advisory/行锁交错只有真
 Postgres 能复现；行情用假桩（价格完全可控），仓储与事务用真实
 `SqlTradingRepository` + 真实 `session_scope`。
+
+**必须真库**：本文件不做「DB 不可达则 skip」探测，连不上测试库会直接失败（CI 自带
+Postgres）；本地用 `ARENA_TEST_DATABASE_URL` 指向临时库（`alembic upgrade head` 后跑）。
 """
 from __future__ import annotations
 
@@ -23,20 +26,23 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.marketdata.infrastructure.models import Security as SecurityRow
 from app.shared.events.infrastructure.models import Event
 from app.shared.infra.db import session_scope
-from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import CN_TZ
 from app.shared.kernel.trading_rules import Side
 from app.trading.application.capital import AllocateCapital, EnsureUserCapital
+from app.trading.application.liquidation import LiquidateAccountAtMarket
 from app.trading.application.matching import OrderMatcher
 from app.trading.application.orders import (
     PlaceOrderCommand,
     cancel_order,
+    expire_open_orders,
     place_order,
 )
 from app.trading.domain.matching import plan_fills
 from app.trading.domain.models import (
     Account,
     MatchSummary,
+    Position,
 )
 from app.trading.infrastructure.models import (
     CapitalAccount,
@@ -84,6 +90,21 @@ async def _seed_account(principal_id: UUID, *, cash: str = "100000.00") -> UUID:
         )
         assert account.id is not None
         return account.id
+
+
+async def _seed_position(
+    account_id: UUID, *, code: str = CODE, qty: int = 100, last_price: str = "10.00"
+) -> None:
+    async with session_scope() as session:
+        await SqlTradingRepository(session).save_position(
+            Position(
+                account_id=account_id,
+                code=code,
+                qty_total=qty,
+                qty_available=qty,
+                last_price=Decimal(last_price),
+            )
+        )
 
 
 async def _cleanup(
@@ -570,5 +591,202 @@ async def test_concurrent_fill_is_not_lost_by_stale_account_write() -> None:
             if not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+# ------------------------------------------- P2 残留（评审强制探针）：身份映射读写
+
+CLOSE_NOW = datetime(2026, 11, 19, 15, 30, tzinfo=CN_TZ)
+
+
+async def _fill_order(order_id: int, account_id: UUID, *, qty: int) -> None:
+    """独立事务按盘口成交 `qty` 股（调用方已先持有锁前 ORM 旧实例时用）。"""
+    async with session_scope() as session:
+        repo = SqlTradingRepository(session)
+        order = await repo.get_order(order_id)
+        assert order is not None
+        account = await repo.get_account(account_id, for_update=True)
+        assert account is not None
+        plan = plan_fills(
+            side=Side.BUY,
+            limit_price=Decimal("10.00"),
+            remaining_qty=qty,
+            book=_book(),
+        )
+        assert plan.fills
+        await OrderMatcher.settle_fills(
+            repo=repo,
+            order=order,
+            account=account,
+            position=None,
+            plan=plan,
+            quote=_quote(),
+            now=NOW,
+            summary=MatchSummary(),
+            protection_enabled=False,
+            match_type="continuous",
+        )
+        await repo.commit()
+
+
+async def test_cancel_rejects_filled_order_when_orm_instance_held() -> None:
+    """强制持有锁前的 OmsOrder 实例：已全部成交的订单必须拒绝撤单。
+
+    旧实现 `get_order_for_update` 命中身份映射返回持有实例（status=submitted、
+    filled_qty=0），撤单会把已成交订单改写成 cancelled；`populate_existing` 后
+    锁内一定读库值，返回 `order.state_changed`。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        placed = await _place(principal_id)
+        assert placed.ok, placed
+        order_id = placed.fact["id"]
+
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            held = await session.get(OmsOrder, order_id)
+            assert held is not None and held.filled_qty == 0
+            await _fill_order(order_id, account_id, qty=100)
+            assert held.filled_qty == 0 and held.status == "submitted", (
+                "锁前对象仍是旧值（证明探针确实强制持有，不是靠弱引用回收）"
+            )
+            with pytest.raises(Conflict) as exc:
+                await cancel_order(
+                    repo, _settings(), order_id, principal_id=principal_id, now=NOW
+                )
+            assert exc.value.code == "order.state_changed"
+
+        snap = await _snapshot(account_id)
+        assert [o.status for o in snap["orders"]] == ["filled"]
+        assert snap["frozen_cash"] == Decimal("0.00")
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_cancel_partial_fill_unfreezes_only_remaining_when_orm_instance_held() -> None:
+    """强制持有锁前实例：部分成交的订单撤单只能解冻剩余部分，不能蚕食其它委托的冻结。
+
+    旧实现按持有实例的 `filled_qty=0` 解冻 1005.01（多放 502.50，把 B 单的冻结
+    吃掉，最终 frozen=502.51）；修复后按库里的 `filled_qty=50` 解冻 502.51，
+    B 单冻结完整（frozen=1005.01）。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        first = await _place(principal_id)
+        assert first.ok, first
+        second = await _place(principal_id)
+        assert second.ok, second
+        order_a = first.fact["id"]
+        assert (await _snapshot(account_id))["frozen_cash"] == FROZEN * 2
+
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            held = await session.get(OmsOrder, order_a)
+            assert held is not None and held.filled_qty == 0
+            await _fill_order(order_a, account_id, qty=50)
+            assert held.filled_qty == 0, "锁前对象仍是旧值"
+            result = await cancel_order(
+                repo, _settings(), order_a, principal_id=principal_id, now=NOW
+            )
+            assert result.ok, result
+
+        snap = await _snapshot(account_id)
+        assert snap["frozen_cash"] == FROZEN, "多解冻了其它委托的冻结"
+        assert {o.id: o.status for o in snap["orders"]}[order_a] == "cancelled"
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_expire_rereads_account_under_lock_when_orm_instance_held() -> None:
+    """强制持有锁前账户 ORM 实例：日终废单不得用旧值整行回写抹掉并发入金。"""
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        placed = await _place(principal_id)
+        assert placed.ok, placed
+
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            held = await session.get(CapitalAccount, account_id)
+            assert held is not None and held.cash == Decimal("100000.00")
+            # 并发入金 +50000，独立会话提交
+            async with session_scope() as s2:
+                r2 = SqlTradingRepository(s2)
+                await EnsureUserCapital(r2).execute(principal_id)
+                await AllocateCapital(r2).execute(
+                    principal_id=principal_id,
+                    account_id=account_id,
+                    amount=Decimal("50000.00"),
+                )
+            assert held.cash == Decimal("100000.00"), "锁前对象仍是旧值"
+            result = await expire_open_orders(repo, _settings(), now=CLOSE_NOW)
+            assert result.ok, result
+
+        snap = await _snapshot(account_id)
+        assert snap["cash"] == Decimal("150000.00"), "入金被日终废单的陈旧整行回写抹掉"
+        # `save_account` 只更新与身份映射实例不同的列：cash 旧值恰好等于实例值时不写，
+        # 但 `sync_withdrawable()` 按旧 cash/frozen 重算的 withdrawable 一定会写——
+        # 旧实现下这里是 100000（而不是 150000），同样抹掉并发入金。
+        assert snap["withdrawable_cash"] == Decimal("150000.00"), "可提现额被旧值覆盖"
+        assert snap["frozen_cash"] == Decimal("0.00")
+        assert [o.status for o in snap["orders"]] == ["expired"]
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+class _NoQuoteMarket:
+    """清仓用例账户无持仓，`quotes` 不会被调用。"""
+
+    async def quotes(self, codes):
+        return {}
+
+
+async def test_liquidation_rereads_account_under_lock_when_orm_instance_held() -> None:
+    """强制持有锁前账户 ORM 实例：清算不得用旧值整行回写抹掉并发入金。
+
+    持仓折算会改 cash，旧 cash 与新 cash 不同 → `save_account` 一定会写 cash；
+    旧实现按锁前 100000 折算并回写，抹掉并发入金 +50000。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        placed = await _place(principal_id)
+        assert placed.ok, placed
+        await _seed_position(account_id)
+
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            held = await session.get(CapitalAccount, account_id)
+            assert held is not None and held.cash == Decimal("100000.00")
+            # 并发入金 +50000，独立会话提交（在行情获取前后的锁外窗口）
+            async with session_scope() as s2:
+                r2 = SqlTradingRepository(s2)
+                await EnsureUserCapital(r2).execute(principal_id)
+                await AllocateCapital(r2).execute(
+                    principal_id=principal_id,
+                    account_id=account_id,
+                    amount=Decimal("50000.00"),
+                )
+            assert held.cash == Decimal("100000.00"), "锁前对象仍是旧值"
+            outcome = await LiquidateAccountAtMarket(
+                repo, _NoQuoteMarket(), note="测试收口", dedupe_prefix="test-liquidate"
+            ).execute(account_id=account_id, now=NOW)
+            assert outcome is not None
+
+        snap = await _snapshot(account_id)
+        # 入金 150000 + 持仓折算 100 股 × 10.00 = 151000
+        assert snap["cash"] == Decimal("151000.00"), "入金被清算的陈旧整行回写抹掉"
+        assert snap["withdrawable_cash"] == Decimal("151000.00")
+        assert snap["frozen_cash"] == Decimal("0.00")
+        assert [o.status for o in snap["orders"]] == ["cancelled"]
+        assert [(p.code, p.qty_total) for p in snap["positions"]] == [(CODE, 0)]
+        assert outcome.cash_after == Decimal("151000.00")
     finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)

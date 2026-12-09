@@ -454,6 +454,9 @@ class SqlTradingRepository:
     async def get_account(self, account_id: UUID, *, for_update: bool = False) -> Account | None:
         stmt = select(CapitalAccount).where(CapitalAccount.id == account_id)
         if for_update:
+            # 不加 populate_existing（item 85 P2-1 评估）：归档→退款
+            # （capital.refund_archived_account）依赖身份映射里未提交的 archived_at，
+            # 刷新会把归档丢掉。需要「锁内一定读库值」的路径用 get_account_for_update。
             stmt = stmt.with_for_update()
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return _account(row) if row else None
@@ -789,6 +792,9 @@ class SqlTradingRepository:
             OmsPosition.account_id == account_id, OmsPosition.code == code
         )
         if for_update:
+            # 不加 populate_existing（item 85 P2-1 评估）：liquidation._cancel_open_orders
+            # 在同一事务里对同一持仓连续处理多张卖单，依赖身份映射里逐笔累计的
+            # frozen_qty 扣减；刷新会丢掉前一笔未提交的修改。其它调用方会话内首读即锁。
             stmt = stmt.with_for_update()
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return _position(row) if row else None
@@ -871,9 +877,20 @@ class SqlTradingRepository:
         return _order(row) if row else None
 
     async def get_order_for_update(self, order_id: int) -> Order | None:
+        """锁内重读订单：`populate_existing` 保证一定用库里的值（item 85 P2-1）。
+
+        身份映射对 ORM 实例是弱引用，但同会话里任何强引用（路由预读、eager load、
+        关系加载）都会让它存活到锁内重读；不加 `populate_existing` 就会拿锁前的
+        `filled_qty/status` 解冻与改状态——已成交订单可被撤成 cancelled、部分成交
+        会多解冻（蚕食其它委托的冻结）。各调用方在本次锁读前都没有未提交的订单
+        修改（撤单/废单/撮合/竞价/收口都是「锁读后才改」），刷新不会丢挂起变更。
+        """
         row = (
             await self.session.execute(
-                select(OmsOrder).where(OmsOrder.id == order_id).with_for_update()
+                select(OmsOrder)
+                .where(OmsOrder.id == order_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
         return _order(row) if row else None

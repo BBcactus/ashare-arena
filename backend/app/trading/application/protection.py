@@ -302,6 +302,10 @@ def bind_protection(
 
     校验与构造拆成两步：`place_order` 先调 `validate_protect` 做前置校验，
     入队后再调本函数（需要 `order.id` 回填 `parent_order_id`）。
+
+    **应用代码已不再调用**（`place_order` 直接走 `validate_protect` +
+    `build_protection_triggers`）；仅保留给测试与既有调用方的兼容包装，
+    新代码请直接用两步式。
     """
     spec = validate_protect(
         protect, side=order.side, qty=order.qty, current_price=current_price

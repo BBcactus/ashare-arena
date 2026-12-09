@@ -1308,7 +1308,7 @@ async def expire_open_orders(
             fresh = await repo.get_order_for_update(order.id)
             if fresh is None or not fresh.status.is_open:
                 continue
-            account = await repo.get_account(order.account_id, for_update=True)
+            account = await repo.get_account_for_update(order.account_id)
             if account is None:
                 summary.skipped.append(f"{order.code}:account.not_found")
                 continue
