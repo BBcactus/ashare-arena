@@ -348,6 +348,99 @@ async def test_stray_segment_on_conflict_updates_existing_same_pk_row():
 
 
 @pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_on_conflict_does_not_advance_ingested_at_for_identical_content():
+    """F5：重放同内容撞主键 → 业务列与 ingested_at 都不动；内容变化才更新并推进。
+
+    「发布时刻」= primary 行的 max(ingested_at)。若重放同批数据把 ingested_at 推进，
+    已纳入过的历史日会被 20:30 补扫再次判成 stale、整行重写（P3-3 的放大器）。
+    `lhb_record` 与 `lhb_seat` 共用 `_write_lhb_rows`，两表都要成立；冲突只会在并发写
+    同一主键（或调用方绕过删除段）时出现，所以这里与上一条用例一样直接打写入段。
+    修复前：第二次写入把 ingested_at 覆盖成 SECOND（红）；修复后：条件不成立不更新。
+    """
+    await _require_db()
+    await _cleanup()
+    first = datetime(2099, 1, 6, 17, 0, tzinfo=UTC)
+    second = datetime(2099, 1, 7, 9, 0, tzinfo=UTC)
+
+    async def write(
+        ingested_at: datetime, *, name: str = "同批内容", seat_name: str = "同席位"
+    ) -> None:
+        async with session_scope() as session:
+            repo = SqlSyncRepository(session)
+            await session.execute(select(1))  # 先 autobegin，让写入段拿到可比的事务身份
+            transaction = repo._transaction_token()
+            await repo._write_lhb_rows(
+                orm.LhbRecord,
+                [
+                    {
+                        "trade_date": STRAY,
+                        "trade_id": "S1",
+                        "code": CODE,
+                        "name": name,
+                        "ingested_at": ingested_at,
+                    }
+                ],
+                transaction=transaction,
+                conflict_columns=("trade_date", "trade_id"),
+            )
+            await repo._write_lhb_rows(
+                orm.LhbSeat,
+                [
+                    {
+                        "trade_date": STRAY,
+                        "trade_id": "S1",
+                        "side": "buy",
+                        "rank": 1,
+                        "code": CODE,
+                        "seat_name": seat_name,
+                        "seat_type": "normal",
+                        "buy": Decimal(1),
+                        "sell": Decimal(0),
+                        "net": Decimal(1),
+                        "ingested_at": ingested_at,
+                    }
+                ],
+                transaction=transaction,
+                conflict_columns=("trade_date", "trade_id", "side", "rank"),
+            )
+            await session.commit()
+
+    async def ingested() -> tuple[datetime | None, datetime | None]:
+        async with session_scope() as session:
+            record_ts = await session.scalar(
+                select(orm.LhbRecord.ingested_at).where(
+                    orm.LhbRecord.trade_date == STRAY, orm.LhbRecord.trade_id == "S1"
+                )
+            )
+            seat_ts = await session.scalar(
+                select(orm.LhbSeat.ingested_at).where(
+                    orm.LhbSeat.trade_date == STRAY,
+                    orm.LhbSeat.trade_id == "S1",
+                    orm.LhbSeat.side == "buy",
+                    orm.LhbSeat.rank == 1,
+                )
+            )
+        return record_ts, seat_ts
+
+    try:
+        await write(first)
+        assert await ingested() == (first, first)
+
+        # 重放同内容 + 更晚 ingested_at：发布时刻不得推进（两表都要成立）。
+        await write(second)
+        assert await ingested() == (first, first), "重放同内容推进了 ingested_at（发布时刻前移）"
+
+        # 改一个业务列再写：更新生效且 ingested_at 推进。
+        await write(second, name="内容变了", seat_name="席位变了")
+        assert await ingested() == (second, second)
+        records, seats = await _snapshot()
+        assert records == {(STRAY, "S1"): "内容变了"}
+        assert seats == {(STRAY, "S1", "buy", 1): "席位变了"}
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
 async def test_mixed_batch_with_duplicate_keys_keeps_stray_outside_rows():
     """目标日 + 顺带日混合且批内**重复主键**：目标日整日替换、顺带日仍只精确替换本批键。
 

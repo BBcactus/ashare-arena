@@ -47,7 +47,9 @@ class FakeSource:
         self._source = source
         self.calls: list[date] = []
 
-    async def load(self, trade_date: date) -> CandidateSource | None:
+    async def load(
+        self, trade_date: date, *, concept_as_of: date | None = None
+    ) -> CandidateSource | None:
         self.calls.append(trade_date)
         return self._source
 

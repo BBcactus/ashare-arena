@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import date, time, timedelta
 from typing import Any
@@ -58,11 +57,11 @@ from app.agent.infrastructure.watch_subjects import (
     MarketWatchIndexAdapter,
 )
 from app.analysis.api.routes import router as analysis_router
-from app.analysis.application.scoring import RefreshCandidates
-from app.analysis.domain import scoring as analysis_scoring
+from app.analysis.application.scoring import RefreshCandidates, rescore_candidates_after_lhb
 from app.analysis.infrastructure.repository import (
     SqlCandidateRepository,
     SqlCandidateSource,
+    SqlLhbBackfillRepository,
 )
 from app.competition.api.admin_routes import router as admin_contest_router
 from app.competition.api.routes import router as competition_router
@@ -239,40 +238,6 @@ async def _load_task_switch() -> TaskSwitch:
         logger.warning("读取任务开关失败，按默认值运行", exc_info=True)
         return TaskSwitch()
     return TaskSwitch.from_entries(entries)
-
-
-async def rescore_candidates_after_lhb(
-    day: date,
-    *,
-    lhb_landed: Callable[[date], Awaitable[bool]],
-    refresh: Callable[[date], Awaitable[dict[str, Any]]],
-    log_skip: Callable[[str], None] | None = None,
-) -> dict[str, Any]:
-    """20:30 候选重评分：当日龙虎榜已落库才覆盖重算，否则跳过、保留 15:35 首评。
-
-    为什么要守卫：LHB 采集窗口 17:00–20:00（见 `system/application/scheduler.py` 的
-    `Job("lhb", ...)`），个别交易日会晚到（实测 2026-12-01 晚到次日 12:46）。榜单没落库
-    就重算，只会把 15:35 的「未发布态」原样再写一遍库、多一条 task_run；跳过并留一行
-    可查日志，「为什么今天没有 LHB 加分」才有据可查。真库写操作由调用方注入的
-    `refresh` 决定（生产是 `RefreshCandidates.execute`，测试用假实现）。
-
-    `LHB_BONUS_ENABLED=False`（紧急止血闸）时同样跳过、不重写当日行：此时分数不含 LHB 维，
-    重评分只会把全池理由改写成「未启用」并白白多写一次库。读的是 domain 模块的全局，
-    测试 `monkeypatch.setattr(analysis_scoring, "LHB_BONUS_ENABLED", False)` 即可切换。
-    """
-    if not analysis_scoring.LHB_BONUS_ENABLED:
-        (log_skip or (lambda message: logger.info("%s", message)))(
-            f"candidate-rescore skipped: {day.isoformat()} LHB 计分已关闭"
-            "（LHB_BONUS_ENABLED=False），不重写当日候选"
-        )
-        return {"trade_date": day.isoformat(), "skipped": "lhb_bonus_disabled"}
-    if not await lhb_landed(day):
-        (log_skip or (lambda message: logger.info("%s", message)))(
-            f"candidate-rescore skipped: {day.isoformat()} 龙虎榜未落库，保留 15:35 首评结果"
-        )
-        return {"trade_date": day.isoformat(), "skipped": "lhb_not_landed", "lhb_landed": False}
-    result = await refresh(day)
-    return {**result, "lhb_landed": True}
 
 
 @asynccontextmanager
@@ -904,23 +869,27 @@ async def lifespan(app: FastAPI):
     scheduler.add_daily_job("candidate-score", time(15, 35), _refresh_candidates)
 
     # 龙虎榜计分（v6）：15:35 首评时当日榜必未发布（LHB 采集窗口 17:00–20:00），
-    # 20:30 在 `lhb_landed` 为真后覆盖重评分，把 LHB 附加分纳入；未落库则跳过、
-    # 保留首评（晚到日如 2026-12-01 不写坏数据）。当日 emotion_daily 缺失仍走
-    # RefreshCandidates 的 gap 分支（不写库）。
+    # 20:30 在「primary 已发布」后覆盖重评分，把 LHB 附加分纳入；未发布则跳过、
+    # 保留首评。另补扫最近 `LHB_BACKFILL_WINDOW_DAYS` 个已发布 LHB 交易日，把晚到
+    # 的榜（如 2026-12-01 的榜 12-02 12:46 才落库）补上分——今天未发布不挡补扫。
+    # 补扫日按该交易日 15:35 计划首评时点的 as-of 概念成分快照重算（稳定锚点、重复补扫
+    # 不漂移；无快照跳过，不拿当前成分倒填）；
+    # 单日异常按日隔离，不阻塞其余日子。
+    # 当日 emotion_daily 缺失仍走 RefreshCandidates 的 gap 分支（不写库）。
     async def _rescore_candidates() -> dict[str, Any]:
         day = now_cn().date()
         async with session_scope() as session:
-            sync_repo = SqlSyncRepository(session)
 
-            async def _landed(target: date) -> bool:
-                return await sync_repo.lhb_landed(target)
-
-            async def _refresh(target: date) -> dict[str, Any]:
+            async def _refresh(
+                target: date, *, concept_as_of: date | None = None
+            ) -> dict[str, Any]:
                 return await RefreshCandidates(
                     SqlCandidateSource(session), SqlCandidateRepository(session)
-                ).execute(target)
+                ).execute(target, concept_as_of=concept_as_of)
 
-            return await rescore_candidates_after_lhb(day, lhb_landed=_landed, refresh=_refresh)
+            return await rescore_candidates_after_lhb(
+                day, lhb=SqlLhbBackfillRepository(session), refresh=_refresh
+            )
 
     scheduler.add_daily_job("candidate-rescore", time(20, 30), _rescore_candidates)
 
