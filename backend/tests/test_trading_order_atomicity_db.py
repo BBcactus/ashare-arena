@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
 from uuid import UUID
@@ -29,6 +30,7 @@ from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import CN_TZ
 from app.shared.kernel.trading_rules import Side
+from app.trading.application.auction import SettleOpenAuction
 from app.trading.application.capital import AllocateCapital, EnsureUserCapital
 from app.trading.application.liquidation import LiquidateAccountAtMarket
 from app.trading.application.matching import OrderMatcher
@@ -63,17 +65,17 @@ TODAY = date(2026, 11, 19)
 FROZEN = Decimal("1005.01")
 
 
-async def _seed_security() -> bool:
-    """确保 `securities` 有 600000；返回是否是本用例插入的（清理时只删自己插的）。"""
+async def _seed_security(code: str = CODE) -> bool:
+    """确保 `securities` 有该代码；返回是否是本用例插入的（清理时只删自己插的）。"""
     async with session_scope() as session:
         exists = (
             await session.execute(
-                text("select 1 from securities where code = :code"), {"code": CODE}
+                text("select 1 from securities where code = :code"), {"code": code}
             )
         ).scalar_one_or_none()
         if exists:
             return False
-        session.add(SecurityRow(code=CODE, name="浦发银行", market="SH", board="main"))
+        session.add(SecurityRow(code=code, name="浦发银行", market="SH", board="main"))
     return True
 
 
@@ -108,7 +110,11 @@ async def _seed_position(
 
 
 async def _cleanup(
-    account_id: UUID, principal_id: UUID, *, security_inserted: bool
+    account_id: UUID,
+    principal_id: UUID,
+    *,
+    security_inserted: bool,
+    extra_security_codes: tuple[str, ...] = (),
 ) -> None:
     async with session_scope() as session:
         for table in (
@@ -148,6 +154,10 @@ async def _cleanup(
         if security_inserted:
             await session.execute(
                 text("delete from securities where code = :code"), {"code": CODE}
+            )
+        for code in extra_security_codes:
+            await session.execute(
+                text("delete from securities where code = :code"), {"code": code}
             )
 
 
@@ -790,3 +800,132 @@ async def test_liquidation_rereads_account_under_lock_when_orm_instance_held() -
         assert outcome.cash_after == Decimal("151000.00")
     finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+# ------------------------------------- 竞价结算（评审二轮）：同会话跨 per-order commit
+
+CODE2 = "600001"
+AUCTION_PLACE_NOW = datetime(2026, 11, 19, 9, 16, 0, tzinfo=CN_TZ)
+AUCTION_QUOTE_AS_OF = datetime(2026, 11, 19, 9, 24, 30, tzinfo=CN_TZ)
+AUCTION_SETTLE_NOW = datetime(2026, 11, 19, 9, 25, 10, tzinfo=CN_TZ)
+
+
+class _AuctionMarket(FakeMarket):
+    async def auction_quote(self, code: str):
+        return await self.quote(code)
+
+
+class _PauseSecondAccountReadRepo(SqlTradingRepository):
+    """第一次账户读时强引用 ORM 实例（模拟生产里的同会话强引用），第二次读前暂停。
+
+    修复前 `_settle_order` 走 `get_account(for_update=True)`，修复后走
+    `get_account_for_update`；两个方法都经过本钩子，红→绿对比发生在同一探针位置。
+    """
+
+    def __init__(self, session: AsyncSession, reached: asyncio.Event, resume: asyncio.Event):
+        super().__init__(session)
+        self._reached = reached
+        self._resume = resume
+        self.calls = 0
+        self.held = None
+
+    async def _before_account_read(self, account_id: UUID) -> None:
+        self.calls += 1
+        if self.calls == 1:
+            # 强引用锁内读到的 ORM 实例，让它跨 per-order commit 存活（不被弱引用回收）
+            self.held = await self.session.get(CapitalAccount, account_id)
+        elif self.calls == 2:
+            self._reached.set()
+            await asyncio.wait_for(self._resume.wait(), timeout=10)
+
+    async def get_account(self, account_id: UUID, *, for_update: bool = False):
+        await self._before_account_read(account_id)
+        return await super().get_account(account_id, for_update=for_update)
+
+    async def get_account_for_update(self, account_id: UUID):
+        await self._before_account_read(account_id)
+        return await super().get_account_for_update(account_id)
+
+    async def upsert_auction_settlement(self, settlement) -> None:
+        # 基线漂移（非本片）：全新库上 `oms_auction_settlement.id` 是 uuid 无默认值
+        # （迁移 20261279 与模型不一致，见 roadmap #20），与本用例无关，不落这张表。
+        return None
+
+
+async def test_auction_settle_second_order_rereads_account_under_lock() -> None:
+    """同账户两只票的竞价单在同一结算会话里连续成交：第二单不得用旧账户对象回写。
+
+    `SettleOpenAuction` 全程一个会话、每单 commit（`expire_on_commit=False`）。
+    旧实现第二单的 `get_account(for_update=True)` 命中第一单留下的旧 `CapitalAccount`
+    （cash=98994.99），把两次成交之间提交的 +50000 入金整行回写抹掉（97989.98）；
+    修复后 `get_account_for_update` 锁内读列，入金保留（147989.98）。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    code2_inserted = await _seed_security(CODE2)
+    account_id = await _seed_account(principal_id)
+    try:
+        quote = replace(_quote(), as_of=AUCTION_QUOTE_AS_OF)
+        market = _AuctionMarket(quote, _book())
+        for code in (CODE, CODE2):
+            async with session_scope() as session:
+                result = await place_order(
+                    SqlTradingRepository(session),
+                    market,
+                    _settings(),
+                    PlaceOrderCommand(
+                        code=code, side="buy", price=Decimal("10.00"), qty=100
+                    ),
+                    principal_id=principal_id,
+                    now=AUCTION_PLACE_NOW,
+                )
+            assert result.ok, result
+        assert (await _snapshot(account_id))["frozen_cash"] == FROZEN * 2
+
+        reached, resume = asyncio.Event(), asyncio.Event()
+        summary: list = []
+
+        async def _settle() -> None:
+            async with session_scope() as session:
+                repo = _PauseSecondAccountReadRepo(session, reached, resume)
+                summary.append(
+                    await SettleOpenAuction(repo, market, _settings()).execute(
+                        now=AUCTION_SETTLE_NOW
+                    )
+                )
+
+        task = asyncio.create_task(_settle())
+        try:
+            await asyncio.wait_for(reached.wait(), timeout=10)
+            # 第一单已成交并提交；此时并发入金 +50000
+            async with session_scope() as s2:
+                r2 = SqlTradingRepository(s2)
+                await EnsureUserCapital(r2).execute(principal_id)
+                await AllocateCapital(r2).execute(
+                    principal_id=principal_id,
+                    account_id=account_id,
+                    amount=Decimal("50000.00"),
+                )
+            resume.set()
+            await asyncio.wait_for(task, timeout=10)
+        finally:
+            resume.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        assert summary and summary[0].filled_orders == 2, summary
+        snap = await _snapshot(account_id)
+        # 100000 + 50000 − 2 × 1005.01
+        assert snap["cash"] == Decimal("147989.98"), "入金被竞价结算的陈旧整行回写抹掉"
+        assert snap["withdrawable_cash"] == Decimal("147989.98")
+        assert snap["frozen_cash"] == Decimal("0.00")
+        assert {o.status for o in snap["orders"]} == {"filled"}
+        assert len(snap["trades"]) == 2
+    finally:
+        await _cleanup(
+            account_id,
+            principal_id,
+            security_inserted=security_inserted,
+            extra_security_codes=(CODE2,) if code2_inserted else (),
+        )
