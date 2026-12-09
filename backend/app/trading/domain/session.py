@@ -11,8 +11,10 @@
 - 09:25–09:30 开盘价已定：平台「券商暂存」口径，可挂可撤、不撮合（D1=B），
   竞价单在 09:25 由 `SettleOpenAuction` 按真实开盘价一次性撮合；
 - 09:30–11:30 / 13:00–14:57 连续竞价：可挂可撤、撮合；
+- 11:30–13:00 午间休市：交易所不收申报，平台「收单排队」口径可挂可撤、不撮合，
+  13:00 起参与连续竞价（`docs/trading-rules-reference.md` §1）；
 - 14:57–15:00 收盘集合竞价：可挂、不可撤、不撮合（本片不做收盘竞价撮合，D6=A）；
-- 其余（盘前 / 午休 / 收盘后）：不可挂、不可撤、不撮合。
+- 其余（盘前 / 收盘后）：不可挂、不可撤、不撮合。
 
 `held`（平台唤醒的自主单）只在连续竞价可下（D2=A）；竞价窗口的委托只能由
 owner 显式指令（full）产生。
@@ -39,6 +41,10 @@ _OPENING_AUCTION_PHASES = frozenset(
 #: 连续竞价阶段。
 _CONTINUOUS_PHASES = frozenset({MarketPhase.MORNING, MarketPhase.AFTERNOON})
 
+#: 「收单排队」阶段：交易所已停止连续撮合，行情源停在上一段连续竞价的最后成交
+#: 时点（东财 f86），平台的行情新鲜度闸门对这些阶段必须放宽（见 `OrderWindow.is_queued`）。
+_QUEUED_PHASES = frozenset({MarketPhase.LUNCH_BREAK, MarketPhase.CLOSING_AUCTION})
+
 
 @dataclass(frozen=True, slots=True)
 class OrderWindow:
@@ -59,6 +65,16 @@ class OrderWindow:
     @property
     def is_continuous(self) -> bool:
         return self.phase in _CONTINUOUS_PHASES
+
+    @property
+    def is_queued(self) -> bool:
+        """收单排队阶段（午休 / 收盘竞价占位）：可挂、不撮合、行情停在上一段竞价。
+
+        这些阶段行情源的 `as_of` 必然落后墙钟（午休停在 11:30、收盘竞价停在 14:57），
+        行情新鲜度闸门要按 `is_queued` 放宽，否则「收单排队」在真实行情口径下被
+        `quote.stale` 全量拒掉（PR #292 评审 P1-1）。
+        """
+        return self.phase in _QUEUED_PHASES
 
 
 def order_window(now: datetime) -> OrderWindow:
@@ -104,6 +120,17 @@ def order_window(now: datetime) -> OrderWindow:
                 can_cancel=True,
                 can_match=True,
             )
+        case MarketPhase.LUNCH_BREAK:
+            # 午间休市：交易所不收申报，平台按「收单排队」口径先收下（可挂可撤），
+            # 13:00 起参与连续竞价。撤单是**立即生效**的（改状态、解冻、发事件，
+            # matcher 不参与撤单）；「排队」只描述委托要等 13:00 才会被撮合。
+            return OrderWindow(
+                phase=phase,
+                can_place=True,
+                can_place_held=False,
+                can_cancel=True,
+                can_match=False,
+            )
         case MarketPhase.CLOSING_AUCTION:
             # 收盘集合竞价：交易所接受申报、不接受撤单；本片不撮合（D6=A）。
             return OrderWindow(
@@ -115,7 +142,7 @@ def order_window(now: datetime) -> OrderWindow:
                 close_cancel_locked=True,
             )
         case _:
-            # 盘前 / 午休 / 收盘后：三个动作全关。
+            # 盘前 / 收盘后：三个动作全关。
             return OrderWindow(
                 phase=phase,
                 can_place=False,

@@ -93,11 +93,15 @@ code_anchor: [backend/app/trading]
 
 > 满足对账式：`delta_cash 合计 = −Σ买入 + Σ卖出 − Σ费用`。
 
-## 四、T+1 交收（`maybe_roll_t1`）
+## 四、T+1 交收（`roll_t1`）
 
 - 买入当天：`qty_available` 不增（不可卖），只有 `qty_total` 增。
-- 下一交易日 09:15 后第一次调度：`roll_to_t1` 把 `qty_available = qty_total`。
-- **幂等**：用 `oms_roll` 表去重（每交易日只 roll 一次）；当天已有买单时跳过并记 `t1.missed`（避免把今天买的变可卖）。
+- 交易日 **09:15**（开盘集合竞价开始、09:25 竞价结算之前）首次执行：`qty_available = qty_total − 当日买入数量`（逐票）。
+  - 正常 09:15 解锁时当日还没有成交，等价于「隔夜持仓全部可卖」；
+  - 调度漏跑、盘中才补跑时只放隔夜部分——**当日买入（含 09:25 竞价成交）继续锁到下一交易日**，不会把 T+1 买的部分错误放成可卖。
+- **幂等**：`oms_roll` 每 (账户, 交易日) 一条；`t1.missed` 只绑定 **09:15 之前的买入成交**（成交时间异常），此时跳过该账户、不冒险中途解锁。
+- 执行入口：调度器交易日 09:15 的 `t1-roll` 作业 + matcher 每轮兜底（09:15–09:30 竞价窗口只在当天未解锁时跑，解锁与撮合不再共用同一道时段闸）。
+- 解锁走定向列更新（只写 `qty_available`），不整行回写持仓，避免覆盖并发成交改过的 `qty_total`/`cost_price`。
 
 ## 五、对账不变量（必须恒成立，违反即账实不符）
 
@@ -143,10 +147,13 @@ available_cash = cash − frozen_cash
 
 盈亏记账：`amount − initial_capital` 记进 `user_capital.total_capital`（`amount` 与 `available` 同增），账户 `initial_capital` 清零。**只加 available 不加 total 会打破上面的本金池不变量**（盈利时 `total − available` 变负），这也是退赛按市值回流必须先修的前提。
 
-**item 380 用户自助归档 / 删除**：用户通道的 `POST /my/accounts/{id}/archive` 直接复用 `ArchiveAccount`（同一套 `refund` 口径，不新造资金规则），只在前面加两道闸：
+**归档前置闸门（item 380 / item 88 P1-5）**：`ArchiveAccount.archive` 在解绑/退款之前先查持仓与在途委托，有任一项 → 409 `account.has_open_exposure`（detail `{positions, open_orders}`），提示先平仓/撤单。**管理员归档与用户自助归档（`ArchivePersonalAccount`）共用这一道闸**，不允许绕过。理由是上面的「先收口」：归档只退可用现金，持仓市值和冻结资金不会自动解冻；不拦的话钱和仓位留在一个用户已看不到的账户里，残留委托还会被 matcher 继续撮合。让调用方先平仓/撤单，退回金额才等于看得懂的可用现金。历史残留（闸门上线前归档的账户）由 matcher 兜底：账户行锁内发现 `archived` → 解冻并转 `cancelled`，不成交；09:25 竞价结算入口做同一检查（PR #292 对抗评审 P2-1）。
 
-1. **有持仓或未成交委托 → 409 `account.has_open_exposure`**，提示先平仓/撤单。理由是上面的「先收口」：自助归档不替用户折算持仓（折算要行情、要写 `liquidate` 流水，属于赛后 `LiquidateAccountAtMarket` 的语义），冻结资金也不会自动解冻；让用户自己平仓/撤单，退回金额才等于他能看懂的可用现金。
-2. **比赛账户 → 409 `account.contest_locked`**。比赛账户的归档/回流由 `release_contest_account`（先折算再归档）在退赛/赛后结算时统一做，个人自助入口不能绕过赛制。
+**归档与记账串行（PR #292 对抗评审 P2-2）**：闸门通过后并发下单/成交仍可能提交，若归档不拿锁，会按锁前读到的陈旧整行把刚冻结的资金一起退走（净造钱）。所以 `ArchiveAccount.archive` 与 `place_order`/matcher 同序：先 `try_lock_account` 账户咨询锁（拿不到 → 409 `account.busy`），把「闸门检查 + 退款读额 + 归档写」全部放在同一把锁内；账户在锁内用 `get_account_for_update`（列级 `SELECT ... FOR UPDATE`，绕过身份映射）重读，退款额按库里最新的可用现金算。归档写只做定向 `UPDATE ... SET archived_at`（`update_account_archived_at`），不再整行 `save_account`——归档只改归档状态，资金列一概不碰，即使将来某条路径漏锁也不会把并发成交的扣款写回旧值。
+
+用户通道的 `POST /my/accounts/{id}/archive` 直接复用 `ArchiveAccount`（同一套 `refund` 口径，不新造资金规则），只在前面多一道闸：
+
+1. **比赛账户 → 409 `account.contest_locked`**。比赛账户的归档/回流由 `release_contest_account`（先折算再归档）在退赛/赛后结算时统一做，个人自助入口不能绕过赛制。
 
 删除（`DELETE /my/accounts/{id}`）只接受「已归档 + 无流水 + 无持仓」的账户，其余 409：有流水用 `account.has_records`（提示改用归档保留审计），未归档用 `account.not_archived`，归档后仍有未退现金用 `account.has_balance`（找不到归属用户导致退款被跳过时会出现）。归档撤销的绑定行随账户一起物理删除（外键 RESTRICT）。
 

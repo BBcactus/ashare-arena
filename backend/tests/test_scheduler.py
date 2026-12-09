@@ -1936,3 +1936,28 @@ def test_next_run_weekly_at_passed_still_uses_backoff_after_manual_attempt():
     )
 
     assert display == _on(2026, 11, 23, 16, 30)
+
+
+def test_t1_roll_job_registered_at_0915() -> None:
+    """装配级保护（PR #292 评审 P2-3）：`t1-roll` 必须挂在 09:15、仅交易日。
+
+    09:15–09:30 matcher 不撮合、不能兼任日初作业（item 88 P1-1）；漏注册会让
+    隔夜持仓锁到 09:30 之后才可卖，开盘竞价卖单全部被 T+1 拒。09:25 开盘竞价
+    结算之前必须解锁完成，所以时点只能是 09:15。
+    """
+    from app.main import register_t1_roll_job
+
+    class _Trading:
+        def repo_scope(self):  # pragma: no cover - 装配测试不执行任务
+            raise AssertionError("装配测试不应执行 t1-roll 任务")
+
+    class _MarketData:
+        calendar = None
+
+    scheduler = DataScheduler(settings, _Market())  # type: ignore[arg-type]
+    register_t1_roll_job(scheduler, _Trading(), _MarketData())
+    jobs = {job.name: job for job in scheduler._jobs}
+
+    assert "t1-roll" in jobs, "调度器缺少 t1-roll（T+1 解锁日任务）"
+    assert jobs["t1-roll"].at == time(9, 15)
+    assert jobs["t1-roll"].trading_day_only is True

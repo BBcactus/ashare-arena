@@ -341,7 +341,7 @@ class OmsAuctionSettlement(Base):
         UniqueConstraint(
             "trade_date", "code", name="uq_oms_auction_settlement_date_code"
         ),
-        Index("ix_oms_auction_settlement_status", "status"),
+        Index("ix_oms_auction_settlement_status", "trade_date", "status"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)

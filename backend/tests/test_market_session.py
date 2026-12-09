@@ -142,7 +142,7 @@ def test_non_iso_name_key_is_rejected():
         (at(2026, 11, 18, 9, 20), "call_auction_locked", True, False),
         (at(2026, 11, 18, 9, 25), "auction_settled", True, True),
         (at(2026, 11, 18, 10, 0), "morning", True, True),
-        (at(2026, 11, 18, 11, 30), "lunch_break", False, False),
+        (at(2026, 11, 18, 11, 30), "lunch_break", True, True),
         (at(2026, 11, 18, 14, 57), "closing_auction", True, False),
         (at(2026, 11, 18, 15, 0), "closed", False, False),
     ],

@@ -565,7 +565,9 @@ async def refund_archived_account(
 
     # 固定加锁顺序：先池后账户（与 Allocate/Withdraw 一致）
     pool = await EnsureUserCapital(repo).execute(owner_principal, for_update=True)
-    locked = await repo.get_account(account.id, for_update=True)
+    # 锁内按列重读（绕过身份映射）：调用方（ArchiveAccount）在锁前可能读过同一账户，
+    # 拿身份映射里的旧对象算退款额会把并发成交/出入金抹掉（PR #292 对抗评审 P2-2）。
+    locked = await repo.get_account_for_update(account.id)
     if locked is None:
         return None
     amount = locked.available_cash
@@ -605,7 +607,7 @@ async def refund_archived_account(
             dedupe_key=f"capital:{transfer.id}",
         )
     )
-    # 归档对象与锁定行是同一个 session identity，回填供调用方返回
+    # 回填锁内读到的余额，供调用方（归档回执）返回归档后的账户状态
     account.cash = locked.cash
     account.initial_capital = locked.initial_capital
     account.withdrawable_cash = locked.withdrawable_cash

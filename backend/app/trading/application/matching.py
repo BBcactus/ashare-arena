@@ -18,7 +18,7 @@ import time as time_module
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import asdict
-from datetime import datetime, time
+from datetime import date, datetime, time
 from decimal import Decimal
 
 from app.core.config import Settings
@@ -120,6 +120,9 @@ class OrderMatcher:
         self._interval = interval_seconds or settings.matcher_interval_seconds
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
+        # 当日 T+1 解锁已完成的日子：竞价窗口（09:15–09:30）只在解锁未完成时跑
+        # `run_once`，避免每 3 秒写一条空的 task_run。
+        self._rolled_day: date | None = None
         # 后台「任务管理」页的暂停开关（运行时可变；与 settings.matcher_enabled 是「与」关系）
         self._task_enabled = bool(task_enabled)
         self._running = False
@@ -191,7 +194,7 @@ class OrderMatcher:
         while not self._stop.is_set():
             try:
                 # 暂停 / 非交易时段不跑，也就不写 task_run（否则一天两万条空转记录）
-                if self.enabled() and not self._running and await self._in_session(now_cn()):
+                if self.enabled() and not self._running and await self._should_run(now_cn()):
                     await self.run_once()
             except asyncio.CancelledError:
                 raise
@@ -285,10 +288,13 @@ class OrderMatcher:
     async def _run_once(self, now: datetime | None = None) -> MatchSummary:
         now = now or now_cn()
         summary = MatchSummary()
+        # T+1 解锁是「日初作业」，不和连续竞价的时段闸共用一道门（item 88 P1-1）：
+        # 09:15–09:30 不撮合，但解锁必须在 09:25 竞价结算之前完成，否则 09:30
+        # 首次 roll 会看到竞价买入而整账户跳过，隔夜持仓全天不可卖。
+        # `roll_t1` 自带「09:15 起 / 交易日 / 按日幂等」判断，这里无条件调用。
+        await self._roll_t1(now)
         if not await self._in_session(now):
             return summary
-
-        await self._roll_t1(now)
 
         # 触发引擎先跑：保护卖单在下一轮就能被撮合，不会等到下一个 3 秒周期。
         if self._trigger_engine is not None:
@@ -354,6 +360,30 @@ class OrderMatcher:
                 summary.filled_trades,
             )
         return summary
+
+    async def _should_run(self, now: datetime) -> bool:
+        """循环要不要跑一轮：连续竞价撮合，或开盘竞价窗口里 T+1 解锁还没做。"""
+        if await self._in_session(now):
+            return True
+        return await self._in_roll_window(now)
+
+    async def _in_roll_window(self, now: datetime) -> bool:
+        """09:15–09:30 开盘竞价窗口：不撮合，但要在 09:25 结算前完成 T+1 解锁。
+
+        只在当天解锁还没完成时返回 True——解锁完成后窗口内不再空转。
+        调度漏跑时（`t1-roll` 没跑）这里就是兜底：进程 09:16 起来也能在
+        竞价结算之前把隔夜持仓放开。
+        """
+        if not order_window(now).opening_auction:
+            return False
+        today = trade_date_of(now)
+        if self._rolled_day == today:
+            return False
+        if self._calendar is not None:
+            calendar = await self._calendar.get_calendar()
+            if not calendar.is_trading_day(today):
+                return False
+        return True
 
     async def _in_session(self, now: datetime) -> bool:
         # 时段闸最先判：`matcher_force_session` 只能绕过「交易日历」这层本地演示开关，
@@ -438,6 +468,15 @@ class OrderMatcher:
             account = await repo.get_account(order.account_id, for_update=True)
             if account is None:
                 summary.skip(f"{order.code}:account.not_found")
+                return
+            if account.archived:
+                # 归档账户不参与任何撮合（item 88 P1-2/P1-5）：收口/退赛后残留的
+                # 委托若继续成交，钱和持仓会写进一个用户已经看不到的账户。
+                # 在账户行锁内解冻并转 cancelled，与 liquidation/撤单同一套账务。
+                await terminate_archived_order(
+                    repo, fresh, account, now=now, summary=summary
+                )
+                await repo.commit()
                 return
             position = await repo.get_position(
                 order.account_id, order.code, for_update=True
@@ -720,11 +759,59 @@ class OrderMatcher:
                 now=now,
                 force_session=self._settings.matcher_force_session,
             )
+        # 09:15 之后调用过（无论有没有账户要解锁）就记为「今天跑过」：
+        # 竞价窗口的循环不再每 3 秒空转写 task_run。09:30 起的撮合轮次仍会
+        # 调 `roll_t1`（按日幂等），新账户/漏跑账户在连续竞价里照样补齐。
+        if (now.hour, now.minute) >= (9, 15):
+            self._rolled_day = trade_date_of(now)
 
 
 #: 模块级出口：开盘竞价结算（`auction.SettleOpenAuction`）复用连续竞价的同一套账务。
 #: `OrderMatcher.settle_fills` 是 staticmethod，取出来就是普通函数。
 settle_fills = OrderMatcher.settle_fills
+
+
+async def terminate_archived_order(
+    repo: TradingRepository,
+    order: Order,
+    account: Account,
+    *,
+    now: datetime,
+    summary: MatchSummary,
+) -> None:
+    """归档账户的残留委托：解冻 → `cancelled`，并回灌事件（不撮合）。
+
+    连续竞价（matcher `_apply`）与 09:25 开盘竞价结算（`SettleOpenAuction`）
+    共用这一段账务：归档账户不该在任何撮合路径产生成交，收口/退赛后残留的
+    委托只能解冻作废。调用方已持有账户行锁与咨询锁；账务与
+    `liquidation._cancel_open_orders` 一致：买解冻资金、卖解冻数量。
+    """
+    if order.side is Side.BUY:
+        account.frozen_cash = money(
+            max(Decimal("0.00"), account.frozen_cash - order.frozen_remaining())
+        )
+        account.sync_withdrawable()
+        await repo.save_account(account)
+    else:
+        position = await repo.get_position(
+            order.account_id, order.code, for_update=True
+        )
+        if position is not None:
+            position.frozen_qty = max(0, position.frozen_qty - order.remaining_qty)
+            await repo.save_position(position)
+    reason = "账户已归档，委托作废"
+    order.status = OrderStatus.CANCELLED
+    order.cancelled_at = now
+    order.reason = f"{order.reason} | {reason}" if order.reason else reason
+    await repo.save_order(order)
+    event = order_event(order, as_of=now, reason=reason)
+    if event is not None:
+        await repo.emit(event)
+    summary.skip(f"{order.code}:account.archived")
+
+
+#: T+1 解锁的计划时点：交易日 09:15（开盘集合竞价开始，09:25 竞价结算之前）。
+T1_UNLOCK_TIME = time(9, 15)
 
 
 async def roll_t1(
@@ -734,10 +821,17 @@ async def roll_t1(
     now: datetime | None = None,
     force_session: bool = False,
 ) -> list[dict]:
-    """T+1 解锁：交易日 09:15 后首次执行，按 (账户, 交易日) 幂等。
+    """T+1 解锁：交易日 09:15 起首次执行，按 (账户, 交易日) 幂等。
 
-    如果当天已有买入成交却没跑过解锁，说明漏跑了——记 `t1.missed` 而不是
-    中途解锁，否则当天买的股票会被放行卖出，破坏 T+1。
+    解锁口径是 `qty_available = qty_total − 当日买入数量`（逐票），不是直接把
+    `qty_total` 全放成可卖：09:25 开盘竞价结算发生在 09:15 解锁之后，当天竞价
+    买入的部分必须继续锁到下一交易日。正常 09:15 解锁时当日还没有任何成交，
+    等价于「隔夜持仓全部可卖」；调度漏跑、10:00 才补跑时，也不会把当天已经
+    买入的部分错误放成可卖（T+1 不破）。
+
+    `t1.missed` 判据只绑定**解锁时点（09:15）之前**的买入成交：正常交易日 09:15
+    前不可能有成交，出现即说明成交时间异常，此时不冒险中途解锁、记 `t1.missed`
+    跳过该账户；09:25 竞价结算在解锁时点之后，不会毒化当天解锁。
     """
     now = now or now_cn()
     if not force_session and (now.hour, now.minute) < (9, 15):
@@ -747,6 +841,7 @@ async def roll_t1(
         cal = await calendar.get_calendar()
         if not cal.is_trading_day(today):
             return []
+    unlock_cutoff = combine_cn(today, T1_UNLOCK_TIME)
 
     results: list[dict] = []
     for account in await repo.list_accounts():
@@ -758,8 +853,20 @@ async def roll_t1(
             continue
         if await repo.get_roll(account.id, today) is not None:
             continue
-        buys = await repo.count_trades(account.id, today, side=Side.BUY)
-        if buys > 0:
+        # 与撮合/撤单同序：先拿账户咨询锁再读改写持仓，避免读到成交中间态。
+        # 拿不到说明账户正在记账，本轮跳过，下一轮/09:30 撮合轮次再补。
+        if not await repo.try_lock_account(account.id):
+            logger.info("t1 roll: 账户 %s 正在记账，本轮跳过", account.id)
+            continue
+        # 锁内重查判重（PR #292 评审 P3-4）：09:15 调度任务与 matcher 兜底轮次并发时，
+        # 两个入口都能在锁外通过上面的判重；先拿到锁的那个提交后，后来者不重查就会
+        # 撞 `oms_roll (account_id, trade_date)` 唯一约束，把整轮 roll 记成 failed。
+        if await repo.get_roll(account.id, today) is not None:
+            continue
+        buys_before_unlock = await repo.count_trades(
+            account.id, today, side=Side.BUY, before=unlock_cutoff
+        )
+        if buys_before_unlock > 0:
             await repo.add_roll(
                 T1Roll(
                     account_id=account.id,
@@ -770,10 +877,14 @@ async def roll_t1(
             )
             results.append({"account_id": account.id, "status": "skipped"})
             continue
+        bought_today = await repo.buy_qty_by_code(account.id, today)
         for position in await repo.list_positions(account.id):
-            if position.qty_available != position.qty_total:
-                position.qty_available = position.qty_total
-                await repo.save_position(position)
+            target = max(0, position.qty_total - bought_today.get(position.code, 0))
+            # 只放不缩：可卖数量绝不因解锁而变小（多账户/重复调度下也是幂等的）
+            if position.qty_available < target:
+                await repo.update_position_available(
+                    account.id, position.code, target
+                )
         await repo.add_roll(
             T1Roll(account_id=account.id, trade_date=today, status="done")
         )

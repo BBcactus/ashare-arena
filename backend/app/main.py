@@ -197,6 +197,7 @@ from app.trading.api.rules_routes import router as rules_router
 from app.trading.application.auction import SettleOpenAuction
 from app.trading.application.equity_daily import SnapshotDailyEquity
 from app.trading.application.mandate import record_day_start_equity
+from app.trading.application.matching import roll_t1
 from app.trading.application.orders import expire_open_orders
 from app.trading.application.selfcheck import RunSelfCheck
 from app.trading.infrastructure.container import TradingContainer
@@ -245,6 +246,22 @@ async def _load_task_switch() -> TaskSwitch:
         logger.warning("读取任务开关失败，按默认值运行", exc_info=True)
         return TaskSwitch()
     return TaskSwitch.from_entries(entries)
+
+
+def register_t1_roll_job(scheduler: DataScheduler, trading, marketdata) -> None:
+    """注册 T+1 解锁日任务：交易日 09:15，必须早于 09:25 开盘竞价结算。
+
+    独立 daily 任务而不是 matcher 兼任（item 88 P1-1）：09:15–09:30 matcher 不撮合，
+    不能兼任日初作业；`roll_t1` 按 (账户, 交易日) 幂等，matcher 09:30 的兜底调用与
+    手工补跑都不会重复。抽成模块级函数是为了装配测试能直接断言「jobs 含 t1-roll@09:15」。
+    """
+
+    async def _roll_t1_job() -> dict:
+        async with trading.repo_scope() as repo:
+            results = await roll_t1(repo, calendar=marketdata.calendar)
+        return {"results": results}
+
+    scheduler.add_daily_job("t1-roll", time(9, 15), _roll_t1_job)
 
 
 @asynccontextmanager
@@ -823,6 +840,12 @@ async def lifespan(app: FastAPI):
         scheduler.add_daily_job(
             "open-auction-settle", time(9, 25, 10), _settle_open_auction
         )
+
+    # T+1 解锁：交易日 09:15（开盘集合竞价开始）在 09:25 竞价结算之前把隔夜持仓
+    # 放开可卖（item 88 P1-1）。放在独立 daily 任务而不是 matcher 里，是因为
+    # 09:15–09:30 matcher 不撮合、不能兼任日初作业；roll_t1 按 (账户, 交易日) 幂等，
+    # matcher 09:30 的兜底调用与手工补跑都不重复。
+    register_t1_roll_job(scheduler, trading, marketdata)
 
     # mandate 单日亏损的基准权益：每交易日 09:20 记一次（首次买入还会惰性补齐）
     async def _record_mandate_baseline() -> dict:

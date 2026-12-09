@@ -454,9 +454,9 @@ class SqlTradingRepository:
     async def get_account(self, account_id: UUID, *, for_update: bool = False) -> Account | None:
         stmt = select(CapitalAccount).where(CapitalAccount.id == account_id)
         if for_update:
-            # 不加 populate_existing（item 85 P2-1 评估）：归档→退款
-            # （capital.refund_archived_account）依赖身份映射里未提交的 archived_at，
-            # 刷新会把归档丢掉。需要「锁内一定读库值」的路径用 get_account_for_update。
+            # 保持身份映射语义（不加 populate_existing）：命中会话对象时返回会话里的
+            # 值，调用方在本事务内先读后改的顺序依赖这一点。需要「锁内一定读库值」
+            # 的路径（下单/撤单/竞价结算/归档退款）用 get_account_for_update。
             stmt = stmt.with_for_update()
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return _account(row) if row else None
@@ -465,8 +465,8 @@ class SqlTradingRepository:
         """锁内重读账户：直接读列值（`SELECT ... FOR UPDATE`），绕过 session 身份映射。
 
         为什么不能复用 `get_account(..., for_update=True)`：后者命中身份映射时返回的是
-        会话里的旧对象（归档→退款流程依赖这一点，见 `capital.refund_archived_account`），
-        拿它做资金校验或整行回写会覆盖并发提交的成交/出入金（item 85 P0-2）。
+        会话里的旧对象，拿它做资金校验或整行回写会覆盖并发提交的成交/出入金
+        （item 85 P0-2；归档退款同理，PR #292 对抗评审 P2-2）。
         """
         stmt = (
             select(CapitalAccount.__table__)
@@ -718,6 +718,20 @@ class SqlTradingRepository:
         row.allowed_playbooks = list(rules.allowed_playbooks)
         row.forbidden = list(rules.forbidden)
 
+    async def update_account_archived_at(
+        self, account_id: UUID, archived_at: datetime
+    ) -> None:
+        """归档只写 `archived_at` 一列（PR #292 对抗评审 P2-2）。
+
+        整行 `save_account` 会把调用方读到的现金/冻结按旧值写回，抹掉并发成交的
+        扣款（退款按旧余额算 = 净造钱）。归档只改归档状态，资金列一概不碰。
+        """
+        await self.session.execute(
+            update(CapitalAccount)
+            .where(CapitalAccount.id == account_id)
+            .values(archived_at=archived_at)
+        )
+
     async def save_day_start_equity(
         self,
         account_id: UUID,
@@ -839,6 +853,26 @@ class SqlTradingRepository:
         row.cost_price = position.cost_price
         row.last_price = position.last_price
 
+    async def update_position_last_price(
+        self, account_id: UUID, code: str, price: Decimal
+    ) -> None:
+        """定向更新盯市价，不动数量/成本（pulse 并发安全的写入口，item 88 P1-4）。"""
+        await self.session.execute(
+            update(OmsPosition)
+            .where(OmsPosition.account_id == account_id, OmsPosition.code == code)
+            .values(last_price=price)
+        )
+
+    async def update_position_available(
+        self, account_id: UUID, code: str, qty_available: int
+    ) -> None:
+        """定向更新可卖数量，不动总量/成本（T+1 解锁并发安全的写入口，item 88 P1-4）。"""
+        await self.session.execute(
+            update(OmsPosition)
+            .where(OmsPosition.account_id == account_id, OmsPosition.code == code)
+            .values(qty_available=qty_available)
+        )
+
     # ------------------------------------------------------------------ 委托
 
     async def add_order(self, order: Order) -> Order:
@@ -928,6 +962,10 @@ class SqlTradingRepository:
         statuses: list[OrderStatus] | None = None,
         limit: int = 100,
     ) -> list[Order]:
+        # 会话是 autoflush=False：先 flush 本事务里挂起的 `save_order` 改动，再查。
+        # 分页撤销（liquidation._cancel_open_orders）依赖「查到的就是本事务的当前
+        # 视图」——不 flush 的话已撤的委托仍会按旧状态被查回来（item 88 P1-2）。
+        await self.session.flush()
         stmt = select(OmsOrder).where(OmsOrder.account_id == account_id)
         if statuses:
             stmt = stmt.where(OmsOrder.status.in_([str(s) for s in statuses]))
@@ -1525,7 +1563,12 @@ class SqlTradingRepository:
         return roll
 
     async def count_trades(
-        self, account_id: UUID, trade_date: date, *, side: Side | None = None
+        self,
+        account_id: UUID,
+        trade_date: date,
+        *,
+        side: Side | None = None,
+        before: datetime | None = None,
     ) -> int:
         start = to_utc(combine_cn(trade_date, time.min))
         end = to_utc(combine_cn(trade_date + timedelta(days=1), time.min))
@@ -1536,7 +1579,29 @@ class SqlTradingRepository:
         )
         if side is not None:
             stmt = stmt.where(OmsTrade.side == str(side))
+        if before is not None:
+            stmt = stmt.where(OmsTrade.traded_at < to_utc(before))
         return int((await self.session.execute(stmt)).scalar() or 0)
+
+    async def buy_qty_by_code(
+        self, account_id: UUID, trade_date: date
+    ) -> dict[str, int]:
+        """当日买入成交数量按证券汇总（T+1 解锁：当天买入的部分不能变可卖）。"""
+        start = to_utc(combine_cn(trade_date, time.min))
+        end = to_utc(combine_cn(trade_date + timedelta(days=1), time.min))
+        rows = (
+            await self.session.execute(
+                select(OmsTrade.code, func.coalesce(func.sum(OmsTrade.qty), 0))
+                .where(
+                    OmsTrade.account_id == account_id,
+                    OmsTrade.side == str(Side.BUY),
+                    OmsTrade.traded_at >= start,
+                    OmsTrade.traded_at < end,
+                )
+                .group_by(OmsTrade.code)
+            )
+        ).all()
+        return {str(code): int(qty or 0) for code, qty in rows}
 
     async def sum_turnover(self, account_id: UUID, trade_date: date) -> Decimal:
         """当日成交额合计（item 377：`contest.rival_action` 的大额调仓信号）。

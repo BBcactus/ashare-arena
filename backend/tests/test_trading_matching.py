@@ -331,6 +331,14 @@ async def test_matcher_never_matches_in_auction_even_when_forced(
     from app.trading.application.matching import OrderMatcher
 
     class _ExplodingRepo:
+        # T+1 解锁（item 88 P1-1）在竞价窗口里本来就该跑：允许它读账户列表并提交。
+        # 撮合相关的仓储调用（清竞价标记、读在途委托）仍必须是零次。
+        async def list_accounts(self):
+            return []
+
+        async def commit(self) -> None:
+            pass
+
         async def clear_auction_pending(self, **_kwargs):  # pragma: no cover
             raise AssertionError("竞价窗口不应触碰撮合仓储")
 
@@ -352,3 +360,53 @@ async def test_matcher_never_matches_in_auction_even_when_forced(
 
     assert summary.scanned == 0
     assert summary.filled_orders == 0
+
+
+class _EmptyRollRepo:
+    """T+1 解锁的最小仓储桩：没有账户要解锁，只需能走完一轮。"""
+
+    async def list_accounts(self):
+        return []
+
+    async def commit(self) -> None:
+        pass
+
+
+def _roll_window_matcher():
+    from app.trading.application.matching import OrderMatcher
+
+    @asynccontextmanager
+    async def scope():
+        yield _EmptyRollRepo()
+
+    return OrderMatcher(repo_scope=scope, market=object(), settings=Settings())
+
+
+@pytest.mark.asyncio
+async def test_should_run_in_opening_auction_before_t1_roll() -> None:
+    """09:16 竞价窗口、当天还没解锁：循环要跑（兜底 T+1 解锁，09:25 结算前放开隔夜仓）。"""
+    matcher = _roll_window_matcher()
+    assert await matcher._should_run(datetime(2026, 11, 19, 9, 16, tzinfo=CN_TZ)) is True
+
+
+@pytest.mark.asyncio
+async def test_should_run_skips_roll_window_after_t1_roll() -> None:
+    """解锁跑过之后（`_rolled_day` 已记）：竞价窗口不再每 3 秒空转写 task_run。"""
+    matcher = _roll_window_matcher()
+    now = datetime(2026, 11, 19, 9, 16, tzinfo=CN_TZ)
+    await matcher._roll_t1(now)
+    assert await matcher._should_run(now) is False
+
+
+@pytest.mark.asyncio
+async def test_should_run_false_before_unlock_time() -> None:
+    """09:10（盘前，解锁时点 09:15 之前）：不撮合也不解锁。"""
+    matcher = _roll_window_matcher()
+    assert await matcher._should_run(datetime(2026, 11, 19, 9, 10, tzinfo=CN_TZ)) is False
+
+
+@pytest.mark.asyncio
+async def test_should_run_true_in_continuous_session() -> None:
+    """10:00 连续竞价：正常撮合轮次。"""
+    matcher = _roll_window_matcher()
+    assert await matcher._should_run(datetime(2026, 11, 19, 10, 0, tzinfo=CN_TZ)) is True

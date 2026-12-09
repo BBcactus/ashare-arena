@@ -44,13 +44,24 @@ class _FakeRepo:
     async def get_roll(self, account_id: UUID, trade_date: date):
         return None
 
-    async def count_trades(self, account_id, trade_date, *, side: Side | None = None) -> int:
+    async def try_lock_account(self, account_id: UUID) -> bool:
+        return True
+
+    async def count_trades(
+        self, account_id, trade_date, *, side: Side | None = None, before=None
+    ) -> int:
         return 0
+
+    async def buy_qty_by_code(self, account_id, trade_date) -> dict[str, int]:
+        return {}
 
     async def list_positions(self, account_id):
         return []
 
     async def save_position(self, position) -> None:  # pragma: no cover - 本用例没有持仓
+        raise AssertionError("不该走到这里")
+
+    async def update_position_available(self, account_id, code, qty_available) -> None:
         raise AssertionError("不该走到这里")
 
     async def add_roll(self, roll):
