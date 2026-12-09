@@ -61,10 +61,12 @@ class FakeMarket(ScreenMarketPort):
         resolved: date | None = DAY,
         availability: dict[str, bool] | None = None,
         sector_fallback: bool = False,
+        lhb_gap_windows: frozenset[int] = frozenset(),
     ) -> None:
         self.rows = rows
         self.resolved = resolved
         self.sector_fallback = sector_fallback
+        self.lhb_gap_windows = lhb_gap_windows
         self.availability = availability or {
             "kline_daily": True,
             "stock_flow": True,
@@ -99,6 +101,7 @@ class FakeMarket(ScreenMarketPort):
             availability=dict(self.availability),
             data_version="abc123",
             sector_membership_fallback=self.sector_fallback,
+            lhb_gap_windows=self.lhb_gap_windows,
         )
 
 
@@ -173,6 +176,69 @@ async def test_all_null_field_reports_data_not_ready() -> None:
     market = FakeMarket([_row("600001", volume_ratio=None)])
     fact = await _execute(market, {"where": {"field": "volume_ratio", "op": ">", "value": 0}})
     assert fact["empty_reason"] == "data.not_ready"
+
+
+async def test_lhb_window_fields_report_not_collected_gap() -> None:
+    """窗口含未采集日：字段 null，并显式标记 lhb.not_collected。"""
+    market = FakeMarket(
+        [
+            _row(
+                "600001",
+                lhb_net_amt_5d=120_000_000.0,
+                lhb_net_amt_20d=None,
+                lhb_on_board_days_5=2,
+            )
+        ],
+        availability={
+            "securities": True,
+            "kline_daily": True,
+            "lhb_record": True,
+            "lhb_stock_stat": True,
+            "lhb_seat": True,
+        },
+        lhb_gap_windows=frozenset({20}),
+    )
+    fact = await _execute(
+        market,
+        {
+            "include": [
+                "lhb_net_amt_5d",
+                "lhb_net_amt_20d",
+                "lhb_on_board_days_5",
+            ]
+        },
+    )
+    item = fact["items"][0]
+    assert item["indicators"]["lhb_net_amt_5d"]["value"] == pytest.approx(120_000_000.0)
+    assert item["indicators"]["lhb_on_board_days_5"]["value"] == 2
+    assert item["lhb_net_amt_20d"] is None
+    assert "lhb.not_collected" in item["missing"]
+    # 不是缺口窗口的 null 不误标。
+    assert item["lhb_net_amt_5d"] == pytest.approx(120_000_000.0)
+
+
+async def test_lhb_field_requires_source_table() -> None:
+    market = FakeMarket(
+        [_row("600001", lhb_net_amt_5d=1.0)],
+        availability={
+            "securities": True,
+            "kline_daily": True,
+            "stock_flow": True,
+            "fact_valuation": True,
+            "zt_pool": True,
+            "sector_member": True,
+            "lhb_record": False,
+        },
+    )
+    with pytest.raises(InvalidArgument) as caught:
+        await _execute(
+            market,
+            {
+                "where": {"field": "lhb_net_amt_5d", "op": ">", "value": 0},
+                "include": ["lhb_net_amt_5d"],
+            },
+        )
+    assert caught.value.code == "screen.field_unavailable"
 
 
 async def test_near_miss_rows_do_not_count_as_matches() -> None:

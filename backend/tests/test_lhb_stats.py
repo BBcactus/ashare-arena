@@ -501,6 +501,29 @@ class TestSeatNetCrossListDedupe:
         [row] = stock_stats([detail])
         assert row.inst_net_amt == D("2000000")
 
+    def test_seat_type_case_insensitive(self) -> None:
+        """历史行 seat_type 存大写（INST/NORTH），新采集行小写；按小写判定。
+
+        真库 2021-10-15…2026-11-18 的席位全是大写。精确匹配小写时机构/北向
+        净额会返回 None（被读成「没有该类型席位」），与 `lhb_stock_stat` 已按
+        大写算出的值不一致；dragon_tiger_get 历史日期也受影响。
+        """
+        upper = LhbSeat(
+            name="机构专用", side="sell", buy=D(0), sell=D("41027636"),
+            net=D("-41027636"), seat_type="INST", seat_code="0",
+        )
+        north = LhbSeat(
+            name="深股通专用", side="sell", buy=D(0), sell=D("68536378"),
+            net=D("-68536378"), seat_type="NORTH", seat_code="2000002",
+        )
+        detail = _detail(
+            "600000", "T1", seats_buy=(), seats_sell=(upper, north)
+        )
+
+        [row] = stock_stats([detail])
+        assert row.inst_net_amt == D("-41027636")
+        assert row.north_net_amt == D("-68536378")
+
 
 class TestInvestorCategoryRows:
     """严重异常波动榜的「投资者分类」行不是席位，净额/席位统计整行跳过（P13）。

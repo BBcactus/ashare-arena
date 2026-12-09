@@ -150,7 +150,9 @@ def seat_type_net(
     ] = set()
     nets: list[Decimal] = []
     for seat in list(buy_seats) + list(sell_seats):
-        if seat_type is not None and seat.seat_type != seat_type:
+        # 库里 seat_type 大小写不统一（历史行 INST/NORMAL/NORTH，新采集行小写），
+        # 按小写判定，否则历史区间的机构/北向净额会被当成「没有该类型席位」。
+        if seat_type is not None and (seat.seat_type or "").lower() != seat_type.lower():
             continue
         if active is not None and seat.seat_code not in active:
             continue
@@ -330,7 +332,7 @@ def org_stats(details: list[LhbDetail]) -> list[LhbOrgRow]:
         code = normalize_code(detail.code)
         for side, seats in (("buy", detail.seats_buy), ("sell", detail.seats_sell)):
             for seat in seats:
-                if seat.seat_type not in ("inst", "north"):
+                if (seat.seat_type or "").lower() not in ("inst", "north"):
                     continue
                 if is_investor_category_seat(seat.seat_code, seat.name):
                     continue

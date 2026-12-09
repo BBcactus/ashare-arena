@@ -11,6 +11,22 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：S10 龙虎榜聚合字段 P1 后端（`screen_query` 近 N 日净买/机构/游资/上榜天数，2026-12-10）
+
+- **背景**：按 `docs/design/stock-screener-design.md` §8.2 S10，把「个股近 N 日龙虎榜」做成 `screen_query` 普通字段。窗口 5/10/20 写进字段名（默认 20），共 12 个 P1 字段：`lhb_net_amt_{n}d`（净买额，元）、`lhb_inst_net_{n}d`（机构专用席位净额，元）、`lhb_active_net_{n}d`（S/A/B 活跃游资席位净额，元）、`lhb_on_board_days_{n}`（上榜天数，日）。不新增指标引擎类型：`screen_fields` 里独立 `source_kind="lhb_agg"`，读侧按窗口一次性聚合，不做物化。
+- **口径（owner 裁定 + 实现裁定）**：
+  - 每 `(code, trade_date)` 只取 `is_primary=true` 一条记录，**不跨上榜原因重复求和**——实证 002086@2026-11-06 的 primary 净额 496,527.22 与另一原因记录 98,336,683.15 是不同金额，求和不成立；同日多记录只算上榜 1 天。
+  - 机构/游资净额从 `lhb_seat` 前五席位求：买/卖两榜完全相同的行按 `(seat_name, seat_code, buy, sell, net)` 去重，剔除投资者分类伪席位；`seat_type` 历史行大写、新行小写，统一按小写判定。**未用 `lhb_stock_stat.inst_net_amt`**：真库对拍发现该派生表部分日期是旧算法写的（002086@2026-12-08 把买卖两榜重复的机构行算了两遍：-44,855,161.66 vs 席位去重 -23,375,872.33），用它会让字段与 `dragon_tiger_get` 分叉。
+  - 上榜日有席位明细但没有该类型席位 = 0；该 primary 记录完全没有席位行（如北交所）= null。个股窗口内没上榜 = 0；窗口内某日全市场没有任何龙虎榜记录 = 未采集，整窗 null 并在 `missing` 追加 `lhb.not_collected`。窗口不足 N 个交易日 → null。
+- **代码落点**：`backend/app/analysis/domain/screen_fields.py`（`LHB_WINDOWS` / `LHB_FIELD_SPECS` / `WINDOW_FIELD_NAMES`）；`backend/app/analysis/infrastructure/screen_repository.py`（`_LhbAggregate` + `_load_lhb`，一次装载 20 日 primary 记录、机构/游资席位与活跃席位集合）；`backend/app/analysis/application/screen_query.py`（窗口字段进 `indicators`/`missing`，LHB 缺日提示 `lhb.not_collected`）；`backend/app/marketdata/application/lhb_stats.py` 修 `seat_type` 大小写（历史区间机构/北向净额此前返回 null）。无迁移（`lhb_record(code,trade_date)`、`lhb_seat(code,trade_date)` 索引已存在）。
+- **验证（门禁原始结果）**：
+  - 真库逐条对拍（`ashare_arena_uuid_v1`，窗口 2026-11-12…2026-12-09，无缺日；`screen_query` 进程内跑 vs `lhb_seat` 逐日手算，等价 `dragon_tiger_get` 席位口径）：
+    - 000555：`lhb_net_amt_20d=322,626,519.62`、`lhb_inst_net_20d=-66,949,796.61`、`lhb_active_net_20d=131,425,904.09`、`lhb_on_board_days_20=2`，与手算逐项一致（5/10/20 日相同）。
+    - 002086：`lhb_net_amt_5/10/20d=168,252,564.58 / 274,939,654.41 / 376,190,100.37`、`lhb_inst_net=-14,471,239.30 / -40,728,217.69 / -141,872,007.02`、`lhb_active_net=113,618,354.91 / 205,397,946.91 / 379,899,076.01`、`lhb_on_board_days=5/10/20`，与手算逐项一致。
+  - 多记录去重：002086 20 日 33 条记录、000555 同一票同日两条记录，次数仍按日计；集成用例 `test_lhb_window_aggregates_with_gap` 覆盖同日 primary+非 primary、买/卖榜重复席位、无机构席位日、10/20 日缺日 null + `lhb.not_collected`、未上榜票 0。
+  - `pytest tests/test_screen_repository.py tests/test_screen_query.py tests/test_screen_dsl.py tests/test_lhb_stats.py -q` → **121 passed, 1 skipped**（rebase 到 S9 后）；全量 `pytest -m "not env_data"` → **6055 passed, 29 skipped, 31 deselected**（109.45s）。
+  - `ruff` 0；`mypy` 本片 3 个文件 **Success**（`lhb_stats.py` 存量 9 条与 HEAD 基线相同，非本片引入）；`alembic current == heads = 20261210_indicator_daily`；`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**。
+- **未做 / 风险**：① `lhb.stock_stat` 的 stale 问题只在本字段绕开，未修派生表本身（供其它读路径的既有口径暂不动）；② 游资口径沿用「评级 S/A/B 席位」而非席位名称硬编码，评级过期（`lhb_seat_stats` 最新快照之外）会影响历史窗口；③ 不做 `rank_{field}_in_sector`、事件类（解禁/增减持/高送转），归 S12；④ 单日窗口字段（`lhb_on_board`/`lhb_net_amt` 等）仍未落地。
 ### ✅ 已落地：S9 板块聚合字段（`sector_agg` 注册项 + PIT 成分快照 + screen 两种锁定方式，2026-12-10）
 
 - **背景**：`screen_query` 有 92 个字段但没有「个股所属板块怎么样」这类字段，agent 筛不出「板块是否发酵」「所属概念弱于 2%」。本片按 `docs/design/stock-screener-design.md` §8.2 S9 落地板块聚合，不做 S10 龙虎榜、不做 `rank_{field}_in_sector`（留 S12）。

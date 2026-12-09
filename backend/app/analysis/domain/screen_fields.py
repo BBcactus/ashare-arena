@@ -28,6 +28,7 @@ from typing import Final
 from app.analysis.domain.indicators import (
     INDICATOR_SPECS,
     MAX_WINDOW,
+    NULL_INSUFFICIENT,
     IndicatorSpec,
 )
 from app.shared.kernel.errors import InvalidArgument
@@ -432,14 +433,124 @@ INDICATOR_FIELD_SPECS: Final[tuple[FieldSpec, ...]] = tuple(
     _indicator_field(spec) for spec in INDICATOR_SPECS
 )
 
-#: 全量目录 = P0（物理列） + P1（注册表指标）。DSL / 读适配 / screen_fields 共用。
-FIELD_SPECS: Final[tuple[FieldSpec, ...]] = P0_FIELD_SPECS + INDICATOR_FIELD_SPECS
+
+def _lhb_field(
+    name: str,
+    label: str,
+    *,
+    window: int,
+    dtype: str,
+    unit: str,
+    source_table: str,
+    source_tables: tuple[str, ...],
+    description: str,
+) -> FieldSpec:
+    """龙虎榜 N 日聚合字段（S10）：读侧 GROUP BY，不物化。
+
+    `source_kind="lhb_agg"` 让读适配与 `indicators_ready` 区分开——这类字段
+    不依赖 `fact_indicator_daily`，缺数据用 `missing: lhb.not_collected` 表达。
+    """
+    return FieldSpec(
+        name=name,
+        label=label,
+        category=CATEGORY_FLOW,
+        type=dtype,
+        unit=unit,
+        source_table=source_table,
+        source_column=None,
+        phase="P1",
+        queryable=True,
+        sortable=True,
+        groupable=False,
+        window=window,
+        min_bars=window,
+        null_policy=NULL_INSUFFICIENT,
+        description=description,
+        source_tables=source_tables,
+        source_kind="lhb_agg",
+    )
+
+
+#: 龙虎榜 N 日窗口（含扫描日，按交易日计）。窗口写进字段名，不开放动态窗口。
+LHB_WINDOWS: Final[tuple[int, ...]] = (5, 10, 20)
+
+LHB_FIELD_SPECS: Final[tuple[FieldSpec, ...]] = tuple(
+    spec
+    for n in LHB_WINDOWS
+    for spec in (
+        _lhb_field(
+            f"lhb_net_amt_{n}d",
+            f"{n}日龙虎榜净买额",
+            window=n,
+            dtype="number",
+            unit="yuan",
+            source_table="lhb_record",
+            source_tables=("lhb_record",),
+            description=(
+                f"最近 {n} 个交易日（含扫描日）龙虎榜净买额合计，元。"
+                "每个交易日按 (code, trade_date) 只取 is_primary 记录，不跨上榜原因重复计；"
+                "窗口内个股无记录日按 0 计；全市场某日无龙虎榜数据 → null（lhb.not_collected）"
+            ),
+        ),
+        _lhb_field(
+            f"lhb_inst_net_{n}d",
+            f"{n}日机构席位净额",
+            window=n,
+            dtype="number",
+            unit="yuan",
+            source_table="lhb_seat",
+            source_tables=("lhb_seat", "lhb_record"),
+            description=(
+                f"最近 {n} 个交易日（含扫描日）机构专用席位净额合计，元。"
+                "取自 primary 记录前五席位中 seat_type=inst 的净额之和"
+                "（买/卖两榜按完全相同席位行去重，与 dragon_tiger_get 同口径）；"
+                "个股当日上榜但无机构席位按 0 计；无席位明细 → null；全市场某日无龙虎榜数据 → null"
+            ),
+        ),
+        _lhb_field(
+            f"lhb_active_net_{n}d",
+            f"{n}日游资席位净额",
+            window=n,
+            dtype="number",
+            unit="yuan",
+            source_table="lhb_seat",
+            source_tables=("lhb_seat", "lhb_seat_stats", "lhb_record"),
+            description=(
+                f"最近 {n} 个交易日（含扫描日）活跃席位（游资，lhb_seat_stats 评级 S/A/B）"
+                "净额合计，元。买/卖两榜按完全相同席位行去重，仅计 primary 记录；"
+                "上榜日无任何席位明细 → null（口径未知，不补 0）；全市场某日无龙虎榜数据 → null"
+            ),
+        ),
+        _lhb_field(
+            f"lhb_on_board_days_{n}",
+            f"{n}日龙虎榜上榜天数",
+            window=n,
+            dtype="int",
+            unit="days",
+            source_table="lhb_record",
+            source_tables=("lhb_record",),
+            description=(
+                f"最近 {n} 个交易日（含扫描日）有龙虎榜 primary 记录的天数；"
+                "同一票同日多条记录只算 1 天；全市场某日无龙虎榜数据 → null"
+            ),
+        ),
+    )
+)
+
+#: 全量目录 = P0（物理列） + P1（注册表指标） + P1（龙虎榜窗口聚合）。
+FIELD_SPECS: Final[tuple[FieldSpec, ...]] = (
+    P0_FIELD_SPECS + INDICATOR_FIELD_SPECS + LHB_FIELD_SPECS
+)
 
 #: 字段名 → 描述符。DSL 校验与读适配都从这里取，禁止另外硬编码字段名。
 FIELD_BY_NAME: Final[dict[str, FieldSpec]] = {spec.name: spec for spec in FIELD_SPECS}
 
 P0_FIELD_NAMES: Final[frozenset[str]] = frozenset(spec.name for spec in P0_FIELD_SPECS)
 INDICATOR_FIELD_NAMES: Final[frozenset[str]] = frozenset(spec.name for spec in INDICATOR_FIELD_SPECS)
+LHB_FIELD_NAMES: Final[frozenset[str]] = frozenset(spec.name for spec in LHB_FIELD_SPECS)
+
+#: 窗口型 P1 字段：`items[].indicators` 与展示空值提示共用同一判定。
+WINDOW_FIELD_NAMES: Final[frozenset[str]] = INDICATOR_FIELD_NAMES | LHB_FIELD_NAMES
 
 #: 基础展示字段（item 一定有），调用方再按 `include` 追加。
 IDENTITY_FIELDS: Final[tuple[str, ...]] = ("code", "name", "board", "is_st")

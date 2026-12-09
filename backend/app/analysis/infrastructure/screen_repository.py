@@ -24,7 +24,7 @@ from collections.abc import Callable, Sequence
 from datetime import date
 from typing import Any
 
-from sqlalchemy import Date, Integer, column, func, select, table
+from sqlalchemy import Boolean, Date, Integer, column, func, select, table
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analysis.application.screen_query import ScreenUniverse, SectorScope
@@ -33,12 +33,17 @@ from app.analysis.domain.indicators import (
     compute_cross_ranks,
     rank_values,
 )
-from app.analysis.domain.screen_fields import DYNAMIC_SECTOR_KEYWORDS
+from app.analysis.domain.screen_fields import (
+    DYNAMIC_SECTOR_KEYWORDS,
+    LHB_FIELD_SPECS,
+    LHB_WINDOWS,
+)
 from app.analysis.infrastructure.indicator_table import FACT_INDICATOR as _FACT_INDICATOR
 from app.shared.infra.columns import AMOUNT, ID, PRICE, RATIO, TEXT, TZ
 from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.lhb import INVESTOR_CATEGORY_SEAT_CODES
 from app.shared.kernel.time import to_cn
-from app.shared.kernel.trading_rules import board_of, limit_pct
+from app.shared.kernel.trading_rules import board_of, limit_pct, normalize_code
 
 # 至少要 6 根 bar 才能算 change_pct_5d（t 与 t-5）。
 _MIN_LOOKBACK = 6
@@ -120,6 +125,34 @@ _DT_POOL = table(
     column("code", TEXT),
     column("trade_date", Date),
 )
+_LHB_RECORD = table(
+    "lhb_record",
+    column("trade_date", Date),
+    column("trade_id", TEXT),
+    column("code", TEXT),
+    column("is_primary", Boolean),
+    column("net_buy", AMOUNT),
+)
+_LHB_SEAT = table(
+    "lhb_seat",
+    column("trade_date", Date),
+    column("trade_id", TEXT),
+    column("seat_name", TEXT),
+    column("seat_code", TEXT),
+    column("seat_type", TEXT),
+    column("buy", AMOUNT),
+    column("sell", AMOUNT),
+    column("net", AMOUNT),
+)
+_LHB_SEAT_STATS = table(
+    "lhb_seat_stats",
+    column("seat_code", TEXT),
+    column("as_of_date", Date),
+    column("grade", TEXT),
+)
+#: 活跃席位评级：与 `marketdata/infrastructure/sync_repository.ACTIVE_SEAT_GRADES` 同口径。
+_ACTIVE_SEAT_GRADES: tuple[str, ...] = ("S", "A", "B")
+_LHB_MAX_WINDOW = max(LHB_WINDOWS)
 _SECTOR_MEMBER = table(
     "sector_member",
     column("board_code", TEXT),
@@ -169,6 +202,9 @@ _OPTIONAL_TABLES: tuple[str, ...] = (
     "sector_flow_daily",
     "sector_member_snapshot",
     "fact_indicator_daily",
+    "lhb_record",
+    "lhb_seat",
+    "lhb_seat_stats",
 )
 
 
@@ -224,7 +260,7 @@ class SqlScreenMarket:
                     .distinct()
                     .where(_KLINE.c.trade_date <= trade_date)
                     .order_by(_KLINE.c.trade_date.desc())
-                    .limit(_MIN_LOOKBACK)
+                    .limit(max(_MIN_LOOKBACK, _LHB_MAX_WINDOW))
                 )
             )
             .scalars()
@@ -232,7 +268,8 @@ class SqlScreenMarket:
         )
         if not dates or dates[0] != trade_date:
             return None
-        window_start = dates[-1]
+        lhb_dates = dates[:_LHB_MAX_WINDOW]
+        window_start = dates[min(_MIN_LOOKBACK, len(dates)) - 1]
 
         securities = (
             await self._session.execute(
@@ -281,6 +318,8 @@ class SqlScreenMarket:
             bars_by_code.setdefault(bar.code, []).append(bar)
 
         existing = await self._existing_tables()
+        lhb, lhb_availability = await _load_lhb(self._session, lhb_dates, existing)
+        lhb_gap_windows = lhb.gap_windows if lhb is not None else frozenset()
         indicators: dict[str, Any] = {}
         if "fact_indicator_daily" in existing:
             indicators = {
@@ -446,6 +485,7 @@ class SqlScreenMarket:
                 industry=industry_names.get(security.code),
                 concepts=tuple(concepts.get(security.code, ())),
                 indicator=indicators.get(security.code),
+                lhb=lhb,
             )
             for security in securities
         ]
@@ -474,6 +514,7 @@ class SqlScreenMarket:
             "sector_flow_daily": "sector_flow_daily" in existing,
             # 表在 = 字段目录可用；当日有没有物化行由 indicators_ready 单独表达。
             "fact_indicator_daily": "fact_indicator_daily" in existing,
+            **lhb_availability,
         }
         return ScreenUniverse(
             trade_date=trade_date,
@@ -483,6 +524,7 @@ class SqlScreenMarket:
             data_version=_version(trade_date, rows),
             indicators_ready=bool(indicators),
             sector_membership_fallback=sector_fallback,
+            lhb_gap_windows=lhb_gap_windows,
         )
 
     async def _load_sector(
@@ -752,6 +794,7 @@ class SqlScreenMarket:
         industry: str | None,
         concepts: tuple[str, ...],
         indicator: Any = None,
+        lhb: _LhbAggregate | None = None,
     ) -> dict[str, Any]:
         close = _as_float(bars[-1].close) if bars else None
         bars_by_date = {bar.trade_date: bar for bar in bars}
@@ -859,6 +902,10 @@ class SqlScreenMarket:
         for spec in MATERIALIZED_SPECS:
             raw = getattr(indicator, spec.id) if indicator is not None else None
             row[spec.id] = _as_int(raw) if spec.dtype == "int" else _as_float(raw)
+        # P1 龙虎榜窗口聚合：窗口不完整 / 全市场缺日 / 席位口径未知 → null。
+        lhb_row = lhb.values(security.code) if lhb is not None else {}
+        for lhb_spec in LHB_FIELD_SPECS:
+            row[lhb_spec.name] = lhb_row.get(lhb_spec.name)
         return row
 
 
@@ -900,6 +947,239 @@ def _sector_blanks(kind: str) -> dict[str, Any]:
         "_sector_name": None,
         "_sector_dynamic": False,
     }
+class _LhbAggregate:
+    """近 N 日龙虎榜的按票聚合（构造一次，`values(code)` 取该票所有窗口字段）。
+
+    口径（S10，owner 裁定）：
+    - 每个 `(code, trade_date)` 只取 `is_primary` 记录，不跨上榜原因重复计；
+    - 次数 = 有 primary 记录的去重交易日数，同日多记录只算 1 天；
+    - 窗口内个股无记录日 = 0；全市场某日没有任何龙虎榜记录 = 未采集，
+      该窗口所有字段为 null（`lhb.not_collected`），不把缺口当「没上榜」；
+    - 机构净额取 primary 记录前五席位中 `seat_type=inst` 的净额和（与 `dragon_tiger_get`
+      同口径；当日无机构席位 = 0，该记录无席位明细 = 口径未知）；历史行 seat_type
+      大写，按小写判定；
+    - 游资净额取评级 S/A/B 席位之和，买/卖两榜完全相同行去重；
+      上榜日一条席位明细都没有 = 口径未知（null，不补 0）。
+    """
+
+    def __init__(
+        self,
+        dates: Sequence[date],
+        collected: set[date],
+        board_net: dict[str, dict[date, float | None]],
+        inst_net: dict[str, dict[date, float | None]],
+        active_net: dict[str, dict[date, float | None]],
+        active_ready: bool,
+    ) -> None:
+        self._dates = tuple(dates)
+        self._collected = collected
+        self._board_net = board_net
+        self._inst_net = inst_net
+        self._active_net = active_net
+        self._active_ready = active_ready
+        self.gap_windows = frozenset(
+            n for n in LHB_WINDOWS if any(day not in collected for day in dates[:n])
+        )
+
+    def values(self, code: str) -> dict[str, float | int | None]:
+        out: dict[str, float | int | None] = {}
+        for n in LHB_WINDOWS:
+            days = self._dates[:n]
+            net_field = f"lhb_net_amt_{n}d"
+            inst_field = f"lhb_inst_net_{n}d"
+            active_field = f"lhb_active_net_{n}d"
+            count_field = f"lhb_on_board_days_{n}"
+            if len(days) < n or n in self.gap_windows:
+                out.update(
+                    {net_field: None, inst_field: None, active_field: None, count_field: None}
+                )
+                continue
+            board = self._board_net.get(code, {})
+            inst = self._inst_net.get(code, {})
+            active = self._active_net.get(code, {})
+            boarded = [day for day in days if day in board]
+            out[count_field] = len(boarded)
+
+            net_total = 0.0
+            net_unknown = False
+            for day in boarded:
+                net_value = board[day]
+                if net_value is None:
+                    net_unknown = True
+                    break
+                net_total += net_value
+            out[net_field] = None if net_unknown else net_total
+
+            inst_total = 0.0
+            inst_unknown = False
+            for day in boarded:
+                if day not in inst:
+                    inst_unknown = True
+                    break
+                inst_value = inst[day]
+                inst_total += inst_value or 0.0
+            out[inst_field] = None if inst_unknown else inst_total
+
+            if not self._active_ready:
+                out[active_field] = None
+                continue
+            active_total = 0.0
+            active_unknown = False
+            for day in boarded:
+                if day not in active:
+                    active_unknown = True
+                    break
+                active_value = active[day]
+                if active_value is None:
+                    active_unknown = True
+                    break
+                active_total += active_value
+            out[active_field] = None if active_unknown else active_total
+        return out
+
+
+async def _load_lhb(
+    session: AsyncSession,
+    lhb_dates: Sequence[date],
+    existing: set[str],
+) -> tuple[_LhbAggregate | None, dict[str, bool]]:
+    """装近 N 日龙虎榜聚合所需的原始行；表缺失按「数据源未接入」降级。"""
+    availability = {
+        "lhb_record": "lhb_record" in existing,
+        "lhb_seat": False,
+    }
+    if not lhb_dates:
+        return None, availability
+    first, last = lhb_dates[-1], lhb_dates[0]
+
+    collected: set[date] = set()
+    collected_days: list[date] = []
+    board_net: dict[str, dict[date, float | None]] = {}
+    inst_net: dict[str, dict[date, float | None]] = {}
+    active_net: dict[str, dict[date, float | None]] = {}
+    primary_ids: dict[str, tuple[str, date]] = {}
+
+    if "lhb_record" in existing:
+        collected_days = list(
+            (
+                await session.execute(
+                    select(_LHB_RECORD.c.trade_date)
+                    .distinct()
+                    .where(
+                        _LHB_RECORD.c.trade_date >= first,
+                        _LHB_RECORD.c.trade_date <= last,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        collected = set(collected_days)
+        records = (
+            await session.execute(
+                select(
+                    _LHB_RECORD.c.trade_date,
+                    _LHB_RECORD.c.trade_id,
+                    _LHB_RECORD.c.code,
+                    _LHB_RECORD.c.net_buy,
+                )
+                .where(
+                    _LHB_RECORD.c.is_primary.is_(True),
+                    _LHB_RECORD.c.trade_date >= first,
+                    _LHB_RECORD.c.trade_date <= last,
+                )
+                .order_by(_LHB_RECORD.c.trade_date, _LHB_RECORD.c.trade_id)
+            )
+        ).all()
+        for record in records:
+            code = normalize_code(record.code)
+            per_day = board_net.setdefault(code, {})
+            # 同票同日理论上只有一条 primary；数据异常时与 `lhb_stats` 一致取第一条。
+            if record.trade_date in per_day:
+                continue
+            per_day[record.trade_date] = (
+                None if record.net_buy is None else float(record.net_buy)
+            )
+            primary_ids[record.trade_id] = (code, record.trade_date)
+
+    active_codes: set[str] = set()
+    if {"lhb_seat", "lhb_seat_stats"} <= existing:
+        latest_as_of = await session.scalar(select(func.max(_LHB_SEAT_STATS.c.as_of_date)))
+        if latest_as_of is not None:
+            active_codes = set(
+                (
+                    await session.execute(
+                        select(_LHB_SEAT_STATS.c.seat_code).where(
+                            _LHB_SEAT_STATS.c.as_of_date == latest_as_of,
+                            _LHB_SEAT_STATS.c.grade.in_(_ACTIVE_SEAT_GRADES),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+    active_ready = bool(active_codes)
+
+    if "lhb_seat" in existing and primary_ids:
+        seats = (
+            await session.execute(
+                select(
+                    _LHB_SEAT.c.trade_id,
+                    _LHB_SEAT.c.seat_name,
+                    _LHB_SEAT.c.seat_code,
+                    _LHB_SEAT.c.seat_type,
+                    _LHB_SEAT.c.buy,
+                    _LHB_SEAT.c.sell,
+                    _LHB_SEAT.c.net,
+                ).where(
+                    _LHB_SEAT.c.trade_date >= first,
+                    _LHB_SEAT.c.trade_date <= last,
+                    _LHB_SEAT.c.trade_id.in_(tuple(primary_ids)),
+                )
+            )
+        ).all()
+        seen: dict[str, set[tuple[Any, ...]]] = {}
+        inst_totals: dict[str, float] = {}
+        active_totals: dict[str, float] = {}
+        with_seats: set[str] = set()
+        for seat in seats:
+            trade_id = seat.trade_id
+            with_seats.add(trade_id)
+            # 买榜/卖榜同一席位会各出现一次：按整行去重，不重复计净额。
+            key = (
+                seat.seat_name,
+                seat.seat_code,
+                seat.buy,
+                seat.sell,
+                seat.net,
+            )
+            bucket = seen.setdefault(trade_id, set())
+            if key in bucket:
+                continue
+            bucket.add(key)
+            if seat.seat_code in INVESTOR_CATEGORY_SEAT_CODES:
+                continue
+            net_value = float(seat.net) if seat.net is not None else 0.0
+            # 历史行 seat_type 存大写（INST/NORTH），按小写判定，与 lhb_stats 同口径。
+            if (seat.seat_type or "").lower() == "inst":
+                inst_totals[trade_id] = inst_totals.get(trade_id, 0.0) + net_value
+            if seat.seat_code in active_codes:
+                active_totals[trade_id] = active_totals.get(trade_id, 0.0) + net_value
+        for trade_id, (code, day) in primary_ids.items():
+            has_seats = trade_id in with_seats
+            inst_net.setdefault(code, {})[day] = (
+                inst_totals.get(trade_id, 0.0) if has_seats else None
+            )
+            if active_ready:
+                active_net.setdefault(code, {})[day] = (
+                    active_totals.get(trade_id, 0.0) if has_seats else None
+                )
+    availability["lhb_seat"] = "lhb_seat" in existing
+
+    return (
+        _LhbAggregate(lhb_dates, collected, board_net, inst_net, active_net, active_ready),
+        availability,
+    )
 
 
 def _primary_industry(rows: Sequence[Any]) -> dict[str, str]:

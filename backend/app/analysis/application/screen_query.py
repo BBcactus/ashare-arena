@@ -30,7 +30,8 @@ from app.analysis.domain.screen_fields import (
     FIELD_BY_NAME,
     FIELD_SPECS,
     IDENTITY_FIELDS,
-    INDICATOR_FIELD_NAMES,
+    LHB_FIELD_NAMES,
+    WINDOW_FIELD_NAMES,
     FieldSpec,
 )
 from app.shared.kernel.errors import InvalidArgument
@@ -39,8 +40,9 @@ from app.shared.kernel.time import KLINE_READY, snapshot_as_of
 
 EVIDENCE = (
     "选股引擎 analysis/screen：kline_daily（不复权）+ stock_flow + fact_valuation + "
-    "fact_indicator_daily（P1 指标物化，截面排名查询时算） + zt/zb/dt_pool + "
-    "securities/dim_stock_status_history + sector_member/sector_member_snapshot/sector_meta + "
+    "fact_indicator_daily（P1 指标物化，截面排名查询时算） + "
+    "lhb_record/lhb_seat/lhb_seat_stats（P1 龙虎榜 N 日聚合，查询时算） + "
+    "zt/zb/dt_pool + securities/dim_stock_status_history + sector_member/sector_member_snapshot/sector_meta + "
     "sector_flow_daily（板块涨幅/主力净额）+ sector_daily（占比水位）+ zt_pool；"
     "板块字段默认概念、多概念取涨幅最高者，历史日期用当日及之前最近的成分快照；"
     "空值不命中、排序空值恒最后"
@@ -74,6 +76,9 @@ class ScreenUniverse:
     #: 板块成分是否退回了「今天的名单」（当日及之前没有快照）；是则标
     #: `sector.membership_as_of_today`，提示历史查询可能含未来函数。
     sector_membership_fallback: bool = False
+    #: 龙虎榜窗口内「全市场当天没有任何记录」的窗口长度集合（数据未采集）。
+    #: 命中窗口的字段为 null 时，item.missing 追加 `lhb.not_collected`。
+    lhb_gap_windows: frozenset[int] = frozenset()
 
 
 class ScreenMarketPort(Protocol):
@@ -205,7 +210,12 @@ class ScreenQuery:
         window = rows[parsed.offset : parsed.offset + parsed.limit]
         leaves_by_code = {row["code"]: leaves for row, leaves in run.matched}
         display = _display_fields(parsed)
-        p1_display = tuple(name for name in display if name in INDICATOR_FIELD_NAMES)
+        p1_display = tuple(name for name in display if name in WINDOW_FIELD_NAMES)
+        lhb_used = tuple(
+            name
+            for name in {*display, *(condition.field for condition in parsed.conditions)}
+            if name in LHB_FIELD_NAMES
+        )
         snapshot = snapshot_as_of(run.universe.trade_date, KLINE_READY).isoformat()
         items: list[dict[str, Any]] = []
         for row in window:
@@ -218,6 +228,13 @@ class ScreenQuery:
                 key = f"{name}.null"
                 if row.get(name) is None and key not in missing:
                     missing.append(key)
+            # 龙虎榜窗口里有「全市场当天无数据」的日期：null 是采集缺口，不是「没上榜」。
+            if any(
+                FIELD_BY_NAME[name].window in run.universe.lhb_gap_windows
+                and row.get(name) is None
+                for name in lhb_used
+            ):
+                missing.append("lhb.not_collected")
             item["missing"] = missing
             if run.universe.sector_membership_fallback and _needs_sector(parsed):
                 marker = "sector.membership_as_of_today"

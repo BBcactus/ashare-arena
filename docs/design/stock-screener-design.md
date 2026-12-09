@@ -1341,6 +1341,8 @@ flowchart TD
 
 > **S9 落地记录（2026-12-10）**：已按 §8.2 把「个股所属板块的行情」做成 `screen_query` 的普通字段。① 5 个字段 `sector_change_pct` / `sector_zt_count` / `sector_main_net` / `sector_crowd` / `sector_rank` 是 `sector_agg` 类型注册项，默认取**命中概念里当日涨幅最高**的板块（找发酵），查询级参数 `sector_kind`+`sector_name` 可锁定；显式名字不存在回 `indicator.sector_ambiguous`。② 成分按扫描日快照（`sector_member_snapshot` 中 ≤ trade_date 的最新一批）算，无快照才回落当前名单并在 `missing` 标 `sector.membership_as_of_today`；pytest 覆盖「加入板块前不命中」。③ `sector_crowd` 读侧用 `sector_daily.share / 近 5 日均值` 现算（上游 `crowd` 列恒 NULL）、`sector_zt_count` 用 `zt_pool ∩ 成分` 现算（`sector_daily.zt_count` 恒 NULL）、`sector_main_net` 取 `sector_flow_daily`。④ 迁移从原计划的 `20261283_screen_join_idx` 收成 `20261282_sector_member_code_idx`（`sector_daily`/`sector_flow_daily` 的日期索引早已存在）。⑤ `bench_screen.py --sector` 实测 5931 只 / 11 条件 / P95 1794.9ms；000888 复算见 changelog。⑥ 本片未做 S10 与 `rank_{field}_in_sector`（留 S12）。
 
+> **S10 落地记录（2026-12-10）**：已按 §8.2 把「个股近 N 日龙虎榜」做成 `screen_query` 的普通字段。① 12 个字段：`lhb_net_amt_{5,10,20}d`、`lhb_inst_net_{5,10,20}d`、`lhb_active_net_{5,10,20}d`、`lhb_on_board_days_{5,10,20}`，独立 `source_kind="lhb_agg"`，不新增指标引擎类型、不物化（读侧按窗口一次聚合）。② 口径按日只取 `is_primary=true` 一条记录（多原因记录金额不同，求和不成立；实测 002086@2026-11-06 primary 496,527.22 vs 另一记录 98,336,683.15），同日多条只算上榜 1 天；机构/游资净额从 `lhb_seat` 前五席位去重求和，与 `dragon_tiger_get` 同口径。③ 未用 `lhb_stock_stat.inst_net_amt`：真库对拍发现部分日期是旧算法写的（002086@2026-12-08 买卖两榜机构行重复计），后者的 stale 问题不在本片修。④ 同时修 `lhb_stats.seat_type` 大小写：历史行 `INST/NORTH/NORMAL` 与新行小写并存，此前历史区间机构/北向净额误返回 null。⑤ 无迁移（`lhb_record`/`lhb_seat` 的 `(code, trade_date)` 索引已存在）。⑥ 真库对拍 000555/002086 与席位逐日手算一致；本片未做 `rank_{field}_in_sector`、事件类字段（留 S12）。
+
 ### 8.3 门禁（每片交付前本机跑）
 
 ```bash

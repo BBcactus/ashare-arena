@@ -347,6 +347,15 @@ P1 常见短语 → 条件（窗口口径见上）：
 | 缩量回踩 MA5 | `close` 贴近 `ma5`（±2%）**且** `volume <= vol_ma5 * 0.6`（同上，需 `expr`） |
 | 20 日涨幅 > 10% 且量能排名前 100 | `change_pct_20d > 0.10` **且** `rank_vol_mult_20 <= 100` |
 | 所属概念弱于 2% | `{"field":"sector_change_pct","op":"<","value":0.02}`（默认取涨幅最高的概念；锁具体板块传 `sector_kind`/`sector_name`） |
+| 龙虎榜机构进场 | `{"field":"lhb_inst_net_20d","op":">","value":0}` **且** `{"field":"lhb_on_board_days_20","op":">=","value":1}` |
+| 近 20 日龙虎榜净买入 | `{"field":"lhb_net_amt_20d","op":">","value":0}` |
+| 近 20 日游资净买入 | `{"field":"lhb_active_net_20d","op":">","value":0}` |
+
+龙虎榜窗口字段（S10，P1，窗口 5/10/20 写进字段名）：
+`lhb_net_amt_{n}d`（净买额，元，按日只取 primary 记录）、`lhb_inst_net_{n}d`（机构专用席位净额）、
+`lhb_active_net_{n}d`（评级 S/A/B 活跃席位=游资净额）、`lhb_on_board_days_{n}`（上榜天数，同日多条记 1 天）。
+窗口内个股没上榜 = 0；**全市场某日没有任何龙虎榜数据** = 该窗口字段 null 且 `items[].missing`
+追加 `lhb.not_collected`（缺口不当「没上榜」）。
 
 ## 四、分析类（打分 + 记）
 

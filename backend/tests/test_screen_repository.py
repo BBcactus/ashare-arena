@@ -18,6 +18,10 @@ from app.analysis.infrastructure.screen_repository import SqlScreenMarket
 from app.marketdata.infrastructure.models import (
     FactValuation,
     KlineDaily,
+    LhbRecord,
+    LhbSeat,
+    LhbSeatStats,
+    LhbStockStat,
     SectorDaily,
     SectorFlowDaily,
     SectorMember,
@@ -34,10 +38,22 @@ from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import InvalidArgument
 
 TODAY = date(2019, 1, 9)
-WINDOW = [TODAY - timedelta(days=offset) for offset in range(6, 0, -1)] + [TODAY]
+# 21 个交易日：够 LHB 20 日窗口（窗口含扫描日，desc 取 20 天）。
+WINDOW = [TODAY - timedelta(days=offset) for offset in range(20, 0, -1)] + [TODAY]
 A = "600951"
 B = "600952"
+# 只为「全市场当天有龙虎榜数据」造采集痕迹的票，不放进 universe。
+LHB_MARKET_CODE = "600999"
 _CN = timezone(timedelta(hours=8))
+_SEAT_ACTIVE = "A00001"
+_SEAT_ACTIVE_2 = "A00003"
+_SEAT_OTHER = "B00002"
+# 席位画像取表内最新 as_of：用远未来日期钉住，避免被库里其它日期的画像顶掉。
+_SEAT_AS_OF = date(2100, 1, 1)
+# 这一天故意没有任何龙虎榜记录：10/20 日窗口应判未采集。
+LHB_GAP_DAY = TODAY - timedelta(days=7)
+# A 的上榜日与净买额：都在近 5 日内，凑 1.8 亿。
+_LHB_BOARD = {TODAY: 100_000_000, TODAY - timedelta(days=2): 50_000_000, TODAY - timedelta(days=4): 30_000_000}
 
 
 @pytest.fixture
@@ -137,6 +153,141 @@ def _insert(session) -> None:
             SectorMember(board_code="880001", code=A),
             SectorMeta(board_code="880002", board_name="高送转", kind="concept"),
             SectorMember(board_code="880002", code=B),
+            # 全市场采集痕迹：除缺口日外每天一条 primary 记录（别的票）。
+            *[
+                LhbRecord(
+                    trade_date=day,
+                    trade_id=f"MK-{day.isoformat()}",
+                    code=LHB_MARKET_CODE,
+                    name="龙虎榜采集样本",
+                    is_primary=True,
+                    net_buy=Decimal(1_000_000),
+                )
+                for day in WINDOW
+                if day != LHB_GAP_DAY
+            ],
+            *[
+                LhbRecord(
+                    trade_date=day,
+                    trade_id=f"A-{day.isoformat()}",
+                    code=A,
+                    name="测试股份",
+                    is_primary=True,
+                    net_buy=Decimal(net),
+                )
+                for day, net in _LHB_BOARD.items()
+            ],
+            # 同票同日的非 primary 记录（另一上榜原因）：金额不参与聚合。
+            LhbRecord(
+                trade_date=TODAY,
+                trade_id="A-DUP-REASON",
+                code=A,
+                name="测试股份",
+                is_primary=False,
+                net_buy=Decimal(900_000_000),
+            ),
+            # 机构净额取 primary 记录的 inst 席位：-2 日无机构席位是 0（有席位明细、
+            # 无 inst 行），不是缺口。
+            LhbSeat(
+                trade_date=TODAY,
+                trade_id=f"A-{TODAY.isoformat()}",
+                side="buy",
+                rank=3,
+                code=A,
+                seat_name="机构专用",
+                seat_code="0",
+                seat_type="inst",
+                buy=Decimal(40_000_000),
+                net=Decimal(40_000_000),
+            ),
+            LhbSeat(
+                trade_date=TODAY - timedelta(days=4),
+                trade_id=f"A-{(TODAY - timedelta(days=4)).isoformat()}",
+                side="buy",
+                rank=2,
+                code=A,
+                seat_name="机构专用",
+                seat_code="0",
+                seat_type="inst",
+                buy=Decimal(20_000_000),
+                net=Decimal(20_000_000),
+            ),
+            # 席位：A00001 在买榜/卖榜各一行且数值相同（按整行去重），A00003 卖榜为负。
+            LhbSeat(
+                trade_date=TODAY,
+                trade_id=f"A-{TODAY.isoformat()}",
+                side="buy",
+                rank=1,
+                code=A,
+                seat_name="活跃游资一",
+                seat_code=_SEAT_ACTIVE,
+                seat_type="normal",
+                buy=Decimal(20_000_000),
+                net=Decimal(20_000_000),
+            ),
+            LhbSeat(
+                trade_date=TODAY,
+                trade_id=f"A-{TODAY.isoformat()}",
+                side="sell",
+                rank=2,
+                code=A,
+                seat_name="活跃游资一",
+                seat_code=_SEAT_ACTIVE,
+                seat_type="normal",
+                buy=Decimal(20_000_000),
+                net=Decimal(20_000_000),
+            ),
+            LhbSeat(
+                trade_date=TODAY,
+                trade_id=f"A-{TODAY.isoformat()}",
+                side="sell",
+                rank=1,
+                code=A,
+                seat_name="活跃游资二",
+                seat_code=_SEAT_ACTIVE_2,
+                seat_type="normal",
+                sell=Decimal(5_000_000),
+                net=Decimal(-5_000_000),
+            ),
+            LhbSeat(
+                trade_date=TODAY,
+                trade_id=f"A-{TODAY.isoformat()}",
+                side="buy",
+                rank=2,
+                code=A,
+                seat_name="普通营业部",
+                seat_code=_SEAT_OTHER,
+                seat_type="normal",
+                buy=Decimal(99_000_000),
+                net=Decimal(99_000_000),
+            ),
+            LhbSeat(
+                trade_date=TODAY - timedelta(days=2),
+                trade_id=f"A-{(TODAY - timedelta(days=2)).isoformat()}",
+                side="buy",
+                rank=1,
+                code=A,
+                seat_name="活跃游资一",
+                seat_code=_SEAT_ACTIVE,
+                seat_type="normal",
+                buy=Decimal(12_000_000),
+                net=Decimal(12_000_000),
+            ),
+            LhbSeat(
+                trade_date=TODAY - timedelta(days=4),
+                trade_id=f"A-{(TODAY - timedelta(days=4)).isoformat()}",
+                side="buy",
+                rank=1,
+                code=A,
+                seat_name="活跃游资二",
+                seat_code=_SEAT_ACTIVE_2,
+                seat_type="normal",
+                buy=Decimal(4_000_000),
+                net=Decimal(4_000_000),
+            ),
+            LhbSeatStats(seat_code=_SEAT_ACTIVE, as_of_date=_SEAT_AS_OF, grade="A"),
+            LhbSeatStats(seat_code=_SEAT_ACTIVE_2, as_of_date=_SEAT_AS_OF, grade="S"),
+            LhbSeatStats(seat_code=_SEAT_OTHER, as_of_date=_SEAT_AS_OF, grade="C"),
         ]
     )
 
@@ -149,6 +300,14 @@ async def _cleanup(session) -> None:
     )
     for model in (ZtPool, ZbPool, StockFlow, FactValuation, KlineDaily, StockStatusHistory):
         await session.execute(delete(model).where(model.code.in_(codes)))
+    lhb_codes = (*codes, LHB_MARKET_CODE)
+    for model in (LhbSeat, LhbRecord, LhbStockStat):
+        await session.execute(delete(model).where(model.code.in_(lhb_codes)))
+    await session.execute(
+        delete(LhbSeatStats).where(
+            LhbSeatStats.seat_code.in_((_SEAT_ACTIVE, _SEAT_ACTIVE_2, _SEAT_OTHER))
+        )
+    )
     await session.execute(delete(Security).where(Security.code.in_(codes)))
 
 
@@ -190,7 +349,7 @@ async def test_screen_assembles_real_columns(market_rows: None) -> None:
     assert item["concept"] == ["微盘股"]
     assert item["concept_count"] == 1
     assert item["in_dynamic_sector"] is True
-    assert item["turnover_rate"] == pytest.approx(1_600_000 / 1_000_000_000)
+    assert item["turnover_rate"] == pytest.approx((1_000_000 + (len(WINDOW) - 1) * 100_000) / 1_000_000_000)
     assert item["is_limit_up"] is True
     assert item["first_seal_time"] == "09:35:00"
     assert item["board_count"] == 2
@@ -211,6 +370,51 @@ async def test_st_history_overrides_securities_flag(market_rows: None) -> None:
     fact = result.to_dict()["fact"]
     assert [item["code"] for item in fact["items"]] == [B]
     assert fact["items"][0]["break_count"] == 1
+
+
+async def test_lhb_window_aggregates_with_gap(market_rows: None) -> None:
+    """近 N 日龙虎榜：primary 去重、同日多席位按日计一次、缺日不补 0。"""
+    async with session_scope() as session:
+        result = await ScreenQuery(SqlScreenMarket(session)).execute(
+            {
+                "trade_date": TODAY.isoformat(),
+                "include": [
+                    "lhb_net_amt_5d",
+                    "lhb_inst_net_5d",
+                    "lhb_active_net_5d",
+                    "lhb_on_board_days_5",
+                    "lhb_net_amt_10d",
+                    "lhb_net_amt_20d",
+                    "lhb_on_board_days_20",
+                ],
+            }
+        )
+    fact = result.to_dict()["fact"]
+    rows = {item["code"]: item for item in fact["items"]}
+    a = rows[A]
+    # 净额：仅 primary 记录求和，900m 的非 primary 重复原因不参与。
+    assert a["lhb_net_amt_5d"] == pytest.approx(180_000_000)
+    # 机构：40m + 0（-2 日无机构席位）+ 20m。
+    assert a["lhb_inst_net_5d"] == pytest.approx(60_000_000)
+    # 游资：15m（买榜/卖榜同数值行去重）+ 12m + 4m，普通席位不计。
+    assert a["lhb_active_net_5d"] == pytest.approx(31_000_000)
+    # 次数按日去重：TODAY 两条记录（primary + 非 primary）只算 1 天。
+    assert a["lhb_on_board_days_5"] == 3
+    assert a["indicators"]["lhb_net_amt_5d"]["value"] == pytest.approx(180_000_000)
+    # 10/20 日窗口含缺口日：整窗 null，并标记未采集，而不是当成「没上榜」。
+    assert a["lhb_net_amt_10d"] is None
+    assert a["lhb_net_amt_20d"] is None
+    assert a["lhb_on_board_days_20"] is None
+    assert "lhb.not_collected" in a["missing"]
+
+    b = rows[B]
+    # 窗口完整、该票没上榜：净额/次数都是 0，不是 null。
+    assert b["lhb_net_amt_5d"] == pytest.approx(0)
+    assert b["lhb_inst_net_5d"] == pytest.approx(0)
+    assert b["lhb_active_net_5d"] == pytest.approx(0)
+    assert b["lhb_on_board_days_5"] == 0
+    assert b["lhb_net_amt_20d"] is None
+    assert "lhb.not_collected" in b["missing"]
 
 
 async def test_missing_source_tables_degrade_to_unavailable(market_rows: None) -> None:
