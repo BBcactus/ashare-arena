@@ -2,7 +2,7 @@
 title: 前端页面结构
 aliases: [Frontend Pages, 页面结构]
 status: stable
-updated: 2026-11-29
+updated: 2026-12-10
 tags: [doc/spec, domain/frontend]
 code_anchor: [frontend]
 ---
@@ -80,12 +80,21 @@ MarketPage
 ### 2. 自选 `watchlist`
 
 ```
-WatchlistPage
-├─ WatchGroupTabs          # agent 关注 / 我的关注（谁加的，按 source 过滤）
-├─ AgentFilter             # 所属 agent（全部 / 单个），跨 agent 查看
-├─ WatchStockTable         # 自选股列表（实时行情摘要 + 涨跌 + 所属 agent）
-├─ WatchDetail             # 点击自选股 → 详情抽屉（复用 StockDetail）
-└─ WatchManage             # 加自选（必须指定目标 agent）/ 删自选
+WatchlistPage                  # 三个 tab（同一页，不加第 6 栏）
+├─ Tabs: 自选 / 一句话选股 / 指标选股
+│  └─ 自选
+│     ├─ AgentFilter           # 所属 agent（全部 / 单个）
+│     ├─ WatchStockTable       # 自选股列表（实时行情摘要 + 涨跌 + 所属 agent）
+│     └─ WatchManage           # 加自选（必须指定目标 agent）/ 删自选
+│  └─ 一句话选股 ScreenTab(mode="ask")      # 组列表 + 结果表，见 screen-tab.tsx
+│  └─ 指标选股 ScreenTab(mode="manual")    # 同一弹窗的手工条件模式
+├─ ScreenDialog                # 桌面 Dialog / <640px 底部 Sheet
+│  ├─ 一句话 Textarea + AgentPicker + 生成
+│  ├─ RequestStatus            # pending 等待 / parsed / rejected / expired / failed（1s 轮询）
+│  ├─ ConditionEditor          # 条件可改参数、可删；字段目录读 /analysis/screen/fields
+│  └─ 查询 → POST /analysis/screen/query
+├─ ScreenResultView            # 桌面表格（行展开看命中原因）/ 手机卡片
+└─ WatchDetail                 # 点击自选股 → 详情抽屉（复用 StockDetail）
 ```
 
 - 自选 = 观察池（**关注的票，还没买**），区别于「我的 → 持仓」（已买的票）。
@@ -95,6 +104,11 @@ WatchlistPage
   「我的关注」（`source=user`）用户自己加，可删。
 - 新增自选时目标 agent 显式选：筛选在「全部」且有多个 agent 时必须选，只有一个 agent 时直接落成它。
   写操作带 `X-Arena-Agent` 打给**条目所属的 agent**（`item.agent_id`），没有全局选中值可依赖（item 157）。
+- **选股两个 tab 的分工**：一句话选股是「agent 解析人话 → 条件 → 查询」的闭环（`POST /screen/requests` +
+  1s 轮询，agent 离线时请求排队、10 分钟后 `expired` 可重试）；指标选股是同一弹窗的手工条件模式（字段目录
+  按 `category_label` 分组，`phase≠P0` 或 `queryable=false` 的字段置灰不可选）。两者共用条件编辑与结果表，
+  组定义（标题/条件/查询）存 zustand + localStorage，结果不缓存——重查即按当前数据重发 query，避免拿旧
+  `as_of` 冒充今天。结果表不做前端排序，点列头是改 `order_by` 重发查询。
 
 ### 3. 对话 `chat`（中间，核心）
 

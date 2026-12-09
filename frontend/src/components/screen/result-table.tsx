@@ -1,0 +1,319 @@
+/**
+ * 选股结果（design §7.2 结果表 + §7.1 列定义）。
+ *
+ * - 结果由引擎按 DSL 现算（`useScreenResult`），排序改的是 `order_by` 并重发查询——
+ *   不在前端本地排序，避免与引擎分页口径不一致；
+ * - 每行可展开看命中原因（`items[].matched[]`：条件文本 / 期望 / 实际 / 是否通过）；
+ * - 空结果只说 `empty_reason` 的人话，并自动跑一次 `explain` 给放宽建议，不显示「0 只」；
+ * - 桌面 Table、手机（<768px）卡片，不横向滚动。
+ */
+import { useEffect, useRef, useState } from "react";
+import { ArrowDown, ArrowUp, Check, ChevronDown, X } from "lucide-react";
+
+import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { changeClass, formatPrice, formatRatioPct, toNumber } from "@/lib/format";
+import {
+  boardLabel,
+  conditionText,
+  currentSort,
+  emptyReasonText,
+  formatConditionValue,
+} from "@/lib/screen-conditions";
+import { useScreenExplain, useScreenResult } from "@/lib/screen-queries";
+import type {
+  ScreenFieldSpec,
+  ScreenItem,
+  ScreenMatchedLeaf,
+  ScreenQueryDsl,
+} from "@/lib/screen-types";
+import { useMediaQuery } from "@/lib/use-media-query";
+import { cn } from "@/lib/utils";
+
+const COLUMNS: { key: string; label: string; numeric: boolean }[] = [
+  { key: "code", label: "代码", numeric: false },
+  { key: "name", label: "名称", numeric: false },
+  { key: "board", label: "板块", numeric: false },
+  { key: "close", label: "现价", numeric: true },
+  { key: "change_pct_1d", label: "涨跌幅", numeric: true },
+  { key: "turnover_rate", label: "换手", numeric: true },
+  { key: "volume_ratio", label: "量比", numeric: true },
+];
+
+export function ScreenResultView({
+  query,
+  fields,
+  onSort,
+}: {
+  query: ScreenQueryDsl;
+  fields: Map<string, ScreenFieldSpec>;
+  onSort: (column: string) => void;
+}) {
+  const result = useScreenResult(query);
+  const explain = useScreenExplain();
+  const isDesktop = useMediaQuery("(min-width: 768px)");
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const explainedKey = useRef<string | null>(null);
+  const queryKey = JSON.stringify(query);
+  const fact = result.data?.fact;
+  const isEmpty = Boolean(fact && fact.items.length === 0);
+
+  useEffect(() => {
+    // 同一条查询只解释一次：空结果时补「放宽建议」，用户改条件后换 key 再解释。
+    if (!isEmpty || explainedKey.current === queryKey) return;
+    explainedKey.current = queryKey;
+    explain.mutate(query);
+    // explain.mutate 是稳定引用，只关心查询本身变化
+  }, [isEmpty, query, queryKey, explain]);
+
+  if (result.isLoading && !fact) return <TableSkeleton rows={6} />;
+  if (result.isError && !fact) {
+    return (
+      <ErrorState
+        inline
+        message={result.error instanceof Error ? result.error.message : "选股查询失败"}
+        onRetry={() => void result.refetch()}
+      />
+    );
+  }
+  if (!fact) return null;
+
+  const toggle = (code: string) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(code)) next.delete(code);
+      else next.add(code);
+      return next;
+    });
+  };
+
+  const sort = currentSort(query);
+  const countText =
+    fact.matched_count > 0
+      ? `命中 ${fact.matched_count} / 全市场 ${fact.universe_count}`
+      : null;
+
+  return (
+    <div className="flex flex-col gap-2">
+      {countText ? (
+        <div className="text-xs text-muted-foreground">
+          {countText}
+          {fact.trade_date ? ` · ${fact.trade_date}` : ""}
+        </div>
+      ) : null}
+
+      {isEmpty ? (
+        <div className="flex flex-col gap-2 rounded-lg border px-3 py-4">
+          <EmptyState inline message={emptyReasonText(fact.empty_reason)} />
+          {explain.data?.fact?.suggested_relaxations?.length ? (
+            <ul className="list-disc space-y-1 pl-5 text-xs text-muted-foreground">
+              {explain.data.fact.suggested_relaxations.map((suggestion) => (
+                <li key={suggestion}>{suggestion}</li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+      ) : null}
+
+      {!isEmpty && isDesktop ? (
+        <div className="overflow-x-auto rounded-lg border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                {COLUMNS.map((column) => {
+                  const spec = fields.get(column.key);
+                  const sortable = spec ? spec.sortable !== false : column.key !== "code" && column.key !== "name";
+                  const active = sort?.column === column.key;
+                  return (
+                    <TableHead
+                      key={column.key}
+                      className={cn(column.numeric && "text-right", sortable && "cursor-pointer select-none")}
+                      aria-sort={active ? (sort?.direction === "asc" ? "ascending" : "descending") : undefined}
+                      onClick={sortable ? () => onSort(column.key) : undefined}
+                    >
+                      <span className={cn("inline-flex items-center gap-1", column.numeric && "justify-end")}>
+                        {column.label}
+                        {active ? (
+                          sort?.direction === "asc" ? (
+                            <ArrowUp className="size-3" />
+                          ) : (
+                            <ArrowDown className="size-3" />
+                          )
+                        ) : null}
+                      </span>
+                    </TableHead>
+                  );
+                })}
+                <TableHead className="text-right">命中</TableHead>
+                <TableHead className="w-8" />
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {fact.items.map((item) => (
+                <RowWithEvidence
+                  key={item.code}
+                  item={item}
+                  fields={fields}
+                  open={expanded.has(item.code)}
+                  onToggle={() => toggle(item.code)}
+                />
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      ) : null}
+
+      {!isEmpty && !isDesktop ? (
+        <div className="flex flex-col gap-2">
+          {fact.items.map((item) => (
+            <Card key={item.code} className="gap-2 p-3">
+              <div className="flex items-baseline justify-between gap-2">
+                <div className="flex min-w-0 items-baseline gap-2">
+                  <span className="truncate font-medium">{item.name}</span>
+                  <span className="text-xs text-muted-foreground tabular-nums">{item.code}</span>
+                </div>
+                <ChangeBadge value={item.change_pct_1d} />
+              </div>
+              <div className="grid grid-cols-3 gap-2 text-xs text-muted-foreground">
+                <Stat label="板块" value={boardLabel(item.board)} />
+                <Stat label="现价" value={formatPrice(item.close)} />
+                <Stat label="换手" value={formatRatioPct(item.turnover_rate, 2, false)} />
+                <Stat label="量比" value={formatVolumeRatio(item.volume_ratio)} />
+                <Stat label="命中" value={`${item.matched?.length ?? 0} 条`} />
+                <Stat label="缺口" value={`${item.missing?.length ?? 0} 项`} />
+              </div>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="justify-between"
+                onClick={() => toggle(item.code)}
+              >
+                命中原因
+                <ChevronDown className={cn("size-4 transition-transform", expanded.has(item.code) && "rotate-180")} />
+              </Button>
+              {expanded.has(item.code) ? (
+                <Evidence item={item} fields={fields} />
+              ) : null}
+            </Card>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function RowWithEvidence({
+  item,
+  fields,
+  open,
+  onToggle,
+}: {
+  item: ScreenItem;
+  fields: Map<string, ScreenFieldSpec>;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <>
+      <TableRow>
+        <TableCell className="font-mono text-xs">{item.code}</TableCell>
+        <TableCell className="max-w-40 truncate font-medium">{item.name}</TableCell>
+        <TableCell className="text-xs text-muted-foreground">{boardLabel(item.board)}</TableCell>
+        <TableCell className="text-right tabular-nums">{formatPrice(item.close)}</TableCell>
+        <TableCell className={cn("text-right tabular-nums", changeClass(item.change_pct_1d))}>
+          {formatRatioPct(item.change_pct_1d)}
+        </TableCell>
+        <TableCell className="text-right tabular-nums">
+          {formatRatioPct(item.turnover_rate, 2, false)}
+        </TableCell>
+        <TableCell className="text-right tabular-nums">{formatVolumeRatio(item.volume_ratio)}</TableCell>
+        <TableCell className="text-right text-xs text-muted-foreground">
+          {item.matched?.length ?? 0} 条
+        </TableCell>
+        <TableCell>
+          <Button variant="ghost" size="icon" className="size-7" aria-label={open ? "收起命中原因" : "展开命中原因"} onClick={onToggle}>
+            <ChevronDown className={cn("size-4 transition-transform", open && "rotate-180")} />
+          </Button>
+        </TableCell>
+      </TableRow>
+      {open ? (
+        <TableRow className="bg-muted/30 hover:bg-muted/30">
+          <TableCell colSpan={COLUMNS.length + 2} className="p-3">
+            <Evidence item={item} fields={fields} />
+          </TableCell>
+        </TableRow>
+      ) : null}
+    </>
+  );
+}
+
+/** 命中原因：每条 `matched` 一行（条件 / 实际值 / 通过与否）+ 未取到的字段。 */
+function Evidence({ item, fields }: { item: ScreenItem; fields: Map<string, ScreenFieldSpec> }) {
+  const matched = item.matched ?? [];
+  const missing = item.missing ?? [];
+  return (
+    <div className="flex flex-col gap-1.5 text-xs">
+      {matched.length === 0 ? (
+        <span className="text-muted-foreground">没有命中明细</span>
+      ) : (
+        matched.map((leaf, index) => (
+          <MiniCondition key={`${leaf.field}-${index}`} leaf={leaf} fields={fields} />
+        ))
+      )}
+      {missing.length > 0 ? (
+        <span className="text-muted-foreground">未取到数据：{missing.join("、")}</span>
+      ) : null}
+    </div>
+  );
+}
+
+function MiniCondition({ leaf, fields }: { leaf: ScreenMatchedLeaf; fields: Map<string, ScreenFieldSpec> }) {
+  const spec = fields.get(leaf.field);
+  const text = conditionText(spec, { field: leaf.field, op: leaf.op, value: leaf.expected });
+  const actual = formatConditionValue(spec, leaf.actual);
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+      {leaf.passed ? (
+        <Check className="size-3.5 text-emerald-600" aria-label="通过" />
+      ) : (
+        <X className="size-3.5 text-destructive" aria-label="未通过" />
+      )}
+      <span>{text}</span>
+      <span className="text-muted-foreground">
+        实际 {actual}
+        {leaf.field && !spec ? `（${leaf.field}）` : ""}
+      </span>
+    </div>
+  );
+}
+
+function Stat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex flex-col">
+      <span className="text-[11px]">{label}</span>
+      <span className="text-foreground tabular-nums">{value}</span>
+    </div>
+  );
+}
+
+function ChangeBadge({ value }: { value: number | string | null | undefined }) {
+  return (
+    <span className={cn("shrink-0 text-sm tabular-nums", changeClass(value))}>
+      {formatRatioPct(value)}
+    </span>
+  );
+}
+
+function formatVolumeRatio(value: number | string | null | undefined): string {
+  const num = toNumber(value);
+  return num === null ? "—" : num.toFixed(2);
+}

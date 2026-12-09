@@ -8,8 +8,10 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { AddWatchForm } from "@/components/watchlist/add-watch-form";
 import { WatchTable } from "@/components/watchlist/watch-table";
+import { ScreenTab } from "@/components/screen/screen-tab";
 import { ErrorState } from "@/components/market/data-state";
 import { useMyWatchlist, useWatchQuotes } from "@/lib/agent-queries";
 import { useMyAgents } from "@/lib/user-queries";
@@ -46,56 +48,71 @@ export function WatchlistPage() {
   return (
     <div className="space-y-4">
       <PageHeader title="自选" />
-      <Card>
-        <CardHeaderRow>
-          <CardTitle className="flex items-center gap-2">
-            <Star className="size-4" />
-            自选
-            <span className="text-xs font-normal text-muted-foreground">
-              {visible.length} 只
-            </span>
-          </CardTitle>
-          <select
-            aria-label="筛选自选归属"
-            className="h-8 max-w-48 rounded-md border bg-background px-2 text-xs"
-            value={filter}
-            onChange={(event) => setFilter(event.target.value)}
-          >
-            <option value="all">全部</option>
-            <option value="user">我的</option>
-            {agents.map((agent) => (
-              <option key={agent.agent_id} value={agent.agent_id}>
-                {agent.name}
-              </option>
-            ))}
-          </select>
-        </CardHeaderRow>
-        <CardContent className="space-y-3">
-          <label className="flex items-center justify-end gap-2 text-xs">
-            <Switch
-              aria-label="隐藏已过期自选"
-              checked={hideExpired}
-              onCheckedChange={setHideExpired}
-            />
-            隐藏已过期
-          </label>
-          <AddWatchForm />
-          {watch.error ? (
-            <ErrorState
-              message={watch.error.message}
-              onRetry={() => void watch.refetch()}
-            />
-          ) : (
-            <WatchTable
-              items={visible}
-              quotes={quotes}
-              missing={quotesQuery.data?.fact?.missing ?? []}
-              loading={watch.isPending}
-              agents={agents}
-            />
-          )}
-        </CardContent>
-      </Card>
+      <Tabs defaultValue="watch" className="space-y-4">
+        <TabsList className="grid w-full grid-cols-3">
+          <TabsTrigger value="watch">自选</TabsTrigger>
+          <TabsTrigger value="ask">一句话选股</TabsTrigger>
+          <TabsTrigger value="manual">指标选股</TabsTrigger>
+        </TabsList>
+        <TabsContent value="watch">
+          <Card>
+            <CardHeaderRow>
+              <CardTitle className="flex items-center gap-2">
+                <Star className="size-4" />
+                自选
+                <span className="text-xs font-normal text-muted-foreground">
+                  {visible.length} 只
+                </span>
+              </CardTitle>
+              <select
+                aria-label="筛选自选归属"
+                className="h-8 max-w-48 rounded-md border bg-background px-2 text-xs"
+                value={filter}
+                onChange={(event) => setFilter(event.target.value)}
+              >
+                <option value="all">全部</option>
+                <option value="user">我的</option>
+                {agents.map((agent) => (
+                  <option key={agent.agent_id} value={agent.agent_id}>
+                    {agent.name}
+                  </option>
+                ))}
+              </select>
+            </CardHeaderRow>
+            <CardContent className="space-y-3">
+              <label className="flex items-center justify-end gap-2 text-xs">
+                <Switch
+                  aria-label="隐藏已过期自选"
+                  checked={hideExpired}
+                  onCheckedChange={setHideExpired}
+                />
+                隐藏已过期
+              </label>
+              <AddWatchForm />
+              {watch.error ? (
+                <ErrorState
+                  message={watch.error.message}
+                  onRetry={() => void watch.refetch()}
+                />
+              ) : (
+                <WatchTable
+                  items={visible}
+                  quotes={quotes}
+                  missing={quotesQuery.data?.fact?.missing ?? []}
+                  loading={watch.isPending}
+                  agents={agents}
+                />
+              )}
+            </CardContent>
+          </Card>
+        </TabsContent>
+        <TabsContent value="ask">
+          <ScreenTab mode="ask" agents={agents} />
+        </TabsContent>
+        <TabsContent value="manual">
+          <ScreenTab mode="manual" agents={agents} />
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }

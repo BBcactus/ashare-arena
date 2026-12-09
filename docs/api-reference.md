@@ -417,6 +417,25 @@ agent 删除/退赛收口都走 `by_system`，照常解绑并归档，不留孤�
 
 > 参数名、算子、单位与空值语义见 [mcp-tools](mcp-tools.md) §三之八；`ratio` 一律小数（`0.05` = 5%），字段为 `null` 时任何条件都不命中并记进 `items[].missing`。错误码统一 `screen.*`（HTTP 422，走 `data.code`）。MCP 的 `screen_query`/`screen_explain`/`screen_fields` 只转这三个端点。
 
+### 一句话选股（screen requests，用户侧发起 + agent 侧回调）
+
+用户说一句人话 → 选一个**已绑定 agent** → 平台发事件 `human.screen_request` → agent 解析成 DSL 回填 →
+前端拿 `conditions[]` 渲染、可手改，再调 `/analysis/screen/query`。**前端只轮询，不订阅事件。**
+
+| 方法 | 路径 | 身份 | 说明 |
+|---|---|---|---|
+| POST | `/screen/requests` | 用户 | body `{agent_id, question(1–200), client_request_id?≤64, hint_trade_date?}`；返回 `fact`（见下）+ `data.deduped`（同 `client_request_id` 重放返回同一请求） |
+| GET | `/screen/requests/{request_id}` | 用户 | 单条状态与解析结果 `fact.{request_id,status,question,agent_id,agent_name,query,conditions[],unparsed[],confidence,note,created_at,responded_at,expires_at,is_expired,agent_online}` |
+| GET | `/screen/requests?agent_id=&status=&limit=` | 用户 | 列表 `fact.{requests[],total}`；`status` ∈ `pending`/`parsed`/`rejected`/`expired`/`failed`，`limit` 默认 20 上限 100 |
+| POST | `/screen/requests/{request_id}/retry` | 用户 | 仅 `expired`/`rejected`/`failed` 可重试，返回新 `request_id`（`fact.retried_from` 指回原请求） |
+| POST | `/agent/screen/requests/{request_id}/result` | agent | agent 回填：`{status: parsed\|rejected\|failed, query?, conditions[{text,field,op,value}], unparsed[]?, confidence?0..1, note?}`；`rejected` 必须给 `unparsed` |
+
+> `conditions[]` 是给人读的条件（`text` 原话 + `field`/`op`/`value` 结构化），前端改参数后要**重新组装
+> `where`** 再查询，不直接改 agent 返回的 `query`。`status=pending` 超过 `expires_at`（发起 +10 分钟）
+> 由 `screen-request-expire` 定时任务转 `expired`；`agent_online` 来自 listener 心跳（90s TTL）。
+> 每用户每 agent 未决请求上限 5（超出 429 `screen.too_many_pending`），`request_id` 不存在 404
+> `screen.request_not_found`。字段目录（`/analysis/screen/fields`）是条件编辑器的唯一来源，前端不硬编码字段。
+
 ### 自选（watchlist，前端「自选」栏）
 
 自选 = **观察池**（还没买），区别于「我的 → 持仓」（已买）。行情由前端按代码批量补 `/market/quotes`。

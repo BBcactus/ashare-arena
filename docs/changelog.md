@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-09
+updated: 2026-12-10
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,20 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：S5 前端一句话选股（/watchlist 三 tab + 筛选弹窗 + 结果表，2026-12-10）
+
+- **背景**：后端 S0–S4 已把选股链路做通（`/analysis/screen/{fields,query,explain}` + 一句话编排 `/screen/requests` + MCP 三工具 + `screen_result_submit`），但前端没有任何入口，owner 在页面上用不起来。本片按 `docs/design/stock-screener-design.md` §8.2 的 S5（P0）补齐前端感知点：一句话发起、轮询解析、条件可改、结果可查可展开。
+- **F1 `/watchlist` 加三个 tab**：自选（原逻辑原样搬进 `TabsContent`）/ 一句话选股 / 指标选股（`frontend/src/pages/WatchlistPage.tsx`）。不加第 6 栏、不新增路由（设计 §7.4）。
+- **F2 REST 封装与类型**：新增 `lib/screen-types.ts`、`lib/screen-queries.ts`（`useScreenFields` staleTime 5min、`useScreenResult`、`useScreenExplain`、`useCreateScreenRequest` 每次新 `client_request_id`、`useScreenRequest` 仅 `pending` 时 1s 轮询、`useRetryScreenRequest`）、`lib/screen-groups.ts`（zustand + localStorage 只存组定义不存结果）、`lib/screen-conditions.ts`（条件 ↔ DSL、单位换算、算子/板块标签、空态文案）。字段清单一律读 `/analysis/screen/fields`，前端不硬编码（铁律：字段目录单一来源）。
+- **F3 `ScreenDialog`（ask 模式）**：桌面 Dialog、<640px 底部 Sheet；顶部一句话 + AgentPicker + 生成；生成后走 `RequestStatus`——`pending` 显示「已发给 X，等它解析」，离线时补「agent 不在线，请求已排队（N 分钟后过期）」；`parsed` 灌入条件区；`rejected` 显示 `unparsed` 并给「换一种说法 / 重试」；`expired`/`failed` 给「重试」（`POST /screen/requests/{id}/retry`）。改一句话即清掉上一条 request，避免拿旧解析结果查询。
+- **F4 条件编辑**：`ConditionEditor` 按字段目录渲染算子与参数（阈值/区间/多选/布尔），`conditionIssue` 做前置校验（缺参数、算子不支持、目录外字段）；`AddConditionPicker` 按 `category_label` 分组，`phase≠P0` 或 `queryable=false` 的字段由 `fieldUnavailableReason` 置灰并显示原因。改参数后**重新组装 `where`** 再查询，不直接改 agent 返回的 `query`。
+- **F5 结果表**：`ScreenResultView` 桌面用 shadcn `Table`（代码/名称/板块/现价/涨跌幅/换手/量比/命中条数/展开），行展开看每条 `matched[]`（条件 + 实际值 + 通过/不通过）与 `missing[]`；手机转卡片。空结果不显示「0 只」，显示 `empty_reason` 文案（`filter.too_strict`→没有股票满足全部条件 / `data.not_ready`→当日行情还没就绪 / `universe.empty`）并自动跑一次 `explain` 列 `suggested_relaxations`。点表头是改 `order_by` 重发查询，不在前端排序。
+- **F6 指标选股（最小可用）**：同一弹窗的 manual 模式（空条件起步 + 字段目录选择器），完整形态归 S11。做这一小片是为了让「P2 字段置灰」有落点，否则规则无法被看到。
+- **单位口径（决策）**：**只有 `ratio` 乘 100**（0.05 显示成 5%）；`yuan`/`shares` 输入保持引擎原值（元/股），万/亿只做展示缩写（`5e9 → 50 亿元`、`9.88 → 9.88 元`）。理由：`close/open/high/low` 也是 `money/yuan`，按亿换算会把 9.88 元股价显示成 0.0000001 亿，条件根本没法填。设计 §1267 的「金额按万/亿缩写」是展示口径，不是编辑口径。
+- **验证（门禁原始结果）**：`npm test` → 386 pass / 0 fail（含新增 `screen-conditions.test.ts` 12+4 条）；`npm run typecheck`（`tsc -b`）→ 通过无输出；`npm run build` → `vite 5.4.21`，2897 modules，9.90s，仅既有的 chunk>500kB 警告；`npm run lint` → `UI 标准 lint：60 个图标按钮 / 22 个 Plus 图标 / 11 处命中（存量 11，新增 0）`。
+- **§7.5 真链路验收**（前端 5174 代理 8700，真库真接口）：① 输入「量比大于2、涨幅小于5%、非ST、主板」选在线 agent awu-alpha → 生成 → agent 回调 `parsed` → **约 2s 出现 4 条条件**（量比 ≥ 2 倍 / 当日涨跌幅 < 5% / 是否 ST = 否 / 交易板块 = 主板）→ 查询 → 「命中 72 / 全市场 5931 · 2026-12-09」表格，行展开见 4 条 ✓ 与实际值。② agent 离线用户生成后弹窗显示「已发给 …，等它解析」+「agent 不在线，请求已排队（10 分钟后过期）」，行确实落库 `pending`；把 `expires_at` 调到过去并跑 `ExpireScreenRequests` → UI 2s 内变「请求已过期 / 重试」，点重试回到排队态。③ 指标选股填「量比 ≥ 100」→ 空态「没有股票满足全部条件」+ 放宽建议，页面无「0 只」。④ 375px：tab 不换行、结果转卡片、证据可展开、新建转底部 Sheet，`scrollWidth === innerWidth === 375`（无横向滚动）。
+- **未做 / 注意**：① 字段目录当前 45 项全为 P0（`?phase=P2` → count 0），P2 置灰只有 `fieldUnavailableReason` 单测覆盖，真目录里看不到置灰效果，目录出 P2 后才可见；② 指标选股的完整形态（条件组合、组管理、模板）归 S11；③ 结果表「加入自选」列与结果缓存未做（S5 范围 1–4 未要求，且缓存会拿旧 `as_of` 冒充当天，故只存组定义）；④ 建议文案里的 `放宽 volume_ratio：…` 直接用后端字符串（含字段英文名），未做中英映射。
 
 ### ✅ 已落地：LHB 晚到兜底修复轮 2——补扫稳定锚点（15:35）+ 全盘失败可见性 + 人工路径警示（F9–F11，2026-12-09）
 
