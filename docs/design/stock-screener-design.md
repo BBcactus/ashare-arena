@@ -18,7 +18,7 @@ code_anchor: [docs/design/stock-screener-gap-analysis.md, backend/app/analysis, 
 1. **不是做一个「问财」，而是做一个「结构化选股引擎 + 一层由 agent 承担的自然语言入口」**。引擎只收结构化条件，任何自然语言都不进引擎；一句话选股由前端用户 → 已绑定 agent（LLM 解析）→ 结构化回调 → 前端查询四段组成。
 2. **真正要先建的是「字段目录 + 横截面查询层」**，不是再堆几个工具。现有 `kline_daily + stock_flow + zt_pool + sector_* + lhb_*` 已能拼出全市场日频骨架；缺口是「5500 只 × 任意指标 × 条件/排序/分组」的参数化出口。
 3. **P0 的数据底座只有三件事**：`securities` 存量行刷新、历史 ST 区间表、`fact_valuation`（PE/PB/量比/市值）日频落库。财务、复权、板块联查、龙虎榜 N 日聚合放入 P1；事件类、股东/两融、技术指标、筹码、保存模板、回测放入 P2。
-4. **引擎放 `analysis`、底座放 `marketdata`、请求编排放 `agent`**；不新增第 10 个业务领域（理由见 §5.1）。`screen.query / screen.explain / screen.fields` 走 REST，再由 `agent` 的 MCP Server 暴露成同名工具；**一句话请求走新事件 `human.screen_request`，结构化结果走新事件 `agent.screen_result` + 专用 `screen_request` 表，前端短轮询取结果**，不复用 `human.directive` / `agent.reply` 的聊天口径（理由见 §6.7）。
+4. **引擎放 `analysis`、底座放 `marketdata`、请求编排放 `agent`**；不新增第 10 个业务领域（理由见 §5.1）。同一查询引擎两层访问：**链路 A** 前端 → REST（`screen.query/explain/fields`），**链路 B** agent → MCP（同一引擎，agent 自主研究/决策直接筛股）。一句话请求走新事件 `human.screen_request`，结构化结果走新事件 `agent.screen_result` + 专用 `screen_request` 表，前端短轮询取结果；不复用 `human.directive` / `agent.reply` 的聊天口径（理由见 §6.7）。
 5. 本设计把 v2 §4.3 的 `screen.ask` 删除；`screen.backtest`、`screen.save/list`、股东/机构、事件类等未进 P0/P1 的能力在 §3.9 明确标 P2/不做，不留下「看起来有、其实没有」的字段。
 
 ---
@@ -41,6 +41,8 @@ code_anchor: [docs/design/stock-screener-gap-analysis.md, backend/app/analysis, 
 2. **一句话选股是给前端用户用的，不是给 agent 的**。链路固定为：
    `前端用户输入一句话 → 选一个已绑定 agent → 发 human.screen_request 事件 → agent 用 LLM 转成「指标+参数」→ 结构化回调 → 前端拿结构化参数调选股接口 → 个股列表`。
 3. **每个指标带不同参数形态**：阈值、N 日窗口、比较符、是否多选、区间、排名。字段目录必须把这些参数形态声明出来，前端弹窗按目录渲染，后端按目录校验。
+4. **双访问层**：同一查询引擎同时暴露给前端（REST）和 agent（MCP）。agent 自己研究/交易时直接调 `screen_query`，不是只帮前端翻译（链路 B，见 §3A）。
+5. **agent 引导落 skill**：工具 description 写自解释；「短语 → 条件」翻译表放 skill reference；system_prompt 只放不变角色描述，不放字段目录/动态策略。
 
 ---
 
@@ -58,6 +60,7 @@ flowchart LR
         E[screen_request 表]
         F[agent.screen_result 事件 + 回调]
         M[MCP: screen_result_submit]
+        M2[MCP: screen_query / explain / fields]
     end
     subgraph AN[analysis 域]
         G[字段目录 screen_fields]
@@ -77,6 +80,7 @@ flowchart LR
     B -->|GET /analysis/screen/fields| G
     A -->|POST /analysis/screen/query| I
     C --> I
+    M2 -->|REST 转发| I
     I --> H --> G
     I -->|只读 table() 投影| N
     I --> K
@@ -96,6 +100,22 @@ flowchart LR
 | 所有字段 | 字段目录 | 单一来源 | 前端渲染、REST 校验、MCP 描述都读同一份 `FIELD_SPECS`，不允许三处各抄一份 |
 
 **为什么引擎不新建领域**：它本质上是对 `marketdata` 事实的只读派生 + 横截面计算，和现有 `analysis` 的形态筛选、候选池、相对强度是同一类职责；新领域只会多一层跨域端口和迁移归属，换不来内聚。数据写入（估值/财务/复权）属于事实，必须留在 `marketdata`。
+
+### 2.2 双访问层：前端 REST 与 agent MCP 共用同一查询引擎
+
+同一份 `ScreenQuery` 用例、同一份 `FIELD_SPECS`、同一套 DSL 校验与求值，暴露两套访问：
+
+| 访问层 | 调用方 | 入口 | 用途 | 契约 |
+|---|---|---|---|---|
+| **REST** | 前端页面（`/watchlist`） | `POST /api/v1/analysis/screen/query`、`/explain`、`GET /fields` | 一句话选股链路 A 的最后一步；指标选股条件区 | 浏览器 JWT，直接返回 `{fact,gap,evidence,as_of}` |
+| **MCP** | agent（研究/交易决策） | `screen_query` / `screen_explain` / `screen_fields` | 链路 B：agent 自己筛股票，不经过前端、不经过 `screen_request` | apikey → MCP → 后端同一 REST 端点 |
+
+**不是两套实现**：MCP 处理器只做「apikey 透传 + 参数转发」到 REST，REST 再调 `ScreenQuery` 用例；MCP 进程不直连数据库（与现有 90 个工具同一条纪律，权限收敛在后端一处）。这样：
+- 前端与 agent 看到**同一份字段目录、同一份错误码、同一份 `data_version`**，不会出现「前端能筛、agent 筛不出来」；
+- 新增字段只改 `FIELD_SPECS` + 数据源，两套访问自动同步；
+- 工具描述写「先查 `screen_fields`」即可，不需要在 MCP 层复制字段清单。
+
+> **为什么不让 MCP 直连数据库/直调引擎进程**：MCP 是独立进程、按请求带 apikey；直连会把鉴权、租户隔离、审计拆成两处。走 REST 是项目既有架构（[architecture](../architecture.md) §5），也保证链路 A/B 的结果可对账。
 
 ---
 
@@ -157,8 +177,9 @@ flowchart LR
 | `ma5` / `ma10` / `ma20` / `ma60` | N 日均线 / 元 | 阈值、区间、交叉 | 读侧现算 `ma(close,N)` | P1 | 1 | 1 | 0 |
 | `close_to_ma5_pct` | 收盘偏离 MA5 / ratio | 阈值 | 读侧现算 `close/ma5-1` | P1 | 1 | 1 | 0 |
 | `high_60` / `low_60` | 60 日最高 / 最低 / 元 | 阈值、区间 | 读侧现算 `max/min(high\|low,60)` | P1 | 1 | 1 | 0 |
-| `box_amplitude_20` | 20 日箱体振幅 / ratio | 阈值 | 读侧现算 `(max(high,20)-min(low,20))/min(low,20)` | P1 | 1 | 1 | 0 |
-| `box_position_20` | 20 日箱体位置 / 0–1 | 阈值、区间 | 读侧现算 `(close-min(low,20))/(max(high,20)-min(low,20))` | P1 | 1 | 1 | 0 |
+| `box_high_20` / `box_low_20` | 前 20 日箱体上沿 / 下沿 / 元 | 阈值、区间 | 读侧现算：前 20 根（**不含当日**）的最高 `high` / 最低 `low` | P1 | 1 | 1 | 0 |
+| `box_amplitude_20` | 20 日箱体振幅 / ratio | 阈值 | 读侧现算 `(box_high_20-box_low_20)/box_low_20` | P1 | 1 | 1 | 0 |
+| `box_position_20` | 20 日箱体位置 / 0–1 | 阈值、区间 | 读侧现算 `(close-box_low_20)/(box_high_20-box_low_20)` | P1 | 1 | 1 | 0 |
 | `new_high_days` | 距最近 N 日新高天数 / 天 | 阈值、N 日窗 | 读侧现算 | P1 | 1 | 1 | 0 |
 | `up_days` | 连续上涨天数 / 天 | 阈值 | 读侧现算 | P1 | 1 | 1 | 0 |
 | `macd_dif` / `macd_dea` / `macd_hist` | MACD / 元 | 阈值、金叉死叉 | 读侧现算（P2 算法） | P2 | 1 | 1 | 0 |
@@ -284,6 +305,7 @@ flowchart LR
 | `last_seal_time` | 最后封板时间 / 时刻 | 时间区、阈值 | 已有 `zt_pool.last_limit_time` | P0 | 1 | 1 | 0 |
 | `seal_amount` | 封单额 / 元 | 阈值 | 已有 `zt_pool.seal_amount` | P0 | 1 | 1 | 0 |
 | `seal_ratio` | 封单比 / ratio | 阈值 | 已有 `zt_pool.seal_ratio` | P0 | 1 | 1 | 0 |
+| `limit_up_days_20` | 近 20 交易日涨停次数 / 次 | 阈值、N 日窗 | 读侧现算：`zt_pool` 按 `code` 数 distinct `trade_date` | P1 | 1 | 1 | 0 |
 | `status` | 证券状态 / 枚举 | 多选 | 已有 `securities.status`（active/delisted） | P1 | 1 | 0 | 1 |
 | `listed_date` | 上市日 / 日期 | 区间 | 已有 `securities.listed_date` | P1 | 1 | 1 | 0 |
 | `st_reason` | ST 原因 / 字符串 | 包含 | 无结构化来源 | P2 | 0 | 0 | 0 |
@@ -322,6 +344,101 @@ flowchart LR
 | **P2** | MACD/KDJ/RSI/BOLL/连涨/新高低（部分 P1）；筹码、委比、中单、北向、股东/机构、两融、事件（解禁/增减持/高送转/定增/评级/风险）、行业中性化、保存模板、回测 | 要么**无可靠数据源**（北向停发、筹码需逐笔、事件需公告），要么**成本/收益比低**（技术指标可后补），要么**依赖 P0/P1 稳定后再做**（保存/回测）。先不做，避免用假数据填目录 |
 
 **不做/不作为引擎字段**：`stock.profile`（已有 `stock_get` 聚合）、`data.health`（已有管理端数据健康）、分钟级扫描（v2 非目标）、新闻情绪（资讯侧职责）、`screen.ask`（删除）。
+
+---
+
+## 3A. agent 引导：让 agent 会用选股 MCP 工具
+
+> owner 追加口径：选股引擎不只服务前端，也服务 agent 自己的研究/交易决策。链路 B（agent 直接调 MCP）与链路 A（前端一句话）是同一引擎的两条访问路径，不能只做 A。
+
+### 3A.1 两条链路
+
+| 链路 | 谁发起 | 是否走事件 | 结果去哪 | 章节 |
+|---|---|---|---|---|
+| **A. 前端一句话选股** | 前端用户 | 是：`human.screen_request` → agent → `agent.screen_result` | 前端条件区 + 个股列表 | §6 |
+| **B. agent 自主选股** | agent（研究/复盘/盘中决策） | 否 | agent 自己的 `note` / `plan` / `candidate` / 下单理由；不写 `screen_request` | 本节 |
+
+链路 B 的典型流程：agent 被唤醒（或自己排的 `schedule.research`）→ 想验证「今天有没有放量突破的票」→ 先调 `screen_fields` 确认字段名与参数 → 组装 `screen_query` → 拿到 `items[]` → 写笔记/计划或直接进入交易决策。**不需要** `screen_request` 表、不需要 `human.screen_request`、不需要回调前端；它和前端链路共用同一份查询引擎与字段目录。
+
+### 3A.2 工具 description / schema 必须自解释
+
+工具描述本身就是 prompt（每轮随请求重发，见 [tool-descriptions](../tool-descriptions.md)）。`screen_*` 四个工具的描述要写到「agent 只看描述 + JSON Schema 就能构造出一次合法调用」：
+
+| 工具 | 描述必须包含 | Schema 约束 |
+|---|---|---|
+| `screen_fields` | 「选股字段目录的唯一事实来源；先查它，不要猜字段名；`phase=P2` / `available=false` 不要用；返回每项的 `ops/params/unit`」 | `category?`、`phase?` 枚举 `P0/P1/P2` |
+| `screen_query` | 「全市场结构化选股；先 `screen_fields` 拿字段名；`where` 支持 and/or/not、阈值/区间/多选/包含；`expr` 支持 `ma/avg/max/min/std/sum/change` 与 `rank_pct`；比例字段用小数（0.05=5%），量比/PE 用倍数；空值不命中、会在 `missing` 标出」 | `query` 对象；`op` 枚举；`limit` 1..200；`window` 1..250；`field` 为 string（不枚举，指向 `screen_fields`） |
+| `screen_explain` | 「查为什么没筛出来：每条条件通过数、`near_miss`、可放宽建议」 | 同 `screen_query` |
+| `screen_result_submit` | 「链路 A 专用：把一句话解析成结构化条件回传；不要用聊天正文回复；`status=rejected` 必须给 `unparsed`」 | `request_id`、`status` 枚举、`query?`、`conditions[]`、`unparsed[]`、`confidence?`、`note?` |
+
+写法要求：
+
+- **描述只放稳定信息**：调用顺序（先 `screen_fields` 再 `screen_query`）、单位、空值/错误语义、返回形状。**不放大段字段清单、不放弃用短语表**——它们会变，且让每轮工具描述变长。
+- **Schema 里给枚举/边界**：`op` 的 enum、`limit` 的 min/max、`window` 的 min/max；`field` 保持 string 并在描述里指向 `screen_fields`（字段数会随 P1/P2 增长，枚举写死一定漂移）。
+- **两个 worked example**：一个阈值（`volume_ratio >= 2`）、一个派生（`volume / avg(volume,20) >= 2.5`），让 agent 照猫画虎。
+- 描述控制在七段模板的「功能 → 何时用 → 参数边界 → 返回形状 → 失败后动作」内，约 150–250 字；长表放 skill。
+
+### 3A.3 「自然语言策略短语 → 指标条件」翻译表（放 skill）
+
+这张表不要求 agent 死记，而是给它「先查字段、再按模式拼」的范例；每行都对应字段目录里的真实字段（错字段名在 S3 测试里会红）。
+
+| 短语 | 阶段 | 结构化条件 | 口径/坑 |
+|---|---|---|---|
+| 量比大于2、涨幅小于5%、非ST、主板 | P0 | `volume_ratio >= 2` **且** `change_pct_1d < 0.05` **且** `is_st = false` **且** `board in ["main"]` | 最小可用示例；量比是 multiple，涨幅是 ratio |
+| 放量突破箱体上沿 | P1 | `volume_ratio >= 2` **且** `close > box_high_20` | `box_high_20` 是**前 20 根不含当日**的最高价；量比是 multiple（2 = 2 倍），不是 20% |
+| 缩量回踩 MA5 | P1 | `close_to_ma5_pct between [-0.02, 0.02]` **且** `volume <= avg(volume,5)*0.6` | 回踩用「收盘偏离 MA5」的 ratio；缩量是相对 5 日均量 |
+| 主力共振 | P1 | `main_net_3d > 0` **且** `volume_ratio > 1.5` **且** `change_pct_1d between [0.01, 0.05]` **且** `sector_main_net_max > 0` | `main_net_3d` 是 P1；`sector_main_net_max` 默认概念口径 |
+| 财务成长 | P1 | `pe_ttm > 0` **且** `pe_ttm < 30` **且** `roe_ttm > 0.15` **且** `revenue_yoy > 0.2` **且** `profit_yoy > 0.2` **且** `is_st = false` | **PE 为负（亏损）时不能过「PE<30」**，低估值必须显式加 `pe_ttm>0`；ratio 用小数 |
+| 非 ST 主板次新 | P0 | `is_st = false` **且** `board in ["main"]` **且** `list_days >= 60` | `board` 是 `main/gem/star/bj`；次新用上市天数 |
+| 近 20 日涨停过 | P1 | `limit_up_days_20 >= 1` | P1 字段；窗口按交易日 |
+| 龙虎榜机构进场 | P1 | `lhb_inst_net_20d > 0` **且** `lhb_on_board_days_20 >= 1` | P1；多记录已按日去重 |
+| 所属概念弱于 2% | P1 | `sector_change_pct_max < 0.02` | P1；默认概念，动态板块带 `dynamic=true` 标记 |
+| 高送转 / 解禁 / 减持 / 北向持股 | P2 不做 | 暂无字段 | **不要猜**：链路 A 进 `unparsed`，链路 B 明确告诉用户「数据未接入」；P2 再立项 |
+| 最近很猛的票 | — | 无法结构化 | 不猜；要求补充「窗口 + 指标 + 阈值」（如「近 5 日涨幅 > 10%」） |
+
+使用纪律：
+
+1. 先 `screen_fields`（一轮一次可复用），确认 `name/ops/params/unit/phase/available`。
+2. 百分比一律 ratio 小数；量比/PE/拥挤度用 multiple。
+3. 数值字段可能为负（PE、净利、增速）；写「低估值/正增长」时显式加 `>0`。
+4. 条件不要超过 8 条；`limit` 默认 50，别一次拉 5000 只。
+5. 空结果用 `screen_explain` 看 `near_miss`，按建议放宽一条再试，不要盲改单位。
+
+### 3A.4 引导放哪里：skill / tool description / system_prompt
+
+| 载体 | 放什么 | 不放什么 | 为什么 |
+|---|---|---|---|
+| **工具 description** | 每个工具的调用顺序、参数边界、单位、错误码、返回形状 | 字段全表、短语翻译大表 | 描述每轮重发；只放稳定且短的内容 |
+| **skill reference `references/tools-screen.md`** | 本节的短语表、worked examples、自纠流程、字段族总览 | 具体字段的实时 `available`/最新 phase | skill 是构建期从 `docs/mcp-tools.md` 现切（`skill_package._TOOL_REF_PLAN`），可版本化、可整包更新；单份 ≤10KB |
+| **`SKILL.md` 正文** | 一行路由（「选股 → `references/tools-screen.md`」） | 字段清单、长示例 | 正文每次加载都进上下文，必须瘦 |
+| **system_prompt** | 只放**不变**的身份/角色描述 | 字段目录、短语表、动态策略 | system_prompt 会话首次注入、被缓存；字段/phase 会变，写进去就漂移；项目已有 [wake-cost-and-dynamic-prompt](wake-cost-and-dynamic-prompt.md) 与 [prompt-management](../prompt-management.md) 的分层结论 |
+| **事件级 prompt** | `human.screen_request` 的固定指令（链路 A） | 通用选股知识 | 由 `agent/listener/prompt.py` 按事件类型动态插入，不是 system_prompt；只在该事件出现时生效 |
+| **运行时数据** | `screen_fields` 的返回（字段/阶段/可用性） | —— | 唯一实时事实来源；skill 只教「怎么查、怎么拼」，不缓存字段表 |
+
+**落地方式（S3）**：
+
+1. `docs/mcp-tools.md` 新增 `## 三之八、选股（screen）` 一节：4 个工具的参数/返回/边界 + 本文 §3A.2 的写法要求 + §3A.3 的短语表（P0 行先上，P1 行随 S8/S9/S10 落地字段后追加）。
+2. `backend/app/identity/application/skill_package.py` 的 `_TOOL_REF_PLAN` 增加 `("tools-screen.md", "选股工具", "字段目录、短语→条件、自纠；先 screen_fields", ("三之八、选股（screen）",))`，构建期自动切出 `references/tools-screen.md` 并进 `tools-index.md` 路由。
+3. `backend/app/agent/api/SKILL.md` 正文只加一行路由（可选；`tools-index.md` 已能路由）。
+4. 测试：`references/tools-screen.md` ≤ `REFERENCE_SIZE_BUDGET`；短语表里出现的字段名全部存在于 `FIELD_SPECS`；`SKILL.md`/system prompt 不含字段清单（grep 断言）。
+
+> **为什么不用 system_prompt 放短语表**：system_prompt 是「不变的角色描述」，字段目录随 P0→P1→P2 增长、`available` 随采集变化；写死会造成两种事故——字段改名后 agent 一直用旧名（工具报 `screen.invalid_field`），或新字段上线但 agent 不知道（能力白做）。skill 是版本化文件，改一次全量 agent 下次同步；字段实时性交给 `screen_fields`，各司其职。
+
+### 3A.5 agent 自纠流程（skill 里也写一份）
+
+1. 短语 → `screen_fields` → 组装 `query` → `screen_query`。
+2. 422（`screen.invalid_field` / `screen.invalid_op` / `screen.type_mismatch`）→ 按 `detail.expected` 改一次；仍失败：链路 A 回 `rejected` + `unparsed`，链路 B 把缺口写进 `gap`/笔记。
+3. 空结果 → `screen_explain` 看 `per_condition` 与 `near_miss` → 只放宽一条；不要把 ratio 当百分数、不要把 `between` 写成两个字段。
+4. 结果 → 链路 A 用 `screen_result_submit`；链路 B 写 `note`/`plan`/候选池，不写 `screen_request`。
+
+### 3A.6 验收（按切片）
+
+- **S3（P0）**：只看 `screen_query` 的 description + schema，能写出「量比≥2、涨幅<5%、非ST、主板」的合法调用（人工 review + 一条 golden 请求）。
+- **S3（P0）**：`references/tools-screen.md` 至少含 §3A.3 中 `P0` 的两条短语（量比组合、非ST主板次新）；每条字段名都在 `FIELD_SPECS` 中（pytest 断言）；P1 短语行在 S8/S9/S10 落地对应字段后追加，追加时跑同一断言。
+- **S3（P0）**：`SKILL.md` 与 system_prompt 不含字段清单/短语表（grep 测试）；链路 B 用 P0 短语「量比大于2、涨幅小于5%、非ST、主板」筛出结果并复算量比/涨幅。
+- **S8（P1）**：追加箱体/均线/N 日资金短语后，链路 B 按「放量突破箱体上沿」筛出结果，随机抽 1 只复算 `volume_ratio`/`close > box_high_20` 成立。
+- **S9/S10（P1）**：追加板块/龙虎榜短语后，链路 B 按「所属概念弱于2%」「龙虎榜机构进场」各跑一次，抽 1 只复算。
+- **链路 A（S4/S5）**：同一句短语经 agent 回调后，`conditions[]` 与 §3A.3 的映射一致。
 
 ---
 
@@ -629,6 +746,7 @@ CREATE TABLE dim_corporate_action (
 | code | 触发 |
 |---|---|
 | `screen.invalid_field` | 字段不存在或 `queryable=false` |
+| `screen.field_unavailable` | 字段已登记但当前阶段/数据未就绪（`available=false`，如 P2 或依赖表当天为空） |
 | `screen.invalid_op` | 算子不在字段 `ops` 里 |
 | `screen.type_mismatch` | 值类型/枚举值不匹配 |
 | `screen.condition.ambiguous` | 同时给 `field` 和 `expr` |
@@ -726,6 +844,8 @@ CREATE TABLE dim_corporate_action (
 
 #### MCP（agent 域注册）
 
+> REST 与 MCP 是同一 `ScreenQuery` 用例的两层适配（§2.2）：MCP 只转 REST，不复制字段目录/求值逻辑。工具描述必须按 §3A.2 写成自解释的「先 `screen_fields` → 再 `screen_query`」，策略短语表放 skill 的 `references/tools-screen.md`，不进 system_prompt。
+
 | 工具 | 参数 | 返回 | 说明 |
 |---|---|---|---|
 | `screen_query` | `query`（对象，DSL 原样）；`trade_date?` | 同上 `fact` | 只转 `POST /analysis/screen/query` |
@@ -812,7 +932,16 @@ SELECT ... FROM agg LEFT JOIN cross_section USING (code);
 
 **现状**：事件中枢面向人的只有 `human.directive`（聊天正文 + 附件，P0）与 `agent.reply`（一轮聊天回复物化，P2、`wake_agents=false`），两者都是**聊天口径**——没有请求 ID、没有解析状态机、没有结构化条件回传。本设计新增 `human.screen_request`（人 → agent）与 `agent.screen_result`（agent → 平台/前端）两个事件，并配一张 `screen_request` 表承载状态与幂等；前端**不订阅事件**，只短轮询 REST。
 
-### 6.1 端到端时序
+### 6.0 两条链路：本节只约束链路 A
+
+| 链路 | 入口 | 是否有 `screen_request` / 事件 | 结果落地 |
+|---|---|---|---|
+| **A. 前端一句话** | `POST /screen/requests` → `human.screen_request` → agent 解析 → `screen_result_submit` → `agent.screen_result` → 前端轮询 | 是 | 前端条件区，前端再调 `POST /analysis/screen/query` |
+| **B. agent 自主** | agent 直接调 MCP `screen_fields` / `screen_query` / `screen_explain`（见 §3A） | 否 | agent 的 `note` / `plan` / 候选池 / 下单理由；不写 `screen_request` |
+
+**链路 B 不套用本节的状态机**：它没有「等 agent 解析」的异步请求，也不需要把结果回传前端；查询是同步读，直接复用 `ScreenQuery` 用例。两条链路共用 §5 的 DSL、字段目录、`data_version` 与错误码；区别只在「谁发起、要不要异步回调」。这样既避免把 agent 自主研究硬塞进前端请求表，也避免前端链路绕过字段校验。
+
+### 6.1 链路 A 端到端时序
 
 ```mermaid
 sequenceDiagram
@@ -1196,14 +1325,14 @@ flowchart TD
 | **S0** | P0 | `docs/design/stock-screener-design.md` + `docs/README.md` 索引 | 无 | 本文；`check_docs` 0/0 |
 | **S1** | P0 | `marketdata`：`sync_repository.sync_security_master` 更新分支、`SyncStockStatusHistory`、`dim_stock_status_history` 迁移、08:30/15:05（建议 15:06）调度、`scripts/backfill_st_history.py` | S0 | 迁移 head；改一只票的名/ST 后库里即时变；插历史 ST 区间后 `trade_date` 落在区间内被排除（v2 §8.4）；pytest 新增 repository/同步测试 |
 | **S2** | P0 | `marketdata`：`fact_valuation` 迁移、`SyncValuation`、ulist 批量解析、15:18 调度、`TableSpec`、`scripts/backfill_valuation.py`（仅上线后） | S0 | 迁移 head；单日覆盖 ≥95%；PE/PB/量比/市值 5 字段可查；失败写 `market_data_gap`；实测 56 批耗时写进 changelog |
-| **S3** | P0 | `analysis`：`screen_fields.py`（P0 45 字段）、`screen_dsl.py`、`screen_query.py`、`screen_repository.py`、`analysis/api/routes.py` 三端点；`agent/api/mcp_server.py` 三工具；`docs/mcp-tools.md`/inventory 90→93 | S1、S2 | v2 §8.2/§8.9 可跑；MCP 工具可用；`pytest` 覆盖字段校验/空值/排序稳定；`check_docs` 0/0；MCP inventory 通过 |
+| **S3** | P0 | `analysis`：`screen_fields.py`（P0 45 字段）、`screen_dsl.py`、`screen_query.py`、`screen_repository.py`、`analysis/api/routes.py` 三端点；`agent/api/mcp_server.py` 三工具 + 自解释 description；`agent/api/SKILL.md` 路由 + `docs/mcp-tools.md` 三之八节 + `skill_package._TOOL_REF_PLAN` 的 `tools-screen.md`；`docs/mcp-tools.md`/inventory 90→93 | S1、S2 | v2 §8.2/§8.9 可跑；§3A.6 的 S3 项全过（P0 短语字段名存在于 `FIELD_SPECS`、system_prompt 不含字段清单、skill reference ≤10KB）；MCP 工具可用；`pytest` 覆盖字段校验/空值/排序稳定；`check_docs` 0/0；MCP inventory 通过 |
 | **S4** | P0 | `agent`：`screen_request` 迁移、`application/screen_requests.py`、用户/agent 两组 REST、两个事件注册 + 迁移回填、`prompt.py` 选股指令、`render.py` 摘要；`agent/api/mcp_server.py` 加 `screen_result_submit`（总数 94） | S3 | 端到端：POST → 事件入 wake_queue → 模拟 agent 提交 → GET 拿到 `parsed`；过期扫描；幂等/权限/422 用例；`check_docs` 0/0 |
 | **S5** | P0 | `frontend`：`WatchlistPage` tabs、`ScreenDialog`（ask 模式）、agent picker、条件展示、结果表、`lib/screen-queries.ts`、`lib/types.ts` | S4 | typecheck/build；§7.5 第 1/2/4/5 条；移动端不破版 |
 | **S6** | P1 | `marketdata`：`fact_finance` 迁移、`SyncFinance`、datacenter 适配器、F10 兜底、报告季调度、`scripts/backfill_finance.py`、`TableSpec`、`docs/data-source-inventory.md` 补端点 | S0 | 端点 spike 结论先写文档；8 季度回填；PIT 查询（announce_date）测试：同一报告期两版公告取当时可见值；覆盖率健康检查 |
 | **S7** | P1 | `marketdata`：`fact_adj_factor`/`dim_corporate_action` 迁移、kline hfq/raw 对拍采集、除权日历适配器、`backfill_adj_factor.py`、调度 | S6（除权日历可先用分红端点） | 抽查 10 只老票的因子跳变日与除权日一致；`adj_close` 读侧公式对拍原价/后复权；退化行留 NULL |
-| **S8** | P1 | `analysis`：`screen_dsl` 增加函数（ma/avg/max/min/std/sum/change/rank_pct）、窗口装载、P1 字段（均线/箱体/N 日资金）、`scripts/bench_screen.py` | S3 | v2 §8.2 可复算；250 日窗口 P95 ≤3s（10 次实测写 changelog）；表达式单测（停牌/除零/并列秩） |
-| **S9** | P1 | `analysis`：`screen_repository` 板块联查 + `analysis`/`marketdata` 索引迁移（`sector_member(code)` 等）、P1 板块字段 | S3、S8 | 历史 `trade_date` 用快照成分（未来函数测试）；强概念字段可复算；动态板块标记；性能不拖垮 3s |
-| **S10** | P1 | `analysis`：龙虎榜聚合 + `lhb_record(code,trade_date)` 索引、P1 龙虎榜字段 | S3、S8 | v2 §8.3 对得上：近 20 日净买/机构净额与 `dragon_tiger_get` 逐条核对；多记录去重；缺日 gap |
+| **S8** | P1 | `analysis`：`screen_dsl` 增加函数（ma/avg/max/min/std/sum/change/rank_pct）、窗口装载、P1 字段（均线/箱体/N 日资金/涨停次数）、`scripts/bench_screen.py`；`references/tools-screen.md` 追加 P1 短语行 | S3 | v2 §8.2 可复算；§3A.6 的 S8 项（放量突破箱体）通过；250 日窗口 P95 ≤3s（10 次实测写 changelog）；表达式单测（停牌/除零/并列秩） |
+| **S9** | P1 | `analysis`：`screen_repository` 板块联查 + `analysis`/`marketdata` 索引迁移（`sector_member(code)` 等）、P1 板块字段；skill 追加板块短语 | S3、S8 | 历史 `trade_date` 用快照成分（未来函数测试）；§3A.6 的 S9 项（所属概念弱于2%）通过；动态板块标记；性能不拖垮 3s |
+| **S10** | P1 | `analysis`：龙虎榜聚合 + `lhb_record(code,trade_date)` 索引、P1 龙虎榜字段；skill 追加龙虎榜短语 | S3、S8 | v2 §8.3 对得上：近 20 日净买/机构净额与 `dragon_tiger_get` 逐条核对；§3A.6 的 S10 项（龙虎榜机构进场）通过；多记录去重；缺日 gap |
 | **S11** | P1 | `frontend`：`manual` 模式、`ScreenConditionEditor` 按字段目录渲染、`screen.explain` 空结果建议 | S5、S9、S10 | typecheck/build；手动条件可增删/排序；P2 字段置灰；移动端 |
 | **S12** | P2 | 事件（解禁/增减持/高送转/定增/评级/风险）、股东/机构/北向持股、个股两融、行业中性化 `rank_pct_in` | S9/S11 + 数据源 | 每类先 spike 源；无源不做；行业中性化依赖 `industry` 口径稳定 |
 | **S13** | P2 | MACD/KDJ/RSI/BOLL/连涨/筹码、保存模板 `screen_saved`、`screen.backtest`（v2 §6） | S8/S11 | 技术指标与现有 `patterns` 对拍；保存模板复用 DSL 校验；回测防未来函数 |
@@ -1264,6 +1393,8 @@ npm run build
 |---|---|---|
 | 引擎是否做 NL | **不做** | owner 口径；LLM 解析放 agent，服务端保持确定性/可审计；避免 v2 §4.3 的「过度自信解析」风险 |
 | 引擎归属 | `analysis` | 与 patterns/candidates/relative_strength 同类；新建第 10 领域只增加跨域成本 |
+| 访问层 | REST + MCP 双入口，MCP 只转 REST | 同一 `ScreenQuery` 用例；前端/agent 同字段目录、同错误码；MCP 不直连 DB，鉴权与审计仍在一处 |
+| agent 引导 | 工具 description + skill reference，system_prompt 不放 | 字段/phase 会变，system_prompt 注入一次会被缓存；skill 可版本化同步 |
 | 估值表 | 独立 `fact_valuation` | 源/时点/回补能力与 kline、stock_flow 不同；混表会让缺估值变成整行缺 |
 | 复权 | 后复权因子 + 读侧 qfq | 前复权会重述历史，不可审计；因子稳定且可复算 |
 | 财务 PIT | PK 含 `announce_date` | 更正公告不能改变历史可见值；回测防未来函数 |
@@ -1280,7 +1411,7 @@ npm run build
 |---|---|
 | §4.1 条件 DSL | §5.2，算子/深度/空值语义补齐 |
 | §4.2 派生表达式 | §3.8 + §5.3；`avg` 与 `ma` 同义 |
-| §4.3 `screen.ask` | **删除**；改 §6 的 agent 链路 |
+| §4.3 `screen.ask` | **删除**；改 §6（链路 A 前端一句话）+ §3A（链路 B agent 直调 MCP） |
 | §5 字段目录 | §3，补参数形态/Q-S-G/阶段 |
 | §6 `screen.query/explain/fields` | §5.5；`stock.profile` 复用 `stock_get`；`data.health` 复用管理端；`backtest/save/list` P2 |
 | §7 性能/缓存/确定性/失败显式 | §5.8 + §5.2 空结果分类 |
@@ -1297,6 +1428,9 @@ npm run build
 - [ ] `sector_member_snapshot` 的起始日期与 `sector_daily`/`sector_flow_daily` 的共同交易日覆盖（S9）。
 - [ ] 存量 agent 的 `wake_policy` 回填后，`human.screen_request` 是否会被静默/预算拦住（S4 联调）。
 - [ ] 前端 `DropdownMenu` 做 agent 选择在手机上的可用性（S5 自测）。
+- [ ] `references/tools-screen.md` 是否压在 10KB 预算内、短语表字段名是否与 `FIELD_SPECS` 一致（S3 构建测试）。
+- [ ] `screen_query` 的工具描述是否真的「只看描述就能构造合法调用」（S3 人工 review + golden 请求）。
+- [ ] 链路 B 在真实 agent 会话里是否会被 system_prompt/上下文挤掉：skill 装完后抽一次 P0 短语「量比大于2、涨幅小于5%、非ST、主板」端到端（S3 联调），P1 短语随 S8–S10 各跑一次。
 
 ---
 
@@ -1305,9 +1439,11 @@ npm run build
 1. 读本文 §3（字段目录）→ 先建 `analysis/domain/screen_fields.py` 的 P0 45 项。
 2. 读 §5.2/§5.3 → 建 `screen_dsl.py` + 单测（字段/算子/空值/深度）。
 3. 读 §4.1/§4.2/§4.3 → 先落 S1/S2 的迁移与采集器（它们是 S3 的数据前提）。
-4. 读 §5.4/§5.5 → 建 `screen_query.py` + `screen_repository.py` + 三端点 + MCP 三工具（总数 93）。
-5. 读 §6 → 建 `screen_request` + 两事件 + `screen_result_submit`（总数 94）。
-6. 读 §7 → 建前端弹窗与结果表（`ask` 模式）。
-7. 每片按 §8.3 跑门禁；不达标写「未达标 + 归因」，不口头交付。
+4. 读 §5.4/§5.5 → 建 `screen_query.py` + `screen_repository.py` + 三端点 + MCP 三工具（总数 93）；工具 description 按 §3A.2 写。
+5. 读 §3A → 在 `docs/mcp-tools.md` 加「三之八、选股（screen）」+ `_TOOL_REF_PLAN` 切出 `references/tools-screen.md`；跑 §3A.6 验收。
+6. 读 §6 → 建 `screen_request` + 链路 A 两事件 + `screen_result_submit`（总数 94）+ 事件级 prompt 指令。
+7. 读 §7 → 建前端弹窗与结果表（`ask` 模式，链路 A）。
+8. 读 §3A.1 链路 B → 用 agent 调 `screen_fields`/`screen_query` 跑一次自主选股，结果写 note/plan，不写 `screen_request`。
+9. 每片按 §8.3 跑门禁；不达标写「未达标 + 归因」，不口头交付。
 
 > 本文是设计，不是数据字典：新增表在**落地切片**同步进 [data-model](../data-model.md)，新增事件同步进 [event-catalog](../event-catalog.md)，新增工具同步进 [mcp-tools](../mcp-tools.md)。`check_docs.py` 会校验这三处与代码一致。
