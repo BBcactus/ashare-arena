@@ -19,7 +19,7 @@ code_anchor: []
 - **验证**：
   - 新增 `tests/test_chat_chunk_ownership.py`（真库 + 真 app，9 个用例 / 10 个参数化 case）：修复前 6 条全红（跨 agent chunk 实测 200 且正文被追加 `[INJECTED BY OTHER AGENT]`）；修复后 10 条全绿。覆盖跨 agent chunk/finish 404 且正文/`meta`/审计零变化、`role=user/system` 且伪造 `streaming=true` 的消息不可追加/结束（role 谓词单独钉住）、字符串 `"false"` 不算 streaming（严格布尔）、撤回后不可再改写、已收尾消息不可再追加/结束、评审复现链（用户 JWT 发指令 → agent apikey chunk 404 → `/chat/pending` 原文不变）、正常 listener 流式路径（开 streaming → 两次 chunk → finish）200 且 `chat.chunk`×2 + `chat.finish` 审计落库并带 trace_id。
   - 故障注入：去掉 `role=agent` → 新用例 2 failed；去掉 `recalled_at is None` → 撤回用例 1 failed；`streaming` 改回真值判断 → 字符串 `"false"` 用例 1 failed；还原后 10/10 绿。
-  - 全量 `pytest -m "not env_data"`（临时库 `ashare_item93_test`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指，去代理）→ **6076 passed, 35 skipped, 31 deselected**（123.03s）；`ruff check app tests` 0；`check_docs.py` 0 error 0 warning；`alembic heads` 单头（本片无迁移）。
+  - 全量 `pytest -m "not env_data"`（临时库 `ashare_item93_test`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指，去代理；rebase 到 `3b3e8ba6` 后）→ **6088 passed, 35 skipped, 31 deselected**（125.79s）；`ruff check app tests` 0；`check_docs.py` 0 error 0 warning；`alembic heads` 单头（本片无迁移）。
 - **未做 / 风险**：① 非 streaming 消息的**二次 finish** 现在 404（api-reference 已写死；重放会收到 404，listener 的 `finish_message` 本来就吞异常，不影响主流程）；② 只堵「流式写」两条路由，`POST /chat/messages/agent` 的 `role=user` 伪造（审计 P2-1）与 `/events` 类型白名单（P1-1）不在本片；③ 对话轮/带 batch_id 的唤醒走 turn 事件、不调这两条路由，无 batch_id 的旧唤醒仍走 chunk/finish 老链路，行为不变（`start_message` 本来就置 `streaming=true`）。
 
 ### ✅ 已落地：下单原子性修复——protect 校验前置 + 账户锁内重读（item 85，2026-12-10）
