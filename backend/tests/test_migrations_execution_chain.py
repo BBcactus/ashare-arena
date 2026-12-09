@@ -71,12 +71,33 @@ def _heads() -> set[str]:
     return set(revisions) - referenced
 
 
+def _ancestors(revision: str) -> set[str]:
+    """`revision` 自己 + 沿 down_revision 可达的全部祖先（merge 点会走两支）。"""
+    graph = _parents()
+    seen: set[str] = set()
+    queue = [revision]
+    while queue:
+        current = queue.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        queue.extend(graph.get(current, []))
+    return seen
+
+
 def test_down_revision_follows_previous_head() -> None:
-    """本片必须接在当前单头后面，不能凭空分叉。"""
+    """本片必须接在当前单头后面，不能凭空分叉。
+
+    只断言「迁移图单头 + 本片在该头的祖先链上」，不写死当前头号——每加一片迁移就
+    回来改一次硬编码头号，测试会变成绊脚石而不是守卫（item 60 起改为不变量）。
+    """
     data = _assignments(MIGRATION_FILE)
     assert data["revision"] == REVISION
     assert data["down_revision"] == PREVIOUS
-    assert _heads() == {"20261276_binding_owner_backfill"}
+    heads = _heads()
+    assert len(heads) == 1, f"迁移图出现多头：{sorted(heads)}"
+    [head] = heads
+    assert REVISION in _ancestors(head), f"{REVISION} 不在单头 {head} 的祖先链上（分叉了）"
 
 
 @asynccontextmanager

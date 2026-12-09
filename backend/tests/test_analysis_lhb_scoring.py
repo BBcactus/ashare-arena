@@ -55,8 +55,8 @@ def _row(**overrides: Any) -> dict[str, Any]:
     return base
 
 
-def _on_board(net: Any, amount: Any) -> dict[str, Any]:
-    return {"published": True, "net_buy": net, "accum_amount": amount}
+def _on_board(net: Any, amount: Any, reason: Any = None) -> dict[str, Any]:
+    return {"published": True, "net_buy": net, "accum_amount": amount, "reason": reason}
 
 
 # ---------------------------------------------------------------- 纯函数边界
@@ -183,6 +183,66 @@ def test_score_lhb_zero_net_is_not_a_hit() -> None:
     assert reasons and "净买为 0" in reasons[0]
 
 
+# ---------------------------------------------------------------- 窗口标注（item 60）
+
+
+@pytest.mark.parametrize(
+    ("reason", "window"),
+    [
+        # 真库 primary 原因原样（2026-12-09 全量核对）：两类多日榜 + 一类单日榜 + 严重异常累计
+        ("连续三个交易日内，涨幅偏离值累计达到20%的证券", "连续榜累计"),
+        ("非S证券连续三个交易日内收盘价格涨幅偏离值累计达到20%的证券", "连续榜累计"),
+        ("北交所股票连续3个交易日内日收盘价涨跌幅偏离值累计达到+40%(-40%)", "连续榜累计"),
+        ("严重异常期间日收盘价格跌幅偏离值累计达到50%的证券", "连续榜累计"),
+        ("有价格涨跌幅限制的日收盘价格涨幅偏离值达到7%的前五只证券", "单日榜"),
+        ("当日换手率达到20%的前5只股票", "单日榜"),
+        ("日振幅值达到15%的前5只证券", "单日榜"),
+        # 原因缺失 / 空串：按单日处理并注明（不臆造多日窗口）
+        (None, "单日榜·原因缺失，按单日处理"),
+        ("", "单日榜·原因缺失，按单日处理"),
+        ("   ", "单日榜·原因缺失，按单日处理"),
+    ],
+)
+def test_lhb_window_text_classifies_reason(reason: Any, window: str) -> None:
+    assert scoring.lhb_window_text(reason) == window
+
+
+def test_lhb_missing_reason_label_does_not_nest_parentheses() -> None:
+    """原因缺失的标注会被模板包进「龙虎榜（…）」，不得再嵌套一层括号（评审 P3）。"""
+    _, reasons = score_lhb(_on_board(Decimal("80000.00"), Decimal("1000000.00")))
+    assert reasons
+    assert "单日榜·原因缺失" in reasons[0]
+    assert "（单日榜（" not in reasons[0]
+    assert "（（" not in reasons[0]
+
+
+@pytest.mark.parametrize(
+    ("reason", "window"),
+    [
+        ("连续三个交易日内，涨幅偏离值累计达到20%的证券", "连续榜累计"),
+        ("日涨幅偏离值达到7%的前5只证券", "单日榜"),
+        (None, "单日榜·原因缺失，按单日处理"),
+    ],
+)
+def test_score_lhb_reason_annotates_window_without_changing_score(
+    reason: Any, window: str
+) -> None:
+    """命中与未命中的理由都要带窗口标注；同一输入换 reason 只改文案、不改分数。"""
+    hit = _on_board(Decimal("80000.00"), Decimal("1000000.00"), reason)
+    miss = _on_board(Decimal("40000.00"), Decimal("1000000.00"), reason)
+
+    hit_score, hit_reasons = score_lhb(hit)
+    miss_score, miss_reasons = score_lhb(miss)
+
+    assert hit_score == LHB_BONUS_MAX  # 窗口不参与计分
+    assert miss_score == 0.0
+    assert hit_reasons and f"龙虎榜（{window}）" in hit_reasons[0]
+    assert miss_reasons and f"龙虎榜（{window}）" in miss_reasons[0]
+    # 分数与窗口无关：三种 reason 下命中/未命中分数完全一致
+    assert score_lhb(_on_board(Decimal("80000.00"), Decimal("1000000.00")))[0] == hit_score
+    assert score_lhb(_on_board(Decimal("40000.00"), Decimal("1000000.00")))[0] == miss_score
+
+
 def test_lhb_rollback_switch_zeroes_the_dim(monkeypatch: pytest.MonkeyPatch) -> None:
     """紧急止血闸：LHB_BONUS_ENABLED=False 时命中票、未发布态都不加分。
 
@@ -233,7 +293,11 @@ def test_score_row_adds_lhb_bonus_and_pseudo_dragon_scales_it() -> None:
 
 
 def test_lhb_block_three_states() -> None:
-    record = SimpleNamespace(net_buy=Decimal("1.00"), accum_amount=Decimal("10.00"))
+    record = SimpleNamespace(
+        net_buy=Decimal("1.00"),
+        accum_amount=Decimal("10.00"),
+        reason="连续三个交易日内，涨幅偏离值累计达到20%的证券",
+    )
     # 派生统计行现在只作「该票确实上过榜」的存在性判据，不再携带四净额
     stat = SimpleNamespace(trade_date=DAY, code="600001")
 
@@ -245,15 +309,18 @@ def test_lhb_block_three_states() -> None:
         "published": True,
         "net_buy": Decimal("1.00"),
         "accum_amount": Decimal("10.00"),
-    }  # 四净额已删（无消费方），块里只有三态标记 + 两个计分量
+        "reason": record.reason,
+    }  # 四净额已删（无消费方），块里只有三态标记 + 两个计分量 + 窗口判据
 
-    # 派生统计缺失但 primary 记录在：仍算已上榜，计分字段不丢
+    # 派生统计缺失但 primary 记录在：仍算已上榜，计分字段与窗口判据不丢
     only_record = _lhb_block(record, None, published=True)
     assert only_record is not None and only_record["net_buy"] == Decimal("1.00")
+    assert only_record["reason"] == record.reason
 
     # 只有派生行、没有 primary 记录：已上榜但两量缺失 → 评分为 gap 理由（不是无声 0）
     only_stat = _lhb_block(None, stat, published=True)
     assert only_stat is not None and only_stat["net_buy"] is None
+    assert only_stat["reason"] is None  # 原因未知 → 评分侧按单日处理并注明
 
 
 # ---------------------------------------------------------------- 用例层（未发布 vs 已发布）

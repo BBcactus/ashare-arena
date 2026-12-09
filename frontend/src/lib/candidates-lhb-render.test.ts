@@ -62,7 +62,7 @@ const base: Candidate = {
   first_seal: "09:31:00",
   uniboard: false,
   dims: { concept: 14, industry: 8, seal: 22, time: 15, height: 15, break: 12, turnover: 8, cap: 8, flow: 6, lhb: 10 },
-  reasons: ["龙虎榜净买占成交额 8.30%（≥5%），加分 +10"],
+  reasons: ["龙虎榜（单日榜）净买占成交额 8.30%（≥5%），加分 +10"],
   engine_version: "v6",
 };
 

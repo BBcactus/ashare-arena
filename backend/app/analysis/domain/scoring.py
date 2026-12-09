@@ -441,6 +441,34 @@ def _lhb_ratio_text(net: Decimal, amount: Decimal) -> str:
     return f"{pct:.2f}%"
 
 
+#: 多日累计榜的上榜原因词（上游原文）。真库 primary 原因全量核对（2026-12-09）：
+#: 「连续三个交易日内…累计」「北交所股票连续3个交易日内…」「严重异常期间日收盘价格…累计」
+#: 都是区间累计窗口；单日榜原因（日涨幅 / 日换手 / 日振幅 / 当日…）一个都不含。
+#: 只做「含否」扫描、不解析天数：原因长度口径实测 1/2/3 天不等，解析不出可信窗口。
+_LHB_MULTI_DAY_REASON_MARKERS = ("连续", "累计", "严重异常")
+LHB_WINDOW_MULTI_DAY = "连续榜累计"
+LHB_WINDOW_SINGLE_DAY = "单日榜"
+#: 原因缺失时的窗口标注。用 `·` 而不是再一层括号：这个值会被模板包进
+#: 「龙虎榜（{window}）…」，再嵌套括号会输出「（单日榜（原因缺失…））」。
+LHB_WINDOW_REASON_MISSING = "单日榜·原因缺失，按单日处理"
+
+
+def lhb_window_text(reason: Any) -> str:
+    """由上榜原因文本判断计分窗口：多日累计榜 / 单日榜。
+
+    ``net_buy`` / ``accum_amount`` 是**同一条上游记录**的区间累计，窗口长度由上榜原因
+    决定（连续两/三日、严重异常期间…）。计分本身不依赖窗口（比值同窗自洽），本函数只
+    服务理由文案，让读理由的 agent 知道比值是单日还是多日累计。原因缺失 / 空串按单日
+    处理并注明——宁可少标，不臆造多日窗口。
+    """
+    text = str(reason or "").strip()
+    if not text:
+        return LHB_WINDOW_REASON_MISSING
+    if any(marker in text for marker in _LHB_MULTI_DAY_REASON_MARKERS):
+        return LHB_WINDOW_MULTI_DAY
+    return LHB_WINDOW_SINGLE_DAY
+
+
 def score_lhb(lhb: dict[str, Any] | None) -> tuple[float, list[str]]:
     """龙虎榜附加分（最多 +10）：净买为正且占上榜区间成交额 ≥5% 时加满分，否则 0。
 
@@ -455,6 +483,10 @@ def score_lhb(lhb: dict[str, Any] | None) -> tuple[float, list[str]]:
     阈值比较走 Decimal 精确算术（``net >= amount × 0.05``），理由里的百分数向下截断到 2 位，
     低于阈值的值不会显示成「5.00%」。净卖 / 未达阈值同样 0 分，但给一条如实说明，
     让「已上榜」在 reasons 里可辨认。
+
+    理由文案带**窗口标注**（``lhb_window_text``）：多日累计榜（连续三日 / 严重异常期间）
+    的比值是区间累计，标「连续榜累计」；其余标「单日榜」；``reason`` 缺失时按单日处理并
+    注明。窗口只改理由文本——分数、命中条件与 ``ENGINE_VERSION`` 都不随窗口变化。
     """
     if not LHB_BONUS_ENABLED:  # 紧急止血闸，正常走不到；回滚语义见常量注释
         return 0.0, [] if lhb is None else ["龙虎榜修正未启用"]
@@ -463,23 +495,24 @@ def score_lhb(lhb: dict[str, Any] | None) -> tuple[float, list[str]]:
     if not lhb.get("published", True):
         return 0.0, [LHB_NOT_PUBLISHED_REASON]
 
+    window = lhb_window_text(lhb.get("reason"))
     net = _dec(lhb.get("net_buy"))
     amount = _dec(lhb.get("accum_amount"))
     if net is None:
-        return 0.0, ["龙虎榜净买额缺失，LHB 修正按缺口计 0（不按未上榜处理）"]
+        return 0.0, [f"龙虎榜（{window}）净买额缺失，LHB 修正按缺口计 0（不按未上榜处理）"]
     if amount is None or amount <= 0:
-        return 0.0, ["龙虎榜上榜区间成交额缺失或为 0，LHB 修正按缺口计 0"]
+        return 0.0, [f"龙虎榜（{window}）上榜区间成交额缺失或为 0，LHB 修正按缺口计 0"]
     if net > 0 and net >= amount * _LHB_NET_RATIO_MIN_DEC:
         ratio_text = _lhb_ratio_text(net, amount)
         return LHB_BONUS_MAX, [
-            f"龙虎榜净买占成交额 {ratio_text}（≥{_LHB_NET_RATIO_MIN_TEXT}），加分 +{LHB_BONUS_MAX:.0f}"
+            f"龙虎榜（{window}）净买占成交额 {ratio_text}（≥{_LHB_NET_RATIO_MIN_TEXT}），加分 +{LHB_BONUS_MAX:.0f}"
         ]
     ratio_text = _lhb_ratio_text(net, amount)
     if net < 0:
-        return 0.0, [f"龙虎榜净买占成交额 {ratio_text}，净卖出不扣分（本引擎只加分）"]
+        return 0.0, [f"龙虎榜（{window}）净买占成交额 {ratio_text}，净卖出不扣分（本引擎只加分）"]
     if net == 0:
-        return 0.0, ["龙虎榜净买为 0，未达加分线"]
-    return 0.0, [f"龙虎榜净买占成交额 {ratio_text}，未达 {_LHB_NET_RATIO_MIN_TEXT} 加分线"]
+        return 0.0, [f"龙虎榜（{window}）净买为 0，未达加分线"]
+    return 0.0, [f"龙虎榜（{window}）净买占成交额 {ratio_text}，未达 {_LHB_NET_RATIO_MIN_TEXT} 加分线"]
 
 
 # ---------------------------------------------------------------- 身份判定

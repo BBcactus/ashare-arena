@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-08
+updated: 2026-12-09
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,22 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：item 60 评审后修复轮——巡检窗口加上界 + 文案/文档补漏（2026-12-09）
+
+- **P2（对抗评审）：巡检窗口没有「≤ 最近交易日」上界**：`investor_category_seat_statement` 以 `lhb_record` 的 max(trade_date) 为锚，一条未来日期的脏行（如 2027-01-01）会把 20 日窗口整体锚到未来，窗口内真实的严重异常记录被挤出 → 巡检静默不报。修法：`GetDataHealth` 把已算好的 `expected`（最近交易日）作为 `until` 传进 statement，窗口子查询加 `trade_date <= :until`；`expected` 来自交易日历 `latest_on_or_before`（日历空/过界先抛 `NoTradingDayError` → `DataUnavailable`），生产路径恒有具体值，签名按必填处理，docstring 写明「若将来放宽为可空，必须选择跳过巡检、不得退回无上限」。**红→绿**：新增用例构造「严重异常（旧 code）在 11-01 + 19 个正常 LHB 日 + 2027-01-01 未来脏行」，修复前巡检安静（`ValueError: not enough values to unpack (expected 1, got 0)`，红），修复后 warn（绿）。
+- **P3 文案**：原因缺失的窗口标注从「单日榜（原因缺失，按单日处理）」改为「单日榜·原因缺失，按单日处理」——原值被模板再包一层，实际输出成「龙虎榜（单日榜（原因缺失…））」双层括号；新增断言锁死不嵌套。
+- **P3 测试**：补 NULL `reason` 的巡检单测（严重异常记录 `reason` 为 NULL 时巡检看不到、安静不报；这是当前选择，对应 roadmap P14 新补的残余风险）。
+- **P3 文档/运维**：roadmap P17 条投影列数 6 → 7（item 60 起 +`reason` 窗口判据）；roadmap P14 补「上游换 reason 文案 / `reason` 为 NULL 时巡检静默」残余风险；`docs/data-model.md` 投资者分类行段补巡检交叉引用（admin-console §3.5a / roadmap P14）；迁移 docstring 补运维注记（应用代码与迁移同版本回滚——旧代码 INSERT 仍含被删列，先回滚代码会 `UndefinedColumn`；`DROP COLUMN` 持 ACCESS EXCLUSIVE 锁、低峰执行；downgrade 加回的列落在表尾）。
+- **验证**：受影响测试 183 passed / 1 skipped；全量 `pytest tests -q -rs`（临时库、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理）→ **5827 passed / 66 skipped / 0 failed**（上一轮 5824 + 3 条新用例）；真库只读直跑带 `until=2026-12-08` 的 statement 仍返回 3 条严重异常记录（席位 10/10 命中已知 code）；`ruff check app tests`、`check_docs.py`、`check_changelog_monotonic`、`check-migration.py`、`git diff --check` 全绿。本片不动评分逻辑 / `ENGINE_VERSION` / `LHB_BONUS_*` / 投影 7 列内容。
+
+### ✅ 已落地：P17 遗留清理三件——删自证死列 / 分类行 code 巡检 / LHB 理由窗口标注（item 60，2026-12-09）
+
+- **删 `lhb_stock_stat.inst_gap` / `seat_check`（死列）**：先全仓 grep（backend / frontend / docs / MCP / 测试）复查确认无读取方——两列只出现在派生写入（`lhb_stats.stock_stats`）、`sync_repository` 插入列、ORM/领域模型与 `to_payload`（无调用方），REST / MCP / 前端 / 定时审计都不消费。删除：ORM 列、领域 dataclass 字段与 `to_payload` 键、`stock_stats` 的差值与 `seat_check` 写入、`sync_repository` 插入键、测试断言；新迁移 `20261277_lhb_drop_selfcheck`（upgrade `op.drop_column` ×2；downgrade 只按原类型重加 nullable 列、**数据不回填**，注释写明恢复历史值须 `backfill_lhb_derived` 重算）。**先红后绿**：删列后旧断言（`row.inst_gap` / `row.seat_check`）先红、同步删除后绿；迁移 id 首版 34 字符撞上 `alembic_version varchar(32)` 报 `value too long`，改短（27 字符）后通过——迁移 id ≤32 字符是隐性契约。
+- **LHB 投资者分类行 code 巡检（数据健康看板）**：上游若给「严重异常波动」榜的投资者分类行换了 `seat_code`（当前 `10000128629`），派生/展示的整行剔除会静默失效。看板新增只读检查：回看最近 20 个 LHB 交易日，逐条核对窗口内「严重异常」榜记录（`lhb_record.reason LIKE '%严重异常%'`，含非 primary 记录）的席位行——任一席位行命中已知分类 code → 判据生效；无 code 但名称命中 → warn（code 判据失效、名称兜底仍可剔除）；code 与名称都不中 → warn（可能完全失效）；席位行 0 条交给表新鲜度、窗口内没有严重异常榜则安静不报（稀疏事件：真库 2026-11-30~12-08 的 7 个 LHB 日只有 2 天有，按「N 天内必须出现」判会天天误报）。判据常量收敛到 `backend/app/shared/kernel/lhb.py`，marketdata 剔除与 system 巡检共用一份。真库只读实测（repository statement 直跑）：3 条严重异常记录（11-30 `300044` + 12-08 `000826` / `300338`，后两条是非 primary）席位 10/10 命中已知 code → 不报。不改采集链路。
+- **LHB 加分理由带榜单窗口**：`score_lhb` 的命中/未命中理由现在标注窗口——`reason` 含「连续 / 累计 / 严重异常」（真库 primary 原因全量核对：多日累计榜全含、单日榜全不含）标「连续榜累计」，其余标「单日榜」，`reason` 缺失按单日处理并注明。analysis 仓储的 `lhb_record` 投影补 `reason` 列并装配进 `lhb` 块；分数、命中条件、`ENGINE_VERSION` 均不变（仅理由文本）。旧文案断言随文案更新，新增参数化用例覆盖多日/单日/缺失三类与「窗口不改变分数」。
+- **验证**：临时库（`ashare_cleanup_work`，从零 `alembic upgrade head`）→ `python -m alembic check` `No new upgrade operations detected.`；`alembic heads` 单头 `20261277_lhb_drop_selfcheck`；`python -m scripts.alembic_roundtrip_smoke` 全链往返 **368 步通过**（含新迁移 upgrade/downgrade/recover）；`information_schema` 实测 `lhb_stock_stat` 已无 `inst_gap` / `seat_check`。`pytest tests -q -rs`（`ARENA_TEST_ALLOW_EMPTY_DB=1`，去代理，临时库）→ **5824 passed / 66 skipped / 0 failed**；与干净基线同窗（`e3323431`）对比失败集为空——基线收集 5806 条（5805 passed + 1 条 `test_changelog_monotonic` 因 /tmp 导出树没有 `.git` 的伪影失败；同一测试在工作区 10 passed），本片收集 5824 条全部通过，差额 18 条即本次新增用例（13 条评分窗口参数化 + 5 条分类行巡检）。`ruff check app tests`、`python scripts/check_docs.py`（0 error / 0 warning）、`check_changelog_monotonic`、`.claude/skills/arena-backend/scripts/check-migration.py`（0 新增）、`check-layering.py`（4 条 NEW 与干净基线逐条相同，非本片引入）、`git diff --check` 全绿；前端 `npm run typecheck` 与 `node --test src/lib/candidates-lhb-render.test.ts`（理由样例同步新文案）通过。
+- **未做 / 注意**：`downgrade` 不回填 `inst_gap` / `seat_check` 历史值（两列本无读取方，回滚后全 NULL 对旧代码可接受）；分类行 code 巡检依赖 `lhb_record.reason` 仍含「严重异常」——若上游连原因文案一起换，巡检看不到该记录（残余风险已写进 `docs/roadmap.md` 三·六 P14 条）；不改采集链路、不重算任何派生表。
 
 ### ✅ 已落地：迁移降级冒烟支持 merge revision（item 68，2026-12-08）
 

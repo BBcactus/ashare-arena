@@ -101,11 +101,30 @@ class _FakeCalendar:
 def _schema() -> MetaData:
     metadata = MetaData()
     for spec in TABLE_SPECS:
-        if spec.table == "securities":  # 额外要被当基线/孤儿引用表，单独建
+        # `securities` 额外要被当基线/孤儿引用表，单独建；`lhb_record` 的分类行巡检
+        # 还要 reason/trade_id/code 三列，也在下面按完整形状建。
+        if spec.table in ("securities", "lhb_record"):
             continue
         column_type = Date() if spec.date_column == "trade_date" else DateTime(timezone=True)
         Table(spec.table, metadata, Column(spec.date_column, column_type))
     Table("securities", metadata, Column("code", Text), Column("ingested_at", DateTime(timezone=True)))
+    Table(
+        "lhb_record",
+        metadata,
+        Column("trade_date", Date),
+        Column("trade_id", Text),
+        Column("code", Text),
+        Column("reason", Text),
+    )
+    # 席位明细：分类行巡检只读 trade_date/trade_id/seat_code/seat_name 四列
+    Table(
+        "lhb_seat",
+        metadata,
+        Column("trade_date", Date),
+        Column("trade_id", Text),
+        Column("seat_code", Text),
+        Column("seat_name", Text),
+    )
     Table("index_meta", metadata, Column("code", Text))
     Table("principal", metadata, Column("id", Integer))
     Table("user_account", metadata, Column("principal_id", Integer))
@@ -985,6 +1004,276 @@ async def test_open_source_gaps_looks_back_recent_trading_days(db):
     assert any("采集缺口" in item.message for item in report.anomalies)
     by_point = {g.data_point: g for g in report.source_gaps}
     assert by_point["index"].attempts == 2
+
+
+# ---------------------------------------------------------------------------
+# LHB 投资者分类行 code 巡检（item 60）
+# ---------------------------------------------------------------------------
+
+CATEGORY_CODE = "10000128629"
+SEVERE_REASON = "严重异常期间日收盘价格跌幅偏离值累计达到50%的证券"
+REAL_SEAT_NAMES = ("深股通投资者", "其他自然人", "中小投资者", "自然人", "机构投资者")
+
+
+def _lhb_record(
+    session: Session,
+    metadata: MetaData,
+    *,
+    trade_date: date,
+    trade_id: str,
+    code: str = "300044",
+    reason: str | None,
+) -> None:
+    session.execute(
+        metadata.tables["lhb_record"].insert(),
+        {"trade_date": trade_date, "trade_id": trade_id, "code": code, "reason": reason},
+    )
+
+
+def _lhb_seats(
+    session: Session,
+    metadata: MetaData,
+    *,
+    trade_date: date,
+    trade_id: str,
+    seat_codes: tuple[str | None, ...],
+    seat_names: tuple[str, ...],
+) -> None:
+    session.execute(
+        metadata.tables["lhb_seat"].insert(),
+        [
+            {
+                "trade_date": trade_date,
+                "trade_id": trade_id,
+                "seat_code": seat_code,
+                "seat_name": seat_name,
+            }
+            for seat_code, seat_name in zip(seat_codes, seat_names, strict=True)
+        ],
+    )
+
+
+def _category_anomalies(report) -> list:
+    return [
+        item
+        for item in report.anomalies
+        if "投资者分类行" in item.message or "分类行" in item.message
+    ]
+
+
+async def test_investor_category_seat_with_known_code_is_not_reported(db):
+    """严重异常榜的席位仍带已知分类 code：剔除判据生效，不应有任何分类行异常。"""
+    metadata, session = db
+    _lhb_record(
+        session, metadata, trade_date=EXPECTED_TRADE_DATE, trade_id="100454292", reason=SEVERE_REASON
+    )
+    _lhb_seats(
+        session,
+        metadata,
+        trade_date=EXPECTED_TRADE_DATE,
+        trade_id="100454292",
+        seat_codes=(CATEGORY_CODE,) * 5,
+        seat_names=REAL_SEAT_NAMES,
+    )
+    session.commit()
+
+    report = await _run(session)
+
+    assert _category_anomalies(report) == []
+    # 原始事实也核对：这条记录确实被巡检到了（不是「没查到所以不报」）
+    facts = await SqlDataHealthRepository(_SyncSession(session)).investor_category_seat_records(
+        20, until=EXPECTED_TRADE_DATE
+    )
+    assert [(f.trade_date, f.trade_id, f.seat_rows, f.category_code_rows) for f in facts] == [
+        (EXPECTED_TRADE_DATE, "100454292", 5, 5)
+    ]
+
+
+async def test_investor_category_seat_missing_code_warns(db):
+    """上游换了分类行 code（名称还在）：code 判据失效，必须报 warn 并指出名称兜底。"""
+    metadata, session = db
+    _lhb_record(
+        session, metadata, trade_date=EXPECTED_TRADE_DATE, trade_id="100460329", reason=SEVERE_REASON
+    )
+    _lhb_seats(
+        session,
+        metadata,
+        trade_date=EXPECTED_TRADE_DATE,
+        trade_id="100460329",
+        seat_codes=("99999999999",) * 5,
+        seat_names=REAL_SEAT_NAMES,
+    )
+    session.commit()
+
+    report = await _run(session)
+
+    [anomaly] = _category_anomalies(report)
+    assert anomaly.severity == "warn"
+    assert str(EXPECTED_TRADE_DATE) in anomaly.message
+    assert "100460329" in anomaly.message
+    assert CATEGORY_CODE in anomaly.message
+    assert "名称命中分类行" in anomaly.message
+    assert anomaly.repair.mode == "manual"
+    assert "lhb.py" in anomaly.repair.action  # 修复建议指向判据常量所在文件
+
+
+async def test_investor_category_seat_missing_code_and_name_warns_total_failure(db):
+    """code 与名称都不命中：剔除判据可能完全失效，同样要可见（warn，不是静默）。"""
+    metadata, session = db
+    _lhb_record(
+        session,
+        metadata,
+        trade_date=EXPECTED_TRADE_DATE,
+        trade_id="1001",
+        code="000826",
+        reason=SEVERE_REASON,
+    )
+    _lhb_seats(
+        session,
+        metadata,
+        trade_date=EXPECTED_TRADE_DATE,
+        trade_id="1001",
+        seat_codes=("888888", "888889"),
+        seat_names=("某营业部", "另一营业部"),
+    )
+    session.commit()
+
+    report = await _run(session)
+
+    [anomaly] = _category_anomalies(report)
+    assert anomaly.severity == "warn"
+    assert "完全失效" in anomaly.message
+
+
+async def test_investor_category_seat_old_records_outside_window_are_quiet(db):
+    """窗口只回看最近 N 个 LHB 交易日：窗口外的旧记录不再报（判据换码应看新数据）。
+
+    构造 20 个更新交易日 + 1 个更早的严重异常记录（无分类 code）：旧记录落在
+    lookback=20 的窗口外，巡检安静；若把窗口写死成全表扫描，本用例变红。
+    """
+    metadata, session = db
+    old_day = date(2026, 10, 1)
+    _lhb_record(session, metadata, trade_date=old_day, trade_id="OLD", reason=SEVERE_REASON)
+    _lhb_seats(
+        session,
+        metadata,
+        trade_date=old_day,
+        trade_id="OLD",
+        seat_codes=("999",),
+        seat_names=("某营业部",),
+    )
+    for offset in range(20):
+        day = EXPECTED_TRADE_DATE - timedelta(days=offset)
+        _lhb_record(session, metadata, trade_date=day, trade_id=f"T{offset}", reason="日涨幅偏离值达到7%的前5只证券")
+        _lhb_seats(
+            session,
+            metadata,
+            trade_date=day,
+            trade_id=f"T{offset}",
+            seat_codes=("10000000001",),
+            seat_names=("某营业部",),
+        )
+    session.commit()
+
+    report = await _run(session)
+
+    assert _category_anomalies(report) == []
+
+
+async def test_investor_category_seat_record_without_seats_is_quiet(db):
+    """严重异常记录一条席位都没有：属采集完整性（表新鲜度负责），这里不重复报。"""
+    metadata, session = db
+    _lhb_record(
+        session, metadata, trade_date=EXPECTED_TRADE_DATE, trade_id="1002", reason=SEVERE_REASON
+    )
+    session.commit()
+
+    report = await _run(session)
+
+    assert _category_anomalies(report) == []
+
+
+async def test_investor_category_seat_future_dirty_row_does_not_anchor_window(db):
+    """未来日期的脏行不得把巡检窗口锚到未来（评审 P2 回归）。
+
+    构造：严重异常记录（席位无已知分类 code，本应 warn）在 2026-11-01 + 之后 19 个
+    正常 LHB 日（11-02~11-20，恰好凑满「≤ 最近交易日」的 20 日窗口）+ 一条
+    `2027-01-01` 的未来脏行。窗口没有上界时，`DISTINCT trade_date` 倒序前 20 个 =
+    2027-01-01 + 11-20~11-02，严重异常记录（11-01）被挤出窗口 → 巡检静默不报（红）；
+    加上「≤ 最近交易日（2026-11-20）」上界后窗口回到 11-01~11-20，旧 code 记录仍被
+    巡检到 → warn（绿）。
+    """
+    metadata, session = db
+    severe_day = date(2026, 11, 1)
+    _lhb_record(session, metadata, trade_date=severe_day, trade_id="SEV", reason=SEVERE_REASON)
+    _lhb_seats(
+        session,
+        metadata,
+        trade_date=severe_day,
+        trade_id="SEV",
+        seat_codes=("99999999999",),
+        seat_names=("某营业部",),
+    )
+    for offset in range(1, 20):  # 2026-11-02 ~ 2026-11-20
+        day = severe_day + timedelta(days=offset)
+        _lhb_record(
+            session,
+            metadata,
+            trade_date=day,
+            trade_id=f"N{offset}",
+            reason="日涨幅偏离值达到7%的前5只证券",
+        )
+        _lhb_seats(
+            session,
+            metadata,
+            trade_date=day,
+            trade_id=f"N{offset}",
+            seat_codes=("10000000001",),
+            seat_names=("某营业部",),
+        )
+    # 未来日期的普通榜脏行：不得占用巡检窗口
+    _lhb_record(
+        session,
+        metadata,
+        trade_date=date(2027, 1, 1),
+        trade_id="FUT",
+        reason="日涨幅偏离值达到7%的前5只证券",
+    )
+    session.commit()
+
+    report = await _run(session)
+
+    [anomaly] = _category_anomalies(report)
+    assert anomaly.severity == "warn"
+    assert str(severe_day) in anomaly.message
+
+
+async def test_investor_category_seat_null_reason_record_is_invisible_and_quiet(db):
+    """reason 为 NULL 的严重异常榜记录巡检看不到（当前选择的已知盲区，防回归）。
+
+    巡检按 `reason LIKE '%严重异常%'` 圈定榜单；reason 缺失的记录不会被选中，因此
+    即使席位里没有分类 code 也安静不报。这是**有意选择**：reason 是上游自由文本，
+    缺失时无法判定该记录是不是分类行榜；宁可漏报这一条，也不把「所有无 reason 的
+    榜」都当严重异常榜误报（换文案/换 code 的残余风险见 docs/roadmap.md 三·六 P14）。
+    本用例锁住该语义——将来若改判据（如按席位名兜底圈定），这里会红，需同步设计。
+    """
+    metadata, session = db
+    _lhb_record(
+        session, metadata, trade_date=EXPECTED_TRADE_DATE, trade_id="NULLREASON", reason=None
+    )
+    _lhb_seats(
+        session,
+        metadata,
+        trade_date=EXPECTED_TRADE_DATE,
+        trade_id="NULLREASON",
+        seat_codes=("99999999999",),
+        seat_names=("某营业部",),
+    )
+    session.commit()
+
+    report = await _run(session)
+
+    assert _category_anomalies(report) == []
 
 
 async def test_schedule_margin_uses_configured_at(db):

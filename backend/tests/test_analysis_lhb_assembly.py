@@ -6,7 +6,7 @@
 `replace` 的 delete 去掉，analysis 测试全绿。这里用一个**按语句目标表分发罐装行、
 并按语句编译出的 `trade_date` 绑定值过滤**的假 session 把这几条钉住（不连库、不写库）：
 
-1. `lhb_record` 查询必须带 `trade_date` + `is_primary` 谓词，且只取三列、按 `trade_id` 定序；
+1. `lhb_record` 查询必须带 `trade_date` + `is_primary` 谓词，且只取四列、按 `trade_id` 定序；
 2. **行为级**钉 `trade_date`：同 code 在被评分日与另一日各有 primary 记录时，只许用被评分日
    的 net_buy / accum_amount；另一日记录不得参与装配、不得把「未发布」刷成「已发布」。
    去掉 `trade_date` 谓词时假 session 会放行全部罐装行，下述用例即变红；
@@ -160,18 +160,21 @@ def _primary_true_predicates(stmt: Any) -> list[Any]:
 
 
 async def test_lhb_query_structure_primary_filter_columns_and_order() -> None:
-    """结构断言：三列投影 + is_primary=true 谓词 + trade_id 定序。
+    """结构断言：四列投影 + is_primary=true 谓词 + trade_id 定序。
 
     谓词走表达式树识别，`is_(True)` 与 `== true` 两种等价写法都认；删谓词、换表、
-    改投影或去掉排序会变红。
+    改投影或去掉排序会变红。`reason` 是理由文案的窗口判据（item 60），计分不用。
     """
     session = _FakeSession(lhb_records=[])
     await SqlCandidateSource(session).load(DAY)  # type: ignore[arg-type]
 
     stmt = _lhb_stmt(session)
-    assert set(stmt.selected_columns.keys()) == {"code", "net_buy", "accum_amount"}, (
-        "投影必须是 code + 两计分金额；删/加列都说明装配契约变了"
-    )
+    assert set(stmt.selected_columns.keys()) == {
+        "code",
+        "net_buy",
+        "accum_amount",
+        "reason",
+    }, "投影必须是 code + 两计分金额 + 窗口判据；删/加列都说明装配契约变了"
     assert _primary_true_predicates(stmt), "primary 过滤丢了：非 primary 行会进装配"
     order_names = [getattr(clause, "name", None) for clause in stmt._order_by_clauses]
     assert order_names == ["trade_id"], f"primary 异常日取值顺序不确定：{order_names}"
@@ -187,10 +190,12 @@ async def test_only_scored_days_records_are_used() -> None:
     scored_day = SimpleNamespace(
         trade_date=DAY, trade_id="100", code="600001",
         net_buy=Decimal("5000000.00"), accum_amount=Decimal("100000000.00"),
+        reason="日涨幅偏离值达到7%的前5只证券",
     )
     other_day = SimpleNamespace(
         trade_date=OTHER_DAY, trade_id="200", code="600001",
         net_buy=Decimal("900000.00"), accum_amount=Decimal("9000000.00"),
+        reason="连续三个交易日内，涨幅偏离值累计达到20%的证券",
     )
     session = _FakeSession(lhb_records=[scored_day, other_day])
     source = await SqlCandidateSource(session).load(DAY)  # type: ignore[arg-type]
@@ -201,7 +206,8 @@ async def test_only_scored_days_records_are_used() -> None:
         "published": True,
         "net_buy": Decimal("5000000.00"),
         "accum_amount": Decimal("100000000.00"),
-    }, "装配用了别的交易日的龙虎榜金额"
+        "reason": "日涨幅偏离值达到7%的前5只证券",
+    }, "装配用了别的交易日的龙虎榜金额 / 窗口原因"
 
 
 async def test_other_day_records_do_not_mark_the_day_published() -> None:
@@ -213,6 +219,7 @@ async def test_other_day_records_do_not_mark_the_day_published() -> None:
     other_day = SimpleNamespace(
         trade_date=OTHER_DAY, trade_id="200", code="600001",
         net_buy=Decimal("900000.00"), accum_amount=Decimal("9000000.00"),
+        reason="连续三个交易日内，涨幅偏离值累计达到20%的证券",
     )
     session = _FakeSession(lhb_records=[other_day])
     source = await SqlCandidateSource(session).load(DAY)  # type: ignore[arg-type]
@@ -236,6 +243,7 @@ async def test_load_blocks_listed_rows_and_leaves_others_unlisted() -> None:
     record = SimpleNamespace(
         trade_date=DAY, trade_id="100", code="600001",
         net_buy=Decimal("5000000.00"), accum_amount=Decimal("100000000.00"),
+        reason="日涨幅偏离值达到7%的前5只证券",
     )
     session = _FakeSession(lhb_records=[record])
     source = await SqlCandidateSource(session).load(DAY)  # type: ignore[arg-type]
@@ -246,6 +254,7 @@ async def test_load_blocks_listed_rows_and_leaves_others_unlisted() -> None:
         "published": True,
         "net_buy": Decimal("5000000.00"),
         "accum_amount": Decimal("100000000.00"),
+        "reason": "日涨幅偏离值达到7%的前5只证券",
     }
 
 
@@ -254,6 +263,7 @@ async def test_stat_only_row_is_listed_with_missing_amounts() -> None:
     other = SimpleNamespace(
         trade_date=DAY, trade_id="100", code="600002",
         net_buy=Decimal("1.00"), accum_amount=Decimal("100.00"),
+        reason="日涨幅偏离值达到7%的前5只证券",
     )
     stat = SimpleNamespace(trade_date=DAY, code="600001")
     session = _FakeSession(lhb_records=[other], lhb_stats=[stat])
@@ -262,7 +272,7 @@ async def test_stat_only_row_is_listed_with_missing_amounts() -> None:
     assert source is not None
     assert source.lhb_published is True
     block = source.rows[0]["lhb"]
-    assert block == {"published": True, "net_buy": None, "accum_amount": None}
+    assert block == {"published": True, "net_buy": None, "accum_amount": None, "reason": None}
 
 
 async def test_stat_on_other_day_is_treated_as_unlisted() -> None:
@@ -270,6 +280,7 @@ async def test_stat_on_other_day_is_treated_as_unlisted() -> None:
     other = SimpleNamespace(
         trade_date=DAY, trade_id="100", code="600002",
         net_buy=Decimal("1.00"), accum_amount=Decimal("100.00"),
+        reason="日涨幅偏离值达到7%的前5只证券",
     )
     stat = SimpleNamespace(trade_date=OTHER_DAY, code="600001")
     session = _FakeSession(lhb_records=[other], lhb_stats=[stat])

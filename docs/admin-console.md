@@ -2,7 +2,7 @@
 title: 管理后台
 aliases: [Admin Console, 后台管理]
 status: stable
-updated: 2026-12-07
+updated: 2026-12-09
 tags: [doc/spec, domain/system, domain/frontend]
 code_anchor: []
 ---
@@ -337,6 +337,16 @@ POST /api/v1/admin/auth/login  {username, password}
 - 只有声明了 `TableSpec.publish_after` 的表走这层判断，当前就是 `lhb_record` / `lhb_stock_stat`（`LHB_TABLES` + `LHB_PUBLISH_AFTER = time(18, 0)`，见 `backend/app/system/domain/data_health.py`）。判定函数 `waits_for_publish()` 只在「期望交易日 == 今天」时生效。
 - `lag_days` 照实显示，不因为「还在等发布」改成 0；`allowed_lag_days` 的既有语义（如 `margin_trade_daily = 1`）一个没动。
 - **以后哪张表要加时点**：把表名加进 `LHB_TABLES` 那组集合、在 `_trade_date_spec()` 里按时点返回即可；页面与 SQL 都不按表名特判。
+
+**LHB 投资者分类行 code 巡检（2026-12-09，item 60）**：严重异常波动榜的席位不是营业部，而是五类投资者分类行（类别相互重叠，派生净额与展示必须整行剔除），剔除判据硬编码了上游 `seat_code`（`backend/app/shared/kernel/lhb.py` 的 `INVESTOR_CATEGORY_SEAT_CODES`，当前 `10000128629`）。上游若换码（名称不变也会漏：有 code 时只认 code），剔除会**静默失效**，看板因此回看最近 20 个 LHB 交易日（窗口上界为最近交易日——未来日期的脏行不会把窗口锚到未来、挤掉真实记录）、逐条核对「严重异常」榜记录的席位行：
+
+- 任一席位行命中已知分类 code → 判据生效，不报；
+- 没有 code 命中、但名称命中分类名 → `warn`「code 判据已失效，名称兜底仍可剔除」；
+- code 与名称都不命中 → `warn`「剔除判据可能已完全失效，需人工核对席位明细」；
+- 窗口内没有严重异常榜（稀疏事件：真库 2026-11-30~12-08 的 7 个 LHB 日里只有 2 天有）→ **安静不报**——「最近没发生」不是「判据失效」，不学「N 天内必须出现该 code」那种天天狼来了的判法；
+- 记录一条席位行都没有 → 属采集完整性，交给 LHB 表新鲜度，不在这里重复报。
+
+修复方式 `manual`：确认是分类行后把新 code 补进常量，并用 `scripts/backfill_lhb_derived.py` 重算受影响交易日的派生表。
 
 **异常分三类（同一条 anomalies，给人不同的下一步）**：
 

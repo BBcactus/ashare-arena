@@ -1013,27 +1013,23 @@ class LhbStockStatRow:
     code: str
     primary_trade_id: str | None = None
     inst_net_amt: AMOUNT | None = None
-    inst_gap: AMOUNT | None = None
     seat_inst_net_amt: AMOUNT | None = None
     north_net_amt: AMOUNT | None = None
     active_net_amt: AMOUNT | None = None
     normal_net_amt: AMOUNT | None = None
     top_buy_seat: str | None = None
     concentration: RATIO | None = None
-    seat_check: str | None = None
 
     def to_payload(self) -> dict:
         return {
             "code": self.code,
             "primary_trade_id": self.primary_trade_id,
             "inst_net_amt": None if self.inst_net_amt is None else str(self.inst_net_amt),
-            "inst_gap": None if self.inst_gap is None else str(self.inst_gap),
             "north_net_amt": None if self.north_net_amt is None else str(self.north_net_amt),
             "active_net_amt": None if self.active_net_amt is None else str(self.active_net_amt),
             "normal_net_amt": None if self.normal_net_amt is None else str(self.normal_net_amt),
             "top_buy_seat": self.top_buy_seat,
             "concentration": None if self.concentration is None else str(self.concentration),
-            "seat_check": self.seat_check,
         }
 
 

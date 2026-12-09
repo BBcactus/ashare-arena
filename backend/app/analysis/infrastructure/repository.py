@@ -71,7 +71,8 @@ _LHB_STOCK_STAT = table(
 # 「连续三日」等多条记录，金额**不可跨 trade_id 相加**（见 marketdata 的 LhbRecord 注释），
 # primary 保证每票每日一条；`trade_id` 只用于 ORDER BY（primary 异常日 ≥2 条时取最后一条，
 # 即最大 trade_id，顺序确定、可复现——异常由派生层 warning 点名，见 roadmap）。多日榜的 net_buy / accum_amount
-# 是同一条记录的区间累计（区间天数 1/2/3 不等），比值同窗可比。
+# 是同一条记录的区间累计（区间天数 1/2/3 不等），比值同窗可比。`reason` 只用于给评分
+# 理由标注窗口（连续榜累计 / 单日榜，判据见 analysis 域 `lhb_window_text`），不参与计分。
 _LHB_RECORD = table(
     "lhb_record",
     column("trade_date", Date),
@@ -79,6 +80,7 @@ _LHB_RECORD = table(
     column("code", TEXT),
     column("net_buy", AMOUNT),
     column("accum_amount", AMOUNT),
+    column("reason", TEXT),
     column("is_primary", Boolean),
 )
 _SECTOR_MEMBER = table(
@@ -105,7 +107,8 @@ def _lhb_block(record: Any, stat: Any, *, published: bool) -> dict[str, Any] | N
     - 榜单未发布：``{"published": False}``——全池一致，评分侧据此写 gap 理由；
     - 已发布、该票未上榜：``None``——真 0；
     - 已上榜（primary 记录或派生统计任一存在）：只带计分字段 ``net_buy`` / ``accum_amount``
-      （取 primary 记录；派生行只在记录缺失时作存在性判据，此时两量为 None → gap 理由）。
+      与窗口判据 ``reason``（取 primary 记录；派生行只在记录缺失时作存在性判据，此时
+      三者均为 None → gap 理由 / 按单日处理并注明）。
       四净额不装配（无消费方，见投影处注释）。
     """
     if not published:
@@ -116,6 +119,7 @@ def _lhb_block(record: Any, stat: Any, *, published: bool) -> dict[str, Any] | N
         "published": True,
         "net_buy": record.net_buy if record is not None else None,
         "accum_amount": record.accum_amount if record is not None else None,
+        "reason": record.reason if record is not None else None,
     }
 
 
@@ -172,6 +176,7 @@ class SqlCandidateSource:
                         _LHB_RECORD.c.code,
                         _LHB_RECORD.c.net_buy,
                         _LHB_RECORD.c.accum_amount,
+                        _LHB_RECORD.c.reason,
                     )
                     .where(
                         _LHB_RECORD.c.trade_date == trade_date,

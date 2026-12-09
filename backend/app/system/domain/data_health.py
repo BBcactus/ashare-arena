@@ -22,6 +22,7 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID
 
+from app.shared.kernel.lhb import INVESTOR_CATEGORY_SEAT_CODES
 from app.shared.kernel.task_run import RUN_OK, RUN_RUNNING
 from app.shared.kernel.time import CN_TZ, to_beijing_iso
 
@@ -857,6 +858,85 @@ def source_gap_anomalies(gaps: Sequence[SourceGap]) -> tuple[Anomaly, ...]:
     return tuple(anomalies)
 
 
+# ---------------------------------------------------------------- LHB 投资者分类行 code 巡检
+# 为什么要单独一条：「严重异常波动」榜的席位是投资者分类行（五类、类别相互重叠），
+# 派生净额与展示必须整行剔除，判据硬编码了上游的 `seat_code`
+# （`shared/kernel/lhb.py`）。东财若给分类行换了新 code（名称不变也会漏：有 code
+# 时只认 code），剔除会**静默失效**——派生净额和页面席位数组重新变脏，没有任何
+# 现成信号。这里在数据健康看板里核对：窗口内每条「严重异常」榜记录的席位行里
+# 是否仍能看到已知分类 code。
+#
+# 为什么不是「最近 N 个 LHB 交易日里出现过该 code」：分类行只在严重异常榜出现，
+# 这类榜是稀疏事件（真库 2026-11-30~12-08 的 7 个 LHB 日里只有 2 天有）。按「N 天
+# 内必须出现」判会把「最近没有严重异常榜」误报成「上游换码」，天天狼来了。按
+# **记录**核对则只在真有分类行可查时下结论；窗口内没有这类榜就安静不报。
+
+#: 回看的 LHB 交易日数（按 `lhb_record` 里出现过的交易日倒序，不是自然日）。
+INVESTOR_CATEGORY_LOOKBACK_LHB_DAYS = 20
+
+#: 分类行判据失效的修复建议：换码只能人工确认后改常量 + 重算派生。
+INVESTOR_CATEGORY_REPAIR = RepairAdvice(
+    mode="manual",
+    action=(
+        "核对 lhb_seat 里该记录的席位名与 code；确认是投资者分类行后，把新 code "
+        "补进 app/shared/kernel/lhb.py 的 INVESTOR_CATEGORY_SEAT_CODES，并用 "
+        "scripts/backfill_lhb_derived.py 重算受影响交易日的派生表"
+    ),
+    reason="分类行判据依赖上游硬编码取值，换码/换名要人工确认后更新，不能自动改",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class InvestorCategorySeatRecord:
+    """一条「严重异常波动」榜记录的席位分类行核对事实（只读聚合，storage 在 marketdata 域）。"""
+
+    trade_date: date
+    trade_id: str
+    code: str
+    seat_rows: int
+    #: `seat_code` 命中已知投资者分类 code 的席位行数（判据仍生效的信号）。
+    category_code_rows: int
+    #: `seat_name` 命中分类行名称的行数（code 缺失时的兜底判据）。
+    category_name_rows: int
+
+
+def investor_category_seat_anomalies(
+    records: Sequence[InvestorCategorySeatRecord],
+) -> tuple[Anomaly, ...]:
+    """把「严重异常榜记录的席位行核对事实」翻成异常条目（warn）。
+
+    判定（逐条记录）：
+    - 席位行 0 条：明细缺席位是采集完整性问题，由 LHB 表新鲜度/席位为 0 的 warning
+      负责，这里不重复报；
+    - 有任一席位行命中已知分类 code：判据仍生效，不报；
+    - 无 code 命中但名称命中：名称兜底还能剔除，但 code 判据已失效 → warn；
+    - code 与名称都不命中：若上游仍按分类行发布，剔除完全失效 → warn。
+    窗口内没有严重异常榜记录时拿到空序列、安静返回——「最近没发生」不构成异常。
+    """
+    known_codes = "/".join(sorted(INVESTOR_CATEGORY_SEAT_CODES))
+    anomalies: list[Anomaly] = []
+    for record in records:
+        if record.seat_rows <= 0 or record.category_code_rows > 0:
+            continue
+        where = f"LHB 严重异常榜 {record.trade_date} {record.code}（trade_id {record.trade_id}）"
+        if record.category_name_rows > 0:
+            message = (
+                f"{where} 的 {record.seat_rows} 条席位行没有已知分类行 seat_code"
+                f"（{known_codes}），只有名称命中分类行——上游可能已更换分类行 code，"
+                "名称兜底尚可剔除，但 code 判据已失效，请更新判据并重算派生"
+            )
+        else:
+            message = (
+                f"{where} 的 {record.seat_rows} 条席位行既无已知分类行 seat_code"
+                f"（{known_codes}）、也无分类行名称——投资者分类行剔除判据可能已完全失效"
+                "（上游换码/换名），请人工核对席位明细后更新判据"
+            )
+        anomalies.append(
+            Anomaly(severity="warn", message=message, repair=INVESTOR_CATEGORY_REPAIR)
+        )
+    return tuple(anomalies)
+
+
 @dataclass(frozen=True, slots=True)
 class DayDropGap:
     """当日入库条数不足前一交易日阈值（`kline_daily` 整天缺行的事故口径）。"""
@@ -1265,6 +1345,8 @@ __all__ = [
     "DAY_DROP_RATIO",
     "INCOMPLETE_THRESHOLD",
     "INGESTED_AT_TABLES",
+    "INVESTOR_CATEGORY_LOOKBACK_LHB_DAYS",
+    "INVESTOR_CATEGORY_REPAIR",
     "LHB_PUBLISH_AFTER",
     "LHB_TABLES",
     "MAX_REPAIR_DAYS",
@@ -1291,6 +1373,7 @@ __all__ = [
     "DataHealthStatus",
     "DayDropGap",
     "HealthSeverity",
+    "InvestorCategorySeatRecord",
     "OrphanAccountRef",
     "RepairAdvice",
     "RepairKind",
@@ -1310,6 +1393,7 @@ __all__ = [
     "evaluate_day_drop",
     "evaluate_schedule",
     "freshness_message",
+    "investor_category_seat_anomalies",
     "median_baseline",
     "plan_orphan_archive",
     "recent_trading_days",

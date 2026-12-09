@@ -15,6 +15,7 @@ from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.time import now_cn
 from app.system.domain.data_health import (
     DAY_DROP_RATIO,
+    INVESTOR_CATEGORY_LOOKBACK_LHB_DAYS,
     MEDIAN_BASELINE_TABLES,
     ORPHAN_CHECKS,
     ORPHAN_DETAIL_LIMIT,
@@ -23,6 +24,7 @@ from app.system.domain.data_health import (
     TABLE_SPECS,
     DataHealthReport,
     DayDropGap,
+    InvestorCategorySeatRecord,
     OrphanAccountRef,
     ScheduleCheck,
     SectorFlowReconSnapshot,
@@ -36,6 +38,7 @@ from app.system.domain.data_health import (
     day_drop_anomalies,
     evaluate_day_drop,
     evaluate_schedule,
+    investor_category_seat_anomalies,
     median_baseline,
     recent_trading_days,
     schedule_anomalies,
@@ -75,6 +78,10 @@ class DataHealthStorePort(Protocol):
     async def open_source_gaps(
         self, *, since: date, until: date
     ) -> Sequence[SourceGap]: ...
+
+    async def investor_category_seat_records(
+        self, lookback: int, *, until: date
+    ) -> Sequence[InvestorCategorySeatRecord]: ...
 
 
 class CalendarPort(Protocol):
@@ -226,6 +233,12 @@ class GetDataHealth:
         # 当日日线入库条数 vs 前一交易日：整天缺行（12-03 事故）在表上只是 stale(warn)，
         # 这里单独判 fail 才能进 16:30 的通知。
         day_drops = await self._day_drop_gaps(expected, trading_calendar, as_of)
+        # LHB 投资者分类行 code 巡检：窗口内每条「严重异常」榜记录的席位里必须仍能看到
+        # 已知分类 code；上游换码时剔除判据会静默失效，这里显式可见（空窗口安静不报）。
+        # `until=expected` 是窗口上界：未来日期的脏行不得把窗口锚走（评审 P2）。
+        category_seats = await self._store.investor_category_seat_records(
+            INVESTOR_CATEGORY_LOOKBACK_LHB_DAYS, until=expected
+        )
         # 时点任务的问题也进同一条 anomalies 流（看板/告警只认这一处），fail 排前面。
         anomalies = tuple(
             sorted(
@@ -235,6 +248,7 @@ class GetDataHealth:
                     *sector_flow_recon_anomalies(recon),
                     *source_gap_anomalies(gaps),
                     *day_drop_anomalies(day_drops),
+                    *investor_category_seat_anomalies(category_seats),
                 ),
                 key=lambda item: 0 if item.severity == "fail" else 1,
             )

@@ -26,6 +26,10 @@ from app.marketdata.domain.models import (
     LhbSeatStatsRow,
     LhbStockStatRow,
 )
+from app.shared.kernel.lhb import (
+    INVESTOR_CATEGORY_SEAT_CODES,
+    INVESTOR_CATEGORY_SEAT_NAMES,
+)
 from app.shared.kernel.trading_rules import normalize_code
 
 _RATIO = Decimal("0.0001")
@@ -97,25 +101,19 @@ def _sum(values) -> Decimal | None:
 #: 自然人 = 中小投资者 + 其他自然人（net −5,042,929.00 = 150,575,405.06 +
 #: (−155,618,334.06)）——逐行求和会把同一笔钱计两次。这些行不是席位，净额与
 #: 席位统计整行跳过。
-#: 判据以**稳定标识 seat_code** 为准：该记录 10 行的 `OPERATEDEPT_CODE` 全部是
-#: `10000128629`（全库唯一一例；真实营业部 code 在同一记录里从不多名共用，跨
-#: 记录最多两个改名变体）。普通榜的真实席位即使名字恰好叫「自然人」，只要
-#: code 是正常营业部代码就不会被剔。名称枚举只做**无 code 时的兜底**（上游若
-#: 丢 `OPERATEDEPT_CODE`）：仅当 seat_code 缺失且名字精确命中分类名才跳过，不
-#: 单独决定剔除。剩余风险：判据依赖 `seat_code=10000128629` 这个上游取值——东财
-#: 若给分类行换了新 code（名称不变也会漏：有 code 时只认 code），剔除即失效；
-#: 名称兜底只在 code 缺失时生效，救不了有新 code 的行。见 docs/roadmap.md 三·六。
-_INVESTOR_CATEGORY_SEAT_CODES = frozenset({"10000128629"})
-_INVESTOR_CATEGORY_SEAT_NAMES = frozenset(
-    {"自然人", "中小投资者", "其他自然人", "机构投资者", "沪股通投资者", "深股通投资者"}
-)
+#: 判据以**稳定标识 seat_code** 为准（常量在 `shared/kernel/lhb.py`，数据健康
+#: 巡检用同一份判据发现上游换码——见 `system/domain/data_health.py`）：真实营业部
+#: code 在同一记录里从不多名共用，跨记录最多两个改名变体；普通榜的真实席位即使
+#: 名字恰好叫「自然人」，只要 code 是正常营业部代码就不会被剔。名称枚举只做
+#: **无 code 时的兜底**（上游若丢 `OPERATEDEPT_CODE`）：仅当 seat_code 缺失且名字
+#: 精确命中分类名才跳过，不单独决定剔除。见 docs/roadmap.md 三·六。
 
 
 def is_investor_category_seat(seat_code: str | None, seat_name: str | None) -> bool:
     """是不是「严重异常波动」榜的投资者分类伪席位（判据以 `seat_code` 为准，名称仅兜底）。"""
     if seat_code:
-        return seat_code in _INVESTOR_CATEGORY_SEAT_CODES
-    return (seat_name or "") in _INVESTOR_CATEGORY_SEAT_NAMES
+        return seat_code in INVESTOR_CATEGORY_SEAT_CODES
+    return (seat_name or "") in INVESTOR_CATEGORY_SEAT_NAMES
 
 
 def seat_type_net(
@@ -212,12 +210,7 @@ def stock_stats(details: list[LhbDetail]) -> list[LhbStockStatRow]:
     分桶净额口径（P12）：`inst/north/normal` 各自 = 该类型席位跨买、卖两榜按
     「完全相同行」去重后的 `net` 之和（`seat_type_net`）。同一席位两榜同现时
     只计一次；互补行（买榜 sell=0、卖榜 buy=0）相加恰为 买 − 卖；同名同代码但
-    金额不同是不同席位、都计。`inst_gap` / `seat_check` 是**自证**：`buy_inst`
-    在采集侧就是买榜 inst 席位的 `seat.buy` 之和，与 `seat_inst` 是同一个和的
-    两侧，不构成独立校验；没有买榜 inst 席位时 gap 留 NULL（真库 169 行 0.00 /
-    224 行 NULL / 0 行非零），`seat_check` 对 NULL 与 0 都记 ok（见 docs/data-model.md）。
-    自证按**原始席位行**算（不剔投资者分类行）——它校验的是「落库的席位行没被
-    单独改动」，不是净额口径。
+    金额不同是不同席位、都计。
 
     `top_buy_seat` / `concentration`（P13 复审）：只统计真实席位，投资者分类行
     （`is_investor_category_seat`）与净额用同一判据跳过——严重异常波动榜的
@@ -241,23 +234,17 @@ def stock_stats(details: list[LhbDetail]) -> list[LhbStockStatRow]:
         )
         total_buy = _sum(seat.buy for seat in buy_seats)
         top5_buy = _sum(seat.buy for seat in buys[:5])
-        seat_inst = _sum(seat.buy for seat in detail.seats_buy if seat.seat_type == "inst")
-        gap = None
-        if detail.buy_inst is not None and seat_inst is not None:
-            gap = (detail.buy_inst - seat_inst).copy_abs()
         rows.append(
             LhbStockStatRow(
                 code=normalize_code(detail.code),
                 primary_trade_id=detail.trade_id,
                 inst_net_amt=inst_net,
-                inst_gap=gap,
                 seat_inst_net_amt=inst_net,
                 north_net_amt=north_net,
                 active_net_amt=None,
                 normal_net_amt=normal_net,
                 top_buy_seat=buys[0].name if buys else None,
                 concentration=_ratio(top5_buy, total_buy),
-                seat_check="ok" if gap in (None, Decimal(0)) else "mismatch",
             )
         )
     return rows
