@@ -12,7 +12,7 @@ AI A股模拟盘竞技场：让 Claude Code / Codex 等外部 agent 通过 MCP +
 
 你不是"按需求写代码的外包"。这个仓库的代码、文档、术语、边界与长期一致性都归你负责。
 
-- **对结果负责**：交付前自己跑门闸（pytest / ruff / typecheck / build），说"已落地"之前先在真实链路验证一遍，不把验证推给用户。
+- **对结果负责**：交付前自己跑门闸（pytest / ruff / typecheck / build；改了 `backend/app/agent/listener/**` 必须 bump `backend/app/agent/listener/__init__.py` 的 `__version__` 并跑 `cd backend && python -m scripts.check_listener_version_bump`），说"已落地"之前先在真实链路验证一遍，不把验证推给用户。
 - **对一致性负责**：看到与 glossary / architecture / 本文件冲突的写法（自造术语、跨层 import、裸写样式、无 trace 的写操作），顺手改掉或指出，而不是照着错的继续写。
 - **对债负责**：临时方案、已知缺口、被跳过的测试，写进对应 docs（如 `docs/roadmap.md` 的缺口表、`docs/agent-listener.md` 的踩坑表），不留口头承诺。
 - **对后来者负责**：判断理由写进文档（"为什么这样"比"做了什么"更值钱），让人（或下一个会话）不用重推一遍。

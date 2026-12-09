@@ -11,6 +11,13 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：listener 补版本 bump 1.2.10→1.2.11 + 门禁执行入口写进 CLAUDE.md（2026-12-09）
+
+- **问题**：`backend/app/agent/listener/` 是下发到用户机器的运行包，改包内代码必须 bump `__version__`（否则已装 agent 永远跑旧包、自动更新不触发）。门禁脚本 `backend/scripts/check_listener_version_bump.py` 已存在并接到 `.github/workflows/ci.yml` / `.claude/skills/arena-verify/scripts/verify.sh:105` / `.claude/skills/arena-git/scripts/pre-commit.sh:114-115`，但 GitHub Actions 自 2026-11-27 欠费禁用，本地两个入口又没被执行；2026-12-05~07 的 `22a6db45`…`ff9d1157` 里多个提交改了 `prompt.py` / `acp/transport.py` / `runner.py` / `bundle.py` / `outbox.py` 却没有 bump，最后一次 bump 提交 `7bf3084f` 之后 `prompt.py` 仍有改动而版本停在 1.2.10。
+- **修法**：`__version__` 1.2.10 → 1.2.11（一次覆盖窗口内所有漏 bump 的包改动）；顶层 `CLAUDE.md` §0.1「对结果负责」的门闸补一条——改 `backend/app/agent/listener/**` 必须 bump `backend/app/agent/listener/__init__.py` 的 `__version__` 并跑 `cd backend && python -m scripts.check_listener_version_bump`，把门禁的执行入口从「CI 里有但没人跑」变成「交付前必跑」。
+- **门禁自证**（补 bump 前）：`--base 7bf3084f`（最后一次 bump 提交）→ `__version__：1.2.10 → 1.2.10`、`[FAIL] ... 没有提升`、EXIT=1；补 bump 后同一命令 → `1.2.10 → 1.2.11`、`[OK]`、EXIT=0；默认 `origin/develop` 基线 → `[OK] ... 已同步提升`、EXIT=0。**注意**：任务原定的 `--base ff9d1157~1` 期望红，实际为绿——因为 `ff9d1157` 之后 `c229756f`（→1.2.9）与 `7bf3084f`（→1.2.10）各有一次 bump，端点版本 1.2.8→1.2.10 仍算提升；门禁只比较基线/端点版本，**中间提交的漏 bump 抓不到**，只能靠每次提交前跑把漏的窗口压到一次提交。
+- **验证**：`python -m scripts.check_listener_version_bump` 绿；`pytest tests -q` **6027 passed / 9 skipped**（144s，EXIT 0）；`check_changelog_monotonic` 绿；`python scripts/check_docs.py` 0 error 0 warning；`ruff check app/agent/listener/__init__.py` All checks passed（`ruff check app/agent/listener scripts` 另剩 `scripts/probe_auction_process.py` 的 3 条存量，`8227a3dd` 引入，与本次无关）。
+
 ### ✅ 已落地：选股 S4 链路 A——一句话请求状态机 + 两事件 + 用户/agent REST + `screen_result_submit`（2026-12-09）
 
 - **状态机**：`agent/application/screen_requests.py` 实现 `pending → parsed / rejected / expired / failed`。
