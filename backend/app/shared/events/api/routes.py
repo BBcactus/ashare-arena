@@ -27,6 +27,8 @@ from app.identity.application.presence import (
 from app.identity.domain.models import AgentStatus
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import record as audit_record
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.application.quiet_news_digest import ClaimQuietNewsDigest
 from app.shared.events.application.wake import (
@@ -196,7 +198,26 @@ async def publish_event(body: PublishEventBody, publisher: EventPublisherDep):
                 severity=body.severity,
                 trace_id=body.trace_id,
                 as_of=body.as_of,
-            )
+            ),
+            # 事件与审计同一事务：审计写失败时事件不能单独提交（写操作必须可审计）
+            commit=False,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type=publisher.kind,
+                actor_id=publisher.actor_id,
+                action="event.publish",
+                subject_type=body.subject_type,
+                subject_id=body.subject_id,
+                trace_id=body.trace_id,
+                result="success",
+                detail={
+                    "event_id": receipt.event.id,
+                    "type": body.type,
+                    "origin": publisher.origin,
+                },
+            ),
         )
     return api_ok(
         {

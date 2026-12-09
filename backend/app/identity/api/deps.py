@@ -131,6 +131,11 @@ class EventPublisher:
     origin: str
     agent_id: UUID | None = None
 
+    @property
+    def actor_id(self) -> str:
+        """审计操作者 id：agent 用自身 UUID，owner 用 `require_owner` 的 actor 口径。"""
+        return str(self.agent_id) if self.agent_id is not None else _OWNER_ACTOR
+
 
 async def require_event_publisher(request: Request) -> EventPublisher:
     """写事件通道的严格凭证：agent apikey 或 owner key，匿名一律 401。
