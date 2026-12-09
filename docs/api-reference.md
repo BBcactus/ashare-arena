@@ -492,8 +492,8 @@ agent 的回复由本地 listener 映射成 turn 事件写库，服务端在 `do
 | GET | `/chat/attachments/{attachment_id}` | **单聊附件下载**（需本 agent 凭证）：`FileResponse`；非本人消息的附件 → 404 `attachment.not_found` |
 | POST | `/chat/messages` | 同上（旧路径，保留兼容；不支持 client_message_id）。同样**只认人的凭证**：agent apikey → 403 `auth.forbidden`（item 91） |
 | POST | `/chat/messages/agent` | agent 回灌 `{content, role?, meta?, trace_id?}`（旧链路；新链路走 turn 事件） |
-| POST | `/chat/messages/{message_id}/chunk` | 流式增量 `{delta(≤4000)}`（旧链路，listener 现在走 turn 事件）：只能追加到**本 agent 自己**的、`role=agent` 且 `meta.streaming=true` 的消息；跨 agent / 非 streaming / user·system 消息一律 404 `chat.message_not_found` 且正文不变（item 93，消息 id 是自增的，不校验归属可改写别人的消息或 owner 指令）；成功落审计 `chat.chunk` |
-| POST | `/chat/messages/{message_id}/finish` | 流式收尾：清 `meta.streaming` 并去掉 `…` 占位；归属与状态边界同 `chunk`（item 93）；成功落审计 `chat.finish` |
+| POST | `/chat/messages/{message_id}/chunk` | 流式增量 `{delta(≤4000)}`（旧链路：对话轮/带 batch_id 的唤醒走 turn 事件，无 batch_id 的旧唤醒仍走这里）：只能追加到**本 agent 自己**的、`role=agent`、`meta.streaming` 严格为 `true`、未撤回的消息；跨 agent / 非 streaming / user·system / 已撤回一律 404 `chat.message_not_found` 且正文不变（item 93，消息 id 是自增的，不校验归属可改写别人的消息或 owner 指令）；成功落审计 `chat.chunk`（带 trace_id） |
+| POST | `/chat/messages/{message_id}/finish` | 流式收尾：清 `meta.streaming` 并去掉 `…` 占位；归属与状态边界同 `chunk`（item 93）；已收尾（`streaming=false`）**再次 finish → 404，不再幂等 200**；成功落审计 `chat.finish`（带 trace_id） |
 | POST | `/chat/messages/{message_id}/recall` | **单聊撤回**（2 分钟）：JWT 走「自己发的 / 自己名下 agent 发的」，agent 凭证只能撤自己发的 → `{message_id, recalled_at}`；别人的 / 别人名下 agent 的 / 系统的 404 `chat.message_not_found`，超时 400 `chat.recall_expired`，已撤回幂等成功。正文保留，读侧渲染「已撤回」 |
 | POST | `/turns/{batch_id}/events` | listener 写事件 `{events:[{kind, payload, source_event_id}]}`，`source_event_id` 幂等；`done` 触发物化 |
 | GET | `/turns/{batch_id}/events` | SSE：先按 `after_sequence` / `Last-Event-ID` 回放，再 live tail；`done\|error` 后发 `event: end` 关流 |

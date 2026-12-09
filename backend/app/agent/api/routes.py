@@ -973,6 +973,7 @@ async def append_chat_chunk(message_id: int, body: ChatChunkBody, identity: Agen
                 subject_type="chat_message",
                 subject_id=str(message_id),
                 result="success",
+                trace_id=get_trace_id(),
                 detail={"delta_chars": len(body.delta)},
             ),
         )
@@ -998,6 +999,7 @@ async def finish_chat_stream(message_id: int, identity: AgentIdentityDep):
                 subject_type="chat_message",
                 subject_id=str(message_id),
                 result="success",
+                trace_id=get_trace_id(),
             ),
         )
         await session.commit()

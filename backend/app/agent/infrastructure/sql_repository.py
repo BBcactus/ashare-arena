@@ -232,8 +232,16 @@ def _chat(row: ChatRow) -> ChatMessage:
 
 
 def _streamable(row: ChatRow) -> bool:
-    """流式写（chunk/finish）的准入：agent 自己开的、还没收尾的 agent 气泡。"""
-    return row.role == ChatRole.AGENT.value and bool((row.meta or {}).get("streaming"))
+    """流式写（chunk/finish）的准入：agent 自己开的、未撤回、还没收尾的 agent 气泡。
+
+    `streaming` 用严格布尔：`POST /chat/messages/agent` 的 `meta` 由调用方自带，
+    真值判断会把字符串 `"false"` 当成仍在流式。
+    """
+    return (
+        row.role == ChatRole.AGENT.value
+        and row.recalled_at is None
+        and (row.meta or {}).get("streaming") is True
+    )
 
 
 def _dm_attachment(row: DmAttachmentRow) -> ChatAttachment:

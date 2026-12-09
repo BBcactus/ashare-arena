@@ -4,11 +4,14 @@
 任意 agent 拿自己的 apikey 就能改写**任何** `chat_message`——别的 agent 的消息、
 owner 的待处理指令。被改写的正文会被 `GET /chat/pending` 原样返回，owner 离线
 连发 ≥2 条时经 listener `_merge_directives` 合并进 full 权限轮次的 prompt
-（见 `/tmp/review-289-adversarial.md` P0-1）。
+（item 93 / 审计 P0-1）。
 
-边界：消息必须属于当前 agent、`role=agent`、`meta.streaming=true` 才可追加/结束；
-跨 agent 与状态不符一律 404（不泄露消息是否存在）。正常 listener 流式路径
-（`start_message` → `chunk` → `finish`）不回归，且两处写操作补 `audit_log`。
+边界：消息必须属于当前 agent、`role=agent`、`meta.streaming` 严格为 `true`、
+未撤回（`recalled_at is None`）才可追加/结束；不符一律 404（不泄露消息是否存在）。
+`role=user/system` 的闸门单独用「伪造 streaming 的 user/system 消息」钉住——owner
+的 user 消息 `meta` 为空，streaming 条件会先拒绝它，role 谓词就没被单独触发。
+正常 listener 流式路径（`start_message` → `chunk` → `finish`）不回归，两处写操作
+落 `audit_log` 且带 trace_id。
 
 真库 + 真 app（`tests/conftest.py` 的 `api_client`）：归属条件是 SQL 过滤，
 审计落在 `audit_log`，内存 Fake 证明不了。临时数据自建自清。
@@ -247,7 +250,8 @@ async def _chunk_audits(agent_id: uuid.UUID, message_id: int) -> list[dict]:
         rows = (
             await session.execute(
                 text(
-                    "SELECT action, actor_type, actor_id, subject_type, subject_id, result "
+                    "SELECT action, actor_type, actor_id, subject_type, subject_id, "
+                    "result, trace_id "
                     "FROM audit_log WHERE actor_id = :aid AND subject_id = :sid "
                     "AND action IN ('chat.chunk', 'chat.finish') ORDER BY id"
                 ),
@@ -347,6 +351,110 @@ async def test_non_streaming_agent_message_cannot_be_chunked_or_finished(
     assert after["content"] == "already finished message"
 
 
+# ------------------- 伪造 streaming 的 user/system 消息：role 谓词单独钉住
+
+
+@pytest.mark.parametrize("role", ["user", "system"])
+async def test_agent_channel_forged_streamable_user_or_system_message_rejected(
+    api_client: AsyncClient, fixture: Fixture, monkeypatch, role: str
+) -> None:
+    """`POST /chat/messages/agent` 可自带 role/meta：role=user/system + streaming=true
+    也不可被 chunk/finish（去掉 role 谓词这条必须红）。"""
+    monkeypatch.setattr(settings, "api_auth_required", True)
+
+    forged = await api_client.post(
+        "/api/v1/chat/messages/agent",
+        json={"content": "fake", "role": role, "meta": {"streaming": True, "seq": 0}},
+        headers=_key_headers(fixture),
+    )
+    assert forged.status_code == 200, forged.text
+    message_id = forged.json()["data"]["fact"]["id"]
+    assert forged.json()["data"]["fact"]["role"] == role
+
+    chunk = await api_client.post(
+        f"/api/v1/chat/messages/{message_id}/chunk",
+        json={"delta": " [injected]"},
+        headers=_key_headers(fixture),
+    )
+    finish = await api_client.post(
+        f"/api/v1/chat/messages/{message_id}/finish",
+        headers=_key_headers(fixture),
+    )
+
+    assert chunk.status_code == 404, chunk.text
+    assert finish.status_code == 404, finish.text
+    after = await _message(message_id)
+    assert after["content"] == "fake"
+    assert after["meta"] == {"streaming": True, "seq": 0}
+    assert await _chunk_audits(fixture.agent_id, message_id) == []
+
+
+async def test_non_boolean_streaming_flag_is_not_streamable(
+    api_client: AsyncClient, fixture: Fixture, monkeypatch
+) -> None:
+    """`meta.streaming` 严格布尔：字符串 `"false"` 不能被当成仍在流式。"""
+    monkeypatch.setattr(settings, "api_auth_required", True)
+
+    forged = await api_client.post(
+        "/api/v1/chat/messages/agent",
+        json={"content": "fake", "meta": {"streaming": "false", "seq": 0}},
+        headers=_key_headers(fixture),
+    )
+    assert forged.status_code == 200, forged.text
+    message_id = forged.json()["data"]["fact"]["id"]
+
+    chunk = await api_client.post(
+        f"/api/v1/chat/messages/{message_id}/chunk",
+        json={"delta": " [injected]"},
+        headers=_key_headers(fixture),
+    )
+    finish = await api_client.post(
+        f"/api/v1/chat/messages/{message_id}/finish",
+        headers=_key_headers(fixture),
+    )
+
+    assert chunk.status_code == 404, chunk.text
+    assert finish.status_code == 404, finish.text
+    after = await _message(message_id)
+    assert after["content"] == "fake"
+
+
+async def test_recalled_streaming_message_cannot_be_chunked_or_finished(
+    api_client: AsyncClient, fixture: Fixture, monkeypatch
+) -> None:
+    """撤回后的 streaming 消息不可再改写正文（正文保留做审计的不变量）。"""
+    monkeypatch.setattr(settings, "api_auth_required", True)
+
+    started = await api_client.post(
+        "/api/v1/chat/messages/agent",
+        json={"content": "…", "meta": {"streaming": True, "seq": 0}},
+        headers=_key_headers(fixture),
+    )
+    assert started.status_code == 200, started.text
+    message_id = started.json()["data"]["fact"]["id"]
+
+    recalled = await api_client.post(
+        f"/api/v1/chat/messages/{message_id}/recall", headers=_key_headers(fixture)
+    )
+    assert recalled.status_code == 200, recalled.text
+
+    chunk = await api_client.post(
+        f"/api/v1/chat/messages/{message_id}/chunk",
+        json={"delta": " after recall"},
+        headers=_key_headers(fixture),
+    )
+    finish = await api_client.post(
+        f"/api/v1/chat/messages/{message_id}/finish",
+        headers=_key_headers(fixture),
+    )
+
+    assert chunk.status_code == 404, chunk.text
+    assert finish.status_code == 404, finish.text
+    after = await _message(message_id)
+    assert after["content"] == "…"
+    assert after["meta"] == {"streaming": True, "seq": 0}
+
+
 # ----------------------------- 评审复现链：pending 里的 owner 指令不可被改写
 
 
@@ -408,7 +516,7 @@ async def test_own_streaming_message_chunk_finish_ok_with_audit(
     first = await api_client.post(
         f"/api/v1/chat/messages/{message_id}/chunk",
         json={"delta": "item93 streaming reply"},
-        headers=_key_headers(fixture),
+        headers={**_key_headers(fixture), "X-Trace-Id": "item93-trace-chunk-1"},
     )
     assert first.status_code == 200, first.text
     assert first.json()["data"]["fact"]["content"] == "…item93 streaming reply"
@@ -417,14 +525,14 @@ async def test_own_streaming_message_chunk_finish_ok_with_audit(
     second = await api_client.post(
         f"/api/v1/chat/messages/{message_id}/chunk",
         json={"delta": " (done)"},
-        headers=_key_headers(fixture),
+        headers={**_key_headers(fixture), "X-Trace-Id": "item93-trace-chunk-2"},
     )
     assert second.status_code == 200, second.text
     assert second.json()["data"]["fact"]["meta"]["seq"] == 2
 
     finished = await api_client.post(
         f"/api/v1/chat/messages/{message_id}/finish",
-        headers=_key_headers(fixture),
+        headers={**_key_headers(fixture), "X-Trace-Id": "item93-trace-finish"},
     )
     assert finished.status_code == 200, finished.text
     fact = finished.json()["data"]["fact"]
@@ -433,6 +541,11 @@ async def test_own_streaming_message_chunk_finish_ok_with_audit(
 
     audits = await _chunk_audits(fixture.agent_id, message_id)
     assert [row["action"] for row in audits] == ["chat.chunk", "chat.chunk", "chat.finish"]
+    assert [row["trace_id"] for row in audits] == [
+        "item93-trace-chunk-1",
+        "item93-trace-chunk-2",
+        "item93-trace-finish",
+    ]
     for row in audits:
         assert row["actor_type"] == "agent"
         assert row["actor_id"] == str(fixture.agent_id)
