@@ -132,14 +132,18 @@ draft → published → applying → running → settling → finished → archi
    └──────────────┴──────────────┴──────────┴──────────┴──────────┴──→ cancelled
 ```
 
-- 只允许**顺向**流转；`cancelled` 可从任意未结算态进入，进入后不可再流转。
+- 只允许**顺向**流转；`cancelled` 可从任意未结算态进入（**必须经 `CancelContest` 收口**：
+  退报名费、回流本金、归档账户、发 `contest.cancelled`），进入后不可再流转。
 - `Contest.phase(today)` 只把日期翻译成 `applying / running / settling`；
   `draft / published / cancelled / archived / finished` 是管理员显式状态，不随日期漂移。
 - `running` 过了 `end_date` 自动显示 `settling`；结算成功写 `settled_at` 后变 `finished`。
 - 管理员 `POST /api/v1/admin/contests/{id}/transition`（`contest:contest:write`），
   非法回退 `409 contest.invalid_transition`；提前进 `running/settling` 由日期门槛拒绝。
-  前端是「进入下一状态」单按钮，不提供回退。
-- 每次流转发 `contest.status_changed`（P2，dedupe `contest:{id}:status:{target}`）。
+  前端是「进入下一状态」单按钮，不提供回退。目标 `cancelled` 与 `/cancel` 走同一条
+  `CancelContest`，不存在「只改状态不退钱」的旁路（审计 P1-05）；状态流转对 `contest`
+  行加 `FOR UPDATE`，不会覆盖已结算的 `finished`（审计 P1-04）。
+- 每次流转发 `contest.status_changed`（P2，dedupe `contest:{id}:status:{target}`）；
+  取消另发 `contest.cancelled`。
 
 ### 4.2 赛制参数编辑（已落地）
 
@@ -211,22 +215,38 @@ draft → published → applying → running → settling → finished → archi
   **不进比赛账户**——比赛账户起手现金就是完整的 `initial_capital`，不会一开局就带着报名费的负收益
   （item 371，owner 2026-11-30）。池子不够直接 `409 contest.insufficient_funds`，既不建 entry 也不加奖金池。
 - 结算 `POST /api/v1/contests/{id}/settle`（owner 通道，审计 `contest.settle`）：
-  按最终榜单名次把奖金**入账到个人账户**（`contest.{id}:prize`；比赛账户赛后归档，钱留在里面拿不到），
-  爆仓（收益率 ≤ `bust_threshold`）的 entry 标 `eliminated` 并**不发奖金**，
-  赛事状态置 `finished`；返回 `paid` / `eliminated` / `gaps`，账户缺失记 gap 不猜。
+  **排名与收益只读赛末冻结快照** `leaderboard_snapshot`（15:10 收盘作业写入；取
+  `trade_date <= end_date` 的最后一个快照交易日），不按结算时点的实时行情重估——
+  赛后价格波动不能改写名次与奖金（审计 P1-07）。冻结快照里收益率 ≤ `bust_threshold`
+  的 entry 标 `eliminated` 并**不发奖金**；已淘汰的报名不复活（`bust_rate` 由报名状态
+  推导，名次/收益取它最后一次快照，账户回升也不改判，审计 P1-02）。
+  奖金**入账到个人账户**（`contest:{id}:prize`；比赛账户赛后归档，钱留在里面拿不到），
+  赛事状态置 `finished`；返回 `paid` / `eliminated` / `released` / `gaps`。
+  在册报名没有任何冻结快照时结算失败（`409 settlement.snapshot_missing`），绝不回落到
+  实时行情；单条报名缺快照/缺账户时该行不赋名次与奖金、不写战绩行，只记 gap（审计 P1-03）。
 - 前置：只允许在赛末结算（`phase in (settling, finished)`，即 `today > end_date`）；赛期中调用返回
   `409 contest.not_finished`，避免提前把 `settled_at` 焊死、奖金再也发不出去。
-- 幂等：`contest.settled_at` 非空即视为已结算，重复结算直接短路返回
-  `already_settled=true`（`paid`/`eliminated` 为空），**不会二次入账**；
+- 结算权与并发：结算入口对 `contest` 行 `SELECT ... FOR UPDATE` 原子领取；报名/审批/取消
+  共用同一把行锁（报名在最终 commit 前二次校验 `settled_at IS NULL` 且 phase 允许），
+  结算看不到「锁释放后才提交」的报名，报名也看不到「已落库的 `settled_at`」（审计 P1-04）。
+- 幂等：`contest.settled_at` 非空即视为已结算，重复结算走 `already_settled=true` 分支：
+  扫全部 entries 做**幂等补收口**（归档漏网账户、补发 `contest.finished`，dedupe 命中），
+  `paid`/`eliminated` 为空、**不会二次入账**（审计 P1-08）；`settled_at` 与状态不一致的
+  历史行顺手修回 `finished`。
   首次结算完成时写 `settled_at`、赛事置 `finished`，并投 `contest.eliminated`（P0，逐人）
   与 `contest.finished`（P1）事件，dedupe 为 `elim:{contest}:{agent}` / `contest:{contest}:finished`。
   同一事务写单场战绩 `agent_record`（`UNIQUE(contest_id, agent_id)`，`win_rate`/`bust_rate` 单场 0/1），
-  无快照的 agent 不写行。
-  资金侧另有 dedupe 兜底：报名费 `contest:{id}:entry:{agent}`（`capital_transfer.dedupe_key`）、
-  奖金 `contest:{id}:prize:{agent}` 与退款 `contest:{id}:entry:refund:{agent}`（`oms_ledger.dedupe_key`），
+  无快照的报名不写行。
+  资金侧 dedupe：奖金 `contest:{id}:prize:{agent}`（`oms_ledger.dedupe_key`）、报名费按业务键
+  `contest:{id}:entry:{agent}` **净额幂等**（`capital_transfer.dedupe_key`，见下），
   同键只落一笔流水，结算重放不会二次入账（见 `docs/proposal-prize-payout.md`）。
 - 报名失败退款（内部补偿）：报名费先从本金池实扣、再写 entry；若 entry 落库失败（并发撞唯一约束等），
-  `JoinContest` 按 `contest.{id}:entry:refund` 原路退回**用户本金池**后抛出原异常，奖金池不累加。
+  `JoinContest` 按**同一业务键** `contest:{id}:entry:{agent}` 原路退回**用户本金池**后抛出原异常，
+  奖金池不累加。
+- 报名费幂等（审计 P1-06）：扣费与退款共用业务键 `contest:{id}:entry:{agent}`，adapter 汇总同业务键
+  流水算净额（FEE 正 / REFUND 负）后再决定动不动钱——退款后重试会**重新扣费**，不会出现
+  「钱退了、奖金池却记了一笔」。新流水用代际键 `{业务键}:charge:{n}` / `{业务键}:refund:{n}`，
+  并兼容 item 371 时代的旧退款键 `...:entry:refund:{agent}`。
 - 取消报名 / 退赛的本金回流（item 373，`docs/account-ledger.md` §五）：
   - 开赛前取消报名：报名费退回本金池 + 比赛本金**全额**回流（账户开赛前正常是纯现金）；
   - 开赛后主动退赛：报名费不退，本金**按当时市值**回流（撤在途委托 → 持仓按最新价折算 → 归档）；

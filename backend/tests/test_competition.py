@@ -41,6 +41,7 @@ from app.competition.domain.models import (
     AgentRecord,
     Contest,
     ContestEntry,
+    ContestRankRecord,
     ContestStatus,
     Duration,
     Eligibility,
@@ -79,6 +80,7 @@ class FakeContestRepo:
         self._emitted_keys: set[str] = set()
         self.subscriptions: list[tuple[int, str]] = []
         self.records: list[AgentRecord] = []
+        self.rank_snapshots: list[ContestRankRecord] = []
 
     async def create_contest(self, contest: Contest) -> Contest:
         contest.id = self._next
@@ -88,6 +90,43 @@ class FakeContestRepo:
 
     async def get_contest(self, contest_id: int) -> Contest | None:
         return self.contests.get(contest_id)
+
+    async def get_contest_for_update(self, contest_id: int) -> Contest | None:
+        # 单进程 Fake 没有真行锁；测试串行调用，语义等价于「读当前已提交值」。
+        return self.contests.get(contest_id)
+
+    async def save_rank_snapshots(self, records: list[ContestRankRecord]) -> None:
+        existing = {(r.contest_id, r.agent_id, r.trade_date) for r in self.rank_snapshots}
+        self.rank_snapshots.extend(
+            record
+            for record in records
+            if (record.contest_id, record.agent_id, record.trade_date) not in existing
+        )
+
+    async def get_latest_rank_snapshots(
+        self, contest_id: int, agent_ids: list[int]
+    ) -> dict[int, ContestRankRecord]:
+        latest: dict[int, ContestRankRecord] = {}
+        for record in self.rank_snapshots:
+            if record.contest_id != contest_id or record.agent_id not in agent_ids:
+                continue
+            current = latest.get(record.agent_id)
+            if current is None or record.trade_date >= current.trade_date:
+                latest[record.agent_id] = record
+        return latest
+
+    async def get_settlement_snapshots(
+        self, contest_id: int, end_date: date
+    ) -> dict[int, ContestRankRecord]:
+        # 与 SQL 实现同口径：每个 agent 取 trade_date <= end_date 的最后一条。
+        latest: dict[int, ContestRankRecord] = {}
+        for record in self.rank_snapshots:
+            if record.contest_id != contest_id or record.trade_date > end_date:
+                continue
+            current = latest.get(record.agent_id)
+            if current is None or record.trade_date >= current.trade_date:
+                latest[record.agent_id] = record
+        return latest
 
     async def list_contests(
         self, status: ContestStatus | str | None = None, limit: int = 50
@@ -196,6 +235,8 @@ class FakeTrading:
         # item 371：报名费从本金池扣 / 退回池（不经过比赛账户）
         self.pool_fees: list[tuple[int, Decimal, str]] = []
         self.pool_refunds: list[tuple[int, Decimal, str]] = []
+        #: 业务键 → 报名费净额（正 = 已扣未退），item 87 P1-06 的净额幂等
+        self.pool_fee_net: dict[str, Decimal] = {}
         # item 275 S3：报名建户时传入的赛制规则快照
         self.rules_specs: list[dict | None] = []
         self.names: list[str] = []
@@ -255,16 +296,19 @@ class FakeTrading:
     ) -> bool:
         if amount <= 0:
             return True
-        if dedupe_key and dedupe_key in self._seen:
+        # 与真 adapter 同口径：按业务键算净额（FEE 正 / REFUND 负），退款后重试要重新扣。
+        net = self.pool_fee_net.get(dedupe_key, Decimal("0.00")) if dedupe_key else Decimal(0)
+        if dedupe_key and net >= amount:
             return True
+        move = amount - max(net, Decimal(0))
         available = self.pools.setdefault(principal_id, Decimal("1000000.00"))
-        if available < amount:
+        if available < move:
             return False
-        self.pools[principal_id] = available - amount
+        self.pools[principal_id] = available - move
         self.pool_fees.append((principal_id, amount, note))
         self.moved.append({"kind": "charge_pool_fee", "dedupe_key": dedupe_key, "type": "fee"})
         if dedupe_key:
-            self._seen.add(dedupe_key)
+            self.pool_fee_net[dedupe_key] = net + move
         return True
 
     async def refund_pool_fee(
@@ -277,14 +321,16 @@ class FakeTrading:
     ) -> bool:
         if amount <= 0:
             return True
-        if dedupe_key and dedupe_key in self._seen:
+        net = self.pool_fee_net.get(dedupe_key, Decimal("0.00")) if dedupe_key else Decimal(0)
+        if dedupe_key and net <= 0:
             return True
+        move = net if dedupe_key else amount
         available = self.pools.setdefault(principal_id, Decimal("1000000.00"))
-        self.pools[principal_id] = available + amount
+        self.pools[principal_id] = available + move
         self.pool_refunds.append((principal_id, amount, note))
         self.moved.append({"kind": "refund_pool_fee", "dedupe_key": dedupe_key, "type": "refund"})
         if dedupe_key:
-            self._seen.add(dedupe_key)
+            self.pool_fee_net[dedupe_key] = Decimal("0.00")
         return True
 
     async def charge(
@@ -371,6 +417,12 @@ class FakeTrading:
     ) -> ContestAccountRelease | None:
         # 假实现只记「哪个账户被收口」并假设账户里全是现金（无持仓可折算）；
         # 现金按 principal 回流本金池，口径与 ArchiveAccount 一致。
+        # 与真 adapter 一样幂等：已归档账户再收口是空操作（refunded=0），
+        # 重复结算不得重复回流、也不得重复记归档。
+        if account_id in self.archived:
+            return ContestAccountRelease(
+                refunded=Decimal("0.00"), converted=Decimal("0.00"), cancelled_orders=0
+            )
         self.archived.append(account_id)
         refunded = self.cash.pop(account_id, Decimal("0.00"))
         principal_id = account_id - 100  # ensure_account 的编号约定
@@ -395,6 +447,29 @@ async def _make_contest(repo: FakeContestRepo, **kwargs: Any) -> dict:
     }
     body.update(kwargs)
     return await CreateContest(repo).execute(**body)
+
+
+def _seed_frozen_rank(
+    repo: FakeContestRepo,
+    contest_id: int,
+    agent_id: int,
+    *,
+    trade_date: date,
+    return_pct: str,
+    rank: int = 1,
+    equity: str = "100000.00",
+) -> None:
+    """写一条赛末冻结快照（`leaderboard_snapshot`）：结算与冻结榜单只认它。"""
+    repo.rank_snapshots.append(
+        ContestRankRecord(
+            contest_id=contest_id,
+            agent_id=agent_id,
+            trade_date=trade_date,
+            rank=rank,
+            return_pct=Decimal(return_pct),
+            equity=Decimal(equity),
+        )
+    )
 
 
 # ---------------------------------------------------------------- 赛制参数
@@ -636,7 +711,9 @@ async def test_leaderboard_reports_missing_account_as_gap() -> None:
     )
     row = result.fact["items"][0]
     assert row["equity"] is None
-    assert row["rank"] == 1
+    # 没有净值就没有名次与奖金（审计 P1-03）：缺失不占名次，只留 gap。
+    assert row["rank"] is None
+    assert row["prize"] is None
     assert "agent:1.account.missing" in result.fact["gaps"]
 
     with pytest.raises(NotFound):
@@ -853,27 +930,13 @@ async def test_settle_pays_prizes_eliminates_bust_and_finishes() -> None:
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=2)
     # 报名后再把赛期推成「已结束」：结算只允许发生在赛末。
-    repo.contests[cid].end_date = _today_cn() - timedelta(days=1)
+    end = _today_cn() - timedelta(days=1)
+    repo.contests[cid].end_date = end
     repo.contests[cid].prize_pool = Decimal("1000.00")
-    # agent 1 赚钱、agent 2 爆仓
-    trading.snapshots[111] = AccountSnapshot(
-        account_id=111,
-        initial_capital=Decimal("100000.00"),
-        cash=Decimal("120000.00"),
-        market_value=Decimal(0),
-        equity=Decimal("120000.00"),
-        positions=0,
-        trades=1,
-    )
-    trading.snapshots[112] = AccountSnapshot(
-        account_id=112,
-        initial_capital=Decimal("100000.00"),
-        cash=Decimal("5000.00"),
-        market_value=Decimal(0),
-        equity=Decimal("5000.00"),
-        positions=0,
-        trades=1,
-    )
+    # agent 1 赚钱、agent 2 爆仓——结算只认赛末冻结快照（leaderboard_snapshot），
+    # 不读实时行情（审计 P1-07：赛末之后的波动不能改排名与奖金）。
+    _seed_frozen_rank(repo, cid, 1, trade_date=end, return_pct="0.2", rank=1)
+    _seed_frozen_rank(repo, cid, 2, trade_date=end, return_pct="-0.95", rank=2)
 
     result = await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
 
@@ -895,26 +958,11 @@ async def test_settle_is_idempotent_and_emits_events_once() -> None:
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=2)
     # 报名后再把赛期推成「已结束」：结算只允许发生在赛末。
-    repo.contests[cid].end_date = _today_cn() - timedelta(days=1)
+    end = _today_cn() - timedelta(days=1)
+    repo.contests[cid].end_date = end
     repo.contests[cid].prize_pool = Decimal("1000.00")
-    trading.snapshots[111] = AccountSnapshot(
-        account_id=111,
-        initial_capital=Decimal("100000.00"),
-        cash=Decimal("120000.00"),
-        market_value=Decimal(0),
-        equity=Decimal("120000.00"),
-        positions=0,
-        trades=1,
-    )
-    trading.snapshots[112] = AccountSnapshot(
-        account_id=112,
-        initial_capital=Decimal("100000.00"),
-        cash=Decimal("5000.00"),
-        market_value=Decimal(0),
-        equity=Decimal("5000.00"),
-        positions=0,
-        trades=1,
-    )
+    _seed_frozen_rank(repo, cid, 1, trade_date=end, return_pct="0.2", rank=1)
+    _seed_frozen_rank(repo, cid, 2, trade_date=end, return_pct="-0.95", rank=2)
 
     first = await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
     assert first["already_settled"] is False
@@ -954,25 +1002,10 @@ async def test_settle_writes_agent_records_once() -> None:
     cid = created["id"]
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=2)
-    repo.contests[cid].end_date = _today_cn() - timedelta(days=1)
-    trading.snapshots[111] = AccountSnapshot(
-        account_id=111,
-        initial_capital=Decimal("100000.00"),
-        cash=Decimal("120000.00"),
-        market_value=Decimal(0),
-        equity=Decimal("120000.00"),
-        positions=0,
-        trades=1,
-    )
-    trading.snapshots[112] = AccountSnapshot(
-        account_id=112,
-        initial_capital=Decimal("100000.00"),
-        cash=Decimal("5000.00"),
-        market_value=Decimal(0),
-        equity=Decimal("5000.00"),
-        positions=0,
-        trades=1,
-    )
+    end = _today_cn() - timedelta(days=1)
+    repo.contests[cid].end_date = end
+    _seed_frozen_rank(repo, cid, 1, trade_date=end, return_pct="0.2", rank=1)
+    _seed_frozen_rank(repo, cid, 2, trade_date=end, return_pct="-0.95", rank=2)
 
     await SettleContest(repo, FakeDirectory(), trading).execute(contest_id=cid)
 
@@ -999,17 +1032,10 @@ async def test_settle_skips_agent_without_snapshot() -> None:
     cid = created["id"]
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
     await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=2)
-    repo.contests[cid].end_date = _today_cn() - timedelta(days=1)
-    trading.snapshots[111] = AccountSnapshot(
-        account_id=111,
-        initial_capital=Decimal("100000.00"),
-        cash=Decimal("110000.00"),
-        market_value=Decimal(0),
-        equity=Decimal("110000.00"),
-        positions=0,
-        trades=1,
-    )
-    # agent 2 的账户快照缺失（账户被归档/未建）
+    end = _today_cn() - timedelta(days=1)
+    repo.contests[cid].end_date = end
+    # 只有 agent 1 有赛末冻结快照；agent 2 的账户被归档/未建 → 没有快照。
+    _seed_frozen_rank(repo, cid, 1, trade_date=end, return_pct="0.1", rank=1)
     entry2 = await repo.get_entry(cid, 2)
     assert entry2 is not None
     entry2.account_id = None
@@ -1307,7 +1333,7 @@ async def test_transition_only_forward_and_date_gated() -> None:
     repo = FakeContestRepo()
     created = await _make_contest(repo)  # start=today → 展示 running，库存 applying
     cid = created["id"]
-    transition = TransitionContest(repo)
+    transition = TransitionContest(repo, FakeTrading())
     out = await transition.execute(contest_id=cid, target=ContestStatus.RUNNING)
     assert out["status"] == ContestStatus.RUNNING.value
     assert out["previous_status"] == ContestStatus.APPLYING.value
@@ -1322,6 +1348,33 @@ async def test_transition_only_forward_and_date_gated() -> None:
     assert cancelled["status"] == ContestStatus.CANCELLED.value
     with pytest.raises(Conflict, match="不允许"):
         await transition.execute(contest_id=cid, target=ContestStatus.RUNNING)
+
+
+async def test_transition_to_cancelled_delegates_to_cancel_contest() -> None:
+    """transition→cancelled 必须走 CancelContest：退报名费、清奖金池、发事件（审计 P1-05）。"""
+    repo = FakeContestRepo()
+    trading = FakeTrading()
+    created = await _make_contest(repo, entry_fee=Decimal("2000.00"))
+    cid = created["id"]
+    await JoinContest(repo, FakeDirectory(), trading).execute(contest_id=cid, agent_id=1)
+    assert repo.contests[cid].prize_pool == Decimal("2000.00")
+    repo.emitted.clear()
+
+    out = await TransitionContest(repo, trading).execute(
+        contest_id=cid, target=ContestStatus.CANCELLED, reason="人数不足"
+    )
+
+    assert out["status"] == ContestStatus.CANCELLED.value
+    assert out["previous_status"] == ContestStatus.APPLYING.value
+    assert out["refunded"] == 1
+    assert trading.pool_refunds == [(11, Decimal("2000.00"), f"contest:{cid}:entry:refund")]
+    assert repo.contests[cid].prize_pool == Decimal("0.00")
+    assert [event.type for event in repo.emitted] == [
+        "contest.status_changed",
+        "contest.cancelled",
+    ]
+    entry = next(iter(repo.entries.values()))
+    assert entry.status is EntryStatus.CANCELLED
 
 
 async def test_create_contest_binds_prompt_and_detail_returns_it() -> None:
@@ -1352,7 +1405,9 @@ async def test_starting_contest_announces_once_per_participant() -> None:
     )
     repo.emitted.clear()
 
-    await TransitionContest(repo).execute(contest_id=cid, target=ContestStatus.RUNNING)
+    await TransitionContest(repo, FakeTrading()).execute(
+        contest_id=cid, target=ContestStatus.RUNNING
+    )
 
     notices = [event for event in repo.emitted if event.type == "contest.announced"]
     assert len(notices) == 2

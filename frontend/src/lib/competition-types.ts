@@ -125,7 +125,8 @@ export interface ContestVisibility {
 }
 
 export interface LeaderboardRow {
-  rank: number;
+  /** 没有净值/快照的行不占名次、不参与奖金（后端返回 null，审计 P1-03）。 */
+  rank: number | null;
   agent_id: AgentId;
   agent_name: string;
   role: string;
@@ -139,7 +140,7 @@ export interface LeaderboardRow {
   positions_detail?: LeaderboardPosition[] | null;
   trades_today?: number;
   bust: boolean;
-  prize: string;
+  prize: string | null;
 }
 
 export interface LeaderboardFact {

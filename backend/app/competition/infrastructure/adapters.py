@@ -47,6 +47,21 @@ from app.trading.infrastructure.market_adapter import MarketDataMarketAdapter
 from app.trading.infrastructure.sql_repository import trading_repo_scope
 
 
+def _fee_ledger_prefixes(dedupe_key: str) -> list[str]:
+    """同一笔报名费流水的全部键形态（item 87 P1-06 的净额判定）。
+
+    本代：业务键 `contest:{id}:entry:{agent}` 本身 + 代际键
+    `{业务键}:charge:{n}` / `{业务键}:refund:{n}`（前缀匹配）。
+    旧版（item 371）：退款键是 `...:entry:refund:{agent}`，与业务键不同前缀，
+    单独列出以识别升级前已经发生的「已扣已退」流水。
+    """
+    prefixes = [dedupe_key]
+    head, sep, tail = dedupe_key.rpartition(":")
+    if sep:
+        prefixes.append(f"{head}:refund:{tail}")
+    return prefixes
+
+
 class SqlAgentDirectory:
     """`AgentDirectoryPort`：按 agent_id 查身份（identity 领域）。"""
 
@@ -273,42 +288,78 @@ class TradingAccountAdapter:
         note: str,
         dedupe_key: str | None,
     ) -> bool:
-        """报名费在本金池与平台奖金池之间的进出（item 371）。
+        """报名费在本金池与平台奖金池之间的进出（item 371），按业务键净额幂等。
 
-        两个方向都同动 `total_capital` 与 `available_capital`：报名费是真的离开
-        用户本金池（进平台奖金池），不挂在任何账户上，所以自检不变式
-        `total_capital - available_capital == Σ 未归档账户 initial_capital` 仍成立
-        （见 `app/trading/infrastructure/selfcheck/capital_pool.py`）。
-        dedupe 命中或并发撞唯一索引都返回 True——钱只动一次。
+        只按「键出现过」判重不够（审计 P1-06）：扣费与退款是两段独立事务，报名
+        失败退款后重试会拿同一个扣费键回来，若直接跳过就出现「钱已退、奖金池却
+        记了一笔」的账实不符。这里按业务键汇总历史流水算净额（FEE 记正、REFUND
+        记负，净额 = 还留在奖金池里的报名费）：
+
+        - 扣费：净额 ≥ amount 才是真扣过 → 空操作；否则补扣差额。
+        - 退款：净额 ≤ 0 说明已退过 → 空操作；否则按净额退回，净额归零。
+
+        `dedupe_key=None` 时没有业务键可汇总，退回「按 amount 直接动钱」的旧语义，
+        幂等由调用方保证：不能像早期实现那样让退款静默空操作（评审 P3-01）。
+
+        新流水用代际键 `{业务键}:charge:{n}` / `{业务键}:refund:{n}`，同一业务键
+        的多次扣/退都可审计；`EnsureUserCapital(for_update=True)` 先锁池行，同一
+        用户的并发扣退因此串行化，代际序号不会撞车。两个方向都同动
+        `total_capital` 与 `available_capital`：报名费是真的离开用户本金池（进平台
+        奖金池），不挂在任何账户上，自检不变式仍成立（见
+        `app/trading/infrastructure/selfcheck/capital_pool.py`）。
         """
         if amount <= 0:
             return True
-        delta = -amount if kind is CapitalTransferKind.FEE else amount
         async with trading_repo_scope() as repo:
             pool = await EnsureUserCapital(repo).execute(principal_id, for_update=True)
-            if (
-                dedupe_key is not None
-                and await repo.get_capital_transfer_by_dedupe(dedupe_key) is not None
-            ):
-                await repo.commit()
-                return True
-            if delta < 0 and pool.available_capital < amount:
+            rows = (
+                await repo.list_capital_transfers_by_dedupe_prefix(
+                    principal_id, _fee_ledger_prefixes(dedupe_key)
+                )
+                if dedupe_key is not None
+                else []
+            )
+            # 净额 = 当前还留在平台奖金池里的报名费：FEE 记正、REFUND 记负。
+            net = sum(
+                (row.amount if row.kind is CapitalTransferKind.FEE else -row.amount)
+                for row in rows
+            )
+            if kind is CapitalTransferKind.FEE:
+                if dedupe_key is not None and net >= amount:
+                    await repo.commit()
+                    return True
+                move = amount - net if dedupe_key is not None else amount
+                delta = -move
+            else:
+                if dedupe_key is not None and net <= 0:
+                    await repo.commit()
+                    return True
+                move = net if dedupe_key is not None else amount
+                delta = move
+            if delta < 0 and pool.available_capital < -delta:
                 await repo.rollback()
                 return False
             pool.total_capital = money(pool.total_capital + delta)
             pool.available_capital = money(pool.available_capital + delta)
             await repo.save_user_capital(pool)
+            generation = len(rows) + 1
             await repo.add_capital_transfer(
                 CapitalTransferRecord(
                     principal_id=principal_id,
                     kind=kind,
-                    amount=amount,
+                    amount=move,
                     pool_balance_after=pool.available_capital,
                     account_id=None,
                     account_balance_after=None,
                     note=note,
                     operator=f"user:{principal_id}",
-                    dedupe_key=dedupe_key,
+                    dedupe_key=(
+                        f"{dedupe_key}:"
+                        f"{'charge' if kind is CapitalTransferKind.FEE else 'refund'}:"
+                        f"{generation}"
+                        if dedupe_key is not None
+                        else None
+                    ),
                 )
             )
             try:

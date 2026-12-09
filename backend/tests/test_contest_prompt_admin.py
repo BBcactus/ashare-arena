@@ -43,6 +43,7 @@ from app.competition.domain.ports import ContestAnnouncement
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.time import now_cn
+from tests.test_competition import FakeTrading
 
 #: 相位判定在用例里走 `now_cn()`，测试基准必须同源（同 test_competition.py）。
 TODAY = now_cn().date()
@@ -86,6 +87,9 @@ class FakeRepo:
         if self.contest is None or self.contest.id != contest_id:
             return None
         return self.contest
+
+    async def get_contest_for_update(self, contest_id: int) -> Contest | None:
+        return await self.get_contest(contest_id)
 
     async def save_contest(self, contest: Contest) -> None:
         self.saved += 1
@@ -309,7 +313,9 @@ async def test_transition_to_running_rejects_blank_prompt() -> None:
     """空白提示词开赛被拒：422 且不写状态、不发事件（用例层）。"""
     repo = FakeRepo(_contest(start_date=TODAY, prompt_text="   \n"))
     with pytest.raises(InvalidArgument) as exc:
-        await TransitionContest(repo).execute(contest_id=1, target=ContestStatus.RUNNING)
+        await TransitionContest(repo, FakeTrading()).execute(
+            contest_id=1, target=ContestStatus.RUNNING
+        )
     assert exc.value.code == "contest.prompt_empty"
     assert exc.value.http_status == 422
     assert exc.value.message == "开赛前必须填写比赛提示词"
@@ -322,13 +328,17 @@ async def test_transition_to_running_rejects_blank_prompt() -> None:
 async def test_transition_to_running_allows_legacy_unbound_prompt() -> None:
     """本功能上线前建的老场次：开赛下发时由 AnnounceContest 按模板补绑，放行。"""
     repo = FakeRepo(_contest(start_date=TODAY, prompt_text=None, prompt_version=None))
-    out = await TransitionContest(repo).execute(contest_id=1, target=ContestStatus.RUNNING)
+    out = await TransitionContest(repo, FakeTrading()).execute(
+        contest_id=1, target=ContestStatus.RUNNING
+    )
     assert out["status"] == ContestStatus.RUNNING.value
 
 
 async def test_transition_to_running_with_prompt_succeeds() -> None:
     repo = FakeRepo(_contest(start_date=TODAY, prompt_text="# 本场规则\n"))
-    out = await TransitionContest(repo).execute(contest_id=1, target=ContestStatus.RUNNING)
+    out = await TransitionContest(repo, FakeTrading()).execute(
+        contest_id=1, target=ContestStatus.RUNNING
+    )
     assert out["status"] == ContestStatus.RUNNING.value
     assert out["previous_status"] == ContestStatus.APPLYING.value
 
@@ -684,6 +694,25 @@ async def test_preset_and_notification_writes_require_write_permission(api_clien
     ]:
         response = await api_client.request(method, path, headers=_headers(), json=body)
         assert response.status_code == 403, response.text
+
+
+async def test_cancel_contest_requires_write_permission(api_client, monkeypatch) -> None:
+    """取消赛事会退钱/归档，必须持写权限：只有读权限的管理员 403（审计 P1-09）。"""
+    from dataclasses import replace
+
+    from app.identity.api import admin_deps
+
+    principal = replace(_admin_principal(), permissions=("contest:contest:read",))
+    monkeypatch.setattr(admin_deps, "SqlAdminRepository", lambda session: object())
+    monkeypatch.setattr(admin_deps, "AuthenticateAdminSession", _FakeAuth(principal))
+
+    response = await api_client.request(
+        "POST",
+        "/api/v1/admin/contests/1/cancel",
+        headers=_headers(),
+        json={"reason": "未授权取消"},
+    )
+    assert response.status_code == 403, response.text
 
 
 async def test_manual_notification_is_transactional_and_gates_phase() -> None:

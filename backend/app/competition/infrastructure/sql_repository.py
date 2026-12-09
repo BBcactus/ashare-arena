@@ -1,6 +1,7 @@
 """`ContestRepositoryPort` 的 PostgreSQL 实现。只做行 ↔ 领域对象搬运。"""
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal
 from uuid import UUID
 
@@ -149,6 +150,22 @@ class SqlContestRepository:
 
     async def get_contest(self, contest_id: int) -> Contest | None:
         row = await self.session.get(ContestRow, contest_id)
+        return _contest(row) if row is not None else None
+
+    async def get_contest_for_update(self, contest_id: int) -> Contest | None:
+        """锁读赛事行（`FOR UPDATE` + `populate_existing`，锁持有到事务提交）。
+
+        结算/取消/报名/审批都先拿这把独占锁再读值：谁先拿到谁先完成，彻底消掉
+        「结算看不到新报名 / 报名看不到已结算」的窗口（审计 P1-04）。报名与审批
+        还会写 `prize_pool`，独占锁同时消掉并发报名的奖金池丢更新。
+        """
+        stmt = (
+            select(ContestRow)
+            .where(ContestRow.id == contest_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
         return _contest(row) if row is not None else None
 
     async def list_contests(
@@ -418,6 +435,42 @@ class SqlContestRepository:
             )
             for row in rows
         }
+
+    async def get_settlement_snapshots(
+        self, contest_id: int, end_date: date
+    ) -> dict[UUID, ContestRankRecord]:
+        """每个 agent 在 `trade_date <= end_date` 的最后一条名次快照（结算冻结排名）。
+
+        按 `(agent_id, trade_date desc, id desc)` 排序后每个 agent 取第一行——
+        等价于 `DISTINCT ON (agent_id)`，但不依赖方言扩展。结算在应用层再取
+        「这些行里最大的 trade_date」作为赛末冻结日。
+        """
+        stmt = (
+            select(LeaderboardSnapshot)
+            .where(
+                LeaderboardSnapshot.contest_id == contest_id,
+                LeaderboardSnapshot.trade_date <= end_date,
+            )
+            .order_by(
+                LeaderboardSnapshot.agent_id,
+                LeaderboardSnapshot.trade_date.desc(),
+                LeaderboardSnapshot.id.desc(),
+            )
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        latest: dict[UUID, ContestRankRecord] = {}
+        for row in rows:
+            if row.agent_id in latest:
+                continue
+            latest[row.agent_id] = ContestRankRecord(
+                contest_id=row.contest_id,
+                agent_id=row.agent_id,
+                trade_date=row.trade_date,
+                rank=row.rank,
+                return_pct=Decimal(str(row.return_pct)),
+                equity=Decimal(str(row.equity)),
+            )
+        return latest
 
     async def emit(self, event: NewEvent) -> bool:
         """在结算事务里投事件（不 commit，由调用方收口）。"""
