@@ -11,6 +11,34 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：S8 通用选股指标层 P1 后端（指标注册表 + 时序统计 + 物化 `fact_indicator_daily` + screen 集成，2026-12-10）
+
+- **背景**：`screen_query` 的 P0 45 字段全是「单列 vs 常量」，DSL 只有 `and/or/not`，`expr` 直接拒绝（`screen.expr.invalid`）。需求文档 §5.0/§5.1 要的「20 日箱体均量倍数、箱体天数、N 日涨幅」这类条件根本写不出来。本片按 `docs/design/stock-screener-design.md` §8.2 的 S8 落地 P1：**配置驱动的指标注册表 + 时序/排名求值引擎 + 物化表 + screen 集成**，不碰 S9（板块聚合）/S10（龙虎榜）/`expr`。
+- **指标注册表（`backend/app/analysis/domain/indicators.py`）**：声明式 `IndicatorSpec(id/label/category/type/base_field/window/shift/agg/dtype/unit/min_bars/null_policy/source_tables/formula/params)`，新增指标只加一行 `_cfg(...)` 不改引擎。本片 type 覆盖 `window_stat / window_ratio / window_range / rolling_rule / cross_rank`；`expr / sector_agg` 在枚举里预留、求值器不实现。校验 window/shift ∈ [1,250]、agg/type/null_policy 白名单、id 与 P0 字段不得重名（启动即 `RuntimeError`）。
+- **P1 字段 42 个（P0 45 + P1 42 = 87）**：
+  - `window_stat`：`ma{5,10,20,60}`、`ema{12,26}`、`vol_ma{5,10,20,60}`
+  - `window_ratio`：`vol_mult{5,10,20,60}`、`change_pct_{2,10,20,60}d`、`up_from_low{20,60}`、`drawdown_from_high{20,60}`
+  - `window_range`：`box_high/box_low/box_amp_{20,60}`；`rolling_rule`：`box_days_{20,60}`（`amp_cap` 默认 0.15，注册表 `params` 可配）
+  - `cross_rank`：`rank_{volume_ratio,vol_mult_20,change_pct_1d,turnover_rate,box_amp_20,float_cap}`、`pct_rank_*`（当日全市场降序并列名次，1=最大；`rank_*_in_sector` 留 S12）
+  - 口径按 owner 裁定：`vol_mult{n}` 与 `box_*` 窗口**不含扫描日**（shift=1）；`change_pct_{n}d` 含当日、基期 t−n；**默认不复权**；`volume_ratio` 保持 5 日口径不动。
+- **物化表 `fact_indicator_daily`**（迁移 `20261210_indicator_daily`）：PK `(trade_date, code)`，按年 RANGE 分区（2024–2027 + default），30 个指标列 + `data_version/computed_at`；读写都用 Core 最小列投影（`analysis/infrastructure/indicator_table.py`），**查询只读物化列、不做窗口扫描**。调度新增 `Job("indicator", 15:32)`（排在 15:30 日线之后、15:40 板块资金流之前），`MaterializeIndicators` 覆盖式 upsert，当日全空时回 `data.not_ready`；首启自动回填 60 个交易日（`scripts/backfill_indicators.py --apply`）。
+- **screen 集成**：`screen_fields.resolve_field()` 统一解析「已登记字段 / 族名+窗口 / 未知字段」；P1 字段进 `FIELD_BY_NAME`（`phase=P1`、`queryable/sortable=true`、带 `window/source_tables/min_bars/null_policy`）。`where`/`order_by`/`include` 全走同一解析器；`screen_query` 在用到 P1 字段且当日物化未跑时抛 `indicator.not_ready`，`items[]` 增 `indicators:{field:{value,window,as_of}}`，展示字段为 null 时进 `missing`。错误码新增 `indicator.window_out_of_range` / `indicator.window_not_registered`（族名合法但窗口未注册，提示可用窗口）/ `indicator.not_ready`。
+- **空值安全（硬约束）**：数据不足 `min_bars` → `null` 并进 `missing`，**绝不返回 0**；三值逻辑不变；`box_days_*` 只有「窗口内没有一段振幅达标」才是 0；停牌当天无 bar → 物化不写行 → 全部指标 null。
+- **验证（门禁原始结果）**：
+  - `pytest -m "not env_data"` → **6039 passed, 29 skipped, 31 deselected**（全量复跑，107.9s）；含新增 `tests/test_indicators.py` 20 条（窗口口径/空值/并列排名/`resolve_field` 边界 + `MaterializeIndicators` 首启回填与「当天缺行不回填」两条）。
+  - `ruff check app/analysis app/system/application/scheduler.py scripts/bench_screen.py scripts/backfill_indicators.py` → 0 remaining；`mypy` 本片新增/改动文件 0 error（全仓存量 146 条不动）。
+  - `alembic heads` 单头 `20261210_indicator_daily`，`alembic current` == `head`；`python scripts/check_docs.py` → **0 error(s), 0 warning(s)**；`python -m scripts.check_changelog_monotonic` → 通过。
+  - **黄金样本复算**（真库 `ashare_arena_uuid_v1`，物化 vs 用 `kline_daily` 现算，delta ≤ 5e-7 仅 Numeric 落库精度）：
+    - 000888@2026-12-09：`volume_ratio=2.0700`（5 日，与现有字段一致，文档 2.07 ✅）、`change_pct_1d=+9.96%` ✅、`vol_mult_5=2.0699`、`vol_mult_20=**2.2528**`（文档 3.08，不复现）、`box_amp_20=**23.58%**`、`box_days_20=1`。
+    - 002164@2026-09-21：`change_pct_1d=+5.82%` ✅、`vol_mult_5=3.0734`、`vol_mult_20=**2.5588**`（文档 3.24，不复现）、`box_amp_20=**11.12%**`（文档 ≈5%，不复现）、`box_days_20=20`；当日无 `fact_valuation` 行，`volume_ratio=null`。
+    - 600054@2026-12-09：`volume_ratio=2.17`、`change_pct_1d=+1.51%` ✅、`vol_mult_5=2.1738`、`vol_mult_20=**2.1287**`（文档 2.16，差 0.031 超 ±0.02）、`box_amp_20=**8.46%**`（文档 8.9%±0.1pp，差 0.44pp）、`box_days_20=20`。
+    - **偏差结论（不是代码错）**：spike 反查确认文档的 20 日分母（000888 约 20.62M、002164 约 5.74M）只有在「8 日窗口」下才对得上（分别匹配 10-20..10-29 与 09-09..09-18），与 §5.1 的 `t−n..t−1` 定义不符；三只的 5 日量比与 `change_pct_1d` 与文档完全一致。按 owner 裁定的 §5.1 定义实现，文档数字未改，待 owner 复核 §9。
+    - 停牌样本 000024/000033/000038@2026-12-09 → 物化 0 行、screen 里全 null 并进 `missing`、不命中；次新 301661/688845/920067/920319/920309（`list_days<21`）→ `ma20/box_amp_20` null、`box_days_20` 1/1/3/2/0。
+  - **性能**（`python -m scripts.bench_screen`，5931 只、10 条件、`order_by vol_mult_20 desc`、limit 50）：universe=5931 matched=79；10 次耗时 1391.6/1371.7/1348.5/1485.7/1527.1/1372.5/1389.0/1376.6/1396.0/1398.1 ms → **median 1390.3ms、P95 1527.1ms、max 1527.1ms**（门限 3000ms，PASS）。
+  - **首启回填**：60 个交易日（2026-09-09…2026-12-09）、`codes=5616`、`rows_written=334000`、`data_version=38f50e94db64f73e`、elapsed **328.4s**（一次性，日常 15:32 增量只跑当日）。
+- **文档同步**：`docs/data-model.md` 增 `fact_indicator_daily` 表结构；`docs/mcp-tools.md` 字段目录 45→87（P0 45 + P1 42）+ P1 字段/窗口/空值说明 + 3 个新错误码 + P1 短语表；用户级技能 `references/tools-screen.md` 同步；`scripts/check_docs.py` 增 `core_tables()`（Core `table()` 投影也算「表存在」，仅用于「文档声明的表是否在代码里」方向）。
+- **未做 / 注意**：① `expr`（自由表达式）与 `sector_agg`（S9）只留注册表枚举与接口位；**DSL 仍只支持「字段 vs 常量」，字段对字段比较（如 `close > box_high_20`）需要 `expr`，本片没开放**，所以 P1 短语表里的「放量突破箱体上沿 / 缩量回踩 MA5」目前只能拆成可表达的近似条件（如 `box_amp_20 < 0.15` + `vol_mult_20`），已在这两处文档标注；② `rank_*_in_sector` 归 S12；③ `adjust`（复权开关）留后续，当前与 P0 一致用不复权原价；④ 物化窗口全集 = 注册表窗口（20/60 日），任意 `n` 的 `resolve_field` 会回 `indicator.window_not_registered`，不做查询时现算；⑤ 需求文档 §9 的 `vol_mult_20` / `box_amp_20` 黄金数与真库不可复现，已在上面贴实际值与偏差原因，等 owner 决定改文档还是改口径；⑥ 回填 60 日耗时 5.5 分钟，若以后扩到 250 日窗口需改成按年分包回填；⑦ 设计 §8.2 S8 验收写「250 日窗口 P95 ≤3s」，本片注册表窗口只到 60 日，实测口径是「5931 只 / 10 条件 / 20 日窗口 / P95 1527ms」；⑧ 物化任务排在 15:32（日线 15:10、指数 15:30 之后），若当天日线采集失败它就空转不重试，需人工 `python -m scripts.backfill_indicators --apply --date <日期>` 补跑（后续可给它加窗口轮询）。
+
 ### ✅ 已落地：S5 前端一句话选股（/watchlist 三 tab + 筛选弹窗 + 结果表，2026-12-10）
 
 - **背景**：后端 S0–S4 已把选股链路做通（`/analysis/screen/{fields,query,explain}` + 一句话编排 `/screen/requests` + MCP 三工具 + `screen_result_submit`），但前端没有任何入口，owner 在页面上用不起来。本片按 `docs/design/stock-screener-design.md` §8.2 的 S5（P0）补齐前端感知点：一句话发起、轮询解析、条件可改、结果可查可展开。

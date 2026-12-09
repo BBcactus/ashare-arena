@@ -1337,6 +1337,8 @@ flowchart TD
 | **S12** | P2 | 事件（解禁/增减持/高送转/定增/评级/风险）、股东/机构/北向持股、个股两融、行业中性化 `rank_pct_in` | S9/S11 + 数据源 | 每类先 spike 源；无源不做；行业中性化依赖 `industry` 口径稳定 |
 | **S13** | P2 | MACD/KDJ/RSI/BOLL/连涨/筹码、保存模板 `screen_saved`、`screen.backtest`（v2 §6） | S8/S11 | 技术指标与现有 `patterns` 对拍；保存模板复用 DSL 校验；回测防未来函数 |
 
+> **S8 落地记录（2026-12-10）**：已按 §8.2 做「配置驱动指标注册表 + 时序/排名求值 + 物化 `fact_indicator_daily` + screen 集成」，45→87 字段，`scripts/bench_screen.py` 实测 5931 只 / 10 条件 / P95 1527ms。两处与本表原验收口径的差异：① 本片未开放 `expr`（自由表达式），因此「放量突破箱体上沿」这类**字段对字段比较**只能写成近似条件，`screen_dsl` 的函数式表达式仍待后续片；② 验收写「250 日窗口 P95 ≤3s」，注册表窗口当前到 60 日，250 日窗口未注册（`indicator.window_not_registered`）。详见 `docs/changelog.md` S8 段。
+
 ### 8.3 门禁（每片交付前本机跑）
 
 ```bash

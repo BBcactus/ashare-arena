@@ -29,6 +29,7 @@ from app.analysis.domain.screen_fields import (
     FIELD_BY_NAME,
     FIELD_SPECS,
     IDENTITY_FIELDS,
+    INDICATOR_FIELD_NAMES,
     FieldSpec,
 )
 from app.shared.kernel.errors import InvalidArgument
@@ -37,7 +38,8 @@ from app.shared.kernel.time import KLINE_READY, snapshot_as_of
 
 EVIDENCE = (
     "选股引擎 analysis/screen：kline_daily（不复权）+ stock_flow + fact_valuation + "
-    "zt/zb/dt_pool + securities/dim_stock_status_history + sector_member/sector_meta；"
+    "fact_indicator_daily（P1 指标物化，截面排名查询时算） + zt/zb/dt_pool + "
+    "securities/dim_stock_status_history + sector_member/sector_meta；"
     "空值不命中、排序空值恒最后"
 )
 NEAR_MISS_LIMIT = 20
@@ -52,6 +54,8 @@ class ScreenUniverse:
     rows: list[Values]
     availability: dict[str, bool]
     data_version: str
+    #: 当日 `fact_indicator_daily` 是否已物化；P1 字段依赖它（未跑 → indicator.not_ready）。
+    indicators_ready: bool = True
 
 
 class ScreenMarketPort(Protocol):
@@ -155,6 +159,7 @@ class ScreenQuery:
         if universe is None:
             raise _no_data(resolved)
         _ensure_fields_available(parsed, universe)
+        _ensure_indicators_ready(parsed, universe)
 
         run = _Run(parsed=parsed, universe=universe)
         for row in universe.rows:
@@ -175,13 +180,29 @@ class ScreenQuery:
         window = rows[parsed.offset : parsed.offset + parsed.limit]
         leaves_by_code = {row["code"]: leaves for row, leaves in run.matched}
         display = _display_fields(parsed)
+        p1_display = tuple(name for name in display if name in INDICATOR_FIELD_NAMES)
+        snapshot = snapshot_as_of(run.universe.trade_date, KLINE_READY).isoformat()
         items: list[dict[str, Any]] = []
         for row in window:
             item = {name: _out(row.get(name)) for name in display}
             leaves = leaves_by_code.get(row["code"], [])
-            item["missing"] = [
+            missing = [
                 f"{leaf.condition.field}.null" for leaf in leaves if leaf.result is None
             ]
+            for name in p1_display:  # 展示字段为 null 也要进 missing（停牌/次新可见）
+                key = f"{name}.null"
+                if row.get(name) is None and key not in missing:
+                    missing.append(key)
+            item["missing"] = missing
+            if p1_display:
+                item["indicators"] = {
+                    name: {
+                        "value": _out(row.get(name)),
+                        "window": FIELD_BY_NAME[name].window,
+                        "as_of": snapshot,
+                    }
+                    for name in p1_display
+                }
             item["matched"] = [
                 {
                     "text": leaf.condition.text,
@@ -204,8 +225,19 @@ class ScreenQuery:
 
 
 def fields_catalog(*, category: str | None, phase: str | None) -> ToolResult:
-    """`screen_fields` 的实现：字段目录的唯一出口。"""
-    specs: list[FieldSpec] = list(FIELD_SPECS)
+    """`screen_fields` 的实现：字段目录的唯一出口。
+
+    `phase` 缺省只看 P0（45 项，SKILL 与 agent 提示按 P0 写）；P1 指标层
+    （窗口/箱体/排名）要显式传 `phase="P1"`，避免默认返回把工具响应撑大。
+    """
+    if phase is not None and phase not in ("P0", "P1", "P2"):
+        raise InvalidArgument(
+            f"phase 只能是 P0/P1/P2，收到 {phase!r}",
+            code="screen.invalid_field",
+            detail={"expected": ["P0", "P1", "P2"]},
+        )
+    selected = phase or "P0"
+    specs: list[FieldSpec] = [spec for spec in FIELD_SPECS if spec.phase == selected]
     if category is not None:
         categories = {spec.category for spec in FIELD_SPECS}
         if category not in categories:
@@ -215,22 +247,16 @@ def fields_catalog(*, category: str | None, phase: str | None) -> ToolResult:
                 detail={"expected": sorted(categories)},
             )
         specs = [spec for spec in specs if spec.category == category]
-    if phase is not None:
-        if phase not in ("P0", "P1", "P2"):
-            raise InvalidArgument(
-                f"phase 只能是 P0/P1/P2，收到 {phase!r}",
-                code="screen.invalid_field",
-                detail={"expected": ["P0", "P1", "P2"]},
-            )
-        specs = [spec for spec in specs if spec.phase == phase]
     fact = {
-        "phase": phase or "P0",
+        "phase": selected,
         "count": len(specs),
         "fields": [spec.to_dict() for spec in specs],
         "value_notes": {
             "ratio": "小数：0.05 = 5%",
             "multiple": "倍数：量比 2.34 / PE 18.5，不是百分数",
             "null": "字段为 null 时任何算子都不命中，会记进 items[].missing",
+            "window": "窗口按交易日计；vol_mult/box_* 不含扫描日，ma/vol_ma 含扫描日",
+            "rank": "rank_* 是当日全市场降序并列名次（1=最大），pct_rank_* 是 0..1 分位",
         },
     }
     return ok(fact, evidence="字段目录 analysis/domain/screen_fields.py（唯一事实来源）")
@@ -339,6 +365,30 @@ def _ensure_fields_available(parsed: ParsedQuery, universe: ScreenUniverse) -> N
                 code="screen.field_unavailable",
                 detail={"field": name, "table": spec.source_table},
             )
+
+
+def _ensure_indicators_ready(parsed: ParsedQuery, universe: ScreenUniverse) -> None:
+    """P1 字段要等当日物化（15:32 任务）；未跑时明确报 `indicator.not_ready`。
+
+    物化表存在但没有当日行时 `availability` 会说「表在」，所以这里单独看
+    `indicators_ready`，避免误报成 `screen.field_unavailable`。
+    """
+    needed = set(parsed.used_fields) | set(parsed.include) | {
+        name for name, _direction in parsed.order_by
+    }
+    p1 = sorted(
+        name
+        for name in needed
+        if (spec := FIELD_BY_NAME.get(name)) is not None and spec.indicator_type
+    )
+    if not p1 or universe.indicators_ready:
+        return
+    raise InvalidArgument(
+        f"{universe.trade_date.isoformat()} 的选股指标尚未物化（indicator.not_ready）；"
+        "先跑 python -m scripts.backfill_indicators，或等 15:32 的 indicator 采集任务",
+        code="indicator.not_ready",
+        detail={"trade_date": universe.trade_date.isoformat(), "fields": p1},
+    )
 
 
 def _no_data(day: date | None) -> InvalidArgument:

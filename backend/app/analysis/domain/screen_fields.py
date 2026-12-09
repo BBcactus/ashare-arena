@@ -1,4 +1,4 @@
-"""选股字段目录（P0 45 项）。
+"""选股字段目录（P0 45 项 + P1 指标层）。
 
 字段目录是选股引擎的**唯一事实来源**：REST / MCP 的 `screen_fields` 直接把它
 序列化给 agent，`screen_dsl` 用它校验字段名、算子与值类型，`screen_repository`
@@ -13,13 +13,23 @@
   `securities.board`（那一列是东财细分行业）。标签里的「板块」指交易板块，
   行业/概念走 `industry` / `concept` 字段。
 
-P0 只登记 column 源；expr 源（ma/max/rank_pct…）属 S8，P0 的 DSL 校验会
-以 `screen.expr.invalid` 拒绝，不会静默算错。
+P0 只登记 column 源。P1 由 `analysis/domain/indicators.py` 的注册表生成
+（时序窗口 / 截面排名），`source.kind` 为 `materialized`（读 `fact_indicator_daily`）
+或 `cross_section`（当日全市场排名，查询时算），`params` 带 `window/min_bars/null_policy`。
+`expr`（自由表达式）与 `sector_agg`（板块聚合）仍分别归 S9/S10。
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Final
+
+from app.analysis.domain.indicators import (
+    INDICATOR_SPECS,
+    MAX_WINDOW,
+    IndicatorSpec,
+)
+from app.shared.kernel.errors import InvalidArgument
 
 #: 字段类型 → 允许的算子。`between` 只在有序类型上开放。
 _OPS_BY_TYPE: Final[dict[str, tuple[str, ...]]] = {
@@ -158,6 +168,13 @@ class FieldSpec:
     max_window: int | None = None
     description: str = ""
     ops: tuple[str, ...] = field(default=())
+    #: P1 指标专属：窗口 / 最少 bar 数 / 空值策略 / 多源表 / 指标类型 / 源的种类。
+    window: int | None = None
+    min_bars: int | None = None
+    null_policy: str = ""
+    source_tables: tuple[str, ...] = ()
+    indicator_type: str = ""
+    source_kind: str = "column"
 
     def __post_init__(self) -> None:
         if self.type not in _TYPES:
@@ -173,10 +190,25 @@ class FieldSpec:
                 "default": self.default_window,
                 "max": self.max_window,
             }
+        if self.window is not None:
+            params["window"] = self.window
+        if self.min_bars is not None:
+            params["min_bars"] = self.min_bars
+        if self.null_policy:
+            params["null_policy"] = self.null_policy
+        if self.indicator_type:
+            params["indicator_type"] = self.indicator_type
         if self.multiple:
             params["multiple"] = True
         if self.enum:
             params["enum"] = list(self.enum)
+        source: dict[str, object] = {
+            "kind": self.source_kind,
+            "table": self.source_table,
+            "column": self.source_column,
+        }
+        if self.source_tables:
+            source["tables"] = list(self.source_tables)
         return {
             "name": self.name,
             "label": self.label,
@@ -186,11 +218,7 @@ class FieldSpec:
             "unit": self.unit,
             "ops": list(self.ops),
             "params": params,
-            "source": {
-                "kind": "column",
-                "table": self.source_table,
-                "column": self.source_column,
-            },
+            "source": source,
             "phase": self.phase,
             "queryable": self.queryable,
             "sortable": self.sortable,
@@ -232,7 +260,7 @@ def _spec(
 
 
 #: P0 45 字段。顺序：行情 14 → 资金 8 → 估值 5 → 板块 5 → 属性/涨停 13。
-FIELD_SPECS: Final[tuple[FieldSpec, ...]] = (
+P0_FIELD_SPECS: Final[tuple[FieldSpec, ...]] = (
     # ---------- 行情（kline_daily + 派生） ----------
     _spec("close", "收盘价", CATEGORY_QUOTE, "money", "yuan", table="kline_daily",
           description="当日收盘价；停牌当日无 bar 时为 null"),
@@ -345,11 +373,107 @@ FIELD_SPECS: Final[tuple[FieldSpec, ...]] = (
           description="封单额 / 流通市值，小数"),
 )
 
+#: P1：由指标注册表生成（顺序即注册表顺序）。新增指标只改 indicators.py。
+_INDICATOR_TYPES: Final[dict[str, str]] = {"number": "number", "ratio": "ratio", "int": "int"}
+
+
+def _indicator_field(spec: IndicatorSpec) -> FieldSpec:
+    derived = spec.type == "cross_rank"
+    return FieldSpec(
+        name=spec.id,
+        label=spec.label,
+        category=spec.category,
+        type=_INDICATOR_TYPES[spec.dtype],
+        unit=spec.unit,
+        # 物化指标从 fact_indicator_daily 读（源表清单在 source_tables 里留档）；
+        # 截面排名只要当日行，按基字段的来源表判可用。
+        source_table="fact_indicator_daily" if not derived else spec.source_tables[0],
+        source_column=None if derived else spec.id,
+        phase="P1",
+        queryable=True,
+        sortable=True,
+        groupable=False,
+        multiple=spec.id.startswith("vol_mult_"),
+        description=spec.description,
+        window=spec.window,
+        min_bars=None if derived else spec.min_bars,
+        null_policy=spec.null_policy,
+        source_tables=spec.source_tables,
+        indicator_type=spec.type,
+        source_kind="cross_section" if derived else "materialized",
+    )
+
+
+INDICATOR_FIELD_SPECS: Final[tuple[FieldSpec, ...]] = tuple(
+    _indicator_field(spec) for spec in INDICATOR_SPECS
+)
+
+#: 全量目录 = P0（物理列） + P1（注册表指标）。DSL / 读适配 / screen_fields 共用。
+FIELD_SPECS: Final[tuple[FieldSpec, ...]] = P0_FIELD_SPECS + INDICATOR_FIELD_SPECS
+
 #: 字段名 → 描述符。DSL 校验与读适配都从这里取，禁止另外硬编码字段名。
 FIELD_BY_NAME: Final[dict[str, FieldSpec]] = {spec.name: spec for spec in FIELD_SPECS}
+
+P0_FIELD_NAMES: Final[frozenset[str]] = frozenset(spec.name for spec in P0_FIELD_SPECS)
+INDICATOR_FIELD_NAMES: Final[frozenset[str]] = frozenset(spec.name for spec in INDICATOR_FIELD_SPECS)
 
 #: 基础展示字段（item 一定有），调用方再按 `include` 追加。
 IDENTITY_FIELDS: Final[tuple[str, ...]] = ("code", "name", "board", "is_st")
 
-if len(FIELD_SPECS) != 45:  # P0 契约：45 项，多一个少一个都要在这里显式改
-    raise RuntimeError(f"P0 字段目录应为 45 项，实际 {len(FIELD_SPECS)}")
+#: 可参数化指标的族前缀：`ma300` 这类未登记的窗口要报越界而不是「字段不存在」。
+_WINDOW_FIELD: Final = re.compile(
+    r"^(?P<base>ma|ema|vol_ma|vol_mult|change_pct|up_from_low|drawdown_from_high"
+    r"|box_high|box_low|box_amp|box_days)_?(?P<n>\d+)(?P<suffix>d?)$"
+)
+
+
+def _family_of(spec: IndicatorSpec) -> str:
+    """`vol_mult_20` → `vol_mult`，`change_pct_20d` → `change_pct`。"""
+    return re.sub(r"_?\d+d?$", "", spec.id)
+
+
+#: 每个指标族已物化的窗口（错误信息里列给 agent，别让它猜）。
+_FAMILY_WINDOWS: dict[str, list[int]] = {}
+for _indicator in INDICATOR_SPECS:
+    if _indicator.window is None:  # 截面排名没有窗口
+        continue
+    _FAMILY_WINDOWS.setdefault(_family_of(_indicator), []).append(_indicator.window)
+for _windows in _FAMILY_WINDOWS.values():
+    _windows.sort()
+
+
+def resolve_field(name: str) -> FieldSpec | None:
+    """字段解析：已登记 → 描述符；窗口越界/未物化 → 明确报错。
+
+    返回 None 表示「这个名字不合法」；调用方（DSL）再报 `screen.invalid_field`。
+    这样 `ma300` 的错误信息能指出是窗口越界、`ma250` 能指出哪些窗口已物化，
+    而不是让 agent 去猜字段名拼错。
+    """
+    spec = FIELD_BY_NAME.get(name)
+    if spec is not None:
+        return spec
+    matched = _WINDOW_FIELD.match(name)
+    if matched is not None:
+        window = int(matched.group("n"))
+        if window < 1 or window > MAX_WINDOW:
+            raise InvalidArgument(
+                f"指标窗口越界：{name} 的窗口 {window} 不在 1..{MAX_WINDOW}",
+                code="indicator.window_out_of_range",
+                detail={"field": name, "window": window, "max_window": MAX_WINDOW},
+            )
+        family = matched.group("base")
+        available = _FAMILY_WINDOWS.get(family, [])
+        if available:
+            raise InvalidArgument(
+                f"指标 {family} 只物化了窗口 {available}，没有 {window}；"
+                f"需要新窗口请到 analysis/domain/indicators.py 的注册表加一行配置",
+                code="indicator.window_not_registered",
+                detail={"field": name, "family": family, "available_windows": available},
+            )
+    return None
+
+
+if len(P0_FIELD_SPECS) != 45:  # P0 契约：45 项，多一个少一个都要在这里显式改
+    raise RuntimeError(f"P0 字段目录应为 45 项，实际 {len(P0_FIELD_SPECS)}")
+if len({spec.name for spec in FIELD_SPECS}) != len(FIELD_SPECS):
+    raise RuntimeError("字段目录存在重名（P0 与 P1 冲突）")

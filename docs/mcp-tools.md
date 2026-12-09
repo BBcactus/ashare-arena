@@ -277,7 +277,20 @@ DSL 形状（`query` 的内容）：
 
 §三之八的参数边界：
 - **先读 `screen_fields` 再构造 query**：字段名、算子集合、单位都以它为准；`ratio` 一律小数
-  （`0.05` = 5%），`multiple` 是倍数（量比 2.34），`money` 是元。字段目录 45 项（P0）。
+  （`0.05` = 5%），`multiple` 是倍数（量比 2.34），`money` 是元。字段目录 87 项
+  （P0 45 + P1 42；`phase` 参数过滤，缺省只返回 P0）。
+- **P1 指标字段（S8）**：时序窗口与截面排名已注册成普通字段，直接写进 `where`/`order_by`：
+  `ma{n}` / `ema{n}` / `vol_ma{n}`、`vol_mult{n}` / `change_pct_{n}d` / `up_from_low{n}` /
+  `drawdown_from_high{n}`、`box_high{n}` / `box_low{n}` / `box_amp{n}`、`box_days{n}`、
+  `rank_{field}` / `pct_rank_{field}`。窗口 `n ∈ [1,250]`，但只物化了注册表里的窗口
+  （`ma` 5/10/20/60、`vol_mult` 5/10/20/60、`change_pct` 2/10/20/60、箱体/箱体天数 20/60、
+  `up_from_low`/`drawdown_from_high` 20/60）。`vol_mult{n}` = 当日量 ÷ 前 n 日均量（**窗口不含当日**），
+  箱体同理（`box_*` 是「之前横盘」）；`change_pct_{n}d` = `close[t]/close[t-n]-1`，与 `change_pct_1d` 同口径。
+  `volume_ratio` 仍是 **5 日口径**（不动）。`rank_*` = 当日全市场降序并列名次（1=最大，并列同名次），
+  `pct_rank_*` 是 0..1 分位。
+- **P1 的空值也是三值逻辑**：历史不足 `min_bars`、停牌/次新当日无 bar → 字段为 null 并进 `missing`，
+  不会当 0 命中；`box_days_*` 只有「窗口内没有一段振幅达标」才是 0。当日物化没跑时整批 P1 字段
+  返回 `indicator.not_ready`（跑 `python -m scripts.backfill_indicators --apply` 或等 15:32 调度）。
 - `where` 节点只有两种形状：`{"and"|"or"|"not": [节点…]}` 与 `{"field", "op", "value"}`；
   深度 ≤8、节点 ≤200。`op` 取 `= != > >= < <= in not_in between contains`，
   `between` 的 value 是 `[low, high]` 闭区间且要求 low ≤ high；`in/not_in` 是 1..200 项的数组。
@@ -295,8 +308,12 @@ DSL 形状（`query` 的内容）：
   `data.not_ready`（用到的字段当日全空）、`filter.too_strict`（条件太严）→ 再 `screen_explain`。
 - 错误码（都是 HTTP 422，走 gap）：`screen.invalid_field` / `screen.field_unavailable` /
   `screen.invalid_op` / `screen.type_mismatch` / `screen.condition.ambiguous` /
-  `screen.expr.invalid` / `screen.window.out_of_range` / `screen.where.too_large` /
-  `screen.limit.out_of_range` / `screen.group_by.invalid` / `screen.trade_date.not_trading`。
+  `screen.expr.invalid` / `screen.where.too_large` /
+  `screen.limit.out_of_range` / `screen.group_by.invalid` / `screen.trade_date.not_trading` /
+  `indicator.not_ready`（当日 P1 物化未跑）/ `indicator.window_out_of_range`（n 越界 [1,250]）/
+  `indicator.window_not_registered`（n 合法但该族没物化这个窗口，detail 里列可用窗口）。
+  P0 字段没有窗口参数，所以不存在 `screen.window.out_of_range`（设计文档里的占位已由
+  `indicator.window_out_of_range` 承接）。
 
 P0 常见短语 → 条件（自然语言解析在 agent 侧，工具本身只收结构化条件）：
 
@@ -307,6 +324,16 @@ P0 常见短语 → 条件（自然语言解析在 agent 侧，工具本身只�
 | 非 ST | `{"field":"is_st","op":"=","value":false}` |
 | 主板 | `{"field":"board","op":"in","value":["main"]}` |
 | 非 ST 主板次新 | `is_st=false` **且** `board in ["main"]` **且** `list_days >= 60` |
+
+P1 常见短语 → 条件（窗口口径见上）：
+
+| 短语 | 条件 |
+|---|---|
+| 放量突破箱体上沿 | `volume_ratio >= 2` **且** `close > box_high_20`（`box_high_20` 是前 20 根，不含当日）⚠ 字段对字段比较要等 `expr`，当前可写成 `box_amp_20 < 0.15` + `vol_mult_20 >= 2` 的近似 |
+| 20 日均量 2.5~5 倍 | `{"field":"vol_mult_20","op":"between","value":[2.5,5]}` |
+| 横盘 20 天（振幅 <15%） | `box_amp_20 < 0.15` **且** `box_days_20 >= 20` |
+| 缩量回踩 MA5 | `close` 贴近 `ma5`（±2%）**且** `volume <= vol_ma5 * 0.6`（同上，需 `expr`） |
+| 20 日涨幅 > 10% 且量能排名前 100 | `change_pct_20d > 0.10` **且** `rank_vol_mult_20 <= 100` |
 
 ## 四、分析类（打分 + 记）
 

@@ -413,6 +413,22 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         job_names=("index",),
     ),
     _daily(
+        "indicator",
+        "eastmoney",
+        "P1 指标物化",
+        time(15, 32),
+        "kline",
+        description=(
+            "按指标注册表物化均线/量能倍数/箱体等 P1 指标，落 fact_indicator_daily"
+        ),
+        at_min=time(15, 30),
+        job_names=("indicator",),
+        note=(
+            "不新增上游请求：只读当日已落库的 kline_daily（15:30 就绪）与 fact_valuation，"
+            "产物供 screen_query 的 P1 字段直接读列；首启自动回填 60 个交易日"
+        ),
+    ),
+    _daily(
         "sector_flow",
         "eastmoney",
         "板块资金流历史",

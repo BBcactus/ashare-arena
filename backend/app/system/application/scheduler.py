@@ -28,6 +28,11 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import Any
 
+from app.analysis.application.materialize_indicators import (
+    FIRST_RUN_BACKFILL_DAYS,
+    MaterializeIndicators,
+)
+from app.analysis.infrastructure.indicator_repository import SqlIndicatorStore
 from app.core.config import Settings
 from app.marketdata.domain import index_catalog
 from app.marketdata.infrastructure.container import MarketDataContainer
@@ -1075,6 +1080,22 @@ class DataScheduler:
         async def _index() -> dict:
             return await self._sync("index", market, "index")
 
+        async def _indicator() -> dict:
+            """选股指标物化（S8）：15:30 日线就绪后 2 分钟跑当天一天。
+
+            首启（表里还没有当日行）自动回填 60 个交易日；表空/无 bar 时用例返回
+            gap，`_needs_another_round` 不把它当成功，运维在任务页能看到。
+            """
+            async with session_scope() as session:
+                result = await MaterializeIndicators(SqlIndicatorStore(session)).execute(
+                    trade_date=now_cn().date(),
+                    days=1,
+                    backfill_days=FIRST_RUN_BACKFILL_DAYS,
+                )
+            payload = result.to_dict()
+            logger.info("选股指标物化 %s", payload.get("fact") or payload.get("gap"))
+            return payload
+
         async def _lhb() -> dict:
             """龙虎榜：盘后东财陆续发布，17:00–20:00 每 5 分钟轮询一次。
 
@@ -1147,6 +1168,9 @@ class DataScheduler:
             Job("themes", time(15, 21), _themes),
             Job("sector", time(15, 25), _sector),
             Job("index", time(15, 30), _index),
+            # 选股指标物化：日线 15:30 定格后 2 分钟落 fact_indicator_daily，
+            # screen 的 P1 字段（ma/vol_mult/box_*/rank_*）只读它，不在查询时扫窗口。
+            Job("indicator", time(15, 32), _indicator),
             Job("sector-flow", time(15, 40), _sector_flow),
             # 板块成分是「当前状态」快照，变化很慢：每个自然周成功一次即可。
             # 本周尚无成功记录时任一交易日 16:00 之后都可补跑，成功后本周不再跑；

@@ -18,6 +18,9 @@ from app.analysis.domain.screen_fields import (
     DYNAMIC_SECTOR_KEYWORDS,
     FIELD_BY_NAME,
     FIELD_SPECS,
+    INDICATOR_FIELD_SPECS,
+    P0_FIELD_NAMES,
+    P0_FIELD_SPECS,
     FieldSpec,
 )
 from app.shared.kernel.errors import InvalidArgument
@@ -40,10 +43,20 @@ def _error_code(payload: object) -> str:
 # ---------------------------------------------------------------------------
 
 
-def test_field_catalog_has_45_p0_fields() -> None:
-    assert len(FIELD_SPECS) == 45
-    assert len(FIELD_BY_NAME) == 45
-    assert all(spec.phase == "P0" for spec in FIELD_SPECS)
+def test_p0_catalog_has_45_fields() -> None:
+    assert len(P0_FIELD_SPECS) == 45
+    assert len(P0_FIELD_NAMES) == 45
+    assert all(spec.phase == "P0" for spec in P0_FIELD_SPECS)
+
+
+def test_p1_indicator_fields_are_registered_from_registry() -> None:
+    assert INDICATOR_FIELD_SPECS, "P1 指标没有登记进字段目录"
+    for spec in INDICATOR_FIELD_SPECS:
+        assert spec.phase == "P1"
+        assert spec.indicator_type, f"{spec.name} 缺 indicator_type"
+        assert spec.source_tables, f"{spec.name} 没声明来源表"
+        assert spec.min_bars is None or spec.min_bars >= 1
+        assert spec.name in FIELD_BY_NAME
 
 
 def test_phrase_fields_all_exist() -> None:
@@ -63,9 +76,13 @@ def test_board_is_enum_and_ratio_is_decimal_unit() -> None:
 def test_every_field_declares_readable_source() -> None:
     for spec in FIELD_SPECS:
         assert isinstance(spec, FieldSpec)
-        assert spec.source_table and spec.source_column
-        assert spec.label and spec.description
+        assert spec.source_table and spec.label and spec.description
         assert spec.ops, f"{spec.name} 没有可用算子"
+        if spec.source_kind == "cross_section":
+            assert not spec.source_column, f"{spec.name} 是截面计算，不该有物理列"
+            assert spec.source_tables, f"{spec.name} 没声明来源表"
+        else:
+            assert spec.source_column, f"{spec.name} 缺物理列"
 
 
 def test_dynamic_sector_keywords_cover_marketdata_list() -> None:

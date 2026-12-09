@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from typing import Any, Final, NoReturn
 
-from app.analysis.domain.screen_fields import FIELD_BY_NAME, FieldSpec
+from app.analysis.domain.screen_fields import FIELD_BY_NAME, FieldSpec, resolve_field
 from app.shared.kernel.errors import InvalidArgument
 
 TRADE_DATE_FIELD: Final = "trade_date"
@@ -221,7 +221,9 @@ def _parse_condition(raw: dict[str, Any], state: _ParseState) -> Condition:
     if has_expr:
         _fail(
             "screen.expr.invalid",
-            "P0 不开放派生表达式（expr）；请用 screen_fields 里的具体字段，S8 起支持 ma/avg/max 等函数",
+            "自由表达式（expr）尚未开放；S8 已把常用窗口/排名指标登记为字段"
+            "（ma5、vol_mult_20、box_days_20、rank_vol_mult_20…），"
+            "先用 screen_fields(phase='P1') 查字段名",
             expected=sorted(FIELD_BY_NAME),
         )
     if not has_field:
@@ -238,7 +240,7 @@ def _parse_condition(raw: dict[str, Any], state: _ParseState) -> Condition:
             "field 必须是非空字符串",
             expected=sorted(FIELD_BY_NAME),
         )
-    spec = FIELD_BY_NAME.get(name)
+    spec = resolve_field(name)
     if spec is None:
         _fail(
             "screen.invalid_field",
@@ -425,13 +427,13 @@ def _parse_order_by(raw: Any) -> tuple[tuple[str, str], ...]:
                 "order_by 的元素必须是字段名或 {field, dir}",
                 expected=["field", "dir"],
             )
-        if not isinstance(name, str) or name not in FIELD_BY_NAME:
+        spec = resolve_field(name) if isinstance(name, str) else None
+        if spec is None:
             _fail(
                 "screen.invalid_field",
                 f"order_by 引用了未知字段 {name!r}",
                 expected=sorted(FIELD_BY_NAME),
             )
-        spec = FIELD_BY_NAME[name]
         if not spec.sortable:
             _fail(
                 "screen.invalid_field",
@@ -462,7 +464,7 @@ def _parse_group_by(raw: Any) -> tuple[str, ...]:
         )
     result: list[str] = []
     for name in raw:
-        spec = FIELD_BY_NAME.get(name) if isinstance(name, str) else None
+        spec = resolve_field(name) if isinstance(name, str) else None
         if spec is None or not spec.groupable:
             _fail(
                 "screen.group_by.invalid",
@@ -488,7 +490,7 @@ def _parse_include(raw: Any) -> tuple[str, ...]:
         )
     result: list[str] = []
     for name in raw:
-        if not isinstance(name, str) or name not in FIELD_BY_NAME:
+        if not isinstance(name, str) or resolve_field(name) is None:
             _fail(
                 "screen.invalid_field",
                 f"include 引用了未知字段 {name!r}",

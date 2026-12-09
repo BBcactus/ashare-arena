@@ -24,7 +24,9 @@ from sqlalchemy import Date, Integer, column, func, select, table
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analysis.application.screen_query import ScreenUniverse
+from app.analysis.domain.indicators import MATERIALIZED_SPECS, compute_cross_ranks
 from app.analysis.domain.screen_fields import DYNAMIC_SECTOR_KEYWORDS
+from app.analysis.infrastructure.indicator_table import FACT_INDICATOR as _FACT_INDICATOR
 from app.shared.infra.columns import AMOUNT, ID, PRICE, RATIO, TEXT, TZ
 from app.shared.kernel.time import to_cn
 from app.shared.kernel.trading_rules import board_of, limit_pct
@@ -131,6 +133,7 @@ _OPTIONAL_TABLES: tuple[str, ...] = (
     "dim_stock_status_history",
     "sector_member",
     "sector_meta",
+    "fact_indicator_daily",
 )
 
 
@@ -237,6 +240,18 @@ class SqlScreenMarket:
             bars_by_code.setdefault(bar.code, []).append(bar)
 
         existing = await self._existing_tables()
+        indicators: dict[str, Any] = {}
+        if "fact_indicator_daily" in existing:
+            indicators = {
+                row.code: row
+                for row in (
+                    await self._session.execute(
+                        select(_FACT_INDICATOR).where(
+                            _FACT_INDICATOR.c.trade_date == trade_date
+                        )
+                    )
+                ).all()
+            }
         valuation: dict[str, Any] = {}
         if "fact_valuation" in existing:
             valuation = {
@@ -389,9 +404,12 @@ class SqlScreenMarket:
                 st_from_history=status_history.get(security.code),
                 industry=industry_names.get(security.code),
                 concepts=tuple(concepts.get(security.code, ())),
+                indicator=indicators.get(security.code),
             )
             for security in securities
         ]
+        # 截面排名（rank_*/pct_rank_*）依赖当日全市场，查询时算，不落库。
+        compute_cross_ranks(rows)
         availability = {
             "securities": True,
             "kline_daily": market_has_bar,
@@ -403,6 +421,8 @@ class SqlScreenMarket:
             "zb_pool": zb_ready,
             "dt_pool": "dt_pool" in existing,
             "sector_member": {"sector_member", "sector_meta"} <= existing,
+            # 表在 = 字段目录可用；当日有没有物化行由 indicators_ready 单独表达。
+            "fact_indicator_daily": "fact_indicator_daily" in existing,
         }
         return ScreenUniverse(
             trade_date=trade_date,
@@ -410,6 +430,7 @@ class SqlScreenMarket:
             rows=rows,
             availability=availability,
             data_version=_version(trade_date, rows),
+            indicators_ready=bool(indicators),
         )
 
     def _build_row(
@@ -428,6 +449,7 @@ class SqlScreenMarket:
         st_from_history: bool | None,
         industry: str | None,
         concepts: tuple[str, ...],
+        indicator: Any = None,
     ) -> dict[str, Any]:
         close = _as_float(bars[-1].close) if bars else None
         bars_by_date = {bar.trade_date: bar for bar in bars}
@@ -468,7 +490,7 @@ class SqlScreenMarket:
         limit_up = limit_up or zt is not None
         limit_down = limit_down or is_limit_down_pool
 
-        return {
+        row = {
             "code": security.code,
             "name": security.name,
             "board": board,
@@ -531,6 +553,11 @@ class SqlScreenMarket:
             "seal_amount": _as_float(zt.seal_amount) if zt is not None else None,
             "seal_ratio": _as_float(zt.seal_ratio) if zt is not None else None,
         }
+        # P1 指标：物化行缺席（停牌/未物化）一律 null，绝不补 0。
+        for spec in MATERIALIZED_SPECS:
+            raw = getattr(indicator, spec.id) if indicator is not None else None
+            row[spec.id] = _as_int(raw) if spec.dtype == "int" else _as_float(raw)
+        return row
 
 
 def _primary_industry(rows: Sequence[Any]) -> dict[str, str]:

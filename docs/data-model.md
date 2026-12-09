@@ -2380,6 +2380,35 @@ INDEX ix_candidates_date_role  (trade_date, role)
 >
 > **龙虎榜计分（v6，2026-12-08 起）**：`dims.lhb` ≤10。信号取 `lhb_record` 的 **primary** 记录（每票每日一条；「连续三日」等多日榜的 `net_buy` 与 `accum_amount` 是同一条记录的区间累计——区间天数实测 1/2/3 天不等——比值同窗可比）：`net_buy > 0` 且 `net_buy / accum_amount ≥ 5%`（**Decimal 精确比较**）→ +10（满分上限、不做线性），净卖**不扣分**（`LHB_BONUS_MIN=-8` 保留未启用）。评分不读 `lhb_stock_stat` 四净额（`active_net_amt` 恒 NULL、`normal_net_amt` 含 active，相加即双计），候选装配也不再携带四净额（无消费方；要四净额走 `lhb_stock_stat` 直查或 `dragon_tiger_get`）。**三态语义**（`reasons` 可辨）：当日榜未发布（15:35 首评必为此时态）→ 0 分 + 「龙虎榜未发布（截至评分时点）」说明；已发布未上榜 → 真 0、无说明；已上榜 → 比值说明（命中带「加分 +10」；低于阈值的比值**向下截断**到 2 位小数，不会出现「5.00% 未达 5%」；理由按 `lhb_record.reason` 标注窗口——含「连续 / 累计 / 严重异常」的为「连续榜累计」，其余为「单日榜」，原因缺失时按单日处理并注明；只改文案，不改分数与 `ENGINE_VERSION`）。`accum_amount` 缺失/≤0 按 gap 计 0 并说明（adapter 缺额写 0，不得当 0 分母）；`net_buy`/`accum_amount` 为非有限值（NaN/±Infinity 脏数据）时同样按缺失处理走 gap 理由，不得抛异常打挂整轮评分。每日 15:35 `candidate-score` 首评；20:30 `candidate-rescore` 以**存在 primary 行**为已发布判据，并补扫最近 3 个**已发布** LHB 交易日（窗口内已发布且候选 `scored_at` 早于发布时刻才重算）——补扫用该交易日 **15:35 计划首评时点**的 as-of 概念成分快照（`sector_member_snapshot` 里 `as_of <= 交易日 15:35` 的最近一份完整快照；稳定锚点、重复补扫不漂移，不拿当前成分倒填历史日），无快照跳过（`no_snapshot`）、从未评分（`never_scored`）同样跳过（无首评基线，避免无基线补建），补建走 data_repair/人工（仍是当前成分口径，不能用于需要保持原概念维的历史日）；`LHB_BONUS_ENABLED=False` 紧急止血时整体跳过；列表接口的响应 `as_of` 是事实快照时点（当日 15:05），**写库时刻**由 `fact.scored_at`（该日 `max(ingested_at)`）表达，两者分开。
 
+### fact_indicator_daily（P1 通用指标物化表，S8，派生表）
+```
+trade_date      date PK          -- 交易日（按 trade_date 年 RANGE 分区，另有 default 分区兜底）
+code            text PK          -- 6 位代码
+data_version    text NOT NULL    -- 输入 code 集合指纹（sha1 前 16），与行情快照的 data_version 分开记
+computed_at     timestamptz NOT NULL DEFAULT now()
+-- 窗口含扫描日
+ma5 / ma10 / ma20 / ma60                    numeric(18,4)  -- 收盘价简单均值
+ema12 / ema26                               numeric(18,4)  -- 指数移动平均（SMA 起算，alpha=2/(n+1)）
+vol_ma5 / vol_ma10 / vol_ma20 / vol_ma60     numeric(18,4)  -- 成交量均值
+-- 窗口不含扫描日（shift=1）
+vol_mult_5 / vol_mult_10 / vol_mult_20 / vol_mult_60  numeric(14,6)  -- volume[t] / mean(volume[t-N..t-1])
+box_high_20 / box_high_60                   numeric(18,4)  -- max(high[t-N..t-1])
+box_low_20 / box_low_60                     numeric(18,4)  -- min(low[t-N..t-1])
+box_amp_20 / box_amp_60                     numeric(14,6)  -- (box_high-box_low)/box_low
+box_days_20 / box_days_60                   int            -- 以 t-1 结尾、振幅<amp_cap(0.15) 的最长连续天数，无 → 0
+-- 跨扫描日
+change_pct_2d / change_pct_10d / change_pct_20d / change_pct_60d  numeric(14,6)  -- close[t]/close[t-N]-1
+up_from_low_20 / up_from_low_60             numeric(14,6)  -- close[t]/min(close[t-N+1..t])-1
+drawdown_from_high_20 / drawdown_from_high_60  numeric(14,6)  -- close[t]/max(high[t-N+1..t])-1
+PRIMARY KEY (trade_date, code)
+```
+
+> **派生 + 覆盖式**：每日 15:32（`KLINE_READY` 15:30 之后）由 `MaterializeIndicators` 批跑，按 `(trade_date, code)` upsert；首启（当日 0 行且有回填目标）自动回填 60 个交易日。口径与求值全部在注册表 `backend/app/analysis/domain/indicators.py`（加指标 = 加一行配置 + 一个迁移加列），源数据只读 `kline_daily` 不复权原价。
+>
+> **null 语义（硬约束）**：数据不足 `min_bars`、当日无 bar（停牌/未上市）→ 对应列为 NULL，查询侧进 `missing`，**不当 0**；`box_days_*` 是计数指标，只有「窗口内没有满足条件的连续段」才是 0。截面排名（`rank_*` / `pct_rank_*`）不落库，查询时按当日全市场算。
+>
+> **查询只读本表**：`screen_query` 的 P1 字段一律读物化列，不做查询时窗口扫描；当日没跑物化时返回 `indicator.not_ready`（跑 `python -m scripts.backfill_indicators --apply` 或等 15:32 调度）。
+
 ## 9. 策略（strategy，Role 授权对象 / Playbook 打法模板）
 
 > Role 与 Playbook 是**模板/授权对象**，不是运行态；但 agent 与账户的接线**已落地**（item 275 / 账户规则片）：`agent.role` 是运行时交易闸门（`trading` 读取角色的 `kind` / `capabilities` / `trading_enabled`），`agent.playbook_id` 是 agent 的**主打法**（单值，账户未设 `capital_account.playbook_id` 时回退到它，参与 prompt 与下单白名单校验），账户侧 `capital_account.rules` 的 `mandate` / `allowed_playbooks` / `allowed_boards` / `forbidden` 是**该账户**的执行边界（下单闸门按目标账户读，见 `backend/app/trading/application/orders.py:432-488`）。角色上的 mandate / 打法 / 禁买是**开户模板**：`role_name` 建户时回填账户规则，改角色不会自动改存量账户。语义见 `docs/agent-cycle-and-arena.md` §二、`docs/design/account-level-config.md`。
