@@ -111,6 +111,30 @@ AgentIdentityDep = Annotated[AgentIdentity, Depends(require_agent)]
 OwnerDep = Annotated[str, Depends(require_owner)]
 
 
+async def require_owner_identity(identity: AgentIdentityDep) -> AgentIdentity:
+    """「人」这一侧的 agent 身份：用户 JWT 或本地 dev 无凭证兜底；agent apikey 一律 403。
+
+    判据是 `AgentIdentity.is_owner`（`api_key_id is None`）。用户发消息
+    （`POST /chat/messages`、`POST /messages`）会落 `human.directive` 并把被唤醒会话
+    授成 `full`——凭证类型就是权限边界，agent 拿自己的 apikey 调这两个入口等于替
+    自己伪造一条 owner 指令，绕过 held 的时段/每日笔数限制与 `autoexec_enabled=false`
+    （审计 P0-1，item 91）。agent 的回复/回灌走 `POST /chat/messages/agent`，不受影响。
+
+    与 `require_owner`（`X-ZT-Key` 机器通道）不是一回事：这里说的是「人这边的身份」，
+    读接口的 dev 兜底（`api_auth_required=false`）保留，否则本机开发路径全断。
+    """
+    if not identity.is_owner:
+        raise Forbidden(
+            "该接口只接受用户登录凭证（Authorization: Bearer <jwt>）；"
+            "agent apikey 不能发送用户消息",
+            code="auth.forbidden",
+        )
+    return identity
+
+
+OwnerIdentityDep = Annotated[AgentIdentity, Depends(require_owner_identity)]
+
+
 #: owner 通道的 actor 口径与 `require_owner` 一致。拆成两段拼接，避免
 #: `tests/test_labels_inventory.py` 把 `human:owner:main` 当成 `域:资源:动作` 权限点。
 _OWNER_ACTOR = "owner:main"
