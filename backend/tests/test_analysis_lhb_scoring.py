@@ -14,9 +14,11 @@ from typing import Any
 import pytest
 
 from app.analysis.application.scoring import (
+    LHB_BACKFILL_WINDOW_DAYS,
     CandidateSource,
     GetCandidates,
     RefreshCandidates,
+    rescore_candidates_after_lhb,
 )
 from app.analysis.domain import scoring
 from app.analysis.domain.scoring import (
@@ -29,7 +31,7 @@ from app.analysis.domain.scoring import (
     score_row,
 )
 from app.analysis.infrastructure.repository import _lhb_block
-from app.main import rescore_candidates_after_lhb
+from app.shared.kernel.time import to_beijing_iso
 from app.system.domain.data_health import TRADE_DATE_TABLES
 
 DAY = date(2026, 12, 4)
@@ -329,8 +331,12 @@ def test_lhb_block_three_states() -> None:
 class _FakeSource:
     def __init__(self, source: CandidateSource) -> None:
         self._source = source
+        self.load_calls: list[tuple[date, date | None]] = []
 
-    async def load(self, trade_date: date) -> CandidateSource:
+    async def load(
+        self, trade_date: date, *, concept_as_of: date | None = None
+    ) -> CandidateSource:
+        self.load_calls.append((trade_date, concept_as_of))
         return self._source
 
 
@@ -403,79 +409,536 @@ async def test_refresh_published_day_includes_lhb_bonus() -> None:
     assert any("加分 +" in reason for reason in item["reasons"])
 
 
-# ---------------------------------------------------------------- 20:30 守卫
+# ---------------------------------------------------------------- 20:30 重评分 + 晚到补扫
+
+# 场景锚定 2026-12-01→02（真实晚到案例）：T 日榜 T+1 12:46 才落库，T+1 20:30 的任务补分。
+TODAY = date(2026, 12, 2)
+LATE_DAY = date(2026, 12, 1)
+AT_1535 = datetime(2026, 12, 1, 15, 35)
+LATE_INGESTED_AT = datetime(2026, 12, 2, 12, 46)
+RUN_AT = datetime(2026, 12, 2, 20, 30)
 
 
-async def test_rescore_guard_skips_and_keeps_1535_rows_when_lhb_not_landed() -> None:
+class _FakeLhbBackfill:
+    """`LhbBackfillPort` 假实现：按日回答 primary 发布时刻 / 候选评分时刻 / 窗口取日 / 成分快照。
+
+    `published_at` 的值语义与真仓储一致：None = 该日无 primary 行（未发布，**哪怕还有
+    非 primary 行**）。`recent` 按 `before` 过滤并按 `limit` 倒序截断，模拟 SQL 的
+    `DISTINCT trade_date ... WHERE is_primary ORDER BY trade_date DESC LIMIT n`（真仓储只
+    返回已发布日；「非 primary 日」用例直接构造 recent 验证端口契约的防御分支）。
+    `snapshots` 以**交易日期**为键：该交易日 15:35 计划首评时点可用的最近完整概念成分
+    快照日（None = 无快照）——稳定锚点语义与真仓储一致，不随补扫写库时刻漂移（F9）。
+    """
+
+    def __init__(
+        self,
+        *,
+        published_at: dict[date, datetime | None],
+        recent: list[date],
+        scored_at: dict[date, datetime] | None = None,
+        snapshots: dict[date, date] | None = None,
+    ) -> None:
+        self.published_at = published_at
+        self.recent = sorted(recent, reverse=True)
+        self.scored_at: dict[date, datetime] = dict(scored_at or {})
+        self.snapshots: dict[date, date] = dict(snapshots or {})
+        self.recent_calls: list[tuple[date, int]] = []
+        self.published_calls: list[date] = []
+        self.snapshot_calls: list[date] = []
+
+    async def recent_lhb_dates(self, *, before: date, limit: int) -> list[date]:
+        self.recent_calls.append((before, limit))
+        return [day for day in self.recent if day < before][:limit]
+
+    async def lhb_primary_published_at(self, trade_date: date) -> datetime | None:
+        self.published_calls.append(trade_date)
+        return self.published_at.get(trade_date)
+
+    async def candidates_scored_at(self, trade_date: date) -> datetime | None:
+        return self.scored_at.get(trade_date)
+
+    async def concept_snapshot_as_of(self, *, trade_date: date) -> date | None:
+        self.snapshot_calls.append(trade_date)
+        return self.snapshots.get(trade_date)
+
+
+class _RefreshSpy:
+    """`refresh` 假实现：走真实 `RefreshCandidates`（假 source/repo），记录
+    `(day, concept_as_of)`，并在重写后把 `scored_at` 前移——生产里
+    `candidates.ingested_at=now()`，重算后 `scored_at` 自然更新。"""
+
+    def __init__(
+        self, repo: _FakeRepository, backfill: _FakeLhbBackfill, *, run_at: datetime
+    ) -> None:
+        self.repo = repo
+        self.backfill = backfill
+        self.run_at = run_at
+        self.source = _FakeSource(
+            _source(_on_board(Decimal("80000.00"), Decimal("1000000.00")), published=True)
+        )
+        self._refresh = RefreshCandidates(self.source, repo)
+        self.calls: list[tuple[date, date | None]] = []
+
+    async def __call__(
+        self, day: date, *, concept_as_of: date | None = None
+    ) -> dict[str, Any]:
+        self.calls.append((day, concept_as_of))
+        result = await self._refresh.execute(day, concept_as_of=concept_as_of)
+        self.backfill.scored_at[day] = self.run_at
+        return result
+
+
+async def test_rescore_today_landed_refreshes_today() -> None:
+    """当日 primary 已发布：保持既有语义，覆盖重评当日。
+
+    今天**不用**历史成分快照（`concept_as_of=None`，沿用当前成分）：今天就是最新观测日，
+    as-of 快照只用于历史日补扫；条目记录重算前后的 scored_at。
+    """
     repo = _FakeRepository()
-    refresh = RefreshCandidates(_FakeSource(_source(None, published=True)), repo)
-    logs: list[str] = []
+    backfill = _FakeLhbBackfill(
+        published_at={TODAY: datetime(2026, 12, 2, 19, 20)},
+        recent=[],
+        scored_at={TODAY: datetime(2026, 12, 2, 15, 35)},
+    )
+    refresh = _RefreshSpy(repo, backfill, run_at=RUN_AT)
 
-    async def landed(_: date) -> bool:
-        return False
+    result = await rescore_candidates_after_lhb(TODAY, lhb=backfill, refresh=refresh)
+
+    assert [day for day, _ in repo.replaced] == [TODAY]
+    assert refresh.calls == [(TODAY, None)]
+    today = result["days"][0]
+    assert (today["scope"], today["outcome"], today["reason"]) == ("today", "refreshed", "landed")
+    assert today["scored_at_before"] == to_beijing_iso(datetime(2026, 12, 2, 15, 35))
+    assert today["scored_at_after"] == to_beijing_iso(RUN_AT)
+    assert today["scored_at"] == today["scored_at_after"]
+    assert result["refreshed"] == [TODAY.isoformat()]
+    assert result["partial"] is False
+
+
+async def test_rescore_backfills_late_day_even_when_today_unpublished() -> None:
+    """ⓒ 回归：T 日榜 T+1 12:46 才落库 → T+1 20:30 必须把 T 日补上。
+
+    今天的「未发布」不得挡住补扫（旧实现只判今天、skip 后当天不再重试）。
+    T 日候选 scored_at=15:35 < 榜单 ingested_at=12:46（次日），判 stale → 覆盖重算。
+    补扫用该交易日 **15:35 计划首评时点**的 as-of 概念成分快照（F1/F9）：不是当前成分。
+    """
+    repo = _FakeRepository()
+    logs: list[str] = []
+    backfill = _FakeLhbBackfill(
+        published_at={LATE_DAY: LATE_INGESTED_AT},
+        recent=[LATE_DAY],
+        scored_at={LATE_DAY: AT_1535},
+        snapshots={LATE_DAY: LATE_DAY},
+    )
+    refresh = _RefreshSpy(repo, backfill, run_at=RUN_AT)
 
     result = await rescore_candidates_after_lhb(
-        DAY, lhb_landed=landed, refresh=refresh.execute, log_skip=logs.append
+        TODAY, lhb=backfill, refresh=refresh, log=logs.append
     )
 
-    assert result == {
-        "trade_date": DAY.isoformat(),
-        "skipped": "lhb_not_landed",
-        "lhb_landed": False,
-    }
-    assert repo.replaced == []  # 15:35 行一行都不许被改写
-    assert logs and "龙虎榜未落库" in logs[0]
+    assert [day for day, _ in repo.replaced] == [LATE_DAY]
+    assert backfill.scored_at[LATE_DAY] == RUN_AT  # 重写后 scored_at 前移
+    # F9：补扫按交易日 15:35 稳定锚点取快照（端口入参是交易日期），把快照日
+    # 作为 concept_as_of 传给重算——不随候选写库时刻漂移。
+    assert backfill.snapshot_calls == [LATE_DAY]
+    assert refresh.calls == [(LATE_DAY, LATE_DAY)]
+    late = result["days"][1]
+    assert (late["scope"], late["outcome"], late["reason"]) == ("backfill", "refreshed", "stale")
+    assert late["scored"] == 1 and late["saved"] == 1
+    assert any(LATE_DAY.isoformat() in line and "补扫" in line for line in logs)
+    assert any("未发布" in line and "primary" in line for line in logs)
 
 
-async def test_rescore_guard_refreshes_after_lhb_landed() -> None:
+async def test_rescore_backfill_rerun_after_refresh_is_noop() -> None:
+    """幂等：补算后 scored_at 已晚于榜单落库时刻，再跑同一任务不得 delete+insert。"""
     repo = _FakeRepository()
-    refresh = RefreshCandidates(
-        _FakeSource(
-            _source(_on_board(Decimal("80000.00"), Decimal("1000000.00")), published=True)
-        ),
-        repo,
+    backfill = _FakeLhbBackfill(
+        published_at={LATE_DAY: LATE_INGESTED_AT},
+        recent=[LATE_DAY],
+        scored_at={LATE_DAY: AT_1535},
+        snapshots={LATE_DAY: LATE_DAY},
     )
-    seen: list[date] = []
+    refresh = _RefreshSpy(repo, backfill, run_at=RUN_AT)
 
-    async def landed(day: date) -> bool:
-        seen.append(day)
-        return True
+    await rescore_candidates_after_lhb(TODAY, lhb=backfill, refresh=refresh)
+    assert [day for day, _ in repo.replaced] == [LATE_DAY]
 
-    result = await rescore_candidates_after_lhb(DAY, lhb_landed=landed, refresh=refresh.execute)
+    repo.replaced.clear()
+    second = await rescore_candidates_after_lhb(TODAY, lhb=backfill, refresh=refresh)
 
-    assert seen == [DAY]
-    assert result["lhb_landed"] is True
-    assert result["scored"] == 1
-    assert repo.replaced and repo.replaced[0][0] == DAY
+    assert repo.replaced == []
+    late = second["days"][1]
+    assert (late["outcome"], late["reason"]) == ("skipped", "fresh")
 
 
-async def test_rescore_guard_skips_when_rollback_switch_off(
+async def test_rescore_backfill_skips_fresh_day_without_writes() -> None:
+    """未晚到：候选评分晚于榜单入库 → 不重算（no-op，不做无谓 delete+insert）。"""
+    repo = _FakeRepository()
+    backfill = _FakeLhbBackfill(
+        published_at={LATE_DAY: LATE_INGESTED_AT},
+        recent=[LATE_DAY],
+        scored_at={LATE_DAY: datetime(2026, 12, 2, 20, 30)},
+    )
+
+    result = await rescore_candidates_after_lhb(
+        TODAY, lhb=backfill, refresh=_RefreshSpy(repo, backfill, run_at=RUN_AT)
+    )
+
+    assert repo.replaced == []
+    assert backfill.snapshot_calls == []  # fresh 不查成分快照
+    late = result["days"][1]
+    assert (late["outcome"], late["reason"]) == ("skipped", "fresh")
+    assert result["refreshed"] == []
+
+
+async def test_rescore_backfill_non_primary_only_day_is_unpublished_not_rewritten() -> None:
+    """ⓑ 回归：该日只有非 primary 行 → 视为未发布，不重写、结果不得记成功。
+
+    旧实现用 `lhb_landed`（任意一行即真）过门禁，会按「未发布态」重写当日候选并把
+    任务记成功；新口径统一为「存在 primary 行」。
+    """
+    repo = _FakeRepository()
+    logs: list[str] = []
+    backfill = _FakeLhbBackfill(
+        published_at={LATE_DAY: None},  # 假端口按 primary 判据回答：非 primary 行不算发布
+        recent=[LATE_DAY],
+        scored_at={LATE_DAY: AT_1535},
+    )
+
+    result = await rescore_candidates_after_lhb(
+        TODAY, lhb=backfill, refresh=_RefreshSpy(repo, backfill, run_at=RUN_AT),
+        log=logs.append,
+    )
+
+    assert repo.replaced == []
+    late = result["days"][1]
+    assert (late["outcome"], late["reason"]) == ("skipped", "unpublished")
+    assert LATE_DAY.isoformat() not in result["refreshed"]
+    assert any("未发布" in line and "primary" in line for line in logs)
+
+
+async def test_rescore_backfill_skips_day_never_scored() -> None:
+    """补扫日从未评分（scored_at=None）：skip/never_scored，不补建历史候选。
+
+    为什么保持跳过：F9 稳定锚点后，从未评分的日子技术上可选出「假如 15:35 首评」的
+    成分快照，但该日没有首评基线——补建等于新建历史候选行（含非概念维的整体口径），
+    超出「晚到兜底」职责；避免无基线补建，历史新建行走 `system.data_repair` / 人工
+    `scripts.backfill_candidates_ratio`，不在 20:30 任务里静默补建。
+    """
+    repo = _FakeRepository()
+    logs: list[str] = []
+    backfill = _FakeLhbBackfill(
+        published_at={LATE_DAY: LATE_INGESTED_AT}, recent=[LATE_DAY], scored_at={}
+    )
+
+    result = await rescore_candidates_after_lhb(
+        TODAY, lhb=backfill, refresh=_RefreshSpy(repo, backfill, run_at=RUN_AT),
+        log=logs.append,
+    )
+
+    assert repo.replaced == []  # 不补建历史候选
+    late = result["days"][1]
+    assert (late["scope"], late["outcome"], late["reason"]) == (
+        "backfill",
+        "skipped",
+        "never_scored",
+    )
+    assert LATE_DAY.isoformat() not in result["refreshed"]
+    assert backfill.snapshot_calls == []  # never_scored 不问快照（无首评基线，保持跳过）
+    assert any("never_scored" in line or "从未评分" in line for line in logs)
+
+
+async def test_rescore_switch_off_skips_today_and_backfill(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """紧急止血闸关闭时，20:30 任务直接跳过——不重写当日行、不白写「未启用」理由。
-
-    读的是 `app.analysis.domain.scoring` 的模块全局（monkeypatch 同款路径）。
-    """
+    """紧急止血闸关闭时整体跳过（含补扫）——不查端口、不重写任何一日。"""
     from app.analysis.domain import scoring as scoring_module
 
     monkeypatch.setattr(scoring_module, "LHB_BONUS_ENABLED", False)
     repo = _FakeRepository()
-    refresh = RefreshCandidates(_FakeSource(_source(None, published=True)), repo)
-    calls: list[date] = []
+    backfill = _FakeLhbBackfill(
+        published_at={TODAY: RUN_AT, LATE_DAY: LATE_INGESTED_AT},
+        recent=[LATE_DAY],
+        scored_at={LATE_DAY: AT_1535},
+    )
     logs: list[str] = []
 
-    async def landed(day: date) -> bool:
-        calls.append(day)
-        return True
-
     result = await rescore_candidates_after_lhb(
-        DAY, lhb_landed=landed, refresh=refresh.execute, log_skip=logs.append
+        TODAY, lhb=backfill, refresh=_RefreshSpy(repo, backfill, run_at=RUN_AT),
+        log=logs.append,
     )
 
-    assert result == {"trade_date": DAY.isoformat(), "skipped": "lhb_bonus_disabled"}
-    assert repo.replaced == []  # 当日行一行都不许被改写
-    assert calls == []  # 开关先于 landed 判定，连查询都不发
+    assert result == {
+        "trade_date": TODAY.isoformat(),
+        "skipped": "lhb_bonus_disabled",
+        "days": [],
+    }
+    assert repo.replaced == []
+    assert backfill.recent_calls == [] and backfill.published_calls == []
     assert logs and "LHB 计分已关闭" in logs[0]
+
+
+async def test_rescore_backfill_window_leaves_older_late_day_untouched() -> None:
+    """窗口边界：只补扫最近 N 个已发布 LHB 交易日，更早的晚到日不动。"""
+    in_window = [date(2026, 12, 1), date(2026, 11, 28), date(2026, 11, 27)]
+    outside = date(2026, 11, 26)
+    repo = _FakeRepository()
+    backfill = _FakeLhbBackfill(
+        published_at={day: LATE_INGESTED_AT for day in [*in_window, outside]},
+        recent=[*in_window, outside],
+        scored_at={day: AT_1535 for day in [*in_window, outside]},
+        snapshots={day: LATE_DAY for day in in_window},
+    )
+
+    result = await rescore_candidates_after_lhb(
+        TODAY, lhb=backfill, refresh=_RefreshSpy(repo, backfill, run_at=RUN_AT)
+    )
+
+    assert backfill.recent_calls == [(TODAY, LHB_BACKFILL_WINDOW_DAYS)]
+    assert outside not in [day for day, _ in repo.replaced]
+    scanned = {entry["trade_date"] for entry in result["days"] if entry["scope"] == "backfill"}
+    assert scanned == {day.isoformat() for day in in_window}
+    assert all(day.isoformat() in scanned for day, _ in repo.replaced)
+
+
+async def test_rescore_backfill_without_concept_snapshot_skips_day() -> None:
+    """F1：补扫日没有 as-of 概念成分快照 → skip/no_snapshot，不重写（不拿当前成分倒填）。
+
+    没有快照就没有「该交易日 15:35 的成分口径」，重算会把概念维按当前成分改写
+    （实测 12-02 重算 45/73 行 concept 变化）。宁可跳过并点名，等快照回补或人工处理。
+    """
+    repo = _FakeRepository()
+    logs: list[str] = []
+    backfill = _FakeLhbBackfill(
+        published_at={LATE_DAY: LATE_INGESTED_AT},
+        recent=[LATE_DAY],
+        scored_at={LATE_DAY: AT_1535},
+        snapshots={},  # 无该评分时刻的完整快照
+    )
+    refresh = _RefreshSpy(repo, backfill, run_at=RUN_AT)
+
+    result = await rescore_candidates_after_lhb(
+        TODAY, lhb=backfill, refresh=refresh, log=logs.append
+    )
+
+    assert repo.replaced == []
+    assert refresh.calls == []
+    assert backfill.snapshot_calls == [LATE_DAY]
+    late = result["days"][1]
+    assert (late["scope"], late["outcome"], late["reason"]) == (
+        "backfill",
+        "skipped",
+        "no_snapshot",
+    )
+    assert LATE_DAY.isoformat() not in result["refreshed"]
+    assert any("no_snapshot" in line or "快照" in line for line in logs)
+
+
+async def test_rescore_backfill_isolates_day_errors_and_continues() -> None:
+    """F2：某补扫日 refresh 抛异常 → 记 error 条目、继续跑后面的日、任务不抛。
+
+    旧实现异常直接冒泡：调度器每 20s 重跑整个任务，反复重写今天、后面的补扫日永远
+    轮不到（head-of-line）。隔离后单日失败只损失那一天，整体标 partial。
+    """
+    bad_day = LATE_DAY
+    good_day = date(2026, 11, 28)  # 排在 bad_day 之后处理（倒序）
+    logs: list[str] = []
+    backfill = _FakeLhbBackfill(
+        published_at={bad_day: LATE_INGESTED_AT, good_day: LATE_INGESTED_AT},
+        recent=[bad_day, good_day],
+        scored_at={bad_day: AT_1535, good_day: AT_1535},
+        snapshots={bad_day: LATE_DAY, good_day: LATE_DAY},
+    )
+    refreshed: list[date] = []
+
+    async def refresh(day: date, *, concept_as_of: date | None = None) -> dict[str, Any]:
+        if day == bad_day:
+            raise RuntimeError("boom")
+        refreshed.append(day)
+        backfill.scored_at[day] = RUN_AT
+        return {"trade_date": day.isoformat(), "scored": 1, "saved": 1, "gap": None}
+
+    result = await rescore_candidates_after_lhb(
+        TODAY, lhb=backfill, refresh=refresh, log=logs.append
+    )
+
+    assert refreshed == [good_day]  # 后面的日照常处理
+    bad_entry = next(e for e in result["days"] if e["trade_date"] == bad_day.isoformat())
+    assert (bad_entry["scope"], bad_entry["outcome"], bad_entry["reason"]) == (
+        "backfill",
+        "error",
+        "error",
+    )
+    assert bad_entry["error"] == "RuntimeError: boom"
+    good_entry = next(e for e in result["days"] if e["trade_date"] == good_day.isoformat())
+    assert (good_entry["outcome"], good_entry["reason"]) == ("refreshed", "stale")
+    assert result["refreshed"] == [good_day.isoformat()]
+    assert result["partial"] is True
+    assert any(bad_day.isoformat() in line and "RuntimeError" in line for line in logs)
+
+
+async def test_rescore_today_error_does_not_block_backfill() -> None:
+    """F2：今天 refresh 抛异常同样隔离——记 error 条目，补扫照常进行。"""
+    backfill = _FakeLhbBackfill(
+        published_at={TODAY: RUN_AT, LATE_DAY: LATE_INGESTED_AT},
+        recent=[LATE_DAY],
+        scored_at={LATE_DAY: AT_1535},
+        snapshots={LATE_DAY: LATE_DAY},
+    )
+
+    async def refresh(day: date, *, concept_as_of: date | None = None) -> dict[str, Any]:
+        if day == TODAY:
+            raise RuntimeError("today boom")
+        backfill.scored_at[day] = RUN_AT
+        return {"trade_date": day.isoformat(), "scored": 1, "saved": 1, "gap": None}
+
+    result = await rescore_candidates_after_lhb(TODAY, lhb=backfill, refresh=refresh)
+
+    today_entry = next(e for e in result["days"] if e["trade_date"] == TODAY.isoformat())
+    assert (today_entry["scope"], today_entry["outcome"], today_entry["reason"]) == (
+        "today",
+        "error",
+        "error",
+    )
+    assert today_entry["error"] == "RuntimeError: today boom"
+    assert result["refreshed"] == [LATE_DAY.isoformat()]  # 补扫不被今天的异常拖住
+    assert result["partial"] is True
+
+
+async def test_rescore_gap_results_are_not_reported_as_refreshed() -> None:
+    """F3：`RefreshCandidates` 返回 gap（未写库）→ outcome=gap，不进 refreshed。
+
+    gap = 当日 emotion_daily/涨停池未就绪，一行都没写；旧实现仍记 refreshed 并在日志写
+    「覆盖重算 0 行」，把「数据未就绪」表达成「已重算」。今天与补扫两支都要如实标注。
+    """
+    gap = "当日 emotion_daily 未就绪（涨停池/情绪需 15:05 后计算），候选池未生成"
+    logs: list[str] = []
+    backfill = _FakeLhbBackfill(
+        published_at={TODAY: RUN_AT, LATE_DAY: LATE_INGESTED_AT},
+        recent=[LATE_DAY],
+        scored_at={LATE_DAY: AT_1535},
+        snapshots={LATE_DAY: LATE_DAY},
+    )
+
+    async def refresh(day: date, *, concept_as_of: date | None = None) -> dict[str, Any]:
+        return {"trade_date": day.isoformat(), "scored": 0, "saved": 0, "gap": gap}
+
+    result = await rescore_candidates_after_lhb(
+        TODAY, lhb=backfill, refresh=refresh, log=logs.append
+    )
+
+    today_entry = result["days"][0]
+    assert (today_entry["outcome"], today_entry["reason"]) == ("gap", "gap")
+    assert today_entry["gap"] == gap
+    late_entry = result["days"][1]
+    assert (late_entry["outcome"], late_entry["reason"]) == ("gap", "gap")
+    assert late_entry["gap"] == gap
+    assert result["refreshed"] == []
+    assert result["partial"] is False  # gap 不是异常
+    assert any(gap in line for line in logs)  # 日志点名 gap 文案
+
+
+# ---------------------------------------------------------------- 全盘失败可见性（F10）
+
+
+async def test_rescore_all_attempted_days_failing_returns_failure() -> None:
+    """F10：今天与补扫日**全部**重算失败 → 结果带 `failure`，调度器记 error。
+
+    按日隔离不能把系统性失败掩盖成任务的 ok：daily 任务的调度器只消费 `failure`
+    （`_terminal_failure`），不读 `partial`。全部尝试日都 error 时必须给顶层 failure；
+    `_run` 先置 `_done` 再读 failure，因此记 error 且**不会** 20s 重跑（F2 隔离语义不变）。
+    """
+    backfill = _FakeLhbBackfill(
+        published_at={TODAY: RUN_AT, LATE_DAY: LATE_INGESTED_AT},
+        recent=[LATE_DAY],
+        scored_at={LATE_DAY: AT_1535},
+        snapshots={LATE_DAY: LATE_DAY},
+    )
+
+    async def refresh(day: date, *, concept_as_of: date | None = None) -> dict[str, Any]:
+        raise RuntimeError("systemic boom")
+
+    result = await rescore_candidates_after_lhb(TODAY, lhb=backfill, refresh=refresh)
+
+    assert result["partial"] is True
+    assert result["refreshed"] == []
+    assert result["failure"] == "全部 2 个候选重算日失败（partial 见 days）"
+    assert [entry["outcome"] for entry in result["days"]] == ["error", "error"]
+
+
+async def test_rescore_single_attempted_day_failing_returns_failure() -> None:
+    """F10：今天未发布、唯一尝试的补扫日失败 → 全部尝试日（1 个）都是 error → failure。"""
+    backfill = _FakeLhbBackfill(
+        published_at={LATE_DAY: LATE_INGESTED_AT},
+        recent=[LATE_DAY],
+        scored_at={LATE_DAY: AT_1535},
+        snapshots={LATE_DAY: LATE_DAY},
+    )
+
+    async def refresh(day: date, *, concept_as_of: date | None = None) -> dict[str, Any]:
+        raise RuntimeError("boom")
+
+    result = await rescore_candidates_after_lhb(TODAY, lhb=backfill, refresh=refresh)
+
+    assert result["failure"] == "全部 1 个候选重算日失败（partial 见 days）"
+    assert [entry["outcome"] for entry in result["days"]] == ["skipped", "error"]
+
+
+async def test_rescore_mixed_success_keeps_partial_without_failure() -> None:
+    """F10：混合成功/失败 → partial=True、**不**加 failure（单日失败不升级为任务级错误）。"""
+    backfill = _FakeLhbBackfill(
+        published_at={TODAY: RUN_AT, LATE_DAY: LATE_INGESTED_AT},
+        recent=[LATE_DAY],
+        scored_at={LATE_DAY: AT_1535},
+        snapshots={LATE_DAY: LATE_DAY},
+    )
+
+    async def refresh(day: date, *, concept_as_of: date | None = None) -> dict[str, Any]:
+        if day == LATE_DAY:
+            raise RuntimeError("boom")
+        return {"trade_date": day.isoformat(), "scored": 1, "saved": 1, "gap": None}
+
+    result = await rescore_candidates_after_lhb(TODAY, lhb=backfill, refresh=refresh)
+
+    assert result["partial"] is True
+    assert result["refreshed"] == [TODAY.isoformat()]
+    assert "failure" not in result
+
+
+async def test_rescore_today_success_backfill_all_failing_keeps_partial_only() -> None:
+    """F10：今天成功 + 补扫全失败 → partial=True、不加 failure（有成功日即非全盘失败）。"""
+    backfill = _FakeLhbBackfill(
+        published_at={TODAY: RUN_AT, LATE_DAY: LATE_INGESTED_AT},
+        recent=[LATE_DAY],
+        scored_at={LATE_DAY: AT_1535},
+        snapshots={LATE_DAY: LATE_DAY},
+    )
+
+    async def refresh(day: date, *, concept_as_of: date | None = None) -> dict[str, Any]:
+        if day == LATE_DAY:
+            raise RuntimeError("boom")
+        return {"trade_date": day.isoformat(), "scored": 1, "saved": 1, "gap": None}
+
+    result = await rescore_candidates_after_lhb(TODAY, lhb=backfill, refresh=refresh)
+
+    assert result["partial"] is True
+    assert result["refreshed"] == [TODAY.isoformat()]
+    assert "failure" not in result
+
+
+async def test_rescore_all_skipped_has_no_failure() -> None:
+    """F10：「至少尝试了一个日」才判 failure——全部跳过（无重算）不得记失败。"""
+    backfill = _FakeLhbBackfill(published_at={}, recent=[], scored_at={})
+
+    async def refresh(day: date, *, concept_as_of: date | None = None) -> dict[str, Any]:
+        raise AssertionError("不应重算任何一天")
+
+    result = await rescore_candidates_after_lhb(TODAY, lhb=backfill, refresh=refresh)
+
+    assert result["partial"] is False
+    assert result["refreshed"] == []
+    assert "failure" not in result
+    assert [entry["outcome"] for entry in result["days"]] == ["skipped"]
 
 
 # ---------------------------------------------------------------- 新鲜度（as_of / scored_at）

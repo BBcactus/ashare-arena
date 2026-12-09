@@ -27,17 +27,22 @@ PROJECTIONS = [
     (repository._LHB_RECORD, models.LhbRecord),
     (repository._SECTOR_MEMBER, models.SectorMember),
     (repository._SECTOR_META, models.SectorMeta),
+    (repository._SECTOR_SNAPSHOT_BATCH, models.SectorMemberSnapshotBatch),
+    (repository._SECTOR_SNAPSHOT_MEMBER, models.SectorMemberSnapshot),
     (pattern_repository._KLINE_DAILY, models.KlineDaily),
     (pattern_repository._SECURITIES, models.Security),
     (pattern_repository._ZT_POOL, models.ZtPool),
 ]
 
-#: 当前投影列总数（repository 35 + pattern 17）。列数变化时同步更新——防止投影悄悄
+#: 当前投影列总数（repository 45 + pattern 17）。列数变化时同步更新——防止投影悄悄
 #: 缩列/漏登记后本用例静默变空转。P17 龙虎榜计分新增 `_LHB_RECORD`（6 列，含 ORDER BY 用的
 #: `trade_id`）；P17 修复轮把 `_LHB_STOCK_STAT` 从 6 列缩到 2 列（四净额无消费方，
 #: 只留存在性判据）：49 → 54 → 51；item 60 给 `_LHB_RECORD` 补 `reason`（评分理由的
-#: 窗口判据，不参与计分）：51 → 52。
-EXPECTED_PROJECTED_COLUMNS = 52
+#: 窗口判据，不参与计分）：51 → 52；LHB 晚到补扫给 `_LHB_RECORD` 补 `ingested_at`
+#: （primary 发布的 max(ingested_at) 作新鲜度基线）：52 → 53；补扫评审修复轮补
+#: `_SECTOR_SNAPSHOT_BATCH`（6 列）/ `_SECTOR_SNAPSHOT_MEMBER`（3 列），历史日概念维
+#: 按交易日 15:35 计划首评时点的 as-of 成分快照重建（F9 稳定锚点）：53 → 62。
+EXPECTED_PROJECTED_COLUMNS = 62
 
 
 def _type_signature(type_: Any) -> tuple[str, str, int | None, int | None, bool | None]:

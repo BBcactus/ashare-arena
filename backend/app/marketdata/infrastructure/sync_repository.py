@@ -1289,11 +1289,22 @@ class SqlSyncRepository:
 
         `conflict_columns` 给出主键列时走 `ON CONFLICT DO UPDATE`（顺带日期：只以本批出现
         的键覆盖旧行）；为 None 时是普通 INSERT（目标日期：整日刚删过，本就不该冲突）。
+
+        冲突更新的 `WHERE` 只在**业务列**（本批插入列中除冲突键与 ``ingested_at`` 外的
+        任一列）``IS DISTINCT FROM`` 现有值时才生效：重放同内容撞主键时整行（含
+        ``ingested_at``）保持原值，不推进发布时刻（``lhb_primary_published_at`` 取
+        primary 行的 ``max(ingested_at)``，被重放推进会让已纳入过的历史日再次判 stale、
+        被 20:30 补扫整行重写）；内容真的变化才更新并推进 ``ingested_at``。
         """
         for chunk in _chunks(rows):
             self._assert_transaction_unchanged(transaction, label="lhb")
             stmt = insert(table).values(chunk)
             if conflict_columns is not None:
+                business_columns = [
+                    col
+                    for col in chunk[0]
+                    if col not in conflict_columns and col != "ingested_at"
+                ]
                 stmt = stmt.on_conflict_do_update(
                     index_elements=list(conflict_columns),
                     set_={
@@ -1301,6 +1312,14 @@ class SqlSyncRepository:
                         for col in chunk[0]
                         if col not in conflict_columns
                     },
+                    where=or_(
+                        *(
+                            getattr(table, col).is_distinct_from(stmt.excluded[col])
+                            for col in business_columns
+                        )
+                    )
+                    if business_columns
+                    else None,
                 )
             await self._session.execute(stmt)
             self._assert_transaction_unchanged(transaction, label="lhb")

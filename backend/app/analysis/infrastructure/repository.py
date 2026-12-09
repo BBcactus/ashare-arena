@@ -8,11 +8,11 @@ from sqlalchemy import Boolean, Date, Integer, column, delete, func, select, tab
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.analysis.application.scoring import CandidateSource
+from app.analysis.application.scoring import LHB_BACKFILL_ANCHOR_TIME, CandidateSource
 from app.analysis.domain.scoring import is_scoring_concept
 from app.analysis.infrastructure.models import CandidateRow
 from app.shared.infra.columns import AMOUNT, RATIO, TEXT, TZ
-from app.shared.kernel.time import to_cn
+from app.shared.kernel.time import combine_cn, to_cn
 
 #: 概念成员上限：超过它的概念是「选股标签」而不是题材（专精特新 1253 只、
 #: 央国企改革 1451 只、新能源车 726 只仍算题材），不参与主线共振计分。
@@ -82,6 +82,8 @@ _LHB_RECORD = table(
     column("accum_amount", AMOUNT),
     column("reason", TEXT),
     column("is_primary", Boolean),
+    # 补扫窗口的新鲜度判据（`SqlLhbBackfillRepository`）：primary 行的入库时刻。
+    column("ingested_at", TZ),
 )
 _SECTOR_MEMBER = table(
     "sector_member",
@@ -93,6 +95,26 @@ _SECTOR_META = table(
     column("board_code", TEXT),
     column("kind", TEXT),
     column("board_name", TEXT),
+)
+# 历史日的 as-of 成分快照（`sector_member_snapshot_batch` 元数据 + `sector_member_snapshot`
+# 成员明细）：补扫重算历史日时概念维必须用「交易日 15:35 计划首评时点的观测」，禁止用
+# 当前 sector_member 倒填（模型注释与 `marketdata.domain.sector_history` 的口径；写入口
+# `snapshot_sector_members` 在同一事务里落 batch + 明细）。`expected_boards` 是写入时该
+# kind 的板块总数，用于完整性判定（同 kind 下所有行一致且板块数 = 该值才算完整快照）。
+_SECTOR_SNAPSHOT_BATCH = table(
+    "sector_member_snapshot_batch",
+    column("board_code", TEXT),
+    column("snapshot_date", Date),
+    column("board_name", TEXT),
+    column("kind", TEXT),
+    column("expected_boards", Integer),
+    column("as_of", TZ),
+)
+_SECTOR_SNAPSHOT_MEMBER = table(
+    "sector_member_snapshot",
+    column("board_code", TEXT),
+    column("snapshot_date", Date),
+    column("code", TEXT),
 )
 
 
@@ -129,7 +151,9 @@ class SqlCandidateSource:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def load(self, trade_date: date) -> CandidateSource | None:
+    async def load(
+        self, trade_date: date, *, concept_as_of: date | None = None
+    ) -> CandidateSource | None:
         max_board = await self._session.scalar(
             select(_EMOTION_DAILY.c.max_board).where(_EMOTION_DAILY.c.trade_date == trade_date)
         )
@@ -200,7 +224,9 @@ class SqlCandidateSource:
 
         rows: list[dict[str, Any]] = []
         sector_counts: dict[str, int] = {}
-        concepts, concept_counts = await self._load_concepts({stock.code for stock in pool})
+        concepts, concept_counts = await self._load_concepts(
+            {stock.code for stock in pool}, concept_as_of=concept_as_of
+        )
         for stock in pool:
             theme = themes.get(stock.code)
             # zt_pool.sector 缺失时用个股题材里的行业兜底（题材表按代码+交易日一一对应）。
@@ -241,20 +267,27 @@ class SqlCandidateSource:
         )
 
     async def _load_concepts(
-        self, pool_codes: set[str]
+        self, pool_codes: set[str], *, concept_as_of: date | None = None
     ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:
         """当日涨停票的概念归属（每票最强前 3）与各概念涨停家数。
 
-        一次查 ``sector_member``（kind=concept）在内存里聚合，不做 N+1：候选池约 190 只、
+        一次查成分（kind=concept）在内存里聚合，不做 N+1：候选池约 190 只、
         每票 20–45 个概念，单独查是 190 次往返。归属用静态成员快照，与当日涨停池求交，
         得到「该概念今天有几家涨停」。
+
+        ``concept_as_of`` 给定时走历史日的 **as-of 成分快照**（``sector_member_snapshot``
+        JOIN ``sector_member_snapshot_batch``，``snapshot_date = concept_as_of AND
+        kind='concept'``）——补扫重算历史日必须用交易日 15:35 计划首评时点的观测成分
+        （稳定锚点，见 ``LHB_BACKFILL_ANCHOR_TIME``），否则跨过成分周更后概念维会被
+        当前名单静默改写。None = 当前 ``sector_member`` + ``sector_meta``
+        （15:35 首评与今天 20:30 重评的既有语义）。
 
         两条过滤：``is_scoring_concept`` 过滤动态/宽基/资金风格；成分超过
         ``CONCEPT_MAX_MEMBERS`` 的板块当「选股标签」处理（专精特新 1253 只、
         央国企改革 1451 只），不然它们会长期占据「当日最强概念」，把真实题材压下去。
         """
-        members = (
-            await self._session.execute(
+        if concept_as_of is None:
+            stmt = (
                 select(
                     _SECTOR_MEMBER.c.board_code,
                     _SECTOR_MEMBER.c.code,
@@ -263,7 +296,27 @@ class SqlCandidateSource:
                 .join(_SECTOR_META, _SECTOR_META.c.board_code == _SECTOR_MEMBER.c.board_code)
                 .where(_SECTOR_META.c.kind == "concept")
             )
-        ).all()
+        else:
+            stmt = (
+                select(
+                    _SECTOR_SNAPSHOT_MEMBER.c.board_code,
+                    _SECTOR_SNAPSHOT_MEMBER.c.code,
+                    _SECTOR_SNAPSHOT_BATCH.c.board_name,
+                )
+                .join(
+                    _SECTOR_SNAPSHOT_BATCH,
+                    (_SECTOR_SNAPSHOT_BATCH.c.board_code == _SECTOR_SNAPSHOT_MEMBER.c.board_code)
+                    & (
+                        _SECTOR_SNAPSHOT_BATCH.c.snapshot_date
+                        == _SECTOR_SNAPSHOT_MEMBER.c.snapshot_date
+                    ),
+                )
+                .where(
+                    _SECTOR_SNAPSHOT_BATCH.c.snapshot_date == concept_as_of,
+                    _SECTOR_SNAPSHOT_BATCH.c.kind == "concept",
+                )
+            )
+        members = (await self._session.execute(stmt)).all()
 
         names: dict[str, str] = {}
         board_members: dict[str, list[str]] = {}
@@ -293,6 +346,102 @@ class SqlCandidateSource:
             items.sort(key=lambda item: (-item["hits"], item["board_code"]))
             del items[3:]
         return by_code, concept_counts
+
+
+async def _candidate_scored_at(session: AsyncSession, trade_date: date) -> datetime | None:
+    """该日候选的写库时刻（``max(candidates.ingested_at)``）；None = 该日尚无候选行。
+
+    补扫的新鲜度判据（``SqlLhbBackfillRepository.candidates_scored_at``）与
+    ``GetCandidates`` 的 ``fact.scored_at``（``SqlCandidateRepository.scored_at``）必须
+    永远同口径——两处只允许有这一个实现。
+    """
+    return await session.scalar(
+        select(func.max(CandidateRow.ingested_at)).where(CandidateRow.trade_date == trade_date)
+    )
+
+
+class SqlLhbBackfillRepository:
+    """20:30 晚到补扫的只读事实源（`LhbBackfillPort` 的 SQL 实现）。
+
+    跨域只读 ``lhb_record`` / ``sector_member_snapshot*`` 走本文件顶部的 `table()` 投影
+    （不 import marketdata ORM）；``candidates`` 是本域表，直接用 ``CandidateRow``。
+
+    「已发布」与评分侧同一判据——**存在 primary 行**：`lhb_primary_published_at`
+    只看 ``is_primary=true``，某日只剩非 primary 行时返回 None（未发布），补扫不会
+    拿「任意行 landed」把它重写成未发布态。
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def recent_lhb_dates(self, *, before: date, limit: int) -> list[date]:
+        """最近 limit 个**已发布**（存在 primary 行）的 LHB 交易日，严格早于 before、倒序。
+
+        只数已发布日：只有非 primary 行的日期不占窗口位（评分侧同样不认它已发布），
+        否则它会挤掉一个真实交易日、却在补扫时以 ``unpublished`` 空转。
+        """
+        stmt = (
+            select(_LHB_RECORD.c.trade_date)
+            .where(
+                _LHB_RECORD.c.trade_date < before,
+                _LHB_RECORD.c.is_primary.is_(True),
+            )
+            .distinct()
+            .order_by(_LHB_RECORD.c.trade_date.desc())
+            .limit(limit)
+        )
+        return list((await self._session.execute(stmt)).scalars().all())
+
+    async def lhb_primary_published_at(self, trade_date: date) -> datetime | None:
+        """该日榜单发布时刻 = primary 记录 ``max(ingested_at)``；None = 未发布。
+
+        用 primary 行的最晚入库时刻做新鲜度基线：评分只读 primary 行，非 primary
+        行晚到不会改变分数，不应触发重算。
+        """
+        return await self._session.scalar(
+            select(func.max(_LHB_RECORD.c.ingested_at)).where(
+                _LHB_RECORD.c.trade_date == trade_date,
+                _LHB_RECORD.c.is_primary.is_(True),
+            )
+        )
+
+    async def candidates_scored_at(self, trade_date: date) -> datetime | None:
+        """该日候选的写库时刻（``max(ingested_at)``）；None = 该日尚无候选行。"""
+        return await _candidate_scored_at(self._session, trade_date)
+
+    async def concept_snapshot_as_of(self, *, trade_date: date) -> date | None:
+        """该交易日 **15:35 计划首评时点**可用的最近一份**完整**概念成分快照的
+        ``snapshot_date``。
+
+        锚点是 ``combine_cn(trade_date, LHB_BACKFILL_ANCHOR_TIME)``（Asia/Shanghai
+        墙上时间），不是候选写库时刻 ``scored_at``：补扫覆盖写会把 ``scored_at`` 推进到
+        补扫时刻，拿它当锚点会让第二次补扫选到期间新归档的周更快照、再次改写历史日
+        概念维（F9：稳定锚点，重复补扫选同一份快照）。同一天 16:00 后才归档的周更快照
+        ``as_of > 15:35`` 不可选——15:35 的首评在事实上观测不到它。
+
+        完整性口径同 `marketdata.domain.sector_history.local_sector_water`：同一
+        ``snapshot_date``、kind=concept 的 batch 行 ``expected_boards`` 全部一致，
+        且 concept 板块数 = 该值（>0）。上游分批刷新成分的中途（各行 expected 不一致 /
+        板块行不齐）不可选，继续往更早找；全都不完整 → None（补扫跳过，不拿当前成分倒填）。
+        batch 行与成员明细在同一事务写入（见 `snapshot_sector_members`），batch 完整
+        即代表明细可用。
+        """
+        anchor = combine_cn(trade_date, LHB_BACKFILL_ANCHOR_TIME)
+        expected = func.max(_SECTOR_SNAPSHOT_BATCH.c.expected_boards)
+        stmt = (
+            select(_SECTOR_SNAPSHOT_BATCH.c.snapshot_date)
+            .where(
+                _SECTOR_SNAPSHOT_BATCH.c.kind == "concept",
+                _SECTOR_SNAPSHOT_BATCH.c.as_of <= anchor,
+            )
+            .group_by(_SECTOR_SNAPSHOT_BATCH.c.snapshot_date)
+            .having(expected > 0)
+            .having(func.count() == expected)
+            .having(func.min(_SECTOR_SNAPSHOT_BATCH.c.expected_boards) == expected)
+            .order_by(_SECTOR_SNAPSHOT_BATCH.c.snapshot_date.desc())
+            .limit(1)
+        )
+        return await self._session.scalar(stmt)
 
 
 class SqlCandidateRepository:
@@ -335,12 +484,9 @@ class SqlCandidateRepository:
         15:35 首评与 20:30 LHB 重评分写的是同一批行，取 max 即最后一次重算时间。
         供用例填写 ``fact.scored_at``（表达「这份结果是什么时候算的」）；``as_of`` 仍是
         事实快照时点 ``snapshot_as_of(day, ZT_POOL_READY)``，两者不可互相冒充。
+        与补扫的新鲜度判据共用 ``_candidate_scored_at``（同口径，F7）。
         """
-        return await self._session.scalar(
-            select(func.max(CandidateRow.ingested_at)).where(
-                CandidateRow.trade_date == trade_date
-            )
-        )
+        return await _candidate_scored_at(self._session, trade_date)
 
     async def commit(self) -> None:
         await self._session.commit()
