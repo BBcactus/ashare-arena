@@ -504,6 +504,27 @@ def _render_switch(payload: dict[str, Any]) -> tuple[str, str]:
     return title, clip(_text(payload, "reason", "message"), SUMMARY_MAX)
 
 
+def _render_auction_settled(payload: dict[str, Any]) -> tuple[str, str]:
+    """竞价结算：标题带代码与开盘价；摘要带竞价量额与成交结果。"""
+    code = _text(payload, "code")
+    open_price = _text(payload, "open_price")
+    status = _text(payload, "status")
+    title = f"竞价结算 · {code}" + (f" 开盘 {open_price}" if open_price else "")
+    if status == "gap":
+        return clip(title, TITLE_MAX), "开盘价缺失，竞价单转 09:30 连续竞价"
+    volume = _text(payload, "auction_volume")
+    amount = _text(payload, "auction_amount")
+    filled = _text(payload, "filled_qty")
+    return clip(title, TITLE_MAX), clip(
+        _join(
+            f"竞价量 {volume} 股" if volume else "",
+            f"竞价额 {amount} 元" if amount else "",
+            f"成交 {filled} 股" if filled else "",
+        ),
+        SUMMARY_MAX,
+    )
+
+
 def _render_agent_lifecycle(
     event_type: str, payload: dict[str, Any]
 ) -> tuple[str, str]:
@@ -542,6 +563,7 @@ _RENDERERS: dict[str, Renderer] = {
     "trading.order_expired": lambda p: _render_order(p, "收盘废单"),
     "trading.order_rejected": _render_rejected,
     "trading.order_triggered": _render_triggered,
+    "trading.auction_settled": _render_auction_settled,
     "agent.agenda_due": _render_agenda_due,
     "agent.self_trigger": _render_self_trigger,
     "human.directive": _render_directive,

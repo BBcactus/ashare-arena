@@ -30,6 +30,7 @@ from app.trading.domain.models import (
     Account,
     AccountBinding,
     AuctionSettlement,
+    AuctionSnapshot,
     BookView,
     LedgerEntry,
     Order,
@@ -273,8 +274,13 @@ class TradingRepository(Protocol):
         09:30 matcher 兜底用：结算漏跑 / 开盘价 gap 时，竞价单不能永远卡在 pending。
         """
 
-    async def get_auction_price(self, trade_date: date, code: str) -> Decimal | None:
-        """`auction_daily.auction_price`（09:25 采集的真实开盘价）；没有返回 None。"""
+    async def get_auction_snapshot(
+        self, trade_date: date, code: str
+    ) -> AuctionSnapshot | None:
+        """`auction_daily` 的 09:25 竞价结果（开盘价 + 竞价量额）；没有返回 None。
+
+        量额缺失时字段为 `None`，不要用 0 冒充。`price<=0` 视为没有开盘价。
+        """
 
     async def get_auction_settlement(
         self, trade_date: date, code: str

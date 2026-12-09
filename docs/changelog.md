@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：集合竞价 S3——agent 侧收口（MCP 文案 / session 字段 / auction_get 语义 / 竞价结算事件）（2026-12-09）
+
+- **MCP 文案**：服务器说明与 `order_place` / `order_cancel` 原来写「集合竞价不能下单；撤单任何时候都可以」，与 S1+S2 的真实行为相反。改为五段口径：09:15–09:20 可挂可撤；09:20–09:25 可挂**不可撤**；09:25 以开盘价一次性撮合（成交价=开盘价，不是限价）；09:25–09:30 可挂可撤但不撮合（平台暂存，9:30 统一转连续竞价）；14:57–15:00 收盘竞价暂不撮合、不可撤。`held` 仍只在连续竞价自主下单（价格未定不自主），owner 直接指令（full）可参与竞价。错误码表补 `order.auction_cancel_locked` 与 `order.closing_auction_cancel_locked`，两把撤单锁各自给「不要重试」的处置。
+- **`market/session` 三字段**：`phase` / `can_place` / `can_cancel` 直接取 `trading/domain/session.order_window`，API 层不再写第二套 `if 9:20`；休市日 `phase="closed"`、两个 `can_*` 恒 false（否则周六 10:00 会报 `morning`，对 agent 是可执行的错误信号）。REST 与 agent 时间语境共用同一事实。
+- **`trading.auction_settled` 事件**：09:25 结算后按**挂了竞价单的账户**逐个发布（同票多账户各一条）。按票广播会经 `SqlAccountAudience` 唤醒全市场，故 payload 带 `account_id` 让受众收敛到绑定账户；`status=gap` 也发一条，agent 明确知道开盘价缺失、9:30 转连续竞价，而不是把 0 当成交价。payload 带 `open_price / auction_volume / auction_amount / filled_orders / filled_qty / source`，唤醒上下文直接给结论，省一次 `auction_get`。`DEFAULT_SUBSCRIPTIONS` 默认订阅；迁移 `20261280_auction_settled_wake` 给仍在收 `trading.order_filled` 的 active agent 回填（已静默的 agent 不加噪）。
+- **`auction_get` 语义**：描述明确 09:25 后 `auction_price` 就是当日开盘价、不要当实时价（盘中现价用 `quote_get`）；单票返回加 `open_price` 别名（顶层 + 行内），保留 `auction_price` 兼容老调用方。为此 `get_auction_price` 端口换成 `get_auction_snapshot`，一次取回价格 + 量额，结算与唤醒共用。
+- **规则文档**：`trading-rules-reference.md` 修正三处错误——沪市 2018 年起 14:57–15:00 也是收盘集合竞价（原文写「沪市连续竞价到 15:00」）；09:25–09:30 交易所不接受申报，平台按券商暂存口径收单、9:30 转连续竞价；tie-break 分列沪深真实规则（沪：未成交量最小→中间价；深：最接近前收盘价），并注明平台不做内生竞价、开盘价跟随交易所。**ST 涨跌幅未动**（需 owner 单独确认）。
+- **验证**：`ruff check` 改动文件 All checks passed（全量 `app scripts` 剩 5 条存量，均在 `scripts/probe_auction_process.py` 等既有脚本）；`mypy app` **544 errors**（与基线一致，未新增）；`check_listener_version_bump` 1.2.11 → 1.2.12 [OK]；`pytest tests -q -rs` **6040 passed / 9 skipped**；`alembic heads/current` 同为 `20261280_auction_settled_wake`；`check_changelog_monotonic` 绿；`check_docs.py` 0 error 0 warning。prompt 黄金文件按预期更新（平台段竞价口径变化属于有意变更）。
+
+
 ### ✅ 已落地：listener 补版本 bump 1.2.10→1.2.11 + 门禁执行入口写进 CLAUDE.md（2026-12-09）
 
 - **问题**：`backend/app/agent/listener/` 是下发到用户机器的运行包，改包内代码必须 bump `__version__`（否则已装 agent 永远跑旧包、自动更新不触发）。门禁脚本 `backend/scripts/check_listener_version_bump.py` 已存在并接到 `.github/workflows/ci.yml` / `.claude/skills/arena-verify/scripts/verify.sh:105` / `.claude/skills/arena-git/scripts/pre-commit.sh:114-115`，但 GitHub Actions 自 2026-11-27 欠费禁用，本地两个入口又没被执行；2026-12-05~07 的 `22a6db45`…`ff9d1157` 里多个提交改了 `prompt.py` / `acp/transport.py` / `runner.py` / `bundle.py` / `outbox.py` 却没有 bump，最后一次 bump 提交 `7bf3084f` 之后 `prompt.py` 仍有改动而版本停在 1.2.10。

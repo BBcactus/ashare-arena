@@ -20,7 +20,13 @@ from app.shared.kernel.time import CN_TZ
 from app.shared.kernel.trading_rules import Side, calc_fee
 from app.trading.application.auction import GAP_PRICE_MISSING, SettleOpenAuction
 from app.trading.application.orders import PlaceOrderCommand, cancel_order, place_order
-from app.trading.domain.models import Account, AuctionSettlement, Order, Position
+from app.trading.domain.models import (
+    Account,
+    AuctionSettlement,
+    AuctionSnapshot,
+    Order,
+    Position,
+)
 from app.trading.domain.session import order_window
 from tests.test_trading_order_flow import (
     OWNER_PRINCIPAL_ID,
@@ -58,6 +64,8 @@ class AuctionRepo(FakeRepo):
     def __init__(self) -> None:
         super().__init__()
         self.auction_prices: dict[tuple[date, str], Decimal] = {}
+        self.auction_volumes: dict[tuple[date, str], int] = {}
+        self.auction_amounts: dict[tuple[date, str], Decimal] = {}
         self.settlements: dict[tuple[date, str], AuctionSettlement] = {}
         self._next_trade_id = 1
 
@@ -71,8 +79,16 @@ class AuctionRepo(FakeRepo):
             and since <= order.submitted_at < before
         ]
 
-    async def get_auction_price(self, trade_date: date, code: str):
-        return self.auction_prices.get((trade_date, code))
+    async def get_auction_snapshot(self, trade_date: date, code: str):
+        key = (trade_date, code)
+        price = self.auction_prices.get(key)
+        if price is None or price <= 0:
+            return None
+        return AuctionSnapshot(
+            price=price,
+            volume=self.auction_volumes.get(key),
+            amount=self.auction_amounts.get(key),
+        )
 
     async def get_auction_settlement(self, trade_date: date, code: str):
         return self.settlements.get((trade_date, code))
@@ -242,6 +258,48 @@ async def test_buy_at_or_above_open_fills_at_open_price() -> None:
     assert settlement.status == "settled"
     assert settlement.source == "auction_daily"
     assert settlement.filled_orders == 1
+
+
+@pytest.mark.asyncio
+async def test_settlement_emits_event_with_open_price_and_auction_volume() -> None:
+    """09:25 结算后按账户发 `trading.auction_settled`：agent 不用再查一次竞价。"""
+    repo = AuctionRepo()
+    account = _account(repo)
+    repo.auction_prices[(TODAY, "600000")] = Decimal("10.50")
+    repo.auction_volumes[(TODAY, "600000")] = 123_400
+    repo.auction_amounts[(TODAY, "600000")] = Decimal("1295700.00")
+    await _pending_order(repo, account, price="10.60", qty=100)
+
+    await _settle(repo, AuctionMarket(_quote()), _settings())
+
+    (event,) = [e for e in repo.events if e.type == "trading.auction_settled"]
+    assert event.subject_id == "600000"
+    assert event.payload["account_id"] == account.id
+    assert event.payload["open_price"] == "10.50"
+    assert event.payload["auction_volume"] == 123_400
+    assert event.payload["auction_amount"] == "1295700.00"
+    assert event.payload["status"] == "settled"
+    assert event.payload["filled_orders"] == 1
+    assert event.payload["filled_qty"] == 100
+    assert event.payload["source"] == "auction_daily"
+    assert event.dedupe_key == f"auction_settled:{TODAY}:600000:{account.id}"
+
+
+@pytest.mark.asyncio
+async def test_settlement_gap_event_reports_missing_price() -> None:
+    repo = AuctionRepo()
+    account = _account(repo)
+    await _pending_order(repo, account, price="10.60", qty=100)
+
+    await _settle(
+        repo, AuctionMarket(replace(_quote(), price=Decimal("0.00"))), _settings()
+    )
+
+    (event,) = [e for e in repo.events if e.type == "trading.auction_settled"]
+    assert event.payload["status"] == "gap"
+    assert event.payload["open_price"] is None
+    assert event.payload["filled_orders"] == 0
+    assert GAP_PRICE_MISSING in event.payload["gaps"]
 
 
 @pytest.mark.asyncio

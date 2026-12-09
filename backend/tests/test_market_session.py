@@ -131,8 +131,41 @@ def test_non_iso_name_key_is_rejected():
     assert any("不是 YYYY-MM-DD" in error for error in errors)
 
 
-# ---------- 3. 端点 ----------
+# ---------- 3. 时段闸门字段（S3） ----------
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("moment", "phase", "can_place", "can_cancel"),
+    [
+        (at(2026, 11, 18, 9, 19), "call_auction_open", True, True),
+        (at(2026, 11, 18, 9, 20), "call_auction_locked", True, False),
+        (at(2026, 11, 18, 9, 25), "auction_settled", True, True),
+        (at(2026, 11, 18, 10, 0), "morning", True, True),
+        (at(2026, 11, 18, 11, 30), "lunch_break", False, False),
+        (at(2026, 11, 18, 14, 57), "closing_auction", True, False),
+        (at(2026, 11, 18, 15, 0), "closed", False, False),
+    ],
+)
+async def test_session_flags_follow_order_window(moment, phase, can_place, can_cancel):
+    result = await GetMarketSession(clock=lambda: moment).execute()
+
+    assert result.fact["phase"] == phase
+    assert result.fact["can_place"] is can_place
+    assert result.fact["can_cancel"] is can_cancel
+
+
+@pytest.mark.asyncio
+async def test_session_flags_are_closed_on_holiday():
+    result = await GetMarketSession(clock=lambda: at(2026, 10, 1, 10, 0)).execute()
+
+    assert result.fact["session_label"] == "国庆休市"
+    assert result.fact["phase"] == "closed"
+    assert result.fact["can_place"] is False
+    assert result.fact["can_cancel"] is False
+
+
+# ---------- 4. 端点 ----------
 
 class FakeContainer:
     def __init__(self, now) -> None:

@@ -23,12 +23,14 @@ import logging
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from decimal import Decimal
+from uuid import UUID
 
 from app.core.config import Settings
 from app.marketdata.domain.ports import TradingCalendarPort
 from app.shared.kernel.errors import DataUnavailable, DomainError
 from app.shared.kernel.time import combine_cn, now_cn, trade_date_of
 from app.shared.kernel.trading_rules import Fee, Side
+from app.trading.application.events import auction_settled_event
 from app.trading.application.matching import settle_fills
 from app.trading.domain.matching import FillPlan, MatchPlan
 from app.trading.domain.models import (
@@ -160,7 +162,10 @@ class SettleOpenAuction:
             # 已结算过：不重复成交（R10）。余额由订单复检与唯一索引兜底。
             return
 
-        price, source = await self._resolve_open_price(code, today, now)
+        price, source, auction_volume, auction_amount = await self._resolve_open_price(
+            code, today, now
+        )
+        account_ids = sorted({order.account_id for order in orders}, key=str)
         if price is None:
             summary.gaps.append(f"{code}:{GAP_PRICE_MISSING}")
             await self._record(
@@ -173,6 +178,20 @@ class SettleOpenAuction:
                     gap=GAP_PRICE_MISSING,
                 )
             )
+            await self._emit_settled(
+                account_ids=account_ids,
+                trade_date=today,
+                code=code,
+                open_price=None,
+                auction_volume=None,
+                auction_amount=None,
+                status="gap",
+                filled_by_account={},
+                gaps=[GAP_PRICE_MISSING],
+                source="",
+                as_of=auction_end,
+            )
+            await self._repo.commit()
             return
 
         summary.prices[code] = {"price": str(price), "source": source}
@@ -186,6 +205,7 @@ class SettleOpenAuction:
 
         filled_orders = 0
         filled_qty = 0
+        filled_by_account: dict[UUID, tuple[int, int]] = {}
         for order in eligible:
             if not _crosses(order.side, order.price, price):
                 # 未过开盘价：保持 open，09:30 由 matcher 清 pending 后转连续竞价。
@@ -206,6 +226,11 @@ class SettleOpenAuction:
             if result:
                 filled_orders += 1
                 filled_qty += qty
+                done_orders, done_qty = filled_by_account.get(order.account_id, (0, 0))
+                filled_by_account[order.account_id] = (
+                    done_orders + 1,
+                    done_qty + qty,
+                )
 
         summary.filled_orders += filled_orders
         summary.filled_qty += filled_qty
@@ -220,7 +245,59 @@ class SettleOpenAuction:
                 filled_qty=filled_qty,
             )
         )
+        await self._emit_settled(
+            account_ids=account_ids,
+            trade_date=today,
+            code=code,
+            open_price=price,
+            auction_volume=auction_volume,
+            auction_amount=auction_amount,
+            status="settled",
+            filled_by_account=filled_by_account,
+            gaps=[
+                gap.split(":", 1)[1]
+                for gap in summary.gaps
+                if gap.startswith(f"{code}:")
+            ],
+            source=source,
+            as_of=auction_end,
+        )
         await self._repo.commit()
+
+    async def _emit_settled(
+        self,
+        *,
+        account_ids: list[UUID],
+        trade_date: date,
+        code: str,
+        open_price: Decimal | None,
+        auction_volume: int | None,
+        auction_amount: Decimal | None,
+        status: str,
+        filled_by_account: dict[UUID, tuple[int, int]],
+        gaps: list[str],
+        source: str,
+        as_of: datetime,
+    ) -> None:
+        """按账户发 `trading.auction_settled`：只叫醒在这只票上挂了竞价单的人。"""
+        for account_id in account_ids:
+            filled_orders, filled_qty = filled_by_account.get(account_id, (0, 0))
+            await self._repo.emit(
+                auction_settled_event(
+                    account_id=account_id,
+                    trade_date=trade_date,
+                    code=code,
+                    open_price=open_price,
+                    auction_volume=auction_volume,
+                    auction_amount=auction_amount,
+                    status=status,
+                    filled_orders=filled_orders,
+                    filled_qty=filled_qty,
+                    gaps=gaps,
+                    source=source,
+                    as_of=as_of,
+                )
+            )
 
     async def _settle_order(
         self,
@@ -311,22 +388,27 @@ class SettleOpenAuction:
     # ------------------------------------------------------------------ 开盘价
     async def _resolve_open_price(
         self, code: str, today: date, now: datetime
-    ) -> tuple[Decimal | None, str]:
-        """开盘价：auction_daily → live quote → (None, "")。"""
-        daily = await self._repo.get_auction_price(today, code)
+    ) -> tuple[Decimal | None, str, int | None, Decimal | None]:
+        """开盘价 + 竞价量额：auction_daily → live quote → (None, "", None, None)。
+
+        量额只来自 `auction_daily`；live quote 兜底时 `Quote.volume/amount` 是
+        采集时点的累计值，09:25–09:30 恰好等于竞价量额，但它的口径依赖采集时刻，
+        所以这里只取价格、不把 quote 的累计量冒充当票竞价量额。
+        """
+        daily = await self._repo.get_auction_snapshot(today, code)
         if daily is not None:
-            return daily, "auction_daily"
+            return daily.price, "auction_daily", daily.volume, daily.amount
 
         try:
             quote = await self._market.auction_quote(code)
         except (DataUnavailable, DomainError):
-            return None, ""
+            return None, "", None, None
         if quote.price <= 0:
-            return None, ""
+            return None, "", None, None
         age = (now - quote.as_of).total_seconds()
         if age > self._settings.auction_quote_max_age_seconds:
-            return None, ""
-        return quote.price, "quote"
+            return None, "", None, None
+        return quote.price, "quote", None, None
 
     def _fill_qty(self, remaining: int) -> int:
         rate = self._settings.auction_participation_rate

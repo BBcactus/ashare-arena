@@ -553,13 +553,18 @@ class GetAuction:
                 as_of=now_utc(),
             )
         day = fact.get("trade_date")
+        row = dict(rows[0])
+        # `open_price` 别名：09:25 之后 auction_daily 的竞价价就是当日开盘价。
+        # 保留 auction_price 原键，老调用方不受影响。
+        row.setdefault("open_price", row.get("auction_price"))
         payload = {
             "trade_date": day,
             "code": c,
-            "rows": rows,
+            "open_price": row.get("auction_price"),
+            "rows": [row],
         }
         payload = attach_pagination(payload, key="rows", page=1, page_size=1, total=1)
-        captured_at = rows[0].get("captured_at")
+        captured_at = row.get("captured_at")
         return ToolResult.ok_result(
             payload, evidence=evidence, as_of=captured_at or now_utc()
         )

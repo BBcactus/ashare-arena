@@ -53,6 +53,7 @@ from app.trading.domain.models import (
     Account,
     AccountBinding,
     AuctionSettlement,
+    AuctionSnapshot,
     LedgerEntry,
     LedgerType,
     Order,
@@ -100,6 +101,8 @@ _AUCTION_DAILY = table(
     column("code"),
     column("trade_date"),
     column("auction_price"),
+    column("auction_volume"),
+    column("auction_amount"),
 )
 
 
@@ -932,19 +935,29 @@ class SqlTradingRepository:
         # CursorResult 运行时一定有 rowcount；sqlalchemy 的 Result 类型没声明它。
         return int(getattr(result, "rowcount", 0) or 0)
 
-    async def get_auction_price(self, trade_date: date, code: str) -> Decimal | None:
-        price = (
+    async def get_auction_snapshot(
+        self, trade_date: date, code: str
+    ) -> AuctionSnapshot | None:
+        row = (
             await self.session.execute(
-                select(_AUCTION_DAILY.c.auction_price).where(
+                select(
+                    _AUCTION_DAILY.c.auction_price,
+                    _AUCTION_DAILY.c.auction_volume,
+                    _AUCTION_DAILY.c.auction_amount,
+                ).where(
                     _AUCTION_DAILY.c.trade_date == trade_date,
                     _AUCTION_DAILY.c.code == code,
                 )
             )
-        ).scalar_one_or_none()
+        ).one_or_none()
         # 0 / NULL 都是「没有开盘价」，不能当成交价用。
-        if price is None or price <= 0:
+        if row is None or row.auction_price is None or row.auction_price <= 0:
             return None
-        return price
+        return AuctionSnapshot(
+            price=row.auction_price,
+            volume=row.auction_volume,
+            amount=row.auction_amount,
+        )
 
     async def get_auction_settlement(
         self, trade_date: date, code: str

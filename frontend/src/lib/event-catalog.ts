@@ -38,6 +38,7 @@ export const EVENT_TYPES: EventTypeOption[] = [
   { type: "trading.order_expired", severity: 2, group: "交易", label: "收盘废单", description: "日终 15:05 把当日未成交委托置为过期" },
   { type: "trading.order_triggered", severity: 1, group: "交易", label: "条件触发", description: "保护单/条件单满足条件，已生成子单或被拒" },
   { type: "trading.capital_changed", severity: 1, group: "交易", label: "资金变化", description: "本金池分配/撤回、比赛入金/报名费/奖金/退款等账户资金变动" },
+  { type: "trading.auction_settled", severity: 1, group: "交易", label: "竞价结算", description: "09:25 开盘集合竞价结算完成：开盘价、竞价量额与本人成交结果" },
   { type: "agent.agenda_due", severity: 1, group: "Agent", label: "议程到期", description: "agent 自己排的议程到点" },
   { type: "agent.unbound", severity: 1, group: "Agent", label: "解绑引擎", description: "agent 与 CLI 引擎解绑（换引擎前先断开）" },
   { type: "agent.deleted", severity: 0, group: "Agent", label: "Agent 已删除", description: "agent 被软删除，本地要清目录" },

@@ -388,6 +388,19 @@ class Trade:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class AuctionSnapshot:
+    """`auction_daily` 的一条竞价结果：开盘价 + 竞价量额。
+
+    量额允许缺失（旧行没有这两列 / 上游没返回），缺就是 `None`——不能当 0
+    写进事件，否则 agent 会把「没采到」读成「没人参与竞价」。
+    """
+
+    price: Decimal
+    volume: int | None = None
+    amount: Decimal | None = None
+
+
 @dataclass(slots=True)
 class AuctionSettlement:
     """开盘集合竞价结算台账：`(trade_date, code)` 一条，保幂等与可追溯。

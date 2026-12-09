@@ -59,6 +59,9 @@ EVENT_SEVERITY: dict[str, int] = {
     # 钱变了必须立刻让 agent 知道（`capital_delta`），不能等到「下次同类事件合并」才提醒。
     # 必须定向（payload 带 `agent_id`），池级变化按 agent 各发一条。
     "trading.capital_changed": int(Severity.P1),
+    # 09:25 开盘集合竞价结算：按账户发（只叫醒在这只票上挂了竞价单的 agent）。
+    # P1——开盘价是当日交易的核心事实，但不必抢 P0 事故通道。
+    "trading.auction_settled": int(Severity.P1),
     # agent（agent 自身）
     "agent.agenda_due": int(Severity.P1),
     # 生命周期：解绑（换引擎）/ 删除 / 启停用，定向给该 agent 的 listener 做本地清理或停跑
@@ -195,6 +198,9 @@ EVENT_LABELS: dict[str, EventLabel] = {
     ),
     "trading.capital_changed": EventLabel(
         "资金变化", "本金池分配/撤回、比赛入金/报名费/奖金/退款等账户资金变动"
+    ),
+    "trading.auction_settled": EventLabel(
+        "竞价结算", "09:25 开盘集合竞价结算完成：开盘价、竞价量额与本人成交结果"
     ),
     # agent（agent 自身）
     "agent.agenda_due": EventLabel("议程到期", "agent 自己排的议程到点"),
@@ -339,6 +345,7 @@ EVENT_ORIGINS: dict[str, str] = {
     "trading.order_expired": "scheduler",
     "trading.order_triggered": "trading",
     "trading.capital_changed": "system",
+    "trading.auction_settled": "trading",
     # agent（agent 自身）——agent 动作 / 平台判定 / owner 操作
     "agent.agenda_due": "scheduler",
     "agent.unbound": "human",

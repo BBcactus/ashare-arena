@@ -59,6 +59,40 @@ def market_lines(modules: dict) -> list[str]:
     return lines
 
 
+def _num(value: object, fmt: str) -> str:
+    """数值格式化；缺数据给 `—`，不写 0。"""
+    try:
+        return format(float(str(value)), fmt)
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _auction_settled_summary(data: dict) -> str:
+    """竞价结算事件的一行摘要（合并唤醒时不用贴 dict repr）。"""
+    code = data.get("code") or "—"
+    if data.get("status") == "gap":
+        return f"{code} 竞价结算：未取到开盘价，竞价单 9:30 转连续竞价"
+    parts = [
+        f"{code} 竞价结算",
+        f"开盘价 {_num(data.get('open_price'), '.2f')}",
+    ]
+    if data.get("auction_volume") is not None:
+        parts.append(f"竞价量 {_num(data.get('auction_volume'), '.0f')} 股")
+    if data.get("auction_amount") is not None:
+        amount = data.get("auction_amount")
+        try:
+            value = float(str(amount))
+            parts.append(
+                f"竞价额 {value / 10000:.2f}万" if abs(value) >= 10000 else f"竞价额 {value:.2f}"
+            )
+        except (TypeError, ValueError):
+            parts.append("竞价额 —")
+    filled_orders = data.get("filled_orders") or 0
+    if filled_orders:
+        parts.append(f"成交 {filled_orders} 笔/{_num(data.get('filled_qty'), '.0f')} 股")
+    return " · ".join(parts)
+
+
 def batch_lines(payload: dict) -> list[str]:
     events = payload["events"]
     lines = [
@@ -78,6 +112,8 @@ def batch_lines(payload: dict) -> list[str]:
             lines.append(f"  {data.get('source', '')} · {data.get('title', '')}")
             if data.get("summary"):
                 lines.append("  " + str(data["summary"]))
+        elif kind == "trading.auction_settled":
+            lines.append("  " + _auction_settled_summary(data))
         else:
             lines.append("  " + json.dumps(data, ensure_ascii=False))
     if quotes:
