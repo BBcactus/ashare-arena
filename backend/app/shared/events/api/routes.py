@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 
 from app.agent.application.prompt_claim import freeze_prompt_claim
 from app.core.config import settings
-from app.identity.api.deps import AgentIdentityDep, extract_key
+from app.identity.api.deps import AgentIdentityDep, EventPublisherDep, extract_key
 from app.identity.application.presence import (
     listener_capability_gap,
     note_claim_listener,
@@ -27,6 +27,8 @@ from app.identity.application.presence import (
 from app.identity.domain.models import AgentStatus
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import record as audit_record
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.application.quiet_news_digest import ClaimQuietNewsDigest
 from app.shared.events.application.wake import (
@@ -104,7 +106,13 @@ class PublishEventBody(BaseModel):
     subject_id: str
     payload: dict[str, Any] = Field(default_factory=dict)
     dedupe_key: str | None = Field(None, max_length=200)
-    origin: str = Field("rule", description="rule / agent:{id} / human / scheduler")
+    #: 已废弃：origin 由写通道凭证推导（agent → `agent:{id}`；owner key →
+    #: `human:owner:main`）。字段保留只为兼容旧调用方；传了也不落库，与推导值不同
+    #: 时打 warning 留痕。origin 决定被唤醒会话的授权级别，不能由调用方自报（item 86）。
+    origin: str | None = Field(
+        None,
+        description="已废弃：由服务端按凭证推导（agent → agent:{id}；owner → human:owner:main）",
+    )
     severity: int | None = Field(None, ge=0, le=2)
     trace_id: str = ""
     as_of: datetime | None = None
@@ -161,7 +169,22 @@ class WakeDoneBody(BaseModel):
 
 
 @router.post("/events")
-async def publish_event(body: PublishEventBody):
+async def publish_event(body: PublishEventBody, publisher: EventPublisherDep):
+    """发布事件（写通道，item 86）：必须显式凭证，origin 由凭证推导。
+
+    匿名一律 401，**与 `api_auth_required` 无关**——读接口的 dev 回落不扩到写通道。
+    agent apikey → `agent:{id}`；owner key → `human:owner:main`。请求体里的 `origin`
+    只用来发现伪造尝试（打 warning），不参与落库。同 `dedupe_key` 重复发布不新建事件
+    （响应 `deduped=true`、审计 `detail.created=false`），响应 `origin` 仍是本次调用方
+    的推导值；审计 `detail.created` 标记本次是否真的新建。
+    """
+    if body.origin is not None and body.origin != publisher.origin:
+        logger.warning(
+            "POST /events 忽略调用方自报 origin=%r，按凭证推导为 %r（kind=%s）",
+            body.origin,
+            publisher.origin,
+            publisher.kind,
+        )
     async with session_scope() as session:
         receipt = await PublishEvent(
             SqlEventStore(session), audience=SqlAccountAudience(session)
@@ -172,12 +195,34 @@ async def publish_event(body: PublishEventBody):
                 subject_id=body.subject_id,
                 payload=body.payload,
                 dedupe_key=body.dedupe_key or "",
-                origin=body.origin,
+                origin=publisher.origin,
                 # 不传就按事件类型查目录定级（risk.* 是 P0），别把 P0 降成 P2
                 severity=body.severity,
                 trace_id=body.trace_id,
                 as_of=body.as_of,
-            )
+            ),
+            # 事件与审计同一事务：审计写失败时事件不能单独提交（写操作必须可审计）
+            commit=False,
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type=publisher.kind,
+                actor_id=publisher.actor_id,
+                action="event.publish",
+                subject_type=body.subject_type,
+                subject_id=body.subject_id,
+                trace_id=body.trace_id,
+                result="success",
+                detail={
+                    "event_id": receipt.event.id,
+                    "type": body.type,
+                    "origin": publisher.origin,
+                    # 去重命中时事件不新建：与 admin 发布审计同口径，调用方可据此区分
+                    # 「真的产生了事件」和「被已有 dedupe_key 幂等吸收」。
+                    "created": receipt.created,
+                },
+            ),
         )
     return api_ok(
         {
@@ -185,6 +230,9 @@ async def publish_event(body: PublishEventBody):
             "type": receipt.event.type,
             "severity": receipt.event.severity,
             "dedupe_key": receipt.event.dedupe_key,
+            # origin 描述「本次调用方是谁」而非事件归属：去重命中时 event 行属于首次
+            # 发布者，回显它的 origin 会让本次调用方看到别人的身份。
+            "origin": publisher.origin,
             "deduped": not receipt.created,
             "woken_agents": receipt.woken_agents,
             "batched_agents": receipt.batched_agents,

@@ -2,7 +2,7 @@
 title: 事件订阅、投递与消费
 aliases: [事件流转, Event Subscription Flow]
 status: living
-updated: 2026-12-03
+updated: 2026-12-10
 tags: [doc/reference, domain/shared, domain/events, domain/agent]
 code_anchor: [backend/app/shared/events, backend/app/notification/application/dispatch.py, backend/app/agent/listener/daemon.py]
 ---
@@ -54,7 +54,7 @@ flowchart TD
 | room（1） | `digest` | 摘要模式中，用户发言可为未显式点名的成员产生定向摘要，`@all` 按摘要处理。生产侧按房间配置的窗口限频，Agent 回帖不会再触发这条链。 |
 | budget（1） | `exceeded` | 认领时被 Agent 或房间的日 token 限额挡下，接口按 Agent、限额层级与日期发布一条知会，供后台追查。发布阶段的预算跳过另记原因。 |
 
-追生产者时，可从[调度任务装配](../backend/app/main.py)、[巡检判定](../backend/app/system/domain/pulse_rules.py)、[订单回报构造](../backend/app/trading/application/events.py)、[议程派发](../backend/app/agent/application/wake.py)和[赛事用例](../backend/app/competition/application/contests.py)进入。通用 `POST /api/v1/events` 也可提交已注册类型；管理端 `POST /api/v1/admin/events/publish` 走同一个发布器，固定来源为管理员，仅接受 P0/P1，默认 P0。
+追生产者时，可从[调度任务装配](../backend/app/main.py)、[巡检判定](../backend/app/system/domain/pulse_rules.py)、[订单回报构造](../backend/app/trading/application/events.py)、[议程派发](../backend/app/agent/application/wake.py)和[赛事用例](../backend/app/competition/application/contests.py)进入。通用 `POST /api/v1/events` 也可提交已注册类型，但写通道必须带显式凭证（agent apikey 或 owner key，匿名 401，与 `api_auth_required` 无关）；`origin` 由服务端按凭证推导（agent → `agent:{id}`，owner key → `human:owner:main`），请求体自报不生效。管理端 `POST /api/v1/admin/events/publish` 走同一个发布器，固定来源为管理员，仅接受 P0/P1，默认 P0。
 
 ### 产生事实与发起唤醒的边界
 
