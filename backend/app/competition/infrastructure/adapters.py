@@ -298,6 +298,9 @@ class TradingAccountAdapter:
         - 扣费：净额 ≥ amount 才是真扣过 → 空操作；否则补扣差额。
         - 退款：净额 ≤ 0 说明已退过 → 空操作；否则按净额退回，净额归零。
 
+        `dedupe_key=None` 时没有业务键可汇总，退回「按 amount 直接动钱」的旧语义，
+        幂等由调用方保证：不能像早期实现那样让退款静默空操作（评审 P3-01）。
+
         新流水用代际键 `{业务键}:charge:{n}` / `{业务键}:refund:{n}`，同一业务键
         的多次扣/退都可审计；`EnsureUserCapital(for_update=True)` 先锁池行，同一
         用户的并发扣退因此串行化，代际序号不会撞车。两个方向都同动
@@ -322,16 +325,16 @@ class TradingAccountAdapter:
                 for row in rows
             )
             if kind is CapitalTransferKind.FEE:
-                if net >= amount:
+                if dedupe_key is not None and net >= amount:
                     await repo.commit()
                     return True
-                move = amount - net
+                move = amount - net if dedupe_key is not None else amount
                 delta = -move
             else:
-                if net <= 0:
+                if dedupe_key is not None and net <= 0:
                     await repo.commit()
                     return True
-                move = net
+                move = net if dedupe_key is not None else amount
                 delta = move
             if delta < 0 and pool.available_capital < -delta:
                 await repo.rollback()

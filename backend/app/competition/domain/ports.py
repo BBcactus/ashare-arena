@@ -275,6 +275,9 @@ class TradingAccountPort(Protocol):
 
         比赛账户因此起手现金 == `initial_capital`，不会一开局就带着 -1% 的
         报名费计入收益榜。本金池可用不足返回 False，不做任何写入。
+
+        `dedupe_key` 非空时按业务键**净额**幂等（与退款共用同一个键：净额 = 还留在
+        奖金池里的钱，重试只补差额）；为空时按 `amount` 直接动钱，幂等由调用方保证。
         """
         ...
 
@@ -288,7 +291,8 @@ class TradingAccountPort(Protocol):
     ) -> bool:
         """开赛前取消报名：把报名费原路退回**用户本金池**（item 371）。
 
-        本金池取不到返回 False。
+        本金池取不到返回 False。`dedupe_key` 非空时与扣费共用业务键按净额幂等；
+        为空时按 `amount` 直接退回（不再静默空操作），幂等由调用方保证。
         """
         ...
 

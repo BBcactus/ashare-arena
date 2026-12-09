@@ -59,7 +59,10 @@ pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 
 async def _create_running_contest(
-    *, prize_pool: Decimal = Decimal("0.00"), entry_fee: Decimal = Decimal("0.00")
+    *,
+    prize_pool: Decimal = Decimal("0.00"),
+    entry_fee: Decimal = Decimal("0.00"),
+    end_date=None,
 ) -> int:
     """一场进行中的比赛（先报名，报名闸门只放行 applying/running）。"""
     today = now_cn().date()
@@ -67,7 +70,7 @@ async def _create_running_contest(
         id=None,
         name="item87 结算用例赛",
         start_date=today - timedelta(days=10),
-        end_date=today + timedelta(days=20),
+        end_date=end_date or today + timedelta(days=20),
         duration=Duration.SPRINT_30,
         status=ContestStatus.RUNNING,
         entry_fee=entry_fee,

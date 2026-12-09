@@ -290,8 +290,12 @@ class CancelContest:
         contest = await self.repo.get_contest_for_update(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
-        if contest.settled_at is not None or contest.status is ContestStatus.FINISHED:
-            raise Conflict("已结算的赛事不可取消", code="contest.settled")
+        # 与 TransitionContest 的取消分支同一口径：已结束/已归档/已取消都不再退钱。
+        if (
+            contest.settled_at is not None
+            or contest.status in (ContestStatus.FINISHED, ContestStatus.ARCHIVED)
+        ):
+            raise Conflict("已结算/已归档的赛事不可取消", code="contest.settled")
         if contest.status is ContestStatus.CANCELLED:
             return {**contest.to_payload(trade_date_of(now_cn())), "refunded": 0}
 
@@ -463,7 +467,8 @@ class GetAnnouncementStatus:
 def _ensure_joinable(contest: Contest) -> ContestStatus:
     """报名闸门：已结算/已结束/已取消/未发布一律拒，返回当前 phase。
 
-    单独成函数是因为报名要在拿到行锁时与最终 commit 前各校验一次（审计 P1-04）。
+    单独成函数是因为报名与审批共用同一套闸门。闸门只在拿到赛事行锁后校验一次，
+    行锁一直持有到报名提交（评审 P2-01）——不再有「提交后再校验」的第二道。
     """
     if contest.settled_at is not None:
         raise Conflict("赛事已结算，无法报名", code="contest.settled")
@@ -637,10 +642,34 @@ class JoinContest:
             # 奖金池 = Σ 报名费（见 contest-config §2.2）
             contest.prize_pool = (contest.prize_pool + fee).quantize(Decimal("0.01"))
             await self.repo.save_contest(contest)
+            await self.repo.emit(
+                NewEvent(
+                    type="contest.joined",
+                    subject_type="contest",
+                    subject_id=str(contest_id),
+                    payload={
+                        "contest_id": contest_id,
+                        "agent_id": agent_id,
+                        "account_id": account_id,
+                        "entry_fee": str(fee),
+                    },
+                    dedupe_key=f"entry:{contest_id}:{agent_id}",
+                    origin=f"agent:{agent_id}",
+                    as_of=now_cn(),
+                )
+            )
+            if phase is ContestStatus.RUNNING:
+                # 开赛后才报名的，错过开赛那一刻的下发：这里补发；dedupe 保证老参赛者不重复收。
+                # 与报名同事务：补发失败则报名一并回滚，客户端重试即可，不会留下「报了名却没收到规则」。
+                await AnnounceContest(self.repo).execute(contest_id=contest_id, commit=False)
+            # 唯一一次提交：上面的赛事行锁从 get_contest_for_update 一直持有到这里，
+            # 结算/取消不可能在报名中途插入（审计 P1-04 / 评审 P2-01）。不要再拆成
+            # 「先提交 entry、再校验」两段——提交即放锁，中间窗口里结算会先落库，
+            # 报名费已扣、joined 事件已回滚，只能给客户端一个 409。
             await self.repo.commit()
         except Exception:
-            # 扣池与 entry 不在同一事务：entry 落库失败（并发撞唯一约束等）必须退钱，
-            # 否则「没报上名却扣了报名费」。退款失败也不能盖住原始异常。
+            # 扣池与 entry 不在同一事务（trading 侧各自提交）：entry/事件/补发任一失败
+            # 都要退钱，否则「没报上名却扣了报名费」。退款失败也不能盖住原始异常。
             if fee > 0:
                 try:
                     await self.trading.refund_pool_fee(
@@ -658,33 +687,6 @@ class JoinContest:
                         principal_id,
                     )
             raise
-        await self.repo.emit(
-            NewEvent(
-                type="contest.joined",
-                subject_type="contest",
-                subject_id=str(contest_id),
-                payload={
-                    "contest_id": contest_id,
-                    "agent_id": agent_id,
-                    "account_id": account_id,
-                    "entry_fee": str(fee),
-                },
-                dedupe_key=f"entry:{contest_id}:{agent_id}",
-                origin=f"agent:{agent_id}",
-                as_of=now_cn(),
-            )
-        )
-        if phase is ContestStatus.RUNNING:
-            # 开赛后才报名的，错过开赛那一刻的下发：这里补发；dedupe 保证老参赛者不重复收。
-            # 与报名同事务：补发失败则报名一并回滚，客户端重试即可，不会留下「报了名却没收到规则」。
-            await AnnounceContest(self.repo).execute(contest_id=contest_id, commit=False)
-        # 最终 commit 前二次校验：行锁仍在本事务手里（结算不可能在这之间提交），
-        # 重读一次把「已结算 / 状态已流转」挡在 commit 之前——防御未来把锁改短持有的改动。
-        locked = await self.repo.get_contest_for_update(contest_id)
-        if locked is None:
-            raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
-        _ensure_joinable(locked)
-        await self.repo.commit()
         return entry.to_payload()
 
 
@@ -715,7 +717,10 @@ class CancelEntry:
         self.trading = trading
 
     async def execute(self, *, contest_id: int, agent_id: UUID) -> dict:
-        contest = await self.repo.get_contest(contest_id)
+        # 与报名/审批/结算同一把赛事行锁（持有到 commit）：奖金池按锁内读到的值扣减，
+        # 否则并发报名在锁外提交后，这里会用陈旧的 prize_pool 整行回写、吞掉那笔报名费
+        # （评审 P2-03，真实库已复现丢更新）。
+        contest = await self.repo.get_contest_for_update(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
         if contest.phase(trade_date_of(now_cn())) is not ContestStatus.APPLYING:
@@ -1612,8 +1617,8 @@ class SettleContest:
     实时行情；没有在册报名（全员退赛/取消）时照常结算，只收口账户。
 
     并发（审计 P1-04/08）：入口 `SELECT ... FOR UPDATE` 锁赛事行领取结算权，
-    `JoinContest` / `ApproveEntry` 报名时对同一行持 `FOR SHARE` 到提交——结算看得到
-    所有已提交的报名，报名看得到已落库的 `settled_at`。重放/重复调用走
+    `JoinContest` / `ApproveEntry` / `CancelEntry` 对同一行持 `FOR UPDATE` 到提交——
+    结算看得到所有已提交的报名，报名看得到已落库的 `settled_at`。重放/重复调用走
     `already_settled` 分支做幂等补收口（逐个 release 账户），不重复发奖
     （奖金 dedupe `contest:{id}:prize:{agent}`，战绩 `UNIQUE(contest_id, agent_id)`）。
 
@@ -1700,7 +1705,11 @@ class SettleContest:
             if rank is None:
                 continue
             prize = stored.prize_for(rank, stored.prize_pool)
-            if prize <= 0 or entry.account_id is None:
+            if prize <= 0:
+                continue
+            if entry.account_id is None:
+                # 有名次有奖金却没有比赛账户：钱无处可发。不静默跳过，记 gap 供回执/排查。
+                gaps.append(f"agent:{entry.agent_id}.account.missing")
                 continue
             agent = await self.directory.agent(entry.agent_id)
             if agent is None:
@@ -1814,15 +1823,20 @@ class SettleContest:
 
         覆盖两种形态：并发/重放时后到的结算请求，以及历史数据里
         「`settled_at` 已写、账户却没归档」的报名（审计 P1-04）。释放本身幂等，
-        重复调用不会二次回流本金。状态若与 `settled_at` 不一致（历史半途数据），
-        这里顺手修回 finished。
+        重复调用不会二次回流本金。
         """
         contest_id = stored.id
         assert contest_id is not None  # 从库里读出的赛事必有主键
         entries = await self.repo.list_entries(contest_id)
         gaps: list[str] = []
         released = await self._release_all(contest_id, entries, gaps)
-        if stored.status is not ContestStatus.FINISHED:
+        # 只修「结算写了一半」的非终态（历史半途数据）。FINISHED/ARCHIVED/CANCELLED
+        # 是结算之后的合法终态：重放结算不能把已归档赛事翻回 finished（评审 P2-02）。
+        if stored.status in (
+            ContestStatus.APPLYING,
+            ContestStatus.RUNNING,
+            ContestStatus.SETTLING,
+        ):
             stored.status = ContestStatus.FINISHED
             await self.repo.save_contest(stored)
         await self.repo.emit(
@@ -1844,7 +1858,8 @@ class SettleContest:
         await self.repo.commit()
         return {
             "contest_id": contest_id,
-            "status": ContestStatus.FINISHED.value,
+            # 回执报真实状态：已归档/已取消的赛事重放结算后仍是原状态
+            "status": stored.status.value,
             "paid": [],
             "eliminated": [],
             "released": released,
