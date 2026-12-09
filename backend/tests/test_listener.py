@@ -91,6 +91,57 @@ def test_prompt_held_allows_limited_autonomy_in_continuous_session() -> None:
     assert "本次 held 额外限制" not in full
 
 
+def test_prompt_states_auction_window_rules() -> None:
+    """S3：平台段写对竞价五段口径——尤其 09:25–09:30 可挂可撤但不撮合。"""
+    prompt = build_prompt(_ctx(access="full"))
+
+    assert "09:15–09:20 可挂可撤" in prompt
+    assert "09:20–09:25 可挂**不可撤**" in prompt
+    assert "09:25 以开盘价一次性撮合" in prompt
+    assert "09:25–09:30 可挂可撤但不撮合" in prompt
+    assert "14:57–15:00 收盘竞价暂不撮合、不可撤" in prompt
+    assert "撤单任何时候都可以" not in prompt
+
+
+def test_auction_settled_wake_shows_open_price_and_volume() -> None:
+    """S3：9:25 结算唤醒直接给开盘价/量额，agent 不用再查 auction_get。"""
+    prompt = build_resume_prompt(
+        _ctx(
+            event_type="trading.auction_settled",
+            event_payload={
+                "code": "600000",
+                "status": "settled",
+                "open_price": "10.50",
+                "auction_volume": 123400,
+                "auction_amount": "1295700.00",
+                "filled_orders": 1,
+                "filled_qty": 100,
+                "source": "auction_daily",
+            },
+        )
+    )
+
+    assert "开盘集合竞价已结算" in prompt
+    assert "开盘价 `10.50` 元" in prompt
+    assert "竞价量 123400 股" in prompt
+    assert "竞价额 129.57万 元" in prompt
+    assert "成交 1 笔 / 100 股" in prompt
+    assert "不用再调 `auction_get`" in prompt
+
+
+def test_auction_settled_gap_wake_does_not_fake_price() -> None:
+    """缺口不当 0：没取到开盘价就说没取到，9:30 转连续竞价。"""
+    prompt = build_resume_prompt(
+        _ctx(
+            event_type="trading.auction_settled",
+            event_payload={"code": "600000", "status": "gap", "open_price": None},
+        )
+    )
+
+    assert "没能取到开盘价" in prompt
+    assert "9:30 转连续竞价" in prompt
+
+
 def test_prompt_held_quota_comes_from_context() -> None:
     """上限来自服务端（agent.max_held_orders_per_day），prompt 不自己编数。"""
     assert "今天最多自主下 7 笔" in build_prompt(_ctx(access="held", max_held_orders_per_day=7))

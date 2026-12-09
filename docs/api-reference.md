@@ -339,7 +339,7 @@ agent 删除/退赛收口都走 `by_system`，照常解绑并归档，不留孤�
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/market/session` | **item 284**：当前市场时段（顶栏休市标识 / agent 时间语境）。`fact.now_text` 是北京时间 `YYYY-MM-DD HH:MM:SS`；`session_label` ∈ 盘前 / 集合竞价 / 早盘 / 午休 / 午盘 / 收盘集合竞价 / 盘后 / 休市（节假日为「国庆休市」「劳动节休市」这类）；`is_trading_day`；`holiday`（节日名，周末与交易日为 `null`）。休市表是预估年份时 `gap=trading_calendar.estimated`，HTTP 仍 200 |
+| GET | `/market/session` | **item 284 / S3**：当前市场时段（顶栏休市标识 / agent 时间语境）。`fact.now_text` 是北京时间 `YYYY-MM-DD HH:MM:SS`；`session_label` ∈ 盘前 / 集合竞价 / 早盘 / 午休 / 午盘 / 收盘集合竞价 / 盘后 / 休市（节假日为「国庆休市」「劳动节休市」这类）；`is_trading_day`；`holiday`（节日名，周末与交易日为 `null`）；`phase`（`trading/domain/session.order_window` 的阶段名：`call_auction_open` / `call_auction_locked` / `auction_settled` / `morning` / `lunch_break` / `afternoon` / `closing_auction` / `closed`，休市日恒 `closed`）；`can_place` / `can_cancel`（此刻下单/撤单是否放行，取同一个 `order_window`，休市日恒 `false`）。休市表是预估年份时 `gap=trading_calendar.estimated`，HTTP 仍 200 |
 | GET | `/market/quote/{code}` | 现价/涨跌/昨收/涨跌停价（盘后读库，`source=db`） |
 | GET | `/market/kline/{code}?period=1d&count=100` | K 线（period: 1d/1w/1m；盘后读库） |
 | GET | `/market/minute/{code}?date=` | 个股分时（`date` 省略=当日走实时 1 分钟线；历史日读 `kline_minute`，库空实时补取；返回 `bars[]` + `prev_close` 昨收基准） |
@@ -375,7 +375,7 @@ agent 删除/退赛收口都走 `by_system`，照常解绑并归档，不留孤�
 | GET | `/market/relative-strength-ranking?window=&benchmark=&sector=&direction=&page=&page_size=` | **item 176**：相对强度榜。默认全市场（当日有日线的 5,570+ 只）、可 `sector` 限定板块；`direction` `desc`(默认)/`asc` 只改列表顺序，`rank` 恒按 RS 降序。服务端分页（`page_size` 默认 50、上限 200），`fact.items[]` 每项与单票同结构，`fact` 另有 `universe_count`/`valid_count`/`missing_count`/`trade_date`/`anchor_date`；无 RS 的票（停牌外的新股/无行业）沉底且 `rs=null`，`count == pagination.total == universe_count`。一次查询取全市场截面后在内存算，**无 N+1**：20 日窗口实测 ≈90–150ms |
 | GET | `/market/auction-board?page=&page_size=&order=&filter=&q=` | 集合竞价全表（竞价额/竞价涨幅排序，涨停/高开筛选，代码/名称/拼音首字母搜索），服务端分页；数据源为 `auction-snapshot` 每日 09:25–09:31 采集的 `auction_daily`。分页信封：`fact.rows` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是全表只数 |
 
-| GET | `/market/auction?date=&limit=&page=&page_size=&code=` | 集合竞价榜（按竞价额倒序，09:25 定盘）。**SQL 分页**：`limit`（旧前端）= 首页页大小，翻页用 `page`/`page_size`；`fact.rows` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是当日有竞价数据的股票总数（2026-11-20 实测 5523，旧实现只回前 50 且无 total）。**给 `code` 只查单票**（`fact.rows` 一条，忽略分页）；数据来自本地 `auction_daily`，09:31 窗口结束后仍可读当日已落库结果（不抓连续竞价价）。当日/该票没有竞价数据 → `data.gap`（不是「截断成 0 条」） |
+| GET | `/market/auction?date=&limit=&page=&page_size=&code=` | 集合竞价榜（按竞价额倒序，09:25 定盘）。**SQL 分页**：`limit`（旧前端）= 首页页大小，翻页用 `page`/`page_size`；`fact.rows` 与 `fact.items` 同为当页，`fact.count`/`pagination.total` 是当日有竞价数据的股票总数（2026-11-20 实测 5523，旧实现只回前 50 且无 total）。**给 `code` 只查单票**（`fact.rows` 一条，忽略分页；另给顶层 `open_price` 与行内 `open_price` 别名 = `auction_price`，09:25 后即当日开盘价）；数据来自本地 `auction_daily`，09:31 窗口结束后仍可读当日已落库结果（不抓连续竞价价）。当日/该票没有竞价数据 → `data.gap`（不是「截断成 0 条」） |
 | GET | `/market/search?q=&limit=&kind=` | 个股 + 板块模糊搜索（代码/名称/全拼/首字母，精确代码优先；limit 1–50） |
 | GET | `/market/index-snapshot` | 6 个 A 股指数最新点位 + 10 个外盘（盘中缺当日时按指数补实时；外盘缺失 `unavailable=true`，不换标的）。每个 index 带 `as_of`（真实数据日）与 `stale`（最新一根不是今天时为 true，前端标「截至 MM-DD」）——顶层 `trade_date` 是交易日，不代表点位属于当天 |
 | GET | `/market/overseas?symbols=&count=` | 外盘指数**日线/收盘级**（只读库 `overseas_kline`，16:20 同步；请求路径不打上游）。`symbols` 逗号分隔，认 `100.NDX` / `HSI` / `IXIC` / `道指` 等，缺省=全部已配置 21 个（10 个旧标的 + 恒生科技/国企指数/港股创新药等）；`count` 1–520，默认 1（日线图一次可拉满 520 根）。每标的 `symbol/name/trade_date/close/pct_chg/prev_close/as_of/is_final/stale/synced_at/source`；**`pct_chg` 是 ratio**（0.0203 = +2.03%，由 close/prev_close 现算，不信库里 `change_pct` 的混口径）。库里没有的标的字段全 `null` + `fact.gaps` 说明（HTTP 仍 200）；`is_final=false` 是该交易日未收盘（值截至 `as_of` 的采集时刻）；`stale=true` 是同步落后于预期交易日 |
@@ -406,6 +406,16 @@ agent 删除/退赛收口都走 `by_system`，照常解绑并归档，不留孤�
 | GET | `/analysis/patterns?conditions=above_ma5,volume_breakout&match=all&sort=change_pct&page=1&page_size=50` | 全市场形态筛选。`conditions` 必填、逗号分隔：`above_ma5`/`above_ma10`/`above_ma20`/`volume_breakout`/`first_yin`/`pullback_to_ma`；`match` ∈ `all`/`any`；`sort` ∈ `change_pct`/`volume_ratio`/`amount`/`close`/`hit_count`/`code`；参数 `vol_ratio`(2)/`vol_window`(5)/`high_window`(20)/`pullback_days`(10)/`pullback_ma`(5)/`min_limit_days`(1) |
 
 > 返回 `{trade_date,conditions,options,items,count,pagination,...}`，每条含 `code/name/board/close/change_pct/volume_ratio/hits[{condition,reason}]`；窗口不足的票不进结果并计入 `insufficient_history_count`，指定日无日线走 `gap`。条件口径、防未来函数与实测见 [pattern-screening](pattern-screening.md)。`trade_date` 缺省取库内最新日线日，同时接受别名 `date`。
+
+### 结构化选股（analysis，只读）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/analysis/screen/query` | 结构化选股（DSL）。body 即 DSL 对象：`trade_date`?、`where`（`and`/`or`/`not` 嵌套 + `{field,op,value}`）、`order_by`、`group_by`、`limit`(默认 50，上限 200)、`offset`、`include`。返回 `fact.{trade_date,is_exact_date,data_version,universe_count,matched_count,items[],pagination,empty_reason}`，每条含 identity + 字段 + `matched[]` + `missing[]` |
+| POST | `/analysis/screen/explain` | 同一份 DSL，解释命中情况：`fact.{per_condition[],near_miss[],suggested_relaxations[],universe_count,matched_count,empty_reason}`（不返回个股列表） |
+| GET | `/analysis/screen/fields?category=&phase=` | 字段目录（P0 45 项）：`{name,label,category,type,unit,ops,params,source:{table,column},phase,queryable,sortable,groupable,description}`；`category` ∈ `quote`/`flow`/`valuation`/`sector`/`profile`，`phase` ∈ `P0`/`P1`/`P2` |
+
+> 参数名、算子、单位与空值语义见 [mcp-tools](mcp-tools.md) §三之八；`ratio` 一律小数（`0.05` = 5%），字段为 `null` 时任何条件都不命中并记进 `items[].missing`。错误码统一 `screen.*`（HTTP 422，走 `data.code`）。MCP 的 `screen_query`/`screen_explain`/`screen_fields` 只转这三个端点。
 
 ### 自选（watchlist，前端「自选」栏）
 

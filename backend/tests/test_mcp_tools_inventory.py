@@ -41,7 +41,10 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: （#11 指数 K 线/分时扩展进已有 kline_get / minute_get，不增工具）。
 #: 2026-12-07 P3 agent 能力补全：交易日历 calendar_get：89 → 90
 #: （龙虎榜营业部画像 / 历史日期扩展进已有 dragon_tiger_get 的 view，不增工具）。
-EXPECTED_TOOL_COUNT = 90
+#: 2026-12-09 选股引擎 S3：screen_fields / screen_query / screen_explain：90 → 93
+#: （MCP 只转 REST /api/v1/analysis/screen/*，不直连数据库）。
+#: 2026-12-09 选股 S4：screen_result_submit（human.screen_request 的唯一回传通道）：93 → 94。
+EXPECTED_TOOL_COUNT = 94
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -111,6 +114,12 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     # 审计缺口 #14：板块概况 + 板块资金历史（#11 指数 K 线/分时复用 kline_get/minute_get）
     "sector_profile_get": ("GET", "/api/v1/market/sector/{sector_code}/profile"),
     "sector_flow_history_get": ("GET", "/api/v1/market/sector/{sector_code}/flow-history"),
+    # 选股引擎 S3：字段目录 / 结构化查询 / 解释（只转 REST）
+    "screen_fields": ("GET", "/api/v1/analysis/screen/fields"),
+    "screen_query": ("POST", "/api/v1/analysis/screen/query"),
+    "screen_explain": ("POST", "/api/v1/analysis/screen/explain"),
+    # 选股 S4：agent 回传一句话请求的解析结果（只转 agent 侧 REST）
+    "screen_result_submit": ("POST", "/api/v1/agent/screen/requests/{request_id}/result"),
 }
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
@@ -126,6 +135,7 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "sector_members_get": {"code": "BK0475"},
     "sector_profile_get": {"code": "BK0475"},
     "sector_flow_history_get": {"code": "BK0475"},
+    "screen_result_submit": {"request_id": "test-request", "status": "parsed"},
     "seal_snapshot_get": {"code": "002199"},
     "agenda_done": {"agenda_id": 1},
     "note_add": {"claim": "缩量回踩", "evidence": "stub", "confidence": 0.5},
@@ -153,6 +163,15 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     # 片 B：agent 自设交易规则
     "rule_add": {"rule_type": "max_position_pct", "params": {"max_pct": 20}, "note": "单票别押太重"},
     "rule_remove": {"rule_id": 1},
+    # 选股引擎 S3：query 是 DSL 对象，原样转给 REST
+    "screen_query": {
+        "query": {
+            "where": {"and": [{"field": "volume_ratio", "op": ">=", "value": 2}]},
+            "order_by": [{"field": "volume_ratio", "dir": "desc"}],
+            "limit": 50,
+        }
+    },
+    "screen_explain": {"query": {"where": {"field": "is_st", "op": "=", "value": False}}},
 }
 
 
@@ -208,7 +227,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 90
+    assert EXPECTED_TOOL_COUNT == 94
 
 
 async def test_all_new_tools_registered() -> None:
@@ -247,6 +266,7 @@ async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder
         slug=required.get("slug"),
         account_id=required.get("account_id"),
         rule_id=required.get("rule_id"),
+        request_id=required.get("request_id"),
     )
     assert calls.calls[-1]["method"] == method
     assert calls.calls[-1]["path"] == path
@@ -808,3 +828,38 @@ async def test_dragon_tiger_view_param_misuse_returns_gap(calls: _Recorder) -> N
         assert result["fact"] is None
         assert "只在" in result["gap"] or "不接受" in result["gap"]
     assert calls.calls == []
+
+
+# ------------------------------------------------ 选股三工具（S3 screen）
+
+
+async def test_screen_query_passes_dsl_as_json_body(calls: _Recorder) -> None:
+    """DSL 原样进 body：MCP 不改写字段名/算子，口径只在 REST 一处。"""
+    query = {"where": {"field": "is_st", "op": "=", "value": False}, "limit": 20}
+    result = await mcp_server.screen_query(query=query)
+    call = calls.calls[-1]
+    assert call["method"] == "POST"
+    assert call["path"] == "/api/v1/analysis/screen/query"
+    assert call["json"] == query
+    assert result["fact"] is not None
+
+
+async def test_screen_fields_sends_only_given_filters(calls: _Recorder) -> None:
+    await mcp_server.screen_fields()
+    assert calls.calls[-1]["params"] == {}
+    await mcp_server.screen_fields(category="valuation", phase="P0")
+    assert calls.calls[-1]["params"] == {"category": "valuation", "phase": "P0"}
+
+
+def test_screen_tool_descriptions_are_self_explanatory() -> None:
+    """§3A.2：只看 description + schema 就能构造合法调用（有字段来源、算子、空值语义、错误码）。"""
+    tools = {tool.name: tool for tool in mcp_server.server._tool_manager.list_tools()}
+    for name in ("screen_query", "screen_explain"):
+        text = tools[name].description or ""
+        assert "screen_fields" in text
+        assert "null" in text
+        assert "op" in text
+        assert "screen." in text
+    fields_text = tools["screen_fields"].description or ""
+    assert "ratio" in fields_text and "0.05" in fields_text
+

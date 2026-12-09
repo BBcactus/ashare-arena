@@ -580,3 +580,56 @@ class AgentOutput(Base):
         TZ, nullable=False, server_default=func.now()
     )
     deleted_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+
+
+class ScreenRequest(Base):
+    """选股请求（链路 A 的状态机与幂等载体）。
+
+    设计：`docs/design/stock-screener-design.md` §6.4。不塞 `chat_message.meta`：
+    异步往返需要 `pending` 状态、TTL 扫描与 `client_request_id` 幂等，聊天表是
+    append-only 消息，混入会污染未读/撤回/群聊语义。`parsed` 存整份结构化结果
+    （query + conditions + unparsed + confidence + note + responded_at），
+    `parse_error` 存 rejected/failed 的原因摘要。`expired` 只能由服务端扫描写入。
+    """
+
+    __tablename__ = "screen_request"
+    __table_args__ = (
+        UniqueConstraint("request_id", name="uq_screen_request_request_id"),
+        CheckConstraint(
+            "status in ('pending','parsed','rejected','expired','failed')",
+            name="ck_screen_request_status",
+        ),
+        Index(
+            "ux_screen_request_client",
+            "user_id",
+            "client_request_id",
+            unique=True,
+            postgresql_where=text("client_request_id IS NOT NULL"),
+        ),
+        Index("ix_screen_request_agent_created", "agent_id", desc("created_at")),
+        Index(
+            "ix_screen_request_pending",
+            "status",
+            "expires_at",
+            postgresql_where=text("status = 'pending'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    request_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    question: Mapped[str] = mapped_column(TEXT, nullable=False)
+    client_request_id: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    status: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'pending'")
+    )
+    parsed: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    parse_error: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    wake_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    event_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(TZ, nullable=False)

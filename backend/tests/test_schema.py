@@ -24,8 +24,11 @@ EXPECTED_TABLES = {
     "wake_queue",
     "run_record",
     "run_prompt",
+    # agent 一句话选股请求（S4）
+    "screen_request",
     # marketdata
     "securities",
+    "dim_stock_status_history",
     "kline_daily",
     "index_kline",
     "quote_tick",
@@ -55,6 +58,7 @@ EXPECTED_TABLES = {
     "lhb_alias_seat",
     "lhb_alias_profile",
     "auction_daily",
+    "auction_frame",
     # marketdata · 合一源注册表 + 源级健康快照（P1 / P2，配置态与运行态，不带 ingested_at）
     "market_source",
     "market_source_capability",
@@ -67,6 +71,7 @@ EXPECTED_TABLES = {
     "stock_theme",
     "theme_daily",
     "stock_flow",
+    "fact_valuation",
     "margin_trade_daily",
     "pool_flow",
     "index_meta",
@@ -83,6 +88,7 @@ EXPECTED_TABLES = {
     "oms_order_trigger",
     "oms_order_reject",
     "oms_trade",
+    "oms_auction_settlement",
     "oms_position",
     "oms_ledger",
     "user_capital",
@@ -163,6 +169,8 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "wake_queue",
     "run_record",
     "run_prompt",
+    # 一句话选股请求（业务状态表，不是行情时序）
+    "screen_request",
     # 比赛模板是配置态（管理员维护），不是行情时序
     "contest_prompt_preset",
     # 源目录与源级健康是配置态/运行态（updated_at 即采集时点），不是行情时序
@@ -176,6 +184,7 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "oms_order_trigger",
     "oms_order_reject",
     "oms_trade",
+    "oms_auction_settlement",
     "oms_position",
     "oms_ledger",
     "user_capital",
@@ -300,6 +309,7 @@ NATURAL_PK = {
     "dt_pool": ("code", "trade_date"),
     "sprint_pool": ("code", "trade_date"),
     "auction_daily": ("code", "trade_date"),
+    "auction_frame": ("code", "trade_date", "captured_at"),
     "sector_daily": ("board_code", "kind", "trade_date"),
 }
 

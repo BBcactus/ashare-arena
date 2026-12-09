@@ -139,8 +139,11 @@ server = ArenaMCPServer(
         "被平台事件唤醒时权限是 held：owner 已开启「自动执行」时，连续竞价（09:30–11:30 / 13:00–14:57）"
         "里可以限量自主下单（今日上限见 agent_whoami 的 max_held_orders_per_day），并受 mandate 三档约束；"
         "没开则下单拒 risk.autoexec_disabled（不要重试，让 owner 去 agent 详情打开）；"
-        "集合竞价（09:15–09:25 / 14:57–15:00）与非交易时段不能下单；"
-        "撤单任何时候都可以。owner 直接指令（full）不受总开关与每日自主笔数限制。\n"
+        "held 在集合竞价窗口不自主下单。owner 直接指令（full）在竞价窗口可以下："
+        "09:15–09:20 可挂可撤；09:20–09:25 可挂**不可撤**；09:25 以开盘价一次性撮合；"
+        "09:25–09:30 可挂可撤但不撮合（平台暂存，9:30 统一参与连续竞价）；"
+        "14:57–15:00 收盘竞价暂不撮合、不可撤。撤单受撤单锁限制（09:20–09:25 与 14:57–15:00 不可撤），"
+        "其余时段可撤。owner 直接指令（full）不受总开关与每日自主笔数限制。\n"
         "比赛/角色/打法/派活（contest_* / role_* / playbook_* / task_assign）对你全部可见、"
         "直接可用（目标账户的硬边界见 account_query(account_id).fact.rules）："
         "contest_list 看赛 → contest_me 看报名 → contest_join，role_list/playbook_get 读，"
@@ -199,8 +202,8 @@ CODE_HINT: dict[str, str] = {
     "risk.insufficient_position": "先 position_query 看 sellable_qty；T+1 当天买入不可卖",
     "risk.held_session_forbidden": "现在不在连续竞价时段（09:30–11:30 / 13:00–14:57）"
     "或不是交易日；held 会话只在连续竞价能自主下单，撤单随时可做",
-    "risk.held_auction_forbidden": "集合竞价（09:15–09:25 / 14:57–15:00）价格未定，"
-    "held 会话不自主下单；等 09:30 / 13:00 之后的连续竞价",
+    "risk.held_auction_forbidden": "集合竞价窗口 held 会话不自主下单（价格未定）；"
+    "要参与竞价请让 owner 用直接指令（full），09:20–09:25 不可撤，等 09:30 后连续竞价也可",
     "risk.held_order_quota_exceeded": "今日自主下单笔数已达上限（消息里有 已用/上限）；"
     "剩下的机会留给 owner 指令，不要重试",
     "risk.autoexec_disabled": "owner 没开这个 agent 的「自动执行」，平台唤醒不代下单；"
@@ -209,6 +212,10 @@ CODE_HINT: dict[str, str] = {
     "order.already_filled": "已全部成交，撤不了；用 order_query(kind=trades) 看成交明细",
     "order.state_changed": "状态已变化；重新 order_query 再决定",
     "order.expired": "委托已过期，重新下单",
+    "order.auction_cancel_locked": "现在是 09:20–09:25 开盘竞价撤单锁，交易所不受理撤单；"
+    "9:25 会按开盘价一次性撮合，未成交的单 9:30 后可撤，不要重试",
+    "order.closing_auction_cancel_locked": "现在是 14:57–15:00 收盘竞价撤单锁，交易所不受理撤单；"
+    "等 15:00 收盘后按废单/终态处理，不要重试",
     "order.idempotency_conflict": "同一 idempotency_key 已被其他账户使用，换一个 key",
     # 执行链 S1：服务端保护单
     "trigger.protect_requires_buy": "只有买单能绑定止损/止盈；卖出平仓请直接 order_place(side=sell)",
@@ -512,8 +519,11 @@ async def position_query(
 
 @server.tool(
     description="下单（入队，不是成交）。买入须 reason（≤200字，进审计）；L1 买入要 "
-    "confirmed=true，L0 一律拒。held（平台唤醒）会话在连续竞价可下，受 mandate 与每日"
-    "自主笔数上限约束；集合竞价与非交易时段拒。qty 整手（主板/创业/北交 100 倍数，"
+    "confirmed=true，L0 一律拒。held（平台唤醒）会话只在连续竞价可自主下单，受 mandate 与每日"
+    "自主笔数上限约束；竞价窗口与非交易时段 held 拒（owner 直接指令 full 可下）。"
+    "竞价窗口口径：09:15–09:20 可挂可撤；09:20–09:25 可挂不可撤；09:25 以开盘价一次性撮合，"
+    "成交价=开盘价、不是你的限价；09:25–09:30 下的单平台暂存、09:30 统一参与连续竞价；"
+    "14:57–15:00 收盘竞价暂不撮合。qty 整手（主板/创业/北交 100 倍数，"
     "科创 200 起），price 在涨跌停内。**多账户必须显式传 account_id**：不传只在你有"
     "个人默认账户时兜底到它，比赛账户永远不会被自动兜底（没有个人户会返回 "
     "account.required）；先用不带 id 的 account_query 看账户清单再下单。"
@@ -569,6 +579,9 @@ async def order_place(
 @server.tool(
     description="撤单。只对未成交/部分成交的单、以及未触发的保护单（trigger_id）有效；"
     "受理是异步的，终态用 order_query 确认。"
+    "时段：09:20–09:25 开盘竞价撤单锁、14:57–15:00 收盘竞价撤单锁，这两个窗口调用返回 "
+    "order.auction_cancel_locked / order.closing_auction_cancel_locked；"
+    "09:15–09:20、09:25–09:30 与连续竞价可撤。"
     "参数：order_id 或 trigger_id 二选一（trigger_id 来自 order_place 的 protection 或 "
     "order_query(kind=triggers)）；撤保护单时 oco=true（默认）整组撤、false 只撤该腿；"
     "多账户时用 account_id 指定户，不传走个人默认账户（比赛账户要显式传）。"
@@ -1492,8 +1505,10 @@ async def limit_up_ladder_get(trade_date: TradeDate = None) -> dict[str, Any]:
     "参数：trade_date 省略=最近交易日；**code 给了就只返回该票一条**（命中 fact.rows 一条，"
     "没数据 gap=auction.empty:<code>，不是报错）；不给 code 时 limit 是每页条数（默认 50、上限 200，"
     "旧语义）、page 从 1 开始翻页、page_size 与 limit 二选一。"
-    "时点：**09:25–09:31 是采集窗口**；窗口外读的是当日已落库的 auction_daily（09:25 那一次竞价结果），"
-    "不会去抓 09:30 之后的连续竞价价，所以数不会随盘中变化，也不要当实时价。"
+    "时点：**09:25–09:31 是采集窗口**；09:25 之后查到的竞价价 `auction_price` 就是当日开盘价"
+    "（单票返回另有 `open_price` 别名），看开盘价和竞价量额用这个；**不要当实时价**，"
+    "盘中现价用 quote_get。窗口外读的是当日已落库的 auction_daily（09:25 那一次竞价结果），"
+    "不会去抓 09:30 之后的连续竞价价，所以数不会随盘中变化。"
     "返回：fact.rows[]（code/name/竞价额/竞价涨跌幅等；items 是同页别名）+ pagination。"
     "分页信封：count 是当日有竞价数据的股票总数（=pagination.total，真库约 5500），"
     "本页条数看 len(items)；truncated=true 表示还有没展示的（按 total_pages 翻页），"
@@ -3430,6 +3445,157 @@ async def rule_remove(
 ) -> dict[str, Any]:
     try:
         return await _request("DELETE", f"/api/v1/rules/{rule_id}")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+# ---------------------------------------------------------------- 选股 screen 4
+# 前三个工具只把请求转给 REST `/api/v1/analysis/screen/*`，不直连数据库：字段口径、
+# 空值语义、排序规则与前端完全一致（docs/design/stock-screener-design.md §2.2）。
+# 第四个 `screen_result_submit` 转 agent 侧 `/api/v1/agent/screen/requests/{id}/result`。
+
+
+@server.tool(
+    description="结构化选股：按字段条件扫全市场，返回个股列表（不是自然语言，条件要自己拆成 DSL）。"
+    "何时用：想从 5000+ 只票里按「量比>2、涨幅<5%、非 ST、主板」这类硬条件缩小范围时。"
+    "先调 screen_fields 拿字段名/类型/算子（别凭记忆猜），ratio 一律小数（0.05=5%）。"
+    "参数 query：{where, order_by:[{field,dir}], group_by, limit(默认50,最大200), offset(默认0), include}；"
+    "where 节点是 {and|or|not:[...]} 或 {field,op,value}，op 取 = != > >= < <= in not_in between contains。"
+    "字段为 null 时任何算子都不命中，会记进 items[].missing（不静默当 false）。"
+    "返回：fact.items[]（code/name/board/is_st + 默认展示字段 + matched[] 命中理由 + missing[]）、"
+    "universe_count/matched_count/pagination/empty_reason/data_version。"
+    "失败：screen.invalid_field 字段名错（看 screen_fields）、screen.invalid_op 算子不适用、"
+    "screen.type_mismatch 类型不符、screen.field_unavailable 该字段当日无数据、"
+    "screen.trade_date.not_trading 无日线。条件太严返回空列表时先 screen_explain 看哪条卡住。"
+)
+async def screen_query(
+    query: Annotated[
+        dict[str, Any],
+        Field(description="选股 DSL 对象，见工具说明；字段清单来自 screen_fields"),
+    ],
+) -> dict[str, Any]:
+    try:
+        return await _request("POST", "/api/v1/analysis/screen/query", json=query)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="解释一次选股为什么命中/没命中：逐条件通过数 + 差一条的 near_miss + 放宽建议。"
+    "何时用：screen_query 返回 0 条时先查是哪条条件太严；调参前想知道松哪一条收益最大。"
+    "字段名与算子（field/op/value）以 screen_fields 为准（别猜）；"
+    "字段为 null 时该条件对该股不命中，missing 会计数。"
+    "参数 query：与 screen_query 完全相同的 DSL（同一个 where/order_by），不会返回个股列表。"
+    "返回：fact.per_condition[]（index/text/field/passed/missing）、near_miss[]（code/name/"
+    "failed_condition/actual，最多 20 条，只对顶层 and 给）、suggested_relaxations[]、"
+    "universe_count/matched_count/empty_reason。"
+    "失败：与 screen_query 同一套 screen.* 错误码；empty_reason=filter.too_strict 表示条件本身太严，"
+    "data.not_ready 表示字段当日没有数据（等采集完成或换字段）。"
+)
+async def screen_explain(
+    query: Annotated[
+        dict[str, Any],
+        Field(description="与 screen_query 相同的 DSL 对象"),
+    ],
+) -> dict[str, Any]:
+    try:
+        return await _request("POST", "/api/v1/analysis/screen/explain", json=query)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="选股字段目录：每个字段的类型/单位/可用算子/数据来源/是否可排序分组。"
+    "何时用：构造 screen_query 前先读一遍；报 screen.invalid_field/invalid_op 时对照这里。"
+    "参数：category 可选 quote|flow|valuation|sector|profile，phase 可选 P0|P1|P2（默认全部 P0）。"
+    "口径：ratio 一律小数（0.05 = 5%）；字段为 null 表示当日无数据，不是 0。"
+    "返回：fact.fields[]（name/label/category/type/unit/ops/params/source.column/phase/"
+    "queryable/sortable/groupable/description）+ count + value_notes（ratio 是小数、null 语义）。"
+    "失败：category/phase 拼错由参数校验直接 422，按响应 detail 改。"
+)
+async def screen_fields(
+    category: Annotated[
+        str | None,
+        Field(description="quote/flow/valuation/sector/profile，缺省返回全部"),
+    ] = None,
+    phase: Annotated[
+        str | None,
+        Field(description="P0/P1/P2，缺省返回全部相位（当前字段全部是 P0）"),
+    ] = None,
+) -> dict[str, Any]:
+    params = {
+        key: value
+        for key, value in (("category", category), ("phase", phase))
+        if value is not None
+    }
+    try:
+        return await _request("GET", "/api/v1/analysis/screen/fields", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="回传一条「一句话选股请求」的解析结果（human.screen_request 的唯一回传通道）。"
+    "何时用：被 human.screen_request 唤醒时，把 owner 的一句话拆成结构化条件后调用；"
+    "这不是聊天，不要用聊天正文回复，也不要直接返回个股列表（前端拿到 parsed 自己查引擎）。"
+    "先调 screen_fields 确认字段名/类型/算子（ratio 一律小数，0.05=5%），别凭记忆猜。"
+    "参数 request_id：事件 payload 里的 request_id；status：parsed / rejected / failed"
+    "（expired 只能服务端写）。"
+    "query：DSL {where, order_by, limit, …}，与 screen_query 相同；conditions：逐条"
+    "{text, field, op, value} 给人看的解释；unparsed：没识别出的原文片段。"
+    "硬约束：status=rejected 必须给 unparsed（否则 422 screen.unparsed_required）；"
+    "status=parsed 允许 unparsed 非空（部分识别）。禁止把没把握的片段猜成相近条件。"
+    "DSL 不合法会返回 screen.invalid_field/invalid_op/type_mismatch/expr.invalid，"
+    "不落结果不发事件，可改一次再提交。"
+    "重复提交：内容完全相同返回 deduped=true；内容不同返回 409 screen.request_already_parsed；"
+    "请求已过期返回 409 screen.request_expired。"
+)
+async def screen_result_submit(
+    request_id: Annotated[
+        str, Field(description="选股请求 id（human.screen_request payload 里的 request_id）")
+    ],
+    status: Annotated[
+        str,
+        Field(description="parsed / rejected / failed（expired 只能服务端写）"),
+    ],
+    query: Annotated[
+        dict[str, Any] | None,
+        Field(description="选股 DSL（where/order_by/limit），与 screen_query 相同"),
+    ] = None,
+    conditions: Annotated[
+        list[dict[str, Any]] | None,
+        Field(description="逐条条件解释 [{text,field,op,value}]"),
+    ] = None,
+    unparsed: Annotated[
+        list[str] | None,
+        Field(description="未识别片段原文；status=rejected 时必填"),
+    ] = None,
+    confidence: Annotated[
+        float | None,
+        Field(description="解析置信度 0–1", ge=0, le=1),
+    ] = None,
+    note: Annotated[
+        str | None, Field(description="补充说明（≤2000 字）", max_length=2000)
+    ] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "status": status,
+        "conditions": conditions or [],
+        "unparsed": unparsed or [],
+    }
+    for key, value in (
+        ("query", query),
+        ("confidence", confidence),
+        ("note", note),
+    ):
+        if value is not None:
+            body[key] = value
+    try:
+        return await _request(
+            "POST",
+            f"/api/v1/agent/screen/requests/{request_id}/result",
+            json=body,
+        )
     except ArenaError as exc:
         return _gap(exc)
 

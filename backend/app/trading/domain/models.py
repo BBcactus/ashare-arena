@@ -282,6 +282,9 @@ class Order:
     parent_trigger_id: int | None = None  # 子单指回 oms_order_trigger.id
     replaces_order_id: int | None = None  # 改单：旧订单 id
     priority: int = 100  # 撮合排序：保护子单 10、条件子单 50、普通单 100
+    # 开盘集合竞价挂单（09:15–09:30 下的 full 单）：09:25 由 `SettleOpenAuction`
+    # 按真实开盘价一次性撮合；09:30 后必须清标记，连续竞价不再看它。
+    auction_pending: bool = False
 
     @property
     def remaining_qty(self) -> int:
@@ -344,6 +347,7 @@ class Order:
             "origin": self.origin,
             "parent_trigger_id": self.parent_trigger_id,
             "priority": self.priority,
+            "auction_pending": self.auction_pending,
         }
 
 
@@ -362,6 +366,9 @@ class Trade:
     fee: Fee
     id: int | None = None
     traded_at: datetime | None = None
+    #: `continuous`（连续竞价五档吃单）/ `open_auction`（09:25 开盘价一次性撮合）。
+    #: 开盘竞价成交同一订单只允许一笔（唯一索引 `uq_oms_trade_open_auction_order`）。
+    match_type: str = "continuous"
 
     def to_payload(self) -> dict:
         return {
@@ -377,7 +384,43 @@ class Trade:
             "stamp_tax": self.fee.stamp_tax,
             "transfer_fee": self.fee.transfer_fee,
             "traded_at": self.traded_at,
+            "match_type": self.match_type,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class AuctionSnapshot:
+    """`auction_daily` 的一条竞价结果：开盘价 + 竞价量额。
+
+    量额允许缺失（旧行没有这两列 / 上游没返回），缺就是 `None`——不能当 0
+    写进事件，否则 agent 会把「没采到」读成「没人参与竞价」。
+    """
+
+    price: Decimal
+    volume: int | None = None
+    amount: Decimal | None = None
+
+
+@dataclass(slots=True)
+class AuctionSettlement:
+    """开盘集合竞价结算台账：`(trade_date, code)` 一条，保幂等与可追溯。
+
+    `status="settled"` 表示该票当日已按开盘价结算过；`status="gap"` 表示拿不到
+    开盘价（auction_daily 与实时行情都缺），本片按 D3=A 跳过不猜——09:30 的
+    matcher 兜底会把 `auction_pending` 清掉、让这些单转连续竞价。
+    """
+
+    trade_date: date
+    code: str
+    auction_price: Decimal | None
+    status: str  # settled | gap
+    source: str = ""  # auction_daily | quote
+    filled_orders: int = 0
+    filled_qty: int = 0
+    gap: str = ""
+    id: int | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
 
 
 @dataclass(slots=True)

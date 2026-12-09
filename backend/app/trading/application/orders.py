@@ -83,6 +83,7 @@ from app.trading.domain.ports import MarketReadPort, TradingRepository
 from app.trading.domain.price_band import check_price
 from app.trading.domain.rejections import scope_of
 from app.trading.domain.scope import READ_SCOPE_OWNER, ReadScope
+from app.trading.domain.session import order_window
 
 #: 角色闸门拒单码（item 111 / S2）：角色没开交易，开仓被最外层拒。
 #: **撤单与平仓不走这条**——见 `place_order` 里的判据与 `docs/role-kinds.md` §闸门。
@@ -451,6 +452,19 @@ def _ensure_protection_available(health: dict) -> None:
     )
 
 
+async def _auction_quote(market: MarketReadPort, code: str) -> QuoteView:
+    """竞价窗口取价：优先用适配器的 `auction_quote`（容忍 `price<=0`，R1）。
+
+    生产适配器实现了 `auction_quote`；测试/诊断替身可能只有 `quote`，此时退回它，
+    保持原有行为。不能把「最新价为 0」直接当行情缺失——09:15–09:25 本来就没有
+    最新价，真正需要的是昨收算出的涨跌停。
+    """
+    getter = getattr(market, "auction_quote", None)
+    if getter is None:
+        return await market.quote(code)
+    return await getter(code)
+
+
 async def place_order(
     repo: TradingRepository,
     market: MarketReadPort,
@@ -465,6 +479,7 @@ async def place_order(
     side = parse_side(cmd.side)
     code = normalize_code(cmd.code)
     today = trade_date_of(now)
+    window = order_window(now)
     # 保护子单（§3.3）：只走市场/券商/账务事实闸门，跳过交易授权类闸门——
     # 否则 owner 关掉 autoexec 或收紧 mandate 会让已经承诺的止损失效。
     risk_trigger = cmd.origin == "risk_trigger"
@@ -576,23 +591,38 @@ async def place_order(
             raise InvalidArgument(reason or "申报数量不合法", code="risk.bad_qty")
 
         # ---- 行情新鲜度（三对齐：时点对齐 + 采集对齐） ----
+        # 竞价窗口（09:15–09:30）单独一套口径（研究 R1）：
+        # - 09:15–09:25 可能还没有成交价（price=0），不能因此拒单；
+        # - 行情可能是竞价快照（as_of 在几分钟前），用更宽的 auction_quote_max_age_seconds；
+        # - 不要求 trade_date 等于今天：隔夜行情会被年龄闸拦掉，用日期闸会误伤
+        #   09:15 前后的当日快照（数据源把快照记成上一交易日的情形）。
+        auction = window.opening_auction and not risk_trigger
         try:
-            quote = await market.quote(code)
+            quote = await _auction_quote(market, code) if auction else await market.quote(code)
         except DataUnavailable as exc:
             raise DataUnavailable(f"{code} 行情不可用：{exc.message}", code="quote.missing") from exc
         if quote.prev_close <= 0:
             raise DataUnavailable(f"{code} 昨收缺失，无法计算涨跌停", code="quote.no_prev_close")
-        if quote.trade_date != trade_date_of(now):
-            raise Conflict(
-                f"{code} 行情不是今天的（as_of={quote.as_of.isoformat()}）",
-                code="quote.stale",
-            )
         age = (now - quote.as_of).total_seconds()
-        if age > settings.risk_quote_max_age_seconds:
-            raise Conflict(
-                f"{code} 行情已过期 {age:.0f}s > {settings.risk_quote_max_age_seconds:.0f}s",
-                code="quote.stale",
-            )
+        if auction:
+            if age > settings.auction_quote_max_age_seconds:
+                raise Conflict(
+                    f"{code} 竞价行情已过期 {age:.0f}s > "
+                    f"{settings.auction_quote_max_age_seconds:.0f}s",
+                    code="quote.stale",
+                )
+        else:
+            if quote.trade_date != trade_date_of(now):
+                raise Conflict(
+                    f"{code} 行情不是今天的（as_of={quote.as_of.isoformat()}）",
+                    code="quote.stale",
+                )
+            if age > settings.risk_quote_max_age_seconds:
+                raise Conflict(
+                    f"{code} 行情已过期 {age:.0f}s > "
+                    f"{settings.risk_quote_max_age_seconds:.0f}s",
+                    code="quote.stale",
+                )
 
         # ---- 涨跌停 + 价格笼子（科创/创业需要盘口基准） ----
         book = BookView(
@@ -609,6 +639,9 @@ async def place_order(
             price=price,
             quote=quote,
             book=book,
+            # D8=A：竞价时段科创/创业豁免 2% 价格笼子，只校验涨跌停；
+            # 09:25 前的盘口本身不完整，拿它当笼子基准会把正常竞价单拒掉。
+            skip_cage=auction,
         )
         if gaps:
             # 上市初期无涨跌幅：此时唯一的拦截来源是价格笼子，提示里不能说「跌停 None」
@@ -872,6 +905,9 @@ async def place_order(
             origin=cmd.origin,
             parent_trigger_id=cmd.parent_trigger_id,
             priority=cmd.priority,
+            # 09:15–09:30 的普通委托先进竞价池，09:25 统一按开盘价撮合，
+            # 未成交余量 09:30 转连续竞价（D1=B 平台暂存口径）。
+            auction_pending=auction,
         )
         order = await repo.add_order(order)
 
@@ -1036,6 +1072,22 @@ async def cancel_order(
             evidence="委托已是已撤状态（幂等返回）",
             as_of=existing.cancelled_at,
             duplicate=True,
+        )
+
+    # 撤单时段闸（研究报告 §5.4）：锁定期所有 origin 一律拒，不给 admin 后门。
+    # 09:20–09:25 交易所撮合中，撤单不生效；14:57–15:00 收盘集合竞价同理。
+    window = order_window(now)
+    if window.open_cancel_locked:
+        raise Conflict(
+            "09:20–09:25 为开盘集合竞价撤单锁定期，交易所不接受撤单",
+            code="order.auction_cancel_locked",
+            detail={"phase": window.phase.value, "as_of": now.isoformat()},
+        )
+    if window.close_cancel_locked:
+        raise Conflict(
+            "14:57–15:00 为收盘集合竞价，交易所不接受撤单",
+            code="order.closing_auction_cancel_locked",
+            detail={"phase": window.phase.value, "as_of": now.isoformat()},
         )
 
     if not await repo.try_lock_account(account.id):

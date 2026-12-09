@@ -37,9 +37,11 @@ from app.agent.api.mcp_http import app as mcp_app
 from app.agent.api.mcp_http import lifespan as mcp_lifespan
 from app.agent.api.rooms_routes import router as rooms_router
 from app.agent.api.routes import router as agent_router
+from app.agent.api.screen_routes import router as screen_router
 from app.agent.api.tasks_routes import router as tasks_router
 from app.agent.application.context_cleanup import PurgeAgentContext
 from app.agent.application.housekeeping import DispatchMemoryHousekeeping
+from app.agent.application.screen_requests import ExpireScreenRequests
 from app.agent.application.trading_review import DispatchTradingReview
 from app.agent.application.wake import AgendaDispatcher, ExpirePlans
 from app.agent.application.watch_evaluator import EvaluateWatches
@@ -47,6 +49,9 @@ from app.agent.infrastructure.context_cleanup_repository import (
     SqlContextCleanupRepository,
 )
 from app.agent.infrastructure.local_tools import ensure_local_tools_entry
+from app.agent.infrastructure.screen_request_repository import (
+    SqlScreenRequestRepository,
+)
 from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.agent.infrastructure.trading_review_repository import (
     SqlTradingReviewRepository,
@@ -95,6 +100,7 @@ from app.marketdata.application.purge_sector_flow_ticks import PurgeSectorFlowTi
 from app.marketdata.application.sector_history import RebuildLocalSectorHistory
 from app.marketdata.application.source_health import ProbeSourceHealth
 from app.marketdata.application.sync_daily_tables import SyncMarketIntraday
+from app.marketdata.application.sync_valuation import SyncValuation
 from app.marketdata.domain.news_severity import parse_news_severity_rules
 from app.marketdata.domain.snapshot import (
     SCOPE_ACTIVE,
@@ -188,6 +194,7 @@ from app.trading.api.binding_routes import router as binding_router
 from app.trading.api.capital_routes import router as capital_router
 from app.trading.api.routes import router as trading_router
 from app.trading.api.rules_routes import router as rules_router
+from app.trading.application.auction import SettleOpenAuction
 from app.trading.application.equity_daily import SnapshotDailyEquity
 from app.trading.application.mandate import record_day_start_equity
 from app.trading.application.orders import expire_open_orders
@@ -365,6 +372,12 @@ async def lifespan(app: FastAPI):
         async with session_scope() as session:
             return await ExpirePlans(SqlAgentRepository(session)).execute()
 
+    async def _expire_screen_requests() -> int:
+        async with session_scope() as session:
+            return await ExpireScreenRequests(
+                SqlScreenRequestRepository(session)
+            ).execute()
+
     # watch 评估：观察池命中涨跌停 → market.watch_hit 定向唤醒 owner（只在连续竞价时段跑）
     async def _evaluate_watches() -> dict:
         async with session_scope() as session:
@@ -403,6 +416,8 @@ async def lifespan(app: FastAPI):
     scheduler.add_interval_job("agenda-dispatch", 30.0, _dispatch_agenda)
     scheduler.add_interval_job("wake-reap", 60.0, _reap_wakes)
     scheduler.add_interval_job("plan-expire", 300.0, _expire_plans)
+    # 选股请求 10 分钟 TTL：pending 过期置 expired（不删行），设计 §6.4
+    scheduler.add_interval_job("screen-request-expire", 300.0, _expire_screen_requests)
     if settings.watch_eval_enabled:
         scheduler.add_interval_job(
             "watch-evaluate", settings.watch_eval_interval_seconds, _evaluate_watches
@@ -791,6 +806,24 @@ async def lifespan(app: FastAPI):
     if settings.auction_enabled:
         scheduler.add_daily_job("auction-snapshot", time(9, 25, 5), _collect_auction)
 
+    # 09:25 开盘集合竞价结算：把 09:15–09:25 的竞价池委托按开盘价一次性撮合。
+    # 排在 auction-snapshot 之后（先落 auction_daily 再做结算，开盘价优先取库里的值）。
+    async def _settle_open_auction() -> dict:
+        async with trading.repo_scope() as repo:
+            return (
+                await SettleOpenAuction(
+                    repo,
+                    trading.market,
+                    settings,
+                    calendar=marketdata.calendar,
+                ).execute()
+            ).to_payload()
+
+    if settings.auction_settle_enabled:
+        scheduler.add_daily_job(
+            "open-auction-settle", time(9, 25, 10), _settle_open_auction
+        )
+
     # mandate 单日亏损的基准权益：每交易日 09:20 记一次（首次买入还会惰性补齐）
     async def _record_mandate_baseline() -> dict:
         async with trading.repo_scope() as repo:
@@ -825,6 +858,24 @@ async def lifespan(app: FastAPI):
         return result
 
     scheduler.add_daily_job("kline-daily", time(15, 10), _collect_daily_kline)
+
+    # 日频估值/量比/市值：15:18（收盘后、15:20 个股资金流前）。
+    # universe 取当日 kline_daily（15:10 已落库），所以必须排在 kline-daily 之后；
+    # 与 15:15 全量 sweep / 15:20 flows 各错开。上游 ulist 只有当日值，历史不可回补。
+    async def _sync_valuation() -> dict:
+        port = getattr(marketdata, "eastmoney", None)
+        if port is not None and not hasattr(port, "get_valuations"):
+            port = None
+        async with session_scope() as session:
+            return (
+                await SyncValuation(
+                    port,
+                    SqlSyncRepository(session),
+                    gap_recorder=marketdata.gap_recorder,
+                ).execute()
+            ).to_dict()
+
+    scheduler.add_daily_job("valuation-daily", time(15, 18), _sync_valuation)
 
     # 爆仓巡检：收盘后按榜单同一口径标出局并发 contest.eliminated（不强平、不禁单）
     async def _scan_contest_busts() -> dict:
@@ -1018,6 +1069,8 @@ app.include_router(calendar_router)
 app.include_router(rooms_router)
 # agent 任务板（派发/收件箱/接受/拒绝/完成 + owner 可见），见 docs/proposal-agent-collaboration.md §2.4
 app.include_router(tasks_router)
+# 选股请求（一句话 → 结构化条件），设计 design/stock-screener-design.md §6.5
+app.include_router(screen_router)
 app.include_router(listener_router)
 app.include_router(competition_router)
 app.include_router(admin_contest_router)

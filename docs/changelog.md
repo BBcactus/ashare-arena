@@ -45,6 +45,200 @@ code_anchor: []
 - **红→绿**：初红=收集期 `ImportError`（端口/常量/仓储尚不存在）；实现后 57 passed。逐项故障注入全部真红后复原转绿：① 窗口置 0 → 晚到/幂等/边界三测红；② 删 `scored_at>=published_at` 判据 → fresh/幂等红；③ 删开关闸 → 开关用例红；④ 仓储去掉 `is_primary` 过滤 → 真库用例红（`1999-01-05 18:00 is None` 失败）；⑤ 窗口 `limit=N+1` → 边界用例红。
 - **验证**：临时库 `ashare_late_20261209`（`alembic upgrade head` 从零）——受影响测试 + 新增真库用例 57 passed；真实链路冒烟（真实仓储 + `RefreshCandidates` + `rescore_candidates_after_lhb`）：T=12-01 首评 15:35、榜 12-02 12:46 落库 → T+1 任务补扫 `reason=stale` 重算（`dims.lhb=10.0`、理由含「加分 +」），重跑 `reason=fresh` 且 `scored_at` 未变；全量 `pytest tests -q -rs`（临时库、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理）：评审独立复跑 5823 passed / 68 skipped / 8 failed（8 条均为评审副本缺 `frontend/`、`.git` 的环境伪影，补齐 `frontend/` 后相关 21 条全绿，未见与本片相关的回归；本修复轮的复跑数字见上方修复轮段落）；`ruff check app tests` → All checks passed；`python scripts/check_docs.py` → 0 error 0 warning；`check_changelog_monotonic` → OK；`check-migration.py` → 0 新增；`check-layering.py` → **退出码 1：4 条 NEW 与干净基线（`prompt_*.py` 跨域 infra import）逐条相同，均为存量，本片无新增**。
 - **未做 / 注意**：不改采集链路（ⓐ 分页缺口仍在）；窗口外（>3 个 LHB 交易日）的晚到仍走人工重算；`lhb_landed`（任意行）保留给 17:00–20:00 采集窗口轮询「当天落库即停」，与评分侧 published 是两件事，未改动。
+### ✅ 已落地：竞价过程采集 S1——`auction_frame` 建表 + ORM + 仓储（item 468，2026-12-09）
+
+- **为什么现在做**：表结构不依赖探针结果（S0/S2 只决定用哪个源），先建表、明天直接写入。本片只做 S1，不做采集/适配器/调度。
+- **表**：`backend/alembic/versions/20261281_auction_frame.py`——`auction_frame(code, trade_date, captured_at, …)`，PK `(code, trade_date, captured_at)`，索引 `ix_auction_frame_date_time (trade_date, captured_at)`；列名/类型严格照 `docs/design/auction-process-capture.md` §4.1（价格 `numeric(10,3)`、数量 `bigint`、比例 `numeric(7,4)`、双时间戳）。`downgrade` 删索引 + 删表。
+- **ORM/领域**：`marketdata/infrastructure/models.py` 加 `AuctionFrame`（自然复合主键、不加 `id`）；`marketdata/domain/models.py` 加 frozen slots 实体 `AuctionFrame`；`marketdata/domain/ports.py` 加 `AuctionFrameRepositoryPort`（`upsert_frames` / `search_frames`）。
+- **仓储**：`SqlSyncRepository.upsert_frames` 按 PK 幂等，`ON CONFLICT DO UPDATE … WHERE 业务列 IS DISTINCT FROM`（业务列没变时不刷新 `ingested_at`）；`search_frames` 支持 `code + trade_date` 与 `trade_date + captured_at` 两端含的时间范围。缺值写 NULL 不写 0。
+- **只读**：`auction_frame` 不被 matcher / 风控读取，本片不动 `auction_daily` 链路、不碰 listener 包。
+- **测试**：`tests/test_auction_frame.py`（ORM 形状 + upsert 幂等 + 非 PK 列就地更新 + 缺口 NULL + 比例精度 + 按票序列 + 跨票时间范围 + 脏代码跳过），`tests/test_migrations.py::test_single_head` 头改为 `20261281_auction_frame`。
+- **文档**：`docs/data-model.md` 新增 `auction_frame` 章节。
+
+### ✅ 已落地：沪深主板 ST 涨跌幅 5% → 10%（item 471，2026-12-09）
+
+- **口径变更**：2026-07-06 起沪深主板 ST/*ST 涨跌幅限制由 ±5% 调整为 ±10%，与普通主板同比例；owner 已拍板「直接改成 10%」，不做新旧口径切换、不留向后兼容开关。创业/科创 20%、北交所 30% 的判定顺序在 `is_st` 之前，未受影响。
+- **代码**：`shared/kernel/trading_rules.py` 的 `limit_pct` 里 `is_st` 分支由 `Decimal("0.05")` 改为 `Decimal("0.10")`，docstring 改为「主板 10%（含 ST）；创业、科创 20%（含 ST）；北交所 30%」。`lhb_stats._limit_pct`、`board_count`、`auction_source`、`auction_daily` 模型注释、`system/domain/config.py` 的硬编码规则说明同步改口径。
+- **测试**：`tests/test_trading_rules.py::test_limit_prices_st_5pct` 更名 `test_limit_prices_st_10pct`（`600000` / `ST 浦发` / 昨收 10.00 → 11.00 / 9.00）；`tests/test_new_listing_limits.py` 两处 ST 用例（未知上市日兜底 1.05→1.10、回归表 10.50/9.50→11.00/9.00）与 `tests/test_board_count.py::test_st_limit_is_five_percent`（更名 `test_st_limit_is_ten_percent`，涨停价 4.20→4.40）同步。
+- **文档**：`CLAUDE.md`、`docs/trading-rules-reference.md`（ST 行改 ±10%，主板行注明含 ST）、`docs/data-model.md`、`docs/trading-engine.md`、`docs/testing.md`。`docs/design/auction-matching-research.md` 是历史调研与旧 changelog 条目按附录原则保留原貌。
+- **验证**：`pytest tests/test_trading_rules.py tests/test_new_listing_limits.py tests/test_board_count.py tests/test_analysis_scoring.py tests/test_price_band.py tests/test_lhb_stats.py -q` 330 passed / 1 skipped；全量 `pytest tests -q -m "not env_data"`（测试库 `ashare_arena_test`）5989 passed / 29 skipped / 31 deselected；`ruff check` 改动文件 All checks passed；`mypy app` 544 errors（与基线一致）；`check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 绿。不涉及 `backend/app/agent/listener/**`，无需 bump listener 版本。
+
+### ✅ 已落地：集合竞价 S3——agent 侧收口（MCP 文案 / session 字段 / auction_get 语义 / 竞价结算事件）（2026-12-09）
+
+- **MCP 文案**：服务器说明与 `order_place` / `order_cancel` 原来写「集合竞价不能下单；撤单任何时候都可以」，与 S1+S2 的真实行为相反。改为五段口径：09:15–09:20 可挂可撤；09:20–09:25 可挂**不可撤**；09:25 以开盘价一次性撮合（成交价=开盘价，不是限价）；09:25–09:30 可挂可撤但不撮合（平台暂存，9:30 统一转连续竞价）；14:57–15:00 收盘竞价暂不撮合、不可撤。`held` 仍只在连续竞价自主下单（价格未定不自主），owner 直接指令（full）可参与竞价。错误码表补 `order.auction_cancel_locked` 与 `order.closing_auction_cancel_locked`，两把撤单锁各自给「不要重试」的处置。
+- **`market/session` 三字段**：`phase` / `can_place` / `can_cancel` 直接取 `trading/domain/session.order_window`，API 层不再写第二套 `if 9:20`；休市日 `phase="closed"`、两个 `can_*` 恒 false（否则周六 10:00 会报 `morning`，对 agent 是可执行的错误信号）。REST 与 agent 时间语境共用同一事实。
+- **`trading.auction_settled` 事件**：09:25 结算后按**挂了竞价单的账户**逐个发布（同票多账户各一条）。按票广播会经 `SqlAccountAudience` 唤醒全市场，故 payload 带 `account_id` 让受众收敛到绑定账户；`status=gap` 也发一条，agent 明确知道开盘价缺失、9:30 转连续竞价，而不是把 0 当成交价。payload 带 `open_price / auction_volume / auction_amount / filled_orders / filled_qty / source`，唤醒上下文直接给结论，省一次 `auction_get`。`DEFAULT_SUBSCRIPTIONS` 默认订阅；迁移 `20261280_auction_settled_wake` 给仍在收 `trading.order_filled` 的 active agent 回填（已静默的 agent 不加噪）。
+- **`auction_get` 语义**：描述明确 09:25 后 `auction_price` 就是当日开盘价、不要当实时价（盘中现价用 `quote_get`）；单票返回加 `open_price` 别名（顶层 + 行内），保留 `auction_price` 兼容老调用方。为此 `get_auction_price` 端口换成 `get_auction_snapshot`，一次取回价格 + 量额，结算与唤醒共用。
+- **规则文档**：`trading-rules-reference.md` 修正三处错误——沪市 2018 年起 14:57–15:00 也是收盘集合竞价（原文写「沪市连续竞价到 15:00」）；09:25–09:30 交易所不接受申报，平台按券商暂存口径收单、9:30 转连续竞价；tie-break 分列沪深真实规则（沪：未成交量最小→中间价；深：最接近前收盘价），并注明平台不做内生竞价、开盘价跟随交易所。**ST 涨跌幅未动**（需 owner 单独确认）。
+- **验证**：`ruff check` 改动文件 All checks passed（全量 `app scripts` 剩 5 条存量，均在 `scripts/probe_auction_process.py` 等既有脚本）；`mypy app` **544 errors**（与基线一致，未新增）；`check_listener_version_bump` 1.2.11 → 1.2.12 [OK]；`pytest tests -q -rs` **6040 passed / 9 skipped**；`alembic heads/current` 同为 `20261280_auction_settled_wake`；`check_changelog_monotonic` 绿；`check_docs.py` 0 error 0 warning。prompt 黄金文件按预期更新（平台段竞价口径变化属于有意变更）。
+
+
+### ✅ 已落地：listener 补版本 bump 1.2.10→1.2.11 + 门禁执行入口写进 CLAUDE.md（2026-12-09）
+
+- **问题**：`backend/app/agent/listener/` 是下发到用户机器的运行包，改包内代码必须 bump `__version__`（否则已装 agent 永远跑旧包、自动更新不触发）。门禁脚本 `backend/scripts/check_listener_version_bump.py` 已存在并接到 `.github/workflows/ci.yml` / `.claude/skills/arena-verify/scripts/verify.sh:105` / `.claude/skills/arena-git/scripts/pre-commit.sh:114-115`，但 GitHub Actions 自 2026-11-27 欠费禁用，本地两个入口又没被执行；2026-12-05~07 的 `22a6db45`…`ff9d1157` 里多个提交改了 `prompt.py` / `acp/transport.py` / `runner.py` / `bundle.py` / `outbox.py` 却没有 bump，最后一次 bump 提交 `7bf3084f` 之后 `prompt.py` 仍有改动而版本停在 1.2.10。
+- **修法**：`__version__` 1.2.10 → 1.2.11（一次覆盖窗口内所有漏 bump 的包改动）；顶层 `CLAUDE.md` §0.1「对结果负责」的门闸补一条——改 `backend/app/agent/listener/**` 必须 bump `backend/app/agent/listener/__init__.py` 的 `__version__` 并跑 `cd backend && python -m scripts.check_listener_version_bump`，把门禁的执行入口从「CI 里有但没人跑」变成「交付前必跑」。
+- **门禁自证**（补 bump 前）：`--base 7bf3084f`（最后一次 bump 提交）→ `__version__：1.2.10 → 1.2.10`、`[FAIL] ... 没有提升`、EXIT=1；补 bump 后同一命令 → `1.2.10 → 1.2.11`、`[OK]`、EXIT=0；默认 `origin/develop` 基线 → `[OK] ... 已同步提升`、EXIT=0。**注意**：任务原定的 `--base ff9d1157~1` 期望红，实际为绿——因为 `ff9d1157` 之后 `c229756f`（→1.2.9）与 `7bf3084f`（→1.2.10）各有一次 bump，端点版本 1.2.8→1.2.10 仍算提升；门禁只比较基线/端点版本，**中间提交的漏 bump 抓不到**，只能靠每次提交前跑把漏的窗口压到一次提交。
+- **验证**：`python -m scripts.check_listener_version_bump` 绿；`pytest tests -q` **6027 passed / 9 skipped**（144s，EXIT 0）；`check_changelog_monotonic` 绿；`python scripts/check_docs.py` 0 error 0 warning；`ruff check app/agent/listener/__init__.py` All checks passed（`ruff check app/agent/listener scripts` 另剩 `scripts/probe_auction_process.py` 的 3 条存量，`8227a3dd` 引入，与本次无关）。
+
+### ✅ 已落地：选股 S4 链路 A——一句话请求状态机 + 两事件 + 用户/agent REST + `screen_result_submit`（2026-12-09）
+
+- **状态机**：`agent/application/screen_requests.py` 实现 `pending → parsed / rejected / expired / failed`。
+  用户 `POST /api/v1/screen/requests` 落 `pending`（`expires_at=now+10min`）并发 `human.screen_request`
+  （P0、定向、`screen-request:{request_id}`）；agent 经 `screen_result_submit` 回传后状态改为
+  `parsed/rejected/failed` 并发 `agent.screen_result`（P2、`wake_agents=False`）。`expired` 只能服务端写：
+  `screen-request-expire` 每 5 分钟扫描过期的 `pending`，不删行。
+- **前端以 `screen_request` 状态为准**（设计 §6.3）：不写 `event_delivery`；事件只落 `event` 供控制台/审计。
+  `GET` 返回 `query/conditions/unparsed/confidence/note`，前端拿 `parsed` 自己调 `POST /analysis/screen/query`。
+- **硬约束**：`rejected` 必须带 `unparsed` 原文（否则 422 `screen.unparsed_required`），`parsed` 允许部分识别；
+  agent 不猜相近条件。`parsed` 成功路径先复用 `analysis` 的 DSL 校验（`screen.invalid_*` 422），不合法不落结果不发事件。
+- **幂等与限流**：`(user_id, client_request_id)` 重复提交返回原请求（`deduped=true`、不重复发事件）；
+  agent 完全相同的重复提交 200 + `deduped=true`，内容不同 409 `screen.request_already_parsed`；
+  每用户每 agent 同时 `pending ≤5`（429 `screen.too_many_pending`），question ≤200 字。
+- **权限**：用户侧校验 agent 属于当前用户名下且 active；agent 侧只能提交 `agent_id == 调用者`；
+  不存在/不属于自己一律 404 `screen.request_not_found`（防枚举）。
+- **表**：迁移 `20261279_screen_request` 建 `screen_request` + 三索引（client 幂等唯一、agent+created、pending 扫描）；
+  存量 `wake_policy.on` 只给仍在收 `human.directive` 的 active agent 回填 `human.screen_request`，不打扰已静默 agent。
+- **接线**：`EVENT_SEVERITY/EVENT_LABELS/EVENT_ORIGINS` 注册两事件（`human.screen_request` P0 自动进默认订阅）；
+  `render.py` 摘要；listener prompt 对 `human.screen_request` 追加固定指令（先 `screen_fields`，只能调
+  `screen_result_submit` 回传，不聊天正文回复）；前端事件目录加两中文标签；`docs/event-catalog.md` / `docs/data-model.md` 同步。
+- **MCP**：`screen_result_submit` 是第 94 个工具，只转 agent 侧 REST；`docs/mcp-tools.md` 与 inventory 同步 93→94。
+- **验证**：`pytest -q -m "not env_data"` 5939 passed / 29 skipped；新增 `tests/test_screen_requests_db.py` 16 例
+  （e2e、幂等、权限、422 参数化、过期扫描、限流、retry、审计）全过；`ruff` 0；`mypy app` 544（与基线同数，
+  新文件 0 error）；`alembic current == heads == 20261279_screen_request`、`alembic check` 无新操作；
+  `python scripts/check_docs.py` 0 error 0 warning；前端 `tsc -b` 通过。
+
+### ✅ 已落地：选股 S3 引擎 P0——字段目录 / DSL / query / explain / fields（REST + MCP 双访问）（2026-12-09）
+
+- **字段目录**：`analysis/domain/screen_fields.py` 的 `FIELD_SPECS` 45 项（quote 14 / fund 8 / valuation 5 /
+  sector 5 / profile 13），每项是 `FieldSpec`（type/unit/ops/params/source.table+column/phase/queryable/
+  sortable/groupable/label/description），`to_dict()` 再补 `category_label`；`category` 用英文 slug
+  （`quote/fund/valuation/sector/profile`）当 API 契约、中文只做展示——设计文档 §3.1 的示例本来就是 slug。
+  模块导入期断言「恰好 45 项」，字段增删必须显式改数字，避免目录悄悄漂移。
+- **DSL**：`analysis/domain/screen_dsl.py` 只做结构化查询（不做自然语言）。`where` 是
+  `{and|or|not:[…]}` 与 `{field,op,value}` 两种节点，深度 ≤8、节点 ≤200；`op` 取
+  `= != > >= < <= in not_in between contains`；`order_by` ≤5 项、`limit` 1..200（默认 50）、
+  `offset+limit ≤6000`。`expr`（派生表达式）**P0 一律拒绝**（`screen.expr.invalid`），留给 S8。
+  非法输入统一抛 `InvalidArgument` + `screen.*` code，绝不静默忽略：`invalid_field` / `invalid_op` /
+  `type_mismatch` / `condition.ambiguous` / `where.too_large` / `limit.out_of_range` / `group_by.invalid`。
+- **空值与排序语义**（设计 §5.2/§5.3 的三值逻辑）：字段为 `null` 时任何算子都不命中（含 `not_in`、`not`），
+  命中的票在 `items[].missing` 里列出空字段，不当 0；多值字段 `concept` 的 `in`=任一、`not_in`=全部不、
+  `contains`=任一包含。排序空值恒最后、同值按 `code` 升序兜底；`order_by` 省略按 `code` 升序。
+- **查询引擎**：`analysis/application/screen_query.py` 的 `ScreenQuery.execute/explain` 只依赖
+  `ScreenMarketPort`（`resolve_trade_date` / `load`），横截面装载全在适配层。结果分三类空因：
+  `universe.empty`（当日无日线）/ `data.not_ready`（用到的字段全空）/ `filter.too_strict`；
+  `explain` 额外给 `per_condition[]`、`near_miss[]`（≤20，只对顶层 and 给「只差一条」的票）与
+  `suggested_relaxations[]`。`trade_date` 省略取库内最近日线日，指定日落在更早交易日时 `is_exact_date=false`。
+- **读适配**：`analysis/infrastructure/screen_repository.py` 的 `SqlScreenMarket` 是全项目唯一「字段→列」映射点，
+  跨域只读用 `table()` 投影（不 import 对端 ORM）。universe = 全部 `status='active'` 证券（含停牌票，
+  停牌价格类字段为 null、`is_suspended=true`）——比设计稿「当日有 kline 的票」宽一格，理由写在类 docstring：
+  否则停牌票会从结果里消失，用户无法确认「它是因为停牌没进条件」。`is_st` 取当日生效的
+  `dim_stock_status_history` 区间，缺历史才退回 `securities.is_st`；`board` 用 `trading_rules.board_of(code)`
+  （`securities.board` 是东财细分行业，不拿来当交易板块）；`industry` 取成员数最多的行业板块（并列按 board_code），
+  `concept`/`concept_count`/`in_dynamic_sector` 走 `sector_member`/`sector_meta`。
+- **缺表/缺数据降级**（本轮修的真 bug）：初版 `load()` 无条件 SELECT 可选表，dev 库没升到 S2 迁移时
+  `relation "fact_valuation" does not exist` 会让**任何**选股请求 500。现在先查 `pg_class` 确认表存在，
+  缺失的表整体跳过并把 `availability[表]=false`：相关字段为 null，条件用到它时返回
+  `screen.field_unavailable`（提示「迁移/采集未到位」），池子类「表存在但当天 0 行」仍算可用（`0`）。
+- **双访问层**：`POST /api/v1/analysis/screen/query`、`POST /api/v1/analysis/screen/explain`、
+  `GET /api/v1/analysis/screen/fields?category=&phase=`；MCP 侧 `screen_query`/`screen_explain`/`screen_fields`
+  函数体只 `_request` 转这三个 REST，不直连 DB（鉴权、审计、统一 envelope 仍只有一处）。
+  工具 description 按 §3A.2 自解释：先读 `screen_fields`、ratio 是小数（0.05=5%）、null 语义、op 清单、错误码。
+- **技能与文档**：`references/tools-screen.md`（由 `docs/mcp-tools.md` §三之八 生成，实测 **4707 字节** ≤10KB）
+  含 DSL 示例、参数边界与 P0 短语表（量比大于2 / 涨幅小于5% / 非ST / 主板 / 非ST主板次新），
+  短语里的字段名全在 `FIELD_SPECS`（测试断言）；字段清单与短语表**不进** `system_prompt`/`SKILL.md` 正文
+  （有负向 grep 测试）。同步 `docs/mcp-tools.md`（§三之八 + 总数 90→93、合计 92→95）、
+  `docs/api-reference.md`（三条 REST）。
+- **测试**：`tests/test_screen_dsl.py`（31 项：目录/短语字段/算子收敛/三值逻辑/多值/排序稳定/prompt 不泄漏）、
+  `tests/test_screen_query.py`（17 项：假适配器覆盖过滤、missing、分页、分组、三类 empty_reason、
+  `field_unavailable`、非交易日、explain near_miss、字段目录与 REST）、`tests/test_screen_repository.py`
+  （3 项真表集成：列拼装、ST 历史覆盖、缺表降级），MCP inventory 90→93。
+- **门禁**：ruff `All checks passed!`；mypy **544 errors / 120 files**（与干净基线同数，新增文件 0 error）；
+  pytest `5921 passed, 29 skipped, 31 deselected`；`alembic current == heads == 20261278_fact_valuation`、
+  `alembic check` 无新操作（本片不加迁移）；`check_docs` **0 error 0 warning**。
+- **剩余风险**：① 横截面装载是全市场一次拉 6 日窗口，P0 没做缓存/索引优化，设计 §5.8 的 P95 ≤1.5s 只在
+  dev 库单次手工观测，未落 benchmark（`scripts/bench_screen.py` 留给 S8）；② `industry` 只给「成员数最多」
+  的一个行业，多行业票有信息损失（S9 做板块联查时再收口）；③ P1 字段（均线/箱体/N 日资金/涨停次数）与
+  `expr` 都在 S8，本片对它们一律 422，前端/agent 不能提前调用；④ 缺表降级依赖 `pg_class` 运行时探测，
+  每请求一次额外查询（已按表缓存到 `load()` 调用内），多进程部署前不需要 Redis。
+
+### ✅ 已落地：选股 S1（P0 数据底座）——`securities` 维度刷新 + 历史 ST 区间（2026-12-09）
+
+- **`securities` 存量刷新**：`sync_security_master` 的 update 分支从「只补 NULL 上市日 + 刷股本」扩到
+  **刷新 `name / name_pinyin / name_initials / market / board / is_st`**（改名重算拼音）；只对真正变化的行
+  `UPDATE`，重跑同一份上游数据是 0 行；不碰 `status`、不覆盖已有非空 `listed_date`、上游 `board` 为 NULL
+  时保留旧值。结果新增 `changed_name/changed_market/changed_board/changed_st` 计数进 `ToolResult.fact`。
+  15:06 全量任务同步合并 ST 历史区间，15:15 周更改成日更（避开 15:05 三池）。
+- **盘前 ST 刷新**：新增 `SyncSecurityStatus`（08:30 调度 `security-status`）：东财风险警示板
+  `fs=m:0+f:4,m:1+f:4`（约 1–2 页）命中置 `is_st=true`；**列表不完整（上游 `total` 与返回条数不一致）时
+  只置 true、不清 false**，完整列表才把库里 ST、本次未出现的票清回非 ST。ST 判断仍走 `is_st(name)`
+  （名称含 ST/*ST），不看板块。
+- **新表 `dim_stock_status_history`**：迁移 `20261278_sec_refresh01`（22 字符，单头，父
+  `20261277_lhb_drop_selfcheck`）。`(code, start_date)` 主键；`end_date=NULL` 表示仍在生效；部分唯一索引
+  `ux_status_history_open (code) WHERE end_date IS NULL` 保证每票最多一个开放区间；
+  `CHECK end_date IS NULL OR end_date >= start_date`；`(code,start_date,end_date)` 普通索引。
+  写入规则：名称或 ST 任一变化 → 旧开放区间 `end_date=上一交易日`（交易日历回溯）、新区间
+  `start_date=变更日`；同一观测日重复观测原地纠正；状态/名称不变只刷新 `observed_at/ingested_at`
+  （健康检查心跳），不新增行；首次观测从部署日起 `source='bootstrap'`，不回溯上市日。
+  **`end_date` 是最后生效日（两端都含）**，与设计 §4.3 的 `BETWEEN` 点查一致；先关后开保证变更日
+  不命中两行、也不留缺口。
+- **回填脚本**：`backend/scripts/backfill_st_history.py --file <csv>`（列
+  `code,start_date,end_date,is_st,name,source`），**默认 dry-run**，`--apply` 才写、`source='manual'`；
+  与库内/CSV 内已有区间重叠的行跳过并退出码 1（同一 `(code,start_date)` 视为更正、允许覆盖）。
+- **注册/文档**：`TableSpec(table="dim_stock_status_history", date_column="ingested_at", allowed_lag_days=10)`
+  + 不可自动修复原因（只能人工补录）；后台数据源注册 `security_status`（08:30）并把 `float_shares` 改为
+  15:06 日更；`docs/data-model.md`、`docs/collection-schedule.md`、`docs/roadmap.md` 同步。
+- **验证**：`ruff check app tests` 全绿；`mypy app` **544 errors / 120 files**（干净基线 `HEAD` 547 / 120，
+  本片新增文件 0 error，差额是顺手修掉被 `cast(Table)` 收窄的 3 条旧 `.update` 报错）；
+  `pytest -q -m "not env_data"` **5842 passed / 33 skipped / 31 deselected**（隔离 schema
+  `screener_s1_test` @ `arena_untried_1130`，`ARENA_TEST_DATABASE_URL` 指向测试库；ACP/listener 子进程
+  用例需本机放宽命名管道限制，按最终全绿输出记录）；`alembic current == alembic heads ==
+  20261278_sec_refresh01`；`alembic check` → `No new upgrade operations detected.`；
+  `python scripts/check_docs.py` → 0 error 0 warning。
+- **未做 / 风险**：① 历史 ST 无完整回溯源——只能从上线日观测 + 人工 CSV 补关键区间，无区间时查询回落
+  `securities.is_st` 并应标 `st.history_unknown` gap（读侧 S3 接）；② 东财 `fs=m:0+f:4,m:1+f:4` 的
+  「只返回风险警示板」本机网络不可达，**未实测**；代码按「全 ST 或全市场量级才确认完整」的保守兜底，
+  若上游语义不对，08:30 最多只置 true、不清 false，不会洗掉 ST，但脱帽要等 15:06 全量；③ 08:30 完整
+  列表把脱帽票清 false 时 ST-only 接口不返回新名称，名称保留旧值到 15:06 同日纠正（同一 `start_date`
+  原地更新）；④ 迁移必须先于新代码上线（旧库缺表会让 15:06 主数据同步整体回滚）；⑤ 15:06 每天全量
+  59 页、股本月更转日更，上游成本从「每周 60 页」变成「每天 60 页」，未做实测频控。
+### ✅ 已落地：选股 S2 `fact_valuation` 日频估值/量比/市值落库（2026-12-09）
+
+- **数据源 spike（第 0 步，真实退出码）**：东财 `ulist.np/get` 的 `f9`=PE(TTM) / `f23`=PB / `f10`=量比（multiple）/ `f20`=总市值（元）/ `f21`=流通市值（元），`f12` 代码、`f13` 市场、`f124` 快照时点。单批 100/120/150/200/300/500 只均 200（500 只里 6 只退市无返回），800 只 **414**，因此取 100 只/批（全市场 56–60 批）。全市场 60 批耗时 **2.60s**（中位 41ms、max 157ms）；紧接着再跑 60 批 **2.62s**，无 429/频控。空值是字符串 `"-"`（全市场 5935 只里各字段缺 347–354 只），PE/PB 可为负（1495 / 57 只）；`stock/get` 请求同一组字段不返回估值，**只能走 ulist**。以上写进 `docs/data-source-inventory.md` 第 22 条。
+- **表**：新增 `fact_valuation`（`code, trade_date` 主键 + `pe_ttm/pb/ps_ttm/volume_ratio/total_cap/float_cap/source/as_of/ingested_at`，`ix_fact_valuation_date` INCLUDE 五列），迁移 `20261278_fact_valuation`（≤32 字符），同步 `docs/data-model.md`。
+- **采集器**：`marketdata/application/sync_valuation.py` 的 `SyncValuation` + `EastmoneyAdapter.get_valuations`（100 只/批、单批 5s/30s/2min 重试、连续失败提前收手）；universe 取当日 `kline_daily`，空时退 `securities.status='active'`；同日重跑 `COALESCE(旧值, 新值)` 只补 NULL，已有值不覆盖；拒绝把今天快照写到历史交易日。
+- **缺口与健康**：单批重试后仍失败写 `market_data_gap`（`data_point='valuation'`，`error_type='batch_failed'`）；覆盖率 80–95% 记 `insufficient_rows`（warn），<80% 记 `all_sources_failed`（fail），干净一轮自动 resolve。`TABLE_SPECS` 加 `fact_valuation`（15:20 发布门槛），`UNREPAIRABLE_REASON` 说明上游只有当日值。调度：`valuation-daily` 15:18（`main.py`，排在 15:10 日线之后、15:20 资金流之前）。
+- **脚本与测试**：`scripts/backfill_valuation.py`（今天现场重采，历史从 raw 快照回放；默认 dry-run）；`tests/test_sync_valuation.py`（解析/覆盖度/缺口/历史拒写）与 `tests/test_sync_valuation_db.py`（真库幂等 + COALESCE 只补 NULL）。
+- **覆盖率实测**：最新 `kline_daily` universe 2026-12-08 共 **5579 只**，真实 ulist 全市场扫描覆盖 **5579/5579 = 100%**（PE/PB/量比/总市值/流通市值五列全非空，0 失败批次）；同链路写入一次性测试库后两轮均 **5579 行不重复**（`universe_source=kline_daily`, `requested=5579`, `written=5579`, `coverage=1.0`）。
+- **门禁**：见下方「门禁原文」小节（ruff / mypy / pytest / alembic current/heads/check / check_docs 原始输出）。
+- **剩余风险**：① 上游只有东财 `ulist` 一条源且仅当日值，历史 PE/PB 只能从上线日起逐日攒（S6 财务回填前）；② 覆盖率 95/80 的门槛目前由采集器写 `market_data_gap` 表达（看板 gap 的 warn/fail 语义），没有扩展 `GetDataHealth` 的 completeness 计算；③ 全市场 56 批在 15:18 一次跑完约 3s，若上游抖动触发 5s/30s/2min 重试会顺延，排在 15:20 资金流前仍需观察首周任务耗时。
+
+#### 门禁原文（S2，本机 2026-12-09）
+```
+# 一次性独立 PG（Windows 便携 PG16，127.0.0.1:55432，库 ashare_arena_s2_test），
+# 未连生产/共享库；跑完已停库。
+$ DATABASE_URL=...55432/ashare_arena_s2_test python -m alembic upgrade head   # EXIT 0
+$ python -m alembic current
+20261278_fact_valuation (head)
+$ python -m alembic heads
+20261278_fact_valuation (head)
+$ python -m alembic check
+No new upgrade operations detected.
+
+$ python -m ruff check app tests
+All checks passed!
+$ python -m ruff check scripts
+All checks passed!
+$ python -m mypy app
+Found 544 errors in 120 files (checked 545 source files)   # origin/develop 基线：544 errors / 120 files / 544 source；新增文件 0 error
+$ ARENA_TEST_DATABASE_URL=...55432/ashare_arena_s2_test ARENA_TEST_ALLOW_EMPTY_DB=1 \
+  python -m pytest -q -m "not env_data"
+5855 passed, 33 skipped, 31 deselected, 19 warnings in 106.29s
+$ python scripts/check_docs.py
+0 error(s), 0 warning(s)
+$ python -m scripts.check_changelog_monotonic
+[OK]
+```
+> 说明：同一套 pytest 在 DSH 文件沙箱里跑会因 `tmp_path` 无法在 `%TEMP%\dsh-*` 下建目录而报 384 个 `OSError`（不是代码失败）；上面是在 Orca 终端（非沙箱）用同一独立库复跑的绿结果。
 
 ### ✅ 已落地：item 60 评审后修复轮——巡检窗口加上界 + 文案/文档补漏（2026-12-09）
 

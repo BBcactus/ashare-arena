@@ -22,6 +22,9 @@ GAP_ERROR_TYPES = frozenset(
         "blocked",
         "empty",
         "insufficient_rows",
+        # 批量接口里部分批次重试后仍失败（估值 ulist 分批采集）：其余批次已落库，
+        # 不是全源失败，但也不能当「完整采到」。
+        "batch_failed",
         # 单位守卫拒收（例如两融金额疑似亿元写成元）：既不是行数不足，也不是源全挂。
         "unit_mismatch",
         "parse_error",
@@ -43,6 +46,7 @@ _MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("rate_limited", ("限流", "429", "rate limit", "too many requests")),
     ("http_5xx", ("500", "502", "503", "504", "5xx", "server error")),
     ("blocked", ("封禁", "blocked", "forbidden", "403")),
+    ("batch_failed", ("batch_failed", "批次失败")),
     ("insufficient_rows", ("insufficient_rows", "根数不足", "不足以覆盖")),
     ("parse_error", ("解析", "parse", "json", "格式")),
     ("empty", ("空", "empty", "无数据", "没有数据")),

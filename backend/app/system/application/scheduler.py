@@ -1119,7 +1119,13 @@ class DataScheduler:
         async def _share_capital() -> dict:
             return await self._sync("float-shares", market, "float-shares")
 
+        async def _security_status() -> dict:
+            return await self._sync("security-status", market, "security-status")
+
         jobs = [
+            # 盘前 ST 刷新（08:30）：只取风险警示板 1–2 页，把当天新戴帽的票 is_st 翻正。
+            # 排在开盘前，盘中/盘前按 `is_st` 排除 ST 才不会漏；全量名称/板块留到 15:06。
+            Job("security-status", time(8, 30), _security_status),
             # 每槽一个任务名：`seal:10:00` 只管 10:00 那一槽，补跑不串槽
             Job("seal:10:00", time(10, 0), _seal_job("10:00"), slot="10:00"),
             Job("seal:11:00", time(11, 0), _seal_job("11:00"), slot="11:00"),
@@ -1132,11 +1138,11 @@ class DataScheduler:
             Job("reasons", time(15, 6), _reasons),
             Job("emotion", time(15, 7), _emotion),
             Job("minute", time(15, 10), _minute),
-            # 流通股本 + 证券主数据：静态数据，每个自然周成功一次即可。
-            # 本周尚无成功记录时，每个交易日 15:15 之后都允许补跑（失败/进程不在/周中部署）；
-            # 成功后本周不再跑。时点仍保持 15:15（必须早于 15:30 的日线定格）；
-            # 每天全量拉 60 页既无必要，也把一次上游抖动放大成当天的失败面。
-            Job("float-shares", time(15, 15), _share_capital, weekly=True),
+            # 证券主数据 + 流通股本：S1 起从「每周一次」改成**日更**（15:06，避开 15:05 三池）。
+            # 15:05 全量 sweep 本来就每天跑池子，不新增上游请求；`float_shares_as_of` 随之
+            # 每天准确，修掉「历史回放用最新股本快照」的一阶偏差。名称/市场/板块/is_st 也在
+            # 这一轮刷新，并合并 ST 历史区间（status != active 的行不碰）。
+            Job("float-shares", time(15, 6), _share_capital),
             Job("flows", time(15, 20), _flows),
             Job("themes", time(15, 21), _themes),
             Job("sector", time(15, 25), _sector),

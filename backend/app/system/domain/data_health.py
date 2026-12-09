@@ -314,7 +314,7 @@ def _trade_date_spec(name: str) -> TableSpec:
     )
 
 
-#: 有 `trade_date` 的 19 张表（`margin_trade_daily` 上游 T+1 发布，容一天滞后）。
+#: 有 `trade_date` 的 20 张表（`margin_trade_daily` 上游 T+1 发布，容一天滞后）。
 TRADE_DATE_TABLES: tuple[TableSpec, ...] = tuple(
     _trade_date_spec(name)
     for name in (
@@ -337,20 +337,32 @@ TRADE_DATE_TABLES: tuple[TableSpec, ...] = tuple(
         "stock_flow",
         "candidates",
     )
-) + (TableSpec(table="margin_trade_daily", date_column="trade_date", allowed_lag_days=1),)
+) + (
+    TableSpec(table="margin_trade_daily", date_column="trade_date", allowed_lag_days=1),
+    # 估值 15:18 才采：15:20 之前缺当日数据是正常的（同龙虎榜发布时点口径），
+    # 过了 15:20 或次日仍缺才落 stale；覆盖率 <95% 由采集器写 market_data_gap。
+    TableSpec(table="fact_valuation", date_column="trade_date", publish_after=time(15, 20)),
+)
 
-#: 只有入库时间、没有业务日期的 4 张表。
+#: 只有入库时间、没有业务日期的 5 张表。
 #:
 #: `sector_member` / `securities` 是静态数据，调度改成「每周成功一次，本周未成功时补跑」
 #: （见 `system/application/scheduler.py` 的 `Job.weekly`）。新鲜度判定相应放宽到 10 个
 #: 交易日：周更任务成功后本周不再写，「一致到上一次成功」本身就跨 5 个交易日（含当天）；
 #: 再留 5 个交易日余量给周内重试 / 节假日调休，超过 10 个交易日仍没刷新才报 stale。
 #: `news` / `sector_meta` 仍是日更，维持默认 0。
+#:
+#: `dim_stock_status_history` 是事件表（ST/名称变化才新增区间）：写入侧每天刷新开放区间的
+#: `observed_at/ingested_at` 作为心跳，所以按 10 个交易日判「任务是不是停了」；历史区间本身
+#: 不按日期判脏。没有上游可重拉，修复入口只有人工 CSV（`scripts/backfill_st_history.py`）。
 INGESTED_AT_TABLES: tuple[TableSpec, ...] = (
     TableSpec(table="news", date_column="ingested_at"),
     TableSpec(table="sector_member", date_column="ingested_at", allowed_lag_days=10),
     TableSpec(table="sector_meta", date_column="ingested_at"),
     TableSpec(table="securities", date_column="ingested_at", allowed_lag_days=10),
+    TableSpec(
+        table="dim_stock_status_history", date_column="ingested_at", allowed_lag_days=10
+    ),
 )
 
 #: 业务日期不是 `trade_date` 的表：外盘日线按**美股当地交易日** `us_date` 落库，
@@ -546,9 +558,19 @@ UNREPAIRABLE_REASON: Mapping[str, str] = {
         "盘中情绪脉冲只在当时提供，上游不提供历史；"
         "日更已接入（连续竞价每 3 分钟，intraday-snapshot），历史数据需回补，见 docs/data-bootstrap.md。"
     ),
+    "fact_valuation": (
+        "估值（PE/PB/量比/市值）来自东财 ulist 的当日快照，上游不提供历史值；"
+        "当日漏采可手动跑 `python -m scripts.backfill_valuation --date <今天>` 重采，"
+        "更早只能从 raw 快照回放（若当天采集已落盘），见 docs/data-bootstrap.md。"
+    ),
     "news": (
         "资讯上游只提供最新一页，历史缺口无法自动回补；"
         "历史数据需回补，见 docs/data-bootstrap.md。"
+    ),
+    "dim_stock_status_history": (
+        "历史 ST 区间没有完整回溯源：只能从上线日起每日观测，早期区间靠人工从公告/"
+        "交易所名录补录（`scripts/backfill_st_history.py --file <csv>`，source='manual'）。"
+        "任务停止只会缺观测日后的变更，不会让既有区间失真。"
     ),
 }
 

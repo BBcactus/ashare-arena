@@ -219,6 +219,15 @@ class Settings(BaseSettings):
     quiet_news_digest_max_items: int = 10
     # 集合竞价每日快照（auction_daily）：09:25 定开盘价后抓一次
     auction_enabled: bool = True
+    # 开盘集合竞价结算（09:25:10）：把 09:15–09:25 的竞价单按真实开盘价一次性撮合。
+    # 关掉后竞价单会留到 09:30 由 matcher 兜底清标记、转连续竞价。
+    auction_settle_enabled: bool = True
+    # 竞价窗口（09:15–09:30）取价的新鲜度上限。竞价快照可能几十秒不更新，
+    # 比连续竞价的 risk_quote_max_age_seconds（60s）放宽；隔夜行情仍会被拒绝。
+    auction_quote_max_age_seconds: float = 300.0
+    # 竞价成交量占委托量的比例：0 或 >=1 表示可成交单全部成交（默认，D4=A）；
+    # (0,1) 时按整手向下取整部分成交，用于平台侧流动性约束的实验开关。
+    auction_participation_rate: float = 1.0
     # 盘中情绪快照（market_intraday）保留期：每 3 分钟一行，超过这个天数的每天 16:35 清掉
     market_intraday_retention_days: int = 90
     # Agent 上下文保留期（item 243 S5，docs/prompt-management.md §5.3）：

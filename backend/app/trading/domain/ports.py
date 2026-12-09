@@ -29,6 +29,8 @@ from app.trading.domain.mandate import AgentProfile
 from app.trading.domain.models import (
     Account,
     AccountBinding,
+    AuctionSettlement,
+    AuctionSnapshot,
     BookView,
     LedgerEntry,
     Order,
@@ -61,6 +63,13 @@ class MarketReadPort(Protocol):
     """交易需要的行情切片：最新价 + 五档（matcher 每轮实时读，不落盘）。"""
 
     async def quote(self, code: str) -> QuoteView: ...
+
+    async def auction_quote(self, code: str) -> QuoteView:
+        """竞价时段取价：允许 `price <= 0`（09:15–09:25 尚未产生成交），
+
+        但 `prev_close` 与涨跌停必须可用——竞价挂单的定价基准就是昨收/涨跌停，
+        不能因为「最新价为 0」把整段竞价窗口拒掉（研究 R1）。
+        """
 
     async def quotes(self, codes: list[str]) -> dict[str, QuoteView]: ...
 
@@ -249,6 +258,36 @@ class TradingRepository(Protocol):
     ) -> list[Order]: ...
 
     async def list_open_orders(self, limit: int = 50) -> list[Order]: ...
+
+    async def list_auction_pending_orders(
+        self, *, since: datetime, before: datetime
+    ) -> list[Order]:
+        """`auction_pending=true`、未成交、提交时间在 `[since, before)` 的委托。
+
+        09:25 结算用 `before=09:25:00`：之后提交的单属于「券商暂存」，不参与本次
+        开盘价撮合，09:30 直接转连续竞价。
+        """
+
+    async def clear_auction_pending(self, *, since: datetime) -> int:
+        """把 `since` 之后提交的 `auction_pending=true` 全部清掉，返回清除行数。
+
+        09:30 matcher 兜底用：结算漏跑 / 开盘价 gap 时，竞价单不能永远卡在 pending。
+        """
+
+    async def get_auction_snapshot(
+        self, trade_date: date, code: str
+    ) -> AuctionSnapshot | None:
+        """`auction_daily` 的 09:25 竞价结果（开盘价 + 竞价量额）；没有返回 None。
+
+        量额缺失时字段为 `None`，不要用 0 冒充。`price<=0` 视为没有开盘价。
+        """
+
+    async def get_auction_settlement(
+        self, trade_date: date, code: str
+    ) -> AuctionSettlement | None: ...
+
+    async def upsert_auction_settlement(self, settlement: AuctionSettlement) -> None:
+        """按 `(trade_date, code)` 插入或更新结算台账。"""
 
     async def list_open_order_codes(self) -> list[str]:
         """有在途委托的代码（去重）。行情快照范围要包含它们，否则贴板后采不到封单量。"""

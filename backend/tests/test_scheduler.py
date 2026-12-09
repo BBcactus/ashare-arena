@@ -194,7 +194,7 @@ def test_force_session_does_not_move_job_times():
     scheduler = DataScheduler(forced, _Market())  # type: ignore[arg-type]
     assert scheduler._jobs
     assert {job.at for job in scheduler._jobs} != {time(0, 0)}
-    assert scheduler._jobs[0].at == time(10, 0)
+    assert next(job for job in scheduler._jobs if job.name == "seal:10:00").at == time(10, 0)
 
 
 def test_add_daily_job_runs_once_per_trading_day():
@@ -622,17 +622,25 @@ def test_static_data_jobs_are_weekly_but_daily_jobs_are_not():
     scheduler = DataScheduler(settings, _Market())  # type: ignore[arg-type]
     jobs = {job.name: job for job in scheduler._jobs}
 
-    assert jobs["float-shares"].weekly is True
+    # S1：证券主数据 + ST 历史从周更改成日更（15:06）；盘前 08:30 单独刷 ST。
+    assert jobs["float-shares"].weekly is False
+    assert jobs["float-shares"].at == time(15, 6)
+    assert jobs["security-status"].weekly is False
+    assert jobs["security-status"].at == time(8, 30)
     assert jobs["members"].weekly is True
     # 其余日更任务不受影响
     assert jobs["sector"].weekly is False
     assert jobs["sector-flow"].weekly is False
     # 后台任务页据此计算「下一次真实执行日」
     status = {item["name"]: item for item in scheduler.status()["jobs"]}
-    assert status["float-shares"]["weekly"] is True
+    assert status["float-shares"]["weekly"] is False
     assert status["float-shares"]["week_done"] is False
+    assert status["float-shares"]["retry_wait_seconds"] is None
+    assert status["security-status"]["weekly"] is False
+    assert status["members"]["weekly"] is True
+    assert status["members"]["week_done"] is False
     # 本周未成功：页面按退避冷却算重试时间（没有历史失败时是首档 30 分钟）
-    assert status["float-shares"]["retry_wait_seconds"] == 1800
+    assert status["members"]["retry_wait_seconds"] == 1800
     assert status["sector"]["retry_wait_seconds"] is None
     assert status["sector"]["weekly"] is False
     # 外盘跟的是别人的日历：状态里必须带 trading_day_only=False，展示层据此不套

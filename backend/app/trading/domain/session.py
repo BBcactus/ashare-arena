@@ -1,0 +1,125 @@
+"""交易时段窗口：把「现在什么阶段」翻译成「允许做什么」。
+
+`shared.kernel.time.market_phase()` 只回答阶段（开盘竞价 / 连续竞价 / 收盘竞价…），
+本模块回答每个阶段能挂单、能撤单、能撮合、held 单能不能下——所有时段闸门
+（下单、撤单、matcher、held）都从这里取判据，避免各处再写一遍 hour/minute 比较。
+
+口径（设计见 `docs/design/auction-matching-research.md` §5）：
+
+- 09:15–09:20 开盘集合竞价：可挂可撤、不撮合；
+- 09:20–09:25 开盘集合竞价撤单锁：可挂、不可撤、不撮合；
+- 09:25–09:30 开盘价已定：平台「券商暂存」口径，可挂可撤、不撮合（D1=B），
+  竞价单在 09:25 由 `SettleOpenAuction` 按真实开盘价一次性撮合；
+- 09:30–11:30 / 13:00–14:57 连续竞价：可挂可撤、撮合；
+- 14:57–15:00 收盘集合竞价：可挂、不可撤、不撮合（本片不做收盘竞价撮合，D6=A）；
+- 其余（盘前 / 午休 / 收盘后）：不可挂、不可撤、不撮合。
+
+`held`（平台唤醒的自主单）只在连续竞价可下（D2=A）；竞价窗口的委托只能由
+owner 显式指令（full）产生。
+
+本函数只看墙钟，不看交易日历；节假日/周末由调用方（matcher、held 闸门）
+先用 `TradingCalendarPort` 判断——行情和账务都不是「按星期」决定的。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+
+from app.shared.kernel.time import MarketPhase, market_phase
+
+#: 09:15–09:30：开盘集合竞价全窗口（含 09:25 后的平台暂存段）。
+_OPENING_AUCTION_PHASES = frozenset(
+    {
+        MarketPhase.CALL_AUCTION_OPEN,
+        MarketPhase.CALL_AUCTION_LOCKED,
+        MarketPhase.AUCTION_SETTLED,
+    }
+)
+
+#: 连续竞价阶段。
+_CONTINUOUS_PHASES = frozenset({MarketPhase.MORNING, MarketPhase.AFTERNOON})
+
+
+@dataclass(frozen=True, slots=True)
+class OrderWindow:
+    """某一时刻的委托窗口。`can_*` 就是各闸门唯一该看的判据。"""
+
+    phase: MarketPhase
+    can_place: bool
+    can_place_held: bool
+    can_cancel: bool
+    can_match: bool
+    #: 09:15–09:30：开盘集合竞价窗口（含 09:25–09:30 的券商暂存段）
+    opening_auction: bool = False
+    #: 09:20–09:25：开盘竞价撤单锁
+    open_cancel_locked: bool = False
+    #: 14:57–15:00：收盘竞价撤单锁
+    close_cancel_locked: bool = False
+
+    @property
+    def is_continuous(self) -> bool:
+        return self.phase in _CONTINUOUS_PHASES
+
+
+def order_window(now: datetime) -> OrderWindow:
+    """墙钟 → 委托窗口。纯函数，无 IO、不看日历。"""
+    phase = market_phase(now)
+    match phase:
+        case MarketPhase.CALL_AUCTION_OPEN:
+            # 可挂可撤：09:15 后的撤单是真实可行的（交易所 09:20 才锁）
+            return OrderWindow(
+                phase=phase,
+                can_place=True,
+                can_place_held=False,
+                can_cancel=True,
+                can_match=False,
+                opening_auction=True,
+            )
+        case MarketPhase.CALL_AUCTION_LOCKED:
+            return OrderWindow(
+                phase=phase,
+                can_place=True,
+                can_place_held=False,
+                can_cancel=False,
+                can_match=False,
+                opening_auction=True,
+                open_cancel_locked=True,
+            )
+        case MarketPhase.AUCTION_SETTLED:
+            # 09:25–09:30：开盘价已定，交易所不接受申报；平台按券商暂存口径
+            # 先收下（可挂可撤），09:30 统一转连续竞价（D1=B）。
+            return OrderWindow(
+                phase=phase,
+                can_place=True,
+                can_place_held=False,
+                can_cancel=True,
+                can_match=False,
+                opening_auction=True,
+            )
+        case MarketPhase.MORNING | MarketPhase.AFTERNOON:
+            return OrderWindow(
+                phase=phase,
+                can_place=True,
+                can_place_held=True,
+                can_cancel=True,
+                can_match=True,
+            )
+        case MarketPhase.CLOSING_AUCTION:
+            # 收盘集合竞价：交易所接受申报、不接受撤单；本片不撮合（D6=A）。
+            return OrderWindow(
+                phase=phase,
+                can_place=True,
+                can_place_held=False,
+                can_cancel=False,
+                can_match=False,
+                close_cancel_locked=True,
+            )
+        case _:
+            # 盘前 / 午休 / 收盘后：三个动作全关。
+            return OrderWindow(
+                phase=phase,
+                can_place=False,
+                can_place_held=False,
+                can_cancel=False,
+                can_match=False,
+            )

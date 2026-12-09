@@ -38,14 +38,21 @@ float_shares        bigint NULL  -- 流通股本（股）；停牌/无价时 NUL
 float_shares_as_of  date   NULL  -- 该股本值的快照日（= 采集时的最新交易日，不是除权日）
 ```
 
-> **上市日写入（2026-11-24，item 193）**：`listed_date` 由 15:15 的 `float-shares` **周更**任务（CLI 别名 `securities`；
-> 每个自然周成功一次后不再跑，本周未成功时按 30m→1h→2h→4h 退避重试、每天最多 4 次）
+> **上市日写入（2026-11-24，item 193）**：`listed_date` 由 15:06 的 `float-shares` **日更**任务（CLI 别名 `securities`；
+> S1 起从周更改成日更，见 `docs/collection-schedule.md`）
 > 从东财 `clist/get` 的 `f26`（YYYYMMDD）写入：新代码**拿到真实上市日才 INSERT**；已有行只在 `listed_date IS NULL`
 > 时补，已有非空值一律不覆盖（与上游不一致只 warning，不改库）。**上市日由主数据同步写入，兜底顺序不变**：
 > `securities.listed_date` → `kline_daily` 最早日 → 东财 F10 `LISTING_DATE`（`infrastructure/listing.py`）。
 > 上游没给（待上市/申购中，`f26` 为 `-`）就留 NULL，绝不用 kline 首日或「今天」顶替。
 >
-> **流通股本与换手率（2026-11-24，item 172）**：`float_shares` 由 15:15 的 `float-shares` **周更**任务刷新，
+> **维度刷新（选股 S1）**：15:06 的全量任务还会刷新已有行的 `name / name_pinyin / name_initials /
+> market / board / is_st`——只对真正变化的行发 UPDATE，重跑同一份上游数据是干净的 0 行；
+> **不碰 `status`、不覆盖已有非空 `listed_date`、上游 `board` 为 NULL 时保留旧值**。改名会重算拼音，
+> 否则搜索索引会失真。08:30 另有 `security-status` 只取东财风险警示板（`fs=m:0+f:4,m:1+f:4`，约 1–2 页）
+> 把新戴帽的票 `is_st` 翻正；**列表被截断/上游失败时只置 true、不清 false**，只有完整列表才把
+> 「库里是 ST、本次没出现」的票清回非 ST（否则一次抖动会把全市场 ST 洗成非 ST）。
+>
+> **流通股本与换手率（2026-11-24，item 172）**：`float_shares` 由 15:06 的 `float-shares` **日更**任务刷新，
 > 来源是东财 `clist/get` 的 `f21`（流通市值）÷ `f2`（最新价），逐只与 `stock/get` 的 `f85` 核对一致（平安银行 19,405,684,991）。
 > **换手率不在库里存列，读出时算**：`turnover_rate = 当日 volume(股) / float_shares(股)`，
 > 返回 RATIO（0.0150 = 1.50%），量化到小数点后 4 位；任一侧缺失或 ≤0 → **NULL**（不是 0）。
@@ -57,6 +64,37 @@ float_shares_as_of  date   NULL  -- 该股本值的快照日（= 采集时的最
 > 覆盖率实测（2026-11-24）：全市场 `clist` 返回 5578 只有值，与库内 `securities` 交集 5577 只；
 > 当日 `kline_daily` 截面 5575 只**全部**有流通股本 → 当日可交易股票的换手率 100% 可算。
 > 库里 5927 只中约 350 只（多为长期停牌/退市整理）没有值，它们的日线通常也没有，排行里不出现。
+
+### dim_stock_status_history（历史 ST 状态区间）
+```
+code          text        -- 6 位代码
+start_date    date        -- 区间首日（含）
+end_date      date NULL   -- 最后生效日（含）；NULL = 仍在生效
+is_st         bool
+name          text        -- 该区间内的证券名称（PIT 名称过滤用）
+source        text        -- observed / bootstrap / manual
+observed_at   timestamptz -- 本次观测时点
+ingested_at   timestamptz
+PK(code, start_date)
+CHECK (end_date IS NULL OR end_date >= start_date)
+UNIQUE INDEX ux_status_history_open (code) WHERE end_date IS NULL
+INDEX ix_status_history_code_range (code, start_date, end_date)
+```
+
+> **为什么按区间存、不按日存（选股 S1）**：ST 变化是稀疏事件（一年几百次），按日存会变成第二张
+> `securities × 交易日` 的大表；区间表只记变更点。点查用设计 §4.3 的
+> `:trade_date BETWEEN start_date AND COALESCE(end_date, '9999-12-31')`，**两端都含**——
+> 所以变更日旧区间 `end_date = 上一交易日`、新区间 `start_date = 变更日`，首尾相接，不会在变更日命中两行。
+>
+> **写入规则**：每次 08:30 `security-status` / 15:06 `security-master` 拿到 `(name, is_st)` 后与当前开放区间比较；
+> 名称或 ST 任一变化就「先关旧（end=上一交易日，按交易日历回溯）再开新（start=变更日）」。
+> 同一观测日重复观测（08:30 先记、15:06 纠正脱帽票名称）原地更新，不新增行；状态与名称都没变只刷新
+> `observed_at/ingested_at`（健康检查据此判任务是否停了），不新增行。首次观测从部署日起插
+> `source='bootstrap'`，**不把当前状态回溯到上市日**。
+>
+> **无区间怎么办**：查询回落 `securities.is_st` 并标 `st.history_unknown` gap——历史 ST 没有完整回溯源，
+> 只能从上线日观测 + 人工补录；补录入口 `backend/scripts/backfill_st_history.py --file <csv>`（默认 dry-run，
+> 写 `source='manual'`），与已有区间重叠的行会被跳过。**脱帽写新区间，不改旧区间**。
 
 ### kline_daily（个股日线，原价 + 前复权派生）
 ```
@@ -186,7 +224,7 @@ status          text        -- 最终封住/炸板
 `python -m scripts.board_count_audit` 只读对拍脚本。口径四条，都是 2026-11-24 全量对拍时从真库反推出来的：
 
 1. **涨停判定**：`close == 涨停价`，涨停价 = `昨收 × (1 + 板块涨跌幅)` 取整到分。
-   板块幅度复用 `shared.kernel.trading_rules.limit_pct`：主板 10% / ST 5% /
+   板块幅度复用 `shared.kernel.trading_rules.limit_pct`：主板 10%（含 ST） /
    创业板·科创板 20% / 北交所 30%。
 2. **取整分板块**：沪深创科**四舍五入到分**（`ROUND_HALF_UP`）；北交所**涨停向下、跌停向上**取整到分
    （`ROUND_DOWN` / `ROUND_UP`）。证据（2026-09..11 全市场日线）：北交所 12 个「收在涨停价」的交易日
@@ -358,6 +396,37 @@ UNIQUE(code, trade_date)
 > （价格/金额仍保留）。**这两天历史行已于 2026-11-24 回补**（11083 行 ×100，
 > 备份 `backend/backups/auction_volume_unit_20261124T184606.json`），复跑 dry-run `nothing to fix`。
 
+### auction_frame（集合竞价过程帧）
+
+> 设计：`docs/design/auction-process-capture.md` §4.1。与 `auction_daily` 的分工——后者
+> 一天一行、只留 09:25 定盘结果；本表按 `(code, trade_date, captured_at)` 存 09:15–09:25
+> 的过程帧。**只读**：matcher / 风控不读本表（竞价撮合规则是最大成交量，不是五档逐档吃单）。
+
+```
+code              text
+trade_date        date
+captured_at       timestamptz   -- 本地抓取时刻，截断到秒
+source_ts         timestamptz   -- 源端时间戳（新浪[31]/腾讯[30]/东财 f86），拿不到 NULL
+match_price       Decimal(10,3) -- 虚拟匹配价；09:25 前 ≠ 开盘价
+match_volume      bigint        -- 股
+match_amount      Decimal(18,2) -- 元
+unmatched_volume  bigint        -- 股；推不出写 NULL，不写 0
+unmatched_side    text          -- 'bid' | 'ask'
+bid1_price        Decimal(10,3)
+bid1_volume       bigint
+ask1_price        Decimal(10,3)
+ask1_volume       bigint
+prev_close        Decimal(10,3)
+change_pct        Decimal(7,4)  -- 比例：+9.99% → 0.0999
+source            text
+ingested_at       timestamptz   -- default now()
+PRIMARY KEY (code, trade_date, captured_at)
+INDEX ix_auction_frame_date_time (trade_date, captured_at)
+```
+
+> **缺口口径**：拿不到的字段一律 NULL，不写 0（`unmatched_volume` / `unmatched_side`
+> 推不出就留空）。`change_pct` 是比例，与 `Quote` / `auction_daily` 同口径。
+
 ### index_meta（指数元数据）
 ```
 code            text PK      -- sh000001 / sz399001 / hs300 …
@@ -526,6 +595,24 @@ small_net  / small_pct
 ingested_at     timestamptz
 ```
 > 东财 ulist `f62/f66/f72/f84` 口径；数据源给百分数，入库前 ÷100 存小数。
+
+### fact_valuation（日频估值/量比/市值，S2）
+```
+code            text PK
+trade_date      date PK
+pe_ttm          Decimal(12,4)  -- 市盈率(TTM) 倍数，亏损可为负，缺值 NULL
+pb              Decimal(12,4)  -- 市净率，亏损可为负
+ps_ttm          Decimal(12,4)  -- P1 起由 fact_finance 回填/现算，S2 不写
+volume_ratio    Decimal(12,4)  -- 量比 multiple（2.0 = 2 倍），不是百分数
+total_cap       Decimal(18,2)  -- 总市值，单位元
+float_cap       Decimal(18,2)  -- 流通市值，单位元
+source          text NOT NULL DEFAULT 'eastmoney'
+as_of           timestamptz     -- 上游快照时点（ulist f124），不是入库时间
+ingested_at     timestamptz
+```
+> 东财 `ulist.np/get` 的 `f9/f23/f10/f20/f21` 当日快照（`SyncValuation`，交易日 15:18）。
+> 主键 `(code, trade_date)`；同日重跑只补 NULL，已有值不覆盖。停牌/退市字段是字符串 `-`，一律 NULL，不填 0。
+> 索引 `ix_fact_valuation_date (trade_date) INCLUDE (pe_ttm,pb,volume_ratio,total_cap,float_cap)`。
 
 ### sector_meta（板块元数据 + 拼音检索）
 ```
@@ -1557,7 +1644,32 @@ updated_at      timestamptz
 ```
 > 状态机只有 `pending → accepted → done` 与 `pending → declined`；`failed` 由超时/异常收尾。状态变更用 CAS（`UPDATE … WHERE status = 期望值`）防并发重复接受。任务**不携带权限**：派发事件 `origin=agent:{from}`，目标会话仍是 `held`，交易仍按目标自己的 mandate 与 `agent.autoexec_enabled`。配额按上海自然日：发送 3 / 接收 10 / 同一对 5（`Settings.task_*_per_day`）。owner 通过 `/my/agents/{id}/tasks` 只读查看，不能代 agent 回执。
 
+### screen_request（一句话选股请求，S4）
+```
+screen_request      -- 人一句话 → agent 解析 → 结构化条件；前端以本表状态为准
+id                bigint PK
+request_id        uuid UNIQUE     -- 对外 id；dedupe `screen-request:{request_id}`
+user_id           uuid            -- 发起人
+agent_id          uuid            -- 目标 agent（必须属于该 user 且 active）
+question          text            -- 原文，≤200 字
+client_request_id text            -- 客户端幂等键，可空
+status            text default 'pending' -- pending / parsed / rejected / expired / failed
+parsed            jsonb           -- 解析结果 {query, conditions, unparsed, confidence, note}
+parse_error       jsonb           -- 422 详情（invalid_field / unparsed_required …）
+wake_id           bigint          -- 入队后的 wake_queue.id，可空
+event_id          bigint          -- human.screen_request 的 event.id
+created_at        timestamptz
+updated_at        timestamptz
+expires_at        timestamptz     -- POST 时 now()+10min
+索引 ux_screen_request_client (user_id, client_request_id) UNIQUE WHERE client_request_id IS NOT NULL
+索引 ix_screen_request_agent_created (agent_id, created_at DESC)
+索引 ix_screen_request_pending (status, expires_at) WHERE status = 'pending'
+检查 status ∈ 五态
+```
+> `expired` 只能服务端写：`screen-request-expire` 每 5 分钟把 `pending` 且过 `expires_at` 的行置 `expired`（不删行）。agent 只能提交 `parsed/rejected/failed`；`rejected` 必须带 `unparsed` 原文（否则 422），`parsed` 允许部分未识别。回传成功后发 `agent.screen_result`（P2，`wake_agents=False`），前端轮询本表而不是 `event_delivery`。
+
 ### chat_room_attachment / dm_attachment（附件）
+
 ```
 chat_room_attachment -- 群聊消息附件（P2）
 id              bigint PK
@@ -1891,6 +2003,7 @@ origin          text        -- agent / risk_trigger / conditional / replace / ad
 parent_trigger_id bigint NULL      -- 本单由哪条触发单下出（PR-2）
 replaces_order_id bigint NULL      -- 改单场景：被替换的原委托（PR-2）
 priority        int         -- 撮合优先级，默认 100；保护子单 10 / 条件子单 50（PR-2）
+auction_pending bool        -- 09:15–09:30 下的 full 单：09:25 由开盘竞价结算撮合，09:30 兜底清标记
 ```
 
 > `origin/priority` 迁移时先加 nullable 列、按 `agent_id` 回填后再 `SET DEFAULT`；
@@ -1998,7 +2111,28 @@ price           Decimal(10,3)
 qty             int
 fee             Decimal(18,2)
 traded_at       timestamptz
+match_type      text        -- continuous 连续竞价 / open_auction 开盘集合竞价；后者 (order_id) 唯一
 ```
+
+### oms_auction_settlement（开盘集合竞价结算，按票幂等）
+```
+id              bigint PK
+trade_date      date
+code            text
+auction_price   Decimal(12,3) NULL  -- 真实开盘价；gap 时为空，不拿平台委托自算
+status          text        -- settled 已结算 / gap 无开盘价跳过
+source          text        -- auction_daily / quote
+filled_orders   int         -- 本次结算成交的委托数
+filled_qty      int
+gap             text        -- status=gap 时的原因（auction.price_missing 等）
+created_at      timestamptz
+updated_at      timestamptz
+UNIQUE(trade_date, code)
+INDEX (trade_date, status)
+```
+
+> 09:25:10 由 `SettleOpenAuction` 写；`(trade_date, code)` 唯一键 + `oms_trade`
+> 的 `(order_id) WHERE match_type='open_auction'` 唯一索引共同保证重复跑不重复成交。
 
 ### oms_position（持仓）
 ```

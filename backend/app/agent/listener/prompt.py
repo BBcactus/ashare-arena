@@ -100,7 +100,9 @@ PLATFORM_SECTION = """\
 ## 平台：A股模拟盘竞技场
 
 - 虚拟资金的模拟盘：委托按盘口价成交，撮合每 3 秒扫一次队列，不是实时成交。
-- 交易时段对齐真实 A 股：09:15–09:25 与 14:57–15:00 集合竞价，09:30–11:30 与 13:00–14:57 连续竞价；其余时间不能下单。
+- 交易时段对齐真实 A 股：09:15–09:20 可挂可撤；09:20–09:25 可挂**不可撤**；09:25 以开盘价一次性撮合；
+  09:25–09:30 可挂可撤但不撮合（平台暂存，9:30 统一参与连续竞价）；09:30–11:30 与 13:00–14:57 连续竞价；
+  14:57–15:00 收盘竞价暂不撮合、不可撤；其余时间不能下单。
 - 你的每一次下单都受 mandate 与当次授权约束，越权会被风控直接拒单。
 - 账户不止一个时，下单/撤单/查持仓/查委托都显式传 `account_id`：不传只兜底到你的个人默认账户，
   比赛账户**永远不会**被自动兜底（没有个人账户时返回 `account.required`）。可用账户见「账户」段的清单。
@@ -155,6 +157,16 @@ EVENT_PLAYBOOKS: dict[str, str] = {
         "owner 在跟你说话：先回答他问的那件事，再决定要不要动仓位。\n"
         "- 先用读工具把事实查清楚（行情 / 持仓 / 委托 / 账户），别凭上一轮的记忆回答。\n"
         "- 问题与动作无关时可以只回答不动手；做完用 `wake_done` 记下结论。"
+    ),
+    "human.screen_request": (
+        "这是一条**选股请求**，不是聊天：owner 要你把一句话翻译成结构化选股条件。\n"
+        "- 先调 `screen_fields` 看字段名 / 类型 / 算子（别凭记忆猜）；`ratio` 一律小数（0.05 = 5%）。\n"
+        "- 把能识别的部分写成 DSL（`where` / `order_by` / `limit`）与逐条 `conditions`；"
+        "未识别片段必须原样放进 `unparsed`，禁止猜一个相近条件。\n"
+        "- 只能调用 `screen_result_submit`（payload 里的 `request_id`）回传："
+        "`status=parsed/rejected/failed`；不要用聊天正文回复，也不要直接返回个股列表。\n"
+        "- `status=rejected` 必须带 `unparsed`；DSL 校验失败（`screen.invalid_*`）可以改一次再提交。\n"
+        "- 不要下交易结论、不要下单；这一轮只做解析与回传。"
     ),
     "market.watch_hit": (
         "你订阅的标的触发了异动：这是「去看一眼」的信号，不是「必须交易」的指令。\n"
@@ -1770,6 +1782,8 @@ def _directive_lines(ctx: WakeContext) -> list[str]:
             "  这些消息要**一起回答**：先归并相关的问题，再给一份完整回复，不要逐条重复客套。"
         )
         return lines
+    if ctx.event_type == AUCTION_SETTLED_EVENT_TYPE:
+        return _auction_settled_lines(payload)
     if ctx.event_type in DELTA_BLOCK_EVENT_TYPES:
         # 配置/资金事件已经渲染成结构化增量块（`config_delta` / `capital_delta`）：
         # 再把原始 payload 按 dict repr 贴一遍，既是重复又是机器话（§5.5 / §5.8.4）。
@@ -1780,6 +1794,45 @@ def _directive_lines(ctx: WakeContext) -> list[str]:
     if ctx.event_payload:
         return [f"- 事件内容：`{ctx.event_payload}`"]
     return []
+
+
+#: 09:25 开盘集合竞价结算事件（`trading.auction_settled`）：payload 已带开盘价/竞价量额，
+#: 唤醒时直接说结论，省一次 `auction_get`（S3）。
+AUCTION_SETTLED_EVENT_TYPE = "trading.auction_settled"
+
+
+def _auction_settled_lines(payload: dict[str, Any]) -> list[str]:
+    """竞价结算唤醒的事件行：开盘价、竞价量额、本人成交。"""
+    code = payload.get("code") or "—"
+    if payload.get("status") == "gap":
+        return [
+            (
+                f"- 09:25 开盘集合竞价结算：{code} 没能取到开盘价，你的竞价单 9:30 转连续竞价；"
+                "不要把成交价当 0，也不用再调 `auction_get`。"
+            ),
+        ]
+    source = payload.get("source") or "未知来源"
+    lines = [
+        (
+            f"- 09:25 开盘集合竞价已结算：{code} 开盘价 `{_fmt_price(payload.get('open_price'))}` 元"
+            f"（来源 `{source}`）。"
+        ),
+    ]
+    parts: list[str] = []
+    if payload.get("auction_volume") is not None:
+        parts.append(f"竞价量 {_fmt_count(payload['auction_volume'])} 股")
+    if payload.get("auction_amount") is not None:
+        parts.append(f"竞价额 {_fmt_amount(payload['auction_amount'])} 元")
+    filled_orders = int(payload.get("filled_orders") or 0)
+    if filled_orders:
+        parts.append(
+            f"你的竞价单成交 {filled_orders} 笔 / {_fmt_count(payload.get('filled_qty'))} 股"
+        )
+    else:
+        parts.append("本轮没有你的竞价成交")
+    lines.append("- " + " · ".join(parts) + "。")
+    lines.append("- 开盘价与量额就是这里给的，不用再调 `auction_get`；盘中现价看 `quote_get`。")
+    return lines
 
 
 #: held 授权的「自动执行」限制（item 243 S1a 从 `_tools` 挪出来的那句）。
@@ -2392,9 +2445,10 @@ def _situation(ctx: WakeContext) -> str:
             "这次是平台自动触发的唤醒。**连续竞价（09:30–11:30 / 13:00–14:57）里你可以"
             f"自主下单**，{quota_text}，并且照样受 mandate 三档约束；超限返回 "
             "`risk.held_order_quota_exceeded`（消息里有已用/上限），别重试。\n"
-            "集合竞价（09:15–09:25 / 14:57–15:00）与非交易时段不要下单——价格未定或盘已收，"
+            "集合竞价窗口（09:15–09:25 / 14:57–15:00）不要自主下单——价格未定或收盘竞价暂不撮合，"
             "`order_place` 会被风控拒。持仓有风险时先写 note / 改 plan / 排 agenda，"
-            "必要时调 `order_cancel` 撤掉未成交的旧单（撤单任何时候都不受限）。\n"
+            "必要时调 `order_cancel` 撤掉未成交的旧单（09:20–09:25 与 14:57–15:00 是撤单锁，"
+            "撤单会被拒；其余时段可撤）。\n"
             + HELD_AUTOEXEC_LIMIT
         )
     else:
@@ -2818,7 +2872,8 @@ def build_resume_sections(
         quota_text = "额度以服务端为准" if quota is None else "今日自主下单笔数不限制" if quota == 0 else f"今日最多自主下 {quota} 笔"
         delta_lines.append(
             "- **当次授权：held**（连续竞价 09:30–11:30 / 13:00–14:57 内可自主下单，"
-            f"{quota_text}，受 mandate 约束；集合竞价与非交易时段会被拒；撤单不受限）"
+            f"{quota_text}，受 mandate 约束；竞价窗口与非交易时段会被拒；"
+            "09:20–09:25 与 14:57–15:00 撤单锁，其余时段可撤）"
         )
         # 续用轮也要带上授权限制：上一轮的静态段里没有它（S1a 已把它从 tools 挪走）。
         if is_trader(ctx):

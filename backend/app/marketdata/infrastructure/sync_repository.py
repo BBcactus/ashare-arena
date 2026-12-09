@@ -13,8 +13,10 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from typing import Any, cast
 
 from sqlalchemy import (
+    Table,
     and_,
     bindparam,
     case,
@@ -32,6 +34,7 @@ from sqlalchemy.dialects.postgresql import distinct_on, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.marketdata.domain.models import (
+    AuctionFrame,
     AuctionTick,
     DailyBar,
     DtStock,
@@ -44,7 +47,10 @@ from app.marketdata.domain.models import (
     SectorFlow,
     SectorFlowPoint,
     SecurityMaster,
+    SecurityStatusSyncResult,
     SecuritySyncResult,
+    StockStatusHistoryResult,
+    StockStatusObservation,
     ZbStock,
     ZtStock,
     margin_amounts_look_yuan,
@@ -57,6 +63,7 @@ from app.marketdata.infrastructure.models import (
     AuctionDaily,
     DtPool,
     EmotionDaily,
+    FactValuation,
     IndexKline,
     IndexMeta,
     KlineDaily,
@@ -87,11 +94,15 @@ from app.marketdata.infrastructure.models import (
     Security,
     SprintPool,
     StockFlow,
+    StockStatusHistory,
     StockTheme,
     ThemeDaily,
     ZbPool,
     ZtPool,
     ZtReason,
+)
+from app.marketdata.infrastructure.models import (
+    AuctionFrame as AuctionFrameRow,
 )
 from app.marketdata.infrastructure.models import (
     LhbSeat as LhbSeatRow,
@@ -1766,6 +1777,65 @@ class SqlSyncRepository:
                     col: getattr(stmt.excluded, col)
                     for col in chunk[0]
                     if col not in ("code", "trade_date")
+                },
+            )
+            await self._session.execute(stmt)
+        return len(values)
+
+    async def upsert_valuations(
+        self, trade_date, rows, *, ingested_at: datetime, source: str | None = None
+    ) -> int:
+        """日频估值/量比/市值：同日重跑**只补 NULL**，已有值一律不覆盖。
+
+        口径来自设计 §4.1 的文字说明（不是它示例 SQL 的 COALESCE 顺序）：
+        「同日重跑只补 NULL，不用空值覆盖已有值」。因此写
+        `ON CONFLICT DO UPDATE SET x = COALESCE(x, excluded.x)`——已有非空值优先，
+        只有库里还是 NULL 时才用本次快照补上。这样 15:18 采到一次成功快照后，重跑
+        不会把同一交易日的值漂移到另一个时点。`ingested_at` 记最后一次成功写入；
+        `source` / `as_of` 跟随最近一次快照，`ps_ttm`（P1 财务回填列）不在这里碰。
+        """
+        if not rows:
+            return 0
+        src = resolve_source(source) or "eastmoney"
+        table = FactValuation
+        unique_rows = _dedupe_by(
+            rows,
+            lambda row: (normalize_code(row.code), trade_date),
+            label="fact_valuation",
+        )
+        values = [
+            {
+                "code": normalize_code(row.code),
+                "trade_date": trade_date,
+                "pe_ttm": row.pe_ttm,
+                "pb": row.pb,
+                "volume_ratio": row.volume_ratio,
+                "total_cap": row.total_cap,
+                "float_cap": row.float_cap,
+                "source": src,
+                "as_of": row.as_of or ingested_at,
+                "ingested_at": ingested_at,
+            }
+            for row in unique_rows
+        ]
+        for chunk in _chunks(values):
+            stmt = insert(table).values(chunk)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[table.code, table.trade_date],
+                set_={
+                    col: func.coalesce(getattr(table, col), getattr(stmt.excluded, col))
+                    for col in (
+                        "pe_ttm",
+                        "pb",
+                        "volume_ratio",
+                        "total_cap",
+                        "float_cap",
+                    )
+                }
+                | {
+                    "source": stmt.excluded.source,
+                    "as_of": stmt.excluded.as_of,
+                    "ingested_at": stmt.excluded.ingested_at,
                 },
             )
             await self._session.execute(stmt)
@@ -3977,6 +4047,119 @@ class SqlSyncRepository:
             total += (await self._session.execute(stmt)).rowcount or 0
         return total
 
+    #: `auction_frame` 幂等更新时参与「是否变化」判定的业务列（PK 之外）。
+    #: `ingested_at` 不参与判定——只在业务列真的变了才刷新，重试同一帧不写库。
+    _AUCTION_FRAME_COLUMNS = (
+        "source_ts",
+        "match_price",
+        "match_volume",
+        "match_amount",
+        "unmatched_volume",
+        "unmatched_side",
+        "bid1_price",
+        "bid1_volume",
+        "ask1_price",
+        "ask1_volume",
+        "prev_close",
+        "change_pct",
+        "source",
+    )
+
+    async def upsert_frames(
+        self,
+        rows: Sequence[AuctionFrame],
+        *,
+        ingested_at: datetime,
+    ) -> int:
+        """竞价过程帧幂等落库：PK `(code, trade_date, captured_at)` 冲突即更新非 PK 列。
+
+        同一帧重复写（调度重试、手工补采）不新增行；业务列没变时只判不写，返回 0。
+        缺数据留 NULL（不写 0）。非法代码单行跳过并 warning，其余行照常写入。
+        """
+        if not rows:
+            return 0
+        normalized: list[tuple[str, AuctionFrame]] = []
+        invalid = 0
+        for row in rows:
+            try:
+                normalized.append((normalize_code(row.code), row))
+            except InvalidArgument:
+                invalid += 1
+        if invalid:
+            logger.warning(
+                "auction_frame:%s：跳过 %d 行非法证券代码（其余 %d 行照常写入）",
+                rows[0].trade_date,
+                invalid,
+                len(normalized),
+            )
+        if not normalized:
+            return 0
+        unique_rows = _dedupe_by(
+            normalized,
+            lambda item: (item[0], item[1].trade_date, item[1].captured_at),
+            label=f"auction_frame:{normalized[0][1].trade_date}",
+        )
+        values = [
+            {
+                "code": code,
+                "trade_date": row.trade_date,
+                "captured_at": row.captured_at,
+                **{column: getattr(row, column) for column in self._AUCTION_FRAME_COLUMNS},
+                "ingested_at": row.ingested_at or ingested_at,
+            }
+            for code, row in unique_rows
+        ]
+        total = 0
+        for chunk in _chunks(values):
+            stmt = insert(AuctionFrameRow).values(chunk)
+            excluded = stmt.excluded
+            changed = None
+            for column in self._AUCTION_FRAME_COLUMNS:
+                cond = getattr(AuctionFrameRow, column).is_distinct_from(getattr(excluded, column))
+                changed = cond if changed is None else changed | cond
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[
+                    AuctionFrameRow.code,
+                    AuctionFrameRow.trade_date,
+                    AuctionFrameRow.captured_at,
+                ],
+                set_={
+                    **{column: getattr(excluded, column) for column in self._AUCTION_FRAME_COLUMNS},
+                    "ingested_at": excluded.ingested_at,
+                },
+                where=changed,
+            )
+            total += int(cast(Any, await self._session.execute(stmt)).rowcount or 0)
+        return total
+
+    async def search_frames(
+        self,
+        *,
+        trade_date: date,
+        code: str | None = None,
+        start_at: datetime | None = None,
+        end_at: datetime | None = None,
+        limit: int = 200,
+    ) -> list[dict]:
+        """按 `code + trade_date` 或 `trade_date + captured_at` 时间范围取帧序列。
+
+        返回按 `captured_at` 升序的字典行。`code` 为空取当日全市场；时间范围两端都含。
+        只读，不落审计。
+        """
+        stmt = select(AuctionFrameRow).where(AuctionFrameRow.trade_date == trade_date)
+        if code is not None:
+            stmt = stmt.where(AuctionFrameRow.code == normalize_code(code))
+        if start_at is not None:
+            stmt = stmt.where(AuctionFrameRow.captured_at >= start_at)
+        if end_at is not None:
+            stmt = stmt.where(AuctionFrameRow.captured_at <= end_at)
+        stmt = stmt.order_by(AuctionFrameRow.captured_at).limit(limit)
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return [
+            {column.name: getattr(row, column.name) for column in AuctionFrameRow.__table__.columns}
+            for row in rows
+        ]
+
     # ------------------------------------------------------------------ 搜索与指数快照
     async def search_securities(self, q: str, limit: int = 20) -> list[dict]:
         """代码/名称/全拼/首字母模糊搜索，精确代码与首字母前缀优先。"""
@@ -4154,23 +4337,53 @@ class SqlSyncRepository:
     async def sync_security_master(
         self, rows: Sequence[SecurityMaster], *, as_of_date: date, ingested_at: datetime
     ) -> SecuritySyncResult:
-        """落证券主数据：新代码拿到上市日才插；已有行只补 NULL 上市日 + 刷新流通股本。
+        """落证券主数据：新代码拿到上市日才插；已有行刷新维度 + 只补 NULL 上市日 + 刷股本。
 
-        三条硬约束（item 193）：
+        四条硬约束：
         1. `listed_date` 只在**库内为 NULL** 时写；已有非空值一律不覆盖，上游不一致只报告；
         2. 上游是新代码但没给上市日（待上市/申购中）就不入库——不插半成品主数据，
            避免 kline 采集把它当成「已上市」；
-        3. 股本同样只在上游有值时才写，绝不拿 NULL 覆盖已有值。
+        3. 股本同样只在上游有值时才写，绝不拿 NULL 覆盖已有值；
+        4. 已有行的 `name / market / board / is_st` 必须刷新（改名/戴帽脱帽/板块调整要生效），
+           但 `status` 与已有非空 `listed_date` 不碰；`board` 上游为 NULL 时保留旧值，
+           不拿「没给」覆盖「有」。
 
         整表读一次现状：`securities` 5900 行量级，读一次比逐只 EXISTS 便宜；也正因为是
         读-算-写，同一进程内的并发调用不会互相踩，跨进程仍是 at-least-once（写操作本身幂等）。
+        刷新只对**真正变化**的行发 UPDATE，所以同一份上游数据重跑是干净的 0 行。
         """
         if not rows:
             return SecuritySyncResult()
-        securities = Security.__table__
-        current: dict[str, date | None] = dict(
-            (await self._session.execute(select(Security.code, Security.listed_date))).all()
-        )
+        from app.shared.kernel.pinyin import pinyin_of
+
+        securities = cast(Table, Security.__table__)
+        current: dict[str, dict] = {}
+        for db_row in (
+            await self._session.execute(
+                select(
+                    Security.code,
+                    Security.name,
+                    Security.market,
+                    Security.board,
+                    Security.is_st,
+                    Security.name_pinyin,
+                    Security.name_initials,
+                    Security.listed_date,
+                )
+            )
+        ).all():
+            # 用位置列而非 `.mappings()`：仓储单测常见的 fake session 只实现 `.all()`，
+            # 返回元组；这里只读固定列顺序，位置索引足够且不依赖 Row 的映射能力。
+            current[str(db_row[0])] = {
+                "code": str(db_row[0]),
+                "name": db_row[1],
+                "market": db_row[2],
+                "board": db_row[3],
+                "is_st": db_row[4],
+                "name_pinyin": db_row[5],
+                "name_initials": db_row[6],
+                "listed_date": db_row[7],
+            }
         inserts: list[dict] = []
         inserted_by_code: dict[str, date] = {}
         inserted_with_float: set[str] = set()
@@ -4179,13 +4392,14 @@ class SqlSyncRepository:
         conflicts: list[tuple[str, date, date]] = []
         skipped: list[str] = []
         float_updates: list[dict] = []
+        detail_updates: list[dict] = []
+        changed_name = changed_market = changed_board = changed_st = 0
         for row in rows:
-            if row.code not in current:
+            db = current.get(row.code)
+            if db is None:
                 if row.listed_date is None:
                     skipped.append(row.code)
                     continue
-                from app.shared.kernel.pinyin import pinyin_of
-
                 full, initials = pinyin_of(row.name)
                 inserts.append(
                     {
@@ -4216,7 +4430,35 @@ class SqlSyncRepository:
                         "b_ingested_at": ingested_at,
                     }
                 )
-            db_listed = current[row.code]
+            name_changed = row.name != db["name"]
+            market_changed = row.market != db["market"]
+            # `board` 是可选列：上游偶发半行/停牌票会给空，保留旧值比清空更可信。
+            board_changed = row.board is not None and row.board != db["board"]
+            st_changed = bool(row.is_st) != bool(db["is_st"])
+            pinyin_missing = db["name_pinyin"] is None or db["name_initials"] is None
+            if name_changed or market_changed or board_changed or st_changed or pinyin_missing:
+                if name_changed or pinyin_missing:
+                    full, initials = pinyin_of(row.name)
+                else:
+                    full, initials = db["name_pinyin"], db["name_initials"]
+                detail_updates.append(
+                    {
+                        "b_code": row.code,
+                        "b_name": row.name,
+                        "b_name_pinyin": full,
+                        "b_name_initials": initials,
+                        "b_market": row.market,
+                        "b_board": row.board if row.board is not None else db["board"],
+                        "b_is_st": bool(row.is_st),
+                        "b_ingested_at": ingested_at,
+                    }
+                )
+                changed_name += int(name_changed)
+                changed_market += int(market_changed)
+                changed_board += int(board_changed)
+                changed_st += int(st_changed)
+            # 上市日只补空，逻辑与维度刷新互不依赖：上游没给上市日时继续按冲突/补空规则走。
+            db_listed = db["listed_date"]
             if row.listed_date is None:
                 continue
             if db_listed is None:
@@ -4235,7 +4477,7 @@ class SqlSyncRepository:
         done: set[str] = set()
         if inserts:
             # 冲突即忽略：另一个进程可能刚插了同一只票。那种情况下本轮不改它（不覆盖别人的值），
-            # 上市日/股本留给下一轮增量按「只补空」补齐。
+            # 上市日/股本/维度留给下一轮增量补齐。
             #
             # 必须分批：首次全量同步是 ~5900 行 × 12 列 = 7 万+ 个绑定参数，一次塞进
             # asyncpg 会炸 `InterfaceError: number of query arguments cannot exceed 32767`
@@ -4251,6 +4493,24 @@ class SqlSyncRepository:
                 done.update(returned.all())
             inserted = tuple(
                 (code, listed) for code, listed in inserted_by_code.items() if code in done
+            )
+
+        if detail_updates:
+            # 只写真正变化的行：重跑同一份上游数据不会把 ingested_at 刷新成「今天又采到了」。
+            # 走 Core Table 的 executemany update（where 的值在参数里，不回读 ORM 对象）。
+            await self._session.execute(
+                securities.update()
+                .where(securities.c.code == bindparam("b_code"))
+                .values(
+                    name=bindparam("b_name"),
+                    name_pinyin=bindparam("b_name_pinyin"),
+                    name_initials=bindparam("b_name_initials"),
+                    market=bindparam("b_market"),
+                    board=bindparam("b_board"),
+                    is_st=bindparam("b_is_st"),
+                    ingested_at=bindparam("b_ingested_at"),
+                ),
+                detail_updates,
             )
 
         if float_updates:
@@ -4293,7 +4553,346 @@ class SqlSyncRepository:
             listed_filled=tuple(listed_filled),
             listed_conflicts=tuple(conflicts),
             skipped_no_date=tuple(skipped),
-            listed_null_before=sum(1 for value in current.values() if value is None),
+            listed_null_before=sum(
+                1 for value in current.values() if value["listed_date"] is None
+            ),
+            changed_name=changed_name,
+            changed_market=changed_market,
+            changed_board=changed_board,
+            changed_st=changed_st,
+        )
+
+    async def sync_security_status(
+        self,
+        rows: Sequence[SecurityMaster],
+        *,
+        complete: bool,
+        as_of_date: date,
+        ingested_at: datetime,
+    ) -> SecurityStatusSyncResult:
+        """盘前风险警示板快照 → `securities.is_st`（+ 名称）。
+
+        安全规则（设计 §4.2）：命中行置 `is_st=true` 永远安全；把「库里是 ST、本次
+        没出现」置 false **只在列表完整时**做。上游失败/截断时 `complete=False`，
+        本轮只置 true、不清 false——一次抖动把全市场 ST 洗成非 ST 是静默漏排，
+        比漏更新更严重。
+
+        只刷新 `name`（命中行可能戴帽改名）和 `is_st`；`market/board` 不在这里动，
+        留给 15:06 的全量 `security-master`。`status` 永不碰。
+        """
+        if not rows:
+            return SecurityStatusSyncResult(upstream=0, complete=complete)
+        from app.shared.kernel.pinyin import pinyin_of
+
+        securities = cast(Table, Security.__table__)
+        incoming = {row.code: row for row in rows}
+        current: dict[str, dict] = {}
+        for item in (
+            await self._session.execute(
+                select(
+                    Security.code,
+                    Security.name,
+                    Security.name_pinyin,
+                    Security.name_initials,
+                    Security.is_st,
+                    Security.status,
+                ).where(
+                    or_(
+                        Security.code.in_(incoming),
+                        Security.is_st.is_(True),
+                    )
+                )
+            )
+        ).all():
+            current[str(item[0])] = {
+                "code": str(item[0]),
+                "name": item[1],
+                "name_pinyin": item[2],
+                "name_initials": item[3],
+                "is_st": item[4],
+                "status": item[5],
+            }
+
+        updates: list[dict] = []
+        observations: list[StockStatusObservation] = []
+        skipped: list[str] = []
+        st_set_true = 0
+        for code, row in incoming.items():
+            db = current.get(code)
+            if db is None or db["status"] != "active":
+                skipped.append(code)
+                continue
+            name_changed = row.name != db["name"]
+            st_changed = bool(row.is_st) != bool(db["is_st"])
+            if name_changed or st_changed:
+                if name_changed:
+                    full, initials = pinyin_of(row.name)
+                else:
+                    full, initials = db["name_pinyin"], db["name_initials"]
+                updates.append(
+                    {
+                        "b_code": code,
+                        "b_name": row.name,
+                        "b_name_pinyin": full,
+                        "b_name_initials": initials,
+                        "b_is_st": bool(row.is_st),
+                        "b_ingested_at": ingested_at,
+                    }
+                )
+                st_set_true += int(row.is_st and not db["is_st"])
+            observations.append(
+                StockStatusObservation(code=code, name=row.name, is_st=bool(row.is_st))
+            )
+
+        st_cleared = 0
+        if complete:
+            # 完整列表下，库里是 ST 但本次没出现的票：只改 is_st，名称保留到 15:06
+            # 全量刷新（ST-only 接口不返回脱帽票的新名字，不猜）。
+            for code, db in current.items():
+                if code in incoming or not db["is_st"] or db["status"] != "active":
+                    continue
+                updates.append(
+                    {
+                        "b_code": code,
+                        "b_name": db["name"],
+                        "b_name_pinyin": db["name_pinyin"],
+                        "b_name_initials": db["name_initials"],
+                        "b_is_st": False,
+                        "b_ingested_at": ingested_at,
+                    }
+                )
+                observations.append(
+                    StockStatusObservation(code=code, name=db["name"], is_st=False)
+                )
+                st_cleared += 1
+
+        if updates:
+            await self._session.execute(
+                securities.update()
+                .where(securities.c.code == bindparam("b_code"))
+                .values(
+                    name=bindparam("b_name"),
+                    name_pinyin=bindparam("b_name_pinyin"),
+                    name_initials=bindparam("b_name_initials"),
+                    is_st=bindparam("b_is_st"),
+                    ingested_at=bindparam("b_ingested_at"),
+                ),
+                updates,
+            )
+
+        return SecurityStatusSyncResult(
+            upstream=len(rows),
+            complete=complete,
+            updated=len(updates),
+            st_set_true=st_set_true,
+            st_cleared=st_cleared,
+            observations=tuple(observations),
+            skipped_unknown=tuple(skipped),
+        )
+
+    async def apply_stock_status_history(
+        self,
+        observations: Sequence[StockStatusObservation],
+        *,
+        trade_date: date,
+        previous_trade_date: date,
+        source: str,
+        observed_at: datetime,
+        ingested_at: datetime,
+    ) -> StockStatusHistoryResult:
+        """把「本次观测到的 (name, is_st)」合并进 ST 历史区间。
+
+        - 无开放区间：首次观测插 `bootstrap`（有历史行、只是异常缺开放区间时记 `observed`）；
+        - 状态/名称任一变化：旧区间 `end_date = 上一交易日`（开区间右端），再插新区间；
+        - 同一观测日重复观测（08:30 ST-only 后 15:06 全量纠正名称）：原地更新，不新增行；
+        - 状态与名称都没变：只刷新 `observed_at / ingested_at`（健康检查据此判新鲜度），
+          不新增行。
+        每只票最多一个开放区间由 `ux_status_history_open` 兜底；写入顺序固定「先关后开」。
+        """
+        if not observations:
+            return StockStatusHistoryResult()
+        hist = cast(Table, StockStatusHistory.__table__)
+        latest: dict[str, StockStatusObservation] = {}
+        for item in observations:
+            latest[item.code] = item
+        codes = list(latest)
+
+        active = set(
+            (
+                await self._session.scalars(
+                    select(Security.code).where(
+                        Security.code.in_(codes),
+                        Security.status == "active",
+                    )
+                )
+            ).all()
+        )
+        unknown = tuple(code for code in codes if code not in active)
+        codes = [code for code in codes if code in active]
+        if not codes:
+            return StockStatusHistoryResult(skipped_unknown=unknown)
+
+        has_history = set(
+            (
+                await self._session.scalars(
+                    select(hist.c.code).where(hist.c.code.in_(codes)).distinct()
+                )
+            ).all()
+        )
+        open_rows = (
+            await self._session.execute(
+                select(
+                    hist.c.code,
+                    hist.c.start_date,
+                    hist.c.name,
+                    hist.c.is_st,
+                ).where(hist.c.code.in_(codes), hist.c.end_date.is_(None))
+            )
+        ).all()
+        open_by_code = {
+            str(row[0]): {
+                "code": str(row[0]),
+                "start_date": row[1],
+                "name": row[2],
+                "is_st": row[3],
+            }
+            for row in open_rows
+        }
+
+        closes: list[dict] = []
+        inserts: list[dict] = []
+        corrections: list[dict] = []
+        heartbeats: list[dict] = []
+        bootstrapped = opened = closed = updated = unchanged = 0
+        for code in codes:
+            item = latest[code]
+            current = open_by_code.get(code)
+            if current is None:
+                is_bootstrap = code not in has_history
+                inserts.append(
+                    {
+                        "code": code,
+                        "start_date": trade_date,
+                        "end_date": None,
+                        "is_st": item.is_st,
+                        "name": item.name,
+                        "source": "bootstrap" if is_bootstrap else source,
+                        "observed_at": observed_at,
+                        "ingested_at": ingested_at,
+                    }
+                )
+                opened += 1
+                bootstrapped += int(is_bootstrap)
+                continue
+            if bool(current["is_st"]) == item.is_st and current["name"] == item.name:
+                heartbeats.append(
+                    {
+                        "b_code": code,
+                        "b_observed_at": observed_at,
+                        "b_ingested_at": ingested_at,
+                    }
+                )
+                unchanged += 1
+                continue
+            if current["start_date"] == trade_date:
+                corrections.append(
+                    {
+                        "b_code": code,
+                        "b_start_date": trade_date,
+                        "b_is_st": item.is_st,
+                        "b_name": item.name,
+                        "b_source": source,
+                        "b_observed_at": observed_at,
+                        "b_ingested_at": ingested_at,
+                    }
+                )
+                updated += 1
+                continue
+            # 开区间右端不含当天：旧状态在「上一交易日」收盘结束。
+            # 防御：开放区间起点晚于上一交易日（历史数据异常）时至少保证 end >= start。
+            end_date = max(previous_trade_date, current["start_date"])
+            closes.append({"b_code": code, "b_end_date": end_date})
+            inserts.append(
+                {
+                    "code": code,
+                    "start_date": trade_date,
+                    "end_date": None,
+                    "is_st": item.is_st,
+                    "name": item.name,
+                    "source": source,
+                    "observed_at": observed_at,
+                    "ingested_at": ingested_at,
+                }
+            )
+            closed += 1
+            opened += 1
+
+        if closes:
+            await self._session.execute(
+                hist.update()
+                .where(
+                    hist.c.code == bindparam("b_code"),
+                    hist.c.end_date.is_(None),
+                )
+                .values(end_date=bindparam("b_end_date")),
+                closes,
+            )
+        if inserts:
+            # 首次 bootstrap / 同日已有行（人工区间或 08:30 先开的）都走 upsert：
+            # 冲突键就是主键，重复跑同一观测日不会炸、也不会多一行。
+            rows_per_chunk = max(1, _MAX_BIND_PARAMS // len(inserts[0]))
+            for chunk in _chunks(inserts, size=rows_per_chunk):
+                stmt = insert(hist).values(chunk)
+                await self._session.execute(
+                    stmt.on_conflict_do_update(
+                        index_elements=[hist.c.code, hist.c.start_date],
+                        set_={
+                            "end_date": stmt.excluded.end_date,
+                            "is_st": stmt.excluded.is_st,
+                            "name": stmt.excluded.name,
+                            "source": stmt.excluded.source,
+                            "observed_at": stmt.excluded.observed_at,
+                            "ingested_at": stmt.excluded.ingested_at,
+                        },
+                    )
+                )
+        if corrections:
+            await self._session.execute(
+                hist.update()
+                .where(
+                    hist.c.code == bindparam("b_code"),
+                    hist.c.start_date == bindparam("b_start_date"),
+                )
+                .values(
+                    is_st=bindparam("b_is_st"),
+                    name=bindparam("b_name"),
+                    source=bindparam("b_source"),
+                    observed_at=bindparam("b_observed_at"),
+                    ingested_at=bindparam("b_ingested_at"),
+                ),
+                corrections,
+            )
+        if heartbeats:
+            await self._session.execute(
+                hist.update()
+                .where(
+                    hist.c.code == bindparam("b_code"),
+                    hist.c.end_date.is_(None),
+                )
+                .values(
+                    observed_at=bindparam("b_observed_at"),
+                    ingested_at=bindparam("b_ingested_at"),
+                ),
+                heartbeats,
+            )
+
+        return StockStatusHistoryResult(
+            bootstrapped=bootstrapped,
+            opened=opened,
+            closed=closed,
+            updated=updated,
+            unchanged=unchanged,
+            skipped_unknown=unknown,
         )
 
     async def commit(self) -> None:

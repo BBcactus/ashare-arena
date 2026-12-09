@@ -5,7 +5,8 @@ owner 裁决：「交易时段内限量自主：受 mandate + 每日 N 单约束
 - 时段闸（`trading.application.session_window`）：连续竞价可下，集合竞价/非交易时段不可；
 - 额度闸：mandate 三档（这里用日亏熔断代表）+ 每日自主笔数 N（`agent.max_held_orders_per_day`）。
 
-撤单是例外：任何时段、任何 origin 都不拦（风控告警下的止损手段）。
+撤单不是例外：交易所的集合竞价撤单锁定期（09:20–09:25 / 14:57–15:00）一律拒，
+其余时段不拦（风控告警下的止损手段）。
 """
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ from decimal import Decimal
 
 import pytest
 
-from app.shared.kernel.errors import Forbidden
+from app.shared.kernel.errors import Conflict, Forbidden
 from app.shared.kernel.time import CN_TZ
 from app.trading.application.orders import PlaceOrderCommand, cancel_order, place_order
 from app.trading.application.session_window import (
@@ -74,9 +75,13 @@ async def test_held_can_place_in_continuous_session(hh: int, mm: int) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("hh", "mm"), [(9, 20), (14, 58)])
+@pytest.mark.parametrize(("hh", "mm"), [(9, 16), (9, 20), (9, 26), (14, 58)])
 async def test_held_blocked_in_call_auction(hh: int, mm: int) -> None:
-    """集合竞价（9:20 / 14:58）：价格未定，held 一律拒，且不消耗额度。"""
+    """竞价时段（9:16 / 9:20 / 9:26 暂存 / 14:58）：held 一律拒，且不消耗额度。
+
+    09:25–09:30 平台按「券商暂存」收单，但价格已定、成交仍要等 9:30 连续竞价；
+    held 只在连续竞价放行（D2=A）。
+    """
     repo, _ = _setup()
     now = _at(hh, mm)
     with pytest.raises(Forbidden) as excinfo:
@@ -127,22 +132,52 @@ async def test_held_quota_blocks_after_n_and_owner_orders_are_free() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("hh", "mm"), [(9, 20), (14, 58), (15, 30)])
-async def test_cancel_is_never_blocked_by_session_or_time(hh: int, mm: int) -> None:
-    """撤单在任何时段（含集合竞价、收盘后）都不被拦——held 下的单也能撤。"""
+@pytest.mark.parametrize(
+    ("hh", "mm", "code"),
+    [
+        (9, 20, "order.auction_cancel_locked"),
+        (9, 24, "order.auction_cancel_locked"),
+        (14, 58, "order.closing_auction_cancel_locked"),
+    ],
+)
+async def test_cancel_blocked_in_auction_locks(
+    hh: int, mm: int, code: str
+) -> None:
+    """交易所撤单锁定期（09:20–09:25 / 14:57–15:00）一律拒，held 也不例外。"""
     repo, _ = _setup()
     placed_at = _at(10, 0)
     await place_order(repo, _market(placed_at), _settings(), _held(quota=10), now=placed_at)
     order = next(iter(repo.orders.values()))
 
-    cancel_at = _at(hh, mm)
+    with pytest.raises(Conflict) as excinfo:
+        await cancel_order(
+            repo,
+            _settings(),
+            order.id,
+            reason="风控告警下平仓",
+            agent_id=None,
+            now=_at(hh, mm),
+        )
+    assert excinfo.value.code == code
+    assert repo.orders[order.id].status.value == "submitted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("hh", "mm"), [(9, 19), (9, 25), (15, 30)])
+async def test_cancel_allowed_outside_auction_locks(hh: int, mm: int) -> None:
+    """锁定期外（含 09:25 定价后、收盘后）撤单照常——held 下的单也能撤。"""
+    repo, _ = _setup()
+    placed_at = _at(10, 0)
+    await place_order(repo, _market(placed_at), _settings(), _held(quota=10), now=placed_at)
+    order = next(iter(repo.orders.values()))
+
     await cancel_order(
         repo,
         _settings(),
         order.id,
         reason="风控告警下平仓",
         agent_id=None,
-        now=cancel_at,
+        now=_at(hh, mm),
     )
     assert repo.orders[order.id].status.value == "cancelled"
 

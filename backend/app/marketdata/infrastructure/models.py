@@ -24,6 +24,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    Numeric,
     SmallInteger,
     UniqueConstraint,
     func,
@@ -62,6 +63,50 @@ class Security(Base):
     # 采到这个股本快照的交易日：股本只在送转/解禁时变，但派生它的流通市值每天在变，
     # 记下快照日，对账时能回答「这个分母是哪天采的」，也不会把它误读成除权日。
     float_shares_as_of: Mapped[date | None] = mapped_column(Date)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class StockStatusHistory(Base):
+    """个股 ST 状态区间：`[start_date, end_date]` 内 `is_st` 是否为真（**两端都含**）。
+
+    为什么 end_date 是「最后生效日」而不是右开端点：设计 §4.3 的点查是
+    `:trade_date BETWEEN start_date AND COALESCE(end_date, '9999-12-31')`（BETWEEN 含端点）。
+    变更当天旧区间 `end_date = 上一交易日`、新区间 `start_date = 变更日`，区间首尾相接，
+    不会在变更日命中原有/新两条。若把 end 当开区间，旧区间会漏掉「上一交易日」那一天。
+
+    为什么不按日存一行：ST 变化是稀疏事件（一年几百次），按日存会变成第二张
+    `securities × 交易日` 的大表；区间表只记变更点。
+
+    NULL = 仍在生效，由部分唯一索引保证每只票最多一个开放区间。
+
+    无区间时查询回落 `securities.is_st` 并标 `st.history_unknown` gap——历史 ST 没有
+    完整回溯源（只能从上线日观测 + 人工补录），不把当前状态伪装成历史事实。
+    """
+
+    __tablename__ = "dim_stock_status_history"
+    __table_args__ = (
+        CheckConstraint(
+            "end_date IS NULL OR end_date >= start_date",
+            name="status_history_range",
+        ),
+        # 点对点查询最怕同票同日命中两行、is_st 一真一假；开放区间唯一是写入侧
+        # 「先关旧再开新」之外最便宜的防重。不用 EXCLUDE USING gist，避免 btree_gist 依赖。
+        Index(
+            "ux_status_history_open",
+            "code",
+            unique=True,
+            postgresql_where=text("end_date IS NULL"),
+        ),
+        Index("ix_status_history_code_range", "code", "start_date", "end_date"),
+    )
+
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    start_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    end_date: Mapped[date | None] = mapped_column(Date)
+    is_st: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    source: Mapped[str] = mapped_column(TEXT, nullable=False)  # observed / bootstrap / manual
+    observed_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 
@@ -530,6 +575,42 @@ class AuctionDaily(Base):
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 
+class AuctionFrame(Base):
+    """集合竞价过程帧（09:15–09:25 逐帧虚拟匹配状态）。
+
+    与 `auction_daily` 的区别：后者一天一行、只留 09:25 定盘结果；本表按
+    `(code, trade_date, captured_at)` 存过程，`captured_at` 是本地抓取时刻（截断到秒），
+    `source_ts` 是源端时间戳。**不被 matcher / 风控读取**（竞价撮合规则是最大成交量，
+    不是五档逐档吃单），只供复盘与 agent 查询。
+
+    缺数据不当 0：拿不到的字段留 NULL；`change_pct` 是比例（+9.99% → 0.0999）。
+    """
+
+    __tablename__ = "auction_frame"
+    __table_args__ = (
+        # 按「某日某时段全市场」扫帧（复盘/覆盖率）走这个索引；按单票取序列走 PK 前缀。
+        Index("ix_auction_frame_date_time", "trade_date", "captured_at"),
+    )
+
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    captured_at: Mapped[datetime] = mapped_column(TZ, primary_key=True)
+    source_ts: Mapped[datetime | None] = mapped_column(TZ)  # 源端时间戳（新浪[31]/腾讯[30]/东财 f86）
+    match_price: Mapped[Decimal | None] = mapped_column(PRICE)  # 虚拟匹配价；09:25 前≠开盘价
+    match_volume: Mapped[int | None] = mapped_column(ID)  # 股
+    match_amount: Mapped[Decimal | None] = mapped_column(AMOUNT)  # 元
+    unmatched_volume: Mapped[int | None] = mapped_column(ID)  # 股；推不出写 NULL
+    unmatched_side: Mapped[str | None] = mapped_column(TEXT)  # 'bid' | 'ask'
+    bid1_price: Mapped[Decimal | None] = mapped_column(PRICE)
+    bid1_volume: Mapped[int | None] = mapped_column(ID)
+    ask1_price: Mapped[Decimal | None] = mapped_column(PRICE)
+    ask1_volume: Mapped[int | None] = mapped_column(ID)
+    prev_close: Mapped[Decimal | None] = mapped_column(PRICE)
+    change_pct: Mapped[Decimal | None] = mapped_column(RATIO)
+    source: Mapped[str | None] = mapped_column(TEXT)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
 class LhbRecord(Base):
     """龙虎榜个股榜单（盘后当晚陆续发布）。
 
@@ -705,6 +786,41 @@ class StockFlow(Base):
     big_pct: Mapped[Decimal | None] = mapped_column(RATIO)
     small_net: Mapped[Decimal | None] = mapped_column(AMOUNT)
     small_pct: Mapped[Decimal | None] = mapped_column(RATIO)
+    ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class FactValuation(Base):
+    """日频估值/量比/市值（东财 `ulist` 当日快照，S2）。
+
+    为什么单独一张表：估值来自东财 `ulist` 的另一次采集，只有「当前时点」值；
+    OHLC 在 `kline_daily`、资金流在 `stock_flow`，三者的采集时点/失败模式/回补能力
+    都不同。混表会让「OHLC 有、估值没采到」变成整行缺。
+
+    - `pe_ttm` / `pb` 是倍数（亏损可为负），`volume_ratio` 是量比 multiple；
+    - `total_cap` / `float_cap` 单位元；
+    - 主键 `(code, trade_date)`：同日重跑只补 NULL，不覆盖已有值（见仓储 upsert）。
+    """
+
+    __tablename__ = "fact_valuation"
+    __table_args__ = (
+        Index(
+            "ix_fact_valuation_date",
+            "trade_date",
+            postgresql_include=["pe_ttm", "pb", "volume_ratio", "total_cap", "float_cap"],
+        ),
+    )
+
+    code: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    pe_ttm: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
+    pb: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
+    #: P1 起由 fact_finance 回填/现算；S2 采集器不写这一列。
+    ps_ttm: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
+    volume_ratio: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
+    total_cap: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))
+    float_cap: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))
+    source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default="eastmoney")
+    as_of: Mapped[datetime] = mapped_column(TZ, nullable=False)
     ingested_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 

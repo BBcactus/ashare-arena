@@ -9,7 +9,7 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -89,6 +89,7 @@ def order_event(
     reason: str | None = None,
     replaced_by_order_id: int | None = None,
     quote: QuoteView | None = None,
+    match_type: str | None = None,
 ) -> NewEvent | None:
     """把一次订单状态变化翻译成事件；不该发（未成交的排队/待撮合）返回 `None`。
 
@@ -134,6 +135,9 @@ def order_event(
     if quote is not None:
         # 成交事实必须能追回「按哪条行情成交的」（2026-12-04 串号事故）
         payload["quote"] = quote_identity(quote)
+    if match_type is not None:
+        # 连续竞价五档吃单 vs 09:25 开盘价一次性撮合：同一订单的事件必须能区分
+        payload["match_type"] = match_type
 
     return NewEvent(
         type=event_type,
@@ -141,6 +145,58 @@ def order_event(
         subject_id=str(order.id),
         payload=payload,
         dedupe_key=f"order:{order.id}:{order.status}:{order.filled_qty}",
+        origin="trading",
+        as_of=as_of,
+    )
+
+
+def auction_settled_event(
+    *,
+    account_id: UUID,
+    trade_date: date,
+    code: str,
+    open_price: Decimal | None,
+    auction_volume: int | None,
+    auction_amount: Decimal | None,
+    status: str,
+    filled_orders: int,
+    filled_qty: int,
+    gaps: list[str],
+    source: str,
+    as_of: datetime,
+) -> NewEvent:
+    """09:25 开盘集合竞价结算 → 事件（`docs/event-catalog.md` trading 段）。
+
+    为什么按**账户**发而不是按票发一条：`SqlAccountAudience` 只会把带
+    `payload.account_id` 的 `trading.*` 事件投给绑定该账户的 agent。按票发一条
+    没有账户的广播会把全市场 agent 都叫醒（研究 §5.11.4「默认不全局广播」），
+    而真正需要这条事实的，就是在这只票上挂了竞价单的账户。所以
+    `(trade_date, code)` 的票级事实按账户各发一条，dedupe 也带上账户。
+
+    `status="gap"` 表示开盘价没拿到、本轮跳过；`open_price=None`，量额为
+    `None`。别把 gap 当 0 成交价。
+    """
+    return NewEvent(
+        type="trading.auction_settled",
+        subject_type="stock",
+        subject_id=code,
+        payload={
+            "account_id": account_id,
+            "trade_date": trade_date.isoformat(),
+            "code": code,
+            "open_price": str(open_price) if open_price is not None else None,
+            "auction_volume": auction_volume,
+            "auction_amount": (
+                str(auction_amount) if auction_amount is not None else None
+            ),
+            "status": status,
+            "filled_orders": filled_orders,
+            "filled_qty": filled_qty,
+            "gaps": list(gaps),
+            "source": source,
+            "as_of": as_of.isoformat(),
+        },
+        dedupe_key=f"auction_settled:{trade_date.isoformat()}:{code}:{account_id}",
         origin="trading",
         as_of=as_of,
     )

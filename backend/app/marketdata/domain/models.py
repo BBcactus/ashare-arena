@@ -766,8 +766,41 @@ class AuctionTick:
     limit_up: PRICE | None = None
     is_limit: bool | None = None
     match_ratio: RATIO | None = None
-    # 名称只用于 ST 判定（涨跌幅 5%），不落 auction_daily，由采集用例随行携带
+    # 名称只用于 ST 判定（主板 ST 与普通股同为 10%），不落 auction_daily，由采集用例随行携带
     name: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AuctionFrame:
+    """集合竞价过程的一帧（09:15–09:25 某一时刻的虚拟匹配状态）。
+
+    与 `AuctionTick`（09:25 定盘后的唯一快照）是两张表：本实体按
+    `(code, trade_date, captured_at)` 逐帧落库，`captured_at` 是**本地抓取时刻**
+    （截断到秒），`source_ts` 是源端时间戳——两者都要留，才能事后判断源是不是
+    「活的」（源时间戳不前进 = 这 5 分钟它没更新）。
+
+    **缺数据不当 0**：拿不到的字段一律 `None`（写库即 NULL）。`unmatched_volume` /
+    `unmatched_side` 推不出就留空，不写 0；`change_pct` 是比例（+9.99% → 0.0999），
+    与 `Quote` / `AuctionTick` 同口径。
+    """
+
+    code: str
+    trade_date: date
+    captured_at: datetime
+    source_ts: datetime | None = None
+    match_price: PRICE | None = None
+    match_volume: int | None = None
+    match_amount: AMOUNT | None = None
+    unmatched_volume: int | None = None
+    unmatched_side: str | None = None  # 'bid' | 'ask'
+    bid1_price: PRICE | None = None
+    bid1_volume: int | None = None
+    ask1_price: PRICE | None = None
+    ask1_volume: int | None = None
+    prev_close: PRICE | None = None
+    change_pct: RATIO | None = None
+    source: str | None = None
+    ingested_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -822,6 +855,63 @@ class StockFlowRow:
             "big_net": None if self.big_net is None else str(self.big_net),
             "small_net": None if self.small_net is None else str(self.small_net),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class ValuationRow:
+    """一只个股在某个交易日的估值/量比/市值快照（东财 ulist，S2）。
+
+    - `pe_ttm` / `pb` 是倍数，**亏损时可以为负**，缺值留 `None`（不填 0）；
+    - `volume_ratio` 是量比，multiple（2.0 = 2 倍），不是百分数；
+    - `total_cap` / `float_cap` 单位元（上游 `f20`/`f21` 已是元，不是亿元）；
+    - `as_of` 是上游快照时点（`f124`），拿不到才回落采集时刻。
+    """
+
+    code: str
+    pe_ttm: Decimal | None = None
+    pb: Decimal | None = None
+    volume_ratio: Decimal | None = None
+    float_cap: Decimal | None = None
+    total_cap: Decimal | None = None
+    as_of: datetime | None = None
+
+    def has_any_value(self) -> bool:
+        """是否至少有一个估值字段——全空的「壳行」不写库、不计覆盖率。"""
+        return any(
+            value is not None
+            for value in (
+                self.pe_ttm,
+                self.pb,
+                self.volume_ratio,
+                self.float_cap,
+                self.total_cap,
+            )
+        )
+
+    def to_payload(self) -> dict:
+        return {
+            "code": self.code,
+            "pe_ttm": None if self.pe_ttm is None else str(self.pe_ttm),
+            "pb": None if self.pb is None else str(self.pb),
+            "volume_ratio": None if self.volume_ratio is None else str(self.volume_ratio),
+            "float_cap": None if self.float_cap is None else str(self.float_cap),
+            "total_cap": None if self.total_cap is None else str(self.total_cap),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ValuationBatch:
+    """一次全市场 ulist 批量采集的结果。
+
+    `failed_batches` / `failed_codes` 是**重试后仍失败**的批次与代码；上游正常
+    不返回（退市/停牌）的行不在这里，它们在 `empty_codes`（壳行，未写库）。
+    """
+
+    rows: tuple[ValuationRow, ...] = ()
+    requested: int = 0
+    failed_batches: int = 0
+    failed_codes: tuple[str, ...] = ()
+    empty_codes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -909,6 +999,8 @@ class SecuritySyncResult:
     - `skipped_no_date`：上游是新代码但没给上市日（多为待上市/申购中），本次不入库
     - `float_updated`：本轮写入流通股本的行数（已有行 UPDATE + 新 INSERT 行都算）；
       它是覆盖率分子，空库首次全量不能因为「全是 INSERT」算成 0
+    - `changed_name / changed_market / changed_board / changed_st`：已有行的维度刷新计数
+      （`name` 变化同时重算拼音）；只数真正变了的值，重跑同一份上游数据全是 0
     """
 
     upstream: int = 0
@@ -918,6 +1010,66 @@ class SecuritySyncResult:
     listed_conflicts: tuple[tuple[str, date, date], ...] = ()
     skipped_no_date: tuple[str, ...] = ()
     listed_null_before: int = 0  # 同步前 securities.listed_date 的空值行数（对比用）
+    changed_name: int = 0
+    changed_market: int = 0
+    changed_board: int = 0
+    changed_st: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class SecurityStatusSnapshot:
+    """风险警示板（或退回全市场）的 ST 状态快照。
+
+    `complete` 只在「上游 total 与返回条数一致」时为 True：只有完整列表才能把
+    「库里已是 ST、本次没出现」的票置 false；列表被截断/上游失败时只置 true，
+    不批量洗掉 ST（否则一次抖动会把全市场 ST 静默漏排）。`upstream_total` 是上游
+    自报的 `tc`，缺失时是 None。
+    """
+
+    rows: tuple[SecurityMaster, ...] = ()
+    complete: bool = False
+    upstream_total: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SecurityStatusSyncResult:
+    """盘前 ST 快照落库结果。
+
+    - `updated`：`securities` 真正改动的行数（名称/ST 变化）
+    - `st_set_true`：由非 ST 置为 ST 的数量
+    - `st_cleared`：完整列表下由 ST 置回非 ST 的数量
+    - `observations`：交给历史区间写入的观测（命中行 + 被清掉的行，用库内名称兜底）
+    - `skipped_unknown`：库里没有或非 active 的代码
+    """
+
+    upstream: int = 0
+    complete: bool = False
+    updated: int = 0
+    st_set_true: int = 0
+    st_cleared: int = 0
+    observations: tuple[StockStatusObservation, ...] = ()
+    skipped_unknown: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class StockStatusObservation:
+    """某只票在某个观测日的名称 + ST 状态（历史区间的原料）。"""
+
+    code: str
+    name: str
+    is_st: bool
+
+
+@dataclass(frozen=True, slots=True)
+class StockStatusHistoryResult:
+    """一次 ST 历史区间落库的结果（仓储只报数，fact/gap 由用例翻译）。"""
+
+    bootstrapped: int = 0  # 首次观测、从部署日起开区间
+    opened: int = 0  # 状态/名称变化新开区间
+    closed: int = 0  # 变化前关掉的旧开放区间
+    updated: int = 0  # 同一观测日内的纠正（08:30 先观测、15:06 全量修正名称）
+    unchanged: int = 0  # 状态与名称都没变（只刷新观测时刻，供健康检查）
+    skipped_unknown: tuple[str, ...] = ()  # 库里没有或非 active 的代码
 
 
 @dataclass(frozen=True, slots=True)

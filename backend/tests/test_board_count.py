@@ -49,13 +49,14 @@ def test_rounding_uses_half_up_not_bankers():
     assert result.days[0].limit_price == D("4.13")
 
 
-def test_st_limit_is_five_percent():
-    bars = [_bar("2026-11-20", "4.00"), _bar("2026-11-23", "4.20", "0.0500")]
+def test_st_limit_is_ten_percent():
+    # 沪深主板 ST/*ST 2026-07-06 起由 5% 调到 10%，与普通主板同比例。
+    bars = [_bar("2026-11-20", "4.00"), _bar("2026-11-23", "4.40", "0.1000")]
     result = count_consecutive_limit_up(
         "600000", bars, as_of=date(2026, 11, 23), name="*ST 示例"
     )
     assert result.count == 1
-    assert result.days[0].limit_pct == D("0.05")
+    assert result.days[0].limit_pct == D("0.10")
 
 
 def test_gem_and_bse_limits():

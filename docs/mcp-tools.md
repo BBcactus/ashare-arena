@@ -105,7 +105,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 14 | `sector_flow_get` | kind=industry（选股/找主线优先 `concept`）, page=1, page_size=200 | fact.kind/trade_date/count/items[]（name/change_pct/net_inflow/main_inflow；`sectors` 是同页别名）+ notes[] + pagination/truncated/page_note |
 | 15 | `sector_water_get` | kind=industry（选股/找主线优先 `concept`）, limit=8 | kind/boards[]（name/amount_share/rank_pct/change_pct/crowd） |
 | 16 | `emotion_get` | trade_date? | trade_date/zt_count/zb_count/dt_count/max_board/sentiment/ladder[]/metrics/weather[] |
-| 17 | `auction_get` | trade_date?, limit=50, page=1, page_size?, code? | 列表：rows[]/items[]（按竞价额倒序，09:25 定盘）+ count + pagination/truncated/complete/page_note（`count` 是当日总数，真库约 5500）；给 `code` 则只回该票一条（fact.code/rows[]）。**本地 `auction_daily`，09:25 采集一次**，窗口外读当日已落库结果 |
+| 17 | `auction_get` | trade_date?, limit=50, page=1, page_size?, code? | 列表：rows[]/items[]（按竞价额倒序，09:25 定盘）+ count + pagination/truncated/complete/page_note（`count` 是当日总数，真库约 5500）；给 `code` 则只回该票一条（fact.code/open_price/rows[]，行内另有 `open_price` 别名 = `auction_price`）。**本地 `auction_daily`，09:25 采集一次**，窗口外读当日已落库结果；09:25 后这里的价就是开盘价，不是实时价 |
 | 18 | `news_get` | limit=20, page=1, q?（关键词） | count/items[]（title/published_at/source/url/severity；`news` 是同页别名）+ total + pagination/truncated/complete/page_note/scan_truncated |
 | 19 | `overseas_get` | symbols? | items[]（symbol/name/trade_date/close/pct_chg/prev_close/as_of/is_final/stale/synced_at/source）+ summary |
 | 20 | `depth_get` | code | bids[]/asks[]（买五卖五，price/qty 股数）、ts/source；空档是空数组不是 0 |
@@ -139,7 +139,7 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - `sector_flow_get`：`kind` 只有 `industry`（默认）/`concept`，**要概念必须显式传**；返回 `fact.kind/trade_date/items[]`，`page_size` 默认 200，超过按 `pagination.total` 翻页；`stale=true` 表示库里还没有当日数据，别当当日资金流。
 - `sector_water_get`：`kind` 只有 `industry`（默认）/`concept`，选股优先 `concept`；`limit` 1–60。`rank_pct`≥80 高位、≤20 低位，要配涨跌幅读。盘中 `source=local`/`as_of`=最新一拍；`crowd` 历史不足给 null+`crowd_gap`，动态板块在 `falling[]` 标 `sector_water.dynamic_members`；无新鲜快照回落最近收盘定格 + `live_gap`；收盘后切回 `sector_daily`（15:25）。全部读本地库。
 - `emotion_get`：`trade_date` 省略=最近交易日；涨停池空则整卡 missing。`warnings` 里的「炸板池/跌停池为空」可能是真没有、也可能是上游缺数据，别当 0。
-- `auction_get`：`limit` 1–200 默认 50（旧语义=每页条数），`page` 翻页，`page_size` 给了就覆盖 `limit`；给 `code` 只查该票（忽略分页）。`count`/`pagination.total` 是当日全部竞价记录。数据只在 09:25 采集一次并落 `auction_daily`：**窗口外读当日已落库结果**（不抓连续竞价价），该日/该票无记录走 `gap`，不是截断成 0。
+- `auction_get`：`limit` 1–200 默认 50（旧语义=每页条数），`page` 翻页，`page_size` 给了就覆盖 `limit`；给 `code` 只查该票（忽略分页），返回顶层 `open_price` 与行内 `open_price` 别名。`count`/`pagination.total` 是当日全部竞价记录。数据只在 09:25 采集一次并落 `auction_daily`：**窗口外读当日已落库结果**（不抓连续竞价价），该日/该票无记录走 `gap`，不是截断成 0。09:25 后这里的 `auction_price`/`open_price` 就是当日开盘价，看盘中现价用 `quote_get`。
 - `news_get`：`limit` 1–100 默认 20（每页条数），`page` ≥1 可翻页；`q` 是关键词（标题/正文/题材命中任一），用来主动查某题材或个股的消息面。`count`/`total` 是去重后的总条数。`items[].url` 是原文链接（拿不到为 `null`）；`items[].severity` 是平台分级 0=P0/1=P1/2=P2，**只表示提醒强度不代表对错**，重大判断仍看原文。`scan_truncated=true` 表示库大到顶到本地 6 万条扫描上限（此时 total 只是下界）；2026-11-24 前上限 2 万、真库 20296 行已实际少算 296 条。
 - `overseas_get`：**收盘/日线级**外盘（道指/纳指100/标普500/恒生/日经225/德国DAX/英国富时100，有 VIX 才给）。
   盘前看隔夜方向用，**不用它定价 A 股**（外盘只取方向、不取点位；盘中实时点位不保证，也不要拿它替代竞价强度与 A 股指数这两个 gate）。
@@ -244,6 +244,69 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 - **2027 起休市表是预估的**：`days[].estimated=true` 或 `gap=trading_calendar.estimated` 表示「是否开市」
   只是按工作日估算，不是权威安排；跨年排计划时要在计划里写明这个不确定性。
 - `holiday` 是节日名（`holidays.json` 的 `_names`，拿不到为 `null`）；`weekday` 1=周一…7=周日。
+
+## 三之八、选股（screen）
+
+结构化选股引擎：一个 DSL 扫全市场，前端 REST 与 agent MCP 共用同一份查询引擎
+（MCP 只转 REST，不直连数据库）。设计与字段全表见 `docs/design/stock-screener-design.md`。
+
+| # | MCP 工具 | 参数 | 返回 |
+|---|---|---|---|
+| 91 | `screen_fields` | category?（quote/flow/valuation/sector/profile）、phase?（P0/P1/P2） | fact.fields[]（name/label/category/type/unit/ops/params/source.column/phase/queryable/sortable/groupable/description）+ count + value_notes |
+| 92 | `screen_query` | **query**（DSL 对象） | fact.trade_date/is_exact_date/data_version/universe_count/matched_count/items[]/pagination/empty_reason（+ group_by 时的 groups[]） |
+| 93 | `screen_explain` | **query**（同一份 DSL） | fact.per_condition[]（index/text/field/passed/missing）、near_miss[]（code/name/failed_condition/actual，≤20，仅顶层 and）、suggested_relaxations[]、universe_count/matched_count/empty_reason |
+| 94 | `screen_result_submit` | **request_id**、**status**（parsed/rejected/failed）、query?（DSL）、conditions?、unparsed?、confidence?、note? | 更新后的 `screen_request` 单条（status/query/conditions/unparsed/…）+ `deduped`；rejected 缺 unparsed 422，内容不同重复提交 409 |
+
+DSL 形状（`query` 的内容）：
+
+```json
+{
+  "trade_date": "2026-12-08",
+  "where": {"and": [
+    {"field": "volume_ratio", "op": ">=", "value": 2},
+    {"field": "change_pct_1d", "op": "<", "value": 0.05},
+    {"field": "is_st", "op": "=", "value": false},
+    {"field": "board", "op": "in", "value": ["main"]}
+  ]},
+  "order_by": [{"field": "volume_ratio", "dir": "desc"}],
+  "limit": 50,
+  "offset": 0,
+  "include": ["seal_amount"]
+}
+```
+
+§三之八的参数边界：
+- **先读 `screen_fields` 再构造 query**：字段名、算子集合、单位都以它为准；`ratio` 一律小数
+  （`0.05` = 5%），`multiple` 是倍数（量比 2.34），`money` 是元。字段目录 45 项（P0）。
+- `where` 节点只有两种形状：`{"and"|"or"|"not": [节点…]}` 与 `{"field", "op", "value"}`；
+  深度 ≤8、节点 ≤200。`op` 取 `= != > >= < <= in not_in between contains`，
+  `between` 的 value 是 `[low, high]` 闭区间且要求 low ≤ high；`in/not_in` 是 1..200 项的数组。
+  `expr`（派生表达式，如 `close/prev_close-1`）**P0 不支持**，传了回 `screen.expr.invalid`。
+- **空值语义是三值逻辑**：字段为 `null`（停牌/当日无数据/该表当日没采）时任何算子都不命中，
+  包括 `not_in` 和 `not`；命中的个股会在 `items[].missing` 里列出哪些字段是空的，不要当 0。
+  `concept` 是多值字段：`in` = 任一概念命中，`not_in` = 所有概念都不命中，`contains` = 任一概念名包含。
+- **排序稳定**：`order_by` 空值恒排最后，同值按 `code` 升序兜底；`order_by` 省略时按 `code` 升序。
+  `limit` 默认 50、上限 200；`offset + limit ≤ 6000`（要更深的翻页请先收窄条件）。
+- **universe = 全部 active 证券（含当日停牌票）**：停牌票 `is_suspended=true`、价格类字段为 null，
+  会被条件自然过滤掉并进 `missing`；`is_st` 取当日生效的 ST 历史区间（缺历史时退回 `securities.is_st`）。
+- `trade_date` 省略 = 最近一个有日线的交易日；指定的日期不是交易日时回 `screen.trade_date.not_trading`
+  （先 `calendar_get` 确认）。返回里 `is_exact_date=false` 表示实际用了更早的交易日。
+- 结果为空先看 `empty_reason`：`universe.empty`（当日没有日线，采集没跑）、
+  `data.not_ready`（用到的字段当日全空）、`filter.too_strict`（条件太严）→ 再 `screen_explain`。
+- 错误码（都是 HTTP 422，走 gap）：`screen.invalid_field` / `screen.field_unavailable` /
+  `screen.invalid_op` / `screen.type_mismatch` / `screen.condition.ambiguous` /
+  `screen.expr.invalid` / `screen.window.out_of_range` / `screen.where.too_large` /
+  `screen.limit.out_of_range` / `screen.group_by.invalid` / `screen.trade_date.not_trading`。
+
+P0 常见短语 → 条件（自然语言解析在 agent 侧，工具本身只收结构化条件）：
+
+| 短语 | 条件 |
+|---|---|
+| 量比大于 2 | `{"field":"volume_ratio","op":">=","value":2}` |
+| 涨幅小于 5% | `{"field":"change_pct_1d","op":"<","value":0.05}` |
+| 非 ST | `{"field":"is_st","op":"=","value":false}` |
+| 主板 | `{"field":"board","op":"in","value":["main"]}` |
+| 非 ST 主板次新 | `is_st=false` **且** `board in ["main"]` **且** `list_days >= 60` |
 
 ## 四、分析类（打分 + 记）
 
@@ -412,9 +475,9 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 八、工具总数与分组
 
-- 交易 **7** + 行情 **16** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 分析 **10** + 自省 **5** + 产出 **3** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **90 个**。
-- 90 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 92。
+- 交易 **7** + 行情 **16** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **4** + 分析 **10** + 自省 **5** + 产出 **3** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **94 个**。
+- 94 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 96。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - `/mcp` 与 `/mcp/account` 共用同一份 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` 的 host + `ARENA_MCP_ALLOWED_HOSTS`；裸主机名与带端口两种形式都放行）。Host 不在名单里会返回 `421 Invalid Host header`，这是鉴权之后的传输层拒绝，详见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。

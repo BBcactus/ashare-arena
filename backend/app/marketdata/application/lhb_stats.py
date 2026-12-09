@@ -531,7 +531,7 @@ def seat_tags(
 
 
 def _limit_pct(code: str) -> Decimal:
-    """涨跌停幅度：创业/科创 20%，北交 30%，其余 10%（ST 5% 无法从代码判断）。"""
+    """涨跌停幅度：创业/科创 20%，北交 30%，其余 10%（含主板 ST）。"""
     bare = code[-6:]
     if bare.startswith(("30", "68")):
         return Decimal("0.20")

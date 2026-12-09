@@ -59,6 +59,9 @@ EVENT_SEVERITY: dict[str, int] = {
     # 钱变了必须立刻让 agent 知道（`capital_delta`），不能等到「下次同类事件合并」才提醒。
     # 必须定向（payload 带 `agent_id`），池级变化按 agent 各发一条。
     "trading.capital_changed": int(Severity.P1),
+    # 09:25 开盘集合竞价结算：按账户发（只叫醒在这只票上挂了竞价单的 agent）。
+    # P1——开盘价是当日交易的核心事实，但不必抢 P0 事故通道。
+    "trading.auction_settled": int(Severity.P1),
     # agent（agent 自身）
     "agent.agenda_due": int(Severity.P1),
     # 生命周期：解绑（换引擎）/ 删除 / 启停用，定向给该 agent 的 listener 做本地清理或停跑
@@ -118,6 +121,10 @@ EVENT_SEVERITY: dict[str, int] = {
     "contest.rival_action": int(Severity.P2),
     # human（人）
     "human.directive": int(Severity.P0),
+    # 选股请求（design/stock-screener-design.md §6.2）：用户在前端点「生成」后必须
+    # 立刻处理，P0 与 human.directive 同档（不能被静默/日预算裁掉、不能被 P1/P2 合并）。
+    # 防滥用不靠事件预算，靠 REST 层（每用户每 agent 同时 pending ≤5、question ≤200）。
+    "human.screen_request": int(Severity.P0),
     # room（群聊 / item 111 S4a）：digest 房间的免 @ 摘要。P2 而不是 P0——它批量、
     # 可丢、可合并，不该抢 P0 的唤醒通道；也不豁免任何预算，撞闸照样被拦。
     "room.digest": int(Severity.P2),
@@ -137,6 +144,9 @@ EVENT_SEVERITY: dict[str, int] = {
     "agent.task_status": int(Severity.P2),
     # Agent 回复（事件驱动通道 S1）：输出事实，不唤醒任何 agent（wake_agents=False）。
     "agent.reply": int(Severity.P2),
+    # 选股结果（design/stock-screener-design.md §6.3）：agent 回传结构化条件，落事件供
+    # 控制台/审计；前端以 screen_request 状态为准，本事件 `wake_agents=False` 不叫醒谁。
+    "agent.screen_result": int(Severity.P2),
     # 随机主动唤醒（item 265）：非静默时段平台按指数到达抽签叫醒 agent「主动看盘」。
     # P2 而不是 P1——它不携带任何业务事实（不是异动信号），跑满一天默认也只有 3 条。
     "agent.proactive_glance": int(Severity.P2),
@@ -189,6 +199,9 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "trading.capital_changed": EventLabel(
         "资金变化", "本金池分配/撤回、比赛入金/报名费/奖金/退款等账户资金变动"
     ),
+    "trading.auction_settled": EventLabel(
+        "竞价结算", "09:25 开盘集合竞价结算完成：开盘价、竞价量额与本人成交结果"
+    ),
     # agent（agent 自身）
     "agent.agenda_due": EventLabel("议程到期", "agent 自己排的议程到点"),
     "agent.unbound": EventLabel("解绑引擎", "agent 与 CLI 引擎解绑（换引擎前先断开）"),
@@ -215,6 +228,9 @@ EVENT_LABELS: dict[str, EventLabel] = {
     ),
     "agent.reply": EventLabel(
         "Agent 回复", "一轮回复已物化到控制台（单聊 chat_message / 群聊 chat_room_message），供投递账本与外部通道消费"
+    ),
+    "agent.screen_result": EventLabel(
+        "选股结果", "agent 回传一句话请求的解析结果（parsed/rejected/failed），不唤醒"
     ),
     "agent.proactive_glance": EventLabel(
         "主动看盘", "非静默时段平台随机叫醒，看指数/涨跌家数/自选；每日上限服务端可配（默认 3 次）"
@@ -274,6 +290,9 @@ EVENT_LABELS: dict[str, EventLabel] = {
     ),
     # human（人）
     "human.directive": EventLabel("人工指令", "人在前端对话里给 agent 发指令"),
+    "human.screen_request": EventLabel(
+        "选股请求", "人在前端用一句话让 agent 解析成结构化选股条件"
+    ),
     # room（群聊 / item 111 S4a）
     "room.digest": EventLabel(
         "群聊摘要", "digest 房间把最近若干条消息合并成一次唤醒（10 分钟最多 1 条）"
@@ -326,6 +345,7 @@ EVENT_ORIGINS: dict[str, str] = {
     "trading.order_expired": "scheduler",
     "trading.order_triggered": "trading",
     "trading.capital_changed": "system",
+    "trading.auction_settled": "trading",
     # agent（agent 自身）——agent 动作 / 平台判定 / owner 操作
     "agent.agenda_due": "scheduler",
     "agent.unbound": "human",
@@ -337,6 +357,7 @@ EVENT_ORIGINS: dict[str, str] = {
     "agent.task_assigned": "agent",
     "agent.task_status": "agent",
     "agent.reply": "agent",
+    "agent.screen_result": "agent",
     "agent.proactive_glance": "scheduler",
     # schedule（节律）——AgendaDispatcher 到点产出
     "schedule.open": "scheduler",
@@ -371,6 +392,7 @@ EVENT_ORIGINS: dict[str, str] = {
     "contest.rival_action": "scheduler",
     # human（人）——人在前端发指令
     "human.directive": "human",
+    "human.screen_request": "human",
     # room（群聊）——人发消息触发 digest 摘要
     "room.digest": "human",
     # room 的 message / mention 由 agent 的回帖产生（`AppendRoomAgentReply` 与

@@ -85,7 +85,9 @@ async def get_market_session(request: Request):
 
     `fact`：`now_text`（北京时间 `YYYY-MM-DD HH:MM:SS`）、`session_label`
     （盘前/集合竞价/早盘/午休/午盘/收盘集合竞价/盘后/休市，节假日为「国庆休市」这类）、
-    `is_trading_day`、`holiday`（节日名，周末为 null）。休市表是预估年份时
+    `is_trading_day`、`holiday`（节日名，周末为 null）、`phase`（trading/domain/session
+    的阶段名，休市日为 `closed`）、`can_place` / `can_cancel`（此刻下单/撤单是否放行，
+    取 `order_window`，休市日恒 false）。休市表是预估年份时
     `gap=trading_calendar.estimated`，HTTP 仍 200。
     """
     result = await _container(request).get_market_session.execute()

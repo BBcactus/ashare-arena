@@ -44,6 +44,9 @@ DEFAULT_SUBSCRIPTIONS: tuple[str, ...] = tuple(
             # 资金变化（item 273-S2b）：本金池分配/撤回、比赛入金/报名费/奖金/退款。P1 定向事件，
             # 只投给钱变了的那一个 agent；退订等于「不想知道自己的钱」，所以默认订。
             "trading.capital_changed",
+            # 09:25 开盘竞价结算：只投给在这只票上挂了竞价单的账户（payload.account_id），
+            # 默认订——开盘价与「我的竞价单成没成」是当日第一笔交易事实。
+            "trading.auction_settled",
             "human.directive",
         ]
     )
