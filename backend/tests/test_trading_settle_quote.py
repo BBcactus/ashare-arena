@@ -1,4 +1,4 @@
-"""成交事件带行情身份：`matcher._settle` 把喂给撮合的那条 quote 透传到事件（不连库）。
+"""成交事件带行情身份：`settle_fills` 把喂给撮合的那条 quote 透传到事件（不连库）。
 
 2026-12-04 串号事故里，成交价 9.99 是 600601 的竞价买一，但事后既没有
 `quote_tick` 落库、订单事件里也没有行情身份，复盘只能靠人肉推断。这条用例钉住
@@ -97,7 +97,7 @@ async def test_settle_passes_quote_into_filled_event() -> None:
     position = Position(account_id=ACCOUNT_ID, code="600459")
     plan = MatchPlan(fills=(FillPlan(price=Decimal("9.99"), qty=100, amount=Decimal("999.00"), fee=None, level=1),))  # type: ignore[arg-type]
 
-    await _matcher()._settle(
+    await OrderMatcher.settle_fills(
         repo=cast(Any, repo),
         order=order,
         account=account,
@@ -106,6 +106,7 @@ async def test_settle_passes_quote_into_filled_event() -> None:
         quote=_quote(),
         now=NOW,
         summary=MatchSummary(),
+        protection_enabled=False,
     )
 
     assert len(repo.events) == 1

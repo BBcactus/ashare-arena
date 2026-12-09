@@ -126,6 +126,12 @@ class OmsOrder(Base):
         # 执行链（§4.2）：matcher 排序索引 + 子单回指触发单
         Index("ix_oms_order_queue_order", "status", "priority", "submitted_at", "id"),
         Index("ix_oms_order_parent_trigger", "parent_trigger_id"),
+        # 开盘竞价待结算单：09:25 结算与 09:30 兜底清理都按这个部分索引扫。
+        Index(
+            "ix_oms_order_auction_pending",
+            "auction_pending",
+            postgresql_where=text("auction_pending"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
@@ -169,6 +175,10 @@ class OmsOrder(Base):
     parent_trigger_id: Mapped[int | None] = mapped_column(BigInteger)
     replaces_order_id: Mapped[int | None] = mapped_column(BigInteger)
     priority: Mapped[int | None] = mapped_column(Integer, server_default=text("100"))
+    # 开盘集合竞价挂单：09:25 结算前为 true；结算未成交 / 09:30 兜底后置 false
+    auction_pending: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
 
 
 class OmsOrderTrigger(Base):
@@ -286,6 +296,13 @@ class OmsTrade(Base):
         Index("ix_oms_trade_account_traded", "account_id", "traded_at"),
         Index("ix_oms_trade_order", "order_id"),
         Index("ix_oms_trade_code_traded", "code", "traded_at"),
+        # 开盘竞价幂等：同一订单最多一笔 `open_auction` 成交（R10）。
+        Index(
+            "uq_oms_trade_open_auction_order",
+            "order_id",
+            unique=True,
+            postgresql_where=text("match_type = 'open_auction'"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
@@ -303,6 +320,49 @@ class OmsTrade(Base):
     stamp_tax: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
     transfer_fee: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
     traded_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    #: continuous（五档吃单）/ open_auction（09:25 开盘价一次性撮合）
+    match_type: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'continuous'")
+    )
+
+
+class OmsAuctionSettlement(Base):
+    """开盘集合竞价结算台账：`(trade_date, code)` 一条。
+
+    用途（`docs/design/auction-matching-research.md` §5.8）：
+    - 幂等：同一天同一票已 settled 就不再重算（订单侧还有 `auction_pending`
+      与成交唯一索引兜底，台账只是第一道短路）；
+    - 可追溯：开盘价取自 auction_daily 还是实时行情、结算了几单、还是 gap，
+      事后能查，不用靠日志。
+    """
+
+    __tablename__ = "oms_auction_settlement"
+    __table_args__ = (
+        UniqueConstraint(
+            "trade_date", "code", name="uq_oms_auction_settlement_date_code"
+        ),
+        Index("ix_oms_auction_settlement_status", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    code: Mapped[str] = mapped_column(TEXT, nullable=False)
+    auction_price: Mapped[Decimal | None] = mapped_column(PRICE)
+    status: Mapped[str] = mapped_column(TEXT, nullable=False)  # settled | gap
+    source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    filled_orders: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    filled_qty: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    gap: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    created_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
 
 
 class OmsPosition(Base):

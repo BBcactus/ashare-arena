@@ -18,7 +18,7 @@ import time as time_module
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, time
 from decimal import Decimal
 
 from app.core.config import Settings
@@ -30,12 +30,7 @@ from app.shared.kernel.task_run import (
     TRIGGER_SCHEDULE,
     TaskRunWriterPort,
 )
-from app.shared.kernel.time import (
-    is_continuous_trading,
-    is_open_auction,
-    now_cn,
-    trade_date_of,
-)
+from app.shared.kernel.time import combine_cn, now_cn, trade_date_of
 from app.shared.kernel.trading_rules import Side
 from app.trading.application.events import order_event
 from app.trading.application.protection import (
@@ -69,6 +64,7 @@ from app.trading.domain.models import (
 )
 from app.trading.domain.ports import MarketReadPort, TradingRepository
 from app.trading.domain.quote_consistency import auction_quote_book_skew_gap
+from app.trading.domain.session import order_window
 
 logger = logging.getLogger(__name__)
 
@@ -301,6 +297,22 @@ class OrderMatcher:
             summary.gaps.extend(f"trigger:{gap}" for gap in trigger_summary.gaps)
 
         async with self._repo_scope() as repo:
+            # R14 兜底：连续竞价开始后，09:25 结算漏跑 / 开盘价 gap 留下的
+            # `auction_pending` 必须清掉，否则这些单永远不进五档撮合。
+            # 正常路径下这里是 0 行（09:25:10 结算已清），>0 说明结算没跑到，要告警。
+            # 测试替身没有该方法时跳过（生产仓储实现了它）。
+            clear_pending = getattr(repo, "clear_auction_pending", None)
+            cleared = (
+                await clear_pending(since=combine_cn(trade_date_of(now), time.min))
+                if clear_pending is not None
+                else 0
+            )
+            if cleared:
+                logger.warning(
+                    "matcher: %d 张竞价单在连续竞价开始后仍 pending，已兜底转连续竞价"
+                    "（检查 open-auction-settle 是否执行）",
+                    cleared,
+                )
             orders = await repo.list_open_orders(limit=self._settings.matcher_batch_size)
         summary.scanned = len(orders)
         if not orders:
@@ -344,13 +356,21 @@ class OrderMatcher:
         return summary
 
     async def _in_session(self, now: datetime) -> bool:
+        # 时段闸最先判：`matcher_force_session` 只能绕过「交易日历」这层本地演示开关，
+        # 不能把撮合带进集合竞价窗口（R9）——09:15–09:30 的成交只能由
+        # `SettleOpenAuction` 按开盘价产生，连续竞价五档吃单在那段时间没有价可吃。
+        window = order_window(now)
+        if window.opening_auction or window.close_cancel_locked:
+            return False
         if self._settings.matcher_force_session:
             return True
+        if not window.can_match:
+            return False
         if self._calendar is not None:
             calendar = await self._calendar.get_calendar()
             if not calendar.is_trading_day(trade_date_of(now)):
                 return False
-        return is_continuous_trading(now) or is_open_auction(now)
+        return True
 
     async def _fetch_quote(self, code: str) -> QuoteView | None:
         try:
@@ -409,6 +429,12 @@ class OrderMatcher:
             fresh = await repo.get_order_for_update(order.id)
             if fresh is None or not fresh.status.is_open or fresh.remaining_qty <= 0:
                 return
+            if fresh.auction_pending:
+                # 竞价挂单只能由 09:25 的 `SettleOpenAuction` 按开盘价成交；
+                # `_run_once` 的 09:30 兜底会先清标记，这里看到 pending 说明
+                # 订单是在清标记之后提交/加锁竞态，跳过等下一轮（R10/R14）。
+                summary.skip(f"{order.code}:auction.pending")
+                return
             account = await repo.get_account(order.account_id, for_update=True)
             if account is None:
                 summary.skip(f"{order.code}:account.not_found")
@@ -427,7 +453,7 @@ class OrderMatcher:
                 assert position is not None
                 cash_for_order = None
                 # 卖单：本单可交付 = 本单自己冻住的那部分（`Order` 上没有这个字段，
-                # 卖单不冻资金，冻结只记在 `position.frozen_qty` 里；`_settle` 每笔成交
+                # 卖单不冻资金，冻结只记在 `position.frozen_qty` 里；`settle_fills` 每笔成交
                 # 同一事务里递减 frozen_qty 与累加 filled_qty，所以本单自己冻的恒等于
                 # `remaining_qty`）。取三者最小：不超过本单剩余、不吃别的委托冻的量、
                 # 不超过可卖量——冻结丢了的时候宁可少卖也不超卖（item 207）。
@@ -514,7 +540,7 @@ class OrderMatcher:
                     await repo.commit()
                 return
 
-            await self._settle(
+            await self.settle_fills(
                 repo=repo,
                 order=fresh,
                 account=account,
@@ -523,25 +549,33 @@ class OrderMatcher:
                 quote=quote,
                 now=now,
                 summary=summary,
+                protection_enabled=self._settings.protection_enabled,
+                match_type="continuous",
             )
             await repo.commit()
 
-    async def _settle(
-        self,
+    @staticmethod
+    async def settle_fills(
         *,
         repo: TradingRepository,
         order: Order,
         account: Account,
         position: Position | None,
         plan: MatchPlan,
-        quote: QuoteView,
+        quote: QuoteView | None,
         now: datetime,
         summary: MatchSummary,
+        protection_enabled: bool,
+        match_type: str = "continuous",
     ) -> None:
         """同事务落成交：每档一笔 trade、两条流水、一次持仓变更。
 
         `quote`（本轮喂给撮合的那条行情）透传下来只为一件事：成交事件里记下
         「按哪条行情成交的」——2026-12-04 串号事故里，成交无法追回行情身份。
+
+        连续竞价（五档吃单）与 09:25 开盘竞价结算共用这一段账务：冻结解冻、
+        T+1、费用只收一次、成交/流水/事件同事务——两条路径分开写必然漂移。
+        `match_type` 只影响成交落库与事件标注，不改变账务口径。
         """
         is_buy = order.side is Side.BUY
         if is_buy and position is None:
@@ -606,6 +640,7 @@ class OrderMatcher:
                 amount=amount,
                 fee=fee,
                 traded_at=now,
+                match_type=match_type,
             )
             await repo.add_trade(last_trade)
             await repo.add_ledger(
@@ -652,7 +687,7 @@ class OrderMatcher:
         await repo.save_order(order)
 
         # ---- 保护联动（§5.7：必须与结算同一事务，只改 oms_order_trigger） ----
-        if order.filled_qty > 0 and self._settings.protection_enabled:
+        if order.filled_qty > 0 and protection_enabled:
             if is_buy:
                 # 买单成交/部分成交 → 保护腿 armed，预留 = min(qty, 已成交量)
                 await on_buy_fill(repo, order, position, now=now)
@@ -670,7 +705,9 @@ class OrderMatcher:
                 )
 
         # 成交事实回灌事件中枢（与成交同事务：不会出现「有成交没事件」）
-        event = order_event(order, as_of=now, trade=last_trade, quote=quote)
+        event = order_event(
+            order, as_of=now, trade=last_trade, quote=quote, match_type=match_type
+        )
         if event is not None:
             await repo.emit(event)
 
@@ -683,6 +720,11 @@ class OrderMatcher:
                 now=now,
                 force_session=self._settings.matcher_force_session,
             )
+
+
+#: 模块级出口：开盘竞价结算（`auction.SettleOpenAuction`）复用连续竞价的同一套账务。
+#: `OrderMatcher.settle_fills` 是 staticmethod，取出来就是普通函数。
+settle_fills = OrderMatcher.settle_fills
 
 
 async def roll_t1(

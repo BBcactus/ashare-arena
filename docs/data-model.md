@@ -1972,6 +1972,7 @@ origin          text        -- agent / risk_trigger / conditional / replace / ad
 parent_trigger_id bigint NULL      -- 本单由哪条触发单下出（PR-2）
 replaces_order_id bigint NULL      -- 改单场景：被替换的原委托（PR-2）
 priority        int         -- 撮合优先级，默认 100；保护子单 10 / 条件子单 50（PR-2）
+auction_pending bool        -- 09:15–09:30 下的 full 单：09:25 由开盘竞价结算撮合，09:30 兜底清标记
 ```
 
 > `origin/priority` 迁移时先加 nullable 列、按 `agent_id` 回填后再 `SET DEFAULT`；
@@ -2079,7 +2080,28 @@ price           Decimal(10,3)
 qty             int
 fee             Decimal(18,2)
 traded_at       timestamptz
+match_type      text        -- continuous 连续竞价 / open_auction 开盘集合竞价；后者 (order_id) 唯一
 ```
+
+### oms_auction_settlement（开盘集合竞价结算，按票幂等）
+```
+id              bigint PK
+trade_date      date
+code            text
+auction_price   Decimal(12,3) NULL  -- 真实开盘价；gap 时为空，不拿平台委托自算
+status          text        -- settled 已结算 / gap 无开盘价跳过
+source          text        -- auction_daily / quote
+filled_orders   int         -- 本次结算成交的委托数
+filled_qty      int
+gap             text        -- status=gap 时的原因（auction.price_missing 等）
+created_at      timestamptz
+updated_at      timestamptz
+UNIQUE(trade_date, code)
+INDEX (trade_date, status)
+```
+
+> 09:25:10 由 `SettleOpenAuction` 写；`(trade_date, code)` 唯一键 + `oms_trade`
+> 的 `(order_id) WHERE match_type='open_auction'` 唯一索引共同保证重复跑不重复成交。
 
 ### oms_position（持仓）
 ```

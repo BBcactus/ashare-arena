@@ -68,6 +68,44 @@ class MarketDataMarketAdapter:
             source=quote.source,
         )
 
+    async def auction_quote(self, code: str) -> QuoteView:
+        """竞价时段取价（研究 R1）：09:15–09:25 最新价可能是 0/空，昨收与涨跌停仍可用。
+
+        与 `quote()` 的差别只有一处：`price <= 0` 不再抛 `DataUnavailable`，而是
+        原样返回 0。竞价挂单的校验基准是昨收算出的涨跌停（`check_price` 带
+        `skip_cage=True`），不需要「最新价」；把它当缺失会让整段竞价窗口都无法下单。
+        `prev_close <= 0` 仍然拒绝：没有昨收就既算不出涨跌停，也失去最后的价格锚点。
+        """
+        port = self._container.quote_port or self._container.eastmoney
+        if port is None:
+            raise DataUnavailable("行情适配器尚未启动")
+        quote = await port.get_quote(code)
+        if self._quote_guard is not None:
+            await self._quote_guard.verify(code, quote)
+        if quote.prev_close <= 0:
+            raise DataUnavailable(f"{code} 昨收缺失，无法计算涨跌停")
+        position = await self._position(code, quote.as_of)
+        limits = limit_prices(
+            quote.prev_close,
+            code,
+            quote.name,
+            listing_trade_index=position.trade_index,
+            listed_date=position.listed_date,
+        )
+        return QuoteView(
+            code=quote.code,
+            name=quote.name,
+            price=quote.price,
+            prev_close=quote.prev_close,
+            limit_up=limits.up,
+            limit_down=limits.down,
+            as_of=quote.as_of,
+            ingested_at=quote.ingested_at,
+            trade_date=trade_date_of(quote.as_of),
+            volume=quote.volume,
+            source=quote.source,
+        )
+
     async def quotes(self, codes: list[str]) -> dict[str, QuoteView]:
         port = self._container.quote_port or self._container.eastmoney
         if port is None or not codes:

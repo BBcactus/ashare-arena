@@ -195,6 +195,7 @@ from app.trading.api.binding_routes import router as binding_router
 from app.trading.api.capital_routes import router as capital_router
 from app.trading.api.routes import router as trading_router
 from app.trading.api.rules_routes import router as rules_router
+from app.trading.application.auction import SettleOpenAuction
 from app.trading.application.equity_daily import SnapshotDailyEquity
 from app.trading.application.mandate import record_day_start_equity
 from app.trading.application.orders import expire_open_orders
@@ -839,6 +840,24 @@ async def lifespan(app: FastAPI):
 
     if settings.auction_enabled:
         scheduler.add_daily_job("auction-snapshot", time(9, 25, 5), _collect_auction)
+
+    # 09:25 开盘集合竞价结算：把 09:15–09:25 的竞价池委托按开盘价一次性撮合。
+    # 排在 auction-snapshot 之后（先落 auction_daily 再做结算，开盘价优先取库里的值）。
+    async def _settle_open_auction() -> dict:
+        async with trading.repo_scope() as repo:
+            return (
+                await SettleOpenAuction(
+                    repo,
+                    trading.market,
+                    settings,
+                    calendar=marketdata.calendar,
+                ).execute()
+            ).to_payload()
+
+    if settings.auction_settle_enabled:
+        scheduler.add_daily_job(
+            "open-auction-settle", time(9, 25, 10), _settle_open_auction
+        )
 
     # mandate 单日亏损的基准权益：每交易日 09:20 记一次（首次买入还会惰性补齐）
     async def _record_mandate_baseline() -> dict:

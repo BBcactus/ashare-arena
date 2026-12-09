@@ -92,8 +92,14 @@ def effective_band(
     side: Side,
     quote: QuoteLike,
     book: BookView,
+    *,
+    skip_cage: bool = False,
 ) -> PriceBand:
-    """涨跌停与价格笼子的交集有效区间；缺字段留 `None` 并记 `gaps`。"""
+    """涨跌停与价格笼子的交集有效区间；缺字段留 `None` 并记 `gaps`。
+
+    `skip_cage=True` 用于开盘集合竞价：竞价时段不适用 2% 价格笼子（D8=A），
+    只校验涨跌停；此时也不要求盘口基准，盘口缺失不再产生 `quote.no_cage_basis`。
+    """
     gaps: list[str] = []
 
     prev_close = quote.prev_close
@@ -112,7 +118,7 @@ def effective_band(
     cage_hi: Decimal | None = None
     basis = "limit" if limit_up is not None or limit_down is not None else "none"
 
-    if board_of(code) in (Board.GEM, Board.STAR):
+    if not skip_cage and board_of(code) in (Board.GEM, Board.STAR):
         base, source = _cage_base(side, quote, book)
         if base is None:
             gaps.append("quote.no_cage_basis")
@@ -158,13 +164,15 @@ def check_price(
     price: Decimal,
     quote: QuoteLike,
     book: BookView,
+    *,
+    skip_cage: bool = False,
 ) -> list[str]:
     """只在这里判断越界，返回违规 gap 列表（空 = 合法）。
 
     涨跌停与笼子同时越界时按历史口径返回两条 `risk.price_out_of_cage`，
-    调用方按集合语义处理即可。
+    调用方按集合语义处理即可。`skip_cage=True` 见 `effective_band`（竞价时段）。
     """
-    band = effective_band(code, side, quote, book)
+    band = effective_band(code, side, quote, book, skip_cage=skip_cage)
     gaps: list[str] = []
     if (
         band.limit_up is not None

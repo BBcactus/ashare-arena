@@ -1,9 +1,13 @@
-"""撮合纯函数单测：盘口闸门 / 价格笼子 / 五档吃单 / 费用累计。"""
+"""撮合纯函数单测：盘口闸门 / 价格笼子 / 五档吃单 / 费用累计 / 时段闸。"""
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
+import pytest
+
+from app.core.config import Settings
 from app.shared.kernel.time import CN_TZ
 from app.shared.kernel.trading_rules import Side, calc_fee
 from app.trading.domain.matching import (
@@ -309,3 +313,42 @@ def test_split_stale_orders_stops_overnight_orders_from_matching():
 
     assert [o.id for o in fresh] == [2]
     assert [o.id for o in stale] == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hh", "mm"),
+    [(9, 15), (9, 20), (9, 25), (9, 29), (14, 58)],
+)
+async def test_matcher_never_matches_in_auction_even_when_forced(
+    hh: int, mm: int
+) -> None:
+    """09:15–09:30 与 14:57–15:00 的成交只能由竞价结算产生。
+
+    `matcher_force_session` 只能绕过交易日历（本地演示开关），不能把连续竞价
+    五档吃单带进集合竞价窗口——那段盘口本来就没有可成交的价（R9）。
+    """
+    from app.trading.application.matching import OrderMatcher
+
+    class _ExplodingRepo:
+        async def clear_auction_pending(self, **_kwargs):  # pragma: no cover
+            raise AssertionError("竞价窗口不应触碰撮合仓储")
+
+        async def list_open_orders(self, **_kwargs):  # pragma: no cover
+            raise AssertionError("竞价窗口不应读取在途委托")
+
+    @asynccontextmanager
+    async def scope():
+        yield _ExplodingRepo()
+
+    matcher = OrderMatcher(
+        repo_scope=scope,
+        market=object(),
+        settings=Settings(matcher_force_session=True),
+    )
+    summary = await matcher.run_once(
+        now=datetime(2026, 11, 19, hh, mm, tzinfo=CN_TZ)
+    )
+
+    assert summary.scanned == 0
+    assert summary.filled_orders == 0

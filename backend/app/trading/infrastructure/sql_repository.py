@@ -52,6 +52,7 @@ from app.trading.domain.mandate import MandateLimits
 from app.trading.domain.models import (
     Account,
     AccountBinding,
+    AuctionSettlement,
     LedgerEntry,
     LedgerType,
     Order,
@@ -70,6 +71,7 @@ from app.trading.infrastructure.models import (
     AccountEquityDaily,
     AgentAccountBinding,
     CapitalAccount,
+    OmsAuctionSettlement,
     OmsLedger,
     OmsOrder,
     OmsOrderReject,
@@ -91,6 +93,14 @@ from app.trading.infrastructure.models import (
 
 # 咨询锁命名空间，避免和别的模块的 advisory lock 撞 key
 _LOCK_NS = 0x5452  # "TR"
+
+#: 跨域只读投影：09:25 开盘价取 marketdata 的 auction_daily，不 import 对方 ORM。
+_AUCTION_DAILY = table(
+    "auction_daily",
+    column("code"),
+    column("trade_date"),
+    column("auction_price"),
+)
 
 
 def _trade_rule(row: TradeRuleRow) -> TradeRule:
@@ -266,6 +276,7 @@ def _order(row: OmsOrder) -> Order:
         parent_trigger_id=row.parent_trigger_id,
         replaces_order_id=row.replaces_order_id,
         priority=row.priority if row.priority is not None else 100,
+        auction_pending=bool(row.auction_pending),
     )
 
 
@@ -332,6 +343,22 @@ def _rejection(row: OmsOrderReject) -> OrderRejection:
     )
 
 
+def _auction_settlement(row: OmsAuctionSettlement) -> AuctionSettlement:
+    return AuctionSettlement(
+        id=row.id,
+        trade_date=row.trade_date,
+        code=row.code,
+        auction_price=row.auction_price,
+        status=row.status,
+        source=row.source or "",
+        filled_orders=row.filled_orders,
+        filled_qty=row.filled_qty,
+        gap=row.gap or "",
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
 def _trade(row: OmsTrade) -> Trade:
     from app.shared.kernel.trading_rules import Fee
 
@@ -351,6 +378,7 @@ def _trade(row: OmsTrade) -> Trade:
             total=row.fee,
         ),
         traded_at=row.traded_at,
+        match_type=row.match_type or "continuous",
     )
 
 
@@ -798,6 +826,7 @@ class SqlTradingRepository:
             parent_trigger_id=order.parent_trigger_id,
             replaces_order_id=order.replaces_order_id,
             priority=order.priority,
+            auction_pending=order.auction_pending,
         )
         self.session.add(row)
         await self.session.flush()
@@ -841,6 +870,7 @@ class SqlTradingRepository:
         row.queued_at = order.queued_at
         row.queue_ref_volume = order.queue_ref_volume
         row.queue_ref_seal = order.queue_ref_seal
+        row.auction_pending = order.auction_pending
 
     async def list_orders(
         self,
@@ -871,6 +901,92 @@ class SqlTradingRepository:
             )
         ).scalars().all()
         return [_order(row) for row in rows]
+
+    async def list_auction_pending_orders(
+        self, *, since: datetime, before: datetime
+    ) -> list[Order]:
+        rows = (
+            await self.session.execute(
+                select(OmsOrder)
+                .where(
+                    OmsOrder.auction_pending.is_(True),
+                    OmsOrder.status.in_(["submitted", "partial"]),
+                    OmsOrder.submitted_at >= since,
+                    OmsOrder.submitted_at < before,
+                )
+                .order_by(OmsOrder.submitted_at.asc(), OmsOrder.id.asc())
+            )
+        ).scalars().all()
+        return [_order(row) for row in rows]
+
+    async def clear_auction_pending(self, *, since: datetime) -> int:
+        result = await self.session.execute(
+            update(OmsOrder)
+            .where(
+                OmsOrder.auction_pending.is_(True),
+                OmsOrder.status.in_(["submitted", "partial"]),
+                OmsOrder.submitted_at >= since,
+            )
+            .values(auction_pending=False)
+        )
+        # CursorResult 运行时一定有 rowcount；sqlalchemy 的 Result 类型没声明它。
+        return int(getattr(result, "rowcount", 0) or 0)
+
+    async def get_auction_price(self, trade_date: date, code: str) -> Decimal | None:
+        price = (
+            await self.session.execute(
+                select(_AUCTION_DAILY.c.auction_price).where(
+                    _AUCTION_DAILY.c.trade_date == trade_date,
+                    _AUCTION_DAILY.c.code == code,
+                )
+            )
+        ).scalar_one_or_none()
+        # 0 / NULL 都是「没有开盘价」，不能当成交价用。
+        if price is None or price <= 0:
+            return None
+        return price
+
+    async def get_auction_settlement(
+        self, trade_date: date, code: str
+    ) -> AuctionSettlement | None:
+        row = (
+            await self.session.execute(
+                select(OmsAuctionSettlement).where(
+                    OmsAuctionSettlement.trade_date == trade_date,
+                    OmsAuctionSettlement.code == code,
+                )
+            )
+        ).scalar_one_or_none()
+        return _auction_settlement(row) if row else None
+
+    async def upsert_auction_settlement(self, settlement: AuctionSettlement) -> None:
+        stmt = pg_insert(OmsAuctionSettlement).values(
+            trade_date=settlement.trade_date,
+            code=settlement.code,
+            auction_price=settlement.auction_price,
+            status=settlement.status,
+            source=settlement.source,
+            filled_orders=settlement.filled_orders,
+            filled_qty=settlement.filled_qty,
+            gap=settlement.gap,
+        )
+        await self.session.execute(
+            stmt.on_conflict_do_update(
+                index_elements=[
+                    OmsAuctionSettlement.trade_date,
+                    OmsAuctionSettlement.code,
+                ],
+                set_={
+                    "auction_price": stmt.excluded.auction_price,
+                    "status": stmt.excluded.status,
+                    "source": stmt.excluded.source,
+                    "filled_orders": stmt.excluded.filled_orders,
+                    "filled_qty": stmt.excluded.filled_qty,
+                    "gap": stmt.excluded.gap,
+                    "updated_at": func.now(),
+                },
+            )
+        )
 
     async def list_open_order_codes(self) -> list[str]:
         """在途委托代码（`submitted/partial`，去重）。
@@ -1229,6 +1345,7 @@ class SqlTradingRepository:
             stamp_tax=trade.fee.stamp_tax,
             transfer_fee=trade.fee.transfer_fee,
             traded_at=trade.traded_at or now_utc(),
+            match_type=trade.match_type,
         )
         self.session.add(row)
         await self.session.flush()

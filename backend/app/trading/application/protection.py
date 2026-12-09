@@ -10,7 +10,7 @@
 - `cancel`：人工撤触发单，OCO 默认整组。
 
 **事务边界**：`on_buy_fill` / `reconcile_position` / `on_parent_terminal` 由撮合结算
-`_settle` 或撤单用例在**同一事务**里调用，只改 `oms_order_trigger`，绝不下单；
+`settle_fills` 或撤单用例在**同一事务**里调用，只改 `oms_order_trigger`，绝不下单；
 子单的 `place_order` 由 `trigger_engine` 在另一事务里发起（§5.7）。
 
 **预留口径**：`reserved_qty` 是逻辑预留，不写 `position.frozen_qty`（§5.8）。

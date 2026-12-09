@@ -89,6 +89,7 @@ def order_event(
     reason: str | None = None,
     replaced_by_order_id: int | None = None,
     quote: QuoteView | None = None,
+    match_type: str | None = None,
 ) -> NewEvent | None:
     """把一次订单状态变化翻译成事件；不该发（未成交的排队/待撮合）返回 `None`。
 
@@ -134,6 +135,9 @@ def order_event(
     if quote is not None:
         # 成交事实必须能追回「按哪条行情成交的」（2026-12-04 串号事故）
         payload["quote"] = quote_identity(quote)
+    if match_type is not None:
+        # 连续竞价五档吃单 vs 09:25 开盘价一次性撮合：同一订单的事件必须能区分
+        payload["match_type"] = match_type
 
     return NewEvent(
         type=event_type,

@@ -1,0 +1,370 @@
+"""09:25 开盘集合竞价结算（研究 S2）。
+
+口径（docs/design/auction-matching-research.md §5.6）：
+
+- 开盘价跟随真实市场（D3=A）：`auction_daily.auction_price` 优先；单票 live quote
+  `price`（09:25–09:30 的最新价就是竞价结果）兜底；两者都拿不到就写 gap 跳过，
+  **不拿平台自己的委托去算开盘价**。
+- 09:15–09:25 提交、未撤、`auction_pending=True` 的委托参与；09:25–09:30 的
+  「券商暂存」单（D1=B）不参与，09:30 转连续竞价。
+- 买限价 ≥ 开盘价 / 卖限价 ≤ 开盘价 即可成交，统一以**开盘价**成交。
+- 同价排序：价格优先 → 时间优先（`submitted_at`）→ `id`，确定性、不做比例分配（D4=A）。
+- 幂等（R10）：`oms_auction_settlement` 的 `(trade_date, code)` 唯一键 + 每单成交前
+  在行锁内复检 `auction_pending/status/submitted_at`；`oms_trade` 另有
+  `(order_id) WHERE match_type='open_auction'` 唯一索引兜底。
+
+账务全部复用 `OrderMatcher.settle_fills`：冻结解冻、费用、T+1、流水、事件与连续
+竞价同一条链路，避免两套账。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from dataclasses import dataclass, field
+from datetime import date, datetime, time
+from decimal import Decimal
+
+from app.core.config import Settings
+from app.marketdata.domain.ports import TradingCalendarPort
+from app.shared.kernel.errors import DataUnavailable, DomainError
+from app.shared.kernel.time import combine_cn, now_cn, trade_date_of
+from app.shared.kernel.trading_rules import Fee, Side
+from app.trading.application.matching import settle_fills
+from app.trading.domain.matching import FillPlan, MatchPlan
+from app.trading.domain.models import (
+    AuctionSettlement,
+    MatchSummary,
+    Order,
+    OrderStatus,
+    money,
+)
+from app.trading.domain.ports import MarketReadPort, TradingRepository
+from app.trading.domain.session import order_window
+
+logger = logging.getLogger(__name__)
+
+#: 开盘价缺失时的 gap 文案（与 MCP `{fact,gap,evidence,as_of}` 口径一致）。
+GAP_PRICE_MISSING = "auction.price_missing"
+GAP_ACCOUNT_BUSY = "auction.account_busy"
+GAP_SETTLE_FAILED = "auction.settle_failed"
+GAP_TOO_EARLY = "auction.too_early"
+GAP_OUTSIDE_WINDOW = "auction.outside_window"
+GAP_DISABLED = "auction.settle_disabled"
+GAP_NOT_TRADING_DAY = "auction.not_trading_day"
+
+
+@dataclass(slots=True)
+class AuctionSettleSummary:
+    """一次结算的可观测结果（日志 / admin 任务返回）。"""
+
+    trade_date: date
+    prices: dict[str, dict] = field(default_factory=dict)
+    gaps: list[str] = field(default_factory=list)
+    filled_orders: int = 0
+    filled_qty: int = 0
+    skipped: int = 0
+
+    def to_payload(self) -> dict:
+        return {
+            "trade_date": self.trade_date.isoformat(),
+            "prices": self.prices,
+            "gaps": list(self.gaps),
+            "filled_orders": self.filled_orders,
+            "filled_qty": self.filled_qty,
+            "skipped": self.skipped,
+        }
+
+
+class SettleOpenAuction:
+    """09:25:10 日任务：把竞价池里的委托按开盘价一次性撮合。"""
+
+    def __init__(
+        self,
+        repo: TradingRepository,
+        market: MarketReadPort,
+        settings: Settings,
+        *,
+        calendar: TradingCalendarPort | None = None,
+    ) -> None:
+        self._repo = repo
+        self._market = market
+        self._settings = settings
+        self._calendar = calendar
+
+    async def execute(self, now: datetime | None = None) -> AuctionSettleSummary:
+        now = now or now_cn()
+        today = trade_date_of(now)
+        summary = AuctionSettleSummary(trade_date=today)
+
+        if not self._settings.auction_settle_enabled:
+            summary.gaps.append(GAP_DISABLED)
+            return summary
+        if not order_window(now).opening_auction:
+            summary.gaps.append(GAP_OUTSIDE_WINDOW)
+            return summary
+
+        auction_end = combine_cn(today, time(9, 25))
+        if now < auction_end:
+            summary.gaps.append(GAP_TOO_EARLY)
+            return summary
+
+        if self._calendar is not None:
+            calendar = await self._calendar.get_calendar()
+            if not calendar.is_trading_day(today):
+                summary.gaps.append(GAP_NOT_TRADING_DAY)
+                return summary
+
+        since = combine_cn(today, time.min)
+        pending = await self._repo.list_auction_pending_orders(
+            since=since, before=auction_end
+        )
+        if not pending:
+            return summary
+
+        by_code: dict[str, list[Order]] = {}
+        for order in pending:
+            by_code.setdefault(order.code, []).append(order)
+
+        for code in sorted(by_code):
+            await self._settle_code(
+                code=code,
+                orders=by_code[code],
+                today=today,
+                auction_end=auction_end,
+                now=now,
+                summary=summary,
+            )
+        if summary.filled_orders or summary.gaps:
+            logger.info(
+                "open auction settled: date=%s filled_orders=%s filled_qty=%s gaps=%s",
+                today,
+                summary.filled_orders,
+                summary.filled_qty,
+                summary.gaps,
+            )
+        return summary
+
+    # ------------------------------------------------------------------ 单票
+    async def _settle_code(
+        self,
+        *,
+        code: str,
+        orders: list[Order],
+        today: date,
+        auction_end: datetime,
+        now: datetime,
+        summary: AuctionSettleSummary,
+    ) -> None:
+        settled = await self._repo.get_auction_settlement(today, code)
+        if settled is not None and settled.status == "settled":
+            # 已结算过：不重复成交（R10）。余额由订单复检与唯一索引兜底。
+            return
+
+        price, source = await self._resolve_open_price(code, today, now)
+        if price is None:
+            summary.gaps.append(f"{code}:{GAP_PRICE_MISSING}")
+            await self._record(
+                AuctionSettlement(
+                    trade_date=today,
+                    code=code,
+                    auction_price=None,
+                    status="gap",
+                    source="",
+                    gap=GAP_PRICE_MISSING,
+                )
+            )
+            return
+
+        summary.prices[code] = {"price": str(price), "source": source}
+        eligible = [
+            order
+            for order in orders
+            if order.status is OrderStatus.SUBMITTED
+            or order.status is OrderStatus.PARTIAL
+        ]
+        eligible.sort(key=_auction_sort_key)
+
+        filled_orders = 0
+        filled_qty = 0
+        for order in eligible:
+            if not _crosses(order.side, order.price, price):
+                # 未过开盘价：保持 open，09:30 由 matcher 清 pending 后转连续竞价。
+                summary.skipped += 1
+                continue
+            qty = self._fill_qty(order.remaining_qty)
+            if qty <= 0:
+                summary.skipped += 1
+                continue
+            result = await self._settle_order(
+                order=order,
+                price=price,
+                qty=qty,
+                auction_end=auction_end,
+                now=now,
+                summary=summary,
+            )
+            if result:
+                filled_orders += 1
+                filled_qty += qty
+
+        summary.filled_orders += filled_orders
+        summary.filled_qty += filled_qty
+        await self._record(
+            AuctionSettlement(
+                trade_date=today,
+                code=code,
+                auction_price=price,
+                status="settled",
+                source=source,
+                filled_orders=filled_orders,
+                filled_qty=filled_qty,
+            )
+        )
+        await self._repo.commit()
+
+    async def _settle_order(
+        self,
+        *,
+        order: Order,
+        price: Decimal,
+        qty: int,
+        auction_end: datetime,
+        now: datetime,
+        summary: AuctionSettleSummary,
+    ) -> bool:
+        # 09:25:10 与本轮 matcher / 用户撤单可能并发；锁账户后逐单复检。
+        for attempt in range(3):
+            if await self._repo.try_lock_account(order.account_id):
+                break
+            if attempt == 2:
+                summary.gaps.append(f"{order.code}:{GAP_ACCOUNT_BUSY}:{order.id}")
+                return False
+            await asyncio.sleep(0.2)
+
+        assert order.id is not None
+        try:
+            fresh = await self._repo.get_order_for_update(order.id)
+            if (
+                fresh is None
+                or not fresh.auction_pending
+                or fresh.status is not OrderStatus.SUBMITTED
+                and fresh.status is not OrderStatus.PARTIAL
+                or fresh.submitted_at is None
+                or fresh.submitted_at >= auction_end
+                or fresh.remaining_qty <= 0
+            ):
+                summary.skipped += 1
+                await self._repo.rollback()
+                return False
+            account = await self._repo.get_account(fresh.account_id, for_update=True)
+            if account is None:
+                summary.gaps.append(f"{fresh.code}:account.not_found:{fresh.id}")
+                await self._repo.rollback()
+                return False
+            position = await self._repo.get_position(
+                fresh.account_id, fresh.code, for_update=True
+            )
+            amount = money(price * qty)
+            plan = MatchPlan(
+                fills=(
+                    FillPlan(
+                        price=price,
+                        qty=qty,
+                        amount=amount,
+                        # settle_fills 会按累计成交额重算增量费用，这里只是占位。
+                        fee=Fee(
+                            commission=Decimal("0.00"),
+                            stamp_tax=Decimal("0.00"),
+                            transfer_fee=Decimal("0.00"),
+                            total=Decimal("0.00"),
+                        ),
+                        level=0,
+                    ),
+                ),
+                benchmark=price,
+                avg_price=price,
+            )
+            match_summary = MatchSummary()
+            # 先清 pending 再落账：settle_fills 内部 save_order 会把标记一并写回，
+            # 避免「已成交但仍是 auction_pending」导致 matcher 再跳过它。
+            fresh.auction_pending = False
+            await settle_fills(
+                repo=self._repo,
+                order=fresh,
+                account=account,
+                position=position,
+                plan=plan,
+                quote=None,
+                now=now,
+                summary=match_summary,
+                protection_enabled=self._settings.protection_enabled,
+                match_type="open_auction",
+            )
+            await self._repo.commit()
+            return True
+        except (DomainError, DataUnavailable) as exc:
+            await self._repo.rollback()
+            summary.gaps.append(f"{order.code}:{GAP_SETTLE_FAILED}:{order.id}:{exc}")
+            logger.warning("auction settle failed order_id=%s: %s", order.id, exc)
+            return False
+
+    # ------------------------------------------------------------------ 开盘价
+    async def _resolve_open_price(
+        self, code: str, today: date, now: datetime
+    ) -> tuple[Decimal | None, str]:
+        """开盘价：auction_daily → live quote → (None, "")。"""
+        daily = await self._repo.get_auction_price(today, code)
+        if daily is not None:
+            return daily, "auction_daily"
+
+        try:
+            quote = await self._market.auction_quote(code)
+        except (DataUnavailable, DomainError):
+            return None, ""
+        if quote.price <= 0:
+            return None, ""
+        age = (now - quote.as_of).total_seconds()
+        if age > self._settings.auction_quote_max_age_seconds:
+            return None, ""
+        return quote.price, "quote"
+
+    def _fill_qty(self, remaining: int) -> int:
+        rate = self._settings.auction_participation_rate
+        if rate <= 0 or rate >= 1:
+            return remaining
+        lots = int(Decimal(remaining) * Decimal(str(rate)) // 100)
+        return lots * 100
+
+    async def _record(self, settlement: AuctionSettlement) -> None:
+        await self._repo.upsert_auction_settlement(settlement)
+
+
+def _crosses(side: Side, limit_price: Decimal, open_price: Decimal) -> bool:
+    if side is Side.BUY:
+        return limit_price >= open_price
+    return limit_price <= open_price
+
+
+def _auction_sort_key(order: Order) -> tuple[int, Decimal, datetime, int]:
+    """价格优先 → 时间优先 → id。
+
+    买盘价格从高到低、卖盘从低到高；`submitted_at` 缺失的排最后（正常不会发生）。
+    """
+    price_key = -order.price if order.side is Side.BUY else order.price
+    submitted = order.submitted_at or datetime.max.replace(
+        tzinfo=now_cn().tzinfo
+    )
+    return (0 if order.side is Side.BUY else 1, price_key, submitted, order.id or 0)
+
+
+__all__ = [
+    "GAP_ACCOUNT_BUSY",
+    "GAP_DISABLED",
+    "GAP_NOT_TRADING_DAY",
+    "GAP_OUTSIDE_WINDOW",
+    "GAP_PRICE_MISSING",
+    "GAP_SETTLE_FAILED",
+    "GAP_TOO_EARLY",
+    "AuctionSettleSummary",
+    "SettleOpenAuction",
+]
