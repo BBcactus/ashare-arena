@@ -407,6 +407,16 @@ agent 删除/退赛收口都走 `by_system`，照常解绑并归档，不留孤�
 
 > 返回 `{trade_date,conditions,options,items,count,pagination,...}`，每条含 `code/name/board/close/change_pct/volume_ratio/hits[{condition,reason}]`；窗口不足的票不进结果并计入 `insufficient_history_count`，指定日无日线走 `gap`。条件口径、防未来函数与实测见 [pattern-screening](pattern-screening.md)。`trade_date` 缺省取库内最新日线日，同时接受别名 `date`。
 
+### 结构化选股（analysis，只读）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/analysis/screen/query` | 结构化选股（DSL）。body 即 DSL 对象：`trade_date`?、`where`（`and`/`or`/`not` 嵌套 + `{field,op,value}`）、`order_by`、`group_by`、`limit`(默认 50，上限 200)、`offset`、`include`。返回 `fact.{trade_date,is_exact_date,data_version,universe_count,matched_count,items[],pagination,empty_reason}`，每条含 identity + 字段 + `matched[]` + `missing[]` |
+| POST | `/analysis/screen/explain` | 同一份 DSL，解释命中情况：`fact.{per_condition[],near_miss[],suggested_relaxations[],universe_count,matched_count,empty_reason}`（不返回个股列表） |
+| GET | `/analysis/screen/fields?category=&phase=` | 字段目录（P0 45 项）：`{name,label,category,type,unit,ops,params,source:{table,column},phase,queryable,sortable,groupable,description}`；`category` ∈ `quote`/`flow`/`valuation`/`sector`/`profile`，`phase` ∈ `P0`/`P1`/`P2` |
+
+> 参数名、算子、单位与空值语义见 [mcp-tools](mcp-tools.md) §三之八；`ratio` 一律小数（`0.05` = 5%），字段为 `null` 时任何条件都不命中并记进 `items[].missing`。错误码统一 `screen.*`（HTTP 422，走 `data.code`）。MCP 的 `screen_query`/`screen_explain`/`screen_fields` 只转这三个端点。
+
 ### 自选（watchlist，前端「自选」栏）
 
 自选 = **观察池**（还没买），区别于「我的 → 持仓」（已买）。行情由前端按代码批量补 `/market/quotes`。

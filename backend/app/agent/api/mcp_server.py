@@ -3430,6 +3430,90 @@ async def rule_remove(
         return _gap(exc)
 
 
+# ---------------------------------------------------------------- 选股 screen 3
+# 三个工具只把请求转给 REST `/api/v1/analysis/screen/*`，不直连数据库：字段口径、
+# 空值语义、排序规则与前端完全一致（docs/design/stock-screener-design.md §2.2）。
+
+
+@server.tool(
+    description="结构化选股：按字段条件扫全市场，返回个股列表（不是自然语言，条件要自己拆成 DSL）。"
+    "何时用：想从 5000+ 只票里按「量比>2、涨幅<5%、非 ST、主板」这类硬条件缩小范围时。"
+    "先调 screen_fields 拿字段名/类型/算子（别凭记忆猜），ratio 一律小数（0.05=5%）。"
+    "参数 query：{where, order_by:[{field,dir}], group_by, limit(默认50,最大200), offset(默认0), include}；"
+    "where 节点是 {and|or|not:[...]} 或 {field,op,value}，op 取 = != > >= < <= in not_in between contains。"
+    "字段为 null 时任何算子都不命中，会记进 items[].missing（不静默当 false）。"
+    "返回：fact.items[]（code/name/board/is_st + 默认展示字段 + matched[] 命中理由 + missing[]）、"
+    "universe_count/matched_count/pagination/empty_reason/data_version。"
+    "失败：screen.invalid_field 字段名错（看 screen_fields）、screen.invalid_op 算子不适用、"
+    "screen.type_mismatch 类型不符、screen.field_unavailable 该字段当日无数据、"
+    "screen.trade_date.not_trading 无日线。条件太严返回空列表时先 screen_explain 看哪条卡住。"
+)
+async def screen_query(
+    query: Annotated[
+        dict[str, Any],
+        Field(description="选股 DSL 对象，见工具说明；字段清单来自 screen_fields"),
+    ],
+) -> dict[str, Any]:
+    try:
+        return await _request("POST", "/api/v1/analysis/screen/query", json=query)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="解释一次选股为什么命中/没命中：逐条件通过数 + 差一条的 near_miss + 放宽建议。"
+    "何时用：screen_query 返回 0 条时先查是哪条条件太严；调参前想知道松哪一条收益最大。"
+    "字段名与算子（field/op/value）以 screen_fields 为准（别猜）；"
+    "字段为 null 时该条件对该股不命中，missing 会计数。"
+    "参数 query：与 screen_query 完全相同的 DSL（同一个 where/order_by），不会返回个股列表。"
+    "返回：fact.per_condition[]（index/text/field/passed/missing）、near_miss[]（code/name/"
+    "failed_condition/actual，最多 20 条，只对顶层 and 给）、suggested_relaxations[]、"
+    "universe_count/matched_count/empty_reason。"
+    "失败：与 screen_query 同一套 screen.* 错误码；empty_reason=filter.too_strict 表示条件本身太严，"
+    "data.not_ready 表示字段当日没有数据（等采集完成或换字段）。"
+)
+async def screen_explain(
+    query: Annotated[
+        dict[str, Any],
+        Field(description="与 screen_query 相同的 DSL 对象"),
+    ],
+) -> dict[str, Any]:
+    try:
+        return await _request("POST", "/api/v1/analysis/screen/explain", json=query)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="选股字段目录：每个字段的类型/单位/可用算子/数据来源/是否可排序分组。"
+    "何时用：构造 screen_query 前先读一遍；报 screen.invalid_field/invalid_op 时对照这里。"
+    "参数：category 可选 quote|flow|valuation|sector|profile，phase 可选 P0|P1|P2（默认全部 P0）。"
+    "口径：ratio 一律小数（0.05 = 5%）；字段为 null 表示当日无数据，不是 0。"
+    "返回：fact.fields[]（name/label/category/type/unit/ops/params/source.column/phase/"
+    "queryable/sortable/groupable/description）+ count + value_notes（ratio 是小数、null 语义）。"
+    "失败：category/phase 拼错由参数校验直接 422，按响应 detail 改。"
+)
+async def screen_fields(
+    category: Annotated[
+        str | None,
+        Field(description="quote/flow/valuation/sector/profile，缺省返回全部"),
+    ] = None,
+    phase: Annotated[
+        str | None,
+        Field(description="P0/P1/P2，缺省返回全部相位（当前字段全部是 P0）"),
+    ] = None,
+) -> dict[str, Any]:
+    params = {
+        key: value
+        for key, value in (("category", category), ("phase", phase))
+        if value is not None
+    }
+    try:
+        return await _request("GET", "/api/v1/analysis/screen/fields", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
 def main(argv: list[str] | None = None) -> None:
     """stdio 启动（本机调试；Claude Code / Codex CLI 用的是远程 HTTP 传输）。
 

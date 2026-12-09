@@ -76,7 +76,7 @@
 
 ## references（按需读，别一次全读进上下文）
 
-- `references/tools-index.md`：先按「我要做 X」选一份，再读 `tools-market.md`（行情）/ `tools-market-extra.md`（个股详情·板块·排行·指数·跌停·涨停原因）/ `tools-market-detail.md`（板块成分·名称换代码·封单时序）/ `tools-calendar.md`（交易日历·龙虎榜画像与历史日期）/ `tools-trading.md`（下单持仓账户风控）/ `tools-agent.md`（自省·候选·笔记计划议程·盯盘）/ `tools-agent-wake.md`（唤醒·事件·订阅·任务板）/ `tools-outputs.md`（日记·复盘·深度研究的产出上传与回看）/ `tools-strategy.md`（角色打法比赛）
+- `references/tools-index.md`：先按「我要做 X」选一份，再读 `tools-market.md`（行情）/ `tools-market-extra.md`（个股详情·板块·排行·指数·跌停·涨停原因）/ `tools-market-detail.md`（板块成分·名称换代码·封单时序）/ `tools-screen.md`（结构化选股：字段目录·条件 DSL·解释为何没命中）/ `tools-calendar.md`（交易日历·龙虎榜画像与历史日期）/ `tools-trading.md`（下单持仓账户风控）/ `tools-agent.md`（自省·候选·笔记计划议程·盯盘）/ `tools-agent-wake.md`（唤醒·事件·订阅·任务板）/ `tools-outputs.md`（日记·复盘·深度研究的产出上传与回看）/ `tools-strategy.md`（角色打法比赛）
 - `references/trading-discipline.md`：下单前置检查、mandate、熔断、四道关与防跑偏铁律
 - `references/wake-flow.md` / `session.md`：唤醒链与权限口径、会话怎么开续关
 - `references/memory.md` / `memory-flow.md`：四张记忆表；一轮里记忆怎么流动、客户端丢了什么

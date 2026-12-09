@@ -11,6 +11,60 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：选股 S3 引擎 P0——字段目录 / DSL / query / explain / fields（REST + MCP 双访问）（2026-12-09）
+
+- **字段目录**：`analysis/domain/screen_fields.py` 的 `FIELD_SPECS` 45 项（quote 14 / fund 8 / valuation 5 /
+  sector 5 / profile 13），每项是 `FieldSpec`（type/unit/ops/params/source.table+column/phase/queryable/
+  sortable/groupable/label/description），`to_dict()` 再补 `category_label`；`category` 用英文 slug
+  （`quote/fund/valuation/sector/profile`）当 API 契约、中文只做展示——设计文档 §3.1 的示例本来就是 slug。
+  模块导入期断言「恰好 45 项」，字段增删必须显式改数字，避免目录悄悄漂移。
+- **DSL**：`analysis/domain/screen_dsl.py` 只做结构化查询（不做自然语言）。`where` 是
+  `{and|or|not:[…]}` 与 `{field,op,value}` 两种节点，深度 ≤8、节点 ≤200；`op` 取
+  `= != > >= < <= in not_in between contains`；`order_by` ≤5 项、`limit` 1..200（默认 50）、
+  `offset+limit ≤6000`。`expr`（派生表达式）**P0 一律拒绝**（`screen.expr.invalid`），留给 S8。
+  非法输入统一抛 `InvalidArgument` + `screen.*` code，绝不静默忽略：`invalid_field` / `invalid_op` /
+  `type_mismatch` / `condition.ambiguous` / `where.too_large` / `limit.out_of_range` / `group_by.invalid`。
+- **空值与排序语义**（设计 §5.2/§5.3 的三值逻辑）：字段为 `null` 时任何算子都不命中（含 `not_in`、`not`），
+  命中的票在 `items[].missing` 里列出空字段，不当 0；多值字段 `concept` 的 `in`=任一、`not_in`=全部不、
+  `contains`=任一包含。排序空值恒最后、同值按 `code` 升序兜底；`order_by` 省略按 `code` 升序。
+- **查询引擎**：`analysis/application/screen_query.py` 的 `ScreenQuery.execute/explain` 只依赖
+  `ScreenMarketPort`（`resolve_trade_date` / `load`），横截面装载全在适配层。结果分三类空因：
+  `universe.empty`（当日无日线）/ `data.not_ready`（用到的字段全空）/ `filter.too_strict`；
+  `explain` 额外给 `per_condition[]`、`near_miss[]`（≤20，只对顶层 and 给「只差一条」的票）与
+  `suggested_relaxations[]`。`trade_date` 省略取库内最近日线日，指定日落在更早交易日时 `is_exact_date=false`。
+- **读适配**：`analysis/infrastructure/screen_repository.py` 的 `SqlScreenMarket` 是全项目唯一「字段→列」映射点，
+  跨域只读用 `table()` 投影（不 import 对端 ORM）。universe = 全部 `status='active'` 证券（含停牌票，
+  停牌价格类字段为 null、`is_suspended=true`）——比设计稿「当日有 kline 的票」宽一格，理由写在类 docstring：
+  否则停牌票会从结果里消失，用户无法确认「它是因为停牌没进条件」。`is_st` 取当日生效的
+  `dim_stock_status_history` 区间，缺历史才退回 `securities.is_st`；`board` 用 `trading_rules.board_of(code)`
+  （`securities.board` 是东财细分行业，不拿来当交易板块）；`industry` 取成员数最多的行业板块（并列按 board_code），
+  `concept`/`concept_count`/`in_dynamic_sector` 走 `sector_member`/`sector_meta`。
+- **缺表/缺数据降级**（本轮修的真 bug）：初版 `load()` 无条件 SELECT 可选表，dev 库没升到 S2 迁移时
+  `relation "fact_valuation" does not exist` 会让**任何**选股请求 500。现在先查 `pg_class` 确认表存在，
+  缺失的表整体跳过并把 `availability[表]=false`：相关字段为 null，条件用到它时返回
+  `screen.field_unavailable`（提示「迁移/采集未到位」），池子类「表存在但当天 0 行」仍算可用（`0`）。
+- **双访问层**：`POST /api/v1/analysis/screen/query`、`POST /api/v1/analysis/screen/explain`、
+  `GET /api/v1/analysis/screen/fields?category=&phase=`；MCP 侧 `screen_query`/`screen_explain`/`screen_fields`
+  函数体只 `_request` 转这三个 REST，不直连 DB（鉴权、审计、统一 envelope 仍只有一处）。
+  工具 description 按 §3A.2 自解释：先读 `screen_fields`、ratio 是小数（0.05=5%）、null 语义、op 清单、错误码。
+- **技能与文档**：`references/tools-screen.md`（由 `docs/mcp-tools.md` §三之八 生成，实测 **4707 字节** ≤10KB）
+  含 DSL 示例、参数边界与 P0 短语表（量比大于2 / 涨幅小于5% / 非ST / 主板 / 非ST主板次新），
+  短语里的字段名全在 `FIELD_SPECS`（测试断言）；字段清单与短语表**不进** `system_prompt`/`SKILL.md` 正文
+  （有负向 grep 测试）。同步 `docs/mcp-tools.md`（§三之八 + 总数 90→93、合计 92→95）、
+  `docs/api-reference.md`（三条 REST）。
+- **测试**：`tests/test_screen_dsl.py`（31 项：目录/短语字段/算子收敛/三值逻辑/多值/排序稳定/prompt 不泄漏）、
+  `tests/test_screen_query.py`（17 项：假适配器覆盖过滤、missing、分页、分组、三类 empty_reason、
+  `field_unavailable`、非交易日、explain near_miss、字段目录与 REST）、`tests/test_screen_repository.py`
+  （3 项真表集成：列拼装、ST 历史覆盖、缺表降级），MCP inventory 90→93。
+- **门禁**：ruff `All checks passed!`；mypy **544 errors / 120 files**（与干净基线同数，新增文件 0 error）；
+  pytest `5921 passed, 29 skipped, 31 deselected`；`alembic current == heads == 20261278_fact_valuation`、
+  `alembic check` 无新操作（本片不加迁移）；`check_docs` **0 error 0 warning**。
+- **剩余风险**：① 横截面装载是全市场一次拉 6 日窗口，P0 没做缓存/索引优化，设计 §5.8 的 P95 ≤1.5s 只在
+  dev 库单次手工观测，未落 benchmark（`scripts/bench_screen.py` 留给 S8）；② `industry` 只给「成员数最多」
+  的一个行业，多行业票有信息损失（S9 做板块联查时再收口）；③ P1 字段（均线/箱体/N 日资金/涨停次数）与
+  `expr` 都在 S8，本片对它们一律 422，前端/agent 不能提前调用；④ 缺表降级依赖 `pg_class` 运行时探测，
+  每请求一次额外查询（已按表缓存到 `load()` 调用内），多进程部署前不需要 Redis。
+
 ### ✅ 已落地：选股 S1（P0 数据底座）——`securities` 维度刷新 + 历史 ST 区间（2026-12-09）
 
 - **`securities` 存量刷新**：`sync_security_master` 的 update 分支从「只补 NULL 上市日 + 刷股本」扩到

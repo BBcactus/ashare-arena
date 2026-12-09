@@ -245,6 +245,68 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
   只是按工作日估算，不是权威安排；跨年排计划时要在计划里写明这个不确定性。
 - `holiday` 是节日名（`holidays.json` 的 `_names`，拿不到为 `null`）；`weekday` 1=周一…7=周日。
 
+## 三之八、选股（screen）
+
+结构化选股引擎：一个 DSL 扫全市场，前端 REST 与 agent MCP 共用同一份查询引擎
+（MCP 只转 REST，不直连数据库）。设计与字段全表见 `docs/design/stock-screener-design.md`。
+
+| # | MCP 工具 | 参数 | 返回 |
+|---|---|---|---|
+| 91 | `screen_fields` | category?（quote/flow/valuation/sector/profile）、phase?（P0/P1/P2） | fact.fields[]（name/label/category/type/unit/ops/params/source.column/phase/queryable/sortable/groupable/description）+ count + value_notes |
+| 92 | `screen_query` | **query**（DSL 对象） | fact.trade_date/is_exact_date/data_version/universe_count/matched_count/items[]/pagination/empty_reason（+ group_by 时的 groups[]） |
+| 93 | `screen_explain` | **query**（同一份 DSL） | fact.per_condition[]（index/text/field/passed/missing）、near_miss[]（code/name/failed_condition/actual，≤20，仅顶层 and）、suggested_relaxations[]、universe_count/matched_count/empty_reason |
+
+DSL 形状（`query` 的内容）：
+
+```json
+{
+  "trade_date": "2026-12-08",
+  "where": {"and": [
+    {"field": "volume_ratio", "op": ">=", "value": 2},
+    {"field": "change_pct_1d", "op": "<", "value": 0.05},
+    {"field": "is_st", "op": "=", "value": false},
+    {"field": "board", "op": "in", "value": ["main"]}
+  ]},
+  "order_by": [{"field": "volume_ratio", "dir": "desc"}],
+  "limit": 50,
+  "offset": 0,
+  "include": ["seal_amount"]
+}
+```
+
+§三之八的参数边界：
+- **先读 `screen_fields` 再构造 query**：字段名、算子集合、单位都以它为准；`ratio` 一律小数
+  （`0.05` = 5%），`multiple` 是倍数（量比 2.34），`money` 是元。字段目录 45 项（P0）。
+- `where` 节点只有两种形状：`{"and"|"or"|"not": [节点…]}` 与 `{"field", "op", "value"}`；
+  深度 ≤8、节点 ≤200。`op` 取 `= != > >= < <= in not_in between contains`，
+  `between` 的 value 是 `[low, high]` 闭区间且要求 low ≤ high；`in/not_in` 是 1..200 项的数组。
+  `expr`（派生表达式，如 `close/prev_close-1`）**P0 不支持**，传了回 `screen.expr.invalid`。
+- **空值语义是三值逻辑**：字段为 `null`（停牌/当日无数据/该表当日没采）时任何算子都不命中，
+  包括 `not_in` 和 `not`；命中的个股会在 `items[].missing` 里列出哪些字段是空的，不要当 0。
+  `concept` 是多值字段：`in` = 任一概念命中，`not_in` = 所有概念都不命中，`contains` = 任一概念名包含。
+- **排序稳定**：`order_by` 空值恒排最后，同值按 `code` 升序兜底；`order_by` 省略时按 `code` 升序。
+  `limit` 默认 50、上限 200；`offset + limit ≤ 6000`（要更深的翻页请先收窄条件）。
+- **universe = 全部 active 证券（含当日停牌票）**：停牌票 `is_suspended=true`、价格类字段为 null，
+  会被条件自然过滤掉并进 `missing`；`is_st` 取当日生效的 ST 历史区间（缺历史时退回 `securities.is_st`）。
+- `trade_date` 省略 = 最近一个有日线的交易日；指定的日期不是交易日时回 `screen.trade_date.not_trading`
+  （先 `calendar_get` 确认）。返回里 `is_exact_date=false` 表示实际用了更早的交易日。
+- 结果为空先看 `empty_reason`：`universe.empty`（当日没有日线，采集没跑）、
+  `data.not_ready`（用到的字段当日全空）、`filter.too_strict`（条件太严）→ 再 `screen_explain`。
+- 错误码（都是 HTTP 422，走 gap）：`screen.invalid_field` / `screen.field_unavailable` /
+  `screen.invalid_op` / `screen.type_mismatch` / `screen.condition.ambiguous` /
+  `screen.expr.invalid` / `screen.window.out_of_range` / `screen.where.too_large` /
+  `screen.limit.out_of_range` / `screen.group_by.invalid` / `screen.trade_date.not_trading`。
+
+P0 常见短语 → 条件（自然语言解析在 agent 侧，工具本身只收结构化条件）：
+
+| 短语 | 条件 |
+|---|---|
+| 量比大于 2 | `{"field":"volume_ratio","op":">=","value":2}` |
+| 涨幅小于 5% | `{"field":"change_pct_1d","op":"<","value":0.05}` |
+| 非 ST | `{"field":"is_st","op":"=","value":false}` |
+| 主板 | `{"field":"board","op":"in","value":["main"]}` |
+| 非 ST 主板次新 | `is_st=false` **且** `board in ["main"]` **且** `list_days >= 60` |
+
 ## 四、分析类（打分 + 记）
 
 | # | MCP 工具 | 参数 | 说明 |
@@ -412,9 +474,9 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 
 ## 八、工具总数与分组
 
-- 交易 **7** + 行情 **16** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 分析 **10** + 自省 **5** + 产出 **3** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **90 个**。
-- 90 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 92。
+- 交易 **7** + 行情 **16** + 行情补全 **7** + 打板细节 **2** + 板块概况 **2** + 选股 **3** + 分析 **10** + 自省 **5** + 产出 **3** + 唤醒 **8** + 任务板 **3** + 会话 **1** + 身份 **1** + 比赛 **7** + 策略 **16** + 资金池 **1** + 账户打法 **1** = **93 个**。
+- 93 个注册工具**对所有 agent 默认可见**（§七点五）；角色只影响能否开仓，不裁剪工具清单。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get` / `account_rules_update`），合计 95。
 - 实现在 `backend/app/agent/api/mcp_server.py`（只通过 REST 调后端，不直连数据库）；远程传输由 `backend/app/agent/api/mcp_http.py` 挂到 `{base}/mcp`（Streamable HTTP，每请求校验 Bearer apikey），stdio 仅本机调试。
 - `/mcp` 与 `/mcp/account` 共用同一份 DNS-rebinding Host 白名单（SDK 回环默认 + `INTERNAL_BASE_URL` 的 host + `ARENA_MCP_ALLOWED_HOSTS`；裸主机名与带端口两种形式都放行）。Host 不在名单里会返回 `421 Invalid Host header`，这是鉴权之后的传输层拒绝，详见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`（MCP 命名规范）：`account.query` → `account_query`。

@@ -1,13 +1,16 @@
-"""analysis 域 REST：龙头候选池（只读）。
+"""analysis 域 REST：龙头候选池 + 形态筛选 + 结构化选股（只读）。
 
 `/api/v1/analysis/candidates` 是打分结果的唯一出口：agent 研判、前端展示都读它，
 不在这里重算（重算走 `RefreshCandidates` 用例，盘后由调度/手动触发）。
+
+`/screen/*` 是 S3 选股引擎的 REST 出口；agent 侧 MCP 工具只转这三个端点，
+不直连数据库（见 docs/design/stock-screener-design.md §2.2）。
 """
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Path, Query
+from fastapi import APIRouter, Body, Depends, Path, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analysis.application.pattern_screen import (
@@ -18,9 +21,11 @@ from app.analysis.application.scoring import (
     GetCandidateDetail,
     GetCandidates,
 )
+from app.analysis.application.screen_query import ScreenQuery, fields_catalog
 from app.analysis.domain.patterns import PatternOptions
 from app.analysis.infrastructure.pattern_repository import SqlPatternMarket
 from app.analysis.infrastructure.repository import SqlCandidateRepository
+from app.analysis.infrastructure.screen_repository import SqlScreenMarket
 from app.shared.infra.db import get_session
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, page_fact
@@ -55,6 +60,10 @@ _HighWindowQuery = Annotated[int, Query(ge=1, le=60)]
 _PullbackDaysQuery = Annotated[int, Query(ge=1, le=60)]
 _PullbackMaQuery = Annotated[int, Query(ge=1, le=60)]
 _MinLimitDaysQuery = Annotated[int, Query(ge=1, le=10)]
+_CategoryQuery = Annotated[
+    str | None, Query(pattern="^(quote|flow|valuation|sector|profile)$")
+]
+_PhaseQuery = Annotated[str | None, Query(pattern="^(P0|P1|P2)$")]
 
 
 def _repository(session: AsyncSession) -> SqlCandidateRepository:
@@ -129,3 +138,44 @@ async def screen_patterns(
             payload["fact"], key="items", page=page, page_size=page_size
         )
     return api_ok(payload)
+
+
+@router.post("/screen/query")
+async def screen_query(
+    session: _SessionDep,
+    query: Annotated[dict[str, Any], Body(description="结构化选股 DSL，见 screen_fields")],
+):
+    """结构化选股：全市场横截面按条件过滤，返回分页后的个股列表。
+
+    body 就是 DSL 本身：`where`（and/or/not + field/op/value）、`order_by`、
+    `group_by`、`limit/offset`、`include`。字段清单走 `GET /screen/fields`；
+    字段为 null 时任何条件都不命中，会记进 `items[].missing`。
+    """
+    result = await ScreenQuery(SqlScreenMarket(session)).execute(query)
+    return api_ok(result.to_dict())
+
+
+@router.post("/screen/explain")
+async def screen_explain(
+    session: _SessionDep,
+    query: Annotated[dict[str, Any], Body(description="与 screen_query 同一份 DSL")],
+):
+    """解释一次选股：逐条件通过数、差一条的 near_miss、可放宽的提示。
+
+    不返回个股列表（要列表用 `screen_query`），用于 agent 自查条件是否写得太严。
+    """
+    result = await ScreenQuery(SqlScreenMarket(session)).explain(query)
+    return api_ok(result.to_dict())
+
+
+@router.get("/screen/fields")
+async def screen_fields(
+    category: _CategoryQuery = None,
+    phase: _PhaseQuery = None,
+):
+    """字段目录：每个字段的类型/单位/可用算子/空值语义/数据来源。
+
+    构造查询前先读它，不要凭记忆猜字段名；`ratio` 一律小数（0.05 = 5%）。
+    """
+    result = fields_catalog(category=category, phase=phase)
+    return api_ok(result.to_dict())

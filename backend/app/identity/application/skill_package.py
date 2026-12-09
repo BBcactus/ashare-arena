@@ -233,6 +233,15 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "`calendar_get` `dragon_tiger_get`",
     ),
     (
+        "tools-screen.md",
+        "选股引擎（结构化筛选全市场）",
+        (
+            "按量比/涨幅/资金/估值/板块/涨停等字段组合扫全市场；结果为空时看哪条条件卡住；"
+            "构造查询前查字段目录与算子"
+        ),
+        "`screen_fields` `screen_query` `screen_explain`",
+    ),
+    (
         "tools-account-config.md",
         "股票账户配置",
         "账户所有者查询或修改指定股票账户的买入板块、仓位、日亏、笔数与打法白名单",
@@ -323,6 +332,15 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "交易日历与龙虎榜画像工具",
         "交易日历（某日/区间开不开市、前后交易日、预估年份口径）；龙虎榜营业部/游资画像与历史榜单日。",
         ("三之七、龙虎榜画像/历史日期与交易日历",),
+    ),
+    (
+        "tools-screen.md",
+        "选股引擎工具（screen）",
+        (
+            "结构化选股：先 `screen_fields` 查字段与算子，再 `screen_query` 按条件扫全市场，"
+            "结果为空用 `screen_explain` 看哪条卡住。P0 短语翻译表与空值语义写在文内。"
+        ),
+        ("三之八、选股",),
     ),
     (
         "tools-account-config.md", "账户所有者配置工具", "连接账户配置 MCP 时阅读。",
