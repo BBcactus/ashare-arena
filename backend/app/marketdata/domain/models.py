@@ -766,7 +766,7 @@ class AuctionTick:
     limit_up: PRICE | None = None
     is_limit: bool | None = None
     match_ratio: RATIO | None = None
-    # 名称只用于 ST 判定（涨跌幅 5%），不落 auction_daily，由采集用例随行携带
+    # 名称只用于 ST 判定（主板 ST 与普通股同为 10%），不落 auction_daily，由采集用例随行携带
     name: str | None = None
 
 

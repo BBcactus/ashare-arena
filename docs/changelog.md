@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：沪深主板 ST 涨跌幅 5% → 10%（item 471，2026-12-09）
+
+- **口径变更**：2026-07-06 起沪深主板 ST/*ST 涨跌幅限制由 ±5% 调整为 ±10%，与普通主板同比例；owner 已拍板「直接改成 10%」，不做新旧口径切换、不留向后兼容开关。创业/科创 20%、北交所 30% 的判定顺序在 `is_st` 之前，未受影响。
+- **代码**：`shared/kernel/trading_rules.py` 的 `limit_pct` 里 `is_st` 分支由 `Decimal("0.05")` 改为 `Decimal("0.10")`，docstring 改为「主板 10%（含 ST）；创业、科创 20%（含 ST）；北交所 30%」。`lhb_stats._limit_pct`、`board_count`、`auction_source`、`auction_daily` 模型注释、`system/domain/config.py` 的硬编码规则说明同步改口径。
+- **测试**：`tests/test_trading_rules.py::test_limit_prices_st_5pct` 更名 `test_limit_prices_st_10pct`（`600000` / `ST 浦发` / 昨收 10.00 → 11.00 / 9.00）；`tests/test_new_listing_limits.py` 两处 ST 用例（未知上市日兜底 1.05→1.10、回归表 10.50/9.50→11.00/9.00）与 `tests/test_board_count.py::test_st_limit_is_five_percent`（更名 `test_st_limit_is_ten_percent`，涨停价 4.20→4.40）同步。
+- **文档**：`CLAUDE.md`、`docs/trading-rules-reference.md`（ST 行改 ±10%，主板行注明含 ST）、`docs/data-model.md`、`docs/trading-engine.md`、`docs/testing.md`。`docs/design/auction-matching-research.md` 是历史调研与旧 changelog 条目按附录原则保留原貌。
+- **验证**：`pytest tests/test_trading_rules.py tests/test_new_listing_limits.py tests/test_board_count.py tests/test_analysis_scoring.py tests/test_price_band.py tests/test_lhb_stats.py -q` 330 passed / 1 skipped；全量 `pytest tests -q -m "not env_data"`（测试库 `ashare_arena_test`）5989 passed / 29 skipped / 31 deselected；`ruff check` 改动文件 All checks passed；`mypy app` 544 errors（与基线一致）；`check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 绿。不涉及 `backend/app/agent/listener/**`，无需 bump listener 版本。
+
 ### ✅ 已落地：集合竞价 S3——agent 侧收口（MCP 文案 / session 字段 / auction_get 语义 / 竞价结算事件）（2026-12-09）
 
 - **MCP 文案**：服务器说明与 `order_place` / `order_cancel` 原来写「集合竞价不能下单；撤单任何时候都可以」，与 S1+S2 的真实行为相反。改为五段口径：09:15–09:20 可挂可撤；09:20–09:25 可挂**不可撤**；09:25 以开盘价一次性撮合（成交价=开盘价，不是限价）；09:25–09:30 可挂可撤但不撮合（平台暂存，9:30 统一转连续竞价）；14:57–15:00 收盘竞价暂不撮合、不可撤。`held` 仍只在连续竞价自主下单（价格未定不自主），owner 直接指令（full）可参与竞价。错误码表补 `order.auction_cancel_locked` 与 `order.closing_auction_cancel_locked`，两把撤单锁各自给「不要重试」的处置。

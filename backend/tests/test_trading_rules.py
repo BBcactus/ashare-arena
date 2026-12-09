@@ -70,10 +70,11 @@ def test_limit_prices_main_board_10pct():
     assert down == Decimal("9.00")
 
 
-def test_limit_prices_st_5pct():
+def test_limit_prices_st_10pct():
+    # 沪深主板 ST/*ST 2026-07-06 起由 5% 调到 10%，与普通主板同比例。
     up, down = limit_prices(Decimal("10.00"), "600000", "ST 浦发")
-    assert up == Decimal("10.50")
-    assert down == Decimal("9.50")
+    assert up == Decimal("11.00")
+    assert down == Decimal("9.00")
 
 
 def test_limit_prices_gem_star_20pct():

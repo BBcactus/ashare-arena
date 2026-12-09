@@ -224,7 +224,7 @@ status          text        -- 最终封住/炸板
 `python -m scripts.board_count_audit` 只读对拍脚本。口径四条，都是 2026-11-24 全量对拍时从真库反推出来的：
 
 1. **涨停判定**：`close == 涨停价`，涨停价 = `昨收 × (1 + 板块涨跌幅)` 取整到分。
-   板块幅度复用 `shared.kernel.trading_rules.limit_pct`：主板 10% / ST 5% /
+   板块幅度复用 `shared.kernel.trading_rules.limit_pct`：主板 10%（含 ST） /
    创业板·科创板 20% / 北交所 30%。
 2. **取整分板块**：沪深创科**四舍五入到分**（`ROUND_HALF_UP`）；北交所**涨停向下、跌停向上**取整到分
    （`ROUND_DOWN` / `ROUND_UP`）。证据（2026-09..11 全市场日线）：北交所 12 个「收在涨停价」的交易日
