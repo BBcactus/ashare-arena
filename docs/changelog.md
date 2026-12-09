@@ -14,13 +14,13 @@ code_anchor: []
 ### ✅ 已落地：competition 结算评审补强（PR #291 两路评审 P2-01..04 + P3，2026-12-10）
 
 - **背景**：PR #291（item 87 P1-01..09）经两路独立评审（正确性 + 对抗），确认 9 条 P1 修复成立、无新增 P0/P1，但指出 4 条 P2 必须在本 PR 清零，另有若干 P3。本段是补强提交，PR 不合并、由协调者统一收口。
-- **P2-01 报名提交窗口**：`JoinContest` 原先把提交拆成两段——第一段 commit 落 entry/奖金池后即放锁，`emit(joined)` / `AnnounceContest` 在第二段；结算若在窗口内提交，第二次 `_ensure_joinable` 抛 `contest.settled`，而报名费已在 trading 侧扣掉、entry 与 joined 事件随第二段回滚，客户端拿到 409 却没有退款。改法：`emit(joined)` 与 `AnnounceContest(commit=False)` 移入同一事务，删除第二次锁读与二次校验，唯一一次 commit 即最终提交，行锁从 `get_contest_for_update` 一直持有到提交；补偿 `except` 覆盖 entry/事件/补发任一步失败（退款仍走净额业务键）。`_ensure_joinable` docstring 同步改为「只在锁内校验一次」。
+- **P2-01 报名提交窗口**：`JoinContest` 原先把提交拆成两段——第一段 commit 落 entry/奖金池后即放锁，`emit(joined)` / `AnnounceContest` 在第二段；结算若在窗口内提交，第二次 `_ensure_joinable` 抛 `contest.settled`，而第一段的 commit 已经把 entry 与奖金池提交并保留，只有第二段的 `joined` 事件与补发随异常回滚——客户端拿到 409 却没有退款，重试还命中 `contest.entry_exists`。改法：`emit(joined)` 与 `AnnounceContest(commit=False)` 移入同一事务，删除第二次锁读与二次校验，唯一一次 commit 即最终提交，行锁从 `get_contest_for_update` 一直持有到提交；补偿 `except` 覆盖 entry/事件/补发任一步失败（退款仍走净额业务键）。`_ensure_joinable` docstring 同步改为「只在锁内校验一次」。
 - **P2-02 重放结算翻回状态**：`_complete_after_settled` 原来把任何非 `finished` 状态改回 `finished`，已归档赛事重放结算会被翻回。改为只修「结算写了一半」的非终态（`applying/running/settling`），`finished/archived/cancelled` 一律不动；回执 `status` 报真实状态而不是恒报 `finished`。
 - **P2-03 取消报名丢更新**：`CancelEntry` 原来 `get_contest` 无锁读、按陈旧 `prize_pool` 整行回写，并发报名在锁外提交的那笔报名费会被吞掉。改为 `get_contest_for_update`（与报名/审批/结算同一把行锁，持有到 commit），奖金池按锁内值扣减。
 - **P2-04 锁语义无自动化覆盖**：新增 `tests/test_contest_concurrency_db.py`（8 条真库并发/重放用例），用 `asyncio.Event` 在仓储方法里设闸门做确定性交错：① 报名持锁到唯一一次提交——结算在锁上等待，提交后结算看到并结算这条报名；② 结算先提交 → 报名 409 `contest.settled`、零 entry、本金池分文未动；③ 另一事务持 `FOR UPDATE` 时结算不返回；④ 取消报名 × 并发报名串行化，最终 `prize_pool == 仅剩在册报名费`；⑤ 结算 × 整场取消两个方向各跑一次，先提交者赢、后到者看到终态拒绝；⑥ `FINISHED → ARCHIVED` 后重放结算仍 `archived`。
 - **P3 顺手**：① `dedupe_key=None` 时退款不再静默空操作，退回「按 amount 直接动钱」的旧语义（端口 docstring 写明净额语义与 None 时的幂等责任）；② `SettleContest` docstring 的 `FOR SHARE` 改为 `FOR UPDATE`（与实际锁一致，并把 `CancelEntry` 列入持锁名单）；③ 有冻结名次与奖金、但 `entry.account_id is None` 的报名不再静默跳过，记 `agent:*.account.missing` gap；④ `CancelContest` 与 `TransitionContest` 的取消分支口径对齐：`archived` 也拒绝取消；⑤ 修正 item 87 段落的测试条数（8 → 7）；⑥ roadmap #21 补记「在册全 stale 时静默结算」形态。
 - **红→绿（真库，临时库 `ashare_item87_test`，真仓储 + 真适配器 + 真事务）**：
-  - P2-01：交错用例在旧实现下复现评审场景——`Conflict: 赛事已结算，无法报名`（结算在窗口内先提交，报名费已扣、entry 回滚）；修复后绿。
+  - P2-01：交错用例在旧实现下复现评审场景——`Conflict: 赛事已结算，无法报名`（结算在窗口内先提交，报名费已扣未退、entry 已提交保留、`joined` 事件丢失，重试命中 `contest.entry_exists`）；修复后绿。
   - P2-02：旧实现 `assert 'finished' == 'archived'`（重放把归档翻回）；修复后绿。
   - P2-03：旧实现并发报名在取消提交前就完成（无锁），最终 `prize_pool = 0` 而不是 `FEE`；修复后绿。
   - P2-04：故障注入——临时去掉 `get_contest_for_update` 的 `.with_for_update()`，报名×结算交错用例变红（结算先返回、`paid == []`）；恢复后绿。其余用例为守护覆盖（状态回退、gap 记录、退款语义分别对应下面两条的红）。
