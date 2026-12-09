@@ -8,11 +8,13 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.domain.models import (
@@ -487,7 +489,7 @@ class SqlRoomRepository:
             payload["dedupe_key"] = dedupe_key
             existing = await self.find_message_by_dedupe(room_id=room_id, dedupe_key=dedupe_key)
             if existing is not None:
-                return existing
+                return replace(existing, deduped=True)
         row = MessageRow(
             room_id=room_id,
             sender_type=RoomSender(sender).value,
@@ -497,8 +499,25 @@ class SqlRoomRepository:
             mentions=[str(a) for a in mentions or []],
             meta=payload,
         )
-        self.session.add(row)
-        await self.session.flush()
+        if dedupe_key is None:
+            self.session.add(row)
+            await self.session.flush()
+            return _message(row)
+        # 并发兜底（审计 P1-1）：上面的查重是 check-then-insert，挡不住两个事务同时
+        # 查不到；`ux_chat_room_message_dedupe` 是最终裁判。SAVEPOINT 包住 flush——
+        # 撞索引只回滚这一条插入，外层事务（同 session 的其它写入）不会进入 aborted。
+        try:
+            async with self.session.begin_nested():
+                self.session.add(row)
+        except IntegrityError:
+            if row in self.session:
+                self.session.expunge(row)
+            existing = await self.find_message_by_dedupe(
+                room_id=room_id, dedupe_key=dedupe_key
+            )
+            if existing is None:
+                raise
+            return replace(existing, deduped=True)
         return _message(row)
 
     async def touch_room(

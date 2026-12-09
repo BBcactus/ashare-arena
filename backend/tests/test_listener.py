@@ -2406,6 +2406,64 @@ async def test_named_listener_checks_credential_before_opening_workspace(tmp_pat
     assert list(tmp_path.iterdir()) == []
 
 
+def _http_status_error(code: int) -> Exception:
+    import httpx
+
+    request = httpx.Request("GET", "http://test/api/v1/agent/me")
+    response = httpx.Response(code, request=request)
+    return httpx.HTTPStatusError(str(code), request=request, response=response)
+
+
+class _MeClient:
+    """run() 启动路径只需要 me() 与 aclose()：me() 抛预设异常，aclose() 无害。"""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    async def me(self) -> dict:
+        raise self.error
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [401, 403])
+async def test_revoked_apikey_exits_77_and_stops_retry(tmp_path, code: int) -> None:
+    """apikey 失效/被吊销 → 退出码 77（永久停），supervisor 不再热拉（审计 P2-1）。"""
+    from app.agent.listener.daemon import Listener, ListenerConfig
+
+    listener = Listener(ListenerConfig(agent_id=AGENT_3, workdir=tmp_path))
+    listener.client = _MeClient(_http_status_error(code))
+    assert await listener.run() == 77
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [500, 503])
+async def test_transient_http_error_during_identity_is_not_77(tmp_path, code: int) -> None:
+    """网络 / 5xx 是临时故障：照旧抛异常（非零退出 → supervisor 重试），不映射成 77。"""
+    import httpx
+
+    from app.agent.listener.daemon import Listener, ListenerConfig
+
+    listener = Listener(ListenerConfig(agent_id=AGENT_3, workdir=tmp_path))
+    listener.client = _MeClient(_http_status_error(code))
+    with pytest.raises(httpx.HTTPStatusError):
+        await listener.run()
+
+
+@pytest.mark.asyncio
+async def test_network_error_during_identity_is_not_77(tmp_path) -> None:
+    import httpx
+
+    from app.agent.listener.daemon import Listener, ListenerConfig
+
+    listener = Listener(ListenerConfig(agent_id=AGENT_3, workdir=tmp_path))
+    listener.client = _MeClient(httpx.ConnectError("connection refused"))
+    with pytest.raises(httpx.ConnectError):
+        await listener.run()
+
+
 # ---------------------------------------------------------------------------
 # 非对话轮软超时（owner 2026-11-30）：到点先请求收尾，不硬杀；human 轮不受影响；
 # 软收尾失败（CLI 不响应）才回落既有硬超时。三条用例按任务要求各守一个分界。

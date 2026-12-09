@@ -683,6 +683,20 @@ stop_listener() {
     systemctl --user stop "$UNIT_NAME" 2>/dev/null || true
     systemctl --user disable "$UNIT_NAME" 2>/dev/null || true
   fi
+  # 先停守护循环（supervisor），再杀 python（审计 P1-2）：顺序反了的话，杀掉 python
+  # 后循环 5 秒内又把新进程拉起来，stop 等于没停。pidfile 里的 PID 先核对命令行，
+  # 陈旧 pid 不误杀无关进程。
+  if [ -f "$SUPERVISOR_PID_FILE" ]; then
+    supervisor_pid=$(cat "$SUPERVISOR_PID_FILE" 2>/dev/null || true)
+    if [ -n "$supervisor_pid" ] && kill -0 "$supervisor_pid" 2>/dev/null; then
+      # `-ww` 不能省：ps 默认按终端宽度截断命令行，安装目录长一点就匹配不上，
+      # supervisor 杀不掉、循环照常重拉（sh 级测试实测踩到）
+      case "$(ps -p "$supervisor_pid" -ww -o command= 2>/dev/null || true)" in
+        *"$RUN_SCRIPT"*) kill "$supervisor_pid" 2>/dev/null || true ;;
+      esac
+    fi
+    rm -f "$SUPERVISOR_PID_FILE"
+  fi
   # 只杀本 agent 的进程：老脚本的 `pkill -f run_listener.py` 会误杀同机别的 agent
   pkill -f "$(listener_pid_pattern)" 2>/dev/null || true
   sleep 1
@@ -737,13 +751,28 @@ set -u
 export PYTHONUTF8=1
 export PYTHONIOENCODING=utf-8
 KEY_FILE="$KEY_FILE"
-# key 文件被删/没落盘时立刻停：绝不退回共享环境变量（那可能是另一个 agent 的 key）
-if [ ! -f "\$KEY_FILE" ]; then
-  echo "找不到 apikey 文件：\$KEY_FILE" >> "$LOG_FILE" 2>&1
-  exit 77
-fi
-cd "$ROOT" || exit 1
-exec "$VENV/bin/python" run_listener.py --base-url "$BASE_URL" --cli "$CLI" --api-key-file "\$KEY_FILE" --agent-id "$AGENT_ID"$notes_arg --run-timeout "$RUN_TIMEOUT" --workdir "$WORK_ROOT" >> "$LOG_FILE" 2>&1
+PID_FILE="$SUPERVISOR_PID_FILE"
+# 守护循环（审计 P1-2）：退出码口径与 Windows run.cmd 完全一致——0/2/77 是
+# 主动停（正常停止 / 已有实例占锁 / 凭据失效），不再拉起；其余（含 75 自更新、
+# 崩溃）等 5 秒重拉。之前这里是 exec 单进程：没有 systemd 的 macOS 上自更新
+# 或崩溃一次就永久离线。
+echo \$\$ > "\$PID_FILE"
+trap 'rm -f "\$PID_FILE"' EXIT
+trap 'exit 0' INT TERM
+while :; do
+  # key 文件被删/没落盘时立刻停：绝不退回共享环境变量（那可能是另一个 agent 的 key）
+  if [ ! -f "\$KEY_FILE" ]; then
+    echo "找不到 apikey 文件：\$KEY_FILE" >> "$LOG_FILE" 2>&1
+    exit 77
+  fi
+  cd "$ROOT" || { sleep 5; continue; }
+  "$VENV/bin/python" run_listener.py --base-url "$BASE_URL" --cli "$CLI" --api-key-file "\$KEY_FILE" --agent-id "$AGENT_ID"$notes_arg --run-timeout "$RUN_TIMEOUT" --workdir "$WORK_ROOT" >> "$LOG_FILE" 2>&1
+  rc=\$?
+  case "\$rc" in
+    0|2|77) exit "\$rc" ;;
+  esac
+  sleep 5
+done
 EOF
   chmod 700 "$RUN_SCRIPT"
 }
@@ -793,6 +822,9 @@ ExecStart=$RUN_SCRIPT
 # 自更新以 75 退出、崩溃退出，都要拉起来；systemctl stop 不受影响
 Restart=always
 RestartSec=10
+# 0/2/77 = 主动停（正常停止 / 已有实例占锁 / 凭据失效）：与 run.sh 的守护循环、
+# Windows run.cmd 同口径，永久停；不加这行 exit 77 会被 Restart=always 每 10 秒热拉
+RestartPreventExitStatus=0 2 77
 
 [Install]
 WantedBy=default.target
@@ -904,6 +936,7 @@ ROOT="$HOME/.arena/listener/$SLUG"
 PKG_ROOT="$ROOT/pkg"
 VENV="$ROOT/venv"
 RUN_SCRIPT="$ROOT/run.sh"
+SUPERVISOR_PID_FILE="$ROOT/run.pid"
 LOG_FILE="$ROOT/listener.log"
 INSTALL_FILE="$ROOT/install.json"
 WORK_ROOT="$HOME/.arena-runs"

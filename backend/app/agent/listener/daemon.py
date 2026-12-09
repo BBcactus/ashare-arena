@@ -612,7 +612,21 @@ class Listener:
         try:
             # 身份先于锁：单实例锁按 agent 分文件（`lock_paths`），没身份就定位不到锁。
             # 反过来（先锁后身份）就退化成 apikey 指纹，重装换 key 又会出现双跑。
-            await self._resolve_identity()
+            try:
+                await self._resolve_identity()
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in (401, 403):
+                    raise
+                # apikey 失效/被吊销：重启也拿不到身份。映射成 77（永久停）——
+                # systemd Restart=always / run 脚本循环看到 77 就不再拉，否则每
+                # 5–10 秒一次崩溃热循环，日志被 traceback 刷爆（审计 P2-1）。
+                logger.error(
+                    "apikey 已失效或被吊销（/agent/me 返回 %d）：重新安装 listener 并写入"
+                    "新 key 后才会恢复；本次以 77 退出（永久停，不再重试）",
+                    exc.response.status_code,
+                )
+                self._exit_code = 77
+                return self._exit_code
             if not self._acquire_locks():
                 return 2
             initialize_workspace_files(

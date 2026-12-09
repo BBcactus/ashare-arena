@@ -757,6 +757,20 @@ class SendRoomMessage:
             reply_to_id=int(reply_to_id) if reply_to_id is not None else None,
             mentions=targets,
         )
+        if message.deduped:
+            # 并发竞态去重命中：另一个请求刚提交了同一条消息，事件 / 摘要 / 附件等
+            # 副作用已经在那边发生过（上面那次查重没看见是因为它还没提交）。
+            # 与快路径同口径返回幂等回执，这里不再 touch_room / 发事件。
+            existing = await self._with_attachments(message)
+            return {
+                "room": _room_fact(room, names),
+                "message": _message_fact(existing, names),
+                "targets": _resolve_targets(
+                    existing.content, names, room.agent_ids, target_agent_ids
+                ),
+                "woken_agents": [],
+                "deduped": True,
+            }
         await self.repo.touch_room(
             room_id=room_id, message_id=message.id, preview=_preview(text)
         )
@@ -1059,6 +1073,10 @@ class AppendRoomAgentReply:
             reply_to_id=reply_to_id,
             mentions=targets,
         )
+        if message.deduped:
+            # 竞态去重命中（同一 batch 被并发回灌）：真正插入的那次已经 touch 过房间、
+            # 发过事件；这里只回幂等回执，不重复副作用。
+            return {"message": message.to_payload(), "deduped": True}
         await self.repo.touch_room(
             room_id=room_id, message_id=message.id, preview=_preview(text)
         )
