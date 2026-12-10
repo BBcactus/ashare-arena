@@ -108,7 +108,8 @@ class PlaceOrderCommand:
     confirmed: bool = False        # L1 半自动档的显式确认
     auto_level: str | None = None  # 当次授权档位（api 从身份取）
     # 当次会话授权（api 从 `X-Arena-Session` 回查）：held = 平台唤醒后自主，full = owner 指令。
-    # held 多两道闸：连续竞价时段（session_window）+ 每日自主笔数上限；full 不受 N 约束。
+    # held 多两道闸：非交易时段拒（session_window）+ 每日自主笔数上限；full 不受 N 约束。
+    # 挂单权与 full 同权：所有 can_place 时段都能下（item 478 二期，owner「跟人一样」）。
     session_access: str = FULL_ACCESS
     session_id: str | None = None
     # agent 上的每日自主下单上限（`agent.max_held_orders_per_day`）；None 走 settings 兜底
@@ -568,7 +569,8 @@ async def place_order(
                 session_id=cmd.session_id,
             )
         if held:
-            # 平台唤醒的会话：连续竞价之外一律不许自主下单（集合竞价价格未定）
+            # 平台唤醒的会话：与 owner 直接指令同权挂单（含三张竞价窗口、午休排队、
+            # 收盘竞价），只剩「非交易时段」这一道（item 478 二期）。
             ensure_held_window(now)
         if not risk_trigger:
             check_auto_level(cmd.auto_level, side=cmd.side, confirmed=cmd.confirmed)

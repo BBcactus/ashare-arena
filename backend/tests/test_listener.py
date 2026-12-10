@@ -71,13 +71,14 @@ def test_prompt_sections_are_in_order() -> None:
 
 
 def test_prompt_held_allows_limited_autonomy_in_continuous_session() -> None:
-    """item 129：held 不再是「不能下单」，而是「连续竞价内限量自主 + 竞价/收盘不可」。"""
+    """item 478 二期：held 与 owner 指令同权挂单，只剩「额度 + 撤单锁」两层差别。"""
     held = build_prompt(_ctx(access="held"))
     full = build_prompt(_ctx(access="full"))
 
     assert "当次授权：held" in held
-    assert "连续竞价" in held and "自主下单" in held
-    assert "09:30–11:30 / 13:00–14:57" in held
+    assert "同权挂单" in held and "自主下单" in held
+    assert "09:15–09:30" in held
+    assert "能挂不能撤" in held
     assert "撤单" in held
     # item 243 S1a：这句是「当次授权」，必须活在 situation（动态段）；静态段里一个字都没有
     assert "本次 held 额外限制" in held

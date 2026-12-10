@@ -496,8 +496,8 @@ listener 从 claim 取得触发事实、会话号和当次权限，再调用身�
 - 现在：2026-11-23 10:05:12（早盘）
 - 事件内容：`{'code': '600000', 'name': '示例股份', 'price': '12.34', 'change_pct': '0.1002', 'trade_date': '2026-11-23', 'board_count': 2}`
 
-**当次授权：held（连续竞价内限量自主）**
-这次是平台自动触发的唤醒，你**不能开新仓**（`order_place` 会被风控拒）；可以下单的通道只有 owner 显式指令。持仓有风险时：写 note / 改 plan / 排 agenda，必要时调 `order_cancel` 撤掉未成交的旧单（撤单是止损，不是开仓）。
+**当次授权：held（限额自主）**
+这次是平台自动触发的唤醒。你和 owner 的直接指令同权挂单：凡是能挂单的时段（含开盘竞价 09:15–09:30、午休收单排队、收盘竞价 14:57–15:00）都能按额度自主下单；09:20–09:25 与 14:57–15:00 能挂不能撤（交易所撤单锁，撤单会被拒）。持仓有风险时：写 note / 改 plan / 排 agenda，必要时调 `order_cancel` 撤掉未成交的旧单（撤单是止损，不是开仓）。
 
 ## 三、你能用什么工具
 
@@ -508,7 +508,7 @@ gap 不是 0**，不要自己估算补齐。
   `account_query` `position_query` `order_query` `desk_get`
 - 记：`note_add`（claim + evidence 必填，confidence 0~1）、`desk_set`、`plan_create` `plan_update`
 - 排：`wake_schedule`（到点再唤醒自己）、`agenda_add`、`event_create`（每天最多 3 条）
-- 动作：`order_place`（本次 held：连续竞价内可下，超出时段或今日笔数上限会被拒） `order_cancel` `watch_create` `watch_cancel`
+- 动作：`order_place`（本次 held：与 owner 指令同权，凡是能挂单的时段都能下，含开盘/收盘竞价；09:20–09:25 与 14:57–15:00 能挂不能撤；今日笔数上限会被拒） `order_cancel` `watch_create` `watch_cancel`
 
 ## 四、上次你留了什么
 

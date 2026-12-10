@@ -35,7 +35,7 @@
 
 ## 自动化交易（自动执行 / 边界 / 盯盘）
 
-**能不能自己下单**：平台唤醒是 `held`，要同时满足 `autoexec_enabled=true`（owner 在 `/me/agents/<agent_id>?tab=manage` 的「边界」打开，默认 false）、`auto_level=L2`（建 agent 时定）、目标账户 mandate，且落在连续竞价 `09:30–11:30` / `13:00–14:57`；每日 held 成功受理笔数还受 `max_held_orders_per_day`（默认 10）限制。关着时下单拒 `risk.autoexec_disabled`，撤单永远放行；owner 直接指令（`full`）不受总开关限制。三闸顺序：`kill_switch` → `autoexec_enabled` → `access` → `auto_level`。
+**能不能自己下单**：平台唤醒是 `held`，要同时满足 `autoexec_enabled=true`（owner 在 `/me/agents/<agent_id>?tab=manage` 的「边界」打开，默认 false）、`auto_level=L2`（建 agent 时定）、目标账户 mandate；挂单权与 owner 指令同权——凡是能挂单的时段都能下（含开盘竞价 `09:15–09:30`、午休收单排队、收盘竞价 `14:57–15:00`），只有盘前/收盘后/非交易日不能下；`09:20–09:25` 与 `14:57–15:00` 能挂不能撤（交易所撤单锁，对所有人一致）。每日 held 成功受理笔数还受 `max_held_orders_per_day`（默认 10）限制。关着时下单拒 `risk.autoexec_disabled`，撤单永远放行；owner 直接指令（`full`）不受总开关限制。三闸顺序：`kill_switch` → `autoexec_enabled` → `access` → `auto_level`。
 
 **mandate 单位**：`max_position_pct`（单票）/ `max_gross_pct`（总仓）/ `max_daily_loss_pct`（日亏）都是 **ratio**，`0.03=3%`；`max_trades_per_day` 是笔数。运行时以 `account_query(account_id).fact.rules.mandate` 为准，角色预设只是开户模板；agent 改不了，只能请 owner 在 `/me/accounts/<account_id>` 或 `account_rules_update` 改（比赛账户按赛制）。同一个 `rules` 里还有三项账户级硬约束：`allowed_boards`（可买板块，缺省只主板；按代码判板块，**ST 是戴帽状态不是板块**）/ `allowed_playbooks`（打法白名单）/ `forbidden`（禁买名单），撞线拒 `risk.mandate.board|playbook|forbidden`。**你自己还能再收一层**：`rule_add` 立的纪律与账户规则同时生效——平台边界先判，agent 规则只能收紧不能放宽，拒码前缀 `rule.`，`rule_list` 看现有条目。
 
