@@ -19,7 +19,7 @@ import logging
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.marketdata.domain.source_catalog import BUILTIN_SOURCES
+from app.marketdata.domain.source_catalog import BUILTIN_SOURCES, effective_priority
 from app.marketdata.infrastructure.models import MarketSource, MarketSourceCapability
 
 logger = logging.getLogger(__name__)
@@ -70,7 +70,8 @@ async def seed_source_catalog(session: AsyncSession) -> dict[str, int]:
                     source=spec.name,
                     capability=declared.capability.value,
                     enabled=True,
-                    priority=spec.priority,
+                    # 能力级优先序覆盖源级（如竞价过程：新浪 10 排在腾讯 20 前）。
+                    priority=effective_priority(spec.name, declared.capability),
                     equivalence=declared.equivalence,
                     limitations=list(declared.limitations),
                 )

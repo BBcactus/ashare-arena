@@ -202,6 +202,22 @@ class RoutedAuctionPort:
         return await self._router.call(DataCapability.AUCTION, "fetch_auction")
 
 
+class RoutedAuctionProcessPort:
+    """竞价过程帧：`AUCTION_PROCESS` 能力（新浪主源 → 腾讯备源）。
+
+    `codes=None` 表示全市场一帧；`SourceRouter.call` 只在 `DataUnavailable` 时换源，
+    与新浪/腾讯两个适配器的失败语义一致。
+    """
+
+    def __init__(self, router: SourceRouter) -> None:
+        self._router = router
+
+    async def fetch_auction_process(self, codes: list[str] | None = None) -> list[Any]:
+        return await self._router.call(
+            DataCapability.AUCTION_PROCESS, "fetch_auction_process", codes
+        )
+
+
 class RoutedDailySnapshotPort:
     """当日全市场日线快照：`DAILY_SNAPSHOT` 能力。"""
 
@@ -251,6 +267,7 @@ class RoutedNewsSource:
 
 __all__ = [
     "RoutedAuctionPort",
+    "RoutedAuctionProcessPort",
     "RoutedDailySnapshotPort",
     "RoutedKlinePort",
     "RoutedMinutePort",

@@ -430,6 +430,26 @@ class AuctionSourcePort(Protocol):
 
 
 @runtime_checkable
+class AuctionProcessSourcePort(Protocol):
+    """竞价过程源：抓 09:15–09:25 的**一帧**虚拟匹配状态（一票一条）。
+
+    与 `AuctionSourcePort` 的区别是「帧 vs 日」：本端口每次调用返回的是**此刻**全市场
+    的虚拟匹配价/量 + 盘口，调用方（S3 采集调度）按 20 秒节律轮询、逐帧落
+    `auction_frame`；`AuctionSourcePort` 只在 09:25 定盘后抓一次，落 `auction_daily`。
+
+    帧里的 `captured_at` 是**本地抓取时刻**（截断到秒）、`source_ts` 是源端时间戳，
+    两者都要留：源不更新时 `captured_at` 照走而 `source_ts` 停住，事后能判出「源死了」
+    而不是「市场没动」。缺数据一律 `None`，不填 0（见 `AuctionFrame`）。
+    """
+
+    async def fetch_auction_process(
+        self, codes: Sequence[str] | None = None
+    ) -> list[AuctionFrame]:
+        """抓一帧竞价过程；`codes=None` 表示全市场（按 secid/代码订阅范围取）。"""
+        ...
+
+
+@runtime_checkable
 class AuctionRepositoryPort(Protocol):
     """竞价落库：按 `(code, trade_date)` 幂等，返回真正插入或更新的行数。"""
 

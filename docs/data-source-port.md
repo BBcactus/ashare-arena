@@ -41,7 +41,8 @@ code_anchor: [backend/app/marketdata]
 | `NewsPort` | `get_news` | 资讯读模型 |
 | `NewsSourcePort` | `fetch_latest` | 资讯采集（写模型） |
 | `NewsRepositoryPort` | `upsert_news` | 资讯落库 |
-| `AuctionSourcePort` / `AuctionRepositoryPort` | `fetch_auction` / `upsert_auction` | 集合竞价 |
+| `AuctionSourcePort` / `AuctionRepositoryPort` | `fetch_auction` / `upsert_auction` | 集合竞价（09:25 后一天一条快照） |
+| `AuctionProcessSourcePort` | `fetch_auction_process` | 竞价**过程**（09:15–09:25 逐帧，主源新浪 / 备源腾讯，落 `auction_frame`） |
 | `TradingCalendarPort` | `get_calendar` / `refresh` | 交易日历 |
 
 > 每个 Port 一个职责、一个数据源类型；行情/日线/快照/资讯分开，不搞「一个大而全的 DataProvider」。

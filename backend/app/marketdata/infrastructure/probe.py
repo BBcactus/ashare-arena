@@ -124,6 +124,16 @@ async def _probe_auction(adapter: Any, today: date) -> str:
     return f"竞价快照 {_count(rows)} 条（源站整市场一次拉取）"
 
 
+async def _probe_auction_process(adapter: Any, today: date) -> str:
+    """竞价过程帧：只探「能取到帧」，不判窗口内外（探活多在盘中/盘后，非竞价时段）。
+
+    非竞价时段两个源都会给出盘口但 `match_price` 为空（新浪现价 0、腾讯已定盘），
+    帧数照常 > 0；真正「窗口内有没有数据」由 S3 采集链路按 `source_ts` 判。
+    """
+    frames = await adapter.fetch_auction_process(codes=list(AUCTION_PROBE_CODES))
+    return f"竞价过程 {_count(frames)} 帧（样例 {'/'.join(AUCTION_PROBE_CODES)}）"
+
+
 async def _probe_pool(adapter: Any, today: date) -> str:
     rows = await adapter.get_zt_pool(today)
     return f"{today} 涨停池 {_count(rows)} 只（15:05 前不是最终版）"
@@ -214,6 +224,7 @@ _PROBES: dict[DataCapability, Handler] = {
     DataCapability.MINUTE: _probe_minute,
     DataCapability.INDEX_MINUTE: _probe_index_minute,
     DataCapability.AUCTION: _probe_auction,
+    DataCapability.AUCTION_PROCESS: _probe_auction_process,
     DataCapability.POOL_SNAPSHOT: _probe_pool,
     DataCapability.ZT_REASON: _probe_reason,
     DataCapability.LHB: _probe_lhb,

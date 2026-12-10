@@ -21,6 +21,7 @@ from typing import Any
 from app.marketdata.domain.source_catalog import (
     SourceCatalogPort,
     capability_spec,
+    effective_priority,
     source_spec,
 )
 from app.marketdata.domain.source_health import (
@@ -128,7 +129,10 @@ class RouteSelector:
                 SourceHandle(
                     name=name,
                     capability=capability,
-                    priority=spec.priority if spec is not None else 100,
+                    # 能力级优先序优先（同一源在不同能力上主备可能相反），无则用源级。
+                    priority=(
+                        effective_priority(name, capability) if spec is not None else 100
+                    ),
                     status=status,
                     latency_ms_ewma=row.latency_ms_ewma if row is not None else None,
                     last_ok_at=row.last_ok_at if row is not None else None,
@@ -180,7 +184,9 @@ class RouteSelector:
         return SourceHandle(
             name=name,
             capability=capability,
-            priority=spec.priority if spec is not None else 100,
+            priority=(
+                effective_priority(name, capability) if spec is not None else 100
+            ),
             status="ok",
             latency_ms_ewma=row.latency_ms_ewma if row is not None else None,
             last_ok_at=row.last_ok_at if row is not None else None,

@@ -19,9 +19,13 @@ logger = logging.getLogger(__name__)
 
 _SOURCE_NAMES = {
     "EastmoneyAdapter": "eastmoney",
+    "EastmoneyAuctionAdapter": "eastmoney",
     "TencentAdapter": "tencent",
+    "TencentAuctionProcessAdapter": "tencent",
     "SinaKlineAdapter": "sina",
     "SinaSectorAdapter": "sina",
+    "SinaAuctionAdapter": "sina",
+    "SinaAuctionProcessAdapter": "sina",
 }
 
 
@@ -60,6 +64,33 @@ class LegacyQuoteFailover:
         quotes = await self._secondary.get_quotes(codes)
         note_source(_source_name(self._secondary))
         return quotes
+
+
+class LegacyAuctionProcessFailover:
+    """`AuctionProcessSourcePort` 组合：新浪（逐帧真值）失败切腾讯（手取整的备源）。
+
+    与 `LegacyKlineFailover` 同构，只是方法只有一个；竞价窗口内一帧接一帧地调，
+    每次都在窗口里，所以失败换源必须是整调用级、不做部分合并（两个源的帧混在一帧里
+    会让 `source` 列与 `source_ts` 口径对不上）。
+    """
+
+    def __init__(self, *ports) -> None:
+        if not ports:
+            raise ValueError("LegacyAuctionProcessFailover 至少需要一个源")
+        self._ports = ports
+
+    async def fetch_auction_process(self, codes=None):
+        errors: list[str] = []
+        for port in self._ports:
+            try:
+                frames = await port.fetch_auction_process(codes)
+            except DataUnavailable as exc:
+                errors.append(f"{type(port).__name__}: {exc}")
+                logger.info("竞价过程源 %s 失败：%s", type(port).__name__, exc)
+                continue
+            note_source(_source_name(port))
+            return frames
+        raise DataUnavailable("所有竞价过程源均失败：" + "；".join(errors))
 
 
 class LegacyKlineFailover:

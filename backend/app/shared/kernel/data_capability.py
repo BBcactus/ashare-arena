@@ -47,7 +47,14 @@ class DataCapability(StrEnum):
     """指数分时。"""
 
     AUCTION = "auction"
-    """集合竞价快照。"""
+    """集合竞价快照（09:25 定盘后一天一条，落 `auction_daily`）。"""
+
+    AUCTION_PROCESS = "auction_process"
+    """集合竞价**过程**：09:15–09:25 逐帧虚拟匹配状态（落 `auction_frame`）。
+
+    与 `AUCTION` 是两份数据：`AUCTION` 是一天一条的定盘快照，本能力是窗口内
+    每 20 秒一帧的过程序列，判「有没有人抢、竞价是否收敛」用。
+    """
 
     POOL_SNAPSHOT = "pool_snapshot"
     """涨停 / 炸板 / 跌停 / 强势股池。"""

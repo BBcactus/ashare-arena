@@ -22,12 +22,13 @@ from app.shared.kernel.data_capability import DataCapability
 
 def test_capability_values_are_unique_and_stable() -> None:
     values = [item.value for item in DataCapability]
-    assert len(values) == len(set(values)) == 25
+    assert len(values) == len(set(values)) == 26
     # 值是配置/落库口径，必须与设计稿 §3.1 逐字一致；改名等于破坏契约。
     assert DataCapability.QUOTE == "quote"
     assert DataCapability.KLINE_INDEX_ALL == "kline_index_all"
     assert DataCapability.POOL_SNAPSHOT == "pool_snapshot"
     assert DataCapability.SECURITY_MASTER == "security_master"
+    assert DataCapability.AUCTION_PROCESS == "auction_process"
 
 
 def test_capability_round_trips_from_string() -> None:

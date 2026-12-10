@@ -2,9 +2,9 @@
 title: 竞价过程多帧采集（个股 09:15–09:25）调研与方案
 aliases: [Auction Process Capture, 竞价过程采集, 竞价多帧, 匹配价, 未匹配量]
 status: draft
-updated: 2026-12-09
+updated: 2026-12-10
 tags: [doc/design, domain/marketdata, domain/agent]
-code_anchor: [backend/app/marketdata/application/collect_auction.py, backend/app/marketdata/infrastructure/auction_source.py, backend/app/marketdata/infrastructure/sina_auction.py, backend/app/marketdata/infrastructure/tencent.py, backend/app/marketdata/infrastructure/models.py, backend/app/marketdata/domain/ports.py, backend/app/system/application/scheduler.py, backend/app/main.py, backend/app/agent/api/mcp_server.py]
+code_anchor: [backend/app/marketdata/application/collect_auction.py, backend/app/marketdata/infrastructure/auction_source.py, backend/app/marketdata/infrastructure/sina_auction.py, backend/app/marketdata/infrastructure/sina_auction_process.py, backend/app/marketdata/infrastructure/tencent.py, backend/app/marketdata/infrastructure/tencent_auction_process.py, backend/app/marketdata/infrastructure/models.py, backend/app/marketdata/domain/ports.py, backend/app/system/application/scheduler.py, backend/app/main.py, backend/app/agent/api/mcp_server.py]
 ---
 
 # 竞价过程多帧采集（个股 09:15–09:25）调研与方案
@@ -103,13 +103,13 @@ AUCTION_WINDOW_END = time(9, 31)
 
 ## 2. 数据源能力矩阵
 
-### 2.1 端点与字段（已实测的部分是 2026-12-09 16:12 收盘后单次请求）
+### 2.1 端点与字段（字段布局 2026-12-09 16:12 收盘后实测；「竞价窗口内可用性」列 2026-12-10 09:14–09:26 实测）
 
 | 源 | 端点 | 单次上限 | 个股字段 | 五档 | 源时间戳 | 竞价窗口内可用性 |
 |---|---|---|---|---|---|---|
-| **新浪 hq** | `https://hq.sinajs.cn/list=sh600000,sz000001,...`（GBK，**必须带 `Referer: https://finance.sina.com.cn/`**） | 120 只/请求（传 150 只只回 120） | 名称/今开/昨收/现价/最高/最低/**竞买价(买一)**/**竞卖价(卖一)**/成交量(股)/成交额(元) | **有**，买一量/价…卖五量/价（下标 10–29） | **有**：下标 30 日期 + 31 时间（如 `2026-12-09,15:34:58`） | **未验证**（本片核心验证点） |
-| **腾讯 qt** | `https://qt.gtimg.cn/q=sh600000,...`（GBK，`Referer: https://gu.qq.com/`） | 50 只/请求（适配器口径） | 现价/昨收/今开/量(手)/额(万)/最高/最低/涨跌幅 | **有**，`parts[9..28]` | **有**：`parts[30]` = `YYYYMMDDHHMMSS` | **未验证** |
-| **东财 clist** | `https://push2.eastmoney.com/api/qt/clist/get`（`pz=100` 硬上限） | 100 只/页，60 页全市场 ≈2.6s | f2 现价 / f3 涨跌幅(%) / f5 量(手) / f6 额(元) / f17 今开 / f18 昨收 | **无** | 列表级 `f124`（估值接口有，竞价字段表里没取） | **未验证**；且本机 `push2` 经常整体返回空（`data-source-inventory.md:120`，本次 16:12 实测同样为空） |
+| **新浪 hq** | `https://hq.sinajs.cn/list=sh600000,sz000001,...`（GBK，**必须带 `Referer: https://finance.sina.com.cn/`**） | 120 只/请求（传 150 只只回 120） | 名称/今开/昨收/现价/最高/最低/**竞买价(买一)**/**竞卖价(卖一)**/成交量(股)/成交额(元) | **有**，买一量/价…卖五量/价（下标 10–29） | **有**：下标 30 日期 + 31 时间（如 `2026-12-09,15:34:58`） | **可用（主源）**：窗口内源时间戳逐帧前进（09:17:54→09:24:54）；**现价(3)/成交量(8) 恒 0**，虚拟匹配价在 `6 == 7 == 买一价`、虚拟匹配量在 `10`（股） |
+| **腾讯 qt** | `https://qt.gtimg.cn/q=sh600000,...`（GBK，`Referer: https://gu.qq.com/`） | 50 只/请求（适配器口径） | 现价/昨收/今开/量(手)/额(万)/最高/最低/涨跌幅 | **有**，`parts[9..28]` | **有**：`parts[30]` = `YYYYMMDDHHMMSS` | **可用（备源）**：源时间戳逐帧前进；**现价(3) 就是虚拟匹配价**（`9 == 19 == 3`），量在 `10`（手，×100 折股）；定盘后 `[5]` 今开 > 0、`[6]` 才是竞价成交量 |
+| **东财 clist** | `https://push2.eastmoney.com/api/qt/clist/get`（`pz=100` 硬上限） | 100 只/页，60 页全市场 ≈2.6s | f2 现价 / f3 涨跌幅(%) / f5 量(手) / f6 额(元) / f17 今开 / f18 昨收 | **无** | 列表级 `f124`（估值接口有，竞价字段表里没取） | **淘汰**：2026-12-10 09:14–09:26 全程 `Server disconnected without sending a response`（本机不可达，`data-source-inventory.md:120` 同坑） |
 | 东财 stock/get | `https://push2.eastmoney.com/api/qt/stock/get?secid=1.600000&fields=f43,f47,f86,...` | 1 只 | f43 现价 / f47 量 / f86 源时间戳 | **无**（`eastmoney.py:1157` 明确不支持） | 有（f86） | 未验证；本次 16:12 请求**无输出**（与 push2 被限流的记录一致） |
 | 同花顺官方竞价 API | `dataapi/transaction/auction/*` | — | — | — | — | **付费**，免费路径全 404（`docs/design/marketdata-alt-source-feasibility.md` §1） |
 | 雪球 | `realtime/auction.json` | — | — | — | — | 404；`pankou.json` 有五档（可行性文档 §1） |
@@ -349,6 +349,26 @@ auction_process_get(
 
 **通过标准**：至少一个源同时满足 V1+V2，且 V7 对拍通过。满足后再进 P1 实现。
 
+#### 5.3.1 实测结论（2026-12-10 09:14–09:26，`scripts/probe_auction_process.py`）
+
+样本 10 只（含 600000/000001/300750/688981/830799），每 3 秒一帧；原始帧在
+`backend/data/raw/auction_probe/20261210/`（未入库），`report.csv` 是同目录的解析结果。
+
+| # | 结论 | 证据（600000 为主，另注 000001/688981） |
+|---|---|---|
+| V1 | **新浪 ✅ / 腾讯 ✅** | 新浪源时间戳 09:17:54→09:21:57→09:23:57→09:24:54 逐帧前进；腾讯 `parts[30]` 同步前进（09:17:54→09:21:54→09:23:54→09:24:57）。830799（北交所）两源都不前进，属个股问题不是源问题 |
+| V2 | **新浪 ✅ / 腾讯 ✅（有波动，非严格单调）** | 新浪虚拟匹配价 10.23→10.22→10.36→10.35→10.34（09:25:00 定盘 10.34 后冻结）；腾讯现价同序列。判据里的「单调收敛」实测不成立——价格有来回，**只保证 09:25 后冻结且等于开盘价** |
+| V3 | **累计量，单调不减** | 新浪买一量 37600→100000→541000→748700（股）；腾讯 376→1000→5410→7267（手），×100 后与新浪一致。窗口内两源 `[6]/[8]`（全天量）恒 0，定盘后才变成竞价成交量 |
+| V4 | **是竞价盘口，但只在定盘前** | 窗口内 `bid1_price == ask1_price == 匹配价` 且两侧量相等（600000 09:22：10.22/100000 对 10.22/100000）；09:25 定盘后回到真实盘口（新浪买一 10.32/卖一 10.34，688981 09:25:02 起买一 131.000/卖一 131.200） |
+| V5 | **推不出未匹配量 ❌** | 两侧量恒相等（`bid1_vol == ask1_vol`），没有「量大一侧」可推；`unmatched_volume/unmatched_side` 一律留 NULL + gap，不估算 |
+| V6 | **两源开盘价一致，`auction_daily` 对拍留到 S3** | 09:25 定盘后两源 open 都是 10.34（000001 12.05）且与最后一帧匹配价一致；与 09:25:05 `auction_daily.auction_price` 的逐票对拍需要真实落库数据，S2 只有源、没有采集链路，留 S3 验收 |
+| V7 | **新浪 ✅（股/元）/ 腾讯 ✅（手/万，需 ×100）** | 新浪 748700 股 × 10.34 = 7,741,558 元 = `amount` 字段（精确）；腾讯 7487 手 ×100 = 748700 股，与新浪一致；腾讯 `amount` 字段为空不落。688981 例外：新浪 34667 股 vs 腾讯 347 手 = 34700 股，**手粒度四舍五入差 33 股**（<50 股，可接受） |
+| 东财 | **淘汰** | 09:14–09:26 全程 `Server disconnected without sending a response`，本机不可达 |
+
+**结论**：新浪（主源，逐帧真值、股/元）+ 腾讯（备源，手取整）都满足 V1+V2+V7，**不需要 Plan B**。
+两条实现约束由 V3/V4 推出：① `match_volume` 取「买一量」（窗口内就是虚拟匹配量，累计口径）；
+② 定盘后必须改走现价/成交量（此时 6/7 已回到真实盘口，继续用会把买一当匹配价）。
+
 ### 5.4 具体步骤（Windows）
 
 ```powershell
@@ -380,7 +400,7 @@ python scripts\probe_auction_process.py --report data\raw\auction_probe\20261210
 |---|---|---|---|
 | **S0（明天）** | 跑探针，填 §5.3 表，结论回填本文 | 交易日 09:15–09:25 | V1/V2/V7 有确定答案 |
 | **S1** | 迁移 `auction_frame` + ORM + 仓储 upsert/search + 单元测试（幂等/脏行/单位） | S0 | 迁移可升降级；`pytest -m "not env_data"` 绿 |
-| **S2** | `AuctionProcessSourcePort` + 新浪适配器扩展（解析五档 + 源时间戳）+ 腾讯备源 + `DataCapability.AUCTION_PROCESS` 注册 | S1 | 单测用录制的 raw 响应回放（不联网） |
+| **S2 ✅** | `AuctionProcessSourcePort` + `SinaAuctionProcessAdapter` + `TencentAuctionProcessAdapter` + `DataCapability.AUCTION_PROCESS` 注册（能力级优先序 新浪 10 → 腾讯 20） | S1 | 回放 `tests/fixtures/auction_probe_20261210/` 的 10 帧（不联网），见 `tests/test_auction_process_source.py` |
 | **S3** | `CollectAuctionProcess` 用例（闸门/预算/gap/幂等）+ `main.py` 注册 interval job + 配置项（默认关闭） | S2 | 非交易日/窗口外 skipped；窗口内随 `SCHEDULER_*` 开关可控 |
 | **S4** | 保留策略（30 天清理）+ `market_data_gap` 数据点登记 + 管理端数据健康可见 | S3 | 清理幂等；gap 在 `GET /admin/datasources/gaps?data_point=auction_process` 能看到 |
 | **S5** | REST `GET /api/v1/market/auction/process` + MCP `auction_process_get` + 四处注册表 + 文档同步（`mcp-tools.md`/`data-model.md`/`glossary.md`/`collection-schedule.md`/`changelog.md`） | S3 | `python scripts/check_docs.py` 0 error；工具数 86 一致 |

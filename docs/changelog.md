@@ -11,6 +11,16 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：S2 竞价过程源接入（新浪主源 + 腾讯备源 + `DataCapability.AUCTION_PROCESS`，2026-12-10）
+
+- **背景**：`docs/design/auction-process-capture.md` §6 的 S2 行；S1 的 `auction_frame` 表（迁移 `20261281`）已就绪，本片只做**源接入**，不做采集调度（S3）/保留（S4）/REST+MCP（S5）/前端（S6）。
+- **探针定盘（2026-12-10 09:14–09:26，`scripts/probe_auction_process.py`，10 只票 3 秒一帧）**：东财全程 `Server disconnected without sending a response` **淘汰**；新浪窗口内现价(3)/成交量(8) 恒 0，虚拟匹配价在 `6 == 7 == 买一价`、虚拟匹配量在 `10`（股），源时间戳 09:17:54→09:24:54 逐帧前进；腾讯现价(3) 直接是匹配价（`9 == 19 == 3`），`parts[30]` 同步前进，量在 `10`（手 ×100）。结论回填设计稿 §2.1「竞价窗口内可用性」列与新增的 §5.3.1 判定表（V1–V7）。
+- **新增**：`domain/ports.py` `AuctionProcessSourcePort.fetch_auction_process(codes)`；`infrastructure/sina_auction_process.py`（下标 6/7/10 + 30/31，GBK，`Referer: finance.sina.com.cn`，120 只/请求，股/元不换算）；`infrastructure/tencent_auction_process.py`（现价 + 买一量 ×100 手→股，50 只/请求，`Referer: gu.qq.com`）；`routed_ports.RoutedAuctionProcessPort` + `legacy_failover.LegacyAuctionProcessFailover`（新浪 → 腾讯，仅 `DataUnavailable` 换源）+ container 装配 `auction_process_source`；`probe.py` 注册 `AUCTION_PROCESS` 探活（漏注册会让该能力恒假失败）。
+- **定盘切换（实测驱动，不是猜的）**：09:25:00 后新浪 `price>0` → `match_price=现价`、`match_volume=成交量`；窗口内 `match_price` 只取「`6 == 7` 且 > 0」，否则 NULL（此时 6/7 是真实买一/卖一）。腾讯定盘后（今开 > 0）`match_volume` 取 `[6]`（手→股），窗口内取买一量。未匹配量两源都推不出（两侧量恒相等），`unmatched_volume/unmatched_side` 恒 NULL + gap，不估算。
+- **能力级优先序**：`SourceCapabilitySpec.priority`（能力级覆盖源级）+ `effective_priority()`，新浪声明 `AUCTION_PROCESS priority=10`、腾讯默认 20；`sources_for` / `RouteSelector` / 种子落库一律走它（DB 的 `market_source_capability` 本就按 (source, capability) 存 priority）。
+- **验证**：`tests/test_auction_process_source.py` 40 条全绿——回放 `tests/fixtures/auction_probe_20261210/` 的 10 帧（091800/092200/092400/092503/092506 × 两源，600000/000001/688981），断言 match_price/match_volume/bid1/ask1/prev_close/source_ts 与 `report.csv` 一致；单位断言（新浪 748700 股不 ×100、腾讯 7487 手 → 748700 股）；差集断言（6≠7 时 match_price 必须 NULL、现价 0 不当匹配价、静默段不出帧）；MockTransport 验 120/50 分批 + GBK + Referer + 空响应抛 `DataUnavailable`；目录优先序与探活注册。全量 `pytest -m "not env_data"`、`ruff`、`mypy`（新增文件 0 err，container 存量 126 条未新增）通过。
+- **未做 / 风险**：① 竞价窗口外 `match_price` 恒 NULL（窗口内判定没做时段闸门，S3 采集链路负责只在 09:15–09:25 调用）；② 腾讯量以手取整，688 等高价票与新浪差 ≤50 股（688981 实测 34700 vs 34667），落库前不舍入对齐，查询侧按星等容差看；③ V6「帧表开盘价 vs `auction_daily.auction_price`」的逐票对拍需要落库数据，留 S3 验收；④ 830799（北交所）两源源时间戳都不前进，属个股流动性问题，采集侧按「帧缺失不写 gap」处理（S3）。
+
 ### ✅ 已落地：item 88 交易时段闸门 + T+1 解锁 + 归档收口 —— 两路评审补强（PR #292 跟进，2026-12-10）
 
 - **背景**：PR #292 经两路独立评审（正确性 / 对抗），五项能力在常规路径被确认成立，但有 1 条 P1 与 4 条 P2 需在本 PR 内补掉、P3 顺手修。本段只记录这轮补强；原 item 88 五项见下一段。

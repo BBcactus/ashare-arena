@@ -108,6 +108,7 @@ from app.marketdata.infrastructure.eastmoney import EastmoneyCalendarAdapter
 from app.marketdata.infrastructure.gap_recorder import SqlGapRecorder
 from app.marketdata.infrastructure.index_quotes import IndexQuoteCache
 from app.marketdata.infrastructure.legacy_failover import (
+    LegacyAuctionProcessFailover,
     LegacyKlineFailover,
     LegacyQuoteFailover,
 )
@@ -117,6 +118,7 @@ from app.marketdata.infrastructure.provenance import SourceTaggedPort
 from app.marketdata.infrastructure.ratelimit import HostRateLimiter
 from app.marketdata.infrastructure.routed_ports import (
     RoutedAuctionPort,
+    RoutedAuctionProcessPort,
     RoutedDailySnapshotPort,
     RoutedIndexQuotePort,
     RoutedKlinePort,
@@ -555,6 +557,26 @@ class MarketDataContainer:
                 EastmoneyAuctionAdapter(self._client, timeout=s.http_timeout),
             ),
             RoutedAuctionPort(self.source_router)
+            if self.source_router is not None
+            else None,
+        )
+
+        # 竞价**过程**（09:15–09:25 逐帧）：新浪主源（逐帧真值、股/元）→ 腾讯备源
+        # （量以手取整）。两个适配器都按能力级 adapter 声明实例化，不走 `self.sina`
+        # （那个是板块/分时用默认 adapter 的实例）。
+        self.sina_auction_process = self._source(
+            "sina", plugins, capability=DataCapability.AUCTION_PROCESS
+        )
+        self.tencent_auction_process = self._source(
+            "tencent", plugins, capability=DataCapability.AUCTION_PROCESS
+        )
+        self.auction_process_source = SwitchablePort(
+            "auction_process",
+            self.routing_switch,
+            LegacyAuctionProcessFailover(
+                self.sina_auction_process, self.tencent_auction_process
+            ),
+            RoutedAuctionProcessPort(self.source_router)
             if self.source_router is not None
             else None,
         )

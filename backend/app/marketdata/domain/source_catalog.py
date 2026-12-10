@@ -44,6 +44,12 @@ SINA_SECTOR = "app.marketdata.infrastructure.sina:SinaSectorAdapter"
 SINA_KLINE = "app.marketdata.infrastructure.sina:SinaKlineAdapter"
 SINA_MINUTE = "app.marketdata.infrastructure.sina_minute:SinaMinuteAdapter"
 SINA_AUCTION = "app.marketdata.infrastructure.sina_auction:SinaAuctionAdapter"
+SINA_AUCTION_PROCESS = (
+    "app.marketdata.infrastructure.sina_auction_process:SinaAuctionProcessAdapter"
+)
+TENCENT_AUCTION_PROCESS = (
+    "app.marketdata.infrastructure.tencent_auction_process:TencentAuctionProcessAdapter"
+)
 THS_REASON = "app.marketdata.infrastructure.ths:ThsZtReasonAdapter"
 THS_POOL = "app.marketdata.infrastructure.ths_pool:ThsPoolAdapter"
 SINA_SECTOR_MEMBERS = "app.marketdata.infrastructure.sina_sector_members:SinaSectorMemberAdapter"
@@ -76,6 +82,15 @@ class SourceCapabilitySpec:
     probe_method: str | None = None
     adapter: str | None = None
     """能力级 adapter 覆盖；None = 用 `SourceSpec.adapter`（见模块 docstring）。"""
+
+    priority: int | None = None
+    """能力级优先序；None = 用 `SourceSpec.priority`。
+
+    优先级本就是「源 × 能力」维度的事实（同一源在不同能力上可能主也可能备），
+    数据库 `market_source_capability` 早就按 (source, capability) 存 priority，
+    代码目录此前只有源级字段，导致「新浪是竞价过程主源、腾讯是备源」这类
+    **与整体源优先级相反**的能力无法在目录里表达。生效顺序见 `effective_priority`。
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +252,21 @@ BUILTIN_SOURCES: tuple[SourceSpec, ...] = (
                 probe_tier="critical",
                 probe_method="depth",
             ),
+            # 竞价**过程**备源（S2）：主源是新浪，本项靠能力级 priority 落在后面。
+            # 量是手（×100 折股，有 ±50 股四舍五入误差），未匹配量推不出，
+            # 所以是 partial 而不是 exact。
+            SourceCapabilitySpec(
+                DataCapability.AUCTION_PROCESS,
+                ("fetch_auction_process",),
+                adapter=TENCENT_AUCTION_PROCESS,
+                equivalence="partial",
+                limitations=(
+                    "量以手为单位，折股有 ±50 股四舍五入误差",
+                    "不提供未匹配量（unmatched_volume 恒为 NULL）",
+                ),
+                probe_tier="critical",
+                probe_method="auction_process",
+            ),
             # 只覆盖 `INDEX_SYMBOLS` 的 6 个指数（上证/深成/创业板/科创50/北证50/
             # 沪深300），其余 secid 由 adapter 抛 SourceNotApplicable（路由跳过、
             # 不冷却）。不支持成交额/昨收，故是 partial 而非 exact。
@@ -352,6 +382,22 @@ BUILTIN_SOURCES: tuple[SourceSpec, ...] = (
                 limitations=("单次 120 只（上游上限，全市场约 45 个请求）",),
                 probe_tier="critical",
                 probe_method="auction",
+            ),
+            # 竞价**过程**主源（S2）：09:15–09:25 每 20 秒一帧的虚拟匹配价/量 + 五档。
+            # priority=10 让它在 AUCTION_PROCESS 上排在腾讯（源级 20）前面——同一份数据
+            # 新浪是逐帧真值、腾讯是手取整，路由/采集都该优先新浪。
+            SourceCapabilitySpec(
+                DataCapability.AUCTION_PROCESS,
+                ("fetch_auction_process",),
+                adapter=SINA_AUCTION_PROCESS,
+                equivalence="exact",
+                limitations=(
+                    "单次 120 只（上游上限，全市场约 45 个请求）",
+                    "未匹配量推不出（两侧量恒相等，恒为 NULL）",
+                ),
+                priority=10,
+                probe_tier="critical",
+                probe_method="auction_process",
             ),
             # 板块成分（P4b，行业部分）：东财 push2 clist 持续 TLS 断连，新浪
             # `Market_Center.getHQNodeData` 是 JSON、每页 100 只。**只做行业，没有概念**；
@@ -521,13 +567,24 @@ def supports_capability(name: str, capability: DataCapability) -> bool:
     )
 
 
+def effective_priority(name: str, capability: DataCapability) -> int:
+    """(源, 能力) 的生效优先序：能力级 priority 覆盖源级，小者优先。"""
+    spec = source_spec(name)
+    declared = next(
+        (item for item in spec.capabilities if item.capability is capability), None
+    )
+    if declared is not None and declared.priority is not None:
+        return declared.priority
+    return spec.priority
+
+
 def sources_for(capability: DataCapability) -> list[str]:
-    """该能力下的源名，按目录优先级排序（同优先级保持目录顺序，结果可复现）。"""
+    """该能力下的源名，按**生效**优先级排序（同优先级保持目录顺序，结果可复现）。"""
     matched = [
         spec for spec in BUILTIN_SOURCES
         if any(item.capability is capability for item in spec.capabilities)
     ]
-    matched.sort(key=lambda spec: spec.priority)
+    matched.sort(key=lambda spec: effective_priority(spec.name, capability))
     return [spec.name for spec in matched]
 
 
@@ -626,7 +683,7 @@ class BuiltinSourceCatalog:
                         min_rows=item.min_rows,
                         allow_empty=item.allow_empty,
                         enabled=True,
-                        priority=spec.priority,
+                        priority=effective_priority(spec.name, item.capability),
                     )
                     for item in spec.capabilities
                 ),
@@ -652,6 +709,7 @@ __all__ = [
     "SourceSpec",
     "SourceView",
     "capability_spec",
+    "effective_priority",
     "source_spec",
     "sources_for",
     "supports_capability",
