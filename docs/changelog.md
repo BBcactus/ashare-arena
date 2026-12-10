@@ -11,6 +11,29 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：LHB 顺带日删除分块与大负载回归（PR #303 评审修复轮，item 82，2026-12-10）
+
+- **背景**：PR #303 正确性评审 P1：item 82 首版把席位差量 DELETE 按固定 `_CHUNK=1000` 分组，一条语句同时带 `(trade_date, trade_id) IN (chunk)`（2 槽/键）与 `(trade_date, trade_id, side, rank) NOT IN (batch_seat_keys)`（4 槽/席位）。1000 keys × 8 席位即超 asyncpg 32767 参数上限（`InterfaceError`），×10 席位触发 PG 解析栈上限（`DBAPIError: stack depth limit exceeded`）；基线（按主键删）同负载可过，是明确的行为退化。此前「约 2.1 万参数」的论证只算了 INSERT 侧。
+- **修法**：
+  1. 新增 `_chunks_lhb_stray_keys`：外层仍用 `_chunks` 按 `_CHUNK` 切键（键分块口径与旧删除段一致，事务身份断言在每条 DELETE 前后照旧执行），内层按「绑定槽预算 `_MAX_BIND_PARAMS/2` + tuple 数量预算 1000」逐键反推分块——`IN` 每键 2 槽/1 tuple、`NOT IN` 每席位 4 槽/1 tuple；1000×10 按席位实测拆成 12–15 块，绑定数与表达式项都压到预算内。
+  2. `_write_lhb_rows` 的内容判等把来源标记 `source` 排除出业务列（评审 P3-1）：同内容重放即使命中另一个源也不推进 `ingested_at`（评分不读 source，换源不代表数据变了），既有行 source 保持首次写入值；业务列真的变化时 source 仍随整行刷新。
+  3. 并发同键无 advisory lock 属既有单进程假设下的边界（roadmap ⓔ 已登记 15:35/20:30 竞争）：新 upsert 消除了旧实现的撞主键异常，但两批并发仍可能交错删除席位名次、终态取决于提交顺序；本 PR 不改行为，登记为已知项（评审 P3-2）。
+- **测试**：`tests/test_lhb_replace_delete_scope.py` 新增 2 条真库用例：`test_large_stray_batch_with_ten_seats_per_key_writes_all_rows`（1200 keys × 10 席位，断言 1200 / 12000 行跨分块落库、首尾行内容与入库时刻正确）与 `test_stray_day_source_change_with_identical_content_keeps_ingested_at`（仅换源不推进、source 保持首值；内容变化时 source 随行刷新）。
+- **红→绿**：两条新用例在原 head `0bd65fe5` 上均红——大负载用例报 `stack depth limit exceeded`（1000×10），source 用例的第二次重放把 `ingested_at` 推到 LATER；修复后同命令 `2 passed`。全 LHB 锁定套件 121 passed / 1 skipped（rebase 到含 develop 新用例的基线后复跑）。
+- **验证**：`ruff check app tests` All checks passed；全量 `pytest tests -q -rs`（临时库 `ashare_arena_lhb82fix`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、去代理、`ARENA_TEST_ALLOW_EMPTY_DB=1`）**6264 passed / 66 skipped / 0 failed**（242.75s）；rebase 后复跑：`alembic heads` 单头 `20261285_screen_live_hit`；`scripts.alembic_roundtrip_smoke` 401 步通过；`check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 绿（见 PR #303 更新后的描述）。
+
+### ✅ 已落地：LHB 顺带日重放不推进 `ingested_at`（item 82，2026-12-10）
+
+- **背景**：P17 修复轮 2 登记的 F5 残余（roadmap ⓙ）：`replace_lhb` 的顺带日（非目标交易日）路径是「按主键精确 DELETE + INSERT」，不经过 `ON CONFLICT` 的条件更新分支——同内容重放也会把 `lhb_record` / `lhb_seat` 的 `ingested_at` 推到本批时刻。`lhb_primary_published_at` = 该日 primary 行 `max(ingested_at)`（发布时刻），被重放推后会让 20:30 补扫把已重算过的历史日再次判 stale、白白整行重算（幂等方向、不写坏分）。
+- **修法**（`backend/app/marketdata/infrastructure/sync_repository.py::replace_lhb`）：
+  1. 顺带日记录段**不再预删**：纯 upsert 复用 `_write_lhb_rows` 的 `ON CONFLICT (trade_date, trade_id) DO UPDATE` + 「业务列 `IS DISTINCT FROM`」守卫——同内容零更新（`ingested_at` 不动），内容变化才更新并前进。
+  2. 顺带日席位段**只删「本批没有的 `(side, rank)`」**：本批存在的席位走同款条件 upsert；本批某键一条席位都没有时按原「先删后插」语义清空该键既有席位。席位键用 `(trade_date, trade_id) IN + (trade_date, trade_id, side, rank) NOT IN` 一条语句（分块、无标量日期绑定，P8「不整日删」断言不受影响），删除段每条语句前后仍校验事务身份。
+  3. 目标日整日先删后插不变（单日正常链路逐字段等价基线）；派生层 `replace_lhb_derived`、目标日守卫与 P8/P9/P10 口径一行未动。契约与文档同步：`ports.py::SyncRepository.replace_lhb`、`replace_lhb` docstring/warning、`docs/collection-schedule.md`、`docs/mcp-tools.md` §9.5、`docs/roadmap.md` ⓙ（标记已修）。
+- **测试**：`backend/tests/test_lhb_replace_delete_scope.py` 新增 4 条真库用例（2099 探针日，临时库跑完清理）：①同内容重放两表 `ingested_at` / 行数 / 内容全不变（修复前红）；②内容变化重放行更新且 `ingested_at` 前进（防「修过头」反向锁）；③席位本批新增：新席位以本批时刻插入、既有行内容与时间戳不动（修复前红）；④席位本批缺失：rank2 被删、rank1 不动（修复前红）。红→绿证据：修复前 `3 failed, 1 passed`（失败断言均为 `ingested_at` 被推到更晚批次），修复后 `4 passed`。
+- **P8/P9/P10 语义未变**：`tests/test_lhb_replace_delete_scope.py`（P8 删除面 / 目标日守卫 / F5 ON CONFLICT）、`tests/test_lhb_derived_guard.py`（P9 派生目标日守卫）、`tests/test_upsert_dedupe_multirow.py`（语句形态 / 去重 / 事务身份）、`tests/test_lhb_sync_window.py`、`tests/test_analysis_lhb_backfill_db.py`、`tests/test_lhb_stats.py` 全绿（119 passed / 1 skipped）。
+- **验证**：`ruff check app tests` All checks passed；全量 `pytest tests -q -rs`（临时库 `ashare_arena_lhb82`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、去代理、`ARENA_TEST_ALLOW_EMPTY_DB=1`）**6262 passed / 66 skipped / 0 failed**（252.55s）；`scripts.alembic_roundtrip_smoke` 全链 **398 步通过**；`alembic heads` 单头 `20261284_room_message_dedupe`；`alembic check` 漂移清单与基线一致（`fact_indicator_daily_*` 分区表 + `ix_oms_order_auction_pending` 存量债，本片不改模型/迁移，未新增）；`check_docs.py` 0 error 0 warning；`check_holidays.py` 通过（2027 预估 warning 为既有）。
+- **剩余风险 / 边界**：①顺带日「本批有记录但没带席位」仍按原语义清空该键既有席位（上游席位报表为空 = 无席位，不是「请保留旧值」）；②席位增删只动变化的行，既有记录行 `ingested_at` 不因「仅席位变化」前移——评分只读 primary 记录的 `net_buy` / `accum_amount`，不读席位，不需要为席位变化触发重算；③顺带日席位删除按 `_CHUNK` 分块，单块绑定参数上限按上游单页 500 条 × 每记录 ≤10 席位估算（约 2.1 万）低于 asyncpg 的 32767。
+
 ### ✅ 已落地：`sector_daily` 五列落库 + `share_delta` 实现与历史回填（2026-12-10）
 
 - **背景**：`sector_daily` 174,873 行的 `rank_pct / crowd / share_delta / main_net / zt_count` 从未写值（全 NULL），读侧三套现算；上一片把口径统一后，owner 授权把值写进库并回填历史。本片**不改读侧现算**，读侧改读列是后续优化。
@@ -83,7 +106,6 @@ code_anchor: []
   - `python scripts/check_docs.py` 0 error 0 warning；`check_changelog_monotonic` 绿。
   - `scripts/probe_screen_live.py` `py_compile` 通过、`--help` 可独立运行；**未跑真实链路**（按任务要求留到交易时段由自动化执行）。
 - **剩余风险**：①S0 所述东财可达性/时延/命中量级仍需在交易时段实测，探针结果要回贴设计文档；②事件 `market.box_breakout`、`ScanLiveScreen` 用例、调度与 30 天清理在本片未接线（S2），表会随命中累积但暂无人清理；③`get_live_screen_quotes` 复用估值限流桶，盘中高频扫描与估值任务同时跑时可能互相排队，S2 装配时需按实际时延决定间隔；④停牌缺根的票被 `HAVING count=20` 整只排除，属设计选择（避免拿陈旧箱体判断突破），不是数据丢失。
-
 
 ### ✅ 已落地：held 下单彻底放开——每日笔数上限与 auto_level 档位退役（item 480，2026-12-10）
 

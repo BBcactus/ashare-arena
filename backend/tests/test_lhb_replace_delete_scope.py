@@ -13,6 +13,11 @@ P8 复审补的守卫：批次里**没有任何目标日（`trade_date` 参数�
 
 「到底删了什么」只有落到真库才看得出来：假 session 记不住「库里原本有、本批没有」的行，
 所以这里用真 `AsyncSession` + 2099 年探针日期（与真实行情永不撞日），用例结束清理。
+
+item 82（F5 残余）补的一层：顺带日不再「按主键精确 DELETE + INSERT」，而是记录段纯
+upsert、席位段只删「本批没有的 (side, rank)」。同内容重放不得推进 `ingested_at`（它是
+`lhb_primary_published_at` 的发布时刻，被重放推后会让已纳入的历史日再次判 stale），
+内容真的变化才前进；席位增删只动变化的行。以下四条真库用例锁这组语义。
 """
 
 from __future__ import annotations
@@ -36,17 +41,25 @@ STRAY = date(2099, 1, 7)  # 上游混进来的顺带交易日
 CODE = "600000"
 PROBE_DAYS = (TARGET, STRAY)
 NOW = datetime(2099, 1, 6, 17, 0, tzinfo=UTC)
+LATER = datetime(2099, 1, 7, 9, 0, tzinfo=UTC)  # 重放批次的更晚入库时刻
+LATER2 = datetime(2099, 1, 8, 9, 0, tzinfo=UTC)  # 内容变化批次的更晚入库时刻
 
 
-def _seat(name: str) -> LhbSeat:
+def _seat(name: str, *, side: str = "buy") -> LhbSeat:
     return LhbSeat(
-        name=name, side="buy", buy=Decimal(100), sell=Decimal(0), net=Decimal(100)
+        name=name, side=side, buy=Decimal(100), sell=Decimal(0), net=Decimal(100)
     )
 
 
 def _detail(
-    trade_id: str, *, day: date = TARGET, name: str = "本批新行", seats: str = ""
+    trade_id: str,
+    *,
+    day: date = TARGET,
+    name: str = "本批新行",
+    seats: str | tuple[str, ...] = "",
+    seats_sell: tuple[str, ...] = (),
 ) -> LhbDetail:
+    seat_names = (seats,) if isinstance(seats, str) and seats else tuple(seats)
     return LhbDetail(
         code=CODE,
         name=name,
@@ -62,7 +75,8 @@ def _detail(
         as_of=NOW,
         ingested_at=NOW,
         trade_id=trade_id,
-        seats_buy=() if not seats else (_seat(seats),),
+        seats_buy=tuple(_seat(seat_name) for seat_name in seat_names),
+        seats_sell=tuple(_seat(seat_name, side="sell") for seat_name in seats_sell),
     )
 
 
@@ -153,12 +167,59 @@ async def _snapshot() -> tuple[dict, dict]:
     )
 
 
-async def _replace(details, target: date = TARGET) -> tuple[int, int]:
+async def _replace(
+    details, target: date = TARGET, *, ingested_at: datetime = NOW
+) -> tuple[int, int]:
     async with session_scope() as session:
         repo = SqlSyncRepository(session)
-        written = await repo.replace_lhb(target, details, ingested_at=NOW)
+        written = await repo.replace_lhb(target, details, ingested_at=ingested_at)
         await repo.commit()
     return written
+
+
+async def _replace_with_source(
+    details,
+    source: str,
+    *,
+    target: date = TARGET,
+    ingested_at: datetime = NOW,
+) -> tuple[int, int]:
+    async with session_scope() as session:
+        repo = SqlSyncRepository(session)
+        written = await repo.replace_lhb(
+            target, details, ingested_at=ingested_at, source=source
+        )
+        await repo.commit()
+    return written
+
+
+async def _ingested() -> tuple[dict, dict]:
+    """探针日期的 `ingested_at` 快照，键与 `_snapshot` 同各自表主键。"""
+    async with session_scope() as session:
+        records = (
+            await session.execute(
+                select(
+                    orm.LhbRecord.trade_date,
+                    orm.LhbRecord.trade_id,
+                    orm.LhbRecord.ingested_at,
+                ).where(orm.LhbRecord.trade_date.in_(PROBE_DAYS))
+            )
+        ).all()
+        seats = (
+            await session.execute(
+                select(
+                    orm.LhbSeat.trade_date,
+                    orm.LhbSeat.trade_id,
+                    orm.LhbSeat.side,
+                    orm.LhbSeat.rank,
+                    orm.LhbSeat.ingested_at,
+                ).where(orm.LhbSeat.trade_date.in_(PROBE_DAYS))
+            )
+        ).all()
+    return (
+        {(day, tid): ts for day, tid, ts in records},
+        {(day, tid, side, rank): ts for day, tid, side, rank, ts in seats},
+    )
 
 
 @pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
@@ -543,5 +604,294 @@ async def test_stray_trade_date_is_logged_as_warning(caplog: pytest.LogCaptureFi
         assert any(
             f"{STRAY.isoformat()}：2 条" in message for message in messages
         ), f"未找到点名顺带日期与行数的 warning，实际日志：{messages}"
+    finally:
+        await _cleanup()
+
+
+# --------------------------------------------------------------------------- #
+# item 82（F5 残余）：顺带日同内容重放不推进 ingested_at
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_stray_day_same_content_replay_keeps_ingested_at():
+    """顺带日同内容重放：行数 / 内容 / `ingested_at` 全部不变（item 82 真红用例）。
+
+    故障注入点：修复前顺带日走「按主键精确 DELETE + INSERT」，重放同内容也会把
+    `lhb_record` / `lhb_seat` 的 `ingested_at` 重写成本批次的 LATER——primary 行的
+    `max(ingested_at)`（`lhb_primary_published_at`，发布时刻）被推后，20:30 补扫
+    会把已重算过的历史日再次判 stale、白白整行重算。本用例对两表断言 NOW，修复前红。
+    """
+    await _require_db()
+    await _cleanup()
+    detail = _detail("S1", day=STRAY, name="顺带日行", seats="顺带日席位")
+    try:
+        first_written = await _replace([detail], ingested_at=NOW)
+        records_first, seats_first = await _snapshot()
+        ingested_first = await _ingested()
+        assert ingested_first == (
+            {(STRAY, "S1"): NOW},
+            {(STRAY, "S1", "buy", 1): NOW},
+        )
+
+        second_written = await _replace([detail], ingested_at=LATER)
+
+        assert second_written == first_written == (1, 1)
+        # 行数与内容都不变。
+        assert (await _snapshot()) == (records_first, seats_first)
+        # 同内容重放：ingested_at 不得推进（发布时刻不前移）。
+        assert await _ingested() == ingested_first, "同内容重放推进了顺带日的 ingested_at"
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_stray_day_content_change_replay_updates_rows_and_advances_ingested_at():
+    """顺带日内容变化重放：行被更新且 `ingested_at` 前进（stale 判定依据）。
+
+    与同内容重放相对：业务列真的变化时发布时刻必须前移，20:30 补扫才会重评。
+    修复前的「先删后插」同样满足本断言——这是防「修过头」的锁（若 upsert 的
+    `IS DISTINCT FROM` 守卫写反/写成零更新，本用例红）。
+    """
+    await _require_db()
+    await _cleanup()
+    try:
+        await _replace(
+            [_detail("S1", day=STRAY, name="旧行", seats="旧席位")], ingested_at=NOW
+        )
+
+        await _replace(
+            [_detail("S1", day=STRAY, name="新行", seats="新席位")], ingested_at=LATER
+        )
+
+        records, seats = await _snapshot()
+        assert records == {(STRAY, "S1"): "新行"}
+        assert seats == {(STRAY, "S1", "buy", 1): "新席位"}
+        assert await _ingested() == (
+            {(STRAY, "S1"): LATER},
+            {(STRAY, "S1", "buy", 1): LATER},
+        )
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_stray_day_new_seat_inserted_without_touching_existing_rows():
+    """席位本批新增：新席位以本批时刻插入；既有记录 / 席位内容没变 → 时间戳不前进。
+
+    故障注入点：修复前整键先删后插，既有的 rank1 席位（内容没变）也被重写，
+    `ingested_at` 被推到 LATER——本用例在 rank1 时间戳上红。
+    """
+    await _require_db()
+    await _cleanup()
+    try:
+        await _replace(
+            [_detail("S1", day=STRAY, name="顺带日行", seats=("席位一",))],
+            ingested_at=NOW,
+        )
+
+        written = await _replace(
+            [_detail("S1", day=STRAY, name="顺带日行", seats=("席位一", "席位二"))],
+            ingested_at=LATER,
+        )
+
+        assert written == (1, 2)
+        records, seats = await _snapshot()
+        assert records == {(STRAY, "S1"): "顺带日行"}
+        assert seats == {
+            (STRAY, "S1", "buy", 1): "席位一",
+            (STRAY, "S1", "buy", 2): "席位二",
+        }
+        assert await _ingested() == (
+            {(STRAY, "S1"): NOW},
+            {(STRAY, "S1", "buy", 1): NOW, (STRAY, "S1", "buy", 2): LATER},
+        )
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_stray_day_removed_seat_deleted_and_kept_rows_untouched():
+    """席位本批缺失：库里 rank2 被删；rank1 内容没变 → `ingested_at` 不前进。
+
+    故障注入点：修复前整键先删后插，rank1 也被重写、时间戳推到 LATER——本用例红。
+    """
+    await _require_db()
+    await _cleanup()
+    try:
+        await _replace(
+            [_detail("S1", day=STRAY, name="顺带日行", seats=("席位一", "席位二"))],
+            ingested_at=NOW,
+        )
+
+        written = await _replace(
+            [_detail("S1", day=STRAY, name="顺带日行", seats=("席位一",))],
+            ingested_at=LATER,
+        )
+
+        assert written == (1, 1)
+        records, seats = await _snapshot()
+        assert records == {(STRAY, "S1"): "顺带日行"}
+        assert seats == {(STRAY, "S1", "buy", 1): "席位一"}
+        assert await _ingested() == (
+            {(STRAY, "S1"): NOW},
+            {(STRAY, "S1", "buy", 1): NOW},
+        )
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_large_stray_batch_with_ten_seats_per_key_writes_all_rows():
+    """大批量顺带日批次（1000+ keys × 10 席位）必须整批写入成功（评审 P1 回归）。
+
+    修复前（item 82 首版）席位差量 DELETE 用固定 `_CHUNK=1000` 分组、每组一条
+    1000×10 的 4 列 `NOT IN`：约 4.4 万绑定槽 + 宽 OR 表达式栈，真库在
+    `InterfaceError: the number of query arguments cannot exceed ...` /
+    `DBAPIError: stack depth limit exceeded` 上整批失败（基线「按主键删」同负载能过）。
+    修复后按「绑定槽 + tuple 数量」动态反推分组大小，本用例断言 1200 条记录、
+    12000 条席位跨分块全部落库、首尾行的内容与入库时刻正确。
+    """
+    await _require_db()
+    await _cleanup()
+    big_day = date(2099, 1, 8)
+    total = 1200
+    try:
+        details = [
+            _detail(
+                f"S{index:04d}",
+                day=big_day,
+                name=f"记录{index:04d}",
+                seats=tuple(f"买席位{rank}" for rank in range(1, 6)),
+                seats_sell=tuple(f"卖席位{rank}" for rank in range(1, 6)),
+            )
+            for index in range(total)
+        ]
+        written = await _replace(details, ingested_at=NOW)
+
+        assert written == (total, total * 10)
+        async with session_scope() as session:
+            record_count, seat_count = (
+                await session.execute(
+                    select(func.count()).select_from(orm.LhbRecord).where(
+                        orm.LhbRecord.trade_date == big_day
+                    )
+                )
+            ).scalar_one(), (
+                await session.execute(
+                    select(func.count()).select_from(orm.LhbSeat).where(
+                        orm.LhbSeat.trade_date == big_day
+                    )
+                )
+            ).scalar_one()
+        assert (record_count, seat_count) == (total, total * 10)
+        # 不复用 `_snapshot` / `_ingested`（它们只查 PROBE_DAYS）：直接读大负载探针日，
+        # 断言跨分块的首尾行内容与入库时刻都正确。
+        async with session_scope() as session:
+            record_rows = {
+                (tid, name, ts)
+                for tid, name, ts in (
+                    await session.execute(
+                        select(
+                            orm.LhbRecord.trade_id,
+                            orm.LhbRecord.name,
+                            orm.LhbRecord.ingested_at,
+                        ).where(orm.LhbRecord.trade_date == big_day)
+                    )
+                ).all()
+            }
+            seat_rows = {
+                (tid, side, rank, seat_name, ts)
+                for tid, side, rank, seat_name, ts in (
+                    await session.execute(
+                        select(
+                            orm.LhbSeat.trade_id,
+                            orm.LhbSeat.side,
+                            orm.LhbSeat.rank,
+                            orm.LhbSeat.seat_name,
+                            orm.LhbSeat.ingested_at,
+                        ).where(orm.LhbSeat.trade_date == big_day)
+                    )
+                ).all()
+            }
+        assert ("S0000", "记录0000", NOW) in record_rows
+        assert ("S1199", "记录1199", NOW) in record_rows
+        assert ("S0000", "buy", 5, "买席位5", NOW) in seat_rows
+        assert ("S1199", "sell", 5, "卖席位5", NOW) in seat_rows
+    finally:
+        async with session_scope() as session:
+            for model in (orm.LhbRecord, orm.LhbSeat):
+                await session.execute(
+                    delete(model).where(model.trade_date == big_day)
+                )
+            await session.commit()
+        await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_stray_day_source_change_with_identical_content_keeps_ingested_at():
+    """同内容、不同 source 重放不推进 `ingested_at`（评审 P3-1 取舍锁）。
+
+    `source` 是来源标记、不是业务内容：评分只读 primary 记录，不读 source，换源不
+    代表数据变了。若让它参与「业务列 `IS DISTINCT FROM`」判等，同内容换源也会推进
+    发布时刻、触发一次无意义重算。本用例锁：时间戳不动、内容不动、既有行的
+    `source` 保持首次写入值；内容真的变化时 source 仍随整行刷新（后两段断言）。
+    """
+    await _require_db()
+    await _cleanup()
+    detail = _detail("S1", day=STRAY, name="顺带日行", seats="顺带日席位")
+    try:
+        await _replace_with_source([detail], "eastmoney", ingested_at=NOW)
+        assert await _ingested() == (
+            {(STRAY, "S1"): NOW},
+            {(STRAY, "S1", "buy", 1): NOW},
+        )
+
+        # 仅换源、内容不变：不更新行、不推进发布时刻。
+        await _replace_with_source([detail], "sina", ingested_at=LATER)
+
+        records, seats = await _snapshot()
+        assert records == {(STRAY, "S1"): "顺带日行"}
+        assert seats == {(STRAY, "S1", "buy", 1): "顺带日席位"}
+        assert await _ingested() == (
+            {(STRAY, "S1"): NOW},
+            {(STRAY, "S1", "buy", 1): NOW},
+        )
+
+        async def sources() -> tuple[str | None, str | None]:
+            async with session_scope() as session:
+                record_source = await session.scalar(
+                    select(orm.LhbRecord.source).where(
+                        orm.LhbRecord.trade_date == STRAY,
+                        orm.LhbRecord.trade_id == "S1",
+                    )
+                )
+                seat_source = await session.scalar(
+                    select(orm.LhbSeat.source).where(
+                        orm.LhbSeat.trade_date == STRAY,
+                        orm.LhbSeat.trade_id == "S1",
+                        orm.LhbSeat.side == "buy",
+                        orm.LhbSeat.rank == 1,
+                    )
+                )
+            return record_source, seat_source
+
+        # 既有行的 source 保持首次写入值（来源变更本身不刷新行）。
+        assert await sources() == ("eastmoney", "eastmoney")
+
+        # 内容真的变化：整行（含 source）刷新，ingested_at 前进。
+        await _replace_with_source(
+            [_detail("S1", day=STRAY, name="新行", seats="新席位")],
+            "tencent",
+            ingested_at=LATER2,
+        )
+        records, seats = await _snapshot()
+        assert records == {(STRAY, "S1"): "新行"}
+        assert seats == {(STRAY, "S1", "buy", 1): "新席位"}
+        assert await _ingested() == (
+            {(STRAY, "S1"): LATER2},
+            {(STRAY, "S1", "buy", 1): LATER2},
+        )
+        assert await sources() == ("tencent", "tencent")
     finally:
         await _cleanup()
